@@ -5561,6 +5561,11 @@ int32_t tDeserializeSGetUserAuthRspImpl(SDecoder *pDecoder, SGetUserAuthRsp *pRs
         int32_t keyLen = 0;
         char   *key = NULL;
         TAOS_CHECK_EXIT(tDecodeCStrAndLen(pDecoder, &key, &keyLen));
+        // Same empty-encoding case: taosHashPut copies keyLen + 1 bytes from key, which is a
+        // one-past-end pointer when keyLen == 0, and an empty database name is not a valid key.
+        if (keyLen == 0) {
+          TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+        }
         TAOS_CHECK_EXIT(taosHashPut(pRsp->ownedDbs, key, keyLen + 1, NULL, 0));
       }
     }
@@ -17504,7 +17509,10 @@ static int32_t tDecodeCorrelationName(SDecoder* pDecoder, char* pName, size_t ca
   uint32_t len = 0;
   TAOS_CHECK_EXIT(tDecodeCStrAndLen(pDecoder, &pWire, &len));
   QUERY_CHECK_NULL(pWire, code, lino, _exit, TSDB_CODE_INVALID_MSG);
-  QUERY_CHECK_CONDITION(len < capacity && '\0' == pWire[len] && NULL == memchr(pWire, '\0', len), code, lino,
+  // len == 0 is the empty encoding, for which the decoder yields a one-past-end pointer when the
+  // field is the last one; it has to be rejected before pWire[len] is read. tEncodeCorrelationName
+  // always writes at least the terminator, so an empty payload is malformed here anyway.
+  QUERY_CHECK_CONDITION(len > 0 && len < capacity && '\0' == pWire[len] && NULL == memchr(pWire, '\0', len), code, lino,
                         _exit, TSDB_CODE_INVALID_MSG);
   memcpy(pName, pWire, len + 1);
 

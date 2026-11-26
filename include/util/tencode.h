@@ -510,6 +510,16 @@ static int32_t tDecodeCStrToN(SDecoder* pCoder, char* val, uint32_t valSize) {
   uint32_t len = 0;
   TAOS_CHECK_RETURN(tDecodeCStrAndLen(pCoder, &pStr, &len));
 
+  // A NULL / empty encoding (tEncodeCStr(NULL) / tEncodeCStrWithLen(NULL, n)) carries no payload
+  // after the length prefix: tDecodeCStrAndLen returns len == 0 with pStr pointing at (or, when the
+  // field is the last one in the message, one past) the decoded region. Copying len + 1 == 1 bytes
+  // from pStr would read a byte that does not belong to the field and store it in val[0]. Write an
+  // empty string instead, like tDecodeCStrToFixed() does.
+  if (len == 0) {
+    val[0] = '\0';
+    return 0;
+  }
+
   // len is the string length without the terminating NUL, which is copied as well
   if (len + 1 > valSize) {
     // Fixed-width string fields are historically encoded with tEncodeCStrWithLen(x, sizeof(x)),
