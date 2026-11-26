@@ -288,8 +288,8 @@ EXPLAIN [ANALYZE] [VERBOSE {true | false}] query_or_subquery;
 
 | 指标 | 含义 | 诊断价值 |
 | --- | --- | --- |
-| `Planning Time:` | 从请求开始到执行作业启动的耗时，包含请求传输、排队、解析、计划生成和调度等准备阶段 | 计划时间高时，应关注 SQL 复杂度、关联层级、排队和优化器开销 |
-| `Execution Time:` | 从执行作业启动到执行完成的耗时，不包含 `Planning Time` | 用于判断执行阶段的耗时 |
+| `Planning Time:` | 从请求开始到执行作业启动的耗时，包含 SQL 解析、计划生成、元数据查询和调度等准备阶段 | 计划时间高时，应关注 SQL 复杂度、关联层级和优化器开销 |
+| `Execution Time:` | 从执行作业启动到执行完成；SELECT 的 EXPLAIN ANALYZE 还包含 EXPLAIN 结果取回。不包含 `Planning Time` | 用于判断执行阶段的耗时 |
 
 端到端耗时 = `Planning Time` + `Execution Time`。`Execution Time` 不包含 `Planning Time`。
 

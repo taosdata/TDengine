@@ -285,8 +285,10 @@ At the end of the output, `EXPLAIN ANALYZE` also shows summary information for t
 
 | Metric | Meaning | Diagnostic value |
 | --- | --- | --- |
-| `Execution Time:` | Actual end-to-end execution time of the plan | The overall metric for final latency |
-| `Planning Time:` | Time spent generating the execution plan | If high, focus on SQL complexity, join depth, and optimizer overhead |
+| `Planning Time:` | Time from request start to execution job start, including SQL parsing, plan generation, metadata lookup, and scheduling | If high, focus on SQL complexity, join depth, and optimizer overhead |
+| `Execution Time:` | Time from execution job start to execution completion; for EXPLAIN ANALYZE SELECT, it also includes retrieval of the EXPLAIN result. Excludes `Planning Time` | Used to assess the execution phase |
+
+End-to-end time = `Planning Time` + `Execution Time`. `Execution Time` does not include `Planning Time`.
 
 ## Subquery
 
