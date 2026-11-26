@@ -290,6 +290,8 @@ At the end of the output, `EXPLAIN ANALYZE` also shows summary information for t
 
 End-to-end time = `Planning Time` + `Execution Time`. `Execution Time` does not include `Planning Time`.
 
+`Execution Time` starts when the scheduler has validated the plan and initialized the job dependencies and is preparing to dispatch the job, not when the first task starts executing on a vnode or qnode.
+
 ## Subquery
 
 When a query contains subqueries that are compiled into their own execution subplans, `EXPLAIN` output is typically split into two parts:
