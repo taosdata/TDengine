@@ -992,6 +992,8 @@ GROUP BY 子句中在使用位置语法和结果集列名进行分组时，其�
 
 `WHERE` 在分组、分区或窗口计算前筛选输入行，而 `HAVING` 筛选这些计算产生的结果。`HAVING` 后的条件表达式可以使用普通列或聚合函数：普通列表达式按列值筛选，聚合表达式按聚合结果筛选。
 
+`HAVING` 的过滤单位取决于本查询层的计算单位。以分组为计算单位时（`GROUP BY`，以及 `PARTITION BY` 与 `GROUP BY` 组合），每个分组只输出一行结果，`HAVING` 的判断作用于整个分组：满足条件时整组保留，不满足时整组丢弃。以分区或窗口为计算单位时（`PARTITION BY`、窗口、`PARTITION BY` 与窗口组合，以及无分组时的隐式分区），`HAVING` 作用于分区或窗口输出的每一行：满足条件的行保留，不满足的行丢弃；输出多行时逐行判断，某一行不满足不会导致整个分区或窗口被丢弃。
+
 使用 `HAVING` 时需注意以下限制：
 
 1. 对于聚合查询和窗口查询，`HAVING` 中未聚合的普通列必须是分组键、分区键或窗口键，非键列不能用于筛选。这类查询包括 `GROUP BY` 查询，以及使用 `PARTITION BY` 或窗口子句执行聚合或窗口计算的查询。对于非聚合查询，即仅使用 `PARTITION BY` 切分数据、但不执行聚合或窗口计算的查询，分区内的行不会合并，因此 `HAVING` 可以引用任意普通列，包括非分区键列。
@@ -1246,16 +1248,16 @@ FROM meters;
 
 自 `v3.4.3.0` 起，普通 JOIN 不强制要求主键时间戳列作为连接条件，优化器会根据条件与输入顺序自动选择适用算法。这个放宽仅涉及 JOIN 的执行，不取消后续时间线函数和窗口算子的时间线要求，详见 [JOIN 的主键时间线](./05-join.md#主键时间线)。
 
-依赖时间值或时间差的函数（如 `DERIVATIVE`、`TWA`、`ELAPSED`）和窗口算子（如 `INTERVAL`、`SESSION`、`STATE_WINDOW`）需要一条有效时间线才能执行。只依赖行序的函数可以在无时间列模式下计算，见下文。
+依赖时间值或时间差的函数（如 `DERIVATIVE`、`TWA`、`ELAPSED`）和窗口算子（如 `INTERVAL`、`SESSION`、`STATE_WINDOW`）需要一条有效时间线才能执行。只依赖行序的函数可以在无时间线模式下计算，见下文。
 
 直接查询物理表或虚拟表时，系统时间列（主键列 `ts`/`_rowts`，以及窗口伪列 `_wstart` 等派生列）自动作为有效时间线，用户无需额外操作。
 
-当外层查询的输入来自子查询，且子查询结果中不存在系统时间列、或系统时间列不有序时，系统会自动选择输出列中第一个 `TIMESTAMP` 类型列作为退化时间线。
+当外层查询的输入来自子查询，且子查询结果中不存在系统时间列、或系统时间列不有序时，系统会自动选择输出列中第一个 `TIMESTAMP` 类型列作为 **自选时间线**。
 
-如果不存在任何 `TIMESTAMP` 列，查询进入无时间列模式。`FIRST`、`LAST`、`LAST_ROW`、`DIFF`、`CSUM`、`MAVG`、`STATECOUNT`、`LAG`、`LEAD`、`FILL_FORWARD` 和 `UNIQUE` 按输入行顺序计算。需要时间值、时间差、时间加权或窗口边界的函数和窗口算子仍然报错，例如 `DERIVATIVE`、`TWA`、`ELAPSED`、`STATEDURATION`、`INTERP` 和 `INTERVAL`。需要稳定行序时，在子查询中显式使用 `ORDER BY`。各函数的具体行为见 [序列分析函数](./03-function.md#序列分析函数)，`UNIQUE` 见 [UNIQUE](./03-function.md#unique)。
+如果不存在任何 `TIMESTAMP` 列，查询进入 **无时间线** 模式，按输入行序计算。`FIRST`、`LAST`、`LAST_ROW`、`DIFF`、`CSUM`、`MAVG`、`STATECOUNT`、`LAG`、`LEAD`、`FILL_FORWARD` 和 `UNIQUE` 按输入行顺序计算。需要时间值、时间差、时间加权或窗口边界的函数和窗口算子仍然报错，例如 `DERIVATIVE`、`TWA`、`ELAPSED`、`STATEDURATION`、`INTERP` 和 `INTERVAL`。需要稳定行序时，在子查询中显式使用 `ORDER BY`。各函数的具体行为见 [序列分析函数](./03-function.md#序列分析函数)，`UNIQUE` 见 [UNIQUE](./03-function.md#unique)。
 
 ```sql
--- 子查询未输出系统时间列 ts，event_time 成为退化时间线
+-- 子查询未输出系统时间列 ts，event_time 成为自选时间线
 SELECT DIFF(val)
 FROM (
   SELECT
@@ -1279,7 +1281,7 @@ FROM (
 );
 ```
 
-**注意**：退化时间线的数据质量由用户负责。如果退化时间线乱序，依赖时间差的函数（`DERIVATIVE`、`TWA`、`ELAPSED`、`STATEDURATION`、`INTERP`）结果可能无物理意义。用户应在子查询中通过 `ORDER BY` 保证退化时间线有序。无时间列模式下，不写 `ORDER BY` 时输入行顺序不保证每次相同。
+**注意**：自选时间线的数据质量由用户负责。如果自选时间线乱序，依赖时间差的函数（`DERIVATIVE`、`TWA`、`ELAPSED`、`STATEDURATION`、`INTERP`）结果可能无物理意义。用户应在子查询中通过 `ORDER BY` 保证自选时间线有序。无时间线模式下，不写 `ORDER BY` 时输入行顺序不保证每次相同。
 
 ## 子查询
 
