@@ -958,6 +958,8 @@ The `HAVING` clause filters results after grouping, partitioning, or window calc
 
 `WHERE` filters input rows before grouping, partitioning, or window calculation, whereas `HAVING` filters the results produced by those calculations. The condition following `HAVING` can use ordinary columns or aggregate functions. An ordinary column expression filters by column value, while an aggregate expression filters by aggregate result.
 
+The filtering unit of `HAVING` depends on the calculation unit of the current query block. When the calculation unit is a group (`GROUP BY`, or `PARTITION BY` combined with `GROUP BY`), each group produces exactly one result row, and `HAVING` applies to the whole group: the group is kept if the condition is satisfied and discarded otherwise. When the calculation unit is a partition or window (`PARTITION BY`, a window, `PARTITION BY` combined with a window, or the implicit partition used when no grouping clause exists), `HAVING` applies to each row produced by the partition or window: rows that satisfy the condition are kept and rows that do not are discarded. When multiple rows are produced, filtering is row by row; one failing row does not discard the entire partition or window.
+
 The following restrictions apply when using `HAVING`:
 
 1. In aggregate and window queries, every unaggregated ordinary column in `HAVING` must be a grouping, partition, or window key; a non-key column cannot be used for filtering. These queries include `GROUP BY` queries and queries that use `PARTITION BY` or a window clause to perform aggregation or window calculation. A non-aggregate query uses only `PARTITION BY` to partition data without aggregation or window calculation. It does not collapse rows within each partition, so `HAVING` can reference any ordinary column, including a non-partition-key column.
@@ -1255,12 +1257,12 @@ Functions that need a time value or a time difference (such as `DERIVATIVE`, `TW
 
 When you query a physical or virtual table directly, the system time column (the primary key `ts` / `_rowts`, and derived window pseudocolumns such as `_wstart`) is used automatically as the effective timeline. No extra action is required.
 
-When the outer query reads from a subquery and the subquery result has no system time column, or that column is unordered, TDengine automatically selects the first `TIMESTAMP` column in the output as a **degraded timeline**.
+When the outer query reads from a subquery and the subquery result has no system time column, or that column is unordered, TDengine automatically selects the first `TIMESTAMP` column in the output as a **self-selected timeline**.
 
 If the input contains no `TIMESTAMP` column, the query enters no-timeline mode. `FIRST`, `LAST`, `LAST_ROW`, `DIFF`, `CSUM`, `MAVG`, `STATECOUNT`, `LAG`, `LEAD`, `FILL_FORWARD`, and `UNIQUE` run in input-row order. Functions and window operators that need a time value, a time difference, time weighting, or a window boundary still report an error, including `DERIVATIVE`, `TWA`, `ELAPSED`, `STATEDURATION`, `INTERP`, and `INTERVAL`. Use an explicit `ORDER BY` in the subquery when the row order must be stable. See [Sequential Analysis Functions](./03-function.md#sequential-analysis-functions) for each function, and [UNIQUE](./03-function.md#unique) for `UNIQUE`.
 
 ```sql
--- Subquery does not output the system time column ts; event_time becomes the degraded timeline
+-- Subquery does not output the system time column ts; event_time becomes the self-selected timeline
 SELECT DIFF(val)
 FROM (
   SELECT
@@ -1284,7 +1286,7 @@ FROM (
 );
 ```
 
-**Note:** You are responsible for the quality of a degraded timeline. If it is out of order, results from time-difference-dependent functions (`DERIVATIVE`, `TWA`, `ELAPSED`, `STATEDURATION`, `INTERP`) may have no physical meaning. Use `ORDER BY` in the subquery to keep the degraded timeline ordered. In no-timeline mode, the input row order is not stable across executions unless the subquery specifies `ORDER BY`.
+**Note:** You are responsible for the quality of a self-selected timeline. If it is out of order, results from time-difference-dependent functions (`DERIVATIVE`, `TWA`, `ELAPSED`, `STATEDURATION`, `INTERP`) may have no physical meaning. Use `ORDER BY` in the subquery to keep the self-selected timeline ordered. In no-timeline mode, the input row order is not stable across executions unless the subquery specifies `ORDER BY`.
 
 ## Nested Queries
 
