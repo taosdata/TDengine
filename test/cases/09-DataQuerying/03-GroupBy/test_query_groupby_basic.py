@@ -13,6 +13,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 
+import math
+
 from new_test_framework.utils import tdLog, tdSql, tdStream, sc, clusterComCheck
 
 
@@ -37,6 +39,204 @@ class TestGroupByBasic:
         tdStream.dropAllStreamsAndDbs()
         self.QueryComplexGroupby()
         tdStream.dropAllStreamsAndDbs()
+
+    def test_partition_first_aggregate(self):
+        """Partition-first grouped aggregates
+
+        1. Compare plans and grouped results across two vgroups.
+        2. Check projection aliases, empty groups and NULL input.
+        3. Check multi-row aggregates, fallback and nested hint scope.
+
+        Catalog:
+            - Query:GroupBy
+
+        Since: v3.5.0.0
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-11-25 Tony Zhang Added grouped aggregate hint coverage
+        """
+        db = "pf_aggregate"
+        mt = "meters"
+        tdSql.execute(f"drop database if exists {db}")
+        tdSql.execute(f"create database {db} vgroups 2")
+        tdSql.execute(f"use {db}")
+        tdSql.execute(f"create stable {mt} (ts timestamp, c1 int, c3 bigint,"
+                      " c8 varchar(8), pct int) tags (t1 int, t2 varchar(8))")
+        # Both vgroups must contribute tied values to the same ordinary keys.
+        children = {}
+        for i in range(64):
+            name = f"d{i}"
+            tdSql.execute(f"create table {name} using {mt} tags(1,'shared')")
+            tdSql.query("select vgroup_id from information_schema.ins_tables "
+                        f"where db_name='{db}' and table_name='{name}'")
+            children.setdefault(tdSql.getData(0, 0), name)
+            if len(children) == 2:
+                break
+        assert len(children) == 2
+        for part, name in enumerate(children.values()):
+            values = "".join(f"({1700000000000+i},{i%10},{i},'v',{100*part+i})"
+                             for i in range(100))
+            tdSql.execute(f"insert into {name} values " + values)
+        child = next(iter(children.values()))
+        hint = "/*+ PARTITION_FIRST() */"
+
+        def plan(sql):
+            tdSql.query("explain " + sql)
+            return [row[0] for row in tdSql.queryResult]
+
+        for keys in ("c1", "c1, c3", "t1, c1", "tbname, c1",
+                     "tbname, t1, c1"):
+            cols = f"{keys}, min(c3), max(c3), sum(c3)"
+            base = f"select {cols} from {mt} group by {keys}"
+            tdSql.query(base)
+            expected = sorted(tdSql.queryResult)
+            hinted_plans = []
+            for clause in ("group by", "partition by"):
+                sql = (f"select {hint} {cols} "
+                       f"from {mt} {clause} {keys}")
+                hinted_plans.append(plan(sql))
+                assert any("Partition on Column" in line
+                           for line in hinted_plans[-1])
+                tdSql.query(sql)
+                assert sorted(tdSql.queryResult) == expected
+            assert hinted_plans[0] == hinted_plans[1]
+
+        funcs = ("spread(c3), var_pop(c3), var_samp(c3), stddev_samp(c3), "
+                 "hyperloglog(c3), apercentile(pct,50)")
+        tdSql.query(f"select c1,{funcs} from {mt} group by c1")
+        expected = sorted(tdSql.queryResult)
+        for clause in ("group by", "partition by"):
+            sql = (f"select {hint} c1,{funcs} "
+                   f"from {mt} {clause} c1")
+            assert any("Partition on Column" in line for line in plan(sql))
+            tdSql.query(sql)
+            actual = sorted(tdSql.queryResult)
+            assert len(actual) == len(expected)
+            for row, ref in zip(actual, expected):
+                assert row[0] == ref[0]
+                assert all(math.isclose(a, b, abs_tol=1e-10)
+                           for a, b in zip(row[1:], ref[1:]))
+
+        for expr in ("top(c3,2)", "bottom(c3,2)",
+                     "histogram(c3,'user_input','[-1,20,70,100]',0)",
+                     "histogram(c3,'user_input','[-1,20,70,100]',1)"):
+            sql = f"select {{}} c1,{expr} from {mt} {{}} by c1"
+            tdSql.query(sql.format("", "group"))
+            expected = sorted(tdSql.queryResult)
+            if expr.startswith("histogram"):
+                assert len(expected) == 30
+            else:
+                offset = 90 if expr.startswith("top") else 0
+                assert expected == [(k, k + offset) for k in range(10)
+                                    for _ in range(2)]
+            for clause in ("group", "partition"):
+                hinted = sql.format(hint, clause)
+                assert any("Partition on Column" in line
+                           for line in plan(hinted))
+                tdSql.query(hinted)
+                assert sorted(tdSql.queryResult) == expected
+
+        for expr, table in (("first(c3)", mt), ("sample(c3,2)", child),
+                            ("last(c3)", mt), ("last_row(c3)", mt),
+                            ("count(*),corr(c3,c3)", mt),
+                            ("top(c3,2), ts", child),
+                            ("bottom(c3,2), ts", child),
+                            ("group_concat(c8)", child), ("corr(c3,c3)", mt),
+                            ("count(distinct c3)", mt), ("max(c3), ts", mt)):
+            sql = f"select {{}} {expr} from {table} group by c1"
+            assert plan(sql.format(hint)) == plan(sql.format(""))
+
+        # The existing partition plan samples after data exchange.
+        sql = f"select {hint} c1,sample(c3,2) from {mt} partition by c1"
+        assert any("Partition on Column" in line for line in plan(sql))
+        tdSql.query(sql)
+        keys = sorted(k for k, _ in tdSql.queryResult)
+        assert keys == [k for k in range(10) for _ in range(2)]
+        assert all(v % 10 == k and 0 <= v < 100 for k, v in tdSql.queryResult)
+
+        for keys in ("t1", "t1, t2", "tbname", "tbname, t1"):
+            for clause in ("group by", "partition by"):
+                sql = (f"select {{}} {keys}, min(c3), max(c3) "
+                       f"from {mt} {clause} {keys}")
+                base = plan(sql.format(""))
+                assert all("Partition on Column" not in line for line in base)
+                assert plan(sql.format(hint)) == base
+
+        tdSql.execute(f"create table empty_group using {mt} tags(99, 'empty')")
+        for clause in ("group by", "partition by"):
+            sql = f"select {{}} t1, count(*) from {mt} {clause} t1"
+            tdSql.query(sql.format(""))
+            expected = sorted(tdSql.queryResult)
+            tdSql.query(sql.format(hint))
+            assert sorted(tdSql.queryResult) == expected
+        tdSql.execute("drop table empty_group")
+
+        for clause in ("group by", "partition by"):
+            sql = f"select count(*) from {mt} {clause} c1"
+            assert any("GroupAggregate" in line for line in plan(sql))
+            tdSql.query(f"select {hint} c1, count(*) "
+                        f"from {mt} where ts < 1 {clause} c1")
+            tdSql.checkRows(0)
+
+        nested = ("select sum(n) from "
+                  f"(select {hint} count(*) n "
+                  f"from {mt} group by c1) s")
+        assert any("Partition on Column" in line for line in plan(nested))
+        tdSql.query(nested)
+        tdSql.checkData(0, 0, 200)
+
+        key_sums = [(k, sum(range(k, 100, 10))) for k in range(10)]
+        sum_keys = sorted((s, k) for k, s in key_sums)
+        projections = (
+            ("c1 as k, sum(c3) as s", "*", key_sums),
+            ("c1 as k, sum(c3) as s", "k,s", key_sums),
+            ("sum(c3) as s, c1 as k", "*", sum_keys),
+            ("sum(c3) as s, c1 as k", "k,s", key_sums),
+        )
+        for clause in ("group by", "partition by"):
+            for inner_hint in ("", hint):
+                for projection, outer, expected in projections:
+                    sql = (f"select {outer} from (select {inner_hint} "
+                           f"{projection} from {child} {clause} c1) q")
+                    tdSql.query(sql)
+                    assert sorted(tdSql.queryResult) == expected, sql
+
+        for suffix in ("group by c1+1", "group by c1 having count(*)>1",
+                       "group by c1 order by c1", "group by c1 limit 1",
+                       "group by c1 slimit 1"):
+            sql = f"select {{}} count(*) from {mt} {suffix}"
+            assert plan(sql.format(hint)) == plan(sql.format(""))
+
+        outer = (f"select {{}} sum(n) from (select count(*) n from {mt} "
+                 "group by c1) s")
+        assert plan(outer.format(hint)) == plan(outer.format(""))
+
+        outer = (f"select {{}} n from (select count(*) n from {mt} "
+                 "where ts < 1 partition by c1) s")
+        for outer_hint in ("", hint):
+            tdSql.query(outer.format(outer_hint))
+            tdSql.checkRows(0)
+        assert plan(outer.format(hint)) == plan(outer.format(""))
+
+        for name in children.values():
+            tdSql.execute(f"insert into {name} values "
+                          "(1700000000100,null,7,'v',null)"
+                          "(1700000000101,10,null,'v',null)")
+        for clause in ("group by", "partition by"):
+            sql = (f"select {hint} c1 as k,c1 as dup,count(*),count(c3),"
+                   f"min(c3) from {mt} where ts>=1700000000100 {clause} c1")
+            tdSql.query(sql)
+            tdSql.checkRows(2)
+            assert set(tdSql.queryResult) == {
+                (None, None, 2, 2, 7), (10, 10, 2, 0, None),
+            }
+            assert [c[0] for c in tdSql.cursor.description][:2] == ["k", "dup"]
+
+        tdSql.execute(f"drop database {db}")
 
     def ParserGroupbyBasic(self):
         # ========================================= setup environment ================================
@@ -1177,6 +1377,7 @@ class TestGroupByBasic:
         Since: v3.0.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:

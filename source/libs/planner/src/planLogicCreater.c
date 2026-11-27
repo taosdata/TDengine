@@ -11958,6 +11958,9 @@ static int32_t createPartitionLogicNode(SLogicPlanContext* pCxt, SSelectStmt* pS
 
   PLAN_ERR_JRET(nodesMakeNode(QUERY_NODE_LOGIC_PLAN_PARTITION, (SNode**)&pPartition));
 
+  // Projection rewrites can move another SELECT's hints above this partition.
+  pPartition->partitionFirstAgg = getOptHint(pSelect->pHint,
+                                             HINT_PARTITION_FIRST);
   pPartition->node.groupAction = GROUP_ACTION_SET;
   pPartition->node.requireDataOrder = DATA_ORDER_LEVEL_NONE;
   pPartition->node.resultDataOrder = DATA_ORDER_LEVEL_NONE;
@@ -12131,6 +12134,151 @@ _return:
   return code;
 }
 
+static SNode* partitionAggKey(SNode* pNode) {
+  if (nodeType(pNode) == QUERY_NODE_GROUPING_SET) {
+    SGroupingSetNode* pSet = (SGroupingSetNode*)pNode;
+    if (pSet->groupingSetType != GP_TYPE_NORMAL ||
+        LIST_LENGTH(pSet->pParameterList) != 1) {
+      return NULL;
+    }
+    pNode = nodesListGetNode(pSet->pParameterList, 0);
+  }
+  if (nodeType(pNode) == QUERY_NODE_COLUMN) {
+    EColumnType type = ((SColumnNode*)pNode)->colType;
+    if (type == COLUMN_TYPE_COLUMN || type == COLUMN_TYPE_TAG ||
+        type == COLUMN_TYPE_TBNAME) {
+      return pNode;
+    }
+  }
+  if (nodeType(pNode) == QUERY_NODE_FUNCTION &&
+      ((SFunctionNode*)pNode)->funcType == FUNCTION_TYPE_TBNAME) {
+    return pNode;
+  }
+  return NULL;
+}
+
+static SNode* partitionAggOutputKey(SNodeList* pKeys, SNode* pExpr) {
+  // The translator may wrap a projected tag when tbname is a grouping key.
+  if (nodeType(pExpr) == QUERY_NODE_FUNCTION) {
+    SFunctionNode* pFunc = (SFunctionNode*)pExpr;
+    if (pFunc->funcType == FUNCTION_TYPE_GROUP_KEY ||
+        pFunc->funcType == FUNCTION_TYPE_GROUP_CONST_VALUE) {
+      pExpr = nodesListGetNode(pFunc->pParameterList, 0);
+    }
+  }
+  SNode* pNode = NULL;
+  FOREACH(pNode, pKeys) {
+    if (nodesEqualNode(partitionAggKey(pNode), pExpr)) {
+      return pExpr;
+    }
+  }
+  return NULL;
+}
+
+// The grouped aggregate rewrite is scoped to the SELECT that owns the hint.
+static bool usePartitionFirstAgg(SLogicPlanContext* pCxt, SSelectStmt* pSelect,
+                                 SNodeList* pKeys) {
+  if (!getOptHint(pSelect->pHint, HINT_PARTITION_FIRST) || !pKeys ||
+      !pSelect->hasAggFuncs || !pSelect->pFromTable ||
+      (pSelect->pGroupByList && pSelect->pPartitionByList) ||
+      nodeType(pSelect->pFromTable) != QUERY_NODE_REAL_TABLE ||
+      pSelect->pWindow || pSelect->pWindowList || pSelect->pHaving ||
+      pSelect->pOrderByList || pSelect->isDistinct || pSelect->pLimit ||
+      pSelect->pSlimit || pSelect->pSubQueries ||
+      pSelect->pProjectionBindList ||
+      pCxt->pPlanCxt->topicQuery || pCxt->pPlanCxt->rSmaQuery ||
+      pCxt->pPlanCxt->streamCxt.isVtableCalc ||
+      inStreamCalcClause(pCxt->pPlanCxt) ||
+      inStreamTriggerClause(pCxt->pPlanCxt)) {
+    return false;
+  }
+
+  SRealTableNode* pTable = (SRealTableNode*)pSelect->pFromTable;
+  if (!pTable->pMeta || pTable->pAlignCols ||
+      (pTable->pMeta->tableType != TSDB_NORMAL_TABLE &&
+       pTable->pMeta->tableType != TSDB_CHILD_TABLE &&
+       pTable->pMeta->tableType != TSDB_SUPER_TABLE)) {
+    return false;
+  }
+
+  // Tag and tbname groups can be formed directly by the scan.
+  if (!keysHasCol(pKeys)) return false;
+  SNode* pNode = NULL;
+  FOREACH(pNode, pKeys) {
+    if (!partitionAggKey(pNode)) return false;
+  }
+  FOREACH(pNode, pSelect->pProjectionList) {
+    if (partitionAggOutputKey(pKeys, pNode)) continue;
+    if (nodeType(pNode) != QUERY_NODE_FUNCTION) return false;
+    SFunctionNode* pFunc = (SFunctionNode*)pNode;
+    if (pFunc->pOver || pFunc->isDistinct ||
+        !fmSupportsPartitionFirstAgg(pFunc->funcId)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static int32_t preparePartitionFirstAgg(SSelectStmt* pSelect,
+                                        SNodeList* pKeys) {
+  SNode* pExpr = NULL;
+  FOREACH(pExpr, pSelect->pProjectionList) {
+    SNode* pKey = partitionAggOutputKey(pKeys, pExpr);
+    if (!pKey) continue;
+    if (nodeType(pExpr) == QUERY_NODE_FUNCTION &&
+        ((SFunctionNode*)pExpr)->funcType == FUNCTION_TYPE_GROUP_KEY) {
+      continue;
+    }
+    SFunctionNode* pFunc = createGroupKeyAggFunc((SExprNode*)pKey);
+    if (!pFunc) return terrno;
+    // Outer queries can refer to this projection by position or by name.
+    SExprNode* pProjection = (SExprNode*)pExpr;
+    pFunc->node.projIdx = pProjection->projIdx;
+    tstrncpy(pFunc->node.aliasName, pProjection->aliasName, TSDB_COL_NAME_LEN);
+    tstrncpy(pFunc->node.userAlias, pProjection->userAlias, TSDB_COL_NAME_LEN);
+    nodesDestroyNode(pExpr);
+    REPLACE_NODE(pFunc);
+  }
+  SNode* pSet = NULL;
+  FOREACH(pSet, pSelect->pGroupByList) {
+    SNode* pKey = NULL;
+    int32_t code = nodesCloneNode(partitionAggKey(pSet), &pKey);
+    PLAN_ERR_RET(code);
+    PLAN_ERR_RET(nodesListMakeStrictAppend(&pSelect->pPartitionByList, pKey));
+  }
+  NODES_DESTORY_LIST(pSelect->pGroupByList);
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t preservePartitionAggGroups(SAggLogicNode* pAgg) {
+  pAgg->hasGroupKeyOptimized = true;
+  bool hasCountLike = false;
+  SNode* pNode = NULL;
+  FOREACH(pNode, pAgg->pAggFuncs) {
+    SFunctionNode* pFunc = (SFunctionNode*)pNode;
+    if (fmIsGroupKeyFunc(pFunc->funcId)) return TSDB_CODE_SUCCESS;
+    if (fmIsCountLikeFunc(pFunc->funcId)) {
+      SNode* pArg = nodesListGetNode(pFunc->pParameterList, 0);
+      // COUNT(*) reads the non-null primary timestamp.
+      if (nodeType(pArg) == QUERY_NODE_COLUMN &&
+          ((SColumnNode*)pArg)->colId == PRIMARYKEY_TIMESTAMP_COL_ID) {
+        return TSDB_CODE_SUCCESS;
+      }
+      hasCountLike = true;
+    }
+  }
+  if (!hasCountLike) return TSDB_CODE_SUCCESS;
+
+  // A hidden constant key keeps an existing all-NULL group when COUNT or
+  // HYPERLOGLOG emits no row, without carrying the user's key through exchange.
+  SNode* pValue = NULL;
+  PLAN_ERR_RET(nodesMakeValueNodeFromInt32(1, &pValue));
+  SFunctionNode* pKey = createGroupKeyAggFunc((SExprNode*)pValue);
+  nodesDestroyNode(pValue);
+  if (!pKey) return terrno;
+  return nodesListStrictAppend(pAgg->pAggFuncs, (SNode*)pKey);
+}
+
 static int32_t createSelectFromLogicNode(SLogicPlanContext* pCxt, SSelectStmt* pSelect, SLogicNode** pLogicNode) {
   SLogicNode* pRoot = NULL;
   int32_t     code = TSDB_CODE_SUCCESS;
@@ -12143,6 +12291,13 @@ static int32_t createSelectFromLogicNode(SLogicPlanContext* pCxt, SSelectStmt* p
             pSelect->pFromTable ? (int)nodeType(pSelect->pFromTable) : -1);
 
   PLAN_ERR_JRET(checkExternalWindow(pCxt, pSelect));
+
+  SNodeList* pKeys = pSelect->pGroupByList ? pSelect->pGroupByList
+                                           : pSelect->pPartitionByList;
+  bool partitionFirst = usePartitionFirstAgg(pCxt, pSelect, pKeys);
+  if (partitionFirst) {
+    PLAN_ERR_JRET(preparePartitionFirstAgg(pSelect, pKeys));
+  }
 
   PLAN_ERR_JRET(createLogicNodeByTable(pCxt, pSelect, pSelect->pFromTable, &pRoot));
 
@@ -12159,6 +12314,9 @@ static int32_t createSelectFromLogicNode(SLogicPlanContext* pCxt, SSelectStmt* p
   PLAN_ERR_JRET(createSelectRootLogicNode(pCxt, pSelect, createFillLogicNode, &pRoot));
 
   PLAN_ERR_JRET(createSelectRootLogicNode(pCxt, pSelect, createAggLogicNode, &pRoot));
+  if (partitionFirst) {
+    PLAN_ERR_JRET(preservePartitionAggGroups((SAggLogicNode*)pRoot));
+  }
 
   PLAN_ERR_JRET(createSelectRootLogicNode(pCxt, pSelect, createIndefRowsFuncLogicNode, &pRoot));
 

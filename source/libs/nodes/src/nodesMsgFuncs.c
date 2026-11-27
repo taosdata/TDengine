@@ -9101,6 +9101,7 @@ enum {
   LOGIC_PARTITION_CODE_AGG_FUNCS,
   LOGIC_PARTITION_CODE_PHASED_MODE,
   LOGIC_PARTITION_CODE_EXTWIN_GROUP_BATCH,
+  LOGIC_PARTITION_CODE_PARTITION_FIRST_AGG,
 };
 
 static int32_t logicPartitionNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
@@ -9119,6 +9120,10 @@ static int32_t logicPartitionNodeToMsg(const void* pObj, STlvEncoder* pEncoder) 
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeBool(pEncoder, LOGIC_PARTITION_CODE_EXTWIN_GROUP_BATCH,
                          pNode->extWinGroupBatch);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->partitionFirstAgg) {
+    code = tlvEncodeBool(pEncoder, LOGIC_PARTITION_CODE_PARTITION_FIRST_AGG,
+                         pNode->partitionFirstAgg);
   }
   return code;
 }
@@ -9140,6 +9145,9 @@ static int32_t msgToLogicPartitionNode(STlvDecoder* pDecoder, void* pObj) {
         break;
       case LOGIC_PARTITION_CODE_PHASED_MODE:
         code = tlvDecodeBool(pTlv, &pNode->phasedMode);
+        break;
+      case LOGIC_PARTITION_CODE_PARTITION_FIRST_AGG:
+        code = tlvDecodeBool(pTlv, &pNode->partitionFirstAgg);
         break;
       case LOGIC_PARTITION_CODE_EXTWIN_GROUP_BATCH:
         code = tlvDecodeBool(pTlv, &pNode->extWinGroupBatch);

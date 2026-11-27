@@ -1508,6 +1508,7 @@ static int32_t logicPartitionCopy(const SPartitionLogicNode* pSrc, SPartitionLog
   CLONE_NODE_LIST_FIELD(pAggFuncs);
   CLONE_NODE_LIST_FIELD(pInterpPreSplitPartitionKeys);
   CLONE_NODE_LIST_FIELD(pInterpPreSplitGroupTags);
+  COPY_SCALAR_FIELD(partitionFirstAgg);
   COPY_SCALAR_FIELD(interpPreSplitGroupSort);
   COPY_SCALAR_FIELD(phasedMode);
   COPY_SCALAR_FIELD(extWinGroupBatch);
