@@ -293,8 +293,6 @@ EXPLAIN [ANALYZE] [VERBOSE {true | false}] query_or_subquery;
 
 端到端耗时 = `Planning Time` + `Execution Time`。`Execution Time` 不包含 `Planning Time`。
 
-`Execution Time` 的起点是调度器完成计划校验与依赖初始化、进入作业派发准备的时刻，不是第一个任务在 vnode/qnode 上开始执行的时刻。
-
 ## 子查询
 
 当查询中包含需要单独生成执行子计划的子查询时，`EXPLAIN` 的结果通常分为两部分：
