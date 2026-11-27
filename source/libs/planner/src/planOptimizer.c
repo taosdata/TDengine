@@ -13557,6 +13557,11 @@ static int32_t groupJoinOptimize(SOptimizeContext* pCxt, SLogicSubplan* pLogicSu
 static bool partColOptShouldBeOptimized(SLogicNode* pNode, void* pCtx) {
   if (QUERY_NODE_LOGIC_PLAN_PARTITION == nodeType(pNode)) {
     SPartitionLogicNode* pPartition = (SPartitionLogicNode*)pNode;
+    // Preserve the explicit partition even under a different root SELECT.
+    if (pPartition->partitionFirstAgg && pNode->pParent &&
+        nodeType(pNode->pParent) == QUERY_NODE_LOGIC_PLAN_AGG) {
+      return false;
+    }
     if (keysHasCol(pPartition->pPartitionKeys)) return true;
   }
   return false;
@@ -13714,8 +13719,8 @@ static int32_t partitionColsOpt(SOptimizeContext* pCxt, SLogicSubplan* pLogicSub
       }
     }
     return code;
-  } else if (pNode->node.pParent && nodeType(pNode->node.pParent) == QUERY_NODE_LOGIC_PLAN_AGG &&
-             !getOptHint(pRootNode->pHint, HINT_PARTITION_FIRST)) {
+  } else if (pNode->node.pParent &&
+             nodeType(pNode->node.pParent) == QUERY_NODE_LOGIC_PLAN_AGG) {
     // Check if we can delete partition node
     SAggLogicNode* pAgg = (SAggLogicNode*)pNode->node.pParent;
     FOREACH(node, pNode->pPartitionKeys) {

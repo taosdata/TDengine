@@ -3277,8 +3277,10 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
   {
     .name = "count",
     .type = FUNCTION_TYPE_COUNT,
-    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_SPECIAL_DATA_REQUIRED | FUNC_MGT_IGNORE_NULL_FUNC | FUNC_MGT_TSMA_FUNC | FUNC_MGT_COUNT_LIKE_FUNC |
-                      FUNC_MGT_SQL_WINDOW_AGG_FUNC,
+    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_SPECIAL_DATA_REQUIRED |
+                      FUNC_MGT_IGNORE_NULL_FUNC | FUNC_MGT_TSMA_FUNC |
+                      FUNC_MGT_COUNT_LIKE_FUNC | FUNC_MGT_SQL_WINDOW_AGG_FUNC |
+                      FUNC_MGT_PARTITION_FIRST_AGG,
     .fqPushCap = 0x7 | FQ_CAP_SQLSERVER | FQ_CAP_ORACLE | FQ_CAP_INFLUX_1_8,  // FQ_CAP_ALL + SQL Server + Oracle
     .parameters = {.minParamNum = 1,
                    .maxParamNum = 1,
@@ -3307,8 +3309,10 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
   {
     .name = "sum",
     .type = FUNCTION_TYPE_SUM,
-    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_SPECIAL_DATA_REQUIRED | FUNC_MGT_IGNORE_NULL_FUNC | FUNC_MGT_TSMA_FUNC | FUNC_MGT_RSMA_FUNC |
-                      FUNC_MGT_SQL_WINDOW_AGG_FUNC,
+    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_SPECIAL_DATA_REQUIRED |
+                      FUNC_MGT_IGNORE_NULL_FUNC | FUNC_MGT_TSMA_FUNC |
+                      FUNC_MGT_RSMA_FUNC | FUNC_MGT_SQL_WINDOW_AGG_FUNC |
+                      FUNC_MGT_PARTITION_FIRST_AGG,
     .fqPushCap = 0x7 | FQ_CAP_SQLSERVER | FQ_CAP_ORACLE | FQ_CAP_INFLUX_1_8,  // FQ_CAP_ALL + SQL Server + Oracle
     .parameters = {.minParamNum = 1,
                    .maxParamNum = 1,
@@ -3337,8 +3341,11 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
   {
     .name = "min",
     .type = FUNCTION_TYPE_MIN,
-    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_SPECIAL_DATA_REQUIRED | FUNC_MGT_SELECT_FUNC | FUNC_MGT_IGNORE_NULL_FUNC | FUNC_MGT_TSMA_FUNC |
-                      FUNC_MGT_RSMA_FUNC | FUNC_MGT_KEEP_ORDER_FUNC | FUNC_MGT_SQL_WINDOW_AGG_FUNC,
+    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_SPECIAL_DATA_REQUIRED |
+                      FUNC_MGT_SELECT_FUNC | FUNC_MGT_IGNORE_NULL_FUNC |
+                      FUNC_MGT_TSMA_FUNC | FUNC_MGT_RSMA_FUNC |
+                      FUNC_MGT_KEEP_ORDER_FUNC | FUNC_MGT_SQL_WINDOW_AGG_FUNC |
+                      FUNC_MGT_PARTITION_FIRST_AGG,
     .fqPushCap = 0x7 | FQ_CAP_SQLSERVER | FQ_CAP_ORACLE | FQ_CAP_INFLUX_1_8,  // FQ_CAP_ALL + SQL Server + Oracle
     .parameters = {.minParamNum = 1,
                    .maxParamNum = 1,
@@ -3366,8 +3373,11 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
   {
     .name = "max",
     .type = FUNCTION_TYPE_MAX,
-    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_SPECIAL_DATA_REQUIRED | FUNC_MGT_SELECT_FUNC | FUNC_MGT_IGNORE_NULL_FUNC | FUNC_MGT_TSMA_FUNC |
-                      FUNC_MGT_RSMA_FUNC | FUNC_MGT_KEEP_ORDER_FUNC | FUNC_MGT_SQL_WINDOW_AGG_FUNC,
+    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_SPECIAL_DATA_REQUIRED |
+                      FUNC_MGT_SELECT_FUNC | FUNC_MGT_IGNORE_NULL_FUNC |
+                      FUNC_MGT_TSMA_FUNC | FUNC_MGT_RSMA_FUNC |
+                      FUNC_MGT_KEEP_ORDER_FUNC | FUNC_MGT_SQL_WINDOW_AGG_FUNC |
+                      FUNC_MGT_PARTITION_FIRST_AGG,
     .fqPushCap = 0x7 | FQ_CAP_SQLSERVER | FQ_CAP_ORACLE | FQ_CAP_INFLUX_1_8,  // FQ_CAP_ALL + SQL Server + Oracle
     .parameters = {.minParamNum = 1,
                    .maxParamNum = 1,
@@ -3396,7 +3406,8 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
   {
     .name = "stddev",
     .type = FUNCTION_TYPE_STDDEV,
-    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_TSMA_FUNC,
+    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_TSMA_FUNC |
+                      FUNC_MGT_PARTITION_FIRST_AGG,
     .fqPushCap = 0x7 | FQ_CAP_SQLSERVER,  // FQ_CAP_ALL + SQL Server (phase-2 M2)
     .parameters = {.minParamNum = 1,
                    .maxParamNum = 1,
@@ -3503,8 +3514,10 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
   {
     .name = "avg",
     .type = FUNCTION_TYPE_AVG,
-    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_SPECIAL_DATA_REQUIRED | FUNC_MGT_IGNORE_NULL_FUNC | FUNC_MGT_TSMA_FUNC | FUNC_MGT_RSMA_FUNC |
-                      FUNC_MGT_SQL_WINDOW_AGG_FUNC,
+    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_SPECIAL_DATA_REQUIRED |
+                      FUNC_MGT_IGNORE_NULL_FUNC | FUNC_MGT_TSMA_FUNC |
+                      FUNC_MGT_RSMA_FUNC | FUNC_MGT_SQL_WINDOW_AGG_FUNC |
+                      FUNC_MGT_PARTITION_FIRST_AGG,
     .fqPushCap = 0x7 | FQ_CAP_SQLSERVER | FQ_CAP_INFLUX_1_8,  // FQ_CAP_ALL + SQL Server (phase-2 M2)
     .parameters = {.minParamNum = 1,
                    .maxParamNum = 1,
@@ -3618,7 +3631,7 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
   {
     .name = "apercentile",
     .type = FUNCTION_TYPE_APERCENTILE,
-    .classification = FUNC_MGT_AGG_FUNC,
+    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_PARTITION_FIRST_AGG,
     .fqPushCap = 0x0,  // FQ_CAP_NONE
     .parameters = {.minParamNum = 2,
                    .maxParamNum = 3,
@@ -3742,8 +3755,9 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
   {
     .name = "top",
     .type = FUNCTION_TYPE_TOP,
-    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_SELECT_FUNC | FUNC_MGT_MULTI_ROWS_FUNC |
-                       FUNC_MGT_FORBID_FILL_FUNC | FUNC_MGT_IGNORE_NULL_FUNC,
+    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_SELECT_FUNC |
+                      FUNC_MGT_MULTI_ROWS_FUNC | FUNC_MGT_FORBID_FILL_FUNC |
+                      FUNC_MGT_IGNORE_NULL_FUNC | FUNC_MGT_PARTITION_FIRST_AGG,
     .fqPushCap = 0x0,  // FQ_CAP_NONE
     .parameters = {.minParamNum = 1,
                    .maxParamNum = 2,
@@ -3779,8 +3793,9 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
   {
     .name = "bottom",
     .type = FUNCTION_TYPE_BOTTOM,
-    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_SELECT_FUNC | FUNC_MGT_MULTI_ROWS_FUNC |
-                      FUNC_MGT_FORBID_FILL_FUNC | FUNC_MGT_IGNORE_NULL_FUNC,
+    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_SELECT_FUNC |
+                      FUNC_MGT_MULTI_ROWS_FUNC | FUNC_MGT_FORBID_FILL_FUNC |
+                      FUNC_MGT_IGNORE_NULL_FUNC | FUNC_MGT_PARTITION_FIRST_AGG,
     .fqPushCap = 0x0,  // FQ_CAP_NONE
     .parameters = {.minParamNum = 2,
                    .maxParamNum = 2,
@@ -3816,7 +3831,8 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
   {
     .name = "spread",
     .type = FUNCTION_TYPE_SPREAD,
-    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_SPECIAL_DATA_REQUIRED | FUNC_MGT_TSMA_FUNC,
+    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_SPECIAL_DATA_REQUIRED |
+                      FUNC_MGT_TSMA_FUNC | FUNC_MGT_PARTITION_FIRST_AGG,
     .fqPushCap = 0x7 | FQ_CAP_SQLSERVER | FQ_CAP_ORACLE | FQ_CAP_INFLUX_1_8,  // FQ_CAP_ALL + SQL Server + Oracle
     .parameters = {.minParamNum = 1,
                    .maxParamNum = 1,
@@ -4433,7 +4449,8 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
   {
     .name = "histogram",
     .type = FUNCTION_TYPE_HISTOGRAM,
-    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_MULTI_ROWS_FUNC | FUNC_MGT_FORBID_FILL_FUNC,
+    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_MULTI_ROWS_FUNC |
+                      FUNC_MGT_FORBID_FILL_FUNC | FUNC_MGT_PARTITION_FIRST_AGG,
     .fqPushCap = 0x0,  // FQ_CAP_NONE
     .parameters = {.minParamNum = 4,
                    .maxParamNum = 4,
@@ -4555,7 +4572,8 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
   {
     .name = "hyperloglog",
     .type = FUNCTION_TYPE_HYPERLOGLOG,
-    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_COUNT_LIKE_FUNC,
+    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_COUNT_LIKE_FUNC |
+                      FUNC_MGT_PARTITION_FIRST_AGG,
     .fqPushCap = 0x0,  // FQ_CAP_NONE
     .parameters = {.minParamNum = 1,
                    .maxParamNum = 1,
@@ -6618,7 +6636,8 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
   {
     .name = "stddev_pop",
     .type = FUNCTION_TYPE_STDDEV,
-    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_TSMA_FUNC,
+    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_TSMA_FUNC |
+                      FUNC_MGT_PARTITION_FIRST_AGG,
     .fqPushCap = 0x7 | FQ_CAP_SQLSERVER,  // FQ_CAP_ALL + SQL Server (phase-2 M2)
     .parameters = {.minParamNum = 1,
                    .maxParamNum = 1,
@@ -6645,7 +6664,8 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
   {
     .name = "var_pop",
     .type = FUNCTION_TYPE_STDVAR,
-    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_TSMA_FUNC,
+    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_TSMA_FUNC |
+                      FUNC_MGT_PARTITION_FIRST_AGG,
     .fqPushCap = 0x7 | FQ_CAP_SQLSERVER,  // FQ_CAP_ALL + SQL Server (phase-2 M2)
     .parameters = {.minParamNum = 1,
                    .maxParamNum = 1,
@@ -7985,7 +8005,8 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
   {
     .name = "std",
     .type = FUNCTION_TYPE_STDDEV,
-    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_TSMA_FUNC,
+    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_TSMA_FUNC |
+                      FUNC_MGT_PARTITION_FIRST_AGG,
     .fqPushCap = 0x7 | FQ_CAP_SQLSERVER | FQ_CAP_ORACLE,  // FQ_CAP_ALL + SQL Server + Oracle
     .parameters = {.minParamNum = 1,
                    .maxParamNum = 1,
@@ -8015,7 +8036,8 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
   {
     .name = "variance",
     .type = FUNCTION_TYPE_STDVAR,
-    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_TSMA_FUNC,
+    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_TSMA_FUNC |
+                      FUNC_MGT_PARTITION_FIRST_AGG,
     .fqPushCap = 0x7 | FQ_CAP_SQLSERVER,  // FQ_CAP_ALL + SQL Server (phase-2 M2)
     .parameters = {.minParamNum = 1,
                    .maxParamNum = 1,
@@ -8045,7 +8067,8 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
   {
     .name = "var_samp",
     .type = FUNCTION_TYPE_STDVAR_SAMP,
-    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_TSMA_FUNC,
+    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_TSMA_FUNC |
+                      FUNC_MGT_PARTITION_FIRST_AGG,
     .fqPushCap = 0x7 | FQ_CAP_SQLSERVER,  // FQ_CAP_ALL + SQL Server (phase-2 M2)
     .parameters = {.minParamNum = 1,
                    .maxParamNum = 1,
@@ -8075,7 +8098,8 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
   {
     .name = "stddev_samp",
     .type = FUNCTION_TYPE_STDDEV_SAMP,
-    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_TSMA_FUNC,
+    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_TSMA_FUNC |
+                      FUNC_MGT_PARTITION_FIRST_AGG,
     .fqPushCap = 0x7 | FQ_CAP_SQLSERVER | FQ_CAP_INFLUX_1_8,  // FQ_CAP_ALL + SQL Server (phase-2 M2)
     .parameters = {.minParamNum = 1,
                    .maxParamNum = 1,

@@ -758,6 +758,11 @@ static int32_t createColumnByFunc(const SFunctionNode* pFunc, SColumnNode** ppCo
   return TSDB_CODE_SUCCESS;
 }
 
+bool fmSupportsPartitionFirstAgg(int32_t funcId) {
+  return isSpecificClassifyFunc(funcId, FUNC_MGT_PARTITION_FIRST_AGG) &&
+         fmIsDistExecFunc(funcId);
+}
+
 bool fmIsDistExecFunc(int32_t funcId) {
   if (fmIsUserDefinedFunc(funcId)) {
     return false;

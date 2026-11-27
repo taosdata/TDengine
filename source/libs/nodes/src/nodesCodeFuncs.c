@@ -2036,6 +2036,7 @@ static int32_t jsonToLogicWindowFuncNode(const SJson* pJson, void* pObj) {
 }
 
 static const char* jkPartitionLogicPlanPartitionKeys = "PartitionKeys";
+static const char* jkPartitionLogicPlanPartitionFirstAgg = "PartitionFirstAgg";
 static const char* jkPartitionLogicPlanPhasedMode = "PhasedMode";
 static const char* jkPartitionLogicPlanExtWinGroupBatch = "ExtWinGroupBatch";
 
@@ -2053,6 +2054,10 @@ static int32_t logicPartitionNodeToJson(const void* pObj, SJson* pJson) {
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddBoolToObject(pJson, jkPartitionLogicPlanExtWinGroupBatch,
                                 pNode->extWinGroupBatch);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->partitionFirstAgg) {
+    code = tjsonAddBoolToObject(pJson, jkPartitionLogicPlanPartitionFirstAgg,
+                                pNode->partitionFirstAgg);
   }
 
   return code;
@@ -2072,6 +2077,10 @@ static int32_t jsonToLogicPartitionNode(const SJson* pJson, void* pObj) {
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonGetBoolValue(pJson, jkPartitionLogicPlanExtWinGroupBatch,
                              &pNode->extWinGroupBatch);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonGetBoolValue(pJson, jkPartitionLogicPlanPartitionFirstAgg,
+                             &pNode->partitionFirstAgg);
   }
 
   return code;

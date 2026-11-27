@@ -689,6 +689,7 @@ typedef struct SPartitionLogicNode {
   SNodeList* pInterpPreSplitPartitionKeys;
   SNodeList* pInterpPreSplitGroupTags;
 
+  bool     partitionFirstAgg;
   bool     interpPreSplitGroupSort;
   bool     phasedMode;  // true for interp phase-aware partition execution
   // Candidate until post-split installs a tbname group tag and groupSort on

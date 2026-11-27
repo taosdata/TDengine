@@ -761,8 +761,7 @@ static int8_t* interpModeRef(SNode* pNode) {
   }
 }
 
-// The msg codec only covers physical plan nodes, so logic nodes are checked
-// through clone + JSON only.
+// Check TLV as well when the node type has a message codec.
 template <typename T>
 static void checkNodeFieldRoundTrips(ENodeType type, bool checkMsg,
                                      T expected,
@@ -925,6 +924,16 @@ TEST(NodesPartitionPhasedModeTest, cloneAndSerializationRoundTrips) {
   checkPartitionPhasedModeRoundTrips(QUERY_NODE_LOGIC_PLAN_PARTITION, false);
   checkPartitionPhasedModeRoundTrips(QUERY_NODE_PHYSICAL_PLAN_PARTITION,
                                      true);
+}
+
+TEST(NodesPartitionFirstAggTest, cloneAndSerializationRoundTrips) {
+  for (bool enabled : {false, true}) {
+    checkNodeFieldRoundTrips<bool>(
+        QUERY_NODE_LOGIC_PLAN_PARTITION, true, enabled, [](SNode* pNode) {
+          auto* partition = reinterpret_cast<SPartitionLogicNode*>(pNode);
+          return &partition->partitionFirstAgg;
+        });
+  }
 }
 
 static bool* partitionExtWinGroupBatchRef(SNode* pNode) {
