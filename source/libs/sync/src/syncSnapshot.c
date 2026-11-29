@@ -1340,11 +1340,28 @@ static int32_t syncNodeOnSnapshotPrepRsp(SSyncNode *pSyncNode, SSyncSnapshotSend
   int32_t   code = 0;
   SSnapshot snapshot = {0};
 
-  if (pMsg->snapBeginIndex > pSyncNode->commitIndex + 1) {
+  /*
+   * An assigned leader keeps its quorum commitIndex frozen while assignedCommitIndex follows the
+   * entries it has actually committed locally. The follower derives snapBeginIndex from its own
+   * committed version, so it may be ahead of the quorum commitIndex. Mirror the assigned-leader
+   * branch in syncAppendEntriesReply.c and validate against the effective commit index.
+   * Do not use TMAX(): assignedCommitIndex is monotonic and is not cleared on step-down, so a
+   * later normal leader must keep validating strictly against its own commitIndex.
+   */
+  SyncIndex validCommitIndex = (pSyncNode->state == TAOS_SYNC_STATE_ASSIGNED_LEADER)
+                                   ? pSyncNode->assignedCommitIndex
+                                   : pSyncNode->commitIndex;
+  sDebug("vgId:%d, validate snapshot begin index. node state:%d, msg snapBeginIndex:%" PRId64
+         ", node commitIndex:%" PRId64 ", assignedCommitIndex:%" PRId64 ", validCommitIndex:%" PRId64,
+         pSyncNode->vgId, pSyncNode->state, pMsg->snapBeginIndex, pSyncNode->commitIndex,
+         pSyncNode->assignedCommitIndex, validCommitIndex);
+  if (pMsg->snapBeginIndex > validCommitIndex + 1) {
     sSError(pSender,
-            "snapshot begin index is greater than commit index. msg snapBeginIndex:%" PRId64
-            ", node commitIndex:%" PRId64,
-            pMsg->snapBeginIndex, pSyncNode->commitIndex);
+            "snapshot begin index is greater than effective commit index. msg snapBeginIndex:%" PRId64
+            ", node state:%d, node commitIndex:%" PRId64 ", assignedCommitIndex:%" PRId64
+            ", validCommitIndex:%" PRId64,
+            pMsg->snapBeginIndex, pSyncNode->state, pSyncNode->commitIndex, pSyncNode->assignedCommitIndex,
+            validCommitIndex);
     TAOS_RETURN(TSDB_CODE_SYN_INVALID_SNAPSHOT_MSG);
   }
 
