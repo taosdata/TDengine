@@ -1639,8 +1639,15 @@ int32_t taosCheckRegexLocale(void *charsetCxt) {
   return TSDB_CODE_SUCCESS;
 #else
   int32_t previousCancel = 0;
-  int32_t code = taosThreadSetCancelState(PTHREAD_CANCEL_DISABLE, &previousCancel);
+  int32_t previousType = 0;
+  // Older glibc SIGCANCEL handlers can deliver an already queued asynchronous
+  // cancellation after cancellation has been disabled. Switch type first,
+  // before taking locks or changing the thread locale.
+  int32_t code = taosThreadSetCancelType(PTHREAD_CANCEL_DEFERRED, &previousType);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  code = taosThreadSetCancelState(PTHREAD_CANCEL_DISABLE, &previousCancel);
   if (code != TSDB_CODE_SUCCESS) {
+    (void)taosThreadSetCancelType(previousType, NULL);
     return code;
   }
 
@@ -1659,6 +1666,7 @@ int32_t taosCheckRegexLocale(void *charsetCxt) {
   }
   taosRestoreEnableMemPoolUsage(poolEnabled, randomErrors);
   (void)taosThreadSetCancelState(previousCancel, NULL);
+  (void)taosThreadSetCancelType(previousType, NULL);
   return code;
 #endif
 }
@@ -2043,6 +2051,7 @@ int32_t taosExecRegexCapturesCharset(const char *string, const char *pattern, si
 #else
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t previousCancel = 0;
+  int32_t previousType = 0;
   if (pattern == NULL || string == NULL) return TSDB_CODE_INVALID_PARA;
   if (count > 0 && matches == NULL) return TSDB_CODE_INVALID_PARA;
   // BSD regcomp rejects an empty ERE; replacement still needs a zero-width
@@ -2056,8 +2065,15 @@ int32_t taosExecRegexCapturesCharset(const char *string, const char *pattern, si
   // Query kill is cooperative: executor longjmps only after this function
   // returns. Defer pthread cancellation too, until locale, slot and hash
   // reference have all been restored. No callbacks run while locale is changed.
-  code = taosThreadSetCancelState(PTHREAD_CANCEL_DISABLE, &previousCancel);
+  // Change type before state to close the queued-SIGCANCEL race on older
+  // glibc; disabling the state alone does not protect this critical section.
+  code = taosThreadSetCancelType(PTHREAD_CANCEL_DEFERRED, &previousType);
   if (code != 0) return code;
+  code = taosThreadSetCancelState(PTHREAD_CANCEL_DISABLE, &previousCancel);
+  if (code != 0) {
+    (void)taosThreadSetCancelType(previousType, NULL);
+    return code;
+  }
   // Cached objects outlive the query whose memory pool happens to be active.
   bool poolEnabled = false;
   bool randomErrors = false;
@@ -2104,7 +2120,10 @@ int32_t taosExecRegexCapturesCharset(const char *string, const char *pattern, si
   }
   // A pending cancellation may take effect here, after all scoped state is gone.
   taosRestoreEnableMemPoolUsage(poolEnabled, randomErrors);
+  // Restore state while still deferred, then restore type. A pending async
+  // cancellation can only take effect after all resources have been returned.
   (void)taosThreadSetCancelState(previousCancel, NULL);
+  (void)taosThreadSetCancelType(previousType, NULL);
   return code;
 #endif
 }

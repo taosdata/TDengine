@@ -1453,10 +1453,10 @@ static int32_t jsonToLogicScanNode(const SJson* pJson, void* pObj) {
     code = tjsonGetTinyIntValue(pJson, "ReferenceKind", &pNode->bindingKind);
   }
   if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, "ReferenceAlias")) {
-    code = tjsonGetStringValue(pJson, "ReferenceAlias", pNode->referenceAlias);
+    code = tjsonGetStringValue1(pJson, "ReferenceAlias", pNode->referenceAlias, sizeof(pNode->referenceAlias));
   }
   if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, "ReferenceTime")) {
-    code = tjsonGetStringValue(pJson, "ReferenceTime", pNode->timeColumn);
+    code = tjsonGetStringValue1(pJson, "ReferenceTime", pNode->timeColumn, sizeof(pNode->timeColumn));
   }
   if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, "ReferenceUid")) {
     code = tjsonGetUBigIntValue(pJson, "ReferenceUid", &pNode->referenceUid);
@@ -1474,7 +1474,7 @@ static int32_t jsonToLogicScanNode(const SJson* pJson, void* pObj) {
     code = tjsonToObject(pJson, "ReferenceEndpoints", jsonToEpSet, &pNode->referenceEpSet);
   }
   if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, "ReferenceDatabase")) {
-    code = tjsonGetStringValue(pJson, "ReferenceDatabase", pNode->referenceDbFName);
+    code = tjsonGetStringValue1(pJson, "ReferenceDatabase", pNode->referenceDbFName, sizeof(pNode->referenceDbFName));
   }
   return code;
 }
@@ -1929,7 +1929,7 @@ static int32_t jsonToLogicFillNode(const SJson* pJson, void* pObj) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     if (tjsonGetObjectItem(pJson, jkFillLogicPlanTimezoneName) != NULL) {
-      code = tjsonGetStringValue(pJson, jkFillLogicPlanTimezoneName, pNode->timezoneName);
+      code = tjsonGetStringValue1(pJson, jkFillLogicPlanTimezoneName, pNode->timezoneName, sizeof(pNode->timezoneName));
     }
     if (TSDB_CODE_SUCCESS == code && pNode->timezoneName[0] != '\0') {
       code = nodesDecodeTimezoneNameInPlace(pNode->timezoneName, &pNode->timezone, &pNode->ownsTimezone);
@@ -3735,8 +3735,8 @@ static int32_t jsonToPhysiTableScanNode(const SJson* pJson, void* pObj) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     if (tjsonGetObjectItem(pJson, jkTableScanPhysiPlanTimezoneName) != NULL) {
-      code = tjsonGetStringValue(pJson, jkTableScanPhysiPlanTimezoneName,
-                                 pNode->timezoneName);
+      code = tjsonGetStringValue1(pJson, jkTableScanPhysiPlanTimezoneName,
+                                  pNode->timezoneName, sizeof(pNode->timezoneName));
     }
     if (TSDB_CODE_SUCCESS == code && pNode->timezoneName[0] != '\0') {
       code = nodesDecodeTimezoneNameInPlace(pNode->timezoneName,
@@ -3926,7 +3926,7 @@ static int32_t extColTypeMappingToJson(const void* pObj, SJson* pJson) {
 
 static int32_t jsonToExtColTypeMapping(const SJson* pJson, void* pObj) {
   SExtColTypeMapping* pM = (SExtColTypeMapping*)pObj;
-  int32_t code = tjsonGetStringValue(pJson, "extTypeName", pM->extTypeName);
+  int32_t code = tjsonGetStringValue1(pJson, "extTypeName", pM->extTypeName, sizeof(pM->extTypeName));
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonToObject(pJson, "tdType", jsonToDataType, &pM->tdType);
   }
@@ -3941,7 +3941,7 @@ static int32_t jsonToExtColTypeMapping(const SJson* pJson, void* pObj) {
     }
   }
   if (TSDB_CODE_SUCCESS == code) {
-    tjsonGetStringValue(pJson, "colName", pM->colName);
+    code = tjsonGetStringValue1(pJson, "colName", pM->colName, sizeof(pM->colName));
   }
   return code;
 }
@@ -3960,9 +3960,9 @@ static int32_t extTimestampTypeHintToJson(const void* pObj, SJson* pJson) {
 
 static int32_t jsonToExtTimestampTypeHint(const SJson* pJson, void* pObj) {
   SExtTimestampTypeHint* pHint = (SExtTimestampTypeHint*)pObj;
-  int32_t code = tjsonGetStringValue(pJson, "colName", pHint->colName);
+  int32_t code = tjsonGetStringValue1(pJson, "colName", pHint->colName, sizeof(pHint->colName));
   if (TSDB_CODE_SUCCESS == code) {
-    tjsonGetStringValue(pJson, "extTypeName", pHint->extTypeName);
+    code = tjsonGetStringValue1(pJson, "extTypeName", pHint->extTypeName, sizeof(pHint->extTypeName));
   }
   if (TSDB_CODE_SUCCESS == code) {
     int32_t tzClass = 0;
@@ -3985,7 +3985,7 @@ static int32_t extColumnRenderHintToJson(const void* pObj, SJson* pJson) {
 
 static int32_t jsonToExtColumnRenderHint(const SJson* pJson, void* pObj) {
   SExtColumnRenderHint* pHint = (SExtColumnRenderHint*)pObj;
-  int32_t code = tjsonGetStringValue(pJson, "colName", pHint->colName);
+  int32_t code = tjsonGetStringValue1(pJson, "colName", pHint->colName, sizeof(pHint->colName));
   if (TSDB_CODE_SUCCESS == code) {
     int32_t rewrite = 0;
     code = tjsonGetIntValue(pJson, "rewrite", &rewrite);
@@ -4124,23 +4124,23 @@ static int32_t jsonToFederatedScanPhysiNode(const SJson* pJson, void* pObj) {
     pNode->sourceType = (int8_t)srcType;
   }
   if (TSDB_CODE_SUCCESS == code) {
-    tjsonGetStringValue(pJson, "SrcHost", pNode->srcHost);
+    code = tjsonGetStringValue1(pJson, "SrcHost", pNode->srcHost, sizeof(pNode->srcHost));
   }
   if (TSDB_CODE_SUCCESS == code) {
     tjsonGetIntValue(pJson, "SrcPort", &pNode->srcPort);
   }
   if (TSDB_CODE_SUCCESS == code) {
-    tjsonGetStringValue(pJson, "SrcUser", pNode->srcUser);
+    code = tjsonGetStringValue1(pJson, "SrcUser", pNode->srcUser, sizeof(pNode->srcUser));
   }
   // SrcPassword: not stored in JSON for security (******); leave srcPassword zeroed
   if (TSDB_CODE_SUCCESS == code) {
-    tjsonGetStringValue(pJson, "SrcDatabase", pNode->srcDatabase);
+    code = tjsonGetStringValue1(pJson, "SrcDatabase", pNode->srcDatabase, sizeof(pNode->srcDatabase));
   }
   if (TSDB_CODE_SUCCESS == code) {
-    tjsonGetStringValue(pJson, "SrcSchema", pNode->srcSchema);
+    code = tjsonGetStringValue1(pJson, "SrcSchema", pNode->srcSchema, sizeof(pNode->srcSchema));
   }
   if (TSDB_CODE_SUCCESS == code) {
-    tjsonGetStringValue(pJson, "SrcOptions", pNode->srcOptions);
+    code = tjsonGetStringValue1(pJson, "SrcOptions", pNode->srcOptions, sizeof(pNode->srcOptions));
   }
   if (TSDB_CODE_SUCCESS == code) {
     const SJson* pArr = tjsonGetObjectItem(pJson, "ColTypeMappings");
@@ -4202,7 +4202,7 @@ static int32_t jsonToFederatedScanPhysiNode(const SJson* pJson, void* pObj) {
     }
   }
   if (TSDB_CODE_SUCCESS == code) {
-    tjsonGetStringValue(pJson, "Timezone", pNode->timezone);
+    code = tjsonGetStringValue1(pJson, "Timezone", pNode->timezone, sizeof(pNode->timezone));
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonGetBigIntValue(pJson, "MetaVersion", &pNode->metaVersion);
@@ -4223,10 +4223,10 @@ static int32_t jsonToFederatedScanPhysiNode(const SJson* pJson, void* pObj) {
     code = tjsonGetTinyIntValue(pJson, "ReferenceKind", &pNode->bindingKind);
   }
   if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, "ReferenceAlias")) {
-    code = tjsonGetStringValue(pJson, "ReferenceAlias", pNode->referenceAlias);
+    code = tjsonGetStringValue1(pJson, "ReferenceAlias", pNode->referenceAlias, sizeof(pNode->referenceAlias));
   }
   if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, "ReferenceTime")) {
-    code = tjsonGetStringValue(pJson, "ReferenceTime", pNode->timeColumn);
+    code = tjsonGetStringValue1(pJson, "ReferenceTime", pNode->timeColumn, sizeof(pNode->timeColumn));
   }
   if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, "ReferenceUid")) {
     code = tjsonGetUBigIntValue(pJson, "ReferenceUid", &pNode->referenceUid);
@@ -4247,7 +4247,7 @@ static int32_t jsonToFederatedScanPhysiNode(const SJson* pJson, void* pObj) {
     code = tjsonToObject(pJson, "ReferenceEndpoints", jsonToEpSet, &pNode->referenceEpSet);
   }
   if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, "ReferenceDatabase")) {
-    code = tjsonGetStringValue(pJson, "ReferenceDatabase", pNode->referenceDbFName);
+    code = tjsonGetStringValue1(pJson, "ReferenceDatabase", pNode->referenceDbFName, sizeof(pNode->referenceDbFName));
   }
   return code;
 }
@@ -5459,7 +5459,7 @@ static int32_t jsonToPhysiDistinctFilterNode(const SJson* pJson, void* pObj) {
     if (TSDB_CODE_SUCCESS == code) {
       char tzBuf[TD_TIMEZONE_LEN] = {0};
       if (tjsonGetObjectItem(pJson, jkDistinctFilterPhysiPlanTimezoneName) != NULL) {
-        code = tjsonGetStringValue(pJson, jkDistinctFilterPhysiPlanTimezoneName, tzBuf);
+        code = tjsonGetStringValue1(pJson, jkDistinctFilterPhysiPlanTimezoneName, tzBuf, sizeof(tzBuf));
       }
       if (TSDB_CODE_SUCCESS == code && tzBuf[0] != '\0') {
         code = nodesDecodeTimezoneName(tzBuf, pNode->timezoneName, sizeof(pNode->timezoneName), &pNode->timezone,
@@ -5662,8 +5662,8 @@ static int32_t jsonToPhysiIntervalNode(const SJson* pJson, void* pObj) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     if (tjsonGetObjectItem(pJson, jkIntervalPhysiPlanTimezoneName) != NULL) {
-      code = tjsonGetStringValue(pJson, jkIntervalPhysiPlanTimezoneName,
-                                 pNode->timezoneName);
+      code = tjsonGetStringValue1(pJson, jkIntervalPhysiPlanTimezoneName,
+                                 pNode->timezoneName, sizeof(pNode->timezoneName));
     }
     if (TSDB_CODE_SUCCESS == code && pNode->timezoneName[0] != '\0') {
       code = nodesDecodeTimezoneNameInPlace(pNode->timezoneName,
@@ -5948,7 +5948,7 @@ static int32_t jsonToPhysiFillNode(const SJson* pJson, void* pObj) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     if (tjsonGetObjectItem(pJson, jkFillPhysiPlanTimezoneName) != NULL) {
-      code = tjsonGetStringValue(pJson, jkFillPhysiPlanTimezoneName, pNode->timezoneName);
+      code = tjsonGetStringValue1(pJson, jkFillPhysiPlanTimezoneName, pNode->timezoneName, sizeof(pNode->timezoneName));
     }
     if (TSDB_CODE_SUCCESS == code && pNode->timezoneName[0] != '\0') {
       code = nodesDecodeTimezoneNameInPlace(pNode->timezoneName, &pNode->timezone, &pNode->ownsTimezone);
@@ -9036,7 +9036,7 @@ static int32_t updateTagValueNodeToJson(const void* pObj, SJson* pJson) {
 static int32_t jsonToUpdateTagValueNode(const SJson* pJson, void* pObj) {
   SUpdateTagValueNode* pNode = (SUpdateTagValueNode*)pObj;
 
-  int32_t code = tjsonGetStringValue(pJson, jkTagValueTagName, pNode->tagName);
+  int32_t code = tjsonGetStringValue1(pJson, jkTagValueTagName, pNode->tagName, sizeof(pNode->tagName));
   if (TSDB_CODE_SUCCESS != code) {
     return code;
   }
@@ -9150,9 +9150,11 @@ static int32_t alterTableUpdateTagValClauseToJson(const void* pObj, SJson* pJson
 static int32_t jsonToAlterTableUpdateTagValClause(const SJson* pJson, void* pObj) {
   SAlterTableUpdateTagValClause* pNode = (SAlterTableUpdateTagValClause*)pObj;
 
-  int32_t code = tjsonGetStringValue(pJson, jkAlterTableUpdateTagValClauseDbName, pNode->dbName);
+  int32_t code = tjsonGetStringValue1(pJson, jkAlterTableUpdateTagValClauseDbName, pNode->dbName,
+                                      sizeof(pNode->dbName));
   if (TSDB_CODE_SUCCESS == code) {
-    code = tjsonGetStringValue(pJson, jkAlterTableUpdateTagValClauseTableName, pNode->tableName);
+    code = tjsonGetStringValue1(pJson, jkAlterTableUpdateTagValClauseTableName, pNode->tableName,
+                                sizeof(pNode->tableName));
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = jsonToNodeList(pJson, jkAlterTableUpdateTagValClauseList, &pNode->pTagList);
@@ -9246,8 +9248,8 @@ static int32_t jsonToOperatorNode(const SJson* pJson, void* pObj) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     if (tjsonGetObjectItem(pJson, jkOperatorTimezoneName) != NULL) {
-      code = tjsonGetStringValue(pJson, jkOperatorTimezoneName,
-                                 pNode->timezoneName);
+      code = tjsonGetStringValue1(pJson, jkOperatorTimezoneName,
+                                 pNode->timezoneName, sizeof(pNode->timezoneName));
     }
     if (TSDB_CODE_SUCCESS == code && pNode->timezoneName[0] != '\0') {
       code = nodesDecodeTimezoneNameInPlace(pNode->timezoneName,
@@ -14063,9 +14065,9 @@ static int32_t jsonToShowTableDistributedStmt(const SJson* pJson, void* pObj) {
 static int32_t jsonToShowValidateVirtualTableStmt(const SJson* pJson, void* pObj) {
   SShowValidateVirtualTable* pNode = (SShowValidateVirtualTable*)pObj;
 
-  int32_t code = tjsonGetStringValue(pJson, jkShowTableDistributedStmtDbName, pNode->dbName);
+  int32_t code = tjsonGetStringValue1(pJson, jkShowTableDistributedStmtDbName, pNode->dbName, sizeof(pNode->dbName));
   if (TSDB_CODE_SUCCESS == code) {
-    code = tjsonGetStringValue(pJson, jkShowTableDistributedStmtTableName, pNode->tableName);
+    code = tjsonGetStringValue1(pJson, jkShowTableDistributedStmtTableName, pNode->tableName, sizeof(pNode->tableName));
   }
   return code;
 }
