@@ -25161,7 +25161,19 @@ int32_t tDeserializeTableTSMAInfoReq(void *buf, int32_t bufLen, STableTSMAInfoRe
   tDecoderInit(&decoder, buf, bufLen);
 
   TAOS_CHECK_EXIT(tStartDecode(&decoder));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->name));
+  // name is a fixed-size array used as a NUL-terminated C string downstream (mndGetTSMA ->
+  // sdbAcquire -> strlen), so the wire payload must carry its NUL terminator. wireLen == 0 is
+  // rejected as well: for an empty encoding tDecodeBinary() yields a one-past-end pointer when
+  // the field is last in the message (CWE-125).
+  {
+    char*    pStr = NULL;
+    uint32_t wireLen = 0;
+    TAOS_CHECK_EXIT(tDecodeBinary(&decoder, (uint8_t**)&pStr, &wireLen));
+    if (wireLen == 0 || wireLen > sizeof(pReq->name) || pStr[wireLen - 1] != '\0') {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
+    TAOS_MEMCPY(pReq->name, pStr, wireLen);
+  }
   TAOS_CHECK_EXIT(tDecodeI8(&decoder, (uint8_t *)&pReq->fetchingWithTsmaName));
 
   tEndDecode(&decoder);
