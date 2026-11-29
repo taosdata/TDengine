@@ -15,6 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "mndCompact.h"
 #include "mndCompactDetail.h"
 #include "mndDb.h"
 #include "mndShow.h"
@@ -22,12 +23,71 @@
 
 #define MND_COMPACT_DETAIL_VER_NUMBER 1
 
+// A detail whose startTime (unit: ms) is older than this is not loaded from sdb.data: a compact or retention never
+// runs that long, so such rows are leftovers written by mistake by older versions.
+#define MND_COMPACT_DETAIL_KEEP_MS (10LL * 24 * 3600 * 1000)
+
+// Drop every detail entry(wrote by mistake) whose compact id has no SDB_COMPACT record. This only touches the local
+// memory (no trans, no raft, no per-row logs): every node applies the same rule. It runs in phase 2 of the load filter,
+// once the whole sdb.data is loaded, because SDB_COMPACT_DETAIL is read before SDB_COMPACT while loading, so the check
+// needs both tables complete.
+static int32_t mndDropOrphanCompactDetails(SSdb *pSdb) {
+  if (sdbGetSize(pSdb, SDB_COMPACT_DETAIL) == 0) return 0;
+
+  int32_t dropped = 0;
+  void   *pIter = NULL;
+  while (1) {
+    SCompactDetailObj *pDetail = NULL;
+    pIter = sdbFetch(pSdb, SDB_COMPACT_DETAIL, pIter, (void **)&pDetail);
+    if (pIter == NULL) break;
+
+    int32_t      id = pDetail->compactId;
+    SCompactObj *pCompact = sdbAcquire(pSdb, SDB_COMPACT, &id);
+    if (pCompact != NULL) {
+      sdbRelease(pSdb, pCompact);
+      sdbRelease(pSdb, pDetail);
+      continue;
+    }
+
+    // orphan: drop it right here; the iterator holds a reference of the node, so removing it is safe
+    SSdbRaw *pRaw = mndCompactDetailActionEncode(pDetail);
+    sdbRelease(pSdb, pDetail);
+    if (pRaw != NULL) {
+      if (sdbSetRawStatus(pRaw, SDB_STATUS_DROPPED) == 0 && sdbWriteWithoutFree(pSdb, pRaw) == 0) dropped++;
+      sdbFreeRaw(pRaw);
+    }
+  }
+  terrno = 0;
+
+  if (dropped > 0) mInfo("dropped %d orphan compact details", dropped);
+  return dropped;
+}
+
+// Load filter of SDB_COMPACT_DETAIL (see SdbLoadFilterFp). A detail older than MND_COMPACT_DETAIL_KEEP_MS is not
+// loaded at all, which keeps a huge leaked table out of memory. After the load (phase 2) the few rows that are left
+// are checked against SDB_COMPACT and the orphans are dropped; sdbReadFile then rewrites sdb.data. The age is judged
+// with the local clock, so a row right at the threshold may be kept by one node and skipped by another; a detail
+// only shows progress, so this does not matter.
+int32_t mndCompactDetailLoadFilter(SSdb *pSdb, SSdbRaw *pRaw, int32_t phase) {
+  if (phase == 2) {
+    return mndDropOrphanCompactDetails(pSdb);
+  }
+  if (phase != 1 || pRaw == NULL || pRaw->type != SDB_COMPACT_DETAIL) return 0;
+
+  SSdbRow *pRow = mndCompactDetailActionDecode(pRaw);
+  if (pRow == NULL) return 0;  // when anything is unclear, keep the record
+  int64_t startTime = ((SCompactDetailObj *)sdbGetRowObj(pRow))->startTime;
+  taosMemoryFree(pRow);
+  return startTime < taosGetTimestampMs() - MND_COMPACT_DETAIL_KEEP_MS ? 1 : 0;
+}
+
 int32_t mndInitCompactDetail(SMnode *pMnode) {
   mndAddShowRetrieveHandle(pMnode, TSDB_MGMT_TABLE_COMPACT_DETAIL, mndRetrieveCompactDetail);
 
   SSdbTable table = {
       .sdbType = SDB_COMPACT_DETAIL,
       .keyType = SDB_KEY_INT64,
+      .loadFilterFp = mndCompactDetailLoadFilter,
       .encodeFp = (SdbEncodeFp)mndCompactDetailActionEncode,
       .decodeFp = (SdbDecodeFp)mndCompactDetailActionDecode,
       .insertFp = (SdbInsertFp)mndCompactDetailActionInsert,
@@ -248,7 +308,7 @@ SSdbRow *mndCompactDetailActionDecode(SSdbRaw *pRaw) {
     goto OVER;
   }
 
-  pRow = sdbAllocRow(sizeof(SCompactObj));
+  pRow = sdbAllocRow(sizeof(SCompactDetailObj));
   if (pRow == NULL) {
     terrno = TSDB_CODE_OUT_OF_MEMORY;
     goto OVER;
@@ -277,7 +337,8 @@ SSdbRow *mndCompactDetailActionDecode(SSdbRaw *pRaw) {
 OVER:
   taosMemoryFreeClear(buf);
   if (terrno != TSDB_CODE_SUCCESS) {
-    mError("compact detail:%" PRId32 ", failed to decode from raw:%p since %s", pCompact->compactId, pRaw, terrstr());
+    mError("compact detail:%" PRId32 ", failed to decode from raw:%p since %s",
+           pCompact != NULL ? pCompact->compactId : -1, pRaw, terrstr());
     taosMemoryFreeClear(pRow);
     return NULL;
   }
@@ -303,6 +364,8 @@ int32_t mndCompactDetailActionUpdate(SSdb *pSdb, SCompactDetailObj *pOldCompact,
 
   pOldCompact->numberFileset = pNewCompact->numberFileset;
   pOldCompact->finished = pNewCompact->finished;
+  pOldCompact->progress = pNewCompact->progress;
+  pOldCompact->remainingTime = pNewCompact->remainingTime;
 
   return 0;
 }
