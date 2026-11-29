@@ -13669,8 +13669,29 @@ int32_t tDeserializeSMDropCgroupReq(void *buf, int32_t bufLen, SMDropCgroupReq *
   tDecoderInit(&decoder, buf, bufLen);
 
   TAOS_CHECK_EXIT(tStartDecode(&decoder));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->topic));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->cgroup));
+  // topic/cgroup are fixed-size arrays that mndProcessDropCgroupReq() uses as NUL-terminated C
+  // strings (snprintf("%s%s%s", cgroup, ":", topic), then mError/mInfo and strcmp() once the
+  // subscription is resolved), so each wire payload must carry its NUL terminator; otherwise that
+  // walk runs past the end of the struct (CWE-125). wireLen == 0 is rejected as well:
+  // tDecodeBinary() then yields a one-past-end pointer that must not be dereferenced.
+  {
+    char    *topicStr = NULL;
+    uint32_t topicWireLen = 0;
+    TAOS_CHECK_EXIT(tDecodeBinary(&decoder, (uint8_t **)&topicStr, &topicWireLen));
+    if (topicWireLen == 0 || topicWireLen > sizeof(pReq->topic) || topicStr[topicWireLen - 1] != '\0') {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
+    TAOS_MEMCPY(pReq->topic, topicStr, topicWireLen);
+  }
+  {
+    char    *cgroupStr = NULL;
+    uint32_t cgroupWireLen = 0;
+    TAOS_CHECK_EXIT(tDecodeBinary(&decoder, (uint8_t **)&cgroupStr, &cgroupWireLen));
+    if (cgroupWireLen == 0 || cgroupWireLen > sizeof(pReq->cgroup) || cgroupStr[cgroupWireLen - 1] != '\0') {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
+    TAOS_MEMCPY(pReq->cgroup, cgroupStr, cgroupWireLen);
+  }
   TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->igNotExists));
   if (!tDecodeIsEnd(&decoder)) {
     TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->force));
