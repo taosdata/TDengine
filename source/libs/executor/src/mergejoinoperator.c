@@ -2028,6 +2028,7 @@ void mJoinResetMergeCtx(SMJoinMergeCtx* pCtx) {
 }
 
 void mWinJoinResetWindowCache(SMJoinWindowCtx* pCtx, SMJoinWinCache* pCache) {
+  pCtx->hasWindow = false;
   pCache->outRowIdx = 0;
   pCache->rowNum = 0;
   pCache->grpIdx = 0;
