@@ -1299,6 +1299,7 @@ int32_t qExecTaskOpt(qTaskInfo_t tinfo, SArray* pResList, uint64_t* useconds, bo
   int64_t      st = taosGetTimestampUs();
   uint64_t     el = 0;
   bool         directBlock = pLocal != NULL && pLocal->directBlock;
+  bool         directAlignScan = directBlock && isVirtualAlignSeedScan(pTaskInfo->pRoot);
   bool         streamLocalBlock = directBlock && pLocal->putBlockFp != NULL;
 
   if (pTaskInfo->pOpParam && !pTaskInfo->paramSet) {
@@ -1394,6 +1395,11 @@ int32_t qExecTaskOpt(qTaskInfo_t tinfo, SArray* pResList, uint64_t* useconds, bo
     currentBytes += (int64_t)blockDataGetSize(p);
     QUERY_CHECK_CONDITION((p->info.rows > 0 || isEog), code, lino, _end, TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
 
+    if (directAlignScan) {
+      code = detachVirtualAlignScanBlock(pTaskInfo->pRoot, p);
+      QUERY_CHECK_CODE(code, lino, _end);
+    }
+
     if (streamLocalBlock) {
       bool continueExec = true;
       code = pLocal->putBlockFp(pLocal->putBlockParam, p, &continueExec);
@@ -1405,6 +1411,7 @@ int32_t qExecTaskOpt(qTaskInfo_t tinfo, SArray* pResList, uint64_t* useconds, bo
       }
     } else {
       void* tmp = taosArrayPush(pResList, &p);
+      if (!tmp && directAlignScan) blockDataDestroy(p);
       QUERY_CHECK_NULL(tmp, code, lino, _end, terrno);
     }
 

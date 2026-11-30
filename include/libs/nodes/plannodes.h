@@ -132,6 +132,13 @@ typedef enum EInterpMode {
 #define FQ_PUSHDOWN_JOIN            (1u << 5)
 #define FQ_PUSHDOWN_REQUIRED_FILTER (1u << 6)
 
+typedef enum EAlignSeedMode {
+  ALIGN_SEED_NONE = 0,
+  ALIGN_SEED_PREV = 1 << 0,
+  ALIGN_SEED_NEXT = 1 << 1,
+  ALIGN_SEED_BOTH = ALIGN_SEED_PREV | ALIGN_SEED_NEXT,
+} EAlignSeedMode;
+
 typedef struct SScanLogicNode {
   SLogicNode         node;
   SNodeList*         pScanCols;
@@ -162,6 +169,10 @@ typedef struct SScanLogicNode {
   SNodeList*         pDynamicScanFuncs;
   int32_t            dataRequired;
   ELastScanType      lastScanType;
+  bool           alignSourceRange;  // range derived with the timestamp predicate retained above TIME_ALIGN
+  uint8_t        alignSeedMode;
+  SArray*        pAlignSeedPrevCols;  // col_id_t, source or dynamic virtual column IDs
+  SArray*        pAlignSeedNextCols;
   int64_t            intervalLimit;  // per-table window prefix; zero disables pruning
   int64_t            interval;
   int64_t            offset;
@@ -935,6 +946,10 @@ typedef struct STableScanPhysiNode {
   double         ratio;
   int32_t        dataRequired;
   ELastScanType  lastScanType;
+  bool           alignSourceRange;  // range derived with the timestamp predicate retained above TIME_ALIGN
+  uint8_t        alignSeedMode;
+  SArray*        pAlignSeedPrevCols;  // col_id_t, source or dynamic virtual column IDs
+  SArray*        pAlignSeedNextCols;
   int64_t        intervalLimit;  // per-table window prefix; zero disables pruning
   SNodeList*     pDynamicScanFuncs;
   SNodeList*     pGroupTags;
@@ -963,6 +978,16 @@ typedef struct STableScanPhysiNode {
   bool           smallDataTsSort;
   bool           twoPassRescanSource;  // vtable two-pass: qworker keeps task/sink/reader alive for phase-2 rescan
 } STableScanPhysiNode;
+
+// A peer predating boundary reads needs every possible seed row. A dynamic
+// source also lacks the new precision-aware conversion for a bounded span.
+static inline STimeWindow nodesLegacyAlignScanRange(const STableScanPhysiNode* scan) {
+  STimeWindow range = scan->scanRange;
+  bool dynamicRange = scan->alignSourceRange && scan->scan.virtualStableScan;
+  if (dynamicRange || (scan->alignSeedMode & ALIGN_SEED_PREV)) range.skey = INT64_MIN;
+  if (dynamicRange || (scan->alignSeedMode & ALIGN_SEED_NEXT)) range.ekey = INT64_MAX;
+  return range;
+}
 
 typedef STableScanPhysiNode STableSeqScanPhysiNode;
 typedef STableScanPhysiNode STableMergeScanPhysiNode;

@@ -886,6 +886,198 @@ static int32_t doSetTagColumnData(STableScanBase* pTableScanInfo, SSDataBlock* p
   return code;
 }
 
+static void convertScanBlockTimestamps(const STableScanInfo* pTableScanInfo, SSDataBlock* pBlock) {
+  if (pTableScanInfo->outputTsPrecision <= TSDB_TIME_PRECISION_NANO) {
+    uint8_t srcPrecision = pTableScanInfo->srcPrecision;
+    uint8_t dstPrecision = pTableScanInfo->outputTsPrecision;
+    if (srcPrecision <= TSDB_TIME_PRECISION_NANO && srcPrecision != dstPrecision) {
+      for (int32_t colIdx = 0; colIdx < taosArrayGetSize(pBlock->pDataBlock); ++colIdx) {
+        SColumnInfoData* pCol = taosArrayGet(pBlock->pDataBlock, colIdx);
+        if (NULL == pCol || TSDB_DATA_TYPE_TIMESTAMP != pCol->info.type || NULL == pCol->pData) {
+          continue;
+        }
+        int64_t* pTimestamps = (int64_t*)pCol->pData;
+        for (int32_t row = 0; row < pBlock->info.rows; ++row) {
+          if (!colDataIsNull_s(pCol, row) && TSKEY_MIN != pTimestamps[row] && TSKEY_MAX != pTimestamps[row]) {
+            pTimestamps[row] = convertTimePrecision(pTimestamps[row], srcPrecision, dstPrecision);
+          }
+        }
+        pCol->info.precision = dstPrecision;
+      }
+    }
+  }
+}
+
+typedef struct SAlignSeedSlot {
+  int32_t slot;
+  col_id_t colId;
+  bool found;
+} SAlignSeedSlot;
+
+static bool alignSeedTracksId(const STableScanPhysiNode* node, col_id_t id, bool prev) {
+  SNode* expr = NULL;
+  FOREACH(expr, node->pAlignCols) {
+    const SColumnNode* col = (const SColumnNode*)expr;
+    if (col->colId == id && (col->alignMethod == ALIGN_METHOD_PREV) == prev) return true;
+  }
+  const SArray* ids = prev ? node->pAlignSeedPrevCols : node->pAlignSeedNextCols;
+  for (int32_t i = 0; i < taosArrayGetSize(ids); ++i) {
+    if (*(col_id_t*)taosArrayGet(ids, i) == id) return true;
+  }
+  return false;
+}
+
+static bool alignSeedTracksOrigin(const STableScanPhysiNode* node, const STableScanBase* base,
+                                  const SArray* map, col_id_t id, bool prev) {
+  if (!map) return alignSeedTracksId(node, id, prev);
+  for (int32_t i = 0; i < taosArrayGetSize(map); ++i) {
+    const SColIdSlotIdPair* pair = taosArrayGet(map, i);
+    if (pair->orgColId != id) continue;
+    for (int32_t j = 0; j < taosArrayGetSize(base->matchInfo.pList); ++j) {
+      const SColMatchItem* match = taosArrayGet(base->matchInfo.pList, j);
+      if (match->dstSlotId == pair->vtbSlotId && alignSeedTracksId(node, match->colId, prev)) return true;
+    }
+  }
+  return false;
+}
+
+// Storage only initializes the requested slots. Align outputs and pseudo columns
+// in the template can be variable-length and have no backing data yet.
+static int32_t appendAlignSeedRow(const SQueryTableDataCond* cond, SSDataBlock* dst,
+                                  const SSDataBlock* src, int32_t row) {
+  int32_t out = dst->info.rows;
+  for (int32_t slot = 0; slot < taosArrayGetSize(dst->pDataBlock); ++slot) {
+    colDataSetNULL(taosArrayGet(dst->pDataBlock, slot), out);
+  }
+  for (int32_t i = 0; i < cond->numOfCols; ++i) {
+    int32_t slot = cond->pSlotList ? cond->pSlotList[i] : i;
+    const SColumnInfoData* col = taosArrayGet(src->pDataBlock, slot);
+    if (!colDataIsNull_s(col, row)) {
+      SColumnInfoData* target = taosArrayGet(dst->pDataBlock, slot);
+      TAOS_CHECK_RETURN(colDataSetVal(target, out, colDataGetData(col, row), false));
+    }
+  }
+  ++dst->info.rows;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t collectAlignSeedRows(STableScanBase* seed, SExecTaskInfo* task, SSDataBlock* tmp,
+                                    SArray* slots, SSDataBlock* result) {
+  TsdReader* api = &seed->readerAPI;
+  int32_t remaining = taosArrayGetSize(slots);
+  while (remaining > 0 && !isTaskKilled(task)) {
+    bool next = false;
+    TAOS_CHECK_RETURN(api->tsdNextDataBlock(seed->dataReader, &next));
+    if (!next) break;
+    bool complete = false;
+    int64_t sourceRows = 0;
+    int32_t code = doLoadBlockSMA(seed, tmp, task, TSD_READER_BLOCK_SMA_MODE_LAST_NULL_ONLY,
+                                  &complete, &sourceRows, NULL);
+    bool skip = tmp->pBlockAgg != NULL && sourceRows > 0;
+    for (int32_t i = 0; skip && i < taosArrayGetSize(slots); ++i) {
+      SAlignSeedSlot* track = taosArrayGet(slots, i);
+      SColumnDataAgg* agg = &tmp->pBlockAgg[track->slot];
+      skip = track->found || (agg->colId == track->colId && agg->numOfNull == sourceRows);
+    }
+    if (skip || code) {
+      api->tsdReaderReleaseDataBlock(seed->dataReader);
+      if (code) return code;
+      continue;
+    }
+    SSDataBlock* block = NULL;
+    TAOS_CHECK_RETURN(api->tsdReaderRetrieveDataBlock(seed->dataReader, &block));
+    if (!block) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    for (int32_t row = 0; row < block->info.rows && remaining > 0; ++row) {
+      bool keep = false;
+      for (int32_t i = 0; i < taosArrayGetSize(slots); ++i) {
+        SAlignSeedSlot* track = taosArrayGet(slots, i);
+        SColumnInfoData* col = taosArrayGet(block->pDataBlock, track->slot);
+        if (!track->found && !colDataIsNull_s(col, row)) {
+          track->found = true;
+          --remaining;
+          keep = true;
+        }
+      }
+      if (keep) TAOS_CHECK_RETURN(appendAlignSeedRow(&seed->cond, result, block, row));
+    }
+    seed->readRecorder.checkRows += block->info.rows;
+  }
+  return isTaskKilled(task) ? task->code : TSDB_CODE_SUCCESS;
+}
+
+// The storage reader returns rows in seek order, including composite keys.
+// Reverse only the selected rows when emitting a seed before the main window.
+static int32_t fetchAlignBoundarySeedBlock(SOperatorInfo* op, STableScanBase* base, SQueryTableDataCond* cond,
+                                           STableKeyInfo key, SSDataBlock* shape, const SArray* map,
+                                           STimeWindow window, bool before, SSDataBlock** output) {
+  *output = NULL;
+  const STableScanPhysiNode* node = op->pPhyNode;
+  bool prev = (cond->order == TSDB_ORDER_ASC) == before;
+  if (!(node->alignSeedMode & (prev ? ALIGN_SEED_PREV : ALIGN_SEED_NEXT)) ||
+      window.skey > window.ekey || (prev ? window.skey == TSKEY_MIN : window.ekey == TSKEY_MAX)) {
+    return TSDB_CODE_SUCCESS;
+  }
+  STableScanBase seed = {.readerAPI = base->readerAPI, .cond = *cond, .readHandle = base->readHandle};
+  seed.cond.twindows = prev ? (STimeWindow){TSKEY_MIN, window.skey - 1} : (STimeWindow){window.ekey + 1, TSKEY_MAX};
+  seed.cond.order = prev ? TSDB_ORDER_DESC : TSDB_ORDER_ASC;
+  seed.cond.type = TIMEWINDOW_RANGE_CONTAINED;
+  seed.cond.notLoadData = false;
+  seed.cond.blockRowLimit = 0;
+  seed.cond.mainFirst = false;
+  seed.cond.lastScanType = LAST_SCAN_NONE;
+  SArray* slots = taosArrayInit(1, sizeof(SAlignSeedSlot));
+  if (!slots) return terrno;
+  SSDataBlock* tmp = NULL;
+  SSDataBlock* rows = NULL;
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t tsSlot = -1;
+  for (int32_t i = 0; i < cond->numOfCols; ++i) {
+    SAlignSeedSlot track = {.slot = cond->pSlotList ? cond->pSlotList[i] : i, .colId = cond->colList[i].colId};
+    if (cond->colList[i].colId == PRIMARYKEY_TIMESTAMP_COL_ID) tsSlot = track.slot;
+    if (alignSeedTracksOrigin(node, base, map, cond->colList[i].colId, prev) &&
+        !taosArrayPush(slots, &track)) { code = terrno; goto _end; }
+  }
+  if (taosArrayGetSize(slots) == 0) goto _end;
+  code = createOneDataBlock(shape, false, &tmp);
+  if (!code) code = createOneDataBlock(shape, false, &rows);
+  if (!code) code = blockDataEnsureCapacity(rows, taosArrayGetSize(slots));
+  if (code) goto _end;
+  taosRLockLatch(&op->pTaskInfo->lock);
+  code = seed.readerAPI.tsdReaderOpen(base->readHandle.vnode, &seed.cond, &key, 1, tmp,
+                                      (void**)&seed.dataReader, GET_TASKID(op->pTaskInfo), NULL);
+  taosRUnLockLatch(&op->pTaskInfo->lock);
+  if (code) goto _end;
+  cond->endVersion = seed.cond.endVersion;
+  code = collectAlignSeedRows(&seed, op->pTaskInfo, tmp, slots, rows);
+  if (code || rows->info.rows == 0) goto _end;
+  if (before && rows->info.rows > 1) {
+    SSDataBlock* reversed = NULL;
+    code = createOneDataBlock(rows, false, &reversed);
+    if (!code) code = blockDataEnsureCapacity(reversed, rows->info.rows);
+    for (int32_t i = rows->info.rows - 1; !code && i >= 0; --i) code = blockDataMergeNRows(reversed, rows, i, 1);
+    blockDataDestroy(rows);
+    rows = reversed;
+    if (code) goto _end;
+  }
+  rows->info.id.uid = key.uid;
+  rows->info.id.groupId = key.groupId;
+  rows->info.id.baseGId = key.baseGId;
+  rows->info.dataLoad = 1;
+  code = blockDataUpdateTsWindow(rows, tsSlot);
+  if (!code && !map && !node->pAlignCols) code = doSetTagColumnData(base, rows, op->pTaskInfo, rows->info.rows);
+  if (!code) { *output = rows; rows = NULL; }
+_end:
+  if (seed.dataReader) {
+    seed.readerAPI.tsdReaderSetExecInfo(seed.dataReader, &base->readRecorder);
+    base->readRecorder.checkRows += seed.readRecorder.checkRows;
+    seed.readerAPI.tsdReaderClose(seed.dataReader);
+  }
+  blockDataDestroy(tmp);
+  blockDataDestroy(rows);
+  taosArrayDestroy(slots);
+  return code;
+}
+
 bool applyLimitOffset(SLimitInfo* pLimitInfo, SSDataBlock* pBlock, SExecTaskInfo* pTaskInfo) {
   SLimit*     pLimit = &pLimitInfo->limit;
   const char* id = GET_TASKID(pTaskInfo);
@@ -2150,6 +2342,54 @@ int32_t scanTestSetTableScanBlockGroupId(const STableScanInfo* pInfo, SSDataBloc
 }
 #endif
 
+bool isVirtualAlignSeedScan(const SOperatorInfo* op) {
+  if (op->operatorType != QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN || !op->pPhyNode) return false;
+  const STableScanPhysiNode* node = op->pPhyNode;
+  return node->alignSeedMode && !node->pAlignCols;
+}
+
+static int32_t rotateTableScanResultBlock(SOperatorInfo* op, bool rebindReader) {
+  STableScanInfo* info = op->info;
+  SSDataBlock* block = info->pResBlock;
+  SSDataBlock* next = NULL;
+  int32_t code = block->recycleEnabled ? createOneDataBlockFromRecycle(block, &next, NULL)
+                                       : createOneDataBlock(block, false, &next);
+  TAOS_CHECK_RETURN(code);
+  code = blockDataEnsureCapacity(next, op->resultInfo.capacity);
+  if (code == TSDB_CODE_SUCCESS && rebindReader && info->base.dataReader) {
+    code = op->pTaskInfo->storageAPI.tsdReader.tsdReaderSetDatablock(info->base.dataReader, next);
+  }
+  if (code != TSDB_CODE_SUCCESS) {
+    blockDataDestroy(next);
+    return code;
+  }
+  next->recycleEnabled = block->recycleEnabled;
+  info->pResBlock = next;
+  return TSDB_CODE_SUCCESS;
+}
+
+// The local sink can release the block as soon as it is published. Drop only
+// the reference to the final output; a remapped seed's input stays scan-owned.
+int32_t detachVirtualAlignScanBlock(SOperatorInfo* op, SSDataBlock* block) {
+  STableScanInfo* info = op->info;
+  if (block == info->pBoundaryBlock) {
+    info->pBoundaryBlock = NULL;
+  } else if (block == info->pVstbOutputBlock) {
+    info->pVstbOutputBlock = NULL;
+  } else if (block == info->pResBlock) {
+    if (info->pBatchColMap) {
+      // The batch scanner builds the next result from the next source schema.
+      info->pResBlock = NULL;
+    } else {
+      // A dynamic seed scan binds its reader immediately before each main read.
+      return rotateTableScanResultBlock(op, info->pVtbAlignSeedStates == NULL);
+    }
+  } else {
+    return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t doTableScanImplNext(SOperatorInfo* pOperator, SSDataBlock** ppRes) {
   int32_t         code = TSDB_CODE_SUCCESS;
   int32_t         lino = 0;
@@ -2166,33 +2406,10 @@ static int32_t doTableScanImplNext(SOperatorInfo* pOperator, SSDataBlock** ppRes
   // asking the reader for the next block; otherwise tsdb would refill the
   // same object while the interval operator is still consuming it.
   if (pTaskInfo->localFetch.directBlock && pOperator->status != OP_EXEC_DONE && pBlock != NULL &&
-      pBlock->info.rows > 0) {
-    SSDataBlock* pNextBlock = NULL;
-    bool          reused = false;
-    // SMA and other non-recyclable blocks retain the original allocation
-    // path. Only raw direct-block outputs may touch the recycle stack.
-    if (pBlock->recycleEnabled) {
-      code = createOneDataBlockFromRecycle(pBlock, &pNextBlock, &reused);
-    } else {
-      code = createOneDataBlock(pBlock, false, &pNextBlock);
-    }
+      pBlock->info.rows > 0 && !(pTaskInfo->pRoot == pOperator && isVirtualAlignSeedScan(pOperator))) {
+    code = rotateTableScanResultBlock(pOperator, true);
     QUERY_CHECK_CODE(code, lino, _end);
-    code = blockDataEnsureCapacity(pNextBlock, pOperator->resultInfo.capacity);
-    if (code != TSDB_CODE_SUCCESS) {
-      blockDataDestroy(pNextBlock);
-      QUERY_CHECK_CODE(code, lino, _end);
-    }
-    if (pTableScanInfo->base.dataReader != NULL) {
-      code = pAPI->tsdReader.tsdReaderSetDatablock(pTableScanInfo->base.dataReader, pNextBlock);
-      if (code != TSDB_CODE_SUCCESS) {
-        blockDataDestroy(pNextBlock);
-        QUERY_CHECK_CODE(code, lino, _end);
-      }
-    }
-    // Mark only raw direct-block outputs for the lock-free recycle path. SMA
-    // results keep their original ownership and cleanup behavior.
-    pNextBlock->recycleEnabled = pBlock->recycleEnabled;
-    pTableScanInfo->pResBlock = pBlock = pNextBlock;
+    pBlock = pTableScanInfo->pResBlock;
   }
 
   pBlock->info.dataLoad = false;
@@ -2268,25 +2485,7 @@ static int32_t doTableScanImplNext(SOperatorInfo* pOperator, SSDataBlock** ppRes
       pBlock->info.id.uid = (uint64_t)tableIndex;
     }
 
-    if (pTableScanInfo->outputTsPrecision <= TSDB_TIME_PRECISION_NANO) {
-      uint8_t srcPrecision = pTableScanInfo->srcPrecision;
-      uint8_t dstPrecision = pTableScanInfo->outputTsPrecision;
-      if (srcPrecision <= TSDB_TIME_PRECISION_NANO && srcPrecision != dstPrecision) {
-        for (int32_t colIdx = 0; colIdx < taosArrayGetSize(pBlock->pDataBlock); ++colIdx) {
-          SColumnInfoData* pCol = taosArrayGet(pBlock->pDataBlock, colIdx);
-          if (NULL == pCol || TSDB_DATA_TYPE_TIMESTAMP != pCol->info.type || NULL == pCol->pData) {
-            continue;
-          }
-          int64_t* pTimestamps = (int64_t*)pCol->pData;
-          for (int32_t row = 0; row < pBlock->info.rows; ++row) {
-            if (!colDataIsNull_s(pCol, row) && TSKEY_MIN != pTimestamps[row] && TSKEY_MAX != pTimestamps[row]) {
-              pTimestamps[row] = convertTimePrecision(pTimestamps[row], srcPrecision, dstPrecision);
-            }
-          }
-          pCol->info.precision = dstPrecision;
-        }
-      }
-    }
+    convertScanBlockTimestamps(pTableScanInfo, pBlock);
     if (pTaskInfo->localFetch.directBlock) {
       pBlock->recycleEnabled = canRecycleRawDirectBlock(pOperator, pBlock);
     }
@@ -3028,6 +3227,66 @@ static int32_t restoreVtableReaderLimit(SOperatorInfo* pOperator, uint64_t uid,
   return TSDB_CODE_SUCCESS;
 }
 
+typedef enum {
+  ALIGN_BEFORE_SEED,
+  ALIGN_MAIN_PENDING,
+  ALIGN_MAIN_RUNNING,
+  ALIGN_SEED_DONE,
+} EAlignSourcePhase;
+
+typedef struct {
+  STimeWindow window;
+  int64_t endVersion;
+  EAlignSourcePhase phase;
+} SAlignSourceState;
+
+#if defined(BUILD_TEST)
+int32_t scanTestAddPendingAlignSource(SHashObj* states, uint64_t uid, STimeWindow window) {
+  SAlignSourceState state = {.window = window, .phase = ALIGN_MAIN_PENDING};
+  return taosHashPut(states, &uid, sizeof(uid), &state, sizeof(state));
+}
+#endif
+
+static int32_t readVirtualAlignSeed(SOperatorInfo* op, STableKeyInfo key, STimeWindow window, bool before,
+                                    SSDataBlock** result) {
+  STableScanInfo* info = op->info;
+  blockDataDestroy(info->pBoundaryBlock);
+  info->pBoundaryBlock = NULL;
+  TAOS_CHECK_RETURN(fetchAlignBoundarySeedBlock(op, &info->base, &info->base.cond, key, info->pResBlock,
+                                                info->pBlockColMap, window, before, &info->pBoundaryBlock));
+  *result = info->pBoundaryBlock;
+  if (*result) {
+    convertScanBlockTimestamps(info, *result);
+    (*result)->info.scanFlag = info->base.scanFlag;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t openPendingAlignReader(SOperatorInfo* op, SAlignSourceState* state, uint64_t uid) {
+  STableScanInfo* info = op->info;
+  STableScanBase* base = &info->base;
+  int32_t num = 0;
+  STableKeyInfo* tables = NULL;
+  TAOS_CHECK_RETURN(deactivateTableScanReader(base));
+  base->cond.twindows = state->window;
+  base->cond.endVersion = state->endVersion;
+  taosRLockLatch(&op->pTaskInfo->lock);
+  int32_t code = doInitReader(info, op->pTaskInfo, &num, &tables);
+  taosRUnLockLatch(&op->pTaskInfo->lock);
+  if (code) return code;
+  code = taosHashPut(info->readerCache, &uid, sizeof(uid), &base->dataReader, POINTER_BYTES);
+  if (code != TSDB_CODE_SUCCESS) {
+    (void)closeTableScanReader(base);
+    return code;
+  }
+  state->phase = ALIGN_MAIN_RUNNING;
+  state->endVersion = base->cond.endVersion;
+  info->newReader = true;
+  info->currentGroupId = -1;
+  op->status = OP_OPENED;
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t createVTableScanInfoFromParam(SOperatorInfo* pOperator) {
   int32_t                  code = 0;
   int32_t                  lino = 0;
@@ -3245,7 +3504,26 @@ static int32_t createVTableScanInfoFromParam(SOperatorInfo* pOperator) {
     pInfo->pResBlock = NULL;
   }
 
-  if (isNewScanParam(pParam)) {
+  const STableScanPhysiNode* node = pOperator->pPhyNode;
+  SAlignSourceState* state = NULL;
+  if (node->alignSeedMode) {
+    if (!pInfo->pVtbAlignSeedStates) {
+      pInfo->pVtbAlignSeedStates = taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);
+      QUERY_CHECK_NULL(pInfo->pVtbAlignSeedStates, code, lino, _return, terrno);
+    }
+    if (isNewScanParam(pParam)) {
+      SAlignSourceState initial = {.phase = ALIGN_BEFORE_SEED};
+      code = taosHashPut(pInfo->pVtbAlignSeedStates, &pUid, sizeof(pUid), &initial, sizeof(initial));
+      QUERY_CHECK_CODE(code, lino, _return);
+    }
+    state = taosHashGet(pInfo->pVtbAlignSeedStates, &pUid, sizeof(pUid));
+    QUERY_CHECK_NULL(state, code, lino, _return, TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
+  }
+  if (state && state->phase != ALIGN_BEFORE_SEED) {
+    pInfo->base.cond.twindows = state->window;
+    pInfo->base.cond.endVersion = state->endVersion;
+    setVtableScanPrecisions(pInfo, pOrgTbInfo);
+  } else if (isNewScanParam(pParam)) {
     if (pParam->window.skey == INT64_MAX && pParam->window.ekey == INT64_MIN) {
       pInfo->base.cond.twindows.skey = pInfo->base.orgCond.twindows.skey;
       pInfo->base.cond.twindows.ekey = pInfo->base.orgCond.twindows.ekey;
@@ -3254,15 +3532,20 @@ static int32_t createVTableScanInfoFromParam(SOperatorInfo* pOperator) {
       pInfo->base.cond.twindows.ekey = pParam->window.ekey;
     }
     setVtableScanPrecisions(pInfo, pOrgTbInfo);
-    if (pInfo->srcPrecision <= TSDB_TIME_PRECISION_NANO &&
+    if (!isEmptyQueryTimeWindow(&pInfo->base.cond.twindows) &&
+        pInfo->srcPrecision <= TSDB_TIME_PRECISION_NANO &&
         pInfo->vtablePrecision <= TSDB_TIME_PRECISION_NANO &&
         pInfo->srcPrecision != pInfo->vtablePrecision) {
       STimeWindow* pWindow = &pInfo->base.cond.twindows;
       if (TSKEY_MIN != pWindow->skey && TSKEY_MAX != pWindow->skey) {
-        pWindow->skey = convertTimePrecision(pWindow->skey, pInfo->vtablePrecision, pInfo->srcPrecision);
+        pWindow->skey = ((const STableScanPhysiNode*)pOperator->pPhyNode)->alignSourceRange
+                            ? convertTimeAlignBound(pWindow->skey, pInfo->vtablePrecision, pInfo->srcPrecision, false)
+                            : convertTimePrecision(pWindow->skey, pInfo->vtablePrecision, pInfo->srcPrecision);
       }
       if (TSKEY_MIN != pWindow->ekey && TSKEY_MAX != pWindow->ekey) {
-        pWindow->ekey = convertTimePrecision(pWindow->ekey, pInfo->vtablePrecision, pInfo->srcPrecision);
+        pWindow->ekey = ((const STableScanPhysiNode*)pOperator->pPhyNode)->alignSourceRange
+                            ? convertTimeAlignBound(pWindow->ekey, pInfo->vtablePrecision, pInfo->srcPrecision, true)
+                            : convertTimePrecision(pWindow->ekey, pInfo->vtablePrecision, pInfo->srcPrecision);
       }
     }
   } else {
@@ -3305,6 +3588,28 @@ static int32_t createVTableScanInfoFromParam(SOperatorInfo* pOperator) {
       pInfo->base.orgCond.blockRowLimit : 0;
 
   void** reader = taosHashGet(pInfo->readerCache, &pUid, sizeof(uint64_t));
+  bool emptyWindow = pInfo->base.cond.type == TIMEWINDOW_RANGE_CONTAINED &&
+                     isEmptyQueryTimeWindow(&pInfo->base.cond.twindows);
+  if (emptyWindow || (state && state->phase == ALIGN_BEFORE_SEED)) {
+    if (reader) {
+      if (*reader == pInfo->base.dataReader) {
+        code = closeTableScanReader(&pInfo->base);
+        QUERY_CHECK_CODE(code, lino, _return);
+      } else {
+        pAPI->tsdReader.tsdReaderClose(*reader);
+      }
+      code = taosHashRemove(pInfo->readerCache, &pUid, sizeof(pUid));
+      QUERY_CHECK_CODE(code, lino, _return);
+    }
+    if (state) {
+      state->window = pInfo->base.cond.twindows;
+      state->endVersion = pInfo->base.cond.endVersion;
+    }
+  }
+  if (emptyWindow || (state && state->phase != ALIGN_MAIN_RUNNING)) {
+    pOperator->status = OP_OPENED;
+    goto _return;
+  }
   if (reader) {
     if (isNewScanParam(pParam)) {
       if (*reader == pInfo->base.dataReader) {
@@ -4087,27 +4392,35 @@ static int32_t doVstbSingleDynamicTableScanNext(SOperatorInfo* pOperator, SSData
   STableScanInfo*          pInfo = pOperator->info;
   SExecTaskInfo*           pTaskInfo = pOperator->pTaskInfo;
   SStorageAPI*             pAPI = &pTaskInfo->storageAPI;
-  STableScanOperatorParam* pParam = (STableScanOperatorParam*)pOperator->pOperatorGetParam->value;
-
-  QRY_PARAM_CHECK(ppRes);
-  qTrace("%s call", __FUNCTION__);
-
-  code = createVTableScanInfoFromParam(pOperator);
-  freeOperatorParam(pOperator->pOperatorGetParam, OP_GET_PARAM);
-  pOperator->pOperatorGetParam = NULL;
-
-  QUERY_CHECK_CODE(code, lino, _end);
-
   SSDataBlock* result = NULL;
-  if (isEmptyQueryTimeWindow(&pInfo->base.cond.twindows) && pInfo->base.cond.type == TIMEWINDOW_RANGE_CONTAINED) {
-    (*ppRes) = result;
-    return code;
+  QRY_PARAM_CHECK(ppRes);
+  if (pOperator->pOperatorGetParam) {
+    code = createVTableScanInfoFromParam(pOperator);
+    freeOperatorParam(pOperator->pOperatorGetParam, OP_GET_PARAM);
+    pOperator->pOperatorGetParam = NULL;
+    QUERY_CHECK_CODE(code, lino, _end);
   }
-
-  // The preceding result block is detached from the cached reader before it is
-  // returned to the parent.  A new dynamic parameter may reopen or reuse that
-  // reader, so always bind the freshly-created result block at the ownership
-  // boundary immediately before scanning.
+  STableKeyInfo* key = taosArrayGet(pInfo->base.pTableListInfo->pTableList, 0);
+  QUERY_CHECK_NULL(key, code, lino, _end, TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
+  SAlignSourceState* state = taosHashGet(pInfo->pVtbAlignSeedStates, &key->uid, sizeof(key->uid));
+  const STimeWindow* window = state ? &state->window : &pInfo->base.cond.twindows;
+  if ((state && state->phase == ALIGN_SEED_DONE) ||
+      (pInfo->base.cond.type == TIMEWINDOW_RANGE_CONTAINED && isEmptyQueryTimeWindow(window))) {
+    *ppRes = NULL;
+    return state ? taosHashRemove(pInfo->pVtbAlignSeedStates, &key->uid, sizeof(key->uid)) : TSDB_CODE_SUCCESS;
+  }
+  if (state && state->phase == ALIGN_BEFORE_SEED) {
+    code = readVirtualAlignSeed(pOperator, *key, state->window, true, &result);
+    QUERY_CHECK_CODE(code, lino, _end);
+    state->endVersion = pInfo->base.cond.endVersion;
+    state->phase = ALIGN_MAIN_PENDING;
+    if (result) goto publish;
+  }
+  if (state && state->phase == ALIGN_MAIN_PENDING) {
+    code = openPendingAlignReader(pOperator, state, key->uid);
+    QUERY_CHECK_CODE(code, lino, _end);
+  }
+  // A dynamic parameter may reuse a cached reader with a different result block.
   code = pAPI->tsdReader.tsdReaderSetDatablock(pInfo->base.dataReader, pInfo->pResBlock);
   QUERY_CHECK_CODE(code, lino, _end);
 
@@ -4115,6 +4428,7 @@ static int32_t doVstbSingleDynamicTableScanNext(SOperatorInfo* pOperator, SSData
       pInfo->base.limitInfo.numOfOutputRows >= pInfo->base.limitInfo.limit.limit) {
     setOperatorCompleted(pOperator);
   } else if (pInfo->newReader) {
+    pInfo->newReader = false;
     code = startNextGroupScan(pOperator, &result);
     QUERY_CHECK_CODE(code, lino, _end);
   } else {
@@ -4122,6 +4436,44 @@ static int32_t doVstbSingleDynamicTableScanNext(SOperatorInfo* pOperator, SSData
     QUERY_CHECK_CODE(code, lino, _end);
   }
 
+  if (result && state) {
+    // A later request may replace the source buffer or switch to another cached reader.
+    code = pAPI->tsdReader.tsdReaderSetDatablock(pInfo->base.dataReader, NULL);
+    QUERY_CHECK_CODE(code, lino, _end);
+  }
+  if (!result) {
+    STableKeyInfo *keyInfo = taosArrayGet(pInfo->base.pTableListInfo->pTableList, 0);
+    QUERY_CHECK_NULL(keyInfo, code, lino, _end, terrno)
+
+    void** reader = taosHashGet(pInfo->readerCache, &keyInfo->uid, sizeof(uint64_t));
+    if (reader) {
+      if (*reader == pInfo->base.dataReader) {
+        code = pAPI->tsdReader.tsdReaderSetDatablock(pInfo->base.dataReader, NULL);
+        QUERY_CHECK_CODE(code, lino, _end);
+        code = closeTableScanReader(&pInfo->base);
+        QUERY_CHECK_CODE(code, lino, _end);
+      } else if (pAPI->tsdReader.tsdReaderClose) {
+        pAPI->tsdReader.tsdReaderClose(*reader);
+      }
+    }
+
+    code = taosHashRemove(pInfo->readerCache, &keyInfo->uid, sizeof(uint64_t));
+    QUERY_CHECK_CODE(code, lino, _end);
+    if (state) {
+      state->phase = ALIGN_SEED_DONE;
+      code = readVirtualAlignSeed(pOperator, *key, state->window, false, &result);
+      QUERY_CHECK_CODE(code, lino, _end);
+      if (result) pOperator->status = OP_OPENED;
+      else {
+        code = taosHashRemove(pInfo->pVtbAlignSeedStates, &key->uid, sizeof(key->uid));
+        QUERY_CHECK_CODE(code, lino, _end);
+      }
+    }
+    blockDataDestroy(pInfo->pResBlock);
+    pInfo->pResBlock = NULL;
+  }
+publish:
+  *ppRes = NULL;
   if (result) {
     SSDataBlock* res = NULL;
     pInfo->lastTimeWindow.skey = result->info.window.skey;
@@ -4143,12 +4495,12 @@ static int32_t doVstbSingleDynamicTableScanNext(SOperatorInfo* pOperator, SSData
       code = createOneDataBlockWithTwoBlock(result, pInfo->pOrgBlock, pInfo->pBlockColMap, &res);
       QUERY_CHECK_CODE(code, lino, _end);
 
+      pInfo->pVstbOutputBlock = res;
       if (pInfo->cachedTagList && taosArrayGetSize(pInfo->cachedTagList) > 0) {
         code = setTagValFromTagList(pOperator, res);
         QUERY_CHECK_CODE(code, lino, _end);
       }
 
-      pInfo->pVstbOutputBlock = res;
       (*ppRes) = res;
     } else {
       if (pInfo->cachedTagList) {
@@ -4157,28 +4509,8 @@ static int32_t doVstbSingleDynamicTableScanNext(SOperatorInfo* pOperator, SSData
       }
       (*ppRes) = result;
     }
-  } else {
-    STableKeyInfo *keyInfo = taosArrayGet(pInfo->base.pTableListInfo->pTableList, 0);
-    QUERY_CHECK_NULL(keyInfo, code, lino, _end, terrno)
-
-    blockDataDestroy(pInfo->pResBlock);
-    pInfo->pResBlock = NULL;
-
-    void** reader = taosHashGet(pInfo->readerCache, &keyInfo->uid, sizeof(uint64_t));
-    if (reader) {
-      if (*reader == pInfo->base.dataReader) {
-        code = pAPI->tsdReader.tsdReaderSetDatablock(pInfo->base.dataReader, NULL);
-        QUERY_CHECK_CODE(code, lino, _end);
-        code = closeTableScanReader(&pInfo->base);
-        QUERY_CHECK_CODE(code, lino, _end);
-      } else if (pAPI->tsdReader.tsdReaderClose) {
-        pAPI->tsdReader.tsdReaderClose(*reader);
-      }
-    }
-
-    code = taosHashRemove(pInfo->readerCache, &keyInfo->uid, sizeof(uint64_t));
-    QUERY_CHECK_CODE(code, lino, _end);
   }
+
 _end:
   if (code) {
     qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
@@ -4403,6 +4735,17 @@ _end:
   return code;
 }
 
+static int32_t rewindTwoPassScan(SOperatorInfo* op) {
+  STableScanInfo* info = op->info;
+  info->scanTimes = 0;
+  TAOS_CHECK_RETURN(resetScanReaderWindow(&info->base, &op->pTaskInfo->storageAPI.tsdReader));
+  info->staticSeedPhase = ALIGN_BEFORE_SEED;
+  op->status = OP_OPENED;
+  freeOperatorParam(op->pOperatorGetParam, OP_GET_PARAM);
+  op->pOperatorGetParam = NULL;
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t doTableScanNextRaw(SOperatorInfo* pOperator, SSDataBlock** ppRes) {
   int32_t         code = TSDB_CODE_SUCCESS;
   int32_t         lino = 0;
@@ -4424,12 +4767,8 @@ static int32_t doTableScanNextRaw(SOperatorInfo* pOperator, SSDataBlock** ppRes)
     if (type == DYN_TYPE_TWO_PASS_RESCAN) {
       // vtable two-pass phase-2 rescan: reuse the phase-1 reader (tsdReaderResetStatus keeps
       // pReadSnap/verRange -- version-stable), rewind cursor, then rescan via the normal path below.
-      pInfo->scanTimes = 0;
-      code = resetScanReaderWindow(&pInfo->base, &pAPI->tsdReader);
+      code = rewindTwoPassScan(pOperator);
       QUERY_CHECK_CODE(code, lino, _end);
-      pOperator->status = OP_OPENED;
-      freeOperatorParam(pOperator->pOperatorGetParam, OP_GET_PARAM);
-      pOperator->pOperatorGetParam = NULL;
     } else {
       code = doDynamicTableScanNext(pOperator, type, ppRes);
       QUERY_CHECK_CODE(code, lino, _end);
@@ -4588,6 +4927,53 @@ static int32_t doTableScanNextWithConstGroupKey(SOperatorInfo* pOperator, SSData
 // run the align stage over them, and publish the held block only when no NEXT
 // column is still pending.  WHERE is evaluated on the published block, i.e.
 // after interpolation, as required by the table-function semantics.
+static int32_t seedPhysicalSeries(SOperatorInfo* op, STableScanBase* base, SQueryTableDataCond* cond,
+                                  SAlignStage* stage, SSDataBlock* shape, uint64_t uid, int8_t phase,
+                                  bool before) {
+  const STableScanPhysiNode* node = op->pPhyNode;
+  if (!node->alignSeedMode) return TSDB_CODE_SUCCESS;
+  if (before ? alignStageSeriesStarted(stage, uid, phase) : !alignStageSeriesHasPending(stage, uid)) {
+    return TSDB_CODE_SUCCESS;
+  }
+  STableKeyInfo key = {.uid = uid};
+  SSDataBlock* seed = NULL;
+  int32_t code = fetchAlignBoundarySeedBlock(op, base, cond, key, shape, NULL, node->scanRange, before, &seed);
+  if (!code && seed) {
+    code = before ? alignStageSeedForward(stage, uid, phase, seed) : alignStageResolvePending(stage, uid, phase, seed);
+  }
+  blockDataDestroy(seed);
+  return code;
+}
+
+static int32_t finishPhysicalSeeds(SOperatorInfo* op, STableScanBase* base, SAlignStage* stage, SSDataBlock* shape,
+                                   int8_t order, int8_t phase) {
+  SQueryTableDataCond cond = base->cond;
+  cond.order = order;
+  const STableScanPhysiNode* node = op->pPhyNode;
+  if (!(node->alignSeedMode & (order == TSDB_ORDER_ASC ? ALIGN_SEED_NEXT : ALIGN_SEED_PREV))) {
+    return TSDB_CODE_SUCCESS;
+  }
+  SArray* uids = taosArrayInit(1, sizeof(uint64_t));
+  if (!uids) return terrno;
+  int32_t code = alignStageCollectPendingUids(stage, uids);
+  for (int32_t i = 0; !code && i < taosArrayGetSize(uids); ++i) {
+    uint64_t uid = *(uint64_t*)taosArrayGet(uids, i);
+    code = seedPhysicalSeries(op, base, &cond, stage, shape, uid, phase, false);
+  }
+  taosArrayDestroy(uids);
+  return code;
+}
+
+static int32_t flushTableScanAlignPhase(SOperatorInfo* op, SSDataBlock** ready) {
+  STableScanInfo* info = op->info;
+  if (info->alignPhaseValid && !info->alignAfterSeeded) {
+    TAOS_CHECK_RETURN(finishPhysicalSeeds(op, &info->base, info->pAlignStage, info->pResBlock,
+                                          info->alignOrder, info->alignPhase));
+    info->alignAfterSeeded = true;
+  }
+  return alignStageFlushNext(info->pAlignStage, ready);
+}
+
 static int32_t doTableScanAlignNext(SOperatorInfo* pOperator, SSDataBlock** ppRes) {
   STableScanInfo* pInfo = pOperator->info;
   SExecTaskInfo*  pTaskInfo = pOperator->pTaskInfo;
@@ -4606,7 +4992,7 @@ static int32_t doTableScanAlignNext(SOperatorInfo* pOperator, SSDataBlock** ppRe
       // End of input: publish every remaining held block (unresolved NEXT
       // positions keep their temporary NULLs).
       SSDataBlock* pReady = NULL;
-      code = alignStageFlushNext(pInfo->pAlignStage, &pReady);
+      code = flushTableScanAlignPhase(pOperator, &pReady);
       if (TSDB_CODE_SUCCESS != code) return code;
       if (pReady == NULL) {
         setOperatorCompleted(pOperator);
@@ -4625,7 +5011,7 @@ static int32_t doTableScanAlignNext(SOperatorInfo* pOperator, SSDataBlock** ppRe
       // Two-pass scan restarted: drain the previous phase before consuming the
       // first block of the new one.  Keep the input block for the next call.
       SSDataBlock* pReady = NULL;
-      code = alignStageFlushNext(pInfo->pAlignStage, &pReady);
+      code = flushTableScanAlignPhase(pOperator, &pReady);
       if (TSDB_CODE_SUCCESS != code) return code;
       if (pReady != NULL) {
         pInfo->pAlignPendingIn = pIn;
@@ -4636,14 +5022,17 @@ static int32_t doTableScanAlignNext(SOperatorInfo* pOperator, SSDataBlock** ppRe
         *ppRes = pReady;
         return TSDB_CODE_SUCCESS;
       }
-      pInfo->alignPhase = phase;
-      pInfo->alignPhaseValid = true;
-    } else if (!pInfo->alignPhaseValid) {
+    }
+    if (!pInfo->alignPhaseValid || phase != pInfo->alignPhase) {
+      pInfo->alignAfterSeeded = false;
+      pInfo->alignOrder = pInfo->base.cond.order;
       pInfo->alignPhase = phase;
       pInfo->alignPhaseValid = true;
     }
 
     SSDataBlock* pReady = NULL;
+    TAOS_CHECK_RETURN(seedPhysicalSeries(pOperator, &pInfo->base, &pInfo->base.cond, pInfo->pAlignStage,
+                                         pIn, pIn->info.id.uid, phase, true));
     code = alignStageFeed(pInfo->pAlignStage, pIn->info.id.uid, phase, pIn, &pReady);
     if (TSDB_CODE_SUCCESS != code) return code;
     if (pReady == NULL) {
@@ -4661,6 +5050,32 @@ static int32_t doTableScanAlignNext(SOperatorInfo* pOperator, SSDataBlock** ppRe
 
 int32_t doTableScanNext(SOperatorInfo* pOperator, SSDataBlock** ppRes) {
   STableScanInfo* pInfo = pOperator->info;
+  const STableScanPhysiNode* node = pOperator->pPhyNode;
+  if (node && node->alignSeedMode && !pInfo->pAlignStage) {
+    if (pInfo->virtualStableScan) {
+      if (!pOperator->pOperatorGetParam && taosHashGetSize(pInfo->pVtbAlignSeedStates) > 0) {
+        return doVstbSingleDynamicTableScanNext(pOperator, ppRes);
+      }
+    } else {
+      *ppRes = NULL;
+      if (pOperator->pOperatorGetParam &&
+          ((STableScanOperatorParam*)pOperator->pOperatorGetParam->value)->dynType == DYN_TYPE_TWO_PASS_RESCAN) {
+        TAOS_CHECK_RETURN(rewindTwoPassScan(pOperator));
+      }
+      STableKeyInfo* key = tableListGetInfo(pInfo->base.pTableListInfo, 0);
+      if (!key || pInfo->staticSeedPhase == ALIGN_SEED_DONE) return TSDB_CODE_SUCCESS;
+      if (pInfo->staticSeedPhase == ALIGN_BEFORE_SEED) {
+        pInfo->staticSeedPhase = ALIGN_MAIN_RUNNING;
+        TAOS_CHECK_RETURN(readVirtualAlignSeed(pOperator, *key, node->scanRange, true, ppRes));
+        if (*ppRes) return TSDB_CODE_SUCCESS;
+      }
+      TAOS_CHECK_RETURN(doTableScanNextRaw(pOperator, ppRes));
+      if (*ppRes) return TSDB_CODE_SUCCESS;
+      pInfo->staticSeedPhase = ALIGN_SEED_DONE;
+      TAOS_CHECK_RETURN(readVirtualAlignSeed(pOperator, *key, node->scanRange, false, ppRes));
+      return TSDB_CODE_SUCCESS;
+    }
+  }
   if (pInfo->pAlignStage == NULL) {
     return doTableScanNextRaw(pOperator, ppRes);
   }
@@ -4904,6 +5319,8 @@ static void destroyTableScanOperatorInfo(void* param) {
   blockDataDestroy(pTableScanInfo->pOrgBlock);
   blockDataDestroy(pTableScanInfo->pVstbOutputBlock);
   taosHashCleanup(pTableScanInfo->pIgnoreTables);
+  blockDataDestroy(pTableScanInfo->pBoundaryBlock);
+  taosHashCleanup(pTableScanInfo->pVtbAlignSeedStates);
   taosHashCleanup(pTableScanInfo->pIntervalLimitStates);
   taosHashCleanup(pTableScanInfo->pVtableReaderLimits);
   if (pTableScanInfo->virtualStableScan && pTableScanInfo->readerCache) {
@@ -4957,6 +5374,8 @@ static int32_t resetTableScanOperatorState(SOperatorInfo* pOper) {
   pInfo->scanTimes = 0;
   pInfo->currentGroupId = -1;
   pInfo->tableEndIndex = -1;
+  taosHashClear(pInfo->pVtbAlignSeedStates);
+  pInfo->staticSeedPhase = ALIGN_BEFORE_SEED;
   pInfo->tableStartIndex = 0;
   pInfo->currentTable = 0;
   pInfo->scanMode = 0;
@@ -5024,7 +5443,6 @@ static int32_t resetTableScanOperatorState(SOperatorInfo* pOper) {
     return code;
   }
   if (pInfo->pAlignStage != NULL) {
-    pInfo->base.cond.twindows = TSWINDOW_INITIALIZER;
     pInfo->base.cond.type = TIMEWINDOW_RANGE_CONTAINED;
     pInfo->base.cond.notLoadData = false;
   }
@@ -5129,11 +5547,9 @@ static int32_t createScanAlignStage(SAlignStage** ppStage, STableScanBase* pBase
   if (TSDB_CODE_SUCCESS != code) goto _return;
 
   // The align stage runs before WHERE and LIMIT; neither may be pushed into the
-  // scan.  Also read the full time range so block pruning cannot drop rows that
-  // are needed as PREV/NEXT sources.
+  // scan. Boundary readers supply the candidates outside the planner range.
   pNode->scan.node.pLimit = NULL;
   pNode->scan.node.pSlimit = NULL;
-  pBase->cond.twindows = TSWINDOW_INITIALIZER;
   pBase->cond.type = TIMEWINDOW_RANGE_CONTAINED;
   pBase->cond.notLoadData = false;
 
@@ -7004,6 +7420,9 @@ static int32_t fetchNextSubTableBlockFromReader(SOperatorInfo* pOperator, STmsSu
         // the merge tree can consume the tail.
         QUERY_CHECK_NULL(pInput->pKeyInfo, code, lino, _end, TSDB_CODE_INVALID_PARA);
         SSDataBlock* pReady = NULL;
+        code = seedPhysicalSeries(pOperator, &pInfo->base, &pInput->tblCond, pInfo->pAlignStage,
+                                  pInput->pReaderBlock, pInput->pKeyInfo->uid, pInfo->base.scanFlag, false);
+        QUERY_CHECK_CODE(code, lino, _end);
         code = alignStageFlushSeries(pInfo->pAlignStage, pInput->pKeyInfo->uid, &pReady);
         QUERY_CHECK_CODE(code, lino, _end);
         if (pReady != NULL) {
@@ -7048,6 +7467,9 @@ static int32_t fetchNextSubTableBlockFromReader(SOperatorInfo* pOperator, STmsSu
       pInput->pReaderBlock->info.id.baseGId = pInput->pKeyInfo->baseGId;
       pInput->pReaderBlock->info.scanFlag = (uint8_t)pInfo->base.scanFlag;
       SSDataBlock* pReady = NULL;
+      code = seedPhysicalSeries(pOperator, &pInfo->base, &pInput->tblCond, pInfo->pAlignStage,
+                                pInput->pReaderBlock, pInput->pKeyInfo->uid, pInfo->base.scanFlag, true);
+      QUERY_CHECK_CODE(code, lino, _end);
       code = alignStageFeed(pInfo->pAlignStage, pInput->pKeyInfo->uid, (int8_t)pInfo->base.scanFlag,
                             pInput->pReaderBlock, &pReady);
       QUERY_CHECK_CODE(code, lino, _end);
@@ -7893,6 +8315,9 @@ static int32_t getBlockForTableMergeScan(void* param, SSDataBlock** ppBlock) {
       if (bFinished) {
         pInfo->bNewFilesetEvent = false;
         if (pInfo->pAlignStage != NULL) {
+          code = finishPhysicalSeeds(pOperator, &pInfo->base, pInfo->pAlignStage, pInfo->pReaderBlock,
+                                     pInfo->base.cond.order, pInfo->base.scanFlag);
+          QUERY_CHECK_CODE(code, lino, _end);
           pInfo->alignSourceDone = true;
           SSDataBlock* pReady = NULL;
           code = alignStageFlushNext(pInfo->pAlignStage, &pReady);
@@ -7942,6 +8367,9 @@ static int32_t getBlockForTableMergeScan(void* param, SSDataBlock** ppBlock) {
       // output loses the per-block uid.
       pBlock->info.scanFlag = (uint8_t)pInfo->base.scanFlag;
       SSDataBlock* pReady = NULL;
+      code = seedPhysicalSeries(pOperator, &pInfo->base, &pInfo->base.cond, pInfo->pAlignStage,
+                                pBlock, pBlock->info.id.uid, pInfo->base.scanFlag, true);
+      QUERY_CHECK_CODE(code, lino, _end);
       code = alignStageFeed(pInfo->pAlignStage, pBlock->info.id.uid, (int8_t)pInfo->base.scanFlag, pBlock, &pReady);
       QUERY_CHECK_CODE(code, lino, _end);
       if (pReady == NULL) {

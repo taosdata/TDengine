@@ -12,6 +12,11 @@
 extern "C" {
 #endif
 
+struct SqlFunctionCtx;
+// Apply a boundary value without adding a result row or queuing a new NULL.
+int32_t fillForwardSeed(struct SqlFunctionCtx* ctx, const SDataType* type, const char* data, int64_t ts);
+int32_t fillNextResolveSeed(struct SqlFunctionCtx* ctx, SColumnInfoData* output, const char* data, int64_t ts);
+
 /** Zero-initialize each candidate. Reset releases its owned variable-length storage. */
 typedef struct SFillPrevValue {
   SDataType type;

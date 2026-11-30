@@ -914,59 +914,48 @@ static const SSchema* findRealAlignSrcSchema(const STableMeta* pMeta, col_id_t c
 
 // The scan reads only real table columns.  Align outputs are recorded in
 // pAlignCols and appended to the scan's output targets later.
-static int32_t prepareRealTimeAlignScanCols(SRealTableNode* pTable, SNodeList** ppScanCols,
-                                            SNodeList** ppAlignCols) {
-  if (pTable->pAlignCols == NULL || pTable->pMeta == NULL) return TSDB_CODE_SUCCESS;
-  if (*ppScanCols == NULL) {
-    int32_t code = nodesMakeList(ppScanCols);
-    if (code != TSDB_CODE_SUCCESS) return code;
+static bool referencesAlignOutput(const SNodeList* cols, const char* name) {
+  SNode* node = NULL;
+  FOREACH(node, cols) {
+    if (nodeType(node) == QUERY_NODE_COLUMN && ((SColumnNode*)node)->isAlignOut &&
+        strcasecmp(((SColumnNode*)node)->colName, name) == 0) return true;
   }
-  if (*ppAlignCols == NULL) {
-    int32_t code = nodesMakeList(ppAlignCols);
-    if (code != TSDB_CODE_SUCCESS) return code;
+  return false;
+}
+
+static int32_t prepareRealTimeAlignScanCols(SRealTableNode* pTable, bool prune,
+                                            SNodeList** ppScanCols, SNodeList** ppAlignCols) {
+  if (!pTable->pAlignCols || !pTable->pMeta) return TSDB_CODE_SUCCESS;
+  for (int32_t i = 0; i < taosArrayGetSize(pTable->pAlignCols); ++i) {
+    const SAlignOutCol* out = taosArrayGet(pTable->pAlignCols, i);
+    if (prune && !referencesAlignOutput(*ppScanCols, out->outName)) continue;
+    if (timeAlignOutNameExists(*ppAlignCols, out->outName)) continue;
+    const SSchema* src = findRealAlignSrcSchema(pTable->pMeta, out->srcColId);
+    if (!src) return TSDB_CODE_PAR_INVALID_COLUMN;
+    SNode* col = createRealAlignOutCol(pTable, src, out);
+    if (!col) return terrno;
+    TAOS_CHECK_RETURN(nodesListMakeStrictAppend(ppAlignCols, col));
   }
 
-  // Align outputs may have been collected into the scan column list by the
-  // generic column walker.  They are not stored columns: drop them first.
   filterTimeAlignNodes(*ppScanCols);
-
-  const STableMeta* pMeta = pTable->pMeta;
-  for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pTable->pAlignCols); ++i) {
-    const SAlignOutCol* pOut = taosArrayGet(pTable->pAlignCols, i);
-    const SSchema*      pSrc = findRealAlignSrcSchema(pMeta, pOut->srcColId);
-    if (pSrc == NULL) return TSDB_CODE_PAR_INVALID_COLUMN;
-
-    if (!timeAlignScanColExists(*ppScanCols, pOut->srcColId)) {
-      SNode* pCol = createRealTableDataCol(pTable, pSrc);
-      if (pCol == NULL) return terrno;
-      int32_t code = nodesListStrictAppend(*ppScanCols, pCol);
-      if (code != TSDB_CODE_SUCCESS) { nodesDestroyNode(pCol); return code; }
-    }
-    if (!timeAlignOutNameExists(*ppAlignCols, pOut->outName)) {
-      SNode* pCol = createRealAlignOutCol(pTable, pSrc, pOut);
-      if (pCol == NULL) return terrno;
-      int32_t code = nodesListStrictAppend(*ppAlignCols, pCol);
-      if (code != TSDB_CODE_SUCCESS) { nodesDestroyNode(pCol); return code; }
-    }
+  SNode* node = NULL;
+  FOREACH(node, *ppAlignCols) {
+    col_id_t id = ((SColumnNode*)node)->colId;
+    if (timeAlignScanColExists(*ppScanCols, id)) continue;
+    const SSchema* src = findRealAlignSrcSchema(pTable->pMeta, id);
+    SNode* col = createRealTableDataCol(pTable, src);
+    if (!col) return terrno;
+    TAOS_CHECK_RETURN(nodesListMakeStrictAppend(ppScanCols, col));
   }
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t appendRealTimeAlignTargets(SRealTableNode* pTable, SNodeList** ppTargets) {
-  if (pTable->pAlignCols == NULL || pTable->pMeta == NULL) return TSDB_CODE_SUCCESS;
-  if (*ppTargets == NULL) {
-    int32_t code = nodesMakeList(ppTargets);
-    if (code != TSDB_CODE_SUCCESS) return code;
-  }
-  const STableMeta* pMeta = pTable->pMeta;
-  for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pTable->pAlignCols); ++i) {
-    const SAlignOutCol* pOut = taosArrayGet(pTable->pAlignCols, i);
-    const SSchema*      pSrc = findRealAlignSrcSchema(pMeta, pOut->srcColId);
-    if (pSrc == NULL) return TSDB_CODE_PAR_INVALID_COLUMN;
-    SNode* pCol = createRealAlignOutCol(pTable, pSrc, pOut);
-    if (pCol == NULL) return terrno;
-    int32_t code = nodesListStrictAppend(*ppTargets, pCol);
-    if (code != TSDB_CODE_SUCCESS) { nodesDestroyNode(pCol); return code; }
+static int32_t appendRealTimeAlignTargets(SNodeList* cols, SNodeList** targets) {
+  SNode* node = NULL;
+  FOREACH(node, cols) {
+    SNode* copy = NULL;
+    TAOS_CHECK_RETURN(nodesCloneNode(node, &copy));
+    TAOS_CHECK_RETURN(nodesListMakeStrictAppend(targets, copy));
   }
   return TSDB_CODE_SUCCESS;
 }
@@ -2401,7 +2390,10 @@ static int32_t createScanLogicNode(SLogicPlanContext* pCxt, SSelectStmt* pSelect
   }
 
   if (TSDB_CODE_SUCCESS == code) {
-    code = prepareRealTimeAlignScanCols(pRealTable, &pScan->pScanCols, &pScan->pAlignCols);
+    bool prune = !inStreamTriggerClause(pCxt->pPlanCxt) && !inStreamCalcClause(pCxt->pPlanCxt) &&
+                 !pCxt->pPlanCxt->topicQuery && (pScan->tableType == TSDB_NORMAL_TABLE ||
+                 pScan->tableType == TSDB_CHILD_TABLE || pScan->tableType == TSDB_SUPER_TABLE);
+    code = prepareRealTimeAlignScanCols(pRealTable, prune, &pScan->pScanCols, &pScan->pAlignCols);
   }
 
   // A virtual trigger merges timestamps from all participating source columns,
@@ -2464,7 +2456,7 @@ static int32_t createScanLogicNode(SLogicPlanContext* pCxt, SSelectStmt* pSelect
     code = createColumnByRewriteExprs(pScan->pScanPseudoCols, &pScan->node.pTargets);
   }
   if (TSDB_CODE_SUCCESS == code) {
-    code = appendRealTimeAlignTargets(pRealTable, &pScan->node.pTargets);
+    code = appendRealTimeAlignTargets(pScan->pAlignCols, &pScan->node.pTargets);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = finalizeRealTimeAlignOutSlots(pScan->pAlignCols, pScan->pScanCols, pScan->node.pTargets);
@@ -7426,10 +7418,32 @@ static int32_t createVirtualSuperTableLogicNode(SLogicPlanContext* pCxt, SSelect
     }
   }
 
-  // TIME_ALIGN needs every data column in schema order: the dynamic virtual-stable scan
-  // lays its block out in schema order, and the align stage reads sources from that layout.
-  bool alignAllCols = (pVirtualTable->pAlignCols != NULL);
-  if (scanAllCols || alignAllCols) {
+  bool streamLayout = inStreamTriggerClause(pCxt->pPlanCxt) ||
+                      inStreamCalcClause(pCxt->pPlanCxt) || pCxt->pPlanCxt->topicQuery;
+  bool alignAllCols = pVirtualTable->pAlignCols && streamLayout;
+  if (pVirtualTable->pAlignCols && !streamLayout) {
+    // Dynamic column maps address slots in this same compact, sorted prefix.
+    SScanLogicNode* real = (SScanLogicNode*)pRealTableScan;
+    PLAN_ERR_JRET(eliminateDupScanCols(pVtableScan->pScanCols));
+    nodesSortList(&pVtableScan->pScanCols, compareScanColsByColId);
+    FOREACH(pNode, real->pScanCols) {
+      if (((SColumnNode*)pNode)->colId != PRIMARYKEY_TIMESTAMP_COL_ID) {
+        ERASE_NODE(real->pScanCols);
+      }
+    }
+    FOREACH(pNode, pVtableScan->pScanCols) {
+      col_id_t id = ((SColumnNode*)pNode)->colId;
+      if (id == PRIMARYKEY_TIMESTAMP_COL_ID) continue;
+      const STableMeta* meta = pVirtualTable->pMeta;
+      const SSchema* schema = findRealAlignSrcSchema(meta, id);
+      if (!schema) PLAN_ERR_JRET(TSDB_CODE_PAR_INVALID_COLUMN);
+      const SSchemaExt* ext = meta->schemaExt ? meta->schemaExt + (schema - meta->schema) : NULL;
+      PLAN_ERR_JRET(scanAddCol(pRealTableScan, NULL, &pVirtualTable->table, schema, ext, id, NULL, false));
+    }
+    nodesDestroyList(real->node.pTargets);
+    real->node.pTargets = NULL;
+    PLAN_ERR_JRET(createColumnByRewriteExprs(real->pScanCols, &real->node.pTargets));
+  } else if (scanAllCols || alignAllCols) {
     if (alignAllCols) {
       // The WHERE clause may leave align-output references in the real scan column list.
       // Drop them and restore schema order (timestamp first) so that scanAddCol below and

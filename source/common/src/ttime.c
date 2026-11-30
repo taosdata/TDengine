@@ -728,6 +728,22 @@ char getPrecisionUnit(int32_t precision) {
   }
 }
 
+int64_t convertTimeAlignBound(int64_t ts, int8_t from, int8_t to, bool upper) {
+  if (from == to || ts == TSKEY_MIN || ts == TSKEY_MAX) return ts;
+  const int64_t factor = (from - to == 2 || to - from == 2) ? 1000000 : 1000;
+  if (from > to) {
+    int64_t rem = ts % factor;
+    return ts / factor + (upper && rem > 0) - (!upper && rem < 0);
+  }
+  if (ts > INT64_MAX / factor) return TSKEY_MAX;
+  if (ts < INT64_MIN / factor) return TSKEY_MIN;
+  int64_t base = ts * factor;
+  // Truncation toward zero maps ticks on both sides of zero to zero.
+  if (upper && ts >= 0) return base > INT64_MAX - (factor - 1) ? TSKEY_MAX : base + factor - 1;
+  if (!upper && ts <= 0) return base < INT64_MIN + (factor - 1) ? TSKEY_MIN : base - (factor - 1);
+  return base;
+}
+
 int64_t convertTimePrecision(int64_t utime, int32_t fromPrecision, int32_t toPrecision) {
   switch (fromPrecision) {
     case TSDB_TIME_PRECISION_MILLI: {

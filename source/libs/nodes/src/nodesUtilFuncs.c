@@ -3095,6 +3095,8 @@ void nodesDestroyNode(SNode* pNode) {
       nodesDestroyList(pLogicNode->pScanCols);
       nodesDestroyList(pLogicNode->pScanPseudoCols);
       nodesDestroyList(pLogicNode->pAlignCols);
+      taosArrayDestroy(pLogicNode->pAlignSeedPrevCols);
+      taosArrayDestroy(pLogicNode->pAlignSeedNextCols);
       taosMemoryFreeClear(pLogicNode->pVgroupList);
       nodesDestroyList(pLogicNode->pDynamicScanFuncs);
       nodesDestroyNode(pLogicNode->pTagCond);
@@ -3445,6 +3447,8 @@ void nodesDestroyNode(SNode* pNode) {
       }
       destroyScanPhysiNode((SScanPhysiNode*)pNode);
       nodesDestroyList(pPhyNode->pAlignCols);
+      taosArrayDestroy(pPhyNode->pAlignSeedPrevCols);
+      taosArrayDestroy(pPhyNode->pAlignSeedNextCols);
       nodesDestroyList(pPhyNode->pDynamicScanFuncs);
       nodesDestroyList(pPhyNode->pGroupTags);
       nodesDestroyList(pPhyNode->pTags);

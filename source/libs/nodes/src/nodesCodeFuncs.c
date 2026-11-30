@@ -1233,6 +1233,40 @@ static const char* jkScanLogicPlanRangeStart = "ScanRangeStart";
 static const char* jkScanLogicPlanRangeEnd = "ScanRangeEnd";
 static const char* jkScanLogicPlanRangePrecision = "ScanRangePrecision";
 
+static int32_t alignSeedColToJson(const void* pObj, SJson* pJson) {
+  return tjsonAddIntegerToObject(pJson, "ColId", *(const col_id_t*)pObj);
+}
+
+static int32_t jsonToAlignSeedCol(const SJson* pJson, void* pObj) {
+  return tjsonGetSmallIntValue(pJson, "ColId", (col_id_t*)pObj);
+}
+
+static int32_t alignSeedToJson(SJson* pJson, uint8_t mode, const SArray* prev,
+                               const SArray* next) {
+  if (mode == ALIGN_SEED_NONE) return TSDB_CODE_SUCCESS;
+  int32_t code = tjsonAddIntegerToObject(pJson, "AlignSeedMode", mode);
+  if (code == TSDB_CODE_SUCCESS && taosArrayGetSize(prev) > 0) {
+    code = tjsonAddTArray(pJson, "AlignSeedPrevCols", alignSeedColToJson, prev);
+  }
+  if (code == TSDB_CODE_SUCCESS && taosArrayGetSize(next) > 0) {
+    code = tjsonAddTArray(pJson, "AlignSeedNextCols", alignSeedColToJson, next);
+  }
+  return code;
+}
+
+static int32_t jsonToAlignSeed(const SJson* pJson, uint8_t* mode, SArray** prev,
+                               SArray** next) {
+  if (!tjsonGetObjectItem(pJson, "AlignSeedMode")) return TSDB_CODE_SUCCESS;
+  int32_t code = tjsonGetUTinyIntValue(pJson, "AlignSeedMode", mode);
+  if (code == TSDB_CODE_SUCCESS) {
+    code = tjsonToTArray(pJson, "AlignSeedPrevCols", jsonToAlignSeedCol, prev, sizeof(col_id_t));
+  }
+  if (code == TSDB_CODE_SUCCESS) {
+    code = tjsonToTArray(pJson, "AlignSeedNextCols", jsonToAlignSeedCol, next, sizeof(col_id_t));
+  }
+  return code;
+}
+
 static int32_t logicScanNodeToJson(const void* pObj, SJson* pJson) {
   const SScanLogicNode* pNode = (const SScanLogicNode*)pObj;
 
@@ -1277,6 +1311,13 @@ static int32_t logicScanNodeToJson(const void* pObj, SJson* pJson) {
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddIntegerToObject(pJson, jkScanLogicPlanLastScanType,
                                    pNode->lastScanType);
+  }
+  if (code == TSDB_CODE_SUCCESS && pNode->alignSourceRange) {
+    code = tjsonAddBoolToObject(pJson, "AlignSourceRange", true);
+  }
+  if (code == TSDB_CODE_SUCCESS) {
+    code = alignSeedToJson(pJson, pNode->alignSeedMode, pNode->pAlignSeedPrevCols,
+                           pNode->pAlignSeedNextCols);
   }
   if (TSDB_CODE_SUCCESS == code && pNode->intervalLimit > 0) {
     code = tjsonAddIntegerToObject(pJson, jkScanLogicPlanIntervalLimit,
@@ -1405,6 +1446,13 @@ static int32_t jsonToLogicScanNode(const SJson* pJson, void* pObj) {
       tjsonGetObjectItem(pJson, jkScanLogicPlanLastScanType) != NULL) {
     code = jsonGetLastScanType(pJson, jkScanLogicPlanLastScanType,
                                &pNode->lastScanType);
+  }
+  if (code == TSDB_CODE_SUCCESS && tjsonGetObjectItem(pJson, "AlignSourceRange")) {
+    code = tjsonGetBoolValue(pJson, "AlignSourceRange", &pNode->alignSourceRange);
+  }
+  if (code == TSDB_CODE_SUCCESS) {
+    code = jsonToAlignSeed(pJson, &pNode->alignSeedMode, &pNode->pAlignSeedPrevCols,
+                           &pNode->pAlignSeedNextCols);
   }
   pNode->intervalLimit = 0;
   if (TSDB_CODE_SUCCESS == code &&
@@ -3449,6 +3497,7 @@ static const char* jkTableScanPhysiPlanExInterval = "ExInterval";
 static int32_t physiTableScanNodeToJson(const void* pObj, SJson* pJson) {
   const STableScanPhysiNode* pNode = (const STableScanPhysiNode*)pObj;
 
+  STimeWindow legacyRange = nodesLegacyAlignScanRange(pNode);
   int32_t code = physiScanNodeToJson(pObj, pJson);
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddIntegerToObject(pJson, jkTableScanPhysiPlanScanCount, pNode->scanSeq[0]);
@@ -3457,10 +3506,16 @@ static int32_t physiTableScanNodeToJson(const void* pObj, SJson* pJson) {
     code = tjsonAddIntegerToObject(pJson, jkTableScanPhysiPlanReverseScanCount, pNode->scanSeq[1]);
   }
   if (TSDB_CODE_SUCCESS == code) {
-    code = tjsonAddIntegerToObject(pJson, jkTableScanPhysiPlanStartKey, pNode->scanRange.skey);
+    code = tjsonAddIntegerToObject(pJson, jkTableScanPhysiPlanStartKey, legacyRange.skey);
   }
   if (TSDB_CODE_SUCCESS == code) {
-    code = tjsonAddIntegerToObject(pJson, jkTableScanPhysiPlanEndKey, pNode->scanRange.ekey);
+    code = tjsonAddIntegerToObject(pJson, jkTableScanPhysiPlanEndKey, legacyRange.ekey);
+  }
+  if (code == TSDB_CODE_SUCCESS && (pNode->alignSourceRange || pNode->alignSeedMode)) {
+    code = tjsonAddIntegerToObject(pJson, "AlignRangeStart", pNode->scanRange.skey);
+    if (code == TSDB_CODE_SUCCESS) {
+      code = tjsonAddIntegerToObject(pJson, "AlignRangeEnd", pNode->scanRange.ekey);
+    }
   }
   if (TSDB_CODE_SUCCESS == code && pNode->pExtScanRange) {
     code = tjsonAddIntegerToObject(pJson, jkTableScanPhysiPlanExtStartKey, pNode->pExtScanRange->skey);
@@ -3493,6 +3548,13 @@ static int32_t physiTableScanNodeToJson(const void* pObj, SJson* pJson) {
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddIntegerToObject(pJson, jkTableScanPhysiPlanLastScanType,
                                    pNode->lastScanType);
+  }
+  if (code == TSDB_CODE_SUCCESS && pNode->alignSourceRange) {
+    code = tjsonAddBoolToObject(pJson, "AlignSourceRange", true);
+  }
+  if (code == TSDB_CODE_SUCCESS) {
+    code = alignSeedToJson(pJson, pNode->alignSeedMode, pNode->pAlignSeedPrevCols,
+                           pNode->pAlignSeedNextCols);
   }
   if (TSDB_CODE_SUCCESS == code && pNode->intervalLimit > 0) {
     code = tjsonAddIntegerToObject(pJson, jkTableScanPhysiPlanIntervalLimit,
@@ -3642,6 +3704,13 @@ static int32_t jsonToPhysiTableScanNode(const SJson* pJson, void* pObj) {
     code = jsonGetLastScanType(pJson, jkTableScanPhysiPlanLastScanType,
                                &pNode->lastScanType);
   }
+  if (code == TSDB_CODE_SUCCESS && tjsonGetObjectItem(pJson, "AlignSourceRange")) {
+    code = tjsonGetBoolValue(pJson, "AlignSourceRange", &pNode->alignSourceRange);
+  }
+  if (code == TSDB_CODE_SUCCESS) {
+    code = jsonToAlignSeed(pJson, &pNode->alignSeedMode, &pNode->pAlignSeedPrevCols,
+                           &pNode->pAlignSeedNextCols);
+  }
   pNode->intervalLimit = 0;
   if (TSDB_CODE_SUCCESS == code &&
       tjsonGetObjectItem(pJson, jkTableScanPhysiPlanIntervalLimit) != NULL) {
@@ -3735,6 +3804,15 @@ static int32_t jsonToPhysiTableScanNode(const SJson* pJson, void* pObj) {
                                             &pNode->ownsTimezone);
     }
   }
+  if (code == TSDB_CODE_SUCCESS && tjsonGetObjectItem(pJson, "AlignRangeStart")) {
+    code = tjsonGetBigIntValue(pJson, "AlignRangeStart", &pNode->scanRange.skey);
+    if (code == TSDB_CODE_SUCCESS) {
+      code = tjsonGetBigIntValue(pJson, "AlignRangeEnd", &pNode->scanRange.ekey);
+    }
+  } else if (code == TSDB_CODE_SUCCESS && pNode->pAlignCols != NULL) {
+    pNode->scanRange = TSWINDOW_INITIALIZER;
+  }
+
   return code;
 }
 static const char* jkVirtualTableScanPhysiPlanAlignCols = "AlignCols";
