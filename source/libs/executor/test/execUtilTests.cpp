@@ -1484,6 +1484,107 @@ int32_t interpStoreFirstValue(const SSDataBlock* pBlock) {
   return *reinterpret_cast<int32_t*>(colDataGetData(pCol, 0));
 }
 
+TEST(VirtualAlignScanTest, DirectExchangeTakesOnlyThePublishedBlock) {
+  STableScanInfo scan = {};
+  STableScanPhysiNode node = {};
+  SSubplan subplan = {};
+  SExecTaskInfo task = {};
+  SOperatorInfo root = {};
+  SLocalFetch local = {};
+  task.pSubplan = &subplan;
+  task.pRoot = &root;
+  root.pTaskInfo = &task;
+  root.info = &scan;
+  root.operatorType = QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN;
+  root.pPhyNode = reinterpret_cast<SPhysiNode*>(&node);
+  root.resultInfo.capacity = 2;
+  node.alignSeedMode = ALIGN_SEED_PREV | ALIGN_SEED_NEXT;
+  local.directBlock = true;
+  SArray* results = taosArrayInit(1, sizeof(SSDataBlock*));
+  ASSERT_NE(nullptr, results);
+  ASSERT_EQ(0, createInterpStoreTestBlock(1, 11, &scan.pBoundaryBlock));
+  ASSERT_EQ(0, createInterpStoreTestBlock(1, 22, &scan.pResBlock));
+  ASSERT_EQ(0, createInterpStoreTestBlock(1, 33, &scan.pVstbOutputBlock));
+
+  // A sparse seed is published through its schema-mapped output. The
+  // original seed stays with the scan until it is itself handed off.
+  root.fpSet.getNextFn = [](SOperatorInfo* op, SSDataBlock** result) -> int32_t {
+    auto* info = static_cast<STableScanInfo*>(op->info);
+    if (info->pVstbOutputBlock) {
+      *result = info->pVstbOutputBlock;
+    } else if (info->pBoundaryBlock) {
+      *result = info->pBoundaryBlock;
+    } else {
+      *result = info->pResBlock;
+    }
+    return TSDB_CODE_SUCCESS;
+  };
+  uint64_t elapsed = 0;
+  bool more = false;
+  for (int expected : {33, 11, 22}) {
+    ASSERT_EQ(0, qExecTaskOpt(&task, results, &elapsed, &more, &local, true));
+    auto* output = static_cast<SSDataBlock*>(taosArrayGetP(results, 0));
+    ASSERT_NE(nullptr, output);
+    EXPECT_EQ(expected, interpStoreFirstValue(output));
+    ASSERT_NE(scan.pBoundaryBlock, output);
+    ASSERT_NE(scan.pVstbOutputBlock, output);
+    ASSERT_NE(scan.pResBlock, output);
+    blockDataDestroy(output);
+  }
+  ASSERT_NE(nullptr, scan.pResBlock);
+  EXPECT_EQ(0, scan.pResBlock->info.rows);
+  blockDataDestroy(scan.pResBlock);
+  taosArrayDestroy(results);
+}
+
+TEST(VirtualAlignScanTest, DirectBatchOutputIsDetachedUntilTheNextSourceProvidesItsSchema) {
+  STableScanInfo scan = {};
+  SOperatorInfo op = {};
+  op.info = &scan;
+  scan.pBatchColMap = taosArrayInit(1, sizeof(SOrgTbInfo));
+  ASSERT_NE(nullptr, scan.pBatchColMap);
+  ASSERT_EQ(0, createInterpStoreTestBlock(1, 44, &scan.pResBlock));
+  SSDataBlock* published = scan.pResBlock;
+  ASSERT_EQ(0, detachVirtualAlignScanBlock(&op, published));
+  EXPECT_EQ(nullptr, scan.pResBlock);
+  EXPECT_EQ(44, interpStoreFirstValue(published));
+  blockDataDestroy(published);
+  taosArrayDestroy(scan.pBatchColMap);
+}
+
+extern "C" int32_t scanTestAddPendingAlignSource(SHashObj* states, uint64_t uid, STimeWindow window);
+
+TEST(VirtualAlignScanTest, EmptyPendingSourceRetiresItsOwnStateBeforeOpeningAReader) {
+  SExecTaskInfo task = {};
+  SOperatorInfo op = {};
+  STableScanInfo scan = {};
+  STableScanPhysiNode node = {};
+  op.info = &scan;
+  op.pTaskInfo = &task;
+  op.pPhyNode = reinterpret_cast<SPhysiNode*>(&node);
+  node.alignSeedMode = ALIGN_SEED_PREV;
+  scan.virtualStableScan = true;
+  scan.base.cond.type = TIMEWINDOW_RANGE_CONTAINED;
+  scan.base.pTableListInfo = tableListCreate();
+  ASSERT_NE(nullptr, scan.base.pTableListInfo);
+  STableKeyInfo table = {};
+  table.uid = 7;
+  ASSERT_NE(nullptr, taosArrayPush(scan.base.pTableListInfo->pTableList, &table));
+  auto* hash = taosHashInit(2, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);
+  ASSERT_NE(nullptr, hash);
+  scan.pVtbAlignSeedStates = hash;
+  ASSERT_EQ(0, scanTestAddPendingAlignSource(hash, table.uid, {5, 4}));
+  ASSERT_EQ(0, scanTestAddPendingAlignSource(hash, table.uid + 1, {0, 8}));
+  SSDataBlock* output = nullptr;
+  ASSERT_EQ(0, doTableScanNext(&op, &output));
+  EXPECT_EQ(nullptr, output);
+  EXPECT_EQ(nullptr, scan.base.dataReader);
+  EXPECT_EQ(nullptr, taosHashGet(hash, &table.uid, sizeof(table.uid)));
+  EXPECT_EQ(1, taosHashGetSize(hash));
+  taosHashCleanup(hash);
+  tableListDestroy(scan.base.pTableListInfo);
+}
+
 int32_t createInterpStoreVarBlock(uint64_t groupId, int32_t seed,
                                   int32_t rows,
                                   SSDataBlock** ppBlock) {

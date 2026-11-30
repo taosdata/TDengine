@@ -1,0 +1,8 @@
+set max_binary_display_width 160;
+alter local "queryPolicy" "1";
+use ta_align_p2;
+explain verbose true select ts,c71,c91 from table(time_align(table wide_ph)) where ts >= 1767225604000;
+explain verbose true select ts,c71,c91 from table(time_align(table wide_vs, 'c71:PREV:;c91:PREV:')) where ts >= 1767225604000;
+explain verbose true select ts,c71,c91 from table(time_align(table wide_vc, 'c71:NEXT:;c91:NEXT:')) where ts <= 1767225606000;
+explain verbose true select /*+ split_scan() */ ts,c71,c81,c91 from table(time_align(table wide_vn, 'c71:PREV:;c81:NEXT:;c91:PREV:')) where ts between 1767225604000 and 1767225606000;
+explain verbose true select ts,c71,c81 from table(time_align(table wide_ph, 'c71:PREV(1s):;c81:NEXT(2s):')) where ts between 1767225604000 and 1767225606000;
