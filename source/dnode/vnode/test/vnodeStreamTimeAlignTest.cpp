@@ -75,6 +75,8 @@ class TimeAlignDataDispatchTest : public ::testing::Test {
   SStreamTriggerReaderInfo  info = {};
   SSTriggerPullRequestUnion req = {};
   void                      SetUp() override {
+    // The union initializer only initializes base; initialize the full request we use.
+    req.timeAlignDataReq = {};
     vnode.pWal = static_cast<SWal*>(taosMemoryCalloc(1, sizeof(SWal)));
     ASSERT_NE(nullptr, vnode.pWal);
     ASSERT_EQ(0, taosThreadRwlockInit(&vnode.pWal->mutex, nullptr));
@@ -433,6 +435,7 @@ TEST_F(TimeAlignWalReaderTest, RangeChecksYieldBetweenLargeUnselectedSubmitsAndD
         return 0;
       });
   SSTriggerPullRequestUnion page = {};
+  page.walRangeReq = {};
   page.base = req.base;
   page.base.type = STRIGGER_PULL_TIME_ALIGN_WAL_RANGE;
   page.walRangeReq.roundId = req.timeAlignDataReq.roundId;
@@ -497,6 +500,7 @@ TEST_F(TimeAlignWalReaderTest, BoundaryDoesNotRetainWal) {
 TEST_F(TimeAlignWalReaderTest, EmptyAlignedPageKeepsItsExactNextCursor) {
   ASSERT_EQ(0, createDataBlock(&info.triggerBlock));
   SSTriggerPullRequestUnion page = {};
+  page.walMetaDataNewReq = {};
   page.base = req.base;
   page.base.type = STRIGGER_PULL_WAL_META_DATA_NEW;
   page.base.timeAlignWalRound = req.timeAlignDataReq.roundId;
@@ -590,6 +594,7 @@ TEST_F(TimeAlignDataReaderTest, DescendingSeedIncludesSubmillisecondRowsBelowIts
   };
   checkBoundary(26);
   SSTriggerPullRequestUnion first{};
+  first.firstTsReq = {};
   first.base = req.base;
   first.base.type = STRIGGER_PULL_FIRST_TS;
   first.firstTsReq.ver = vnode.state.applied;
@@ -833,6 +838,7 @@ TEST_F(TimeAlignDataReaderTest, HistoryIndexUsesRoundVersionAndReplaysMetadataPa
   ASSERT_EQ(0, round(STRIGGER_PULL_TIME_ALIGN_BOUND));
   ++vnode.state.applied;
   SSTriggerPullRequestUnion pullReq{};
+  pullReq.firstTsReq = {};
   pullReq.firstTsReq.base = req.base;
   pullReq.base.type = STRIGGER_PULL_FIRST_TS;
   pullReq.firstTsReq.ver = 10;
@@ -846,7 +852,7 @@ TEST_F(TimeAlignDataReaderTest, HistoryIndexUsesRoundVersionAndReplaysMetadataPa
                     colDataGetData(static_cast<SColumnInfoData*>(taosArrayGet(first.pDataBlock, 1)), 0)));
   blockDataFreeRes(&first);
 
-  pullReq = {};
+  pullReq.tsdbMetaReq = {};
   pullReq.tsdbMetaReq.base = req.base;
   pullReq.base.type = STRIGGER_PULL_TSDB_META;
   pullReq.tsdbMetaReq.roundId = req.timeAlignDataReq.roundId;
@@ -899,6 +905,7 @@ TEST_F(TimeAlignDataReaderTest, EmptyHistorySourcesAllowConcurrentValidationAndR
   ASSERT_EQ(0, round(STRIGGER_PULL_TIME_ALIGN_BOUND));
 
   SSTriggerPullRequestUnion meta = {};
+  meta.tsdbMetaReq = {};
   meta.base = req.base;
   meta.base.type = STRIGGER_PULL_TSDB_META;
   meta.tsdbMetaReq.roundId = req.timeAlignDataReq.roundId;
@@ -960,6 +967,7 @@ TEST_F(TimeAlignDataReaderTest, FailedHistoryPageClosesStorageCursorBeforeRetry)
   ++req.timeAlignDataReq.roundId;
   ASSERT_EQ(0, round(STRIGGER_PULL_TIME_ALIGN_BOUND));
   SSTriggerPullRequestUnion meta{};
+  meta.tsdbMetaReq = {};
   meta.tsdbMetaReq.base = req.base;
   meta.base.type = STRIGGER_PULL_TSDB_META;
   meta.tsdbMetaReq.roundId = req.timeAlignDataReq.roundId;
@@ -1044,6 +1052,7 @@ TEST_F(TimeAlignDataReaderTest, ReleaseDuringBoundaryReadDiscardsTheReply) {
       EXPECT_EQ(TSDB_CODE_STREAM_EXEC_CANCELLED, round(STRIGGER_PULL_TIME_ALIGN_BOUND));
     } else {
       SSTriggerPullRequestUnion first = {};
+      first.firstTsReq = {};
       first.base = req.base;
       first.base.type = STRIGGER_PULL_FIRST_TS;
       first.firstTsReq.roundId = req.timeAlignDataReq.roundId;
