@@ -5809,7 +5809,19 @@ int32_t tDeserializeSInstanceListReq(void *buf, int32_t bufLen, SInstanceListReq
   tDecoderInit(&decoder, buf, bufLen);
 
   TAOS_CHECK_EXIT(tStartDecode(&decoder));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->filter_type));
+  // filter_type is a fixed-size array that mndProcessInstanceList() uses as a NUL-terminated C
+  // string (strlen/strncasecmp), so the wire payload must carry its NUL terminator. wireLen == 0
+  // must be rejected as well: tDecodeBinary() then yields a one-past-end pointer when the field is
+  // last in the message, and tDecodeCStrToN() would read one byte past the decoded region (CWE-125).
+  {
+    char    *pStr = NULL;
+    uint32_t wireLen = 0;
+    TAOS_CHECK_EXIT(tDecodeBinary(&decoder, (uint8_t **)&pStr, &wireLen));
+    if (wireLen == 0 || wireLen > sizeof(pReq->filter_type) || pStr[wireLen - 1] != '\0') {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
+    TAOS_MEMCPY(pReq->filter_type, pStr, wireLen);
+  }
   tEndDecode(&decoder);
 
 _exit:
