@@ -287,6 +287,8 @@ typedef struct SMJoinWindowCtx {
   bool                       greaterRowsAcq;
   bool                       forwardRowsAcq;
 
+  // WINDOW bounds belong to lastTs until the window cache is reset.
+  bool                       hasWindow;
   int64_t                    winBeginTs;
   int64_t                    winEndTs;
   joinMoveWin                moveWinBeginFp;

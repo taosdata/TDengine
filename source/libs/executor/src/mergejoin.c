@@ -26,6 +26,7 @@
 #include "tdatablock.h"
 #include "thash.h"
 #include "tmsg.h"
+#include "ttime.h"
 #include "ttypes.h"
 #include "mergejoin.h"
 
@@ -3534,11 +3535,19 @@ SSDataBlock* mWinJoinDo(struct SOperatorInfo* pOperator) {
 
       MJ_ERR_JRET(mJoinBuildEqGrp(pJoin->probe, probeTs, NULL, &pCtx->probeGrp));
       
-      if (probeTs != pCtx->lastTs) {
+      if (!pCtx->hasWindow || probeTs != pCtx->lastTs) {
+        STimeWindow window = {probeTs, probeTs};
+        window = taosOffsetTimeWindow(window, pCtx->winBeginOffset,
+                                      pCtx->winEndOffset);
+        pCtx->winBeginTs = window.skey;
+        pCtx->winEndTs = window.ekey;
+        if (window.skey <= window.ekey) {
+          MJ_ERR_JRET(mWinJoinMoveFillWinCache(pCtx));
+        } else {
+          mWinJoinResetWindowCache(pCtx, &pCtx->cache);
+        }
         pCtx->lastTs = probeTs;
-        pCtx->winBeginTs = probeTs + pCtx->winBeginOffset;
-        pCtx->winEndTs = probeTs + pCtx->winEndOffset;
-        MJ_ERR_JRET(mWinJoinMoveFillWinCache(pCtx));
+        pCtx->hasWindow = true;
       }
 
       MJ_ERR_JRET(mWinJoinTrimDumpGrpCache(pCtx));
@@ -3566,7 +3575,6 @@ void mWinJoinGroupReset(SMJoinOperatorInfo* pJoin) {
   pWin->lastEqGrp = false;
   pWin->lastProbeGrp = false;
   pWin->eqPostDone = false;
-  pWin->lastTs = INT64_MIN;
 
   mWinJoinResetWindowCache(pWin, pCache);
   
@@ -3605,6 +3613,7 @@ int32_t mJoinInitWindowCtx(SMJoinOperatorInfo* pJoin, SSortMergeJoinPhysiNode* p
   
   pCtx->pJoin = pJoin;
   pCtx->lastTs = INT64_MIN;
+  pCtx->hasWindow = false;
   pCtx->seqWinGrp = pJoinNode->seqWinGroup;
   if (pCtx->seqWinGrp) {
     pJoin->outGrpId = 1;

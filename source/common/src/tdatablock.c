@@ -350,13 +350,18 @@ int32_t compareJsonQueryKeys(const void* left, const void* right, bool nullFirst
 }
 
 static int32_t getDataLen(int32_t type, const char* pData) {
+  if (pData == NULL) {
+    return 0;
+  }
   int32_t dataLen = 0;
   if (type == TSDB_DATA_TYPE_JSON) {
     dataLen = getJsonValueLen(pData);
   } else if (IS_STR_DATA_BLOB(type)) {
     dataLen = blobDataTLen(pData);
   } else {
-    dataLen = varDataTLen(pData);
+    VarDataLenT len = 0;
+    memcpy(&len, pData, sizeof(len));
+    dataLen = VARSTR_HEADER_SIZE + len;
   }
   return dataLen;
 }
@@ -971,96 +976,156 @@ int32_t colDataAssign(SColumnInfoData* pColumnInfoData, const SColumnInfoData* p
   return 0;
 }
 
-int32_t colDataAssignNRows(SColumnInfoData* pDst, int32_t dstIdx, const SColumnInfoData* pSrc, int32_t srcIdx,
-                           int32_t numOfRows) {
-  if (pDst->info.type != pSrc->info.type || pDst->info.bytes != pSrc->info.bytes) {
+static int32_t colDataMeasureVarRows(const SColumnInfoData* pCol, int32_t start,
+                                     int32_t end, int32_t* pOffset,
+                                     int64_t* pLen, bool* pContiguous);
+
+static int32_t colDataAssignVarRows(SColumnInfoData* pDst, int32_t dstIdx,
+                                    const SColumnInfoData* pSrc, int32_t srcIdx,
+                                    int32_t rows, bool allowShared) {
+  if (pSrc->pData == NULL) {
+    // A nullable column can have zero-initialized offsets and no payload.
+    if (!pSrc->hasNull) {
+      if (pSrc->varmeta.offset == NULL) {
+        return TSDB_CODE_INVALID_PARA;
+      }
+      for (int32_t i = 0; i < rows; ++i) {
+        if (pSrc->varmeta.offset[srcIdx + i] >= 0) {
+          return TSDB_CODE_INVALID_PARA;
+        }
+      }
+    }
+    colDataSetNItemsNull(pDst, dstIdx, rows);
+    return TSDB_CODE_SUCCESS;
+  }
+  if (pSrc->varmeta.offset == NULL) {
     return TSDB_CODE_INVALID_PARA;
   }
 
+  const int32_t* offsets = pSrc->varmeta.offset + srcIdx;
+  bool shared = allowShared && dstIdx == 0 && pDst->varmeta.length == 0 &&
+                pSrc->reassigned && rows > 1;
+  for (int32_t i = 1; shared && i < rows; ++i) {
+    shared = offsets[i] == offsets[0];
+  }
+
+  int32_t first = 0;
+  int64_t bytes = 0;
+  bool contiguous = true;
+  int32_t end = shared ? srcIdx : srcIdx + rows - 1;
+  int32_t code = colDataMeasureVarRows(pSrc, srcIdx, end, &first, &bytes,
+                                       &contiguous);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  if (bytes == 0) {
+    colDataSetNItemsNull(pDst, dstIdx, rows);
+    return TSDB_CODE_SUCCESS;
+  }
+  if (bytes > INT32_MAX) {
+    return TSDB_CODE_QRY_NOT_ENOUGH_BUFFER;
+  }
+  code = checkAllocLen(pDst, &pDst->pData, (int32_t)bytes);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+
+  // Rows outside the assigned range can still reference the old payload.
+  int32_t start = (int32_t)pDst->varmeta.length;
+  int32_t pos = start;
+  if (contiguous) {
+    memcpy(pDst->pData + start, pSrc->pData + first, (size_t)bytes);
+  }
+  // For overlapping slices of one column, snapshot the offsets before use.
+  if (pDst == pSrc) {
+    memmove(pDst->varmeta.offset + dstIdx, offsets, rows * sizeof(*offsets));
+    offsets = pDst->varmeta.offset + dstIdx;
+  }
+  for (int32_t i = 0; i < rows; ++i) {
+    int32_t offset = offsets[i];
+    if (offset < 0) {
+      pDst->varmeta.offset[dstIdx + i] = -1;
+      pDst->hasNull = true;
+    } else if (contiguous) {
+      pDst->varmeta.offset[dstIdx + i] = start + (offset - first);
+    } else {
+      const char* data = pSrc->pData + offset;
+      int32_t len = getDataLen(pSrc->info.type, data);
+      memcpy(pDst->pData + pos, data, len);
+      pDst->varmeta.offset[dstIdx + i] = pos;
+      pos += len;
+    }
+  }
+  pDst->varmeta.length += (uint32_t)bytes;
+  pDst->reassigned |= shared;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int64_t blockDataVarRecordLen(int8_t colType, const char* pRec,
+                                     int64_t avail);
+
+static bool colDataReuseBroadcast(SColumnInfoData* pDst, int32_t dstIdx,
+                                  const SColumnInfoData* pSrc, int32_t srcIdx,
+                                  int32_t count) {
+  int64_t len = pDst->varmeta.length;
+  if (pDst->pData == NULL || pSrc->pData == NULL ||
+      pSrc->varmeta.offset == NULL || len != pSrc->varmeta.length ||
+      len == 0 || len > INT32_MAX ||
+      blockDataVarRecordLen(pDst->info.type, pDst->pData, len) != len) {
+    return false;
+  }
+  const int32_t* offsets = pSrc->varmeta.offset + srcIdx;
+  bool hasNull = false;
+  for (int32_t i = 0; i < count; ++i) {
+    if (offsets[i] != 0 && offsets[i] != -1) {
+      return false;
+    }
+    hasNull |= offsets[i] == -1;
+  }
+  if (memcmp(pDst->pData, pSrc->pData, (size_t)len) != 0) {
+    return false;
+  }
+
+  memmove(pDst->varmeta.offset + dstIdx, offsets, count * sizeof(*offsets));
+  pDst->hasNull |= hasNull;
+  return true;
+}
+
+int32_t colDataAssignNRows(SColumnInfoData* pDst, int32_t dstIdx,
+                           const SColumnInfoData* pSrc, int32_t srcIdx,
+                           int32_t numOfRows) {
+  return colDataAssignNRowsExt(pDst, dstIdx, pSrc, srcIdx, numOfRows, true);
+}
+
+int32_t colDataAssignNRowsExt(SColumnInfoData* pDst, int32_t dstIdx,
+                              const SColumnInfoData* pSrc, int32_t srcIdx,
+                              int32_t numOfRows, bool allowShared) {
+  if (pDst->info.type != pSrc->info.type ||
+      pDst->info.bytes != pSrc->info.bytes) {
+    return TSDB_CODE_INVALID_PARA;
+  }
   if (numOfRows <= 0) {
     return numOfRows;
   }
-
-  if (pSrc->reassigned) {
-    if (!IS_VAR_DATA_TYPE(pSrc->info.type) || pSrc->pData == NULL) {
-      return TSDB_CODE_INVALID_PARA;
-    }
-
-    int32_t srcOffset = pSrc->varmeta.offset[srcIdx];
-    for (int32_t i = 1; i < numOfRows; ++i) {
-      if (pSrc->varmeta.offset[srcIdx + i] != srcOffset) {
-        return TSDB_CODE_INVALID_PARA;
-      }
-    }
-
-    if (srcOffset < 0) {
-      return colDataCopyNItems(pDst, dstIdx, NULL, numOfRows, true);
-    }
-
-    return colDataCopyNItems(pDst, dstIdx, pSrc->pData + srcOffset, numOfRows, false);
+  if (srcIdx < 0 || srcIdx > INT32_MAX - numOfRows ||
+      dstIdx < 0 || dstIdx > INT32_MAX - numOfRows) {
+    return TSDB_CODE_INVALID_PARA;
   }
 
   if (IS_VAR_DATA_TYPE(pDst->info.type)) {
-    int32_t allLen = 0;
-    void*   srcAddr = NULL;
-    if (pSrc->hasNull) {
-      for (int32_t i = 0; i < numOfRows; ++i) {
-        if (colDataIsNull_var(pSrc, srcIdx + i)) {
-          pDst->varmeta.offset[dstIdx + i] = -1;
-          pDst->hasNull = true;
-          continue;
-        }
-
-        char* pData = colDataGetVarData(pSrc, srcIdx + i);
-        if (NULL == srcAddr) {
-          srcAddr = pData;
-        }
-        int32_t dataLen = calcStrBytesByType(pSrc->info.type, pData);
-        // if (pSrc->info.type == TSDB_DATA_TYPE_JSON) {
-        //   dataLen = getJsonValueLen(pData);
-        // } else if (IS_STR_DATA_BLOB(pSrc->info.type)) {
-        //   dataLen = blobDataTLen(pData);
-        // } else {
-        //   dataLen = varDataTLen(pData);
-        // }
-        pDst->varmeta.offset[dstIdx + i] = pDst->varmeta.length + allLen;
-        allLen += dataLen;
-      }
-    } else {
-      for (int32_t i = 0; i < numOfRows; ++i) {
-        char*   pData = colDataGetVarData(pSrc, srcIdx + i);
-        int32_t dataLen = 0;
-        if (pSrc->info.type == TSDB_DATA_TYPE_JSON) {
-          dataLen = getJsonValueLen(pData);
-        } else if (IS_STR_DATA_BLOB(pSrc->info.type)) {
-          dataLen = blobDataTLen(pData);
-        } else {
-          dataLen = varDataTLen(pData);
-        }
-        pDst->varmeta.offset[dstIdx + i] = pDst->varmeta.length + allLen;
-        allLen += dataLen;
-      }
+    if (pDst->varmeta.offset == NULL) {
+      return TSDB_CODE_INVALID_PARA;
     }
-
-    if (allLen > 0) {
-      // copy data
-      if (pDst->varmeta.allocLen < pDst->varmeta.length + allLen) {
-        char* tmp = taosMemoryRealloc(pDst->pData, pDst->varmeta.length + allLen);
-        if (tmp == NULL) {
-          return terrno;
-        }
-
-        pDst->pData = tmp;
-        pDst->varmeta.allocLen = pDst->varmeta.length + allLen;
-      }
-      if (pSrc->hasNull) {
-        memcpy(pDst->pData + pDst->varmeta.length, srcAddr, allLen);
-      } else {
-        memcpy(pDst->pData + pDst->varmeta.length, colDataGetVarData(pSrc, srcIdx), allLen);
-      }
-      pDst->varmeta.length = pDst->varmeta.length + allLen;
+    if (allowShared && pDst->reassigned &&
+        colDataReuseBroadcast(pDst, dstIdx, pSrc, srcIdx, numOfRows)) {
+      return TSDB_CODE_SUCCESS;
     }
+    return colDataAssignVarRows(pDst, dstIdx, pSrc, srcIdx, numOfRows,
+                                allowShared);
   } else {
+    if (pSrc->reassigned) {
+      return TSDB_CODE_INVALID_PARA;
+    }
     if (pSrc->hasNull) {
       if (BitPos(dstIdx) == BitPos(srcIdx)) {
         for (int32_t i = 0; i < numOfRows; ++i) {
@@ -1696,6 +1761,7 @@ int32_t blockDataToBuf(char* buf, const SSDataBlock* pBlock) {
     *pStart++ = pCol->info.precision;
     *pStart++ = pCol->info.scale;
 
+    char* encodedOffsets = pStart;
     if (IS_VAR_DATA_TYPE(pCol->info.type)) {
       memcpy(pStart, pCol->varmeta.offset, numOfRows * sizeof(int32_t));
       pStart += numOfRows * sizeof(int32_t);
@@ -1710,12 +1776,16 @@ int32_t blockDataToBuf(char* buf, const SSDataBlock* pBlock) {
     pStart += sizeof(int32_t);
 
     if (pCol->reassigned && IS_VAR_DATA_TYPE(pCol->info.type) && NULL != pCol->pData) {
+      char* payload = pStart;
       for (int32_t row = 0; row < numOfRows; ++row) {
         int32_t offset = pCol->varmeta.offset[row];
         if (offset < 0) {
           continue;
         }
 
+        int32_t encodedOffset = (int32_t)(pStart - payload);
+        memcpy(encodedOffsets + (size_t)row * sizeof(encodedOffset),
+               &encodedOffset, sizeof(encodedOffset));
         char*   pColData = pCol->pData + offset;
         int32_t colSize = calcStrBytesByType(pCol->info.type, pColData);
         // if (pCol->info.type == TSDB_DATA_TYPE_JSON) {
@@ -5502,6 +5572,7 @@ int32_t blockEncodeImpl(const SSDataBlock* pBlock, char* data, size_t dataBuflen
     }
 
     // copy the null bitmap
+    char* encodedOffsets = data;
     size_t metaSize = 0;
     if (IS_VAR_DATA_TYPE(pColRes->info.type)) {
       if (IS_STR_DATA_BLOB(pColRes->info.type)) {
@@ -5535,6 +5606,8 @@ int32_t blockEncodeImpl(const SSDataBlock* pBlock, char* data, size_t dataBuflen
         char*   pColData = pColRes->pData + offset;
         int32_t colSize = calcStrBytesByType(pColRes->info.type, pColData);
 
+        memcpy(encodedOffsets + (size_t)row * sizeof(int32_t), &colSizes[col],
+               sizeof(int32_t));
         colSizes[col] += colSize;
         dataLen += colSize;
         if (dataLen > dataBuflen) goto _exit;
@@ -6841,30 +6914,41 @@ static int32_t colDataGetRowsLayout(const SColumnInfoData* pColInfoData, int32_t
     // the shared span does not cover every row, fall back to the row-by-row layout below
   }
 
+  int32_t code = colDataMeasureVarRows(pColInfoData, start, end, pOffset, pLen,
+                                       pContiguous);
+  *pAllNull = *pLen == 0;
+  return code;
+}
+
+static int32_t colDataMeasureVarRows(const SColumnInfoData* pCol, int32_t start,
+                                     int32_t end, int32_t* pOffset,
+                                     int64_t* pLen, bool* pContiguous) {
+  *pContiguous = true;
   int64_t expectOffset = -1;
   int32_t firstOffset = -1;
   int64_t total = 0;
   for (int32_t row = start; row <= end; ++row) {
-    int32_t offset = pColInfoData->varmeta.offset[row];
+    int32_t offset = pCol->varmeta.offset[row];
     if (offset < 0) {
       continue;  // null value of var type
     }
 
-    if ((int64_t)offset >= (int64_t)pColInfoData->varmeta.length) {
-      uError("invalid var data offset:%d, length:%u, row:%d, colType:%d", offset, pColInfoData->varmeta.length, row,
-             pColInfoData->info.type);
+    int64_t available = (int64_t)pCol->varmeta.length - offset;
+    if (available <= 0) {
+      uError("invalid var data offset:%d, length:%u, row:%d, colType:%d",
+             offset, pCol->varmeta.length, row, pCol->info.type);
       return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
     }
 
-    int64_t rowLen = blockDataVarRecordLen(pColInfoData->info.type, pColInfoData->pData + offset,
-                                          (int64_t)pColInfoData->varmeta.length - offset);
-    if (rowLen <= 0 || (int64_t)offset + rowLen > (int64_t)pColInfoData->varmeta.length) {
-      uError("invalid var data len:%" PRId64 ", offset:%d, length:%u, row:%d, colType:%d", rowLen, offset,
-             pColInfoData->varmeta.length, row, pColInfoData->info.type);
+    const char* data = pCol->pData + offset;
+    int64_t rowLen = blockDataVarRecordLen(pCol->info.type, data, available);
+    if (rowLen <= 0 || rowLen > available) {
+      uError("invalid var data len:%" PRId64 ", offset:%d, length:%u, "
+             "row:%d, colType:%d", rowLen, offset, pCol->varmeta.length, row,
+             pCol->info.type);
       return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
     }
 
-    *pAllNull = false;
     if (firstOffset < 0) {
       firstOffset = offset;
       expectOffset = offset;
