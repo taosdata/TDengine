@@ -120,12 +120,14 @@ Run the following command on the receiving side:
 
 ```shell
 taosx run \
-  -f 'local:/data/diode/in/site_a' \
+  -f 'local:/data/diode/in/site_a?checkpoint=true' \
   -t 'taos://192.168.1.101:6030/site_a_central' \
   -v
 ```
 
 The restore task keeps watching the inbound folder and replays the backup files into the target database `site_a_central` in write-event order.
+
+`checkpoint=true` enables checkpoint recovery for local `.z` files. The option is off by default. If the task is interrupted, keep the original backup files in the inbound folder and keep the taosX data directory. Correct the failure and rerun the command with the same settings. If a write outcome is uncertain, check the target database and backup before proceeding. For details, see [Enable checkpoint recovery](../../12-operations-and-tooling/02-operations/10-backup.md#enable-checkpoint-recovery).
 
 **Note**
 
@@ -148,8 +150,8 @@ One restore task corresponds to exactly one inbound folder. A restore task does 
 
 1. **Restore files in strict order.** Backup files must be replayed in TDengine write-event order. If a later file arrives first, hold it until the earlier file is available; never continue restoring later files while one is missing.
 2. **Use an independent backup chain for every source.** Each source database on the sending side has its own outbound folder, transfer task, inbound folder, and restore task; separate target databases are strongly recommended.
-3. **Expose only completed files.** On the sending side, `move.to` moves files atomically after they are fully written; on the receiving side, keep the diode temporary suffix as protection, and taosX additionally waits for a stable file size and modification time before consuming a file.
-4. **Never replay old files casually.** Re-importing the same file does not create duplicate rows, but replaying an older file after a newer one resets the values at the same table and timestamp to the older values; replaying historical files requires a recovery plan.
+3. **Publish only completed files.** On the sending side, `move.to` publishes completed backup files. On the receiving side, use a temporary suffix during transfer and rename each file to its final name after the transfer completes.
+4. **Replay files in order.** Replaying an older file after a newer one may overwrite rows with the same primary key. Plan the restore before replaying historical files.
 
 ## Backup File Naming and Import Behavior
 
@@ -167,9 +169,8 @@ Incremental backup files are named as follows:
 
 Import behavior:
 
-- Re-importing the same file does not create duplicate rows: a row with the same table name and timestamp overwrites the existing row.
 - Restoration must follow the write-event order, which is independent of the timestamps inside the rows. TDengine accepts writes with older timestamps, but backup files must be replayed in the original write order.
-- Partial and damaged files: `move.to` takes effect only after a file is fully written; the temporary suffix protects the file during transfer; recoverable errors (such as a connection interruption) are retried by taosX 10 times by default with a 5-second interval; if a file is corrupted and cannot be recovered by retry, the restore task exits with an error and the file must be handled manually before the chain continues.
+- For errors that can be safely retried, taosX retries up to 10 times by default, with a 5-second interval. When a file is damaged or a write outcome cannot be confirmed, taosX keeps the original file and reports an error. If configured to delete or move backup files, taosX acts on a file only after confirming its restore has completed.
 
 ## Aggregating Multiple Sending Sides
 
@@ -225,9 +226,7 @@ After a task restart, confirm that the next file to restore is the next one in t
 
 - taosExplorer does not currently support importing external backup files; cross-diode restore is available only through the taosX command line.
 - Out-of-order restore is not supported; a missing file must pause the restore of later files in that chain.
-- taosX does not keep a permanent ledger of restored files across runs; re-importing the same file writes the rows again (overwriting the same table and timestamp without creating duplicates).
-- Replaying an older backup file resets the values at the same table and timestamp to the older values.
-- If a file is corrupted and cannot be recovered by retry, the restore task fails and requires manual intervention.
+- To reuse checkpoints, keep the original input directory, target database, and persistent taosX data directory. With checkpoints disabled, rerunning the command starts from the beginning of each backup file still in the inbound folder.
 - Multiple independent sources cannot share one active inbound folder.
 - This solution relies on the reliability of the diode vendor's file-transfer utility, including ordering, temporary-suffix, and integrity guarantees.
 - High availability of the diode-facing transfer endpoint is provided by the vendor or network layer (for example, VIP or floating IP), not by TDengine clustering.
