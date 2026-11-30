@@ -68,6 +68,11 @@ int32_t tSimpleHashPrint(const SSHashObj *pHashObj);
  */
 int32_t tSimpleHashPut(SSHashObj *pHashObj, const void *key, size_t keyLen, const void *data, size_t dataLen);
 
+// The stored key remains valid across resizes until removal or cleanup.
+int32_t tSimpleHashGetOrPutKey(SSHashObj *pHashObj, const void *key,
+                               size_t keyLen, const void **storedKey,
+                               bool *inserted);
+
 /**
  * return the payload data with the specified key
  *

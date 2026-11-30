@@ -2126,13 +2126,38 @@ int32_t tDeserializeSCreateTagIdxReq(void *buf, int32_t bufLen, SCreateTagIndexR
   SDecoder decoder = {0};
   int32_t  code = 0;
   int32_t  lino;
+  char*    pStr = NULL;
+  uint32_t wireLen = 0;
   tDecoderInit(&decoder, buf, bufLen);
 
   TAOS_CHECK_EXIT(tStartDecode(&decoder));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->dbFName));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->stbName));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->colName));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->idxName));
+  // All four fields are fixed-size arrays that mndProcessCreateIdxReq() uses as NUL-terminated C
+  // strings (mInfo %s on idxName, mndAcquireDbByStb() -> tNameFromString() -> strlen() on stbName),
+  // so the wire payload must carry its NUL terminator. tDecodeCStrToN() only looks for the
+  // terminator when the payload exceeds the destination capacity: a payload that exactly fills the
+  // array without a trailing '\0' leaves it unterminated and the downstream walk runs past the end
+  // of the struct (CWE-125). wireLen == 0 must be rejected as well, because tDecodeBinary() then
+  // yields a one-past-end pointer that must not be dereferenced.
+  TAOS_CHECK_EXIT(tDecodeBinary(&decoder, (uint8_t**)&pStr, &wireLen));
+  if (wireLen == 0 || wireLen > sizeof(pReq->dbFName) || pStr[wireLen - 1] != '\0') {
+    TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  }
+  TAOS_MEMCPY(pReq->dbFName, pStr, wireLen);
+  TAOS_CHECK_EXIT(tDecodeBinary(&decoder, (uint8_t**)&pStr, &wireLen));
+  if (wireLen == 0 || wireLen > sizeof(pReq->stbName) || pStr[wireLen - 1] != '\0') {
+    TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  }
+  TAOS_MEMCPY(pReq->stbName, pStr, wireLen);
+  TAOS_CHECK_EXIT(tDecodeBinary(&decoder, (uint8_t**)&pStr, &wireLen));
+  if (wireLen == 0 || wireLen > sizeof(pReq->colName) || pStr[wireLen - 1] != '\0') {
+    TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  }
+  TAOS_MEMCPY(pReq->colName, pStr, wireLen);
+  TAOS_CHECK_EXIT(tDecodeBinary(&decoder, (uint8_t**)&pStr, &wireLen));
+  if (wireLen == 0 || wireLen > sizeof(pReq->idxName) || pStr[wireLen - 1] != '\0') {
+    TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  }
+  TAOS_MEMCPY(pReq->idxName, pStr, wireLen);
   TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->idxType));
 
   tEndDecode(&decoder);
@@ -5784,7 +5809,19 @@ int32_t tDeserializeSInstanceListReq(void *buf, int32_t bufLen, SInstanceListReq
   tDecoderInit(&decoder, buf, bufLen);
 
   TAOS_CHECK_EXIT(tStartDecode(&decoder));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->filter_type));
+  // filter_type is a fixed-size array that mndProcessInstanceList() uses as a NUL-terminated C
+  // string (strlen/strncasecmp), so the wire payload must carry its NUL terminator. wireLen == 0
+  // must be rejected as well: tDecodeBinary() then yields a one-past-end pointer when the field is
+  // last in the message, and tDecodeCStrToN() would read one byte past the decoded region (CWE-125).
+  {
+    char    *pStr = NULL;
+    uint32_t wireLen = 0;
+    TAOS_CHECK_EXIT(tDecodeBinary(&decoder, (uint8_t **)&pStr, &wireLen));
+    if (wireLen == 0 || wireLen > sizeof(pReq->filter_type) || pStr[wireLen - 1] != '\0') {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
+    TAOS_MEMCPY(pReq->filter_type, pStr, wireLen);
+  }
   tEndDecode(&decoder);
 
 _exit:
@@ -17208,7 +17245,9 @@ int32_t tDeserializeSMqAskEpReq(void *buf, int32_t bufLen, SMqAskEpReq *pReq) {
 
   TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pReq->consumerId));
   TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pReq->epoch));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->cgroup));
+  // cgroup is the last, fixed-size field: cgroup[] is handed to C string consumers as-is, so bound
+  // the decode against the array and require the payload to carry its own '\0' terminator.
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->cgroup, sizeof(pReq->cgroup)));
 
   tEndDecode(&decoder);
 

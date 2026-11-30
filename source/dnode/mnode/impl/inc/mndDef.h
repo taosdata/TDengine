@@ -1467,7 +1467,7 @@ typedef struct {
   int32_t dnodeId;
   int32_t numberFileset;
   int32_t finished;
-  int64_t startTime;
+  int64_t startTime;  // unit: ms
   int32_t newNumberFileset;
   int32_t newFinished;
   int32_t progress;

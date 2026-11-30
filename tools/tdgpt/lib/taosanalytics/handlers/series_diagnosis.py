@@ -15,10 +15,12 @@
 
 """series_diagnosis: request handler for whole-series anomaly scoring."""
 
+import math
+
 from lib.errors import failed_load_model_except
 from lib.log import AppLogger
 from lib.service_registry import loader
-from lib.util import do_initial_check, parse_options
+from lib.util import do_initial_check, get_algo, parse_options
 
 _MAX_SERIES_LENGTH = 40000
 
@@ -57,6 +59,10 @@ def handle_series_diagnosis(request):
         "score": <float>,
         "rows": 1
     }
+
+    The built-in algorithms (``diagnosis_mad``, ``diagnosis_zscore``) report a
+    non-negative deviation score. Built-ins and deployed models share the same
+    convention: higher = more anomalous, and the caller owns the threshold.
     """
     try:
         req_json = do_initial_check(request)
@@ -64,7 +70,13 @@ def handle_series_diagnosis(request):
         AppLogger.error("failed to parse series diagnosis request: %s", e)
         return {"msg": str(e), "rows": -1}
 
-    algo = req_json.get("algo", "").lower()
+    if not isinstance(req_json, dict):
+        return {"msg": "request body must be a JSON object", "rows": -1}
+
+    try:
+        algo = get_algo(req_json, "")
+    except ValueError as e:
+        return {"msg": str(e), "rows": -1}
     if not algo:
         return {"msg": "missing required field: algo", "rows": -1}
 
@@ -95,6 +107,11 @@ def handle_series_diagnosis(request):
 
     try:
         score = do_series_diagnosis(series, algo, params)
+        if not math.isfinite(score):
+            return {
+                "msg": "series diagnosis produced a non-finite score",
+                "rows": -1,
+            }
         return {"algo": algo, "score": score, "rows": 1}
     except Exception as e:
         AppLogger.error("series diagnosis failed: %s", e)
