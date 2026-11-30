@@ -47,7 +47,10 @@ func TestStart(t *testing.T) {
 	reporter := api.NewReporter(conf)
 	reporter.Init(router)
 	conf.RotationInterval = "1s"
-	StartMonitor("", conf, reporter)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer reporter.Close()
+	defer cancel()
+	StartMonitor(ctx, "", conf, reporter)
 	time.Sleep(2 * time.Second)
 	for k := range SysMonitor.outputs {
 		SysMonitor.Deregister(k)

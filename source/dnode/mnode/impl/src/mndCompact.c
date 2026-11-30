@@ -211,7 +211,8 @@ SSdbRow *mndCompactActionDecode(SSdbRaw *pRaw) {
 OVER:
   taosMemoryFreeClear(buf);
   if (terrno != TSDB_CODE_SUCCESS) {
-    mError("compact:%" PRId32 ", failed to decode from raw:%p since %s", pCompact->compactId, pRaw, terrstr());
+    mError("compact:%" PRId32 ", failed to decode from raw:%p since %s", pCompact != NULL ? pCompact->compactId : -1,
+           pRaw, terrstr());
     taosMemoryFreeClear(pRow);
     return NULL;
   }
@@ -238,7 +239,7 @@ int32_t mndCompactActionUpdate(SSdb *pSdb, SCompactObj *pOldCompact, SCompactObj
   return 0;
 }
 
-SCompactObj *mndAcquireCompact(SMnode *pMnode, int64_t compactId) {
+SCompactObj *mndAcquireCompact(SMnode *pMnode, int32_t compactId) {
   SSdb        *pSdb = pMnode->pSdb;
   SCompactObj *pCompact = sdbAcquire(pSdb, SDB_COMPACT, &compactId);
   if (pCompact == NULL && terrno == TSDB_CODE_SDB_OBJ_NOT_THERE) {

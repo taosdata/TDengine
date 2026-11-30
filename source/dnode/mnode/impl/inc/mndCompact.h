@@ -46,7 +46,7 @@ int32_t mndProcessKillCompactReq(SRpcMsg *pReq);
 
 int32_t mndProcessQueryCompactRsp(SRpcMsg *pReq);
 
-SCompactObj *mndAcquireCompact(SMnode *pMnode, int64_t compactId);
+SCompactObj *mndAcquireCompact(SMnode *pMnode, int32_t compactId);
 void mndReleaseCompact(SMnode *pMnode, SCompactObj *pCompact);
 
 void    mndCompactSendProgressReq(SMnode *pMnode, SCompactObj *pCompact);

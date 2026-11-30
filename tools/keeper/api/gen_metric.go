@@ -120,30 +120,30 @@ type SlowSqlDetailInfo struct {
 }
 
 func (gm *GeneralMetric) Init(c gin.IRouter) error {
-	c.POST("/general-metric", gm.handleFunc())
-	c.POST("/taosd-cluster-basic", gm.handleTaosdClusterBasic())
-	c.POST("/slow-sql-detail-batch", gm.handleSlowSqlDetailBatch())
-
 	conn, err := db.NewConnectorWithDbWithRetryForever(gm.username, gm.password, gm.host, gm.port, gm.database, gm.usessl)
 	if err != nil {
 		gmLogger.Errorf("init db connect error, msg:%s", err)
 		return err
 	}
-	gm.conn = conn
+	return gm.InitWithConnections(c, conn, conn)
+}
 
-	err = gm.createSTables()
-	if err != nil {
+func (gm *GeneralMetric) InitWithConnections(c gin.IRouter, writeConn, queryConn *db.Connector) error {
+	gm.conn = writeConn
+	if err := gm.createSTables(); err != nil {
 		gmLogger.Errorf("create stable error, msg:%s", err)
 		return err
 	}
 
-	err = gm.initColumnSeqMap()
-	if err != nil {
+	if err := gm.initColumnSeqMap(queryConn); err != nil {
 		gmLogger.Errorf("init  gColumnSeqMap error, msg:%s", err)
 		return err
 	}
 
-	return err
+	c.POST("/general-metric", gm.handleFunc())
+	c.POST("/taosd-cluster-basic", gm.handleTaosdClusterBasic())
+	c.POST("/slow-sql-detail-batch", gm.handleSlowSqlDetailBatch())
+	return nil
 }
 
 func NewGeneralMetric(conf *config.Config) *GeneralMetric {
@@ -376,7 +376,7 @@ func (gm *GeneralMetric) handleTaosdClusterBasic() gin.HandlerFunc {
 
 		sql := buildClusterBasicSQL(gm.database, request, tsMillis)
 
-		if _, err = gm.conn.Exec(context.Background(), sql, qid); err != nil {
+		if _, err = gm.conn.Exec(c.Request.Context(), sql, qid); err != nil {
 			gmLogger.Errorf("insert taosd_cluster_basic error, msg:%s", err)
 			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("insert taosd_cluster_basic error. %s", err)})
 			return
@@ -505,7 +505,7 @@ func (gm *GeneralMetric) handleSlowSqlDetailBatch() gin.HandlerFunc {
 			if (buf.Len() + len(sql)) < MAX_SQL_LEN {
 				buf.WriteString(sql)
 			} else {
-				if _, err = gm.conn.Exec(context.Background(), buf.String(), qid|uint64((qid_counter%255))); err != nil {
+				if _, err = gm.conn.Exec(c.Request.Context(), buf.String(), qid|uint64((qid_counter%255))); err != nil {
 					gmLogger.Errorf("insert taos_slow_sql_detail error, sql:%s, error:%s", buf.String(), err)
 					c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("insert taos_slow_sql_detail error. %s", err)})
 					return
@@ -524,7 +524,7 @@ func (gm *GeneralMetric) handleSlowSqlDetailBatch() gin.HandlerFunc {
 		}
 
 		if buf.Len() > len(sql_head) {
-			if _, err = gm.conn.Exec(context.Background(), buf.String(), qid|uint64((qid_counter%255))); err != nil {
+			if _, err = gm.conn.Exec(c.Request.Context(), buf.String(), qid|uint64((qid_counter%255))); err != nil {
 				gmLogger.Errorf("insert taos_slow_sql_detail error, data:%s, msg:%s", buf.String(), err)
 				c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("insert taos_slow_sql_detail error. %s", err)})
 				return
@@ -821,7 +821,7 @@ func Init(key string) {
 }
 
 // 初始化所有列序列
-func (gm *GeneralMetric) initColumnSeqMap() error {
+func (gm *GeneralMetric) initColumnSeqMap(queryConn *db.Connector) error {
 	for k := range gColumnSeqMap {
 		delete(gColumnSeqMap, k)
 	}
@@ -839,7 +839,7 @@ func (gm *GeneralMetric) initColumnSeqMap() error {
     order by stable_name asc;
 	`, gm.database)
 
-	data, err := gm.conn.QueryWithRetryForever(context.Background(), query, util.GetQidOwn(config.Conf.InstanceID))
+	data, err := queryConn.QueryWithRetryForever(context.Background(), query, util.GetQidOwn(config.Conf.InstanceID))
 
 	if err != nil {
 		return err
@@ -852,7 +852,7 @@ func (gm *GeneralMetric) initColumnSeqMap() error {
 	}
 	//set gColumnSeqMap with desc stables
 	for tableName, columnSeq := range gColumnSeqMap {
-		data, err := gm.conn.Query(context.Background(), fmt.Sprintf(`desc %s.%s;`, gm.database, tableName), util.GetQidOwn(config.Conf.InstanceID))
+		data, err := queryConn.Query(context.Background(), fmt.Sprintf(`desc %s.%s;`, gm.database, tableName), util.GetQidOwn(config.Conf.InstanceID))
 
 		if err != nil {
 			return err

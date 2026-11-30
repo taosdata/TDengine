@@ -183,6 +183,19 @@ int32_t hSemiJoinDo(struct SOperatorInfo* pOperator) {
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t hJoinCopyProbePrefix(SHJoinOperatorInfo* pJoin) {
+  SHJoinCtx* pCtx = &pJoin->ctx;
+  SSDataBlock* pRes = pJoin->finBlk;
+  int32_t remaining = pCtx->probeStartIdx - pCtx->probePreIdx;
+  int32_t rows = TMIN(remaining, pRes->info.capacity - pRes->info.rows);
+  HJ_ERR_RET(hJoinCopyNMatchRowsToBlock(pJoin, pRes, pCtx->probePreIdx, rows));
+  pCtx->probePreIdx += rows;
+  if (pCtx->probePreIdx == pCtx->probeStartIdx) {
+    pCtx->probePhase = E_JOIN_PHASE_CUR;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t hAntiJoinDo(struct SOperatorInfo* pOperator) {
   SHJoinOperatorInfo* pJoin = pOperator->info;
   SHJoinTableCtx*     pProbe = pJoin->pProbe;
@@ -190,15 +203,10 @@ int32_t hAntiJoinDo(struct SOperatorInfo* pOperator) {
   size_t              bufLen = 0;
 
   if (E_JOIN_PHASE_PRE == pCtx->probePhase) {
-    int32_t rows = pCtx->probeStartIdx - pCtx->probePreIdx;
-    int32_t rowsLeft = pJoin->finBlk->info.capacity - pJoin->finBlk->info.rows;
-    int32_t rowsToCopy = TMIN(rows, rowsLeft);
-    HJ_ERR_RET(hJoinCopyNMatchRowsToBlock(pJoin, pJoin->finBlk, pCtx->probePreIdx, rowsToCopy));
-    pCtx->probePreIdx += rowsToCopy;
-    if (rowsToCopy < rows) {
+    HJ_ERR_RET(hJoinCopyProbePrefix(pJoin));
+    if (hJoinBlkReachThreshold(pJoin, pJoin->finBlk->info.rows)) {
       return TSDB_CODE_SUCCESS;
     }
-    pCtx->probePhase = E_JOIN_PHASE_CUR;
   }
 
   if (E_JOIN_PHASE_CUR == pCtx->probePhase) {
@@ -502,15 +510,10 @@ int32_t hFullJoinDo(struct SOperatorInfo* pOperator) {
   while (pCtx->rowRemains) {
     switch (pCtx->probePhase) {
       case E_JOIN_PHASE_PRE: {
-        int32_t rows = pCtx->probeStartIdx - pCtx->probePreIdx;
-        int32_t rowsLeft = pJoin->finBlk->info.capacity - pJoin->finBlk->info.rows;
-        int32_t rowsToCopy = TMIN(rows, rowsLeft);
-        HJ_ERR_RET(hJoinCopyNMatchRowsToBlock(pJoin, pJoin->finBlk, pCtx->probePreIdx, rowsToCopy));
-        pCtx->probePreIdx += rowsToCopy;
-        if (rowsToCopy < rows) {
+        HJ_ERR_RET(hJoinCopyProbePrefix(pJoin));
+        if (hJoinBlkReachThreshold(pJoin, pJoin->finBlk->info.rows)) {
           return TSDB_CODE_SUCCESS;
         }
-        pCtx->probePhase = E_JOIN_PHASE_CUR;
         break;
       }
       case E_JOIN_PHASE_CUR: {
@@ -784,15 +787,8 @@ int32_t hLeftJoinDo(struct SOperatorInfo* pOperator) {
   while (pCtx->rowRemains) {
     switch (pCtx->probePhase) {
       case E_JOIN_PHASE_PRE: {
-        int32_t rows = pCtx->probeStartIdx - pCtx->probePreIdx;
-        int32_t rowsLeft = pJoin->finBlk->info.capacity - pJoin->finBlk->info.rows;
-        if (rows <= rowsLeft) {
-          HJ_ERR_RET(hJoinCopyNMatchRowsToBlock(pJoin, pJoin->finBlk, 0, rows));        
-          pCtx->probePhase = E_JOIN_PHASE_CUR;
-        } else {
-          HJ_ERR_RET(hJoinCopyNMatchRowsToBlock(pJoin, pJoin->finBlk, 0, rowsLeft));
-          pJoin->ctx.probePreIdx += rowsLeft;
-          
+        HJ_ERR_RET(hJoinCopyProbePrefix(pJoin));
+        if (hJoinBlkReachThreshold(pJoin, pJoin->finBlk->info.rows)) {
           return TSDB_CODE_SUCCESS;
         }
         break;

@@ -17,6 +17,7 @@ import html
 import os
 import re
 import signal
+import shutil
 import subprocess
 import sys
 import time
@@ -142,6 +143,16 @@ def run_group(debug_dir, artifact_dir, name, environment, *, include=None, exclu
     return result.returncode, results
 
 
+def prepare_temp_dir(path):
+    if path.is_symlink():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+    elif path.exists():
+        path.unlink()
+    path.mkdir(mode=0o700)
+
+
 def start_taosd(debug_dir, artifact_dir):
     bin_dir = debug_dir / "build" / "bin"
     taosd = bin_dir / "taosd"
@@ -149,9 +160,12 @@ def start_taosd(debug_dir, artifact_dir):
     config_dir = artifact_dir / "taos-config"
     data_dir = config_dir / "data"
     log_dir = config_dir / "log"
+    temp_dir = config_dir / "tmp"
     config_dir.mkdir(parents=True, exist_ok=True)
     data_dir.mkdir(exist_ok=True)
     log_dir.mkdir(exist_ok=True)
+    prepare_temp_dir(temp_dir)
+    print(f"[macos-ci] prepared isolated temp directory: {temp_dir}", flush=True)
     (config_dir / "taos.cfg").write_text(
         "\n".join(
             (
@@ -160,6 +174,7 @@ def start_taosd(debug_dir, artifact_dir):
                 "serverPort 6030",
                 f"dataDir {data_dir}",
                 f"logDir {log_dir}",
+                f"tempDir {temp_dir}",
                 "asyncLog 0",
                 "monitor 0",
                 "supportVnodes 1024",

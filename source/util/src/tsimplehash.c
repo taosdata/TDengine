@@ -210,69 +210,67 @@ static int32_t tSimpleHashTableResize(SSHashObj *pHashObj) {
   return code;
 }
 
-int32_t tSimpleHashPut(SSHashObj *pHashObj, const void *key, size_t keyLen, const void *data, size_t dataLen) {
-  if (!pHashObj || !key) {
-    return TSDB_CODE_INVALID_PARA;
-  }
-
-  uint32_t hashVal = (*pHashObj->hashFp)(key, (uint32_t)keyLen);
-
-  // need the resize process, write lock applied
-  if (SHASH_NEED_RESIZE(pHashObj)) {
-    int32_t code = tSimpleHashTableResize(pHashObj);
-    if (TSDB_CODE_SUCCESS != code) {
-      return code;
-    }
-  }
-
-  int32_t slot = HASH_INDEX(hashVal, pHashObj->capacity);
-
-  SHNode *pNode = pHashObj->hashList[slot];
-  if (!pNode) {
-    SHNode *pNewNode = doCreateHashNode(pHashObj, key, keyLen, data, dataLen, hashVal);
-    if (!pNewNode) {
-      return terrno;
-    }
-
-    pHashObj->hashList[slot] = pNewNode;
-    pHashObj->size += 1;
-    return 0;
-  }
-
-  while (pNode) {
-    if ((keyLen == pNode->keyLen) && (*(pHashObj->equalFp))(GET_SHASH_NODE_KEY(pNode, pNode->dataLen), key, keyLen) == 0) {
-      break;
-    }
-    pNode = pNode->next;
-  }
-
-  if (!pNode) {
-    SHNode *pNewNode = doCreateHashNode(pHashObj, key, keyLen, data, dataLen, hashVal);
-    if (!pNewNode) {
-      return terrno;
-    }
-    pNewNode->next = pHashObj->hashList[slot];
-    pHashObj->hashList[slot] = pNewNode;
-    pHashObj->size += 1;
-  } else if (data) {  // update data
-    memcpy(GET_SHASH_NODE_DATA(pNode), data, dataLen);
-  }
-
-  return 0;
-}
-
-static FORCE_INLINE SHNode *doSearchInEntryList(SSHashObj *pHashObj, const void *key, size_t keyLen, int32_t index) {
+static FORCE_INLINE SHNode *doSearchInEntryList(SSHashObj *pHashObj,
+                                               const void *key, size_t keyLen,
+                                               int32_t index) {
   SHNode *pNode = pHashObj->hashList[index];
   while (pNode) {
     const char *p = GET_SHASH_NODE_KEY(pNode, pNode->dataLen);
 
-    if (pNode->keyLen == keyLen && ((*(pHashObj->equalFp))(p, key, keyLen) == 0)) {
+    if (pNode->keyLen == keyLen && pHashObj->equalFp(p, key, keyLen) == 0) {
       break;
     }
     pNode = pNode->next;
   }
 
   return pNode;
+}
+
+static int32_t doPut(SSHashObj *pHashObj, const void *key, size_t keyLen,
+                     const void *data, size_t dataLen, SHNode **result,
+                     bool *inserted) {
+  if (!pHashObj || !key) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  uint32_t hashVal = pHashObj->hashFp(key, (uint32_t)keyLen);
+  int32_t slot = HASH_INDEX(hashVal, pHashObj->capacity);
+  SHNode *pNode = doSearchInEntryList(pHashObj, key, keyLen, slot);
+  if (inserted) *inserted = false;
+  if (!pNode) {
+    if (SHASH_NEED_RESIZE(pHashObj)) {
+      int32_t code = tSimpleHashTableResize(pHashObj);
+      if (code != TSDB_CODE_SUCCESS) return code;
+      slot = HASH_INDEX(hashVal, pHashObj->capacity);
+    }
+    pNode = doCreateHashNode(pHashObj, key, keyLen, data, dataLen, hashVal);
+    if (!pNode) return terrno;
+    pNode->next = pHashObj->hashList[slot];
+    pHashObj->hashList[slot] = pNode;
+    pHashObj->size++;
+    if (inserted) *inserted = true;
+  } else if (data) {
+    memcpy(GET_SHASH_NODE_DATA(pNode), data, dataLen);
+  }
+  if (result) *result = pNode;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t tSimpleHashPut(SSHashObj *pHashObj, const void *key, size_t keyLen,
+                       const void *data, size_t dataLen) {
+  return doPut(pHashObj, key, keyLen, data, dataLen, NULL, NULL);
+}
+
+int32_t tSimpleHashGetOrPutKey(SSHashObj *pHashObj, const void *key,
+                               size_t keyLen, const void **storedKey,
+                               bool *inserted) {
+  if (!storedKey || !inserted) return TSDB_CODE_INVALID_PARA;
+  SHNode *pNode = NULL;
+  int32_t code = doPut(pHashObj, key, keyLen, NULL, 0, &pNode, inserted);
+  if (code == TSDB_CODE_SUCCESS) {
+    *storedKey = GET_SHASH_NODE_KEY(pNode, pNode->dataLen);
+  }
+  return code;
 }
 
 static FORCE_INLINE bool taosHashTableEmpty(const SSHashObj *pHashObj) { return tSimpleHashGetSize(pHashObj) == 0; }
