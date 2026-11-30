@@ -1346,6 +1346,20 @@ static bool taosIsCalendarDayDuration(int64_t duration, char unit,
   return true;
 }
 
+STimeWindow taosOffsetTimeWindow(STimeWindow window, int64_t startOffset,
+                                 int64_t endOffset) {
+  if (window.skey > window.ekey ||
+      (startOffset > 0 && window.skey > TSKEY_MAX - startOffset) ||
+      (endOffset < 0 && window.ekey < TSKEY_MIN - endOffset)) {
+    return TSWINDOW_DESC_INITIALIZER;
+  }
+  window.skey = startOffset < 0 && window.skey < TSKEY_MIN - startOffset
+                    ? TSKEY_MIN : window.skey + startOffset;
+  window.ekey = endOffset > 0 && window.ekey > TSKEY_MAX - endOffset
+                    ? TSKEY_MAX : window.ekey + endOffset;
+  return window;
+}
+
 int64_t taosTimeAdd(int64_t t, int64_t duration, char unit, int32_t precision, timezone_t tz) {
   if (duration == 0) {
     return t;

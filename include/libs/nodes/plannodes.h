@@ -32,6 +32,16 @@ extern "C" {
 #define EX_INTERVAL_MAX_WINDOWS   100000
 #define EX_INTERVAL_MAX_FUNCTIONS 16
 
+#define HASH_JOIN_TIME_RANGE_LEFT  0x1
+#define HASH_JOIN_TIME_RANGE_RIGHT 0x2
+// Match-only is a standalone mode. Legacy executors must see neither target
+// bit so they keep rows outside the range for unmatched output.
+#define HASH_JOIN_TIME_RANGE_MATCH_ONLY 0x4
+#if HASH_JOIN_TIME_RANGE_MATCH_ONLY & \
+    (HASH_JOIN_TIME_RANGE_LEFT | HASH_JOIN_TIME_RANGE_RIGHT)
+#error "Hash join match-only mode overlaps the legacy target bits"
+#endif
+
 typedef enum EDataOrderLevel {
   DATA_ORDER_LEVEL_NONE = 1,  // no timestamp order guarantee
   DATA_ORDER_LEVEL_IN_BLOCK,  // ordered only inside each data block
