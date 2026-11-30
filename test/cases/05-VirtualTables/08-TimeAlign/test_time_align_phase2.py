@@ -30,9 +30,16 @@ one independent sequence per partition, so NEXT never crosses a partition
 boundary even when one merged view block carries several partitions.
 """
 
+import re
+import sys
+from pathlib import Path
+
 import taos
 
-from new_test_framework.utils import TDSql, tdLog, tdSql
+from new_test_framework.utils import TDSql, tdCom, tdLog, tdSql
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from vtable_util import build_vstable_sql, build_vtable_child_sql, build_vtable_normal_sql
 
 DB = "ta_align_p2"
 BASE_TS = 1767225600000
@@ -85,7 +92,7 @@ class TestTimeAlignPhase2:
     def setup_class(cls):
         tdLog.debug(f"start to execute {__file__}")
         tdSql.execute(f"drop database if exists {DB}")
-        tdSql.execute(f"create database {DB}")
+        tdSql.execute(f"create database {DB} vgroups 2")
         tdSql.execute(f"use {DB}")
 
         tdSql.execute("create table t(ts timestamp, v int, w int, s varchar(16))")
@@ -2271,3 +2278,200 @@ class TestTimeAlignPhase2:
             "select count(*), count(v), count(v_p), count(v_n) from "
             "table(time_align(table d_cnt, TRUE, 'v:PREV:_p;v:NEXT:_n'))",
             [[7, 3, 7, 5]])
+
+    def do_wide_boundary_scans(self):
+        columns = [(f"c{i}", "int") for i in range(96)]
+        tdSql.execute(f"use {DB}")
+        tdSql.execute("create table origin_a(ts timestamp, v int, heartbeat int)")
+        tdSql.execute("create table origin_b(ts timestamp, v int)")
+        tdSql.execute(f"insert into origin_a values ({ts(0)}, 11, 1) ({ts(9000)}, 22, 2)")
+        tdSql.execute(f"insert into origin_b values ({ts(4000)}, 7) ({ts(6000)}, 9)")
+        refs = {"c71": "origin_a.v", "c81": "origin_a.v", "c91": "origin_b.v"}
+        tdSql.execute(build_vstable_sql(columns, "wide_vs"))
+        tdSql.execute(build_vtable_child_sql("wide_vc", refs, "1,true,1,1,'a','b'", columns, "wide_vs"))
+        tdSql.execute(build_vtable_normal_sql("wide_vn", refs, columns))
+        tdSql.execute("create table wide_ph(ts timestamp, " + ", ".join(f"{c} {t}" for c, t in columns) + ")")
+        tdSql.execute(f"insert into wide_ph(ts,c71,c81,c91) values ({ts(0)},11,11,NULL) "
+                      f"({ts(4000)},NULL,NULL,7) ({ts(6000)},NULL,NULL,9) ({ts(9000)},22,22,NULL)")
+        for table in ("wide_vs", "wide_vc", "wide_vn", "wide_ph"):
+            for method in ("c71:PREV:;c81:NEXT:;c91:PREV:", "c71:PREV:;c81:PREV(1s):;c91:PREV:",
+                           "c71:NEXT(1n):;c81:PREV(1n):;c91:NEXT:", "c71:NEXT:;c81:NEXT:;c91:NEXT:"):
+                sql = f"select cast(ts as bigint),c71,c81,c91 from table(time_align(table {table}, '{method}'))"
+                tdSql.query(sql + " order by ts")
+                all_rows = list(tdSql.queryResult)
+                for lo, hi in ((4000, 6000), (4001, 8999), (9000, 4000)):
+                    expected = [row for row in all_rows if ts(lo) <= row[0] <= ts(hi)]
+                    filtered = sql + f" where ts >= {ts(lo)} and ts <= {ts(hi)}"
+                    self._expect(filtered + " order by ts", expected)
+                    self._expect(filtered + " order by ts desc limit 1 offset 1", expected[::-1][1:2])
+
+        case = "test_time_align_wide_boundary_plan"
+        directory = Path(__file__).parent
+        tdCom.compare_testcase_result(str(directory / "in" / f"{case}.in"),
+                                      str(directory / "ans" / f"{case}.ans"), case)
+
+        for table in ("wide_vs", "wide_vn"):
+            split = (f"select /*+ split_scan() */ c71,c81,c91 from table(time_align(table {table}, "
+                     "'c71:PREV(10s):;c81:NEXT(10s):;c91:PREV:'))")
+            self._expect(split + f" where ts >= {ts(9000)} and ts <= {ts(4000)}", [])
+            self._expect(split + f" where ts >= {ts(4000)} and ts <= {ts(6000)} order by ts",
+                         [[11, 22, 7], [11, 22, 9]])
+
+        self._expect("select s_p,s_n from table(time_align(table t, 's:PREV:_p;s:NEXT:_n')) "
+                     f"where ts = {ts(1000)}", [["aa", ""]])
+        tdSql.execute("create table align_probe(ts timestamp, v int)")
+        tdSql.execute(f"insert into align_probe values ({ts(1000)},1)")
+        self._expect("select a.v_p from align_probe p left join "
+                     "table(time_align(table t, 'v:PREV:_p')) a on p.ts=a.ts "
+                     f"where p.ts >= {ts(1000)}", [[1]])
+
+        tdSql.execute("create stable pk_st(ts timestamp, pk int primary key, v int) tags(site int)")
+        for site in range(6):
+            table = f"pk_ct{site}"
+            tdSql.execute(f"create table {table} using pk_st tags({site})")
+            if site == 5:
+                tdSql.execute(f"insert into {table} values ({ts(0)},1,99)")
+                continue
+            tdSql.execute(f"insert into {table} values ({ts(0)},1,{site}) ({ts(0)},2,{site + 5}) "
+                          f"({ts(1000)},1,NULL) ({ts(1000)},2,NULL) ({ts(2000)},1,{site + 10})")
+        for hint in ("", "/*+ para_tables_sort() */"):
+            for order in ("asc", "desc"):
+                source = "table(time_align(table pk_st, TRUE, 'v:PREV:_p;v:NEXT:_n'))"
+                sql = f"select {hint} cast(ts as bigint),site,pk,v_p,v_n from {source}"
+                sort = f" order by ts {order},site,pk"
+                tdSql.query(sql + sort)
+                expected = [row for row in tdSql.queryResult if row[0] == ts(1000) and row[1] < 4]
+                self._expect(sql + f" where ts = {ts(1000)} and site < 4" + sort, expected)
+        self._expect(f"select count(*) from table(time_align(table pk_st)) where ts = {ts(1000)}", [[10]])
+
+    def test_sparse_files_and_multi_block_virtual_reader(self):
+        """Read a narrow TIME_ALIGN window across persisted NULL blocks.
+
+        1. Flush a heartbeat and sparse values into many storage blocks.
+        2. Check boundary values, physical read counts and multi-block virtual output.
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.4.4.0
+
+        Labels: common,ci
+
+        Jira: None
+
+        History:
+            - 2026-11-27 Joey Sima Added persisted sparse boundary coverage.
+        """
+        name = "ta_align_sparse_files"
+        tdSql.execute(f"drop database if exists {name}")
+        tdSql.execute(f"create database {name} vgroups 1 maxrows 256 stt_trigger 1")
+        try:
+            tdSql.execute(f"use {name}")
+            tdSql.execute("create table src(ts timestamp, v int, heartbeat int)")
+            size = 24000
+            for start in range(0, size, 500):
+                rows = " ".join(f"({ts(i)},{i if i in (0, size - 1) else 'NULL'},1)"
+                                for i in range(start, start + 500))
+                tdSql.execute("insert into src values " + rows)
+            tdSql.execute(f"flush database {name}")
+            tdSql.execute("create stable vs(ts timestamp, v int, h int) tags(site int) virtual 1")
+            tdSql.execute("create vtable vc(v from src.v,h from src.heartbeat) using vs tags(1)")
+            for source in ("src", "vs"):
+                heartbeat = "heartbeat" if source == "src" else "h"
+                scan = f"table(time_align(table {source}, 'v:PREV:_p;v:NEXT:_n;{heartbeat}:PREV:_p'))"
+                where = f"where ts between {ts(2000)} and {ts(19000)}"
+                query = f"select cast(ts as bigint),v_p,v_n,{heartbeat}_p from {scan} {where} order by ts"
+                tdSql.query(query)
+                expected = [(ts(i), 0, size - 1, 1) for i in range(2000, 19001)]
+                assert [tuple(row) for row in tdSql.queryResult] == expected
+            query = (f"select v_p,v_n from table(time_align(table src, 'v:PREV:_p;v:NEXT:_n')) "
+                     f"where ts = {ts(12000)}")
+            self._expect(query, [[0, size - 1]])
+            def file_blocks_are_pruned():
+                plan = " ".join(str(row[0]) for row in tdSql.queryResult)
+                checked = re.search(r"check_rows=(\d+)", plan)
+                sma = re.search(r"sma_load_blocks=(\d+)", plan)
+                return (checked is not None and 0 < int(checked[1]) < size // 2
+                        and sma is not None and int(sma[1]) > 0)
+
+            # FLUSH can return while rows are still moving into the file set.
+            tdSql.checkResultsByFunc("explain analyze verbose true " + query, file_blocks_are_pruned, retry=30)
+        finally:
+            tdSql.execute(f"use {DB}")
+            tdSql.execute(f"drop database {name}")
+
+    def test_cross_precision_boundary_buckets(self):
+        """Preserve partial timestamp buckets when pushing TIME_ALIGN ranges.
+
+        1. Compare native sources and virtual normal and super tables at ms, us and ns.
+        2. Check a sub-millisecond source row and an ordinary unaligned upper bound.
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.4.4.0
+
+        Labels: common,ci
+
+        Jira: None
+
+        History:
+            - 2026-11-27 Joey Sima Added cross-precision boundary coverage.
+        """
+        units = {"ms": 1, "us": 1000, "ns": 1000000}
+        try:
+            for unit, factor in units.items():
+                name = f"ta_align_range_{unit}"
+                tdSql.execute(f"drop database if exists {name}")
+                tdSql.execute(f"create database {name} precision '{unit}'")
+                tdSql.execute(f"create table {name}.src(ts timestamp, v int, h int)")
+                ticks = [ts(0) * factor, ts(2000) * factor + factor // 2, ts(2001) * factor, ts(4000) * factor]
+                rows = " ".join(f"({tick},{value},1)" for tick, value in zip(ticks, (7, "NULL", 12, 19)))
+                tdSql.execute(f"insert into {name}.src values " + rows)
+            for dst, factor in units.items():
+                tdSql.execute(f"use ta_align_range_{dst}")
+                for src in units:
+                    if src == dst:
+                        continue
+                    ref = f"ta_align_range_{src}.src"
+                    tdSql.execute(f"create vtable vn_{src}(ts timestamp,v int from {ref}.v,h int from {ref}.h)")
+                    tdSql.execute(f"create stable vs_{src}(ts timestamp,v int,h int) tags(site int) virtual 1")
+                    tdSql.execute(f"create vtable vc_{src}(v from {ref}.v,h from {ref}.h) using vs_{src} tags(1)")
+                    bound = ts(2000) * factor + factor // 2
+                    for table in (f"vn_{src}", f"vs_{src}"):
+                        for method in ("v:PREV:_p;v:NEXT:_n", "v:PREV(10s):_p;v:NEXT(10s):_n"):
+                            sql = (f"select cast(ts as bigint),v_p,v_n,h_p from table("
+                                   f"time_align(table {table}, '{method};h:PREV(10s):_p'))")
+                            tdSql.query(sql + " order by ts")
+                            expected = [row for row in tdSql.queryResult if row[0] <= bound]
+                            self._expect(sql + f" where ts <= {bound} order by ts", expected)
+                    if units[src] < factor:
+                        sql = f"select cast(ts as bigint),h from vs_{src}"
+                        tdSql.query(sql + " order by ts")
+                        expected = [row for row in tdSql.queryResult if row[0] <= bound]
+                        self._expect(sql + f" where ts <= {bound} order by ts", expected)
+        finally:
+            tdSql.execute(f"use {DB}")
+            for unit in units:
+                tdSql.execute(f"drop database if exists ta_align_range_{unit}")
+
+    def test_wide_boundary_scans(self):
+        """Project sparse columns and seed both sides of a closed range
+
+        1. Compare sparse virtual and physical series against the unfiltered result.
+        2. Check duplicate references, empty ranges, spans, and reverse order.
+        3. Compare the verbose plans for narrow projections and bounded scans against the golden plans.
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.4.4.0
+
+        Labels: common,ci
+
+        Jira: None
+
+        History:
+            - 2026-11-27 Joey Sima Added sparse TIME_ALIGN scan regression.
+        """
+        self.do_wide_boundary_scans()

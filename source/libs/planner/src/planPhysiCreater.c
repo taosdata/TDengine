@@ -1902,6 +1902,22 @@ static int32_t createTableScanPhysiNode(SPhysiPlanContext* pCxt, SSubplan* pSubp
   (void)tNameGetFullDbName(&pScanLogicNode->tableName, pSubplan->dbFName);
   pTableScan->dataRequired = pScanLogicNode->dataRequired;
   pTableScan->lastScanType = pScanLogicNode->lastScanType;
+  pTableScan->alignSeedMode = pScanLogicNode->alignSeedMode;
+  pTableScan->alignSourceRange = pScanLogicNode->alignSourceRange;
+  if (pScanLogicNode->pAlignSeedPrevCols != NULL) {
+    pTableScan->pAlignSeedPrevCols = taosArrayDup(pScanLogicNode->pAlignSeedPrevCols, NULL);
+    if (pTableScan->pAlignSeedPrevCols == NULL) {
+      nodesDestroyNode((SNode*)pTableScan);
+      return terrno;
+    }
+  }
+  if (pScanLogicNode->pAlignSeedNextCols != NULL) {
+    pTableScan->pAlignSeedNextCols = taosArrayDup(pScanLogicNode->pAlignSeedNextCols, NULL);
+    if (pTableScan->pAlignSeedNextCols == NULL) {
+      nodesDestroyNode((SNode*)pTableScan);
+      return terrno;
+    }
+  }
   pTableScan->intervalLimit = pScanLogicNode->intervalLimit;
   pTableScan->pDynamicScanFuncs = NULL;
   int32_t code = nodesCloneList(pScanLogicNode->pDynamicScanFuncs, &pTableScan->pDynamicScanFuncs);

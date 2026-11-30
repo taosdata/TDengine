@@ -103,10 +103,12 @@ class TimeAlignDataDispatchTest : public ::testing::Test {
     stub.set(syncIsReadyForRead, ready);
     stub.set(qStreamGetReaderInfo, reader);
     stub.set(tmsgSendRsp, capture);
-    req.base.type = STRIGGER_PULL_TIME_ALIGN_DATA;
-    req.base.streamId = 11;
-    req.base.readerTaskId = 22;
-    req.base.sessionId = STREAM_TRIGGER_REALTIME_SESSIONID;
+    // Value-initialize the data request, including its optional round session and source supertable.
+    req.timeAlignDataReq = {};
+    req.timeAlignDataReq.base.type = STRIGGER_PULL_TIME_ALIGN_DATA;
+    req.timeAlignDataReq.base.streamId = 11;
+    req.timeAlignDataReq.base.readerTaskId = 22;
+    req.timeAlignDataReq.base.sessionId = STREAM_TRIGGER_REALTIME_SESSIONID;
     req.timeAlignDataReq.uid = 7;
     req.timeAlignDataReq.ekey = 25;
     req.timeAlignDataReq.ver = 10;

@@ -376,6 +376,143 @@ static std::vector<char> makeWireField(int16_t type,
   return field;
 }
 
+TEST(TimeAlignPlanTest, TableScanSeedProtocol) {
+  for (uint8_t mode : {ALIGN_SEED_NONE, ALIGN_SEED_PREV, ALIGN_SEED_NEXT, ALIGN_SEED_BOTH}) {
+    SNode* raw = nullptr;
+    ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN, &raw));
+    NodePtr source(raw, nodesDestroyNode);
+    auto* scan = reinterpret_cast<STableScanPhysiNode*>(raw);
+    scan->alignSeedMode = mode;
+    scan->scanRange = {100, 200};
+    col_id_t prev = 17, next = 65;
+    if (mode & ALIGN_SEED_PREV) {
+      scan->pAlignSeedPrevCols = taosArrayInit(1, sizeof(prev));
+      ASSERT_NE(nullptr, taosArrayPush(scan->pAlignSeedPrevCols, &prev));
+    }
+    if (mode & ALIGN_SEED_NEXT) {
+      scan->pAlignSeedNextCols = taosArrayInit(1, sizeof(next));
+      ASSERT_NE(nullptr, taosArrayPush(scan->pAlignSeedNextCols, &next));
+    }
+
+    auto check = [&](SNode* result) {
+      NodePtr owner(result, nodesDestroyNode);
+      auto* decoded = reinterpret_cast<STableScanPhysiNode*>(result);
+      ASSERT_NE(nullptr, decoded);
+      EXPECT_EQ(mode, decoded->alignSeedMode);
+      EXPECT_EQ(100, decoded->scanRange.skey);
+      EXPECT_EQ(200, decoded->scanRange.ekey);
+      for (bool before : {true, false}) {
+        auto* cols = before ? decoded->pAlignSeedPrevCols : decoded->pAlignSeedNextCols;
+        if (mode & (before ? ALIGN_SEED_PREV : ALIGN_SEED_NEXT)) {
+          ASSERT_EQ(1u, taosArrayGetSize(cols));
+          EXPECT_EQ(before ? prev : next, *static_cast<col_id_t*>(taosArrayGet(cols, 0)));
+          EXPECT_NE(cols, before ? scan->pAlignSeedPrevCols : scan->pAlignSeedNextCols);
+        } else {
+          EXPECT_EQ(nullptr, cols);
+        }
+      }
+    };
+
+    SNode* result = nullptr;
+    ASSERT_EQ(0, nodesCloneNode(raw, &result));
+    check(result);
+    char* json = nullptr;
+    ASSERT_EQ(0, nodesNodeToString(raw, false, &json, nullptr));
+    ASSERT_EQ(mode == ALIGN_SEED_NONE, std::string(json).find("AlignSeed") == std::string::npos);
+    ASSERT_EQ(0, nodesStringToNode(json, &result));
+    taosMemoryFree(json);
+    check(result);
+
+    char* wire = nullptr;
+    int32_t len = 0;
+    ASSERT_EQ(0, nodesNodeToMsg(raw, &wire, &len));
+    std::vector<char> legacy(wire, wire + 6);
+    for (int32_t pos = 6; pos < len;) {
+      uint16_t field = 0;
+      memcpy(&field, wire + pos, sizeof(field));
+      int32_t next = pos + 6 + readWireI32(wire + pos + 2);
+      ASSERT_LE(next, len);
+      if (ntohs(field) <= 17) legacy.insert(legacy.end(), wire + pos, wire + next);
+      pos = next;
+    }
+    writeWireI32(legacy.data() + 2, legacy.size() - 6);
+    ASSERT_EQ(0, nodesMsgToNode(legacy.data(), legacy.size(), &result));
+    NodePtr old(result, nodesDestroyNode);
+    auto* fallback = reinterpret_cast<STableScanPhysiNode*>(result);
+    EXPECT_EQ(ALIGN_SEED_NONE, fallback->alignSeedMode);
+    EXPECT_EQ((mode & ALIGN_SEED_PREV) ? TSKEY_MIN : 100, fallback->scanRange.skey);
+    EXPECT_EQ((mode & ALIGN_SEED_NEXT) ? TSKEY_MAX : 200, fallback->scanRange.ekey);
+    if (mode == ALIGN_SEED_NONE) {
+      for (int32_t pos = 6; pos < len;) {
+        ASSERT_LE(pos + 6, len);
+        uint16_t field = 0;
+        memcpy(&field, wire + pos, sizeof(field));
+        EXPECT_LE(ntohs(field), 17);
+        pos += 6 + readWireI32(wire + pos + 2);
+      }
+    }
+    ASSERT_EQ(0, nodesMsgToNode(wire, len, &result));
+    taosMemoryFree(wire);
+    check(result);
+  }
+}
+
+TEST(TimeAlignPlanTest, LogicalScanOwnsSeedColumnLists) {
+  SNode* raw = nullptr;
+  ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_LOGIC_PLAN_SCAN, &raw));
+  NodePtr source(raw, nodesDestroyNode);
+  auto* scan = reinterpret_cast<SScanLogicNode*>(raw);
+  scan->alignSeedMode = ALIGN_SEED_BOTH;
+  scan->alignSourceRange = true;
+  col_id_t prev = 7, next = 119;
+  scan->pAlignSeedPrevCols = taosArrayInit(1, sizeof(prev));
+  scan->pAlignSeedNextCols = taosArrayInit(1, sizeof(next));
+  ASSERT_NE(nullptr, taosArrayPush(scan->pAlignSeedPrevCols, &prev));
+  ASSERT_NE(nullptr, taosArrayPush(scan->pAlignSeedNextCols, &next));
+  for (bool json : {false, true}) {
+    SNode* copy = nullptr;
+    if (json) {
+      char* text = nullptr;
+      ASSERT_EQ(0, nodesNodeToString(raw, false, &text, nullptr));
+      ASSERT_EQ(0, nodesStringToNode(text, &copy));
+      taosMemoryFree(text);
+    } else {
+      ASSERT_EQ(0, nodesCloneNode(raw, &copy));
+    }
+    NodePtr owner(copy, nodesDestroyNode);
+    auto* decoded = reinterpret_cast<SScanLogicNode*>(copy);
+    EXPECT_TRUE(decoded->alignSourceRange);
+    EXPECT_EQ(ALIGN_SEED_BOTH, decoded->alignSeedMode);
+    ASSERT_EQ(1u, taosArrayGetSize(decoded->pAlignSeedPrevCols));
+    ASSERT_EQ(1u, taosArrayGetSize(decoded->pAlignSeedNextCols));
+    EXPECT_NE(decoded->pAlignSeedPrevCols, scan->pAlignSeedPrevCols);
+    EXPECT_NE(decoded->pAlignSeedNextCols, scan->pAlignSeedNextCols);
+    EXPECT_EQ(prev, *static_cast<col_id_t*>(taosArrayGet(decoded->pAlignSeedPrevCols, 0)));
+    EXPECT_EQ(next, *static_cast<col_id_t*>(taosArrayGet(decoded->pAlignSeedNextCols, 0)));
+  }
+}
+
+TEST(TimeAlignPlanTest, IgnoreJoinRangeFromLegacyAlignedPlan) {
+  SNode* raw = nullptr;
+  ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN, &raw));
+  NodePtr source(raw, nodesDestroyNode);
+  auto* scan = reinterpret_cast<STableScanPhysiNode*>(raw);
+  scan->scanRange = {100, 200};
+  ASSERT_EQ(0, nodesListMakeStrictAppend(&scan->pAlignCols, reinterpret_cast<SNode*>(makeColumn("v", 2, true, 2))));
+  for (bool json : {false, true}) {
+    char* wire = nullptr;
+    int32_t len = 0;
+    ASSERT_EQ(0, json ? nodesNodeToString(raw, false, &wire, &len) : nodesNodeToMsg(raw, &wire, &len));
+    SNode* result = nullptr;
+    ASSERT_EQ(0, json ? nodesStringToNode(wire, &result) : nodesMsgToNode(wire, len, &result));
+    taosMemoryFree(wire);
+    NodePtr owner(result, nodesDestroyNode);
+    auto* decoded = reinterpret_cast<STableScanPhysiNode*>(result);
+    EXPECT_EQ(TSKEY_MIN, decoded->scanRange.skey);
+    EXPECT_EQ(TSKEY_MAX, decoded->scanRange.ekey);
+  }
+}
+
 TEST(LastScanPlanTest, TlvLegacyOrderUnknownAndMalformed) {
   constexpr int16_t kOldField = 14;
   constexpr int16_t kNewField = 17;

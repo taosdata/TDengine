@@ -518,6 +518,9 @@ typedef struct STableScanInfo {
   // for virtual super table scan
   SSDataBlock*    pOrgBlock;
   SSDataBlock*    pVstbOutputBlock;
+  SSDataBlock*    pBoundaryBlock;
+  SHashObj*       pVtbAlignSeedStates;  // origin uid -> SAlignSourceState
+  uint8_t         staticSeedPhase;
   SHashObj*       pVtableReaderLimits;  // source uid -> SLimitInfo for interleaved readers
   bool            ignoreTag;
   bool            virtualStableScan;
@@ -545,6 +548,8 @@ typedef struct STableScanInfo {
   SSDataBlock*    pAlignPendingIn;  // input block waiting for a phase-switch flush
   int8_t          alignPhase;
   bool            alignPhaseValid;
+  bool            alignAfterSeeded;
+  int8_t          alignOrder;
 } STableScanInfo;
 
 typedef enum ESubTableInputType {

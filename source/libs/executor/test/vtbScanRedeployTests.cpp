@@ -20,6 +20,11 @@
 #include <atomic>
 #include <cstdlib>
 #include <initializer_list>
+#include <memory>
+
+#include "alignstage.h"
+#include "functionMgt.h"
+#include "ttime.h"
 
 #include "dynqueryctrl.h"
 #include "executor.h"
@@ -308,5 +313,74 @@ TEST(VtbScanPartitionTest, ReopenUsesGroupBoundAfterReset) {
     ASSERT_EQ(vtbScanNext(&h.op, &result), TSDB_CODE_SUCCESS);
     EXPECT_EQ(h.dynInfo.vtbScan.dynTbUid, uid);
     EXPECT_EQ(result, nullptr);
+  }
+}
+
+TEST(TimeAlignBoundaryStage, SeedsCarryValuesWithoutPublishingBoundaryRows) {
+  ASSERT_EQ(0, fmFuncMgtInit());
+  SExecTaskInfo task{};
+  for (int8_t order : {TSDB_ORDER_ASC, TSDB_ORDER_DESC}) {
+    for (int span : {0, 5, 20}) {
+      SCOPED_TRACE(::testing::Message() << "order=" << +order << " span=" << span);
+      SAlignStageCol cols[2]{};
+      for (int i = 0; i < 2; ++i) {
+        cols[i].srcSlotId = 1;
+        cols[i].outSlotId = i + 2;
+        cols[i].method = i == 0 ? ALIGN_METHOD_PREV : ALIGN_METHOD_NEXT;
+        cols[i].type.type = TSDB_DATA_TYPE_INT;
+        cols[i].type.bytes = sizeof(int32_t);
+        cols[i].hasSpan = span != 0;
+        cols[i].spanValue = span;
+        cols[i].spanUnit = TIME_UNIT_MILLISECOND;
+      }
+      SAlignStage* rawStage = nullptr;
+      ASSERT_EQ(0, alignStageCreate(&rawStage, cols, 2, 0, 0, nullptr, true, order, &task));
+      std::unique_ptr<SAlignStage, decltype(&alignStageDestroy)> stage(rawStage, alignStageDestroy);
+      SSDataBlock* raw = nullptr;
+      ASSERT_EQ(0, createDataBlock(&raw));
+      std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> block(raw, blockDataDestroy);
+      for (int i = 0; i < 4; ++i) {
+        auto col = createColumnInfoData(i == 0 ? TSDB_DATA_TYPE_TIMESTAMP : TSDB_DATA_TYPE_INT,
+                                        i == 0 ? sizeof(int64_t) : sizeof(int32_t), i + 1);
+        ASSERT_EQ(0, blockDataAppendColInfo(raw, &col));
+      }
+      ASSERT_EQ(0, blockDataEnsureCapacity(raw, 2));
+      auto column = [](SSDataBlock* b, int slot) {
+        return static_cast<SColumnInfoData*>(taosArrayGet(b->pDataBlock, slot));
+      };
+      auto setRow = [&](int row, int64_t ts, bool missing) {
+        int value = static_cast<int>(ts);
+        ASSERT_EQ(0, colDataSetVal(column(raw, 0), row, reinterpret_cast<char*>(&ts), false));
+        ASSERT_EQ(0, colDataSetVal(column(raw, 1), row, reinterpret_cast<char*>(&value), missing));
+        colDataSetNULL(column(raw, 2), row);
+        colDataSetNULL(column(raw, 3), row);
+      };
+      bool asc = order == TSDB_ORDER_ASC;
+      raw->info.rows = 2;
+      setRow(0, asc ? 70 : 130, false);
+      setRow(1, asc ? 90 : 110, false);
+      ASSERT_EQ(0, alignStageSeedForward(rawStage, 42, 0, raw));
+      raw->info.rows = 1;
+      setRow(0, 100, true);
+      SSDataBlock* ready = nullptr;
+      ASSERT_EQ(0, alignStageFeed(rawStage, 42, 0, raw, &ready));
+      ASSERT_EQ(nullptr, ready);
+      ASSERT_TRUE(alignStageSeriesHasPending(rawStage, 42));
+      raw->info.rows = 2;
+      setRow(0, asc ? 110 : 90, false);
+      setRow(1, asc ? 130 : 70, false);
+      ASSERT_EQ(0, alignStageResolvePending(rawStage, 42, 0, raw));
+      ASSERT_EQ(0, alignStageFlushSeries(rawStage, 42, &ready));
+      ASSERT_NE(nullptr, ready);
+      ASSERT_EQ(1, ready->info.rows);
+      EXPECT_EQ(100, *reinterpret_cast<int64_t*>(colDataGetData(column(ready, 0), 0)));
+      for (int slot : {2, 3}) {
+        auto* out = column(ready, slot);
+        EXPECT_EQ(span == 5, colDataIsNull_s(out, 0));
+        if (span != 5) EXPECT_EQ(slot == 2 ? 90 : 110, *reinterpret_cast<int*>(colDataGetData(out, 0)));
+      }
+      ASSERT_EQ(0, alignStageFlushNext(rawStage, &ready));
+      EXPECT_EQ(nullptr, ready);
+    }
   }
 }

@@ -1,0 +1,95 @@
+
+taos> set max_binary_display_width 160;
+taos> alter local "queryPolicy" "1";
+
+taos> use ta_align_p2;
+Database changed.
+
+taos> explain verbose true select ts,c71,c91 from table(time_align(table wide_ph)) where ts >= 1767225604000;
+                                                                            QUERY_PLAN                                                                            |
+===================================================================================================================================================================
+ -> Projection (columns=3 width=16 input_order=unknown)                                                                                                           |
+       Output: columns=3 width=16                                                                                                                                 |
+       Output: Ignore Group Id: true                                                                                                                              |
+       Merge ResBlocks: True                                                                                                                                      |
+    -> Table Scan on wide_ph (columns=3 width=24 order=[asc|1 desc|0] mode=ts_order data_load=data)                                                               |
+          Output: columns=5 width=24                                                                                                                              |
+          Time Range: [1767225604000, 9223372036854775807]                                                                                                        |
+          Filter: conditions=(`ta_align_p2`.`wide_ph`.`ts` >= 1767225604000)                                                                                      |
+
+taos> explain verbose true select ts,c71,c91 from table(time_align(table wide_vs, 'c71:PREV:;c91:PREV:')) where ts >= 1767225604000;
+                                                                            QUERY_PLAN                                                                            |
+===================================================================================================================================================================
+ -> Projection (columns=3 width=16 input_order=asc)                                                                                                               |
+       Output: columns=3 width=16                                                                                                                                 |
+       Output: Ignore Group Id: true                                                                                                                              |
+       Merge ResBlocks: True                                                                                                                                      |
+    -> Dynamic Query Control for Virtual Stable Scan (columns=3 origin_vgroup_num=2 width=24 input_order=asc)                                                     |
+          Output: columns=5 width=24                                                                                                                              |
+       -> Virtual Table Scan on wide_vs (columns=3 width=24)                                                                                                      |
+             Output: columns=5 width=24                                                                                                                           |
+             Filter: conditions=(`ta_align_p2`.`wide_vs`.`ts` >= 1767225604000)                                                                                   |
+          -> Data Exchange 2:1 (width=16)                                                                                                                         |
+                Output: columns=3 width=16                                                                                                                        |
+             -> Table Scan on wide_vs (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=data)                                                      |
+                   Output: columns=3 width=16                                                                                                                     |
+                   Time Range: [1767225604000, 9223372036854775807]                                                                                               |
+       -> Data Exchange 2:1 (width=804)                                                                                                                           |
+             Output: columns=10 width=804                                                                                                                         |
+          -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                |
+                Output: columns=10 width=804                                                                                                                      |
+
+taos> explain verbose true select ts,c71,c91 from table(time_align(table wide_vc, 'c71:NEXT:;c91:NEXT:')) where ts <= 1767225606000;
+                                                                            QUERY_PLAN                                                                            |
+===================================================================================================================================================================
+ -> Projection (columns=3 width=16 input_order=asc)                                                                                                               |
+       Output: columns=3 width=16                                                                                                                                 |
+       Output: Ignore Group Id: true                                                                                                                              |
+       Merge ResBlocks: True                                                                                                                                      |
+    -> Virtual Table Scan on wide_vc (columns=3 width=24)                                                                                                         |
+          Output: columns=5 width=24                                                                                                                              |
+          Filter: conditions=(`ta_align_p2`.`wide_vc`.`ts` <= 1767225606000)                                                                                      |
+       -> Data Exchange 1:1 (width=12)                                                                                                                            |
+             Output: columns=2 width=12                                                                                                                           |
+          -> Table Scan on origin_b (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)                                                        |
+                Output: columns=2 width=12                                                                                                                        |
+                Time Range: [-9223372036854775808, 1767225606000]                                                                                                 |
+       -> Data Exchange 1:1 (width=12)                                                                                                                            |
+             Output: columns=2 width=12                                                                                                                           |
+          -> Table Scan on origin_a (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)                                                        |
+                Output: columns=2 width=12                                                                                                                        |
+                Time Range: [-9223372036854775808, 1767225606000]                                                                                                 |
+
+taos> explain verbose true select /*+ split_scan() */ ts,c71,c81,c91 from table(time_align(table wide_vn, 'c71:PREV:;c81:NEXT:;c91:PREV:')) where ts between 1767225604000 and 1767225606000;
+                                                                            QUERY_PLAN                                                                            |
+===================================================================================================================================================================
+ -> Projection (columns=4 width=20 input_order=asc)                                                                                                               |
+       Output: columns=4 width=20                                                                                                                                 |
+       Output: Ignore Group Id: true                                                                                                                              |
+       Merge ResBlocks: True                                                                                                                                      |
+    -> Virtual Table Scan on wide_vn (columns=4 width=32)                                                                                                         |
+          Output: columns=7 width=32                                                                                                                              |
+          Filter: conditions=((`ta_align_p2`.`wide_vn`.`ts` >= 1767225604000) AND (`ta_align_p2`.`wide_vn`.`ts` <= 1767225606000))                                |
+       -> Data Exchange 1:1 (width=12)                                                                                                                            |
+             Output: columns=2 width=12                                                                                                                           |
+          -> Table Scan on origin_b (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)                                                        |
+                Output: columns=2 width=12                                                                                                                        |
+                Time Range: [1767225604000, 1767225606000]                                                                                                        |
+       -> Data Exchange 1:1 (width=12)                                                                                                                            |
+             Output: columns=2 width=12                                                                                                                           |
+          -> Table Scan on origin_a (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)                                                        |
+                Output: columns=2 width=12                                                                                                                        |
+                Time Range: [1767225604000, 1767225606000]                                                                                                        |
+
+taos> explain verbose true select ts,c71,c81 from table(time_align(table wide_ph, 'c71:PREV(1s):;c81:NEXT(2s):')) where ts between 1767225604000 and 1767225606000;
+                                                                            QUERY_PLAN                                                                            |
+===================================================================================================================================================================
+ -> Projection (columns=3 width=16 input_order=unknown)                                                                                                           |
+       Output: columns=3 width=16                                                                                                                                 |
+       Output: Ignore Group Id: true                                                                                                                              |
+       Merge ResBlocks: True                                                                                                                                      |
+    -> Table Scan on wide_ph (columns=3 width=24 order=[asc|1 desc|0] mode=ts_order data_load=data)                                                               |
+          Output: columns=5 width=24                                                                                                                              |
+          Time Range: [1767225603000, 1767225608000]                                                                                                              |
+          Filter: conditions=((`ta_align_p2`.`wide_ph`.`ts` >= 1767225604000) AND (`ta_align_p2`.`wide_ph`.`ts` <= 1767225606000))                                |
+

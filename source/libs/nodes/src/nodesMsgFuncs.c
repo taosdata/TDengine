@@ -4053,20 +4053,64 @@ enum {
   PHY_TABLE_SCAN_CODE_INTERVAL_LIMIT,
   PHY_TABLE_SCAN_CODE_ALIGN_COLS,
   PHY_TABLE_SCAN_CODE_LAST_SCAN_TYPE,
+  PHY_TABLE_SCAN_CODE_ALIGN_SEED_MODE,
+  PHY_TABLE_SCAN_CODE_ALIGN_SEED_PREV_COLS,
+  PHY_TABLE_SCAN_CODE_ALIGN_SEED_NEXT_COLS,
+  PHY_TABLE_SCAN_CODE_ALIGN_RANGE,
 };
+
+static int32_t alignScanRangeToMsg(const void* obj, STlvEncoder* encoder) {
+  const STableScanPhysiNode* scan = obj;
+  TAOS_CHECK_RETURN(tlvEncodeValueI64(encoder, scan->scanRange.skey));
+  TAOS_CHECK_RETURN(tlvEncodeValueI64(encoder, scan->scanRange.ekey));
+  return tlvEncodeValueBool(encoder, scan->alignSourceRange);
+}
+
+static int32_t msgToAlignScanRange(STlvDecoder* decoder, void* obj) {
+  STableScanPhysiNode* scan = obj;
+  TAOS_CHECK_RETURN(tlvDecodeValueI64(decoder, &scan->scanRange.skey));
+  TAOS_CHECK_RETURN(tlvDecodeValueI64(decoder, &scan->scanRange.ekey));
+  return tlvDecodeValueBool(decoder, &scan->alignSourceRange);
+}
+
+static int32_t alignSeedColsToMsg(const void* pObj, STlvEncoder* pEncoder) {
+  const SArray* cols = pObj;
+  for (int32_t i = 0; i < taosArrayGetSize(cols); ++i) {
+    int32_t code = tlvEncodeValueI16(pEncoder, *(col_id_t*)taosArrayGet(cols, i));
+    if (code != TSDB_CODE_SUCCESS) return code;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t msgToAlignSeedCols(STlvDecoder* decoder, void* pObj) {
+  SArray** cols = pObj;
+  if (*cols != NULL || decoder->bufSize % sizeof(col_id_t) != 0) {
+    return TSDB_CODE_INVALID_MSG_LEN;
+  }
+  int32_t count = decoder->bufSize / sizeof(col_id_t);
+  *cols = taosArrayInit_s(sizeof(col_id_t), count);
+  if (*cols == NULL) return terrno;
+  for (int32_t i = 0; i < count; ++i) {
+    int32_t code = tlvDecodeValueI16(decoder, taosArrayGet(*cols, i));
+    if (code != TSDB_CODE_SUCCESS) return code;
+  }
+  return TSDB_CODE_SUCCESS;
+}
 
 static int32_t physiTableScanNodeInlineToMsg(const void* pObj, STlvEncoder* pEncoder) {
   const STableScanPhysiNode* pNode = (const STableScanPhysiNode*)pObj;
 
+  // Older executors skip the extension. Give them every row needed to interpolate.
+  STimeWindow legacyRange = nodesLegacyAlignScanRange(pNode);
   int32_t code = tlvEncodeValueU8(pEncoder, pNode->scanSeq[0]);
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeValueU8(pEncoder, pNode->scanSeq[1]);
   }
   if (TSDB_CODE_SUCCESS == code) {
-    code = tlvEncodeValueI64(pEncoder, pNode->scanRange.skey);
+    code = tlvEncodeValueI64(pEncoder, legacyRange.skey);
   }
   if (TSDB_CODE_SUCCESS == code) {
-    code = tlvEncodeValueI64(pEncoder, pNode->scanRange.ekey);
+    code = tlvEncodeValueI64(pEncoder, legacyRange.ekey);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeValueDouble(pEncoder, pNode->ratio);
@@ -4186,6 +4230,20 @@ static int32_t physiTableScanNodeToMsg(const void* pObj, STlvEncoder* pEncoder) 
   if (TSDB_CODE_SUCCESS == code && pNode->pAlignCols != NULL) {
     code = tlvEncodeObj(pEncoder, PHY_TABLE_SCAN_CODE_ALIGN_COLS, nodeListToMsg, pNode->pAlignCols);
   }
+  if (code == TSDB_CODE_SUCCESS && (pNode->alignSourceRange || pNode->alignSeedMode != ALIGN_SEED_NONE)) {
+    code = tlvEncodeObj(pEncoder, PHY_TABLE_SCAN_CODE_ALIGN_RANGE, alignScanRangeToMsg, pNode);
+  }
+  if (code == TSDB_CODE_SUCCESS && pNode->alignSeedMode != ALIGN_SEED_NONE) {
+    code = tlvEncodeU8(pEncoder, PHY_TABLE_SCAN_CODE_ALIGN_SEED_MODE, pNode->alignSeedMode);
+    if (code == TSDB_CODE_SUCCESS && taosArrayGetSize(pNode->pAlignSeedPrevCols) > 0) {
+      code = tlvEncodeObj(pEncoder, PHY_TABLE_SCAN_CODE_ALIGN_SEED_PREV_COLS,
+                          alignSeedColsToMsg, pNode->pAlignSeedPrevCols);
+    }
+    if (code == TSDB_CODE_SUCCESS && taosArrayGetSize(pNode->pAlignSeedNextCols) > 0) {
+      code = tlvEncodeObj(pEncoder, PHY_TABLE_SCAN_CODE_ALIGN_SEED_NEXT_COLS,
+                          alignSeedColsToMsg, pNode->pAlignSeedNextCols);
+    }
+  }
 
   return code;
 }
@@ -4281,6 +4339,7 @@ static int32_t msgToPhysiTableScanNode(STlvDecoder* pDecoder, void* pObj) {
   pNode->lastScanType = LAST_SCAN_NONE;
   pNode->intervalLimit = 0;
 
+  STlv* alignRange = NULL;
   int32_t code = TSDB_CODE_SUCCESS;
   STlv*   pTlv = NULL;
   tlvForEach(pDecoder, pTlv, code) {
@@ -4353,6 +4412,18 @@ static int32_t msgToPhysiTableScanNode(STlvDecoder* pDecoder, void* pObj) {
       case PHY_TABLE_SCAN_CODE_INTERVAL_LIMIT:
         code = tlvDecodeI64(pTlv, &pNode->intervalLimit);
         break;
+      case PHY_TABLE_SCAN_CODE_ALIGN_RANGE:
+        alignRange = pTlv;
+        break;
+      case PHY_TABLE_SCAN_CODE_ALIGN_SEED_MODE:
+        code = tlvDecodeU8(pTlv, &pNode->alignSeedMode);
+        break;
+      case PHY_TABLE_SCAN_CODE_ALIGN_SEED_PREV_COLS:
+        code = tlvDecodeObjFromTlv(pTlv, msgToAlignSeedCols, &pNode->pAlignSeedPrevCols);
+        break;
+      case PHY_TABLE_SCAN_CODE_ALIGN_SEED_NEXT_COLS:
+        code = tlvDecodeObjFromTlv(pTlv, msgToAlignSeedCols, &pNode->pAlignSeedNextCols);
+        break;
       case PHY_TABLE_SCAN_CODE_ALIGN_COLS:
         code = msgToNodeListFromTlv(pTlv, (void**)&pNode->pAlignCols);
         break;
@@ -4361,6 +4432,12 @@ static int32_t msgToPhysiTableScanNode(STlvDecoder* pDecoder, void* pObj) {
     }
   }
 
+  if (code == TSDB_CODE_SUCCESS && alignRange != NULL) {
+    code = tlvDecodeObjFromTlv(alignRange, msgToAlignScanRange, pNode);
+  } else if (code == TSDB_CODE_SUCCESS && pNode->pAlignCols != NULL) {
+    // Legacy optimizers could derive a join range independently of TIME_ALIGN.
+    pNode->scanRange = TSWINDOW_INITIALIZER;
+  }
   return code;
 }
 

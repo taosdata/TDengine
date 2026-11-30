@@ -118,6 +118,8 @@ int32_t extWinInstallStreamJoinFilter(SOperatorInfo* pOperator, SStreamJoinFilte
 // clang-format off
 int32_t createExchangeOperatorInfo(void* pTransporter, SExchangePhysiNode* pExNode, SExecTaskInfo* pTaskInfo, SOperatorInfo** pInfo);
 
+bool isVirtualAlignSeedScan(const SOperatorInfo* op);
+int32_t detachVirtualAlignScanBlock(SOperatorInfo* op, SSDataBlock* block);
 int32_t createTableScanOperatorInfo(STableScanPhysiNode* pTableScanNode, SReadHandle* pHandle, STableListInfo* pTableList, SExecTaskInfo* pTaskInfo, SOperatorInfo** pInfo);
 
 int32_t createTableSeqScanOperatorInfo(void* pReadHandle, SExecTaskInfo* pTaskInfo, SOperatorInfo** pOptrInfo);

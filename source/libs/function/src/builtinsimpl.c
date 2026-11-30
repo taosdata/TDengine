@@ -6110,6 +6110,25 @@ static int32_t fillNextWriteValue(SqlFunctionCtx* pCtx, const char* pData, int32
   return colDataSetVal(pOutput, pos, pData, false);
 }
 
+int32_t fillForwardSeed(SqlFunctionCtx* ctx, const SDataType* type, const char* data, int64_t ts) {
+  TAOS_CHECK_RETURN(fillforwardFunctionSetup(ctx, ctx->resultInfo));
+  SFillforwardInfo* info = GET_ROWCELL_INTERBUF(ctx->resultInfo);
+  return fillPrevValueSet(&info->value, type, data, ts);
+}
+
+int32_t fillNextResolveSeed(SqlFunctionCtx* ctx, SColumnInfoData* output, const char* data, int64_t ts) {
+  SFillNextInfo* info = GET_ROWCELL_INTERBUF(ctx->resultInfo);
+  for (int32_t k = info->pendingHead; k < taosArrayGetSize(info->pPending); ++k) {
+    SFillNextPending* pending = taosArrayGet(info->pPending, k);
+    bool valid = false;
+    TAOS_CHECK_RETURN(fillSpanContains(&info->span, pending->rowTs, info->span.range.hasSpan ? ts : 0, &valid));
+    if (valid) TAOS_CHECK_RETURN(colDataSetVal(output, pending->pos, data, false));
+  }
+  taosArrayClear(info->pPending);
+  info->pendingHead = 0;
+  return TSDB_CODE_SUCCESS;
+}
+
 // NEXT is a forward-looking fill: a row whose source is NULL is written as a
 // temporary NULL and its output position is queued in pPending.  The first
 // non-NULL value seen later (in this or a later input block) fills every queued
