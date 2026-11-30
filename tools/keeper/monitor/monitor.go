@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"github.com/taosdata/taoskeeper/api"
-	"github.com/taosdata/taoskeeper/db"
 	"github.com/taosdata/taoskeeper/infrastructure/config"
 	"github.com/taosdata/taoskeeper/infrastructure/log"
 	"github.com/taosdata/taoskeeper/util"
@@ -31,7 +30,7 @@ import (
 
 var logger = log.GetLogger("MON")
 
-func StartMonitor(identity string, conf *config.Config, reporter *api.Reporter) {
+func StartMonitor(ctx context.Context, identity string, conf *config.Config, reporter *api.Reporter) {
 	if len(identity) == 0 {
 		hostname, err := os.Hostname()
 		if err != nil {
@@ -52,15 +51,24 @@ func StartMonitor(identity string, conf *config.Config, reporter *api.Reporter) 
 	}
 	escapedIdentity := util.EscapeTruncRunes(identity, api.IdentifyChars)
 
+	conn := reporter.WriteConnector()
 	systemStatus := make(chan SysStatus)
+	SysMonitor.Register(systemStatus)
 	_ = pool.GoroutinePool.Submit(func() {
+		defer SysMonitor.Deregister(systemStatus)
 		var (
 			cpuPercent  float64
 			memPercent  float64
 			totalReport int
 		)
 
-		for status := range systemStatus {
+		for {
+			var status SysStatus
+			select {
+			case <-ctx.Done():
+				return
+			case status = <-systemStatus:
+			}
 			if status.CpuError == nil {
 				cpuPercent = status.CpuPercent
 			}
@@ -80,24 +88,11 @@ func StartMonitor(identity string, conf *config.Config, reporter *api.Reporter) 
 
 			sql := fmt.Sprintf("insert into `km_%s` using keeper_monitor tags ('%s') values ( now, "+
 				" %f, %f, %d)", kn, escapedIdentity, cpuPercent, memPercent, totalReport)
-			conn, err := db.NewConnectorWithDb(conf.TDengine.Username, conf.TDengine.Password, conf.TDengine.Host,
-				conf.TDengine.Port, conf.Metrics.Database.Name, conf.TDengine.Usessl)
-			if err != nil {
-				logger.Errorf("connect to database error, msg:%s", err)
-				return
-			}
-
-			ctx := context.Background()
-			if _, err = conn.Exec(ctx, sql, util.GetQidOwn(config.Conf.InstanceID)); err != nil {
+			if _, err := conn.Exec(ctx, sql, util.GetQidOwn(config.Conf.InstanceID)); err != nil && ctx.Err() == nil {
 				logger.Errorf("execute sql:%s, error:%s", sql, err)
-			}
-
-			if err := conn.Close(); err != nil {
-				logger.Errorf("close connection error, msg:%s", err)
 			}
 		}
 	})
-	SysMonitor.Register(systemStatus)
 	interval, err := time.ParseDuration(conf.RotationInterval)
 	if err != nil {
 		panic(err)

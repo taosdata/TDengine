@@ -17,6 +17,7 @@ package system
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -40,7 +41,7 @@ var logger = log.GetLogger("PRG")
 // Global memoryStore reference for cleanup on shutdown
 var memoryStore *process.MemoryStore
 
-func Init() *http.Server {
+func Init() (*http.Server, func()) {
 	conf := config.InitConfig()
 	log.ConfigLog()
 
@@ -48,7 +49,7 @@ func Init() *http.Server {
 		cmd := cmd.NewCommand(conf)
 		cmd.Process(conf)
 		os.Exit(0)
-		return nil
+		return nil, nil
 	}
 
 	router := CreateRouter(false, &conf.Cors)
@@ -57,7 +58,8 @@ func Init() *http.Server {
 
 	reporter := api.NewReporter(conf)
 	reporter.Init(router)
-	monitor.StartMonitor(conf.Metrics.Cluster, conf, reporter)
+	ctx, cancel := context.WithCancel(context.Background())
+	monitor.StartMonitor(ctx, conf.Metrics.Cluster, conf, reporter)
 
 	// v2: Create memory store and parser (must be before route registration)
 	// Use configurable TTL from config file (convert seconds to duration)
@@ -77,9 +79,21 @@ func Init() *http.Server {
 
 	go func() {
 		// wait for monitor to all metric received
-		time.Sleep(time.Second * 35)
+		timer := time.NewTimer(35 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
 
-		processor := process.NewProcessor(conf)
+		processor, err := process.NewProcessorWithConnector(ctx, conf, reporter.QueryConnector())
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			panic(err)
+		}
 		node := api.NewNodeExporter(processor, memoryStore, reporter)
 		node.Init(router)
 
@@ -100,12 +114,12 @@ func Init() *http.Server {
 	}
 
 	gen_metric := api.NewGeneralMetric(conf)
-	if err := gen_metric.Init(router); err != nil {
+	if err := gen_metric.InitWithConnections(router, reporter.WriteConnector(), reporter.QueryConnector()); err != nil {
 		panic(err)
 	}
 
 	adapter := api.NewAdapter(conf, gen_metric)
-	if err := adapter.Init(router); err != nil {
+	if err := adapter.InitWithConnections(router, reporter.WriteConnector(), reporter.QueryConnector()); err != nil {
 		panic(err)
 	}
 
@@ -113,13 +127,18 @@ func Init() *http.Server {
 		Addr:              conf.Host + ":" + strconv.Itoa(conf.Port),
 		Handler:           router,
 		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
 
-	return server
+	return server, func() {
+		cancel()
+		reporter.Close()
+	}
 }
 
-func Start(server *http.Server) {
+func Start(server *http.Server, stopMonitoring func()) {
 	prg := newProgram(server)
+	prg.stopMonitoring = stopMonitoring
 	svcConfig := &service.Config{
 		Name:        "taoskeeper",
 		DisplayName: "taoskeeper",
@@ -135,7 +154,8 @@ func Start(server *http.Server) {
 }
 
 type program struct {
-	server *http.Server
+	server         *http.Server
+	stopMonitoring func()
 }
 
 func newProgram(server *http.Server) *program {
@@ -180,6 +200,10 @@ func (p *program) Stop(s service.Service) error {
 
 	if err := p.server.Shutdown(ctx); err != nil {
 		logger.Println("WebServer Shutdown error:", err)
+	}
+
+	if p.stopMonitoring != nil {
+		p.stopMonitoring()
 	}
 
 	// Stop memoryStore cleanup goroutine
