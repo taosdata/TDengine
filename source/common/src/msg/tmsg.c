@@ -17233,7 +17233,9 @@ int32_t tDeserializeSMqAskEpReq(void *buf, int32_t bufLen, SMqAskEpReq *pReq) {
 
   TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pReq->consumerId));
   TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pReq->epoch));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->cgroup));
+  // cgroup is the last, fixed-size field: cgroup[] is handed to C string consumers as-is, so bound
+  // the decode against the array and require the payload to carry its own '\0' terminator.
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->cgroup, sizeof(pReq->cgroup)));
 
   tEndDecode(&decoder);
 
