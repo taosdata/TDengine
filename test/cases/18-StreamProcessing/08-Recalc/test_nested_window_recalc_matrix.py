@@ -34,7 +34,7 @@ class _NestedWindowRecalcBase:
     @classmethod
     def setup_class(cls):
         tdLog.debug(f"start to execute {__file__}")
-        tdStream.createSnode()
+        tdStream.ensureSnode()
 
     def _run_isolated(self, db_name, scenario):
         started = time.monotonic()
