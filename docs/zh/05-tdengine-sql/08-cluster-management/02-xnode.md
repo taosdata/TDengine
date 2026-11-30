@@ -261,8 +261,8 @@ CREATE XNODE TASK 't4'
 
 | 参数 | 说明 |
 | --- | --- |
-| `write_concurrency` | 写入并发调优参数 |
-| `num.of.writers` | 写入并发调优参数 |
+| `write_concurrency` | 每个 Consumer 的写入并发数。仅在交织写入模式下，或在启用并发轮询（`enable.concurrent.polling`）且未配置转换动作时生效。其他情况下，每个 Consumer 串行写入。该参数及其别名均未设置时，读取 `TMQ_WRITE_CONCURRENCY`，环境变量也未设置时使用 `1`。旧值 `0` 按 `1` 执行 |
+| `num.of.writers` | `write_concurrency` 的别名 |
 | `commit.chunk.size` | taosX 位点提交调优参数 |
 | `commit.interval.ms` | taosX 位点提交调优参数，用于调整提交间隔 |
 | `max.polling.timeout` | 消费轮询调优参数 |

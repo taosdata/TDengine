@@ -99,3 +99,17 @@ You can also click the left collapse button to expand the task's activity inform
 1. FROM DSN supports multiple Topics, with multiple Topic names separated by commas. For example: `tmq+ws://root:taosdata@localhost:6041/topic1,topic2,topic3`
 2. In the FROM DSN, you can also use the database name, supertable name, or subtable name instead of the Topic name. For example: `tmq+ws://root:taosdata@localhost:6041/db1,db2,db3`, in this case, there is no need to create a Topic in advance, taosX will automatically recognize that a database name is used and automatically create a subscription Topic in the source cluster.
 3. FROM DSN supports the group.id parameter, to explicitly specify the group ID used for subscription. If not specified, a randomly generated group ID will be used.
+
+### Read Concurrency
+
+**Number of Consumers** sets the consumer count per topic. In the FROM DSN, use `read_concurrency` or `num.of.consumers`. When the value is omitted or set to `0`, taosX divides the source database's vGroup count by four, rounds up, and starts at least one consumer. An explicit positive count is capped at the vGroup count of the source database.
+
+Previous versions started one consumer per vGroup in automatic mode. After upgrading, newly planned tasks with multiple vGroups use fewer source connections and may have lower peak read throughput. XNode jobs that resume from a saved job configuration use the concurrency stored in that configuration. To keep one consumer per vGroup when a task is planned again, explicitly set the count to the number of vGroups in the source database.
+
+### Write Concurrency
+
+**Number of Writers** sets the write concurrency per consumer, with a minimum of `1`. Explorer fills in `1` for new tasks and omits the parameter when you save the field blank. In the FROM DSN, taosX checks `write_concurrency` first, then `num.of.writers`. If neither is set, taosX uses the service process's `TMQ_WRITE_CONCURRENCY` environment variable. If the variable is also unset, taosX uses `1`.
+
+The write concurrency setting applies only in interlaced write mode or when concurrent polling (`enable.concurrent.polling`) is enabled and no transformation actions are configured. In all other cases, each consumer writes serially.
+
+Existing tasks configured with `0` use `1` the next time they start. Previously, `0` selected write concurrency based on CPU count. After upgrading, these tasks may use fewer target write connections and have lower peak write throughput. Set an explicit positive integer if you need more than one writer per consumer.
