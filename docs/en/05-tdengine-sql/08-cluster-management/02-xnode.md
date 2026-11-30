@@ -270,8 +270,8 @@ The following parameters apply only to `FROM`. You can set them when creating a 
 
 | Parameter | Description |
 | --- | --- |
-| `write_concurrency` | Write concurrency tuning |
-| `num.of.writers` | Write concurrency tuning |
+| `write_concurrency` | Write concurrency per consumer. Applies only in interlaced write mode or when concurrent polling (`enable.concurrent.polling`) is enabled and no transformation actions are configured. In all other cases, each consumer writes serially. If this parameter and its alias are unset, taosX uses `TMQ_WRITE_CONCURRENCY` or `1` if the variable is unset. The legacy value `0` is treated as `1` |
+| `num.of.writers` | Alias for `write_concurrency` |
 | `commit.chunk.size` | taosX position commit tuning |
 | `commit.interval.ms` | taosX position commit tuning; adjusts the commit interval |
 | `max.polling.timeout` | Consumption polling tuning |
