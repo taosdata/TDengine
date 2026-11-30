@@ -245,7 +245,12 @@ You can view your backup plans and modify, clone, or delete them using the butto
 
 1. Locate the backup plan containing data that you want to restore and click **View** in the **Backup File** column.
 2. Determine the backup record point to which you want to restore and click the Restore icon in the **Operation** column.
-3. Select the backup file timestamp and target database and click **Confirm**.
+3. Select the restore range and target database. For a local backup plan, you can turn on **Enable checkpoint recovery**. This option is off by default.
+4. Click **Confirm** to create the task. Use the **Restore Task** tab to check the task status and checkpoint setting or stop the task.
+
+![Enable checkpoint recovery in the taosExplorer restore dialog](../../assets/backup-restore-checkpoint.webp)
+
+If a restore with checkpoints enabled is interrupted, fix the failure and create another restore task with the same backup directory, range, and target database. The task must use the same persistent taosX data directory to skip completed files and resume unfinished files from the last usable checkpoint. If taosX cannot confirm the result of a write, check the error, the target database, and the original backup before proceeding. For details, see [Enable checkpoint recovery](#enable-checkpoint-recovery).
 
 ### Restore to Another Cluster with the taosx CLI
 
@@ -317,6 +322,23 @@ To restore a backup from an actual job, copy the job directory that contains the
 5. Check the `taosx` logs for the number of files and rows processed, and query the target cluster to verify the restored data. A zero exit code alone does not prove that data was restored.
 
 If neither a layout marker nor an explicit `layout` is present, `taosx` performs legacy compatibility detection and logs the warning `backup layout marker is missing; using legacy layout detection`. Only in this case, if backup files exist both directly in the task directory and in its historical `-1` subdirectory, does the restore report a directory-layout conflict. Verify both locations and consolidate the complete chain in a separate restore directory before retrying. Do not overwrite files with the same name when their contents differ.
+
+#### Enable checkpoint recovery
+
+Add `checkpoint=true` to the `local:` source DSN passed to `-f` to save progress for local incremental backup data files (`.z`):
+
+```shell
+taosx run \
+  -f 'local:/tmp/10?watch=false&checkpoint=true' \
+  -t 'taos:///db01' \
+  -vv
+```
+
+- The default for `checkpoint` is `false`. With checkpoints disabled, rerunning the command starts from the beginning of each file still in the restore range. Managed tasks retry automatically only when the affected writes can be safely replayed.
+- When enabled, checkpoints are stored in `local-restore-v1/` under the taosX data directory. Keep that directory and the original backup files if the task is interrupted. After correcting the failure, rerun with the original backup directory, restore range, and target database. Standalone `.mz` snapshots, query-based backups, and backup files downloaded from S3 do not use these checkpoints.
+- Files that are damaged or contain writes whose outcome cannot be confirmed are retained for investigation. With `post_action=del` or `post_action=move`, taosX acts on a file only after its restore has been confirmed complete. Keep any `.taosx-restore-v1-*` directories created during file handling for checks on restart.
+- Publish completed backup files to the restore directory and use regular files as input. Before restoring from a network file system, verify that it supports file identity checks, atomic moves without overwriting, and directory synchronization.
+- If the restore log continues to report an unpublished `.z.partial` or `.z.open.partial` file, check the backup producer. Confirm that it has stopped, the temporary file is abandoned, and you can republish the backup. Move the abandoned file out of the restore directory and supply the complete backup file before resuming the restore.
 
 ## Back Up and Restore Specified Tables With taosX
 
