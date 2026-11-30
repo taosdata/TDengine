@@ -62,13 +62,11 @@ func (p *PerformanceCollector) Collect(ch chan<- prometheus.Metric) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	conn := p.reporter.tryGetConn()
+	conn := p.reporter.QueryConnector()
 	if conn == nil {
 		log.GetLogger("PERF_COLLECTOR").Trace("Database connection unavailable, skip performance_schema query")
 		return
 	}
-	defer conn.Close() // Close connection to prevent resource leak
-
 	p.collectSlowQueries(ctx, conn, ch)
 	p.collectVerySlowQueries(ctx, conn, ch)
 }
