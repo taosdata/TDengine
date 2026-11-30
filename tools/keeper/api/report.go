@@ -34,6 +34,11 @@ import (
 
 var logger = log.GetLogger("REP")
 
+const (
+	monitorWritePoolSize = 16
+	monitorQueryPoolSize = 4
+)
+
 var createList = []string{
 	// CreateClusterInfoSql,
 	// CreateDnodeSql,
@@ -58,6 +63,8 @@ type Reporter struct {
 	dbname          string
 	databaseOptions map[string]interface{}
 	totalRep        atomic.Value
+	writeConn       *db.Connector
+	queryConn       *db.Connector
 }
 
 func NewReporter(conf *config.Config) *Reporter {
@@ -75,8 +82,20 @@ func NewReporter(conf *config.Config) *Reporter {
 }
 
 func (r *Reporter) Init(c gin.IRouter) {
-	c.POST("report", r.handlerFunc())
 	r.createDatabase()
+	writeConn, err := db.NewMonitoringConnector(r.username, r.password, r.host, r.port, r.dbname, r.usessl)
+	if err != nil {
+		panic(err)
+	}
+	queryConn, err := db.NewMonitoringConnector(r.username, r.password, r.host, r.port, "", r.usessl)
+	if err != nil {
+		r.closeConn(writeConn)
+		panic(err)
+	}
+	writeConn.SetPoolSize(monitorWritePoolSize)
+	queryConn.SetPoolSize(monitorQueryPoolSize)
+	r.writeConn = writeConn
+	r.queryConn = queryConn
 	r.creatTables()
 	// todo: it can delete in the future.
 	if r.shouldDetectFields() {
@@ -84,6 +103,7 @@ func (r *Reporter) Init(c gin.IRouter) {
 		r.detectClusterInfoFieldType()
 		r.detectVgroupsInfoType()
 	}
+	c.POST("report", r.handlerFunc())
 }
 
 func (r *Reporter) getConn() *db.Connector {
@@ -100,41 +120,37 @@ func (r *Reporter) getConn() *db.Connector {
 	return conn
 }
 
-// tryGetConn attempts to connect to database without retrying forever.
-// Returns nil connection on error (for use in metrics collection where timeout matters).
-func (r *Reporter) tryGetConn() *db.Connector {
-	conn, err := db.NewConnector(r.username, r.password, r.host, r.port, r.usessl)
-	if err != nil {
-		logger.Tracef("connect to database failed (will skip metrics), msg:%s", err)
-		return nil
-	}
-	return conn
+func (r *Reporter) WriteConnector() *db.Connector {
+	return r.writeConn
+}
+
+func (r *Reporter) QueryConnector() *db.Connector {
+	return r.queryConn
+}
+
+func (r *Reporter) Close() {
+	r.closeConn(r.writeConn)
+	r.closeConn(r.queryConn)
 }
 
 func (r *Reporter) detectGrantInfoFieldType() {
 	// `expire_time` `timeseries_used` `timeseries_total` in table `grant_info` changed to bigint from TS-3003.
 	ctx := context.Background()
-	conn := r.getConn()
-	defer r.closeConn(conn)
-
-	r.detectFieldType(ctx, conn, "grants_info", "expire_time", "bigint")
-	r.detectFieldType(ctx, conn, "grants_info", "timeseries_used", "bigint")
-	r.detectFieldType(ctx, conn, "grants_info", "timeseries_total", "bigint")
-	if r.tagExist(ctx, conn, "grants_info", "dnode_id") {
-		r.dropTag(ctx, conn, "grants_info", "dnode_id")
+	r.detectFieldType(ctx, r.queryConn, "grants_info", "expire_time", "bigint")
+	r.detectFieldType(ctx, r.queryConn, "grants_info", "timeseries_used", "bigint")
+	r.detectFieldType(ctx, r.queryConn, "grants_info", "timeseries_total", "bigint")
+	if r.tagExist(ctx, r.queryConn, "grants_info", "dnode_id") {
+		r.dropTag(ctx, r.writeConn, "grants_info", "dnode_id")
 	}
-	if r.tagExist(ctx, conn, "grants_info", "dnode_ep") {
-		r.dropTag(ctx, conn, "grants_info", "dnode_ep")
+	if r.tagExist(ctx, r.queryConn, "grants_info", "dnode_ep") {
+		r.dropTag(ctx, r.writeConn, "grants_info", "dnode_ep")
 	}
 }
 
 func (r *Reporter) detectClusterInfoFieldType() {
 	// `tbs_total` in table `cluster_info` changed to bigint from TS-3003.
 	ctx := context.Background()
-	conn := r.getConn()
-	defer r.closeConn(conn)
-
-	r.detectFieldType(ctx, conn, "cluster_info", "tbs_total", "bigint")
+	r.detectFieldType(ctx, r.queryConn, "cluster_info", "tbs_total", "bigint")
 
 	// add column `topics_total` and `streams_total` from TD-22032
 	// if exists, _ := r.columnInfo(ctx, conn, "cluster_info", "topics_total"); !exists {
@@ -150,10 +166,7 @@ func (r *Reporter) detectClusterInfoFieldType() {
 func (r *Reporter) detectVgroupsInfoType() {
 	// `tables_num` in table `vgroups_info` changed to bigint from TS-3003.
 	ctx := context.Background()
-	conn := r.getConn()
-	defer r.closeConn(conn)
-
-	r.detectFieldType(ctx, conn, "vgroups_info", "tables_num", "bigint")
+	r.detectFieldType(ctx, r.queryConn, "vgroups_info", "tables_num", "bigint")
 }
 
 func (r *Reporter) detectFieldType(ctx context.Context, conn *db.Connector, table, field, fieldType string) {
@@ -161,19 +174,16 @@ func (r *Reporter) detectFieldType(ctx context.Context, conn *db.Connector, tabl
 	if colType == "INT" {
 		logger.Warningf("%s.%s.%s type is %s, will change to %s", r.dbname, table, field, colType, fieldType)
 		// drop column `tables_num`
-		r.dropColumn(ctx, conn, table, field)
+		r.dropColumn(ctx, r.writeConn, table, field)
 
 		// add column `tables_num`
-		r.addColumn(ctx, conn, table, field, fieldType)
+		r.addColumn(ctx, r.writeConn, table, field, fieldType)
 	}
 }
 
 func (r *Reporter) shouldDetectFields() bool {
 	ctx := context.Background()
-	conn := r.getConn()
-	defer r.closeConn(conn)
-
-	version, err := r.serverVersion(ctx, conn)
+	version, err := r.serverVersion(ctx, r.queryConn)
 	if err != nil {
 		logger.Errorf("get server version error:%s", err)
 		return false
@@ -318,16 +328,10 @@ func (r *Reporter) generateCreateDBSql() string {
 
 func (r *Reporter) creatTables() {
 	ctx := context.Background()
-	conn, err := db.NewConnectorWithDbWithRetryForever(r.username, r.password, r.host, r.port, r.dbname, r.usessl)
-	if err != nil {
-		logger.Errorf("connect to database error, msg:%s", err)
-		return
-	}
-	defer r.closeConn(conn)
 
 	for _, createSql := range createList {
 		logger.Infof("execute sql:%s", createSql)
-		if _, err = conn.ExecWithRetryForever(ctx, createSql, util.GetQidOwn(config.Conf.InstanceID)); err != nil {
+		if _, err := r.writeConn.ExecWithRetryForever(ctx, createSql, util.GetQidOwn(config.Conf.InstanceID)); err != nil {
 			logger.Errorf("execute sql:%s, error:%s", createSql, err)
 		}
 	}
@@ -375,18 +379,15 @@ func (r *Reporter) handlerFunc() gin.HandlerFunc {
 		}
 		sqls = append(sqls, insertLogSummary(report.LogInfos, report.DnodeID, report.DnodeEp, report.ClusterID, report.Ts))
 
-		conn, err := db.NewConnectorWithDb(r.username, r.password, r.host, r.port, r.dbname, r.usessl)
-		if err != nil {
-			logger.Errorf("connect to database error, msg:%s", err)
-			return
-		}
-		defer r.closeConn(conn)
-		ctx := context.Background()
+		ctx := c.Request.Context()
 
 		for _, sql := range sqls {
 			logger.Tracef("execute sql:%s", sql)
-			if _, err := conn.Exec(ctx, sql, util.GetQidOwn(config.Conf.InstanceID)); err != nil {
+			if _, err := r.writeConn.Exec(ctx, sql, util.GetQidOwn(config.Conf.InstanceID)); err != nil {
 				logger.Errorf("execute sql error, sql:%s, error:%s", sql, err)
+				if ctx.Err() != nil {
+					return
+				}
 			}
 		}
 	}

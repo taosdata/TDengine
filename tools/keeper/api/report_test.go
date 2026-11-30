@@ -16,12 +16,95 @@
 package api
 
 import (
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/taosdata/taoskeeper/infrastructure/config"
+	"github.com/taosdata/taoskeeper/process"
 	"github.com/taosdata/taoskeeper/util"
 )
+
+func TestMonitoringReusesSeparateConnections(t *testing.T) {
+	var mutex sync.Mutex
+	reads := make(map[string]int)
+	writes := make(map[string]int)
+	adapter := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		body, err := io.ReadAll(request.Body)
+		if err != nil {
+			http.Error(writer, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var response string
+		switch sql := strings.ToLower(strings.TrimSpace(string(body))); {
+		case strings.HasPrefix(sql, "insert "):
+			mutex.Lock()
+			writes[request.RemoteAddr]++
+			mutex.Unlock()
+			response = `{"code":0,"column_meta":[["affected_rows","INT",4]],"data":[[1]],"rows":1}`
+		case strings.Contains(sql, "performance_schema.perf_queries"):
+			mutex.Lock()
+			reads[request.RemoteAddr]++
+			mutex.Unlock()
+			response = `{"code":0,"column_meta":[["count","INT",4]],"data":[[1]],"rows":1}`
+		case strings.Contains(sql, "server_version"):
+			response = `{"code":0,"column_meta":[["server_version()","VARCHAR",32]],"data":[["3.0.2.0"]],"rows":1}`
+		default:
+			response = `{"code":0,"column_meta":[["affected_rows","INT",4]],"data":[[0]],"rows":1}`
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(writer, response)
+	}))
+	t.Cleanup(adapter.Close)
+	conf := &config.Config{}
+	conf.TDengine.Host = "127.0.0.1"
+	conf.TDengine.Port = adapter.Listener.Addr().(*net.TCPAddr).Port
+	conf.Metrics.Database.Name = "log"
+	previous := config.Conf
+	config.Conf = conf
+	t.Cleanup(func() { config.Conf = previous })
+	store, err := process.NewMemoryStore(time.Minute)
+	require.NoError(t, err)
+	t.Cleanup(store.Close)
+	reporter := NewReporter(conf)
+	router := gin.New()
+	reporter.Init(router)
+	t.Cleanup(reporter.Close)
+	node := NewNodeExporter(nil, store, reporter)
+	router.GET("/metrics/v2", node.serveMetricsV2)
+
+	for range 3 {
+		result := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodPost, "/report", strings.NewReader(`{"ts":"2026-11-24 00:00:00.000","cluster_id":"1","dnode_id":1}`))
+		router.ServeHTTP(result, request)
+		require.Equal(t, http.StatusOK, result.Code)
+		result = httptest.NewRecorder()
+		router.ServeHTTP(result, httptest.NewRequest(http.MethodGet, "/metrics/v2", nil))
+		require.Equal(t, http.StatusOK, result.Code)
+		require.Contains(t, result.Body.String(), "taosd_perf_slow_queries_total 1")
+	}
+
+	mutex.Lock()
+	defer mutex.Unlock()
+	assert.Len(t, writes, 1, fmt.Sprintf("write connections: %v", writes))
+	assert.Len(t, reads, 1, fmt.Sprintf("query connections: %v", reads))
+	for _, count := range writes {
+		assert.Equal(t, 12, count)
+	}
+	for address, count := range reads {
+		assert.Equal(t, 6, count)
+		assert.NotContains(t, writes, address)
+	}
+}
 
 func TestInsertSql_InjectionFieldsAreNeutralized(t *testing.T) {
 	maliciousClusterID := "x (c) select col from otherdb.t --"
