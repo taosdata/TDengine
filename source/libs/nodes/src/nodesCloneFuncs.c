@@ -1139,6 +1139,10 @@ static STimeWindow* timeWindowClone(const STimeWindow* pSrc) {
   return pDst;
 }
 
+static SArray* alignSeedColsClone(const SArray* pSrc) {
+  return taosArrayDup(pSrc, NULL);
+}
+
 static int32_t logicScanCopy(const SScanLogicNode* pSrc, SScanLogicNode* pDst) {
   COPY_BASE_OBJECT_FIELD(node, logicNodeCopy);
   CLONE_NODE_LIST_FIELD(pScanCols);
@@ -1165,6 +1169,10 @@ static int32_t logicScanCopy(const SScanLogicNode* pSrc, SScanLogicNode* pDst) {
   CLONE_NODE_LIST_FIELD(pDynamicScanFuncs);
   COPY_SCALAR_FIELD(dataRequired);
   COPY_SCALAR_FIELD(lastScanType);
+  COPY_SCALAR_FIELD(alignSourceRange);
+  COPY_SCALAR_FIELD(alignSeedMode);
+  CLONE_OBJECT_FIELD(pAlignSeedPrevCols, alignSeedColsClone);
+  CLONE_OBJECT_FIELD(pAlignSeedNextCols, alignSeedColsClone);
   COPY_SCALAR_FIELD(intervalLimit);
   COPY_SCALAR_FIELD(interval);
   COPY_SCALAR_FIELD(offset);
@@ -1862,6 +1870,10 @@ static int32_t physiTableScanCopy(const STableScanPhysiNode* pSrc, STableScanPhy
   COPY_SCALAR_FIELD(ratio);
   COPY_SCALAR_FIELD(dataRequired);
   COPY_SCALAR_FIELD(lastScanType);
+  COPY_SCALAR_FIELD(alignSourceRange);
+  COPY_SCALAR_FIELD(alignSeedMode);
+  CLONE_OBJECT_FIELD(pAlignSeedPrevCols, alignSeedColsClone);
+  CLONE_OBJECT_FIELD(pAlignSeedNextCols, alignSeedColsClone);
   COPY_SCALAR_FIELD(intervalLimit);
   CLONE_NODE_LIST_FIELD(pDynamicScanFuncs);
   CLONE_NODE_LIST_FIELD(pGroupTags);

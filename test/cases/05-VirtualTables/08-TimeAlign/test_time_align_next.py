@@ -196,6 +196,9 @@ class TestTimeAlignNext:
 
         tdSql.query("select percentile(v_n, 50) from table(time_align(table vt_seq, 'v:NEXT:_n'))")
         tdSql.checkData(0, 0, 3)
+        tdSql.query("select percentile(v_n, 50) from table(time_align(table vt_seq, 'v:NEXT:_n')) "
+                    f"where ts <= {ts(2000)}")
+        tdSql.checkData(0, 0, 3)
         tdSql.query("select top(v_n, 2) from table(time_align(table vt_seq, 'v:NEXT:_n'))")
         tdSql.checkRows(2)
         tdSql.checkData(0, 0, 5)
