@@ -54,6 +54,13 @@ void Testbase::Init(const char* path, int16_t port) {
   strcpy(tsDataDir, path);
   taosRemoveDir(path);
   taosMkDir(path);
+  // Embedded dnodes bypass taos.cfg. Keep their stream scratch files inside
+  // each fixture's data directory so parallel tests never use the shared sink.
+  int len = snprintf(tsTempDir, PATH_MAX, "%s/tmp", path);
+  if (len < 0 || len >= PATH_MAX || taosEnsurePrivateDir(tsTempDir) != 0) {
+    fprintf(stderr, "failed to prepare test temp directory for %s\n", path);
+    exit(EXIT_FAILURE);
+  }
   InitLog(TD_TMP_DIR_PATH "td");
 
   if (!server.Start()) {
