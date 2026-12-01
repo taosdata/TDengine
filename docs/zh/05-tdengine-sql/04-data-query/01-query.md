@@ -1050,7 +1050,7 @@ GROUP BY 子句中在使用位置语法和结果集列名进行分组时，其�
 
 该子句对行进行分组，但不保证结果集的顺序。若要对分组进行排序，请使用 ORDER BY 子句
 
-以下两条查询分别用选择列表位置和别名分组，均按地点计算平均电压；结果排序单独由 `ORDER BY` 指定：
+以下查询使用选择列表位置分组，按地点计算平均电压；结果排序单独由 `ORDER BY` 指定：
 
 ```sql
 SELECT
@@ -1058,13 +1058,6 @@ SELECT
   AVG(voltage) AS avg_voltage
 FROM meters
 GROUP BY 1
-ORDER BY avg_voltage DESC;
-
-SELECT
-  location AS site,
-  AVG(voltage) AS avg_voltage
-FROM meters
-GROUP BY site
 ORDER BY avg_voltage DESC;
 ```
 

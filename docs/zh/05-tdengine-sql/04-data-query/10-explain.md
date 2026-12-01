@@ -771,7 +771,9 @@ QUERY_PLAN: Execution Time: 8.138 ms
 
 ### 关联查询
 
-按电压关联两块电表，并检查 Hash 算法偏好是否实际生效。重点看关联算子的 `algo`、连接条件和两侧输入行数，而不是只根据 Hint 判断算法：
+本例展示如何从计划中确认关联算法、连接条件和两侧输入行数。以下四个示例的输出采集自 TDengine 3.4.4.2.enterprise，仅摘录与解读相关的计划行；耗时、行数和计划形态随数据及环境变化。
+
+按电压关联两块电表，并检查 Hash 算法偏好是否实际生效：
 
 ```sql
 EXPLAIN ANALYZE VERBOSE true
@@ -782,6 +784,23 @@ FROM d1001 a
 JOIN d1002 b
   ON a.voltage = b.voltage;
 ```
+
+实测计划节选：
+
+```text
+-> Projection (cost=0.198..0.198 rows=1 columns=2 width=16 input_order=unknown)
+   -> Inner Join (cost=0.241..0.241 rows=1 columns=4 width=24 input_order=asc algo=Hash)
+         Join Full Cond: (`doc_examples`.`a`.`voltage` = `doc_examples`.`b`.`voltage`)
+      -> Table Scan on d1001 (cost=0.105..0.105 rows=6 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+      -> Data Exchange 1:1 (cost=0.241..0.241 rows=3 width=12)
+         -> Table Scan on d1002 (cost=0.041..0.041 rows=3 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+Planning Time: 0.546 ms
+Execution Time: 1.055 ms
+```
+
+- `Inner Join` 的 `algo=Hash` 确认本次实际使用 Hash 算法，而不只是 SQL 中写了 Hint。
+- `Join Full Cond` 显示按两侧的 voltage 列匹配。
+- 两侧扫描分别输出 6 行和 3 行，关联算子输出 1 行；`Data Exchange` 表示其中一侧输入经过数据交换。
 
 ### 相关标量子查询的计划
 
@@ -800,6 +819,28 @@ SELECT
 FROM meters a
 WHERE a.voltage > 220;
 ```
+
+实测计划节选：
+
+```text
+-> Projection (cost=0.353..0.353 rows=6 columns=3 width=20 input_order=unknown)
+   -> Left Join (cost=0.398..0.398 rows=6 columns=5 width=28 input_order=asc algo=Hash)
+         Join Full Cond: (`doc_examples`.`a`.`groupid` = `#scalar.0`.`groupid`)
+      -> Data Exchange 2:1 (cost=0.425..0.430 rows=6 width=16)
+         -> Table Scan on meters (cost=0.070(0.072)..0.074(0.081) rows=3.0(4) columns=2 pseudo_columns=1 width=16 order=[asc|1 desc|0] mode=ts_order data_load=data)
+               Filter: conditions=(`doc_examples`.`a`.`voltage` > 220) efficiency=50.0%
+      -> Projection (cost=0.278..0.278 rows=2 columns=2 width=12 input_order=unknown)
+         -> Aggregate (cost=0.288..0.288 rows=2 functions=2 width=12 input_order=asc)
+            -> Data Exchange 2:1 (cost=0.282..0.289 rows=3 width=62)
+               -> Aggregate (cost=0.077(0.085)..0.078(0.087) rows=1.5(2) functions=2 width=62 input_order=asc)
+                  -> Table Scan on meters (cost=0.065(0.066)..0.072(0.080) rows=6.0(6) columns=2 pseudo_columns=1 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+Planning Time: 0.875 ms
+Execution Time: 1.397 ms
+```
+
+- SQL 中的相关标量子查询在本次计划中被改写为 `Left Join`，关联条件为 groupid 相等；右侧的 `Aggregate` 分支计算分组聚合结果。
+- `voltage > 220` 出现在左侧扫描的 `Filter` 中，右侧聚合分支没有该条件，不能把外层的采样过滤理解为对子查询输入的过滤。
+- 本次完整计划没有 `InitPlan` 或 `Correlated Scalar Subquery` 节点，因此不能按外层输出行数推断子查询调用次数。
 
 ### 扫描裁剪与过滤
 
@@ -820,6 +861,23 @@ WHERE ts >= '2026-01-01 00:00:00'
   AND voltage > 220;
 ```
 
+实测计划节选：
+
+```text
+-> Data Exchange 2:1 (cost=0.127..0.135 rows=5 width=12)
+   -> Projection (cost=0.065(0.067)..0.065(0.067) rows=2.5(4) columns=2 width=12 input_order=asc)
+      -> Table Scan on meters (cost=0.075(0.077)..0.075(0.077) rows=2.5(4) columns=2 pseudo_columns=1 width=16 order=[asc|1 desc|0] mode=ts_order data_load=data)
+            Time Range: [1767196800000, 1767283199999]
+            Filter: conditions=(`doc_examples`.`meters`.`voltage` > 220) efficiency=55.6%
+               check_rows=4.5(6) slowest_vgroup_id=2 slow_deviation=12.2% cost_ratio=1.1 data_deviation=300.0%
+Planning Time: 0.403 ms
+Execution Time: 1.109 ms
+```
+
+- 测试数据库精度为毫秒、会话时区为 Asia/Shanghai，`Time Range` 对应 2026-01-01 00:00:00 至 2026-01-01 23:59:59.999，确认时间条件已形成扫描范围。
+- `voltage > 220` 出现在 `Table Scan` 的 `Filter` 中，说明该普通列条件在扫描阶段过滤，而不是等全部数据返回客户端后再过滤。
+- `rows=2.5(4)` 是各执行实例的平均输出行数和最大输出行数，`check_rows=4.5(6)` 是对应的检查行数，不应将这两类指标混为一谈。本次完整输出未显示 `Tag Index Filter`，不能仅凭建过索引就宣称计划已显示标签索引命中。
+
 ### 排序与取前若干行
 
 以下查询取电压最高的五条记录，电压相同时按时间排序，NULL 放在末尾。查看排序键、排序方法、缓冲区和输出行数；返回五行并不表示只扫描了五行：
@@ -833,6 +891,34 @@ FROM meters
 ORDER BY voltage DESC NULLS LAST, ts
 LIMIT 5;
 ```
+
+实测计划节选：
+
+```text
+-> Projection (cost=0.157..0.157 rows=5 columns=2 width=12 input_order=unknown)
+      Output: columns=2 width=12 limit=5
+   -> Merge (cost=0.163..0.163 rows=5 columns=2 width=12 input_order=unknown output_order=unknown mode=sort)
+         Sort Method: merge sort  Buffers:12.00 Kb  loops:2
+         Merge Key: voltage desc, ts asc
+      -> Data Exchange 1:1 (cost=0.165..0.165 rows=5 width=12)
+         -> Sort input_order=asc output_order=unknown  (cost=0.049..0.049 rows=5 columns=2 width=12)
+               Sort Key: voltage ts
+               Output: columns=2 width=12 limit=5
+            -> Table Scan on meters (cost=0.033..0.043 rows=6 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+                     check_rows=6
+      -> Data Exchange 1:1 (cost=0.160..0.160 rows=5 width=12)
+         -> Sort input_order=asc output_order=unknown  (cost=0.052..0.052 rows=5 columns=2 width=12)
+               Sort Key: voltage ts
+               Output: columns=2 width=12 limit=5
+            -> Table Scan on meters (cost=0.043..0.043 rows=6 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+                     check_rows=6
+Planning Time: 1.489 ms
+Execution Time: 0.998 ms
+```
+
+- 两个 `Sort` 分支各输出 5 行候选记录，`Merge` 按 `voltage desc, ts asc` 归并，最上层最终输出 5 行。
+- 两个扫描分支各检查 6 行，说明 `LIMIT 5` 限制输出行数，不等于只扫描 5 行。
+- 归并节点显示实际排序方法及缓冲区用量；`Sort Key` 行只列键名，不能单凭它判断 NULL 的排序位置。
 
 ## 诊断建议
 

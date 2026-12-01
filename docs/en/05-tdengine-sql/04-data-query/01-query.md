@@ -1016,7 +1016,7 @@ When using positional syntax and result set column names for grouping in the GRO
 
 This clause groups rows but does not guarantee the order of the result set. To sort the groups, use the ORDER BY clause.
 
-The following queries group by a select-list position and an alias, respectively. Both compute average voltage by location; ORDER BY separately determines result order:
+The following query groups by a select-list position to compute average voltage by location; ORDER BY separately determines result order:
 
 ```sql
 SELECT
@@ -1024,13 +1024,6 @@ SELECT
   AVG(voltage) AS avg_voltage
 FROM meters
 GROUP BY 1
-ORDER BY avg_voltage DESC;
-
-SELECT
-  location AS site,
-  AVG(voltage) AS avg_voltage
-FROM meters
-GROUP BY site
 ORDER BY avg_voltage DESC;
 ```
 

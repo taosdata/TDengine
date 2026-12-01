@@ -766,7 +766,9 @@ QUERY_PLAN: Execution Time: 8.138 ms
 
 ### Join Query
 
-Join two meters by voltage and check whether the Hash preference takes effect. Inspect algo, join conditions, and input row counts rather than inferring the algorithm from the hint alone:
+This example shows how to identify the join algorithm, join conditions, and input row counts in a plan. Output for the following four examples was collected on TDengine 3.4.4.2.enterprise. Only lines relevant to the explanation are shown; timings, row counts, and plan shapes vary with data and environment.
+
+Join two meters by voltage and check whether the Hash preference takes effect:
 
 ```sql
 EXPLAIN ANALYZE VERBOSE true
@@ -777,6 +779,23 @@ FROM d1001 a
 JOIN d1002 b
   ON a.voltage = b.voltage;
 ```
+
+Excerpt from the measured plan:
+
+```text
+-> Projection (cost=0.198..0.198 rows=1 columns=2 width=16 input_order=unknown)
+   -> Inner Join (cost=0.241..0.241 rows=1 columns=4 width=24 input_order=asc algo=Hash)
+         Join Full Cond: (`doc_examples`.`a`.`voltage` = `doc_examples`.`b`.`voltage`)
+      -> Table Scan on d1001 (cost=0.105..0.105 rows=6 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+      -> Data Exchange 1:1 (cost=0.241..0.241 rows=3 width=12)
+         -> Table Scan on d1002 (cost=0.041..0.041 rows=3 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+Planning Time: 0.546 ms
+Execution Time: 1.055 ms
+```
+
+- `algo=Hash` on `Inner Join` confirms that this execution uses Hash, rather than merely having a hint in the SQL text.
+- `Join Full Cond` shows that the voltage columns are matched.
+- The scans output 6 and 3 rows, respectively, and the join outputs 1 row. `Data Exchange` shows that one input passes through a data exchange.
 
 ### Plan for a Correlated Scalar Subquery
 
@@ -795,6 +814,28 @@ SELECT
 FROM meters a
 WHERE a.voltage > 220;
 ```
+
+Excerpt from the measured plan:
+
+```text
+-> Projection (cost=0.353..0.353 rows=6 columns=3 width=20 input_order=unknown)
+   -> Left Join (cost=0.398..0.398 rows=6 columns=5 width=28 input_order=asc algo=Hash)
+         Join Full Cond: (`doc_examples`.`a`.`groupid` = `#scalar.0`.`groupid`)
+      -> Data Exchange 2:1 (cost=0.425..0.430 rows=6 width=16)
+         -> Table Scan on meters (cost=0.070(0.072)..0.074(0.081) rows=3.0(4) columns=2 pseudo_columns=1 width=16 order=[asc|1 desc|0] mode=ts_order data_load=data)
+               Filter: conditions=(`doc_examples`.`a`.`voltage` > 220) efficiency=50.0%
+      -> Projection (cost=0.278..0.278 rows=2 columns=2 width=12 input_order=unknown)
+         -> Aggregate (cost=0.288..0.288 rows=2 functions=2 width=12 input_order=asc)
+            -> Data Exchange 2:1 (cost=0.282..0.289 rows=3 width=62)
+               -> Aggregate (cost=0.077(0.085)..0.078(0.087) rows=1.5(2) functions=2 width=62 input_order=asc)
+                  -> Table Scan on meters (cost=0.065(0.066)..0.072(0.080) rows=6.0(6) columns=2 pseudo_columns=1 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+Planning Time: 0.875 ms
+Execution Time: 1.397 ms
+```
+
+- The correlated scalar subquery is rewritten as a `Left Join` on groupid in this plan. The `Aggregate` branch on the right computes the grouped aggregates.
+- `voltage > 220` appears in the left scan's `Filter`, not in the right aggregation branch. The outer sample filter must not be interpreted as filtering the subquery input.
+- The complete plan has no `InitPlan` or `Correlated Scalar Subquery` node. The number of outer output rows therefore does not establish a subquery call count.
 
 ### Scan Pruning and Filtering
 
@@ -815,6 +856,23 @@ WHERE ts >= '2026-01-01 00:00:00'
   AND voltage > 220;
 ```
 
+Excerpt from the measured plan:
+
+```text
+-> Data Exchange 2:1 (cost=0.127..0.135 rows=5 width=12)
+   -> Projection (cost=0.065(0.067)..0.065(0.067) rows=2.5(4) columns=2 width=12 input_order=asc)
+      -> Table Scan on meters (cost=0.075(0.077)..0.075(0.077) rows=2.5(4) columns=2 pseudo_columns=1 width=16 order=[asc|1 desc|0] mode=ts_order data_load=data)
+            Time Range: [1767196800000, 1767283199999]
+            Filter: conditions=(`doc_examples`.`meters`.`voltage` > 220) efficiency=55.6%
+               check_rows=4.5(6) slowest_vgroup_id=2 slow_deviation=12.2% cost_ratio=1.1 data_deviation=300.0%
+Planning Time: 0.403 ms
+Execution Time: 1.109 ms
+```
+
+- The test database uses millisecond precision and the session uses Asia/Shanghai. `Time Range` corresponds to 2026-01-01 00:00:00 through 2026-01-01 23:59:59.999, confirming that the time predicates restrict the scan range.
+- `voltage > 220` appears in the `Table Scan` filter, so the data-column predicate is evaluated during scanning, not after all data has been returned to the client.
+- `rows=2.5(4)` gives the average and maximum output rows across execution instances, whereas `check_rows=4.5(6)` gives checked rows. These are different metrics. The complete output does not show `Tag Index Filter`; creating an index alone is not evidence that the plan displays a tag-index hit.
+
 ### Sorting and Top Rows
 
 Retrieve five records with the highest voltage, breaking ties by time and placing NULLs last. Inspect sort keys, methods, buffers, and output row counts. Returning five rows does not imply that only five rows were scanned:
@@ -828,6 +886,34 @@ FROM meters
 ORDER BY voltage DESC NULLS LAST, ts
 LIMIT 5;
 ```
+
+Excerpt from the measured plan:
+
+```text
+-> Projection (cost=0.157..0.157 rows=5 columns=2 width=12 input_order=unknown)
+      Output: columns=2 width=12 limit=5
+   -> Merge (cost=0.163..0.163 rows=5 columns=2 width=12 input_order=unknown output_order=unknown mode=sort)
+         Sort Method: merge sort  Buffers:12.00 Kb  loops:2
+         Merge Key: voltage desc, ts asc
+      -> Data Exchange 1:1 (cost=0.165..0.165 rows=5 width=12)
+         -> Sort input_order=asc output_order=unknown  (cost=0.049..0.049 rows=5 columns=2 width=12)
+               Sort Key: voltage ts
+               Output: columns=2 width=12 limit=5
+            -> Table Scan on meters (cost=0.033..0.043 rows=6 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+                     check_rows=6
+      -> Data Exchange 1:1 (cost=0.160..0.160 rows=5 width=12)
+         -> Sort input_order=asc output_order=unknown  (cost=0.052..0.052 rows=5 columns=2 width=12)
+               Sort Key: voltage ts
+               Output: columns=2 width=12 limit=5
+            -> Table Scan on meters (cost=0.043..0.043 rows=6 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+                     check_rows=6
+Planning Time: 1.489 ms
+Execution Time: 0.998 ms
+```
+
+- Each `Sort` branch outputs 5 candidate rows. `Merge` merges them by `voltage desc, ts asc`, and the top operator ultimately outputs 5 rows.
+- Each scan branch checks 6 rows. `LIMIT 5` limits the output, not necessarily the scan to 5 rows.
+- The merge node reports its actual sort method and buffer usage. The `Sort Key` line lists only key names; it does not establish NULL ordering by itself.
 
 ## Diagnostic Suggestions
 
