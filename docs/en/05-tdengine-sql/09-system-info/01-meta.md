@@ -1081,6 +1081,9 @@ Provides references from virtual-table columns to source-table columns, includin
 | 8   | `type`                | INT          | Type |
 | 9   | `err_code`            | BIGINT       | err_code |
 | 10  | `err_msg`             | VARCHAR(512) | err_msg |
+| 11  | `reference_alias`     | VARCHAR(64)  | Alias of the REFERENCE |
+| 12  | `reference_object`    | VARCHAR(392) | External object referenced by the REFERENCE |
+| 13  | `reference_time_column` | VARCHAR(64) | Time column of the REFERENCE |
 
 ## INS_VNODES
 
