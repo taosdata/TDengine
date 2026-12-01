@@ -3749,6 +3749,9 @@ int32_t createExprFromOneNode(SExprInfo* pExp, SNode* pNode, int16_t slotId) {
     pExp->base.resSchema =
         createResSchema(pType->type, pType->bytes, slotId, pType->scale, pType->precision, pValNode->node.aliasName);
     pExp->base.pParam[0].type = FUNC_PARAM_TYPE_VALUE;
+    pExp->base.pParam[0].notReserved = pValNode->notReserved;
+    pExp->base.pParam[0].scale = pValNode->node.resType.scale;
+    pExp->base.pParam[0].precision = pValNode->node.resType.precision;
     code = nodesValueNodeToVariant(pValNode, &pExp->base.pParam[0].param);
     QUERY_CHECK_CODE(code, lino, _end);
   } else if (type == QUERY_NODE_REMOTE_VALUE) {
@@ -3768,6 +3771,9 @@ int32_t createExprFromOneNode(SExprInfo* pExp, SNode* pNode, int16_t slotId) {
     pExp->base.resSchema =
         createResSchema(pType->type, pType->bytes, slotId, pType->scale, pType->precision, pValNode->node.aliasName);
     pExp->base.pParam[0].type = FUNC_PARAM_TYPE_VALUE;
+    pExp->base.pParam[0].notReserved = pValNode->notReserved;
+    pExp->base.pParam[0].scale = pValNode->node.resType.scale;
+    pExp->base.pParam[0].precision = pValNode->node.resType.precision;
     code = nodesValueNodeToVariant(pValNode, &pExp->base.pParam[0].param);
     QUERY_CHECK_CODE(code, lino, _end);
   } else if (type == QUERY_NODE_FUNCTION) {
@@ -3839,6 +3845,9 @@ int32_t createExprFromOneNode(SExprInfo* pExp, SNode* pNode, int16_t slotId) {
       } else if (p1->type == QUERY_NODE_VALUE) {
         SValueNode* pvn = (SValueNode*)p1;
         pExp->base.pParam[j].type = FUNC_PARAM_TYPE_VALUE;
+        pExp->base.pParam[j].notReserved = pvn->notReserved;
+        pExp->base.pParam[j].scale = pvn->node.resType.scale;
+        pExp->base.pParam[j].precision = pvn->node.resType.precision;
         code = nodesValueNodeToVariant(pvn, &pExp->base.pParam[j].param);
         QUERY_CHECK_CODE(code, lino, _end);
       } else if (p1->type == QUERY_NODE_REMOTE_VALUE) {
@@ -3848,6 +3857,9 @@ int32_t createExprFromOneNode(SExprInfo* pExp, SNode* pNode, int16_t slotId) {
 
         SValueNode* pvn = (SValueNode*)pRemote;
         pExp->base.pParam[j].type = FUNC_PARAM_TYPE_VALUE;
+        pExp->base.pParam[j].notReserved = pvn->notReserved;
+        pExp->base.pParam[j].scale = pvn->node.resType.scale;
+        pExp->base.pParam[j].precision = pvn->node.resType.precision;
         code = nodesValueNodeToVariant(pvn, &pExp->base.pParam[j].param);
         QUERY_CHECK_CODE(code, lino, _end);
       }

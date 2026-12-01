@@ -8104,6 +8104,9 @@ typedef struct {
   };
   int64_t   ctimeMs;
   SBlobSet* pBlobSet;
+  // When not NULL the rows of aRowP were carved out of this arena, so they are released with it
+  // instead of one by one. It is never serialized, so a decoded request always has NULL here.
+  STdMemArena* pRowArena;
 } SSubmitTbData;
 
 typedef struct {

@@ -22,6 +22,7 @@
 #include "alignstage.h"
 #include "executorInt.h"
 #include "functionMgt.h"
+#include "fillPrev.h"
 #include "nodes.h"
 #include "os.h"
 #include "querytask.h"
@@ -374,6 +375,65 @@ static bool seriesAnyPending(const SAlignSeriesState* pState) {
     }
   }
   return false;
+}
+
+bool alignStageSeriesStarted(const SAlignStage* stage, uint64_t uid, int8_t phase) {
+  SAlignSeriesState** state = taosHashGet(stage->pSeries, &uid, sizeof(uid));
+  return state && (*state)->phase == phase;
+}
+
+bool alignStageSeriesHasPending(const SAlignStage* stage, uint64_t uid) {
+  SAlignSeriesState** state = taosHashGet(stage->pSeries, &uid, sizeof(uid));
+  return state && (*state)->holdUnpublished && seriesAnyPending(*state);
+}
+
+int32_t alignStageCollectPendingUids(const SAlignStage* stage, SArray* uids) {
+  for (SAlignSeriesState* state = stage->pSeriesHead; state; state = state->pNext) {
+    if (state->holdUnpublished && seriesAnyPending(state) && !taosArrayPush(uids, &state->uid)) return terrno;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t applyBoundaryValues(SAlignStage* stage, SAlignSeriesState* state, SSDataBlock* block, bool before) {
+  SColumnInfoData* time = taosArrayGet(block->pDataBlock, stage->tsSlotId);
+  if (!time) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  for (int32_t i = 0; i < stage->numOfCols; ++i) {
+    SAlignStageCol* col = &stage->pCols[i];
+    bool forward = (col->method == ALIGN_METHOD_PREV) != stage->desc;
+    if (before != forward) continue;
+    SqlFunctionCtx* ctx = &state->sup.pCtx[i];
+    if (!before && !ctx->fpSet.hasPending(ctx)) continue;
+    SColumnInfoData* src = taosArrayGet(block->pDataBlock, col->srcSlotId);
+    if (!src) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    // Seeds arrive in scan order. The nearest value is last before MAIN
+    // and first after MAIN, independently for each source column.
+    for (int32_t j = 0; j < block->info.rows; ++j) {
+      int32_t row = before ? block->info.rows - j - 1 : j;
+      if (colDataIsNull_s(src, row)) continue;
+      int64_t ts = ((int64_t*)time->pData)[row];
+      char* data = colDataGetData(src, row);
+      if (before) {
+        TAOS_CHECK_RETURN(fillForwardSeed(ctx, &col->type, data, ts));
+      } else {
+        SColumnInfoData* out = taosArrayGet(state->pHold->pDataBlock, col->outSlotId);
+        TAOS_CHECK_RETURN(fillNextResolveSeed(ctx, out, data, ts));
+      }
+      break;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t alignStageSeedForward(SAlignStage* stage, uint64_t uid, int8_t phase, SSDataBlock* block) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  SAlignSeriesState* state = findOrCreateSeries(stage, uid, phase, &code);
+  return state ? applyBoundaryValues(stage, state, block, true) : code;
+}
+
+int32_t alignStageResolvePending(SAlignStage* stage, uint64_t uid, int8_t phase, SSDataBlock* block) {
+  SAlignSeriesState** state = taosHashGet(stage->pSeries, &uid, sizeof(uid));
+  if (!state || !(*state)->holdUnpublished) return TSDB_CODE_SUCCESS;
+  return applyBoundaryValues(stage, *state, block, false);
 }
 
 static int32_t appendBlockToHold(SAlignStage* pStage, SAlignSeriesState* pState, SSDataBlock* pIn) {
