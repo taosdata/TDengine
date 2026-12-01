@@ -20023,10 +20023,11 @@ static int32_t driveBlockedNestedHistoryGroups(NestedHistoryHarness& harness, in
 
 class StreamHistoryBatchTest : public ::testing::Test {};
 
-static void respondOrdinaryHistoryEventRows(NestedHistoryHarness& harness, const std::vector<PipelineRow>& rows) {
+static void respondOrdinaryHistoryEventRows(NestedHistoryHarness& harness, const std::vector<PipelineRow>& rows,
+                                            int64_t gid = NestedHistoryHarness::kGid) {
   SSDataBlock* pBlock = makePipelineBlock(rows, std::vector<int64_t>(rows.size(), 1));
   ASSERT_NE(nullptr, pBlock);
-  pBlock->info.id.groupId = NestedHistoryHarness::kGid;
+  pBlock->info.id.groupId = gid;
   const int32_t     blockLen = blockGetEncodeSize(pBlock);
   const int32_t     blockCount = 1;
   std::vector<char> payload(sizeof(blockCount) + blockLen);
@@ -20634,6 +20635,53 @@ TEST_F(StreamHistoryBatchTest, HistoryTraversalCanonicalizesDescendingGroupIds) 
   const PipelineCalcAttempt* pAttempt = harness.calcAttempt(0);
   ASSERT_NE(nullptr, pAttempt);
   expectHistoryBatchGroups(pAttempt->decoded, 2, true);
+}
+
+TEST_F(StreamHistoryBatchTest, OrdinaryEventTailRetainsUnclosedGroupsWhenRunnersAreBusy) {
+  for (bool multiGroup : {false, true}) {
+    SCOPED_TRACE(multiGroup);
+    NestedHistoryHarness harness;
+    ASSERT_TRUE(harness.deploy(NestedHistoryPlan::SessionEvent, 0,
+                               NestedHistoryHarness::kScanStart + NestedHistoryHarness::kHistoryStep, false, 0, true,
+                               false, 8, false, false, false));
+    harness.task()->multiGroupBatch = multiGroup;
+    ASSERT_TRUE(harness.setHistoryEffectPolicy(STRIGGER_EVENT_WINDOW_CLOSE, STRIGGER_EVENT_WINDOW_NONE, false));
+    ASSERT_EQ(0, harness.startAndCreateHistory());
+    ASSERT_EQ(0, harness.startHistoryRequest());
+    ASSERT_EQ(0, harness.respondFirstTs());
+    const int64_t first = NestedHistoryHarness::kGid;
+    for (int i = 0; i < 4; ++i) {
+      respondOrdinaryHistoryEventRows(harness, {{NestedHistoryHarness::kScanStart + i, false, 0, 1, 0}}, first + i);
+      ASSERT_FALSE(HasFatalFailure());
+    }
+    ASSERT_EQ(0, harness.calcAttemptCount());
+    auto blockers = holdAllCalcSlots(harness.task(), 9000, 900);
+    ASSERT_FALSE(blockers.empty());
+
+    auto*         context = harness.historyContext();
+    const int32_t previousLimit = tsStreamTriggerMaxPendingParams;
+    tsStreamTriggerMaxPendingParams = 1;
+    EXPECT_EQ(0, harness.respondRawTriggerData(std::vector<char>(sizeof(int32_t), 0)));
+    EXPECT_TRUE(context->finishCheck);
+    EXPECT_EQ(1, context->calcParamPool.size);
+    EXPECT_EQ(3, TD_DLIST_NELES(&context->groupsForceClose));
+    EXPECT_EQ(0, harness.calcAttemptCount());
+
+    releaseCalcSlots(harness.task(), &blockers);
+    EXPECT_EQ(0, harness.dispatchSerializedHistoryStart());
+    tsStreamTriggerMaxPendingParams = previousLimit;
+    std::set<int64_t> submitted;
+    for (int32_t i = 0; i < harness.calcAttemptCount(); ++i) {
+      const auto& request = harness.calcAttempt(i)->decoded;
+      for (int64_t gid = first; gid < first + 4; ++gid) {
+        const auto* group = multiGroup ? historyGroupCalcInfo(&request, gid) : nullptr;
+        if (multiGroup ? group == nullptr : request.gid != gid) continue;
+        EXPECT_EQ(1, taosArrayGetSize(multiGroup ? group->pParams : request.params));
+        EXPECT_TRUE(submitted.insert(gid).second);
+      }
+    }
+    EXPECT_EQ((std::set<int64_t>{first, first + 1, first + 2, first + 3}), submitted);
+  }
 }
 
 TEST_F(StreamHistoryBatchTest, OrdinaryHistoryPacksReadyGroupsIntoOneRequest) {
