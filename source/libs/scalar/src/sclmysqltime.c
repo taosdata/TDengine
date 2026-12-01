@@ -745,3 +745,39 @@ int32_t mysqlTimeFunction(SScalarParam* input, int32_t inputNum, SScalarParam* o
   taosMemoryFree(scratch.ncharBuffer);
   return code;
 }
+
+int32_t sysdateFunction(SScalarParam* input, int32_t inputNum, SScalarParam* output) {
+  if (inputNum < 1 || inputNum > 3) return TSDB_CODE_FUNC_FUNTION_PARA_NUM;
+  int32_t precision = (int32_t)mysqlInteger(&input[inputNum - 1], 0);
+  // Parameters are [fsp?] [pseudo column] precision; the pseudo column has no data type.
+  int32_t fsp = 0;
+  int32_t rows = input[inputNum - 1].numOfRows;
+  if (inputNum >= 2) {
+    if (GET_PARAM_TYPE(&input[0]) != TSDB_DATA_TYPE_NULL) {
+      fsp = (int32_t)mysqlInteger(&input[0], 0);
+      rows = input[inputNum - 2].numOfRows;
+    } else {
+      rows = input[0].numOfRows;
+    }
+  }
+  if (fsp < 0 || fsp > 6) return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
+
+  int32_t digits = 9;
+  if (precision == TSDB_TIME_PRECISION_MILLI) {
+    digits = 3;
+  } else if (precision == TSDB_TIME_PRECISION_MICRO) {
+    digits = 6;
+  }
+  int64_t quantum = 1;
+  for (int32_t i = fsp; i < digits; ++i) quantum *= 10;
+
+  // SYSDATE reads the clock on every row; it must not share the statement snapshot.
+  for (int32_t row = 0; row < rows; ++row) {
+    int64_t ts = taosGetTimestamp(precision);
+    if (quantum > 1) ts -= ts % quantum;
+    int32_t code = colDataSetVal(output->columnData, row, (char*)&ts, false);
+    if (code != TSDB_CODE_SUCCESS) return code;
+  }
+  output->numOfRows = rows;
+  return TSDB_CODE_SUCCESS;
+}

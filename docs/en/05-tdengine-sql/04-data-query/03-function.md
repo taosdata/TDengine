@@ -2503,7 +2503,7 @@ TO_TIMESTAMP(ts_str_literal, format_str_literal)
 
 Time and date functions operate on timestamp types and are all **scalar functions**.
 
-All functions that return the current time, such as NOW, TODAY, TIMEZONE, CURDATE, CURTIME, CURRENT_TIMESTAMP, and UNIX_TIMESTAMP without arguments, are calculated only once in a SQL statement, no matter how many times they appear.
+All functions that return the current time, such as NOW, LOCALTIME, LOCALTIMESTAMP, TODAY, TIMEZONE, CURDATE, CURTIME, CURRENT_TIMESTAMP, and UNIX_TIMESTAMP without arguments, share one statement time (the translation time) in a SQL statement, no matter how many times they appear. SYSDATE is the exception: it reads the clock on every evaluation during execution, so multiple calls in one statement may return different values.
 
 ### CURDATE
 
@@ -2527,7 +2527,7 @@ CURDATE()
 
 **Usage**:
 
-- No matter how many times it appears in one SQL statement, it uses the time when the statement starts.
+- No matter how many times it appears in one SQL statement, it uses the same statement time (the translation time).
 - The current date is determined in the current connection timezone. See [TIMEZONE](#timezone) for the timezone setting.
 - TDengine has no separate date or time data type, so the result is returned as `VARCHAR` text. It cannot be used directly as a `TIMESTAMP`, but it can be passed to other functions as date and time text.
 
@@ -2573,7 +2573,7 @@ CURRENT_TIMESTAMP
 
 **Function Classification**: Scalar function.
 
-**Function Description**: Returns the timestamp at the start of the statement, keeping `fsp` fractional-second digits.
+**Function Description**: Returns the statement time (the translation time) as a timestamp, keeping `fsp` fractional-second digits.
 
 **Version**: `v3.4.3.12`
 
@@ -2592,7 +2592,7 @@ CURRENT_TIMESTAMP
 - The parentheses may be omitted. `CURRENT_TIMESTAMP` is equivalent to `CURRENT_TIMESTAMP(0)`.
 - Digits beyond `fsp` are truncated. For example, when `fsp` is `0`, the result is precise to the second. This differs from [NOW](#now), which keeps the full precision.
 - The available fractional digits are limited by the database time precision. A millisecond-precision database keeps at most 3 digits. When no table is specified, the precision is milliseconds.
-- No matter how many times it appears in one SQL statement, it uses the time when the statement starts.
+- No matter how many times it appears in one SQL statement, it uses the same statement time (the translation time).
 - An `fsp` outside the range, or an `fsp` that is not a constant, raises an error.
 
 **Example**:
@@ -2633,7 +2633,7 @@ CURTIME([fsp])
 **Usage**:
 
 - When `fsp` is `0`, the decimal point and the fractional part are omitted.
-- No matter how many times it appears in one SQL statement, it uses the time when the statement starts.
+- No matter how many times it appears in one SQL statement, it uses the same statement time (the translation time).
 - The current time is determined in the current connection timezone.
 - An `fsp` outside the range, or an `fsp` that is not a constant, raises an error.
 - TDengine has no separate date or time data type, so the result is returned as `VARCHAR` text. It cannot be used directly as a `TIMESTAMP`, but it can be passed to other functions as date and time text.
@@ -3202,6 +3202,59 @@ taos> SELECT hour('839:00:00');
                    838 |
 ```
 
+### LOCALTIME
+
+```sql
+LOCALTIME([fsp])
+LOCALTIME
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Synonym of [NOW](#now). Returns the current timestamp in the current connection timezone, truncated to `fsp` fractional-second digits when given.
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: `TIMESTAMP`.
+
+**Applicable Data Types**
+
+- `fsp`: optional number of fractional-second digits. It must be an integer constant from `0` through `6`. When omitted, the value is not truncated and every digit allowed by the statement precision is kept.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- Behave the same as `NOW([fsp])` and share the same statement time: no matter how many times it appears in one statement, or how it is mixed with `NOW`, the no-argument forms return exactly the same value.
+- The parentheses may be omitted, as in `LOCALTIME`.
+- When `fsp` is given the value is truncated, never rounded. The displayed precision of the result column always equals the statement precision (the database precision when `FROM` is present, the default millisecond precision when no `FROM` is used). `fsp` never raises the column precision, so in a millisecond-precision database `LOCALTIME(4)` through `LOCALTIME(6)` return the same value as `LOCALTIME(3)`.
+- An `fsp` outside `0` through `6`, an `fsp` that is not an integer constant, or more than one argument raises an error.
+- The displayed value follows the current connection timezone.
+
+**Example**:
+
+(note: the output depends on the execution time and the connection timezone, and the precision is microseconds)
+
+```sql
+taos> SELECT LOCALTIME(), LOCALTIME(3), NOW();
+      localtime()       |   localtime(3)    |       now()       |
+==================================================================
+ 2026-11-26 18:12:53.123456 | 2026-11-26 18:12:53.123000 | 2026-11-26 18:12:53.123456 |
+```
+
+### LOCALTIMESTAMP
+
+```sql
+LOCALTIMESTAMP([fsp])
+LOCALTIMESTAMP
+```
+
+**Function Classification**: Scalar function.
+
+Behaves exactly the same as [LOCALTIME](#localtime) and is another synonym of [NOW](#now); the parentheses may be omitted.
+
 ### MICROSECOND
 
 ```sql
@@ -3366,14 +3419,22 @@ taos> SELECT monthname('2008-02-03');
 ### NOW
 
 ```sql
+NOW([fsp])
 NOW()
+NOW
 ```
 
 **Function Classification**: Scalar function.
 
-**Function Description**: Returns the current system time of the client.
+**Function Description**: Returns the statement time (the translation time) as a timestamp, truncated to `fsp` fractional-second digits when given.
+
+**Version**: The no-argument forms have been supported since early versions; the `fsp` argument is supported since `v3.5.0.0`.
 
 **Return Result Data Type**: TIMESTAMP.
+
+**Applicable Data Types**
+
+- `fsp`: optional number of fractional-second digits. It must be an integer constant from `0` through `6`. When omitted, the value is not truncated and every digit allowed by the statement precision is kept.
 
 **Applicable Fields**: When used in WHERE or INSERT statements, it can only be applied to fields of TIMESTAMP type.
 
@@ -3385,9 +3446,24 @@ NOW()
 
 - Supports time addition and subtraction operations, such as NOW() + 1s. Supported time units are listed in [Time Units](../01-datatype.md#time-units) (milliseconds through weeks only).
 - The precision of the returned timestamp is consistent with the time precision set in the current DATABASE.
+- The no-argument forms (`NOW()`, `NOW`) are equivalent to `LOCALTIME` and `LOCALTIMESTAMP` and keep every fractional digit allowed by the statement precision. When `fsp` is given, the value is truncated to `fsp` fractional digits and the following digits become `0`.
+- The displayed precision of the result column always equals the statement precision (the database precision when `FROM` is present, the default millisecond precision when no `FROM` is used). `fsp` only truncates and never raises the column precision, so in a millisecond-precision database (or a query without `FROM`) `NOW(4)` through `NOW(6)` return the same value as `NOW(3)`.
+- `NOW()` and `NOW(0)` differ whenever fractional seconds exist: `NOW(0)` is `NOW()` truncated to whole seconds. Truncation never rounds up.
+- An `fsp` outside `0` through `6`, an `fsp` that is not an integer constant, or more than one argument raises an error.
 - `NOW()` and `NOW` both follow the current connection timezone set by `SET TIMEZONE`.
 - When using fixed-offset values with `SET TIMEZONE`, the sign is counterintuitive: `SET TIMEZONE '+08:00'` displays time 8 hours **behind** UTC, not ahead. Use `SET TIMEZONE 'Asia/Shanghai'` to get Beijing time reliably.
 - To verify which timezone a connection is using, run `SELECT TIMEZONE()`. To see the current time with timezone offset, run `SELECT TO_ISO8601(NOW())`.
+
+**Example**:
+
+(note: the output depends on the execution time and the connection timezone, and the precision is microseconds)
+
+```sql
+taos> SELECT NOW(), NOW(3), NOW(0);
+             now()              |          now(3)          |          now(0)          |
+=========================================================================================
+ 2026-11-26 18:12:53.123456 | 2026-11-26 18:12:53.123000 | 2026-11-26 18:12:53.000000 |
+```
 
 ### QUARTER
 
@@ -3520,6 +3596,51 @@ taos> SELECT str_to_date('2021-11-31', '%Y-%m-%d');
  str_to_date('2021-11-31', '%Y-%m-%d') |
 ========================================
  NULL                                  |
+```
+
+### SYSDATE
+
+```sql
+SYSDATE([fsp])
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the timestamp of the moment the function actually executes, truncated to `fsp` fractional-second digits when given. Unlike [NOW](#now), it reads the clock on every evaluation, so multiple calls in one statement may return different values.
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: `TIMESTAMP`.
+
+**Applicable Data Types**
+
+- `fsp`: optional number of fractional-second digits. It must be an integer constant from `0` through `6`, and the default is `0` (whole seconds).
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- It does not use the statement time. It reads the current time on every evaluation during execution, so several `SYSDATE` calls in one statement may differ, and may also differ from `NOW()` in the same statement.
+- Several `SYSDATE` calls in the same row are evaluated independently. Neither the evaluation order nor equality or monotonicity is guaranteed.
+- It is marked as a volatile function: it is not constant-folded, not pushed down, and not cached as a deterministic expression.
+- The displayed precision of the result column always equals the statement precision (the database precision when `FROM` is present, the default millisecond precision when no `FROM` is used). `fsp` only truncates and never raises the column precision.
+- `SYSDATE` is not a keyword and must be called with parentheses. A bare `SYSDATE` is resolved as an identifier (column reference) and fails with an unknown column error.
+- An `fsp` outside `0` through `6`, an `fsp` that is not an integer constant, or more than one argument raises an error.
+- Reading the clock per row costs in proportion to the number of rows. Prefer `NOW([fsp])` for large result sets.
+- The statement time is read on the translation side (the client library machine for regular client queries), while `SYSDATE` is evaluated on the execution side (the server). When the client and the server run on different machines, the two clocks may differ, so the "`SYSDATE` is not earlier than `NOW()`" relation only holds when both clocks share the same source (same host or NTP-synchronized).
+
+**Example**:
+
+(note: the output depends on the execution time and the connection timezone)
+
+```sql
+taos> SELECT ts, NOW(6), SYSDATE(6) FROM meters LIMIT 2;
+           ts            |           now(6)           |         sysdate(6)         |
+=====================================================================================
+ 2018-10-03 14:38:05.000 | 2026-11-26 18:12:53.123456 | 2026-11-26 18:12:53.124013 |
+ 2018-10-03 14:38:15.000 | 2026-11-26 18:12:53.123456 | 2026-11-26 18:12:53.124021 |
 ```
 
 ### TIMEDIFF
@@ -3744,7 +3865,7 @@ UNIX_TIMESTAMP([date])
 
 **Usage**:
 
-- With no argument, no matter how many times it appears in one SQL statement, it uses the time when the statement starts.
+- With no argument, no matter how many times it appears in one SQL statement, it uses the same statement time (the translation time).
 - When `date` is specified, the result keeps six decimal places, that is, microseconds. A TIMESTAMP value or a text column also returns `DECIMAL(17,6)`.
 - When the text falls in a local time that does not exist because daylight saving time springs forward, the function returns the Unix timestamp of the first valid instant after the gap and keeps the input microseconds.
 - A date and time earlier than `1970-01-01 00:00:00 UTC` returns NULL.
