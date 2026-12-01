@@ -206,6 +206,8 @@ static SKeyword keywordTable[] = {
     {"LIMIT",                TK_LIMIT},
     {"LINEAR",               TK_LINEAR},
     {"LOCAL",                TK_LOCAL},
+    {"LOCALTIME",            TK_LOCALTIME},
+    {"LOCALTIMESTAMP",       TK_LOCALTIMESTAMP},
     {"LOCK",                 TK_LOCK},
     {"LOW_LATENCY_CALC",     TK_LOW_LATENCY_CALC},
     {"MASK",                 TK_MASK},

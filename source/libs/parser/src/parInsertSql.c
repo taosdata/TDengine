@@ -494,21 +494,48 @@ static int parseTime(const char** end, SToken* pToken, int16_t timePrec, int64_t
 
   for (int k = pToken->n; pToken->z[k] != '\0'; k++) {
     if (pToken->z[k] == ' ' || pToken->z[k] == '\t') continue;
-    if (pToken->z[k] == '(') {  // for insert NOW()/TODAY()
-      if (pToken->z[k + 1] == ')') {
-        *end = pTokenEnd = &pToken->z[k + 2];
-        ++k;
+    if (pToken->z[k] == '(') {  // for insert NOW([fsp])/TODAY()
+      int32_t p = k + 1;
+      while (pToken->z[p] == ' ' || pToken->z[p] == '\t' || pToken->z[p] == '\n' ||
+             pToken->z[p] == '\r' || pToken->z[p] == '\f') {
+        ++p;
+      }
+      if (pToken->z[p] == ')') {
+        *end = pTokenEnd = &pToken->z[p + 1];
+        k = p;
         continue;
-      } else {
-        char nc = pToken->z[k + 1];
-        while (nc == ' ' || nc == '\t' || nc == '\n' || nc == '\r' || nc == '\f') {
-          nc = pToken->z[(++k) + 1];
+      }
+      if (pToken->type == TK_NOW) {
+        int64_t fsp = 0;
+        int32_t digits = 0;
+        while (pToken->z[p] >= '0' && pToken->z[p] <= '9' && fsp <= 6) {
+          fsp = fsp * 10 + (pToken->z[p] - '0');
+          ++p;
+          ++digits;
         }
-        if (nc == ')') {
-          *end = pTokenEnd = &pToken->z[k + 2];
-          ++k;
-          continue;
+        while (pToken->z[p] == ' ' || pToken->z[p] == '\t') {
+          ++p;
         }
+        if (digits == 0 || fsp < 0 || fsp > 6 || pToken->z[p] != ')') {
+          return generateSyntaxErrMsgExt(pMsgBuf, TSDB_CODE_FUNC_FUNTION_PARA_TYPE,
+                                         "Invalid parameter data type : %s", "now");
+        }
+        int32_t precDigits = 9;
+        if (timePrec == TSDB_TIME_PRECISION_MILLI) {
+          precDigits = 3;
+        } else if (timePrec == TSDB_TIME_PRECISION_MICRO) {
+          precDigits = 6;
+        }
+        int64_t quantum = 1;
+        for (int32_t d = (int32_t)fsp; d < precDigits; ++d) quantum *= 10;
+        if (quantum > 1) ts -= ts % quantum;
+        // A tag value like "now(3)" ends right after ')', so the loop below exits at
+        // '\0' without hitting the ',' / ')' branches. Write the truncated value back
+        // here, otherwise the caller keeps the untruncated statement clock.
+        *time = ts;
+        *end = pTokenEnd = &pToken->z[p + 1];
+        k = p;
+        continue;
       }
     }
     if (pToken->z[k] == ',') {
@@ -1713,7 +1740,10 @@ static int32_t parseTagToken(const char** end, SToken* pToken, SSchema* pSchema,
       break;
     }
     case TSDB_DATA_TYPE_TIMESTAMP: {
-      if (parseTime(end, pToken, timePrec, &iv, pMsgBuf, tz) != TSDB_CODE_SUCCESS) {
+      int32_t timeCode = parseTime(end, pToken, timePrec, &iv, pMsgBuf, tz);
+      if (timeCode != TSDB_CODE_SUCCESS) {
+        // An invalid NOW(fsp) keeps its translation-time parameter error and message.
+        if (timeCode == TSDB_CODE_FUNC_FUNTION_PARA_TYPE) return timeCode;
         return buildSyntaxErrMsg(pMsgBuf, "invalid timestamp", pToken->z);
       }
 
@@ -3005,8 +3035,10 @@ static int32_t parseValueTokenImpl(SInsertParseContext* pCxt, const char** pSql,
       break;
     }
     case TSDB_DATA_TYPE_TIMESTAMP: {
-      if (parseTime(pSql, pToken, timePrec, &VALUE_GET_TRIVIAL_DATUM(&pVal->value), &pCxt->msg,
-                    pCxt->pComCxt->timezone) != TSDB_CODE_SUCCESS) {
+      int32_t timeCode = parseTime(pSql, pToken, timePrec, &VALUE_GET_TRIVIAL_DATUM(&pVal->value), &pCxt->msg,
+                                   pCxt->pComCxt->timezone);
+      if (timeCode != TSDB_CODE_SUCCESS) {
+        if (timeCode == TSDB_CODE_FUNC_FUNTION_PARA_TYPE) return timeCode;
         return buildSyntaxErrMsg(&pCxt->msg, "invalid timestamp", pToken->z);
       }
       break;
