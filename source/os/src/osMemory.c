@@ -490,3 +490,132 @@ void *taosMemMallocAlign(uint32_t alignment, int64_t size) {
 #endif
 #endif
 }
+
+// Memory arena ========================================
+// Every pointer the arena returns is aligned to this, which is enough for any scalar type.
+#define TD_MEM_ARENA_ALIGN ((int64_t)16)
+
+typedef struct STdMemArenaChunk {
+  struct STdMemArenaChunk *pNext;
+  int64_t                  capacity;
+  int64_t                  used;
+  uint8_t                  data[];
+} STdMemArenaChunk;
+
+struct STdMemArena {
+  STdMemArenaChunk *pChunks;
+  int64_t           firstChunkSize;
+  int64_t           maxChunkSize;
+};
+
+STdMemArena *taosMemArenaCreate(int64_t firstChunkSize, int64_t maxChunkSize) {
+  if (firstChunkSize <= 0) {
+    terrno = TSDB_CODE_INVALID_PARA;
+    return NULL;
+  }
+
+  STdMemArena *pArena = (STdMemArena *)taosMemCalloc(1, sizeof(STdMemArena));
+  if (pArena == NULL) {
+    return NULL;
+  }
+  pArena->firstChunkSize = firstChunkSize;
+  pArena->maxChunkSize = maxChunkSize;
+  return pArena;
+}
+
+void taosMemArenaDestroy(STdMemArena *pArena) {
+  if (pArena == NULL) {
+    return;
+  }
+
+  STdMemArenaChunk *pChunk = pArena->pChunks;
+  while (pChunk != NULL) {
+    STdMemArenaChunk *pNext = pChunk->pNext;
+    taosMemFree(pChunk);
+    pChunk = pNext;
+  }
+  taosMemFree(pArena);
+}
+
+// Grows the chunk list so that the current chunk can hold `need` more bytes. Always leaves a current
+// chunk behind, so the caller only has to place its object in it.
+static int32_t taosMemArenaAddChunk(STdMemArena *pArena, int64_t need) {
+  STdMemArenaChunk *pCurrent = pArena->pChunks;
+  int64_t           capacity;
+
+  if (pCurrent == NULL) {
+    capacity = pArena->firstChunkSize;
+  } else {
+    capacity = pCurrent->capacity;
+    // Guard the doubling before it happens, a long lived arena must not wrap here.
+    if (capacity > INT64_MAX / 2) {
+      capacity = INT64_MAX;
+    } else {
+      capacity *= 2;
+    }
+  }
+  if (pArena->maxChunkSize > 0 && capacity > pArena->maxChunkSize) {
+    capacity = pArena->maxChunkSize;
+  }
+  if (capacity < need) {
+    capacity = need;
+  }
+  if (capacity > INT64_MAX - (int64_t)sizeof(STdMemArenaChunk)) {
+    terrno = TSDB_CODE_OUT_OF_MEMORY;
+    return terrno;
+  }
+
+  STdMemArenaChunk *pChunk = (STdMemArenaChunk *)taosMemCalloc(1, sizeof(STdMemArenaChunk) + capacity);
+  if (pChunk == NULL) {
+    terrno = TSDB_CODE_OUT_OF_MEMORY;
+    return terrno;
+  }
+  pChunk->capacity = capacity;
+  pChunk->pNext = pArena->pChunks;
+  pArena->pChunks = pChunk;
+  return TSDB_CODE_SUCCESS;
+}
+
+// Padding needed so that the byte at `used` lands on an alignment boundary. The chunk header is not a
+// multiple of the alignment, so this has to look at the address, not at the offset.
+static int64_t taosMemArenaPrefix(const STdMemArenaChunk *pChunk, int64_t used) {
+  uintptr_t misalign = ((uintptr_t)pChunk->data + (uintptr_t)used) % (uintptr_t)TD_MEM_ARENA_ALIGN;
+  return misalign == 0 ? 0 : TD_MEM_ARENA_ALIGN - (int64_t)misalign;
+}
+
+void *taosMemArenaAlloc(STdMemArena *pArena, int64_t size) {
+  if (pArena == NULL) {
+    terrno = TSDB_CODE_INVALID_PARA;
+    return NULL;
+  }
+  if (size <= 0) {
+    terrno = TSDB_CODE_INVALID_PARA;
+    return NULL;
+  }
+
+  STdMemArenaChunk *pChunk = pArena->pChunks;
+  if (pChunk != NULL) {
+    int64_t prefix = taosMemArenaPrefix(pChunk, pChunk->used);
+    if (pChunk->capacity - pChunk->used >= prefix + size) {
+      uint8_t *p = pChunk->data + pChunk->used + prefix;
+      pChunk->used += prefix + size;
+      return p;
+    }
+  }
+
+  // A fresh chunk has to be big enough for the worst case padding as well.
+  if (size > INT64_MAX - (TD_MEM_ARENA_ALIGN - 1)) {
+    terrno = TSDB_CODE_OUT_OF_MEMORY;
+    return NULL;
+  }
+  int32_t code = taosMemArenaAddChunk(pArena, TD_MEM_ARENA_ALIGN - 1 + size);
+  if (code != TSDB_CODE_SUCCESS) {
+    return NULL;
+  }
+
+  pChunk = pArena->pChunks;
+  int64_t prefix = taosMemArenaPrefix(pChunk, 0);
+  uint8_t *p = pChunk->data + prefix;
+  pChunk->used = prefix + size;
+  return p;
+}

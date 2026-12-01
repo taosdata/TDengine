@@ -153,6 +153,11 @@ int32_t tValueColumnCompressInfoDecode(SBufferReader *reader, SValueColumnCompre
 int32_t tValueCompare(const SValue *tv1, const SValue *tv2);
 
 // SRow ================================
+// Bump allocator for the rows of one batch. It is owned by the batch data that holds the rows, so it
+// needs neither a global nor a thread local instance. The mechanism is the generic STdMemArena of
+// osMemory.h, this factory only fixes the chunk sizes that suit rows.
+STdMemArena *tRowArenaCreate(void);
+
 int32_t tRowBuild(SArray *aColVal, const STSchema *pTSchema, SRow **ppRow, SRowBuildScanInfo *pScanInfo);
 int32_t tRowBuildWithBlob(SArray *aColVal, const STSchema *pTSchema, SRow **ppRow, SBlobSet *pBlobSet,
                           SRowBuildScanInfo *sinfo);
@@ -189,14 +194,20 @@ void    tBlobSetSwap(SBlobSet *p1, SBlobSet *p2);
 int32_t tRowGetBlobSeq(SRow *pRow, STSchema *pTSchema, int32_t iCol, SColVal *pColVal, uint64_t *seq);
 void    tRowDestroy(SRow *pRow);
 int32_t tRowSort(SArray *aRowP);
-int32_t tRowMerge(SArray *aRowP, STSchema *pTSchema, ERowMergeStrategy strategy);
+// pArena: when not NULL the rows were built from it, so merged rows are taken from it too and the
+// replaced duplicates are left for it to reclaim instead of being freed one by one. Every row in
+// aRowP must then come from that same arena: rows built on the heap are neither reclaimed by it nor
+// freed here, so passing an arena of a different owner leaks those rows, and they must never be
+// handed back to a caller that owns another arena.
+int32_t tRowMerge(SArray *aRowP, STSchema *pTSchema, ERowMergeStrategy strategy, STdMemArena *pArena);
 int32_t tRowUpsertColData(SRow *pRow, STSchema *pTSchema, SColData *aColData, int32_t nColData, int32_t flag);
 void    tRowGetPrimaryKey(SRow *pRow, SRowKey *key);
 bool    tRowPrimaryKeyValid(const SRow *pRow);
 int32_t tRowKeyCompare(const SRowKey *key1, const SRowKey *key2);
 void    tRowKeyAssign(SRowKey *pDst, SRowKey *pSrc);
 int32_t tRowSortWithBlob(SArray *aRowP, STSchema *pTSchema, SBlobSet *pBlobSet);
-int32_t tRowMergeWithBlob(SArray *pRow, STSchema *pTSchema, SBlobSet *pBlobSet, int8_t flag);
+int32_t tRowMergeWithBlob(SArray *pRow, STSchema *pTSchema, SBlobSet *pBlobSet, int8_t flag,
+                          STdMemArena *pArena);
 
 // SRowIter ================================
 int32_t  tRowIterOpen(SRow *pRow, STSchema *pTSchema, SRowIter **ppIter);
@@ -569,6 +580,9 @@ struct SRowBuildScanInfo {
 
   int8_t hasBlob;
   int8_t scanType;
+
+  // optional owner of the row memory, see tRowArenaCreate
+  STdMemArena *pArena;
 };
 
 int8_t schemaHasBlob(const STSchema *pSchema);

@@ -2206,6 +2206,7 @@ static int32_t stmtMoveRetryTbDataToVg(SArray* pVgReqs, int32_t vgId, SSubmitTbD
 
   pTbData->pCreateTbReq = NULL;
   pTbData->aRowP = NULL;
+  pTbData->pRowArena = NULL;  // moves with aRowP, the pushed copy now owns it
   pTbData->pBlobSet = NULL;
   return TSDB_CODE_SUCCESS;
 }
