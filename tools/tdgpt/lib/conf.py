@@ -22,6 +22,7 @@ import platform
 from pathlib import Path
 
 from lib.custom_algorithms import custom_directory
+from lib.util import to_float, to_int
 
 os.environ.setdefault("KERAS_BACKEND", "torch")
 try:
@@ -33,6 +34,15 @@ try:
     import keras
 except Exception:  # pragma: no cover
     keras = None
+
+
+# Fallbacks for installations whose config file predates the request-limiter
+# settings. An upgrade keeps the existing taosanode.config.py, so these must match
+# cfg/taosanode.config.py: otherwise an upgraded install and a fresh one admit a
+# different number of requests. tests/request_limiter_threads_test.py pins that.
+DEFAULT_MAX_CONCURRENT_REQUESTS = 8
+DEFAULT_MAX_QUEUED_REQUESTS = 64
+DEFAULT_QUEUE_WAIT_TIMEOUT = 30
 
 
 class Configure:
@@ -186,6 +196,40 @@ class Configure:
 
     def get_tsfm_exec_timeout(self) -> int:
         return int(self._conf.get("tsfm_query_exec_timeout", 120))
+
+    def _get_int_setting(self, name: str, default: int) -> int:
+        val = self._conf.get(name, default)
+        return to_int(val, name, "an integer")
+
+    def get_max_concurrent_requests(self) -> int:
+        return self._get_int_setting("max_concurrent_requests", DEFAULT_MAX_CONCURRENT_REQUESTS)
+
+    def get_max_queued_requests(self) -> int:
+        return self._get_int_setting("max_queued_requests", DEFAULT_MAX_QUEUED_REQUESTS)
+
+    def get_queue_wait_timeout(self) -> float:
+        val = self._conf.get("queue_wait_timeout", DEFAULT_QUEUE_WAIT_TIMEOUT)
+        return to_float(val, "queue_wait_timeout")
+
+    def get_server_threads(self) -> int | None:
+        """Return the HTTP server thread-pool size declared by the config file.
+
+        gunicorn reads the module-level ``threads``; waitress reads
+        ``waitress_config['threads']``. Both are evaluated inside the config file
+        from its own ``max_concurrent_requests`` and ``max_queued_requests``, so a
+        change to those values in that file recomputes the pool as well. Returns
+        ``None`` when the file declares no pool size, which keeps a bare config
+        working.
+        """
+        if platform.system().lower() == "windows":
+            waitress_conf = self._conf.get("waitress_config")
+            value = waitress_conf.get("threads") if isinstance(waitress_conf, dict) else None
+        else:
+            value = self._conf.get("threads")
+
+        if value is None:
+            return None
+        return to_int(value, "threads", "an integer")
 
     def get_server_bind(self) -> tuple:
         """return (host, port) for the HTTP server"""

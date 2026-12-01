@@ -25,7 +25,7 @@ import numpy as np
 from lib.log import AppLogger
 from lib.taosanalytics.algo.diagnosis.deviation import SeriesDeviationBase
 from lib.taosanalytics.algo.diagnosis.features import MIN_SERIES_LENGTH, series_features
-from lib.taosanalytics.algo.tool.param_util import to_float
+from lib.util import to_float
 
 
 class DatasetModelBase(SeriesDeviationBase):

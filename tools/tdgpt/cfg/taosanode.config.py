@@ -34,12 +34,31 @@ bind = '0.0.0.0:6035'
 # Number of worker processes (typically recommended 2 * CPU cores + 1)
 workers = 2
 
-# Specify worker type, using default sync worker here
+# Specify worker type, using default sync worker here.
+# When threads > 1, gunicorn silently switches to 'gthread' (thread pool per worker).
 # For IO-intensive applications, consider eventlet or gevent
 worker_class = 'sync'
 
-# Number of threads per process (recommended for model deployment)
-threads = max(multiprocessing.cpu_count() // 4 + 1, 2)
+# Number of threads per process. Must cover the concurrency cap and the queue below,
+# so a queued request never waits in gunicorn's thread pool, outside the limiter.
+# With workers=2, total concurrency across the service is workers * max_concurrent_requests,
+# and total queued capacity is workers * max_queued_requests.
+# Note: SSE streams (e.g., /api/v1/foundation-models/status/stream/all) hold a thread for
+# their entire lifetime. Concurrent stream viewers consume the reserve; the formula assumes
+# at most one SSE stream active. If multiple streams must be supported, raise threads further.
+# Keep the limits below in this same file: gunicorn loads it with -c and lib.app reads it
+# through TDGPT_CONF, so editing the values here also recomputes threads. lib.app reports
+# an undersized pool at startup instead of trusting that the two files agree.
+max_concurrent_requests = 8
+max_queued_requests = 64
+# Seconds a request may sit in the queue before it is rejected with 503. taosd gives
+# up on an analysis call after its own timeout -- ANALY_DEFAULT_TIMEOUT (60s) unless
+# the request sets ``timeout``, at most ANALY_MAX_TIMEOUT (1200s) -- and that budget
+# covers queueing plus execution, so keep this well below it. A caller that gives up
+# does not cancel its queued request: the request is still admitted later and holds a
+# concurrency slot until it finishes.
+queue_wait_timeout = 30
+threads = max(multiprocessing.cpu_count() // 4 + 1, max_concurrent_requests + max_queued_requests + 2)
 
 # Maximum number of requests, worker will restart after reaching limit, helps release memory
 max_requests = 1000
@@ -193,7 +212,7 @@ momentfm_venv = virtualenv
 
 # Windows下waitress服务器配置（仅在Windows系统上使用）
 waitress_config = {
-    'threads': 4,                    # 工作线程数
+    'threads': max_concurrent_requests + max_queued_requests + 2,  # 工作线程数
     'channel_timeout': 1200,         # 通道超时（秒）
     'connection_limit': 1000,        # 最大连接数
     'cleanup_interval': 30,          # 清理间隔（秒）

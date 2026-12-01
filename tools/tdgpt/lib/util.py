@@ -32,6 +32,49 @@ from lib.log import AppLogger
 SINGLE_COLUMN_ERROR_MSG = "only one column provided, more columns are expected"
 
 
+def to_float(value, name, expected="a number"):
+    """Return ``value`` as a finite float, or raise one consistent ValueError.
+
+    Parameters arrive as JSON payload fields, as text parsed by
+    ``parse_options`` or as values read from the configuration file, so every
+    caller needs the same TypeError/ValueError handling. ``expected`` keeps
+    keyword parameters readable in the message, for example
+    ``to_float(raw, "parameter 'gamma'", "'scale' or 'auto'")``.
+
+    NaN and +/-Inf are rejected here: callers range-check the result with a
+    comparison, and every comparison against NaN is False, so a non-finite
+    value would pass those bounds silently.
+
+    Booleans are rejected for the same reason as in to_int(): they are ints in
+    Python, so ``float(True)`` would quietly turn a stray flag into ``1.0``.
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be {expected}, got bool")
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError covers an int too wide for float, such as ``2 ** 1024``,
+        # which JSON can carry because Python integers are unbounded.
+        raise ValueError("%s must be %s, got: %r" % (name, expected, value))
+    if not math.isfinite(result):
+        raise ValueError("%s must be %s, got: %r" % (name, expected, value))
+    return result
+
+
+def to_int(value, name, expected="an integer"):
+    """Return ``value`` as an integer, or raise one consistent ValueError.
+
+    Rejects booleans (which are technically ints in Python) and OverflowError
+    from excessively large numbers. Mirrors to_float() for consistency.
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be {expected}, got bool")
+    try:
+        return int(value)
+    except (ValueError, TypeError, OverflowError):
+        raise ValueError(f"{name} must be {expected}, got: {value!r}")
+
+
 def get_algo(json_obj, default):
     """get and normalize the algorithm name from a request"""
     algo = json_obj.get("algo", default)

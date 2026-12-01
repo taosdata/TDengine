@@ -137,6 +137,21 @@ models = {
         assert isinstance(config_module.threads, int)
         assert config_module.threads >= 2
 
+    def test_gunicorn_threads_cover_concurrency_cap_and_queue(self):
+        """Thread pool must hold every running and queued request, or the queue bound is bypassed."""
+        config_path = os.path.join(
+            os.path.dirname(__file__),
+            "..",
+            "cfg",
+            "taosanode.config.py",
+        )
+        spec = importlib.util.spec_from_file_location("taosanode_config_queue", config_path)
+        config_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(config_module)
+
+        required_threads = config_module.max_concurrent_requests + config_module.max_queued_requests + 2
+        assert config_module.threads >= required_threads
+
     def test_windows_gunicorn_config_uses_install_model_dir(self):
         """Windows config should resolve model/img paths under the install dir."""
         config_path = os.path.join(
