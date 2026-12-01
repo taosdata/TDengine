@@ -220,6 +220,8 @@ SNode*     createDurationPlaceholderValueNode(SAstCreateContext* pCxt, const STo
 SNode*     setProjectionAlias(SAstCreateContext* pCxt, SNode* pNode, SToken* pAlias);
 SNode*     createLogicConditionNode(SAstCreateContext* pCxt, ELogicConditionType type, SNode* pParam1, SNode* pParam2);
 SNode*     createOperatorNode(SAstCreateContext* pCxt, EOperatorType type, SNode* pLeft, SNode* pRight);
+SNode*     createIsBooleanTestNode(SAstCreateContext* pCxt, SNode* pExpr, const SToken* pTestToken, bool isNegated,
+                                   const SToken* pEndToken);
 SNode*     createBangNeOperatorNode(SAstCreateContext* pCxt, SNode* pLeft, SNode* pRight);
 SNode*     createBetweenAnd(SAstCreateContext* pCxt, SNode* pExpr, SNode* pLeft, SNode* pRight);
 SNode*     createNotBetweenAnd(SAstCreateContext* pCxt, SNode* pExpr, SNode* pLeft, SNode* pRight);

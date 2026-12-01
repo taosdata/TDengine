@@ -2451,25 +2451,85 @@ int32_t vectorNotNull(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *p
   return TSDB_CODE_SUCCESS;
 }
 
-int32_t vectorIsTrue(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord) {
+// Boolean tests always write a non-NULL BOOL result. NULL is UNKNOWN, and each
+// IS NOT form is the exact negation of its positive counterpart.
+static int32_t vectorBooleanTest(SScalarParam *pLeft, SScalarParam *pOut, EOperatorType opType) {
+  sclDebug("boolean test op:%d rows:%d inType:%d", (int32_t)opType, pLeft->numOfRows,
+           (int32_t)pLeft->columnData->info.type);
+  // Callers pass compile-time constants, but validate before writing any row so a
+  // bad opType can never leave a partially initialized output column.
+  if (opType < OP_TYPE_IS_TRUE || opType > OP_TYPE_IS_NOT_UNKNOWN) {
+    sclError("unsupported boolean test op:%d", (int32_t)opType);
+    return TSDB_CODE_APP_ERROR;
+  }
   SCL_ERR_RET(vectorConvertSingleColImpl(pLeft, pOut, NULL, -1, -1));
-  for (int32_t i = 0; i < pOut->numOfRows; ++i) {
+
+  for (int32_t i = 0; i < pLeft->numOfRows; ++i) {
+    int8_t v = 0;
     if (colDataIsNull_s(pOut->columnData, i)) {
-      int8_t v = 0;
-      colDataSetInt8(pOut->columnData, i, &v);
-      // colDataClearNull_f(pOut->columnData->nullbitmap, i);
-    }
-    {
-      bool v = false;
-      GET_TYPED_DATA(v, bool, pOut->columnData->info.type, colDataGetData(pOut->columnData, i),
+      // NULL IS UNKNOWN / IS NOT TRUE / IS NOT FALSE are true; the rest are false.
+      v = (opType == OP_TYPE_IS_UNKNOWN || opType == OP_TYPE_IS_NOT_TRUE ||
+           opType == OP_TYPE_IS_NOT_FALSE) ? 1 : 0;
+    } else {
+      bool value = false;
+      GET_TYPED_DATA(value, bool, pOut->columnData->info.type, colDataGetData(pOut->columnData, i),
                      typeGetTypeModFromColInfo(&pOut->columnData->info));
-      if (v) {
-        ++pOut->numOfQualified;
+      switch (opType) {
+        case OP_TYPE_IS_TRUE:        v = value ? 1 : 0; break;
+        case OP_TYPE_IS_FALSE:       v = value ? 0 : 1; break;
+        case OP_TYPE_IS_UNKNOWN:     v = 0; break;
+        case OP_TYPE_IS_NOT_TRUE:    v = value ? 0 : 1; break;
+        case OP_TYPE_IS_NOT_FALSE:   v = value ? 1 : 0; break;
+        case OP_TYPE_IS_NOT_UNKNOWN: v = 1; break;
+        default:  // unreachable: opType was validated before the loop
+          v = 0;
+          break;
       }
+    }
+    colDataSetInt8(pOut->columnData, i, &v);
+    colDataClearNull_f(pOut->columnData->nullbitmap, i);
+    if (v) {
+      ++pOut->numOfQualified;
     }
   }
   pOut->columnData->hasNull = false;
   return TSDB_CODE_SUCCESS;
+}
+
+int32_t vectorIsTrue(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord) {
+  (void)pRight;
+  (void)_ord;
+  return vectorBooleanTest(pLeft, pOut, OP_TYPE_IS_TRUE);
+}
+
+int32_t vectorIsFalse(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord) {
+  (void)pRight;
+  (void)_ord;
+  return vectorBooleanTest(pLeft, pOut, OP_TYPE_IS_FALSE);
+}
+
+int32_t vectorIsUnknown(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord) {
+  (void)pRight;
+  (void)_ord;
+  return vectorBooleanTest(pLeft, pOut, OP_TYPE_IS_UNKNOWN);
+}
+
+int32_t vectorIsNotTrue(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord) {
+  (void)pRight;
+  (void)_ord;
+  return vectorBooleanTest(pLeft, pOut, OP_TYPE_IS_NOT_TRUE);
+}
+
+int32_t vectorIsNotFalse(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord) {
+  (void)pRight;
+  (void)_ord;
+  return vectorBooleanTest(pLeft, pOut, OP_TYPE_IS_NOT_FALSE);
+}
+
+int32_t vectorIsNotUnknown(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord) {
+  (void)pRight;
+  (void)_ord;
+  return vectorBooleanTest(pLeft, pOut, OP_TYPE_IS_NOT_UNKNOWN);
 }
 
 int32_t getJsonValue(char *json, int32_t availableLen, char *key, bool *isExist, STagVal *val) {
@@ -2733,6 +2793,16 @@ _bin_scalar_fn_t getBinScalarOperatorFn(int32_t binFunctionId) {
       return vectorBitOr;
     case OP_TYPE_IS_TRUE:
       return vectorIsTrue;
+    case OP_TYPE_IS_FALSE:
+      return vectorIsFalse;
+    case OP_TYPE_IS_UNKNOWN:
+      return vectorIsUnknown;
+    case OP_TYPE_IS_NOT_TRUE:
+      return vectorIsNotTrue;
+    case OP_TYPE_IS_NOT_FALSE:
+      return vectorIsNotFalse;
+    case OP_TYPE_IS_NOT_UNKNOWN:
+      return vectorIsNotUnknown;
     case OP_TYPE_JSON_GET_VALUE:
       return vectorJsonArrow;
     case OP_TYPE_JSON_CONTAINS:

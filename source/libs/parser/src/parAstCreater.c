@@ -37,6 +37,7 @@
 #include "tmsg.h"
 #include "ttokendef.h"
 #include "tcompare.h"
+#include "tlog.h"
 
 #define CHECK_MAKE_NODE(p) \
   do {                     \
@@ -1705,6 +1706,48 @@ SNode* createOperatorNode(SAstCreateContext* pCxt, EOperatorType type, SNode* pL
 _err:
   nodesDestroyNode(pLeft);
   nodesDestroyNode(pRight);
+  return NULL;
+}
+
+// Build the AST node for `expr IS [NOT] TRUE/FALSE/UNKNOWN`.
+// TRUE/FALSE arrive as TK_NK_BOOL; UNKNOWN arrives as the dedicated TK_UNKNOWN token.
+SNode* createIsBooleanTestNode(SAstCreateContext* pCxt, SNode* pExpr, const SToken* pTestToken, bool isNegated,
+                               const SToken* pEndToken) {
+  CHECK_PARSER_STATUS(pCxt);
+  if (NULL == pExpr || NULL == pTestToken || NULL == pEndToken) {
+    pCxt->errCode = TSDB_CODE_PAR_SYNTAX_ERROR;
+    nodesDestroyNode(pExpr);
+    return NULL;
+  }
+
+  EOperatorType opType;
+  if (TK_UNKNOWN == pTestToken->type) {
+    opType = isNegated ? OP_TYPE_IS_NOT_UNKNOWN : OP_TYPE_IS_UNKNOWN;
+  } else if (TK_NK_BOOL == pTestToken->type && IS_TRUE_STR(pTestToken->z, pTestToken->n)) {
+    opType = isNegated ? OP_TYPE_IS_NOT_TRUE : OP_TYPE_IS_TRUE;
+  } else if (TK_NK_BOOL == pTestToken->type && IS_FALSE_STR(pTestToken->z, pTestToken->n)) {
+    opType = isNegated ? OP_TYPE_IS_NOT_FALSE : OP_TYPE_IS_FALSE;
+  } else {
+    // Defensive branch: the grammar only feeds the three accepted token shapes above.
+    pCxt->errCode = TSDB_CODE_PAR_SYNTAX_ERROR;
+    uDebug("invalid boolean test token, type:%u, len:%u, text:%.*s", pTestToken->type, pTestToken->n,
+           (int32_t)pTestToken->n, (NULL == pTestToken->z ? "" : pTestToken->z));
+    nodesDestroyNode(pExpr);
+    return NULL;
+  }
+
+  SToken s = getTokenFromRawExprNode(pCxt, pExpr);
+  // releaseRawExprNode consumes pExpr; clear the local pointer so the shared
+  // _err cleanup below can never double-free it if a later check is added.
+  SNode* pRealizedExpr = releaseRawExprNode(pCxt, pExpr);
+  pExpr = NULL;
+  SNode* pOp = createOperatorNode(pCxt, opType, pRealizedExpr, NULL);
+  if (NULL == pOp) {
+    return NULL;
+  }
+  return createRawExprNodeExt(pCxt, &s, pEndToken, pOp);
+_err:
+  nodesDestroyNode(pExpr);
   return NULL;
 }
 

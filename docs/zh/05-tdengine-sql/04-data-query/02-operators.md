@@ -52,6 +52,23 @@ TDengine 支持 `UNION ALL` 和 `UNION`。`UNION ALL` 合并结果集且不去�
 | 16 | `COALESCE()`            | 所有类型 | 返回第一个非空值 |
 | 17 | `EXISTS`                | 子查询 | 子查询是否返回结果，`v3.4.1.0` 起支持 |
 | 18 | `NOT EXISTS`            | 子查询 | 子查询是否没有结果，`v3.4.1.0` 起支持 |
+| 19 | `IS [NOT] TRUE`         | 除 `BLOB`、`MEDIUMBLOB`、`JSON` 外的所有类型 | 布尔测试：仅非 NULL 且非 0 为真，结果永不为 NULL |
+| 20 | `IS [NOT] FALSE`        | 除 `BLOB`、`MEDIUMBLOB`、`JSON` 外的所有类型 | 布尔测试：仅非 NULL 且为 0 为真，结果永不为 NULL |
+| 21 | `IS [NOT] UNKNOWN`      | 除 `BLOB`、`MEDIUMBLOB`、`JSON` 外的所有类型 | 布尔测试：仅 NULL 为真，结果永不为 NULL |
+
+`IS TRUE`、`IS FALSE`、`IS UNKNOWN` 的结果始终为 0 或 1，不会为 NULL。`NULL IS TRUE` 为 0，`NULL IS NOT TRUE` 为 1。字符串先按数值转换后再判定，因此 `'1'` 为真，`'0'` 和 `'abc'` 为假。`IS NOT X` 等价于 `IS X` 结果取反。
+
+| 输入 | IS TRUE | IS FALSE | IS UNKNOWN | IS NOT TRUE | IS NOT FALSE | IS NOT UNKNOWN |
+| --- | --- | --- | --- | --- | --- | --- |
+| NULL | 0 | 0 | 1 | 1 | 1 | 0 |
+| 非 0 数值 / `'1'` | 1 | 0 | 0 | 0 | 1 | 1 |
+| 0 数值 / `'0'` / `'abc'` | 0 | 1 | 0 | 1 | 0 | 1 |
+
+```sql
+SELECT v IS TRUE, v IS FALSE, v IS UNKNOWN,
+       v IS NOT TRUE, v IS NOT FALSE, v IS NOT UNKNOWN
+FROM t;
+```
 
 ### LIKE
 
