@@ -12517,11 +12517,29 @@ int32_t tDeserializeSShowVariablesReq(void *buf, int32_t bufLen, SShowVariablesR
   TAOS_CHECK_EXIT(tDecodeU32(&decoder, &pReq->valLen));
 
   if (pReq->valLen > 0) {
+    // valLen + 1 must not wrap in uint32 (valLen == 0xFFFFFFFF would make calloc(0) succeed and
+    // turn the copy below into a heap overflow), and the allocation must stay bounded.
+    if (pReq->valLen > TSDB_MAX_MSG_SIZE) {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
     pReq->val = taosMemoryCalloc(1, pReq->valLen + 1);
     if (pReq->val == NULL) {
       TAOS_CHECK_EXIT(terrno);
     }
-    TAOS_CHECK_EXIT(tDecodeCStrToN(&decoder, pReq->val, pReq->valLen + 1));
+    // val is consumed downstream as a NUL-terminated C string (rawStrPatternMatch -> strlen), so
+    // the decoded buffer must always carry its terminator. wireLen == 0 must be rejected:
+    // tDecodeBinary() then yields a one-past-end pointer when the field is last in the message,
+    // and tDecodeCStrToN() would copy one byte past the decoded region (CWE-125). In-tree clients
+    // encode wireLen == valLen without a NUL and rely on the calloc zero tail; a NUL-inclusive
+    // wireLen == valLen + 1 is accepted only when its last byte is NUL.
+    char    *pStr = NULL;
+    uint32_t wireLen = 0;
+    TAOS_CHECK_EXIT(tDecodeBinary(&decoder, (uint8_t **)&pStr, &wireLen));
+    if (wireLen == 0 || (uint64_t)wireLen > (uint64_t)pReq->valLen + 1 ||
+        ((uint64_t)wireLen == (uint64_t)pReq->valLen + 1 && pStr[wireLen - 1] != '\0')) {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
+    TAOS_MEMCPY(pReq->val, pStr, wireLen);
   }
 
   tEndDecode(&decoder);
