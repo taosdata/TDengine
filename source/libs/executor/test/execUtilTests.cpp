@@ -1159,6 +1159,142 @@ TEST(SmaOneRowMaterializationTest, IsRestrictedToLocalBatchSmaScans) {
   EXPECT_FALSE(scanTestCanMaterializeSmaAsOneRow(&operatorInfo, &scan));
 }
 
+extern "C" int32_t execTestSetBlockSMAInfo(SqlFunctionCtx *pCtx, SExprInfo *pExprInfo, SSDataBlock *pBlock);
+
+// A constant argument on a one-row SMA block must be described by block statistics that
+// represent smaSourceRows copies of the value; otherwise SUM would see a single row.
+TEST(SmaConstantInputTest, WeightsConstantBySourceRows) {
+  SSDataBlock block = {};
+  block.info.rows = 1;
+  block.info.capacity = 1;
+  block.info.smaSourceRows = 4096;
+  SColumnDataAgg blockAgg[1] = {};
+  block.pBlockAgg = blockAgg;
+
+  SFunctParam param = {};
+  param.type = FUNC_PARAM_TYPE_VALUE;
+  param.param.nType = TSDB_DATA_TYPE_INT;
+  param.param.nLen = tDataTypes[TSDB_DATA_TYPE_INT].bytes;
+  param.param.i = 1;
+
+  SExprInfo expr = {};
+  expr.base.numOfParams = 1;
+  expr.base.pParam = &param;
+
+  SqlFunctionCtx ctx = {};
+  ctx.input.pData = (SColumnInfoData **)taosMemoryCalloc(1, sizeof(SColumnInfoData *));
+  ASSERT_NE(nullptr, ctx.input.pData);
+  ctx.input.pColumnDataAgg = (SColumnDataAgg **)taosMemoryCalloc(1, sizeof(SColumnDataAgg *));
+  ASSERT_NE(nullptr, ctx.input.pColumnDataAgg);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, execTestSetBlockSMAInfo(&ctx, &expr, &block));
+  EXPECT_TRUE(ctx.input.colDataSMAIsSet);
+  EXPECT_EQ(4096, ctx.input.smaSourceRows);
+  EXPECT_EQ(1, ctx.input.numOfRows);
+  ASSERT_NE(nullptr, ctx.input.pData[0]);
+  EXPECT_EQ(TSDB_DATA_TYPE_INT, ctx.input.pData[0]->info.type);
+  ASSERT_NE(nullptr, ctx.input.pColumnDataAgg[0]);
+  EXPECT_EQ(0, ctx.input.pColumnDataAgg[0]->numOfNull);
+  EXPECT_EQ(4096, ctx.input.pColumnDataAgg[0]->sum);
+  EXPECT_EQ(1, ctx.input.pColumnDataAgg[0]->min);
+  EXPECT_EQ(1, ctx.input.pColumnDataAgg[0]->max);
+
+  taosMemoryFree(ctx.input.pData[0]);
+  taosMemoryFree(ctx.input.pColumnDataAgg[0]);
+  taosMemoryFree(ctx.input.pData);
+  taosMemoryFree(ctx.input.pColumnDataAgg);
+}
+
+TEST(SmaConstantInputTest, MarksNullConstantAsAllNull) {
+  SSDataBlock block = {};
+  block.info.rows = 1;
+  block.info.capacity = 1;
+  block.info.smaSourceRows = 100;
+  SColumnDataAgg blockAgg[1] = {};
+  block.pBlockAgg = blockAgg;
+
+  SFunctParam param = {};
+  param.type = FUNC_PARAM_TYPE_VALUE;
+  param.param.nType = TSDB_DATA_TYPE_NULL;
+  param.param.nLen = 1;
+
+  SExprInfo expr = {};
+  expr.base.numOfParams = 1;
+  expr.base.pParam = &param;
+
+  SqlFunctionCtx ctx = {};
+  ctx.input.pData = (SColumnInfoData **)taosMemoryCalloc(1, sizeof(SColumnInfoData *));
+  ASSERT_NE(nullptr, ctx.input.pData);
+  ctx.input.pColumnDataAgg = (SColumnDataAgg **)taosMemoryCalloc(1, sizeof(SColumnDataAgg *));
+  ASSERT_NE(nullptr, ctx.input.pColumnDataAgg);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, execTestSetBlockSMAInfo(&ctx, &expr, &block));
+  ASSERT_NE(nullptr, ctx.input.pColumnDataAgg[0]);
+  EXPECT_EQ(100, ctx.input.pColumnDataAgg[0]->numOfNull);
+
+  taosMemoryFree(ctx.input.pData[0]);
+  taosMemoryFree(ctx.input.pColumnDataAgg[0]);
+  taosMemoryFree(ctx.input.pData);
+  taosMemoryFree(ctx.input.pColumnDataAgg);
+}
+
+// Constant data arguments are expanded per row; fixed parameters and blank-fill blocks are
+// not, so SUM over empty input keeps returning NULL.
+TEST(ConstantInputMaterializationTest, MaterializesOnlyDataParams) {
+  SSDataBlock block = {};
+  block.info.rows = 4;
+  block.info.capacity = 4;
+
+  SFunctParam params[2] = {};
+  params[0].type = FUNC_PARAM_TYPE_VALUE;
+  params[0].param.nType = TSDB_DATA_TYPE_INT;
+  params[0].param.nLen = tDataTypes[TSDB_DATA_TYPE_INT].bytes;
+  params[0].param.i = 7;
+  params[1].type = FUNC_PARAM_TYPE_VALUE;
+  params[1].notReserved = true;
+  params[1].param.nType = TSDB_DATA_TYPE_INT;
+  params[1].param.nLen = tDataTypes[TSDB_DATA_TYPE_INT].bytes;
+  params[1].param.i = 50;
+
+  tExprNode exprNode = {};
+  exprNode.nodeType = QUERY_NODE_VALUE;
+
+  SExprInfo expr = {};
+  expr.base.numOfParams = 2;
+  expr.base.pParam = params;
+  expr.pExpr = &exprNode;
+
+  SqlFunctionCtx ctx = {};
+  ctx.input.pData = (SColumnInfoData **)taosMemoryCalloc(2, sizeof(SColumnInfoData *));
+  ASSERT_NE(nullptr, ctx.input.pData);
+  ctx.input.pColumnDataAgg = (SColumnDataAgg **)taosMemoryCalloc(2, sizeof(SColumnDataAgg *));
+  ASSERT_NE(nullptr, ctx.input.pColumnDataAgg);
+
+  SExprSupp sup = {};
+  sup.numOfExprs = 1;
+  sup.pExprInfo = &expr;
+  sup.pCtx = &ctx;
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, setInputDataBlock(&sup, &block, TSDB_ORDER_ASC, MAIN_SCAN, true));
+  ASSERT_NE(nullptr, ctx.input.pData[0]);
+  EXPECT_EQ(nullptr, ctx.input.pData[1]);
+  int32_t *values = (int32_t *)colDataGetData(ctx.input.pData[0], 0);
+  EXPECT_EQ(7, values[0]);
+  values = (int32_t *)colDataGetData(ctx.input.pData[0], 3);
+  EXPECT_EQ(7, values[0]);
+
+  block.info.blankFill = true;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, setInputDataBlock(&sup, &block, TSDB_ORDER_ASC, MAIN_SCAN, true));
+  ASSERT_NE(nullptr, ctx.input.pData[0]);
+  for (int32_t i = 0; i < 4; ++i) {
+    EXPECT_TRUE(colDataIsNull_s(ctx.input.pData[0], i));
+  }
+
+  taosMemoryFree(ctx.input.pData[0]);
+  taosMemoryFree(ctx.input.pData);
+  taosMemoryFree(ctx.input.pColumnDataAgg);
+}
+
 TEST(RawDirectBlockRecycleTest, IsRestrictedToLocalBatchRawScans) {
   SExecTaskInfo task = {};
   SOperatorInfo operatorInfo = {};
