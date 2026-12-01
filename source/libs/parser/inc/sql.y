@@ -68,11 +68,16 @@ int32_t taosParseShortWeekday(const char* str);
 %left OR.
 %left AND.
 %left UNION ALL MINUS EXCEPT INTERSECT.
-%left NK_BITAND NK_BITOR NK_LSHIFT NK_RSHIFT NK_PH.
+%left NK_PH.
 %left NK_LT NK_GT NK_LE NK_GE NK_EQ NK_NE NK_BANG_NE LIKE MATCH NMATCH REGEXP CONTAINS BETWEEN IS IN.
+%left NK_BITOR.
+%left NK_BITAND.
+%left NK_LSHIFT NK_RSHIFT.
 %left NK_PLUS NK_MINUS.
 %left NK_STAR NK_SLASH NK_REM.
+%left NK_BITXOR.
 %left NK_CONCAT.
+%right NK_BITNOT.
 %right FROM.
 
 %right NOT.
@@ -2447,13 +2452,17 @@ expression(A) ::= function_expression(B) over_clause(C).                        
 expression(A) ::= if_expression(B).                                               { A = B; }
 expression(A) ::= case_when_expression(B).                                        { A = B; }
 expression(A) ::= NK_LP(B) expression(C) NK_RP(D).                                { A = createRawExprNodeExt(pCxt, &B, &D, releaseRawExprNode(pCxt, C)); }
-expression(A) ::= NK_PLUS(B) expr_or_subquery(C).                                 {
+expression(A) ::= NK_PLUS(B) expr_or_subquery(C). [NK_BITNOT]                     {
                                                                                     SToken t = getTokenFromRawExprNode(pCxt, C);
                                                                                     A = createRawExprNodeExt(pCxt, &B, &t, releaseRawExprNode(pCxt, C));
                                                                                   }
-expression(A) ::= NK_MINUS(B) expr_or_subquery(C).                                {
+expression(A) ::= NK_MINUS(B) expr_or_subquery(C). [NK_BITNOT]                    {
                                                                                     SToken t = getTokenFromRawExprNode(pCxt, C);
                                                                                     A = createRawExprNodeExt(pCxt, &B, &t, createOperatorNode(pCxt, OP_TYPE_MINUS, releaseRawExprNode(pCxt, C), NULL));
+                                                                                  }
+expression(A) ::= NK_BITNOT(B) expr_or_subquery(C). [NK_BITNOT]                   {
+                                                                                    SToken t = getTokenFromRawExprNode(pCxt, C);
+                                                                                    A = createRawExprNodeExt(pCxt, &B, &t, createOperatorNode(pCxt, OP_TYPE_BIT_NOT, releaseRawExprNode(pCxt, C), NULL));
                                                                                   }
 expression(A) ::= expr_or_subquery(B) NK_PLUS expr_or_subquery(C).                {
                                                                                     SToken s = getTokenFromRawExprNode(pCxt, B);
@@ -2493,6 +2502,21 @@ expression(A) ::= expr_or_subquery(B) NK_BITOR expr_or_subquery(C).             
                                                                                     SToken s = getTokenFromRawExprNode(pCxt, B);
                                                                                     SToken e = getTokenFromRawExprNode(pCxt, C);
                                                                                     A = createRawExprNodeExt(pCxt, &s, &e, createOperatorNode(pCxt, OP_TYPE_BIT_OR, releaseRawExprNode(pCxt, B), releaseRawExprNode(pCxt, C)));
+                                                                                  }
+expression(A) ::= expr_or_subquery(B) NK_BITXOR expr_or_subquery(C).              {
+                                                                                    SToken s = getTokenFromRawExprNode(pCxt, B);
+                                                                                    SToken e = getTokenFromRawExprNode(pCxt, C);
+                                                                                    A = createRawExprNodeExt(pCxt, &s, &e, createOperatorNode(pCxt, OP_TYPE_BIT_XOR, releaseRawExprNode(pCxt, B), releaseRawExprNode(pCxt, C)));
+                                                                                  }
+expression(A) ::= expr_or_subquery(B) NK_LSHIFT expr_or_subquery(C).              {
+                                                                                    SToken s = getTokenFromRawExprNode(pCxt, B);
+                                                                                    SToken e = getTokenFromRawExprNode(pCxt, C);
+                                                                                    A = createRawExprNodeExt(pCxt, &s, &e, createOperatorNode(pCxt, OP_TYPE_BIT_LSHIFT, releaseRawExprNode(pCxt, B), releaseRawExprNode(pCxt, C)));
+                                                                                  }
+expression(A) ::= expr_or_subquery(B) NK_RSHIFT expr_or_subquery(C).              {
+                                                                                    SToken s = getTokenFromRawExprNode(pCxt, B);
+                                                                                    SToken e = getTokenFromRawExprNode(pCxt, C);
+                                                                                    A = createRawExprNodeExt(pCxt, &s, &e, createOperatorNode(pCxt, OP_TYPE_BIT_RSHIFT, releaseRawExprNode(pCxt, B), releaseRawExprNode(pCxt, C)));
                                                                                   }
 
 %type expression_list                                                             { SNodeList* }

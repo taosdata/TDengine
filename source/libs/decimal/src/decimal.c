@@ -2083,6 +2083,29 @@ int32_t TEST_decimal128FromDecimal128(const Decimal128* pDec, uint8_t prec, uint
   return decimal128FromDecimal128(pOutput, outputPrec, outputScale, pDec, prec, scale);
 }
 
+int64_t decimalToInt64(const void* pDec, int8_t type, uint8_t prec, uint8_t scale) {
+  if (TSDB_DATA_TYPE_DECIMAL64 == type) {
+    // Decimal64 tops out below INT64_MAX, so rounding cannot leave the range.
+    return int64FromDecimal64(pDec, prec, scale);
+  }
+
+  Decimal128 rounded = *(const Decimal128*)pDec;
+  // Round half away from zero: dropping the fraction must not truncate, because
+  // MySQL converts exact values (DECIMAL) by rounding, e.g. 1.5 -> 2, -1.5 -> -2.
+  decimal128ScaleDown(&rounded, scale, true);
+
+  Decimal128 max = {0}, min = {0};
+  (void)decimal128FromInt64(&max, TSDB_DECIMAL128_MAX_PRECISION, 0, INT64_MAX);
+  (void)decimal128FromInt64(&min, TSDB_DECIMAL128_MAX_PRECISION, 0, INT64_MIN);
+  if (decimal128Gt(&rounded, &max, DECIMAL_WORD_NUM(Decimal128))) {
+    return INT64_MAX;
+  }
+  if (decimal128Lt(&rounded, &min, DECIMAL_WORD_NUM(Decimal128))) {
+    return INT64_MIN;
+  }
+  return (int64_t)DECIMAL128_LOW_WORD(&rounded);
+}
+
 void encodeDecimal(const DecimalType* pDec, int8_t type, void* pBuf) {
   switch (type) {
     case TSDB_DATA_TYPE_DECIMAL64:

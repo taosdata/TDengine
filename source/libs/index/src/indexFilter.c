@@ -143,13 +143,13 @@ static FORCE_INLINE void sifFreeParam(SIFParam *param) {
 static FORCE_INLINE int32_t sifGetOperParamNum(EOperatorType ty) {
   if (OP_TYPE_IS_NULL == ty || OP_TYPE_IS_NOT_NULL == ty || OP_TYPE_IS_TRUE == ty || OP_TYPE_IS_NOT_TRUE == ty ||
       OP_TYPE_IS_FALSE == ty || OP_TYPE_IS_NOT_FALSE == ty || OP_TYPE_IS_UNKNOWN == ty ||
-      OP_TYPE_IS_NOT_UNKNOWN == ty || OP_TYPE_MINUS == ty) {
+      OP_TYPE_IS_NOT_UNKNOWN == ty || OP_TYPE_MINUS == ty || OP_TYPE_BIT_NOT == ty) {
     return 1;
   }
   return 2;
 }
 static FORCE_INLINE int32_t sifValidOp(EOperatorType ty) {
-  if ((ty >= OP_TYPE_ADD && ty <= OP_TYPE_BIT_OR) ||
+  if ((ty >= OP_TYPE_ADD && ty <= OP_TYPE_CALC_MAX) ||
       (ty == OP_TYPE_LIKE || ty == OP_TYPE_NOT_LIKE || ty == OP_TYPE_MATCH || ty == OP_TYPE_NMATCH)) {
     return TSDB_CODE_INVALID_PARA;
   }

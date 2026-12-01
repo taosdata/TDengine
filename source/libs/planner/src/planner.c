@@ -2492,6 +2492,9 @@ static bool streamReuseReaderExpr(const SNode* pNode, const SScanPhysiNode* pSca
         case OP_TYPE_REM:
         case OP_TYPE_BIT_AND:
         case OP_TYPE_BIT_OR:
+        case OP_TYPE_BIT_XOR:
+        case OP_TYPE_BIT_LSHIFT:
+        case OP_TYPE_BIT_RSHIFT:
         case OP_TYPE_GREATER_THAN:
         case OP_TYPE_GREATER_EQUAL:
         case OP_TYPE_LOWER_THAN:
@@ -2503,6 +2506,7 @@ static bool streamReuseReaderExpr(const SNode* pNode, const SScanPhysiNode* pSca
           return pOp->pRight != NULL && streamReuseReaderExpr(pOp->pLeft, pScan, allowPartitionPlaceholder) &&
                  streamReuseReaderExpr(pOp->pRight, pScan, allowPartitionPlaceholder);
         case OP_TYPE_MINUS:
+        case OP_TYPE_BIT_NOT:
         case OP_TYPE_IS_NULL:
         case OP_TYPE_IS_NOT_NULL:
           return pOp->pRight == NULL && streamReuseReaderExpr(pOp->pLeft, pScan, allowPartitionPlaceholder);

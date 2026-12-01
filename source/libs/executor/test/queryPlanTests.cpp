@@ -976,6 +976,9 @@ SNode* qptMakeOperatorNode(SNode** ppNode) {
     case OP_TYPE_REM:
     case OP_TYPE_BIT_AND:
     case OP_TYPE_BIT_OR:
+    case OP_TYPE_BIT_XOR:
+    case OP_TYPE_BIT_LSHIFT:
+    case OP_TYPE_BIT_RSHIFT:
     case OP_TYPE_GREATER_THAN:
     case OP_TYPE_GREATER_EQUAL:
     case OP_TYPE_LOWER_THAN:
@@ -1013,6 +1016,7 @@ SNode* qptMakeOperatorNode(SNode** ppNode) {
     case OP_TYPE_IS_NOT_FALSE:
     case OP_TYPE_IS_NOT_UNKNOWN:
     case OP_TYPE_MINUS:
+    case OP_TYPE_BIT_NOT:
       if (QPT_CORRECT_HIGH_PROB()) {
         qptMakeExprNode(&pOp->pLeft);
       } else {

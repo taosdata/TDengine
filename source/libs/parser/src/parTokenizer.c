@@ -745,6 +745,10 @@ uint32_t tGetToken(const char* z, uint32_t* tokenId, char* dupQuoteChar) {
       *tokenId = TK_NK_BITNOT;
       return 1;
     }
+    case '^': {
+      *tokenId = TK_NK_BITXOR;
+      return 1;
+    }
     case '?': {
       *tokenId = TK_NK_QUESTION;
       return 1;
