@@ -769,6 +769,71 @@ QUERY_PLAN: Planning Time: 0.484 ms
 QUERY_PLAN: Execution Time: 8.138 ms
 ```
 
+### 关联查询
+
+按电压关联两块电表，并检查 Hash 算法偏好是否实际生效。重点看关联算子的 `algo`、连接条件和两侧输入行数，而不是只根据 Hint 判断算法：
+
+```sql
+EXPLAIN ANALYZE VERBOSE true
+SELECT
+  /*+ JOIN_ALGO(HASH) */ a.ts,
+  b.ts
+FROM d1001 a
+JOIN d1002 b
+  ON a.voltage = b.voltage;
+```
+
+### 相关标量子查询的计划
+
+为每条高电压采样附加同组电表的平均电压，再查看实际计划。可去相关的子查询可能被改写为 JOIN；未改写而逐次求值的相关表达式，才在对应的 `Correlated Scalar Subquery` 信息中显示调用统计。应以实际计划为准，不应预期每个相关子查询都有 `InitPlan` 或调用计数：
+
+```sql
+EXPLAIN ANALYZE VERBOSE true
+SELECT
+  a.ts,
+  a.voltage,
+  (
+    SELECT AVG(b.voltage)
+    FROM meters b
+    WHERE b.groupId = a.groupId
+  ) AS group_avg
+FROM meters a
+WHERE a.voltage > 220;
+```
+
+### 扫描裁剪与过滤
+
+假设 groupId 标签尚无索引，先建立索引，再同时指定时间、标签和普通列条件。已有索引时直接执行查询。对照计划中的 `Time Range`、过滤条件及扫描指标，检查时间范围是否缩小、普通列过滤发生在何处；具体显示字段随版本和计划而异：
+
+```sql
+CREATE INDEX idx_meters_groupid
+  ON meters(groupId);
+
+EXPLAIN ANALYZE VERBOSE true
+SELECT
+  ts,
+  voltage
+FROM meters
+WHERE ts >= '2026-01-01 00:00:00'
+  AND ts < '2026-01-02 00:00:00'
+  AND groupId = 1
+  AND voltage > 220;
+```
+
+### 排序与取前若干行
+
+以下查询取电压最高的五条记录，电压相同时按时间排序，NULL 放在末尾。查看排序键、排序方法、缓冲区和输出行数；返回五行并不表示只扫描了五行：
+
+```sql
+EXPLAIN ANALYZE VERBOSE true
+SELECT
+  ts,
+  voltage
+FROM meters
+ORDER BY voltage DESC NULLS LAST, ts
+LIMIT 5;
+```
+
 ## 诊断建议
 
 ### 没有使用标签索引

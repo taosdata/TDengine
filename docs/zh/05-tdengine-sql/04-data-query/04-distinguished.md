@@ -236,6 +236,22 @@ INTERVAL(3h, AUTO);
 - 使用 `AUTO` 作为窗口偏移量时，如果 `WHERE` 时间条件较复杂（例如多个 `AND` / `OR` / `IN` 组合），`AUTO` 可能不生效，此时可手动指定窗口偏移量。
 - 使用 `AUTO` 作为窗口偏移量时，若窗口宽度单位为 `d`（天）、`n`（月）、`w`（周）、`y`（年），例如 `INTERVAL(1d, AUTO)`、`INTERVAL(3w, AUTO)`，则 TSMA 优化无法生效。若目标表已手动创建 TSMA，语句会报错退出；此时可显式指定 Hint `SKIP_TSMA`，或不使用 `AUTO`。
 
+#### 滑动时间窗口示例
+
+沿用电表模型，以下查询每隔 2 秒统计一个宽度为 4 秒的窗口。相邻窗口可以包含同一条记录；`WHERE` 限定参与计算的输入行，不改变窗口的对齐基准：
+
+```sql
+SELECT
+  _wstart,
+  COUNT(*) AS samples,
+  AVG(current) AS avg_current
+FROM d1001
+WHERE ts >= '2026-01-01 00:00:00'
+  AND ts < '2026-01-01 00:01:00'
+INTERVAL(4s)
+SLIDING(2s);
+```
+
 ### 状态窗口
 
 状态窗口根据一个或多个状态键的连续性划分窗口（从 `v3.4.2.0` 版本开始支持多个状态键）。状态键支持整数、布尔值和字符串类型，也支持返回这些类型的表达式，例如 `CASE WHEN`、`IF`、比较表达式、`IN`、`BETWEEN`、`IS NULL` / `IS NOT NULL` 以及由 `AND`、`OR`、`NOT` 组合的逻辑表达式。相邻记录的状态键会按 SQL 中的书写顺序逐项比较，只要任意一项发生变化，就会关闭当前窗口并开启新窗口。如下图展示的是单状态键场景，对应的两个窗口分别是 [2019-04-28 14:22:07，2019-04-28 14:22:10] 和 [2019-04-28 14:22:11，2019-04-28 14:22:12]。
@@ -589,6 +605,18 @@ FROM temp_tb_1
 SESSION(ts, tol_val);
 ```
 
+例如，统计 d1001 的每个采样会话。相邻记录间隔不超过 2 秒时属于同一会话；超过 2 秒时开始新会话，窗口内再计算采样数和平均电流：
+
+```sql
+SELECT
+  _wstart,
+  _wend,
+  COUNT(*) AS samples,
+  AVG(current) AS avg_current
+FROM d1001
+SESSION(ts, 2s);
+```
+
 ### 事件窗口
 
 事件窗口根据开始条件和结束条件划定窗口：当 `start_trigger_condition` 满足时窗口开始，直到 `end_trigger_condition` 满足时窗口关闭。开始/结束条件可以是任意 TDengine 支持的条件表达式，且可以包含不同列。
@@ -740,6 +768,30 @@ COUNT_WINDOW(4);
 
 ![计数窗口示意图](../../assets/distinguished-05.webp)
 
+每个窗口最多三条记录、每次向前移动一条记录时，可以这样计算采样数和电流合计。窗口可以重叠，末尾不足三条的窗口仍会输出：
+
+```sql
+SELECT
+  _wstart,
+  _wend,
+  COUNT(*) AS samples,
+  SUM(current) AS total_current
+FROM d1001
+COUNT_WINDOW(3, 1);
+```
+
+指定 `voltage` 后，仅将电压非 NULL 的记录计入窗口；每累计三条有效电压记录划分一个窗口，最后不足三条的部分也会输出：
+
+```sql
+SELECT
+  _wstart,
+  _wend,
+  COUNT(voltage) AS valid_voltage,
+  AVG(voltage) AS avg_voltage
+FROM d1001
+COUNT_WINDOW(3, voltage);
+```
+
 ### 外部窗口
 
 外部窗口（External Window）用于“先定义窗口，再在窗口内计算”。与 `INTERVAL`、`EVENT_WINDOW` 等内建窗口不同，外部窗口的时间范围由子查询显式给出，适合跨事件关联、窗口复用、分层过滤等复杂分析。
@@ -866,6 +918,54 @@ ORDER BY w.groupid, event_start_time;
 - `w.groupid`、`w.location`：窗口属性列，来自子查询中的标签列，用于展示分组信息。
 - `HAVING` 条件使用聚合函数 (`COUNT`) 过滤出至少有一条告警的窗口。
 - `PARTITION BY` 对齐：内外查询均按 `groupid` 分组，确保每组电表的告警只与该组的异常窗口匹配。
+
+**示例 3** - 复用外部提供的时间段：
+
+用 TEXT 给出两个闭区间及其名称，所有电表分别在这同一组区间内统计平均电流。窗口子查询不分组，外层按 tbname 分区；输入窗口按开始时间排序：
+
+```sql
+SELECT
+  tbname,
+  w.event_name,
+  _wstart,
+  AVG(current) AS avg_current
+FROM meters
+PARTITION BY tbname
+  EXTERNAL_WINDOW((
+    SELECT
+      start_time,
+      end_time,
+      event_name
+    FROM TEXT(start_time TIMESTAMP, end_time TIMESTAMP, event_name BINARY(32)) VALUES ('2026-01-01 00:00:00', '2026-01-01 00:00:02', 'event_1') ('2026-01-01 00:00:08', '2026-01-01 00:00:12', 'event_2') periods
+    ORDER BY start_time
+  ) w);
+```
+
+**示例 4** - 嵌套外部窗口筛选可用区间：
+
+先以 d1002 的采样时刻生成长度为 2 秒的闭区间，再在 d1001 中保留至少含两条记录的区间；最外层仅对这些区间计算平均电流。中间层用 AGG 明确每个窗口输出一行，避免仅选伪列时默认进入投影模式：
+
+```sql
+SELECT
+  _wstart,
+  _wend,
+  AVG(current) AS avg_current
+FROM d1001
+  EXTERNAL_WINDOW((
+    SELECT
+      AGG _wstart,
+      _wend
+    FROM d1001
+      EXTERNAL_WINDOW((
+        SELECT
+          ts,
+          ts + 2s
+        FROM d1002
+        ORDER BY ts
+      ) e)
+    HAVING COUNT(*) >= 2
+  ) w);
+```
 
 #### 空窗口的 FILL
 

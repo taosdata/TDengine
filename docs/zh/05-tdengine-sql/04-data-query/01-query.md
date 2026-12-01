@@ -272,6 +272,28 @@ LIMIT 5;
 
 该 Hint 不改变查询结果语义。对纯标签或 `tbname` 分区，它主要用于减少大量小分区带来的扫描分组切换和小数据块调度开销；少量大分区可能因额外的分区重组而无法获得性能收益。建议使用 `EXPLAIN` 确认计划中存在独立的 `Partition`，并使用 `EXPLAIN ANALYZE` 对比启用 Hint 前后的耗时和资源使用。不使用该 Hint 时，系统继续采用默认计划。
 
+以下两条语句用于比较按电表分区的状态窗口计划；第二条指定 Hint，但不改变窗口的计算结果：
+
+```sql
+EXPLAIN
+SELECT
+  _wstart,
+  tbname,
+  COUNT(*)
+FROM meters
+PARTITION BY tbname
+STATE_WINDOW(voltage);
+
+EXPLAIN
+SELECT
+  /*+ PARTITION_FIRST() */ _wstart,
+  tbname,
+  COUNT(*)
+FROM meters
+PARTITION BY tbname
+STATE_WINDOW(voltage);
+```
+
 ### FAST_INTERVAL
 
 `FAST_INTERVAL()` 可用于符合条件的超级表窗口聚合，以及 TSMA 改写后符合条件的窗口计算。它可能只优化 partial 阶段，也可能同时优化 merge 阶段；最终采用哪条路径取决于执行计划中的分区方式、聚合函数和中间结果大小。
@@ -433,6 +455,17 @@ LIMIT 2;
 
 别名的命名规则与列相同，支持直接指定 UTF-8 编码格式的中文别名。
 
+例如，为采样时间和电流与电压的乘积指定别名，并按采样时间返回前三行：
+
+```sql
+SELECT
+  ts AS sample_time,
+  current * voltage AS power
+FROM d1001
+ORDER BY sample_time
+LIMIT 3;
+```
+
 ### 结果去重
 
 `DISTINCT` 关键字可以对结果集中的一列或多列进行去重，去除的列既可以是标签列也可以是数据列。
@@ -455,6 +488,16 @@ SELECT DISTINCT col_name [, col_name ...] FROM tb_name;
 2. 由于浮点数天然的精度机制原因，在特定情况下，对 FLOAT 和 DOUBLE 列使用 DISTINCT 并不能保证输出值的完全唯一性。
 
 :::
+
+以下查询返回不重复的地点和分组编号组合，而不是分别对两列去重：
+
+```sql
+SELECT
+  DISTINCT location,
+  groupId
+FROM meters
+ORDER BY location, groupId;
+```
 
 ### 标签查询
 
@@ -575,14 +618,7 @@ FILL(NEXT);
 `FROM` 关键字后可以是一个或多个表（含超级表）引用、子查询结果、`TABLE` 表函数结果，或 `TEXT` / `FILE` 内联数据源（见下文）。
 如果未指定当前数据库，可以在表名前加数据库名做跨库引用，例如 `power.d1001`。
 
-TDengine 支持基于时间戳主键的 `INNER JOIN`，规则如下：
-
-1. 支持 `FROM` 表列表和显式 `JOIN` 子句两种语法。
-2. 对于普通表和子表，`ON` 条件必须有且只有时间戳主键的等值条件。
-3. 对于超级表，`ON` 条件在时间戳主键等值条件之外，还要求有可以一一对应的标签列等值条件，不支持 `OR` 条件。
-4. 参与 `JOIN` 的表只能是同一种类型，即只能都是超级表，或都是子表，或都是普通表。
-5. `JOIN` 两侧均支持子查询。
-6. 不支持与 `FILL` 子句混合使用。
+内连接支持 `FROM` 表列表与 `WHERE` 条件组合，也支持显式 `JOIN ... ON ...`。自 `v3.4.3.0` 起，普通 JOIN 可以按业务列、表达式、范围或组合布尔条件关联，不要求额外添加主时间戳等值条件。JOIN 两侧均可使用子查询；ASOF JOIN 和 Window JOIN 仍遵循各自的时间匹配与时间线规则。不支持与 `FILL` 子句混合使用。
 
 更多连接类型与用法参见 [关联查询](05-join.md)。
 
@@ -804,6 +840,21 @@ TABLE (table_function_call)
 - 表函数返回的行集可以继续参与 `WHERE`、`GROUP BY`、聚合函数、窗口、`ORDER BY`、`LIMIT` 等查询操作。
 - 表函数结果不是持久化表，不支持写入、`ALTER`、删除、订阅、流式计算，也不能直接作为 `CREATE VTABLE` 的列引用或 `CREATE TABLE ... AS` 的数据源。
 
+### 示例
+
+以下查询将插值后的电压列作为普通表源继续过滤、排序和取行。`voltage_p` 由 `TIME_ALIGN` 按前值填充生成，外层 `WHERE` 只过滤其输出，不改变参与插值的输入：
+
+```sql
+SELECT
+  t.ts,
+  t.voltage_p
+FROM TABLE (TIME_ALIGN(d1001, 'voltage:PREV:_p')) t
+WHERE t.ts >= '2026-01-01 00:00:00'
+  AND t.ts < '2026-01-01 00:01:00'
+ORDER BY t.ts
+LIMIT 3;
+```
+
 ## INTERP 子句
 
 `interp` 子句是 [INTERP 函数](03-function.md#interp) 的专用语法。当 SQL 语句中存在 `interp` 子句时，只能查询 `INTERP` 函数，不能与其他函数一起使用；同时 `interp` 子句也不能与窗口子句（`window_clause`）、分组子句（`group_by_clause`）同时使用。`INTERP` 需要与 `RANGE`、`EVERY` 和 `FILL` 子句一起使用。
@@ -814,6 +865,29 @@ TABLE (table_function_call)
 - INTERP 与 PARTITION BY 联用时，如果分组键包含普通列或普通列表达式，只有经过 WHERE 过滤后、在 RANGE 范围内至少存在一条源数据的组才参与输出；仅在 RANGE 两侧存在数据的组不会输出。如果分组键仅由标签、TBNAME 等静态键组成，候选组由满足 WHERE 条件的数据确定，因此 RANGE 内没有数据的组也可能输出。该组最终能否产生结果仍取决于 FILL 模式及可用的相邻参照数据。（v3.4.3.0 及以后支持）
 - INTERP 可以在 RANGE 字段中只指定唯一的时间戳对单个时间点进行插值，在这种情况下，EVERY 字段可以省略。例如 `SELECT INTERP(col) FROM tb RANGE('2023-01-01 00:00:00') FILL(linear)`。
 - INTERP 查询支持 NEAR FILL 模式，即当需要 FILL 时，使用距离当前时间点最近的有效数据进行插值，当前后时间戳与当前时间断面一样近时，FILL 前一行的值。此模式在窗口查询中不支持。例如 `SELECT INTERP(col) FROM tb RANGE('2023-01-01 00:00:00', '2023-01-01 00:10:00') FILL(NEAR)` (`v3.3.4.9` 及以后支持)。
+
+以下查询从指定起点每秒输出一个线性插值结果，包含满足插值条件的结束时刻：
+
+```sql
+SELECT
+  _irowts,
+  INTERP(current) AS interpolated_current
+FROM d1001
+RANGE ('2026-01-01 00:00:00', '2026-01-01 00:00:04')
+EVERY(1s)
+FILL(LINEAR);
+```
+
+只查询一个时刻的最近采样值时，可以省略 `EVERY`。前后采样与目标时刻距离相等时取前值：
+
+```sql
+SELECT
+  _irowts,
+  INTERP(current) AS nearest_current
+FROM d1001
+RANGE ('2026-01-01 00:00:06')
+FILL(NEAR);
+```
 
 ## FILL 子句
 
@@ -976,6 +1050,24 @@ GROUP BY 子句中在使用位置语法和结果集列名进行分组时，其�
 
 该子句对行进行分组，但不保证结果集的顺序。若要对分组进行排序，请使用 ORDER BY 子句
 
+以下两条查询分别用选择列表位置和别名分组，均按地点计算平均电压；结果排序单独由 `ORDER BY` 指定：
+
+```sql
+SELECT
+  location,
+  AVG(voltage) AS avg_voltage
+FROM meters
+GROUP BY 1
+ORDER BY avg_voltage DESC;
+
+SELECT
+  location AS site,
+  AVG(voltage) AS avg_voltage
+FROM meters
+GROUP BY site
+ORDER BY avg_voltage DESC;
+```
+
 ## PARTITION BY
 
 `PARTITION BY` 是 TDengine 3.0 引入的特色语法，用于按指定表达式列表对数据切分，并在每个分片中独立计算。
@@ -1043,7 +1135,23 @@ ORDER BY 后可以使用位置语法，位置标识为正整数，从 1 开始�
 
 ASC 表示升序，DESC 表示降序。
 
-NULLS 语法用来指定 NULL 值在排序中输出的位置。NULLS LAST 是升序的默认值，NULLS FIRST 是降序的默认值。
+NULLS 语法用来指定 NULL 值在排序中输出的位置。默认情况下，升序使用 NULLS FIRST，降序使用 NULLS LAST。
+
+下面第一条按电压降序排列，默认将 NULL 放在末尾；第二条显式将 NULL 放在开头。电压相同时再按时间升序排列：
+
+```sql
+SELECT
+  ts,
+  voltage
+FROM d1001
+ORDER BY voltage DESC, ts;
+
+SELECT
+  ts,
+  voltage
+FROM d1001
+ORDER BY voltage DESC NULLS FIRST, ts;
+```
 
 ## 窗口函数
 
@@ -1061,6 +1169,31 @@ function_name ( [ arguments ] ) OVER (
 
 窗口函数既支持已有聚合 / 选择函数（如 `avg`、`sum`、`first`）配合 `OVER` 子句使用，也支持专用窗口函数，例如 `row_number`、`rank`、`dense_rank`、`percent_rank`、`cume_dist`、`lag`、`lead`、`first_value`、`last_value`、`nth_value`。窗口函数只能出现在 `SELECT` 列表和 `ORDER BY` 中。完整语法、框架规则、命名窗口与函数列表见 [窗口函数](./07-window-function.md)。
 
+以下查询保留每条采样记录，同时计算全表合计、截至当前行的累计值，以及当前行与前一行的合计。`ROWS` 表示行数范围，而不是固定时间长度：
+
+```sql
+SELECT
+  ts,
+  current,
+  SUM(current) OVER() AS total_current,
+  SUM(current) OVER(ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cumulative_current,
+  SUM(current) OVER(ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rolling_current
+FROM d1001
+ORDER BY ts;
+```
+
+以下查询分别对每块电表按电压降序编号，不把各电表的记录合并成一行。`OVER` 内的排序用于计算编号，外层 `ORDER BY` 决定最终显示顺序：
+
+```sql
+SELECT
+  tbname,
+  ts,
+  voltage,
+  ROW_NUMBER() OVER(PARTITION BY tbname ORDER BY voltage DESC, ts) AS rn
+FROM meters
+ORDER BY tbname, rn;
+```
+
 ## LIMIT
 
 LIMIT 控制输出条数，OFFSET 指定从第几条之后开始输出。LIMIT/OFFSET 对结果集的执行顺序在 ORDER BY 之后。`LIMIT 5 OFFSET 2` 可以简写为 `LIMIT 2, 5`，都输出第 3 行到第 7 行数据。
@@ -1069,11 +1202,59 @@ LIMIT 控制输出条数，OFFSET 指定从第几条之后开始输出。LIMIT/O
 
 从 `v3.4.2.0` 起，`OFFSET N` 可以单独使用、不必搭配 `LIMIT`，便于跳过 [窗口函数](./07-window-function.md) 计算后的预热行。
 
+以下查询按时间排序后跳过一行，再返回两行：
+
+```sql
+SELECT
+  ts,
+  current
+FROM d1001
+ORDER BY ts
+LIMIT 2
+OFFSET 1;
+```
+
+带 `PARTITION BY` 时，以下查询每块电表最多返回两行，而不是所有电表合计两行：
+
+```sql
+SELECT
+  tbname,
+  ts,
+  current
+FROM meters
+PARTITION BY tbname
+LIMIT 2;
+```
+
+单独使用 `OFFSET` 可以跳过移动平均结果的前两行；这两行仍参与后续行的窗口计算：
+
+```sql
+SELECT
+  ts,
+  AVG(current) OVER(ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS moving_avg
+FROM d1001
+ORDER BY ts
+OFFSET 2;
+```
+
 ## SLIMIT
 
 SLIMIT 和 `PARTITION BY`、`GROUP BY` 子句一起使用，用于控制输出分片的数量。由 `HAVING` 产生的隐式分区也支持 SLIMIT。`SLIMIT 5 SOFFSET 2` 可以简写为 `SLIMIT 2, 5`，均表示输出第 3 个到第 7 个分片。
 
 需要注意，如果有 ORDER BY 子句，则输出只有一个分片。
+
+下面最多输出两个电表分片，每个分片最多两行。未指定 `ORDER BY`，不应依赖具体选中了哪些分片或其全局输出顺序：
+
+```sql
+SELECT
+  tbname,
+  ts,
+  current
+FROM meters
+PARTITION BY tbname
+SLIMIT 2
+LIMIT 2;
+```
 
 ## 常用时间范围表达式
 
@@ -1189,6 +1370,19 @@ WHERE (column|tbname) match/MATCH/nmatch/NMATCH _regex_
 正则匹配字符串长度不能超过 128 字节。可通过客户端配置参数 `maxRegexStringLen` 调整上限，修改后需要重启客户端才能生效。
 
 正则匹配使用连接字符集。Linux 和 macOS 服务端需要安装与连接字符集对应的 locale，否则查询会报错。Windows 按连接字符集解码，遇到无效编码时查询会报错。
+
+### 示例
+
+匹配表名为 d1001 或 d1002 的子表，并查询不以 California 开头的地点：
+
+```sql
+SELECT DISTINCT tbname FROM meters WHERE tbname MATCH '^d100[12]$' ORDER BY tbname;
+
+SELECT DISTINCT location
+FROM meters
+WHERE location NMATCH '^California'
+ORDER BY location;
+```
 
 ## CASE 表达式
 
@@ -1647,6 +1841,22 @@ TDengine 支持 `UNION [ALL]` 操作符，用于合并多个 `SELECT` 子句的�
 2. 对应位置的列顺序相同，且数据类型相同或兼容。
 
 合并后，结果集的列名由第一个 `SELECT` 子句定义。
+
+以下第一条保留两块电表每行读数对应的地点，包括重复值；第二条合并后去重，每个地点只返回一行：
+
+```sql
+SELECT location
+FROM d1001
+UNION ALL
+SELECT location
+FROM d1002;
+
+SELECT location
+FROM d1001
+UNION
+SELECT location
+FROM d1002;
+```
 
 ## 示例
 

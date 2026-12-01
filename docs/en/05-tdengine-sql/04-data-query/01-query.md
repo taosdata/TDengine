@@ -380,6 +380,28 @@ When the `PARTITION BY` list contains a regular data column, or both tag and reg
 
 This hint does not change query-result semantics. For tag-only or `tbname` partitions, it is intended mainly to reduce scan-group switching and small-block scheduling overhead when there are many small partitions. A workload with a few large partitions might not benefit because it incurs additional repartitioning work. Use `EXPLAIN` to verify that the plan contains an independent Partition operator, and use `EXPLAIN ANALYZE` to compare execution time and resource usage with and without the hint. Without this hint, TDengine continues to use the default plan.
 
+Compare the plans for state windows partitioned by meter. The second statement specifies the hint without changing the window results:
+
+```sql
+EXPLAIN
+SELECT
+  _wstart,
+  tbname,
+  COUNT(*)
+FROM meters
+PARTITION BY tbname
+STATE_WINDOW(voltage);
+
+EXPLAIN
+SELECT
+  /*+ PARTITION_FIRST() */ _wstart,
+  tbname,
+  COUNT(*)
+FROM meters
+PARTITION BY tbname
+STATE_WINDOW(voltage);
+```
+
 ## List
 
 Query statements can specify some or all columns as the return results. Both data columns and tag columns can appear in the list.
@@ -437,6 +459,17 @@ LIMIT 2;
 
 The naming rules for aliases are the same as for columns, supporting direct specification of Chinese aliases in UTF-8 encoding format.
 
+For example, name the sample time and the product of current and voltage, then return three rows ordered by sample time:
+
+```sql
+SELECT
+  ts AS sample_time,
+  current * voltage AS power
+FROM d1001
+ORDER BY sample_time
+LIMIT 3;
+```
+
 ### Deduplication of Results
 
 The `DISTINCT` keyword can be used to deduplicate one or more columns in the result set, and the columns can be either tag columns or data columns.
@@ -459,6 +492,16 @@ SELECT DISTINCT col_name [, col_name ...] FROM tb_name;
 2. Due to the inherent precision mechanism of floating-point numbers, using DISTINCT on FLOAT and DOUBLE columns may not guarantee the complete uniqueness of the output values under specific conditions.
 
 :::
+
+The following query returns distinct combinations of location and group ID, rather than deduplicating the two columns separately:
+
+```sql
+SELECT
+  DISTINCT location,
+  groupId
+FROM meters
+ORDER BY location, groupId;
+```
 
 ### Tag Query
 
@@ -578,14 +621,7 @@ FILL(NEXT);
 The FROM keyword can be followed by a list of tables (supertables), the result of a subquery, a TABLE table function result, or a TEXT or FILE inline data source (see below).
 If the user's current database is not specified, the database name can be used before the table name to specify the database to which the table belongs. For example, using `power.d1001` to cross-database use tables.
 
-TDengine supports INNER JOIN based on the timestamp primary key, with the following rules:
-
-1. Supports both FROM table list and explicit JOIN clause syntax.
-2. For basic tables and subtables, the ON condition must have and only have an equality condition on the timestamp primary key.
-3. For supertables, in addition to the equality condition on the timestamp primary key, the ON condition also requires an equality condition on the label columns that can be corresponded one-to-one, and does not support OR conditions.
-4. Tables involved in JOIN calculations must be of the same type, i.e., all must be supertables, subtables, or basic tables.
-5. Both sides of JOIN support subqueries.
-6. Does not support mixing with the FILL clause.
+Inner joins support a FROM table list combined with a WHERE condition, or explicit JOIN ... ON ... syntax. Since `v3.4.3.0`, ordinary JOINs can match business columns, expressions, ranges, or combined Boolean conditions without an additional primary timestamp equality condition. Both inputs can be subqueries. ASOF JOIN and Window JOIN retain their own time-matching and timeline requirements. Combining JOIN with the FILL clause is not supported.
 
 For more join types and usage, see [TDengine Join Queries](./05-join.md).
 
@@ -770,6 +806,21 @@ TABLE (table_function_call)
 - The row set returned by a table function can participate in `WHERE`, `GROUP BY`, aggregate functions, windows, `ORDER BY`, `LIMIT`, and other query operations.
 - A table function result is not a persistent table. It does not support writes, `ALTER`, deletion, subscriptions, or stream processing, and cannot be used directly as a column reference in `CREATE VTABLE` or as the data source of `CREATE TABLE ... AS`.
 
+### Example
+
+Use the interpolated voltage column as a table source for filtering, sorting, and limiting rows. `TIME_ALIGN` generates `voltage_p` using previous-value interpolation. The outer WHERE filters its output without changing the interpolation input:
+
+```sql
+SELECT
+  t.ts,
+  t.voltage_p
+FROM TABLE (TIME_ALIGN(d1001, 'voltage:PREV:_p')) t
+WHERE t.ts >= '2026-01-01 00:00:00'
+  AND t.ts < '2026-01-01 00:01:00'
+ORDER BY t.ts
+LIMIT 3;
+```
+
 ## INTERP
 
 The INTERP clause is a dedicated syntax for the [INTERP function](./03-function.md#interp). When an SQL statement contains an INTERP clause, it can only query the INTERP function and cannot be used with other functions. Additionally, the INTERP clause cannot be used simultaneously with window clauses (window_clause) or group by clauses (group_by_clause). The INTERP function must be used with the RANGE, EVERY, and FILL clauses.
@@ -780,6 +831,29 @@ The INTERP clause is a dedicated syntax for the [INTERP function](./03-function.
 - When INTERP is used with PARTITION BY and the partition key contains a regular column or an expression over regular columns, only groups that contain at least one source row within RANGE after WHERE filtering participate in the output. A group with source rows only before or after RANGE is not output. If the partition key consists only of static keys such as tags or TBNAME, candidate groups are determined from rows that satisfy the WHERE condition, so a group with no row within RANGE may still be output. Whether such a group produces a result ultimately depends on the FILL mode and the available adjacent reference data. (Supported from version 3.4.3.0)
 - INTERP can interpolate at a single time point specified in the RANGE field, in which case the EVERY field can be omitted. For example: `SELECT INTERP(col) FROM tb RANGE('2023-01-01 00:00:00') FILL(linear)`.
 - INTERP query supports NEAR FILL mode, i.e., when FILL is needed, it uses the valid data closest to the current time point for interpolation. When the timestamps before and after are equally close to the current time slice, FILL the previous row's value. This mode is not supported in window queries. For example: `SELECT INTERP(col) FROM tb RANGE('2023-01-01 00:00:00', '2023-01-01 00:10:00') FILL(NEAR)` (Supported from version 3.3.4.9).
+
+The following query produces linear interpolation results every second from the specified start, including the end instant when interpolation is possible:
+
+```sql
+SELECT
+  _irowts,
+  INTERP(current) AS interpolated_current
+FROM d1001
+RANGE ('2026-01-01 00:00:00', '2026-01-01 00:00:04')
+EVERY(1s)
+FILL(LINEAR);
+```
+
+To retrieve the nearest sample at one instant, omit EVERY. When the preceding and following samples are equally distant, the preceding sample is used:
+
+```sql
+SELECT
+  _irowts,
+  INTERP(current) AS nearest_current
+FROM d1001
+RANGE ('2026-01-01 00:00:06')
+FILL(NEAR);
+```
 
 ## FILL Clause
 
@@ -942,6 +1016,24 @@ When using positional syntax and result set column names for grouping in the GRO
 
 This clause groups rows but does not guarantee the order of the result set. To sort the groups, use the ORDER BY clause.
 
+The following queries group by a select-list position and an alias, respectively. Both compute average voltage by location; ORDER BY separately determines result order:
+
+```sql
+SELECT
+  location,
+  AVG(voltage) AS avg_voltage
+FROM meters
+GROUP BY 1
+ORDER BY avg_voltage DESC;
+
+SELECT
+  location AS site,
+  AVG(voltage) AS avg_voltage
+FROM meters
+GROUP BY site
+ORDER BY avg_voltage DESC;
+```
+
 ## PARTITION BY
 
 The PARTITION BY clause is a distinctive syntax introduced in TDengine 3.0, used to partition data based on part_list, allowing various calculations within each partition slice.
@@ -1009,7 +1101,23 @@ ORDER BY can use positional syntax, where the position is indicated by a positiv
 
 ASC indicates ascending order, and DESC indicates descending order.
 
-The NULLS syntax is used to specify the position of NULL values in the output of the sorting. NULLS LAST is the default for ascending order, and NULLS FIRST is the default for descending order.
+The NULLS syntax is used to specify the position of NULL values in the output of the sorting. NULLS FIRST is the default for ascending order, and NULLS LAST is the default for descending order.
+
+The first query sorts voltage in descending order with NULLs last by default. The second explicitly places NULLs first. Equal voltages are ordered by timestamp ascending:
+
+```sql
+SELECT
+  ts,
+  voltage
+FROM d1001
+ORDER BY voltage DESC, ts;
+
+SELECT
+  ts,
+  voltage
+FROM d1001
+ORDER BY voltage DESC NULLS FIRST, ts;
+```
 
 ## Window Functions
 
@@ -1027,6 +1135,31 @@ function_name ( [ arguments ] ) OVER (
 
 Window functions support both existing aggregate/selection functions (such as `avg`, `sum`, `first`) used with an `OVER` clause, and dedicated window functions such as `row_number`, `rank`, `dense_rank`, `percent_rank`, `cume_dist`, `lag`, `lead`, `first_value`, `last_value`, and `nth_value`. Window functions may only appear in the `SELECT` list and `ORDER BY`. For the complete syntax, frame rules, named windows, and function list, see [Window Functions](./07-window-function.md).
 
+Keep every sample while computing the table total, the cumulative sum through the current row, and the sum of the current and preceding row. ROWS defines a row-count frame, not a fixed duration:
+
+```sql
+SELECT
+  ts,
+  current,
+  SUM(current) OVER() AS total_current,
+  SUM(current) OVER(ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cumulative_current,
+  SUM(current) OVER(ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rolling_current
+FROM d1001
+ORDER BY ts;
+```
+
+Number samples by descending voltage separately for each meter without collapsing its rows. Ordering inside OVER determines the numbering; the outer ORDER BY controls display order:
+
+```sql
+SELECT
+  tbname,
+  ts,
+  voltage,
+  ROW_NUMBER() OVER(PARTITION BY tbname ORDER BY voltage DESC, ts) AS rn
+FROM meters
+ORDER BY tbname, rn;
+```
+
 ## LIMIT
 
 LIMIT controls the number of output rows, and OFFSET specifies starting from which row to begin output. The execution order of LIMIT/OFFSET is after ORDER BY. LIMIT 5 OFFSET 2 can be abbreviated as LIMIT 2, 5, both outputting data from row 3 to row 7.
@@ -1035,11 +1168,59 @@ When there is a PARTITION BY/GROUP BY clause, LIMIT controls the output within e
 
 Starting from v3.4.2.0, `OFFSET N` can be used independently without `LIMIT`, which is useful for skipping the warm-up rows after a [window function](./07-window-function.md) computation.
 
+Skip one row after sorting by time, then return two rows:
+
+```sql
+SELECT
+  ts,
+  current
+FROM d1001
+ORDER BY ts
+LIMIT 2
+OFFSET 1;
+```
+
+With PARTITION BY, the following query returns at most two rows per meter, not two rows across all meters:
+
+```sql
+SELECT
+  tbname,
+  ts,
+  current
+FROM meters
+PARTITION BY tbname
+LIMIT 2;
+```
+
+OFFSET alone skips the first two moving-average results. Those input rows still participate in window calculations for later rows:
+
+```sql
+SELECT
+  ts,
+  AVG(current) OVER(ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS moving_avg
+FROM d1001
+ORDER BY ts
+OFFSET 2;
+```
+
 ## SLIMIT
 
 SLIMIT is used with `PARTITION BY` or `GROUP BY` to control the number of output slices. It can also be used with an implicit partition created by `HAVING`. `SLIMIT 5 SOFFSET 2` can be abbreviated as `SLIMIT 2, 5`; both forms output the third through seventh slices.
 
 Note that if there is an ORDER BY clause, only one slice is output.
+
+Return at most two meter partitions with at most two rows each. Without ORDER BY, do not rely on which partitions are selected or their global output order:
+
+```sql
+SELECT
+  tbname,
+  ts,
+  current
+FROM meters
+PARTITION BY tbname
+SLIMIT 2
+LIMIT 2;
+```
 
 ## Common Time-Range Expressions
 
@@ -1155,6 +1336,19 @@ Regular expression filtering can only be applied to table names (i.e., tbname fi
 The length of the regular match string cannot exceed 128 bytes. You can set and adjust the maximum allowed regular match string length through the parameter *maxRegexStringLen*, which is a client configuration parameter and requires a restart to take effect.
 
 Regular expression matching uses the connection charset. On Linux and macOS, queries fail if the server does not have a locale for that charset. On Windows, queries fail if the input cannot be decoded using the connection charset.
+
+### Examples
+
+Match subtables named d1001 or d1002, and query locations that do not start with California:
+
+```sql
+SELECT DISTINCT tbname FROM meters WHERE tbname MATCH '^d100[12]$' ORDER BY tbname;
+
+SELECT DISTINCT location
+FROM meters
+WHERE location NMATCH '^California'
+ORDER BY location;
+```
 
 ## CASE Expression
 
@@ -1650,6 +1844,22 @@ In TDengine, the UNION [ALL] operator is used to combine the results of multiple
 2. Columns in corresponding positions must be in the same order and have the same or compatible data types.
 
 After combination, the column names of the result set are determined by those defined in the first SELECT clause.
+
+The first query retains the location from every reading of both meters, including duplicates. The second removes duplicates after combining the inputs and returns one row per location:
+
+```sql
+SELECT location
+FROM d1001
+UNION ALL
+SELECT location
+FROM d1002;
+
+SELECT location
+FROM d1001
+UNION
+SELECT location
+FROM d1002;
+```
 
 ## SQL Examples
 

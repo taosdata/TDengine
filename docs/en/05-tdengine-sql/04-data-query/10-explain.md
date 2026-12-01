@@ -764,6 +764,71 @@ QUERY_PLAN: Planning Time: 0.484 ms
 QUERY_PLAN: Execution Time: 8.138 ms
 ```
 
+### Join Query
+
+Join two meters by voltage and check whether the Hash preference takes effect. Inspect algo, join conditions, and input row counts rather than inferring the algorithm from the hint alone:
+
+```sql
+EXPLAIN ANALYZE VERBOSE true
+SELECT
+  /*+ JOIN_ALGO(HASH) */ a.ts,
+  b.ts
+FROM d1001 a
+JOIN d1002 b
+  ON a.voltage = b.voltage;
+```
+
+### Plan for a Correlated Scalar Subquery
+
+Append the average voltage of meters in the same group to each high-voltage sample, then inspect the actual plan. A decorrelatable subquery can be rewritten as a JOIN. Call statistics under Correlated Scalar Subquery apply to correlated expressions that remain evaluated per call. Do not assume every correlated subquery has an InitPlan or call counters:
+
+```sql
+EXPLAIN ANALYZE VERBOSE true
+SELECT
+  a.ts,
+  a.voltage,
+  (
+    SELECT AVG(b.voltage)
+    FROM meters b
+    WHERE b.groupId = a.groupId
+  ) AS group_avg
+FROM meters a
+WHERE a.voltage > 220;
+```
+
+### Scan Pruning and Filtering
+
+If the groupId tag is not indexed, create an index, then specify time, tag, and data-column conditions. If an index already exists, run only the query. Check Time Range, filter conditions, and scan metrics to determine whether the time range is restricted and where data-column filtering occurs. Exact fields depend on the version and plan:
+
+```sql
+CREATE INDEX idx_meters_groupid
+  ON meters(groupId);
+
+EXPLAIN ANALYZE VERBOSE true
+SELECT
+  ts,
+  voltage
+FROM meters
+WHERE ts >= '2026-01-01 00:00:00'
+  AND ts < '2026-01-02 00:00:00'
+  AND groupId = 1
+  AND voltage > 220;
+```
+
+### Sorting and Top Rows
+
+Retrieve five records with the highest voltage, breaking ties by time and placing NULLs last. Inspect sort keys, methods, buffers, and output row counts. Returning five rows does not imply that only five rows were scanned:
+
+```sql
+EXPLAIN ANALYZE VERBOSE true
+SELECT
+  ts,
+  voltage
+FROM meters
+ORDER BY voltage DESC NULLS LAST, ts
+LIMIT 5;
+```
+
 ## Diagnostic Suggestions
 
 ### No tag index is used
