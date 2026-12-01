@@ -2782,6 +2782,17 @@ int32_t nodesCloneNode(const SNode* pNode, SNode** ppNode) {
     case QUERY_NODE_SHOW_XNODE_JOBS_STMT:
       code = showStmtCopy((const SShowStmt*)pNode, (SShowStmt*)pDst);
       break;
+    case QUERY_NODE_SHOW_VALIDATE_VTABLE_STMT: {
+      // pDbCfg/pTableCfg are translation-time cache objects and are not owned by this node, so they are
+      // intentionally left NULL here. Copy only the parse-time fields.
+      const SShowValidateVirtualTable* pSrcStmt = (const SShowValidateVirtualTable*)pNode;
+      SShowValidateVirtualTable*       pDstStmt = (SShowValidateVirtualTable*)pDst;
+      tstrncpy(pDstStmt->dbName, pSrcStmt->dbName, sizeof(pDstStmt->dbName));
+      tstrncpy(pDstStmt->tableName, pSrcStmt->tableName, sizeof(pDstStmt->tableName));
+      pDstStmt->superTable = pSrcStmt->superTable;
+      code = nodesCloneNode(pSrcStmt->pLikePattern, &pDstStmt->pLikePattern);
+      break;
+    }
     case QUERY_NODE_SELECT_STMT:
       code = selectStmtCopy((const SSelectStmt*)pNode, (SSelectStmt*)pDst);
       break;

@@ -670,10 +670,25 @@ Displays virtual supertable inheritance relationships. For the complete set of f
 ## SHOW VTABLE VALIDATE
 
 ```sql
-SHOW VTABLE VALIDATE FOR [db_name.]vtable_name;
+SHOW VTABLE VALIDATE FOR [db_name.]vtable_name [LIKE 'pattern'];
 ```
 
-Validates column/tag reference relationships for a virtual normal table or virtual subtable. To query validation results in batches, query [`INS_VIRTUAL_TABLES_REFERENCING`](./01-meta.md#ins_virtual_tables_referencing).
+Validates column/tag reference relationships for a virtual normal table, virtual subtable, or virtual supertable. The optional `LIKE 'pattern'` filters only the virtual column name `virtual_col_name` and supports the `%` and `_` wildcards; when omitted, all references of the virtual table are returned.
+
+For example, validate only references whose column name starts with `current`:
+
+```sql
+SHOW VTABLE VALIDATE FOR power.vtb LIKE 'current%';
+```
+
+`SHOW VTABLE VALIDATE` is in fact a query on the system table [`INS_VIRTUAL_TABLES_REFERENCING`](./01-meta.md#ins_virtual_tables_referencing), and the statement above is equivalent to:
+
+```sql
+SELECT * FROM information_schema.ins_virtual_tables_referencing
+WHERE virtual_db_name = 'power' AND virtual_table_name = 'vtb' AND virtual_col_name LIKE 'current%';
+```
+
+`virtual_db_name` is the database that contains the virtual table (the current database when the database name is omitted). Virtual normal tables and virtual subtables are filtered by `virtual_table_name`, while virtual supertables are filtered by `virtual_stable_name`. The same filtering can therefore be done by querying the system table directly instead of using `SHOW`, and the filter conditions can be combined freely, for example to list only invalid references (`err_code <> 0`) or to query multiple virtual tables at once. The difference is that `SHOW VTABLE VALIDATE` first checks that the target table exists and is a virtual table and fails otherwise, whereas querying the system table simply returns an empty result for a nonexistent table.
 
 ## SHOW VTABLES
 

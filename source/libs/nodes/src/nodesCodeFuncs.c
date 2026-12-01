@@ -14032,12 +14032,17 @@ static int32_t showTableDistributedStmtToJson(const void* pObj, SJson* pJson) {
   return code;
 }
 
+static const char* jkShowValidateVTableStmtLikePattern = "LikePattern";
+
 static int32_t showValidateVTableStmtToJson(const void* pObj, SJson* pJson) {
   const SShowValidateVirtualTable* pNode = (const SShowValidateVirtualTable*)pObj;
 
   int32_t code = tjsonAddStringToObject(pJson, jkShowTableDistributedStmtDbName, pNode->dbName);
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddStringToObject(pJson, jkShowTableDistributedStmtTableName, pNode->tableName);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddObject(pJson, jkShowValidateVTableStmtLikePattern, nodeToJson, pNode->pLikePattern);
   }
 
   return code;
@@ -14059,6 +14064,9 @@ static int32_t jsonToShowValidateVirtualTableStmt(const SJson* pJson, void* pObj
   int32_t code = tjsonGetStringValue1(pJson, jkShowTableDistributedStmtDbName, pNode->dbName, sizeof(pNode->dbName));
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonGetStringValue1(pJson, jkShowTableDistributedStmtTableName, pNode->tableName, sizeof(pNode->tableName));
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = jsonToNodeObject(pJson, jkShowValidateVTableStmtLikePattern, &pNode->pLikePattern);
   }
   return code;
 }

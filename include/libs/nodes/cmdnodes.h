@@ -1211,7 +1211,8 @@ typedef struct SShowValidateVirtualTable {
   void* pDbCfg;  // SDbCfgInfo
 
   void* pTableCfg;  // STableCfg
-  int8_t superTable; 
+  int8_t superTable;
+  SNode* pLikePattern;  // NULL when LIKE not specified; matched against virtual_col_name
 } SShowValidateVirtualTable;
 
 typedef struct SDescribeStmt {
