@@ -47,6 +47,8 @@ const char *operatorTypeStr(EOperatorType type) {
       return "*";
     case OP_TYPE_DIV:
       return "/";
+    case OP_TYPE_INT_DIV:
+      return "DIV";
     case OP_TYPE_REM:
       return "%";
     case OP_TYPE_MINUS:

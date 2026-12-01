@@ -1743,6 +1743,7 @@ static SPlanNullFacts planNullOperatorFacts(const SPlanNullContext* pCxt,
     case OP_TYPE_MULTI:
     case OP_TYPE_DIV:
     case OP_TYPE_REM:
+    case OP_TYPE_INT_DIV:
     case OP_TYPE_BIT_AND:
     case OP_TYPE_BIT_OR:
     case OP_TYPE_EQUAL:

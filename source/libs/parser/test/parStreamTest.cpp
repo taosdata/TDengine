@@ -15564,6 +15564,32 @@ TEST_F(ParserStreamTest, ExtDerivedPrefilterDoesNotLeakIntoScalarSubquery) {
 #endif
 }
 
+TEST_F(ParserStreamTest, ExtIntegerDividePrefilter) {
+#ifndef TD_ENTERPRISE
+  GTEST_SKIP() << "Federated query parse path is gated by TD_ENTERPRISE";
+#else
+  useDb("root", "stream_streamdb");
+  FederatedFlagGuard guard(true);
+  registerExtMysqlEvents();
+  setCheckDdlFunc([&](const SQuery* query, ParserStage stage) {
+    if (stage != PARSER_STAGE_TRANSLATE) return;
+    SCMCreateStreamReq request = {};
+    ASSERT_EQ(tDeserializeSCMCreateStreamReq(query->pCmdMsg->pMsg, query->pCmdMsg->msgLen, &request), 0);
+    ASSERT_EQ(request.numOfExtSpecs, 1);
+    auto* spec = static_cast<SStreamExtTriggerSpec*>(taosArrayGetP(request.extSpecs, 0));
+    EXPECT_TRUE(spec->prefilter == nullptr || spec->prefilter[0] == '\0');
+    tFreeSCMCreateStreamReq(&request);
+  });
+  runAsyncOnly("create stream stream_streamdb.s_fed_div interval(1s) sliding(1s) "
+               "from ext_mysql.events into stream_outdb.stream_out as "
+               "select ts, v from ext_mysql.events where v div 2 > 1");
+  runAsyncOnly("create stream stream_streamdb.s_fed_div_trigger interval(1s) sliding(1s) "
+               "from ext_mysql.events stream_options(pre_filter(v div 2 > 1)) "
+               "into stream_outdb.stream_out as select ts, v from ext_mysql.events",
+               TSDB_CODE_STREAM_INVALID_PRE_FILTER);
+#endif
+}
+
 TEST_F(ParserStreamTest, ExtDerivedSingleScanKeepsPrefilter) {
 #ifndef TD_ENTERPRISE
   GTEST_SKIP() << "Federated query parse path is gated by TD_ENTERPRISE";

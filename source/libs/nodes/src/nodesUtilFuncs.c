@@ -5353,6 +5353,7 @@ bool nodesIsArithmeticOp(const SOperatorNode* pOp) {
     case OP_TYPE_MULTI:
     case OP_TYPE_DIV:
     case OP_TYPE_REM:
+    case OP_TYPE_INT_DIV:
       return true;
     default:
       break;

@@ -124,6 +124,10 @@ extern const Int256 int256Zero;
 extern const Int256 int256One;
 extern const Int256 int256Two;
 
+int32_t wideIntegerDivideMixed(uint64_t decimalLow, int64_t decimalHigh, int32_t scale, double floating,
+                               bool decimalIsLeft, int64_t* result);
+int32_t wideIntegerDivideFloat(double left, double right, int64_t* result);
+
 #ifdef __cplusplus
 }
 #endif

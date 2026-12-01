@@ -1129,6 +1129,38 @@ int32_t decimalOp(EOperatorType op, const SDataType* pLeftT, const SDataType* pR
                   .bytes = tDataTypes[TSDB_DATA_TYPE_DECIMAL].bytes,
                   .scale = 0};
   if (pRightT) rt.scale = pRightT->scale;
+  if (op == OP_TYPE_INT_DIV && pRightT != NULL && pRightData != NULL &&
+      ((pRightT->type == TSDB_DATA_TYPE_DECIMAL &&
+        decimal128Eq((const Decimal*)pRightData, &DECIMAL128_ZERO, DECIMAL_WORD_NUM(Decimal))) ||
+       (pRightT->type == TSDB_DATA_TYPE_DECIMAL64 && *(const int64_t*)pRightData == 0) ||
+       (pRightT->type == TSDB_DATA_TYPE_FLOAT && *(const float*)pRightData == 0) ||
+       (pRightT->type == TSDB_DATA_TYPE_DOUBLE && *(const double*)pRightData == 0))) {
+    return TSDB_CODE_DIVISION_BY_ZERO;
+  }
+  if (op == OP_TYPE_INT_DIV && IS_FLOAT_TYPE(pLeftT->type) && IS_FLOAT_TYPE(pRightT->type)) {
+    double lhs = pLeftT->type == TSDB_DATA_TYPE_FLOAT ? *(const float*)pLeftData : *(const double*)pLeftData;
+    double rhs = pRightT->type == TSDB_DATA_TYPE_FLOAT ? *(const float*)pRightData : *(const double*)pRightData;
+    int32_t status = wideIntegerDivideFloat(lhs, rhs, (int64_t*)pOutputData);
+    return status == -2 ? TSDB_CODE_DIVISION_BY_ZERO : status == 0 ? TSDB_CODE_SUCCESS : TSDB_CODE_DECIMAL_OVERFLOW;
+  }
+  if (op == OP_TYPE_INT_DIV && (IS_FLOAT_TYPE(pLeftT->type) || IS_FLOAT_TYPE(pRightT->type))) {
+    bool leftFloat = IS_FLOAT_TYPE(pLeftT->type);
+    const SDataType* decimalType = leftFloat ? pRightT : pLeftT;
+    const SDataType* floatType = leftFloat ? pLeftT : pRightT;
+    const void* decimalData = leftFloat ? pRightData : pLeftData;
+    const void* floatData = leftFloat ? pLeftData : pRightData;
+    SDataType convertedType = leftFloat ? rt : lt;
+    Decimal converted = {0};
+    if (decimalType->type == TSDB_DATA_TYPE_DECIMAL) converted = *(const Decimal*)decimalData;
+    else {
+      code = convertToDecimal(decimalData, decimalType, &converted, &convertedType);
+      if (code != TSDB_CODE_SUCCESS) return code;
+    }
+    double value = floatType->type == TSDB_DATA_TYPE_FLOAT ? *(const float*)floatData : *(const double*)floatData;
+    int32_t status = wideIntegerDivideMixed(DECIMAL128_LOW_WORD(&converted), DECIMAL128_HIGH_WORD(&converted),
+                                            convertedType.scale, value, !leftFloat, (int64_t*)pOutputData);
+    return status == -2 ? TSDB_CODE_DIVISION_BY_ZERO : status == 0 ? TSDB_CODE_SUCCESS : TSDB_CODE_DECIMAL_OVERFLOW;
+  }
   if (TSDB_DATA_TYPE_DECIMAL != pLeftT->type) {
     code = convertToDecimal(pLeftData, pLeftT, &left, &lt);
     if (TSDB_CODE_SUCCESS != code) return code;
@@ -1147,6 +1179,32 @@ int32_t decimalOp(EOperatorType op, const SDataType* pLeftT, const SDataType* pR
   decimal128ToStr(&left, lt.scale, left_var, 64);
   decimal128ToStr(&right, rt.scale, right_var, 64);
 #endif
+
+  if (op == OP_TYPE_INT_DIV) {
+    if (decimal128Eq(&right, &DECIMAL128_ZERO, DECIMAL_WORD_NUM(Decimal))) return TSDB_CODE_DIVISION_BY_ZERO;
+    // intx normalization requires a nonzero numerator.
+    if (decimal128Eq(&left, &DECIMAL128_ZERO, DECIMAL_WORD_NUM(Decimal))) {
+      *(int64_t*)pOutputData = 0;
+      return TSDB_CODE_SUCCESS;
+    }
+    Int256 numerator = {0}, denominator = {0};
+    makeInt256FromDecimal128(&numerator, &left);
+    makeInt256FromDecimal128(&denominator, &right);
+    if (rt.scale > lt.scale) {
+      numerator = int256ScaleBy(&numerator, rt.scale - lt.scale);
+    } else if (lt.scale > rt.scale) {
+      denominator = int256ScaleBy(&denominator, lt.scale - rt.scale);
+    }
+    Int256 quotient = int256Divide(&numerator, &denominator);
+    Decimal result = {0}, maximum = {0}, minimum = {0};
+    if (convertInt256ToDecimal128(&quotient, &result)) return TSDB_CODE_DECIMAL_OVERFLOW;
+    (void)decimal128FromInt64(&maximum, TSDB_DECIMAL_MAX_PRECISION, 0, INT64_MAX);
+    (void)decimal128FromInt64(&minimum, TSDB_DECIMAL_MAX_PRECISION, 0, INT64_MIN);
+    if (decimal128Gt(&result, &maximum, DECIMAL_WORD_NUM(Decimal)) ||
+        decimal128Lt(&result, &minimum, DECIMAL_WORD_NUM(Decimal))) return TSDB_CODE_DECIMAL_OVERFLOW;
+    *(int64_t*)pOutputData = (int64_t)DECIMAL128_LOW_WORD(&result);
+    return TSDB_CODE_SUCCESS;
+  }
 
   switch (op) {
     case OP_TYPE_ADD:

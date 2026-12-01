@@ -3749,7 +3749,10 @@ static int32_t sclGetMathOperatorResType(SOperatorNode *pOp) {
     return TSDB_CODE_TSC_INVALID_OPERATION;
   }
 
-  if (checkOperatorRestypeIsTimestamp(pOp->opType, ldt.type, rdt.type)) {
+  if (pOp->opType == OP_TYPE_INT_DIV) {
+    pOp->node.resType.type = TSDB_DATA_TYPE_BIGINT;
+    pOp->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_BIGINT].bytes;
+  } else if (checkOperatorRestypeIsTimestamp(pOp->opType, ldt.type, rdt.type)) {
     pOp->node.resType.type = TSDB_DATA_TYPE_TIMESTAMP;
     pOp->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_TIMESTAMP].bytes;
     pOp->node.resType.precision = sclGetOpValueNodeTsPrecision(pOp->pLeft, pOp->pRight);
@@ -4150,6 +4153,7 @@ int32_t scalarGetOperatorResultType(SOperatorNode *pOp) {
     case OP_TYPE_MULTI:
     case OP_TYPE_DIV:
     case OP_TYPE_REM:
+    case OP_TYPE_INT_DIV:
       return sclGetMathOperatorResType(pOp);
     case OP_TYPE_MINUS:
       return sclGetMinusOperatorResType(pOp);
