@@ -22945,9 +22945,10 @@ static bool fqExprIsPushable(SNode* pExpr, SScanLogicNode* pScan, const SExtSour
                     (int)pOp->opType, leftResType, rightResType);
           return false;
         }
-        // T-SQL has no float modulo and BIGINT operands may exceed double's
-        // exact range (TDengine evaluates arithmetic as DOUBLE).  Keep `%`
-        // local unless both operands are integers narrower than BIGINT.
+        // T-SQL has no float modulo, and BIGINT operands may exceed double's
+        // exact range.  TDengine evaluates integer `%` as a 64-bit integer
+        // operation, so keep `%` local unless both operands are integers
+        // narrower than BIGINT.
         if (pOp->opType == OP_TYPE_REM) {
           if (!fqTsqlModOperandOk(pOp->pLeft) || !fqTsqlModOperandOk(pOp->pRight)) {
             planDebug("FQ-expr: sqlserver modulo requires exact integer operands leftType=%d rightType=%d",
@@ -22955,8 +22956,9 @@ static bool fqExprIsPushable(SNode* pExpr, SScanLogicNode* pScan, const SExtSour
             return false;
           }
         }
-        // TDengine arithmetic always promotes to DOUBLE; character operands
-        // are type errors locally, and are not representable remotely.
+        // TDengine converts a character operand of arithmetic to DOUBLE, which
+        // the remote dialect may reject or evaluate differently, so keep such
+        // expressions local.
         if ((pOp->opType == OP_TYPE_ADD || pOp->opType == OP_TYPE_SUB ||
              pOp->opType == OP_TYPE_MULTI || pOp->opType == OP_TYPE_DIV ||
              pOp->opType == OP_TYPE_REM) &&

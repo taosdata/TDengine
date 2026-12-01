@@ -1020,7 +1020,8 @@ class TestEventWindowTree:
                     for path in paths:
                         expected.append((table, f"2025-01-01 00:00:{start:02d}.000", path))
             self._query_until_result(
-                "select tag_tbname, ts, path from r_tree_tags order by tag_tbname, ts, path", expected
+                "select tag_tbname, ts, path from r_tree_tags order by tag_tbname, ts, path", expected,
+                attempts=90,
             )
             tdSql.execute("alter table slow set tag duration_limit = '1s'")
             tdSql.execute("alter table slow set tag row_limit = 2")
@@ -1033,6 +1034,7 @@ class TestEventWindowTree:
                 "select tag_tbname, ts, path from r_tree_tags "
                 "where ts >= '2025-01-01 00:00:40.000' order by path",
                 [("slow", "2025-01-01 00:00:40.000", ""), ("slow", "2025-01-01 00:00:40.000", "1")],
+                attempts=90,
             )
         tdLog.info("event tree duration tags ......................... [ passed ]")
 

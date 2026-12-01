@@ -35,8 +35,8 @@ threadlocal SScalarExtraInfo gTaskScalarExtra = {0};
 int32_t scalarGetOperatorParamNum(EOperatorType type) {
   if (OP_TYPE_IS_NULL == type || OP_TYPE_IS_NOT_NULL == type || OP_TYPE_IS_TRUE == type ||
       OP_TYPE_IS_NOT_TRUE == type || OP_TYPE_IS_FALSE == type || OP_TYPE_IS_NOT_FALSE == type ||
-      OP_TYPE_IS_UNKNOWN == type || OP_TYPE_IS_NOT_UNKNOWN == type || OP_TYPE_MINUS == type || OP_TYPE_EXISTS == type ||
-      OP_TYPE_NOT_EXISTS == type) {
+      OP_TYPE_IS_UNKNOWN == type || OP_TYPE_IS_NOT_UNKNOWN == type || OP_TYPE_MINUS == type ||
+      OP_TYPE_BIT_NOT == type || OP_TYPE_EXISTS == type || OP_TYPE_NOT_EXISTS == type) {
     return 1;
   }
 
@@ -3691,6 +3691,28 @@ _return:
   return code;
 }
 
+// MySQL promotes arithmetic over integer operands to a 64-bit integer and keeps
+// the signedness: for `+`, `-` and `*` the result is unsigned when either operand
+// is unsigned, while `%` follows the dividend so that a negative dividend keeps a
+// signed result. BOOL counts as an integer operand there. Integer division is the
+// exception and is left on the existing DOUBLE path.
+static bool sclIsIntegerArithType(int32_t type) {
+  return IS_INTEGER_TYPE(type) || (TSDB_DATA_TYPE_BOOL == type);
+}
+
+static void sclSetIntegerArithResType(SOperatorNode *pOp, const SDataType *pLeft, const SDataType *pRight) {
+  bool isUnsigned = (pRight != NULL) && (IS_UNSIGNED_NUMERIC_TYPE(pRight->type));
+  if (OP_TYPE_REM == pOp->opType) {
+    // The remainder takes the sign of the dividend, so only the left operand
+    // decides the signedness. `-5 % 3` stays signed even when 3 is unsigned.
+    isUnsigned = IS_UNSIGNED_NUMERIC_TYPE(pLeft->type);
+  } else if (IS_UNSIGNED_NUMERIC_TYPE(pLeft->type)) {
+    isUnsigned = true;
+  }
+  pOp->node.resType.type = isUnsigned ? TSDB_DATA_TYPE_UBIGINT : TSDB_DATA_TYPE_BIGINT;
+  pOp->node.resType.bytes = tDataTypes[pOp->node.resType.type].bytes;
+}
+
 static int32_t sclGetMinusOperatorResType(SOperatorNode *pOp) {
   const SDataType *pDt = &((SExprNode *)(pOp->pLeft))->resType;
   if (!IS_MATHABLE_TYPE(pDt->type)) {
@@ -3699,6 +3721,11 @@ static int32_t sclGetMinusOperatorResType(SOperatorNode *pOp) {
 
   if (IS_DECIMAL_TYPE(pDt->type)) {
     pOp->node.resType = *pDt;
+  } else if (sclIsIntegerArithType(pDt->type)) {
+    // MySQL negates an integer as a signed 64-bit value, so negating an unsigned
+    // operand also yields a signed result.
+    pOp->node.resType.type = TSDB_DATA_TYPE_BIGINT;
+    pOp->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_BIGINT].bytes;
   } else {
     pOp->node.resType.type = TSDB_DATA_TYPE_DOUBLE;
     pOp->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_DOUBLE].bytes;
@@ -3729,6 +3756,11 @@ static int32_t sclGetMathOperatorResType(SOperatorNode *pOp) {
   } else {
     if (hasDecimalType) {
       return decimalGetRetType(&ldt, &rdt, pOp->opType, &pOp->node.resType);
+    } else if (OP_TYPE_DIV != pOp->opType && sclIsIntegerArithType(ldt.type) && sclIsIntegerArithType(rdt.type)) {
+      // Integer arithmetic keeps 64-bit precision instead of rounding through
+      // DOUBLE; anything involving a float, a character type or NULL keeps the
+      // existing DOUBLE result.
+      sclSetIntegerArithResType(pOp, &ldt, &rdt);
     } else {
       pOp->node.resType.type = TSDB_DATA_TYPE_DOUBLE;
       pOp->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_DOUBLE].bytes;
@@ -3808,18 +3840,97 @@ static int32_t sclGetJsonOperatorResType(SOperatorNode *pOp) {
   return TSDB_CODE_SUCCESS;
 }
 
+// Bit operators (&, |, ^, <<, >>, ~) follow MySQL 8.0: operands are evaluated
+// either as binary strings (VARBINARY/BLOB) or as unsigned 64-bit integers.
+// Numeric evaluation returns BIGINT UNSIGNED; binary evaluation returns a binary
+// string of the same length as the operands. DECIMAL is accepted as an exact-value
+// operand and converted with rounding, as MySQL does.
+#define SCL_IS_BIT_BINARY_TYPE(t) ((t) == TSDB_DATA_TYPE_VARBINARY || IS_STR_DATA_BLOB(t))
+#define SCL_IS_BIT_REJECTED_TYPE(t) ((t) == TSDB_DATA_TYPE_GEOMETRY)
+
+// Payload capacity of a binary operand. The declared width includes the operand's
+// own length header, which differs between VARBINARY (2 bytes) and BLOB (4 bytes).
+static int32_t sclBitBinaryPayloadBytes(const SDataType *pType) {
+  int32_t header = IS_STR_DATA_BLOB(pType->type) ? (int32_t)BLOBSTR_HEADER_SIZE : (int32_t)VARSTR_HEADER_SIZE;
+  int32_t payload = pType->bytes - header;
+  // Keep at least one payload byte so the produced column has a meaningful width.
+  return payload > 0 ? payload : 1;
+}
+
+static void sclSetBitwiseResType(SOperatorNode *pOp, const SDataType *pLeft, const SDataType *pRight) {
+  bool leftBinary = (pLeft != NULL) && SCL_IS_BIT_BINARY_TYPE(pLeft->type);
+  bool rightBinary = (pRight != NULL) && SCL_IS_BIT_BINARY_TYPE(pRight->type);
+  if (leftBinary || rightBinary) {
+    // MySQL returns a binary string whose capacity covers its operands, so a BLOB
+    // operand yields a BLOB result. This is required for correctness here as well:
+    // BLOB holds up to 16MB while VARBINARY stops at 64KB, and a VARBINARY result
+    // would silently truncate a larger BLOB value through its 2-byte length.
+    bool isBlob = ((pLeft != NULL) && IS_STR_DATA_BLOB(pLeft->type)) ||
+                  ((pRight != NULL) && IS_STR_DATA_BLOB(pRight->type));
+    int32_t header = isBlob ? (int32_t)BLOBSTR_HEADER_SIZE : (int32_t)VARSTR_HEADER_SIZE;
+    int32_t payload = 0;
+    if (leftBinary) {
+      payload = sclBitBinaryPayloadBytes(pLeft);
+    }
+    if (rightBinary) {
+      payload = TMAX(payload, sclBitBinaryPayloadBytes(pRight));
+    }
+    pOp->node.resType.type = isBlob ? TSDB_DATA_TYPE_BLOB : TSDB_DATA_TYPE_VARBINARY;
+    pOp->node.resType.bytes = header + payload;
+  } else {
+    pOp->node.resType.type = TSDB_DATA_TYPE_UBIGINT;
+    pOp->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_UBIGINT].bytes;
+  }
+}
+
+// &, |, ^: both operands must be binary strings or both must be non-binary.
+// A NULL operand is compatible with either side and does not change the result
+// type selected by the other operand.
 static int32_t sclGetBitwiseOperatorResType(SOperatorNode *pOp) {
   if (!pOp->pLeft || !pOp->pRight) {
     return TSDB_CODE_TSC_INVALID_OPERATION;
   }
-  SDataType ldt = ((SExprNode *)(pOp->pLeft))->resType;
-  SDataType rdt = ((SExprNode *)(pOp->pRight))->resType;
-  if (TSDB_DATA_TYPE_VARBINARY == ldt.type || TSDB_DATA_TYPE_VARBINARY == rdt.type) {
+  const SDataType *pLeft = &((SExprNode *)(pOp->pLeft))->resType;
+  const SDataType *pRight = &((SExprNode *)(pOp->pRight))->resType;
+  if (SCL_IS_BIT_REJECTED_TYPE(pLeft->type) || SCL_IS_BIT_REJECTED_TYPE(pRight->type)) {
     return TSDB_CODE_TSC_INVALID_OPERATION;
   }
-  if (IS_DECIMAL_TYPE(ldt.type) || IS_DECIMAL_TYPE(rdt.type)) return TSDB_CODE_TSC_INVALID_OPERATION;
-  pOp->node.resType.type = TSDB_DATA_TYPE_BIGINT;
-  pOp->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_BIGINT].bytes;
+  bool leftNull = (TSDB_DATA_TYPE_NULL == pLeft->type);
+  bool rightNull = (TSDB_DATA_TYPE_NULL == pRight->type);
+  // A binary string mixed with a non-binary, non-NULL operand has no defined
+  // conversion.
+  if (!leftNull && !rightNull && SCL_IS_BIT_BINARY_TYPE(pLeft->type) != SCL_IS_BIT_BINARY_TYPE(pRight->type)) {
+    return TSDB_CODE_TSC_INVALID_OPERATION;
+  }
+  sclSetBitwiseResType(pOp, pLeft, pRight);
+  return TSDB_CODE_SUCCESS;
+}
+
+// <<, >>: the bit argument may be a binary string, the shift count is numeric.
+static int32_t sclGetShiftOperatorResType(SOperatorNode *pOp) {
+  if (!pOp->pLeft || !pOp->pRight) {
+    return TSDB_CODE_TSC_INVALID_OPERATION;
+  }
+  const SDataType *pLeft = &((SExprNode *)(pOp->pLeft))->resType;
+  const SDataType *pRight = &((SExprNode *)(pOp->pRight))->resType;
+  if (SCL_IS_BIT_REJECTED_TYPE(pLeft->type) || SCL_IS_BIT_REJECTED_TYPE(pRight->type) ||
+      SCL_IS_BIT_BINARY_TYPE(pRight->type)) {
+    return TSDB_CODE_TSC_INVALID_OPERATION;
+  }
+  sclSetBitwiseResType(pOp, pLeft, NULL);
+  return TSDB_CODE_SUCCESS;
+}
+
+// ~: the operand may be a binary string.
+static int32_t sclGetUnaryBitwiseResType(SOperatorNode *pOp) {
+  if (!pOp->pLeft) {
+    return TSDB_CODE_TSC_INVALID_OPERATION;
+  }
+  const SDataType *pLeft = &((SExprNode *)(pOp->pLeft))->resType;
+  if (SCL_IS_BIT_REJECTED_TYPE(pLeft->type)) {
+    return TSDB_CODE_TSC_INVALID_OPERATION;
+  }
+  sclSetBitwiseResType(pOp, pLeft, NULL);
   return TSDB_CODE_SUCCESS;
 }
 
@@ -4024,8 +4135,11 @@ _return:
 }
 
 int32_t scalarGetOperatorResultType(SOperatorNode *pOp) {
-  if (TSDB_DATA_TYPE_BLOB == ((SExprNode *)(pOp->pLeft))->resType.type ||
-      (NULL != pOp->pRight && TSDB_DATA_TYPE_BLOB == ((SExprNode *)(pOp->pRight))->resType.type)) {
+  // Bit operators support BLOB operands as binary strings, so the generic BLOB
+  // rejection only applies to the other operators.
+  if (!nodesIsBitwiseOp(pOp) &&
+      (TSDB_DATA_TYPE_BLOB == ((SExprNode *)(pOp->pLeft))->resType.type ||
+       (NULL != pOp->pRight && TSDB_DATA_TYPE_BLOB == ((SExprNode *)(pOp->pRight))->resType.type))) {
     sclError("blob type not supported for op: %s", operatorTypeStr(pOp->opType));
     return TSDB_CODE_BLOB_OP_NOT_SUPPORTED;
   }
@@ -4044,7 +4158,13 @@ int32_t scalarGetOperatorResultType(SOperatorNode *pOp) {
       break;
     case OP_TYPE_BIT_AND:
     case OP_TYPE_BIT_OR:
+    case OP_TYPE_BIT_XOR:
       return sclGetBitwiseOperatorResType(pOp);
+    case OP_TYPE_BIT_LSHIFT:
+    case OP_TYPE_BIT_RSHIFT:
+      return sclGetShiftOperatorResType(pOp);
+    case OP_TYPE_BIT_NOT:
+      return sclGetUnaryBitwiseResType(pOp);
     case OP_TYPE_GREATER_THAN:
     case OP_TYPE_GREATER_EQUAL:
     case OP_TYPE_LOWER_THAN:

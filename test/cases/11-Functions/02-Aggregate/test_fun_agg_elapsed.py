@@ -1248,7 +1248,12 @@ class TestFunElapsed:
                 query_data = tdSql.getResult("select %s from sub_table1_1;"%query)
 
                 query_datas.append(query_data[0][0])
-                sql_common += " %s %s " %(query,operator)
+                # Cast to DOUBLE so the combined expression keeps the numeric model
+                # this block was written for: integer arithmetic now stays in 64 bits
+                # and reports an out-of-range error when the exact product does not
+                # fit (MySQL-aligned), while the expected value below is computed in
+                # Python as a float.
+                sql_common += " cast(%s as double) %s " %(query,operator)
             sql_common=sql_common[:-2] + " from sub_table1_1;"
 
             tdSql.query(sql_common)
@@ -1389,7 +1394,7 @@ class TestFunElapsed:
                 query_data = tdSql.getResult("select %s from sub_table1_1;"%query)
 
                 query_datas.append(query_data[0][0])
-                sql_common += " %s %s " %(query,operator)
+                sql_common += " cast(%s as double) %s " %(query,operator)
             sql_common=sql_common[:-2] + " from sub_table1_1;"
 
             tdSql.query(sql_common)
@@ -1440,7 +1445,7 @@ class TestFunElapsed:
                 query_data = tdSql.getResult("select %s from stable_1 group by tbname;"%query)
 
                 query_datas.append(query_data[0][0])
-                sql_common += " %s %s " %(query,operator)
+                sql_common += " cast(%s as double) %s " %(query,operator)
             sql_common=sql_common[:-2] + " from stable_1 group by tbname;"
 
             tdSql.query(sql_common)
@@ -1527,7 +1532,7 @@ class TestFunElapsed:
 
             for index , query in enumerate(querys_oper):
 
-                sql_common += " %s %s " %(query,operator)
+                sql_common += " cast(%s as double) %s " %(query,operator)
             sql_common=sql_common[:-2] + " from stable_1 where ts>=\"2015-01-01 00:00:00.000\"  and ts < \"2015-01-01 00:10:00.000\" ;"
 
             tdSql.query(sql_common)
@@ -1545,7 +1550,7 @@ class TestFunElapsed:
 
             for index , query in enumerate(querys_oper):
 
-                sql_common += " %s %s " %(query,operator)
+                sql_common += " cast(%s as double) %s " %(query,operator)
             sql_common=sql_common[:-2] + " from stable_1 where ts>=\"2015-01-01 00:00:00.000\"  and ts < \"2015-01-01 00:10:00.000\" ;"
 
             tdSql.query(sql_common)
@@ -2159,6 +2164,7 @@ class TestFunElapsed:
         Since: v3.0.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:

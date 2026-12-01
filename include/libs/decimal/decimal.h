@@ -141,6 +141,12 @@ int32_t TEST_decimal128FromDecimal128(const Decimal128* pDec, uint8_t prec, uint
 int32_t decimal64ToStr(const DecimalType* pInt, uint8_t scale, char* pBuf, int32_t bufLen);
 int32_t decimal128ToStr(const DecimalType* pInt, uint8_t scale, char* pBuf, int32_t bufLen);
 
+// Converts an exact-value decimal to a signed 64-bit integer the way MySQL does
+// for integer contexts: the fractional part is rounded half away from zero, and
+// an out-of-range value saturates to INT64_MIN/INT64_MAX instead of wrapping.
+// `type` is TSDB_DATA_TYPE_DECIMAL or TSDB_DATA_TYPE_DECIMAL64.
+int64_t decimalToInt64(const void* pDec, int8_t type, uint8_t prec, uint8_t scale);
+
 #ifdef __cplusplus
 }
 #endif
