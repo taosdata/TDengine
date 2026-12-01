@@ -243,6 +243,221 @@ char *strendG(const char *pstr) {
   return NULL;
 }
 
+static bool shellIsExtensionChar(char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+// Length of the redirection target token starting at pToken. A quoted token
+// ends with its closing quote; otherwise the token ends at a blank or ';'.
+static size_t shellTokenLen(const char *pToken) {
+  size_t len = 0;
+  if (*pToken == '\'' || *pToken == '"' || *pToken == '`') {
+    char quote = *pToken;
+    ++len;
+    while (pToken[len] != '\0' && pToken[len] != quote) {
+      ++len;
+    }
+    if (pToken[len] == quote) {
+      ++len;
+    }
+    return len;
+  }
+  while (pToken[len] != '\0' && pToken[len] != ';' && pToken[len] != ' ' && pToken[len] != '\t') {
+    ++len;
+  }
+  return len;
+}
+
+// Is pWord a last path component with a file extension, e.g. `d0.csv`? The last
+// dot separates the extension so that names with several dots (`out.2024.csv`)
+// still count. The extension must contain at least two letters so that a
+// qualified column with a short suffix (`t.n`) or a number with a fractional
+// part (`2.5`) is still parsed as SQL.
+static bool shellHasFileExtension(const char *pWord, size_t len) {
+  size_t dot = 0;
+  bool   hasDot = false;
+  for (size_t i = 0; i < len; ++i) {
+    if (pWord[i] == '.') {
+      dot = i;
+      hasDot = true;
+    }
+  }
+  if (!hasDot || dot == 0 || len - dot - 1 < 2) {
+    return false;
+  }
+  for (size_t i = dot + 1; i < len; ++i) {
+    if (!shellIsExtensionChar(pWord[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Does pPath look like a file name rather than a SQL operand? Only shapes that
+// cannot be a right shift operand are accepted:
+//   - a path: starting with '/', '\', '~/' or '.' (but not a number such as
+//     `.5`), or a path whose last component has a file extension
+//     (`dir/out.csv`);
+//   - a name with a file extension (`out.csv`, `out.2024.csv`), even when its
+//     first character is a digit (`2.csv`).
+// Everything else is left to the parser: numbers and signed numbers, bare and
+// qualified identifiers (`b`, `t.n`, `db.t.n`), function calls (`count(*)`),
+// arithmetic (`b/2`) and parenthesized expressions.
+static bool shellLooksLikeFileName(const char *pPath, size_t len) {
+  if (len == 0) {
+    return false;
+  }
+  char c0 = pPath[0];
+  if (c0 >= '0' && c0 <= '9') {
+    // A number is a right shift operand (`4 >> 2`, `4 >> 2.5`), a name that
+    // starts with a digit but ends in a letter extension is still a file.
+    return shellHasFileExtension(pPath, len);
+  }
+  if (c0 == '+' || c0 == '-' || c0 == '?' || c0 == '(' || c0 == '!') {
+    return false;
+  }
+  if (c0 == '/' || c0 == '\\') {
+    return true;
+  }
+  if (c0 == '~') {
+    return len > 1 && (pPath[1] == '/' || pPath[1] == '\\');
+  }
+  if (c0 == '.') {
+    return len > 1 && !(pPath[1] >= '0' && pPath[1] <= '9');
+  }
+
+  // Relative path with a directory separator: `dir/out.csv`. Requiring a file
+  // extension on the last component keeps `b/2` a SQL division.
+  size_t last = 0;
+  for (size_t i = 0; i < len; ++i) {
+    if (pPath[i] == '/' || pPath[i] == '\\') {
+      last = i + 1;
+    }
+  }
+  return shellHasFileExtension(pPath + last, len - last);
+}
+
+// Is the target token the last thing in the statement, ignoring trailing
+// blanks, an optional ';' and trailing SQL comments? A `>>` in the middle of a
+// statement is the SQL shift operator, e.g. `select (a >> b) from t` or
+// `select a >> b + 1`.
+static bool shellIsTrailingToken(const char *pTarget, size_t len) {
+  const char *p = pTarget + len;
+  for (;;) {
+    while (*p == ' ' || *p == '\t') {
+      ++p;
+    }
+    if (*p == ';') {
+      ++p;
+      continue;
+    }
+    if (p[0] == '-' && p[1] == '-') {
+      return true;  // a line comment runs to the end of the statement
+    }
+    if (p[0] == '/' && p[1] == '*') {
+      const char *end = strstr(p + 2, "*/");
+      if (end == NULL) {
+        return true;
+      }
+      p = end + 2;
+      continue;
+    }
+    return *p == '\0';
+  }
+}
+
+// Does the quoted target start like a number, i.e. is it a SQL string operand
+// such as `select 8 >> '2'`?
+static bool shellIsNumericStart(const char *pText, size_t len) {
+  size_t i = 0;
+  if (pText[0] == '+' || pText[0] == '-') {
+    ++i;
+  }
+  if (i >= len) {
+    return false;
+  }
+  if (pText[i] >= '0' && pText[i] <= '9') {
+    return true;
+  }
+  return pText[i] == '.' && i + 1 < len && pText[i + 1] >= '0' && pText[i + 1] <= '9';
+}
+
+// `>>` is both the shell's output redirection and the SQL right shift operator.
+// The target is treated as a file only when it is the last token of the
+// statement and is either a quoted non-numeric name or looks like a file path
+// (see shellLooksLikeFileName), so that `select 4 >> 2`, `select a >> b`,
+// `select a >> b/2` and `select (a >> b) from t` are still sent to the server
+// as SQL. Shifting by a trailing operand that looks like a file name
+// (`order by a >> t.col`) can be kept as SQL by parenthesizing it
+// (`a >> (t.col)`); redirecting to a file without an extension requires a
+// quoted name or an explicit path such as `>> ./out`.
+static bool shellIsRedirectTarget(const char *pTarget) {
+  size_t len = shellTokenLen(pTarget);
+  if (len == 0 || !shellIsTrailingToken(pTarget, len)) {
+    return false;
+  }
+
+  char quote = pTarget[0];
+  if (quote == '\'' || quote == '"') {
+    if (len < 2 || pTarget[len - 1] != quote) {
+      return false;
+    }
+    const char *pName = pTarget + 1;
+    size_t nameLen = len - 2;
+    // A quoted number is a SQL string operand (`select 8 >> '2'`), while any
+    // other quoted text, including a quoted name with a file extension that
+    // starts with a digit (`'2.csv'`), is a file name. This keeps the
+    // documented `>> 'out.csv'` form working.
+    return nameLen > 0 &&
+           (!shellIsNumericStart(pName, nameLen) || shellHasFileExtension(pName, nameLen));
+  }
+  if (quote == '`') {
+    // Back quotes delimit a SQL identifier, never a file name.
+    return false;
+  }
+  return shellLooksLikeFileName(pTarget, len);
+}
+
+static char *shellFindRedirect(char *command) {
+  char quote = '\0';
+  for (char *p = command; *p != '\0'; ++p) {
+    if (quote != '\0') {
+      if (*p == quote) {
+        quote = '\0';
+      }
+      continue;
+    }
+    if (*p == '\'' || *p == '"' || *p == '`') {
+      quote = *p;
+      continue;
+    }
+    // A '>>' inside a SQL comment is not a shell redirect. A line comment runs
+    // to the end of the command, so nothing after it can redirect either.
+    if (p[0] == '-' && p[1] == '-') {
+      return NULL;
+    }
+    if (p[0] == '/' && p[1] == '*') {
+      char *end = strstr(p + 2, "*/");
+      if (end == NULL) {
+        return NULL;
+      }
+      p = end + 1;
+      continue;
+    }
+    if (p[0] == '>' && p[1] == '>') {
+      char *pTarget = p + 2;
+      while (*pTarget == ' ' || *pTarget == '\t') {
+        ++pTarget;
+      }
+      if (shellIsRedirectTarget(pTarget)) {
+        return p;
+      }
+      ++p;
+    }
+  }
+  return NULL;
+}
+
 void shellRunSingleCommandImp(char *command) {
   int64_t st, et;
   char   *sptr = NULL;
@@ -250,7 +465,7 @@ void shellRunSingleCommandImp(char *command) {
   char   *fname = NULL;
   bool    printMode = false;
 
-  if ((sptr = strstr(command, ">>")) != NULL) {
+  if ((sptr = shellFindRedirect(command)) != NULL) {
     fname = sptr + 2;
     while (*fname == ' ') fname++;
     *sptr = '\0';
@@ -1022,7 +1237,7 @@ void shellVerticalPrintResult(TAOS_RES *tres, tsDumpInfo *dump_info) {
       (void)printf("\r\n");
       (void)printf(" Notice: The result shows only the first %d rows.\r\n", SHELL_DEFAULT_RES_SHOW_NUM);
       (void)printf("         You can use the `LIMIT` clause to get fewer result to show.\r\n");
-      (void)printf("           Or use '>>' to redirect the whole set of the result to a specified file.\r\n");
+      (void)printf("           Or use '>> <file>' to redirect the result to a file, e.g. '>> ./out'.\r\n");
       (void)printf("\r\n");
       (void)printf("         You can use Ctrl+C to stop the underway fetching.\r\n");
       (void)printf("\r\n");
@@ -1183,10 +1398,10 @@ void shellHorizontalPrintResult(TAOS_RES *tres, tsDumpInfo *dump_info) {
       (void)printf("\r\n");
       (void)printf(" Notice: The result shows only the first %d rows.\r\n", SHELL_DEFAULT_RES_SHOW_NUM);
       if (shellIsShowQuery(dump_info->sql)) {
-        (void)printf("         You can use '>>' to redirect the whole set of the result to a specified file.\r\n");
+        (void)printf("         You can use '>> <file>' to redirect the result to a file, e.g. '>> ./out'.\r\n");
       } else {
         (void)printf("         You can use the `LIMIT` clause to get fewer result to show.\r\n");
-        (void)printf("           Or use '>>' to redirect the whole set of the result to a specified file.\r\n");
+        (void)printf("           Or use '>> <file>' to redirect the result to a file, e.g. '>> ./out'.\r\n");
       }
       (void)printf("\r\n");
       (void)printf("         You can use Ctrl+C to stop the underway fetching.\r\n");

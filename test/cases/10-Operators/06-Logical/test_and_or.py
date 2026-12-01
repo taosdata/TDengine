@@ -320,7 +320,10 @@ class TestAndOr:
                     result = row[0]
                     for elem in row:
                         result = result|elem
-                compute_result.append(result)
+                # & and | return BIGINT UNSIGNED, so a negative bit pattern is
+                # returned as its unsigned two's complement representation
+                # instead of a signed 64-bit negative number.
+                compute_result.append(result & 0xFFFFFFFFFFFFFFFF)
 
         tdSql.query(work_sql)
         for ind , result in enumerate(compute_result):
@@ -461,7 +464,9 @@ class TestAndOr:
         tdSql.checkData(0, 2, None)
         tdSql.checkData(1, 0, 888)
         tdSql.checkData(1, 1, 888.000000000)
-        tdSql.checkData(1, 2, 894.900000000)
+        # c3 - 0.1 is converted to an integer operand of | by rounding (887.9 -> 888),
+        # so the result of c1&c2|c3-0.1 is 888 and the final value is 887.9.
+        tdSql.checkData(1, 2, 887.900000000)
 
     def check_boundary_values(self, dbname="bound_test"):
 
@@ -1012,6 +1017,7 @@ limit 5000''')
         Since: v3.0.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:

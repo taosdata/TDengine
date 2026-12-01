@@ -724,7 +724,9 @@
 # 10-Operators
 ## 01-Arithmetic
 ,,y,.,./ci/pytest.sh pytest cases/10-Operators/01-Arithmetic/test_arithmetic.py
+,,y,.,./ci/pytest.sh pytest cases/10-Operators/01-Arithmetic/test_arithmetic_result_type.py
 ## 02-Bit
+,,y,.,./ci/pytest.sh pytest cases/10-Operators/02-Bit/test_bitwise_operators.py
 ## 03-JSON
 ## 04-Set
 ,,y,.,./ci/pytest.sh pytest cases/10-Operators/04-Set/test_union_basic.py

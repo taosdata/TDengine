@@ -5330,6 +5330,7 @@ int32_t nodesValidateCorrelationNode(const SNode* pNode) {
 bool nodesIsUnaryOp(const SOperatorNode* pOp) {
   switch (pOp->opType) {
     case OP_TYPE_MINUS:
+    case OP_TYPE_BIT_NOT:
     case OP_TYPE_IS_NULL:
     case OP_TYPE_IS_NOT_NULL:
     case OP_TYPE_IS_TRUE:
@@ -5443,6 +5444,10 @@ bool nodesIsBitwiseOp(const SOperatorNode* pOp) {
   switch (pOp->opType) {
     case OP_TYPE_BIT_AND:
     case OP_TYPE_BIT_OR:
+    case OP_TYPE_BIT_XOR:
+    case OP_TYPE_BIT_LSHIFT:
+    case OP_TYPE_BIT_RSHIFT:
+    case OP_TYPE_BIT_NOT:
       return true;
     default:
       break;

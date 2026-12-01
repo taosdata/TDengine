@@ -104,7 +104,7 @@ func (s *Scanner) Scan() (int, []byte) {
 		case '%':
 			return NK_REM, nil
 		case '^':
-			return int(ch), nil
+			return NK_BITXOR, nil
 		case '~':
 			return NK_BITNOT, nil
 		case '&':

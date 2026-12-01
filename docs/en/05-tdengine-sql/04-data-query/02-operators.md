@@ -10,12 +10,34 @@ title: Operators
 | 3   |   \*, /      | Numeric types       | Represents multiplication and division, binary operators |
 | 4   |     %        | Numeric types       | Represents modulo operation, binary operators   |
 
+The result type of an arithmetic operation is determined by its operand types:
+
+- When both operands are integer types (`TINYINT`, `SMALLINT`, `INT`, `BIGINT`, their unsigned forms, and `BOOL`), the result of `+`, `-`, and `*` is `BIGINT`, or `BIGINT UNSIGNED` when either operand is unsigned. `%` looks only at the dividend: the result is `BIGINT UNSIGNED` when the left operand is unsigned and `BIGINT` otherwise. Unary `-` on an integer returns `BIGINT`.
+- The result type of integer division `/` is `DOUBLE`.
+- When an operand is `FLOAT`, `DOUBLE`, or a character type (`BINARY`, `VARCHAR`, `NCHAR`), the result of `+`, `-`, `*`, `/`, and `%` is `DOUBLE`.
+- The type and precision of operations that involve `DECIMAL` follow the `DECIMAL` rules; arithmetic between `TIMESTAMP` and an integer still returns `TIMESTAMP`.
+- Integer overflow on a 64-bit operation reports `Value out of range` (`0x80000224`).
+- Modulo by zero returns `NULL`, and the sign of the modulo result follows the dividend.
+
 ## Bitwise Operators
 
-| #   | **Operator** | **Supported Types** | **Description**           |
-| --- | :----------: | ------------------- | ------------------------- |
-| 1   |     &        | Numeric types       | Bitwise AND, binary operator |
-| 2   |     \|       | Numeric types       | Bitwise OR, binary operator |
+| #   | **Operator** | **Supported Types**              | **Description**           |
+| --- | :----------: | -------------------------------- | ------------------------- |
+| 1   |     &        | Numeric types, `VARBINARY`, `BLOB` | Bitwise AND, binary operator |
+| 2   |     \|       | Numeric types, `VARBINARY`, `BLOB` | Bitwise OR, binary operator |
+| 3   |     >>       | Numeric types, `VARBINARY`, `BLOB` | Logical right shift, binary operator, supported from `v3.5.0.0` |
+| 4   |    \<\<      | Numeric types, `VARBINARY`, `BLOB` | Left shift, binary operator, supported from `v3.5.0.0` |
+| 5   |     ~        | Numeric types, `VARBINARY`, `BLOB` | Bitwise NOT, unary operator, supported from `v3.5.0.0` |
+| 6   |     ^        | Numeric types, `VARBINARY`, `BLOB` | Bitwise XOR, binary operator, supported from `v3.5.0.0` |
+
+Bitwise operators follow MySQL 8.0 semantics:
+
+- Numeric operands are evaluated as unsigned 64-bit integers and the result type is `BIGINT UNSIGNED` (for `&` and `|` the result type is `BIGINT UNSIGNED` since `v3.5.0.0`; it was `BIGINT` before).
+- Floating-point values and `DECIMAL` are rounded half away from zero first (`1.9` becomes `2`, `2.5` becomes `3`, `-1.9` becomes `-2`); out-of-range values are treated as the maximum or minimum `BIGINT` value and `NaN` becomes `0`.
+- A `TIMESTAMP` operand is converted to the `YYYYMMDDHHMMSS` integer in the connection time zone (the `timezone` setting), with the sub-second part dropped.
+- `VARBINARY` and `BLOB` operands are evaluated byte by byte as binary strings, and the result has the same length as the operand. When an operand is `BLOB`, the result type is `BLOB`; otherwise it is `VARBINARY`. `&`, `|`, and `^` require both binary operands to have the same length and report an error otherwise; for `>>` and `<<` the bit operand may be a binary string while the shift count remains numeric; `~` returns a result of the same length as its operand.
+- A binary operand cannot be combined with a numeric operand. `BINARY`, `VARCHAR`, and `NCHAR` are character types and are evaluated as numbers: the leading integer part is read directly and parsing stops at the first non-digit character, including a decimal point, as in MySQL.
+- `GEOMETRY` is not supported as a bitwise operand.
 
 ## JSON Operators
 
@@ -88,3 +110,21 @@ MATCH/REGEXP and NMATCH/NOT REGEXP conditions use regular expressions for matchi
 | 2   |      OR      | BOOL                | Logical OR, returns TRUE if any condition is TRUE. Returns FALSE if both are FALSE |
 
 TDengine optimizes logical condition evaluation with short-circuiting, i.e., for AND, if the first condition is FALSE, it does not evaluate the second condition and directly returns FALSE; for OR, if the first condition is TRUE, it does not evaluate the second condition and directly returns TRUE.
+
+## Operator Precedence
+
+The following table lists operators from the highest to the lowest precedence. Binary operators of the same precedence are left-associative.
+
+| Precedence | Operator | Associativity |
+| --- | --- | --- |
+| 1 (highest) | `~`, unary `-`, unary `+` | Right-associative |
+| 2 | `^` | Left-associative |
+| 3 | `*`, `/`, `%` | Left-associative |
+| 4 | `+`, `-` | Left-associative |
+| 5 | `<<`, `>>` | Left-associative |
+| 6 | `&` | Left-associative |
+| 7 | `\|` | Left-associative |
+| 8 | Comparison operators (`=`, `<>`, `<`, `<=`, `>`, `>=`, `LIKE`, `IN`, and so on) | - |
+| 9 | `NOT` | - |
+| 10 | `AND` | Left-associative |
+| 11 (lowest) | `OR` | Left-associative |

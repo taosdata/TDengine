@@ -38,6 +38,7 @@
 
 #include "os.h"
 
+#include "decimal.h"
 #include "filterInt.h"
 #include "filter.h"
 #include "functionMgt.h"
@@ -501,6 +502,16 @@ int32_t scltMakeColumnNode(SNode **pNode, SSDataBlock **block, int32_t dataType,
   SCL_RET(code);
 }
 
+static int32_t scltResTypeBytes(int32_t resType) {
+  if (IS_STR_DATA_BLOB(resType)) {
+    return (int32_t)BLOBSTR_HEADER_SIZE + 1;
+  }
+  if (IS_VAR_DATA_TYPE(resType)) {
+    return (int32_t)VARSTR_HEADER_SIZE + 1;
+  }
+  return tDataTypes[resType].bytes;
+}
+
 int32_t scltMakeOpNode2(SNode **pNode, EOperatorType opType, int32_t resType, SNode *pLeft, SNode *pRight,
                      bool isReverse) {
   SNode  *node = NULL;
@@ -510,7 +521,7 @@ int32_t scltMakeOpNode2(SNode **pNode, EOperatorType opType, int32_t resType, SN
   }
   SOperatorNode *onode = (SOperatorNode *)node;
   onode->node.resType.type = resType;
-  onode->node.resType.bytes = tDataTypes[resType].bytes;
+  onode->node.resType.bytes = scltResTypeBytes(resType);
 
   onode->opType = opType;
   if (isReverse) {
@@ -533,7 +544,7 @@ int32_t scltMakeOpNode(SNode **pNode, EOperatorType opType, int32_t resType, SNo
   }
   SOperatorNode *onode = (SOperatorNode *)node;
   onode->node.resType.type = resType;
-  onode->node.resType.bytes = tDataTypes[resType].bytes;
+  onode->node.resType.bytes = scltResTypeBytes(resType);
 
   onode->opType = opType;
   onode->pLeft = pLeft;
@@ -1187,7 +1198,7 @@ TEST(constantTest, ubigint_add_ubigint) {
   ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
   SValueNode *v = (SValueNode *)res;
   ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
-  ASSERT_FLOAT_EQ(v->datum.d, (scltLeftV + scltRightV));
+  ASSERT_EQ(v->datum.u, (uint64_t)(scltLeftV + scltRightV));
   nodesDestroyNode(res);
 }
 
@@ -1218,7 +1229,7 @@ TEST(constantTest, tinyint_and_smallint) {
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
   code = scltMakeValueNode(&pRight, TSDB_DATA_TYPE_SMALLINT, &scltRightV);
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
-  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_AND, TSDB_DATA_TYPE_BIGINT, pLeft, pRight);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_AND, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight);
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
 
   code = scalarCalculateConstants(opNode, &res);
@@ -1226,8 +1237,8 @@ TEST(constantTest, tinyint_and_smallint) {
   ASSERT_TRUE(res);
   ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
   SValueNode *v = (SValueNode *)res;
-  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_BIGINT);
-  ASSERT_EQ(v->datum.i, (int64_t)scltLeftV & (int64_t)scltRightV);
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  ASSERT_EQ(v->datum.u, (uint64_t)((int64_t)scltLeftV & (int64_t)scltRightV));
   nodesDestroyNode(res);
 }
 
@@ -1238,7 +1249,7 @@ TEST(constantTest, utinyint_and_usmallint) {
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
   code = scltMakeValueNode(&pRight, TSDB_DATA_TYPE_USMALLINT, &scltRightV);
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
-  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_AND, TSDB_DATA_TYPE_BIGINT, pLeft, pRight);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_AND, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight);
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
 
   code = scalarCalculateConstants(opNode, &res);
@@ -1246,8 +1257,8 @@ TEST(constantTest, utinyint_and_usmallint) {
   ASSERT_TRUE(res);
   ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
   SValueNode *v = (SValueNode *)res;
-  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_BIGINT);
-  ASSERT_EQ(v->datum.i, (int64_t)scltLeftV & (int64_t)scltRightV);
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  ASSERT_EQ(v->datum.u, (uint64_t)((int64_t)scltLeftV & (int64_t)scltRightV));
   nodesDestroyNode(res);
 }
 
@@ -1258,7 +1269,7 @@ TEST(constantTest, uint_and_usmallint) {
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
   code = scltMakeValueNode(&pRight, TSDB_DATA_TYPE_USMALLINT, &scltRightV);
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
-  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_AND, TSDB_DATA_TYPE_BIGINT, pLeft, pRight);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_AND, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight);
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
 
   code = scalarCalculateConstants(opNode, &res);
@@ -1266,8 +1277,8 @@ TEST(constantTest, uint_and_usmallint) {
   ASSERT_TRUE(res);
   ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
   SValueNode *v = (SValueNode *)res;
-  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_BIGINT);
-  ASSERT_EQ(v->datum.i, (int64_t)scltLeftV & (int64_t)scltRightV);
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  ASSERT_EQ(v->datum.u, (uint64_t)((int64_t)scltLeftV & (int64_t)scltRightV));
   nodesDestroyNode(res);
 }
 
@@ -1278,7 +1289,7 @@ TEST(constantTest, ubigint_and_uint) {
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
   code = scltMakeValueNode(&pRight, TSDB_DATA_TYPE_UINT, &scltRightV);
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
-  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_AND, TSDB_DATA_TYPE_BIGINT, pLeft, pRight);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_AND, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight);
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
 
   code = scalarCalculateConstants(opNode, &res);
@@ -1286,8 +1297,8 @@ TEST(constantTest, ubigint_and_uint) {
   ASSERT_TRUE(res);
   ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
   SValueNode *v = (SValueNode *)res;
-  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_BIGINT);
-  ASSERT_EQ(v->datum.i, (int64_t)scltLeftV & (int64_t)scltRightV);
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  ASSERT_EQ(v->datum.u, (uint64_t)((int64_t)scltLeftV & (int64_t)scltRightV));
   nodesDestroyNode(res);
 }
 
@@ -1298,7 +1309,7 @@ TEST(constantTest, bigint_or_double) {
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
   code = scltMakeValueNode(&pRight, TSDB_DATA_TYPE_DOUBLE, &scltRightVd);
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
-  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_OR, TSDB_DATA_TYPE_BIGINT, pLeft, pRight);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_OR, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight);
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
 
   code = scalarCalculateConstants(opNode, &res);
@@ -1306,8 +1317,8 @@ TEST(constantTest, bigint_or_double) {
   ASSERT_TRUE(res);
   ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
   SValueNode *v = (SValueNode *)res;
-  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_BIGINT);
-  ASSERT_EQ(v->datum.i, (int64_t)scltLeftV | (int64_t)scltRightVd);
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  ASSERT_EQ(v->datum.u, (uint64_t)((int64_t)scltLeftV | (int64_t)scltRightVd));
   nodesDestroyNode(res);
 }
 
@@ -1321,7 +1332,7 @@ TEST(constantTest, int_or_binary) {
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
   code = scltMakeValueNode(&pRight, TSDB_DATA_TYPE_BINARY, binaryStr);
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
-  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_OR, TSDB_DATA_TYPE_BIGINT, pLeft, pRight);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_OR, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight);
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
 
   code = scalarCalculateConstants(opNode, &res);
@@ -1329,9 +1340,723 @@ TEST(constantTest, int_or_binary) {
   ASSERT_TRUE(res);
   ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
   SValueNode *v = (SValueNode *)res;
-  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_BIGINT);
-  ASSERT_EQ(v->datum.i, scltLeftV | scltRightV);
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  ASSERT_EQ(v->datum.u, (uint64_t)(scltLeftV | scltRightV));
   nodesDestroyNode(res);
+}
+
+TEST(constantTest, int_xor_int) {
+  SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL, *res = NULL;
+  int32_t code = TSDB_CODE_SUCCESS;
+  code = scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_INT, &scltLeftV);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeValueNode(&pRight, TSDB_DATA_TYPE_INT, &scltRightV);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_XOR, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+
+  code = scalarCalculateConstants(opNode, &res);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  ASSERT_EQ(v->datum.u, (uint64_t)(int64_t)scltLeftV ^ (uint64_t)(int64_t)scltRightV);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, negative_bigint_xor_positive) {
+  SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL, *res = NULL;
+  int64_t  leftV = -1;
+  int64_t  rightV = 1;
+  int32_t  code = TSDB_CODE_SUCCESS;
+  code = scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_BIGINT, &leftV);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeValueNode(&pRight, TSDB_DATA_TYPE_BIGINT, &rightV);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_XOR, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+
+  code = scalarCalculateConstants(opNode, &res);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  ASSERT_EQ(v->datum.u, (uint64_t)~(uint64_t)0 - 1);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, bigint_lshift) {
+  SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL, *res = NULL;
+  int64_t  leftV = 1;
+  int64_t  rightV = 63;
+  int32_t  code = TSDB_CODE_SUCCESS;
+  code = scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_BIGINT, &leftV);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeValueNode(&pRight, TSDB_DATA_TYPE_BIGINT, &rightV);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_LSHIFT, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+
+  code = scalarCalculateConstants(opNode, &res);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  ASSERT_EQ(v->datum.u, 9223372036854775808ULL);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, bigint_rshift_negative_operand) {
+  SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL, *res = NULL;
+  int64_t  leftV = -1;
+  int64_t  rightV = 1;
+  int32_t  code = TSDB_CODE_SUCCESS;
+  code = scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_BIGINT, &leftV);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeValueNode(&pRight, TSDB_DATA_TYPE_BIGINT, &rightV);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_RSHIFT, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+
+  code = scalarCalculateConstants(opNode, &res);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  ASSERT_EQ(v->datum.u, 9223372036854775807ULL);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, shift_count_out_of_range) {
+  int64_t counts[] = {64, 65, 1000, -1, INT64_MIN};
+  for (int32_t i = 0; i < (int32_t)(sizeof(counts) / sizeof(counts[0])); ++i) {
+    for (int32_t op = 0; op < 2; ++op) {
+      SNode  *pLeft = NULL, *pRight = NULL, *opNode = NULL, *res = NULL;
+      int64_t leftV = 8;
+      int32_t code = TSDB_CODE_SUCCESS;
+      code = scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_BIGINT, &leftV);
+      ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+      code = scltMakeValueNode(&pRight, TSDB_DATA_TYPE_BIGINT, &counts[i]);
+      ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+      code = scltMakeOpNode(&opNode, op == 0 ? OP_TYPE_BIT_LSHIFT : OP_TYPE_BIT_RSHIFT, TSDB_DATA_TYPE_UBIGINT,
+                            pLeft, pRight);
+      ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+
+      code = scalarCalculateConstants(opNode, &res);
+      ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+      ASSERT_TRUE(res);
+      ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+      SValueNode *v = (SValueNode *)res;
+      ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+      ASSERT_EQ(v->datum.u, 0ULL);
+      nodesDestroyNode(res);
+    }
+  }
+}
+
+TEST(constantTest, bigint_bit_not) {
+  SNode *pLeft = NULL, *opNode = NULL, *res = NULL;
+  int64_t leftV = 5;
+  int32_t code = TSDB_CODE_SUCCESS;
+  code = scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_BIGINT, &leftV);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_NOT, TSDB_DATA_TYPE_UBIGINT, pLeft, NULL);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+
+  code = scalarCalculateConstants(opNode, &res);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  ASSERT_EQ(v->datum.u, 18446744073709551610ULL);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, nested_bit_not) {
+  SNode *pLeft = NULL, *opNode = NULL, *notNode = NULL, *res = NULL;
+  int64_t leftV = 5;
+  int32_t code = TSDB_CODE_SUCCESS;
+  code = scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_BIGINT, &leftV);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_NOT, TSDB_DATA_TYPE_UBIGINT, pLeft, NULL);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeOpNode(&notNode, OP_TYPE_BIT_NOT, TSDB_DATA_TYPE_UBIGINT, opNode, NULL);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+
+  code = scalarCalculateConstants(notNode, &res);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  ASSERT_EQ(v->datum.u, 5ULL);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, bit_not_double_rounds) {
+  // MySQL rounds half away from zero, so 1.9 becomes 2 before the bit operation.
+  SNode *pLeft = NULL, *opNode = NULL, *res = NULL;
+  double leftV = 1.9;
+  int32_t code = TSDB_CODE_SUCCESS;
+  code = scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_DOUBLE, &leftV);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_NOT, TSDB_DATA_TYPE_UBIGINT, pLeft, NULL);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+
+  code = scalarCalculateConstants(opNode, &res);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  ASSERT_EQ(v->datum.u, 18446744073709551613ULL);  // ~2
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, bit_op_double_round_half_away_from_zero) {
+  struct {
+    double   in;
+    uint64_t out;
+  } cases[] = {
+      {0.5, 1ULL}, {1.5, 2ULL}, {2.5, 3ULL}, {4.5, 5ULL}, {1.9, 2ULL},
+      {-0.5, (uint64_t)-1}, {-1.5, (uint64_t)-2}, {-2.5, (uint64_t)-3},
+      {-1.9, (uint64_t)-2},
+  };
+
+  for (int32_t i = 0; i < (int32_t)(sizeof(cases) / sizeof(cases[0])); ++i) {
+    SNode  *pLeft = NULL, *pRight = NULL, *opNode = NULL, *res = NULL;
+    int64_t zero = 0;
+    ASSERT_EQ(scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_DOUBLE, &cases[i].in), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeValueNode(&pRight, TSDB_DATA_TYPE_BIGINT, &zero), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_BIT_XOR, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_SUCCESS);
+    ASSERT_TRUE(res);
+    ASSERT_EQ(((SValueNode *)res)->datum.u, cases[i].out);
+    nodesDestroyNode(res);
+  }
+}
+
+TEST(constantTest, bit_op_decimal_rounds_and_clamps) {
+  // MySQL rounds exact values half away from zero and saturates out-of-range
+  // decimals to the signed 64-bit limits.
+  struct {
+    const char *literal;
+    uint8_t     precision;
+    uint8_t     scale;
+    uint64_t    out;
+  } cases[] = {
+      {"1.5", 10, 1, 2ULL},
+      {"2.5", 10, 1, 3ULL},
+      {"5.4999", 10, 4, 5ULL},
+      {"-5.5", 10, 1, (uint64_t)-6},
+      {"18446744073709551615", 30, 0, (uint64_t)INT64_MAX},
+      {"-99999999999999999999", 30, 0, (uint64_t)INT64_MIN},
+  };
+
+  for (int32_t i = 0; i < (int32_t)(sizeof(cases) / sizeof(cases[0])); ++i) {
+    Decimal128 dec = {0};
+    ASSERT_EQ(decimal128FromStr(cases[i].literal, (int32_t)strlen(cases[i].literal), cases[i].precision,
+                               cases[i].scale, &dec),
+              TSDB_CODE_SUCCESS);
+
+    SNode *pLeft = NULL, *opNode = NULL, *res = NULL;
+    ASSERT_EQ(nodesMakeNode(QUERY_NODE_VALUE, &pLeft), TSDB_CODE_SUCCESS);
+    SValueNode *pVal = (SValueNode *)pLeft;
+    pVal->node.resType.type = TSDB_DATA_TYPE_DECIMAL;
+    pVal->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_DECIMAL].bytes;
+    pVal->node.resType.precision = cases[i].precision;
+    pVal->node.resType.scale = cases[i].scale;
+    pVal->datum.p = (char *)taosMemoryMalloc(sizeof(Decimal128));
+    ASSERT_TRUE(pVal->datum.p != NULL);
+    memcpy(pVal->datum.p, &dec, sizeof(Decimal128));
+
+    ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_BIT_NOT, TSDB_DATA_TYPE_UBIGINT, pLeft, NULL), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_SUCCESS);
+    ASSERT_TRUE(res);
+    ASSERT_EQ(((SValueNode *)res)->datum.u, ~cases[i].out);
+    nodesDestroyNode(res);
+  }
+}
+
+TEST(constantTest, bit_not_null_operand) {
+  SNode *pLeft = NULL, *opNode = NULL, *res = NULL;
+  int32_t code = TSDB_CODE_SUCCESS;
+  code = scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_NULL, NULL);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_NOT, TSDB_DATA_TYPE_UBIGINT, pLeft, NULL);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+
+  code = scalarCalculateConstants(opNode, &res);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_TRUE(v->isNull);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, bit_shift_binary_operand) {
+  SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL, *res = NULL;
+  char   binaryStr[64] = {0};
+  int64_t shift = 2;
+  int32_t code = TSDB_CODE_SUCCESS;
+  (void)sprintf(&binaryStr[2], "%d", 128);
+  varDataSetLen(binaryStr, strlen(&binaryStr[2]));
+  code = scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_BINARY, binaryStr);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeValueNode(&pRight, TSDB_DATA_TYPE_BIGINT, &shift);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_LSHIFT, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+
+  code = scalarCalculateConstants(opNode, &res);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  ASSERT_EQ(v->datum.u, 512ULL);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, bit_op_res_type_ubigint) {
+  SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL;
+  int32_t code = TSDB_CODE_SUCCESS;
+  code = scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_TINYINT, &scltLeftV);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeValueNode(&pRight, TSDB_DATA_TYPE_TINYINT, &scltRightV);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_XOR, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+
+  code = scalarGetOperatorResultType((SOperatorNode *)opNode);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  ASSERT_EQ(((SOperatorNode *)opNode)->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  nodesDestroyNode(opNode);
+}
+
+TEST(constantTest, bit_not_res_type_ubigint) {
+  SNode *pLeft = NULL, *opNode = NULL;
+  int32_t code = TSDB_CODE_SUCCESS;
+  code = scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_TINYINT, &scltLeftV);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_NOT, TSDB_DATA_TYPE_UBIGINT, pLeft, NULL);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+
+  code = scalarGetOperatorResultType((SOperatorNode *)opNode);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  ASSERT_EQ(((SOperatorNode *)opNode)->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  nodesDestroyNode(opNode);
+}
+
+TEST(constantTest, arith_integer_res_type_bigint) {
+  // MySQL promotes arithmetic over two integer operands to a 64-bit integer, and
+  // the result is unsigned when either operand is unsigned. BOOL counts as an
+  // integer operand; integer division stays on DOUBLE.
+  struct {
+    int32_t       leftType;
+    int32_t       rightType;
+    EOperatorType opType;
+    int32_t       expectType;
+  } cases[] = {
+      {TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_TINYINT, OP_TYPE_ADD, TSDB_DATA_TYPE_BIGINT},
+      {TSDB_DATA_TYPE_SMALLINT, TSDB_DATA_TYPE_INT, OP_TYPE_SUB, TSDB_DATA_TYPE_BIGINT},
+      {TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_BIGINT, OP_TYPE_MULTI, TSDB_DATA_TYPE_BIGINT},
+      {TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_BIGINT, OP_TYPE_REM, TSDB_DATA_TYPE_BIGINT},
+      {TSDB_DATA_TYPE_BOOL, TSDB_DATA_TYPE_BOOL, OP_TYPE_ADD, TSDB_DATA_TYPE_BIGINT},
+      {TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_UTINYINT, OP_TYPE_ADD, TSDB_DATA_TYPE_UBIGINT},
+      {TSDB_DATA_TYPE_UINT, TSDB_DATA_TYPE_INT, OP_TYPE_MULTI, TSDB_DATA_TYPE_UBIGINT},
+      {TSDB_DATA_TYPE_UBIGINT, TSDB_DATA_TYPE_BIGINT, OP_TYPE_REM, TSDB_DATA_TYPE_UBIGINT},
+      {TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_INT, OP_TYPE_DIV, TSDB_DATA_TYPE_DOUBLE},
+      {TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_DOUBLE, OP_TYPE_ADD, TSDB_DATA_TYPE_DOUBLE},
+  };
+
+  for (int32_t i = 0; i < (int32_t)(sizeof(cases) / sizeof(cases[0])); ++i) {
+    SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL;
+    ASSERT_EQ(scltMakeValueNode(&pLeft, cases[i].leftType, &scltLeftV), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeValueNode(&pRight, cases[i].rightType, &scltRightV), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeOpNode(&opNode, cases[i].opType, TSDB_DATA_TYPE_INT, pLeft, pRight), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scalarGetOperatorResultType((SOperatorNode *)opNode), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(((SOperatorNode *)opNode)->node.resType.type, cases[i].expectType);
+    nodesDestroyNode(opNode);
+  }
+}
+
+TEST(constantTest, arith_string_operand_res_type_double) {
+  // A character operand keeps the arithmetic result on DOUBLE.
+  char   strBuf[16] = {0};
+  (void)memcpy(varDataVal(strBuf), "1", 1);
+  varDataSetLen(strBuf, 1);
+
+  SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL;
+  ASSERT_EQ(scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_VARCHAR, strBuf), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeValueNode(&pRight, TSDB_DATA_TYPE_INT, &scltRightV), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_ADD, TSDB_DATA_TYPE_DOUBLE, pLeft, pRight), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scalarGetOperatorResultType((SOperatorNode *)opNode), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(((SOperatorNode *)opNode)->node.resType.type, TSDB_DATA_TYPE_DOUBLE);
+  nodesDestroyNode(opNode);
+}
+
+TEST(constantTest, arith_integer_minus_res_type_bigint) {
+  // Unary minus on an integer operand yields a signed 64-bit value, even when the
+  // operand is unsigned.
+  int32_t types[] = {TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_UBIGINT};
+  for (int32_t i = 0; i < (int32_t)(sizeof(types) / sizeof(types[0])); ++i) {
+    SNode *pLeft = NULL, *opNode = NULL;
+    ASSERT_EQ(scltMakeValueNode(&pLeft, types[i], &scltLeftV), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_MINUS, TSDB_DATA_TYPE_INT, pLeft, NULL), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scalarGetOperatorResultType((SOperatorNode *)opNode), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(((SOperatorNode *)opNode)->node.resType.type, TSDB_DATA_TYPE_BIGINT);
+    nodesDestroyNode(opNode);
+  }
+}
+
+TEST(constantTest, arith_integer_keeps_64bit_precision) {
+  SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL, *res = NULL;
+  int64_t leftV = 9007199254740993LL;  // 2^53 + 1, not representable as DOUBLE
+  int64_t rightV = 1;
+  ASSERT_EQ(scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_BIGINT, &leftV), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeValueNode(&pRight, TSDB_DATA_TYPE_BIGINT, &rightV), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_MULTI, TSDB_DATA_TYPE_BIGINT, pLeft, pRight), TSDB_CODE_SUCCESS);
+
+  ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_BIGINT);
+  ASSERT_EQ(v->datum.i, 9007199254740993LL);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, arith_integer_overflow_reports_error) {
+  // 64-bit integer overflow must report an error instead of wrapping or falling
+  // back to DOUBLE, matching MySQL's "BIGINT value is out of range".
+  struct {
+    int64_t       leftV;
+    int64_t       rightV;
+    int32_t       leftType;
+    int32_t       rightType;
+    EOperatorType opType;
+  } cases[] = {
+      {INT64_MAX, 1, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_BIGINT, OP_TYPE_ADD},
+      {INT64_MAX, 2, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_BIGINT, OP_TYPE_MULTI},
+      {INT64_MIN, 2, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_BIGINT, OP_TYPE_SUB},
+  };
+
+  for (int32_t i = 0; i < (int32_t)(sizeof(cases) / sizeof(cases[0])); ++i) {
+    SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL, *res = NULL;
+    ASSERT_EQ(scltMakeValueNode(&pLeft, cases[i].leftType, &cases[i].leftV), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeValueNode(&pRight, cases[i].rightType, &cases[i].rightV), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeOpNode(&opNode, cases[i].opType, TSDB_DATA_TYPE_BIGINT, pLeft, pRight), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_TSC_VALUE_OUT_OF_RANGE);
+    nodesDestroyNode(opNode);
+  }
+}
+
+TEST(constantTest, arith_integer_division_stays_double) {
+  SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL, *res = NULL;
+  int64_t leftV = 5, rightV = 2;
+  ASSERT_EQ(scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_BIGINT, &leftV), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeValueNode(&pRight, TSDB_DATA_TYPE_BIGINT, &rightV), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_DIV, TSDB_DATA_TYPE_DOUBLE, pLeft, pRight), TSDB_CODE_SUCCESS);
+
+  ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_DOUBLE);
+  ASSERT_DOUBLE_EQ(v->datum.d, 2.5);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, arith_integer_remainder_sign_follows_dividend) {
+  struct {
+    int64_t leftV;
+    int64_t rightV;
+    int64_t expect;
+  } cases[] = {{-7, 3, -1}, {7, -3, 1}, {-7, -3, -1}};
+
+  for (int32_t i = 0; i < (int32_t)(sizeof(cases) / sizeof(cases[0])); ++i) {
+    SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL, *res = NULL;
+    ASSERT_EQ(scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_BIGINT, &cases[i].leftV), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeValueNode(&pRight, TSDB_DATA_TYPE_BIGINT, &cases[i].rightV), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_REM, TSDB_DATA_TYPE_BIGINT, pLeft, pRight), TSDB_CODE_SUCCESS);
+
+    ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_SUCCESS);
+    ASSERT_TRUE(res);
+    ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+    SValueNode *v = (SValueNode *)res;
+    ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_BIGINT);
+    ASSERT_EQ(v->datum.i, cases[i].expect);
+    nodesDestroyNode(res);
+  }
+}
+
+TEST(constantTest, arith_mixed_sign_negative_result_reports_error) {
+  // With one unsigned operand the exact result must be representable as an
+  // unsigned 64-bit value, so a negative exact result is out of range.
+  struct {
+    int64_t       leftV;
+    int64_t       rightV;
+    int32_t       leftType;
+    int32_t       rightType;
+    EOperatorType opType;
+  } cases[] = {
+      {-5, 3, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_UBIGINT, OP_TYPE_ADD},
+      {-5, 3, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_UBIGINT, OP_TYPE_SUB},
+      {-2, 1, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_UBIGINT, OP_TYPE_MULTI},
+      {0, 1, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_UBIGINT, OP_TYPE_SUB},
+  };
+
+  for (int32_t i = 0; i < (int32_t)(sizeof(cases) / sizeof(cases[0])); ++i) {
+    SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL, *res = NULL;
+    ASSERT_EQ(scltMakeValueNode(&pLeft, cases[i].leftType, &cases[i].leftV), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeValueNode(&pRight, cases[i].rightType, &cases[i].rightV), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeOpNode(&opNode, cases[i].opType, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_TSC_VALUE_OUT_OF_RANGE);
+    nodesDestroyNode(opNode);
+  }
+}
+
+TEST(constantTest, arith_mixed_sign_exact_values) {
+  // A mixed signed / unsigned operation is computed on the mathematical values, so
+  // -1 + 1 is exactly zero and -1 + UINT64_MAX is UINT64_MAX - 1.
+  struct {
+    int64_t  leftV;
+    int64_t  rightV;
+    uint64_t expect;
+  } cases[] = {{-1, 1, 0}, {-1, -1, 18446744073709551614ULL}};
+
+  for (int32_t i = 0; i < (int32_t)(sizeof(cases) / sizeof(cases[0])); ++i) {
+    SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL, *res = NULL;
+    ASSERT_EQ(scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_BIGINT, &cases[i].leftV), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeValueNode(&pRight, TSDB_DATA_TYPE_UBIGINT, &cases[i].rightV), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_ADD, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight), TSDB_CODE_SUCCESS);
+
+    ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_SUCCESS);
+    ASSERT_TRUE(res);
+    ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+    SValueNode *v = (SValueNode *)res;
+    ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+    ASSERT_EQ(v->datum.u, cases[i].expect);
+    nodesDestroyNode(res);
+  }
+}
+
+TEST(constantTest, arith_rem_res_type_follows_dividend) {
+  // % keeps the sign of the dividend, so only the left operand decides whether the
+  // result type is unsigned.
+  struct {
+    int32_t leftType;
+    int32_t rightType;
+    int32_t expectRem;
+    int32_t expectAdd;
+  } cases[] = {
+      {TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_UBIGINT, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_UBIGINT},
+      {TSDB_DATA_TYPE_UBIGINT, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_UBIGINT, TSDB_DATA_TYPE_UBIGINT},
+      {TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_UINT, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_UBIGINT},
+      {TSDB_DATA_TYPE_UTINYINT, TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_UBIGINT, TSDB_DATA_TYPE_UBIGINT},
+  };
+
+  for (int32_t i = 0; i < (int32_t)(sizeof(cases) / sizeof(cases[0])); ++i) {
+    for (int32_t k = 0; k < 2; ++k) {
+      EOperatorType opType = (0 == k) ? OP_TYPE_REM : OP_TYPE_ADD;
+      int32_t       expectType = (0 == k) ? cases[i].expectRem : cases[i].expectAdd;
+      SNode        *pLeft = NULL, *pRight = NULL, *opNode = NULL;
+      ASSERT_EQ(scltMakeValueNode(&pLeft, cases[i].leftType, &scltLeftV), TSDB_CODE_SUCCESS);
+      ASSERT_EQ(scltMakeValueNode(&pRight, cases[i].rightType, &scltRightV), TSDB_CODE_SUCCESS);
+      ASSERT_EQ(scltMakeOpNode(&opNode, opType, TSDB_DATA_TYPE_INT, pLeft, pRight), TSDB_CODE_SUCCESS);
+      ASSERT_EQ(scalarGetOperatorResultType((SOperatorNode *)opNode), TSDB_CODE_SUCCESS);
+      ASSERT_EQ(((SOperatorNode *)opNode)->node.resType.type, expectType);
+      nodesDestroyNode(opNode);
+    }
+  }
+}
+
+TEST(constantTest, arith_unary_minus_unsigned_reports_error) {
+  // -(UINT64_MAX - 1) does not fit in a signed 64-bit integer; the operand must be
+  // negated as a mathematical value instead of being reinterpreted as signed.
+  int64_t value = (int64_t)-2;  // bit pattern of UINT64_MAX - 1
+
+  SNode *pLeft = NULL, *opNode = NULL, *res = NULL;
+  ASSERT_EQ(scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_UBIGINT, &value), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_MINUS, TSDB_DATA_TYPE_BIGINT, pLeft, NULL), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_TSC_VALUE_OUT_OF_RANGE);
+  nodesDestroyNode(opNode);
+}
+
+static SNode *scltMakeVarBinaryValueNode(const char *data, int32_t len, int32_t dataType = TSDB_DATA_TYPE_VARBINARY) {
+  char buf[64] = {0};
+  (void)memcpy(varDataVal(buf), data, len);
+  varDataSetLen(buf, len);
+  SNode *node = NULL;
+  EXPECT_EQ(scltMakeValueNode(&node, dataType, buf), TSDB_CODE_SUCCESS);
+  return node;
+}
+
+TEST(constantTest, bit_op_varbinary_res_type) {
+  SNode *pLeft = scltMakeVarBinaryValueNode("\xF0\x0F", 2);
+  SNode *pRight = scltMakeVarBinaryValueNode("\xFF\x00", 2);
+  ASSERT_TRUE(pLeft);
+  ASSERT_TRUE(pRight);
+
+  SNode *opNode = NULL;
+  ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_BIT_XOR, TSDB_DATA_TYPE_VARBINARY, pLeft, pRight), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scalarGetOperatorResultType((SOperatorNode *)opNode), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(((SOperatorNode *)opNode)->node.resType.type, TSDB_DATA_TYPE_VARBINARY);
+  ASSERT_EQ(((SOperatorNode *)opNode)->node.resType.bytes, (int32_t)(VARSTR_HEADER_SIZE + 2));
+  nodesDestroyNode(opNode);
+}
+
+TEST(constantTest, bit_op_varbinary_and_eval) {
+  SNode *pLeft = scltMakeVarBinaryValueNode("\xF0\x0F", 2);
+  SNode *pRight = scltMakeVarBinaryValueNode("\xFF\x00", 2);
+  ASSERT_TRUE(pLeft);
+  ASSERT_TRUE(pRight);
+
+  SNode *opNode = NULL, *res = NULL;
+  ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_BIT_AND, TSDB_DATA_TYPE_VARBINARY, pLeft, pRight), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_VARBINARY);
+  ASSERT_EQ(varDataLen(v->datum.p), 2);
+  ASSERT_EQ((uint8_t)varDataVal(v->datum.p)[0], 0xF0);
+  ASSERT_EQ((uint8_t)varDataVal(v->datum.p)[1], 0x00);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, bit_op_varbinary_unequal_length) {
+  SNode *pLeft = scltMakeVarBinaryValueNode("\xF0\x0F", 2);
+  SNode *pRight = scltMakeVarBinaryValueNode("\xFF", 1);
+  ASSERT_TRUE(pLeft);
+  ASSERT_TRUE(pRight);
+
+  SNode *opNode = NULL, *res = NULL;
+  ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_BIT_AND, TSDB_DATA_TYPE_VARBINARY, pLeft, pRight), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_TSC_INVALID_OPERATION);
+  ASSERT_FALSE(res);
+}
+
+TEST(constantTest, bit_not_varbinary_eval) {
+  SNode *pLeft = scltMakeVarBinaryValueNode("\x0F\xF0", 2);
+  ASSERT_TRUE(pLeft);
+
+  SNode *opNode = NULL, *res = NULL;
+  ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_BIT_NOT, TSDB_DATA_TYPE_VARBINARY, pLeft, NULL), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_VARBINARY);
+  ASSERT_EQ(varDataLen(v->datum.p), 2);
+  ASSERT_EQ((uint8_t)varDataVal(v->datum.p)[0], 0xF0);
+  ASSERT_EQ((uint8_t)varDataVal(v->datum.p)[1], 0x0F);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, bit_shift_varbinary_eval) {
+  SNode *pLeft = scltMakeVarBinaryValueNode("\x11\x22", 2);
+  int64_t shift = 8;
+  SNode  *pRight = NULL;
+  ASSERT_TRUE(pLeft);
+  ASSERT_EQ(scltMakeValueNode(&pRight, TSDB_DATA_TYPE_BIGINT, &shift), TSDB_CODE_SUCCESS);
+
+  SNode *opNode = NULL, *res = NULL;
+  ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_BIT_LSHIFT, TSDB_DATA_TYPE_VARBINARY, pLeft, pRight), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_VARBINARY);
+  ASSERT_EQ(varDataLen(v->datum.p), 2);
+  ASSERT_EQ((uint8_t)varDataVal(v->datum.p)[0], 0x22);
+  ASSERT_EQ((uint8_t)varDataVal(v->datum.p)[1], 0x00);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, bit_op_reject_geometry) {
+  SNode *pLeft = scltMakeVarBinaryValueNode("\x01", 1, TSDB_DATA_TYPE_GEOMETRY);
+  SNode *pRight = scltMakeVarBinaryValueNode("\x01", 1, TSDB_DATA_TYPE_GEOMETRY);
+  ASSERT_TRUE(pLeft);
+  ASSERT_TRUE(pRight);
+
+  SNode *opNode = NULL;
+  ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_BIT_AND, TSDB_DATA_TYPE_VARBINARY, pLeft, pRight), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scalarGetOperatorResultType((SOperatorNode *)opNode), TSDB_CODE_TSC_INVALID_OPERATION);
+  nodesDestroyNode(opNode);
+}
+
+TEST(constantTest, bit_and_or_res_type_ubigint) {
+  int32_t opTypes[] = {OP_TYPE_BIT_AND, OP_TYPE_BIT_OR};
+  for (int32_t i = 0; i < 2; ++i) {
+    SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL;
+    ASSERT_EQ(scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_TINYINT, &scltLeftV), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeValueNode(&pRight, TSDB_DATA_TYPE_TINYINT, &scltRightV), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeOpNode(&opNode, (EOperatorType)opTypes[i], TSDB_DATA_TYPE_BIGINT, pLeft, pRight),
+              TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scalarGetOperatorResultType((SOperatorNode *)opNode), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(((SOperatorNode *)opNode)->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+    nodesDestroyNode(opNode);
+  }
+}
+
+TEST(constantTest, bit_op_timestamp_ymdhms) {
+  // MySQL converts a temporal operand to YYYYMMDDHHMMSS in the connection time
+  // zone, dropping the sub-second part.
+  int64_t tsMs = 1700965845123;  // 2023-11-26 10:30:45.123 UTC
+  int64_t zero = 0;
+  SNode  *pLeft = NULL, *pRight = NULL;
+  ASSERT_EQ(scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_TIMESTAMP, &tsMs), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeValueNode(&pRight, TSDB_DATA_TYPE_BIGINT, &zero), TSDB_CODE_SUCCESS);
+
+  SNode *opNode = NULL, *res = NULL;
+  ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_BIT_XOR, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+
+  // Build the expectation from the same local time the operator uses.
+  time_t    t = (time_t)(tsMs / 1000);
+  struct tm tm = {0};
+  char      buf[64] = {0};
+  ASSERT_NE(taosLocalTime(&t, &tm, buf, (int32_t)sizeof(buf), NULL), nullptr);
+  uint64_t expected = (uint64_t)(((int64_t)(tm.tm_year + 1900) * 100 + (tm.tm_mon + 1)) * 100 + tm.tm_mday);
+  expected = (expected * 100 + tm.tm_hour) * 100 + tm.tm_min;
+  expected = expected * 100 + tm.tm_sec;
+
+  ASSERT_EQ(v->datum.u, expected);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, bit_op_string_integer_parse) {
+  // Strings are read directly as integers: the whole 64-bit value is preserved
+  // and parsing stops at the first non-digit instead of going through DOUBLE.
+  const char *values[] = {"18446744073709551615", "1.9", "abc", "-1", " 42xyz"};
+  uint64_t    expected[] = {UINT64_MAX, 1, 0, UINT64_MAX, 42};
+  for (int32_t i = 0; i < 5; ++i) {
+    SNode *pLeft = scltMakeVarBinaryValueNode(values[i], (int32_t)strlen(values[i]), TSDB_DATA_TYPE_BINARY);
+    int64_t zero = 0;
+    SNode  *pRight = NULL;
+    ASSERT_TRUE(pLeft);
+    ASSERT_EQ(scltMakeValueNode(&pRight, TSDB_DATA_TYPE_BIGINT, &zero), TSDB_CODE_SUCCESS);
+
+    SNode *opNode = NULL, *res = NULL;
+    ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_BIT_XOR, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_SUCCESS);
+    ASSERT_TRUE(res);
+    SValueNode *v = (SValueNode *)res;
+    ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+    ASSERT_EQ(v->datum.u, expected[i]);
+    nodesDestroyNode(res);
+  }
 }
 
 TEST(constantTest, int_greater_double) {

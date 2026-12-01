@@ -632,26 +632,29 @@ class TestInterpMultiVgroup:
         expected_groups = {
             None: {()},
             "grp": {("0",), ("1",)},
-            self.COLUMN_PARTITION: {("0.0",), ("1.0",)},
+            # `c1 % 2` is an integer expression, so the partition key renders as
+            # "0"/"1" rather than "0.0"/"1.0" now that integer arithmetic keeps
+            # a 64-bit integer result instead of going through DOUBLE.
+            self.COLUMN_PARTITION: {("0",), ("1",)},
             self.MIXED_TAG_PARTITION: {
-                ("0", "0.0"),
-                ("0", "1.0"),
-                ("1", "0.0"),
-                ("1", "1.0"),
+                ("0", "0"),
+                ("0", "1"),
+                ("1", "0"),
+                ("1", "1"),
             },
             self.MIXED_TBNAME_PARTITION: {
-                ("ct0", "0.0"),
-                ("ct0", "1.0"),
-                ("ct1", "0.0"),
-                ("ct1", "1.0"),
-                ("ct2", "0.0"),
-                ("ct2", "1.0"),
-                ("ct3", "0.0"),
-                ("ct3", "1.0"),
-                ("ct4", "0.0"),
-                ("ct4", "1.0"),
-                ("ct5", "0.0"),
-                ("ct5", "1.0"),
+                ("ct0", "0"),
+                ("ct0", "1"),
+                ("ct1", "0"),
+                ("ct1", "1"),
+                ("ct2", "0"),
+                ("ct2", "1"),
+                ("ct3", "0"),
+                ("ct3", "1"),
+                ("ct4", "0"),
+                ("ct4", "1"),
+                ("ct5", "0"),
+                ("ct5", "1"),
             },
         }[partition]
         key_columns = 0 if partition is None else partition.count(",") + 1
