@@ -7171,7 +7171,7 @@ int32_t tDeserializeSRetrieveFuncReq(void *buf, int32_t bufLen, SRetrieveFuncReq
 
   for (int32_t i = 0; i < pReq->numOfFuncs; ++i) {
     char fname[TSDB_FUNC_NAME_LEN] = {0};
-    TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, fname));
+    TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, fname, sizeof(fname)));
     if (taosArrayPush(pReq->pFuncNames, fname) == NULL) {
       TAOS_CHECK_EXIT(terrno);
     }
