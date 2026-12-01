@@ -3549,9 +3549,12 @@ TEST_F(VnodeSparseRefResolveTest, TagChainPropagatesRpcFailure) {
 }
 
 TEST_F(VnodeSparseRefResolveTest, TagChainRejectsMissingResultAfterItemFailure) {
+  // The item error must reach the caller unchanged: the reader/trigger fail fast on
+  // TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST, while a generic INVALID_MSG turned into a
+  // reader retry that ended as STREAM_TASK_NOT_EXIST and masked the real cause.
   prepareTagChain();
   itemError_ = TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST;
-  EXPECT_EQ(TSDB_CODE_INVALID_MSG,
+  EXPECT_EQ(TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST,
             vnodeResolveVTableTagChain(&vnode_, kStableUid, uidTags_, tags_, 0));
   EXPECT_EQ(1, resolveRequests_);
   auto *entry = static_cast<STUidTagInfo *>(taosArrayGet(uidTags_, 0));
