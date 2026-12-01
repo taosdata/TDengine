@@ -181,6 +181,7 @@ typedef enum EOperatorType {
   OP_TYPE_MULTI,
   OP_TYPE_DIV,
   OP_TYPE_REM,
+  OP_TYPE_INT_DIV,
   // unary arithmetic operator
   OP_TYPE_MINUS = 20,
 
@@ -228,7 +229,7 @@ typedef enum EOperatorType {
 } EOperatorType;
 
 static const EOperatorType OPERATOR_ARRAY[] = {
-    OP_TYPE_ADD, OP_TYPE_SUB, OP_TYPE_MULTI, OP_TYPE_DIV, OP_TYPE_REM,
+    OP_TYPE_ADD, OP_TYPE_SUB, OP_TYPE_MULTI, OP_TYPE_DIV, OP_TYPE_REM, OP_TYPE_INT_DIV,
 
     OP_TYPE_MINUS,
 

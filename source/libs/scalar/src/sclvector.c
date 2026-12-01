@@ -1908,6 +1908,78 @@ _return:
   SCL_RET(code);
 }
 
+static int32_t vectorMathIntegerDivide(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t order) {
+  (void)order;
+  int32_t code = TSDB_CODE_SUCCESS, leftConvert = 0, rightConvert = 0;
+  SScalarParam leftDouble = {0}, rightDouble = {0};
+  SColumnInfoData *left = pLeft->columnData, *right = pRight->columnData, *output = pOut->columnData;
+  pOut->numOfRows = TMAX(pLeft->numOfRows, pRight->numOfRows);
+  SDataType doubleType = {.type = TSDB_DATA_TYPE_DOUBLE, .bytes = sizeof(double)};
+  if (IS_VAR_DATA_TYPE(left->info.type) && left->info.type != TSDB_DATA_TYPE_JSON &&
+      left->info.type != TSDB_DATA_TYPE_VARBINARY && !IS_STR_DATA_BLOB(left->info.type)) {
+    SCL_ERR_JRET(sclCreateColumnInfoData(&doubleType, pLeft->numOfRows, &leftDouble));
+    left = leftDouble.columnData;
+    leftConvert = VECTOR_DO_CONVERT;
+  }
+  if (IS_VAR_DATA_TYPE(right->info.type) && right->info.type != TSDB_DATA_TYPE_JSON &&
+      right->info.type != TSDB_DATA_TYPE_VARBINARY && !IS_STR_DATA_BLOB(right->info.type)) {
+    SCL_ERR_JRET(sclCreateColumnInfoData(&doubleType, pRight->numOfRows, &rightDouble));
+    right = rightDouble.columnData;
+    rightConvert = VECTOR_DO_CONVERT;
+  }
+  for (int32_t row = 0; row < pOut->numOfRows; ++row) {
+    int32_t li = pLeft->numOfRows == 1 ? 0 : row;
+    int32_t ri = pRight->numOfRows == 1 ? 0 : row;
+    // Check the original inputs before converting either value.
+    if (IS_HELPER_NULL(pLeft->columnData, li) || IS_HELPER_NULL(pRight->columnData, ri)) {
+      colDataSetNULL(output, row);
+      continue;
+    }
+    if (leftConvert == VECTOR_DO_CONVERT) {
+      SCL_ERR_JRET(vectorConvertSingleColImpl(pLeft, &leftDouble, NULL, li, 1));
+    }
+    if (rightConvert == VECTOR_DO_CONVERT) {
+      SCL_ERR_JRET(vectorConvertSingleColImpl(pRight, &rightDouble, NULL, ri, 1));
+    }
+    int64_t result = 0;
+    SDataType leftType = GET_COL_DATA_TYPE(left->info), rightType = GET_COL_DATA_TYPE(right->info);
+    SDataType outType = GET_COL_DATA_TYPE(output->info);
+    const void *leftData = colDataGetData(left, li), *rightData = colDataGetData(right, ri);
+    double leftJson = 0, rightJson = 0;
+    if (leftType.type == TSDB_DATA_TYPE_JSON) {
+      _getDoubleValue_fn_t getter;
+      SCL_ERR_JRET(getVectorDoubleValueFn(leftType.type, &getter));
+      // JSON values may carry NCHAR payloads, which need the charset context
+      // for multi-byte to double conversion.
+      SCL_ERR_JRET(getter(left, li, &leftJson, pLeft->charsetCxt));
+      leftType.type = TSDB_DATA_TYPE_DOUBLE;
+      leftType.bytes = sizeof(double);
+      leftData = &leftJson;
+    }
+    if (rightType.type == TSDB_DATA_TYPE_JSON) {
+      _getDoubleValue_fn_t getter;
+      SCL_ERR_JRET(getVectorDoubleValueFn(rightType.type, &getter));
+      // Mirror the left operand: pass the right operand's charset context.
+      SCL_ERR_JRET(getter(right, ri, &rightJson, pRight->charsetCxt));
+      rightType.type = TSDB_DATA_TYPE_DOUBLE;
+      rightType.bytes = sizeof(double);
+      rightData = &rightJson;
+    }
+    code = decimalOp(OP_TYPE_INT_DIV, &leftType, &rightType, &outType, leftData, rightData, &result);
+    if (code == TSDB_CODE_DIVISION_BY_ZERO) {
+      code = TSDB_CODE_SUCCESS;
+      colDataSetNULL(output, row);
+      continue;
+    }
+    SCL_ERR_JRET(code);
+    SCL_ERR_JRET(colDataSetVal(output, row, (char *)&result, false));
+  }
+_return:
+  doReleaseVec(left, leftConvert);
+  doReleaseVec(right, rightConvert);
+  SCL_RET(code);
+}
+
 int32_t vectorMathDivide(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord) {
   SColumnInfoData *pOutputCol = pOut->columnData;
   pOut->numOfRows = TMAX(pLeft->numOfRows, pRight->numOfRows);
@@ -3340,6 +3412,8 @@ _bin_scalar_fn_t getBinScalarOperatorFn(int32_t binFunctionId) {
       return vectorMathMultiply;
     case OP_TYPE_DIV:
       return vectorMathDivide;
+    case OP_TYPE_INT_DIV:
+      return vectorMathIntegerDivide;
     case OP_TYPE_REM:
       return vectorMathRemainder;
     case OP_TYPE_MINUS:

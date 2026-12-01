@@ -9,6 +9,9 @@ title: Operators
 | 2   |    +, -      | Numeric types       | Represents addition and subtraction, binary operators |
 | 3   |   \*, /      | Numeric types       | Represents multiplication and division, binary operators |
 | 4   |     %        | Numeric types       | Represents modulo operation, binary operators   |
+| 5   |    DIV       | Numeric types       | Integer division, binary operator |
+
+`N DIV M` divides the operands and truncates the quotient toward zero to a signed BIGINT. It returns NULL if either operand is NULL or the divisor is zero, and reports an error if the truncated quotient exceeds the BIGINT range. Floating-point inputs use their represented values; DECIMAL inputs retain decimal precision. `DIV` has the same precedence as `*`, `/`, and `%` and is left-associative: `7 DIV 2 * 2` is 6, while `7 DIV (2 * 2)` is 1. For example, `-5 DIV 2` is -2 and `5.5 DIV 2` is 2.
 
 The result type of an arithmetic operation is determined by its operand types:
 

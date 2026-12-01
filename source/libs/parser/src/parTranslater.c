@@ -33878,6 +33878,11 @@ static int32_t renderExtWhereNode(const SExtPrefilterCxt *pCxt, SNode *pNode,
     case QUERY_NODE_OPERATOR: {
       SOperatorNode *pOp = (SOperatorNode *)pNode;
 
+      if (pOp->opType == OP_TYPE_INT_DIV) {
+        parserDebug("prefilter: integer division cannot be safely pushed to an external source");
+        return TSDB_CODE_PAR_INTERNAL_ERROR;
+      }
+
       /* Detect timestamp comparison: one side is a TIMESTAMP column, the
        * other is a value that should be treated as an epoch timestamp for the
        * external source.  This handles the common pattern
