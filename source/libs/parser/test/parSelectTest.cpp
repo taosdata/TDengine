@@ -1281,6 +1281,55 @@ TEST_F(ParserSelectTest, condition) {
   run("SELECT * FROM t1 WHERE TBNAME like 'fda%' or TS > '2021-05-05 18:19:01.000'");
 }
 
+TEST_F(ParserSelectDdlTest, isBooleanTestSyntaxAndPrecedence) {
+  useDb("root", "test");
+
+  const char* sqls[] = {
+      "SELECT c1 FROM t1 WHERE c1 IS TRUE",
+      "SELECT c1 FROM t1 WHERE c1 IS FALSE",
+      "SELECT c1 FROM t1 WHERE c1 IS UNKNOWN",
+      "SELECT c1 FROM t1 WHERE c1 IS NOT TRUE",
+      "SELECT c1 FROM t1 WHERE c1 IS NOT FALSE",
+      "SELECT c1 FROM t1 WHERE c1 IS NOT UNKNOWN",
+  };
+  const EOperatorType expected[] = {
+      OP_TYPE_IS_TRUE, OP_TYPE_IS_FALSE, OP_TYPE_IS_UNKNOWN,
+      OP_TYPE_IS_NOT_TRUE, OP_TYPE_IS_NOT_FALSE, OP_TYPE_IS_NOT_UNKNOWN,
+  };
+  for (int32_t i = 0; i < 6; ++i) {
+    setCheckDdlFunc([&expected, i](const SQuery* pQuery, ParserStage stage) {
+      if (PARSER_STAGE_TRANSLATE != stage) return;
+      const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+      ASSERT_NE(nullptr, pSelect->pWhere);
+      ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(pSelect->pWhere));
+      EXPECT_EQ(expected[i], ((const SOperatorNode*)pSelect->pWhere)->opType);
+    });
+    run(sqls[i]);
+  }
+
+  // IS shares the same precedence tier as IS NULL, so AND binds looser than IS.
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) return;
+    const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pSelect->pWhere));
+    const auto* pAnd = (const SLogicConditionNode*)pSelect->pWhere;
+    ASSERT_EQ(LOGIC_COND_TYPE_AND, pAnd->condType);
+    const SNode* pLeft = nodesListGetNode(pAnd->pParameterList, 0);
+    const SNode* pRight = nodesListGetNode(pAnd->pParameterList, 1);
+    ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(pLeft));
+    EXPECT_EQ(OP_TYPE_IS_TRUE, ((const SOperatorNode*)pLeft)->opType);
+    ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(pRight));
+    EXPECT_EQ(OP_TYPE_IS_NOT_NULL, ((const SOperatorNode*)pRight)->opType);
+  });
+  run("SELECT c1 FROM t1 WHERE c1 IS TRUE AND c2 IS NOT NULL");
+}
+
+TEST_F(ParserSelectDdlTest, isBooleanTestUnknownRemainsNonReserved) {
+  useDb("root", "test");
+  run("SELECT c1 AS unknown FROM t1");
+  run("SELECT true, false FROM t1");
+}
+
 TEST_F(ParserSelectTest, pseudoColumn) {
   useDb("root", "test");
 
