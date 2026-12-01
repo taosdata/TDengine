@@ -1606,6 +1606,136 @@ TEST_F(MndTestSdb, 04_Encryption_Snapshot_Consistency) {
   printf("Encryption snapshot consistency test passed!\n");
 }
 
+// Shared fixture for the "key status LOADED + empty meta key" guard tests below.
+static SSdb *sdbGuardTestInit(const char *testPath, SMnode *pMnode, bool mnodeJsonEncrypted) {
+  taosRemoveDir(testPath);
+  taosMkDir(testPath);
+
+  SSdbTable table;
+  memset(&table, 0, sizeof(SSdbTable));
+  table.sdbType = SDB_USER;
+  table.keyType = SDB_KEY_BINARY;
+  table.deployFp = (SdbDeployFp)strDefault;
+  table.encodeFp = (SdbEncodeFp)strEncode;
+  table.decodeFp = (SdbDecodeFp)strDecode;
+  table.insertFp = (SdbInsertFp)strInsert;
+  table.updateFp = (SdbUpdateFp)strUpdate;
+  table.deleteFp = (SdbDeleteFp)strDelete;
+
+  SSdbOpt opt = {0};
+  pMnode->v100 = 100;
+  pMnode->v200 = 200;
+  opt.pMnode = pMnode;
+  opt.path = testPath;
+
+  SSdb *pSdb = sdbInit(&opt);
+  if (pSdb == NULL) return NULL;
+  pMnode->pSdb = pSdb;
+  if (sdbSetTable(pSdb, table) != 0 || sdbDeploy(pSdb) != 0) return NULL;
+
+  for (int32_t i = 1; i <= 3; ++i) {
+    SStrObj strObj;
+    strSetDefault(&strObj, i);
+    SSdbRaw *pRaw = strEncode(&strObj);
+    sdbSetRawStatus(pRaw, SDB_STATUS_READY);
+    if (sdbWrite(pSdb, pRaw) != 0) return NULL;
+  }
+
+  SMnodeOpt option = {0};
+  option.deploy = true;
+  option.encrypted = mnodeJsonEncrypted;
+  if (mmWriteFile(testPath, &option) != 0) return NULL;
+  pSdb->persistEncryptedFlagFp = testPersistEncryptedFlag;
+  pSdb->pMnodeForCallback = pSdb;
+  return pSdb;
+}
+
+// Regression: only data (not meta) encryption is enabled. taosk keys load fine, so
+// tsEncryptKeysStatus == LOADED, but tsMetaKey is legitimately empty and sdb.data is plaintext.
+// The snapshot write must succeed; previously it failed forever with "no encryption key exists",
+// which stalled mnode raft apply/commit.
+TEST_F(MndTestSdb, 05_Plaintext_Snapshot_When_Only_Data_Encrypted) {
+  const char *testPath = TD_TMP_DIR_PATH "mnode_test_data_only_encryption";
+
+  memset(tsMetaKey, 0, sizeof(tsMetaKey));
+  tsEncryptKeysStatus = TSDB_ENCRYPT_KEY_STAT_LOADED;
+
+  SMnode mnode = {0};
+  SSdb  *pSdb = sdbGuardTestInit(testPath, &mnode, false);
+  ASSERT_NE(pSdb, nullptr);
+
+  sdbSetApplyInfo(pSdb, 0, 0, 0);
+  sdbSetApplyInfo(pSdb, 1, 1, 1);
+  ASSERT_EQ(sdbWriteFile(pSdb, 0), 0);
+
+  EXPECT_EQ(pSdb->encrypted, false);
+  EXPECT_EQ(readMnodeJsonEncryptedFlag(testPath), false);
+
+  sdbCleanup(pSdb);
+
+  // The plaintext snapshot must be readable back without any meta key.
+  SMnode mnode2 = {0};
+  SSdb  *pSdb2 = NULL;
+  SSdbOpt opt2 = {0};
+  mnode2.v100 = 100;
+  mnode2.v200 = 200;
+  opt2.pMnode = &mnode2;
+  opt2.path = testPath;
+  pSdb2 = sdbInit(&opt2);
+  mnode2.pSdb = pSdb2;
+  ASSERT_NE(pSdb2, nullptr);
+
+  SSdbTable table;
+  memset(&table, 0, sizeof(SSdbTable));
+  table.sdbType = SDB_USER;
+  table.keyType = SDB_KEY_BINARY;
+  table.deployFp = (SdbDeployFp)strDefault;
+  table.encodeFp = (SdbEncodeFp)strEncode;
+  table.decodeFp = (SdbDecodeFp)strDecode;
+  table.insertFp = (SdbInsertFp)strInsert;
+  table.updateFp = (SdbUpdateFp)strUpdate;
+  table.deleteFp = (SdbDeleteFp)strDelete;
+  ASSERT_EQ(sdbSetTable(pSdb2, table), 0);
+  ASSERT_EQ(sdbReadFile(pSdb2), 0);
+  EXPECT_EQ(sdbGetSize(pSdb2, SDB_USER), 3);
+  sdbCleanup(pSdb2);
+
+  taosRemoveDir(testPath);
+}
+
+// The guard must still protect a cluster whose sdb IS encrypted (mnode.json encrypted=1): if the meta
+// key is missing, refuse to downgrade to plaintext and leave the previous snapshot / flag untouched.
+TEST_F(MndTestSdb, 06_Refuse_Plaintext_Snapshot_When_Sdb_Encrypted) {
+  const char *testPath = TD_TMP_DIR_PATH "mnode_test_refuse_plaintext";
+
+  memset(tsMetaKey, 0, sizeof(tsMetaKey));
+  tsEncryptKeysStatus = TSDB_ENCRYPT_KEY_STAT_LOADED;
+
+  SMnode mnode = {0};
+  SSdb  *pSdb = sdbGuardTestInit(testPath, &mnode, true);  // mnode.json says encrypted=1
+  ASSERT_NE(pSdb, nullptr);
+  ASSERT_EQ(readMnodeJsonEncryptedFlag(testPath), true);
+
+  // Case A: detected through the mnode.json flag only (pSdb->encrypted still false).
+  pSdb->encrypted = false;
+  sdbSetApplyInfo(pSdb, 0, 0, 0);
+  sdbSetApplyInfo(pSdb, 1, 1, 1);
+  EXPECT_EQ(sdbWriteFile(pSdb, 0), TSDB_CODE_DNODE_NO_ENCRYPT_KEY);
+  EXPECT_EQ(readMnodeJsonEncryptedFlag(testPath), true);  // flag must not be cleared
+
+  // Case B: detected through the in-memory flag (no readable mnode.json decision needed).
+  pSdb->encrypted = true;
+  EXPECT_EQ(sdbWriteFile(pSdb, 0), TSDB_CODE_DNODE_NO_ENCRYPT_KEY);
+  EXPECT_EQ(readMnodeJsonEncryptedFlag(testPath), true);
+
+  // Make cleanup's internal write a no-op.
+  sdbSetApplyInfo(pSdb, 1, 1, 1);
+  pSdb->commitIndex = pSdb->applyIndex;
+  sdbCleanup(pSdb);
+
+  taosRemoveDir(testPath);
+}
+
 // Load filter of SDB_COMPACT_DETAIL with the real compact tables: a detail older than 10 days is not loaded (phase 1),
 // a detail without a compact is dropped after the whole file is loaded (phase 2), sdb.data is then rewritten.
 static void cdPutCompact(SSdb *pSdb, int32_t id) {
