@@ -1696,7 +1696,20 @@ int32_t tDeserializeSMDropSmaReq(void *buf, int32_t bufLen, SMDropSmaReq *pReq) 
     if (pReq->dropStreamReq == NULL) {
       TAOS_CHECK_EXIT(terrno);
     }
-    TAOS_CHECK_EXIT(tDecodeCStrToN(&decoder, pReq->dropStreamReq, pReq->dropStreamReqLen));
+    // dropStreamReq is a serialized binary blob (SMDropStreamReq), not a C string, and it is the
+    // trailing field of the message. A zero wire length would leave the payload pointer one past
+    // the decoded region and tDecodeCStrToN() would still copy one byte from there (CWE-125);
+    // a shorter-than-declared blob would leave the tail of the buffer uninitialized while the
+    // caller copies dropStreamReqLen bytes downstream. Require an exact, non-empty length.
+    {
+      uint8_t* pStr = NULL;
+      uint32_t wireLen = 0;
+      TAOS_CHECK_EXIT(tDecodeBinary(&decoder, &pStr, &wireLen));
+      if (wireLen == 0 || wireLen != (uint32_t)pReq->dropStreamReqLen) {
+        TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      }
+      TAOS_MEMCPY(pReq->dropStreamReq, pStr, wireLen);
+    }
   }
 
   tEndDecode(&decoder);
