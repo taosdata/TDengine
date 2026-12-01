@@ -29,6 +29,74 @@ ci = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ci)
 
 
+class CTestRuntimeTest(unittest.TestCase):
+    def test_readiness_requires_write_and_readback(self):
+        replies = ["Create OK,", "Create OK,", "Insert OK,", "  42 |\nQuery OK, 1 row(s)", "Drop OK,"]
+        health = io.StringIO()
+        with patch.object(ci.subprocess, "run", side_effect=[subprocess.CompletedProcess([], 0, reply) for reply in replies]) as shell, \
+             patch.object(ci.subprocess, "Popen") as process:
+            server = process.return_value
+            server.poll.return_value = None
+            self.assertIsNone(ci.ctest_readiness_error(server, ["taos.exe"], health))
+        self.assertEqual(shell.call_count, 5)
+        self.assertIn("insert into", shell.call_args_list[2].args[0][-1])
+        self.assertIn("42", health.getvalue())
+
+    def test_readiness_does_not_accept_cli_zero_on_license_expiry(self):
+        health = io.StringIO()
+        with patch.object(ci.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "DB error: License expired [0x80000800]")) as shell, \
+             patch.object(ci.subprocess, "Popen") as process:
+            server = process.return_value
+            server.poll.return_value = None
+            self.assertIn("license expired", ci.ctest_readiness_error(server, ["taos.exe"], health))
+        shell.assert_called_once()
+        self.assertIn("0x80000800", health.getvalue())
+
+    def test_runtime_is_removed_after_server_stop_but_logs_and_existing_data_remain(self):
+        for readiness in (None, "expired", RuntimeError("readiness interrupted")):
+            with self.subTest(readiness=readiness), tempfile.TemporaryDirectory() as directory:
+                debug = Path(directory)
+                existing = debug / "ctest-taosd-1039705-existing"
+                existing.mkdir()
+                runtimes = []
+
+                def start(command, **kwargs):
+                    runtime = Path(command[2])
+                    runtimes.append(runtime)
+                    self.assertEqual(command[1], "-c")
+                    self.assertTrue(runtime.name.startswith("ctest-taosd-1039705-"))
+                    self.assertNotEqual(runtime, existing)
+                    self.assertIn(f"dataDir @{runtime / 'data'}@", (runtime / "taos.cfg").read_text())
+                    (runtime / "data").mkdir()
+                    return server
+
+                def stop():
+                    self.assertTrue((runtimes[0] / "data").is_dir())
+
+                with patch.dict(os.environ, CI_JOB_ID="1039705"), \
+                     patch.object(ci.subprocess, "Popen") as process, \
+                     patch.object(ci, "ctest_readiness_error") as probe, \
+                     patch.object(ci, "run_ctest_command", return_value=0) as ctest, \
+                     patch.object(ci, "stop_processes", side_effect=stop), \
+                     patch.object(ci, "merge_ctest_junit"), patch.object(ci, "write_ctest_failure_logs", return_value=[]):
+                    server = process.return_value
+                    process.side_effect = start
+                    if isinstance(readiness, Exception):
+                        probe.side_effect = readiness
+                        with self.assertRaisesRegex(RuntimeError, "readiness interrupted"):
+                            ci.run_ctest(debug, debug, debug)
+                        ctest.assert_not_called()
+                    else:
+                        probe.return_value = readiness
+                        self.assertEqual(ci.run_ctest(debug, debug, debug), (int(bool(readiness)), []))
+                        self.assertEqual([call.args[2] for call in ctest.call_args_list],
+                                         ["serial"] if readiness else ["parallel", "serial"])
+                    server.wait.assert_called_once_with(timeout=15)
+                    self.assertFalse(runtimes[0].exists())
+                    self.assertTrue(existing.is_dir())
+                    self.assertTrue((debug / "taosd-ctest-health.log").is_file())
+
+
 class SourceSyncTest(unittest.TestCase):
     def git(self, directory, *args):
         result = subprocess.run(["git", "-C", str(directory), *args], capture_output=True, text=True)
