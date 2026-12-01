@@ -228,6 +228,19 @@ void generateTestTables(MockCatalogService* mcs, const std::string& db) {
       .addTag("ntag1", TSDB_DATA_TYPE_INT)
       .addTag("ntag2", TSDB_DATA_TYPE_BINARY, 20)
       .done();
+
+  // "mod" remains a valid identifier after MOD became a keyword; keep a fixture
+  // with the same shape as t1 so INSERT pre-parser can be exercised against it.
+  mcs->createTableBuilder(db, "mod", TSDB_NORMAL_TABLE, 6)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(2)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("c1", TSDB_DATA_TYPE_INT)
+      .addColumn("c2", TSDB_DATA_TYPE_BINARY, 20)
+      .addColumn("c3", TSDB_DATA_TYPE_BIGINT)
+      .addColumn("c4", TSDB_DATA_TYPE_DOUBLE)
+      .addColumn("c5", TSDB_DATA_TYPE_DOUBLE)
+      .done();
 }
 
 /*

@@ -41,6 +41,16 @@ TEST_F(ParserInsertTest, singleTableSingleRowTest) {
   run("INSERT INTO t1 (ts, c1, c2, c3, c4, c5) VALUES (now, 1, 'beijing', 3, 4, 5)");
 }
 
+// MOD is a keyword for the infix remainder operator, but sql.y declares
+// "%fallback NK_ID MOD" so existing tables named mod remain usable. The INSERT
+// pre-parser re-tokenizes the table name; verify it accepts the keyword token.
+// Use run() rather than runParseOnly(): INSERT ... VALUES is handled by parseInsertSql().
+TEST_F(ParserInsertTest, keywordModTableNameTest) {
+  useDb("root", "test");
+
+  run("INSERT INTO mod VALUES (now, 1, 'beijing', 3, 4, 5)");
+}
+
 // INSERT INTO tb_name VALUES (field1_value, ...)(field1_value, ...)
 TEST_F(ParserInsertTest, singleTableMultiRowTest) {
   useDb("root", "test");

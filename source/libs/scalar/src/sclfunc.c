@@ -6703,6 +6703,15 @@ int32_t lnFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput
 }
 
 int32_t modFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  if (IS_DECIMAL_TYPE(GET_PARAM_TYPE(&pInput[0])) || IS_DECIMAL_TYPE(GET_PARAM_TYPE(&pInput[1]))) {
+    if (IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[0])) || IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[1]))) {
+      pOutput->numOfRows = TMAX(pInput[0].numOfRows, pInput[1].numOfRows);
+      colDataSetNNULL(pOutput->columnData, 0, pOutput->numOfRows);
+      return TSDB_CODE_SUCCESS;
+    }
+    // Share the operator's decimal and mixed floating-point execution paths.
+    return getBinScalarOperatorFn(OP_TYPE_REM)(&pInput[0], &pInput[1], pOutput, TSDB_ORDER_ASC);
+  }
   return doScalarFunctionUnique2(pInput, inputNum, pOutput, fmod);
 }
 

@@ -814,6 +814,18 @@ TEST(decimal, decimalOpRetType) {
   ASSERT_EQ(res.scale(), 22);
 }
 
+TEST(decimal, remainderMaxPrecisionScale) {
+  Numeric<128> divisor{38, 30, "0.3"};
+  for (const auto& value : {"1", "-1"}) {
+    Numeric<128> dividend{38, 0, value};
+    auto result = dividend % divisor;
+    ASSERT_EQ(result.prec(), 38);
+    ASSERT_EQ(result.scale(), 30);
+    checkDecimal(&result.dec(), TSDB_DATA_TYPE_DECIMAL, result.prec(), result.scale(),
+                 value[0] == '-' ? "-0.100000000000000000000000000000" : "0.100000000000000000000000000000");
+  }
+}
+
 TEST(decimal, op) {
   const char *  stra = "123.99", *strb = "456.12";
   EOperatorType op = OP_TYPE_ADD;

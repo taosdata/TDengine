@@ -2106,14 +2106,18 @@ int32_t vectorMathRemainder(SScalarParam *pLeft, SScalarParam *pRight, SScalarPa
 
       double lx = 0;
       double rx = 0;
+      // 3.0 added charset-aware string conversion through the getter context, while the
+      // MOD/remainder feature relies on fmod() semantics. Keep both: pass charsetCxt and
+      // use an exact zero divisor check. FLT_EQUAL(x, 0) uses FLT_EPSILON as an absolute
+      // tolerance, so small but valid divisors such as 1e-13 would be treated as zero.
       SCL_ERR_JRET(getVectorDoubleValueFnLeft(LEFT_COL, leftidx, &lx, pLeft->charsetCxt));
       SCL_ERR_JRET(getVectorDoubleValueFnRight(RIGHT_COL, rightidx, &rx, pRight->charsetCxt));
-      if (isnan(lx) || isinf(lx) || isnan(rx) || isinf(rx) || FLT_EQUAL(rx, 0)) {
+      if (isnan(lx) || isinf(lx) || isnan(rx) || isinf(rx) || rx == 0) {
         colDataSetNULL(pOutputCol, i);
         continue;
       }
 
-      *output = lx - ((int64_t)(lx / rx)) * rx;
+      *output = fmod(lx, rx);
     }
   }
 _return:
@@ -3504,6 +3508,7 @@ static int32_t vectorMathOpOneRowForDecimal(SScalarParam *pLeft, SScalarParam *p
             outType = GET_COL_DATA_TYPE(pOut->columnData->info);
   if (IS_HELPER_NULL(pOneRowParam->columnData, 0)) {
     colDataSetNNULL(pOut->columnData, 0, pNotOneRowParam->numOfRows);
+    return TSDB_CODE_SUCCESS;
   }
   Decimal   oneRowData = {0};
   SDataType oneRowType = outType;
@@ -3527,6 +3532,10 @@ static int32_t vectorMathOpOneRowForDecimal(SScalarParam *pLeft, SScalarParam *p
           decimalOp(op, &oneRowType, &rightType, &outType, &oneRowData, colDataGetData(pRight->columnData, i), output);
     } else {
       code = decimalOp(op, &leftType, &oneRowType, &outType, colDataGetData(pLeft->columnData, i), &oneRowData, output);
+    }
+    if (op == OP_TYPE_REM && code == TSDB_CODE_DIVISION_BY_ZERO) {
+      colDataSetNULL(pOut->columnData, i);
+      code = TSDB_CODE_SUCCESS;
     }
   }
   return code;
@@ -3564,6 +3573,10 @@ static int32_t vectorMathBinaryOpForDecimal(SScalarParam *pLeft, SScalarParam *p
       }
       code = decimalOp(op, &leftType, &rightType, &outType, colDataGetData(pLeft->columnData, i),
                        colDataGetData(pRight->columnData, i), output);
+      if (op == OP_TYPE_REM && code == TSDB_CODE_DIVISION_BY_ZERO) {
+        colDataSetNULL(pOut->columnData, i);
+        code = TSDB_CODE_SUCCESS;
+      }
     }
   } else if (pLeft->numOfRows == 1) {
     code = vectorMathOpOneRowForDecimal(pLeft, pRight, pOut, step, i, op, pLeft);

@@ -221,6 +221,7 @@ static SKeyword keywordTable[] = {
     {"MINUS",                TK_MINUS},
     {"MNODE",                TK_MNODE},
     {"MNODES",               TK_MNODES},
+    {"MOD",                  TK_MOD},
     {"MODIFY",               TK_MODIFY},
     {"MODULES",              TK_MODULES},
     {"MOUNT",                TK_MOUNT},

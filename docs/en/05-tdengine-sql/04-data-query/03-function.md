@@ -769,7 +769,7 @@ MOD(expr1, expr2)
 
 **Version**: ver-3.3.3.0
 
-**Return Type**: DOUBLE.
+**Return Type**: `DECIMAL` when one argument is `DECIMAL` and the other is an integer or `DECIMAL`, with precision and scale following the remainder operator rules. Mixing `DECIMAL` and floating-point arguments returns `DOUBLE`. Mixing `DECIMAL` and `NULL` yields the `NULL` type; otherwise, the return type is `DOUBLE`.
 
 **Applicable Data Types**: Numeric type.
 
