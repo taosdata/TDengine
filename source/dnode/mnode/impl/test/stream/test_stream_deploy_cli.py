@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 import subprocess
 import tempfile
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from stream_deploy_cli import HealthyHeartbeats, SnodeHealthScan, run_case, wait_dnode_ready
 
@@ -27,8 +27,9 @@ class DnodeReadinessTest(unittest.TestCase):
         with patch('stream_deploy_cli.time.sleep') as sleep:
             wait_dnode_ready(sql)
         self.assertEqual(sql.call_count, 6)
-        sql.assert_called_with(
-            'select status,`vnodes`,`support_vnodes` from information_schema.ins_dnodes where id=1')
+        self.assertEqual(sql.call_args_list, [call(
+            'select status,`vnodes`,`support_vnodes` from information_schema.ins_dnodes where id=1'
+        )] * 6)
         self.assertEqual(sleep.call_count, 5)
 
     def test_ready_node_does_not_sleep(self):
@@ -46,10 +47,14 @@ class DnodeReadinessTest(unittest.TestCase):
         self.assertIn(last, str(error.exception))
 
     def test_sql_failure_is_not_retried(self):
-        sql = Mock(side_effect=RuntimeError('test daemon exited with 1'))
-        with self.assertRaisesRegex(RuntimeError, 'test daemon exited with 1'):
-            wait_dnode_ready(sql)
+        error = RuntimeError('DB error: syntax error near "vnodes" [0x80002600]')
+        sql = Mock(side_effect=error)
+        with patch('stream_deploy_cli.time.sleep') as sleep:
+            with self.assertRaises(RuntimeError) as raised:
+                wait_dnode_ready(sql)
+        self.assertIs(raised.exception, error)
         sql.assert_called_once()
+        sleep.assert_not_called()
 
     def test_fixture_waits_before_snode_and_database_creation(self):
         # The single capacity check must reject offline and full nodes
@@ -65,6 +70,10 @@ class DnodeReadinessTest(unittest.TestCase):
             elif statement.startswith('show dnode 1 variables'):
                 text = '| dnode_id | name | value |\n| 1 | logDir | ./log |\n'
             elif 'information_schema.ins_dnodes' in statement:
+                self.assertEqual(
+                    statement,
+                    'select status,`vnodes`,`support_vnodes` from information_schema.ins_dnodes where id=1',
+                )
                 state, vnodes, support = states.pop(0)
                 text = self.status(state, vnodes, support)
             else:
