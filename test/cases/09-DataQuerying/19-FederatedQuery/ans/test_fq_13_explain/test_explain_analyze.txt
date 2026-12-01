@@ -1792,7 +1792,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=5 width=327619)
    InitPlan 1
-      -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=3 width=8)
+      -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=1 width=8)
 Planning Time: <TIME> ms
 Execution Time: <TIME> ms
 ---
@@ -1831,7 +1831,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=0 width=327619)
    InitPlan 1
-      -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=3 width=8)
+      -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=1 width=8)
 Planning Time: <TIME> ms
 Execution Time: <TIME> ms
 ---
@@ -1855,7 +1855,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=5 width=327619)
    InitPlan 1
-      -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=3 width=8)
+      -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=1 width=8)
 Planning Time: <TIME> ms
 Execution Time: <TIME> ms
 ---
@@ -1879,7 +1879,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=0 width=327619)
    InitPlan 1
-      -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=3 width=8)
+      -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=1 width=8)
 Planning Time: <TIME> ms
 Execution Time: <TIME> ms
 ---
@@ -2116,7 +2116,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=5 width=327619)
    InitPlan 1
-      -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=3 width=8)
+      -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=1 width=8)
 Planning Time: <TIME> ms
 Execution Time: <TIME> ms
 ---
@@ -2140,7 +2140,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=0 width=327619)
    InitPlan 1
-      -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=3 width=8)
+      -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=1 width=8)
 Planning Time: <TIME> ms
 Execution Time: <TIME> ms
 ---
@@ -8500,7 +8500,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=0 width=327619)
    InitPlan 1
-      -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=3 width=8)
+      -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=1 width=8)
 Planning Time: <TIME> ms
 Execution Time: <TIME> ms
 ---
@@ -9825,7 +9825,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_mysql.sensor (mysql) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=136 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -9839,7 +9839,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327615 input_order=unknown)
    -> Federated Scan on fq_exp_pg.sensor (postgresql) (cost=<COST> rows=5 width=327615)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65525 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -9853,7 +9853,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=5 width=327619)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65525 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -9867,7 +9867,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_mysql.sensor (mysql) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=136 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -9881,7 +9881,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327615 input_order=unknown)
    -> Federated Scan on fq_exp_pg.sensor (postgresql) (cost=<COST> rows=0 width=327615)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65525 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -9895,7 +9895,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=0 width=327619)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65525 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -10185,7 +10185,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_mysql.sensor (mysql) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=136 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -10199,7 +10199,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327615 input_order=unknown)
    -> Federated Scan on fq_exp_pg.sensor (postgresql) (cost=<COST> rows=5 width=327615)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65525 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -10213,7 +10213,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=5 width=327619)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65525 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -10227,7 +10227,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_mysql.sensor (mysql) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=136 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -10241,7 +10241,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327615 input_order=unknown)
    -> Federated Scan on fq_exp_pg.sensor (postgresql) (cost=<COST> rows=0 width=327615)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65525 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -10255,7 +10255,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=0 width=327619)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65525 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -10533,7 +10533,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_mysql.sensor (mysql) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
                -> Federated Scan on fq_exp_mysql.region_info (mysql) (cost=<COST> rows=2 width=130)
@@ -10546,7 +10546,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327615 input_order=unknown)
    -> Federated Scan on fq_exp_pg.sensor (postgresql) (cost=<COST> rows=5 width=327615)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
                -> Federated Scan on fq_exp_pg.region_info (postgresql) (cost=<COST> rows=2 width=65519)
@@ -10559,7 +10559,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=5 width=327619)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
                -> Federated Scan on fq_exp_influx.region_info (influxdb) (cost=<COST> rows=2 width=65519)
@@ -10572,7 +10572,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_mysql.sensor (mysql) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
                -> Federated Scan on fq_exp_mysql.region_info (mysql) (cost=<COST> rows=2 width=130)
@@ -10585,7 +10585,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327615 input_order=unknown)
    -> Federated Scan on fq_exp_pg.sensor (postgresql) (cost=<COST> rows=0 width=327615)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
                -> Federated Scan on fq_exp_pg.region_info (postgresql) (cost=<COST> rows=2 width=65519)
@@ -10598,7 +10598,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=0 width=327619)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
                -> Federated Scan on fq_exp_influx.region_info (influxdb) (cost=<COST> rows=2 width=65519)
@@ -10866,7 +10866,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_mysql.sensor (mysql) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
                -> Federated Scan on fq_exp_mysql.region_info (mysql) (cost=<COST> rows=2 width=130)
@@ -10879,7 +10879,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327615 input_order=unknown)
    -> Federated Scan on fq_exp_pg.sensor (postgresql) (cost=<COST> rows=5 width=327615)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
                -> Federated Scan on fq_exp_pg.region_info (postgresql) (cost=<COST> rows=2 width=65519)
@@ -10892,7 +10892,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=5 width=327619)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
                -> Federated Scan on fq_exp_influx.region_info (influxdb) (cost=<COST> rows=2 width=65519)
@@ -10905,7 +10905,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_mysql.sensor (mysql) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
                -> Federated Scan on fq_exp_mysql.region_info (mysql) (cost=<COST> rows=2 width=130)
@@ -10918,7 +10918,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327615 input_order=unknown)
    -> Federated Scan on fq_exp_pg.sensor (postgresql) (cost=<COST> rows=0 width=327615)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
                -> Federated Scan on fq_exp_pg.region_info (postgresql) (cost=<COST> rows=2 width=65519)
@@ -10931,7 +10931,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=0 width=327619)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
                -> Federated Scan on fq_exp_influx.region_info (influxdb) (cost=<COST> rows=2 width=65519)
@@ -11211,7 +11211,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_mysql.sensor (mysql) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=530 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=528 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -11225,7 +11225,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327615 input_order=unknown)
    -> Federated Scan on fq_exp_pg.sensor (postgresql) (cost=<COST> rows=5 width=327615)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=262086 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=262084 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -11239,7 +11239,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=5 width=327619)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=262086 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=262084 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -11253,7 +11253,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_mysql.sensor (mysql) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=530 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=528 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -11267,7 +11267,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327615 input_order=unknown)
    -> Federated Scan on fq_exp_pg.sensor (postgresql) (cost=<COST> rows=0 width=327615)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=262086 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=262084 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -11281,7 +11281,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=0 width=327619)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=262086 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=262084 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -11571,7 +11571,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_mysql.sensor (mysql) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=530 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=528 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -11585,7 +11585,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327615 input_order=unknown)
    -> Federated Scan on fq_exp_pg.sensor (postgresql) (cost=<COST> rows=5 width=327615)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=262086 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=262084 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -11599,7 +11599,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=5 width=327619)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=262086 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=262084 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -11613,7 +11613,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_mysql.sensor (mysql) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=530 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=528 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -11627,7 +11627,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327615 input_order=unknown)
    -> Federated Scan on fq_exp_pg.sensor (postgresql) (cost=<COST> rows=0 width=327615)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=262086 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=262084 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -11641,7 +11641,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=0 width=327619)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=262086 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=262084 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -11907,7 +11907,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_mysql.sensor (mysql) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=522 input_order=unknown)
             -> Federated Scan on fq_exp_mysql.region_info (mysql) (cost=<COST> rows=2 width=520)
 Planning Time: <TIME> ms
@@ -11919,7 +11919,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327615 input_order=unknown)
    -> Federated Scan on fq_exp_pg.sensor (postgresql) (cost=<COST> rows=5 width=327615)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=262078 input_order=unknown)
             -> Federated Scan on fq_exp_pg.region_info (postgresql) (cost=<COST> rows=2 width=262076)
 Planning Time: <TIME> ms
@@ -11931,7 +11931,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=5 width=327619)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=262078 input_order=unknown)
             -> Federated Scan on fq_exp_influx.region_info (influxdb) (cost=<COST> rows=2 width=262076)
 Planning Time: <TIME> ms
@@ -11943,7 +11943,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_mysql.sensor (mysql) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=522 input_order=unknown)
             -> Federated Scan on fq_exp_mysql.region_info (mysql) (cost=<COST> rows=2 width=520)
 Planning Time: <TIME> ms
@@ -11955,7 +11955,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327615 input_order=unknown)
    -> Federated Scan on fq_exp_pg.sensor (postgresql) (cost=<COST> rows=0 width=327615)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=262078 input_order=unknown)
             -> Federated Scan on fq_exp_pg.region_info (postgresql) (cost=<COST> rows=2 width=262076)
 Planning Time: <TIME> ms
@@ -11967,7 +11967,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=0 width=327619)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=262078 input_order=unknown)
             -> Federated Scan on fq_exp_influx.region_info (influxdb) (cost=<COST> rows=2 width=262076)
 Planning Time: <TIME> ms
@@ -12213,7 +12213,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_mysql.sensor (mysql) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=522 input_order=unknown)
             -> Federated Scan on fq_exp_mysql.region_info (mysql) (cost=<COST> rows=2 width=520)
 Planning Time: <TIME> ms
@@ -12225,7 +12225,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327615 input_order=unknown)
    -> Federated Scan on fq_exp_pg.sensor (postgresql) (cost=<COST> rows=5 width=327615)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=262078 input_order=unknown)
             -> Federated Scan on fq_exp_pg.region_info (postgresql) (cost=<COST> rows=2 width=262076)
 Planning Time: <TIME> ms
@@ -12237,7 +12237,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=5 width=327619)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=262078 input_order=unknown)
             -> Federated Scan on fq_exp_influx.region_info (influxdb) (cost=<COST> rows=2 width=262076)
 Planning Time: <TIME> ms
@@ -12249,7 +12249,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_mysql.sensor (mysql) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=522 input_order=unknown)
             -> Federated Scan on fq_exp_mysql.region_info (mysql) (cost=<COST> rows=2 width=520)
 Planning Time: <TIME> ms
@@ -12261,7 +12261,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327615 input_order=unknown)
    -> Federated Scan on fq_exp_pg.sensor (postgresql) (cost=<COST> rows=0 width=327615)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=262078 input_order=unknown)
             -> Federated Scan on fq_exp_pg.region_info (postgresql) (cost=<COST> rows=2 width=262076)
 Planning Time: <TIME> ms
@@ -12273,7 +12273,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=0 width=327619)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=262078 input_order=unknown)
             -> Federated Scan on fq_exp_influx.region_info (influxdb) (cost=<COST> rows=2 width=262076)
 Planning Time: <TIME> ms
@@ -12543,7 +12543,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_mysql.sensor (mysql) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -12557,7 +12557,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327615 input_order=unknown)
    -> Federated Scan on fq_exp_pg.sensor (postgresql) (cost=<COST> rows=5 width=327615)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -12571,7 +12571,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=5 width=327619)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -12585,7 +12585,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_mysql.sensor (mysql) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -12599,7 +12599,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327615 input_order=unknown)
    -> Federated Scan on fq_exp_pg.sensor (postgresql) (cost=<COST> rows=0 width=327615)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -12613,7 +12613,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=0 width=327619)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -12903,7 +12903,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_mysql.sensor (mysql) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -12917,7 +12917,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327615 input_order=unknown)
    -> Federated Scan on fq_exp_pg.sensor (postgresql) (cost=<COST> rows=5 width=327615)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -12931,7 +12931,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=5 width=327619)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -12945,7 +12945,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_mysql.sensor (mysql) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -12959,7 +12959,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327615 input_order=unknown)
    -> Federated Scan on fq_exp_pg.sensor (postgresql) (cost=<COST> rows=0 width=327615)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -12973,7 +12973,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=0 width=327619)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65523 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -13251,7 +13251,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_mysql.sensor (mysql) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
                -> Federated Scan on fq_exp_mysql.region_info (mysql) (cost=<COST> rows=2 width=130)
@@ -13264,7 +13264,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327615 input_order=unknown)
    -> Federated Scan on fq_exp_pg.sensor (postgresql) (cost=<COST> rows=5 width=327615)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
                -> Federated Scan on fq_exp_pg.region_info (postgresql) (cost=<COST> rows=2 width=65519)
@@ -13277,7 +13277,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=5 width=327619)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
                -> Federated Scan on fq_exp_influx.region_info (influxdb) (cost=<COST> rows=2 width=65519)
@@ -13290,7 +13290,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_mysql.sensor (mysql) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
                -> Federated Scan on fq_exp_mysql.region_info (mysql) (cost=<COST> rows=2 width=130)
@@ -13303,7 +13303,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327615 input_order=unknown)
    -> Federated Scan on fq_exp_pg.sensor (postgresql) (cost=<COST> rows=0 width=327615)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
                -> Federated Scan on fq_exp_pg.region_info (postgresql) (cost=<COST> rows=2 width=65519)
@@ -13316,7 +13316,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=0 width=327619)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
                -> Federated Scan on fq_exp_influx.region_info (influxdb) (cost=<COST> rows=2 width=65519)
@@ -13584,7 +13584,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_mysql.sensor (mysql) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
                -> Federated Scan on fq_exp_mysql.region_info (mysql) (cost=<COST> rows=2 width=130)
@@ -13597,7 +13597,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327615 input_order=unknown)
    -> Federated Scan on fq_exp_pg.sensor (postgresql) (cost=<COST> rows=5 width=327615)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
                -> Federated Scan on fq_exp_pg.region_info (postgresql) (cost=<COST> rows=2 width=65519)
@@ -13610,7 +13610,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=5 width=327619)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
                -> Federated Scan on fq_exp_influx.region_info (influxdb) (cost=<COST> rows=2 width=65519)
@@ -13623,7 +13623,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_mysql.sensor (mysql) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
                -> Federated Scan on fq_exp_mysql.region_info (mysql) (cost=<COST> rows=2 width=130)
@@ -13636,7 +13636,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327615 input_order=unknown)
    -> Federated Scan on fq_exp_pg.sensor (postgresql) (cost=<COST> rows=0 width=327615)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
                -> Federated Scan on fq_exp_pg.region_info (postgresql) (cost=<COST> rows=2 width=65519)
@@ -13649,7 +13649,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=0 width=327619)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
                -> Federated Scan on fq_exp_influx.region_info (influxdb) (cost=<COST> rows=2 width=65519)
@@ -13929,7 +13929,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_mysql.sensor (mysql) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=528 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=528 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -13943,7 +13943,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327615 input_order=unknown)
    -> Federated Scan on fq_exp_pg.sensor (postgresql) (cost=<COST> rows=5 width=327615)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=262084 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=262084 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -13957,7 +13957,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=5 width=327619)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=262084 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=262084 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -13971,7 +13971,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_mysql.sensor (mysql) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=528 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=528 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -13985,7 +13985,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327615 input_order=unknown)
    -> Federated Scan on fq_exp_pg.sensor (postgresql) (cost=<COST> rows=0 width=327615)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=262084 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=262084 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -13999,7 +13999,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=0 width=327619)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=262084 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=262084 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -14289,7 +14289,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_mysql.sensor (mysql) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=528 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=528 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -14303,7 +14303,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327615 input_order=unknown)
    -> Federated Scan on fq_exp_pg.sensor (postgresql) (cost=<COST> rows=5 width=327615)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=262084 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=262084 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -14317,7 +14317,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=5 width=327619)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=262084 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=262084 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -14331,7 +14331,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_mysql.sensor (mysql) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=528 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=528 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -14345,7 +14345,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327615 input_order=unknown)
    -> Federated Scan on fq_exp_pg.sensor (postgresql) (cost=<COST> rows=0 width=327615)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=262084 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=262084 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -14359,7 +14359,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=0 width=327619)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=262084 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=262084 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=65521 input_order=unknown)
@@ -14606,7 +14606,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=5 width=327619)
    InitPlan 1
-      -> Federated Scan on fq_exp_influx.region_info (influxdb) (cost=<COST> rows=2 width=8)
+      -> Federated Scan on fq_exp_influx.region_info (influxdb) (cost=<COST> rows=1 width=8)
 Planning Time: <TIME> ms
 Execution Time: <TIME> ms
 ---
@@ -14630,7 +14630,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=0 width=327619)
    InitPlan 1
-      -> Federated Scan on fq_exp_influx.region_info (influxdb) (cost=<COST> rows=2 width=8)
+      -> Federated Scan on fq_exp_influx.region_info (influxdb) (cost=<COST> rows=1 width=8)
 Planning Time: <TIME> ms
 Execution Time: <TIME> ms
 ---
@@ -14828,7 +14828,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=5 width=327619)
    InitPlan 1
-      -> Federated Scan on fq_exp_influx.region_info (influxdb) (cost=<COST> rows=2 width=8)
+      -> Federated Scan on fq_exp_influx.region_info (influxdb) (cost=<COST> rows=1 width=8)
 Planning Time: <TIME> ms
 Execution Time: <TIME> ms
 ---
@@ -14852,7 +14852,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=327619 input_order=unknown)
    -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=0 width=327619)
    InitPlan 1
-      -> Federated Scan on fq_exp_influx.region_info (influxdb) (cost=<COST> rows=2 width=8)
+      -> Federated Scan on fq_exp_influx.region_info (influxdb) (cost=<COST> rows=1 width=8)
 Planning Time: <TIME> ms
 Execution Time: <TIME> ms
 ---
@@ -23932,7 +23932,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_sqlserver.sensor (sqlserver) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=136 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -23946,7 +23946,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_sqlserver.sensor (sqlserver) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=136 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -23974,7 +23974,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_sqlserver.sensor (sqlserver) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=136 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -23988,7 +23988,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_sqlserver.sensor (sqlserver) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=136 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -28835,7 +28835,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=136 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -28849,7 +28849,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=136 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -28953,7 +28953,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=136 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -28967,7 +28967,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=136 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -29071,7 +29071,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=130 input_order=unknown)
@@ -29085,7 +29085,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=130 input_order=unknown)
@@ -29189,7 +29189,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=130 input_order=unknown)
@@ -29203,7 +29203,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=130 input_order=unknown)
@@ -29307,7 +29307,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=530 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=528 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -29321,7 +29321,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=530 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=528 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -29425,7 +29425,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=530 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=528 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -29439,7 +29439,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=530 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=528 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -29543,7 +29543,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=522 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=520 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=130 input_order=unknown)
@@ -29557,7 +29557,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=522 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=520 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=130 input_order=unknown)
@@ -29661,7 +29661,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=522 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=520 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=130 input_order=unknown)
@@ -29675,7 +29675,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=522 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=520 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=130 input_order=unknown)
@@ -29779,7 +29779,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -29793,7 +29793,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -29897,7 +29897,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -29911,7 +29911,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=134 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -30015,7 +30015,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=130 input_order=unknown)
@@ -30029,7 +30029,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=130 input_order=unknown)
@@ -30133,7 +30133,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=130 input_order=unknown)
@@ -30147,7 +30147,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=130 input_order=unknown)
@@ -30251,7 +30251,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=528 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=528 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -30265,7 +30265,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=528 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=528 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -30369,7 +30369,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=528 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=528 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -30383,7 +30383,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=528 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=528 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=132 input_order=unknown)
@@ -30487,7 +30487,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=520 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=520 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=130 input_order=unknown)
@@ -30501,7 +30501,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=520 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=520 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=130 input_order=unknown)
@@ -30605,7 +30605,7 @@ RESULT
 -> Projection (cost=<COST> rows=5 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=5 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=520 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=520 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=130 input_order=unknown)
@@ -30619,7 +30619,7 @@ RESULT
 -> Projection (cost=<COST> rows=0 columns=8 width=926 input_order=unknown)
    -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (cost=<COST> rows=0 width=926)
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
          -> Projection (cost=<COST> rows=2 columns=1 width=520 input_order=unknown)
             -> Projection (cost=<COST> rows=2 columns=1 width=520 input_order=unknown)
                -> Projection (cost=<COST> rows=2 columns=1 width=130 input_order=unknown)

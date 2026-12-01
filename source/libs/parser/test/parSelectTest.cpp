@@ -705,6 +705,33 @@ TEST_F(ParserSelectDdlTest, constantChecksRequireExplicitStage) {
   EXPECT_TRUE(folded);
 }
 
+TEST_F(ParserSelectDdlTest, positiveWhereMembershipAndFiniteDomains) {
+  useDb("root", "test");
+  for (const std::string type : {"bool", "tinyint", "tinyint unsigned"}) {
+    std::string left = "cast(c1 as " + type + ")";
+    std::string rhs = "(select " + left + " from t1)";
+    for (const auto& item : std::vector<std::pair<std::string, ESubQueryType>>{
+             {"select " + left + " in " + rhs + " from t1", E_SUB_QUERY_COLUMN_DEDUP_SAT},
+             {"select ts from t1 where " + left + " in " + rhs, E_SUB_QUERY_COLUMN_IN_SAT_TRUE_ONLY},
+             {"select ts from t1 where " + left + " not in " + rhs, E_SUB_QUERY_COLUMN_NOT_IN_SAT_TRUE_ONLY},
+             {"select ts from t1 where Not (" + left + " in " + rhs + ")", E_SUB_QUERY_COLUMN_DEDUP_SAT},
+             {"select ts from t1 where c1 in " + rhs, E_SUB_QUERY_COLUMN_IN_TRUE_ONLY}}) {
+      SCOPED_TRACE(item.first);
+      bool checked = false;
+      setCheckDdlFunc([&](const SQuery* query, ParserStage stage) {
+        if (stage != PARSER_STAGE_CALC_CONST) return;
+        checked = true;
+        const auto* outer = (const SSelectStmt*)query->pRoot;
+        ASSERT_EQ(1, LIST_LENGTH(outer->pSubQueries));
+        const auto* inner = (const SSelectStmt*)nodesListGetNode(outer->pSubQueries, 0);
+        EXPECT_EQ(item.second, inner->subQType);
+      });
+      run(item.first, TSDB_CODE_SUCCESS, PARSER_STAGE_CALC_CONST);
+      ASSERT_TRUE(checked);
+    }
+  }
+}
+
 TEST_F(ParserSelectDdlTest, emptyScalarSubqueryKeepsTypeAndAlias) {
   useDb("root", "test");
   bool checked = false;
@@ -972,6 +999,7 @@ TEST_F(ParserSelectDdlTest, emptyUnionBranchKeepsInSubqueryType) {
         const SNode* pSubquery = nodesListGetNode(pSelect->pSubQueries, i);
         ASSERT_EQ(QUERY_NODE_SET_OPERATOR, nodeType(pSubquery));
         const auto* pSet = (const SSetOperator*)pSubquery;
+        EXPECT_EQ(E_SUB_QUERY_COLUMN_DEDUP, pSet->subQType);
         ASSERT_NE(nullptr, pSet->pOrigSubquerySql);
         originalSql[i] = pSet->pOrigSubquerySql;
       }
@@ -992,7 +1020,7 @@ TEST_F(ParserSelectDdlTest, emptyUnionBranchKeepsInSubqueryType) {
       const SNode* pSubquery = nodesListGetNode(pSelect->pSubQueries, i);
       ASSERT_EQ(QUERY_NODE_SELECT_STMT, nodeType(pSubquery));
       const auto* pInner = (const SSelectStmt*)pSubquery;
-      EXPECT_EQ(E_SUB_QUERY_COLUMN, pInner->subQType);
+      EXPECT_EQ(E_SUB_QUERY_COLUMN_DEDUP, pInner->subQType);
       EXPECT_FALSE(pInner->isEmptyResult);
       ASSERT_NE(nullptr, pInner->pOrigSubquerySql);
       EXPECT_EQ(originalSql[i], pInner->pOrigSubquerySql);

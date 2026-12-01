@@ -22,6 +22,7 @@
 #include "planner.h"
 #include "query.h"
 #include "qwInt.h"
+#include "qwSubQPreproc.h"
 #include "qwMsg.h"
 #include "tcommon.h"
 #include "tdatablock.h"
@@ -126,50 +127,77 @@ typedef struct SLocalBlockLease {
   bool        blockIsBorrowed;
 } SLocalBlockLease;
 
-// Transfers one direct executor block to a local dispatcher. The dispatcher owns the
-// block after a successful call and uses its own block and row watermarks for backpressure.
-static int32_t qwPutLocalResultBlock(void* param, SSDataBlock* pRes, bool* pContinue) {
-  SQWTaskCtx*      ctx = param;
-  SLocalBlockLease* pLease = NULL;
-  int32_t          code = TSDB_CODE_SUCCESS;
-  int64_t          rows = 0;
-
-  if (NULL == ctx || NULL == pRes || NULL == pContinue || NULL == ctx->sinkHandle) {
-    QW_ERR_RET(TSDB_CODE_QRY_INVALID_INPUT);
+static void qwReleaseUnqueuedLocalBlock(SQWTaskCtx* ctx, SSDataBlock* block, bool borrowed, int32_t slot) {
+  if (borrowed) {
+    blockDataRecycle(block);
+  } else if (slot < 0 || qRestoreExecTaskResultBlock(ctx->taskHandle, slot, block) != TSDB_CODE_SUCCESS) {
+    blockDataDestroy(block);
   }
+}
 
-  rows = pRes->info.rows;
-
-  pLease = taosMemoryCalloc(1, sizeof(SLocalBlockLease));
-  if (NULL == pLease) {
-    blockDataRecycle(pRes);
-    QW_ERR_RET(terrno);
+// Consumes the block on success and failure. A detached executor result returns to its slot on failure.
+static int32_t qwPutLocalBlockToSink(SQWTaskCtx* ctx, SSDataBlock* block, bool borrowed, int32_t slot, bool* more) {
+  SLocalBlockLease* lease = taosMemoryCalloc(1, sizeof(*lease));
+  int32_t code = lease ? TSDB_CODE_SUCCESS : terrno;
+  int64_t rows = block->info.rows;
+  if (lease) {
+    lease->taskHandle = ctx->taskHandle;
+    lease->resultBlockIndex = slot;
+    lease->blockIsBorrowed = borrowed;
+    SInputData input = {.pData = block, .pTask = lease, .blockIsBorrowed = borrowed};
+    code = dsPutDataBlock(ctx->sinkHandle, &input, more);
   }
-
-  pLease->taskHandle = ctx->taskHandle;
-  pLease->resultBlockIndex = -1;
-  pLease->blockIsBorrowed = true;
-
-  SInputData inputData = {.pData = pRes,
-                           .pStreamDataInserterInfo = NULL,
-                           .pTask = pLease,
-                           .blockIsBorrowed = true};
-  if (!ctx->localBlockSink) {
-    QW_SINK_ENABLE_MEMPOOL(ctx);
+  if (code) {
+    taosMemoryFree(lease);
+    qwReleaseUnqueuedLocalBlock(ctx, block, borrowed, slot);
+  } else {
+    qDebug("local data put into sink, task:%p subQType:%d rows:%" PRId64 ", continue:%d",
+           ctx->taskHandle, ctx->subQType, rows, *more);
   }
-  code = dsPutDataBlock(ctx->sinkHandle, &inputData, pContinue);
-  if (!ctx->localBlockSink) {
-    QW_SINK_DISABLE_MEMPOOL(ctx);
-  }
-  if (code != TSDB_CODE_SUCCESS) {
-    taosMemoryFree(pLease);
-    blockDataDestroy(pRes);
-    qError("put local result block into sink failed, task:%p, rows:%" PRId64 ", code:%x - %s", ctx->taskHandle,
-           rows, code, tstrerror(code));
-    QW_ERR_RET(code);
-  }
+  return code;
+}
 
-  return TSDB_CODE_SUCCESS;
+int32_t qwProcessLocalBlock(SQWTaskCtx* ctx, SSDataBlock* input, bool direct, bool* more) {
+  EQWSubQPreprocAction action = QW_SUBQ_PREPROC_PASS;
+  SSDataBlock* output = NULL;
+  bool owned = false;
+  int32_t code = TSDB_CODE_SUCCESS;
+  bool outputMore = true;
+  bool inputMore = true;
+  if (ctx->pSubQPreproc) {
+    code = qwSubQPreprocProcess(ctx->pSubQPreproc, input, &action, &output, &owned);
+  }
+  if (!code && output) {
+    code = qwPutLocalBlockToSink(ctx, output, false, -1, &outputMore);
+  }
+  if (!code && (action == QW_SUBQ_PREPROC_PASS || action == QW_SUBQ_PREPROC_EMIT_AND_PASS)) {
+    int32_t slot = -1;
+    if (!direct) code = qDetachExecTaskResultBlock(ctx->taskHandle, input, &slot);
+    if (!code) code = qwPutLocalBlockToSink(ctx, input, direct, slot, &inputMore);
+  } else if (direct) {
+    blockDataRecycle(input);
+  }
+  if (!code && action == QW_SUBQ_PREPROC_EARLY_STOP) ctx->subQEarlyStop = true;
+  *more = !code && !ctx->subQEarlyStop && outputMore && inputMore;
+  return code;
+}
+
+static int32_t qwPutLocalResultBlock(void* param, SSDataBlock* input, bool* more) {
+  SQWTaskCtx* ctx = param;
+  if (!ctx || !input || !more || !ctx->sinkHandle) QW_ERR_RET(TSDB_CODE_QRY_INVALID_INPUT);
+  return qwProcessLocalBlock(ctx, input, true, more);
+}
+
+static int32_t qwPutResultBlock(QW_FPARAMS_DEF, SQWTaskCtx* ctx, DataSinkHandle sink, SSDataBlock* block, bool* qcontinue) {
+  SInputData input = {.pData = block};
+  QW_SINK_ENABLE_MEMPOOL(ctx);
+  int32_t code = dsPutDataBlock(sink, &input, qcontinue);
+  QW_SINK_DISABLE_MEMPOOL(ctx);
+  if (!code) {
+    QW_TASK_DLOG("data put into sink, subQType:%d rows:%" PRId64 ", continueExecTask:%d", ctx->subQType,
+                 block->info.rows, *qcontinue);
+  }
+  return code;
 }
 
 int32_t qwExecTask(QW_FPARAMS_DEF, SQWTaskCtx *ctx, bool *queryStop, bool processOneBlock) {
@@ -201,6 +229,12 @@ int32_t qwExecTask(QW_FPARAMS_DEF, SQWTaskCtx *ctx, bool *queryStop, bool proces
   SArray *pResList = taosArrayInit(4, POINTER_BYTES);
   if (NULL == pResList) {
     QW_ERR_RET(terrno);
+  }
+
+  bool earlyStop = false;
+  if ((QW_IS_SUBQ(ctx) || localBlockExchange || ctx->preprocExchangeChild) && !ctx->dynamicTask && !ctx->pSubQPreproc &&
+      qwSubQPreprocSupported(ctx->subQType)) {
+    QW_ERR_JRET(qwSubQPreprocCreate(ctx->subQType, &ctx->pSubQPreproc));
   }
 
   while (true) {
@@ -245,77 +279,52 @@ int32_t qwExecTask(QW_FPARAMS_DEF, SQWTaskCtx *ctx, bool *queryStop, bool proces
       }
 
       if (localBlockExchange) {
-        int64_t rows = pRes->info.rows;
-        int32_t resultBlockIndex = -1;
-        SLocalBlockLease* pLease = NULL;
-        if (!localFetch.directBlock) {
-          QW_ERR_JRET(qDetachExecTaskResultBlock(taskHandle, pRes, &resultBlockIndex));
-        }
-        pLease = taosMemoryCalloc(1, sizeof(SLocalBlockLease));
-        if (NULL == pLease) {
-          int32_t allocCode = terrno;
-          if (!localFetch.directBlock) {
-            int32_t restoreCode = qRestoreExecTaskResultBlock(taskHandle, resultBlockIndex, pRes);
-            if (restoreCode != TSDB_CODE_SUCCESS) {
-              QW_TASK_ELOG("failed to restore local exchange result block after lease allocation failure, slot:%d, "
-                           "code:%x - %s", resultBlockIndex, restoreCode, tstrerror(restoreCode));
-              blockDataDestroy(pRes);
-              QW_ERR_JRET(restoreCode);
-            }
-          } else {
-            blockDataRecycle(pRes);
-          }
-          QW_ERR_JRET(allocCode);
-        }
-        pLease->taskHandle = taskHandle;
-        pLease->resultBlockIndex = resultBlockIndex;
-        pLease->blockIsBorrowed = localFetch.directBlock;
-
-        SInputData inputData = {.pData = pRes,
-                                 .pStreamDataInserterInfo = NULL,
-                                 .pTask = pLease,
-                                 .blockIsBorrowed = localFetch.directBlock};
-        if (!localBlockExchange) {
-          QW_SINK_ENABLE_MEMPOOL(ctx);
-        }
-        code = dsPutDataBlock(sinkHandle, &inputData, &qcontinue);
-        if (!localBlockExchange) {
-          QW_SINK_DISABLE_MEMPOOL(ctx);
-        }
-
-        if (code) {
-          taosMemoryFree(pLease);
-          if (!localFetch.directBlock) {
-            int32_t restoreCode = qRestoreExecTaskResultBlock(taskHandle, resultBlockIndex, pRes);
-            if (restoreCode != TSDB_CODE_SUCCESS) {
-              QW_TASK_ELOG("failed to restore local exchange result block, slot:%d, code:%x - %s", resultBlockIndex,
-                           restoreCode, tstrerror(restoreCode));
-              blockDataDestroy(pRes);
-            }
-          } else {
-            blockDataRecycle(pRes);
-          }
-          QW_TASK_ELOG("dsPutDataBlock failed, code:%x - %s", code, tstrerror(code));
-          QW_ERR_JRET(code);
-        }
-
-        QW_TASK_DLOG("data put into sink, rows:%" PRId64 ", continueExecTask:%d", rows, qcontinue);
+        bool more = true;
+        QW_ERR_JRET(qwProcessLocalBlock(ctx, pRes, localFetch.directBlock, &more));
+        qcontinue = qcontinue && more;
+        if (ctx->subQEarlyStop) break;
       } else {
-        SInputData inputData = {.pData = pRes, .pStreamDataInserterInfo = NULL};
-        QW_SINK_ENABLE_MEMPOOL(ctx);
-        code = dsPutDataBlock(sinkHandle, &inputData, &qcontinue);
-        QW_SINK_DISABLE_MEMPOOL(ctx);
+        EQWSubQPreprocAction action = QW_SUBQ_PREPROC_PASS;
+        SSDataBlock* output = NULL;
+        bool owned = false;
+        if (ctx->pSubQPreproc) {
+          QW_ERR_JRET(qwSubQPreprocProcess(ctx->pSubQPreproc, pRes, &action, &output, &owned));
+          if (action == QW_SUBQ_PREPROC_SKIP) continue;
+        }
+        if (output) {
+          code = qwPutResultBlock(QW_FPARAMS(), ctx, sinkHandle, output, &qcontinue);
+          if (owned) blockDataDestroy(output);
+        }
+        if (!code && (action == QW_SUBQ_PREPROC_PASS || action == QW_SUBQ_PREPROC_EMIT_AND_PASS)) {
+          code = qwPutResultBlock(QW_FPARAMS(), ctx, sinkHandle, pRes, &qcontinue);
+        }
+        earlyStop = action == QW_SUBQ_PREPROC_EARLY_STOP;
 
         if (code) {
           QW_TASK_ELOG("dsPutDataBlock failed, code:%x - %s", code, tstrerror(code));
           QW_ERR_JRET(code);
         }
 
-        QW_TASK_DLOG("data put into sink, rows:%" PRId64 ", continueExecTask:%d", pRes->info.rows, qcontinue);
+        if (earlyStop) break;
       }
     }
 
-    if ((!localBlockExchange && numOfResBlock == 0) || (hasMore == false)) {
+    earlyStop = earlyStop || ctx->subQEarlyStop;
+    if (earlyStop || (!localBlockExchange && numOfResBlock == 0) || !hasMore) {
+      if (!earlyStop && ctx->pSubQPreproc) {
+        SSDataBlock* pending = NULL;
+        QW_ERR_JRET(qwSubQPreprocFlush(ctx->pSubQPreproc, &pending));
+        if (pending) {
+          if (localBlockExchange) {
+            code = qwPutLocalBlockToSink(ctx, pending, false, -1, &qcontinue);
+          } else {
+            code = qwPutResultBlock(QW_FPARAMS(), ctx, sinkHandle, pending, &qcontinue);
+            blockDataDestroy(pending);
+          }
+          QW_ERR_JRET(code);
+        }
+      }
+      qwSubQPreprocDestroy(&ctx->pSubQPreproc);
       if (!ctx->dynamicTask) {
         if (numOfResBlock == 0) {
           QW_TASK_DLOG("qExecTask end with empty res, useconds:%" PRIu64, useconds);
@@ -1639,6 +1648,11 @@ int32_t qwProcessQuery(QW_FPARAMS_DEF, SQWMsg *qwMsg, char *sql) {
     QW_ERR_JRET(TSDB_CODE_QRY_INVALID_MSG);
   }
 
+  // RPC uses a serialized sink even for a plan with a local-exchange dispatcher. Only a
+  // planner-marked child may reduce these rows. Its fetch response stays single-consumer.
+  ctx->preprocExchangeChild = !QW_IS_SUBQ(ctx) && qwSubQPreprocSupported(ctx->subQType) &&
+                              plan->localBlockExchange && plan->pNode && !plan->pNode->dynamicOp;
+
   if (plan->requiresAncestorContext &&
       (NULL == qwMsg->pCorrelation || 0 == qwMsg->pCorrelation->rootExecutionId)) {
     nodesDestroyNode((SNode*)plan);
@@ -2546,6 +2560,7 @@ int32_t qWorkerProcessLocalQuery(void *pMgmt, uint64_t sId, uint64_t qId, uint64
   ctx->needFetch = qwMsg->msgInfo.needFetch;
   ctx->queryMsgType = qwMsg->msgType;
   ctx->localExec = true;
+  ctx->subQType = qwMsg->subQType;
   ctx->explainRes = explainRes;
 
   rHandle.pMsgCb = taosMemoryCalloc(1, sizeof(SMsgCb));

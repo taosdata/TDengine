@@ -948,7 +948,7 @@ class MockCatalogServiceImpl {
     info->create_time = 0;
     // Keep parser-test ext capabilities aligned with production defaults.
     TD_ALWAYS_ASSERT(TSDB_CODE_SUCCESS == extCapInit(&info->capability));
-    TD_ALWAYS_ASSERT(TSDB_CODE_SUCCESS == extLoadDialectDefaults(sourceType, &info->capability));
+    TD_ALWAYS_ASSERT(TSDB_CODE_SUCCESS == extLoadSourceDialectDefaults(sourceType, info->options, &info->capability));
     extSources_[sourceName] = info;
   }
 
