@@ -17,7 +17,7 @@
 
 import numpy as np
 
-from lib.taosanalytics.algo.tool.param_util import to_float
+from lib.util import to_float, to_int
 
 
 def validate_contamination(value):
@@ -30,10 +30,7 @@ def validate_contamination(value):
 
 def validate_positive_int(value, name):
     """Parse value as a positive integer, raising ValueError with a clear message on failure."""
-    try:
-        result = int(value)
-    except (ValueError, TypeError):
-        raise ValueError(f"{name} must be an integer, got: {value!r}")
+    result = to_int(value, name, "a positive integer")
     if result <= 0:
         raise ValueError(f"{name} should be greater than 0")
     return result
@@ -41,10 +38,7 @@ def validate_positive_int(value, name):
 
 def validate_int_min(value, name, minimum):
     """Parse value as an integer >= minimum."""
-    try:
-        result = int(value)
-    except (ValueError, TypeError):
-        raise ValueError(f"{name} must be an integer, got: {value!r}")
+    result = to_int(value, name, f"an integer >= {minimum}")
     if result < minimum:
         raise ValueError(f"{name} should be >= {minimum}")
     return result
@@ -52,10 +46,7 @@ def validate_int_min(value, name, minimum):
 
 def validate_nonneg_int(value, name):
     """Parse value as a non-negative integer, raising ValueError with a clear message on failure."""
-    try:
-        result = int(value)
-    except (ValueError, TypeError):
-        raise ValueError(f"{name} must be an integer, got: {value!r}")
+    result = to_int(value, name, "a non-negative integer")
     if result < 0:
         raise ValueError(f"{name} must be >= 0")
     return result
