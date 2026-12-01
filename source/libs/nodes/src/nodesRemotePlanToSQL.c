@@ -3531,12 +3531,16 @@ static bool dynIsTsqlArithmeticOp(EOperatorType opType) {
          opType == OP_TYPE_DIV || opType == OP_TYPE_REM;
 }
 
-// TDengine promotes every non-decimal arithmetic result to DOUBLE; T-SQL
-// keeps the operand type, so integer + - * can overflow (8115) and / is an
-// integer division.  Cast both operands to FLOAT so the remote evaluation is
-// the same double arithmetic.  Division and modulo also map a zero divisor to
-// NULL, matching vectorMathDivide/vectorMathRemainder, instead of raising
-// error 8134.
+// T-SQL keeps the narrow operand type, so integer arithmetic can overflow it
+// (8115), `/` becomes an integer division, and `% 0` raises 8134.  Cast both
+// operands to the width TDengine uses for the result: 64-bit integers for an
+// integer result, FLOAT otherwise.  TDengine keeps integer + - * % in 64 bits
+// (BIGINT/BIGINT UNSIGNED) since v3.5.0.0, so a narrower T-SQL domain would
+// report 8115 where TDengine returns a value.
+//   <a> + <b>  ->  (CAST(<a> AS BIGINT) + CAST(<b> AS BIGINT))    integer result
+//   <a> / <b>  ->  (CAST(<a> AS FLOAT) / NULLIF(CAST(<b> AS FLOAT), 0))
+// Division and modulo also map a zero divisor to NULL, matching
+// vectorMathDivide/vectorMathRemainder, instead of raising error 8134.
 static int32_t dynAppendTsqlArithmeticExpr(SDynSQL* s, const SOperatorNode* pOp,
                                            EExtSQLDialect dialect, const SExtTableMeta* pExtMeta,
                                            const SNodesRemoteSQLCtx* pCtx) {
@@ -3549,6 +3553,12 @@ static int32_t dynAppendTsqlArithmeticExpr(SDynSQL* s, const SOperatorNode* pOp,
     case OP_TYPE_REM:   opStr = " % "; break;
     default: return TSDB_CODE_EXT_SYNTAX_UNSUPPORTED;
   }
+
+  // The result type decides the arithmetic domain.  `/` always yields DOUBLE,
+  // so it keeps the FLOAT rewrite; only + - * % can land on an integer result.
+  const bool intResult = (pOp->node.resType.type == TSDB_DATA_TYPE_BIGINT ||
+                          pOp->node.resType.type == TSDB_DATA_TYPE_UBIGINT);
+  const char* castType = intResult ? " AS BIGINT)" : " AS FLOAT)";
 
   dynSQLAppendChar(s, '(');
   if (pOp->opType == OP_TYPE_REM) {
@@ -3568,7 +3578,7 @@ static int32_t dynAppendTsqlArithmeticExpr(SDynSQL* s, const SOperatorNode* pOp,
   dynSQLAppendStr(s, "CAST(");
   int32_t code = dynAppendExpr(s, pOp->pLeft, dialect, pExtMeta, pCtx);
   if (code != TSDB_CODE_SUCCESS) return code;
-  dynSQLAppendStr(s, " AS FLOAT)");
+  dynSQLAppendStr(s, castType);
   dynSQLAppendStr(s, opStr);
   if (pOp->opType == OP_TYPE_DIV) {
     dynSQLAppendStr(s, "NULLIF(CAST(");
@@ -3579,7 +3589,7 @@ static int32_t dynAppendTsqlArithmeticExpr(SDynSQL* s, const SOperatorNode* pOp,
     dynSQLAppendStr(s, "CAST(");
     code = dynAppendExpr(s, pOp->pRight, dialect, pExtMeta, pCtx);
     if (code != TSDB_CODE_SUCCESS) return code;
-    dynSQLAppendStr(s, " AS FLOAT)");
+    dynSQLAppendStr(s, castType);
   }
   dynSQLAppendChar(s, ')');
   return s->err ? s->err : TSDB_CODE_SUCCESS;
@@ -3840,12 +3850,16 @@ static int32_t dynAppendOperatorExpr(SDynSQL* s, const SOperatorNode* pOp, EExtS
     return s->err ? s->err : TSDB_CODE_SUCCESS;
   }
 
-  // SQL Server arithmetic over non-decimal operands: TDengine evaluates in
-  // DOUBLE and maps a zero divisor to NULL.  Keep the exact double rewrite for
-  // the floating result type; decimal arithmetic is gated at plan time.
+  // SQL Server arithmetic over non-decimal operands: cast both operands to the
+  // domain TDengine computes the result in (BIGINT for an integer result,
+  // FLOAT otherwise) and map a zero divisor to NULL.  Without the rewrite a
+  // narrow T-SQL operand type would raise 8115 where TDengine returns a value.
+  // Decimal arithmetic is gated at plan time.
   if (EXT_SQL_DIALECT_SQLSERVER == dialect && dynIsTsqlArithmeticOp(pOp->opType) &&
       pOp->pLeft != NULL && pOp->pRight != NULL &&
-      dynIsFloatingType(((const SExprNode*)pOp)->resType.type)) {
+      (dynIsFloatingType(((const SExprNode*)pOp)->resType.type) ||
+       ((const SExprNode*)pOp)->resType.type == TSDB_DATA_TYPE_BIGINT ||
+       ((const SExprNode*)pOp)->resType.type == TSDB_DATA_TYPE_UBIGINT)) {
     return dynAppendTsqlArithmeticExpr(s, pOp, dialect, pExtMeta, pCtx);
   }
 
@@ -3886,15 +3900,31 @@ static int32_t dynAppendOperatorExpr(SDynSQL* s, const SOperatorNode* pOp, EExtS
     case OP_TYPE_REM:           opStr = " % ";        break;
     case OP_TYPE_BIT_AND:       opStr = " & ";        break;
     case OP_TYPE_BIT_OR:        opStr = " | ";        break;
+    case OP_TYPE_BIT_XOR:       opStr = " ^ ";        break;
+    case OP_TYPE_BIT_LSHIFT:    opStr = " << ";       break;
+    case OP_TYPE_BIT_RSHIFT:    opStr = " >> ";       break;
+    case OP_TYPE_BIT_NOT:
+      // Unary bitwise NOT: ~(expr).
+      dynSQLAppendStr(s, "(~(");
+      if (pOp->pLeft != NULL) {
+        int32_t notCode = dynAppendExpr(s, pOp->pLeft, dialect, pExtMeta, pCtx);
+        if (notCode) return notCode;
+      }
+      dynSQLAppendStr(s, "))");
+      return TSDB_CODE_SUCCESS;
     case OP_TYPE_MINUS:
-      // Unary minus: -(expr).  TDengine evaluates in DOUBLE; T-SQL keeps the
-      // operand type and would overflow on INT64_MIN.
+      // Unary minus: -(expr).  T-SQL keeps the operand type and would overflow
+      // its 32-bit domain (8115) where TDengine negates in 64 bits, so the
+      // operand is widened to the result domain first.
       if (EXT_SQL_DIALECT_SQLSERVER == dialect && pOp->pLeft != NULL &&
-          dynIsFloatingType(((const SExprNode*)pOp)->resType.type)) {
+          (dynIsFloatingType(((const SExprNode*)pOp)->resType.type) ||
+           ((const SExprNode*)pOp)->resType.type == TSDB_DATA_TYPE_BIGINT ||
+           ((const SExprNode*)pOp)->resType.type == TSDB_DATA_TYPE_UBIGINT)) {
         dynSQLAppendStr(s, "(-(CAST(");
         int32_t code = dynAppendExpr(s, pOp->pLeft, dialect, pExtMeta, pCtx);
         if (code) return code;
-        dynSQLAppendStr(s, " AS FLOAT)))");
+        dynSQLAppendStr(s, (dynIsFloatingType(((const SExprNode*)pOp)->resType.type)) ? " AS FLOAT)))"
+                                                                                     : " AS BIGINT)))");
       } else {
         dynSQLAppendStr(s, "(-(");
         int32_t code = dynAppendExpr(s, pOp->pLeft, dialect, pExtMeta, pCtx);

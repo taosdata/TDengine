@@ -55,6 +55,14 @@ const char *operatorTypeStr(EOperatorType type) {
       return "&";
     case OP_TYPE_BIT_OR:
       return "|";
+    case OP_TYPE_BIT_XOR:
+      return "^";
+    case OP_TYPE_BIT_LSHIFT:
+      return "<<";
+    case OP_TYPE_BIT_RSHIFT:
+      return ">>";
+    case OP_TYPE_BIT_NOT:
+      return "~";
     case OP_TYPE_GREATER_THAN:
       return ">";
     case OP_TYPE_GREATER_EQUAL:
@@ -262,6 +270,15 @@ int32_t nodesNodeToSQLFormat(SNode *pNode, char *buf, int32_t bufSize, int32_t *
     }
     case QUERY_NODE_OPERATOR: {
       SOperatorNode *pOpNode = (SOperatorNode *)pNode;
+      if (OP_TYPE_BIT_NOT == pOpNode->opType && NULL == pOpNode->pRight) {
+        NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, "(~"));
+        if (pOpNode->pLeft) {
+          NODES_ERR_RET(nodesNodeToSQLFormat(pOpNode->pLeft, buf, bufSize, len, true));
+        }
+        NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, ")"));
+        return TSDB_CODE_SUCCESS;
+      }
+
       NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, "("));
       if (pOpNode->pLeft) {
         NODES_ERR_RET(nodesNodeToSQLFormat(pOpNode->pLeft, buf, bufSize, len, true));

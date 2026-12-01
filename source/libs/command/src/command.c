@@ -2453,6 +2453,18 @@ static void extCapOperatorToText(EOperatorType opType, char* buf, int32_t bufLen
     case OP_TYPE_BIT_OR:
       name = "BIT_OR";
       break;
+    case OP_TYPE_BIT_XOR:
+      name = "BIT_XOR";
+      break;
+    case OP_TYPE_BIT_LSHIFT:
+      name = "BIT_LSHIFT";
+      break;
+    case OP_TYPE_BIT_RSHIFT:
+      name = "BIT_RSHIFT";
+      break;
+    case OP_TYPE_BIT_NOT:
+      name = "BIT_NOT";
+      break;
     case OP_TYPE_GREATER_THAN:
       name = "GREATER_THAN";
       break;
