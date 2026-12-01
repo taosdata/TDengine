@@ -117,7 +117,13 @@ typedef struct {
   SQuery           *pQuery;
   bool              reparseAfterExecError;
   char             *sqlStr;
+  char             *sqlOriginal;  // Bounded user text when UPDATE is rewritten to INSERT.
+  void             *sqlCharsetCxt;  // Encoding of the prepared SQL text.
   int32_t           sqlLen;
+  uint8_t          *queryBoundCols;  // Columns bound since the last accepted execution.
+  int32_t           queryBoundColCount;
+  SArray           *insertTableList;  // Tables needed to refresh reused INSERT metadata.
+  SArray           *insertDbList;  // Databases from the parsed INSERT template.
   SArray           *nodeList;
   SStmtQueryResInfo queryRes;
   bool              autoCreateTbl;
@@ -186,7 +192,8 @@ typedef struct {
 typedef struct AsyncBindParam {
   TdThreadMutex mutex;
   TdThreadCond  waitCond;
-  int8_t        asyncBindNum;
+  int32_t       asyncBindNum;
+  bool          bindInProgress;  // Protected by mutex; excludes the user callback.
 } AsyncBindParam;
 
 typedef struct {
@@ -216,6 +223,8 @@ typedef struct {
   bool             execSemWaited;
   AsyncBindParam   asyncBindParam;
   bool             asyncResultAvailable;
+  bool             queryBound;  // Current request has a successful binding not yet consumed by exec.
+  bool             insertBatchPending;  // Report each bound batch once, including background bind failures.
   SStmtStatInfo    stat;
   SArray   *pVgDataBlocksForRetry;  // SArray<SVgDataBlocks*> saved serialized data for NEED_CLIENT_HANDLE_ERROR retry
   SHashObj *pRetryTagHash;          // table name -> deep-copied tag binds used only by TABLE_NOT_EXIST retry
@@ -230,6 +239,7 @@ typedef struct {
   uint64_t wlrExecCallId;
   int64_t  wlrExecBeginMonoNs;
   uint16_t wlrExecApiType;
+  bool invalidateSchemaCache;  // Discard stale bindings after a schema retry completes.
 } STscStmt2;
 /*
 extern char *gStmtStatusStr[];
@@ -308,6 +318,7 @@ extern char *gStmt2StatusStr[];
 
 TAOS_STMT2 *stmtInit2(STscObj *taos, TAOS_STMT2_OPTION *pOptions);
 int         stmtClose2(TAOS_STMT2 *stmt);
+int32_t     stmt2WaitForExecCompletion(TAOS_STMT2 *stmt);
 int         stmtExec2(TAOS_STMT2 *stmt, int *affected_rows, const SWorkloadCallToken *wlrToken);
 int         stmtPrepare2(TAOS_STMT2 *stmt, const char *sql, unsigned long length);
 int         stmtBindLiteral2(TAOS_STMT2 *stmt);

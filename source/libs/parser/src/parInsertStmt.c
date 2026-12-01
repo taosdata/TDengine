@@ -1346,8 +1346,10 @@ int32_t qBindStmt2RowValue(void* pBlock, SArray* pCols, SSHashObj* parsedCols, T
   bool             colInOrder = true;
   int8_t           hasBlob = 0;
 
-  if (NULL == pTSchema || NULL == *pTSchema) {
+  if (pTSchema == NULL) return TSDB_CODE_INVALID_PARA;
+  if (*pTSchema == NULL) {
     *pTSchema = tBuildTSchema(pSchema, pDataBlock->pMeta->tableInfo.numOfColumns, pDataBlock->pMeta->sversion);
+    if (*pTSchema == NULL) return terrno;
   }
 
   for (int c = 0; c < boundInfo->numOfBound; ++c) {
