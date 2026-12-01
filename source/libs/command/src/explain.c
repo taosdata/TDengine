@@ -2742,7 +2742,14 @@ static int32_t qExplainResNodeToRowsImpl(SExplainResNode *pResNode, SExplainCtx 
         EXPLAIN_ROW_END();
         QRY_ERR_RET(qExplainResAppendRow(ctx, tbuf, tlen, level + 1));
 
-        if (pJoinNode->timeRangeTarget) {
+        if (pJoinNode->timeRangeTarget == HASH_JOIN_TIME_RANGE_MATCH_ONLY) {
+          // Like scan ranges, these endpoints use the timestamp column's unit.
+          EXPLAIN_ROW_NEW(level + 1,
+                          "Match Time Range: [%" PRId64 ", %" PRId64 "]",
+                          pJoinNode->timeRange.skey, pJoinNode->timeRange.ekey);
+          EXPLAIN_ROW_END();
+          QRY_ERR_RET(qExplainResAppendRow(ctx, tbuf, tlen, level + 1));
+        } else if (pJoinNode->timeRangeTarget) {
           EXPLAIN_ROW_NEW(level + 1, EXPLAIN_TABLE_TIMERANGE_FORMAT, qExplainGetTimerangeTargetStr(pJoinNode->timeRangeTarget), pJoinNode->timeRange.skey, pJoinNode->timeRange.ekey);
           EXPLAIN_ROW_END();
           QRY_ERR_RET(qExplainResAppendRow(ctx, tbuf, tlen, level + 1));

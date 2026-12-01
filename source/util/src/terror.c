@@ -543,6 +543,7 @@ TAOS_DEFINE_ERROR(TSDB_CODE_MND_SSMIGRATE_ALREADY_EXIST,  "ssmigrate already exi
 // mnode-trim
 TAOS_DEFINE_ERROR(TSDB_CODE_MND_INVALID_RETENTION_ID,     "Invalid retention id")
 TAOS_DEFINE_ERROR(TSDB_CODE_MND_TRIM_ALREADY_EXIST,       "Trim or rollup already exist")
+TAOS_DEFINE_ERROR(TSDB_CODE_MND_RETENTION_DETAIL_NOT_EXIST, "Retention detail does not exist")
 
 // mnode-role
 TAOS_DEFINE_ERROR(TSDB_CODE_MND_ROLE_ALREADY_EXIST,       "Role already exists")

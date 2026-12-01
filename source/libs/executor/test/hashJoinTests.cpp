@@ -49,6 +49,8 @@ constexpr int32_t HJT_TS_SLOT = 0;
 constexpr int32_t HJT_KEY_SLOT = 1;
 constexpr int32_t HJT_VAL_SLOT = 2;
 constexpr int32_t HJT_COL_NUM = 3;
+constexpr int32_t HJT_VARCHAR_BYTES = VARSTR_HEADER_SIZE + 1;
+constexpr int32_t HJT_WIDE_KEY_BYTES = VARSTR_HEADER_SIZE + 16 * 1024;
 
 int32_t hjtColTypes[HJT_COL_NUM] = {TSDB_DATA_TYPE_TIMESTAMP, TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_INT};
 
@@ -96,7 +98,8 @@ int32_t hjtSourceNext(SOperatorInfo* pOperator, SSDataBlock** ppRes) {
   return TSDB_CODE_SUCCESS;
 }
 
-SSDataBlock* hjtCreateBlock(int32_t blockId, const std::vector<SHjtRow>& rows) {
+SSDataBlock* hjtCreateBlock(int32_t blockId, const std::vector<SHjtRow>& rows,
+                            int32_t varcharKeyBytes) {
   SSDataBlock* pBlock = nullptr;
   int32_t code = createDataBlock(&pBlock);
   if (code != TSDB_CODE_SUCCESS || pBlock == nullptr) {
@@ -111,7 +114,11 @@ SSDataBlock* hjtCreateBlock(int32_t blockId, const std::vector<SHjtRow>& rows) {
   pBlock->info.watermark = INT64_MIN;
 
   for (int32_t i = 0; i < HJT_COL_NUM; ++i) {
-    SColumnInfoData col = createColumnInfoData(hjtColTypes[i], tDataTypes[hjtColTypes[i]].bytes, i);
+    const bool varcharKey = varcharKeyBytes > 0 && i == HJT_KEY_SLOT;
+    const int32_t type = varcharKey ? TSDB_DATA_TYPE_VARCHAR : hjtColTypes[i];
+    const int32_t bytes =
+        varcharKey ? varcharKeyBytes : tDataTypes[type].bytes;
+    SColumnInfoData col = createColumnInfoData(type, bytes, i);
     code = blockDataAppendColInfo(pBlock, &col);
     if (code != TSDB_CODE_SUCCESS) {
       ADD_FAILURE() << "blockDataAppendColInfo failed, code=" << code;
@@ -128,10 +135,28 @@ SSDataBlock* hjtCreateBlock(int32_t blockId, const std::vector<SHjtRow>& rows) {
   SColumnInfoData* pTs = static_cast<SColumnInfoData*>(taosArrayGet(pBlock->pDataBlock, HJT_TS_SLOT));
   SColumnInfoData* pKey = static_cast<SColumnInfoData*>(taosArrayGet(pBlock->pDataBlock, HJT_KEY_SLOT));
   SColumnInfoData* pVal = static_cast<SColumnInfoData*>(taosArrayGet(pBlock->pDataBlock, HJT_VAL_SLOT));
+  std::vector<char> varcharKey(varcharKeyBytes);
   for (const SHjtRow& row : rows) {
     EXPECT_EQ(colDataSetVal(pTs, pBlock->info.rows, reinterpret_cast<const char*>(&row.ts), false), TSDB_CODE_SUCCESS);
-    EXPECT_EQ(colDataSetVal(pKey, pBlock->info.rows, reinterpret_cast<const char*>(&row.key), row.keyNull),
-              TSDB_CODE_SUCCESS);
+    if (varcharKeyBytes == 0) {
+      const char* key = reinterpret_cast<const char*>(&row.key);
+      EXPECT_EQ(colDataSetVal(pKey, pBlock->info.rows, key, row.keyNull),
+                TSDB_CODE_SUCCESS);
+    } else {
+      const auto index = pBlock->info.rows;
+      if (index > 0 && !row.keyNull && !rows[index - 1].keyNull &&
+          row.key == rows[index - 1].key) {
+        EXPECT_EQ(colDataReassignVal(pKey, index, index - 1, nullptr),
+                  TSDB_CODE_SUCCESS);
+      } else {
+        const VarDataLenT len = varcharKeyBytes - VARSTR_HEADER_SIZE;
+        memcpy(varcharKey.data(), &len, sizeof(len));
+        std::fill(varcharKey.begin() + VARSTR_HEADER_SIZE, varcharKey.end(),
+                  static_cast<char>(row.key));
+        EXPECT_EQ(colDataSetVal(pKey, index, varcharKey.data(), row.keyNull),
+                  TSDB_CODE_SUCCESS);
+      }
+    }
     EXPECT_EQ(colDataSetVal(pVal, pBlock->info.rows, reinterpret_cast<const char*>(&row.value), false),
               TSDB_CODE_SUCCESS);
     pBlock->info.rows++;
@@ -140,8 +165,9 @@ SSDataBlock* hjtCreateBlock(int32_t blockId, const std::vector<SHjtRow>& rows) {
   return block.release();
 }
 
-SOperatorInfo* hjtCreateSourceOperator(int32_t blockId, const std::vector<std::vector<SHjtRow>>& blocks,
-                                       SExecTaskInfo* pTask) {
+SOperatorInfo* hjtCreateSourceOperator(
+    int32_t blockId, const std::vector<std::vector<SHjtRow>>& blocks,
+    SExecTaskInfo* pTask, int32_t varcharKeyBytes = 0) {
   SOperatorInfo* pOperator = static_cast<SOperatorInfo*>(taosMemoryCalloc(1, sizeof(SOperatorInfo)));
   if (pOperator == nullptr) {
     ADD_FAILURE() << "alloc source operator failed";
@@ -157,7 +183,7 @@ SOperatorInfo* hjtCreateSourceOperator(int32_t blockId, const std::vector<std::v
   pInfo->failAtBlock = -1;
   pInfo->failCode = TSDB_CODE_SUCCESS;
   for (const std::vector<SHjtRow>& rows : blocks) {
-    SSDataBlock* pBlock = hjtCreateBlock(blockId, rows);
+    SSDataBlock* pBlock = hjtCreateBlock(blockId, rows, varcharKeyBytes);
     if (pBlock == nullptr) return nullptr;
     pInfo->blocks.push_back(pBlock);
   }
@@ -204,27 +230,29 @@ SColumnNode* hjtCreateResultColumn(int32_t slotId) {
   return pCol;
 }
 
-SValueNode* hjtCreateIntValue(int32_t value) {
+SNode* hjtCreateResultEqualsCond(int32_t resultSlot, void* value) {
+  SColumnNode* pCol = hjtCreateResultColumn(resultSlot);
   SValueNode* pVal = nullptr;
-  EXPECT_EQ(nodesMakeNode(QUERY_NODE_VALUE, reinterpret_cast<SNode**>(&pVal)), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(nodesMakeNode(QUERY_NODE_VALUE, reinterpret_cast<SNode**>(&pVal)),
+            TSDB_CODE_SUCCESS);
   EXPECT_NE(pVal, nullptr);
-  pVal->node.resType.type = TSDB_DATA_TYPE_INT;
-  pVal->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_INT].bytes;
-  EXPECT_EQ(nodesSetValueNodeValue(pVal, &value), TSDB_CODE_SUCCESS);
+  pVal->node.resType = pCol->node.resType;
+  EXPECT_EQ(nodesSetValueNodeValue(pVal, value), TSDB_CODE_SUCCESS);
   pVal->translate = true;
-  return pVal;
-}
 
-SNode* hjtCreateRightValueEqualsCond(int32_t value) {
   SOperatorNode* pOp = nullptr;
   EXPECT_EQ(nodesMakeNode(QUERY_NODE_OPERATOR, reinterpret_cast<SNode**>(&pOp)), TSDB_CODE_SUCCESS);
   EXPECT_NE(pOp, nullptr);
   pOp->opType = OP_TYPE_EQUAL;
   pOp->node.resType.type = TSDB_DATA_TYPE_BOOL;
   pOp->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_BOOL].bytes;
-  pOp->pLeft = reinterpret_cast<SNode*>(hjtCreateResultColumn(HJT_COL_NUM + HJT_VAL_SLOT));
-  pOp->pRight = reinterpret_cast<SNode*>(hjtCreateIntValue(value));
+  pOp->pLeft = reinterpret_cast<SNode*>(pCol);
+  pOp->pRight = reinterpret_cast<SNode*>(pVal);
   return reinterpret_cast<SNode*>(pOp);
+}
+
+SNode* hjtCreateRightValueEqualsCond(int32_t value) {
+  return hjtCreateResultEqualsCond(HJT_COL_NUM + HJT_VAL_SLOT, &value);
 }
 
 void hjtAppendKey(SNodeList** ppList, int32_t blockId, int32_t slotId) {
@@ -342,6 +370,11 @@ std::string hjtCellToString(SSDataBlock* pBlock, int32_t slot, int32_t row) {
     memcpy(&value, pData, sizeof(value));
     return std::to_string(value);
   }
+  if (pCol->info.type == TSDB_DATA_TYPE_VARCHAR) {
+    VarDataLenT len = 0;
+    memcpy(&len, pData, sizeof(len));
+    return std::string(pData + VARSTR_HEADER_SIZE, len);
+  }
 
   int32_t value = 0;
   memcpy(&value, pData, sizeof(value));
@@ -359,6 +392,15 @@ std::string hjtRowToString(SSDataBlock* pBlock, int32_t row) {
   return value;
 }
 
+int32_t hjtGetNext(SOperatorInfo* op, SSDataBlock** result) {
+  if (setjmp(op->pTaskInfo->env) == 0) {
+    return op->fpSet.getNextFn(op, result);
+  }
+  ADD_FAILURE() << "unexpected longjmp, task code " << op->pTaskInfo->code;
+  *result = nullptr;
+  return op->pTaskInfo->code;
+}
+
 std::vector<std::string> hjtDrain(SOperatorInfo* pOperator, int32_t* pBlockNum) {
   constexpr int32_t kMaxResultBlocks = 10000;
   std::vector<std::string> rows;
@@ -366,7 +408,7 @@ std::vector<std::string> hjtDrain(SOperatorInfo* pOperator, int32_t* pBlockNum) 
 
   while (true) {
     SSDataBlock* pBlock = nullptr;
-    int32_t code = pOperator->fpSet.getNextFn(pOperator, &pBlock);
+    int32_t code = hjtGetNext(pOperator, &pBlock);
     EXPECT_EQ(code, TSDB_CODE_SUCCESS);
     if (code != TSDB_CODE_SUCCESS || pBlock == nullptr) {
       break;
@@ -487,16 +529,19 @@ void hjtExpectRows(const std::vector<std::string>& actual, std::vector<std::stri
   EXPECT_EQ(actual, expected);
 }
 
-void hjtExpectHashJoinJumpCode(SOperatorInfo* pJoin, SExecTaskInfo* pTask, int32_t expectedCode) {
-  SSDataBlock* pBlock = nullptr;
-  int32_t jumpCode = setjmp(pTask->env);
-  if (jumpCode == 0) {
-    int32_t code = pJoin->fpSet.getNextFn(pJoin, &pBlock);
-    FAIL() << "expected longjmp code " << expectedCode << ", returned code " << code;
-  } else {
-    EXPECT_EQ(jumpCode, expectedCode);
+void hjtExpectHashJoinJumpCode(SOperatorInfo* pJoin, SExecTaskInfo* pTask,
+                               int32_t expectedCode) {
+  ASSERT_NE(expectedCode, 0);
+  volatile bool called = false;
+  if (setjmp(pTask->env) == expectedCode) {
     EXPECT_EQ(pTask->code, expectedCode);
+    return;
   }
+  ASSERT_FALSE(called) << "unexpected longjmp code, expected " << expectedCode;
+  called = true;
+  SSDataBlock* block = nullptr;
+  const int32_t code = pJoin->fpSet.getNextFn(pJoin, &block);
+  FAIL() << "expected longjmp, getNextFn returned " << code;
 }
 
 // Failure injection is scoped to constructor calls after all test inputs exist.
@@ -583,7 +628,8 @@ TEST(HashJoinExecutor, semiTimeRangeKeepsRowsAfterExcludedPrefix) {
     ASSERT_NE(node, nullptr);
     node->timeRange.skey = 1001;
     node->timeRange.ekey = 1001;
-    node->timeRangeTarget = 3;
+    node->timeRangeTarget = HASH_JOIN_TIME_RANGE_LEFT |
+                            HASH_JOIN_TIME_RANGE_RIGHT;
     SOperatorInfo* join = nullptr;
     ASSERT_EQ(createHashJoinOperatorInfo(sources, 2, node, task, &join), TSDB_CODE_SUCCESS);
     int32_t blocks = 0;
@@ -711,6 +757,487 @@ TEST_F(HashJoinDetachedRowsTest, freesDetachedBatchWhenStoredPageIsMissing) {
   EXPECT_EQ(frees[1], 1);
   EXPECT_EQ(join.ctx.pBuildNullRows, nullptr);
   taosArrayDestroy(join.pRowBufs);
+}
+
+class HashJoinMatchRangeTest : public HashJoinDetachedRowsTest {
+ protected:
+  void createJoin(const std::vector<std::vector<SHjtRow>>& probe,
+                  const std::vector<std::vector<SHjtRow>>& build,
+                  int64_t limit = 0, SNode* filter = nullptr,
+                  int32_t varcharKeyBytes = 0) {
+    ASSERT_NO_FATAL_FAILURE(createPlan(limit, filter, varcharKeyBytes));
+    SOperatorInfo* sources[] = {
+        hjtCreateSourceOperator(HJT_LEFT_BLK_ID, probe, task, varcharKeyBytes),
+        hjtCreateSourceOperator(HJT_RIGHT_BLK_ID, build, task, varcharKeyBytes),
+    };
+    ASSERT_NO_FATAL_FAILURE(openJoin(sources));
+  }
+
+  void createPlan(int64_t limit, SNode* filter, int32_t varcharKeyBytes = 0) {
+    plan = hjtCreateHashJoinNode(JOIN_TYPE_FULL, JOIN_STYPE_OUTER, 10, 1,
+                                 limit);
+    ASSERT_NE(plan, nullptr);
+    plan->node.pConditions = filter;
+    plan->timeRange = {1000, 1000};
+    plan->timeRangeTarget = HASH_JOIN_TIME_RANGE_MATCH_ONLY;
+    if (varcharKeyBytes > 0) {
+      ASSERT_NO_FATAL_FAILURE(setVarcharKey(plan->pOnLeft, HJT_LEFT_BLK_ID,
+                                           HJT_KEY_SLOT, varcharKeyBytes));
+      ASSERT_NO_FATAL_FAILURE(setVarcharKey(plan->pOnRight, HJT_RIGHT_BLK_ID,
+                                           HJT_COL_NUM + HJT_KEY_SLOT,
+                                           varcharKeyBytes));
+    } else {
+      hjtAppendKey(&plan->pOnLeft, HJT_LEFT_BLK_ID, HJT_TS_SLOT);
+      hjtAppendKey(&plan->pOnRight, HJT_RIGHT_BLK_ID, HJT_TS_SLOT);
+    }
+
+    task = hjtCreateTaskInfo("fullHashJoinMatchRange");
+    ASSERT_NE(task, nullptr);
+  }
+
+  void openJoin(SOperatorInfo** sources) {
+    ASSERT_NE(sources[0], nullptr);
+    ASSERT_NE(sources[1], nullptr);
+    ASSERT_EQ(createHashJoinOperatorInfo(sources, 2, plan, task, &join),
+              TSDB_CODE_SUCCESS);
+    info = static_cast<SHJoinOperatorInfo*>(join->info);
+    info->finBlk->info.capacity = 3;
+    info->blkThreshold = 2;
+  }
+
+  void setVarcharKey(SNodeList* keys, int32_t blockId, int32_t resultSlot,
+                     int32_t bytes) {
+    auto* key = reinterpret_cast<SColumnNode*>(nodesListGetNode(keys, 0));
+    key->node.resType.type = TSDB_DATA_TYPE_VARCHAR;
+    key->node.resType.bytes = bytes;
+    setProjection(resultSlot, HJT_KEY_SLOT, TSDB_DATA_TYPE_VARCHAR, bytes);
+    auto* ts = reinterpret_cast<SNode*>(hjtCreateColumn(blockId, HJT_TS_SLOT));
+    ASSERT_EQ(nodesListPushFront(keys, ts), TSDB_CODE_SUCCESS);
+  }
+
+  void setProjection(int32_t resultSlot, int32_t sourceSlot, int8_t type,
+                     int32_t bytes) {
+    auto* target = reinterpret_cast<STargetNode*>(
+        nodesListGetNode(plan->pTargets, resultSlot));
+    auto* column = reinterpret_cast<SColumnNode*>(target->pExpr);
+    column->slotId = sourceSlot;
+    column->node.resType.type = type;
+    column->node.resType.bytes = bytes;
+    auto* desc = plan->node.pOutputDataBlockDesc;
+    auto* slot = reinterpret_cast<SSlotDescNode*>(
+        nodesListGetNode(desc->pSlots, resultSlot));
+    desc->totalRowSize = desc->totalRowSize - slot->dataType.bytes + bytes;
+    desc->outputRowSize = desc->outputRowSize - slot->dataType.bytes + bytes;
+    slot->dataType = column->node.resType;
+  }
+
+  void checkWideBuildKeys(bool projectKey, bool distinct) {
+    constexpr int32_t keyBytes = HJT_WIDE_KEY_BYTES;
+    constexpr int32_t keyLen = keyBytes - VARSTR_HEADER_SIZE;
+    const int32_t blockRows = distinct ? 64 : 1024;
+    const int32_t rowCount = 2 * blockRows;
+    constexpr int32_t buildKeySlot = HJT_COL_NUM + HJT_KEY_SLOT;
+    constexpr int32_t buildIdSlot = HJT_COL_NUM + HJT_VAL_SLOT;
+    ASSERT_NO_FATAL_FAILURE(createPlan(0, nullptr, keyBytes));
+    if (!projectKey) {
+      setProjection(buildKeySlot, HJT_VAL_SLOT, TSDB_DATA_TYPE_INT,
+                    sizeof(int32_t));
+    }
+
+    std::vector<std::vector<SHjtRow>> build(2);
+    for (int32_t id = 0; id < rowCount; ++id) {
+      build[id / blockRows].push_back({1001, distinct ? id : 'x', id, false});
+    }
+    SOperatorInfo* sources[] = {
+        hjtCreateSourceOperator(HJT_LEFT_BLK_ID, {}, task, keyBytes),
+        hjtCreateSourceOperator(HJT_RIGHT_BLK_ID, build, task, keyBytes),
+    };
+    ASSERT_NO_FATAL_FAILURE(openJoin(sources));
+
+    size_t tableBytes = 0;
+    std::vector<bool> seen(rowCount);
+    int32_t rows = 0;
+    while (true) {
+      SSDataBlock* result = nullptr;
+      ASSERT_EQ(hjtGetNext(join, &result), TSDB_CODE_SUCCESS);
+      if (result == nullptr) {
+        break;
+      }
+      if (rows == 0) {
+        const int32_t expectedKeys = projectKey ? (distinct ? rowCount : 1) : 0;
+        EXPECT_EQ(tSimpleHashGetSize(info->pUnmatchedVarKeys), expectedKeys);
+        if (projectKey && distinct) {
+          void* entry = nullptr;
+          int32_t bucket = 0;
+          int32_t previous = -1;
+          int32_t occupied = 0;
+          while ((entry = tSimpleHashIterate(info->pUnmatchedVarKeys, entry,
+                                             &bucket)) != nullptr) {
+            if (bucket != previous) ++occupied;
+            previous = bucket;
+          }
+          EXPECT_GE(occupied, expectedKeys / 4);
+        }
+        tableBytes = tSimpleHashGetMemSize(info->pKeyHash) +
+                     tSimpleHashGetMemSize(info->pUnmatchedVarKeys);
+      }
+      auto* idCol = static_cast<SColumnInfoData*>(
+          taosArrayGet(result->pDataBlock, buildIdSlot));
+      for (int32_t i = 0; i < result->info.rows; ++i) {
+        ASSERT_FALSE(colDataIsNull_s(idCol, i));
+        int32_t id = 0;
+        memcpy(&id, colDataGetData(idCol, i), sizeof(id));
+        ASSERT_GE(id, 0);
+        ASSERT_LT(id, rowCount);
+        ASSERT_FALSE(seen[id]);
+        seen[id] = true;
+        ++rows;
+        EXPECT_EQ(hjtCellToString(result, HJT_TS_SLOT, i), "NULL");
+        EXPECT_EQ(hjtCellToString(result, buildKeySlot, i),
+                  projectKey ? std::string(keyLen, distinct ? id : 'x')
+                             : std::to_string(id));
+      }
+    }
+    EXPECT_EQ(rows, rowCount);
+
+    // Rows fit in one page. Only projected distinct keys own string payloads.
+    const uint64_t keyCount = projectKey ? (distinct ? rowCount : 1) : 0;
+    const uint64_t peakBudget = HASH_JOIN_DEFAULT_PAGE_SIZE + tableBytes +
+                                rowCount * sizeof(SBufRowInfo) +
+                                keyCount * keyBytes;
+    EXPECT_LE(info->execInfo.hashMemPeakBytes, peakBudget);
+    if (!projectKey) {
+      ASSERT_EQ(taosArrayGetSize(info->pRowBufs), 1u);
+      auto* page = static_cast<SBufPageInfo*>(taosArrayGet(info->pRowBufs, 0));
+      // Each row uses two bitmaps, its timestamp and two ID output slots.
+      const int32_t rowBytes = BitmapLen(info->pBuild->keyNum) +
+                               info->pBuild->valBitMapSize + sizeof(int64_t) +
+                               2 * sizeof(int32_t);
+      EXPECT_LE(page->offset, rowCount * rowBytes);
+    }
+  }
+
+  void TearDown() override {
+    if (join != nullptr) {
+      destroyOperator(join);
+    }
+    nodesDestroyNode(reinterpret_cast<SNode*>(plan));
+    taosMemoryFree(task);
+    HashJoinDetachedRowsTest::TearDown();
+  }
+
+  SHashJoinPhysiNode* plan = nullptr;
+  SExecTaskInfo* task = nullptr;
+  SOperatorInfo* join = nullptr;
+  SHJoinOperatorInfo* info = nullptr;
+};
+
+class HashJoinPrefixTest
+    : public HashJoinMatchRangeTest,
+      public testing::WithParamInterface<std::pair<EJoinType, EJoinSubType>> {};
+
+TEST_P(HashJoinPrefixTest, resumesExcludedPrefixAtCapacity) {
+  ASSERT_NO_FATAL_FAILURE(createPlan(0, nullptr));
+  plan->joinType = GetParam().first;
+  plan->subType = GetParam().second;
+  if (plan->joinType == JOIN_TYPE_LEFT) {
+    plan->timeRangeTarget = HASH_JOIN_TIME_RANGE_LEFT;
+  }
+
+  std::vector<SHjtRow> probe;
+  std::vector<std::string> expected;
+  for (int32_t id = 1; id <= 6; ++id) {
+    probe.push_back({990, 1, id, false});
+    expected.push_back("990|1|" + std::to_string(id) + "|NULL|NULL|NULL");
+  }
+  probe.push_back({1000, 2, 7, false});
+  probe.push_back({1000, 3, 8, false});
+  expected.push_back("1000|2|7|NULL|NULL|NULL");
+  if (plan->subType != JOIN_STYPE_ANTI) {
+    expected.push_back("1000|3|8|1000|3|9");
+  }
+  SOperatorInfo* sources[] = {
+      hjtCreateSourceOperator(HJT_LEFT_BLK_ID, {probe}, task),
+      hjtCreateSourceOperator(HJT_RIGHT_BLK_ID, {{{1000, 3, 9, false}}}, task),
+  };
+  ASSERT_NO_FATAL_FAILURE(openJoin(sources));
+  int32_t blocks = 0;
+  hjtExpectRows(hjtDrain(join, &blocks), expected);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    PreservedRows, HashJoinPrefixTest,
+    testing::Values(std::make_pair(JOIN_TYPE_LEFT, JOIN_STYPE_OUTER),
+                    std::make_pair(JOIN_TYPE_FULL, JOIN_STYPE_OUTER),
+                    std::make_pair(JOIN_TYPE_LEFT, JOIN_STYPE_ANTI)));
+
+TEST_F(HashJoinMatchRangeTest, resumesOutOfRangeProbeRowsWithLimit) {
+  ASSERT_NO_FATAL_FAILURE(createJoin(
+      {{{1001, 1, 11, false}, {1002, 1, 12, false}, {1003, 1, 13, false},
+        {1004, 1, 14, false}, {1005, 1, 15, false}},
+       {{1006, 1, 16, false}, {1007, 1, 17, false}, {1008, 1, 18, false}}},
+      {{{1001, 1, 21, false}}}, 7));
+
+  int32_t blocks = 0;
+  hjtExpectRows(hjtDrain(join, &blocks), {
+      "1001|1|11|NULL|NULL|NULL", "1002|1|12|NULL|NULL|NULL",
+      "1003|1|13|NULL|NULL|NULL", "1004|1|14|NULL|NULL|NULL",
+      "1005|1|15|NULL|NULL|NULL", "1006|1|16|NULL|NULL|NULL",
+      "1007|1|17|NULL|NULL|NULL",
+  });
+  EXPECT_EQ(blocks, 3);
+}
+
+TEST_F(HashJoinMatchRangeTest, preservesOutOfRangeVarcharKeys) {
+  constexpr int32_t keyBytes = VARSTR_HEADER_SIZE + 3;
+  ASSERT_NO_FATAL_FAILURE(createJoin(
+      {{{1001, 'x', 11, false}, {1002, 'x', 12, false},
+        {1003, 'y', 13, false}}},
+      {{{1001, 'z', 21, false}, {1002, 'w', 22, false}}},
+      0, nullptr, keyBytes));
+
+  SSDataBlock* result = nullptr;
+  ASSERT_EQ(hjtGetNext(join, &result), TSDB_CODE_SUCCESS);
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->info.rows, 3);
+  EXPECT_EQ(hjtRowToString(result, 0), "1001|xxx|11|NULL|NULL|NULL");
+  EXPECT_EQ(hjtRowToString(result, 1), "1002|xxx|12|NULL|NULL|NULL");
+  EXPECT_EQ(hjtRowToString(result, 2), "1003|yyy|13|NULL|NULL|NULL");
+
+  ASSERT_EQ(hjtGetNext(join, &result), TSDB_CODE_SUCCESS);
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->info.rows, 2);
+  EXPECT_EQ(hjtRowToString(result, 0), "NULL|NULL|NULL|1002|www|22");
+  EXPECT_EQ(hjtRowToString(result, 1), "NULL|NULL|NULL|1001|zzz|21");
+}
+
+TEST_F(HashJoinMatchRangeTest, sharesRepeatedExcludedWideBuildKeys) {
+  checkWideBuildKeys(true, false);
+}
+
+TEST_F(HashJoinMatchRangeTest, skipsUnprojectedExcludedWideBuildKeys) {
+  checkWideBuildKeys(false, false);
+}
+
+TEST_F(HashJoinMatchRangeTest, retainsDistinctExcludedWideBuildKeys) {
+  checkWideBuildKeys(true, true);
+}
+
+TEST_F(HashJoinMatchRangeTest, sharesRepeatedWideProbeKeyInCompleteBatch) {
+  constexpr int32_t blockRows = 1024;
+  std::vector<SHjtRow> probe(blockRows, {1001, 'x', 11, false});
+  ASSERT_NO_FATAL_FAILURE(createJoin({probe}, {}, 0, nullptr,
+                                     HJT_WIDE_KEY_BYTES));
+  ASSERT_EQ(blockDataEnsureCapacity(info->finBlk, blockRows),
+            TSDB_CODE_SUCCESS);
+  info->blkThreshold = blockRows;
+
+  SSDataBlock* result = nullptr;
+  ASSERT_EQ(hjtGetNext(join, &result), TSDB_CODE_SUCCESS);
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->info.rows, blockRows);
+  auto* key = static_cast<SColumnInfoData*>(
+      taosArrayGet(result->pDataBlock, HJT_KEY_SLOT));
+  ASSERT_NE(key, nullptr);
+  EXPECT_EQ(key->varmeta.length, HJT_WIDE_KEY_BYTES);
+  const std::string expected(HJT_WIDE_KEY_BYTES - VARSTR_HEADER_SIZE, 'x');
+  EXPECT_EQ(hjtCellToString(result, HJT_KEY_SLOT, 0), expected);
+  EXPECT_EQ(hjtCellToString(result, HJT_KEY_SLOT, blockRows - 1), expected);
+}
+
+TEST_F(HashJoinMatchRangeTest, filtersOutOfRangeRowsInUnorderedBlockMiddle) {
+  ASSERT_NO_FATAL_FAILURE(createPlan(0, nullptr));
+  int64_t matchTs = 1000;
+  plan->pFullOnCond = hjtCreateResultEqualsCond(HJT_TS_SLOT, &matchTs);
+  SOperatorInfo* sources[] = {
+      hjtCreateSourceOperator(HJT_LEFT_BLK_ID,
+          {{{1000, 1, 11, false}, {1001, 2, 12, false},
+            {1000, 3, 13, false}}}, task),
+      hjtCreateSourceOperator(HJT_RIGHT_BLK_ID,
+          {{{1000, 1, 21, false}, {1001, 2, 22, false},
+            {1000, 3, 23, false}}}, task),
+  };
+  ASSERT_NO_FATAL_FAILURE(openJoin(sources));
+
+  int32_t blocks = 0;
+  hjtExpectRows(hjtDrain(join, &blocks), {
+      "1000|1|11|1000|1|21", "1000|3|13|1000|3|23",
+      "1001|2|12|NULL|NULL|NULL", "NULL|NULL|NULL|1001|2|22",
+  });
+}
+
+TEST_F(HashJoinMatchRangeTest, preservesUnorderedVarOffsetsInExcludedProbe) {
+  ASSERT_NO_FATAL_FAILURE(createJoin(
+      {{{1001, 'a', 11, false}, {1002, 'b', 12, false},
+        {1003, 'c', 13, false}},
+       {{1004, 'a', 14, false}, {1005, 0, 15, true},
+        {1006, 'b', 16, false}, {1007, 'c', 17, false}}},
+      {}, 0, nullptr, HJT_VARCHAR_BYTES));
+
+  info->finBlk->info.capacity = 4;
+  auto* source = static_cast<SHjtSourceInfo*>(info->pProbe->downStream->info);
+  for (auto* block : source->blocks) {
+    auto* col = static_cast<SColumnInfoData*>(
+        taosArrayGet(block->pDataBlock, HJT_KEY_SLOT));
+    ASSERT_FALSE(col->reassigned);
+    auto* offsets = col->varmeta.offset;
+    const int32_t last = block->info.rows - 1;
+    std::swap(offsets[last - 1], offsets[last]);
+  }
+
+  int32_t blocks = 0;
+  hjtExpectRows(hjtDrain(join, &blocks), {
+      "1001|a|11|NULL|NULL|NULL", "1002|c|12|NULL|NULL|NULL",
+      "1003|b|13|NULL|NULL|NULL", "1004|a|14|NULL|NULL|NULL",
+      "1005|NULL|15|NULL|NULL|NULL", "1006|c|16|NULL|NULL|NULL",
+      "1007|b|17|NULL|NULL|NULL",
+  });
+  EXPECT_EQ(blocks, 2);
+}
+
+TEST_F(HashJoinMatchRangeTest, preservesVarValuesAcrossExcludedProbeBlocks) {
+  ASSERT_NO_FATAL_FAILURE(createJoin(
+      {{{1001, 'x', 11, false}, {1002, 'x', 12, false}},
+       {{1003, 'y', 13, false}}},
+      {}, 0, nullptr, HJT_VARCHAR_BYTES));
+  info->blkThreshold = 3;
+
+  SSDataBlock* result = nullptr;
+  ASSERT_EQ(hjtGetNext(join, &result), TSDB_CODE_SUCCESS);
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->info.rows, 3);
+
+  std::vector<char> encoded(blockGetEncodeSize(result));
+  const int32_t encodedLen = blockEncode(result, encoded.data(), encoded.size(),
+                                         HJT_COL_NUM * 2);
+  ASSERT_GT(encodedLen, 0);
+  SSDataBlock* decoded = nullptr;
+  ASSERT_EQ(createDataBlock(&decoded), TSDB_CODE_SUCCESS);
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> decodedBlock(
+      decoded, blockDataDestroy);
+  ASSERT_EQ(blockDecodeBounded(decoded, encoded.data(), encodedLen, nullptr),
+            TSDB_CODE_SUCCESS);
+  ASSERT_EQ(decoded->info.rows, 3);
+  EXPECT_EQ(hjtCellToString(decoded, HJT_KEY_SLOT, 0), "x");
+  EXPECT_EQ(hjtCellToString(decoded, HJT_KEY_SLOT, 1), "x");
+  EXPECT_EQ(hjtCellToString(decoded, HJT_KEY_SLOT, 2), "y");
+
+  SSDataBlock* copied = nullptr;
+  ASSERT_EQ(createOneDataBlock(result, false, &copied), TSDB_CODE_SUCCESS);
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> copiedBlock(
+      copied, blockDataDestroy);
+  ASSERT_EQ(blockDataEnsureCapacity(copied, 3), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataMergeNRows(copied, result, 0, 3), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(copied->info.rows, 3);
+  EXPECT_EQ(hjtCellToString(copied, HJT_KEY_SLOT, 0), "x");
+  EXPECT_EQ(hjtCellToString(copied, HJT_KEY_SLOT, 1), "x");
+  EXPECT_EQ(hjtCellToString(copied, HJT_KEY_SLOT, 2), "y");
+}
+
+TEST_F(HashJoinMatchRangeTest, restoresUnalignedVarcharInExcludedBuild) {
+  ASSERT_NO_FATAL_FAILURE(createPlan(0, nullptr));
+  SOperatorInfo* sources[] = {
+      hjtCreateSourceOperator(HJT_LEFT_BLK_ID, {}, task),
+      hjtCreateSourceOperator(HJT_RIGHT_BLK_ID,
+                              {{{1001, 7, 21, false}}}, task),
+  };
+  ASSERT_NE(sources[1], nullptr);
+  auto* source = static_cast<SHjtSourceInfo*>(sources[1]->info);
+  SSDataBlock* block = source->blocks.front();
+  const int8_t tiny = -9;
+  const VarDataLenT len = 1;
+  char value[HJT_VARCHAR_BYTES];
+  memcpy(value, &len, sizeof(len));
+  value[VARSTR_HEADER_SIZE] = 'x';
+
+  const SColumnInfoData columns[] = {
+      createColumnInfoData(TSDB_DATA_TYPE_TINYINT, sizeof(tiny), HJT_COL_NUM),
+      createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, sizeof(value),
+                           HJT_COL_NUM + 1),
+  };
+  const char* data[] = {reinterpret_cast<const char*>(&tiny), value};
+  // The key, value bitmap and TINYINT put the VARCHAR at an odd offset.
+  for (int32_t i = 0; i < 2; ++i) {
+    SColumnInfoData col = columns[i];
+    ASSERT_EQ(blockDataAppendColInfo(block, &col), TSDB_CODE_SUCCESS);
+    auto* stored = static_cast<SColumnInfoData*>(
+        taosArrayGet(block->pDataBlock, HJT_COL_NUM + i));
+    ASSERT_EQ(colInfoDataEnsureCapacity(stored, 1, false), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(colDataSetVal(stored, 0, data[i], false), TSDB_CODE_SUCCESS);
+    setProjection(HJT_COL_NUM + i, HJT_COL_NUM + i, col.info.type,
+                  col.info.bytes);
+  }
+  ASSERT_NO_FATAL_FAILURE(openJoin(sources));
+
+  SSDataBlock* result = nullptr;
+  ASSERT_EQ(hjtGetNext(join, &result), TSDB_CODE_SUCCESS);
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->info.rows, 1);
+  auto* tinyCol = static_cast<SColumnInfoData*>(
+      taosArrayGet(result->pDataBlock, HJT_COL_NUM));
+  ASSERT_NE(tinyCol, nullptr);
+  ASSERT_FALSE(colDataIsNull_s(tinyCol, 0));
+  int8_t actualTiny = 0;
+  memcpy(&actualTiny, colDataGetData(tinyCol, 0), sizeof(actualTiny));
+  EXPECT_EQ(actualTiny, tiny);
+  EXPECT_EQ(hjtCellToString(result, HJT_COL_NUM + 1, 0), "x");
+  EXPECT_EQ(hjtCellToString(result, HJT_COL_NUM + HJT_VAL_SLOT, 0), "21");
+}
+
+TEST_F(HashJoinMatchRangeTest, rejectsReservedBuildRowPageId) {
+  ASSERT_NO_FATAL_FAILURE(createJoin({}, {{{1001, 1, 21, false}}}));
+
+  // Model the page count with empty entries instead of allocating row data.
+  SArray* pages = info->pRowBufs;
+  ASSERT_EQ(taosArrayGetSize(pages), 1u);
+  ASSERT_NE(taosArrayReserve(pages, UINT16_MAX - 1), nullptr);
+
+  hjtExpectHashJoinJumpCode(join, task, TSDB_CODE_QRY_NOT_ENOUGH_BUFFER);
+  EXPECT_EQ(taosArrayGetSize(pages), UINT16_MAX);
+  EXPECT_EQ(info->ctx.pBuildNullRows, nullptr);
+}
+
+TEST_F(HashJoinMatchRangeTest, skipsFullyFilteredUnmatchedBuildBlocks) {
+  ASSERT_NO_FATAL_FAILURE(createJoin(
+      {}, {{{1000, 1, 99, false}, {1001, 1, 21, false}, {1002, 1, 22, false},
+            {1003, 1, 23, false}, {1004, 1, 24, false}}},
+      0, hjtCreateRightValueEqualsCond(99)));
+
+  int32_t blocks = 0;
+  hjtExpectRows(hjtDrain(join, &blocks), {"NULL|NULL|NULL|1000|1|99"});
+  EXPECT_EQ(blocks, 1);
+}
+
+TEST_F(HashJoinMatchRangeTest, freesPendingBuildRowsAfterCancellation) {
+  ASSERT_NO_FATAL_FAILURE(createJoin(
+      {}, {{{1001, 'x', 21, false}, {1002, 'x', 22, false},
+            {1003, 'x', 23, false}, {1004, 0, 24, true}}},
+      0, nullptr, HJT_VARCHAR_BYTES));
+
+  SSDataBlock* result = nullptr;
+  ASSERT_EQ(hjtGetNext(join, &result), TSDB_CODE_SUCCESS);
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->info.rows, 2);
+  EXPECT_EQ(hjtRowToString(result, 0), "NULL|NULL|NULL|1004|NULL|24");
+  EXPECT_EQ(hjtRowToString(result, 1), "NULL|NULL|NULL|1003|x|23");
+
+  task->code = TSDB_CODE_TSC_QUERY_KILLED;
+  hjtExpectHashJoinJumpCode(join, task, TSDB_CODE_TSC_QUERY_KILLED);
+  auto* first = info->ctx.pBuildNullRows;
+  ASSERT_NE(first, nullptr);
+  auto* second = static_cast<SBufRowInfo*>(first->next);
+  ASSERT_NE(second, nullptr);
+  ASSERT_EQ(second->next, nullptr);
+
+  active = this;
+  rows[0] = first;
+  rows[1] = second;
+  stub.set(taosMemFree, recordFree);
+  destroyOperator(join);
+  join = nullptr;
+  stub.reset(taosMemFree);
+  EXPECT_EQ(frees[0], 1);
+  EXPECT_EQ(frees[1], 1);
 }
 
 TEST(HashJoinExecutor, thetaHonorsCancellationBeforeAndAfterLoading) {

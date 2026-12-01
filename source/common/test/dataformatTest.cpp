@@ -973,24 +973,37 @@ TEST_F(BoundedBlockDecoderTest, RejectsMalformedVersionTwoColumnLengths) {
 TEST_F(BoundedBlockDecoderTest, AcceptsProductionReassignedVariableOffsets) {
   ASSERT_EQ(colDataReassignVal(column(2), 0, 1, nullptr), TSDB_CODE_SUCCESS);
   ASSERT_EQ(colDataReassignVal(column(2), 1, 2, nullptr), TSDB_CODE_SUCCESS);
-  std::vector<char> reassigned(blockGetEncodeSize(source));
-  int32_t           length = blockEncode(source, reassigned.data(), reassigned.size(), kColumns);
-  ASSERT_GT(length, 0);
-  reassigned.resize(length);
+  // Row-slice encoding preserves the shared offsets of the last two rows.
+  int64_t size = blockGetEncodeSizeOfRows(source, 0, kRows - 1);
+  ASSERT_GT(size, 0);
+  std::vector<char> reassigned(size);
+  int32_t length = 0;
+  ASSERT_EQ(blockEncodeAsRows(source, reassigned.data(), reassigned.size(),
+                              kColumns, 0, kRows - 1, &length),
+            TSDB_CODE_SUCCESS);
+  ASSERT_EQ(length, size);
 
   ASSERT_EQ(blockDecodeBounded(decoded, reassigned.data(), reassigned.size(), nullptr), TSDB_CODE_SUCCESS);
-  const char *value = colDataGetData(static_cast<SColumnInfoData *>(taosArrayGet(decoded->pDataBlock, 2)), 0);
-  ASSERT_EQ(varDataLen(value), 3);
-  EXPECT_EQ(memcmp(varDataVal(value), "six", 3), 0);
+  auto* variable =
+      static_cast<SColumnInfoData*>(taosArrayGet(decoded->pDataBlock, 2));
+  ASSERT_EQ(variable->varmeta.offset[1], variable->varmeta.offset[2]);
+  const char* expected[] = {"two", "six", "six"};
+  for (int32_t row = 0; row < kRows; ++row) {
+    const char* value = colDataGetData(variable, row);
+    ASSERT_EQ(varDataLen(value), 3);
+    EXPECT_EQ(memcmp(varDataVal(value), expected[row], 3), 0);
+  }
 
   const char *end = nullptr;
   ASSERT_EQ(blockSpecialDecodeLaterPartBounded(decoded, reassigned.data(), reassigned.size(), 0, 10, 10, &end),
             TSDB_CODE_SUCCESS);
   EXPECT_EQ(end, reassigned.data() + reassigned.size());
   ASSERT_EQ(decoded->info.rows, 1);
-  value = colDataGetData(static_cast<SColumnInfoData *>(taosArrayGet(decoded->pDataBlock, 2)), 0);
+  variable =
+      static_cast<SColumnInfoData*>(taosArrayGet(decoded->pDataBlock, 2));
+  const char* value = colDataGetData(variable, 0);
   ASSERT_EQ(varDataLen(value), 3);
-  EXPECT_EQ(memcmp(varDataVal(value), "six", 3), 0);
+  EXPECT_EQ(memcmp(varDataVal(value), "two", 3), 0);
 }
 
 TEST_F(BoundedBlockDecoderTest, DecodesReassignedUdfVariableOffsets) {

@@ -101,6 +101,10 @@ int64_t taosTimeAdd(int64_t t, int64_t duration, char unit, int32_t precision, t
 int32_t taosTimeAddCalendarMonths(int64_t t, int64_t duration, char unit, int32_t precision, timezone_t tz,
                                   int64_t* end);
 
+// Shift the inclusive endpoints in ticks and intersect with the TSKEY domain.
+STimeWindow taosOffsetTimeWindow(STimeWindow window, int64_t startOffset,
+                                 int64_t endOffset);
+
 TSKEY   getNextTimeWindowStart(const SInterval* pInterval, TSKEY start, int32_t order);
 int64_t taosTimeTruncate(int64_t ts, const SInterval* pInterval);
 int64_t taosTimeGetIntervalEnd(int64_t ts, const SInterval* pInterval);

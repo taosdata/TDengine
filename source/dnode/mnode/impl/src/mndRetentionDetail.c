@@ -196,7 +196,8 @@ SSdbRow *mndRetentionDetailActionDecode(SSdbRaw *pRaw) {
 OVER:
   taosMemoryFreeClear(buf);
   if (terrno != TSDB_CODE_SUCCESS) {
-    mError("retention detail:%" PRId32 ", failed to decode from raw:%p since %s", pObj->id, pRaw, terrstr());
+    mError("retention detail:%" PRId32 ", failed to decode from raw:%p since %s", pObj != NULL ? pObj->id : -1, pRaw,
+           terrstr());
     taosMemoryFreeClear(pRow);
     return NULL;
   }
@@ -221,6 +222,8 @@ int32_t mndRetentionDetailActionUpdate(SSdb *pSdb, SRetentionDetailObj *pOldObj,
 
   pOldObj->numberFileset = pNewObj->numberFileset;
   pOldObj->finished = pNewObj->finished;
+  pOldObj->progress = pNewObj->progress;
+  pOldObj->remainingTime = pNewObj->remainingTime;
 
   return 0;
 }

@@ -219,11 +219,11 @@ The log can be configured with the following parameters:
 
 - **`log.keepDays`**
 
-  Number of days to retain logs (Positive integer, Default: `30`).
+  Number of days to retain logs (Positive integer, Default: `3`).
 
 - **`log.rotationCount`**
 
-  Number of log files to rotate (Default: `30`).
+  Number of log files to rotate (Default: `3`).
 
 - **`log.rotationSize`**
 

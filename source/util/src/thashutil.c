@@ -82,10 +82,9 @@ uint32_t MurmurHash3_32(const char *key, uint32_t len) {
   const uint32_t c1 = 0xcc9e2d51;
   const uint32_t c2 = 0x1b873593;
 
-  const uint32_t *blocks = (const uint32_t *)(data + nblocks * 4);
-
-  for (int32_t i = -nblocks; i; i++) {
-    uint32_t k1 = blocks[i];
+  for (int32_t i = 0; i < nblocks; ++i) {
+    uint32_t k1;
+    memcpy(&k1, data + (size_t)i * sizeof(k1), sizeof(k1));
 
     k1 *= c1;
     k1 = ROTL32(k1, 15u);

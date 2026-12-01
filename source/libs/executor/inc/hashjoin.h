@@ -83,7 +83,7 @@ typedef struct SHJoinCtx {
   SGroupData*  pBuildNMatchGrp;  // Borrowed from pKeyHash.
   int32_t      buildNMatchIter;
   SBufRowInfo* pBuildNMatchRow;   // Borrowed from pBuildNMatchGrp->rows; valid for the current group only.
-  SBufRowInfo* pBuildNullRows;    // Owned linked list.
+  SBufRowInfo* pBuildNullRows;    // Owned unmatched FULL JOIN build rows.
 } SHJoinCtx;
 
 typedef struct SHJoinColInfo {
@@ -95,6 +95,7 @@ typedef struct SHJoinColInfo {
   uint8_t          sourcePrecision;  // Original input expression precision.
   bool             vardata;
   bool             isExpr;
+  bool             isProjected;  // Keep this key in unmatched build rows.
   int32_t*         offset;
   int32_t          bytes;
   int32_t          bufOffset;
@@ -204,11 +205,14 @@ typedef struct SHJoinOperatorInfo {
   SSDataBlock*     midBlk;
   int64_t          outBlkId;
   STimeWindow      tblTimeRange;
+  bool             matchRangeOnly;  // Keep unmatched rows outside the range.
   int32_t          pResColNum;
   int8_t*          pResColMap;
   int32_t          resPrimSlotId;
   SArray*          pRowBufs;
   SSHashObj*       pKeyHash;
+  // Owns variable keys referenced by unmatched row pages until group cleanup.
+  SSHashObj*       pUnmatchedVarKeys;
   bool             keyHashBuilt;
   bool                  multiGroupJoin;
   SBlockID              probeId;

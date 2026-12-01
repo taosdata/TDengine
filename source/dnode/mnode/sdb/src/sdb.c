@@ -139,6 +139,7 @@ int32_t sdbSetTable(SSdb *pSdb, SSdbTable table) {
   pSdb->decodeFps[sdbType] = table.decodeFp;
   pSdb->upgradeFps[sdbType] = table.upgradeFp;
   pSdb->afterRestoredFps[sdbType] = table.afterRestoredFp;
+  pSdb->loadFilterFps[sdbType] = table.loadFilterFp;
   pSdb->validateFps[sdbType] = table.validateFp;
   pSdb->isUpgradedFps[sdbType] = table.isUpgradedFp;
 

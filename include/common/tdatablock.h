@@ -266,6 +266,10 @@ int32_t colDataAssign(SColumnInfoData* pColumnInfoData, const SColumnInfoData* p
                       const SDataBlockInfo* pBlockInfo);
 int32_t colDataAssignNRows(SColumnInfoData* pDst, int32_t dstIdx, const SColumnInfoData* pSrc, int32_t srcIdx,
                            int32_t numOfRows);
+// Set allowShared to false when appending different values to the result.
+int32_t colDataAssignNRowsExt(SColumnInfoData* pDst, int32_t dstIdx,
+                              const SColumnInfoData* pSrc, int32_t srcIdx,
+                              int32_t numOfRows, bool allowShared);
 void    blockDataUpdateHasNull(SSDataBlock* pDataBlock);
 int32_t blockDataUpdateTsWindow(SSDataBlock* pDataBlock, int32_t tsColumnIndex);
 int32_t blockDataUpdatePkRange(SSDataBlock* pDataBlock, int32_t pkColumnIndex, bool asc);

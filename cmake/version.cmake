@@ -14,7 +14,7 @@
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 
 IF (BUILD_VER_NUMBER STREQUAL "")
-  SET(BUILD_VER_NUMBER "3.4.4.0")
+  SET(BUILD_VER_NUMBER "3.4.4.2.alpha")
 ENDIF ()
 
 IF (BUILD_VER_COMPATIBLE STREQUAL "")

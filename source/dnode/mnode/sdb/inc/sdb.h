@@ -124,6 +124,11 @@ typedef int32_t (*SdbDropFp)(SSdb *pSdb, void *pObj);
 typedef int32_t (*SdbDeleteFp)(SSdb *pSdb, void *pObj, bool callFunc);
 typedef int32_t (*SdbDeployFp)(SMnode *pMnode);
 typedef int32_t (*SdbAfterRestoredFp)(SMnode *pMnode);
+// Load filter, called while sdb.data is read. phase 1: once per record before it is loaded, return 1 to skip (not
+// load) the record; phase 2: once after the whole file is loaded (pRaw is NULL), the hook may drop more records from
+// memory and returns how many it dropped (must be >= 0, a negative value is ignored). Skipped and dropped records are
+// counted in pSdb->loadSkipped, and when it is > 0 sdbReadFile rewrites sdb.data.
+typedef int32_t (*SdbLoadFilterFp)(SSdb *pSdb, SSdbRaw *pRaw, int32_t phase);
 typedef int32_t (*SdbValidateFp)(SMnode *pMnode, void *pTrans, SSdbRaw *pRaw);
 typedef SSdbRow *(*SdbDecodeFp)(SSdbRaw *pRaw);
 typedef SSdbRaw *(*SdbEncodeFp)(void *pObj);
@@ -250,6 +255,7 @@ typedef struct SSdb {
   SdbDeleteFp        deleteFps[SDB_MAX];
   SdbDeployFp        deployFps[SDB_MAX];
   SdbAfterRestoredFp afterRestoredFps[SDB_MAX];
+  SdbLoadFilterFp    loadFilterFps[SDB_MAX];
   SdbEncodeFp        encodeFps[SDB_MAX];
   SdbDecodeFp        decodeFps[SDB_MAX];
   SdbValidateFp      validateFps[SDB_MAX];
@@ -257,6 +263,7 @@ typedef struct SSdb {
   SdbIsUpgradedFp    isUpgradedFps[SDB_MAX];
   TdThreadMutex      filelock;
   bool               encrypted;
+  int64_t            loadSkipped;  // per sdbReadFile call: records skipped in phase 1 + dropped in phase 2 of load filters
 } SSdb;
 
 typedef struct SSdbIter {
@@ -270,6 +277,7 @@ typedef struct {
   EKeyType           keyType;
   SdbDeployFp        deployFp;
   SdbAfterRestoredFp afterRestoredFp;
+  SdbLoadFilterFp    loadFilterFp;
   SdbEncodeFp        encodeFp;
   SdbDecodeFp        decodeFp;
   SdbInsertFp        insertFp;

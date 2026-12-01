@@ -12846,6 +12846,190 @@ static int32_t hashJoinOptRestoreScanTagConds(SLogicNode* pNode) {
   return code;
 }
 
+static void joinIntersectOnRange(SNode* pCond, const SOperatorNode* pKey,
+                                 STimeWindow* pRange) {
+  if (QUERY_NODE_LOGIC_CONDITION == nodeType(pCond)) {
+    SLogicConditionNode* pLogic = (SLogicConditionNode*)pCond;
+    if (LOGIC_COND_TYPE_AND == pLogic->condType) {
+      SNode* pTerm = NULL;
+      FOREACH(pTerm, pLogic->pParameterList) {
+        joinIntersectOnRange(pTerm, pKey, pRange);
+      }
+    }
+    return;
+  }
+
+  if (QUERY_NODE_OPERATOR != nodeType(pCond)) {
+    return;
+  }
+  SOperatorNode* pOp = (SOperatorNode*)pCond;
+  if (NULL == pOp->pLeft || NULL == pOp->pRight ||
+      QUERY_NODE_COLUMN != nodeType(pOp->pLeft) ||
+      QUERY_NODE_VALUE != nodeType(pOp->pRight) ||
+      (!nodesEqualNode(pOp->pLeft, pKey->pLeft) &&
+       !nodesEqualNode(pOp->pLeft, pKey->pRight))) {
+    return;
+  }
+
+  const SValueNode* pValue = (const SValueNode*)pOp->pRight;
+  const SDataType* pType = &((const SExprNode*)pKey->pLeft)->resType;
+  if (pValue->isNull || !pValue->translate ||
+      (pValue->flag &
+       (VALUE_FLAG_VAL_UNSET | VALUE_FLAG_DEFERRED_QUERY_TIME)) ||
+      TSDB_DATA_TYPE_TIMESTAMP != pValue->node.resType.type ||
+      pType->precision != pValue->node.resType.precision) {
+    return;
+  }
+
+  TSKEY ts = pValue->datum.i;
+  switch (pOp->opType) {
+    case OP_TYPE_GREATER_THAN:
+      if (ts == TSKEY_MAX) {
+        *pRange = TSWINDOW_DESC_INITIALIZER;
+      } else {
+        pRange->skey = TMAX(pRange->skey, ts + 1);
+      }
+      break;
+    case OP_TYPE_GREATER_EQUAL:
+      pRange->skey = TMAX(pRange->skey, ts);
+      break;
+    case OP_TYPE_LOWER_THAN:
+      if (ts == TSKEY_MIN) {
+        *pRange = TSWINDOW_DESC_INITIALIZER;
+      } else {
+        pRange->ekey = TMIN(pRange->ekey, ts - 1);
+      }
+      break;
+    case OP_TYPE_LOWER_EQUAL:
+      pRange->ekey = TMIN(pRange->ekey, ts);
+      break;
+    case OP_TYPE_EQUAL:
+      pRange->skey = TMAX(pRange->skey, ts);
+      pRange->ekey = TMIN(pRange->ekey, ts);
+      break;
+    default:
+      break;
+  }
+}
+
+static bool joinHasRawTimeKeys(const SOperatorNode* key) {
+  if (!key || nodeType(key) != QUERY_NODE_OPERATOR ||
+      !key->pLeft || nodeType(key->pLeft) != QUERY_NODE_COLUMN ||
+      !key->pRight || nodeType(key->pRight) != QUERY_NODE_COLUMN) {
+    return false;
+  }
+  const SColumnNode* left = (const SColumnNode*)key->pLeft;
+  const SColumnNode* right = (const SColumnNode*)key->pRight;
+  return left->colId == PRIMARYKEY_TIMESTAMP_COL_ID &&
+         right->colId == PRIMARYKEY_TIMESTAMP_COL_ID &&
+         left->node.resType.type == TSDB_DATA_TYPE_TIMESTAMP &&
+         right->node.resType.type == TSDB_DATA_TYPE_TIMESTAMP &&
+         left->node.resType.precision == right->node.resType.precision;
+}
+
+static SScanLogicNode* joinRangeScan(SJoinLogicNode* join, int32_t side) {
+  SLogicNode* child =
+      (SLogicNode*)nodesListGetNode(join->node.pChildren, side);
+  if (!child || nodeType(child) != QUERY_NODE_LOGIC_PLAN_SCAN ||
+      child->pLimit || child->pSlimit || child->dynamicOp) {
+    return NULL;
+  }
+  SScanLogicNode* scan = (SScanLogicNode*)child;
+  if (scan->scanType != SCAN_TYPE_TABLE || scanContainsAlign(scan) ||
+      scan->pTimeRange || scan->pExtTimeRange || scan->pExtScanRange ||
+      scan->intervalLimit || scan->virtualStableScan ||
+      scan->outputTsPrecision != UINT8_MAX) {
+    return NULL;
+  }
+  return scan;
+}
+
+static STimeWindow joinEqualMatchRange(SJoinLogicNode* join) {
+  STimeWindow range = TSWINDOW_INITIALIZER;
+  const SOperatorNode* key = (const SOperatorNode*)join->pPrimKeyEqCond;
+  if (join->multiGroupJoin || !joinHasRawTimeKeys(key) ||
+      key->opType != OP_TYPE_EQUAL) {
+    return range;
+  }
+  if (join->pColOnCond) {
+    joinIntersectOnRange(join->pColOnCond, key, &range);
+  }
+  if (join->pFullOnCond) {
+    joinIntersectOnRange(join->pFullOnCond, key, &range);
+  }
+  for (int32_t i = 0; i < 2; ++i) {
+    SScanLogicNode* scan = joinRangeScan(join, i);
+    if (scan) joinCondMergeScanRange(&range, &scan->scanRange);
+  }
+  return range;
+}
+
+static bool joinNarrowScanRange(SLogicNode* node, void* unused) {
+  if (nodeType(node) != QUERY_NODE_LOGIC_PLAN_JOIN) return false;
+  SJoinLogicNode* join = (SJoinLogicNode*)node;
+  if (join->multiGroupJoin || join->isCrossJoin ||
+      join->joinType == JOIN_TYPE_INNER || join->joinType == JOIN_TYPE_FULL ||
+      IS_ASOF_JOIN(join->subType)) {
+    return false;
+  }
+  SScanLogicNode* scans[] = {joinRangeScan(join, 0), joinRangeScan(join, 1)};
+  if (!scans[0] || !scans[1]) return false;
+  int32_t probe = join->joinType == JOIN_TYPE_RIGHT;
+  // The existing join condition rule already narrows SEMI's matched side.
+  int32_t target = IS_SEMI_JOIN(join->subType) ? probe : 1 - probe;
+  STimeWindow range;
+  if (IS_WINDOW_JOIN(join->subType)) {
+    const SOperatorNode* key =
+        (const SOperatorNode*)planGetTemporalJoinTimeCond(join);
+    const SWindowOffsetNode* offsets =
+        (const SWindowOffsetNode*)join->pWindowOffset;
+    if (!joinHasRawTimeKeys(key) || !offsets ||
+        nodeType(offsets) != QUERY_NODE_WINDOW_OFFSET ||
+        !offsets->pStartOffset || !offsets->pEndOffset ||
+        nodeType(offsets->pStartOffset) != QUERY_NODE_VALUE ||
+        nodeType(offsets->pEndOffset) != QUERY_NODE_VALUE) {
+      return false;
+    }
+    range = scans[probe]->scanRange;
+    if (!IS_TSWINDOW_SPECIFIED(range)) return false;
+    const SValueNode* lo = (const SValueNode*)offsets->pStartOffset;
+    const SValueNode* hi = (const SValueNode*)offsets->pEndOffset;
+    range = taosOffsetTimeWindow(range, lo->datum.i, hi->datum.i);
+  } else {
+    range = joinEqualMatchRange(join);
+  }
+  joinCondMergeScanRange(&range, &scans[target]->scanRange);
+  if (TSWINDOW_IS_EQUAL(range, scans[target]->scanRange)) return false;
+  TAOS_SET_OBJ_ALIGNED(&scans[target]->scanRange, range);
+  return true;
+}
+
+static int32_t joinRangeOptimize(SOptimizeContext* ctx, SLogicSubplan* plan) {
+  if (optFindEligibleNode(plan->pNode, joinNarrowScanRange, NULL)) {
+    ctx->optimized = true;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static void hashJoinOptSetMatchRange(SJoinLogicNode* join) {
+  TAOS_SET_OBJ_ALIGNED(&join->timeRange, TSWINDOW_INITIALIZER);
+  join->timeRangeTarget = 0;
+  if (join->multiGroupJoin || !join->isSingleTableJoin ||
+      join->isCrossJoin || IS_ASOF_JOIN(join->subType) ||
+      IS_WINDOW_JOIN(join->subType)) {
+    return;
+  }
+  if ((join->joinType == JOIN_TYPE_INNER || IS_SEMI_JOIN(join->subType)) &&
+      joinRangeScan(join, 0) && joinRangeScan(join, 1)) {
+    return;
+  }
+  STimeWindow range = joinEqualMatchRange(join);
+  if (IS_TSWINDOW_SPECIFIED(range)) {
+    TAOS_SET_OBJ_ALIGNED(&join->timeRange, range);
+    join->timeRangeTarget = HASH_JOIN_TIME_RANGE_MATCH_ONLY;
+  }
+}
+
 static int32_t hashJoinOptRewriteJoin(SOptimizeContext* pCxt, SLogicNode* pNode) {
   SJoinLogicNode* pJoin = (SJoinLogicNode*)pNode;
   int32_t         code = TSDB_CODE_SUCCESS;
@@ -12873,12 +13057,7 @@ static int32_t hashJoinOptRewriteJoin(SOptimizeContext* pCxt, SLogicNode* pNode)
     return code;
   }
 
-  // Input scan time ranges are independent for business-key joins and must
-  // not be intersected here merely because Hash Join was selected.
-  // Preserve residual ON predicates; normal condition pushdown handles scan
-  // ranges and only propagates them through a proven timestamp equality.
-  TAOS_SET_OBJ_ALIGNED(&pJoin->timeRange, TSWINDOW_INITIALIZER);
-  pJoin->timeRangeTarget = 0;
+  hashJoinOptSetMatchRange(pJoin);
 
   pJoin->node.requireDataOrder = DATA_ORDER_LEVEL_NONE;
   // Hash joins do not promise global primary timestamp order.
@@ -19990,6 +20169,7 @@ static const SOptimizeRule optimizeRuleSet[] = {
   {.pName = "FqUnionAll",                 .optimizeFunc = fqUnionAllOptimize},
   {.pName = "FqUnionDedup",               .optimizeFunc = fqUnionDeduplicateOptimize},
   {.pName = "JoinCondOptimize",           .optimizeFunc = joinCondOptimize},
+  {.pName = "JoinMatchRange",             .optimizeFunc = joinRangeOptimize},
   {.pName = "AsofJoinCondOptimize",       .optimizeFunc = asofJoinCondOptimize},
   {.pName = "JoinParallel",               .optimizeFunc = joinParallelOptimize},
   {.pName = "HashJoin",                   .optimizeFunc = hashJoinOptimize},

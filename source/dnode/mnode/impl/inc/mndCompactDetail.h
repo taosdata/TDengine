@@ -26,6 +26,7 @@ extern "C" {
 
 int32_t mndInitCompactDetail(SMnode *pMnode);
 void    mndCleanupCompactDetail(SMnode *pMnode);
+int32_t mndCompactDetailLoadFilter(SSdb *pSdb, SSdbRaw *pRaw, int32_t phase);
 
 void tFreeCompactDetailObj(SCompactDetailObj *pCompact);
 

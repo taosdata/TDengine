@@ -16,6 +16,23 @@
 #include "tencrypt.h"
 #include "tjson.h"
 #include "mnode.h"
+#include "mndDef.h"
+
+// Declared by hand on purpose: mndCompact.h / mndCompactDetail.h include mndInt.h, whose full struct SMnode
+// conflicts with the test-only SMnode defined below.
+extern "C" {
+SSdbRaw *mndCompactActionEncode(SCompactObj *pCompact);
+SSdbRow *mndCompactActionDecode(SSdbRaw *pRaw);
+int32_t mndCompactActionInsert(SSdb *pSdb, SCompactObj *pCompact);
+int32_t mndCompactActionDelete(SSdb *pSdb, SCompactObj *pCompact);
+int32_t mndCompactActionUpdate(SSdb *pSdb, SCompactObj *pOld, SCompactObj *pNew);
+SSdbRaw *mndCompactDetailActionEncode(SCompactDetailObj *pDetail);
+SSdbRow *mndCompactDetailActionDecode(SSdbRaw *pRaw);
+int32_t mndCompactDetailActionInsert(SSdb *pSdb, SCompactDetailObj *pDetail);
+int32_t mndCompactDetailActionDelete(SSdb *pSdb, SCompactDetailObj *pDetail);
+int32_t mndCompactDetailActionUpdate(SSdb *pSdb, SCompactDetailObj *pOld, SCompactDetailObj *pNew);
+int32_t mndCompactDetailLoadFilter(SSdb *pSdb, SSdbRaw *pRaw, int32_t phase);
+}
 
 // Test-only hook symbol defined in sdbFile.c (a C translation unit). Declared with extern "C" so the
 // C++ linker resolves the same mangled symbol (consistent with how mmReadFile/mmWriteFile are
@@ -1587,4 +1604,124 @@ TEST_F(MndTestSdb, 04_Encryption_Snapshot_Consistency) {
   taosRemoveDir(testPath);
 
   printf("Encryption snapshot consistency test passed!\n");
+}
+
+// Load filter of SDB_COMPACT_DETAIL with the real compact tables: a detail older than 10 days is not loaded (phase 1),
+// a detail without a compact is dropped after the whole file is loaded (phase 2), sdb.data is then rewritten.
+static void cdPutCompact(SSdb *pSdb, int32_t id) {
+  SCompactObj c = {};
+  c.compactId = id;
+  tstrncpy(c.dbname, "1.weather", sizeof(c.dbname));
+  c.dbUid = 1;
+  c.startTime = taosGetTimestampMs();
+  SSdbRaw *pRaw = mndCompactActionEncode(&c);
+  ASSERT_NE(pRaw, nullptr);
+  ASSERT_EQ(sdbSetRawStatus(pRaw, SDB_STATUS_READY), 0);
+  ASSERT_EQ(sdbWrite(pSdb, pRaw), 0);
+}
+
+static void cdPutDetail(SSdb *pSdb, int32_t detailId, int32_t compactId, int64_t startTime) {
+  SCompactDetailObj d = {};
+  d.compactDetailId = detailId;
+  d.compactId = compactId;
+  d.vgId = 8;
+  d.dnodeId = 1;
+  d.numberFileset = 181;
+  d.finished = 181;
+  d.startTime = startTime;
+  d.progress = 100;
+  SSdbRaw *pRaw = mndCompactDetailActionEncode(&d);
+  ASSERT_NE(pRaw, nullptr);
+  ASSERT_EQ(sdbSetRawStatus(pRaw, SDB_STATUS_READY), 0);
+  ASSERT_EQ(sdbWrite(pSdb, pRaw), 0);
+}
+
+static bool cdHasDetail(SSdb *pSdb, int32_t detailId, int32_t compactId) {
+  // the sdb key is the leading 8 bytes of SCompactDetailObj: compactDetailId in the low 32 bits and compactId in the
+  // high 32 bits (little endian), the same bytes as the two leading int32 fields
+  int64_t key = (int64_t)(uint32_t)detailId | ((int64_t)(uint32_t)compactId << 32);
+  void   *pObj = sdbAcquire(pSdb, SDB_COMPACT_DETAIL, &key);
+  if (pObj == NULL) return false;
+  sdbRelease(pSdb, pObj);
+  return true;
+}
+
+static SSdb *cdOpenSdb(SMnode *pMnode, const char *path) {
+  SSdbOpt opt = {0};
+  opt.pMnode = pMnode;
+  opt.path = path;
+  SSdb *pSdb = sdbInit(&opt);
+  pMnode->pSdb = pSdb;
+  SSdbTable c = {};
+  c.sdbType = SDB_COMPACT;
+  c.keyType = SDB_KEY_INT32;
+  c.encodeFp = (SdbEncodeFp)mndCompactActionEncode;
+  c.decodeFp = (SdbDecodeFp)mndCompactActionDecode;
+  c.insertFp = (SdbInsertFp)mndCompactActionInsert;
+  c.updateFp = (SdbUpdateFp)mndCompactActionUpdate;
+  c.deleteFp = (SdbDeleteFp)mndCompactActionDelete;
+  sdbSetTable(pSdb, c);
+  SSdbTable d = {};
+  d.sdbType = SDB_COMPACT_DETAIL;
+  d.keyType = SDB_KEY_INT64;
+  d.loadFilterFp = mndCompactDetailLoadFilter;
+  d.encodeFp = (SdbEncodeFp)mndCompactDetailActionEncode;
+  d.decodeFp = (SdbDecodeFp)mndCompactDetailActionDecode;
+  d.insertFp = (SdbInsertFp)mndCompactDetailActionInsert;
+  d.updateFp = (SdbUpdateFp)mndCompactDetailActionUpdate;
+  d.deleteFp = (SdbDeleteFp)mndCompactDetailActionDelete;
+  sdbSetTable(pSdb, d);
+  return pSdb;
+}
+
+TEST_F(MndTestSdb, 05_Compact_Detail_Load_Filter) {
+  SMnode      mnode = {0};
+  const char *path = TD_TMP_DIR_PATH "mnode_test_compact_detail_load";
+  const int64_t dayMs = 24LL * 3600 * 1000;
+  int64_t     now = taosGetTimestampMs();
+  taosRemoveDir(path);
+
+  // compacts 5001, 5002 with 3 recent details each, 3 recent details of the missing compact 9999 (orphans),
+  // 2 details of compact 5001 started 30 days ago (skipped by age)
+  SSdb *pSdb = cdOpenSdb(&mnode, path);
+  ASSERT_NE(pSdb, nullptr);
+  cdPutCompact(pSdb, 5001);
+  cdPutCompact(pSdb, 5002);
+  for (int32_t i = 0; i < 3; ++i) {
+    cdPutDetail(pSdb, i, 5001, now - 3600000);
+    cdPutDetail(pSdb, i, 5002, now - 3600000);
+    cdPutDetail(pSdb, i, 9999, now - 3600000);
+  }
+  cdPutDetail(pSdb, 10, 5001, now - 30 * dayMs);
+  cdPutDetail(pSdb, 11, 5001, now - 30 * dayMs);
+  ASSERT_EQ(sdbGetSize(pSdb, SDB_COMPACT_DETAIL), 11);
+  sdbSetApplyInfo(pSdb, 10, 1, -1);
+  ASSERT_EQ(sdbWriteFile(pSdb, 0), 0);
+  sdbCleanup(pSdb);
+
+  pSdb = cdOpenSdb(&mnode, path);
+  ASSERT_NE(pSdb, nullptr);
+  ASSERT_EQ(sdbReadFile(pSdb), 0);
+  // 5 = 2 details older than the keep threshold (skipped in phase 1) + 3 details of the missing compact 9999
+  // (orphans dropped in phase 2)
+  EXPECT_EQ(pSdb->loadSkipped, 5);
+  EXPECT_EQ(sdbGetSize(pSdb, SDB_COMPACT), 2);
+  EXPECT_EQ(sdbGetSize(pSdb, SDB_COMPACT_DETAIL), 6);
+  for (int32_t i = 0; i < 3; ++i) {
+    EXPECT_TRUE(cdHasDetail(pSdb, i, 5001));
+    EXPECT_TRUE(cdHasDetail(pSdb, i, 5002));
+    EXPECT_FALSE(cdHasDetail(pSdb, i, 9999));
+  }
+  EXPECT_FALSE(cdHasDetail(pSdb, 10, 5001));
+  EXPECT_FALSE(cdHasDetail(pSdb, 11, 5001));
+  sdbCleanup(pSdb);
+
+  // the file was rewritten, so nothing is skipped any more
+  pSdb = cdOpenSdb(&mnode, path);
+  ASSERT_NE(pSdb, nullptr);
+  ASSERT_EQ(sdbReadFile(pSdb), 0);
+  EXPECT_EQ(pSdb->loadSkipped, 0);
+  EXPECT_EQ(sdbGetSize(pSdb, SDB_COMPACT_DETAIL), 6);
+  sdbCleanup(pSdb);
+  taosRemoveDir(path);
 }

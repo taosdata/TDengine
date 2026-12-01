@@ -695,6 +695,12 @@ static int32_t sdbReadFileImp(SSdb *pSdb) {
       continue;
     }
 
+    SdbLoadFilterFp filterFp = pSdb->loadFilterFps[pRaw->type];
+    if (filterFp != NULL && (*filterFp)(pSdb, pRaw, 1) > 0) {
+      pSdb->loadSkipped++;
+      continue;
+    }
+
     code = sdbWriteWithoutFree(pSdb, pRaw);
     if (code != 0) {
       mError("failed to exec sdbWrite while read sdb file:%s since %s", file, terrstr());
@@ -726,23 +732,37 @@ int32_t sdbReadFile(SSdb *pSdb) {
   (void)taosThreadMutexLock(&pSdb->filelock);
 
   sdbResetData(pSdb);
+  pSdb->loadSkipped = 0;  // reset here, sdbReadFileImp returns early when sdb.data does not exist
   int32_t code = sdbReadFileImp(pSdb);
   if (code != 0) {
     mError("failed to read sdb file since %s", tstrerror(code));
     sdbResetData(pSdb);
+    (void)taosThreadMutexUnlock(&pSdb->filelock);
     return code;
   }
 
-  // Check if sdb.data needs encryption migration
+  // phase 2: the whole file is loaded, a filter may now drop more records from memory and returns how many it
+  // dropped; they are counted together with the records skipped in phase 1, so one check decides the rewrite below
+  for (int32_t i = 0; i < SDB_MAX; ++i) {
+    if (pSdb->loadFilterFps[i] == NULL) continue;
+    int32_t dropped = (*pSdb->loadFilterFps[i])(pSdb, NULL, 2);
+    if (dropped > 0) pSdb->loadSkipped += dropped;
+  }
+
+  // Rewrite sdb.data when it needs encryption migration, or when load filters skipped records, so the skipped
+  // records are gone from the file and are not read again at the next start
   bool isEncrypted = pSdb->encrypted;
-  if (!isEncrypted && tsMetaKey[0] != '\0') {
-    mInfo("sdb.data read successfully, now migrating to encrypted format");
+  bool needMigrate = !isEncrypted && tsMetaKey[0] != '\0';
+  if (pSdb->loadSkipped > 0) {
+    mInfo("sdb.data: %" PRId64 " records were skipped by load filters, rewrite the file", pSdb->loadSkipped);
+  }
+  if (needMigrate || pSdb->loadSkipped > 0) {
+    mInfo("sdb.data read successfully, now rewriting it (encryption migration or skipped records)");
 
     // Rewrite sdb.data with encryption (atomic operation)
     code = sdbWriteFileImp(pSdb, -1);
     if (code != 0) {
-      mError("failed to migrate sdb.data to encrypted format since %s", tstrerror(code));
-      // Don't fail the read, continue
+      mError("failed to rewrite sdb.data (encryption migration or skipped records) since %s", tstrerror(code));
       (void)taosThreadMutexUnlock(&pSdb->filelock);
       return code;
     }
@@ -750,16 +770,19 @@ int32_t sdbReadFile(SSdb *pSdb) {
     // sdbWriteFileImp above already rewrote the file in the correct on-disk format and persisted the
     // encrypted flag to match (with the real value, not a hardcoded true). Reuse that actual value
     // here instead of forcing true, so a plaintext migration (key still unavailable) does not leave
-    // mnode.json claiming the file is encrypted while the disk holds plaintext.
-    if (pSdb->persistEncryptedFlagFp != NULL && pSdb->pMnodeForCallback != NULL) {
-      code = pSdb->persistEncryptedFlagFp(pSdb->pMnodeForCallback, pSdb->encrypted);
-      if (code == 0) {
-        mInfo("sdb.data migrated and persisted encrypted flag(%d) to mnode.json successfully", pSdb->encrypted);
+    // mnode.json claiming the file is encrypted while the disk holds plaintext. The flag is unchanged when the
+    // rewrite was only caused by skipped records, so it is persisted for a migration only.
+    if (needMigrate) {
+      if (pSdb->persistEncryptedFlagFp != NULL && pSdb->pMnodeForCallback != NULL) {
+        code = pSdb->persistEncryptedFlagFp(pSdb->pMnodeForCallback, pSdb->encrypted);
+        if (code == 0) {
+          mInfo("sdb.data migrated and persisted encrypted flag(%d) to mnode.json successfully", pSdb->encrypted);
+        } else {
+          mError("failed to persist encrypted flag to mnode.json since %s", tstrerror(code));
+        }
       } else {
-        mError("failed to persist encrypted flag to mnode.json since %s", tstrerror(code));
+        mWarn("sdb.data migrated but no callback to persist flag");
       }
-    } else {
-      mWarn("sdb.data migrated but no callback to persist flag");
     }
   }
 

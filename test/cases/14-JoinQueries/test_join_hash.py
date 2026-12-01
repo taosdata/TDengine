@@ -397,6 +397,370 @@ class TestJoinHash:
         """
         self.run_case_file("test_join_hash_time_range")
 
+    def test_full_hash_join_on_time_range(self):
+        """Limit Full Hash Join matching to the ON timestamp range.
+
+        1. Keep both inputs' unmatched rows, including rows with NULL keys.
+        2. Intersect bounds on opposite inputs through timestamp equality.
+        3. Preserve residual ON predicates and avoid pruning through OR.
+        4. Preserve variable-length composite keys and larger input counts.
+
+        Catalog:
+            - Query
+
+        Since: v3.4.4.0
+
+        Labels: common,ci
+
+        Jira: None
+
+        History:
+            - 2026-11-25 Tony Zhang added Full Hash Join range coverage.
+        """
+        self.do_full_hash_join_on_time_range()
+        self.do_full_hash_join_on_time_range_large_inputs()
+
+    def check_full_hash_match_range(self, sql, expected_range):
+        tdSql.query("EXPLAIN VERBOSE TRUE " + sql)
+        plan = "\n".join(str(row[0]) for row in tdSql.queryResult)
+        tdSql.checkEqual("algo=Hash" in plan, True)
+        range_label = "Match Time Range:"
+        tdSql.checkEqual(range_label in plan, expected_range is not None)
+        if expected_range is not None:
+            lower, upper = expected_range
+            tdSql.checkEqual(f"{range_label} [{lower}, {upper}]" in plan, True)
+            tdSql.checkEqual("-> Partition" in plan, False)
+
+    def test_full_hash_match_range_nanoseconds(self):
+        """Report and apply a FULL JOIN match range in nanoseconds.
+
+        A strict ON bound one tick below the matching row must leave that
+        row matched and return both earlier rows with NULL on the other side.
+
+        Since: v3.5.0.0
+        """
+        db = "hash_join_range_ns"
+        base = 1735689600000000000
+        tdSql.execute(f"create database {db} precision 'ns'")
+        try:
+            for name in ("l", "r"):
+                tdSql.execute(f"create table {db}.{name} (ts timestamp, v int)")
+                tdSql.execute(f"insert into {db}.{name} values "
+                              f"({base}, 0) ({base + 1}, 1)")
+            sql = (
+                f"select /*+ HASH_JOIN() */ a.v, b.v from {db}.l a "
+                f"full join {db}.r b on a.ts=b.ts and a.v=b.v "
+                "and a.ts > '2025-01-01T00:00:00.000000000Z' "
+                "and a.ts < '2025-01-01T00:00:00.000000002Z'"
+            )
+            self.check_full_hash_match_range(sql, (base + 1, base + 1))
+            tdSql.query(sql)
+            assert Counter(tdSql.queryResult) == Counter(
+                [(0, None), (None, 0), (1, 1)]
+            )
+        finally:
+            tdSql.execute(f"drop database {db}")
+
+    def do_full_hash_join_on_time_range(self):
+        tdSql.execute("use hash_join_snap")
+        base = 1735689600000
+        var_keys = ("x", None, "xyz", "abcd", "abcde", "f", "gg")
+        var_key_sql = [
+            "null" if key is None else f"'{key}'" for key in var_keys
+        ]
+        for table, rows in (
+            ("range_l", [(0, 1), (1, 1), (2, 2), (3, None), (4, 4), (5, 5)]),
+            ("range_r", [(0, 1), (1, 1), (2, 2), (3, None), (4, 4), (6, 6)]),
+        ):
+            tdSql.execute(
+                f"create table {table} (ts timestamp, k int, v int, "
+                "vk varchar(16))"
+            )
+            values = ",".join(
+                f"({base + offset}, {key if key is not None else 'null'}, "
+                f"{offset + (10 if table == 'range_l' else 20)}, "
+                f"{var_key_sql[offset]})"
+                for offset, key in rows
+            )
+            tdSql.execute(f"insert into {table} values {values}")
+
+        prefix = "select a.k, a.v, b.k, b.v from "
+        left_right = "range_l a full join range_r b "
+        right_left = "range_r b full join range_l a "
+        equi = "on a.ts = b.ts and a.k = b.k and "
+        lower = "a.ts > '2025-01-01T00:00:00.001Z'"
+        upper = "b.ts < '2025-01-01T00:00:00.005Z'"
+        all_unmatched = [
+            (1, 10, None, None), (1, 11, None, None), (2, 12, None, None),
+            (None, 13, None, None), (4, 14, None, None), (5, 15, None, None),
+            (None, None, 1, 20), (None, None, 1, 21), (None, None, 2, 22),
+            (None, None, None, 23), (None, None, 4, 24), (None, None, 6, 26),
+        ]
+        for tables in (left_right, right_left):
+            sql = prefix + tables + equi + f"{lower} and {upper} and a.v <> 14"
+            self.check_full_hash_match_range(sql, (base + 2, base + 4))
+            tdSql.query(sql)
+            expected = [
+                row for row in all_unmatched if row[1] != 12 and row[3] != 22
+            ]
+            expected.append((2, 12, 2, 22))
+            tdSql.checkEqual(Counter(tdSql.queryResult), Counter(expected))
+
+        sql = prefix + left_right + equi + f"({lower} or a.v = 11) and a.v < 12"
+        self.check_full_hash_match_range(sql, None)
+        tdSql.query(sql)
+        expected = [
+            row for row in all_unmatched if row[1] != 11 and row[3] != 21
+        ]
+        expected.append((1, 11, 1, 21))
+        tdSql.checkEqual(Counter(tdSql.queryResult), Counter(expected))
+
+        sql = prefix + left_right + equi + "(a.ts > '2025-01-01T00:00:01Z')"
+        self.check_full_hash_match_range(sql, (base + 1001, 2**63 - 1))
+        tdSql.query(sql)
+        tdSql.checkEqual(Counter(tdSql.queryResult), Counter(all_unmatched))
+
+        sql = (
+            "select a.vk, a.k, a.v, b.vk, b.k, b.v from " + left_right
+            + "on a.ts = b.ts and a.vk = b.vk and a.k = b.k "
+            "and a.ts > '2025-01-01T00:00:01Z'"
+        )
+        self.check_full_hash_match_range(sql, (base + 1001, 2**63 - 1))
+        tdSql.query(sql)
+        expected = [
+            (var_keys[lv - 10] if lv is not None else None, lk, lv,
+             var_keys[rv - 20] if rv is not None else None, rk, rv)
+            for lk, lv, rk, rv in all_unmatched
+        ]
+        tdSql.checkEqual(Counter(tdSql.queryResult), Counter(expected))
+        print("Full Hash Join ON range and residuals ............ [ passed ]")
+
+    def do_full_hash_join_on_time_range_large_inputs(self):
+        base = 1735689600000
+        row_count = 9000
+        for table in ("range_many_l", "range_many_r"):
+            tdSql.execute(f"create table {table} (ts timestamp, k int)")
+            for start in range(0, row_count, 1000):
+                values = ",".join(
+                    f"({base + offset}, {offset % 5})"
+                    for offset in range(start, start + 1000)
+                )
+                tdSql.execute(f"insert into {table} values {values}")
+        sql = (
+            "select a.k as lk, b.k as rk from range_many_l a "
+            "full join range_many_r b on a.ts = b.ts and a.k = b.k "
+            "and a.ts > '2025-01-01T00:00:02.000Z' "
+            "and a.ts < '2025-01-01T00:00:02.003Z'"
+        )
+        self.check_full_hash_match_range(sql, (base + 2001, base + 2002))
+        tdSql.query(
+            "select count(*), count(lk), count(rk), count(lk + rk) "
+            f"from ({sql})"
+        )
+        tdSql.checkRows(1)
+        for column, value in enumerate((2 * row_count - 2, row_count,
+                                         row_count, 2)):
+            tdSql.checkData(0, column, value)
+        print("Full Hash Join ON range with larger inputs ........ [ passed ]")
+
+    def test_join_time_pruning(self):
+        """Check scan bounds and preserved rows across JOIN types.
+
+        Compare EXPLAIN scan ranges with the expected bounds and verify the
+        complete result, including unmatched rows and LIMIT subqueries.
+
+        Since: v3.5.0.0
+        """
+        tdSql.execute("use hash_join_snap")
+        base = 1735689600000
+        for table, delta in (("prune_l", 0), ("prune_r", 10)):
+            tdSql.execute(f"create table {table} (ts timestamp, k int, v int)")
+            values = " ".join(
+                f"({base + i}, {2 if delta and i == 2 else 1}, {delta + i})"
+                for i in range(5)
+            )
+            tdSql.execute(f"insert into {table} values {values}")
+
+        def check(sql, bounds, rows, hash_ranges=None):
+            tdSql.query("explain verbose true " + sql)
+            if hash_ranges is not None:
+                plan = [line.strip() for line, in tdSql.queryResult]
+                assert any("algo=Hash" in line for line in plan), sql
+                ranges = [line for line in plan
+                          if line.startswith("Match Time Range:")]
+                assert ranges == [f"Match Time Range: [{lo}, {hi}]"
+                                  for lo, hi in hash_ranges], sql
+            table = None
+            scans = {}
+            for line, in tdSql.queryResult:
+                if "Table Scan on " in line:
+                    table = line.split("Table Scan on ")[1].split()[0]
+                elif table and line.strip().startswith("Time Range:"):
+                    scans[table] = line.strip()
+                    table = None
+            for table, expected in zip(("prune_l", "prune_r"), bounds):
+                if expected is None:
+                    continue
+                lo, hi = expected
+                assert scans[table] == f"Time Range: [{lo}, {hi}]", (sql, scans)
+            tdSql.query(sql)
+            assert Counter(tdSql.queryResult) == Counter(rows), (sql, rows)
+
+        full = (-(2**63), 2**63 - 1)
+        window = (base + 1, base + 3)
+        left = [(i, None) for i in (0, 2, 4)]
+        right = [(None, i + 10) for i in (0, 2, 4)]
+        matches = [(1, 11), (3, 13)]
+        cases = (
+            ("inner", (window, window), matches),
+            ("left", (full, window), matches + left),
+            ("right", (window, full), matches + right),
+            ("full", (full, full), matches + left + right),
+            ("left semi", (window, window), [(1,), (3,)]),
+            ("right semi", (window, window), [(11,), (13,)]),
+            ("left anti", (full, window), [(0,), (2,), (4,)]),
+            ("right anti", (window, full), [(10,), (12,), (14,)]),
+        )
+        for kind, bounds, rows in cases:
+            cols = "a.v, b.v"
+            if "semi" in kind or "anti" in kind:
+                cols = "a.v" if kind.startswith("left") else "b.v"
+            for side in ("a", "b"):
+                sql = (
+                    f"select {cols} from prune_l a {kind} join prune_r b "
+                    f"on a.ts=b.ts and a.k=b.k and {side}.ts > "
+                    f"'2025-01-01T00:00:00.000Z' and {side}.ts < "
+                    "'2025-01-01T00:00:00.004Z'"
+                )
+                check(sql, bounds, rows)
+                hinted = sql.replace("select ", "select /*+ HASH_JOIN() */ ")
+                # Ordinary INNER and both directions of SEMI only need the
+                # narrowed scans, even when ON filters the matched side.
+                direct = kind == "inner" or "semi" in kind
+                check(hinted, bounds, rows, hash_ranges=[] if direct else None)
+
+        # LIMIT selects timestamps 0, 1 and 2. Pushing the range through it
+        # would incorrectly include timestamp 3 and produce a second match.
+        check(
+            "select /*+ HASH_JOIN() */ a.v from "
+            "(select ts, k, v from prune_l order by ts limit 3) a "
+            "inner join prune_r b on a.ts=b.ts and a.k=b.k "
+            "and b.ts > '2025-01-01T00:00:00.000Z' "
+            "and b.ts < '2025-01-01T00:00:00.004Z'",
+            (full, window), [(1,)], hash_ranges=[window],
+        )
+
+        check(
+            "select a.v, b.v from prune_l a cross join prune_r b "
+            "where a.ts = '2025-01-01T00:00:00.001Z'",
+            (None, full),
+            [(1, j + 10) for j in range(5)],
+        )
+        check(
+            "select a.v, b.v from prune_l a left join prune_r b "
+            "on a.k = b.k and a.ts = '2025-01-01T00:00:00.001Z'",
+            (full, full),
+            [(1, j + 10) for j in (0, 1, 3, 4)] +
+            [(i, None) for i in (0, 2, 3, 4)],
+        )
+
+        check(
+            "select a.v, b.v from prune_l a left window join prune_r b "
+            "window_time(a.ts + 1a, b.ts) window_offset(0a, 0a) "
+            "where a.ts = '2025-01-01T00:00:00.001Z'",
+            (None, full),
+            [(1, 12)],
+        )
+        check(
+            "select a.v from prune_l a left anti join prune_r b "
+            "on a.ts = b.ts and a.k = b.k "
+            "and a.ts > '2025-01-01T00:00:00.003Z' "
+            "and b.ts < '2025-01-01T00:00:00.002Z'",
+            (full, None),
+            [(i,) for i in range(5)],
+        )
+
+        for direction in ("left", "right"):
+            probe, peer = ("a", "b") if direction == "left" else ("b", "a")
+            for op, allowed, offsets in (
+                (">", (full[0], window[1]), (-1,)),
+                (">=", (full[0], window[1]), (0,)),
+                ("<", (window[0], full[1]), (1,)),
+                ("<=", (window[0], full[1]), (0,)),
+                ("=", window, (0,)),
+                ("window", (base + 1, base + 4), (0, 1)),
+            ):
+                if op == "window":
+                    join = "window join prune_r b window_offset(0a, 1a)"
+                else:
+                    join = f"asof join prune_r b on {probe}.ts {op} {peer}.ts"
+                sql = (
+                    f"select a.v, b.v from prune_l a {direction} {join} "
+                    f"where {probe}.ts >= '2025-01-01T00:00:00.001Z' "
+                    f"and {probe}.ts <= '2025-01-01T00:00:00.003Z'"
+                )
+                pairs = [(i, i + d) for i in (1, 2, 3) for d in offsets]
+                if direction == "right":
+                    pairs = [(j, i) for i, j in pairs]
+                bounds = ((window, allowed) if direction == "left" else
+                          (allowed, window))
+                check(sql, bounds, [(i, j + 10) for i, j in pairs])
+
+            # A probe at base plus this offset is one tick past TSKEY_MAX.
+            offset = full[1] - base + 1
+            for lo, peer_range in ((0, (base, full[1])),
+                                   (offset, (full[1], full[0]))):
+                sql = (
+                    f"select a.v, b.v from prune_l a {direction} window join "
+                    f"prune_r b window_offset({lo}a, {offset}a) "
+                    f"where {probe}.ts = {base}"
+                )
+                bounds = ((base, base), peer_range)
+                if direction == "left":
+                    matches = [(0, 10 + i) for i in range(5)]
+                    rows = matches if lo == 0 else [(0, None)]
+                else:
+                    bounds = bounds[::-1]
+                    matches = [(i, 10) for i in range(5)]
+                    rows = matches if lo == 0 else [(None, 10)]
+                check(sql, bounds, rows)
+
+    def test_window_join_offset_limits(self):
+        """Check partial and empty windows at both timestamp limits.
+
+        Compare LEFT and RIGHT WINDOW JOIN results with exact integer
+        arithmetic for positive, negative and cross-zero offsets.
+
+        Since: v3.5.0.0
+        """
+        tdSql.execute("use hash_join_snap")
+        times = (-(2**63), -(2**63) + 1, 2**63 - 2, 2**63 - 1)
+        base = 1735689600000
+        for table in ("win_limits_l", "win_limits_r"):
+            tdSql.execute(f"create table {table} "
+                          "(ts timestamp, event_ts timestamp, v int)")
+            values = " ".join(f"({base + i}, {ts}, {i})"
+                              for i, ts in enumerate(times))
+            tdSql.execute(f"insert into {table} values {values}")
+
+        for direction in ("left", "right"):
+            for lo, hi in ((-2, 0), (0, 2), (-1, 1), (1, 2), (-2, -1),
+                           (0, 0)):
+                sql = (
+                    f"select a.v, b.v from win_limits_l a {direction} "
+                    "window join win_limits_r b window_time(a.event_ts, "
+                    f"b.event_ts) window_offset({lo}a, {hi}a)"
+                )
+                expected = []
+                for i, probe in enumerate(times):
+                    peers = [j for j, ts in enumerate(times)
+                             if probe + lo <= ts <= probe + hi]
+                    for j in peers or [None]:
+                        expected.append((i, j) if direction == "left"
+                                        else (j, i))
+                tdSql.query(sql)
+                assert Counter(tdSql.queryResult) == Counter(expected), sql
+
     def test_join_algo_hint(self):
         """Validate explicit Hash Join and Merge Join algorithm hints.
 

@@ -359,10 +359,90 @@ std::string getVarRow(SColumnInfoData* pCol, int32_t row) {
   }
 
   char* p = static_cast<char*>(colDataGetData(pCol, row));
-  return std::string(varDataVal(p), varDataLen(p));
+  VarDataLenT len = 0;
+  memcpy(&len, p, sizeof(len));
+  return std::string(varDataVal(p), len);
 }
 
 }  // namespace
+
+TEST(testCase, colDataAssignNRows_unmaterialized_column) {
+  auto src = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 32, 1);
+  auto dst = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 32, 2);
+  ASSERT_EQ(colInfoDataEnsureCapacity(&src, 2, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colInfoDataEnsureCapacity(&dst, 2, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(src.pData, nullptr);
+  ASSERT_EQ(src.varmeta.offset[0], 0);
+  setVarRow(&dst, 0, "existing");
+  dst.hasNull = false;
+  src.hasNull = false;
+  EXPECT_EQ(colDataAssignNRows(&dst, 0, &src, 0, 2), TSDB_CODE_INVALID_PARA);
+  EXPECT_EQ(getVarRow(&dst, 0), "existing");
+  EXPECT_FALSE(dst.hasNull);
+
+  src.hasNull = true;
+  ASSERT_EQ(colDataAssignNRows(&dst, 0, &src, 0, 2), TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(colDataIsNull_s(&dst, 0));
+  EXPECT_TRUE(colDataIsNull_s(&dst, 1));
+  colDataDestroy(&src);
+  colDataDestroy(&dst);
+}
+
+TEST(testCase, colDataAssignNRows_reordered_range_is_atomic) {
+  auto src = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 32, 1);
+  auto dst = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 32, 2);
+  ASSERT_EQ(colInfoDataEnsureCapacity(&src, 3, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colInfoDataEnsureCapacity(&dst, 4, true), TSDB_CODE_SUCCESS);
+  setVarRow(&src, 2, "last");
+  setVarRow(&src, 1, "middle");
+  setVarRow(&src, 0, nullptr);
+  setVarRow(&dst, 0, "prefix");
+  dst.hasNull = false;
+
+  uint32_t prefixLen = dst.varmeta.length;
+  dst.varmeta.length = INT32_MAX - BLOBSTR_HEADER_SIZE;
+  EXPECT_EQ(colDataAssignNRows(&dst, 1, &src, 0, 3),
+            TSDB_CODE_QRY_NOT_ENOUGH_BUFFER);
+  EXPECT_EQ(dst.varmeta.length, INT32_MAX - BLOBSTR_HEADER_SIZE);
+  EXPECT_EQ(dst.varmeta.offset[1], 0);
+  EXPECT_EQ(dst.varmeta.offset[2], 0);
+  EXPECT_FALSE(dst.hasNull);
+
+  dst.varmeta.length = prefixLen;
+  ASSERT_EQ(colDataAssignNRows(&dst, 1, &src, 0, 3), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(getVarRow(&dst, 0), "prefix");
+  EXPECT_TRUE(colDataIsNull_s(&dst, 1));
+  EXPECT_EQ(getVarRow(&dst, 2), "middle");
+  EXPECT_EQ(getVarRow(&dst, 3), "last");
+  colDataDestroy(&src);
+  colDataDestroy(&dst);
+}
+
+TEST(testCase, colDataAssignNRows_materializes_mixed_broadcasts) {
+  auto src = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 32, 1);
+  auto dst = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 32, 2);
+  ASSERT_EQ(colInfoDataEnsureCapacity(&src, 4, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colInfoDataEnsureCapacity(&dst, 6, true), TSDB_CODE_SUCCESS);
+  char a[32] = {};
+  STR_TO_VARSTR(a, "first")
+  char b[32] = {};
+  STR_TO_VARSTR(b, "second")
+  ASSERT_EQ(colDataCopyNItems(&src, 0, a, 2, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataCopyNItems(&src, 2, b, 2, false), TSDB_CODE_SUCCESS);
+
+  ASSERT_EQ(colDataAssignNRowsExt(&dst, 0, &src, 2, 2, false),
+            TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataAssignNRows(&dst, 2, &src, 0, 4), TSDB_CODE_SUCCESS);
+  EXPECT_FALSE(dst.reassigned);
+  EXPECT_EQ(dst.varmeta.length, 2 * varDataTLen(a) + 4 * varDataTLen(b));
+  const char* expected[] = {"second", "second", "first", "first",
+                            "second", "second"};
+  for (int32_t i = 0; i < 6; ++i) {
+    EXPECT_EQ(getVarRow(&dst, i), expected[i]) << i;
+  }
+  colDataDestroy(&src);
+  colDataDestroy(&dst);
+}
 
 // Dropping leading rows from a variable-length column must also drop their payload, otherwise
 // the encoder keeps shipping bytes the caller explicitly asked to skip.
@@ -1442,6 +1522,62 @@ TEST(testCase, DatablockRecycleConcurrentTrim_test) {
   blockDataDestroy(pTemplate);
 }
 
+TEST(testCase, colDataAssignNRows_preserves_rows_after_middle_overwrite) {
+  DataBlockGuard block;
+  ASSERT_EQ(createDataBlock(block.put()), TSDB_CODE_SUCCESS);
+  auto info = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 32, 1);
+  ASSERT_EQ(blockDataAppendColInfo(block.get(), &info), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataEnsureCapacity(block.get(), 4), TSDB_CODE_SUCCESS);
+  block->info.rows = 4;
+  auto* dst = static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 0));
+  setVarRow(dst, 0, "A");
+  char repeated[8] = {};
+  STR_TO_VARSTR(repeated, "B")
+  ASSERT_EQ(colDataCopyNItems(dst, 1, repeated, 2, false), TSDB_CODE_SUCCESS);
+  setVarRow(dst, 3, nullptr);
+
+  ASSERT_EQ(colInfoDataEnsureCapacity(&info, 1, true), TSDB_CODE_SUCCESS);
+  setVarRow(&info, 0, "changed");
+  int32_t code = colDataAssignNRows(dst, 1, &info, 0, 1);
+  colDataDestroy(&info);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  auto checkRows = [](SSDataBlock* result) {
+    ASSERT_EQ(result->info.rows, 4);
+    auto* col =
+        static_cast<SColumnInfoData*>(taosArrayGet(result->pDataBlock, 0));
+    EXPECT_EQ(getVarRow(col, 0), "A");
+    EXPECT_EQ(getVarRow(col, 1), "changed");
+    EXPECT_EQ(getVarRow(col, 2), "B");
+    EXPECT_TRUE(colDataIsNull_s(col, 3));
+  };
+  checkRows(block.get());
+
+  DataBlockGuard decoded;
+  ASSERT_EQ(createOneDataBlock(block.get(), false, decoded.put()),
+            TSDB_CODE_SUCCESS);
+  std::vector<char> wire(blockGetEncodeSize(block.get()));
+  int32_t len = blockEncode(block.get(), wire.data(), wire.size(), 1);
+  ASSERT_GT(len, 0);
+  ASSERT_EQ(blockDecodeBounded(decoded.get(), wire.data(), len, nullptr),
+            TSDB_CODE_SUCCESS);
+  checkRows(decoded.get());
+
+  DataBlockGuard restored;
+  ASSERT_EQ(createOneDataBlock(block.get(), false, restored.put()),
+            TSDB_CODE_SUCCESS);
+  std::vector<char> buf(blockDataGetBufSize(block.get()));
+  ASSERT_EQ(blockDataToBuf(buf.data(), block.get()), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataFromBufBounded(restored.get(), buf.data(), buf.size()),
+            TSDB_CODE_SUCCESS);
+  checkRows(restored.get());
+
+  ASSERT_EQ(colDataAssignNRows(dst, 1, dst, 0, 2), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(getVarRow(dst, 0), "A");
+  EXPECT_EQ(getVarRow(dst, 1), "A");
+  EXPECT_EQ(getVarRow(dst, 2), "changed");
+  EXPECT_TRUE(colDataIsNull_s(dst, 3));
+}
+
 TEST(testCase, DatablockReassignedVarColumn_test) {
   SSDataBlock* src = NULL;
   SSDataBlock* dst = NULL;
@@ -1453,7 +1589,7 @@ TEST(testCase, DatablockReassignedVarColumn_test) {
   ASSERT_EQ(blockDataAppendColInfo(src, &srcCol), TSDB_CODE_SUCCESS);
   ASSERT_EQ(blockDataAppendColInfo(dst, &dstCol), TSDB_CODE_SUCCESS);
   ASSERT_EQ(blockDataEnsureCapacity(src, 4), TSDB_CODE_SUCCESS);
-  ASSERT_EQ(blockDataEnsureCapacity(dst, 4), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataEnsureCapacity(dst, 12), TSDB_CODE_SUCCESS);
 
   char value[32] = {0};
   STR_TO_VARSTR(value, "table_name")
@@ -1482,11 +1618,46 @@ TEST(testCase, DatablockReassignedVarColumn_test) {
 
   ASSERT_EQ(colDataAssignNRows(pDstCol, 0, pSrcCol, 0, 4), TSDB_CODE_SUCCESS);
   dst->info.rows = 4;
+  EXPECT_TRUE(pDstCol->reassigned);
+  EXPECT_EQ(pDstCol->varmeta.length, varDataTLen(value));
   checkColumnValue(pDstCol, "table_name");
 
   ASSERT_EQ(colDataAssign(pDstCol, pSrcCol, 4, &src->info), TSDB_CODE_SUCCESS);
   ASSERT_TRUE(pDstCol->reassigned);
   checkColumnValue(pDstCol, "table_name");
+
+  colDataSetNItemsNull(pSrcCol, 1, 1);
+  ASSERT_EQ(colDataAssignNRows(pDstCol, 4, pSrcCol, 0, 4), TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(pDstCol->reassigned);
+  EXPECT_EQ(pDstCol->varmeta.length, varDataTLen(value));
+  EXPECT_TRUE(colDataIsNull_s(pDstCol, 5));
+
+  colInfoDataCleanup(pSrcCol, src->info.capacity);
+  STR_TO_VARSTR(value, "other_name")
+  ASSERT_EQ(colDataCopyNItems(pSrcCol, 0, value, 4, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataAssignNRows(pDstCol, 8, pSrcCol, 0, 4), TSDB_CODE_SUCCESS);
+  dst->info.rows = 12;
+  EXPECT_EQ(getVarRow(pDstCol, 7), "table_name");
+  EXPECT_EQ(getVarRow(pDstCol, 8), "other_name");
+
+  std::vector<char> encoded(blockGetEncodeSize(dst));
+  int32_t bytes = blockEncode(dst, encoded.data(), encoded.size(), 1);
+  ASSERT_GT(bytes, 0);
+  DataBlockGuard decoded;
+  ASSERT_EQ(createOneDataBlock(dst, false, decoded.put()), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDecodeBounded(decoded.get(), encoded.data(), bytes, nullptr),
+            TSDB_CODE_SUCCESS);
+  ASSERT_EQ(decoded->info.rows, 12);
+  auto* col = static_cast<SColumnInfoData*>(taosArrayGet(decoded->pDataBlock,
+                                                        0));
+  ASSERT_NE(col, nullptr);
+  for (int32_t row = 0; row < 12; ++row) {
+    if (row == 5) {
+      EXPECT_TRUE(colDataIsNull_s(col, row));
+    } else {
+      EXPECT_EQ(getVarRow(col, row), row < 8 ? "table_name" : "other_name");
+    }
+  }
 
   colInfoDataCleanup(pDstCol, dst->info.capacity);
   ASSERT_FALSE(pDstCol->reassigned);

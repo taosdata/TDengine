@@ -15,6 +15,7 @@
 
 aux_source_directory(. MNODE_SDB_TEST_SRC)
 add_executable(sdbTest ${MNODE_SDB_TEST_SRC})
+target_include_directories(sdbTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../inc")
 target_link_libraries(
     sdbTest
     PUBLIC mgmt_mnode

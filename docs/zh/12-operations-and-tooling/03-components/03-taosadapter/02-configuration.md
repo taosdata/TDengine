@@ -215,11 +215,11 @@ taosAdapter 提供了参数 `restfulRowLimit`，用于控制 HTTP 接口返回�
 
 - **`log.keepDays`**
 
-  日志保留天数（正整数，默认值：`30`）。
+  日志保留天数（正整数，默认值：`3`）。
 
 - **`log.rotationCount`**
 
-  日志文件轮转数量（默认值：`30`）。
+  日志文件轮转数量（默认值：`3`）。
 
 - **`log.rotationSize`**
 
