@@ -15,19 +15,22 @@
 
 """Built-in whole-series diagnosis algorithms.
 
-These are statistical deviation scores: they need no deployment, no model
-artifact and no third-party package beyond numpy, so they work on every
-supported installation. A dynamic model deployed through ``/deploy`` keeps
-working alongside them; the request format is identical and ``algo`` selects
-either one.
+Each series is one sample and the request carries a dataset of them, so every
+built-in returns one score per series. These are statistical deviation scores:
+they need no deployment, no model artifact and no third-party package beyond
+numpy, so they work on every supported installation. A dynamic model deployed
+through ``/deploy`` keeps working alongside them on the single-series path.
 """
 
 import numpy as np
 
-from lib.base import AbstractSeriesDiagnosisService
+from lib.base import MIN_SERIES, AbstractSeriesDiagnosisDatasetService
+from lib.taosanalytics.algo.diagnosis.features import MIN_SERIES_LENGTH
+from lib.taosanalytics.algo.tool.param_util import to_float
 
-DEFAULT_MIN_POINTS = 50
-MIN_POINTS_FLOOR = 10
+# One minimum length for every built-in and deployed diagnosis model.
+DEFAULT_MIN_POINTS = MIN_SERIES_LENGTH
+MIN_POINTS_FLOOR = MIN_SERIES_LENGTH
 
 
 def deviation_score(series, mode, clip=0.0):
@@ -70,7 +73,7 @@ def deviation_score(series, mode, clip=0.0):
     return score
 
 
-class SeriesDeviationBase(AbstractSeriesDiagnosisService):
+class SeriesDeviationBase(AbstractSeriesDiagnosisDatasetService):
     """Shared parameter handling and validation for the built-in diagnosers.
 
     The class name does not start with ``_`` on purpose: the service loader
@@ -87,23 +90,33 @@ class SeriesDeviationBase(AbstractSeriesDiagnosisService):
         self.min_points = DEFAULT_MIN_POINTS
         self.clip = 0.0
 
-    def _validate_series(self):
-        if not self.series:
-            raise ValueError("series is empty, diagnosis needs at least %d points" % self.min_points)
-
-        n = len(self.series)
-        if n < self.min_points:
+    def _validate_dataset(self):
+        count = len(self.series_list)
+        if count < MIN_SERIES:
             raise ValueError(
-                "series too short for diagnosis: got %d, need >= %d" % (n, self.min_points)
+                "series diagnosis needs at least %d series, got %d" % (MIN_SERIES, count)
             )
 
-        for value in self.series:
-            if value is None or not np.isfinite(value):
-                raise ValueError("series contains NaN, ±Inf, or None values")
+        for index, series in enumerate(self.series_list, start=1):
+            if not series:
+                raise ValueError("series %d is empty" % index)
+            if len(series) < self.min_points:
+                raise ValueError(
+                    "series %d too short for diagnosis: got %d points, need >= %d"
+                    % (index, len(series), self.min_points)
+                )
+            for value in series:
+                if value is None or not np.isfinite(value):
+                    raise ValueError(
+                        "series %d contains NaN, ±Inf, or None values" % index
+                    )
 
     def execute(self):
-        self._validate_series()
-        return deviation_score(self.series, self._mode, self.clip)
+        self._validate_dataset()
+        return [
+            deviation_score(series, self._mode, self.clip)
+            for series in self.series_list
+        ]
 
     def set_params(self, params):
         super().set_params(params)
@@ -127,10 +140,7 @@ class SeriesDeviationBase(AbstractSeriesDiagnosisService):
             self.min_points = min_points
 
         if "clip" in params:
-            try:
-                clip = float(params["clip"])
-            except (TypeError, ValueError):
-                raise ValueError("parameter 'clip' must be a number")
+            clip = to_float(params["clip"], "parameter 'clip'")
             if clip < 0:
                 raise ValueError("parameter 'clip' must be >= 0")
             self.clip = clip
@@ -142,11 +152,12 @@ class SeriesDeviationBase(AbstractSeriesDiagnosisService):
 class _MADDiagnosisService(SeriesDeviationBase):
     """Robust deviation score based on the median absolute deviation."""
 
-    name = "diagnosis_mad"
+    name = "mad"
     desc = (
-        "whole-series anomaly score: the largest |x - median| divided by the "
+        "per-series anomaly score: the largest |x - median| divided by the "
         "scaled median absolute deviation (1.4826 * MAD), with the standard "
-        "deviation as the scale when MAD is zero; higher is more anomalous"
+        "deviation as the scale when MAD is zero; one score per series, higher "
+        "is more anomalous"
     )
     _mode = "mad"
 
@@ -154,9 +165,9 @@ class _MADDiagnosisService(SeriesDeviationBase):
 class _ZScoreDiagnosisService(SeriesDeviationBase):
     """Classic deviation score based on the mean and standard deviation."""
 
-    name = "diagnosis_zscore"
+    name = "zscore"
     desc = (
-        "whole-series anomaly score: the largest |x - mean| divided by the "
-        "standard deviation; higher is more anomalous"
+        "per-series anomaly score: the largest |x - mean| divided by the "
+        "standard deviation; one score per series, higher is more anomalous"
     )
     _mode = "zscore"
