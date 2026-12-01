@@ -1696,7 +1696,20 @@ int32_t tDeserializeSMDropSmaReq(void *buf, int32_t bufLen, SMDropSmaReq *pReq) 
     if (pReq->dropStreamReq == NULL) {
       TAOS_CHECK_EXIT(terrno);
     }
-    TAOS_CHECK_EXIT(tDecodeCStrToN(&decoder, pReq->dropStreamReq, pReq->dropStreamReqLen));
+    // dropStreamReq is a serialized binary blob (SMDropStreamReq), not a C string, and it is the
+    // trailing field of the message. A zero wire length would leave the payload pointer one past
+    // the decoded region and tDecodeCStrToN() would still copy one byte from there (CWE-125);
+    // a shorter-than-declared blob would leave the tail of the buffer uninitialized while the
+    // caller copies dropStreamReqLen bytes downstream. Require an exact, non-empty length.
+    {
+      uint8_t* pStr = NULL;
+      uint32_t wireLen = 0;
+      TAOS_CHECK_EXIT(tDecodeBinary(&decoder, &pStr, &wireLen));
+      if (wireLen == 0 || wireLen != (uint32_t)pReq->dropStreamReqLen) {
+        TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      }
+      TAOS_MEMCPY(pReq->dropStreamReq, pStr, wireLen);
+    }
   }
 
   tEndDecode(&decoder);
@@ -7171,7 +7184,7 @@ int32_t tDeserializeSRetrieveFuncReq(void *buf, int32_t bufLen, SRetrieveFuncReq
 
   for (int32_t i = 0; i < pReq->numOfFuncs; ++i) {
     char fname[TSDB_FUNC_NAME_LEN] = {0};
-    TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, fname));
+    TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, fname, sizeof(fname)));
     if (taosArrayPush(pReq->pFuncNames, fname) == NULL) {
       TAOS_CHECK_EXIT(terrno);
     }
@@ -12517,11 +12530,29 @@ int32_t tDeserializeSShowVariablesReq(void *buf, int32_t bufLen, SShowVariablesR
   TAOS_CHECK_EXIT(tDecodeU32(&decoder, &pReq->valLen));
 
   if (pReq->valLen > 0) {
+    // valLen + 1 must not wrap in uint32 (valLen == 0xFFFFFFFF would make calloc(0) succeed and
+    // turn the copy below into a heap overflow), and the allocation must stay bounded.
+    if (pReq->valLen > TSDB_MAX_MSG_SIZE) {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
     pReq->val = taosMemoryCalloc(1, pReq->valLen + 1);
     if (pReq->val == NULL) {
       TAOS_CHECK_EXIT(terrno);
     }
-    TAOS_CHECK_EXIT(tDecodeCStrToN(&decoder, pReq->val, pReq->valLen + 1));
+    // val is consumed downstream as a NUL-terminated C string (rawStrPatternMatch -> strlen), so
+    // the decoded buffer must always carry its terminator. wireLen == 0 must be rejected:
+    // tDecodeBinary() then yields a one-past-end pointer when the field is last in the message,
+    // and tDecodeCStrToN() would copy one byte past the decoded region (CWE-125). In-tree clients
+    // encode wireLen == valLen without a NUL and rely on the calloc zero tail; a NUL-inclusive
+    // wireLen == valLen + 1 is accepted only when its last byte is NUL.
+    char    *pStr = NULL;
+    uint32_t wireLen = 0;
+    TAOS_CHECK_EXIT(tDecodeBinary(&decoder, (uint8_t **)&pStr, &wireLen));
+    if (wireLen == 0 || (uint64_t)wireLen > (uint64_t)pReq->valLen + 1 ||
+        ((uint64_t)wireLen == (uint64_t)pReq->valLen + 1 && pStr[wireLen - 1] != '\0')) {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
+    TAOS_MEMCPY(pReq->val, pStr, wireLen);
   }
 
   tEndDecode(&decoder);
@@ -24178,6 +24209,10 @@ static int32_t tDecodeSSubmitTbData(SDecoder *pCoder, SSubmitTbData *pSubmitTbDa
   uint8_t *dataStart = pCoder->data + pCoder->pos;
   uint32_t posAfterCreate = 0;
 
+  // Set before the first exit path: a decoded row is a plain heap allocation, the arena only ever
+  // belongs to a locally built request. tDestroySubmitTbData relies on this to release the arena.
+  pSubmitTbData->pRowArena = NULL;
+
   TAOS_CHECK_EXIT(tStartDecode(pCoder));
   uint32_t pos = pCoder->pos;
   TAOS_CHECK_EXIT(tDecodeI32v(pCoder, &flags));
@@ -24363,9 +24398,12 @@ void tDestroySubmitTbData(SSubmitTbData *pTbData, int32_t flag) {
       int32_t nRow = TARRAY_SIZE(pTbData->aRowP);
       SRow  **rows = (SRow **)TARRAY_DATA(pTbData->aRowP);
 
-      for (int32_t i = 0; i < nRow; ++i) {
-        tRowDestroy(rows[i]);
-        rows[i] = NULL;
+      // Rows carved out of the arena are not individual allocations, release them all at once.
+      if (pTbData->pRowArena == NULL) {
+        for (int32_t i = 0; i < nRow; ++i) {
+          tRowDestroy(rows[i]);
+          rows[i] = NULL;
+        }
       }
       taosArrayDestroy(pTbData->aRowP);
       pTbData->aRowP = NULL;
@@ -24401,6 +24439,10 @@ void tDestroySubmitTbData(SSubmitTbData *pTbData, int32_t flag) {
   if (pTbData->pBlobSet) {
     tBlobSetDestroy(pTbData->pBlobSet);
     pTbData->pBlobSet = NULL;
+  }
+  if (pTbData->pRowArena) {
+    taosMemArenaDestroy(pTbData->pRowArena);
+    pTbData->pRowArena = NULL;
   }
   pTbData->aRowP = NULL;
 }

@@ -1902,6 +1902,22 @@ static int32_t createTableScanPhysiNode(SPhysiPlanContext* pCxt, SSubplan* pSubp
   (void)tNameGetFullDbName(&pScanLogicNode->tableName, pSubplan->dbFName);
   pTableScan->dataRequired = pScanLogicNode->dataRequired;
   pTableScan->lastScanType = pScanLogicNode->lastScanType;
+  pTableScan->alignSeedMode = pScanLogicNode->alignSeedMode;
+  pTableScan->alignSourceRange = pScanLogicNode->alignSourceRange;
+  if (pScanLogicNode->pAlignSeedPrevCols != NULL) {
+    pTableScan->pAlignSeedPrevCols = taosArrayDup(pScanLogicNode->pAlignSeedPrevCols, NULL);
+    if (pTableScan->pAlignSeedPrevCols == NULL) {
+      nodesDestroyNode((SNode*)pTableScan);
+      return terrno;
+    }
+  }
+  if (pScanLogicNode->pAlignSeedNextCols != NULL) {
+    pTableScan->pAlignSeedNextCols = taosArrayDup(pScanLogicNode->pAlignSeedNextCols, NULL);
+    if (pTableScan->pAlignSeedNextCols == NULL) {
+      nodesDestroyNode((SNode*)pTableScan);
+      return terrno;
+    }
+  }
   pTableScan->intervalLimit = pScanLogicNode->intervalLimit;
   pTableScan->pDynamicScanFuncs = NULL;
   int32_t code = nodesCloneList(pScanLogicNode->pDynamicScanFuncs, &pTableScan->pDynamicScanFuncs);
@@ -6370,8 +6386,18 @@ static EDealRes doRewritePrecalcExprs(SNode** pNode, void* pContext) {
   return DEAL_RES_CONTINUE;
 }
 
-static int32_t rewritePrecalcExprs(SPhysiPlanContext* pCxt, SNodeList* pList, SNodeList** pPrecalcExprs,
-                                   SNodeList** pRewrittenList) {
+static bool isKeptConstAggParam(const SNode* pNode) {
+  if (QUERY_NODE_VALUE != nodeType(pNode)) {
+    return false;
+  }
+  const SValueNode* pVal = (const SValueNode*)pNode;
+  // Decimal constants keep the data path (see funcHasDecimalConstParam); everything else
+  // stays a function value so the executor weights it by smaSourceRows on SMA blocks.
+  return !pVal->notReserved && !IS_DECIMAL_TYPE(pVal->node.resType.type);
+}
+
+static int32_t rewritePrecalcExprsImpl(SPhysiPlanContext* pCxt, SNodeList* pList, bool keepAggConstParams,
+                                       SNodeList** pPrecalcExprs, SNodeList** pRewrittenList) {
   if (NULL == pList) {
     return TSDB_CODE_SUCCESS;
   }
@@ -6407,12 +6433,43 @@ static int32_t rewritePrecalcExprs(SPhysiPlanContext* pCxt, SNodeList* pList, SN
       taosHashInit(LIST_LENGTH(pList), taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false, HASH_NO_LOCK);
   SRewritePrecalcExprsCxt cxt = {.errCode = TSDB_CODE_SUCCESS, .pPrecalcExprs = *pPrecalcExprs,
                                  .pSeenNames = pSeenNames};
-  nodesRewriteExprs(*pRewrittenList, doRewritePrecalcExprs, &cxt);
+  if (keepAggConstParams) {
+    // A direct constant data argument of an aggregate function is not a data column. Leave
+    // it as a VALUE parameter so the executor derives its block statistics (sum over
+    // smaSourceRows copies of the value) instead of collapsing it into a one-row precalc
+    // column, which loses the physical row count on one-row SMA blocks.
+    SNode* pFuncNode = NULL;
+    FOREACH(pFuncNode, *pRewrittenList) {
+      if (QUERY_NODE_FUNCTION != nodeType(pFuncNode)) {
+        continue;
+      }
+      SFunctionNode* pFunc = (SFunctionNode*)pFuncNode;
+      SListCell*     pCell = pFunc->pParameterList != NULL ? pFunc->pParameterList->pHead : NULL;
+      for (; pCell != NULL; pCell = pCell->pNext) {
+        if (isKeptConstAggParam(pCell->pNode)) {
+          continue;
+        }
+        nodesRewriteExpr(&pCell->pNode, doRewritePrecalcExprs, &cxt);
+      }
+    }
+  } else {
+    nodesRewriteExprs(*pRewrittenList, doRewritePrecalcExprs, &cxt);
+  }
   taosHashCleanup(pSeenNames);
   if (0 == LIST_LENGTH(cxt.pPrecalcExprs) || TSDB_CODE_SUCCESS != cxt.errCode) {
     NODES_DESTORY_LIST(*pPrecalcExprs);
   }
   return cxt.errCode;
+}
+
+static int32_t rewritePrecalcExprs(SPhysiPlanContext* pCxt, SNodeList* pList, SNodeList** pPrecalcExprs,
+                                   SNodeList** pRewrittenList) {
+  return rewritePrecalcExprsImpl(pCxt, pList, false, pPrecalcExprs, pRewrittenList);
+}
+
+static int32_t rewritePrecalcExprsKeepAggConsts(SPhysiPlanContext* pCxt, SNodeList* pList,
+                                                SNodeList** pPrecalcExprs, SNodeList** pRewrittenList) {
+  return rewritePrecalcExprsImpl(pCxt, pList, true, pPrecalcExprs, pRewrittenList);
 }
 
 static int32_t rewritePrecalcExpr(SPhysiPlanContext* pCxt, SNode* pNode, SNodeList** pPrecalcExprs,
@@ -6553,7 +6610,7 @@ static int32_t createAggPhysiNode(SPhysiPlanContext* pCxt, SNodeList* pChildren,
   SNodeList* pAggFuncs = NULL;
   int32_t    code = rewritePrecalcExprs(pCxt, pAggLogicNode->pGroupKeys, &pPrecalcExprs, &pGroupKeys);
   if (TSDB_CODE_SUCCESS == code) {
-    code = rewritePrecalcExprs(pCxt, pAggLogicNode->pAggFuncs, &pPrecalcExprs, &pAggFuncs);
+    code = rewritePrecalcExprsKeepAggConsts(pCxt, pAggLogicNode->pAggFuncs, &pPrecalcExprs, &pAggFuncs);
   }
   nodesWalkExprs(pAggFuncs, hasCountLikeFunc, &pAgg->hasCountLikeFunc);
 

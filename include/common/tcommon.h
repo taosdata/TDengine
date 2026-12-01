@@ -398,6 +398,13 @@ typedef struct SFunctParam {
   int32_t  type;
   SColumn* pCol;
   SVariant param;
+  // Copied from SValueNode. A fixed parameter (e.g. top's K, percentile's pct) is not a
+  // data column and must not be materialized for row-based processing.
+  bool notReserved;
+  // Type modifiers of a literal parameter; a materialized constant column needs them
+  // (e.g. decimal scale, timestamp precision).
+  int8_t scale;
+  int8_t precision;
 } SFunctParam;
 
 // the structure for sql function in select clause

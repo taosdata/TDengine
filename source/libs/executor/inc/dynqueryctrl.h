@@ -117,6 +117,7 @@ typedef struct SVtbScanDynCtrlInfo {
   bool             needRedeploy;
   bool             hasPartition;
   bool             genNewParam;
+  bool             readyInitialized;
   bool                 activeScopeValid;
   SVtbAggDispatchScope activeAggScope;
   void*                pAggGroupIter;

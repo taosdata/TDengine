@@ -76,6 +76,7 @@ extern "C" {
 #include "taosdef.h"
 #include "taoserror.h"
 #include "tcurl.h"
+#include "tdataformat.h"
 #include "tdatablock.h"
 #include "tglobal.h"
 #include "tmisce.h"
@@ -37816,7 +37817,7 @@ class StreamTriggerSparseSlidingTest : public StreamTriggerRowObservabilityTest 
     stub_.set(stTriggerTaskAcquireRequest, deferSparseSlidingRequest);
   }
 
-  void SetRows(const std::vector<TSKEY>& timestamps) {
+  void SetRowData(const std::vector<TSKEY>& timestamps) {
     ASSERT_FALSE(timestamps.empty());
     ASSERT_EQ(blockDataEnsureCapacity(block_, timestamps.size()), TSDB_CODE_SUCCESS);
     auto* tsCol = static_cast<SColumnInfoData*>(taosArrayGet(block_->pDataBlock, 0));
@@ -37835,6 +37836,11 @@ class StreamTriggerSparseSlidingTest : public StreamTriggerRowObservabilityTest 
     ASSERT_EQ(taosObjListAppend(metas_, &meta), TSDB_CODE_SUCCESS);
     group_.oldThreshold = meta.skey - 1;
     group_.newThreshold = meta.ekey;
+  }
+
+  void SetRows(const std::vector<TSKEY>& timestamps) {
+    SetRowData(timestamps);
+    ASSERT_FALSE(HasFatalFailure());
     SSTriggerDataSlice slice = {};
     slice.pDataBlock = block_;
     slice.endIdx = timestamps.size();
@@ -38110,6 +38116,10 @@ TEST_F(StreamTriggerSparseSlidingTest, ManyTablesReusePendingWindowsBeforeCalend
 
 class StreamTriggerSparseVirtualSlidingTest : public StreamTriggerSparseSlidingTest {
  protected:
+  void SetRows(const std::vector<TSKEY>& timestamps) {
+    SetRowData(timestamps);
+  }
+
   void SetUp() override {
     StreamTriggerSparseSlidingTest::SetUp();
     task_.isVirtualTable = true;
@@ -38183,7 +38193,7 @@ class StreamTriggerSparseVirtualSlidingTest : public StreamTriggerSparseSlidingT
     ASSERT_EQ(tSimpleHashPut(task_.pVirtTableInfos, &uid, sizeof(uid), &info, sizeof(info)), TSDB_CODE_SUCCESS);
   }
 
-  void RespondPseudoColumns(int64_t uid) {
+  void RespondPseudoColumns(int64_t uid, bool nullName = false) {
     ASSERT_EQ(progress_->pendingPulls, 1);
     ASSERT_EQ(progress_->pullReq.base.type, STRIGGER_PULL_VTABLE_PSEUDO_COL);
     ASSERT_EQ(progress_->pullReq.virTablePseudoColReq.uid, uid);
@@ -38191,7 +38201,7 @@ class StreamTriggerSparseVirtualSlidingTest : public StreamTriggerSparseSlidingT
     char              name[TSDB_TABLE_NAME_LEN] = {};
     const std::string value = "vtable_" + std::to_string(uid);
     STR_TO_VARSTR(name, value.c_str());
-    ASSERT_EQ(colDataSetVal(static_cast<SColumnInfoData*>(taosArrayGet(pseudoBlock_->pDataBlock, 0)), 0, name, false),
+    ASSERT_EQ(colDataSetVal(static_cast<SColumnInfoData*>(taosArrayGet(pseudoBlock_->pDataBlock, 0)), 0, name, nullName),
               TSDB_CODE_SUCCESS);
     pseudoBlock_->info.rows = 1;
     std::vector<char> payload(blockGetEncodeSize(pseudoBlock_));
@@ -38308,6 +38318,214 @@ TEST_F(StreamTriggerSparseVirtualSlidingTest, PseudoColumnPausesDoNotSortEachMis
   EXPECT_EQ(group_.windows.neles, 0);
   RecordProperty("sorted_windows", std::to_string(gSparseSortedWindows));
   EXPECT_LE(gSparseSortedWindows, 2 * windowCount);
+}
+
+class StreamTriggerVirtualZerothStateTest : public StreamTriggerSparseVirtualSlidingTest {
+ protected:
+  void SetUp() override {
+    StreamTriggerSparseVirtualSlidingTest::SetUp();
+    task_.interval = {};
+    task_.triggerType = STREAM_TRIGGER_STATE;
+    context_.triggerType = STREAM_TRIGGER_STATE;
+    task_.placeHolderBitmap = 0;
+    task_.pStateSlotIds = taosArrayInit_s(sizeof(int16_t), 2);
+    ASSERT_NE(task_.pStateSlotIds, nullptr);
+    *static_cast<int16_t*>(taosArrayGet(task_.pStateSlotIds, 0)) = 0;
+    *static_cast<int16_t*>(taosArrayGet(task_.pStateSlotIds, 1)) = 1;
+    SValueNode* zeroth = nullptr;
+    ASSERT_EQ(nodesMakeNode(QUERY_NODE_VALUE, reinterpret_cast<SNode**>(&zeroth)), TSDB_CODE_SUCCESS);
+    zeroth->node.resType.type = TSDB_DATA_TYPE_TIMESTAMP;
+    zeroth->node.resType.bytes = sizeof(TSKEY);
+    TSKEY zerothValue = 110;
+    ASSERT_EQ(nodesSetValueNodeValue(zeroth, &zerothValue), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(nodesListMakeStrictAppend(&task_.pStateZeroths, reinterpret_cast<SNode*>(zeroth)),
+              TSDB_CODE_SUCCESS);
+    SValueNode* wildcard = nullptr;
+    ASSERT_EQ(nodesMakeNode(QUERY_NODE_VALUE, reinterpret_cast<SNode**>(&wildcard)), TSDB_CODE_SUCCESS);
+    wildcard->isNull = true;
+    ASSERT_EQ(nodesListMakeStrictAppend(&task_.pStateZeroths, reinterpret_cast<SNode*>(wildcard)),
+              TSDB_CODE_SUCCESS);
+  }
+
+  void TearDown() override {
+    taosArrayDestroy(task_.pStateSlotIds);
+    nodesDestroyList(task_.pStateZeroths);
+    for (SArray* values : {group_.ds.pStateVals, group_.ds.pPendingStateVals}) {
+      for (int32_t i = 0; i < taosArrayGetSize(values); ++i) {
+        auto* value = static_cast<SValue*>(taosArrayGet(values, i));
+        valueClearDatum(value, value->type);
+      }
+      taosArrayDestroy(values);
+    }
+    taosMemoryFree(group_.ds.stateKeyDefined);
+    taosMemoryFree(group_.ds.pendingColTouched);
+    StreamTriggerSparseVirtualSlidingTest::TearDown();
+  }
+
+  void CheckSavedZeroth(bool partialNull, bool backward = false) {
+    if (backward) {
+      task_.stateExtend = STATE_WIN_EXTEND_OPTION_BACKWARD;
+      task_.watermark = 20000;
+      task_.ignoreDisorder = true;
+      task_.maxDelayNs = INT64_C(30000000000);
+    }
+    SetRows({110});
+    BeginVirtualTables();
+    AddVirtualTable(0, 0, 1);
+    ASSERT_EQ(StartCheck(), TSDB_CODE_SUCCESS);
+    RespondPseudoColumns(1000);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_EQ(group_.windows.neles, 1);
+    EXPECT_TRUE(Pending().empty());
+
+    SetRows({120, 130});
+    BeginVirtualTables();
+    AddVirtualTable(0, 0, 2);
+    ResumeCheck();
+    ASSERT_EQ(StartCheck(), TSDB_CODE_SUCCESS);
+    RespondPseudoColumns(1000, partialNull);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_EQ(group_.windows.neles, 1);
+    const auto* open = static_cast<const SSTriggerWindow*>(taosObjListGetHead(&group_.windows));
+    EXPECT_EQ(open->range.skey, 130);
+    EXPECT_EQ(open->wrownum, 1);
+    const auto params = Pending();
+    ASSERT_EQ(params.size(), 1U);
+    EXPECT_EQ(params[0].wstart, 120);
+    EXPECT_EQ(params[0].wend, backward ? 129 : 120);
+    EXPECT_EQ(params[0].wrownum, 1);
+  }
+};
+
+TEST_F(StreamTriggerVirtualZerothStateTest, DiscardSavedZerothAfterPseudoResponse) {
+  CheckSavedZeroth(false);
+}
+
+TEST_F(StreamTriggerVirtualZerothStateTest, DiscardSavedZerothOnPartialNullCutAfterPseudoResponse) {
+  CheckSavedZeroth(true);
+}
+
+TEST_F(StreamTriggerVirtualZerothStateTest, BackwardExtendWithWatermarkAndMaxDelayDiscardsSavedZeroth) {
+  CheckSavedZeroth(false, true);
+}
+
+TEST_F(StreamTriggerVirtualZerothStateTest, DiscardNewZerothKeepsSavedNonzeroWindow) {
+  SetRows({100});
+  BeginVirtualTables();
+  AddVirtualTable(0, 0, 1);
+  ASSERT_EQ(StartCheck(), TSDB_CODE_SUCCESS);
+  RespondPseudoColumns(1000);
+  ASSERT_FALSE(HasFatalFailure());
+  ASSERT_EQ(group_.windows.neles, 1);
+
+  SetRows({110, 120, 130});
+  BeginVirtualTables();
+  AddVirtualTable(0, 0, 3);
+  ResumeCheck();
+  ASSERT_EQ(StartCheck(), TSDB_CODE_SUCCESS);
+  RespondPseudoColumns(1000);
+  ASSERT_FALSE(HasFatalFailure());
+  const auto params = Pending();
+  ASSERT_EQ(params.size(), 2U);
+  EXPECT_EQ(params[0].wstart, 100);
+  EXPECT_EQ(params[0].wend, 100);
+  EXPECT_EQ(params[0].wrownum, 1);
+  EXPECT_EQ(params[1].wstart, 120);
+  EXPECT_EQ(params[1].wend, 120);
+  EXPECT_EQ(params[1].wrownum, 1);
+  ASSERT_EQ(group_.windows.neles, 1);
+  const auto* open = static_cast<const SSTriggerWindow*>(taosObjListGetHead(&group_.windows));
+  EXPECT_EQ(open->range.skey, 130);
+  EXPECT_EQ(open->wrownum, 1);
+}
+
+class StreamTriggerZerothStateTest : public StreamTriggerSparseSlidingTest {
+ protected:
+  void SetUp() override {
+    StreamTriggerSparseSlidingTest::SetUp();
+    task_.interval = {};
+    task_.triggerType = STREAM_TRIGGER_STATE;
+    context_.triggerType = STREAM_TRIGGER_STATE;
+    task_.placeHolderBitmap = 0;
+    task_.stateExtend = STATE_WIN_EXTEND_OPTION_FORWARD;
+    task_.trigPkIndex = 1;
+    task_.ignoreNoDataTrigger = false;
+    task_.calcEventType = static_cast<ESTriggerEventType>(STRIGGER_EVENT_WINDOW_OPEN | STRIGGER_EVENT_WINDOW_CLOSE);
+    task_.pStateSlotIds = taosArrayInit_s(sizeof(int16_t), 1);
+    ASSERT_NE(task_.pStateSlotIds, nullptr);
+    *static_cast<int16_t*>(taosArrayGet(task_.pStateSlotIds, 0)) = 1;
+    SValueNode* zeroth = nullptr;
+    ASSERT_EQ(nodesMakeNode(QUERY_NODE_VALUE, reinterpret_cast<SNode**>(&zeroth)), TSDB_CODE_SUCCESS);
+    zeroth->node.resType.type = TSDB_DATA_TYPE_BIGINT;
+    zeroth->node.resType.bytes = sizeof(int64_t);
+    int64_t value = 0;
+    ASSERT_EQ(nodesSetValueNodeValue(zeroth, &value), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(nodesListMakeStrictAppend(&task_.pStateZeroths, reinterpret_cast<SNode*>(zeroth)), TSDB_CODE_SUCCESS);
+    // Keep the state/primary-key column separate from the trailing WAL version.
+    auto version = createColumnInfoData(TSDB_DATA_TYPE_BIGINT, sizeof(int64_t), 3);
+    ASSERT_EQ(blockDataAppendColInfo(block_, &version), TSDB_CODE_SUCCESS);
+    auto* versionCol = static_cast<SColumnInfoData*>(taosArrayGet(block_->pDataBlock, 2));
+    ASSERT_EQ(colInfoDataEnsureCapacity(versionCol, block_->info.capacity, true), TSDB_CODE_SUCCESS);
+    const int64_t walVersion = 1;
+    for (int32_t i = 0; i < block_->info.capacity; ++i) {
+      ASSERT_EQ(colDataSetVal(versionCol, i, reinterpret_cast<const char*>(&walVersion), false), TSDB_CODE_SUCCESS);
+    }
+  }
+
+  void TearDown() override {
+    taosArrayDestroy(task_.pStateSlotIds);
+    nodesDestroyList(task_.pStateZeroths);
+    for (SArray* values : {group_.ds.pStateVals, group_.ds.pPendingStateVals}) {
+      for (int32_t i = 0; i < taosArrayGetSize(values); ++i) {
+        auto* value = static_cast<SValue*>(taosArrayGet(values, i));
+        valueClearDatum(value, value->type);
+      }
+      taosArrayDestroy(values);
+    }
+    taosMemoryFree(group_.ds.stateKeyDefined);
+    taosMemoryFree(group_.ds.pendingColTouched);
+    StreamTriggerSparseSlidingTest::TearDown();
+  }
+
+  void SetStates(const std::vector<int64_t>& states) {
+    ASSERT_EQ(states.size(), static_cast<size_t>(block_->info.rows));
+    auto* column = static_cast<SColumnInfoData*>(taosArrayGet(block_->pDataBlock, 1));
+    for (size_t i = 0; i < states.size(); ++i) {
+      ASSERT_EQ(colDataSetVal(column, i, reinterpret_cast<const char*>(&states[i]), false), TSDB_CODE_SUCCESS);
+    }
+  }
+};
+
+TEST_F(StreamTriggerZerothStateTest, DiscardNewZerothWithSameStartKeepsSavedNonzeroWindow) {
+  // Different primary keys can supply two state changes at the same timestamp.
+  SetRows({100, 100});
+  SetStates({1, 2});
+  ASSERT_EQ(StartCheck(), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(group_.windows.neles, 1);
+  const auto* saved = static_cast<const SSTriggerWindow*>(taosObjListGetHead(&group_.windows));
+  ASSERT_EQ(saved->range.skey, 101);
+  ASSERT_EQ(saved->wrownum, 1);
+  // Two opens and the first close; state 2 has already emitted its open.
+  ASSERT_EQ(Pending().size(), 3U);
+
+  SetRows({110, 120});
+  SetStates({0, 3});
+  ResumeCheck();
+  ASSERT_EQ(StartCheck(), TSDB_CODE_SUCCESS);
+  const auto params = Pending();
+  // Preserve state 2's row count and emit only the new state 3's open.
+  EXPECT_EQ(params.size(), 2U);
+  ASSERT_GE(params.size(), 2U);
+  EXPECT_EQ(params[0].wstart, 101);
+  EXPECT_EQ(params[0].wend, 100);
+  EXPECT_EQ(params[0].wrownum, 1);
+  EXPECT_EQ(params[1].wstart, 111);
+  EXPECT_EQ(params[1].wend, 111);
+  EXPECT_EQ(params[1].wrownum, 1);
+  ASSERT_EQ(group_.windows.neles, 1);
+  const auto* open = static_cast<const SSTriggerWindow*>(taosObjListGetHead(&group_.windows));
+  EXPECT_EQ(open->range.skey, 111);
+  EXPECT_EQ(open->wrownum, 1);
 }
 
 static SSTimeAlignSeed* slidingPassSeed;

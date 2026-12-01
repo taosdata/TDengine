@@ -95,3 +95,17 @@ CSV 映射文件每行包含一对源名称和目标名称，格式为 `source_n
 1. FROM DSN 支持多个 Topic，多个 Topic 的名字用逗号分割。例如： `tmq+ws://root:taosdata@localhost:6041/topic1,topic2,topic3`
 2. 在 FROM DSN 中，也可以用数据库名称、超级表名称或子表名称代替 Topic 名称。例如：`tmq+ws://root:taosdata@localhost:6041/db1,db2,db3`,此时不必要提前创建 Topic，taosX 将自动识别到使用的是数据库名称，并自动在源集群创建订阅数据库的 Topic。
 3. FROM DSN 支持 group.id 参数，以显式指定订阅用的 group ID。不指定情况下将使用随机生成的 group ID。
+
+### 读取并发
+
+**消费者数量**指定每个 Topic 的 Consumer 数量。在 FROM DSN 中，可用 `read_concurrency` 或 `num.of.consumers` 设置。省略或设为 `0` 时，taosX 将源数据库的 vGroup 数除以 4 并向上取整，至少启动 1 个 Consumer。显式设置的正整数以源数据库的 vGroup 数为上限。
+
+旧版本在自动模式下按每个 vGroup 一个 Consumer 启动任务。升级后，新规划的多 vGroup 任务会使用较少的源端连接，峰值读取吞吐量可能下降。XNode 子任务直接从已保存的配置恢复时，使用该配置中的读取并发。如需在重新规划时仍按每个 vGroup 一个 Consumer 计算，可显式设置为源数据库的 vGroup 数。
+
+### 写入并发
+
+**写入线程数** 指定每个 Consumer 的写入并发，最小值为 `1`。在 Explorer 中新建任务时，该字段默认填 `1`。留空保存时，任务不会写入该参数。使用 FROM DSN 时，taosX 依次读取 `write_concurrency` 和 `num.of.writers`。两者均未设置时读取服务进程的 `TMQ_WRITE_CONCURRENCY`，环境变量也未设置时使用 `1`。
+
+写入并发设置仅在交织写入模式下，或在启用并发轮询（`enable.concurrent.polling`）且未配置转换动作时生效。其他情况下，每个 Consumer 串行写入。
+
+旧任务保存的 `0` 会在下次启动时按 `1` 执行。此前 `0` 会根据 CPU 数自动选择写入并发，因此升级后这类任务的目标端写入连接数和峰值写入吞吐量都可能下降。如需多路并发写入，请显式设置所需的正整数。

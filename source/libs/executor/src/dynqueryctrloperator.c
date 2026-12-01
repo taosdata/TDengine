@@ -418,6 +418,12 @@ static void destroyVtbScanDynCtrlInfo(SVtbScanDynCtrlInfo* pVtbScan) {
     freeOperatorParam(pVtbScan->vtbScanParam, OP_GET_PARAM);
     pVtbScan->vtbScanParam = NULL;
   }
+  if (pVtbScan->readyInitialized) {
+    int32_t code = tsem_destroy(&pVtbScan->ready);
+    if (code != TSDB_CODE_SUCCESS) {
+      qError("%s failed to destroy virtual scan semaphore, code:%s", __func__, tstrerror(code));
+    }
+  }
 }
 
 void destroyWinArray(void *info) {
@@ -7722,6 +7728,7 @@ static int32_t initVtbScanInfo(SDynQueryCtrlOperatorInfo* pInfo, SMsgCb* pMsgCb,
 
   code = tsem_init(&pInfo->vtbScan.ready, 0, 0);
   QUERY_CHECK_CODE(code, line, _return);
+  pInfo->vtbScan.readyInitialized = true;
 
   pInfo->vtbScan.genNewParam = true;
   pInfo->vtbScan.batchProcessChild = pPhyciNode->vtbScan.batchProcessChild;
