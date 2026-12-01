@@ -28,6 +28,10 @@ DB_NAME = "test_vtable_validate_ref"
 CROSS_DB_NAME = "test_vtable_validate_ref_src"
 
 
+def _stable_row_key(row):
+    return tuple("" if value is None else str(value) for value in row)
+
+
 class TestVtableValidateReferencing:
 
     def setup_class(cls):
@@ -328,6 +332,42 @@ class TestVtableValidateReferencing:
         return [(row[3], row[8]) for row in rows]
 
     @staticmethod
+    def _query_show_validate_rows_with_like(table_ref, pattern):
+        tdSql.query(f"SHOW VTABLE VALIDATE FOR {table_ref} LIKE '{pattern}';")
+        tdSql.queryResult = sorted(
+            tdSql.queryResult,
+            key=lambda row: "" if row[3] is None else str(row[3]),
+        )
+        tdSql.queryRows = len(tdSql.queryResult)
+        return TestVtableValidateReferencing._capture_current_rows()
+
+    @staticmethod
+    def _query_referencing_full_rows_with_like(db_name, table_name, pattern, is_stable=False):
+        key = "virtual_stable_name" if is_stable else "virtual_table_name"
+        tdSql.query(f"select * "
+                    f"from information_schema.ins_virtual_tables_referencing "
+                    f"where virtual_db_name = '{db_name}' and {key} = '{table_name}' "
+                    f"and virtual_col_name like '{pattern}' "
+                    f"order by virtual_col_name;")
+        return TestVtableValidateReferencing._capture_current_rows()
+
+    def _assert_show_validate_like_matches_info_schema(self, db_name, table_name, pattern,
+                                                       table_ref=None, is_stable=False):
+        expected_rows = sorted(
+            self._query_referencing_full_rows_with_like(db_name, table_name, pattern, is_stable),
+            key=_stable_row_key,
+        )
+        actual_rows = sorted(
+            self._query_show_validate_rows_with_like(table_ref or table_name, pattern),
+            key=_stable_row_key,
+        )
+        assert actual_rows == expected_rows, (
+            f"SHOW VTABLE VALIDATE FOR {table_ref or table_name} LIKE '{pattern}' should match "
+            f"information_schema.ins_virtual_tables_referencing"
+        )
+        return actual_rows
+
+    @staticmethod
     def _drop_tables_if_exist(db_name, *table_names):
         tdSql.execute(f"use {db_name};")
         for table_name in table_names:
@@ -427,6 +467,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: common,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -459,6 +500,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: common,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -491,6 +533,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: common,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -921,6 +964,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: common,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -963,6 +1007,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: common,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -1020,6 +1065,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: common,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -1068,6 +1114,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: common,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -1119,6 +1166,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: common,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -1149,6 +1197,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: common,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -1187,6 +1236,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: common,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -1232,6 +1282,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: common,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -1305,6 +1356,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: complex,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -1385,6 +1437,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: complex,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -1462,6 +1515,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: complex,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -1556,6 +1610,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: cross-db,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -1648,6 +1703,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: cross-db,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -1727,6 +1783,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: cross-db,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -1796,6 +1853,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: combination,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -1845,6 +1903,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: combination,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -1943,6 +2002,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: types,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -1996,6 +2056,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: show,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -2022,6 +2083,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: show,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -2052,6 +2114,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: cross-db,show,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -2079,6 +2142,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: show,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -2107,6 +2171,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: negative,show,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -2134,6 +2199,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: negative,show,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -2161,6 +2227,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: show,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -2193,6 +2260,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: show,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -2240,6 +2308,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: show,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -2268,6 +2337,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: show,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -2303,6 +2373,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: exception,schema,show,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -2363,6 +2434,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: exception,schema,show,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -2414,6 +2486,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: exception,schema,show,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -2464,6 +2537,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: exception,schema,show,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -2530,6 +2604,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: schema,show,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -2576,6 +2651,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: exception,schema,show,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -2628,6 +2704,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: exception,show,table,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -2678,6 +2755,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: show,table,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -2725,6 +2803,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: exception,show,table,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -2775,6 +2854,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: exception,show,table,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -2829,6 +2909,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: exception,show,table,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -2886,6 +2967,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: cross-db,exception,show,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -2943,6 +3025,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: cross-db,exception,show,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -2999,6 +3082,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: cross-db,exception,show,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -3074,6 +3158,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: cross-db,exception,show,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -3142,6 +3227,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: exception,negative,show,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -3170,6 +3256,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: exception,negative,show,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -3198,6 +3285,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: exception,negative,show,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -3222,6 +3310,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: exception,negative,show,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -3261,6 +3350,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: exception,mixed,show,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -3347,6 +3437,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
 
         Labels: cascade,exception,show,validate,virtual,integration,functional
+
         Jira: None
 
         History:
@@ -3418,6 +3509,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
         
         Labels: edge-case,show,validate,virtual,integration,functional
+
         Jira: None
         
         History:
@@ -3455,6 +3547,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
         
         Labels: many-cols,show,validate,virtual,integration,functional
+
         Jira: None
         
         History:
@@ -3497,6 +3590,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
         
         Labels: error-msg,show,validate,virtual,integration,functional
+
         Jira: None
         
         History:
@@ -3547,6 +3641,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
         
         Labels: concurrent,show,validate,virtual,integration,functional
+
         Jira: None
         
         History:
@@ -3579,6 +3674,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
         
         Labels: show,validate,virtual,vstb,integration,functional
+
         Jira: None
         
         History:
@@ -3608,6 +3704,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
         
         Labels: show,stability,validate,virtual,integration,functional
+
         Jira: None
         
         History:
@@ -3750,6 +3847,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
         
         Labels: alter,show,validate,virtual,integration,functional
+
         Jira: None
         
         History:
@@ -3795,6 +3893,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
         
         Labels: show,special-names,validate,virtual,integration,functional
+
         Jira: None
         
         History:
@@ -3840,6 +3939,7 @@ class TestVtableValidateReferencing:
         Since: v3.3.6.0
         
         Labels: ordering,show,validate,virtual,integration,functional
+
         Jira: None
         
         History:
@@ -3860,3 +3960,311 @@ class TestVtableValidateReferencing:
         assert 'v_int' in col_names, f"Expected 'v_int' in column names"
         assert 'v_float' in col_names, f"Expected 'v_float' in column names"
         assert 'v_bin' in col_names, f"Expected 'v_bin' in column names"
+
+    def test_show_validate_like_basic_patterns(self):
+        """Validate: SHOW VTABLE VALIDATE FOR LIKE basic patterns
+
+        Create a virtual normal table and verify that LIKE filters on the
+        virtual column name. Result must match the equivalent information_schema
+        query for prefix, infix and non-matching patterns.
+
+        Since: v3.4.4.0
+
+        Catalog:
+            - VirtualTable
+
+        Labels: show,validate,virtual,like,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-11-27 Created
+
+        """
+        tdLog.info(f"=== Test: SHOW VTABLE VALIDATE FOR LIKE basic patterns ===")
+        tdSql.execute(f"use {DB_NAME};")
+        tdSql.execute(f"DROP TABLE IF EXISTS `vntb_like_basic`;")
+        tdSql.execute(f"DROP TABLE IF EXISTS `src_like_basic`;")
+
+        tdSql.execute(f"CREATE TABLE `src_like_basic` ("
+                      "ts timestamp, "
+                      "c_int int, "
+                      "c_float float, "
+                      "c_bin binary(16), "
+                      "c_double double);")
+        tdSql.execute(f"CREATE VTABLE `vntb_like_basic` ("
+                      "ts timestamp, "
+                      "v_c_int int from src_like_basic.c_int, "
+                      "v_c_float float from src_like_basic.c_float, "
+                      "v_c_bin binary(16) from src_like_basic.c_bin, "
+                      "v_c_double double from src_like_basic.c_double);")
+
+        prefix_rows = self._assert_show_validate_like_matches_info_schema(
+            DB_NAME, 'vntb_like_basic', 'v_c%')
+        assert len(prefix_rows) == 4, f"Expected 4 rows for 'v_c%', got {len(prefix_rows)}"
+
+        infix_rows = self._assert_show_validate_like_matches_info_schema(
+            DB_NAME, 'vntb_like_basic', '%float%')
+        assert len(infix_rows) == 1, f"Expected 1 row for '%float%', got {len(infix_rows)}"
+        assert infix_rows[0][3] == 'v_c_float'
+        assert infix_rows[0][8] == TSDB_CODE_SUCCESS
+
+        empty_rows = self._assert_show_validate_like_matches_info_schema(
+            DB_NAME, 'vntb_like_basic', '%x%')
+        assert len(empty_rows) == 0, f"Expected 0 rows for '%x%', got {len(empty_rows)}"
+
+        tdSql.execute(f"DROP TABLE `vntb_like_basic`;")
+        tdSql.execute(f"DROP TABLE `src_like_basic`;")
+
+    def test_show_validate_like_underscore_wildcard(self):
+        """Validate: SHOW VTABLE VALIDATE FOR LIKE underscore wildcard
+
+        Verify that '_' matches exactly one character in the LIKE pattern and
+        does not behave as a literal underscore.
+
+        Since: v3.4.4.0
+
+        Catalog:
+            - VirtualTable
+
+        Labels: show,validate,virtual,like,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-11-27 Created
+
+        """
+        tdLog.info(f"=== Test: SHOW VTABLE VALIDATE FOR LIKE underscore wildcard ===")
+        tdSql.execute(f"use {DB_NAME};")
+        tdSql.execute(f"DROP TABLE IF EXISTS `vntb_like_under`;")
+        tdSql.execute(f"DROP TABLE IF EXISTS `src_like_under`;")
+
+        tdSql.execute(f"CREATE TABLE `src_like_under` ("
+                      "ts timestamp, "
+                      "c1 int, "
+                      "c2 float, "
+                      "c3 int);")
+        tdSql.execute(f"CREATE VTABLE `vntb_like_under` ("
+                      "ts timestamp, "
+                      "a_c int from src_like_under.c1, "
+                      "axc float from src_like_under.c2, "
+                      "abb int from src_like_under.c3);")
+
+        # 'a_c' matches both a_c (literal) and axc ('_' consumes 'x'), but not abb
+        under_rows = self._assert_show_validate_like_matches_info_schema(
+            DB_NAME, 'vntb_like_under', 'a_c')
+        assert len(under_rows) == 2, f"Expected 2 rows for 'a_c', got {len(under_rows)}"
+        matched = sorted(row[3] for row in under_rows)
+        assert matched == ['a_c', 'axc'], f"Unexpected columns matched by 'a_c': {matched}"
+
+        # 'a__c' needs two characters between 'a' and 'c', so nothing matches
+        double_under_rows = self._assert_show_validate_like_matches_info_schema(
+            DB_NAME, 'vntb_like_under', 'a__c')
+        assert len(double_under_rows) == 0, f"Expected 0 rows for 'a__c', got {len(double_under_rows)}"
+
+        exact_rows = self._assert_show_validate_like_matches_info_schema(
+            DB_NAME, 'vntb_like_under', 'abb')
+        assert len(exact_rows) == 1, f"Expected 1 row for 'abb', got {len(exact_rows)}"
+
+        tdSql.execute(f"DROP TABLE `vntb_like_under`;")
+        tdSql.execute(f"DROP TABLE `src_like_under`;")
+
+    def test_show_validate_like_no_match_returns_empty(self):
+        """Validate: SHOW VTABLE VALIDATE FOR LIKE without match
+
+        A LIKE pattern that matches no column must return an empty result set
+        with the normal SHOW schema instead of raising an error.
+
+        Since: v3.4.4.0
+
+        Catalog:
+            - VirtualTable
+
+        Labels: show,validate,virtual,like,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-11-27 Created
+
+        """
+        tdLog.info(f"=== Test: SHOW VTABLE VALIDATE FOR LIKE without match ===")
+        tdSql.execute(f"use {DB_NAME};")
+
+        rows = self._assert_show_validate_like_matches_info_schema(
+            DB_NAME, 'vntb_same_db', '%no_such_column%')
+        assert len(rows) == 0, f"Expected 0 rows, got {len(rows)}"
+        tdSql.checkRows(0)
+        assert tdSql.queryCols == 13, f"SHOW result should keep 13 columns, got {tdSql.queryCols}"
+
+    def test_show_validate_like_with_database_prefix(self):
+        """Validate: SHOW VTABLE VALIDATE FOR LIKE with database prefix
+
+        Verify that LIKE filtering works when the table reference uses the
+        fully qualified dbname.tablename form.
+
+        Since: v3.4.4.0
+
+        Catalog:
+            - VirtualTable
+
+        Labels: cross-db,show,validate,virtual,like,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-11-27 Created
+
+        """
+        tdLog.info(f"=== Test: SHOW VTABLE VALIDATE FOR LIKE with db prefix ===")
+        tdSql.execute(f"use {DB_NAME};")
+
+        rows = self._assert_show_validate_like_matches_info_schema(
+            DB_NAME, 'vntb_same_db', '%float%', f"{DB_NAME}.vntb_same_db")
+        assert len(rows) == 1, f"Expected 1 row, got {len(rows)}"
+        assert rows[0][3] == 'v_float'
+        assert rows[0][0] == DB_NAME
+        assert rows[0][2] == 'vntb_same_db'
+
+    def test_show_validate_like_virtual_child_table(self):
+        """Validate: SHOW VTABLE VALIDATE FOR LIKE on virtual child table
+
+        Verify LIKE filtering against a virtual child table (vctb) uses the
+        child table name and only returns matching columns.
+
+        Since: v3.4.4.0
+
+        Catalog:
+            - VirtualTable
+
+        Labels: show,validate,virtual,vctb,like,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-11-27 Created
+
+        """
+        tdLog.info(f"=== Test: SHOW VTABLE VALIDATE FOR LIKE on vctb ===")
+        tdSql.execute(f"use {DB_NAME};")
+
+        all_rows = self._assert_show_validate_like_matches_info_schema(
+            DB_NAME, 'vctb_same_db', 'v_%')
+        assert len(all_rows) == 2, f"Expected 2 rows for vctb, got {len(all_rows)}"
+
+        val_rows = self._assert_show_validate_like_matches_info_schema(
+            DB_NAME, 'vctb_same_db', '%val%')
+        assert len(val_rows) == 1, f"Expected 1 row for '%val%', got {len(val_rows)}"
+        assert val_rows[0][3] == 'v_val'
+        assert val_rows[0][8] == TSDB_CODE_SUCCESS
+
+    def test_show_validate_like_virtual_super_table(self):
+        """Validate: SHOW VTABLE VALIDATE FOR LIKE on virtual super table
+
+        Verify LIKE filtering against a virtual super table (vstb). The
+        expected rows mirror the rewrite rule, which filters by
+        virtual_stable_name for virtual super tables.
+
+        Since: v3.4.4.0
+
+        Catalog:
+            - VirtualTable
+
+        Labels: show,validate,virtual,vstb,like,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-11-27 Created
+
+        """
+        tdLog.info(f"=== Test: SHOW VTABLE VALIDATE FOR LIKE on vstb ===")
+        tdSql.execute(f"use {DB_NAME};")
+
+        all_rows = self._assert_show_validate_like_matches_info_schema(
+            DB_NAME, 'vstb', 'v_%', is_stable=True)
+        tdLog.info(f"vstb LIKE 'v_%' matched {len(all_rows)} rows")
+
+        empty_rows = self._assert_show_validate_like_matches_info_schema(
+            DB_NAME, 'vstb', '%no_such_column%', is_stable=True)
+        assert len(empty_rows) == 0, f"Expected 0 rows, got {len(empty_rows)}"
+
+    def test_show_validate_like_backward_compatible(self):
+        """Validate: SHOW VTABLE VALIDATE FOR without LIKE stays unchanged
+
+        Verify that omitting LIKE returns exactly the same rows, in the same
+        order, as before the feature, and as LIKE '%'.
+
+        Since: v3.4.4.0
+
+        Catalog:
+            - VirtualTable
+
+        Labels: show,validate,virtual,like,compatibility,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-11-27 Created
+
+        """
+        tdLog.info(f"=== Test: SHOW VTABLE VALIDATE FOR backward compatibility ===")
+        tdSql.execute(f"use {DB_NAME};")
+
+        tdSql.query(f"SHOW VTABLE VALIDATE FOR vntb_same_db;")
+        baseline = list(tdSql.queryResult)
+        assert len(baseline) == 3, f"Expected 3 baseline rows, got {len(baseline)}"
+
+        tdSql.query(f"SHOW VTABLE VALIDATE FOR vntb_same_db LIKE '%';")
+        like_all = list(tdSql.queryResult)
+
+        assert like_all == baseline, "LIKE '%' must return the same rows in the same order as no LIKE"
+
+        expected = self._query_referencing_full_rows(DB_NAME, 'vntb_same_db')
+        baseline_sorted = sorted(baseline, key=lambda row: "" if row[3] is None else str(row[3]))
+        assert baseline_sorted == expected, "Baseline result must still match information_schema"
+
+    def test_show_validate_like_many_columns(self):
+        """Validate: SHOW VTABLE VALIDATE FOR LIKE on wide virtual table
+
+        Create a virtual table with many columns and verify that LIKE returns
+        only the matching subset.
+
+        Since: v3.4.4.0
+
+        Catalog:
+            - VirtualTable
+
+        Labels: many-cols,show,validate,virtual,like,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-11-27 Created
+
+        """
+        tdLog.info(f"=== Test: SHOW VTABLE VALIDATE FOR LIKE on wide table ===")
+        tdSql.execute(f"use {DB_NAME};")
+        tdSql.execute(f"DROP TABLE IF EXISTS `vntb_like_many`;")
+        tdSql.execute(f"DROP TABLE IF EXISTS `src_like_many`;")
+
+        col_defs = ", ".join([f"c{i} int" for i in range(24)])
+        tdSql.execute(f"CREATE TABLE `src_like_many` (ts timestamp, {col_defs});")
+        vcol_defs = ", ".join([f"v_c{i} int from src_like_many.c{i}" for i in range(24)])
+        tdSql.execute(f"CREATE VTABLE `vntb_like_many` (ts timestamp, {vcol_defs});")
+
+        rows = self._assert_show_validate_like_matches_info_schema(
+            DB_NAME, 'vntb_like_many', 'v_c1%')
+        expected_cols = sorted(['v_c1'] + [f'v_c{i}' for i in range(10, 20)])
+        assert len(rows) == 11, f"Expected 11 rows for 'v_c1%', got {len(rows)}"
+        assert sorted(row[3] for row in rows) == expected_cols
+        for row in rows:
+            assert row[8] == TSDB_CODE_SUCCESS, f"Unexpected err_code for {row[3]}: {row[8]}"
+
+        suffix_rows = self._assert_show_validate_like_matches_info_schema(
+            DB_NAME, 'vntb_like_many', '%1')
+        assert sorted(row[3] for row in suffix_rows) == ['v_c1', 'v_c11', 'v_c21']
+
+        tdSql.execute(f"DROP TABLE `vntb_like_many`;")
+        tdSql.execute(f"DROP TABLE `src_like_many`;")

@@ -730,7 +730,7 @@ _cleanup:
 //                   Public entry: vnodeProcessVTableRefResolveReq.
 //                   Statics:      vnodeFindVTableColRef, vnodeResolveTableGroup,
 //                                 vnodeResolveOneHop (also reused by C2 local fast-path),
-//                                 vnodeFillTagValueFromChild.
+//                                 vnodeFillTagValueFromEntry.
 //
 //   C2 (driver)   - multi-hop client driver: fans out per-vgId RPCs, walks the
 //                   chain, integrates with reader tblRefCache / dbVgInfo cache.
@@ -770,43 +770,60 @@ _cleanup:
 // Per-item errors never abort the batch  -  they are reported in r.code.
 // ============================================================================
 
-// Reads a tag's constant value from a (virtual or physical) child table entry.
-// The stable schema (for type/colId lookup) is fetched here under META_READER_LOCK;
-// the child entry is provided by the caller.
+// Read one TAG constant out of a metadata entry. The tag is looked up by colId
+// (preferred when > 0) or by colName; on-disk SColRef does not persist colName, so
+// callers holding only a SColRef entry must pass the cid.
+// Tag storage depends on the table type, and both kinds of table are legal tag-ref
+// sources (see checkTagRef):
+//   - child / virtual child: inherited tags are declared on the parent stable, a
+//     virtual child may add owned tags, and the values sit in the child's shared
+//     ctbEntry.pTags blob;
+//   - normal / virtual normal: the table keeps its own tag schema in
+//     ntbEntry.schemaTag and its values in ntbEntry.pTags.
 //   pVnode      : owning vnode
-//   pChildEntry : decoded entry whose type is *_CHILD_TABLE (carries ctbEntry.suid/pTags)
-//   tagColName  : inherited or owned tag name on the child
+//   pEntry      : decoded entry, one of CHILD/VIRTUAL_CHILD/NORMAL/VIRTUAL_NORMAL
+//   tagColName  : inherited or owned tag name (used when tagColId <= 0)
 // Outputs:
 //   *outType    : tag SDataType
-//   *outLen     : payload length; 0 when tag absent on this child
+//   *outLen     : payload length; 0 when the tag is absent on this table
 //   *outData    : newly allocated buffer (caller frees); NULL when *outLen==0
 // Returns:
 //   0                                          success (incl. "tag absent")
-//   TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST   suid not present on this vnode
-//   TSDB_CODE_STREAM_VTB_REF_COL_NOT_EXIST     tag not in the child's visible schema
+//   TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST   parent stable not present on this vnode
+//   TSDB_CODE_STREAM_VTB_REF_COL_NOT_EXIST     tag not in the table's visible schema
 //   terrno                                     OOM
-// Internal helper: read a constant tag value from a virtual child table.
-// Search the parent stable's schemaTag and the virtual child's own tag schemas by
-// colId (preferred when > 0) or colName. On-disk SColRef does not persist colName,
-// so callers holding only a SColRef entry must pass the cid.
-static int32_t streamReadChildTagConstValueImpl(SVnode *pVnode, const SMetaEntry *pChildEntry,
+static int32_t streamReadTableTagConstValueImpl(SVnode *pVnode, const SMetaEntry *pEntry,
                                                 col_id_t tagColId, const char *tagColName,
                                                 int64_t txnId, int8_t *outType, int32_t *outLen,
                                                 char **outData) {
-  SMetaReader stb  = {0};
-  int32_t     code = 0;
+  SMetaReader           stb        = {0};
+  bool                  inited     = false;
+  int32_t               code       = 0;
+  const SSchemaWrapper *pSW        = NULL;
+  uint8_t              *pTagValues = NULL;
   *outType = 0;
   *outLen  = 0;
   *outData = NULL;
 
-  metaReaderDoInit(&stb, pVnode->pMeta, META_READER_LOCK, txnId);
-  if (metaReaderGetTableEntryByUid(&stb, pChildEntry->ctbEntry.suid) != 0) {
-    code = TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST;
+  if (pEntry->type == TSDB_CHILD_TABLE || pEntry->type == TSDB_VIRTUAL_CHILD_TABLE) {
+    metaReaderDoInit(&stb, pVnode->pMeta, META_READER_LOCK, txnId);
+    inited = true;
+    if (metaReaderGetTableEntryByUid(&stb, pEntry->ctbEntry.suid) != 0) {
+      code = TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST;
+      goto _end;
+    }
+    pSW        = &stb.me.stbEntry.schemaTag;
+    pTagValues = pEntry->ctbEntry.pTags;
+  } else if (pEntry->type == TSDB_NORMAL_TABLE || pEntry->type == TSDB_VIRTUAL_NORMAL_TABLE) {
+    pSW        = &pEntry->ntbEntry.schemaTag;
+    pTagValues = pEntry->ntbEntry.pTags;
+  } else {
+    // Super tables and system entries carry no addressable tag value of their own.
+    code = TSDB_CODE_STREAM_VTB_REF_COL_NOT_EXIST;
     goto _end;
   }
 
-  SSchemaWrapper *pSW = &stb.me.stbEntry.schemaTag;
-  SSchema        *pTagSchema = NULL;
+  const SSchema *pTagSchema = NULL;
   for (int32_t i = 0; i < pSW->nCols; ++i) {
     if (tagColId > 0) {
       if (pSW->pSchema[i].colId == tagColId) {
@@ -819,9 +836,9 @@ static int32_t streamReadChildTagConstValueImpl(SVnode *pVnode, const SMetaEntry
       break;
     }
   }
-  if (pTagSchema == NULL && pChildEntry->type == TSDB_VIRTUAL_CHILD_TABLE) {
-    for (int32_t i = 0; i < pChildEntry->own.nOwnTags; ++i) {
-      SSchema *pOwn = &pChildEntry->own.pOwnTagSchemas[i];
+  if (pTagSchema == NULL && pEntry->type == TSDB_VIRTUAL_CHILD_TABLE) {
+    for (int32_t i = 0; i < pEntry->own.nOwnTags; ++i) {
+      SSchema *pOwn = &pEntry->own.pOwnTagSchemas[i];
       if (tagColId > 0 ? pOwn->colId == tagColId
                        : (tagColName != NULL && strncmp(pOwn->name, tagColName, TSDB_COL_NAME_LEN) == 0)) {
         pTagSchema = pOwn;
@@ -836,11 +853,11 @@ static int32_t streamReadChildTagConstValueImpl(SVnode *pVnode, const SMetaEntry
 
   *outType = pTagSchema->type;
 
-  STag   *pTag  = (STag *)pChildEntry->ctbEntry.pTags;
+  STag   *pTag  = (STag *)pTagValues;
   STagVal tv    = {.cid = pTagSchema->colId, .type = pTagSchema->type};
   bool    found = (pTag != NULL) && tTagGet(pTag, &tv);
   if (!found) {
-    // tag has no value on this child: outLen=0 / outData=NULL
+    // tag has no value on this table: outLen=0 / outData=NULL
     goto _end;
   }
 
@@ -863,33 +880,33 @@ static int32_t streamReadChildTagConstValueImpl(SVnode *pVnode, const SMetaEntry
   }
 
 _end:
-  metaReaderClear(&stb);
+  if (inited) metaReaderClear(&stb);
   return code;
 }
 
 // Look up by name (used by request-driven path where wire holds refColName).
 // txnId comes from the resolve request: it keeps entries created by the
 // caller's in-flight metadata transaction visible on this vnode.
-static int32_t streamReadChildTagConstValue(SVnode *pVnode, const SMetaEntry *pChildEntry,
+static int32_t streamReadTableTagConstValue(SVnode *pVnode, const SMetaEntry *pEntry,
                                             const char *tagColName, int64_t txnId, int8_t *outType,
                                             int32_t *outLen, char **outData) {
-  return streamReadChildTagConstValueImpl(pVnode, pChildEntry, 0, tagColName, txnId,
+  return streamReadTableTagConstValueImpl(pVnode, pEntry, 0, tagColName, txnId,
                                           outType, outLen, outData);
 }
 
 // Look up by cid (used by local seed where SColRef.colName is not persisted).
-static int32_t streamReadChildTagConstValueByCid(SVnode *pVnode, const SMetaEntry *pChildEntry,
+static int32_t streamReadTableTagConstValueByCid(SVnode *pVnode, const SMetaEntry *pEntry,
                                                  col_id_t tagColId, int64_t txnId, int8_t *outType,
                                                  int32_t *outLen, char **outData) {
-  return streamReadChildTagConstValueImpl(pVnode, pChildEntry, tagColId, NULL, txnId,
+  return streamReadTableTagConstValueImpl(pVnode, pEntry, tagColId, NULL, txnId,
                                           outType, outLen, outData);
 }
 
-static int32_t vnodeFillTagValueFromChild(SVnode *pVnode, const SMetaEntry *pChildEntry,
+static int32_t vnodeFillTagValueFromEntry(SVnode *pVnode, const SMetaEntry *pEntry,
                                           const char *tagColName, int64_t txnId,
                                           SVTableRefResolveRspItem *r) {
   r->terminated = true;
-  int32_t code = streamReadChildTagConstValue(pVnode, pChildEntry, tagColName, txnId,
+  int32_t code = streamReadTableTagConstValue(pVnode, pEntry, tagColName, txnId,
                                               &r->tagType, &r->tagLen, &r->tagData);
   vDebug("vgId:%d %s tag=%s code=0x%x type=%d len=%d", TD_VID(pVnode), __func__, tagColName, code,
          r->tagType, r->tagLen);
@@ -944,8 +961,11 @@ static int32_t vnodeFindVTableColRef(SVnode *pVnode, const SMetaEntry *pVtbEntry
   const SSchemaWrapper *pSW       = NULL;
 
   if (pVtbEntry->type == TSDB_VIRTUAL_NORMAL_TABLE) {
-    // Normal vtable: schema lives on the vtable entry itself.
-    pSW = &pVtbEntry->ntbEntry.schemaRow;
+    // Normal vtable: own schema lives on the vtable entry itself. A TAG ref that
+    // names such a table points at its table-level TAG, so translate the name
+    // against the tag schema instead of the row schema.
+    pSW = (kind == STREAM_VREF_KIND_TAG) ? &pVtbEntry->ntbEntry.schemaTag
+                                         : &pVtbEntry->ntbEntry.schemaRow;
   } else if (pStbEntry != NULL) {
     // Caller pre-loaded parent stable  -  reuse it.
     pSW = (kind == STREAM_VREF_KIND_TAG) ? &pStbEntry->stbEntry.schemaTag
@@ -1005,7 +1025,7 @@ static int32_t vnodeFindVTableColRef(SVnode *pVnode, const SMetaEntry *pVtbEntry
 // same branching logic without duplication.
 //
 // Parameters:
-//   pVnode    - vnode handle (for vnodeFillTagValueFromChild)
+//   pVnode   - vnode handle (for vnodeFillTagValueFromEntry)
 //   pEntry   - the meta entry of the table being resolved
 //   pFound   - resolved SColRef, may be NULL (col not found)
 //   kind     - STREAM_VREF_KIND_COL or STREAM_VREF_KIND_TAG
@@ -1043,11 +1063,12 @@ static int32_t vnodeFillResolveRspFromColRef(SVnode *pVnode, const SMetaEntry *p
   }
   if (isVtable) {
     if (pFound == NULL) {
-      if (kind == STREAM_VREF_KIND_TAG && pEntry->type == TSDB_VIRTUAL_CHILD_TABLE) {
+      if (kind == STREAM_VREF_KIND_TAG && (pEntry->type == TSDB_VIRTUAL_CHILD_TABLE ||
+                                          pEntry->type == TSDB_VIRTUAL_NORMAL_TABLE)) {
         // Owned literal tags need not have an entry in the sparse ref array.
         // The value reader still checks that the requested tag exists.
         r->nextRef.kind = STREAM_VREF_KIND_TAG;
-        int32_t rc = vnodeFillTagValueFromChild(pVnode, pEntry, colName, txnId, r);
+        int32_t rc = vnodeFillTagValueFromEntry(pVnode, pEntry, colName, txnId, r);
         if (rc != 0) r->code = rc;
       } else {
         r->code = TSDB_CODE_STREAM_VTB_REF_COL_NOT_EXIST;
@@ -1069,7 +1090,7 @@ static int32_t vnodeFillResolveRspFromColRef(SVnode *pVnode, const SMetaEntry *p
     }
     // !hasRef
     if (kind == STREAM_VREF_KIND_TAG) {
-      if (pEntry->type != TSDB_VIRTUAL_CHILD_TABLE) {
+      if (pEntry->type != TSDB_VIRTUAL_CHILD_TABLE && pEntry->type != TSDB_VIRTUAL_NORMAL_TABLE) {
         r->code = TSDB_CODE_STREAM_VTB_REF_COL_NOT_EXIST;
         return 0;
       }
@@ -1078,7 +1099,7 @@ static int32_t vnodeFillResolveRspFromColRef(SVnode *pVnode, const SMetaEntry *p
       r->nextRef.refDbName[0]    = '\0';
       r->nextRef.refTableName[0] = '\0';
       r->nextRef.refColName[0]   = '\0';
-      int32_t rc = vnodeFillTagValueFromChild(pVnode, pEntry, colName, txnId, r);
+      int32_t rc = vnodeFillTagValueFromEntry(pVnode, pEntry, colName, txnId, r);
       if (rc != 0) r->code = rc;
       return 0;
     }
@@ -1103,14 +1124,16 @@ static int32_t vnodeFillResolveRspFromColRef(SVnode *pVnode, const SMetaEntry *p
     return 0;
   }
 
-  // TAG on physical table: only child table carries tag values
-  if (pEntry->type != TSDB_CHILD_TABLE) {
+  // TAG on a physical table: a child table carries the value in its tag blob, a
+  // normal table keeps its own table-level constant tags on the entry. Both are legal
+  // tag-ref sources (checkTagRef accepts them); any other type has no tags at all.
+  if (pEntry->type != TSDB_CHILD_TABLE && pEntry->type != TSDB_NORMAL_TABLE) {
     r->code = TSDB_CODE_STREAM_VTB_REF_COL_NOT_EXIST;
     return 0;
   }
   r->nextRef.kind   = STREAM_VREF_KIND_TAG;
   r->nextRef.hasRef = false;
-  int32_t rc = vnodeFillTagValueFromChild(pVnode, pEntry, colName, txnId, r);
+  int32_t rc = vnodeFillTagValueFromEntry(pVnode, pEntry, colName, txnId, r);
   if (rc != 0) r->code = rc;
   return 0;
 }
@@ -1224,7 +1247,7 @@ static int32_t vnodeResolveOneHop(SVnode *pVnode, const SVTableRefResolveItem *q
 
   // Release mr's meta read lock before the nested LOCK readers opened by
   // vnodeFindVTableColRef (tmpStb) and vnodeFillResolveRspFromColRef
-  // (streamReadChildTagConstValueImpl): a nested rdlock deadlocks once a writer
+  // (streamReadTableTagConstValueImpl): a nested rdlock deadlocks once a writer
   // is queued on the meta rwlock. mr.me stays valid until metaReaderClear.
   metaReaderReleaseLock(&mr);
 
@@ -1440,7 +1463,7 @@ static int32_t streamPushInitialWorkItemsForUid(SVnode *pVnode, int64_t uid, SAr
   }
 
   // Release mr's meta read lock: the tag loop below opens a nested LOCK reader
-  // via streamReadChildTagConstValueByCid, and a nested rdlock deadlocks once a
+  // via streamReadTableTagConstValueByCid, and a nested rdlock deadlocks once a
   // writer is queued on the meta rwlock. mr.me stays valid until metaReaderClear.
   metaReaderReleaseLock(&mr);
 
@@ -1545,10 +1568,12 @@ static int32_t streamPushInitialWorkItemsForUid(SVnode *pVnode, int64_t uid, SAr
     }
     // For a VCT, a tag cid that is absent from pTagRef[] (or present with
     // hasRef=0) means the value is stored locally on the child entry as a
-    // constant inherited from the parent vstable schemaTag. Both cases must
-    // go through the local constant-read path. Only non-VCT (i.e. VNT) tags
-    // truly do not exist and should skip the uid.
-    if (pFound == NULL && mr.me.type != TSDB_VIRTUAL_CHILD_TABLE) {
+    // constant inherited from the parent vstable schemaTag. A VNT keeps its
+    // table-level constant tags the same way (ntbEntry.schemaTag/pTags). Both go
+    // through the local constant-read path; a tag missing from a super-table root
+    // truly does not exist and skips the uid.
+    if (pFound == NULL && mr.me.type != TSDB_VIRTUAL_CHILD_TABLE &&
+        mr.me.type != TSDB_VIRTUAL_NORMAL_TABLE) {
       stWarn("vgId:%d %s uid=%" PRId64 " TAG cid=%d NOT_IN_TAGREF type=%d -> uid skip",
              TD_VID(pVnode), __func__, uid, cid, mr.me.type);
       code = TSDB_CODE_STREAM_VTB_REF_COL_NOT_EXIST;
@@ -1556,12 +1581,13 @@ static int32_t streamPushInitialWorkItemsForUid(SVnode *pVnode, int64_t uid, SAr
     }
 
     if (pFound == NULL || !pFound->hasRef) {
-      // Constant tag on a virtual child table: read locally, write terminal STagValue.
+      // Constant tag: read locally, write terminal STagValue.
       STagValue *tv = taosMemoryCalloc(1, sizeof(*tv));
       if (tv == NULL) { code = terrno; goto _end; }
       // Use cid: SColRef.colName is not persisted for vtable on disk
-      // (the field is "for tmq get json" only). Resolve tag by colId in stable schemaTag.
-      int32_t rc = streamReadChildTagConstValueByCid(pVnode, &mr.me, cid, txnId,
+      // (the field is "for tmq get json" only). Resolve the tag by colId in the
+      // parent stable's schemaTag, or in ntbEntry.schemaTag for a virtual normal table.
+      int32_t rc = streamReadTableTagConstValueByCid(pVnode, &mr.me, cid, txnId,
                                                     &tv->type, &tv->nLen, &tv->pData);
       if (rc != 0) {
         stWarn("vgId:%d %s uid=%" PRId64 " TAG cid=%d const-read err=0x%x -> uid skip",
@@ -3167,7 +3193,7 @@ static int32_t streamCollectActiveVtableUids(SStreamTriggerReaderInfo *pReaderIn
 // it on every path) so the caller only has to manage the array itself.
 static int32_t streamConsumeOneHopResults(SVnode *pVnode, int32_t hop, SArray *workList,
                                           SArray *rspItems, SSHashObj *uid2Result,
-                                          SArray *nextWorkList) {
+                                          SArray *nextWorkList, int32_t *pFirstItemErr) {
   int32_t bn = (int32_t)taosArrayGetSize(workList);
   for (int32_t i = 0; i < bn; ++i) {
     SResolveWorkItem         *w = taosArrayGet(workList, i);
@@ -3178,6 +3204,12 @@ static int32_t streamConsumeOneHopResults(SVnode *pVnode, int32_t hop, SArray *w
       // ref-col missing, tag changed, etc.) is propagated upward.
       stError("vgId:%d %s hop=%d uid=%" PRId64 " kind=%d cid=%d rspCode=0x%x -> propagate",
               TD_VID(pVnode), __func__, hop, w->originVtbUid, w->kind, w->originCid, r->code);
+      // The failing uid keeps no entry in uid2Result, so the caller only sees it as
+      // "unresolved". Carry the first item code out so the caller can report the real
+      // cause (e.g. REF_TABLE_NOT_EXIST) instead of a generic INVALID_MSG fallback.
+      if (pFirstItemErr != NULL && *pFirstItemErr == TSDB_CODE_SUCCESS) {
+        *pFirstItemErr = r->code;
+      }
       taosMemoryFreeClear(r->tagData);
       continue;
     }
@@ -3388,7 +3420,16 @@ int32_t streamResolveVTableRefChain(SVnode *pVnode, SStreamVTableInfoCache *pCac
                                     SStreamTriggerReaderInfo *pReaderInfo, int64_t ver,
                                     SArray *vtbUids, SArray *virtColCids, SArray *virtTagCids,
                                     SSHashObj **ppUid2Result, int64_t txnId) {
+  return streamResolveVTableRefChainWithErr(pVnode, pCache, pReaderInfo, ver, vtbUids, virtColCids,
+                                            virtTagCids, ppUid2Result, NULL, txnId);
+}
+
+int32_t streamResolveVTableRefChainWithErr(SVnode *pVnode, SStreamVTableInfoCache *pCache,
+                                           SStreamTriggerReaderInfo *pReaderInfo, int64_t ver,
+                                           SArray *vtbUids, SArray *virtColCids, SArray *virtTagCids,
+                                           SSHashObj **ppUid2Result, int32_t *pItemErr, int64_t txnId) {
   int32_t    code         = 0;
+  int32_t    itemErr      = TSDB_CODE_SUCCESS;
   SArray    *workList     = NULL;
   SArray    *nextWorkList = NULL;
   SArray    *rspItems     = NULL;
@@ -3511,7 +3552,8 @@ int32_t streamResolveVTableRefChain(SVnode *pVnode, SStreamVTableInfoCache *pCac
       nextWorkList = taosArrayInit(cur, sizeof(SResolveWorkItem));
       if (nextWorkList == NULL) { code = terrno; goto _end; }
 
-      code = streamConsumeOneHopResults(pVnode, hop, workList, rspItems, uid2Result, nextWorkList);
+      code = streamConsumeOneHopResults(pVnode, hop, workList, rspItems, uid2Result, nextWorkList,
+                                        &itemErr);
       if (code != 0) goto _end;
 
       SVTableRefResolveRsp completedRsp = {.items = rspItems};
@@ -3544,6 +3586,10 @@ int32_t streamResolveVTableRefChain(SVnode *pVnode, SStreamVTableInfoCache *pCac
 
   // Final dump: per-uid colMap/tagMap contents.
   streamLogFinalResolveResult(pVnode, uid2Result);
+
+  // Item-level failures leave their uids without a result entry. Hand the first one
+  // to the caller so it reports the real cause instead of TSDB_CODE_INVALID_MSG.
+  if (pItemErr != NULL) *pItemErr = itemErr;
 
   *ppUid2Result = uid2Result;
   uid2Result    = NULL;
@@ -3660,6 +3706,7 @@ int32_t vnodeResolveVTableTagChain(void *pVnode, int64_t suid, SArray *pUidTagLi
   SArray      *literalVals = NULL;
   SSHashObj   *uid2Result = NULL;
   int32_t      nTagCols     = 0;
+  int32_t      itemErrCode  = TSDB_CODE_SUCCESS;
   int32_t nUids = (int32_t)taosArrayGetSize(pUidTagList);
   if (nUids == 0) return 0;
 
@@ -3764,7 +3811,8 @@ int32_t vnodeResolveVTableTagChain(void *pVnode, int64_t suid, SArray *pUidTagLi
     code = terrno;
     goto _end;
   }
-  code = streamResolveVTableRefChain(pVn, NULL, NULL, -1, uids, noColCids, cidsToResolve, &uid2Result, txnId);
+  code = streamResolveVTableRefChainWithErr(pVn, NULL, NULL, -1, uids, noColCids, cidsToResolve, &uid2Result,
+                                            &itemErrCode, txnId);
   if (code != 0 || uid2Result == NULL) {
     if (code == 0) code = TSDB_CODE_INVALID_MSG;
     stError("vgId:%d %s chain resolve rc=0x%x uid2Result=%p", TD_VID(pVn), __func__,
@@ -3807,7 +3855,11 @@ int32_t vnodeResolveVTableTagChain(void *pVnode, int64_t suid, SArray *pUidTagLi
       // A whole batch of failed refs would otherwise flood the error log; only the
       // first uid carries the error, the rest stay at debug level.
       if (code == 0) {
-        code = TSDB_CODE_INVALID_MSG;
+        // Report the code the chain resolver recorded for the failing item. The reader
+        // and trigger only fail fast on the specific vtable ref codes (REF_TABLE_NOT_EXIST
+        // / REF_COL_NOT_EXIST / TAG_CHANGED / TOO_DEEP); a generic INVALID_MSG hides the
+        // cause and turns into a reader retry whose TASK_NOT_EXIST overwrites it.
+        code = (itemErrCode != TSDB_CODE_SUCCESS) ? itemErrCode : TSDB_CODE_INVALID_MSG;
         stError("vgId:%d %s unresolved tag uid=%" PRId64 " cid=%d -> skip uid, code:0x%x", TD_VID(pVn),
                 __func__, uid, (int32_t)unresolvedCid, code);
       } else {
@@ -3886,6 +3938,17 @@ int32_t vnodeResolveVTableTagChain(void *pVnode, int64_t suid, SArray *pUidTagLi
     p->pTagVal = pNewTag;
     stDebug("vgId:%d %s uid=%" PRId64 " rebuilt STag with %d tag(s) (literals merged)",
             TD_VID(pVn), __func__, uid, (int32_t)taosArrayGetSize(tagVals));
+  }
+
+  // The specific item failure outranks the generic "some uid has no resolve result"
+  // fallback and is never swallowed: when the loop above recorded only INVALID_MSG (or
+  // nothing at all, e.g. a broken ref the request did not zoom in on for that uid), the
+  // real cause has to be reported so the reader/trigger keeps its fail-fast path.
+  if (itemErrCode != TSDB_CODE_SUCCESS &&
+      (code == TSDB_CODE_SUCCESS || code == TSDB_CODE_INVALID_MSG)) {
+    stError("vgId:%d %s chain resolve item failed suid=%" PRId64 " code:0x%x, replaced:0x%x", TD_VID(pVn),
+            __func__, suid, itemErrCode, code);
+    code = itemErrCode;
   }
 
 _end:

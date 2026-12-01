@@ -17,13 +17,12 @@
 
 import numpy as np
 
+from lib.taosanalytics.algo.tool.param_util import to_float
+
 
 def validate_contamination(value):
     """Validate and return the contamination parameter."""
-    try:
-        contamination = float(value)
-    except (ValueError, TypeError):
-        raise ValueError(f"contamination must be a number, got: {value!r}")
+    contamination = to_float(value, "contamination")
     if contamination <= 0 or contamination > 0.5:
         raise ValueError("contamination value out of range, valid range (0, 0.5]")
     return contamination
@@ -64,10 +63,7 @@ def validate_nonneg_int(value, name):
 
 def validate_positive_float(value, name):
     """Parse value as a positive float, raising ValueError with a clear message on failure."""
-    try:
-        result = float(value)
-    except (ValueError, TypeError):
-        raise ValueError(f"{name} must be a number, got: {value!r}")
+    result = to_float(value, name)
     if result <= 0:
         raise ValueError(f"{name} should be greater than 0")
     return result

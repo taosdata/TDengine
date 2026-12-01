@@ -418,7 +418,7 @@ class ServiceTest(unittest.TestCase):
                 self.assertEqual(len(item["algo"]), 3)
             elif item["type"] == "series_diagnosis":
                 builtins = [i for i in item["algo"] if i.get("builtins") is True]
-                self.assertEqual(len(builtins), 2)
+                self.assertEqual(len(builtins), 4)
 
     def test_dynamic_load_service(self):
         """test dynamic load service by name"""
