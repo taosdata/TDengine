@@ -284,9 +284,9 @@ int32_t mndProcessWriteMsg(SMnode *pMnode, SRpcMsg *pMsg, SFsmCbMeta *pMeta) {
     }
   }
 
-  mInfo("trans:%d, refresh transaction in process write msg", transId);
+  mInfo("trans:%d, refresh transaction start in process write msg", transId);
   mndTransRefresh(pMnode, pTrans);
-  mInfo("trans:%d, refresh transaction in process write msg finished", transId);
+  mInfo("trans:%d, refresh transaction end in process write msg", transId);
 
   sdbSetApplyInfo(pMnode->pSdb, pMeta->index, pMeta->term, pMeta->lastConfigIndex);
   code = sdbWriteFile(pMnode->pSdb, tsMndSdbWriteDelta);
