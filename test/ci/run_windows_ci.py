@@ -906,31 +906,74 @@ def print_ctest_failure_logs(debug_dir, failures):
     print("\x1b[31m" + "=" * 80 + "\x1b[0m")
 
 
+def ctest_readiness_error(server, command, health_file):
+    statements = (
+        ("create database if not exists ci_ctest_probe vgroups 1", "Create OK,"),
+        ("create table if not exists ci_ctest_probe.probe (ts timestamp, v int)", "Create OK,"),
+        ("insert into ci_ctest_probe.probe values (now, 42)", "Insert OK,"),
+        ("select v from ci_ctest_probe.probe limit 1", "Query OK, 1 row(s)"),
+        ("drop database ci_ctest_probe", "Drop OK,"),
+    )
+    deadline = time.monotonic() + CTEST_READY_TIMEOUT_SECONDS
+    while server.poll() is None and time.monotonic() < deadline:
+        for sql, expected in statements:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                result = subprocess.run(
+                    [*command, "-s", sql], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, errors="replace", timeout=min(10, remaining), check=False,
+                )
+            except subprocess.TimeoutExpired:
+                print(f"SQL readiness command timed out: {sql}", file=health_file, flush=True)
+                break
+            print(result.stdout, file=health_file, flush=True)
+            if "0x80000800" in result.stdout.lower():
+                return "TDengine license expired (0x80000800); see taosd-ctest-health.log"
+            if result.returncode or "DB error:" in result.stdout or expected not in result.stdout:
+                break
+            if sql.startswith("select ") and not re.search(r"(?m)^\s*42\s*\|", result.stdout):
+                break
+        else:
+            return None
+        time.sleep(2)
+    if server.returncode is not None:
+        return f"taosd exited before SQL readiness (exit={server.returncode}); see taosd-ctest logs"
+    return f"taosd did not pass the SQL read/write probe within {CTEST_READY_TIMEOUT_SECONDS} seconds; see taosd-ctest-health.log"
+
+
 def run_ctest(source_dir, debug_dir, ctest_dir, env=None):
     taosd, taos = (debug_dir / "build" / "bin" / name for name in ("taosd.exe", "taos.exe"))
     stdout_log, stderr_log, health_log = (debug_dir / name for name in ("taosd-ctest.stdout.log", "taosd-ctest.stderr.log", "taosd-ctest-health.log"))
+    job_id = os.environ.get("CI_JOB_ID", "")
+    job_key = job_id if re.fullmatch(r"[0-9]+", job_id) else "local"
+    runtime = Path(tempfile.mkdtemp(prefix=f"ctest-taosd-{job_key}-", dir=debug_dir.resolve()))
+    print(f"[windows-ci] isolated CTest data directory: {runtime / 'data'}", flush=True)
     parallel_result = 1
-    with stdout_log.open("w", encoding="utf-8") as stdout_file, stderr_log.open("w", encoding="utf-8") as stderr_file:
-        server = subprocess.Popen([str(taosd)], cwd=source_dir, stdout=stdout_file, stderr=stderr_file)
-        try:
+    server = None
+    try:
+        (runtime / "taos.cfg").write_text(
+            "".join(f"{key} @{runtime / name}@\n" for key, name in (
+                ("dataDir", "data"), ("tempDir", "tmp"), ("logDir", "log"),
+            )), encoding="utf-8",
+        )
+        with stdout_log.open("w", encoding="utf-8") as stdout_file, stderr_log.open("w", encoding="utf-8") as stderr_file:
+            server = subprocess.Popen([str(taosd), "-c", str(runtime)], cwd=source_dir, stdout=stdout_file, stderr=stderr_file)
             with health_log.open("w", encoding="utf-8") as health_file:
-                ready = False
-                deadline = time.monotonic() + CTEST_READY_TIMEOUT_SECONDS
-                while time.monotonic() < deadline and server.poll() is None:
-                    if subprocess.run([str(taos), "-s", "select 1"], stdout=health_file, stderr=subprocess.STDOUT, check=False).returncode == 0:
-                        ready = True
-                        break
-                    time.sleep(2)
-            if not ready:
-                message = f"taosd did not become query-ready within {CTEST_READY_TIMEOUT_SECONDS} seconds"
+                message = ctest_readiness_error(server, [str(taos), "-c", str(runtime), "-h", "localhost"], health_file)
+            if message:
                 print(f"[windows-ci] {message}")
                 write_ctest_failure_junit(debug_dir / "junit-windows-parallel.xml", "windows-parallel-ctest", message)
             else:
                 parallel_result = run_ctest_command(
                     ctest_dir, debug_dir, "parallel", exclude_pattern=SERIAL_CTEST_PATTERN, jobs=4, env=env
                 )
-        finally:
+    finally:
+        if server is not None:
             stop_processes()
+            server.wait(timeout=15)
+        shutil.rmtree(runtime)
     serial_result = run_ctest_command(
         ctest_dir, debug_dir, "serial", include_pattern=SERIAL_CTEST_PATTERN, jobs=1, env=env
     )
