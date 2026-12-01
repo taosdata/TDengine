@@ -124,6 +124,8 @@ int32_t taosMbsCharOffset(const char *string, size_t length, size_t characters,
                           void *charsetCxt, int32_t *bytes);
 int32_t taosMbsToMbs(const char *src, int32_t srcLen, void *srcCharsetCxt,
                      void *dstCharsetCxt, char **ppDst, int32_t *pDstLen);
+// Convert a bounded prefix to UTF-8, dropping an incomplete trailing character.
+int32_t taosMbsToUtf8Prefix(const char *src, size_t srcLen, void *charsetCxt, char *dst, size_t capacity);
 int32_t taosUcs4Compare(TdUcs4 *f1_ucs4, TdUcs4 *f2_ucs4, int32_t bytes);
 int32_t taosUcs4Copy(TdUcs4 *target_ucs4, TdUcs4 *source_ucs4, int32_t len_ucs4);
 bool    taosValidateEncodec(const char *encodec);

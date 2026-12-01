@@ -356,7 +356,7 @@ int32_t processConnectRsp(void* param, SDataBuf* pMsg, int32_t code) {
 
   // update the appInstInfo
   pTscObj->pAppInfo->clusterId = connectRsp.clusterId;
-  pTscObj->pAppInfo->serverCfg.monitorParas = connectRsp.monitorParas;
+  clientSetMonitorParas(pTscObj->pAppInfo, &connectRsp.monitorParas);
   pTscObj->pAppInfo->serverCfg.enableAuditDelete = connectRsp.enableAuditDelete;
   pTscObj->pAppInfo->serverCfg.enableAuditSelect = connectRsp.enableAuditSelect;
   pTscObj->pAppInfo->serverCfg.enableAuditInsert = connectRsp.enableAuditInsert;

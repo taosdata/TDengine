@@ -351,8 +351,13 @@ typedef struct TAOS_STMT2_COLUMN_BINDV {
 // 1. Row-mode and column-mode binding are mutually exclusive. Do not mix
 //    taos_stmt2_bind_param(_a) and taos_stmt2_bind_param_column(_a); call
 //    taos_stmt2_prepare() again before switching binding modes.
-// 2. bind and exec must alternate by batch. bind -> bind -> exec is not
-//    supported; use bind -> exec -> bind -> exec instead.
+// 2. Bind one complete batch, then execute it before binding the next batch.
+//    For SELECT, col_idx >= 0 may bind individual placeholders in any order
+//    through multiple taos_stmt2_bind_param(_a) calls before one exec. Every
+//    placeholder must be bound for each execution; previous values are not reused.
+//    Wait for each asynchronous bind callback before issuing the next call.
+//    With col_idx == -1, bind all placeholders in one call. INSERT batches must
+//    still alternate bind -> exec -> bind -> exec.
 DLL_EXPORT TAOS_STMT2 *taos_stmt2_init(TAOS *taos, TAOS_STMT2_OPTION *option);
 DLL_EXPORT int         taos_stmt2_prepare(TAOS_STMT2 *stmt, const char *sql, unsigned long length);
 DLL_EXPORT int         taos_stmt2_bind_param(TAOS_STMT2 *stmt, TAOS_STMT2_BINDV *bindv, int32_t col_idx);

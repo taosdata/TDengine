@@ -943,6 +943,7 @@ void taosPrintSlowLog(const char *format, ...) {
   }
 
   char   *buffer = taosMemoryMalloc(LOG_MAX_LINE_DUMP_BUFFER_SIZE);
+  if (buffer == NULL) return;
   int32_t len = taosBuildLogHead(buffer, "");
 
   va_list argpointer;
