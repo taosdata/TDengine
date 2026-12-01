@@ -696,7 +696,7 @@ Control options are used to manage trigger and computation behavior. Multiple op
   At the end of either backfill mode, an eligible non-nested EVENT window still open at the last historical sample closes at that sample. With `FILL_HISTORY`, if the first real-time close triggers recalculation of that window, its end can move. An output table keyed by `_twstart` can update the same row. Using `_twend` as the primary timestamp can produce a second row.
 - CALC_NOTIFY_ONLY sends computation results as notifications only, without saving them to the output table. Default: If not specified, results are saved to the output table.
 - LOW_LATENCY_CALC ensures low-latency computation or notification after each trigger. Processing starts immediately. This option guarantees the timeliness of real-time stream processing, but at the cost of lower efficiency and potentially higher resource usage. It is recommended only for workloads with strict real-time requirements. By default, if not specified, computation may be deferred and performed in batches to achieve better resource efficiency.
-- PRE_FILTER(expr) specifies data filtering on the trigger table before evaluation. Only rows that meet the condition will be considered for triggering. The expr can include columns, tags, constants, and scalar or logical operations. Example: `col1 > 0` ensures that only rows where col1 is positive will be evaluated. Default: If not specified, no pre-filtering is applied.
+- PRE_FILTER(expr) specifies data filtering on the trigger table before evaluation. Only rows that meet the condition will be considered for triggering. The expr can include columns, tags, constants, and scalar or logical operations. A subquery in this expression raises a compilation error. Example: `col1 > 0` ensures that only rows where col1 is positive will be evaluated. Default: If not specified, no pre-filtering is applied.
 - FORCE_OUTPUT forces an output row even when a trigger produces no computation result. In this case, all columns except constants (including constant-treated columns) will be set to NULL. More fill strategies will be added in future releases.
 - MAX_DELAY(delay_time) defines the maximum waiting time (processing time) before a window is forcibly triggered if it has not yet closed. Starting from the time a window opens, a trigger will be generated at every interval of delay_time if the window remains open. Non-window triggers automatically ignore this option. If a TRUE_FOR condition is specified and its duration is greater than MAX_DELAY, the MAX_DELAY setting still applies even if the window ultimately does not satisfy the TRUE_FOR condition. delay_time may be a time literal or a duration tag column name. For literals, supported units are seconds (s), minutes (m), hours (h), days (d). Minimum value: 3 seconds, with an accuracy tolerance of about 1 second. If computation time exceeds delay_time, intermediate MAX_DELAY triggers are skipped. Note: WATERMARK is evaluated before window determination. This may cause cases where MAX_DELAY is set but no trigger occurs, because the window never actually opened.
 - **TRUE_FOR / MAX_DELAY with tag columns**: In window triggers, `TRUE_FOR` (including `start(...)`, `end(...)`, and `AND`/`OR` combinations) may use supertable tag column names instead of `duration_time` or `COUNT n`; `MAX_DELAY` may reference a duration tag the same way. Duration tags accept strings (e.g. `'3s'`) or integers in the database's time precision (`ms`, `us`, or `ns`); count tags must be positive integers. Referenced tags must appear in `PARTITION BY` unless it contains `tbname`. When `PARTITION BY` contains `tbname`, omitted threshold tags are added internally and support `SET TAG` updates; explicitly partitioned tags still reject `SET TAG`. An invalid or null tag value is logged as an error and treated as 0, so processing for that group continues without affecting other groups. Local `TRUE_FOR` on start-event-tree leaves and nested `WINDOW(...)` triggers do not support tag thresholds.
@@ -990,6 +990,38 @@ These fields apply only when eventType is IDLE or RESUME.
   - idleDurationMs: Long integer. The total duration from idle start to resume in milliseconds, calculated using the monotonic clock.
 
 The IDLE and RESUME events of the same idle cycle for a group share the same `triggerId`, allowing external systems to correlate the two events.
+
+## Preview Stream Output Columns
+
+Prefix a complete `CREATE STREAM` statement with `DESCRIBE` to inspect the calculation query's output columns before creating the stream. The preview reads only the metadata needed to compile the definition. It checks the current user's permissions and compatibility with an existing target table. If compilation fails, it returns the same compilation error as `CREATE STREAM`. To create the stream, process data, and send any configured notifications, run `CREATE STREAM` separately.
+
+For a `FILE(...)` source, the preview uses the column declaration, which can contain up to 4096 columns. The CSV file is opened and its rows are checked when you run `CREATE STREAM`.
+
+For example, suppose database `db` uses millisecond precision and contains the source table `src(ts TIMESTAMP, v INT)`. The following statement previews the window start and row count for each minute, with `db.dst` as the proposed target table.
+
+```sql
+DESCRIBE CREATE STREAM db.s INTERVAL(1m) SLIDING(1m) FROM db.src
+INTO db.dst (ts, samples)
+AS SELECT _twstart AS window_start, COUNT(*) AS sample_count FROM %%trows;
+```
+
+| field | type | length | precision | scale | is_timestamp |
+| --- | --- | --- | --- | --- | --- |
+| window_start | TIMESTAMP | 8 | 3 | NULL | true |
+| sample_count | BIGINT | 8 | NULL | NULL | false |
+
+The result contains one row per visible output column in `SELECT` list order. In the example, `field` contains the query aliases `window_start` and `sample_count`. The `INTO` names `ts` and `samples` identify the target columns. A valid notification-only stream that omits the `AS` query returns zero rows with the same six fields.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `field` | VARCHAR | Query alias or output column name inferred by the engine. |
+| `type` | VARCHAR | SQL base type name, such as `TIMESTAMP` or `DECIMAL`. |
+| `length` | INT | Uses the same units as table `DESCRIBE`. Fixed-width types use bytes, `VARCHAR` and `VARBINARY` use the maximum content length in bytes, and `NCHAR` uses characters. |
+| `precision` | INT | Total digits `p` for `DECIMAL(p,s)`. For timestamps, the number of fractional second digits is 3, 6, or 9 for millisecond, microsecond, or nanosecond precision. Other types return `NULL`. |
+| `scale` | INT | Fractional digits `s` for `DECIMAL(p,s)`, including 0. Other types return `NULL`. |
+| `is_timestamp` | BOOL | `true` for every `TIMESTAMP` output column, regardless of its position. |
+
+You can preview a definition using an existing stream name. Even with `IF NOT EXISTS`, the preview fully validates the submitted definition.
 
 ## Delete a Stream
 

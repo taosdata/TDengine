@@ -8668,6 +8668,18 @@ _err:
   return NULL;
 }
 
+SNode* createDescribeStreamStmt(SAstCreateContext* pCxt, SNode* pCreate) {
+  CHECK_PARSER_STATUS(pCxt);
+  SDescribeStreamStmt* pStmt = NULL;
+  pCxt->errCode = nodesMakeNode(QUERY_NODE_DESCRIBE_STREAM_STMT, (SNode**)&pStmt);
+  CHECK_MAKE_NODE(pStmt);
+  pStmt->pCreate = pCreate;
+  return (SNode*)pStmt;
+_err:
+  nodesDestroyNode(pCreate);
+  return NULL;
+}
+
 SNode* createDescribeStmt(SAstCreateContext* pCxt, SNode* pRealTable) {
   CHECK_PARSER_STATUS(pCxt);
   SDescribeStmt* pStmt = NULL;
