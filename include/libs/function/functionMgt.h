@@ -215,6 +215,9 @@ typedef enum EFunctionType {
   FUNCTION_TYPE_MYSQL_UNIX_TIMESTAMP,
   FUNCTION_TYPE_MYSQL_YEAR,
   FUNCTION_TYPE_MYSQL_YEARWEEK,
+  // Reads the clock on every evaluation instead of the statement clock; kept outside the
+  // MySQL time function range on purpose.
+  FUNCTION_TYPE_SYSDATE,
 
   // system function
   FUNCTION_TYPE_DATABASE = 3000,
@@ -402,6 +405,7 @@ bool fmIsStreamVectorFunc(int32_t funcId);
 bool fmIsIndefiniteRowsFunc(int32_t funcId);
 bool fmIsStringFunc(int32_t funcId);
 bool fmIsDateTimeFunc(int32_t funcId);
+bool fmIsMySqlTimeFunc(int32_t funcType);
 bool fmIsSelectFunc(int32_t funcId);
 bool fmIsTimelineFunc(int32_t funcId);
 bool fmSupportsNoTimelineRowOrder(int32_t funcId);

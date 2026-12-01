@@ -182,7 +182,29 @@ next_value:
     if (MATCH(TK_NK_LP)) {
       ADVANCE();
       if (!MATCH(TK_NK_RP)) {
-        RETURN_EXPECTING("`)`");
+        if (!MATCH(TK_NK_INTEGER)) {
+          RETURN_EXPECTING("`)`");
+        }
+        // Accept only fsp 0..6 here, so the fallback reports the same parameter
+        // error as the full parser instead of deferring it to translation.
+        int64_t fsp = 0;
+        bool    fspValid = token.n > 0;
+        for (int32_t i = 0; fspValid && i < token.n; ++i) {
+          if (token.z[i] < '0' || token.z[i] > '9') {
+            fspValid = false;
+          } else {
+            fsp = fsp * 10 + (token.z[i] - '0');
+            fspValid = fsp <= 6;
+          }
+        }
+        if (!fspValid) {
+          (void)snprintf(pCtx->buf, sizeof(pCtx->buf), "Invalid parameter data type : %s", "now");
+          return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+        }
+        ADVANCE();
+        if (!MATCH(TK_NK_RP)) {
+          RETURN_EXPECTING("`)`");
+        }
       }
       ADVANCE();
     }

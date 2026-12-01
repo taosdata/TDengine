@@ -6160,8 +6160,7 @@ static int32_t getFuncInfo(STranslateContext* pCxt, SFunctionNode* pFunc) {
   if (!IS_DECIMAL_TYPE(pFunc->node.resType.type))
     pFunc->node.resType.precision = getPrecisionFromCurrStmt(pCxt->pCurrStmt, TSDB_TIME_PRECISION_MILLI);
   int32_t code = fmGetFuncInfo(pFunc, pCxt->msgBuf.buf, pCxt->msgBuf.len);
-  if (code == TSDB_CODE_SUCCESS && pFunc->funcType >= FUNCTION_TYPE_MYSQL_CURDATE &&
-      pFunc->funcType <= FUNCTION_TYPE_MYSQL_YEARWEEK) {
+  if (code == TSDB_CODE_SUCCESS && fmIsMySqlTimeFunc(pFunc->funcType)) {
     bool currentTimeFunc = pFunc->funcType == FUNCTION_TYPE_MYSQL_CURDATE ||
                            pFunc->funcType == FUNCTION_TYPE_MYSQL_CURRENT_DATE ||
                            pFunc->funcType == FUNCTION_TYPE_MYSQL_CURTIME ||
@@ -6192,6 +6191,17 @@ static int32_t getFuncInfo(STranslateContext* pCxt, SFunctionNode* pFunc) {
       code = nodesListMakeAppend(&pFunc->pParameterList, (SNode*)statementTime);
       if (code != TSDB_CODE_SUCCESS) nodesDestroyNode((SNode*)statementTime);
     }
+  }
+  if (code == TSDB_CODE_SUCCESS && pFunc->funcType == FUNCTION_TYPE_SYSDATE) {
+    if (inStreamCalcClause(pCxt)) {
+      return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_STREAM_NOT_ALLOWED_FUNC,
+                                     "%s is not supported in stream calc query", pFunc->functionName);
+    }
+  }
+  if (code == TSDB_CODE_SUCCESS && pFunc->funcType == FUNCTION_TYPE_NOW) {
+    // NOW/LOCALTIME/LOCALTIMESTAMP are rewritten to the statement clock, so a prepared
+    // query must be retranslated on every execution to pick up a fresh value.
+    pCxt->hasMySqlContextFunc = true;
   }
   if (TSDB_CODE_FUNC_NOT_BUILTIN_FUNTION == code) {
     code = getUdfInfo(pCxt, pFunc);
@@ -8038,6 +8048,23 @@ static int32_t rewriteStatementTimeFunc(STranslateContext* pCxt, SNode** pNode) 
     int64_t day = convertTimePrecision(millisecondsPerDay,
                                       TSDB_TIME_PRECISION_MILLI, precision);
     value = taosTimeTruncateIANA(value, day, 0, precision, pFunc->tz);
+  } else if (FUNCTION_TYPE_NOW == pFunc->funcType && LIST_LENGTH(pFunc->pParameterList) == 2) {
+    // Only an explicit fsp adds a user parameter in front of the statement precision.
+    // NOW()/NOW/LOCALTIME/LOCALTIMESTAMP without fsp keep every statement-precision digit.
+    SNode* arg = nodesListGetNode(pFunc->pParameterList, 0);
+    int32_t fsp = 0;
+    if (nodeType(arg) == QUERY_NODE_VALUE) {
+      fsp = (int32_t)((SValueNode*)arg)->datum.i;
+    }
+    int32_t digits = 9;
+    if (precision == TSDB_TIME_PRECISION_MILLI) {
+      digits = 3;
+    } else if (precision == TSDB_TIME_PRECISION_MICRO) {
+      digits = 6;
+    }
+    int64_t quantum = 1;
+    for (int32_t i = fsp; i < digits; ++i) quantum *= 10;
+    if (quantum > 1) value -= value % quantum;
   }
   return rewriteQueryTimeFunc(pCxt, value, pNode);
 }

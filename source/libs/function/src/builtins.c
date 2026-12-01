@@ -1530,8 +1530,25 @@ static int32_t translateWduration(SFunctionNode* pFunc, char* pErrBuf, int32_t l
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t validateFspValue(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
+  if (LIST_LENGTH(pFunc->pParameterList) < 1) {
+    return TSDB_CODE_SUCCESS;
+  }
+  SNode* arg = nodesListGetNode(pFunc->pParameterList, 0);
+  bool   valid = nodeType(arg) == QUERY_NODE_VALUE;
+  if (valid) {
+    SValueNode* pVal = (SValueNode*)arg;
+    // fsp must be a literal 0..6; bound parameters and computed values are rejected.
+    valid = pVal->placeholderNo == 0 && !pVal->isNull && pVal->datum.i >= 0 && pVal->datum.i <= 6;
+  }
+  return valid ? TSDB_CODE_SUCCESS : invaildFuncParaTypeErrMsg(pErrBuf, len, pFunc->functionName);
+}
+
 static int32_t translateNowToday(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
-  // pseudo column do not need to check parameters
+  FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
+  if (FUNCTION_TYPE_NOW == pFunc->funcType) {
+    FUNC_ERR_RET(validateFspValue(pFunc, pErrBuf, len));
+  }
 
   // add database precision as param
   // pFunc->node.resType.precision is set by getFuncInfo() from pSelect->precision before this
@@ -1558,6 +1575,22 @@ static int32_t translateNowToday(SFunctionNode* pFunc, char* pErrBuf, int32_t le
 
   pFunc->node.resType =
       (SDataType){.bytes = tDataTypes[TSDB_DATA_TYPE_TIMESTAMP].bytes, .type = TSDB_DATA_TYPE_TIMESTAMP, .precision = dbPrec};
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t translateSysdate(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
+  FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
+  FUNC_ERR_RET(validateFspValue(pFunc, pErrBuf, len));
+
+  uint8_t dbPrec = pFunc->node.resType.precision;
+  // SYSDATE evaluates once per input row, so it needs the row count of the source block.
+  if (!pFunc->dual) {
+    FUNC_ERR_RET(addPseudoParam(&pFunc->pParameterList));
+  }
+  FUNC_ERR_RET(addUint8Param(&pFunc->pParameterList, dbPrec));
+  pFunc->node.resType = (SDataType){.bytes = tDataTypes[TSDB_DATA_TYPE_TIMESTAMP].bytes,
+                                    .type = TSDB_DATA_TYPE_TIMESTAMP,
+                                    .precision = dbPrec};
   return TSDB_CODE_SUCCESS;
 }
 
@@ -3192,8 +3225,9 @@ static int32_t translateMySqlTime(SFunctionNode* pFunc, char* pErrBuf, int32_t l
     if (pFunc->funcType == FUNCTION_TYPE_MYSQL_CURTIME ||
         pFunc->funcType == FUNCTION_TYPE_MYSQL_CURRENT_TIME ||
         pFunc->funcType == FUNCTION_TYPE_MYSQL_CURRENT_TIMESTAMP) {
-      valid = nodeType(arg) == QUERY_NODE_VALUE &&
-              ((SValueNode*)arg)->datum.i >= 0 && ((SValueNode*)arg)->datum.i <= 6;
+      // Keep the released behavior: a bound placeholder is still accepted here.
+      valid = nodeType(arg) == QUERY_NODE_VALUE && ((SValueNode*)arg)->datum.i >= 0 &&
+              ((SValueNode*)arg)->datum.i <= 6;
     } else if (pFunc->funcType == FUNCTION_TYPE_MYSQL_EXTRACT && i == 0) {
       valid = nodeType(arg) == QUERY_NODE_VALUE &&
               mysqlTimeUnitValid(((SValueNode*)arg)->literal);
@@ -5623,8 +5657,15 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
     .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_DATETIME_FUNC | FUNC_MGT_KEEP_ORDER_FUNC,
     .fqPushCap = 0x7 | FQ_CAP_SQLSERVER | FQ_CAP_ORACLE,  // + SQL Server (phase-2 M4) + Oracle
     .parameters = {.minParamNum = 0,
-                   .maxParamNum = 0,
-                   .paramInfoPattern = 0,
+                   .maxParamNum = 1,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_INTEGER_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_VALUE_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
                    .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_TIMESTAMP_TYPE}},
     .translateFunc = translateNowToday,
     .getEnvFunc   = NULL,
@@ -9649,6 +9690,73 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
     .getEnvFunc   = NULL,
     .initFunc     = NULL,
     .sprocessFunc = bitCountFunction,
+    .finalizeFunc = NULL,
+  },
+  {
+    .name = "localtime",
+    .type = FUNCTION_TYPE_NOW,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_DATETIME_FUNC | FUNC_MGT_KEEP_ORDER_FUNC,
+    .fqPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 0,
+                   .maxParamNum = 1,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_INTEGER_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_VALUE_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_TIMESTAMP_TYPE}},
+    .translateFunc = translateNowToday,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = nowFunction,
+    .finalizeFunc = NULL,
+  },
+  {
+    .name = "localtimestamp",
+    .type = FUNCTION_TYPE_NOW,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_DATETIME_FUNC | FUNC_MGT_KEEP_ORDER_FUNC,
+    .fqPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 0,
+                   .maxParamNum = 1,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_INTEGER_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_VALUE_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_TIMESTAMP_TYPE}},
+    .translateFunc = translateNowToday,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = nowFunction,
+    .finalizeFunc = NULL,
+  },
+  {
+    .name = "sysdate",
+    .type = FUNCTION_TYPE_SYSDATE,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_DATETIME_FUNC | FUNC_MGT_VOLATILE_FUNC |
+                      FUNC_MGT_NO_PUSHDOWN_FUNC,
+    .fqPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 0,
+                   .maxParamNum = 1,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_INTEGER_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_VALUE_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_TIMESTAMP_TYPE}},
+    .translateFunc = translateSysdate,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = sysdateFunction,
     .finalizeFunc = NULL,
   },
 };
