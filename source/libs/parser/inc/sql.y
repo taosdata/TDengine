@@ -2800,6 +2800,10 @@ predicate(A) ::= expr_or_subquery(B) IS NOT NULL(C).                            
                                                                                     SToken s = getTokenFromRawExprNode(pCxt, B);
                                                                                     A = createRawExprNodeExt(pCxt, &s, &C, createOperatorNode(pCxt, OP_TYPE_IS_NOT_NULL, releaseRawExprNode(pCxt, B), NULL));
                                                                                   }
+predicate(A) ::= expr_or_subquery(B) IS NK_BOOL(C).                                { A = createIsBooleanTestNode(pCxt, B, &C, false, &C); }
+predicate(A) ::= expr_or_subquery(B) IS NOT NK_BOOL(C).                            { A = createIsBooleanTestNode(pCxt, B, &C, true, &C); }
+predicate(A) ::= expr_or_subquery(B) IS UNKNOWN(C).                                { A = createIsBooleanTestNode(pCxt, B, &C, false, &C); }
+predicate(A) ::= expr_or_subquery(B) IS NOT UNKNOWN(C).                            { A = createIsBooleanTestNode(pCxt, B, &C, true, &C); }
 predicate(A) ::= ISNULL(B) NK_LP expr_or_subquery(C) NK_RP(D).                    {
                                                                                     A = createRawExprNodeExt(pCxt, &B, &D, createOperatorNode(pCxt, OP_TYPE_IS_NULL, releaseRawExprNode(pCxt, C), NULL));
                                                                                   }
@@ -3563,7 +3567,7 @@ ext_alter_clause(A) ::= OPTIONS NK_LP ext_option_list(B) NK_RP.                 
 
 %fallback NK_ID FROM_BASE64 TO_BASE64 MD5 SHA SHA1 SHA2 AES_ENCRYPT AES_DECRYPT SM4_ENCRYPT SM4_DECRYPT CLOSE CURRENT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP
   FOLLOWING OPEN OVER PRECEDING ROWS UNBOUNDED HOST META VALUE
-  EXTERNAL SOURCE SOURCES REFRESH OPTIONS SCHEMA TYPE PASSWORD REFERENCE.
+  EXTERNAL SOURCE SOURCES REFRESH OPTIONS SCHEMA TYPE PASSWORD REFERENCE UNKNOWN.
 %fallback ABORT AFTER ATTACH BEFORE BEGIN BITAND BITNOT BITOR BLOCKS CHANGE COMMA CONCAT CONFLICT COPY DEFERRED DELIMITERS DETACH DIVIDE DOT EACH END FAIL
   FILE FOR GLOB ID IMMEDIATE IMPORT INITIALLY INSTEAD ISNULL KEY MODULES NK_BITNOT NK_SEMI NOTNULL OF PLUS PRIVILEGE RAISE RESTRICT ROW SEMI STAR STATEMENT
   STRICT STRING TIMES VALUES VARIABLE VIEW WAL.

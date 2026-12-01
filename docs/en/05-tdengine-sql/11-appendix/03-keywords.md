@@ -627,6 +627,7 @@ The reserved keywords are listed below:
 | `UNBOUNDED` | `v3.4.2.0`+ |
 | `UNION`     | |
 | `UNLIMITED` | |
+| `UNKNOWN`   | `v3.5.0.0`+ |
 | `UNLOCK`    | |
 | `UNSAFE`    | |
 | `UNSIGNED`  | |

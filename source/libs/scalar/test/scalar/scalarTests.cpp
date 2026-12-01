@@ -45,6 +45,7 @@
 #include "parUtil.h"
 #include "scalar.h"
 #include "sclInt.h"
+#include "sclvector.h"
 #include "stub.h"
 #include "taos.h"
 #include "tconv.h"
@@ -645,6 +646,56 @@ TEST(ScalarCompareTest, EmptyColumnsDoNotBroadcastAgainstConstants) {
         colDataDestroy(&resultCol);
       }
     }
+  }
+}
+
+TEST(ScalarBooleanTestTest, IsOperatorsNeverReturnNull) {
+  struct SCase {
+    EOperatorType opType;
+    int8_t        expected[4];  // rows: NULL, '0', '1', 'abc'
+  };
+  const SCase cases[] = {
+      {OP_TYPE_IS_TRUE,        {0, 0, 1, 0}},
+      {OP_TYPE_IS_FALSE,       {0, 1, 0, 1}},
+      {OP_TYPE_IS_UNKNOWN,     {1, 0, 0, 0}},
+      {OP_TYPE_IS_NOT_TRUE,    {1, 1, 0, 1}},
+      {OP_TYPE_IS_NOT_FALSE,   {1, 0, 1, 0}},
+      {OP_TYPE_IS_NOT_UNKNOWN, {0, 1, 1, 1}},
+  };
+  const char* texts[3] = {"0", "1", "abc"};
+
+  for (int32_t c = 0; c < (int32_t)(sizeof(cases) / sizeof(cases[0])); ++c) {
+    SColumnInfoData input = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, VARSTR_HEADER_SIZE + 8, 0);
+    SColumnInfoData output = createColumnInfoData(TSDB_DATA_TYPE_BOOL, sizeof(int8_t), 1);
+    ASSERT_EQ(colInfoDataEnsureCapacity(&input, 4, true), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(colInfoDataEnsureCapacity(&output, 4, true), TSDB_CODE_SUCCESS);
+
+    SScalarParam in = {}, out = {};
+    in.columnData = &input;
+    in.numOfRows = 4;
+    out.columnData = &output;
+
+    colDataSetNULL(&input, 0);
+    for (int32_t r = 1; r < 4; ++r) {
+      char buf[VARSTR_HEADER_SIZE + 8] = {};
+      varDataSetLen(buf, strlen(texts[r - 1]));
+      memcpy(varDataVal(buf), texts[r - 1], strlen(texts[r - 1]));
+      ASSERT_EQ(colDataSetVal(&input, r, buf, false), 0);
+    }
+
+    _bin_scalar_fn_t fn = getBinScalarOperatorFn(cases[c].opType);
+    ASSERT_NE(nullptr, fn) << "opType " << cases[c].opType;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, fn(&in, nullptr, &out, TSDB_ORDER_ASC));
+    EXPECT_FALSE(output.hasNull);
+    EXPECT_EQ(4, out.numOfRows);
+    int32_t expectedQualified = 0;
+    for (int32_t r = 0; r < 4; ++r) {
+      EXPECT_EQ(cases[c].expected[r], *(int8_t*)colDataGetData(&output, r)) << "row " << r;
+      expectedQualified += cases[c].expected[r];
+    }
+    EXPECT_EQ(expectedQualified, out.numOfQualified);
+    colDataDestroy(&input);
+    colDataDestroy(&output);
   }
 }
 
@@ -2648,8 +2699,8 @@ TEST(columnTest, json_column_logic_op) {
 
   (void)printf("--------------------json null---null {1, 8, 2, 2, 3, 0, 0, 0, 0}------------------\n");
 
-  key = "k3";  // (null is true) return NULL, so use DBL_MAX represent NULL
-  double eRes2[len + len1] = {DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, 1, 0, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX};
+  key = "k3";  // JSON NULL keeps the legacy NULL result for most operators; boolean tests never return NULL
+  double eRes2[len + len1] = {DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, 1, 0, 0, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX};
   for (int i = 0; i < len; i++) {
     code = makeCalculate(row, key, TSDB_DATA_TYPE_INT, &input[i], eRes2[i], op[i], false);
     ASSERT_EQ(code, TSDB_CODE_SUCCESS);
@@ -2797,8 +2848,8 @@ TEST(columnTest, json_column_logic_op) {
 
   (void)printf("---------------------json not exist-- NULL {1, 8, 2, 2, 3, 0, 0, 0, 0}------------------\n");
 
-  key = "k10";  // (NULL is true) return NULL, so use DBL_MAX represent NULL
-  double eRes9[len + len1] = {DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, 1, 0, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX};
+  key = "k10";  // missing JSON key keeps legacy NULL for most operators; boolean tests never return NULL
+  double eRes9[len + len1] = {DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, 1, 0, 0, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX};
   for (int i = 0; i < len; i++) {
     code = makeCalculate(row, key, TSDB_DATA_TYPE_INT, &input[i], eRes9[i], op[i], false);
     ASSERT_EQ(code, TSDB_CODE_SUCCESS);

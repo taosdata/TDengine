@@ -49,6 +49,23 @@ TDengine supports `UNION ALL` and `UNION` operators. UNION ALL combines the resu
 | 16  |     COALESCE        | All types                                                                | Return the first non-null value |
 | 17  |     EXISTS          | All types                                                                | Whether subquery has result, supported from 3.4.1.0 version |
 | 18  |     NOT EXISTS      | All types                                                                | Whether the subquery returns no result, supported from 3.4.1.0 version |
+| 19  |   IS [NOT] TRUE     | All types except BLOB, MEDIUMBLOB, and JSON                              | Boolean test: true only for non-NULL, non-zero values; never returns NULL |
+| 20  |   IS [NOT] FALSE    | All types except BLOB, MEDIUMBLOB, and JSON                              | Boolean test: true only for non-NULL, zero values; never returns NULL |
+| 21  |   IS [NOT] UNKNOWN  | All types except BLOB, MEDIUMBLOB, and JSON                              | Boolean test: true only for NULL values; never returns NULL |
+
+`IS TRUE`, `IS FALSE`, and `IS UNKNOWN` always return 0 or 1, never NULL. `NULL IS TRUE` is 0 and `NULL IS NOT TRUE` is 1. Strings are converted to numbers before the test, so `'1'` is true while `'0'` and `'abc'` are false. `IS NOT X` is the exact negation of `IS X`.
+
+| Input | IS TRUE | IS FALSE | IS UNKNOWN | IS NOT TRUE | IS NOT FALSE | IS NOT UNKNOWN |
+| --- | --- | --- | --- | --- | --- | --- |
+| NULL | 0 | 0 | 1 | 1 | 1 | 0 |
+| Non-zero value / `'1'` | 1 | 0 | 0 | 0 | 1 | 1 |
+| Zero value / `'0'` / `'abc'` | 0 | 1 | 0 | 1 | 0 | 1 |
+
+```sql
+SELECT v IS TRUE, v IS FALSE, v IS UNKNOWN,
+       v IS NOT TRUE, v IS NOT FALSE, v IS NOT UNKNOWN
+FROM t;
+```
 
 LIKE conditions use wildcard strings for matching checks, with the following rules:
 
