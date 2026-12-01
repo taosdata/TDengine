@@ -116,7 +116,7 @@ class TestOthersOldCaseTaosdshell:
                 f"taosd {startAction} exited before stop: "
                 f"pid={process.pid}, returncode={returncode}"
             )
-        killed_returncode = 1 if platform.system().lower() == 'windows' else -signal.SIGKILL
+        killed_returncode = 1 if os.name == "nt" else -signal.SIGKILL
         if returncode != killed_returncode:
             tdLog.exit(
                 f"taosd {startAction} failed during stop: "
@@ -165,7 +165,7 @@ class TestOthersOldCaseTaosdshell:
             # A delayed exit is reaped by wait(), without another startup loop.
             process = Mock(pid=761)
             process.poll.return_value = None
-            process.wait.return_value = 1 if platform.system().lower() == 'windows' else -signal.SIGKILL
+            process.wait.return_value = 1 if os.name == "nt" else -signal.SIGKILL
             self.checkAndstopPro(process, "delayed stop", None, count=1)
             process.kill.assert_called_once_with()
             process.wait.assert_called_once_with(timeout=1)
@@ -195,7 +195,7 @@ class TestOthersOldCaseTaosdshell:
             process = Mock(pid=762)
             process.poll.return_value = None
             process.kill.side_effect = ProcessLookupError
-            process.wait.return_value = 1 if platform.system().lower() == 'windows' else -signal.SIGKILL
+            process.wait.return_value = 1 if os.name == "nt" else -signal.SIGKILL
             with pytest.raises(SystemExit):
                 self.checkAndstopPro(process, "exited before signal", None)
 
@@ -312,7 +312,8 @@ class TestOthersOldCaseTaosdshell:
                         assert "exited before ready" in fail.call_args.args[0]
                         assert os.path.exists(log_prefix + ".log")
                     assert len(children) == 1
-                    assert children[0].returncode == (-signal.SIGKILL if ready else 2)
+                    killed_returncode = 1 if os.name == "nt" else -signal.SIGKILL
+                    assert children[0].returncode == (killed_returncode if ready else 2)
         print("startup readiness ......................... [ passed ]")
 
     def test_startup_readiness(self):
@@ -505,7 +506,7 @@ class TestOthersOldCaseTaosdshell:
         self.taosdCommandStop(startAction,taosdCmdRun)
 
 
-        startAction = f" -E taosdCaseTmp{os.sep}.env" + configOption
+        startAction = f' -E "taosdCaseTmp{os.sep}.env"' + configOption
         tdLog.printNoPrefix("================================ parameter: %s"%startAction)
         os.system(" mkdir -p taosdCaseTmp ")
         os.system("echo TAOS_QUERY_POLICY=3 > taosdCaseTmp/.env ")
