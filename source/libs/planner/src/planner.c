@@ -1178,6 +1178,12 @@ static int32_t planOptimizeUnit(SPlanQueryUnit* pUnit) {
   planDebug("QID:0x%" PRIx64 ", stage2 optimize start, queryRole:%s, origSubQIdx:%d, logicRootType:%d",
             pUnit->pCtx->queryId, pUnit->isRoot ? "root" : "subquery", pUnit->origSubQIdx,
             (NULL != pUnit->pLogicSubplan && NULL != pUnit->pLogicSubplan->pNode) ? (int)nodeType(pUnit->pLogicSubplan->pNode) : -1);
+  if (!pUnit->isRoot) {
+    int32_t type = E_SUB_QUERY_NOT_SET;
+    nodesGetSubQType(pUnit->pAstRoot, &type);
+    int32_t code = planPreprocessSubqueryLogic(pUnit->pCtx, pUnit->pLogicSubplan, (ESubQueryType)type);
+    if (code) return code;
+  }
   int32_t code = optimizeLogicPlan(pUnit->pCtx, pUnit->pLogicSubplan);
   if (TSDB_CODE_SUCCESS == code) {
     planDebug("QID:0x%" PRIx64 ", stage2 optimize done, queryRole:%s, origSubQIdx:%d, pushedDown:%d",
@@ -1675,6 +1681,65 @@ static int32_t planBuildPhysiForUnit(SPlanQueryUnit* pUnit, SArray* pExecNodeLis
   return code;
 }
 
+static bool planIsSubquerySlotPassthrough(const SPhysiNode* node) {
+  if (nodeType(node) != QUERY_NODE_PHYSICAL_PLAN_PROJECT) return false;
+  const SProjectPhysiNode* proj = (const SProjectPhysiNode*)node;
+  if (proj->timeAlignProject || proj->isUnionDedup || LIST_LENGTH(proj->pProjections) != 1) return false;
+  SNode* expr = nodesListGetNode(proj->pProjections, 0);
+  if (nodeType(expr) == QUERY_NODE_TARGET) {
+    const STargetNode* target = (const STargetNode*)expr;
+    if (target->slotId != 0 || !target->pExpr) return false;
+    expr = target->pExpr;
+  }
+  return nodeType(expr) == QUERY_NODE_COLUMN && ((const SColumnNode*)expr)->slotId == 0;
+}
+
+// Every consumer of this group in the root must expose the same unmodified slot.
+static bool planCheckSubqueryExchange(const SPhysiNode* node, int32_t groupId, bool transparent, bool* found) {
+  if (!node) return false;
+  transparent = transparent && !node->dynamicOp && !node->pConditions && !node->pLimit && !node->pSlimit;
+  if (nodeType(node) == QUERY_NODE_PHYSICAL_PLAN_EXCHANGE) {
+    const SExchangePhysiNode* exchange = (const SExchangePhysiNode*)node;
+    if (groupId < exchange->srcStartGroupId || groupId > exchange->srcEndGroupId) return true;
+    *found = true;
+    return transparent && exchange->localBlockExchange;
+  }
+  transparent = transparent && planIsSubquerySlotPassthrough(node);
+  SNode* child;
+  FOREACH(child, node->pChildren) {
+    if (!planCheckSubqueryExchange((SPhysiNode*)child, groupId, transparent, found)) return false;
+  }
+  return true;
+}
+
+static bool planIsStaticSubquerySource(const SPhysiNode* node) {
+  if (!node || node->dynamicOp || nodeType(node) == QUERY_NODE_PHYSICAL_PLAN_FEDERATED_SCAN) return false;
+  SNode* child;
+  FOREACH(child, node->pChildren) {
+    if (!planIsStaticSubquerySource((const SPhysiNode*)child)) return false;
+  }
+  return true;
+}
+
+static void planMarkLocalSubquerySources(SQueryPlan* plan) {
+  if (plan->subQType != E_SUB_QUERY_ROWNUM && !subqueryCanPreprocessColumn(plan->subQType)) return;
+  if (!LIST_LENGTH(plan->pSubplans)) return;
+  SNodeListNode* roots = (SNodeListNode*)nodesListGetNode(plan->pSubplans, 0);
+  SNode* root;
+  FOREACH(root, roots->pNodeList) {
+    SSubplan* subplan = (SSubplan*)root;
+    SNode* entry;
+    FOREACH(entry, subplan->pChildren) {
+      SSubplan* child = (SSubplan*)entry;
+      bool found = false;
+      if (child->localBlockExchange && LIST_LENGTH(child->pParents) == 1 && planIsStaticSubquerySource(child->pNode) &&
+          planCheckSubqueryExchange(subplan->pNode, child->id.groupId, true, &found) && found) {
+        child->localPreprocSubQType = plan->subQType;
+      }
+    }
+  }
+}
+
 static int32_t planAppendRetainedSubqueryPlans(SPlanSubqueryState* pState) {
   SQueryPlan* pRootPlan = pState->rootUnit.pPhysiPlan;
   for (int32_t i = 0; i < pState->numSubQueries; ++i) {
@@ -1685,6 +1750,7 @@ static int32_t planAppendRetainedSubqueryPlans(SPlanSubqueryState* pState) {
     }
     pUnit->pPhysiPlan->subSql = nodesGetSubSql(pUnit->pAstRoot);
     nodesGetSubQType(pUnit->pAstRoot, (int32_t*)&pUnit->pPhysiPlan->subQType);
+    planMarkLocalSubquerySources(pUnit->pPhysiPlan);
     int32_t code = nodesListMakeStrictAppend(&pRootPlan->pChildren, (SNode*)pUnit->pPhysiPlan);
     if (TSDB_CODE_SUCCESS != code) {
       return code;

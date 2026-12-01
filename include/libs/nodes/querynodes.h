@@ -390,6 +390,7 @@ typedef struct SHintNode {
 #define OPERATOR_FLAG_BANG_NE          (1 << 1)  // original source was !=, not <>
 #define OPERATOR_FLAG_XNODE_TEXT_BLOB  (1 << 1)
 #define OPERATOR_FLAG_STREAM_EXT_JOIN_AUTO_RANGE (1 << 2)
+#define OPERATOR_FLAG_TRUE_ONLY_FILTER           (1 << 3)
 
 typedef struct SOperatorNode {
   SExprNode     node;  // QUERY_NODE_OPERATOR
@@ -1038,11 +1039,25 @@ typedef struct SExtWinTimeWindow {
 typedef enum ESubQueryType {
   E_SUB_QUERY_NOT_SET = 0,
   E_SUB_QUERY_SCALAR = 1,
-  E_SUB_QUERY_COLUMN,
+  E_SUB_QUERY_COLUMN,  // Older clients send this for every membership comparison. Preserve all rows in order.
   E_SUB_QUERY_TABLE,
   E_SUB_QUERY_ROWNUM,
   E_SUB_QUERY_ROW,
+  E_SUB_QUERY_COLUMN_NEG,
+  E_SUB_QUERY_COLUMN_DEDUP,  // The planner verified that duplicate removal preserves the consumer's hash.
+  E_SUB_QUERY_COLUMN_DEDUP_SAT = 8,
+  E_SUB_QUERY_COLUMN_IN_TRUE_ONLY,
+  E_SUB_QUERY_COLUMN_IN_SAT_TRUE_ONLY,
+  E_SUB_QUERY_COLUMN_NOT_IN_TRUE_ONLY,
+  E_SUB_QUERY_COLUMN_NOT_IN_SAT_TRUE_ONLY,
+  E_SUB_QUERY_COLUMN_NEG_ALL_TRUE_ONLY,
+  E_SUB_QUERY_COLUMN_NEG_ANY_TRUE_ONLY,
 } ESubQueryType;
+
+// These producers permit duplicate elimination. Legacy COLUMN can depend on insertion order.
+static inline bool subqueryCanPreprocessColumn(ESubQueryType type) {
+  return type >= E_SUB_QUERY_COLUMN_NEG && type <= E_SUB_QUERY_COLUMN_NEG_ANY_TRUE_ONLY;
+}
 
 typedef struct SSelectStmt {
   SExprNode       node;

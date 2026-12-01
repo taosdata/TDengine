@@ -187,6 +187,83 @@ int32_t sclExtendResRows(SScalarParam *pDst, SScalarParam *pSrc, SArray *pBlockL
   return sclExtendResRowsRange(pDst, -1, -1, pSrc, pBlockList);
 }
 
+// Separate instantiations keep both the value width and the validity check constant in the dense loop.
+#define REDUCE_REMOTE_BOUNDS(ValueType, skipInvalid)                                        \
+  do {                                                                                      \
+    ValueType minVal, maxVal;                                                               \
+    memcpy(&minVal, initialMin, sizeof(minVal));                                             \
+    memcpy(&maxVal, initialMax, sizeof(maxVal));                                             \
+    for (uint32_t i = first; i < rows; ++i) {                                                \
+      if ((skipInvalid) && ((overflow && overflow[i]) || colDataIsNull(pRes, rows, i, NULL))) continue; \
+      ValueType value;                                                                      \
+      memcpy(&value, pRes->pData + (size_t)i * sizeof(value), sizeof(value));                 \
+      if (value < minVal) minVal = value;                                                   \
+      if (value > maxVal) maxVal = value;                                                   \
+    }                                                                                       \
+    memcpy(bounds->min, &minVal, sizeof(minVal));                                            \
+    memcpy(bounds->max, &maxVal, sizeof(maxVal));                                            \
+  } while (0)
+
+#define SCAN_REMOTE_BOUNDS(ValueType)       \
+  if (dense) {                              \
+    REDUCE_REMOTE_BOUNDS(ValueType, false); \
+  } else {                                  \
+    REDUCE_REMOTE_BOUNDS(ValueType, true);  \
+  }                                         \
+  break
+
+static void updateRemoteListBounds(SRemoteListBounds* bounds, const SColumnInfoData* pRes, uint32_t type,
+                                   uint32_t rows, const int8_t* overflow) {
+  bool dense = !overflow && !pRes->hasNull;
+  uint32_t first = 0;
+  if (!dense) {
+    while (first < rows && ((overflow && overflow[first]) || colDataIsNull(pRes, rows, first, NULL))) ++first;
+  }
+  if (first == rows) return;
+
+  const void* initialMin = bounds->min;
+  const void* initialMax = bounds->max;
+  if (bounds->type == TSDB_DATA_TYPE_NULL) {
+    initialMin = initialMax = colDataGetNumData(pRes, first);
+    ++first;
+  }
+  switch (type) {
+    case TSDB_DATA_TYPE_TINYINT:   SCAN_REMOTE_BOUNDS(int8_t);
+    case TSDB_DATA_TYPE_SMALLINT:  SCAN_REMOTE_BOUNDS(int16_t);
+    case TSDB_DATA_TYPE_INT:       SCAN_REMOTE_BOUNDS(int32_t);
+    case TSDB_DATA_TYPE_BIGINT:
+    case TSDB_DATA_TYPE_TIMESTAMP:
+    case TSDB_DATA_TYPE_DECIMAL64: SCAN_REMOTE_BOUNDS(int64_t);
+    case TSDB_DATA_TYPE_UTINYINT:  SCAN_REMOTE_BOUNDS(uint8_t);
+    case TSDB_DATA_TYPE_USMALLINT: SCAN_REMOTE_BOUNDS(uint16_t);
+    case TSDB_DATA_TYPE_UINT:      SCAN_REMOTE_BOUNDS(uint32_t);
+    case TSDB_DATA_TYPE_UBIGINT:   SCAN_REMOTE_BOUNDS(uint64_t);
+#if defined(__SIZEOF_INT128__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    // Decimal128 stores the low word first. Column storage need not be aligned for __int128.
+    case TSDB_DATA_TYPE_DECIMAL:   SCAN_REMOTE_BOUNDS(__int128);
+#endif
+    default: {
+      __compar_fn_t compare = getKeyComparFunc(type, TSDB_ORDER_ASC);
+      if (!compare) return;
+      const void* minVal = initialMin;
+      const void* maxVal = initialMax;
+      for (uint32_t i = first; i < rows; ++i) {
+        if ((overflow && overflow[i]) || colDataIsNull(pRes, rows, i, NULL)) continue;
+        const void* value = colDataGetNumData(pRes, i);
+        if (compare(value, minVal) < 0) minVal = value;
+        if (compare(value, maxVal) > 0) maxVal = value;
+      }
+      if (minVal != bounds->min) memcpy(bounds->min, minVal, tDataTypes[type].bytes);
+      if (maxVal != bounds->max) memcpy(bounds->max, maxVal, tDataTypes[type].bytes);
+      break;
+    }
+  }
+  bounds->type = type;
+}
+
+#undef SCAN_REMOTE_BOUNDS
+#undef REDUCE_REMOTE_BOUNDS
+
 // processType = 0 means all type. 1 means number, 2 means var, 3 means float, 4 means var&integer
 static int32_t scalarGenerateSetFromCol(void **data, SColumnInfoData *pCol, uint32_t type, STypeMod typeMod,
                                         int8_t processType, uint32_t rows, bool* hasNull, bool* hasNotNull,
@@ -248,7 +325,6 @@ static int32_t scalarGenerateSetFromCol(void **data, SColumnInfoData *pCol, uint
     pRes = out.columnData;
   }
 
-  __compar_fn_t compare = bounds ? getKeyComparFunc(type, TSDB_ORDER_ASC) : NULL;
   for (uint32_t i = 0; i < rows; ++i) {
     if (overflow && overflow[i]) {
       *droppedKey = true;
@@ -275,18 +351,8 @@ static int32_t scalarGenerateSetFromCol(void **data, SColumnInfoData *pCol, uint
 
     *hasNotNull = true;
     SCL_ERR_JRET(taosHashPut(pObj, buf, (size_t)len, NULL, 0));
-    if (compare) {
-      if (bounds->type == TSDB_DATA_TYPE_NULL) {
-        memcpy(bounds->min, buf, len);
-        memcpy(bounds->max, buf, len);
-        bounds->type = type;
-      } else if (compare(buf, bounds->min) < 0) {
-        memcpy(bounds->min, buf, len);
-      } else if (compare(buf, bounds->max) > 0) {
-        memcpy(bounds->max, buf, len);
-      }
-    }
   }
+  if (bounds && *hasNotNull) updateRemoteListBounds(bounds, pRes, type, rows, overflow);
 
   *data = pObj;
   pObj = NULL;

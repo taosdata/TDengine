@@ -1476,7 +1476,7 @@ QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 8.row ***************************
 QUERY_PLAN:          Filter: conditions=(`duplicate_positions`.`r`.`v` IN $(InitPlan 1))
 *************************** 9.row ***************************
-QUERY_PLAN:    InitPlan 1
+QUERY_PLAN:    InitPlan 2
 *************************** 10.row ***************************
 QUERY_PLAN:       -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 11.row ***************************
@@ -1484,6 +1484,16 @@ QUERY_PLAN:             Output: columns=1 width=4
 *************************** 12.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 13.row ***************************
+QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL )
+*************************** 14.row ***************************
+QUERY_PLAN:    InitPlan 1
+*************************** 15.row ***************************
+QUERY_PLAN:       -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 16.row ***************************
+QUERY_PLAN:             Output: columns=1 width=4
+*************************** 17.row ***************************
+QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+*************************** 18.row ***************************
 QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL )
 
 taos> explain analyze verbose true select r.v, r.v in (select h.v from matrix_history h where h.v is not null) from matrix_readings r where r.v in (select h.v from matrix_history h where h.v is not null) order by r.ts\G;
@@ -1512,7 +1522,7 @@ QUERY_PLAN:
 *************************** 13.row ***************************
 QUERY_PLAN:             check_rows=5
 *************************** 14.row ***************************
-QUERY_PLAN:    InitPlan 1
+QUERY_PLAN:    InitPlan 2
 *************************** 15.row ***************************
 QUERY_PLAN:       -> Table Scan on matrix_history ( rows=3 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 16.row ***************************
@@ -1529,8 +1539,25 @@ QUERY_PLAN:
 *************************** 22.row ***************************
 QUERY_PLAN:                check_rows=4
 *************************** 23.row ***************************
-QUERY_PLAN:
+QUERY_PLAN:    InitPlan 1
 *************************** 24.row ***************************
+QUERY_PLAN:       -> Table Scan on matrix_history ( rows=3 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 25.row ***************************
+QUERY_PLAN:             Output: columns=1 width=4
+*************************** 26.row ***************************
+QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+*************************** 27.row ***************************
+QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL ) efficiency=75.0%
+*************************** 28.row ***************************
+*************************** 29.row ***************************
+QUERY_PLAN:             I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
+*************************** 30.row ***************************
+QUERY_PLAN:
+*************************** 31.row ***************************
+QUERY_PLAN:                check_rows=4
+*************************** 32.row ***************************
+QUERY_PLAN:
+*************************** 33.row ***************************
 QUERY_PLAN:
 
 taos> select case when r.v in (select h.v from matrix_history h where h.v is not null) then 1 when not (r.v in (select h.v from matrix_history h where h.v is not null)) then 0 else null end from matrix_readings r order by r.ts;
@@ -1904,7 +1931,7 @@ QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 8.row ***************************
 QUERY_PLAN:          Filter: conditions=(`duplicate_positions`.`r`.`v` NOT IN $(InitPlan 1))
 *************************** 9.row ***************************
-QUERY_PLAN:    InitPlan 1
+QUERY_PLAN:    InitPlan 2
 *************************** 10.row ***************************
 QUERY_PLAN:       -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 11.row ***************************
@@ -1912,6 +1939,16 @@ QUERY_PLAN:             Output: columns=1 width=4
 *************************** 12.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 13.row ***************************
+QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL )
+*************************** 14.row ***************************
+QUERY_PLAN:    InitPlan 1
+*************************** 15.row ***************************
+QUERY_PLAN:       -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 16.row ***************************
+QUERY_PLAN:             Output: columns=1 width=4
+*************************** 17.row ***************************
+QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+*************************** 18.row ***************************
 QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL )
 
 taos> explain analyze verbose true select r.v, r.v not in (select h.v from matrix_history h where h.v is not null) from matrix_readings r where r.v not in (select h.v from matrix_history h where h.v is not null) order by r.ts\G;
@@ -1940,7 +1977,7 @@ QUERY_PLAN:
 *************************** 13.row ***************************
 QUERY_PLAN:             check_rows=5
 *************************** 14.row ***************************
-QUERY_PLAN:    InitPlan 1
+QUERY_PLAN:    InitPlan 2
 *************************** 15.row ***************************
 QUERY_PLAN:       -> Table Scan on matrix_history ( rows=3 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 16.row ***************************
@@ -1957,8 +1994,25 @@ QUERY_PLAN:
 *************************** 22.row ***************************
 QUERY_PLAN:                check_rows=4
 *************************** 23.row ***************************
-QUERY_PLAN:
+QUERY_PLAN:    InitPlan 1
 *************************** 24.row ***************************
+QUERY_PLAN:       -> Table Scan on matrix_history ( rows=3 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 25.row ***************************
+QUERY_PLAN:             Output: columns=1 width=4
+*************************** 26.row ***************************
+QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+*************************** 27.row ***************************
+QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL ) efficiency=75.0%
+*************************** 28.row ***************************
+*************************** 29.row ***************************
+QUERY_PLAN:             I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
+*************************** 30.row ***************************
+QUERY_PLAN:
+*************************** 31.row ***************************
+QUERY_PLAN:                check_rows=4
+*************************** 32.row ***************************
+QUERY_PLAN:
+*************************** 33.row ***************************
 QUERY_PLAN:
 
 taos> select case when r.v not in (select h.v from matrix_history h where h.v is not null) then 1 when not (r.v not in (select h.v from matrix_history h where h.v is not null)) then 0 else null end from matrix_readings r order by r.ts;
@@ -2332,7 +2386,7 @@ QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 8.row ***************************
 QUERY_PLAN:          Filter: conditions=(`duplicate_positions`.`r`.`v` IN $(InitPlan 1))
 *************************** 9.row ***************************
-QUERY_PLAN:    InitPlan 1
+QUERY_PLAN:    InitPlan 2
 *************************** 10.row ***************************
 QUERY_PLAN:       -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 11.row ***************************
@@ -2340,6 +2394,16 @@ QUERY_PLAN:             Output: columns=1 width=4
 *************************** 12.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 13.row ***************************
+QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL )
+*************************** 14.row ***************************
+QUERY_PLAN:    InitPlan 1
+*************************** 15.row ***************************
+QUERY_PLAN:       -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 16.row ***************************
+QUERY_PLAN:             Output: columns=1 width=4
+*************************** 17.row ***************************
+QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+*************************** 18.row ***************************
 QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL )
 
 taos> explain analyze verbose true select r.v, r.v = any (select h.v from matrix_history h where h.v is not null) from matrix_readings r where r.v = any (select h.v from matrix_history h where h.v is not null) order by r.ts\G;
@@ -2368,7 +2432,7 @@ QUERY_PLAN:
 *************************** 13.row ***************************
 QUERY_PLAN:             check_rows=5
 *************************** 14.row ***************************
-QUERY_PLAN:    InitPlan 1
+QUERY_PLAN:    InitPlan 2
 *************************** 15.row ***************************
 QUERY_PLAN:       -> Table Scan on matrix_history ( rows=3 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 16.row ***************************
@@ -2385,8 +2449,25 @@ QUERY_PLAN:
 *************************** 22.row ***************************
 QUERY_PLAN:                check_rows=4
 *************************** 23.row ***************************
-QUERY_PLAN:
+QUERY_PLAN:    InitPlan 1
 *************************** 24.row ***************************
+QUERY_PLAN:       -> Table Scan on matrix_history ( rows=3 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 25.row ***************************
+QUERY_PLAN:             Output: columns=1 width=4
+*************************** 26.row ***************************
+QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+*************************** 27.row ***************************
+QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL ) efficiency=75.0%
+*************************** 28.row ***************************
+*************************** 29.row ***************************
+QUERY_PLAN:             I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
+*************************** 30.row ***************************
+QUERY_PLAN:
+*************************** 31.row ***************************
+QUERY_PLAN:                check_rows=4
+*************************** 32.row ***************************
+QUERY_PLAN:
+*************************** 33.row ***************************
 QUERY_PLAN:
 
 taos> select case when r.v = any (select h.v from matrix_history h where h.v is not null) then 1 when not (r.v = any (select h.v from matrix_history h where h.v is not null)) then 0 else null end from matrix_readings r order by r.ts;
@@ -2760,7 +2841,7 @@ QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 8.row ***************************
 QUERY_PLAN:          Filter: conditions=(`duplicate_positions`.`r`.`v` NOT IN $(InitPlan 1))
 *************************** 9.row ***************************
-QUERY_PLAN:    InitPlan 1
+QUERY_PLAN:    InitPlan 2
 *************************** 10.row ***************************
 QUERY_PLAN:       -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 11.row ***************************
@@ -2768,6 +2849,16 @@ QUERY_PLAN:             Output: columns=1 width=4
 *************************** 12.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 13.row ***************************
+QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL )
+*************************** 14.row ***************************
+QUERY_PLAN:    InitPlan 1
+*************************** 15.row ***************************
+QUERY_PLAN:       -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 16.row ***************************
+QUERY_PLAN:             Output: columns=1 width=4
+*************************** 17.row ***************************
+QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+*************************** 18.row ***************************
 QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL )
 
 taos> explain analyze verbose true select r.v, r.v <> all (select h.v from matrix_history h where h.v is not null) from matrix_readings r where r.v <> all (select h.v from matrix_history h where h.v is not null) order by r.ts\G;
@@ -2796,7 +2887,7 @@ QUERY_PLAN:
 *************************** 13.row ***************************
 QUERY_PLAN:             check_rows=5
 *************************** 14.row ***************************
-QUERY_PLAN:    InitPlan 1
+QUERY_PLAN:    InitPlan 2
 *************************** 15.row ***************************
 QUERY_PLAN:       -> Table Scan on matrix_history ( rows=3 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 16.row ***************************
@@ -2813,8 +2904,25 @@ QUERY_PLAN:
 *************************** 22.row ***************************
 QUERY_PLAN:                check_rows=4
 *************************** 23.row ***************************
-QUERY_PLAN:
+QUERY_PLAN:    InitPlan 1
 *************************** 24.row ***************************
+QUERY_PLAN:       -> Table Scan on matrix_history ( rows=3 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 25.row ***************************
+QUERY_PLAN:             Output: columns=1 width=4
+*************************** 26.row ***************************
+QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+*************************** 27.row ***************************
+QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL ) efficiency=75.0%
+*************************** 28.row ***************************
+*************************** 29.row ***************************
+QUERY_PLAN:             I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
+*************************** 30.row ***************************
+QUERY_PLAN:
+*************************** 31.row ***************************
+QUERY_PLAN:                check_rows=4
+*************************** 32.row ***************************
+QUERY_PLAN:
+*************************** 33.row ***************************
 QUERY_PLAN:
 
 taos> select case when r.v <> all (select h.v from matrix_history h where h.v is not null) then 1 when not (r.v <> all (select h.v from matrix_history h where h.v is not null)) then 0 else null end from matrix_readings r order by r.ts;
@@ -4274,7 +4382,7 @@ QUERY_PLAN:    InitPlan 1
 *************************** 9.row ***************************
 QUERY_PLAN:       -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 10.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4
+QUERY_PLAN:             Output: columns=1 width=4 limit=1
 *************************** 11.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 12.row ***************************
@@ -4306,13 +4414,13 @@ QUERY_PLAN:             check_rows=5
 *************************** 13.row ***************************
 QUERY_PLAN:    InitPlan 1
 *************************** 14.row ***************************
-QUERY_PLAN:       -> Table Scan on matrix_history ( rows=3 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:       -> Table Scan on matrix_history ( rows=1 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 15.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4
+QUERY_PLAN:             Output: columns=1 width=4 limit=1
 *************************** 16.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 17.row ***************************
-QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL ) efficiency=75.0%
+QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL ) efficiency=25.0%
 *************************** 18.row ***************************
 *************************** 19.row ***************************
 QUERY_PLAN:             I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
@@ -4356,7 +4464,7 @@ QUERY_PLAN:    InitPlan 1
 *************************** 10.row ***************************
 QUERY_PLAN:       -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 11.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4
+QUERY_PLAN:             Output: columns=1 width=4 limit=1
 *************************** 12.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 13.row ***************************
@@ -4390,13 +4498,13 @@ QUERY_PLAN:             check_rows=5
 *************************** 14.row ***************************
 QUERY_PLAN:    InitPlan 1
 *************************** 15.row ***************************
-QUERY_PLAN:       -> Table Scan on matrix_history ( rows=3 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:       -> Table Scan on matrix_history ( rows=1 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 16.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4
+QUERY_PLAN:             Output: columns=1 width=4 limit=1
 *************************** 17.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 18.row ***************************
-QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL ) efficiency=75.0%
+QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL ) efficiency=25.0%
 *************************** 19.row ***************************
 *************************** 20.row ***************************
 QUERY_PLAN:             I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
@@ -4438,7 +4546,7 @@ QUERY_PLAN:    InitPlan 1
 *************************** 9.row ***************************
 QUERY_PLAN:       -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 10.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4
+QUERY_PLAN:             Output: columns=1 width=4 limit=1
 *************************** 11.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 12.row ***************************
@@ -4470,13 +4578,13 @@ QUERY_PLAN:             check_rows=5
 *************************** 13.row ***************************
 QUERY_PLAN:    InitPlan 1
 *************************** 14.row ***************************
-QUERY_PLAN:       -> Table Scan on matrix_history ( rows=3 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:       -> Table Scan on matrix_history ( rows=1 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 15.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4
+QUERY_PLAN:             Output: columns=1 width=4 limit=1
 *************************** 16.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 17.row ***************************
-QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL ) efficiency=75.0%
+QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL ) efficiency=25.0%
 *************************** 18.row ***************************
 *************************** 19.row ***************************
 QUERY_PLAN:             I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
@@ -4522,7 +4630,7 @@ QUERY_PLAN:    InitPlan 1
 *************************** 11.row ***************************
 QUERY_PLAN:       -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 12.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4
+QUERY_PLAN:             Output: columns=1 width=4 limit=1
 *************************** 13.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 14.row ***************************
@@ -4563,13 +4671,13 @@ QUERY_PLAN:                check_rows=5
 *************************** 18.row ***************************
 QUERY_PLAN:    InitPlan 1
 *************************** 19.row ***************************
-QUERY_PLAN:       -> Table Scan on matrix_history ( rows=3 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:       -> Table Scan on matrix_history ( rows=1 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 20.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4
+QUERY_PLAN:             Output: columns=1 width=4 limit=1
 *************************** 21.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 22.row ***************************
-QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL ) efficiency=75.0%
+QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL ) efficiency=25.0%
 *************************** 23.row ***************************
 *************************** 24.row ***************************
 QUERY_PLAN:             I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
@@ -4619,7 +4727,7 @@ QUERY_PLAN:    InitPlan 1
 *************************** 13.row ***************************
 QUERY_PLAN:       -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 14.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4
+QUERY_PLAN:             Output: columns=1 width=4 limit=1
 *************************** 15.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 16.row ***************************
@@ -4660,13 +4768,13 @@ QUERY_PLAN:                check_rows=5
 *************************** 18.row ***************************
 QUERY_PLAN:    InitPlan 1
 *************************** 19.row ***************************
-QUERY_PLAN:       -> Table Scan on matrix_history ( rows=3 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:       -> Table Scan on matrix_history ( rows=1 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 20.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4
+QUERY_PLAN:             Output: columns=1 width=4 limit=1
 *************************** 21.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 22.row ***************************
-QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL ) efficiency=75.0%
+QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL ) efficiency=25.0%
 *************************** 23.row ***************************
 *************************** 24.row ***************************
 QUERY_PLAN:             I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
@@ -4708,7 +4816,7 @@ QUERY_PLAN:    InitPlan 1
 *************************** 9.row ***************************
 QUERY_PLAN:       -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 10.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4
+QUERY_PLAN:             Output: columns=1 width=4 limit=1
 *************************** 11.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 12.row ***************************
@@ -4740,13 +4848,13 @@ QUERY_PLAN:             check_rows=5
 *************************** 13.row ***************************
 QUERY_PLAN:    InitPlan 1
 *************************** 14.row ***************************
-QUERY_PLAN:       -> Table Scan on matrix_history ( rows=3 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:       -> Table Scan on matrix_history ( rows=1 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 15.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4
+QUERY_PLAN:             Output: columns=1 width=4 limit=1
 *************************** 16.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 17.row ***************************
-QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL ) efficiency=75.0%
+QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL ) efficiency=25.0%
 *************************** 18.row ***************************
 *************************** 19.row ***************************
 QUERY_PLAN:             I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
@@ -4783,7 +4891,7 @@ QUERY_PLAN:    InitPlan 1
 *************************** 10.row ***************************
 QUERY_PLAN:       -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 11.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4
+QUERY_PLAN:             Output: columns=1 width=4 limit=1
 *************************** 12.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 13.row ***************************
@@ -4817,13 +4925,13 @@ QUERY_PLAN:             check_rows=5
 *************************** 14.row ***************************
 QUERY_PLAN:    InitPlan 1
 *************************** 15.row ***************************
-QUERY_PLAN:       -> Table Scan on matrix_history ( rows=3 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:       -> Table Scan on matrix_history ( rows=1 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 16.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4
+QUERY_PLAN:             Output: columns=1 width=4 limit=1
 *************************** 17.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 18.row ***************************
-QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL ) efficiency=75.0%
+QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL ) efficiency=25.0%
 *************************** 19.row ***************************
 *************************** 20.row ***************************
 QUERY_PLAN:             I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
@@ -4865,7 +4973,7 @@ QUERY_PLAN:    InitPlan 1
 *************************** 9.row ***************************
 QUERY_PLAN:       -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 10.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4
+QUERY_PLAN:             Output: columns=1 width=4 limit=1
 *************************** 11.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 12.row ***************************
@@ -4897,13 +5005,13 @@ QUERY_PLAN:             check_rows=5
 *************************** 13.row ***************************
 QUERY_PLAN:    InitPlan 1
 *************************** 14.row ***************************
-QUERY_PLAN:       -> Table Scan on matrix_history ( rows=3 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:       -> Table Scan on matrix_history ( rows=1 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 15.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4
+QUERY_PLAN:             Output: columns=1 width=4 limit=1
 *************************** 16.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 17.row ***************************
-QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL ) efficiency=75.0%
+QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL ) efficiency=25.0%
 *************************** 18.row ***************************
 *************************** 19.row ***************************
 QUERY_PLAN:             I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
@@ -4949,7 +5057,7 @@ QUERY_PLAN:    InitPlan 1
 *************************** 11.row ***************************
 QUERY_PLAN:       -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 12.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4
+QUERY_PLAN:             Output: columns=1 width=4 limit=1
 *************************** 13.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 14.row ***************************
@@ -4990,13 +5098,13 @@ QUERY_PLAN:                check_rows=5
 *************************** 18.row ***************************
 QUERY_PLAN:    InitPlan 1
 *************************** 19.row ***************************
-QUERY_PLAN:       -> Table Scan on matrix_history ( rows=3 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:       -> Table Scan on matrix_history ( rows=1 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 20.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4
+QUERY_PLAN:             Output: columns=1 width=4 limit=1
 *************************** 21.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 22.row ***************************
-QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL ) efficiency=75.0%
+QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL ) efficiency=25.0%
 *************************** 23.row ***************************
 *************************** 24.row ***************************
 QUERY_PLAN:             I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
@@ -5039,7 +5147,7 @@ QUERY_PLAN:    InitPlan 1
 *************************** 13.row ***************************
 QUERY_PLAN:       -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 14.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4
+QUERY_PLAN:             Output: columns=1 width=4 limit=1
 *************************** 15.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 16.row ***************************
@@ -5080,13 +5188,13 @@ QUERY_PLAN:                check_rows=5
 *************************** 18.row ***************************
 QUERY_PLAN:    InitPlan 1
 *************************** 19.row ***************************
-QUERY_PLAN:       -> Table Scan on matrix_history ( rows=3 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:       -> Table Scan on matrix_history ( rows=1 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 20.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4
+QUERY_PLAN:             Output: columns=1 width=4 limit=1
 *************************** 21.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 22.row ***************************
-QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL ) efficiency=75.0%
+QUERY_PLAN:             Filter: conditions=(`duplicate_positions`.`h`.`v` IS NOT NULL ) efficiency=25.0%
 *************************** 23.row ***************************
 *************************** 24.row ***************************
 QUERY_PLAN:             I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1

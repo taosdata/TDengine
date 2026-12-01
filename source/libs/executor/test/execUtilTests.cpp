@@ -2920,7 +2920,8 @@ TEST(execUtilTest, customGetNextExtRecordsOutputOnce) {
 
 TEST(execUtilTest, longJmpClearsNestedOperatorExecDepth) {
   SExecTaskInfo task = {};
-  task.id.str = "exec-depth-test";
+  char taskId[] = "exec-depth-test";
+  task.id.str = taskId;
 
   SOperatorInfo child = {};
   child.pTaskInfo = &task;

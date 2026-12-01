@@ -5280,6 +5280,87 @@ static int32_t rewriteExprSubQResToMinMax(STranslateContext* pCxt, SNode* pSubQu
   return code;
 }
 
+// Both arguments are fixed-width integer types. Crossing from unsigned to signed needs an extra bit.
+static bool integerRangeFits(uint8_t source, uint8_t target) {
+  if (IS_SIGNED_NUMERIC_TYPE(source) == IS_SIGNED_NUMERIC_TYPE(target)) {
+    return tDataTypes[source].bytes <= tDataTypes[target].bytes;
+  }
+  return IS_SIGNED_NUMERIC_TYPE(target) && tDataTypes[source].bytes < tDataTypes[target].bytes;
+}
+
+// A pair of distinct RHS keys is decisive only if both survive comparison-type conversion.
+static bool isLosslessNegQuantifyComp(uint8_t left, uint8_t right) {
+  if (IS_INTEGER_TYPE(left) && IS_INTEGER_TYPE(right)) return integerRangeFits(right, left);
+  return left == right && (IS_DECIMAL_TYPE(right) || right == TSDB_DATA_TYPE_BOOL ||
+                           right == TSDB_DATA_TYPE_TIMESTAMP || right == TSDB_DATA_TYPE_VARCHAR ||
+                           right == TSDB_DATA_TYPE_NCHAR || right == TSDB_DATA_TYPE_VARBINARY);
+}
+
+static bool canDedupMembershipInput(const SNode* pLeft, uint8_t right) {
+  uint8_t left = ((const SExprNode*)pLeft)->resType.type;
+  if (left == TSDB_DATA_TYPE_NULL || left >= TSDB_DATA_TYPE_MAX ||
+      right == TSDB_DATA_TYPE_NULL || right >= TSDB_DATA_TYPE_MAX) return false;
+
+  // Constant folding can narrow a UBIGINT literal or a projected constant to a smaller signed
+  // integer. Only a bound data column guarantees the original UBIGINT hash for UBIGINT inputs.
+  if (left == TSDB_DATA_TYPE_UBIGINT && right == TSDB_DATA_TYPE_UBIGINT &&
+      (nodeType(pLeft) != QUERY_NODE_COLUMN || ((const SColumnNode*)pLeft)->tableId == 0 ||
+       ((const SColumnNode*)pLeft)->colType != COLUMN_TYPE_COLUMN)) return false;
+
+  int32_t hashType = left == right ? left : vectorGetConvertType(left, right);
+  if (hashType <= TSDB_DATA_TYPE_NULL) return false;
+  if (IS_FLOAT_TYPE(hashType)) {
+    // scalarBuildRemoteListHash separates integer and variable RHS values into an integer hash
+    // for integer targets. The floating hash uses tolerant equality and depends on insertion order.
+    if (!IS_INTEGER_TYPE(left) || (!IS_INTEGER_TYPE(right) && !IS_VAR_DATA_TYPE(right))) return false;
+    hashType = left;
+  }
+  if (IS_INTEGER_TYPE(hashType) && IS_INTEGER_TYPE(right)) {
+    // Fixed-width integer conversion checks overflow per input block. Rebatch only when every
+    // source value fits. Variable input conversion checks each row independently.
+    return integerRangeFits(right, hashType);
+  }
+  return true;
+}
+
+static bool canSaturateMembershipDomain(uint8_t left, uint8_t right) {
+  return left == right && (left == TSDB_DATA_TYPE_BOOL || left == TSDB_DATA_TYPE_TINYINT ||
+                           left == TSDB_DATA_TYPE_UTINYINT);
+}
+
+static void setMembershipSubQueryType(SOperatorNode* pOp, SNode* pSubQuery) {
+  SDataType right = {0};
+  getExprSubQueryResType(pSubQuery, &right);
+  ESubQueryType type = E_SUB_QUERY_COLUMN;
+  if (canDedupMembershipInput(pOp->pLeft, right.type)) {
+    uint8_t left = ((SExprNode*)pOp->pLeft)->resType.type;
+    bool negative = (pOp->flag & OPERATOR_FLAG_NEGATIVE_OP) != 0;
+    // A NULL witness may skip conversion of later RHS values. Only do this when comparing
+    // the two types cannot raise a data-dependent error (e.g. VARCHAR against GEOMETRY).
+    bool lossless = isLosslessNegQuantifyComp(left, right.type);
+    bool trueOnly = (pOp->flag & OPERATOR_FLAG_TRUE_ONLY_FILTER) &&
+                    (lossless || (IS_INTEGER_TYPE(left) && right.type == TSDB_DATA_TYPE_BOOL));
+    bool sat = !negative && canSaturateMembershipDomain(left, right.type);
+    if (negative && lossless) {
+      type = E_SUB_QUERY_COLUMN_NEG;
+      if (trueOnly) {
+        type = pOp->opType == OP_TYPE_NOT_IN ? E_SUB_QUERY_COLUMN_NEG_ALL_TRUE_ONLY : E_SUB_QUERY_COLUMN_NEG_ANY_TRUE_ONLY;
+      }
+    } else if (!trueOnly) {
+      type = sat ? E_SUB_QUERY_COLUMN_DEDUP_SAT : E_SUB_QUERY_COLUMN_DEDUP;
+    } else if (pOp->opType == OP_TYPE_NOT_IN) {
+      type = sat ? E_SUB_QUERY_COLUMN_NOT_IN_SAT_TRUE_ONLY : E_SUB_QUERY_COLUMN_NOT_IN_TRUE_ONLY;
+    } else {
+      type = sat ? E_SUB_QUERY_COLUMN_IN_SAT_TRUE_ONLY : E_SUB_QUERY_COLUMN_IN_TRUE_ONLY;
+    }
+  }
+  if (nodeType(pSubQuery) == QUERY_NODE_SELECT_STMT) {
+    ((SSelectStmt*)pSubQuery)->subQType = type;
+  } else {
+    ((SSetOperator*)pSubQuery)->subQType = type;
+  }
+}
+
 static int32_t doRewriteExprSubQuery(STranslateContext* pCxt, SOperatorNode* pOp, SNode** ppSubQ) {
   ESubQRewriteType rewriteType;
   pCxt->errCode = getExprSubQRewriteType(pOp->opType, *ppSubQ, &rewriteType);
@@ -5289,21 +5370,19 @@ static int32_t doRewriteExprSubQuery(STranslateContext* pCxt, SOperatorNode* pOp
 
   switch (rewriteType) {
     case E_SQ_REWRITE_TO_IN:
-      pOp->opType = OP_TYPE_IN;
-      pCxt->errCode = replaceExprSubQuery(pCxt, ppSubQ, *ppSubQ, 0);
-      break;
     case E_SQ_REWRITE_TO_NEG_IN:
-      pOp->opType = OP_TYPE_IN;
-      pOp->flag |= OPERATOR_FLAG_NEGATIVE_OP;
-      pCxt->errCode = replaceExprSubQuery(pCxt, ppSubQ, *ppSubQ, 0);
-      break;
     case E_SQ_REWRITE_TO_NOT_IN:
-      pOp->opType = OP_TYPE_NOT_IN;
-      pCxt->errCode = replaceExprSubQuery(pCxt, ppSubQ, *ppSubQ, 0);
-      break;
     case E_SQ_REWRITE_TO_NEG_NOT_IN:
-      pOp->opType = OP_TYPE_NOT_IN;
-      pOp->flag |= OPERATOR_FLAG_NEGATIVE_OP;
+    case E_SQ_REWRITE_KEEP_REMAIN:
+      if (rewriteType == E_SQ_REWRITE_TO_IN || rewriteType == E_SQ_REWRITE_TO_NEG_IN) {
+        pOp->opType = OP_TYPE_IN;
+      } else if (rewriteType == E_SQ_REWRITE_TO_NOT_IN || rewriteType == E_SQ_REWRITE_TO_NEG_NOT_IN) {
+        pOp->opType = OP_TYPE_NOT_IN;
+      }
+      if (rewriteType == E_SQ_REWRITE_TO_NEG_IN || rewriteType == E_SQ_REWRITE_TO_NEG_NOT_IN) {
+        pOp->flag |= OPERATOR_FLAG_NEGATIVE_OP;
+      }
+      setMembershipSubQueryType(pOp, *ppSubQ);
       pCxt->errCode = replaceExprSubQuery(pCxt, ppSubQ, *ppSubQ, 0);
       break;
     case E_SQ_REWRITE_TO_MIN:
@@ -5331,9 +5410,6 @@ static int32_t doRewriteExprSubQuery(STranslateContext* pCxt, SOperatorNode* pOp
       if (TSDB_CODE_SUCCESS == pCxt->errCode) {
         pCxt->errCode = replaceExprSubQuery(pCxt, ppSubQ, *ppSubQ, rewriteType);
       }
-      break;
-    case E_SQ_REWRITE_KEEP_REMAIN:
-      pCxt->errCode = replaceExprSubQuery(pCxt, ppSubQ, *ppSubQ, 0);
       break;
   }
 
@@ -20443,6 +20519,26 @@ static void fixStmtTsPlaceholderPrecisionInWhere(SSelectStmt* pSelect) {
   nodesWalkExpr(pSelect->pWhere, fixStmtTsPlaceholderPrecisionWalker, &cxt);
 }
 
+// Only AND and OR preserve equivalence of FALSE and UNKNOWN for a positive WHERE predicate.
+static void markTrueOnlyWhereMembershipOps(SNode* expr) {
+  if (!expr) return;
+  if (nodeType(expr) == QUERY_NODE_LOGIC_CONDITION) {
+    SLogicConditionNode* logic = (SLogicConditionNode*)expr;
+    if (logic->condType == LOGIC_COND_TYPE_AND || logic->condType == LOGIC_COND_TYPE_OR) {
+      SNode* arg;
+      FOREACH(arg, logic->pParameterList) {
+        markTrueOnlyWhereMembershipOps(arg);
+      }
+    }
+  } else if (nodeType(expr) == QUERY_NODE_OPERATOR) {
+    SOperatorNode* op = (SOperatorNode*)expr;
+    if (isSubQueryNode(op->pRight) && (op->opType == OP_TYPE_IN || op->opType == OP_TYPE_NOT_IN ||
+                                       op->opType == OP_TYPE_EQUAL || op->opType == OP_TYPE_NOT_EQUAL)) {
+      op->flag |= OPERATOR_FLAG_TRUE_ONLY_FILTER;
+    }
+  }
+}
+
 static int32_t translateWhere(STranslateContext* pCxt, SSelectStmt* pSelect) {
   pCxt->currClause = SQL_CLAUSE_WHERE;
   int32_t code = TSDB_CODE_SUCCESS;
@@ -20450,6 +20546,9 @@ static int32_t translateWhere(STranslateContext* pCxt, SSelectStmt* pSelect) {
       ((SRealTableNode*)pSelect->pFromTable)->placeholderType == SP_PARTITION_ROWS) {
     PAR_ERR_RET(generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_STREAM_QUERY,
                                         "%%%%trows cannot be used with WHERE clause."));
+  }
+  if (!inStreamCalcClause(pCxt) && !inStreamTriggerClause(pCxt)) {
+    markTrueOnlyWhereMembershipOps(pSelect->pWhere);
   }
   PAR_ERR_RET(translateExpr(pCxt, &pSelect->pWhere));
   pSelect->timeRangeParamDependent = queryTimeRangeDependsOnParam(pSelect->pWhere, true);
@@ -20837,6 +20936,9 @@ static int32_t translateSelectWithoutFrom(STranslateContext* pCxt, SSelectStmt* 
 
   if (NULL != pSelect->pWhere) {
     pCxt->currClause = SQL_CLAUSE_WHERE;
+    if (!inStreamCalcClause(pCxt) && !inStreamTriggerClause(pCxt)) {
+      markTrueOnlyWhereMembershipOps(pSelect->pWhere);
+    }
     code = translateExpr(pCxt, &pSelect->pWhere);
   }
   if (TSDB_CODE_SUCCESS == code) {

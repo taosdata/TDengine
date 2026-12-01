@@ -40,6 +40,23 @@ std::vector<uint8_t> serializeSubQuery(SSubQueryMsg* pMsg) {
 
 }  // namespace
 
+TEST(SubQueryMsgTest, AppendedMembershipModesRoundTrip) {
+  for (int mode = 8; mode <= 14; ++mode) {
+    SCOPED_TRACE(mode);
+    char body = 'x';
+    SSubQueryMsg source = {};
+    source.msg = &body;
+    source.msgLen = 1;
+    source.subQType = mode;
+    auto wire = serializeSubQuery(&source);
+    ASSERT_FALSE(wire.empty());
+    SSubQueryMsg decoded = {};
+    ASSERT_EQ(0, tDeserializeSSubQueryMsg(wire.data(), wire.size(), &decoded));
+    EXPECT_EQ(mode, decoded.subQType);
+    tFreeSSubQueryMsg(&decoded);
+  }
+}
+
 TEST(SubQueryMsgTest, OrdinaryMessageAndIndexedProducerIdentity) {
   char msg = 'x';
   SSubQueryMsg source = {0};

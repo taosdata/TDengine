@@ -3279,11 +3279,11 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=3 width=8)
+      -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=1 width=8)
             Output: columns=1 width=8
             Source: 127.0.0.1:18086 user=u
-            Remote SQL: SELECT 1 AS "expr_1" FROM "sensor" WHERE ("voltage" > 220)
-            Remote rows=3, blocks=<BLOCKS>, elapsed=<TIME>ms
+            Remote SQL: SELECT 1 AS "expr_1" FROM "sensor" WHERE ("voltage" > 220) LIMIT 1
+            Remote rows=1, blocks=<BLOCKS>, elapsed=<TIME>ms
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
 Planning Time: <TIME> ms
 Execution Time: <TIME> ms
@@ -3343,11 +3343,11 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=3 width=8)
+      -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=1 width=8)
             Output: columns=1 width=8
             Source: 127.0.0.1:18086 user=u
-            Remote SQL: SELECT 1 AS "expr_1" FROM "sensor" WHERE ("voltage" > 220)
-            Remote rows=3, blocks=<BLOCKS>, elapsed=<TIME>ms
+            Remote SQL: SELECT 1 AS "expr_1" FROM "sensor" WHERE ("voltage" > 220) LIMIT 1
+            Remote rows=1, blocks=<BLOCKS>, elapsed=<TIME>ms
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
 Planning Time: <TIME> ms
 Execution Time: <TIME> ms
@@ -3392,11 +3392,11 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=3 width=8)
+      -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=1 width=8)
             Output: columns=1 width=8
             Source: 127.0.0.1:18086 user=u
-            Remote SQL: SELECT 1 AS "expr_1" FROM "sensor" WHERE ("voltage" > 220)
-            Remote rows=3, blocks=<BLOCKS>, elapsed=<TIME>ms
+            Remote SQL: SELECT 1 AS "expr_1" FROM "sensor" WHERE ("voltage" > 220) LIMIT 1
+            Remote rows=1, blocks=<BLOCKS>, elapsed=<TIME>ms
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
 Planning Time: <TIME> ms
 Execution Time: <TIME> ms
@@ -3441,11 +3441,11 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=3 width=8)
+      -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=1 width=8)
             Output: columns=1 width=8
             Source: 127.0.0.1:18086 user=u
-            Remote SQL: SELECT 1 AS "expr_1" FROM "sensor" WHERE ("voltage" > 220)
-            Remote rows=3, blocks=<BLOCKS>, elapsed=<TIME>ms
+            Remote SQL: SELECT 1 AS "expr_1" FROM "sensor" WHERE ("voltage" > 220) LIMIT 1
+            Remote rows=1, blocks=<BLOCKS>, elapsed=<TIME>ms
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
 Planning Time: <TIME> ms
 Execution Time: <TIME> ms
@@ -3917,11 +3917,11 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=3 width=8)
+      -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=1 width=8)
             Output: columns=1 width=8
             Source: 127.0.0.1:18086 user=u
-            Remote SQL: SELECT 1 AS "expr_1" FROM "sensor" WHERE ("voltage" > 220)
-            Remote rows=3, blocks=<BLOCKS>, elapsed=<TIME>ms
+            Remote SQL: SELECT 1 AS "expr_1" FROM "sensor" WHERE ("voltage" > 220) LIMIT 1
+            Remote rows=1, blocks=<BLOCKS>, elapsed=<TIME>ms
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
 Planning Time: <TIME> ms
 Execution Time: <TIME> ms
@@ -3966,11 +3966,11 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=3 width=8)
+      -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=1 width=8)
             Output: columns=1 width=8
             Source: 127.0.0.1:18086 user=u
-            Remote SQL: SELECT 1 AS "expr_1" FROM "sensor" WHERE ("voltage" > 220)
-            Remote rows=3, blocks=<BLOCKS>, elapsed=<TIME>ms
+            Remote SQL: SELECT 1 AS "expr_1" FROM "sensor" WHERE ("voltage" > 220) LIMIT 1
+            Remote rows=1, blocks=<BLOCKS>, elapsed=<TIME>ms
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
 Planning Time: <TIME> ms
 Execution Time: <TIME> ms
@@ -16058,11 +16058,11 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=3 width=8)
+      -> Federated Scan on fq_exp_influx.sensor (influxdb) (cost=<COST> rows=1 width=8)
             Output: columns=1 width=8
             Source: 127.0.0.1:18086 user=u
-            Remote SQL: SELECT 1 AS "expr_1" FROM "sensor" WHERE ("voltage" > 220)
-            Remote rows=3, blocks=<BLOCKS>, elapsed=<TIME>ms
+            Remote SQL: SELECT 1 AS "expr_1" FROM "sensor" WHERE ("voltage" > 220) LIMIT 1
+            Remote rows=1, blocks=<BLOCKS>, elapsed=<TIME>ms
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
 Planning Time: <TIME> ms
 Execution Time: <TIME> ms
@@ -18820,8 +18820,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -18868,8 +18868,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -18916,8 +18916,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -18964,8 +18964,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -19012,8 +19012,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -19060,8 +19060,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -19972,8 +19972,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -20020,8 +20020,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -20068,8 +20068,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -20116,8 +20116,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -20164,8 +20164,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -20212,8 +20212,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -21052,8 +21052,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -21094,8 +21094,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -21136,8 +21136,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -21178,8 +21178,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -21220,8 +21220,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -21262,8 +21262,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -22042,8 +22042,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -22084,8 +22084,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -22126,8 +22126,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -22168,8 +22168,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -22210,8 +22210,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -22252,8 +22252,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -23104,8 +23104,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -23152,8 +23152,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -23200,8 +23200,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -23248,8 +23248,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -23296,8 +23296,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -23344,8 +23344,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -24256,8 +24256,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -24304,8 +24304,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -24352,8 +24352,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -24400,8 +24400,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -24448,8 +24448,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -24496,8 +24496,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -25264,8 +25264,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -25300,8 +25300,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -25336,8 +25336,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -25372,8 +25372,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -25408,8 +25408,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -25444,8 +25444,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -26092,8 +26092,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -26128,8 +26128,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -26164,8 +26164,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -26200,8 +26200,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -26236,8 +26236,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -26272,8 +26272,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -27064,8 +27064,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -27112,8 +27112,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -27160,8 +27160,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -27208,8 +27208,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -27256,8 +27256,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -27304,8 +27304,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -28216,8 +28216,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -28264,8 +28264,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -28312,8 +28312,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -28360,8 +28360,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -28408,8 +28408,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -28456,8 +28456,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -29296,8 +29296,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -29338,8 +29338,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -29380,8 +29380,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -29422,8 +29422,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -29464,8 +29464,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -29506,8 +29506,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -30286,8 +30286,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -30328,8 +30328,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -30370,8 +30370,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -30412,8 +30412,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -30454,8 +30454,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -30496,8 +30496,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -31348,8 +31348,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -31396,8 +31396,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -31444,8 +31444,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -31492,8 +31492,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -31540,8 +31540,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -31588,8 +31588,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -32500,8 +32500,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -32548,8 +32548,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -32596,8 +32596,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -32644,8 +32644,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -32692,8 +32692,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -32740,8 +32740,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -33381,11 +33381,11 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Federated Scan on fq_exp_influx.region_info (influxdb) (cost=<COST> rows=2 width=8)
+      -> Federated Scan on fq_exp_influx.region_info (influxdb) (cost=<COST> rows=1 width=8)
             Output: columns=1 width=8
             Source: 127.0.0.1:18086 user=u
-            Remote SQL: SELECT 1 AS "expr_1" FROM (SELECT "region_l0" FROM (SELECT SUBSTRING("region_l1", CASE WHEN 1 < 0 THEN CHAR_LENGTH("region_l1") + 1 + 1 ELSE 1 END, (CHAR_LENGTH("region_l1") * 4)) AS "region_l0" FROM (SELECT "region_l1" FROM (SELECT TRIM("region_l2") AS "region_l1" FROM (SELECT "region_l2" FROM (SELECT LOWER("region") AS "region_l2" FROM "region_info" WHERE (("area" >= 1) AND ("region" IS NOT NULL))) _sq WHERE ("region_l2" IS NOT NULL)) _sq) _sq WHERE ("region_l1" IS NOT NULL)) _sq) _sq WHERE ("region_l0" IS NOT NULL)) _sq
-            Remote rows=2, blocks=<BLOCKS>, elapsed=<TIME>ms
+            Remote SQL: SELECT 1 AS "expr_1" FROM (SELECT "region_l0" FROM (SELECT SUBSTRING("region_l1", CASE WHEN 1 < 0 THEN CHAR_LENGTH("region_l1") + 1 + 1 ELSE 1 END, (CHAR_LENGTH("region_l1") * 4)) AS "region_l0" FROM (SELECT "region_l1" FROM (SELECT TRIM("region_l2") AS "region_l1" FROM (SELECT "region_l2" FROM (SELECT LOWER("region") AS "region_l2" FROM "region_info" WHERE (("area" >= 1) AND ("region" IS NOT NULL))) _sq WHERE ("region_l2" IS NOT NULL)) _sq) _sq WHERE ("region_l1" IS NOT NULL)) _sq) _sq WHERE ("region_l0" IS NOT NULL)) _sq LIMIT 1
+            Remote rows=1, blocks=<BLOCKS>, elapsed=<TIME>ms
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
 Planning Time: <TIME> ms
 Execution Time: <TIME> ms
@@ -33430,11 +33430,11 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Federated Scan on fq_exp_influx.region_info (influxdb) (cost=<COST> rows=2 width=8)
+      -> Federated Scan on fq_exp_influx.region_info (influxdb) (cost=<COST> rows=1 width=8)
             Output: columns=1 width=8
             Source: 127.0.0.1:18086 user=u
-            Remote SQL: SELECT 1 AS "expr_1" FROM (SELECT "region_l0" FROM (SELECT SUBSTRING("region_l1", CASE WHEN 1 < 0 THEN CHAR_LENGTH("region_l1") + 1 + 1 ELSE 1 END, (CHAR_LENGTH("region_l1") * 4)) AS "region_l0" FROM (SELECT "region_l1" FROM (SELECT TRIM("region_l2") AS "region_l1" FROM (SELECT "region_l2" FROM (SELECT LOWER("region") AS "region_l2" FROM "region_info" WHERE (("area" >= 1) AND ("region" IS NOT NULL))) _sq WHERE ("region_l2" IS NOT NULL)) _sq) _sq WHERE ("region_l1" IS NOT NULL)) _sq) _sq WHERE ("region_l0" IS NOT NULL)) _sq
-            Remote rows=2, blocks=<BLOCKS>, elapsed=<TIME>ms
+            Remote SQL: SELECT 1 AS "expr_1" FROM (SELECT "region_l0" FROM (SELECT SUBSTRING("region_l1", CASE WHEN 1 < 0 THEN CHAR_LENGTH("region_l1") + 1 + 1 ELSE 1 END, (CHAR_LENGTH("region_l1") * 4)) AS "region_l0" FROM (SELECT "region_l1" FROM (SELECT TRIM("region_l2") AS "region_l1" FROM (SELECT "region_l2" FROM (SELECT LOWER("region") AS "region_l2" FROM "region_info" WHERE (("area" >= 1) AND ("region" IS NOT NULL))) _sq WHERE ("region_l2" IS NOT NULL)) _sq) _sq WHERE ("region_l1" IS NOT NULL)) _sq) _sq WHERE ("region_l0" IS NOT NULL)) _sq LIMIT 1
+            Remote rows=1, blocks=<BLOCKS>, elapsed=<TIME>ms
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
 Planning Time: <TIME> ms
 Execution Time: <TIME> ms
@@ -33823,11 +33823,11 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Federated Scan on fq_exp_influx.region_info (influxdb) (cost=<COST> rows=2 width=8)
+      -> Federated Scan on fq_exp_influx.region_info (influxdb) (cost=<COST> rows=1 width=8)
             Output: columns=1 width=8
             Source: 127.0.0.1:18086 user=u
-            Remote SQL: SELECT 1 AS "expr_1" FROM (SELECT "region_l0" FROM (SELECT SUBSTRING("region_l1", CASE WHEN 1 < 0 THEN CHAR_LENGTH("region_l1") + 1 + 1 ELSE 1 END, (CHAR_LENGTH("region_l1") * 4)) AS "region_l0" FROM (SELECT "region_l1" FROM (SELECT TRIM("region_l2") AS "region_l1" FROM (SELECT "region_l2" FROM (SELECT LOWER("region") AS "region_l2" FROM "region_info" WHERE (("area" >= 1) AND ("region" IS NOT NULL))) _sq WHERE ("region_l2" IS NOT NULL)) _sq) _sq WHERE ("region_l1" IS NOT NULL)) _sq) _sq WHERE ("region_l0" IS NOT NULL)) _sq
-            Remote rows=2, blocks=<BLOCKS>, elapsed=<TIME>ms
+            Remote SQL: SELECT 1 AS "expr_1" FROM (SELECT "region_l0" FROM (SELECT SUBSTRING("region_l1", CASE WHEN 1 < 0 THEN CHAR_LENGTH("region_l1") + 1 + 1 ELSE 1 END, (CHAR_LENGTH("region_l1") * 4)) AS "region_l0" FROM (SELECT "region_l1" FROM (SELECT TRIM("region_l2") AS "region_l1" FROM (SELECT "region_l2" FROM (SELECT LOWER("region") AS "region_l2" FROM "region_info" WHERE (("area" >= 1) AND ("region" IS NOT NULL))) _sq WHERE ("region_l2" IS NOT NULL)) _sq) _sq WHERE ("region_l1" IS NOT NULL)) _sq) _sq WHERE ("region_l0" IS NOT NULL)) _sq LIMIT 1
+            Remote rows=1, blocks=<BLOCKS>, elapsed=<TIME>ms
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
 Planning Time: <TIME> ms
 Execution Time: <TIME> ms
@@ -33872,11 +33872,11 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Federated Scan on fq_exp_influx.region_info (influxdb) (cost=<COST> rows=2 width=8)
+      -> Federated Scan on fq_exp_influx.region_info (influxdb) (cost=<COST> rows=1 width=8)
             Output: columns=1 width=8
             Source: 127.0.0.1:18086 user=u
-            Remote SQL: SELECT 1 AS "expr_1" FROM (SELECT "region_l0" FROM (SELECT SUBSTRING("region_l1", CASE WHEN 1 < 0 THEN CHAR_LENGTH("region_l1") + 1 + 1 ELSE 1 END, (CHAR_LENGTH("region_l1") * 4)) AS "region_l0" FROM (SELECT "region_l1" FROM (SELECT TRIM("region_l2") AS "region_l1" FROM (SELECT "region_l2" FROM (SELECT LOWER("region") AS "region_l2" FROM "region_info" WHERE (("area" >= 1) AND ("region" IS NOT NULL))) _sq WHERE ("region_l2" IS NOT NULL)) _sq) _sq WHERE ("region_l1" IS NOT NULL)) _sq) _sq WHERE ("region_l0" IS NOT NULL)) _sq
-            Remote rows=2, blocks=<BLOCKS>, elapsed=<TIME>ms
+            Remote SQL: SELECT 1 AS "expr_1" FROM (SELECT "region_l0" FROM (SELECT SUBSTRING("region_l1", CASE WHEN 1 < 0 THEN CHAR_LENGTH("region_l1") + 1 + 1 ELSE 1 END, (CHAR_LENGTH("region_l1") * 4)) AS "region_l0" FROM (SELECT "region_l1" FROM (SELECT TRIM("region_l2") AS "region_l1" FROM (SELECT "region_l2" FROM (SELECT LOWER("region") AS "region_l2" FROM "region_info" WHERE (("area" >= 1) AND ("region" IS NOT NULL))) _sq WHERE ("region_l2" IS NOT NULL)) _sq) _sq WHERE ("region_l1" IS NOT NULL)) _sq) _sq WHERE ("region_l0" IS NOT NULL)) _sq LIMIT 1
+            Remote rows=1, blocks=<BLOCKS>, elapsed=<TIME>ms
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
 Planning Time: <TIME> ms
 Execution Time: <TIME> ms
@@ -50911,8 +50911,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -50959,8 +50959,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -51047,8 +51047,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -51095,8 +51095,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=100.0%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -60472,8 +60472,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -60520,8 +60520,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -60846,8 +60846,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -60894,8 +60894,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -61220,8 +61220,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -61268,8 +61268,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -61594,8 +61594,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -61642,8 +61642,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -61968,8 +61968,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -62016,8 +62016,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -62342,8 +62342,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -62390,8 +62390,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -62716,8 +62716,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -62764,8 +62764,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -63090,8 +63090,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -63138,8 +63138,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -63464,8 +63464,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -63512,8 +63512,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -63838,8 +63838,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -63886,8 +63886,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -64212,8 +64212,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -64260,8 +64260,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -64586,8 +64586,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -64634,8 +64634,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -64960,8 +64960,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -65008,8 +65008,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -65334,8 +65334,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -65382,8 +65382,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -65708,8 +65708,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -65756,8 +65756,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -66082,8 +66082,8 @@ RESULT
          Filter: conditions=($(InitPlan 1) > 0) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
@@ -66130,8 +66130,8 @@ RESULT
          Filter: conditions=(NOT ($(InitPlan 1) > 0)) efficiency=<NUM>%
          Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>
    InitPlan 1
-      -> Projection (cost=<COST> rows=2 columns=1 width=8 input_order=unknown)
-            Output: columns=1 width=8
+      -> Projection (cost=<COST> rows=1 columns=1 width=8 input_order=unknown)
+            Output: columns=1 width=8 limit=1
             Output: Ignore Group Id: true
             Merge ResBlocks: True
             Exec cost: compute=<NUM> create=<TIME> start=<NUM> times=<NUM> input_wait=<NUM> output_wait=<NUM>

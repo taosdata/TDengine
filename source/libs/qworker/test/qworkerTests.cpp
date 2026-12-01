@@ -23,6 +23,7 @@
 #endif
 
 #include <gtest/gtest.h>
+#include <vector>
 #include <atomic>
 #include <iostream>
 #include <string>
@@ -47,6 +48,7 @@
 #include "qworker.h"
 #include "qwInt.h"
 #include "qwMsg.h"
+#include "qwSubQPreproc.h"
 #include "stub.h"
 #include "taos.h"
 #include "tdatablock.h"
@@ -675,37 +677,6 @@ void stubSetExecTaskOptOneBlock() {
 #endif
     for (const auto& f : result) {
       stub.set(f.second, qwtExecTaskOptOneBlock);
-    }
-  }
-}
-
-void stubSetExecTaskOptStreamLocalBlocks() {
-  static Stub stub;
-  stub.set(setTaskScalarExtraInfo, qwtSetTaskScalarExtraInfo);
-  stub.set(qExecTaskOpt, qwtExecTaskOptStreamLocalBlocks);
-  {
-#ifdef WINDOWS
-    AddrAny                       any;
-    std::map<std::string, void *> result;
-    any.get_func_addr("setTaskScalarExtraInfo", result);
-    for (const auto& f : result) {
-      stub.set(f.second, qwtSetTaskScalarExtraInfo);
-    }
-    result.clear();
-    any.get_func_addr("qExecTaskOpt", result);
-#endif
-#ifdef LINUX
-    AddrAny                       any("libexecutor.so");
-    std::map<std::string, void *> result;
-    any.get_global_func_addr_dynsym("^setTaskScalarExtraInfo$", result);
-    for (const auto& f : result) {
-      stub.set(f.second, qwtSetTaskScalarExtraInfo);
-    }
-    result.clear();
-    any.get_global_func_addr_dynsym("^qExecTaskOpt$", result);
-#endif
-    for (const auto& f : result) {
-      stub.set(f.second, qwtExecTaskOptStreamLocalBlocks);
     }
   }
 }
@@ -1545,8 +1516,10 @@ TEST(qwTaskLifecycleTest, localBlockStreamStopsAtSinkBackpressure) {
   qwtTestSinkBlockNum = 0;
   qwtTestSinkMaxBlockNum = 2;
   qwtTestStreamExecTaskOptCount = 0;
-  stubSetExecTaskOptStreamLocalBlocks();
-  stubSetPutDataBlock();
+  Stub stub;
+  stub.set(setTaskScalarExtraInfo, qwtSetTaskScalarExtraInfo);
+  stub.set(qExecTaskOpt, qwtExecTaskOptStreamLocalBlocks);
+  stub.set(dsPutDataBlock, qwtPutDataBlock);
 
   ctx.delayFreeTask = true;
   ctx.localBlockSink = true;
@@ -2135,3 +2108,523 @@ int main(int argc, char **argv) {
 }
 
 #pragma GCC diagnostic pop
+
+class SubqueryPreprocessTest : public testing::Test {
+ protected:
+  SQWSubQPreproc* ctx = nullptr;
+  SSDataBlock* in = nullptr;
+  SSDataBlock* out = nullptr;
+  SColumnInfoData* col = nullptr;
+
+  void TearDown() override {
+    blockDataDestroy(in);
+    blockDataDestroy(out);
+    qwSubQPreprocDestroy(&ctx);
+  }
+
+  void init(ESubQueryType mode, int8_t type, int rows) {
+    qwSubQPreprocDestroy(&ctx);
+    ASSERT_EQ(0, qwSubQPreprocCreate(mode, &ctx));
+    blockDataDestroy(in);
+    in = nullptr;
+    ASSERT_EQ(0, createDataBlock(&in));
+    int bytes = IS_VAR_DATA_TYPE(type) ? 512 : tDataTypes[type].bytes;
+    auto schema = createColumnInfoData(type, bytes, 1);
+    ASSERT_EQ(0, blockDataAppendColInfo(in, &schema));
+    ASSERT_EQ(0, blockDataEnsureCapacity(in, rows));
+    col = static_cast<SColumnInfoData*>(taosArrayGet(in->pDataBlock, 0));
+    in->info.rows = rows;
+  }
+
+  void process(EQWSubQPreprocAction expected) {
+    blockDataDestroy(out);
+    out = nullptr;
+    EQWSubQPreprocAction action = QW_SUBQ_PREPROC_PASS;
+    bool owned = false;
+    ASSERT_EQ(0, qwSubQPreprocProcess(ctx, in, &action, &out, &owned));
+    EXPECT_EQ(expected, action);
+    EXPECT_EQ(out != nullptr, owned);
+  }
+
+  void flush(int rows) {
+    blockDataDestroy(out);
+    out = nullptr;
+    ASSERT_EQ(0, qwSubQPreprocFlush(ctx, &out));
+    ASSERT_EQ(rows, out ? out->info.rows : 0);
+  }
+};
+
+TEST_F(SubqueryPreprocessTest, fullIntegerDomainRequiresLateBoundaryValue) {
+  for (int type : {TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_UTINYINT}) {
+    SCOPED_TRACE(type);
+    init(E_SUB_QUERY_COLUMN_DEDUP_SAT, type, 255);
+    for (int i = 0; i < 255; ++i) {
+      char byte = static_cast<char>(type == TSDB_DATA_TYPE_TINYINT ? i - 127 : i);
+      ASSERT_EQ(0, colDataSetVal(col, i, &byte, false));
+    }
+    process(QW_SUBQ_PREPROC_SKIP);
+    process(QW_SUBQ_PREPROC_SKIP);
+    in->info.rows = 1;
+    char last = static_cast<char>(type == TSDB_DATA_TYPE_TINYINT ? -128 : 255);
+    ASSERT_EQ(0, colDataSetVal(col, 0, &last, false));
+    process(QW_SUBQ_PREPROC_EARLY_STOP);
+    ASSERT_NE(nullptr, out);
+    EXPECT_EQ(256, out->info.rows);
+    auto* result = static_cast<SColumnInfoData*>(taosArrayGet(out->pDataBlock, 0));
+    EXPECT_FALSE(colDataIsNull_s(result, 255));
+    EXPECT_EQ(last, *colDataGetData(result, 255));
+    flush(0);
+  }
+}
+
+TEST_F(SubqueryPreprocessTest, booleanSaturationKeepsPriorNull) {
+  init(E_SUB_QUERY_COLUMN_DEDUP_SAT, TSDB_DATA_TYPE_BOOL, 4);
+  char zero = 0, one = 1;
+  colDataSetNULL(col, 0);
+  ASSERT_EQ(0, colDataSetVal(col, 1, &zero, false));
+  ASSERT_EQ(0, colDataSetVal(col, 2, &one, false));
+  colDataSetNULL(col, 3);
+  process(QW_SUBQ_PREPROC_EARLY_STOP);
+  ASSERT_NE(nullptr, out);
+  EXPECT_EQ(3, out->info.rows);
+  auto* result = static_cast<SColumnInfoData*>(taosArrayGet(out->pDataBlock, 0));
+  EXPECT_TRUE(colDataIsNull_s(result, 0));
+}
+
+TEST_F(SubqueryPreprocessTest, noncanonicalBooleanRetainsInput) {
+  init(E_SUB_QUERY_COLUMN_DEDUP_SAT, TSDB_DATA_TYPE_BOOL, 1);
+  char invalid = 3;
+  ASSERT_EQ(0, colDataSetVal(col, 0, &invalid, false));
+  process(QW_SUBQ_PREPROC_PASS);
+  flush(0);
+}
+
+TEST_F(SubqueryPreprocessTest, nullWitnessAfterHashPassthrough) {
+  init(E_SUB_QUERY_COLUMN_NOT_IN_TRUE_ONLY, TSDB_DATA_TYPE_INT, 2049);
+  for (int i = 0; i <= 2048; ++i) ASSERT_EQ(0, colDataSetVal(col, i, reinterpret_cast<char*>(&i), false));
+  process(QW_SUBQ_PREPROC_PASS);
+  colDataSetNULL(col, 1024);
+  process(QW_SUBQ_PREPROC_EARLY_STOP);
+  ASSERT_NE(nullptr, out);
+  EXPECT_EQ(1, out->info.rows);
+  EXPECT_TRUE(colDataIsNull_s(static_cast<SColumnInfoData*>(taosArrayGet(out->pDataBlock, 0)), 0));
+  flush(0);
+}
+
+TEST_F(SubqueryPreprocessTest, allNullStringInPositiveWhere) {
+  for (auto mode : {E_SUB_QUERY_COLUMN_IN_TRUE_ONLY, E_SUB_QUERY_COLUMN_NEG_ANY_TRUE_ONLY,
+                    E_SUB_QUERY_COLUMN_NOT_IN_TRUE_ONLY, E_SUB_QUERY_COLUMN_NEG_ALL_TRUE_ONLY}) {
+    init(mode, TSDB_DATA_TYPE_VARCHAR, 4);
+    for (int i = 0; i < 4; ++i) colDataSetNULL(col, i);
+    bool stop = mode == E_SUB_QUERY_COLUMN_NOT_IN_TRUE_ONLY || mode == E_SUB_QUERY_COLUMN_NEG_ALL_TRUE_ONLY;
+    process(stop ? QW_SUBQ_PREPROC_EARLY_STOP : QW_SUBQ_PREPROC_SKIP);
+    if (stop) {
+      ASSERT_NE(nullptr, out);
+      ASSERT_EQ(1, out->info.rows);
+      EXPECT_TRUE(colDataIsNull_s(static_cast<SColumnInfoData*>(taosArrayGet(out->pDataBlock, 0)), 0));
+    }
+    flush(0);
+  }
+}
+
+namespace {
+struct LocalSubquerySink {
+  std::vector<int64_t> rows;
+  std::vector<bool> borrowed;
+  bool fail = false;
+  int pauseAt = 0;
+};
+
+int32_t putLocalSubqueryBlock(DataSinkHandle handle, const SInputData* input, bool* more) {
+  auto* sink = reinterpret_cast<LocalSubquerySink*>(handle);
+  if (sink->fail) return TSDB_CODE_OUT_OF_MEMORY;
+  auto* block = (SSDataBlock*)input->pData;
+  sink->rows.push_back(block->info.rows);
+  sink->borrowed.push_back(input->blockIsBorrowed);
+  *more = static_cast<int>(sink->rows.size()) != sink->pauseAt;
+  if (input->blockIsBorrowed) blockDataRecycle(block);
+  else blockDataDestroy(block);
+  taosMemoryFree(input->pTask);
+  return 0;
+}
+}  // namespace
+
+TEST_F(SubqueryPreprocessTest, localDirectAndResultListNullWitness) {
+  for (bool direct : {true, false}) {
+    for (bool fail : {true, false}) {
+      init(E_SUB_QUERY_COLUMN_NOT_IN_TRUE_ONLY, TSDB_DATA_TYPE_INT, 1);
+      colDataSetNULL(col, 0);
+      LocalSubquerySink sink;
+      sink.fail = fail;
+      SQWTaskCtx task = {};
+      task.sinkHandle = (DataSinkHandle)&sink;
+      task.pSubQPreproc = ctx;
+      Stub stub;
+      stub.set(dsPutDataBlock, putLocalSubqueryBlock);
+      bool more = true;
+      EXPECT_EQ(fail ? TSDB_CODE_OUT_OF_MEMORY : 0, qwProcessLocalBlock(&task, in, direct, &more));
+      if (direct) in = nullptr;
+      EXPECT_FALSE(more);
+      EXPECT_EQ(!fail, task.subQEarlyStop);
+      if (!fail) {
+        EXPECT_EQ(std::vector<int64_t>{1}, sink.rows);
+        EXPECT_EQ(std::vector<bool>{false}, sink.borrowed);
+      }
+    }
+  }
+}
+
+TEST_F(SubqueryPreprocessTest, localFallbackDeliversBothBlocksAtBackpressure) {
+  init(E_SUB_QUERY_COLUMN_DEDUP, TSDB_DATA_TYPE_INT, 2049);
+  SQWTaskCtx task = {};
+  LocalSubquerySink sink;
+  sink.pauseAt = 1;
+  task.sinkHandle = (DataSinkHandle)&sink;
+  task.pSubQPreproc = ctx;
+  Stub stub;
+  stub.set(dsPutDataBlock, putLocalSubqueryBlock);
+  int32_t key = -1;
+  ASSERT_EQ(0, colDataSetVal(col, 0, (const char*)&key, false));
+  in->info.rows = 1;
+  bool more = false;
+  ASSERT_EQ(0, qwProcessLocalBlock(&task, in, false, &more));
+  EXPECT_TRUE(more);
+  EXPECT_TRUE(sink.rows.empty());
+  in->info.rows = 2049;
+  for (int32_t i = 0; i < 2049; ++i) colDataSetInt32(col, i, &i);
+  ASSERT_EQ(0, qwProcessLocalBlock(&task, in, true, &more));
+  in = nullptr;
+  EXPECT_EQ((std::vector<int64_t>{1, 2049}), sink.rows);
+  EXPECT_EQ((std::vector<bool>{false, true}), sink.borrowed);
+  EXPECT_FALSE(more);
+  EXPECT_FALSE(task.subQEarlyStop);
+  flush(0);
+}
+
+TEST_F(SubqueryPreprocessTest, localMaterializedBlockAndLeaseAllocationFailure) {
+  init(E_SUB_QUERY_COLUMN_DEDUP, TSDB_DATA_TYPE_INT, 2048);
+  for (int32_t i = 0; i < 2048; ++i) colDataSetInt32(col, i, &i);
+  SQWTaskCtx task = {};
+  LocalSubquerySink sink;
+  task.sinkHandle = (DataSinkHandle)&sink;
+  task.pSubQPreproc = ctx;
+  bool more = false;
+  {
+    Stub stub;
+    stub.set(dsPutDataBlock, putLocalSubqueryBlock);
+    ASSERT_EQ(0, qwProcessLocalBlock(&task, in, false, &more));
+    EXPECT_TRUE(more);
+    EXPECT_EQ(std::vector<int64_t>{2048}, sink.rows);
+    EXPECT_EQ(std::vector<bool>{false}, sink.borrowed);
+  }
+  // Direct PASS returns its loan once when the dispatcher cannot allocate a lease.
+  task.pSubQPreproc = nullptr;
+  static int recycled;
+  recycled = 0;
+  {
+    Stub stub;
+    stub.set(taosMemCalloc, +[](int64_t, int64_t) -> void* {
+      terrno = TSDB_CODE_OUT_OF_MEMORY;
+      return nullptr;
+    });
+    stub.set(blockDataRecycle, +[](SSDataBlock*) { ++recycled; });
+    EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY, qwProcessLocalBlock(&task, in, true, &more));
+    EXPECT_FALSE(more);
+  }
+  EXPECT_EQ(1, recycled);
+}
+
+TEST_F(SubqueryPreprocessTest, localDetachedResultRestoresSlotOnSinkError) {
+  init(E_SUB_QUERY_COLUMN_DEDUP, TSDB_DATA_TYPE_INT, 1);
+  SQWTaskCtx task = {};
+  LocalSubquerySink sink;
+  sink.fail = true;
+  task.sinkHandle = (DataSinkHandle)&sink;
+  static SSDataBlock* restored;
+  restored = nullptr;
+  Stub stub;
+  stub.set(dsPutDataBlock, putLocalSubqueryBlock);
+  stub.set(qDetachExecTaskResultBlock, +[](qTaskInfo_t, SSDataBlock*, int32_t* slot) -> int32_t {
+    *slot = 7;
+    return 0;
+  });
+  stub.set(qRestoreExecTaskResultBlock, +[](qTaskInfo_t, int32_t slot, SSDataBlock* block) -> int32_t {
+    EXPECT_EQ(7, slot);
+    restored = block;
+    return 0;
+  });
+  bool more = true;
+  EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY, qwProcessLocalBlock(&task, in, false, &more));
+  EXPECT_FALSE(more);
+  EXPECT_EQ(in, restored);
+}
+
+TEST_F(SubqueryPreprocessTest, finiteDomainAvoidsHeapKeyTable) {
+  init(E_SUB_QUERY_COLUMN_DEDUP_SAT, TSDB_DATA_TYPE_TINYINT, 256);
+  for (int i = 0; i < 256; ++i) {
+    char byte = static_cast<char>(i);
+    ASSERT_EQ(0, colDataSetVal(col, i, &byte, false));
+  }
+  Stub stub;
+  stub.set(taosMemCalloc, +[](int64_t count, int64_t size) -> void* {
+    if (count >= 4096) {
+      terrno = TSDB_CODE_OUT_OF_MEMORY;
+      return nullptr;
+    }
+    void* memory = taosMemMalloc(count * size);
+    if (memory) memset(memory, 0, count * size);
+    return memory;
+  });
+  process(QW_SUBQ_PREPROC_EARLY_STOP);
+  ASSERT_NE(nullptr, out);
+  EXPECT_EQ(256, out->info.rows);
+}
+
+TEST_F(SubqueryPreprocessTest, typedKeysAcrossBlocks) {
+  for (int type : {TSDB_DATA_TYPE_BOOL, TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_SMALLINT, TSDB_DATA_TYPE_INT,
+                   TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_UTINYINT, TSDB_DATA_TYPE_USMALLINT, TSDB_DATA_TYPE_UINT,
+                   TSDB_DATA_TYPE_UBIGINT, TSDB_DATA_TYPE_TIMESTAMP, TSDB_DATA_TYPE_FLOAT, TSDB_DATA_TYPE_DOUBLE,
+                   TSDB_DATA_TYPE_DECIMAL64, TSDB_DATA_TYPE_DECIMAL, TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_NCHAR,
+                   TSDB_DATA_TYPE_VARBINARY}) {
+    SCOPED_TRACE(type);
+    init(E_SUB_QUERY_COLUMN_DEDUP, type, 4);
+    char first[16] = {}, second[16] = {}, repeat[16] = {};
+    if (IS_VAR_DATA_TYPE(type)) {
+      varDataSetLen(first, 4);
+      varDataSetLen(second, 4);
+      varDataVal(second)[3] = 1;
+    } else if (type == TSDB_DATA_TYPE_FLOAT) {
+      float one = 1.0f;
+      memcpy(second, &one, sizeof(one));
+    } else if (type == TSDB_DATA_TYPE_DOUBLE) {
+      double one = 1.0;
+      memcpy(second, &one, sizeof(one));
+    } else {
+      second[col->info.bytes - 1] = 1;
+    }
+    memcpy(repeat, first, sizeof(first));
+    if (type == TSDB_DATA_TYPE_FLOAT) {
+      float negZero = -0.0f;
+      memcpy(repeat, &negZero, sizeof(negZero));
+    } else if (type == TSDB_DATA_TYPE_DOUBLE) {
+      double negZero = -0.0;
+      memcpy(repeat, &negZero, sizeof(negZero));
+    }
+    ASSERT_EQ(0, colDataSetVal(col, 0, first, false));
+    ASSERT_EQ(0, colDataSetVal(col, 1, second, false));
+    ASSERT_EQ(0, colDataSetVal(col, 2, repeat, false));
+    colDataSetNULL(col, 3);
+    process(QW_SUBQ_PREPROC_SKIP);
+    process(QW_SUBQ_PREPROC_SKIP);
+    EXPECT_EQ(4, in->info.rows);
+    flush(3);
+    ASSERT_NE(nullptr, out);
+    auto* result = static_cast<SColumnInfoData*>(taosArrayGet(out->pDataBlock, 0));
+    EXPECT_EQ(0, memcmp(colDataGetData(result, 1), second, IS_VAR_DATA_TYPE(type) ? varDataTLen(second) : col->info.bytes));
+    EXPECT_TRUE(colDataIsNull_s(result, 2));
+    flush(0);
+  }
+}
+
+TEST_F(SubqueryPreprocessTest, batchAndLosslessFallback) {
+  init(E_SUB_QUERY_COLUMN_DEDUP, TSDB_DATA_TYPE_INT, 2048);
+  for (int i = 0; i < 2048; ++i) colDataSetInt32(col, i, &i);
+  process(QW_SUBQ_PREPROC_EMIT_BLOCK);
+  ASSERT_NE(nullptr, out);
+  EXPECT_EQ(2048, out->info.rows);
+  process(QW_SUBQ_PREPROC_SKIP);
+  int last = 2048;
+  colDataSetInt32(col, 2047, &last);
+  process(QW_SUBQ_PREPROC_PASS);
+  process(QW_SUBQ_PREPROC_PASS);
+  flush(0);
+
+  init(E_SUB_QUERY_COLUMN_DEDUP, TSDB_DATA_TYPE_INT, 2049);
+  in->info.rows = 1;
+  int previous = -1;
+  colDataSetInt32(col, 0, &previous);
+  process(QW_SUBQ_PREPROC_SKIP);
+  in->info.rows = 2049;
+  for (int i = 0; i < 2049; ++i) colDataSetInt32(col, i, &i);
+  process(QW_SUBQ_PREPROC_EMIT_AND_PASS);
+  ASSERT_NE(nullptr, out);
+  ASSERT_EQ(1, out->info.rows);
+  auto* pending = static_cast<SColumnInfoData*>(taosArrayGet(out->pDataBlock, 0));
+  EXPECT_EQ(-1, GET_INT32_VAL(colDataGetData(pending, 0)));
+  for (int i = 0; i < 2049; ++i) ASSERT_EQ(i, GET_INT32_VAL(colDataGetData(col, i)));
+  process(QW_SUBQ_PREPROC_PASS);
+  flush(0);
+}
+
+TEST_F(SubqueryPreprocessTest, firstBlockExceedingKeyLimitBorrowsInputWithoutAllocation) {
+  init(E_SUB_QUERY_COLUMN_DEDUP, TSDB_DATA_TYPE_INT, 2049);
+  for (int32_t i = 0; i < 2049; ++i) colDataSetInt32(col, i, &i);
+  {
+    Stub stub;
+    stub.set(taosMemCalloc, +[](int64_t, int64_t) -> void* {
+      terrno = TSDB_CODE_OUT_OF_MEMORY;
+      return nullptr;
+    });
+    process(QW_SUBQ_PREPROC_PASS);
+    EXPECT_EQ(nullptr, out);
+    flush(0);
+    EXPECT_EQ(nullptr, out);
+  }
+  for (int32_t i = 0; i < 2049; ++i) ASSERT_EQ(i, GET_INT32_VAL(colDataGetData(col, i)));
+  in->info.rows = 1;
+  process(QW_SUBQ_PREPROC_PASS);
+}
+
+TEST_F(SubqueryPreprocessTest, emptyAndNegativeQuantifiers) {
+  for (bool hasNull : {false, true}) {
+    for (int distinct : {0, 1, 2}) {
+      init(E_SUB_QUERY_COLUMN_NEG, TSDB_DATA_TYPE_INT, 1);
+      in->info.rows = 0;
+      process(QW_SUBQ_PREPROC_SKIP);
+      in->info.rows = 1;
+      if (hasNull) {
+        colDataSetNULL(col, 0);
+        process(QW_SUBQ_PREPROC_SKIP);
+      }
+      for (int v = 1; v <= distinct; ++v) {
+        ASSERT_EQ(0, colDataSetVal(col, 0, reinterpret_cast<const char*>(&v), false));
+        process(v == 2 ? QW_SUBQ_PREPROC_EARLY_STOP : QW_SUBQ_PREPROC_SKIP);
+        if (v == 1) process(QW_SUBQ_PREPROC_SKIP);
+      }
+      if (distinct == 2) {
+        ASSERT_NE(nullptr, out);
+        ASSERT_EQ(2, out->info.rows);
+        auto* values = static_cast<SColumnInfoData*>(taosArrayGet(out->pDataBlock, 0));
+        EXPECT_EQ(1, GET_INT32_VAL(colDataGetData(values, 0)));
+        EXPECT_EQ(2, GET_INT32_VAL(colDataGetData(values, 1)));
+        flush(0);
+      } else {
+        flush(hasNull + distinct);
+      }
+    }
+  }
+  init(E_SUB_QUERY_ROWNUM, TSDB_DATA_TYPE_INT, 3);
+  colDataSetNULL(col, 0);
+  process(QW_SUBQ_PREPROC_EARLY_STOP);
+  ASSERT_NE(nullptr, out);
+  EXPECT_EQ(1, out->info.rows);
+  EXPECT_EQ(3, in->info.rows);
+  flush(0);
+}
+
+TEST_F(SubqueryPreprocessTest, allocationFailureReleasesPartialOutput) {
+  init(E_SUB_QUERY_ROWNUM, TSDB_DATA_TYPE_INT, 1);
+  Stub stub;
+  stub.set(blockDataEnsureCapacity, +[](SSDataBlock*, uint32_t) -> int32_t { return TSDB_CODE_OUT_OF_MEMORY; });
+  EQWSubQPreprocAction action;
+  bool owned = true;
+  EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY, qwSubQPreprocProcess(ctx, in, &action, &out, &owned));
+  EXPECT_EQ(nullptr, out);
+  EXPECT_FALSE(owned);
+}
+
+TEST_F(SubqueryPreprocessTest, longAndNearlyEqualKeysPassThrough) {
+  init(E_SUB_QUERY_COLUMN_DEDUP, TSDB_DATA_TYPE_VARCHAR, 1);
+  char key[320] = {};
+  varDataSetLen(key, 3);
+  ASSERT_EQ(0, colDataSetVal(col, 0, key, false));
+  process(QW_SUBQ_PREPROC_SKIP);
+  varDataSetLen(key, 300);
+  ASSERT_EQ(0, colDataSetVal(col, 0, key, false));
+  process(QW_SUBQ_PREPROC_EMIT_AND_PASS);
+  ASSERT_NE(nullptr, out);
+  EXPECT_EQ(1, out->info.rows);
+  process(QW_SUBQ_PREPROC_PASS);
+
+  init(E_SUB_QUERY_COLUMN_NEG, TSDB_DATA_TYPE_FLOAT, 1);
+  float first = 0;
+  ASSERT_EQ(0, colDataSetVal(col, 0, reinterpret_cast<char*>(&first), false));
+  process(QW_SUBQ_PREPROC_SKIP);
+  float second = FLT_EPSILON / 2;
+  ASSERT_EQ(0, colDataSetVal(col, 0, reinterpret_cast<char*>(&second), false));
+  process(QW_SUBQ_PREPROC_EMIT_AND_PASS);
+}
+
+TEST_F(SubqueryPreprocessTest, nullStringNeedsNoPayload) {
+  init(E_SUB_QUERY_COLUMN_NEG, TSDB_DATA_TYPE_NCHAR, 2);
+  colDataSetNULL(col, 0);
+  colDataSetNULL(col, 1);
+  process(QW_SUBQ_PREPROC_SKIP);
+  flush(1);
+  ASSERT_NE(nullptr, out);
+  EXPECT_TRUE(colDataIsNull_s(static_cast<SColumnInfoData*>(taosArrayGet(out->pDataBlock, 0)), 0));
+}
+
+TEST_F(SubqueryPreprocessTest, membershipContinuesAfterNullStringBlock) {
+  init(E_SUB_QUERY_COLUMN_DEDUP, TSDB_DATA_TYPE_VARCHAR, 2);
+  auto schema = createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(int32_t), 2);
+  ASSERT_EQ(0, blockDataAppendColInfo(in, &schema));
+  auto* slot = static_cast<SColumnInfoData*>(taosArrayGet(in->pDataBlock, 1));
+  ASSERT_EQ(0, colInfoDataEnsureCapacity(slot, 2, true));
+  col = static_cast<SColumnInfoData*>(taosArrayGet(in->pDataBlock, 0));
+  ASSERT_EQ(nullptr, col->pData);
+  colDataSetNItemsNull(col, 0, 2);
+  int32_t tag = 10;
+  colDataSetInt32(slot, 0, &tag);
+  colDataSetInt32(slot, 1, &tag);
+  process(QW_SUBQ_PREPROC_SKIP);
+
+  char key[VARSTR_HEADER_SIZE + 1] = {};
+  varDataSetLen(key, 1);
+  varDataVal(key)[0] = 'x';
+  ASSERT_EQ(0, colDataCopyNItems(col, 0, key, 2, false));
+  tag = 20;
+  colDataSetInt32(slot, 0, &tag);
+  tag = 30;
+  colDataSetInt32(slot, 1, &tag);
+  process(QW_SUBQ_PREPROC_SKIP);
+  process(QW_SUBQ_PREPROC_SKIP);
+
+  flush(2);
+  ASSERT_NE(nullptr, out);
+  auto* values = static_cast<SColumnInfoData*>(taosArrayGet(out->pDataBlock, 0));
+  auto* tags = static_cast<SColumnInfoData*>(taosArrayGet(out->pDataBlock, 1));
+  EXPECT_TRUE(colDataIsNull_s(values, 0));
+  ASSERT_FALSE(colDataIsNull_s(values, 1));
+  EXPECT_EQ(0, memcmp(key, colDataGetData(values, 1), sizeof(key)));
+  EXPECT_EQ(10, GET_INT32_VAL(colDataGetData(tags, 0)));
+  EXPECT_EQ(20, GET_INT32_VAL(colDataGetData(tags, 1)));
+}
+
+TEST_F(SubqueryPreprocessTest, legacyMembershipPassesThrough) {
+  ASSERT_EQ(0, qwSubQPreprocCreate(E_SUB_QUERY_COLUMN, &ctx));
+  EXPECT_EQ(nullptr, ctx);
+}
+
+TEST_F(SubqueryPreprocessTest, trimmedBroadcastNullNeedsNoPayload) {
+  for (auto mode : {E_SUB_QUERY_ROWNUM, E_SUB_QUERY_COLUMN_DEDUP, E_SUB_QUERY_COLUMN_NEG}) {
+    SCOPED_TRACE(mode);
+    init(mode, TSDB_DATA_TYPE_VARCHAR, 3);
+    char key[VARSTR_HEADER_SIZE + 1] = {};
+    varDataSetLen(key, 1);
+    varDataVal(key)[0] = 'x';
+    ASSERT_EQ(0, colDataCopyNItems(col, 0, key, 3, false));
+    colDataSetNItemsNull(col, 0, 2);
+    blockDataKeepFirstNRows(in, 1);
+
+    // qExecTaskOpt returns a copy of the operator output to the ordinary dispatcher.
+    SSDataBlock* result = nullptr;
+    ASSERT_EQ(0, createOneDataBlock(in, true, &result));
+    blockDataDestroy(in);
+    in = result;
+    col = static_cast<SColumnInfoData*>(taosArrayGet(in->pDataBlock, 0));
+    ASSERT_TRUE(col->reassigned);
+    ASSERT_EQ(nullptr, col->pData);
+    ASSERT_EQ(-1, col->varmeta.offset[0]);
+
+    if (mode == E_SUB_QUERY_ROWNUM) {
+      process(QW_SUBQ_PREPROC_EARLY_STOP);
+    } else {
+      process(QW_SUBQ_PREPROC_SKIP);
+      flush(1);
+    }
+    ASSERT_NE(nullptr, out);
+    ASSERT_EQ(1, out->info.rows);
+    EXPECT_TRUE(colDataIsNull_s(static_cast<SColumnInfoData*>(taosArrayGet(out->pDataBlock, 0)), 0));
+  }
+}

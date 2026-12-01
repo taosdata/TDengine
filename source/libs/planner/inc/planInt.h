@@ -163,6 +163,7 @@ static inline bool planSubqueryTypeEqual(SDataType a, SDataType b) {
 bool           planIsExternalWindowSubquery(const SPlanContext* pCxt, int32_t subQIdx);
 int32_t        planMarkSubqueryPushedDown(SPlanContext* pCxt, int32_t subQIdx);
 
+int32_t planPreprocessSubqueryLogic(SPlanContext* pCxt, SLogicSubplan* subplan, ESubQueryType type);
 int32_t createLogicPlan(SPlanContext* pCxt, SLogicSubplan** pLogicSubplan);
 int32_t planCollectTaskSubqueryDeps(SPlanContext* pCxt, SLogicNode* pRoot, SSubplan* pSubplan);
 bool planCanDecorrelateSelect(SNode* pAst, bool inner);
