@@ -781,6 +781,7 @@
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/02-Aggregate/test_agg_distinct_partition.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/02-Aggregate/test_agg_group_concat.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/02-Aggregate/test_agg_last.py
+,,y,.,./ci/pytest.sh pytest cases/11-Functions/02-Aggregate/test_agg_sma_constant_params.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/02-Aggregate/test_fun_agg_distribute_avg_spread.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/02-Aggregate/test_fun_agg_apercentile.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/02-Aggregate/test_fun_agg_avg.py

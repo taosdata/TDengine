@@ -6028,6 +6028,38 @@ static bool isCountNotNullValue(SFunctionNode* pFunc) {
   return (QUERY_NODE_VALUE == nodeType(pPara) && !((SValueNode*)pPara)->isNull);
 }
 
+// count(<non-NULL constant expression>) is rewritten as count(ts) for scanning
+// optimization, exactly like count(1). Deterministic scalar expressions (for example
+// CAST(1 AS INT)) are folded here because the statement-level constant folding pass runs
+// after translation; the folded value tells whether the argument is a non-NULL constant.
+static bool isCountNotNullConstantExpr(SFunctionNode* pFunc) {
+  if (pFunc->isDistinct || FUNCTION_TYPE_COUNT != pFunc->funcType || 1 != LIST_LENGTH(pFunc->pParameterList)) {
+    return false;
+  }
+  SNode* pPara = nodesListGetNode(pFunc->pParameterList, 0);
+  if (NULL == pPara || QUERY_NODE_COLUMN == nodeType(pPara)) {
+    return false;
+  }
+
+  // Probe on a clone: the argument may be shared through the expression associations, and
+  // only its folded value is needed here. The statement-level folding pass still folds the
+  // original AST after translation.
+  SNode* pClone = NULL;
+  if (TSDB_CODE_SUCCESS != nodesCloneNode(pPara, &pClone) || NULL == pClone) {
+    return false;
+  }
+
+  SNode*  pFolded = NULL;
+  int32_t code = scalarCalculateConstants(pClone, &pFolded);
+  bool    res = TSDB_CODE_SUCCESS == code && pFolded != NULL && QUERY_NODE_VALUE == nodeType(pFolded) &&
+             !((SValueNode*)pFolded)->isNull;
+  // A successful fold may have replaced the clone's root; a failed one leaves the root in
+  // place because the rewrite aborts before the root is replaced. Release whichever node
+  // owns the subtree.
+  nodesDestroyNode(pFolded != NULL ? pFolded : pClone);
+  return res;
+}
+
 // count(1) is rewritten as count(ts) for scannning optimization
 static int32_t rewriteCountNotNullValue(STranslateContext* pCxt, SFunctionNode* pCount) {
   // Window COUNT(constant) must not depend on a pre-aggregation timestamp.
@@ -6196,7 +6228,7 @@ static int32_t translateAggFunc(STranslateContext* pCxt, SFunctionNode* pFunc) {
   if (isCountStar(pFunc)) {
     return rewriteCountStar(pCxt, pFunc);
   }
-  if (isCountNotNullValue(pFunc)) {
+  if (isCountNotNullValue(pFunc) || isCountNotNullConstantExpr(pFunc)) {
     return rewriteCountNotNullValue(pCxt, pFunc);
   }
   if (isCountTbname(pFunc)) {
