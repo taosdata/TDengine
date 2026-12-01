@@ -40055,6 +40055,8 @@ static int32_t rewriteShowValidateVtable(STranslateContext* pCxt, SQuery* pQuery
 
   SNode*      pDbCond = NULL;
   SNode*      pTableNameCond = NULL;
+  SNode*      pLikeCond = NULL;
+  SNode*      pNewWhere = NULL;
   SValueNode* pDbValue = NULL;
   SValueNode* pTableNameValue = NULL;
 
@@ -40072,6 +40074,10 @@ static int32_t rewriteShowValidateVtable(STranslateContext* pCxt, SQuery* pQuery
     }
   }
 
+  // LIKE filters on the virtual column name only. createOperatorNode clones pRight and leaves it owned by
+  // pShow, which is released when pQuery->pRoot is destroyed below.
+  PAR_ERR_JRET(createOperatorNode(OP_TYPE_LIKE, "virtual_col_name", pShow->pLikePattern, &pLikeCond));
+
   if (pDbCond && pTableNameCond) {
     PAR_ERR_JRET(createLogicCondNode(&pDbCond, &pTableNameCond, &pWhere, LOGIC_COND_TYPE_AND));
   } else if (pDbCond) {
@@ -40080,6 +40086,23 @@ static int32_t rewriteShowValidateVtable(STranslateContext* pCxt, SQuery* pQuery
   } else {
     pWhere = pTableNameCond;
     pTableNameCond = NULL;
+  }
+
+  if (pLikeCond) {
+    if (NULL == pWhere) {
+      pWhere = pLikeCond;
+      pLikeCond = NULL;
+    } else if (QUERY_NODE_LOGIC_CONDITION == nodeType(pWhere) &&
+               LOGIC_COND_TYPE_AND == ((SLogicConditionNode*)pWhere)->condType) {
+      // Keep the AND flat: the system-table target name extraction only inspects top-level equality
+      // conditions, and a nested AND would hide virtual_db_name/virtual_table_name from it.
+      PAR_ERR_JRET(nodesListAppend(((SLogicConditionNode*)pWhere)->pParameterList, pLikeCond));
+      pLikeCond = NULL;
+    } else {
+      PAR_ERR_JRET(createLogicCondNode(&pWhere, &pLikeCond, &pNewWhere, LOGIC_COND_TYPE_AND));
+      pWhere = pNewWhere;
+      pNewWhere = NULL;
+    }
   }
 
   if (pWhere) {
@@ -40097,6 +40120,8 @@ _return:
   nodesDestroyNode((SNode*)pTableNameValue);
   nodesDestroyNode(pDbCond);
   nodesDestroyNode(pTableNameCond);
+  nodesDestroyNode(pLikeCond);
+  nodesDestroyNode(pNewWhere);
   nodesDestroyNode(pWhere);
   if (TSDB_CODE_SUCCESS != code && pSelect) {
     nodesDestroyNode((SNode*)pSelect);
