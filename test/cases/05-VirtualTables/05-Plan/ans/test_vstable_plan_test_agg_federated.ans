@@ -795,27 +795,27 @@ taos> explain verbose true select group_concat(mysql_v, ','), group_concat(postg
     -> Aggregate (functions=2 width=131034 input_order=asc)                                                                                                                           |
           Output: columns=2 width=131034 blocking=1                                                                                                                                   |
           Merge ResBlocks: True                                                                                                                                                       |
-       -> Merge (columns=3 width=131037 input_order=unknown output_order=unknown mode=merge)                                                                                          |
-             Output: columns=3 width=131037                                                                                                                                           |
+       -> Merge (columns=2 width=131034 input_order=unknown output_order=unknown mode=merge)                                                                                          |
+             Output: columns=2 width=131034                                                                                                                                           |
           -> Data Exchange 2:1 (width=131034)                                                                                                                                         |
                 Output: columns=2 width=131034                                                                                                                                        |
              -> Aggregate (functions=2 width=131034 input_order=asc)                                                                                                                  |
                    Output: columns=2 width=131034 blocking=1                                                                                                                          |
                    Merge ResBlocks: False                                                                                                                                             |
-                -> Table Scan on vst_string_federated (columns=3 width=143 order=[asc|1 desc|0] mode=ts_order data_load=data)                                                         |
-                      Output: columns=4 width=143                                                                                                                                     |
+                -> Table Scan on vst_string_federated (columns=3 width=140 order=[asc|1 desc|0] mode=ts_order data_load=data)                                                         |
+                      Output: columns=3 width=140                                                                                                                                     |
                       Time Range: [-9223372036854775808, 9223372036854775807]                                                                                                         |
           -> Aggregate (functions=2 width=131034 input_order=asc)                                                                                                                     |
                 Output: columns=2 width=131034 blocking=1                                                                                                                             |
                 Merge ResBlocks: False                                                                                                                                                |
-             -> Federated Scan on vt_window_batch_pg. (postgresql) (width=143)                                                                                                        |
-                   Output: columns=4 width=143                                                                                                                                        |
+             -> Federated Scan on vt_window_batch_pg. (postgresql) (width=140)                                                                                                        |
+                   Output: columns=3 width=140                                                                                                                                        |
                    Source: 127.0.0.1:15434 user=postgres                                                                                                                              |
           -> Aggregate (functions=2 width=131034 input_order=asc)                                                                                                                     |
                 Output: columns=2 width=131034 blocking=1                                                                                                                             |
                 Merge ResBlocks: False                                                                                                                                                |
-             -> Federated Scan on vt_window_batch_mysql_a. (mysql) (width=143)                                                                                                        |
-                   Output: columns=4 width=143                                                                                                                                        |
+             -> Federated Scan on vt_window_batch_mysql_a. (mysql) (width=140)                                                                                                        |
+                   Output: columns=3 width=140                                                                                                                                        |
                    Source: 127.0.0.1:13306 user=root                                                                                                                                  |
 
 taos> explain verbose true select count(mysql_v), max(scenario) from vt_window_federated_batch.vst_tag_federated;
