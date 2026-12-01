@@ -65,7 +65,7 @@ void clientSQLReqLog(int64_t clusterId, const char* user, SQL_RESULT_CODE result
   monitorCounterInc(clusterId, selectMonitorName, selectMonitorLabelValues);
 }
 
-void sqlReqLog(int64_t rid,  bool killed, int32_t code, int8_t type) {
+void sqlReqLog(STscObj* pTscObj,  bool killed, int32_t code, int8_t type) {
   SQL_RESULT_CODE result = SQL_RESULT_SUCCESS;
   if (TSDB_CODE_SUCCESS != code) {
     result = SQL_RESULT_FAILED;
@@ -75,15 +75,13 @@ void sqlReqLog(int64_t rid,  bool killed, int32_t code, int8_t type) {
   //   result = SQL_RESULT_CANCEL;
   // }
 
-  STscObj* pTscObj = acquireTscObj(rid);
   if (pTscObj != NULL) {
     if (pTscObj->pAppInfo == NULL) {
       tscLog("sqlReqLog, not found pAppInfo");
     } else {
       clientSQLReqLog(pTscObj->pAppInfo->clusterId, pTscObj->user, result, type);
     }
-    (void)releaseTscObj(rid);
   } else {
-    tscLog("sqlReqLog, not found rid");
+    tscLog("sqlReqLog, connection is NULL");
   }
 }

@@ -216,7 +216,7 @@ static void reportSendProcess(void* param, void* tmrId) {
 
   SEpSet ep = getEpSet_s(&pInst->mgmtEp);
   generateClusterReport(pMonitor->registry, pInst->pTransporter, &ep);
-  bool reset = taosTmrReset(reportSendProcess, pInst->serverCfg.monitorParas.tsMonitorInterval * 1000, param,
+  bool reset = taosTmrReset(reportSendProcess, clientGetMonitorParas(pInst).tsMonitorInterval * 1000, param,
                             monitorTimer, &tmrId);
   tscDebug("reset timer, pMonitor:%p, %d", pMonitor, reset);
   taosRUnLockLatch(&monitorLock);
@@ -289,7 +289,7 @@ void monitorCreateClient(int64_t clusterId) {
       pMonitor = NULL;
       goto fail;
     }
-    pMonitor->timer = taosTmrStart(reportSendProcess, pInst->serverCfg.monitorParas.tsMonitorInterval * 1000,
+    pMonitor->timer = taosTmrStart(reportSendProcess, clientGetMonitorParas(pInst).tsMonitorInterval * 1000,
                                    (void*)pMonitor, monitorTimer);
     if (pMonitor->timer == NULL) {
       tscError("failed to start timer");
@@ -654,7 +654,7 @@ static void monitorSendAllSlowLog() {
       taosHashCancelIterate(monitorSlowLogHash, pIter);
       return;
     }
-    if (t - pClient->lastSendTime > pInst->serverCfg.monitorParas.tsMonitorInterval * 1000 ||
+    if (t - pClient->lastSendTime > clientGetMonitorParas(pInst).tsMonitorInterval * 1000 ||
         atomic_load_32(&monitorFlag) == 1) {
       pClient->lastSendTime = t;
     } else {
@@ -675,7 +675,7 @@ static void monitorSendAllSlowLog() {
 static void monitorSendAllSlowLogFromTempDir(int64_t clusterId) {
   SAppInstInfo* pInst = getAppInstByClusterId((int64_t)clusterId);
 
-  if (pInst == NULL || !pInst->serverCfg.monitorParas.tsEnableMonitor) {
+  if (pInst == NULL || !clientMonitorEnabled(pInst)) {
     tscInfo("monitor is disabled, skip send slow log");
     return;
   }

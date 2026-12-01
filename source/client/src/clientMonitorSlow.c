@@ -46,7 +46,7 @@ void monitorClientSlowQueryInit(int64_t clusterid) {
   monitorCreateClientCounter(clusterid, slowQueryName, slowQueryHelp, slowQueryLabelCount, slowQueryLabels);
 }
 
-void clientSlowQueryLog(int64_t clusterId, const char* user, SQL_RESULT_CODE result, int32_t cost) {
+void clientSlowQueryLog(int64_t clusterId, const char* user, SQL_RESULT_CODE result, int64_t cost) {
   char clusterIdStr[32] = {0};
   if (snprintf(clusterIdStr, sizeof(clusterIdStr), "%" PRId64, clusterId) < 0){
     uError("failed to generate clusterId:%" PRId64, clusterId);
@@ -55,7 +55,7 @@ void clientSlowQueryLog(int64_t clusterId, const char* user, SQL_RESULT_CODE res
   monitorCounterInc(clusterId, slowQueryName, slowQueryLabelValues);
 }
 
-void slowQueryLog(int64_t rid, bool killed, int32_t code, int32_t cost) {
+void slowQueryLog(STscObj* pTscObj, bool killed, int32_t code, int64_t cost) {
   SQL_RESULT_CODE result = SQL_RESULT_SUCCESS;
   if (TSDB_CODE_SUCCESS != code) {
     result = SQL_RESULT_FAILED;
@@ -65,15 +65,13 @@ void slowQueryLog(int64_t rid, bool killed, int32_t code, int32_t cost) {
   //   result = SQL_RESULT_CANCEL;
   // }
 
-  STscObj* pTscObj = acquireTscObj(rid);
   if (pTscObj != NULL) {
     if(pTscObj->pAppInfo == NULL) {
       tscLog("slowQueryLog, not found pAppInfo");
     } else {
       clientSlowQueryLog(pTscObj->pAppInfo->clusterId, pTscObj->user, result, cost);
     }
-    (void)releaseTscObj(rid);
   } else {
-    tscLog("slowQueryLog, not found rid");
+    tscLog("slowQueryLog, connection is NULL");
   }
 }

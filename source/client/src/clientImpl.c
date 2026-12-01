@@ -328,8 +328,9 @@ void freeQueryParam(SSyncQueryParam* param) {
   taosMemoryFree(param);
 }
 
-int32_t buildRequest(uint64_t connId, const char* sql, int sqlLen, void* param, bool validateSql,
-                     SRequestObj** pRequest, int64_t reqid) {
+static int32_t buildRequestImpl(uint64_t connId, const char* sql, int sqlLen, void* param, bool validateSql,
+                                SRequestObj** pRequest, int64_t reqid, int8_t stmtBindVersion,
+                                const char* originalSql) {
   int32_t code = createRequest(connId, TSDB_SQL_SELECT, reqid, pRequest);
   if (TSDB_CODE_SUCCESS != code) {
     tscError("failed to malloc sqlObj, %s", sql);
@@ -347,8 +348,26 @@ int32_t buildRequest(uint64_t connId, const char* sql, int sqlLen, void* param, 
   (void)strntolower((*pRequest)->sqlstr, sql, (int32_t)sqlLen);
   (*pRequest)->sqlstr[sqlLen] = 0;
   (*pRequest)->sqlLen = sqlLen;
+  (*pRequest)->sqlCharsetCxt = (*pRequest)->body.resInfo.charsetCxt;
   (*pRequest)->validateOnly = validateSql;
-  (*pRequest)->stmtBindVersion = 0;
+  (*pRequest)->stmtBindVersion = stmtBindVersion;
+
+  // Keep the original bytes for logging: byte-wise case folding can alter
+  // multibyte encodings such as GBK, even inside a SQL comment.
+  if (!validateSql && stmtBindVersion == 0) {
+    size_t originalLen = originalSql != NULL ? strnlen(originalSql, TSDB_SLOW_LOG_MAX_LEN)
+                                             : TMIN(sqlLen, TSDB_SLOW_LOG_MAX_LEN);
+    (*pRequest)->sqlOriginal = taosMemoryMalloc(originalLen + 1);
+    if ((*pRequest)->sqlOriginal == NULL) {
+      code = terrno;
+      destroyRequest(*pRequest);
+      *pRequest = NULL;
+      return code;
+    }
+
+    (void)memcpy((*pRequest)->sqlOriginal, originalSql != NULL ? originalSql : sql, originalLen);
+    (*pRequest)->sqlOriginal[originalLen] = '\0';
+  }
 
   code = sqlSecurityCheckStringLevel(*pRequest, (*pRequest)->sqlstr, (*pRequest)->sqlLen);
   if (code != TSDB_CODE_SUCCESS) {
@@ -386,6 +405,21 @@ int32_t buildRequest(uint64_t connId, const char* sql, int sqlLen, void* param, 
 
   tscDebug("req:0x%" PRIx64 ", build request, QID:0x%" PRIx64, (*pRequest)->self, (*pRequest)->requestId);
   return TSDB_CODE_SUCCESS;
+}
+
+int32_t buildRequest(uint64_t connId, const char* sql, int sqlLen, void* param, bool validateSql,
+                     SRequestObj** pRequest, int64_t reqid) {
+  return buildRequestImpl(connId, sql, sqlLen, param, validateSql, pRequest, reqid, 0, NULL);
+}
+
+int32_t buildStmtRequest(uint64_t connId, const char* sql, int sqlLen, const char* originalSql,
+                         SRequestObj** pRequest, int64_t reqid) {
+  return buildRequestImpl(connId, sql, sqlLen, NULL, false, pRequest, reqid, 0, originalSql);
+}
+
+int32_t buildStmtBindRequest(uint64_t connId, const char* sql, int sqlLen,
+                             SRequestObj** pRequest, int64_t reqid, int8_t stmtBindVersion) {
+  return buildRequestImpl(connId, sql, sqlLen, NULL, false, pRequest, reqid, stmtBindVersion, NULL);
 }
 
 int32_t buildPreviousRequest(SRequestObj* pRequest, const char* sql, SRequestObj** pNewRequest) {
@@ -3531,6 +3565,10 @@ void launchQueryImpl(SRequestObj* pRequest, SQuery* pQuery, bool keepQuery, void
   int32_t code = 0;
   int32_t subplanNum = 0;
 
+  if (pQuery->pRoot && isSubQueryNode(pQuery->pRoot)) {
+    pRequest->stmtType = pQuery->pRoot->type;
+  }
+
 #ifdef TD_ENTERPRISE
   // SML / rawBlock / STMT / STMT2 bypass doAsyncQuery and land here without transaction validation. Only those
   // paths call this function, once per execution, and a statement object may run the same request again: every
@@ -3562,12 +3600,14 @@ void launchQueryImpl(SRequestObj* pRequest, SQuery* pQuery, bool keepQuery, void
     }
   }
 
-  if (pQuery->pRoot && !pRequest->inRetry) {
+  if (pQuery->pRoot && !pRequest->inRetry && !pRequest->validateOnly && !pRequest->parseOnly) {
     STscObj*            pTscObj = pRequest->pTscObj;
     SAppClusterSummary* pActivity = &pTscObj->pAppInfo->summary;
-    if (QUERY_NODE_VNODE_MODIFY_STMT == pQuery->pRoot->type) {
+    if ((QUERY_NODE_VNODE_MODIFY_STMT == pQuery->pRoot->type ||
+         QUERY_NODE_INSERT_STMT == pQuery->pRoot->type) && !pRequest->insertReqCounted) {
       (void)atomic_add_fetch_64((int64_t*)&pActivity->numOfInsertsReq, 1);
-    } else if (QUERY_NODE_SELECT_STMT == pQuery->pRoot->type) {
+      pRequest->insertReqCounted = true;
+    } else if (isSubQueryNode(pQuery->pRoot)) {
       (void)atomic_add_fetch_64((int64_t*)&pActivity->numOfQueryReq, 1);
     }
   }
@@ -3840,6 +3880,14 @@ void launchAsyncQuery(SRequestObj* pRequest, SQuery* pQuery, SMetaData* pResultM
     return;
   }
 
+  if (pQuery->pRoot && pRequest->stmtBindVersion == 2 &&
+      (QUERY_NODE_VNODE_MODIFY_STMT == pQuery->pRoot->type || QUERY_NODE_INSERT_STMT == pQuery->pRoot->type)) {
+    pRequest->stmtType = pQuery->pRoot->type;
+  } else if (pQuery->pRoot && (QUERY_NODE_SELECT_STMT == pQuery->pRoot->type ||
+                               QUERY_NODE_SET_OPERATOR == pQuery->pRoot->type)) {
+    pRequest->stmtType = pQuery->pRoot->type;
+  }
+
 #ifdef TD_ENTERPRISE
   // SML / rawBlock / STMT2 bypass doAsyncQuery: claim the txn statement slot (a no-op for the main path, which holds
   // it already, and also taken again by an internal STMT2 retry, which runs after the first callback gave it back),
@@ -3870,14 +3918,18 @@ void launchAsyncQuery(SRequestObj* pRequest, SQuery* pQuery, SMetaData* pResultM
     pRequest->pWrapper = NULL;
   }
 
-  if (pQuery->pRoot && !pRequest->inRetry) {
+  if (pQuery->pRoot && !pRequest->validateOnly && !pRequest->parseOnly) {
     STscObj*            pTscObj = pRequest->pTscObj;
     SAppClusterSummary* pActivity = &pTscObj->pAppInfo->summary;
-    if (QUERY_NODE_VNODE_MODIFY_STMT == pQuery->pRoot->type &&
-        (0 == ((SVnodeModifyOpStmt*)pQuery->pRoot)->sqlNodeType)) {
+    if (!pRequest->inRetry && !pRequest->insertReqCounted &&
+        (QUERY_NODE_INSERT_STMT == pQuery->pRoot->type ||
+         (QUERY_NODE_VNODE_MODIFY_STMT == pQuery->pRoot->type &&
+          0 == ((SVnodeModifyOpStmt*)pQuery->pRoot)->sqlNodeType))) {
       (void)atomic_add_fetch_64((int64_t*)&pActivity->numOfInsertsReq, 1);
-    } else if (QUERY_NODE_SELECT_STMT == pQuery->pRoot->type) {
+      pRequest->insertReqCounted = true;
+    } else if (isSubQueryNode(pQuery->pRoot) && !pRequest->queryReqCounted) {
       (void)atomic_add_fetch_64((int64_t*)&pActivity->numOfQueryReq, 1);
+      pRequest->queryReqCounted = true;
     }
   }
 
@@ -6372,6 +6424,12 @@ void doRequestCallback(SRequestObj* pRequest, int32_t code) {
         pRequest->msgBuf[0] = '\0';
       }
     }
+  }
+
+  if (!pRequest->parseOnly && !pRequest->validateOnly &&
+      (pRequest->stmtType == QUERY_NODE_SELECT_STMT || pRequest->stmtType == QUERY_NODE_SET_OPERATOR ||
+       pRequest->stmtType == QUERY_NODE_INSERT_STMT)) {
+    pRequest->metric.end = taosGetTimestampUs();
   }
 
   tscDebug("QID:0x%" PRIx64 ", taos_query end, req:0x%" PRIx64 ", res:%p", pRequest->requestId, pRequest->self,

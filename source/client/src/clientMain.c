@@ -3424,10 +3424,17 @@ typedef struct SAsyncFetchParam {
   __taos_async_fn_t fp;
   void             *param;
   SWorkloadCallToken wlrToken;
+  int64_t           startedNs;
 } SAsyncFetchParam;
 
 static void wlrAsyncFetchCallback(void *opaque, void *res, int32_t value) {
   SAsyncFetchParam *param = opaque;
+  if (param->startedNs != 0 && param->pReq->metric.end != 0) {
+    int64_t elapsed = (taosGetMonoTimestampNs() - param->startedNs) / 1000;
+    if (elapsed > 0) {
+      (void)atomic_add_fetch_64(&param->pReq->metric.fetchWaitUs, elapsed);
+    }
+  }
   SWorkloadDoneArgs done = {0};
   done.code = value < 0 ? value : TSDB_CODE_SUCCESS;
   done.logicalResultId = param->pReq->wlrResultId;
@@ -3529,6 +3536,7 @@ static int32_t taos_fetch_rows_a_impl(TAOS_RES *res, __taos_async_fn_t fp, void 
 
   CLIENT_ENTER_REQUEST_FETCH_PHASE(pRequest);
   pParam->pReq = pRequest;
+  pParam->startedNs = pRequest->metric.end != 0 ? taosGetMonoTimestampNs() : 0;
   pParam->fp = fp;
   pParam->param = param;
   pParam->wlrToken = *wlrToken;
@@ -4971,6 +4979,8 @@ int taos_stmt2_bind_param(TAOS_STMT2 *stmt, TAOS_STMT2_BINDV *bindv, int32_t col
     return terrno;
   }
 
+  int32_t readyCode = stmt2WaitForExecCompletion(stmt);
+  if (readyCode != TSDB_CODE_SUCCESS) return readyCode;
   uint64_t wlrSid = ((STscStmt2 *)stmt)->wlrStmtId;
   SWorkloadCallToken wlrTok = {0};
   if (wlrSid != 0 && wlrRecorderState() == WLR_STATE_RUNNING) {
@@ -5004,11 +5014,6 @@ int stmt2BindParamImpl(TAOS_STMT2 *stmt, TAOS_STMT2_BINDV *bindv, int32_t col_id
 
   // check query bind number
   bool isQuery = (STMT_TYPE_QUERY == pStmt->sql.type || (pStmt->sql.type == 0 && stmt2IsSelect(stmt)));
-  if (atomic_load_8((int8_t *)&pStmt->asyncBindParam.asyncBindNum) > 1) {
-    STMT2_ELOG_E("async bind param is still working, please try again later");
-    terrno = TSDB_CODE_TSC_STMT_API_ERROR;
-    return terrno;
-  }
 
   if (pStmt->options.asyncExecFn && !pStmt->execSemWaited) {
     if (tsem_wait(&pStmt->asyncExecSem) != 0) {
@@ -5141,22 +5146,24 @@ static int stmtBindParamAImpl(TAOS_STMT2 *stmt, void *bindv, int32_t col_idx,
   }
 
   (void)taosThreadMutexLock(&(pStmt->asyncBindParam.mutex));
-  if (atomic_load_8((int8_t *)&pStmt->asyncBindParam.asyncBindNum) > 0) {
+  if (pStmt->asyncBindParam.bindInProgress) {
     (void)taosThreadMutexUnlock(&(pStmt->asyncBindParam.mutex));
     taosMemoryFree(args);
     tscError("async bind param is still working, please try again later");
     terrno = TSDB_CODE_TSC_STMT_API_ERROR;
     return terrno;
   }
-  (void)atomic_add_fetch_8(&pStmt->asyncBindParam.asyncBindNum, 1);
+  pStmt->asyncBindParam.bindInProgress = true;
+  (void)atomic_add_fetch_32(&pStmt->asyncBindParam.asyncBindNum, 1);
   (void)taosThreadMutexUnlock(&(pStmt->asyncBindParam.mutex));
 
   int code_s = taosStmt2AsyncBind(stmtAsyncBindThreadFunc, (void *)args);
   if (code_s != TSDB_CODE_SUCCESS) {
     terrno = code_s;
     (void)taosThreadMutexLock(&(pStmt->asyncBindParam.mutex));
-    (void)atomic_sub_fetch_8(&pStmt->asyncBindParam.asyncBindNum, 1);
-    (void)taosThreadCondSignal(&(pStmt->asyncBindParam.waitCond));
+    pStmt->asyncBindParam.bindInProgress = false;
+    (void)atomic_sub_fetch_32(&pStmt->asyncBindParam.asyncBindNum, 1);
+    (void)taosThreadCondBroadcast(&(pStmt->asyncBindParam.waitCond));
     (void)taosThreadMutexUnlock(&(pStmt->asyncBindParam.mutex));
     taosMemoryFree(args);
     tscError("async bind failed, code:%d , %s", code_s, tstrerror(code_s));
@@ -5179,6 +5186,8 @@ int taos_stmt2_bind_param_a(TAOS_STMT2 *stmt, TAOS_STMT2_BINDV *bindv, int32_t c
   uint64_t           wlrSid = (stmt != NULL) ? ((STscStmt2 *)stmt)->wlrStmtId : 0;
   SWorkloadCallToken wlrTok = {0};
   if (wlrSid != 0 && wlrRecorderState() == WLR_STATE_RUNNING) {
+    int32_t readyCode = stmt2WaitForExecCompletion(stmt);
+    if (readyCode != TSDB_CODE_SUCCESS) return readyCode;
     wlrStmt2RowBindBegin(stmt, bindv, col_idx, WLR_API_STMT2_BIND_PARAM_A, &wlrTok);
   }
 
@@ -5270,6 +5279,8 @@ int taos_stmt2_is_insert(TAOS_STMT2 *stmt, int *insert) {
     terrno = TSDB_CODE_INVALID_PARA;
     return terrno;
   }
+  int32_t readyCode = stmt2WaitForExecCompletion(stmt);
+  if (readyCode != TSDB_CODE_SUCCESS) return readyCode;
   *insert = stmt2IsInsert(stmt);
   return TSDB_CODE_SUCCESS;
 }
@@ -5281,6 +5292,8 @@ int taos_stmt2_get_fields(TAOS_STMT2 *stmt, int *count, TAOS_FIELD_ALL **fields)
     return terrno;
   }
 
+  int32_t readyCode = stmt2WaitForExecCompletion(stmt);
+  if (readyCode != TSDB_CODE_SUCCESS) return readyCode;
   STscStmt2 *pStmt = (STscStmt2 *)stmt;
   STMT2_DLOG_E("start to get fields");
 
@@ -6189,6 +6202,8 @@ static inline int processColumnsForTable(
  * early returns, and wrapping records exactly one event per user call without
  * threading a token through every failure branch. */
 int taos_stmt2_bind_param_column(TAOS_STMT2 *stmt, TAOS_STMT2_COLUMN_BINDV *bindv) {
+  int32_t readyCode = stmt2WaitForExecCompletion(stmt);
+  if (readyCode != TSDB_CODE_SUCCESS) return readyCode;
   SWorkloadCallToken wlrTok = {0};
   uint64_t           wlrSid = 0;
   wlrColumnBindBegin(stmt, bindv, WLR_API_STMT2_BIND_PARAM_COLUMN, &wlrTok, &wlrSid);
@@ -6220,10 +6235,6 @@ int stmt2BindParamColumnImpl(TAOS_STMT2 *stmt, TAOS_STMT2_COLUMN_BINDV *bindv) {
   TAOS_STMT2_BINDV rowBindv;
   memset(&rowBindv, 0, sizeof(rowBindv));
 
-  if (atomic_load_8((int8_t *)&pStmt->asyncBindParam.asyncBindNum) > 1) {
-    terrno = TSDB_CODE_TSC_STMT_API_ERROR;
-    return terrno;
-  }
   // Finish the previous execution before updating its request diagnostics or field cache.
   if (pStmt->options.asyncExecFn && !pStmt->execSemWaited) {
     if (tsem_wait(&pStmt->asyncExecSem) != 0) {

@@ -27,6 +27,8 @@
 extern "C" {
 #endif
 
+#define TSDB_SLOW_LOG_MAX_LEN 16384
+
 #define SLOW_LOG_TYPE_NULL   0x0
 #define SLOW_LOG_TYPE_QUERY  0x1
 #define SLOW_LOG_TYPE_INSERT 0x2
