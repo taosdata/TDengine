@@ -38564,6 +38564,18 @@ _end:
   return code;
 }
 
+static void stRealtimeGroupDiscardZerothWindow(SSTriggerRealtimeGroup *pGroup) {
+  SArray               *pWindows = pGroup->pContext->pWindows;
+  SSTriggerNotifyWindow *pWin = taosArrayPop(pWindows);
+  // Saved windows form the initial prefix of pWindows. Only remove a saved
+  // window if the popped element belonged to that prefix: a newly created
+  // zeroth window can have the same start as an unrelated saved window.
+  if (TARRAY_SIZE(pWindows) < pGroup->windows.neles) {
+    taosObjListPopTail(&pGroup->windows);
+  }
+  stRealtimeContextDestroyWindow(pWin);
+}
+
 static int32_t stRealtimeGroupDoStateCheck(SSTriggerRealtimeGroup *pGroup) {
   int32_t                   code = TSDB_CODE_SUCCESS;
   int32_t                   lino = 0;
@@ -38705,8 +38717,7 @@ static int32_t stRealtimeGroupDoStateCheck(SSTriggerRealtimeGroup *pGroup) {
                                                &stEqualZeroth);
             QUERY_CHECK_CODE(code, lino, _end_block);
             if (stEqualZeroth) {
-              pWin = taosArrayPop(pContext->pWindows);
-              stRealtimeContextDestroyWindow((void *)pWin);
+              stRealtimeGroupDiscardZerothWindow(pGroup);
             } else if (pTask->notifyEventType & STRIGGER_EVENT_WINDOW_CLOSE) {
               SArray *pNextStates = NULL;
               bool   *pNextDefined = NULL;
@@ -38806,8 +38817,7 @@ static int32_t stRealtimeGroupDoStateCheck(SSTriggerRealtimeGroup *pGroup) {
                                                  pGroup->ds.stateKeyDefined, &stEqualZeroth);
               QUERY_CHECK_CODE(code, lino, _end_block);
               if (stEqualZeroth) {
-                pWin = taosArrayPop(pContext->pWindows);
-                stRealtimeContextDestroyWindow((void *)pWin);
+                stRealtimeGroupDiscardZerothWindow(pGroup);
               } else if (pTask->notifyEventType & STRIGGER_EVENT_WINDOW_CLOSE) {
                 bool *pNextDefined = NULL;
                 code = stBuildStateRowSnapshot(pStateCols, i, &pNextStates, &pNextDefined);
