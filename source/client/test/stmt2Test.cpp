@@ -7571,17 +7571,24 @@ STMT2_MONITOR_TEST_IMPL(interlace_async_column_bind_dispatches_during_schema_cle
   runSchemaCleanupReader(6);
 }
 
-STMT2_MONITOR_TEST(null_bind_reports_current_error) {
+TEST_F(Stmt2MonitorTest, null_bind_reports_current_error) {
   TAOS_STMT2_BINDV rowBind = {};
   TAOS_STMT2_COLUMN_BINDV columnBind = {};
+  const char* const apiNames[] = {"taos_stmt2_bind_param_a", "taos_stmt2_bind_param_column",
+                                  "taos_stmt2_bind_param_column_a"};
   for (int operation : {0, 1, 2}) {
-    terrno = 0;
-    int32_t code = operation == 0 ? taos_stmt2_bind_param_a(nullptr, &rowBind, -1, queryMonitorCallback, nullptr) :
-                   operation == 1 ? taos_stmt2_bind_param_column(nullptr, &columnBind) :
-                                    taos_stmt2_bind_param_column_a(nullptr, &columnBind, queryMonitorCallback, nullptr);
-    EXPECT_EQ(code, TSDB_CODE_INVALID_PARA);
-    EXPECT_EQ(taos_errno(nullptr), TSDB_CODE_INVALID_PARA);
-    EXPECT_STREQ(taos_stmt2_error(nullptr), tstrerror(TSDB_CODE_INVALID_PARA));
+    SCOPED_TRACE(apiNames[operation]);
+    const int32_t previousError = terrno;
+    terrno = TSDB_CODE_SUCCESS;
+    const int32_t code = operation == 0 ? taos_stmt2_bind_param_a(nullptr, &rowBind, -1, queryMonitorCallback, nullptr) :
+                         operation == 1 ? taos_stmt2_bind_param_column(nullptr, &columnBind) :
+                                          taos_stmt2_bind_param_column_a(nullptr, &columnBind, queryMonitorCallback, nullptr);
+    const int32_t currentError = taos_errno(nullptr);
+    const char* errorMessage = taos_stmt2_error(nullptr);
+    EXPECT_EQ(code, TSDB_CODE_INVALID_PARA) << "bind return code";
+    EXPECT_EQ(currentError, TSDB_CODE_INVALID_PARA) << "taos_errno(nullptr)";
+    EXPECT_STREQ(errorMessage, tstrerror(TSDB_CODE_INVALID_PARA)) << "taos_stmt2_error(nullptr)";
+    terrno = previousError;
   }
 }
 
