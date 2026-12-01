@@ -195,6 +195,7 @@ typedef struct SQWTaskCtx {
   volatile int8_t phase2RescanPending;  // set on phase-2 fetch msg; triggers qwStartTwoPassRescanExec
   int8_t        subQuery;
   ESubQueryType subQType;
+  struct SQWSubQPreproc* pSubQPreproc;
   int32_t       queryMsgType;
   int32_t       fetchMsgType;
   int32_t       level;
@@ -213,6 +214,8 @@ typedef struct SQWTaskCtx {
   bool    explainRsped;
   bool    sinkWithMemPool;
   bool    localBlockSink;
+  bool    subQEarlyStop;
+  bool    preprocExchangeChild;
   int32_t rspCode;
   int64_t affectedRows;  // for insert ...select stmt
 
@@ -624,6 +627,7 @@ void    qwClearExpiredSch(SQWorker *mgmt, SArray *pExpiredSch);
 int32_t qwAcquireScheduler(SQWorker *mgmt, uint64_t clientId, int32_t rwType, SQWSchStatus **sch);
 void    qwFreeTaskCtx(QW_FPARAMS_DEF, SQWTaskCtx *ctx);
 int32_t qwHandleTaskComplete(QW_FPARAMS_DEF, SQWTaskCtx *ctx);
+int32_t qwProcessLocalBlock(SQWTaskCtx* ctx, SSDataBlock* input, bool direct, bool* more);
 int32_t qwExecTask(QW_FPARAMS_DEF, SQWTaskCtx *ctx, bool *queryStop, bool processOneBlock);
 
 void    qwDbgDumpJobsInfo(void);

@@ -7818,6 +7818,11 @@ static int32_t planToJsonImpl(const void* pObj, SJson* pJson) {
   if (TSDB_CODE_SUCCESS == code && extended) {
     code = extendedPlanToJson(pNode, pJson);
   }
+  // Keep the legacy single-level structure while preserving a specialized membership producer mode.
+  if (TSDB_CODE_SUCCESS == code && !extended && pNode->subQType >= E_SUB_QUERY_COLUMN_DEDUP_SAT &&
+      subqueryCanPreprocessColumn(pNode->subQType)) {
+    code = tjsonAddIntegerToObject(pJson, jkPlanSubQType, pNode->subQType);
+  }
   if (TSDB_CODE_SUCCESS == code && !extended) {
     code = tjsonAddObject(pJson, jkPlanSubplans, nodeToJson, nodesListGetNode(pNode->pSubplans, 0));
   }

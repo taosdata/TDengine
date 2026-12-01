@@ -136,7 +136,7 @@ class PlannerTestBaseImpl {
     run(sql, false, nullptr, nullptr);
   }
 
-  void runFullPlan(const string& sql, const function<void(const SQueryPlan*)>& inspect) {
+  void runFullPlan(const string& sql, const function<void(const SQueryPlan*)>& inspect, SExtCapSessionOverlay* overlay) {
     int64_t allocatorId = 0;
     if (g_useNodeAllocator) {
       ASSERT_EQ(TSDB_CODE_SUCCESS, nodesCreateAllocator(sqlNo_, 32 * 1024, &allocatorId));
@@ -151,6 +151,7 @@ class PlannerTestBaseImpl {
 
       SPlanContext cxt = {0};
       setPlanContext(*query.get(), &cxt);
+      cxt.pExtSessionOverlay = overlay;
       unique_ptr<SArray, void (*)(SArray*)> execNodeList(
           (SArray*)taosArrayInit(TARRAY_MIN_SIZE, sizeof(SQueryNodeAddr)), (void (*)(SArray*))taosArrayDestroy);
       SQueryPlan* pPlan = nullptr;
@@ -1026,8 +1027,8 @@ void PlannerTestBase::runWithPostSplitHooks(const std::string& sql,
 }
 
 void PlannerTestBase::runFullPlan(const std::string& sql,
-                                  const std::function<void(const SQueryPlan*)>& inspect) {
-  impl_->runFullPlan(sql, inspect);
+                                  const std::function<void(const SQueryPlan*)>& inspect, SExtCapSessionOverlay* overlay) {
+  impl_->runFullPlan(sql, inspect, overlay);
 }
 
 void PlannerTestBase::runStreamCalc(const std::string& sql) { impl_->runStreamCalc(sql); }

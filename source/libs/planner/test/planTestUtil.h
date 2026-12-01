@@ -39,7 +39,8 @@ class PlannerTestBase : public testing::Test {
   void    runWithPostSplitHooks(const std::string& sql,
                                 FLogicPlanHook before,
                                 FLogicPlanHook after);
-  void    runFullPlan(const std::string& sql, const std::function<void(const SQueryPlan*)>& inspect);
+  void    runFullPlan(const std::string& sql, const std::function<void(const SQueryPlan*)>& inspect,
+                      SExtCapSessionOverlay* overlay = nullptr);
   void    runStreamCalc(const std::string& sql);
   void runCreateStream(const std::string& sql, const std::function<void(const SQueryPlan&, const SArray*)>& check = {});
   bool    findPlanNode(const std::string& nodeName) const;

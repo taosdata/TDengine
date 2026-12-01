@@ -1571,6 +1571,7 @@ typedef struct SSubplan {
   bool           inheritedMultiGroupJoin;
   bool           dynTbname;
   bool           localBlockExchange;
+  ESubQueryType  localPreprocSubQType;  // Scheduler-local mode for a transparent subquery exchange.
   bool           execOnChildNode;
   bool           subqueryDepsKnown;
   SArray*        pSubqueryDeps;  // Direct reads of this task, indexed in the SQL-wide child job list.

@@ -2726,6 +2726,73 @@ class RemoteListRangeTest : public testing::Test {
   }
 };
 
+// Exercise the dense and nullable paths against the same accumulated bounds.
+template <typename T>
+static void checkRemoteBounds(int8_t type, T low, T middle, T high) {
+  SCOPED_TRACE(static_cast<int>(type));
+  SRemoteValueListNode list = {};
+  list.node.resType.type = list.targetType = type;
+  SColumnInfoData col = createColumnInfoData(type, sizeof(T), 1);
+  T values[] = {high, middle, low};
+  col.pData = reinterpret_cast<char *>(values);
+  char bitmap = 0;
+  col.nullbitmap = &bitmap;
+  col.hasNull = true;
+  for (int i = 0; i < 3; ++i) colDataSetNull_f(&bitmap, i);
+  char id[] = "bounds";
+  EXPECT_EQ(0, scalarBuildRemoteListHash(id, &list, &col, 3));
+  EXPECT_EQ(TSDB_DATA_TYPE_NULL, list.bounds.type);
+
+  colDataClearNull_f(&bitmap, 1);
+  EXPECT_EQ(0, scalarBuildRemoteListHash(id, &list, &col, 3));
+  EXPECT_EQ(type, list.bounds.type);
+  EXPECT_EQ(0, memcmp(&middle, list.bounds.min, sizeof(T)));
+  EXPECT_EQ(0, memcmp(&middle, list.bounds.max, sizeof(T)));
+  col.hasNull = false;
+  EXPECT_EQ(0, scalarBuildRemoteListHash(id, &list, &col, 3));
+  EXPECT_EQ(0, memcmp(&low, list.bounds.min, sizeof(T)));
+  EXPECT_EQ(0, memcmp(&high, list.bounds.max, sizeof(T)));
+  taosHashCleanup(list.pHashFilter);
+}
+
+TEST(remoteListBounds, orderedTypesAcrossDenseAndNullableBatches) {
+  checkRemoteBounds<int8_t>(TSDB_DATA_TYPE_TINYINT, INT8_MIN, 0, INT8_MAX);
+  checkRemoteBounds<int16_t>(TSDB_DATA_TYPE_SMALLINT, INT16_MIN, 0, INT16_MAX);
+  checkRemoteBounds<int32_t>(TSDB_DATA_TYPE_INT, INT32_MIN, 0, INT32_MAX);
+  checkRemoteBounds<int64_t>(TSDB_DATA_TYPE_BIGINT, INT64_MIN, 0, INT64_MAX);
+  checkRemoteBounds<int64_t>(TSDB_DATA_TYPE_TIMESTAMP, -1, 0, INT64_MAX);
+  checkRemoteBounds<int64_t>(TSDB_DATA_TYPE_DECIMAL64, -123, 0, 456);
+  checkRemoteBounds<uint8_t>(TSDB_DATA_TYPE_UTINYINT, 1, 2, UINT8_MAX);
+  checkRemoteBounds<uint16_t>(TSDB_DATA_TYPE_USMALLINT, 1, 2, UINT16_MAX);
+  checkRemoteBounds<uint32_t>(TSDB_DATA_TYPE_UINT, 1, 2, UINT32_MAX);
+  checkRemoteBounds<uint64_t>(TSDB_DATA_TYPE_UBIGINT, 1, 2, UINT64_MAX);
+  struct DecimalWords {
+    uint64_t low;
+    int64_t high;
+  };
+  checkRemoteBounds<DecimalWords>(TSDB_DATA_TYPE_DECIMAL, {UINT64_MAX, -2}, {0, 1}, {1, 1});
+}
+
+TEST(remoteListBounds, overflowingBatchDoesNotPublishOrReplaceExtrema) {
+  SRemoteValueListNode list = {};
+  list.node.resType.type = list.targetType = TSDB_DATA_TYPE_TINYINT;
+  SColumnInfoData col = createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(int32_t), 1);
+  int32_t value = 128;
+  col.pData = reinterpret_cast<char *>(&value);
+  char id[] = "bounds";
+  EXPECT_EQ(0, scalarBuildRemoteListHash(id, &list, &col, 1));
+  EXPECT_TRUE(list.droppedKey);
+  EXPECT_EQ(TSDB_DATA_TYPE_NULL, list.bounds.type);
+  value = -4;
+  EXPECT_EQ(0, scalarBuildRemoteListHash(id, &list, &col, 1));
+  value = -129;
+  EXPECT_EQ(0, scalarBuildRemoteListHash(id, &list, &col, 1));
+  EXPECT_EQ(TSDB_DATA_TYPE_TINYINT, list.bounds.type);
+  EXPECT_EQ(-4, GET_INT8_VAL(list.bounds.min));
+  EXPECT_EQ(-4, GET_INT8_VAL(list.bounds.max));
+  taosHashCleanup(list.pHashFilter);
+}
+
 TEST_F(RemoteListRangeTest, publishAfterLastBatchAndRebuildAfterInvalidation) {
   init(OP_TYPE_IN);
   const int64_t large = INT64_C(9007199254740993);

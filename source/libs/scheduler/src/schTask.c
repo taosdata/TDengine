@@ -1429,6 +1429,7 @@ int32_t schLaunchLocalTask(SSchJob *pJob, SSchTask *pTask) {
   qwMsg.msgInfo.needFetch = SCH_TASK_NEED_FETCH(pTask);
   SCH_ERR_RET(schPrepareLocalTaskPlan(pJob, pTask));
   qwMsg.msg = pTask->localPlan ? pTask->localPlan : pTask->plan;
+  qwMsg.subQType = schExchangeChildPreprocType(pJob, pTask);
   qwMsg.msgType = pTask->plan->msgType;
   qwMsg.connInfo.handle = pJob->conn.pTrans;
   qwMsg.pWorkerCb = pJob->pWorkerCb;

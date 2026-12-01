@@ -20,6 +20,7 @@
 #include "planner.h"
 #include "query.h"
 #include "qwInt.h"
+#include "qwSubQPreproc.h"
 #include "qwMsg.h"
 #include "qworker.h"
 #include "tcommon.h"
@@ -364,6 +365,7 @@ void qwFreeTaskCtx(QW_FPARAMS_DEF, SQWTaskCtx *ctx) {
   qwFreeTaskHandle(ctx);
 
   qwFreeSinkHandle(ctx);
+  qwSubQPreprocDestroy(&ctx->pSubQPreproc);
 
   taosArrayDestroy(ctx->tbInfo);
 

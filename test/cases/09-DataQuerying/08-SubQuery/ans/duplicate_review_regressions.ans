@@ -319,82 +319,70 @@ QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 8.row ***************************
 QUERY_PLAN:    InitPlan 2
 *************************** 9.row ***************************
-QUERY_PLAN:       -> GroupAggregate (width=4 groups=1 input_order=asc)
+QUERY_PLAN:          -> Data Exchange 2:1 (width=4)
 *************************** 10.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4 blocking=1
+QUERY_PLAN:                Output: columns=1 width=4
 *************************** 11.row ***************************
-QUERY_PLAN:             Merge ResBlocks: True
+QUERY_PLAN:             -> Projection (columns=1 width=4 input_order=asc)
 *************************** 12.row ***************************
-QUERY_PLAN:          -> Data Exchange 2:1 (width=4)
+QUERY_PLAN:                   Output: columns=1 width=4
 *************************** 13.row ***************************
-QUERY_PLAN:                Output: columns=1 width=4
+QUERY_PLAN:                   Output: Ignore Group Id: true
 *************************** 14.row ***************************
-QUERY_PLAN:             -> Projection (columns=1 width=4 input_order=asc)
+QUERY_PLAN:                   Merge ResBlocks: False
 *************************** 15.row ***************************
-QUERY_PLAN:                   Output: columns=1 width=4
+QUERY_PLAN:                -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 16.row ***************************
-QUERY_PLAN:                   Output: Ignore Group Id: true
+QUERY_PLAN:                      Output: columns=2 width=12
 *************************** 17.row ***************************
-QUERY_PLAN:                   Merge ResBlocks: False
+QUERY_PLAN:                      Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 18.row ***************************
-QUERY_PLAN:                -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:             -> Projection (columns=1 width=4 input_order=asc)
 *************************** 19.row ***************************
-QUERY_PLAN:                      Output: columns=2 width=12
+QUERY_PLAN:                   Output: columns=1 width=4
 *************************** 20.row ***************************
-QUERY_PLAN:                      Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:                   Output: Ignore Group Id: true
 *************************** 21.row ***************************
-QUERY_PLAN:             -> Projection (columns=1 width=4 input_order=asc)
+QUERY_PLAN:                   Merge ResBlocks: False
 *************************** 22.row ***************************
-QUERY_PLAN:                   Output: columns=1 width=4
-*************************** 23.row ***************************
-QUERY_PLAN:                   Output: Ignore Group Id: true
-*************************** 24.row ***************************
-QUERY_PLAN:                   Merge ResBlocks: False
-*************************** 25.row ***************************
 QUERY_PLAN:                -> Table Scan on matrix_other (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 26.row ***************************
+*************************** 23.row ***************************
 QUERY_PLAN:                      Output: columns=2 width=12
-*************************** 27.row ***************************
+*************************** 24.row ***************************
 QUERY_PLAN:                      Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 28.row ***************************
+*************************** 25.row ***************************
 QUERY_PLAN:    InitPlan 1
-*************************** 29.row ***************************
-QUERY_PLAN:       -> GroupAggregate (width=4 groups=1 input_order=asc)
-*************************** 30.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4 blocking=1
-*************************** 31.row ***************************
-QUERY_PLAN:             Merge ResBlocks: True
-*************************** 32.row ***************************
+*************************** 26.row ***************************
 QUERY_PLAN:          -> Data Exchange 2:1 (width=4)
-*************************** 33.row ***************************
+*************************** 27.row ***************************
 QUERY_PLAN:                Output: columns=1 width=4
+*************************** 28.row ***************************
+QUERY_PLAN:             -> Projection (columns=1 width=4 input_order=asc)
+*************************** 29.row ***************************
+QUERY_PLAN:                   Output: columns=1 width=4
+*************************** 30.row ***************************
+QUERY_PLAN:                   Output: Ignore Group Id: true
+*************************** 31.row ***************************
+QUERY_PLAN:                   Merge ResBlocks: False
+*************************** 32.row ***************************
+QUERY_PLAN:                -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 33.row ***************************
+QUERY_PLAN:                      Output: columns=2 width=12
 *************************** 34.row ***************************
-QUERY_PLAN:             -> Projection (columns=1 width=4 input_order=asc)
-*************************** 35.row ***************************
-QUERY_PLAN:                   Output: columns=1 width=4
-*************************** 36.row ***************************
-QUERY_PLAN:                   Output: Ignore Group Id: true
-*************************** 37.row ***************************
-QUERY_PLAN:                   Merge ResBlocks: False
-*************************** 38.row ***************************
-QUERY_PLAN:                -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 39.row ***************************
-QUERY_PLAN:                      Output: columns=2 width=12
-*************************** 40.row ***************************
 QUERY_PLAN:                      Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 41.row ***************************
+*************************** 35.row ***************************
 QUERY_PLAN:             -> Projection (columns=1 width=4 input_order=asc)
-*************************** 42.row ***************************
+*************************** 36.row ***************************
 QUERY_PLAN:                   Output: columns=1 width=4
-*************************** 43.row ***************************
+*************************** 37.row ***************************
 QUERY_PLAN:                   Output: Ignore Group Id: true
-*************************** 44.row ***************************
+*************************** 38.row ***************************
 QUERY_PLAN:                   Merge ResBlocks: False
-*************************** 45.row ***************************
+*************************** 39.row ***************************
 QUERY_PLAN:                -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 46.row ***************************
+*************************** 40.row ***************************
 QUERY_PLAN:                      Output: columns=2 width=12
-*************************** 47.row ***************************
+*************************** 41.row ***************************
 QUERY_PLAN:                      Time Range: [-9223372036854775808, 9223372036854775807]
 
 taos> explain analyze verbose true select 100 in (select v from matrix_history union select v from matrix_history), 100 in (select v from matrix_history union select v from matrix_other) from matrix_readings limit 1\G;
@@ -423,126 +411,112 @@ QUERY_PLAN:             check_rows=5
 *************************** 13.row ***************************
 QUERY_PLAN:    InitPlan 2
 *************************** 14.row ***************************
-QUERY_PLAN:       -> GroupAggregate ( rows=5 width=4 groups=1 input_order=asc)
+QUERY_PLAN:       -> Data Exchange 2:1 ( rows=5 width=4)
 *************************** 15.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4 blocking=1
+QUERY_PLAN:             Output: columns=1 width=4
 *************************** 16.row ***************************
-QUERY_PLAN:             Merge ResBlocks: True
+QUERY_PLAN:             Network: mode=concurrent  fetch_rows=2.5(4)
 *************************** 17.row ***************************
 *************************** 18.row ***************************
-QUERY_PLAN:          -> Data Exchange 2:1 ( rows=5 width=4)
+QUERY_PLAN:          -> Projection ( rows=4 columns=1 width=4 input_order=asc)
 *************************** 19.row ***************************
 QUERY_PLAN:                Output: columns=1 width=4
 *************************** 20.row ***************************
-QUERY_PLAN:                Network: mode=concurrent  fetch_rows=2.5(4)
+QUERY_PLAN:                Output: Ignore Group Id: true
 *************************** 21.row ***************************
+QUERY_PLAN:                Merge ResBlocks: False
 *************************** 22.row ***************************
-QUERY_PLAN:             -> Projection ( rows=4 columns=1 width=4 input_order=asc)
 *************************** 23.row ***************************
-QUERY_PLAN:                   Output: columns=1 width=4
+QUERY_PLAN:             -> Table Scan on matrix_history ( rows=4 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 24.row ***************************
-QUERY_PLAN:                   Output: Ignore Group Id: true
+QUERY_PLAN:                   Output: columns=2 width=12
 *************************** 25.row ***************************
-QUERY_PLAN:                   Merge ResBlocks: False
+QUERY_PLAN:                   Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 26.row ***************************
 *************************** 27.row ***************************
-QUERY_PLAN:                -> Table Scan on matrix_history ( rows=4 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:                   I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
 *************************** 28.row ***************************
-QUERY_PLAN:                      Output: columns=2 width=12
-*************************** 29.row ***************************
-QUERY_PLAN:                      Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 30.row ***************************
-*************************** 31.row ***************************
-QUERY_PLAN:                      I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
-*************************** 32.row ***************************
 QUERY_PLAN:
+*************************** 29.row ***************************
+QUERY_PLAN:                      check_rows=4
+*************************** 30.row ***************************
+QUERY_PLAN:          -> Projection ( rows=1 columns=1 width=4 input_order=asc)
+*************************** 31.row ***************************
+QUERY_PLAN:                Output: columns=1 width=4
+*************************** 32.row ***************************
+QUERY_PLAN:                Output: Ignore Group Id: true
 *************************** 33.row ***************************
-QUERY_PLAN:                         check_rows=4
+QUERY_PLAN:                Merge ResBlocks: False
 *************************** 34.row ***************************
-QUERY_PLAN:             -> Projection ( rows=1 columns=1 width=4 input_order=asc)
 *************************** 35.row ***************************
-QUERY_PLAN:                   Output: columns=1 width=4
+QUERY_PLAN:             -> Table Scan on matrix_other ( rows=1 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 36.row ***************************
-QUERY_PLAN:                   Output: Ignore Group Id: true
+QUERY_PLAN:                   Output: columns=2 width=12
 *************************** 37.row ***************************
-QUERY_PLAN:                   Merge ResBlocks: False
+QUERY_PLAN:                   Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 38.row ***************************
 *************************** 39.row ***************************
-QUERY_PLAN:                -> Table Scan on matrix_other ( rows=1 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:                   I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
 *************************** 40.row ***************************
-QUERY_PLAN:                      Output: columns=2 width=12
-*************************** 41.row ***************************
-QUERY_PLAN:                      Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 42.row ***************************
-*************************** 43.row ***************************
-QUERY_PLAN:                      I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
-*************************** 44.row ***************************
 QUERY_PLAN:
-*************************** 45.row ***************************
-QUERY_PLAN:                         check_rows=1
-*************************** 46.row ***************************
+*************************** 41.row ***************************
+QUERY_PLAN:                      check_rows=1
+*************************** 42.row ***************************
 QUERY_PLAN:    InitPlan 1
+*************************** 43.row ***************************
+QUERY_PLAN:       -> Data Exchange 2:1 ( rows=8 width=4)
+*************************** 44.row ***************************
+QUERY_PLAN:             Output: columns=1 width=4
+*************************** 45.row ***************************
+QUERY_PLAN:             Network: mode=concurrent  fetch_rows=4.0(4)
+*************************** 46.row ***************************
 *************************** 47.row ***************************
-QUERY_PLAN:       -> GroupAggregate ( rows=4 width=4 groups=1 input_order=asc)
+QUERY_PLAN:          -> Projection ( rows=4 columns=1 width=4 input_order=asc)
 *************************** 48.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4 blocking=1
-*************************** 49.row ***************************
-QUERY_PLAN:             Merge ResBlocks: True
-*************************** 50.row ***************************
-*************************** 51.row ***************************
-QUERY_PLAN:          -> Data Exchange 2:1 ( rows=8 width=4)
-*************************** 52.row ***************************
 QUERY_PLAN:                Output: columns=1 width=4
+*************************** 49.row ***************************
+QUERY_PLAN:                Output: Ignore Group Id: true
+*************************** 50.row ***************************
+QUERY_PLAN:                Merge ResBlocks: False
+*************************** 51.row ***************************
+*************************** 52.row ***************************
+QUERY_PLAN:             -> Table Scan on matrix_history ( rows=4 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 53.row ***************************
-QUERY_PLAN:                Network: mode=concurrent  fetch_rows=4.0(4)
+QUERY_PLAN:                   Output: columns=2 width=12
 *************************** 54.row ***************************
+QUERY_PLAN:                   Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 55.row ***************************
-QUERY_PLAN:             -> Projection ( rows=4 columns=1 width=4 input_order=asc)
 *************************** 56.row ***************************
-QUERY_PLAN:                   Output: columns=1 width=4
+QUERY_PLAN:                   I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
 *************************** 57.row ***************************
-QUERY_PLAN:                   Output: Ignore Group Id: true
+QUERY_PLAN:
 *************************** 58.row ***************************
-QUERY_PLAN:                   Merge ResBlocks: False
+QUERY_PLAN:                      check_rows=4
 *************************** 59.row ***************************
+QUERY_PLAN:          -> Projection ( rows=4 columns=1 width=4 input_order=asc)
 *************************** 60.row ***************************
-QUERY_PLAN:                -> Table Scan on matrix_history ( rows=4 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:                Output: columns=1 width=4
 *************************** 61.row ***************************
-QUERY_PLAN:                      Output: columns=2 width=12
+QUERY_PLAN:                Output: Ignore Group Id: true
 *************************** 62.row ***************************
-QUERY_PLAN:                      Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:                Merge ResBlocks: False
 *************************** 63.row ***************************
 *************************** 64.row ***************************
-QUERY_PLAN:                      I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
+QUERY_PLAN:             -> Table Scan on matrix_history ( rows=4 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 65.row ***************************
-QUERY_PLAN:
+QUERY_PLAN:                   Output: columns=2 width=12
 *************************** 66.row ***************************
-QUERY_PLAN:                         check_rows=4
+QUERY_PLAN:                   Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 67.row ***************************
-QUERY_PLAN:             -> Projection ( rows=4 columns=1 width=4 input_order=asc)
 *************************** 68.row ***************************
-QUERY_PLAN:                   Output: columns=1 width=4
-*************************** 69.row ***************************
-QUERY_PLAN:                   Output: Ignore Group Id: true
-*************************** 70.row ***************************
-QUERY_PLAN:                   Merge ResBlocks: False
-*************************** 71.row ***************************
-*************************** 72.row ***************************
-QUERY_PLAN:                -> Table Scan on matrix_history ( rows=4 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 73.row ***************************
-QUERY_PLAN:                      Output: columns=2 width=12
-*************************** 74.row ***************************
-QUERY_PLAN:                      Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 75.row ***************************
-*************************** 76.row ***************************
 QUERY_PLAN:                      I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
-*************************** 77.row ***************************
+*************************** 69.row ***************************
 QUERY_PLAN:
-*************************** 78.row ***************************
+*************************** 70.row ***************************
 QUERY_PLAN:                         check_rows=4
-*************************** 79.row ***************************
+*************************** 71.row ***************************
 QUERY_PLAN:
-*************************** 80.row ***************************
+*************************** 72.row ***************************
 QUERY_PLAN:
 
 taos> select r.v in (select v from matrix_history where k = 1 union select v from matrix_history where v > 15), r.v in (select v from matrix_history where k = 1 union select v from matrix_history where v > 20) from matrix_readings r order by r.ts;
@@ -572,90 +546,78 @@ QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 8.row ***************************
 QUERY_PLAN:    InitPlan 2
 *************************** 9.row ***************************
-QUERY_PLAN:       -> GroupAggregate (width=4 groups=1 input_order=asc)
+QUERY_PLAN:          -> Data Exchange 2:1 (width=4)
 *************************** 10.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4 blocking=1
+QUERY_PLAN:                Output: columns=1 width=4
 *************************** 11.row ***************************
-QUERY_PLAN:             Merge ResBlocks: True
+QUERY_PLAN:             -> Projection (columns=1 width=4 input_order=asc)
 *************************** 12.row ***************************
-QUERY_PLAN:          -> Data Exchange 2:1 (width=4)
+QUERY_PLAN:                   Output: columns=1 width=4
 *************************** 13.row ***************************
-QUERY_PLAN:                Output: columns=1 width=4
+QUERY_PLAN:                   Output: Ignore Group Id: true
 *************************** 14.row ***************************
-QUERY_PLAN:             -> Projection (columns=1 width=4 input_order=asc)
+QUERY_PLAN:                   Merge ResBlocks: False
 *************************** 15.row ***************************
-QUERY_PLAN:                   Output: columns=1 width=4
+QUERY_PLAN:                -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 16.row ***************************
-QUERY_PLAN:                   Output: Ignore Group Id: true
+QUERY_PLAN:                      Output: columns=3 width=16
 *************************** 17.row ***************************
-QUERY_PLAN:                   Merge ResBlocks: False
+QUERY_PLAN:                      Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 18.row ***************************
-QUERY_PLAN:                -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:                      Filter: conditions=(`duplicate_review_regressions`.`matrix_history`.`k` = 1)
 *************************** 19.row ***************************
-QUERY_PLAN:                      Output: columns=3 width=16
+QUERY_PLAN:             -> Projection (columns=1 width=4 input_order=asc)
 *************************** 20.row ***************************
-QUERY_PLAN:                      Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:                   Output: columns=1 width=4
 *************************** 21.row ***************************
-QUERY_PLAN:                      Filter: conditions=(`duplicate_review_regressions`.`matrix_history`.`k` = 1)
+QUERY_PLAN:                   Output: Ignore Group Id: true
 *************************** 22.row ***************************
-QUERY_PLAN:             -> Projection (columns=1 width=4 input_order=asc)
+QUERY_PLAN:                   Merge ResBlocks: False
 *************************** 23.row ***************************
-QUERY_PLAN:                   Output: columns=1 width=4
+QUERY_PLAN:                -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 24.row ***************************
-QUERY_PLAN:                   Output: Ignore Group Id: true
+QUERY_PLAN:                      Output: columns=2 width=12
 *************************** 25.row ***************************
-QUERY_PLAN:                   Merge ResBlocks: False
+QUERY_PLAN:                      Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 26.row ***************************
-QUERY_PLAN:                -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 27.row ***************************
-QUERY_PLAN:                      Output: columns=2 width=12
-*************************** 28.row ***************************
-QUERY_PLAN:                      Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 29.row ***************************
 QUERY_PLAN:                      Filter: conditions=(`duplicate_review_regressions`.`matrix_history`.`v` > 20)
-*************************** 30.row ***************************
+*************************** 27.row ***************************
 QUERY_PLAN:    InitPlan 1
-*************************** 31.row ***************************
-QUERY_PLAN:       -> GroupAggregate (width=4 groups=1 input_order=asc)
-*************************** 32.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4 blocking=1
-*************************** 33.row ***************************
-QUERY_PLAN:             Merge ResBlocks: True
-*************************** 34.row ***************************
+*************************** 28.row ***************************
 QUERY_PLAN:          -> Data Exchange 2:1 (width=4)
-*************************** 35.row ***************************
+*************************** 29.row ***************************
 QUERY_PLAN:                Output: columns=1 width=4
-*************************** 36.row ***************************
+*************************** 30.row ***************************
 QUERY_PLAN:             -> Projection (columns=1 width=4 input_order=asc)
-*************************** 37.row ***************************
+*************************** 31.row ***************************
 QUERY_PLAN:                   Output: columns=1 width=4
-*************************** 38.row ***************************
+*************************** 32.row ***************************
 QUERY_PLAN:                   Output: Ignore Group Id: true
-*************************** 39.row ***************************
+*************************** 33.row ***************************
 QUERY_PLAN:                   Merge ResBlocks: False
-*************************** 40.row ***************************
+*************************** 34.row ***************************
 QUERY_PLAN:                -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 41.row ***************************
+*************************** 35.row ***************************
 QUERY_PLAN:                      Output: columns=3 width=16
-*************************** 42.row ***************************
+*************************** 36.row ***************************
 QUERY_PLAN:                      Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 43.row ***************************
+*************************** 37.row ***************************
 QUERY_PLAN:                      Filter: conditions=(`duplicate_review_regressions`.`matrix_history`.`k` = 1)
-*************************** 44.row ***************************
+*************************** 38.row ***************************
 QUERY_PLAN:             -> Projection (columns=1 width=4 input_order=asc)
-*************************** 45.row ***************************
+*************************** 39.row ***************************
 QUERY_PLAN:                   Output: columns=1 width=4
-*************************** 46.row ***************************
+*************************** 40.row ***************************
 QUERY_PLAN:                   Output: Ignore Group Id: true
-*************************** 47.row ***************************
+*************************** 41.row ***************************
 QUERY_PLAN:                   Merge ResBlocks: False
-*************************** 48.row ***************************
+*************************** 42.row ***************************
 QUERY_PLAN:                -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 49.row ***************************
+*************************** 43.row ***************************
 QUERY_PLAN:                      Output: columns=2 width=12
-*************************** 50.row ***************************
+*************************** 44.row ***************************
 QUERY_PLAN:                      Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 51.row ***************************
+*************************** 45.row ***************************
 QUERY_PLAN:                      Filter: conditions=(`duplicate_review_regressions`.`matrix_history`.`v` > 15)
 
 taos> explain analyze verbose true select r.v in (select v from matrix_history where k = 1 union select v from matrix_history where v > 15), r.v in (select v from matrix_history where k = 1 union select v from matrix_history where v > 20) from matrix_readings r order by r.ts\G;
@@ -684,134 +646,120 @@ QUERY_PLAN:             check_rows=5
 *************************** 13.row ***************************
 QUERY_PLAN:    InitPlan 2
 *************************** 14.row ***************************
-QUERY_PLAN:       -> GroupAggregate ( rows=2 width=4 groups=1 input_order=asc)
+QUERY_PLAN:       -> Data Exchange 2:1 ( rows=2 width=4)
 *************************** 15.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4 blocking=1
+QUERY_PLAN:             Output: columns=1 width=4
 *************************** 16.row ***************************
-QUERY_PLAN:             Merge ResBlocks: True
+QUERY_PLAN:             Network: mode=concurrent  fetch_rows=1.0(2)
 *************************** 17.row ***************************
 *************************** 18.row ***************************
-QUERY_PLAN:          -> Data Exchange 2:1 ( rows=2 width=4)
+QUERY_PLAN:          -> Projection ( rows=2 columns=1 width=4 input_order=asc)
 *************************** 19.row ***************************
 QUERY_PLAN:                Output: columns=1 width=4
 *************************** 20.row ***************************
-QUERY_PLAN:                Network: mode=concurrent  fetch_rows=1.0(2)
+QUERY_PLAN:                Output: Ignore Group Id: true
 *************************** 21.row ***************************
+QUERY_PLAN:                Merge ResBlocks: False
 *************************** 22.row ***************************
-QUERY_PLAN:             -> Projection ( rows=2 columns=1 width=4 input_order=asc)
 *************************** 23.row ***************************
-QUERY_PLAN:                   Output: columns=1 width=4
+QUERY_PLAN:             -> Table Scan on matrix_history ( rows=2 columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 24.row ***************************
-QUERY_PLAN:                   Output: Ignore Group Id: true
+QUERY_PLAN:                   Output: columns=3 width=16
 *************************** 25.row ***************************
-QUERY_PLAN:                   Merge ResBlocks: False
+QUERY_PLAN:                   Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 26.row ***************************
+QUERY_PLAN:                   Filter: conditions=(`duplicate_review_regressions`.`matrix_history`.`k` = 1) efficiency=50.0%
 *************************** 27.row ***************************
-QUERY_PLAN:                -> Table Scan on matrix_history ( rows=2 columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 28.row ***************************
-QUERY_PLAN:                      Output: columns=3 width=16
+QUERY_PLAN:                   I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
 *************************** 29.row ***************************
-QUERY_PLAN:                      Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:
 *************************** 30.row ***************************
-QUERY_PLAN:                      Filter: conditions=(`duplicate_review_regressions`.`matrix_history`.`k` = 1) efficiency=50.0%
+QUERY_PLAN:                      check_rows=4
 *************************** 31.row ***************************
+QUERY_PLAN:          -> Projection ( rows=0 columns=1 width=4 input_order=asc)
 *************************** 32.row ***************************
-QUERY_PLAN:                      I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
-*************************** 33.row ***************************
-QUERY_PLAN:
-*************************** 34.row ***************************
-QUERY_PLAN:                         check_rows=4
-*************************** 35.row ***************************
-QUERY_PLAN:             -> Projection ( rows=0 columns=1 width=4 input_order=asc)
-*************************** 36.row ***************************
-QUERY_PLAN:                   Output: columns=1 width=4
-*************************** 37.row ***************************
-QUERY_PLAN:                   Output: Ignore Group Id: true
-*************************** 38.row ***************************
-QUERY_PLAN:                   Merge ResBlocks: False
-*************************** 39.row ***************************
-*************************** 40.row ***************************
-QUERY_PLAN:                -> Table Scan on matrix_history ( rows=0 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 41.row ***************************
-QUERY_PLAN:                      Output: columns=2 width=12
-*************************** 42.row ***************************
-QUERY_PLAN:                      Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 43.row ***************************
-QUERY_PLAN:                      Filter: conditions=(`duplicate_review_regressions`.`matrix_history`.`v` > 20) efficiency=100.0%
-*************************** 44.row ***************************
-*************************** 45.row ***************************
-QUERY_PLAN:                      I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
-*************************** 46.row ***************************
-QUERY_PLAN:
-*************************** 47.row ***************************
-QUERY_PLAN:                         check_rows=4
-*************************** 48.row ***************************
-QUERY_PLAN:    InitPlan 1
-*************************** 49.row ***************************
-QUERY_PLAN:       -> GroupAggregate ( rows=3 width=4 groups=1 input_order=asc)
-*************************** 50.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4 blocking=1
-*************************** 51.row ***************************
-QUERY_PLAN:             Merge ResBlocks: True
-*************************** 52.row ***************************
-*************************** 53.row ***************************
-QUERY_PLAN:          -> Data Exchange 2:1 ( rows=3 width=4)
-*************************** 54.row ***************************
 QUERY_PLAN:                Output: columns=1 width=4
+*************************** 33.row ***************************
+QUERY_PLAN:                Output: Ignore Group Id: true
+*************************** 34.row ***************************
+QUERY_PLAN:                Merge ResBlocks: False
+*************************** 35.row ***************************
+*************************** 36.row ***************************
+QUERY_PLAN:             -> Table Scan on matrix_history ( rows=0 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 37.row ***************************
+QUERY_PLAN:                   Output: columns=2 width=12
+*************************** 38.row ***************************
+QUERY_PLAN:                   Time Range: [-9223372036854775808, 9223372036854775807]
+*************************** 39.row ***************************
+QUERY_PLAN:                   Filter: conditions=(`duplicate_review_regressions`.`matrix_history`.`v` > 20) efficiency=100.0%
+*************************** 40.row ***************************
+*************************** 41.row ***************************
+QUERY_PLAN:                   I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
+*************************** 42.row ***************************
+QUERY_PLAN:
+*************************** 43.row ***************************
+QUERY_PLAN:                      check_rows=4
+*************************** 44.row ***************************
+QUERY_PLAN:    InitPlan 1
+*************************** 45.row ***************************
+QUERY_PLAN:       -> Data Exchange 2:1 ( rows=3 width=4)
+*************************** 46.row ***************************
+QUERY_PLAN:             Output: columns=1 width=4
+*************************** 47.row ***************************
+QUERY_PLAN:             Network: mode=concurrent  fetch_rows=1.5(2)
+*************************** 48.row ***************************
+*************************** 49.row ***************************
+QUERY_PLAN:          -> Projection ( rows=2 columns=1 width=4 input_order=asc)
+*************************** 50.row ***************************
+QUERY_PLAN:                Output: columns=1 width=4
+*************************** 51.row ***************************
+QUERY_PLAN:                Output: Ignore Group Id: true
+*************************** 52.row ***************************
+QUERY_PLAN:                Merge ResBlocks: False
+*************************** 53.row ***************************
+*************************** 54.row ***************************
+QUERY_PLAN:             -> Table Scan on matrix_history ( rows=2 columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 55.row ***************************
-QUERY_PLAN:                Network: mode=concurrent  fetch_rows=1.5(2)
+QUERY_PLAN:                   Output: columns=3 width=16
 *************************** 56.row ***************************
+QUERY_PLAN:                   Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 57.row ***************************
-QUERY_PLAN:             -> Projection ( rows=2 columns=1 width=4 input_order=asc)
+QUERY_PLAN:                   Filter: conditions=(`duplicate_review_regressions`.`matrix_history`.`k` = 1) efficiency=50.0%
 *************************** 58.row ***************************
-QUERY_PLAN:                   Output: columns=1 width=4
 *************************** 59.row ***************************
-QUERY_PLAN:                   Output: Ignore Group Id: true
+QUERY_PLAN:                   I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
 *************************** 60.row ***************************
-QUERY_PLAN:                   Merge ResBlocks: False
+QUERY_PLAN:
 *************************** 61.row ***************************
+QUERY_PLAN:                      check_rows=4
 *************************** 62.row ***************************
-QUERY_PLAN:                -> Table Scan on matrix_history ( rows=2 columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:          -> Projection ( rows=1 columns=1 width=4 input_order=asc)
 *************************** 63.row ***************************
-QUERY_PLAN:                      Output: columns=3 width=16
+QUERY_PLAN:                Output: columns=1 width=4
 *************************** 64.row ***************************
-QUERY_PLAN:                      Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:                Output: Ignore Group Id: true
 *************************** 65.row ***************************
-QUERY_PLAN:                      Filter: conditions=(`duplicate_review_regressions`.`matrix_history`.`k` = 1) efficiency=50.0%
+QUERY_PLAN:                Merge ResBlocks: False
 *************************** 66.row ***************************
 *************************** 67.row ***************************
-QUERY_PLAN:                      I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
+QUERY_PLAN:             -> Table Scan on matrix_history ( rows=1 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 68.row ***************************
-QUERY_PLAN:
+QUERY_PLAN:                   Output: columns=2 width=12
 *************************** 69.row ***************************
-QUERY_PLAN:                         check_rows=4
+QUERY_PLAN:                   Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 70.row ***************************
-QUERY_PLAN:             -> Projection ( rows=1 columns=1 width=4 input_order=asc)
+QUERY_PLAN:                   Filter: conditions=(`duplicate_review_regressions`.`matrix_history`.`v` > 15) efficiency=25.0%
 *************************** 71.row ***************************
-QUERY_PLAN:                   Output: columns=1 width=4
 *************************** 72.row ***************************
-QUERY_PLAN:                   Output: Ignore Group Id: true
-*************************** 73.row ***************************
-QUERY_PLAN:                   Merge ResBlocks: False
-*************************** 74.row ***************************
-*************************** 75.row ***************************
-QUERY_PLAN:                -> Table Scan on matrix_history ( rows=1 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 76.row ***************************
-QUERY_PLAN:                      Output: columns=2 width=12
-*************************** 77.row ***************************
-QUERY_PLAN:                      Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 78.row ***************************
-QUERY_PLAN:                      Filter: conditions=(`duplicate_review_regressions`.`matrix_history`.`v` > 15) efficiency=25.0%
-*************************** 79.row ***************************
-*************************** 80.row ***************************
 QUERY_PLAN:                      I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
-*************************** 81.row ***************************
+*************************** 73.row ***************************
 QUERY_PLAN:
-*************************** 82.row ***************************
+*************************** 74.row ***************************
 QUERY_PLAN:                         check_rows=4
-*************************** 83.row ***************************
+*************************** 75.row ***************************
 QUERY_PLAN:
-*************************** 84.row ***************************
+*************************** 76.row ***************************
 QUERY_PLAN:
 
 taos> select 100 in (select v from matrix_history union all select v from matrix_history), 100 in (select v from matrix_history union all select v from matrix_other) from matrix_readings limit 1;
@@ -2616,7 +2564,7 @@ QUERY_PLAN:                Time Range: [-9223372036854775808, 922337203685477580
 *************************** 20.row ***************************
 QUERY_PLAN:                Filter: conditions=(`duplicate_review_regressions`.`distributed_readings`.`v` IN $(InitPlan 1))
 *************************** 21.row ***************************
-QUERY_PLAN:    InitPlan 1
+QUERY_PLAN:    InitPlan 2
 *************************** 22.row ***************************
 QUERY_PLAN:       -> Data Exchange 2:1 (width=4)
 *************************** 23.row ***************************
@@ -2634,6 +2582,26 @@ QUERY_PLAN:             -> Table Scan on distributed_history (columns=2 width=12
 *************************** 29.row ***************************
 QUERY_PLAN:                   Output: columns=2 width=12
 *************************** 30.row ***************************
+QUERY_PLAN:                   Time Range: [-9223372036854775808, 9223372036854775807]
+*************************** 31.row ***************************
+QUERY_PLAN:    InitPlan 1
+*************************** 32.row ***************************
+QUERY_PLAN:       -> Data Exchange 2:1 (width=4)
+*************************** 33.row ***************************
+QUERY_PLAN:             Output: columns=1 width=4
+*************************** 34.row ***************************
+QUERY_PLAN:          -> Projection (columns=1 width=4 input_order=asc)
+*************************** 35.row ***************************
+QUERY_PLAN:                Output: columns=1 width=4
+*************************** 36.row ***************************
+QUERY_PLAN:                Output: Ignore Group Id: true
+*************************** 37.row ***************************
+QUERY_PLAN:                Merge ResBlocks: False
+*************************** 38.row ***************************
+QUERY_PLAN:             -> Table Scan on distributed_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 39.row ***************************
+QUERY_PLAN:                   Output: columns=2 width=12
+*************************** 40.row ***************************
 QUERY_PLAN:                   Time Range: [-9223372036854775808, 9223372036854775807]
 
 taos> explain analyze verbose true select v, v in (select v from distributed_history) from distributed_readings where v in (select v from distributed_history) order by ts\G;
@@ -2702,7 +2670,7 @@ QUERY_PLAN:
 *************************** 35.row ***************************
 QUERY_PLAN:                   check_rows=<runtime>
 *************************** 36.row ***************************
-QUERY_PLAN:    InitPlan 1
+QUERY_PLAN:    InitPlan 2
 *************************** 37.row ***************************
 QUERY_PLAN:       -> Data Exchange 2:1 ( rows=<runtime> width=4)
 *************************** 38.row ***************************
@@ -2733,8 +2701,39 @@ QUERY_PLAN:
 *************************** 52.row ***************************
 QUERY_PLAN:                      check_rows=<runtime>
 *************************** 53.row ***************************
-QUERY_PLAN:
+QUERY_PLAN:    InitPlan 1
 *************************** 54.row ***************************
+QUERY_PLAN:       -> Data Exchange 2:1 ( rows=<runtime> width=4)
+*************************** 55.row ***************************
+QUERY_PLAN:             Output: columns=1 width=4
+*************************** 56.row ***************************
+QUERY_PLAN:             Network: mode=concurrent  fetch_rows=<runtime>
+*************************** 57.row ***************************
+*************************** 58.row ***************************
+QUERY_PLAN:          -> Projection ( rows=<runtime> columns=1 width=4 input_order=asc)
+*************************** 59.row ***************************
+QUERY_PLAN:                Output: columns=1 width=4
+*************************** 60.row ***************************
+QUERY_PLAN:                Output: Ignore Group Id: true
+*************************** 61.row ***************************
+QUERY_PLAN:                Merge ResBlocks: False
+*************************** 62.row ***************************
+*************************** 63.row ***************************
+QUERY_PLAN:             -> Table Scan on distributed_history ( rows=<runtime> columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 64.row ***************************
+QUERY_PLAN:                   Output: columns=2 width=12
+*************************** 65.row ***************************
+QUERY_PLAN:                   Time Range: [-9223372036854775808, 9223372036854775807]
+*************************** 66.row ***************************
+*************************** 67.row ***************************
+QUERY_PLAN:                   I/O cost: total_blocks=<runtime> file_load_blocks=<runtime> stt_load_blocks=<runtime> mem_load_blocks=<runtime> sma_load_blocks=<runtime> composed_blocks=<runtime>
+*************************** 68.row ***************************
+QUERY_PLAN:
+*************************** 69.row ***************************
+QUERY_PLAN:                      check_rows=<runtime>
+*************************** 70.row ***************************
+QUERY_PLAN:
+*************************** 71.row ***************************
 QUERY_PLAN:
 
 taos> select v, v in (select v from distributed_history), v in (select v from distributed_history) from distributed_readings order by ts;
