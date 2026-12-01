@@ -74,7 +74,7 @@ int32_t taosParseShortWeekday(const char* str);
 %left NK_BITAND.
 %left NK_LSHIFT NK_RSHIFT.
 %left NK_PLUS NK_MINUS.
-%left NK_STAR NK_SLASH NK_REM DIV.
+%left NK_STAR NK_SLASH NK_REM MOD DIV.
 %left NK_BITXOR.
 %left NK_CONCAT.
 %right NK_BITNOT.
@@ -2488,6 +2488,11 @@ expression(A) ::= expr_or_subquery(B) NK_REM expr_or_subquery(C).               
                                                                                     SToken e = getTokenFromRawExprNode(pCxt, C);
                                                                                     A = createRawExprNodeExt(pCxt, &s, &e, createOperatorNode(pCxt, OP_TYPE_REM, releaseRawExprNode(pCxt, B), releaseRawExprNode(pCxt, C)));
                                                                                   }
+expression(A) ::= expr_or_subquery(B) MOD expr_or_subquery(C).                    {
+                                                                                    SToken s = getTokenFromRawExprNode(pCxt, B);
+                                                                                    SToken e = getTokenFromRawExprNode(pCxt, C);
+                                                                                    A = createRawExprNodeExt(pCxt, &s, &e, createOperatorNode(pCxt, OP_TYPE_REM, releaseRawExprNode(pCxt, B), releaseRawExprNode(pCxt, C)));
+                                                                                  }
 expression(A) ::= expr_or_subquery(B) DIV expr_or_subquery(C).                    {
                                                                                     SToken s = getTokenFromRawExprNode(pCxt, B);
                                                                                     SToken e = getTokenFromRawExprNode(pCxt, C);
@@ -3158,6 +3163,8 @@ select_list(A) ::= select_list(B) NK_COMMA select_item(C).                      
 
 select_item(A) ::= NK_STAR(B).                                                    { A = createColumnNode(pCxt, NULL, &B); }
 select_item(A) ::= common_expression(B).                                          { A = releaseRawExprNode(pCxt, B); }
+// Shift MOD before deciding whether it is an operator or a projection alias.
+select_item(A) ::= expr_or_subquery(B) MOD(C).                                     { A = setProjectionAlias(pCxt, releaseRawExprNode(pCxt, B), &C); }
 select_item(A) ::= common_expression(B) column_alias(C).                          { A = setProjectionAlias(pCxt, releaseRawExprNode(pCxt, B), &C); }
 select_item(A) ::= common_expression(B) AS column_alias(C).                       { A = setProjectionAlias(pCxt, releaseRawExprNode(pCxt, B), &C); }
 select_item(A) ::= table_name(B) NK_DOT NK_STAR(C).                               { A = createColumnNode(pCxt, &B, &C); }
@@ -3594,7 +3601,7 @@ ext_alter_clause(A) ::= SCHEMA NK_EQ NK_ID(B).                                  
 ext_alter_clause(A) ::= OPTIONS NK_LP NK_RP.                                       { A = createAlterExtClause(pCxt, EXT_ALTER_OPTIONS, NULL, NULL); }
 ext_alter_clause(A) ::= OPTIONS NK_LP ext_option_list(B) NK_RP.                   { A = createAlterExtClause(pCxt, EXT_ALTER_OPTIONS, B, NULL); }
 
-%fallback NK_ID FROM_BASE64 TO_BASE64 MD5 SHA SHA1 SHA2 AES_ENCRYPT AES_DECRYPT SM4_ENCRYPT SM4_DECRYPT CLOSE CURRENT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP
+%fallback NK_ID MOD FROM_BASE64 TO_BASE64 MD5 SHA SHA1 SHA2 AES_ENCRYPT AES_DECRYPT SM4_ENCRYPT SM4_DECRYPT CLOSE CURRENT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP
   FOLLOWING OPEN OVER PRECEDING ROWS UNBOUNDED HOST META VALUE
   EXTERNAL SOURCE SOURCES REFRESH OPTIONS SCHEMA TYPE PASSWORD REFERENCE UNKNOWN DIV.
 %fallback ABORT AFTER ATTACH BEFORE BEGIN BITAND BITNOT BITOR BLOCKS CHANGE COMMA CONCAT CONFLICT COPY DEFERRED DELIMITERS DETACH DIVIDE DOT EACH END FAIL

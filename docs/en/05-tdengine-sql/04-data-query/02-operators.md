@@ -8,8 +8,10 @@ title: Operators
 | 1   |    +, -      | Numeric types       | Represents positive and negative numbers, unary operators |
 | 2   |    +, -      | Numeric types       | Represents addition and subtraction, binary operators |
 | 3   |   \*, /      | Numeric types       | Represents multiplication and division, binary operators |
-| 4   |     %        | Numeric types       | Represents modulo operation, binary operators   |
+| 4   | `%`, `MOD`   | Numeric types       | Remainder, binary operators |
 | 5   |    DIV       | Numeric types       | Integer division, binary operator |
+
+`N % M` and `N MOD M` calculate the remainder using a quotient truncated toward zero. A nonzero result has the sign of `N`. The result is `NULL` if either operand is `NULL` or the divisor is zero. Both operators have the same precedence as multiplication and division, associate left to right, and have higher precedence than addition and subtraction. Parentheses can change the evaluation order. The function form `MOD(N, M)` remains available.
 
 `N DIV M` divides the operands and truncates the quotient toward zero to a signed BIGINT. It returns NULL if either operand is NULL or the divisor is zero, and reports an error if the truncated quotient exceeds the BIGINT range. Floating-point inputs use their represented values; DECIMAL inputs retain decimal precision. `DIV` has the same precedence as `*`, `/`, and `%` and is left-associative: `7 DIV 2 * 2` is 6, while `7 DIV (2 * 2)` is 1. For example, `-5 DIV 2` is -2 and `5.5 DIV 2` is 2.
 

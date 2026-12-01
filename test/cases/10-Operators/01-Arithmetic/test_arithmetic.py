@@ -20,6 +20,77 @@ class TestArithmetic:
     def setup_class(cls):
         tdLog.debug(f"start to execute {__file__}")
 
+    def test_mysql_remainder(self):
+        """MySQL remainder operators
+
+        1. Compare remainder syntax, precedence and floating point boundaries.
+        2. Check column, NULL and decimal remainder behavior.
+
+        Catalog:
+            - Operators
+
+        Since: v3.5.0.0
+
+        Labels: common,ci
+
+        Jira: None
+
+        History:
+            - 2026-11-22 Add MySQL remainder coverage
+        """
+        tdSql.execute("create database if not exists rem_test")
+        tdSql.execute("use rem_test")
+        tdSql.execute("create table mod (ts timestamp, mod int, divisor int, a double, b double, d decimal(20,4), e decimal(20,4))")
+        # Use timestamps inside the database keep window. Literal 1..5 mean 1970 and are rejected
+        # by vnode with TSDB_CODE_TDB_TIMESTAMP_OUT_OF_RANGE before any remainder logic is tested.
+        tdSql.execute("insert into mod values (now-4s, 7, 3, 5.5, 2, 5.5000, 2.0000) (now-3s, -7, -3, -5.5, 2, -5.5000, 2.0000) (now-2s, 7, 0, 1, 0, 1.0000, 0.0000) (now-1s, NULL, 3, NULL, 2, NULL, 2.0000) (now, 7, NULL, 1, NULL, 1.0000, NULL)")
+        tdSql.query("select 7 % 3, 7 MOD 3, mod(7,3), -7 mod 3, 7 mod -3, -7 mod -3, 7 mod 0, 7 + 5 mod 3, (7 + 5) mod 3, 20 mod 6 mod 4, 20 % 6 mod 4, 20 / 2 mod 3")
+        for col, expected in enumerate([1, 1, 1, -1, 1, -1, None, 9, 0, 2, 2, 1]):
+            tdSql.checkData(0, col, expected)
+        tdSql.query("select 1e30 % 3, 1e30 mod 3, mod(1e30,3), 1e-12 % 1e-13, mod(1e-12,1e-13)")
+        assert tdSql.getData(0, 0) == tdSql.getData(0, 1) == tdSql.getData(0, 2)
+        assert abs(tdSql.getData(0, 3) - tdSql.getData(0, 4)) < 1e-25
+        tdSql.query("select mod % divisor, mod MOD divisor, mod(mod, divisor), a % b, a MOD b, mod(a,b) from mod order by ts")
+        for row, expected in enumerate([(1, 1.5), (-1, -1.5), (None, None), (None, None), (None, None)]):
+            for col in range(3):
+                tdSql.checkData(row, col, expected[0])
+                tdSql.checkData(row, col + 3, expected[1])
+        tdSql.query("select d % e, d MOD e, mod(d, e), d MOD 2, mod(d, 2), 7 MOD e, mod(7, e) from mod order by ts")
+        for row, expected in enumerate([(1.5, 1.5, 1.5, 1.5, 1.5, 1, 1), (-1.5, -1.5, -1.5, -1.5, -1.5, 1, 1), (None, None, None, 1, 1, None, None), (None, None, None, None, None, 1, 1), (None, None, None, 1, 1, None, None)]):
+            for col, value in enumerate(expected):
+                tdSql.checkData(row, col, value)
+        # Compare exact decimal text so conversion through double cannot hide lost digits.
+        tdSql.execute("create table rem_decimal (ts timestamp, a decimal(38,18), b decimal(20,18), i int)")
+        tdSql.execute("insert into rem_decimal values (now-2s, '9007199254740993.123456789123456789', '0.100000000000000000', 2) (now-1s, '-9007199254740993.123456789123456789', '0.100000000000000000', 0) (now, NULL, 0, 2)")
+        tdSql.query("select cast(a % b as varchar(80)), cast(a mod b as varchar(80)), cast(mod(a,b) as varchar(80)), cast(a % i as varchar(80)), cast(a mod i as varchar(80)), cast(mod(a,i) as varchar(80)) from rem_decimal order by ts")
+        for row, expected in enumerate([("0.023456789123456789", "1.123456789123456789"), ("-0.023456789123456789", None), (None, None)]):
+            for col in range(3):
+                tdSql.checkData(row, col, expected[0])
+                tdSql.checkData(row, col + 3, expected[1])
+        tdSql.query("select cast(mod(cast('9007199254740993.123456789123456789' as decimal(38,18)), cast('0.1' as decimal(20,18))) as varchar(80))")
+        tdSql.checkData(0, 0, "0.023456789123456789")
+        tdSql.execute("create table rem_decimal_limit (ts timestamp, a decimal(38,0), b decimal(38,30))")
+        tdSql.execute("insert into rem_decimal_limit values (now-1s, 1, 0.3) (now, -1, 0.3)")
+        tdSql.query("select cast(a % b as varchar(80)), cast(a mod b as varchar(80)), cast(mod(a,b) as varchar(80)) from rem_decimal_limit order by ts")
+        for row, expected in enumerate(["0.100000000000000000000000000000", "-0.100000000000000000000000000000"]):
+            for col in range(3):
+                tdSql.checkData(row, col, expected)
+        tdSql.query("select cast(cast(1 as decimal(38,0)) % cast(0.3 as decimal(38,30)) as varchar(80)), cast(cast(1 as decimal(38,0)) mod cast(0.3 as decimal(38,30)) as varchar(80)), cast(mod(cast(1 as decimal(38,0)), cast(0.3 as decimal(38,30))) as varchar(80))")
+        for col in range(3):
+            tdSql.checkData(0, col, "0.100000000000000000000000000000")
+        tdSql.query("select mod from mod where mod MOD 3 = 1 order by ts")
+        # Three rows have mod = 7 (7 % 3 = 1); -7 % 3 = -1 and NULL does not match.
+        tdSql.checkRows(3)
+        tdSql.query("select 7 mod, 7 as mod from mod limit 1")
+        tdSql.checkData(0, 0, 7)
+        tdSql.checkData(0, 1, 7)
+        # Exercise aliases at the end of a projection and after an operator.
+        tdSql.query("select mod mod, 7 mod 3 mod from mod limit 1")
+        tdSql.checkData(0, 0, 7)
+        tdSql.checkData(0, 1, 1)
+        tdSql.query("select mod(7, 3) mod from mod limit 1")
+        tdSql.checkData(0, 0, 1)
+
     def test_arithmetic(self):
         """Operator arithmetic
 
@@ -30,6 +101,7 @@ class TestArithmetic:
         Since: v3.0.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
