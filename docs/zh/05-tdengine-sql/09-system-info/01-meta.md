@@ -1081,6 +1081,9 @@ WHERE name = 'test';
 | 8   | `type`                | INT          | 类型 |
 | 9   | `err_code`            | BIGINT       | err_code |
 | 10  | `err_msg`             | VARCHAR(512) | err_msg |
+| 11  | `reference_alias`     | VARCHAR(64)  | REFERENCE 引用的别名 |
+| 12  | `reference_object`    | VARCHAR(392) | REFERENCE 引用的外部对象 |
+| 13  | `reference_time_column` | VARCHAR(64) | REFERENCE 引用的时间列 |
 
 ## INS_VNODES
 

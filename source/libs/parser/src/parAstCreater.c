@@ -5902,7 +5902,8 @@ _err:
   return NULL;
 }
 
-SNode* createShowValidateVirtualTableStmt(SAstCreateContext* pCxt, ENodeType type, SNode* pVTable) {
+SNode* createShowValidateVirtualTableStmt(SAstCreateContext* pCxt, ENodeType type, SNode* pVTable,
+                                          SNode* pLikePattern) {
   CHECK_PARSER_STATUS(pCxt);
   SShowValidateVirtualTable* pStmt = NULL;
   pCxt->errCode = nodesMakeNode(type, (SNode**)&pStmt);
@@ -5910,10 +5911,12 @@ SNode* createShowValidateVirtualTableStmt(SAstCreateContext* pCxt, ENodeType typ
 
   tstrncpy(pStmt->dbName, ((SRealTableNode*)pVTable)->table.dbName, TSDB_DB_NAME_LEN);
   tstrncpy(pStmt->tableName, ((SRealTableNode*)pVTable)->table.tableName, TSDB_TABLE_NAME_LEN);
+  pStmt->pLikePattern = pLikePattern;
   nodesDestroyNode(pVTable);
   return (SNode*)pStmt;
 _err:
   nodesDestroyNode(pVTable);
+  nodesDestroyNode(pLikePattern);
   return NULL;
 }
 

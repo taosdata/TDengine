@@ -940,10 +940,25 @@ For tag-ref virtual subtables, `SHOW TAGS` returns the currently resolved tag va
 ### Validate Virtual-Table References
 
 ```sql
-SHOW VTABLE VALIDATE FOR [db_name.]vtb_name;
+SHOW VTABLE VALIDATE FOR [db_name.]vtb_name [LIKE 'pattern'];
 ```
 
-`SHOW VTABLE VALIDATE` checks column/tag references for a virtual basic table or virtual child table and returns the same validation metadata as `information_schema.ins_virtual_tables_referencing`, including `err_code` and `err_msg`.
+`SHOW VTABLE VALIDATE` checks column/tag references for a virtual basic table, virtual child table, or virtual supertable and returns the same validation metadata as `information_schema.ins_virtual_tables_referencing`, including `err_code` and `err_msg`. The optional `LIKE 'pattern'` filters only the virtual column name `virtual_col_name` and supports the `%` and `_` wildcards; when omitted, all references of the virtual table are returned.
+
+For example, validate only references whose column name contains `voltage`:
+
+```sql
+SHOW VTABLE VALIDATE FOR db.vtb LIKE '%voltage%';
+```
+
+The statement is equivalent to querying the system table [`INS_VIRTUAL_TABLES_REFERENCING`](../09-system-info/01-meta.md#ins_virtual_tables_referencing):
+
+```sql
+SELECT * FROM information_schema.ins_virtual_tables_referencing
+WHERE virtual_db_name = 'db' AND virtual_table_name = 'vtb' AND virtual_col_name LIKE '%voltage%';
+```
+
+The same filtering can therefore be done by querying the system table directly instead of using `SHOW`, and the filter conditions can be combined freely (for example, listing only invalid references with `err_code <> 0`, or querying multiple virtual tables at once). Virtual basic tables and virtual child tables are filtered by `virtual_table_name`, and virtual supertables by `virtual_stable_name`.
 
 `REFERENCE` validation also returns `reference_alias`, `reference_object`, and `reference_time_column`. Declarations with no dependent columns return `type = 2`, with `virtual_col_name` and `src_column_name` set to `NULL`. Validation checks the current external object, time column, types, precision, and access. Timestamp values are validated when queries read data.
 
