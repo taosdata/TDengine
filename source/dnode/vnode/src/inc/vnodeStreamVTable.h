@@ -86,6 +86,20 @@ int32_t streamResolveVTableRefChain(SVnode *pVnode, SStreamVTableInfoCache *pCac
                                     SArray *vtbUids, SArray *virtColCids, SArray *virtTagCids,
                                     SSHashObj **ppUid2Result, int64_t txnId);
 
+// Same as streamResolveVTableRefChain, but also reports the first per-item resolve
+// error (mid-chain ref table/column missing, tag changed, ...) through pItemErr.
+// A failing uid produces no entry in *ppUid2Result, so a caller that only consumes
+// the result cannot tell a broken reference from a disappeared child. Callers that
+// need the real cause (the reader's tag filter path) must use this variant: the
+// resolve call itself still returns success and keeps every other uid's result, so
+// the caller can rebuild the healthy children first and report the item error after.
+// *pItemErr is only written when this function returns TSDB_CODE_SUCCESS, and is set
+// to TSDB_CODE_SUCCESS when every item resolved fine.
+int32_t streamResolveVTableRefChainWithErr(SVnode *pVnode, SStreamVTableInfoCache *pCache,
+                                           SStreamTriggerReaderInfo *pReaderInfo, int64_t ver,
+                                           SArray *vtbUids, SArray *virtColCids, SArray *virtTagCids,
+                                           SSHashObj **ppUid2Result, int32_t *pItemErr, int64_t txnId);
+
 // Batch budget used by streamResolveVTableRefChain: true once the current batch
 // has consumed either budget (seeded uids or accumulated work items). The uid
 // budget alone is not enough because one virtual child table can carry an
