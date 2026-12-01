@@ -988,6 +988,7 @@ typedef enum ENodeType {
   QUERY_NODE_ROLLBACK_TRANS_STMT,
   QUERY_NODE_CLOSE_VNODE_STMT,
   QUERY_NODE_OPEN_VNODE_STMT,
+  QUERY_NODE_DESCRIBE_STREAM_STMT,
 
   // show statement nodes
   // see 'sysTableShowAdapter', 'SYSTABLE_SHOW_TYPE_OFFSET'

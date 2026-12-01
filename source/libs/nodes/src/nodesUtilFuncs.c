@@ -36,6 +36,15 @@
 #include "tref.h"
 #include "tutil.h"
 
+const SSchema describeStreamResultSchema[DESCRIBE_STREAM_RESULT_COLS] = {
+    {.name = "field", .type = TSDB_DATA_TYPE_VARCHAR, .bytes = TSDB_COL_NAME_LEN - 1 + VARSTR_HEADER_SIZE, .colId = 1},
+    {.name = "type", .type = TSDB_DATA_TYPE_VARCHAR, .bytes = DESCRIBE_RESULT_TYPE_LEN, .colId = 2},
+    {.name = "length", .type = TSDB_DATA_TYPE_INT, .bytes = sizeof(int32_t), .colId = 3},
+    {.name = "precision", .type = TSDB_DATA_TYPE_INT, .bytes = sizeof(int32_t), .colId = 4},
+    {.name = "scale", .type = TSDB_DATA_TYPE_INT, .bytes = sizeof(int32_t), .colId = 5},
+    {.name = "is_timestamp", .type = TSDB_DATA_TYPE_BOOL, .bytes = sizeof(bool), .colId = 6},
+};
+
 typedef struct SNodeMemChunk {
   int32_t               availableSize;
   int32_t               usedSize;
@@ -1317,6 +1326,9 @@ int32_t nodesMakeNode(ENodeType type, SNode** ppNodeOut) {
       break;
     case QUERY_NODE_DROP_FUNCTION_STMT:
       code = makeNode(type, sizeof(SDropFunctionStmt), &pNode);
+      break;
+    case QUERY_NODE_DESCRIBE_STREAM_STMT:
+      code = makeNode(type, sizeof(SDescribeStreamStmt), &pNode);
       break;
     case QUERY_NODE_CREATE_STREAM_STMT:
       code = makeNode(type, sizeof(SCreateStreamStmt), &pNode);
@@ -2844,6 +2856,12 @@ void nodesDestroyNode(SNode* pNode) {
     case QUERY_NODE_CREATE_FUNCTION_STMT:  // no pointer field
     case QUERY_NODE_DROP_FUNCTION_STMT:    // no pointer field
       break;
+    case QUERY_NODE_DESCRIBE_STREAM_STMT: {
+      SDescribeStreamStmt* pStmt = (SDescribeStreamStmt*)pNode;
+      nodesDestroyNode(pStmt->pCreate);
+      nodesDestroyList(pStmt->pResultCols);
+      break;
+    }
     case QUERY_NODE_CREATE_STREAM_STMT: {
       SCreateStreamStmt* pStmt = (SCreateStreamStmt*)pNode;
       ;

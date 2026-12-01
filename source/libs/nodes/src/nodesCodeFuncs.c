@@ -362,6 +362,8 @@ const char* nodesNodeName(ENodeType type) {
       return "RollupVgroupsStmt";
     case QUERY_NODE_SCAN_VGROUPS_STMT:
       return "ScanVgroupsStmt";
+    case QUERY_NODE_DESCRIBE_STREAM_STMT:
+      return "DescribeStreamStmt";
     case QUERY_NODE_CREATE_STREAM_STMT:
       return "CreateStreamStmt";
     case QUERY_NODE_DROP_STREAM_STMT:
@@ -11661,6 +11663,9 @@ static int32_t selectStmtToJson(const void* pObj, SJson* pJson) {
   const SSelectStmt* pNode = (const SSelectStmt*)pObj;
 
   int32_t code = tjsonAddBoolToObject(pJson, jkSelectStmtDistinct, pNode->isDistinct);
+  if (TSDB_CODE_SUCCESS == code && pNode->windowMode != WINDOW_MODE_NONE) {
+    code = tjsonAddIntegerToObject(pJson, "WindowMode", pNode->windowMode);
+  }
   if (TSDB_CODE_SUCCESS == code) {
     code = nodeListToJson(pJson, jkSelectStmtProjections, pNode->pProjectionList);
   }
@@ -11730,6 +11735,10 @@ static int32_t jsonToSelectStmt(const SJson* pJson, void* pObj) {
   SSelectStmt* pNode = (SSelectStmt*)pObj;
 
   int32_t code = tjsonGetBoolValue(pJson, jkSelectStmtDistinct, &pNode->isDistinct);
+  pNode->windowMode = WINDOW_MODE_NONE;
+  if (TSDB_CODE_SUCCESS == code && tjsonGetObjectItem(pJson, "WindowMode") != NULL) {
+    code = tjsonGetIntValue(pJson, "WindowMode", (int32_t*)&pNode->windowMode);
+  }
   if (TSDB_CODE_SUCCESS == code) {
     code = jsonToNodeList(pJson, jkSelectStmtProjections, &pNode->pProjectionList);
   }
@@ -13491,6 +13500,40 @@ static const char* jkCreateStreamStmtSubtable = "Subtable";
 static const char* jkCreateStreamStmtCols = "Cols";
 static const char* jkCreateStreamStmtNodelayCreateSubtable = "nodelayCreateSubtable";
 
+static int32_t streamSqlSpanToJson(const void* pObj, SJson* pJson) {
+  const SStreamSqlSpan* pSpan = pObj;
+  TAOS_CHECK_RETURN(tjsonAddIntegerToObject(pJson, "Begin", pSpan->begin));
+  return tjsonAddIntegerToObject(pJson, "End", pSpan->end);
+}
+
+static int32_t jsonToStreamSqlSpan(const SJson* pJson, void* pObj) {
+  SStreamSqlSpan* pSpan = pObj;
+  TAOS_CHECK_RETURN(tjsonGetIntValue(pJson, "Begin", &pSpan->begin));
+  return tjsonGetIntValue(pJson, "End", &pSpan->end);
+}
+
+// Translation resolves these SQL spans against its own parse context and owns the resulting timezone handle.
+static int32_t streamCreateTimeInfoToJson(const void* pObj, SJson* pJson) {
+  const SStreamCreateTimeInfo* pInfo = pObj;
+  TAOS_CHECK_RETURN(tjsonAddObject(pJson, "Timezone", streamSqlSpanToJson, &pInfo->timezoneValue));
+  TAOS_CHECK_RETURN(tjsonAddObject(pJson, "FirstDayOfWeek", streamSqlSpanToJson, &pInfo->firstDayOfWeekValue));
+  TAOS_CHECK_RETURN(tjsonAddObject(pJson, "Options", streamSqlSpanToJson, &pInfo->streamOptions));
+  TAOS_CHECK_RETURN(tjsonAddIntegerToObject(pJson, "InsertPos", pInfo->streamOptionsInsertPos));
+  return tjsonAddTArray(pJson, "NonConfigOptions", streamSqlSpanToJson, pInfo->pNonConfigOptionSpans);
+}
+
+static int32_t jsonToStreamCreateTimeInfo(const SJson* pJson, void* pObj) {
+  SStreamCreateTimeInfo* pInfo = pObj;
+  TAOS_CHECK_RETURN(tjsonToObject(pJson, "Timezone", jsonToStreamSqlSpan, &pInfo->timezoneValue));
+  TAOS_CHECK_RETURN(tjsonToObject(pJson, "FirstDayOfWeek", jsonToStreamSqlSpan, &pInfo->firstDayOfWeekValue));
+  TAOS_CHECK_RETURN(tjsonToObject(pJson, "Options", jsonToStreamSqlSpan, &pInfo->streamOptions));
+  TAOS_CHECK_RETURN(tjsonGetIntValue(pJson, "InsertPos", &pInfo->streamOptionsInsertPos));
+  pInfo->hasTimezone = pInfo->timezoneValue.end > pInfo->timezoneValue.begin;
+  pInfo->hasFirstDayOfWeek = pInfo->firstDayOfWeekValue.end > pInfo->firstDayOfWeekValue.begin;
+  return tjsonToTArray(pJson, "NonConfigOptions", jsonToStreamSqlSpan, &pInfo->pNonConfigOptionSpans,
+                       sizeof(SStreamSqlSpan));
+}
+
 static int32_t createStreamStmtToJson(const void* pObj, SJson* pJson) {
   const SCreateStreamStmt* pNode = (const SCreateStreamStmt*)pObj;
 
@@ -13524,6 +13567,9 @@ static int32_t createStreamStmtToJson(const void* pObj, SJson* pJson) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddIntegerToObject(pJson, jkCreateStreamStmtNodelayCreateSubtable, pNode->nodelayCreateSubtable);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->pTimeInfo != NULL) {
+    code = tjsonAddObject(pJson, "TimeInfo", streamCreateTimeInfoToJson, pNode->pTimeInfo);
   }
   return code;
 }
@@ -13564,6 +13610,10 @@ static int32_t jsonToCreateStreamStmt(const SJson* pJson, void* pObj) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     (void)tjsonGetTinyIntValue(pJson, jkCreateStreamStmtNodelayCreateSubtable, &pNode->nodelayCreateSubtable);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonMakeObject(pJson, "TimeInfo", jsonToStreamCreateTimeInfo, (void**)&pNode->pTimeInfo,
+                           sizeof(SStreamCreateTimeInfo));
   }
   return code;
 }
@@ -15322,6 +15372,11 @@ static int32_t specificNodeToJson(const void* pObj, SJson* pJson) {
       return rollupVgroupsStmtToJson(pObj, pJson);
     case QUERY_NODE_SCAN_VGROUPS_STMT:
       return scanVgroupsStmtToJson(pObj, pJson);
+    case QUERY_NODE_DESCRIBE_STREAM_STMT: {
+      const SDescribeStreamStmt* pStmt = pObj;
+      int32_t                    code = tjsonAddObject(pJson, "Create", nodeToJson, pStmt->pCreate);
+      return code ? code : nodeListToJson(pJson, "ResultCols", pStmt->pResultCols);
+    }
     case QUERY_NODE_CREATE_STREAM_STMT:
       return createStreamStmtToJson(pObj, pJson);
     case QUERY_NODE_DROP_STREAM_STMT:
@@ -15894,6 +15949,11 @@ static int32_t jsonToSpecificNode(const SJson* pJson, void* pObj) {
       return jsonToRollupVgroupsStmt(pJson, pObj);
     case QUERY_NODE_SCAN_VGROUPS_STMT:
       return jsonToScanVgroupsStmt(pJson, pObj);
+    case QUERY_NODE_DESCRIBE_STREAM_STMT: {
+      SDescribeStreamStmt* pStmt = pObj;
+      int32_t              code = jsonToNodeObject(pJson, "Create", &pStmt->pCreate);
+      return code ? code : jsonToNodeList(pJson, "ResultCols", &pStmt->pResultCols);
+    }
     case QUERY_NODE_CREATE_STREAM_STMT:
       return jsonToCreateStreamStmt(pJson, pObj);
     case QUERY_NODE_DROP_STREAM_STMT:

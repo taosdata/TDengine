@@ -1123,8 +1123,7 @@ static void resetProjectNullTypeImpl(SNodeList* pProjects) {
   FOREACH(pProj, pProjects) {
     SExprNode* pExpr = (SExprNode*)pProj;
     if (TSDB_DATA_TYPE_NULL == pExpr->resType.type) {
-      pExpr->resType.type = TSDB_DATA_TYPE_VARCHAR;
-      pExpr->resType.bytes = VARSTR_HEADER_SIZE;
+      pExpr->resType = getProjectionResultType(pExpr->resType);
       if (QUERY_NODE_VALUE == nodeType(pExpr)) {
         ((SValueNode*)pExpr)->isNull = true;
       }
