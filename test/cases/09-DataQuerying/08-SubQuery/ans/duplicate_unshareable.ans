@@ -1170,28 +1170,22 @@ QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 8.row ***************************
 QUERY_PLAN:    InitPlan 2
 *************************** 9.row ***************************
-QUERY_PLAN:       -> GroupAggregate (width=4 groups=1 input_order=asc)
-*************************** 10.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4 blocking=1
-*************************** 11.row ***************************
-QUERY_PLAN:             Merge ResBlocks: True
-*************************** 12.row ***************************
-QUERY_PLAN:          -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 13.row ***************************
-QUERY_PLAN:                Output: columns=2 width=12
-*************************** 14.row ***************************
-QUERY_PLAN:                Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 15.row ***************************
-QUERY_PLAN:                Filter: conditions=(`duplicate_unshareable`.`matrix_history`.`v` IS NOT NULL )
-*************************** 16.row ***************************
-QUERY_PLAN:    InitPlan 1
-*************************** 17.row ***************************
 QUERY_PLAN:       -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 18.row ***************************
+*************************** 10.row ***************************
 QUERY_PLAN:             Output: columns=1 width=4
-*************************** 19.row ***************************
+*************************** 11.row ***************************
+QUERY_PLAN:                Time Range: [-9223372036854775808, 9223372036854775807]
+*************************** 12.row ***************************
+QUERY_PLAN:                Filter: conditions=(`duplicate_unshareable`.`matrix_history`.`v` IS NOT NULL )
+*************************** 13.row ***************************
+QUERY_PLAN:    InitPlan 1
+*************************** 14.row ***************************
+QUERY_PLAN:       -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 15.row ***************************
+QUERY_PLAN:             Output: columns=1 width=4
+*************************** 16.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 20.row ***************************
+*************************** 17.row ***************************
 QUERY_PLAN:             Filter: conditions=(`duplicate_unshareable`.`matrix_history`.`v` IS NOT NULL )
 
 taos> explain analyze verbose true select r.v in (select v from matrix_history where v is not null), r.v in (select distinct v from matrix_history where v is not null) from matrix_readings r order by r.ts\G;
@@ -1220,47 +1214,40 @@ QUERY_PLAN:             check_rows=5
 *************************** 13.row ***************************
 QUERY_PLAN:    InitPlan 2
 *************************** 14.row ***************************
-QUERY_PLAN:       -> GroupAggregate ( rows=3 width=4 groups=1 input_order=asc)
-*************************** 15.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4 blocking=1
-*************************** 16.row ***************************
-QUERY_PLAN:             Merge ResBlocks: True
-*************************** 17.row ***************************
-*************************** 18.row ***************************
-QUERY_PLAN:          -> Table Scan on matrix_history ( rows=3 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 19.row ***************************
-QUERY_PLAN:                Output: columns=2 width=12
-*************************** 20.row ***************************
-QUERY_PLAN:                Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 21.row ***************************
-QUERY_PLAN:                Filter: conditions=(`duplicate_unshareable`.`matrix_history`.`v` IS NOT NULL ) efficiency=75.0%
-*************************** 22.row ***************************
-*************************** 23.row ***************************
-QUERY_PLAN:                I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
-*************************** 24.row ***************************
-QUERY_PLAN:
-*************************** 25.row ***************************
-QUERY_PLAN:                   check_rows=4
-*************************** 26.row ***************************
-QUERY_PLAN:    InitPlan 1
-*************************** 27.row ***************************
 QUERY_PLAN:       -> Table Scan on matrix_history ( rows=3 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 28.row ***************************
+*************************** 15.row ***************************
 QUERY_PLAN:             Output: columns=1 width=4
-*************************** 29.row ***************************
+*************************** 16.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 30.row ***************************
+*************************** 17.row ***************************
 QUERY_PLAN:             Filter: conditions=(`duplicate_unshareable`.`matrix_history`.`v` IS NOT NULL ) efficiency=75.0%
-*************************** 31.row ***************************
-*************************** 32.row ***************************
+*************************** 18.row ***************************
+*************************** 19.row ***************************
 QUERY_PLAN:             I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
-*************************** 33.row ***************************
+*************************** 20.row ***************************
 QUERY_PLAN:
-*************************** 34.row ***************************
+*************************** 21.row ***************************
 QUERY_PLAN:                check_rows=4
-*************************** 35.row ***************************
+*************************** 22.row ***************************
+QUERY_PLAN:    InitPlan 1
+*************************** 23.row ***************************
+QUERY_PLAN:       -> Table Scan on matrix_history ( rows=3 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 24.row ***************************
+QUERY_PLAN:             Output: columns=1 width=4
+*************************** 25.row ***************************
+QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+*************************** 26.row ***************************
+QUERY_PLAN:             Filter: conditions=(`duplicate_unshareable`.`matrix_history`.`v` IS NOT NULL ) efficiency=75.0%
+*************************** 27.row ***************************
+*************************** 28.row ***************************
+QUERY_PLAN:             I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
+*************************** 29.row ***************************
 QUERY_PLAN:
-*************************** 36.row ***************************
+*************************** 30.row ***************************
+QUERY_PLAN:                check_rows=4
+*************************** 31.row ***************************
+QUERY_PLAN:
+*************************** 32.row ***************************
 QUERY_PLAN:
 
 taos> select k in (select count(*) from matrix_history interval(1s)), k in (select count(*) from matrix_history interval(2s)) from matrix_readings order by ts;
@@ -3090,7 +3077,7 @@ QUERY_PLAN:    InitPlan 1
 *************************** 9.row ***************************
 QUERY_PLAN:       -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 10.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4
+QUERY_PLAN:             Output: columns=1 width=4 limit=1
 *************************** 11.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 12.row ***************************
@@ -3124,7 +3111,7 @@ QUERY_PLAN:    InitPlan 1
 *************************** 14.row ***************************
 QUERY_PLAN:       -> Table Scan on matrix_history ( rows=0 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 15.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4
+QUERY_PLAN:             Output: columns=1 width=4 limit=1
 *************************** 16.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 17.row ***************************
@@ -3170,7 +3157,7 @@ QUERY_PLAN:    InitPlan 1
 *************************** 9.row ***************************
 QUERY_PLAN:       -> Table Scan on matrix_history (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 10.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4
+QUERY_PLAN:             Output: columns=1 width=4 limit=1
 *************************** 11.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 12.row ***************************
@@ -3204,7 +3191,7 @@ QUERY_PLAN:    InitPlan 1
 *************************** 14.row ***************************
 QUERY_PLAN:       -> Table Scan on matrix_history ( rows=0 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 15.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4
+QUERY_PLAN:             Output: columns=1 width=4 limit=1
 *************************** 16.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 17.row ***************************
@@ -3748,7 +3735,7 @@ QUERY_PLAN:             Merge ResBlocks: True
 *************************** 13.row ***************************
 QUERY_PLAN:          -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 14.row ***************************
-QUERY_PLAN:                Output: columns=3 width=16
+QUERY_PLAN:                Output: columns=3 width=16 limit=1
 *************************** 15.row ***************************
 QUERY_PLAN:                Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 16.row ***************************
@@ -3791,7 +3778,7 @@ QUERY_PLAN:             Merge ResBlocks: True
 *************************** 19.row ***************************
 QUERY_PLAN:          -> Table Scan on matrix_history ( rows=1 columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 20.row ***************************
-QUERY_PLAN:                Output: columns=3 width=16
+QUERY_PLAN:                Output: columns=3 width=16 limit=1
 *************************** 21.row ***************************
 QUERY_PLAN:                Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 22.row ***************************
@@ -3845,7 +3832,7 @@ QUERY_PLAN:             Merge ResBlocks: True
 *************************** 13.row ***************************
 QUERY_PLAN:          -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 14.row ***************************
-QUERY_PLAN:                Output: columns=3 width=16
+QUERY_PLAN:                Output: columns=3 width=16 limit=1
 *************************** 15.row ***************************
 QUERY_PLAN:                Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 16.row ***************************
@@ -3888,7 +3875,7 @@ QUERY_PLAN:             Merge ResBlocks: True
 *************************** 19.row ***************************
 QUERY_PLAN:          -> Table Scan on matrix_history ( rows=1 columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 20.row ***************************
-QUERY_PLAN:                Output: columns=3 width=16
+QUERY_PLAN:                Output: columns=3 width=16 limit=1
 *************************** 21.row ***************************
 QUERY_PLAN:                Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 22.row ***************************
@@ -4030,7 +4017,7 @@ QUERY_PLAN:       Correlated Scalar Subquery (template: 2, stage: Projection, ty
 *************************** 3.row ***************************
 QUERY_PLAN:          Param 0: scope 1, block 0, slot 1
 *************************** 4.row ***************************
-QUERY_PLAN:          Input Rows: 0, Calls: 0, Time: ms
+QUERY_PLAN:          Input Rows: 0, Calls: 0, Time: 0.000 ms
 *************************** 5.row ***************************
 QUERY_PLAN:          Subquery Plan
 *************************** 6.row ***************************

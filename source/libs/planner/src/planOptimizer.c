@@ -49,6 +49,7 @@
 #define OPTIMIZE_FLAG_FQ_PUSHDOWN     OPTIMIZE_FLAG_MASK(7)
 #define OPTIMIZE_FLAG_LAST_SMA_NOTNULL OPTIMIZE_FLAG_MASK(8)
 #define OPTIMIZE_FLAG_FQ_UNIQUE_LOCAL OPTIMIZE_FLAG_MASK(10)
+#define OPTIMIZE_FLAG_FQ_SUBQ_PREPROC OPTIMIZE_FLAG_MASK(11)
 
 #define OPTIMIZE_FLAG_SET_MASK(val, mask)   (val) |= (mask)
 #define OPTIMIZE_FLAG_CLEAR_MASK(val, mask) (val) &= (~(mask))
@@ -86,6 +87,7 @@ static int32_t fqPushdownOptimize(SOptimizeContext* pCxt, SLogicSubplan* pLogicS
 static int32_t fqInterpOptimize(SOptimizeContext* pCxt, SLogicSubplan* pLogicSubplan);
 static int32_t fqUnionAllOptimize(SOptimizeContext* pCxt, SLogicSubplan* pLogicSubplan);
 static int32_t fqUnionDeduplicateOptimize(SOptimizeContext* pCxt, SLogicSubplan* pLogicSubplan);
+static int32_t fqSubqueryPreprocessOptimize(SOptimizeContext* pCxt, SLogicSubplan* pLogicSubplan);
 static SLogicNode* fqFirstChild(const SLogicNode* pNode);
 static SScanLogicNode* fqFindExternalLogicLeafScan(SLogicNode* pNode);
 static SNode* findDepScanCol(SScanLogicNode* pScan, SColumnNode* pCol);
@@ -10769,8 +10771,7 @@ static bool splitCacheLastFuncOptCanRegroup(const SLogicNode* pNode) {
   return true;
 }
 
-static EDealRes splitCacheLastFuncOptCheckGroupKey(SNode* pNode,
-                                                 void* pContext) {
+static EDealRes checkDeterministicFunction(SNode* pNode, void* pContext) {
   if (nodeType(pNode) != QUERY_NODE_FUNCTION) {
     return DEAL_RES_CONTINUE;
   }
@@ -10811,8 +10812,7 @@ static bool splitCacheLastFuncOptMayBeOptimized(SLogicNode* pNode, void* pCtx) {
       return false;
     }
     bool deterministic = true;
-    nodesWalkExprs(pScan->pGroupTags, splitCacheLastFuncOptCheckGroupKey,
-                   &deterministic);
+    nodesWalkExprs(pScan->pGroupTags, checkDeterministicFunction, &deterministic);
     if (!deterministic) return false;
     bool hasCachedFunction = false;
     SNode* pFunc = NULL;
@@ -20173,6 +20173,7 @@ static const SOptimizeRule optimizeRuleSet[] = {
   {.pName = "FqInterp",                   .optimizeFunc = fqInterpOptimize},
   {.pName = "FqUnionAll",                 .optimizeFunc = fqUnionAllOptimize},
   {.pName = "FqUnionDedup",               .optimizeFunc = fqUnionDeduplicateOptimize},
+  {.pName = "FqSubqueryPreprocess",       .optimizeFunc = fqSubqueryPreprocessOptimize},
   {.pName = "JoinCondOptimize",           .optimizeFunc = joinCondOptimize},
   {.pName = "JoinMatchRange",             .optimizeFunc = joinRangeOptimize},
   {.pName = "AsofJoinCondOptimize",       .optimizeFunc = asofJoinCondOptimize},
@@ -28986,16 +28987,11 @@ static int32_t fqUnionAllOptimize(SOptimizeContext* pCxt, SLogicSubplan* pLogicS
     if (TSDB_CODE_SUCCESS != code) return code;
   }
 
-  // Destroy non-representative branch subtrees.
-  // Their FedScans' remote plans were transferred to the UNION ALL container,
-  // so set pRemoteLogicPlan=NULL before destroy to avoid double-free.
+  // The UNION owns cloned remote branches. Destroy the originals with their scans.
   SNode* pB = NULL;
   FOREACH(pB, pSetOp->node.pChildren) {
     SScanLogicNode* pScan = fqGetWholePushBranchScan((SLogicNode*)pB);
     if (pScan == pRepScan) continue;  // rep scan is being reused, not destroyed
-    if (pScan != NULL) {
-      pScan->pRemoteLogicPlan = NULL;  // already transferred to pUnion
-    }
     nodesDestroyNode(pB);
   }
   // Clear pSetOp children (already destroyed above, rep scan detached)
@@ -29167,12 +29163,11 @@ static int32_t fqUnionDeduplicateOptimize(SOptimizeContext* pCxt, SLogicSubplan*
     if (TSDB_CODE_SUCCESS != code) return code;
   }
 
-  // Destroy non-representative branch subtrees
+  // The UNION owns cloned remote branches. Destroy the originals with their scans.
   SNode* pB = NULL;
   FOREACH(pB, pDedup->node.pChildren) {
     SScanLogicNode* pScan = fqGetWholePushBranchScan((SLogicNode*)pB);
     if (pScan == pRepScan) continue;
-    if (pScan != NULL) pScan->pRemoteLogicPlan = NULL;
     nodesDestroyNode(pB);
   }
   nodesClearList(pDedup->node.pChildren);
@@ -30073,4 +30068,283 @@ _return:
     planError("%s failed since %s", __func__, tstrerror(code));
   }
   return code;
+}
+
+static SLogicNode* subqueryOnlyChild(SLogicNode* node) {
+  return LIST_LENGTH(node->pChildren) == 1 ? (SLogicNode*)nodesListGetNode(node->pChildren, 0) : NULL;
+}
+
+static bool subqueryCanIgnoreProjectOrder(SLogicNode* node) {
+  if (!node || nodeType(node) != QUERY_NODE_LOGIC_PLAN_PROJECT || node->pConditions) return false;
+  SProjectLogicNode* project = (SProjectLogicNode*)node;
+  if (project->timeAlignProject) return false;
+  // A seeded RAND or a UDF can produce a different value for a row when its input order changes.
+  bool deterministic = true;
+  nodesWalkExprs(project->pProjections, checkDeterministicFunction, &deterministic);
+  return deterministic;
+}
+
+// Bypass grouping only when the projection's column references resolve directly against the input.
+static bool subqueryCanDropDistinct(SLogicNode* node, SLogicNode* child) {
+  SAggLogicNode* agg = (SAggLogicNode*)node;
+  SLogicNode* parent = node->pParent;
+  if (!subqueryCanIgnoreProjectOrder(parent) || LIST_LENGTH(agg->pAggFuncs) ||
+      !LIST_LENGTH(agg->pGroupKeys)) return false;
+  SNode* key;
+  FOREACH(key, agg->pGroupKeys) {
+    if (nodeType(key) != QUERY_NODE_GROUPING_SET) return false;
+    SNodeList* keys = ((SGroupingSetNode*)key)->pParameterList;
+    if (LIST_LENGTH(keys) != 1 || nodeType(nodesListGetNode(keys, 0)) != QUERY_NODE_COLUMN) return false;
+  }
+  SNode* ref;
+  FOREACH(ref, ((SProjectLogicNode*)parent)->pProjections) {
+    if (nodeType(ref) != QUERY_NODE_COLUMN) return false;
+    bool found = false;
+    SNode* target;
+    FOREACH(target, child->pTargets) {
+      const SColumnNode* column = (const SColumnNode*)ref;
+      if (nodeType(target) == QUERY_NODE_COLUMN && nodesEqualNode(ref, target) &&
+          planSubqueryTypeEqual(column->node.resType, ((SExprNode*)target)->resType) && (column->projRefIdx <= 0 ||
+          column->projRefIdx == ((const SExprNode*)target)->projIdx)) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) return false;
+  }
+  return true;
+}
+
+// A set operation aligns its operands by ordinal. Keep the widened schema and output aliases.
+static int32_t subqueryRewriteUnion(SLogicSubplan* subplan, SAggLogicNode* agg) {
+  SLogicNode* node = &agg->node;
+  SNode* operand;
+  FOREACH(operand, node->pChildren) {
+    SNodeList* targets = ((SLogicNode*)operand)->pTargets;
+    if (LIST_LENGTH(targets) != LIST_LENGTH(node->pTargets) ||
+        LIST_LENGTH(targets) != LIST_LENGTH(agg->pGroupKeys)) return 0;
+    SNode* branch;
+    SNode* target;
+    FORBOTH(branch, targets, target, node->pTargets) {
+      if (!planSubqueryTypeEqual(((SExprNode*)branch)->resType, ((SExprNode*)target)->resType)) return 0;
+    }
+  }
+  SProjectLogicNode* project = NULL;
+  int32_t code = nodesMakeNode(QUERY_NODE_LOGIC_PLAN_PROJECT, (SNode**)&project);
+  if (code) return code;
+  project->ignoreGroupId = true;
+  project->isSetOpProj = true;
+  project->node.precision = node->precision;
+  project->node.requireDataOrder = DATA_ORDER_LEVEL_NONE;
+  project->node.resultDataOrder = DATA_ORDER_LEVEL_NONE;
+  SNode* key;
+  FOREACH(key, agg->pGroupKeys) {
+    SNode* expr = key;
+    if (nodeType(key) == QUERY_NODE_GROUPING_SET) {
+      SNodeList* keys = ((SGroupingSetNode*)key)->pParameterList;
+      if (LIST_LENGTH(keys) != 1) goto cleanup;
+      expr = nodesListGetNode(keys, 0);
+    }
+    if (nodeType(expr) != QUERY_NODE_COLUMN) goto cleanup;
+    SNode* copy = NULL;
+    code = nodesCloneNode(expr, &copy);
+    if (code) goto cleanup;
+    code = nodesListMakeStrictAppend(&project->pProjections, copy);
+    if (code) goto cleanup;
+  }
+  code = replaceLogicNode(subplan, node, &project->node);
+  if (code) goto cleanup;
+  TSWAP(project->node.pChildren, node->pChildren);
+  TSWAP(project->node.pTargets, node->pTargets);
+  FOREACH(operand, project->node.pChildren) {
+    ((SLogicNode*)operand)->pParent = &project->node;
+  }
+  nodesDestroyNode((SNode*)agg);
+  return 0;
+
+cleanup:
+  nodesDestroyNode((SNode*)project);
+  return code;
+}
+
+static int32_t subqueryRemoveNode(SLogicSubplan* subplan, SLogicNode* node, SLogicNode* child) {
+  bool isRoot = node == subplan->pNode;
+  int32_t code = replaceLogicNode(subplan, node, child);
+  if (code) return code;
+  if (isRoot) {
+    TSWAP(node->pTargets, child->pTargets);
+    if (node->pLimit) TSWAP(node->pLimit, child->pLimit);
+  }
+  NODES_CLEAR_LIST(node->pChildren);
+  nodesDestroyNode((SNode*)node);
+  return 0;
+}
+
+// Preserve vnode-local aggregation for general membership over distributed supertables.
+static bool subqueryHasDistributedScan(SLogicNode* node) {
+  if (nodeType(node) == QUERY_NODE_LOGIC_PLAN_SCAN) {
+    const SScanLogicNode* scan = (const SScanLogicNode*)node;
+    return scan->tableType == TSDB_SUPER_TABLE &&
+           (scan->needSplit || (scan->pVgroupList && scan->pVgroupList->numOfVgroups > 1));
+  }
+  SNode* child;
+  FOREACH(child, node->pChildren) {
+    if (subqueryHasDistributedScan((SLogicNode*)child)) return true;
+  }
+  return false;
+}
+
+int32_t planPreprocessSubqueryLogic(SPlanContext* pCxt, SLogicSubplan* subplan, ESubQueryType type) {
+  bool exists = type == E_SUB_QUERY_ROWNUM;
+  if ((!exists && !subqueryCanPreprocessColumn(type) && type != E_SUB_QUERY_ROW) ||
+      !subplan || subplan->pushedDown || pCxt->streamCxt.isCalc || pCxt->streamCxt.isTrigger ||
+      pCxt->streamCxt.isVtableCalc) return 0;
+  SLogicNode* root = subplan->pNode;
+  if (!root || root->pSlimit) return 0;
+  // Federation builds the remote SQL from this subtree later in optimizeLogicPlan().
+  if (nodeHasExternalScan(root)) return 0;
+  SLimitNode* limit = (SLimitNode*)root->pLimit;
+  if (limit && (!exists || !limit->limit || limit->limit->datum.i == 0)) return 0;
+
+  bool keepOrder = limit && limit->offset && limit->offset->datum.i > 0;
+  SLogicNode* node = root;
+  if (!keepOrder && subqueryCanIgnoreProjectOrder(node)) {
+    node = subqueryOnlyChild(node);
+    // The parser wraps an inequality quantifier in a min/max + _has_null aggregate.
+    if (type == E_SUB_QUERY_ROW && node && nodeType(node) == QUERY_NODE_LOGIC_PLAN_AGG &&
+        !node->pConditions && !node->pLimit && !node->pSlimit) {
+      node = subqueryOnlyChild(node);
+      if (subqueryCanIgnoreProjectOrder(node) && !node->pLimit && !node->pSlimit) node = subqueryOnlyChild(node);
+    }
+  }
+  if (!keepOrder && node && !node->pSlimit && !node->pConditions &&
+      nodeType(node) == QUERY_NODE_LOGIC_PLAN_SORT && subqueryOnlyChild(node)) {
+    SLogicNode* child = subqueryOnlyChild(node);
+    // A sorted UNION places the outer LIMIT on the sort itself. Carry that limit to its input
+    // only for EXISTS, where any row witnesses existence, and preserve limits in nested queries.
+    if (!node->pLimit || (exists && node == root && !child->pLimit && !child->pSlimit)) {
+      int32_t code = subqueryRemoveNode(subplan, node, child);
+      if (code) return code;
+      node = child;
+    }
+  }
+  if (!keepOrder && node && !node->pLimit && !node->pSlimit && !node->pConditions &&
+      nodeType(node) == QUERY_NODE_LOGIC_PLAN_AGG) {
+    if ((type == E_SUB_QUERY_COLUMN_DEDUP || type == E_SUB_QUERY_COLUMN_IN_TRUE_ONLY ||
+         type == E_SUB_QUERY_COLUMN_NOT_IN_TRUE_ONLY) && subqueryHasDistributedScan(node)) return 0;
+    SAggLogicNode* agg = (SAggLogicNode*)node;
+    SLogicNode* child = subqueryOnlyChild(node);
+    int32_t code = 0;
+    if (child && subqueryCanDropDistinct(node, child)) {
+      code = subqueryRemoveNode(subplan, node, child);
+    } else if (LIST_LENGTH(node->pChildren) >= 2 && !LIST_LENGTH(agg->pAggFuncs) && LIST_LENGTH(agg->pGroupKeys)) {
+      code = subqueryRewriteUnion(subplan, agg);
+    }
+    if (code) return code;
+  }
+  if (!exists) return 0;
+  if (limit) {
+    if (limit->limit->datum.i > 1) limit->limit->datum.i = 1;
+    return 0;
+  }
+  int32_t code = nodesMakeNode(QUERY_NODE_LIMIT, &subplan->pNode->pLimit);
+  if (code) return code;
+  limit = (SLimitNode*)subplan->pNode->pLimit;
+  return nodesMakeValueNodeFromInt64(1, (SNode**)&limit->limit);
+}
+
+// EXISTS only needs a witness. Preserve the input set selected by an explicit offset.
+static int32_t subqueryLimitOne(SLogicNode* root) {
+  if (root->pSlimit) return 0;
+  SLimitNode* limit = (SLimitNode*)root->pLimit;
+  if (limit) {
+    if (limit->limit && limit->limit->datum.i > 1) limit->limit->datum.i = 1;
+    return 0;
+  }
+  int32_t code = nodesMakeNode(QUERY_NODE_LIMIT, &root->pLimit);
+  if (code) return code;
+  return nodesMakeValueNodeFromInt64(1, (SNode**)&((SLimitNode*)root->pLimit)->limit);
+}
+
+static int32_t fqSubqueryPreprocessOptimize(SOptimizeContext* ctx, SLogicSubplan* subplan) {
+  SPlanContext* plan = ctx->pPlanCxt;
+  SLogicNode* root = subplan->pNode;
+  if (!root || !plan || plan->subqueryIndex < 0 || subplan->pushedDown || plan->streamCxt.isCalc ||
+      plan->streamCxt.isTrigger || plan->streamCxt.isVtableCalc ||
+      OPTIMIZE_FLAG_TEST_MASK(root->optimizedFlag, OPTIMIZE_FLAG_FQ_SUBQ_PREPROC)) return 0;
+  int32_t type = E_SUB_QUERY_NOT_SET;
+  nodesGetSubQType(plan->pAstRoot, &type);
+  bool exists = type == E_SUB_QUERY_ROWNUM;
+  if ((!exists && !subqueryCanPreprocessColumn(type) && type != E_SUB_QUERY_ROW) || !nodeHasExternalScan(root)) return 0;
+  // A top-level local sort left behind by FqUnionDedup only orders witnesses. Remove
+  // it before considering remote LIMIT, and leave OFFSET or any residual filter local.
+  if (exists && nodeType(root) == QUERY_NODE_LOGIC_PLAN_SORT && !root->pSlimit && !root->pConditions) {
+    SLimitNode* outer = (SLimitNode*)root->pLimit;
+    SLogicNode* child = subqueryOnlyChild(root);
+    if ((!outer || (outer->limit && outer->limit->datum.i > 0 && (!outer->offset || !outer->offset->datum.i))) &&
+        child && nodeType(child) == QUERY_NODE_LOGIC_PLAN_SCAN && !child->pLimit && !child->pSlimit &&
+        !child->pConditions && ((SScanLogicNode*)child)->scanType == SCAN_TYPE_EXTERNAL &&
+        ((SScanLogicNode*)child)->pRemoteLogicPlan) {
+      int32_t code = subqueryRemoveNode(subplan, root, child);
+      if (code) return code;
+      // The outer positive limit can now be replaced by a single witness.
+      nodesDestroyNode(child->pLimit);
+      child->pLimit = NULL;
+      root = child;
+    }
+  }
+  OPTIMIZE_FLAG_SET_MASK(root->optimizedFlag, OPTIMIZE_FLAG_FQ_SUBQ_PREPROC);
+  if (root->pSlimit) return 0;
+  SScanLogicNode* scan = nodeType(root) == QUERY_NODE_LOGIC_PLAN_SCAN ? (SScanLogicNode*)root : NULL;
+  if (!scan || scan->scanType != SCAN_TYPE_EXTERNAL || !scan->pRemoteLogicPlan || root->pConditions || root->pLimit) {
+    return exists ? subqueryLimitOne(root) : 0;
+  }
+  SLogicNode* remote = (SLogicNode*)scan->pRemoteLogicPlan;
+  SLimitNode* limit = (SLimitNode*)remote->pLimit;
+  if (remote->pSlimit || (limit && (!exists || !limit->limit || !limit->limit->datum.i))) return 0;
+  bool keepOrder = limit && limit->offset && limit->offset->datum.i > 0;
+  SLogicSubplan tree = {.pNode = remote};
+  SLogicNode* node = remote;
+  if (!keepOrder && subqueryCanIgnoreProjectOrder(node) && subqueryOnlyChild(node)) {
+    node = subqueryOnlyChild(node);
+    if (type == E_SUB_QUERY_ROW && nodeType(node) == QUERY_NODE_LOGIC_PLAN_AGG && !node->pConditions &&
+        !node->pLimit && !node->pSlimit) {
+      node = subqueryOnlyChild(node);
+      if (subqueryCanIgnoreProjectOrder(node) && !node->pLimit && !node->pSlimit) node = subqueryOnlyChild(node);
+    }
+  }
+  if (!keepOrder && node && nodeType(node) == QUERY_NODE_LOGIC_PLAN_SORT && !node->pSlimit && !node->pConditions) {
+    SLogicNode* child = subqueryOnlyChild(node);
+    if (child && (!node->pLimit || (exists && node == remote && !child->pLimit && !child->pSlimit))) {
+      int32_t code = subqueryRemoveNode(&tree, node, child);
+      if (code) return code;
+      scan->pRemoteLogicPlan = (SNode*)tree.pNode;
+      node = child;
+      fqSyncScanOrderFromRemotePkSort(scan);
+    }
+  }
+  if (!exists) return 0;
+  if (!keepOrder && node && !node->pConditions && !node->pSlimit && (!node->pLimit || node == tree.pNode)) {
+    if (nodeType(node) == QUERY_NODE_LOGIC_PLAN_PROJECT && ((SProjectLogicNode*)node)->isSetOpProj) {
+      ((SProjectLogicNode*)node)->isUnionDedup = false;
+    } else if (nodeType(node) == QUERY_NODE_LOGIC_PLAN_AGG && subqueryOnlyChild(node) &&
+               !node->pLimit && subqueryCanDropDistinct(node, subqueryOnlyChild(node))) {
+      int32_t code = subqueryRemoveNode(&tree, node, subqueryOnlyChild(node));
+      if (code) return code;
+    }
+  }
+  remote = tree.pNode;
+  scan->pRemoteLogicPlan = (SNode*)remote;
+  const SExtSourceCapability* cap = scan->pExtTableNode ? &((SExtTableNode*)scan->pExtTableNode)->capability
+                                                        : ctx->pExtCapability;
+  if (!cap || extCapShouldUseBaseline(cap, ctx->pSessionOverlay)) return subqueryLimitOne(root);
+  int32_t code = subqueryLimitOne(remote);
+  if (code) return code;
+  if (!fqLayerLimitPushable(remote, cap, ctx->pSessionOverlay)) {
+    // Apply a newly introduced row limit locally when the dialect only supports per-branch
+    // or per-series LIMIT. An existing offset remains at its original evaluation level.
+    if (!keepOrder) TSWAP(root->pLimit, remote->pLimit);
+    return subqueryLimitOne(root);
+  }
+  return 0;
 }

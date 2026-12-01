@@ -156,7 +156,7 @@ select r.v <> all (select v from matrix_history where k = 1 union all select v f
 explain verbose true select r.v <> all (select v from matrix_history where k = 1 union all select v from matrix_history where k = 2), r.v not in (select v from matrix_history where k = 1 union all select v from matrix_history where k = 2) from matrix_readings r order by r.ts\G;
 explain analyze verbose true select r.v <> all (select v from matrix_history where k = 1 union all select v from matrix_history where k = 2), r.v not in (select v from matrix_history where k = 1 union all select v from matrix_history where k = 2) from matrix_readings r order by r.ts\G;
 select r.v in (select v from matrix_history), r.v = all (select v from matrix_history), r.v <> any (select v from matrix_history) from matrix_readings r order by r.ts;
-# Expected InitPlans 1, correlated templates 0.
+# Expected InitPlans 2, correlated templates 0.
 explain verbose true select r.v in (select v from matrix_history), r.v = all (select v from matrix_history), r.v <> any (select v from matrix_history) from matrix_readings r order by r.ts\G;
 explain analyze verbose true select r.v in (select v from matrix_history), r.v = all (select v from matrix_history), r.v <> any (select v from matrix_history) from matrix_readings r order by r.ts\G;
 

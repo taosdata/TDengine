@@ -345,6 +345,10 @@ static bool subqueryJoinEqual(const SJoinTableNode* a, const SJoinTableNode* b, 
   return true;
 }
 
+static bool subqueryIsMembershipType(ESubQueryType type) {
+  return type == E_SUB_QUERY_COLUMN || subqueryCanPreprocessColumn(type);
+}
+
 static bool subquerySelectEqual(const SSelectStmt* a, const SSelectStmt* b) {
   // Each SELECT owns its bindings. Never resolve a column in an enclosing scope.
   const SSubqueryCompareContext scope = {.pLeftFrom = a->pFromTable, .pRightFrom = b->pFromTable};
@@ -360,7 +364,7 @@ static bool subquerySelectEqual(const SSelectStmt* a, const SSelectStmt* b) {
   // Translation has lowered quantified membership to IN/NOT IN operators.
   // The original ANY/ALL spelling does not change the produced column set;
   // consumer compatibility is checked separately before this comparison.
-  if (a->subQType != E_SUB_QUERY_COLUMN) {
+  if (!subqueryIsMembershipType(a->subQType)) {
     SUBQUERY_COMPARE_SCALAR(quantify);
   }
   SUBQUERY_COMPARE_SCALAR(isDistinct);
@@ -459,7 +463,7 @@ static bool subquerySetOperatorEqual(const SSetOperator* a, const SSetOperator* 
   }
   SUBQUERY_COMPARE_SCALAR(opType);
   SUBQUERY_COMPARE_SCALAR(subQType);
-  if (a->subQType != E_SUB_QUERY_COLUMN) {
+  if (!subqueryIsMembershipType(a->subQType)) {
     SUBQUERY_COMPARE_SCALAR(quantify);
   }
   SUBQUERY_COMPARE_SCALAR(precision);
@@ -633,6 +637,7 @@ bool planSubqueryCanShare(const SNode* a, const SNode* b) {
   } else {
     return false;
   }
+  if (subqueryCanPreprocessColumn(subQType)) return subqueryNodeEqual(a, b, NULL);
   switch (subQType) {
     case E_SUB_QUERY_SCALAR:
     case E_SUB_QUERY_COLUMN:

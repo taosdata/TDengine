@@ -863,6 +863,28 @@ TEST(CorrelationContractTest, RemoteInputAliasCannotHideCorrelationInsideParentF
   }
 }
 
+TEST(CorrelationContractTest, MembershipModesRoundTripInJsonAndTlv) {
+  static_assert(E_SUB_QUERY_COLUMN == 2 && E_SUB_QUERY_COLUMN_DEDUP == 7, "legacy subquery wire values");
+  static_assert(E_SUB_QUERY_COLUMN_DEDUP_SAT == 8 && E_SUB_QUERY_COLUMN_NEG_ANY_TRUE_ONLY == 14,
+                "appended subquery wire values");
+  for (int mode = 8; mode <= 14; ++mode) {
+    NodePtr plan = makeNode(QUERY_NODE_PHYSICAL_PLAN);
+    reinterpret_cast<SQueryPlan*>(plan.get())->subQType = static_cast<ESubQueryType>(mode);
+    for (bool json : {true, false}) {
+      SNode* node = nullptr;
+      if (json) {
+        auto encoded = saveJson(plan.get());
+        ASSERT_EQ(0, nodesStringToNode(encoded.c_str(), &node));
+      } else {
+        auto encoded = saveMsg(plan.get());
+        ASSERT_EQ(0, nodesMsgToNode(encoded.data(), encoded.size(), &node));
+      }
+      NodePtr decoded(node, nodesDestroyNode);
+      EXPECT_EQ(mode, reinterpret_cast<SQueryPlan*>(node)->subQType);
+    }
+  }
+}
+
 TEST(CorrelationContractTest, QueryPlanRoundTripKeepsTemplatesSeparateFromJobs) {
   NodePtr plan = makeNode(QUERY_NODE_PHYSICAL_PLAN);
   auto* pPlan = reinterpret_cast<SQueryPlan*>(plan.get());
