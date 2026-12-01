@@ -826,7 +826,8 @@ int32_t checkAndMergeSVgroupDataCxtByTbname(STableDataCxt* pTbCtx, SVgroupDataCx
       code = tRowSortWithBlob(pTbCtx->pData->aRowP, pTbCtx->pSchema, pTbCtx->pData->pBlobSet);
       TAOS_CHECK_RETURN(code);
 
-      code = tRowMergeWithBlob(pTbCtx->pData->aRowP, pTbCtx->pSchema, pTbCtx->pData->pBlobSet, 0);
+      code = tRowMergeWithBlob(pTbCtx->pData->aRowP, pTbCtx->pSchema, pTbCtx->pData->pBlobSet, 0,
+                               pTbCtx->pData->pRowArena);
       TAOS_CHECK_RETURN(code);
     }
     int32_t aRowPSize = taosArrayGetSize(pTbCtx->pData->aRowP);
@@ -844,7 +845,10 @@ int32_t checkAndMergeSVgroupDataCxtByTbname(STableDataCxt* pTbCtx, SVgroupDataCx
       code = tRowSort(*rowP);
       TAOS_CHECK_RETURN(code);
 
-      code = tRowMerge(*rowP, pTbCtx->pSchema, 0);
+      // *rowP belongs to the batch submitted the first time this table was seen, so its rows are
+      // not owned by pTbCtx: pass no arena and let the replaced duplicates be freed individually.
+      // This is only the stmt2 path, which never builds rows in an arena.
+      code = tRowMerge(*rowP, pTbCtx->pSchema, 0, NULL);
       TAOS_CHECK_RETURN(code);
     }
   
@@ -868,8 +872,11 @@ int32_t checkAndMergeSVgroupDataCxtByTbname(STableDataCxt* pTbCtx, SVgroupDataCx
     return terrno;
   }
   SArray* pRows = pTbCtx->pData->aRowP;
-  // The submit request owns these resources even if a later hash update fails.
+  // The submit request owns these resources even if a later hash update fails. The arena goes with
+  // the rows it carries, so it must be handed over here as well instead of being freed with the
+  // context that is torn down later.
   pTbCtx->pData->aRowP = NULL;
+  pTbCtx->pData->pRowArena = NULL;
   pTbCtx->pData->pCreateTbReq = NULL;
 
   if (pTbCtx->hasBlob) {
@@ -913,7 +920,7 @@ int32_t insAppendStmtTableDataCxt(SHashObj* pAllVgHash, STableColsData* pTbData,
     code = tRowSort(pTbCtx->pData->aRowP);
   }
   if (code == TSDB_CODE_SUCCESS && (!pTbCtx->ordered || pTbCtx->duplicateTs)) {
-    code = tRowMerge(pTbCtx->pData->aRowP, pTbCtx->pSchema, 0);
+    code = tRowMerge(pTbCtx->pData->aRowP, pTbCtx->pSchema, 0, pTbCtx->pData->pRowArena);
   }
 
   if (TSDB_CODE_SUCCESS != code) {
@@ -1018,14 +1025,15 @@ int32_t insAppendStmt2TableDataCxt(SHashObj* pAllVgHash, STableColsData* pTbData
       code = tRowSort(pTbCtx->pData->aRowP);
     }
     if (code == TSDB_CODE_SUCCESS && (!pTbData->isOrdered || pTbData->isDuplicateTs)) {
-      code = tRowMerge(pTbCtx->pData->aRowP, pTbCtx->pSchema, PREFER_NON_NULL);
+      code = tRowMerge(pTbCtx->pData->aRowP, pTbCtx->pSchema, PREFER_NON_NULL, pTbCtx->pData->pRowArena);
     }
   } else {
     if (!pTbData->isOrdered) {
       code = tRowSortWithBlob(pTbCtx->pData->aRowP, pTbCtx->pSchema, pTbCtx->pData->pBlobSet);
     }
     if (code == TSDB_CODE_SUCCESS && (!pTbData->isOrdered || pTbData->isDuplicateTs)) {
-      code = tRowMergeWithBlob(pTbCtx->pData->aRowP, pTbCtx->pSchema, pTbCtx->pData->pBlobSet, 0);
+      code = tRowMergeWithBlob(pTbCtx->pData->aRowP, pTbCtx->pSchema, pTbCtx->pData->pBlobSet, 0,
+                               pTbCtx->pData->pRowArena);
     }
   }
 
@@ -1183,14 +1191,16 @@ int32_t insMergeTableDataCxt(SHashObj* pTableHash, SArray** pVgDataBlocks, bool 
           code = tRowSort(pTableCxt->pData->aRowP);
         }
         if (code == TSDB_CODE_SUCCESS && (!pTableCxt->ordered || pTableCxt->duplicateTs)) {
-          code = tRowMerge(pTableCxt->pData->aRowP, pTableCxt->pSchema, PREFER_NON_NULL);
+          code = tRowMerge(pTableCxt->pData->aRowP, pTableCxt->pSchema, PREFER_NON_NULL,
+                           pTableCxt->pData->pRowArena);
         }
       } else {
         if (!pTableCxt->ordered) {
           code = tRowSortWithBlob(pTableCxt->pData->aRowP, pTableCxt->pSchema, pTableCxt->pData->pBlobSet);
         }
         if (code == TSDB_CODE_SUCCESS && (!pTableCxt->ordered || pTableCxt->duplicateTs)) {
-          code = tRowMergeWithBlob(pTableCxt->pData->aRowP, pTableCxt->pSchema, pTableCxt->pData->pBlobSet, 0);
+          code = tRowMergeWithBlob(pTableCxt->pData->aRowP, pTableCxt->pSchema, pTableCxt->pData->pBlobSet, 0,
+                                   pTableCxt->pData->pRowArena);
         }
       }
     }

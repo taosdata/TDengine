@@ -17,8 +17,9 @@ import os
 import platform
 import tempfile
 import time
+from contextlib import closing
 
-from new_test_framework.utils import tdLog, tdSql, etool
+from new_test_framework.utils import tdLog, tdSql, etool, TDSql
 
 
 def _write_bom_csv(src_path, bom):
@@ -175,3 +176,261 @@ class TestInsertFromCsv:
         self.do_ntb_import_csv_with_utf8_bom()
         self.do_ntb_import_csv_with_unsupported_bom()
 
+    def do_stb_import_csv_with_many_tags(self):
+        database = "test_insert_csv_many_tags"
+        tags = ",".join(f"t{i} int" for i in range(128))
+        tag_names = ",".join(f"t{i}" for i in range(128))
+        tag_values = ",".join("NULL" if i == 1 else str(i) for i in range(128))
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".csv", encoding="utf-8", delete=False) as csv_file:
+            csv_file.write(f'"d1",1700000000000,10,{tag_values}\n')
+            csv_file.write(f'"d1",1700000000001,11,{tag_values}\n')
+            csv_file.write(f'"d2",1700000000002,12,{tag_values}\n')
+            csv_path = csv_file.name.replace("\\", "/")
+        try:
+            tdSql.execute(f"drop database if exists {database}")
+            tdSql.execute(f"create database {database} keep 3650")
+            tdSql.execute(f"create stable {database}.stb(ts timestamp, i int) tags({tags})")
+            tdSql.execute(f"insert into {database}.stb(tbname,ts,i,{tag_names}) file '{csv_path}'")
+            tdSql.execute(f"insert into {database}.stb(tbname,ts,i,{tag_names}) values('d3',1700000000003,13,{tag_values})")
+            tdSql.query(f"select i,t0,t1,t127 from {database}.stb order by ts")
+            tdSql.checkRows(4)
+            for row in range(4):
+                tdSql.checkData(row, 0, 10 + row)
+                tdSql.checkData(row, 1, 0)
+                tdSql.checkData(row, 2, None)
+                tdSql.checkData(row, 3, 127)
+        finally:
+            os.remove(csv_path)
+
+    def test_write_import_csv_with_many_tags(self):
+        """Import CSV rows with the maximum number of tags
+
+        1. Import rows into new and existing subtables with null and non-null tags.
+        2. Verify a subsequent SQL insert and all selected tag values.
+
+        Catalog:
+            - DataIngestion
+
+        Since: v3.4.0.0
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-11-16 Added maximum-tag CSV import regression.
+        """
+        self.do_stb_import_csv_with_many_tags()
+
+    def do_import_csv_with_boundary_quotes(self):
+        database = "test_csv_boundary_quotes"
+        tdSql.execute(f"drop database if exists {database}")
+        tdSql.execute(f"create database {database} keep 3650")
+        for quote, table in (('"', "double_quotes"), ("'", "single_quotes")):
+            child = "d1" if quote == '"' else "s1"
+            tdSql.execute(f"create stable {database}.{table}(ts timestamp, i int, s varchar(256)) tags(t int)")
+            # A quoted field with an embedded CRLF, then one whose doubled quote starts exactly
+            # on the last byte of the 64 KiB input buffer, so the escaped pair straddles it.
+            prefix = bytearray(f'"{child}",1700000000000,0,1,{quote}first,\r\nsecond{quote}\r\n'.encode())
+            i = 1
+            while True:
+                lead = f'"{child}",{1700000000000 + i},{i},1,{quote}'.encode()
+                padding = 65535 - len(prefix) - len(lead) - 1
+                if padding <= 200:
+                    break
+                prefix.extend(f'"{child}",{1700000000000 + i},{i},1,"plain"\r\n'.encode())
+                i += 1
+            assert padding >= 0
+            quote_byte = quote.encode()
+            row = lead + b"x" * padding + b"a" + quote_byte * 2 + b"b" + quote_byte
+            assert len(prefix) + len(lead) + padding + 1 == 65535
+            with tempfile.NamedTemporaryFile(mode="wb", suffix=".csv", delete=False) as csv_file:
+                csv_file.write(prefix + row)
+                csv_path = csv_file.name.replace("\\", "/")
+            try:
+                with closing(self.conn.cursor()) as cursor:
+                    file_sql = TDSql()
+                    file_sql.init(cursor)
+                    file_sql.execute(f"insert into {database}.{table}(tbname,ts,i,t,s) file '{csv_path}'")
+                tdSql.query(f"select count(*) from {database}.{table}")
+                tdSql.checkData(0, 0, i + 1)
+                tdSql.query(f"select s from {database}.{table} where i=0")
+                tdSql.checkData(0, 0, "first,\r\nsecond")
+                tdSql.query(f"select s from {database}.{table} where i={i}")
+                tdSql.checkData(0, 0, "x" * padding + f"a{quote}b")
+            finally:
+                os.remove(csv_path)
+
+        # A line of exactly lineBufferCapacity bytes leaves no room for the terminator unless
+        # the reader grows the buffer by one byte.
+        tdSql.execute(f"create stable {database}.exact_capacity(ts timestamp, i int, s varchar(256)) tags(t int)")
+        lead = b'"c1",1700000000000,1,'
+        tail = b'"x",1'
+        row = lead + b" " * (65536 - len(lead) - len(tail)) + tail
+        with tempfile.NamedTemporaryFile(mode="wb", suffix=".csv", delete=False) as csv_file:
+            csv_file.write(row + b"\n")
+            csv_path = csv_file.name.replace("\\", "/")
+        try:
+            with closing(self.conn.cursor()) as cursor:
+                file_sql = TDSql()
+                file_sql.init(cursor)
+                file_sql.execute(f"insert into {database}.exact_capacity(tbname,ts,i,s,t) file '{csv_path}'")
+            tdSql.query(f"select s from {database}.exact_capacity")
+            tdSql.checkData(0, 0, "x")
+        finally:
+            os.remove(csv_path)
+
+    def test_import_csv_with_boundary_quotes(self):
+        """Import CSV with quoted fields spanning the input buffer
+
+        1. Import a quoted field that carries an embedded CRLF.
+        2. Verify a doubled quote that straddles the 64 KiB input boundary is decoded.
+        3. Import a row exactly as large as the initial line buffer.
+
+        Catalog:
+            - DataIngestion
+
+        Since: v3.4.0.0
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-11-16 Added boundary quote regression.
+        """
+        self.do_import_csv_with_boundary_quotes()
+
+    def do_import_csv_with_token_separators(self):
+        database = "test_csv_token_separators"
+        tdSql.execute(f"drop database if exists {database}")
+        tdSql.execute(f"create database {database} keep 3650")
+        tdSql.execute(f"create stable {database}.stb(ts timestamp, i int, s varchar(256)) tags(t int)")
+        for i, case in enumerate(("valid", "comma", "eof", "missing_comma")):
+            child = f"d{i}"
+            data = f'"{child}",1700000000000, '.encode() + b'\t\f\b+12, "hello" , 1\r\n'
+            if case == "valid":
+                data += f'"{child}",1700000000001,2 \t, "world",1\n'.encode()
+            elif case == "comma":
+                data += f'"{child}",1700000000001,2,,1\n'.encode()
+            elif case == "eof":
+                data += f'"{child}",1700000000001,'.encode() + b" \t\f\b"
+            else:
+                data += f'"{child}",1700000000001,2 3,"bad",1\n'.encode()
+            with tempfile.NamedTemporaryFile(mode="wb", suffix=".csv", delete=False) as csv_file:
+                csv_file.write(data)
+                csv_path = csv_file.name.replace("\\", "/")
+            try:
+                with closing(self.conn.cursor()) as cursor:
+                    file_sql = TDSql()
+                    file_sql.init(cursor)
+                    sql = f"insert into {database}.stb(tbname,ts,i,s,t) file '{csv_path}'"
+                    if case == "valid":
+                        file_sql.execute(sql)
+                    elif case == "missing_comma":
+                        file_sql.error(sql, expectErrInfo=", expected", fullMatched=False)
+                    else:
+                        file_sql.error(sql, expectErrInfo="invalid data or symbol", fullMatched=False)
+            finally:
+                os.remove(csv_path)
+        tdSql.query(f"select i,s,t from {database}.stb order by ts")
+        tdSql.checkRows(2)
+        tdSql.checkData(0, 0, 12)
+        tdSql.checkData(0, 1, "hello")
+        tdSql.checkData(0, 2, 1)
+        tdSql.checkData(1, 0, 2)
+        tdSql.checkData(1, 1, "world")
+        tdSql.checkData(1, 2, 1)
+
+    def test_import_csv_with_token_separators(self):
+        """Parse CSV whitespace and invalid separators
+
+        1. Import values with and without whitespace before delimiters.
+        2. Reject missing or duplicate commas and whitespace ending at EOF.
+
+        Catalog:
+            - DataIngestion
+
+        Since: v3.4.0.0
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-11-16 Added tokenizer separator regression.
+        """
+        self.do_import_csv_with_token_separators()
+
+    def do_ntb_import_csv_uppercase_literals(self):
+        database = "test_import_csv_case_db"
+        table = "nt"
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".csv", encoding="utf-8", delete=False) as csv_file:
+            csv_file.write("1600000000000,TRUE,0XFF,1E5\n")
+            csv_file.write("1600000000001,FALSE,0B101,1e-2\n")
+            csv_path = csv_file.name.replace("\\", "/")
+        try:
+            tdSql.execute(f"drop database if exists {database}")
+            tdSql.execute(f"create database {database}")
+            tdSql.execute(f"create table {database}.{table} (ts timestamp, b bool, i int, d double)")
+            tdSql.execute(f"insert into {database}.{table} file '{csv_path}'")
+            tdSql.query(f"select b, i, d from {database}.{table} order by ts")
+            tdSql.checkRows(2)
+            tdSql.checkData(0, 0, True)
+            tdSql.checkData(0, 1, 255)
+            tdSql.checkData(0, 2, 100000)
+            tdSql.checkData(1, 0, False)
+            tdSql.checkData(1, 1, 5)
+            tdSql.checkData(1, 2, 0.01)
+        finally:
+            os.remove(csv_path)
+
+    def do_stb_import_csv_case_preserved(self):
+        database = "test_import_csv_case_stb"
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".csv", encoding="utf-8", delete=False) as csv_file:
+            csv_file.write('"D1003",1600000000000,30,3,\'idA\'\n')
+            csv_file.write('"D1004",1600000000001,0X20,4,\'idB\'\n')
+            csv_path = csv_file.name.replace("\\", "/")
+        try:
+            tdSql.execute(f"drop database if exists {database}")
+            tdSql.execute(f"create database {database}")
+            tdSql.execute(f"create stable {database}.st (ts timestamp, v int) tags (g int, id binary(16))")
+            tdSql.execute(f"insert into {database}.st (tbname, ts, v, g, id) file '{csv_path}'")
+            # A quoted table name keeps its original case, both as the stored
+            # name and as the value returned by tbname.
+            tdSql.query(f"select tbname, v, g from {database}.st order by ts")
+            tdSql.checkRows(2)
+            tdSql.checkData(0, 0, "D1003")
+            tdSql.checkData(0, 1, 30)
+            tdSql.checkData(0, 2, 3)
+            tdSql.checkData(1, 0, "D1004")
+            tdSql.checkData(1, 1, 32)
+            tdSql.checkData(1, 2, 4)
+            tdSql.query(f"select count(*) from {database}.`D1003`")
+            tdSql.checkData(0, 0, 1)
+        finally:
+            os.remove(csv_path)
+
+    def test_import_csv_literal_case(self):
+        """Import uppercase literals and keep quoted table name case
+
+        1. Import a plain table whose csv row holds uppercase TRUE/FALSE,
+           uppercase hex/binary prefixes and an uppercase exponent.
+        2. Import a super table whose quoted table name is uppercase, and
+           verify the stored name and the returned tbname keep the case.
+
+        Catalog:
+            - DataIngestion
+
+        Since: v3.4.0.0
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-11-26 Added csv literal case regression after removing the
+              per-line lowercase pass.
+        """
+        self.do_ntb_import_csv_uppercase_literals()
+        self.do_stb_import_csv_case_preserved()
