@@ -47,8 +47,11 @@ int32_t qCloneCurrentTbData(STableDataCxt* pDataBlock, SSubmitTbData** pData) {
 
   SSubmitTbData* pNew = *pData;
 
+  // The clone always gets its own row/column array below, so it must not inherit the arena that
+  // owns the source rows: releasing it twice would free the source rows while still in use.
   *pNew = *pDataBlock->pData;
   pNew->pBlobSet = NULL;
+  pNew->pRowArena = NULL;
 
   int32_t code = cloneSVreateTbReq(pDataBlock->pData->pCreateTbReq, &pNew->pCreateTbReq);
   if (TSDB_CODE_SUCCESS != code) {
@@ -1809,7 +1812,10 @@ int32_t qCloneStmtDataBlock(STableDataCxt** pDst, STableDataCxt* pSrc, bool rese
     if (pNewTb->pBlobSet != NULL) {
       flag = pNewTb->pBlobSet->type;
     }
+    // Same rule as pBlobSet: the arena is owned by the source of the copy and by the submit array
+    // that holds it, never by this clone whose array is rebuilt just below.
     pNewTb->pBlobSet = NULL;
+    pNewTb->pRowArena = NULL;
 
     if (reset && !(pCxt->pData->flags & SUBMIT_REQ_COLUMN_DATA_FORMAT)) {
       pNewTb->aCol = taosArrayInit(20, POINTER_BYTES);

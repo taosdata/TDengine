@@ -24196,6 +24196,10 @@ static int32_t tDecodeSSubmitTbData(SDecoder *pCoder, SSubmitTbData *pSubmitTbDa
   uint8_t *dataStart = pCoder->data + pCoder->pos;
   uint32_t posAfterCreate = 0;
 
+  // Set before the first exit path: a decoded row is a plain heap allocation, the arena only ever
+  // belongs to a locally built request. tDestroySubmitTbData relies on this to release the arena.
+  pSubmitTbData->pRowArena = NULL;
+
   TAOS_CHECK_EXIT(tStartDecode(pCoder));
   uint32_t pos = pCoder->pos;
   TAOS_CHECK_EXIT(tDecodeI32v(pCoder, &flags));
@@ -24381,9 +24385,12 @@ void tDestroySubmitTbData(SSubmitTbData *pTbData, int32_t flag) {
       int32_t nRow = TARRAY_SIZE(pTbData->aRowP);
       SRow  **rows = (SRow **)TARRAY_DATA(pTbData->aRowP);
 
-      for (int32_t i = 0; i < nRow; ++i) {
-        tRowDestroy(rows[i]);
-        rows[i] = NULL;
+      // Rows carved out of the arena are not individual allocations, release them all at once.
+      if (pTbData->pRowArena == NULL) {
+        for (int32_t i = 0; i < nRow; ++i) {
+          tRowDestroy(rows[i]);
+          rows[i] = NULL;
+        }
       }
       taosArrayDestroy(pTbData->aRowP);
       pTbData->aRowP = NULL;
@@ -24419,6 +24426,10 @@ void tDestroySubmitTbData(SSubmitTbData *pTbData, int32_t flag) {
   if (pTbData->pBlobSet) {
     tBlobSetDestroy(pTbData->pBlobSet);
     pTbData->pBlobSet = NULL;
+  }
+  if (pTbData->pRowArena) {
+    taosMemArenaDestroy(pTbData->pRowArena);
+    pTbData->pRowArena = NULL;
   }
   pTbData->aRowP = NULL;
 }
