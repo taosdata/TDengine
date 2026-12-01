@@ -6152,15 +6152,35 @@ int32_t timeDiffFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *p
 }
 
 int32_t nowFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
-  int64_t timePrec;
-  GET_TYPED_DATA(timePrec, int64_t, GET_PARAM_TYPE(&pInput[0]), pInput[0].columnData->pData,
-                 typeGetTypeModFromColInfo(&pInput[0].columnData->info));
+  // Parameters are [fsp?] followed by the statement precision. NOW is normally rewritten
+  // to the shared statement clock at translation; this runtime path keeps the same
+  // truncation rule for any plan that still carries the function.
+  SScalarParam *pPrecision = &pInput[inputNum - 1];
+  int64_t       timePrec;
+  GET_TYPED_DATA(timePrec, int64_t, GET_PARAM_TYPE(pPrecision), pPrecision->columnData->pData,
+                 typeGetTypeModFromColInfo(&pPrecision->columnData->info));
 
   int64_t ts = taosGetTimestamp(timePrec);
-  for (int32_t i = 0; i < pInput->numOfRows; ++i) {
+  if (inputNum > 1) {
+    SScalarParam *pFsp = &pInput[0];
+    int64_t       fsp;
+    GET_TYPED_DATA(fsp, int64_t, GET_PARAM_TYPE(pFsp), pFsp->columnData->pData,
+                   typeGetTypeModFromColInfo(&pFsp->columnData->info));
+    int32_t digits = 9;
+    if (timePrec == TSDB_TIME_PRECISION_MILLI) {
+      digits = 3;
+    } else if (timePrec == TSDB_TIME_PRECISION_MICRO) {
+      digits = 6;
+    }
+    int64_t quantum = 1;
+    for (int32_t d = (int32_t)fsp; d < digits; ++d) quantum *= 10;
+    if (quantum > 1) ts -= ts % quantum;
+  }
+  int32_t rows = pPrecision->numOfRows;
+  for (int32_t i = 0; i < rows; ++i) {
     colDataSetInt64(pOutput->columnData, i, &ts);
   }
-  pOutput->numOfRows = pInput->numOfRows;
+  pOutput->numOfRows = rows;
   return TSDB_CODE_SUCCESS;
 }
 

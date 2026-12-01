@@ -6,13 +6,15 @@ description: List of reserved keywords
 
 ## Reserved Keywords
 
-TDengine currently lists **586** reserved keywords, of which **499** are active
+TDengine currently lists **588** reserved keywords, of which **501** are active
 in the lexical analysis of the current version. The remaining **87** are keywords
 whose definitions are retained at the syntax level or in historical documentation.
 Although they are not currently active, they are included for reference and
 future use.
 
 When any of these keywords is used as a database name, table name, supertable name, subtable name, data column name, tag column name, or similar identifier, it must be enclosed in backticks (`` ` ``), regardless of letter case. For example: `` `ADD` ``.
+
+Keywords marked "non-reserved" (`LOCALTIME` and `LOCALTIMESTAMP`, added in `v3.5.0.0`) are still independent keywords lexically, but remain usable where only identifiers are accepted: database names, table names, table aliases, qualified references such as `tab.col`, and column or tag definitions in `CREATE TABLE` do not need backticks. The only case to handle is a bare identifier at the start of an expression, which is shadowed by the no-parentheses function form; use backticks (for example `` `localtime` ``) or a qualified reference instead.
 
 A version number in the Description column indicates that the keyword takes effect starting from that version. A version range indicates that the term is a keyword only within that range and was subsequently removed or adjusted.
 
@@ -329,6 +331,8 @@ The reserved keywords are listed below:
 | `LIMIT`            | |
 | `LINEAR`           | |
 | `LOCAL`            | |
+| `LOCALTIME`        | `v3.5.0.0`+, non-reserved |
+| `LOCALTIMESTAMP`   | `v3.5.0.0`+, non-reserved |
 | `LOCK`             | |
 | `LOGS`             | |
 | `LOW_LATENCY_CALC` | `v3.3.7.0`+ |
@@ -622,20 +626,20 @@ The reserved keywords are listed below:
 
 ### U
 
-| **Keyword** | **Description** |
-| ----------- | --- |
-| `UNBOUNDED` | `v3.4.2.0`+ |
-| `UNION`     | |
-| `UNLIMITED` | |
-| `UNLOCK`    | |
-| `UNSAFE`    | |
-| `UNSIGNED`  | |
-| `UNTREATED` | |
-| `UPDATE`    | |
-| `USE`       | |
-| `USER`      | |
-| `USERS`     | |
-| `USING`     | |
+| **Keyword**     | **Description**           |
+| --------------- | ------------------------- |
+| `UNBOUNDED`     | `v3.4.2.0`+               |
+| `UNION`         |                           |
+| `UNLIMITED`     |                           |
+| `UNLOCK`        |                           |
+| `UNSAFE`        |                           |
+| `UNSIGNED`      |                           |
+| `UNTREATED`     |                           |
+| `UPDATE`        |                           |
+| `USE`           |                           |
+| `USER`          |                           |
+| `USERS`         |                           |
+| `USING`         |                           |
 
 ### V
 
