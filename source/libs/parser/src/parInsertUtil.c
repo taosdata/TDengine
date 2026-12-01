@@ -569,6 +569,10 @@ static int32_t fillVgroupDataCxt(STableDataCxt* pTableCxt, SVgroupDataCxt* pVgCx
     return terrno;
   }
 
+  if (!isRebuild && !clear) {
+    pTableCxt->pData->aRowP = NULL;
+  }
+
   if (pTableCxt->hasBlob) {
     parserDebug("blob row transfer %p, pData %p, %s", pTableCxt->pData->pBlobSet, pTableCxt->pData, __func__);
     if (NULL == taosArrayPush(pVgCxt->pData->aSubmitBlobData, &pTableCxt->pData->pBlobSet)) {
@@ -935,9 +939,12 @@ int32_t insAppendStmtTableDataCxt(SHashObj* pAllVgHash, STableColsData* pTbData,
 
   if (TSDB_CODE_SUCCESS == code) {
     code = fillVgroupDataCxt(pTbCtx, pVgCxt, false, false);
+    if (pTbCtx->pData->aRowP == NULL) {
+      pTbData->aCol = NULL;
+    }
   }
 
-  if (taosArrayGetSize(pVgCxt->pData->aSubmitTbData) >= 20000) {
+  if (code == TSDB_CODE_SUCCESS && taosArrayGetSize(pVgCxt->pData->aSubmitTbData) >= 20000) {
     code = qBuildStmtFinOutput1((SQuery*)pBuildInfo->pQuery, pAllVgHash, pBuildInfo->pVgroupList);
     // taosArrayClear(pVgCxt->pData->aSubmitTbData);
     tDestroySubmitReq(pVgCxt->pData, TSDB_MSG_FLG_ENCODE);
@@ -1171,13 +1178,12 @@ int32_t insMergeTableDataCxt(SHashObj* pTableHash, SArray** pVgDataBlocks, bool 
         code = tColDataSortMergeWithBlob(&pTableCxt->pData->aCol, pTableCxt->pData->pBlobSet);
       }
     } else {
-      // skip the table has no data to insert
-      // eg: import a csv without valid data
-      // if (0 == taosArrayGetSize(pTableCxt->pData->aRowP)) {
-      //   parserWarn("no row in tableDataCxt uid:%" PRId64 " ", pTableCxt->pMeta->uid);
-      //   p = taosHashIterate(pTableHash, p);
-      //   continue;
-      // }
+      // Reused STMT2 batches can retain an empty block for the previous table.
+      // Like empty column blocks, it must not become a zero-row submit request.
+      if (taosArrayGetSize(pTableCxt->pData->aRowP) == 0) {
+        p = taosHashIterate(pTableHash, p);
+        continue;
+      }
       if (pTableCxt->hasBlob == 0) {
         if (!pTableCxt->ordered) {
           code = tRowSort(pTableCxt->pData->aRowP);

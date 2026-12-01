@@ -1172,9 +1172,7 @@ int32_t qStmtBindParams2(SQuery* pQuery, TAOS_STMT2_BIND* pParams, int32_t colId
     code = setValueByBindParam2((SValueNode*)taosArrayGetP(pQuery->pPlaceholderValues, colIdx), pParams, charsetCxt);
   }
 
-  if (TSDB_CODE_SUCCESS == code && (colIdx < 0 || colIdx + 1 == pQuery->placeholderNum)) {
-    code = qStmtRefreshQuery2(pQuery);
-  }
+  // The caller refreshes the executable tree once the complete batch is bound.
   return code;
 }
 

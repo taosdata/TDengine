@@ -730,6 +730,65 @@ int32_t taosMbsCharOffset(const char *string, size_t length, size_t characters,
 #endif
 }
 
+int32_t taosMbsToUtf8Prefix(const char *src, size_t srcLen, void *charsetCxt, char *dst, size_t capacity) {
+  if (src == NULL || dst == NULL || capacity == 0 || capacity > INT32_MAX) return TSDB_CODE_INVALID_PARA;
+  dst[0] = '\0';
+  const char *charset = taosConvCharset(charsetCxt);
+  if (strcasecmp(charset, "UTF-8") == 0 || strcasecmp(charset, "UTF8") == 0) {
+    size_t len = 0;
+    while (len < srcLen && len < capacity - 1) {
+      const uint8_t *next = (const uint8_t *)src + len;
+      uint8_t first = next[0];
+      size_t width = first < 0x80 ? 1 : (first >= 0xc2 && first <= 0xdf ? 2 :
+                     (first >= 0xe0 && first <= 0xef ? 3 : (first >= 0xf0 && first <= 0xf4 ? 4 : 0)));
+      if (width == 0 || width > srcLen - len || width > capacity - 1 - len) break;
+      bool valid = true;
+      for (size_t i = 1; i < width; ++i) {
+        if (next[i] < 0x80 || next[i] > 0xbf) valid = false;
+      }
+      // Reject overlong sequences, surrogates and values above U+10FFFF.
+      if (width >= 3 && ((first == 0xe0 && next[1] < 0xa0) || (first == 0xed && next[1] >= 0xa0) ||
+                        (first == 0xf0 && next[1] < 0x90) || (first == 0xf4 && next[1] >= 0x90))) valid = false;
+      if (!valid) break;
+      memcpy(dst + len, next, width);
+      len += width;
+    }
+    dst[len] = '\0';
+    return (int32_t)len;
+  }
+#ifdef DISALLOW_NCHAR_WITHOUT_ICONV
+  // Without charset conversion support, retain only the safe ASCII prefix.
+  size_t len = 0;
+  while (len < srcLen && len < capacity - 1 && (uint8_t)src[len] < 0x80) {
+    dst[len] = src[len];
+    ++len;
+  }
+  dst[len] = '\0';
+  return (int32_t)len;
+#else
+  iconv_t conv = iconv_open("UTF-8", charset);
+  if (conv == (iconv_t)-1) return TSDB_CODE_CHARSET_CONVERT_ERROR;
+  char *input = (char *)src;
+  char *output = dst;
+  size_t available = capacity - 1;
+  size_t result = iconv(conv, &input, &srcLen, &output, &available);
+  int32_t error = result == (size_t)-1 ? ERRNO : 0;
+  if (available > 0 && (error == 0 || error == EINVAL || error == E2BIG || error == EILSEQ)) {
+    result = iconv(conv, NULL, NULL, &output, &available);
+    if (result == (size_t)-1 && ERRNO != E2BIG) error = ERRNO;
+  }
+  (void)iconv_close(conv);
+  *output = '\0';
+  // Both input and output limits may end within a character. iconv leaves
+  // that character unconsumed, so the converted prefix is still valid UTF-8.
+  if (error != 0 && error != EINVAL && error != E2BIG && error != EILSEQ) {
+    dst[0] = '\0';
+    return TSDB_CODE_CHARSET_CONVERT_ERROR;
+  }
+  return (int32_t)(output - dst);
+#endif
+}
+
 // Convert MBS between charset contexts through UCS-4. On success, *ppDst is a
 // newly allocated NUL-terminated buffer owned by the caller and *pDstLen, when
 // provided, excludes the terminator. The fixed destination capacity supports
