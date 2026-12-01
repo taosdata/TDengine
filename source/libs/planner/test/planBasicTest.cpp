@@ -112,6 +112,38 @@ SLogicSubplan* makeLogicSubplan(int32_t groupId, int32_t level, SLogicNode* pRoo
   return pSubplan;
 }
 
+const SPhysiNode* findPhysiNode(const SPhysiNode* pNode, ENodeType type) {
+  if (pNode == nullptr) {
+    return nullptr;
+  }
+  if (nodeType(reinterpret_cast<const SNode*>(pNode)) == type) {
+    return pNode;
+  }
+  SNode* pChild = nullptr;
+  FOREACH(pChild, pNode->pChildren) {
+    const SPhysiNode* pFound = findPhysiNode(reinterpret_cast<const SPhysiNode*>(pChild), type);
+    if (pFound != nullptr) {
+      return pFound;
+    }
+  }
+  return nullptr;
+}
+
+const SPhysiNode* findPhysiNodeInPlan(const SQueryPlan* pPlan, ENodeType type) {
+  SNode* pLevelNode = nullptr;
+  FOREACH(pLevelNode, pPlan->pSubplans) {
+    SNode* pSubplanNode = nullptr;
+    FOREACH(pSubplanNode, reinterpret_cast<SNodeListNode*>(pLevelNode)->pNodeList) {
+      const SSubplan* pSubplan = reinterpret_cast<const SSubplan*>(pSubplanNode);
+      const SPhysiNode* pFound = findPhysiNode(pSubplan->pNode, type);
+      if (pFound != nullptr) {
+        return pFound;
+      }
+    }
+  }
+  return nullptr;
+}
+
 const SSubplan* findPhysicalSubplan(const SQueryPlan* pPlan, int32_t groupId) {
   SNode* pLevelNode = nullptr;
   FOREACH(pLevelNode, pPlan->pSubplans) {
@@ -807,6 +839,83 @@ TEST_F(PlanBasicTest, func) {
   run("SELECT TOP(c1, 60) FROM t1");
 
   run("SELECT TOP(c1, 60) FROM st1");
+}
+
+namespace {
+
+const SFunctionNode* firstAggFunction(const SAggPhysiNode* pAgg) {
+  const STargetNode* pTarget = reinterpret_cast<const STargetNode*>(nodesListGetNode(pAgg->pAggFuncs, 0));
+  if (pTarget == nullptr || pTarget->pExpr == nullptr || nodeType(pTarget->pExpr) != QUERY_NODE_FUNCTION) {
+    return nullptr;
+  }
+  return reinterpret_cast<const SFunctionNode*>(pTarget->pExpr);
+}
+
+}  // namespace
+
+TEST_F(PlanBasicTest, constantAggregateParameters) {
+  useDb("root", "test");
+
+  // A constant data argument stays a VALUE parameter: no precalc column is generated and
+  // the scan keeps the SMA path so the executor can weight it by smaSourceRows.
+  runFullPlan("SELECT SUM(1) FROM t1", [](const SQueryPlan* pPlan) {
+    const SAggPhysiNode* pAgg =
+        reinterpret_cast<const SAggPhysiNode*>(findPhysiNodeInPlan(pPlan, QUERY_NODE_PHYSICAL_PLAN_HASH_AGG));
+    ASSERT_NE(nullptr, pAgg);
+    ASSERT_EQ(1, LIST_LENGTH(pAgg->pAggFuncs));
+    const SFunctionNode* pFunc = firstAggFunction(pAgg);
+    ASSERT_NE(nullptr, pFunc);
+    const SNode* pParam = nodesListGetNode(pFunc->pParameterList, 0);
+    ASSERT_NE(nullptr, pParam);
+    EXPECT_EQ(QUERY_NODE_VALUE, nodeType(const_cast<SNode*>(pParam)));
+    EXPECT_EQ(nullptr, pAgg->pExprs);
+
+    const STableScanPhysiNode* pScan =
+        reinterpret_cast<const STableScanPhysiNode*>(findPhysiNodeInPlan(pPlan, QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN));
+    ASSERT_NE(nullptr, pScan);
+    EXPECT_EQ(FUNC_DATA_REQUIRED_SMA_LOAD, pScan->dataRequired);
+  });
+
+  // COUNT(<non-NULL constant expression>) is rewritten as COUNT(ts), so the scan can skip
+  // loading block data altogether.
+  runFullPlan("SELECT COUNT(CAST(1 AS INT)) FROM t1", [](const SQueryPlan* pPlan) {
+    const SAggPhysiNode* pAgg =
+        reinterpret_cast<const SAggPhysiNode*>(findPhysiNodeInPlan(pPlan, QUERY_NODE_PHYSICAL_PLAN_HASH_AGG));
+    ASSERT_NE(nullptr, pAgg);
+    ASSERT_EQ(1, LIST_LENGTH(pAgg->pAggFuncs));
+    const SFunctionNode* pFunc = firstAggFunction(pAgg);
+    ASSERT_NE(nullptr, pFunc);
+    const SNode* pParam = nodesListGetNode(pFunc->pParameterList, 0);
+    ASSERT_NE(nullptr, pParam);
+    EXPECT_EQ(QUERY_NODE_COLUMN, nodeType(const_cast<SNode*>(pParam)));
+    EXPECT_EQ(PRIMARYKEY_TIMESTAMP_COL_ID, reinterpret_cast<const SColumnNode*>(pParam)->colId);
+    EXPECT_EQ(nullptr, pAgg->pExprs);
+
+    const STableScanPhysiNode* pScan =
+        reinterpret_cast<const STableScanPhysiNode*>(findPhysiNodeInPlan(pPlan, QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN));
+    ASSERT_NE(nullptr, pScan);
+    EXPECT_EQ(FUNC_DATA_REQUIRED_NOT_LOAD, pScan->dataRequired);
+  });
+
+  // Decimal constants keep the per-row data path; the precalc column is retained so the
+  // value is materialized for every physical row.
+  runFullPlan("SELECT SUM(CAST(1 AS DECIMAL(10,2))) FROM t1", [](const SQueryPlan* pPlan) {
+    const SAggPhysiNode* pAgg =
+        reinterpret_cast<const SAggPhysiNode*>(findPhysiNodeInPlan(pPlan, QUERY_NODE_PHYSICAL_PLAN_HASH_AGG));
+    ASSERT_NE(nullptr, pAgg);
+    ASSERT_EQ(1, LIST_LENGTH(pAgg->pAggFuncs));
+    const SFunctionNode* pFunc = firstAggFunction(pAgg);
+    ASSERT_NE(nullptr, pFunc);
+    const SNode* pParam = nodesListGetNode(pFunc->pParameterList, 0);
+    ASSERT_NE(nullptr, pParam);
+    EXPECT_EQ(QUERY_NODE_COLUMN, nodeType(const_cast<SNode*>(pParam)));
+    EXPECT_NE(nullptr, pAgg->pExprs);
+
+    const STableScanPhysiNode* pScan =
+        reinterpret_cast<const STableScanPhysiNode*>(findPhysiNodeInPlan(pPlan, QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN));
+    ASSERT_NE(nullptr, pScan);
+    EXPECT_EQ(FUNC_DATA_REQUIRED_DATA_LOAD, pScan->dataRequired);
+  });
 }
 
 TEST_F(PlanBasicTest, uniqueFunc) {

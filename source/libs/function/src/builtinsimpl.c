@@ -741,8 +741,28 @@ int32_t functionFinalizeWithResultBuf(SqlFunctionCtx* pCtx, SSDataBlock* pBlock,
   return code;
 }
 
+// A constant decimal argument keeps the data path: the executor's constant SMA statistics
+// do not describe decimal sums, so the argument must be materialized per row instead of
+// being answered from a one-row SMA block.
+static bool funcHasDecimalConstParam(const SFunctionNode* pFunc) {
+  if (pFunc == NULL || pFunc->pParameterList == NULL) {
+    return false;
+  }
+  SNode* pParam = NULL;
+  FOREACH(pParam, pFunc->pParameterList) {
+    if (QUERY_NODE_VALUE == nodeType(pParam) &&
+        IS_DECIMAL_TYPE(((const SValueNode*)pParam)->node.resType.type)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 EFuncDataRequired countDataRequired(SFunctionNode* pFunc, STimeWindow* pTimeWindow) {
   if (pFunc != NULL && pFunc->isDistinct) {
+    return FUNC_DATA_REQUIRED_DATA_LOAD;
+  }
+  if (funcHasDecimalConstParam(pFunc)) {
     return FUNC_DATA_REQUIRED_DATA_LOAD;
   }
 
@@ -1252,7 +1272,7 @@ static bool funcNotSupportStringSma(SFunctionNode* pFunc) {
 }
 
 EFuncDataRequired statisDataRequired(SFunctionNode* pFunc, STimeWindow* pTimeWindow) {
-  if (funcNotSupportStringSma(pFunc)) {
+  if (funcNotSupportStringSma(pFunc) || funcHasDecimalConstParam(pFunc)) {
     return FUNC_DATA_REQUIRED_DATA_LOAD;
   }
   return FUNC_DATA_REQUIRED_SMA_LOAD;
