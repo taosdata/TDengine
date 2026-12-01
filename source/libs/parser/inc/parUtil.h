@@ -220,6 +220,14 @@ int32_t getTsmaFromCache(SParseMetaCache* pMetaCache, const SName* pTsmaName, ST
 int64_t int64SafeSub(int64_t a, int64_t b);
 STypeMod calcTypeMod(const SDataType* pType);
 
+static inline SDataType getProjectionResultType(SDataType type) {
+  if (type.type == TSDB_DATA_TYPE_NULL) {
+    type.type = TSDB_DATA_TYPE_VARCHAR;
+    type.bytes = VARSTR_HEADER_SIZE;
+  }
+  return type;
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -14345,6 +14345,8 @@ _return:
  *   7. Register namespace so column refs resolve
  */
 
+#define FILE_MAX_CSV_COLS 4096
+
 /* Parse a schemaDecl string like 'ts timestamp, c1 int, c2 double'
  * into a SNodeList of SColumnDefNode.
  * Uses the same tokenizer as the SQL parser. */
@@ -14609,7 +14611,6 @@ static int32_t buildFileTableBlockBuf(STranslateContext* pCxt, SFileTableNode* p
   }
 
   /* Max field capacity per line */
-#define FILE_MAX_CSV_COLS 4096
   fields = taosMemoryMalloc(FILE_MAX_CSV_COLS * sizeof(char*));
   if (!fields) PAR_ERR_JRET(TSDB_CODE_OUT_OF_MEMORY);
 
@@ -14793,6 +14794,10 @@ static int32_t translateFileTable(STranslateContext* pCxt, SNode** pTable) {
   }
   PAR_ERR_JRET(parseFileSchemaDecl(pCxt, pFile->schemaDecl, &pFile->pColDefs));
   pFile->colCount = LIST_LENGTH(pFile->pColDefs);
+  if (pFile->colCount > FILE_MAX_CSV_COLS) {
+    return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_COLUMNS_NUM,
+                                   "FILE column_list cannot exceed %d columns", FILE_MAX_CSV_COLS);
+  }
 
   /* 2. Check for duplicate column names */
   {
@@ -14827,7 +14832,9 @@ static int32_t translateFileTable(STranslateContext* pCxt, SNode** pTable) {
   pFile->table.precision = getPrecisionFromCurrStmt(pCxt->pCurrStmt, TSDB_TIME_PRECISION_MILLI);
 
   /* 5. Build SSDataBlock binary from CSV file */
-  PAR_ERR_JRET(buildFileTableBlockBuf(pCxt, pFile));
+  if (pCxt->origStmtType != QUERY_NODE_DESCRIBE_STREAM_STMT) {
+    PAR_ERR_JRET(buildFileTableBlockBuf(pCxt, pFile));
+  }
 
   /* 6. Register namespace so column refs resolve */
   PAR_ERR_JRET(addNamespace(pCxt, pFile));
@@ -28191,6 +28198,14 @@ static EDealRes checkTimeAlignTrows(SNode* pNode, void* pContext) {
   return *pFound ? DEAL_RES_END : DEAL_RES_CONTINUE;
 }
 
+static EDealRes checkPreFilterSubquery(SNode* pNode, void* pContext) {
+  if (isSubQueryNode(pNode)) {
+    *(bool*)pContext = true;
+    return DEAL_RES_END;
+  }
+  return DEAL_RES_CONTINUE;
+}
+
 static int32_t checkCreateStream(STranslateContext* pCxt, SCreateStreamStmt* pStmt) {
   SStreamTriggerNode*    pTrigger = (SStreamTriggerNode*)pStmt->pTrigger;
   SStreamTriggerOptions* pTriggerOptions = (SStreamTriggerOptions*)pTrigger->pOptions;
@@ -28216,6 +28231,15 @@ static int32_t checkCreateStream(STranslateContext* pCxt, SCreateStreamStmt* pSt
     if (hasTrows) {
       PAR_ERR_JRET(generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_QUERY,
                                            "TIME_ALIGN trigger does not support %%%%trows"));
+    }
+  }
+
+  if (pTriggerOptions != NULL && pTriggerOptions->pPreFilter != NULL) {
+    bool hasSubquery = false;
+    nodesWalkExpr(pTriggerOptions->pPreFilter, checkPreFilterSubquery, &hasSubquery);
+    if (hasSubquery) {
+      PAR_ERR_JRET(generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_PRE_FILTER,
+                                           "PRE_FILTER does not support subqueries"));
     }
   }
 
@@ -30787,8 +30811,28 @@ _return:
 }
 
 // set default output columns in create stream request, which is same to calculation's select list
+static void setStreamCalcColumnName(SExprNode* pExpr, SColumnDefNode* pColDef) {
+  if (nodeType(pExpr) == QUERY_NODE_FUNCTION) {
+    SFunctionNode* pFunc = (SFunctionNode*)pExpr;
+    if (pFunc->funcType == FUNCTION_TYPE_PLACEHOLDER_COLUMN && strcmp(pExpr->userAlias, "_placeholder_column") == 0) {
+      // %%n
+      TAOS_STRCAT(pColDef->colName, "%%");
+      TAOS_STRCAT(pColDef->colName, ((SValueNode*)(pFunc->pParameterList->pTail->pNode))->literal);
+    } else if (pFunc->funcType == FUNCTION_TYPE_PLACEHOLDER_TBNAME &&
+               strcmp(pExpr->userAlias, "_placeholder_tbname") == 0) {
+      // %%tbname
+      TAOS_STRCAT(pColDef->colName, "%%tbname");
+    } else {
+      tstrncpy(pColDef->colName, pExpr->userAlias, TSDB_COL_NAME_LEN);
+    }
+  } else {
+    tstrncpy(pColDef->colName, pExpr->userAlias, TSDB_COL_NAME_LEN);
+  }
+}
+
 static int32_t createStreamReqSetDefaultOutCols(STranslateContext* pCxt, SCreateStreamStmt* pStmt,
-                                                SNodeList* pCalcProjection, SCMCreateStreamReq* pReq) {
+                                                SNodeList* pCalcProjection, SCMCreateStreamReq* pReq,
+                                                SNodeList** ppResultCols) {
   int32_t code = TSDB_CODE_SUCCESS;
   SNode*  pNode = NULL;
   int32_t index = 0;
@@ -30830,6 +30874,15 @@ static int32_t createStreamReqSetDefaultOutCols(STranslateContext* pCxt, SCreate
       break;
     }
 
+    if (ppResultCols != NULL) {
+      SColumnDefNode* pResult = NULL;
+      PAR_ERR_JRET(nodesMakeNode(QUERY_NODE_COLUMN_DEF, (SNode**)&pResult));
+      // The parser preserves both explicit aliases and bare placeholder display names in userAlias.
+      tstrncpy(pResult->colName, pExpr->userAlias, sizeof(pResult->colName));
+      pResult->dataType = getProjectionResultType(pExpr->resType);
+      PAR_ERR_JRET(nodesListMakeStrictAppend(ppResultCols, (SNode*)pResult));
+    }
+
     if (pColExists) {
       pColDef = NULL != pColCell ? (SColumnDefNode*)pColCell->pNode : NULL;
       if (NULL != pColCell) {
@@ -30837,23 +30890,7 @@ static int32_t createStreamReqSetDefaultOutCols(STranslateContext* pCxt, SCreate
       }
     } else {
       PAR_ERR_JRET(nodesMakeNode(QUERY_NODE_COLUMN_DEF, (SNode**)&pColDef));
-      if (nodeType(pExpr) == QUERY_NODE_FUNCTION) {
-        SFunctionNode* pFunc = (SFunctionNode*)pExpr;
-        if (pFunc->funcType == FUNCTION_TYPE_PLACEHOLDER_COLUMN &&
-            strcmp(pExpr->userAlias, "_placeholder_column") == 0) {
-          // %%n
-          TAOS_STRCAT(pColDef->colName, "%%");
-          TAOS_STRCAT(pColDef->colName, ((SValueNode*)(pFunc->pParameterList->pTail->pNode))->literal);
-        } else if (pFunc->funcType == FUNCTION_TYPE_PLACEHOLDER_TBNAME &&
-                   strcmp(pExpr->userAlias, "_placeholder_tbname") == 0) {
-          // %%tbname
-          TAOS_STRCAT(pColDef->colName, "%%tbname");
-        } else {
-          tstrncpy(pColDef->colName, pExpr->userAlias, TSDB_COL_NAME_LEN);
-        }
-      } else {
-        tstrncpy(pColDef->colName, pExpr->userAlias, TSDB_COL_NAME_LEN);
-      }
+      setStreamCalcColumnName(pExpr, pColDef);
     }
 
     pColDef->dataType = pExpr->resType;
@@ -32742,7 +32779,7 @@ static int32_t checkStreamDerivativeWindow(STranslateContext* pCxt, const SCreat
 // Build calculate part in create stream request
 static int32_t createStreamReqBuildCalc(STranslateContext* pCxt, SCreateStreamStmt* pStmt, SNodeList* pTriggerPartition,
                                         SSelectStmt* pTriggerSelect, SNode* pTriggerWindow, SNode** ppNotifyCond,
-                                        SCMCreateStreamReq* pReq) {
+                                        SCMCreateStreamReq* pReq, SNodeList** ppResultCols) {
   int32_t     code = TSDB_CODE_SUCCESS;
   SQueryPlan* calcPlan = NULL;
   SArray*     pScanPlanArray = NULL;
@@ -32789,7 +32826,7 @@ static int32_t createStreamReqBuildCalc(STranslateContext* pCxt, SCreateStreamSt
   pProjectionList = nodeType(pStmt->pQuery) == QUERY_NODE_SELECT_STMT ? ((SSelectStmt*)pStmt->pQuery)->pProjectionList
                                                                       : ((SSetOperator*)pStmt->pQuery)->pProjectionList;
 
-  PAR_ERR_JRET(createStreamReqSetDefaultOutCols(pCxt, pStmt, pProjectionList, pReq));
+  PAR_ERR_JRET(createStreamReqSetDefaultOutCols(pCxt, pStmt, pProjectionList, pReq, ppResultCols));
 
   PAR_ERR_JRET(createStreamReqBuildForceOutput(pCxt, pStmt, pReq));
 
@@ -34601,7 +34638,8 @@ _return:
 }
 
 // build the create stream request from AST
-static int32_t buildCreateStreamReq(STranslateContext* pCxt, SCreateStreamStmt* pStmt, SCMCreateStreamReq* pReq) {
+static int32_t buildCreateStreamReq(STranslateContext* pCxt, SCreateStreamStmt* pStmt, SCMCreateStreamReq* pReq,
+                                    SNodeList** ppResultCols) {
   int32_t                code = TSDB_CODE_SUCCESS;
   SStreamTriggerNode*    pTrigger = (SStreamTriggerNode*)pStmt->pTrigger;
   SStreamTriggerOptions* pTriggerOptions = (SStreamTriggerOptions*)pTrigger->pOptions;
@@ -34654,7 +34692,8 @@ static int32_t buildCreateStreamReq(STranslateContext* pCxt, SCreateStreamStmt* 
   PAR_ERR_JRET(createStreamReqBuildTriggerOptions(pCxt, pStmt, pTriggerOptions, pReq, pTriggerSelect));
   parserDebug("buildCreateStreamReq step: TriggerOptions done");
   PAR_ERR_JRET(createStreamReqBuildCalc(pCxt, pStmt, pTrigger->pPartitionList, pTriggerSelect,
-                                        pNested == NULL ? pTriggerWindow : pNested->pLeafWindow, &pNotifyCond, pReq));
+                                        pNested == NULL ? pTriggerWindow : pNested->pLeafWindow, &pNotifyCond, pReq,
+                                        ppResultCols));
   parserDebug("buildCreateStreamReq step: Calc done");
   // Collect external source refs after both trigger and calculation translation.
   {
@@ -34705,15 +34744,34 @@ static int32_t collectCreateStreamTriggerTable(STranslateContext* pCxt, SCreateS
   return collectUseTable(&name, pCxt->pTargetTables);
 }
 
+static int32_t compileCreateStream(STranslateContext* pCxt, SCreateStreamStmt* pStmt, SCMCreateStreamReq* pReq,
+                                   SNodeList** ppResultCols) {
+  PAR_ERR_RET(resolveCreateStreamTimeContext(pCxt, pStmt));
+  PAR_ERR_RET(rebindCreateStreamTimeContext(pCxt, pStmt));
+  PAR_ERR_RET(checkCreateStream(pCxt, pStmt));
+  PAR_ERR_RET(buildCreateStreamReq(pCxt, pStmt, pReq, ppResultCols));
+  PAR_ERR_RET(collectCreateStreamTriggerTable(pCxt, pStmt));
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t translateDescribeStream(STranslateContext* pCxt, SDescribeStreamStmt* pStmt) {
+  SCMCreateStreamReq req = {0};
+  SNodeList*         pCols = NULL;
+  int32_t            code = compileCreateStream(pCxt, (SCreateStreamStmt*)pStmt->pCreate, &req, &pCols);
+  tFreeSCMCreateStreamReq(&req);
+  if (code != TSDB_CODE_SUCCESS) {
+    nodesDestroyList(pCols);
+  } else {
+    pStmt->pResultCols = pCols;
+  }
+  return code;
+}
+
 static int32_t translateCreateStream(STranslateContext* pCxt, SCreateStreamStmt* pStmt) {
   int32_t            code = TSDB_CODE_SUCCESS;
   SCMCreateStreamReq createReq = {0};
 
-  PAR_ERR_JRET(resolveCreateStreamTimeContext(pCxt, pStmt));
-  PAR_ERR_JRET(rebindCreateStreamTimeContext(pCxt, pStmt));
-  PAR_ERR_JRET(checkCreateStream(pCxt, pStmt));
-  PAR_ERR_JRET(buildCreateStreamReq(pCxt, pStmt, &createReq));
-  PAR_ERR_JRET(collectCreateStreamTriggerTable(pCxt, pStmt));
+  PAR_ERR_JRET(compileCreateStream(pCxt, pStmt, &createReq, NULL));
   // batch-meta-txn (stream phase 2): tag the request with the active txn so the mnode
   // takes the PRE_CREATE marker path instead of creating and deploying immediately.
   createReq.txnId = pCxt->pParseCxt->txnId;
@@ -36511,7 +36569,7 @@ static int32_t buildCreateTSMAReqBuildCreateDropStreamReq(STranslateContext* pCx
   int32_t    currLevel = pCxt->currLevel;
   pCxt->currLevel = ++(pCxt->levelNo);
 
-  PAR_ERR_JRET(buildCreateStreamReq(pCxt, pCreateStream, &createreq));
+  PAR_ERR_JRET(buildCreateStreamReq(pCxt, pCreateStream, &createreq, NULL));
 
   pCxt->currClause = currClause;
   pCxt->pCurrStmt = pCurrStmt;
@@ -38257,6 +38315,9 @@ static int32_t translateQuery(STranslateContext* pCxt, SNode* pNode) {
     case QUERY_NODE_KILL_SSMIGRATE_STMT:
       code = translateKillSsMigrate(pCxt, (SKillStmt*)pNode);
       break;
+    case QUERY_NODE_DESCRIBE_STREAM_STMT:
+      code = translateDescribeStream(pCxt, (SDescribeStreamStmt*)pNode);
+      break;
     case QUERY_NODE_CREATE_STREAM_STMT:
       code = translateCreateStream(pCxt, (SCreateStreamStmt*)pNode);
       break;
@@ -38649,6 +38710,7 @@ static int32_t updateStreamSubquery(STranslateContext* pCxt, STranslateContext* 
   int32_t code = TSDB_CODE_SUCCESS;
 
   if (inStreamCalcClause(pCxt)) {
+    pSubCxt->origStmtType = pCxt->origStmtType;
     pSubCxt->streamInfo = pCxt->streamInfo;
     pSubCxt->streamTimezone = pCxt->streamTimezone;
     pSubCxt->pStreamTimeConfig = pCxt->pStreamTimeConfig;
@@ -38791,15 +38853,11 @@ static int32_t extractQueryResultSchema(const SNodeList* pProjections, int32_t* 
   int32_t index = 0;
   FOREACH(pNode, pProjections) {
     SExprNode* pExpr = (SExprNode*)pNode;
-    if (TSDB_DATA_TYPE_NULL == pExpr->resType.type) {
-      (*pSchema)[index].type = TSDB_DATA_TYPE_VARCHAR;
-      (*pSchema)[index].bytes = VARSTR_HEADER_SIZE;
-    } else {
-      (*pSchema)[index].type = pExpr->resType.type;
-      (*pSchema)[index].bytes = pExpr->resType.bytes;
-      if (ppExtSchemas) {
-        (*ppExtSchemas)[index].typeMod = calcTypeMod(&pExpr->resType);
-      }
+    SDataType  type = getProjectionResultType(pExpr->resType);
+    (*pSchema)[index].type = type.type;
+    (*pSchema)[index].bytes = type.bytes;
+    if (ppExtSchemas) {
+      (*ppExtSchemas)[index].typeMod = calcTypeMod(&type);
     }
     (*pSchema)[index].colId = index + 1;
     if ('\0' != pExpr->userAlias[0]) {
@@ -39201,6 +39259,12 @@ int32_t extractResultSchema(const SNode* pRoot, int32_t* numOfCols, SSchema** pS
       return extractQueryResultSchema(getProjectList(pRoot), numOfCols, pSchema, ppExtSchemas);
     case QUERY_NODE_EXPLAIN_STMT:
       return extractExplainResultSchema(numOfCols, pSchema);
+    case QUERY_NODE_DESCRIBE_STREAM_STMT:
+      *numOfCols = DESCRIBE_STREAM_RESULT_COLS;
+      *pSchema = taosMemoryMalloc(sizeof(describeStreamResultSchema));
+      if (*pSchema == NULL) return terrno;
+      memcpy(*pSchema, describeStreamResultSchema, sizeof(describeStreamResultSchema));
+      return TSDB_CODE_SUCCESS;
     case QUERY_NODE_DESCRIBE_STMT: {
       SDescribeStmt* pNode = (SDescribeStmt*)pRoot;
       return extractDescribeResultSchema(pNode->pMeta, numOfCols, pSchema);
@@ -47895,6 +47959,7 @@ static int32_t setQuery(STranslateContext* pCxt, SQuery* pQuery) {
       pQuery->execMode = QUERY_EXEC_MODE_SCHEDULE;
       pQuery->msgType = toMsgType(((SVnodeModifyOpStmt*)pQuery->pRoot)->sqlNodeType);
       break;
+    case QUERY_NODE_DESCRIBE_STREAM_STMT:
     case QUERY_NODE_DESCRIBE_STMT:
     case QUERY_NODE_DESCRIBE_EXT_SOURCE_STMT:
     case QUERY_NODE_SHOW_EXT_SOURCE_CAPABILITY_STMT:

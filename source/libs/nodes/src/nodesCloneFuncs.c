@@ -2541,6 +2541,12 @@ static void rebindStreamCreateTimeInfo(SCreateStreamStmt* pStmt) {
   rebindStreamCreateTimeQuery(pStmt->pQuery, pStmt->pTimeInfo);
 }
 
+static int32_t describeStreamStmtCopy(const SDescribeStreamStmt* pSrc, SDescribeStreamStmt* pDst) {
+  CLONE_NODE_FIELD(pCreate);
+  CLONE_NODE_LIST_FIELD(pResultCols);
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t createStreamStmtCopy(const SCreateStreamStmt* pSrc, SCreateStreamStmt* pDst) {
   COPY_CHAR_ARRAY_FIELD(streamDbName);
   COPY_CHAR_ARRAY_FIELD(streamName);
@@ -2807,6 +2813,9 @@ int32_t nodesCloneNode(const SNode* pNode, SNode** ppNode) {
     }
     case QUERY_NODE_SELECT_STMT:
       code = selectStmtCopy((const SSelectStmt*)pNode, (SSelectStmt*)pDst);
+      break;
+    case QUERY_NODE_DESCRIBE_STREAM_STMT:
+      code = describeStreamStmtCopy((const SDescribeStreamStmt*)pNode, (SDescribeStreamStmt*)pDst);
       break;
     case QUERY_NODE_CREATE_STREAM_STMT:
       code = createStreamStmtCopy((const SCreateStreamStmt*)pNode, (SCreateStreamStmt*)pDst);
