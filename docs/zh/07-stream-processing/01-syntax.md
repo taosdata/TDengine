@@ -695,7 +695,7 @@ config_item: {timezone = timezone_name | firstDayOfWeek = first_day_of_week}
 - FILL_HISTORY_FIRST[(start_time)]：指定需要从 `start_time`（事件时间）开始优先触发历史数据计算，未指定时从最早的记录开始触发计算。该选项适合在需要按照时间顺序计算历史数据且历史数据计算完成前不需要实时计算的场景下指定，未指定时优先实时计算，不能与 `FILL_HISTORY` 同时指定。定时触发（PERIOD）模式下不支持历史计算。
 - CALC_NOTIFY_ONLY：指定计算结果只发送通知，不保存到输出表，未指定时默认会保存到输出表。
 - LOW_LATENCY_CALC：指定触发后需要低延迟的计算或通知，单次触发发生后会立即启动计算或通知。低延迟的计算或通知会保证实时流式计算任务的时效性，但是也会造成处理效率的降低，有可能需要更多的处理资源才能满足需求，因此只推荐在业务有强时效性要求时使用。未指定时单次触发发生后有可能不会立即进行计算，采用批量计算与通知的方式来达到较好的资源利用效率。
-- PRE_FILTER(expr) ：指定在触发进行前对触发表进行数据过滤处理，只有符合条件的数据才会进入触发判断，`expr` 中可以包含列、标签、常量及其标量与逻辑运算。例如：`col1 > 0` 则只有 col1 为正数的数据行可以进行触发，未指定时无触发表数据过滤。
+- PRE_FILTER(expr) ：指定在触发进行前对触发表进行数据过滤处理，只有符合条件的数据才会进入触发判断，`expr` 中可以包含列、标签、常量及其标量与逻辑运算。在该表达式中使用子查询会导致编译错误。例如：`col1 > 0` 则只有 col1 为正数的数据行可以进行触发，未指定时无触发表数据过滤。
 - FORCE_OUTPUT：指定计算结果强制输出选项，当某次触发没有计算结果时将强制输出一行数据，除常量外（含常量对待列）其他列的值都为 NULL，后续版本会增加更多填充策略。
 - MAX_DELAY(delay_time)：指定在窗口未关闭时的最长等待的时长（处理时间），从窗口开启时每经过该时间段且窗口仍未关闭时产生触发，非窗口触发时自动忽略。当窗口触发存在 `TRUE_FOR` 条件且 `TRUE_FOR` 时长大于 `MAX_DELAY` 时，`MAX_DELAY` 仍然生效 (即使最终当前窗口未满足 `TRUE_FOR` 条件)。`delay_time` 为等待时长，支持时间字面量或 duration Tag 列名；字面量支持的时间单位包括：秒 (s)、分 (m)、小时 (h)、天 (d)，最小允许的值为 3 秒，误差范围在 1 秒以内，当计算时长超过 `delay_time` 时忽略期间的 `MAX_DELAY` 触发。`WATERMARK` 的判断逻辑早于窗口判定，因此可能出现设定 `max_delay` 但仍未产生触发的情况，这是由于窗口并未真正开启。
 - **TRUE_FOR / MAX_DELAY 引用 Tag 列**：窗口触发中的 `TRUE_FOR`（含 `start(...)`、`end(...)` 及 `AND`/`OR` 组合）可将 `duration_time`、`COUNT n` 替换为超级表 Tag 列名；`MAX_DELAY` 同理可引用 duration Tag。duration Tag 支持字符串（如 `'3s'`）或以库时间精度（`ms`、`us` 或 `ns`）为单位的整型；count Tag 须为正整数。`PARTITION BY` 不含 `tbname` 时，被引用 Tag 须显式出现在分区列表中；包含 `tbname` 时，可省略门限 Tag，系统会在内部补充并支持其 `SET TAG` 热更新，显式参与分区的 Tag 仍不允许 `SET TAG`。非法或空值 Tag 会打印 ERROR 并按 0 处理，对应分组继续正常处理且不影响其他分组。开始事件树叶子上的局部 `TRUE_FOR` 以及嵌套 `WINDOW(...)` 触发器暂不支持 Tag 门限。
@@ -991,6 +991,38 @@ event_type: {WINDOW_OPEN | WINDOW_CLOSE | IDLE | RESUME}
   - idleDurationMs：长整型，从空闲开始到恢复的持续时长（毫秒），使用单调时钟计算。
 
 同一分组的一次空闲周期内，IDLE 与对应的 RESUME 事件具有相同的 `triggerId`，便于外部系统关联两个事件。
+
+## 预览流的输出列
+
+在完整的 `CREATE STREAM` 语句前加上 `DESCRIBE`，可以在建流前查看计算查询的输出列。预览仅读取编译所需的元数据，按当前用户的权限校验流定义，并检查已有目标表的兼容性。编译失败时会返回与实际建流相同的编译错误。要创建流、处理数据和发送配置的通知，请单独执行 `CREATE STREAM`。
+
+对于 `FILE(...)` 数据源，预览根据声明的列结构推导输出列，最多可声明 4096 列。执行 `CREATE STREAM` 时才会打开 CSV 文件并校验数据行。
+
+例如，毫秒精度的数据库 `db` 中已有源表 `src(ts TIMESTAMP, v INT)`。以下语句预览每分钟的窗口起点和记录数，目标表为待创建的 `db.dst`。
+
+```sql
+DESCRIBE CREATE STREAM db.s INTERVAL(1m) SLIDING(1m) FROM db.src
+INTO db.dst (ts, samples)
+AS SELECT _twstart AS window_start, COUNT(*) AS sample_count FROM %%trows;
+```
+
+| field | type | length | precision | scale | is_timestamp |
+| --- | --- | --- | --- | --- | --- |
+| window_start | TIMESTAMP | 8 | 3 | NULL | true |
+| sample_count | BIGINT | 8 | NULL | NULL | false |
+
+结果按 `SELECT` 列表的顺序，每个可见输出列占一行。示例中的 `field` 取查询别名 `window_start` 和 `sample_count`；`INTO` 中的 `ts` 和 `samples` 用于绑定目标列。合法的纯通知流省略 `AS` 查询时，结果保留以下六个字段，行数为零。
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `field` | VARCHAR | 查询输出列的别名或引擎推导的列名。 |
+| `type` | VARCHAR | SQL 基本类型名，例如 `TIMESTAMP` 或 `DECIMAL`。 |
+| `length` | INT | 与表的 `DESCRIBE` 使用相同单位。定长类型按字节计，`VARCHAR` 和 `VARBINARY` 按最大内容字节数计，`NCHAR` 按字符数计。 |
+| `precision` | INT | `DECIMAL(p,s)` 的总位数 `p`。时间戳返回小数秒位数，毫秒、微秒、纳秒分别为 3、6、9。其他类型返回 `NULL`。 |
+| `scale` | INT | `DECIMAL(p,s)` 的小数位数 `s`，可以为 0。其他类型返回 `NULL`。 |
+| `is_timestamp` | BOOL | 该列的类型为 `TIMESTAMP` 时为 `true`，适用于任意位置的输出列。 |
+
+预览可使用已有流名。即使指定 `IF NOT EXISTS`，也会完整校验当前提交的定义。
 
 ## 删除流式计算
 

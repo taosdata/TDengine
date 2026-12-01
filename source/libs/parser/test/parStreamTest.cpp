@@ -42,6 +42,117 @@ using namespace std;
 namespace ParserTest {
 class ParserStreamTest : public ParserDdlTest {};
 
+TEST_F(ParserStreamTest, DescribeCreateStreamLocal) {
+  useDb("root", "stream_streamdb");
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    ASSERT_EQ(stage, PARSER_STAGE_TRANSLATE);
+    ASSERT_EQ(pQuery->execMode, QUERY_EXEC_MODE_LOCAL);
+    ASSERT_TRUE(pQuery->haveResultSet);
+    ASSERT_EQ(pQuery->pCmdMsg, nullptr);
+    ASSERT_EQ(pQuery->numOfResCols, 6);
+  });
+  run("describe create stream s_preview interval(1m) sliding(1m) from stream_triggerdb.stream_t1 "
+      "into stream_outdb.preview_dst (ts, samples) as select _twstart as window_start, "
+      "count(*) as sample_count from %%trows");
+}
+
+TEST_F(ParserStreamTest, DescribeCreateStreamProjection) {
+  useDb("root", "stream_streamdb");
+  const std::string create = "create stream s_preview interval(1m) sliding(1m) from stream_triggerdb.stream_t1 ";
+  const std::string output = "into stream_outdb.preview_dst (ts, samples) as ";
+  const std::string query = "select _twstart as window_start, count(*) as sample_count from %%trows";
+  std::vector<std::pair<std::string, int>> expected = {{"window_start", TSDB_DATA_TYPE_TIMESTAMP},
+                                                       {"sample_count", TSDB_DATA_TYPE_BIGINT}};
+  setCheckDdlFunc([&](const SQuery* pQuery, ParserStage stage) {
+    ASSERT_EQ(nodeType(pQuery->pRoot), QUERY_NODE_DESCRIBE_STREAM_STMT);
+    const auto* stmt = reinterpret_cast<const SDescribeStreamStmt*>(pQuery->pRoot);
+    ASSERT_EQ(LIST_LENGTH(stmt->pResultCols), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+      const auto* col = reinterpret_cast<const SColumnDefNode*>(nodesListGetNode(stmt->pResultCols, i));
+      EXPECT_EQ(expected[i].first, col->colName);
+      EXPECT_EQ(expected[i].second, col->dataType.type);
+    }
+  });
+  const std::string preview = "describe " + create;
+  run(preview + output + query);
+  runAsyncOnly(preview + output + query);
+  runClonedAst(preview + output + query);
+  run(preview + "notify('ws://localhost:8080') on (window_close) where sample_count > 0 " + output + query);
+  expected[1].second = TSDB_DATA_TYPE_INT;
+  run(preview + output +
+      "select ts as window_start, c1 as sample_count from stream_querydb.stream_t2 "
+      "union all select ts, c1 from stream_querydb.stream_t2");
+  expected.clear();
+  run(preview + "notify('ws://localhost:8080') on (window_close)");
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    ASSERT_NE(pQuery->pCmdMsg, nullptr);
+    EXPECT_EQ(pQuery->pCmdMsg->msgType, TDMT_MND_CREATE_STREAM);
+  });
+  run(create + output + query);
+}
+
+TEST_F(ParserStreamTest, DescribeCreateStreamPlaceholderAliases) {
+  useDb("root", "stream_streamdb");
+  std::vector<std::string> names = {"ts", "_placeholder_tbname", "_placeholder_column"};
+  setCheckDdlFunc([&](const SQuery* pQuery, ParserStage stage) {
+    const auto* stmt = reinterpret_cast<const SDescribeStreamStmt*>(pQuery->pRoot);
+    ASSERT_EQ(LIST_LENGTH(stmt->pResultCols), names.size());
+    for (size_t i = 0; i < names.size(); ++i) {
+      const auto* col = reinterpret_cast<const SColumnDefNode*>(nodesListGetNode(stmt->pResultCols, i));
+      EXPECT_EQ(names[i], col->colName);
+    }
+  });
+  const std::string prefix =
+      "describe create stream s_alias interval(1m) from stream_triggerdb.meters partition by tbname, location "
+      "into stream_outdb.preview_dst (t, tbl, grp) as select _twstart as ts, ";
+  run(prefix + "%%tbname as _placeholder_tbname, %%1 as _placeholder_column from %%trows");
+  names = {"ts", "%%tbname", "%%1"};
+  run(prefix + "%%tbname, %%1 from %%trows");
+}
+
+TEST_F(ParserStreamTest, DescribeCreateStreamRestoredTimeContext) {
+  for (bool explicitConfig : {false, true}) {
+    std::string sql = "describe create stream s_preview interval(1m) from stream_triggerdb.meters partition by tbname ";
+    if (explicitConfig) sql += "stream_options(config(timezone='Asia/Shanghai', firstDayOfWeek=4) | fill_history) ";
+    sql +=
+        "into stream_outdb.preview_dst as select _twstart as window_start, %%tbname as _placeholder_tbname from "
+        "%%trows";
+    std::array<char, 1024> msg = {};
+    SParseContext          cxt = {};
+    cxt.db = "stream_streamdb";
+    cxt.pUser = "root";
+    cxt.isSuperUser = true;
+    cxt.pSql = sql.c_str();
+    cxt.sqlLen = sql.size();
+    cxt.pMsg = msg.data();
+    cxt.msgLen = msg.size();
+    cxt.firstDayOfWeek = 2;
+    tstrncpy(cxt.timezoneName, "UTC", sizeof(cxt.timezoneName));
+    SQuery* query = nullptr;
+    ASSERT_EQ(parse(&cxt, &query), TSDB_CODE_SUCCESS) << msg.data();
+    unique_ptr<SQuery, decltype(&qDestroyQuery)> queryGuard(query, qDestroyQuery);
+    char*                                        json = nullptr;
+    int32_t                                      len = 0;
+    ASSERT_EQ(nodesNodeToString(query->pRoot, false, &json, &len), TSDB_CODE_SUCCESS);
+    auto                                 freeJson = [](char* value) { taosMemoryFree(value); };
+    unique_ptr<char, decltype(freeJson)> jsonGuard(json, freeJson);
+    nodesDestroyNode(query->pRoot);
+    query->pRoot = nullptr;
+    ASSERT_EQ(nodesStringToNode(json, &query->pRoot), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(authenticate(&cxt, query, nullptr), TSDB_CODE_SUCCESS) << msg.data();
+    ASSERT_EQ(translate(&cxt, query, nullptr), TSDB_CODE_SUCCESS) << msg.data();
+    const auto* preview = reinterpret_cast<const SDescribeStreamStmt*>(query->pRoot);
+    const auto* create = reinterpret_cast<const SCreateStreamStmt*>(preview->pCreate);
+    ASSERT_NE(create->pTimeInfo, nullptr);
+    EXPECT_STREQ(create->pTimeInfo->config.timezone, explicitConfig ? "Asia/Shanghai" : "UTC");
+    EXPECT_EQ(create->pTimeInfo->config.firstDayOfWeek, explicitConfig ? 4 : 2);
+    EXPECT_EQ(query->execMode, QUERY_EXEC_MODE_LOCAL);
+    ASSERT_EQ(LIST_LENGTH(preview->pResultCols), 2);
+    const auto* col = reinterpret_cast<const SColumnDefNode*>(nodesListGetNode(preview->pResultCols, 1));
+    EXPECT_STREQ(col->colName, "_placeholder_tbname");
+  }
+}
+
 TEST_F(ParserStreamTest, AnomalyWindowPlaceholderQualifiedColumn) {
   useDb("0", "stream_triggerdb");
   runParseOnly("CREATE STREAM sm2 INTERVAL(1h) SLIDING(1h) FROM meters PARTITION BY tbname "

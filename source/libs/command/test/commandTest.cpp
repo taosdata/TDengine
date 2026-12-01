@@ -342,6 +342,71 @@ namespace {
 using QueryPtr = std::unique_ptr<SQuery, decltype(&qDestroyQuery)>;
 using FilterCase = std::tuple<int8_t, EExtSourceType>;
 
+TEST(DescribeResultSchemaTest, StreamProjectionRows) {
+  struct Row {
+    const char* field;
+    SDataType   type;
+    const char* typeName;
+    int         length;
+    int         precision;
+    int         scale;
+  };
+  const Row rows[] = {
+      {"window_start", {TSDB_DATA_TYPE_TIMESTAMP, TSDB_TIME_PRECISION_MILLI, 0, 8}, "TIMESTAMP", 8, 3, -1},
+      {"sample_count", {TSDB_DATA_TYPE_BIGINT, 0, 0, 8}, "BIGINT", 8, -1, -1},
+      {"amount", {TSDB_DATA_TYPE_DECIMAL64, 12, 4, 8}, "DECIMAL", 8, 12, 4},
+      {"quantity", {TSDB_DATA_TYPE_DECIMAL64, 12, 0, 8}, "DECIMAL", 8, 12, 0},
+      {"large", {TSDB_DATA_TYPE_DECIMAL, 30, 9, 16}, "DECIMAL", 16, 30, 9},
+      {"label", {TSDB_DATA_TYPE_NCHAR, 0, 0, 4 * TSDB_NCHAR_SIZE + VARSTR_HEADER_SIZE}, "NCHAR", 4, -1, -1},
+      {"text", {TSDB_DATA_TYPE_VARCHAR, 0, 0, 12 + VARSTR_HEADER_SIZE}, "VARCHAR", 12, -1, -1},
+      {"micro", {TSDB_DATA_TYPE_TIMESTAMP, TSDB_TIME_PRECISION_MICRO, 0, 8}, "TIMESTAMP", 8, 6, -1},
+      {"nano", {TSDB_DATA_TYPE_TIMESTAMP, TSDB_TIME_PRECISION_NANO, 0, 8}, "TIMESTAMP", 8, 9, -1},
+  };
+  SDescribeStreamStmt stmt = {};
+  stmt.type = QUERY_NODE_DESCRIBE_STREAM_STMT;
+  auto freeMemory = [](void* ptr) { taosMemoryFree(ptr); };
+  auto execute = [&]() {
+    SRetrieveTableRsp* rsp = nullptr;
+    EXPECT_EQ(qExecCommand(nullptr, true, 0, reinterpret_cast<SNode*>(&stmt), &rsp, 0, nullptr), TSDB_CODE_SUCCESS);
+    return std::unique_ptr<SRetrieveTableRsp, decltype(freeMemory)>(rsp, freeMemory);
+  };
+  auto empty = execute();
+  ASSERT_NE(empty.get(), nullptr);
+  EXPECT_EQ(htobe64(empty->numOfRows), 0);
+  EXPECT_EQ(ntohl(empty->numOfCols), 6);
+  for (const Row& row : rows) {
+    SColumnDefNode* col = nullptr;
+    ASSERT_EQ(nodesMakeNode(QUERY_NODE_COLUMN_DEF, reinterpret_cast<SNode**>(&col)), TSDB_CODE_SUCCESS);
+    tstrncpy(col->colName, row.field, sizeof(col->colName));
+    col->dataType = row.type;
+    ASSERT_EQ(nodesListMakeStrictAppend(&stmt.pResultCols, reinterpret_cast<SNode*>(col)), TSDB_CODE_SUCCESS);
+  }
+  std::unique_ptr<SNodeList, decltype(&nodesDestroyList)> list(stmt.pResultCols, nodesDestroyList);
+  auto                                                    rsp = execute();
+  ASSERT_NE(rsp.get(), nullptr);
+  SSDataBlock block = {};
+  ASSERT_EQ(
+      blockDecodeBounded(&block, rsp->data + PAYLOAD_PREFIX_LEN, ntohl(rsp->payloadLen) - PAYLOAD_PREFIX_LEN, nullptr),
+      TSDB_CODE_SUCCESS);
+  EXPECT_EQ(block.info.rows, sizeof(rows) / sizeof(rows[0]));
+  for (int i = 0; i < block.info.rows; ++i) {
+    const Row& row = rows[i];
+    auto       column = [&](int idx) { return static_cast<SColumnInfoData*>(taosArrayGet(block.pDataBlock, idx)); };
+    for (int j = 0; j < 2; ++j) {
+      char* str = colDataGetData(column(j), i);
+      EXPECT_EQ(std::string(varDataVal(str), varDataLen(str)), j == 0 ? row.field : row.typeName);
+    }
+    EXPECT_EQ(GET_INT32_VAL(colDataGetData(column(2), i)), row.length);
+    for (int j = 3; j <= 4; ++j) {
+      int value = j == 3 ? row.precision : row.scale;
+      EXPECT_EQ(colDataIsNull_s(column(j), i), value < 0);
+      if (value >= 0) EXPECT_EQ(GET_INT32_VAL(colDataGetData(column(j), i)), value);
+    }
+    EXPECT_EQ(*colDataGetData(column(5), i), row.type.type == TSDB_DATA_TYPE_TIMESTAMP);
+  }
+  blockDataFreeRes(&block);
+}
+
 TEST(DescribeResultSchemaTest, MatchesParserForEveryTableLayout) {
   auto freeMemory = [](void* ptr) { taosMemoryFree(ptr); };
   const int8_t tableTypes[] = {TSDB_NORMAL_TABLE, TSDB_CHILD_TABLE, TSDB_SUPER_TABLE,

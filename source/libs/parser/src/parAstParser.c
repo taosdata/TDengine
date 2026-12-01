@@ -2822,6 +2822,9 @@ static int32_t collectMetaKeyFromQuery(SCollectMetaKeyCxt* pCxt, SNode* pStmt) {
     case QUERY_NODE_SCAN_VGROUPS_STMT:
       code = collectMetaKeyFromScanVgroups(pCxt, (SScanVgroupsStmt*)pStmt);
       break;
+    case QUERY_NODE_DESCRIBE_STREAM_STMT:
+      code = collectMetaKeyFromCreateStream(pCxt, (SCreateStreamStmt*)((SDescribeStreamStmt*)pStmt)->pCreate);
+      break;
     case QUERY_NODE_CREATE_STREAM_STMT:
       code = collectMetaKeyFromCreateStream(pCxt, (SCreateStreamStmt*)pStmt);
       break;

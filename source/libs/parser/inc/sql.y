@@ -1755,8 +1755,10 @@ full_view_name(A) ::= view_name(B).                                             
 full_view_name(A) ::= db_name(B) NK_DOT view_name(C).                             { A = createViewNode(pCxt, &B, &C); }
 
 /************************************************ create/drop stream **************************************************/
-cmd ::= CREATE STREAM not_exists_opt(A) full_stream_name(B) stream_trigger(C)
-        stream_outtable_opt(D) as_subquery_opt(E).                                { pCxt->pRootNode = createCreateStreamStmt(pCxt, A, B, C, D, E); }
+cmd ::= CREATE STREAM stream_definition(A). { pCxt->pRootNode = A; }
+cmd ::= DESCRIBE CREATE STREAM stream_definition(A). { pCxt->pRootNode = createDescribeStreamStmt(pCxt, A); }
+stream_definition(S) ::= not_exists_opt(A) full_stream_name(B) stream_trigger(C)
+        stream_outtable_opt(D) as_subquery_opt(E).                                { S = createCreateStreamStmt(pCxt, A, B, C, D, E); }
 cmd ::= DROP STREAM exists_opt(A) stream_name_list(B).                            { pCxt->pRootNode = createDropStreamStmt(pCxt, A, B); }
 cmd ::= STOP STREAM exists_opt(A) full_stream_name(B).                            { pCxt->pRootNode = createPauseStreamStmt(pCxt, A, B); }
 cmd ::= START STREAM exists_opt(A) ignore_opt(C) full_stream_name(B).             { pCxt->pRootNode = createResumeStreamStmt(pCxt, A, C, B); }
