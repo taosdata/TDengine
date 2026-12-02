@@ -570,6 +570,52 @@ WHERE a.voltage > 220
   AND b.voltage > 220;
 ```
 
+When ON is omitted, this left ASOF join defaults to the nearest record at or before each left timestamp:
+
+```sql
+SELECT
+  a.ts,
+  b.ts AS matched_ts,
+  b.voltage
+FROM d1001 a
+LEFT ASOF JOIN d1002 b;
+```
+
+With JLIMIT 2, each left record matches up to two nearest records at or before its timestamp. Their timestamps can differ, and fewer than two matches are not padded to two:
+
+```sql
+SELECT
+  a.ts,
+  b.ts AS matched_ts,
+  b.voltage
+FROM d1001 a
+LEFT ASOF JOIN d1002 b
+            ON a.ts >= b.ts JLIMIT 2
+ORDER BY a.ts, matched_ts;
+```
+
+To find the nearest record that satisfies a voltage condition, filter the matched input before ASOF. For readings at the specified left-side location, match the nearest Beijing reading in the same group with voltage above 220V. The groupId equality in ON restricts matching by group; the right side is NULL when no qualifying historical reading exists:
+
+```sql
+SELECT
+  a.ts,
+  a.groupId,
+  b.voltage
+FROM meters a
+LEFT ASOF JOIN (
+  SELECT
+    ts,
+    voltage,
+    groupId
+  FROM meters
+  WHERE location = 'Beijing'
+    AND voltage > 220
+) b
+            ON a.ts >= b.ts
+           AND a.groupId = b.groupId
+WHERE a.location = 'California.SanFrancisco';
+```
+
 ### Left/Right Window Join
 
 #### Definition
@@ -687,6 +733,29 @@ FROM d1001 a
 LEFT WINDOW JOIN d1002 b WINDOW_OFFSET(-1s, 1s)
 WHERE a.voltage > 220
 HAVING (AVG(b.voltage) > 220);
+```
+
+Match right records at exactly the same instant, then count non-NULL voltages and average voltage in each left record's window. An unmatched left record is retained with matched_values equal to 0 and avg_voltage equal to NULL:
+
+```sql
+SELECT
+  a.ts,
+  COUNT(b.voltage) AS matched_values,
+  AVG(b.voltage) AS avg_voltage
+FROM d1001 a
+LEFT WINDOW JOIN d1002 b WINDOW_OFFSET(0s, 0s);
+```
+
+To match supertables by group, use a tag equality in ON. Each left record below counts right records at the same instant and in the same group. This matching condition is not GROUP BY and does not collapse distinct left records:
+
+```sql
+SELECT
+  a.ts,
+  a.groupId,
+  COUNT(b.ts) AS matched_rows
+FROM meters a
+LEFT WINDOW JOIN meters b
+              ON a.groupId = b.groupId WINDOW_OFFSET(0s, 0s);
 ```
 
 ### Full Outer Join

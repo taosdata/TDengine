@@ -549,6 +549,52 @@ WHERE a.voltage > 220
   AND b.voltage > 220;
 ```
 
+省略 `ON` 时，以下左 ASOF 连接默认匹配同一时刻或此前最近的一条记录：
+
+```sql
+SELECT
+  a.ts,
+  b.ts AS matched_ts,
+  b.voltage
+FROM d1001 a
+LEFT ASOF JOIN d1002 b;
+```
+
+使用 `JLIMIT 2` 时，每条左侧记录最多匹配两条不晚于它的最近记录。这两条记录可以具有不同时间戳；不足两条时不会补足到两条：
+
+```sql
+SELECT
+  a.ts,
+  b.ts AS matched_ts,
+  b.voltage
+FROM d1001 a
+LEFT ASOF JOIN d1002 b
+            ON a.ts >= b.ts JLIMIT 2
+ORDER BY a.ts, matched_ts;
+```
+
+若要匹配“满足电压条件的最近记录”，应先过滤被匹配侧，再执行 ASOF。下例只为左侧指定地点的读数匹配北京同组、且电压大于 220V 的最近读数；ON 中的 groupId 等值条件限定分组，没有符合条件的历史读数时右侧为 NULL：
+
+```sql
+SELECT
+  a.ts,
+  a.groupId,
+  b.voltage
+FROM meters a
+LEFT ASOF JOIN (
+  SELECT
+    ts,
+    voltage,
+    groupId
+  FROM meters
+  WHERE location = 'Beijing'
+    AND voltage > 220
+) b
+            ON a.ts >= b.ts
+           AND a.groupId = b.groupId
+WHERE a.location = 'California.SanFrancisco';
+```
+
 ### Left/Right Window Join
 
 #### 定义
@@ -640,6 +686,29 @@ FROM d1001 a
 LEFT WINDOW JOIN d1002 b WINDOW_OFFSET(-1s, 1s)
 WHERE a.voltage > 220
 HAVING (AVG(b.voltage) > 220);
+```
+
+以下查询只匹配同一时刻的右侧记录，并在每条左侧记录的窗口内统计非空电压数和平均电压。没有匹配时仍保留左侧记录，`matched_values` 为 0，`avg_voltage` 为 NULL：
+
+```sql
+SELECT
+  a.ts,
+  COUNT(b.voltage) AS matched_values,
+  AVG(b.voltage) AS avg_voltage
+FROM d1001 a
+LEFT WINDOW JOIN d1002 b WINDOW_OFFSET(0s, 0s);
+```
+
+超级表之间按组匹配时，使用 ON 中的标签等值条件。下面每条左侧记录只统计同组、同一时刻的右侧记录；该分组条件不是 GROUP BY，不会把不同左侧记录合并：
+
+```sql
+SELECT
+  a.ts,
+  a.groupId,
+  COUNT(b.ts) AS matched_rows
+FROM meters a
+LEFT WINDOW JOIN meters b
+              ON a.groupId = b.groupId WINDOW_OFFSET(0s, 0s);
 ```
 
 ### Full Outer Join
