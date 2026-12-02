@@ -1016,4 +1016,93 @@ TEST_F(AsyncSlotEnv, invalidSlotIsRejected) {
 }
 
 }  // namespace
+
+// Defect 7184497985: ASYNC_CHECK_HANDLE used to leave through _return1, which
+// releases a reference, even when its own validation acquire returned NULL and
+// therefore took none. Releasing a reference that was never acquired drops the
+// count below the number of real holders and frees the SExHandle while another
+// thread still holds it, which is the heap-use-after-free on exh->handle in
+// transReleaseSrvHandle.
+static int32_t g_transSvrRefFreed = 0;
+static void    transSvrTestRefFp(void *p) { g_transSvrRefFreed++; }
+
+TEST(TransSvrHandleRef, ReleaseSrvHandleDoesNotDropForeignReference) {
+  g_transSvrRefFreed = 0;
+  int32_t refMgt = taosOpenRef(16, transSvrTestRefFp);
+  ASSERT_GE(refMgt, 0);
+
+  SExHandle *exh = (SExHandle *)taosMemoryCalloc(1, sizeof(SExHandle));
+  ASSERT_NE(exh, nullptr);
+
+  // createConn(): the ref entry itself plus the reference the connection holds.
+  exh->refId = transAddExHandle(refMgt, exh);
+  ASSERT_GE(exh->refId, 0);
+  ASSERT_EQ(exh, transAcquireExHandle(refMgt, exh->refId));
+
+  // A second holder, i.e. the thread that is inside transReleaseSrvHandle.
+  ASSERT_EQ(exh, transAcquireExHandle(refMgt, exh->refId));
+
+  // uvDestroyConn(): drop the reference the connection holds, then mark the ref
+  // removed. The count stays above zero because of the holder above, so the node
+  // survives with removed set and every later acquire fails without taking a ref.
+  transReleaseExHandle(refMgt, exh->refId);
+  transRemoveExHandle(refMgt, exh->refId);
+  EXPECT_EQ(0, g_transSvrRefFreed);
+
+  // Another thread releases the very same handle while that holder is still alive.
+  SRpcHandleInfo info = {0};
+  info.handle = exh;
+  info.refId = exh->refId;
+  info.refIdMgt = refMgt;
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, transReleaseSrvHandle(&info, 0));
+  EXPECT_EQ(0, g_transSvrRefFreed);
+
+  // Only the last real holder may let the object go.
+  transReleaseExHandle(refMgt, exh->refId);
+  EXPECT_EQ(1, g_transSvrRefFreed);
+
+  taosMemoryFree(exh);
+  taosCloseRef(refMgt);
+}
+
+// Defect 7184497985, second site: the worker loop drained a queued message whose
+// handle transAcquireExHandle() could no longer acquire (ref already removed while
+// another holder keeps the object alive) and still called transReleaseExHandle(),
+// giving back a reference the loop had never taken.
+extern "C" void tdSeamTest_drainAsyncMsg(int32_t refMgt, SExHandle *exh, int64_t refId);
+
+TEST(TransSvrHandleRef, AsyncQueueLoopDoesNotDropForeignReference) {
+  g_transSvrRefFreed = 0;
+  int32_t refMgt = taosOpenRef(16, transSvrTestRefFp);
+  ASSERT_GE(refMgt, 0);
+
+  SExHandle *exh = (SExHandle *)taosMemoryCalloc(1, sizeof(SExHandle));
+  ASSERT_NE(exh, nullptr);
+
+  // createConn(): the ref entry itself plus the reference the connection holds.
+  exh->refId = transAddExHandle(refMgt, exh);
+  ASSERT_GE(exh->refId, 0);
+  ASSERT_EQ(exh, transAcquireExHandle(refMgt, exh->refId));
+
+  // A second holder, i.e. a thread that is still using the handle.
+  ASSERT_EQ(exh, transAcquireExHandle(refMgt, exh->refId));
+
+  // uvDestroyConn(): drop the reference the connection holds, then mark the ref
+  // removed. The node survives with removed set, so the acquire inside the loop
+  // fails and takes no reference at all.
+  transReleaseExHandle(refMgt, exh->refId);
+  transRemoveExHandle(refMgt, exh->refId);
+  EXPECT_EQ(0, g_transSvrRefFreed);
+
+  // The worker loop drains a response that was queued for that connection.
+  tdSeamTest_drainAsyncMsg(refMgt, exh, exh->refId);
+  EXPECT_EQ(0, g_transSvrRefFreed);
+
+  // Only the last real holder may let the object go.
+  transReleaseExHandle(refMgt, exh->refId);
+  EXPECT_EQ(1, g_transSvrRefFreed);
+
+  taosMemoryFree(exh);
+  taosCloseRef(refMgt);
+}
 #endif

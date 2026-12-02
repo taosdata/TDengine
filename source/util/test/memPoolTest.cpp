@@ -2359,7 +2359,95 @@ TEST(functionsTest, internalFunc) {
   }
   mptDisableMemoryPoolUsage();
 
-  
+
+}
+
+TEST(functionsTest, jobQuotaRollbackOnRejectedAlloc) {
+  // A request that the job quota rejects consumes no memory, so it must leave no
+  // charge on the job. Without the rollback every further attempt grows the counter
+  // again, and a job that crossed the quota once can never allocate again.
+  void* pJob = NULL;
+  void* pSession = NULL;
+
+  int8_t  savedFullFunc = tsMemPoolFullFunc;
+  int32_t savedQuota = tsSingleQueryMaxMemorySize;
+  int64_t savedAvail = atomic_load_64(&tsCurrentAvailMemorySize);
+
+  mptInitPool();
+  TD_ALWAYS_ASSERT(0 == taosMemPoolCallocJob(0, 0, (void**)&pJob));
+  TD_ALWAYS_ASSERT(0 == taosMemPoolInitSession(gMemPoolHandle, &pSession, pJob, "id"));
+
+  SMemPoolJob* pJobInfo = (SMemPoolJob*)pJob;
+  int64_t      jobSize = atomic_load_64(&pJobInfo->allocMemSize);
+
+  tsMemPoolFullFunc = 0;
+  tsSingleQueryMaxMemorySize = 1;  // 1MB
+  mptEnableMemoryPoolUsage(gMemPoolHandle, pSession);
+
+  void* p = mptMemoryMalloc(2 * 1048576L);
+  TD_ALWAYS_ASSERT(NULL == p);
+  TD_ALWAYS_ASSERT(jobSize == atomic_load_64(&pJobInfo->allocMemSize));
+
+  // the same job must still be able to allocate once the quota allows it again
+  tsSingleQueryMaxMemorySize = savedQuota;
+  void* q = mptMemoryMalloc(1024);
+  TD_ALWAYS_ASSERT(NULL != q);
+  mptMemoryFree(q);
+  TD_ALWAYS_ASSERT(jobSize == atomic_load_64(&pJobInfo->allocMemSize));
+  mptDisableMemoryPoolUsage();
+
+  // The reserve check runs after the job was already charged, so it has to give that
+  // charge back too. The management thread refreshes the available size now and then, so
+  // keep forcing it down until a request is actually rejected.
+  tsSingleQueryMaxMemorySize = 1024;  // 1GB, wide enough for the quota check to pass
+  mptEnableMemoryPoolUsage(gMemPoolHandle, pSession);
+
+  int64_t reserveSize = ((SMemPool*)gMemPoolHandle)->cfg.reserveSize;
+  bool    reserveRejected = false;
+  for (int32_t i = 0; i < 64 && !reserveRejected; ++i) {
+    int64_t beforeRetry = atomic_load_64(&pJobInfo->allocMemSize);
+    atomic_store_64(&tsCurrentAvailMemorySize, reserveSize + 512);
+    void* r = mptMemoryMalloc(1024);
+    if (NULL == r) {
+      reserveRejected = true;
+      TD_ALWAYS_ASSERT(beforeRetry == atomic_load_64(&pJobInfo->allocMemSize));
+    } else {
+      // the available size was refreshed before the request, go around again
+      mptMemoryFree(r);
+    }
+  }
+  atomic_store_64(&tsCurrentAvailMemorySize, savedAvail);
+  TD_ALWAYS_ASSERT(reserveRejected);
+
+  // With no quota configured the reserve branch takes no charge, so it must not subtract
+  // one either: the counter would drift below what the job really holds.
+  tsSingleQueryMaxMemorySize = 0;
+  int64_t noQuotaSize = atomic_load_64(&pJobInfo->allocMemSize);
+  bool    noQuotaRejected = false;
+  for (int32_t i = 0; i < 64 && !noQuotaRejected; ++i) {
+    atomic_store_64(&tsCurrentAvailMemorySize, reserveSize + 512);
+    void* r = mptMemoryMalloc(1024);
+    if (NULL == r) {
+      noQuotaRejected = true;
+      TD_ALWAYS_ASSERT(noQuotaSize == atomic_load_64(&pJobInfo->allocMemSize));
+    } else {
+      mptMemoryFree(r);
+    }
+  }
+  atomic_store_64(&tsCurrentAvailMemorySize, savedAvail);
+  TD_ALWAYS_ASSERT(noQuotaRejected);
+  mptDisableMemoryPoolUsage();
+
+  taosMemPoolDestroySession(gMemPoolHandle, pSession);
+  taosMemPoolReleaseJob(pJob);
+
+  tsSingleQueryMaxMemorySize = savedQuota;
+  tsMemPoolFullFunc = savedFullFunc;
+
+  taosMemPoolClose(gMemPoolHandle);
+  while (gMemPoolHandle) {
+    taosMsleep(10);
+  }
 }
 #endif
 
