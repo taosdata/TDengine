@@ -2310,7 +2310,7 @@ int32_t tDecodeStreamHbMsg(SDecoder* pDecoder, SStreamHbMsg* pReq) {
         code = terrno;
         goto _exit;
       }
-      TAOS_CHECK_EXIT(tDecodeCStrAlloc(pDecoder, &pTask->extraErrMsg));
+      TAOS_CHECK_EXIT(tDecodeCStrAllocChecked(pDecoder, (void**)&pTask->extraErrMsg, NULL));
     }
   }
 
