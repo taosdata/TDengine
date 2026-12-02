@@ -31,17 +31,92 @@ from lib.app import app
 from lib.request_limiter import RequestLimiter
 
 
+class _StubConf:
+    """Configure stand-in so route tests pin the budget knobs instead of the file."""
+
+    path = "/etc/taos/taosanode.config.py"
+
+    def __init__(
+        self,
+        ratio=0.9,
+        wait_min=5.0,
+        wait_max=300.0,
+        caller_default=60,
+        legacy=None,
+        enabled=True,
+        max_concurrent=8,
+        max_queued=32,
+        threads=None,
+        reserve=2,
+    ):
+        self._ratio = ratio
+        self._wait_min = wait_min
+        self._wait_max = wait_max
+        self._caller_default = caller_default
+        self._legacy = legacy
+        self._enabled = enabled
+        self._max_concurrent = max_concurrent
+        self._max_queued = max_queued
+        self._threads = threads
+        self._reserve = reserve
+
+    def get_request_limiter_enabled(self):
+        return self._enabled
+
+    def validate_request_limiter_settings(self):
+        return None
+
+    def get_inert_request_limiter_settings(self):
+        return {}
+
+    def get_max_concurrent_requests(self):
+        return self._max_concurrent
+
+    def get_max_queued_requests(self):
+        return self._max_queued
+
+    def get_server_threads(self):
+        return self._threads
+
+    def get_limit_reserve_threads(self):
+        return self._reserve
+
+    def get_caller_default_timeout(self):
+        return self._caller_default
+
+    def get_queue_wait_ratio(self):
+        return self._ratio
+
+    def get_queue_wait_min(self):
+        return self._wait_min
+
+    def get_queue_wait_max(self):
+        return self._wait_max
+
+    def get_legacy_queue_wait_timeout(self):
+        return self._legacy
+
+
+class _StubConfigure:
+    def __init__(self, conf):
+        self._conf = conf
+
+    def get_instance(self):
+        return self._conf
+
+
 @contextlib.contextmanager
-def _client_with_limiter(max_concurrent, max_queued, wait=0):
+def _client_with_limiter(max_concurrent, max_queued, wait=0, conf=None):
     original_limiter = app_module._request_limiter
     original_testing = app.testing
     app.testing = True
     app_module._request_limiter = RequestLimiter(max_concurrent, max_queued, wait)
-    try:
-        yield app.test_client()
-    finally:
-        app_module._request_limiter = original_limiter
-        app.testing = original_testing
+    with mock.patch.object(app_module, "Configure", _StubConfigure(conf or _StubConf())):
+        try:
+            yield app.test_client()
+        finally:
+            app_module._request_limiter = original_limiter
+            app.testing = original_testing
 
 
 def test_saturated_analysis_route_returns_503_with_retry_after():
@@ -52,6 +127,7 @@ def test_saturated_analysis_route_returns_503_with_retry_after():
             assert resp.status_code == 503
             assert resp.headers["Retry-After"] == "5"
             assert resp.json["rows"] == -1
+            assert resp.json["reason"] == "QUEUE_FULL"
             assert "busy" in resp.json["msg"]
         finally:
             app_module._request_limiter.release()
@@ -69,12 +145,14 @@ def test_queue_full_rejection_reports_no_wait(caplog):
 
     assert resp.status_code == 503
     assert resp.headers["Retry-After"] == "5"
+    assert resp.json["reason"] == "QUEUE_FULL"
     assert "request queue is full" in caplog.text
 
 
 def test_wait_timeout_rejection_reports_the_spent_budget(caplog):
     """A request that waited the whole budget is not told to retry in 5s."""
-    with _client_with_limiter(max_concurrent=1, max_queued=1, wait=0.4) as client:
+    tight = _StubConf(caller_default=1, wait_min=0.0, wait_max=1.0)
+    with _client_with_limiter(max_concurrent=1, max_queued=1, wait=0, conf=tight) as client:
         assert app_module._request_limiter.acquire()
         try:
             with caplog.at_level(logging.WARNING):
@@ -84,7 +162,76 @@ def test_wait_timeout_rejection_reports_the_spent_budget(caplog):
 
     assert resp.status_code == 503
     assert resp.headers["Retry-After"] == "1"
-    assert "after waiting 0.4s" in caplog.text
+    assert resp.json["reason"] == "QUEUE_TIMEOUT"
+    assert "after waiting 0.9s" in caplog.text
+
+
+def test_budget_too_small_is_rejected_without_queueing():
+    """A caller that allows less than the queue floor is told so immediately."""
+    with _client_with_limiter(max_concurrent=1, max_queued=8, wait=1) as client:
+        resp = client.post("/series-diagnosis", json={"algo": "mad", "data": [], "option": "timeout=3"})
+        queued = app_module._request_limiter.snapshot()["queued"]
+
+    assert resp.status_code == 503
+    assert resp.headers["Retry-After"] == "5"
+    assert resp.json["reason"] == "BUDGET_TOO_SMALL"
+    assert queued == 0
+
+
+@pytest.mark.parametrize(
+    "payload,expected",
+    [
+        (None, 60),
+        ({}, 60),
+        ({"option": "algo=mad"}, 60),
+        ({"option": "algo=mad,timeout=120"}, 120),
+        ({"option": "algo=mad,timeout=999999"}, 1200),
+        ({"option": "algo=mad,timeout=0"}, 1),
+        ({"option": "algo=mad,timeout=abc"}, 60),
+        ({"option": "algo=mad,timeout=true"}, 60),
+    ],
+)
+def test_caller_budget_is_read_from_the_option_string(payload, expected):
+    """The budget only decides queueing, so a bad value falls back instead of failing."""
+    assert app_module._caller_budget(_StubConf(), payload) == expected
+
+
+@pytest.mark.parametrize(
+    "caller_budget,expected",
+    [
+        (60, 54.0),
+        (10, 9.0),
+        (120, 108.0),
+        (1200, 300.0),
+        (1, 1.0),
+    ],
+)
+def test_wait_budget_follows_the_caller_budget(caller_budget, expected):
+    assert app_module._wait_budget(_StubConf(), caller_budget) == pytest.approx(expected)
+
+
+def test_wait_budget_never_exceeds_the_caller_budget():
+    """The floor must not hand out more patience than the caller declared."""
+    assert app_module._wait_budget(_StubConf(caller_default=1), 1) == pytest.approx(1.0)
+
+
+def test_legacy_queue_wait_timeout_caps_the_budget():
+    assert app_module._wait_budget(_StubConf(legacy=30.0), 60) == pytest.approx(30.0)
+    assert app_module._wait_budget(_StubConf(legacy=10.0), 60) == pytest.approx(10.0)
+
+
+def test_disabled_limiter_never_rejects():
+    """With the kill switch on, an analysis request runs without admission control."""
+    original_limiter = app_module._request_limiter
+    app.testing = True
+    app_module._request_limiter = None
+    try:
+        with mock.patch.object(app_module, "handle_series_diagnosis", return_value={"rows": 1}):
+            resp = app.test_client().post("/series-diagnosis", json={"algo": "mad", "data": []})
+    finally:
+        app_module._request_limiter = original_limiter
+
+    assert resp.status_code == 200
 
 
 def test_status_answers_while_analysis_cap_is_full():
@@ -173,31 +320,48 @@ def _load_config_module(config_path):
     return config_module
 
 
-def test_limiter_config_mapping():
+def test_init_request_limiter_reflects_the_config_file():
+    """The limiter must be built from the shipped limits and the derived budget."""
     config_path = os.path.join(os.path.dirname(__file__), "..", "cfg", "taosanode.config.py")
     config_module = _load_config_module(config_path)
-
-    with _client_with_limiter(
+    stub = _StubConf(
+        ratio=config_module.queue_wait_ratio,
+        wait_min=config_module.queue_wait_min,
+        wait_max=config_module.queue_wait_max,
+        caller_default=config_module.caller_default_timeout,
         max_concurrent=config_module.max_concurrent_requests,
         max_queued=config_module.max_queued_requests,
-        wait=config_module.queue_wait_timeout,
-    ):
-        assert app_module._request_limiter._max_concurrent == config_module.max_concurrent_requests
-        assert app_module._request_limiter._max_queued == config_module.max_queued_requests
-        assert app_module._request_limiter._queue_wait_timeout == config_module.queue_wait_timeout
+        threads=config_module.threads,
+    )
+    expected_budget = min(
+        config_module.caller_default_timeout * config_module.queue_wait_ratio,
+        config_module.queue_wait_max,
+    )
+
+    original_limiter = app_module._request_limiter
+    try:
+        app_module._init_request_limiter(stub)
+        limiter = app_module._request_limiter
+        assert limiter._max_concurrent == config_module.max_concurrent_requests
+        assert limiter._max_queued == config_module.max_queued_requests
+        assert limiter._queue_wait_timeout == pytest.approx(expected_budget)
+    finally:
+        app_module._request_limiter = original_limiter
 
 
-def test_config_rejects_non_finite_timeout(monkeypatch):
+def test_config_rejects_non_finite_wait_settings(monkeypatch):
     from lib.conf import Configure
 
     conf = Configure.get_instance()
-    monkeypatch.setitem(conf._conf, "queue_wait_timeout", float('nan'))
-    with pytest.raises(ValueError, match="a number"):
-        conf.get_queue_wait_timeout()
+    for key in ("queue_wait_ratio", "queue_wait_min", "queue_wait_max"):
+        monkeypatch.setitem(conf._conf, key, float("nan"))
+        with pytest.raises(ValueError, match="a number"):
+            getattr(conf, f"get_{key}")()
 
-    monkeypatch.setitem(conf._conf, "queue_wait_timeout", float('inf'))
-    with pytest.raises(ValueError, match="a number"):
-        conf.get_queue_wait_timeout()
+        monkeypatch.setitem(conf._conf, key, float("inf"))
+        with pytest.raises(ValueError, match="a number"):
+            getattr(conf, f"get_{key}")()
+        monkeypatch.delitem(conf._conf, key, raising=False)
 
 
 def test_config_rejects_non_finite_concurrent(monkeypatch):
