@@ -46,6 +46,9 @@
 // Only this trigger translation unit and the thread driving the test use the injected clock.
 static threadlocal const int64_t *stTestWallNs;
 static threadlocal const int64_t *stTestMonoNs;
+static threadlocal void *(*stTestShadowCalloc)(int64_t, int64_t);
+
+void stTriggerTestSetShadowCalloc(void *(*allocate)(int64_t, int64_t)) { stTestShadowCalloc = allocate; }
 
 void stTriggerTestSetClock(const int64_t *wallNs, const int64_t *monoNs) {
   stTestWallNs = wallNs;
@@ -2119,11 +2122,22 @@ static void stRealtimeContextReleaseRetiredExtProgress(SSTriggerRealtimeContext 
 static int32_t stTriggerTaskRequestExtSourceIdentity(SStreamTriggerTask *pTask,
                                                       SSTriggerRealtimeContext *pContext, bool *pRequested);
 
-static int32_t stRealtimeBundleAlloc(SSTriggerRealtimeBundle **ppBundle) {
+static void *stRealtimeBundleCalloc(int64_t size, bool shadow) {
+#if defined(BUILD_TEST)
+  if (shadow && stTestShadowCalloc != NULL) {
+    return stTestShadowCalloc(1, size);
+  }
+#else
+  (void)shadow;
+#endif
+  return taosMemoryCalloc(1, size);
+}
+
+static int32_t stRealtimeBundleAlloc(SSTriggerRealtimeBundle **ppBundle, bool shadow) {
   if (ppBundle == NULL || *ppBundle != NULL) {
     return TSDB_CODE_INVALID_PARA;
   }
-  *ppBundle = taosMemoryCalloc(1, sizeof(SSTriggerRealtimeBundle));
+  *ppBundle = stRealtimeBundleCalloc(sizeof(SSTriggerRealtimeBundle), shadow);
   return *ppBundle == NULL ? terrno : TSDB_CODE_SUCCESS;
 }
 
@@ -2142,7 +2156,8 @@ static int32_t stRealtimeBundleInitContext(SSTriggerRealtimeBundle *pBundle, SSt
   if (pBundle == NULL || pTask == NULL || pBundle->pContext != NULL) {
     return TSDB_CODE_INVALID_PARA;
   }
-  SSTriggerRealtimeContext *pContext = taosMemoryCalloc(1, sizeof(SSTriggerRealtimeContext));
+  SSTriggerRealtimeContext *pContext =
+      stRealtimeBundleCalloc(sizeof(SSTriggerRealtimeContext), mode == STRIGGER_REALTIME_CONTEXT_SHADOW);
   if (pContext == NULL) {
     return terrno;
   }
@@ -2162,7 +2177,7 @@ static int32_t stRealtimeBundleCreateShadow(SStreamTriggerTask *pTask, SSTrigger
   if (pTask == NULL || ppBundle == NULL || *ppBundle != NULL) {
     return TSDB_CODE_INVALID_PARA;
   }
-  code = stRealtimeBundleAlloc(&pBundle);
+  code = stRealtimeBundleAlloc(&pBundle, true);
   if (code != TSDB_CODE_SUCCESS) {
     goto _end;
   }
@@ -15156,7 +15171,7 @@ int32_t stTriggerTaskDeploy(SStreamTriggerTask *pTask, SStreamTriggerDeployMsg *
   TSWAP(pTask->pNotifyAddrUrls, pMsg->pNotifyAddrUrls);
   pTask->addOptions = pMsg->addOptions;
   if (BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN)) {
-    code = stRealtimeBundleAlloc(&pTask->pRealtimeBundle);
+    code = stRealtimeBundleAlloc(&pTask->pRealtimeBundle, false);
     QUERY_CHECK_CODE(code, lino, _end);
   }
   pTask->notifyHistory = pMsg->notifyHistory;

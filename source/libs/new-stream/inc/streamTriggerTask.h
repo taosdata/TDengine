@@ -1548,6 +1548,7 @@ int32_t     stTriggerTaskGetExtRefBindingsForGid(SSTriggerExtOrigTableRef *pRef,
 
 #if defined(BUILD_TEST)
 void stTriggerTestSetClock(const int64_t *wallNs, const int64_t *monoNs);
+void stTriggerTestSetShadowCalloc(void *(*allocate)(int64_t, int64_t));
 void stTriggerTestPeriodPendingStats(SSTriggerRealtimeContext *pContext, int32_t *pCycles, int64_t *pGroups);
 /* Test seams for streamTriggerTaskTest. They expose the virtual-table patch state machine and the WAL
  * table-change gate so the retry/escalation and replay-dedup rules can be verified without a live
