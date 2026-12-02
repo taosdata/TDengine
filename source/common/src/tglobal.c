@@ -18,7 +18,7 @@
 #define _DEFAULT_SOURCE
 #include "cJSON.h"
 #include "defines.h"
-#ifndef WINDOWS
+#if !defined(WINDOWS) || defined(TD_ENTERPRISE)
 #include "envelope_crypto.h"
 #endif
 #include "os.h"
@@ -101,7 +101,7 @@ static SEnvelopePublicKey *tsXnodeDsnPublicKey = NULL;
 static bool                tsXnodeDsnConfigInitialized = false;
 
 static void taosReleaseXnodeDsnPublicKey(void) {
-#ifndef WINDOWS
+#if !defined(WINDOWS) || defined(TD_ENTERPRISE)
   if (tsXnodeDsnPublicKey != NULL) {
     (void)envelopeReleasePublicKey(&tsXnodeDsnPublicKey);
   }
@@ -110,7 +110,7 @@ static void taosReleaseXnodeDsnPublicKey(void) {
 #endif
 }
 
-#ifndef WINDOWS
+#if !defined(WINDOWS) || defined(TD_ENTERPRISE)
 static int32_t taosValidateXnodeDsnPublicKey(const SEnvelopePublicKey *key) {
   static const uint8_t self_test_plaintext[] = "xnode-dsn-key-self-test";
   SEnvelopeBatch *batch = NULL;
@@ -2162,7 +2162,7 @@ static int32_t taosSetServerCfg(SConfig *pCfg) {
     }
     tstrncpy(tsXnodedDsnPrivateKeyFile, pItem->str, PATH_MAX);
 
-#ifdef WINDOWS
+#if defined(WINDOWS) && !defined(TD_ENTERPRISE)
     if (tsXnodeDsnProtection != 0) {
       uError("xnode DSN protection is not supported on Windows");
       TAOS_RETURN(TSDB_CODE_NOT_SUPPORTED_IN_WINDOWS);

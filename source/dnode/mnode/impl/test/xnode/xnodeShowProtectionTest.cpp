@@ -23,6 +23,7 @@
  * @date 2026-09-15
  */
 
+#define TAOS_OS_WIDE_PATH
 #include <gtest/gtest.h>
 
 #include <cstdint>
@@ -30,26 +31,19 @@
 #include <cstring>
 #include <string>
 
-#ifndef WINDOWS
-#include <unistd.h>
-#endif
-
 extern "C" {
 #include "mndDef.h"
 #include "mndXnode.h"
 #include "osMemory.h"
 #include "taoserror.h"
 #include "tdef.h"
-#ifndef WINDOWS
 #include "os.h"
 #include "tconfig.h"
 #include "tglobal.h"
+#if !defined(WINDOWS) || defined(TD_ENTERPRISE)
+#include "envelope_crypto.h"
 #endif
 }
-
-#ifndef WINDOWS
-#undef close
-#endif
 
 namespace {
 
@@ -74,7 +68,7 @@ TEST_F(XnodeShowProtectionTest, ResolvesConfiguredOutputMode) {
   // intentionally downgraded to plaintext; pin that documented behavior.
   ASSERT_EQ(mndXnodeResolveShowMode(0, XNODE_DSN_OUTPUT_ENCRYPTED, &mode), TSDB_CODE_SUCCESS);
   EXPECT_EQ(mode, kPlaintext);
-#ifdef WINDOWS
+#if defined(WINDOWS) && !defined(TD_ENTERPRISE)
   EXPECT_EQ(mndXnodeResolveShowMode(1, XNODE_DSN_OUTPUT_DEFAULT, &mode), TSDB_CODE_NOT_SUPPORTED_IN_WINDOWS);
   EXPECT_EQ(mndXnodeResolveShowMode(1, XNODE_DSN_OUTPUT_ENCRYPTED, &mode), TSDB_CODE_NOT_SUPPORTED_IN_WINDOWS);
 #else
@@ -469,24 +463,93 @@ TEST_F(XnodeShowProtectionTest, EmptyQueryAndHashBytesPassThrough) {
   }
 }
 
-#ifndef WINDOWS
 // The e2e test below mutates process-global config state and creates a temp key
 // file mid-test; an ASSERT_* failure returns early, so cleanup hangs off these
 // scope guards instead of the happy path. Declare CfgStateGuard after
 // TempKeyFileGuard so config teardown runs before the file is removed.
 struct TempKeyFileGuard {
-  char path[64] = {0};
+  char path[PATH_MAX] = {0};
+  int32_t Write(const char *contents, size_t length) {
+    int32_t code = taosMulMkDir(TD_TMP_DIR_PATH);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    taosGetTmpfilePath(TD_TMP_DIR_PATH, "xnode public \xe5\xaf\x86\xe9\x92\xa5", path);
+    TdFilePtr file = taosOpenFile(path, TD_FILE_CREATE | TD_FILE_EXCL | TD_FILE_WRITE);
+    if (file == nullptr) {
+      ADD_FAILURE() << "taosOpenFile failed: " << terrstr();
+      path[0] = 0;
+      return TSDB_CODE_FAILED;
+    }
+    const int64_t written = taosWriteFile(file, contents, static_cast<int64_t>(length));
+    if (written != static_cast<int64_t>(length)) {
+      ADD_FAILURE() << "taosWriteFile failed: expected " << length << " bytes, wrote " << written
+                    << ", error: " << terrstr();
+    }
+    const int32_t closeCode = taosCloseFile(&file);
+    if (closeCode != TSDB_CODE_SUCCESS) {
+      ADD_FAILURE() << "taosCloseFile failed: " << terrstr();
+    }
+    return written == static_cast<int64_t>(length) ? closeCode : TSDB_CODE_FAILED;
+  }
   ~TempKeyFileGuard() {
-    if (path[0] != 0) (void)unlink(path);
+    if (path[0] != 0) (void)taosRemoveFile(path);
   }
 };
 
 struct CfgStateGuard {
   SArray *args = nullptr;
+  int32_t Preload() {
+    int32_t code = osDefaultInit();
+    if (code != TSDB_CODE_SUCCESS) return code;
+    taosCleanupCfg();
+    args = taosArrayInit(1, sizeof(SConfigPair));
+    if (args == nullptr) return TSDB_CODE_OUT_OF_MEMORY;
+    SConfigPair dataDir = {};
+    dataDir.name = "dataDir";
+    dataDir.value = TD_TMP_DIR_PATH;
+    if (taosArrayPush(args, &dataDir) == nullptr) return TSDB_CODE_OUT_OF_MEMORY;
+    return taosPreLoadCfg("", nullptr, nullptr, nullptr, args, false);
+  }
   ~CfgStateGuard() {
     if (args != nullptr) taosArrayDestroy(args);
     taosCleanupCfg();
   }
+};
+
+TEST_F(XnodeShowProtectionTest, DisabledProtectionDoesNotRequirePublicKey) {
+  CfgStateGuard cfgGuard;
+  ASSERT_EQ(cfgGuard.Preload(), TSDB_CODE_SUCCESS);
+  TempKeyFileGuard missingFile;
+  taosGetTmpfilePath(TD_TMP_DIR_PATH, "xnode-missing-public-key", missingFile.path);
+  ASSERT_EQ(cfgSetItem(taosGetCfg(), "xnodeDsnPublicKeyFile", missingFile.path, CFG_STYPE_CFG_FILE, true),
+            TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosApplyCfg("", nullptr, nullptr, nullptr, cfgGuard.args, false), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(taosGetXnodeDsnPublicKey(), nullptr);
+}
+
+TEST_F(XnodeShowProtectionTest, InvalidPublicKeyConfigurationFailsClosed) {
+  TempKeyFileGuard malformedFile;
+  ASSERT_EQ(malformedFile.Write("invalid public key", strlen("invalid public key")), TSDB_CODE_SUCCESS);
+  TempKeyFileGuard missingFile;
+  taosGetTmpfilePath(TD_TMP_DIR_PATH, "xnode-missing-public-key", missingFile.path);
+  const char *paths[] = {"", missingFile.path, malformedFile.path};
+  for (const char *path : paths) {
+    CfgStateGuard cfgGuard;
+    ASSERT_EQ(cfgGuard.Preload(), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(cfgSetItem(taosGetCfg(), "xnodeDsnProtection", "1", CFG_STYPE_CFG_FILE, true), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(cfgSetItem(taosGetCfg(), "xnodeDsnPublicKeyFile", path, CFG_STYPE_CFG_FILE, true), TSDB_CODE_SUCCESS);
+#if defined(WINDOWS) && !defined(TD_ENTERPRISE)
+    EXPECT_EQ(taosApplyCfg("", nullptr, nullptr, nullptr, cfgGuard.args, false), TSDB_CODE_NOT_SUPPORTED_IN_WINDOWS);
+#else
+    EXPECT_EQ(taosApplyCfg("", nullptr, nullptr, nullptr, cfgGuard.args, false), TSDB_CODE_INVALID_CFG_VALUE);
+#endif
+    EXPECT_EQ(taosGetXnodeDsnPublicKey(), nullptr);
+  }
+}
+
+#if !defined(WINDOWS) || defined(TD_ENTERPRISE)
+struct ShowProtectionGuard {
+  SShowObj show = {};
+  ~ShowProtectionGuard() { mndXnodeCleanupShowProtection(&show); }
 };
 
 // End-to-end coverage for the ENCRYPTED output mode with a real RSA public key:
@@ -504,12 +567,7 @@ TEST_F(XnodeShowProtectionTest, EncryptsJobConfigDsnValuesWithRealKey) {
       "CQIDAQAB\n"
       "-----END PUBLIC KEY-----\n";
   TempKeyFileGuard keyFile;
-  memcpy(keyFile.path, "/tmp/taos-xnode-show-pub-XXXXXX", sizeof("/tmp/taos-xnode-show-pub-XXXXXX"));
-  const int fd = mkstemp(keyFile.path);
-  ASSERT_GE(fd, 0);
-  ASSERT_EQ(write(fd, kPublicKeyPem, sizeof(kPublicKeyPem) - 1),
-            static_cast<ssize_t>(sizeof(kPublicKeyPem) - 1));
-  ASSERT_EQ(close(fd), 0);
+  ASSERT_EQ(keyFile.Write(kPublicKeyPem, sizeof(kPublicKeyPem) - 1), TSDB_CODE_SUCCESS);
 
   // The server config defaults derive from detected system memory, so the OS
   // layer must be initialized before loading the config framework.
@@ -518,7 +576,9 @@ TEST_F(XnodeShowProtectionTest, EncryptsJobConfigDsnValuesWithRealKey) {
   CfgStateGuard cfgGuard;
   cfgGuard.args = taosArrayInit(1, sizeof(SConfigPair));
   ASSERT_NE(cfgGuard.args, nullptr);
-  SConfigPair dataDir = {.name = "dataDir", .value = TD_TMP_DIR_PATH};
+  SConfigPair dataDir = {};
+  dataDir.name = "dataDir";
+  dataDir.value = TD_TMP_DIR_PATH;
   ASSERT_NE(taosArrayPush(cfgGuard.args, &dataDir), nullptr);
   ASSERT_EQ(taosPreLoadCfg("", nullptr, nullptr, nullptr, cfgGuard.args, false), TSDB_CODE_SUCCESS);
   SConfig *config = taosGetCfg();
@@ -529,7 +589,8 @@ TEST_F(XnodeShowProtectionTest, EncryptsJobConfigDsnValuesWithRealKey) {
   ASSERT_NE(taosGetXnodeDsnPublicKey(), nullptr);
 
   const std::string input = "{\"from\":\"taos://user:secret-pw@host/db?token=abc\",\"to\":\"taos://sink@h2/db\"}";
-  SShowObj show = {0};
+  ShowProtectionGuard showGuard;
+  SShowObj &show = showGuard.show;
   show.xnodeOutputMode = kEncrypted;
   char *projected = nullptr;
   int32_t projectedLen = 0;
@@ -547,8 +608,43 @@ TEST_F(XnodeShowProtectionTest, EncryptsJobConfigDsnValuesWithRealKey) {
   EXPECT_NE(output.find("\"to\":\""), std::string::npos);
   mndXnodeCleanupShowProtection(&show);
 
-  ASSERT_EQ(unlink(keyFile.path), 0);
+  projected = nullptr;
+  projectedLen = 0;
+  ASSERT_EQ(mndXnodeProjectJobConfigForShow(&show, input.data(), static_cast<int32_t>(input.size()), &projected,
+                                          &projectedLen),
+            TSDB_CODE_SUCCESS);
+  const std::string nextPage = Take(projected, projectedLen);
+  EXPECT_NE(nextPage, output);
+  EXPECT_NE(show.pXnodeBatch, nullptr);
+  mndXnodeCleanupShowProtection(&show);
+  EXPECT_EQ(show.pXnodeBatch, nullptr);
+  mndXnodeCleanupShowProtection(&show);
+
+  projected = nullptr;
+  projectedLen = 0;
+  ASSERT_EQ(mndXnodeProjectJobConfigForShow(&show, input.data(), static_cast<int32_t>(input.size()), &projected,
+                                          &projectedLen),
+            TSDB_CODE_SUCCESS);
+  taosMemoryFree(projected);
+  char *failedOutput = nullptr;
+  uint32_t failedLength = 0;
+  EXPECT_EQ(envelopeBatchEncryptField(static_cast<SEnvelopeBatch *>(show.pXnodeBatch),
+                                      reinterpret_cast<const uint8_t *>("too long"), 8, 1, &failedOutput,
+                                      &failedLength),
+            ENVELOPE_CRYPTO_ERROR_LENGTH_INVALID);
+  EXPECT_EQ(failedOutput, nullptr);
+  EXPECT_EQ(mndXnodeFinishShowProtection(&show), TSDB_CODE_MND_XNODE_DSN_PROTECTION_FAILED);
+  EXPECT_EQ(show.pXnodeBatch, nullptr);
+
+  const SEnvelopePublicKey *startupKey = taosGetXnodeDsnPublicKey();
+  ASSERT_EQ(taosRemoveFile(keyFile.path), 0);
   keyFile.path[0] = 0;  // disarm on the happy path; the guard covers early returns
+  ASSERT_EQ(cfgSetItem(config, "xnodeDsnPublicKeyFile", "", CFG_STYPE_CFG_FILE, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(setAllConfigs(config), TSDB_CODE_SUCCESS);
+  // The public key is loaded at startup and is not reloaded by setAllConfigs.
+  EXPECT_EQ(taosGetXnodeDsnPublicKey(), startupKey);
+  taosCleanupCfg();
+  EXPECT_EQ(taosGetXnodeDsnPublicKey(), nullptr);
 }
 
 // mnode->xnoded HTTP DSN pass-through with protection off: the helper must not
@@ -559,7 +655,9 @@ TEST_F(XnodeShowProtectionTest, HttpTaskDsnsPassThroughWhenProtectionOff) {
   CfgStateGuard cfgGuard;
   cfgGuard.args = taosArrayInit(1, sizeof(SConfigPair));
   ASSERT_NE(cfgGuard.args, nullptr);
-  SConfigPair dataDir = {.name = "dataDir", .value = TD_TMP_DIR_PATH};
+  SConfigPair dataDir = {};
+  dataDir.name = "dataDir";
+  dataDir.value = TD_TMP_DIR_PATH;
   ASSERT_NE(taosArrayPush(cfgGuard.args, &dataDir), nullptr);
   ASSERT_EQ(taosPreLoadCfg("", nullptr, nullptr, nullptr, cfgGuard.args, false), TSDB_CODE_SUCCESS);
   ASSERT_EQ(taosApplyCfg("", nullptr, nullptr, nullptr, cfgGuard.args, false), TSDB_CODE_SUCCESS);
@@ -590,19 +688,16 @@ TEST_F(XnodeShowProtectionTest, ProtectsHttpTaskDsnsWithRealKey) {
       "CQIDAQAB\n"
       "-----END PUBLIC KEY-----\n";
   TempKeyFileGuard keyFile;
-  memcpy(keyFile.path, "/tmp/taos-xnode-http-pub-XXXXXX", sizeof("/tmp/taos-xnode-http-pub-XXXXXX"));
-  const int fd = mkstemp(keyFile.path);
-  ASSERT_GE(fd, 0);
-  ASSERT_EQ(write(fd, kPublicKeyPem, sizeof(kPublicKeyPem) - 1),
-            static_cast<ssize_t>(sizeof(kPublicKeyPem) - 1));
-  ASSERT_EQ(close(fd), 0);
+  ASSERT_EQ(keyFile.Write(kPublicKeyPem, sizeof(kPublicKeyPem) - 1), TSDB_CODE_SUCCESS);
 
   ASSERT_EQ(osDefaultInit(), TSDB_CODE_SUCCESS);
   taosCleanupCfg();
   CfgStateGuard cfgGuard;
   cfgGuard.args = taosArrayInit(1, sizeof(SConfigPair));
   ASSERT_NE(cfgGuard.args, nullptr);
-  SConfigPair dataDir = {.name = "dataDir", .value = TD_TMP_DIR_PATH};
+  SConfigPair dataDir = {};
+  dataDir.name = "dataDir";
+  dataDir.value = TD_TMP_DIR_PATH;
   ASSERT_NE(taosArrayPush(cfgGuard.args, &dataDir), nullptr);
   ASSERT_EQ(taosPreLoadCfg("", nullptr, nullptr, nullptr, cfgGuard.args, false), TSDB_CODE_SUCCESS);
   SConfig *config = taosGetCfg();
@@ -655,7 +750,23 @@ TEST_F(XnodeShowProtectionTest, ProtectsHttpTaskDsnsWithRealKey) {
   taosMemoryFree(capFrom);
   taosMemoryFree(capTo);
 
-  ASSERT_EQ(unlink(keyFile.path), 0);
+  const std::string oversizedSink(TSDB_XNODE_TASK_SINK_LEN + 1, 'b');
+  char *secondFailureFrom = taosStrdup("taos://u:p@h/db");
+  char *secondFailureTo = taosStrdup(oversizedSink.c_str());
+  ASSERT_NE(secondFailureFrom, nullptr);
+  ASSERT_NE(secondFailureTo, nullptr);
+  char *originalFrom = secondFailureFrom;
+  char *originalTo = secondFailureTo;
+  EXPECT_EQ(mndXnodeProtectHttpTaskDsns(&secondFailureFrom, &secondFailureTo),
+            TSDB_CODE_MND_XNODE_DSN_PROTECTION_FAILED);
+  EXPECT_EQ(secondFailureFrom, originalFrom);
+  EXPECT_EQ(secondFailureTo, originalTo);
+  EXPECT_STREQ(secondFailureFrom, "taos://u:p@h/db");
+  EXPECT_STREQ(secondFailureTo, oversizedSink.c_str());
+  taosMemoryFree(secondFailureFrom);
+  taosMemoryFree(secondFailureTo);
+
+  ASSERT_EQ(taosRemoveFile(keyFile.path), 0);
   keyFile.path[0] = 0;  // disarm on the happy path; the guard covers early returns
 }
 #endif
