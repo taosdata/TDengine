@@ -1362,8 +1362,8 @@ int32_t tDecodeSStreamMgmtReq(SDecoder* pDecoder, SStreamMgmtReq* pReq) {
         TSDB_CHECK_NULL(pReq->cont.pReqs, code, lino, _exit, terrno);
         for (int32_t i = 0; i < num; ++i) {
           SStreamDbTableName* p = taosArrayReserve(pReq->cont.pReqs, 1);
-          TAOS_CHECK_EXIT(tDecodeCStrTo(pDecoder, p->dbFName));
-          TAOS_CHECK_EXIT(tDecodeCStrTo(pDecoder, p->tbName));
+          TAOS_CHECK_EXIT(tDecodeCStrToFixed(pDecoder, p->dbFName, sizeof(p->dbFName)));
+          TAOS_CHECK_EXIT(tDecodeCStrToFixed(pDecoder, p->tbName, sizeof(p->tbName)));
         }
       }
       break;
@@ -1419,8 +1419,8 @@ int32_t tDecodeSStreamMgmtReq(SDecoder* pDecoder, SStreamMgmtReq* pReq) {
       }
       for (int32_t i = 0; i < internalNum; ++i) {
         SStreamDbTableName* pName = taosArrayGet(pReq->cont.pReqs, i);
-        TAOS_CHECK_EXIT(tDecodeCStrTo(pDecoder, pName->dbFName));
-        TAOS_CHECK_EXIT(tDecodeCStrTo(pDecoder, pName->tbName));
+        TAOS_CHECK_EXIT(tDecodeCStrToFixed(pDecoder, pName->dbFName, sizeof(pName->dbFName)));
+        TAOS_CHECK_EXIT(tDecodeCStrToFixed(pDecoder, pName->tbName, sizeof(pName->tbName)));
       }
       TAOS_CHECK_EXIT(tDecodeI32(pDecoder, &externalNum));
       if (externalNum > TSDB_MAX_MSG_SIZE / (int32_t)sizeof(SStreamExtOrigTblReaderReq)) {
