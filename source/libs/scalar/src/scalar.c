@@ -2988,7 +2988,7 @@ EDealRes sclRewriteOperator(SNode **pNode, SScalarCtx *ctx) {
     res->node.resType = node->node.resType;
   } else {
     int32_t type = output.columnData->info.type;
-    if (IS_VAR_DATA_TYPE(type)) {  // todo refactor
+    if (IS_VAR_DATA_TYPE(type) || type == TSDB_DATA_TYPE_DECIMAL) {  // todo refactor
       res->datum.p = output.columnData->pData;
       output.columnData->pData = NULL;
     } else {

@@ -127,11 +127,7 @@ class TestIntegerDivide:
                     "7 div 2 * 2, 7 div (2 * 2), 5 div 0, NULL div 2, 2 div NULL")
         for col, expected in enumerate((2, -2, -2, 2, 2, 6, 1, None, None, None)):
             tdSql.checkData(0, col, expected)
-            # "7 div 2 * 2" is parsed as "(7 div 2) * 2". The trailing
-            # multiplication follows the existing arithmetic result-type rule
-            # and returns DOUBLE; only the DIV sub-expression itself is BIGINT.
-            expected_type = "DOUBLE" if col == 5 else "BIGINT"
-            assert tdSql.checkDataType(0, col, expected_type)
+            assert tdSql.checkDataType(0, col, "BIGINT")
 
         tdLog.info("Checking mixed arithmetic precedence and left associativity")
         tdSql.query("select 20 div 3 div 2, 7 div 2 + 1, 7 + 5 div 2, "
@@ -158,11 +154,11 @@ class TestIntegerDivide:
         tdLog.info("Checking column inputs and broadcasting")
         tdSql.execute("create database if not exists div_test keep 36500")
         tdSql.execute("use div_test")
-        tdSql.execute("create table div (ts timestamp, n bigint, d double)")
-        tdSql.execute("insert into div values (1577836800000, 5, 2) (1577836800001, -5, 2) "
+        tdSql.execute("create table div_inputs (ts timestamp, n bigint, d double)")
+        tdSql.execute("insert into div_inputs values (1577836800000, 5, 2) (1577836800001, -5, 2) "
                       "(1577836800002, NULL, 0) (1577836800003, 5, NULL) "
                       "(1577836800004, NULL, 2)")
-        tdSql.query("select n div d, n div 2, 10 div d from div order by ts")
+        tdSql.query("select n div d, n div 2, 10 div d from div_inputs order by ts")
         for row, values in enumerate(((2, 2, 5), (-2, -2, 5), (None, None, None),
                                       (None, 2, None), (None, None, 5))):
             for col, expected in enumerate(values):

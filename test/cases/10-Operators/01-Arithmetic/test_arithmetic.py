@@ -69,13 +69,15 @@ class TestArithmetic:
                 tdSql.checkData(row, col + 3, expected[1])
         tdSql.query("select cast(mod(cast('9007199254740993.123456789123456789' as decimal(38,18)), cast('0.1' as decimal(20,18))) as varchar(80))")
         tdSql.checkData(0, 0, "0.023456789123456789")
+        tdSql.query("select cast(cast('9007199254740993.123456789123456789' as decimal(38,18)) % cast('0.1' as decimal(20,18)) as varchar(80))")
+        tdSql.checkData(0, 0, "0.023456789123456789")
         tdSql.execute("create table rem_decimal_limit (ts timestamp, a decimal(38,0), b decimal(38,30))")
         tdSql.execute("insert into rem_decimal_limit values (now-1s, 1, 0.3) (now, -1, 0.3)")
         tdSql.query("select cast(a % b as varchar(80)), cast(a mod b as varchar(80)), cast(mod(a,b) as varchar(80)) from rem_decimal_limit order by ts")
         for row, expected in enumerate(["0.100000000000000000000000000000", "-0.100000000000000000000000000000"]):
             for col in range(3):
                 tdSql.checkData(row, col, expected)
-        tdSql.query("select cast(cast(1 as decimal(38,0)) % cast(0.3 as decimal(38,30)) as varchar(80)), cast(cast(1 as decimal(38,0)) mod cast(0.3 as decimal(38,30)) as varchar(80)), cast(mod(cast(1 as decimal(38,0)), cast(0.3 as decimal(38,30))) as varchar(80))")
+        tdSql.query("select cast(cast(1 as decimal(38,0)) % cast('0.3' as decimal(38,30)) as varchar(80)), cast(cast(1 as decimal(38,0)) mod cast('0.3' as decimal(38,30)) as varchar(80)), cast(mod(cast(1 as decimal(38,0)), cast('0.3' as decimal(38,30))) as varchar(80))")
         for col in range(3):
             tdSql.checkData(0, col, "0.100000000000000000000000000000")
         tdSql.query("select mod from mod where mod MOD 3 = 1 order by ts")
