@@ -1078,6 +1078,17 @@ static int32_t scalarCharBoundaries(const char *str, int32_t len, bool isNchar,
   return code;
 }
 
+// BIT_LENGTH is OCTET_LENGTH * 8: one byte per character for binary strings and
+// the stored byte count for VARCHAR/NCHAR.  The whole int64 slot is written.
+static int32_t tbitlength(char *input, int32_t type, void *len, void *charsetCxt) {
+  if (IS_STR_DATA_BLOB(type)) {
+    *(int64_t *)len = ((int64_t)blobDataLen(input)) << 3;
+  } else {
+    *(int64_t *)len = ((int64_t)varDataLen(input)) << 3;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t tcharlength(char *input, int32_t type, void *len, void *charsetCxt) {
   if (type == TSDB_DATA_TYPE_VARCHAR) {
     uint8_t *boundaries = NULL;
@@ -1088,10 +1099,13 @@ static int32_t tcharlength(char *input, int32_t type, void *len, void *charsetCx
     taosMemoryFree(boundaries);
     *(VarDataLenT *)len = count;
     return TSDB_CODE_SUCCESS;
+  } else if (type == TSDB_DATA_TYPE_VARBINARY) {
+    // Binary strings count one byte per character
+    *(VarDataLenT *)len = varDataLen(input);
   } else if (type == TSDB_DATA_TYPE_GEOMETRY) {
     *(VarDataLenT *)len = varDataLen(input);
   } else if (IS_STR_DATA_BLOB(type)) {
-    // for blob, we just return the length of the blob data
+    // For BLOB types, return the raw byte length.
     *(BlobDataLenT *)len = blobDataLen(input);
   } else {
     // for nchar, we assume each character is 4 bytes
@@ -6764,6 +6778,10 @@ int32_t lengthFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOu
 
 int32_t charLengthFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
   return doLengthFunction(pInput, inputNum, pOutput, tcharlength);
+}
+
+int32_t bitLengthFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  return doLengthFunction(pInput, inputNum, pOutput, tbitlength);
 }
 
 bool getTimePseudoFuncEnv(SFunctionNode *UNUSED_PARAM(pFunc), SFuncExecEnv *pEnv) {
