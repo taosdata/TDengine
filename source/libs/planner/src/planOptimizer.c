@@ -23291,6 +23291,17 @@ static bool fqExprIsPushable(SNode* pExpr, SScanLogicNode* pScan, const SExtSour
                   pFunc->functionName, pFunc->funcId, dialect);
         return false;
       }
+      // CHAR_LENGTH and CHARACTER_LENGTH report the byte count for binary
+      // operands while the FUNCTION_TYPE_CHAR_LENGTH renderer uses character
+      // semantics, so binary arguments stay local and are evaluated by TDengine.
+      if ((EFunctionType)pFunc->funcType == FUNCTION_TYPE_CHAR_LENGTH &&
+          (fqFuncArgIsType(pFunc, 0, TSDB_DATA_TYPE_VARBINARY) ||
+           fqFuncArgIsType(pFunc, 0, TSDB_DATA_TYPE_BLOB) ||
+           fqFuncArgIsType(pFunc, 0, TSDB_DATA_TYPE_MEDIUMBLOB))) {
+        planDebug("FQ-push: func=%s dialect=%d keep local - binary operand length is byte semantics",
+                  pFunc->functionName, dialect);
+        return false;
+      }
       if (!fqWeekFuncIsPushable(pFunc, dialect)) {
         planDebug("FQ-push: func=%s funcId=%d dialect=%d keep local - non-ISO WEEK semantics are not equivalent on this dialect",
                   pFunc->functionName, pFunc->funcId, dialect);
