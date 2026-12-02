@@ -600,7 +600,11 @@ static int32_t xnodeMgmtSpawnXnoded(SXnodedData *pData) {
   char xnodeClusterId[64] = {0};
   snprintf(xnodeClusterId, 64, "%s=%" PRIu64, "XNODED_CLUSTER_ID", pData->clusterId);
   char xnodePipeSocket[PATH_MAX + 32] = {0};
+#ifdef WINDOWS
+  snprintf(xnodePipeSocket, sizeof(xnodePipeSocket), "%s=%s", "XNODED_LISTEN", "127.0.0.1:6051");
+#else
   snprintf(xnodePipeSocket, PATH_MAX + 32, "%s=%s", "XNODED_LISTEN", xnodedPipeSocket);
+#endif
   char xnodedDsnPrivateKeyFile[PATH_MAX + 64] = {0};
   if (tsXnodedDsnPrivateKeyFile[0] != '\0') {
     snprintf(xnodedDsnPrivateKeyFile, sizeof(xnodedDsnPrivateKeyFile), "%s=%s",
