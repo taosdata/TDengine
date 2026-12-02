@@ -55,15 +55,35 @@ class RequestLimiter:
 
     @property
     def queue_wait_timeout(self) -> float:
-        """Seconds a queued request waits for a slot before it is rejected."""
+        """Seconds a queued request waits when the caller passes no budget."""
         return self._queue_wait_timeout
 
-    def acquire(self) -> bool:
-        """Take a slot, waiting in FIFO order if needed. Returns False when rejected."""
-        return self.try_acquire() is AcquireResult.ADMITTED
+    def snapshot(self) -> dict:
+        """Return the counters a rejection log wants, under the same lock."""
+        with self._cond:
+            return {
+                "in_flight": self._in_flight,
+                "queued": len(self._queue),
+                "max_concurrent": self._max_concurrent,
+                "max_queued": self._max_queued,
+            }
 
-    def try_acquire(self) -> AcquireResult:
-        """Take a slot, reporting whether a rejection was immediate or timed out."""
+    def acquire(self, wait_budget: float | None = None) -> bool:
+        """Take a slot, waiting in FIFO order if needed. Returns False when rejected."""
+        return self.try_acquire(wait_budget) is AcquireResult.ADMITTED
+
+    def try_acquire(self, wait_budget: float | None = None) -> AcquireResult:
+        """Take a slot, reporting whether a rejection was immediate or timed out.
+
+        ``wait_budget`` is how long this particular caller may queue, normally a
+        share of its own timeout. It falls back to the configured budget so direct
+        callers and tests keep the previous behaviour.
+        """
+        if wait_budget is None:
+            wait_budget = self._queue_wait_timeout
+        elif wait_budget < 0 or not math.isfinite(wait_budget):
+            raise ValueError("wait_budget must be a non-negative finite number")
+
         with self._cond:
             if not self._queue and self._in_flight < self._max_concurrent:
                 self._in_flight += 1
@@ -74,7 +94,7 @@ class RequestLimiter:
 
             ticket = object()
             self._queue.append(ticket)
-            deadline = time.monotonic() + self._queue_wait_timeout
+            deadline = time.monotonic() + wait_budget
             try:
                 while self._queue[0] is not ticket or self._in_flight >= self._max_concurrent:
                     remaining = deadline - time.monotonic()
