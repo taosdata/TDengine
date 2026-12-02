@@ -48,7 +48,7 @@
 #include "xnode.h"
 #include "osMemory.h"
 #include <cJSON.h>
-#ifndef WINDOWS
+#if !defined(WINDOWS) || defined(TD_ENTERPRISE)
 #include "envelope_crypto.h"
 #endif
 
@@ -3360,7 +3360,7 @@ int32_t mndXnodeResolveShowMode(int32_t protection, int8_t requestMode, int8_t *
     // With protection disabled, even an explicit WITH ENCRYPTED request is
     // intentionally downgraded to plaintext and reported as success.
     *effectiveMode = XNODE_SHOW_OUTPUT_PLAINTEXT;
-#ifdef WINDOWS
+#if defined(WINDOWS) && !defined(TD_ENTERPRISE)
   } else {
     return TSDB_CODE_NOT_SUPPORTED_IN_WINDOWS;
 #else
@@ -3631,7 +3631,7 @@ static int32_t mndXnodeJsonQuote(const char *value, int32_t valueLen, char **quo
 
 static int32_t mndXnodeEncryptDsnForShow(SShowObj *pShow, const char *dsn, int32_t dsnLen, uint32_t maxPlainLen,
                                          char **encoded, int32_t *encodedLen) {
-#ifdef WINDOWS
+#if defined(WINDOWS) && !defined(TD_ENTERPRISE)
   (void)pShow;
   (void)dsn;
   (void)dsnLen;
@@ -3677,7 +3677,7 @@ static int32_t mndXnodeEncryptDsnForShow(SShowObj *pShow, const char *dsn, int32
 // failure is fail-closed: the originals are left untouched and the caller
 // must abort the request without sending it.
 int32_t mndXnodeProtectHttpTaskDsns(char **fromDsn, char **toDsn) {
-#ifdef WINDOWS
+#if defined(WINDOWS) && !defined(TD_ENTERPRISE)
   if (tsXnodeDsnProtection != 0) return mndXnodeProtectionError();
   return TSDB_CODE_SUCCESS;
 #else
@@ -3885,7 +3885,7 @@ _err_logged:
 
 void mndXnodeCleanupShowProtection(SShowObj *pShow) {
   if (pShow == NULL || pShow->pXnodeBatch == NULL) return;
-#ifndef WINDOWS
+#if !defined(WINDOWS) || defined(TD_ENTERPRISE)
   (void)envelopeBatchAbort((SEnvelopeBatch **)&pShow->pXnodeBatch);
 #else
   pShow->pXnodeBatch = NULL;
@@ -3895,7 +3895,7 @@ void mndXnodeCleanupShowProtection(SShowObj *pShow) {
 int32_t mndXnodeFinishShowProtection(SShowObj *pShow) {
   if (pShow == NULL) return mndXnodeProtectionError();
   if (pShow->pXnodeBatch == NULL) return TSDB_CODE_SUCCESS;
-#ifndef WINDOWS
+#if !defined(WINDOWS) || defined(TD_ENTERPRISE)
   return envelopeBatchFinish((SEnvelopeBatch **)&pShow->pXnodeBatch) == ENVELOPE_CRYPTO_SUCCESS
              ? TSDB_CODE_SUCCESS
              : mndXnodeProtectionError();
