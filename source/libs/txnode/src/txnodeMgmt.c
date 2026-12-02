@@ -31,16 +31,27 @@
 
 #define XNODED_XNODED_PID_NAME ".xnoded.pid"
 
+#define XNODED_RESTART_BASE_DELAY_MS  500
+#define XNODED_RESTART_MAX_DELAY_MS   30000
+#define XNODED_STABLE_RUN_MS          60000
+
 typedef struct {
   bool         isStarted;
   bool         needCleanUp;
   uv_loop_t    loop;
   uv_thread_t  thread;
   uv_barrier_t barrier;
-  uv_process_t process;
+  uv_process_t *process;
   int32_t      spawnErr;
-  uv_pipe_t    ctrlPipe;
+  uv_pipe_t   *ctrlPipe;
   uv_async_t   stopAsync;
+  uv_timer_t   restartTimer;
+  bool         restartTimerInitialized;
+  int64_t      restartDelayMs;
+  int64_t      lastSpawnMs;
+  uv_mutex_t   lifecycleLock;
+  bool         lifecycleLockInitialized;
+  bool         loopAcceptingStop;
   int32_t      isStopped;
   int32_t      dnodeId;
   int64_t      clusterId;
@@ -52,6 +63,12 @@ typedef struct {
 SXnodedData xnodedGlobal = {0};
 
 static int32_t xnodeMgmtSpawnXnoded(SXnodedData *pData);
+static void    xnodeMgmtScheduleRestart(SXnodedData *pData);
+static void    xnodeMgmtRestartTimerCb(uv_timer_t *timer);
+static void    xnodeMgmtCloseCtrlPipe(SXnodedData *pData);
+static void    xnodeMgmtCloseProcess(uv_process_t *process);
+static void    xnodeMgmtCleanupFiles(void);
+static void    xnodeMgmtSetLoopAcceptingStop(SXnodedData *pData, bool accepting);
 
 bool txnodeShouldRestartXnoded(int64_t exitStatus, int32_t termSignal, bool isStopped) {
   if (isStopped || (exitStatus == XNODED_PRIVATE_KEY_CONFIG_EXIT_CODE && termSignal == 0)) {
@@ -226,41 +243,136 @@ static void getXnodedPidPath(char *pipeName, int32_t size) {
   xndDebug("xnode get xnoded pid path:%s", pipeName);
 }
 
+static void xnodeMgmtCtrlPipeCloseCb(uv_handle_t *handle) {
+  taosMemoryFree(handle);
+}
+
+static void xnodeMgmtCloseCtrlPipe(SXnodedData *pData) {
+  if (pData == NULL || pData->ctrlPipe == NULL) {
+    return;
+  }
+  uv_pipe_t *pipe = pData->ctrlPipe;
+  pData->ctrlPipe = NULL;
+  if (!uv_is_closing((uv_handle_t *)pipe)) {
+    uv_close((uv_handle_t *)pipe, xnodeMgmtCtrlPipeCloseCb);
+  }
+}
+
+static void xnodeMgmtCleanupFiles(void) {
+  char xnodedPipeSocket[PATH_MAX] = {0};
+  getXnodedPipeName(xnodedPipeSocket, PATH_MAX);
+  if (0 != unlink(xnodedPipeSocket)) {
+    xndWarn("txnode failed to unlink, socket: %s, err:%s", xnodedPipeSocket, terrstr());
+  }
+
+  char pidPath[PATH_MAX] = {0};
+  getXnodedPidPath(pidPath, PATH_MAX);
+  (void)taosRemoveFile(pidPath);
+}
+
+static void xnodeMgmtSetLoopAcceptingStop(SXnodedData *pData, bool accepting) {
+  if (pData == NULL || !pData->lifecycleLockInitialized) {
+    return;
+  }
+  uv_mutex_lock(&pData->lifecycleLock);
+  pData->loopAcceptingStop = accepting;
+  uv_mutex_unlock(&pData->lifecycleLock);
+}
+
+static void xnodeMgmtProcessCloseCb(uv_handle_t *handle) {
+  taosMemoryFree(handle);
+}
+
+static void xnodeMgmtCloseProcess(uv_process_t *process) {
+  if (process == NULL || uv_is_closing((uv_handle_t *)process)) {
+    return;
+  }
+  uv_close((uv_handle_t *)process, xnodeMgmtProcessCloseCb);
+}
+
+static void xnodeMgmtRestartTimerCb(uv_timer_t *timer) {
+  SXnodedData *pData = timer->data;
+  if (pData == NULL) {
+    return;
+  }
+  if (atomic_load_32(&pData->isStopped)) {
+    xnodeMgmtCleanupFiles();
+    uv_stop(&pData->loop);
+    return;
+  }
+
+  int32_t code = xnodeMgmtSpawnXnoded(pData);
+  if (code != TSDB_CODE_SUCCESS) {
+    xndError("xnoded restart failed with code:%d", code);
+    xnodeMgmtScheduleRestart(pData);
+  }
+}
+
+static void xnodeMgmtScheduleRestart(SXnodedData *pData) {
+  if (pData == NULL || atomic_load_32(&pData->isStopped)) {
+    return;
+  }
+
+  // A process that ran for a while is a fresh failure, not part of the current crash loop.
+  int64_t now = taosGetTimestampMs();
+  if (pData->lastSpawnMs > 0 && now - pData->lastSpawnMs >= XNODED_STABLE_RUN_MS) {
+    pData->restartDelayMs = XNODED_RESTART_BASE_DELAY_MS;
+  }
+
+  int64_t delayMs = pData->restartDelayMs;
+  if (delayMs < XNODED_RESTART_BASE_DELAY_MS) {
+    delayMs = XNODED_RESTART_BASE_DELAY_MS;
+  }
+  if (delayMs > XNODED_RESTART_MAX_DELAY_MS) {
+    delayMs = XNODED_RESTART_MAX_DELAY_MS;
+  }
+  xndInfo("restart xnoded in %" PRId64 " ms", delayMs);
+  if (uv_timer_start(&pData->restartTimer, xnodeMgmtRestartTimerCb, (uint64_t)delayMs, 0) != 0) {
+    xndError("failed to schedule xnoded restart");
+    xnodeMgmtCleanupFiles();
+    uv_stop(&pData->loop);
+    return;
+  }
+
+  pData->restartDelayMs =
+      delayMs > XNODED_RESTART_MAX_DELAY_MS / 2 ? XNODED_RESTART_MAX_DELAY_MS : delayMs * 2;
+}
+
 static void    xnodeMgmtXnodedExit(uv_process_t *process, int64_t exitStatus, int32_t termSignal) {
   TAOS_XNODED_MGMT_CHECK_PTR_RVOID(process);
   SXnodedData *pData = process->data;
-  xndInfo("process xnoded exit with status %" PRId64 ", signal %d, isStopped:%d", exitStatus, termSignal,
-          pData->isStopped);
   if (pData == NULL) {
     xndError("xnoded process data is NULL");
+    xnodeMgmtCloseProcess(process);
     return;
   }
-  if (!txnodeShouldRestartXnoded(exitStatus, termSignal, atomic_load_32(&pData->isStopped))) {
-    if (uv_async_send(&pData->stopAsync) != 0) {
-      xndError("stop xnoded: failed to send stop async");
-    }
-    char xnodedPipeSocket[PATH_MAX] = {0};
-    getXnodedPipeName(xnodedPipeSocket, PATH_MAX);
-    if (0 != unlink(xnodedPipeSocket)) {
-      xndWarn("txnode failed to unlink, socket: %s, err:%s", xnodedPipeSocket, terrstr());
-    }
 
-    char *pidPath = xnodedPipeSocket;
-    memset(pidPath, 0, PATH_MAX);
-    getXnodedPidPath(pidPath, PATH_MAX);
-    (void)taosRemoveFile(pidPath);
+  xndDebug("process xnoded exit with status %" PRId64 ", signal %d, isStopped:%d", exitStatus, termSignal,
+           atomic_load_32(&pData->isStopped));
+
+  bool restart = txnodeShouldRestartXnoded(exitStatus, termSignal, atomic_load_32(&pData->isStopped));
+
+  // Clear the current process before closing it. The loop thread is the only owner
+  // of this pointer; a stop request can no longer observe a closing handle.
+  if (pData->process == process) {
+    pData->process = NULL;
+  }
+  // The parent side of the child stdio pipe must be closed before a restart, otherwise
+  // every failed spawn leaks its socketpair in taosd.
+  xnodeMgmtCloseCtrlPipe(pData);
+  xnodeMgmtCloseProcess(process);
+
+  if (!restart) {
+    xnodeMgmtCleanupFiles();
     if (exitStatus == XNODED_PRIVATE_KEY_CONFIG_EXIT_CODE && termSignal == 0) {
       xndError("xnoded exited due to invalid private key configuration; restart disabled");
     } else {
       xndInfo("xnoded process exit success");
     }
+    uv_stop(&pData->loop);
   } else {
-    xndInfo("xnoded process restart, exit status %" PRId64 ", signal %d", exitStatus, termSignal);
-    int32_t code = xnodeMgmtSpawnXnoded(pData);
-    if (code != 0) {
-      xndError("xnoded process restart failed with code:%d", code);
-    }
-    uv_sleep(500);
+    xndDebug("xnoded process restart, exit status %" PRId64 ", signal %d", exitStatus, termSignal);
+    xnodeMgmtScheduleRestart(pData);
   }
 }
 int32_t txnodeParseXnodedPid(const char *buf, int64_t len, int32_t *pid) {
@@ -416,6 +528,7 @@ static int32_t xnodeMgmtSpawnXnoded(SXnodedData *pData) {
 
   int32_t              err = 0;
   uv_process_options_t options = {0};
+  bool                 firstSpawn = pData->lastSpawnMs == 0;
 
   char path[PATH_MAX] = {0};
   if (taosLocateCompanionExec(XNODED_DEFAULT_EXEC_NAME, path, sizeof(path)) != 0) {
@@ -423,7 +536,11 @@ static int32_t xnodeMgmtSpawnXnoded(SXnodedData *pData) {
     return TSDB_CODE_XNODE_UV_EXEC_FAILURE;
   }
 
-  xndInfo("xnode mgmt spawn xnoded path: %s", path);
+  if (firstSpawn) {
+    xndInfo("xnode mgmt spawn xnoded path: %s", path);
+  } else {
+    xndDebug("xnode mgmt spawn xnoded path: %s", path);
+  }
   // char *argsXnoded[] = {path, "-c", configDir, "-d", dnodeId, NULL};
   char *argsXnoded[] = {path, NULL};
   options.args = argsXnoded;
@@ -441,14 +558,23 @@ static int32_t xnodeMgmtSpawnXnoded(SXnodedData *pData) {
 
   // This pipe only detects parent shutdown through EOF. Enabling libuv IPC
   // triggers a child-process handshake that is unsupported by xnoded on Windows.
-  err = uv_pipe_init(&pData->loop, &pData->ctrlPipe, 0);
+  // Allocate a pipe per spawn so a failed child cannot leak the previous socketpair.
+  xnodeMgmtCloseCtrlPipe(pData);
+  uv_pipe_t *ctrlPipe = taosMemoryCalloc(1, sizeof(uv_pipe_t));
+  if (ctrlPipe == NULL) {
+    terrno = TSDB_CODE_OUT_OF_MEMORY;
+    return TSDB_CODE_OUT_OF_MEMORY;
+  }
+  err = uv_pipe_init(&pData->loop, ctrlPipe, 0);
   if (err != 0) {
+    taosMemoryFree(ctrlPipe);
     return err;
   }
+  pData->ctrlPipe = ctrlPipe;
 
   uv_stdio_container_t child_stdio[3];
   child_stdio[0].flags = UV_CREATE_PIPE | UV_READABLE_PIPE;
-  child_stdio[0].data.stream = (uv_stream_t *)&pData->ctrlPipe;
+  child_stdio[0].data.stream = (uv_stream_t *)ctrlPipe;
   child_stdio[1].flags = UV_IGNORE;
   child_stdio[2].flags = UV_INHERIT_FD;
   child_stdio[2].data.fd = 2;
@@ -516,16 +642,46 @@ static int32_t xnodeMgmtSpawnXnoded(SXnodedData *pData) {
   }
   options.env = envXnodedWithPEnv;
 
-  err = uv_spawn(&pData->loop, &pData->process, &options);
-  pData->process.data = (void *)pData;
+  // Allocate one process handle per spawn. libuv keeps an initialized handle in
+  // loop->handle_queue until uv_close(), so reusing a single embedded handle
+  // corrupts the queue on every restart.
+  uv_process_t *process = taosMemoryCalloc(1, sizeof(*process));
+  if (process == NULL) {
+    err = TSDB_CODE_OUT_OF_MEMORY;
+    terrno = err;
+    goto _OVER;
+  }
+  process->data = (void *)pData;
+
+  err = uv_spawn(&pData->loop, process, &options);
   if (err != 0) {
     xndError("cannot spawn xnoded. path: %s, error: %s", path, uv_strerror(err));
+    // uv_spawn() can fail after the child has started when opening stdio fails.
+    // Stop that child before closing its handle; detached children are not reaped
+    // by closing the process handle.
+    if (uv_is_active((uv_handle_t *)process)) {
+      int32_t killErr = uv_process_kill(process, SIGTERM);
+      if (killErr != 0 && killErr != UV_ESRCH) {
+        xndWarn("failed to stop partially spawned xnoded, code:%d, reason:%s", killErr, uv_strerror(killErr));
+      }
+    }
+    xnodeMgmtCloseProcess(process);
+    process = NULL;
   } else {
-    xndInfo("xnoded is initialized, xnoded pid: %d", pData->process.pid);
-    saveXnodedPid(pData->process.pid);
+    pData->process = process;
+    pData->lastSpawnMs = taosGetTimestampMs();
+    if (firstSpawn) {
+      xndInfo("xnoded is initialized, xnoded pid: %d", process->pid);
+    } else {
+      xndDebug("xnoded is initialized, xnoded pid: %d", process->pid);
+    }
+    saveXnodedPid(process->pid);
   }
 
 _OVER:
+  if (err != 0) {
+    xnodeMgmtCloseCtrlPipe(pData);
+  }
   txnodeFreeEnvironment(envXnodedWithPEnv);
 
   return err;
@@ -542,10 +698,35 @@ static void xnodeMgmtXnodedCloseWalkCb(uv_handle_t *handle, void *arg) {
 static void xnodeMgmtXnodedStopAsyncCb(uv_async_t *async) {
   TAOS_XNODED_MGMT_CHECK_PTR_RVOID(async);
   SXnodedData *pData = async->data;
-  uv_stop(&pData->loop);
+  if (pData->restartTimerInitialized) {
+    uv_timer_stop(&pData->restartTimer);
+  }
+  if (pData->process != NULL) {
+    // Closing the parent side of the child stdin pipe signals parent shutdown
+    // through EOF. The exit callback closes the process handle and stops the loop.
+    xnodeMgmtCloseCtrlPipe(pData);
+    int32_t err = uv_process_kill(pData->process, SIGTERM);
+    if (err != 0 && err != UV_ESRCH) {
+      xndError("stop xnoded: failed to kill process, code:%d, reason:%s", err, uv_strerror(err));
+    }
+  } else {
+    xnodeMgmtCloseCtrlPipe(pData);
+    xnodeMgmtCleanupFiles();
+    uv_stop(&pData->loop);
+  }
 }
 
 static void xnodeMgmtXnodedDrainLoop(SXnodedData *pData) {
+  if (pData->restartTimerInitialized) {
+    uv_timer_stop(&pData->restartTimer);
+    pData->restartTimerInitialized = false;
+  }
+  xnodeMgmtCloseCtrlPipe(pData);
+  // Use the process close callback so the per-spawn allocation is freed even if
+  // the loop is draining while a child was still active.
+  uv_process_t *process = pData->process;
+  pData->process = NULL;
+  xnodeMgmtCloseProcess(process);
   uv_walk(&pData->loop, xnodeMgmtXnodedCloseWalkCb, NULL);
   int32_t num = uv_run(&pData->loop, UV_RUN_DEFAULT);
   xndInfo("xnoded loop exit with %d active handles, line:%d", num, __LINE__);
@@ -562,12 +743,19 @@ static void xnodeMgmtWatchXnoded(void *args) {
   loopInitialized = true;
   TAOS_UV_CHECK_ERRNO(uv_async_init(&pData->loop, &pData->stopAsync, xnodeMgmtXnodedStopAsyncCb));
   pData->stopAsync.data = pData;
+  TAOS_UV_CHECK_ERRNO(uv_timer_init(&pData->loop, &pData->restartTimer));
+  pData->restartTimer.data = pData;
+  pData->restartTimerInitialized = true;
+  xnodeMgmtSetLoopAcceptingStop(pData, true);
   TAOS_UV_CHECK_ERRNO(xnodeMgmtSpawnXnoded(pData));
   atomic_store_32(&pData->spawnErr, 0);
   (void)uv_barrier_wait(&pData->barrier);
   int32_t num = uv_run(&pData->loop, UV_RUN_DEFAULT);
   xndInfo("xnoded loop exit with %d active handles, line:%d", num, __LINE__);
 
+  // From this point the loop no longer accepts a stop notification; a later
+  // stop only needs to join the worker after it has drained the loop.
+  xnodeMgmtSetLoopAcceptingStop(pData, false);
   xnodeMgmtXnodedDrainLoop(pData);
   return;
 
@@ -578,6 +766,7 @@ _exit:
     // Publish the result before the starter can read it after the barrier.
     atomic_store_32(&pData->spawnErr, tsdbMapUvErr(failCode, TSDB_CODE_XNODE_UV_EXEC_FAILURE));
     (void)uv_barrier_wait(&pData->barrier);
+    xnodeMgmtSetLoopAcceptingStop(pData, false);
     // The starter only joins on failure. This thread owns all handle cleanup,
     // including stopAsync and ctrlPipe from a partially completed spawn.
     if (loopInitialized) {
@@ -608,6 +797,13 @@ int32_t xnodeMgmtStartXnoded(SXnode *pXnode) {
   }
   atomic_store_32(&pData->spawnErr, 0);
   pData->isStarted = true;
+  pData->process = NULL;
+  pData->ctrlPipe = NULL;
+  pData->restartTimerInitialized = false;
+  pData->restartDelayMs = XNODED_RESTART_BASE_DELAY_MS;
+  pData->lastSpawnMs = 0;
+  pData->lifecycleLockInitialized = false;
+  pData->loopAcceptingStop = false;
   char dnodeId[8] = {0};
   snprintf(dnodeId, sizeof(dnodeId), "%d", pXnode->dnodeId);
   TAOS_CHECK_GOTO(uv_os_setenv("DNODE_ID", dnodeId), &lino, _exit);
@@ -617,6 +813,14 @@ int32_t xnodeMgmtStartXnoded(SXnode *pXnode) {
   memcpy(pData->userPass, pXnode->userPass, pXnode->upLen);
   memset(pData->token, 0, sizeof(pData->token));
   memcpy(pData->token, pXnode->token, TSDB_TOKEN_LEN);
+
+  int32_t mutexErr = uv_mutex_init(&pData->lifecycleLock);
+  if (mutexErr != 0) {
+    code = mutexErr;
+    lino = __LINE__;
+    goto _exit;
+  }
+  pData->lifecycleLockInitialized = true;
 
   TAOS_CHECK_GOTO(uv_barrier_init(&pData->barrier, 2), &lino, _exit);
   barrierInitialized = true;
@@ -650,6 +854,10 @@ _exit:
     if (canRetry) {
       pData->isStarted = false;
       pData->needCleanUp = false;
+      if (pData->lifecycleLockInitialized) {
+        uv_mutex_destroy(&pData->lifecycleLock);
+        pData->lifecycleLockInitialized = false;
+      }
     }
     // uv_strerror allocates and never frees a string for codes outside the libuv
     // range, which LeakSanitizer reports. TSDB_CODE_* values take that path.
@@ -671,17 +879,36 @@ void xnodeMgmtStopXnoded(void) {
   }
   atomic_store_32(&pData->isStopped, 1);
   pData->needCleanUp = false;
-  (void)uv_process_kill(&pData->process, SIGTERM);
-  uv_sleep(1000);
+
+  // The loop thread owns the process handle. Only wake it here; it either
+  // terminates a running child or stops an already-pending restart timer.
+  if (pData->lifecycleLockInitialized) {
+    uv_mutex_lock(&pData->lifecycleLock);
+    if (pData->loopAcceptingStop) {
+      if (uv_async_send(&pData->stopAsync) != 0) {
+        xndError("stop xnoded: failed to send stop async");
+      }
+    }
+    uv_mutex_unlock(&pData->lifecycleLock);
+  }
+
   xndInfo("xnoded waiting to clean up");
   if (uv_thread_join(&pData->thread) != 0) {
     xndError("stop xnoded: failed to join xnoded thread");
     return;
   }
   uv_barrier_destroy(&pData->barrier);
+  if (pData->lifecycleLockInitialized) {
+    uv_mutex_destroy(&pData->lifecycleLock);
+    pData->lifecycleLockInitialized = false;
+  }
   xndInfo("xnoded is cleaned up");
 
   pData->isStarted = false;
+  pData->process = NULL;
+  pData->ctrlPipe = NULL;
+  pData->restartTimerInitialized = false;
+  pData->loopAcceptingStop = false;
 
   return;
 }

@@ -106,6 +106,13 @@ usessl = false
 # with x509 errors when the server uses a self-signed or internal-CA certificate.
 skipVerify = true
 
+:::note
+If the password of the database user configured here is changed, update `[tdengine]` `username` and
+`password` (or the `--tdengine.username` / `--tdengine.password` command-line options) and restart taosKeeper.
+Otherwise taosKeeper cannot write monitoring data and the Explorer monitoring page shows missing data. For the
+full checklist, see [Password Change Impact and Remediation](../../05-tdengine-sql/07-user-and-privilege/03-password-change-impact.md).
+:::
+
 [metrics]
 # Metrics prefix in metrics names.
 prefix = "taos"
