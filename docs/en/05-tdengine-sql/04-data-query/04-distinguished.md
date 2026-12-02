@@ -236,6 +236,22 @@ When using time windows, note:
 - When using AUTO as the window offset, if the WHERE time condition is complex, such as multiple AND/OR/IN combinations, AUTO may not take effect. In such cases, you can manually specify the window offset to resolve the issue.
 - When using AUTO as the window offset, if the window width unit is d (day), n (month), w (week), y (year), such as: INTERVAL(1d, AUTO), INTERVAL(3w, AUTO), the TSMA optimization cannot take effect. If TSMA is manually created on the target table, the statement will report an error and exit; in this case, you can explicitly specify the Hint SKIP_TSMA or not use AUTO as the window offset.
 
+#### Sliding Time Window Example
+
+Using the meter model, calculate a 4-second window every 2 seconds. Adjacent windows can contain the same sample. WHERE limits the input rows without changing the window alignment:
+
+```sql
+SELECT
+  _wstart,
+  COUNT(*) AS samples,
+  AVG(current) AS avg_current
+FROM d1001
+WHERE ts >= '2026-01-01 00:00:00'
+  AND ts < '2026-01-01 00:01:00'
+INTERVAL(4s)
+SLIDING(2s);
+```
+
 ### State Window
 
 State windows are divided according to the continuity of one or more state keys. Multiple state keys have been supported since v3.4.2.0. State keys support integers, booleans, and strings, and can also be expressions that return these types, such as `CASE WHEN`, `IF`, comparison expressions, `IN`, `BETWEEN`, `IS NULL` / `IS NOT NULL`, and logical expressions composed with `AND`, `OR`, and `NOT`. Adjacent rows compare state keys in the order they are written in SQL. If any key changes, the current window closes and a new one starts. The diagram below shows a single-key example, where the two resulting windows are [2019-04-28 14:22:07, 2019-04-28 14:22:10] and [2019-04-28 14:22:11, 2019-04-28 14:22:12].
@@ -595,6 +611,18 @@ FROM temp_tb_1
 SESSION(ts, tol_val);
 ```
 
+For example, summarize sampling sessions in d1001. Consecutive samples at most 2 seconds apart belong to the same session; a longer gap starts a new session. Count samples and average current within each session:
+
+```sql
+SELECT
+  _wstart,
+  _wend,
+  COUNT(*) AS samples,
+  AVG(current) AS avg_current
+FROM d1001
+SESSION(ts, 2s);
+```
+
 ### Event Window
 
 The event window is defined by start and end conditions. The window starts when the start_trigger_condition is met and closes when the end_trigger_condition is met. start_trigger_condition and end_trigger_condition can be any condition expressions supported by TDengine and can include different columns.
@@ -747,6 +775,30 @@ COUNT_WINDOW(4);
 
 ![Count windows](../../assets/distinguished-05.webp)
 
+Use windows of at most three records, advancing by one record, to count samples and sum current. Windows can overlap, and trailing windows with fewer than three records are still returned:
+
+```sql
+SELECT
+  _wstart,
+  _wend,
+  COUNT(*) AS samples,
+  SUM(current) AS total_current
+FROM d1001
+COUNT_WINDOW(3, 1);
+```
+
+When voltage is specified, only records with non-NULL voltage count toward the window. Each three valid voltage records form a window; the final incomplete window is also returned:
+
+```sql
+SELECT
+  _wstart,
+  _wend,
+  COUNT(voltage) AS valid_voltage,
+  AVG(voltage) AS avg_voltage
+FROM d1001
+COUNT_WINDOW(3, voltage);
+```
+
 ### External Window
 
 External Window is used to "define windows first, then calculate within the windows." Unlike built-in windows such as INTERVAL and EVENT_WINDOW, the time range of an external window is explicitly defined by a subquery, which is suitable for complex analysis such as cross-event correlation, window reuse, and layered filtering.
@@ -874,6 +926,54 @@ ORDER BY w.groupid, event_start_time;
 - `w.groupid` and `w.location` are window attribute columns from the tag columns of the subquery and are used to display grouping information.
 - The `HAVING` condition uses the aggregate function `COUNT` to filter out windows with fewer than one alert.
 - `PARTITION BY` alignment means that both inner and outer queries are grouped by `groupid`, ensuring that each meter group's alerts only match that group's anomaly windows.
+
+**Example 3** - Reuse externally supplied periods:
+
+Use TEXT to supply two closed intervals and their names. Each meter computes average current over the same intervals. The window subquery is unpartitioned, while the outer query partitions by tbname. Input windows are sorted by start time:
+
+```sql
+SELECT
+  tbname,
+  w.event_name,
+  _wstart,
+  AVG(current) AS avg_current
+FROM meters
+PARTITION BY tbname
+  EXTERNAL_WINDOW((
+    SELECT
+      start_time,
+      end_time,
+      event_name
+    FROM TEXT(start_time TIMESTAMP, end_time TIMESTAMP, event_name BINARY(32)) VALUES ('2026-01-01 00:00:00', '2026-01-01 00:00:02', 'event_1') ('2026-01-01 00:00:08', '2026-01-01 00:00:12', 'event_2') periods
+    ORDER BY start_time
+  ) w);
+```
+
+**Example 4** - Select usable periods with nested external windows:
+
+Generate 2-second closed intervals from d1002 sample times, then retain intervals containing at least two d1001 records. The outermost query averages current only in those intervals. AGG explicitly makes the middle query return one row per window, avoiding the default projection mode when selecting only pseudocolumns:
+
+```sql
+SELECT
+  _wstart,
+  _wend,
+  AVG(current) AS avg_current
+FROM d1001
+  EXTERNAL_WINDOW((
+    SELECT
+      AGG _wstart,
+      _wend
+    FROM d1001
+      EXTERNAL_WINDOW((
+        SELECT
+          ts,
+          ts + 2s
+        FROM d1002
+        ORDER BY ts
+      ) e)
+    HAVING COUNT(*) >= 2
+  ) w);
+```
 
 #### FILL for Empty Windows
 
