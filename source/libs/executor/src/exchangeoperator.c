@@ -2964,8 +2964,11 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
             qError("%s, %s failed, reusing the same param multiple times is not supported",
                    GET_TASKID(pTaskInfo), __func__);
             pTaskInfo->code = TSDB_CODE_INVALID_PARA;
-            taosMemoryFree(pWrapper);
-            return pTaskInfo->code;
+            code = TSDB_CODE_INVALID_PARA;
+            /* _end releases pWrapper only, so the param built above is still unowned here */
+            freeOperatorParam(req.pOpParam, OP_GET_PARAM);
+            req.pOpParam = NULL;
+            QUERY_CHECK_CODE(code, lino, _end);
           }
           pExchangeInfo->notifyToSend = false;
           qDebug("%s Exchange attached notify exchange:%p target:%s "
@@ -3019,6 +3022,9 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
       }
       if (code != TSDB_CODE_SUCCESS) {
         pTaskInfo->code = code;
+        qError("%s failed to build stream reader fetch msg, sourceIndex:%d, msgSize:%d, code:%s", GET_TASKID(pTaskInfo),
+               sourceIndex, msgSize, tstrerror(code));
+        pDataInfo->status = EX_SOURCE_DATA_NOT_READY;
         taosMemoryFree(pWrapper);
         freeOperatorParam(req.pOpParam, OP_GET_PARAM);
         return code;
@@ -3040,6 +3046,9 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
       }
       if (code != TSDB_CODE_SUCCESS) {
         pTaskInfo->code = code;
+        qError("%s failed to build stream prepared fetch msg, sourceIndex:%d, msgSize:%d, code:%s", GET_TASKID(pTaskInfo),
+               sourceIndex, msgSize, tstrerror(code));
+        pDataInfo->status = EX_SOURCE_DATA_NOT_READY;
         taosMemoryFree(pWrapper);
         freeOperatorParam(req.pOpParam, OP_GET_PARAM);
         return code;
@@ -3049,6 +3058,9 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
       code = tBuildStreamRunnerFetchReq(&req, pTaskInfo->pStreamRuntimeInfo->pContextFrames, &msg, &msgSize);
       if (code != TSDB_CODE_SUCCESS) {
         pTaskInfo->code = code;
+        qError("%s failed to build stream runner fetch msg, sourceIndex:%d, msgSize:%d, code:%s", GET_TASKID(pTaskInfo),
+               sourceIndex, msgSize, tstrerror(code));
+        pDataInfo->status = EX_SOURCE_DATA_NOT_READY;
         taosMemoryFree(pWrapper);
         freeOperatorParam(req.pOpParam, OP_GET_PARAM);
         return code;
@@ -3057,6 +3069,9 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
       msgSize = serializeStreamFetchReq(NULL, 0, &req, pSource->fetchMsgType, needStreamRtInfo, needStreamGrpInfo);
       if (msgSize < 0) {
         pTaskInfo->code = msgSize;
+        qError("%s failed to measure fetch msg size, sourceIndex:%d, msgSize:%d, code:%s", GET_TASKID(pTaskInfo),
+               sourceIndex, msgSize, tstrerror(msgSize));
+        pDataInfo->status = EX_SOURCE_DATA_NOT_READY;
         taosMemoryFree(pWrapper);
         freeOperatorParam(req.pOpParam, OP_GET_PARAM);
         return pTaskInfo->code;
@@ -3065,6 +3080,9 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
       msg = taosMemoryCalloc(1, msgSize);
       if (NULL == msg) {
         pTaskInfo->code = terrno;
+        qError("%s failed to alloc fetch msg, sourceIndex:%d, msgSize:%d, code:%s", GET_TASKID(pTaskInfo), sourceIndex,
+               msgSize, tstrerror(terrno));
+        pDataInfo->status = EX_SOURCE_DATA_NOT_READY;
         taosMemoryFree(pWrapper);
         freeOperatorParam(req.pOpParam, OP_GET_PARAM);
         return pTaskInfo->code;
@@ -3073,6 +3091,9 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
       msgSize = serializeStreamFetchReq(msg, msgSize, &req, pSource->fetchMsgType, needStreamRtInfo, needStreamGrpInfo);
       if (msgSize < 0) {
         pTaskInfo->code = msgSize;
+        qError("%s failed to serialize fetch msg, sourceIndex:%d, msgSize:%d, code:%s", GET_TASKID(pTaskInfo),
+               sourceIndex, msgSize, tstrerror(msgSize));
+        pDataInfo->status = EX_SOURCE_DATA_NOT_READY;
         taosMemoryFree(pWrapper);
         taosMemoryFree(msg);
         freeOperatorParam(req.pOpParam, OP_GET_PARAM);
@@ -3090,11 +3111,12 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
     // send the fetch remote task result reques
     SMsgSendInfo* pMsgSendInfo = taosMemoryCalloc(1, sizeof(SMsgSendInfo));
     if (NULL == pMsgSendInfo) {
+      // _end releases pWrapper, puts the source back and reports the code, which is the
+      // memory-pool rejection in the low-memory case this path is about.
       taosMemoryFreeClear(msg);
-      taosMemoryFree(pWrapper);
-      qError("%s prepare message %d failed", GET_TASKID(pTaskInfo), (int32_t)sizeof(SMsgSendInfo));
-      pTaskInfo->code = terrno;
-      return pTaskInfo->code;
+      code = terrno ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+      pTaskInfo->code = code;
+      QUERY_CHECK_CODE(code, lino, _end);
     }
 
     pMsgSendInfo->param = pWrapper;
@@ -3140,6 +3162,16 @@ _end:
   if (code != TSDB_CODE_SUCCESS) {
     if (pWrapper) {
       taosMemoryFree(pWrapper);
+    }
+    // Teardown consistency only: no request is in flight once this function reports a
+    // failure, so the source must not be left claiming one. Callers must not read this as
+    // "safe to retry" -- the one-shot state of this fetch (uid list, vtb scan info, notify
+    // and reader flags) was consumed before the send, so a retry would go out degraded.
+    // The compare-and-exchange keeps a response already published by loadRemoteDataCallback
+    // through the local-exec path untouched, and makes the guard atomic against it.
+    if (pDataInfo != NULL) {
+      (void)atomic_val_compare_exchange_32((int32_t volatile*)&pDataInfo->status, EX_SOURCE_DATA_STARTED,
+                                           EX_SOURCE_DATA_NOT_READY);
     }
     qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
   }

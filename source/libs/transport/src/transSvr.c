@@ -1730,7 +1730,10 @@ void uvWorkerAsyncCb(uv_async_t* handle) {
       SExHandle* exh2 = transAcquireExHandle(uvGetConnRefOfThrd(pThrd), refId);
       if (exh2 == NULL || exh1 != exh2) {
         tTrace("handle except msg %p, ignore it", exh1);
-        transReleaseExHandle(uvGetConnRefOfThrd(pThrd), refId);
+        // A failed acquire took no reference, so only a mismatched one is given back.
+        if (exh2 != NULL) {
+          transReleaseExHandle(uvGetConnRefOfThrd(pThrd), refId);
+        }
         destroySmsg(msg);
         continue;
       }
@@ -1740,6 +1743,33 @@ void uvWorkerAsyncCb(uv_async_t* handle) {
     }
   }
 }
+#ifdef BUILD_TEST_SEAM
+/* Test-only entry: drain a queue holding a single message that carries only
+ * (exh, refId) of ref set refMgt through the worker loop above, without a
+ * libuv loop or a real connection. */
+void tdSeamTest_drainAsyncMsg(int32_t refMgt, SExHandle* exh, int64_t refId) {
+  SWorkThrd    thrd = {0};
+  SAsyncItem   item = {0};
+  uv_async_t   async;
+  SSvrRespMsg* msg = (SSvrRespMsg*)taosMemoryCalloc(1, sizeof(SSvrRespMsg));
+
+  thrd.connRefMgt = refMgt;
+  item.pThrd = &thrd;
+  QUEUE_INIT(&item.qmsg);
+  (void)taosThreadMutexInit(&item.mtx, NULL);
+
+  msg->msg.info.handle = exh;
+  msg->msg.info.refId = refId;
+  msg->type = Normal;
+  QUEUE_PUSH(&item.qmsg, &msg->q);
+
+  memset(&async, 0, sizeof(async));
+  async.data = &item;
+  uvWorkerAsyncCb(&async);
+
+  (void)taosThreadMutexDestroy(&item.mtx);
+}
+#endif
 static void uvWalkCb(uv_handle_t* handle, void* arg) {
   if (!uv_is_closing(handle)) {
     uv_close(handle, NULL);
