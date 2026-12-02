@@ -1016,6 +1016,41 @@ taos> select strcmp('abc', 'abe');
                    -1 |
 ```
 
+### BIT_LENGTH
+
+```sql
+BIT_LENGTH(expr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: String length counted in bits, which is the byte length multiplied by 8.
+
+**Return Type**: BIGINT.
+
+**Applicable Data Types**: VARCHAR, NCHAR, VARBINARY, BLOB, MEDIUMBLOB.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- `BIT_LENGTH()` returns the byte length multiplied by 8, that is, `BIT_LENGTH(expr) = LENGTH(expr) * 8`.
+- For VARCHAR it counts the stored bytes, which depend on the connection character set. For NCHAR it uses the internal UCS-4 encoding, so every character occupies 4 bytes (32 bits). For VARBINARY, BLOB, and MEDIUMBLOB it counts the raw bytes without any character set decoding.
+- If `expr` is NULL, it returns NULL; an empty string returns 0.
+- A UDF named `BIT_LENGTH` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT BIT_LENGTH('Hello world');
+ bit_length('Hello world') |
+============================
+                        88 |
+Query OK, 1 row(s) in set
+```
+
 ### CHAR_LENGTH
 
 ```sql
@@ -1024,11 +1059,11 @@ CHAR_LENGTH(expr)
 
 **Function Classification**: Scalar function.
 
-**Function Description**: String length counted in characters.
+**Function Description**: String length counted in characters; returns the byte count for binary types.
 
 **Return Type**: BIGINT.
 
-**Applicable Data Types**: VARCHAR, NCHAR.
+**Applicable Data Types**: VARCHAR, NCHAR, VARBINARY, BLOB, MEDIUMBLOB.
 
 **Nested Subquery Support**: Applicable to both inner and outer queries.
 
@@ -1040,7 +1075,9 @@ CHAR_LENGTH(expr)
 
 **Usage**:
 
-- `CHAR_LENGTH()` returns the character count, while `LENGTH()` returns the byte count. For the VARCHAR string `'你好'`, `CHAR_LENGTH()` returns 2; `LENGTH()` returns 6 in UTF-8 and 4 in GBK.
+- For VARCHAR and NCHAR, `CHAR_LENGTH()` returns the character count, while `LENGTH()` returns the byte count. For the VARCHAR string `'你好'`, `CHAR_LENGTH()` returns 2; `LENGTH()` returns 6 in UTF-8 and 4 in GBK.
+- For VARBINARY, BLOB, and MEDIUMBLOB, `CHAR_LENGTH()` applies binary-string semantics where one byte counts as one character, so it returns the byte count, the same as `OCTET_LENGTH()`, without character-set decoding.
+- `CHARACTER_LENGTH()` is an exact synonym of `CHAR_LENGTH()`; their accepted parameter types and results are identical.
 - If `expr` is NULL, it returns NULL.
 
 **Example**:
@@ -1056,6 +1093,53 @@ taos> SELECT CHAR_LENGTH('你好 世界');
       char_length('你好 世界') |
 ===============================
                             5 |
+Query OK, 1 row(s) in set
+
+taos> SELECT CHAR_LENGTH(CAST('ABCD' AS VARBINARY));
+ char_length(cast('ABCD' as varbinary)) |
+==========================================
+                                       4 |
+Query OK, 1 row(s) in set
+```
+
+### CHARACTER_LENGTH
+
+```sql
+CHARACTER_LENGTH(expr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: String length counted in characters; an exact synonym of `CHAR_LENGTH()`.
+
+**Return Type**: BIGINT.
+
+**Applicable Data Types**: VARCHAR, NCHAR, VARBINARY, BLOB, MEDIUMBLOB.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- `CHARACTER_LENGTH()` and `CHAR_LENGTH()` have identical accepted parameter types and results. For VARCHAR and NCHAR, they return the character count. For example, the VARCHAR string `'你好 世界'` returns 5 in UTF-8, and NCHAR uses the internal UCS-4 encoding with 4 bytes per character.
+- For VARBINARY, BLOB, and MEDIUMBLOB, both functions apply binary-string semantics where one byte counts as one character, so they return the byte count, the same as `OCTET_LENGTH()`, without character-set decoding.
+- If `expr` is NULL, it returns NULL; an empty string returns 0.
+- A UDF named `CHARACTER_LENGTH` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT CHARACTER_LENGTH('你好 世界');
+ character_length('你好 世界') |
+================================
+                              5 |
+Query OK, 1 row(s) in set
+
+taos> SELECT CHARACTER_LENGTH(CAST('ABCD' AS VARBINARY));
+ character_length(cast('ABCD' as varbinary)) |
+==============================================
+                                           4 |
 Query OK, 1 row(s) in set
 ```
 
@@ -1125,11 +1209,58 @@ LENGTH(expr)
 
 **Return Result Type**: BIGINT.
 
-**Applicable Data Types**: VARCHAR, NCHAR, VARBINARY.
+**Applicable Data Types**: VARCHAR, NCHAR, VARBINARY, BLOB, MEDIUMBLOB.
 
 **Nested Subquery Support**: Applicable to both inner and outer queries.
 
 **Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- `OCTET_LENGTH()` is a synonym of `LENGTH()` with identical parameter constraints and return value, see [OCTET_LENGTH](#octet_length).
+- For VARCHAR it returns the stored byte count, which depends on the connection character set. For NCHAR it returns the byte count of the internal UCS-4 encoding, equal to the character count multiplied by 4. For VARBINARY, BLOB, and MEDIUMBLOB it returns the raw byte count.
+- If `expr` is NULL, it returns NULL; an empty string returns 0.
+
+### OCTET_LENGTH
+
+```sql
+OCTET_LENGTH(expr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: String length counted in bytes, a synonym of `LENGTH()`.
+
+**Return Result Type**: BIGINT.
+
+**Applicable Data Types**: VARCHAR, NCHAR, VARBINARY, BLOB, MEDIUMBLOB.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- `OCTET_LENGTH()` has exactly the same parameter constraints and return value as `LENGTH()`, and returns the byte count for every supported type.
+- For VARCHAR it returns the stored byte count, so the same text has different byte counts under different character sets. For NCHAR it returns the byte count of the internal UCS-4 encoding, 4 bytes per character, independent of the connection character set. For VARBINARY, BLOB, and MEDIUMBLOB it returns the raw byte count without any character set decoding.
+- If `expr` is NULL, it returns NULL; an empty string returns 0.
+- A UDF named `OCTET_LENGTH` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT OCTET_LENGTH('Hello world');
+ octet_length('Hello world') |
+==============================
+                           11 |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCTET_LENGTH('你好 世界');
+ octet_length('你好 世界') |
+============================
+                         13 |
+Query OK, 1 row(s) in set
+```
 
 ### LIKE_IN_SET
 

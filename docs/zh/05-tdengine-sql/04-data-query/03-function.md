@@ -1111,6 +1111,41 @@ taos> select strcmp('abc', 'abe');
                    -1 |
 ```
 
+### BIT_LENGTH
+
+```sql
+BIT_LENGTH(expr)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：以位计数的字符串长度，取值为字节长度的 8 倍。
+
+**返回结果类型**：`BIGINT`。
+
+**适用数据类型**：VARCHAR、NCHAR、VARBINARY、BLOB、MEDIUMBLOB。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `BIT_LENGTH()` 返回字节长度的 8 倍，即 `BIT_LENGTH(expr) = LENGTH(expr) * 8`。
+- 对 VARCHAR 按存储字节数计算，字节数取决于连接字符集；对 NCHAR 按内部 UCS-4 编码计算，每个字符固定 4 字节（32 位）；对 VARBINARY、BLOB、MEDIUMBLOB 按原始字节数计算，不做字符集解码。
+- `expr` 为 NULL 时返回 NULL，空串返回 0。
+- 如果已存在名为 `BIT_LENGTH` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT BIT_LENGTH('Hello world');
+ bit_length('Hello world') |
+============================
+                        88 |
+Query OK, 1 row(s) in set
+```
+
 ### CHAR_LENGTH
 
 ```sql
@@ -1119,11 +1154,11 @@ CHAR_LENGTH(expr)
 
 **函数分类**：标量函数。
 
-**功能说明**：以字符计数的字符串长度。
+**功能说明**：以字符计数的字符串长度；对二进制类型返回字节数。
 
 **返回结果类型**：`BIGINT`。
 
-**适用数据类型**：VARCHAR、NCHAR。
+**适用数据类型**：VARCHAR、NCHAR、VARBINARY、BLOB、MEDIUMBLOB。
 
 **嵌套子查询支持**：适用于内层查询和外层查询。
 
@@ -1135,7 +1170,9 @@ CHAR_LENGTH(expr)
 
 **使用说明**
 
-- `CHAR_LENGTH()` 返回字符数，`LENGTH()` 返回字节数。例如，对于 VARCHAR 字符串 `'你好'`，`CHAR_LENGTH()` 返回 2；`LENGTH()` 在 UTF-8 编码下返回 6，在 GBK 编码下返回 4。
+- `CHAR_LENGTH()` 对 VARCHAR、NCHAR 返回字符数，`LENGTH()` 返回字节数。例如，对于 VARCHAR 字符串 `'你好'`，`CHAR_LENGTH()` 返回 2；`LENGTH()` 在 UTF-8 编码下返回 6，在 GBK 编码下返回 4。
+- 对 VARBINARY、BLOB、MEDIUMBLOB，`CHAR_LENGTH()` 按一个字节计一个字符的二进制字符串语义返回字节数，与 `OCTET_LENGTH()` 结果相同，不做字符集解码。
+- `CHARACTER_LENGTH()` 是 `CHAR_LENGTH()` 的完全同义词，二者的参数约束和结果完全一致。
 - 如果 `expr` 为 NULL，返回 NULL。
 
 **示例**
@@ -1151,6 +1188,53 @@ taos> SELECT CHAR_LENGTH('你好 世界');
       char_length('你好 世界') |
 ===============================
                             5 |
+Query OK, 1 row(s) in set
+
+taos> SELECT CHAR_LENGTH(CAST('ABCD' AS VARBINARY));
+ char_length(cast('ABCD' as varbinary)) |
+==========================================
+                                       4 |
+Query OK, 1 row(s) in set
+```
+
+### CHARACTER_LENGTH
+
+```sql
+CHARACTER_LENGTH(expr)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：以字符计数的字符串长度，是 `CHAR_LENGTH()` 的完全同义词。
+
+**返回结果类型**：`BIGINT`。
+
+**适用数据类型**：VARCHAR、NCHAR、VARBINARY、BLOB、MEDIUMBLOB。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `CHARACTER_LENGTH()` 与 `CHAR_LENGTH()` 的参数约束和结果完全一致。对 VARCHAR、NCHAR 返回字符数。例如，VARCHAR 字符串 `'你好 世界'` 在 UTF-8 编码下返回 5；NCHAR 按内部 UCS-4 编码，每个字符固定 4 字节。
+- 对 VARBINARY、BLOB、MEDIUMBLOB，二者都按一个字节计一个字符的二进制字符串语义返回字节数，与 `OCTET_LENGTH()` 结果相同，不做字符集解码。
+- `expr` 为 NULL 时返回 NULL，空串返回 0。
+- 如果已存在名为 `CHARACTER_LENGTH` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT CHARACTER_LENGTH('你好 世界');
+ character_length('你好 世界') |
+================================
+                              5 |
+Query OK, 1 row(s) in set
+
+taos> SELECT CHARACTER_LENGTH(CAST('ABCD' AS VARBINARY));
+ character_length(cast('ABCD' as varbinary)) |
+==============================================
+                                           4 |
 Query OK, 1 row(s) in set
 ```
 
@@ -1220,11 +1304,58 @@ LENGTH(expr)
 
 **返回结果类型**：`BIGINT`。
 
-**适用数据类型**：VARCHAR、NCHAR、VARBINARY。
+**适用数据类型**：VARCHAR、NCHAR、VARBINARY、BLOB、MEDIUMBLOB。
 
 **嵌套子查询支持**：适用于内层查询和外层查询。
 
 **适用于**：表和超级表。
+
+**使用说明**
+
+- `OCTET_LENGTH()` 是 `LENGTH()` 的同义词，参数约束与返回值完全一致，见 [OCTET_LENGTH](#octet_length)。
+- 对 VARCHAR 返回存储字节数，字节数取决于连接字符集；对 NCHAR 返回内部 UCS-4 编码的字节数，等于字符数乘以 4；对 VARBINARY、BLOB、MEDIUMBLOB 返回原始字节数。
+- `expr` 为 NULL 时返回 NULL，空串返回 0。
+
+### OCTET_LENGTH
+
+```sql
+OCTET_LENGTH(expr)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：以字节计数的字符串长度，是 `LENGTH()` 的同义词。
+
+**返回结果类型**：`BIGINT`。
+
+**适用数据类型**：VARCHAR、NCHAR、VARBINARY、BLOB、MEDIUMBLOB。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `OCTET_LENGTH()` 与 `LENGTH()` 的参数约束和返回值完全一致，对所有支持的类型均返回字节数。
+- 对 VARCHAR 返回存储字节数，字符集不同则同一文本的字节数不同；对 NCHAR 返回内部 UCS-4 编码的字节数，每个字符固定 4 字节，与连接字符集无关；对 VARBINARY、BLOB、MEDIUMBLOB 返回原始字节数，不做字符集解码。
+- `expr` 为 NULL 时返回 NULL，空串返回 0。
+- 如果已存在名为 `OCTET_LENGTH` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT OCTET_LENGTH('Hello world');
+ octet_length('Hello world') |
+==============================
+                           11 |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCTET_LENGTH('你好 世界');
+ octet_length('你好 世界') |
+============================
+                         13 |
+Query OK, 1 row(s) in set
+```
 
 ### LIKE_IN_SET
 
