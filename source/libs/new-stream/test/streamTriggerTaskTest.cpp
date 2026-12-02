@@ -7004,14 +7004,11 @@ static void* captureRecoveryShadowCalloc(int64_t num, int64_t size) {
   if (contextAlloc) ++pProbe->contextAllocCalls;
   if ((bundleAlloc && pProbe->failureTarget == RecoveryShadowFailureTarget::Bundle) ||
       (contextAlloc && pProbe->failureTarget == RecoveryShadowFailureTarget::Context)) {
-    pProbe->stub.reset(taosMemCalloc);
     terrno = TSDB_CODE_OUT_OF_MEMORY;
     return nullptr;
   }
 
-  pProbe->stub.reset(taosMemCalloc);
-  void* pResult = taosMemCalloc(num, size);
-  pProbe->stub.set(taosMemCalloc, captureRecoveryShadowCalloc);
+  void* pResult = taosMemoryCalloc(num, size);
   if (bundleAlloc) {
     pProbe->pShadowBundle = pResult;
     pProbe->stage = RecoveryShadowProbeStage::AwaitContext;
@@ -7133,7 +7130,7 @@ static void captureRecoveryShadowMergerDestroy(void* ptr) {
 void RecoveryShadowProbe::install() {
   ASSERT_EQ(nullptr, gRecoveryShadowProbe);
   gRecoveryShadowProbe = this;
-  stub.set(taosMemCalloc, captureRecoveryShadowCalloc);
+  stTriggerTestSetShadowCalloc(captureRecoveryShadowCalloc);
   stub.set(createDetachedStreamDataCache, captureRecoveryShadowDetachedCache);
   stub.set(initStreamDataCache, rejectRecoveryShadowRegisteredCache);
   stub.set(destroyStreamDataCache, captureRecoveryShadowCacheDestroy);
@@ -7146,7 +7143,10 @@ void RecoveryShadowProbe::install() {
 }
 
 RecoveryShadowProbe::~RecoveryShadowProbe() {
-  if (gRecoveryShadowProbe == this) gRecoveryShadowProbe = nullptr;
+  if (gRecoveryShadowProbe == this) {
+    stTriggerTestSetShadowCalloc(nullptr);
+    gRecoveryShadowProbe = nullptr;
+  }
 }
 
 static void installRecoveryShadowProbe(void* pProbe) { static_cast<RecoveryShadowProbe*>(pProbe)->install(); }
