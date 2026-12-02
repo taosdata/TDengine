@@ -899,6 +899,7 @@ Below are the business error codes for each module.
 | 0x80008029 | Invalid xnode task type                               | `TYPE` is not `replica` (case-insensitive) when creating a task | Use `WITH TYPE 'replica'` for an active-active task, or omit `TYPE` for a normal task |
 | 0x8000802A | Option not supported by replica xnode task            | When creating or modifying an active-active task, `FROM DATABASE`, `FROM TOPIC`, `TO DATABASE`, `PARSER`, or `VIA` is used | Specify source and target DSNs through `FROM` and `TO`, and remove unsupported options |
 | 0x8000802B | DSN parameter %s is reserved for replica xnode task   | When creating or modifying a normal task, the source DSN contains the reserved parameter `replica` or `msg.consume.excluded` | Remove reserved parameters from the normal task's source DSN; use `WITH TYPE 'replica'` when creating an active-active task |
+| 0x8000802C | Xnode credential does not match the existing credential; use ALTER XNODE SET USER ... PASS ... or ALTER XNODE SET TOKEN ... to update it | `CREATE XNODE` supplies a username/password or token that differs from the existing XNode credential | Update the credential with `ALTER XNODE SET USER ... PASS ...` or `ALTER XNODE SET TOKEN ...`; see [Password Change Impact and Remediation](../05-tdengine-sql/07-user-and-privilege/03-password-change-impact.md) |
 
 #### backup/restore
 

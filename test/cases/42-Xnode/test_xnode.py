@@ -192,18 +192,26 @@ class TestXnode:
             tdLog.debug(f"exec: {sql}")
             self.no_syntax_fail_execute(sql)
 
-        self.no_syntax_fail_execute(f"CREATE XNODE '{ep2}'")
+        created_with_default_token = self.no_syntax_fail_execute(f"CREATE XNODE '{ep2}'")
 
-        rs = tdSql.query("show tokens", row_tag=True)
-        tdLog.info(f"show tokens result:' {rs}")
-        token = []
-        for row in rs:
-            if row[0] == '__xnode__':
-                token.append(row[0])
-        assert '__xnode__' in token
+        if created_with_default_token:
+            rs = tdSql.query("show tokens", row_tag=True)
+            tdLog.info(f"show tokens result:' {rs}")
+            token = []
+            for row in rs:
+                if row[0] == '__xnode__':
+                    token.append(row[0])
+            assert '__xnode__' in token
 
+        # Once the daemon credential exists, a CREATE without credentials reuses it.
+        # Supplying a different USER/PASS or TOKEN is rejected with 0x8000802C.
+        second_create = (
+            f"CREATE XNODE '{ep1}'"
+            if created_with_default_token
+            else f"CREATE XNODE '{ep1}' USER root PASS 'taosdata'"
+        )
         sqls = [
-            f"CREATE XNODE '{ep1}' USER root PASS 'taosdata'",
+            second_create,
             f"SHOW XNODES where status != 'online'",
             f"SHOW XNODES where status = 'online'",
             f"SHOW XNODES where url = '{ep2}'",
@@ -487,8 +495,7 @@ class TestXnode:
         tdSql.execute(f"CREATE DATABASE IF NOT EXISTS {fromdb}", queryTimes=1)
         targetdb = f"xnode_db_t_{self.suffix}"
         tdSql.execute(f"CREATE DATABASE IF NOT EXISTS {targetdb}", queryTimes=1)
-        user,passwd = "root","taosdata"
-        tdSql.execute(f"CREATE XNODE 'localhost:6055' user {user} pass '{passwd}'", queryTimes=1)
+        tdSql.execute("CREATE XNODE 'localhost:6055'", queryTimes=1)
 
         self.no_syntax_fail_execute(f"CREATE XNODE TASK 'tjob_{rid}' FROM 'taos://root:taosdata@localhost:6030/{fromdb}' TO 'taos://root:taosdata@localhost:6030/{targetdb}' WITH STATUS 'created'; ")
         rs = tdSql.query(f"SHOW XNODE TASKS where name = 'tjob_{rid}'", row_tag=True)
@@ -1411,8 +1418,7 @@ class TestXnode:
         tdSql.execute(f"CREATE DATABASE IF NOT EXISTS {fromdb}", queryTimes=1)
         targetdb = f"xnode_db_t_{self.suffix}"
         tdSql.execute(f"CREATE DATABASE IF NOT EXISTS {targetdb}", queryTimes=1)
-        user,passwd = "root","taosdata"
-        self.no_syntax_fail_execute(f"CREATE XNODE 'localhost:6055' user {user} pass '{passwd}'")
+        self.no_syntax_fail_execute("CREATE XNODE 'localhost:6055'")
 
         self.no_syntax_fail_execute(f"CREATE XNODE TASK 'tjob_{rid}' FROM 'taos://root:taosdata@localhost:6030/{fromdb}' TO 'taos://root:taosdata@localhost:6030/{targetdb}' WITH STATUS 'created'; ")
         rs = tdSql.query(f"SHOW XNODE TASKS where name = 'tjob_{rid}'", row_tag=True)
@@ -1506,7 +1512,7 @@ class TestXnode:
         self.wait_transaction_to_commit()
 
         rid = random.randint(1000, 9999)
-        self.no_syntax_fail_execute(f"CREATE XNODE 'localhost:6055_{rid}' token 'vcUTCJ6spXeIVPFBvyuHlqgd9XgJHAFVoSqO6HLS4rUDLT2OgQxN96WMWBZpExJ'")
+        self.no_syntax_fail_execute(f"CREATE XNODE 'localhost:6055_{rid}'")
         self.no_syntax_fail_execute("ALTER XNODE SET USER root pass 'taosdata'")
         rs = tdSql.query(f"show xnodes where url='localhost:6055_{rid}'", row_tag=True)
         assert rs[0][1] == f'localhost:6055_{rid}'
@@ -1514,7 +1520,7 @@ class TestXnode:
         self.wait_transaction_to_commit()
 
         rid = random.randint(1000, 9999)
-        self.no_syntax_fail_execute(f"CREATE XNODE 'localhost:6055_{rid}' user root pass 'taosdata1'")
+        self.no_syntax_fail_execute(f"CREATE XNODE 'localhost:6055_{rid}'")
         self.no_syntax_fail_execute("ALTER XNODE SET USER root pass 'taosdata'")
         rs = tdSql.query(f"show xnodes where url='localhost:6055_{rid}'", row_tag=True)
         assert rs[0][1] == f'localhost:6055_{rid}'
@@ -1554,7 +1560,7 @@ class TestXnode:
 
         rid = random.randint(1000, 9999)
         tdLog.info(f"test alter token:{rid}")
-        self.no_syntax_fail_execute(f"CREATE XNODE 'localhost_{rid}:6055' user root pass 'taosdata'")
+        self.no_syntax_fail_execute(f"CREATE XNODE 'localhost_{rid}:6055'")
         self.no_syntax_fail_execute("ALTER XNODE SET USER root pass 'taosdata'")
         self.no_syntax_fail_execute("ALTER XNODE SET token 'vcUTCJ6spXeIVPFBvyuHlqgd9XgJHAFVoSqO6HLS4rUDLT2OgQxN96WMWBZpExJ'")
         rs = tdSql.query(f"show xnodes where url='localhost_{rid}:6055'", row_tag=True)

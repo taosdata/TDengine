@@ -34,6 +34,17 @@ CREATE XNODE 'url'
 - **name** and **password**: For initial creation, it is recommended to specify a token or username and password for daemon xnoded to connect to taosd. If neither a token nor username and password is specified, a default token will be created.
 - **token**: For authenticating when connecting to taosd
 
+:::note
+`USER ... PASS ...` or `TOKEN ...` in `CREATE XNODE` only take effect when the cluster has no XNode daemon
+credential yet (first creation). When a credential already exists, supplying the **same** credential for a
+**new URL** passes the credential consistency check; the same URL still returns an already-exists error. A
+**different** credential, including switching between username/password and token, returns `0x8000802C` and
+does not create a node. Omitting the credential reuses the stored one. The credential
+is shared cluster-wide by the `xnoded` daemon. Dropping and recreating an XNode does not clear or update the
+credential; use [ALTER XNODE SET](#modify-authorization) to change it. For the full procedure after a database
+password change, see [Password Change Impact and Remediation](../07-user-and-privilege/03-password-change-impact.md).
+:::
+
 While the control connection is active, a taosX instance accepts xnoded connections from only one TDengine cluster. If another cluster tries to register it, `CREATE XNODE` returns an ownership conflict without interrupting the existing control connection. To migrate the taosX instance, first execute `DROP XNODE` in the original cluster and then execute `CREATE XNODE` in the new cluster. The current xnoded identity uses a compile-time static JWT secret and a client-declared `cluster_id`. This mechanism prevents accidental registration; it does not protect against forged identities or malicious takeover.
 
 **Example**
@@ -165,6 +176,8 @@ Drop OK, 0 row(s) affected
 ```
 
 To register the taosX instance with a different TDengine cluster, you must first execute `DROP XNODE` in the original cluster to release ownership.
+
+`DROP XNODE` removes only the node registration; it does not delete the daemon credential record. Recreating a node does not update the credential. Use [ALTER XNODE SET](#modify-authorization) to change it.
 
 ## Task Management
 

@@ -105,6 +105,10 @@ usessl = false
 # 否则当服务端使用自签名或内部 CA 证书时，连接会因 x509 错误失败。
 skipVerify = true
 
+:::note
+如果修改了此处配置的数据库用户密码，请同步修改 `[tdengine]` 的 `username` 和 `password`（或命令行的 `--tdengine.username` / `--tdengine.password`），然后重启 taosKeeper。否则 taosKeeper 无法写入监控数据，Explorer 监控页会出现数据缺失。完整的检查清单见 [修改密码的影响与操作](../../05-tdengine-sql/07-user-and-privilege/03-password-change-impact.md)。
+:::
+
 [metrics]
 # Metrics prefix in metrics names.
 prefix = "taos"

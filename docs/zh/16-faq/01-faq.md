@@ -149,6 +149,8 @@ mvn dependency:copy-dependencies -DoutputDirectory=./lib -DincludeScope=compile
 
 默认情况下，启动 `taos` shell 会使用默认用户名（`root`）和密码尝试连接 `taosd`。修改 `root` 密码后，连接时须显式指定用户名和密码，例如 `taos -h xxx.xxx.xxx.xxx -u root -p`，再输入新密码。修改密码后，还须同步更新 `taosKeeper` 配置文件（默认位于 `/etc/taos/taoskeeper.toml`）中访问 TDengine 的密码，并重启服务。
 
+修改密码还会影响 XNode、已创建的数据任务和外部系统，完整清单见 [修改密码的影响与操作](../05-tdengine-sql/07-user-and-privilege/03-password-change-impact.md)。
+
 若为容器化部署，请参阅 Docker 部署章节中的 [自定义密码、升级与健康检查](../12-operations-and-tooling/02-operations/03-deployment/02-docker.md#custom-passwords-upgrades-and-health-checks)。
 
 其中，`v3.3.6.6` 起支持 `TAOS_ROOT_PASSWORD`，`v3.3.8.8` 及以上支持 `TAOS_ROOT_PASSWORD_FILE` 并可直接升级，`v3.4.1.0` 及以上支持 `taos-check startup` 和 `taos-check service`。

@@ -41,6 +41,14 @@ static int         testThreadJoinCalls;
 static int         testThreadJoinAttempts;
 static int         testAsyncSendCalls;
 static int32_t     testStartDuringCreateResult;
+static uv_mutex_t testSpawnLock;
+static uv_sem_t   testSpawnAttemptGate;
+static uv_sem_t   testSpawnPidGate;
+static bool       testFailNextSpawn;
+static bool       testSignalSpawnAttempts;
+static bool       testSignalSpawnPid;
+static bool       testPublishedPidValid;
+static int32_t    testPublishedPid;
 
 static int32_t startCompanion(bool xnode);
 
@@ -138,9 +146,43 @@ static int testAsyncSend(uv_async_t *async) {
 
 static int32_t testLocateCompanionExec(const char *name, char *path, size_t size) {
   (void)name;
+
+  uv_mutex_lock(&testSpawnLock);
+  bool failNextSpawn = testFailNextSpawn;
+  testFailNextSpawn = false;
+  uv_mutex_unlock(&testSpawnLock);
+
+  if (failNextSpawn) {
+    snprintf(path, size, "%s", testInvalidPath);
+    return 0;
+  }
+
   if (faultIs("missing") || faultIs("join")) return TSDB_CODE_FAILED;
   snprintf(path, size, "%s", faultIs("invalid") ? testInvalidPath : testChildPath);
   return 0;
+}
+
+static int testUvSpawn(uv_loop_t *loop, uv_process_t *process, const uv_process_options_t *options) {
+  // Publish the PID from the spawn wrapper so tests never hold the pid file
+  // open (Windows does not share delete) or read the loop-owned process handle.
+  int result = uv_spawn(loop, process, options);
+
+  uv_mutex_lock(&testSpawnLock);
+  bool signalAttempt = testSignalSpawnAttempts;
+  bool signalPid = result == 0 && testSignalSpawnPid;
+  if (result == 0) {
+    testPublishedPid = process->pid;
+    testPublishedPidValid = true;
+  }
+  uv_mutex_unlock(&testSpawnLock);
+
+  if (signalAttempt) {
+    uv_sem_post(&testSpawnAttemptGate);
+  }
+  if (signalPid) {
+    uv_sem_post(&testSpawnPidGate);
+  }
+  return result;
 }
 
 #define uv_loop_init testLoopInit
@@ -153,6 +195,7 @@ static int32_t testLocateCompanionExec(const char *name, char *path, size_t size
 #define uv_thread_create testThreadCreate
 #define uv_thread_join testThreadJoin
 #define uv_async_send testAsyncSend
+#define uv_spawn testUvSpawn
 #define taosLocateCompanionExec testLocateCompanionExec
 #undef taosMemoryCalloc
 #define taosMemoryCalloc testMemoryCalloc
@@ -168,6 +211,7 @@ static int32_t testLocateCompanionExec(const char *name, char *path, size_t size
 #undef uv_thread_create
 #undef uv_thread_join
 #undef uv_async_send
+#undef uv_spawn
 #undef taosLocateCompanionExec
 #undef taosMemoryCalloc
 
@@ -279,10 +323,88 @@ static void checkFailedJoin(bool xnode) {
   uv_barrier_destroy(xnode ? &xnodedGlobal.barrier : &mqttdGlobal.barrier);
   uv_sem_destroy(&testWorkerGate);
   if (xnode) {
+    if (xnodedGlobal.lifecycleLockInitialized) {
+      uv_mutex_destroy(&xnodedGlobal.lifecycleLock);
+      xnodedGlobal.lifecycleLockInitialized = false;
+    }
     xnodedGlobal.isStarted = false;
   } else {
     mqttdGlobal.startCalled = false;
   }
+}
+
+static int32_t publishedXnodedPid(void) {
+  uv_mutex_lock(&testSpawnLock);
+  bool valid = testPublishedPidValid;
+  int32_t pid = testPublishedPid;
+  uv_mutex_unlock(&testSpawnLock);
+  REQUIRE(valid);
+  return pid;
+}
+
+static void armXnodedSpawnPid(void) {
+  uv_mutex_lock(&testSpawnLock);
+  testSignalSpawnPid = true;
+  uv_mutex_unlock(&testSpawnLock);
+}
+
+static int32_t waitXnodedSpawnPid(void) {
+  uv_sem_wait(&testSpawnPidGate);
+
+  uv_mutex_lock(&testSpawnLock);
+  bool valid = testPublishedPidValid;
+  int32_t pid = testPublishedPid;
+  testSignalSpawnPid = false;
+  uv_mutex_unlock(&testSpawnLock);
+
+  REQUIRE(valid);
+  return pid;
+}
+
+static int32_t killXnodedChildForRestart(void) {
+  int32_t pid = publishedXnodedPid();
+  REQUIRE(pid > 1);
+  REQUIRE(uv_kill((uv_pid_t)pid, SIGKILL) == 0);
+  return pid;
+}
+
+static void checkXnodedStopDuringBackoff(void) {
+  resetObservations("none");
+  REQUIRE(startCompanion(true) == 0);
+
+  uv_mutex_lock(&testSpawnLock);
+  testFailNextSpawn = true;
+  testSignalSpawnAttempts = true;
+  uv_mutex_unlock(&testSpawnLock);
+
+  int32_t pid = killXnodedChildForRestart();
+  REQUIRE(pid > 1);
+  // The timer must actually attempt the next spawn and fail before stop.
+  uv_sem_wait(&testSpawnAttemptGate);
+
+  uv_mutex_lock(&testSpawnLock);
+  testSignalSpawnAttempts = false;
+  REQUIRE(!testFailNextSpawn);
+  uv_mutex_unlock(&testSpawnLock);
+
+  stopCompanion(true);
+  checkStopped(true);
+}
+
+static void checkXnodedRepeatedRestartStop(void) {
+  resetObservations("none");
+  REQUIRE(startCompanion(true) == 0);
+
+  armXnodedSpawnPid();
+  killXnodedChildForRestart();
+  waitXnodedSpawnPid();
+
+  armXnodedSpawnPid();
+  killXnodedChildForRestart();
+  waitXnodedSpawnPid();
+
+  stopCompanion(true);
+  checkStopped(true);
 }
 
 static void checkErrorMapping(void) {
@@ -328,6 +450,10 @@ int main(int argc, char **argv) {
 #endif
   uv_fs_req_cleanup(&req);
 
+  REQUIRE(uv_mutex_init(&testSpawnLock) == 0);
+  REQUIRE(uv_sem_init(&testSpawnAttemptGate, 0) == 0);
+  REQUIRE(uv_sem_init(&testSpawnPidGate, 0) == 0);
+
   // Reuse the same global state without resetting it between starts.
   for (int attempt = 0; attempt < 3; ++attempt) {
     if (strcmp(argv[2], "join") == 0) {
@@ -338,6 +464,15 @@ int main(int argc, char **argv) {
   }
   checkSuccessfulStart(xnode);
   checkSuccessfulStart(xnode);
+
+  if (xnode) {
+    checkXnodedStopDuringBackoff();
+    checkXnodedRepeatedRestartStop();
+  }
+
+  uv_sem_destroy(&testSpawnPidGate);
+  uv_sem_destroy(&testSpawnAttemptGate);
+  uv_mutex_destroy(&testSpawnLock);
 
   REQUIRE(remove(testInvalidPath) == 0);
   REQUIRE(uv_fs_rmdir(NULL, &req, testDirectory, NULL) == 0);

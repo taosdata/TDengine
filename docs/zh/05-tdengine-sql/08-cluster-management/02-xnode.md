@@ -34,6 +34,10 @@ CREATE XNODE 'url'
 - **name** / **password**：首次创建建议指定 `TOKEN`，或用户名与密码，供守护进程 `xnoded` 连接 `taosd`。未指定时将创建默认 token
 - **token**：用于连接 `taosd` 的认证凭据
 
+:::note
+`CREATE XNODE` 中的用户名、密码或 `TOKEN` 仅在集群尚无 XNode 守护进程凭证时生效（即首次创建）。已有凭证时，使用**新的 URL** 且传入**相同**凭证可通过凭证一致性校验；同一 URL 仍返回节点已存在错误。传入**不同**凭证（包括在用户名/密码与 token 之间切换）会返回错误 `0x8000802C`，且不会创建节点；省略凭证则复用已有凭证。该凭证由 `xnoded` 守护进程集群级共享。删除并重建 XNode 不会清除或更新凭证，修改凭证请使用 [ALTER XNODE SET](#修改认证)。修改数据库密码后的完整操作见 [修改密码的影响与操作](../07-user-and-privilege/03-password-change-impact.md)。
+:::
+
 正常连接状态下，一个 taosX 实例只接受同一 TDengine 集群的 xnoded 控制连接。若该实例已被其他集群纳管，`CREATE XNODE` 会返回归属冲突错误；误注册不会中断原集群的控制连接。如需将 taosX 迁移到新集群，请先在原集群执行 `DROP XNODE`，再在新集群执行 `CREATE XNODE`。当前 xnoded 身份使用编译期静态 JWT 密钥，`cluster_id` 由客户端声明，因此该机制仅防误操作，不提供抵抗伪造身份或恶意抢占的安全保证。
 
 **示例**
@@ -155,6 +159,8 @@ DROP XNODE 'localhost:6055';
 ```
 
 如需将 taosX 实例注册到其他 TDengine 集群，必须先通过原集群执行 `DROP XNODE` 解除归属。
+
+`DROP XNODE` 只删除节点登记，不会删除守护进程凭证记录；删除后重建也不会更新凭证。修改凭证请使用 [ALTER XNODE SET](#修改认证)。
 
 ## 任务管理
 
