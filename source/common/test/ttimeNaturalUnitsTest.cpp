@@ -748,6 +748,35 @@ TEST_F(TimeNaturalUnitsTest, GetDurationWeekUnit) {
   EXPECT_EQ(code, TSDB_CODE_OUT_OF_RANGE);
 }
 
+TEST_F(TimeNaturalUnitsTest, TimeAddLargeDayAndWeekCountsDoNotNarrow) {
+  timezone_t utc = tzalloc("UTC");
+  ASSERT_NE(utc, nullptr);
+
+  const int64_t base = makeTimestampAt(2020, 1, 1, 0, 0, 0, utc);
+  const int64_t dayMs = 24LL * 60LL * 60LL * 1000LL;
+
+  int64_t duration = 4294967297LL * dayMs;
+  EXPECT_EQ(taosTimeAdd(base, duration, 'd', TSDB_TIME_PRECISION_MILLI, utc), base + duration);
+
+  duration = 4294967297LL * 7LL * dayMs;
+  EXPECT_EQ(taosTimeAdd(base, duration, 'w', TSDB_TIME_PRECISION_MILLI, utc), base + duration);
+
+  tzfree(utc);
+}
+
+TEST_F(TimeNaturalUnitsTest, TimeAddLargeDayCountOverflowReturnsInput) {
+  timezone_t utc = tzalloc("UTC");
+  ASSERT_NE(utc, nullptr);
+
+  const int64_t base = makeTimestampAt(2020, 1, 1, 0, 0, 0, utc);
+  const int64_t dayMs = 24LL * 60LL * 60LL * 1000LL;
+  const int64_t duration = (INT64_MAX / dayMs) * dayMs;
+
+  EXPECT_EQ(taosTimeAdd(base, duration, 'd', TSDB_TIME_PRECISION_MILLI, utc), base);
+
+  tzfree(utc);
+}
+
 /**
  * Regression: an empty query time range (TSWINDOW_DESC_INITIALIZER, skey ==
  * INT64_MAX) together with AUTO offset used to spin forever inside
