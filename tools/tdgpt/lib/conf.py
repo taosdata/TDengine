@@ -40,9 +40,28 @@ except Exception:  # pragma: no cover
 # settings. An upgrade keeps the existing taosanode.config.py, so these must match
 # cfg/taosanode.config.py: otherwise an upgraded install and a fresh one admit a
 # different number of requests. tests/request_limiter_threads_test.py pins that.
+DEFAULT_REQUEST_LIMITER_ENABLED = False
 DEFAULT_MAX_CONCURRENT_REQUESTS = 8
-DEFAULT_MAX_QUEUED_REQUESTS = 64
-DEFAULT_QUEUE_WAIT_TIMEOUT = 30
+DEFAULT_MAX_QUEUED_REQUESTS = 32
+DEFAULT_QUEUE_WAIT_RATIO = 0.9
+DEFAULT_QUEUE_WAIT_MIN = 5.0
+DEFAULT_QUEUE_WAIT_MAX = 300.0
+DEFAULT_CALLER_TIMEOUT = 60
+
+# Head-room the shipped config keeps beyond the concurrency cap and the queue, for the
+# accept loop and for endpoints that hold a thread for their whole lifetime.
+DEFAULT_LIMIT_RESERVE_THREADS = 2
+
+# Mirrors ANALY_MAX_TIMEOUT in source/taos-community/include/common/tanalytics.h:
+# the largest per-request timeout taosd accepts, and therefore the largest caller
+# tolerance this service can be asked to honour.
+ANALY_MAX_TIMEOUT = 1200
+
+# TDGPT_REQUEST_LIMITER turns admission control off without editing the config file,
+# which is the fastest way out when a bad limit value should not be able to block the
+# service from starting.
+_REQUEST_LIMITER_OFF_VALUES = frozenset({"off", "false", "0", "no", "disable", "disabled"})
+_REQUEST_LIMITER_ON_VALUES = frozenset({"on", "true", "1", "yes", "enable", "enabled"})
 
 
 class Configure:
@@ -207,9 +226,100 @@ class Configure:
     def get_max_queued_requests(self) -> int:
         return self._get_int_setting("max_queued_requests", DEFAULT_MAX_QUEUED_REQUESTS)
 
-    def get_queue_wait_timeout(self) -> float:
-        val = self._conf.get("queue_wait_timeout", DEFAULT_QUEUE_WAIT_TIMEOUT)
-        return to_float(val, "queue_wait_timeout")
+    def get_request_limiter_enabled(self) -> bool:
+        """Return whether analysis requests are subject to admission control.
+
+        ``TDGPT_REQUEST_LIMITER`` wins over the config file so the feature can be
+        switched off without touching a file that may itself be the problem.
+        """
+        override = os.environ.get("TDGPT_REQUEST_LIMITER", "").strip().lower()
+        if override:
+            if override in _REQUEST_LIMITER_OFF_VALUES:
+                return False
+            if override in _REQUEST_LIMITER_ON_VALUES:
+                return True
+            raise ValueError(f"TDGPT_REQUEST_LIMITER must be on or off, got: {override!r}")
+
+        value = self._conf.get("request_limiter_enabled", DEFAULT_REQUEST_LIMITER_ENABLED)
+        if not isinstance(value, bool):
+            raise ValueError(f"request_limiter_enabled must be a bool, got: {value!r}")
+        return value
+
+    def get_queue_wait_ratio(self) -> float:
+        val = self._conf.get("queue_wait_ratio", DEFAULT_QUEUE_WAIT_RATIO)
+        return to_float(val, "queue_wait_ratio")
+
+    def get_queue_wait_min(self) -> float:
+        val = self._conf.get("queue_wait_min", DEFAULT_QUEUE_WAIT_MIN)
+        return to_float(val, "queue_wait_min")
+
+    def get_queue_wait_max(self) -> float:
+        val = self._conf.get("queue_wait_max", DEFAULT_QUEUE_WAIT_MAX)
+        return to_float(val, "queue_wait_max")
+
+    def get_caller_default_timeout(self) -> int:
+        return self._get_int_setting("caller_default_timeout", DEFAULT_CALLER_TIMEOUT)
+
+    def get_limit_reserve_threads(self) -> int:
+        return self._get_int_setting("limit_reserve_threads", DEFAULT_LIMIT_RESERVE_THREADS)
+
+    def get_legacy_queue_wait_timeout(self) -> float | None:
+        """Return the deprecated ``queue_wait_timeout`` value, or None when unset.
+
+        It used to be the waiting limit itself. A request's budget is now derived
+        from its own tolerance, so an existing value is kept as an upper bound to
+        honour the operator's original intent instead of silently widening it.
+        """
+        if "queue_wait_timeout" not in self._conf:
+            return None
+        return to_float(self._conf["queue_wait_timeout"], "queue_wait_timeout")
+
+    def validate_request_limiter_settings(self) -> None:
+        """Reject nonsense limits before the first request, not on the first burst.
+
+        Only called when admission control is enabled: a disabled limiter must not
+        keep the service from starting over values that no longer do anything.
+        """
+        if self.get_max_concurrent_requests() < 1:
+            raise ValueError("max_concurrent_requests must be at least 1")
+        if self.get_max_queued_requests() < 0:
+            raise ValueError("max_queued_requests must not be negative")
+
+        ratio = self.get_queue_wait_ratio()
+        if not 0 < ratio < 1:
+            raise ValueError(f"queue_wait_ratio must be between 0 and 1, got: {ratio}")
+
+        wait_min = self.get_queue_wait_min()
+        wait_max = self.get_queue_wait_max()
+        if not 0 <= wait_min <= wait_max <= ANALY_MAX_TIMEOUT:
+            raise ValueError(
+                "expected 0 <= queue_wait_min <= queue_wait_max <= "
+                f"{ANALY_MAX_TIMEOUT}, got: {wait_min} and {wait_max}"
+            )
+
+        caller_timeout = self.get_caller_default_timeout()
+        if not 1 <= caller_timeout <= ANALY_MAX_TIMEOUT:
+            raise ValueError(
+                f"caller_default_timeout must be between 1 and {ANALY_MAX_TIMEOUT}, got: {caller_timeout}"
+            )
+
+        reserve = self.get_limit_reserve_threads()
+        if reserve < 1:
+            raise ValueError(f"limit_reserve_threads must be at least 1, got: {reserve}")
+
+    def get_inert_request_limiter_settings(self) -> dict:
+        """Raw request-limiter values, reported but never validated while disabled."""
+        keys = (
+            "max_concurrent_requests",
+            "max_queued_requests",
+            "queue_wait_ratio",
+            "queue_wait_min",
+            "queue_wait_max",
+            "caller_default_timeout",
+            "limit_reserve_threads",
+            "queue_wait_timeout",
+        )
+        return {key: self._conf[key] for key in keys if key in self._conf}
 
     def get_server_threads(self) -> int | None:
         """Return the HTTP server thread-pool size declared by the config file.
