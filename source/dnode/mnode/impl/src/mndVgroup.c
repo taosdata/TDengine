@@ -1422,6 +1422,23 @@ static int32_t mndRetrieveVgroups(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *p
       }
     }
 
+    // Debug log: print one line per vgroup listing the syncState of each of its replicas, e.g.
+    // "vgId:2, replica:3, syncState:[dnodeId:1,syncState:leader, dnodeId:2,syncState:follower, dnodeId:3,syncState:follower]".
+    // The number of replicas varies (1..TSDB_MAX_REPLICA), so the buffer is filled incrementally
+    // and the loop stops early if the buffer is full.
+    {
+      char    stateBuf[256] = {0};  // accumulated "dnodeId:state" entries for this vgroup
+      int32_t stateLen = 0;         // current used length of stateBuf (may exceed size on truncation)
+      int32_t replicaNum = TMIN((int32_t)pVgroup->replica, TSDB_MAX_REPLICA);  // never index past vnodeGid[]
+      for (int32_t r = 0; r < replicaNum; ++r) {
+        stateLen += snprintf(stateBuf + stateLen, sizeof(stateBuf) - stateLen, "%sdnodeId:%d,syncState:%s", r > 0 ? ", " : "",
+                             (int32_t)pVgroup->vnodeGid[r].dnodeId, syncStr(pVgroup->vnodeGid[r].syncState));
+        // snprintf returns the would-be length, so stop once the buffer can no longer hold more entries
+        if (stateLen >= (int32_t)sizeof(stateBuf)) break;
+      }
+      mDebug("vgId:%d, replica:%d, syncState:[%s]", pVgroup->vgId, replicaNum, stateBuf);
+    }
+
     if (pVgroup->replica >= 3) {
       if (isLeaderRestored && hasFollowerRestored) isReady = true;
     } else if (pVgroup->replica == 2) {
