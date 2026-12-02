@@ -17,6 +17,7 @@ import test_rewrite_endpoint_precheck as precheck
 
 from new_test_framework.utils import tdLog
 
+from contextlib import contextmanager, ExitStack
 import hashlib
 import json
 import os
@@ -179,6 +180,47 @@ finally:
         for holder in holders:
             holder.close()
         return sorted(ports)
+
+    @contextmanager
+    def native_ports(self):
+        import fcntl
+
+        # Keep the lock through shutdown, including the socket-to-daemon
+        # handoff. Never unlink it: waiters must lock the same inode.
+        lock_path = Path(tempfile.gettempdir()) / "taos-rewrite-native-ports.lock"
+        with lock_path.open("a") as lock, ExitStack() as stack:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            holders = [stack.enter_context(socket.socket()) for _ in range(2)]
+            for holder in holders:
+                # dmInitServer/transSvr listen on INADDR_ANY, not loopback only.
+                holder.bind(("0.0.0.0", 0))
+                holder.listen(1)
+            yield holders
+
+    def do_native_port_reservation(self):
+        with socket.socket() as occupied:
+            occupied.bind(("0.0.0.0", 0))
+            occupied.listen(1)
+            ports = []
+            with pytest.raises(RuntimeError, match="injected failure"):
+                with self.native_ports() as holders:
+                    ports = [holder.getsockname()[1] for holder in holders]
+                    assert len(set(ports + [occupied.getsockname()[1]])) == 3
+                    for port in ports:
+                        with socket.socket() as contender:
+                            with pytest.raises(OSError):
+                                contender.bind(("127.0.0.1", port))
+                    # Handing the source to taosd must keep the target reserved.
+                    holders[0].close()
+                    with socket.socket() as source, socket.socket() as target:
+                        source.bind(("0.0.0.0", ports[0]))
+                        with pytest.raises(OSError):
+                            target.bind(("0.0.0.0", ports[1]))
+                    raise RuntimeError("injected failure")
+            for port in ports:
+                with socket.socket() as released:
+                    released.bind(("0.0.0.0", port))
+        print("native endpoint reservations and cleanup ............. [passed]")
 
     def write_instance_cfg(self, root, index, port, first_port):
         cfg = root / f"d{index}/cfg"
@@ -877,21 +919,21 @@ finally:
         print("apply rejects incomplete, stale and unsafe inputs ..... [passed]")
 
     def do_native_apply(self):
-        with tempfile.TemporaryDirectory(prefix="rw-native-apply-") as tmp:
+        with self.native_ports() as holders, tempfile.TemporaryDirectory(prefix="rw-native-apply-") as tmp:
             root = Path(tmp)
             cfg, data, logs, reports = [root / part for part in ["cfg", "data", "logs", "reports"]]
             for path in [cfg, data, logs, reports]:
                 path.mkdir()
-            with socket.socket() as available:
-                available.bind(("127.0.0.1", 0))
-                port = available.getsockname()[1]
+            port, target_port = [holder.getsockname()[1] for holder in holders]
             (cfg / "taos.cfg").write_text(
                 f"dataDir {data}\nlogDir {logs}\nfqdn localhost\n"
                 f"serverPort {port}\nfirstEp localhost:{port}\n"
+                "enableIpv6 0\n"
                 "numOfCores 2\nnumOfRpcThreads 2\nnumOfTaskQueueThreads 4\n"
                 "udf 0\ntelemetryReporting 0\nmonitor 0\naudit 0\n",
                 encoding="utf-8",
             )
+            holders[0].close()
             with self.native_daemon(root, cfg, port):
                 self.native_sql(root, cfg, port, [
                     "create database rw_native_apply keep 36500",
@@ -899,24 +941,26 @@ finally:
                     "insert into rw_native_apply.t values (1750046400000, 7)",
                     "flush database rw_native_apply",
                 ])
-            result, report = self.helper.native_precheck(self, root, cfg, reports, port)
+            result, report = self.helper.native_precheck(
+                self, root, cfg, reports, port, target_port=target_port)
             assert result.returncode == 0 and report["status"] == "passed", result.stdout
             result = self.run_apply(cfg, reports)
             assert result.returncode == 0, result.stdout
             assert "endpoint rewrite applied" in result.stdout
             assert not list(root.rglob("*.before-rewrite-endpoints"))
             cfg_text = (cfg / "taos.cfg").read_text()
-            assert f"serverPort {port + 1}" in cfg_text
-            assert f"firstEp localhost:{port + 1}" in cfg_text
+            assert f"serverPort {target_port}" in cfg_text
+            assert f"firstEp localhost:{target_port}" in cfg_text
             # The rewritten instance has to start on the new endpoint and the
             # metadata has to report it.
-            with self.native_daemon(root, cfg, port + 1):
-                rows = self.native_query(root, cfg, port + 1, "show dnodes")
+            holders[1].close()
+            with self.native_daemon(root, cfg, target_port):
+                rows = self.native_query(root, cfg, target_port, "show dnodes")
                 assert rows, rows
                 endpoints = [str(cell) for row in rows for cell in row]
-                assert any(f"localhost:{port + 1}" in cell for cell in endpoints), endpoints
+                assert any(f"localhost:{target_port}" in cell for cell in endpoints), endpoints
                 assert not any(f"localhost:{port}" == cell or cell.endswith(f":{port}") for cell in endpoints)
-                rows = self.native_query(root, cfg, port + 1, "select count(*) from rw_native_apply.t")
+                rows = self.native_query(root, cfg, target_port, "select count(*) from rw_native_apply.t")
                 assert rows[0][0] == 1, rows
         print("native apply restarts on the new endpoint ............ [passed]")
 
@@ -965,6 +1009,29 @@ finally:
         self.do_apply_second_ep()
         self.do_apply_rejections()
         self.do_encrypted_apply()
+
+    @pytest.mark.skipif(os.name != "posix",
+                        reason="requires graceful POSIX daemon shutdown")
+    def test_rewrite_endpoint_port_reservation(self):
+        """Reserve native rewrite endpoints for the instance lifecycle
+
+        1. Allocate distinct wildcard listeners while another port is occupied.
+        2. Reject competing binds until each endpoint is handed to the daemon.
+        3. Keep the target reserved when releasing the source and clean up on failure.
+
+        Catalog:
+            - Others
+
+        Since: v3.4.3.0
+
+        Labels: common,ci
+
+        Jira: None
+
+        History:
+            - 2026-12-01 TDengine Add native endpoint reservation regression.
+        """
+        self.do_native_port_reservation()
 
     @pytest.mark.skipif(os.name != "posix",
                         reason="requires graceful POSIX daemon shutdown")
