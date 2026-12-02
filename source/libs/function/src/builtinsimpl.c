@@ -7647,6 +7647,16 @@ static int32_t getHistogramBinDesc(SHistoFuncInfo* pInfo, char* binDescStr, int8
     return TSDB_CODE_FAILED;
   }
 
+  // The aggregate interbuf holds HISTOGRAM_MAX_BINS_NUM bins (getHistogramFuncEnv), but the
+  // linear/log object form with "infinity":true makes numOfBins = count + 3, so a "count" near
+  // the 1000 limit yields up to count + 2 bins and the loop below writes past the fixed buffer
+  // (CWE-787). The user_input array form is already bounded above.
+  if (numOfBins - 1 > HISTOGRAM_MAX_BINS_NUM) {
+    taosMemoryFree(intervals);
+    cJSON_Delete(binDesc);
+    return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
+  }
+
   pInfo->numOfBins = numOfBins - 1;
   pInfo->normalized = normalized;
   for (int32_t i = 0; i < pInfo->numOfBins; ++i) {
