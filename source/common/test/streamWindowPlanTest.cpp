@@ -4352,22 +4352,26 @@ template <typename MeasureCpuTicks>
 void expectLinearProjectionScaling(MeasureCpuTicks measureCpuTicks) {
   constexpr int32_t kSmallCount = 4096;
   constexpr int32_t kLargeCount = 8192;
-  std::array<double, 5> smallTicks = {};
-  std::array<double, 5> largeTicks = {};
+  std::array<double, 11> ratios = {};
 
-  // Warm both sizes, then use paired samples to limit allocator and CI load noise.
   measureCpuTicks(kSmallCount);
   measureCpuTicks(kLargeCount);
-  for (size_t i = 0; i < smallTicks.size(); ++i) {
-    smallTicks[i] = measureCpuTicks(kSmallCount);
-    largeTicks[i] = measureCpuTicks(kLargeCount);
+  for (size_t sample = 0; sample < ratios.size(); ++sample) {
+    double small;
+    double large;
+    if (sample % 2 == 0) {
+      small = measureCpuTicks(kSmallCount);
+      large = measureCpuTicks(kLargeCount);
+    } else {
+      large = measureCpuTicks(kLargeCount);
+      small = measureCpuTicks(kSmallCount);
+    }
+    ASSERT_GT(small, 0);
+    ASSERT_GT(large, 0);
+    ratios[sample] = large / small;
   }
-  std::sort(smallTicks.begin(), smallTicks.end());
-  std::sort(largeTicks.begin(), largeTicks.end());
-  const double smallMedianTicks = smallTicks[smallTicks.size() / 2];
-  const double large = largeTicks[largeTicks.size() / 2];
-  ASSERT_GT(smallMedianTicks, 0);
-  EXPECT_LT(large, smallMedianTicks * 3.25);
+  std::sort(ratios.begin(), ratios.end());
+  EXPECT_LT(ratios[ratios.size() / 2], 3.25) << ::testing::PrintToString(ratios);
 }
 
 TEST(StreamPreparedFetchContextTest, MissingNodeDoesNotPublishSelection) {
