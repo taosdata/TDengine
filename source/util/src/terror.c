@@ -1381,6 +1381,7 @@ TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_NO_PRIV,                  "No privilege to
 TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_TASK_NO_PRIV,             "No privilege to access xnode task")
 TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_DSN_PROTECTION_FAILED,    "Xnode DSN protection failed")
 TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_DSN_CONNECTION_CHANGED,   "Connection info changed, please re-enter the password and other sensitive values")
+TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_CREDENTIAL_MISMATCH,      "Xnode credential does not match the existing credential; use ALTER XNODE SET USER ... PASS ... or ALTER XNODE SET TOKEN ... to update it")
 
 
 #ifdef TAOS_ERROR_C
