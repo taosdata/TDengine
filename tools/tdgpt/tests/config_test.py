@@ -17,6 +17,7 @@
 Tests for Config class
 """
 import importlib.util
+import multiprocessing
 import os
 from unittest import mock
 
@@ -138,7 +139,7 @@ models = {
         assert config_module.threads >= 2
 
     def test_gunicorn_threads_cover_concurrency_cap_and_queue(self):
-        """Thread pool must hold every running and queued request, or the queue bound is bypassed."""
+        """Thread pool follows the switch: cover the queue when on, revert when off."""
         config_path = os.path.join(
             os.path.dirname(__file__),
             "..",
@@ -149,8 +150,19 @@ models = {
         config_module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(config_module)
 
-        required_threads = config_module.max_concurrent_requests + config_module.max_queued_requests + 2
-        assert config_module.threads >= required_threads
+        if config_module.request_limiter_enabled:
+            required_threads = (
+                config_module.max_concurrent_requests
+                + config_module.max_queued_requests
+                + config_module.limit_reserve_threads
+            )
+            assert config_module.threads >= required_threads
+            assert config_module.waitress_config["threads"] == config_module.threads
+        else:
+            # Disabled means the pre-limiter size, otherwise switching the limiter off
+            # keeps paying for a thread pool it no longer has a queue to feed.
+            assert config_module.threads == max(multiprocessing.cpu_count() // 8 + 1, 2)
+            assert config_module.waitress_config["threads"] == config_module.threads
 
     def test_windows_gunicorn_config_uses_install_model_dir(self):
         """Windows config should resolve model/img paths under the install dir."""
