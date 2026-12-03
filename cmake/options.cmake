@@ -31,10 +31,13 @@ if(TD_COMMUNITY_STANDALONE)
   # BUILD_VER_CPUTYPE / BUILD_VER_OSTYPE are detected by platform.cmake, which
   # runs before this file, and the same names are the documented -D overrides.
   #
-  # Do not register them here with an empty cache default: with
-  # cmake_minimum_required(3.16) (CMP0126 OLD) a `set(<var> "" CACHE STRING ...)`
-  # also drops the normal variable of the same name, so the detected value is
-  # lost and version.cmake falls back to "Linux".
+  # Never register them here with `set(<var> "" CACHE STRING ...)`: with
+  # cmake_minimum_required(3.16) (CMP0126 OLD) that also drops the normal
+  # variable of the same name, so the detected value is lost and version.cmake
+  # falls back to "Linux".  It would also rewrite the help string of an
+  # existing entry -- keeping the value -- which is what
+  # TD_MIGRATE_BUILD_VER_CACHE() keys on, so a user override would start to look
+  # like a leftover of an older tree.
   #
   # A cache entry that survives TD_MIGRATE_BUILD_VER_CACHE() (see
   # build-ver-overrides.cmake) is a user override, so it has to win over the

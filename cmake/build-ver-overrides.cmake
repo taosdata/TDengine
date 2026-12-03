@@ -34,6 +34,12 @@
 # the detection left BUILD_VER_CPUTYPE empty -- platform.cmake only sets the
 # flags for a value it did not have to detect itself -- and version.cmake then
 # fell back to "x64", which relabelled an arm64 build directory as x64.
+#
+# Monorepo builds are deliberately not migrated: there the entries belong to the
+# outer project, whose CMakeLists registers both names with
+# `set(... CACHE STRING "OS type override")` on every configure.  That call
+# keeps the value of an existing entry but replaces its help string, so a `-D`
+# override would no longer be distinguishable from a leftover.
 
 function(TD_MIGRATE_BUILD_VER_CACHE)
   if(NOT TD_COMMUNITY_STANDALONE)
