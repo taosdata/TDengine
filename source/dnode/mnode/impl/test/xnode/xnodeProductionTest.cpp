@@ -626,6 +626,12 @@ TEST_F(XnodeProductionTest, DeleteFailureNotificationOnlyChangesReplicaStatusAnd
   update.xnodeId = 0;
   oldObj.type = XNODE_TASK_TYPE_NORMAL;
   EXPECT_EQ(mndXnodeValidateTaskUpdate(&oldObj, &update, true), TSDB_CODE_MND_XNODE_INVALID_MSG);
+  oldObj.sourceDsn = (char *)"tmq+ws://host:6041/db";
+  oldObj.sinkDsn = (char *)"mysql://host:3306/db";
+  oldObj.sourceDsnLen = strlen(oldObj.sourceDsn) + 1;
+  oldObj.sinkDsnLen = strlen(oldObj.sinkDsn) + 1;
+  EXPECT_EQ(mndXnodeValidateTaskUpdate(&oldObj, &update, true), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(mndXnodeValidateTaskUpdate(&oldObj, &update, false), TSDB_CODE_MND_XNODE_INVALID_MSG);
 }
 
 TEST_F(XnodeProductionTest, ReplicaHttpStartAndDropBodyIncludesKindAndDsns) {

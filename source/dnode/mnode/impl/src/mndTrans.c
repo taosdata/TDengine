@@ -1432,6 +1432,10 @@ static bool mndCheckTransConflict(SMnode *pMnode, STrans *pNew) {
 
     if (pNew->conflict == TRN_CONFLICT_GLOBAL) conflict = true;
 
+    if (pNew->conflict == TRN_CONFLICT_XNODE_RDB && pTrans->conflict == TRN_CONFLICT_XNODE_RDB) {
+      conflict = true;
+    }
+
     if (pNew->conflict == TRN_CONFLICT_DB) {
       if (pTrans->conflict == TRN_CONFLICT_GLOBAL) conflict = true;
       if (pTrans->conflict == TRN_CONFLICT_DB || pTrans->conflict == TRN_CONFLICT_DB_INSIDE) {

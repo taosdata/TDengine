@@ -227,6 +227,7 @@ typedef struct SMnode {
   SMsgCb         msgCb;
   int64_t        ipWhiteVer;
   int64_t        timeWhiteVer;
+  int64_t        xnodeRdbTargetVersion;
   int32_t        version;
   int32_t        encrypted;
 } SMnode;
