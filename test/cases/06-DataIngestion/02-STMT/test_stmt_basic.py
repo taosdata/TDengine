@@ -15,7 +15,7 @@
 
 # -*- coding: utf-8 -*-
 
-from new_test_framework.utils import tdLog, tdSql, tdCom
+from new_test_framework.utils import tdLog
 import sys
 import os
 import threading as thd
@@ -151,10 +151,7 @@ class TestStmtBasic:
             result1=querystmt1.use_result()
             rows1=result1.fetch_all()
             print(rows1)
-            if asc == True:
-                assert rows1[0][0].strftime("%Y-%m-%d %H:%M:%S.%f") == "2021-07-21 17:56:32.589000"
-            else:
-                assert rows1[0][0].strftime("%Y-%m-%d %H:%M:%S.%f") == "2021-07-21 17:56:32.592000"
+            assert round(rows1[0][0].timestamp() * 1000) == (1626861392589 if asc else 1626861392592)
             assert rows1[0][10] == 3
             tdLog.debug("close start")
 
@@ -171,10 +168,7 @@ class TestStmtBasic:
 
     def do_stmt_muti_insert_query(self):
 
-        buildPath = tdCom.getBuildPath()
-        config = buildPath+ "../sim/dnode1/cfg/"
-        host="localhost"
-        connectstmt=self.newcon(host,config)
+        connectstmt = self.newcon(self.host, self.cfg_path)
         self.check_stmt_insert_multi(connectstmt, True)
         self.check_stmt_insert_multi(connectstmt, False)
         self.clear_env(connectstmt)
@@ -255,7 +249,7 @@ class TestStmtBasic:
             queryparam[0].int(10)
             rows=self.stmtExe(conn,"select * from log where bu < ?",queryparam)
             tdLog.debug("assert 1st case %s"%rows)
-            assert rows[0][0].strftime("%Y-%m-%d %H:%M:%S.%f") == "2021-07-21 17:56:32.589111"
+            assert round(rows[0][0].timestamp() * 1000000) == 1626861392589111
             assert rows[0][10] == 3 , '1st case is failed'
             assert rows[1][10] == 4 , '1st case is failed'
 
@@ -350,10 +344,7 @@ class TestStmtBasic:
             raise err
 
     def do_stmt_set_tbname_tag(self):
-        buildPath = tdCom.getBuildPath()
-        config = buildPath+ "../sim/dnode1/cfg/"
-        host="localhost"
-        connectstmt=self.newcon(host,config)
+        connectstmt = self.newcon(self.host, self.cfg_path)
         self.check_stmt_set_tbname_tag(connectstmt)
 
 

@@ -1,0 +1,35 @@
+name: Community pytest smoke
+description: Run the community smoke cases against the current build without installing TDengine
+runs:
+  using: composite
+  steps:
+    - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e
+    - name: Install locked test dependencies
+      shell: bash
+      working-directory: test
+      run: |
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          uv sync --locked --no-install-package faster-fifo
+        else
+          uv sync --locked
+        fi
+        uv pip install paho-mqtt==2.1.0
+    - name: Run pytest against the current build
+      shell: bash
+      working-directory: test
+      env:
+        TAOS_BIN_PATH: ${{ github.workspace }}/debug/build/bin
+        WORK_DIR: ${{ runner.temp }}/tdengine-pytest-smoke
+      run: |
+        if [[ "$RUNNER_OS" == Linux ]]; then
+          export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/debug/build/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        fi
+        uv run --no-sync python -m pytest --durations=10 --junitxml=smoke-results.xml @ci/github-smoke.txt
+    - name: Upload smoke test report and failure logs
+      if: ${{ !cancelled() }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: community-pytest-${{ runner.os }}
+        path: |
+          test/smoke-results.xml
+          ${{ runner.temp }}/tdengine-pytest-smoke/**/log/**

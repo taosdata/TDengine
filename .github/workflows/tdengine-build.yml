@@ -22,14 +22,32 @@ on:
       - '3.0'
       - '3.3.8'
 
-    paths-ignore:
-      - 'docs/**'
-      - 'packaging/**'
-      - 'tests/**'
-      - '**/*.md'
-      - 'test/**'
-      - '.github/workflows/**'
-      - '!.github/workflows/tdengine-build.yml'
+    paths:
+      - '**'
+      - '!docs/**'
+      - '!packaging/**'
+      - '!tests/**'
+      - '!**/*.md'
+      - '!test/**'
+      - 'test/conftest.py'
+      - 'test/.python-version'
+      - 'test/pyproject.toml'
+      - 'test/uv.lock'
+      - 'test/pytest.ini'
+      - 'test/new_test_framework/**'
+      - 'test/env/**'
+      - 'test/ci/github-smoke.txt'
+      - 'test/cases/02-Databases/01-Create/test_db_name_rules.py'
+      - 'test/cases/04-SuperTables/01-Create/test_table_comment.py'
+      - 'test/cases/06-DataIngestion/02-STMT/test_stmt_basic.py'
+      - 'test/cases/09-DataQuerying/04-OrderBy/test_smalldata_scan_sort.py'
+      - 'test/cases/17-DataSubscription/01-Mgmt/test_topic.py'
+      - 'test/cases/18-StreamProcessing/04-Options/test_options_basic.py'
+      - '!.github/workflows/**'
+      - '.github/workflows/tdengine-build.yml'
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -60,7 +78,7 @@ jobs:
             CPU_CORES=$(sysctl -n hw.ncpu)
           fi
           echo "CPU Cores: $CPU_CORES"
-          echo "CPU_CORES=$CPU_CORES" >> $GITHUB_ENV
+          echo "CPU_CORES=$CPU_CORES" >> "$GITHUB_ENV"
 
       - name: Dump CPU Cores
         run: |
@@ -74,6 +92,8 @@ jobs:
 
       - name: Checkout the repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Cache Go modules on Linux and macOS
         uses: actions/cache@v4
@@ -204,6 +224,7 @@ jobs:
           export TAOS_FQDN=localhost
           nohup taosd > /tmp/taosd.log 2>&1 &
           taosd_pid=$!
+          echo "TAOSD_SMOKE_PID=$taosd_pid" >> "$GITHUB_ENV"
           if command -v taosadapter >/dev/null 2>&1; then
             nohup taosadapter &
           else
@@ -235,6 +256,46 @@ jobs:
           taosBenchmark -t 10 -n 10 -s 1744951233012 -y
           taos -s "select count(*) from test.meters"
 
+      - name: Stop benchmark server before pytest
+        if: github.base_ref == 'main' && matrix.os == 'ubuntu-24.04'
+        run: |
+          kill -TERM "$TAOSD_SMOKE_PID"
+          for _ in {1..30}; do
+            if ! kill -0 "$TAOSD_SMOKE_PID" 2>/dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Benchmark taosd did not stop within 30 seconds" >&2
+          exit 1
+
+      - name: Run community pytest smoke
+        if: github.base_ref == 'main' && matrix.os == 'ubuntu-24.04'
+        uses: ./.github/actions/community-pytest
+
       - name: Clean up  on Linux and macOS
+        if: always()
         run: |
           ./build.sh stop
+
+  windows:
+    name: Run on windows-2022
+    if: github.base_ref == 'main'
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: 3.31.6
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+        with:
+          arch: x64
+      - name: Build community server and client with MSVC
+        shell: cmd
+        run: |
+          cmake -S . -B debug -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DBUILD_ENTERPRISE=OFF -DBUILD_CONTRIB=ON -DBUILD_USE_PUBLIC_DEPS=ON -DBUILD_DEPENDENCY_TESTS=OFF || exit /b 1
+          cmake --build debug --target taosd taos || exit /b 1
+      - name: Run community pytest smoke
+        uses: ./.github/actions/community-pytest
