@@ -51,6 +51,9 @@ int metaDecodeEntryImpl(SDecoder* pCoder, SMetaEntry* pME, bool headerOnly);
 
 // metaQuery ==================
 int metaGetTableEntryByVersion(SMetaReader* pReader, int64_t version, tb_uid_t uid);
+int32_t metaGetTableVersions(SMeta* pMeta, int64_t version, SHashObj* pVersions);
+int32_t metaGetTableVersionsAllowMissing(SMeta* pMeta, int64_t version, SHashObj* pVersions);
+int32_t metaGetTableVersionHistory(SMeta* pMeta, int64_t minVersion, int64_t maxVersion, SHashObj* pVersions);
 
 // Exposed to the executor via SStoreMeta.getVtableGen: returns the vnode-wide
 // virtual-table metadata generation counter (see SMeta.vtableGen).
@@ -182,6 +185,7 @@ struct SMeta {
   // (VIRTUAL_NORMAL/VIRTUAL_CHILD) entry create/update/drop so calc-side
   // readers can detect a stale cached scan with a single atomic load.
   int64_t vtableGen;
+  int64_t tableEntryGen;
 
   SHashObj* uidSuidHash;
   SHashObj* uidNameHash;

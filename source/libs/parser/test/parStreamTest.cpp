@@ -2261,6 +2261,44 @@ TEST_F(ParserStreamTest, NestedWindowNamespaceMatrix) {
       TSDB_CODE_STREAM_INVALID_PLACE_HOLDER);
 }
 
+TEST_F(ParserStreamTest, StateStartEndRejectTagThresholds) {
+  useDb("root", "stream_streamdb");
+  for (const char* table : {"st1", "st1s1"}) {
+    const string source = " from stream_triggerdb." + string(table) + " partition by tbname";
+    const string output = " into stream_outdb.stream_out as select _twstart, avg(c1) "
+                          "from stream_querydb.stream_t2";
+    for (const char* limit : {"start(count tag1)", "end(count tag1)", "start(tag2)", "end(tag2)",
+                              "start(tag2 and count 2)", "end(3s or count tag1)",
+                              "start(tag2 or count tag1), end(3s and count 2)"}) {
+      SCOPED_TRACE(limit);
+      run("create stream stream_streamdb.s_state_role_tag state_window(c1) true_for(" + string(limit) +
+              ")" + source + output,
+          TSDB_CODE_STREAM_INVALID_TRIGGER, PARSER_STAGE_TRANSLATE);
+    }
+    run("create stream stream_streamdb.s_state_whole_tag state_window(c1) "
+        "true_for(tag2 and count tag1, start(count 2), end(3s))" + source + output);
+  }
+}
+
+TEST_F(ParserStreamTest, StateStartEndPreFilterMustBeReplayable) {
+  useDb("root", "stream_streamdb");
+  const string source = " from stream_triggerdb.st1 partition by tbname "
+                        "stream_options(pre_filter(rand(c1) > 0))";
+  const string output = " into stream_outdb.stream_out as select _twstart, avg(c1) "
+                        "from stream_querydb.stream_t2";
+  run("create stream stream_streamdb.s_state_filter state_window(c1) "
+      "true_for(start(count 2))" + source + output, TSDB_CODE_PAR_NOT_ALLOWED_FUNC);
+  run("create stream stream_streamdb.s_state_filter state_window(c1) "
+      "true_for(start(count 0))" + source + output);
+
+  const string tagSource = " from stream_triggerdb.st1 partition by tbname "
+                           "stream_options(pre_filter(rand(tag1) > 0))";
+  run("create stream stream_streamdb.s_state_tag_filter state_window(c1) "
+      "true_for(end(count 2))" + tagSource + output, TSDB_CODE_PAR_NOT_ALLOWED_FUNC);
+  run("create stream stream_streamdb.s_state_tag_filter state_window(c1) "
+      "true_for(end(count 0))" + tagSource + output);
+}
+
 TEST_F(ParserStreamTest, NestedWindowRejectsTagThresholds) {
   useDb("root", "stream_streamdb");
   const char* leafWindows[] = {
@@ -2912,6 +2950,10 @@ TEST_F(ParserStreamTest, StreamPlanGoldenLegacySubplanJsonUnchanged) {
 }
 
 TEST_F(ParserDdlTest, stateWindowKeywordSyntax) {
+  run("create stream stream_streamdb.s_nondeterministic_state state_window(rand(c1) > 0.5) "
+      "true_for(end(count 2)) from stream_triggerdb.stream_t1 into stream_outdb.stream_out "
+      "as select _twstart, avg(c1) from stream_querydb.stream_t2",
+      TSDB_CODE_PAR_NOT_ALLOWED_FUNC);
   run("create stream stream_streamdb.s_keyword_extend state_window(c1) extend(1) from stream_triggerdb.stream_t1 into "
       "stream_outdb.stream_out as select _twstart, avg(c1) from stream_querydb.stream_t2");
   run("create stream stream_streamdb.s_keyword_zeroth state_window(c1) extend(0) zeroth_state(0) from "
@@ -14392,6 +14434,19 @@ TEST_F(ParserStreamTest, TestErrorTriggerWindow) {
       TSDB_CODE_PAR_INTER_SESSION_GAP);
 
   // invalid state window
+
+  run("create stream stream_streamdb.s1 state_window(c1) true_for(start(count 2)) from "
+      "stream_triggerdb.stream_t1 into stream_outdb.stream_out "
+      "as select _twstart, avg(c1) from stream_querydb.stream_t2",
+      TSDB_CODE_SUCCESS);
+  run("create stream stream_streamdb.s1 state_window(c1) true_for(end(30s)) from "
+      "stream_triggerdb.stream_t1 into stream_outdb.stream_out "
+      "as select _twstart, avg(c1) from stream_querydb.stream_t2",
+      TSDB_CODE_SUCCESS);
+  run("create stream stream_streamdb.s1 state_window(c1) true_for(5s) from "
+      "stream_triggerdb.stream_t1 stream_options(pre_filter(c1 > 0)) into stream_outdb.stream_out "
+      "as select _twstart, avg(c1) from stream_querydb.stream_t2",
+      TSDB_CODE_SUCCESS);
 
   // invalid col type
   run("create stream stream_streamdb.s1 state_window(ts) from stream_triggerdb.stream_t1 into stream_outdb.stream_out "

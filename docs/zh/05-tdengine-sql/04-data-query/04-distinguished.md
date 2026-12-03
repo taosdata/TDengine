@@ -254,6 +254,18 @@ SLIDING(2s);
 
 ### 状态窗口
 
+状态窗口支持 `TRUE_FOR(START(COUNT 2), END(COUNT 3))`：连续两条完整同态记录确认候选窗口，连续三条离开旧状态的有效记录确认关闭旧窗，并回溯至最终连续离开段的起点切分。确认前恢复旧态时，毛刺记录按原始值归回旧窗。`TRUE_FOR(5s)` 仍表示整个窗口的持续时长过滤。
+
+`START` 和 `END` 可独立配置，各自支持时长、`COUNT`、时长 `AND COUNT` 和时长 `OR COUNT`；零值表示对应约束无效。全 `NULL` 中断尚未满足的连续证据；部分 `NULL` 键只以已知冲突列提供离开证据，不提供开窗证据。聚合查询投影的状态键和 `ZEROTH_STATE` 的整窗判定使用确认后的代表状态，聚合函数使用原始行值。逐行查询中的 `SELECT` 和显式 `HAVING` 使用原始行值，因此非零状态窗口内的毛刺行仍可投影出零值，并被相应的 `HAVING` 条件选中。扫描结束和 `MAX_DELAY` 不会强制确认待定窗口，只输出已确定前缀。
+
+状态窗口的有效 `START`/`END` 门限要求状态表达式可重放，不允许使用 `RAND` 等非确定性函数；例如 `STATE_WINDOW(rand(c1) > 0.5) TRUE_FOR(END(COUNT 2))` 会被拒绝。普通查询中的 `NOW()` 和 `TODAY()` 在解析时固定为语句级时间常量，因此可以使用。无门限或 `END(COUNT 0)` 等零门限不受此限制。状态窗口的 `START`/`END` 门限不支持 Tag 引用；流式计算仅支持单层状态窗口，嵌套窗口的叶层和非叶层均不支持显式状态 `START`/`END`，包括零门限。
+
+```sql
+SELECT _wstart, _wend, status, COUNT(*) AS row_count
+FROM temp_tb_1
+STATE_WINDOW(status) TRUE_FOR(START(COUNT 2), END(COUNT 3));
+```
+
 状态窗口根据一个或多个状态键的连续性划分窗口（从 `v3.4.2.0` 版本开始支持多个状态键）。状态键支持整数、布尔值和字符串类型，也支持返回这些类型的表达式，例如 `CASE WHEN`、`IF`、比较表达式、`IN`、`BETWEEN`、`IS NULL` / `IS NOT NULL` 以及由 `AND`、`OR`、`NOT` 组合的逻辑表达式。相邻记录的状态键会按 SQL 中的书写顺序逐项比较，只要任意一项发生变化，就会关闭当前窗口并开启新窗口。如下图展示的是单状态键场景，对应的两个窗口分别是 [2019-04-28 14:22:07，2019-04-28 14:22:10] 和 [2019-04-28 14:22:11，2019-04-28 14:22:12]。
 
 ![状态窗口示意图](../../assets/distinguished-02.webp)
@@ -662,9 +674,9 @@ EVENT_WINDOW START WITH c1 > 0 END WITH c2 < 10;
 - `TRUE_FOR(duration_time AND COUNT n)`：同时满足持续时长和数据行数条件。
 - `TRUE_FOR(duration_time OR COUNT n)`：满足持续时长或数据行数条件之一即可。
 
-**开窗连续满足条件（`start(limit_expr)`）**：指定开窗条件（`START WITH` 表达式）必须连续满足 `limit_expr` 指定的行数或时长后，窗口才真正打开。`_wstart` 取 streak 第一行的时间戳（streak 期间的"预热"行包含在窗口内）。streak 中途中断（出现不满足开窗条件的行）则重新计数。仅支持单开窗条件的 `EVENT_WINDOW`。
+**开窗连续满足条件（`start(limit_expr)`）**：指定开窗条件（`START WITH` 表达式）必须连续满足 `limit_expr` 指定的行数或时长后，窗口才真正打开。`_wstart` 取 streak 第一行的时间戳（streak 期间的"预热"行包含在窗口内）。streak 中途中断（出现不满足开窗条件的行）则重新计数。用于事件窗口时，仅支持单开窗条件。
 
-**关窗连续满足条件（`end(limit_expr)`）**：指定关窗条件（`END WITH` 表达式）必须连续满足 `limit_expr` 指定的行数或时长后，窗口才真正关闭。`_wend` 取关窗 streak 第一行的时间戳（streak 期间的后续行不计入窗口）。streak 中途中断（出现不满足关窗条件的行）则重新计数，窗口保持开启。仅支持单开窗条件的 `EVENT_WINDOW`。
+**关窗连续满足条件（`end(limit_expr)`）**：指定关窗条件（`END WITH` 表达式）必须连续满足 `limit_expr` 指定的行数或时长后，窗口才真正关闭。`_wend` 取关窗 streak 第一行的时间戳（streak 期间的后续行不计入窗口）。streak 中途中断（出现不满足关窗条件的行）则重新计数，窗口保持开启。用于事件窗口时，仅支持单开窗条件。
 
 `START(...)` 和 `END(...)` 内部也支持上述四种 `limit_expr`，例如 `TRUE_FOR(START(1m))`、`TRUE_FOR(START(1m AND COUNT 3))`、`TRUE_FOR(END(10s OR COUNT 3))`。时长取这段连续满足条件的数据的首尾时间戳之差；中途出现不满足相应条件的行，时长和行数都重新累计。不要求固定采样间隔，也不会因没有新数据时现实时间流逝而满足时长条件。
 

@@ -10039,6 +10039,7 @@ static int32_t createWindowLogicNodeByState(SLogicPlanContext* pCxt, SStateWindo
   pWindow->partType |= (pSelect->pPartitionByList && pSelect->pPartitionByList->length > 0) ? WINDOW_PART_HAS : 0;
   pWindow->partType |= (pSelect->pPartitionByList && keysHasTbname(pSelect->pPartitionByList)) ? WINDOW_PART_TB : 0;
   code = nodesCloneList(pState->pExprList, &pWindow->pStateExprs);
+  if (code == TSDB_CODE_SUCCESS) code = nodesCloneList(pState->pZerothList, &pWindow->pStateZeroths);
   if (TSDB_CODE_SUCCESS != code) {
     nodesDestroyNode((SNode*)pWindow);
     return code;
@@ -10061,6 +10062,21 @@ static int32_t createWindowLogicNodeByState(SLogicPlanContext* pCxt, SStateWindo
       pWindow->trueForCount = ((STrueForNode*)pState->pTrueForLimit)->count;
       SNode* pDuration = ((STrueForNode*)pState->pTrueForLimit)->pDuration;
       pWindow->trueForDuration = pDuration ? ((SValueNode*)pDuration)->datum.i : 0;
+    }
+  }
+  if (pState->pTrueForLimit != NULL && QUERY_NODE_TRUE_FOR == nodeType(pState->pTrueForLimit)) {
+    STrueForNode* pTrueFor = (STrueForNode*)pState->pTrueForLimit;
+    if (pTrueFor->pStartLimit != NULL) {
+      STrueForNode* pStart = (STrueForNode*)pTrueFor->pStartLimit;
+      pWindow->startTrueForType = pStart->trueForType;
+      pWindow->startTrueForCount = pStart->count;
+      pWindow->startTrueForDuration = pStart->pDuration ? ((SValueNode*)pStart->pDuration)->datum.i : 0;
+    }
+    if (pTrueFor->pEndLimit != NULL) {
+      STrueForNode* pEnd = (STrueForNode*)pTrueFor->pEndLimit;
+      pWindow->endTrueForType = pEnd->trueForType;
+      pWindow->endTrueForCount = pEnd->count;
+      pWindow->endTrueForDuration = pEnd->pDuration ? ((SValueNode*)pEnd->pDuration)->datum.i : 0;
     }
   }
   // rewrite the expression in subsequent clauses

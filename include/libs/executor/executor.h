@@ -42,6 +42,8 @@ typedef void* DataSinkHandle;
 struct SRpcMsg;
 struct SSubplan;
 struct SSDataBlock;
+struct TdFile;
+struct SSpillCryptCtx;
 
 typedef int32_t (*localFetchFp)(void*, uint64_t, uint64_t, uint64_t, uint64_t, int64_t, int32_t, void**, SArray*);
 typedef int32_t (*localResultBlockFp)(void* param, struct SSDataBlock* pBlock, bool* pContinue);
@@ -94,6 +96,77 @@ typedef struct STrueForInfo {
   col_id_t     durationTagColId;  // 0 = use duration literal
   col_id_t     countTagColId;     // 0 = use count literal
 } STrueForInfo;
+
+typedef struct STrueForEvidence {
+  int64_t firstTs;
+  int64_t count;
+} STrueForEvidence;
+
+typedef struct SStateWinPendingBlock {
+  uint64_t    ordinal;
+  uint64_t    firstRowPos;
+  SSDataBlock* pBlock;
+} SStateWinPendingBlock;
+
+typedef struct SStateWinPendingRows {
+  SArray*   pBlocks;
+  size_t   blockFirst;
+  uint64_t nextOrdinal;
+  uint64_t nextRowPos;
+  size_t   cachedBytes;
+  size_t   memoryLimitBytes;  // Zero selects the default limit.
+  struct TdFile* pSpillData;
+  struct TdFile* pSpillIndex;
+  struct SSpillCryptCtx* pSpillCrypt;
+  uint64_t spillFirst;
+  uint64_t spillCount;
+  uint64_t spillReleasePos;
+  uint64_t releasedRowPos;
+  int64_t  spillDataEnd;
+  SSDataBlock* pSpillBlock;
+  uint64_t spillBlockOrdinal;
+  uint64_t spillBlockIndex;
+  uint64_t spillBlockFirstRow;
+  uint64_t spillEndRowPos;
+} SStateWinPendingRows;
+
+#define STATE_WIN_PENDING_DEFAULT_LIMIT_BYTES (64ULL * 1024 * 1024)
+
+typedef struct SStateWinTrueForSegment {
+  uint64_t         stateId;
+  uint64_t         startPos;
+  uint64_t         lastPos;
+  uint64_t         firstLeavePos;
+  uint64_t         endResetLastPos;  // Last non-NULL row before an interrupted departure.
+  uint64_t         deferredCompatibleLastPos;
+  uint64_t         deferredCompatibleStateId;
+  STrueForEvidence startEvidence;
+  STrueForEvidence endEvidence;  // COUNT may be lazy; materialize before inspecting pending counts.
+  uint64_t         endCountBase;  // Shared COUNT clock at the start of this departure.
+  int64_t          qualifiedAtNs;  // Optional stream processing clock; queries leave this zero.
+  bool             qualified;
+  bool             endConfirmed;
+  bool             deferredCompatible;
+} SStateWinTrueForSegment;
+
+typedef struct SStateWinKeyRegistry {
+  SSHashObj* pIds;
+  SSHashObj* pLargeIds;
+  SArray*    pKeys;
+  uint64_t   nextId;
+  size_t     keyBytes;
+} SStateWinKeyRegistry;
+
+typedef struct SStateWinTrueForMachine {
+  SArray* pSegments;  // Sliding view while indexed; materialize before structural mutation/destruction.
+  struct SStateWinCountIndex* pCountIndex;
+  const SStateWinPendingRows* pPendingRows;
+  SStateWinKeyRegistry* pReplayKeys;
+  SArray* pReplayStateSlots;
+  int32_t replayTsSlot;
+  int8_t  extendOption;
+  bool    disableIndex;
+} SStateWinTrueForMachine;
 
 typedef struct SStreamInserterParam {
   SArray*   pFields;       // SArray<SFieldWithOptions>
@@ -437,7 +510,83 @@ int32_t getTaskCode(void* pTaskInfo);
 bool    isTaskKilled(void* pTaskInfo);
 
 
-bool    isTrueForSatisfied(STrueForInfo* pTrueForInfo, int64_t skey, int64_t ekey, int64_t count);
+bool    isTrueForSatisfied(const STrueForInfo* pTrueForInfo, int64_t skey, int64_t ekey, int64_t count);
+void    resetTrueForEvidence(STrueForEvidence* pEvidence);
+bool    advanceTrueForEvidence(const STrueForInfo* pLimit, STrueForEvidence* pEvidence, int64_t ts,
+                               bool hasEvidence);
+int32_t stateWinPendingRowsAppend(SStateWinPendingRows* pPending, const SSDataBlock* pBlock, uint64_t* pOrdinal);
+int32_t stateWinPendingRowsAppendSlice(SStateWinPendingRows* pPending, const SSDataBlock* pBlock,
+                                       int32_t startRow, int32_t endRow, uint64_t* pOrdinal);
+void    stateWinPendingRowsReleaseBefore(SStateWinPendingRows* pPending, uint64_t ordinal);
+int32_t stateWinPendingRowsReleaseBeforePos(SStateWinPendingRows* pPending, uint64_t rowPos);
+int32_t stateWinPendingRowsLocate(const SStateWinPendingRows* pPending, uint64_t rowPos,
+                                  SSDataBlock** ppBlock, int32_t* pRowIndex);
+int32_t stateWinPendingRowsCheckpointBlock(SStateWinPendingRows* pending, uint64_t index, bool load,
+                                            SSDataBlock** block, uint64_t* rowPos, int32_t* firstRow,
+                                            int32_t* encodedBytes);
+typedef int32_t (*FStateWinPendingRowsVisit)(void* pContext, SSDataBlock* pBlock, int32_t startRow,
+                                             int32_t numRows);
+int32_t stateWinPendingRowsVisit(const SStateWinPendingRows* pPending, uint64_t startPos, uint64_t endPos,
+                                 FStateWinPendingRowsVisit visit, void* pContext);
+void    stateWinPendingRowsClear(SStateWinPendingRows* pPending);
+int32_t stateWinTrueForObserve(SStateWinTrueForMachine* pMachine, const STrueForInfo* pStart,
+                              const STrueForInfo* pEnd, uint64_t stateId, uint64_t rowPos, int64_t ts,
+                              bool hasStateEvidence, SArray* pSettled);
+int32_t stateWinTrueForObserveEvidence(SStateWinTrueForMachine* pMachine, const STrueForInfo* pStart,
+                                       const STrueForInfo* pEnd, uint64_t stateId, uint64_t rowPos, int64_t ts,
+                                       bool hasState, bool hasStartEvidence, bool hasEndEvidence, SArray* pSettled);
+int32_t stateWinTrueForObservePartialEnd(SStateWinTrueForMachine* pMachine, const STrueForInfo* pEnd,
+                                         const SStateWinKeyRegistry* pRegistry,
+                                         SColumnInfoData* const* pColumns, int32_t columnCount,
+                                         int32_t rowIndex, uint64_t rowPos, int64_t ts);
+int32_t stateWinTrueForObserveRow(SStateWinTrueForMachine* pMachine, SStateWinKeyRegistry* pRegistry,
+                                  const STrueForInfo* pStart, const STrueForInfo* pEnd,
+                                  SColumnInfoData* const* pColumns, int32_t columnCount, int32_t rowIndex,
+                                  uint64_t rowPos, int64_t ts, SArray* pSettled);
+int32_t stateWinTrueForObserveBlock(SStateWinTrueForMachine* pMachine, SStateWinKeyRegistry* pRegistry,
+                                    SStateWinPendingRows* pPending, const STrueForInfo* pStart,
+                                    const STrueForInfo* pEnd, const SSDataBlock* pBlock,
+                                    SColumnInfoData* const* pColumns, int32_t columnCount,
+                                    const SColumnInfoData* pTsColumn, SArray* pSettled);
+int32_t stateWinTrueForObserveSlice(SStateWinTrueForMachine* pMachine, SStateWinKeyRegistry* pRegistry,
+                                    SStateWinPendingRows* pPending, const STrueForInfo* pStart,
+                                    const STrueForInfo* pEnd, const SSDataBlock* pBlock,
+                                    SColumnInfoData* const* pColumns, int32_t columnCount,
+                                    const SColumnInfoData* pTsColumn, int32_t startRow, int32_t endRow,
+                                    SArray* pSettled);
+void    stateWinTrueForClear(SStateWinTrueForMachine* pMachine);
+// Restore eager END evidence and an owning array before generic candidate mutation.
+void    stateWinTrueForMaterialize(SStateWinTrueForMachine* pMachine);
+int32_t stateWinTrueForResolveDeferred(SStateWinTrueForMachine* pMachine,
+                                       SStateWinKeyRegistry* pRegistry, const STrueForInfo* pStart,
+                                       int32_t columnCount);
+bool    stateWinTrueForVisiblePrefix(const SStateWinTrueForMachine* pMachine,
+                                     SStateWinTrueForSegment* pSegment, uint64_t* pEndPos);
+int32_t stateWinKeyRegistryIntern(SStateWinKeyRegistry* pRegistry, const void* pKey, size_t keyLen,
+                                  uint64_t* pStateId);
+int32_t stateWinKeyRegistryInternColumns(SStateWinKeyRegistry* pRegistry, SColumnInfoData* const* pColumns,
+                                         int32_t columnCount, int32_t rowIndex, uint64_t* pStateId,
+                                         bool* pComplete);
+int32_t stateWinKeyRegistryInternPattern(SStateWinKeyRegistry* pRegistry, SColumnInfoData* const* pColumns,
+                                         int32_t columnCount, int32_t rowIndex, uint64_t* pStateId,
+                                         bool* pComplete);
+int32_t stateWinKeyRegistryCompareRow(const SStateWinKeyRegistry* pRegistry, uint64_t stateId,
+                                      SColumnInfoData* const* pColumns, int32_t columnCount, int32_t rowIndex,
+                                      bool* pHasKnownColumn, bool* pCompatible);
+int32_t stateWinKeyRegistryClassifyRow(SStateWinKeyRegistry* pRegistry, uint64_t previousStateId,
+                                       SColumnInfoData* const* pColumns, int32_t columnCount, int32_t rowIndex,
+                                       uint64_t* pStateId, bool* pComplete, bool* pHasKnownColumn,
+                                       bool* pPreviousCompatible);
+void    stateWinKeyRegistryClear(SStateWinKeyRegistry* pRegistry);
+int32_t stateWinKeyRegistryGetKey(const SStateWinKeyRegistry* pRegistry, uint64_t stateId,
+                                  const void** ppKey, size_t* pLength);
+// Callers must supply every retained segment and the optional predecessor ID.
+int32_t stateWinKeyRegistryCompact(SStateWinKeyRegistry* pRegistry, SStateWinTrueForMachine* pMachine,
+                                    SArray* pSettled, uint64_t* pPreviousStateId);
+int32_t stateWinKeyRegistryCompactAll(SStateWinKeyRegistry* pRegistry, SStateWinTrueForMachine* pMachine,
+                                      SArray* pSettled, uint64_t* pPreviousStateId);
+int32_t stateWinKeyRegistryRestoreRow(const SStateWinKeyRegistry* pRegistry, uint64_t stateId,
+                                      SColumnInfoData* const* pColumns, int32_t columnCount, int32_t rowIndex);
 int32_t qFilterTableList(void* pVnode, SArray* uidList, int64_t version, SNode* node, void* pTaskInfo, uint64_t suid);
 bool    checkCidInTagCondition(SNode* node, SArray* cidList);
 SNode*  getTagCondNodeForStableTmq(void* node);

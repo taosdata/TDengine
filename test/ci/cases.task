@@ -169,6 +169,34 @@
 ,,n,cases,bash 83-DocTest/python.sh
 ,,y,.,./ci/pytest.sh pytest cases/23-ShowCommands/test_show_transaction.py -N 3
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state.py
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_history_calc_pages
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_history_calc_large_window
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_wal_tag_change_backlog
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_history_tag_batch
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_history_tag_replay_continuation
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_committed_prefix_pseudocolumns
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_state_whole_window
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_extend
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_event_queries
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_event_evidence
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_partial_null
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_streams
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_target_state_roles
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_target_stream_confirmation
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_checkpoint_after_wal_rotation
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_target_candidate_timing
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_history_restart_completion
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_history_early_stop_recovery
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_history_deleted_child
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_history_update_after_flush
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_history_preview_current_values
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_history_partial_tag_filter
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_history_shared_timestamp_open_predecessor
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_history_open_preview_boundaries
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_history_open_start_retry
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_history_repair_input_and_output_boundaries
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_long_start_spill_recovery
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_time_align_process_restart
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/04-Options/test_idle_trigger.py
 #,,y,.,./ci/pytest.sh pytest cases/05-VirtualTables/test_vtable_query_same_db_stb_agg.py
 100,,n,.,pytest cases/18-StreamProcessing/23-Compatibility/test_compatibility_backward_forward_part1.py
@@ -552,6 +580,7 @@
 ,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/01-Select/test_query_select_funtion_null.py
 ,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/01-Select/test_query_select_null.py
 ,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/01-Select/test_query_quarter.py
+,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/01-Select/test_state_window_start_end_true_for.py
 ## 02-Filter
 ,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/02-Filter/test_filter_column.py
 ,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/02-Filter/test_filter_in_set_identity.py
