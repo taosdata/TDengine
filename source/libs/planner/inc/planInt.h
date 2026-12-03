@@ -205,6 +205,7 @@ uint64_t planCondRejectsNull(const SNode* pCondition, uint64_t inputs,
 // Call after classifying conditions and refreshing rewritten children.
 void    planRefreshJoinRewriteOrder(SJoinLogicNode* pJoin);
 int32_t planPrepareAsofJoinTimeCondition(SJoinLogicNode* pJoin);
+SNode*  asofJoinInputTimeColumn(SNode* pExpr);
 int32_t planRetainJoinTimeKeyTarget(SLogicNode* pChild, SNode* pKey);
 int32_t optimizeLogicPlan(SPlanContext* pCxt, SLogicSubplan* pLogicSubplan);
 int32_t planPushDownReferenceLimit(SLogicSubplan* pLogicSubplan, bool* pOptimized);

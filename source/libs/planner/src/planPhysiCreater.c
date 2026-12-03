@@ -3792,7 +3792,9 @@ static int32_t setMergeJoinPrimColEqCond(SNode* pEqCond, int32_t subType, int64_
           planError("invalid primary cond left function type, leftFuncType:%d", pFunc->funcType);
           return TSDB_CODE_PLAN_INTERNAL_ERROR;
         }
-        SNode* pParam = nodesListGetNode(pFunc->pParameterList, 0);
+        SNode* pParam = JOIN_STYPE_ASOF == subType
+                            ? asofJoinInputTimeColumn((SNode*)pFunc)
+                            : nodesListGetNode(pFunc->pParameterList, 0);
         if (QUERY_NODE_COLUMN != nodeType(pParam)) {
           planError("invalid primary cond left function param type, leftParamType:%d", nodeType(pParam));
           return TSDB_CODE_PLAN_INTERNAL_ERROR;
@@ -3878,7 +3880,9 @@ static int32_t setMergeJoinPrimColEqCond(SNode* pEqCond, int32_t subType, int64_
           planError("invalid primary cond right function type, rightFuncType:%d", pFunc->funcType);
           return TSDB_CODE_PLAN_INTERNAL_ERROR;
         }
-        SNode* pParam = nodesListGetNode(pFunc->pParameterList, 0);
+        SNode* pParam = JOIN_STYPE_ASOF == subType
+                            ? asofJoinInputTimeColumn((SNode*)pFunc)
+                            : nodesListGetNode(pFunc->pParameterList, 0);
         if (QUERY_NODE_COLUMN != nodeType(pParam)) {
           planError("invalid primary cond right function param type, rightParamType:%d", nodeType(pParam));
           return TSDB_CODE_PLAN_INTERNAL_ERROR;

@@ -11566,16 +11566,89 @@ static int32_t translateWindowJoinOffset(STranslateContext* pCxt,
 typedef struct SJoinCondsValidateContext {
   SJoinTableNode* pJoin;
   int32_t        code;
+  bool           hasAsofTimeCondition;
 } SJoinCondsValidateContext;
 
 static bool isJoinConditionTimeColumn(SJoinTableNode* pJoin,
                                       SColumnNode* pColumn) {
-  if (PRIMARYKEY_TIMESTAMP_COL_ID == pColumn->colId) return true;
   if (TSDB_DATA_TYPE_TIMESTAMP != pColumn->node.resType.type) return false;
+  if (IS_ASOF_JOIN(pJoin->subType)) {
+    return COLUMN_TYPE_TAG != pColumn->colType;
+  }
+  if (PRIMARYKEY_TIMESTAMP_COL_ID == pColumn->colId) return true;
   return (getJoinContais(pJoin->pLeft) &&
           joinInputContainsColumn(pJoin->pLeft, pColumn)) ||
          (getJoinContais(pJoin->pRight) &&
           joinInputContainsColumn(pJoin->pRight, pColumn));
+}
+
+static SColumnNode* asofTimeConditionColumn(SNode* pNode) {
+  while (QUERY_NODE_FUNCTION == nodeType(pNode)) {
+    SFunctionNode* pFunc = (SFunctionNode*)pNode;
+    if (FUNCTION_TYPE_TIMETRUNCATE != pFunc->funcType &&
+        FUNCTION_TYPE_TIMESTAMP_SCALE != pFunc->funcType) return NULL;
+    pNode = nodesListGetNode(pFunc->pParameterList, 0);
+  }
+  if (QUERY_NODE_COLUMN != nodeType(pNode) ||
+      TSDB_DATA_TYPE_TIMESTAMP != ((SColumnNode*)pNode)->node.resType.type) {
+    return NULL;
+  }
+  return (SColumnNode*)pNode;
+}
+
+static bool bindAsofTimeCondition(SJoinTableNode* pJoin, SOperatorNode* pOp) {
+  SColumnNode* pLeft = asofTimeConditionColumn(pOp->pLeft);
+  SColumnNode* pRight = asofTimeConditionColumn(pOp->pRight);
+  if (NULL == pLeft || NULL == pRight ||
+      !isJoinConditionTimeColumn(pJoin, pLeft) ||
+      !isJoinConditionTimeColumn(pJoin, pRight)) return false;
+  bool oppositeInputs =
+      (joinInputContainsColumn(pJoin->pLeft, pLeft) &&
+       joinInputContainsColumn(pJoin->pRight, pRight)) ||
+      (joinInputContainsColumn(pJoin->pRight, pLeft) &&
+       joinInputContainsColumn(pJoin->pLeft, pRight));
+  if (oppositeInputs) {
+    // Keep constant projections bound to their input columns.
+    pLeft->node.joinSrc = true;
+    pRight->node.joinSrc = true;
+  }
+  return oppositeInputs;
+}
+
+static bool isTablelessJoinInput(SNode* pInput) {
+  if (QUERY_NODE_TEMP_TABLE != nodeType(pInput)) return false;
+  SNode* pSubquery = ((STempTableNode*)pInput)->pSubquery;
+  return QUERY_NODE_SELECT_STMT == nodeType(pSubquery) &&
+         NULL == ((SSelectStmt*)pSubquery)->pFromTable;
+}
+
+static bool isValidJoinConditionOperand(SJoinTableNode* pJoin, SNode* pOperand,
+                                        EOperatorType opType) {
+  bool asof = IS_ASOF_JOIN(pJoin->subType);
+  while (asof && QUERY_NODE_FUNCTION == nodeType(pOperand)) {
+    SFunctionNode* pFunc = (SFunctionNode*)pOperand;
+    if (FUNCTION_TYPE_TIMESTAMP_SCALE != pFunc->funcType) break;
+    pOperand = nodesListGetNode(pFunc->pParameterList, 0);
+  }
+
+  switch (nodeType(pOperand)) {
+    case QUERY_NODE_COLUMN:
+      return OP_TYPE_EQUAL == opType ||
+             isJoinConditionTimeColumn(pJoin, (SColumnNode*)pOperand);
+    case QUERY_NODE_FUNCTION: {
+      SFunctionNode* pFunc = (SFunctionNode*)pOperand;
+      if (FUNCTION_TYPE_TIMETRUNCATE != pFunc->funcType) return true;
+      SNode* pParam = nodesListGetNode(pFunc->pParameterList, 0);
+      if (QUERY_NODE_COLUMN != nodeType(pParam)) return false;
+      SColumnNode* pCol = (SColumnNode*)pParam;
+      return asof ? isJoinConditionTimeColumn(pJoin, pCol)
+                  : PRIMARYKEY_TIMESTAMP_COL_ID == pCol->colId;
+    }
+    case QUERY_NODE_OPERATOR:
+      return OP_TYPE_JSON_GET_VALUE == ((SOperatorNode*)pOperand)->opType;
+    default:
+      return false;
+  }
 }
 
 EDealRes joinCondsValidater(SNode* pNode, void* pContext) {
@@ -11593,51 +11666,18 @@ EDealRes joinCondsValidater(SNode* pNode, void* pContext) {
       if (OP_TYPE_EQUAL < pOp->opType || OP_TYPE_GREATER_THAN > pOp->opType) {
         break;
       }
-      if ((QUERY_NODE_COLUMN != nodeType(pOp->pLeft) && QUERY_NODE_FUNCTION != nodeType(pOp->pLeft) &&
-           !(QUERY_NODE_OPERATOR == nodeType(pOp->pLeft) &&
-             OP_TYPE_JSON_GET_VALUE == ((SOperatorNode*)pOp->pLeft)->opType)) ||
-          (QUERY_NODE_COLUMN != nodeType(pOp->pRight) && QUERY_NODE_FUNCTION != nodeType(pOp->pRight) &&
-           !(QUERY_NODE_OPERATOR == nodeType(pOp->pRight) &&
-             OP_TYPE_JSON_GET_VALUE == ((SOperatorNode*)pOp->pRight)->opType))) {
+      if (!isValidJoinConditionOperand(pCxt->pJoin, pOp->pLeft, pOp->opType) ||
+          !isValidJoinConditionOperand(pCxt->pJoin, pOp->pRight, pOp->opType)) {
         break;
       }
-      if (QUERY_NODE_COLUMN == nodeType(pOp->pLeft)) {
-        SColumnNode* pCol = (SColumnNode*)pOp->pLeft;
-        if (OP_TYPE_EQUAL != pOp->opType &&
-            !isJoinConditionTimeColumn(pCxt->pJoin, pCol)) {
+      if (IS_ASOF_JOIN(pCxt->pJoin->subType) &&
+          bindAsofTimeCondition(pCxt->pJoin, pOp)) {
+        if (pCxt->hasAsofTimeCondition ||
+            isTablelessJoinInput(pCxt->pJoin->pLeft) ||
+            isTablelessJoinInput(pCxt->pJoin->pRight)) {
           break;
         }
-      }
-      if (QUERY_NODE_COLUMN == nodeType(pOp->pRight)) {
-        SColumnNode* pCol = (SColumnNode*)pOp->pRight;
-        if (OP_TYPE_EQUAL != pOp->opType &&
-            !isJoinConditionTimeColumn(pCxt->pJoin, pCol)) {
-          break;
-        }
-      }
-      if (QUERY_NODE_FUNCTION == nodeType(pOp->pLeft) &&
-          FUNCTION_TYPE_TIMETRUNCATE == ((SFunctionNode*)pOp->pLeft)->funcType) {
-        SFunctionNode* pFunc = (SFunctionNode*)pOp->pLeft;
-        SNode*         pParam = nodesListGetNode(pFunc->pParameterList, 0);
-        if (QUERY_NODE_COLUMN != nodeType(pParam)) {
-          break;
-        }
-        SColumnNode* pCol = (SColumnNode*)pParam;
-        if (PRIMARYKEY_TIMESTAMP_COL_ID != pCol->colId) {
-          break;
-        }
-      }
-      if (QUERY_NODE_FUNCTION == nodeType(pOp->pRight) &&
-          FUNCTION_TYPE_TIMETRUNCATE == ((SFunctionNode*)pOp->pRight)->funcType) {
-        SFunctionNode* pFunc = (SFunctionNode*)pOp->pRight;
-        SNode*         pParam = nodesListGetNode(pFunc->pParameterList, 0);
-        if (QUERY_NODE_COLUMN != nodeType(pParam)) {
-          break;
-        }
-        SColumnNode* pCol = (SColumnNode*)pParam;
-        if (PRIMARYKEY_TIMESTAMP_COL_ID != pCol->colId) {
-          break;
-        }
+        pCxt->hasAsofTimeCondition = true;
       }
       return DEAL_RES_IGNORE_CHILD;
     }
