@@ -1721,6 +1721,18 @@ static bool planIsStaticSubquerySource(const SPhysiNode* node) {
   return true;
 }
 
+// The parent exchange can be a bare transparent consumer while this producer still
+// computes the slot. Local reduction is valid only for the unmodified column.
+static bool planOutputsUnmodifiedSlot(const SPhysiNode* node) {
+  if (!node || node->dynamicOp || node->pLimit || node->pSlimit) return false;
+  if (nodeType(node) == QUERY_NODE_PHYSICAL_PLAN_PROJECT && !planIsSubquerySlotPassthrough(node)) return false;
+  SNode* child;
+  FOREACH(child, node->pChildren) {
+    if (!planOutputsUnmodifiedSlot((const SPhysiNode*)child)) return false;
+  }
+  return true;
+}
+
 static void planMarkLocalSubquerySources(SQueryPlan* plan) {
   if (plan->subQType != E_SUB_QUERY_ROWNUM && !subqueryCanPreprocessColumn(plan->subQType)) return;
   if (!LIST_LENGTH(plan->pSubplans)) return;
@@ -1733,6 +1745,7 @@ static void planMarkLocalSubquerySources(SQueryPlan* plan) {
       SSubplan* child = (SSubplan*)entry;
       bool found = false;
       if (child->localBlockExchange && LIST_LENGTH(child->pParents) == 1 && planIsStaticSubquerySource(child->pNode) &&
+          planOutputsUnmodifiedSlot(child->pNode) &&
           planCheckSubqueryExchange(subplan->pNode, child->id.groupId, true, &found) && found) {
         child->localPreprocSubQType = plan->subQType;
       }
