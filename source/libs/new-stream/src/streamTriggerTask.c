@@ -46,6 +46,9 @@
 // Only this trigger translation unit and the thread driving the test use the injected clock.
 static threadlocal const int64_t *stTestWallNs;
 static threadlocal const int64_t *stTestMonoNs;
+static threadlocal void *(*stTestShadowCalloc)(int64_t, int64_t);
+
+void stTriggerTestSetShadowCalloc(void *(*allocate)(int64_t, int64_t)) { stTestShadowCalloc = allocate; }
 
 void stTriggerTestSetClock(const int64_t *wallNs, const int64_t *monoNs) {
   stTestWallNs = wallNs;
@@ -2040,6 +2043,7 @@ static bool stRealtimeCalcGroupIsRunning(SStreamTriggerTask *pTask, int64_t sess
 static void stRealtimeGroupApplyMaxDelayPrevSnapshot(SSTriggerRealtimeGroup *pGroup, SSTriggerCalcParam *pParam);
 static int32_t stHistoryGroupCheck(SSTriggerHistoryGroup *pGroup);
 static int32_t stHistoryGroupCloseEventTail(SSTriggerHistoryGroup *pGroup);
+static int32_t stHistoryGroupCloseStateTail(SSTriggerHistoryGroup *pGroup);
 static int32_t stHistoryGroupGetDataBlock(SSTriggerHistoryGroup *pGroup, bool saveWindow, SSDataBlock **ppDataBlock,
                                           int32_t *pStartIdx, int32_t *pEndIdx, bool *pAllTableProcessed,
                                           bool *pNeedFetchData);
@@ -2118,11 +2122,22 @@ static void stRealtimeContextReleaseRetiredExtProgress(SSTriggerRealtimeContext 
 static int32_t stTriggerTaskRequestExtSourceIdentity(SStreamTriggerTask *pTask,
                                                       SSTriggerRealtimeContext *pContext, bool *pRequested);
 
-static int32_t stRealtimeBundleAlloc(SSTriggerRealtimeBundle **ppBundle) {
+static void *stRealtimeBundleCalloc(int64_t size, bool shadow) {
+#if defined(BUILD_TEST)
+  if (shadow && stTestShadowCalloc != NULL) {
+    return stTestShadowCalloc(1, size);
+  }
+#else
+  (void)shadow;
+#endif
+  return taosMemoryCalloc(1, size);
+}
+
+static int32_t stRealtimeBundleAlloc(SSTriggerRealtimeBundle **ppBundle, bool shadow) {
   if (ppBundle == NULL || *ppBundle != NULL) {
     return TSDB_CODE_INVALID_PARA;
   }
-  *ppBundle = taosMemoryCalloc(1, sizeof(SSTriggerRealtimeBundle));
+  *ppBundle = stRealtimeBundleCalloc(sizeof(SSTriggerRealtimeBundle), shadow);
   return *ppBundle == NULL ? terrno : TSDB_CODE_SUCCESS;
 }
 
@@ -2141,7 +2156,8 @@ static int32_t stRealtimeBundleInitContext(SSTriggerRealtimeBundle *pBundle, SSt
   if (pBundle == NULL || pTask == NULL || pBundle->pContext != NULL) {
     return TSDB_CODE_INVALID_PARA;
   }
-  SSTriggerRealtimeContext *pContext = taosMemoryCalloc(1, sizeof(SSTriggerRealtimeContext));
+  SSTriggerRealtimeContext *pContext =
+      stRealtimeBundleCalloc(sizeof(SSTriggerRealtimeContext), mode == STRIGGER_REALTIME_CONTEXT_SHADOW);
   if (pContext == NULL) {
     return terrno;
   }
@@ -2161,7 +2177,7 @@ static int32_t stRealtimeBundleCreateShadow(SStreamTriggerTask *pTask, SSTrigger
   if (pTask == NULL || ppBundle == NULL || *ppBundle != NULL) {
     return TSDB_CODE_INVALID_PARA;
   }
-  code = stRealtimeBundleAlloc(&pBundle);
+  code = stRealtimeBundleAlloc(&pBundle, true);
   if (code != TSDB_CODE_SUCCESS) {
     goto _end;
   }
@@ -15155,7 +15171,7 @@ int32_t stTriggerTaskDeploy(SStreamTriggerTask *pTask, SStreamTriggerDeployMsg *
   TSWAP(pTask->pNotifyAddrUrls, pMsg->pNotifyAddrUrls);
   pTask->addOptions = pMsg->addOptions;
   if (BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN)) {
-    code = stRealtimeBundleAlloc(&pTask->pRealtimeBundle);
+    code = stRealtimeBundleAlloc(&pTask->pRealtimeBundle, false);
     QUERY_CHECK_CODE(code, lino, _end);
   }
   pTask->notifyHistory = pMsg->notifyHistory;
@@ -34483,7 +34499,8 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
           stTaskStatsRecordTriggerEvent(pTask->pStats, STREAM_TRIGGER_EVENT_NOTIFY, 1, streamTaskGetMonotonicUs());
         }
         stHistoryGroupClearTempState(pGroup);
-        if (useGroupedAccumulator || (!pContext->needTsdbMeta && pTask->triggerType == STREAM_TRIGGER_SLIDING)) {
+        if (useGroupedAccumulator ||
+            (!pContext->needTsdbMeta && pTask->triggerType == STREAM_TRIGGER_SLIDING && pContext->pCalcReq != NULL)) {
           pContext->status = STRIGGER_CONTEXT_SEND_CALC_REQ;
         } else {
           break;
@@ -34585,7 +34602,10 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
     pContext->status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
   }
 
-  if (useGroupedAccumulator && pContext->pCalcReq != NULL) {
+  bool forceCloseEvent = pContext->isHistory && !nested && pTask->triggerType == STREAM_TRIGGER_EVENT;
+  bool batchEventTail = forceCloseEvent && !pTask->fillHistoryFirst;
+  if (useGroupedAccumulator && pContext->pCalcReq != NULL &&
+      (!batchEventTail || pContext->pMinGroup == NULL || TD_DLIST_NELES(&pContext->groupsForceClose) == 0)) {
     code = stHistoryContextFlushCalcRequest(pContext);
     QUERY_CHECK_CODE(code, lino, _end);
     pContext->status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
@@ -34641,8 +34661,6 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
     QUERY_CHECK_CODE(code, lino, _end);
   }
 
-  bool forceCloseEvent =
-      pContext->isHistory && pTask->fillHistoryFirst && !nested && pTask->triggerType == STREAM_TRIGGER_EVENT;
   bool forceClose = forceCloseEvent || (pContext->isHistory && (pTask->triggerType == STREAM_TRIGGER_SLIDING ||
                                                                 pTask->triggerType == STREAM_TRIGGER_SESSION ||
                                                                 pTask->triggerType == STREAM_TRIGGER_STATE));
@@ -34658,7 +34676,13 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
     }
   }
 
+_history_force_close:
   while (TD_DLIST_NELES(&pContext->groupsForceClose) > 0) {
+    if (batchEventTail && (pContext->pMinGroup != NULL ||
+                           (pContext->pMaxDelayHeap->min &&
+                            stHistoryContextPendingCalcUpperBound(pContext) >= tsStreamTriggerMaxPendingParams))) {
+      break;
+    }
     SSTriggerHistoryGroup *pGroup = TD_DLIST_HEAD(&pContext->groupsForceClose);
     switch (pContext->status) {
       case STRIGGER_CONTEXT_FETCH_META: {
@@ -34672,21 +34696,15 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
         if (forceCloseEvent) {
           code = stHistoryGroupCloseEventTail(pGroup);
           QUERY_CHECK_CODE(code, lino, _end);
+        } else if (pTask->triggerType == STREAM_TRIGGER_STATE) {
+          code = stHistoryGroupCloseStateTail(pGroup);
+          QUERY_CHECK_CODE(code, lino, _end);
         } else if (IS_TRIGGER_GROUP_OPEN_WINDOW(pGroup)) {
+          bool notifyClose = pTask->notifyHistory && (pTask->notifyEventType & STRIGGER_EVENT_WINDOW_CLOSE) &&
+                             (pTask->triggerType != STREAM_TRIGGER_SLIDING || pTask->interval.interval > 0);
           SSTriggerWindow *pHead = TRINGBUF_HEAD(&pGroup->winBuf);
           SSTriggerWindow *p = pHead;
           do {
-            if (pTask->triggerType == STREAM_TRIGGER_STATE) {
-              // for state trigger, check if state equals to the zeroth state
-              bool stEqualZeroth = false;
-              code = stIsStateValuesEqualZeroths(pGroup->ds.pStateVals, pTask->pStateZeroths,
-                                                 pGroup->ds.stateKeyDefined, &stEqualZeroth);
-              QUERY_CHECK_CODE(code, lino, _end);
-              if (stEqualZeroth) {
-                TRINGBUF_MOVE_NEXT(&pGroup->winBuf, p);
-                continue;
-              }
-            }
             SSTriggerCalcParam param = {
                 .triggerTime = now,
                 .wstart = p->range.skey,
@@ -34694,18 +34712,14 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
                 .wduration = p->range.ekey - p->range.skey,
                 .wrownum = (p == pHead) ? p->wrownum : (pHead->wrownum - p->wrownum),
             };
-            if (pTask->triggerType == STREAM_TRIGGER_STATE) {
-              STrueForInfo trueForInfo = stHistoryGroupStateTrueForInfo(pTask, pGroup);
-              if (!isTrueForSatisfied(&trueForInfo, param.wstart, param.wend, param.wrownum)) {
-                TRINGBUF_MOVE_NEXT(&pGroup->winBuf, p);
-                continue;
-              }
+            if (notifyClose && !(pTask->ignoreNoDataTrigger && param.wrownum == 0)) {
+              param.notifyType = STRIGGER_EVENT_WINDOW_CLOSE;
             }
             stTriggerCalcParamSetPrevWindow(pTask, &param, &pGroup->prevWindow);
             if (pTask->calcEventType & STRIGGER_EVENT_WINDOW_CLOSE) {
               code = stHistoryGroupAddCalcParam(pGroup, &param, false, false);
               QUERY_CHECK_CODE(code, lino, _end);
-            } else if (pTask->notifyHistory && (pTask->notifyEventType & STRIGGER_EVENT_WINDOW_CLOSE)) {
+            } else if (param.notifyType == STRIGGER_EVENT_WINDOW_CLOSE) {
               void *px = taosArrayPush(pContext->pNotifyParams, &param);
               QUERY_CHECK_NULL(px, code, lino, _end, terrno);
             }
@@ -34912,6 +34926,8 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
       pContext->pMinGroup = NULL;
     }
   }
+
+  if (batchEventTail && TD_DLIST_NELES(&pContext->groupsForceClose) > 0) goto _history_force_close;
 
   if (waitingGroups) {
     pContext->status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
@@ -41742,6 +41758,25 @@ _end:
     ST_TASK_ELOG("%s failed at line %d since %s", __func__, lino, tstrerror(code));
   }
   return code;
+}
+
+static int32_t stHistoryGroupCloseStateTail(SSTriggerHistoryGroup *pGroup) {
+  SStreamTriggerTask *pTask = pGroup->pContext->pTask;
+  bool                zeroth = false;
+  TAOS_CHECK_RETURN(
+      stIsStateValuesEqualZeroths(pGroup->ds.pStateVals, pTask->pStateZeroths, pGroup->ds.stateKeyDefined, &zeroth));
+  if (zeroth) {
+    TRINGBUF_DEQUEUE(&pGroup->winBuf);
+    return TSDB_CODE_SUCCESS;
+  }
+
+  char *content = NULL;
+  if (pTask->notifyHistory && (pTask->notifyEventType & STRIGGER_EVENT_WINDOW_CLOSE)) {
+    // At EOF only the group's typed state keys are available. There is no next state.
+    TAOS_CHECK_RETURN(streamBuildMultiStateNotifyContent(STRIGGER_EVENT_WINDOW_CLOSE, NULL, pGroup->ds.pStateVals,
+                                                         pGroup->ds.stateKeyDefined, NULL, NULL, &content));
+  }
+  return stHistoryGroupCloseWindow(pGroup, &content, false, false);
 }
 
 static int32_t stHistoryGroupCloseEventWindow(SSTriggerHistoryGroup *pGroup, const SSDataBlock *pDataBlock,

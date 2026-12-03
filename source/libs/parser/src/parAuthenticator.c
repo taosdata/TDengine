@@ -1430,6 +1430,8 @@ static int32_t authQuery(SAuthCxt* pCxt, SNode* pStmt) {
       return authCreateVSubTable(pCxt, (SCreateVSubTableStmt*)pStmt);
     case QUERY_NODE_CREATE_MULTI_TABLES_STMT:
       return authCreateMultiTable(pCxt, (SCreateMultiTablesStmt*)pStmt);
+    case QUERY_NODE_DESCRIBE_STREAM_STMT:
+      return authQuery(pCxt, ((SDescribeStreamStmt*)pStmt)->pCreate);
     case QUERY_NODE_CREATE_STREAM_STMT:
       return authCreateStream(pCxt, (SCreateStreamStmt*)pStmt);
     case QUERY_NODE_CREATE_TOPIC_STMT:

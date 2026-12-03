@@ -21,25 +21,50 @@
 #include "tlog.h"
 #include "tutil.h"
 
+// MP_CHECK_QUOTA charges the job before the allocator is tried, so an allocation that
+// fails underneath has to give that charge back as well, otherwise the job keeps paying
+// for memory it never received. The charge is decided from the quota snapshot taken
+// inside the macro, so roll back from its _charged result: re-reading cfg.jobQuota here
+// would misread a quota changed at runtime and either leak the charge or subtract bytes
+// that were never charged.
+static void mpDirectGiveChargeBack(SMPJob* pJob, int64_t size) {
+  (void)atomic_sub_fetch_64(&pJob->job.allocMemSize, size);
+}
+
 void* mpDirectAlloc(SMemPool* pPool, SMPJob* pJob, int64_t size) {
-  MP_CHECK_QUOTA(pPool, pJob, size);
-  
-  return taosMemMalloc(size);
+  int32_t charged = 0;
+  MP_CHECK_QUOTA(pPool, pJob, size, charged);
+
+  void* p = taosMemMalloc(size);
+  if (NULL == p && charged) {
+    mpDirectGiveChargeBack(pJob, size);
+  }
+  return p;
 }
 
 
 void* mpDirectAlignAlloc(SMemPool* pPool, SMPJob* pJob, uint32_t alignment, int64_t size) {
-  MP_CHECK_QUOTA(pPool, pJob, size);
-  
-  return taosMemMallocAlign(alignment, size);
+  int32_t charged = 0;
+  MP_CHECK_QUOTA(pPool, pJob, size, charged);
+
+  void* p = taosMemMallocAlign(alignment, size);
+  if (NULL == p && charged) {
+    mpDirectGiveChargeBack(pJob, size);
+  }
+  return p;
 }
 
 
 void* mpDirectCalloc(SMemPool* pPool, SMPJob* pJob, int64_t num, int64_t size) {
   int64_t tSize = num * size;
-  MP_CHECK_QUOTA(pPool, pJob, tSize);
+  int32_t charged = 0;
+  MP_CHECK_QUOTA(pPool, pJob, tSize, charged);
 
-  return taosMemCalloc(num, size);
+  void* p = taosMemCalloc(num, size);
+  if (NULL == p && charged) {
+    mpDirectGiveChargeBack(pJob, tSize);
+  }
+  return p;
 }
 
 void mpDirectFree(SMemPool* pPool, SMPJob* pJob, void *ptr) {
@@ -64,31 +89,47 @@ void* mpDirectRealloc(SMemPool* pPool, SMPJob* pJob, void* ptr, int64_t size) {
 
   int64_t oSize = taosMemSize(ptr);
 
-  MP_CHECK_QUOTA(pPool, pJob, size - oSize);
+  int32_t charged = 0;
+  MP_CHECK_QUOTA(pPool, pJob, size - oSize, charged);
 
-  return taosMemRealloc(ptr, size);
+  void* p = taosMemRealloc(ptr, size);
+  if (NULL == p && charged) {
+    mpDirectGiveChargeBack(pJob, size - oSize);
+  }
+  return p;
 }
 
 void* mpDirectStrdup(SMemPool* pPool, SMPJob* pJob, const void* ptr) {
   if (NULL == ptr) {
     return NULL;
   }
-  
+
   int64_t oSize = strlen(ptr);
-  MP_CHECK_QUOTA(pPool, pJob, oSize);
-  
-  return taosStrdupi(ptr);
+  int32_t charged = 0;
+  MP_CHECK_QUOTA(pPool, pJob, oSize, charged);
+
+  char* p = taosStrdupi(ptr);
+  if (NULL == p && charged) {
+    mpDirectGiveChargeBack(pJob, oSize);
+  }
+  return p;
 }
 
 void* mpDirectStrndup(SMemPool* pPool, SMPJob* pJob, const void* ptr, int64_t size) {
   if (NULL == ptr) {
     return NULL;
   }
-  
+
   int64_t oSize = strlen(ptr);
-  MP_CHECK_QUOTA(pPool, pJob, TMIN(oSize, size) + 1);
-  
-  return taosStrndupi(ptr, size);
+  int64_t chargedSize = TMIN(oSize, size) + 1;
+  int32_t charged = 0;
+  MP_CHECK_QUOTA(pPool, pJob, chargedSize, charged);
+
+  char* p = taosStrndupi(ptr, size);
+  if (NULL == p && charged) {
+    mpDirectGiveChargeBack(pJob, chargedSize);
+  }
+  return p;
 }
 
 

@@ -13,6 +13,8 @@ from stream_notify_server import start_notify_server_background, stop_notify_ser
 
 
 class TestEventHistoryFirstTail:
+    updatecfgDict = {"streamTriggerMaxPendingParams": 2}
+
     @classmethod
     def setup_class(cls):
         tdStream.createSnode()
@@ -135,7 +137,8 @@ class TestEventHistoryFirstTail:
             pytest.param(False, True, True, id="flat_tail_switch_calc"),
         ],
     )
-    def test_history_tail_closes_condition_tree(self, nested, switch_at_tail, calculate, tmp_path):
+    @pytest.mark.parametrize("fill", ["fill_history", "fill_history_first"])
+    def test_history_tail_closes_condition_tree(self, nested, switch_at_tail, calculate, fill, tmp_path):
         """Close historical EVENT parent and leaf tails with matching identities.
 
         Switch START conditions before the tail, then verify every OPEN has one
@@ -176,7 +179,7 @@ class TestEventHistoryFirstTail:
             )
             tdSql.execute(
                 f"create stream s event_window(start with {conditions} end with v=0) from src "
-                "stream_options(fill_history_first|event_type(window_close)|ignore_disorder) "
+                f"stream_options({fill}|event_type(window_close)|ignore_disorder) "
                 "notify('ws://localhost:12345/tail') on(window_open|window_close) "
                 f"notify_options(notify_history) {query}"
             )
@@ -205,6 +208,120 @@ class TestEventHistoryFirstTail:
                     "select cast(ts as bigint), wrows, cast(wend as bigint), cnt from result order by ts, wrows",
                     [(base, 1, base, 1), (base, 2, end, 2), (end, 1, end, 1)],
                 )
+        finally:
+            tdStream.dropAllStreamsAndDbs()
+            stop_notify_server_background()
+
+    @pytest.mark.parametrize(
+        "trigger,windows",
+        [
+            pytest.param("event_window(start with v=1 end with v=0)", [(500, 700, 3)], id="event"),
+            pytest.param("state_window(v, label) true_for(count 3)", [(500, 700, 3)], id="state"),
+            pytest.param("session(ts,5s)", [(500, 700, 3)], id="session"),
+            pytest.param("interval(10s)", [(-10000, 0, 1), (0, 10000, 3)], id="interval"),
+            pytest.param("interval(2s) sliding(1s)",
+                         [(-1000, 1000, 3), (0, 2000, 3)],
+                         id="overlapping_intervals"),
+        ],
+    )
+    @pytest.mark.parametrize("calculate", [True, False], ids=["result", "notify_only"])
+    def test_fill_history_closes_last_window(self, trigger, windows, calculate, tmp_path):
+        """Close the last eligible history window before any realtime input.
+
+        Check the output row and the CLOSE notification for the same window.
+
+        Catalog:
+            - Streams:05-Notify:History
+
+        Since: v3.4.4.2
+
+        Labels: common,ci,integration,functional
+
+        History:
+            - 2026-11-30 Added ordinary backfill tail coverage
+        """
+        base = 1735689600000
+        is_state = trigger.startswith("state_window")
+        notify_events = "window_open|window_close" if is_state else "window_close"
+        output = "into result as select _twstart ts, _twend wend, count(*) cnt from %%trows" if calculate else ""
+        start_notify_server_background(port=12345, log_path=str(tmp_path))
+        try:
+            tdSql.prepare(dbname="fill_tail", vgroups=1)
+            tdSql.execute("create table src (ts timestamp, v int, label varchar(16))")
+            if trigger == "interval(10s)":
+                tdSql.execute(f"insert into src values ({base-9500},1,'on')")
+            tdSql.execute(f"insert into src values ({base+500},1,'on') ({base+600},1,'on') ({base+700},1,'on')")
+            tdSql.execute(
+                f"create stream s {trigger} from src stream_options(fill_history|event_type(window_close)) "
+                f"notify('ws://localhost:12345/tail') on({notify_events}) notify_options(notify_history) {output}"
+            )
+            self._wait_query(
+                "select history_progress_pct from information_schema.ins_streams "
+                "where db_name='fill_tail' and stream_name='s'", [(100,)]
+            )
+            expected = (["WINDOW_OPEN"] if is_state else []) + ["WINDOW_CLOSE"] * len(windows)
+            events = self._wait_events(os.path.join(tmp_path, "tail.log"), expected)
+            closes = [event for event in events if event.eventType == "WINDOW_CLOSE"]
+            # Direct interval notifications use the last included tick of the window.
+            end_offset = -1 if trigger.startswith("interval(") and not calculate else 0
+            assert sorted((e.windowStart, e.windowEnd) for e in closes) == [
+                (base+s, base+e+end_offset) for s, e, _ in windows
+            ]
+            if is_state:
+                close, = closes
+                assert close.triggerId == events[0].triggerId
+                assert close.raw["curState"] == [1, "on"]
+                assert close.raw["nextState"] == [None, None]
+            if calculate:
+                self._wait_query(
+                    "select cast(ts as bigint), cast(wend as bigint), cnt from result order by ts",
+                    [(base+s, base+e, count) for s, e, count in windows],
+                )
+        finally:
+            tdStream.dropAllStreamsAndDbs()
+            stop_notify_server_background()
+
+    @pytest.mark.parametrize("interval", [True, False], ids=["interval", "event"])
+    def test_grouped_tail_close(self, interval, tmp_path):
+        """Close historical windows across groups with different last timestamps.
+
+        Check empty interval filtering, natural and forced interval ends, and
+        completion of EVENT groups above the pending-parameter watermark.
+
+        Catalog:
+            - Streams:05-Notify:History
+
+        Since: v3.4.4.2
+
+        Labels: common,ci,integration,functional
+
+        History:
+            - 2026-12-01 Added grouped tail regression
+        """
+        base = 1735689600000
+        start_notify_server_background(port=12345, log_path=str(tmp_path))
+        try:
+            tdSql.prepare(dbname="grouped_tail", vgroups=1)
+            tdSql.execute("create stable src (ts timestamp, v int) tags (id int)")
+            for i in range(6):
+                tdSql.execute(f"create table t{i} using src tags({i})")
+                tdSql.execute(f"insert into t{i} values ({base+i},1)")
+            tdSql.execute(f"insert into t0 values ({base+1500},1)")
+            trigger = "interval(1s)" if interval else "event_window(start with v=1 end with v=0)"
+            options = "fill_history|ignore_nodata_trigger" if interval else "fill_history"
+            output = "" if interval else "into result as select _twstart ts, count(*) n from %%trows"
+            tdSql.execute(
+                f"create stream s {trigger} from src partition by tbname "
+                f"stream_options({options}|event_type(window_close)) "
+                f"notify('ws://localhost:12345/tail') on(window_close) notify_options(notify_history) {output}"
+            )
+            bounds = ([(base, base+999)] * 6 + [(base+1000, base+1999)] if interval else
+                      [(base, base+1500)] + [(base+i, base+i) for i in range(1, 6)])
+            events = self._wait_events(os.path.join(tmp_path, "tail.log"), ["WINDOW_CLOSE"] * len(bounds))
+            assert sorted((e.windowStart, e.windowEnd) for e in events) == sorted(bounds)
+            assert len({e.raw["groupId"] for e in events}) == 6
+            if not interval:
+                self._wait_query("select n from result order by ts", [(2,)] + [(1,)] * 5)
         finally:
             tdStream.dropAllStreamsAndDbs()
             stop_notify_server_background()
@@ -260,8 +377,10 @@ class TestEventHistoryFirstTail:
                 tdSql.execute(f"insert into src values {next_values}")
             expected = first + [(base+6000, base+7000, 2)]
             self._wait_query(rows, expected)
-            closes = self._wait_events(path, ["WINDOW_CLOSE"] * len(expected), deduplicate=True)
-            assert sorted((e.windowStart, e.windowEnd) for e in closes) == [(s, e) for s, e, _ in expected]
+            closes = self._wait_events(path, ["WINDOW_CLOSE"] * (len(expected) + 1), deduplicate=True)
+            expected_bounds = [(base, base + 1000)] + [(s, e) for s, e, _ in expected]
+            assert sorted((e.windowStart, e.windowEnd) for e in closes) == expected_bounds
+            assert len({e.triggerId for e in closes if e.windowStart == base}) == 1
         finally:
             tdStream.dropAllStreamsAndDbs()
             stop_notify_server_background()
@@ -288,11 +407,12 @@ class TestEventHistoryFirstTail:
         while time.monotonic() < deadline:
             events = list(NotifyLog(path).events()) if os.path.exists(path) else []
             if deduplicate:
+                starts = {}
                 by_id = {}
                 for event in events:
                     assert event.triggerId
-                    first = by_id.setdefault((event.eventType, event.triggerId), event)
-                    assert (event.windowStart, event.windowEnd) == (first.windowStart, first.windowEnd)
+                    assert starts.setdefault(event.triggerId, event.windowStart) == event.windowStart
+                    by_id.setdefault((event.eventType, event.triggerId, event.windowEnd), event)
                 events = list(by_id.values())
             observed = [e.eventType for e in events]
             assert len(events) <= count, [e.raw for e in events]

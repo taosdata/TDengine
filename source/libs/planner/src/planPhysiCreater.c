@@ -1541,6 +1541,8 @@ static int32_t appendPhysiScanTbnameFunc(SNodeList** ppList, const SColumnNode* 
   }
 
   tstrncpy(pFunc->functionName, "tbname", TSDB_FUNC_NAME_LEN);
+  // The scan condition looks up the function's output slot by column name.
+  tstrncpy(pFunc->node.aliasName, pCol->colName, sizeof(pFunc->node.aliasName));
   pFunc->funcType = FUNCTION_TYPE_TBNAME;
   pFunc->node.resType = pCol->node.resType;
   code = fmGetFuncInfo(pFunc, NULL, 0);

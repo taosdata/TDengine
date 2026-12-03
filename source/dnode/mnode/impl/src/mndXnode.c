@@ -48,7 +48,7 @@
 #include "xnode.h"
 #include "osMemory.h"
 #include <cJSON.h>
-#ifndef WINDOWS
+#if !defined(WINDOWS) || defined(TD_ENTERPRISE)
 #include "envelope_crypto.h"
 #endif
 
@@ -656,6 +656,7 @@ static int32_t mndCreateXnode(SMnode *pMnode, SMCreateXnodeReq *pCreate, bool cr
       lino = __LINE__;
       goto _OVER;
     }
+    mInfo("create xnode user pass, id:%d", upObj.id);
   }
   mInfo("create xnode, xnode.id:%d, xnode.url: %s, xnode.time:%" PRId64, xnodeObj.id, xnodeObj.url,
         xnodeObj.createTime);
@@ -1003,6 +1004,52 @@ static void mndCleanupCreatedXnode(SMnode *pMnode, const char *url, SXnodeObj *p
   }
 }
 
+static bool mndXnodeCredentialEquals(const SXnodeUserPassObj *pStored, const SMCreateXnodeReq *pCreate) {
+  bool reqHasToken = pCreate->token.ptr != NULL;
+  bool reqHasUser = pCreate->user != NULL;
+
+  // The SQL grammar allows either USER ... PASS ... or TOKEN, never both.
+  if (reqHasToken && reqHasUser) return false;
+  if (!reqHasToken && !reqHasUser) return true;  // reuse the existing daemon credential
+  if (reqHasUser && pCreate->pass == NULL) return false;
+
+  if (reqHasToken) {
+    // Stored tokenLen includes the trailing NUL; CowStr.len does not.
+    return pStored->token != NULL && pStored->tokenLen > 0 &&
+           pStored->tokenLen == pCreate->token.len + 1 &&
+           memcmp(pStored->token, pCreate->token.ptr, pCreate->token.len) == 0;
+  }
+
+  if (pStored->user == NULL || pStored->pass == NULL || pStored->userLen <= 0 || pStored->passLen <= 0) {
+    return false;
+  }
+  return pStored->userLen == pCreate->userLen && pStored->passLen == pCreate->passLen &&
+         memcmp(pStored->user, pCreate->user, pCreate->userLen) == 0 &&
+         memcmp(pStored->pass, pCreate->pass, pCreate->passLen) == 0;
+}
+
+static int32_t mndCheckXnodeCredentialMatch(SMnode *pMnode, const SMCreateXnodeReq *pCreate) {
+  if (pCreate->user == NULL && pCreate->token.ptr == NULL) return TSDB_CODE_SUCCESS;
+
+  SXnodeUserPassObj *pStored = mndAcquireFirstXnodeUserPass(pMnode);
+  if (pStored == NULL) {
+    // The row disappeared between the size check and the fetch: keep the legacy behavior and proceed.
+    terrno = 0;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  // ALTER XNODE runs on the write worker and swaps these fields under this
+  // row's write latch. Compare under the read latch so the lengths and buffers
+  // stay consistent and are not freed by a concurrent update.
+  taosRLockLatch(&pStored->lock);
+  bool match = mndXnodeCredentialEquals(pStored, pCreate);
+  taosRUnLockLatch(&pStored->lock);
+  mndReleaseXnodeUserPass(pMnode, pStored);
+  // Clear terrno left by the earlier acquire helper on the success path; the handler result is the return code.
+  terrno = 0;
+  return match ? TSDB_CODE_SUCCESS : TSDB_CODE_MND_XNODE_CREDENTIAL_MISMATCH;
+}
+
 static int32_t mndProcessCreateXnodeReq(SRpcMsg *pReq) {
   SMnode          *pMnode = pReq->info.node;
   int32_t          code = 0, lino = 0;
@@ -1043,6 +1090,13 @@ static int32_t mndProcessCreateXnodeReq(SRpcMsg *pReq) {
         goto _OVER;
       }
       createReq.token = xCreateCowStr(strlen(pToken), pToken, false);
+    }
+  } else {
+    code = mndCheckXnodeCredentialMatch(pMnode, &createReq);
+    if (code != TSDB_CODE_SUCCESS) {
+      lino = __LINE__;
+      mError("xnode:%s, supplied credential does not match the existing xnode credential", createReq.url);
+      goto _OVER;
     }
   }
   code = mndCreateXnode(pMnode, &createReq, createUserPass, &createTransId);
@@ -1133,7 +1187,18 @@ static int32_t mndUpdateXnodeUserPassToken(SMnode *pMnode, SRpcMsg *pReq, SMUpda
   int32_t           code = 0, lino = 0;
   STrans           *pTrans = NULL;
   SXnodeUserPassObj upObj = {0};
-  upObj.id = pUpdate->id;
+
+  // ALTER XNODE SET has no id in its grammar (pUpdate->id is always 0), so target the
+  // credential row that mndAcquireFirstXnodeUserPass() actually returns instead.
+  SXnodeUserPassObj *pStored = mndAcquireFirstXnodeUserPass(pMnode);
+  if (pStored != NULL) {
+    upObj.id = pStored->id;
+    mndReleaseXnodeUserPass(pMnode, pStored);
+  } else {
+    upObj.id = sdbGetMaxId(pMnode->pSdb, SDB_XNODE_USER_PASS);
+    terrno = 0;
+  }
+  mInfo("alter xnode user pass, target id:%d", upObj.id);
   upObj.updateTime = taosGetTimestampMs();
 
   if (pUpdate->user.ptr != NULL) {
@@ -3295,7 +3360,7 @@ int32_t mndXnodeResolveShowMode(int32_t protection, int8_t requestMode, int8_t *
     // With protection disabled, even an explicit WITH ENCRYPTED request is
     // intentionally downgraded to plaintext and reported as success.
     *effectiveMode = XNODE_SHOW_OUTPUT_PLAINTEXT;
-#ifdef WINDOWS
+#if defined(WINDOWS) && !defined(TD_ENTERPRISE)
   } else {
     return TSDB_CODE_NOT_SUPPORTED_IN_WINDOWS;
 #else
@@ -3566,7 +3631,7 @@ static int32_t mndXnodeJsonQuote(const char *value, int32_t valueLen, char **quo
 
 static int32_t mndXnodeEncryptDsnForShow(SShowObj *pShow, const char *dsn, int32_t dsnLen, uint32_t maxPlainLen,
                                          char **encoded, int32_t *encodedLen) {
-#ifdef WINDOWS
+#if defined(WINDOWS) && !defined(TD_ENTERPRISE)
   (void)pShow;
   (void)dsn;
   (void)dsnLen;
@@ -3612,7 +3677,7 @@ static int32_t mndXnodeEncryptDsnForShow(SShowObj *pShow, const char *dsn, int32
 // failure is fail-closed: the originals are left untouched and the caller
 // must abort the request without sending it.
 int32_t mndXnodeProtectHttpTaskDsns(char **fromDsn, char **toDsn) {
-#ifdef WINDOWS
+#if defined(WINDOWS) && !defined(TD_ENTERPRISE)
   if (tsXnodeDsnProtection != 0) return mndXnodeProtectionError();
   return TSDB_CODE_SUCCESS;
 #else
@@ -3820,7 +3885,7 @@ _err_logged:
 
 void mndXnodeCleanupShowProtection(SShowObj *pShow) {
   if (pShow == NULL || pShow->pXnodeBatch == NULL) return;
-#ifndef WINDOWS
+#if !defined(WINDOWS) || defined(TD_ENTERPRISE)
   (void)envelopeBatchAbort((SEnvelopeBatch **)&pShow->pXnodeBatch);
 #else
   pShow->pXnodeBatch = NULL;
@@ -3830,7 +3895,7 @@ void mndXnodeCleanupShowProtection(SShowObj *pShow) {
 int32_t mndXnodeFinishShowProtection(SShowObj *pShow) {
   if (pShow == NULL) return mndXnodeProtectionError();
   if (pShow->pXnodeBatch == NULL) return TSDB_CODE_SUCCESS;
-#ifndef WINDOWS
+#if !defined(WINDOWS) || defined(TD_ENTERPRISE)
   return envelopeBatchFinish((SEnvelopeBatch **)&pShow->pXnodeBatch) == ENVELOPE_CRYPTO_SUCCESS
              ? TSDB_CODE_SUCCESS
              : mndXnodeProtectionError();

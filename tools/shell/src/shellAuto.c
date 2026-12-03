@@ -479,6 +479,8 @@ char* functions[] = {
     "first_day_of_week()",
     "cols(",           "find_in_set(",
     "like_in_set(",    "regexp_in_set(",
+    "bit_length(",     "character_length(",
+    "octet_length(",
     "case ",           "when "
 };
 

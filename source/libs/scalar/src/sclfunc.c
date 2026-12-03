@@ -1078,6 +1078,17 @@ static int32_t scalarCharBoundaries(const char *str, int32_t len, bool isNchar,
   return code;
 }
 
+// BIT_LENGTH is OCTET_LENGTH * 8: one byte per character for binary strings and
+// the stored byte count for VARCHAR/NCHAR.  The whole int64 slot is written.
+static int32_t tbitlength(char *input, int32_t type, void *len, void *charsetCxt) {
+  if (IS_STR_DATA_BLOB(type)) {
+    *(int64_t *)len = ((int64_t)blobDataLen(input)) << 3;
+  } else {
+    *(int64_t *)len = ((int64_t)varDataLen(input)) << 3;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t tcharlength(char *input, int32_t type, void *len, void *charsetCxt) {
   if (type == TSDB_DATA_TYPE_VARCHAR) {
     uint8_t *boundaries = NULL;
@@ -1088,10 +1099,13 @@ static int32_t tcharlength(char *input, int32_t type, void *len, void *charsetCx
     taosMemoryFree(boundaries);
     *(VarDataLenT *)len = count;
     return TSDB_CODE_SUCCESS;
+  } else if (type == TSDB_DATA_TYPE_VARBINARY) {
+    // Binary strings count one byte per character
+    *(VarDataLenT *)len = varDataLen(input);
   } else if (type == TSDB_DATA_TYPE_GEOMETRY) {
     *(VarDataLenT *)len = varDataLen(input);
   } else if (IS_STR_DATA_BLOB(type)) {
-    // for blob, we just return the length of the blob data
+    // For BLOB types, return the raw byte length.
     *(BlobDataLenT *)len = blobDataLen(input);
   } else {
     // for nchar, we assume each character is 4 bytes
@@ -6152,15 +6166,35 @@ int32_t timeDiffFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *p
 }
 
 int32_t nowFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
-  int64_t timePrec;
-  GET_TYPED_DATA(timePrec, int64_t, GET_PARAM_TYPE(&pInput[0]), pInput[0].columnData->pData,
-                 typeGetTypeModFromColInfo(&pInput[0].columnData->info));
+  // Parameters are [fsp?] followed by the statement precision. NOW is normally rewritten
+  // to the shared statement clock at translation; this runtime path keeps the same
+  // truncation rule for any plan that still carries the function.
+  SScalarParam *pPrecision = &pInput[inputNum - 1];
+  int64_t       timePrec;
+  GET_TYPED_DATA(timePrec, int64_t, GET_PARAM_TYPE(pPrecision), pPrecision->columnData->pData,
+                 typeGetTypeModFromColInfo(&pPrecision->columnData->info));
 
   int64_t ts = taosGetTimestamp(timePrec);
-  for (int32_t i = 0; i < pInput->numOfRows; ++i) {
+  if (inputNum > 1) {
+    SScalarParam *pFsp = &pInput[0];
+    int64_t       fsp;
+    GET_TYPED_DATA(fsp, int64_t, GET_PARAM_TYPE(pFsp), pFsp->columnData->pData,
+                   typeGetTypeModFromColInfo(&pFsp->columnData->info));
+    int32_t digits = 9;
+    if (timePrec == TSDB_TIME_PRECISION_MILLI) {
+      digits = 3;
+    } else if (timePrec == TSDB_TIME_PRECISION_MICRO) {
+      digits = 6;
+    }
+    int64_t quantum = 1;
+    for (int32_t d = (int32_t)fsp; d < digits; ++d) quantum *= 10;
+    if (quantum > 1) ts -= ts % quantum;
+  }
+  int32_t rows = pPrecision->numOfRows;
+  for (int32_t i = 0; i < rows; ++i) {
     colDataSetInt64(pOutput->columnData, i, &ts);
   }
-  pOutput->numOfRows = pInput->numOfRows;
+  pOutput->numOfRows = rows;
   return TSDB_CODE_SUCCESS;
 }
 
@@ -6753,6 +6787,10 @@ int32_t lengthFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOu
 
 int32_t charLengthFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
   return doLengthFunction(pInput, inputNum, pOutput, tcharlength);
+}
+
+int32_t bitLengthFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  return doLengthFunction(pInput, inputNum, pOutput, tbitlength);
 }
 
 bool getTimePseudoFuncEnv(SFunctionNode *UNUSED_PARAM(pFunc), SFuncExecEnv *pEnv) {

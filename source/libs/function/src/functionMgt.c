@@ -279,7 +279,7 @@ int32_t fmValidateFuncNode(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
     return TSDB_CODE_QRY_INVALID_INPUT;
   }
   int32_t funcType = funcMgtBuiltins[pFunc->funcId].type;
-  if (funcType >= FUNCTION_TYPE_MYSQL_CURDATE && funcType <= FUNCTION_TYPE_MYSQL_YEARWEEK) {
+  if (fmIsMySqlTimeFunc(funcType)) {
     return validateMySqlTimeRuntimeContext(pFunc);
   }
   return TSDB_CODE_SUCCESS;
@@ -309,7 +309,7 @@ int32_t fmValidateFuncInputTypes(int32_t funcId, const int8_t* pTypes, int32_t n
   }
 
   int32_t funcType = funcMgtBuiltins[funcId].type;
-  if (funcType >= FUNCTION_TYPE_MYSQL_CURDATE && funcType <= FUNCTION_TYPE_MYSQL_YEARWEEK) {
+  if (fmIsMySqlTimeFunc(funcType)) {
     if (numOfParams < 3) return TSDB_CODE_FUNC_FUNTION_PARA_NUM;
     if (pTypes[numOfParams - 3] != TSDB_DATA_TYPE_TINYINT ||
         pTypes[numOfParams - 2] != TSDB_DATA_TYPE_TINYINT ||
@@ -338,6 +338,17 @@ int32_t fmValidateFuncInputTypes(int32_t funcId, const int8_t* pTypes, int32_t n
     case FUNCTION_TYPE_TWSUM_LINEAR:
     case FUNCTION_TYPE_TWSUM_LOCF:
       return validateTrailingRuntimeParam(funcId, pTypes, numOfParams, TSDB_DATA_TYPE_TINYINT);
+    case FUNCTION_TYPE_SYSDATE: {
+      int32_t userParams = numOfParams;
+      if (userParams < 1 || pTypes[userParams - 1] != TSDB_DATA_TYPE_TINYINT) {
+        return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+      }
+      --userParams;  // trailing statement precision
+      if (userParams > 0 && pTypes[userParams - 1] == TSDB_DATA_TYPE_NULL) {
+        --userParams;  // leading pseudo column that carries the source row count
+      }
+      return validateBuiltinFuncInputTypes(funcId, pTypes, userParams);
+    }
     case FUNCTION_TYPE_RAND:
       if (numOfParams == 2) {
         return validateTrailingRuntimeParam(funcId, pTypes, numOfParams, TSDB_DATA_TYPE_NULL);
@@ -389,6 +400,11 @@ bool fmSupportsNoTimelineRowOrder(int32_t funcId) {
 }
 
 bool fmIsDateTimeFunc(int32_t funcId) { return isSpecificClassifyFunc(funcId, FUNC_MGT_DATETIME_FUNC); }
+
+// Single predicate for the MySQL time function block; SYSDATE is intentionally outside it.
+bool fmIsMySqlTimeFunc(int32_t funcType) {
+  return funcType >= FUNCTION_TYPE_MYSQL_CURDATE && funcType <= FUNCTION_TYPE_MYSQL_YEARWEEK;
+}
 
 bool fmIsPseudoColumnFunc(int32_t funcId) { return isSpecificClassifyFunc(funcId, FUNC_MGT_PSEUDO_COLUMN_FUNC); }
 

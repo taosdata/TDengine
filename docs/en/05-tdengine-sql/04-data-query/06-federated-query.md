@@ -109,6 +109,16 @@ The plugin package typically has the following structure after extraction:
 - Pure federated queries—that is, queries that read only external data sources without reading local TSDB tables—are not affected by `queryPolicy` and must execute on a qnode. Ensure the cluster has qnodes deployed before use; otherwise, queries return an error.
 - When a query involves local TSDB tables, local scans are handled by the relevant vnodes; for example, virtual table queries with external column references access their associated vnodes.
 
+For example, inspect the dnode and qnode lists first. If no qnode exists and dnode 1 should host it, an administrator can run the following creation statement. Replace the ID with the appropriate dnode ID for the cluster; do not repeat creation when a qnode already exists:
+
+```sql
+SHOW DNODES;
+
+SHOW QNODES;
+
+CREATE QNODE ON DNODE 1;
+```
+
 ### Permissions and Security
 
 Passwords are stored with AES-CBC encryption and masked in display and logs. External source access permissions are controlled by the external database itself: the `USER`, `PASSWORD`, or `api_token` specified when creating an external data source represents the access credentials for that external source, and the external database determines the accessible scope accordingly. Only the root user can manage external data source objects in TDengine. SQL Server external sources support SQL Server Authentication only; Windows integrated authentication, Kerberos, NTLM, and Microsoft Entra ID are not supported. Oracle external sources support database account and password authentication only; operating-system authentication, Kerberos, and other external authentication methods are not supported.
@@ -556,7 +566,7 @@ Refers to regular tables in MySQL / PostgreSQL / SQL Server / Oracle that lack a
 | -------- | --------- | ----------- |
 | Single-table query | **Partially supported** | Supports queries that do not depend on a timeline, such as `COUNT`; external views can be queried directly |
 | Used in virtual tables | **Supports explicit time selection** | When a source object has a column mapped to `TIMESTAMP`, use [`REFERENCE`](../02-ddl/04-virtualtable.md#select-an-external-time-column) to select a time column from an external table or view. Direct external column paths retain the primary-key time column requirement |
-| `JOIN` with timeline tables | **Not supported** | `ON` conditions for external table `JOIN` must include the primary timestamp column; external tables without a timeline have no usable primary timestamp column and cannot be joined on business keys alone |
+| Ordinary `JOIN` with timeline tables | **Supported** | Can join on business keys alone; the `ON` condition does not need to include the primary timestamp column |
 
 When an external table without a primary key is used as input to [TIME_ALIGN](./03-function.md#time_align), it follows view input: interpolation uses the output row order, a `TIMESTAMP` column is not required, and the time range parameter has no effect. An external table with a primary key follows table input.
 
@@ -819,7 +829,7 @@ WHERE meter_id = 1001
 ORDER BY ts
 LIMIT 1000;
 
--- Join two external time-series tables that both have timestamp primary keys (ON must include the primary timestamp column)
+-- Join two external time-series tables by timestamp and device ID
 SELECT m.ts, m.current, a.voltage
 FROM mysql_prod.meters m
 JOIN pg_prod.public.archive_meters a
@@ -882,6 +892,28 @@ ORDER BY ts;
 
 When the external source supports equivalent semantics and the connector supports the corresponding pushdown, the system prefers to execute equivalent computations at the source to reduce data transfer. When the external source lacks equivalent semantics or source-side execution fails, the system reads the necessary raw data and completes computation locally. Execution location affects performance only and does not change the results of successfully completed queries.
 
+#### Timezones in Query Constants
+
+These queries specify the same absolute range: 00:00 to 00:02 on April 1, 2026 in UTC+8, equivalent to 16:00 to 16:02 on the preceding day in UTC. An explicit offset identifies the timezone of a query constant; it does not change how source OPTIONS interpret external time columns:
+
+```sql
+SELECT
+  ts,
+  current
+FROM mysql_prod.power_meters
+WHERE ts >= '2026-04-01T00:00:00+08:00'
+  AND ts < '2026-04-01T00:02:00+08:00'
+ORDER BY ts;
+
+SELECT
+  ts,
+  current
+FROM mysql_prod.power_meters
+WHERE ts >= '2026-03-31T16:00:00Z'
+  AND ts < '2026-03-31T16:02:00Z'
+ORDER BY ts;
+```
+
 ### Feature Limitations
 
 #### TBNAME
@@ -894,7 +926,7 @@ MySQL, PostgreSQL, SQL Server, and Oracle external tables do not support `SELECT
 
 #### JOIN Constraints
 
-Once an external table is referenced in a query, **JOIN `ON` conditions must include a TIMESTAMP column** (for example, `a.ts = b.ts`). You cannot join a local time-series table with a timeline-free external dimension table using business keys alone (such as `meter_id`). For such scenarios, synchronize dimension data into TDengine first, or have the external system provide join results with a timestamp primary key. A two-table JOIN involving external tables whose `ON` condition does not include a TIMESTAMP column returns the error `External source JOIN requires primary timestamp column in ON condition`.
+Ordinary JOINs involving external tables follow the condition rules for ordinary JOINs; the ON condition does not need to include the primary timestamp column. A local time-series table can be joined with an external dimension table without a timeline using business keys alone. ASOF JOIN and Window JOIN still require their respective time-matching conditions and timelines. A successful ordinary JOIN does not guarantee that the result has a valid timeline for subsequent time-series calculations.
 
 #### Column, Tag, and Timestamp Constraints
 
@@ -1135,6 +1167,21 @@ FederatedScan on mysql_prod.power.sensor_data
   Output: rows=1000, width=24
 ```
 
+For a local-sample and external-dimension join, inspect join and external-read costs with the following statement. First prepare the local table and external dimension described under Cross-System Correlation Analysis. Operator names and timings depend on the actual version and execution:
+
+```sql
+EXPLAIN ANALYZE VERBOSE true
+SELECT
+  l.ts,
+  l.meter_id,
+  d.model
+FROM power.meters l
+LEFT JOIN mysql_prod.device_info d
+       ON l.meter_id = d.meter_id
+WHERE l.ts >= '2026-04-01 00:00:00'
+  AND l.ts < '2026-04-02 00:00:00';
+```
+
 ## Error Codes and Troubleshooting
 
 ### External Source Runtime Errors
@@ -1252,7 +1299,24 @@ ORDER BY ts;
 
 ### Cross-System Correlation Analysis
 
-Tables participating in external `JOIN` must have a primary key time column mappable to `TIMESTAMP`, and `ON` conditions must include that time column. For example, you can correlate local TDengine time series with external PostgreSQL time-series archives by timestamp and device identifier:
+An ordinary JOIN can match a local time-series table with an external dimension table by business key. Assume mysql_prod is an existing MySQL source whose database contains device_info, with a unique meter_id and location and model columns. The local power.meters table contains sample columns such as ts, meter_id, and current. This query retains local samples and appends device attributes. Unmatched attributes are NULL; the dimension table does not need a timestamp column:
+
+```sql
+SELECT
+  l.ts,
+  l.meter_id,
+  l.current,
+  d.location,
+  d.model
+FROM power.meters l
+LEFT JOIN mysql_prod.device_info d
+       ON l.meter_id = d.meter_id
+WHERE l.ts >= '2026-04-01 00:00:00'
+  AND l.ts < '2026-04-02 00:00:00'
+ORDER BY l.ts, l.meter_id;
+```
+
+When both inputs are time-series data, they can also be joined by timestamp and device ID. For example, correlate local TDengine time series with external PostgreSQL time-series archives:
 
 ```sql
 SELECT l.meter_id,
