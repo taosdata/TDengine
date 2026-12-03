@@ -1137,11 +1137,6 @@ static void checkForVgroupSplitOrTransform(SMnode *pMnode, SMqConsumerObj *pCons
   }
 }
 
-static bool isOffLine(int32_t hbStatus, int32_t pollStatus, SMqConsumerObj *pConsumer) {
-  return hbStatus * tsMqRebalanceInterval * 1000 >= pConsumer->sessionTimeoutMs ||
-               pollStatus * tsMqRebalanceInterval * 1000 >= pConsumer->maxPollIntervalMs;
-}
-
 static int32_t checkOneConsumer(SMqConsumerObj *pConsumer, SMnode *pMnode, SRpcMsg *pMsg, SHashObj *rebSubHash,
                                 SHashObj *rebSubKeyHash) {
   int32_t code = 0;
@@ -1162,7 +1157,7 @@ static int32_t checkOneConsumer(SMqConsumerObj *pConsumer, SMnode *pMnode, SRpcM
     if (taosArrayGetSize(pConsumer->currentTopics) == 0) {  // unsubscribe or close
       MND_TMQ_RETURN_CHECK(
           mndSendConsumerMsg(pMnode, pConsumer->consumerId, TDMT_MND_TMQ_LOST_CONSUMER_CLEAR, &pMsg->info));
-    } else if (isOffLine(hbStatus, pollStatus, pConsumer)) {
+    } else if (mndConsumerIsOffLine(hbStatus, pollStatus, pConsumer)) {
       mInfo("tmq rebalance for consumer:0x%" PRIx64 " status:%d(%s), sub-time:%" PRId64 ", createTime:%" PRId64
             ", hb lost cnt:%d, or long time no poll cnt:%d",
             pConsumer->consumerId, status, mndConsumerStatusName(status), pConsumer->subscribeTime,
@@ -1171,7 +1166,7 @@ static int32_t checkOneConsumer(SMqConsumerObj *pConsumer, SMnode *pMnode, SRpcM
     } else {
       checkForVgroupSplitOrTransform(pMnode, pConsumer, rebSubHash, rebSubKeyHash);
     }
-  } else if (status == MQ_CONSUMER_STATUS_REBALANCE && !isOffLine(hbStatus, pollStatus, pConsumer)) {
+  } else if (status == MQ_CONSUMER_STATUS_REBALANCE && !mndConsumerIsOffLine(hbStatus, pollStatus, pConsumer)) {
     MND_TMQ_RETURN_CHECK(buildRebInfo(rebSubHash, pConsumer->rebNewTopics, 1, pConsumer));
     MND_TMQ_RETURN_CHECK(buildRebInfo(rebSubHash, pConsumer->rebRemovedTopics, 0, pConsumer));
   } else {
