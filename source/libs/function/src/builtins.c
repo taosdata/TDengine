@@ -1731,16 +1731,21 @@ static int32_t translateOutFirstIn(SFunctionNode* pFunc, char* pErrBuf, int32_t 
 static int32_t translatePlaceHolderPseudoColumn(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
   // pseudo column do not need to check parameters
   switch (pFunc->funcType) {
+    case FUNCTION_TYPE_TLOCALTIME:
+    case FUNCTION_TYPE_TIDLESTART:
+    case FUNCTION_TYPE_TIDLEEND:
+      if (pFunc->dual) {
+        // Source-less expressions consume the trigger's wall clock in nanoseconds.
+        pFunc->node.resType.precision = TSDB_TIME_PRECISION_NANO;
+      }
+      // fall through
     case FUNCTION_TYPE_TPREV_TS:
     case FUNCTION_TYPE_TCURRENT_TS:
     case FUNCTION_TYPE_TNEXT_TS:
     case FUNCTION_TYPE_TWSTART:
     case FUNCTION_TYPE_TWEND:
     case FUNCTION_TYPE_TPREV_WSTART:
-    case FUNCTION_TYPE_TPREV_WEND:
-    case FUNCTION_TYPE_TLOCALTIME:
-    case FUNCTION_TYPE_TIDLESTART:
-    case FUNCTION_TYPE_TIDLEEND: {
+    case FUNCTION_TYPE_TPREV_WEND: {
       pFunc->node.resType = (SDataType){.bytes = tDataTypes[TSDB_DATA_TYPE_TIMESTAMP].bytes,
                                         .type = TSDB_DATA_TYPE_TIMESTAMP,
                                         .precision = pFunc->node.resType.precision};
@@ -2623,7 +2628,8 @@ static int32_t translateToIso8601(SFunctionNode* pFunc, char* pErrBuf, int32_t l
 static int32_t translateToUnixtimestamp(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
   FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
   SNode* pParam = nodesListGetNode(pFunc->pParameterList, 0);
-  if (QUERY_NODE_FUNCTION == nodeType(pParam)) {
+  // A source-less stream retains its statement clock as a TIMESTAMP expression.
+  if (!pFunc->dual && QUERY_NODE_FUNCTION == nodeType(pParam)) {
     int32_t funcType = ((SFunctionNode*)pParam)->funcType;
     if (FUNCTION_TYPE_NOW == funcType || FUNCTION_TYPE_TODAY == funcType) {
       return invaildFuncParaTypeErrMsg(pErrBuf, len, pFunc->functionName);
