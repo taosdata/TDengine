@@ -170,6 +170,7 @@ typedef enum {
   TRN_CONFLICT_ARBGROUP = 6,
   TRN_CONFLICT_TSMA = 7,
   TRN_CONFLICT_ROLE = 8,
+  TRN_CONFLICT_XNODE_RDB = 9,
 } ETrnConflct;
 
 typedef enum {
