@@ -81,6 +81,18 @@ int32_t mmProcessCreateReq(const SMgmtInputOpt *pInput, SRpcMsg *pMsg) {
     return code;
   }
 
+  // A local mnode.json that is already deployed (e.g. learner promoted to voter) records the real format of the
+  // local sdb.data. The request carries the leader's flag, which may differ; keep the local flag so that
+  // mnode.json and sdb.data stay consistent.
+  SMnodeOpt localOpt = {0};
+  if (mmReadFile(pInput->path, &localOpt) == 0 && localOpt.deploy) {
+    if (localOpt.encrypted != option.encrypted) {
+      dGInfo("keep local sdb.data encrypted flag:%d, ignore flag:%d in create mnode req", localOpt.encrypted,
+             option.encrypted);
+    }
+    option.encrypted = localOpt.encrypted;
+  }
+
   if ((code = mmWriteFile(pInput->path, &option)) != 0) {
     dGError("failed to write mnode file since %s", tstrerror(code));
     return code;
