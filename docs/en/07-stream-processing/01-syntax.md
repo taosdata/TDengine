@@ -651,6 +651,16 @@ A computation task is the calculation executed by the stream after an event is t
 - Each trigger group’s computation results are written into the same output table (subtable or regular table) for that group: If the query also contains a GROUP BY clause, records with the same primary key in the grouped results will overwrite each other. If grouping is required, it is recommended to define a composite primary key for the output table.
 - **Table functions are not supported in computation tasks**: A `TABLE(...)` table function cannot be used in the `FROM` clause of a computation task.
 
+A computation query can omit `FROM` when it uses only constants and placeholders available for the trigger. For example, suppose `src` has a timestamp column `ts` and a state column `phase`. The stream below uses `FROM src` to detect state changes. Each time a state window closes, the computation query returns one row with the window start time and the integer `1`, regardless of how many source rows the window contains.
+
+```sql
+CREATE STREAM phase_marker STATE_WINDOW(phase) FROM src
+  STREAM_OPTIONS(EVENT_TYPE(WINDOW_CLOSE)) INTO phase_events
+  AS SELECT _twstart + 0s AS output_timestamp, CAST(1 AS INT) AS flag;
+```
+
+Adding `WHERE 1 = 0` to this computation query gives zero rows. A condition that references a source column, such as `WHERE ts > _twstart`, requires a `FROM` clause in the computation query. Stream computation queries that omit `FROM` do not support `CLIENT_VERSION()`, `CURRENT_USER()`, `SERVER_STATUS()`, `SERVER_VERSION()`, or `DATABASE()`.
+
 #### Placeholders
 
 When performing calculations, you may need to use contextual information from the trigger event. In SQL statements, these are represented as placeholders, which are replaced with constant values at execution time for each calculation. Placeholders include:

@@ -2101,6 +2101,14 @@ int32_t doGenerateSourceData(SOperatorInfo* pOperator) {
   SCorrelationWaitHooks wait = {0};
   const SCorrelationEvalContext* pCorrelation = initTaskCorrelationEvalContext(pTaskInfo, &correlation, &wait);
 
+  SStreamRuntimeFuncInfo* pStream = GET_STM_RTINFO(pTaskInfo);
+  SScalarExtraInfo        scalarExtra = gTaskScalarExtra;
+  scalarExtra.pStreamInfo = pStream;
+  scalarExtra.pStreamRange = NULL;
+  scalarExtra.pTaskInfo = pTaskInfo;
+  scalarExtra.isTaskKilled = isTaskKilled;
+  scalarExtra.pCorrelation = pCorrelation;
+
   int32_t code = blockDataEnsureCapacity(pRes, pOperator->resultInfo.capacity);
   if (code) {
     return code;
@@ -2129,20 +2137,19 @@ int32_t doGenerateSourceData(SOperatorInfo* pOperator) {
 
       // UDF scalar functions will be calculated here, for example, select foo(n) from (select 1 n).
       // UDF aggregate functions will be handled in agg operator.
-      if (fmIsScalarFunc(pfCtx->functionId)) {
+      SScalarFuncExecFuncs scalarFuncs = {0};
+      if (fmIsScalarFunc(pfCtx->functionId) ||
+          (pStream && fmGetScalarFuncExecFuncs(pfCtx->functionId, &scalarFuncs) == TSDB_CODE_SUCCESS &&
+           scalarFuncs.process != NULL)) {
         SArray* pBlockList = taosArrayInit(4, POINTER_BYTES);
         if (pBlockList == NULL) {
           return terrno;
         }
 
         SNode* pFunction = (SNode*)pExpr[k].pExpr->_function.pFunctNode;
-        bool hasCorrelation = NULL != pCorrelation && nodesExprHasCorrelation(pFunction);
         SSDataBlock virtualInput = {0};
-        SSDataBlock* pInput = pRes;
-        if (hasCorrelation) {
-          virtualInput.info.rows = 1;
-          pInput = &virtualInput;
-        }
+        virtualInput.info.rows = 1;
+        SSDataBlock* pInput = &virtualInput;
         void* px = taosArrayPush(pBlockList, &pInput);
         if (px == NULL) {
           return terrno;
@@ -2156,14 +2163,7 @@ int32_t doGenerateSourceData(SOperatorInfo* pOperator) {
         SColumnInfoData  idata = {.info = pResColData->info, .hasNull = true};
 
         SScalarParam dest = {.columnData = &idata};
-        gTaskScalarExtra.pStreamInfo  = GET_STM_RTINFO(pOperator->pTaskInfo);
-        gTaskScalarExtra.pStreamRange = NULL;
-        gTaskScalarExtra.pTaskInfo    = pOperator->pTaskInfo;
-        gTaskScalarExtra.isTaskKilled = isTaskKilled;
-        SScalarExtraInfo scalarExtra = gTaskScalarExtra;
-        scalarExtra.pCorrelation = pCorrelation;
-        code = scalarCalculate(pFunction, pBlockList, &dest,
-                               hasCorrelation ? &scalarExtra : &gTaskScalarExtra);
+        code = scalarCalculate(pFunction, pBlockList, &dest, &scalarExtra);
         if (code != TSDB_CODE_SUCCESS) {
           taosArrayDestroy(pBlockList);
           return code;
@@ -2186,10 +2186,7 @@ int32_t doGenerateSourceData(SOperatorInfo* pOperator) {
         return TSDB_CODE_OPS_NOT_SUPPORT;
       }
     } else if (pExpr[k].pExpr->nodeType == QUERY_NODE_OPERATOR) {
-      SScalarExtraInfo scalarExtra = gTaskScalarExtra;
-      scalarExtra.pCorrelation = pCorrelation;
-      TAOS_CHECK_RETURN(projectApplyOperator(&pExpr[k], pRes, NULL, outputSlotId, NULL, false,
-                                             &gTaskScalarExtra, NULL == pCorrelation ? NULL : &scalarExtra));
+      TAOS_CHECK_RETURN(projectApplyOperator(&pExpr[k], pRes, NULL, outputSlotId, NULL, false, pStream, &scalarExtra));
     } else {
       qError("%s: unsupported expression node type at line %d, since %s", __func__, __LINE__, tstrerror(TSDB_CODE_OPS_NOT_SUPPORT));
       return TSDB_CODE_OPS_NOT_SUPPORT;
