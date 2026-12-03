@@ -20,6 +20,9 @@ Currently, TDengine supports data publishing to the following mainstream platfor
 - **Parquet**<br />
    TDengine can export the result of a read-only SQL query to a single Parquet file on the taosX server node. This is suitable for offline analysis, file-based exchange, and downstream systems that consume Parquet files.
 
+- **Relational Database**<br />
+   TDengine can write subscription results into one [MySQL](./05-MySQL.md), [PostgreSQL](./06-PostgreSQL.md), or [SQL Server](./07-SQL-Server.md) table. taosX creates the target table, writes idempotently by primary key, and commits the consumer position only after the write succeeds. This suits downstream systems such as reports and business applications that use relational databases.
+
 Through the data publishing feature, TDengine achieves deep integration with mainstream stream processing and message queue systems, helping users build flexible and efficient data distribution and processing architectures. Whether for IoT data collection, real-time monitoring, or big data analytics, this feature enables efficient data flow and value extraction.
 
 For detailed configuration methods, usage steps, and precautions, please refer to the following sections.
