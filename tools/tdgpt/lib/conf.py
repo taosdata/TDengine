@@ -46,7 +46,6 @@ DEFAULT_MAX_CONCURRENT_REQUESTS = 8
 DEFAULT_MAX_QUEUED_REQUESTS = 32
 DEFAULT_QUEUE_WAIT_RATIO = 0.9
 DEFAULT_QUEUE_WAIT_MIN = 5.0
-DEFAULT_QUEUE_WAIT_MAX = 300.0
 DEFAULT_CALLER_TIMEOUT = 60
 
 # Head-room the shipped config keeps beyond the concurrency cap and the queue, for the
@@ -262,10 +261,6 @@ class Configure:
         val = self._conf.get("queue_wait_min", DEFAULT_QUEUE_WAIT_MIN)
         return to_float(val, "queue_wait_min")
 
-    def get_queue_wait_max(self) -> float:
-        val = self._conf.get("queue_wait_max", DEFAULT_QUEUE_WAIT_MAX)
-        return to_float(val, "queue_wait_max")
-
     def get_caller_default_timeout(self) -> int:
         return self._get_int_setting("caller_default_timeout", DEFAULT_CALLER_TIMEOUT)
 
@@ -299,11 +294,9 @@ class Configure:
             raise ValueError(f"queue_wait_ratio must be between 0 and 1, got: {ratio}")
 
         wait_min = self.get_queue_wait_min()
-        wait_max = self.get_queue_wait_max()
-        if not 0 <= wait_min <= wait_max <= ANALY_MAX_TIMEOUT:
+        if not 0 <= wait_min <= ANALY_MAX_TIMEOUT:
             raise ValueError(
-                "expected 0 <= queue_wait_min <= queue_wait_max <= "
-                f"{ANALY_MAX_TIMEOUT}, got: {wait_min} and {wait_max}"
+                f"expected 0 <= queue_wait_min <= {ANALY_MAX_TIMEOUT}, got: {wait_min}"
             )
 
         caller_timeout = self.get_caller_default_timeout()
@@ -323,7 +316,6 @@ class Configure:
             "max_queued_requests",
             "queue_wait_ratio",
             "queue_wait_min",
-            "queue_wait_max",
             "caller_default_timeout",
             "limit_reserve_threads",
             "queue_wait_timeout",

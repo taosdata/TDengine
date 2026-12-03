@@ -172,11 +172,10 @@ Anode 的分析接口支持并发准入控制，默认关闭。开启后，同�
 | `max_queued_requests` | `32` | 等待队列深度，每个排队请求占用一个线程及其请求体 |
 | `queue_wait_ratio` | `0.9` | 排队等待时间占调用方超时时间的比例 |
 | `queue_wait_min` | `5` | 排队等待时间下限，单位秒 |
-| `queue_wait_max` | `300` | 排队等待时间上限，单位秒 |
 | `caller_default_timeout` | `60` | 调用方未指定 `timeout` 时采用的超时时间，单位秒，需与 `taosd` 侧的 `ANALY_DEFAULT_TIMEOUT` 一致 |
 | `limit_reserve_threads` | `2` | 在并发上限与队列容量之外预留的线程数 |
 
-排队等待时间由调用方自身的超时时间推导：请求选项中的 `timeout`（未指定时使用 `caller_default_timeout`）乘以 `queue_wait_ratio`，并限制在 `[queue_wait_min, queue_wait_max]` 区间内。调用方超时时间不大于 `queue_wait_min` 时，请求不进入队列，直接返回错误。`timeout` 的用法参见 [常见问题](./07-faq.md)。
+排队等待时间由调用方自身的超时时间推导：请求选项中的 `timeout`（未指定时使用 `caller_default_timeout`）乘以 `queue_wait_ratio`。等待上限同样由调用方决定，最多为 1200 × `queue_wait_ratio`（默认 0.9 时为 1080 秒），因此无需单独设置上限。`timeout` 超出 1–1200 秒范围或无法解析时，同样使用 `caller_default_timeout`。调用方超时时间不大于 `queue_wait_min` 时请求不进入队列：有空闲槽位则立即执行，所有槽位都在执行时才返回 `BUDGET_TOO_SMALL`。`timeout` 的用法参见 [常见问题](./07-faq.md)。
 
 线程数按下列规则推导，Windows 复用同一结果：
 
@@ -187,6 +186,8 @@ threads = max_concurrent_requests + max_queued_requests + limit_reserve_threads
 threads = max(multiprocessing.cpu_count() // 8 + 1, 2)
 ```
 
+线程池跟随实际生效的开关值，包括 `TDGPT_REQUEST_LIMITER` 覆盖：Gunicorn 在启动时读取配置文件，因此由该文件自行解析这个环境变量。若线程池按关闭状态推导，其值会小于 `max_concurrent_requests`，此时准入控制将无法拒绝任何请求。升级安装后，请先将 `taosanode.config.py.new` 合并到 `/etc/taos/taosanode.config.py`：安装脚本在已有配置文件时不会覆盖它，只会把新文件写成 `.new`，合并之前配置文件不会解析 `TDGPT_REQUEST_LIMITER`，线程池仍按关闭状态推导。
+
 由于 Gunicorn 以多个工作进程运行，服务级并发上限为 `workers × max_concurrent_requests`，服务级队列容量为 `workers × max_queued_requests`。
 
 准入控制拒绝请求时返回 HTTP `503`，响应体包含 `msg`、`rows` 和 `reason` 字段，响应头带有 `Retry-After`：
@@ -194,10 +195,10 @@ threads = max(multiprocessing.cpu_count() // 8 + 1, 2)
 | `reason` | 触发条件 | `Retry-After` |
 | --- | --- | --- |
 | `QUEUE_FULL` | 等待队列已满，未进入排队 | `5` |
-| `QUEUE_TIMEOUT` | 排队时间达到等待上限 | 等待上限的秒数 |
-| `BUDGET_TOO_SMALL` | 调用方超时时间不大于 `queue_wait_min` | `5` |
+| `QUEUE_TIMEOUT` | 排队时间达到等待上限 | 等待上限的秒数，最多 `60` |
+| `BUDGET_TOO_SMALL` | 调用方超时时间不大于 `queue_wait_min`，且所有槽位都在执行 | `5` |
 
-需要临时关闭准入控制而不修改配置文件时，可在启动 `taosanoded` 前设置环境变量 `TDGPT_REQUEST_LIMITER=off`；设置为 `on` 则在配置文件关闭时强制开启。服务启动日志会记录准入控制是否开启，关闭时还会列出不再生效的准入控制配置项。
+需要临时关闭准入控制而不修改配置文件时，可在启动 `taosanoded` 前设置环境变量 `TDGPT_REQUEST_LIMITER=off`；设置为 `on` 则在配置文件关闭时强制开启，并按准入控制规模重新计算线程数。服务启动日志会记录准入控制是否开启，关闭时还会列出不再生效的准入控制配置项。
 
 #### 提示
 
