@@ -236,6 +236,7 @@ typedef struct SMJoinMergeCtx {
   bool                hashCan;
   bool                midRemains;
   bool                nmatchRemains;
+  bool                lastEqTsValid;
   SSDataBlock*        midBlk;
   int64_t             lastEqTs;
   SMJoinGrpRows       probeNEqGrp;
@@ -294,6 +295,7 @@ typedef struct SMJoinWindowCtx {
   joinMoveWin                moveWinBeginFp;
   joinMoveWin                moveWinEndFp;
   bool                       eqPostDone;
+  bool                       lastAsofEqTsValid;
   int64_t                    lastTs;
   SMJoinGrpRows              probeGrp;
   SMJoinGrpRows              buildGrp;
@@ -494,7 +496,6 @@ bool mJoinRetrieveBlk(SMJoinOperatorInfo* pJoin, int32_t* pIdx, SSDataBlock** pp
 void mJoinSetDone(SOperatorInfo* pOperator);
 bool mJoinIsDone(SOperatorInfo* pOperator);
 int32_t mJoinCopyKeyColsDataToBuf(SMJoinTableCtx* pTable, int32_t rowIdx, size_t *pBufLen, bool* pNullKey);
-int32_t mJoinBuildEqGroups(SMJoinTableCtx* pTable, int64_t timestamp, bool* wholeBlk, bool restart);
 int32_t mJoinRetrieveEqGrpRows(SMJoinOperatorInfo* pJoin, SMJoinTableCtx* pTable, int64_t timestamp);
 int32_t mJoinCreateFullBuildTbHash(SMJoinOperatorInfo* pJoin, SMJoinTableCtx* pTable);
 int32_t mJoinCreateBuildTbHash(SMJoinOperatorInfo* pJoin, SMJoinTableCtx* pTable);
