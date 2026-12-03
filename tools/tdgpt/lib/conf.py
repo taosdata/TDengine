@@ -20,6 +20,7 @@ import logging
 import os.path
 import platform
 from pathlib import Path
+from typing import Optional
 
 from lib.custom_algorithms import custom_directory
 from lib.util import to_float, to_int
@@ -134,6 +135,10 @@ class Configure:
             "tsfm_resource_exec_timeout": 120,
             "tsfm_query_exec_timeout": 120,
             "tsfm_model_start_timeout": 300,
+            "tls_enabled": False,
+            "tls_cert_file": None,
+            "tls_key_file": None,
+            "tls_ca_file": None,
         }
 
     def _get_default_conf_linux(self):
@@ -155,6 +160,10 @@ class Configure:
             "tsfm_resource_exec_timeout": 120,
             "tsfm_query_exec_timeout": 120,
             "tsfm_model_start_timeout": 300,
+            "tls_enabled": False,
+            "tls_cert_file": None,
+            "tls_key_file": None,
+            "tls_ca_file": None,
         }
 
     def _get_default_conf(self) -> dict:
@@ -348,6 +357,47 @@ class Configure:
     def get_img_dir(self) -> str:
         return self._conf["img_dir"]
 
+    def get_tls_enabled(self) -> bool:
+        return self._conf.get('tls_enabled', False)
+
+    def get_tls_cert_file(self) -> Optional[str]:
+        return self._conf.get('tls_cert_file')
+
+    def get_tls_key_file(self) -> Optional[str]:
+        return self._conf.get('tls_key_file')
+
+    def get_tls_ca_file(self) -> Optional[str]:
+        return self._conf.get('tls_ca_file')
+
+    def get_tls_config(self) -> dict:
+        return {
+            'enabled': self._conf.get('tls_enabled', False),
+            'cert_file': self._conf.get('tls_cert_file'),
+            'key_file': self._conf.get('tls_key_file'),
+            'ca_file': self._conf.get('tls_ca_file'),
+        }
+
+    def override_tls(
+        self,
+        enabled: Optional[bool] = None,
+        cert_file: Optional[str] = None,
+        key_file: Optional[str] = None,
+        ca_file: Optional[str] = None,
+    ):
+        """Override TLS settings with command line values.
+
+        ``None`` means the option was not given on the command line, so the value
+        loaded from the config file is kept.
+        """
+        if enabled is not None:
+            self._conf['tls_enabled'] = bool(enabled)
+        if cert_file is not None:
+            self._conf['tls_cert_file'] = cert_file
+        if key_file is not None:
+            self._conf['tls_key_file'] = key_file
+        if ca_file is not None:
+            self._conf['tls_ca_file'] = ca_file
+
     def reload(self):
         """load the info from config file"""
         spec = importlib.util.spec_from_file_location("gunicorn_config", self.path)
@@ -396,6 +446,12 @@ class Configure:
             if port.isdigit():
                 self._conf["port"] = int(port)
             conf_vars.pop("bind")
+
+        tls_params = ['tls_enabled', 'tls_cert_file', 'tls_key_file', 'tls_ca_file']
+        for param in tls_params:
+            if param in conf_vars:
+                self._conf[param] = conf_vars[param]
+                conf_vars.pop(param)
 
         self.custom_algo_explicit = "custom_algo_dir" in conf_vars
         self._conf.update(conf_vars)

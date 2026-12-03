@@ -17,6 +17,7 @@
 
 import os
 import os.path
+import ssl
 import sys
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)) + "/../")
@@ -585,6 +586,32 @@ def handle_get_all_operations_stream_req():
     return get_all_operations_stream(request)
 
 
+def _create_ssl_context(conf):
+    """Build the server SSL context from the effective TLS configuration.
+
+    Returns ``None`` when TLS is disabled. A TLS configuration that cannot be
+    used raises instead of silently downgrading the server to plain HTTP.
+    """
+    if not conf.get_tls_enabled():
+        return None
+
+    cert_file = conf.get_tls_cert_file()
+    key_file = conf.get_tls_key_file()
+    ca_file = conf.get_tls_ca_file()
+    if not cert_file or not key_file:
+        raise RuntimeError(
+            "TLS is enabled but tls_cert_file/tls_key_file are not configured"
+        )
+
+    ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ssl_context.load_cert_chain(cert_file, key_file)
+    if ca_file:
+        # A CA file turns on client certificate verification (mTLS).
+        ssl_context.load_verify_locations(ca_file)
+        ssl_context.verify_mode = ssl.CERT_REQUIRED
+    return ssl_context
+
+
 if __name__ == "__main__":
     # Parse args before initializing so the correct config file is used from
     # the start; services are loaded only once, with the final configuration.
@@ -599,10 +626,31 @@ if __name__ == "__main__":
 
     # Run development server
     conf = Configure.get_instance()
-    host, port = conf.get_server_bind()
-    AppLogger.info("Starting development server on %s:%d", host, port)
 
-    app.run(host=host, port=port)
+    # Command line TLS options take precedence over the config file, as stated in
+    # TLS_SETUP.md. Supplying any of them implies TLS is requested.
+    if args.tls_enabled or args.tls_cert_file or args.tls_key_file or args.tls_ca_file:
+        conf.override_tls(
+            enabled=True,
+            cert_file=args.tls_cert_file,
+            key_file=args.tls_key_file,
+            ca_file=args.tls_ca_file,
+        )
+
+    host, port = conf.get_server_bind()
+
+    try:
+        ssl_context = _create_ssl_context(conf)
+    except Exception as e:
+        AppLogger.error("Failed to set up TLS: %s", str(e))
+        raise
+
+    if ssl_context is None:
+        AppLogger.info("Starting development server on %s:%d", host, port)
+    else:
+        AppLogger.info("TLS enabled. Starting development server on %s:%d", host, port)
+
+    app.run(host=host, port=port, ssl_context=ssl_context)
 else:
     # Initialize on module import when used as a WSGI module (e.g. gunicorn).
     # When running as __main__, initialization is deferred until after argument
