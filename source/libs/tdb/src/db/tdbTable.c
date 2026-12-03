@@ -315,9 +315,14 @@ int tdbTbcMoveToNext(TBC *pTbc) {
   return tdbBtcMoveToNext(&pTbc->btc);
 }
 
-int tdbTbcMoveToPrev(TBC *pTbc) { return tdbBtcMoveToPrev(&pTbc->btc); }
+int tdbTbcMoveToPrev(TBC *pTbc) {
+  TD_SEAM_RET(tdbTbcMoveToPrev, int32_t (*)(TBC *), (pTbc));
+  return tdbBtcMoveToPrev(&pTbc->btc);
+}
 
 int tdbTbcGet(TBC *pTbc, const void **ppKey, int *pkLen, const void **ppVal, int *pvLen) {
+  TD_SEAM_RET(tdbTbcGet, int32_t (*)(TBC *, const void **, int *, const void **, int *),
+              (pTbc, ppKey, pkLen, ppVal, pvLen));
   return tdbBtcGet(&pTbc->btc, ppKey, pkLen, ppVal, pvLen);
 }
 

@@ -27,7 +27,9 @@ import pytest
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 import lib.app as app_module
+import lib.request_limiter as limiter_module
 from lib.app import app
+from lib.conf import ANALY_MAX_TIMEOUT
 from lib.request_limiter import RequestLimiter
 
 
@@ -40,7 +42,6 @@ class _StubConf:
         self,
         ratio=0.9,
         wait_min=5.0,
-        wait_max=300.0,
         caller_default=60,
         legacy=None,
         enabled=True,
@@ -51,7 +52,6 @@ class _StubConf:
     ):
         self._ratio = ratio
         self._wait_min = wait_min
-        self._wait_max = wait_max
         self._caller_default = caller_default
         self._legacy = legacy
         self._enabled = enabled
@@ -89,9 +89,6 @@ class _StubConf:
 
     def get_queue_wait_min(self):
         return self._wait_min
-
-    def get_queue_wait_max(self):
-        return self._wait_max
 
     def get_legacy_queue_wait_timeout(self):
         return self._legacy
@@ -151,7 +148,7 @@ def test_queue_full_rejection_reports_no_wait(caplog):
 
 def test_wait_timeout_rejection_reports_the_spent_budget(caplog):
     """A request that waited the whole budget is not told to retry in 5s."""
-    tight = _StubConf(caller_default=1, wait_min=0.0, wait_max=1.0)
+    tight = _StubConf(caller_default=1, wait_min=0.0)
     with _client_with_limiter(max_concurrent=1, max_queued=1, wait=0, conf=tight) as client:
         assert app_module._request_limiter.acquire()
         try:
@@ -166,16 +163,55 @@ def test_wait_timeout_rejection_reports_the_spent_budget(caplog):
     assert "after waiting 0.9s" in caplog.text
 
 
-def test_budget_too_small_is_rejected_without_queueing():
-    """A caller that allows less than the queue floor is told so immediately."""
+def test_small_budget_is_admitted_when_a_slot_is_free():
+    """A caller that cannot wait still runs while nothing else is running."""
     with _client_with_limiter(max_concurrent=1, max_queued=8, wait=1) as client:
         resp = client.post("/series-diagnosis", json={"algo": "mad", "data": [], "option": "timeout=3"})
-        queued = app_module._request_limiter.snapshot()["queued"]
+        in_flight = app_module._request_limiter.snapshot()["in_flight"]
+
+    assert resp.status_code == 200
+    assert resp.json.get("reason") is None
+    # The slot is released by the teardown hook, so a free slot must not leak a lease.
+    assert in_flight == 0
+
+
+def test_budget_too_small_is_rejected_when_every_slot_is_busy(caplog):
+    """Only a caller that cannot queue and finds no free slot is refused outright."""
+    with _client_with_limiter(max_concurrent=1, max_queued=8, wait=1) as client:
+        assert app_module._request_limiter.acquire()
+        try:
+            with caplog.at_level(logging.WARNING):
+                resp = client.post("/series-diagnosis", json={"algo": "mad", "data": [], "option": "timeout=3"})
+            queued = app_module._request_limiter.snapshot()["queued"]
+        finally:
+            app_module._request_limiter.release()
 
     assert resp.status_code == 503
     assert resp.headers["Retry-After"] == "5"
     assert resp.json["reason"] == "BUDGET_TOO_SMALL"
     assert queued == 0
+    assert "every slot is busy" in caplog.text
+
+
+def test_out_of_range_caller_timeout_is_not_rejected_as_too_small():
+    """taosd reads timeout=0 as the default, so it must not become a sub-floor budget."""
+    with _client_with_limiter(max_concurrent=1, max_queued=8, wait=1) as client:
+        resp = client.post("/series-diagnosis", json={"algo": "mad", "data": [], "option": "timeout=0"})
+
+    assert resp.status_code == 200
+    assert resp.json["rows"] == -1
+    assert resp.json["msg"] == "missing required field: data"
+
+
+@pytest.mark.parametrize("option", [{"timeout": "120"}, ["timeout=120"], 120, 120.5, True])
+def test_non_string_option_is_reported_by_the_handler_not_the_limiter(option):
+    """The limiter must not turn a payload the handler can explain into an HTTP 500."""
+    with _client_with_limiter(max_concurrent=1, max_queued=8, wait=1) as client:
+        resp = client.post("/series-diagnosis", json={"algo": "mad", "data": [[0]], "option": option})
+
+    assert resp.status_code == 200
+    assert resp.json["rows"] == -1
+    assert resp.json["msg"] == "option must be a string"
 
 
 @pytest.mark.parametrize(
@@ -185,15 +221,31 @@ def test_budget_too_small_is_rejected_without_queueing():
         ({}, 60),
         ({"option": "algo=mad"}, 60),
         ({"option": "algo=mad,timeout=120"}, 120),
-        ({"option": "algo=mad,timeout=999999"}, 1200),
-        ({"option": "algo=mad,timeout=0"}, 1),
+        ({"option": "algo=mad,timeout=1200"}, 1200),
+        # taosd falls back to ANALY_DEFAULT_TIMEOUT outside 1..ANALY_MAX_TIMEOUT, so
+        # these must not be clamped into a short or a very long budget.
+        ({"option": "algo=mad,timeout=999999"}, 60),
+        ({"option": "algo=mad,timeout=1201"}, 60),
+        ({"option": "algo=mad,timeout=0"}, 60),
+        ({"option": "algo=mad,timeout=-5"}, 60),
+        # strtoll stops at the first unusable character, so 1.5 is the same 1 taosd uses.
+        ({"option": "algo=mad,timeout=1.5"}, 1),
         ({"option": "algo=mad,timeout=abc"}, 60),
         ({"option": "algo=mad,timeout=true"}, 60),
+        # parse_options splits a string, so a non-string option must not raise before
+        # the handler can reject the payload on its own terms.
+        ({"option": {"timeout": "120"}}, 60),
+        ({"option": ["timeout=120"]}, 60),
+        ({"option": 120}, 60),
+        ({"option": 120.5}, 60),
+        ({"option": True}, 60),
     ],
 )
 def test_caller_budget_is_read_from_the_option_string(payload, expected):
     """The budget only decides queueing, so a bad value falls back instead of failing."""
-    assert app_module._caller_budget(_StubConf(), payload) == expected
+    option = payload.get("option") if isinstance(payload, dict) else None
+
+    assert limiter_module.caller_budget(option, 60, ANALY_MAX_TIMEOUT) == expected
 
 
 @pytest.mark.parametrize(
@@ -202,22 +254,40 @@ def test_caller_budget_is_read_from_the_option_string(payload, expected):
         (60, 54.0),
         (10, 9.0),
         (120, 108.0),
-        (1200, 300.0),
-        (1, 1.0),
+        (1200, 1080.0),
+        (6, 5.4),
+        # At or below the floor the caller may not queue at all, so it gets no budget.
+        (5, None),
+        (1, None),
     ],
 )
 def test_wait_budget_follows_the_caller_budget(caller_budget, expected):
-    assert app_module._wait_budget(_StubConf(), caller_budget) == pytest.approx(expected)
+    budget = limiter_module.wait_budget(caller_budget, 0.9, 5.0)
 
-
-def test_wait_budget_never_exceeds_the_caller_budget():
-    """The floor must not hand out more patience than the caller declared."""
-    assert app_module._wait_budget(_StubConf(caller_default=1), 1) == pytest.approx(1.0)
+    if expected is None:
+        assert budget is None
+    else:
+        assert budget == pytest.approx(expected)
 
 
 def test_legacy_queue_wait_timeout_caps_the_budget():
-    assert app_module._wait_budget(_StubConf(legacy=30.0), 60) == pytest.approx(30.0)
-    assert app_module._wait_budget(_StubConf(legacy=10.0), 60) == pytest.approx(10.0)
+    assert limiter_module.wait_budget(60, 0.9, 5.0, 30.0) == pytest.approx(30.0)
+    assert limiter_module.wait_budget(60, 0.9, 5.0, 10.0) == pytest.approx(10.0)
+
+
+@pytest.mark.parametrize(
+    "wait_budget,expected",
+    [
+        (0.0, "1"),
+        (0.4, "1"),
+        (54.0, "54"),
+        (60.0, "60"),
+        # A 1200s caller waits 1080s, which is not a useful retry hint.
+        (1080.0, "60"),
+    ],
+)
+def test_queue_timeout_retry_hint_is_capped(wait_budget, expected):
+    assert limiter_module.queue_timeout_retry_after(wait_budget) == expected
 
 
 def test_disabled_limiter_never_rejects():
@@ -327,16 +397,12 @@ def test_init_request_limiter_reflects_the_config_file():
     stub = _StubConf(
         ratio=config_module.queue_wait_ratio,
         wait_min=config_module.queue_wait_min,
-        wait_max=config_module.queue_wait_max,
         caller_default=config_module.caller_default_timeout,
         max_concurrent=config_module.max_concurrent_requests,
         max_queued=config_module.max_queued_requests,
         threads=config_module.threads,
     )
-    expected_budget = min(
-        config_module.caller_default_timeout * config_module.queue_wait_ratio,
-        config_module.queue_wait_max,
-    )
+    expected_budget = config_module.caller_default_timeout * config_module.queue_wait_ratio
 
     original_limiter = app_module._request_limiter
     try:
@@ -353,7 +419,7 @@ def test_config_rejects_non_finite_wait_settings(monkeypatch):
     from lib.conf import Configure
 
     conf = Configure.get_instance()
-    for key in ("queue_wait_ratio", "queue_wait_min", "queue_wait_max"):
+    for key in ("queue_wait_ratio", "queue_wait_min"):
         monkeypatch.setitem(conf._conf, key, float("nan"))
         with pytest.raises(ValueError, match="a number"):
             getattr(conf, f"get_{key}")()
