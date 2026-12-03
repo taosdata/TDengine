@@ -24878,8 +24878,8 @@ int32_t tDeserializeSCMCreateViewReq(void *buf, int32_t bufLen, SCMCreateViewReq
   TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->fullname));
   TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->name));
   TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->dbFName));
-  TAOS_CHECK_EXIT(tDecodeCStrAlloc(&decoder, &pReq->querySql));
-  TAOS_CHECK_EXIT(tDecodeCStrAlloc(&decoder, &pReq->sql));
+  TAOS_CHECK_EXIT(tDecodeCStrAllocChecked(&decoder, (void **)&pReq->querySql, NULL));
+  TAOS_CHECK_EXIT(tDecodeCStrAllocChecked(&decoder, (void **)&pReq->sql, NULL));
   TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->orReplace));
   TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->precision));
   TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pReq->numOfCols));
@@ -24900,6 +24900,14 @@ int32_t tDeserializeSCMCreateViewReq(void *buf, int32_t bufLen, SCMCreateViewReq
 
 _exit:
   tDecoderClear(&decoder);
+  if (code != 0) {
+    // Decoding can fail after earlier fields were allocated. Callers such as
+    // mndProcessCreateViewReq() only free the request on the success path (inside
+    // mndProcessCreateViewReqImpl), so release the partially decoded request here; otherwise a
+    // malformed frame from an unauthenticated peer leaks every blob decoded before the failing
+    // field.
+    tFreeSCMCreateViewReq(pReq);
+  }
   return code;
 }
 
@@ -24950,13 +24958,18 @@ int32_t tDeserializeSCMDropViewReq(void *buf, int32_t bufLen, SCMDropViewReq *pR
   TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->fullname));
   TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->name));
   TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->dbFName));
-  TAOS_CHECK_EXIT(tDecodeCStrAlloc(&decoder, &pReq->sql));
+  TAOS_CHECK_EXIT(tDecodeCStrAllocChecked(&decoder, (void **)&pReq->sql, NULL));
   TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->igNotExists));
 
   tEndDecode(&decoder);
 
 _exit:
   tDecoderClear(&decoder);
+  if (code != 0) {
+    // Same as tDeserializeSCMCreateViewReq: callers only free the request on success, so the
+    // decoder releases the partially decoded request when it rejects a frame.
+    tFreeSCMDropViewReq(pReq);
+  }
   return code;
 }
 void tFreeSCMDropViewReq(SCMDropViewReq *pReq) {

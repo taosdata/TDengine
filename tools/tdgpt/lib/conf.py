@@ -20,6 +20,7 @@ import logging
 import os.path
 import platform
 from pathlib import Path
+from typing import Optional
 
 from lib.custom_algorithms import custom_directory
 from lib.util import to_float, to_int
@@ -45,7 +46,6 @@ DEFAULT_MAX_CONCURRENT_REQUESTS = 8
 DEFAULT_MAX_QUEUED_REQUESTS = 32
 DEFAULT_QUEUE_WAIT_RATIO = 0.9
 DEFAULT_QUEUE_WAIT_MIN = 5.0
-DEFAULT_QUEUE_WAIT_MAX = 300.0
 DEFAULT_CALLER_TIMEOUT = 60
 
 # Head-room the shipped config keeps beyond the concurrency cap and the queue, for the
@@ -134,6 +134,10 @@ class Configure:
             "tsfm_resource_exec_timeout": 120,
             "tsfm_query_exec_timeout": 120,
             "tsfm_model_start_timeout": 300,
+            "tls_enabled": False,
+            "tls_cert_file": None,
+            "tls_key_file": None,
+            "tls_ca_file": None,
         }
 
     def _get_default_conf_linux(self):
@@ -155,6 +159,10 @@ class Configure:
             "tsfm_resource_exec_timeout": 120,
             "tsfm_query_exec_timeout": 120,
             "tsfm_model_start_timeout": 300,
+            "tls_enabled": False,
+            "tls_cert_file": None,
+            "tls_key_file": None,
+            "tls_ca_file": None,
         }
 
     def _get_default_conf(self) -> dict:
@@ -253,10 +261,6 @@ class Configure:
         val = self._conf.get("queue_wait_min", DEFAULT_QUEUE_WAIT_MIN)
         return to_float(val, "queue_wait_min")
 
-    def get_queue_wait_max(self) -> float:
-        val = self._conf.get("queue_wait_max", DEFAULT_QUEUE_WAIT_MAX)
-        return to_float(val, "queue_wait_max")
-
     def get_caller_default_timeout(self) -> int:
         return self._get_int_setting("caller_default_timeout", DEFAULT_CALLER_TIMEOUT)
 
@@ -290,11 +294,9 @@ class Configure:
             raise ValueError(f"queue_wait_ratio must be between 0 and 1, got: {ratio}")
 
         wait_min = self.get_queue_wait_min()
-        wait_max = self.get_queue_wait_max()
-        if not 0 <= wait_min <= wait_max <= ANALY_MAX_TIMEOUT:
+        if not 0 <= wait_min <= ANALY_MAX_TIMEOUT:
             raise ValueError(
-                "expected 0 <= queue_wait_min <= queue_wait_max <= "
-                f"{ANALY_MAX_TIMEOUT}, got: {wait_min} and {wait_max}"
+                f"expected 0 <= queue_wait_min <= {ANALY_MAX_TIMEOUT}, got: {wait_min}"
             )
 
         caller_timeout = self.get_caller_default_timeout()
@@ -314,7 +316,6 @@ class Configure:
             "max_queued_requests",
             "queue_wait_ratio",
             "queue_wait_min",
-            "queue_wait_max",
             "caller_default_timeout",
             "limit_reserve_threads",
             "queue_wait_timeout",
@@ -347,6 +348,47 @@ class Configure:
 
     def get_img_dir(self) -> str:
         return self._conf["img_dir"]
+
+    def get_tls_enabled(self) -> bool:
+        return self._conf.get('tls_enabled', False)
+
+    def get_tls_cert_file(self) -> Optional[str]:
+        return self._conf.get('tls_cert_file')
+
+    def get_tls_key_file(self) -> Optional[str]:
+        return self._conf.get('tls_key_file')
+
+    def get_tls_ca_file(self) -> Optional[str]:
+        return self._conf.get('tls_ca_file')
+
+    def get_tls_config(self) -> dict:
+        return {
+            'enabled': self._conf.get('tls_enabled', False),
+            'cert_file': self._conf.get('tls_cert_file'),
+            'key_file': self._conf.get('tls_key_file'),
+            'ca_file': self._conf.get('tls_ca_file'),
+        }
+
+    def override_tls(
+        self,
+        enabled: Optional[bool] = None,
+        cert_file: Optional[str] = None,
+        key_file: Optional[str] = None,
+        ca_file: Optional[str] = None,
+    ):
+        """Override TLS settings with command line values.
+
+        ``None`` means the option was not given on the command line, so the value
+        loaded from the config file is kept.
+        """
+        if enabled is not None:
+            self._conf['tls_enabled'] = bool(enabled)
+        if cert_file is not None:
+            self._conf['tls_cert_file'] = cert_file
+        if key_file is not None:
+            self._conf['tls_key_file'] = key_file
+        if ca_file is not None:
+            self._conf['tls_ca_file'] = ca_file
 
     def reload(self):
         """load the info from config file"""
@@ -396,6 +438,12 @@ class Configure:
             if port.isdigit():
                 self._conf["port"] = int(port)
             conf_vars.pop("bind")
+
+        tls_params = ['tls_enabled', 'tls_cert_file', 'tls_key_file', 'tls_ca_file']
+        for param in tls_params:
+            if param in conf_vars:
+                self._conf[param] = conf_vars[param]
+                conf_vars.pop(param)
 
         self.custom_algo_explicit = "custom_algo_dir" in conf_vars
         self._conf.update(conf_vars)

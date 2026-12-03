@@ -254,6 +254,18 @@ SLIDING(2s);
 
 ### State Window
 
+State windows support `TRUE_FOR(START(COUNT 2), END(COUNT 3))`: two consecutive complete rows with the same state qualify a candidate window, and three consecutive valid rows departing from the old state confirm its closure. The split is traced back to the start of the final uninterrupted departure. If the old state returns before confirmation, the excursion rows return to that window with their original values. `TRUE_FOR(5s)` still filters by the duration of the whole window.
+
+`START` and `END` can be configured independently. Each accepts a duration, `COUNT`, duration `AND COUNT`, or duration `OR COUNT`; zero disables the corresponding constraint. An all-NULL key interrupts an unconfirmed streak. A partial key supplies departure evidence only through conflicting known columns and supplies no opening evidence. State keys projected by aggregate queries and the whole-window `ZEROTH_STATE` check use the confirmed representative state, while aggregate functions use original row values. In queries that return individual rows, `SELECT` and explicit `HAVING` conditions use original row values. A glitch row within a nonzero-state window can therefore project a zero value and match a corresponding `HAVING` condition. End of input and `MAX_DELAY` do not force confirmation; they expose only the prefix whose row ownership is determined.
+
+Effective state `START`/`END` thresholds require replayable state expressions and reject nondeterministic functions such as `RAND`; for example, `STATE_WINDOW(rand(c1) > 0.5) TRUE_FOR(END(COUNT 2))` is rejected. In ordinary queries, `NOW()` and `TODAY()` are fixed as statement-level time constants during parsing and are accepted. Without a threshold, or with a zero threshold such as `END(COUNT 0)`, this restriction does not apply. State `START`/`END` thresholds do not accept tag references. Stream processing supports these roles only in single-level state windows. Neither leaf nor non-leaf layers of nested windows accept explicit state `START`/`END`, including zero thresholds.
+
+```sql
+SELECT _wstart, _wend, status, COUNT(*) AS row_count
+FROM temp_tb_1
+STATE_WINDOW(status) TRUE_FOR(START(COUNT 2), END(COUNT 3));
+```
+
 State windows are divided according to the continuity of one or more state keys. Multiple state keys have been supported since v3.4.2.0. State keys support integers, booleans, and strings, and can also be expressions that return these types, such as `CASE WHEN`, `IF`, comparison expressions, `IN`, `BETWEEN`, `IS NULL` / `IS NOT NULL`, and logical expressions composed with `AND`, `OR`, and `NOT`. Adjacent rows compare state keys in the order they are written in SQL. If any key changes, the current window closes and a new one starts. The diagram below shows a single-key example, where the two resulting windows are [2019-04-28 14:22:07, 2019-04-28 14:22:10] and [2019-04-28 14:22:11, 2019-04-28 14:22:12].
 
 ![State windows](../../assets/distinguished-02.webp)
@@ -272,7 +284,7 @@ Where:
 - `state_expr` is one or more state keys. It can be a column reference or a tag column, or an expression such as `CASE WHEN`, `IF`, `CAST`, comparison expressions, `IN`, `BETWEEN`, `IS NULL` / `IS NOT NULL`, or logical expressions composed with `AND`, `OR`, and `NOT`. The result type must be integer, boolean, or `VARCHAR`.
 - `EXTEND(extend_val)` optionally specifies the boundary extension strategy. `0` is the default behavior. `EXTEND(1)` keeps the window start unchanged and extends the window end forward to just before the next window starts. `EXTEND(2)` keeps the window end unchanged and extends the window start backward to just after the previous window ends.
 - `ZEROTH_STATE(...)` optionally specifies the zero state. A zero state is a baseline state value that the user does not care about. State-window queries often produce many windows in default, idle, or normal states, while users usually care only about exceptional or target states. By specifying these baseline values with `ZEROTH_STATE`, matching windows are filtered out automatically and are neither calculated nor returned, which keeps the result set focused. The number of arguments must match the number of state keys. Any argument other than `NO_ZEROTH` must be a constant and convertible to the corresponding state-key type. `NO_ZEROTH` means the corresponding position does not participate in zero-state matching. A window is filtered only when all constrained positions match their zero-state values.
-- `TRUE_FOR(true_for_expr)` optionally filters windows by duration, row count, or both. For `EVENT_WINDOW`, also supports `start(...)` for open-condition streak thresholds and `end(...)` for close-condition streak thresholds.
+- `TRUE_FOR(true_for_expr)` optionally filters windows by duration, row count, or both. Both state and event windows support `start(...)` and `end(...)` streak thresholds under the restrictions described in their respective sections.
 
 #### Partition Optimization
 
@@ -669,9 +681,9 @@ The event window supports using the TRUE_FOR parameter to set window-level filte
 - `TRUE_FOR(duration_time AND COUNT n)`: Both duration and row count conditions must be satisfied.
 - `TRUE_FOR(duration_time OR COUNT n)`: Either duration or row count condition must be satisfied.
 
-**Open-condition streak threshold (`start(limit_expr)`)**: The `START WITH` expression must be continuously satisfied for the duration or row count specified by `limit_expr` before the window actually opens. `_wstart` is set to the timestamp of the **first** row in the streak (the "warm-up" rows are included in the window). If the streak is interrupted (a row fails the open condition), the counter resets. Only supported for single-condition `EVENT_WINDOW`.
+**Open-condition streak threshold (`start(limit_expr)`)**: The `START WITH` expression must be continuously satisfied for the duration or row count specified by `limit_expr` before the window actually opens. `_wstart` is set to the timestamp of the **first** row in the streak (the "warm-up" rows are included in the window). If the streak is interrupted (a row fails the open condition), the counter resets. For event windows, this requires a single opening condition.
 
-**Close-condition streak threshold (`end(limit_expr)`)**: The `END WITH` expression must be continuously satisfied for the duration or row count specified by `limit_expr` before the window actually closes. `_wend` is set to the timestamp of the **first** row of the close streak (subsequent streak rows are not counted in the window). If the streak is interrupted, the counter resets and the window remains open. Only supported for single-condition `EVENT_WINDOW`.
+**Close-condition streak threshold (`end(limit_expr)`)**: The `END WITH` expression must be continuously satisfied for the duration or row count specified by `limit_expr` before the window actually closes. `_wend` is set to the timestamp of the **first** row of the close streak (subsequent streak rows are not counted in the window). If the streak is interrupted, the counter resets and the window remains open. For event windows, this requires a single opening condition.
 
 The limits inside `START(...)` and `END(...)` support the same four forms, for example, `TRUE_FOR(START(1m))`, `TRUE_FOR(START(1m AND COUNT 3))`, and `TRUE_FOR(END(10s OR COUNT 3))`. Duration is the timestamp difference between the first and last rows in the matching streak. A row that fails the corresponding condition resets both duration and row count. A fixed sampling interval is not required, and elapsed system time without new data does not satisfy a duration threshold.
 

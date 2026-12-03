@@ -39,6 +39,7 @@ typedef struct SMnodeMgmt {
   SSingleWorker  statusWorker;
   SSingleWorker  writeWorker;
   SSingleWorker  xnodeCreateWorker;
+  SSingleWorker  xnodeTaskCheckWorker;
   SSingleWorker  arbWorker;
   SSingleWorker  syncWorker;
   SSingleWorker  syncRdWorker;

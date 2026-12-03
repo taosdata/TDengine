@@ -226,6 +226,158 @@ int metaReaderGetTableEntryByUid(SMetaReader *pReader, tb_uid_t uid) {
   return metaApplyTxnVisibility(pReader, uid);
 }
 
+static int32_t metaScanTableVersions(SMeta *pMeta, int64_t version, SHashObj *pVersions, int32_t remaining) {
+  const int32_t scanBatchSize = 128;
+  STbDbKey resume = {.version = version, .uid = INT64_MAX};
+  bool resumed = false;
+  int32_t code = 0;
+  while (remaining > 0) {
+    TBC *pCur = NULL;
+    metaRLock(pMeta);
+    code = tdbTbcOpen(pMeta->pTbDb, &pCur, NULL);
+    int32_t comparison = 0;
+    if (code == 0) code = tdbTbcMoveTo(pCur, &resume, sizeof(resume), &comparison);
+    for (int32_t step = 0; code == 0 && step < scanBatchSize && remaining > 0; ++step) {
+      const void *pKey = NULL;
+      int32_t keyLen = 0;
+      code = tdbTbcGet(pCur, &pKey, &keyLen, NULL, NULL);
+      if (code == TSDB_CODE_FAILED) code = TSDB_CODE_PAR_TABLE_NOT_EXIST;
+      if (code != 0) break;
+      if (keyLen != sizeof(STbDbKey)) {
+        code = TSDB_CODE_FILE_CORRUPTED;
+        break;
+      }
+      STbDbKey key = {0};
+      memcpy(&key, pKey, sizeof(key));
+      if (key.version <= version &&
+          (!resumed || key.version < resume.version || (key.version == resume.version && key.uid < resume.uid))) {
+        int64_t *pVersion = taosHashGet(pVersions, &key.uid, sizeof(key.uid));
+        if (pVersion != NULL && *pVersion == -1) {
+          *pVersion = key.version;
+          --remaining;
+        }
+      }
+      resume = key;
+      resumed = true;
+      if (remaining > 0) code = tdbTbcMoveToPrev(pCur);
+    }
+    tdbTbcClose(pCur);
+    metaULock(pMeta);
+    if (code != 0) break;
+  }
+  return code;
+}
+
+static int32_t metaGetTableVersionsImpl(SMeta *pMeta, int64_t version, SHashObj *pVersions, bool allowMissing) {
+  if (version < 0 || pVersions == NULL) return TSDB_CODE_INVALID_PARA;
+  const int32_t lookupBatchSize = 128;
+  int32_t remaining = 0;
+  int32_t count = 0;
+  int32_t code = 0;
+  void *pLatest = NULL;
+  int32_t latestLen = 0;
+  if (taosHashGetSize(pVersions) == 0) return TSDB_CODE_SUCCESS;
+  metaRLock(pMeta);
+  int64_t *pVersion = taosHashIterate(pVersions, NULL);
+  while (pVersion != NULL) {
+    tb_uid_t uid = 0;
+    memcpy(&uid, taosHashGetKey(pVersion, NULL), sizeof(uid));
+    code = tdbTbGet(pMeta->pUidIdx, &uid, sizeof(uid), &pLatest, &latestLen);
+    if (code == TSDB_CODE_NOT_FOUND && allowMissing) {
+      *pVersion = -2;
+      code = 0;
+      goto next;
+    }
+    if (code != 0) break;
+    if (latestLen != sizeof(SUidIdxVal)) {
+      code = TSDB_CODE_FILE_CORRUPTED;
+      break;
+    }
+    *pVersion = TMIN(((SUidIdxVal *)pLatest)->version, version);
+    tdbFree(pLatest);
+    pLatest = NULL;
+    STbDbKey key = {.version = *pVersion, .uid = uid};
+    code = tdbTbGet(pMeta->pTbDb, &key, sizeof(key), NULL, NULL);
+    if (code == TSDB_CODE_NOT_FOUND) {
+      *pVersion = -1;
+      ++remaining;
+      code = 0;
+    }
+    if (code != 0) break;
+next:
+    pVersion = taosHashIterate(pVersions, pVersion);
+    if (++count % lookupBatchSize == 0) {
+      metaULock(pMeta);
+      metaRLock(pMeta);
+    }
+  }
+  if (pVersion != NULL) taosHashCancelIterate(pVersions, pVersion);
+  metaULock(pMeta);
+  tdbFree(pLatest);
+  if (code == TSDB_CODE_NOT_FOUND) code = TSDB_CODE_PAR_TABLE_NOT_EXIST;
+  if (code == 0 && remaining > 0) code = metaScanTableVersions(pMeta, version, pVersions, remaining);
+  if (allowMissing && code == TSDB_CODE_PAR_TABLE_NOT_EXIST) code = TSDB_CODE_SUCCESS;
+  return code;
+}
+
+int32_t metaGetTableVersions(SMeta *pMeta, int64_t version, SHashObj *pVersions) {
+  return metaGetTableVersionsImpl(pMeta, version, pVersions, false);
+}
+
+int32_t metaGetTableVersionsAllowMissing(SMeta *pMeta, int64_t version, SHashObj *pVersions) {
+  return metaGetTableVersionsImpl(pMeta, version, pVersions, true);
+}
+
+int32_t metaGetTableVersionHistory(SMeta *pMeta, int64_t minVersion, int64_t maxVersion, SHashObj *pVersions) {
+  if (minVersion < 0 || maxVersion < minVersion || pVersions == NULL) return TSDB_CODE_INVALID_PARA;
+  const int32_t scanBatchSize = 128;
+  STbDbKey resume = {.version = maxVersion, .uid = INT64_MAX};
+  int32_t remaining = taosHashGetSize(pVersions);
+  bool resumed = false;
+  int32_t code = 0;
+  while (remaining > 0) {
+    TBC *pCur = NULL;
+    metaRLock(pMeta);
+    code = tdbTbcOpen(pMeta->pTbDb, &pCur, NULL);
+    int32_t comparison = 0;
+    if (code == 0) code = tdbTbcMoveTo(pCur, &resume, sizeof(resume), &comparison);
+    for (int32_t step = 0; code == 0 && step < scanBatchSize && remaining > 0; ++step) {
+      const void *pKey = NULL;
+      int32_t keyLen = 0;
+      code = tdbTbcGet(pCur, &pKey, &keyLen, NULL, NULL);
+      if (code == TSDB_CODE_FAILED) code = TSDB_CODE_PAR_TABLE_NOT_EXIST;
+      if (code != 0) break;
+      if (keyLen != sizeof(STbDbKey)) {
+        code = TSDB_CODE_FILE_CORRUPTED;
+        break;
+      }
+      STbDbKey key = {0};
+      memcpy(&key, pKey, sizeof(key));
+      if (key.version <= maxVersion &&
+          (!resumed || key.version < resume.version || (key.version == resume.version && key.uid < resume.uid))) {
+        SArray **ppHistory = taosHashGet(pVersions, &key.uid, sizeof(key.uid));
+        if (ppHistory != NULL) {
+          const int64_t *pOldest = taosArrayGetLast(*ppHistory);
+          if (pOldest == NULL || *pOldest > minVersion) {
+            if (taosArrayPush(*ppHistory, &key.version) == NULL) {
+              code = terrno;
+              break;
+            }
+            if (key.version <= minVersion) --remaining;
+          }
+        }
+      }
+      resume = key;
+      resumed = true;
+      if (remaining > 0) code = tdbTbcMoveToPrev(pCur);
+    }
+    tdbTbcClose(pCur);
+    metaULock(pMeta);
+    if (code != 0) break;
+  }
+  return code == TSDB_CODE_PAR_TABLE_NOT_EXIST ? TSDB_CODE_SUCCESS : code;
+}
+
 static int32_t getUidVersion(SMetaReader *pReader, int64_t *version, tb_uid_t uid) {
   int32_t code = 0;
   SMeta *pMeta = pReader->pMeta;
@@ -254,7 +406,7 @@ static int32_t getUidVersion(SMetaReader *pReader, int64_t *version, tb_uid_t ui
     *version = tmp->version;
     goto END;
   }
-  
+
   while (1) {
     int32_t ret = tdbTbcPrev(pCur, &pKey, &kLen, NULL, NULL);
     if (ret < 0) break;
@@ -271,7 +423,7 @@ END:
   tdbFree(pKey);
   tdbTbcClose(pCur);
   return code;
-} 
+}
 
 // get table entry according to the latest version number that is less than or equal to version and uid, if version < 0, get latest version
 int metaReaderGetTableEntryByVersionUid(SMetaReader *pReader, int64_t version, tb_uid_t uid) {
@@ -2996,8 +3148,24 @@ int32_t metaGetStbStats(void *pVnode, int64_t uid, int64_t *numOfTables, int32_t
     if (flags) *flags = state.flags;
     goto _exit;
   }
+  metaULock(pVnodeObj->pMeta);
 
-  // slow path: search TDB
+  // slow path: search TDB and fill the cache under ONE write lock. Releasing the lock between the TDB
+  // read and the cache upsert lets a concurrent child table create / alter stb run while the cache has
+  // no entry (metaUpdateStbStats is a no-op on a miss), after which a stale ctbNum/colNum would be
+  // upserted and every later incremental update (ctbNum * deltaCol) would be computed from it.
+  // The helpers below do not take the meta lock themselves (lock=0 / NOLOCK).
+  metaWLock(pVnodeObj->pMeta);
+
+  // re-check: another thread may have filled or updated the entry while the lock was released
+  if (metaStatsCacheGet(pVnodeObj->pMeta, uid, &state) == TSDB_CODE_SUCCESS) {
+    metaULock(pVnodeObj->pMeta);
+    if (numOfTables) *numOfTables = state.ctbNum;
+    if (numOfCols) *numOfCols = state.colNum;
+    if (flags) *flags = state.flags;
+    goto _exit;
+  }
+
   int64_t ctbNum = 0;
   int32_t colNum = 0;
   int64_t keep = 0;
@@ -3010,22 +3178,16 @@ int32_t metaGetStbStats(void *pVnode, int64_t uid, int64_t *numOfTables, int32_t
   if (TSDB_CODE_SUCCESS == code) {
     code = vnodeGetStbInfo(pVnode, uid, &keep, &flag);
   }
-  metaULock(pVnodeObj->pMeta);
   if (TSDB_CODE_SUCCESS != code) {
+    metaULock(pVnodeObj->pMeta);
     goto _exit;
   }
-
-  if (numOfTables) *numOfTables = ctbNum;
-  if (numOfCols) *numOfCols = colNum;
-  if (flags) *flags = flag;
 
   state.uid = uid;
   state.ctbNum = ctbNum;
   state.colNum = colNum;
   state.flags = flag;
   state.keep = keep;
-  // upsert the cache
-  metaWLock(pVnodeObj->pMeta);
 
   int32_t ret = metaStatsCacheUpsert(pVnodeObj->pMeta, &state);
   if (ret) {
@@ -3034,6 +3196,10 @@ int32_t metaGetStbStats(void *pVnode, int64_t uid, int64_t *numOfTables, int32_t
   }
 
   metaULock(pVnodeObj->pMeta);
+
+  if (numOfTables) *numOfTables = ctbNum;
+  if (numOfCols) *numOfCols = colNum;
+  if (flags) *flags = flag;
 
 _exit:
   return code;

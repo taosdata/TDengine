@@ -351,6 +351,64 @@ TEST_F(MetaStbHardeningTest, AlterWithForeignSuidRejected) {
   EXPECT_EQ(0, code);
 }
 
+namespace {
+
+bool gAlterOnStatsUnlock = false;
+int32_t gStatsAlterCode = 0;
+
+int32_t twoChildTables(SVnode*, int64_t, int64_t* num) {
+  *num = 2;
+  return TSDB_CODE_SUCCESS;
+}
+
+void alterAtStatsUnlock(SMeta* pMeta) {
+  EXPECT_EQ(0, taosThreadRwlockUnlock(&pMeta->lock));
+  if (!gAlterOnStatsUnlock) return;
+  gAlterOnStatsUnlock = false;
+
+  // Deterministically schedule two ALTERs at the reader's first lock handoff.
+  // Before the fix this is after the scan, but before its stale cache upsert.
+  for (int32_t schemaVer = 1; schemaVer <= 2; ++schemaVer) {
+    SVCreateStbReq req;
+    buildStbReq(&req, 2 + schemaVer, schemaVer, 0);
+    gStatsAlterCode = metaAlterSuperTable(pMeta, 100 + schemaVer, &req);
+    freeStbReq(&req);
+    if (gStatsAlterCode != 0) return;
+  }
+}
+
+}  // namespace
+
+TEST_F(MetaStbHardeningTest, StatsCacheMissDoesNotOverwriteConsecutiveAlters) {
+  ASSERT_EQ(0, createStb(2, 100));
+  metaWLock(pMeta_);
+  int32_t dropCode = metaStatsCacheDrop(pMeta_, kSuid);
+  metaULock(pMeta_);
+  ASSERT_TRUE(dropCode == 0 || dropCode == TSDB_CODE_NOT_FOUND);
+
+  int64_t childCount = 0;
+  int32_t columnCount = 0;
+  gStatsAlterCode = 0;
+  gAlterOnStatsUnlock = true;
+  {
+    Stub stub;
+    stub.set(vnodeGetCtbNum, twoChildTables);
+    stub.set(metaULock, alterAtStatsUnlock);
+    ASSERT_EQ(0, metaGetStbStats(&vnode_, kSuid, &childCount, &columnCount, nullptr));
+    ASSERT_EQ(0, gStatsAlterCode);
+    EXPECT_FALSE(gAlterOnStatsUnlock);
+    EXPECT_EQ(2, childCount);
+    EXPECT_EQ(4, columnCount);
+
+    // A second lookup must retain both additions, including the cached path.
+    ASSERT_EQ(0, metaGetStbStats(&vnode_, kSuid, &childCount, &columnCount, nullptr));
+    EXPECT_EQ(4, columnCount);
+    int64_t timeseries = 0;
+    ASSERT_EQ(0, vnodeGetTimeSeriesNum(&vnode_, &timeseries));
+    EXPECT_EQ(6, timeseries);  // Two children * three non-timestamp columns.
+  }
+}
+
 TEST_F(MetaStbHardeningTest, CreateWithInvalidColumnTypeRejected) {
   const int8_t badTypes[] = {(int8_t)-1, (int8_t)TSDB_DATA_TYPE_MAX, (int8_t)100, (int8_t)-128};
   int64_t      version = 100;

@@ -17,7 +17,64 @@ class TestEventHistoryFirstTail:
 
     @classmethod
     def setup_class(cls):
-        tdStream.createSnode()
+        tdStream.ensureSnode()
+
+    @pytest.mark.parametrize("completed_state, expected_open", [(5, True), (0, False)])
+    def test_partial_state_history_open_after_two_live_batches(
+        self, completed_state, expected_open, tmp_path
+    ):
+        """A historical partial state emits OPEN only after live rows disambiguate it.
+
+        1. Finish history with a partial key and send another partial key live.
+        2. Complete the key as either nonzero or zero in a later batch.
+        3. Verify the OPEN count and confirmed state in the notification.
+
+        Catalog:
+            - Streams:05-Notify:StateWindow
+
+        Since: v3.5.0.0
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+        """
+        tdStream.dropAllStreamsAndDbs()
+        start_notify_server_background(port=12345, log_path=str(tmp_path))
+        base = 1767196800000
+        path = os.path.join(tmp_path, "partial.log")
+        try:
+            tdSql.prepare(dbname="history_partial_state", vgroups=1)
+            tdSql.execute("create table src (ts timestamp, a int, b int)")
+            tdSql.execute(f"insert into src values ({base},1,null)")
+            tdSql.execute(
+                "create stream s state_window(a,b) extend(0) zeroth_state(1,0) "
+                "true_for(end(count 2)) "
+                "from src stream_options(fill_history_first) "
+                "notify('ws://localhost:12345/partial') on(window_open) "
+                "notify_options(notify_history)"
+            )
+            tdStream.checkStreamStatus("s")
+            self._wait_query(
+                "select history_progress_pct from information_schema.ins_streams "
+                "where db_name='history_partial_state' and stream_name='s'", [(100,)]
+            )
+            self._wait_events(path, [], count=0)
+            tdSql.execute(f"insert into src values ({base + 1000},1,null)")
+            self._wait_events(path, [], count=0)
+            tdSql.execute(f"insert into src values ({base + 2000},1,{completed_state})")
+            events = self._wait_events(path, ["WINDOW_OPEN"] if expected_open else [])
+            if expected_open:
+                assert events[0].windowStart == base
+                assert events[0].raw["curState"] == [1, completed_state]
+            else:
+                # A later OPEN proves the live reader consumed the zero-state input.
+                tdSql.execute(f"insert into src values ({base + 3000},1,5) ({base + 4000},1,5)")
+                events = self._wait_events(path, ["WINDOW_OPEN"])
+                assert events[0].windowStart == base + 3000
+                assert events[0].raw["curState"] == [1, 5]
+        finally:
+            tdStream.dropAllStreamsAndDbs()
+            stop_notify_server_background()
 
     @pytest.mark.parametrize(
         "virtual,qualified,notify,calculate,natural_close",

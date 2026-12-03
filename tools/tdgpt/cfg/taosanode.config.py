@@ -63,8 +63,30 @@ worker_class = 'sync'
 # no queue and no 503, and the thread pool falls back to its pre-limiter size; overload
 # then waits in gunicorn's own unbounded, invisible queue instead, so the service warns
 # at startup. Set it to True to cap concurrency and queue analysis requests.
-# TDGPT_REQUEST_LIMITER=off does the same without editing this file.
+# TDGPT_REQUEST_LIMITER overrides this value in either direction, without editing this
+# file.
 request_limiter_enabled = False
+
+# The override has to be resolved here too, not only in lib.conf: gunicorn evaluates this
+# file when it starts, while lib.conf reads the environment long afterwards. A pool sized
+# for the disabled switch stays below max_concurrent_requests, so the limiter could never
+# block and every request would wait in gunicorn's own queue - the failure the thread
+# budget below exists to remove.
+# The word lists mirror lib.conf._REQUEST_LIMITER_*; gunicorn loads this file on its own,
+# before lib is importable, so they cannot be shared.
+_LIMITER_OFF_WORDS = frozenset({"off", "false", "0", "no", "disable", "disabled"})
+_LIMITER_ON_WORDS = frozenset({"on", "true", "1", "yes", "enable", "enabled"})
+
+_limiter_override = _os.environ.get("TDGPT_REQUEST_LIMITER", "").strip().lower()
+if _limiter_override in _LIMITER_ON_WORDS:
+    _request_limiter_enabled = True
+elif _limiter_override in _LIMITER_OFF_WORDS:
+    _request_limiter_enabled = False
+elif _limiter_override:
+    # Same message as lib.conf, so either startup path explains itself the same way.
+    raise ValueError(f"TDGPT_REQUEST_LIMITER must be on or off, got: {_limiter_override!r}")
+else:
+    _request_limiter_enabled = request_limiter_enabled
 
 max_concurrent_requests = 8
 
@@ -72,20 +94,23 @@ max_concurrent_requests = 8
 # payload, so this doubles as a memory bound.
 max_queued_requests = 32
 
-# A request may queue for queue_wait_ratio of its own timeout, clamped to
-# [queue_wait_min, queue_wait_max]. taosd gives up after the request's timeout --
-# ANALY_DEFAULT_TIMEOUT (60s) unless the request sets ``timeout``, at most
-# ANALY_MAX_TIMEOUT (1200s) -- and that budget covers queueing plus execution, so
-# waiting much longer than this ratio leaves too little time to produce a result the
-# caller still wants. A caller that gives up does not cancel its queued request: the
-# request is still admitted later and holds a concurrency slot until it finishes.
+# A request may queue for queue_wait_ratio of its own timeout, at least queue_wait_min.
+# taosd gives up after the request's timeout -- ANALY_DEFAULT_TIMEOUT (60s) unless the
+# request sets ``timeout``, at most ANALY_MAX_TIMEOUT (1200s) -- and that budget covers
+# queueing plus execution, so waiting much longer than this ratio leaves too little time
+# to produce a result the caller still wants. The ceiling therefore follows the caller:
+# ANALY_MAX_TIMEOUT * queue_wait_ratio, 1080s at 0.9. A caller that gives up does not
+# cancel its queued request: the request is still admitted later and holds a concurrency
+# slot until it finishes.
+# A caller timeout at or below queue_wait_min never queues at all: the request runs on a
+# free slot and is rejected (BUDGET_TOO_SMALL) only when every slot is busy.
 # Keep ratio <= 1 - p90_seconds / caller_timeout: at 0.9 a default 60s caller queues
 # at most 54s, leaving 6s to run.
 queue_wait_ratio = 0.9
 queue_wait_min = 5
-queue_wait_max = 300
 
-# Timeout assumed for callers that set none. Must match ANALY_DEFAULT_TIMEOUT in
+# Timeout assumed for callers that set none, or set one outside 1..ANALY_MAX_TIMEOUT.
+# Must match ANALY_DEFAULT_TIMEOUT in
 # source/taos-community/include/common/tanalytics.h.
 caller_default_timeout = 60
 
@@ -111,7 +136,7 @@ limit_reserve_threads = 2
 # can ever fill.
 _queue_threads = (
     max_concurrent_requests + max_queued_requests + limit_reserve_threads
-    if request_limiter_enabled
+    if _request_limiter_enabled
     else 2
 )
 
@@ -201,6 +226,91 @@ log_level = 'DEBUG'
 
 # draw the query results
 draw_result = False
+
+# ============================================================================
+# TLS/SSL Configuration (Optional)
+# ============================================================================
+# Enable TLS/SSL for HTTPS support
+# Set to True to enable HTTPS, False for HTTP-only (default: False)
+tls_enabled = False
+
+# TLS Certificate file path (PEM format)
+# For development: use self-signed certificate from script/generate_dev_certs.sh
+# For production: use certificate from trusted CA (e.g., Let's Encrypt)
+# Examples:
+#   - /etc/letsencrypt/live/yourdomain.com/fullchain.pem (Let's Encrypt)
+#   - /etc/ssl/certs/server.crt (custom CA certificate)
+#   - /path/to/cert.pem (development self-signed certificate)
+# Leave as None to disable TLS
+tls_cert_file = None
+
+# TLS Private Key file path (PEM format)
+# Must match the certificate file specified in tls_cert_file
+# Examples:
+#   - /etc/letsencrypt/live/yourdomain.com/privkey.pem (Let's Encrypt)
+#   - /etc/ssl/private/server.key (custom CA private key)
+#   - /path/to/key.pem (development self-signed private key)
+# Leave as None to disable TLS
+tls_key_file = None
+
+# TLS CA Certificate file path (PEM format, optional)
+# Use for client certificate verification (mTLS)
+# Leave as None if not using client certificate authentication
+# Example:
+#   - /etc/ssl/certs/ca-bundle.crt
+tls_ca_file = None
+
+# gunicorn ignores the tls_* names above and only reads its own settings, so map them here.
+# lib.app builds its own ssl_context from tls_* only when it is run directly (development).
+# Fail at startup rather than silently serving plain HTTP when TLS is requested.
+if tls_enabled:
+    if not (tls_cert_file and tls_key_file):
+        raise RuntimeError("tls_enabled is True but tls_cert_file/tls_key_file are not both set")
+    certfile = tls_cert_file
+    keyfile = tls_key_file
+    if tls_ca_file:
+        import ssl as _ssl
+        ca_certs = tls_ca_file
+        cert_reqs = _ssl.CERT_REQUIRED
+
+# ============================================================================
+# TLS/SSL Setup Examples
+# ============================================================================
+#
+# Development Environment (Self-signed Certificate):
+# 1. Generate self-signed certificates:
+#    bash script/generate_dev_certs.sh
+#
+# 2. Update this config:
+#    tls_enabled = True
+#    tls_cert_file = '{}/tests/fixtures/certs/server.crt'.format(_os.path.dirname(_cfg_dir))
+#    tls_key_file = '{}/tests/fixtures/certs/server.key'.format(_os.path.dirname(_cfg_dir))
+#
+#    Note: on Linux, base_dir points to /usr/local/taos/taosanode/ (installation directory),
+#    not the source tree. The path above finds certificates in the source checkout.
+#
+# 3. Start the service:
+#    python -m gunicorn -c cfg/taosanode.config.py lib.app:app
+#
+# Production Environment (Let's Encrypt or CA-signed Certificate):
+# 1. Obtain certificate from Certificate Authority:
+#    sudo certbot certonly --standalone -d yourdomain.com
+#
+# 2. Update this config:
+#    tls_enabled = True
+#    tls_cert_file = '/etc/letsencrypt/live/yourdomain.com/fullchain.pem'
+#    tls_key_file = '/etc/letsencrypt/live/yourdomain.com/privkey.pem'
+#
+# 3. Ensure gunicorn user can read the certificate files:
+#    sudo chown -R gunicorn:gunicorn /etc/letsencrypt/live/
+#    sudo chmod 644 /etc/letsencrypt/live/yourdomain.com/fullchain.pem
+#    sudo chmod 600 /etc/letsencrypt/live/yourdomain.com/privkey.pem
+#
+# 4. Start the service:
+#    python -m gunicorn -c cfg/taosanode.config.py lib.app:app
+#
+# For testing HTTPS connection:
+#    curl -k https://localhost:6035/status
 
 # ==============================================================================
 # 4. Service manager — read by script/taosanode_service.py

@@ -297,6 +297,8 @@ typedef struct SqlFunctionCtx {
   SScalarFuncExecFuncs sfp;
   struct SExprInfo    *pExpr;
   struct SSDataBlock  *pSrcBlock;
+  // Borrowed one-row representative for state-window GROUP_KEY only.
+  const SColumnInfoData *pWindowStateKey;
   struct SSDataBlock  *pDstBlock;  // used by indefinite rows function to set selectivity
   SSerializeDataHandle saveHandle;
   struct SDiskbasedBuf *pDistinctBuf;

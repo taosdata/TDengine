@@ -1954,7 +1954,9 @@ static int32_t createTableScanPhysiNode(SPhysiPlanContext* pCxt, SSubplan* pSubp
   pTableScan->firstDayOfWeek = pScanLogicNode->firstDayOfWeek;
   pTableScan->timezone = pScanLogicNode->timezone;
   tstrncpy(pTableScan->timezoneName, pScanLogicNode->timezoneName, sizeof(pTableScan->timezoneName));
-  if (pTableScan->timezoneName[0] == '\0' && alignColsHaveSpan(pTableScan->pAlignCols) &&
+  const STimeRangeNode* runtimeRange = (const STimeRangeNode*)pTableScan->pTimeRange;
+  if (pTableScan->timezoneName[0] == '\0' &&
+      (alignColsHaveSpan(pTableScan->pAlignCols) || (runtimeRange && runtimeRange->pAlignRangeCols)) &&
       pCxt->pPlanCxt != NULL) {
     tstrncpy(pTableScan->timezoneName, pCxt->pPlanCxt->timezoneName, sizeof(pTableScan->timezoneName));
   }
@@ -3792,7 +3794,9 @@ static int32_t setMergeJoinPrimColEqCond(SNode* pEqCond, int32_t subType, int64_
           planError("invalid primary cond left function type, leftFuncType:%d", pFunc->funcType);
           return TSDB_CODE_PLAN_INTERNAL_ERROR;
         }
-        SNode* pParam = nodesListGetNode(pFunc->pParameterList, 0);
+        SNode* pParam = JOIN_STYPE_ASOF == subType
+                            ? asofJoinInputTimeColumn((SNode*)pFunc)
+                            : nodesListGetNode(pFunc->pParameterList, 0);
         if (QUERY_NODE_COLUMN != nodeType(pParam)) {
           planError("invalid primary cond left function param type, leftParamType:%d", nodeType(pParam));
           return TSDB_CODE_PLAN_INTERNAL_ERROR;
@@ -3878,7 +3882,9 @@ static int32_t setMergeJoinPrimColEqCond(SNode* pEqCond, int32_t subType, int64_
           planError("invalid primary cond right function type, rightFuncType:%d", pFunc->funcType);
           return TSDB_CODE_PLAN_INTERNAL_ERROR;
         }
-        SNode* pParam = nodesListGetNode(pFunc->pParameterList, 0);
+        SNode* pParam = JOIN_STYPE_ASOF == subType
+                            ? asofJoinInputTimeColumn((SNode*)pFunc)
+                            : nodesListGetNode(pFunc->pParameterList, 0);
         if (QUERY_NODE_COLUMN != nodeType(pParam)) {
           planError("invalid primary cond right function param type, rightParamType:%d", nodeType(pParam));
           return TSDB_CODE_PLAN_INTERNAL_ERROR;
@@ -6115,6 +6121,7 @@ static int32_t updateDynQueryCtrlVtbScanInfo(SPhysiPlanContext* pCxt, SNodeList*
     PLAN_ERR_JRET(nodesCloneList(pLogicNode->node.pTargets, &pDynCtrl->vtbScan.pScanCols));
   }
 
+  pDynCtrl->vtbScan.numValueCols = pLogicNode->vtbScan.numValueCols;
   pDynCtrl->vtbScan.scanAllCols = pLogicNode->vtbScan.scanAllCols;
   pDynCtrl->vtbScan.suid = pLogicNode->vtbScan.suid;
   pDynCtrl->vtbScan.uid = pLogicNode->vtbScan.uid;
@@ -7257,6 +7264,7 @@ static int32_t createStateWindowPhysiNode(SPhysiPlanContext* pCxt, SNodeList* pC
   SNodeList* pPrecalcExprs = NULL;
   SNodeList* pStateKeys = NULL;
   int32_t    code = rewritePrecalcExprs(pCxt, pWindowLogicNode->pStateExprs, &pPrecalcExprs, &pStateKeys);
+  if (code == TSDB_CODE_SUCCESS) code = nodesCloneList(pWindowLogicNode->pStateZeroths, &pState->pStateZeroths);
 
   SDataBlockDescNode* pChildTupe = NULL;
   if (TSDB_CODE_SUCCESS == code) {
@@ -7278,6 +7286,12 @@ static int32_t createStateWindowPhysiNode(SPhysiPlanContext* pCxt, SNodeList* pC
   pState->trueForType = pWindowLogicNode->trueForType;
   pState->trueForCount = pWindowLogicNode->trueForCount;
   pState->trueForDuration = pWindowLogicNode->trueForDuration;
+  pState->startTrueForType = pWindowLogicNode->startTrueForType;
+  pState->startTrueForCount = pWindowLogicNode->startTrueForCount;
+  pState->startTrueForDuration = pWindowLogicNode->startTrueForDuration;
+  pState->endTrueForType = pWindowLogicNode->endTrueForType;
+  pState->endTrueForCount = pWindowLogicNode->endTrueForCount;
+  pState->endTrueForDuration = pWindowLogicNode->endTrueForDuration;
 
   if (TSDB_CODE_SUCCESS == code) {
     code = createWindowPhysiNodeFinalize(pCxt, pChildren, &pState->window, pWindowLogicNode);

@@ -2783,6 +2783,16 @@ int32_t tEncodeSStreamTriggerDeployMsg(SEncoder* pEncoder, const SStreamTriggerD
     TAOS_CHECK_EXIT(tEncodeCStr(pEncoder, pMsg->timeConfig.timezone));
     TAOS_CHECK_EXIT(tEncodeI8(pEncoder, pMsg->timeConfig.firstDayOfWeek));
   }
+  // State START/END requires a full-cluster upgrade; mixed-version deployment is unsupported,
+  // so these appended fields do not need a connected-server version gate.
+  if (pMsg->triggerType == WINDOW_TYPE_STATE) {
+    TAOS_CHECK_EXIT(tEncodeI32(pEncoder, pMsg->trigger.stateWin.startTrueForType));
+    TAOS_CHECK_EXIT(tEncodeI32(pEncoder, pMsg->trigger.stateWin.startTrueForCount));
+    TAOS_CHECK_EXIT(tEncodeI64(pEncoder, pMsg->trigger.stateWin.startTrueForDuration));
+    TAOS_CHECK_EXIT(tEncodeI32(pEncoder, pMsg->trigger.stateWin.endTrueForType));
+    TAOS_CHECK_EXIT(tEncodeI32(pEncoder, pMsg->trigger.stateWin.endTrueForCount));
+    TAOS_CHECK_EXIT(tEncodeI64(pEncoder, pMsg->trigger.stateWin.endTrueForDuration));
+  }
 
 _exit:
 
@@ -3961,6 +3971,16 @@ int32_t tDecodeSStreamTriggerDeployMsg(SDecoder* pDecoder, SStreamTriggerDeployM
   if (timeConfigPresent) {
     TAOS_CHECK_EXIT(tDecodeCStrTo(pDecoder, pMsg->timeConfig.timezone));
     TAOS_CHECK_EXIT(tDecodeI8(pDecoder, &pMsg->timeConfig.firstDayOfWeek));
+  }
+  // EOF handles a standalone old payload. An old deploy record nested in a larger message
+  // has no local length boundary; mixed-version binary deployment is unsupported.
+  if (pMsg->triggerType == WINDOW_TYPE_STATE && !tDecodeIsEnd(pDecoder)) {
+    TAOS_CHECK_EXIT(tDecodeI32(pDecoder, &pMsg->trigger.stateWin.startTrueForType));
+    TAOS_CHECK_EXIT(tDecodeI32(pDecoder, &pMsg->trigger.stateWin.startTrueForCount));
+    TAOS_CHECK_EXIT(tDecodeI64(pDecoder, &pMsg->trigger.stateWin.startTrueForDuration));
+    TAOS_CHECK_EXIT(tDecodeI32(pDecoder, &pMsg->trigger.stateWin.endTrueForType));
+    TAOS_CHECK_EXIT(tDecodeI32(pDecoder, &pMsg->trigger.stateWin.endTrueForCount));
+    TAOS_CHECK_EXIT(tDecodeI64(pDecoder, &pMsg->trigger.stateWin.endTrueForDuration));
   }
 
 _exit:
@@ -5888,6 +5908,12 @@ int32_t tCloneStreamCreateDeployPointers(SCMCreateStreamReq *pSrc, SCMCreateStre
       pDst->trigger.stateWin.trueForDuration = pSrc->trigger.stateWin.trueForDuration;
       pDst->trigger.stateWin.trueForDurationTagColId = pSrc->trigger.stateWin.trueForDurationTagColId;
       pDst->trigger.stateWin.trueForCountTagColId = pSrc->trigger.stateWin.trueForCountTagColId;
+      pDst->trigger.stateWin.startTrueForType = pSrc->trigger.stateWin.startTrueForType;
+      pDst->trigger.stateWin.startTrueForCount = pSrc->trigger.stateWin.startTrueForCount;
+      pDst->trigger.stateWin.startTrueForDuration = pSrc->trigger.stateWin.startTrueForDuration;
+      pDst->trigger.stateWin.endTrueForType = pSrc->trigger.stateWin.endTrueForType;
+      pDst->trigger.stateWin.endTrueForCount = pSrc->trigger.stateWin.endTrueForCount;
+      pDst->trigger.stateWin.endTrueForDuration = pSrc->trigger.stateWin.endTrueForDuration;
       if (pSrc->trigger.stateWin.zeroth) {
         pDst->trigger.stateWin.zeroth = COPY_STR(pSrc->trigger.stateWin.zeroth);
         TSDB_CHECK_NULL(pDst->trigger.stateWin.zeroth, code, lino, _exit, terrno);
@@ -6415,6 +6441,18 @@ void    tDestroySTriggerOrigTableInfoRsp(SSTriggerOrigTableInfoRsp* pRsp){
 
 void tDestroySTriggerPullRequest(SSTriggerPullRequestUnion* pReq) {
   if (pReq == NULL) return;
+  if (pReq->base.type == STRIGGER_PULL_TSDB_META || pReq->base.type == STRIGGER_PULL_TSDB_META_NEXT) {
+    taosArrayDestroy(pReq->tsdbMetaReq.uids);
+    pReq->tsdbMetaReq.uids = NULL;
+  }
+  if (pReq->base.type == STRIGGER_PULL_WAL_META_NEW) {
+    taosArrayDestroy(pReq->walMetaNewReq.historyGroups);
+    pReq->walMetaNewReq.historyGroups = NULL;
+  }
+  if (pReq->base.type == STRIGGER_PULL_WAL_META_DATA_NEW) {
+    taosArrayDestroy(pReq->walMetaDataNewReq.historyGroups);
+    pReq->walMetaDataNewReq.historyGroups = NULL;
+  }
   if (pReq->base.type == STRIGGER_PULL_TIME_ALIGN_WAL_RANGE) {
     taosArrayDestroy(pReq->walRangeReq.uids);
     pReq->walRangeReq.uids = NULL;
@@ -6712,10 +6750,17 @@ int32_t tSerializeSTriggerPullRequest(void* buf, int32_t bufLen, const SSTrigger
     /* fall through */
     case STRIGGER_PULL_TSDB_META_NEXT: {
       SSTriggerTsdbMetaRequest* meta = (SSTriggerTsdbMetaRequest*)pReq;
-      if (meta->roundId) {
-        if (!meta->requestId) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      if (meta->roundId || meta->uids != NULL) {
+        if ((meta->roundId == 0) != (meta->requestId == 0)) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
         TAOS_CHECK_EXIT(tEncodeU64(&encoder, meta->roundId));
         TAOS_CHECK_EXIT(tEncodeU64(&encoder, meta->requestId));
+        if (meta->uids != NULL) {
+          int32_t count = taosArrayGetSize(meta->uids);
+          TAOS_CHECK_EXIT(tEncodeI32(&encoder, count));
+          for (int32_t index = 0; index < count; ++index) {
+            TAOS_CHECK_EXIT(tEncodeI64(&encoder, *(int64_t*)taosArrayGet(meta->uids, index)));
+          }
+        }
       }
       break;
     }
@@ -6726,17 +6771,23 @@ int32_t tSerializeSTriggerPullRequest(void* buf, int32_t bufLen, const SSTrigger
       TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRequest->skey));
       TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRequest->ekey));
       TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRequest->ver));
+      if (pRequest->historyTagVersion != 0) {
+        TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRequest->historyTagVersion));
+      }
       break;
     }
-    case STRIGGER_PULL_TSDB_TRIGGER_DATA: {
-      SSTriggerTsdbTriggerDataRequest* pRequest = (SSTriggerTsdbTriggerDataRequest*)pReq;
-      TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRequest->startTime));
-      TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRequest->gid));
-      TAOS_CHECK_EXIT(tEncodeI8(&encoder, pRequest->order));
-      TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRequest->ver));
-      break;
-    }
+    case STRIGGER_PULL_TSDB_TRIGGER_DATA:
     case STRIGGER_PULL_TSDB_TRIGGER_DATA_NEXT: {
+      const SSTriggerTsdbTriggerDataRequest* pRequest = (const SSTriggerTsdbTriggerDataRequest*)pReq;
+      if (pReq->type == STRIGGER_PULL_TSDB_TRIGGER_DATA) {
+        TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRequest->startTime));
+        TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRequest->gid));
+        TAOS_CHECK_EXIT(tEncodeI8(&encoder, pRequest->order));
+        TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRequest->ver));
+      }
+      if (pRequest->historyTagVersion != 0) {
+        TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRequest->historyTagVersion));
+      }
       break;
     }
     case STRIGGER_PULL_TSDB_CALC_DATA: {
@@ -6745,9 +6796,16 @@ int32_t tSerializeSTriggerPullRequest(void* buf, int32_t bufLen, const SSTrigger
       TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRequest->skey));
       TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRequest->ekey));
       TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRequest->ver));
+      if (pRequest->historyTagVersion != 0) {
+        TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRequest->historyTagVersion));
+      }
       break;
     }
     case STRIGGER_PULL_TSDB_CALC_DATA_NEXT: {
+      SSTriggerTsdbCalcDataRequest* pRequest = (SSTriggerTsdbCalcDataRequest*)pReq;
+      if (pRequest->historyTagVersion != 0) {
+        TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRequest->historyTagVersion));
+      }
       break;
     }
     case STRIGGER_PULL_TIME_ALIGN_BOUND:
@@ -6834,7 +6892,7 @@ int32_t tSerializeSTriggerPullRequest(void* buf, int32_t bufLen, const SSTrigger
       SSTriggerWalMetaNewRequest* pRequest = (SSTriggerWalMetaNewRequest*)pReq;
       TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRequest->lastVer));
       TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRequest->ctime));
-      if (pRequest->withGroupColVals || pReq->timeAlignWalRound) {
+      if (pRequest->withGroupColVals || pReq->timeAlignWalRound || pRequest->requireAllVersions) {
         TAOS_CHECK_EXIT(tEncodeBool(&encoder, pRequest->withGroupColVals));
         TAOS_CHECK_EXIT(tEncodeU64(&encoder, pRequest->requestId));
       }
@@ -6853,7 +6911,7 @@ int32_t tSerializeSTriggerPullRequest(void* buf, int32_t bufLen, const SSTrigger
       TAOS_CHECK_EXIT(tEncodeI32(&encoder, nRanges));
       int32_t iter = 0;
       void*   px = tSimpleHashIterate(pRequest->ranges, NULL, &iter);
-      while (px != NULL) {
+      while (nRanges > 0 && px != NULL) {
         uint64_t* gid = tSimpleHashGetKey(px, NULL);
         TAOS_CHECK_EXIT(tEncodeU64(&encoder, *gid));
         int64_t* key = (int64_t*)px;
@@ -6868,7 +6926,7 @@ int32_t tSerializeSTriggerPullRequest(void* buf, int32_t bufLen, const SSTrigger
       SSTriggerWalMetaDataNewRequest* pRequest = (SSTriggerWalMetaDataNewRequest*)pReq;
       TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRequest->lastVer));
       TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRequest->endVer));
-      if (pRequest->withGroupColVals || pReq->timeAlignWalRound) {
+      if (pRequest->withGroupColVals || pReq->timeAlignWalRound || pRequest->requireAllVersions) {
         TAOS_CHECK_EXIT(tEncodeBool(&encoder, pRequest->withGroupColVals));
         TAOS_CHECK_EXIT(tEncodeU64(&encoder, pRequest->requestId));
       }
@@ -6959,12 +7017,43 @@ int32_t tSerializeSTriggerPullRequest(void* buf, int32_t bufLen, const SSTrigger
     }
   }
 
-  if (pReq->timeAlignWalRound &&
-      (pReq->type == STRIGGER_PULL_WAL_META_NEW || pReq->type == STRIGGER_PULL_WAL_META_DATA_NEW ||
-       pReq->type == STRIGGER_PULL_WAL_DATA_NEW)) {
-    if (!pReq->timeAlignWalRequest) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
-    TAOS_CHECK_EXIT(tEncodeU64(&encoder, pReq->timeAlignWalRound));
-    TAOS_CHECK_EXIT(tEncodeU64(&encoder, pReq->timeAlignWalRequest));
+  if (pReq->type == STRIGGER_PULL_WAL_META_NEW || pReq->type == STRIGGER_PULL_WAL_META_DATA_NEW ||
+      pReq->type == STRIGGER_PULL_WAL_DATA_NEW || pReq->type == STRIGGER_PULL_WAL_CALC_DATA_NEW) {
+    bool requireAllVersions = false;
+    int64_t historyVersion = 0;
+    const SArray* historyGroups = NULL;
+    const SSTriggerWalDataNewRequest* data = NULL;
+    if (pReq->type == STRIGGER_PULL_WAL_META_NEW) {
+      requireAllVersions = ((const SSTriggerWalMetaNewRequest*)pReq)->requireAllVersions;
+      historyVersion = ((const SSTriggerWalMetaNewRequest*)pReq)->historyVersion;
+      historyGroups = ((const SSTriggerWalMetaNewRequest*)pReq)->historyGroups;
+    } else if (pReq->type == STRIGGER_PULL_WAL_META_DATA_NEW) {
+      requireAllVersions = ((const SSTriggerWalMetaDataNewRequest*)pReq)->requireAllVersions;
+      historyVersion = ((const SSTriggerWalMetaDataNewRequest*)pReq)->historyVersion;
+      historyGroups = ((const SSTriggerWalMetaDataNewRequest*)pReq)->historyGroups;
+    } else {
+      data = (const SSTriggerWalDataNewRequest*)pReq;
+      requireAllVersions = data->requireAllVersions;
+    }
+    int32_t historyCount = taosArrayGetSize(historyGroups);
+    if (historyVersion < 0 || (historyVersion == 0 && historyCount > 0) ||
+        (historyVersion > 0 && (!requireAllVersions || pReq->timeAlignWalRound))) {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
+    if (pReq->timeAlignWalRound && !pReq->timeAlignWalRequest) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    if (pReq->timeAlignWalRound || requireAllVersions) {
+      // Preserve the existing alignment tail; zero IDs introduce a replay-only extension.
+      TAOS_CHECK_EXIT(tEncodeU64(&encoder, pReq->timeAlignWalRound));
+      TAOS_CHECK_EXIT(tEncodeU64(&encoder, pReq->timeAlignWalRound ? pReq->timeAlignWalRequest : 0));
+      if (requireAllVersions) TAOS_CHECK_EXIT(tEncodeBool(&encoder, requireAllVersions));
+      if (historyVersion > 0) {
+        TAOS_CHECK_EXIT(tEncodeI64(&encoder, historyVersion));
+        TAOS_CHECK_EXIT(tEncodeI32(&encoder, historyCount));
+        for (int32_t index = 0; index < historyCount; ++index) {
+          TAOS_CHECK_EXIT(tEncodeI64(&encoder, *(const int64_t*)taosArrayGet(historyGroups, index)));
+        }
+      }
+    }
   }
   tEndEncode(&encoder);
 
@@ -7041,6 +7130,17 @@ int32_t tDeserializeSTriggerPullRequest(void* buf, int32_t bufLen, SSTriggerPull
 
   TAOS_CHECK_EXIT(tDecodeI32(&decoder, &type));
   pBase->type = type;
+  if (type == STRIGGER_PULL_TSDB_META || type == STRIGGER_PULL_TSDB_META_NEXT) {
+    pReq->tsdbMetaReq.uids = NULL;
+  }
+  if (type == STRIGGER_PULL_WAL_META_NEW) {
+    pReq->walMetaNewReq.historyVersion = 0;
+    pReq->walMetaNewReq.historyGroups = NULL;
+  }
+  if (type == STRIGGER_PULL_WAL_META_DATA_NEW) {
+    pReq->walMetaDataNewReq.historyVersion = 0;
+    pReq->walMetaDataNewReq.historyGroups = NULL;
+  }
   if (type == STRIGGER_PULL_TIME_ALIGN_WAL_CHECK) pReq->walCheckReq.cells = NULL;
   TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pBase->streamId));
   TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pBase->readerTaskId));
@@ -7124,10 +7224,28 @@ int32_t tDeserializeSTriggerPullRequest(void* buf, int32_t bufLen, SSTriggerPull
     case STRIGGER_PULL_TSDB_META_NEXT: {
       SSTriggerTsdbMetaRequest* meta = &pReq->tsdbMetaReq;
       meta->roundId = meta->requestId = 0;
+      meta->uids = NULL;
       if (!tDecodeIsEnd(&decoder)) {
         TAOS_CHECK_EXIT(tDecodeU64(&decoder, &meta->roundId));
         TAOS_CHECK_EXIT(tDecodeU64(&decoder, &meta->requestId));
-        if (!meta->roundId || !meta->requestId || !tDecodeIsEnd(&decoder)) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+        if ((meta->roundId == 0) != (meta->requestId == 0)) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+        if (!tDecodeIsEnd(&decoder)) {
+          int32_t count = 0;
+          TAOS_CHECK_EXIT(tDecodeI32(&decoder, &count));
+          if (count < 0 || count > (decoder.size - decoder.pos) / sizeof(int64_t)) {
+            TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+          }
+          meta->uids = taosArrayInit(count, sizeof(int64_t));
+          if (meta->uids == NULL) TAOS_CHECK_EXIT(terrno);
+          for (int32_t index = 0; index < count; ++index) {
+            int64_t uid = 0;
+            TAOS_CHECK_EXIT(tDecodeI64(&decoder, &uid));
+            if (taosArrayPush(meta->uids, &uid) == NULL) TAOS_CHECK_EXIT(terrno);
+          }
+        }
+        if ((!meta->roundId && meta->uids == NULL) || !tDecodeIsEnd(&decoder)) {
+          TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+        }
       }
       break;
     }
@@ -7138,17 +7256,30 @@ int32_t tDeserializeSTriggerPullRequest(void* buf, int32_t bufLen, SSTriggerPull
       TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRequest->skey));
       TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRequest->ekey));
       TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRequest->ver));
+      pRequest->historyTagVersion = 0;
+      if (!tDecodeIsEnd(&decoder)) {
+        TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRequest->historyTagVersion));
+        if (pRequest->historyTagVersion <= 0 || pRequest->historyTagVersion != pRequest->ver ||
+            !tDecodeIsEnd(&decoder)) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      }
       break;
     }
-    case STRIGGER_PULL_TSDB_TRIGGER_DATA: {
-      SSTriggerTsdbTriggerDataRequest* pRequest = &(pReq->tsdbTriggerDataReq);
-      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRequest->startTime));
-      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRequest->gid));
-      TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pRequest->order));
-      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRequest->ver));
-      break;
-    }
+    case STRIGGER_PULL_TSDB_TRIGGER_DATA:
     case STRIGGER_PULL_TSDB_TRIGGER_DATA_NEXT: {
+      SSTriggerTsdbTriggerDataRequest* pRequest = &pReq->tsdbTriggerDataReq;
+      if (type == STRIGGER_PULL_TSDB_TRIGGER_DATA) {
+        TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRequest->startTime));
+        TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRequest->gid));
+        TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pRequest->order));
+        TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRequest->ver));
+      }
+      pRequest->historyTagVersion = 0;
+      if (!tDecodeIsEnd(&decoder)) {
+        TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRequest->historyTagVersion));
+        if (pRequest->historyTagVersion <= 0 ||
+            (type == STRIGGER_PULL_TSDB_TRIGGER_DATA && pRequest->historyTagVersion != pRequest->ver) ||
+            !tDecodeIsEnd(&decoder)) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      }
       break;
     }
     case STRIGGER_PULL_TSDB_CALC_DATA: {
@@ -7157,9 +7288,21 @@ int32_t tDeserializeSTriggerPullRequest(void* buf, int32_t bufLen, SSTriggerPull
       TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRequest->skey));
       TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRequest->ekey));
       TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRequest->ver));
+      pRequest->historyTagVersion = 0;
+      if (!tDecodeIsEnd(&decoder)) {
+        TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRequest->historyTagVersion));
+        if (pRequest->historyTagVersion <= 0 || pRequest->historyTagVersion != pRequest->ver ||
+            !tDecodeIsEnd(&decoder)) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      }
       break;
     }
     case STRIGGER_PULL_TSDB_CALC_DATA_NEXT: {
+      SSTriggerTsdbCalcDataRequest* pRequest = &pReq->tsdbCalcDataReq;
+      pRequest->historyTagVersion = 0;
+      if (!tDecodeIsEnd(&decoder)) {
+        TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRequest->historyTagVersion));
+        if (pRequest->historyTagVersion <= 0 || !tDecodeIsEnd(&decoder)) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      }
       break;
     }
     case STRIGGER_PULL_TIME_ALIGN_BOUND:
@@ -7275,6 +7418,7 @@ int32_t tDeserializeSTriggerPullRequest(void* buf, int32_t bufLen, SSTriggerPull
       if (!tDecodeIsEnd(&decoder)) {
         TAOS_CHECK_EXIT(tDecodeU64(&decoder, &pRequest->requestId));
       }
+      pRequest->requireAllVersions = false;
       break;
     }
     case STRIGGER_PULL_WAL_DATA_NEW:
@@ -7307,6 +7451,7 @@ int32_t tDeserializeSTriggerPullRequest(void* buf, int32_t bufLen, SSTriggerPull
         TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRange[1]));
         TAOS_CHECK_EXIT(tSimpleHashPut(pRequest->ranges, &gid, sizeof(gid), pRange, sizeof(pRange)));
       }
+      pRequest->requireAllVersions = false;
       break;
     }
     case STRIGGER_PULL_WAL_META_DATA_NEW: {
@@ -7324,6 +7469,7 @@ int32_t tDeserializeSTriggerPullRequest(void* buf, int32_t bufLen, SSTriggerPull
       if (!tDecodeIsEnd(&decoder)) {
         TAOS_CHECK_EXIT(tDecodeU64(&decoder, &pRequest->requestId));
       }
+      pRequest->requireAllVersions = false;
       break;
     }
     case STRIGGER_PULL_GROUP_COL_VALUE: {
@@ -7424,17 +7570,56 @@ int32_t tDeserializeSTriggerPullRequest(void* buf, int32_t bufLen, SSTriggerPull
   }
 
   if ((type == STRIGGER_PULL_WAL_META_NEW || type == STRIGGER_PULL_WAL_META_DATA_NEW ||
-       type == STRIGGER_PULL_WAL_DATA_NEW) &&
+       type == STRIGGER_PULL_WAL_DATA_NEW || type == STRIGGER_PULL_WAL_CALC_DATA_NEW) &&
       !tDecodeIsEnd(&decoder)) {
     TAOS_CHECK_EXIT(tDecodeU64(&decoder, &pBase->timeAlignWalRound));
     TAOS_CHECK_EXIT(tDecodeU64(&decoder, &pBase->timeAlignWalRequest));
-    if (!pBase->timeAlignWalRound || !pBase->timeAlignWalRequest || !tDecodeIsEnd(&decoder))
+    if (!!pBase->timeAlignWalRound != !!pBase->timeAlignWalRequest ||
+        (!pBase->timeAlignWalRound && tDecodeIsEnd(&decoder)))
       TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    if (!tDecodeIsEnd(&decoder)) {
+      bool requireAllVersions = false;
+      TAOS_CHECK_EXIT(tDecodeBool(&decoder, &requireAllVersions));
+      if (type == STRIGGER_PULL_WAL_META_NEW) {
+        pReq->walMetaNewReq.requireAllVersions = requireAllVersions;
+      } else if (type == STRIGGER_PULL_WAL_META_DATA_NEW) {
+        pReq->walMetaDataNewReq.requireAllVersions = requireAllVersions;
+      } else {
+        pReq->walDataNewReq.requireAllVersions = requireAllVersions;
+      }
+      if ((type == STRIGGER_PULL_WAL_META_NEW || type == STRIGGER_PULL_WAL_META_DATA_NEW) &&
+          !tDecodeIsEnd(&decoder)) {
+        int64_t* historyVersion = type == STRIGGER_PULL_WAL_META_NEW ? &pReq->walMetaNewReq.historyVersion
+                                                                   : &pReq->walMetaDataNewReq.historyVersion;
+        SArray** historyGroups = type == STRIGGER_PULL_WAL_META_NEW ? &pReq->walMetaNewReq.historyGroups
+                                                                  : &pReq->walMetaDataNewReq.historyGroups;
+        int32_t count = 0;
+        TAOS_CHECK_EXIT(tDecodeI64(&decoder, historyVersion));
+        TAOS_CHECK_EXIT(tDecodeI32(&decoder, &count));
+        if (*historyVersion <= 0 || !requireAllVersions || pBase->timeAlignWalRound || count < 0 ||
+            (uint32_t)count > TD_CODER_REMAIN_CAPACITY(&decoder) / sizeof(int64_t)) {
+          TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+        }
+        *historyGroups = taosArrayInit(count, sizeof(int64_t));
+        if (*historyGroups == NULL) TAOS_CHECK_EXIT(terrno);
+        for (int32_t index = 0; index < count; ++index) {
+          int64_t gid = 0;
+          TAOS_CHECK_EXIT(tDecodeI64(&decoder, &gid));
+          if (taosArrayPush(*historyGroups, &gid) == NULL) TAOS_CHECK_EXIT(terrno);
+        }
+      } else if (!pBase->timeAlignWalRound && !requireAllVersions) {
+        TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      }
+    }
+    if (!tDecodeIsEnd(&decoder)) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
   }
   tEndDecode(&decoder);
   if (type == STRIGGER_PULL_TIME_ALIGN_BOUND && !tDecodeIsEnd(&decoder)) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
 
 _exit:
+  if (code && (type == STRIGGER_PULL_WAL_META_NEW || type == STRIGGER_PULL_WAL_META_DATA_NEW)) {
+    tDestroySTriggerPullRequest(pReq);
+  }
   if (code && type == STRIGGER_PULL_TIME_ALIGN_WAL_RANGE) {
     taosArrayDestroy(pReq->walRangeReq.uids);
     pReq->walRangeReq.uids = NULL;
@@ -7705,6 +7890,10 @@ _exit:
 
 void tDestroySSTriggerCalcParam(void* ptr) {
   SSTriggerCalcParam* pParam = ptr;
+  if (pParam != NULL) {
+    taosArrayDestroy(pParam->stateEndKey);
+    pParam->stateEndKey = NULL;
+  }
   if (pParam && pParam->eventConditionPath != NULL) {
     taosMemoryFreeClear(pParam->eventConditionPath);
   }
@@ -12088,8 +12277,11 @@ int32_t tSerializeSStreamWalDataResponse(void* buf, int32_t bufLen, SSTriggerWal
 
   TAOS_CHECK_EXIT(tEncodeI64(&encoder, rsp->ver));
   TAOS_CHECK_EXIT(tEncodeI64(&encoder, rsp->verTime));
-  if (rsp->groupInfos != NULL) {
+  if (rsp->groupInfos != NULL || rsp->checkedHistoryVersion > 0) {
     TAOS_CHECK_EXIT(encodeGroupInfos(&encoder, rsp->groupInfos));
+  }
+  if (rsp->checkedHistoryVersion > 0) {
+    TAOS_CHECK_EXIT(tEncodeI64(&encoder, rsp->checkedHistoryVersion));
   }
   tEndEncode(&encoder);
 
@@ -12135,6 +12327,7 @@ int32_t tDeserializeSStreamWalDataResponse(void* buf, int32_t bufLen, SSTriggerW
   SSDataBlock* pBlock = NULL;
 
   TAOS_CHECK_EXIT(buf != NULL && bufLen > 0 && pRsp != NULL ? TSDB_CODE_SUCCESS : TSDB_CODE_INVALID_PARA);
+  pRsp->checkedHistoryVersion = 0;
   tDecoderInit(&decoder, buf, bufLen);
   TAOS_CHECK_EXIT(tStartDecode(&decoder));
 
@@ -12224,6 +12417,10 @@ int32_t tDeserializeSStreamWalDataResponse(void* buf, int32_t bufLen, SSTriggerW
   TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRsp->verTime));
   if (!tDecodeIsEnd(&decoder)) {
     TAOS_CHECK_EXIT(decodeGroupInfos(&decoder, &pRsp->groupInfos));
+  }
+  if (!tDecodeIsEnd(&decoder)) {
+    TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRsp->checkedHistoryVersion));
+    if (pRsp->checkedHistoryVersion <= 0) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
   }
 
   TAOS_CHECK_EXIT(tDecodeIsEnd(&decoder) ? TSDB_CODE_SUCCESS : TSDB_CODE_INVALID_MSG);

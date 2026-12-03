@@ -1191,6 +1191,7 @@ static void metaBuildEntryInfo(const SMetaEntry *pEntry, SMetaInfo *pInfo) {
 }
 
 static int32_t metaUidIdxUpsert(SMeta *pMeta, const SMetaHandleParam *pParam, EMetaTableOp op) {
+  atomic_add_fetch_64(&pMeta->tableEntryGen, 1);
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t vgId = TD_VID(pMeta->pVnode);
 
@@ -1227,6 +1228,7 @@ static int32_t metaUidIdxUpdate(SMeta *pMeta, const SMetaHandleParam *pParam) {
 }
 
 static int32_t metaUidIdxDelete(SMeta *pMeta, const SMetaHandleParam *pParam) {
+  atomic_add_fetch_64(&pMeta->tableEntryGen, 1);
   int32_t code = 0;
 
   const SMetaEntry *pEntry = pParam->pOldEntry;

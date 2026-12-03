@@ -461,6 +461,7 @@ typedef struct SDynQueryCtrlVtbScan {
   bool          isSuperTable;
   bool          hasLocalTag;       // Planner flag: true if STB has local (non-ref) tags
   bool          useTagScan;
+  int32_t       numValueCols;  // nonzero for compact TIME_ALIGN stream calculations
   char          dbName[TSDB_DB_NAME_LEN];
   char          tbName[TSDB_TABLE_NAME_LEN];
   uint64_t      suid;
@@ -595,6 +596,7 @@ typedef struct SWindowLogicNode {
   SNode*                pTsEnd;
   // for state window
   SNodeList*            pStateExprs;
+  SNodeList*            pStateZeroths;
   EStateWinExtendOption extendOption;
   // for event window
   SNode*                pStartCond;
@@ -1244,6 +1246,7 @@ typedef struct SVtbScanDynCtrlBasic {
   bool       scanAllCols;
   bool       isSuperTable;
   bool       hasLocalTag;       // Planner flag: true if STB has local (non-ref) tags
+  int32_t    numValueCols;      // remaining pScanCols contribute only source timestamps
   char       dbName[TSDB_DB_NAME_LEN];
   char       tbName[TSDB_TABLE_NAME_LEN];
   uint64_t   suid;
@@ -1401,9 +1404,16 @@ typedef struct SSessionWinodwPhysiNode {
 typedef struct SStateWindowPhysiNode {
   SWindowPhysiNode window;
   SNodeList*       pStateKeys;
+  SNodeList*       pStateZeroths;
   ETrueForType     trueForType;
   int32_t          trueForCount;
   int64_t          trueForDuration;
+  ETrueForType     startTrueForType;
+  int32_t          startTrueForCount;
+  int64_t          startTrueForDuration;
+  ETrueForType     endTrueForType;
+  int32_t          endTrueForCount;
+  int64_t          endTrueForDuration;
   EStateWinExtendOption extendOption;
 } SStateWindowPhysiNode;
 

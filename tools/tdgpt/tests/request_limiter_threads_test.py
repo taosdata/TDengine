@@ -28,6 +28,7 @@ import pytest
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 import lib.app as app_module
+import lib.request_limiter as limiter_module
 from lib import conf as conf_module
 from lib.conf import Configure
 
@@ -104,9 +105,36 @@ def test_get_server_threads_returns_none_when_not_declared(tmp_path, restore_con
 
 def test_capacity_check_reports_undersized_thread_pool(caplog):
     with caplog.at_level(logging.ERROR):
-        app_module._check_server_thread_capacity(_StubConf(threads=4), max_concurrent=8, max_queued=64)
+        limiter_module.check_server_thread_capacity(_StubConf(threads=4), max_concurrent=8, max_queued=64)
 
     assert "server threads (4)" in caplog.text
+    # Fewer threads than the cap is the worse case: no rejection can ever happen.
+    assert "can never reject a request" in caplog.text
+
+
+def test_capacity_check_separates_a_pool_too_small_for_the_queue(caplog):
+    """Between the cap and the cap plus queue the limiter still works, just partly."""
+    with caplog.at_level(logging.ERROR):
+        limiter_module.check_server_thread_capacity(_StubConf(threads=10), max_concurrent=8, max_queued=64)
+
+    assert "outside the request limiter" in caplog.text
+    assert "can never reject a request" not in caplog.text
+
+
+def test_capacity_check_separates_a_pool_below_the_cap(caplog):
+    """A pool below the cap is not just small: it makes every rejection unreachable."""
+    with caplog.at_level(logging.ERROR):
+        limiter_module.check_server_thread_capacity(_StubConf(threads=4), max_concurrent=8, max_queued=64)
+
+    assert "can never reject a request" in caplog.text
+
+
+def test_capacity_check_reports_a_pool_short_of_the_queue_only(caplog):
+    with caplog.at_level(logging.ERROR):
+        limiter_module.check_server_thread_capacity(_StubConf(threads=10), max_concurrent=8, max_queued=64)
+
+    assert "excess requests wait in the server thread pool" in caplog.text
+    assert "can never reject a request" not in caplog.text
 
 
 def test_capacity_check_is_quiet_when_thread_pool_fits(caplog, monkeypatch):
@@ -114,7 +142,7 @@ def test_capacity_check_is_quiet_when_thread_pool_fits(caplog, monkeypatch):
     monkeypatch.delenv("TDGPT_CONF", raising=False)
 
     with caplog.at_level(logging.DEBUG):
-        app_module._check_server_thread_capacity(_StubConf(threads=74), max_concurrent=8, max_queued=64)
+        limiter_module.check_server_thread_capacity(_StubConf(threads=74), max_concurrent=8, max_queued=64)
 
     assert caplog.text == ""
 
@@ -124,7 +152,7 @@ def test_capacity_check_warns_when_gunicorn_config_file_is_unknown(caplog, monke
     monkeypatch.delenv("TDGPT_CONF", raising=False)
 
     with caplog.at_level(logging.WARNING):
-        app_module._check_server_thread_capacity(_StubConf(threads=74), max_concurrent=8, max_queued=64)
+        limiter_module.check_server_thread_capacity(_StubConf(threads=74), max_concurrent=8, max_queued=64)
 
     assert "TDGPT_CONF is unset" in caplog.text
 
@@ -135,7 +163,7 @@ def test_capacity_check_accepts_missing_threads_setting(caplog, monkeypatch):
     monkeypatch.delenv("TDGPT_CONF", raising=False)
 
     with caplog.at_level(logging.DEBUG):
-        app_module._check_server_thread_capacity(_StubConf(threads=None), max_concurrent=8, max_queued=64)
+        limiter_module.check_server_thread_capacity(_StubConf(threads=None), max_concurrent=8, max_queued=64)
 
     assert caplog.text == ""
 
@@ -147,13 +175,32 @@ def _load_config_module(config_path):
     return config_module
 
 
+def _copy_shipped_config(tmp_path, enabled):
+    """Write the shipped config to tmp_path with its file-level switch set to ``enabled``."""
+    shipped = os.path.join(os.path.dirname(__file__), "..", "cfg", "taosanode.config.py")
+    source = os.path.join(tmp_path, "taosanode.config.py")
+    with open(shipped, encoding="utf-8") as handle:
+        body = handle.read()
+    body, replaced = re.subn(
+        r"^request_limiter_enabled = (?:True|False)$",
+        f"request_limiter_enabled = {enabled}",
+        body,
+        flags=re.MULTILINE,
+    )
+    assert replaced == 1, "the shipped config must declare request_limiter_enabled once"
+    with open(source, "w", encoding="utf-8") as handle:
+        handle.write(body)
+    return source
+
+
 def _load_shipped_config():
     config_path = os.path.join(os.path.dirname(__file__), "..", "cfg", "taosanode.config.py")
     return _load_config_module(config_path)
 
 
-def test_fallbacks_match_shipped_config_defaults():
+def test_fallbacks_match_shipped_config_defaults(monkeypatch):
     """An upgrade keeps the old config file, so its missing keys fall back to these values."""
+    monkeypatch.delenv("TDGPT_REQUEST_LIMITER", raising=False)
     shipped = _load_shipped_config()
 
     assert conf_module.DEFAULT_REQUEST_LIMITER_ENABLED == shipped.request_limiter_enabled
@@ -161,7 +208,6 @@ def test_fallbacks_match_shipped_config_defaults():
     assert conf_module.DEFAULT_MAX_QUEUED_REQUESTS == shipped.max_queued_requests
     assert conf_module.DEFAULT_QUEUE_WAIT_RATIO == shipped.queue_wait_ratio
     assert conf_module.DEFAULT_QUEUE_WAIT_MIN == shipped.queue_wait_min
-    assert conf_module.DEFAULT_QUEUE_WAIT_MAX == shipped.queue_wait_max
     assert conf_module.DEFAULT_CALLER_TIMEOUT == shipped.caller_default_timeout
     assert conf_module.DEFAULT_LIMIT_RESERVE_THREADS == shipped.limit_reserve_threads
 
@@ -176,7 +222,6 @@ def test_getters_use_fallbacks_when_config_omits_limits(tmp_path, restore_config
     assert conf.get_max_queued_requests() == conf_module.DEFAULT_MAX_QUEUED_REQUESTS
     assert conf.get_queue_wait_ratio() == conf_module.DEFAULT_QUEUE_WAIT_RATIO
     assert conf.get_queue_wait_min() == conf_module.DEFAULT_QUEUE_WAIT_MIN
-    assert conf.get_queue_wait_max() == conf_module.DEFAULT_QUEUE_WAIT_MAX
     assert conf.get_caller_default_timeout() == conf_module.DEFAULT_CALLER_TIMEOUT
     assert conf.get_legacy_queue_wait_timeout() is None
 
@@ -191,10 +236,10 @@ def test_queue_wait_ratio_rejects_a_boolean(tmp_path, restore_configure):
         conf.get_queue_wait_ratio()
 
 
-def test_queue_wait_range_is_validated(tmp_path, restore_configure):
+def test_queue_wait_floor_is_validated(tmp_path, restore_configure):
     config_path = _write_config(
         tmp_path,
-        "queue_wait_min = 200\nqueue_wait_max = 100\n",
+        "queue_wait_min = 1201\n",
     )
 
     conf = Configure.init(config_path)
@@ -252,23 +297,10 @@ def test_request_limiter_env_override_wins(tmp_path, restore_configure, monkeypa
 
 
 @pytest.mark.parametrize("enabled", [True, False])
-def test_thread_pool_follows_the_switch(tmp_path, enabled):
+def test_thread_pool_follows_the_switch(tmp_path, enabled, monkeypatch):
     """The pool covers the queue when on, and returns to its pre-limiter size when off."""
-    shipped = os.path.join(os.path.dirname(__file__), "..", "cfg", "taosanode.config.py")
-    source = os.path.join(tmp_path, "taosanode.config.py")
-    with open(shipped, encoding="utf-8") as handle:
-        body = handle.read()
-    body, replaced = re.subn(
-        r"^request_limiter_enabled = (?:True|False)$",
-        f"request_limiter_enabled = {enabled}",
-        body,
-        flags=re.MULTILINE,
-    )
-    assert replaced == 1, "the shipped config must declare request_limiter_enabled once"
-    with open(source, "w", encoding="utf-8") as handle:
-        handle.write(body)
-
-    config_module = _load_config_module(source)
+    monkeypatch.delenv("TDGPT_REQUEST_LIMITER", raising=False)
+    config_module = _load_config_module(_copy_shipped_config(tmp_path, enabled))
 
     assert config_module.request_limiter_enabled is enabled
     if enabled:
@@ -286,3 +318,67 @@ def test_thread_pool_follows_the_switch(tmp_path, enabled):
     # Windows and Linux must not disagree: both derive their pool from the same
     # expression, so one number covers both platform roles.
     assert config_module.waitress_config["threads"] == config_module.threads
+
+
+@pytest.mark.parametrize("override,enabled", [("on", True), ("off", False)])
+def test_thread_pool_follows_the_env_override(monkeypatch, override, enabled):
+    """`on` exported without editing the file must resize the pool, or the limiter is inert."""
+    monkeypatch.setenv("TDGPT_REQUEST_LIMITER", override)
+
+    config_module = _load_shipped_config()
+
+    assert config_module.request_limiter_enabled is False, "the shipped file stays off"
+    assert config_module._request_limiter_enabled is enabled
+    required = (
+        config_module.max_concurrent_requests
+        + config_module.max_queued_requests
+        + config_module.limit_reserve_threads
+    )
+    floor = max(multiprocessing.cpu_count() // 8 + 1, 2)
+    if enabled:
+        # This is the regression `on` alone used to have: a pool below the cap can
+        # never block, so every request would wait in gunicorn's own queue.
+        assert config_module.threads == max(floor, required)
+    else:
+        assert config_module.threads == floor
+
+
+@pytest.mark.parametrize(
+    "file_flag,override,expected",
+    [
+        (False, None, False),
+        (False, "on", True),
+        (True, "off", False),
+        (True, None, True),
+    ],
+)
+def test_pool_and_runtime_switch_agree(tmp_path, restore_configure, monkeypatch, file_flag, override, expected):
+    """The pool and the runtime switch must read the same value, or the pool is sized for the wrong state."""
+    if override is None:
+        monkeypatch.delenv("TDGPT_REQUEST_LIMITER", raising=False)
+    else:
+        monkeypatch.setenv("TDGPT_REQUEST_LIMITER", override)
+    config_path = _copy_shipped_config(tmp_path, file_flag)
+
+    config_module = _load_config_module(config_path)
+    conf = Configure.init(config_path)
+
+    assert config_module._request_limiter_enabled is expected
+    assert conf.get_request_limiter_enabled() is expected
+
+
+def test_env_override_word_lists_match_lib_conf(monkeypatch):
+    """The config file loads before lib is importable, so the vocabularies must stay identical."""
+    monkeypatch.delenv("TDGPT_REQUEST_LIMITER", raising=False)
+    shipped = _load_shipped_config()
+
+    assert shipped._LIMITER_OFF_WORDS == conf_module._REQUEST_LIMITER_OFF_VALUES
+    assert shipped._LIMITER_ON_WORDS == conf_module._REQUEST_LIMITER_ON_VALUES
+
+
+def test_config_rejects_an_unknown_env_override(monkeypatch):
+    """Fail at gunicorn startup rather than sizing the pool for a guess."""
+    monkeypatch.setenv("TDGPT_REQUEST_LIMITER", "sometimes")
+
+    with pytest.raises(ValueError, match="on or off"):
+        _load_shipped_config()

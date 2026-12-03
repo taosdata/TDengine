@@ -345,14 +345,17 @@ def parse_time_delta_string(time_str: str):
 
 def parse_args():
     """Parse command line arguments (only used when running directly with python)"""
-    parser = argparse.ArgumentParser(description="TDgpt analytics service")
-    parser.add_argument(
-        "-c",
-        "--config",
-        dest="conf_path",
-        default=None,
-        help="path to configuration file",
-    )
+    parser = argparse.ArgumentParser(description='TDgpt analytics service')
+    parser.add_argument('-c', '--config', dest='conf_path', default=None,
+                        help='path to configuration file')
+    parser.add_argument('--tls', dest='tls_enabled', action='store_true', default=False,
+                        help='enable TLS for the server')
+    parser.add_argument('--tls-cert', dest='tls_cert_file', default=None,
+                        help='path to TLS certificate file')
+    parser.add_argument('--tls-key', dest='tls_key_file', default=None,
+                        help='path to TLS private key file')
+    parser.add_argument('--tls-ca', dest='tls_ca_file', default=None,
+                        help='path to TLS CA certificate file (optional)')
     return parser.parse_args()
 
 
