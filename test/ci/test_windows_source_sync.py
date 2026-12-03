@@ -320,6 +320,25 @@ class SourceSyncTest(unittest.TestCase):
             self.assertEqual(ci.main(), 1)
             collect.assert_not_called()
 
+    def test_failed_jom_publishes_only_current_build_log(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            debug_dir = root / "debug"
+            artifact_dir = root / "artifacts"
+            debug_dir.mkdir()
+            (debug_dir / "build.log").write_text("old build output")
+            (debug_dir / "junit-windows.xml").write_text("old test report")
+
+            def failed_jom(*args, stdout, **kwargs):
+                stdout.write("first compiler error\n" + "progress\n" * 400)
+                return subprocess.CompletedProcess(args, 2)
+
+            with patch.object(ci, "run", side_effect=failed_jom):
+                result = ci.run_logged_build("jom", debug_dir, {}, artifact_dir)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(list(artifact_dir.iterdir()), [artifact_dir / "build.log"])
+            self.assertEqual((artifact_dir / "build.log").read_text(), "first compiler error\n" + "progress\n" * 400)
+
     def test_build_failure_stops_tests_and_prints_errors_after_cleanup(self):
         with tempfile.TemporaryDirectory() as temporary:
             debug_dir = Path(temporary)
