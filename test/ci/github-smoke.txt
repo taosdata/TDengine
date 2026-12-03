@@ -1,0 +1,6 @@
+cases/02-Databases/01-Create/test_db_name_rules.py::TestDatabaseNameRules::test_database_len
+cases/04-SuperTables/01-Create/test_table_comment.py::TestTableComment::test_table_comment
+cases/06-DataIngestion/02-STMT/test_stmt_basic.py::TestStmtBasic::test_stmt_basic
+cases/09-DataQuerying/04-OrderBy/test_smalldata_scan_sort.py::TestSmallDataScanSort::test_smalldata_scan_sort
+cases/17-DataSubscription/01-Mgmt/test_topic.py::TestTmpTopic::test_tmq_topic
+cases/18-StreamProcessing/04-Options/test_options_basic.py::TestStreamOptionsBasic::test_pre_filter_time_range[realtime]
