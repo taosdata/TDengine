@@ -1944,6 +1944,33 @@ TEST_F(PlanJoinTest, asofExplicitTimePrecedesInputOrdering) {
   }
 }
 
+TEST_F(PlanJoinTest, asofUsesSingleTimeEquality) {
+  useDb("root", "test");
+  for (const string side : {"LEFT", "RIGHT"}) {
+    for (const string leftKey : {"ts", "c3"}) {
+      for (const string rightKey : {"ts", "c3"}) {
+        SCOPED_TRACE(side + " l." + leftKey + " = r." + rightKey);
+        setLogicPlanCheck([=](const SLogicNode* root, bool optimized) {
+          auto* join = (const SJoinLogicNode*)findNode(
+              root, QUERY_NODE_LOGIC_PLAN_JOIN);
+          ASSERT_NE(join, nullptr);
+          auto* cond = (const SOperatorNode*)join->pPrimKeyEqCond;
+          ASSERT_NE(cond, nullptr);
+          EXPECT_EQ(cond->opType, OP_TYPE_EQUAL);
+          EXPECT_EQ(join->addPrimEqCond, nullptr);
+          ASSERT_EQ(nodeType(cond->pLeft), QUERY_NODE_COLUMN);
+          ASSERT_EQ(nodeType(cond->pRight), QUERY_NODE_COLUMN);
+          EXPECT_EQ(((const SColumnNode*)cond->pLeft)->colName, leftKey);
+          EXPECT_EQ(((const SColumnNode*)cond->pRight)->colName, rightKey);
+        });
+        run("SELECT l.c1, r.c1 FROM stream_t2 l " + side +
+            " ASOF JOIN stream_t2 r ON l.c1 = r.c1 AND r." + rightKey +
+            " = l." + leftKey);
+      }
+    }
+  }
+}
+
 TEST_F(PlanJoinTest, temporalJoinTagGroupsWithCorrectiveSort) {
   useDb("root", "test");
   for (const string side : {"LEFT", "RIGHT"}) {
