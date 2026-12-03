@@ -74,6 +74,7 @@ typedef struct {
   int8_t      fillHistory;
   STimeWindow winRange;
   STimeWindow extWinRange;
+  bool        keepVtableAlignSeeds;  // successive source fetches in one aligned stream calculation
   bool        winRangeValid;
   bool        extWinRangeValid;
 

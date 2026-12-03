@@ -461,6 +461,7 @@ typedef struct SDynQueryCtrlVtbScan {
   bool          isSuperTable;
   bool          hasLocalTag;       // Planner flag: true if STB has local (non-ref) tags
   bool          useTagScan;
+  int32_t       numValueCols;  // nonzero for compact TIME_ALIGN stream calculations
   char          dbName[TSDB_DB_NAME_LEN];
   char          tbName[TSDB_TABLE_NAME_LEN];
   uint64_t      suid;
@@ -1243,6 +1244,7 @@ typedef struct SVtbScanDynCtrlBasic {
   bool       scanAllCols;
   bool       isSuperTable;
   bool       hasLocalTag;       // Planner flag: true if STB has local (non-ref) tags
+  int32_t    numValueCols;      // remaining pScanCols contribute only source timestamps
   char       dbName[TSDB_DB_NAME_LEN];
   char       tbName[TSDB_TABLE_NAME_LEN];
   uint64_t   suid;

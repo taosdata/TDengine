@@ -21,6 +21,31 @@ static int32_t fixedRangeTicks(int64_t amount, int8_t unit, int8_t precision, ui
   return TSDB_CODE_SUCCESS;
 }
 
+static TSKEY extendAlignBound(TSKEY ts, uint64_t ticks, bool upper) {
+  uint64_t room = upper ? (uint64_t)TSKEY_MAX - (uint64_t)ts : (uint64_t)ts - (uint64_t)TSKEY_MIN;
+  if (ticks >= room) return upper ? TSKEY_MAX : TSKEY_MIN;
+  return upper ? (TSKEY)((uint64_t)ts + ticks) : (TSKEY)((uint64_t)ts - ticks);
+}
+
+int32_t fillAlignScanBound(TSKEY ts, int64_t amount, int8_t unit, int8_t precision, timezone_t tz, bool upper,
+                           TSKEY* bound) {
+  if (IS_CALENDAR_TIME_DURATION(unit)) {
+    // Inverting a month addition can lose three days at month end. Include a
+    // fourth day for local-time transitions. On overflow keep the side open.
+    TSKEY    shifted = ts;
+    int64_t  delta = upper ? amount : -amount;
+    int32_t  code = taosTimeAddCalendarMonths(ts, delta, unit, precision, tz, &shifted);
+    uint64_t margin = 4ULL * 86400 * TSDB_TICK_PER_SECOND(precision);
+    *bound = code == TSDB_CODE_SUCCESS ? extendAlignBound(shifted, margin, upper) : (upper ? TSKEY_MAX : TSKEY_MIN);
+    return TSDB_CODE_SUCCESS;
+  }
+  SFillPrevRange span = {0};
+  TAOS_CHECK_RETURN(fillPrevRangeInit(&span, true, amount, unit, precision, NULL));
+  *bound = extendAlignBound(ts, span.ticks, upper);
+  fillPrevRangeDestroy(&span);
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t fillPrevRangeInit(SFillPrevRange* pRange, bool hasSpan, int64_t amount, int8_t unit, int8_t precision,
                           const char* tzName) {
   timezone_t tz = NULL;

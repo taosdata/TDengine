@@ -1954,7 +1954,9 @@ static int32_t createTableScanPhysiNode(SPhysiPlanContext* pCxt, SSubplan* pSubp
   pTableScan->firstDayOfWeek = pScanLogicNode->firstDayOfWeek;
   pTableScan->timezone = pScanLogicNode->timezone;
   tstrncpy(pTableScan->timezoneName, pScanLogicNode->timezoneName, sizeof(pTableScan->timezoneName));
-  if (pTableScan->timezoneName[0] == '\0' && alignColsHaveSpan(pTableScan->pAlignCols) &&
+  const STimeRangeNode* runtimeRange = (const STimeRangeNode*)pTableScan->pTimeRange;
+  if (pTableScan->timezoneName[0] == '\0' &&
+      (alignColsHaveSpan(pTableScan->pAlignCols) || (runtimeRange && runtimeRange->pAlignRangeCols)) &&
       pCxt->pPlanCxt != NULL) {
     tstrncpy(pTableScan->timezoneName, pCxt->pPlanCxt->timezoneName, sizeof(pTableScan->timezoneName));
   }
@@ -6115,6 +6117,7 @@ static int32_t updateDynQueryCtrlVtbScanInfo(SPhysiPlanContext* pCxt, SNodeList*
     PLAN_ERR_JRET(nodesCloneList(pLogicNode->node.pTargets, &pDynCtrl->vtbScan.pScanCols));
   }
 
+  pDynCtrl->vtbScan.numValueCols = pLogicNode->vtbScan.numValueCols;
   pDynCtrl->vtbScan.scanAllCols = pLogicNode->vtbScan.scanAllCols;
   pDynCtrl->vtbScan.suid = pLogicNode->vtbScan.suid;
   pDynCtrl->vtbScan.uid = pLogicNode->vtbScan.uid;

@@ -2870,6 +2870,21 @@ static bool vtableScanNeedsColumn(const SOperatorInfo* pOperator, col_id_t colId
   return false;
 }
 
+static void convertVtableScanWindow(STableScanInfo* info, bool aligned) {
+  STimeWindow* window = &info->base.cond.twindows;
+  uint8_t      from = info->vtablePrecision, to = info->srcPrecision;
+  if (from > TSDB_TIME_PRECISION_NANO || to > TSDB_TIME_PRECISION_NANO || from == to || isEmptyQueryTimeWindow(window))
+    return;
+  if (window->skey != TSKEY_MIN && window->skey != TSKEY_MAX) {
+    window->skey =
+        aligned ? convertTimeAlignBound(window->skey, from, to, false) : convertTimePrecision(window->skey, from, to);
+  }
+  if (window->ekey != TSKEY_MIN && window->ekey != TSKEY_MAX) {
+    window->ekey =
+        aligned ? convertTimeAlignBound(window->ekey, from, to, true) : convertTimePrecision(window->ekey, from, to);
+  }
+}
+
 static int32_t createVTableScanInfoFromBatchParam(SOperatorInfo* pOperator) {
   int32_t                  code = 0;
   int32_t                  lino = 0;
@@ -3089,8 +3104,10 @@ static int32_t createVTableScanInfoFromBatchParam(SOperatorInfo* pOperator) {
          pInfo->cachedTimeWindow.skey, pInfo->cachedTimeWindow.ekey,
          pInfo->base.orgCond.twindows.skey, pInfo->base.orgCond.twindows.ekey, GET_TASKID(pTaskInfo));
 
+  const STableScanPhysiNode* scan = pOperator->pPhyNode;
+  bool                       streamAlign = scan->alignSourceRange && pTaskInfo->pStreamRuntimeInfo;
   if (isNewTable) {
-    if (pInfo->cachedTimeWindow.skey == INT64_MAX && pInfo->cachedTimeWindow.ekey == INT64_MIN) {
+    if (streamAlign || (pInfo->cachedTimeWindow.skey == INT64_MAX && pInfo->cachedTimeWindow.ekey == INT64_MIN)) {
       pInfo->base.cond.twindows.skey = pInfo->base.orgCond.twindows.skey;
       pInfo->base.cond.twindows.ekey = pInfo->base.orgCond.twindows.ekey;
     } else {
@@ -3110,17 +3127,7 @@ static int32_t createVTableScanInfoFromBatchParam(SOperatorInfo* pOperator) {
   pInfo->ignoreTag = true;
 
   setVtableScanPrecisions(pInfo, pOrgTbInfo);
-  if (pInfo->srcPrecision <= TSDB_TIME_PRECISION_NANO &&
-      pInfo->vtablePrecision <= TSDB_TIME_PRECISION_NANO &&
-      pInfo->srcPrecision != pInfo->vtablePrecision) {
-    STimeWindow* pWindow = &pInfo->base.cond.twindows;
-    if (TSKEY_MIN != pWindow->skey && TSKEY_MAX != pWindow->skey) {
-      pWindow->skey = convertTimePrecision(pWindow->skey, pInfo->vtablePrecision, pInfo->srcPrecision);
-    }
-    if (TSKEY_MIN != pWindow->ekey && TSKEY_MAX != pWindow->ekey) {
-      pWindow->ekey = convertTimePrecision(pWindow->ekey, pInfo->vtablePrecision, pInfo->srcPrecision);
-    }
-  }
+  convertVtableScanWindow(pInfo, streamAlign);
 
   code = createOneDataBlockWithColArray(pInfo->pOrgBlock, pBlockColArray, &pInfo->pResBlock);
   QUERY_CHECK_CODE(code, lino, _return);
@@ -3235,12 +3242,102 @@ typedef enum {
 } EAlignSourcePhase;
 
 typedef struct {
+  STableScanInfo* owner;
+  SMetaReader     table;
+  SMetaReader     stable;
+  void (*clearReader)(SMetaReader*);
+} SVtableSourceMeta;
+
+typedef struct {
   STimeWindow window;
   int64_t endVersion;
   EAlignSourcePhase phase;
+  SVtableSourceMeta* source;
+  bool               startMainGroup;
 } SAlignSourceState;
 
+static void forceCloseTableScanReader(STableScanBase* pBase);
+
+static void destroyAlignSourceState(void* value) {
+  SAlignSourceState* state = value;
+  if (state->source) {
+    // Reset or a fresh binding can abandon an already-open body mid-scan.
+    STableScanInfo* info = state->source->owner;
+    uint64_t        uid = state->source->table.me.uid;
+    void**          reader = taosHashGet(info->readerCache, &uid, sizeof(uid));
+    if (state->phase == ALIGN_MAIN_RUNNING && reader) {
+      if (*reader == info->base.dataReader) {
+        int32_t code = closeTableScanReader(&info->base);
+        if (code) {
+          qError("failed to flush aligned source reader since %s", tstrerror(code));
+          forceCloseTableScanReader(&info->base);
+        }
+      } else {
+        info->base.readerAPI.tsdReaderClose(*reader);
+      }
+      int32_t code = taosHashRemove(info->readerCache, &uid, sizeof(uid));
+      if (code) {
+        qError("failed to remove aligned source reader from cache, uid:%" PRIu64 " since %s", uid, tstrerror(code));
+      }
+    }
+    state->source->clearReader(&state->source->table);
+    state->source->clearReader(&state->source->stable);
+    taosMemoryFree(state->source);
+  }
+}
+
+static int32_t getAlignSourceState(STableScanInfo* info, bool first, const void* key, size_t size,
+                                   SAlignSourceState** state) {
+  if (!info->pVtbAlignSeedStates) {
+    info->pVtbAlignSeedStates = taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), true, HASH_NO_LOCK);
+    if (!info->pVtbAlignSeedStates) return terrno;
+    taosHashSetFreeFp(info->pVtbAlignSeedStates, destroyAlignSourceState);
+  }
+  if (first) {
+    SAlignSourceState initial = {.phase = ALIGN_BEFORE_SEED};
+    TAOS_CHECK_RETURN(taosHashPut(info->pVtbAlignSeedStates, key, size, &initial, sizeof(initial)));
+  }
+  *state = taosHashGet(info->pVtbAlignSeedStates, key, size);
+  return *state ? TSDB_CODE_SUCCESS : TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+}
+
+// The released readers own the decoded schema and tags. A seeded stream
+// keeps them with the source state so every page maps the original UID.
+static int32_t getVtableSourceMeta(SOperatorInfo* op, const char* name, bool first, SAlignSourceState* state,
+                                   SVtableSourceMeta* local, SVtableSourceMeta** result) {
+  STableScanInfo*    info = op->info;
+  SStorageAPI*       api = &op->pTaskInfo->storageAPI;
+  SVtableSourceMeta* src = local;
+  if (state) {
+    if (!first) {
+      *result = state->source;
+      return *result ? TSDB_CODE_SUCCESS : TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+    state->source = taosMemoryCalloc(1, sizeof(*src));
+    if (!state->source) return terrno;
+    src = state->source;
+  }
+  src->owner = info;
+  src->clearReader = api->metaReaderFn.clearReader;
+  api->metaReaderFn.initReader(&src->table, info->base.readHandle.vnode, META_READER_LOCK, &api->metaFn,
+                               info->base.readHandle.txnId);
+  int32_t code = api->metaReaderFn.getTableEntryByName(&src->table, name);
+  api->metaReaderFn.readerReleaseLock(&src->table);
+  TAOS_CHECK_RETURN(code);
+  if (src->table.me.type == TSDB_CHILD_TABLE || src->table.me.type == TSDB_VIRTUAL_CHILD_TABLE) {
+    api->metaReaderFn.initReader(&src->stable, info->base.readHandle.vnode, META_READER_LOCK, &api->metaFn,
+                                 info->base.readHandle.txnId);
+    code = api->metaReaderFn.getTableEntryByUid(&src->stable, src->table.me.ctbEntry.suid);
+    api->metaReaderFn.readerReleaseLock(&src->stable);
+    TAOS_CHECK_RETURN(code);
+  }
+  *result = src;
+  return TSDB_CODE_SUCCESS;
+}
+
 #if defined(BUILD_TEST)
+void scanTestConvertVtableScanWindow(STableScanInfo* info) { convertVtableScanWindow(info, true); }
+
 int32_t scanTestAddPendingAlignSource(SHashObj* states, uint64_t uid, STimeWindow window) {
   SAlignSourceState state = {.window = window, .phase = ALIGN_MAIN_PENDING};
   return taosHashPut(states, &uid, sizeof(uid), &state, sizeof(state));
@@ -3287,6 +3384,19 @@ static int32_t openPendingAlignReader(SOperatorInfo* op, SAlignSourceState* stat
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t finishVirtualAlignSeed(SOperatorInfo* op, SAlignSourceState* state, uint64_t uid, bool publish) {
+  STableScanInfo* info = op->info;
+  state->endVersion = info->base.cond.endVersion;
+  state->phase = ALIGN_MAIN_PENDING;
+  if (!publish || !state->source) return TSDB_CODE_SUCCESS;
+
+  // Keep the body reader's storage schema and version across the seed handoff.
+  TAOS_CHECK_RETURN(openPendingAlignReader(op, state, uid));
+  TAOS_CHECK_RETURN(op->pTaskInfo->storageAPI.tsdReader.tsdReaderSetDatablock(info->base.dataReader, NULL));
+  state->startMainGroup = true;
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t createVTableScanInfoFromParam(SOperatorInfo* pOperator) {
   int32_t                  code = 0;
   int32_t                  lino = 0;
@@ -3295,8 +3405,11 @@ static int32_t createVTableScanInfoFromParam(SOperatorInfo* pOperator) {
   SStorageAPI*             pAPI = &pTaskInfo->storageAPI;
   STableListInfo*          pListInfo = pInfo->base.pTableListInfo;
   STableScanOperatorParam* pParam = (STableScanOperatorParam*)pOperator->pOperatorGetParam->value;
-  SMetaReader              orgTable = {0};
-  SMetaReader              superTable = {0};
+  SVtableSourceMeta          localMeta = {0};
+  SVtableSourceMeta*         source = NULL;
+  const STableScanPhysiNode* node = pOperator->pPhyNode;
+  bool                       streamAlign = node->alignSourceRange && pTaskInfo->pStreamRuntimeInfo;
+  SAlignSourceState*         state = NULL;
   SSchemaWrapper*          schema = NULL;
   SArray*                  pColArray = NULL;
   SArray*                  pBlockColArray = NULL;
@@ -3314,35 +3427,36 @@ static int32_t createVTableScanInfoFromParam(SOperatorInfo* pOperator) {
 
   QUERY_CHECK_NULL(pOrgTbInfo, code, lino, _return, terrno);
 
-  pAPI->metaReaderFn.initReader(&orgTable, pInfo->base.readHandle.vnode, META_READER_LOCK, &pAPI->metaFn, pInfo->base.readHandle.txnId);
-  code = pAPI->metaReaderFn.getTableEntryByName(&orgTable, strstr(pOrgTbInfo->tbName, ".") + 1);
-  pAPI->metaReaderFn.readerReleaseLock(&orgTable);
-  qDebug("dynamic vtable scan for origin table:%s, %s", pOrgTbInfo->tbName, GET_TASKID(pTaskInfo));
+  pInfo->activeAlignSource[0] = 0;
+  const char* name = strchr(pOrgTbInfo->tbName, '.') + 1;
+  if (streamAlign && node->alignSeedMode) {
+    code = getAlignSourceState(pInfo, isNewScanParam(pParam), name, strlen(name) + 1, &state);
+    QUERY_CHECK_CODE(code, lino, _return);
+    tstrncpy(pInfo->activeAlignSource, name, sizeof(pInfo->activeAlignSource));
+  }
+  code = getVtableSourceMeta(pOperator, name, isNewScanParam(pParam), state, &localMeta, &source);
   QUERY_CHECK_CODE(code, lino, _return);
-  switch (orgTable.me.type) {
+  qDebug("dynamic vtable scan for origin table:%s, %s", pOrgTbInfo->tbName, GET_TASKID(pTaskInfo));
+  switch (source->table.me.type) {
     case TSDB_CHILD_TABLE:
     case TSDB_VIRTUAL_CHILD_TABLE:
-      pAPI->metaReaderFn.initReader(&superTable, pInfo->base.readHandle.vnode, META_READER_LOCK, &pAPI->metaFn, pInfo->base.readHandle.txnId);
-      code = pAPI->metaReaderFn.getTableEntryByUid(&superTable, orgTable.me.ctbEntry.suid);
-      pAPI->metaReaderFn.readerReleaseLock(&superTable);
-      QUERY_CHECK_CODE(code, lino, _return);
-      schema = &superTable.me.stbEntry.schemaRow;
+      schema = &source->stable.me.stbEntry.schemaRow;
       break;
     case TSDB_NORMAL_TABLE:
     case TSDB_VIRTUAL_NORMAL_TABLE:
-      schema = &orgTable.me.ntbEntry.schemaRow;
+      schema = &source->table.me.ntbEntry.schemaRow;
       break;
     default:
-      qError("invalid table type:%d", orgTable.me.type);
-      return TSDB_CODE_INVALID_PARA;
-      break;
+      qError("invalid table type:%d", source->table.me.type);
+      code = TSDB_CODE_INVALID_PARA;
+      goto _return;
   }
 
   pListInfo->oneTableForEachGroup = true;
   taosHashClear(pListInfo->map);
   taosArrayClear(pListInfo->pTableList);
 
-  uint64_t      pUid = orgTable.me.uid;
+  uint64_t      pUid = source->table.me.uid;
   STableKeyInfo info = {.groupId = 0, .uid = pUid};
   int32_t       tableIdx = 0;
   code = taosHashPut(pListInfo->map, &pUid, sizeof(uint64_t), &tableIdx, sizeof(int32_t));
@@ -3361,10 +3475,10 @@ static int32_t createVTableScanInfoFromParam(SOperatorInfo* pOperator) {
   pInfo->pBlockColMap = taosArrayInit(schema->nCols, sizeof(SColIdSlotIdPair));
   QUERY_CHECK_NULL(pBlockColArray, code, lino, _return, terrno);
   SExtSchema *extSchema = NULL;
-  if (orgTable.me.type == TSDB_CHILD_TABLE || orgTable.me.type == TSDB_VIRTUAL_CHILD_TABLE) {
-    extSchema = superTable.me.pExtSchemas;
+  if (source->table.me.type == TSDB_CHILD_TABLE || source->table.me.type == TSDB_VIRTUAL_CHILD_TABLE) {
+    extSchema = source->stable.me.pExtSchemas;
   } else {
-    extSchema = orgTable.me.pExtSchemas;
+    extSchema = source->table.me.pExtSchemas;
   }
 
   // virtual table's origin table scan do not has ts column.
@@ -3380,9 +3494,9 @@ static int32_t createVTableScanInfoFromParam(SOperatorInfo* pOperator) {
     // template requests only ts. Do not add unused payload columns to reader.
     if (!vtableScanNeedsColumn(pOperator, kv->colId)) continue;
     // Resolve referenced tag values from source child-table metadata first.
-    if ((orgTable.me.type == TSDB_CHILD_TABLE || orgTable.me.type == TSDB_VIRTUAL_CHILD_TABLE) && superTable.me.stbEntry.schemaTag.pSchema &&
-        orgTable.me.ctbEntry.pTags) {
-      SSchemaWrapper* pTagSchema = &superTable.me.stbEntry.schemaTag;
+    if ((source->table.me.type == TSDB_CHILD_TABLE || source->table.me.type == TSDB_VIRTUAL_CHILD_TABLE) &&
+        source->stable.me.stbEntry.schemaTag.pSchema && source->table.me.ctbEntry.pTags) {
+      SSchemaWrapper* pTagSchema = &source->stable.me.stbEntry.schemaTag;
       bool            isTagRef = false;
       for (int32_t j = 0; j < pTagSchema->nCols; ++j) {
         if (strcmp(kv->colName, pTagSchema->pSchema[j].name) == 0) {
@@ -3394,7 +3508,7 @@ static int32_t createVTableScanInfoFromParam(SOperatorInfo* pOperator) {
 
           STagVal src = {.cid = pTagSchema->pSchema[j].colId};
           STagVal dst = {.type = pTagSchema->pSchema[j].type, .cid = kv->colId};
-          const char* p = pAPI->metaFn.extractTagVal(orgTable.me.ctbEntry.pTags, dst.type, &src);
+          const char* p = pAPI->metaFn.extractTagVal(source->table.me.ctbEntry.pTags, dst.type, &src);
           if (p != NULL) {
             const STagVal* pExtracted = (const STagVal*)p;
             if (IS_VAR_DATA_TYPE(dst.type)) {
@@ -3465,13 +3579,13 @@ static int32_t createVTableScanInfoFromParam(SOperatorInfo* pOperator) {
     if (pItem) {
       if (pItem->dataType.type != pPair->type.type) {
         qError("column type does not match for vtable colId:%d, org colId:%d, org table name:%s", pPair->vtbColId,
-               pPair->orgColId, orgTable.me.name);
+               pPair->orgColId, source->table.me.name);
         code = TSDB_CODE_VTABLE_COLUMN_TYPE_MISMATCH;
         goto _return;
       }
       if (!IS_VAR_DATA_TYPE(pItem->dataType.type) && pItem->dataType.bytes != pPair->type.bytes) {
         qError("column bytes does not match for vtable colId:%d, org colId:%d, org table name:%s", pPair->vtbColId,
-               pPair->orgColId, orgTable.me.name);
+               pPair->orgColId, source->table.me.name);
         code = TSDB_CODE_VTABLE_COLUMN_TYPE_MISMATCH;
         goto _return;
       }
@@ -3479,7 +3593,7 @@ static int32_t createVTableScanInfoFromParam(SOperatorInfo* pOperator) {
           (pItem->dataType.precision != pPair->type.precision ||
            pItem->dataType.scale != pPair->type.scale)) {
         qError("column decimal type does not match for vtable colId:%d, org colId:%d, org table name:%s",
-               pPair->vtbColId, pPair->orgColId, orgTable.me.name);
+               pPair->vtbColId, pPair->orgColId, source->table.me.name);
         code = TSDB_CODE_VTABLE_COLUMN_TYPE_MISMATCH;
         goto _return;
       }
@@ -3504,62 +3618,36 @@ static int32_t createVTableScanInfoFromParam(SOperatorInfo* pOperator) {
     pInfo->pResBlock = NULL;
   }
 
-  const STableScanPhysiNode* node = pOperator->pPhyNode;
-  SAlignSourceState* state = NULL;
-  if (node->alignSeedMode) {
-    if (!pInfo->pVtbAlignSeedStates) {
-      pInfo->pVtbAlignSeedStates = taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);
-      QUERY_CHECK_NULL(pInfo->pVtbAlignSeedStates, code, lino, _return, terrno);
-    }
-    if (isNewScanParam(pParam)) {
-      SAlignSourceState initial = {.phase = ALIGN_BEFORE_SEED};
-      code = taosHashPut(pInfo->pVtbAlignSeedStates, &pUid, sizeof(pUid), &initial, sizeof(initial));
-      QUERY_CHECK_CODE(code, lino, _return);
-    }
-    state = taosHashGet(pInfo->pVtbAlignSeedStates, &pUid, sizeof(pUid));
-    QUERY_CHECK_NULL(state, code, lino, _return, TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
+  if (node->alignSeedMode && !state) {
+    code = getAlignSourceState(pInfo, isNewScanParam(pParam), &pUid, sizeof(pUid), &state);
+    QUERY_CHECK_CODE(code, lino, _return);
   }
+  setVtableScanPrecisions(pInfo, pOrgTbInfo);
+  void** reader = taosHashGet(pInfo->readerCache, &pUid, sizeof(pUid));
   if (state && state->phase != ALIGN_BEFORE_SEED) {
     pInfo->base.cond.twindows = state->window;
     pInfo->base.cond.endVersion = state->endVersion;
-    setVtableScanPrecisions(pInfo, pOrgTbInfo);
-  } else if (isNewScanParam(pParam)) {
-    if (pParam->window.skey == INT64_MAX && pParam->window.ekey == INT64_MIN) {
-      pInfo->base.cond.twindows.skey = pInfo->base.orgCond.twindows.skey;
-      pInfo->base.cond.twindows.ekey = pInfo->base.orgCond.twindows.ekey;
-    } else {
-      pInfo->base.cond.twindows.skey = pParam->window.skey;
-      pInfo->base.cond.twindows.ekey = pParam->window.ekey;
+  } else if (isNewScanParam(pParam) || (streamAlign && reader)) {
+    // A cached reader can still have physical rows within the last virtual tick.
+    if (!streamAlign && (pParam->window.skey != INT64_MAX || pParam->window.ekey != INT64_MIN)) {
+      pInfo->base.cond.twindows = pParam->window;
     }
-    setVtableScanPrecisions(pInfo, pOrgTbInfo);
-    if (!isEmptyQueryTimeWindow(&pInfo->base.cond.twindows) &&
-        pInfo->srcPrecision <= TSDB_TIME_PRECISION_NANO &&
-        pInfo->vtablePrecision <= TSDB_TIME_PRECISION_NANO &&
-        pInfo->srcPrecision != pInfo->vtablePrecision) {
-      STimeWindow* pWindow = &pInfo->base.cond.twindows;
-      if (TSKEY_MIN != pWindow->skey && TSKEY_MAX != pWindow->skey) {
-        pWindow->skey = ((const STableScanPhysiNode*)pOperator->pPhyNode)->alignSourceRange
-                            ? convertTimeAlignBound(pWindow->skey, pInfo->vtablePrecision, pInfo->srcPrecision, false)
-                            : convertTimePrecision(pWindow->skey, pInfo->vtablePrecision, pInfo->srcPrecision);
-      }
-      if (TSKEY_MIN != pWindow->ekey && TSKEY_MAX != pWindow->ekey) {
-        pWindow->ekey = ((const STableScanPhysiNode*)pOperator->pPhyNode)->alignSourceRange
-                            ? convertTimeAlignBound(pWindow->ekey, pInfo->vtablePrecision, pInfo->srcPrecision, true)
-                            : convertTimePrecision(pWindow->ekey, pInfo->vtablePrecision, pInfo->srcPrecision);
-      }
-    }
+    convertVtableScanWindow(pInfo, node->alignSourceRange);
   } else {
-    pInfo->base.cond.twindows.skey = pParam->window.ekey + 1;
-    setVtableScanPrecisions(pInfo, pOrgTbInfo);
-    if (pInfo->srcPrecision <= TSDB_TIME_PRECISION_NANO &&
-        pInfo->vtablePrecision <= TSDB_TIME_PRECISION_NANO &&
-        pInfo->srcPrecision != pInfo->vtablePrecision &&
-        TSKEY_MIN != pInfo->base.cond.twindows.skey && TSKEY_MAX != pInfo->base.cond.twindows.skey) {
+    pInfo->base.cond.twindows.skey = pParam->window.ekey == TSKEY_MAX ? TSKEY_MAX : pParam->window.ekey + 1;
+    if (streamAlign) {
+      convertVtableScanWindow(pInfo, true);
+    } else if (pInfo->srcPrecision <= TSDB_TIME_PRECISION_NANO && pInfo->vtablePrecision <= TSDB_TIME_PRECISION_NANO &&
+               pInfo->srcPrecision != pInfo->vtablePrecision && TSKEY_MIN != pInfo->base.cond.twindows.skey &&
+               TSKEY_MAX != pInfo->base.cond.twindows.skey) {
       pInfo->base.cond.twindows.skey =
           convertTimePrecision(pInfo->base.cond.twindows.skey, pInfo->vtablePrecision, pInfo->srcPrecision);
     }
   }
-  pInfo->base.cond.suid = (orgTable.me.type == TSDB_CHILD_TABLE || orgTable.me.type == TSDB_VIRTUAL_CHILD_TABLE) ? superTable.me.uid : 0;
+  pInfo->base.cond.suid =
+      (source->table.me.type == TSDB_CHILD_TABLE || source->table.me.type == TSDB_VIRTUAL_CHILD_TABLE)
+          ? source->stable.me.uid
+          : 0;
   pInfo->currentGroupId = 0;
   pInfo->ignoreTag = true;
 
@@ -3587,7 +3675,6 @@ static int32_t createVTableScanInfoFromParam(SOperatorInfo* pOperator) {
   pInfo->base.cond.blockRowLimit = pInfo->base.limitInfo.limit.limit >= 0 ?
       pInfo->base.orgCond.blockRowLimit : 0;
 
-  void** reader = taosHashGet(pInfo->readerCache, &pUid, sizeof(uint64_t));
   bool emptyWindow = pInfo->base.cond.type == TIMEWINDOW_RANGE_CONTAINED &&
                      isEmptyQueryTimeWindow(&pInfo->base.cond.twindows);
   if (emptyWindow || (state && state->phase == ALIGN_BEFORE_SEED)) {
@@ -3677,10 +3764,22 @@ _return:
   }
   taosArrayDestroy(pColArray);
   taosArrayDestroy(pBlockColArray);
-  pAPI->metaReaderFn.clearReader(&superTable);
-  pAPI->metaReaderFn.clearReader(&orgTable);
+  pAPI->metaReaderFn.clearReader(&localMeta.stable);
+  pAPI->metaReaderFn.clearReader(&localMeta.table);
   return code;
 }
+
+#if defined(BUILD_TEST)
+int32_t scanTestPrepareVtableSource(SOperatorInfo* op) { return createVTableScanInfoFromParam(op); }
+
+int32_t scanTestFinishVtableSeed(SOperatorInfo* op) {
+  STableScanInfo*    info = op->info;
+  const char*        name = info->activeAlignSource;
+  SAlignSourceState* state = taosHashGet(info->pVtbAlignSeedStates, name, strlen(name) + 1);
+  STableKeyInfo*     key = tableListGetInfo(info->base.pTableListInfo, 0);
+  return finishVirtualAlignSeed(op, state, key->uid, true);
+}
+#endif
 
 static int32_t startNextGroupScan(SOperatorInfo* pOperator, SSDataBlock** pResult) {
   int32_t         code = TSDB_CODE_SUCCESS;
@@ -4402,18 +4501,20 @@ static int32_t doVstbSingleDynamicTableScanNext(SOperatorInfo* pOperator, SSData
   }
   STableKeyInfo* key = taosArrayGet(pInfo->base.pTableListInfo->pTableList, 0);
   QUERY_CHECK_NULL(key, code, lino, _end, TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
-  SAlignSourceState* state = taosHashGet(pInfo->pVtbAlignSeedStates, &key->uid, sizeof(key->uid));
+  const void* stateKey = pInfo->activeAlignSource[0] ? (const void*)pInfo->activeAlignSource : (const void*)&key->uid;
+  size_t      keySize = pInfo->activeAlignSource[0] ? strlen(pInfo->activeAlignSource) + 1 : sizeof(key->uid);
+  SAlignSourceState* state = taosHashGet(pInfo->pVtbAlignSeedStates, stateKey, keySize);
   const STimeWindow* window = state ? &state->window : &pInfo->base.cond.twindows;
   if ((state && state->phase == ALIGN_SEED_DONE) ||
       (pInfo->base.cond.type == TIMEWINDOW_RANGE_CONTAINED && isEmptyQueryTimeWindow(window))) {
     *ppRes = NULL;
-    return state ? taosHashRemove(pInfo->pVtbAlignSeedStates, &key->uid, sizeof(key->uid)) : TSDB_CODE_SUCCESS;
+    return state ? taosHashRemove(pInfo->pVtbAlignSeedStates, stateKey, keySize) : TSDB_CODE_SUCCESS;
   }
   if (state && state->phase == ALIGN_BEFORE_SEED) {
     code = readVirtualAlignSeed(pOperator, *key, state->window, true, &result);
     QUERY_CHECK_CODE(code, lino, _end);
-    state->endVersion = pInfo->base.cond.endVersion;
-    state->phase = ALIGN_MAIN_PENDING;
+    code = finishVirtualAlignSeed(pOperator, state, key->uid, result != NULL);
+    QUERY_CHECK_CODE(code, lino, _end);
     if (result) goto publish;
   }
   if (state && state->phase == ALIGN_MAIN_PENDING) {
@@ -4427,8 +4528,9 @@ static int32_t doVstbSingleDynamicTableScanNext(SOperatorInfo* pOperator, SSData
   if (pInfo->base.limitInfo.limit.limit >= 0 &&
       pInfo->base.limitInfo.numOfOutputRows >= pInfo->base.limitInfo.limit.limit) {
     setOperatorCompleted(pOperator);
-  } else if (pInfo->newReader) {
+  } else if (pInfo->newReader || (state && state->startMainGroup)) {
     pInfo->newReader = false;
+    if (state) state->startMainGroup = false;
     code = startNextGroupScan(pOperator, &result);
     QUERY_CHECK_CODE(code, lino, _end);
   } else {
@@ -4465,7 +4567,7 @@ static int32_t doVstbSingleDynamicTableScanNext(SOperatorInfo* pOperator, SSData
       QUERY_CHECK_CODE(code, lino, _end);
       if (result) pOperator->status = OP_OPENED;
       else {
-        code = taosHashRemove(pInfo->pVtbAlignSeedStates, &key->uid, sizeof(key->uid));
+        code = taosHashRemove(pInfo->pVtbAlignSeedStates, stateKey, keySize);
         QUERY_CHECK_CODE(code, lino, _end);
       }
     }
@@ -5374,7 +5476,8 @@ static int32_t resetTableScanOperatorState(SOperatorInfo* pOper) {
   pInfo->scanTimes = 0;
   pInfo->currentGroupId = -1;
   pInfo->tableEndIndex = -1;
-  taosHashClear(pInfo->pVtbAlignSeedStates);
+  pInfo->activeAlignSource[0] = 0;
+  if (!pInfo->base.readHandle.keepVtableAlignSeeds) taosHashClear(pInfo->pVtbAlignSeedStates);
   pInfo->staticSeedPhase = ALIGN_BEFORE_SEED;
   pInfo->tableStartIndex = 0;
   pInfo->currentTable = 0;
