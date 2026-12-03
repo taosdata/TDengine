@@ -142,6 +142,8 @@ var
   SelectMoirai: Boolean;
   SelectMoment: Boolean;
   PostInstallCompleted: Boolean;
+  PostInstallFailed: Boolean;
+  PostInstallFailureDetail: String;
   ExistingInstallConfirmedDir: String;
   LockedInstallDir: String;
   LockedInstallSource: String;
@@ -2009,13 +2011,24 @@ end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
+  if (CurPageID = wpFinished) and PostInstallFailed then
+  begin
+    FinishNotesLabel.Visible := False;
+    WizardForm.FinishedHeadingLabel.Caption := 'Installation failed';
+    WizardForm.FinishedLabel.Caption := PostInstallFailureDetail + #13#10 + #13#10 +
+      'Installation log: ' + ExpandConstant('{app}\log\install.log');
+    WizardForm.AdjustLabelHeight(WizardForm.FinishedLabel);
+    WizardForm.YesRadio.Visible := False;
+    WizardForm.NoRadio.Visible := False;
+    exit;
+  end;
   if CurPageID = wpFinished then
     UpdateFinishedPageText()
   else
     FinishNotesLabel.Visible := False;
 end;
 
-procedure ShowInstallFailureAndAbort(TitleValue: String; DetailValue: String);
+procedure ReportInstallFailure(TitleValue: String; DetailValue: String);
 var
   MessageText: String;
 begin
@@ -2023,6 +2036,8 @@ begin
     TitleValue := 'Installation failed';
   if Trim(DetailValue) = '' then
     DetailValue := 'See install.log for details.';
+  PostInstallFailed := True;
+  PostInstallFailureDetail := TitleValue + ' | ' + DetailValue;
 
   MessageText := TitleValue + #13#10 + #13#10 +
     DetailValue + #13#10 + #13#10 +
@@ -2031,11 +2046,18 @@ begin
   if WizardSilent() then
   begin
     LogTdgpt('Silent installation failure: ' + TitleValue + ' | ' + DetailValue);
-    ExitProcess(1);
+    exit;
   end;
 
   MsgBox(MessageText, mbCriticalError, MB_OK);
-  ExitProcess(1);
+end;
+
+function GetCustomSetupExitCode(): Integer;
+begin
+  if PostInstallFailed then
+    Result := 1
+  else
+    Result := 0;
 end;
 
 function TryParseProgressLine(LineValue: String; var StatusValue: String; var PercentValue: Integer;
@@ -2145,7 +2167,10 @@ begin
       ExpandConstant('{app}\install.bat') + '" ' + GetInstallFlags('');
     LogTdgpt('WaitForPostInstall launching helper: ' + CmdArgs);
     if not Exec(ExpandConstant('{cmd}'), CmdArgs, '', SW_HIDE, ewNoWait, ResultCode) then
-      RaiseException('Failed to start the {#MyAppName} installation helper.');
+    begin
+      ReportInstallFailure('Installation failed', 'Failed to start the {#MyAppName} installation helper.');
+      exit;
+    end;
 
     while True do
     begin
@@ -2171,7 +2196,8 @@ begin
       if StatusValue = 'error' then
       begin
         LogTdgpt('WaitForPostInstall received error status: ' + TitleValue + ' | ' + DetailValue);
-        ShowInstallFailureAndAbort(TitleValue, DetailValue);
+        ReportInstallFailure(TitleValue, DetailValue);
+        exit;
       end;
       Sleep(400);
     end;
