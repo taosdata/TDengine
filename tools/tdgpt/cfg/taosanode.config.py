@@ -202,6 +202,91 @@ log_level = 'DEBUG'
 # draw the query results
 draw_result = False
 
+# ============================================================================
+# TLS/SSL Configuration (Optional)
+# ============================================================================
+# Enable TLS/SSL for HTTPS support
+# Set to True to enable HTTPS, False for HTTP-only (default: False)
+tls_enabled = False
+
+# TLS Certificate file path (PEM format)
+# For development: use self-signed certificate from script/generate_dev_certs.sh
+# For production: use certificate from trusted CA (e.g., Let's Encrypt)
+# Examples:
+#   - /etc/letsencrypt/live/yourdomain.com/fullchain.pem (Let's Encrypt)
+#   - /etc/ssl/certs/server.crt (custom CA certificate)
+#   - /path/to/cert.pem (development self-signed certificate)
+# Leave as None to disable TLS
+tls_cert_file = None
+
+# TLS Private Key file path (PEM format)
+# Must match the certificate file specified in tls_cert_file
+# Examples:
+#   - /etc/letsencrypt/live/yourdomain.com/privkey.pem (Let's Encrypt)
+#   - /etc/ssl/private/server.key (custom CA private key)
+#   - /path/to/key.pem (development self-signed private key)
+# Leave as None to disable TLS
+tls_key_file = None
+
+# TLS CA Certificate file path (PEM format, optional)
+# Use for client certificate verification (mTLS)
+# Leave as None if not using client certificate authentication
+# Example:
+#   - /etc/ssl/certs/ca-bundle.crt
+tls_ca_file = None
+
+# gunicorn ignores the tls_* names above and only reads its own settings, so map them here.
+# lib.app builds its own ssl_context from tls_* only when it is run directly (development).
+# Fail at startup rather than silently serving plain HTTP when TLS is requested.
+if tls_enabled:
+    if not (tls_cert_file and tls_key_file):
+        raise RuntimeError("tls_enabled is True but tls_cert_file/tls_key_file are not both set")
+    certfile = tls_cert_file
+    keyfile = tls_key_file
+    if tls_ca_file:
+        import ssl as _ssl
+        ca_certs = tls_ca_file
+        cert_reqs = _ssl.CERT_REQUIRED
+
+# ============================================================================
+# TLS/SSL Setup Examples
+# ============================================================================
+#
+# Development Environment (Self-signed Certificate):
+# 1. Generate self-signed certificates:
+#    bash script/generate_dev_certs.sh
+#
+# 2. Update this config:
+#    tls_enabled = True
+#    tls_cert_file = '{}/tests/fixtures/certs/server.crt'.format(_os.path.dirname(_cfg_dir))
+#    tls_key_file = '{}/tests/fixtures/certs/server.key'.format(_os.path.dirname(_cfg_dir))
+#
+#    Note: on Linux, base_dir points to /usr/local/taos/taosanode/ (installation directory),
+#    not the source tree. The path above finds certificates in the source checkout.
+#
+# 3. Start the service:
+#    python -m gunicorn -c cfg/taosanode.config.py lib.app:app
+#
+# Production Environment (Let's Encrypt or CA-signed Certificate):
+# 1. Obtain certificate from Certificate Authority:
+#    sudo certbot certonly --standalone -d yourdomain.com
+#
+# 2. Update this config:
+#    tls_enabled = True
+#    tls_cert_file = '/etc/letsencrypt/live/yourdomain.com/fullchain.pem'
+#    tls_key_file = '/etc/letsencrypt/live/yourdomain.com/privkey.pem'
+#
+# 3. Ensure gunicorn user can read the certificate files:
+#    sudo chown -R gunicorn:gunicorn /etc/letsencrypt/live/
+#    sudo chmod 644 /etc/letsencrypt/live/yourdomain.com/fullchain.pem
+#    sudo chmod 600 /etc/letsencrypt/live/yourdomain.com/privkey.pem
+#
+# 4. Start the service:
+#    python -m gunicorn -c cfg/taosanode.config.py lib.app:app
+#
+# For testing HTTPS connection:
+#    curl -k https://localhost:6035/status
+
 # ==============================================================================
 # 4. Service manager — read by script/taosanode_service.py
 # ==============================================================================
