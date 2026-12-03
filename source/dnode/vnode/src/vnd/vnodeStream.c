@@ -8166,7 +8166,10 @@ static int32_t vnodeProcessStreamFetchMsg(SVnode* pVnode, SRpcMsg* pMsg, SQueueI
     if (QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN == nodeType(pScanNode) ||
         QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN == nodeType(pScanNode)) {
       STimeRangeNode* node = (STimeRangeNode*)((STableScanPhysiNode*)pScanNode)->pTimeRange;
-      if (node != NULL) {
+      if (node && ((STableScanPhysiNode*)pScanNode)->alignSourceRange && !req.pStRtFuncInfo->withExternalWindow) {
+        STREAM_CHECK_RET_GOTO(streamCalcClosedWinTimeRange(node, req.pStRtFuncInfo, &handle.winRange));
+        handle.winRangeValid = true;
+      } else if (node != NULL) {
         STREAM_CHECK_RET_GOTO(processCalaTimeRange(sStreamReaderCalcInfo, &req, node, &handle, false, TD_VID(pVnode),
                                                    req.readerGroupMode ? &readRanges : NULL));
       } else {
@@ -8182,6 +8185,14 @@ static int32_t vnodeProcessStreamFetchMsg(SVnode* pVnode, SRpcMsg* pMsg, SQueueI
       }
     }
 
+    if (nodeType(pScanNode) == QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN &&
+        ((STableScanPhysiNode*)pScanNode)->alignSeedMode && req.pOpParam && !req.pStRtFuncInfo->isMultiGroupCalc) {
+      // A single window interleaves fetches for different source tables. Each fetch resets the Reader task.
+      const SStreamRuntimeFuncInfo* prev = &sStreamReaderCalcInfo->rtInfo.funcInfo;
+      const SStreamRuntimeFuncInfo* next = req.pStRtFuncInfo;
+      handle.keepVtableAlignSeeds = prev->sessionId == next->sessionId && prev->streamGen == next->streamGen &&
+                                    prev->curIdx == next->curIdx && prev->groupId == next->groupId;
+    }
     TSWAP(sStreamReaderCalcInfo->rtInfo.funcInfo, *req.pStRtFuncInfo);
     sStreamReaderCalcInfo->rtInfo.funcInfo.hasPlaceHolder = sStreamReaderCalcInfo->hasPlaceHolder;
     handle.streamRtInfo = &sStreamReaderCalcInfo->rtInfo;

@@ -519,7 +519,8 @@ typedef struct STableScanInfo {
   SSDataBlock*    pOrgBlock;
   SSDataBlock*    pVstbOutputBlock;
   SSDataBlock*    pBoundaryBlock;
-  SHashObj*       pVtbAlignSeedStates;  // origin uid -> SAlignSourceState
+  SHashObj*       pVtbAlignSeedStates;  // source name (stream) or uid (ordinary query) -> SAlignSourceState
+  char            activeAlignSource[TSDB_TABLE_NAME_LEN];  // current seeded stream source
   uint8_t         staticSeedPhase;
   SHashObj*       pVtableReaderLimits;  // source uid -> SLimitInfo for interleaved readers
   bool            ignoreTag;

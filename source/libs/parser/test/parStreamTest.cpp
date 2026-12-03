@@ -32,10 +32,13 @@
 #include "osTimezone.h"
 #include "parInt.h"
 #include "parTestUtil.h"
+#include "parUtil.h"
 #include "planner.h"
 #include "plannodes.h"
 #include "stub.h"
 #include "systable.h"
+
+#include "libs/scalar/scalar.h"
 
 using namespace std;
 
@@ -17882,6 +17885,509 @@ TEST_F(TimeAlignTriggerContract, NonLeafPlaceholderBindsTriggerChildInEachLeafSc
   run(statement, TSDB_CODE_STREAM_INVALID_TRIGGER);
   runAsyncOnly(statement, TSDB_CODE_STREAM_INVALID_TRIGGER);
   g_mockCatalogService->setVstbExternalSource("");
+}
+
+// Visit both the runner plan and the scan plans sent separately to the Readers.
+static void visitCalcOperators(const SCMCreateStreamReq& req, const std::function<void(SPhysiNode*)>& visit) {
+  std::function<void(SPhysiNode*)> walk = [&](SPhysiNode* node) {
+    if (!node) return;
+    visit(node);
+    SNode* child = nullptr;
+    FOREACH(child, node->pChildren) { walk(reinterpret_cast<SPhysiNode*>(child)); }
+  };
+  auto read = [&](const void* encoded, bool runner) {
+    ASSERT_NE(nullptr, encoded);
+    SNode* plan = nullptr;
+    ASSERT_EQ(0, nodesStringToNode(static_cast<const char*>(encoded), &plan));
+    unique_ptr<SNode, decltype(&nodesDestroyNode)> guard(plan, nodesDestroyNode);
+    ASSERT_NE(nullptr, plan);
+    if (runner) {
+      ASSERT_EQ(QUERY_NODE_PHYSICAL_PLAN, nodeType(plan));
+      SNode* level = nullptr;
+      FOREACH(level, reinterpret_cast<SQueryPlan*>(plan)->pSubplans) {
+        SNode* subplan = nullptr;
+        FOREACH(subplan, reinterpret_cast<SNodeListNode*>(level)->pNodeList) {
+          walk(reinterpret_cast<SSubplan*>(subplan)->pNode);
+        }
+      }
+    } else {
+      ASSERT_EQ(QUERY_NODE_PHYSICAL_SUBPLAN, nodeType(plan));
+      walk(reinterpret_cast<SSubplan*>(plan)->pNode);
+    }
+  };
+  read(req.calcPlan, true);
+  for (int i = 0; i < taosArrayGetSize(req.calcScanPlanList); ++i) {
+    read(static_cast<const SStreamCalcScan*>(taosArrayGet(req.calcScanPlanList, i))->scanPlan, false);
+  }
+}
+
+TEST_F(TimeAlignTriggerContract, InheritedCalcProjectsLeafValuesAndPreservesUnionOrder) {
+  AsyncFlagGuard asyncGuard(false);
+  registerTables();
+  static int leafCount;
+  for (const char* name : {"align_parent", "align_leaf_a", "align_leaf_b"}) {
+    g_mockCatalogService->createTableBuilder("stream_triggerdb", name, TSDB_SUPER_TABLE, 5)
+        .setVirtualSuperTable(true, strcmp(name, "align_parent") == 0)
+        .setVgid(2)
+        .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+        .addColumn("unused_a", TSDB_DATA_TYPE_INT)
+        .addColumn("a", TSDB_DATA_TYPE_INT)
+        .addColumn("unused_b", TSDB_DATA_TYPE_INT)
+        .addColumn("b", TSDB_DATA_TYPE_INT)
+        .done();
+  }
+  catalogStub.set(
+      catalogGetVstLeaves, +[](SCatalog*, SRequestConnInfo*, const char* db, int64_t, SVstLeavesRsp* rsp) -> int32_t {
+        rsp->numLeaves = leafCount;
+        rsp->pLeaves = static_cast<SVstLeafInfo*>(taosMemoryCalloc(leafCount, sizeof(SVstLeafInfo)));
+        if (!rsp->pLeaves) return terrno;
+        for (int i = 0; i < leafCount; ++i) {
+          auto& leaf = rsp->pLeaves[i];
+          tstrncpy(leaf.dbFName, db, sizeof(leaf.dbFName));
+          tstrncpy(leaf.stbName, i == 0 ? "align_leaf_a" : "align_leaf_b", sizeof(leaf.stbName));
+        }
+        return 0;
+      });
+  for (leafCount = 1; leafCount <= 2; ++leafCount) {
+    enum class Bounds { Window, Mixed, Fixed };
+    struct Case {
+      bool   partition;
+      bool   usesFill;
+      bool   timestampOnly;
+      Bounds bounds;
+    };
+    for (const Case shape : {Case{false, true, false, Bounds::Window}, Case{true, true, false, Bounds::Window},
+                             Case{false, false, false, Bounds::Window}, Case{false, false, true, Bounds::Window},
+                             Case{false, false, false, Bounds::Mixed}, Case{true, true, false, Bounds::Mixed},
+                             Case{false, true, false, Bounds::Mixed}, Case{false, false, false, Bounds::Fixed},
+                             Case{true, true, false, Bounds::Fixed}, Case{false, true, false, Bounds::Fixed}}) {
+      const bool partition = shape.partition;
+      const bool bounded = partition || !shape.usesFill;
+      SCOPED_TRACE(::testing::Message() << "leaves=" << leafCount << " partition=" << partition << " usesFill="
+                                        << shape.usesFill << " range case=" << static_cast<int>(shape.bounds));
+      setCheckDdlFunc([&](const SQuery* query, ParserStage) {
+        SCMCreateStreamReq                                                 req{};
+        unique_ptr<SCMCreateStreamReq, decltype(&tFreeSCMCreateStreamReq)> guard(&req, tFreeSCMCreateStreamReq);
+        ASSERT_EQ(0, tDeserializeSCMCreateStreamReq(query->pCmdMsg->pMsg, query->pCmdMsg->msgLen, &req));
+        int readers = 0, controls = 0, projections = 0;
+        visitCalcOperators(req, [&](SPhysiNode* node) {
+          if (nodeType(node) == QUERY_NODE_PHYSICAL_PLAN_PROJECT &&
+              reinterpret_cast<SProjectPhysiNode*>(node)->timeAlignProject)
+            ++projections;
+          if (nodeType(node) == QUERY_NODE_PHYSICAL_PLAN_DYN_QUERY_CTRL) {
+            auto* ctrl = reinterpret_cast<SDynQueryCtrlPhysiNode*>(node);
+            if (ctrl->qType != DYN_QTYPE_VTB_SCAN) return;
+            ++controls;
+            EXPECT_EQ(shape.timestampOnly ? 1 : 3, ctrl->vtbScan.numValueCols);
+            EXPECT_EQ(leafCount == 1 || shape.timestampOnly ? 5 : 3, LIST_LENGTH(ctrl->vtbScan.pScanCols));
+          }
+          if (nodeType(node) != QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN) return;
+          auto* scan = reinterpret_cast<STableScanPhysiNode*>(node);
+          ++readers;
+          std::set<col_id_t> values;
+          SNode*             target = nullptr;
+          FOREACH(target, scan->scan.pScanCols) {
+            values.insert(reinterpret_cast<SColumnNode*>(reinterpret_cast<STargetNode*>(target)->pExpr)->colId);
+          }
+          EXPECT_EQ(shape.timestampOnly ? std::set<col_id_t>{1} : (std::set<col_id_t>{1, 3, 5}), values);
+          EXPECT_EQ(bounded, scan->alignSourceRange);
+          auto* range = reinterpret_cast<STimeRangeNode*>(scan->pTimeRange);
+          EXPECT_EQ(bounded && shape.bounds != Bounds::Fixed, range && range->pStart);
+          EXPECT_EQ(bounded && shape.bounds == Bounds::Window, range && range->pEnd);
+          EXPECT_EQ(bounded && shape.bounds != Bounds::Window ? 10000 : TSKEY_MIN, scan->scanRange.skey);
+          EXPECT_EQ(bounded && shape.bounds != Bounds::Window ? 20000 : TSKEY_MAX, scan->scanRange.ekey);
+          EXPECT_EQ(partition ? ALIGN_SEED_PREV : ALIGN_SEED_NONE, scan->alignSeedMode);
+          if (bounded) {
+            std::set<col_id_t> seeds;
+            for (int i = 0; i < taosArrayGetSize(scan->pAlignSeedPrevCols); ++i)
+              seeds.insert(*static_cast<const col_id_t*>(taosArrayGet(scan->pAlignSeedPrevCols, i)));
+            EXPECT_EQ(partition ? (std::set<col_id_t>{3, 5}) : std::set<col_id_t>{}, seeds);
+            if (shape.bounds == Bounds::Fixed) {
+              EXPECT_EQ(nullptr, range);
+              return;
+            }
+            ASSERT_NE(nullptr, range);
+            SStreamRuntimeFuncInfo runtime{};
+            runtime.pStreamPesudoFuncVals = taosArrayInit_s(sizeof(SSTriggerCalcParam), 1);
+            ASSERT_NE(nullptr, runtime.pStreamPesudoFuncVals);
+            unique_ptr<SArray, decltype(&taosArrayDestroy)> params(runtime.pStreamPesudoFuncVals, taosArrayDestroy);
+            auto* trigger = static_cast<SSTriggerCalcParam*>(taosArrayGet(params.get(), 0));
+            for (int start : {10000, 20000, 30000}) {
+              trigger->wstart = start;
+              trigger->wend = start + 9999;
+              STimeWindow bounds{};
+              ASSERT_EQ(0, streamCalcClosedWinTimeRange(range, &runtime, &bounds));
+              EXPECT_EQ(trigger->wstart, bounds.skey);
+              EXPECT_EQ(shape.bounds != Bounds::Window ? TSKEY_MAX : trigger->wend, bounds.ekey);
+            }
+          }
+        });
+        EXPECT_EQ(2 * leafCount, readers);
+        EXPECT_EQ(leafCount, controls);
+        EXPECT_EQ(1, projections);
+      });
+      run(std::string("create stream stream_streamdb.s_align interval(10s) from stream_triggerdb.align_parent "
+                      "partition by tbname into stream_outdb.stream_out as select _twstart as ts, ") +
+          (shape.timestampOnly ? "count(*) as v"
+           : shape.usesFill    ? "avg(a_p) as v, max(b_p) as b"
+                               : "avg(a) as v, max(b) as b") +
+          " from table(time_align(table " + (partition ? "%%tbname" : "stream_triggerdb.align_parent") +
+          ", true, 'a:PREV(1s):_p;b:PREV:_p')) where " + (shape.bounds == Bounds::Fixed ? "" : "ts >= _twstart and ") +
+          (shape.bounds != Bounds::Window ? "(ts = 10000 or ts = 20000)" : "ts <= _twend"));
+    }
+  }
+
+  leafCount = 1;
+  setCheckDdlFunc([&](const SQuery* query, ParserStage) {
+    SCMCreateStreamReq                                                 req{};
+    unique_ptr<SCMCreateStreamReq, decltype(&tFreeSCMCreateStreamReq)> guard(&req, tFreeSCMCreateStreamReq);
+    ASSERT_EQ(0, tDeserializeSCMCreateStreamReq(query->pCmdMsg->pMsg, query->pCmdMsg->msgLen, &req));
+    int leafScans = 0;
+    visitCalcOperators(req, [&](SPhysiNode* node) {
+      if (nodeType(node) != QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN) return;
+      auto* scan = reinterpret_cast<STableScanPhysiNode*>(node);
+      if (strcmp(tNameGetTableName(&scan->scan.tableName), "align_leaf_a") != 0) return;
+      ++leafScans;
+      std::set<std::string> names;
+      SNode*                target = nullptr;
+      FOREACH(target, scan->scan.pScanCols) {
+        auto* col = reinterpret_cast<SColumnNode*>(reinterpret_cast<STargetNode*>(target)->pExpr);
+        names.insert(col->colName);
+      }
+      EXPECT_EQ((std::set<std::string>{"ts", "a", "unused_b"}), names);
+    });
+    EXPECT_GT(leafScans, 0);
+  });
+  run("create stream stream_streamdb.s_align interval(10s) from stream_triggerdb.align_src_a "
+      "into stream_outdb.stream_out as select v.ts, v.a_p, r.v from "
+      "table(time_align(table stream_triggerdb.align_parent, true, 'a:PREV:_p')) v "
+      "left window join stream_triggerdb.align_src_b r window_time(cast(v.unused_b as timestamp), r.ts) "
+      "window_offset(0s, 0s)");
+}
+
+TEST_F(TimeAlignTriggerContract, InheritedCalcFetchesOnlyConsumedTagRefs) {
+  AsyncFlagGuard asyncGuard(false);
+  registerTables();
+  for (const char* table : {"tag_parent", "tag_leaf"}) {
+    g_mockCatalogService->createTableBuilder("stream_triggerdb", table, TSDB_SUPER_TABLE, 2, 1)
+        .setVirtualSuperTable(true, strcmp(table, "tag_parent") == 0)
+        .setVgid(2)
+        .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+        .addColumn("a", TSDB_DATA_TYPE_INT)
+        .addTag("site", TSDB_DATA_TYPE_INT)
+        .done();
+  }
+  g_mockCatalogService->createTableBuilder("stream_triggerdb", "physical", TSDB_SUPER_TABLE, 2, 1)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("v", TSDB_DATA_TYPE_INT)
+      .addTag("site", TSDB_DATA_TYPE_INT)
+      .done();
+  g_mockCatalogService->createSubTable("stream_triggerdb", "physical", "phys_a", 2);
+  SRefColInfo tag{};
+  tag.colId = 3;
+  tstrncpy(tag.refDbName, "stream_triggerdb", sizeof(tag.refDbName));
+  tstrncpy(tag.refTableName, "phys_a", sizeof(tag.refTableName));
+  tstrncpy(tag.refColName, "site", sizeof(tag.refColName));
+  SVStbRefDbsRsp rsp{};
+  rsp.numOfTagRefs = 1;
+  rsp.pTagRefCols = &tag;
+  unique_ptr<SArray, decltype(&taosArrayDestroy)> refs(taosArrayInit(1, sizeof(rsp)), taosArrayDestroy);
+  ASSERT_NE(nullptr, refs);
+  ASSERT_NE(nullptr, taosArrayPush(refs.get(), &rsp));
+  static SArray* leafRefs;
+  leafRefs = refs.get();
+  catalogStub.set(
+      getVStbRefDbsFromCache, +[](SParseMetaCache*, const SName* name, SArray** out) -> int32_t {
+        *out = strcmp(name->tname, "tag_leaf") == 0 ? leafRefs : nullptr;
+        return TSDB_CODE_SUCCESS;
+      });
+  catalogStub.set(
+      catalogGetVstLeaves, +[](SCatalog*, SRequestConnInfo*, const char* db, int64_t, SVstLeavesRsp* rsp) -> int32_t {
+        rsp->numLeaves = 1;
+        rsp->pLeaves = static_cast<SVstLeafInfo*>(taosMemoryCalloc(1, sizeof(SVstLeafInfo)));
+        if (!rsp->pLeaves) return terrno;
+        tstrncpy(rsp->pLeaves->dbFName, db, sizeof(rsp->pLeaves->dbFName));
+        tstrncpy(rsp->pLeaves->stbName, "tag_leaf", sizeof(rsp->pLeaves->stbName));
+        return 0;
+      });
+
+  struct Case {
+    const char* rule;
+    const char* value;
+    const char* clause;
+    int         expectedSources;
+  };
+  for (const Case shape : {Case{"a", "a_p", "", 0}, Case{"a", "a_p", " and site = 7", 1},
+                           Case{"a", "a_p", " group by site", 1}, Case{"site", "site_p", "", 1}}) {
+    SCOPED_TRACE(::testing::Message() << shape.value << shape.clause);
+    setCheckDdlFunc([&](const SQuery* query, ParserStage) {
+      SCMCreateStreamReq                                                 req{};
+      unique_ptr<SCMCreateStreamReq, decltype(&tFreeSCMCreateStreamReq)> guard(&req, tFreeSCMCreateStreamReq);
+      ASSERT_EQ(0, tDeserializeSCMCreateStreamReq(query->pCmdMsg->pMsg, query->pCmdMsg->msgLen, &req));
+      int  tagSources = 0;
+      bool hasLeafTagSlot = false;
+      visitCalcOperators(req, [&](SPhysiNode* node) {
+        if (nodeType(node) == QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN) {
+          auto*  scan = reinterpret_cast<STableScanPhysiNode*>(node);
+          SNode* entry = nullptr;
+          FOREACH(entry, scan->scan.pScanPseudoCols) {
+            auto* target = reinterpret_cast<STargetNode*>(entry);
+            if (nodeType(target->pExpr) != QUERY_NODE_COLUMN) continue;
+            auto* col = reinterpret_cast<SColumnNode*>(target->pExpr);
+            if (col->colType == COLUMN_TYPE_TAG && strcmp(col->colName, "site") == 0) hasLeafTagSlot = true;
+          }
+        }
+        if (nodeType(node) != QUERY_NODE_PHYSICAL_PLAN_TAG_REF_SOURCE) return;
+        ++tagSources;
+        auto* src = reinterpret_cast<STagRefSourcePhysiNode*>(node);
+        EXPECT_STREQ("phys_a", src->sourceTableName.tname);
+        ASSERT_EQ(1, LIST_LENGTH(src->pScanCols));
+        auto* target = reinterpret_cast<STargetNode*>(nodesListGetNode(src->pScanCols, 0));
+        ASSERT_EQ(QUERY_NODE_COLUMN, nodeType(target->pExpr));
+        auto* col = reinterpret_cast<SColumnNode*>(target->pExpr);
+        EXPECT_EQ(COLUMN_TYPE_TAG, col->colType);
+        EXPECT_STREQ("site", col->refColName);
+        EXPECT_EQ(0, target->slotId);
+        ASSERT_NE(nullptr, node->pOutputDataBlockDesc);
+        EXPECT_EQ(1, LIST_LENGTH(node->pOutputDataBlockDesc->pSlots));
+      });
+      EXPECT_EQ(shape.expectedSources, tagSources);
+      EXPECT_EQ(shape.expectedSources != 0, hasLeafTagSlot);
+    });
+    run(std::string("create stream stream_streamdb.s_align interval(10s) from stream_triggerdb.align_src_a "
+                    "into stream_outdb.stream_out as select _twstart as ts, avg(") +
+        shape.value + ") as v from table(time_align(table stream_triggerdb.tag_parent, true, '" + shape.rule +
+        ":PREV:_p')) where ts >= _twstart and ts <= _twend" + shape.clause);
+  }
+}
+
+TEST_F(TimeAlignTriggerContract, CalcWideProjectionKeepsRowset) {
+  AsyncFlagGuard asyncGuard(false);
+  registerTables();
+  constexpr int width = 512;
+  auto& source = g_mockCatalogService->createTableBuilder("stream_triggerdb", "wide_src", TSDB_NORMAL_TABLE, width);
+  source.setVgid(2).addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP);
+  for (int i = 1; i < width; ++i) source.addColumn("c" + std::to_string(i), TSDB_DATA_TYPE_INT);
+  source.done();
+  auto& vt =
+      g_mockCatalogService->createTableBuilder("stream_triggerdb", "wide_calc", TSDB_VIRTUAL_NORMAL_TABLE, width);
+  vt.setVgid(2).addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP);
+  std::vector<SColRef> refs(width - 1);
+  for (int i = 1; i < width; ++i) {
+    const std::string name = "c" + std::to_string(i);
+    vt.addColumn(name, TSDB_DATA_TYPE_INT);
+    auto& ref = refs[i - 1];
+    ref.hasRef = true;
+    ref.id = i + 1;
+    tstrncpy(ref.refDbName, "stream_triggerdb", sizeof(ref.refDbName));
+    tstrncpy(ref.refTableName, i == 510 ? "align_src_b" : "wide_src", sizeof(ref.refTableName));
+    tstrncpy(ref.refColName, i == 510 ? "v" : name.c_str(), sizeof(ref.refColName));
+  }
+  vt.done();
+  g_mockCatalogService->setTableRefs("stream_triggerdb", "wide_calc", refs, {});
+  const std::string base =
+      "create stream stream_streamdb.s_align interval(10s) from stream_triggerdb.align_src_a "
+      "into stream_outdb.stream_out as select _twstart as ts, max(c71_p) as a, max(c91_p) as b "
+      "from table(time_align(table stream_triggerdb.wide_calc, ";
+  std::set<col_id_t> values{1, 72, 92};
+  std::set<col_id_t> rowset = values;
+  setCheckDdlFunc([&](const SQuery* query, ParserStage stage) {
+    ASSERT_EQ(PARSER_STAGE_TRANSLATE, stage);
+    SCMCreateStreamReq                                                 req{};
+    unique_ptr<SCMCreateStreamReq, decltype(&tFreeSCMCreateStreamReq)> guard(&req, tFreeSCMCreateStreamReq);
+    ASSERT_EQ(0, tDeserializeSCMCreateStreamReq(query->pCmdMsg->pMsg, query->pCmdMsg->msgLen, &req));
+    int scans = 0, controls = 0;
+    visitCalcOperators(req, [&](SPhysiNode* node) {
+      if (nodeType(node) == QUERY_NODE_PHYSICAL_PLAN_DYN_QUERY_CTRL) {
+        auto* ctrl = reinterpret_cast<SDynQueryCtrlPhysiNode*>(node);
+        if (ctrl->qType != DYN_QTYPE_VTB_SCAN) return;
+        ++controls;
+        std::set<col_id_t> ids;
+        SNode*             col = nullptr;
+        FOREACH(col, ctrl->vtbScan.pScanCols) {
+          auto* c = reinterpret_cast<SColumnNode*>(col);
+          if (c->colType == COLUMN_TYPE_COLUMN) ids.insert(c->colId);
+        }
+        EXPECT_EQ(rowset, ids);
+      } else if (nodeType(node) == QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN ||
+                 nodeType(node) == QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN) {
+        auto* scan = reinterpret_cast<STableScanPhysiNode*>(node);
+        ++scans;
+        std::set<col_id_t> ids;
+        SNode*             target = nullptr;
+        FOREACH(target, scan->scan.pScanCols) {
+          auto* t = reinterpret_cast<STargetNode*>(target);
+          auto* col = reinterpret_cast<SColumnNode*>(t->pExpr);
+          EXPECT_FALSE(col->isAlignOut);
+          EXPECT_EQ(static_cast<int>(ids.size()), t->slotId);
+          ids.insert(col->colId);
+        }
+        EXPECT_EQ(values, ids);
+        EXPECT_EQ(values.size() + LIST_LENGTH(scan->scan.pScanPseudoCols),
+                  LIST_LENGTH(node->pOutputDataBlockDesc->pSlots));
+      }
+    });
+    EXPECT_GT(scans, 0);
+    EXPECT_GT(controls, 0);
+  });
+  run(base + "false, 'c71:PREV:_p;c91:PREV:_p'))");
+  rowset.insert(8);
+  run(base + "false, 'c71:PREV:_p;c91:PREV:_p;c7:PREV:_p'))");
+  values.insert(8);
+  run(base + "false, 'c71:PREV:_p;c91:PREV:_p;c7:PREV:_p')) where c7_p > 0");
+  values.erase(8);
+  for (int i = 1; i <= width; ++i) rowset.insert(i);
+  run(base + "true, 'c71:PREV:_p;c91:PREV:_p'))");
+}
+
+TEST_F(TimeAlignTriggerContract, CalcConstantAlignRange) {
+  AsyncFlagGuard asyncGuard(false);
+  registerTables();
+  struct Case {
+    const char* rules;
+    const char* condition;
+    int64_t     start, end;
+    uint8_t     seed;
+  };
+  const Case cases[] = {
+      {"a:PREV(5s):_p;b:PREV(2s):_p", "ts >= 10000 and ts <= 19999", 5000, 19999, ALIGN_SEED_NONE},
+      {"a:PREV:_p;b:PREV(5s):_p", "ts >= 10000 and ts <= 19999", 10000, 19999, ALIGN_SEED_PREV},
+      {"a:PREV:_p;b:PREV:_p", "ts <= 19999", TSKEY_MIN, 19999, ALIGN_SEED_NONE},
+      {"a:PREV:_p;b:PREV:_p", "ts >= 10000 or a_p > 0", TSKEY_MIN, TSKEY_MAX, ALIGN_SEED_NONE},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.condition);
+    setCheckDdlFunc([&](const SQuery* query, ParserStage) {
+      SCMCreateStreamReq                                                 req{};
+      unique_ptr<SCMCreateStreamReq, decltype(&tFreeSCMCreateStreamReq)> guard(&req, tFreeSCMCreateStreamReq);
+      ASSERT_EQ(0, tDeserializeSCMCreateStreamReq(query->pCmdMsg->pMsg, query->pCmdMsg->msgLen, &req));
+      int scans = 0, filters = 0;
+      visitCalcOperators(req, [&](SPhysiNode* node) {
+        if (nodeType(node) == QUERY_NODE_PHYSICAL_PLAN_VIRTUAL_TABLE_SCAN && node->pConditions) ++filters;
+        if (nodeType(node) != QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN &&
+            nodeType(node) != QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN)
+          return;
+        ++scans;
+        auto* scan = reinterpret_cast<STableScanPhysiNode*>(node);
+        EXPECT_EQ(c.start, scan->scanRange.skey);
+        EXPECT_EQ(c.end, scan->scanRange.ekey);
+        EXPECT_EQ(c.seed, scan->alignSeedMode);
+        if (c.seed == ALIGN_SEED_PREV) {
+          std::set<col_id_t> ids;
+          for (int i = 0; i < taosArrayGetSize(scan->pAlignSeedPrevCols); ++i) {
+            ids.insert(*static_cast<const col_id_t*>(taosArrayGet(scan->pAlignSeedPrevCols, i)));
+          }
+          EXPECT_EQ((std::set<col_id_t>{2, 3}), ids);
+        }
+      });
+      EXPECT_GT(scans, 0);
+      EXPECT_GT(filters, 0);
+    });
+    run(std::string("create stream stream_streamdb.s_align interval(10s) from stream_triggerdb.align_src_a "
+                    "into stream_outdb.stream_out as select _twstart as ts, max(a_p) as a, max(b_p) as b "
+                    "from table(time_align(table stream_triggerdb.align_vn, true, '") +
+        c.rules + "')) where " + c.condition);
+  }
+}
+
+TEST_F(TimeAlignTriggerContract, CalcRuntimeAlignRangeKeepsConstantEnvelope) {
+  AsyncFlagGuard asyncGuard(false);
+  registerTables();
+  struct Case {
+    const char* predicate;
+    int64_t     start, end;
+  };
+  const Case cases[] = {
+      {"ts >= _twstart and (ts = 10000 or ts = 20000)", 10000, 20000},
+      {"ts <= _twend and (ts = 10000 or ts = 20000)", 10000, 20000},
+      {"ts >= _twstart and (ts = 10000 or a_p > 0)", TSKEY_MIN, TSKEY_MAX},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.predicate);
+    setCheckDdlFunc([&](const SQuery* query, ParserStage) {
+      SCMCreateStreamReq                                                 req{};
+      unique_ptr<SCMCreateStreamReq, decltype(&tFreeSCMCreateStreamReq)> guard(&req, tFreeSCMCreateStreamReq);
+      ASSERT_EQ(0, tDeserializeSCMCreateStreamReq(query->pCmdMsg->pMsg, query->pCmdMsg->msgLen, &req));
+      int scans = 0, filters = 0;
+      visitCalcOperators(req, [&](SPhysiNode* node) {
+        if (nodeType(node) == QUERY_NODE_PHYSICAL_PLAN_VIRTUAL_TABLE_SCAN && node->pConditions) ++filters;
+        if (nodeType(node) != QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN) return;
+        auto* scan = reinterpret_cast<STableScanPhysiNode*>(node);
+        ++scans;
+        EXPECT_TRUE(scan->alignSourceRange);
+        EXPECT_EQ(c.start, scan->scanRange.skey);
+        EXPECT_EQ(c.end, scan->scanRange.ekey);
+        auto* range = reinterpret_cast<STimeRangeNode*>(scan->pTimeRange);
+        ASSERT_NE(nullptr, range);
+        EXPECT_EQ(1, LIST_LENGTH(range->pAlignRangeCols));
+      });
+      EXPECT_GT(scans, 0);
+      EXPECT_GT(filters, 0);
+    });
+    run(std::string("create stream stream_streamdb.s_align interval(10s) from stream_triggerdb.align_src_a "
+                    "into stream_outdb.stream_out as select _twstart as ts, max(a_p) as a "
+                    "from table(time_align(table stream_triggerdb.align_vn, true, 'a:PREV(5s):_p')) where ") +
+        c.predicate);
+  }
+}
+
+TEST_F(TimeAlignTriggerContract, CalcRuntimeAlignRangeKeepsWhere) {
+  AsyncFlagGuard asyncGuard(false);
+  registerTables();
+  struct Case {
+    const char* predicate;
+    bool        lower, upper;
+  };
+  const Case cases[] = {{"ts >= _twstart and ts <= _twend and a_p > 0", true, true},
+                        {"ts >= _twstart", true, false},
+                        {"ts < _twend", false, true},
+                        {"ts >= _twstart or a_p > 0", false, false},
+                        {"case when ts >= _twstart then 0 else 1 end > 0", false, false},
+                        {"a_p > 0", false, false}};
+  for (const char* input : {"stream_triggerdb.align_vn", "%%tbname"}) {
+    for (const auto& c : cases) {
+      SCOPED_TRACE(std::string(input) + " " + c.predicate);
+      setCheckDdlFunc([&](const SQuery* query, ParserStage) {
+        SCMCreateStreamReq                                                 req{};
+        unique_ptr<SCMCreateStreamReq, decltype(&tFreeSCMCreateStreamReq)> guard(&req, tFreeSCMCreateStreamReq);
+        ASSERT_EQ(0, tDeserializeSCMCreateStreamReq(query->pCmdMsg->pMsg, query->pCmdMsg->msgLen, &req));
+        int scans = 0, filters = 0;
+        visitCalcOperators(req, [&](SPhysiNode* node) {
+          if (nodeType(node) == QUERY_NODE_PHYSICAL_PLAN_VIRTUAL_TABLE_SCAN && node->pConditions) ++filters;
+          if (nodeType(node) != QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN) return;
+          auto* scan = reinterpret_cast<STableScanPhysiNode*>(node);
+          auto* range = reinterpret_cast<STimeRangeNode*>(scan->pTimeRange);
+          ++scans;
+          EXPECT_EQ(c.lower, range != nullptr && range->pStart != nullptr);
+          EXPECT_EQ(c.upper, range != nullptr && range->pEnd != nullptr);
+          EXPECT_EQ(c.lower || c.upper, scan->alignSourceRange);
+          EXPECT_EQ(c.lower ? 1 : 0, range ? LIST_LENGTH(range->pAlignRangeCols) : 0);
+        });
+        EXPECT_GT(scans, 0);
+        EXPECT_GT(filters, 0);
+      });
+      run(std::string("create stream stream_streamdb.s_align interval(10s) from stream_triggerdb.align_vn "
+                      "partition by tbname into stream_outdb.stream_out as select _twstart as ts, max(a_p) as v "
+                      "from table(time_align(table ") +
+          input + ", true, 'a:PREV(5s):_p')) where " + c.predicate);
+    }
+  }
+  setCheckDdlFunc([&](const SQuery* query, ParserStage) {
+    SCMCreateStreamReq                                                 req{};
+    unique_ptr<SCMCreateStreamReq, decltype(&tFreeSCMCreateStreamReq)> guard(&req, tFreeSCMCreateStreamReq);
+    ASSERT_EQ(0, tDeserializeSCMCreateStreamReq(query->pCmdMsg->pMsg, query->pCmdMsg->msgLen, &req));
+    int scans = 0;
+    visitCalcOperators(req, [&](SPhysiNode* node) {
+      if (nodeType(node) != QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN) return;
+      ++scans;
+      EXPECT_EQ(nullptr, reinterpret_cast<STableScanPhysiNode*>(node)->pTimeRange);
+    });
+    EXPECT_GT(scans, 0);
+  });
+  run("create stream stream_streamdb.s_align interval(10s) from stream_triggerdb.align_vn "
+      "partition by tbname into stream_outdb.stream_out as select _twstart as ts, avg(a_p) as v "
+      "from (select ts, a_p from table(time_align(table stream_triggerdb.align_vn, true, 'a:PREV:_p'))) s "
+      "where ts >= _twstart and ts <= _twend");
 }
 
 TEST_F(TimeAlignTriggerContract, TimeAlignCalcPlaceholderAndNestedFallback) {

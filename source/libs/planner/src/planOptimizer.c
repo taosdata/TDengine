@@ -1242,39 +1242,11 @@ _exit:
   return code;
 }
 
-static TSKEY pdcExtendAlignBound(TSKEY ts, uint64_t ticks, bool upper) {
-  uint64_t room = upper ? (uint64_t)TSKEY_MAX - (uint64_t)ts : (uint64_t)ts - (uint64_t)TSKEY_MIN;
-  if (ticks >= room) return upper ? TSKEY_MAX : TSKEY_MIN;
-  return upper ? (TSKEY)((uint64_t)ts + ticks) : (TSKEY)((uint64_t)ts - ticks);
-}
-
-static int32_t pdcAlignSpanBound(SOptimizeContext* cxt, const SColumnNode* col, int8_t precision,
-                                 TSKEY ts, bool upper, TSKEY* bound) {
-  if (IS_CALENDAR_TIME_DURATION(col->alignSpanUnit)) {
-    // Inverting a month addition can lose three days at month end. Include a
-    // fourth day for local-time transitions. On overflow keep the side open.
-    TSKEY shifted = ts;
-    int64_t amount = upper ? col->alignSpanValue : -col->alignSpanValue;
-    int32_t code = taosTimeAddCalendarMonths(ts, amount, col->alignSpanUnit, precision,
-                                             cxt->pPlanCxt->timezone, &shifted);
-    uint64_t margin = 4ULL * 86400 * TSDB_TICK_PER_SECOND(precision);
-    *bound = code == TSDB_CODE_SUCCESS ? pdcExtendAlignBound(shifted, margin, upper)
-                                       : (upper ? TSKEY_MAX : TSKEY_MIN);
-    return TSDB_CODE_SUCCESS;
-  }
-  SFillPrevRange span = {0};
-  TAOS_CHECK_RETURN(fillPrevRangeInit(&span, true, col->alignSpanValue, col->alignSpanUnit, precision, NULL));
-  *bound = pdcExtendAlignBound(ts, span.ticks, upper);
-  fillPrevRangeDestroy(&span);
-  return TSDB_CODE_SUCCESS;
-}
-
 static int32_t pdcExtractAlignTimeRange(SOptimizeContext* cxt, SNode* condition, SNodeList* cols,
                                         int8_t precision, STimeWindow* range, uint8_t* mode) {
   *range = TSWINDOW_INITIALIZER;
   *mode = ALIGN_SEED_NONE;
-  if (!condition || inStreamCalcClause(cxt->pPlanCxt) || inStreamTriggerClause(cxt->pPlanCxt) ||
-      cxt->pPlanCxt->topicQuery) return TSDB_CODE_SUCCESS;
+  if (!condition || inStreamTriggerClause(cxt->pPlanCxt) || cxt->pPlanCxt->topicQuery) return TSDB_CODE_SUCCESS;
   SNode* copy = NULL;
   SNode* other = NULL;
   SNode* remote = NULL;
@@ -1295,7 +1267,8 @@ static int32_t pdcExtractAlignTimeRange(SOptimizeContext* cxt, SNode* condition,
       *mode |= upper ? ALIGN_SEED_NEXT : ALIGN_SEED_PREV;
     } else {
       TSKEY bound = ts;
-      TAOS_CHECK_RETURN(pdcAlignSpanBound(cxt, col, precision, ts, upper, &bound));
+      TAOS_CHECK_RETURN(fillAlignScanBound(ts, col->alignSpanValue, col->alignSpanUnit, precision,
+                                           cxt->pPlanCxt->timezone, upper, &bound));
       if (upper) range->ekey = TMAX(range->ekey, bound);
       else range->skey = TMIN(range->skey, bound);
     }
@@ -1552,6 +1525,46 @@ static int32_t pdcSplitTagCondForVstb(SNode** ppTagCond, SNode** ppSysTagCond, S
   return code;
 }
 
+static int32_t pdcStreamAlignRange(SOptimizeContext* cxt, SVirtualScanLogicNode* vscan, SNode* condition) {
+  SNode*  copy = NULL;
+  SNode*  primary = NULL;
+  int32_t code = nodesCloneNode(condition, &copy);
+  if (!code) code = filterPartitionCond(&copy, &primary, NULL, NULL, NULL);
+  SNode* child = NULL;
+  FOREACH(child, vscan->node.pChildren) {
+    if (code || nodeType(child) != QUERY_NODE_LOGIC_PLAN_SCAN) continue;
+    SScanLogicNode* scan = (SScanLogicNode*)child;
+    if (!scan->virtualStableScan || scan->scanType != SCAN_TYPE_TABLE) continue;
+    uint8_t         mode = ALIGN_SEED_NONE;
+    STimeRangeNode* runtime = (STimeRangeNode*)scan->pTimeRange;
+    if (runtime) {
+      // Keep the constant output envelope unexpanded until the Reader binds the window.
+      if (primary) {
+        bool strict = false;
+        code = filterGetTimeRange(primary, &scan->scanRange, &strict, NULL);
+        if (code) break;
+      }
+      scan->alignSourceRange = true;
+      if (runtime->pStart || scan->scanRange.skey != TSKEY_MIN) {
+        SNode* rule = NULL;
+        FOREACH(rule, vscan->pAlignCols) {
+          if (!((SColumnNode*)rule)->alignHasSpan) mode = ALIGN_SEED_PREV;
+        }
+        if (mode == ALIGN_SEED_NONE) code = nodesCloneList(vscan->pAlignCols, &runtime->pAlignRangeCols);
+      }
+    } else if (primary) {
+      code = pdcExtractAlignTimeRange(cxt, primary, vscan->pAlignCols, vscan->node.precision, &scan->scanRange, &mode);
+      scan->alignSourceRange = IS_TSWINDOW_SPECIFIED(scan->scanRange);
+    }
+    if (!code) {
+      code = pdcAlignSourceCols(scan, vscan, mode, true);
+    }
+  }
+  nodesDestroyNode(copy);
+  nodesDestroyNode(primary);
+  return code;
+}
+
 static int32_t pdcDealVirtualSuperTableScan(SOptimizeContext* pCxt, SDynQueryCtrlLogicNode* pScan) {
   if (DYN_QTYPE_VTB_WINDOW == pScan->qType || NULL == pScan->node.pConditions ||
       OPTIMIZE_FLAG_TEST_MASK(pScan->node.optimizedFlag, OPTIMIZE_FLAG_PUSH_DOWN_CONDE)) {
@@ -1578,6 +1591,9 @@ static int32_t pdcDealVirtualSuperTableScan(SOptimizeContext* pCxt, SDynQueryCtr
     if (NULL == pVscan || QUERY_NODE_LOGIC_PLAN_VIRTUAL_TABLE_SCAN != nodeType(pVscan)) {
       PLAN_ERR_JRET(generateUsageErrMsg(pCxt->pPlanCxt->pMsg, pCxt->pPlanCxt->msgLen, TSDB_CODE_PLAN_INTERNAL_ERROR,
                                         "pdcDealVirtualSuperTableScan get invalid vtable scan logic node from dyn query ctrl node"));
+    }
+    if (pScan->vtbScan.numValueCols > 0) {
+      PLAN_ERR_JRET(pdcStreamAlignRange(pCxt, pVscan, pScan->node.pConditions));
     }
     TSWAP(pVscan->node.pConditions, pScan->node.pConditions);
     return code;
@@ -16931,6 +16947,12 @@ static bool intervalWindowHasFill(const SWindowLogicNode* pWindow) {
   return pUp != NULL && nodeType(pUp) == QUERY_NODE_LOGIC_PLAN_FILL;
 }
 
+// Aggregate and window pushdown rebuild the dynamic source list from value targets.
+// A compact TIME_ALIGN scan can also need timestamps from unprojected sources.
+static bool vstablePushdownLosesAlign(const SDynQueryCtrlLogicNode* ctrl, const SVirtualScanLogicNode* scan) {
+  return (ctrl->qType == DYN_QTYPE_VTB_SCAN && ctrl->vtbScan.numValueCols > 0) || virtualScanContainsAlign(scan);
+}
+
 static bool vstableWindowMayBeOptimized(SLogicNode* pNode, void* pCtx) {
   if (OPTIMIZE_FLAG_TEST_MASK(pNode->optimizedFlag, OPTIMIZE_FLAG_VTB_WINDOW)) {
     return false;
@@ -16965,7 +16987,7 @@ static bool vstableWindowMayBeOptimized(SLogicNode* pNode, void* pCtx) {
       NULL != ((SVirtualScanLogicNode*)pVirtualScan)->node.pConditions) {
     return false;
   }
-  if (virtualScanContainsAlign((SVirtualScanLogicNode*)pVirtualScan)) {
+  if (vstablePushdownLosesAlign(pDynCtrl, (SVirtualScanLogicNode*)pVirtualScan)) {
     return false;
   }
 
@@ -18878,7 +18900,7 @@ static bool vstableAggShouldBeOptimized(SLogicNode* pNode, void* pCtx) {
     if (pDyn0 != NULL && QUERY_NODE_LOGIC_PLAN_DYN_QUERY_CTRL == nodeType(pDyn0)) {
       SNode* pV = nodesListGetNode(((SLogicNode*)pDyn0)->pChildren, 0);
       if (pV != NULL && QUERY_NODE_LOGIC_PLAN_VIRTUAL_TABLE_SCAN == nodeType(pV) &&
-          virtualScanContainsAlign((SVirtualScanLogicNode*)pV)) {
+          vstablePushdownLosesAlign((SDynQueryCtrlLogicNode*)pDyn0, (SVirtualScanLogicNode*)pV)) {
         return false;
       }
     }

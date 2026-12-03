@@ -1027,6 +1027,7 @@ typedef struct STimeRangeNode {
   SNode*    pStart;
   SNode*    pEnd;
   bool      needCalc;
+  SNodeList* pAlignRangeCols;  // finite PREV rules for the raw source range
 } STimeRangeNode;
 
 typedef struct SExtWinTimeWindow {

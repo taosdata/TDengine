@@ -376,6 +376,55 @@ static std::vector<char> makeWireField(int16_t type,
   return field;
 }
 
+TEST(TimeAlignPlanTest, RuntimeRangeRulesRoundTrip) {
+  for (bool withRule : {false, true}) {
+    SNode* raw = nullptr;
+    ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_TIME_RANGE, &raw));
+    NodePtr original(raw, nodesDestroyNode);
+    auto*   range = reinterpret_cast<STimeRangeNode*>(raw);
+    if (withRule) {
+      auto* col = makeColumn("temperature", 2, true, 1);
+      ASSERT_NE(nullptr, col);
+      col->alignMethod = ALIGN_METHOD_PREV;
+      col->alignHasSpan = true;
+      col->alignSpanValue = 5;
+      col->alignSpanUnit = 's';
+      ASSERT_EQ(0, nodesListMakeStrictAppend(&range->pAlignRangeCols, reinterpret_cast<SNode*>(col)));
+    }
+    SNode *copy = nullptr, *fromJson = nullptr, *fromTlv = nullptr;
+    ASSERT_EQ(0, nodesCloneNode(raw, &copy));
+    NodePtr cloned(copy, nodesDestroyNode);
+    char*   json = nullptr;
+    ASSERT_EQ(0, nodesNodeToString(raw, false, &json, nullptr));
+    EXPECT_EQ(withRule, std::string(json).find("AlignRangeCols") != std::string::npos);
+    int32_t code = nodesStringToNode(json, &fromJson);
+    taosMemoryFree(json);
+    ASSERT_EQ(0, code);
+    NodePtr decodedJson(fromJson, nodesDestroyNode);
+    char*   msg = nullptr;
+    int32_t len = 0;
+    ASSERT_EQ(0, nodesNodeToMsg(raw, &msg, &len));
+    code = nodesMsgToNode(msg, len, &fromTlv);
+    taosMemoryFree(msg);
+    ASSERT_EQ(0, code);
+    NodePtr decodedTlv(fromTlv, nodesDestroyNode);
+    original.reset();
+    for (auto* decoded : {copy, fromJson, fromTlv}) {
+      auto* cols = reinterpret_cast<STimeRangeNode*>(decoded)->pAlignRangeCols;
+      ASSERT_EQ(withRule ? 1 : 0, LIST_LENGTH(cols));
+      if (withRule) {
+        auto* col = reinterpret_cast<SColumnNode*>(nodesListGetNode(cols, 0));
+        EXPECT_EQ(2, col->colId);
+        EXPECT_TRUE(col->alignHasSpan);
+        EXPECT_EQ(5, col->alignSpanValue);
+        EXPECT_EQ('s', col->alignSpanUnit);
+      } else {
+        EXPECT_EQ(nullptr, cols);
+      }
+    }
+  }
+}
+
 TEST(TimeAlignPlanTest, TableScanSeedProtocol) {
   for (uint8_t mode : {ALIGN_SEED_NONE, ALIGN_SEED_PREV, ALIGN_SEED_NEXT, ALIGN_SEED_BOTH}) {
     SNode* raw = nullptr;

@@ -8429,8 +8429,8 @@ int32_t streamPseudoScalarFunction(SScalarParam *pInput, int32_t inputNum, SScal
   return 0;
 }
 
-int32_t streamCalcCurrWinTimeRange(STimeRangeNode *node, void *pStRtFuncInfo, STimeWindow *pWinRange,
-                                   bool *winRangeValid, int32_t type) {
+static int32_t calcStreamWinRange(STimeRangeNode *node, void *pStRtFuncInfo, STimeWindow *pWinRange,
+                                  bool *winRangeValid, int32_t type, bool closed) {
   SStreamTSRangeParas timeStartParas = {.eType = SCL_VALUE_TYPE_START, .timeValue = INT64_MIN};
   SStreamTSRangeParas timeEndParas = {.eType = SCL_VALUE_TYPE_END, .timeValue = INT64_MAX};
   int32_t             code = 0, lino = 0;
@@ -8443,6 +8443,7 @@ int32_t streamCalcCurrWinTimeRange(STimeRangeNode *node, void *pStRtFuncInfo, ST
 
     if (timeStartParas.opType == OP_TYPE_GREATER_THAN) {
       // For greater than or lower than, used different param, rigth or left.
+      if (closed && timeStartParas.timeValue == INT64_MAX) goto _empty;
       TAOS_CHECK_EXIT(timeStartParas.timeValue == INT64_MAX ? TSDB_CODE_OUT_OF_RANGE : TSDB_CODE_SUCCESS);
       pWinRange->skey = timeStartParas.timeValue + 1;
     } else if (timeStartParas.opType == OP_TYPE_GREATER_EQUAL) {
@@ -8463,10 +8464,11 @@ int32_t streamCalcCurrWinTimeRange(STimeRangeNode *node, void *pStRtFuncInfo, ST
     if (timeEndParas.isNull) goto _empty;
 
     if (timeEndParas.opType == OP_TYPE_LOWER_THAN) {
-      pWinRange->ekey = timeEndParas.timeValue;
+      if (closed && timeEndParas.timeValue == INT64_MIN) goto _empty;
+      pWinRange->ekey = timeEndParas.timeValue - (closed ? 1 : 0);
     } else if (timeEndParas.opType == OP_TYPE_LOWER_EQUAL) {
-      TAOS_CHECK_EXIT(timeEndParas.timeValue == INT64_MAX ? TSDB_CODE_OUT_OF_RANGE : TSDB_CODE_SUCCESS);
-      pWinRange->ekey = timeEndParas.timeValue + 1;
+      TAOS_CHECK_EXIT(!closed && timeEndParas.timeValue == INT64_MAX ? TSDB_CODE_OUT_OF_RANGE : TSDB_CODE_SUCCESS);
+      pWinRange->ekey = timeEndParas.timeValue + (closed ? 0 : 1);
     } else {
       qError("end time range error, opType:%d", timeEndParas.opType);
       TAOS_CHECK_EXIT(TSDB_CODE_STREAM_INTERNAL_ERROR);
@@ -8482,9 +8484,8 @@ _empty:
   // explicitly empty; false validity restores the original reader range.
   // Partial bounds build a batch envelope from different windows: a NULL in
   // the first/last window must not exclude other windows in that batch.
-  *pWinRange = type == 3
-                   ? (STimeWindow){.skey = INT64_MAX, .ekey = INT64_MIN + 1}
-                   : (STimeWindow){.skey = INT64_MIN, .ekey = INT64_MAX};
+  *pWinRange = type == 3 ? (STimeWindow){.skey = INT64_MAX, .ekey = INT64_MIN + (closed ? 0 : 1)}
+                         : (STimeWindow){.skey = INT64_MIN, .ekey = INT64_MAX};
 _done:
   qDebug("%s, stream curr win calc range, skey:%" PRId64 ", ekey:%" PRId64, __func__, pWinRange->skey, pWinRange->ekey);
   if (winRangeValid) {
@@ -8498,6 +8499,15 @@ _exit:
   }
 
   return code;
+}
+
+int32_t streamCalcCurrWinTimeRange(STimeRangeNode *node, void *runtime, STimeWindow *window, bool *valid,
+                                   int32_t type) {
+  return calcStreamWinRange(node, runtime, window, valid, type, false);
+}
+
+int32_t streamCalcClosedWinTimeRange(STimeRangeNode *node, void *runtime, STimeWindow *window) {
+  return calcStreamWinRange(node, runtime, window, NULL, 3, true);
 }
 
 // __timestamp_scale(expr, target_precision)  -  internal scalar function
