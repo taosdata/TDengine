@@ -83,6 +83,14 @@ This configuration is mainly to solve the problem of data migration disorder, an
 2. Add subtable field placeholders in the **Query Template**, such as `${col_name1}, ${col_name2}` in `{"ddate":{"$gte":${start_datetime},"$lt":${end_datetime}}, ${col_name1}, ${col_name2}}`. At runtime, each placeholder expands to a JSON field filter (such as `"col_name1":"deviceA"`), not a bare field name
 3. Configure `col_name1` and `col_name2` two tag mappings in **transform**
 
+If a subtable field name contains `}`, use an explicit reference such as `$field{"region}code"}`. The quoted field name follows JSON string escaping rules. Place the placeholder where a JSON object member would appear.
+
+In your upgrade validation environment, use **Retrieve from Server** to preview existing tasks and check their query templates. Legacy subtable placeholders in object member positions do not need changes unless a placeholder can match multiple configured fields at the same position, such as `region` and `region}`. In that case, the template reports an error even if only one expansion produces valid JSON. Replace the reported placeholder with an explicit reference such as `$field{"region"}` or `$field{"region}"}`, then preview again.
+
+A subtable placeholder expands to a complete `"field": value` condition, not a value. For example, use `{${site}}` or `{$field{"site"}}` as a condition object. Neither `{"site":${site}}` nor `{"site":{"$in":[${site}]}}` is valid, including in earlier versions.
+
+Null and undefined values are not used to group rows into subtables. taosX collects distinct values for each subtable field from all documents in the MongoDB collections involved in the import. If any configured subtable field has no usable distinct values after combining the results from those collections, taosX logs a warning naming the field and skips that import.
+
 **Query Template** is used for querying data with a JSON format query statement, which must include a time range condition, and the start and end times must appear in pairs. The time range defined in the template consists of a time-representing column from the source database and the placeholders defined below.
 Different placeholders represent different time format requirements, specifically the following placeholder formats:
 
