@@ -23,6 +23,8 @@ runs:
       run: |
         if [[ "$RUNNER_OS" == Linux ]]; then
           export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/debug/build/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        elif [[ "$RUNNER_OS" == Windows ]]; then
+          uv run --no-sync python -c 'import ctypes, os; from pathlib import Path; path = Path(os.environ["TAOS_BIN_PATH"]); dll_dir = os.add_dll_directory(path); ctypes.WinDLL(str(path / "taosnative.dll")); ctypes.WinDLL(str(path / "taos.dll"))'
         fi
         uv run --no-sync python -m pytest --durations=10 --junitxml=smoke-results.xml @ci/github-smoke.txt
     - name: Upload smoke test report and failure logs

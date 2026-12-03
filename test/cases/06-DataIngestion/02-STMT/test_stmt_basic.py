@@ -304,7 +304,7 @@ class TestStmtBasic:
             #query: datatime Functions
             queryparam=new_bind_params(1)
             queryparam[0].timestamp(1626861392591112)
-            rows=self.stmtExe(conn,"select timediff('2021-07-21 17:56:32.590111',?,1a)  from log",queryparam)
+            rows=self.stmtExe(conn,"select timediff('2021-07-21T09:56:32.590111Z',?,1a) from log",queryparam)
             tdLog.debug("assert 7th case %s"%rows)
             assert rows[0][0] == -1, '7th case is failed'
             assert rows[1][0] == -1, '7th case is failed'

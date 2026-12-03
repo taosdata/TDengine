@@ -296,6 +296,6 @@ jobs:
         shell: cmd
         run: |
           cmake -S . -B debug -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DBUILD_ENTERPRISE=OFF -DBUILD_CONTRIB=ON -DBUILD_USE_PUBLIC_DEPS=ON -DBUILD_DEPENDENCY_TESTS=OFF || exit /b 1
-          cmake --build debug --target taosd taos || exit /b 1
+          cmake --build debug --target taosd taos taosnative copy_pthreadVC3 || exit /b 1
       - name: Run community pytest smoke
         uses: ./.github/actions/community-pytest
