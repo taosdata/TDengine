@@ -16,6 +16,8 @@ This extensibility makes TDgpt suitable for a wide range of use cases. You can a
 
 This document describes how to add algorithms to an anode and invoke them with SQL statements.
 
+If the algorithm already exists as user code that should not be restructured, see [Deploy Algorithms with AI](./04-ai.md) to have an AI tool generate an Adapter and deploy it.
+
 ## Prepare Your Environment
 
 Clone [TDengine Community Edition](https://github.com/taosdata/TDengine). The TDgpt source code is located in `tools/tdgpt`.

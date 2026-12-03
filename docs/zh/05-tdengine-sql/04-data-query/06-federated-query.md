@@ -109,6 +109,16 @@ InfluxDB 1.8 连接器内置于企业版 `taosd`。Linux x64、Linux ARM64 和 W
 - 纯联邦查询，即仅读取外部数据源而不读取本地 TSDB 表的查询，不受 `queryPolicy` 影响，必须在 qnode 上执行。使用前应确保集群已部署 qnode；未部署时，查询返回错误。
 - 查询涉及本地 TSDB 表时，本地扫描由相关 vnode 处理；例如，含外部列引用的虚拟表查询会访问其关联的 vnode。
 
+例如，先查看 dnode 和 qnode 列表。若没有 qnode，且要在编号为 1 的 dnode 上部署执行节点，可由管理员执行以下创建语句；实际使用时应替换为本集群的 dnode 编号，已有 qnode 时无需重复创建：
+
+```sql
+SHOW DNODES;
+
+SHOW QNODES;
+
+CREATE QNODE ON DNODE 1;
+```
+
 ### 权限和安全
 
 密码采用 AES-CBC 加密保存，并在展示和日志中脱敏。外部源访问权限由外部数据库自身控制：创建外部数据源时指定的 `USER`、`PASSWORD` 或 `api_token` 代表该外部源的访问凭证，外部数据库据此决定可访问范围。TDengine 仅允许 root 用户管理外部数据源对象。SQL Server 外部源仅支持 SQL Server Authentication，不支持 Windows 集成认证、Kerberos、NTLM 和 Microsoft Entra ID。Oracle 外部源仅支持数据库账号口令认证，不支持操作系统认证、Kerberos 等外部认证方式。
@@ -556,7 +566,7 @@ MySQL 的索引、存储过程和触发器，PostgreSQL 的索引、序列和触
 | --- | --- | --- |
 | 单表查询 | **部分支持** | 支持 `COUNT` 等不依赖时间线的查询；外部视图可直接作为查询对象 |
 | 放入虚拟表 | **支持显式选择时间列** | 源对象含可映射为 `TIMESTAMP` 的列时，可通过 [`REFERENCE`](../02-ddl/04-virtualtable.md#显式指定外部时间列) 为外部表或视图指定时间列。直接外部列路径沿用主键时间列要求 |
-| 与带时间线表 `JOIN` | **不支持** | 外部表 `JOIN` 的 `ON` 条件必须包含主时间戳列；无时间线外部表没有可用的主时间戳列，不能只按业务键关联 |
+| 与带时间线表普通 `JOIN` | **支持** | 可以只按业务键关联，不要求 `ON` 条件包含主时间戳列 |
 
 无主键外部表作为 [TIME_ALIGN](03-function.md#time_align) 的输入时按视图输入处理：按输出行序插值，不要求存在 `TIMESTAMP` 列，时间范围参数无效；有主键的外部表按表输入处理。
 
@@ -822,7 +832,7 @@ WHERE meter_id = 1001
 ORDER BY ts
 LIMIT 1000;
 
--- 两个均含时间戳主键的外部时序表关联（ON 须包含主时间戳列）
+-- 两个外部时序表按时间戳和设备编号关联
 SELECT
   m.ts,
   m.current,
@@ -900,6 +910,28 @@ ORDER BY ts;
 
 当外部源具备等价语义且连接器支持相应下推时，系统优先在源端执行可等价的计算，以减少数据传输；外部源不具备等价语义或源端执行失败时，系统读取必要原始数据并在本地完成计算。执行位置只影响性能，不影响正常完成查询的结果。
 
+#### 查询常量中的时区
+
+下面两条查询指定同一绝对时间范围：东八区 2026-04-01 00:00 至 00:02，对应 UTC 的前一天 16:00 至 16:02。显式偏移明确的是查询常量的时区，不会改变外部列按数据源 `OPTIONS` 解释时间的规则：
+
+```sql
+SELECT
+  ts,
+  current
+FROM mysql_prod.power_meters
+WHERE ts >= '2026-04-01T00:00:00+08:00'
+  AND ts < '2026-04-01T00:02:00+08:00'
+ORDER BY ts;
+
+SELECT
+  ts,
+  current
+FROM mysql_prod.power_meters
+WHERE ts >= '2026-03-31T16:00:00Z'
+  AND ts < '2026-03-31T16:02:00Z'
+ORDER BY ts;
+```
+
 ### 功能限制
 
 #### TBNAME
@@ -912,7 +944,7 @@ MySQL、PostgreSQL、SQL Server 和 Oracle 外部表不支持 `SELECT TAGS ...`�
 
 #### JOIN 约束
 
-查询中一旦引用外部表，**JOIN 的 ON 条件须包含 TIMESTAMP 列**（如 `a.ts = b.ts`）。不能仅用业务键（如 `meter_id`）将本地时序表与无时间线的外部维度表做 JOIN；此类场景应先将维度数据同步到 TDengine，或由外部系统提供带时间戳主键的关联结果。含外部表的两表 JOIN 若 ON 不含 TIMESTAMP 列，将返回 `External source JOIN requires primary timestamp column in ON condition` 错误。
+普通 JOIN 涉及外部表时，遵循普通 JOIN 的关联条件规则，不要求 ON 条件包含主时间戳列。本地时序表可以仅按业务键与无时间线的外部维度表关联。ASOF JOIN 和 Window JOIN 仍须满足各自的时间匹配与时间线要求；普通 JOIN 查询成功不代表结果具备后续时序计算所需的有效时间线。
 
 #### 列、Tag 和时间戳约束
 
@@ -1169,6 +1201,21 @@ FederatedScan on mysql_prod.power.sensor_data
   Output: rows=1000, width=24
 ```
 
+对于本地采样与外部台账的关联，可以用下面的语句查看实际执行时的关联与外部读取开销。需要先准备“跨系统关联分析”中的本地表和外部台账；算子名称和耗时以当前版本的实际输出为准：
+
+```sql
+EXPLAIN ANALYZE VERBOSE true
+SELECT
+  l.ts,
+  l.meter_id,
+  d.model
+FROM power.meters l
+LEFT JOIN mysql_prod.device_info d
+       ON l.meter_id = d.meter_id
+WHERE l.ts >= '2026-04-01 00:00:00'
+  AND l.ts < '2026-04-02 00:00:00';
+```
+
 ## 错误码和排查
 
 ### 外部源运行时错误
@@ -1297,7 +1344,24 @@ ORDER BY ts;
 
 ### 跨系统关联分析
 
-外部参与 `JOIN` 的表须有可映射为 `TIMESTAMP` 的主键时间列，且 `ON` 条件须包含该时间列。例如，可将 TDengine 本地时序与外部 PostgreSQL 时序归档按时间戳和设备标识关联：
+普通 JOIN 可以按业务键关联本地时序表和外部维度表。假设 MySQL 数据源 mysql_prod 已创建，源库包含设备台账 device_info（meter_id 为唯一设备编号，另有 location、model 列），本地表 power.meters 包含 ts、meter_id、current 等采样列。以下查询保留本地采样记录并附加设备属性；台账没有对应设备时，属性列为 NULL。维度表不需要时间戳列：
+
+```sql
+SELECT
+  l.ts,
+  l.meter_id,
+  l.current,
+  d.location,
+  d.model
+FROM power.meters l
+LEFT JOIN mysql_prod.device_info d
+       ON l.meter_id = d.meter_id
+WHERE l.ts >= '2026-04-01 00:00:00'
+  AND l.ts < '2026-04-02 00:00:00'
+ORDER BY l.ts, l.meter_id;
+```
+
+若两侧本来就是时序数据，也可以按时间戳和设备编号关联。例如，将 TDengine 本地时序与外部 PostgreSQL 时序归档关联：
 
 ```sql
 SELECT

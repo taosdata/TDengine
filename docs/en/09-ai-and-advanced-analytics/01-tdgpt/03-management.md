@@ -51,39 +51,74 @@ The directory structure of an anode is described in the following table:
 
 Since `v3.4.1.0`, Linux Anodes use Gunicorn and read `/etc/taos/taosanode.config.py`. Earlier versions used uWSGI and `taosanode.ini`.
 
+Two processes read the same file: Gunicorn loads it through the `-c` argument, and the Anode application reads it through the `TDGPT_CONF` environment variable. Restart `taosanoded` after changing it. The file is grouped by reader:
+
+| Section | Read by | Contents |
+| --- | --- | --- |
+| Platform and install paths | Every process | `base_dir`, `log_dir`, `data_dir` |
+| HTTP server | Gunicorn, or Waitress on Windows | Listener, process and thread count, request admission control, timeouts, logs, `waitress_config` |
+| Application | Anode application | Application log, model directory, log level, `draw_result` |
+| Service manager | Service management script | Startup, model readiness, and shutdown deadlines in `timeouts` |
+| Time-series foundation models | Model services | `models`, model virtual environment directories, model timeouts |
+
+The main configuration options are described as follows:
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `bind` | `0.0.0.0:6035` | Listening address and port |
+| `workers` | `2` | Number of Gunicorn worker processes; ignored on Windows |
+| `worker_class` | `sync` | Gunicorn switches to `gthread` when `threads` is greater than 1 |
+| `threads` | Derived from the admission control settings | Threads per process; `waitress_config['threads']` reuses this value |
+| `max_requests` | `1000` | Requests one worker handles before restarting to release memory |
+| `max_requests_jitter` | `50` | Random spread added to `max_requests` so workers do not restart together |
+| `timeout` | `1200` | Gunicorn worker liveness check, not a per-request deadline |
+| `keepalive` | `1200` | How long an idle persistent connection stays open |
+| `app_log` | `/var/log/taos/taosanode/taosanode.app.log` | Anode application log file |
+| `model_dir` | `/usr/local/taos/taosanode/model/` | Directory in which models are stored |
+| `log_level` | `DEBUG` | Application log level; valid values are `DEBUG`, `INFO`, `CRITICAL`, `ERROR`, and `WARN` |
+| `draw_result` | `False` | Whether to draw analysis results |
+
+##### Request admission control
+
+Analysis endpoints support concurrency admission control, which is disabled by default. When enabled, no more than `max_concurrent_requests` analysis requests run at the same time in one process, and the rest wait in a first-in-first-out queue bounded by `max_queued_requests`.
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `request_limiter_enabled` | `False` | Whether admission control is enabled |
+| `max_concurrent_requests` | `8` | Analysis requests that run at the same time in one process |
+| `max_queued_requests` | `32` | Queue depth; each queued request holds a thread and its request payload |
+| `queue_wait_ratio` | `0.9` | Share of the caller's timeout a request may spend queueing |
+| `queue_wait_min` | `5` | Minimum queue wait in seconds |
+| `queue_wait_max` | `300` | Maximum queue wait in seconds |
+| `caller_default_timeout` | `60` | Timeout assumed when the caller sets none, in seconds; keep it equal to `ANALY_DEFAULT_TIMEOUT` on the `taosd` side |
+| `limit_reserve_threads` | `2` | Head-room kept beyond the concurrency cap and the queue |
+
+The wait budget follows the caller's own timeout: the `timeout` request option, or `caller_default_timeout` when it is not set, multiplied by `queue_wait_ratio` and clamped to `[queue_wait_min, queue_wait_max]`. A caller timeout that is not greater than `queue_wait_min` is rejected without queueing. See [FAQ](./07-faq.md) for the `timeout` option.
+
+The thread budget follows the same settings, and Windows reuses the result:
+
 ```python
-import multiprocessing
-
-bind = '0.0.0.0:6035'
-workers = 2
-worker_class = 'sync'
-threads = max(multiprocessing.cpu_count() // 4 + 1, 2)
-max_requests = 1000
-max_requests_jitter = 50
-timeout = 1200
-keepalive = 1200
-accesslog = '/var/log/taos/taosanode/access.log'
-errorlog = '/var/log/taos/taosanode/error.log'
-loglevel = 'debug'
-proc_name = 'tdgpt_taosanode_app'
-preload_app = True
-
-app_log = '/var/log/taos/taosanode/taosanode.app.log'
-model_dir = '/usr/local/taos/taosanode/model/'
-log_level = 'DEBUG'
-draw_result = False
-
-tdtsfm_1 = 'http://127.0.0.1:6061/tdtsfm'
-timemoe_fc = 'http://127.0.0.1:6062/ds_predict'
+# Admission control on: cover the cap, the queue, and the reserve
+threads = max_concurrent_requests + max_queued_requests + limit_reserve_threads
+# Admission control off: fall back to the CPU-based pool
+threads = max(multiprocessing.cpu_count() // 8 + 1, 2)
 ```
+
+Because Gunicorn runs several worker processes, service-level concurrency is `workers × max_concurrent_requests` and service-level queue capacity is `workers × max_queued_requests`.
+
+When a request is rejected, the Anode returns HTTP `503` with `msg`, `rows`, and `reason` fields plus a `Retry-After` header:
+
+| `reason` | Cause | `Retry-After` |
+| --- | --- | --- |
+| `QUEUE_FULL` | The queue is full and the request never queued | `5` |
+| `QUEUE_TIMEOUT` | The request waited the whole budget | The wait budget in seconds |
+| `BUDGET_TOO_SMALL` | The caller timeout is not greater than `queue_wait_min` | `5` |
+
+To switch admission control off without editing the file, set `TDGPT_REQUEST_LIMITER=off` before starting `taosanoded`; `on` forces it on when the file disables it. The startup log records whether admission control is enabled and lists the settings that no longer apply when it is disabled.
 
 For additional Gunicorn settings, see the [Gunicorn documentation](https://gunicorn.org/reference/settings/).
 
-The main configuration options for an anode are described as follows:
-
-- `app_log`: Anode application log file.
-- `model_dir`: Directory in which models are stored.
-- `log_level`: Anode application log level. Valid values are `DEBUG`, `INFO`, `CRITICAL`, `ERROR`, and `WARN`; the default is `DEBUG`.
+Without admission control, requests beyond the thread count wait in Gunicorn's own queue, which has no depth limit, no wait timeout, and no log visibility, so enabling admission control is recommended in production.
 
 ### Managing Anodes
 
@@ -206,3 +241,19 @@ Windows installations register the `Taosanode` service and provide scripts under
 | Show model status | `status-model.bat` |
 
 The Windows configuration file is `C:\TDengine\taosanode\cfg\taosanode.config.py`, and the service uses Waitress. Logs are stored in `C:\TDengine\taosanode\log`.
+
+The settings are the same as on Linux apart from the default paths. The thread count is derived once in `threads`, and `waitress_config` reuses it:
+
+```python
+threads = max(multiprocessing.cpu_count() // 8 + 1, _queue_threads)
+
+waitress_config = {
+    'threads': threads,
+    'channel_timeout': 1200,
+    'connection_limit': 1000,
+    'cleanup_interval': 30,
+    'log_socket_errors': True,
+}
+```
+
+Waitress serves from a single process, so service-level concurrency is `max_concurrent_requests` and service-level queue capacity is `max_queued_requests`.

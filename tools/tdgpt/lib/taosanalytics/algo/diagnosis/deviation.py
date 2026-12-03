@@ -26,7 +26,7 @@ import numpy as np
 
 from lib.base import MIN_SERIES, AbstractSeriesDiagnosisDatasetService
 from lib.taosanalytics.algo.diagnosis.features import MIN_SERIES_LENGTH
-from lib.taosanalytics.algo.tool.param_util import to_float
+from lib.util import to_float
 
 # One minimum length for every built-in and deployed diagnosis model.
 DEFAULT_MIN_POINTS = MIN_SERIES_LENGTH

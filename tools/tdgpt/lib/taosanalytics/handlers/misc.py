@@ -33,12 +33,12 @@ from lib.taosanalytics.algo.envelop.batch_env import (
     update_config,
 )
 from lib.taosanalytics.algo.search.profile_search import do_profile_search_impl
-from lib.taosanalytics.algo.tool.param_util import to_float
 from lib.util import (
     SINGLE_COLUMN_ERROR_MSG,
     do_check_before_exec,
     do_initial_check,
     get_more_data_list,
+    to_float,
 )
 
 # Accepted size of one batch-envelope request. The pipeline resamples every

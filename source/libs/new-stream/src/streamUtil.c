@@ -766,36 +766,32 @@ _end:
   return code;
 }
 
-static int32_t jsonAddStateArrayField(const char* fieldName, const SArray* pStateCols, const SArray* pStateVals,
-                                      const bool* pDefined, cJSON* obj) {
+static int32_t jsonAddStateArrayField(const char* fieldName, int32_t numKeys, const SArray* pStateCols,
+                                      const SArray* pStateVals, const bool* pDefined, cJSON* obj) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
   cJSON*  arr = NULL;
 
   QUERY_CHECK_NULL(fieldName, code, lino, _end, TSDB_CODE_INVALID_PARA);
-  QUERY_CHECK_NULL(pStateCols, code, lino, _end, TSDB_CODE_INVALID_PARA);
   QUERY_CHECK_NULL(obj, code, lino, _end, TSDB_CODE_INVALID_PARA);
-  QUERY_CHECK_CONDITION(
-      pStateVals == NULL || taosArrayGetSize((SArray*)pStateVals) == taosArrayGetSize((SArray*)pStateCols), code, lino,
-      _end, TSDB_CODE_INVALID_PARA);
+  QUERY_CHECK_CONDITION(pStateVals == NULL || taosArrayGetSize(pStateVals) == numKeys, code, lino, _end,
+                        TSDB_CODE_INVALID_PARA);
 
   arr = cJSON_CreateArray();
   QUERY_CHECK_NULL(arr, code, lino, _end, TSDB_CODE_OUT_OF_MEMORY);
   JSON_CHECK_ADD_ITEM_SAFE(obj, fieldName, arr);
 
-  for (int32_t i = 0; i < taosArrayGetSize((SArray*)pStateCols); ++i) {
-    cJSON*           item = NULL;
-    SColumnInfoData* pCol = *(SColumnInfoData**)taosArrayGet((SArray*)pStateCols, i);
-    QUERY_CHECK_NULL(pCol, code, lino, _end, TSDB_CODE_INVALID_PARA);
-
-    if (pStateVals == NULL) {
-      code = jsonCreateColumnValue(&pCol->info, true, NULL, &item);
-    } else {
-      SValue* pVal = taosArrayGet((SArray*)pStateVals, i);
-      QUERY_CHECK_NULL(pVal, code, lino, _end, TSDB_CODE_INVALID_PARA);
-      bool isNull = (pDefined != NULL) ? !pDefined[i] : (pVal->type == TSDB_DATA_TYPE_NULL);
-      code = jsonCreateColumnValue(&pCol->info, isNull, isNull ? NULL : VALUE_GET_DATUM(pVal, pVal->type), &item);
+  for (int32_t i = 0; i < numKeys; ++i) {
+    cJSON*        item = NULL;
+    const SValue* pVal = pStateVals ? taosArrayGet(pStateVals, i) : NULL;
+    SColumnInfo   info = {.type = pVal ? pVal->type : TSDB_DATA_TYPE_NULL};
+    if (pStateCols != NULL) {
+      const SColumnInfoData* pCol = *(SColumnInfoData**)taosArrayGet(pStateCols, i);
+      QUERY_CHECK_NULL(pCol, code, lino, _end, TSDB_CODE_INVALID_PARA);
+      info = pCol->info;
     }
+    bool isNull = pVal == NULL || (pDefined ? !pDefined[i] : pVal->type == TSDB_DATA_TYPE_NULL);
+    code = jsonCreateColumnValue(&info, isNull, isNull ? NULL : VALUE_GET_DATUM(pVal, pVal->type), &item);
     QUERY_CHECK_CODE(code, lino, _end);
     JSON_CHECK_ADD_ARRAY_ITEM(arr, item);
   }
@@ -818,6 +814,7 @@ int32_t streamBuildMultiStateNotifyContent(ESTriggerEventType eventType, const S
   int32_t lino = 0;
   cJSON*  obj = NULL;
 
+  const int32_t numKeys = taosArrayGetSize(pStateCols ? pStateCols : pFromStates);
   *ppContent = NULL;
 
   obj = cJSON_CreateObject();
@@ -826,15 +823,15 @@ int32_t streamBuildMultiStateNotifyContent(ESTriggerEventType eventType, const S
     if (pFromStates == NULL) {
       code = jsonAddNullField("prevState", obj);
     } else {
-      code = jsonAddStateArrayField("prevState", pStateCols, pFromStates, pFromDefined, obj);
+      code = jsonAddStateArrayField("prevState", numKeys, pStateCols, pFromStates, pFromDefined, obj);
     }
     QUERY_CHECK_CODE(code, lino, _end);
-    code = jsonAddStateArrayField("curState", pStateCols, pToStates, pToDefined, obj);
+    code = jsonAddStateArrayField("curState", numKeys, pStateCols, pToStates, pToDefined, obj);
     QUERY_CHECK_CODE(code, lino, _end);
   } else if (eventType == STRIGGER_EVENT_WINDOW_CLOSE) {
-    code = jsonAddStateArrayField("curState", pStateCols, pFromStates, pFromDefined, obj);
+    code = jsonAddStateArrayField("curState", numKeys, pStateCols, pFromStates, pFromDefined, obj);
     QUERY_CHECK_CODE(code, lino, _end);
-    code = jsonAddStateArrayField("nextState", pStateCols, pToStates, pToDefined, obj);
+    code = jsonAddStateArrayField("nextState", numKeys, pStateCols, pToStates, pToDefined, obj);
     QUERY_CHECK_CODE(code, lino, _end);
   }
 

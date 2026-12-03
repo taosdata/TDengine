@@ -375,7 +375,9 @@ class TestXnodeLifecycle:
         except Exception as e:
             msg = str(e).lower()
             assert "syntax" not in msg and "parse" not in msg
-            if "password" in msg or "pass" in msg:
+            if "credential does not match" in msg:
+                tdLog.notice("XNode credential already configured; a different CREATE credential is rejected")
+            elif "password" in msg or "pass" in msg:
                 tdLog.success(f"Weak password correctly rejected: {e}")
             else:
                 tdLog.notice(f"Runtime error: {e}")

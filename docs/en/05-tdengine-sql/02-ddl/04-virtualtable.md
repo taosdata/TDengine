@@ -468,6 +468,8 @@ In a virtual table, a referenced column or tag does not store copied data. Inste
 
 Virtual tables use the same query syntax as regular tables, but their dataset may vary between queries based on data alignment rules.
 
+Virtual tables can reference time columns from databases with different timestamp precisions (milliseconds, microseconds, or nanoseconds). Queries align timestamps on the virtual table's timeline and display time values using the precision of the virtual table's database. This applies to virtual basic tables and virtual subtables.
+
 ### Data Alignment Rules
 
 1. Align data from multiple source tables by timestamp.

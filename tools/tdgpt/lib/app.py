@@ -21,10 +21,11 @@ import sys
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)) + "/../")
 
-from flask import Flask, request
+from flask import Flask, g, request
 
-from lib.conf import Configure
+from lib.conf import ANALY_MAX_TIMEOUT, Configure
 from lib.log import AppLogger
+from lib.request_limiter import AcquireResult, RequestLimiter
 from lib.service_registry import loader
 from lib.taosanalytics import ANODE_VER
 from lib.taosanalytics.handlers.anomaly import handle_anomaly
@@ -70,6 +71,7 @@ from lib.tsfm.mgmt.response_event import (
     get_all_operations_stream,
     get_operation_status,
 )
+from lib.util import parse_options, to_int
 
 
 def _init_app():
@@ -84,6 +86,8 @@ def _init_app():
     AppLogger.set_handler(conf.get_log_path())
     AppLogger.set_log_level(conf.get_log_level())
 
+    _init_request_limiter(conf)
+
     # Load all services
     loader.load_all_services()
 
@@ -96,6 +100,223 @@ def _init_app():
 # Create Flask app
 app = Flask(__name__)
 app.config["PROPAGATE_EXCEPTIONS"] = True
+
+_limited_endpoints = set()
+_maintenance_endpoints = set()
+
+_request_limiter = None
+
+# Retry-After for a rejection that never waited: the queue was full, so a short
+# pause can be enough. A rejection that timed out already spent the whole queue
+# budget, so it answers with that budget instead.
+_QUEUE_FULL_RETRY_AFTER_SECONDS = "5"
+
+
+# Reasons a caller can see, so an operator reads the cause out of the response
+# instead of guessing it from the retry hint alone.
+_REASON_QUEUE_FULL = "QUEUE_FULL"
+_REASON_QUEUE_TIMEOUT = "QUEUE_TIMEOUT"
+_REASON_BUDGET_TOO_SMALL = "BUDGET_TOO_SMALL"
+
+
+def _init_request_limiter(conf):
+    global _request_limiter
+
+    if not conf.get_request_limiter_enabled():
+        _request_limiter = None
+        _report_disabled_limiter(conf)
+        return
+
+    conf.validate_request_limiter_settings()
+
+    max_concurrent = conf.get_max_concurrent_requests()
+    max_queued = conf.get_max_queued_requests()
+    _request_limiter = RequestLimiter(
+        max_concurrent=max_concurrent,
+        max_queued=max_queued,
+        queue_wait_timeout=_wait_budget(conf, conf.get_caller_default_timeout()),
+    )
+    _check_server_thread_capacity(conf, max_concurrent, max_queued)
+
+    legacy_wait = conf.get_legacy_queue_wait_timeout()
+    if legacy_wait is not None:
+        AppLogger.warning(
+            "queue_wait_timeout is deprecated; it now only caps the wait budget at %.1fs. "
+            "Use queue_wait_ratio / queue_wait_min / queue_wait_max instead",
+            legacy_wait,
+        )
+
+
+def _report_disabled_limiter(conf):
+    """Say loudly that overload protection is gone, and which settings are dead."""
+    AppLogger.warning("request admission control is disabled; analysis endpoints are unbounded")
+
+    inert = conf.get_inert_request_limiter_settings()
+    if inert:
+        AppLogger.warning(
+            "request admission control is disabled, so these settings have no effect: %s",
+            ", ".join(f"{key}={value!r}" for key, value in sorted(inert.items())),
+        )
+
+
+def _caller_budget(conf, payload) -> int:
+    """Return the caller's own tolerance in seconds, clamped to what taosd accepts.
+
+    ``timeout`` travels inside the ``option`` string. A missing or unparsable value
+    falls back to the service default instead of failing the request: the budget only
+    decides how long this request may queue.
+    """
+    default = conf.get_caller_default_timeout()
+    if not isinstance(payload, dict):
+        return default
+
+    raw = parse_options(payload.get("option")).get("timeout")
+    if raw is None:
+        return default
+
+    try:
+        budget = to_int(raw, "timeout")
+    except ValueError:
+        return default
+
+    return min(max(budget, 1), ANALY_MAX_TIMEOUT)
+
+
+def _wait_budget(conf, caller_budget: int) -> float:
+    """Return how long a request with this tolerance may queue before it is rejected.
+
+    A share of the caller's own budget keeps waiting proportional to what the caller
+    said it would tolerate, while the floor stops tiny budgets from queueing at all
+    and the ceiling bounds how long a queued request holds a thread and its payload.
+    """
+    budget = min(caller_budget * conf.get_queue_wait_ratio(), conf.get_queue_wait_max())
+    budget = max(budget, min(conf.get_queue_wait_min(), caller_budget))
+
+    legacy_wait = conf.get_legacy_queue_wait_timeout()
+    if legacy_wait is not None:
+        budget = min(budget, legacy_wait)
+
+    return budget
+
+
+def _busy_response(retry_after: str, reason: str):
+    body = {
+        "msg": "server busy, too many concurrent requests, retry later",
+        "rows": -1,
+        "reason": reason,
+    }
+    return body, 503, {"Retry-After": retry_after}
+
+
+def _check_server_thread_capacity(conf, max_concurrent, max_queued):
+    """Report a server thread pool too small to hold every running and queued request.
+
+    A request reaches the limiter only while one of the server's threads is running
+    this hook. When the pool is smaller than the cap plus the queue, the surplus
+    waits in the server's own queue, outside the limiter: the 503 path never runs
+    and the queue bound is not enforced. The pool size is read from the same config
+    file as the limits, so the two cannot drift apart inside one file; the remaining
+    risk is a server started with a different file, hence the extra report when
+    gunicorn runs without ``TDGPT_CONF``.
+    """
+    required = max_concurrent + max_queued + conf.get_limit_reserve_threads()
+    threads = conf.get_server_threads()
+    if threads is not None and threads < required:
+        AppLogger.error(
+            "server threads (%d) is below max_concurrent_requests (%d) + max_queued_requests (%d) "
+            "+ limit_reserve_threads (%d); "
+            "excess requests wait in the server thread pool, outside the request limiter",
+            threads,
+            max_concurrent,
+            max_queued,
+            conf.get_limit_reserve_threads(),
+        )
+
+    if os.environ.get("SERVER_SOFTWARE", "").startswith("gunicorn") and not os.environ.get("TDGPT_CONF"):
+        AppLogger.warning(
+            "TDGPT_CONF is unset under gunicorn, so the -c config file gunicorn loaded is not known to be %s; "
+            "check that its threads value covers the configured concurrency cap and queue",
+            conf.path,
+        )
+
+
+def _limited(view):
+    """Mark a route as subject to concurrency admission control."""
+    _limited_endpoints.add(view.__name__)
+    return view
+
+
+def _maintenance_guard_required(view):
+    """Mark a route as subject to foundation-model maintenance guards."""
+    _maintenance_endpoints.add(view.__name__)
+    return view
+
+
+@app.before_request
+def _limit_analysis_requests():
+    if _request_limiter is None:
+        return None
+
+    if request.method != "POST" or request.endpoint not in _limited_endpoints:
+        return None
+
+    conf = Configure.get_instance()
+    caller_budget = _caller_budget(conf, request.get_json(silent=True))
+    if caller_budget <= conf.get_queue_wait_min():
+        AppLogger.warning(
+            "analysis request rejected, caller budget too small to queue: "
+            "caller_budget=%ds %s",
+            caller_budget,
+            request.path,
+        )
+        return _busy_response(_QUEUE_FULL_RETRY_AFTER_SECONDS, _REASON_BUDGET_TOO_SMALL)
+
+    wait_budget = _wait_budget(conf, caller_budget)
+    result = _request_limiter.try_acquire(wait_budget)
+    if result is AcquireResult.ADMITTED:
+        g.request_slot_held = True
+        return None
+
+    state = _request_limiter.snapshot()
+
+    # Both rejections share the 503, but not the cause: a full queue never waited,
+    # while a timeout already spent the whole wait budget. Keeping them apart is what
+    # tells an operator whether to raise the cap or the wait budget, and what keeps
+    # the retry hint honest for a client that just waited the budget out.
+    if result is AcquireResult.QUEUE_FULL:
+        AppLogger.warning(
+            "analysis request rejected, request queue is full: "
+            "caller_budget=%ds wait_budget=%.1fs queued=%d/%d %s",
+            caller_budget,
+            wait_budget,
+            state["queued"],
+            state["max_queued"],
+            request.path,
+        )
+        retry_after = _QUEUE_FULL_RETRY_AFTER_SECONDS
+        reason = _REASON_QUEUE_FULL
+    elif result is AcquireResult.TIMED_OUT:
+        AppLogger.warning(
+            "analysis request rejected after waiting %.1fs for a free slot: "
+            "caller_budget=%ds in_flight=%d/%d %s",
+            wait_budget,
+            caller_budget,
+            state["in_flight"],
+            state["max_concurrent"],
+            request.path,
+        )
+        retry_after = str(max(1, int(round(wait_budget))))
+        reason = _REASON_QUEUE_TIMEOUT
+    else:  # pragma: no cover - a new AcquireResult member must choose a rejection policy
+        raise RuntimeError(f"unhandled admission result: {result!r}")
+
+    return _busy_response(retry_after, reason)
+
+
+@app.teardown_request
+def _release_analysis_slot(_exc):
+    if g.pop("request_slot_held", False):
+        _request_limiter.release()
 
 
 @app.before_request
@@ -115,12 +336,7 @@ def _resume_interrupted_deletes():
 
 @app.before_request
 def _guard_runtime_maintenance():
-    if request.method == "POST" and request.path in {
-        "/api/v1/foundation-models/start", "/api/v1/foundation-models/stop",
-        "/api/v1/foundation-models/delete", "/api/v1/foundation-models/download",
-        "/api/v1/foundation-models/download-start", "/api/v1/foundation-models/runtime/download",
-        "/api/v1/foundation-models/runtime/delete",
-    }:
+    if request.method == "POST" and request.endpoint in _maintenance_endpoints:
         return runtime_maintenance_guard()
     return None
 
@@ -154,6 +370,7 @@ def list_all_models():
 
 
 @app.route("/anomaly-detect", methods=["POST"])
+@_limited
 def handle_ad_request():
     """handle the anomaly detection requests"""
     AppLogger.info("recv ad request from %s", request.remote_addr)
@@ -161,6 +378,7 @@ def handle_ad_request():
 
 
 @app.route("/forecast", methods=["POST"])
+@_limited
 def handle_forecast_req():
     """handle the fc request"""
     AppLogger.info("recv forecast request from %s", request.remote_addr)
@@ -168,12 +386,14 @@ def handle_forecast_req():
 
 
 @app.route("/imputation", methods=["POST"])
+@_limited
 def handle_imputation_req():
     """handle the imputation request"""
     return handle_imputation(request)
 
 
 @app.route("/correlation", methods=["POST"])
+@_limited
 def handle_correlation_req():
     """handle the correlation request"""
     AppLogger.info("recv correlation from %s", request.remote_addr)
@@ -181,6 +401,7 @@ def handle_correlation_req():
 
 
 @app.route("/regression", methods=["POST"])
+@_limited
 def handle_regression_req():
     """handle the regression request"""
     AppLogger.info("recv regression request from %s", request.remote_addr)
@@ -188,6 +409,7 @@ def handle_regression_req():
 
 
 @app.route("/classification", methods=["POST"])
+@_limited
 def handle_classification_req():
     """handle the classification request"""
     AppLogger.info("recv classification request from %s", request.remote_addr)
@@ -195,6 +417,7 @@ def handle_classification_req():
 
 
 @app.route("/series-diagnosis", methods=["POST"])
+@_limited
 def handle_series_diagnosis_req():
     """handle the sequence diagnosis request"""
     AppLogger.info("recv sequence diagnosis request from %s", request.remote_addr)
@@ -202,6 +425,7 @@ def handle_series_diagnosis_req():
 
 
 @app.route("/clustering", methods=["POST"])
+@_limited
 def handle_clustering_req():
     """handle the clustering request"""
     AppLogger.info("recv clustering request from %s", request.remote_addr)
@@ -212,6 +436,7 @@ def handle_clustering_req():
 # the new integration uses the versioned one.
 @app.route("/api/v1/analysis/batch", methods=["POST"])
 @app.route("/tool/batch", methods=["POST"])
+@_limited
 def handle_batch_req():
     """handle the batch request request"""
     return handle_build_batch_env(request)
@@ -237,6 +462,7 @@ def undeploy_model():
 
 
 @app.route("/api/v1/analysis/pearsonr", methods=["POST"])
+@_limited
 def handle_pearsonr_req():
     """handle the pearsonr correlation request"""
     AppLogger.info("recv pearsonr correlation request from %s", request.remote_addr)
@@ -244,6 +470,7 @@ def handle_pearsonr_req():
 
 
 @app.route("/api/v1/analysis/profile-search", methods=["POST"])
+@_limited
 def handle_profile_search_req():
     """handle the profile search request"""
     AppLogger.info("recv profile search request from %s", request.remote_addr)
@@ -251,6 +478,7 @@ def handle_profile_search_req():
 
 
 @app.route("/api/v1/analysis/association", methods=["POST"])
+@_limited
 def handle_association_req():
     """handle the association rule mining request"""
     AppLogger.info("recv association analysis request from %s", request.remote_addr)
@@ -270,42 +498,49 @@ def handle_get_model_info_req(model_name):
     return get_model_info(request, model_name)
 
 @app.route("/api/v1/foundation-models/download", methods=["POST"])
+@_maintenance_guard_required
 def handle_download_foundation_model_req():
     """Download a foundation model (async operation)"""
     return download_foundation_model(request)
 
 
 @app.route("/api/v1/foundation-models/download-start", methods=["POST"])
+@_maintenance_guard_required
 def handle_download_start_foundation_model_req():
     """Download a foundation model and auto-start it once the download completes (async operation)"""
     return download_and_start_foundation_model(request)
 
 
 @app.route("/api/v1/foundation-models/start", methods=["POST"])
+@_maintenance_guard_required
 def handle_start_foundation_model_req():
     """Start a foundation model service (async operation)"""
     return start_foundation_model(request)
 
 
 @app.route("/api/v1/foundation-models/stop", methods=["POST"])
+@_maintenance_guard_required
 def handle_stop_foundation_model_req():
     """Stop a foundation model service (async operation)"""
     return stop_foundation_model(request)
 
 
 @app.route("/api/v1/foundation-models/delete", methods=["POST"])
+@_maintenance_guard_required
 def handle_delete_foundation_model_req():
     """Delete a foundation model (async operation)"""
     return delete_foundation_model(request)
 
 
 @app.route("/api/v1/foundation-models/runtime/download", methods=["POST"])
+@_maintenance_guard_required
 def handle_download_foundation_runtime_req():
     """Install or refresh the shared TSFM runtime (venv) on its own (async operation)"""
     return download_foundation_runtime(request)
 
 
 @app.route("/api/v1/foundation-models/runtime/delete", methods=["POST"])
+@_maintenance_guard_required
 def handle_delete_foundation_runtime_req():
     """Destroy the shared TSFM runtime (venv) environment (async operation)"""
     return delete_foundation_runtime(request)
