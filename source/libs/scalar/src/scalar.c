@@ -1765,6 +1765,27 @@ _return:
   SCL_RET(code);
 }
 
+static bool isStatementTimeFunction(int32_t type) { return type == FUNCTION_TYPE_NOW || type == FUNCTION_TYPE_TODAY; }
+
+int64_t scalarGetStatementTimestamp(const SFunctionNode *pFunc, int64_t statementTimeNs) {
+  int32_t precision = pFunc->node.resType.precision;
+  int64_t value = convertTimePrecision(statementTimeNs, TSDB_TIME_PRECISION_NANO, precision);
+  if (pFunc->funcType == FUNCTION_TYPE_TODAY) {
+    int64_t day = convertTimePrecision(MILLISECOND_PER_DAY, TSDB_TIME_PRECISION_MILLI, precision);
+    return taosTimeTruncateIANA(value, day, 0, precision, pFunc->tz);
+  }
+  // An explicit fractional precision precedes the hidden database precision.
+  if (LIST_LENGTH(pFunc->pParameterList) == 2) {
+    const SNode *arg = nodesListGetNode(pFunc->pParameterList, 0);
+    int32_t      fsp = nodeType(arg) == QUERY_NODE_VALUE ? (int32_t)((const SValueNode *)arg)->datum.i : 0;
+    int32_t      digits = TSDB_TIME_PRECISION_MILLI == precision ? 3 : (TSDB_TIME_PRECISION_MICRO == precision ? 6 : 9);
+    int64_t      quantum = 1;
+    for (int32_t i = fsp; i < digits; ++i) quantum *= 10;
+    value -= value % quantum;
+  }
+  return value;
+}
+
 int32_t sclExecFunction(SFunctionNode *node, SScalarCtx *ctx, SScalarParam *output) {
   SScalarParam *params = NULL;
   int32_t       rowNum = 0;
@@ -1837,6 +1858,14 @@ int32_t sclExecFunction(SFunctionNode *node, SScalarCtx *ctx, SScalarParam *outp
       goto _return;
     }
 
+    if (ctx->stream.pStreamRuntimeFuncInfo != NULL && isStatementTimeFunction(node->funcType)) {
+      int64_t ts = scalarGetStatementTimestamp(node, ctx->stream.pStreamRuntimeFuncInfo->statementTimeNs);
+      for (int32_t i = 0; i < rowNum; ++i) {
+        colDataSetInt64(output->columnData, i, &ts);
+      }
+      output->numOfRows = rowNum;
+      goto _return;
+    }
     if (node->funcType == FUNCTION_TYPE_STREAM_DERIVATIVE_FACTOR) {
       params[0].param = (void*)ctx->stream.pStreamRuntimeFuncInfo;
     }
@@ -2672,7 +2701,7 @@ EDealRes sclRewriteFunction(SNode **pNode, SScalarCtx *ctx) {
   SFunctionNode *node = (SFunctionNode *)*pNode;
   SNode         *tnode = NULL;
   if ((!ctx->dual && (!fmIsScalarFunc(node->funcId) || fmIsUserDefinedFunc(node->funcId))) ||
-      fmIsVolatileFunc(node->funcId)) {
+      fmIsVolatileFunc(node->funcId) || fmIsPlaceHolderFunc(node->funcId) || isStatementTimeFunction(node->funcType)) {
     return DEAL_RES_CONTINUE;
   }
 

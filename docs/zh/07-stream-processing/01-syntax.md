@@ -651,6 +651,16 @@ tag_definition:
 - **每个触发分组的计算结果会写入到该分组的同一个输出表（子表或普通表）**：JOIN 或分组查询可能在同一时间戳产生多行；默认仅以第一列时间戳作为主键，同一输出表中相同时间戳的结果会覆盖。需要保留这些结果时，应将输出表第二列声明为 `COMPOSITE KEY`，并确保时间戳与第二列的组合对每条结果唯一。
 - **计算任务不支持表函数**：不能在计算任务的 `FROM` 子句中使用 `TABLE(...)` 表函数。
 
+当计算只使用常量和当前触发可用的占位符时，`AS SELECT` 可以省略 `FROM`。例如，表 `src` 包含时间戳列 `ts` 和状态列 `phase`。以下流使用 `FROM src` 检测状态变化。每个状态窗口关闭时，计算查询返回一行，记录该窗口的开始时间和整数 `1`，与窗口内的源记录数无关。
+
+```sql
+CREATE STREAM phase_marker STATE_WINDOW(phase) FROM src
+  STREAM_OPTIONS(EVENT_TYPE(WINDOW_CLOSE)) INTO phase_events
+  AS SELECT _twstart + 0s AS output_timestamp, CAST(1 AS INT) AS flag;
+```
+
+在此计算查询末尾加上 `WHERE 1 = 0` 时，查询返回零行。如果条件需要引用源表列，例如 `WHERE ts > _twstart`，则必须在计算查询中显式指定数据源。省略 `FROM` 的流计算查询不支持 `CLIENT_VERSION()`、`CURRENT_USER()`、`SERVER_STATUS()`、`SERVER_VERSION()` 和 `DATABASE()`。
+
 #### 占位符
 
 计算时可能需要使用触发时的关联信息，这些信息在 SQL 语句中以占位符的形式出现，在每次计算时会被作为常量替换到 SQL 语句中。包括：

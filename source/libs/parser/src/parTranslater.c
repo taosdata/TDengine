@@ -6956,7 +6956,11 @@ static EDealRes translatePlaceHolderFunc(STranslateContext* pCxt, SNode** pFunc)
                                            "unsupported placeholder function %s", pFuncNode->functionName));
   }
 
-  ((SValueNode*)extraValue)->notReserved = true;
+  SValueNode* pValue = (SValueNode*)extraValue;
+  if (pCxt->dual && pValue->node.resType.type == TSDB_DATA_TYPE_TIMESTAMP) {
+    pValue->node.resType.precision = pFuncNode->node.resType.precision;
+  }
+  pValue->notReserved = true;
   PAR_ERR_JRET(nodesListMakePushFront(&pFuncNode->pParameterList, extraValue));
   return DEAL_RES_CONTINUE;
 _return:
@@ -7741,7 +7745,16 @@ static int32_t rewriteUserFunc(STranslateContext* pCxt, SNode** pNode) {
 }
 
 static int32_t rewriteSystemInfoFunc(STranslateContext* pCxt, SNode** pNode) {
-  switch (((SFunctionNode*)*pNode)->funcType) {
+  SFunctionNode* pFunc = (SFunctionNode*)*pNode;
+  int32_t        funcType = pFunc->funcType;
+  if (pCxt->dual && inStreamCalcClause(pCxt) &&
+      (funcType == FUNCTION_TYPE_CLIENT_VERSION || funcType == FUNCTION_TYPE_CURRENT_USER ||
+       funcType == FUNCTION_TYPE_SERVER_STATUS || funcType == FUNCTION_TYPE_SERVER_VERSION ||
+       funcType == FUNCTION_TYPE_DATABASE)) {
+    return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_STREAM_NOT_ALLOWED_FUNC,
+                                   "%s is not supported in stream calc query", pFunc->functionName);
+  }
+  switch (funcType) {
     case FUNCTION_TYPE_DATABASE:
       return rewriteDatabaseFunc(pCxt, pNode);
     case FUNCTION_TYPE_CLIENT_VERSION:
@@ -7760,7 +7773,7 @@ static int32_t rewriteSystemInfoFunc(STranslateContext* pCxt, SNode** pNode) {
     default:
       break;
   }
-  parserError("rewriteSystemInfoFunc unexpected function type %d", ((SFunctionNode*)*pNode)->funcType);
+  parserError("rewriteSystemInfoFunc unexpected function type %d", funcType);
   return TSDB_CODE_FUNC_FUNTION_ERROR;
 }
 
@@ -8040,38 +8053,16 @@ static int32_t rewriteStatementTimeFunc(STranslateContext* pCxt, SNode** pNode) 
     pCxt->statementTimeNs = taosGetTimestamp(TSDB_TIME_PRECISION_NANO);
     pCxt->statementTimeSet = true;
   }
-  int32_t precision = pFunc->node.resType.precision;
-  int64_t value = convertTimePrecision(pCxt->statementTimeNs,
-                                      TSDB_TIME_PRECISION_NANO, precision);
-  if (FUNCTION_TYPE_TODAY == pFunc->funcType) {
-    const int64_t millisecondsPerDay = 86400000;
-    int64_t day = convertTimePrecision(millisecondsPerDay,
-                                      TSDB_TIME_PRECISION_MILLI, precision);
-    value = taosTimeTruncateIANA(value, day, 0, precision, pFunc->tz);
-  } else if (FUNCTION_TYPE_NOW == pFunc->funcType && LIST_LENGTH(pFunc->pParameterList) == 2) {
-    // Only an explicit fsp adds a user parameter in front of the statement precision.
-    // NOW()/NOW/LOCALTIME/LOCALTIMESTAMP without fsp keep every statement-precision digit.
-    SNode* arg = nodesListGetNode(pFunc->pParameterList, 0);
-    int32_t fsp = 0;
-    if (nodeType(arg) == QUERY_NODE_VALUE) {
-      fsp = (int32_t)((SValueNode*)arg)->datum.i;
-    }
-    int32_t digits = 9;
-    if (precision == TSDB_TIME_PRECISION_MILLI) {
-      digits = 3;
-    } else if (precision == TSDB_TIME_PRECISION_MICRO) {
-      digits = 6;
-    }
-    int64_t quantum = 1;
-    for (int32_t i = fsp; i < digits; ++i) quantum *= 10;
-    if (quantum > 1) value -= value % quantum;
-  }
+  int64_t value = scalarGetStatementTimestamp(pFunc, pCxt->statementTimeNs);
   return rewriteQueryTimeFunc(pCxt, value, pNode);
 }
 
 static int32_t translateFunctionImpl(STranslateContext* pCxt, SFunctionNode** pFunc) {
   if (FUNCTION_TYPE_NOW == (*pFunc)->funcType ||
       FUNCTION_TYPE_TODAY == (*pFunc)->funcType) {
+    if (pCxt->dual && inStreamCalcClause(pCxt)) {
+      return TSDB_CODE_SUCCESS;
+    }
     return rewriteStatementTimeFunc(pCxt, (SNode**)pFunc);
   }
   if (fmIsSystemInfoFunc((*pFunc)->funcId)) {
@@ -22214,9 +22205,8 @@ static int32_t translateSelect(STranslateContext* pCxt, SSelectStmt* pSelect) {
   }
 
   if (NULL == pSelect->pFromTable) {
-    if (inStreamCalcClause(pCxt)) {
-      return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_QUERY,
-                                     "Stream query must have from clause");
+    if (inStreamCalcClause(pCxt) && getStreamTriggerTable(pCxt) != NULL) {
+      pSelect->precision = ((STableNode*)getStreamTriggerTable(pCxt))->precision;
     }
     int32_t code = translateSelectWithoutFrom(pCxt, pSelect);
     if (TSDB_CODE_SUCCESS == code) {
@@ -29667,7 +29657,8 @@ static int32_t createStreamCheckOutCols(STranslateContext* pCxt, SNodeList* pCol
         (IS_VAR_DATA_TYPE(pColDef->dataType.type) && bytes != pColDef->dataType.bytes &&
          pMeta->schema[colIndex].bytes != pColDef->dataType.bytes &&
          pColDef->dataType.bytes != calcTypeBytes(pColDef->dataType)) ||
-        precision != pColDef->dataType.precision || scale != pColDef->dataType.scale) {
+        (IS_DECIMAL_TYPE(pColDef->dataType.type) &&
+         (precision != pColDef->dataType.precision || scale != pColDef->dataType.scale))) {
       code = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_OUT_TABLE, "Out table cols type mismatch");
       goto _return;
     }
