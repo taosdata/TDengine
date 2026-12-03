@@ -25,7 +25,20 @@ from flask import Flask, g, request
 
 from lib.conf import ANALY_MAX_TIMEOUT, Configure
 from lib.log import AppLogger
-from lib.request_limiter import AcquireResult, RequestLimiter
+from lib.request_limiter import (
+    QUEUE_FULL_RETRY_AFTER_SECONDS,
+    REASON_BUDGET_TOO_SMALL,
+    REASON_QUEUE_FULL,
+    REASON_QUEUE_TIMEOUT,
+    AcquireResult,
+    RequestLimiter,
+    busy_response,
+    caller_budget,
+    check_server_thread_capacity,
+    queue_timeout_retry_after,
+    report_disabled_limiter,
+    wait_budget,
+)
 from lib.service_registry import loader
 from lib.taosanalytics import ANODE_VER
 from lib.taosanalytics.handlers.anomaly import handle_anomaly
@@ -71,7 +84,6 @@ from lib.tsfm.mgmt.response_event import (
     get_all_operations_stream,
     get_operation_status,
 )
-from lib.util import parse_options, to_int
 
 
 def _init_app():
@@ -106,137 +118,39 @@ _maintenance_endpoints = set()
 
 _request_limiter = None
 
-# Retry-After for a rejection that never waited: the queue was full, so a short
-# pause can be enough. A rejection that timed out already spent the whole queue
-# budget, so it answers with that budget instead.
-_QUEUE_FULL_RETRY_AFTER_SECONDS = "5"
-
-
-# Reasons a caller can see, so an operator reads the cause out of the response
-# instead of guessing it from the retry hint alone.
-_REASON_QUEUE_FULL = "QUEUE_FULL"
-_REASON_QUEUE_TIMEOUT = "QUEUE_TIMEOUT"
-_REASON_BUDGET_TOO_SMALL = "BUDGET_TOO_SMALL"
-
 
 def _init_request_limiter(conf):
     global _request_limiter
 
     if not conf.get_request_limiter_enabled():
         _request_limiter = None
-        _report_disabled_limiter(conf)
+        report_disabled_limiter(conf)
         return
 
     conf.validate_request_limiter_settings()
 
     max_concurrent = conf.get_max_concurrent_requests()
     max_queued = conf.get_max_queued_requests()
+    default_wait = wait_budget(
+        conf.get_caller_default_timeout(),
+        conf.get_queue_wait_ratio(),
+        conf.get_queue_wait_min(),
+        conf.get_legacy_queue_wait_timeout(),
+    )
     _request_limiter = RequestLimiter(
         max_concurrent=max_concurrent,
         max_queued=max_queued,
-        queue_wait_timeout=_wait_budget(conf, conf.get_caller_default_timeout()),
+        # A default caller below the floor never queues, so its fallback budget is 0.
+        queue_wait_timeout=0.0 if default_wait is None else default_wait,
     )
-    _check_server_thread_capacity(conf, max_concurrent, max_queued)
+    check_server_thread_capacity(conf, max_concurrent, max_queued)
 
     legacy_wait = conf.get_legacy_queue_wait_timeout()
     if legacy_wait is not None:
         AppLogger.warning(
             "queue_wait_timeout is deprecated; it now only caps the wait budget at %.1fs. "
-            "Use queue_wait_ratio / queue_wait_min / queue_wait_max instead",
+            "Use queue_wait_ratio / queue_wait_min instead",
             legacy_wait,
-        )
-
-
-def _report_disabled_limiter(conf):
-    """Say loudly that overload protection is gone, and which settings are dead."""
-    AppLogger.warning("request admission control is disabled; analysis endpoints are unbounded")
-
-    inert = conf.get_inert_request_limiter_settings()
-    if inert:
-        AppLogger.warning(
-            "request admission control is disabled, so these settings have no effect: %s",
-            ", ".join(f"{key}={value!r}" for key, value in sorted(inert.items())),
-        )
-
-
-def _caller_budget(conf, payload) -> int:
-    """Return the caller's own tolerance in seconds, clamped to what taosd accepts.
-
-    ``timeout`` travels inside the ``option`` string. A missing or unparsable value
-    falls back to the service default instead of failing the request: the budget only
-    decides how long this request may queue.
-    """
-    default = conf.get_caller_default_timeout()
-    if not isinstance(payload, dict):
-        return default
-
-    raw = parse_options(payload.get("option")).get("timeout")
-    if raw is None:
-        return default
-
-    try:
-        budget = to_int(raw, "timeout")
-    except ValueError:
-        return default
-
-    return min(max(budget, 1), ANALY_MAX_TIMEOUT)
-
-
-def _wait_budget(conf, caller_budget: int) -> float:
-    """Return how long a request with this tolerance may queue before it is rejected.
-
-    A share of the caller's own budget keeps waiting proportional to what the caller
-    said it would tolerate, while the floor stops tiny budgets from queueing at all
-    and the ceiling bounds how long a queued request holds a thread and its payload.
-    """
-    budget = min(caller_budget * conf.get_queue_wait_ratio(), conf.get_queue_wait_max())
-    budget = max(budget, min(conf.get_queue_wait_min(), caller_budget))
-
-    legacy_wait = conf.get_legacy_queue_wait_timeout()
-    if legacy_wait is not None:
-        budget = min(budget, legacy_wait)
-
-    return budget
-
-
-def _busy_response(retry_after: str, reason: str):
-    body = {
-        "msg": "server busy, too many concurrent requests, retry later",
-        "rows": -1,
-        "reason": reason,
-    }
-    return body, 503, {"Retry-After": retry_after}
-
-
-def _check_server_thread_capacity(conf, max_concurrent, max_queued):
-    """Report a server thread pool too small to hold every running and queued request.
-
-    A request reaches the limiter only while one of the server's threads is running
-    this hook. When the pool is smaller than the cap plus the queue, the surplus
-    waits in the server's own queue, outside the limiter: the 503 path never runs
-    and the queue bound is not enforced. The pool size is read from the same config
-    file as the limits, so the two cannot drift apart inside one file; the remaining
-    risk is a server started with a different file, hence the extra report when
-    gunicorn runs without ``TDGPT_CONF``.
-    """
-    required = max_concurrent + max_queued + conf.get_limit_reserve_threads()
-    threads = conf.get_server_threads()
-    if threads is not None and threads < required:
-        AppLogger.error(
-            "server threads (%d) is below max_concurrent_requests (%d) + max_queued_requests (%d) "
-            "+ limit_reserve_threads (%d); "
-            "excess requests wait in the server thread pool, outside the request limiter",
-            threads,
-            max_concurrent,
-            max_queued,
-            conf.get_limit_reserve_threads(),
-        )
-
-    if os.environ.get("SERVER_SOFTWARE", "").startswith("gunicorn") and not os.environ.get("TDGPT_CONF"):
-        AppLogger.warning(
-            "TDGPT_CONF is unset under gunicorn, so the -c config file gunicorn loaded is not known to be %s; "
-            "check that its threads value covers the configured concurrency cap and queue",
-            conf.path,
         )
 
 
@@ -261,56 +175,71 @@ def _limit_analysis_requests():
         return None
 
     conf = Configure.get_instance()
-    caller_budget = _caller_budget(conf, request.get_json(silent=True))
-    if caller_budget <= conf.get_queue_wait_min():
-        AppLogger.warning(
-            "analysis request rejected, caller budget too small to queue: "
-            "caller_budget=%ds %s",
-            caller_budget,
-            request.path,
-        )
-        return _busy_response(_QUEUE_FULL_RETRY_AFTER_SECONDS, _REASON_BUDGET_TOO_SMALL)
+    payload = request.get_json(silent=True)
+    option = payload.get("option") if isinstance(payload, dict) else None
+    budget = caller_budget(option, conf.get_caller_default_timeout(), ANALY_MAX_TIMEOUT)
+    # A caller that cannot wait may still run on a free slot, so its budget only decides
+    # whether it may queue: with no room it is admitted now or rejected now, never queued
+    # for a share of a budget that is too short to be worth spending.
+    queue_wait = wait_budget(
+        budget,
+        conf.get_queue_wait_ratio(),
+        conf.get_queue_wait_min(),
+        conf.get_legacy_queue_wait_timeout(),
+    )
 
-    wait_budget = _wait_budget(conf, caller_budget)
-    result = _request_limiter.try_acquire(wait_budget)
+    result = _request_limiter.try_acquire(0.0 if queue_wait is None else queue_wait)
     if result is AcquireResult.ADMITTED:
         g.request_slot_held = True
         return None
 
     state = _request_limiter.snapshot()
 
-    # Both rejections share the 503, but not the cause: a full queue never waited,
-    # while a timeout already spent the whole wait budget. Keeping them apart is what
-    # tells an operator whether to raise the cap or the wait budget, and what keeps
+    # All rejections share the 503, but not the cause: a full queue never waited, a
+    # timeout already spent the whole wait budget, and a caller too impatient to queue
+    # was refused a slot that was busy. Keeping them apart is what tells an operator
+    # whether to raise the cap, the wait budget or the caller timeout, and what keeps
     # the retry hint honest for a client that just waited the budget out.
+    waited = 0.0 if queue_wait is None else queue_wait
     if result is AcquireResult.QUEUE_FULL:
         AppLogger.warning(
             "analysis request rejected, request queue is full: "
             "caller_budget=%ds wait_budget=%.1fs queued=%d/%d %s",
-            caller_budget,
-            wait_budget,
+            budget,
+            waited,
             state["queued"],
             state["max_queued"],
             request.path,
         )
-        retry_after = _QUEUE_FULL_RETRY_AFTER_SECONDS
-        reason = _REASON_QUEUE_FULL
-    elif result is AcquireResult.TIMED_OUT:
+        retry_after = QUEUE_FULL_RETRY_AFTER_SECONDS
+        reason = REASON_QUEUE_FULL
+    elif result is AcquireResult.TIMED_OUT and queue_wait is None:
         AppLogger.warning(
-            "analysis request rejected after waiting %.1fs for a free slot: "
+            "analysis request rejected, caller budget too small to queue and every slot is busy: "
             "caller_budget=%ds in_flight=%d/%d %s",
-            wait_budget,
-            caller_budget,
+            budget,
             state["in_flight"],
             state["max_concurrent"],
             request.path,
         )
-        retry_after = str(max(1, int(round(wait_budget))))
-        reason = _REASON_QUEUE_TIMEOUT
+        retry_after = QUEUE_FULL_RETRY_AFTER_SECONDS
+        reason = REASON_BUDGET_TOO_SMALL
+    elif result is AcquireResult.TIMED_OUT:
+        AppLogger.warning(
+            "analysis request rejected after waiting %.1fs for a free slot: "
+            "caller_budget=%ds in_flight=%d/%d %s",
+            waited,
+            budget,
+            state["in_flight"],
+            state["max_concurrent"],
+            request.path,
+        )
+        retry_after = queue_timeout_retry_after(waited)
+        reason = REASON_QUEUE_TIMEOUT
     else:  # pragma: no cover - a new AcquireResult member must choose a rejection policy
         raise RuntimeError(f"unhandled admission result: {result!r}")
 
-    return _busy_response(retry_after, reason)
+    return busy_response(retry_after, reason)
 
 
 @app.teardown_request
