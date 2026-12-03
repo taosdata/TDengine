@@ -30,6 +30,11 @@
 #include "tcompare.h"
 #include "tworker.h"
 #include "vnodeInt.h"
+#include "functionMgt.h"
+
+extern "C" int32_t vnodeTestFillWalTags(SStreamTriggerReaderInfo* reader, int64_t uid, int64_t version,
+                                        bool strict, SSDataBlock* block);
+extern "C" int32_t vnodeTestCacheHistoryTags(SStreamTriggerReaderInfo* reader, int64_t uid, int64_t version);
 
 SDmNotifyHandle dmNotifyHdl = {};
 
@@ -60,7 +65,8 @@ void capture(SRpcMsg* rsp) {
       nextCursor = block.info.id.groupId;
       blockDataFreeRes(&block);
     } else if (pullType != STRIGGER_PULL_TSDB_META && pullType != STRIGGER_PULL_TSDB_META_NEXT &&
-               pullType != STRIGGER_PULL_TIME_ALIGN_WAL_RANGE && pullType != STRIGGER_PULL_TSDB_DATA) {
+               pullType != STRIGGER_PULL_TIME_ALIGN_WAL_RANGE && pullType != STRIGGER_PULL_TSDB_DATA &&
+               pullType != STRIGGER_PULL_WAL_CALC_DATA_NEW) {
       responseCode = tDeserializeSTriggerTimeAlignDataRsp(rsp->pCont, rsp->contLen, &response);
     }
   }
@@ -198,6 +204,7 @@ std::vector<SSchema> columns;
 int                  opened = 0, closed = 0, advances = 0;
 int32_t          readError = 0, metaError = 0;
 int64_t          capturedVersion = -1;
+int32_t          blobPayloadBytes = 256 * 1024;
 struct Cursor {
   SSDataBlock*          block;
   std::vector<col_id_t> cids;
@@ -285,7 +292,14 @@ int32_t nextBlock(void* p, bool* more) {
       const void*    value = cid == 1 ? static_cast<const void*>(&row.ts) : cid == 2 ? &row.a : &row.b;
       if (cid != PRIMARYKEY_TIMESTAMP_COL_ID && dst->info.type == TSDB_DATA_TYPE_TIMESTAMP) value = &row.sampled;
       bool           isNull = cid == 2 ? row.nullA : cid == 3 && row.nullB;
-      code = colDataSetVal(dst, n, static_cast<const char*>(value), isNull);
+      if (dst->info.type == TSDB_DATA_TYPE_BLOB) {
+        std::vector<char> payload(BLOBSTR_HEADER_SIZE + blobPayloadBytes, 'b');
+        blobDataSetLen(payload.data(), blobPayloadBytes);
+        memcpy(blobDataVal(payload.data()), &row.a, sizeof(row.a));
+        code = colDataSetVal(dst, n, payload.data(), isNull);
+      } else {
+        code = colDataSetVal(dst, n, static_cast<const char*>(value), isNull);
+      }
       if (code != 0) return code;
     }
     ++n;
@@ -305,6 +319,7 @@ class TimeAlignDataReaderTest : public TimeAlignDataDispatchTest {
     TimeAlignDataDispatchTest::SetUp();
     opened = closed = advances = 0;
     readError = metaError = 0;
+    blobPayloadBytes = 256 * 1024;
     rows = {{30, 0, 9, true, false}, {20, 7, 0, false, true}, {10, 1, 2, false, false}};
     columns.assign(3, SSchema{});
     for (int i = 0; i < 3; ++i) {
@@ -341,6 +356,171 @@ class TimeAlignDataReaderTest : public TimeAlignDataDispatchTest {
   }
 };
 
+TEST_F(TimeAlignDataReaderTest, WalTagCacheRefreshesVisibilityAndRetainsOrdinaryDroppedTableTags) {
+  static int64_t appliedVersion;
+  appliedVersion = 100;
+  stub.set(walGetAppliedVer, +[](SWal*) -> int64_t { return appliedVersion; });
+  SMeta metadata = {};
+  metadata.pVnode = &vnode;
+  vnode.pMeta = &metadata;
+  info.pVnode = &vnode;
+  info.isVtableStream = false;
+  static bool dropped;
+  static int reads;
+  static const char* visible;
+  static int64_t visibleVersion;
+  static int32_t tagError;
+  dropped = false;
+  reads = 0;
+  visible = "old";
+  visibleVersion = 10;
+  tagError = 0;
+  metadata.pUidIdx = reinterpret_cast<TTB*>(1);
+  stub.set(tdbFree, +[](void* value) { taosMemoryFree(value); });
+  metadata.pVnode = &vnode;
+  info.storageApi.metaReaderFn.initReader = +[](SMetaReader* reader, void* vnode, int32_t, SStoreMeta*, int64_t) {
+    reader->pMeta = static_cast<SVnode*>(vnode)->pMeta;
+  };
+  stub.set(tdbTbGet, +[](TTB* table, const void*, int, void** value, int* length) -> int32_t {
+    if (table == reinterpret_cast<TTB*>(1)) {
+      if (dropped) return TSDB_CODE_NOT_FOUND;
+      *length = sizeof(SUidIdxVal);
+      *value = taosMemoryCalloc(1, *length);
+      static_cast<SUidIdxVal*>(*value)->version = visibleVersion;
+    } else {
+      return TSDB_CODE_NOT_FOUND;
+    }
+    return 0;
+  });
+  stub.set(metaGetInfo, +[](SMeta*, int64_t uid, SMetaInfo* entry, SMetaReader*) -> int32_t {
+    entry->uid = uid;
+    entry->version = visibleVersion;
+    return dropped ? TSDB_CODE_NOT_FOUND : 0;
+  });
+  stub.set(fmIsScanPseudoColumnFunc, +[](int32_t) -> bool { return true; });
+  info.storageApi.metaReaderFn.getTableEntryByVersionUid = +[](SMetaReader* reader, int64_t, tb_uid_t) -> int32_t {
+    ++reads;
+    reader->me.name = const_cast<char*>(visible);
+    reader->me.version = visibleVersion;
+    return tagError;
+  };
+  stub.set(metaReaderGetTableEntryByVersionUid, info.storageApi.metaReaderFn.getTableEntryByVersionUid);
+  stub.set(metaGetTableEntryByVersion, info.storageApi.metaReaderFn.getTableEntryByVersionUid);
+  info.storageApi.metaReaderFn.readerReleaseLock = +[](SMetaReader*) {};
+  tExprNode expression = {};
+  expression._function.functionType = FUNCTION_TYPE_TBNAME;
+  SExprInfo tag = {};
+  tag.pExpr = &expression;
+  tag.base.resSchema.slotId = 0;
+  tag.base.resSchema.type = TSDB_DATA_TYPE_VARCHAR;
+  tag.base.resSchema.bytes = 64;
+  info.pExprInfoTriggerTag = &tag;
+  info.numOfExprTriggerTag = 1;
+  SSDataBlock* block = nullptr;
+  ASSERT_EQ(0, createDataBlock(&block));
+  SColumnInfoData value = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 64, -1);
+  SColumnInfoData version = createColumnInfoData(TSDB_DATA_TYPE_BIGINT, 8, INT16_MIN);
+  ASSERT_EQ(0, blockDataAppendColInfo(block, &value));
+  ASSERT_EQ(0, blockDataAppendColInfo(block, &version));
+  ASSERT_EQ(0, blockDataEnsureCapacity(block, 1));
+  auto read = [&](const char* expected, bool strict = true) {
+    blockDataEmpty(block);
+    EXPECT_EQ(0, vnodeTestFillWalTags(&info, 7, 20, strict, block));
+    const auto* column = static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 0));
+    const char* result = colDataGetData(column, 0);
+    ASSERT_FALSE(colDataIsNull_s(column, 0));
+    EXPECT_EQ(expected, std::string(varDataVal(result), varDataLen(result)));
+  };
+  read("old");
+  read("old");
+  EXPECT_EQ(1, reads);
+  vnode.txnPendingCount = 1;
+  read("old");
+  EXPECT_EQ(0, taosHashGetSize(info.pWalTagSnapshotVersions));
+  vnode.txnPendingCount = 0;
+  visible = "new";
+  read("new");
+  read("new");
+  EXPECT_EQ(3, reads);
+  EXPECT_GT(info.walTagSnapshotDataBytes, 0);
+  info.pTableMetaCacheTrigger = info.pWalTagSnapshots;
+  dropped = true;
+  read("new", false);
+  EXPECT_EQ(3, reads);
+  blockDataEmpty(block);
+  EXPECT_EQ(TSDB_CODE_WAL_LOG_NOT_EXIST, vnodeTestFillWalTags(&info, 7, 20, true, block));
+  info.pTableMetaCacheTrigger = nullptr;
+  dropped = false;
+  ++metadata.tableEntryGen;
+  visible = "changed";
+  read("changed");
+  EXPECT_EQ(4, reads);
+  int64_t cachedUid = 7;
+  auto** cached = static_cast<SArray**>(taosHashGet(info.pWalTagSnapshots, &cachedUid, sizeof(cachedUid)));
+  ASSERT_NE(nullptr, cached);
+  EXPECT_EQ(static_cast<int64_t>(sizeof(SArray) + (*cached)->capacity * (*cached)->elemSize +
+                                 VARSTR_HEADER_SIZE + strlen(visible)), info.walTagSnapshotDataBytes);
+  ++metadata.tableEntryGen;
+  for (int64_t uid = 100; uid < 4196; ++uid) {
+    blockDataEmpty(block);
+    ASSERT_EQ(0, vnodeTestFillWalTags(&info, uid, 20, true, block));
+    ASSERT_LE(taosHashGetSize(info.pWalTagSnapshots), 4096);
+    EXPECT_EQ(taosHashGetSize(info.pWalTagSnapshots), taosHashGetSize(info.pWalTagSnapshotVersions));
+  }
+  ASSERT_EQ(4096, taosHashGetSize(info.pWalTagSnapshots));
+  int warmedReads = reads;
+  for (int64_t uid = 100; uid < 4196; ++uid) {
+    blockDataEmpty(block);
+    ASSERT_EQ(0, vnodeTestFillWalTags(&info, uid, 20, true, block));
+  }
+  EXPECT_EQ(warmedReads, reads);
+  blockDataEmpty(block);
+  ASSERT_EQ(0, vnodeTestFillWalTags(&info, 4196, 20, true, block));
+  EXPECT_LE(taosHashGetSize(info.pWalTagSnapshots), 4096);
+  tagError = TSDB_CODE_PAR_TABLE_NOT_EXIST;
+  EXPECT_EQ(TSDB_CODE_WAL_LOG_NOT_EXIST, vnodeTestCacheHistoryTags(&info, 7, 10));
+  tagError = 0;
+  visibleVersion = 9;
+  EXPECT_EQ(0, vnodeTestCacheHistoryTags(&info, 7, 10));
+  visibleVersion = 10;
+  EXPECT_EQ(0, vnodeTestCacheHistoryTags(&info, 7, 10));
+  appliedVersion = 9;
+  info.storageApi.metaReaderFn.readerReleaseLock = +[](SMetaReader*) { appliedVersion = 100; };
+  EXPECT_EQ(TSDB_CODE_WAL_LOG_NOT_EXIST, vnodeTestCacheHistoryTags(&info, 7, 10));
+  info.storageApi.metaReaderFn.readerReleaseLock = +[](SMetaReader*) {};
+  appliedVersion = 100;
+  taosHashClear(info.pWalTagSnapshots);
+  taosHashClear(info.pWalTagSnapshotVersions);
+  info.walTagSnapshotDataBytes = 0;
+  for (int64_t uid = 100; uid < 4196; ++uid) {
+    ASSERT_EQ(0, vnodeTestFillWalTags(&info, uid, 20, true, block));
+  }
+  std::string longTag(16380, 'x');
+  tag.base.resSchema.bytes = 16384;
+  static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 0))->info.bytes = 16384;
+  visible = longTag.c_str();
+  visibleVersion = 11;
+  for (int64_t uid = 100; uid < 4196; ++uid) {
+    blockDataEmpty(block);
+    ASSERT_EQ(0, vnodeTestFillWalTags(&info, uid, 20, true, block));
+    ASSERT_LE(info.walTagSnapshotDataBytes, 64 * 1024 * 1024);
+  }
+  info.pTableMetaCacheTrigger = info.pWalTagSnapshots;
+  warmedReads = reads;
+  for (int64_t uid = 4190; uid < 4196; ++uid) {
+    ++metadata.tableEntryGen;
+    blockDataEmpty(block);
+    ASSERT_EQ(0, vnodeTestFillWalTags(&info, uid, 20, false, block));
+  }
+  EXPECT_EQ(warmedReads, reads);
+  info.pTableMetaCacheTrigger = nullptr;
+  taosHashCleanup(info.pWalTagSnapshots);
+  taosHashCleanup(info.pWalTagSnapshotVersions);
+  info.pWalTagSnapshots = info.pWalTagSnapshotVersions = nullptr;
+  info.pExprInfoTriggerTag = nullptr;
+  blockDataDestroy(block);
+}
+
 class TimeAlignWalReaderTest : public TimeAlignDataReaderTest {
  protected:
   void SetUp() override {
@@ -357,6 +537,8 @@ class TimeAlignWalReaderTest : public TimeAlignDataReaderTest {
   void TearDown() override {
     TimeAlignDataReaderTest::TearDown();
     taosMemoryFree(info.walMetaRspCache);
+    taosHashCleanup(info.pStateHistoryValidation);
+    taosArrayDestroy(info.pStateHistoryGroups);
     blockDataDestroy(static_cast<SSDataBlock*>(info.metaBlock));
     blockDataDestroy(info.triggerBlock);
   }
@@ -376,6 +558,84 @@ class TimeAlignWalReaderTest : public TimeAlignDataReaderTest {
     return code;
   }
 };
+
+TEST_F(TimeAlignWalReaderTest, HistoryValidationReusesUnchangedMembersAndRejectsDroppedTables) {
+  SMeta metadata = {};
+  vnode.pMeta = &metadata;
+  metadata.pVnode = &vnode;
+  metadata.pUidIdx = reinterpret_cast<TTB*>(1);
+  info.storageApi.metaReaderFn.initReader = +[](SMetaReader* reader, void* vnode, int32_t, SStoreMeta*, int64_t) {
+    reader->pMeta = static_cast<SVnode*>(vnode)->pMeta;
+  };
+  stub.set(tdbFree, +[](void* value) { taosMemoryFree(value); });
+  static int indexReads;
+  indexReads = 0;
+  stub.set(tdbTbGet, +[](TTB*, const void*, int, void**, int*) -> int32_t {
+    ++indexReads;
+    return TSDB_CODE_NOT_FOUND;
+  });
+  info.timeAlignConsumer = false;
+  info.isVtableStream = false;
+  info.tableType = TD_NORMAL_TABLE;
+  info.uid = 7;
+  info.walMetaRspCacheRound = 0;
+  info.walMetaRspCacheRequestId = 1;
+  static int metadataReads;
+  metadataReads = 0;
+  info.storageApi.metaReaderFn.getTableEntryByUid = +[](SMetaReader* reader, tb_uid_t uid) -> int32_t {
+    ++metadataReads;
+    return getMeta(reader, uid);
+  };
+  SSTriggerPullRequestUnion request = {};
+  request.base = req.base;
+  request.base.type = STRIGGER_PULL_WAL_META_NEW;
+  request.walMetaNewReq.lastVer = vnode.state.applied + 1;
+  request.walMetaNewReq.withGroupColVals = true;
+  request.walMetaNewReq.requestId = 1;
+  request.walMetaNewReq.requireAllVersions = true;
+  request.walMetaNewReq.historyVersion = 10;
+  int64_t gid = info.uid;
+  request.walMetaNewReq.historyGroups = taosArrayFromList(&gid, 1, sizeof(gid));
+  ASSERT_NE(nullptr, request.walMetaNewReq.historyGroups);
+
+  for (int pollIndex = 0; pollIndex < 10; ++pollIndex) ASSERT_EQ(0, historyPull(request));
+  EXPECT_EQ(1, metadataReads);
+  SArray* groups = request.walMetaNewReq.historyGroups;
+  request.walMetaNewReq.historyGroups = nullptr;
+  for (int pollIndex = 0; pollIndex < 10; ++pollIndex) ASSERT_EQ(0, historyPull(request));
+  EXPECT_EQ(1, metadataReads);
+  ++vnode.state.applied;
+  ASSERT_EQ(0, historyPull(request));
+  EXPECT_EQ(1, metadataReads);
+  atomic_add_fetch_64(&metadata.tableEntryGen, 1);
+  ASSERT_EQ(0, historyPull(request));
+  EXPECT_EQ(2, metadataReads);
+  request.walMetaNewReq.historyGroups = groups;
+  ++request.walMetaNewReq.historyVersion;
+  ASSERT_EQ(0, historyPull(request));
+  EXPECT_EQ(3, metadataReads);
+  info.tableList.version = request.walMetaNewReq.historyVersion + 1;
+  ASSERT_EQ(0, historyPull(request));
+  EXPECT_EQ(4, metadataReads);
+  atomic_add_fetch_64(&metadata.tableEntryGen, 1);
+  metaError = TSDB_CODE_PAR_TABLE_NOT_EXIST;
+  EXPECT_EQ(TSDB_CODE_WAL_LOG_NOT_EXIST, historyPull(request));
+  EXPECT_EQ(5, metadataReads);
+  metaError = 0;
+  ASSERT_EQ(0, historyPull(request));
+  EXPECT_EQ(6, metadataReads);
+  ASSERT_EQ(0, historyPull(request));
+  EXPECT_EQ(6, metadataReads);
+  atomic_add_fetch_64(&metadata.vtableGen, 1);
+  ASSERT_EQ(0, historyPull(request));
+  EXPECT_EQ(7, metadataReads);
+  EXPECT_EQ(0, indexReads);
+  request.walMetaNewReq.historyGroups = nullptr;
+  ++request.base.sessionId;
+  EXPECT_EQ(TSDB_CODE_STREAM_NO_CONTEXT, historyPull(request));
+  request.walMetaNewReq.historyGroups = groups;
+  tDestroySTriggerPullRequest(&request);
+}
 
 // Encode a real submit so the range scan pays for the unrelated rows it reads.
 void rangeSubmit(int64_t uid, size_t rows, std::vector<char>* body) {
@@ -889,6 +1149,52 @@ TEST_F(TimeAlignDataReaderTest, HistoryIndexUsesRoundVersionAndReplaysMetadataPa
   EXPECT_EQ(count, advances);
   EXPECT_EQ(0, round(STRIGGER_PULL_TIME_ALIGN_RELEASE));
   EXPECT_EQ(TSDB_CODE_STREAM_EXEC_CANCELLED, historyPull(pullReq));
+}
+
+TEST_F(TimeAlignDataReaderTest, HistoryMetadataSelectionSkipsOtherSourcesAndFreezesRetries) {
+  int64_t key[2] = {0, 7};
+  auto* projection = static_cast<SSHashObj**>(tSimpleHashGet(info.uidHashTrigger, key, sizeof(key)));
+  ASSERT_NE(nullptr, projection);
+  SSHashObj* columns = *projection;
+  for (int32_t index = 1; index < 128; ++index) {
+    key[1] = 7 + index;
+    ASSERT_EQ(0, tSimpleHashPut(info.uidHashTrigger, key, sizeof(key), &columns, sizeof(columns)));
+  }
+  req.base.sessionId = STREAM_TRIGGER_HISTORY_SESSIONID;
+  ++req.timeAlignDataReq.roundId;
+  ASSERT_EQ(0, round(STRIGGER_PULL_TIME_ALIGN_BOUND));
+  for (int32_t index = 1; index < 128; ++index) {
+    key[1] = 7 + index;
+    ASSERT_EQ(0, tSimpleHashRemove(info.uidHashTrigger, key, sizeof(key)));
+  }
+  SSTriggerPullRequestUnion meta = {};
+  meta.base = req.base;
+  meta.base.type = STRIGGER_PULL_TSDB_META;
+  meta.tsdbMetaReq.roundId = req.timeAlignDataReq.roundId;
+  meta.tsdbMetaReq.requestId = 10;
+  meta.tsdbMetaReq.order = TSDB_ORDER_ASC;
+  meta.tsdbMetaReq.startTime = 15;
+  meta.tsdbMetaReq.endTime = 25;
+  meta.tsdbMetaReq.ver = vnode.state.applied;
+  meta.tsdbMetaReq.uids = taosArrayInit(1, sizeof(int64_t));
+  ASSERT_NE(nullptr, meta.tsdbMetaReq.uids);
+  int64_t selected = 7;
+  ASSERT_NE(nullptr, taosArrayPush(meta.tsdbMetaReq.uids, &selected));
+  int32_t before = opened;
+  ASSERT_EQ(0, historyPull(meta));
+  EXPECT_EQ(before + 1, opened);
+  auto wire = responseWire;
+  *static_cast<int64_t*>(taosArrayGet(meta.tsdbMetaReq.uids, 0)) = 8;
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, historyPull(meta));
+  *static_cast<int64_t*>(taosArrayGet(meta.tsdbMetaReq.uids, 0)) = 7;
+  EXPECT_EQ(0, historyPull(meta));
+  EXPECT_EQ(wire, responseWire);
+  EXPECT_EQ(before + 1, opened);
+  ++meta.tsdbMetaReq.requestId;
+  taosArrayClear(meta.tsdbMetaReq.uids);
+  EXPECT_EQ(0, historyPull(meta));
+  EXPECT_EQ(before + 1, opened);
+  tDestroySTriggerPullRequest(&meta);
 }
 
 TEST_F(TimeAlignDataReaderTest, EmptyHistorySourcesAllowConcurrentValidationAndRelease) {

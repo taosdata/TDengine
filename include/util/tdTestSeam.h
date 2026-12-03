@@ -60,6 +60,8 @@ extern void *gTdSeam_taosArrayAddBatch;
 extern void *gTdSeam_tdbTbcNext;
 extern void *gTdSeam_tdbTbcMoveTo;
 extern void *gTdSeam_tdbTbcMoveToNext;
+extern void *gTdSeam_tdbTbcMoveToPrev;
+extern void *gTdSeam_tdbTbcGet;
 
 /* meta */
 extern void *gTdSeam_metaFetchEntryByUid;

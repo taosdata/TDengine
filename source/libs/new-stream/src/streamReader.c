@@ -200,12 +200,25 @@ bool stReaderTaskGetShallowMemoryEstimate(const SStreamReaderTask *pTask, int64_
   size_t scanBytes = taosHashGetMemSize(pInfo->pTimeAlignScans);
   size_t roundBytes = taosHashGetMemSize(pInfo->pTimeAlignRounds);
   bool   widthsCounted = stReaderAddArrayMemory(&total, pInfo->timeAlignWidthTxns);
+  size_t uidHashTriggerBytes = tSimpleHashGetMemSize(pInfo->uidHashTrigger);
+  size_t uidHashCalcBytes = tSimpleHashGetMemSize(pInfo->uidHashCalc);
   taosRUnLockLatch(&pInfo->timeAlignScanLock);
+  taosRLockLatch(&pInfo->stateHistoryTagLock);
+  size_t historyTagBytes = taosHashGetMemSize(pInfo->pStateHistoryTagVersions);
+  historyTagBytes += taosHashGetMemSize(pInfo->pStateHistoryValidation);
+  historyTagBytes += taosHashGetMemSize(pInfo->pWalTagSnapshots);
+  historyTagBytes += taosHashGetMemSize(pInfo->pWalTagSnapshotVersions);
+  bool walTagsCounted = stReaderAddMemoryBytes(&total, taosHashGetMemSize(pInfo->pWalTagVersions));
+  if (!stReaderAddArrayMemory(&total, pInfo->pStateHistoryGroups)) walTagsCounted = false;
+  if (!stReaderAddMemoryBytes(&total, pInfo->walTagVersionDataBytes)) walTagsCounted = false;
+  if (!stReaderAddMemoryBytes(&total, pInfo->walTagSnapshotDataBytes)) walTagsCounted = false;
+  taosRUnLockLatch(&pInfo->stateHistoryTagLock);
+  if (!walTagsCounted || !stReaderAddMemoryBytes(&total, historyTagBytes)) return false;
   if (!widthsCounted || !stReaderAddMemoryBytes(&total, scanBytes) || !stReaderAddMemoryBytes(&total, roundBytes))
     return false;
   const SHashObj *hashes[] = {pInfo->streamTaskMap, pInfo->groupIdMap, pInfo->pTableMetaCacheTrigger,
                               pInfo->pTableMetaCacheCalc, pInfo->triggerTableSchemaMapVTable};
-  const SSHashObj *simpleHashes[] = {pInfo->uidHashTrigger, pInfo->uidHashCalc};
+  const size_t simpleHashBytes[] = {uidHashTriggerBytes, uidHashCalcBytes};
   const SArray *arrays[] = {pInfo->tableList.pTableList, pInfo->vSetTableList.pTableList, pInfo->tsSchemas};
   const SSDataBlock *blocks[] = {pInfo->triggerResBlock, pInfo->triggerBlock, pInfo->calcResBlock,
                                  pInfo->calcBlock, pInfo->metaBlock, pInfo->tsBlock};
@@ -213,8 +226,8 @@ bool stReaderTaskGetShallowMemoryEstimate(const SStreamReaderTask *pTask, int64_
   for (size_t i = 0; i < sizeof(hashes) / sizeof(hashes[0]); ++i) {
     if (!stReaderAddMemoryBytes(&total, taosHashGetMemSize(hashes[i]))) return false;
   }
-  for (size_t i = 0; i < sizeof(simpleHashes) / sizeof(simpleHashes[0]); ++i) {
-    if (!stReaderAddMemoryBytes(&total, tSimpleHashGetMemSize(simpleHashes[i]))) return false;
+  for (size_t i = 0; i < sizeof(simpleHashBytes) / sizeof(simpleHashBytes[0]); ++i) {
+    if (!stReaderAddMemoryBytes(&total, simpleHashBytes[i])) return false;
   }
   for (size_t i = 0; i < sizeof(arrays) / sizeof(arrays[0]); ++i) {
     if (!stReaderAddArrayMemory(&total, arrays[i])) return false;
@@ -784,6 +797,8 @@ void qStreamDestroyTableInfo(StreamTableListInfo* pTableListInfo) {
   stDebug("release gIdMap:%p", pTableListInfo->gIdMap);
   pTableListInfo->pIter = NULL;
   pTableListInfo->gIdMap = NULL;
+  taosHashCleanup(pTableListInfo->historyGIdMap);
+  pTableListInfo->historyGIdMap = NULL;
   taosHashCleanup(pTableListInfo->uIdMap);
   pTableListInfo->uIdMap = NULL;
   pTableListInfo->uIdMapMode = UIDMAP_SINGLE;
@@ -803,6 +818,7 @@ void qStreamClearTableInfo(StreamTableListInfo* pTableListInfo){
   if (pTableListInfo->uIdMap) {
     taosHashClear(pTableListInfo->uIdMap);
   }
+  taosHashClear(pTableListInfo->historyGIdMap);
 }
 
 static int32_t removeList(SHashObj* idMap, SStreamTableKeyInfo* table, uint64_t key){
@@ -887,9 +903,21 @@ int32_t initStreamTableListInfo(StreamTableListInfo* pTableListInfo, EUidMapMode
       taosHashSetFreeFp(pTableListInfo->uIdMap, freeUidMapElementList);
     }
   }
-
 end:
   return code;
+}
+
+static int32_t addHistoryTable(SHashObj* groups, SStreamTableKeyInfo* table) {
+  table->historyNext = NULL;
+  SStreamTableList* history = taosHashGet(groups, &table->groupId, LONG_BYTES);
+  if (history == NULL) {
+    SStreamTableList initial = {.head = table, .tail = table, .size = 1};
+    return taosHashPut(groups, &table->groupId, LONG_BYTES, &initial, sizeof(initial));
+  }
+  history->tail->historyNext = table;
+  history->tail = table;
+  ++history->size;
+  return TSDB_CODE_SUCCESS;
 }
 
 int32_t  qStreamSetTableList(StreamTableListInfo* pTableListInfo, int64_t uid, uint64_t gid){
@@ -908,6 +936,8 @@ int32_t  qStreamSetTableList(StreamTableListInfo* pTableListInfo, int64_t uid, u
   }
 
   STREAM_CHECK_RET_GOTO(addList(pTableListInfo->gIdMap, keyInfo, gid));
+  if (pTableListInfo->historyGIdMap != NULL)
+    STREAM_CHECK_RET_GOTO(addHistoryTable(pTableListInfo->historyGIdMap, keyInfo));
 
   SStreamTableMapElement element = {.table = keyInfo, .index = taosArrayGetSize(pTableListInfo->pTableList) - 1};
   if (pTableListInfo->uIdMapMode == UIDMAP_MULTI) {
@@ -932,7 +962,7 @@ end:
   return code;
 }
 
-int32_t  qStreamRemoveTableList(StreamTableListInfo* pTableListInfo, int64_t uid){
+int32_t qStreamRemoveTableListAtVersion(StreamTableListInfo* pTableListInfo, int64_t uid, int64_t version) {
   int32_t code = 0;
   int32_t lino = 0;
 
@@ -953,6 +983,7 @@ int32_t  qStreamRemoveTableList(StreamTableListInfo* pTableListInfo, int64_t uid
       SStreamTableKeyInfo* tmp = taosArrayGetP(pTableListInfo->pTableList, info->index);
       if (tmp != NULL) {
         tmp->markedDeleted = true;
+        tmp->removedVersion = version;
       }
     }
   } else {
@@ -966,12 +997,17 @@ int32_t  qStreamRemoveTableList(StreamTableListInfo* pTableListInfo, int64_t uid
     SStreamTableKeyInfo* tmp = taosArrayGetP(pTableListInfo->pTableList, info->index);
     if (tmp != NULL) {
       tmp->markedDeleted = true;
+      tmp->removedVersion = version;
     }
   }
   code = taosHashRemove(pTableListInfo->uIdMap, &uid, LONG_BYTES);
   
 end:
   return code;
+}
+
+int32_t qStreamRemoveTableList(StreamTableListInfo* pTableListInfo, int64_t uid) {
+  return qStreamRemoveTableListAtVersion(pTableListInfo, uid, 0);
 }
 
 static void* copyTableInfo(void* p) {
@@ -981,6 +1017,7 @@ static void* copyTableInfo(void* p) {
     *dst = *src;
     dst->prev = NULL;
     dst->next = NULL;
+    dst->historyNext = NULL;
   }
   return dst;
 }
@@ -1173,6 +1210,84 @@ int32_t qStreamGetTableList(SStreamTriggerReaderInfo* sStreamReaderInfo, uint64_
 end:
   taosRUnLockLatch(&sStreamReaderInfo->lock);
   return code;
+}
+
+int32_t qStreamGetHistoryTableList(SStreamTriggerReaderInfo* sStreamReaderInfo, uint64_t gid, int64_t version,
+                                   STableKeyInfo** pKeyInfo, int32_t* size) {
+  if (pKeyInfo == NULL || size == NULL || version <= 0) return TSDB_CODE_INVALID_PARA;
+  *pKeyInfo = NULL;
+  *size = 0;
+  taosWLockLatch(&sStreamReaderInfo->lock);
+  StreamTableListInfo* historyList = &sStreamReaderInfo->tableList;
+  if (historyList->historyGIdMap == NULL) {
+    SHashObj* groups = taosHashInit(1024, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_ENTRY_LOCK);
+    int32_t code = groups == NULL ? terrno : TSDB_CODE_SUCCESS;
+    for (int32_t index = 0; code == TSDB_CODE_SUCCESS && index < taosArrayGetSize(historyList->pTableList); ++index) {
+      SStreamTableKeyInfo* table = taosArrayGetP(historyList->pTableList, index);
+      if (table != NULL) code = addHistoryTable(groups, table);
+    }
+    if (code != TSDB_CODE_SUCCESS) {
+      taosHashCleanup(groups);
+      taosWUnLockLatch(&sStreamReaderInfo->lock);
+      return code;
+    }
+    historyList->historyGIdMap = groups;
+  }
+  taosWUnLockLatch(&sStreamReaderInfo->lock);
+  taosRLockLatch(&sStreamReaderInfo->lock);
+  StreamTableListInfo* list = &sStreamReaderInfo->tableList;
+  if (list->version <= 0 || version < list->version || list->pTableList == NULL) {
+    bool fixedTable = (sStreamReaderInfo->tableType == TD_NORMAL_TABLE ||
+                       sStreamReaderInfo->tableType == TD_CHILD_TABLE) && sStreamReaderInfo->uid != 0 &&
+                      (gid == 0 || gid == sStreamReaderInfo->uid);
+    if (!sStreamReaderInfo->isVtableStream && !sStreamReaderInfo->isRollupReader &&
+        (fixedTable || (sStreamReaderInfo->groupByTbname && gid != 0))) {
+      *pKeyInfo = taosMemoryCalloc(1, sizeof(**pKeyInfo));
+      if (*pKeyInfo == NULL) {
+        taosRUnLockLatch(&sStreamReaderInfo->lock);
+        return terrno;
+      }
+      **pKeyInfo = (STableKeyInfo){.uid = fixedTable ? sStreamReaderInfo->uid : (int64_t)gid, .groupId = gid};
+      *size = 1;
+      taosRUnLockLatch(&sStreamReaderInfo->lock);
+      return TSDB_CODE_SUCCESS;
+    }
+    stError("state history membership unavailable, gid:%" PRIu64 " snapshot:%" PRId64 " reader baseline:%" PRId64,
+            gid, version, list->version);
+    taosRUnLockLatch(&sStreamReaderInfo->lock);
+    return TSDB_CODE_WAL_LOG_NOT_EXIST;
+  }
+  SStreamTableList* history = gid == 0 ? NULL : taosHashGet(list->historyGIdMap, &gid, LONG_BYTES);
+  SStreamTableKeyInfo* first = history == NULL ? NULL : history->head;
+  int32_t count = 0;
+  int32_t total = taosArrayGetSize(list->pTableList);
+  SStreamTableKeyInfo* table = first;
+  for (int32_t entry = 0; gid == 0 ? entry < total : table != NULL; ++entry) {
+    if (gid == 0) table = taosArrayGetP(list->pTableList, entry);
+    if (table != NULL &&
+        (table->addedVersion == 0 || table->addedVersion <= version) &&
+        (table->removedVersion == 0 || version < table->removedVersion)) ++count;
+    if (gid != 0) table = table->historyNext;
+  }
+  if (count > 0) {
+    *pKeyInfo = taosMemoryCalloc(count, sizeof(**pKeyInfo));
+    if (*pKeyInfo == NULL) {
+      taosRUnLockLatch(&sStreamReaderInfo->lock);
+      return terrno;
+    }
+    table = first;
+    for (int32_t entry = 0; gid == 0 ? entry < total : table != NULL; ++entry) {
+      if (gid == 0) table = taosArrayGetP(list->pTableList, entry);
+      if (table != NULL &&
+          (table->addedVersion == 0 || table->addedVersion <= version) &&
+          (table->removedVersion == 0 || version < table->removedVersion)) {
+        (*pKeyInfo)[(*size)++] = (STableKeyInfo){.uid = table->uid, .groupId = table->groupId};
+      }
+      if (gid != 0) table = table->historyNext;
+    }
+  }
+  taosRUnLockLatch(&sStreamReaderInfo->lock);
+  return TSDB_CODE_SUCCESS;
 }
 
 int32_t qStreamIterTableList(StreamTableListInfo* tableInfo, STableKeyInfo** pKeyInfo, int32_t* size, int64_t* suid) {
@@ -2071,6 +2186,12 @@ static void releaseStreamReaderInfo(void* p) {
   taosMemoryFreeClear(pInfo->triggerTableSchema);
   taosHashCleanup(pInfo->pTableMetaCacheTrigger);
   taosHashCleanup(pInfo->pTableMetaCacheCalc);
+  taosHashCleanup(pInfo->pStateHistoryTagVersions);
+  taosHashCleanup(pInfo->pStateHistoryValidation);
+  taosArrayDestroy(pInfo->pStateHistoryGroups);
+  taosHashCleanup(pInfo->pWalTagSnapshots);
+  taosHashCleanup(pInfo->pWalTagSnapshotVersions);
+  taosHashCleanup(pInfo->pWalTagVersions);
   if (pInfo->vtbCache) {
     streamVTableInfoCacheDestroy(pInfo->vtbCache);
     taosMemoryFreeClear(pInfo->vtbCache);

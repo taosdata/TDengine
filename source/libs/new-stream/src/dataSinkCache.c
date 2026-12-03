@@ -671,7 +671,7 @@ static void dropUnusedAlignBlock(SAlignGrpMgr* pAlignGrpMgr, SAlignBlocksInMem* 
   destroyAlignBlockInMem(pAlignBlockInfo);
 }
 
-int32_t buildAlignWindowInMemBlock(SAlignGrpMgr* pAlignGrpMgr, SSDataBlock* pBlock, int32_t tsColSlotId, TSKEY wstart,
+static int32_t appendAlignWindowInMemBlock(SAlignGrpMgr* pAlignGrpMgr, SSDataBlock* pBlock, int32_t tsColSlotId, TSKEY wstart,
                                    TSKEY wend, const char* eventConditionPath, int32_t startIndex, int32_t endIndex) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
@@ -686,14 +686,19 @@ int32_t buildAlignWindowInMemBlock(SAlignGrpMgr* pAlignGrpMgr, SSDataBlock* pBlo
   size_t dataEncodeBufSize = (size_t)encodeSize;
   size_t buffSize = sizeof(SSlidingWindowInMem) + dataEncodeBufSize;
 
+  if (buffSize > DS_FILE_BLOCK_SIZE && startIndex < endIndex) {
+    int32_t middle = startIndex + (endIndex - startIndex) / 2;
+    TAOS_CHECK_RETURN(appendAlignWindowInMemBlock(pAlignGrpMgr, pBlock, tsColSlotId, wstart, wend,
+                                                 eventConditionPath, startIndex, middle));
+    return appendAlignWindowInMemBlock(pAlignGrpMgr, pBlock, tsColSlotId, wstart, wend,
+                                      eventConditionPath, middle + 1, endIndex);
+  }
+
   SAlignBlocksInMem* pAlignBlockInfo = NULL;
   code = getEnoughBuffWindow(pAlignGrpMgr, buffSize, &pAlignBlockInfo);
   QUERY_CHECK_CODE(code, lino, _end);
   code = ensureAlignConsumedCapacity(pAlignBlockInfo, pAlignBlockInfo->nWindow + 1);
-  if (code != TSDB_CODE_SUCCESS) {
-    dropUnusedAlignBlock(pAlignGrpMgr, pAlignBlockInfo);
-    QUERY_CHECK_CODE(code, lino, _end);
-  }
+  QUERY_CHECK_CODE(code, lino, _end);
 
   SSlidingWindowInMem* pSlidingWinInMem = (SSlidingWindowInMem*)(getNextBuffStart(pAlignBlockInfo));
   pSlidingWinInMem->endTime = wend;
@@ -724,6 +729,35 @@ _end:
   if (code != TSDB_CODE_SUCCESS) {
     stError("failed to encode data since %s, lineno:%d", tstrerror(code), lino);
   }
+  return code;
+}
+
+int32_t buildAlignWindowInMemBlock(SAlignGrpMgr* pAlignGrpMgr, SSDataBlock* pBlock, int32_t tsColSlotId, TSKEY wstart,
+                                   TSKEY wend, const char* eventConditionPath, int32_t startIndex, int32_t endIndex) {
+  const size_t numBlocks = taosArrayGetSize(pAlignGrpMgr->blocksInMem);
+  SAlignBlocksInMem* tail = numBlocks ? taosArrayGetP(pAlignGrpMgr->blocksInMem, numBlocks - 1) : NULL;
+  const SAlignBlocksInMem savedTail = tail ? *tail : (SAlignBlocksInMem){0};
+  const int64_t lastWindowStart = pAlignGrpMgr->lastWindowStart;
+  const bool hasWindow = pAlignGrpMgr->hasWindow;
+  const bool unorderedWindows = pAlignGrpMgr->unorderedWindows;
+  int32_t code = appendAlignWindowInMemBlock(pAlignGrpMgr, pBlock, tsColSlotId, wstart, wend,
+                                             eventConditionPath, startIndex, endIndex);
+  if (code == TSDB_CODE_SUCCESS) return code;
+  while (taosArrayGetSize(pAlignGrpMgr->blocksInMem) > numBlocks) {
+    SAlignBlocksInMem* added = taosArrayGetP(pAlignGrpMgr->blocksInMem,
+                                            taosArrayGetSize(pAlignGrpMgr->blocksInMem) - 1);
+    taosArrayPop(pAlignGrpMgr->blocksInMem);
+    destroyAlignBlockInMem(added);
+  }
+  if (tail != NULL) {
+    tail->dataLen = savedTail.dataLen;
+    tail->nWindow = savedTail.nWindow;
+    tail->lastWindowStart = savedTail.lastWindowStart;
+    tail->unorderedWindows = savedTail.unorderedWindows;
+  }
+  pAlignGrpMgr->lastWindowStart = lastWindowStart;
+  pAlignGrpMgr->hasWindow = hasWindow;
+  pAlignGrpMgr->unorderedWindows = unorderedWindows;
   return code;
 }
 

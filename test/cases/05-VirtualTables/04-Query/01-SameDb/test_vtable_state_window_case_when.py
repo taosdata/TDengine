@@ -142,6 +142,63 @@ class TestVtableStateWindowCaseWhen:
             (BASE_TS + 2000, 70, 700, 4000, 60, 600, 6000),
         ], split=True)
 
+    def do_start_end_true_for_query(self):
+        sql = (
+            f"select _wstart, count(*), sum(attr1), sum(attr4) "
+            f"from {DB}.vt_test state_window(MillRun) "
+            f"true_for(start(count 2), end(count 2)) order by _wstart"
+        )
+        self._check_windows(sql, [
+            (BASE_TS, 2, 30, 50),
+            (BASE_TS + 2000, 2, 70, 60),
+        ], split=False)
+
+        tdSql.execute(f"create table {DB}.start_source (ts timestamp, s int)")
+        tdSql.execute(f"create table {DB}.middle_source (ts timestamp, v int)")
+        tdSql.execute(
+            f"insert into {DB}.start_source values ({BASE_TS}, 1) ({BASE_TS + 2000}, 1)"
+        )
+        tdSql.execute(f"insert into {DB}.middle_source values ({BASE_TS + 1000}, 7)")
+        tdSql.execute(
+            f"create vtable {DB}.vt_start (ts timestamp, "
+            f"s int from {DB}.start_source.s, v int from {DB}.middle_source.v)"
+        )
+        sql = (
+            f"select _wstart, avg(v) from {DB}.vt_start "
+            f"state_window(s) true_for(start(count 2))"
+        )
+        self._check_windows(sql, [], split=False)
+
+        tdSql.execute(f"create table {DB}.key_source (ts timestamp, a int, b int)")
+        tdSql.execute(f"create table {DB}.metric_source (ts timestamp, v int)")
+        tdSql.execute(
+            f"insert into {DB}.key_source values "
+            f"({BASE_TS}, 1, NULL) ({BASE_TS + 1000}, 2, 2) "
+            f"({BASE_TS + 2000}, 1, 1) ({BASE_TS + 3000}, 1, 1)"
+        )
+        tdSql.execute(
+            f"insert into {DB}.metric_source values "
+            f"({BASE_TS}, 10) ({BASE_TS + 1000}, 20) "
+            f"({BASE_TS + 2000}, 30) ({BASE_TS + 3000}, 40)"
+        )
+        tdSql.execute(
+            f"create vtable {DB}.vt_key (ts timestamp, "
+            f"a int from {DB}.key_source.a, b int from {DB}.key_source.b, "
+            f"v int from {DB}.metric_source.v)"
+        )
+        sql = (
+            f"select _wstart, _group_key(b), sum(v) from {DB}.vt_key "
+            f"state_window(a,b) true_for(end(count 2)) order by _wstart"
+        )
+        self._check_windows(sql, [(BASE_TS, 1, 100)], split=False)
+
+    def do_zero_or_true_for_query(self):
+        sql = (
+            f"select _wstart, sum(attr1), sum(attr4) from {DB}.vt_test "
+            "state_window(MillRun) true_for(start(0s or count 2)) order by _wstart"
+        )
+        self._check_windows(sql, [(BASE_TS, 30, 50), (BASE_TS + 2000, 70, 60)], split=True)
+
     def do_filtered_window_query(self):
         query = (
             f"select _wstart + 0s as output_timestamp, sum(current1) as m1_c1, "
@@ -168,6 +225,21 @@ class TestVtableStateWindowCaseWhen:
         query = f"select _wstart as st, sum(a) as sa, max(b) as mb from {DB}.vs state_window(run_flag)"
         self._check_windows(f"select * from ({query}) w where sa is not null", [(BASE_TS + 2000, 0, 60)],
                             split=True)
+
+    def do_vstable_start_true_for_query(self):
+        tdSql.execute(f"create table {DB}.vs_state (ts timestamp, s int)")
+        tdSql.execute(f"create table {DB}.vs_metric (ts timestamp, v int)")
+        tdSql.execute(
+            f"insert into {DB}.vs_state values ({BASE_TS}, 1) ({BASE_TS + 2000}, 1)"
+        )
+        tdSql.execute(f"insert into {DB}.vs_metric values ({BASE_TS + 1000}, 7)")
+        tdSql.execute(f"create stable {DB}.vs_true (ts timestamp, s int, v int) tags(t int) virtual 1")
+        tdSql.execute(
+            f"create vtable {DB}.vs_child (s from {DB}.vs_state.s, "
+            f"v from {DB}.vs_metric.v) using {DB}.vs_true tags(1)"
+        )
+        sql = f"select _wstart, sum(v) from {DB}.vs_true state_window(s) true_for(start(count 2))"
+        self._check_windows(sql, [], split=False)
 
     def do_filtered_window_batches(self):
         # Only the last window matches, after several batches with no qualifying rows.
@@ -231,3 +303,27 @@ class TestVtableStateWindowCaseWhen:
         self.do_filtered_window_query()
         self.do_filtered_vstable_window_query()
         self.do_filtered_window_batches()
+
+    def test_state_window_start_end_true_for(self):
+        """Effective START and END thresholds retain the virtual table timeline
+
+        1. Aggregate columns from two physical origins in each state window.
+        2. An intervening row from another origin interrupts START evidence.
+        3. END confirmation projects the representative key after a partial-key glitch.
+        4. A virtual stable keeps intervening rows when checking START evidence.
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.5.0.0
+
+        Labels: virtual,state_window,ci,functional
+
+        Jira: None
+
+        History:
+            - 2026-11-28 Codex added START/END split guard regression
+        """
+        self.do_start_end_true_for_query()
+        self.do_zero_or_true_for_query()
+        self.do_vstable_start_true_for_query()
