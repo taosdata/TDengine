@@ -752,7 +752,21 @@ def ensure_oracle_client(source_dir, debug_dir):
         fail(f"19c Oracle Instant Client did not stage into {staged}")
 
 
-def build(source_dir, debug_dir):
+def run_logged_build(jom, debug_dir, environment, artifact_dir):
+    build_log = debug_dir / "build.log"
+    log_file = build_log.open("w", encoding="utf-8")
+    try:
+        with log_file:
+            return run([jom, "-j8"], cwd=debug_dir, env=environment, stdout=log_file, stderr=subprocess.STDOUT)
+    finally:
+        try:
+            artifact_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(build_log, artifact_dir / build_log.name)
+        except OSError as error:
+            print(f"[windows-ci] could not preserve build log: {error}", flush=True)
+
+
+def build(source_dir, debug_dir, artifact_dir):
     require_env("TD_ENTERPRISE_EDITION_SIGNATURE_SALT")
     sync_source(source_dir)
     remove_build_directory(debug_dir)
@@ -792,11 +806,9 @@ def build(source_dir, debug_dir):
     environment["VSLANG"] = "1033"
     if run(configure, cwd=debug_dir, env=environment).returncode:
         fail("cmake failed")
-    build_log = debug_dir / "build.log"
-    with build_log.open("w", encoding="utf-8") as log_file:
-        build_result = run([jom, "-j8"], cwd=debug_dir, env=environment, stdout=log_file, stderr=subprocess.STDOUT)
+    build_result = run_logged_build(jom, debug_dir, environment, artifact_dir)
     if build_result.returncode:
-        tail(build_log, 300)
+        tail(debug_dir / "build.log", 300)
         fail(f"jom build failed with exit code {build_result.returncode}")
     for binary in BUILD_BINARIES:
         if not (debug_dir / "build" / "bin" / binary).exists():
@@ -1711,6 +1723,38 @@ def print_failure_summary(stage, message, debug_dir):
     print("\x1b[31m" + "=" * 80 + "\x1b[0m", flush=True)
 
 
+def is_log_link(path):
+    metadata = path.lstat()
+    return stat.S_ISLNK(metadata.st_mode) or bool(
+        getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def prune_windows_logs(root, current, *, apply=False, now=None):
+    cutoff = (time.time() if now is None else now) - 7 * 24 * 60 * 60
+    if not root.is_dir() or any(is_log_link(path) for path in (root, *root.parents)):
+        return
+    for candidate in root.iterdir():
+        if candidate == current or not re.fullmatch(r"PR-(?:local|\d+)-\d+-job-\d+", candidate.name):
+            continue
+        try:
+            if is_log_link(candidate) or not candidate.is_dir():
+                continue
+            pending = [candidate]
+            while pending:
+                path = pending.pop()
+                if is_log_link(path) or path.stat().st_mtime >= cutoff:
+                    break
+                if path.is_dir():
+                    pending.extend(path.iterdir())
+            else:
+                print(f"[windows-ci] {'remove' if apply else 'would remove'} expired logs: {candidate}", flush=True)
+                if apply:
+                    shutil.rmtree(candidate)
+        except OSError as error:
+            print(f"[windows-ci] log retention skipped {candidate}: {error}", flush=True)
+
+
 def main():
     # GitLab consumes UTF-8, while redirected Python stdout on Windows may
     # default to GBK. Failure logs can contain Unicode outside that code page.
@@ -1721,7 +1765,13 @@ def main():
     parser.add_argument("--source-dir", type=Path, default=Path(os.environ.get("WIN_TSDB_SRC", REPOSITORY_ROOT)))
     parser.add_argument("--debug-dir", type=Path, default=Path(os.environ.get("WIN_DEBUG_DIR", REPOSITORY_ROOT / "debug")))
     parser.add_argument("--ctest-dir", type=Path, default=Path(os.environ.get("WIN_CTEST_DIR", REPOSITORY_ROOT / "debug" / "source" / "taos-community")))
-    parser.add_argument("--log-dir", type=Path, default=Path(os.environ.get("WIN_LOG_DIR", REPOSITORY_ROOT / "ci-log")) / f"PR-{os.environ.get('PARENT_MR_IID', 'local')}-{os.environ.get('CI_PIPELINE_ID', 'local')}")
+    log_root = Path(os.environ.get("WIN_LOG_DIR", REPOSITORY_ROOT / "ci-log"))
+    pipeline = os.environ.get("CI_PIPELINE_ID", "local")
+    job = os.environ.get("CI_JOB_ID", "")
+    mr = os.environ.get("PARENT_MR_IID") or "local"
+    managed_logs = os.environ.get("GITLAB_CI") == "true" and pipeline.isdecimal() and job.isdecimal()
+    log_name = f"PR-{mr}-{pipeline}" + (f"-job-{job}" if managed_logs else "")
+    parser.add_argument("--log-dir", type=Path)
     parser.add_argument("--artifact-dir", type=Path, default=Path(os.environ.get("CI_PROJECT_DIR", REPOSITORY_ROOT)) / "ci-artifacts" / "windows")
     parser.add_argument("--skip-build", action="store_true", default=os.environ.get("WIN_SKIP_BUILD", "").lower() in {"1", "true", "yes"})
     parser.add_argument("--skip-ctest", action="store_true", default=os.environ.get("WIN_SKIP_CTEST", "").lower() in {"1", "true", "yes"})
@@ -1732,6 +1782,13 @@ def main():
     parser.add_argument("--case-filter", default=os.environ.get("WIN_CASE_FILTER", ""),
                         help="run only task lines containing this substring (diagnostics)")
     arguments = parser.parse_args()
+    if arguments.log_dir is None:
+        arguments.log_dir = log_root / log_name
+        if managed_logs:
+            try:
+                prune_windows_logs(log_root, arguments.log_dir, apply=os.environ.get("WIN_LOG_RETENTION_APPLY") == "1")
+            except OSError as error:
+                print(f"[windows-ci] log retention unavailable: {error}", flush=True)
     print_host_identity()
     result = 1
     ctest_result = 1
@@ -1749,7 +1806,7 @@ def main():
                 sync_source(arguments.source_dir)
             print("[windows-ci] build is skipped; reusing existing Windows build output")
         else:
-            build(arguments.source_dir, arguments.debug_dir)
+            build(arguments.source_dir, arguments.debug_dir, arguments.artifact_dir)
         tests_started = True
         stage = "packaging"
         packaging_test = arguments.source_dir / "source/taos-internal/packaging/tests/test_windows_mimalloc.py"
