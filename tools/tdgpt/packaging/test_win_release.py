@@ -138,7 +138,13 @@ def test_lite_installer_skips_model_wizard_and_forces_no_model_source():
     assert "if IsLiteBuild then\n    begin\n      UseResourcePackage := False;" in installer_template
     assert "ModelSource := 'none';" in installer_template
     assert "SetErrorFlag" not in installer_template
-    assert "MsgBox(MessageText, mbCriticalError, MB_OK);\n  ExitProcess(1);" in installer_template
+    failure_handler = installer_template.split("procedure ReportInstallFailure(", 1)[1].split(
+        "function GetCustomSetupExitCode", 1
+    )[0]
+    assert "MsgBox(MessageText, mbCriticalError, MB_OK);" in failure_handler
+    assert "PostInstallFailed := True;" in failure_handler
+    assert "ExitProcess" not in failure_handler
+    assert "if PostInstallFailed then\n    Result := 1\n  else\n    Result := 0;" in installer_template
 
 
 def test_lite_installer_waits_for_existing_service_and_file_unlocks():
