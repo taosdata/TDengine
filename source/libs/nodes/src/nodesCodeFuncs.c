@@ -7086,6 +7086,9 @@ static int32_t physiDynQueryCtrlNodeToJson(const void* pObj, SJson* pJson) {
         if (TSDB_CODE_SUCCESS == code) {
           code = nodeListToJson(pJson, jkDynQueryCtrlPhysiPlanScanCols, pNode->vtbScan.pScanCols);
         }
+        if (code == TSDB_CODE_SUCCESS && pNode->vtbScan.numValueCols) {
+          code = tjsonAddIntegerToObject(pJson, "NumValueCols", pNode->vtbScan.numValueCols);
+        }
         if (TSDB_CODE_SUCCESS == code) {
           code = nodeListToJson(pJson, jkDynQueryCtrlPhysiPlanOrgVgIds, pNode->vtbScan.pOrgVgIds);
         }
@@ -7214,6 +7217,9 @@ static int32_t jsonToPhysiDynQueryCtrlNode(const SJson* pJson, void* pObj) {
         }
         if (TSDB_CODE_SUCCESS == code) {
           code = jsonToNodeList(pJson, jkDynQueryCtrlPhysiPlanScanCols, &pNode->vtbScan.pScanCols);
+        }
+        if (code == TSDB_CODE_SUCCESS) {
+          code = tjsonGetIntValue(pJson, "NumValueCols", &pNode->vtbScan.numValueCols);
         }
         if (TSDB_CODE_SUCCESS == code) {
           code = jsonToNodeList(pJson, jkDynQueryCtrlPhysiPlanOrgVgIds, &pNode->vtbScan.pOrgVgIds);
@@ -11661,6 +11667,7 @@ static int32_t jsonToSetOperator(const SJson* pJson, void* pObj) {
 static const char* jkTimeRangeStart = "start";
 static const char* jkTimeRangeEnd = "end";
 static const char* jkTimeRangeNeedCalc = "NeedCalc";
+static const char* jkTimeRangeAlignCols = "AlignRangeCols";
 
 static int32_t timeRangeNodeToJson(const void* pObj, SJson* pJson) {
   const STimeRangeNode* pNode = (const STimeRangeNode*)pObj;
@@ -11671,6 +11678,9 @@ static int32_t timeRangeNodeToJson(const void* pObj, SJson* pJson) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddBoolToObject(pJson, jkTimeRangeNeedCalc, pNode->needCalc);
+  }
+  if (code == TSDB_CODE_SUCCESS && pNode->pAlignRangeCols) {
+    code = nodeListToJson(pJson, jkTimeRangeAlignCols, pNode->pAlignRangeCols);
   }
   return code;
 }
@@ -11684,6 +11694,9 @@ static int32_t jsonToTimeRangeNode(const SJson* pJson, void* pObj) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonGetBoolValue(pJson, jkTimeRangeNeedCalc, &pNode->needCalc);
+  }
+  if (code == TSDB_CODE_SUCCESS) {
+    code = jsonToNodeList(pJson, jkTimeRangeAlignCols, &pNode->pAlignRangeCols);
   }
   return code;
 }

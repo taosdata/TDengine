@@ -20068,7 +20068,7 @@ static void configureHistoryTimeAlign(NestedHistoryHarness& harness) {
 }
 
 TEST(StreamTimeAlignHistoryRound, SparseSeedReadsOnlyPagesInsideLongestRange) {
-  // Each page contains one retained row: a NULL target and a non-NULL unrelated column.
+  // Each page contains one row. Only the final case has a usable value on the first page.
   constexpr int64_t day = 86400000;
   struct Range {
     char    unit;
@@ -20076,12 +20076,11 @@ TEST(StreamTimeAlignHistoryRound, SparseSeedReadsOnlyPagesInsideLongestRange) {
     bool    bounded;
     int64_t pageStep;
     int     expectedPages;
+    bool    firstHasValue;
   };
-  const Range cases[] = {{'s', 2, true, 1000, 2},
-                         {'n', 0, true, day, 0},
-                         {'n', 1, true, day, 33},
-                         {'y', 1, true, day, 368},
-                         {'n', 1, false, day, 730}};
+  const Range cases[] = {{'s', 2, true, 1000, 2, false},   {'n', 0, true, day, 0, false},
+                         {'n', 1, true, day, 33, false},   {'y', 1, true, day, 368, false},
+                         {'n', 1, false, day, 730, false}, {'s', 2, true, 1000, 1, true}};
   for (const Range& range : cases) {
     SCOPED_TRACE(::testing::Message() << range.unit << range.amount << " bounded=" << range.bounded);
     NestedHistoryHarness harness;
@@ -20131,9 +20130,16 @@ TEST(StreamTimeAlignHistoryRound, SparseSeedReadsOnlyPagesInsideLongestRange) {
     ASSERT_TRUE(waiting);
     auto* attempt = harness.findPull(STRIGGER_PULL_TIME_ALIGN_DATA, session);
     ASSERT_NE(nullptr, attempt);
-    const auto floor = attempt->request.value().timeAlignDataReq.skey;
-    EXPECT_EQ(range.bounded ? first - range.expectedPages * range.pageStep : INT64_MIN, floor);
-    EXPECT_EQ(first - 1, attempt->request.value().timeAlignDataReq.ekey);
+    const auto& req = attempt->request.value().timeAlignDataReq;
+    ASSERT_EQ(2u, taosArrayGetSize(req.cids));
+    EXPECT_EQ(PRIMARYKEY_TIMESTAMP_COL_ID, *static_cast<const col_id_t*>(taosArrayGet(req.cids, 0)));
+    EXPECT_EQ(2, *static_cast<const col_id_t*>(taosArrayGet(req.cids, 1)));
+    EXPECT_EQ(int64_t{NestedHistoryHarness::kPhysicalUidA}, req.uid);
+    EXPECT_EQ(TSDB_ORDER_DESC, req.order);
+    const auto floor = req.skey;
+    const int  eligible = range.firstHasValue ? range.amount : range.expectedPages;
+    EXPECT_EQ(range.bounded ? first - eligible * range.pageStep : INT64_MIN, floor);
+    EXPECT_EQ(first - 1, req.ekey);
     int pages = 0;
     for (int64_t ts = first - range.pageStep; attempt && ts >= 0 && ts >= floor; ts -= range.pageStep) {
       ++pages;
@@ -20142,21 +20148,21 @@ TEST(StreamTimeAlignHistoryRound, SparseSeedReadsOnlyPagesInsideLongestRange) {
       auto* data = static_cast<SColumnInfoData*>(taosArrayGet(page->pDataBlock, 1));
       static_cast<SColumnInfoData*>(taosArrayGet(page->pDataBlock, 0))->info.colId = PRIMARYKEY_TIMESTAMP_COL_ID;
       data->info.colId = 2;
-      colDataSetNULL(data, 0);
+      if (!range.firstHasValue) colDataSetNULL(data, 0);
       const auto code = harness.respondAlignedSeed(*attempt, page, ts == 0 || ts - range.pageStep < floor);
       blockDataDestroy(page);
       ASSERT_EQ(0, code);
       attempt = harness.findPull(STRIGGER_PULL_TIME_ALIGN_DATA_NEXT, session);
     }
     RecordProperty(std::string("sparse_seed_pages_") + range.unit + std::to_string(range.amount) +
-                       (range.bounded ? "_limited" : "_unbounded"),
+                       (range.bounded ? "_limited" : "_unbounded") + (range.firstHasValue ? "_found" : ""),
                    pages);
     EXPECT_EQ(range.expectedPages, pages);
     EXPECT_EQ(nullptr, attempt);
     ASSERT_EQ(0, acquire());
     ASSERT_FALSE(waiting);
     ASSERT_NE(nullptr, seed);
-    EXPECT_FALSE(stTimeAlignSeedValue(seed, 2)->nonnull);
+    EXPECT_EQ(range.firstHasValue, stTimeAlignSeedValue(seed, 2)->nonnull);
   }
 }
 
@@ -20541,7 +20547,13 @@ TEST(StreamTimeAlignHistoryRound, InactiveChildInSameGroupDoesNotDelayActiveHist
   EXPECT_EQ(TSDB_ORDER_ASC, body->request.value().timeAlignDataReq.order);
   EXPECT_EQ(int64_t{NestedHistoryHarness::kPhysicalUidA}, body->request.value().timeAlignDataReq.uid);
   EXPECT_EQ(int64_t{NestedHistoryHarness::kPhysicalSuidA}, body->request.value().timeAlignDataReq.suid);
-  const uint64_t scan = body->request.value().timeAlignDataReq.scanId;
+  const auto& req = body->request.value().timeAlignDataReq;
+  ASSERT_GT(taosArrayGetSize(req.cids), 0u);
+  EXPECT_EQ(PRIMARYKEY_TIMESTAMP_COL_ID, *static_cast<const col_id_t*>(taosArrayGet(req.cids, 0)));
+  const auto     version = req.ver;
+  const auto     start = req.skey;
+  const auto     end = req.ekey;
+  const uint64_t scan = req.scanId;
   const uint64_t round = body->request.value().timeAlignDataReq.roundId;
   SRpcMsg        transport = {};
   transport.msgType = TDMT_STREAM_TRIGGER_PULL_RSP;
@@ -20557,6 +20569,9 @@ TEST(StreamTimeAlignHistoryRound, InactiveChildInSameGroupDoesNotDelayActiveHist
   EXPECT_EQ(round, harness.historyContext()->timeAlignRound);
   body = harness.findPull(STRIGGER_PULL_TIME_ALIGN_DATA, session);
   ASSERT_NE(nullptr, body);
+  EXPECT_EQ(version, body->request.value().timeAlignDataReq.ver);
+  EXPECT_EQ(start, body->request.value().timeAlignDataReq.skey);
+  EXPECT_EQ(end, body->request.value().timeAlignDataReq.ekey);
   EXPECT_EQ(scan, body->request.value().timeAlignDataReq.scanId);
   EXPECT_EQ(round, body->request.value().timeAlignDataReq.roundId);
   ASSERT_EQ(0, harness.respondNextEmpty(STRIGGER_PULL_TIME_ALIGN_DATA, session, TSDB_CODE_STREAM_NO_CONTEXT));

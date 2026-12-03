@@ -2229,6 +2229,7 @@ void nodesDestroyNode(SNode* pNode) {
       STimeRangeNode* pTimeRange = (STimeRangeNode*)pNode;
       nodesDestroyNode((SNode*)pTimeRange->pStart);
       nodesDestroyNode((SNode*)pTimeRange->pEnd);
+      nodesDestroyList(pTimeRange->pAlignRangeCols);
       break;
     }
     case QUERY_NODE_STREAM: {
