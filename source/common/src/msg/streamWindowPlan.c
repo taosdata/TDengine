@@ -97,6 +97,12 @@ static int32_t cloneTrigger(int8_t triggerType, const SStreamTrigger* pSrc, SStr
       pDst->stateWin.trueForType = pSrc->stateWin.trueForType;
       pDst->stateWin.trueForCount = pSrc->stateWin.trueForCount;
       pDst->stateWin.trueForDuration = pSrc->stateWin.trueForDuration;
+      pDst->stateWin.startTrueForType = pSrc->stateWin.startTrueForType;
+      pDst->stateWin.startTrueForCount = pSrc->stateWin.startTrueForCount;
+      pDst->stateWin.startTrueForDuration = pSrc->stateWin.startTrueForDuration;
+      pDst->stateWin.endTrueForType = pSrc->stateWin.endTrueForType;
+      pDst->stateWin.endTrueForCount = pSrc->stateWin.endTrueForCount;
+      pDst->stateWin.endTrueForDuration = pSrc->stateWin.endTrueForDuration;
       if (pSrc->stateWin.pSlotIds != NULL) {
         if (pSrc->stateWin.pSlotIds->elemSize != sizeof(int16_t)) return TSDB_CODE_INVALID_PARA;
         pDst->stateWin.pSlotIds = taosArrayDup(pSrc->stateWin.pSlotIds, NULL);
@@ -272,6 +278,12 @@ static bool hasTrueFor(const SStateWinTrigger* pTrigger) {
   return pTrigger->trueForType != 0 || pTrigger->trueForCount != 0 || pTrigger->trueForDuration != 0;
 }
 
+static bool hasStateStartEndTrueFor(const SStateWinTrigger* pTrigger) {
+  return pTrigger->startTrueForType != 0 || pTrigger->startTrueForCount != 0 ||
+         pTrigger->startTrueForDuration != 0 || pTrigger->endTrueForType != 0 ||
+         pTrigger->endTrueForCount != 0 || pTrigger->endTrueForDuration != 0;
+}
+
 static bool hasEventTrueFor(const SEventTrigger* pTrigger) {
   return pTrigger->trueForType != 0 || pTrigger->trueForCount != 0 || pTrigger->trueForDuration != 0 ||
          pTrigger->startTrueForType != 0 || pTrigger->startTrueForCount != 0 || pTrigger->startTrueForDuration != 0 ||
@@ -359,6 +371,7 @@ int32_t tValidateStreamWindowPlan(const SStreamWindowPlan* pPlan, const SStreamW
         break;
       case WINDOW_TYPE_STATE:
         hasStateCountEvent = true;
+        if (hasStateStartEndTrueFor(&pLayer->trigger.stateWin)) return TSDB_CODE_INVALID_PARA;
         if (!isLeaf && (pLayer->trigger.stateWin.extend != 1 || hasTrueFor(&pLayer->trigger.stateWin) ||
                         pLayer->trigger.stateWin.zeroth != NULL)) {
           return TSDB_CODE_INVALID_PARA;
@@ -404,6 +417,9 @@ int32_t tValidateStreamWindowPlan(const SStreamWindowPlan* pPlan, const SStreamW
 static bool sameStateTrigger(const SStateWinTrigger* left, const SStateWinTrigger* right) {
   return left->extend == right->extend && left->trueForType == right->trueForType &&
          left->trueForCount == right->trueForCount && left->trueForDuration == right->trueForDuration &&
+         left->startTrueForType == right->startTrueForType && left->startTrueForCount == right->startTrueForCount &&
+         left->startTrueForDuration == right->startTrueForDuration && left->endTrueForType == right->endTrueForType &&
+         left->endTrueForCount == right->endTrueForCount && left->endTrueForDuration == right->endTrueForDuration &&
          sameI16Array(left->pSlotIds, right->pSlotIds) && sameString(left->zeroth, right->zeroth) &&
          sameString(left->expr, right->expr);
 }

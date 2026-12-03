@@ -1422,6 +1422,7 @@ static int32_t stmtInitQueryParseContext(STscStmt* pStmt, SParseContext* pCtx) {
                           .pTransporter = pStmt->taos->pAppInfo->pTransporter,
                           .pStmtCb = NULL,
                           .pUser = pStmt->taos->user,
+                          .svrVer = pStmt->taos->sVer,
                           .setQueryFp = setQueryRequest,
                           .timezone = pStmt->taos->optionInfo.timezone,
                           .charsetCxt = charsetCxt,

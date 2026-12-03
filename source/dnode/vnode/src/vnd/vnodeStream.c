@@ -1862,7 +1862,7 @@ static int32_t qStreamModifyTableList(SStreamTriggerReaderInfo* sStreamReaderInf
     if (uid == NULL) {
       continue;
     }
-    STREAM_CHECK_RET_GOTO(qStreamRemoveTableList(&sStreamReaderInfo->tableList, *uid));
+    STREAM_CHECK_RET_GOTO(qStreamRemoveTableListAtVersion(&sStreamReaderInfo->tableList, *uid, version));
   }
 
   totalSize = tableListAdd == NULL ? 0 : taosArrayGetSize(tableListAdd);
@@ -1894,12 +1894,16 @@ static int32_t qStreamModifyTableList(SStreamTriggerReaderInfo* sStreamReaderInf
       goto end;
     }
     if (removedUidMap == NULL) {
-      STREAM_CHECK_RET_GOTO(qStreamRemoveTableList(&sStreamReaderInfo->tableList, info->uid));
+      STREAM_CHECK_RET_GOTO(qStreamRemoveTableListAtVersion(&sStreamReaderInfo->tableList, info->uid, version));
     } else if (tSimpleHashGet(removedUidMap, &info->uid, LONG_BYTES) == NULL) {
-      STREAM_CHECK_RET_GOTO(qStreamRemoveTableList(&sStreamReaderInfo->tableList, info->uid));
+      STREAM_CHECK_RET_GOTO(qStreamRemoveTableListAtVersion(&sStreamReaderInfo->tableList, info->uid, version));
       STREAM_CHECK_RET_GOTO(tSimpleHashPut(removedUidMap, &info->uid, LONG_BYTES, &info->uid, LONG_BYTES));
     }
     STREAM_CHECK_RET_GOTO(qStreamSetTableList(&sStreamReaderInfo->tableList, info->uid, info->groupId));
+    SArray* entries = sStreamReaderInfo->tableList.pTableList;
+    SStreamTableKeyInfo* table = taosArrayGetP(entries, taosArrayGetSize(entries) - 1);
+    STREAM_CHECK_NULL_GOTO(table, TSDB_CODE_INTERNAL_ERROR);
+    table->addedVersion = version;
   }
 
 end:
@@ -2108,12 +2112,28 @@ end:
   return code;
 }
 
-static SArray* getTableListForAlterSuperTable(SStreamTriggerReaderInfo* sStreamReaderInfo, SVAlterTbReq* pReq){
+static SArray* getTableListForAlterSuperTable(SStreamTriggerReaderInfo* sStreamReaderInfo, SVAlterTbReq* pReq,
+                                             bool stopAtFirst) {
   int32_t code = 0;
   int32_t lino = 0;
   void* pTask = sStreamReaderInfo->pTask;
   SArray* uidList = taosArrayInit(8, sizeof(tb_uid_t));
   STREAM_CHECK_NULL_GOTO(uidList, terrno);
+  if (stopAtFirst && sStreamReaderInfo->tableType == TD_CHILD_TABLE && taosArrayGetSize(pReq->tables) > 1) {
+    char sourceName[TSDB_TABLE_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
+    if (metaGetTableNameByUid(sStreamReaderInfo->pVnode, sStreamReaderInfo->uid, sourceName, 0) == 0) {
+      for (int32_t index = 0; index < taosArrayGetSize(pReq->tables); ++index) {
+        SUpdateTableTagVal* table = taosArrayGet(pReq->tables, index);
+        if (strlen(table->tbName) != varDataLen(sourceName) ||
+            memcmp(table->tbName, varDataVal(sourceName), varDataLen(sourceName)) != 0) continue;
+        uint64_t uid = 0;
+        if (checkAlter(sStreamReaderInfo, table->tbName, pReq->action, &uid) == 0 && uid == sStreamReaderInfo->uid) {
+          STREAM_CHECK_NULL_GOTO(taosArrayPush(uidList, &uid), terrno);
+          goto end;
+        }
+      }
+    }
+  }
   for (int32_t i = 0; i < taosArrayGetSize(pReq->tables); i++) {
     SUpdateTableTagVal *pTable = taosArrayGet(pReq->tables, i);
     uint64_t uid = 0;
@@ -2125,6 +2145,7 @@ static SArray* getTableListForAlterSuperTable(SStreamTriggerReaderInfo* sStreamR
     }
     STREAM_CHECK_RET_GOTO(code);
     STREAM_CHECK_NULL_GOTO(taosArrayPush(uidList, (const void *)&uid), terrno);
+    if (stopAtFirst && (sStreamReaderInfo->tableType != TD_CHILD_TABLE || uid == sStreamReaderInfo->uid)) break;
   }
 
 end:
@@ -2152,6 +2173,7 @@ static int32_t queueChangedGroupColRefresh(SStreamTriggerReaderInfo* pReader, SA
 
   for (int32_t i = 0; i < taosArrayGetSize(tableList); ++i) {
     STableKeyInfo* pInfo = taosArrayGet(tableList, i);
+    if (pInfo != NULL && pReader->tableType == TD_CHILD_TABLE && pInfo->uid != pReader->uid) continue;
     if (pInfo == NULL || taosHashGet(seenGids, &pInfo->groupId, sizeof(pInfo->groupId)) != NULL) {
       continue;
     }
@@ -2515,14 +2537,6 @@ static int32_t scanAlterTableNew(SStreamTriggerReaderInfo* sStreamReaderInfo, SS
   STREAM_CHECK_CONDITION_GOTO(req.action != TSDB_ALTER_TABLE_UPDATE_MULTI_TABLE_TAG_VAL && req.action != TSDB_ALTER_TABLE_UPDATE_CHILD_TABLE_TAG_VAL && 
     req.action != TSDB_ALTER_TABLE_ALTER_COLUMN_REF && req.action != TSDB_ALTER_TABLE_REMOVE_COLUMN_REF, TDB_CODE_SUCCESS);
 
-  if ((req.action == TSDB_ALTER_TABLE_UPDATE_MULTI_TABLE_TAG_VAL ||
-       req.action == TSDB_ALTER_TABLE_UPDATE_CHILD_TABLE_TAG_VAL) &&
-      sStreamReaderInfo->pendingGroupColRefresh != NULL && rsp->totalRows > 0) {
-    rsp->needReturn = true;
-    rsp->ver--;
-    goto end;
-  }
-
   uint64_t uid = 0;
   if (req.action == TSDB_ALTER_TABLE_ALTER_COLUMN_REF || req.action == TSDB_ALTER_TABLE_REMOVE_COLUMN_REF) {
     STREAM_CHECK_CONDITION_GOTO(!sStreamReaderInfo->isVtableStream, TDB_CODE_SUCCESS);
@@ -2534,8 +2548,16 @@ static int32_t scanAlterTableNew(SStreamTriggerReaderInfo* sStreamReaderInfo, SS
     }
     STREAM_CHECK_RET_GOTO(scanAlterTableColumnRef(sStreamReaderInfo, rsp, &req, uid, ver));
   } else if (req.action == TSDB_ALTER_TABLE_UPDATE_MULTI_TABLE_TAG_VAL) {
-    uidList = getTableListForAlterSuperTable(sStreamReaderInfo, &req);
+    bool splitPage = sStreamReaderInfo->pendingGroupColRefresh != NULL && rsp->totalRows > 0;
+    uidList = getTableListForAlterSuperTable(sStreamReaderInfo, &req, splitPage);
     STREAM_CHECK_NULL_GOTO(uidList, terrno);
+    if (taosArrayGetSize(uidList) == 0) goto end;
+    if (splitPage && (sStreamReaderInfo->tableType != TD_CHILD_TABLE ||
+                      *(tb_uid_t*)taosArrayGetLast(uidList) == sStreamReaderInfo->uid)) {
+      rsp->needReturn = true;
+      rsp->ver--;
+      goto end;
+    }
     // processTableList rewrites uidList with excluded tables. The returned
     // tableList already limits refreshes to the explicitly requested tables.
     STREAM_CHECK_RET_GOTO(scanAlterTableTagVal(sStreamReaderInfo, rsp, uidList, ver));
@@ -2544,6 +2566,11 @@ static int32_t scanAlterTableNew(SStreamTriggerReaderInfo* sStreamReaderInfo, SS
     if (code == TSDB_CODE_PAR_TABLE_NOT_EXIST || uid == 0) {
       ST_TASK_WLOG("stream reader scan alter suid table %s does not exist, %s uid:%" PRIu64, req.tbName, __func__, uid);
       code = 0;
+      goto end;
+    }
+    if (sStreamReaderInfo->pendingGroupColRefresh != NULL && rsp->totalRows > 0) {
+      rsp->needReturn = true;
+      rsp->ver--;
       goto end;
     }
     if (sStreamReaderInfo->pendingGroupColRefresh != NULL) {
@@ -2896,9 +2923,10 @@ end:
 }
 
 static bool shouldStopBeforeSubmitAfterTableChange(SStreamTriggerReaderInfo* sStreamReaderInfo,
-                                                   SSTriggerWalNewRsp*       rsp) {
-  return sStreamReaderInfo->isVtableStream && rsp->tableBlock != NULL &&
-         ((SSDataBlock*)rsp->tableBlock)->info.rows > 0;
+                                                   SSTriggerWalNewRsp* rsp, bool requireAllVersions) {
+  return (requireAllVersions && taosArrayGetSize(sStreamReaderInfo->pendingGroupColRefresh) > 0) ||
+         (sStreamReaderInfo->isVtableStream && rsp->tableBlock != NULL &&
+          ((SSDataBlock*)rsp->tableBlock)->info.rows > 0);
 }
 
 static STimeWindow getDbTimeRange(SVnode* pVnode) {
@@ -2921,7 +2949,7 @@ static bool walRecordUnavailable(int32_t code) {
 }
 
 static int32_t processWalVerMetaNew(SVnode* pVnode, SSTriggerWalNewRsp* rsp, SStreamTriggerReaderInfo* sStreamReaderInfo,
-                       int64_t ctime) {
+                       int64_t ctime, bool requireAllVersions) {
   int32_t code = 0;
   int32_t lino = 0;
   void* pTask = sStreamReaderInfo->pTask;
@@ -2930,6 +2958,8 @@ static int32_t processWalVerMetaNew(SVnode* pVnode, SSTriggerWalNewRsp* rsp, SSt
   STREAM_CHECK_NULL_GOTO(pWalReader, terrno);
 
 seek:
+  STREAM_CHECK_CONDITION_GOTO(requireAllVersions && rsp->ver < walGetFirstVer(pWalReader->pWal),
+                              TSDB_CODE_WAL_LOG_NOT_EXIST);
   // Decide normal end before reading: a concurrent append must not turn it into an error.
   if (rsp->ver == walGetLastVer(pWalReader->pWal) + 1) {
     rsp->verTime = taosGetTimestampUs();
@@ -2940,6 +2970,7 @@ seek:
   if (walRecordUnavailable(code)) {
     int64_t firstVer = walGetFirstVer(pWalReader->pWal);
     if (rsp->ver < firstVer) {
+      STREAM_CHECK_CONDITION_GOTO(requireAllVersions, TSDB_CODE_WAL_LOG_NOT_EXIST);
       rsp->ver = firstVer;
       walReadReset(pWalReader);
       goto seek;
@@ -2963,6 +2994,7 @@ seek:
     if (walRecordUnavailable(code)) {
       int64_t firstVer = walGetFirstVer(pWalReader->pWal);
       if (nextVer < firstVer) {
+        STREAM_CHECK_CONDITION_GOTO(requireAllVersions, TSDB_CODE_WAL_LOG_NOT_EXIST);
         // Keep rows already read; only the unread reclaimed versions are lost.
         rsp->ver = firstVer;
         walReadReset(pWalReader);
@@ -2986,7 +3018,7 @@ seek:
       TD_VID(pVnode), ver, walGetAppliedVer(pWalReader->pWal), TMSG_INFO(wCont->msgType), sStreamReaderInfo->deleteReCalc, sStreamReaderInfo->deleteOutTbl);
     if (wCont->msgType == TDMT_VND_SUBMIT) {
       // return when getting data if there are meta data in vtable scan
-      if (shouldStopBeforeSubmitAfterTableChange(sStreamReaderInfo, rsp)) {
+      if (shouldStopBeforeSubmitAfterTableChange(sStreamReaderInfo, rsp, requireAllVersions)) {
         rsp->ver--;
         break;
       }
@@ -3008,9 +3040,52 @@ end:
   return code;
 }
 
+static int32_t validateStreamTableMember(SMeta* meta, tb_uid_t uid, tb_uid_t suid) {
+  if (!metaHasPendingTxnEntries(meta)) return TSDB_CODE_SUCCESS;
+  tb_uid_t members[2] = {uid, suid};
+  for (int32_t index = 0; index < 2; ++index) {
+    if (members[index] == 0) continue;
+    void* pending = NULL;
+    int32_t pendingSize = 0;
+    int32_t code = tdbTbGet(meta->pTxnIdx, &members[index], sizeof(tb_uid_t), &pending, &pendingSize);
+    if (code == 0) {
+      if (pendingSize != sizeof(STxnIdxVal)) {
+        code = TSDB_CODE_FILE_CORRUPTED;
+      } else {
+        const STxnIdxVal* entry = pending;
+        if (entry->txnStatus == META_TXN_PRE_DROP &&
+            metaGetTxnMetaStatus(meta, entry->txnId) == TXN_META_COMMITTED) {
+          code = TSDB_CODE_PAR_TABLE_NOT_EXIST;
+        }
+      }
+    } else if (code == TSDB_CODE_NOT_FOUND) {
+      code = TSDB_CODE_SUCCESS;
+    }
+    tdbFree(pending);
+    TAOS_CHECK_RETURN(code);
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t readStreamTagEntry(SMetaReader* reader, int64_t version, tb_uid_t uid) {
+  SMeta* meta = reader->pMeta;
+  void* member = NULL;
+  int32_t memberSize = 0;
+  int32_t code = tdbTbGet(meta->pUidIdx, &uid, sizeof(uid), &member, &memberSize);
+  TAOS_CHECK_RETURN(code);
+  if (memberSize != sizeof(SUidIdxVal)) {
+    tdbFree(member);
+    return TSDB_CODE_FILE_CORRUPTED;
+  }
+  tb_uid_t suid = ((SUidIdxVal*)member)->suid;
+  tdbFree(member);
+  TAOS_CHECK_RETURN(validateStreamTableMember(meta, uid, suid));
+  return metaReaderGetTableEntryByVersionUid(reader, version, uid);
+}
+
 static int32_t cacheTagImpl(SVnode* pVnode, SHashObj* metaCache, SExprInfo* pExprInfo, int32_t numOfExpr,
                             SStorageAPI* api, uint64_t uid, int64_t version, bool atVersion, col_id_t colId,
-                            SRWLatch* lock) {
+                            SRWLatch* lock, bool strictVersion) {
   int32_t     code = 0;
   int32_t     lino = 0;
   SMetaReader mr = {0};
@@ -3043,10 +3118,15 @@ static int32_t cacheTagImpl(SVnode* pVnode, SHashObj* metaCache, SExprInfo* pExp
   }
   
   api->metaReaderFn.initReader(&mr, pVnode, META_READER_LOCK, &api->metaFn, 0);
-  code = atVersion ? api->metaReaderFn.getTableEntryByVersionUid(&mr, version, uid)
+  code = strictVersion ? readStreamTagEntry(&mr, version, uid)
+         : atVersion ? api->metaReaderFn.getTableEntryByVersionUid(&mr, version, uid)
                    : api->metaReaderFn.getEntryGetUidCache(&mr, uid);
+  int64_t appliedVersion = strictVersion && pVnode->pWal != NULL ? walGetAppliedVer(pVnode->pWal) : INT64_MAX;
   api->metaReaderFn.readerReleaseLock(&mr);
+  if (strictVersion && (code == TSDB_CODE_PAR_TABLE_NOT_EXIST || code == TSDB_CODE_TDB_TABLE_NOT_EXIST ||
+                        code == TSDB_CODE_NOT_FOUND)) code = TSDB_CODE_WAL_LOG_NOT_EXIST;
   STREAM_CHECK_RET_GOTO(code);
+  STREAM_CHECK_CONDITION_GOTO(strictVersion && mr.me.version > appliedVersion, TSDB_CODE_WAL_LOG_NOT_EXIST);
   
   for (int32_t j = 0; j < numOfExpr; ++j) {
     const SExprInfo* pExpr1 = &pExprInfo[j];
@@ -3118,12 +3198,33 @@ end:
 
 int32_t cacheTag(SVnode* pVnode, SHashObj* metaCache, SExprInfo* pExprInfo, int32_t numOfExpr, SStorageAPI* api,
                  uint64_t uid, col_id_t colId, SRWLatch* lock) {
-  return cacheTagImpl(pVnode, metaCache, pExprInfo, numOfExpr, api, uid, -1, false, colId, lock);
+  return cacheTagImpl(pVnode, metaCache, pExprInfo, numOfExpr, api, uid, -1, false, colId, lock, false);
 }
 
 static int32_t cacheTagAtVersion(SVnode* pVnode, SHashObj* metaCache, SExprInfo* pExprInfo, int32_t numOfExpr,
                                  SStorageAPI* api, uint64_t uid, int64_t version, col_id_t colId, SRWLatch* lock) {
-  return cacheTagImpl(pVnode, metaCache, pExprInfo, numOfExpr, api, uid, version, true, colId, lock);
+  return cacheTagImpl(pVnode, metaCache, pExprInfo, numOfExpr, api, uid, version, true, colId, lock, false);
+}
+
+static void freeStreamTagSnapshot(void* pData) {
+  SArray* tagCache = *(SArray**)pData;
+  taosArrayDestroyP(tagCache, taosMemFree);
+}
+
+static int64_t streamTagSnapshotDataBytes(const SStreamTriggerReaderInfo* reader, const SArray* tags) {
+  if (reader == NULL || tags == NULL) return 0;
+  int64_t bytes = sizeof(*tags) + (int64_t)tags->capacity * tags->elemSize;
+  int32_t count = TMIN(taosArrayGetSize(tags), reader->numOfExprTriggerTag);
+  for (int32_t index = 0; index < count; ++index) {
+    char* value = taosArrayGetP(tags, index);
+    if (value == NULL) continue;
+    const SExprInfo* expression = &reader->pExprInfoTriggerTag[index];
+    int32_t valueBytes = IS_VAR_DATA_TYPE(expression->base.resSchema.type)
+                             ? calcStrBytesByType(expression->base.resSchema.type, value)
+                             : expression->base.resSchema.bytes;
+    if (valueBytes > 0 && bytes <= INT64_MAX - valueBytes) bytes += valueBytes;
+  }
+  return bytes;
 }
 
 int32_t fillTag(SHashObj* metaCache, SExprInfo* pExprInfo, int32_t numOfExpr,
@@ -3191,7 +3292,7 @@ static int32_t processTag(SStreamTriggerReaderInfo* info, bool isCalc,
   ST_TASK_DLOG("%s start. rows:%" PRIu32 ",uid:%"PRIu64, __func__,  numOfRows, uid);
   
   SHashObj* metaCache = isCalc ? info->pTableMetaCacheCalc : info->pTableMetaCacheTrigger;
-  SExprInfo*   pExprInfo = isCalc ? info->pExprInfoCalcTag : info->pExprInfoTriggerTag; 
+  SExprInfo*   pExprInfo = isCalc ? info->pExprInfoCalcTag : info->pExprInfoTriggerTag;
   int32_t      numOfExpr = isCalc ? info->numOfExprCalcTag : info->numOfExprTriggerTag;
   
   code = fillTag(metaCache, pExprInfo, numOfExpr, uid, pBlock, currentRow, numOfRows, numOfBlocks, &info->lock);
@@ -3199,6 +3300,29 @@ static int32_t processTag(SStreamTriggerReaderInfo* info, bool isCalc,
 
 end:
   return code;
+}
+
+static int32_t processHistoryTriggerTag(SStreamTriggerReaderInfo* pReader, int64_t historyVersion,
+                                         SSDataBlock* pBlock, SHashObj** ppTags) {
+  if (historyVersion == 0) {
+    return processTag(pReader, false, pBlock->info.id.uid, pBlock, 0, pBlock->info.rows, 1);
+  }
+  if (pReader->numOfExprTriggerTag == 0) return TSDB_CODE_SUCCESS;
+  if (*ppTags == NULL) {
+    *ppTags = taosHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_NO_LOCK);
+    if (*ppTags == NULL) return terrno;
+    taosHashSetFreeFp(*ppTags, freeStreamTagSnapshot);
+  }
+  tb_uid_t uid = pBlock->info.id.uid;
+  if (taosHashGet(*ppTags, &uid, sizeof(uid)) == NULL) {
+    int64_t tagVersion = 0;
+    TAOS_CHECK_RETURN(vnodeGetStateHistoryTagVersion(pReader->pVnode, pReader, historyVersion, uid, &tagVersion));
+    TAOS_CHECK_RETURN(cacheTagImpl(pReader->pVnode, *ppTags, pReader->pExprInfoTriggerTag,
+                                  pReader->numOfExprTriggerTag, &pReader->storageApi, uid, tagVersion,
+                                  true, 0, NULL, true));
+  }
+  return fillTag(*ppTags, pReader->pExprInfoTriggerTag, pReader->numOfExprTriggerTag, uid,
+                 pBlock, 0, pBlock->info.rows, 1, &pReader->lock);
 }
 
 int32_t getRowRange(SColData* pCol, STimeWindow* window, int32_t* rowStart, int32_t* rowEnd, int32_t* nRows) {
@@ -3320,13 +3444,101 @@ end:
   return code;
 }
 
+static void freeWalTagVersions(void* pData) {
+  taosArrayDestroy(*(SArray**)pData);
+}
+
+static int32_t addWalTagVersionTable(SHashObj* pVersions, tb_uid_t uid) {
+  if (taosHashGet(pVersions, &uid, sizeof(uid)) != NULL) return TSDB_CODE_SUCCESS;
+  SArray* pHistory = taosArrayInit(2, sizeof(int64_t));
+  if (pHistory == NULL) return terrno;
+  int32_t code = taosHashPut(pVersions, &uid, sizeof(uid), &pHistory, sizeof(pHistory));
+  if (code != 0) taosArrayDestroy(pHistory);
+  return code;
+}
+
+static int32_t buildWalTagVersionHistory(SStreamTriggerReaderInfo* pReader, tb_uid_t uid,
+                                        int64_t minVersion, int64_t maxVersion, SHashObj** ppVersions) {
+  SHashObj* pVersions = taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);
+  if (pVersions == NULL) return terrno;
+  taosHashSetFreeFp(pVersions, freeWalTagVersions);
+  int32_t code = addWalTagVersionTable(pVersions, uid);
+  taosRLockLatch(&pReader->lock);
+  for (int32_t table = 0; code == 0 && table < taosArrayGetSize(pReader->tableList.pTableList); ++table) {
+    SStreamTableKeyInfo* pTable = taosArrayGetP(pReader->tableList.pTableList, table);
+    if (pTable != NULL) code = addWalTagVersionTable(pVersions, pTable->uid);
+  }
+  taosRUnLockLatch(&pReader->lock);
+  if (code == 0) {
+    code = metaGetTableVersionHistory(((SVnode*)pReader->pVnode)->pMeta, minVersion, maxVersion, pVersions);
+  }
+  if (code != 0) {
+    taosHashCleanup(pVersions);
+    return code;
+  }
+  *ppVersions = pVersions;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t vnodeGetWalTagVersion(SVnode* pVnode, SStreamTriggerReaderInfo* pReader, int64_t version,
+                              int64_t firstVersion, tb_uid_t uid, int64_t* pVersion) {
+  if (version < 0 || firstVersion < 0 || pVersion == NULL) return TSDB_CODE_INVALID_PARA;
+  SMetaInfo info = {0};
+  int32_t code = metaGetInfo(pVnode->pMeta, uid, &info, NULL);
+  if (code != 0) return code == TSDB_CODE_NOT_FOUND ? TSDB_CODE_PAR_TABLE_NOT_EXIST : code;
+  if (info.version <= version) {
+    *pVersion = info.version;
+    return TSDB_CODE_SUCCESS;
+  }
+  taosWLockLatch(&pReader->stateHistoryTagLock);
+  SArray** ppHistory = taosHashGet(pReader->pWalTagVersions, &uid, sizeof(uid));
+  int64_t generation = atomic_load_64(&pVnode->pMeta->tableEntryGen);
+  if (ppHistory == NULL || generation != pReader->walTagVersionGeneration ||
+      version < pReader->walTagMinVersion || version > pReader->walTagMaxVersion) {
+    int64_t minVersion = TMIN(firstVersion, version);
+    int64_t maxVersion = TMAX(version, atomic_load_64(&pVnode->state.applied));
+    SHashObj* pVersions = NULL;
+    code = buildWalTagVersionHistory(pReader, uid, minVersion, maxVersion, &pVersions);
+    if (code != 0) goto end;
+    taosHashCleanup(pReader->pWalTagVersions);
+    pReader->pWalTagVersions = pVersions;
+    pReader->walTagVersionDataBytes = 0;
+    SArray** history = taosHashIterate(pVersions, NULL);
+    while (history != NULL) {
+      pReader->walTagVersionDataBytes += sizeof(**history) + (int64_t)(*history)->capacity * (*history)->elemSize;
+      history = taosHashIterate(pVersions, history);
+    }
+    pReader->walTagMinVersion = minVersion;
+    pReader->walTagMaxVersion = maxVersion;
+    pReader->walTagVersionGeneration = generation;
+    ppHistory = taosHashGet(pVersions, &uid, sizeof(uid));
+  }
+  int32_t first = 0;
+  int32_t last = taosArrayGetSize(*ppHistory);
+  while (first < last) {
+    int32_t middle = first + (last - first) / 2;
+    int64_t candidate = *(int64_t*)taosArrayGet(*ppHistory, middle);
+    if (candidate > version) first = middle + 1;
+    else last = middle;
+  }
+  if (first == taosArrayGetSize(*ppHistory)) {
+    code = TSDB_CODE_PAR_TABLE_NOT_EXIST;
+  } else {
+    *pVersion = *(int64_t*)taosArrayGet(*ppHistory, first);
+  }
+end:
+  taosWUnLockLatch(&pReader->stateHistoryTagLock);
+  return code;
+}
+
 static int32_t finishWalDataTarget(SStreamTriggerReaderInfo* sStreamReaderInfo, SSTriggerWalNewRsp* rsp,
                                    SSHashObj* gidHash, SSDataBlock* pBlock, int64_t uid, int64_t ver,
                                    SWalDataTarget* target, WalMetaResult* walMeta, SStreamWalDataSlice* pSlice,
-                                   int32_t blockStart, int32_t numOfRows) {
+                                   int32_t blockStart, int32_t numOfRows, bool snapshotTags) {
   int32_t code = 0;
   int32_t lino = 0;
   void*   pTask = sStreamReaderInfo->pTask;
+  bool snapshotLocked = false;
 
   if (numOfRows <= 0) {
     ST_TASK_DLOG("%s no valid data in time range:skey %" PRId64 ", ekey %" PRId64 ", uid:%" PRId64 ", gid:%" PRIu64,
@@ -3335,7 +3547,76 @@ static int32_t finishWalDataTarget(SStreamTriggerReaderInfo* sStreamReaderInfo, 
   }
 
   if (!sStreamReaderInfo->isVtableStream) {
-    STREAM_CHECK_RET_GOTO(processTag(sStreamReaderInfo, rsp->isCalc, uid, pBlock, blockStart, numOfRows, 1));
+    if (snapshotTags && sStreamReaderInfo->numOfExprTriggerTag > 0) {
+      SVnode* pVnode = sStreamReaderInfo->pVnode;
+      int64_t generation = atomic_load_64(&pVnode->pMeta->tableEntryGen);
+      bool pendingTxn = metaHasPendingTxnEntries(pVnode->pMeta);
+      int64_t tagVersion = 0;
+      code = vnodeGetWalTagVersion(pVnode, sStreamReaderInfo, ver, walGetFirstVer(pVnode->pWal), uid, &tagVersion);
+      if (code == TSDB_CODE_PAR_TABLE_NOT_EXIST) code = TSDB_CODE_WAL_LOG_NOT_EXIST;
+      STREAM_CHECK_RET_GOTO(code);
+      taosWLockLatch(&sStreamReaderInfo->stateHistoryTagLock);
+      snapshotLocked = true;
+      if (sStreamReaderInfo->walTagSnapshotGeneration != generation) {
+        taosHashClear(sStreamReaderInfo->pWalTagSnapshots);
+        taosHashClear(sStreamReaderInfo->pWalTagSnapshotVersions);
+        sStreamReaderInfo->walTagSnapshotDataBytes = 0;
+        sStreamReaderInfo->walTagSnapshotGeneration = generation;
+      }
+      if (sStreamReaderInfo->pWalTagSnapshots == NULL) {
+        sStreamReaderInfo->pWalTagSnapshots =
+            taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_NO_LOCK);
+        STREAM_CHECK_NULL_GOTO(sStreamReaderInfo->pWalTagSnapshots, terrno);
+        taosHashSetFreeFp(sStreamReaderInfo->pWalTagSnapshots, freeStreamTagSnapshot);
+      }
+      if (sStreamReaderInfo->pWalTagSnapshotVersions == NULL) {
+        sStreamReaderInfo->pWalTagSnapshotVersions =
+            taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_NO_LOCK);
+        STREAM_CHECK_NULL_GOTO(sStreamReaderInfo->pWalTagSnapshotVersions, terrno);
+      }
+      const int64_t* cached = taosHashGet(sStreamReaderInfo->pWalTagSnapshotVersions, &uid, sizeof(uid));
+      if (pendingTxn || cached == NULL || cached[0] != tagVersion || ver < cached[1]) {
+        if (taosHashGet(sStreamReaderInfo->pWalTagSnapshots, &uid, sizeof(uid)) == NULL &&
+            (taosHashGetSize(sStreamReaderInfo->pWalTagSnapshots) >= 4096 ||
+             sStreamReaderInfo->walTagSnapshotDataBytes >= 64 * 1024 * 1024)) {
+          taosHashClear(sStreamReaderInfo->pWalTagSnapshots);
+          taosHashClear(sStreamReaderInfo->pWalTagSnapshotVersions);
+          sStreamReaderInfo->walTagSnapshotDataBytes = 0;
+        }
+        SArray** oldTags = taosHashGet(sStreamReaderInfo->pWalTagSnapshots, &uid, sizeof(uid));
+        if (oldTags != NULL) {
+          int64_t oldBytes = streamTagSnapshotDataBytes(sStreamReaderInfo, *oldTags);
+          sStreamReaderInfo->walTagSnapshotDataBytes = TMAX(0, sStreamReaderInfo->walTagSnapshotDataBytes - oldBytes);
+        }
+        taosHashRemove(sStreamReaderInfo->pWalTagSnapshotVersions, &uid, sizeof(uid));
+        taosHashRemove(sStreamReaderInfo->pWalTagSnapshots, &uid, sizeof(uid));
+        STREAM_CHECK_RET_GOTO(cacheTagImpl(sStreamReaderInfo->pVnode, sStreamReaderInfo->pWalTagSnapshots,
+                                              sStreamReaderInfo->pExprInfoTriggerTag,
+                                              sStreamReaderInfo->numOfExprTriggerTag,
+                                              &sStreamReaderInfo->storageApi, uid, tagVersion, true, 0, NULL, true));
+        SArray** newTags = taosHashGet(sStreamReaderInfo->pWalTagSnapshots, &uid, sizeof(uid));
+        if (newTags != NULL) {
+          sStreamReaderInfo->walTagSnapshotDataBytes += streamTagSnapshotDataBytes(sStreamReaderInfo, *newTags);
+        }
+        if (!pendingTxn && !metaHasPendingTxnEntries(pVnode->pMeta)) {
+          int64_t versions[2] = {tagVersion, ver};
+          STREAM_CHECK_RET_GOTO(taosHashPut(sStreamReaderInfo->pWalTagSnapshotVersions, &uid, sizeof(uid),
+                                           versions, sizeof(versions)));
+        }
+      }
+      STREAM_CHECK_RET_GOTO(fillTag(sStreamReaderInfo->pWalTagSnapshots, sStreamReaderInfo->pExprInfoTriggerTag,
+                                    sStreamReaderInfo->numOfExprTriggerTag, uid, pBlock, blockStart, numOfRows, 1,
+                                    &sStreamReaderInfo->lock));
+      if (sStreamReaderInfo->walTagSnapshotDataBytes > 64 * 1024 * 1024) {
+        taosHashClear(sStreamReaderInfo->pWalTagSnapshots);
+        taosHashClear(sStreamReaderInfo->pWalTagSnapshotVersions);
+        sStreamReaderInfo->walTagSnapshotDataBytes = 0;
+      }
+      taosWUnLockLatch(&sStreamReaderInfo->stateHistoryTagLock);
+      snapshotLocked = false;
+    } else {
+      STREAM_CHECK_RET_GOTO(processTag(sStreamReaderInfo, rsp->isCalc, uid, pBlock, blockStart, numOfRows, 1));
+    }
   }
 
   SColumnInfoData* pColData = taosArrayGetLast(pBlock->pDataBlock);
@@ -3355,11 +3636,13 @@ static int32_t finishWalDataTarget(SStreamTriggerReaderInfo* sStreamReaderInfo, 
   }
 
 end:
+  if (snapshotLocked) taosWUnLockLatch(&sStreamReaderInfo->stateHistoryTagLock);
   return code;
 }
 
 static int32_t scanSubmitTbData(SVnode* pVnode, SDecoder* pCoder, SStreamTriggerReaderInfo* sStreamReaderInfo,
-                                SSHashObj* ranges, SSHashObj* gidHash, SSTriggerWalNewRsp* rsp, int64_t ver) {
+                                SSHashObj* ranges, SSHashObj* gidHash, SSTriggerWalNewRsp* rsp, int64_t ver,
+                                bool snapshotTags) {
   int32_t       code = 0;
   int32_t       lino = 0;
   WalMetaResult walMeta = {0};
@@ -3560,7 +3843,7 @@ static int32_t scanSubmitTbData(SVnode* pVnode, SDecoder* pCoder, SStreamTrigger
       }
 
       STREAM_CHECK_RET_GOTO(finishWalDataTarget(sStreamReaderInfo, rsp, gidHash, pBlock, submitTbData.uid, ver, target,
-                                                &walMeta, pSlice, blockStart, numOfRows));
+                                                &walMeta, pSlice, blockStart, numOfRows, snapshotTags));
     }
   } else {
     uint64_t nRow = 0;
@@ -3664,7 +3947,7 @@ static int32_t scanSubmitTbData(SVnode* pVnode, SDecoder* pCoder, SStreamTrigger
       }
 
       STREAM_CHECK_RET_GOTO(finishWalDataTarget(sStreamReaderInfo, rsp, gidHash, pBlock, submitTbData.uid, ver, target,
-                                                &walMeta, pSlice, blockStart, numOfRows));
+                                                &walMeta, pSlice, blockStart, numOfRows, snapshotTags));
     }
   }
 
@@ -3677,7 +3960,7 @@ end:
   return code;
 }
 static int32_t scanSubmitData(SVnode* pVnode, SStreamTriggerReaderInfo* sStreamReaderInfo,
-  void* data, int32_t len, SSHashObj* ranges, SSTriggerWalNewRsp* rsp, int64_t ver) {
+  void* data, int32_t len, SSHashObj* ranges, SSTriggerWalNewRsp* rsp, int64_t ver, bool snapshotTags) {
   int32_t  code = 0;
   int32_t  lino = 0;
   SDecoder decoder = {0};
@@ -3702,7 +3985,8 @@ static int32_t scanSubmitData(SVnode* pVnode, SStreamTriggerReaderInfo* sStreamR
   }
 
   for (uint64_t i = 0; i < nSubmitTbData; i++) {
-    STREAM_CHECK_RET_GOTO(scanSubmitTbData(pVnode, &decoder, sStreamReaderInfo, ranges, gidHash, rsp, ver));
+    STREAM_CHECK_RET_GOTO(scanSubmitTbData(pVnode, &decoder, sStreamReaderInfo, ranges, gidHash, rsp, ver,
+                                           snapshotTags));
   }
 
   tEndDecode(&decoder);
@@ -3976,7 +4260,8 @@ static void filterIndexHash(SSHashObj* indexHash, SColumnInfoData* pRet){
 }
 
 static int32_t prepareIndexMetaData(SWalReader* pWalReader, SStreamTriggerReaderInfo* sStreamReaderInfo,
-                                    SSTriggerWalNewRsp* resultRsp, int64_t endVer) {
+                                    SSTriggerWalNewRsp* resultRsp, int64_t endVer,
+                                    bool requireAllVersions) {
   int32_t      code = 0;
   int32_t      lino = 0;
   void* pTask = sStreamReaderInfo->pTask;
@@ -3989,6 +4274,7 @@ static int32_t prepareIndexMetaData(SWalReader* pWalReader, SStreamTriggerReader
   if (walRecordUnavailable(code)) {
     int64_t first = walGetFirstVer(pWalReader->pWal);
     if (resultRsp->ver < first) {
+      STREAM_CHECK_CONDITION_GOTO(requireAllVersions, TSDB_CODE_WAL_LOG_NOT_EXIST);
       resultRsp->ver = endVer > 0 ? TMIN(first, endVer) : first;
       resultRsp->verTime = 0;
       code = TSDB_CODE_SUCCESS;
@@ -4019,7 +4305,7 @@ static int32_t prepareIndexMetaData(SWalReader* pWalReader, SStreamTriggerReader
       ver, TMSG_INFO(wCont->msgType), sStreamReaderInfo->deleteReCalc, sStreamReaderInfo->deleteOutTbl, len);
     if (wCont->msgType == TDMT_VND_SUBMIT) {
       // return when getting data if there are meta data in vtable scan
-      if (shouldStopBeforeSubmitAfterTableChange(sStreamReaderInfo, resultRsp)) {
+      if (shouldStopBeforeSubmitAfterTableChange(sStreamReaderInfo, resultRsp, requireAllVersions)) {
         resultRsp->ver--;
         break;
       }
@@ -4072,13 +4358,23 @@ end:
   return code;
 }
 
-static int32_t filterData(SSTriggerWalNewRsp* resultRsp, SFilterInfo* filter) {
+static int32_t filterReaderBlock(SStreamTriggerReaderInfo* pReader, SSDataBlock* pBlock,
+                                 SColumnInfoData** ppRet) {
+  if (pReader->pFilterInfo == NULL || pBlock->info.rows == 0) return TSDB_CODE_SUCCESS;
+  // qStreamFilter rebinds columns in the shared filter before evaluating them.
+  taosWLockLatch(&pReader->lock);
+  int32_t code = qStreamFilter(pBlock, pReader->pFilterInfo, ppRet);
+  taosWUnLockLatch(&pReader->lock);
+  return code;
+}
+
+static int32_t filterData(SSTriggerWalNewRsp* resultRsp, SStreamTriggerReaderInfo* pReader) {
   int32_t      code = 0;
   int32_t       lino = 0;
   SColumnInfoData* pRet = NULL;
 
   int64_t totalRows = ((SSDataBlock*)resultRsp->dataBlock)->info.rows;
-  STREAM_CHECK_RET_GOTO(qStreamFilter(((SSDataBlock*)resultRsp->dataBlock), filter, &pRet));
+  STREAM_CHECK_RET_GOTO(filterReaderBlock(pReader, (SSDataBlock*)resultRsp->dataBlock, &pRet));
 
   if (((SSDataBlock*)resultRsp->dataBlock)->info.rows < totalRows) {
     filterIndexHash(resultRsp->indexHash, pRet);
@@ -4091,7 +4387,8 @@ end:
 }
 
 static int32_t processWalVerMetaDataNew(SVnode* pVnode, SStreamTriggerReaderInfo* sStreamReaderInfo,
-                                        SSTriggerWalNewRsp* resultRsp, int64_t endVer) {
+                                        SSTriggerWalNewRsp* resultRsp, int64_t endVer,
+                                        bool requireAllVersions) {
   int32_t      code = 0;
   int32_t      lino = 0;
   void* pTask = sStreamReaderInfo->pTask;
@@ -4101,7 +4398,10 @@ static int32_t processWalVerMetaDataNew(SVnode* pVnode, SStreamTriggerReaderInfo
   blockDataEmpty(resultRsp->dataBlock);
   blockDataEmpty(resultRsp->metaBlock);
   int64_t lastVer = resultRsp->ver;
-  STREAM_CHECK_RET_GOTO(prepareIndexMetaData(pWalReader, sStreamReaderInfo, resultRsp, endVer));
+  STREAM_CHECK_CONDITION_GOTO(requireAllVersions && resultRsp->ver < walGetFirstVer(pWalReader->pWal),
+                              TSDB_CODE_WAL_LOG_NOT_EXIST);
+  STREAM_CHECK_RET_GOTO(prepareIndexMetaData(pWalReader, sStreamReaderInfo, resultRsp, endVer,
+                                              requireAllVersions));
   STREAM_CHECK_CONDITION_GOTO(resultRsp->totalRows == 0, TDB_CODE_SUCCESS);
 
   buildIndexHash(resultRsp->indexHash, pTask);
@@ -4117,11 +4417,12 @@ static int32_t processWalVerMetaDataNew(SVnode* pVnode, SStreamTriggerReaderInfo
     void*   pBody = POINTER_SHIFT(walContBody(wCont), sizeof(SSubmitReq2Msg));
     int32_t bodyLen = walContBodyLen(wCont) - sizeof(SSubmitReq2Msg);
     ST_TASK_DLOG("process wal ver:%" PRId64 ", type:%d, bodyLen:%d", wCont->version, wCont->msgType, bodyLen);
-    STREAM_CHECK_RET_GOTO(scanSubmitData(pVnode, sStreamReaderInfo, pBody, bodyLen, NULL, resultRsp, wCont->version));
+    STREAM_CHECK_RET_GOTO(scanSubmitData(pVnode, sStreamReaderInfo, pBody, bodyLen, NULL, resultRsp, wCont->version,
+                                         requireAllVersions && !sStreamReaderInfo->isVtableStream));
   }
 
   int32_t metaRows = resultRsp->totalRows - ((SSDataBlock*)resultRsp->dataBlock)->info.rows;
-  STREAM_CHECK_RET_GOTO(filterData(resultRsp, sStreamReaderInfo->pFilterInfo));
+  STREAM_CHECK_RET_GOTO(filterData(resultRsp, sStreamReaderInfo));
   resultRsp->totalRows = ((SSDataBlock*)resultRsp->dataBlock)->info.rows + metaRows;
 
 end:
@@ -4207,21 +4508,22 @@ static void alignTimeAlignWal(SSTriggerWalNewRsp* rsp, STimeAlignClock clock) {
   alignTimeAlignRows(rsp->dataBlock, clock);
 }
 
-static int32_t processWalVerDataNew(SVnode* pVnode, SStreamTriggerReaderInfo* sStreamReaderInfo, 
-                                    SArray* versions, SSHashObj* ranges, SSTriggerWalNewRsp* rsp) {
+static int32_t processWalVerDataWithReader(SVnode* pVnode, SStreamTriggerReaderInfo* sStreamReaderInfo,
+                                    SArray* versions, SSHashObj* ranges, SSTriggerWalNewRsp* rsp,
+                                    bool requireAllVersions, bool snapshotTags, SWalReader* retainedReader) {
   int32_t      code = 0;
   int32_t      lino = 0;
   int64_t      firstVer = walGetFirstVer(pVnode->pWal);
   int64_t      readVer = firstVer;
   STimeAlignClock clock = timeAlignClock(pVnode, sStreamReaderInfo);
-  if (clock.scale != 1) {
+  if (retainedReader == NULL && clock.scale != 1) {
     int32_t      iter = 0;
     STimeWindow* window = NULL;
     while ((window = tSimpleHashIterate(ranges, window, &iter))) *window = physicalTimeAlignWindow(*window, clock);
   }
 
   void* pTask = sStreamReaderInfo->pTask;
-  SWalReader* pWalReader = walOpenReader(pVnode->pWal, 0);
+  SWalReader* pWalReader = retainedReader != NULL ? retainedReader : walOpenReader(pVnode->pWal, 0);
   STREAM_CHECK_NULL_GOTO(pWalReader, terrno);
   
   if (taosArrayGetSize(versions) > 0) {
@@ -4229,6 +4531,12 @@ static int32_t processWalVerDataNew(SVnode* pVnode, SStreamTriggerReaderInfo* sS
   }
 
 retry:
+  if (requireAllVersions) {
+    for (int32_t i = 0; i < taosArrayGetSize(versions); ++i) {
+      int64_t *pVer = taosArrayGet(versions, i);
+      STREAM_CHECK_CONDITION_GOTO(pVer == NULL || *pVer < firstVer, TSDB_CODE_WAL_LOG_NOT_EXIST);
+    }
+  }
   // Use one retention boundary for both passes so the slice sizes match the rows.
   STREAM_CHECK_RET_GOTO(prepareIndexData(pWalReader, sStreamReaderInfo, versions, ranges, rsp, firstVer, &readVer));
   STREAM_CHECK_CONDITION_GOTO(rsp->totalRows == 0, TDB_CODE_SUCCESS);
@@ -4247,7 +4555,7 @@ retry:
     readVer = *ver;
     STREAM_CHECK_RET_GOTO(walFetchHead(pWalReader, *ver));
     if(pWalReader->pHead->head.msgType != TDMT_VND_SUBMIT) {
-      TAOS_CHECK_RETURN(walSkipFetchBody(pWalReader));
+      STREAM_CHECK_RET_GOTO(walSkipFetchBody(pWalReader));
       continue;
     }
     STREAM_CHECK_RET_GOTO(walFetchBody(pWalReader));
@@ -4255,16 +4563,17 @@ retry:
     void*   pBody = POINTER_SHIFT(walContBody(wCont), sizeof(SSubmitReq2Msg));
     int32_t bodyLen = walContBodyLen(wCont) - sizeof(SSubmitReq2Msg);
 
-    STREAM_CHECK_RET_GOTO(scanSubmitData(pVnode, sStreamReaderInfo, pBody, bodyLen, ranges, rsp, wCont->version));
+    STREAM_CHECK_RET_GOTO(scanSubmitData(pVnode, sStreamReaderInfo, pBody, bodyLen, ranges, rsp, wCont->version,
+                                         snapshotTags));
   }
   // printDataBlock(rsp->dataBlock, __func__, "processWalVerDataNew");
-  STREAM_CHECK_RET_GOTO(filterData(rsp, sStreamReaderInfo->pFilterInfo));
+  STREAM_CHECK_RET_GOTO(filterData(rsp, sStreamReaderInfo));
   rsp->totalRows = ((SSDataBlock*)rsp->dataBlock)->info.rows;
 
 end:
   if (walRecordUnavailable(code)) {
     int64_t retainedVer = walGetFirstVer(pVnode->pWal);
-    if (pWalReader != NULL && retainedVer > firstVer && readVer < retainedVer) {
+    if (!requireAllVersions && pWalReader != NULL && retainedVer > firstVer && readVer < retainedVer) {
       // Retention can remove a segment during either pass. Discard the partial
       // result and rebuild it from the remaining requested versions.
       ST_TASK_DLOG("vgId:%d WAL retention advanced from:%" PRId64 " to:%" PRId64 ", restart data read at:%" PRId64,
@@ -4282,8 +4591,14 @@ end:
   }
   ST_TASK_DLOG("vgId:%d %s end, get result totalRows:%d, process:%" PRId64 "/%" PRId64, TD_VID(pVnode), __func__,
                rsp->totalRows, rsp->ver, walGetAppliedVer(pVnode->pWal));
-  walCloseReader(pWalReader);
+  if (retainedReader == NULL) walCloseReader(pWalReader);
   return code;
+}
+
+static int32_t processWalVerDataNew(SVnode* pVnode, SStreamTriggerReaderInfo* reader,
+                                    SArray* versions, SSHashObj* ranges, SSTriggerWalNewRsp* rsp,
+                                    bool requireAllVersions, bool snapshotTags) {
+  return processWalVerDataWithReader(pVnode, reader, versions, ranges, rsp, requireAllVersions, snapshotTags, NULL);
 }
 
 typedef struct {
@@ -5132,6 +5447,7 @@ static int32_t vnodeProcessStreamSetTableReq(SVnode* pVnode, SRpcMsg* pMsg, SSTr
       &blocks[0]));
   STREAM_CHECK_RET_GOTO(buildPhysicalWalBlock(sStreamReaderInfo->calcBlock, req->setTableReq.physicalAliases[1],
                                               req->setTableReq.physicalWidths[1], false, false, &blocks[1]));
+  STREAM_CHECK_NULL_GOTO(req->setTableReq.uidInfoCalc, TSDB_CODE_INVALID_PARA);
   atomic_store_8(&sStreamReaderInfo->vTableReady, 0);
   TSWAP(blocks[0], sStreamReaderInfo->extendedWalBlock[0]);
   TSWAP(blocks[1], sStreamReaderInfo->extendedWalBlock[1]);
@@ -5300,7 +5616,23 @@ static int32_t vnodeProcessStreamTsdbMetaReq(SVnode* pVnode, SRpcMsg* pMsg, SSTr
   bool                    expandRollupMeta = snapshotRollupMeta && req->tsdbMetaReq.gid == 0;
 
   if (req->base.type == STRIGGER_PULL_TSDB_META) {
-    STREAM_CHECK_RET_GOTO(qStreamGetTableList(sStreamReaderInfo, req->tsdbMetaReq.gid, &pList, &pNum));
+    if (req->tsdbMetaReq.uids != NULL) {
+      STREAM_CHECK_CONDITION_GOTO(!sStreamReaderInfo->isVtableStream, TSDB_CODE_INVALID_MSG);
+      int32_t count = taosArrayGetSize(req->tsdbMetaReq.uids);
+      pList = taosMemoryCalloc(TMAX(count, 1), sizeof(*pList));
+      STREAM_CHECK_NULL_GOTO(pList, terrno);
+      taosRLockLatch(&sStreamReaderInfo->lock);
+      for (int32_t index = 0; index < count; ++index) {
+        const int64_t* uid = taosArrayGet(req->tsdbMetaReq.uids, index);
+        const SStreamTableMapElement* entry = taosHashGet(sStreamReaderInfo->vSetTableList.uIdMap, uid, sizeof(*uid));
+        if (entry != NULL && entry->table != NULL && !entry->table->markedDeleted) {
+          pList[pNum++] = (STableKeyInfo){.uid = *uid, .groupId = entry->table->groupId};
+        }
+      }
+      taosRUnLockLatch(&sStreamReaderInfo->lock);
+    } else {
+      STREAM_CHECK_RET_GOTO(qStreamGetTableList(sStreamReaderInfo, req->tsdbMetaReq.gid, &pList, &pNum));
+    }
     STableKeyInfo* pCreateList = pList;
     int32_t        createNum = pNum;
     int64_t        suid = sStreamReaderInfo->suid;
@@ -5435,6 +5767,7 @@ static int32_t vnodeProcessStreamTsdbTsDataReqNonVTable(SVnode* pVnode, SRpcMsg*
   void*                   buf = NULL;
   size_t                  size = 0;
   SSDataBlock*            pBlockRes = NULL;
+  SHashObj*               pHistoryTags = NULL;
 
   void* pTask = sStreamReaderInfo->pTask;
   ST_TASK_DLOG("vgId:%d %s start, ver:%" PRId64 ",skey:%" PRId64 ",ekey:%" PRId64 ",uid:%" PRId64 ",suid:%" PRId64,
@@ -5463,10 +5796,11 @@ static int32_t vnodeProcessStreamTsdbTsDataReqNonVTable(SVnode* pVnode, SRpcMsg*
     SSDataBlock* pBlock = NULL;
     STREAM_CHECK_RET_GOTO(getTableData(pTaskInner, &pBlock));
     if (pBlock != NULL && pBlock->info.rows > 0) {
-      STREAM_CHECK_RET_GOTO(processTag(sStreamReaderInfo, false, pBlock->info.id.uid, pBlock, 0, pBlock->info.rows, 1));
+      STREAM_CHECK_RET_GOTO(processHistoryTriggerTag(sStreamReaderInfo, req->tsdbTsDataReq.historyTagVersion,
+                                                      pBlock, &pHistoryTags));
     }
 
-    STREAM_CHECK_RET_GOTO(qStreamFilter(pBlock, sStreamReaderInfo->pFilterInfo, NULL));
+    STREAM_CHECK_RET_GOTO(filterReaderBlock(sStreamReaderInfo, pBlock, NULL));
     STREAM_CHECK_RET_GOTO(blockDataMerge(pTaskInner->pResBlockDst, pBlock));
     ST_TASK_DLOG("vgId:%d %s get  skey:%" PRId64 ", eksy:%" PRId64 ", uid:%" PRId64 ", gId:%" PRIu64 ", rows:%" PRId64,
                  TD_VID(pVnode), __func__, pTaskInner->pResBlock->info.window.skey,
@@ -5491,6 +5825,7 @@ end:
   sendTriggerPullRsp(pMsg, sStreamReaderInfo, buf, size, code, pRspStats);
   blockDataDestroy(pBlockRes);
 
+  taosHashCleanup(pHistoryTags);
   releaseStreamTask(&pTaskInner);
   return code;
 }
@@ -5555,6 +5890,7 @@ static int32_t vnodeProcessStreamTsdbTriggerDataReq(SVnode* pVnode, SRpcMsg* pMs
   STableKeyInfo* pList = NULL;
   SArray*        pResList = NULL;
   SSDataBlock*   pBlockTmp = NULL;
+  SHashObj*      pHistoryTags = NULL;
 
   SStreamReaderTaskInner* pTaskInner = NULL;
   void* pTask = sStreamReaderInfo->pTask;
@@ -5594,9 +5930,9 @@ static int32_t vnodeProcessStreamTsdbTriggerDataReq(SVnode* pVnode, SRpcMsg* pMs
     STREAM_CHECK_RET_GOTO(getTableData(pTaskInner, &pBlock));
     if (pBlock != NULL && pBlock->info.rows > 0) {
       STREAM_CHECK_RET_GOTO(
-        processTag(sStreamReaderInfo, false, pBlock->info.id.uid, pBlock, 0, pBlock->info.rows, 1));
+        processHistoryTriggerTag(sStreamReaderInfo, req->tsdbTriggerDataReq.historyTagVersion, pBlock, &pHistoryTags));
     }
-    STREAM_CHECK_RET_GOTO(qStreamFilter(pBlock, sStreamReaderInfo->pFilterInfo, NULL));
+    STREAM_CHECK_RET_GOTO(filterReaderBlock(sStreamReaderInfo, pBlock, NULL));
     // STREAM_CHECK_RET_GOTO(blockDataMerge(pTaskInner->pResBlockDst, pBlock));
     ST_TASK_DLOG("vgId:%d %s get result rows:%" PRId64, TD_VID(pVnode), __func__, pBlock->info.rows);
     STREAM_CHECK_RET_GOTO(createOneDataBlock(pBlock, true, &pBlockTmp));
@@ -5624,6 +5960,7 @@ end:
   taosMemoryFree(pList);
   blockDataDestroy(pBlockTmp);
   taosArrayDestroyP(pResList, (FDelete)blockDataDestroy);
+  taosHashCleanup(pHistoryTags);
   return code;
 }
 
@@ -5636,6 +5973,7 @@ static int32_t vnodeProcessStreamTsdbCalcDataReq(SVnode* pVnode, SRpcMsg* pMsg, 
   size_t  size = 0;
   SSDataBlock*   pBlockRes = NULL;
   STableKeyInfo* pList = NULL;
+  SHashObj* pHistoryTags = NULL;
 
 
   void* pTask = sStreamReaderInfo->pTask;
@@ -5674,10 +6012,11 @@ static int32_t vnodeProcessStreamTsdbCalcDataReq(SVnode* pVnode, SRpcMsg* pMsg, 
 
     SSDataBlock* pBlock = NULL;
     STREAM_CHECK_RET_GOTO(getTableData(pTaskInner, &pBlock));
-    if (pBlock != NULL && pBlock->info.rows > 0 && sStreamReaderInfo->numOfExprTriggerTag > 0) {
-      STREAM_CHECK_RET_GOTO(processTag(sStreamReaderInfo, false, pBlock->info.id.uid, pBlock, 0, pBlock->info.rows, 1));
+    if (pBlock != NULL && pBlock->info.rows > 0) {
+      STREAM_CHECK_RET_GOTO(processHistoryTriggerTag(sStreamReaderInfo, req->tsdbCalcDataReq.historyTagVersion,
+                                                      pBlock, &pHistoryTags));
     }
-    STREAM_CHECK_RET_GOTO(qStreamFilter(pBlock, sStreamReaderInfo->pFilterInfo, NULL));
+    STREAM_CHECK_RET_GOTO(filterReaderBlock(sStreamReaderInfo, pBlock, NULL));
     STREAM_CHECK_RET_GOTO(blockDataMerge(pTaskInner->pResBlockDst, pBlock));
     if (pTaskInner->pResBlockDst->info.rows >= STREAM_RETURN_ROWS_NUM) {
       break;
@@ -5702,6 +6041,7 @@ end:
   sendTriggerPullRsp(pMsg, sStreamReaderInfo, buf, size, code, pRspStats);
   blockDataDestroy(pBlockRes);
   taosMemoryFree(pList);
+  taosHashCleanup(pHistoryTags);
   return code;
 }
 
@@ -5904,6 +6244,7 @@ typedef struct {
   uint64_t                requestId;
   ESTriggerPullType       type;
   size_t                  sourceIndex;
+  SArray*                 uids;
   SStreamReaderTaskInner* cursor;
   SSDataBlock*            page;
   int32_t                 error;
@@ -5945,6 +6286,7 @@ static void freeTimeAlignRound(void* ptr) {
   tSimpleHashCleanup(round->rangeSelections);
   releaseStreamTask(&round->meta.cursor);
   blockDataDestroy(round->meta.page);
+  taosArrayDestroy(round->meta.uids);
   taosArrayDestroyEx(round->sources, freeTimeAlignRoundSource);
   taosArrayDestroy(round->lastTs);
 }
@@ -6443,6 +6785,14 @@ static int32_t readTimeAlignMetaPage(SVnode* vnode, SStreamTriggerReaderInfo* re
   if (opening &&
       (req->gid || req->order != TSDB_ORDER_ASC || req->startTime > req->endTime || req->ver != round->maxVer))
     return TSDB_CODE_INVALID_MSG;
+  if (req->requestId == scan->requestId || !opening) {
+    if ((req->uids == NULL) != (scan->uids == NULL) ||
+        taosArrayGetSize(req->uids) != taosArrayGetSize(scan->uids) ||
+        (taosArrayGetSize(req->uids) > 0 &&
+         memcmp(TARRAY_DATA(req->uids), TARRAY_DATA(scan->uids), taosArrayGetSize(req->uids) * sizeof(int64_t)))) {
+      return TSDB_CODE_INVALID_MSG;
+    }
+  }
   if (req->requestId == scan->requestId) {
     if (req->base.type != scan->type ||
         (opening && (req->startTime != scan->window.skey || req->endTime != scan->window.ekey)))
@@ -6450,6 +6800,10 @@ static int32_t readTimeAlignMetaPage(SVnode* vnode, SStreamTriggerReaderInfo* re
     return scan->error;
   }
   if (opening) {
+    SArray* selected = req->uids != NULL ? taosArrayDup(req->uids, NULL) : NULL;
+    if (req->uids != NULL && selected == NULL) return terrno;
+    taosArrayDestroy(scan->uids);
+    scan->uids = selected;
     releaseStreamTask(&scan->cursor);
     scan->cursor = NULL;
     scan->sourceIndex = 0;
@@ -6468,9 +6822,20 @@ static int32_t readTimeAlignMetaPage(SVnode* vnode, SStreamTriggerReaderInfo* re
   if (!scan->page) TAOS_CHECK_EXIT(createBlockForTsdbMeta(&scan->page, true, false));
   blockDataCleanup(scan->page);
   if (round->maxVer < 0 || raw.skey > raw.ekey) goto _exit;
-  while (scan->page->info.rows < STREAM_RETURN_ROWS_NUM && scan->sourceIndex < taosArrayGetSize(round->sources)) {
+  size_t sourceCount = taosArrayGetSize(scan->uids != NULL ? scan->uids : round->sources);
+  while (scan->page->info.rows < STREAM_RETURN_ROWS_NUM && scan->sourceIndex < sourceCount) {
     if (atomic_load_32(&round->released)) TAOS_CHECK_EXIT(TSDB_CODE_STREAM_EXEC_CANCELLED);
-    STimeAlignRoundSource* source = taosArrayGet(round->sources, scan->sourceIndex);
+    STimeAlignRoundSource* source = NULL;
+    if (scan->uids != NULL) {
+      STimeAlignRoundSource key = {.uid = *(int64_t*)taosArrayGet(scan->uids, scan->sourceIndex)};
+      source = taosArraySearch(round->sources, &key, compareTimeAlignRoundSources, TD_EQ);
+    } else {
+      source = taosArrayGet(round->sources, scan->sourceIndex);
+    }
+    if (source == NULL) {
+      ++scan->sourceIndex;
+      continue;
+    }
     if (!scan->cursor) {
       if (!raw.cids) {
         raw.cids = taosArrayInit(1, sizeof(tsId));
@@ -6791,7 +7156,7 @@ static int32_t ensurePendingGroupColRefresh(SStreamTriggerReaderInfo* pReader) {
 }
 
 static int32_t appendWalMetaGroupColInfo(SStreamTriggerReaderInfo* pReader, int64_t gid, SHashObj* seenGids,
-                                         SArray** ppGroupInfos, SArray** ppHandles) {
+                                         SArray** ppGroupInfos, SArray** ppHandles, bool includeEmptyGroup) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
   void*   pTask = pReader->pTask;
@@ -6804,6 +7169,10 @@ static int32_t appendWalMetaGroupColInfo(SStreamTriggerReaderInfo* pReader, int6
 
   SArray** ppGroup = taosHashAcquire(pReader->groupIdMap, &gid, sizeof(gid));
   if (ppGroup == NULL) {
+    if (includeEmptyGroup) {
+      SStreamGroupInfoWithId info = {.gid = gid};
+      STREAM_CHECK_CONDITION_GOTO(taosArrayPush(*ppGroupInfos, &info) == NULL, terrno);
+    }
     ST_TASK_DLOG("skip group col values for missing gid:%" PRId64, gid);
     goto end;
   }
@@ -6819,7 +7188,8 @@ end:
 }
 
 static int32_t appendWalMetaGroupColInfos(SStreamTriggerReaderInfo* pReader, SSDataBlock* pMetaBlock,
-                                          SArray** ppGroupInfos, SArray** ppHandles, int32_t* pPendingConsumed) {
+                                          SArray** ppGroupInfos, SArray** ppHandles, int32_t* pPendingConsumed,
+                                          bool includeEmptyGroups) {
   int32_t   code = TSDB_CODE_SUCCESS;
   int32_t   lino = 0;
   void*     pTask = pReader->pTask;
@@ -6832,7 +7202,7 @@ static int32_t appendWalMetaGroupColInfos(SStreamTriggerReaderInfo* pReader, SSD
   if (pendingSize == 0 && metaRows == 0) {
     return TSDB_CODE_SUCCESS;
   }
-  if (pReader->groupIdMap == NULL) {
+  if (pReader->groupIdMap == NULL && !includeEmptyGroups) {
     *pPendingConsumed = pendingSize;
     return TSDB_CODE_SUCCESS;
   }
@@ -6855,7 +7225,8 @@ static int32_t appendWalMetaGroupColInfos(SStreamTriggerReaderInfo* pReader, SSD
     if (pGid == NULL) {
       continue;
     }
-    STREAM_CHECK_RET_GOTO(appendWalMetaGroupColInfo(pReader, *pGid, seenGids, ppGroupInfos, ppHandles));
+    STREAM_CHECK_RET_GOTO(appendWalMetaGroupColInfo(pReader, *pGid, seenGids, ppGroupInfos, ppHandles,
+                                                   includeEmptyGroups));
   }
 
   if (pMetaBlock != NULL && taosArrayGetSize(*ppGroupInfos) < STREAM_RETURN_ROWS_NUM) {
@@ -6863,12 +7234,86 @@ static int32_t appendWalMetaGroupColInfos(SStreamTriggerReaderInfo* pReader, SSD
     STREAM_CHECK_CONDITION_GOTO(metaRows > 0 && pGidCol == NULL, terrno);
     int64_t* pGids = pGidCol == NULL ? NULL : (int64_t*)pGidCol->pData;
     for (int32_t i = 0; i < metaRows && taosArrayGetSize(*ppGroupInfos) < STREAM_RETURN_ROWS_NUM; ++i) {
-      STREAM_CHECK_RET_GOTO(appendWalMetaGroupColInfo(pReader, pGids[i], seenGids, ppGroupInfos, ppHandles));
+      STREAM_CHECK_RET_GOTO(appendWalMetaGroupColInfo(pReader, pGids[i], seenGids, ppGroupInfos, ppHandles, false));
     }
   }
 
 end:
   taosHashCleanup(seenGids);
+  return code;
+}
+
+static int32_t validateStateHistoryMembers(SVnode* pVnode, SStreamTriggerReaderInfo* pReader,
+                                          int64_t version, const SArray* groups, int64_t sessionId) {
+  if (version == 0) return TSDB_CODE_SUCCESS;
+  if (pReader->isVtableStream) return TSDB_CODE_INVALID_MSG;
+  int32_t code = TSDB_CODE_SUCCESS;
+  taosWLockLatch(&pReader->stateHistoryTagLock);
+  int64_t stamp[4] = {version, atomic_load_64(&pVnode->pMeta->tableEntryGen),
+                      metaGetVtableGen(pVnode->pMeta), pReader->tableList.version};
+  if (taosArrayGetSize(groups) == 0) {
+    if (pReader->stateHistoryGroupsSession != sessionId || pReader->stateHistoryGroupsStamp[0] != version ||
+        pReader->pStateHistoryGroups == NULL) {
+      code = TSDB_CODE_STREAM_NO_CONTEXT;
+      goto end;
+    }
+    if (memcmp(stamp, pReader->stateHistoryGroupsStamp, sizeof(stamp)) == 0) goto end;
+    groups = pReader->pStateHistoryGroups;
+  }
+  if (pReader->pStateHistoryValidation == NULL) {
+    pReader->pStateHistoryValidation =
+        taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);
+    if (pReader->pStateHistoryValidation == NULL) {
+      taosWUnLockLatch(&pReader->stateHistoryTagLock);
+      return terrno;
+    }
+  }
+  for (int32_t index = 0; index < taosArrayGetSize(groups); ++index) {
+    int64_t gid = *(const int64_t*)taosArrayGet(groups, index);
+    const int64_t* cached = taosHashGet(pReader->pStateHistoryValidation, &gid, sizeof(gid));
+    if (cached != NULL && memcmp(cached, stamp, sizeof(stamp)) == 0) continue;
+    STableKeyInfo* tables = NULL;
+    int32_t count = 0;
+    code = qStreamGetHistoryTableList(pReader, gid, version, &tables, &count);
+    if (code == TSDB_CODE_SUCCESS && count == 0) code = TSDB_CODE_WAL_LOG_NOT_EXIST;
+    for (int32_t tableIndex = 0; code == TSDB_CODE_SUCCESS && tableIndex < count; ++tableIndex) {
+      SMetaReader reader = {0};
+      pReader->storageApi.metaReaderFn.initReader(&reader, pVnode, META_READER_LOCK,
+                                                 &pReader->storageApi.metaFn, 0);
+      code = pReader->storageApi.metaReaderFn.getTableEntryByUid(&reader, tables[tableIndex].uid);
+      if (code == TSDB_CODE_SUCCESS) {
+        tb_uid_t suid = reader.me.type == TSDB_CHILD_TABLE ? reader.me.ctbEntry.suid : 0;
+        code = validateStreamTableMember(reader.pMeta, tables[tableIndex].uid, suid);
+      }
+      pReader->storageApi.metaReaderFn.clearReader(&reader);
+      if (code == TSDB_CODE_PAR_TABLE_NOT_EXIST || code == TSDB_CODE_TDB_TABLE_NOT_EXIST ||
+          code == TSDB_CODE_NOT_FOUND) {
+        code = TSDB_CODE_WAL_LOG_NOT_EXIST;
+      }
+    }
+    taosMemoryFree(tables);
+    if (code != TSDB_CODE_SUCCESS) break;
+    if (stamp[1] == atomic_load_64(&pVnode->pMeta->tableEntryGen) &&
+        stamp[2] == metaGetVtableGen(pVnode->pMeta) && stamp[3] == pReader->tableList.version) {
+      code = taosHashPut(pReader->pStateHistoryValidation, &gid, sizeof(gid), stamp, sizeof(stamp));
+      if (code != TSDB_CODE_SUCCESS) break;
+    }
+  }
+  if (code == TSDB_CODE_SUCCESS) {
+    if (groups != pReader->pStateHistoryGroups) {
+      SArray* saved = taosArrayDup(groups, NULL);
+      if (saved == NULL) {
+        code = terrno;
+        goto end;
+      }
+      taosArrayDestroy(pReader->pStateHistoryGroups);
+      pReader->pStateHistoryGroups = saved;
+    }
+    pReader->stateHistoryGroupsSession = sessionId;
+    memcpy(pReader->stateHistoryGroupsStamp, stamp, sizeof(stamp));
+  }
+end:
+  taosWUnLockLatch(&pReader->stateHistoryTagLock);
   return code;
 }
 
@@ -6885,11 +7330,16 @@ static int32_t vnodeProcessStreamWalMetaNewReq(SVnode* pVnode, SRpcMsg* pMsg, SS
   int32_t            pendingConsumed = 0;
   bool               skipWalScan = false;
   bool               replayed = false;
-  bool               cacheable = req->walMetaNewReq.withGroupColVals && req->walMetaNewReq.requestId != 0;
+  bool               withGroupColVals = req->walMetaNewReq.withGroupColVals &&
+                                       (!req->walMetaNewReq.requireAllVersions ||
+                                        sStreamReaderInfo->tableType != TD_NORMAL_TABLE);
+  bool               cacheable = withGroupColVals && req->walMetaNewReq.requestId != 0;
   bool               continuedBulk = false;
 
   void* pTask = sStreamReaderInfo->pTask;
   ST_TASK_DLOG("vgId:%d %s start, request paras lastVer:%" PRId64, TD_VID(pVnode), __func__, req->walMetaNewReq.lastVer);
+  STREAM_CHECK_RET_GOTO(validateStateHistoryMembers(pVnode, sStreamReaderInfo, req->walMetaNewReq.historyVersion,
+                                                    req->walMetaNewReq.historyGroups, req->base.sessionId));
   code = replayWalMetaRspCache(pMsg, sStreamReaderInfo, &req->base, req->walMetaNewReq.requestId, pRspStats,
                                &replayed);
   if (replayed) {
@@ -6906,7 +7356,7 @@ static int32_t vnodeProcessStreamWalMetaNewReq(SVnode* pVnode, SRpcMsg* pMsg, SS
   blockDataEmpty(sStreamReaderInfo->metaBlock);
   resultRsp.metaBlock = sStreamReaderInfo->metaBlock;
   resultRsp.ver = req->walMetaNewReq.lastVer;
-  if (req->walMetaNewReq.withGroupColVals) {
+  if (withGroupColVals) {
     STREAM_CHECK_RET_GOTO(ensurePendingGroupColRefresh(sStreamReaderInfo));
     if (taosArrayGetSize(sStreamReaderInfo->pendingGroupColRefresh) > 0) {
       resultRsp.verTime = sStreamReaderInfo->groupColRefreshVerTime;
@@ -6922,6 +7372,8 @@ static int32_t vnodeProcessStreamWalMetaNewReq(SVnode* pVnode, SRpcMsg* pMsg, SS
           !bulkDone || resultRsp.totalRows > 0 || taosArrayGetSize(sStreamReaderInfo->pendingGroupColRefresh) > 0;
     }
   }
+  STREAM_CHECK_CONDITION_GOTO(req->walMetaNewReq.requireAllVersions && resultRsp.ver < walGetFirstVer(pVnode->pWal),
+                              TSDB_CODE_WAL_LOG_NOT_EXIST);
   {
     int32_t hookRc = streamMaybeRecheckVTableCache(pVnode, sStreamReaderInfo, resultRsp.ver, &resultRsp);
     ST_TASK_DLOG("vgId:%d %s hook rc=0x%x ver=%" PRId64, TD_VID(pVnode), __func__, hookRc, resultRsp.ver);
@@ -6931,11 +7383,13 @@ static int32_t vnodeProcessStreamWalMetaNewReq(SVnode* pVnode, SRpcMsg* pMsg, SS
     if (hookRc != 0) { code = hookRc; goto end; }
   }
   if (!skipWalScan) {
-    STREAM_CHECK_RET_GOTO(processWalVerMetaNew(pVnode, &resultRsp, sStreamReaderInfo, req->walMetaNewReq.ctime));
+    STREAM_CHECK_RET_GOTO(processWalVerMetaNew(pVnode, &resultRsp, sStreamReaderInfo, req->walMetaNewReq.ctime,
+                                               req->walMetaNewReq.requireAllVersions));
   }
-  if (req->walMetaNewReq.withGroupColVals) {
+  if (withGroupColVals) {
     STREAM_CHECK_RET_GOTO(appendWalMetaGroupColInfos(sStreamReaderInfo, resultRsp.metaBlock, &resultRsp.groupInfos,
-                                                     &pGroupInfoHandles, &pendingConsumed));
+                                                     &pGroupInfoHandles, &pendingConsumed,
+                                                     req->walMetaNewReq.requireAllVersions));
   } else {
     resetPendingGroupColRefresh(sStreamReaderInfo);
   }
@@ -7013,8 +7467,9 @@ static int32_t vnodeProcessStreamWalMetaDataNewReq(SVnode* pVnode, SRpcMsg* pMsg
   int32_t            pendingConsumed = 0;
   bool               skipWalScan = false;
   bool               replayed = false;
-  bool               cacheable =
-      req->walMetaDataNewReq.withGroupColVals && req->walMetaDataNewReq.requestId != 0;
+  bool               withGroupColVals = req->walMetaDataNewReq.withGroupColVals &&
+      (!req->walMetaDataNewReq.requireAllVersions || sStreamReaderInfo->tableType != TD_NORMAL_TABLE);
+  bool               cacheable = withGroupColVals && req->walMetaDataNewReq.requestId != 0;
   bool               continuedBulk = false;
 
   bool boundedEmpty =
@@ -7024,6 +7479,8 @@ static int32_t vnodeProcessStreamWalMetaDataNewReq(SVnode* pVnode, SRpcMsg* pMsg
   void* pTask = sStreamReaderInfo->pTask;
   ST_TASK_DLOG("vgId:%d %s start, request paras lastVer:%" PRId64 ", endVer:%" PRId64, TD_VID(pVnode), __func__,
                req->walMetaDataNewReq.lastVer, req->walMetaDataNewReq.endVer);
+  STREAM_CHECK_RET_GOTO(validateStateHistoryMembers(pVnode, sStreamReaderInfo, req->walMetaDataNewReq.historyVersion,
+                                                    req->walMetaDataNewReq.historyGroups, req->base.sessionId));
   code = replayWalMetaRspCache(pMsg, sStreamReaderInfo, &req->base, req->walMetaDataNewReq.requestId, pRspStats,
                                &replayed);
   if (replayed) {
@@ -7050,7 +7507,8 @@ static int32_t vnodeProcessStreamWalMetaDataNewReq(SVnode* pVnode, SRpcMsg* pMsg
   STREAM_CHECK_RET_GOTO(copyPhysicalWalBlock(sStreamReaderInfo, false, (SSDataBlock**)&resultRsp.dataBlock));
   resultRsp.ver = req->walMetaDataNewReq.lastVer;
   resultRsp.checkAlter = true;
-  if (req->walMetaDataNewReq.withGroupColVals) {
+  resultRsp.checkedHistoryVersion = req->walMetaDataNewReq.historyVersion;
+  if (withGroupColVals) {
     STREAM_CHECK_RET_GOTO(ensurePendingGroupColRefresh(sStreamReaderInfo));
     if (taosArrayGetSize(sStreamReaderInfo->pendingGroupColRefresh) > 0) {
       resultRsp.verTime = sStreamReaderInfo->groupColRefreshVerTime;
@@ -7066,6 +7524,9 @@ static int32_t vnodeProcessStreamWalMetaDataNewReq(SVnode* pVnode, SRpcMsg* pMsg
           !bulkDone || resultRsp.totalRows > 0 || taosArrayGetSize(sStreamReaderInfo->pendingGroupColRefresh) > 0;
     }
   }
+  STREAM_CHECK_CONDITION_GOTO(req->walMetaDataNewReq.requireAllVersions &&
+                                  resultRsp.ver < walGetFirstVer(pVnode->pWal),
+                              TSDB_CODE_WAL_LOG_NOT_EXIST);
   resultRsp.indexHash = tSimpleHashInit(8, taosGetDefaultHashFunction(getWalDataSliceHashType(sStreamReaderInfo)));
   STREAM_CHECK_NULL_GOTO(resultRsp.indexHash, terrno);
   {
@@ -7077,11 +7538,13 @@ static int32_t vnodeProcessStreamWalMetaDataNewReq(SVnode* pVnode, SRpcMsg* pMsg
 
   if (!skipWalScan && !boundedEmpty) {
     STREAM_CHECK_RET_GOTO(
-        processWalVerMetaDataNew(pVnode, sStreamReaderInfo, &resultRsp, req->walMetaDataNewReq.endVer));
+        processWalVerMetaDataNew(pVnode, sStreamReaderInfo, &resultRsp, req->walMetaDataNewReq.endVer,
+                                 req->walMetaDataNewReq.requireAllVersions));
   }
-  if (req->walMetaDataNewReq.withGroupColVals) {
+  if (withGroupColVals) {
     STREAM_CHECK_RET_GOTO(appendWalMetaGroupColInfos(sStreamReaderInfo, resultRsp.metaBlock, &resultRsp.groupInfos,
-                                                     &pGroupInfoHandles, &pendingConsumed));
+                                                     &pGroupInfoHandles, &pendingConsumed,
+                                                     req->walMetaDataNewReq.requireAllVersions));
   } else {
     resetPendingGroupColRefresh(sStreamReaderInfo);
   }
@@ -7173,7 +7636,10 @@ static int32_t vnodeProcessStreamWalDataNewReq(SVnode* pVnode, SRpcMsg* pMsg, SS
   resultRsp.uidHash = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
   STREAM_CHECK_NULL_GOTO(resultRsp.uidHash, terrno);
 
-  STREAM_CHECK_RET_GOTO(processWalVerDataNew(pVnode, sStreamReaderInfo, req->walDataNewReq.versions, req->walDataNewReq.ranges, &resultRsp));
+  STREAM_CHECK_RET_GOTO(processWalVerDataNew(pVnode, sStreamReaderInfo, req->walDataNewReq.versions,
+                                             req->walDataNewReq.ranges, &resultRsp,
+                                             req->walDataNewReq.requireAllVersions,
+                                             req->walDataNewReq.requireAllVersions && !sStreamReaderInfo->isVtableStream));
   ST_TASK_DLOG("vgId:%d %s get result last ver:%"PRId64" rows:%d", TD_VID(pVnode), __func__, resultRsp.ver, resultRsp.totalRows);
 
   STREAM_CHECK_CONDITION_GOTO(resultRsp.totalRows == 0, TDB_CODE_SUCCESS);
@@ -7210,6 +7676,71 @@ end:
   return code;
 }
 
+int32_t vnodeGetStateHistoryTagVersion(SVnode* pVnode, SStreamTriggerReaderInfo* pReader,
+                                      int64_t historyVersion, tb_uid_t uid, int64_t* pVersion) {
+  if (historyVersion < 0 || pVersion == NULL) return TSDB_CODE_INVALID_PARA;
+  int32_t code = 0;
+  SHashObj* pVersions = NULL;
+  int64_t unresolved = -1;
+  taosWLockLatch(&pReader->stateHistoryTagLock);
+  int64_t generation = atomic_load_64(&pVnode->pMeta->tableEntryGen);
+  const int64_t* pCached = pReader->stateHistoryTagVersion == historyVersion &&
+                          pReader->stateHistoryTagGeneration == generation
+                              ? taosHashGet(pReader->pStateHistoryTagVersions, &uid, sizeof(uid)) : NULL;
+  if (pCached == NULL) {
+    taosRLockLatch(&pReader->lock);
+    StreamTableListInfo* pList = pReader->isVtableStream ? &pReader->vSetTableList : &pReader->tableList;
+    int32_t numTables = taosArrayGetSize(pList->pTableList);
+    pVersions = taosHashInit(TMAX(numTables, 1), taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT),
+                            true, HASH_NO_LOCK);
+    if (pVersions == NULL) {
+      code = terrno;
+      taosRUnLockLatch(&pReader->lock);
+      goto end;
+    }
+    for (int32_t table = 0; table < numTables; ++table) {
+      SStreamTableKeyInfo* pTable = taosArrayGetP(pList->pTableList, table);
+      if (pTable == NULL) continue;
+      code = taosHashPut(pVersions, &pTable->uid, sizeof(pTable->uid), &unresolved, sizeof(unresolved));
+      if (code != 0) break;
+    }
+    taosRUnLockLatch(&pReader->lock);
+    if (code != 0) goto end;
+    code = taosHashPut(pVersions, &uid, sizeof(uid), &unresolved, sizeof(unresolved));
+    if (code != 0) goto end;
+    const int32_t maxAttempts = 2;
+    for (int32_t attempt = 0; attempt < maxAttempts; ++attempt) {
+      generation = atomic_load_64(&pVnode->pMeta->tableEntryGen);
+      code = metaGetTableVersionsAllowMissing(pVnode->pMeta, historyVersion, pVersions);
+      if (code != 0) goto end;
+      int64_t completedGeneration = atomic_load_64(&pVnode->pMeta->tableEntryGen);
+      if (generation == completedGeneration) break;
+      if (attempt + 1 == maxAttempts) {
+        taosHashClear(pVersions);
+        code = taosHashPut(pVersions, &uid, sizeof(uid), &unresolved, sizeof(unresolved));
+        if (code == 0) code = metaGetTableVersionsAllowMissing(pVnode->pMeta, historyVersion, pVersions);
+        const int64_t *resolved = taosHashGet(pVersions, &uid, sizeof(uid));
+        if (code == 0 && (resolved == NULL || *resolved < 0)) code = TSDB_CODE_WAL_LOG_NOT_EXIST;
+        if (code == 0) *pVersion = *resolved;
+        goto end;
+      }
+    }
+    TSWAP(pReader->pStateHistoryTagVersions, pVersions);
+    pReader->stateHistoryTagVersion = historyVersion;
+    pReader->stateHistoryTagGeneration = generation;
+    pCached = taosHashGet(pReader->pStateHistoryTagVersions, &uid, sizeof(uid));
+  }
+  if (pCached == NULL || *pCached < 0) {
+    code = TSDB_CODE_WAL_LOG_NOT_EXIST;
+  } else {
+    *pVersion = *pCached;
+  }
+end:
+  taosHashCleanup(pVersions);
+  taosWUnLockLatch(&pReader->stateHistoryTagLock);
+  return code;
+}
+
 static int32_t vnodeProcessStreamWalCalcDataNewReq(SVnode* pVnode, SRpcMsg* pMsg, SSTriggerPullRequestUnion* req,
                                                    SStreamTriggerReaderInfo*   sStreamReaderInfo,
                                                    SStreamReaderResponseStats* pRspStats) {
@@ -7232,8 +7763,10 @@ static int32_t vnodeProcessStreamWalCalcDataNewReq(SVnode* pVnode, SRpcMsg* pMsg
   resultRsp.uidHash = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
   STREAM_CHECK_NULL_GOTO(resultRsp.uidHash, terrno);
 
-  STREAM_CHECK_RET_GOTO(processWalVerDataNew(pVnode, sStreamReaderInfo, req->walDataNewReq.versions, req->walDataNewReq.ranges, &resultRsp));
-  STREAM_CHECK_CONDITION_GOTO(resultRsp.totalRows == 0, TDB_CODE_SUCCESS);
+  STREAM_CHECK_RET_GOTO(processWalVerDataNew(pVnode, sStreamReaderInfo, req->walDataNewReq.versions,
+                                             req->walDataNewReq.ranges, &resultRsp,
+                                             req->walDataNewReq.requireAllVersions,
+                                             req->walDataNewReq.requireAllVersions && !sStreamReaderInfo->isVtableStream));
 
   if (!sStreamReaderInfo->isVtableStream){
     STREAM_CHECK_RET_GOTO(createOneDataBlock(sStreamReaderInfo->calcBlock, false, &pBlock2));
@@ -7244,9 +7777,12 @@ static int32_t vnodeProcessStreamWalCalcDataNewReq(SVnode* pVnode, SRpcMsg* pMsg
     pBlock2 = NULL;
   }
 
+  STREAM_CHECK_CONDITION_GOTO(resultRsp.totalRows == 0, TDB_CODE_SUCCESS);
+
   alignTimeAlignWal(&resultRsp, timeAlignClock(pVnode, sStreamReaderInfo));
   size = tSerializeSStreamWalDataResponse(NULL, 0, &resultRsp);
   buf = rpcMallocCont(size);
+  STREAM_CHECK_NULL_GOTO(buf, terrno);
   size = tSerializeSStreamWalDataResponse(buf, size, &resultRsp);
   printDataBlock(resultRsp.dataBlock, __func__, "data", ((SStreamTask*)pTask)->streamId, ((SStreamTask*)sStreamReaderInfo->pTask)->charsetCxt);
   printIndexHash(resultRsp.indexHash, pTask);
@@ -8309,6 +8845,46 @@ end: {
 }
 
 #if defined(BUILD_TEST)
+int32_t vnodeTestQueueChangedGroupRefresh(SStreamTriggerReaderInfo* reader, SArray* tables) {
+  return queueChangedGroupColRefresh(reader, tables);
+}
+
+int32_t vnodeTestAppendWalGroupRefresh(SStreamTriggerReaderInfo* reader, SArray** infos, int32_t* consumed,
+                                       bool requireAllVersions) {
+  SArray* handles = NULL;
+  int32_t code = appendWalMetaGroupColInfos(reader, NULL, infos, &handles, consumed, requireAllVersions);
+  releaseWalMetaGroupInfos(reader, handles);
+  return code;
+}
+
+int32_t vnodeTestValidateStateHistoryMembers(SStreamTriggerReaderInfo* reader, int64_t version,
+                                            const SArray* groups, int64_t sessionId) {
+  return validateStateHistoryMembers(reader->pVnode, reader, version, groups, sessionId);
+}
+
+int32_t vnodeTestReadHistoryTagEntry(SMetaReader* reader, int64_t version, tb_uid_t uid) {
+  return readStreamTagEntry(reader, version, uid);
+}
+
+int32_t vnodeTestCacheHistoryTags(SStreamTriggerReaderInfo* reader, int64_t uid, int64_t version) {
+  SHashObj* tags = taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_NO_LOCK);
+  if (tags == NULL) return terrno;
+  taosHashSetFreeFp(tags, freeStreamTagSnapshot);
+  int32_t code = cacheTagImpl(reader->pVnode, tags, reader->pExprInfoTriggerTag, reader->numOfExprTriggerTag,
+                              &reader->storageApi, uid, version, true, 0, NULL, true);
+  taosHashCleanup(tags);
+  return code;
+}
+
+int32_t vnodeTestFillWalTags(SStreamTriggerReaderInfo* reader, int64_t uid, int64_t version,
+                             bool strict, SSDataBlock* block) {
+  SSTriggerWalNewRsp response = {0};
+  SWalDataTarget target = {0};
+  WalMetaResult meta = {0};
+  SStreamWalDataSlice slice = {0};
+  return finishWalDataTarget(reader, &response, NULL, block, uid, version, &target, &meta, &slice, 0, 1, strict);
+}
+
 int32_t vnodeTestProcessStreamFetchMsg(int32_t vgId, SRpcMsg* pMsg) {
   SVnode                     vnode = {0};
   SQueueInfo                 queueInfo = {0};

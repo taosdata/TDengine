@@ -38,6 +38,8 @@ void *gTdSeam_taosArrayAddBatch = NULL;
 void *gTdSeam_tdbTbcNext = NULL;
 void *gTdSeam_tdbTbcMoveTo = NULL;
 void *gTdSeam_tdbTbcMoveToNext = NULL;
+void *gTdSeam_tdbTbcMoveToPrev = NULL;
+void *gTdSeam_tdbTbcGet = NULL;
 
 void *gTdSeam_metaFetchEntryByUid = NULL;
 void *gTdSeam_metaFetchEntryFree = NULL;

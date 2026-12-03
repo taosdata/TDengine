@@ -162,8 +162,11 @@ typedef struct SStreamTableKeyInfo {
   int64_t uid;
   uint64_t groupId;
   bool     markedDeleted;
+  int64_t  addedVersion;
+  int64_t  removedVersion;
   struct SStreamTableKeyInfo* prev;
   struct SStreamTableKeyInfo* next;
+  struct SStreamTableKeyInfo* historyNext;
 } SStreamTableKeyInfo;
 
 typedef struct SStreamTableList {
@@ -182,6 +185,7 @@ typedef enum { UIDMAP_SINGLE, UIDMAP_MULTI } EUidMapMode;
 typedef struct StreamTableListInfo {
   SArray*          pTableList;   // element type: SStreamTableKeyInfo*
   SHashObj*        gIdMap;       // key: groupId/suid, value: SStreamTableList
+  SHashObj*        historyGIdMap;
   SHashObj*        uIdMap;       // SINGLE: uid -> SStreamTableMapElement; MULTI: uid -> SArray<SStreamTableMapElement>*
   EUidMapMode      uIdMapMode;
   void*            pIter;        // iterator for gIdMap
@@ -252,6 +256,23 @@ typedef struct SStreamTriggerReaderInfo {
   SFilterInfo* pFilterInfo;
   SHashObj*    pTableMetaCacheTrigger;
   SHashObj*    pTableMetaCacheCalc;
+  SHashObj*    pStateHistoryTagVersions;
+  SHashObj*    pStateHistoryValidation;
+  SArray*      pStateHistoryGroups;
+  int64_t      stateHistoryGroupsSession;
+  int64_t      stateHistoryGroupsStamp[4];
+  SHashObj*    pWalTagSnapshots;
+  SHashObj*    pWalTagSnapshotVersions;
+  int64_t      walTagSnapshotDataBytes;
+  int64_t      walTagVersionDataBytes;
+  int64_t      walTagSnapshotGeneration;
+  int64_t      walTagVersionGeneration;
+  int64_t     stateHistoryTagVersion;
+  int64_t     stateHistoryTagGeneration;
+  SRWLatch    stateHistoryTagLock;
+  SHashObj*    pWalTagVersions;
+  int64_t     walTagMinVersion;
+  int64_t     walTagMaxVersion;
   SHashObj*    triggerTableSchemaMapVTable; // key: uid, value: STSchema*
   STSchema*    triggerTableSchema;
   bool         groupByTbname;
@@ -391,6 +412,8 @@ int32_t initStreamTableListInfo(StreamTableListInfo* pTableListInfo, EUidMapMode
 // Stream partitions may place other expressions before the bare tbname key.
 bool     qStreamPartitionByTbname(SNodeList* pGroupList);
 int32_t  qStreamGetTableList(SStreamTriggerReaderInfo* sStreamReaderInfo, uint64_t gid, STableKeyInfo** pKeyInfo, int32_t* size);
+int32_t  qStreamGetHistoryTableList(SStreamTriggerReaderInfo* sStreamReaderInfo, uint64_t gid, int64_t version,
+                                   STableKeyInfo** pKeyInfo, int32_t* size);
 void     qStreamDestroyTableInfo(StreamTableListInfo* pTableListInfo);
 void     qStreamClearTableInfo(StreamTableListInfo* pTableListInfo);
 int32_t  qStreamCopyTableInfo(SStreamTriggerReaderInfo* sStreamReaderInfo, StreamTableListInfo* dst);
@@ -403,6 +426,7 @@ int32_t  qStreamIterTableList(StreamTableListInfo* sStreamReaderInfo, STableKeyI
 uint64_t qStreamGetGroupIdFromOrigin(SStreamTriggerReaderInfo* sStreamReaderInfo, int64_t uid);
 uint64_t qStreamGetGroupIdFromSet(SStreamTriggerReaderInfo* sStreamReaderInfo, int64_t uid);
 int32_t  qStreamRemoveTableList(StreamTableListInfo* pTableListInfo, int64_t uid);
+int32_t  qStreamRemoveTableListAtVersion(StreamTableListInfo* pTableListInfo, int64_t uid, int64_t version);
 
 #ifdef __cplusplus
 }

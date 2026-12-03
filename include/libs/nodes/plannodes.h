@@ -595,6 +595,7 @@ typedef struct SWindowLogicNode {
   SNode*                pTsEnd;
   // for state window
   SNodeList*            pStateExprs;
+  SNodeList*            pStateZeroths;
   EStateWinExtendOption extendOption;
   // for event window
   SNode*                pStartCond;
@@ -1400,9 +1401,16 @@ typedef struct SSessionWinodwPhysiNode {
 typedef struct SStateWindowPhysiNode {
   SWindowPhysiNode window;
   SNodeList*       pStateKeys;
+  SNodeList*       pStateZeroths;
   ETrueForType     trueForType;
   int32_t          trueForCount;
   int64_t          trueForDuration;
+  ETrueForType     startTrueForType;
+  int32_t          startTrueForCount;
+  int64_t          startTrueForDuration;
+  ETrueForType     endTrueForType;
+  int32_t          endTrueForCount;
+  int64_t          endTrueForDuration;
   EStateWinExtendOption extendOption;
 } SStateWindowPhysiNode;
 

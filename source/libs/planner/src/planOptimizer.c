@@ -16221,6 +16221,23 @@ static bool vtableWindowFuncCanSplit(const SFunctionNode* pFunc) {
   return hasColumn;
 }
 
+static bool hasEffectiveStateWindowLimit(int32_t type, int32_t count, int64_t duration) {
+  bool hasCount = count > 0;
+  bool hasDuration = duration > 0;
+  switch (type) {
+    case TRUE_FOR_COUNT_ONLY:
+      return hasCount;
+    case TRUE_FOR_DURATION_ONLY:
+      return hasDuration;
+    case TRUE_FOR_AND:
+      return hasCount || hasDuration;
+    case TRUE_FOR_OR:
+      return hasCount && hasDuration;
+    default:
+      return false;
+  }
+}
+
 static bool vtableWindowMayBeOptimized(SLogicNode* pNode, void* pCtx) {
   if (OPTIMIZE_FLAG_TEST_MASK(pNode->optimizedFlag, OPTIMIZE_FLAG_VTB_WINDOW)) {
     return false;
@@ -16265,6 +16282,12 @@ static bool vtableWindowMayBeOptimized(SLogicNode* pNode, void* pCtx) {
 
   SWindowLogicNode* pWindow = (SWindowLogicNode*)pNode;
   if (pWindow->winType != WINDOW_TYPE_STATE) {
+    return false;
+  }
+  if (hasEffectiveStateWindowLimit(pWindow->startTrueForType, pWindow->startTrueForCount,
+                                   pWindow->startTrueForDuration) ||
+      hasEffectiveStateWindowLimit(pWindow->endTrueForType, pWindow->endTrueForCount,
+                                   pWindow->endTrueForDuration)) {
     return false;
   }
   if (pWindow->pStateExprs == NULL || LIST_LENGTH(pWindow->pStateExprs) < 1) {
@@ -16988,6 +17011,13 @@ static bool vstableWindowMayBeOptimized(SLogicNode* pNode, void* pCtx) {
 
   SWindowLogicNode* pWindow = (SWindowLogicNode*)pNode;
   if (pWindow->winType == WINDOW_TYPE_INTERVAL && intervalWindowHasFill(pWindow)) {
+    return false;
+  }
+  if (pWindow->winType == WINDOW_TYPE_STATE &&
+      (hasEffectiveStateWindowLimit(pWindow->startTrueForType, pWindow->startTrueForCount,
+                                    pWindow->startTrueForDuration) ||
+       hasEffectiveStateWindowLimit(pWindow->endTrueForType, pWindow->endTrueForCount,
+                                    pWindow->endTrueForDuration))) {
     return false;
   }
 

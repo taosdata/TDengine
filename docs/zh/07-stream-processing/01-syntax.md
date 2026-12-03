@@ -272,6 +272,24 @@ CREATE STREAM s_multi_state
 
 适用场景：需要通过状态窗口驱动计算和（或）通知的场景。
 
+状态窗口支持 `TRUE_FOR(START(COUNT 2), END(COUNT 3))`：连续两条完整同态记录确认候选窗口，连续三条离开旧状态的有效记录确认关闭旧窗，并回溯至最终连续离开段的起点切分。确认前恢复旧态时，毛刺记录按原始值归回旧窗。`TRUE_FOR(5s)` 仍表示整个窗口的持续时长过滤。
+
+`START` 和 `END` 可独立配置，各自支持时长、`COUNT`、时长 `AND COUNT` 和时长 `OR COUNT`；零值表示对应约束无效。全 `NULL` 中断尚未满足的连续证据；部分 `NULL` 键只以已知冲突列提供离开证据，不提供开窗证据。窗口状态投影和 `ZEROTH_STATE` 使用确认后的代表状态，聚合使用原始行值。扫描结束和 `MAX_DELAY` 不会强制确认待定窗口，只输出已确定前缀。
+
+时长门限需要持续上报记录提供证据。若设备仅在状态变化时上报 `A → B → A`，即使 B 实际持续数分钟，流中也只有第一条 B 提供离开 A 的证据，无法仅凭时间流逝确认 `END(30s)`；应增加同态采样记录，或按数据特点选择其他规则。
+
+状态窗口的 `START`/`END` 门限不支持 Tag 引用；流式计算仅支持单层状态窗口，嵌套窗口的叶层和非叶层均不支持显式状态 `START`/`END`，包括零门限。
+
+设置有效的 `TRUE_FOR(START(...))` 或 `TRUE_FOR(END(...))` 门限时，状态表达式和 `PRE_FILTER` 必须能在恢复时重复求值得到相同结果，因此不支持 `RAND`、当前时间函数及用户自定义函数。零门限（例如 `START(COUNT 0)` 或 `START(0s OR COUNT 2)`）不施加此限制。
+
+```sql
+CREATE STREAM s_state_debounce
+  STATE_WINDOW(status) TRUE_FOR(START(COUNT 2), END(COUNT 3))
+  FROM temp_tb_1
+  INTO state_debounce_out
+  AS SELECT _twstart AS ts, _twend AS te, COUNT(*) AS cnt FROM %%trows;
+```
+
 ##### 事件窗口触发
 
 ```sql
@@ -291,7 +309,7 @@ EVENT_WINDOW(START WITH start_condition END WITH end_condition) [TRUE_FOR(true_f
   - **开窗连续满足条件（`start(limit_expr)`）**：`START WITH` 条件连续满足 `limit_expr` 指定的行数或时长后，窗口才真正打开。`_twstart` 取这段连续数据的第一行时间戳，确认开窗前的这些行也包含在窗口内。中途出现不满足开始条件的行，则重新累计时长和行数。
   - **关窗连续满足条件（`end(limit_expr)`）**：`END WITH` 条件连续满足 `limit_expr` 指定的行数或时长后，窗口才真正关闭。`_twend` 取这段连续数据的第一行时间戳，该行包含在窗口内，后续用于确认关窗的行不计入窗口。中途出现不满足结束条件的行，则重新累计时长和行数，窗口保持开启。
 
-  其中 `duration_time` 为时间范围正值，时间单位参见[时间单位](../05-tdengine-sql/01-datatype.md#时间单位)（仅支持毫秒至周），如 `TRUE_FOR(10m)`、`TRUE_FOR(COUNT 100)`、`TRUE_FOR(10m AND COUNT 100)`、`TRUE_FOR(10m OR COUNT 100)`、`TRUE_FOR(start(COUNT 2))`、`TRUE_FOR(end(3s))`、`TRUE_FOR(5s, start(COUNT 2), end(COUNT 3))`。`start(...)` 和 `end(...)` 仅支持单开窗条件的 `EVENT_WINDOW`。
+  其中 `duration_time` 为时间范围正值，时间单位参见[时间单位](../05-tdengine-sql/01-datatype.md#时间单位)（仅支持毫秒至周），如 `TRUE_FOR(10m)`、`TRUE_FOR(COUNT 100)`、`TRUE_FOR(10m AND COUNT 100)`、`TRUE_FOR(10m OR COUNT 100)`、`TRUE_FOR(start(COUNT 2))`、`TRUE_FOR(end(3s))`、`TRUE_FOR(5s, start(COUNT 2), end(COUNT 3))`。事件窗口的 `start(...)` 和 `end(...)` 仅支持单开窗条件；单层 `STATE_WINDOW` 也支持这两个角色，其语义见状态窗口触发说明。
 
 使用说明：
 
@@ -333,7 +351,7 @@ CREATE STREAM s_tag_event
 - 时长按参与窗口判断的数据的时间戳计算，不是等待相同长度的系统时间。例如，第一条满足开始条件的数据时间戳为 `10:00:00`，需要后续仍满足条件、时间戳至少为 `10:01:00` 的数据才能满足 `START(1m)`。没有新数据时，不会仅因现实时间过去了 1 分钟而确认开窗。
 - “连续”指中间没有不满足相应条件的数据行，不要求固定采样间隔；条件中断后，时长和行数都从下一段连续满足条件的数据重新累计。
 - 省略 `START(...)` 或 `END(...)` 时，相应条件首次成立即可开窗或关窗；省略窗口整体 `limit_expr` 时，不额外按整个窗口的时长或行数过滤。三种参数用逗号分隔，不表示逻辑 `OR`。
-- `START(...)` / `END(...)` 不用于 `STATE_WINDOW`，也不支持本节之后介绍的多条件开始事件树。单个开始条件中使用 `AND` / `OR` 连接的布尔表达式仍属于单开窗条件。
+- `START(...)` / `END(...)` 可用于单层 `STATE_WINDOW` 和单条件 `EVENT_WINDOW`；不支持本节之后介绍的多条件开始事件树，也不支持嵌套状态窗口。单个开始条件中使用 `AND` / `OR` 连接的布尔表达式仍属于单开窗条件。
 
 下面以温度告警为例：温度连续至少 1 分钟不低于 80 后确认开窗，连续 2 行低于 80 后确认关窗，仅在关窗时输出统计结果。
 
@@ -692,14 +710,14 @@ config_item: {timezone = timezone_name | firstDayOfWeek = first_day_of_week}
 - DELETE_RECALC：指定触发表的数据删除（包含触发子表被删除场景）需要自动重新计算，只有触发方式支持数据删除的自动重算才可以指定。未指定时忽略数据删除，只有触发表数据删除会影响计算结果的场景才需要指定。计数窗口中只有滑动步长为 1 的窗口（例如 `COUNT_WINDOW(1)` 和 `COUNT_WINDOW(n, 1)`）可以指定该选项；滑动步长不为 1 的计数窗口不支持。
 - DELETE_OUTPUT_TABLE：指定触发子表被删除时其对应的输出子表也需要被删除，只适用于按子表分组的场景，不适用于 `PARTITION BY` 标签分组和 `ROLLUP BY` 层级标签汇总分组。未指定时触发子表被删除不会删除其输出子表。
 - FILL_HISTORY[(start_time)]：指定需要从 `start_time`（事件时间）开始触发历史数据计算，未指定时从最早的记录开始触发计算。如果未指定 `FILL_HISTORY` 和 `FILL_HISTORY_FIRST`，则不进行历史数据的触发计算。该选项不能与 `FILL_HISTORY_FIRST` 同时指定。定时触发（PERIOD）模式下不支持历史计算。
-- FILL_HISTORY_FIRST[(start_time)]：指定需要从 `start_time`（事件时间）开始优先触发历史数据计算，未指定时从最早的记录开始触发计算。该选项适合在需要按照时间顺序计算历史数据且历史数据计算完成前不需要实时计算的场景下指定，未指定时优先实时计算，不能与 `FILL_HISTORY` 同时指定。定时触发（PERIOD）模式下不支持历史计算。
+- FILL_HISTORY_FIRST[(start_time)]：指定需要从 `start_time`（事件时间）开始优先触发历史数据计算，未指定时从最早的记录开始触发计算。该选项适合在需要按照时间顺序计算历史数据且历史数据计算完成前不需要实时计算的场景下指定，未指定时优先实时计算；但带有效 `START`/`END` 门限的状态窗口流须先完成整个任务的历史状态交接，实时通知也会等到历史回填结束。不能与 `FILL_HISTORY` 同时指定。定时触发（PERIOD）模式下不支持历史计算。
   两种历史计算模式都会在最后一条历史记录处关闭仍开启且满足触发条件的非嵌套事件窗口。在 `FILL_HISTORY` 模式下，如果首次实时关窗触发对该窗口的重算，结束时间可能改变。以 `_twstart` 为主时间戳时可以更新原行，以 `_twend` 为主时间戳时可能写入另一行。
 - CALC_NOTIFY_ONLY：指定计算结果只发送通知，不保存到输出表，未指定时默认会保存到输出表。
 - LOW_LATENCY_CALC：指定触发后需要低延迟的计算或通知，单次触发发生后会立即启动计算或通知。低延迟的计算或通知会保证实时流式计算任务的时效性，但是也会造成处理效率的降低，有可能需要更多的处理资源才能满足需求，因此只推荐在业务有强时效性要求时使用。未指定时单次触发发生后有可能不会立即进行计算，采用批量计算与通知的方式来达到较好的资源利用效率。
 - PRE_FILTER(expr) ：指定在触发进行前对触发表进行数据过滤处理，只有符合条件的数据才会进入触发判断，`expr` 中可以包含列、标签、常量及其标量与逻辑运算。在该表达式中使用子查询会导致编译错误。例如：`col1 > 0` 则只有 col1 为正数的数据行可以进行触发，未指定时无触发表数据过滤。
 - FORCE_OUTPUT：指定计算结果强制输出选项，当某次触发没有计算结果时将强制输出一行数据，除常量外（含常量对待列）其他列的值都为 NULL，后续版本会增加更多填充策略。
 - MAX_DELAY(delay_time)：指定在窗口未关闭时的最长等待的时长（处理时间），从窗口开启时每经过该时间段且窗口仍未关闭时产生触发，非窗口触发时自动忽略。当窗口触发存在 `TRUE_FOR` 条件且 `TRUE_FOR` 时长大于 `MAX_DELAY` 时，`MAX_DELAY` 仍然生效 (即使最终当前窗口未满足 `TRUE_FOR` 条件)。`delay_time` 为等待时长，支持时间字面量或 duration Tag 列名；字面量支持的时间单位包括：秒 (s)、分 (m)、小时 (h)、天 (d)，最小允许的值为 3 秒，误差范围在 1 秒以内，当计算时长超过 `delay_time` 时忽略期间的 `MAX_DELAY` 触发。`WATERMARK` 的判断逻辑早于窗口判定，因此可能出现设定 `max_delay` 但仍未产生触发的情况，这是由于窗口并未真正开启。
-- **TRUE_FOR / MAX_DELAY 引用 Tag 列**：窗口触发中的 `TRUE_FOR`（含 `start(...)`、`end(...)` 及 `AND`/`OR` 组合）可将 `duration_time`、`COUNT n` 替换为超级表 Tag 列名；`MAX_DELAY` 同理可引用 duration Tag。duration Tag 支持字符串（如 `'3s'`）或以库时间精度（`ms`、`us` 或 `ns`）为单位的整型；count Tag 须为正整数。`PARTITION BY` 不含 `tbname` 时，被引用 Tag 须显式出现在分区列表中；包含 `tbname` 时，可省略门限 Tag，系统会在内部补充并支持其 `SET TAG` 热更新，显式参与分区的 Tag 仍不允许 `SET TAG`。非法或空值 Tag 会打印 ERROR 并按 0 处理，对应分组继续正常处理且不影响其他分组。开始事件树叶子上的局部 `TRUE_FOR` 以及嵌套 `WINDOW(...)` 触发器暂不支持 Tag 门限。
+- **TRUE_FOR / MAX_DELAY 引用 Tag 列**：窗口触发中的 `TRUE_FOR`（含事件窗口的 `start(...)`、`end(...)` 及 `AND`/`OR` 组合）可将 `duration_time`、`COUNT n` 替换为超级表 Tag 列名；状态窗口的 `START`/`END` 门限不支持 Tag 引用。`MAX_DELAY` 同理可引用 duration Tag。duration Tag 支持字符串（如 `'3s'`）或以库时间精度（`ms`、`us` 或 `ns`）为单位的整型；count Tag 须为正整数。`PARTITION BY` 不含 `tbname` 时，被引用 Tag 须显式出现在分区列表中；包含 `tbname` 时，可省略门限 Tag，系统会在内部补充并支持其 `SET TAG` 热更新，显式参与分区的 Tag 仍不允许 `SET TAG`。非法或空值 Tag 会打印 ERROR 并按 0 处理，对应分组继续正常处理且不影响其他分组。开始事件树叶子上的局部 `TRUE_FOR` 以及嵌套 `WINDOW(...)` 触发器暂不支持 Tag 门限。
 - EVENT_TYPE(event_types)：指定窗口触发的事件类型，可以多选，未指定时默认值为 `WINDOW_CLOSE`。SLIDING 触发（不带 INTERVAL）和 PERIOD 触发不适用（自动忽略）。各选项含义如下：
   - WINDOW_OPEN：窗口启动事件。
   - WINDOW_CLOSE：窗口关闭事件。

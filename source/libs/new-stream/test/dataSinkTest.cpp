@@ -2861,6 +2861,101 @@ TEST(dataSinkTest, alignCacheServesLargeSequentialRequest) { checkLargeSequentia
 
 TEST(dataSinkTest, alignCacheFinishesEachSequentialWindowRequest) { checkLargeSequentialAlignCache(true); }
 
+extern "C" int32_t getEnoughBuffWindow(SAlignGrpMgr* group, size_t size, SAlignBlocksInMem** block);
+
+static Stub* splitWriteStub = nullptr;
+static int32_t splitWriteCalls = 0;
+
+static int32_t failSecondSplitWrite(SAlignGrpMgr* group, size_t size, SAlignBlocksInMem** block) {
+  if (++splitWriteCalls == 2) return TSDB_CODE_OUT_OF_MEMORY;
+  splitWriteStub->reset(getEnoughBuffWindow);
+  int32_t code = getEnoughBuffWindow(group, size, block);
+  splitWriteStub->set(getEnoughBuffWindow, failSecondSplitWrite);
+  return code;
+}
+
+static void checkWideHistoricalBlock(bool failWrite, bool existingTail) {
+  INIT_DATA_SINK();
+  constexpr int32_t rowCount = 4096;
+  constexpr int32_t width = 4096;
+  void* cache = nullptr;
+  ASSERT_EQ(initStreamDataCache(29, 29, 0, DATA_CLEAN_IMMEDIATE, 0, &cache), 0);
+  SSDataBlock* block = nullptr;
+  ASSERT_EQ(createDataBlock(&block), 0);
+  auto timestampInfo = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(TSKEY), 1);
+  auto payloadInfo = createColumnInfoData(TSDB_DATA_TYPE_BINARY, width + VARSTR_HEADER_SIZE, 2);
+  ASSERT_EQ(blockDataAppendColInfo(block, &timestampInfo), 0);
+  ASSERT_EQ(blockDataAppendColInfo(block, &payloadInfo), 0);
+  ASSERT_EQ(blockDataEnsureCapacity(block, rowCount), 0);
+  auto* timestamps = static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 0));
+  auto* payloads = static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 1));
+  char payload[width + VARSTR_HEADER_SIZE];
+  varDataSetLen(payload, width);
+  memset(varDataVal(payload), 'x', width);
+  for (int32_t index = 0; index < rowCount; ++index) {
+    TSKEY timestamp = baseTestTime1 + index / 2;
+    ASSERT_EQ(colDataSetVal(timestamps, index, reinterpret_cast<const char*>(&timestamp), false), 0);
+    ASSERT_EQ(colDataSetVal(payloads, index, payload, false), 0);
+  }
+  block->info.rows = rowCount;
+  if (existingTail) {
+    ASSERT_EQ(putStreamDataCache(cache, 29, baseTestTime1 - 1, baseTestTime1 - 1, block, 0, 0), 0);
+  }
+  if (failWrite) {
+    Stub failure;
+    splitWriteStub = &failure;
+    splitWriteCalls = 0;
+    failure.set(getEnoughBuffWindow, failSecondSplitWrite);
+    EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY,
+              putStreamDataCache(cache, 29, baseTestTime1, baseTestTime1 + rowCount / 2, block, 0, rowCount - 1));
+    failure.reset(getEnoughBuffWindow);
+    splitWriteStub = nullptr;
+  }
+  ASSERT_EQ(putStreamDataCache(cache, 29, baseTestTime1, baseTestTime1 + rowCount / 2,
+                              block, 0, rowCount - 1), 0);
+  blockDataDestroy(block);
+  void* iterator = nullptr;
+  ASSERT_EQ(getStreamDataCache(cache, 29, baseTestTime1, baseTestTime1 + rowCount / 2, &iterator), 0);
+  int32_t rowsRead = 0;
+  while (iterator != nullptr) {
+    SSDataBlock* result = nullptr;
+    ASSERT_EQ(getNextStreamDataCache(&iterator, &result), 0);
+    if (result == nullptr) break;
+    auto* resultTimestamps = static_cast<SColumnInfoData*>(taosArrayGet(result->pDataBlock, 0));
+    auto* resultPayloads = static_cast<SColumnInfoData*>(taosArrayGet(result->pDataBlock, 1));
+    for (int32_t index = 0; index < result->info.rows; ++index, ++rowsRead) {
+      EXPECT_EQ(*reinterpret_cast<const TSKEY*>(colDataGetData(resultTimestamps, index)),
+                baseTestTime1 + rowsRead / 2);
+      EXPECT_EQ(varDataLen(colDataGetData(resultPayloads, index)), width);
+      EXPECT_EQ(memcmp(varDataVal(colDataGetData(resultPayloads, index)), varDataVal(payload), width), 0);
+    }
+    blockDataDestroy(result);
+  }
+  EXPECT_EQ(rowsRead, rowCount);
+  if (existingTail) {
+    ASSERT_EQ(getStreamDataCache(cache, 29, baseTestTime1 - 1, baseTestTime1 - 1, &iterator), 0);
+    SSDataBlock* result = nullptr;
+    ASSERT_EQ(getNextStreamDataCache(&iterator, &result), 0);
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(1, result->info.rows);
+    blockDataDestroy(result);
+    if (iterator != nullptr) cancelStreamDataCacheIterate(&iterator);
+  }
+  destroyDataSinkMgr();
+}
+
+TEST(dataSinkTest, alignCachePreservesWideHistoricalBlockAcrossStorageBlocks) {
+  checkWideHistoricalBlock(false, false);
+}
+
+TEST(dataSinkTest, alignCacheRollsBackFailedSplitWriteBeforeRetry) {
+  checkWideHistoricalBlock(true, false);
+}
+
+TEST(dataSinkTest, alignCacheRollsBackFailedSplitWritePreservingExistingTail) {
+  checkWideHistoricalBlock(true, true);
+}
+
 TEST(dataSinkTest, alignCacheFindsLateFragmentAfterFutureMovedWindow) {
   INIT_DATA_SINK();
   void* cache = nullptr;

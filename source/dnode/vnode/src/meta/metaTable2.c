@@ -1705,6 +1705,7 @@ int32_t metaMarkTableTxnStatus(SMeta *pMeta, int64_t uid, int64_t txnId, int8_t 
     return code;
   }
 
+  atomic_add_fetch_64(&pMeta->tableEntryGen, 1);
   code = tdbTbUpsert(pMeta->pTbDb, &key, sizeof(key), newValue, encodeSize, pMeta->txn);
   taosMemoryFree(newValue);
   if (code == TSDB_CODE_SUCCESS && bumpVtableGen) {
@@ -1930,6 +1931,7 @@ int32_t metaRollbackAlterTable(SMeta *pMeta, int64_t uid, int64_t prevVersion) {
     }
     metaReaderClear(&mr2);
   }
+  atomic_add_fetch_64(&pMeta->tableEntryGen, 1);
   code = tdbTbUpsert(pMeta->pUidIdx, &uid, sizeof(uid), &uidVal, sizeof(uidVal), pMeta->txn);
   if (code) {
     metaULock(pMeta);

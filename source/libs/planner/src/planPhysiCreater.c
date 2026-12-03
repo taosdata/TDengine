@@ -7261,6 +7261,7 @@ static int32_t createStateWindowPhysiNode(SPhysiPlanContext* pCxt, SNodeList* pC
   SNodeList* pPrecalcExprs = NULL;
   SNodeList* pStateKeys = NULL;
   int32_t    code = rewritePrecalcExprs(pCxt, pWindowLogicNode->pStateExprs, &pPrecalcExprs, &pStateKeys);
+  if (code == TSDB_CODE_SUCCESS) code = nodesCloneList(pWindowLogicNode->pStateZeroths, &pState->pStateZeroths);
 
   SDataBlockDescNode* pChildTupe = NULL;
   if (TSDB_CODE_SUCCESS == code) {
@@ -7282,6 +7283,12 @@ static int32_t createStateWindowPhysiNode(SPhysiPlanContext* pCxt, SNodeList* pC
   pState->trueForType = pWindowLogicNode->trueForType;
   pState->trueForCount = pWindowLogicNode->trueForCount;
   pState->trueForDuration = pWindowLogicNode->trueForDuration;
+  pState->startTrueForType = pWindowLogicNode->startTrueForType;
+  pState->startTrueForCount = pWindowLogicNode->startTrueForCount;
+  pState->startTrueForDuration = pWindowLogicNode->startTrueForDuration;
+  pState->endTrueForType = pWindowLogicNode->endTrueForType;
+  pState->endTrueForCount = pWindowLogicNode->endTrueForCount;
+  pState->endTrueForDuration = pWindowLogicNode->endTrueForDuration;
 
   if (TSDB_CODE_SUCCESS == code) {
     code = createWindowPhysiNodeFinalize(pCxt, pChildren, &pState->window, pWindowLogicNode);

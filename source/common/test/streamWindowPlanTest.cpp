@@ -733,6 +733,11 @@ TEST(StreamWindowPlanTest, validatesPureSlidingAndStateCapabilities) {
   layer(stateLeaf.get(), 1)->trigger.stateWin.trueForDuration = 1;
   layer(stateLeaf.get(), 1)->trigger.stateWin.zeroth = dupText("[{\"NodeType\":2}]");
   EXPECT_EQ(TSDB_CODE_SUCCESS, tValidateStreamWindowPlan(stateLeaf.get(), &ctx));
+  layer(stateLeaf.get(), 1)->trigger.stateWin.endTrueForCount = 2;
+  EXPECT_NE(TSDB_CODE_SUCCESS, tValidateStreamWindowPlan(stateLeaf.get(), &ctx));
+  layer(stateLeaf.get(), 1)->trigger.stateWin.endTrueForCount = 0;
+  layer(state.get(), 0)->trigger.stateWin.startTrueForCount = 2;
+  EXPECT_NE(TSDB_CODE_SUCCESS, tValidateStreamWindowPlan(state.get(), &ctx));
 }
 
 TEST(StreamWindowPlanTest, rejectsMultiStartEventOnlyWhenNonLeaf) {
