@@ -38,12 +38,72 @@
 #include "stub.h"
 #include "systable.h"
 
+#include "libs/function/functionMgt.h"
 #include "libs/scalar/scalar.h"
 
 using namespace std;
 
 namespace ParserTest {
 class ParserStreamTest : public ParserDdlTest {};
+
+TEST_F(ParserStreamTest, StreamSelectWithoutFromPlan) {
+  setCheckDdlFunc([](const SQuery* query, ParserStage stage) {
+    ASSERT_EQ(stage, PARSER_STAGE_TRANSLATE);
+    SCMCreateStreamReq                                                 req = {};
+    unique_ptr<SCMCreateStreamReq, decltype(&tFreeSCMCreateStreamReq)> guard(&req, tFreeSCMCreateStreamReq);
+    ASSERT_EQ(0, tDeserializeSCMCreateStreamReq(query->pCmdMsg->pMsg, query->pCmdMsg->msgLen, &req));
+    ASSERT_NE(req.calcPlan, nullptr);
+    EXPECT_EQ(0, taosArrayGetSize(req.calcScanPlanList));
+    EXPECT_NE(0, req.placeHolderBitmap & PLACE_HOLDER_WSTART);
+    ASSERT_EQ(2, taosArrayGetSize(req.outCols));
+    EXPECT_EQ(TSDB_DATA_TYPE_TIMESTAMP, static_cast<SFieldWithOptions*>(taosArrayGet(req.outCols, 0))->type);
+    EXPECT_EQ(TSDB_DATA_TYPE_INT, static_cast<SFieldWithOptions*>(taosArrayGet(req.outCols, 1))->type);
+
+    SNode* decoded = nullptr;
+    ASSERT_EQ(0, nodesStringToNode(static_cast<const char*>(req.calcPlan), &decoded));
+    unique_ptr<SNode, decltype(&nodesDestroyNode)> planGuard(decoded, nodesDestroyNode);
+    ASSERT_EQ(nodeType(decoded), QUERY_NODE_PHYSICAL_PLAN);
+    auto* plan = reinterpret_cast<SQueryPlan*>(decoded);
+    ASSERT_EQ(1, LIST_LENGTH(plan->pSubplans));
+    auto* level = reinterpret_cast<SNodeListNode*>(nodesListGetNode(plan->pSubplans, 0));
+    ASSERT_EQ(1, LIST_LENGTH(level->pNodeList));
+    auto* subplan = reinterpret_cast<SSubplan*>(nodesListGetNode(level->pNodeList, 0));
+    ASSERT_NE(subplan->pNode, nullptr);
+    ASSERT_EQ(subplan->pNode->type, QUERY_NODE_PHYSICAL_PLAN_PROJECT);
+    auto* project = reinterpret_cast<SProjectPhysiNode*>(subplan->pNode);
+    EXPECT_EQ(0, LIST_LENGTH(project->node.pChildren));
+    ASSERT_EQ(2, LIST_LENGTH(project->pProjections));
+    auto* target = reinterpret_cast<STargetNode*>(nodesListGetNode(project->pProjections, 0));
+    bool  found = false;
+    nodesWalkExpr(
+        target->pExpr,
+        [](SNode* node, void* context) {
+          if (nodeType(node) == QUERY_NODE_FUNCTION &&
+              reinterpret_cast<SFunctionNode*>(node)->funcType == FUNCTION_TYPE_TWSTART) {
+            *static_cast<bool*>(context) = true;
+          }
+          return DEAL_RES_CONTINUE;
+        },
+        &found);
+    EXPECT_TRUE(found);
+  });
+  run("create stream stream_streamdb.s_nofrom state_window(c1) from stream_triggerdb.stream_t1 "
+      "into stream_outdb.nofrom_out as select _twstart + 0s as output_timestamp, cast(1 as int) as `属性238`");
+}
+
+TEST_F(ParserStreamTest, StreamSelectWithoutFromValidation) {
+  const string prefix =
+      "create stream stream_streamdb.s_nofrom state_window(c1) from stream_triggerdb.stream_t1 "
+      "into stream_outdb.nofrom_out as ";
+  run(prefix + "select _twstart as ts_out, 1 as v where ts > _twstart", TSDB_CODE_PAR_INVALID_COLUMN,
+      PARSER_STAGE_TRANSLATE);
+  run(prefix + "select 1 as ts_out, 2 as v", TSDB_CODE_STREAM_INVALID_OUT_TABLE, PARSER_STAGE_TRANSLATE);
+  run(prefix + "select _twstart as ts_out, 1 as v where length(database()) > 0", TSDB_CODE_PAR_STREAM_NOT_ALLOWED_FUNC,
+      PARSER_STAGE_TRANSLATE);
+  run("create stream stream_streamdb.s_nofrom period(1s) from stream_triggerdb.stream_t1 "
+      "into stream_outdb.nofrom_out as select _twstart as ts_out, 1 as v",
+      TSDB_CODE_STREAM_INVALID_PLACE_HOLDER, PARSER_STAGE_TRANSLATE);
+}
 
 TEST_F(ParserStreamTest, DescribeCreateStreamLocal) {
   useDb("root", "stream_streamdb");
@@ -318,14 +378,19 @@ TEST_F(ParserStreamTest, PreviousWindowPlaceholdersRejectNonWindowEvents) {
       TSDB_CODE_STREAM_INVALID_PLACE_HOLDER);
 }
 
-TEST_F(ParserStreamTest, RejectsConcatenatedCreateStreamWithoutCrashing) {
-  run("create stream stream_streamdb.s_invalid interval(1s) sliding(1s) "
-      "from stream_triggerdb.stream_t1 into stream_outdb.stream_out "
-      "as select _twstart, CLIENT_VERSION();"
-      "create stream stream_streamdb.s_invalid interval(1s) sliding(1s) "
-      "from stream_triggerdb.stream_t1 into stream_outdb.stream_out "
-      "as select _twstart, CURRENT_USER();",
-      TSDB_CODE_STREAM_INVALID_QUERY, PARSER_STAGE_TRANSLATE);
+TEST_F(ParserStreamTest, ConcatenatedCreateStreamTranslatesFirstStatement) {
+  setCheckDdlFunc([](const SQuery* query, ParserStage stage) {
+    ASSERT_EQ(stage, PARSER_STAGE_TRANSLATE);
+    ASSERT_EQ(nodeType(query->pRoot), QUERY_NODE_CREATE_STREAM_STMT);
+    EXPECT_STREQ(reinterpret_cast<const SCreateStreamStmt*>(query->pRoot)->streamName, "s_first");
+    ASSERT_NE(query->pCmdMsg, nullptr);
+    EXPECT_EQ(query->pCmdMsg->msgType, TDMT_MND_CREATE_STREAM);
+  });
+  const string trigger = " interval(1s) sliding(1s) from stream_triggerdb.stream_t1 into stream_outdb.stream_out ";
+  for (const string source : {" from %%trows", ""}) {
+    run("create stream stream_streamdb.s_first" + trigger + "as select _twstart, 1 as v" + source + ";" +
+        "create stream stream_streamdb.s_second" + trigger + "as select _twstart, 2 as v" + source + ";");
+  }
 }
 
 namespace {

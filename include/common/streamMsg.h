@@ -2182,6 +2182,9 @@ typedef struct SStreamRuntimeFuncInfo {
   // Borrowed from the local runner; never serialized with calculation requests.
   struct SStreamDerivativeLogState* pDerivativeLogState;
   int64_t derivativeLogEpoch;
+
+  // Runner-local clock shared across fetches of one calculation.
+  int64_t statementTimeNs;
 } SStreamRuntimeFuncInfo;
 
 /** Borrowed members require the source to outlive this view. After prepare, keep

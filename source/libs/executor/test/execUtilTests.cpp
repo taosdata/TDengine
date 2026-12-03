@@ -19077,6 +19077,125 @@ int32_t makeProjectTestDesc(int8_t outputType, int32_t outputBytes, SDataBlockDe
   return makeProjectTestDesc({{outputType, outputBytes}}, ppDesc);
 }
 
+class StreamSourceLessProjectTest : public ::testing::Test {
+ protected:
+  ExecutorTempDirGuard tempDir;
+  SStreamRuntimeInfo   runtime = {};
+  SExecTaskInfo       *task = nullptr;
+  SProjectPhysiNode   *plan = nullptr;
+
+  void SetUp() override {
+    ASSERT_EQ(tempDir.code, 0);
+    ASSERT_EQ(fmFuncMgtInit(), 0);
+    SStorageAPI storage = {};
+    ASSERT_EQ(doCreateTask(1, 1, 1, OPTR_EXEC_MODEL_STREAM, &storage, &task), 0);
+    task->pStreamRuntimeInfo = &runtime;
+    runtime.funcInfo.hasPlaceHolder = true;
+    runtime.funcInfo.pStreamPesudoFuncVals = taosArrayInit(2, sizeof(SSTriggerCalcParam));
+    ASSERT_NE(runtime.funcInfo.pStreamPesudoFuncVals, nullptr);
+    ASSERT_EQ(nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_PROJECT, reinterpret_cast<SNode **>(&plan)), 0);
+  }
+
+  void TearDown() override {
+    doDestroyTask(task);
+    taosArrayDestroy(runtime.funcInfo.pStreamPesudoFuncVals);
+    nodesDestroyNode(reinterpret_cast<SNode *>(plan));
+    fmFuncMgtDestroy();
+  }
+};
+
+TEST_F(StreamSourceLessProjectTest, TodayUsesCalculationDateAcrossMidnight) {
+  ASSERT_EQ(makeProjectTestDesc(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), &plan->node.pOutputDataBlockDesc), 0);
+  plan->node.pOutputDataBlockDesc->precision = TSDB_TIME_PRECISION_MICRO;
+  STargetNode *target = nullptr;
+  ASSERT_EQ(nodesMakeNode(QUERY_NODE_TARGET, reinterpret_cast<SNode **>(&target)), 0);
+  ASSERT_EQ(nodesListMakeStrictAppend(&plan->pProjections, reinterpret_cast<SNode *>(target)), 0);
+  ASSERT_EQ(nodesMakeNode(QUERY_NODE_FUNCTION, &target->pExpr), 0);
+  auto *today = reinterpret_cast<SFunctionNode *>(target->pExpr);
+  tstrncpy(today->functionName, "today", sizeof(today->functionName));
+  tstrncpy(today->tzName, "UTC", sizeof(today->tzName));
+  today->node.resType.precision = TSDB_TIME_PRECISION_MICRO;
+  ASSERT_EQ(fmGetFuncInfo(today, nullptr, 0), 0);
+  ASSERT_EQ(createProjectOperatorInfo(nullptr, plan, task, &task->pRoot), 0);
+
+  const int64_t midnightUs = 1735689600000000LL;
+  const int64_t dayUs = 86400000000LL;
+  for (int64_t offsetNs : {-1, 1}) {
+    ASSERT_EQ(runtime.funcInfo.statementTimeNs, 0);
+    runtime.funcInfo.statementTimeNs = midnightUs * 1000 + offsetNs;
+    SSDataBlock *block = nullptr;
+    bool         finished = false;
+    ASSERT_EQ(streamExecuteTask(task, &block, &finished), 0);
+    ASSERT_NE(block, nullptr);
+    ASSERT_EQ(block->info.rows, 1);
+    auto *column = static_cast<SColumnInfoData *>(taosArrayGet(block->pDataBlock, 0));
+    ASSERT_FALSE(colDataIsNull_s(column, 0));
+    EXPECT_EQ(GET_INT64_VAL(colDataGetData(column, 0)), offsetNs < 0 ? midnightUs - dayUs : midnightUs);
+    ASSERT_EQ(streamClearStatesForOperators(task), 0);
+  }
+}
+
+TEST_F(StreamSourceLessProjectTest, ReadsCurrentWindowAfterReset) {
+  ASSERT_EQ(makeProjectTestDesc({{TSDB_DATA_TYPE_TIMESTAMP, 8}, {TSDB_DATA_TYPE_TIMESTAMP, 8}, {TSDB_DATA_TYPE_INT, 4}},
+                                &plan->node.pOutputDataBlockDesc),
+            0);
+  plan->node.pOutputDataBlockDesc->precision = TSDB_TIME_PRECISION_MICRO;
+  SFunctionNode *start = nullptr;
+  ASSERT_EQ(makeExternalWindowPseudoFunction("_twstart", -1, &start), 0);
+  start->node.resType.precision = TSDB_TIME_PRECISION_MICRO;
+  SNode *operand = nullptr;
+  ASSERT_EQ(nodesCloneNode(reinterpret_cast<SNode *>(start), &operand), 0);
+  SOperatorNode *sum = nullptr;
+  ASSERT_EQ(nodesMakeNode(QUERY_NODE_OPERATOR, reinterpret_cast<SNode **>(&sum)), 0);
+  sum->opType = OP_TYPE_ADD;
+  sum->node.resType = start->node.resType;
+  sum->pLeft = operand;
+  auto *zero = reinterpret_cast<SValueNode *>(makeIntValue(0));
+  zero->flag |= VALUE_FLAG_IS_DURATION;
+  zero->unit = TIME_UNIT_SECOND;
+  zero->node.resType.type = TSDB_DATA_TYPE_BIGINT;
+  zero->node.resType.bytes = sizeof(int64_t);
+  zero->node.resType.precision = TSDB_TIME_PRECISION_MICRO;
+  sum->pRight = reinterpret_cast<SNode *>(zero);
+
+  SNode *expressions[] = {reinterpret_cast<SNode *>(start), reinterpret_cast<SNode *>(sum), makeIntValue(1)};
+  for (int slot = 0; slot < 3; ++slot) {
+    STargetNode *target = nullptr;
+    ASSERT_EQ(nodesMakeNode(QUERY_NODE_TARGET, reinterpret_cast<SNode **>(&target)), 0);
+    target->slotId = slot;
+    target->pExpr = expressions[slot];
+    ASSERT_EQ(nodesListMakeStrictAppend(&plan->pProjections, reinterpret_cast<SNode *>(target)), 0);
+  }
+
+  const int64_t starts[] = {1735689600000123LL, 1735689601000456LL};
+  for (int64_t ts : starts) {
+    auto param = makeExternalWindowParam(ts, ts, 0, 1);
+    ASSERT_NE(taosArrayPush(runtime.funcInfo.pStreamPesudoFuncVals, &param), nullptr);
+  }
+  ASSERT_EQ(createProjectOperatorInfo(nullptr, plan, task, &task->pRoot), 0);
+  for (int i = 0; i < 2; ++i) {
+    if (i > 0) ASSERT_EQ(task->pRoot->fpSet.resetStateFn(task->pRoot), 0);
+    runtime.funcInfo.curIdx = i;
+    SSDataBlock *block = nullptr;
+    bool         finished = false;
+    ASSERT_EQ(streamExecuteTask(task, &block, &finished), 0);
+    ASSERT_NE(block, nullptr);
+    ASSERT_EQ(block->info.rows, 1);
+    for (int slot = 0; slot < 3; ++slot) {
+      auto *column = static_cast<SColumnInfoData *>(taosArrayGet(block->pDataBlock, slot));
+      ASSERT_FALSE(colDataIsNull_s(column, 0));
+      if (slot < 2) {
+        EXPECT_EQ(GET_INT64_VAL(colDataGetData(column, 0)), starts[i]);
+      } else {
+        EXPECT_EQ(GET_INT32_VAL(colDataGetData(column, 0)), 1);
+      }
+    }
+    ASSERT_EQ(streamExecuteTask(task, &block, &finished), 0);
+    EXPECT_EQ(block, nullptr);
+    EXPECT_TRUE(finished);
+  }
+}
+
 int32_t appendProjectTestColumnProjection(SProjectPhysiNode *pNode, int64_t inputBlockId = kProjectTestInputBlockId) {
   SColumnNode *pColumn = nullptr;
   STargetNode *pTarget = nullptr;
