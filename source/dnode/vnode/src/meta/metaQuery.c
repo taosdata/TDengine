@@ -3148,8 +3148,24 @@ int32_t metaGetStbStats(void *pVnode, int64_t uid, int64_t *numOfTables, int32_t
     if (flags) *flags = state.flags;
     goto _exit;
   }
+  metaULock(pVnodeObj->pMeta);
 
-  // slow path: search TDB
+  // slow path: search TDB and fill the cache under ONE write lock. Releasing the lock between the TDB
+  // read and the cache upsert lets a concurrent child table create / alter stb run while the cache has
+  // no entry (metaUpdateStbStats is a no-op on a miss), after which a stale ctbNum/colNum would be
+  // upserted and every later incremental update (ctbNum * deltaCol) would be computed from it.
+  // The helpers below do not take the meta lock themselves (lock=0 / NOLOCK).
+  metaWLock(pVnodeObj->pMeta);
+
+  // re-check: another thread may have filled or updated the entry while the lock was released
+  if (metaStatsCacheGet(pVnodeObj->pMeta, uid, &state) == TSDB_CODE_SUCCESS) {
+    metaULock(pVnodeObj->pMeta);
+    if (numOfTables) *numOfTables = state.ctbNum;
+    if (numOfCols) *numOfCols = state.colNum;
+    if (flags) *flags = state.flags;
+    goto _exit;
+  }
+
   int64_t ctbNum = 0;
   int32_t colNum = 0;
   int64_t keep = 0;
@@ -3162,22 +3178,16 @@ int32_t metaGetStbStats(void *pVnode, int64_t uid, int64_t *numOfTables, int32_t
   if (TSDB_CODE_SUCCESS == code) {
     code = vnodeGetStbInfo(pVnode, uid, &keep, &flag);
   }
-  metaULock(pVnodeObj->pMeta);
   if (TSDB_CODE_SUCCESS != code) {
+    metaULock(pVnodeObj->pMeta);
     goto _exit;
   }
-
-  if (numOfTables) *numOfTables = ctbNum;
-  if (numOfCols) *numOfCols = colNum;
-  if (flags) *flags = flag;
 
   state.uid = uid;
   state.ctbNum = ctbNum;
   state.colNum = colNum;
   state.flags = flag;
   state.keep = keep;
-  // upsert the cache
-  metaWLock(pVnodeObj->pMeta);
 
   int32_t ret = metaStatsCacheUpsert(pVnodeObj->pMeta, &state);
   if (ret) {
@@ -3186,6 +3196,10 @@ int32_t metaGetStbStats(void *pVnode, int64_t uid, int64_t *numOfTables, int32_t
   }
 
   metaULock(pVnodeObj->pMeta);
+
+  if (numOfTables) *numOfTables = ctbNum;
+  if (numOfCols) *numOfCols = colNum;
+  if (flags) *flags = flag;
 
 _exit:
   return code;
