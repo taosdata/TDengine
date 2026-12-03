@@ -54,6 +54,10 @@ typedef struct SLogicPlanContext {
   SMsgBuf       msgBuf;
   SLogicNode*   pCurrRoot;
   SSHashObj*    pChildTables;
+  SSHashObj*    pInheritedPrunedCols;
+  bool          inheritedPrunedData;  // pruned data columns still contribute timestamps
+  const SArray* pInheritedAlignRules;
+  const SNode*  pInheritedRange;
   int32_t       nextExtScanAliasId;
   bool          streamExtWindowTreeChecked;
   bool          streamExtWindowTreeEnabled;
@@ -659,7 +663,8 @@ static bool timeAlignScanColExists(const SNodeList* pCols, col_id_t colId) {
   SNode* pNode = NULL;
   FOREACH(pNode, (SNodeList*)pCols) {
     if (QUERY_NODE_COLUMN != nodeType(pNode)) continue;
-    if (((SColumnNode*)pNode)->colId == colId) return true;
+    const SColumnNode* col = (const SColumnNode*)pNode;
+    if (col->colId == colId && !col->isAlignOut) return true;
   }
   return false;
 }
@@ -674,10 +679,20 @@ static bool timeAlignOutNameExists(const SNodeList* pCols, const char* outName) 
   return false;
 }
 
+static bool referencesAlignOutput(const SNodeList* cols, const char* name) {
+  SNode* node = NULL;
+  FOREACH(node, cols) {
+    if (nodeType(node) == QUERY_NODE_COLUMN && ((SColumnNode*)node)->isAlignOut &&
+        strcasecmp(((SColumnNode*)node)->colName, name) == 0)
+      return true;
+  }
+  return false;
+}
+
 // The scan reads only real table columns.  Align outputs are recorded in pAlignCols and
 // appended to the scan's output targets later; they are never scan columns.
-static int32_t prepareTimeAlignScanCols(SVirtualTableNode* pTable, SNodeList** ppScanCols,
-                                        SNodeList** ppScanPseudoCols, SNodeList** ppAlignCols) {
+static int32_t prepareTimeAlignScanCols(SVirtualTableNode* pTable, SNodeList** ppScanCols, SNodeList** ppScanPseudoCols,
+                                        SNodeList** ppAlignCols, bool prune) {
   if (pTable->pAlignCols == NULL || pTable->pMeta == NULL) return TSDB_CODE_SUCCESS;
   if (*ppScanCols == NULL) {
     int32_t code = nodesMakeList(ppScanCols);
@@ -691,6 +706,7 @@ static int32_t prepareTimeAlignScanCols(SVirtualTableNode* pTable, SNodeList** p
   const STableMeta* pMeta = pTable->pMeta;
   for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pTable->pAlignCols); ++i) {
     const SAlignOutCol* pOut = taosArrayGet(pTable->pAlignCols, i);
+    if (prune && !referencesAlignOutput(*ppScanCols, pOut->outName)) continue;
     const SSchema*      pSrc = NULL;
     for (int32_t j = 1; j < pMeta->tableInfo.numOfColumns; ++j) {
       if (pMeta->schema[j].colId == pOut->srcColId) {
@@ -714,7 +730,14 @@ static int32_t prepareTimeAlignScanCols(SVirtualTableNode* pTable, SNodeList** p
     }
   }
 
-  if (pTable->outputRaw) {
+  if (prune) {
+    SNode* col = NULL;
+    FOREACH(col, *ppScanCols) {
+      if (((SColumnNode*)col)->isAlignOut) ERASE_NODE(*ppScanCols);
+    }
+  }
+
+  if (pTable->outputRaw && !prune) {
     for (int32_t i = 1; i < pMeta->tableInfo.numOfColumns; ++i) {
       if (timeAlignScanColExists(*ppScanCols, pMeta->schema[i].colId)) continue;
       SNode* pCol = createVtbDataCol(pTable, &pMeta->schema[i]);
@@ -914,15 +937,6 @@ static const SSchema* findRealAlignSrcSchema(const STableMeta* pMeta, col_id_t c
 
 // The scan reads only real table columns.  Align outputs are recorded in
 // pAlignCols and appended to the scan's output targets later.
-static bool referencesAlignOutput(const SNodeList* cols, const char* name) {
-  SNode* node = NULL;
-  FOREACH(node, cols) {
-    if (nodeType(node) == QUERY_NODE_COLUMN && ((SColumnNode*)node)->isAlignOut &&
-        strcasecmp(((SColumnNode*)node)->colName, name) == 0) return true;
-  }
-  return false;
-}
-
 static int32_t prepareRealTimeAlignScanCols(SRealTableNode* pTable, bool prune,
                                             SNodeList** ppScanCols, SNodeList** ppAlignCols) {
   if (!pTable->pAlignCols || !pTable->pMeta) return TSDB_CODE_SUCCESS;
@@ -2562,6 +2576,93 @@ static void markViewPreserveGroupId(SLogicNode* pNode) {
   }
 }
 
+// The ordinary column walker visits ON. Temporal JOINs store their time keys separately.
+static int32_t collectInheritedJoinTimeCols(SNode* table, const char* alias, SNodeList** required) {
+  if (nodeType(table) != QUERY_NODE_JOIN_TABLE) return TSDB_CODE_SUCCESS;
+  SJoinTableNode* join = (SJoinTableNode*)table;
+  if (join->addPrimCond) {
+    PLAN_ERR_RET(nodesCollectColumnsFromNode(join->addPrimCond, alias, COLLECT_COL_TYPE_ALL, required));
+  }
+  PLAN_ERR_RET(collectInheritedJoinTimeCols(join->pLeft, alias, required));
+  return collectInheritedJoinTimeCols(join->pRight, alias, required);
+}
+
+// A stream accepts TIME_ALIGN over a temp table only for the translator's
+// parent VST expansion. Its generated SELECTs expose the same parent schema.
+static int32_t createInheritedAlignInput(SLogicPlanContext* pCxt, SSelectStmt* pSelect, STempTableNode* pTable,
+                                         SLogicNode** pRoot) {
+  SSetOperator* set = nodeType(pTable->pSubquery) == QUERY_NODE_SET_OPERATOR ? (SSetOperator*)pTable->pSubquery : NULL;
+  int32_t       leaves = set ? setOperatorChildCount(set) : 1;
+  SNodeList*    required = NULL;
+  int32_t       code =
+      nodesCollectColumns(pSelect, SQL_CLAUSE_FROM, pTable->table.tableAlias, COLLECT_COL_TYPE_ALL, &required);
+  if (code) return code;
+  SSHashObj* pruned = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY));
+  if (!pruned) {
+    nodesDestroyList(required);
+    return terrno;
+  }
+  PLAN_ERR_JRET(collectInheritedJoinTimeCols(pSelect->pFromTable, pTable->table.tableAlias, &required));
+  // Generated leaves expose the parent schema in order, with the primary timestamp first.
+  // A nested temporal JOIN inherits a different driving key only from an input that consumes it.
+  bool prunedData = false;
+  for (int32_t j = taosArrayGetSize(pTable->pAlignCols); j-- > 0;) {
+    const SAlignOutCol* rule = taosArrayGet(pTable->pAlignCols, j);
+    if (!referencesAlignOutput(required, rule->outName)) taosArrayRemove(pTable->pAlignCols, j);
+  }
+  // Aligned references consume their rule's source, even if another raw column has the output name.
+  filterTimeAlignNodes(required);
+  for (int32_t i = 0; i < leaves; ++i) {
+    SSelectStmt* leaf = (SSelectStmt*)(set ? setOperatorChildAt(set, i) : pTable->pSubquery);
+    SNode*       proj = NULL;
+    FOREACH(proj, leaf->pProjectionList) {
+      const char* name = ((SExprNode*)proj)->aliasName;
+      if (i > 0) {
+        if (tSimpleHashGet(pruned, name, strlen(name))) ERASE_NODE(leaf->pProjectionList);
+        continue;
+      }
+      if (nodeType(proj) != QUERY_NODE_COLUMN) continue;
+      const SColumnNode* col = (SColumnNode*)proj;
+      if ((col->colType != COLUMN_TYPE_COLUMN && col->colType != COLUMN_TYPE_TAG) ||
+          col->colId == PRIMARYKEY_TIMESTAMP_COL_ID || findAlignInputTarget(required, name))
+        continue;
+      bool alignInput = false;
+      for (int32_t j = 0; j < taosArrayGetSize(pTable->pAlignCols); ++j) {
+        const SAlignOutCol* rule = taosArrayGet(pTable->pAlignCols, j);
+        if (strcasecmp(rule->srcName, name) == 0) {
+          alignInput = true;
+          break;
+        }
+      }
+      if (alignInput) continue;
+      if (col->colType == COLUMN_TYPE_COLUMN) prunedData = true;
+      PLAN_ERR_JRET(tSimpleHashPut(pruned, name, strlen(name), NULL, 0));
+      ERASE_NODE(leaf->pProjectionList);
+    }
+  }
+  if (set) {
+    SNode* proj = NULL;
+    FOREACH(proj, set->pProjectionList) {
+      const char* name = ((SExprNode*)proj)->aliasName;
+      if (tSimpleHashGet(pruned, name, strlen(name))) ERASE_NODE(set->pProjectionList);
+    }
+  }
+  pCxt->pInheritedPrunedCols = pruned;
+  pCxt->inheritedPrunedData = prunedData;
+  pCxt->pInheritedAlignRules = pTable->pAlignCols;
+  // The outer SELECT range belongs to the JOIN result when this table is one input.
+  pCxt->pInheritedRange = pSelect->pFromTable == (SNode*)pTable ? pSelect->pTimeRange : NULL;
+  code = createQueryLogicNode(pCxt, pTable->pSubquery, pRoot);
+  pCxt->pInheritedPrunedCols = NULL;
+  pCxt->inheritedPrunedData = false;
+  pCxt->pInheritedAlignRules = NULL;
+  pCxt->pInheritedRange = NULL;
+_return:
+  tSimpleHashCleanup(pruned);
+  nodesDestroyList(required);
+  return code;
+}
+
 static int32_t createSubqueryLogicNode(SLogicPlanContext* pCxt, SSelectStmt* pSelect, STempTableNode* pTable,
                                        SLogicNode** pLogicNode) {
   if (pTable->pAlignCols == NULL) {
@@ -2569,7 +2670,11 @@ static int32_t createSubqueryLogicNode(SLogicPlanContext* pCxt, SSelectStmt* pSe
   }
 
   SLogicNode* pRoot = NULL;
-  PLAN_ERR_RET(createQueryLogicNode(pCxt, pTable->pSubquery, &pRoot));
+  if (inStreamCalcClause(pCxt->pPlanCxt)) {
+    PLAN_ERR_RET(createInheritedAlignInput(pCxt, pSelect, pTable, &pRoot));
+  } else {
+    PLAN_ERR_RET(createQueryLogicNode(pCxt, pTable->pSubquery, &pRoot));
+  }
   // Only a PARTITION BY view without ORDER BY/DISTINCT keeps partition
   // grouping; preserve the block groupId through the view's plan so the fill
   // Projection can align each partition independently.  Other views emit no
@@ -7425,10 +7530,10 @@ static int32_t createVirtualSuperTableLogicNode(SLogicPlanContext* pCxt, SSelect
     }
   }
 
-  bool streamLayout = inStreamTriggerClause(pCxt->pPlanCxt) ||
-                      inStreamCalcClause(pCxt->pPlanCxt) || pCxt->pPlanCxt->topicQuery;
+  bool streamLayout = inStreamTriggerClause(pCxt->pPlanCxt) || pCxt->pPlanCxt->topicQuery;
+  bool alignedCalc = pVirtualTable->pAlignCols && inStreamCalcClause(pCxt->pPlanCxt);
   bool alignAllCols = pVirtualTable->pAlignCols && streamLayout;
-  if (pVirtualTable->pAlignCols && !streamLayout) {
+  if ((pVirtualTable->pAlignCols && !streamLayout) || pCxt->pInheritedPrunedCols) {
     // Dynamic column maps address slots in this same compact, sorted prefix.
     SScanLogicNode* real = (SScanLogicNode*)pRealTableScan;
     PLAN_ERR_JRET(eliminateDupScanCols(pVtableScan->pScanCols));
@@ -7446,6 +7551,38 @@ static int32_t createVirtualSuperTableLogicNode(SLogicPlanContext* pCxt, SSelect
       if (!schema) PLAN_ERR_JRET(TSDB_CODE_PAR_INVALID_COLUMN);
       const SSchemaExt* ext = meta->schemaExt ? meta->schemaExt + (schema - meta->schema) : NULL;
       PLAN_ERR_JRET(scanAddCol(pRealTableScan, NULL, &pVirtualTable->table, schema, ext, id, NULL, false));
+    }
+    // A filtered leaf would require applying its predicate while seeking seeds.
+    if (pCxt->pInheritedPrunedCols && (pCxt->pInheritedRange || IS_TSWINDOW_SPECIFIED(pSelect->timeRange)) &&
+        !pSelect->pWhere && !real->pTimeRange &&
+        (!taosArrayGetSize(pCxt->pInheritedAlignRules) || pVirtualTable->placeholderType == SP_PARTITION_TBNAME)) {
+      PLAN_ERR_JRET(nodesCloneNode(pCxt->pInheritedRange, &real->pTimeRange));
+      real->scanRange = pSelect->timeRange;
+      STimeRangeNode* range = (STimeRangeNode*)real->pTimeRange;
+      real->alignSourceRange = true;
+      if ((range && range->pStart) || real->scanRange.skey != TSKEY_MIN) {
+        for (int32_t i = 0; i < taosArrayGetSize(pCxt->pInheritedAlignRules); ++i) {
+          const SAlignOutCol* rule = taosArrayGet(pCxt->pInheritedAlignRules, i);
+          SColumnNode*        src = (SColumnNode*)findAlignInputTarget(pVtableScan->pScanCols, rule->srcName);
+          if (!src || src->colId == PRIMARYKEY_TIMESTAMP_COL_ID) {
+            // A tag or timestamp rule consumes row order even without a data
+            // value to seed. Preserve its full prefix.
+            if (range) {
+              nodesDestroyNode(range->pStart);
+              range->pStart = NULL;
+              range->needCalc = true;
+            }
+            real->scanRange.skey = TSKEY_MIN;
+            taosArrayDestroy(real->pAlignSeedPrevCols);
+            real->pAlignSeedPrevCols = NULL;
+            real->alignSeedMode = ALIGN_SEED_NONE;
+            break;
+          }
+          if (!real->pAlignSeedPrevCols) real->pAlignSeedPrevCols = taosArrayInit(1, sizeof(col_id_t));
+          if (!real->pAlignSeedPrevCols || !taosArrayPush(real->pAlignSeedPrevCols, &src->colId)) PLAN_ERR_JRET(terrno);
+          real->alignSeedMode = ALIGN_SEED_PREV;
+        }
+      }
     }
     nodesDestroyList(real->node.pTargets);
     real->node.pTargets = NULL;
@@ -7705,7 +7842,11 @@ static int32_t createVirtualSuperTableLogicNode(SLogicPlanContext* pCxt, SSelect
   PLAN_ERR_JRET(createColumnByRewriteExprs(pVtableScan->pScanCols, &pVtableScan->node.pTargets));
   PLAN_ERR_JRET(createColumnByRewriteExprs(pVtableScan->pScanPseudoCols, &pVtableScan->node.pTargets));
   PLAN_ERR_JRET(createColumnByRewriteExprs(pVtableScan->pRefTagCols, &pVtableScan->node.pTargets));
-  PLAN_ERR_JRET(appendTimeAlignTargets(pVirtualTable, &pVtableScan->node.pTargets));
+  if (alignedCalc) {
+    PLAN_ERR_JRET(appendRealTimeAlignTargets(pVtableScan->pAlignCols, &pVtableScan->node.pTargets));
+  } else {
+    PLAN_ERR_JRET(appendTimeAlignTargets(pVirtualTable, &pVtableScan->node.pTargets));
+  }
   PLAN_ERR_JRET(finalizeTimeAlignOutSlots(pVirtualTable, pVtableScan->pAlignCols, pVtableScan->node.pTargets));
 
   // Virtual child table uid and ref col scan on ins_columns
@@ -7732,6 +7873,29 @@ static int32_t createVirtualSuperTableLogicNode(SLogicPlanContext* pCxt, SSelect
   } else {
     PLAN_ERR_JRET(nodesCloneList(pVtableScan->node.pTargets, &pDynCtrl->vtbScan.pScanCols));
     filterTimeAlignNodes(pDynCtrl->vtbScan.pScanCols);
+  }
+  if (alignedCalc || pCxt->pInheritedPrunedCols) {
+    // A generated leaf whose original projection contained only ts/tags read
+    // every referenced source, including columns declared by the leaf itself.
+    bool inheritedAllSources = pCxt->pInheritedPrunedCols && scanAllCols && !pCxt->inheritedPrunedData;
+    // The prefix follows the compact value slots. Additional references only select timestamp sources.
+    SNodeList* cols = pDynCtrl->vtbScan.pScanCols;
+    pDynCtrl->vtbScan.numValueCols = LIST_LENGTH(cols);
+    for (int32_t i = 1; i < pVirtualTable->pMeta->tableInfo.numOfColumns; ++i) {
+      const SSchema* schema = &pVirtualTable->pMeta->schema[i];
+      if (timeAlignScanColExists(cols, schema->colId)) continue;
+      bool contributes = inheritedAllSources || pVirtualTable->outputRaw ||
+                         (pCxt->pInheritedPrunedCols &&
+                          tSimpleHashGet(pCxt->pInheritedPrunedCols, schema->name, strlen(schema->name)));
+      for (int32_t j = 0; !contributes && j < taosArrayGetSize(pVirtualTable->pAlignCols); ++j) {
+        const SAlignOutCol* out = taosArrayGet(pVirtualTable->pAlignCols, j);
+        contributes = out->srcColId == schema->colId;
+      }
+      if (!contributes) continue;
+      SNode* col = createVtbDataCol(pVirtualTable, schema);
+      if (!col) PLAN_ERR_JRET(terrno);
+      PLAN_ERR_JRET(nodesListStrictAppend(cols, col));
+    }
   }
   pDynCtrl->qType = DYN_QTYPE_VTB_SCAN;
   pDynCtrl->node.precision = pVtableScan->node.precision;
@@ -8401,7 +8565,8 @@ static int32_t createVirtualTableLogicNode(SLogicPlanContext* pCxt, SSelectStmt*
 
   PLAN_ERR_JRET(nodesCollectColumns(pSelect, SQL_CLAUSE_FROM, pVirtualTable->table.tableAlias, COLLECT_COL_TYPE_COL,
                                     &pVtableScan->pScanCols));
-  filterTimeAlignOutputCols(pVirtualTable, &pVtableScan->pScanCols);
+  bool pruneAlign = pVirtualTable->pAlignCols && inStreamCalcClause(pCxt->pPlanCxt);
+  if (!pruneAlign) filterTimeAlignOutputCols(pVirtualTable, &pVtableScan->pScanCols);
   PLAN_ERR_JRET(addTemporalJoinPrimaryTsToVirtualScan(
       pCxt, pSelect, pVirtualTable, pVtableScan));
   PLAN_ERR_JRET(collectTemporalJoinTimeColumns(
@@ -8439,9 +8604,8 @@ static int32_t createVirtualTableLogicNode(SLogicPlanContext* pCxt, SSelectStmt*
   PLAN_ERR_JRET(nodesCollectFuncs(pSelect, SQL_CLAUSE_FROM, pVirtualTable->table.tableAlias, fmIsScanPseudoColumnFunc,
                                   &pVtableScan->pScanPseudoCols));
 
-  PLAN_ERR_JRET(
-      prepareTimeAlignScanCols(pVirtualTable, &pVtableScan->pScanCols, &pVtableScan->pScanPseudoCols,
-                               &pVtableScan->pAlignCols));
+  PLAN_ERR_JRET(prepareTimeAlignScanCols(pVirtualTable, &pVtableScan->pScanCols, &pVtableScan->pScanPseudoCols,
+                                         &pVtableScan->pAlignCols, pruneAlign));
 
   if (pVtableScan->pScanPseudoCols) {
     nodesSortList(&pVtableScan->pScanPseudoCols, comparePseudoColsByColId);

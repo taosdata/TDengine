@@ -580,6 +580,7 @@ static void setReadHandle(SReadHandle* pHandle, STableScanBase* pScanBaseInfo) {
   }
 
   pScanBaseInfo->readHandle.uid = pHandle->uid;
+  pScanBaseInfo->readHandle.keepVtableAlignSeeds = pHandle->keepVtableAlignSeeds;
   pScanBaseInfo->readHandle.winRangeValid = pHandle->winRangeValid;
   pScanBaseInfo->readHandle.winRange = pHandle->winRange;
   pScanBaseInfo->readHandle.extWinRangeValid = pHandle->extWinRangeValid;

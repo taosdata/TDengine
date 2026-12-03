@@ -15,9 +15,10 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "fillPrev.h"
+#include "filter.h"
 #include "function.h"
 #include "functionMgt.h"
-#include "filter.h"
 #include "index.h"
 #include "os.h"
 #include "query.h"
@@ -5313,6 +5314,32 @@ static int32_t prepareLastScanColumns(SQueryTableDataCond* pCond,
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t extendStreamAlignSourceRange(const STableScanPhysiNode* scan, STimeWindow* window) {
+  const STimeRangeNode* range = (const STimeRangeNode*)scan->pTimeRange;
+  if (!range) return TSDB_CODE_SUCCESS;
+  window->skey = TMAX(window->skey, scan->scanRange.skey);
+  window->ekey = TMIN(window->ekey, scan->scanRange.ekey);
+  if (!range->pAlignRangeCols || window->skey == TSKEY_MIN || window->skey > window->ekey) return TSDB_CODE_SUCCESS;
+  const int8_t precision = scan->scan.node.pOutputDataBlockDesc->precision;
+  const TSKEY  start = window->skey;
+  timezone_t   tz = NULL;
+  int32_t      code = TSDB_CODE_SUCCESS;
+  SNode*       rule = NULL;
+  FOREACH(rule, range->pAlignRangeCols) {
+    const SColumnNode* col = (const SColumnNode*)rule;
+    if (!tz && IS_CALENDAR_TIME_DURATION(col->alignSpanUnit) && scan->timezoneName[0]) {
+      code = taosValidateTimezone(scan->timezoneName, &tz);
+      if (code) break;
+    }
+    TSKEY bound;
+    code = fillAlignScanBound(start, col->alignSpanValue, col->alignSpanUnit, precision, tz, false, &bound);
+    if (code) break;
+    window->skey = TMIN(window->skey, bound);
+  }
+  if (tz) tzfree(tz);
+  return code;
+}
+
 static int32_t initQueryTableDataCondImpl(SQueryTableDataCond* pCond, STableScanPhysiNode* pTableScanNode,
                                           const SReadHandle* readHandle, bool applyExtWin, bool initColumns) {
   int32_t code = 0;                             
@@ -5341,6 +5368,9 @@ static int32_t initQueryTableDataCondImpl(SQueryTableDataCond* pCond, STableScan
   pCond->skipRollup = readHandle->skipRollup;
   if (readHandle->winRangeValid) {
     pCond->twindows = readHandle->winRange;
+    if (pTableScanNode->alignSourceRange) {
+      TAOS_CHECK_RETURN(extendStreamAlignSourceRange(pTableScanNode, &pCond->twindows));
+    }
   }
   pCond->cacheSttStatis = readHandle->cacheSttStatis;
   pCond->lastScanType = pTableScanNode->lastScanType;

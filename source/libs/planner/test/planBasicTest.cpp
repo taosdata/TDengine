@@ -1537,6 +1537,16 @@ TEST(TimeAlignBounds, KeepPredicateAndDeriveSeedDirectionOrSpan) {
         STimeWindow range{};
         uint8_t mode = 0;
         ASSERT_EQ(0, planTestAlignTimeRange(&plan, owner.get(), cols, TSDB_TIME_PRECISION_MILLI, &range, &mode));
+        if (method == ALIGN_METHOD_PREV) {
+          STimeWindow streamRange{};
+          uint8_t     streamMode = ALIGN_SEED_NONE;
+          plan.streamCxt.isCalc = true;
+          ASSERT_EQ(0, planTestAlignTimeRange(&plan, owner.get(), cols, TSDB_TIME_PRECISION_MILLI, &streamRange,
+                                              &streamMode));
+          EXPECT_EQ(range.skey, streamRange.skey);
+          EXPECT_EQ(range.ekey, streamRange.ekey);
+          EXPECT_EQ(mode, streamMode);
+        }
         EXPECT_TRUE(nodesEqualNode(original, owner.get()));
         bool needsBound = lower == (method == ALIGN_METHOD_PREV);
         EXPECT_EQ(needsBound && unit == '-' ? (lower ? ALIGN_SEED_PREV : ALIGN_SEED_NEXT) : ALIGN_SEED_NONE, mode);

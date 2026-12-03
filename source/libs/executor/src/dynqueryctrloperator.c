@@ -6317,6 +6317,9 @@ int32_t virtualTableScanProcessColRefInfo(SOperatorInfo* pOperator, SArray* pCol
     }
 
     if (pKV->colrefName != NULL && needResolve) {
+      // A row-set-only reference still registers its source, with an empty value map if necessary.
+      const bool*         timestampOnlyEntry = taosHashGet(pVtbScan->readColSet, &pKV->colId, sizeof(pKV->colId));
+      bool                timestampOnly = timestampOnlyEntry && *timestampOnlyEntry;
       SDynResolvedColRef* pResolved = NULL;
       SName               name = {0};
       char                orgTbFName[TSDB_TABLE_FNAME_LEN] = {0};
@@ -6356,7 +6359,7 @@ int32_t virtualTableScanProcessColRefInfo(SOperatorInfo* pOperator, SArray* pCol
         continue;
       }
 
-      if (ppRefMap != NULL && pKV->refType != 1) {
+      if (ppRefMap != NULL && pKV->refType != 1 && !timestampOnly) {
         // Only ordinary col-ref slots participate in virtual-scan ref-slot grouping.
         // TagRef is handled by TagRefSource operators and must not be merged/copied as row data.
         if (refMap == NULL) {
@@ -6398,10 +6401,12 @@ int32_t virtualTableScanProcessColRefInfo(SOperatorInfo* pOperator, SArray* pCol
         SColIdNameKV colIdNameKV = {0};
         colIdNameKV.colId = pKV->colId;
         tstrncpy(colIdNameKV.colName, pResolved->colName, sizeof(colIdNameKV.colName));
-        QUERY_CHECK_NULL(taosArrayPush(orgTbInfo.colMap, &colIdNameKV), code, line, _return, terrno)
+        if (!timestampOnly) {
+          QUERY_CHECK_NULL(taosArrayPush(orgTbInfo.colMap, &colIdNameKV), code, line, _return, terrno)
+        }
         code = taosHashPut(pVtbScan->otbNameToOtbInfoMap, orgTbFName, sizeof(orgTbFName), &orgTbInfo, sizeof(orgTbInfo));
         QUERY_CHECK_CODE(code, line, _return);
-      } else {
+      } else if (!timestampOnly) {
         SOrgTbInfo *tbInfo = (SOrgTbInfo *)pVal;
         SColIdNameKV colIdNameKV = {0};
         colIdNameKV.colId = pKV->colId;
@@ -7582,7 +7587,9 @@ static int32_t initTagRefFilterContext(SVtbScanDynCtrlInfo* pVtbScan, SDynQueryC
     SColumnInfo* pCI = taosArrayGet(ctx.pColInfos, i);
     if (pCI && pVtbScan->readColSet) {
       if (!taosHashGet(pVtbScan->readColSet, &pCI->colId, sizeof(pCI->colId))) {
-        int32_t rc = taosHashPut(pVtbScan->readColSet, &pCI->colId, sizeof(pCI->colId), NULL, 0);
+        bool    timestampOnly = false;
+        int32_t rc =
+            taosHashPut(pVtbScan->readColSet, &pCI->colId, sizeof(pCI->colId), &timestampOnly, sizeof(timestampOnly));
         if (rc != TSDB_CODE_SUCCESS) {
           return rc;
         }
@@ -7810,7 +7817,8 @@ static int32_t initVtbScanInfo(SDynQueryCtrlOperatorInfo* pInfo, SMsgCb* pMsgCb,
   QUERY_CHECK_NULL(pInfo->vtbScan.readColSet, code, line, _return, terrno)
   for (int32_t i = 0; i < taosArrayGetSize(pInfo->vtbScan.readColList); i++) {
     col_id_t colId = *(col_id_t*)taosArrayGet(pInfo->vtbScan.readColList, i);
-    code = taosHashPut(pInfo->vtbScan.readColSet, &colId, sizeof(colId), NULL, 0);
+    bool     timestampOnly = pPhyciNode->vtbScan.numValueCols > 0 && i >= pPhyciNode->vtbScan.numValueCols;
+    code = taosHashPut(pInfo->vtbScan.readColSet, &colId, sizeof(colId), &timestampOnly, sizeof(timestampOnly));
     QUERY_CHECK_CODE(code, line, _return);
   }
 

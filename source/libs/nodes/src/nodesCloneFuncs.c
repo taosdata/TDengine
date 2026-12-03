@@ -989,6 +989,7 @@ static int32_t timeRangeNodeCopy(const STimeRangeNode* pSrc, STimeRangeNode* pDs
   COPY_SCALAR_FIELD(type);
   CLONE_NODE_FIELD(pStart);
   CLONE_NODE_FIELD(pEnd);
+  CLONE_NODE_LIST_FIELD(pAlignRangeCols);
   COPY_SCALAR_FIELD(needCalc);
   return TSDB_CODE_SUCCESS;
 }
@@ -1613,6 +1614,7 @@ static int32_t logicDynQueryCtrlCopy(const SDynQueryCtrlLogicNode* pSrc, SDynQue
   COPY_SCALAR_FIELD(vtbScan.isSuperTable);
   COPY_SCALAR_FIELD(vtbScan.hasLocalTag);
   COPY_SCALAR_FIELD(vtbScan.useTagScan);
+  COPY_SCALAR_FIELD(vtbScan.numValueCols);
   COPY_SCALAR_FIELD(vtbScan.rversion);
   COPY_SCALAR_FIELD(vtbScan.suid);
   COPY_SCALAR_FIELD(vtbScan.uid);

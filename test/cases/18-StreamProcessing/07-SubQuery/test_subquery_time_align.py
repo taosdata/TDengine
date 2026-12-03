@@ -1,11 +1,15 @@
 # Copyright (c) 2026 TAOS Data, Inc. <jhtao@taosdata.com>
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
+import json
+import re
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from new_test_framework.utils import tdLog, tdSql, tdStream
+import pytest
+
+from new_test_framework.utils import tdDnodes, tdLog, tdSql, tdStream
 
 
 class TestSubqueryTimeAlign:
@@ -79,6 +83,347 @@ class TestSubqueryTimeAlign:
         self._pulses()
         self._check("named_calc", 80)
 
+    def test_raw_last_row_keeps_heartbeat_source(self):
+        """Keep a heartbeat from a second source when an aggregate consumes only raw values.
+
+        The final virtual row has a timestamp and a NULL temperature. An unused
+        PREV output still leaves this row in the input to both last_row calls.
+
+        Catalog:
+            - Streams:Subquery:TimeAlign
+
+        Since: v3.4.4.2
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/feature/detail/7186632264
+
+        History:
+            - 2026-12-02 OpenAI Created
+        """
+        self._prepare("align_raw_last_row")
+        tdSql.execute("create stable meters (ts timestamp, temp int, beat int) tags (site int) virtual 1")
+        tdSql.execute("create vtable meter (temp from temperatures.v, beat from pulses.v) using meters tags(1)")
+        tdSql.execute("create table ticks (ts timestamp, v int)")
+        last = self.base + 16000
+        tdSql.execute(f"insert into pulses values ({last}, 1)")
+        cases = (("raw_last", ""), ("window_last", " interval(1m)"))
+        for name, window in cases:
+            tdSql.execute(
+                f"create stream {name} interval(10s) from ticks into {name}_out as "
+                "select last_row(ts) as sample_ts, last_row(temp) as raw_temp "
+                f"from table(time_align(table meters, true, 'temp:PREV:_p')){window}"
+            )
+            self.streams.append(name)
+            tdStream.checkStreamStatus(name)
+        tdSql.execute(f"insert into ticks values ({self.base + 11000}, 1) ({self.base + 21000}, 2)")
+        for name, _ in cases:
+            tdSql.checkResultsByFunc(
+                sql=f"select cast(sample_ts as bigint), raw_temp from {name}_out",
+                func=lambda: list(tdSql.queryResult) == [(last, None)],
+                retry=30,
+            )
+
+    def test_calc_projection_preserves_timestamp_sources(self):
+        """Keep timestamps from unprojected rules and raw inputs in aligned calculations.
+
+        A source with explicit NULL rows contributes two timestamps only when
+        included in the row set. Both projected columns retain their own values.
+
+        Catalog:
+            - Streams:Subquery:TimeAlign
+
+        Since: v3.4.3.1
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/feature/detail/7186632264
+
+        History:
+            - 2026-12-02 OpenAI Created
+        """
+        self._prepare("align_calc_rowset")
+        tdSql.execute("create table pressure (ts timestamp, v int)")
+        tdSql.execute("create vtable readings (ts timestamp, temp int from temperatures.v, "
+                      "press int from pressure.v, pulse int from pulses.v)")
+        tdSql.execute(f"insert into pressure values ({self.base + 9000}, 50)")
+        cases = [
+            ("only_values", "false", "", 1),
+            ("extra_rule", "false", ";pulse:PREV:_p", 3),
+            ("all_raw", "true", "", 3),
+        ]
+        for name, raw, extra, _ in cases:
+            tdSql.execute(
+                f"create stream {name} interval(10s) from pulses into {name}_out as "
+                "select _twstart as ws, count(*) as n, sum(temp_p) as t, sum(press_p) as p "
+                f"from table(time_align(table readings, {raw}, 'temp:PREV:_p;press:PREV:_p{extra}')) "
+                "where ts >= _twstart and ts <= _twend"
+            )
+            self.streams.append(name)
+            tdStream.checkStreamStatus(name)
+        tdSql.execute(f"insert into temperatures values ({self.base + 15000}, null)")
+        tdSql.execute(f"insert into pulses values ({self.base + 12000}, null) "
+                      f"({self.base + 16000}, null) ({self.base + 21000}, 1)")
+        for name, _, _, n in cases:
+            tdSql.checkResultsByFunc(
+                sql=f"select n, t, p from {name}_out where ws = {self.base + 10000}",
+                func=lambda n=n: list(tdSql.queryResult) == [(n, 80 * n, 50 * n)],
+                retry=60,
+            )
+
+    def test_constant_align_scan_range(self):
+        """Apply each predecessor rule at its own inclusive expiry on a fixed range.
+
+        Compare every timestamp, including the first millisecond after expiry,
+        with the expected values from different predecessor rows.
+
+        Catalog:
+            - Streams:Subquery:TimeAlign
+
+        Since: v3.4.3.1
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/feature/detail/7186632264
+
+        History:
+            - 2026-12-02 OpenAI Created
+        """
+        self._prepare("align_calc_constant")
+        tdSql.execute("create table pressure (ts timestamp, v int, empty int)")
+        tdSql.execute("create vtable readings (ts timestamp, temp int from temperatures.v, "
+                      "press int from pressure.v, missing int from pressure.empty, pulse int from pulses.v)")
+        tdSql.execute(f"insert into pressure values ({self.base + 7000}, 50, null)")
+        for name, temp_rule in (("bounded", "PREV(5s)"), ("mixed", "PREV")):
+            tdSql.execute(
+                f"create stream {name} interval(10s) from pulses into {name}_out as "
+                "select ts, temp_p, press_p, missing_p "
+                f"from table(time_align(table readings, true, 'temp:{temp_rule}:_p;press:PREV(6s):_p;missing:PREV(2s):_p')) "
+                f"where ts >= {self.base + 10000} and ts <= {self.base + 19999} "
+                "and (temp_p > 0 or temp_p is null)"
+            )
+            self.streams.append(name)
+            tdStream.checkStreamStatus(name)
+        # January 31 noon UTC plus one calendar month in the leap year 2024.
+        january = 1706702400000
+        february = january + 29 * 86400000
+        tdSql.execute(f"insert into temperatures values ({january}, 31)")
+        tdSql.execute(f"insert into pressure values ({february}, 6, null) ({february + 1}, 7, null)")
+        tdSql.execute(
+            "create stream calendar_prev interval(10s) from pulses into calendar_out as "
+            "select ts, temp_p from table(time_align(table readings, true, 'temp:PREV(1n):_p')) "
+            f"where ts >= {february} and ts <= {february + 1}"
+        )
+        self.streams.append("calendar_prev")
+        tdStream.checkStreamStatus("calendar_prev")
+        offsets = (12000, 13000, 13001, 16000)
+        tdSql.execute("insert into pulses values " + " ".join(
+            f"({self.base + offset}, 1)" for offset in (*offsets, 21000)
+        ))
+        for name in ("bounded", "mixed"):
+            expected = [
+                (self.base + t, 80 if name == "mixed" or t <= 13000 else None,
+                 50 if t <= 13000 else None, None)
+                for t in offsets
+            ]
+            tdSql.checkResultsByFunc(
+                sql=f"select cast(ts as bigint), temp_p, press_p, missing_p from {name}_out order by ts",
+                func=lambda expected=expected: list(tdSql.queryResult) == expected,
+                retry=60,
+            )
+
+        tdSql.checkResultsByFunc(
+            sql="select cast(ts as bigint), temp_p from calendar_out order by ts",
+            func=lambda: list(tdSql.queryResult) == [(february, 31), (february + 1, None)],
+            retry=60,
+        )
+
+    @pytest.mark.parametrize("inherited, runtime", [(False, True), (True, True), (True, False)],
+                             ids=["direct", "inherited", "inherited-fixed"])
+    def test_static_or_with_runtime_align_range(self, request, inherited, runtime):
+        """Intersect a disjoint timestamp filter with each calculation window.
+
+        The 15-second value supplies PREV at 20 seconds, while the row at
+        15 seconds stays out of the count. A runtime lower bound excludes
+        the 30-second window. A fixed-only inherited scan reuses both rows.
+
+        Catalog:
+            - Streams:Subquery:TimeAlign
+
+        Since: v3.4.3.1
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/feature/detail/7186632264
+
+        History:
+            - 2026-12-02 OpenAI Created
+        """
+        self._prepare("align_static_or_range")
+        source, expr, lookback = "sensor", "temperature_p", 5000
+        if inherited:
+            tdSql.execute("create stable parent_or (ts timestamp, temperature int, heartbeat int) tags(site int) virtual 1")
+            tdSql.execute("create stable leaf_or (ts timestamp, extra int) tags(zone int) "
+                          "base on align_static_or_range.parent_or virtual 1")
+            tdSql.execute("create vtable child_or (temperature from temperatures.v, heartbeat from pulses.v) "
+                          "using leaf_or tags(1, 2)")
+            source, expr, lookback = "parent_or", "heartbeat", 0
+        tdSql.execute("create table ticks (ts timestamp, v int)")
+        first, second, empty = (self.base + offset for offset in (10000, 20000, 30000))
+        tdSql.execute(f"insert into temperatures values ({second - 5000}, 95) ({empty}, 300)")
+        tdSql.execute(f"insert into pulses values ({first}, 1) ({second}, 2)")
+        lower = "ts >= _twstart and " if runtime else ""
+        tdSql.execute(
+            "create stream bounded_or interval(10s) from ticks into bounded_or_out as "
+            f"select _twstart as ws, count(*) as n, sum({expr}) as total "
+            f"from table(time_align(table {source}, true, 'temperature:PREV(5s):_p')) "
+            f"where {lower}(ts = {first} or ts = {second})"
+        )
+        self.streams.append("bounded_or")
+        tdStream.checkStreamStatus("bounded_or")
+        tdSql.query("select stream_id from information_schema.ins_streams "
+                    "where db_name = 'align_static_or_range' and stream_name = 'bounded_or'")
+        stream_id = f"{int(str(tdSql.queryResult[0][0]), 16):x}"
+        tdSql.query("show dnode 1 variables like 'tsdbDebugFlag'")
+        previous_flag = int(tdSql.queryResult[0][2])
+        tdSql.execute("alter dnode 1 'tsdbDebugFlag' '135'")
+        request.addfinalizer(lambda: tdSql.execute(f"alter dnode 1 'tsdbDebugFlag' '{previous_flag}'"))
+        tdSql.execute("insert into ticks values " + " ".join(
+            f"({start + 1}, 1)" for start in (first, second, empty, empty + 10000)
+        ))
+        expected = [(first, 2, 3 if inherited else 175), (second, 1, 2 if inherited else 95), (empty, 0, None)]
+        if not runtime:
+            expected = [(start, 2, 3) for start in (first, second, empty)]
+        tdSql.checkResultsByFunc(
+            sql="select cast(ws as bigint), n, total from bounded_or_out order by ws",
+            func=lambda: list(tdSql.queryResult) == expected,
+            retry=60,
+        )
+
+        # Each nonempty range opens its two sources. An empty intersection opens neither.
+        tdSql.execute("drop stream bounded_or")
+        self.streams.remove("bounded_or")
+        directory = Path(tdDnodes.getDnodeDir(1)) / "log"
+        offsets, windows = {}, []
+        undeployed = False
+        deadline = time.monotonic() + 60
+        while not undeployed and time.monotonic() < deadline:
+            for path in directory.glob("taosdlog.[0-9]*"):
+                with path.open(errors="replace") as log:
+                    stat = path.stat()
+                    offset = offsets.get(stat.st_ino, 0)
+                    log.seek(offset if offset <= stat.st_size else 0)
+                    for line in log:
+                        if f"STREAM:{stream_id}," in line and "task undeploy succeed" in line:
+                            undeployed = True
+                        if f"QID:0x{stream_id}" in line:
+                            match = re.search(r"total numOfTable:1, window:(-?\d+) - (-?\d+),", line)
+                            if match:
+                                windows.append(tuple(map(int, match.groups())))
+                    offsets[stat.st_ino] = log.tell()
+            if not undeployed:
+                time.sleep(0.2)
+        assert undeployed, f"missing undeploy record for {stream_id}"
+        expected_windows = [(first - lookback, second), (second - lookback, second)] if runtime else [(first, second)] * 3
+        assert sorted(windows) == sorted(expected_windows * 2), windows
+
+    def test_consecutive_runtime_align_ranges(self):
+        """Read each window's aligned values through the last microsecond of its final tick.
+
+        Compare the two calculations with independent queries and known values. A new
+        temperature arrives only in the second window and the pressure expires in the first.
+
+        Catalog:
+            - Streams:Subquery:TimeAlign
+
+        Since: v3.4.3.1
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/feature/detail/7186632264
+
+        History:
+            - 2026-12-02 OpenAI Created
+        """
+        self._prepare("align_dynamic_calc")
+        tdSql.execute("drop database if exists align_dynamic_fine")
+        tdSql.execute("create database align_dynamic_fine vgroups 1 precision 'us'")
+        tdSql.execute("create table align_dynamic_fine.edges (ts timestamp, p int)")
+        tdSql.execute("create vtable readings (ts timestamp, temp int from temperatures.v, "
+                      "press int from align_dynamic_fine.edges.p, pulse int from pulses.v)")
+        tdSql.execute("create table ticks (ts timestamp, v int)")
+        first, second = self.base + 10000, self.base + 20000
+        tdSql.execute(f"insert into align_dynamic_fine.edges values ({(first - 3000)*1000}, 50) "
+                      f"({(first + 9999)*1000 + 999}, null) ({(second + 9999)*1000 + 999}, 90)")
+        tdSql.execute(f"insert into temperatures values ({second + 4000}, 100)")
+        tdSql.execute(f"insert into pulses values ({first + 2000}, 1) ({second + 1000}, 2)")
+        cases = (("dynamic_mixed", "PREV", True), ("dynamic_finite", "PREV(5s)", True), ("dynamic_all", "PREV", False))
+        for name, rule, bounded in cases:
+            source = f"table(time_align(table readings, true, 'temp:{rule}:_p;press:PREV(5s):_p'))"
+            predicate = "where ts >= _twstart and ts < _twstart + 10s" if bounded else ""
+            tdSql.execute(f"create stream {name} interval(10s) from ticks into {name}_out as "
+                          f"select _twstart as ws, count(*) as n, sum(temp_p) as t, sum(press_p) as p from {source} {predicate}")
+            self.streams.append(name)
+            tdStream.checkStreamStatus(name)
+        tdSql.execute(f"insert into ticks values ({first + 1000}, 1) ({second + 1000}, 2) ({second + 11000}, 3)")
+        for name, rule, bounded in cases:
+            source = f"table(time_align(table readings, true, 'temp:{rule}:_p;press:PREV(5s):_p'))"
+            expected = []
+            for start in (first, second):
+                predicate = f"where ts >= {start} and ts < {start + 10000}" if bounded else ""
+                tdSql.query(f"select count(*), sum(temp_p), sum(press_p) from {source} {predicate}")
+                expected.append((start, *tdSql.queryResult[0]))
+            if name == "dynamic_mixed":
+                assert expected == [(first, 2, 160, 50), (second, 3, 280, 90)], expected
+            tdSql.checkResultsByFunc(
+                sql=f"select cast(ws as bigint), n, t, p from {name}_out where ws in ({first}, {second}) order by ws",
+                func=lambda expected=expected: list(tdSql.queryResult) == expected,
+                retry=60,
+            )
+
+    def test_finite_prev_pages_within_final_virtual_tick(self):
+        """Read all source pages that contribute to the final millisecond.
+
+        The only non-NULL sample is on the last nanosecond page. All 513
+        samples merge into one virtual row at the closed upper bound.
+
+        Catalog:
+            - Streams:Subquery:TimeAlign
+
+        Since: v3.4.3.1
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/feature/detail/7186632264
+
+        History:
+            - 2026-12-02 OpenAI Created
+        """
+        self._prepare("align_page_calc")
+        tdSql.execute("drop database if exists align_page_fine")
+        tdSql.execute("create database align_page_fine vgroups 1 precision 'ns' minrows 100 maxrows 200")
+        tdSql.execute("create table align_page_fine.samples (ts timestamp, v int)")
+        tdSql.execute("create vtable readings (ts timestamp, v int from align_page_fine.samples.v)")
+        start = self.base + 10000
+        end = start + 9999
+        tdSql.execute("insert into align_page_fine.samples values " + " ".join(
+            f"({end * 1000000 + i}, {'90' if i == 512 else 'null'})" for i in range(513)
+        ))
+        tdSql.execute(
+            "create stream page_calc interval(10s) from pulses into page_out as "
+            "select _twstart as ws, count(*) as n, max(v_p) as v "
+            "from table(time_align(table readings, true, 'v:PREV(5s):_p')) "
+            "where ts >= _twstart and ts < _twstart + 10s"
+        )
+        self.streams.append("page_calc")
+        tdStream.checkStreamStatus("page_calc")
+        tdSql.execute(f"insert into pulses values ({start}, 1) ({end + 1}, 2)")
+        tdSql.checkResultsByFunc(
+            sql=f"select n, v from page_out where ws = {start}",
+            func=lambda: list(tdSql.queryResult) == [(1, 90)],
+            retry=10,
+        )
+
     def test_nonleaf_virtual_calculation(self):
         """Calculate aligned temperatures through an inherited virtual super table.
 
@@ -116,6 +461,311 @@ class TestSubqueryTimeAlign:
         self._pulses()
         self._check("nonleaf_calc", 80)
         self._check("multi_leaf_calc", 80)
+
+    def test_inherited_prev_follows_union_input_order(self):
+        """Keep predecessor state across the generated union of two leaf scans.
+
+        Both children have a row in the window contributed by a NULL
+        heartbeat column. Their only non-NULL reading occurs after the window.
+
+        Catalog:
+            - Streams:Subquery:TimeAlign
+
+        Since: v3.4.3.1
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/feature/detail/7186632264
+
+        History:
+            - 2026-12-02 OpenAI Created
+        """
+        self._prepare("align_inherited_order")
+        tdSql.execute("create stable parent_vst (ts timestamp, reading int, unused int) tags(site int) virtual 1")
+        for name in ("east", "west"):
+            tdSql.execute(f"create table {name}_reading (ts timestamp, v int)")
+            tdSql.execute(f"create table {name}_ticks (ts timestamp, v int)")
+            tdSql.execute(f"create stable leaf_{name} (ts timestamp, extra int) tags(zone int) "
+                          "base on align_inherited_order.parent_vst virtual 1")
+            tdSql.execute(f"create vtable input_{name} (reading from {name}_reading.v, unused from {name}_ticks.v) "
+                          f"using leaf_{name} tags(1, 2)")
+            tdSql.execute(f"insert into {name}_ticks values ({self.base + 12000}, null)")
+            tdSql.execute(f"insert into {name}_reading values ({self.base + 25000}, 90)")
+        source = "table(time_align(table parent_vst, true, 'reading:PREV(1s):_p'))"
+        window = self.base + 10000
+        tdSql.query(f"select count(*), count(reading_p), sum(reading_p), count(unused) from {source} "
+                    f"where ts >= {window} and ts < {window + 10000}")
+        expected = [(2, 1, 90, 0)]
+        assert list(tdSql.queryResult) == expected
+        tdSql.execute("create stream inherited_order interval(10s) from pulses into inherited_out as "
+                      f"select _twstart as ws, count(*) as n, count(reading_p) as fills, sum(reading_p) as v, count(unused) as ticks "
+                      f"from {source} where ts >= _twstart and ts <= _twend")
+        self.streams.append("inherited_order")
+        tdStream.checkStreamStatus("inherited_order")
+        self._pulses()
+        tdSql.checkResultsByFunc(
+            sql=f"select n, fills, v, ticks from inherited_out where ws = {window}",
+            func=lambda: list(tdSql.queryResult) == expected,
+            retry=60,
+        )
+
+    def test_inherited_timestamp_only_sources(self):
+        """Preserve the row set produced by single and multiple inherited leaf projections.
+
+        A NULL heartbeat at second 12 shares a window with a reading at second
+        15. A single leaf projects that heartbeat. The generated UNION prunes
+        the unused column from both its operands before it plans their scans.
+
+        Catalog:
+            - Streams:Subquery:TimeAlign
+
+        Since: v3.4.3.1
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/feature/detail/7186632264
+
+        History:
+            - 2026-12-02 OpenAI Created
+        """
+        self._prepare("align_inherited_rowset")
+        tdSql.execute("create stable parent_vst (ts timestamp, reading int, unused int) tags(site int) virtual 1")
+        for leaf in ("first", "second"):
+            tdSql.execute(f"create stable leaf_{leaf} (ts timestamp, aux int) tags(zone int) "
+                          "base on align_inherited_rowset.parent_vst virtual 1")
+            tdSql.execute(f"create table {leaf}_reading (ts timestamp, v int)")
+            tdSql.execute(f"create table {leaf}_ticks (ts timestamp, v int)")
+            tdSql.execute(f"create vtable input_{leaf} (reading from {leaf}_reading.v, unused from {leaf}_ticks.v) "
+                          f"using leaf_{leaf} tags(1, 2)")
+            tdSql.execute(f"insert into {leaf}_reading values ({self.base + 8000}, 20) ({self.base + 15000}, 40)")
+            tdSql.execute(f"insert into {leaf}_ticks values ({self.base + 12000}, null)")
+            for calc, value in (("filled", "reading_p"), ("raw", "reading")):
+                stream = f"{leaf}_{calc}"
+                tdSql.execute(f"create stream {stream} interval(10s) from pulses into out_{stream} as "
+                              f"select _twstart as ws, count(*) as n, sum({value}) as total "
+                              "from table(time_align(table parent_vst, true, 'reading:PREV:_p')) "
+                              "where ts >= _twstart and ts <= _twend")
+                self.streams.append(stream)
+                tdStream.checkStreamStatus(stream)
+        self._pulses()
+        for stream, total in (("first_filled", 60), ("first_raw", 40), ("second_filled", 80), ("second_raw", 80)):
+            tdSql.checkResultsByFunc(
+                sql=f"select n, total from out_{stream} where ws = {self.base + 10000}",
+                func=lambda total=total: list(tdSql.queryResult) == [(2, total)],
+                retry=60,
+            )
+
+    def _log_scan_plans(self, request):
+        tdSql.query("show dnode 1 variables like 'stDebugFlag'")
+        previous_flag = int(tdSql.queryResult[0][2])
+        tdSql.execute("alter dnode 1 'stDebugFlag' '135'")
+        request.addfinalizer(lambda: tdSql.execute(f"alter dnode 1 'stDebugFlag' '{previous_flag}'"))
+
+    def _calc_plans(self, db, field):
+        tdSql.query("select stream_name, stream_id from information_schema.ins_streams "
+                    f"where db_name = '{db}'")
+        stream_names = {f"{int(str(uid), 16):x}": name for name, uid in tdSql.queryResult}
+        pattern = re.compile(r" ([0-9a-f]+) create_info: " + field + r":\[(.*)\]$")
+        for path in (Path(tdDnodes.getDnodeDir(1)) / "log").glob("taosdlog.[0-9]*"):
+            with path.open(errors="replace") as log:
+                for line in log:
+                    if " create_info: calc" in line:
+                        match = pattern.search(line)
+                        if match and match[1] in stream_names:
+                            yield stream_names[match[1]], json.loads(match[2])
+
+    def _check_leaf_scan_columns(self, db, expected_columns):
+        checked_streams = set()
+        for name, plan in self._calc_plans(db, r"calcScanPlan\[\d+\] .*? scanPlan"):
+            scan = plan["PhysiSubplan"]["RootNode"].get("PhysiTableScan", {})
+            if scan.get("TableName", {}).get("TableName") == "leaf_vst":
+                columns = [target["Target"]["Expr"]["Column"]["ColName"] for target in scan["ScanCols"]]
+                assert sorted(columns) == sorted(expected_columns[name]), name
+                checked_streams.add(name)
+        assert checked_streams == expected_columns.keys()
+
+    def test_inherited_align_output_shadows_raw_column(self, request):
+        """Read the source of a PREV output that shares a hidden column's name.
+
+        The hidden column supplies two timestamps. Its values are required
+        only when another rule or an explicit raw reference consumes them.
+
+        Catalog:
+            - Streams:Subquery:TimeAlign
+
+        Since: v3.4.4.2
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/feature/detail/7186632264
+
+        History:
+            - 2026-12-02 OpenAI Created
+        """
+        db = "align_shadowed_column"
+        self._prepare(db)
+        tdSql.execute("create stable parent_vst (ts timestamp, reading int, reading_p int) tags(site int) virtual 1")
+        tdSql.execute(f"create stable leaf_vst (ts timestamp, aux int) tags(zone int) base on {db}.parent_vst virtual 1")
+        tdSql.execute("create vtable leaf_input (reading from temperatures.v, reading_p from pulses.v) "
+                      "using leaf_vst tags(1, 2)")
+        tdSql.execute("create table ticks (ts timestamp, v int)")
+        tdSql.execute(f"insert into temperatures values ({self.base + 15000}, 20)")
+        tdSql.execute(f"insert into pulses values ({self.base + 12000}, 901) ({self.base + 13000}, 907)")
+        self._log_scan_plans(request)
+        cases = (("aligned", "false", "reading:PREV:_p", "", (4, 65)),
+                 ("other_rule", "false", "reading:PREV:_p;reading_p:PREV:_f", " where v.reading_p_f > 905", (2, 50)),
+                 ("direct_raw", "true", "reading:PREV:_f", " where v.reading_f > 25", (3, 904)))
+        for name, raw, rules, condition, _ in cases:
+            tdSql.execute(f"create stream {name} interval(10s) from ticks into {name}_out as "
+                          "select _twstart as ws, count(*) as n, avg(v.reading_p) as val "
+                          f"from table(time_align(table parent_vst, {raw}, '{rules}')) v{condition}")
+            self.streams.append(name)
+            tdStream.checkStreamStatus(name)
+        tdSql.execute(f"insert into ticks values ({self.base + 11000}, 1) ({self.base + 21000}, 2)")
+        for name, _, _, _, expected in cases:
+            tdSql.checkResultsByFunc(
+                sql=f"select n, val from {name}_out where ws = {self.base + 10000}",
+                func=lambda expected=expected: list(tdSql.queryResult) == [expected],
+                retry=30,
+            )
+        self._check_leaf_scan_columns(db, {"aligned": {"ts", "reading"},
+                                           "other_rule": {"ts", "reading", "reading_p"},
+                                           "direct_raw": {"ts", "reading", "reading_p"}})
+
+    def test_inherited_align_join_inputs(self, request):
+        """Preserve heartbeat rows and the columns consumed by each side of a join.
+
+        Timestamp matching includes both heartbeat-only rows. Adding a value
+        comparison requires the left heartbeat only if the join references it.
+
+        Catalog:
+            - Streams:Subquery:TimeAlign
+
+        Since: v3.4.4.2
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/feature/detail/7186632264
+
+        History:
+            - 2026-12-02 OpenAI Created
+        """
+        self._prepare("align_inherited_join")
+        tdSql.execute("create stable parent_vst (ts timestamp, reading int, heartbeat int) tags(site int) virtual 1")
+        tdSql.execute("create stable leaf_vst (ts timestamp, extra int) tags(zone int) "
+                      "base on align_inherited_join.parent_vst virtual 1")
+        tdSql.execute("create vtable sensor_leaf (reading from temperatures.v, heartbeat from pulses.v) "
+                      "using leaf_vst tags(1, 2)")
+        tdSql.execute("create table ticks (ts timestamp, heartbeat int)")
+        tdSql.execute("create table trigger_ticks (ts timestamp, v int)")
+        first, middle, last = (self.base + offset for offset in (12000, 15000, 16000))
+        tdSql.execute(f"insert into temperatures values ({middle}, 100)")
+        tdSql.execute(f"insert into pulses values ({first}, 1) ({last}, 2)")
+        tdSql.execute(f"insert into ticks values ({first}, 1) ({middle}, 9) ({last}, 9)")
+        cases = (("ts_join", "", [(first, 80), (middle, 100), (last, 100)]),
+                 ("value_join", " and v.heartbeat=t.heartbeat", [(first, 80)]),
+                 ("rhs_join", " and t.heartbeat=9", [(middle, 100), (last, 100)]))
+        self._log_scan_plans(request)
+        for name, condition, _ in cases:
+            tdSql.execute(f"create stream {name} interval(10s) from trigger_ticks into {name}_out as "
+                          "select v.ts as sample_ts, v.reading_p "
+                          "from table(time_align(table parent_vst, true, 'reading:PREV:_p')) v "
+                          f"join ticks t on v.ts=t.ts{condition}")
+            self.streams.append(name)
+            tdStream.checkStreamStatus(name)
+        tdSql.execute(f"insert into trigger_ticks values ({first}, 1) ({first + 10000}, 2)")
+        for name, _, expected in cases:
+            tdSql.checkResultsByFunc(
+                sql=f"select cast(sample_ts as bigint), reading_p from {name}_out order by sample_ts",
+                func=lambda expected=expected: list(tdSql.queryResult) == expected,
+                retry=30,
+            )
+
+        expected_columns = {"ts_join": {"ts", "reading"}, "value_join": {"ts", "reading", "heartbeat"},
+                            "rhs_join": {"ts", "reading"}}
+        self._check_leaf_scan_columns("align_inherited_join", expected_columns)
+
+    def test_inherited_window_join_time_keys(self, request):
+        """Read the timestamp selected by each level of a window join.
+
+        The default key matches seconds 1 and 2. An explicit event time matches
+        seconds 5 and 6, including when an outer join inherits that key. A third
+        sample comes only from an unused source and keeps its filled reading.
+
+        Catalog:
+            - Streams:Subquery:TimeAlign
+
+        Since: v3.4.4.2
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/feature/detail/7186632264
+
+        History:
+            - 2026-12-02 OpenAI Created
+        """
+        self._prepare("align_window_keys")
+        tdSql.execute("create table measures (ts timestamp, reading int, event_ts timestamp)")
+        tdSql.execute("create table ticks (ts timestamp, spare_ts timestamp)")
+        tdSql.execute("create table matches (ts timestamp, val int)")
+        tdSql.execute("create table anchors (ts timestamp, val int)")
+        tdSql.execute("create stable parent_vst (ts timestamp, reading int, event_ts timestamp, spare_ts timestamp) "
+                      "tags(site int) virtual 1")
+        tdSql.execute("create stable leaf_vst (ts timestamp, extra int) tags(zone int) "
+                      "base on align_window_keys.parent_vst virtual 1")
+        tdSql.execute("create vtable sensor_leaf (reading from measures.reading, event_ts from measures.event_ts, "
+                      "spare_ts from ticks.spare_ts) using leaf_vst tags(1, 2)")
+        first, second, tick, early, late = (self.base + i * 1000 for i in (1, 2, 3, 5, 6))
+        tdSql.execute(f"insert into measures values ({first}, 11, {early}) ({second}, 22, {late})")
+        tdSql.execute(f"insert into ticks values ({tick}, null)")
+        tdSql.execute(f"insert into matches values ({first}, 1) ({second}, 2) ({early}, 5) ({late}, 6)")
+        tdSql.execute(f"insert into anchors values ({first}, 1) ({second}, 2) ({tick}, 3)")
+
+        aligned = "table(time_align(table parent_vst, true, 'reading:PREV:_p;event_ts:PREV:_p')) v"
+        anchored = f"({aligned} join anchors a on v.ts=a.ts)"
+        explicit = "window_time(v.event_ts,r.ts)"
+        driven = f"({aligned} left window join matches m window_time(v.event_ts,m.ts) window_offset(0s,0s))"
+        cases = (("nested_default", anchored, "", (1, 2)), ("nested_explicit", anchored, explicit, (5, 6)),
+                 ("inherited_explicit", driven, "", (5, 6)))
+        self._log_scan_plans(request)
+        for name, source, key, _ in cases:
+            tdSql.execute(f"create stream {name} interval(10s) from pulses into out_{name} as "
+                          f"select v.ts as sample_ts, v.reading_p, r.val as hit from {source} "
+                          f"left window join matches r {key} window_offset(0s,0s)")
+            self.streams.append(name)
+        for name, _, _, _ in cases:
+            tdStream.checkStreamStatus(name)
+        tdSql.execute(f"insert into pulses values ({first}, 1) ({first + 10000}, 2)")
+        for name, _, _, hits in cases:
+            expected = [(first, 11, hits[0]), (second, 22, hits[1])]
+            tdSql.checkResultsByFunc(
+                sql=f"select cast(sample_ts as bigint), reading_p, hit from out_{name} where hit is not null order by sample_ts",
+                func=lambda expected=expected: list(tdSql.queryResult) == expected,
+                retry=30,
+            )
+        tdSql.query(f"select reading_p, hit from out_nested_default where sample_ts={tick}")
+        assert list(tdSql.queryResult) == [(22, None)]
+
+        expected_columns = {"nested_default": ["ts", "reading"], "nested_explicit": ["ts", "reading", "event_ts"],
+                            "inherited_explicit": ["ts", "reading", "event_ts"]}
+        self._check_leaf_scan_columns("align_window_keys", expected_columns)
+        checked_streams = set()
+        for name, plan in self._calc_plans("align_window_keys", "calcPlan"):
+            pending = [plan]
+            while pending:
+                node = pending.pop()
+                if isinstance(node, list):
+                    pending.extend(node)
+                elif isinstance(node, dict):
+                    scan = node.get("PhysiDynamicQueryCtrl", {})
+                    if scan.get("StbName") == "leaf_vst":
+                        columns = [col["Column"]["ColName"] for col in scan["ScanCols"]]
+                        count = int(scan["NumValueCols"])
+                        assert columns[:count] == expected_columns[name], name
+                        assert "spare_ts" in columns[count:], name
+                        checked_streams.add(name)
+                    pending.extend(node.values())
+        assert checked_streams == expected_columns.keys()
 
     def test_nonleaf_partition_calculation(self):
         """Create an aligned parent placeholder and check child binding on the leaf trigger.

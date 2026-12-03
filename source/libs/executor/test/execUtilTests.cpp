@@ -4345,6 +4345,57 @@ TEST(VirtualAlignScanTest, DirectBatchOutputIsDetachedUntilTheNextSourceProvides
   taosArrayDestroy(scan.pBatchColMap);
 }
 
+extern "C" void scanTestConvertVtableScanWindow(STableScanInfo *info);
+
+TEST(VirtualAlignScanTest, UnknownPrecisionPreservesBothEndpoints) {
+  STableScanInfo scan{};
+  for (bool unknownSource : {false, true}) {
+    scan.vtablePrecision = unknownSource ? TSDB_TIME_PRECISION_MILLI : UINT8_MAX;
+    scan.srcPrecision = unknownSource ? UINT8_MAX : TSDB_TIME_PRECISION_MILLI;
+    scan.base.cond.twindows = {10, 20};
+    scanTestConvertVtableScanWindow(&scan);
+    EXPECT_EQ(10, scan.base.cond.twindows.skey);
+    EXPECT_EQ(20, scan.base.cond.twindows.ekey);
+  }
+}
+
+TEST(VirtualAlignScanTest, IntersectsOutputBoundsBeforeExpandingPrev) {
+  STableScanPhysiNode scan{};
+  scan.alignSourceRange = true;
+  scan.scanRange = {10000, 20000};
+  SDataBlockDescNode desc{};
+  desc.precision = TSDB_TIME_PRECISION_MILLI;
+  scan.scan.node.pOutputDataBlockDesc = &desc;
+  STimeRangeNode range{};
+  scan.pTimeRange = reinterpret_cast<SNode *>(&range);
+  SColumnNode *rule = nullptr;
+  ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_COLUMN, reinterpret_cast<SNode **>(&rule)));
+  rule->alignSpanUnit = TIME_UNIT_SECOND;
+  rule->alignSpanValue = 5;
+  ASSERT_EQ(0, nodesListMakeStrictAppend(&range.pAlignRangeCols, reinterpret_cast<SNode *>(rule)));
+  STargetNode *target = nullptr;
+  ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_TARGET, reinterpret_cast<SNode **>(&target)));
+  ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_COLUMN, &target->pExpr));
+  ASSERT_EQ(0, nodesListMakeStrictAppend(&scan.scan.pScanCols, reinterpret_cast<SNode *>(target)));
+  SReadHandle handle{};
+  handle.winRangeValid = true;
+  SQueryTableDataCond cond{};
+  for (int64_t start : {15000, 30000, 22000, 5000}) {
+    SCOPED_TRACE(start);
+    handle.winRange = {start, TSKEY_MAX};
+    ASSERT_EQ(0, resetQueryTableDataCond(&cond, &scan, &handle, false));
+    if (start > 20000) {
+      EXPECT_GT(cond.twindows.skey, cond.twindows.ekey);
+    } else {
+      EXPECT_EQ(start == 15000 ? 10000 : 5000, cond.twindows.skey);
+      EXPECT_EQ(20000, cond.twindows.ekey);
+    }
+  }
+  cleanupQueryTableDataCond(&cond);
+  nodesDestroyList(scan.scan.pScanCols);
+  nodesDestroyList(range.pAlignRangeCols);
+}
+
 extern "C" int32_t scanTestAddPendingAlignSource(SHashObj* states, uint64_t uid, STimeWindow window);
 
 TEST(VirtualAlignScanTest, EmptyPendingSourceRetiresItsOwnStateBeforeOpeningAReader) {
@@ -4376,6 +4427,114 @@ TEST(VirtualAlignScanTest, EmptyPendingSourceRetiresItsOwnStateBeforeOpeningARea
   EXPECT_EQ(1, taosHashGetSize(hash));
   taosHashCleanup(hash);
   tableListDestroy(scan.base.pTableListInfo);
+}
+
+extern "C" int32_t scanTestPrepareVtableSource(SOperatorInfo *op);
+extern "C" int32_t scanTestFinishVtableSeed(SOperatorInfo *op);
+
+TEST(VirtualAlignScanTest, SeededContinuationKeepsSourceUidWhenNameIsReused) {
+  struct Catalog {
+    int64_t uid = 17;
+    int     lookups = 0;
+    SSchema ts{};
+    int     closes = 0;
+    int64_t bodyUid = 0;
+    int64_t bodyVersion = -1;
+  } catalog;
+  catalog.ts.colId = PRIMARYKEY_TIMESTAMP_COL_ID;
+  catalog.ts.type = TSDB_DATA_TYPE_TIMESTAMP;
+  catalog.ts.bytes = sizeof(int64_t);
+
+  SStreamRuntimeInfo runtime{};
+  SExecTaskInfo      task{};
+  task.pStreamRuntimeInfo = &runtime;
+  auto &meta = task.storageAPI.metaReaderFn;
+  meta.initReader = [](SMetaReader *r, void *vnode, int32_t, SStoreMeta *, int64_t) { r->pMeta = vnode; };
+  meta.getTableEntryByName = [](SMetaReader *r, const char *) -> int32_t {
+    auto *c = static_cast<Catalog *>(r->pMeta);
+    ++c->lookups;
+    r->me.type = TSDB_NORMAL_TABLE;
+    r->me.uid = c->uid;
+    r->me.ntbEntry.schemaRow.nCols = 1;
+    r->me.ntbEntry.schemaRow.pSchema = &c->ts;
+    return TSDB_CODE_SUCCESS;
+  };
+  meta.readerReleaseLock = [](SMetaReader *) {};
+  meta.clearReader = [](SMetaReader *) {};
+
+  auto &reader = task.storageAPI.tsdReader;
+  reader.tsdReaderOpen = [](void *vnode, SQueryTableDataCond *cond, void *tables, int32_t num, SSDataBlock *,
+                            void **body, const char *, SHashObj **) -> int32_t {
+    auto *c = static_cast<Catalog *>(vnode);
+    EXPECT_EQ(1, num);
+    c->bodyUid = static_cast<STableKeyInfo *>(tables)->uid;
+    c->bodyVersion = cond->endVersion;
+    *body = c;
+    return TSDB_CODE_SUCCESS;
+  };
+  reader.tsdReaderClose = [](void *body) { ++static_cast<Catalog *>(body)->closes; };
+  reader.tsdReaderSetDatablock = []() -> int32_t { return TSDB_CODE_SUCCESS; };
+  reader.tsdReaderSetExecInfo = [](const void *, STableScanAnalyzeInfo *stats) { memset(stats, 0, sizeof(*stats)); };
+  STableScanInfo scan{};
+  scan.base.readerAPI = reader;
+  scan.readerCache = taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_NO_LOCK);
+  ASSERT_NE(nullptr, scan.readerCache);
+  scan.base.readHandle.vnode = &catalog;
+  scan.base.orgCond.twindows = {10, 20};
+  scan.base.pTableListInfo = tableListCreate();
+  ASSERT_NE(nullptr, scan.base.pTableListInfo);
+  ASSERT_EQ(0, createDataBlock(&scan.pOrgBlock));
+
+  STableScanPhysiNode node{};
+  node.alignSourceRange = true;
+  node.alignSeedMode = ALIGN_SEED_PREV;
+  SOrgTbInfo binding{};
+  tstrncpy(binding.tbName, "db.samples", sizeof(binding.tbName));
+  STableScanOperatorParam scanParam{};
+  scanParam.pOrgTbInfo = &binding;
+  SOperatorParam getParam{};
+  getParam.value = &scanParam;
+  SOperatorInfo op{};
+  op.pTaskInfo = &task;
+  op.info = &scan;
+  op.pOperatorGetParam = &getParam;
+  op.pPhyNode = reinterpret_cast<SPhysiNode *>(&node);
+  auto prepare = [&](bool first, uint64_t expectedUid, int expectedLookups) {
+    scanParam.isNewParam = first;
+    ASSERT_EQ(0, scanTestPrepareVtableSource(&op));
+    auto *key = tableListGetInfo(scan.base.pTableListInfo, 0);
+    ASSERT_NE(nullptr, key);
+    EXPECT_EQ(expectedUid, key->uid);
+    EXPECT_EQ(expectedLookups, catalog.lookups);
+  };
+  prepare(true, 17, 1);
+  scan.base.cond.endVersion = 61;
+  ASSERT_EQ(0, scanTestFinishVtableSeed(&op));
+  EXPECT_EQ(17, catalog.bodyUid);
+  EXPECT_EQ(61, catalog.bodyVersion);
+  catalog.uid = 29;
+  prepare(false, 17, 1);
+  EXPECT_EQ(61, scan.base.cond.endVersion);
+  EXPECT_EQ(static_cast<void *>(&catalog), static_cast<void *>(scan.base.dataReader));
+  prepare(true, 29, 2);
+  EXPECT_EQ(1, catalog.closes);
+  EXPECT_EQ(0, taosHashGetSize(scan.readerCache));
+  scan.base.cond.endVersion = 62;
+  ASSERT_EQ(0, scanTestFinishVtableSeed(&op));
+  EXPECT_EQ(29, catalog.bodyUid);
+  EXPECT_EQ(62, catalog.bodyVersion);
+  taosHashClear(scan.pVtbAlignSeedStates);
+  EXPECT_EQ(2, catalog.closes);
+  EXPECT_EQ(0, taosHashGetSize(scan.readerCache));
+  EXPECT_EQ(nullptr, scan.base.dataReader);
+
+  taosHashCleanup(scan.readerCache);
+  tableListDestroy(scan.base.pTableListInfo);
+  cleanupQueryTableDataCond(&scan.base.cond);
+  blockDataDestroy(scan.pResBlock);
+  blockDataDestroy(scan.pOrgBlock);
+  taosArrayDestroy(scan.pBlockColMap);
+  taosHashCleanup(scan.pVtbAlignSeedStates);
 }
 
 int32_t createInterpStoreVarBlock(uint64_t groupId, int32_t seed,

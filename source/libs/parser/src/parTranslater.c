@@ -17555,11 +17555,14 @@ typedef struct SConditionOnlyPhAndConstContext {
   bool onlyPhAndConst;
   bool hasPhOrConst;
   bool onlyConst;
+  bool alignedInput;
 } SConditionOnlyPhAndConstContext;
 
 static EDealRes conditionOnlyPhAndConstImpl(SNode* pNode, void* pContext) {
   SConditionOnlyPhAndConstContext* pCxt = (SConditionOnlyPhAndConstContext*)pContext;
-  if (nodeType(pNode) == QUERY_NODE_COLUMN) {
+  if (nodeType(pNode) == QUERY_NODE_COLUMN ||
+      (pCxt->alignedInput && nodeType(pNode) != QUERY_NODE_VALUE && nodeType(pNode) != QUERY_NODE_OPERATOR &&
+       nodeType(pNode) != QUERY_NODE_FUNCTION)) {
     // Scan bounds are evaluated before reading any rows.
     pCxt->onlyPhAndConst = false;
     pCxt->onlyConst = false;
@@ -17570,6 +17573,11 @@ static EDealRes conditionOnlyPhAndConstImpl(SNode* pNode, void* pContext) {
     pCxt->onlyConst &= true;
   } else if (nodeType(pNode) == QUERY_NODE_FUNCTION) {
     SFunctionNode* pFunc = (SFunctionNode*)pNode;
+    if (pCxt->alignedInput && (fmIsVolatileFunc(pFunc->funcId) || fmIsUserDefinedFunc(pFunc->funcId))) {
+      pCxt->onlyPhAndConst = false;
+      pCxt->onlyConst = false;
+      return DEAL_RES_END;
+    }
     if (fmIsPlaceHolderFunc(pFunc->funcId)) {
       pCxt->onlyPhAndConst &= true;
       pCxt->hasPhOrConst = true;
@@ -17591,17 +17599,22 @@ typedef struct SFilterExtractTsContext {
   SNodeList*  pStart;
   SNodeList*  pEnd;
   bool        onlyTsConst;
+  bool        alignedInput;
+  bool        inheritedInput;
   const char* pCacheTableAlias;
 } SFilterExtractTsContext;
 
 static bool filterExtractTsNeedCollect(SNode* pLeft, SNode* pRight, SFilterExtractTsContext* pCxt) {
   if (nodeType(pLeft) == QUERY_NODE_COLUMN) {
     SColumnNode* pCol = (SColumnNode*)pLeft;
-    if (pCol->colType != COLUMN_TYPE_COLUMN || pCol->colId != PRIMARYKEY_TIMESTAMP_COL_ID) {
+    // A UNION output preserves isPrimTs only when every operand is its
+    // primary timestamp. Its synthetic column has no storage column type.
+    bool primary = pCxt->inheritedInput ? pCol->isPrimTs && !pCol->isAlignOut : pCol->colType == COLUMN_TYPE_COLUMN;
+    if (!primary || pCol->colId != PRIMARYKEY_TIMESTAMP_COL_ID) {
       return false;
     }
 
-    SConditionOnlyPhAndConstContext cxt = {true, false, true};
+    SConditionOnlyPhAndConstContext cxt = {true, false, true, pCxt->alignedInput};
     nodesWalkExpr(pRight, conditionOnlyPhAndConstImpl, &cxt);
     pCxt->onlyTsConst &= cxt.onlyConst;
     // Cache reads use the trigger window identity, not a storage scan range.
@@ -17653,7 +17666,7 @@ EDealRes filterExtractTsCondImpl(SNode** pNode, void* pContext) {
           *pNode = (SNode*)pVal;
           return DEAL_RES_IGNORE_CHILD;
         } else {
-          return DEAL_RES_CONTINUE;
+          return pCxt->alignedInput ? DEAL_RES_IGNORE_CHILD : DEAL_RES_CONTINUE;
         }
       } else if (pOperator->opType == OP_TYPE_EQUAL) {
         if (filterExtractTsNeedCollect(pOperator->pLeft, pOperator->pRight, pCxt)) {
@@ -17687,10 +17700,10 @@ EDealRes filterExtractTsCondImpl(SNode** pNode, void* pContext) {
           *pNode = (SNode*)pVal;
           return DEAL_RES_IGNORE_CHILD;
         } else {
-          return DEAL_RES_CONTINUE;
+          return pCxt->alignedInput ? DEAL_RES_IGNORE_CHILD : DEAL_RES_CONTINUE;
         }
       } else {
-        return DEAL_RES_CONTINUE;
+        return pCxt->alignedInput ? DEAL_RES_IGNORE_CHILD : DEAL_RES_CONTINUE;
       }
     }
     case QUERY_NODE_LOGIC_CONDITION: {
@@ -17704,7 +17717,7 @@ EDealRes filterExtractTsCondImpl(SNode** pNode, void* pContext) {
       }
     }
     default:
-      return DEAL_RES_CONTINUE;
+      return pCxt->alignedInput ? DEAL_RES_IGNORE_CHILD : DEAL_RES_CONTINUE;
   }
 _return:
   return DEAL_RES_ERROR;
@@ -17819,8 +17832,10 @@ static int32_t getQueryTimeRange(STranslateContext* pCxt, SNode** pWhere, STimeW
       }
     }
   }
+  bool alignedInput = nodeType(pFromTable) == QUERY_NODE_VIRTUAL_TABLE && ((SVirtualTableNode*)pFromTable)->pAlignCols;
+  extractCxt.alignedInput = alignedInput;
   if (inStreamCalcClause(pCxt) && nodeType(pFromTable) != QUERY_NODE_TEMP_TABLE && extractJoinCond &&
-      !streamQueryHasTimeAlign(pFromTable)) {
+      (alignedInput || !streamQueryHasTimeAlign(pFromTable))) {
     PAR_ERR_JRET(filterExtractTsCond(&pCond, pTimeRangeExpr, pCxt->streamInfo.extLeftEq, pCxt->streamInfo.extRightEq,
                                     &extractCxt));
     // some node may be replaced
@@ -17832,7 +17847,7 @@ static int32_t getQueryTimeRange(STranslateContext* pCxt, SNode** pWhere, STimeW
       // we can extract time range to pTimerange but not time range expr
     } else {
       // Derived inputs do not consume the outer scan range; outer JOINs also need null rejection.
-      if (!keepJoinWhere) {
+      if (!keepJoinWhere && !alignedInput) {
         TSWAP(*pWhere, pCond);
       }
       goto _return;
@@ -21937,6 +21952,55 @@ static int32_t normalizeTimestampProjectionPrecision(STranslateContext* pCxt, SS
   return TSDB_CODE_SUCCESS;
 }
 
+static EDealRes findInheritedAlignOutput(SNode* node, void* result) {
+  if (nodeType(node) == QUERY_NODE_COLUMN && ((SColumnNode*)node)->isAlignOut) {
+    *(bool*)result = true;
+    return DEAL_RES_END;
+  }
+  return DEAL_RES_CONTINUE;
+}
+
+static int32_t extractInheritedAlignRange(STranslateContext* cxt, SSelectStmt* select) {
+  if (!inStreamCalcClause(cxt) || !select->pWhere || select->pTimeRange ||
+      nodeType(select->pFromTable) != QUERY_NODE_TEMP_TABLE || !((STempTableNode*)select->pFromTable)->pAlignCols)
+    return TSDB_CODE_SUCCESS;
+  SNode*        query = ((STempTableNode*)select->pFromTable)->pSubquery;
+  SSetOperator* set = nodeType(query) == QUERY_NODE_SET_OPERATOR ? (SSetOperator*)query : NULL;
+  SNode*        leaf = set ? setOperatorChildAt(set, 0) : query;
+  if (!leaf || nodeType(leaf) != QUERY_NODE_SELECT_STMT) return TSDB_CODE_SUCCESS;
+  SNode* input = ((SSelectStmt*)leaf)->pFromTable;
+  if (!input || nodeType(input) != QUERY_NODE_VIRTUAL_TABLE) return TSDB_CODE_SUCCESS;
+
+  // A named parent aligns by the UNION's row order. A future sample in one
+  // child may fill an earlier row in the next. A bound child has one timeline.
+  bool bound = ((SVirtualTableNode*)input)->placeholderType == SP_PARTITION_TBNAME &&
+               hasTbnameFunction(getStreamTriggerPartition(cxt)) && !cxt->streamInfo.rollupTagList;
+  if (!bound) {
+    bool usesFill = false;
+    nodesWalkSelectStmt(select, SQL_CLAUSE_FROM, findInheritedAlignOutput, &usesFill);
+    if (usesFill) return TSDB_CODE_SUCCESS;
+  }
+  SNode* copy = NULL;
+  PAR_ERR_RET(nodesCloneNode(select->pWhere, &copy));
+  SFilterExtractTsContext extract = {.onlyTsConst = true, .alignedInput = true, .inheritedInput = true};
+  SNode*                  range = NULL;
+  int32_t code = filterExtractTsCond(&copy, &range, cxt->streamInfo.extLeftEq, cxt->streamInfo.extRightEq, &extract);
+  if (code == TSDB_CODE_SUCCESS) {
+    select->pTimeRange = range;
+    // The fixed envelope also exists for disjoint timestamp predicates with no dynamic bounds.
+    if (IS_TSWINDOW_SPECIFIED(select->timeRange)) {
+      for (int32_t i = 0; i < (set ? setOperatorChildCount(set) : 1); ++i) {
+        SSelectStmt* child = (SSelectStmt*)(set ? setOperatorChildAt(set, i) : leaf);
+        if (!child->pWhere) child->timeRange = select->timeRange;
+      }
+    }
+  }
+  nodesDestroyNode(copy);
+  nodesDestroyList(extract.pStart);
+  nodesDestroyList(extract.pEnd);
+  return code;
+}
+
 static int32_t translateSelectFrom(STranslateContext* pCxt, SSelectStmt* pSelect) {
   pCxt->pCurrStmt = (SNode*)pSelect;
   pCxt->dual = false;
@@ -22137,6 +22201,9 @@ static int32_t translateSelectFrom(STranslateContext* pCxt, SSelectStmt* pSelect
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = validateUsedExternalColRefs(pCxt, pSelect);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = extractInheritedAlignRange(pCxt, pSelect);
   }
   return code;
 }
