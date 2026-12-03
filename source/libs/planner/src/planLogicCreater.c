@@ -2878,7 +2878,6 @@ static bool resolveJoinColumn(SSHashObj* pNames,
                               const SColumnNode* pCol, SJoinColId* pId);
 static EOrder resolveTemporalJoinInputOrder(const SLogicNode* pNode,
                                             SNode* pTime);
-static SNode* asofJoinInputTimeColumn(SNode* pExpr);
 static SNode* temporalJoinTimeColumn(SNode* pExpr);
 
 static bool joinColumnIdsEqual(const SJoinColId* pLeft,
@@ -3739,9 +3738,13 @@ static bool streamExternalWindowHasOrderedTwstartProjection(SNode* pTable) {
   return false;
 }
 
-// A NULL effective time has no position on the temporal timeline. Filter it
-// at the input boundary so it is neither matched nor emitted as an unmatched
-// row from the preserved side of an outer temporal join.
+static bool asofEqualityPreservesNullTime(const SJoinLogicNode* pJoin,
+                                          const SOperatorNode* pCond,
+                                          int32_t input) {
+  return IS_ASOF_JOIN(pJoin->subType) && OP_TYPE_EQUAL == pCond->opType &&
+         (JOIN_TYPE_LEFT == pJoin->joinType ? 0 == input : 1 == input);
+}
+
 static int32_t addTemporalJoinNullFilter(SLogicNode* pChild,
                                          SNode* pTimeExpr) {
   SNode* pFilterNode = NULL;
@@ -3761,7 +3764,7 @@ static SNode* temporalJoinTimeColumn(SNode* pExpr) {
   return pExpr;
 }
 
-static SNode* asofJoinInputTimeColumn(SNode* pExpr) {
+SNode* asofJoinInputTimeColumn(SNode* pExpr) {
   while (QUERY_NODE_FUNCTION == nodeType(pExpr)) {
     SFunctionNode* pFunc = (SFunctionNode*)pExpr;
     if (FUNCTION_TYPE_TIMESTAMP_SCALE != pFunc->funcType &&
@@ -3959,7 +3962,10 @@ static int32_t alignTemporalJoinInputs(SJoinLogicNode* pJoin,
       pSort->requireDataOrder = DATA_ORDER_LEVEL_NONE;
       setTemporalJoinInputPrimaryOrder(
           pSort, primaryTime[i] ? order : TSDB_ORDER_NONE);
-      pSort->groupAction = GROUP_ACTION_CLEAR;
+      bool groupSort = IS_ASOF_JOIN(pJoin->subType) && pJoin->grpJoin &&
+                       QUERY_NODE_LOGIC_PLAN_PARTITION == nodeType(pChild);
+      pSort->groupAction = groupSort ? GROUP_ACTION_KEEP : GROUP_ACTION_CLEAR;
+      ((SSortLogicNode*)pSort)->groupSort = groupSort;
       // Keep the complete subquery below this corrective sort, including
       // its original ordering, row limits and order-sensitive calculations.
       ((SSortLogicNode*)pSort)->joinInputSort = true;
@@ -4272,7 +4278,7 @@ static int32_t finalizeTemporalJoinNode(SPlanContext* pCxt,
   for (int32_t i = 0; i < 2; ++i) {
     SLogicNode* pChild =
         (SLogicNode*)nodesListGetNode(pNode->pChildren, i);
-    if (nullable[i]) {
+    if (nullable[i] && !asofEqualityPreservesNullTime(pJoin, pCond, i)) {
       SNode* pKey = asofJoinInputTimeColumn(
           0 == i ? pCond->pLeft : pCond->pRight);
       PLAN_ERR_RET(addTemporalJoinNullFilter(pChild, pKey));
@@ -4389,8 +4395,6 @@ static int32_t createJoinLogicNode(SLogicPlanContext* pCxt, SSelectStmt* pSelect
   if (TSDB_CODE_SUCCESS == code && NULL != pTimeCondNode &&
       QUERY_NODE_OPERATOR == nodeType(pTimeCondNode) &&
       (IS_ASOF_JOIN(pJoin->subType) || IS_WINDOW_JOIN(pJoin->subType))) {
-    // NULL effective-time rows are not temporal inputs, including rows on
-    // the preserved side of an outer join.
     SOperatorNode* pTimeCond = (SOperatorNode*)pTimeCondNode;
     SNode* pLeftTime = pTimeCond->pLeft;
     SNode* pRightTime = pTimeCond->pRight;
@@ -4398,11 +4402,14 @@ static int32_t createJoinLogicNode(SLogicPlanContext* pCxt, SSelectStmt* pSelect
       pLeftTime = asofJoinInputTimeColumn(pLeftTime);
       pRightTime = asofJoinInputTimeColumn(pRightTime);
     }
-    if (!logicTreeHasJoin(pLeft) &&
+    if (!asofEqualityPreservesNullTime(pJoin, pTimeCond, 0) &&
+        !logicTreeHasJoin(pLeft) &&
         temporalJoinNeedsNullFilter(pJoinTable->pLeft, pLeftTime)) {
       code = addTemporalJoinNullFilter(pLeft, pLeftTime);
     }
-    if (TSDB_CODE_SUCCESS == code && !logicTreeHasJoin(pRight) &&
+    if (TSDB_CODE_SUCCESS == code &&
+        !asofEqualityPreservesNullTime(pJoin, pTimeCond, 1) &&
+        !logicTreeHasJoin(pRight) &&
         temporalJoinNeedsNullFilter(pJoinTable->pRight, pRightTime)) {
       code = addTemporalJoinNullFilter(pRight, pRightTime);
     }

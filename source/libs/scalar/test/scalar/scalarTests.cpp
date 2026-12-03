@@ -7672,6 +7672,7 @@ TEST(ScalarFunctionTest, timeTruncateNamedZoneFloorsNegative) {
     SScalarParam *pFdow = nullptr, *pUnitCh = nullptr, *pOut = nullptr;
     ASSERT_EQ(scltMakeDataBlock(&pTs, TSDB_DATA_TYPE_BIGINT, (void *)&c.input, 1, true), 0);
     pTs->columnData->info.type = TSDB_DATA_TYPE_TIMESTAMP;
+    pTs->columnData->info.precision = c.precision;
     ASSERT_EQ(scltMakeDataBlock(&pUnit, TSDB_DATA_TYPE_BIGINT, &unit, 1, true), 0);
     ASSERT_EQ(scltMakeDataBlock(&pUseTz, TSDB_DATA_TYPE_TINYINT, &useCurrentTz, 1, true), 0);
     pUseTz->columnData->info.type = TSDB_DATA_TYPE_BOOL;

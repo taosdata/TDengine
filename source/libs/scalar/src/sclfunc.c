@@ -5988,6 +5988,12 @@ int32_t timeTruncateFunction(SScalarParam *pInput, int32_t inputNum, SScalarPara
       }
     } else {
       GET_TYPED_DATA(timeVal, int64_t, type, input, typeGetTypeModFromColInfo(&pInput[0].columnData->info));
+      if (type == TSDB_DATA_TYPE_TIMESTAMP &&
+          pInput[0].columnData->info.precision != timePrec) {
+        timeVal = convertTimePrecision(timeVal,
+                                       pInput[0].columnData->info.precision,
+                                       timePrec);
+      }
     }
 
     int64_t seconds = (isCalendarUnit ? 0 : timeUnit / TSDB_TICK_PER_SECOND(timePrec));

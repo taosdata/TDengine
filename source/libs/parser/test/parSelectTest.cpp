@@ -2401,7 +2401,8 @@ TEST_F(ParserSelectTest, nestedTemporalProjectedTimeConditions) {
       "LEFT ASOF JOIN stream_t2 c ON ";
   run(input + "q.event_ts >= c.ts");
   run(input + "c.ts <= q.event_ts AND q.c1 = c.c1");
-  run(input + "q.event_ts >= c.c3",
+  run(input + "q.event_ts >= c.c3");
+  run(input + "q.event_ts >= c.c3 AND c.ts = q.event_ts",
       TSDB_CODE_QRY_INVALID_JOIN_CONDITION);
   run(input + "q.c1 >= c.c1",
       TSDB_CODE_QRY_INVALID_JOIN_CONDITION);
@@ -2410,8 +2411,7 @@ TEST_F(ParserSelectTest, nestedTemporalProjectedTimeConditions) {
   run(input + "q.event_ts >= c.ts AND q.c1 = 1",
       TSDB_CODE_QRY_INVALID_JOIN_CONDITION);
   run("SELECT q.event_ts FROM (SELECT c3 event_ts FROM stream_t2) q "
-      "LEFT ASOF JOIN stream_t2 c ON q.event_ts >= c.ts",
-      TSDB_CODE_QRY_INVALID_JOIN_CONDITION);
+      "LEFT ASOF JOIN stream_t2 c ON q.event_ts >= c.ts");
   run("SELECT a.c1 FROM (stream_t2 a JOIN stream_t2 b ON a.ts = b.ts) "
       "LEFT ASOF JOIN stream_t2 c ON b.c3 >= c.ts");
 }
