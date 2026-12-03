@@ -63,8 +63,30 @@ worker_class = 'sync'
 # no queue and no 503, and the thread pool falls back to its pre-limiter size; overload
 # then waits in gunicorn's own unbounded, invisible queue instead, so the service warns
 # at startup. Set it to True to cap concurrency and queue analysis requests.
-# TDGPT_REQUEST_LIMITER=off does the same without editing this file.
+# TDGPT_REQUEST_LIMITER overrides this value in either direction, without editing this
+# file.
 request_limiter_enabled = False
+
+# The override has to be resolved here too, not only in lib.conf: gunicorn evaluates this
+# file when it starts, while lib.conf reads the environment long afterwards. A pool sized
+# for the disabled switch stays below max_concurrent_requests, so the limiter could never
+# block and every request would wait in gunicorn's own queue - the failure the thread
+# budget below exists to remove.
+# The word lists mirror lib.conf._REQUEST_LIMITER_*; gunicorn loads this file on its own,
+# before lib is importable, so they cannot be shared.
+_LIMITER_OFF_WORDS = frozenset({"off", "false", "0", "no", "disable", "disabled"})
+_LIMITER_ON_WORDS = frozenset({"on", "true", "1", "yes", "enable", "enabled"})
+
+_limiter_override = _os.environ.get("TDGPT_REQUEST_LIMITER", "").strip().lower()
+if _limiter_override in _LIMITER_ON_WORDS:
+    _request_limiter_enabled = True
+elif _limiter_override in _LIMITER_OFF_WORDS:
+    _request_limiter_enabled = False
+elif _limiter_override:
+    # Same message as lib.conf, so either startup path explains itself the same way.
+    raise ValueError(f"TDGPT_REQUEST_LIMITER must be on or off, got: {_limiter_override!r}")
+else:
+    _request_limiter_enabled = request_limiter_enabled
 
 max_concurrent_requests = 8
 
@@ -72,20 +94,23 @@ max_concurrent_requests = 8
 # payload, so this doubles as a memory bound.
 max_queued_requests = 32
 
-# A request may queue for queue_wait_ratio of its own timeout, clamped to
-# [queue_wait_min, queue_wait_max]. taosd gives up after the request's timeout --
-# ANALY_DEFAULT_TIMEOUT (60s) unless the request sets ``timeout``, at most
-# ANALY_MAX_TIMEOUT (1200s) -- and that budget covers queueing plus execution, so
-# waiting much longer than this ratio leaves too little time to produce a result the
-# caller still wants. A caller that gives up does not cancel its queued request: the
-# request is still admitted later and holds a concurrency slot until it finishes.
+# A request may queue for queue_wait_ratio of its own timeout, at least queue_wait_min.
+# taosd gives up after the request's timeout -- ANALY_DEFAULT_TIMEOUT (60s) unless the
+# request sets ``timeout``, at most ANALY_MAX_TIMEOUT (1200s) -- and that budget covers
+# queueing plus execution, so waiting much longer than this ratio leaves too little time
+# to produce a result the caller still wants. The ceiling therefore follows the caller:
+# ANALY_MAX_TIMEOUT * queue_wait_ratio, 1080s at 0.9. A caller that gives up does not
+# cancel its queued request: the request is still admitted later and holds a concurrency
+# slot until it finishes.
+# A caller timeout at or below queue_wait_min never queues at all: the request runs on a
+# free slot and is rejected (BUDGET_TOO_SMALL) only when every slot is busy.
 # Keep ratio <= 1 - p90_seconds / caller_timeout: at 0.9 a default 60s caller queues
 # at most 54s, leaving 6s to run.
 queue_wait_ratio = 0.9
 queue_wait_min = 5
-queue_wait_max = 300
 
-# Timeout assumed for callers that set none. Must match ANALY_DEFAULT_TIMEOUT in
+# Timeout assumed for callers that set none, or set one outside 1..ANALY_MAX_TIMEOUT.
+# Must match ANALY_DEFAULT_TIMEOUT in
 # source/taos-community/include/common/tanalytics.h.
 caller_default_timeout = 60
 
@@ -111,7 +136,7 @@ limit_reserve_threads = 2
 # can ever fill.
 _queue_threads = (
     max_concurrent_requests + max_queued_requests + limit_reserve_threads
-    if request_limiter_enabled
+    if _request_limiter_enabled
     else 2
 )
 

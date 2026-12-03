@@ -89,11 +89,10 @@ Analysis endpoints support concurrency admission control, which is disabled by d
 | `max_queued_requests` | `32` | Queue depth; each queued request holds a thread and its request payload |
 | `queue_wait_ratio` | `0.9` | Share of the caller's timeout a request may spend queueing |
 | `queue_wait_min` | `5` | Minimum queue wait in seconds |
-| `queue_wait_max` | `300` | Maximum queue wait in seconds |
 | `caller_default_timeout` | `60` | Timeout assumed when the caller sets none, in seconds; keep it equal to `ANALY_DEFAULT_TIMEOUT` on the `taosd` side |
 | `limit_reserve_threads` | `2` | Head-room kept beyond the concurrency cap and the queue |
 
-The wait budget follows the caller's own timeout: the `timeout` request option, or `caller_default_timeout` when it is not set, multiplied by `queue_wait_ratio` and clamped to `[queue_wait_min, queue_wait_max]`. A caller timeout that is not greater than `queue_wait_min` is rejected without queueing. See [FAQ](./07-faq.md) for the `timeout` option.
+The wait budget follows the caller's own timeout: the `timeout` request option, or `caller_default_timeout` when it is not set, multiplied by `queue_wait_ratio`. The ceiling follows the caller as well, at most 1200 × `queue_wait_ratio` (1080 seconds at the default 0.9), so no separate maximum has to be set. A `timeout` outside 1-1200 seconds, or one that cannot be parsed, also falls back to `caller_default_timeout`. A caller timeout that is not greater than `queue_wait_min` never queues: the request runs immediately on a free slot, and is rejected with `BUDGET_TOO_SMALL` only when every slot is busy. See [FAQ](./07-faq.md) for the `timeout` option.
 
 The thread budget follows the same settings, and Windows reuses the result:
 
@@ -104,6 +103,8 @@ threads = max_concurrent_requests + max_queued_requests + limit_reserve_threads
 threads = max(multiprocessing.cpu_count() // 8 + 1, 2)
 ```
 
+The pool follows the switch that is actually in effect, including a `TDGPT_REQUEST_LIMITER` override: Gunicorn evaluates the config file at startup, so the file resolves that environment variable itself. A pool sized for the disabled switch is smaller than `max_concurrent_requests`, and then the limiter can never block a request at all. After an upgrade, merge `taosanode.config.py.new` into `/etc/taos/taosanode.config.py` first: the installer leaves an existing config file untouched and writes the new one beside it, so until it is merged the file does not read `TDGPT_REQUEST_LIMITER` and the pool stays sized for the disabled switch.
+
 Because Gunicorn runs several worker processes, service-level concurrency is `workers × max_concurrent_requests` and service-level queue capacity is `workers × max_queued_requests`.
 
 When a request is rejected, the Anode returns HTTP `503` with `msg`, `rows`, and `reason` fields plus a `Retry-After` header:
@@ -111,10 +112,10 @@ When a request is rejected, the Anode returns HTTP `503` with `msg`, `rows`, and
 | `reason` | Cause | `Retry-After` |
 | --- | --- | --- |
 | `QUEUE_FULL` | The queue is full and the request never queued | `5` |
-| `QUEUE_TIMEOUT` | The request waited the whole budget | The wait budget in seconds |
-| `BUDGET_TOO_SMALL` | The caller timeout is not greater than `queue_wait_min` | `5` |
+| `QUEUE_TIMEOUT` | The request waited the whole budget | The wait budget in seconds, capped at `60` |
+| `BUDGET_TOO_SMALL` | The caller timeout is not greater than `queue_wait_min`, and every slot is busy | `5` |
 
-To switch admission control off without editing the file, set `TDGPT_REQUEST_LIMITER=off` before starting `taosanoded`; `on` forces it on when the file disables it. The startup log records whether admission control is enabled and lists the settings that no longer apply when it is disabled.
+To switch admission control off without editing the file, set `TDGPT_REQUEST_LIMITER=off` before starting `taosanoded`; `on` forces it on when the file disables it and resizes the thread pool to match. The startup log records whether admission control is enabled and lists the settings that no longer apply when it is disabled.
 
 For additional Gunicorn settings, see the [Gunicorn documentation](https://gunicorn.org/reference/settings/).
 
