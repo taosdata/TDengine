@@ -45,6 +45,8 @@ int32_t mndSetConsumerDropLogs(STrans *pTrans, SMqConsumerObj *pConsumer);
 
 const char *mndConsumerStatusName(int status);
 
+bool mndConsumerIsOffLine(int32_t hbStatus, int32_t pollStatus, const SMqConsumerObj *pConsumer);
+
 #define MND_TMQ_NULL_CHECK(c)                          \
   do {                                                 \
     if (c == NULL) {                                   \
