@@ -95,7 +95,15 @@ class TestStreamOptionsBasic:
         """
         tdStream.ensureSnode()
         mode = "history" if fill_history else "realtime"
-        tdSql.prepare(dbname=f"sdb_pre_filter_{mode}", vgroups=1)
+        dbname = f"sdb_pre_filter_{mode}"
+        tdSql.prepare(dbname=dbname, vgroups=1)
+        try:
+            self.check_pre_filter_time_range(fill_history)
+        finally:
+            tdSql.execute(f"drop stream if exists {dbname}.s_time_filter")
+            tdSql.execute(f"drop database {dbname}")
+
+    def check_pre_filter_time_range(self, fill_history):
         tdSql.execute("create stable stb (ts timestamp, v int) tags(kind int)")
         tdSql.execute("create table c1 using stb tags(1)")
         tdSql.execute("create table c2 using stb tags(2)")
@@ -129,8 +137,6 @@ class TestStreamOptionsBasic:
             and tdSql.compareData(1, 1, 20),
             retry=30,
         )
-        tdSql.execute("drop stream s_time_filter")
-        tdSql.execute(f"drop database sdb_pre_filter_{mode}")
 
     class Basic0(StreamCheckItem):
         def __init__(self):
