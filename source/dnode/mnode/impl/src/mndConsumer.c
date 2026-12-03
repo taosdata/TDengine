@@ -162,6 +162,11 @@ END:
   return code;
 }
 
+bool mndConsumerIsOffLine(int32_t hbStatus, int32_t pollStatus, const SMqConsumerObj *pConsumer) {
+  return hbStatus * tsMqRebalanceInterval * 1000 >= pConsumer->sessionTimeoutMs ||
+         pollStatus * tsMqRebalanceInterval * 1000 >= pConsumer->maxPollIntervalMs;
+}
+
 static int32_t mndProcessConsumerClearMsg(SRpcMsg *pMsg) {
   if (pMsg == NULL || pMsg->pCont == NULL) {
     return TSDB_CODE_INVALID_PARA;
@@ -176,8 +181,31 @@ static int32_t mndProcessConsumerClearMsg(SRpcMsg *pMsg) {
 
   MND_TMQ_RETURN_CHECK(mndAcquireConsumer(pMnode, pClearMsg->consumerId, &pConsumer));
   taosRLockLatch(&pConsumer->lock);
+
+  // The clear decision was made on a rebalance tick (checkOneConsumer). This queued message
+  // executes later; in between the consumer may have re-subscribed (unsubscribe -> resubscribe),
+  // which flips it back to REBALANCE and repopulates topics. Clearing it then would wrongly kill a
+  // live consumer and make poll return TSDB_CODE_MND_CONSUMER_NOT_EXIST (0x3e6). Re-check that the
+  // consumer is still clear-eligible (offline, or settled unsubscribed) and skip otherwise.
+  int32_t status = atomic_load_32(&pConsumer->status);
+  int32_t hbStatus = atomic_load_32(&pConsumer->hbStatus);
+  int32_t pollStatus = atomic_load_32(&pConsumer->pollStatus);
   mInfo("consumer:0x%" PRIx64 " needs to be cleared, status %s", pClearMsg->consumerId,
-        mndConsumerStatusName(pConsumer->status));
+        mndConsumerStatusName(status));
+
+  bool settledEmpty = status == MQ_CONSUMER_STATUS_READY && taosArrayGetSize(pConsumer->currentTopics) == 0 &&
+                      taosArrayGetSize(pConsumer->rebNewTopics) == 0 &&
+                      taosArrayGetSize(pConsumer->rebRemovedTopics) == 0;
+  if (!mndConsumerIsOffLine(hbStatus, pollStatus, pConsumer) && !settledEmpty) {
+    // Log the observed state (status, hb/poll counters, pending topic changes) instead of assuming a
+    // re-subscribe: an offline REBALANCE consumer whose heartbeat just reset the counters also lands
+    // here, and logging "re-subscribed" would misattribute the skip to a subscribe request.
+    mInfo("consumer:0x%" PRIx64 " skip stale clear: status %d(%s), hb:%d, poll:%d, current:%d, new:%d, removed:%d",
+          pClearMsg->consumerId, status, mndConsumerStatusName(status), hbStatus, pollStatus,
+          (int)taosArrayGetSize(pConsumer->currentTopics), (int)taosArrayGetSize(pConsumer->rebNewTopics),
+          (int)taosArrayGetSize(pConsumer->rebRemovedTopics));
+    goto END;
+  }
 
   MND_TMQ_RETURN_CHECK(tNewSMqConsumerObj(pConsumer->consumerId, pConsumer->cgroup, CONSUMER_CLEAR, NULL, NULL, &pConsumerNew));
 
