@@ -36,36 +36,30 @@ if(TD_COMMUNITY_STANDALONE)
   # also drops the normal variable of the same name, so the detected value is
   # lost and version.cmake falls back to "Linux".
   #
-  # A cache entry therefore only exists when the user passed
-  # -DBUILD_VER_OSTYPE=... / -DBUILD_VER_CPUTYPE=... on the command line, and
-  # version.cmake no longer writes its result back into these names (see there).
-  #
-  # Build directories configured by an older tree can still hold an entry that
-  # nobody asked for: version.cmake used to FORCE-write the detected value into
-  # these cache variables.  Such an entry is recognisable by the help string of
-  # the `set(... CACHE STRING "<help>" ...)` call that created it (-D never
-  # produces those), so it is dropped instead of being taken for an override.
+  # A cache entry that survives TD_MIGRATE_BUILD_VER_CACHE() (see
+  # build-ver-overrides.cmake) is a user override, so it has to win over the
+  # value platform.cmake just detected.  An entry that the migration dropped was
+  # a leftover of an older tree; platform.cmake has re-detected the platform in
+  # the meantime, and this is where the leftover is reported -- only when it
+  # would have changed the label, so that re-configuring an upgraded directory
+  # stays quiet when nothing was wrong with it.
   foreach(_td_ver_var BUILD_VER_OSTYPE BUILD_VER_CPUTYPE)
     if(DEFINED CACHE{${_td_ver_var}})
-      get_property(_td_ver_help CACHE ${_td_ver_var} PROPERTY HELPSTRING)
-      if("${_td_ver_help}" MATCHES "^(OS type override|CPU type override|Global TD target (OS|CPU) type)$")
-        # Silent when the stale value happens to match the detected one; the
-        # user only needs to know when the label would have been wrong.
-        if(NOT "$CACHE{${_td_ver_var}}" STREQUAL "${${_td_ver_var}}")
-          message(WARNING
-            "Ignoring the CMake cache entry ${_td_ver_var}="
-            "'$CACHE{${_td_ver_var}}' written by an older build tree (it used "
-            "to store the auto-detected value there). This "
-            "${CMAKE_SYSTEM_NAME} build is detected as '${${_td_ver_var}}' and "
-            "the stale entry has been removed. To override it on purpose, "
-            "configure again with -D${_td_ver_var}=<value>.")
-        endif()
-        unset(${_td_ver_var} CACHE)
-      else()
-        set(${_td_ver_var} "$CACHE{${_td_ver_var}}")
-      endif()
+      set(${_td_ver_var} "$CACHE{${_td_ver_var}}")
     endif()
-    unset(_td_ver_help)
+
+    if(DEFINED _TD_VER_STALE_${_td_ver_var})
+      if(NOT "${_TD_VER_STALE_${_td_ver_var}}" STREQUAL "${${_td_ver_var}}")
+        message(WARNING
+          "Ignoring the CMake cache entry ${_td_ver_var}="
+          "'${_TD_VER_STALE_${_td_ver_var}}' written by an older build tree (it "
+          "used to store the auto-detected value there). This "
+          "${CMAKE_SYSTEM_NAME} build is detected as '${${_td_ver_var}}' and "
+          "the stale entry has been removed. To override it on purpose, "
+          "configure again with -D${_td_ver_var}=<value>.")
+      endif()
+      unset(_TD_VER_STALE_${_td_ver_var})
+    endif()
   endforeach()
   unset(_td_ver_var)
   set(BUILD_GITINFO         "" CACHE STRING "Git commit ID override")
