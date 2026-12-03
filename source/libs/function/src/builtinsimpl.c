@@ -11348,13 +11348,13 @@ int32_t groupConstValueFunction(SqlFunctionCtx* pCtx) {
 
   int32_t               valueRowIndex = -1;
   SInputColumnInfoData* pInput = &pCtx->input;
-  SColumnInfoData*      pInputCol = pInput->pData[0];
+  const SColumnInfoData* pInputCol = pCtx->pWindowStateKey != NULL ? pCtx->pWindowStateKey : pInput->pData[0];
   if (pInputCol == NULL) {
     pInfo->isNull = true;
     pInfo->hasResult = true;
     goto _group_value_over;
   }
-  bool                 constGroupKey = false;
+  bool                 constGroupKey = pCtx->pWindowStateKey != NULL;
   if (pInputCol->info.noData && pCtx->pSrcBlock != NULL && pCtx->pExpr != NULL &&
       pCtx->pExpr->base.pParam != NULL &&
       fmGetFuncTypeFromId(pCtx->functionId) == FUNCTION_TYPE_GROUP_KEY &&

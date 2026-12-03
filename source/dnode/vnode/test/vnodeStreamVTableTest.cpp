@@ -1385,13 +1385,14 @@ class VnodeStreamSetTableTest : public ::testing::Test {
     gPullReaderInfo = nullptr;
   }
 
-  int32_t pull(int32_t type) {
+  int32_t pull(int32_t type, SArray *uids = nullptr) {
     SSTriggerPullRequestUnion request = {};
     request.base.type = static_cast<decltype(request.base.type)>(type);
     request.base.streamId = task_.task.streamId;
     request.base.readerTaskId = task_.task.taskId;
     if (type == STRIGGER_PULL_TSDB_META || type == STRIGGER_PULL_TSDB_META_NEXT) {
       request.tsdbMetaReq.order = TSDB_ORDER_ASC;
+      request.tsdbMetaReq.uids = uids;
     }
     int32_t length = tSerializeSTriggerPullRequest(nullptr, 0, &request.base);
     EXPECT_GT(length, 0);
@@ -1636,6 +1637,24 @@ TEST_F(VnodeStreamMetaSchemaTest, EmptySnapshotFinishesWithoutRows) {
   EXPECT_EQ(0, taosHashGetSize(reader_.streamTaskMap));
 }
 
+TEST_F(VnodeStreamMetaSchemaTest, PreviewUidSelectionDoesNotScanOtherGroups) {
+  addTable(101, 1000);
+  addTable(102, 1000);
+  for (uint64_t uid = 200; uid < 328; ++uid) addTable(uid, uid * 10);
+  SArray *selected = taosArrayInit(2, sizeof(int64_t));
+  ASSERT_NE(nullptr, selected);
+  std::unique_ptr<SArray, decltype(&taosArrayDestroy)> cleanup(selected, taosArrayDestroy);
+  for (int64_t uid : {101, 102}) ASSERT_NE(nullptr, taosArrayPush(selected, &uid));
+  ASSERT_EQ(0, pull(STRIGGER_PULL_TSDB_META, selected));
+  EXPECT_EQ((std::vector<uint64_t>{101, 102}), uids_);
+  EXPECT_EQ(1, opens_);
+  taosArrayClear(selected);
+  uids_.clear();
+  ASSERT_EQ(0, pull(STRIGGER_PULL_TSDB_META, selected));
+  EXPECT_TRUE(uids_.empty());
+  EXPECT_EQ(0, taosHashGetSize(reader_.streamTaskMap));
+}
+
 TEST_F(VnodeStreamMetaSchemaTest, LaterGroupOpenFailureReleasesSession) {
   addTable(101, 1000);
   addTable(201, 2000);
@@ -1750,9 +1769,10 @@ class VnodeStreamWalRecoveryTest : public VnodeStreamSetTableTest {
   }
 
   void append(int64_t ver, int64_t uid = 101, std::initializer_list<int64_t> offsets = {0},
-              int8_t dataFlag = CV_FLAG_VALUE) {
+              int8_t dataFlag = CV_FLAG_VALUE, int64_t suid = 0) {
     SSubmitTbData table = {};
     table.uid = uid;
+    table.suid = suid;
     table.sver = 1;
     table.flags = SUBMIT_REQ_COLUMN_DATA_FORMAT;
     table.aCol = taosArrayInit(2, sizeof(SColData));
@@ -1805,6 +1825,10 @@ class VnodeStreamWalRecoveryTest : public VnodeStreamSetTableTest {
     SSubmitReq2 submit{};
     submit.aSubmitTbData = taosArrayInit(1, sizeof(SSubmitTbData));
     ASSERT_NE(nullptr, taosArrayPush(submit.aSubmitTbData, &table));
+    appendSubmitRequest(ver, submit);
+  }
+
+  void appendSubmitRequest(int64_t ver, SSubmitReq2 &submit) {
     int32_t length = 0;
     int32_t code = 0;
     tEncodeSize(tEncodeSubmitReq, &submit, length, code);
@@ -2034,6 +2058,201 @@ class VnodeStreamWalRecoveryTest : public VnodeStreamSetTableTest {
 };
 
 VnodeStreamWalRecoveryTest *VnodeStreamWalRecoveryTest::active_ = nullptr;
+
+class VnodeStreamPhysicalTagBatchTest : public VnodeStreamWalRecoveryTest,
+                                       public testing::WithParamInterface<int32_t> {};
+
+TEST_P(VnodeStreamPhysicalTagBatchTest, PreservesRelevantTagBoundaries) {
+  const bool normalTable = GetParam() == 0;
+  const bool fixedChild = GetParam() >= 5;
+  const bool multiTable = GetParam() == 2 || GetParam() >= 4;
+  const bool related = GetParam() == 3 || GetParam() == 4 || (GetParam() >= 6 && GetParam() != 9);
+  const int32_t tableCount = GetParam() >= 8 ? 1 : 128;
+  static int32_t tagTypeLookups = 0;
+  static int32_t sourceNameLookups = 0;
+  static bool sourceNameMissing = false;
+  sourceNameMissing = GetParam() == 7;
+  reader_.isVtableStream = false;
+  reader_.tableType = normalTable ? TD_NORMAL_TABLE : fixedChild ? TD_CHILD_TABLE : TSDB_SUPER_TABLE;
+  reader_.suid = normalTable ? 0 : 123;
+  reader_.uid = 101;
+  reader_.tableList.version = -1;
+  reader_.triggerTableSchema = schema_;
+  reader_.storageApi.metaReaderFn.clearReader = [](SMetaReader*) {};
+  reader_.pVnode = &vnode_;
+  ASSERT_EQ(0, qStreamSetTableList(&reader_.tableList, 101, 0));
+  stub_.set(metaGetTableNameByUid, +[](void*, uint64_t uid, char* name, int64_t) -> int32_t {
+    ++sourceNameLookups;
+    EXPECT_EQ(101, uid);
+    if (sourceNameMissing) return TSDB_CODE_PAR_TABLE_NOT_EXIST;
+    STR_TO_VARSTR(name, "source_child0");
+    return 0;
+  });
+  stub_.set(metaGetTableTypeSuidByName,
+            +[](void*, char* name, ETableType* type, uint64_t* suid, txn_id_t) -> int32_t {
+              ++tagTypeLookups;
+              *type = strstr(name, "child") != nullptr ? TSDB_CHILD_TABLE : TSDB_SUPER_TABLE;
+              *suid = strncmp(name, "source", 6) == 0 ? 123 : 999;
+              return 0;
+            });
+  stub_.set(metaGetTableUidByName, +[](void*, char* name, uint64_t* uid, txn_id_t) -> int32_t {
+    const char* suffix = strstr(name, "child");
+    *uid = 101 + (suffix == nullptr ? 0 : atoi(suffix + 5));
+    return 0;
+  });
+  stub_.set(qStreamFilterTableListForReader,
+            +[](void*, SArray* uids, int64_t, SNodeList*, SNode*, SNode*, SStorageAPI*, SHashObj*, uint64_t,
+                SArray** tables) -> int32_t {
+              *tables = taosArrayInit(taosArrayGetSize(uids), sizeof(STableKeyInfo));
+              if (*tables == nullptr) return terrno;
+              for (int32_t index = 0; index < taosArrayGetSize(uids); ++index) {
+                STableKeyInfo table = {};
+                table.uid = *static_cast<tb_uid_t*>(taosArrayGet(uids, index));
+                table.groupId = table.uid;
+                if (taosArrayPush(*tables, &table) == nullptr) return terrno;
+              }
+              taosArrayClear(uids);
+              return 0;
+            });
+  for (int64_t version = 0; version < 6; ++version) {
+    if (version % 2 == 0) {
+      append(version, 101, {0}, CV_FLAG_VALUE, reader_.suid);
+    } else {
+      SVAlterTbReq alter = {};
+      alter.tbName = const_cast<char*>(related ? "source" : "unrelated");
+      alter.action = TSDB_ALTER_TABLE_UPDATE_CHILD_TABLE_TAG_VAL;
+      SUpdateTableTagVal update = {};
+      std::vector<std::string> tableNames;
+      if (multiTable) {
+        alter.action = TSDB_ALTER_TABLE_UPDATE_MULTI_TABLE_TAG_VAL;
+        tableNames.reserve(tableCount);
+        alter.tables = taosArrayInit(tableCount, sizeof(update));
+        for (int32_t table = 0; table < tableCount; ++table) {
+          const int32_t child = fixedChild ? (related && table == tableCount - 1 ? 0 : table + 1) : table;
+          tableNames.push_back(std::string(related || fixedChild ? "source_child" : "unrelated_child") +
+                               std::to_string(child));
+          update.tbName = const_cast<char*>(tableNames.back().c_str());
+          ASSERT_NE(nullptr, taosArrayPush(alter.tables, &update));
+        }
+      }
+      std::vector<char> body(sizeof(SMsgHead) + 8192);
+      SEncoder encoder = {};
+      tEncoderInit(&encoder, reinterpret_cast<uint8_t*>(body.data()) + sizeof(SMsgHead), 8192);
+      ASSERT_EQ(0, tEncodeSVAlterTbReq(&encoder, &alter));
+      int32_t length = encoder.pos;
+      tEncoderClear(&encoder);
+      taosArrayDestroy(alter.tables);
+      SWalSyncInfo sync = {};
+      ASSERT_EQ(0, walAppendLog(vnode_.pWal, version, TDMT_VND_ALTER_TABLE, sync, body.data(),
+                               sizeof(SMsgHead) + length, 0, nullptr));
+      ASSERT_EQ(0, walCommit(vnode_.pWal, version));
+      walApplyVer(vnode_.pWal, version);
+    }
+  }
+  for (int32_t type : {STRIGGER_PULL_WAL_META_NEW, STRIGGER_PULL_WAL_META_DATA_NEW}) {
+    for (bool withGroupColVals : {false, true}) {
+      if (related && !withGroupColVals) continue;
+      SCOPED_TRACE(type);
+      SCOPED_TRACE(withGroupColVals);
+      SSTriggerPullRequestUnion req = {};
+      req.base.type = static_cast<decltype(req.base.type)>(type);
+      req.base.streamId = task_.task.streamId;
+      req.base.readerTaskId = task_.task.taskId;
+      if (type == STRIGGER_PULL_WAL_META_NEW) {
+        req.walMetaNewReq.ctime = INT64_MAX;
+        req.walMetaNewReq.requireAllVersions = true;
+        req.walMetaNewReq.withGroupColVals = withGroupColVals;
+        req.walMetaNewReq.requestId = withGroupColVals ? 1 : 0;
+      } else {
+        req.walMetaDataNewReq.requireAllVersions = true;
+        req.walMetaDataNewReq.withGroupColVals = withGroupColVals;
+        req.walMetaDataNewReq.requestId = withGroupColVals ? 2 : 0;
+      }
+      int32_t length = tSerializeSTriggerPullRequest(nullptr, 0, &req.base);
+      ASSERT_GT(length, 0);
+      std::vector<char> content(sizeof(SMsgHead) + length);
+      ASSERT_EQ(length, tSerializeSTriggerPullRequest(content.data() + sizeof(SMsgHead), length, &req.base));
+      SRpcMsg msg = {};
+      msg.msgType = TDMT_STREAM_TRIGGER_PULL;
+      msg.pCont = content.data();
+      msg.contLen = static_cast<int32_t>(content.size());
+      response_.clear();
+      gPullResponseCount = 0;
+      tagTypeLookups = 0;
+      sourceNameLookups = 0;
+      const bool probesRefresh = withGroupColVals || reader_.pendingGroupColRefresh != nullptr;
+      ASSERT_EQ(0, vnodeProcessStreamReaderMsg(&vnode_, &msg, nullptr));
+      if (related) EXPECT_EQ(sourceNameMissing ? 128 : 1, tagTypeLookups);
+      EXPECT_EQ(fixedChild && tableCount > 1 && probesRefresh ? (related ? 1 : 3) : 0, sourceNameLookups);
+      if (tableCount == 1) EXPECT_EQ(related ? 1 : 3, tagTypeLookups);
+      ASSERT_EQ(1, gPullResponseCount);
+      ASSERT_EQ(0, gPullResponseCode);
+      SSDataBlock meta = {};
+      SSDataBlock* data = nullptr;
+      ASSERT_EQ(0, createOneDataBlock(reader_.triggerBlock, false, &data));
+      SArray* slices = taosArrayInit(3, 3 * sizeof(int64_t));
+      ASSERT_NE(nullptr, slices);
+      SSTriggerWalNewRsp rsp = {};
+      rsp.metaBlock = &meta;
+      rsp.dataBlock = data;
+      EXPECT_EQ(0, tDeserializeSStreamWalDataResponse(response_.data(), response_.size(), &rsp, slices));
+      EXPECT_EQ(related ? 1 : 6, rsp.ver);
+      EXPECT_EQ(related ? 1 : 3, meta.info.rows);
+      if (type == STRIGGER_PULL_WAL_META_DATA_NEW) EXPECT_EQ(related ? 1 : 3, data->info.rows);
+      if (normalTable || !withGroupColVals) {
+        EXPECT_EQ(nullptr, reader_.pendingGroupColRefresh);
+        EXPECT_EQ(nullptr, reader_.walMetaRspCache);
+      } else {
+        ASSERT_NE(nullptr, reader_.pendingGroupColRefresh);
+        EXPECT_EQ(0, taosArrayGetSize(reader_.pendingGroupColRefresh));
+      }
+      blockDataFreeRes(&meta);
+      blockDataDestroy(data);
+      taosArrayDestroy(slices);
+      taosArrayDestroy(rsp.groupInfos);
+      if (related && multiTable) {
+        if (type == STRIGGER_PULL_WAL_META_NEW) {
+          req.walMetaNewReq.lastVer = rsp.ver;
+          ++req.walMetaNewReq.requestId;
+        } else {
+          req.walMetaDataNewReq.lastVer = rsp.ver;
+          ++req.walMetaDataNewReq.requestId;
+        }
+        ASSERT_EQ(length, tSerializeSTriggerPullRequest(content.data() + sizeof(SMsgHead), length, &req.base));
+        tagTypeLookups = 0;
+        sourceNameLookups = 0;
+        response_.clear();
+        ASSERT_EQ(0, vnodeProcessStreamReaderMsg(&vnode_, &msg, nullptr));
+        EXPECT_EQ(tableCount, tagTypeLookups);
+        EXPECT_EQ(0, sourceNameLookups);
+        SSDataBlock nextMeta = {};
+        SSDataBlock* nextData = nullptr;
+        ASSERT_EQ(0, createOneDataBlock(reader_.triggerBlock, false, &nextData));
+        SArray* nextSlices = taosArrayInit(3, 3 * sizeof(int64_t));
+        ASSERT_NE(nullptr, nextSlices);
+        SSTriggerWalNewRsp next = {};
+        next.metaBlock = &nextMeta;
+        next.dataBlock = nextData;
+        ASSERT_EQ(0, tDeserializeSStreamWalDataResponse(response_.data(), response_.size(), &next, nextSlices));
+        EXPECT_EQ(2, next.ver);
+        std::vector<int64_t> groups;
+        for (int32_t index = 0; index < taosArrayGetSize(next.groupInfos); ++index) {
+          groups.push_back(static_cast<SStreamGroupInfoWithId*>(taosArrayGet(next.groupInfos, index))->gid);
+        }
+        std::sort(groups.begin(), groups.end());
+        std::vector<int64_t> expected;
+        for (int64_t uid = 101; uid < (fixedChild ? 102 : 229); ++uid) expected.push_back(uid);
+        EXPECT_EQ(expected, groups);
+        blockDataFreeRes(&nextMeta);
+        blockDataDestroy(nextData);
+        taosArrayDestroy(nextSlices);
+        taosArrayDestroy(next.groupInfos);
+      }
+    }
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(PhysicalSources, VnodeStreamPhysicalTagBatchTest, testing::Values(0, 1, 2, 3, 4, 5, 6, 7, 8, 9));
 
 class VnodeStreamWidthTxnTest : public VnodeStreamWalRecoveryTest {
  protected:

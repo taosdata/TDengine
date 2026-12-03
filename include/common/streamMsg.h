@@ -228,6 +228,12 @@ typedef struct SStateWinTrigger {
   col_id_t trueForDurationTagColId;  // 0 = use trueForDuration literal; otherwise PARTITION BY tag
   col_id_t trueForCountTagColId;     // 0 = use trueForCount literal; otherwise PARTITION BY tag
   void*   expr;  // serialized nodelist
+  int32_t startTrueForType;
+  int32_t startTrueForCount;
+  int64_t startTrueForDuration;
+  int32_t endTrueForType;
+  int32_t endTrueForCount;
+  int64_t endTrueForDuration;
 } SStateWinTrigger;
 
 typedef struct SSlidingTrigger {
@@ -1586,6 +1592,7 @@ typedef struct SSTriggerTsdbMetaRequest {
   int64_t              ver;
   uint64_t             roundId;
   uint64_t             requestId;  // reused when retrying this metadata page
+  SArray*              uids;
 } SSTriggerTsdbMetaRequest;
 
 typedef struct SSTriggerTsdbTsDataRequest {
@@ -1595,6 +1602,7 @@ typedef struct SSTriggerTsdbTsDataRequest {
   int64_t              skey;
   int64_t              ekey;
   int64_t              ver;
+  int64_t              historyTagVersion;
 } SSTriggerTsdbTsDataRequest;
 
 typedef struct SSTriggerTsdbTriggerDataRequest {
@@ -1603,6 +1611,7 @@ typedef struct SSTriggerTsdbTriggerDataRequest {
   int64_t              gid;    // optional, 0 by default
   int8_t               order;  // 1 for asc, 2 for desc
   int64_t              ver;
+  int64_t              historyTagVersion;
 } SSTriggerTsdbTriggerDataRequest;
 
 typedef struct SSTriggerTsdbCalcDataRequest {
@@ -1611,6 +1620,7 @@ typedef struct SSTriggerTsdbCalcDataRequest {
   int64_t              skey;
   int64_t              ekey;
   int64_t              ver;
+  int64_t              historyTagVersion;
 } SSTriggerTsdbCalcDataRequest;
 
 typedef struct SSTriggerTsdbDataRequest {
@@ -1630,6 +1640,9 @@ typedef struct SSTriggerWalMetaNewRequest {
   int64_t              ctime;    // inclusive ingest-time cutoff in ns; INT64_MAX means no cutoff
   bool                 withGroupColVals;
   uint64_t             requestId;  // stable across retries; acknowledges the previous response
+  bool                 requireAllVersions;
+  int64_t              historyVersion;
+  SArray*              historyGroups;
 } SSTriggerWalMetaNewRequest;
 
 typedef enum {
@@ -1661,6 +1674,7 @@ typedef struct SSTriggerWalNewRsp {
   SArray*              groupInfos;  // SArray<SStreamGroupInfoWithId>
   int64_t              ver;
   int64_t              verTime;  // us
+  int64_t              checkedHistoryVersion;
 
   // The following fields are not serialized and only used by the reader task
   SSHashObj*           uidHash;
@@ -1675,6 +1689,7 @@ typedef struct SSTriggerWalDataNewRequest {
   SSTriggerPullRequest base;
   SArray*              versions;  // SArray<int64_t>
   SSHashObj*           ranges;    // SSHash<gid, {skey, ekey}>
+  bool                 requireAllVersions;  // fail if WAL retention removed any requested version
 } SSTriggerWalDataNewRequest;
 
 typedef struct SSTriggerWalMetaDataNewRequest {
@@ -1683,6 +1698,9 @@ typedef struct SSTriggerWalMetaDataNewRequest {
   int64_t              endVer;  // exclusive upper bound; 0 means unbounded, -1 an empty aligned page at cursor 0
   bool                 withGroupColVals;
   uint64_t             requestId;  // stable across retries; acknowledges the previous response
+  bool                 requireAllVersions;
+  int64_t              historyVersion;
+  SArray*              historyGroups;
 } SSTriggerWalMetaDataNewRequest;
 
 typedef struct SSTriggerGroupColValueRequest {
@@ -1986,6 +2004,7 @@ typedef struct SSTriggerCalcParam {
   // Trigger-local snapshot identity; not serialized to readers or runners.
   int64_t countWindowIndex;
   int8_t  snapshotEventType;
+  SArray* stateEndKey;
 } SSTriggerCalcParam;
 
 void tCopySTriggerCalcParamValues(SSTriggerCalcParam* pDest, const SSTriggerCalcParam* pSource);

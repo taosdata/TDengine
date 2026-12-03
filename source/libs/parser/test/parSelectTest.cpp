@@ -21,6 +21,7 @@
 #include "mockCatalogService.h"
 #include "stub.h"
 #include "tglobal.h"
+#include "tversion.h"
 
 using namespace std;
 
@@ -44,6 +45,15 @@ class QueryPolicyGuard {
  public:
   explicit QueryPolicyGuard(int32_t policy) : previous_(tsQueryPolicy) { tsQueryPolicy = policy; }
   ~QueryPolicyGuard() { tsQueryPolicy = previous_; }
+
+ private:
+  int32_t previous_;
+};
+
+class ServerVersionGuard {
+ public:
+  ServerVersionGuard() : previous_(tsServerVerInt) {}
+  ~ServerVersionGuard() { tsServerVerInt = previous_; }
 
  private:
   int32_t previous_;
@@ -1532,6 +1542,49 @@ TEST_F(ParserSelectTest, selectFunc) {
   // Duplicate logic expressions → reject
   run("SELECT COUNT(*) FROM t1 STATE_WINDOW(c1 > 5, c1 > 5)",
       TSDB_CODE_PAR_INVALID_STATE_WIN_COL);
+}
+
+TEST_F(ParserSelectTest, StateWindowStartEndDoesNotGateConnectedServerVersion) {
+  useDb("root", "test");
+  // State START/END is deployed by a full-cluster upgrade; mixed-version nodes are unsupported.
+  ServerVersionGuard versionGuard;
+  int32_t oldVersion = 0;
+  int32_t currentVersion = 0;
+  ASSERT_EQ(0, taosVersionStrToInt("3.0.0.0", &oldVersion));
+  ASSERT_EQ(0, taosVersionStrToInt(td_version, &currentVersion));
+  tsServerVerInt = oldVersion;
+  run("SELECT COUNT(*) FROM t1 STATE_WINDOW(c1)");
+  run("SELECT COUNT(*) FROM t1 STATE_WINDOW(c1) TRUE_FOR(END(COUNT 2))");
+  tsServerVerInt = currentVersion;
+  run("SELECT COUNT(*) FROM t1 STATE_WINDOW(c1) TRUE_FOR(END(COUNT 2))");
+}
+
+TEST_F(ParserSelectTest, StateWindowStartEndRequiresReplayableState) {
+  useDb("root", "test");
+  run("SELECT COUNT(*) FROM t1 STATE_WINDOW(c1 > 0) TRUE_FOR(END(COUNT 2))");
+  run("SELECT COUNT(*) FROM t1 STATE_WINDOW(rand(c1) > 0.5) TRUE_FOR(END(COUNT 2))",
+      TSDB_CODE_PAR_NOT_ALLOWED_FUNC);
+  run("SELECT COUNT(*) FROM t1 STATE_WINDOW(c1 > 0, rand(c1) > 0.5) TRUE_FOR(START(COUNT 2))",
+      TSDB_CODE_PAR_NOT_ALLOWED_FUNC);
+  run("SELECT COUNT(*) FROM t1 STATE_WINDOW(rand(c1) > 0.5)");
+  run("SELECT COUNT(*) FROM t1 STATE_WINDOW(rand(c1) > 0.5) TRUE_FOR(END(COUNT 0))");
+  run("SELECT COUNT(*) FROM t1 STATE_WINDOW(rand(c1) > 0.5) TRUE_FOR(START(COUNT 0))");
+  run("SELECT COUNT(*) FROM t1 STATE_WINDOW(generate_totp_code('JBSWY3DPEHPK3PXP')) "
+      "TRUE_FOR(END(COUNT 2))", TSDB_CODE_PAR_NOT_ALLOWED_FUNC);
+}
+
+TEST_F(ParserSelectTest, StateWindowStartEndRejectsDurationColumnBeforeReadingValue) {
+  useDb("root", "test");
+  run("SELECT COUNT(*) FROM st1 STATE_WINDOW(c1) TRUE_FOR(START(tag1))",
+      TSDB_CODE_STREAM_INVALID_TRIGGER);
+  run("SELECT COUNT(*) FROM st1 STATE_WINDOW(c1) TRUE_FOR(END(tag1))",
+      TSDB_CODE_STREAM_INVALID_TRIGGER);
+}
+
+TEST_F(ParserSelectTest, StateWindowStartEndAcceptsStatementTimeConstants) {
+  useDb("root", "test");
+  run("SELECT COUNT(*) FROM t1 STATE_WINDOW(ts < NOW()) TRUE_FOR(END(COUNT 2))");
+  run("SELECT COUNT(*) FROM t1 STATE_WINDOW(ts < TODAY()) TRUE_FOR(END(COUNT 2))");
 }
 
 TEST_F(ParserSelectTest, IndefiniteRowsFunc) {

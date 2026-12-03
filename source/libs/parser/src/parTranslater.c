@@ -18919,20 +18919,88 @@ static int32_t checkAndConvertZerothValue(STranslateContext* pCxt, SStateWindowN
   return TSDB_CODE_SUCCESS;
 }
 
+static bool durationRefContainsColumn(const SNode* pNode);
+static bool hasEffectiveStateTrueForLimit(const SNode* pLimit);
+
+static EDealRes hasNonReplayableStateFunc(SNode* pNode, void* pContext) {
+  if (QUERY_NODE_FUNCTION == nodeType(pNode)) {
+    const SFunctionNode* pFunc = (const SFunctionNode*)pNode;
+    if (fmIsVolatileFunc(pFunc->funcId) || fmIsUserDefinedFunc(pFunc->funcId) ||
+        pFunc->funcType == FUNCTION_TYPE_RAND || pFunc->funcType == FUNCTION_TYPE_NOW ||
+        pFunc->funcType == FUNCTION_TYPE_TODAY || pFunc->funcType == FUNCTION_TYPE_GENERATE_TOTP_CODE) {
+      *(bool*)pContext = true;
+      return DEAL_RES_END;
+    }
+  }
+  return DEAL_RES_CONTINUE;
+}
+
+// State-window START/END is enabled only after the whole cluster has been upgraded.
+// Rolling upgrades and mixed-version service nodes are not supported for this feature,
+// so the parser needs no server-version gate for these clauses.
 static int32_t checkStateWindow(STranslateContext* pCxt, SStateWindowNode* pStateWin) {
   PAR_ERR_RET(normalizeLegacyStateWindow(pCxt, pStateWin));
   PAR_ERR_RET(checkStateWindowKeyAmbiguity(pCxt, pStateWin));
   PAR_ERR_RET(checkStateExprList(pCxt, pStateWin));
   PAR_ERR_RET(checkDuplicateStateColumns(pCxt, pStateWin));
   PAR_ERR_RET(checkStateExtend(pCxt, pStateWin->pExtend));
+  if (pStateWin->pTrueForLimit != NULL && nodeType(pStateWin->pTrueForLimit) == QUERY_NODE_TRUE_FOR) {
+    const STrueForNode* pTrueFor = (const STrueForNode*)pStateWin->pTrueForLimit;
+    if (durationRefContainsColumn(pTrueFor->pStartLimit) || durationRefContainsColumn(pTrueFor->pEndLimit)) {
+      return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_TRIGGER,
+                                     "State window START/END thresholds must be constants");
+    }
+    if (hasEffectiveStateTrueForLimit(pTrueFor->pStartLimit) ||
+        hasEffectiveStateTrueForLimit(pTrueFor->pEndLimit)) {
+      SNode* pExpr = NULL;
+      FOREACH(pExpr, pStateWin->pExprList) {
+        bool nonReplayable = false;
+        nodesWalkExpr(pExpr, hasNonReplayableStateFunc, &nonReplayable);
+        if (nonReplayable) {
+          return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_NOT_ALLOWED_FUNC,
+                                         "State window START/END requires replayable state expressions");
+        }
+      }
+    }
+  }
   PAR_ERR_RET(checkTrueForLimit(pCxt, pStateWin->pTrueForLimit));
   PAR_ERR_RET(checkAndConvertZerothValue(pCxt, pStateWin));
   return TSDB_CODE_SUCCESS;
 }
 
+static bool hasEffectiveStateTrueForLimit(const SNode* pLimit) {
+  if (pLimit == NULL) {
+    return false;
+  }
+
+  const STrueForNode* pTrueFor = (const STrueForNode*)pLimit;
+  bool countRequired = pTrueFor->count > 0;
+  bool durationRequired = pTrueFor->pDuration != NULL && nodeType(pTrueFor->pDuration) == QUERY_NODE_VALUE &&
+                          ((const SValueNode*)pTrueFor->pDuration)->datum.i > 0;
+  switch (pTrueFor->trueForType) {
+    case TRUE_FOR_COUNT_ONLY:
+      return countRequired;
+    case TRUE_FOR_DURATION_ONLY:
+      return durationRequired;
+    case TRUE_FOR_AND:
+      return countRequired || durationRequired;
+    case TRUE_FOR_OR:
+      return countRequired && durationRequired;
+    default:
+      return false;
+  }
+}
+
 static int32_t translateZerothState(STranslateContext* pCxt, SSelectStmt* pSelect) {
   int32_t           code = TSDB_CODE_SUCCESS;
   SStateWindowNode* pStateWin = (SStateWindowNode*)pSelect->pWindow;
+  bool usePartialState = false;
+  if (pStateWin->pTrueForLimit != NULL && nodeType(pStateWin->pTrueForLimit) == QUERY_NODE_TRUE_FOR) {
+    const STrueForNode* pTrueFor = (const STrueForNode*)pStateWin->pTrueForLimit;
+    usePartialState = hasEffectiveStateTrueForLimit(pTrueFor->pStartLimit) ||
+                      hasEffectiveStateTrueForLimit(pTrueFor->pEndLimit);
+  }
+  if (usePartialState) return TSDB_CODE_SUCCESS;
 
   if (NULL != pStateWin->pZerothList) {
     SNodeList* pCondList = NULL;
@@ -29924,6 +29992,19 @@ static int32_t createStreamReqBuildTriggerStateWindow(STranslateContext* pCxt, S
                                    &pReq->trigger.stateWin.trueForCount, &pReq->trigger.stateWin.trueForDuration,
                                    &pReq->trigger.stateWin.trueForDurationTagColId,
                                    &pReq->trigger.stateWin.trueForCountTagColId);
+  if (pTriggerWindow->pTrueForLimit != NULL && nodeType(pTriggerWindow->pTrueForLimit) == QUERY_NODE_TRUE_FOR) {
+    STrueForNode* pTrueFor = (STrueForNode*)pTriggerWindow->pTrueForLimit;
+    if (pTrueFor->pStartLimit != NULL) {
+      createStreamReqGetTrueForOptions(pTrueFor->pStartLimit, &pReq->trigger.stateWin.startTrueForType,
+                                       &pReq->trigger.stateWin.startTrueForCount,
+                                       &pReq->trigger.stateWin.startTrueForDuration, NULL, NULL);
+    }
+    if (pTrueFor->pEndLimit != NULL) {
+      createStreamReqGetTrueForOptions(pTrueFor->pEndLimit, &pReq->trigger.stateWin.endTrueForType,
+                                       &pReq->trigger.stateWin.endTrueForCount,
+                                       &pReq->trigger.stateWin.endTrueForDuration, NULL, NULL);
+    }
+  }
   if (NULL != pTriggerWindow->pZerothList) {
     int32_t _zerothLen = 0;
     PAR_ERR_RET(nodesListToString(pTriggerWindow->pZerothList, false, (char**)&pReq->trigger.stateWin.zeroth, &_zerothLen));
@@ -30533,6 +30614,21 @@ static int32_t createStreamReqBuildTriggerBuildPlan(STranslateContext* pCxt, SSe
     cxt.firstDayOfWeek = pTimeInfo->config.firstDayOfWeek;
     cxt.timezoneExplicit = true;
     tstrncpy(cxt.timezoneName, pTimeInfo->config.timezone, sizeof(cxt.timezoneName));
+  }
+  if (pTriggerSelect->pWhere != NULL && nodeType(pTriggerWindow) == QUERY_NODE_STATE_WINDOW) {
+    const SNode* pLimit = ((SStateWindowNode*)pTriggerWindow)->pTrueForLimit;
+    if (pLimit != NULL && nodeType(pLimit) == QUERY_NODE_TRUE_FOR) {
+      const STrueForNode* pTrueFor = (const STrueForNode*)pLimit;
+      if (hasEffectiveStateTrueForLimit(pTrueFor->pStartLimit) ||
+          hasEffectiveStateTrueForLimit(pTrueFor->pEndLimit)) {
+        bool nonReplayable = false;
+        nodesWalkExpr(pTriggerSelect->pWhere, hasNonReplayableStateFunc, &nonReplayable);
+        if (nonReplayable) {
+          PAR_ERR_JRET(generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_NOT_ALLOWED_FUNC,
+                                               "State window START/END requires replayable PRE_FILTER"));
+        }
+      }
+    }
   }
   PAR_ERR_JRET(qCreateQueryPlan(&cxt, &pTriggerPlan, NULL));
   if (!cxt.streamCxt.triggerScanSubplan) {
@@ -31867,6 +31963,13 @@ static int32_t buildStreamNestedWindowPlan(STranslateContext* pCxt, SStreamNeste
     SStreamWindowLayerNode* pLayer = (SStreamWindowLayerNode*)pLayerNode;
     SCMCreateStreamReq      layerReq = {0};
     SStreamWindowLayerSpec  spec = {0};
+    if (nodeType(pLayer->pWindow) == QUERY_NODE_STATE_WINDOW) {
+      SNode* pLimit = ((SStateWindowNode*)pLayer->pWindow)->pTrueForLimit;
+      if (pLimit != NULL && nodeType(pLimit) == QUERY_NODE_TRUE_FOR &&
+          (((STrueForNode*)pLimit)->pStartLimit != NULL || ((STrueForNode*)pLimit)->pEndLimit != NULL)) {
+        PAR_ERR_JRET(TSDB_CODE_PAR_SYNTAX_ERROR);
+      }
+    }
     PAR_ERR_JRET(createStreamReqBuildTriggerBuildWindowInfo(pCxt, pLayer->pWindow, &layerReq));
     spec.triggerType = layerReq.triggerType;
     tstrncpy(spec.name, pLayer->name, sizeof(spec.name));

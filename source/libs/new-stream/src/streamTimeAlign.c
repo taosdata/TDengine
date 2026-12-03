@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 #include "streamTimeAlign.h"
+#include "streamTriggerMerger.h"
 #include "filter.h"
 #include "tdatablock.h"
 #include "tsimplehash.h"
@@ -578,16 +579,47 @@ static int32_t applyAlignedRows(SSTimeAlignState* state, SAlignTable* table, SAr
   return 0;
 }
 
-static int32_t filterAlignedRows(SFilterInfo* filter, SSDataBlock* block) {
+static int32_t filterAlignedRows(SFilterInfo* filter, SSDataBlock* block, SArray* rowOrigins) {
   if (!filter) return 0;
   SFilterColumnParam param = {.numOfCols = blockDataGetNumOfCols(block), .pDataBlock = block->pDataBlock};
   TAOS_CHECK_RETURN(filterSetDataFromSlotId(filter, &param));
   SColumnInfoData* mask = NULL;
   int32_t          status = 0;
   int32_t          code = filterExecute(filter, block, &mask, NULL, param.numOfCols, &status);
-  if (!code && status == FILTER_RESULT_NONE_QUALIFIED) block->info.rows = 0;
-  if (!code && status == FILTER_RESULT_PARTIAL_QUALIFIED)
-    code = trimDataBlock(block, block->info.rows, (const bool*)mask->pData);
+  if (!code && status == FILTER_RESULT_NONE_QUALIFIED) {
+    block->info.rows = 0;
+    if (rowOrigins) taosArrayClear(rowOrigins);
+  }
+  if (!code && status == FILTER_RESULT_PARTIAL_QUALIFIED) {
+    if (rowOrigins) {
+      int32_t* rowMap = taosMemoryMalloc(block->info.rows * sizeof(*rowMap));
+      if (rowMap == NULL) {
+        code = terrno;
+      } else {
+        int32_t keptRows = 0;
+        const bool* selected = (const bool*)mask->pData;
+        for (int32_t row = 0; row < block->info.rows; ++row) {
+          rowMap[row] = selected[row] ? keptRows++ : -1;
+        }
+        int32_t keptOrigins = 0;
+        for (int32_t index = 0; index < taosArrayGetSize(rowOrigins); ++index) {
+          SSTriggerVtableRowOrigin* origin = taosArrayGet(rowOrigins, index);
+          if (origin->rowIndex < 0 || origin->rowIndex >= block->info.rows) {
+            code = TSDB_CODE_INVALID_MSG;
+            break;
+          }
+          int32_t outputRow = rowMap[origin->rowIndex];
+          if (outputRow < 0) continue;
+          SSTriggerVtableRowOrigin* output = taosArrayGet(rowOrigins, keptOrigins++);
+          *output = *origin;
+          output->rowIndex = outputRow;
+        }
+        if (code == TSDB_CODE_SUCCESS) TARRAY_SIZE(rowOrigins) = keptOrigins;
+        taosMemoryFree(rowMap);
+      }
+    }
+    if (code == TSDB_CODE_SUCCESS) code = trimDataBlock(block, block->info.rows, (const bool*)mask->pData);
+  }
   if (mask) {
     colDataDestroy(mask);
     taosMemoryFree(mask);
@@ -597,7 +629,7 @@ static int32_t filterAlignedRows(SFilterInfo* filter, SSDataBlock* block) {
 
 static int32_t applyTimeAlignBatch(SSTimeAlignState* state, uint64_t uid, const SArray* slots, int32_t tsSlot,
                                    SSDataBlock* block, int32_t firstRow, int32_t numRows, SFilterInfo* filter,
-                                   const SArray* sourceTimes, int32_t timeOffset) {
+                                   const SArray* sourceTimes, int32_t timeOffset, SArray* rowOrigins) {
   if (!state || !block || taosArrayGetSize(slots) != taosArrayGetSize(state->config->rules) || firstRow < 0 ||
       numRows < 0 || firstRow > block->info.rows || numRows > block->info.rows - firstRow)
     return TSDB_CODE_INVALID_PARA;
@@ -629,7 +661,7 @@ static int32_t applyTimeAlignBatch(SSTimeAlignState* state, uint64_t uid, const 
   if (!changes) return terrno;
   int32_t code = applyAlignedRows(state, table, changes, slots, block, times, firstRow, firstRow + numRows, sourceTimes,
                                   timeOffset);
-  if (!code && filter) code = filterAlignedRows(filter, block);
+  if (!code && filter) code = filterAlignedRows(filter, block, rowOrigins);
   if (!code) commitAlignChanges(table, changes);
   taosArrayDestroyEx(changes, disposeChange);
   return code;
@@ -637,14 +669,15 @@ static int32_t applyTimeAlignBatch(SSTimeAlignState* state, uint64_t uid, const 
 
 int32_t stTimeAlignApply(SSTimeAlignState* state, uint64_t uid, const SArray* slots, int32_t tsSlot, SSDataBlock* block,
                          int32_t firstRow, int32_t numRows) {
-  return applyTimeAlignBatch(state, uid, slots, tsSlot, block, firstRow, numRows, NULL, NULL, 0);
+  return applyTimeAlignBatch(state, uid, slots, tsSlot, block, firstRow, numRows, NULL, NULL, 0, NULL);
 }
 
 int32_t stTimeAlignApplyFiltered(SSTimeAlignState* state, uint64_t uid, const SArray* slots, int32_t tsSlot,
                                  SSDataBlock* block, SFilterInfo* filter, const SArray* sourceTimes,
-                                 int32_t timeOffset) {
+                                 int32_t timeOffset, SArray* rowOrigins) {
   if (!block) return TSDB_CODE_INVALID_PARA;
-  return applyTimeAlignBatch(state, uid, slots, tsSlot, block, 0, block->info.rows, filter, sourceTimes, timeOffset);
+  return applyTimeAlignBatch(state, uid, slots, tsSlot, block, 0, block->info.rows, filter, sourceTimes, timeOffset,
+                             rowOrigins);
 }
 
 SArray* stTimeAlignTakeCandidates(SSTimeAlignState* state, uint64_t uid) {

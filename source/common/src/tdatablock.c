@@ -326,7 +326,9 @@ int32_t getJsonValueLen(const char* data) {
   if (*data == TSDB_DATA_TYPE_NULL) {
     dataLen = CHAR_BYTES;
   } else if (*data == TSDB_DATA_TYPE_NCHAR) {
-    dataLen = varDataTLen(data + CHAR_BYTES) + CHAR_BYTES;
+    VarDataLenT valueLen = 0;
+    memcpy(&valueLen, data + CHAR_BYTES, sizeof(valueLen));
+    dataLen = CHAR_BYTES + VARSTR_HEADER_SIZE + valueLen;
   } else if (*data == TSDB_DATA_TYPE_DOUBLE) {
     dataLen = DOUBLE_BYTES + CHAR_BYTES;
   } else if (*data == TSDB_DATA_TYPE_BOOL) {
@@ -1745,7 +1747,8 @@ size_t blockDataGetBufSize(const SSDataBlock* pBlock) {
  */
 int32_t blockDataToBuf(char* buf, const SSDataBlock* pBlock) {
   // write the number of rows
-  *(uint32_t*)buf = pBlock->info.rows;
+  uint32_t rows = pBlock->info.rows;
+  memcpy(buf, &rows, sizeof(rows));
 
   size_t  numOfCols = taosArrayGetSize(pBlock->pDataBlock);
   int32_t numOfRows = pBlock->info.rows;
@@ -1772,7 +1775,7 @@ int32_t blockDataToBuf(char* buf, const SSDataBlock* pBlock) {
 
     uint32_t dataSize = colDataGetLength(pCol, numOfRows);
 
-    *(int32_t*)pStart = dataSize;
+    memcpy(pStart, &dataSize, sizeof(dataSize));
     pStart += sizeof(int32_t);
 
     if (pCol->reassigned && IS_VAR_DATA_TYPE(pCol->info.type) && NULL != pCol->pData) {
@@ -1826,7 +1829,9 @@ static int64_t blockDataVarRecordLen(int8_t colType, const char* pRec,
     // value into an in-bounds one. Widen each operand before the addition:
     // blobDataTLen's size_t arithmetic would already wrap on 32-bit
     // targets before any cast could preserve the value.
-    return (int64_t)BLOBSTR_HEADER_SIZE + (int64_t)blobDataLen(pRec);
+    uint32_t length = 0;
+    memcpy(&length, pRec, sizeof(length));
+    return (int64_t)BLOBSTR_HEADER_SIZE + length;
   }
   if (colType == TSDB_DATA_TYPE_JSON) {
     if (avail < (int64_t)CHAR_BYTES) {
@@ -1965,7 +1970,8 @@ int32_t blockDataFromBufBounded(SSDataBlock* pBlock, const char* buf,
 
 int32_t blockDataFromBuf(SSDataBlock* pBlock, const char* buf) {
   pBlock->info.lastScanCandidate = false;
-  int32_t numOfRows = *(int32_t*)buf;
+  int32_t numOfRows = 0;
+  memcpy(&numOfRows, buf, sizeof(numOfRows));
   if (numOfRows == 0) {
     return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
   }
@@ -2004,7 +2010,8 @@ int32_t blockDataFromBuf(SSDataBlock* pBlock, const char* buf) {
     }
     colDataUpdateHasNull(pCol, pBlock->info.rows);
 
-    int32_t colLength = *(int32_t*)pStart;
+    int32_t colLength = 0;
+    memcpy(&colLength, pStart, sizeof(colLength));
     pStart += sizeof(int32_t);
 
     if (IS_VAR_DATA_TYPE(pCol->info.type)) {

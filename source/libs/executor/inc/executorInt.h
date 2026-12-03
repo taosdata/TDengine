@@ -902,6 +902,24 @@ typedef struct SStateWindowOperatorInfo {
   struct SOperatorInfo* pOperator;
   bool                  cleanGroupResInfo;
   STrueForInfo          trueForInfo;
+  STrueForInfo          startTrueForInfo;
+  STrueForInfo          endTrueForInfo;
+  SStateWinPendingRows  pendingRows;
+  SStateWinTrueForMachine trueForMachine;
+  SStateWinKeyRegistry trueForKeys;
+  SColumnInfoData**      trueForColumns;
+  SArray*               trueForSettled;
+  SArray*               trueForStateColumns;
+  uint64_t              trueForGroupId;
+  bool                  trueForHasGroup;
+  bool                  trueForHasPrevSegment;
+  uint64_t              trueForPrevSegmentEndPos;
+  TSKEY                 trueForPrevSegmentTs;
+  uint64_t              trueForCommittedEndPos;
+  uint64_t              trueForCommittedStartPos;
+  TSKEY                 trueForCommittedStartTs;
+  TSKEY                 trueForCommittedLastTs;
+  bool                  trueForHasCommittedPrefix;
   EStateWinExtendOption extendOption;
 } SStateWindowOperatorInfo;
 

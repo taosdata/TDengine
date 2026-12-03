@@ -3510,3 +3510,131 @@ TEST(StreamVcColsCacheTest, MasterSwitchDisablesCaching) {
   tsStreamVcColsCache = savedSwitch;
   tsStreamVcColsCacheSize = savedSize;
 }
+
+TEST(StreamReaderTest, HistoryTableMembershipUsesReaderVersions) {
+  SStreamTriggerReaderInfo reader = {};
+  taosInitRWLatch(&reader.lock);
+  reader.tableList.version = 10;
+  ASSERT_EQ(0, qStreamSetTableList(&reader.tableList, 101, 7));
+  ASSERT_EQ(0, qStreamSetTableList(&reader.tableList, 102, 7));
+  ASSERT_EQ(0, qStreamSetTableList(&reader.tableList, 103, 7));
+  SStreamTableKeyInfo *removed = static_cast<SStreamTableKeyInfo *>(taosArrayGetP(reader.tableList.pTableList, 0));
+  ASSERT_NE(removed, nullptr);
+  ASSERT_EQ(0, qStreamRemoveTableListAtVersion(&reader.tableList, 101, 20));
+  EXPECT_EQ(20, removed->removedVersion);
+  SStreamTableKeyInfo *dropped = static_cast<SStreamTableKeyInfo *>(taosArrayGetP(reader.tableList.pTableList, 2));
+  ASSERT_NE(dropped, nullptr);
+  ASSERT_EQ(0, qStreamRemoveTableListAtVersion(&reader.tableList, 103, 20));
+  EXPECT_EQ(20, dropped->removedVersion);
+  ASSERT_EQ(0, qStreamSetTableList(&reader.tableList, 101, 8));
+  SStreamTableKeyInfo *added = static_cast<SStreamTableKeyInfo *>(taosArrayGetP(reader.tableList.pTableList, 3));
+  ASSERT_NE(added, nullptr);
+  added->addedVersion = 20;
+  EXPECT_EQ(nullptr, reader.tableList.historyGIdMap);
+
+  STableKeyInfo *tables = nullptr;
+  int32_t count = 0;
+  ASSERT_EQ(0, qStreamGetTableList(&reader, 7, &tables, &count));
+  ASSERT_EQ(1, count);
+  EXPECT_EQ(102, tables[0].uid);
+  taosMemoryFree(tables);
+
+  tables = nullptr;
+  ASSERT_EQ(0, qStreamGetHistoryTableList(&reader, 7, 19, &tables, &count));
+  EXPECT_NE(nullptr, reader.tableList.historyGIdMap);
+  ASSERT_EQ(3, count);
+  EXPECT_EQ(101, tables[0].uid);
+  EXPECT_EQ(102, tables[1].uid);
+  EXPECT_EQ(103, tables[2].uid);
+  taosMemoryFree(tables);
+
+  tables = nullptr;
+  ASSERT_EQ(0, qStreamGetHistoryTableList(&reader, 7, 20, &tables, &count));
+  EXPECT_EQ(1, count);
+  EXPECT_EQ(102, tables[0].uid);
+  taosMemoryFree(tables);
+
+  tables = nullptr;
+  ASSERT_EQ(0, qStreamGetHistoryTableList(&reader, 8, 20, &tables, &count));
+  EXPECT_EQ(1, count);
+  EXPECT_EQ(101, tables[0].uid);
+  taosMemoryFree(tables);
+
+  EXPECT_EQ(TSDB_CODE_WAL_LOG_NOT_EXIST, qStreamGetHistoryTableList(&reader, 7, 9, &tables, &count));
+  qStreamDestroyTableInfo(&reader.tableList);
+}
+
+TEST(StreamReaderTest, HistoryTableIdentitySurvivesReaderRecreation) {
+  SStreamTriggerReaderInfo reader = {};
+  taosInitRWLatch(&reader.lock);
+  reader.groupByTbname = true;
+  reader.tableList.version = 30;
+  ASSERT_EQ(0, qStreamSetTableList(&reader.tableList, 102, 102));
+
+  STableKeyInfo *tables = nullptr;
+  int32_t count = 0;
+  ASSERT_EQ(0, qStreamGetHistoryTableList(&reader, 101, 10, &tables, &count));
+  ASSERT_EQ(1, count);
+  EXPECT_EQ(101, tables[0].uid);
+  EXPECT_EQ(101, tables[0].groupId);
+  taosMemoryFreeClear(tables);
+
+  EXPECT_EQ(TSDB_CODE_WAL_LOG_NOT_EXIST, qStreamGetHistoryTableList(&reader, 0, 10, &tables, &count));
+  EXPECT_EQ(nullptr, tables);
+  EXPECT_EQ(0, count);
+  reader.isRollupReader = true;
+  EXPECT_EQ(TSDB_CODE_WAL_LOG_NOT_EXIST, qStreamGetHistoryTableList(&reader, 101, 10, &tables, &count));
+  reader.isRollupReader = false;
+  reader.isVtableStream = true;
+  EXPECT_EQ(TSDB_CODE_WAL_LOG_NOT_EXIST, qStreamGetHistoryTableList(&reader, 101, 10, &tables, &count));
+  reader.isVtableStream = false;
+  reader.groupByTbname = false;
+  reader.tableType = TD_NORMAL_TABLE;
+  reader.uid = 103;
+  ASSERT_EQ(0, qStreamGetHistoryTableList(&reader, 0, 10, &tables, &count));
+  ASSERT_EQ(1, count);
+  EXPECT_EQ(103, tables[0].uid);
+  taosMemoryFreeClear(tables);
+  EXPECT_EQ(TSDB_CODE_WAL_LOG_NOT_EXIST, qStreamGetHistoryTableList(&reader, 104, 10, &tables, &count));
+  qStreamDestroyTableInfo(&reader.tableList);
+}
+
+TEST(StreamReaderTest, HistoryTableMultiMembershipSurvivesRemovalAndClear) {
+  SStreamTriggerReaderInfo reader = {};
+  taosInitRWLatch(&reader.lock);
+  reader.tableList.version = 10;
+  ASSERT_EQ(0, initStreamTableListInfo(&reader.tableList, UIDMAP_MULTI));
+  ASSERT_EQ(0, qStreamSetTableList(&reader.tableList, 101, 7));
+  ASSERT_EQ(0, qStreamSetTableList(&reader.tableList, 101, 8));
+  ASSERT_EQ(0, qStreamSetTableList(&reader.tableList, 102, 9));
+  ASSERT_EQ(0, qStreamRemoveTableListAtVersion(&reader.tableList, 999, 15));
+  ASSERT_EQ(0, qStreamRemoveTableListAtVersion(&reader.tableList, 101, 20));
+  ASSERT_EQ(0, qStreamRemoveTableListAtVersion(&reader.tableList, 101, 30));
+
+  STableKeyInfo *tables = nullptr;
+  int32_t count = 0;
+  for (uint64_t gid : {7, 8}) {
+    ASSERT_EQ(0, qStreamGetHistoryTableList(&reader, gid, 19, &tables, &count));
+    ASSERT_EQ(1, count);
+    EXPECT_EQ(101, tables[0].uid);
+    EXPECT_EQ(gid, tables[0].groupId);
+    taosMemoryFreeClear(tables);
+    ASSERT_EQ(0, qStreamGetHistoryTableList(&reader, gid, 20, &tables, &count));
+    EXPECT_EQ(0, count);
+    EXPECT_EQ(nullptr, tables);
+  }
+  ASSERT_EQ(0, qStreamGetHistoryTableList(&reader, 0, 20, &tables, &count));
+  ASSERT_EQ(1, count);
+  EXPECT_EQ(102, tables[0].uid);
+  taosMemoryFreeClear(tables);
+  qStreamClearTableInfo(&reader.tableList);
+  ASSERT_EQ(0, qStreamSetTableList(&reader.tableList, 103, 7));
+  ASSERT_EQ(0, qStreamGetHistoryTableList(&reader, 7, 30, &tables, &count));
+  ASSERT_EQ(1, count);
+  EXPECT_EQ(103, tables[0].uid);
+  taosMemoryFreeClear(tables);
+  ASSERT_EQ(0, qStreamGetHistoryTableList(&reader, 8, 30, &tables, &count));
+  EXPECT_EQ(0, count);
+  EXPECT_EQ(nullptr, tables);
+  qStreamDestroyTableInfo(&reader.tableList);
+}
