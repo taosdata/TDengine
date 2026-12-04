@@ -25983,12 +25983,21 @@ int32_t tDeserializeSCreateMountReq(void *buf, int32_t bufLen, SCreateMountReq *
   TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->mountName));
   TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->ignoreExist));
   TAOS_CHECK_EXIT(tDecodeI16v(&decoder, &pReq->nMounts));
+  // The handler logs *dnodeIds / mountPaths[0] right after decoding, before any privilege
+  // check, so a frame with no mounts would make it dereference NULL. Legal clients always
+  // send exactly one mount, hence anything <= 0 is malformed.
+  if (pReq->nMounts <= 0) {
+    TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  }
   if (pReq->nMounts > 0) {
     TSDB_CHECK_NULL((pReq->dnodeIds = taosMemoryMalloc(pReq->nMounts * sizeof(int32_t))), code, lino, _exit, terrno);
-    TSDB_CHECK_NULL((pReq->mountPaths = taosMemoryMalloc(pReq->nMounts * sizeof(char *))), code, lino, _exit, terrno);
+    // calloc so a partially decoded frame leaves the remaining slots NULL for
+    // tFreeSCreateMountReq(), which walks all nMounts entries.
+    TSDB_CHECK_NULL((pReq->mountPaths = taosMemoryCalloc(pReq->nMounts, sizeof(char *))), code, lino, _exit, terrno);
     for (int32_t i = 0; i < pReq->nMounts; ++i) {
       TAOS_CHECK_EXIT(tDecodeI32v(&decoder, &pReq->dnodeIds[i]));
-      TAOS_CHECK_EXIT(tDecodeCStrAlloc(&decoder, &pReq->mountPaths[i]));
+      // The handler passes mountPaths[i] to %s; require the terminator to be inside the blob.
+      TAOS_CHECK_EXIT(tDecodeCStrAllocChecked(&decoder, (void **)&pReq->mountPaths[i], NULL));
     }
   }
   DECODESQL();
