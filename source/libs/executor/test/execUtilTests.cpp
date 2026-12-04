@@ -30235,6 +30235,54 @@ TEST_F(ExternalWindowOperatorTest, RuntimeFilterSameTimestampLineage) {
   }
 }
 
+TEST_F(ExternalWindowOperatorTest, RuntimeFilterSkipsLegacyFloatingKeys) {
+  for (bool withTimestamp : {false, true}) {
+    SCOPED_TRACE(withTimestamp);
+    RuntimeFilterJoinOwner owner;
+    ASSERT_EQ(owner.init(2), 0);
+    auto *raw = static_cast<SSDataBlock *>(taosArrayGetP(owner.probeInput->pBlocks, 0));
+    auto column = createColumnInfoData(TSDB_DATA_TYPE_FLOAT, sizeof(float), 3);
+    ASSERT_EQ(blockDataAppendColInfo(raw, &column), 0);
+    auto *floats = static_cast<SColumnInfoData *>(taosArrayGet(raw->pDataBlock, 2));
+    ASSERT_EQ(colInfoDataEnsureCapacity(floats, 2, true), 0);
+    float exactZero = 0.0F;
+    float nearZero = 1e-8F;
+    ASSERT_EQ(colDataSetVal(floats, 0, reinterpret_cast<char *>(&exactZero), false), 0);
+    ASSERT_EQ(colDataSetVal(floats, 1, reinterpret_cast<char *>(&nearZero), false), 0);
+    auto *input = owner.chain.owner.pTaskInfo->pRoot->pDownstream[0]->pDownstream[0];
+    auto *desc = static_cast<const SPhysiNode *>(input->pPhyNode)->pOutputDataBlockDesc;
+    SSlotDescNode *slot = nullptr;
+    ASSERT_EQ(nodesMakeNode(QUERY_NODE_SLOT_DESC, reinterpret_cast<SNode **>(&slot)), 0);
+    slot->slotId = 2;
+    slot->dataType.type = TSDB_DATA_TYPE_FLOAT;
+    slot->dataType.bytes = sizeof(float);
+    ASSERT_EQ(nodesListMakeStrictAppend(&desc->pSlots, reinterpret_cast<SNode *>(slot)), 0);
+    ASSERT_EQ(owner.addPhysicalKey(TSDB_DATA_TYPE_FLOAT, 2), 0);
+    std::vector<int32_t> keys = {3};
+    if (withTimestamp) {
+      ASSERT_EQ(owner.addPhysicalKey(TSDB_DATA_TYPE_TIMESTAMP, 0), 0);
+      keys.push_back(4);
+    }
+    ASSERT_EQ(owner.create(keys), 0);
+    ASSERT_EQ(owner.append({0}), 0);
+    ASSERT_EQ(owner.append({}, 101, true), 0);
+    gRuntimeFilterBuildInput = static_cast<ExternalWindowInput *>(owner.build->info);
+    gRuntimeFilterProbeInput = owner.probeInput;
+    gRuntimeFilterInstallColumnCounts.clear();
+    stub.set(optrInstallStreamJoinFilter, observeRuntimeFilterInstall);
+    gRuntimeFilterProjectedRows = 0;
+    stub.set(projectApplyFunctionsWithSelect, countRuntimeFilterProjection);
+    std::vector<int32_t> values;
+    ASSERT_EQ(owner.drain(&values), 0);
+    EXPECT_EQ(gRuntimeFilterInstallColumnCounts, withTimestamp ? std::vector<int32_t>{1} : std::vector<int32_t>{});
+    EXPECT_EQ(gRuntimeFilterProjectedRows, 2);
+    // Both probe rows pass prefiltering. The legacy hash join matches the exact key.
+    EXPECT_EQ(values, (std::vector<int32_t>{0}));
+    stub.reset(projectApplyFunctionsWithSelect);
+    stub.reset(optrInstallStreamJoinFilter);
+  }
+}
+
 TEST_F(ExternalWindowOperatorTest, RuntimeFilterBusinessTimestampBindingPrecision) {
   for (int32_t mismatch : {0, 1, 2}) {
     SCOPED_TRACE(mismatch);

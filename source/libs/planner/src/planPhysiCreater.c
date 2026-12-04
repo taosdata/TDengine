@@ -5508,6 +5508,132 @@ static int32_t createHashJoinPhysiNode(SPhysiPlanContext* pCxt, SNodeList* pChil
   return code;
 }
 
+static bool isThetaFloatKeyType(uint8_t type) {
+  return TSDB_DATA_TYPE_FLOAT == type || TSDB_DATA_TYPE_DOUBLE == type;
+}
+
+static int32_t findThetaFloatSortKey(SPhysiPlanContext* pCxt, const SJoinLogicNode* pJoinLogicNode,
+                                     const SDataBlockDescNode* pLeftDesc, const SDataBlockDescNode* pRightDesc,
+                                     SNode* pCond, SThetaJoinPhysiNode* pJoin) {
+  if (NULL != pCond && QUERY_NODE_LOGIC_CONDITION == nodeType(pCond) &&
+      LOGIC_COND_TYPE_AND == ((SLogicConditionNode*)pCond)->condType) {
+    SNode* pChild = NULL;
+    FOREACH(pChild, ((SLogicConditionNode*)pCond)->pParameterList) {
+      int32_t code = findThetaFloatSortKey(pCxt, pJoinLogicNode, pLeftDesc, pRightDesc, pChild, pJoin);
+      if (TSDB_CODE_SUCCESS != code || NULL != pJoin->pOnLeft) return code;
+    }
+    return TSDB_CODE_SUCCESS;
+  }
+  if (NULL == pCond || QUERY_NODE_OPERATOR != nodeType(pCond)) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SOperatorNode* pOper = (SOperatorNode*)pCond;
+  if (OP_TYPE_EQUAL != pOper->opType || NULL == pOper->pLeft || NULL == pOper->pRight ||
+      QUERY_NODE_COLUMN != nodeType(pOper->pLeft) || QUERY_NODE_COLUMN != nodeType(pOper->pRight)) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  const SColumnNode* pRawLeft = (const SColumnNode*)pOper->pLeft;
+  const SColumnNode* pRawRight = (const SColumnNode*)pOper->pRight;
+  if (!isThetaFloatKeyType(pRawLeft->node.resType.type) || !isThetaFloatKeyType(pRawRight->node.resType.type)) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  const char* pLeftAlias = NULL;
+  const char* pRightAlias = NULL;
+  if (pJoinLogicNode->isCrossJoin) {
+    const SLogicNode* pLeftLogic = (const SLogicNode*)nodesListGetNode(pJoinLogicNode->node.pChildren, 0);
+    const SLogicNode* pRightLogic = (const SLogicNode*)nodesListGetNode(pJoinLogicNode->node.pChildren, 1);
+    pLeftAlias = getLogicNodeTargetAlias(pLeftLogic);
+    pRightAlias = getLogicNodeTargetAlias(pRightLogic);
+  }
+
+  SNode*  pBoundA = NULL;
+  SNode*  pBoundB = NULL;
+  int32_t code = setNodeSlotIdWithAliases(pCxt, pLeftDesc->dataBlockId, pRightDesc->dataBlockId, pLeftAlias,
+                                          pRightAlias, pOper->pLeft, &pBoundA);
+  if (TSDB_CODE_SUCCESS != code) {
+    return TSDB_CODE_OUT_OF_MEMORY == code ? code : TSDB_CODE_SUCCESS;
+  }
+  code = setNodeSlotIdWithAliases(pCxt, pLeftDesc->dataBlockId, pRightDesc->dataBlockId, pLeftAlias, pRightAlias,
+                                  pOper->pRight, &pBoundB);
+  if (TSDB_CODE_SUCCESS != code) {
+    nodesDestroyNode(pBoundA);
+    return TSDB_CODE_OUT_OF_MEMORY == code ? code : TSDB_CODE_SUCCESS;
+  }
+
+  if (QUERY_NODE_COLUMN != nodeType(pBoundA) || QUERY_NODE_COLUMN != nodeType(pBoundB)) {
+    nodesDestroyNode(pBoundA);
+    nodesDestroyNode(pBoundB);
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SColumnNode* pColA = (SColumnNode*)pBoundA;
+  SColumnNode* pColB = (SColumnNode*)pBoundB;
+  SColumnNode* pLeftCol = NULL;
+  SColumnNode* pRightCol = NULL;
+  if (pColA->dataBlockId == pLeftDesc->dataBlockId && pColB->dataBlockId == pRightDesc->dataBlockId) {
+    pLeftCol = pColA;
+    pRightCol = pColB;
+  } else if (pColA->dataBlockId == pRightDesc->dataBlockId && pColB->dataBlockId == pLeftDesc->dataBlockId) {
+    pLeftCol = pColB;
+    pRightCol = pColA;
+  } else {
+    nodesDestroyNode(pBoundA);
+    nodesDestroyNode(pBoundB);
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (pLeftCol->slotId < 0 || pLeftCol->slotId >= LIST_LENGTH(pLeftDesc->pSlots) || pRightCol->slotId < 0 ||
+      pRightCol->slotId >= LIST_LENGTH(pRightDesc->pSlots)) {
+    nodesDestroyNode(pBoundA);
+    nodesDestroyNode(pBoundB);
+    return TSDB_CODE_SUCCESS;
+  }
+
+  const SSlotDescNode* pLeftSlot = (const SSlotDescNode*)nodesListGetNode(pLeftDesc->pSlots, pLeftCol->slotId);
+  const SSlotDescNode* pRightSlot = (const SSlotDescNode*)nodesListGetNode(pRightDesc->pSlots, pRightCol->slotId);
+  if (NULL == pLeftSlot || NULL == pRightSlot || !isThetaFloatKeyType(pLeftSlot->dataType.type) ||
+      !isThetaFloatKeyType(pRightSlot->dataType.type) || pLeftSlot->dataType.type != pLeftCol->node.resType.type ||
+      pRightSlot->dataType.type != pRightCol->node.resType.type) {
+    nodesDestroyNode(pBoundA);
+    nodesDestroyNode(pBoundB);
+    return TSDB_CODE_SUCCESS;
+  }
+
+  // nodesListMakeStrictAppend destroys the passed node on failure.
+  code = nodesListMakeStrictAppend(&pJoin->pOnLeft, (SNode*)pLeftCol);
+  if (TSDB_CODE_SUCCESS != code) {
+    nodesDestroyNode((SNode*)pRightCol);
+    return code;
+  }
+  code = nodesListMakeStrictAppend(&pJoin->pOnRight, (SNode*)pRightCol);
+  if (TSDB_CODE_SUCCESS != code) {
+    nodesDestroyList(pJoin->pOnLeft);
+    pJoin->pOnLeft = NULL;
+    return code;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t populateThetaFloatSortKeys(SPhysiPlanContext* pCxt, const SJoinLogicNode* pJoinLogicNode,
+                                          const SDataBlockDescNode* pLeftDesc, const SDataBlockDescNode* pRightDesc,
+                                          SThetaJoinPhysiNode* pJoin) {
+  if (JOIN_ALGO_THETA == pJoinLogicNode->joinAlgoHint || pJoinLogicNode->multiGroupJoin ||
+      pJoinLogicNode->scalarSubqueryJoin || inStreamCalcClause(pCxt->pPlanCxt) ||
+      inStreamTriggerClause(pCxt->pPlanCxt) ||
+      !nodesIsValidPhysiJoin(QUERY_NODE_PHYSICAL_PLAN_THETA_JOIN, pJoinLogicNode->joinType, pJoinLogicNode->subType)) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SNode* pCond = pJoinLogicNode->pFullOnCond;
+  if (NULL == pCond && IS_INNER_NONE_JOIN(pJoinLogicNode->joinType, pJoinLogicNode->subType)) {
+    pCond = pJoinLogicNode->node.pConditions;
+  }
+  return findThetaFloatSortKey(pCxt, pJoinLogicNode, pLeftDesc, pRightDesc, pCond, pJoin);
+}
+
 static int32_t createThetaJoinPhysiNode(SPhysiPlanContext* pCxt, SNodeList* pChildren,
                                         SJoinLogicNode* pJoinLogicNode, SPhysiNode** pPhyNode) {
   SThetaJoinPhysiNode* pJoin =
@@ -5535,6 +5661,9 @@ static int32_t createThetaJoinPhysiNode(SPhysiPlanContext* pCxt, SNodeList* pChi
   } else {
     code = setListSlotId(pCxt, pLeftDesc->dataBlockId, pRightDesc->dataBlockId, pJoinLogicNode->node.pTargets,
                          &pJoin->pTargets);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = populateThetaFloatSortKeys(pCxt, pJoinLogicNode, pLeftDesc, pRightDesc, pJoin);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = fqAppendJoinConditionTargets(pCxt, pJoinLogicNode, pLeftDesc->dataBlockId, pRightDesc->dataBlockId,
