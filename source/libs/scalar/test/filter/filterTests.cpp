@@ -1252,6 +1252,49 @@ TEST(scalarOrRangeTest, unsupportedAndTermsDoNotExhaustOrBudget) {
   nodesDestroyNode(condition);
 }
 
+TEST(scalarOrRangeTest, crossPrecisionTimestampBounds) {
+  struct RangeCase {
+    EOperatorType operation;
+    int8_t columnPrecision;
+    int8_t valuePrecision;
+    int64_t value;
+    int64_t start;
+    int64_t end;
+  };
+  const RangeCase cases[] = {
+      {OP_TYPE_GREATER_EQUAL, 1, 0, 1700000000000LL, 1700000000000000LL, INT64_MAX},
+      {OP_TYPE_LOWER_EQUAL, 1, 0, 1700000120000LL, INT64_MIN, 1700000120000000LL},
+      {OP_TYPE_GREATER_EQUAL, 0, 1, 1001, 2, INT64_MAX},
+      {OP_TYPE_LOWER_EQUAL, 0, 1, 1001, INT64_MIN, 1},
+      {OP_TYPE_GREATER_THAN, 0, 1, -1001, -1, INT64_MAX},
+      {OP_TYPE_LOWER_THAN, 0, 1, -1001, INT64_MIN, -2},
+      {OP_TYPE_GREATER_THAN, 0, 1, 1000, 2, INT64_MAX},
+      {OP_TYPE_LOWER_THAN, 0, 1, -1000, INT64_MIN, -2},
+      {OP_TYPE_EQUAL, 0, 1, 1001, INT64_MAX, INT64_MIN},
+      {OP_TYPE_NOT_EQUAL, 0, 1, -1001, INT64_MIN, INT64_MAX},
+      {OP_TYPE_GREATER_EQUAL, 2, 0, INT64_MIN, INT64_MIN, INT64_MAX},
+      {OP_TYPE_LOWER_EQUAL, 2, 0, INT64_MAX, INT64_MIN, INT64_MAX},
+      {OP_TYPE_GREATER_EQUAL, 2, 0, INT64_MAX, INT64_MAX, INT64_MIN},
+      {OP_TYPE_LOWER_EQUAL, 2, 0, INT64_MIN, INT64_MAX, INT64_MIN},
+  };
+  for (const auto& testCase : cases) {
+    SCOPED_TRACE(testCase.value);
+    SNode *condition = flttTimestampPredicate(testCase.operation, testCase.value);
+    ASSERT_NE(condition, nullptr);
+    auto *operation = reinterpret_cast<SOperatorNode *>(condition);
+    operation->flag |= OPERATOR_FLAG_TIMESTAMP_COMPARE;
+    reinterpret_cast<SExprNode *>(operation->pLeft)->resType.precision = testCase.columnPrecision;
+    reinterpret_cast<SExprNode *>(operation->pRight)->resType.precision = testCase.valuePrecision;
+    reinterpret_cast<SValueNode *>(operation->pRight)->translate = true;
+    STimeWindow window = {};
+    bool strict = true;
+    ASSERT_EQ(filterGetTimeRange(condition, &window, &strict, nullptr), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(window.skey, testCase.start);
+    EXPECT_EQ(window.ekey, testCase.end);
+    nodesDestroyNode(condition);
+  }
+}
+
 TEST(scalarOrRangeTest, timeWindowIsConservativeAndNotStrict) {
   FilterScalarModeGuard guard;
   SNode *left = flttRangeLogic(LOGIC_COND_TYPE_AND,

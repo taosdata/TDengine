@@ -233,7 +233,8 @@ int32_t hJoinLaunchPrimExpr(SSDataBlock* pBlock, SHJoinTableCtx* pTable, int32_t
     return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
   }
   if (HJ_PRIM_VALUE == pCtx->type) {
-    int64_t ts = convertTimePrecision(pCtx->constTs, pCtx->precision, pPrimOut->info.precision);
+    int64_t ts = 0;
+    HJ_ERR_RET(convertTimePrecisionChecked(pCtx->constTs, pCtx->precision, pPrimOut->info.precision, &ts));
     return colDataSetNItems(pPrimOut, startIdx, (char*)&ts,
                             endIdx - startIdx + 1, 1, false);
   }
@@ -251,7 +252,7 @@ int32_t hJoinLaunchPrimExpr(SSDataBlock* pBlock, SHJoinTableCtx* pTable, int32_t
         continue;
       }
       int64_t ts = ((int64_t*)pPrimIn->pData)[i];
-      ts = convertTimePrecision(ts, srcPrec, pCtx->targetPrec);
+      HJ_ERR_RET(convertTimePrecisionChecked(ts, srcPrec, pCtx->targetPrec, &ts));
       HJ_ERR_RET(colDataSetVal(pPrimOut, i, (const char*)&ts, false));
     }
     return TSDB_CODE_SUCCESS;
@@ -271,7 +272,7 @@ int32_t hJoinLaunchPrimExpr(SSDataBlock* pBlock, SHJoinTableCtx* pTable, int32_t
       }
       int64_t ts = ((int64_t*)pPrimIn->pData)[i];
       if (srcPrec != targetPrec) {
-        ts = convertTimePrecision(ts, srcPrec, targetPrec);
+        HJ_ERR_RET(convertTimePrecisionChecked(ts, srcPrec, targetPrec, &ts));
       }
       ts = taosTimeTruncateIANA(ts, pCtx->truncateUnit, pCtx->fdow, pCtx->precision, pCtx->tz);
       HJ_ERR_RET(colDataSetVal(pPrimOut, i, (const char*)&ts, false));
@@ -288,7 +289,7 @@ int32_t hJoinLaunchPrimExpr(SSDataBlock* pBlock, SHJoinTableCtx* pTable, int32_t
         }
         int64_t ts = ((int64_t*)pPrimIn->pData)[i];
         if (srcPrec != targetPrec) {
-          ts = convertTimePrecision(ts, srcPrec, targetPrec);
+          HJ_ERR_RET(convertTimePrecisionChecked(ts, srcPrec, targetPrec, &ts));
         }
         int64_t rem = (ts + pCtx->timezoneUnit - weekShift) % pCtx->truncateUnit;
         if (rem < 0) {
@@ -305,7 +306,7 @@ int32_t hJoinLaunchPrimExpr(SSDataBlock* pBlock, SHJoinTableCtx* pTable, int32_t
         }
         int64_t ts = ((int64_t*)pPrimIn->pData)[i];
         if (srcPrec != targetPrec) {
-          ts = convertTimePrecision(ts, srcPrec, targetPrec);
+          HJ_ERR_RET(convertTimePrecisionChecked(ts, srcPrec, targetPrec, &ts));
         }
         ts = ts / pCtx->truncateUnit * pCtx->truncateUnit;
         HJ_ERR_RET(colDataSetVal(pPrimOut, i, (const char*)&ts, false));
@@ -392,6 +393,12 @@ static int32_t hJoinInitKeyColsInfo(SHJoinTableCtx* pTable, SNodeList* pList, SN
       }
       if (pExpr->resType.type == TSDB_DATA_TYPE_TIMESTAMP &&
           pPeerExpr->resType.type == TSDB_DATA_TYPE_TIMESTAMP &&
+          pPeerExpr->resType.precision != pExpr->resType.precision) {
+        pTable->keyCols[i].timestampKey = true;
+        pTable->hasTimestampKeys = true;
+      }
+      if (pExpr->resType.type == TSDB_DATA_TYPE_TIMESTAMP &&
+          pPeerExpr->resType.type == TSDB_DATA_TYPE_TIMESTAMP &&
           pPeerExpr->resType.precision > pTable->keyCols[i].precision) {
         pTable->keyCols[i].precision = pPeerExpr->resType.precision;
       }
@@ -402,7 +409,7 @@ static int32_t hJoinInitKeyColsInfo(SHJoinTableCtx* pTable, SNodeList* pList, SN
                                  ? pExpr->resType.bytes
                                  : tDataTypes[keyType].bytes;
     pTable->keyCols[i].bufOffset = bufSize;
-    bufSize += pTable->keyCols[i].bytes;
+    bufSize += pTable->keyCols[i].timestampKey ? sizeof(STimestampKey) : pTable->keyCols[i].bytes;
     if (pExpr->resType.type == TSDB_DATA_TYPE_TIMESTAMP) {
       needKeyBuf = true;
     }
@@ -453,7 +460,7 @@ static void hJoinGetValColsNum(SNodeList* pList, int64_t blkId, int32_t* colNum)
 
 static bool hJoinIsValColInKeyCols(int16_t slotId, int32_t keyNum, SHJoinColInfo* pKeys, int32_t* pKeyIdx) {
   for (int32_t i = 0; i < keyNum; ++i) {
-    if (!pKeys[i].isExpr && pKeys[i].srcSlot == slotId) {
+    if (!pKeys[i].isExpr && !pKeys[i].timestampKey && pKeys[i].srcSlot == slotId) {
       *pKeyIdx = i;
       return true;
     }
@@ -1023,7 +1030,7 @@ static int32_t hJoinCopyTimestampCell(SColumnInfoData* pDst, uint32_t rowIdx, co
   if (TSDB_DATA_TYPE_TIMESTAMP == pDst->info.type && srcPrecision != pDst->info.precision) {
     int64_t ts = 0;
     TAOS_MEMCPY(&ts, pData, sizeof(ts));
-    ts = convertTimePrecision(ts, srcPrecision, pDst->info.precision);
+    HJ_ERR_RET(convertTimePrecisionChecked(ts, srcPrecision, pDst->info.precision, &ts));
     return colDataSetVal(pDst, rowIdx, (const char*)&ts, false);
   }
 
@@ -1211,7 +1218,7 @@ static void hJoinBuildKeyOffsets(const SHJoinTableCtx* pBuild, const char* pKeyD
     if (pBuild->keyCols[i].vardata) {
       offset += varDataTLen(pKeyData + offset);
     } else {
-      offset += pBuild->keyCols[i].bytes;
+      offset += pBuild->keyCols[i].timestampKey ? sizeof(STimestampKey) : pBuild->keyCols[i].bytes;
     }
   }
 }
@@ -1500,11 +1507,60 @@ int32_t hJoinAppendResToBlock(struct SOperatorInfo* pOperator, SSDataBlock* pRes
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t hJoinCopyTimestampKeysToBuf(SHJoinTableCtx* pTable, int32_t rowIdx, size_t* pBufLen,
+                                          bool* pNullKey) {
+  size_t length = pTable->multiGroupJoin ? sizeof(pTable->baseGId) : 0;
+  for (int32_t index = 0; index < pTable->keyNum; ++index) {
+    SHJoinColInfo* pKey = &pTable->keyCols[index];
+    if (colDataIsNull_s(pKey->colData, rowIdx)) {
+      *pNullKey = true;
+      return TSDB_CODE_SUCCESS;
+    }
+    length += pKey->vardata ? varDataTLen(pKey->data + pKey->offset[rowIdx])
+                            : (pKey->timestampKey ? sizeof(STimestampKey) : pKey->bytes);
+  }
+  if (length > pTable->keyBufCap) {
+    char* buffer = taosMemoryRealloc(pTable->keyBuf, length);
+    if (NULL == buffer) return terrno;
+    pTable->keyBuf = buffer;
+    pTable->keyBufCap = length;
+  }
+  size_t offset = 0;
+  if (pTable->multiGroupJoin) {
+    TAOS_MEMCPY(pTable->keyBuf, &pTable->baseGId, sizeof(pTable->baseGId));
+    offset = sizeof(pTable->baseGId);
+  }
+  for (int32_t index = 0; index < pTable->keyNum; ++index) {
+    SHJoinColInfo* pKey = &pTable->keyCols[index];
+    const char* data = pKey->vardata ? pKey->data + pKey->offset[rowIdx] : pKey->data + pKey->bytes * rowIdx;
+    pKey->bufOffset = offset;
+    if (pKey->timestampKey) {
+      int64_t timestamp = 0;
+      STimestampKey key = {0};
+      TAOS_MEMCPY(&timestamp, data, sizeof(timestamp));
+      HJ_ERR_RET(makeTimestampKey(timestamp, pKey->sourcePrecision, &key));
+      TAOS_MEMCPY(pTable->keyBuf + offset, &key, sizeof(key));
+      offset += sizeof(key);
+    } else {
+      size_t bytes = pKey->vardata ? varDataTLen(data) : pKey->bytes;
+      TAOS_MEMCPY(pTable->keyBuf + offset, data, bytes);
+      offset += bytes;
+    }
+  }
+  pTable->keyData = pTable->keyBuf;
+  if (NULL != pBufLen) *pBufLen = offset;
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t hJoinCopyKeyColsDataToBuf(SHJoinTableCtx* pTable, int32_t rowIdx, size_t* pBufLen, bool* pNullKey) {
   char*  pData = NULL;
   size_t bufLen = 0;
 
   *pNullKey = false;
+
+  if (pTable->hasTimestampKeys) {
+    return hJoinCopyTimestampKeysToBuf(pTable, rowIdx, pBufLen, pNullKey);
+  }
 
   if (pTable->multiGroupJoin) {
     for (int32_t i = 0; i < pTable->keyNum; ++i) {
@@ -1547,8 +1603,9 @@ int32_t hJoinCopyKeyColsDataToBuf(SHJoinTableCtx* pTable, int32_t rowIdx, size_t
         pData = pTable->keyCols[i].data + pTable->keyCols[i].bytes * rowIdx;
         if (pTable->keyCols[i].type == TSDB_DATA_TYPE_TIMESTAMP &&
             pTable->keyCols[i].sourcePrecision != pTable->keyCols[i].precision) {
-          int64_t timestampKey = convertTimePrecision(*(int64_t*)pData, pTable->keyCols[i].sourcePrecision,
-                                                      pTable->keyCols[i].precision);
+          int64_t timestampKey = 0;
+          HJ_ERR_RET(convertTimePrecisionChecked(*(int64_t*)pData, pTable->keyCols[i].sourcePrecision,
+                                                  pTable->keyCols[i].precision, &timestampKey));
           TAOS_MEMCPY(pTable->keyBuf + bufLen, &timestampKey, sizeof(timestampKey));
         } else {
           TAOS_MEMCPY(pTable->keyBuf + bufLen, pData, pTable->keyCols[i].bytes);
@@ -1569,8 +1626,9 @@ int32_t hJoinCopyKeyColsDataToBuf(SHJoinTableCtx* pTable, int32_t rowIdx, size_t
       pData = pTable->keyCols[0].data + pTable->keyCols[0].bytes * rowIdx;
       if (pTable->keyCols[0].type == TSDB_DATA_TYPE_TIMESTAMP &&
           pTable->keyCols[0].sourcePrecision != pTable->keyCols[0].precision) {
-        int64_t timestampKey = convertTimePrecision(*(int64_t*)pData,
-            pTable->keyCols[0].sourcePrecision, pTable->keyCols[0].precision);
+        int64_t timestampKey = 0;
+        HJ_ERR_RET(convertTimePrecisionChecked(*(int64_t*)pData, pTable->keyCols[0].sourcePrecision,
+                                                pTable->keyCols[0].precision, &timestampKey));
         TAOS_MEMCPY(pTable->keyBuf, &timestampKey, sizeof(timestampKey));
         pData = pTable->keyBuf;
       }
@@ -1617,8 +1675,9 @@ int32_t hJoinCopyKeyColsDataToBuf(SHJoinTableCtx* pTable, int32_t rowIdx, size_t
         pData = pTable->keyCols[i].data + pTable->keyCols[i].bytes * rowIdx;
         if (pTable->keyCols[i].type == TSDB_DATA_TYPE_TIMESTAMP &&
             pTable->keyCols[i].sourcePrecision != pTable->keyCols[i].precision) {
-          int64_t timestampKey = convertTimePrecision(*(int64_t*)pData,
-              pTable->keyCols[i].sourcePrecision, pTable->keyCols[i].precision);
+          int64_t timestampKey = 0;
+          HJ_ERR_RET(convertTimePrecisionChecked(*(int64_t*)pData, pTable->keyCols[i].sourcePrecision,
+                                                  pTable->keyCols[i].precision, &timestampKey));
           TAOS_MEMCPY(pTable->keyBuf + bufLen, &timestampKey, sizeof(timestampKey));
         } else {
           TAOS_MEMCPY(pTable->keyBuf + bufLen, pData, pTable->keyCols[i].bytes);
@@ -1664,17 +1723,7 @@ static int32_t hJoinSetKeyColsData(SSDataBlock* pBlock, SHJoinTableCtx* pTable) 
       return TSDB_CODE_INVALID_PARA;
     }
     if (pCol->info.type == TSDB_DATA_TYPE_TIMESTAMP) {
-      uint8_t sourcePrecision = pCol->info.precision;
-      SColumnInfoData* pPrimCol = NULL;
-      if (NULL != pTable->primCol) {
-        pPrimCol = taosArrayGet(pBlock->pDataBlock, pTable->primCol->srcSlot);
-      }
-      if (NULL == pTable->primExpr && NULL != pTable->primCol) {
-        if (NULL != pPrimCol && TSDB_DATA_TYPE_TIMESTAMP == pPrimCol->info.type) {
-          sourcePrecision = pPrimCol->info.precision;
-        }
-      }
-      pTable->keyCols[i].sourcePrecision = sourcePrecision;
+      pTable->keyCols[i].sourcePrecision = pCol->info.precision;
     }
     pTable->keyCols[i].data = pCol->pData;
     if (pTable->keyCols[i].vardata) {
@@ -1819,8 +1868,8 @@ static int32_t hJoinStoreOutputKeys(SHJoinOperatorInfo* pJoin, int32_t rowIdx,
         pKey->sourcePrecision != pKey->precision) {
       int64_t timestampKey = 0;
       TAOS_MEMCPY(&timestampKey, pData, sizeof(timestampKey));
-      timestampKey = convertTimePrecision(timestampKey, pKey->sourcePrecision,
-                                          pKey->precision);
+      HJ_ERR_RET(convertTimePrecisionChecked(timestampKey, pKey->sourcePrecision,
+                                              pKey->precision, &timestampKey));
       TAOS_MEMCPY(pKeyData + offset, &timestampKey, sizeof(timestampKey));
     } else {
       TAOS_MEMCPY(pKeyData + offset, pData, pKey->bytes);
@@ -2194,7 +2243,7 @@ static int32_t hJoinInitStreamFilterSpec(SOperatorInfo* pOperator) {
   for (int32_t i = 0; i < pBuild->keyNum; ++i) {
     const SHJoinColInfo* pBuildKey = &pBuild->keyCols[i];
     const SHJoinColInfo* pProbeKey = &pProbe->keyCols[i];
-    if (pBuildKey->isExpr || pProbeKey->isExpr) continue;
+    if (pBuildKey->isExpr || pProbeKey->isExpr || pBuildKey->timestampKey || pProbeKey->timestampKey) continue;
     const SSlotDescNode* pBuildSlot = hJoinStreamFilterSlot(pBuild, pBuildKey->srcSlot);
     const SSlotDescNode* pProbeSlot = hJoinStreamFilterSlot(pProbe, pProbeKey->srcSlot);
     if (pBuildSlot == NULL || pProbeSlot == NULL) {

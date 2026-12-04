@@ -2528,6 +2528,8 @@ static bool pdcJoinIsPrimEqualCond(SJoinLogicNode* pJoin, SNode* pCond, bool con
   }
 
   SOperatorNode* pOper = (SOperatorNode*)pCond;
+  if (!IS_ASOF_JOIN(pJoin->subType) && !IS_WINDOW_JOIN(pJoin->subType) &&
+      (pOper->flag & OPERATOR_FLAG_TIMESTAMP_COMPARE)) return false;
   if (OP_TYPE_EQUAL != pOper->opType) {
     if (JOIN_STYPE_ASOF != pJoin->subType) {
       return false;
@@ -20670,6 +20672,7 @@ static bool fqInflux18Predicate(SNode* pExpr, SScanLogicNode* pScan,
   }
   if (QUERY_NODE_OPERATOR != nodeType(pExpr)) return false;
   SOperatorNode* pOp = (SOperatorNode*)pExpr;
+  if (pOp->flag & OPERATOR_FLAG_TIMESTAMP_COMPARE) return false;
   if (!fqOpIsPushable(pOp->opType, pCap->dialect, pOverlay) ||
       capDisabled(pCap, pOverlay, EXT_DEMOTE_KIND_OP, &pOp->opType)) return false;
   SNode* pLeft = pOp->pLeft;
@@ -22879,6 +22882,8 @@ static bool fqShouldKeepAnalyzeInfluxScalarAggLocal(const SFunctionNode* pFunc, 
 static bool fqExprIsPushable(SNode* pExpr, SScanLogicNode* pScan, const SExtSourceCapability* pCap,
                              const SExtCapSessionOverlay* pOverlay, const SPlanContext* pPlanCxt) {
   if (pExpr == NULL) return true;
+  if (nodeType(pExpr) == QUERY_NODE_OPERATOR &&
+      (((SOperatorNode*)pExpr)->flag & OPERATOR_FLAG_TIMESTAMP_COMPARE)) return false;
   if (NULL != pCap && EXT_SQL_DIALECT_INFLUXDB_1_8 == pCap->dialect) {
     int8_t type = ((SExprNode*)pExpr)->resType.type;
     if (type > 0 && capDisabled(pCap, pOverlay, EXT_DEMOTE_KIND_TYPE, &type)) return false;
