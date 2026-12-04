@@ -4091,10 +4091,10 @@ TEST(ScalarFunctionTest, repeatTranslateCapacity) {
 // restored on every path (early return, fatal ASSERT, or normal exit), unlike
 // a hand-rolled save/set/restore that skips the restore on any early exit.
 struct CharsetCxtGuard {
-  explicit CharsetCxtGuard(void *cxt) : saved_(tsCharsetCxt) {
-    tsCharsetCxt = cxt;
+  explicit CharsetCxtGuard(void *cxt) : saved_(atomic_load_ptr(&tsCharsetCxt)) {
+    atomic_store_ptr(&tsCharsetCxt, cxt);
   }
-  ~CharsetCxtGuard() { tsCharsetCxt = saved_; }
+  ~CharsetCxtGuard() { atomic_store_ptr(&tsCharsetCxt, saved_); }
   void *saved_;
 };
 
