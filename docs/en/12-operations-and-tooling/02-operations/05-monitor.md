@@ -31,7 +31,7 @@ To use TDinsight smoothly, the following conditions should be met.
 - TDengine is installed and running normally.
 - taosAdapter is installed and running normally.
 - taosKeeper is installed and running normally.
-- Grafana is installed and running normally, with the following introduction based on Grafna 11.0.0.
+- Grafana is installed and running normally, with the following introduction based on Grafana 11.0.0.
 
 Also, record the following information.
 
@@ -65,8 +65,8 @@ TDinsight dashboard data comes from the `log` database (the default database for
 taosX is a core component in TDengine that provides zero-code data access capabilities, and monitoring it is also very important. Monitoring of taosX is similar to TDengine monitoring; it involves using taosKeeper to write collected metrics into a specified database, then leveraging Grafana panels for visualization and alerts. The monitorable objects include:
 
 1. taosX process
-2. All running taosx-agent processes
-3. Various connector subprocesses running on the taosX or taosx-agent side
+2. All running taosX-Agent processes
+3. Various connector subprocesses running on the taosX or taosX-Agent side
 4. Various data writing tasks in progress
 
 ### Prerequisites
