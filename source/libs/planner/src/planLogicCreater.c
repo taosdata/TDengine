@@ -4231,10 +4231,13 @@ static int32_t createDefaultTemporalTimeCond(SPlanContext* pCxt,
   pCond->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_BOOL].bytes;
   int8_t precision = TMAX(pKeys[0]->type.precision,
                           pKeys[1]->type.precision);
-  int32_t code = cloneTemporalTimeKey(pKeys[0]->pExpr, precision,
-                                    &pCond->pLeft);
+  int32_t code = IS_ASOF_JOIN(pJoin->subType)
+                     ? nodesCloneNode(pKeys[0]->pExpr, &pCond->pLeft)
+                     : cloneTemporalTimeKey(pKeys[0]->pExpr, precision, &pCond->pLeft);
   if (TSDB_CODE_SUCCESS == code) {
-    code = cloneTemporalTimeKey(pKeys[1]->pExpr, precision, &pCond->pRight);
+    code = IS_ASOF_JOIN(pJoin->subType)
+               ? nodesCloneNode(pKeys[1]->pExpr, &pCond->pRight)
+               : cloneTemporalTimeKey(pKeys[1]->pExpr, precision, &pCond->pRight);
   }
   if (TSDB_CODE_SUCCESS != code) {
     nodesDestroyNode((SNode*)pCond);

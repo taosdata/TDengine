@@ -1219,9 +1219,15 @@ TEST_F(PlanJoinTest, temporalJoinFederatedPrecision) {
     ASSERT_NE(join, nullptr);
     auto* condition = (SOperatorNode*)((SJoinLogicNode*)join)->addPrimEqCond;
     ASSERT_NE(condition, nullptr);
-    ASSERT_EQ(nodeType(condition->pLeft), QUERY_NODE_FUNCTION);
-    EXPECT_STREQ(((SFunctionNode*)condition->pLeft)->functionName,
-                 "__timestamp_scale");
+    if (((SJoinLogicNode*)join)->subType == JOIN_STYPE_WIN) {
+      ASSERT_EQ(nodeType(condition->pLeft), QUERY_NODE_FUNCTION);
+      EXPECT_STREQ(((SFunctionNode*)condition->pLeft)->functionName, "__timestamp_scale");
+    } else {
+      ASSERT_EQ(nodeType(condition->pLeft), QUERY_NODE_COLUMN);
+      EXPECT_EQ(((SExprNode*)condition->pLeft)->resType.precision, TSDB_TIME_PRECISION_MILLI);
+    }
+    ASSERT_EQ(nodeType(condition->pRight), QUERY_NODE_COLUMN);
+    EXPECT_EQ(((SExprNode*)condition->pRight)->resType.precision, TSDB_TIME_PRECISION_MICRO);
     auto* left = (SLogicNode*)nodesListGetNode(join->pChildren, 0);
     ASSERT_EQ(nodeType(left), QUERY_NODE_LOGIC_PLAN_SCAN);
     EXPECT_EQ(left->pConditions, nullptr);

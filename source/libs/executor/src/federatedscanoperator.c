@@ -3587,7 +3587,8 @@ _fetchNext:
         for (int32_t r = 0; r < pBlock->info.rows; r++) {
           if (colDataIsNull_s(pColData, r)) continue;
           int64_t* p = (int64_t*)colDataGetNumData(pColData, r);
-          *p = convertTimePrecision(*p, srcPrec, dstPrec);
+          code = convertTimePrecisionChecked(*p, srcPrec, dstPrec, p);
+          QUERY_CHECK_CODE(code, lino, _return);
         }
         pColData->info.precision = dstPrec;
       }
@@ -5011,10 +5012,8 @@ static EDealRes fedScanNormalizeLocalTsLiteral(SNode* pNode, void* pContext) {
     return DEAL_RES_CONTINUE;
   }
 
-  pValue->datum.i = convertTimePrecision(pValue->datum.i, srcPrecision, dstPrecision);
-  *(int64_t*)&pValue->typeData = pValue->datum.i;
-  pValue->node.resType.precision = dstPrecision;
   pCol->node.resType.precision = dstPrecision;
+  pOp->flag |= OPERATOR_FLAG_TIMESTAMP_COMPARE;
   return DEAL_RES_CONTINUE;
 }
 

@@ -17604,10 +17604,15 @@ int32_t stTriggerTaskDeploy(SStreamTriggerTask *pTask, SStreamTriggerDeployMsg *
       pInterval->offsetUnit = pPeriod->offsetUnit;
       pInterval->precision = TSDB_TIME_PRECISION_NANO;
       pInterval->interval = 0;
-      pInterval->sliding = IS_CALENDAR_TIME_DURATION(pPeriod->periodUnit)
-                               ? pPeriod->period
-                               : convertTimePrecision(pPeriod->period, pPeriod->precision, TSDB_TIME_PRECISION_NANO);
-      pInterval->offset = convertTimePrecision(pPeriod->offset, pPeriod->precision, TSDB_TIME_PRECISION_NANO);
+      pInterval->sliding = pPeriod->period;
+      if (!IS_CALENDAR_TIME_DURATION(pPeriod->periodUnit)) {
+        code = convertTimePrecisionChecked(pPeriod->period, pPeriod->precision, TSDB_TIME_PRECISION_NANO,
+                                           &pInterval->sliding);
+        QUERY_CHECK_CODE(code, lino, _end);
+      }
+      code = convertTimePrecisionChecked(pPeriod->offset, pPeriod->precision, TSDB_TIME_PRECISION_NANO,
+                                         &pInterval->offset);
+      QUERY_CHECK_CODE(code, lino, _end);
       pInterval->timeRange = (STimeWindow){.skey = INT64_MIN, .ekey = INT64_MIN};
       break;
     }
@@ -41270,11 +41275,23 @@ static int32_t stRealtimeContextFilterExtCalcBlock(SSTriggerRealtimeContext *pCo
   QUERY_CHECK_CODE(code, lino, _end);
 
   for (int32_t srcRow = startIdx; srcRow < endIdx; ++srcRow) {
+    if (colDataIsNull_s(pTsCol, srcRow)) {
+      continue;
+    }
     TSKEY ts = *(TSKEY *)colDataGetData(pTsCol, srcRow);
     if (convertTsPrecision) {
-      ts = convertTimePrecision(ts, srcTsPrecision, dstTsPrecision);
-    }
-    if (ts < wstart || ts > wend) {
+      int32_t lowerComparison = 0;
+      int32_t upperComparison = 0;
+      code = compareTimestampPrecision(ts, srcTsPrecision, wstart, dstTsPrecision, &lowerComparison);
+      QUERY_CHECK_CODE(code, lino, _end);
+      code = compareTimestampPrecision(ts, srcTsPrecision, wend, dstTsPrecision, &upperComparison);
+      QUERY_CHECK_CODE(code, lino, _end);
+      if (lowerComparison < 0 || upperComparison > 0) {
+        continue;
+      }
+      code = convertTimePrecisionChecked(ts, srcTsPrecision, dstTsPrecision, &ts);
+      QUERY_CHECK_CODE(code, lino, _end);
+    } else if (ts < wstart || ts > wend) {
       continue;
     }
 

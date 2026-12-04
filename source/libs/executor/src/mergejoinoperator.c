@@ -879,7 +879,12 @@ int32_t mJoinProcessEqualGrp(SMJoinMergeCtx* pCtx, int64_t timestamp, bool lastB
   MJ_ERR_RET(mJoinBuildEqGroups(pJoin->probe, timestamp, NULL, true,
                                pCtx->jLimit >= 0));
   if (!lastBuildGrp) {
-    MJ_ERR_RET(mJoinRetrieveEqGrpRows(pJoin, pJoin->build, timestamp));
+    int64_t buildTimestamp = timestamp;
+    if (pJoin->probe->timePrecision != pJoin->build->timePrecision) {
+      MJ_ERR_RET(convertTimePrecisionChecked(timestamp, pJoin->probe->timePrecision,
+                                              pJoin->build->timePrecision, &buildTimestamp));
+    }
+    MJ_ERR_RET(mJoinRetrieveEqGrpRows(pJoin, pJoin->build, buildTimestamp));
     pCtx->lastEqTs = timestamp;
     pCtx->lastEqTsValid = true;
   } else {
@@ -924,7 +929,9 @@ int32_t mJoinProcessLowerGrp(SMJoinMergeCtx* pCtx, SMJoinTableCtx* pTb, SColumnI
   while (++pTb->blkRowIdx < pTb->blk->info.rows) {
     if (pCtx->jLimit >= 0 && colDataIsNull_s(pCol, pTb->blkRowIdx)) break;
     MJOIN_GET_TB_CUR_TS(pCol, *probeTs, pTb);
-    if (PROBE_TS_NMATCH(pCtx->ascTs, *probeTs, *buildTs)) {
+    int32_t comparison = 0;
+    MJ_ERR_RET(mJoinCompareTimeKeys(pCtx->pJoin, *probeTs, *buildTs, &comparison));
+    if (PROBE_TS_NMATCH(pCtx->ascTs, comparison, 0)) {
       pCtx->probeNEqGrp.endIdx = pTb->blkRowIdx;
       continue;
     }
@@ -1007,6 +1014,7 @@ static int32_t mJoinInitColsInfo(int32_t* colNum, int64_t* rowSize, SMJoinColInf
     (*pCols)[i].srcSlot = pColNode->slotId;
     (*pCols)[i].jsonData = TSDB_DATA_TYPE_JSON == pColNode->node.resType.type;
     (*pCols)[i].vardata = IS_VAR_DATA_TYPE(pColNode->node.resType.type);
+    (*pCols)[i].timestampKey = false;
     (*pCols)[i].bytes = pColNode->node.resType.bytes;
     if (pColNode->node.resType.bytes < 0 || *rowSize > INT64_MAX - pColNode->node.resType.bytes) {
       return TSDB_CODE_INVALID_PARA;
@@ -1018,9 +1026,21 @@ static int32_t mJoinInitColsInfo(int32_t* colNum, int64_t* rowSize, SMJoinColInf
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t mJoinInitKeyColsInfo(SMJoinTableCtx* pTable, SNodeList* pList, bool allocKeyBuf) {
+static int32_t mJoinInitKeyColsInfo(SMJoinTableCtx* pTable, SNodeList* pList, SNodeList* pPeerList, bool allocKeyBuf) {
   int64_t rowSize = 0;
   MJ_ERR_RET(mJoinInitColsInfo(&pTable->keyNum, &rowSize, &pTable->keyCols, pList));
+  for (int32_t index = 0; index < pTable->keyNum; ++index) {
+    SExprNode* left = (SExprNode*)nodesListGetNode(pList, index);
+    SExprNode* right = (SExprNode*)nodesListGetNode(pPeerList, index);
+    if (NULL == left || NULL == right) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    if (left->resType.type == TSDB_DATA_TYPE_TIMESTAMP && right->resType.type == TSDB_DATA_TYPE_TIMESTAMP &&
+        left->resType.precision != right->resType.precision) {
+      pTable->keyCols[index].timestampKey = true;
+      pTable->hasTimestampKeys = true;
+      rowSize += sizeof(STimestampKey) - pTable->keyCols[index].bytes;
+      allocKeyBuf = true;
+    }
+  }
 
   if (pTable->keyNum > 1 || allocKeyBuf) {
     if (rowSize > 1) {
@@ -1207,6 +1227,7 @@ static int32_t mJoinInitTableInfo(SMJoinOperatorInfo* pJoin, SSortMergeJoinPhysi
   MJ_ERR_RET(mJoinInitPrimKeyInfo(pTable, (0 == idx) ? pJoinNode->leftPrimSlotId : pJoinNode->rightPrimSlotId));
 
   MJ_ERR_RET(mJoinInitKeyColsInfo(pTable, (0 == idx) ? pJoinNode->pEqLeft : pJoinNode->pEqRight,
+                                  (0 == idx) ? pJoinNode->pEqRight : pJoinNode->pEqLeft,
                                   JOIN_TYPE_FULL == pJoin->joinType));
   MJ_ERR_RET(mJoinInitFinColsInfo(pTable, pJoinNode->pTargets));
 
@@ -1322,13 +1343,13 @@ static void mJoinCopyTimeNulls(SColumnInfoData* pOutput,
 }
 
 int32_t mJoinLaunchPrimExpr(SSDataBlock* pBlock, SMJoinTableCtx* pTable) {
-  if (NULL == pTable->primExpr) {
-    return TSDB_CODE_SUCCESS;
-  }
-
   SColumnInfoData* pPrimOut = taosArrayGet(pBlock->pDataBlock, pTable->primCtx.targetSlotId);
   if (NULL == pPrimOut) {
     return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+  pTable->timePrecision = pPrimOut->info.precision;
+  if (NULL == pTable->primExpr) {
+    return TSDB_CODE_SUCCESS;
   }
 
   SMJoinPrimExprCtx* pCtx = &pTable->primCtx;
@@ -1350,7 +1371,8 @@ int32_t mJoinLaunchPrimExpr(SSDataBlock* pBlock, SMJoinTableCtx* pTable) {
       int8_t tgtPrec = pCtx->targetPrec;
       for (int32_t i = 0; i < pBlock->info.rows; ++i) {
         if (colDataIsNull_s(pPrimIn, i)) continue;
-        ((int64_t*)pPrimOut->pData)[i] = convertTimePrecision(((int64_t*)pPrimIn->pData)[i], srcPrec, tgtPrec);
+        MJ_ERR_RET(convertTimePrecisionChecked(((int64_t*)pPrimIn->pData)[i], srcPrec, tgtPrec,
+                                                &((int64_t*)pPrimOut->pData)[i]));
       }
       qDebug("merge join timestamp scale: tableType=%s rows=%d "
              "srcSlot=%d targetSlot=%d srcPrec=%d tgtPrec=%d",
@@ -1376,7 +1398,7 @@ int32_t mJoinLaunchPrimExpr(SSDataBlock* pBlock, SMJoinTableCtx* pTable) {
           if (colDataIsNull_s(pPrimIn, i)) continue;
           int64_t ts = ((int64_t*)pPrimIn->pData)[i];
           if (srcPrec != pCtx->precision) {
-            ts = convertTimePrecision(ts, srcPrec, pCtx->precision);
+            MJ_ERR_RET(convertTimePrecisionChecked(ts, srcPrec, pCtx->precision, &ts));
           }
           ((int64_t*)pPrimOut->pData)[i] = taosTimeTruncateIANA(ts, pCtx->truncateUnit,
                                                                 pCtx->fdow, pCtx->precision, pCtx->tz);
@@ -1390,7 +1412,7 @@ int32_t mJoinLaunchPrimExpr(SSDataBlock* pBlock, SMJoinTableCtx* pTable) {
             if (colDataIsNull_s(pPrimIn, i)) continue;
             int64_t ts = ((int64_t*)pPrimIn->pData)[i];
             if (srcPrec != pCtx->precision) {
-              ts = convertTimePrecision(ts, srcPrec, pCtx->precision);
+              MJ_ERR_RET(convertTimePrecisionChecked(ts, srcPrec, pCtx->precision, &ts));
             }
             int64_t rem = (ts + pCtx->timezoneUnit - weekShift) % pCtx->truncateUnit;
             if (rem < 0) rem += pCtx->truncateUnit;
@@ -1401,7 +1423,7 @@ int32_t mJoinLaunchPrimExpr(SSDataBlock* pBlock, SMJoinTableCtx* pTable) {
             if (colDataIsNull_s(pPrimIn, i)) continue;
             int64_t ts = ((int64_t*)pPrimIn->pData)[i];
             if (srcPrec != pCtx->precision) {
-              ts = convertTimePrecision(ts, srcPrec, pCtx->precision);
+              MJ_ERR_RET(convertTimePrecisionChecked(ts, srcPrec, pCtx->precision, &ts));
             }
             ((int64_t*)pPrimOut->pData)[i] = ts / pCtx->truncateUnit * pCtx->truncateUnit;
           }
@@ -1423,6 +1445,11 @@ int32_t mJoinLaunchPrimExpr(SSDataBlock* pBlock, SMJoinTableCtx* pTable) {
   }
 
   return TSDB_CODE_SUCCESS;
+}
+
+int32_t mJoinCompareTimeKeys(SMJoinOperatorInfo* pJoin, int64_t probeTs, int64_t buildTs, int32_t* result) {
+  return compareTimestampPrecision(probeTs, pJoin->probe->timePrecision,
+                                    buildTs, pJoin->build->timePrecision, result);
 }
 
 // Propagate downstream errors so they cannot be mistaken for exhaustion.
@@ -1815,11 +1842,58 @@ int32_t mJoinSetKeyColsData(SSDataBlock* pBlock, SMJoinTableCtx* pTable) {
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t mJoinCopyTimestampKeysToBuf(SMJoinTableCtx* pTable, int32_t rowIdx, size_t* pBufLen,
+                                          bool* pNullKey) {
+  size_t length = 0;
+  for (int32_t index = 0; index < pTable->keyNum; ++index) {
+    SMJoinColInfo* pKey = &pTable->keyCols[index];
+    if (colDataIsNull_s(pKey->colData, rowIdx)) {
+      *pNullKey = true;
+      return TSDB_CODE_SUCCESS;
+    }
+    const char* data = pKey->vardata || pKey->jsonData ? pKey->data + pKey->offset[rowIdx]
+                                                      : pKey->data + pKey->bytes * rowIdx;
+    length += pKey->jsonData ? getJsonValueLen(data) :
+              (pKey->vardata ? varDataTLen(data) : (pKey->timestampKey ? sizeof(STimestampKey) : pKey->bytes));
+  }
+  if (length > pTable->keyBufCap) {
+    char* buffer = taosMemoryRealloc(pTable->keyBuf, length);
+    if (NULL == buffer) return terrno;
+    pTable->keyBuf = buffer;
+    pTable->keyBufCap = length;
+  }
+  size_t offset = 0;
+  for (int32_t index = 0; index < pTable->keyNum; ++index) {
+    SMJoinColInfo* pKey = &pTable->keyCols[index];
+    const char* data = pKey->vardata || pKey->jsonData ? pKey->data + pKey->offset[rowIdx]
+                                                      : pKey->data + pKey->bytes * rowIdx;
+    if (pKey->timestampKey) {
+      int64_t timestamp = 0;
+      STimestampKey key = {0};
+      TAOS_MEMCPY(&timestamp, data, sizeof(timestamp));
+      MJ_ERR_RET(makeTimestampKey(timestamp, pKey->colData->info.precision, &key));
+      TAOS_MEMCPY(pTable->keyBuf + offset, &key, sizeof(key));
+      offset += sizeof(key);
+    } else {
+      size_t bytes = pKey->jsonData ? getJsonValueLen(data) : (pKey->vardata ? varDataTLen(data) : pKey->bytes);
+      TAOS_MEMCPY(pTable->keyBuf + offset, data, bytes);
+      offset += bytes;
+    }
+  }
+  pTable->keyData = pTable->keyBuf;
+  if (NULL != pBufLen) *pBufLen = offset;
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t mJoinCopyKeyColsDataToBuf(SMJoinTableCtx* pTable, int32_t rowIdx, size_t* pBufLen, bool* pNullKey) {
   char*  pData = NULL;
   size_t bufLen = 0;
 
   *pNullKey = false;
+
+  if (pTable->hasTimestampKeys) {
+    return mJoinCopyTimestampKeysToBuf(pTable, rowIdx, pBufLen, pNullKey);
+  }
 
   if (1 == pTable->keyNum) {
     if (colDataIsNull_s(pTable->keyCols[0].colData, rowIdx)) {

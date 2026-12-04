@@ -73,6 +73,7 @@ typedef struct SMJoinColInfo {
   int32_t  dstSlot;
   bool     jsonData;
   bool     vardata;
+  bool     timestampKey;
   int32_t* offset;
   int32_t  bytes;
   char*    data;
@@ -124,6 +125,7 @@ typedef struct SMJoinTableCtx {
   bool               dsFetchDone;
   SNode*             primExpr;
   SMJoinPrimExprCtx  primCtx;
+  int8_t            timePrecision;
   SExprSupp          primExprSupp;
   SExecTaskInfo*     taskInfo;
 
@@ -144,6 +146,7 @@ typedef struct SMJoinTableCtx {
   SMJoinColInfo*     keyCols;
   char*              keyBuf;
   size_t             keyBufCap;
+  bool               hasTimestampKeys;
   char*              keyData;
 
   bool               newBlk;
@@ -517,6 +520,7 @@ int32_t mJoinProcessGreaterGrp(SMJoinMergeCtx* pCtx, SMJoinTableCtx* pTb, SColum
 int32_t mJoinFilterAndKeepSingleRow(SSDataBlock* pBlock, SFilterInfo* pFilterInfo, SExecTaskInfo* pTaskInfo);
 int32_t mJoinFilterAndNoKeepRows(SSDataBlock* pBlock, SFilterInfo* pFilterInfo, SExecTaskInfo* pTaskInfo);
 int32_t mJoinBuildEqGrp(SMJoinTableCtx* pTable, int64_t timestamp, bool* wholeBlk, SMJoinGrpRows* pGrp);
+int32_t mJoinCompareTimeKeys(SMJoinOperatorInfo* pJoin, int64_t probeTs, int64_t buildTs, int32_t* result);
 
 
 #ifdef __cplusplus

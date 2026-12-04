@@ -2578,6 +2578,24 @@ class TestFq04TimezonePrecision(FederatedQueryVersionedMixin):
             " (TIMESTAMP '2024-01-01 08:00:00.000000', 1)",
             "INSERT INTO PK_DT VALUES "
             " (TIMESTAMP '2024-01-02 08:00:00.000000', 2)",
+            "BEGIN EXECUTE IMMEDIATE 'DROP TABLE PRECISION_US'; EXCEPTION WHEN OTHERS THEN NULL; END;",
+            "BEGIN EXECUTE IMMEDIATE 'DROP TABLE PRECISION_NS'; EXCEPTION WHEN OTHERS THEN NULL; END;",
+            "CREATE TABLE PRECISION_US (ID NUMBER(10,0), TS TIMESTAMP(6), TZ TIMESTAMP(6) WITH TIME ZONE)",
+            "CREATE TABLE PRECISION_NS (ID NUMBER(10,0), TS TIMESTAMP(9), TZ TIMESTAMP(9) WITH TIME ZONE)",
+            "INSERT INTO PRECISION_US VALUES (1, TIMESTAMP '1600-01-01 00:00:00.123456',"
+            " TIMESTAMP '1600-01-01 00:00:00.123456 +00:00')",
+            "INSERT INTO PRECISION_US VALUES (2, TIMESTAMP '2300-01-01 00:00:00.654321',"
+            " TIMESTAMP '2300-01-01 00:00:00.654321 +00:00')",
+            "INSERT INTO PRECISION_US VALUES (3, TIMESTAMP '9999-01-01 00:00:00.999999',"
+            " TIMESTAMP '9999-01-01 00:00:00.999999 +00:00')",
+            "INSERT INTO PRECISION_NS VALUES (1, TIMESTAMP '1677-09-21 00:12:43.145224192',"
+            " TIMESTAMP '1677-09-21 00:12:43.145224192 +00:00')",
+            "INSERT INTO PRECISION_NS VALUES (2, TIMESTAMP '2262-04-11 23:47:16.854775807',"
+            " TIMESTAMP '2262-04-11 23:47:16.854775807 +00:00')",
+            "INSERT INTO PRECISION_NS VALUES (3, TIMESTAMP '1677-09-21 00:12:43.145224191',"
+            " TIMESTAMP '1677-09-21 00:12:43.145224191 +00:00')",
+            "INSERT INTO PRECISION_NS VALUES (4, TIMESTAMP '2262-04-11 23:47:16.854775808',"
+            " TIMESTAMP '2262-04-11 23:47:16.854775808 +00:00')",
             "COMMIT",
         ])
         self._cleanup_src(self._O_SRC)
@@ -2678,11 +2696,35 @@ class TestFq04TimezonePrecision(FederatedQueryVersionedMixin):
                 f"ORDER BY `TS`")
             tdSql.checkRows(1)
             tdSql.checkData(0, 0, 1)
+            self._reset_td_session("UTC")
+            epoch = _dt_mod.datetime(1970, 1, 1)
+            for row_id, wallclock in enumerate(("1600-01-01 00:00:00.123456",
+                                                "2300-01-01 00:00:00.654321",
+                                                "9999-01-01 00:00:00.999999"), 1):
+                delta = _dt_mod.datetime.fromisoformat(wallclock) - epoch
+                expected = (delta.days * 86400 + delta.seconds) * 1000000 + delta.microseconds
+                tdSql.query(f"SELECT CAST(`TS` AS BIGINT), CAST(`TZ` AS BIGINT) "
+                            f"FROM {self._O_SRC}.`PRECISION_US` WHERE `ID`={row_id}")
+                tdSql.checkRows(1)
+                tdSql.checkData(0, 0, expected)
+                tdSql.checkData(0, 1, expected)
+            for row_id, expected in ((1, -(1 << 63)), (2, (1 << 63) - 1)):
+                tdSql.query(f"SELECT CAST(`TS` AS BIGINT), CAST(`TZ` AS BIGINT) "
+                            f"FROM {self._O_SRC}.`PRECISION_NS` WHERE `ID`={row_id}")
+                tdSql.checkRows(1)
+                tdSql.checkData(0, 0, expected)
+                tdSql.checkData(0, 1, expected)
+            for row_id in (3, 4):
+                for column in ("TS", "TZ"):
+                    tdSql.error(f"SELECT CAST(`{column}` AS BIGINT) FROM {self._O_SRC}.`PRECISION_NS` "
+                                f"WHERE `ID`={row_id}", expectedErrno=0x0112)
         finally:
             self._cleanup_src(self._O_SRC)
             try:
                 ExtSrcEnv.oracle_drop_table_cfg(self._oracle_cfg(), "TS_TYPES")
                 ExtSrcEnv.oracle_drop_table_cfg(self._oracle_cfg(), "PK_DT")
+                ExtSrcEnv.oracle_drop_table_cfg(self._oracle_cfg(), "PRECISION_US")
+                ExtSrcEnv.oracle_drop_table_cfg(self._oracle_cfg(), "PRECISION_NS")
             except Exception:
                 pass
             tdSql.execute(f"DROP DATABASE IF EXISTS {self._O_REF_DB}")

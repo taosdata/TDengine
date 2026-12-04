@@ -1084,7 +1084,10 @@ static int32_t extNormalizeTimestampBlockPrecision(int8_t fallbackPrecision, SSD
           continue;
         }
         int64_t *pTs = (int64_t *)colDataGetNumData(pCol, r);
-        *pTs = convertTimePrecision(*pTs, srcPrecision, targetPrecision);
+        int32_t code = convertTimePrecisionChecked(*pTs, srcPrecision, targetPrecision, pTs);
+        if (code != TSDB_CODE_SUCCESS) {
+          return code;
+        }
       }
       stDebug("ext: normalized timestamp column phase:%s col:%d rows:%" PRId64
               " precision:%d->%d",
@@ -5046,8 +5049,12 @@ static int32_t influxAccumBlockCb(SSDataBlock *pBlk, void *pCtx) {
 
     int8_t sourcePrecision = extIsValidTimePrecision(pTsCol->info.precision)
                                  ? pTsCol->info.precision : TSDB_TIME_PRECISION_NANO;
-    int64_t ts = convertTimePrecision(*(int64_t *)colDataGetData(pTsCol, r),
-                                      sourcePrecision, pACtx->pInfo->spec.precision);
+    int64_t ts = 0;
+    code = convertTimePrecisionChecked(*(int64_t *)colDataGetData(pTsCol, r),
+                                       sourcePrecision, pACtx->pInfo->spec.precision, &ts);
+    if (code != TSDB_CODE_SUCCESS) {
+      goto _exit;
+    }
     if (ts < pACtx->pAgg[slot].skey) {
       pACtx->pAgg[slot].skey = ts;
     }

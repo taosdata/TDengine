@@ -1888,12 +1888,9 @@ RESULT
       Output: columns=3 width=24
       Output: Ignore Group Id: true
       Merge ResBlocks: True
-   -> Inner Join (columns=5 width=65673 input_order=asc algo=Merge)
-         Output: columns=5 width=65673
-         Join Prim Cond: (__timestamp_scale(`fq_exp_mysql`.`m`.`time`, 2) = `fq_exp_influx`.`p`.`time`)
-         Left Equal Cond: `m`.`region`
-         Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_mysql`.`m`.`region` = `fq_exp_influx`.`p`.`region`)
+   -> Inner Join (columns=6 width=65681 input_order=asc algo=Hash)
+         Output: columns=6 width=65681
+         Join Full Cond: ((`fq_exp_mysql`.`m`.`time` = `fq_exp_influx`.`p`.`time`) AND (`fq_exp_mysql`.`m`.`region` = `fq_exp_influx`.`p`.`region`))
       -> Federated Scan on fq_exp_mysql.sensor (mysql) (width=146)
             Output: columns=3 width=146
             Source: 127.0.0.1:13306 user=root
@@ -1910,12 +1907,9 @@ RESULT
       Output: columns=3 width=24
       Output: Ignore Group Id: true
       Merge ResBlocks: True
-   -> Inner Join (columns=5 width=131062 input_order=asc algo=Merge)
-         Output: columns=5 width=131062
-         Join Prim Cond: (__timestamp_scale(`fq_exp_pg`.`m`.`time`, 2) = `fq_exp_influx`.`p`.`time`)
-         Left Equal Cond: `m`.`region`
-         Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_pg`.`m`.`region` = `fq_exp_influx`.`p`.`region`)
+   -> Inner Join (columns=6 width=131070 input_order=asc algo=Hash)
+         Output: columns=6 width=131070
+         Join Full Cond: ((`fq_exp_pg`.`m`.`time` = `fq_exp_influx`.`p`.`time`) AND (`fq_exp_pg`.`m`.`region` = `fq_exp_influx`.`p`.`region`))
       -> Federated Scan on fq_exp_pg.sensor (postgresql) (width=65535)
             Output: columns=3 width=65535
             Source: 127.0.0.1:15434 user=postgres
@@ -6084,12 +6078,9 @@ RESULT
       Output: columns=2 width=16
       Output: Ignore Group Id: true
       Merge ResBlocks: True
-   -> Inner Join (columns=4 width=65665 input_order=asc algo=Merge)
-         Output: columns=4 width=65665
-         Join Prim Cond: (__timestamp_scale(`fq_exp_mysql`.`m`.`time`, 2) = `fq_exp_influx`.`p`.`time`)
-         Left Equal Cond: `m`.`region`
-         Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_mysql`.`m`.`region` = `fq_exp_influx`.`p`.`region`)
+   -> Inner Join (columns=6 width=65681 input_order=asc algo=Hash)
+         Output: columns=6 width=65681
+         Join Full Cond: ((`fq_exp_mysql`.`m`.`time` = `fq_exp_influx`.`p`.`time`) AND (`fq_exp_mysql`.`m`.`region` = `fq_exp_influx`.`p`.`region`))
       -> Federated Scan on fq_exp_mysql.sensor (mysql) (width=146)
             Output: columns=3 width=146
             Source: 127.0.0.1:13306 user=root
@@ -6106,12 +6097,9 @@ RESULT
       Output: columns=2 width=16
       Output: Ignore Group Id: true
       Merge ResBlocks: True
-   -> Inner Join (columns=4 width=131054 input_order=asc algo=Merge)
-         Output: columns=4 width=131054
-         Join Prim Cond: (__timestamp_scale(`fq_exp_pg`.`m`.`time`, 2) = `fq_exp_influx`.`p`.`time`)
-         Left Equal Cond: `m`.`region`
-         Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_pg`.`m`.`region` = `fq_exp_influx`.`p`.`region`)
+   -> Inner Join (columns=6 width=131070 input_order=asc algo=Hash)
+         Output: columns=6 width=131070
+         Join Full Cond: ((`fq_exp_pg`.`m`.`time` = `fq_exp_influx`.`p`.`time`) AND (`fq_exp_pg`.`m`.`region` = `fq_exp_influx`.`p`.`region`))
       -> Federated Scan on fq_exp_pg.sensor (postgresql) (width=65535)
             Output: columns=3 width=65535
             Source: 127.0.0.1:15434 user=postgres
@@ -6146,12 +6134,9 @@ SQL: select csum(m.voltage), p.current from fq_exp_mysql.sensor m join fq_exp_in
 RESULT
 -> Indefinite Rows Function (functions=2 width=16)
       Output: columns=2 width=16
-   -> Inner Join (columns=5 width=65673 input_order=asc algo=Merge)
-         Output: columns=5 width=65673
-         Join Prim Cond: (__timestamp_scale(`fq_exp_mysql`.`m`.`time`, 2) = `fq_exp_influx`.`p`.`time`)
-         Left Equal Cond: `m`.`region`
-         Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_mysql`.`m`.`region` = `fq_exp_influx`.`p`.`region`)
+   -> Inner Join (columns=6 width=65681 input_order=asc algo=Hash)
+         Output: columns=6 width=65681
+         Join Full Cond: ((`fq_exp_mysql`.`m`.`time` = `fq_exp_influx`.`p`.`time`) AND (`fq_exp_mysql`.`m`.`region` = `fq_exp_influx`.`p`.`region`))
       -> Federated Scan on fq_exp_mysql.sensor (mysql) (width=146)
             Output: columns=3 width=146
             Source: 127.0.0.1:13306 user=root
@@ -6166,12 +6151,9 @@ SQL: select csum(m.voltage), p.current from fq_exp_pg.sensor m join fq_exp_influ
 RESULT
 -> Indefinite Rows Function (functions=2 width=16)
       Output: columns=2 width=16
-   -> Inner Join (columns=5 width=131062 input_order=asc algo=Merge)
-         Output: columns=5 width=131062
-         Join Prim Cond: (__timestamp_scale(`fq_exp_pg`.`m`.`time`, 2) = `fq_exp_influx`.`p`.`time`)
-         Left Equal Cond: `m`.`region`
-         Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_pg`.`m`.`region` = `fq_exp_influx`.`p`.`region`)
+   -> Inner Join (columns=6 width=131070 input_order=asc algo=Hash)
+         Output: columns=6 width=131070
+         Join Full Cond: ((`fq_exp_pg`.`m`.`time` = `fq_exp_influx`.`p`.`time`) AND (`fq_exp_pg`.`m`.`region` = `fq_exp_influx`.`p`.`region`))
       -> Federated Scan on fq_exp_pg.sensor (postgresql) (width=65535)
             Output: columns=3 width=65535
             Source: 127.0.0.1:15434 user=postgres
@@ -6209,11 +6191,10 @@ RESULT
       Output: columns=2 width=16
       Output: Ignore Group Id: true
       Merge ResBlocks: True
-   -> Inner Join (columns=2 width=16 input_order=asc algo=Merge)
+   -> Inner Join (columns=2 width=16 input_order=asc algo=Hash)
          Output: columns=2 width=16
-         Filter: conditions=((`fq_exp_mysql`.`m`.`voltage` > 2.190000e+02) AND (`fq_exp_influx`.`p`.`current` > 1.000000e+00))
-         Join Prim Cond: (__timestamp_scale(`fq_exp_mysql`.`m`.`time`, 2) = `fq_exp_influx`.`p`.`time`)
-         Join Full Cond: (`fq_exp_mysql`.`m`.`region` = `fq_exp_influx`.`p`.`region`)
+         Filter: ((`fq_exp_mysql`.`m`.`voltage` > 2.190000e+02) AND (`fq_exp_influx`.`p`.`current` > 1.000000e+00))
+         Join Full Cond: ((`fq_exp_mysql`.`m`.`time` = `fq_exp_influx`.`p`.`time`) AND (`fq_exp_mysql`.`m`.`region` = `fq_exp_influx`.`p`.`region`))
       -> Federated Scan on fq_exp_mysql.sensor (mysql) (width=146)
             Output: columns=3 width=146
             Source: 127.0.0.1:13306 user=root
@@ -6230,11 +6211,10 @@ RESULT
       Output: columns=2 width=16
       Output: Ignore Group Id: true
       Merge ResBlocks: True
-   -> Inner Join (columns=2 width=16 input_order=asc algo=Merge)
+   -> Inner Join (columns=2 width=16 input_order=asc algo=Hash)
          Output: columns=2 width=16
-         Filter: conditions=((`fq_exp_pg`.`m`.`voltage` > 2.190000e+02) AND (`fq_exp_influx`.`p`.`current` > 1.000000e+00))
-         Join Prim Cond: (__timestamp_scale(`fq_exp_pg`.`m`.`time`, 2) = `fq_exp_influx`.`p`.`time`)
-         Join Full Cond: (`fq_exp_pg`.`m`.`region` = `fq_exp_influx`.`p`.`region`)
+         Filter: ((`fq_exp_pg`.`m`.`voltage` > 2.190000e+02) AND (`fq_exp_influx`.`p`.`current` > 1.000000e+00))
+         Join Full Cond: ((`fq_exp_pg`.`m`.`time` = `fq_exp_influx`.`p`.`time`) AND (`fq_exp_pg`.`m`.`region` = `fq_exp_influx`.`p`.`region`))
       -> Federated Scan on fq_exp_pg.sensor (postgresql) (width=65535)
             Output: columns=3 width=65535
             Source: 127.0.0.1:15434 user=postgres
@@ -32779,12 +32759,9 @@ RESULT
       Output: columns=3 width=20
       Output: Ignore Group Id: true
       Merge ResBlocks: True
-   -> Inner Join (columns=5 width=65669 input_order=asc algo=Merge)
-         Output: columns=5 width=65669
-         Join Prim Cond: (`fq_exp_influx`.`m`.`time` = __timestamp_scale(`fq_exp_sqlserver`.`p`.`time`, 2))
-         Left Equal Cond: `m`.`region`
-         Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_influx`.`m`.`region` = `fq_exp_sqlserver`.`p`.`region`)
+   -> Inner Join (columns=6 width=65677 input_order=asc algo=Hash)
+         Output: columns=6 width=65677
+         Join Full Cond: ((`fq_exp_influx`.`m`.`time` = `fq_exp_sqlserver`.`p`.`time`) AND (`fq_exp_influx`.`m`.`region` = `fq_exp_sqlserver`.`p`.`region`))
       -> Federated Scan on fq_exp_influx.sensor (influxdb) (width=65535)
             Output: columns=3 width=65535
             Source: 127.0.0.1:18086 user=u
@@ -33967,12 +33944,9 @@ RESULT
       Output: columns=2 width=12
       Output: Ignore Group Id: true
       Merge ResBlocks: True
-   -> Inner Join (columns=4 width=65661 input_order=asc algo=Merge)
-         Output: columns=4 width=65661
-         Join Prim Cond: (`fq_exp_influx`.`m`.`time` = __timestamp_scale(`fq_exp_sqlserver`.`p`.`time`, 2))
-         Left Equal Cond: `m`.`region`
-         Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_influx`.`m`.`region` = `fq_exp_sqlserver`.`p`.`region`)
+   -> Inner Join (columns=6 width=65677 input_order=asc algo=Hash)
+         Output: columns=6 width=65677
+         Join Full Cond: ((`fq_exp_influx`.`m`.`time` = `fq_exp_sqlserver`.`p`.`time`) AND (`fq_exp_influx`.`m`.`region` = `fq_exp_sqlserver`.`p`.`region`))
       -> Federated Scan on fq_exp_influx.sensor (influxdb) (width=65535)
             Output: columns=3 width=65535
             Source: 127.0.0.1:18086 user=u
@@ -34049,12 +34023,9 @@ SQL: select csum(m.voltage), p.current from fq_exp_influx.sensor m join fq_exp_s
 RESULT
 -> Indefinite Rows Function (functions=2 width=12)
       Output: columns=2 width=12
-   -> Inner Join (columns=5 width=65669 input_order=asc algo=Merge)
-         Output: columns=5 width=65669
-         Join Prim Cond: (`fq_exp_influx`.`m`.`time` = __timestamp_scale(`fq_exp_sqlserver`.`p`.`time`, 2))
-         Left Equal Cond: `m`.`region`
-         Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_influx`.`m`.`region` = `fq_exp_sqlserver`.`p`.`region`)
+   -> Inner Join (columns=6 width=65677 input_order=asc algo=Hash)
+         Output: columns=6 width=65677
+         Join Full Cond: ((`fq_exp_influx`.`m`.`time` = `fq_exp_sqlserver`.`p`.`time`) AND (`fq_exp_influx`.`m`.`region` = `fq_exp_sqlserver`.`p`.`region`))
       -> Federated Scan on fq_exp_influx.sensor (influxdb) (width=65535)
             Output: columns=3 width=65535
             Source: 127.0.0.1:18086 user=u
@@ -34133,11 +34104,10 @@ RESULT
       Output: columns=2 width=12
       Output: Ignore Group Id: true
       Merge ResBlocks: True
-   -> Inner Join (columns=2 width=12 input_order=asc algo=Merge)
+   -> Inner Join (columns=2 width=12 input_order=asc algo=Hash)
          Output: columns=2 width=12
-         Filter: conditions=((`fq_exp_influx`.`m`.`voltage` > 2.190000e+02) AND (`fq_exp_sqlserver`.`p`.`current` > 1.000000e+00))
-         Join Prim Cond: (`fq_exp_influx`.`m`.`time` = __timestamp_scale(`fq_exp_sqlserver`.`p`.`time`, 2))
-         Join Full Cond: (`fq_exp_influx`.`m`.`region` = `fq_exp_sqlserver`.`p`.`region`)
+         Filter: ((`fq_exp_influx`.`m`.`voltage` > 2.190000e+02) AND (`fq_exp_sqlserver`.`p`.`current` > 1.000000e+00))
+         Join Full Cond: ((`fq_exp_influx`.`m`.`time` = `fq_exp_sqlserver`.`p`.`time`) AND (`fq_exp_influx`.`m`.`region` = `fq_exp_sqlserver`.`p`.`region`))
       -> Federated Scan on fq_exp_influx.sensor (influxdb) (width=65535)
             Output: columns=3 width=65535
             Source: 127.0.0.1:18086 user=u
@@ -38606,12 +38576,9 @@ RESULT
       Output: columns=3 width=20
       Output: Ignore Group Id: true
       Merge ResBlocks: True
-   -> Inner Join (columns=5 width=65669 input_order=asc algo=Merge)
-         Output: columns=5 width=65669
-         Join Prim Cond: (`fq_exp_influx`.`m`.`time` = __timestamp_scale(`fq_exp_oracle`.`p`.`time`, 2))
-         Left Equal Cond: `m`.`region`
-         Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_influx`.`m`.`region` = `fq_exp_oracle`.`p`.`region`)
+   -> Inner Join (columns=6 width=65677 input_order=asc algo=Hash)
+         Output: columns=6 width=65677
+         Join Full Cond: ((`fq_exp_influx`.`m`.`time` = `fq_exp_oracle`.`p`.`time`) AND (`fq_exp_influx`.`m`.`region` = `fq_exp_oracle`.`p`.`region`))
       -> Federated Scan on fq_exp_influx.sensor (influxdb) (width=65535)
             Output: columns=3 width=65535
             Source: 127.0.0.1:18086 user=u
@@ -40124,12 +40091,9 @@ RESULT
       Output: columns=2 width=12
       Output: Ignore Group Id: true
       Merge ResBlocks: True
-   -> Inner Join (columns=4 width=65661 input_order=asc algo=Merge)
-         Output: columns=4 width=65661
-         Join Prim Cond: (`fq_exp_influx`.`m`.`time` = __timestamp_scale(`fq_exp_oracle`.`p`.`time`, 2))
-         Left Equal Cond: `m`.`region`
-         Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_influx`.`m`.`region` = `fq_exp_oracle`.`p`.`region`)
+   -> Inner Join (columns=6 width=65677 input_order=asc algo=Hash)
+         Output: columns=6 width=65677
+         Join Full Cond: ((`fq_exp_influx`.`m`.`time` = `fq_exp_oracle`.`p`.`time`) AND (`fq_exp_influx`.`m`.`region` = `fq_exp_oracle`.`p`.`region`))
       -> Federated Scan on fq_exp_influx.sensor (influxdb) (width=65535)
             Output: columns=3 width=65535
             Source: 127.0.0.1:18086 user=u
@@ -40184,12 +40148,9 @@ SQL: select csum(m.voltage), p.current from fq_exp_influx.sensor m join fq_exp_o
 RESULT
 -> Indefinite Rows Function (functions=2 width=12)
       Output: columns=2 width=12
-   -> Inner Join (columns=5 width=65669 input_order=asc algo=Merge)
-         Output: columns=5 width=65669
-         Join Prim Cond: (`fq_exp_influx`.`m`.`time` = __timestamp_scale(`fq_exp_oracle`.`p`.`time`, 2))
-         Left Equal Cond: `m`.`region`
-         Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_influx`.`m`.`region` = `fq_exp_oracle`.`p`.`region`)
+   -> Inner Join (columns=6 width=65677 input_order=asc algo=Hash)
+         Output: columns=6 width=65677
+         Join Full Cond: ((`fq_exp_influx`.`m`.`time` = `fq_exp_oracle`.`p`.`time`) AND (`fq_exp_influx`.`m`.`region` = `fq_exp_oracle`.`p`.`region`))
       -> Federated Scan on fq_exp_influx.sensor (influxdb) (width=65535)
             Output: columns=3 width=65535
             Source: 127.0.0.1:18086 user=u
@@ -40248,11 +40209,10 @@ RESULT
       Output: columns=2 width=12
       Output: Ignore Group Id: true
       Merge ResBlocks: True
-   -> Inner Join (columns=2 width=12 input_order=asc algo=Merge)
+   -> Inner Join (columns=2 width=12 input_order=asc algo=Hash)
          Output: columns=2 width=12
-         Filter: conditions=((`fq_exp_influx`.`m`.`voltage` > 2.190000e+02) AND (`fq_exp_oracle`.`p`.`current` > 1.000000e+00))
-         Join Prim Cond: (`fq_exp_influx`.`m`.`time` = __timestamp_scale(`fq_exp_oracle`.`p`.`time`, 2))
-         Join Full Cond: (`fq_exp_influx`.`m`.`region` = `fq_exp_oracle`.`p`.`region`)
+         Filter: ((`fq_exp_influx`.`m`.`voltage` > 2.190000e+02) AND (`fq_exp_oracle`.`p`.`current` > 1.000000e+00))
+         Join Full Cond: ((`fq_exp_influx`.`m`.`time` = `fq_exp_oracle`.`p`.`time`) AND (`fq_exp_influx`.`m`.`region` = `fq_exp_oracle`.`p`.`region`))
       -> Federated Scan on fq_exp_influx.sensor (influxdb) (width=65535)
             Output: columns=3 width=65535
             Source: 127.0.0.1:18086 user=u
