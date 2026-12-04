@@ -644,7 +644,7 @@ ALTER USER alice ADD HOST '192.168.1.0/24';
 
 Enterprise Edition enforces the following password constraints (Community Edition does not enforce these constraints):
 
-- Length: 8 to 128 characters
+- Length: 8 to 255 characters
 - Must contain at least three of the following categories: uppercase letters, lowercase letters, digits, and special characters (`! @ # $ % ^ & * ( ) - _ + = [ ] { } : ; > < ? | ~ , .`)
 - Must not be identical to the username
 - History check: constrained by `PASSWORD_REUSE_TIME` and `PASSWORD_REUSE_MAX`
