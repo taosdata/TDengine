@@ -309,8 +309,8 @@ TEST_F(PlanSysTableTest, licenseExemptSubplanScansOnlySysTables) {
       {"SELECT table_name FROM information_schema.ins_tables UNION ALL SELECT c2 FROM t1", true},
       {"SELECT * FROM t1 WHERE c2 IN (SELECT table_name FROM information_schema.ins_tables)", true},
       {"SELECT COUNT(*) FROM information_schema.ins_tables UNION ALL SELECT COUNT(*) FROM t1", true},
-      // The join turns the ins_tables scan into a table merge scan, so no subplan is exempt here.
-      {"SELECT a.table_name, b.c1 FROM information_schema.ins_tables a, t1 b", false},
+      // The Cartesian join keeps the system scan in a separate, license-exempt subplan.
+      {"SELECT a.table_name, b.c1 FROM information_schema.ins_tables a, t1 b", true},
       // User tables only: no subplan may be exempt, including merge subplans whose leaves are all exchanges.
       {"SELECT * FROM st1", false},
       {"SELECT COUNT(*) FROM st1", false},

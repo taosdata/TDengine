@@ -483,7 +483,7 @@ TEST_F(PlanJoinTest, orderedInnerJoinKeepsMergeWithSecondaryKey) {
   checkAlgo("SELECT a.ts, b.ts" + tables + joinCond, JOIN_ALGO_MERGE);
   checkAlgo("SELECT /*+ JOIN_ALGO(HASH) */ a.ts, b.ts" + tables + joinCond, JOIN_ALGO_HASH);
   checkAlgo("SELECT a.ts, b.ts FROM st1s1 a JOIN st1s2 b"
-            " ON a.ts = b.ts AND a.c1 + 1 = b.c1", JOIN_ALGO_HASH);
+            " ON a.ts = b.ts AND a.c1 + 1 = b.c1", JOIN_ALGO_MERGE);
   checkAlgo("SELECT a.ts, b.ts FROM st1s1 a LEFT JOIN st1s2 b" + joinCond, JOIN_ALGO_HASH);
   checkAlgo("SELECT a.ts, b.ts FROM st1s1 a FULL JOIN st1s2 b" + joinCond, JOIN_ALGO_HASH);
   checkAlgo("SELECT a.ts, b.ts FROM "
@@ -513,7 +513,7 @@ TEST_F(PlanJoinTest, hashJoinDoesNotMaterializeInputs) {
   }
   run("SELECT a.c1, b.c1 FROM st1s1 a JOIN st1s2 b ON a.tag1 = b.tag1");
   run("SELECT a.c1, b.c1 FROM st1 a JOIN st2 b ON a.c1 = b.c1");
-  run("SELECT a.c1, b.c1 FROM st1s1 a JOIN st1s2 b ON a.c1 + 1 = b.c1");
+  run("SELECT a.c1, b.c1 FROM st1s1 a JOIN st1s2 b ON CAST(a.c1 + 1 AS BIGINT) = b.c1");
   run("SELECT a.c1, b.c1, c.c1 FROM st1s1 a JOIN st1s2 b ON a.c1 = b.c1 "
       "JOIN st1s3 c ON b.c1 = c.c1");
 }
@@ -824,7 +824,7 @@ TEST_F(PlanJoinTest, nestedHashInputDoesNotInheritLeafOrder) {
       "(SELECT /*+ HASH_JOIN() */ a.ts, a.c1 FROM "
       "(SELECT * FROM stream_t2 ORDER BY ts DESC LIMIT 10) a JOIN "
       "(SELECT * FROM stream_t2 ORDER BY ts DESC LIMIT 10) b "
-      "ON a.c1 = 2 - b.c1) q";
+      "ON a.c1 = CAST(2 - b.c1 AS BIGINT)) q";
   const string peer =
       "(SELECT * FROM stream_t2 ORDER BY ts DESC LIMIT 10) c";
   for (bool right : {false, true}) {
@@ -871,7 +871,7 @@ TEST_F(PlanJoinTest, nestedHashInputBlocksStoredOrderFallback) {
     expectPhysiJoinDirectChildContract(pPlan);
   });
   for (const string order : {"ASC", "DESC"}) {
-    for (const string condition : {"a.ts = b.ts", "a.c1 = 2 - b.c1"}) {
+    for (const string condition : {"a.ts = b.ts", "a.c1 = CAST(2 - b.c1 AS BIGINT)"}) {
       const string input =
           "(SELECT /*+ HASH_JOIN() */ a.ts, a.c1 FROM "
           "(SELECT * FROM stream_t2 ORDER BY ts " + order +
@@ -891,7 +891,7 @@ TEST_F(PlanJoinTest, nestedHashInputBlocksStoredOrderFallback) {
       "q.c1, c.c1 FROM (SELECT /*+ HASH_JOIN() */ a.ts, a.c1 "
       "FROM ((SELECT * FROM stream_t2 ORDER BY ts ASC LIMIT 10) a "
       "LEFT ASOF JOIN stream_t2 b ON a.ts >= b.ts) "
-      "JOIN stream_t2 d ON a.c1 = 2 - d.c1) q "
+      "JOIN stream_t2 d ON a.c1 = CAST(2 - d.c1 AS BIGINT)) q "
       "LEFT JOIN stream_t2 c ON q.ts = c.ts";
   run("SELECT " + mixedInput);
   setLogicPlanCheck([](const SLogicNode* pRoot, bool optimized) {
@@ -1296,6 +1296,26 @@ TEST_F(PlanJoinTest, temporalJoinFederatedPrecision) {
       "WINDOW_OFFSET(0u, 0u)");
 #endif
 }
+
+#ifdef TD_ENTERPRISE
+TEST_F(PlanJoinTest, federatedFloatingJoinRetainsOnOnlyColumn) {
+  struct RestoreFlag {
+    bool value;
+    ~RestoreFlag() { tsFederatedQueryEnable = value; }
+  } restore{tsFederatedQueryEnable};
+  tsFederatedQueryEnable = true;
+  g_mockCatalogService->createExtSource("float_remote", EXT_SOURCE_MYSQL, "127.0.0.1", 1, "user", "db", "");
+  g_mockCatalogService->createExtTable("float_remote", "", "", "metrics",
+                                       {{"ts", TSDB_DATA_TYPE_TIMESTAMP, true, false, false, "datetime"},
+                                        {"f", TSDB_DATA_TYPE_DOUBLE, false, true, false, "double"}},
+                                       TSDB_TIME_PRECISION_MILLI);
+  useDb("root", "test");
+  for (const string suffix : {"", " WHERE l.c1 > 0"}) {
+    run("SELECT l.c1 FROM t1 l JOIN float_remote.metrics r ON l.c4 = r.f" + suffix);
+    EXPECT_EQ(1, countPlanNode("PhysiThetaJoin"));
+  }
+}
+#endif
 
 TEST_F(PlanJoinTest, temporalJoinFederatedFilteredOrder) {
 #ifndef TD_ENTERPRISE
@@ -2549,9 +2569,9 @@ TEST_F(PlanJoinTest, tbnameKeysStayOnJoinInputs) {
 TEST_F(PlanJoinTest, hashJoinExpressionSlotsKeepEvaluationType) {
   useDb("root", "test");
   runFullPlan("SELECT a.c1, b.c1 FROM st1 a JOIN st2 b "
-              "ON cast(a.c1 as bigint) = b.c1 + 1", checkPlanHashJoinInputs);
+              "ON a.c1 = cast(b.c1 + 1 as bigint)", checkPlanHashJoinInputs);
   runFullPlan("SELECT a.c1, b.c1 FROM st1 a JOIN st2 b "
-              "ON b.c1 + 1 = cast(a.c1 as bigint)", checkPlanHashJoinInputs);
+              "ON cast(b.c1 + 1 as bigint) = a.c1", checkPlanHashJoinInputs);
   runFullPlan("SELECT a.c1, b.c1 FROM (SELECT c1 FROM st1) a "
               "JOIN (SELECT c1 FROM st1) b ON b.c1 = a.c1", checkPlanHashJoinInputs);
 }
@@ -2616,6 +2636,48 @@ TEST_F(PlanJoinTest, StreamNestedOnOnlyColumnsBecomeCompositeKeys) {
     EXPECT_EQ(3, joins);
     EXPECT_EQ(2, composite);
   }
+}
+
+TEST_F(PlanJoinTest, rewrittenOuterJoinUsesOnlyTheExactHashKey) {
+  useDb("root", "test");
+  run("select l.c1,r.c1 from t1 l left join t1 r on l.c4=r.c5 where l.c1=r.c1");
+  ASSERT_EQ(1, countPlanNode("PhysiHashJoin"));
+  checkHashJoins([](const SHashJoinPhysiNode& join) {
+    EXPECT_EQ(JOIN_TYPE_INNER, join.joinType);
+    for (auto* keys : {join.pOnLeft, join.pOnRight}) {
+      ASSERT_EQ(1, LIST_LENGTH(keys));
+      auto* key = nodesListGetNode(keys, 0);
+      ASSERT_EQ(QUERY_NODE_COLUMN, nodeType(key));
+      EXPECT_STREQ("c1", reinterpret_cast<const SColumnNode*>(key)->colName);
+    }
+    ASSERT_NE(nullptr, join.pFullOnCond);
+    ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(join.pFullOnCond));
+    auto* residual = reinterpret_cast<const SOperatorNode*>(join.pFullOnCond);
+    EXPECT_EQ(OP_TYPE_EQUAL, residual->opType);
+    EXPECT_EQ(TSDB_DATA_TYPE_DOUBLE, reinterpret_cast<const SExprNode*>(residual->pLeft)->resType.type);
+    EXPECT_EQ(TSDB_DATA_TYPE_DOUBLE, reinterpret_cast<const SExprNode*>(residual->pRight)->resType.type);
+  });
+}
+
+TEST_F(PlanJoinTest, StreamFloatingEqualityRetainsWindowTimeKey) {
+  useDb("root", "stream_streamdb");
+  runCreateStream("create stream stream_streamdb.s_float interval(1s) sliding(1s) "
+                  "from stream_triggerdb.st1 partition by tbname into stream_outdb.stream_out as "
+                  "select a.ts, a.f from (select _twend ts, c4 f from stream_querydb.t1) a "
+                  "join (select _twend ts, c5 f from stream_querydb.t1) b "
+                  "on a.ts=b.ts and a.f=b.f");
+  int joins = 0;
+  checkHashJoins([&](const SHashJoinPhysiNode& join) {
+    ++joins;
+    EXPECT_TRUE(join.multiGroupJoin);
+    EXPECT_NE(nullptr, join.pFullOnCond);
+    for (auto* keys : {join.pOnLeft, join.pOnRight}) {
+      ASSERT_EQ(1, LIST_LENGTH(keys));
+      auto* key = reinterpret_cast<SExprNode*>(nodesListGetNode(keys, 0));
+      EXPECT_EQ(TSDB_DATA_TYPE_TIMESTAMP, key->resType.type);
+    }
+  });
+  EXPECT_EQ(1, joins);
 }
 
 TEST_F(PlanJoinTest, NestedOnOnlyTagAndColumnBecomeCompositeKeys) {
@@ -4667,4 +4729,121 @@ TEST_F(PlanJoinTest, nestedTemporalOverSubqueryJoin) {
   run("SELECT a.c1 FROM stream_t2 a LEFT WINDOW JOIN "
       "(SELECT b.ts, b.c1 FROM stream_t2 b JOIN stream_t2 c "
       "ON b.ts = c.ts) q WINDOW_TIME(a.c3, q.ts) WINDOW_OFFSET(-1s, 1s)");
+}
+
+TEST_F(PlanJoinTest, thetaFloatSortWindowSelection) {
+  useDb("root", "test");
+
+  auto checkThetaSortKeys = [&](const string& sql, bool expectTheta, bool expectSortKeys, uint8_t expectLeftType = 0,
+                                uint8_t expectRightType = 0, bool expectRewrittenInner = false) {
+    SCOPED_TRACE(sql);
+    int thetaCount = 0;
+    int hashCount = 0;
+    setPhysiPlanCheck([&](const SQueryPlan* pPlan) {
+      SNode* pLevel = nullptr;
+      FOREACH(pLevel, pPlan->pSubplans) {
+        SNode* pSub = nullptr;
+        FOREACH(pSub, reinterpret_cast<const SNodeListNode*>(pLevel)->pNodeList) {
+          const auto* pSubplan = reinterpret_cast<const SSubplan*>(pSub);
+          std::function<void(const SPhysiNode*)> visit = [&](const SPhysiNode* pNode) {
+            if (pNode == nullptr) return;
+            if (nodeType(pNode) == QUERY_NODE_PHYSICAL_PLAN_HASH_JOIN) {
+              ++hashCount;
+            } else if (nodeType(pNode) == QUERY_NODE_PHYSICAL_PLAN_THETA_JOIN) {
+              ++thetaCount;
+              const auto* pJoin = reinterpret_cast<const SThetaJoinPhysiNode*>(pNode);
+              if (expectRewrittenInner) EXPECT_EQ(JOIN_TYPE_INNER, pJoin->joinType);
+              if (expectSortKeys) {
+                ASSERT_EQ(1, LIST_LENGTH(pJoin->pOnLeft));
+                ASSERT_EQ(1, LIST_LENGTH(pJoin->pOnRight));
+                const auto* pLeftKey = reinterpret_cast<const SColumnNode*>(nodesListGetNode(pJoin->pOnLeft, 0));
+                const auto* pRightKey = reinterpret_cast<const SColumnNode*>(nodesListGetNode(pJoin->pOnRight, 0));
+                EXPECT_EQ(pJoin->leftPrimSlotId, pLeftKey->dataBlockId);
+                EXPECT_EQ(pJoin->rightPrimSlotId, pRightKey->dataBlockId);
+                if (expectLeftType != 0) EXPECT_EQ(expectLeftType, pLeftKey->node.resType.type);
+                if (expectRightType != 0) EXPECT_EQ(expectRightType, pRightKey->node.resType.type);
+              } else {
+                EXPECT_EQ(0, LIST_LENGTH(pJoin->pOnLeft));
+                EXPECT_EQ(0, LIST_LENGTH(pJoin->pOnRight));
+              }
+            }
+            SNode* pChild = nullptr;
+            FOREACH(pChild, pNode->pChildren) { visit(reinterpret_cast<const SPhysiNode*>(pChild)); }
+          };
+          visit(pSubplan->pNode);
+        }
+      }
+    });
+    run(sql);
+    EXPECT_EQ(expectTheta ? 1 : 0, thetaCount);
+    if (!expectTheta) EXPECT_GT(hashCount, 0);
+  };
+
+  // Direct float/double equality combinations and operand order (t1.c4 is DOUBLE).
+  checkThetaSortKeys("SELECT a.f, b.f FROM (SELECT CAST(c4 AS FLOAT) f FROM t1) a "
+                     "JOIN (SELECT CAST(c4 AS FLOAT) f FROM t1) b ON a.f = b.f",
+                     true, true, TSDB_DATA_TYPE_FLOAT, TSDB_DATA_TYPE_FLOAT);
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a JOIN t1 b ON a.c4 = b.c4", true, true, TSDB_DATA_TYPE_DOUBLE,
+                     TSDB_DATA_TYPE_DOUBLE);
+  checkThetaSortKeys("SELECT a.f, b.c1 FROM (SELECT CAST(c4 AS FLOAT) f FROM t1) a JOIN t1 b ON a.f = b.c4", true, true,
+                     TSDB_DATA_TYPE_FLOAT, TSDB_DATA_TYPE_DOUBLE);
+  checkThetaSortKeys("SELECT a.c1, b.f FROM t1 a JOIN (SELECT CAST(c4 AS FLOAT) f FROM t1) b ON a.c4 = b.f", true, true,
+                     TSDB_DATA_TYPE_DOUBLE, TSDB_DATA_TYPE_FLOAT);
+  checkThetaSortKeys("SELECT a.f, b.c1 FROM (SELECT CAST(c4 AS FLOAT) f FROM t1) a JOIN t1 b ON b.c4 = a.f", true, true,
+                     TSDB_DATA_TYPE_FLOAT, TSDB_DATA_TYPE_DOUBLE);
+
+  // Join types: outer, semi, anti, and implicit INNER via WHERE.
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a LEFT JOIN t1 b ON a.c4 = b.c4", true, true);
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a RIGHT JOIN t1 b ON a.c4 = b.c4", true, true);
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a FULL JOIN t1 b ON a.c4 = b.c4", true, true);
+  checkThetaSortKeys("SELECT a.c1 FROM t1 a LEFT SEMI JOIN t1 b ON a.c4 = b.c4", true, true);
+  checkThetaSortKeys("SELECT b.c1 FROM t1 a RIGHT SEMI JOIN t1 b ON a.c4 = b.c4", true, true);
+  checkThetaSortKeys("SELECT a.c1 FROM t1 a LEFT ANTI JOIN t1 b ON a.c4 = b.c4", true, true);
+  checkThetaSortKeys("SELECT b.c1 FROM t1 a RIGHT ANTI JOIN t1 b ON a.c4 = b.c4", true, true);
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a, t1 b WHERE a.c4 = b.c5", true, true, TSDB_DATA_TYPE_DOUBLE,
+                     TSDB_DATA_TYPE_DOUBLE);
+
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a JOIN t1 b ON a.c4 = b.c4 AND a.c5 = b.c5", true, true);
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a JOIN t1 b ON a.c1 > b.c1 AND a.c4 = b.c4", true, true);
+
+  // Equalities inside a disjunction cannot bound the candidate rows.
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a JOIN t1 b ON (a.c4 = b.c4 OR a.c5 = b.c5) AND a.c1 > b.c1",
+                     true, false);
+  checkThetaSortKeys("SELECT /*+ JOIN_ALGO(THETA) */ a.c1, b.c1 FROM t1 a JOIN t1 b ON a.c4 = b.c4", true, false);
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a JOIN t1 b ON a.c4 = b.c4 AND a.c1 > b.c1", true, true);
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a JOIN t1 b ON a.c4 = b.c4 OR a.c5 = b.c5", true, false);
+  // The null-rejecting WHERE equality becomes a conjunct after rewriting LEFT to INNER.
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a LEFT JOIN t1 b ON a.c1 > b.c1 WHERE a.c4 = b.c4",
+                     true, true, 0, 0, true);
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a LEFT JOIN t1 b ON a.c1 > b.c1 "
+                     "WHERE a.c4 = b.c4 OR b.c4 IS NULL", true, false);
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a JOIN t1 b ON a.c4 = b.c1", true, false);
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a JOIN t1 b ON a.c4 + 1.0 = b.c4", true, false);
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a JOIN t1 b ON a.c1 = b.c1 AND a.c4 = b.c4", false, false);
+}
+
+TEST_F(PlanJoinTest, StreamSingleGroupFloatJoinSkipsThetaSortWindow) {
+  useDb("root", "stream_streamdb");
+  int thetaJoins = 0;
+  runCreateStream("create stream stream_streamdb.s_theta_float interval(1s) sliding(1s) "
+                  "from stream_triggerdb.t1 into stream_outdb.stream_out as "
+                  "select _twend ts, a.c1 from stream_querydb.t1 a "
+                  "join stream_querydb.t1 b on a.c4 = b.c4",
+                  [&](const SQueryPlan& plan, const SArray*) {
+                    visitCalcSubplans(plan, [&](const SSubplan& sub) {
+                      std::function<void(const SPhysiNode*)> visit = [&](const SPhysiNode* pNode) {
+                        if (pNode == nullptr) return;
+                        if (nodeType(pNode) == QUERY_NODE_PHYSICAL_PLAN_THETA_JOIN) {
+                          ++thetaJoins;
+                          const auto* pJoin = reinterpret_cast<const SThetaJoinPhysiNode*>(pNode);
+                          EXPECT_EQ(0, LIST_LENGTH(pJoin->pOnLeft));
+                          EXPECT_EQ(0, LIST_LENGTH(pJoin->pOnRight));
+                        }
+                        SNode* pChild = nullptr;
+                        FOREACH(pChild, pNode->pChildren) { visit(reinterpret_cast<const SPhysiNode*>(pChild)); }
+                      };
+                      visit(sub.pNode);
+                    });
+                  });
+  EXPECT_EQ(1, thetaJoins);
 }

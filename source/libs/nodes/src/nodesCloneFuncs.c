@@ -2951,6 +2951,7 @@ int32_t nodesCloneNode(const SNode* pNode, SNode** ppNode) {
       code = physiProjectCopy((const SProjectPhysiNode*)pNode, (SProjectPhysiNode*)pDst);
       break;
     case QUERY_NODE_PHYSICAL_PLAN_HASH_JOIN:
+    case QUERY_NODE_PHYSICAL_PLAN_THETA_JOIN:
       code = physiHashJoinCopy((const SHashJoinPhysiNode*)pNode, (SHashJoinPhysiNode*)pDst);
       break;
     case QUERY_NODE_PHYSICAL_PLAN_WINDOW_FUNC:

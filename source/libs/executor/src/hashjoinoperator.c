@@ -2152,6 +2152,8 @@ static bool hJoinStreamFilterKeyCompatible(const SHJoinTableCtx* pTable, int32_t
   if (pKey->isExpr || pKey->type != pType->type || pKey->bytes != pType->bytes || pType->type == TSDB_DATA_TYPE_NULL ||
       !isValidDataType(pType->type))
     return false;
+  // Bytewise prefiltering could discard rows that satisfy floating-point equality.
+  if (IS_FLOAT_TYPE(pType->type)) return false;
   // The primary expression can overwrite this input slot before ordinary key binding.
   if (pTable->primExpr != NULL && pKey->srcSlot == pTable->primCtx.targetSlotId) return false;
   if (pType->type == TSDB_DATA_TYPE_TIMESTAMP) {
