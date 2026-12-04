@@ -225,12 +225,12 @@ int32_t cfgGetLocalSize(SConfig *pCfg) { return taosArrayGetSize(pCfg->localArra
 int32_t cfgGetGlobalSize(SConfig *pCfg) { return taosArrayGetSize(pCfg->globalArray); }
 
 static int32_t cfgCheckAndSetConf(SConfigItem *pItem, const char *conf) {
+  if (conf == NULL) return TSDB_CODE_INVALID_PARA;
+  char *replacement = taosStrdup(conf);
+  if (replacement == NULL) return TSDB_CODE_OUT_OF_MEMORY;
+
   cfgItemFreeVal(pItem);
-  if (!(pItem->str == NULL)) return TSDB_CODE_INVALID_PARA;
-
-  pItem->str = taosStrdup(conf);
-
-  if (pItem->str == NULL) return terrno;
+  pItem->str = replacement;
 
   TAOS_RETURN(TSDB_CODE_SUCCESS);
 }
@@ -404,11 +404,13 @@ static int32_t cfgSetCharset(SConfigItem *pItem, const char *value, ECfgSrcType 
     TAOS_RETURN(terrno);
   }
 
-  if ((tsCharsetCxt = taosConvInit(value)) == NULL) {
+  void *charsetCxt = taosConvInit(value);
+  if (charsetCxt == NULL) {
     TAOS_RETURN(terrno);
   }
-  tstrncpy(tsCharset, value, TD_CHARSET_LEN);
   TAOS_CHECK_RETURN(doSetConf(pItem, value, stype));
+  tstrncpy(tsCharset, pItem->str, TD_CHARSET_LEN);
+  atomic_store_ptr(&tsCharsetCxt, charsetCxt);
 #endif
   TAOS_RETURN(TSDB_CODE_SUCCESS);
 }

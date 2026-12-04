@@ -1017,6 +1017,10 @@ static int32_t taosAddSystemCfg(SConfig *pCfg) {
   TAOS_CHECK_RETURN(cfgAddTimezone(pCfg, "timezone", tsTimezoneStr, CFG_SCOPE_BOTH, CFG_DYN_BOTH, CFG_CATEGORY_GLOBAL));
   TAOS_CHECK_RETURN(cfgAddLocale(pCfg, "locale", tsLocale, CFG_SCOPE_BOTH, CFG_DYN_BOTH, CFG_CATEGORY_GLOBAL));
   TAOS_CHECK_RETURN(cfgAddCharset(pCfg, "charset", tsCharset, CFG_SCOPE_BOTH, CFG_DYN_BOTH, CFG_CATEGORY_GLOBAL));
+  TAOS_CHECK_RETURN(
+      cfgAddInt32(pCfg, "charsetCacheSize", tsCharsetCacheSize, INT32_MIN, 1024,
+                  CFG_SCOPE_BOTH, CFG_DYN_BOTH, CFG_CATEGORY_GLOBAL,
+                  CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddBool(pCfg, "enableCoreFile", tsEnableCoreFile, CFG_SCOPE_BOTH, CFG_DYN_BOTH_LAZY,
                                CFG_CATEGORY_GLOBAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddFloat(pCfg, "numOfCores", tsNumOfCores, 1, 100000, CFG_SCOPE_BOTH, CFG_DYN_BOTH_LAZY,
@@ -1744,6 +1748,9 @@ int32_t taosSetSlowLogScope(char *pScopeStr, int32_t *pScope) {
 static int32_t taosSetClientCfg(SConfig *pCfg) {
   SConfigItem *pItem = NULL;
 
+  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "charsetCacheSize");
+  atomic_store_32(&tsCharsetCacheSize, pItem->i32);
+
   TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "fqdn");
   TAOS_CHECK_RETURN(taosCheckCfgStrValueLen(pItem->name, pItem->str, TSDB_FQDN_LEN));
   tstrncpy(tsLocalFqdn, pItem->str, TSDB_FQDN_LEN);
@@ -2088,6 +2095,9 @@ const SEnvelopePublicKey *taosGetXnodeDsnPublicKey(void) { return tsXnodeDsnPubl
 static int32_t taosSetServerCfg(SConfig *pCfg) {
   SConfigItem *pItem = NULL;
   bool         initializeXnodeDsnConfig = !tsXnodeDsnConfigInitialized;
+
+  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "charsetCacheSize");
+  atomic_store_32(&tsCharsetCacheSize, pItem->i32);
 
   TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "minimalDataDirGB");
   tsDataSpace.reserved = (int64_t)(((double)pItem->fval) * 1024 * 1024 * 1024);
@@ -3550,6 +3560,8 @@ static int32_t taosCfgDynamicOptionsForServer(SConfig *pCfg, const char *name) {
     pAtomicVar = &tsNumOfStreamRunnerDeploys;
   } else if (strcasecmp(name, "numOfStreamRunnerReplicas") == 0) {
     pAtomicVar = &tsNumOfStreamRunnerReplicas;
+  } else if (strcasecmp(name, "charsetCacheSize") == 0) {
+    pAtomicVar = &tsCharsetCacheSize;
   }
 
   if (NULL != pAtomicVar) {
@@ -3882,6 +3894,14 @@ static int32_t taosCfgDynamicOptionsForClient(SConfig *pCfg, const char *name) {
   (void)strntolower(lowcaseName, name, TMIN(CFG_NAME_MAX_LEN, len));
 
   switch (lowcaseName[0]) {
+    case 'c': {
+      if (strcasecmp("charsetCacheSize", name) == 0) {
+        atomic_store_32(&tsCharsetCacheSize, pItem->i32);
+        uInfo("%s set to %d", name, pItem->i32);
+        matched = true;
+      }
+      break;
+    }
     case 'd': {
       if (strcasecmp("debugFlag", name) == 0) {
         code = taosSetAllDebugFlag(pCfg, pItem->i32);

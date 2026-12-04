@@ -83,6 +83,7 @@ This document compares the configuration parameters of taosd (server-side) and t
 | timezone | both | Time zone |
 | locale | both | System locale information and encoding format |
 | charset | both | Character set encoding |
+| charsetCacheSize | both | Number of character sets cached independently by each taosd server process and each application process using the taosc client library |
 | **Storage Related** | | |
 | dataDir | taosd | Directory for data files, all data files are written to this directory |
 | diskIDCheckEnabled | taosd | Whether to check if the disk id of dataDir has changed when restarting dnode |

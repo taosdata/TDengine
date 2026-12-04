@@ -54813,17 +54813,18 @@ TEST(StreamTriggerTaskRecalcTest, QueuedAlignmentTracksTheOriginalChanges) {
 
 TEST(StreamDurationTagTest, NcharDurationIndependentOfCreatorCharset) {
   struct Owner {
-    void *previous = tsCharsetCxt;
+    void *previous = atomic_load_ptr(&tsCharsetCxt);
     SStreamTriggerTask task = {};
     SArray *values = nullptr;
     ~Owner() {
-      tsCharsetCxt = previous;
+      atomic_store_ptr(&tsCharsetCxt, previous);
       nodesDestroyList(task.pPartitionCols);
       taosArrayDestroy(values);
     }
   } owner;
-  tsCharsetCxt = taosConvInit("UTF-16LE");
-  ASSERT_NE(nullptr, tsCharsetCxt);
+  void *charset = taosConvInit("UTF-16LE");
+  ASSERT_NE(nullptr, charset);
+  atomic_store_ptr(&tsCharsetCxt, charset);
   owner.task.useDurationTagRuntime = true;
   owner.task.precision = TSDB_TIME_PRECISION_MILLI;
   owner.task.triggerType = STREAM_TRIGGER_STATE;
