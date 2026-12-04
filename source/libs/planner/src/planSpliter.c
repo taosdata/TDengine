@@ -399,7 +399,7 @@ static bool joinChildrenAreAllExternalScan(const SJoinLogicNode* pJoin) {
 }
 
 static bool stbSplNeedSplitJoin(SJoinLogicNode* pJoin) {
-  if (pJoin->isSingleTableJoin || JOIN_ALGO_HASH == pJoin->joinAlgo) {
+  if (pJoin->isSingleTableJoin || JOIN_ALGO_HASH == pJoin->joinAlgo || JOIN_ALGO_THETA == pJoin->joinAlgo) {
     return false;
   }
   if (joinChildrenAreAllExternalScan(pJoin)) {
@@ -407,6 +407,9 @@ static bool stbSplNeedSplitJoin(SJoinLogicNode* pJoin) {
   }
   SNode* pChild = NULL;
   FOREACH(pChild, pJoin->node.pChildren) {
+    if (QUERY_NODE_LOGIC_PLAN_JOIN == nodeType(pChild) && !stbSplNeedSplitJoin((SJoinLogicNode*)pChild)) {
+      return false;
+    }
     if (QUERY_NODE_LOGIC_PLAN_SCAN != nodeType(pChild) && QUERY_NODE_LOGIC_PLAN_JOIN != nodeType(pChild)) {
       return false;
     }
