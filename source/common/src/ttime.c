@@ -1325,6 +1325,43 @@ static int64_t taosDaysFromCivil(int64_t y, int32_t m, int32_t d) {
   return era * 146097 + doe - 719468;
 }
 
+/* Inverse of taosDaysFromCivil. */
+static void taosCivilFromDays(int64_t z, int64_t* y, int32_t* m, int32_t* d) {
+  z += 719468;
+  int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+  int64_t doe = z - era * 146097;                                   // [0, 146096]
+  int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;  // [0, 399]
+  int64_t year = yoe + era * 400;
+  int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);            // [0, 365]
+  int64_t mp = (5 * doy + 2) / 153;                                 // [0, 11]
+
+  *d = (int32_t)(doy - (153 * mp + 2) / 5 + 1);
+  *m = (int32_t)(mp + (mp < 10 ? 3 : -9));
+  *y = year + (*m <= 2);
+}
+
+static bool taosAddDaysToTm(struct tm* pTm, int64_t numOfDays) {
+  int64_t currentDay = taosDaysFromCivil(1900LL + pTm->tm_year, pTm->tm_mon + 1, pTm->tm_mday);
+  if ((numOfDays > 0 && currentDay > INT64_MAX - numOfDays) ||
+      (numOfDays < 0 && currentDay < INT64_MIN - numOfDays)) {
+    return false;
+  }
+
+  int64_t targetYear = 0;
+  int32_t targetMonth = 0;
+  int32_t targetDay = 0;
+  taosCivilFromDays(currentDay + numOfDays, &targetYear, &targetMonth, &targetDay);
+
+  if (targetYear > (int64_t)INT32_MAX + 1900 || targetYear < (int64_t)INT32_MIN + 1900) {
+    return false;
+  }
+
+  pTm->tm_year = (int32_t)(targetYear - 1900);
+  pTm->tm_mon = targetMonth - 1;
+  pTm->tm_mday = targetDay;
+  return true;
+}
+
 static bool taosIsCalendarDayDuration(int64_t duration, char unit,
                                       int32_t precision, int64_t* pDays) {
   int64_t factor = TSDB_TICK_PER_SECOND(precision);
@@ -1376,7 +1413,10 @@ int64_t taosTimeAdd(int64_t t, int64_t duration, char unit, int32_t precision, t
       return t;
     }
 
-    tm.tm_mday += (int32_t)numOfDays;
+    if (!taosAddDaysToTm(&tm, numOfDays)) {
+      uError("time overflow, t:%" PRId64 ", duration:%" PRId64 ", unit:%c, precision:%d", t, duration, unit, precision);
+      return t;
+    }
     tm.tm_isdst = -1;
 
     tt = taosMktime(&tm, tz);
