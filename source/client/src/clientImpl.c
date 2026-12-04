@@ -5025,47 +5025,67 @@ static int32_t doPrepareResPtr(SReqResultInfo* pResInfo) {
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t convertNcharColumn(SResultColumn* col, char** buffer,
+                                  int32_t rows, int32_t capacity,
+                                  iconv_t conv) {
+  // Keep the wire offsets intact until the whole converted column fits.
+  uint64_t offsetsSize = (uint64_t)rows * sizeof(int32_t);
+  if (offsetsSize > SIZE_MAX) return TSDB_CODE_OUT_OF_MEMORY;
+  int64_t maxCapacity = TMIN((uint64_t)INT32_MAX, SIZE_MAX - offsetsSize);
+  if (capacity > maxCapacity) return TSDB_CODE_OUT_OF_MEMORY;
+  for (;;) {
+    char* result = taosMemoryRealloc(*buffer, (size_t)offsetsSize + capacity);
+    if (result == NULL) return terrno;
+    *buffer = result;
+    int32_t* offsets = (int32_t*)result;
+    char* data = result + offsetsSize;
+    int32_t used = 0;
+    int32_t row = 0;
+    for (; row < rows; ++row) {
+      if (col->offset[row] == -1) {
+        offsets[row] = -1;
+        continue;
+      }
+      int32_t available = capacity - used - (int32_t)VARSTR_HEADER_SIZE;
+      if (available < 0) break;
+      available = TMIN(available, UINT16_MAX);
+      char* src = col->pData + col->offset[row];
+      char* dst = data + used;
+      int32_t len = taosUcs4ToMbsEx((TdUcs4*)varDataVal(src), varDataLen(src),
+                                    varDataVal(dst), available, conv);
+      if (len == TAOS_SYSTEM_ERROR(E2BIG) && available < UINT16_MAX) break;
+      if (len < 0) return TSDB_CODE_TSC_INTERNAL_ERROR;
+      offsets[row] = used;
+      varDataSetLen(dst, len);
+      used += (int32_t)VARSTR_HEADER_SIZE + len;
+    }
+    if (row == rows) {
+      col->offset = offsets;
+      col->pData = data;
+      return TSDB_CODE_SUCCESS;
+    }
+    if (capacity == maxCapacity) return TSDB_CODE_TSC_INTERNAL_ERROR;
+    capacity = (int32_t)TMIN((int64_t)capacity * 2, maxCapacity);
+  }
+}
+
 static int32_t doConvertUCS4(SReqResultInfo* pResultInfo, int32_t* colLength) {
-  int32_t idx = -1;
-  iconv_t conv = taosAcquireConv(&idx, C2M, pResultInfo->charsetCxt);
+  SConvBorrow borrow;
+  iconv_t conv = taosAcquireConv(&borrow, C2M, pResultInfo->charsetCxt);
   if (conv == (iconv_t)-1) return TSDB_CODE_TSC_INTERNAL_ERROR;
 
+  int32_t code = TSDB_CODE_SUCCESS;
   for (int32_t i = 0; i < pResultInfo->numOfCols; ++i) {
-    int32_t type = pResultInfo->fields[i].type;
-    if (type == TSDB_DATA_TYPE_NCHAR && colLength[i] > 0) {
-      char* p = taosMemoryRealloc(pResultInfo->convertBuf[i], colLength[i]);
-      if (p == NULL) {
-        taosReleaseConv(idx, conv, C2M, pResultInfo->charsetCxt);
-        return terrno;
-      }
-
-      pResultInfo->convertBuf[i] = p;
-
-      SResultColumn* pCol = &pResultInfo->pCol[i];
-      for (int32_t j = 0; j < pResultInfo->numOfRows; ++j) {
-        if (pCol->offset[j] != -1) {
-          char* pStart = pCol->offset[j] + pCol->pData;
-
-          int32_t len = taosUcs4ToMbsEx((TdUcs4*)varDataVal(pStart), varDataLen(pStart), varDataVal(p), conv);
-          size_t remaining = (size_t)(pResultInfo->convertBuf[i] + colLength[i] - p);
-          if (len < 0 || (size_t)len + VARSTR_HEADER_SIZE > remaining) {
-            tscError("doConvertUCS4 error, invalid converted length:%d, remaining:%zu", len, remaining);
-            taosReleaseConv(idx, conv, C2M, pResultInfo->charsetCxt);
-            return TSDB_CODE_TSC_INTERNAL_ERROR;
-          }
-
-          varDataSetLen(p, len);
-          pCol->offset[j] = (p - pResultInfo->convertBuf[i]);
-          p += (len + VARSTR_HEADER_SIZE);
-        }
-      }
-
-      pResultInfo->pCol[i].pData = pResultInfo->convertBuf[i];
-      pResultInfo->row[i] = pResultInfo->pCol[i].pData;
-    }
+    if (pResultInfo->fields[i].type != TSDB_DATA_TYPE_NCHAR ||
+        colLength[i] <= 0) continue;
+    SResultColumn* col = &pResultInfo->pCol[i];
+    code = convertNcharColumn(col, &pResultInfo->convertBuf[i],
+                              pResultInfo->numOfRows, colLength[i], conv);
+    if (code != TSDB_CODE_SUCCESS) break;
+    pResultInfo->row[i] = col->pData;
   }
-  taosReleaseConv(idx, conv, C2M, pResultInfo->charsetCxt);
-  return TSDB_CODE_SUCCESS;
+  taosReleaseConv(borrow, conv, C2M);
+  return code;
 }
 
 static int32_t convertDecimalType(SReqResultInfo* pResultInfo) {

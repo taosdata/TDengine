@@ -83,6 +83,7 @@ toc_max_heading_level: 4
 | timezone | both | 时区 |
 | locale | both | 系统区位信息及编码格式 |
 | charset | both | 字符集编码 |
+| charsetCacheSize | both | 每个 taosd 服务进程和每个使用 taosc 客户端库的应用进程各自缓存的字符集种数 |
 | **存储相关** | | |
 | dataDir | taosd | 数据文件目录，所有的数据文件都将写入该目录 |
 | diskIDCheckEnabled | taosd | 在重启 dnode 时增加了检查 dataDir 所在磁盘 id 是否发生改变 |

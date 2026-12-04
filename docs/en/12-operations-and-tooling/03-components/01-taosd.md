@@ -410,6 +410,9 @@ The following parameters control server-side federated query behavior. Parameter
 | timezone       |                   | since 3.1.0.0        | Time zone; defaults to dynamically obtaining the current time zone setting from the system |
 | locale         |                   | since 3.1.0.0        | System locale information and encoding format, defaults to obtaining from the system |
 | charset        |                   | since 3.1.0.0        | Character set encoding, defaults to obtaining from the system |
+| charsetCacheSize | `v3.5.0.0` | Supported | Target number of character sets to keep cached for conversion in each taosd server process. Accepts integers from -2147483648 to 1024. Zero or a negative value keeps converter pools resident without a limit on their number. Default: 32. |
+
+A taosd server process can use more than 10 distinct character sets, subject to system support. For example, with `charsetCacheSize` set to 1, you can alternate between UTF-8 and GBK without restarting the process. With a positive limit, a smaller cache can save memory. A larger cache can improve the hit rate when switching frequently between character sets. To change the setting at runtime, use a statement such as `ALTER ALL DNODES 'charsetCacheSize' '64'`.
 
 :::info
 
