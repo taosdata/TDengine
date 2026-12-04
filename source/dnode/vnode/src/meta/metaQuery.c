@@ -473,9 +473,12 @@ int metaGetTableEntryByVersionName(SMetaReader *pReader, int64_t version, const 
   SMeta   *pMeta = pReader->pMeta;
   tb_uid_t uid;
 
-  // query name.idx
-  if (tdbTbGet(pMeta->pNameIdx, name, strlen(name) + 1, &pReader->pBuf, &pReader->szBuf) < 0) {
-    return terrno = TSDB_CODE_PAR_TABLE_NOT_EXIST;
+  // query name.idx. Only "no such name" is the not-found verdict, the same rule
+  // the uid readers apply; an IO, corruption or OOM error keeps its own code so a
+  // caller can tell a transient read failure from a missing table.
+  int32_t code = tdbTbGet(pMeta->pNameIdx, name, strlen(name) + 1, &pReader->pBuf, &pReader->szBuf);
+  if (code < 0) {
+    return terrno = (TSDB_CODE_NOT_FOUND == code) ? TSDB_CODE_PAR_TABLE_NOT_EXIST : code;
   }
 
   uid = *(tb_uid_t *)pReader->pBuf;
