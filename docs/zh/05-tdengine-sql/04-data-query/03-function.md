@@ -584,6 +584,18 @@ LOG(expr1[, expr2])
 
 **使用说明**：只能与普通列，选择（Selection）、投影（Projection）函数一起使用，不能与聚合（Aggregation）函数一起使用。
 
+### LOG10
+
+```sql
+LOG10(expr)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回数值表达式以 10 为底的对数，等价于 `LOG(expr, 10)`。输入为 NULL 或不大于零时返回 NULL。
+
+**返回结果类型**：`DOUBLE`。
+
 ### MOD
 
 ```sql
