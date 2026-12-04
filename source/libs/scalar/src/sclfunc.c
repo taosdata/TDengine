@@ -364,6 +364,12 @@ static double tlog2(double v, double base) {
   }
 }
 
+// Use the C library log10() rather than log(v)/log(10.0): the latter loses the
+// last bit for powers of ten (e.g. 2.9999999999999996 instead of 3.0), which
+// diverges from MySQL's LOG10(). NULL handling for 0/negative/NaN/Inf is done
+// by doScalarFunctionUnique() via isinf()/isnan() checks.
+static double tlog10(double v) { return log10(v); }
+
 static double degrees(double v) { return v * M_1_PI * 180.0; }
 
 static double radians(double v) { return v / 180.0 * M_PI; }
@@ -6477,6 +6483,10 @@ int32_t logFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutpu
   } else {
     return doScalarFunctionUnique2(pInput, inputNum, pOutput, tlog2);
   }
+}
+
+int32_t log10Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  return doScalarFunctionUnique(pInput, inputNum, pOutput, tlog10);
 }
 
 int32_t sqrtFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {

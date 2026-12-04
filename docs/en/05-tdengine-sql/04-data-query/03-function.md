@@ -474,6 +474,18 @@ LOG(expr1[, expr2])
 
 **Usage Notes**: Can only be used with normal columns, selection, and projection functions, not with aggregation functions.
 
+### LOG10
+
+```sql
+LOG10(expr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the base-10 logarithm of a numeric expression, equivalent to `LOG(expr, 10)`. Returns NULL if the input is NULL or not greater than zero.
+
+**Return Type**: DOUBLE.
+
 ### POW
 
 ```sql
