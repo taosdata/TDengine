@@ -796,6 +796,21 @@ void cleanupResultRowFunctionState(SExprSupp* pSup, SResultRow* pRow) {
   }
 }
 
+int32_t cleanupResultRowByPosition(SExprSupp* pSup, SDiskbasedBuf* pBuf, SResultRowPosition* pPos) {
+  SFilePage* pPage = getBufPage(pBuf, pPos->pageId);
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (pPage != NULL) {
+    cleanupResultRowFunctionState(pSup, (SResultRow*)((char*)pPage + pPos->offset));
+    releaseBufPage(pBuf, pPage);
+  } else {
+    code = terrno;
+  }
+  for (int32_t i = 0; i < pSup->numOfExprs; ++i) {
+    pSup->pCtx[i].resultInfo = NULL;
+  }
+  return code;
+}
+
 static int32_t taskCorrelationBeforeBlocking(void* pContext) {
   SExecTaskInfo* pTaskInfo = pContext;
   if (NULL == pTaskInfo->pWorkerCb) {
@@ -1132,6 +1147,7 @@ void finalizeResultRows(SDiskbasedBuf* pBuf, SResultRowPosition* resultRowPositi
   doUpdateNumOfRows(pCtx, pRow, pSup->numOfExprs, rowEntryOffset);
   int32_t numOfRows = pRow->numOfRows;
   if (numOfRows == 0) {
+    cleanupResultRowFunctionState(pSup, pRow);
     releaseBufPage(pBuf, page);
     return;
   }
@@ -1155,6 +1171,7 @@ void finalizeResultRows(SDiskbasedBuf* pBuf, SResultRowPosition* resultRowPositi
     T_LONG_JMP(pTaskInfo->env, code);
   }
 
+  cleanupResultRowFunctionState(pSup, pRow);
   releaseBufPage(pBuf, page);
   pBlock->info.rows += numOfRows;
 }

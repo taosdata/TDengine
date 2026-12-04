@@ -1532,6 +1532,14 @@ static void cleanupMergeAlignedExternalWindowRowState(void* param) {
   }
   SMergeAlignedExternalWindowOperator* pMAExtW =
       (SMergeAlignedExternalWindowOperator*)param;
+  SExternalWindowOperator* pExtW = pMAExtW->pExtW;
+  if (pExtW != NULL && pExtW->pOperator != NULL && pMAExtW->pResultRow != NULL) {
+    int32_t code = cleanupResultRowByPosition(&pExtW->pOperator->exprSupp, pExtW->aggSup.pResultBuf,
+                                              &pExtW->binfo.resultRowInfo.cur);
+    if (code != TSDB_CODE_SUCCESS) {
+      qError("%s failed to clean result row: %s", __func__, tstrerror(code));
+    }
+  }
   extWinCleanupResultRowsState(pMAExtW->pExtW);
 }
 
@@ -2780,6 +2788,7 @@ static int32_t mergeAlignExtWinNext(SOperatorInfo* pOperator, SSDataBlock** ppRe
     pMAExtW->curWinIdx = -1;
     pMAExtW->lastFinalizedWinIdx = -1;
     if (pMAExtW->pResultRow != NULL) {
+      cleanupResultRowFunctionState(&pOperator->exprSupp, pMAExtW->pResultRow);
       resetResultRow(pMAExtW->pResultRow, pExtW->aggSup.resultRowSize - sizeof(SResultRow));
     }
     pOperator->status = OP_NOT_OPENED;
@@ -2974,6 +2983,10 @@ static int32_t resetMergeAlignedExtWinOperator(SOperatorInfo* pOperator) {
   extWinDetachPublishedRuntimeAliases(pTaskInfo, pExtW);
   extWinClearGroupRegistry(pExtW);
 
+  if (pMAExtW->pResultRow != NULL) {
+    TAOS_CHECK_EXIT(cleanupResultRowByPosition(&pOperator->exprSupp, pExtW->aggSup.pResultBuf,
+                                               &pExtW->binfo.resultRowInfo.cur));
+  }
   pMAExtW->pResultRow = NULL;
   pMAExtW->pNewGroup = NULL;
   pMAExtW->curTs = INT64_MIN;
@@ -6519,6 +6532,13 @@ _exit:
 
 static void extWinFreeResultRow(SExternalWindowOperator* pExtW) {
   if (pExtW->resultRows.resRowAllcNum * pExtW->aggSup.resultRowSize >= 1048576) {
+    extWinCleanupResultRowsState(pExtW);
+    if (pExtW->pOperator != NULL) {
+      SExprSupp* pSup = &pExtW->pOperator->exprSupp;
+      for (int32_t i = 0; i < pSup->numOfExprs; ++i) {
+        pSup->pCtx[i].resultInfo = NULL;
+      }
+    }
     int32_t i = 1;
     while (i < pExtW->resultRows.resRowsSize && pExtW->resultRows.pResultRows[i]) {
       taosMemoryFreeClear(pExtW->resultRows.pResultRows[i]);

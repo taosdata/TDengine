@@ -21,6 +21,7 @@
 #include "decimal.h"
 #include "filter.h"
 #include "function.h"
+#include "functionMgt.h"
 #include "osThread.h"
 #include "scalar.h"
 #include "sclInt.h"
@@ -6924,6 +6925,107 @@ int32_t countScalarFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam
 
   pOutput->numOfRows = 1;
   return TSDB_CODE_SUCCESS;
+}
+
+// Single-group bitwise aggregate used by the scalar (constant input, no FROM) execution path.
+// The supported-type check, the neutral value, the bitwise combination and the function name are
+// shared with the vectorized aggregate path through functionMgt.h.
+static int32_t bitsAggScalarImpl(SScalarParam *pInput, SScalarParam *pOutput, EFunctionType funcType) {
+  if (!fmBitsAggIsSupported(funcType)) {
+    return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+  }
+
+  SColumnInfoData *pInputData = pInput != NULL ? pInput->columnData : NULL;
+  SColumnInfoData *pOutputData = pOutput->columnData;
+  int32_t          numOfRows = pInput != NULL ? pInput->numOfRows : 0;
+  int32_t          type = pInputData != NULL ? pInputData->info.type : TSDB_DATA_TYPE_NULL;
+  int32_t          code = colInfoDataEnsureCapacity(pOutputData, 1, false);
+  SCL_ERR_RET(code);
+
+  if (pInputData == NULL || IS_NULL_TYPE(type)) {
+    uint64_t bits = fmBitsAggNeutralValue(funcType);
+    code = colDataSetVal(pOutputData, 0, (const char *)&bits, false);
+    SCL_ERR_RET(code);
+    pOutput->numOfRows = 1;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (type == TSDB_DATA_TYPE_VARBINARY || IS_STR_DATA_BLOB(type)) {
+    int32_t  headerSize = IS_STR_DATA_BLOB(type) ? (int32_t)BLOBSTR_HEADER_SIZE : (int32_t)VARSTR_HEADER_SIZE;
+    uint8_t *buf = NULL;
+    int32_t  len = 0;
+
+    for (int32_t i = 0; i < numOfRows; ++i) {
+      if (colDataIsNull_s(pInputData, i)) {
+        continue;
+      }
+
+      char    *data = colDataGetData(pInputData, i);
+      int32_t  curLen = IS_STR_DATA_BLOB(type) ? (int32_t)blobDataLen((void *)data) : (int32_t)varDataLen(data);
+      uint8_t *value = (uint8_t *)data + headerSize;
+
+      if (buf == NULL) {
+        buf = taosMemoryMalloc(curLen > 0 ? curLen : 1);
+        if (buf == NULL) {
+          return terrno;
+        }
+        len = curLen;
+        if (curLen > 0) {
+          (void)memcpy(buf, value, curLen);
+        }
+        continue;
+      }
+
+      if (curLen != len) {
+        taosMemoryFree(buf);
+        qError("%s: binary operands of bitwise operators must be of equal length, lengths %d and %d",
+               fmBitsAggFuncName(funcType), len, curLen);
+        return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
+      }
+
+      for (int32_t j = 0; j < len; ++j) {
+        buf[j] = (uint8_t)fmBitsAggCombine(buf[j], value[j], funcType);
+      }
+    }
+
+    // Binary mode has no neutral value: without a non-NULL input the length is unknown, so the
+    // result is NULL.
+    code = varColSetVarData(pOutputData, 0, (const char *)buf, len, buf == NULL);
+    taosMemoryFree(buf);
+    SCL_ERR_RET(code);
+  } else if (IS_INTEGER_TYPE(type) || type == TSDB_DATA_TYPE_BOOL) {
+    int32_t  typeMod = typeGetTypeModFromColInfo(&pInputData->info);
+    uint64_t bits = fmBitsAggNeutralValue(funcType);
+    for (int32_t i = 0; i < numOfRows; ++i) {
+      if (colDataIsNull_s(pInputData, i)) {
+        continue;
+      }
+
+      uint64_t value = 0;
+      GET_TYPED_DATA(value, uint64_t, type, colDataGetData(pInputData, i), typeMod);
+      bits = fmBitsAggCombine(bits, value, funcType);
+    }
+
+    code = colDataSetVal(pOutputData, 0, (const char *)&bits, false);
+    SCL_ERR_RET(code);
+  } else {
+    return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+  }
+
+  pOutput->numOfRows = 1;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t bitAndScalarFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  return bitsAggScalarImpl(pInput, pOutput, FUNCTION_TYPE_BIT_AND);
+}
+
+int32_t bitOrScalarFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  return bitsAggScalarImpl(pInput, pOutput, FUNCTION_TYPE_BIT_OR);
+}
+
+int32_t bitXorScalarFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  return bitsAggScalarImpl(pInput, pOutput, FUNCTION_TYPE_BIT_XOR);
 }
 
 int32_t sumScalarFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
