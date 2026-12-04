@@ -604,12 +604,15 @@ struct JsonDeleter {
 class StreamNotifyContentTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    originalCharset_ = tsCharsetCxt;
-    tsCharsetCxt = taosConvInit("GBK");
-    ASSERT_NE(tsCharsetCxt, nullptr);
+    originalCharset_ = atomic_load_ptr(&tsCharsetCxt);
+    void *charset = taosConvInit("GBK");
+    ASSERT_NE(nullptr, charset);
+    atomic_store_ptr(&tsCharsetCxt, charset);
   }
 
-  void TearDown() override { tsCharsetCxt = originalCharset_; }
+  void TearDown() override {
+    atomic_store_ptr(&tsCharsetCxt, originalCharset_);
+  }
 
  private:
   void* originalCharset_ = nullptr;

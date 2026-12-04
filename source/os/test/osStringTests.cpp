@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 #include <cstring>
 #include <iostream>
+#include <thread>
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wwrite-strings"
@@ -819,10 +820,10 @@ class ConvCacheGuard {
 
 class TsCharsetCxtGuard {
  public:
-  TsCharsetCxtGuard() : previous_(tsCharsetCxt) {}
+  TsCharsetCxtGuard() : previous_(atomic_load_ptr(&tsCharsetCxt)) {}
   TsCharsetCxtGuard(const TsCharsetCxtGuard&) = delete;
   TsCharsetCxtGuard& operator=(const TsCharsetCxtGuard&) = delete;
-  ~TsCharsetCxtGuard() { tsCharsetCxt = previous_; }
+  ~TsCharsetCxtGuard() { atomic_store_ptr(&tsCharsetCxt, previous_); }
 
  private:
   void* previous_;
@@ -889,10 +890,146 @@ TEST(osStringTests, truncatedPrefixResetsDecoderForStrictConversion) {
   ASSERT_EQ(len, static_cast<int32_t>(sizeof(output)));
   ASSERT_EQ(output, 0x3042u);
 
-  // The same thread reuses its pool slot. Strict conversion has no entry reset.
+  // The next value can be decoded independently on the same pool slot.
   ASSERT_TRUE(taosMbsToUcs4("A", 1, &output, sizeof(output), &len, charset));
   EXPECT_EQ(len, static_cast<int32_t>(sizeof(output)));
   EXPECT_EQ(output, 0x41u);
+}
+
+TEST(osStringTests, strictDecoderResetsStateAcrossThreads) {
+  ConvCacheGuard guard;
+  void* charset = taosConvInit("ISO-2022-JP");
+  if (charset == nullptr) {
+    GTEST_SKIP() << "ISO-2022-JP is not supported by this iconv";
+  }
+
+  const char input[] = "\x1b$B\x24\x22";
+  TdUcs4 output = 0;
+  int32_t len = 0;
+  ASSERT_TRUE(taosMbsToUcs4(input, sizeof(input) - 1, &output,
+                            sizeof(output), &len, charset));
+  ASSERT_EQ(output, 0x3042u);
+
+  bool ok = false;
+  std::thread next([&] {
+    ok = taosMbsToUcs4("A", 1, &output, sizeof(output), &len, charset);
+  });
+  next.join();
+  ASSERT_TRUE(ok);
+  EXPECT_EQ(len, static_cast<int32_t>(sizeof(output)));
+  EXPECT_EQ(output, 0x41u);
+}
+
+TEST(osStringTests, encodersResetStateForEachResultValue) {
+  ConvCacheGuard guard;
+  void* charset = taosConvInit("ISO-2022-JP");
+  if (charset == nullptr) {
+    GTEST_SKIP() << "ISO-2022-JP is not supported by this iconv";
+  }
+
+  TdUcs4 japanese[] = {0x3042, 0x3042, 0x3042, 0x3042};
+  TdUcs4 ascii = 'A';
+  char output[sizeof(japanese)] = {};
+  ASSERT_GT(taosUcs4ToMbs(japanese, sizeof(japanese), output, charset), 0);
+  EXPECT_EQ(1, taosUcs4ToMbs(&ascii, sizeof(ascii), output, charset));
+  EXPECT_EQ('A', output[0]);
+
+  SConvBorrow borrow;
+  iconv_t conv = taosAcquireConv(&borrow, C2M, charset);
+  ASSERT_NE((iconv_t)-1, conv);
+  EXPECT_GT(taosUcs4ToMbsEx(japanese, sizeof(japanese), output,
+                             sizeof(output), conv), 0);
+  EXPECT_EQ(1, taosUcs4ToMbsEx(&ascii, sizeof(ascii), output,
+                               sizeof(output), conv));
+  EXPECT_EQ('A', output[0]);
+  taosReleaseConv(borrow, conv, C2M);
+}
+
+TEST(osStringTests, releaseUsesPoolSelectedBeforeDefaultCharsetChange) {
+  ConvCacheGuard cache;
+  TsCharsetCxtGuard restoreDefault;
+  auto *utf8 = static_cast<SConvInfo *>(taosConvInit("UTF-8"));
+  auto *gbk = static_cast<SConvInfo *>(taosConvInit("GBK"));
+  ASSERT_NE(nullptr, utf8);
+  ASSERT_NE(nullptr, gbk);
+
+  atomic_store_ptr(&tsCharsetCxt, utf8);
+  SConvBorrow original;
+  iconv_t handle = taosAcquireConv(&original, M2C, nullptr);
+  ASSERT_NE((iconv_t)-1, handle);
+  atomic_store_ptr(&tsCharsetCxt, gbk);
+  taosReleaseConv(original, handle, M2C);
+  EXPECT_EQ(0, utf8->convUsed[M2C]);
+  EXPECT_EQ(0, gbk->convUsed[M2C]);
+
+  SConvBorrow first, second;
+  iconv_t h1 = taosAcquireConv(&first, M2C, nullptr);
+  ASSERT_NE((iconv_t)-1, h1);
+  iconv_t h2 = taosAcquireConv(&second, M2C, nullptr);
+  ASSERT_NE((iconv_t)-1, h2);
+  EXPECT_NE(h1, h2);
+  taosReleaseConv(second, h2, M2C);
+  taosReleaseConv(first, h1, M2C);
+}
+
+TEST(osStringTests, strictDecoderWritesBufferedFinalCharacter) {
+  ConvCacheGuard cache;
+  void *charset = taosConvInit("WINDOWS-1258");
+  if (charset == nullptr) GTEST_SKIP() << "WINDOWS-1258 unavailable";
+
+  for (char ch : {'A', 'B'}) {
+    TdUcs4 out = 0;
+    int32_t len = 0;
+    ASSERT_TRUE(taosMbsToUcs4(&ch, 1, &out, sizeof(out), &len, charset));
+    EXPECT_EQ(sizeof(out), len);
+    EXPECT_EQ(ch, out);
+  }
+}
+
+TEST(osStringTests, encodersWriteBufferedFinalCharacter) {
+  ConvCacheGuard cache;
+  void *charset = taosConvInit("EUC-JISX0213");
+  if (charset == nullptr) GTEST_SKIP() << "EUC-JISX0213 unavailable";
+
+  TdUcs4 kana = 0x304b;
+  char out[sizeof(kana)] = {};
+  ASSERT_EQ(2, taosUcs4ToMbs(&kana, sizeof(kana), out, charset));
+  EXPECT_EQ(0, memcmp(out, "\xa4\xab", 2));
+
+  SConvBorrow borrow;
+  iconv_t conv = taosAcquireConv(&borrow, C2M, charset);
+  ASSERT_NE((iconv_t)-1, conv);
+  memset(out, 0, sizeof(out));
+  EXPECT_EQ(2, taosUcs4ToMbsEx(&kana, sizeof(kana), out, sizeof(out), conv));
+  EXPECT_EQ(0, memcmp(out, "\xa4\xab", 2));
+  taosReleaseConv(borrow, conv, C2M);
+}
+
+TEST(osStringTests, encodersReportInsufficientRoomForFinalShift) {
+  ConvCacheGuard cache;
+  void *charset = taosConvInit("ISO-2022-JP");
+  if (charset == nullptr) GTEST_SKIP() << "ISO-2022-JP unavailable";
+
+  // The shift and two characters fit in eight bytes. Returning to ASCII
+  // requires a further three bytes.
+  TdUcs4 kana[] = {0x3042, 0x3042};
+  TdUcs4 ascii = 'A';
+  char out[sizeof(kana)] = {};
+  EXPECT_EQ(TAOS_SYSTEM_ERROR(E2BIG),
+            taosUcs4ToMbs(kana, sizeof(kana), out, charset));
+
+  SConvBorrow borrow;
+  iconv_t conv = taosAcquireConv(&borrow, C2M, charset);
+  ASSERT_NE((iconv_t)-1, conv);
+  EXPECT_EQ(TAOS_SYSTEM_ERROR(E2BIG),
+            taosUcs4ToMbsEx(kana, sizeof(kana), out, sizeof(out), conv));
+  char shifted[10];
+  ASSERT_EQ(10, taosUcs4ToMbsEx(kana, sizeof(kana), shifted, sizeof(shifted),
+                                conv));
+  EXPECT_EQ(0, memcmp(shifted, "\x1b$B$\"$\"\x1b(B", sizeof(shifted)));
+  EXPECT_EQ(1, taosUcs4ToMbsEx(&ascii, sizeof(ascii), out, sizeof(out), conv));
+  EXPECT_EQ('A', out[0]);
+  taosReleaseConv(borrow, conv, C2M);
 }
 
 TEST(osStringTests, convCharsetMirrorsAcquireConvFallbackChain) {
@@ -903,10 +1040,10 @@ TEST(osStringTests, convCharsetMirrorsAcquireConvFallbackChain) {
   SConvInfo globalCxt = {0};
   tstrncpy(globalCxt.charset, "GBK", sizeof(globalCxt.charset));
   TsCharsetCxtGuard guard;
-  tsCharsetCxt = &globalCxt;
+  atomic_store_ptr(&tsCharsetCxt, &globalCxt);
   EXPECT_STREQ(taosConvCharset(NULL), "GBK");
 
-  tsCharsetCxt = NULL;
+  atomic_store_ptr(&tsCharsetCxt, NULL);
   EXPECT_STREQ(taosConvCharset(NULL), "UTF-8");
 }
 
@@ -919,38 +1056,63 @@ TEST(osStringTests, resolveCharsetCxtPrefersExplicitThenProcess) {
   SConvInfo globalCxt = {0};
   TsCharsetCxtGuard guard;
 
-  tsCharsetCxt = &globalCxt;
+  atomic_store_ptr(&tsCharsetCxt, &globalCxt);
   EXPECT_EQ(&explicitCxt, taosResolveCharsetCxt(&explicitCxt));
   EXPECT_EQ(&globalCxt, taosResolveCharsetCxt(NULL));
 
   // Neither set: stays NULL so conversion sites fall through to
   // DEFAULT_MBS_ENCODEC rather than dereferencing a missing context.
-  tsCharsetCxt = NULL;
+  atomic_store_ptr(&tsCharsetCxt, NULL);
   EXPECT_EQ(nullptr, taosResolveCharsetCxt(NULL));
 }
 
-TEST(osStringTests, acquireConvRejectsInvalidSlotAndReleasesBorrow) {
+TEST(osStringTests, acquireConvLazyOpenFailureReleasesBorrow) {
   SConv     slots[1] = {0};
   SConvInfo info = {0};
-  int32_t   idx = -1;
+  SConvBorrow borrow;
 
+  info.state = CONV_POOL_READY;
   info.gConv[M2C] = slots;
   info.gConvMaxNum[M2C] = 1;
+  tstrncpy(info.charset, "NOT-A-REAL-CHARSET", sizeof(info.charset));
   terrno = TSDB_CODE_SUCCESS;
 
-  EXPECT_EQ((iconv_t)-1, taosAcquireConv(&idx, M2C, &info));
-  EXPECT_EQ(idx, -1);
+  EXPECT_EQ((iconv_t)-1, taosAcquireConv(&borrow, M2C, &info));
+  EXPECT_EQ(nullptr, borrow.slot);
   EXPECT_EQ(info.convUsed[M2C], 0);
-  EXPECT_EQ(slots[0].inUse, 0);
-  EXPECT_EQ(terrno, TSDB_CODE_APP_ERROR);
+  EXPECT_NE(terrno, TSDB_CODE_SUCCESS);
+}
 
-  slots[0].conv = (iconv_t)-1;
-  terrno = TSDB_CODE_SUCCESS;
-  EXPECT_EQ((iconv_t)-1, taosAcquireConv(&idx, M2C, &info));
-  EXPECT_EQ(idx, -1);
-  EXPECT_EQ(info.convUsed[M2C], 0);
-  EXPECT_EQ(slots[0].inUse, 0);
-  EXPECT_EQ(terrno, TSDB_CODE_APP_ERROR);
+TEST(osStringTests, acquireConvReusesIdleHandleBeforeRetryingFailedSlot) {
+  ConvCacheGuard guard;
+  auto *info = static_cast<SConvInfo *>(taosConvInit("UTF-8"));
+  ASSERT_NE(nullptr, info);
+  SConvBorrow firstBorrow;
+  iconv_t first = taosAcquireConv(&firstBorrow, M2C, info);
+  ASSERT_NE((iconv_t)-1, first);
+
+  // Keep the probe borrowed and force only new opens to fail.
+  tstrncpy(info->charset, "NOT-A-REAL-CHARSET", sizeof(info->charset));
+  SConvBorrow borrow;
+  EXPECT_EQ((iconv_t)-1, taosAcquireConv(&borrow, M2C, info));
+  EXPECT_EQ(nullptr, borrow.slot);
+  EXPECT_EQ(1, info->convUsed[M2C]);
+  EXPECT_EQ(nullptr, info->freeList[M2C]);
+
+  taosReleaseConv(firstBorrow, first, M2C);
+  iconv_t reused = taosAcquireConv(&borrow, M2C, info);
+  EXPECT_EQ(first, reused);
+  EXPECT_EQ(firstBorrow.slot, borrow.slot);
+
+  // Hold the reusable handle so the next borrow must retry the failed slot.
+  tstrncpy(info->charset, "UTF-8", sizeof(info->charset));
+  SConvBorrow retryBorrow;
+  iconv_t retry = taosAcquireConv(&retryBorrow, M2C, info);
+  EXPECT_NE((iconv_t)-1, retry);
+  EXPECT_EQ(&info->gConv[M2C][1], retryBorrow.slot);
+  EXPECT_EQ(2, info->openCount[M2C]);
+  if (retry != (iconv_t)-1) taosReleaseConv(retryBorrow, retry, M2C);
+  if (reused != (iconv_t)-1) taosReleaseConv(borrow, reused, M2C);
 }
 
 // Verify the non-ASCII NCHAR-to-GBK conversion used by query-charset-sensitive
@@ -981,7 +1143,7 @@ TEST(osStringTests, explicitCharsetRoundTripIgnoresProcessCharset) {
   void *utf8 = taosConvInit("UTF-8");
   ASSERT_NE(nullptr, gbk);
   ASSERT_NE(nullptr, utf8);
-  tsCharsetCxt = utf8;
+  atomic_store_ptr(&tsCharsetCxt, utf8);
   const char encoded[] = "\xd6\xd0\xce\xc4";
   TdUcs4 decoded[4] = {0};
   int32_t length = 0;
@@ -1002,7 +1164,7 @@ TEST(osStringTests, characterBoundariesUseExplicitCharsetAndResetAfterError) {
   void *utf8 = taosConvInit("UTF-8");
   ASSERT_NE(nullptr, gbk);
   ASSERT_NE(nullptr, utf8);
-  tsCharsetCxt = utf8;
+  atomic_store_ptr(&tsCharsetCxt, utf8);
   const char gbkText[] = {(char)0x81, '@', '@', '\0', 'x'};
   uint8_t boundaries[sizeof(gbkText) + 1] = {};
   const uint8_t expected[] = {1, 0, 1, 1, 1, 1};
@@ -1011,7 +1173,7 @@ TEST(osStringTests, characterBoundariesUseExplicitCharsetAndResetAfterError) {
   EXPECT_NE(0, taosMbsCharBoundaries(gbkText, 1, gbk, boundaries));
   ASSERT_EQ(0, taosMbsCharBoundaries(gbkText, sizeof(gbkText), gbk, boundaries));
   EXPECT_EQ(0, memcmp(expected, boundaries, sizeof(expected)));
-  tsCharsetCxt = gbk;
+  atomic_store_ptr(&tsCharsetCxt, gbk);
   const char utf8Text[] = "\xf0\x9f\x98\x80";
   ASSERT_EQ(0, taosMbsCharBoundaries(utf8Text, 4, utf8, boundaries));
   EXPECT_EQ(1, boundaries[0]);

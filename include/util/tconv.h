@@ -18,6 +18,8 @@
 #ifndef TDENGINE_TCONV_H
 #define TDENGINE_TCONV_H
 
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -31,10 +33,14 @@ void*   taosConvInit(const char* charset);
 // invalid after it returns.
 void    taosConvDestroy();
 
-//iconv_t taosAcquireConv(int32_t *idx, ConvType type, void* charsetCxt);
-//void    taosReleaseConv(int32_t idx, iconv_t conv, ConvType type, void* charsetCxt);
+#ifdef BUILD_TEST_SEAM
+// Number of converter slot arrays currently resident. Test-only: lets the LRU
+// tests observe that eviction actually happened.
+int32_t taosConvOpenPoolCount(void);
+int32_t taosConvEntryCount(void);
+#endif
+
 //int32_t taosUcs4ToMbs(TdUcs4 *ucs4, int32_t ucs4_max_len, char *mbs, void* charsetCxt);
-//int32_t taosUcs4ToMbsEx(TdUcs4 *ucs4, int32_t ucs4_max_len, char *mbs, iconv_t conv);
 //bool    taosMbsToUcs4(const char *mbs, size_t mbs_len, TdUcs4 *ucs4, int32_t ucs4_max_len, int32_t *len, void* charsetCxt);
 //int32_t taosUcs4Compare(TdUcs4 *f1_ucs4, TdUcs4 *f2_ucs4, int32_t bytes);
 //int32_t taosUcs4Copy(TdUcs4 *target_ucs4, TdUcs4 *source_ucs4, int32_t len_ucs4);

@@ -126,7 +126,7 @@ Below are the business error codes for each module.
 | 0x80000149 | Security level conflicts with user's role constraints | The specified security level range does not meet the minimum floor required by the user's assigned roles | Adjust the security level to satisfy role constraints (e.g., SYSSEC requires min >= 4) |
 | 0x8000014A | Cannot enable MAC: preflight check failed | A user with a security policy role has an insufficient security level for MAC activation | Upgrade the user's security_level before enabling MAC |
 | 0x8000014B | Charset conversion failed | Input cannot be converted between the source and target character sets | Check that the charset settings match the input encoding |
-| 0x8000014C | Charset conversion cache is full | The process has reached its limit for cached charset conversion contexts | Reduce the number of distinct charsets, or restart the process after active conversions have completed |
+| 0x8000014C | Charset conversion cache is full | Older versions return this error when a process uses an eleventh distinct character set | To use more than 10 character sets per process, upgrade to a version that supports `charsetCacheSize` |
 
 #### tsc
 
