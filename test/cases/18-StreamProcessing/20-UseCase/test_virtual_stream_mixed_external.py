@@ -4,6 +4,7 @@ import datetime
 import os
 import sys
 import time
+import pytest
 
 from new_test_framework.utils import tdStream
 
@@ -271,7 +272,7 @@ class TestVirtualStreamMixedExternal:
         tdLog.info("same-source two-external-table fixture is ready")
 
     @classmethod
-    def _prepare_three_external_interval_fixture(cls, base_ms=None):
+    def _prepare_three_external_interval_fixture(cls, base_ms=None, precision="ns"):
         cls._cleanup_fixture()
         tdLog.info("creating three-external-source interval fixture objects")
 
@@ -327,14 +328,14 @@ class TestVirtualStreamMixedExternal:
         create_ext_source(cls.PG_SOURCE, "postgresql", cls.PG_DB)
         create_ext_source(cls.INFLUX_SOURCE, "influxdb", cls.INFLUX_DB)
 
-        tdSql.execute(f"CREATE DATABASE {cls.DB} VGROUPS 1 PRECISION 'ns'")
+        tdSql.execute(f"CREATE DATABASE {cls.DB} VGROUPS 1 PRECISION '{precision}'")
         tdSql.execute(f"CREATE TABLE {cls.DB}.same_t (ts TIMESTAMP, value_a INT)")
         tdSql.execute(
             f"CREATE STABLE {cls.DB}.{cls.THREE_EXT_INTERVAL_VSTB} "
             "(ts TIMESTAMP, tick INT, mysql_v INT, pg_v INT, influx_v BIGINT) "
             "TAGS (site NCHAR(16)) VIRTUAL 1"
         )
-        tdSql.execute(
+        vtable_sql = (
             f"CREATE VTABLE {cls.DB}.{cls.THREE_EXT_INTERVAL_VTABLE} ("
             f"tick FROM {cls.DB}.same_t.value_a, "
             f"mysql_v FROM {cls.MYSQL_SOURCE}.{cls.MYSQL_DB}.interval_t.value_a, "
@@ -344,7 +345,12 @@ class TestVirtualStreamMixedExternal:
             f"SERIES s_influx AS {cls.INFLUX_SOURCE}.{cls.INFLUX_DB}."
             f"{cls.INFLUX_MEASUREMENT} (host='site_all')"
         )
+        if precision != "ns":
+            tdSql.error(vtable_sql, expectedErrno=0x268f)
+            return False
+        tdSql.execute(vtable_sql)
         tdLog.info("three-external-source interval fixture is ready")
+        return True
 
     @classmethod
     def _seed_influx_measurement(cls):
@@ -1164,9 +1170,10 @@ class TestVirtualStreamMixedExternal:
         finally:
             self._cleanup_fixture()
 
-    def do_three_external_interval_stream(self):
-        self._prepare_three_external_interval_fixture()
+    def do_three_external_interval_stream(self, precision="ns"):
         try:
+            if self._prepare_three_external_interval_fixture(precision=precision) is False:
+                return
             self._create_three_external_trigger_stream(
                 self.THREE_EXT_INTERVAL_STREAM,
                 self.THREE_EXT_INTERVAL_SINK,
@@ -1362,13 +1369,15 @@ class TestVirtualStreamMixedExternal:
         finally:
             self._cleanup_fixture()
 
-    def test_virtual_stream_three_external_interval(self):
+    @pytest.mark.parametrize("precision", ["ms", "us", "ns"])
+    def test_virtual_stream_three_external_interval(self, precision):
         """Stream: interval trigger with MySQL, PostgreSQL, and InfluxDB virtual columns
 
         1. Create one virtual table whose data columns come from MySQL, PostgreSQL,
            and InfluxDB at the same timestamps.
         2. Create an INTERVAL stream over the virtual super table.
-        3. Insert twelve trigger rows and verify the first ten closed interval
+        3. Reject ms/us virtual tables referencing the nanosecond InfluxDB source.
+        4. For the supported ns destination, insert twelve trigger rows and verify the first ten closed interval
            windows in the result table.
 
         Catalog:
@@ -1385,7 +1394,7 @@ class TestVirtualStreamMixedExternal:
         History:
             - 2026-08-17 Wang Mingming Add three-source interval coverage
         """
-        self.do_three_external_interval_stream()
+        self.do_three_external_interval_stream(precision)
 
     def test_virtual_stream_three_external_sliding(self):
         """Stream: sliding trigger with MySQL, PostgreSQL, and InfluxDB virtual columns

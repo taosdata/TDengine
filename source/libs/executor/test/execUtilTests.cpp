@@ -33219,7 +33219,7 @@ TEST_F(ExternalWindowOperatorTest, RuntimeFilterSkipsLegacyFloatingKeys) {
 }
 
 TEST_F(ExternalWindowOperatorTest, RuntimeFilterBusinessTimestampBindingPrecision) {
-  for (int32_t mismatch : {0, 1, 2}) {
+  for (int32_t mismatch : {0, 1, 2, 3}) {
     SCOPED_TRACE(mismatch);
     RuntimeFilterJoinOwner owner;
     ASSERT_EQ(owner.init(10), 0);
@@ -33227,13 +33227,20 @@ TEST_F(ExternalWindowOperatorTest, RuntimeFilterBusinessTimestampBindingPrecisio
                                    mismatch == 1 ? TSDB_TIME_PRECISION_MICRO : TSDB_TIME_PRECISION_MILLI),
               0);
     ASSERT_EQ(owner.create({0, 3}), 0);
-    if (mismatch == 2) {
+    if (mismatch >= 2) {
       // Build raw precision differs from its primary timestamp, probe is safe.
       auto *slot =
           reinterpret_cast<SSlotDescNode *>(nodesListGetNode(owner.buildNode->node.pOutputDataBlockDesc->pSlots, 3));
       slot->dataType.precision = TSDB_TIME_PRECISION_MICRO;
     }
     ASSERT_EQ(owner.append({1}), 0);
+    if (mismatch == 2) {
+      auto *input = static_cast<ExternalWindowInput *>(owner.build->info);
+      auto *block = static_cast<SSDataBlock *>(taosArrayGetP(input->pBlocks, 0));
+      auto *timestamp = static_cast<SColumnInfoData *>(taosArrayGet(block->pDataBlock, 3));
+      int64_t value = 1000000;
+      ASSERT_EQ(colDataSetVal(timestamp, 0, reinterpret_cast<char *>(&value), false), 0);
+    }
     ASSERT_EQ(owner.append({}, 101, true), 0);
     gRuntimeFilterProjectedRows = 0;
     stub.set(projectApplyFunctionsWithSelect, countRuntimeFilterProjection);
@@ -33245,8 +33252,7 @@ TEST_F(ExternalWindowOperatorTest, RuntimeFilterBusinessTimestampBindingPrecisio
     ASSERT_EQ(owner.drain(&values), 0);
     EXPECT_EQ(gRuntimeFilterInstallColumnCounts, (std::vector<int32_t>{mismatch == 0 ? 2 : 1}));
     stub.reset(optrInstallStreamJoinFilter);
-    // Original binding uses MILLI on both sides, including the raw MICRO business column.
-    EXPECT_EQ(values, (std::vector<int32_t>{1}));
+    EXPECT_EQ(values, (mismatch == 3 ? std::vector<int32_t>{} : std::vector<int32_t>{1}));
     EXPECT_EQ(gRuntimeFilterProjectedRows, 1);  // safe INT survives the rejected timestamp candidate
   }
 }

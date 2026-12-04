@@ -14,7 +14,7 @@
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 
 # -*- coding: utf-8 -*-
-from new_test_framework.utils import tdLog, tdSql
+from new_test_framework.utils import tdLog, tdSql, etool
 
 
 class TestVtableCrossPrecision:
@@ -532,12 +532,10 @@ class TestVtableCrossPrecision:
         print("us vtable mixed sources ....................... [ passed ]")
 
     def test_precision_saturation_boundary(self):
-        """Large ms timestamp scaled up to ns must saturate, not overflow.
+        """An unrepresentable ns timestamp must not become a saturated data value.
 
-        convertTimePrecision guards ms->ns with INT64_MAX/1e6 and returns
-        INT64_MAX on overflow. A source ms value past that threshold, read
-        through an ns-precision vtable, must yield INT64_MAX with no crash or
-        signed-overflow UB.
+        A source ms value beyond the ns TIMESTAMP range must report an output
+        conversion error instead of returning an unrelated INT64_MAX timestamp.
 
         Catalog:
             - VirtualTable
@@ -555,8 +553,6 @@ class TestVtableCrossPrecision:
         tdSql.execute("drop database if exists cp_sat_ms;")
         tdSql.execute("create database cp_sat_ms precision 'ms' vgroups 1 buffer 3;")
         tdSql.execute("create table cp_sat_ms.t0 (ts timestamp, v int);")
-        # INT64_MAX / 1_000_000 == 9223372036854 (truncated). A ms value one
-        # beyond that saturates when scaled to ns.
         sat_ms = 9223372036855
         tdSql.execute(f"insert into cp_sat_ms.t0 values ({sat_ms}, 1);")
 
@@ -564,10 +560,69 @@ class TestVtableCrossPrecision:
         tdSql.execute("create database cp_sat_ns precision 'ns' vgroups 1 buffer 3;")
         tdSql.execute(
             "create vtable cp_sat_ns.v1 (ts timestamp, v int from cp_sat_ms.t0.v);")
-        tdSql.query("select ts, v from cp_sat_ns.v1;")
-        tdSql.checkRows(1)
-        tdSql.checkData(0, 0, 9223372036854775807)  # INT64_MAX
+        tdSql.error("select ts, v from cp_sat_ns.v1;", expectedErrno=0x0112)
         print("precision saturation boundary ................. [ passed ]")
+
+    def do_timestamp_value_conversion_matrix(self):
+        precisions = {"ms": 1000000, "us": 1000, "ns": 1}
+        maximum = (1 << 63) - 1
+        minimum = -(1 << 63)
+        for precision in precisions:
+            database = f"cp_value_{precision}"
+            tdSql.execute(f"drop database if exists {database}")
+            tdSql.execute(f"create database {database} precision '{precision}' vgroups 1 buffer 3")
+            tdSql.execute(f"create table {database}.t (ts timestamp, t timestamp, v int)")
+        for source, source_factor in precisions.items():
+            for destination, destination_factor in precisions.items():
+                virtual = f"cp_value_{destination}.v_{source}"
+                tdSql.execute(f"create vtable {virtual} (ts timestamp, t timestamp from cp_value_{source}.t.t, "
+                              f"v int from cp_value_{source}.t.v)")
+                values = {minimum, maximum, -1000001, -1, 0, 1, 1000001}
+                if source_factor > destination_factor:
+                    boundary = maximum // (source_factor // destination_factor)
+                    for distance in (-1, 0, 1):
+                        values.add(boundary + distance)
+                        values.add(-boundary + distance)
+                for value in sorted(values) + [None]:
+                    tdSql.execute(f"delete from cp_value_{source}.t")
+                    literal = "NULL" if value is None else f"'{value}'"
+                    tdSql.execute(f"insert into cp_value_{source}.t values ('2026-01-01', {literal}, 1)")
+                    query = f"select cast(t as bigint) from {virtual}"
+                    if value is None:
+                        expected = None
+                    else:
+                        nanos = value * source_factor
+                        expected = (abs(nanos) // destination_factor) * (1 if nanos >= 0 else -1)
+                    if expected is not None and not minimum <= expected <= maximum:
+                        tdSql.error(query, expectedErrno=0x0112)
+                    else:
+                        tdSql.query(query)
+                        tdSql.checkRows(1)
+                        tdSql.checkData(0, 0, expected)
+        for precision in precisions:
+            tdSql.execute(f"drop database cp_value_{precision}")
+
+    def test_timestamp_value_conversion_matrix(self):
+        """Virtual timestamp output conversion across the complete precision matrix.
+
+        1. Check all nine source and destination precision pairs.
+        2. Check positive and negative conversion boundaries and both int64 endpoints.
+        3. Preserve NULL and truncation toward zero when reducing precision.
+        4. Reject only data values unrepresentable in the declared output type.
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.4.4.0
+
+        Labels: virtual, cross_precision, boundary, ci
+
+        Jira: https://project.feishu.cn/taosdata_td/defect/detail/7194318749
+
+        History:
+            - 2026-12-03 Created
+        """
+        self.do_timestamp_value_conversion_matrix()
 
     def test_same_precision_regression(self):
         """T9: same-precision vtables (ms/us/ns) must produce correct results.

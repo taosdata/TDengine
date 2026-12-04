@@ -141,6 +141,15 @@ int64_t taosTimeTruncateIANA(int64_t ts, int64_t truncateUnit, int8_t fdow,
 // Conservative preimage of a closed timestamp bound under precision conversion.
 int64_t convertTimeAlignBound(int64_t ts, int8_t from, int8_t to, bool upper);
 int64_t convertTimePrecision(int64_t ts, int32_t fromPrecision, int32_t toPrecision);
+int32_t convertTimePrecisionChecked(int64_t ts, int32_t fromPrecision, int32_t toPrecision, int64_t* result);
+typedef struct STimestampKey {
+  int64_t seconds;
+  int64_t nanoseconds;
+} STimestampKey;
+
+int32_t makeTimestampKey(int64_t ts, int32_t precision, STimestampKey* key);
+int32_t compareTimestampPrecision(int64_t left, int32_t leftPrecision, int64_t right, int32_t rightPrecision,
+                                  int32_t* result);
 int32_t convertCalendarTimeFromUnitToPrecision(int64_t time,  char fromUnit, int32_t toPrecision,int64_t* pRes);
 int32_t convertTimeFromPrecisionToUnit(int64_t time, int32_t fromPrecision, char toUnit, int64_t* pRes);
 int32_t convertStringToTimestamp(int16_t type, char* inputData, int64_t timePrec, int64_t* timeVal, timezone_t tz, void* charsetCxt);
