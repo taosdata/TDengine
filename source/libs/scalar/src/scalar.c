@@ -3057,7 +3057,10 @@ EDealRes sclRewriteCaseWhen(SNode **pNode, SScalarCtx *ctx) {
     res->node.resType = node->node.resType;
   } else {
     int32_t type = output.columnData->info.type;
-    if (IS_VAR_DATA_TYPE(type)) {  // todo refactor
+    if (type == TSDB_DATA_TYPE_DECIMAL) {
+      res->datum.p = output.columnData->pData;
+      output.columnData->pData = NULL;
+    } else if (IS_VAR_DATA_TYPE(type)) {
       if (IS_STR_DATA_BLOB(type)) {
         res->datum.p = taosMemoryCalloc(blobDataTLen(output.columnData->pData) + 1,
                                         sizeof(char));  // add \0 to the end for print json value
