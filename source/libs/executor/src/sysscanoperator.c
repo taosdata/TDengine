@@ -173,6 +173,15 @@ typedef struct SSysTableScanInfo {
   SHashObj* pRefTableCfgCache;   // "refDbName.refTableName" -> SRefTableCfgCacheEntry
   SHashObj* pRefTagValueCache;   // qualified source tag -> terminal value (including NULL)
 
+  // scan-level cache for ins_virtual_tables_referencing column-ref validation:
+  // "srcDbName.srcTableName" -> SVtbRefTableCacheEntry (schema, or a terminal
+  // "table is gone" verdict). Without it every child virtual table of a virtual
+  // super table re-fetches the same source tables, turning one SHOW VTABLE
+  // VALIDATE over N children into N x (refs per child) blocking RPCs. Shares
+  // pRefDbVgInfoCache with the ins_tags path, so a db's vgroup info is asked
+  // from the mnode once per scan for both.
+  SHashObj* pVtbRefTableCache;
+
   // tag_name equality pre-filter, extracted from pCondition per scan call (same
   // helper as the db_name/stable_name pre-filter): the tag name is known from
   // the local tag schema before any ref resolution, so the fill loop can skip
@@ -2368,6 +2377,14 @@ static int32_t sysTableVirtualTableRefFillPaused(SOperatorInfo* pOperator, const
   return code;
 }
 
+// Equality of a stored var-string column value against a plain C literal.
+// STR_TO_VARSTR does not NUL-terminate and the reused info buffers keep bytes
+// of the previous, possibly longer name, so a length-aware compare is required.
+static bool sysTableVarStrEquals(const char* varstr, const char* plain) {
+  int32_t len = varDataLen(varstr);
+  return (int32_t)strlen(plain) == len && strncmp(varDataVal(varstr), plain, len) == 0;
+}
+
 static SSDataBlock* sysTableScanVirtualTableRef(SOperatorInfo* pOperator) {
   int32_t            code = TSDB_CODE_SUCCESS;
   int32_t            lino = 0;
@@ -2415,6 +2432,38 @@ static SSDataBlock* sysTableScanVirtualTableRef(SOperatorInfo* pOperator) {
   code = doExtractDbName(pVtableRefInfo->vDbName, pInfo, pAPI);
   QUERY_CHECK_CODE(code, lino, _end);
 
+  // Pre-filter for the full scan below, mirroring the ins_tags scan: top-level
+  // ANDed equalities on virtual_db_name / virtual_stable_name /
+  // virtual_table_name are known from the cursor entry (and its parent) before
+  // any ref is resolved, so non-matching virtual tables are skipped instead of
+  // being fully validated -- one blocking cross-vnode RPC per ref -- only to be
+  // discarded by the block-level filter. SHOW VTABLE VALIDATE rewrites to
+  // `virtual_db_name = db AND virtual_stable_name = name`, so without this the
+  // children of every other virtual super table in the database are validated
+  // too. VARCHAR literals only; anything else falls back to the block filter.
+  char condVDbName[TSDB_DB_NAME_LEN] = {0};
+  char condVStbName[TSDB_TABLE_NAME_LEN] = {0};
+  char condVTbName[TSDB_TABLE_NAME_LEN] = {0};
+  bool hasCondVDbName =
+      pInfo->pCondition != NULL &&
+      sysTableIsCondOnColumn(pInfo->pCondition, "virtual_db_name", condVDbName, sizeof(condVDbName));
+  bool hasCondVStbName =
+      pInfo->pCondition != NULL &&
+      sysTableIsCondOnColumn(pInfo->pCondition, "virtual_stable_name", condVStbName, sizeof(condVStbName));
+  bool hasCondVTbName =
+      pInfo->pCondition != NULL &&
+      sysTableIsCondOnColumn(pInfo->pCondition, "virtual_table_name", condVTbName, sizeof(condVTbName));
+
+  // This vnode belongs to exactly one database, so a db equality that misses it
+  // empties the scan.
+  if (hasCondVDbName && !sysTableVarStrEquals(pVtableRefInfo->vDbName, condVDbName)) {
+    blockDataDestroy(pDataBlock);
+    taosMemoryFreeClear(pVtableRefInfo);
+    pInfo->loadInfo.totalRows = 0;
+    setOperatorCompleted(pOperator);
+    return NULL;
+  }
+
   if (pInfo->pCur == NULL) {
     pInfo->pCur = pAPI->metaFn.openTableMetaCursor(pInfo->readHandle.vnode);
     if (pInfo->pCur) pInfo->pCur->txnId = pInfo->readHandle.txnId;
@@ -2450,7 +2499,15 @@ static SSDataBlock* sysTableScanVirtualTableRef(SOperatorInfo* pOperator) {
       continue;
     } else if (pInfo->pCur->mr.me.type == TSDB_NORMAL_TABLE) {
       continue;
-    } else if (pInfo->pCur->mr.me.type == TSDB_VIRTUAL_NORMAL_TABLE) {
+    }
+
+    // virtual_table_name equality is decided by the entry's own name, so it is
+    // known before the parent meta is read and before a single ref is resolved.
+    if (hasCondVTbName && strcmp(pInfo->pCur->mr.me.name, condVTbName) != 0) {
+      continue;
+    }
+
+    if (pInfo->pCur->mr.me.type == TSDB_VIRTUAL_NORMAL_TABLE) {
       qDebug("sysTableScanUserVcCols cursor get virtual normal table, %s", GET_TASKID(pTaskInfo));
 
       STR_TO_VARSTR(pVtableRefInfo->vTableName, pInfo->pCur->mr.me.name);
@@ -2543,6 +2600,19 @@ static SSDataBlock* sysTableScanVirtualTableRef(SOperatorInfo* pOperator) {
       }
     } else {
       qDebug("sysTableScanUserVcCols cursor get invalid table, %s", GET_TASKID(pTaskInfo));
+      continue;
+    }
+
+    // Virtual stable name as this row will report it: the parent's for a child,
+    // the entry's own name for a virtual normal table. Deliberately compared by
+    // NAME on the entry the cursor just returned rather than by a uid resolved
+    // before the loop: the cursor is paused around every ref validation, so a
+    // stable dropped and recreated under the same name in that window hands its
+    // new children a new suid, and a cached uid would silently drop their rows.
+    // Comparing the current parent name keeps the pre-filter equivalent to the
+    // block-level filter while still skipping the refs of other virtual super
+    // tables, which is where the RPCs go.
+    if (hasCondVStbName && !sysTableVarStrEquals(pVtableRefInfo->vStbName, condVStbName)) {
       continue;
     }
 
@@ -3276,7 +3346,7 @@ static int32_t vtbRefGetDbVgInfo(void* clientRpc, SEpSet* pEpSet, int32_t acctId
                                  SExecTaskInfo* pTaskInfo, SDBVgInfo** ppVgInfo);
 static int32_t vtbRefGetVgId(SDBVgInfo* dbInfo, const char* dbFName, const char* tbName, int32_t* pVgId,
                              SEpSet* pEpSet);
-static void    vtbRefBuildRemoteCacheKey(char* buf, int32_t size, const char* dbName, const char* tableName);
+static void    vtbRefBuildCacheKey(char* buf, int32_t size, const char* dbName, const char* tableName);
 
 // Cache entry for one fetched remote table cfg in the ref-tag chain path (internal to
 // this file: the exported Init/Clear pair encapsulates it, external callers only pass
@@ -3493,7 +3563,7 @@ static int32_t sysTagsFetchRemoteCfg(SRefChainCtx* pCtx, const char* refDbName, 
   // cfg cache: the same source table is fetched at most once per scan, no
   // matter how many ref tags (of how many child tables) point at it
   char cacheKey[TSDB_DB_FNAME_LEN + TSDB_TABLE_NAME_LEN + 2];
-  vtbRefBuildRemoteCacheKey(cacheKey, sizeof(cacheKey), refDbName, refTableName);
+  vtbRefBuildCacheKey(cacheKey, sizeof(cacheKey), refDbName, refTableName);
   if (pCtx->pRefTableCfgCache != NULL) {
     SRefTableCfgCacheEntry* pEntry = taosHashGet(pCtx->pRefTableCfgCache, cacheKey, strlen(cacheKey));
     if (pEntry != NULL) {
@@ -5140,7 +5210,7 @@ static int32_t vtbRefCopyColRefs(const SColRef* pSrc, int32_t numOfRefs, SColRef
 
   SColRef* pDst = taosMemoryMalloc(numOfRefs * sizeof(SColRef));
   if (pDst == NULL) {
-    return terrno;
+    return TSDB_CODE_OUT_OF_MEMORY;
   }
 
   TAOS_MEMCPY(pDst, pSrc, numOfRefs * sizeof(SColRef));
@@ -5220,7 +5290,8 @@ static int32_t vtbRefBuildColNameIndex(SSchema* pSchemas, int32_t numOfCols, int
   SHashObj* pIndex = taosHashInit(totalCols > 0 ? totalCols : 8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY),
                                   true, HASH_NO_LOCK);
   if (pIndex == NULL) {
-    return terrno;
+    // capacity and hash function are always valid here, so this is an allocation failure
+    return TSDB_CODE_OUT_OF_MEMORY;
   }
   for (int32_t i = 0; i < totalCols; ++i) {
     code = taosHashPut(pIndex, pSchemas[i].name, strlen(pSchemas[i].name), &i, sizeof(int32_t));
@@ -5233,10 +5304,17 @@ static int32_t vtbRefBuildColNameIndex(SSchema* pSchemas, int32_t numOfCols, int
   return TSDB_CODE_SUCCESS;
 }
 
-static SVtbRefSchemaCache* vtbRefCreateSchemaCache(ETableType type, SMetaReader* pReader) {
+// Build the owned schema cache of the table the reader is positioned on.
+// Returns TSDB_CODE_SUCCESS with *ppCache set. On failure *ppCache is NULL and the
+// return value is the reason itself, never the thread's terrno (which may be a
+// stale code from an earlier step): an allocation or index failure is transient
+// and must not be shared, while an entry type this validator cannot follow is a
+// permanent verdict about the table. The caller picks the two apart by code.
+static int32_t vtbRefCreateSchemaCache(ETableType type, SMetaReader* pReader, SVtbRefSchemaCache** ppCache) {
+  *ppCache = NULL;
   SVtbRefSchemaCache* pCache = taosMemoryCalloc(1, sizeof(SVtbRefSchemaCache));
   if (pCache == NULL) {
-    return NULL;
+    return TSDB_CODE_OUT_OF_MEMORY;
   }
 
   int32_t code = TSDB_CODE_SUCCESS;
@@ -5256,8 +5334,9 @@ static SVtbRefSchemaCache* vtbRefCreateSchemaCache(ETableType type, SMetaReader*
     pSrcTagSchemas = pReader->me.stbEntry.schemaTag.pSchema;
     pCache->hasTagSchema = true;
   } else {
+    // An entry type this validator cannot follow: permanent for this table.
     taosMemoryFree(pCache);
-    return NULL;
+    return TSDB_CODE_PAR_INVALID_REF_COLUMN;
   }
 
   // Allocate and copy schemas (deep copy to own the memory)
@@ -5265,7 +5344,7 @@ static SVtbRefSchemaCache* vtbRefCreateSchemaCache(ETableType type, SMetaReader*
   SSchema* pAllSchemas = taosMemoryMalloc(totalCols * sizeof(SSchema));
   if (pAllSchemas == NULL) {
     taosMemoryFree(pCache);
-    return NULL;
+    return TSDB_CODE_OUT_OF_MEMORY;
   }
 
   // Copy column schemas
@@ -5287,12 +5366,14 @@ static SVtbRefSchemaCache* vtbRefCreateSchemaCache(ETableType type, SMetaReader*
   code = vtbRefBuildColNameIndex(pAllSchemas, numOfCols, numOfTags, &pCache->pColNameIndex);
 
   if (code != TSDB_CODE_SUCCESS) {
+    // Allocation/index failure: transient, the caller reports it for this ref only.
     taosMemoryFree(pAllSchemas);
     taosMemoryFree(pCache);
-    return NULL;
+    return code;
   }
 
-  return pCache;
+  *ppCache = pCache;
+  return TSDB_CODE_SUCCESS;
 }
 
 static void vtbRefFreeSchemaCache(SVtbRefSchemaCache* pCache) {
@@ -5411,24 +5492,164 @@ static int32_t vtbRefCreateSchemaCacheFromMetaRsp(STableMetaRsp* pMetaRsp, SVtbR
   return TSDB_CODE_SUCCESS;
 }
 
-static void vtbRefBuildRemoteCacheKey(char* buf, int32_t size, const char* dbName, const char* tableName) {
+// One key space for every path that resolves a source table (local meta read,
+// remote vnode fetch, negative entries): the db-qualified "db.table". This keeps
+// same-named tables in different databases from sharing one entry, which the
+// old bare table name did once the hash outlived a single virtual table.
+// It does NOT by itself make the local meta read db-aware -- a vnode only holds
+// one database, so the bare-name lookup needs its own guard (see the cross-db
+// guard in vtbRefGetTableEntry).
+static void vtbRefBuildCacheKey(char* buf, int32_t size, const char* dbName, const char* tableName) {
   snprintf(buf, size, "%s.%s", dbName, tableName);
 }
 
-static SVtbRefTableCacheEntry* vtbRefGetRemoteCacheEntry(SHashObj* pTableCache, const char* dbName,
-                                                         const char* tableName) {
+static SVtbRefTableCacheEntry* vtbRefGetCacheEntry(SHashObj* pTableCache, const char* dbName,
+                                                   const char* tableName) {
   char key[TSDB_DB_FNAME_LEN + TSDB_TABLE_NAME_LEN + 2];
-  vtbRefBuildRemoteCacheKey(key, sizeof(key), dbName, tableName);
+  vtbRefBuildCacheKey(key, sizeof(key), dbName, tableName);
   return (SVtbRefTableCacheEntry*)taosHashGet(pTableCache, key, strlen(key));
 }
 
-static int32_t vtbRefPutRemoteCacheEntry(SHashObj* pTableCache, const char* dbName, const char* tableName,
-                                         SVtbRefTableCacheEntry* pEntry) {
+// taosHashPut updates in place (the cache is created with update=true), so a
+// later authoritative entry replaces an earlier one under the same key and the
+// freeFp releases the superseded contents.
+static int32_t vtbRefPutCacheEntry(SHashObj* pTableCache, const char* dbName, const char* tableName,
+                                   SVtbRefTableCacheEntry* pEntry) {
   char key[TSDB_DB_FNAME_LEN + TSDB_TABLE_NAME_LEN + 2];
-  vtbRefBuildRemoteCacheKey(key, sizeof(key), dbName, tableName);
+  vtbRefBuildCacheKey(key, sizeof(key), dbName, tableName);
   int32_t code = taosHashPut(pTableCache, key, strlen(key), pEntry, sizeof(SVtbRefTableCacheEntry));
 
   return (code == TSDB_CODE_DUP_KEY) ? TSDB_CODE_SUCCESS : code;
+}
+
+// Upper bound on the scan-level table cache. Each entry carries a full schema
+// cache (column-name hash included) plus a deep-copied colRef, and a scan over a
+// database whose virtual tables all reference DIFFERENT source tables would
+// otherwise grow this without backpressure until the statement ends. Past the
+// bound new tables simply resolve uncached.
+#define VTB_REF_TABLE_CACHE_MAX_NUM 4096
+
+// Put with a size guard: an existing key is always updated (a placeholder must
+// be replaceable by the authoritative answer), a new key is only added below the
+// bound. Returns true when the hash took a copy, in which case it owns the
+// entry contents; on false the caller keeps ownership and must release it.
+static bool vtbRefTryPutCacheEntry(SHashObj* pTableCache, const char* dbName, const char* tableName,
+                                   SVtbRefTableCacheEntry* pEntry) {
+  if (pTableCache == NULL) {
+    return false;
+  }
+  if (vtbRefGetCacheEntry(pTableCache, dbName, tableName) == NULL &&
+      taosHashGetSize(pTableCache) >= VTB_REF_TABLE_CACHE_MAX_NUM) {
+    static int32_t warned = 0;
+    if (atomic_val_compare_exchange_32(&warned, 0, 1) == 0) {
+      qWarn("vtb-ref table cache reached %d entries, resolving the rest uncached",
+            VTB_REF_TABLE_CACHE_MAX_NUM);
+    }
+    return false;
+  }
+  return vtbRefPutCacheEntry(pTableCache, dbName, tableName, pEntry) == TSDB_CODE_SUCCESS;
+}
+
+// Whether a code authoritatively means "this table is not here" -- as opposed to
+// a timeout, transport/send failure, deserialize error, OOM or an internal vnode
+// error, which the fetch path maps onto the very same row error.
+// The meta readers map only TSDB_CODE_NOT_FOUND to TSDB_CODE_PAR_TABLE_NOT_EXIST
+// (metaQuery.c:94/117/219/286/311 and the name.idx lookup at :326) and return
+// every other error unchanged, so
+// this same test also separates "the table is gone" from "the read failed" on the
+// local path. Only authoritative answers may be memoized: a transient one must
+// stay retryable by the remaining refs of the scan.
+// Not static on purpose: the unit test drives it directly.
+bool vtbRefMetaCodeMeansTableGone(int32_t code) {
+  return code == TSDB_CODE_PAR_TABLE_NOT_EXIST || code == TSDB_CODE_TDB_TABLE_NOT_EXIST;
+}
+
+// Whether a resolved verdict may be kept in the scan-level table cache. Only an
+// answer that will still be true for the rest of the statement may be shared:
+// a usable schema, an authoritative "not here", or a permanent verdict about the
+// table's shape (an entry type this validator cannot follow). A transient read or
+// allocation failure is none of those, so it stays call-owned: that one ref is
+// reported failed and the next child re-reads the table, i.e. the scan can
+// recover mid-statement instead of replaying the failure until it ends.
+// Not static on purpose: the unit test drives it directly.
+bool vtbRefVerdictCacheable(int32_t errCode) {
+  return errCode == TSDB_CODE_SUCCESS || vtbRefMetaCodeMeansTableGone(errCode) ||
+         errCode == TSDB_CODE_PAR_INVALID_REF_COLUMN;
+}
+
+// Replay a cached terminal verdict with the arguments its original failure used,
+// so err_code and err_msg stay byte-identical: buildVtbRefErrMsg renders
+// "database does not exist" only when no table is named, and "table does not
+// exist" only when one is.
+static void vtbRefFailFromEntry(SVtbRefFailure* pFail, const SVtbRefTableCacheEntry* pEntry, const char* refDbName,
+                                const char* refTableName) {
+  if (pEntry->errCode == TSDB_CODE_MND_DB_NOT_EXIST) {
+    vtbRefFailSet(pFail, pEntry->errCode, refDbName, NULL, NULL);
+  } else {
+    vtbRefFailSet(pFail, pEntry->errCode, refDbName, refTableName, NULL);
+  }
+}
+
+// Memorize a terminal "this table is gone" answer so the remaining refs to the
+// same table do not repeat the RPC that already failed. Callers must have
+// established that the answer is authoritative (see vtbRefMetaCodeMeansTableGone).
+// errCode is stored as the caller's verdict (TSDB_CODE_PAR_TABLE_NOT_EXIST), NOT
+// TSDB_CODE_TDB_TABLE_NOT_EXIST: the latter is the local path's "not on this
+// vnode", which must keep falling through to the remote fetch.
+static void vtbRefPutNegativeCacheEntry(SHashObj* pTableCache, const char* dbName, const char* tableName,
+                                        int32_t errCode) {
+  if (pTableCache == NULL) {
+    return;
+  }
+  SVtbRefTableCacheEntry* pEntry = taosMemoryCalloc(1, sizeof(SVtbRefTableCacheEntry));
+  if (pEntry == NULL) {
+    return;  // best effort: without the entry the next ref just retries the RPC
+  }
+  pEntry->errCode = errCode;
+  pEntry->tableType = 0;
+  pEntry->pSchemaCache = NULL;
+  // Nothing heap-based lives inside a negative entry, so only the hash's copy
+  // needs to survive; the original is released either way.
+  TAOS_UNUSED(vtbRefTryPutCacheEntry(pTableCache, dbName, tableName, pEntry));
+  taosMemoryFree(pEntry);
+}
+
+// Lazy-init the scan-level caches used by ins_virtual_tables_referencing ref
+// validation. Best effort: on allocation failure the scan runs uncached, it
+// only loses the reuse. Runs on the single scan worker thread (HASH_NO_LOCK).
+// The vgInfo hash is the same field the ins_tags path uses, so its existing
+// init/clear pair keeps the ownership rules; the cfg hash of that pair is NOT
+// created here, this path never reads TABLE_CFG and the two paths cannot run in
+// one scan anyway (a scan serves a single system table).
+static void vtbRefEnsureScanCaches(const SSysTableScanInfo* pInfo, SHashObj** ppDbVgInfoCache,
+                                   SHashObj** ppTableCache) {
+  SSysTableScanInfo* pMutable = (SSysTableScanInfo*)pInfo;
+  if (pMutable->pRefDbVgInfoCache == NULL) {
+    pMutable->pRefDbVgInfoCache =
+        taosHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), true, HASH_NO_LOCK);
+    if (pMutable->pRefDbVgInfoCache == NULL) {
+      qError("failed to create ref db vgInfo cache since %s", tstrerror(terrno));
+    }
+  }
+  if (pMutable->pVtbRefTableCache == NULL) {
+    pMutable->pVtbRefTableCache =
+        taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), true, HASH_NO_LOCK);
+    if (pMutable->pVtbRefTableCache == NULL) {
+      qError("failed to create vtb-ref table cache since %s", tstrerror(terrno));
+    } else {
+      taosHashSetFreeFp(pMutable->pVtbRefTableCache, vtbRefCleanupTableCacheEntryContents);
+    }
+  }
+  *ppDbVgInfoCache = pMutable->pRefDbVgInfoCache;
+  *ppTableCache = pMutable->pVtbRefTableCache;
+}
+
+// Drop the scan-level table cache (entry contents released by the freeFp).
+static void vtbRefClearScanTableCache(SHashObj** ppTableCache) {
+  if (*ppTableCache != NULL) {
+    taosHashCleanup(*ppTableCache);
+    *ppTableCache = NULL;
+  }
 }
 
 // Callback for async RPC responses during validation
@@ -5724,15 +5945,37 @@ static bool vtbRefColExistsInSchema(SSchema* pSchemas, int32_t numOfCols, int32_
   return false;
 }
 
-// Get table schema from local vnode meta and cache it
-// Returns: TSDB_CODE_SUCCESS with pEntry filled, or error code
-static int32_t vtbRefGetTableSchemaLocal(const SSysTableScanInfo* pInfo, SStorageAPI* pAPI, const char* refTableName,
-                                         SHashObj* pTableCache, SVtbRefTableCacheEntry** ppEntry) {
+// Resolve one source table of a column/tag ref to a cache entry, and return the
+// scan-owned entry in *ppEntry. Despite the historical name this is NOT only a
+// local read: on a cache hit the entry may equally be a schema fetched earlier
+// from a remote vnode, or a terminal "table is gone" verdict -- the caller
+// dispatches on errCode (SUCCESS = resolve against this schema,
+// TDB_TABLE_NOT_EXIST = "not on this vnode", still worth asking the remote
+// path, anything else = terminal verdict to report as-is). Do NOT tighten the
+// hit condition below to errCode == SUCCESS: the negative cache is consumed
+// exactly here.
+// Returns: TSDB_CODE_SUCCESS with *pEntry set, or an error code. *pEntryOwned is
+// set when the entry is NOT in the cache -- either the cache is full, or the
+// verdict is a transient failure that must not be shared -- and it then belongs
+// to the CALLER, who releases it with vtbRefFreeTableCacheEntry; an entry that
+// lives in the hash must not be freed. A NULL *pEntry means "not on this vnode",
+// the same as a TDB_TABLE_NOT_EXIST entry.
+// *pLocalGoneAuthoritative is set only when the local meta reader itself answered
+// "no such table", which is what makes the vgId == localVgId shortcut below
+// allowed to memorize a negative verdict.
+static int32_t vtbRefGetTableEntry(const SSysTableScanInfo* pInfo, SStorageAPI* pAPI, const char* refDbName,
+                                   const char* refTableName, SHashObj* pTableCache,
+                                   SVtbRefTableCacheEntry** ppEntry, bool* pEntryOwned,
+                                   bool* pLocalGoneAuthoritative) {
   int32_t     code = TSDB_CODE_SUCCESS;
   SMetaReader srcReader = {0};
 
+  *ppEntry = NULL;
+  *pEntryOwned = false;
+  *pLocalGoneAuthoritative = false;
+
   // Check cache first
-  SVtbRefTableCacheEntry* pEntry = taosHashGet(pTableCache, refTableName, strlen(refTableName));
+  SVtbRefTableCacheEntry* pEntry = vtbRefGetCacheEntry(pTableCache, refDbName, refTableName);
   if (pEntry != NULL) {
     *ppEntry = pEntry;
     return TSDB_CODE_SUCCESS;
@@ -5742,6 +5985,31 @@ static int32_t vtbRefGetTableSchemaLocal(const SSysTableScanInfo* pInfo, SStorag
   pEntry = taosMemoryCalloc(1, sizeof(SVtbRefTableCacheEntry));
   if (pEntry == NULL) {
     return terrno;
+  }
+
+  // Cross-db guard. The meta lookup below is by BARE table name, because a
+  // vnode holds the tables of exactly one database. A ref into another database
+  // must therefore never be answered from here: a same-named table in THIS
+  // vnode's db would be read instead and then cached under the other db's key,
+  // reporting a valid ref as broken (or the reverse) without ever consulting
+  // the db-routed remote path. getBasicInfo reports the "acctId.dbName" form,
+  // so compare the part after the first '.' (a bare name has no '.' and then
+  // the whole string is compared, which is still the local db name).
+  const char* localDbFName = NULL;
+  pAPI->metaFn.getBasicInfo(pInfo->readHandle.vnode, &localDbFName, NULL, NULL);
+  if (localDbFName != NULL) {
+    const char* sep = strchr(localDbFName, '.');
+    const char* localDb = (sep != NULL) ? (sep + 1) : localDbFName;
+    if (strcmp(localDb, refDbName) != 0) {
+      // Not this vnode's db: skip the meta read and let the caller route by db.
+      // The remote fetch replaces this placeholder in place once it succeeds.
+      pEntry->errCode = TSDB_CODE_TDB_TABLE_NOT_EXIST;
+      pEntry->pSchemaCache = NULL;
+      bool stored = vtbRefTryPutCacheEntry(pTableCache, refDbName, refTableName, pEntry);
+      taosMemoryFree(pEntry);
+      *ppEntry = stored ? vtbRefGetCacheEntry(pTableCache, refDbName, refTableName) : NULL;
+      return TSDB_CODE_SUCCESS;
+    }
   }
 
   // LOCK (not NOLOCK): callers hold no meta lock (the table-meta cursor is
@@ -5756,8 +6024,14 @@ static int32_t vtbRefGetTableSchemaLocal(const SSysTableScanInfo* pInfo, SStorag
 
   if (code != TSDB_CODE_SUCCESS) {
     pAPI->metaReaderFn.clearReader(&srcReader);
-    pEntry->errCode = TSDB_CODE_TDB_TABLE_NOT_EXIST;
+    // Only an authoritative not-found becomes the shared "not on this vnode"
+    // verdict (which the caller still routes to the remote path). A read failure
+    // -- IO, lock, corruption, OOM -- keeps its own code and is never shared, so
+    // this ref is reported failed while the next child re-reads the table.
+    bool gone = vtbRefMetaCodeMeansTableGone(code);
+    pEntry->errCode = gone ? TSDB_CODE_TDB_TABLE_NOT_EXIST : code;
     pEntry->pSchemaCache = NULL;
+    *pLocalGoneAuthoritative = gone;
   } else {
     ETableType tableType = srcReader.me.type;
     pEntry->tableType = tableType;
@@ -5777,15 +6051,21 @@ static int32_t vtbRefGetTableSchemaLocal(const SSysTableScanInfo* pInfo, SStorag
       pAPI->metaReaderFn.readerReleaseLock(&srcReader);
       if (code != TSDB_CODE_SUCCESS) {
         pAPI->metaReaderFn.clearReader(&srcReader);
-        pEntry->errCode = TSDB_CODE_TDB_TABLE_NOT_EXIST;
+        // Same distinction as the by-name read above: only a confirmed not-found
+        // may be shared as "not on this vnode".
+        bool gone = vtbRefMetaCodeMeansTableGone(code);
+        pEntry->errCode = gone ? TSDB_CODE_TDB_TABLE_NOT_EXIST : code;
         pEntry->pSchemaCache = NULL;
+        *pLocalGoneAuthoritative = gone;
       } else {
-        pEntry->pSchemaCache = vtbRefCreateSchemaCache(tableType, &srcReader);
-        pEntry->errCode = (pEntry->pSchemaCache != NULL) ? TSDB_CODE_SUCCESS : terrno;
+        // The builder reports its own reason (OUT_OF_MEMORY, an index failure, or a
+        // permanent verdict about the entry type); terrno is not consulted, so a
+        // stale code can never turn a transient failure into a cacheable verdict.
+        pEntry->errCode = vtbRefCreateSchemaCache(tableType, &srcReader, &pEntry->pSchemaCache);
         pAPI->metaReaderFn.clearReader(&srcReader);
       }
     } else if (tableType == TSDB_NORMAL_TABLE || tableType == TSDB_SUPER_TABLE || tableType == TSDB_VIRTUAL_NORMAL_TABLE) {
-      pEntry->pSchemaCache = vtbRefCreateSchemaCache(tableType, &srcReader);
+      pEntry->errCode = vtbRefCreateSchemaCache(tableType, &srcReader, &pEntry->pSchemaCache);
       if (pEntry->pSchemaCache != NULL && tableType == TSDB_VIRTUAL_NORMAL_TABLE) {
         code = vtbRefCopyColRefWrapper(&srcReader.me.colRef, &pEntry->colRef);
         if (code != TSDB_CODE_SUCCESS) {
@@ -5794,7 +6074,6 @@ static int32_t vtbRefGetTableSchemaLocal(const SSysTableScanInfo* pInfo, SStorag
           return code;
         }
       }
-      pEntry->errCode = (pEntry->pSchemaCache != NULL) ? TSDB_CODE_SUCCESS : terrno;
       pAPI->metaReaderFn.clearReader(&srcReader);
     } else {
       pAPI->metaReaderFn.clearReader(&srcReader);
@@ -5803,23 +6082,20 @@ static int32_t vtbRefGetTableSchemaLocal(const SSysTableScanInfo* pInfo, SStorag
     }
   }
 
-  // Add to cache
-  code = taosHashPut(pTableCache, refTableName, strlen(refTableName), pEntry, sizeof(SVtbRefTableCacheEntry));
-  if (code != TSDB_CODE_SUCCESS && code != TSDB_CODE_DUP_KEY) {
-    vtbRefFreeTableCacheEntry(pEntry);
-    return code;
-  }
-
-  if (code == TSDB_CODE_DUP_KEY) {
-    // Another thread inserted first - free our new entry completely
-    vtbRefFreeTableCacheEntry(pEntry);
-  } else {
+  // Share the answer only when it will hold for the rest of the statement. A
+  // transient read/allocation failure is handed back to the caller instead, so
+  // it fails exactly this ref and the next child re-reads the table. Over the
+  // entry bound the answer is likewise returned unshared.
+  if (vtbRefVerdictCacheable(pEntry->errCode) &&
+      vtbRefTryPutCacheEntry(pTableCache, refDbName, refTableName, pEntry)) {
     // Success - free original struct only, schema cache owned by hash table copy
     taosMemoryFree(pEntry);
+    *ppEntry = vtbRefGetCacheEntry(pTableCache, refDbName, refTableName);
+    return TSDB_CODE_SUCCESS;
   }
 
-  // Return pointer to hash table's entry (not the freed original)
-  *ppEntry = (SVtbRefTableCacheEntry*)taosHashGet(pTableCache, refTableName, strlen(refTableName));
+  *ppEntry = pEntry;
+  *pEntryOwned = true;
   return TSDB_CODE_SUCCESS;
 }
 
@@ -5891,15 +6167,29 @@ static int32_t vtbRefValidateLocal(const SSysTableScanInfo* pInfo, SStorageAPI* 
   return TSDB_CODE_SUCCESS;
 }
 
+// Fetches the source table from the vnode that owns it. The answer is cached in
+// the scan-level table cache when there is room. When the cache is full the
+// entry is NOT dropped: it is handed back through ppOwnedEntry (caller-owned)
+// so the caller can still recurse into a remote virtual table's reference
+// chain, preserving the "past the bound we resolve uncached" contract.
 static int32_t vtbRefValidateRemote(void* clientRpc, SEpSet* pMnodeEpSet, int32_t acctId, const char* refDbName,
                                     const char* refTableName, const char* refColName, uint64_t reqId,
                                     SExecTaskInfo* pTaskInfo, SHashObj* pDbVgInfoCache,
-                                    SHashObj* pTableCache, int32_t localVgId, SVtbRefFailure* pFail) {
+                                    SHashObj* pTableCache, int32_t localVgId, SVtbRefFailure* pFail,
+                                    SVtbRefTableCacheEntry** ppOwnedEntry, bool localGoneAuthoritative) {
   int32_t       code = TSDB_CODE_SUCCESS;
   int32_t       lino = 0;
   SDBVgInfo*    pDbVgInfo = NULL;
   STableMetaRsp metaRsp = {0};
   bool          metaRspInited = false;
+
+  if (ppOwnedEntry != NULL) {
+    *ppOwnedEntry = NULL;
+  }
+
+  // The scan's table cache is consulted by the caller (vtbRefGetTableEntry)
+  // before we get here, so reaching this point means the source table has no
+  // entry yet, or only the local "not on this vnode" placeholder.
 
   // Step 1: Get DB vgroup info (with caching)
   SDBVgInfo** ppCached = (SDBVgInfo**)taosHashGet(pDbVgInfoCache, refDbName, strlen(refDbName));
@@ -5910,12 +6200,20 @@ static int32_t vtbRefValidateRemote(void* clientRpc, SEpSet* pMnodeEpSet, int32_
     if (code != TSDB_CODE_SUCCESS) {
       // DB doesn't exist or network error (existing err_code semantics kept)
       vtbRefFailSet(pFail, TSDB_CODE_MND_DB_NOT_EXIST, refDbName, NULL, NULL);
+      // Memorize the verdict only when the mnode actually said so: a transport
+      // failure must stay retryable by the remaining refs of this scan.
+      if (code == TSDB_CODE_MND_DB_NOT_EXIST) {
+        vtbRefPutNegativeCacheEntry(pTableCache, refDbName, refTableName, TSDB_CODE_MND_DB_NOT_EXIST);
+      }
       code = TSDB_CODE_SUCCESS;  // not a fatal error for validation
       goto _return;
     }
     code = taosHashPut(pDbVgInfoCache, refDbName, strlen(refDbName), &pDbVgInfo, POINTER_BYTES);
     if (code == TSDB_CODE_DUP_KEY) {
       code = TSDB_CODE_SUCCESS;
+    } else if (code != TSDB_CODE_SUCCESS) {
+      freeVgInfo(pDbVgInfo);
+      pDbVgInfo = NULL;
     }
     QUERY_CHECK_CODE(code, lino, _return);
   }
@@ -5928,6 +6226,9 @@ static int32_t vtbRefValidateRemote(void* clientRpc, SEpSet* pMnodeEpSet, int32_
 
   code = vtbRefGetVgId(pDbVgInfo, dbFName, refTableName, &vgId, &vnodeEpSet);
   if (code != TSDB_CODE_SUCCESS) {
+    // Internal failure of the vg lookup (no vgroups / no hash range covers this
+    // table), NOT a statement about the table: keep the stock err_code for this
+    // row and leave the verdict uncached so later refs retry.
     vtbRefFailSet(pFail, TSDB_CODE_PAR_TABLE_NOT_EXIST, refDbName, refTableName, NULL);
     code = TSDB_CODE_SUCCESS;
     goto _return;
@@ -5935,8 +6236,17 @@ static int32_t vtbRefValidateRemote(void* clientRpc, SEpSet* pMnodeEpSet, int32_
 
   // If the target vnode is the same as the local vnode, the table was already
   // checked locally (and not found). Skip the RPC to avoid self-deadlock.
+  // Memorize it only when that local miss was the meta reader's own "no such
+  // table": a read failure, or a cross-db placeholder that hashed back here,
+  // must stay retryable by the remaining refs of this scan. The reported
+  // err_code/err_msg are unchanged either way -- this branch has no local error
+  // code of its own to report, and the entry it was reached from is the
+  // "not on this vnode" placeholder.
   if (vgId == localVgId) {
     vtbRefFailSet(pFail, TSDB_CODE_PAR_TABLE_NOT_EXIST, refDbName, refTableName, NULL);
+    if (localGoneAuthoritative) {
+      vtbRefPutNegativeCacheEntry(pTableCache, refDbName, refTableName, TSDB_CODE_PAR_TABLE_NOT_EXIST);
+    }
     code = TSDB_CODE_SUCCESS;
     goto _return;
   }
@@ -5947,6 +6257,14 @@ static int32_t vtbRefValidateRemote(void* clientRpc, SEpSet* pMnodeEpSet, int32_
   if (code != TSDB_CODE_SUCCESS) {
     // Table doesn't exist on the target vnode
     vtbRefFailSet(pFail, TSDB_CODE_PAR_TABLE_NOT_EXIST, refDbName, refTableName, NULL);
+    // Remember it only when the target vnode itself answered "not found". The
+    // same code is also what a timeout, a transport failure, a send failure, a
+    // deserialize error or an internal vnode error is mapped into above, and
+    // caching one of those would turn a single transient hiccup into a
+    // scan-long "table is gone" for every remaining ref to this table.
+    if (vtbRefMetaCodeMeansTableGone(code)) {
+      vtbRefPutNegativeCacheEntry(pTableCache, refDbName, refTableName, TSDB_CODE_PAR_TABLE_NOT_EXIST);
+    }
     code = TSDB_CODE_SUCCESS;
     goto _return;
   }
@@ -5956,26 +6274,43 @@ static int32_t vtbRefValidateRemote(void* clientRpc, SEpSet* pMnodeEpSet, int32_
     vtbRefFailSet(pFail, TSDB_CODE_PAR_INVALID_REF_COLUMN, refDbName, refTableName, refColName);
   }
 
-  if (pTableCache != NULL) {
+  // The entry carries the column refs the caller needs to follow the chain below a
+  // virtual source, so it is built whether or not the scan has a table cache (the
+  // cache is best effort): without one it is handed to the caller instead of being
+  // shared. A virtual source whose entry cannot be built gets the failure reported,
+  // since its own refs cannot be validated without it; a plain table's ref was
+  // already validated against the response and keeps its verdict.
+  if (pTableCache != NULL || ppOwnedEntry != NULL) {
     SVtbRefTableCacheEntry* pNewEntry = taosMemoryCalloc(1, sizeof(SVtbRefTableCacheEntry));
-    if (pNewEntry != NULL) {
-      int32_t cacheCode = vtbRefCreateSchemaCacheFromMetaRsp(&metaRsp, &pNewEntry->pSchemaCache);
-      if (cacheCode == TSDB_CODE_SUCCESS) {
-        pNewEntry->errCode = TSDB_CODE_SUCCESS;
-        pNewEntry->tableType = metaRsp.tableType;
-        // Copy colRef and tagRef for virtual tables so recursive chain resolution works
-        if (vtbRefIsVirtualTableType(metaRsp.tableType)) {
-          cacheCode = vtbRefCopyColRefWrapperFromMetaRsp(&metaRsp, &pNewEntry->colRef);
-        }
-        int32_t putCode = vtbRefPutRemoteCacheEntry(pTableCache, refDbName, refTableName, pNewEntry);
-        if (putCode == TSDB_CODE_SUCCESS) {
-          taosMemoryFree(pNewEntry);  // Free struct only, schema cache owned by hash table
-        } else {
-          vtbRefFreeTableCacheEntry(pNewEntry);  // Free both on failure
-        }
-      } else {
-        taosMemoryFree(pNewEntry);
+    int32_t cacheCode = (pNewEntry == NULL) ? TSDB_CODE_OUT_OF_MEMORY : TSDB_CODE_SUCCESS;
+    if (cacheCode == TSDB_CODE_SUCCESS) {
+      cacheCode = vtbRefCreateSchemaCacheFromMetaRsp(&metaRsp, &pNewEntry->pSchemaCache);
+    }
+    if (cacheCode == TSDB_CODE_SUCCESS) {
+      pNewEntry->errCode = TSDB_CODE_SUCCESS;
+      pNewEntry->tableType = metaRsp.tableType;
+      // Copy colRef and tagRef for virtual tables so recursive chain resolution works
+      if (vtbRefIsVirtualTableType(metaRsp.tableType)) {
+        cacheCode = vtbRefCopyColRefWrapperFromMetaRsp(&metaRsp, &pNewEntry->colRef);
       }
+    }
+    if (cacheCode != TSDB_CODE_SUCCESS) {
+      // Without the entry (or its column refs) the chain below a virtual source cannot
+      // be followed, and a half-built entry would read as "no ref" if it were shared.
+      // Release it, report this ref with the real code unless it already carries the
+      // authoritative "no such column" verdict, and let the next child fetch again.
+      vtbRefFreeTableCacheEntry(pNewEntry);
+      if (vtbRefIsVirtualTableType(metaRsp.tableType) && pFail->errCode == TSDB_CODE_SUCCESS) {
+        vtbRefFailSet(pFail, cacheCode, refDbName, refTableName, NULL);
+      }
+      goto _return;
+    }
+    if (pTableCache != NULL && vtbRefTryPutCacheEntry(pTableCache, refDbName, refTableName, pNewEntry)) {
+      taosMemoryFree(pNewEntry);  // Free struct only, schema cache owned by hash table
+    } else if (ppOwnedEntry != NULL) {
+      *ppOwnedEntry = pNewEntry;  // no cache, or declined (bound/alloc): caller owns it, see ppOwnedEntry
+    } else {
+      vtbRefFreeTableCacheEntry(pNewEntry);  // declined and no caller to take it
     }
   }
 
@@ -6047,7 +6382,11 @@ static int32_t vtbRefResolveSrcColumnChain(const SSysTableScanInfo* pInfo, SExec
   char                     refKey[TSDB_DB_NAME_LEN + TSDB_TABLE_NAME_LEN + TSDB_COL_NAME_LEN + 3] = {0};
   int8_t                   seenMark = 1;
   bool                     addedSeen = false;
+  bool                     entryOwned = false;
+  bool                     localGoneAuthoritative = false;
   SVtbRefTableCacheEntry*  pEntry = NULL;
+  SVtbRefTableCacheEntry*  pOwnedEntry = NULL;
+  SVtbRefTableCacheEntry*  pRemoteOwned = NULL;
   SStorageAPI*             pAPI = &pTaskInfo->storageAPI;
 
   if (pFail == NULL) {
@@ -6079,10 +6418,14 @@ static int32_t vtbRefResolveSrcColumnChain(const SSysTableScanInfo* pInfo, SExec
   }
   addedSeen = true;
 
-  code = vtbRefGetTableSchemaLocal(pInfo, pAPI, refTableName, pTableCache, &pEntry);
+  code = vtbRefGetTableEntry(pInfo, pAPI, refDbName, refTableName, pTableCache, &pEntry, &entryOwned,
+                             &localGoneAuthoritative);
   if (code != TSDB_CODE_SUCCESS) {
     goto _return;
   }
+  // Keep the call-owned pointer separately: pEntry is reset below before the
+  // remote fetch, and an unshared entry must still be released on the way out.
+  pOwnedEntry = entryOwned ? pEntry : NULL;
 
   if (pEntry != NULL && pEntry->errCode == TSDB_CODE_SUCCESS) {
     code = vtbRefResolveEntryColumn(pInfo, pTaskInfo, pEntry, refDbName, refTableName, refColName, pDbVgInfoCache,
@@ -6091,7 +6434,7 @@ static int32_t vtbRefResolveSrcColumnChain(const SSysTableScanInfo* pInfo, SExec
   }
 
   if (pEntry != NULL && pEntry->errCode != TSDB_CODE_TDB_TABLE_NOT_EXIST) {
-    vtbRefFailSet(pFail, pEntry->errCode, refDbName, refTableName, NULL);
+    vtbRefFailFromEntry(pFail, pEntry, refDbName, refTableName);
     goto _return;
   }
 
@@ -6105,15 +6448,22 @@ static int32_t vtbRefResolveSrcColumnChain(const SSysTableScanInfo* pInfo, SExec
   pEntry = NULL;
   code = vtbRefValidateRemote(pInfo->readHandle.pMsgCb->clientRpc, (SEpSet*)&pInfo->epSet, pInfo->accountId,
                               refDbName, refTableName, refColName, pTaskInfo->id.queryId,
-                              pTaskInfo, pDbVgInfoCache, pTableCache, localVgId, pFail);
+                              pTaskInfo, pDbVgInfoCache, pTableCache, localVgId, pFail, &pRemoteOwned,
+                              localGoneAuthoritative);
   if (code != TSDB_CODE_SUCCESS) {
     goto _return;
   }
 
   // After remote validation succeeds, check if the target is a virtual table
-  // and recursively resolve its reference chain
+  // and recursively resolve its reference chain. Prefer the caller-owned entry
+  // when the scan cache was full: the cache then still holds the local
+  // "not on this vnode" placeholder, which must not hide the authoritative
+  // answer (that would silently skip the chain).
   if (pFail->errCode == TSDB_CODE_SUCCESS) {
-    SVtbRefTableCacheEntry* pRemoteEntry = vtbRefGetRemoteCacheEntry(pTableCache, refDbName, refTableName);
+    SVtbRefTableCacheEntry* pRemoteEntry = pRemoteOwned;
+    if (pRemoteEntry == NULL) {
+      pRemoteEntry = vtbRefGetCacheEntry(pTableCache, refDbName, refTableName);
+    }
     if (pRemoteEntry != NULL && vtbRefIsVirtualTableType(pRemoteEntry->tableType)) {
       code = vtbRefResolveEntryColumn(pInfo, pTaskInfo, pRemoteEntry, refDbName, refTableName, refColName,
                                       pDbVgInfoCache, pTableCache, localVgId, pSeenRefs, depth, pFail);
@@ -6122,6 +6472,12 @@ static int32_t vtbRefResolveSrcColumnChain(const SSysTableScanInfo* pInfo, SExec
   }
 
 _return:
+  if (pOwnedEntry != NULL) {
+    vtbRefFreeTableCacheEntry(pOwnedEntry);
+  }
+  if (pRemoteOwned != NULL) {
+    vtbRefFreeTableCacheEntry(pRemoteOwned);
+  }
   if (addedSeen) {
     TAOS_UNUSED(taosHashRemove(pSeenRefs, refKey, strlen(refKey)));
   }
@@ -6315,22 +6671,20 @@ static int32_t validateSrcTableColRef(const SSysTableScanInfo* pInfo, SExecTaskI
   int32_t localVgId = 0;
   pAPI->metaFn.getBasicInfo(pInfo->readHandle.vnode, NULL, &localVgId, NULL);
 
-  SHashObj* pDbVgInfoCache = taosHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), true, HASH_NO_LOCK);
-  if (pDbVgInfoCache == NULL) {
-    return terrno;
+  // Source-table and db-vgroup answers are cached per scan, not per virtual
+  // table: the children of one virtual super table reference the same source
+  // tables over and over, and each miss costs a blocking cross-vnode RPC.
+  SHashObj* pDbVgInfoCache = NULL;
+  SHashObj* pTableCache = NULL;
+  vtbRefEnsureScanCaches(pInfo, &pDbVgInfoCache, &pTableCache);
+  if (pDbVgInfoCache == NULL || pTableCache == NULL) {
+    return terrno;  // keeps the stock out-of-memory failure of the per-call hashes
   }
 
-  SHashObj* pTableCache = taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), true, HASH_NO_LOCK);
-  if (pTableCache == NULL) {
-    taosHashCleanup(pDbVgInfoCache);
-    return terrno;
-  }
-  taosHashSetFreeFp(pTableCache, vtbRefCleanupTableCacheEntryContents);
-
+  // Cycle detection only ever spans one chain: every hop removes its own mark
+  // on the way out, so the set is empty again between two refs.
   SHashObj* pSeenRefs = taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), true, HASH_NO_LOCK);
   if (pSeenRefs == NULL) {
-    taosHashCleanup(pTableCache);
-    taosHashCleanup(pDbVgInfoCache);
     return terrno;
   }
 
@@ -6410,24 +6764,9 @@ static int32_t validateSrcTableColRef(const SSysTableScanInfo* pInfo, SExecTaskI
   }
 
 _cleanup:
-  // Free table cache - freeFp handles contents, taosHashCleanup frees nodes
-  taosHashCleanup(pTableCache);
-
-  // Free seen refs cache
-    taosHashCleanup(pSeenRefs);
-
-  // Free db vg info cache
-  if (pDbVgInfoCache) {
-    void* pIter = taosHashIterate(pDbVgInfoCache, NULL);
-    while (pIter) {
-      SDBVgInfo** ppVgInfo = (SDBVgInfo**)pIter;
-      if (*ppVgInfo) {
-        freeVgInfo(*ppVgInfo);
-      }
-      pIter = taosHashIterate(pDbVgInfoCache, pIter);
-    }
-    taosHashCleanup(pDbVgInfoCache);
-  }
+  // The table/vgInfo caches belong to the scan (pInfo) and outlive this call;
+  // only the per-vtable cycle-detection set is released here.
+  taosHashCleanup(pSeenRefs);
 
   if (code != TSDB_CODE_SUCCESS) {
     qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
@@ -9485,6 +9824,7 @@ static int32_t resetSysTableScanOperState(SOperatorInfo* pOper) {
   // A rescan must not reuse terminal values from the previous scan.
   sysTagsRefValueCacheClear(&pInfo->pRefTagValueCache);
   sysTagsRefCachesClear(&pInfo->pRefDbVgInfoCache, &pInfo->pRefTableCfgCache);
+  vtbRefClearScanTableCache(&pInfo->pVtbRefTableCache);
 
   SSystemTableScanPhysiNode* pScanPhyNode = (SSystemTableScanPhysiNode*)pOper->pPhyNode;
   pOper->status = OP_NOT_OPENED;
@@ -9780,6 +10120,7 @@ static void doDestroySysTableScanInfo(void* param) {
   pInfo->txnColRefCap = 0;
   sysTagsRefCachesClear(&pInfo->pRefDbVgInfoCache, &pInfo->pRefTableCfgCache);
   sysTagsRefValueCacheClear(&pInfo->pRefTagValueCache);
+  vtbRefClearScanTableCache(&pInfo->pVtbRefTableCache);
   destroySysTableScanVtbRefReqs(pInfo);
   tableListDestroy(pInfo->pSubTableListInfo);
 
