@@ -85,7 +85,8 @@ static int32_t      projectApplyFunctionsWithLineage(SExprInfo* pExpr, SSDataBlo
                                                      SqlFunctionCtx* pCtx, int32_t numOfOutput, SArray* pPseudoList,
                                                      const void* pExtraParams, bool doSelectFunc, bool hasIndefRowsFunc,
                                                      SExecTaskInfo* pTaskInfo, const SArray* pInputWinIdx,
-                                                     SArray* pOutputWinIdx, SProjectOperatorInfo* pProjectInfo);
+                                                     SArray* pOutputWinIdx, SProjectOperatorInfo* pProjectInfo,
+                                                     bool deferGroupKeys);
 int32_t projectApplyOperator(SExprInfo* pExpr, SSDataBlock* pResult, SSDataBlock* pSrcBlock, int32_t outputSlotId,
                              int64_t* numOfRows, bool createNewColModel, const void* pExtraParams,
                              const SScalarExtraInfo* pScalarExtra);
@@ -1535,7 +1536,7 @@ int32_t doProjectOperation(SOperatorInfo* pOperator, SSDataBlock** pResBlock) {
         code = projectApplyFunctionsWithLineage(pSup->pExprInfo, pInfo->pRes, pBlock, pSup->pCtx, pSup->numOfExprs,
                                                 pProjectInfo->pPseudoColInfo, GET_STM_RTINFO(pOperator->pTaskInfo),
                                                 false, true, pOperator->pTaskInfo, pProjectInfo->pInputWinIdx,
-                                                pProjectedWinIdx, pProjectInfo);
+                                                pProjectedWinIdx, pProjectInfo, false);
       } else {
         code = projectApplyFunctions(pSup->pExprInfo, pInfo->pRes, pBlock, pSup->pCtx, pSup->numOfExprs,
                                      pProjectInfo->pPseudoColInfo, GET_STM_RTINFO(pOperator->pTaskInfo),
@@ -1780,6 +1781,7 @@ static int32_t resetIndefinitOutputOperState(SOperatorInfo* pOper) {
     sizeof(int64_t) * 2 + POINTER_BYTES, pTaskInfo->id.str, NULL,
     &pTaskInfo->storageAPI.functionStore);
   if (code == 0){
+    checkIndefRowsFuncs(&pOper->exprSupp);
     code = setFunctionResultOutput(pOper, &pInfo->binfo, &pInfo->aggSup, MAIN_SCAN, pOper->exprSupp.numOfExprs);
   }
 
@@ -1849,6 +1851,7 @@ int32_t createIndefinitOutputOperatorInfo(SOperatorInfo* downstream, SPhysiNode*
                             NULL, &pTaskInfo->storageAPI.functionStore);
   TSDB_CHECK_CODE(code, lino, _error);
 
+  checkIndefRowsFuncs(pSup);
   code = setFunctionResultOutput(pOperator, &pInfo->binfo, &pInfo->aggSup, MAIN_SCAN, numOfExpr);
   TSDB_CHECK_CODE(code, lino, _error);
 
@@ -1913,9 +1916,9 @@ static void doHandleDataBlock(SOperatorInfo* pOperator, SSDataBlock* pBlock, SOp
     T_LONG_JMP(pTaskInfo->env, code);
   }
 
-  code = projectApplyFunctions(pSup->pExprInfo, pInfo->pRes, pBlock, pSup->pCtx, pSup->numOfExprs,
-                               pIndefInfo->pPseudoColInfo, GET_STM_RTINFO(pOperator->pTaskInfo),
-                               pOperator->pTaskInfo);
+  code = projectApplyFunctionsWithLineage(pSup->pExprInfo, pInfo->pRes, pBlock, pSup->pCtx, pSup->numOfExprs,
+                                          pIndefInfo->pPseudoColInfo, GET_STM_RTINFO(pTaskInfo), false, true,
+                                          pTaskInfo, NULL, NULL, NULL, pSup->hasIndefRowsFunc);
   if (code != TSDB_CODE_SUCCESS) {
     T_LONG_JMP(pTaskInfo->env, code);
   }
@@ -2546,11 +2549,46 @@ int32_t projectApplyFunction(SqlFunctionCtx* pCtx, SqlFunctionCtx* pfCtx, SExprI
                                          doSelectFunc, NULL, NULL);
 }
 
+static bool isIndefGroupKey(const SExprInfo* pExpr) {
+  if (pExpr->pExpr->nodeType != QUERY_NODE_FUNCTION) {
+    return false;
+  }
+  EFunctionType type = pExpr->pExpr->_function.functionType;
+  return type == FUNCTION_TYPE_GROUP_KEY || type == FUNCTION_TYPE_GROUP_CONST_VALUE;
+}
+
+// Each input block of the indefinite-row operator belongs to one group.
+// Repeat its keys for the rows actually emitted, including across block appends.
+static int32_t fillIndefGroupKeys(SExprInfo* pExprs, int32_t numOfExprs, SSDataBlock* pSrc, SSDataBlock* pDst,
+                                  int32_t rows) {
+  for (int32_t i = 0; i < numOfExprs; ++i) {
+    SExprInfo* pExpr = &pExprs[i];
+    if (!isIndefGroupKey(pExpr)) {
+      continue;
+    }
+    SColumnInfoData* pKey = taosArrayGet(pSrc->pDataBlock, pExpr->base.pParam[0].pCol->slotId);
+    SColumnInfoData* pOutput = taosArrayGet(pDst->pDataBlock, pExpr->base.resSchema.slotId);
+    if (pKey == NULL || pOutput == NULL || pSrc->info.rows == 0) {
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+    if (colDataIsNull_s(pKey, 0)) {
+      colDataSetNItemsNull(pOutput, pDst->info.rows, rows);
+    } else {
+      int32_t code = colDataSetNItems(pOutput, pDst->info.rows, colDataGetData(pKey, 0), rows, 1, false);
+      if (code != TSDB_CODE_SUCCESS) {
+        return code;
+      }
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t projectApplyFunctionsWithLineage(SExprInfo* pExpr, SSDataBlock* pResult, SSDataBlock* pSrcBlock,
                                                 SqlFunctionCtx* pCtx, int32_t numOfOutput, SArray* pPseudoList,
                                                 const void* pExtraParams, bool doSelectFunc, bool hasIndefRowsFunc,
                                                 SExecTaskInfo* pTaskInfo, const SArray* pInputWinIdx,
-                                                SArray* pOutputWinIdx, SProjectOperatorInfo* pProjectInfo) {
+                                                SArray* pOutputWinIdx, SProjectOperatorInfo* pProjectInfo,
+                                                bool deferGroupKeys) {
   int32_t lino = 0;
   int32_t code = TSDB_CODE_SUCCESS;
 
@@ -2617,6 +2655,7 @@ static int32_t projectApplyFunctionsWithLineage(SExprInfo* pExpr, SSDataBlock* p
   }
 
   int64_t numOfRows = 0;
+  bool hasDeferredGroupKeys = false;
 
   for (int32_t k = 0; k < numOfOutput; ++k) {
     int32_t         outputSlotId = pExpr[k].base.resSchema.slotId;
@@ -2639,6 +2678,10 @@ static int32_t projectApplyFunctionsWithLineage(SExprInfo* pExpr, SSDataBlock* p
         break;
       } 
       case QUERY_NODE_FUNCTION: {
+        if (deferGroupKeys && isIndefGroupKey(&pExpr[k])) {
+          hasDeferredGroupKeys = true;
+          break;
+        }
         SNode* pFunction = (SNode*)pExpr[k].pExpr->_function.pFunctNode;
         const SScalarExtraInfo* pScalarExtra =
             NULL != pCorrelation && nodesExprHasCorrelation(pFunction) ? &scalarExtra : NULL;
@@ -2763,6 +2806,9 @@ static int32_t projectApplyFunctionsWithLineage(SExprInfo* pExpr, SSDataBlock* p
       goto _exit;
     }
 
+    if (hasDeferredGroupKeys && numOfRows > 0) {
+      TAOS_CHECK_EXIT(fillIndefGroupKeys(pExpr, numOfOutput, pSrcBlock, pResult, (int32_t)numOfRows));
+    }
     pResult->info.rows += (int32_t)numOfRows;
   }
 
@@ -2791,7 +2837,7 @@ int32_t projectApplyFunctionsWithSelect(SExprInfo* pExpr, SSDataBlock* pResult, 
                                         const void* pExtraParams, bool doSelectFunc, bool hasIndefRowsFunc,
                                         SExecTaskInfo* pTaskInfo) {
   return projectApplyFunctionsWithLineage(pExpr, pResult, pSrcBlock, pCtx, numOfOutput, pPseudoList, pExtraParams,
-                                          doSelectFunc, hasIndefRowsFunc, pTaskInfo, NULL, NULL, NULL);
+                                          doSelectFunc, hasIndefRowsFunc, pTaskInfo, NULL, NULL, NULL, false);
 }
 
 int32_t projectApplyFunctions(SExprInfo* pExpr, SSDataBlock* pResult, SSDataBlock* pSrcBlock, SqlFunctionCtx* pCtx,
