@@ -168,6 +168,50 @@ class TestCase:
             tss_grant -= 5
             self.checkGrantsTimeSeries("drop database and check", tss_grant)
 
+    def s1_1_check_excluded_db(self):
+        tdLog.info("======== s1_1_check_excluded_db: ")
+        baseline = self.getShowGrantsTimeSeries()
+        tdLog.info(f"baseline timeseries: {baseline}")
+
+        # Control: a regular database must still consume timeseries.
+        tdSql.execute("drop database if exists db_grant_regular")
+        tdSql.execute("create database db_grant_regular keep 36500d")
+        tdSql.execute("create table db_grant_regular.stb(ts timestamp, c0 int, c1 bigint, c2 double) tags(t0 int)")
+        tdSql.execute("create table db_grant_regular.ctb using db_grant_regular.stb tags(0)")
+        self.checkGrantsTimeSeries("regular db child table is counted", baseline + 3)
+        tdSql.execute("create table db_grant_regular.ntb(ts timestamp, c0 int, c1 bigint, c2 double)")
+        self.checkGrantsTimeSeries("regular db normal table is counted", baseline + 6)
+        tdSql.execute("drop database db_grant_regular")
+        self.checkGrantsTimeSeries("regular db dropped", baseline)
+
+        # idmp_audit tables must not consume timeseries (Jira: 7194688825).
+        tdSql.execute("drop database if exists idmp_audit")
+        tdSql.execute("create database idmp_audit keep 36500d")
+        tdSql.execute("create table idmp_audit.stb(ts timestamp, c0 int, c1 bigint, c2 double) tags(t0 int)")
+        tdSql.execute("create table idmp_audit.ctb using idmp_audit.stb tags(0)")
+        tdSql.execute("create table idmp_audit.ntb(ts timestamp, c0 int, c1 bigint, c2 double)")
+        self.checkGrantsTimeSeries("idmp_audit tables are excluded", baseline)
+        tdSql.execute("drop database idmp_audit")
+        self.checkGrantsTimeSeries("idmp_audit dropped", baseline)
+
+        # Regression guard for log db exclusion (Feature 6672169603).
+        tdSql.execute("drop database if exists log")
+        tdSql.execute("create database log keep 36500d")
+        tdSql.execute("create table log.stb(ts timestamp, c0 int, c1 bigint, c2 double) tags(t0 int)")
+        tdSql.execute("create table log.ctb using log.stb tags(0)")
+        self.checkGrantsTimeSeries("log db tables are excluded", baseline)
+        tdSql.execute("drop database log")
+        self.checkGrantsTimeSeries("log db dropped", baseline)
+
+        # Exclusion is an exact name match, not a prefix match.
+        tdSql.execute("drop database if exists idmp_audit_bak")
+        tdSql.execute("create database idmp_audit_bak keep 36500d")
+        tdSql.execute("create table idmp_audit_bak.stb(ts timestamp, c0 int, c1 bigint, c2 double) tags(t0 int)")
+        tdSql.execute("create table idmp_audit_bak.ctb using idmp_audit_bak.stb tags(0)")
+        self.checkGrantsTimeSeries("similarly named db is counted", baseline + 3)
+        tdSql.execute("drop database idmp_audit_bak")
+        self.checkGrantsTimeSeries("similarly named db dropped", baseline)
+
     @staticmethod
     def _toEpoch(val):
         # ins_cluster timestamp columns may come back as datetime or as string,
@@ -421,12 +465,13 @@ class TestCase:
             4. Consistency of statistics for grant-related commands (show grants, show grants full).
             5. The impact of adding, deleting, and modifying various tables on timeseries statistics.
             6. Prepare dnode3 as a follower before the external dual-replica stub drops it, preserving the original mnode count and grant assertions.
+            7. The idmp_audit and log databases are excluded from licensed timeseries (exact name match only).
 
         Since: 2026-03-13
 
         Labels: audit,grant,log,regression,system-table,timeseries,integration,functional,security
 
-        Jira: 6672169603
+        Jira: 6672169603, 7194688825
 
         Catalog:
             - Feature: Grant and timeseries statistics
@@ -438,12 +483,14 @@ class TestCase:
             - 2026-11-13: replaced the source-parsing exclusion case with optional extra steps (s5_run_ext_steps).
             - 2026-07: Added query_restricted grant item (show grants full now 50 rows) and default grant expire-time check.
             - 2026-09-23: Re-enabled s2/s3/s4 (previously deferred) and added s7 free-edition coverage.
+            - Merged test_grant_excluded_db coverage (idmp_audit exclusion) into s1_1_check_excluded_db.
         """
         # keep the order of following steps
         self.workPath = os.path.join(tdCom.getBuildPath(), "build", "bin")
         tdLog.info(self.workPath)
         self.s0_prepare_test_data()
         self.s1_check_timeseries()
+        self.s1_1_check_excluded_db()
         self.s1_0_check_default_grant_expire()
         self.s2_check_show_grants_ungranted()
         self.s3_check_show_grants_granted()
