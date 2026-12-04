@@ -429,6 +429,136 @@ int main(int argc, char** argv) {
   return RUN_ALL_TESTS();
 }
 
+namespace {
+
+class IpWhitelistTest : public ::testing::Test {
+ protected:
+  int32_t                  oldPool = clientConnRefPool;
+  SAppInstInfo             app{};
+  STscObj                  conn{};
+  int                      calls = 0;
+  int                      callbackCode = 0;
+  std::vector<std::string> entries;
+
+  void SetUp() override {
+    clientConnRefPool = taosOpenRef(1, [](void*) {});
+    ASSERT_GT(clientConnRefPool, 0);
+    conn.pAppInfo = &app;
+    conn.id = taosAddRef(clientConnRefPool, &conn);
+    ASSERT_GT(conn.id, 0);
+  }
+
+  void TearDown() override {
+    if (conn.id > 0) taosRemoveRef(clientConnRefPool, conn.id);
+    if (clientConnRefPool > 0) taosCloseRef(clientConnRefPool);
+    clientConnRefPool = oldPool;
+  }
+
+  static void record(void* param, int code, TAOS* taos, int count, char** list) {
+    auto* test = static_cast<IpWhitelistTest*>(param);
+    ++test->calls;
+    test->callbackCode = code;
+    ASSERT_NE(taos, nullptr);
+    EXPECT_EQ(*static_cast<int64_t*>(taos), test->conn.id);
+    if (code != 0) {
+      EXPECT_EQ(taos_errno(nullptr), code);
+      EXPECT_STREQ(taos_errstr(nullptr), tstrerror(code));
+      EXPECT_EQ(count, 0);
+      EXPECT_EQ(list, nullptr);
+      return;
+    }
+    for (int i = 0; i < count; ++i) test->entries.emplace_back(list[i]);
+  }
+
+#if defined(LINUX) || defined(WINDOWS)
+  void fetchWithReply(SDataBuf* reply, int32_t code) {
+    SMsgSendInfo* sent = nullptr;
+    app.pTransporter = &sent;
+    Stub stub;
+    stub.set(
+        asyncSendMsgToServer, +[](void* transport, SEpSet*, int64_t*, SMsgSendInfo* info) -> int32_t {
+          *static_cast<SMsgSendInfo**>(transport) = info;
+          return TSDB_CODE_SUCCESS;
+        });
+    taos_fetch_ip_whitelist_a(&conn.id, record, this);
+    ASSERT_NE(sent, nullptr);
+    EXPECT_EQ(calls, 0);
+    sent->fp(sent->param, reply, code);
+    destroySendMsgInfo(sent);
+  }
+
+  void fetchTwoRanges() {
+    SIpRange ranges[2]{};
+    ranges[0].ipV4.mask = 16;
+    ranges[1].ipV4.mask = 8;
+    ranges[1].neg = 1;
+    SGetUserIpWhiteListRsp rsp{};
+    rsp.numWhiteLists = 2;
+    rsp.pWhiteListsDual = ranges;
+    const int32_t length = tSerializeSGetUserIpWhiteListDualRsp(nullptr, 0, &rsp);
+    ASSERT_GT(length, 0);
+    SDataBuf reply{};
+    reply.len = length;
+    reply.pData = taosMemoryMalloc(length);
+    ASSERT_NE(reply.pData, nullptr);
+    ASSERT_EQ(tSerializeSGetUserIpWhiteListDualRsp(reply.pData, length, &rsp), length);
+    fetchWithReply(&reply, 0);
+  }
+#endif
+};
+
+TEST_F(IpWhitelistTest, SendFailureCompletesOnce) {
+  // The test connection has no transporter, so the real send fails before queuing.
+  terrno = TSDB_CODE_SUCCESS;
+  taosClearErrMsg();
+  taos_fetch_ip_whitelist_a(&conn.id, record, this);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(callbackCode, TSDB_CODE_TSC_INVALID_INPUT);
+}
+
+#if defined(LINUX) || defined(WINDOWS)
+TEST_F(IpWhitelistTest, DecodeFailureCompletesOnce) {
+  Stub stub;
+  stub.set(
+      tDeserializeSGetUserIpWhiteListDualRsp,
+      +[](void*, int32_t, SGetUserIpWhiteListRsp*) -> int32_t { return TSDB_CODE_OUT_OF_MEMORY; });
+  SDataBuf reply{};
+  SET_ERROR_MSG("%s", "previous operation failed");
+  fetchWithReply(&reply, 0);
+  taosClearErrMsg();
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(callbackCode, TSDB_CODE_OUT_OF_MEMORY);
+}
+
+TEST_F(IpWhitelistTest, TransportErrorCompletesOnce) {
+  SDataBuf reply{};
+  fetchWithReply(&reply, TSDB_CODE_RPC_BROKEN_LINK);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(callbackCode, TSDB_CODE_RPC_BROKEN_LINK);
+}
+
+TEST_F(IpWhitelistTest, SuccessReturnsFormattedEntriesOnce) {
+  fetchTwoRanges();
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(callbackCode, TSDB_CODE_SUCCESS);
+  const std::vector<std::string> expected{"+ 0.0.0.0/16", "- 0.0.0.0/8"};
+  EXPECT_EQ(entries, expected);
+}
+
+TEST_F(IpWhitelistTest, ConversionFailureDiscardsPartialList) {
+  Stub stub;
+  stub.set(
+      tIpUintToStr, +[](const SIpRange* range, SIpAddr*) -> int32_t {
+        return range->neg ? TSDB_CODE_THIRDPARTY_ERROR : TSDB_CODE_SUCCESS;
+      });
+  fetchTwoRanges();
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(callbackCode, TSDB_CODE_THIRDPARTY_ERROR);
+}
+#endif
+
+}  // namespace
+
 TEST(clientCase, driverInit_Test) {
   // taosInitGlobalCfg();
   //  taos_init();
