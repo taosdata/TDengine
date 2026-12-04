@@ -17605,12 +17605,17 @@ static int32_t tDecodeCorrelationName(SDecoder* pDecoder, char* pName, size_t ca
   int32_t  code = TSDB_CODE_SUCCESS;
   int32_t  lino = 0;
   char*    pWire = NULL;
-  uint32_t len = 0;
-  TAOS_CHECK_EXIT(tDecodeCStrAndLen(pDecoder, &pWire, &len));
+  uint32_t wireLen = 0;
+  TAOS_CHECK_EXIT(tDecodeBinary(pDecoder, (uint8_t**)&pWire, &wireLen));
   QUERY_CHECK_NULL(pWire, code, lino, _exit, TSDB_CODE_INVALID_MSG);
-  QUERY_CHECK_CONDITION(len < capacity && '\0' == pWire[len] && NULL == memchr(pWire, '\0', len), code, lino,
-                        _exit, TSDB_CODE_INVALID_MSG);
-  memcpy(pName, pWire, len + 1);
+  // wireLen == 0 is never produced by tEncodeCorrelationName()/tEncodeCStrWithLen(), which always
+  // write the trailing '\0' (empty string is wireLen == 1). tDecodeBinary() leaves pWire at the
+  // decoded region end for a zero length, so a field at the end of the frame becomes a one-past-end
+  // pointer; reading pWire[wireLen] then runs past the exact-sized RPC buffer (CWE-125).
+  QUERY_CHECK_CONDITION(wireLen > 0 && wireLen <= capacity && '\0' == pWire[wireLen - 1] &&
+                            NULL == memchr(pWire, '\0', wireLen - 1),
+                        code, lino, _exit, TSDB_CODE_INVALID_MSG);
+  memcpy(pName, pWire, wireLen);
 
 _exit:
   if (TSDB_CODE_SUCCESS != code) {
