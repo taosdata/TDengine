@@ -9865,7 +9865,31 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
     .sprocessFunc = bitLengthFunction,
     .finalizeFunc = NULL,
   },
+  // Append new functions: persisted plans store the registry index as funcId.
+  // Keep log10 at the tail so existing function IDs stay stable.
+  {
+    .name = "log10",
+    .type = FUNCTION_TYPE_LOG10,
+    .classification = FUNC_MGT_SCALAR_FUNC,
+    .parameters = {.minParamNum = 1,
+                   .maxParamNum = 1,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_DOUBLE_TYPE}},
+    .translateFunc = translateOutDouble,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = log10Function,
+    .finalizeFunc = NULL,
+  },
 };
+
 // clang-format on
 #undef MYSQL_TIME_BUILTIN
 #undef MYSQL_TIME_STRING_TYPES
