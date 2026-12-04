@@ -119,10 +119,6 @@ class TestIntegerDivide:
             - 2026-11-21 Add integer division coverage
         """
         tdLog.info("Checking constant integer division and precedence")
-        # Unary minus has lower precedence than DIV in the SQL grammar, so a bare
-        # "-5 div 2" is parsed as "-(5 div 2)" and gets the DOUBLE type of the
-        # unary minus. Parenthesize negative literals so DIV itself receives a
-        # negative operand and produces the documented BIGINT result type.
         tdSql.query("select 5 div 2, (-5) div 2, 5 div (-2), (-5) div (-2), 5.5 div 2, "
                     "7 div 2 * 2, 7 div (2 * 2), 5 div 0, NULL div 2, 2 div NULL")
         for col, expected in enumerate((2, -2, -2, 2, 2, 6, 1, None, None, None)):
