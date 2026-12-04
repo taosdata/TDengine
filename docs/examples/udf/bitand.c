@@ -20,11 +20,11 @@
 #include <string.h>
 #include "taosudf.h"
 
-DLL_EXPORT int32_t bit_and_init() { return 0; }
+DLL_EXPORT int32_t bitand_init() { return 0; }
 
-DLL_EXPORT int32_t bit_and_destroy() { return 0; }
+DLL_EXPORT int32_t bitand_destroy() { return 0; }
 
-DLL_EXPORT int32_t bit_and(SUdfDataBlock* block, SUdfColumn* resultCol) {
+DLL_EXPORT int32_t bitand(SUdfDataBlock* block, SUdfColumn* resultCol) {
   udfTrace("block:%p, processing begins, rows:%d cols:%d", block, block->numOfRows, block->numOfCols);
 
   if (block->numOfCols < 2) {

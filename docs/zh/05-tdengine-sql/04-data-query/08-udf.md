@@ -29,16 +29,16 @@ CREATE [OR REPLACE] FUNCTION function_name AS library_path OUTPUTTYPE output_typ
 将 `libbitand.so` 注册为可用 UDF：
 
 ```sql
-CREATE FUNCTION bit_and
+CREATE FUNCTION bitand
   AS "/home/taos/udf_example/libbitand.so"
   OUTPUTTYPE INT;
 ```
 
-修改已定义的 `bit_and`：输出类型改为 `BIGINT`，并用 Python 实现：
+修改已定义的 `bitand`：输出类型改为 `BIGINT`，并用 Python 实现：
 
 ```sql
-CREATE OR REPLACE FUNCTION bit_and
-  AS "/home/taos/udf_example/bit_and.py"
+CREATE OR REPLACE FUNCTION bitand
+  AS "/home/taos/udf_example/bitand.py"
   OUTPUTTYPE BIGINT
   LANGUAGE 'Python';
 ```
@@ -86,10 +86,10 @@ CREATE OR REPLACE AGGREGATE FUNCTION l2norm
 DROP FUNCTION function_name;
 ```
 
-- `function_name`：要删除的函数名，含义与 `CREATE` 中的 `function_name` 一致，例如 `bit_and`、`l2norm`。
+- `function_name`：要删除的函数名，含义与 `CREATE` 中的 `function_name` 一致，例如 `bitand`、`l2norm`。
 
 ```sql
-DROP FUNCTION bit_and;
+DROP FUNCTION bitand;
 ```
 
 显示系统中当前可用的全部 UDF：
@@ -103,8 +103,8 @@ SHOW FUNCTIONS;
 在 SQL 中可直接使用创建时指定的函数名调用 UDF：
 
 ```sql
-SELECT bit_and(c1, c2)
+SELECT bitand(c1, c2)
 FROM TABLE;
 ```
 
-上例对表 `table` 的 `c1`、`c2` 列调用 `bit_and`。UDF 也可与 `WHERE` 等查询子句一起使用。
+上例对表 `table` 的 `c1`、`c2` 列调用 `bitand`。UDF 也可与 `WHERE` 等查询子句一起使用。
