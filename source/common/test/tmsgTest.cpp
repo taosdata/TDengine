@@ -1596,6 +1596,46 @@ TEST(td_msg_test, check_col_ref_req_codec_rejects_col_name_exactly_at_capacity) 
   ASSERT_NE(decodeForgedCheckColRefReq(buf), 0);
 }
 
+namespace {
+
+// Forge an SGetUserWhiteListReq whose only field, user, carries the empty encoding that
+// tEncodeCStr(NULL) emits: a zero U32v length prefix and no payload. One sentinel byte that does
+// not belong to the message is kept right after the body, so a decoder that copies the terminator
+// from the one-past-end pointer tDecodeCStrAndLen() returns for that encoding picks the sentinel up
+// instead of producing an empty string. buf.size() - 1 is the message length.
+std::vector<uint8_t> forgeWhiteListReqWithEmptyUser(uint8_t sentinel) {
+  // tStartEncode() reserves a fixed sizeof(int32_t) block-length prefix, tEncodeCStr(NULL) writes a
+  // single-byte U32v zero, and the last byte is the sentinel the encoder never touches.
+  const int32_t        bodyLen = (int32_t)sizeof(int32_t) + 1;
+  std::vector<uint8_t> buf((size_t)bodyLen + 1, sentinel);
+  SEncoder             encoder = {0};
+  tEncoderInit(&encoder, buf.data(), (int32_t)buf.size());
+  EncoderScope guard(&encoder);
+  int32_t      rc = tStartEncode(&encoder);
+  EXPECT_EQ(rc, 0);
+  if (rc != 0) return {};
+  rc = tEncodeCStr(&encoder, NULL);
+  EXPECT_EQ(rc, 0);
+  if (rc != 0) return {};
+  tEndEncode(&encoder);
+  EXPECT_EQ(encoder.pos, bodyLen);
+  if (encoder.pos != bodyLen) return {};
+  return buf;
+}
+
+}  // namespace
+
+TEST(td_msg_test, get_user_whitelist_req_decodes_empty_user_as_empty_string) {
+  // mndProcessGetUserWhiteListReq logs wlReq.user and looks the user up with it, so the field has
+  // to come out empty rather than carrying the byte that follows the message body.
+  std::vector<uint8_t> buf = forgeWhiteListReqWithEmptyUser(0xAB);
+  ASSERT_FALSE(buf.empty());
+
+  SGetUserWhiteListReq req = {0};
+  ASSERT_EQ(tDeserializeSGetUserWhiteListReq(buf.data(), (int32_t)buf.size() - 1, &req), 0);
+  ASSERT_STREQ(req.user, "");
+}
+
 class SubmitRawDecodeTest : public testing::Test {
  protected:
   SDecoder    decoder_ = {};
