@@ -16,6 +16,10 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cfloat>
+#include <cmath>
+#include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -24,8 +28,27 @@
 #include "executorInt.h"
 #include "operator.h"
 #include "querytask.h"
+#include "tcompare.h"
 #include "tdatablock.h"
 #include "tdef.h"
+
+extern "C" {
+typedef int32_t (*FThetaSortFn)(void* base, int64_t num, int64_t size, const void* param, __ext_compar_fn_t cmp);
+void thetaJoinTestSetAllocFailSide(int32_t failSide);
+void thetaJoinTestSetSortFailSide(int32_t failSide, FThetaSortFn sortFn);
+void thetaJoinTestSetCancelAfterScanWork(int32_t workSteps);
+void thetaJoinTestGetStats(const SOperatorInfo* pOperator, bool* pUseSortWindow, bool* pFallbackToNestedLoop,
+                           int64_t* pCandidatePairs, bool skippedSort[2]);
+}
+
+static int32_t tjtFailingSortStub(void* base, int64_t num, int64_t size, const void* param, __ext_compar_fn_t cmp) {
+  (void)base;
+  (void)num;
+  (void)size;
+  (void)param;
+  (void)cmp;
+  return TSDB_CODE_OUT_OF_MEMORY;
+}
 
 namespace {
 
@@ -377,4 +400,645 @@ TEST(thetaJoinTest, innerJoinMatchesAcrossMultipleDownstreamBlocks) {
       "1002|3|33|2000|3|333",
   };
   EXPECT_EQ(actual, expected);
+}
+
+namespace {
+
+struct STjtFloatRow {
+  int64_t ts;
+  int32_t id;
+  bool    isNull;
+  double  val;  // cast to float when column type is FLOAT
+};
+
+SSDataBlock* tjtCreateFloatBlock(int32_t blockId, uint8_t keyType, const std::vector<STjtFloatRow>& rows) {
+  SSDataBlock* pBlock = nullptr;
+  EXPECT_EQ(createDataBlock(&pBlock), TSDB_CODE_SUCCESS);
+  pBlock->info.id.blockId = blockId;
+  pBlock->info.calWin.skey = INT64_MIN;
+  pBlock->info.calWin.ekey = INT64_MAX;
+  pBlock->info.watermark = INT64_MIN;
+
+  const uint8_t colTypes[3] = {TSDB_DATA_TYPE_TIMESTAMP, TSDB_DATA_TYPE_INT, keyType};
+  for (int32_t i = 0; i < 3; ++i) {
+    SColumnInfoData col = createColumnInfoData(colTypes[i], tDataTypes[colTypes[i]].bytes, i);
+    EXPECT_EQ(blockDataAppendColInfo(pBlock, &col), TSDB_CODE_SUCCESS);
+  }
+  EXPECT_EQ(blockDataEnsureCapacity(pBlock, rows.size()), TSDB_CODE_SUCCESS);
+
+  auto* pTs = static_cast<SColumnInfoData*>(taosArrayGet(pBlock->pDataBlock, 0));
+  auto* pId = static_cast<SColumnInfoData*>(taosArrayGet(pBlock->pDataBlock, 1));
+  auto* pKey = static_cast<SColumnInfoData*>(taosArrayGet(pBlock->pDataBlock, 2));
+  for (const STjtFloatRow& row : rows) {
+    EXPECT_EQ(colDataSetVal(pTs, pBlock->info.rows, reinterpret_cast<const char*>(&row.ts), false), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(colDataSetVal(pId, pBlock->info.rows, reinterpret_cast<const char*>(&row.id), false), TSDB_CODE_SUCCESS);
+    if (row.isNull) {
+      EXPECT_EQ(colDataSetVal(pKey, pBlock->info.rows, nullptr, true), TSDB_CODE_SUCCESS);
+    } else if (keyType == TSDB_DATA_TYPE_FLOAT) {
+      float f = static_cast<float>(row.val);
+      EXPECT_EQ(colDataSetVal(pKey, pBlock->info.rows, reinterpret_cast<const char*>(&f), false), TSDB_CODE_SUCCESS);
+    } else {
+      double d = row.val;
+      EXPECT_EQ(colDataSetVal(pKey, pBlock->info.rows, reinterpret_cast<const char*>(&d), false), TSDB_CODE_SUCCESS);
+    }
+    pBlock->info.rows++;
+  }
+  return pBlock;
+}
+
+int32_t tjtFloatSourceReset(SOperatorInfo* pOperator) {
+  auto* pInfo = static_cast<STjtSourceInfo*>(pOperator->info);
+  pInfo->nextBlock = 0;
+  pOperator->status = OP_NOT_OPENED;
+  return TSDB_CODE_SUCCESS;
+}
+
+SOperatorInfo* tjtCreateFloatSourceOperator(int32_t blockId, uint8_t keyType,
+                                            const std::vector<std::vector<STjtFloatRow>>& blocks,
+                                            SExecTaskInfo* pTask) {
+  auto* pInfo = new STjtSourceInfo();
+  pInfo->nextBlock = 0;
+  for (const auto& rows : blocks) {
+    pInfo->blocks.push_back(tjtCreateFloatBlock(blockId, keyType, rows));
+  }
+  SOperatorInfo* pOperator = static_cast<SOperatorInfo*>(taosMemoryCalloc(1, sizeof(SOperatorInfo)));
+  EXPECT_NE(pOperator, nullptr);
+  setOperatorInfo(pOperator, "TjtFloatSource", QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN, false, OP_NOT_OPENED, pInfo, pTask);
+  pOperator->fpSet = createOperatorFpSet(optrDummyOpenFn, tjtSourceNext, nullptr, tjtDestroySource, optrDefaultBufFn,
+                                         nullptr, optrDefaultGetNextExtFn, nullptr);
+  setOperatorResetStateFn(pOperator, tjtFloatSourceReset);
+  return pOperator;
+}
+
+SColumnNode* tjtMakeCol(int64_t blockId, int32_t slotId, uint8_t type) {
+  SColumnNode* pCol = nullptr;
+  EXPECT_EQ(nodesMakeNode(QUERY_NODE_COLUMN, reinterpret_cast<SNode**>(&pCol)), TSDB_CODE_SUCCESS);
+  pCol->dataBlockId = blockId;
+  pCol->slotId = slotId;
+  pCol->node.resType.type = type;
+  pCol->node.resType.bytes = tDataTypes[type].bytes;
+  return pCol;
+}
+
+SThetaJoinPhysiNode* tjtCreateFloatThetaJoinNode(EJoinType joinType, EJoinSubType subType, uint8_t leftType,
+                                                 uint8_t rightType, bool enableSortWindow, bool condInFinFilter = false) {
+  SThetaJoinPhysiNode* pJoin = nullptr;
+  EXPECT_EQ(nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_THETA_JOIN, reinterpret_cast<SNode**>(&pJoin)), TSDB_CODE_SUCCESS);
+  pJoin->joinType = joinType;
+  pJoin->subType = subType;
+  pJoin->leftPrimSlotId = TJT_LEFT_BLK_ID;
+  pJoin->rightPrimSlotId = TJT_RIGHT_BLK_ID;
+
+  // Output slots: 0=left.id, 1=left.key, 2=right.id, 3=right.key
+  auto appendTarget = [&](int64_t srcBlk, int32_t srcSlot, uint8_t type, int32_t dstSlot) {
+    STargetNode* pTarget = nullptr;
+    EXPECT_EQ(nodesMakeNode(QUERY_NODE_TARGET, reinterpret_cast<SNode**>(&pTarget)), TSDB_CODE_SUCCESS);
+    pTarget->slotId = dstSlot;
+    pTarget->pExpr = reinterpret_cast<SNode*>(tjtMakeCol(srcBlk, srcSlot, type));
+    EXPECT_EQ(nodesListMakeAppend(&pJoin->pTargets, reinterpret_cast<SNode*>(pTarget)), TSDB_CODE_SUCCESS);
+  };
+  appendTarget(TJT_LEFT_BLK_ID, 1, TSDB_DATA_TYPE_INT, 0);
+  appendTarget(TJT_LEFT_BLK_ID, 2, leftType, 1);
+  appendTarget(TJT_RIGHT_BLK_ID, 1, TSDB_DATA_TYPE_INT, 2);
+  appendTarget(TJT_RIGHT_BLK_ID, 2, rightType, 3);
+
+  SDataBlockDescNode* pDesc = nullptr;
+  EXPECT_EQ(nodesMakeNode(QUERY_NODE_DATABLOCK_DESC, reinterpret_cast<SNode**>(&pDesc)), TSDB_CODE_SUCCESS);
+  pDesc->dataBlockId = TJT_RES_BLK_ID;
+  const uint8_t outTypes[4] = {TSDB_DATA_TYPE_INT, leftType, TSDB_DATA_TYPE_INT, rightType};
+  for (int32_t i = 0; i < 4; ++i) {
+    SSlotDescNode* pSlot = nullptr;
+    EXPECT_EQ(nodesMakeNode(QUERY_NODE_SLOT_DESC, reinterpret_cast<SNode**>(&pSlot)), TSDB_CODE_SUCCESS);
+    pSlot->slotId = i;
+    pSlot->dataType.type = outTypes[i];
+    pSlot->dataType.bytes = tDataTypes[outTypes[i]].bytes;
+    EXPECT_EQ(nodesListMakeAppend(&pDesc->pSlots, reinterpret_cast<SNode*>(pSlot)), TSDB_CODE_SUCCESS);
+  }
+  pJoin->node.pOutputDataBlockDesc = pDesc;
+
+  SOperatorNode* pCond = nullptr;
+  EXPECT_EQ(nodesMakeNode(QUERY_NODE_OPERATOR, reinterpret_cast<SNode**>(&pCond)), TSDB_CODE_SUCCESS);
+  pCond->opType = OP_TYPE_EQUAL;
+  pCond->node.resType.type = TSDB_DATA_TYPE_BOOL;
+  pCond->node.resType.bytes = sizeof(int8_t);
+  pCond->pLeft = reinterpret_cast<SNode*>(tjtMakeCol(TJT_RES_BLK_ID, 1, leftType));
+  pCond->pRight = reinterpret_cast<SNode*>(tjtMakeCol(TJT_RES_BLK_ID, 3, rightType));
+  if (condInFinFilter) {
+    pJoin->node.pConditions = reinterpret_cast<SNode*>(pCond);
+  } else {
+    pJoin->pFullOnCond = reinterpret_cast<SNode*>(pCond);
+  }
+
+  if (enableSortWindow) {
+    EXPECT_EQ(nodesListMakeAppend(&pJoin->pOnLeft, reinterpret_cast<SNode*>(tjtMakeCol(TJT_LEFT_BLK_ID, 2, leftType))),
+              TSDB_CODE_SUCCESS);
+    EXPECT_EQ(
+        nodesListMakeAppend(&pJoin->pOnRight, reinterpret_cast<SNode*>(tjtMakeCol(TJT_RIGHT_BLK_ID, 2, rightType))),
+        TSDB_CODE_SUCCESS);
+  }
+  return pJoin;
+}
+
+std::string tjtFloatRowSignature(SSDataBlock* pBlock, int32_t rowIdx, EJoinType joinType, EJoinSubType subType) {
+  int32_t startCol = 0;
+  int32_t endCol = 4;
+  if (subType == JOIN_STYPE_SEMI) {
+    if (joinType == JOIN_TYPE_LEFT) {
+      endCol = 2;
+    } else if (joinType == JOIN_TYPE_RIGHT) {
+      startCol = 2;
+    }
+  }
+  std::string out;
+  for (int32_t c = startCol; c < endCol; ++c) {
+    if (c > startCol) out += "|";
+    auto* pCol = static_cast<SColumnInfoData*>(taosArrayGet(pBlock->pDataBlock, c));
+    if (colDataIsNull_s(pCol, rowIdx)) {
+      out += "NULL";
+    } else if (pCol->info.type == TSDB_DATA_TYPE_INT) {
+      out += std::to_string(*reinterpret_cast<const int32_t*>(colDataGetData(pCol, rowIdx)));
+    } else if (pCol->info.type == TSDB_DATA_TYPE_FLOAT) {
+      float f = *reinterpret_cast<const float*>(colDataGetData(pCol, rowIdx));
+      uint32_t bits = 0;
+      std::memcpy(&bits, &f, sizeof(bits));
+      out += std::to_string(bits);
+    } else {
+      double d = *reinterpret_cast<const double*>(colDataGetData(pCol, rowIdx));
+      uint64_t bits = 0;
+      std::memcpy(&bits, &d, sizeof(bits));
+      out += std::to_string(bits);
+    }
+  }
+  return out;
+}
+
+struct STjtFloatRunResult {
+  std::vector<std::string> rows;
+  bool                     useSortWindow = false;
+  bool                     fallbackToNestedLoop = false;
+  bool                     skippedSort[2] = {false, false};
+  int64_t                  candidatePairs = 0;
+};
+
+STjtFloatRunResult tjtRunFloatJoin(EJoinType joinType, EJoinSubType subType, uint8_t leftType, uint8_t rightType,
+                                   const std::vector<std::vector<STjtFloatRow>>& leftBlocks,
+                                   const std::vector<std::vector<STjtFloatRow>>& rightBlocks, bool enableSortWindow,
+                                   bool condInFinFilter = false) {
+  STjtFloatRunResult res;
+  SExecTaskInfo*     pTask = tjtCreateTaskInfo("thetaFloatSort");
+  SOperatorInfo*     pLeft = tjtCreateFloatSourceOperator(TJT_LEFT_BLK_ID, leftType, leftBlocks, pTask);
+  SOperatorInfo*     pRight = tjtCreateFloatSourceOperator(TJT_RIGHT_BLK_ID, rightType, rightBlocks, pTask);
+  SOperatorInfo*     downstream[] = {pLeft, pRight};
+  SThetaJoinPhysiNode* pJoinNode =
+      tjtCreateFloatThetaJoinNode(joinType, subType, leftType, rightType, enableSortWindow, condInFinFilter);
+
+  SOperatorInfo* pJoin = nullptr;
+  EXPECT_EQ(createThetaJoinOperatorInfo(downstream, 2, pJoinNode, pTask, &pJoin), TSDB_CODE_SUCCESS);
+  if (pJoin != nullptr) {
+    while (true) {
+      SSDataBlock* pBlock = nullptr;
+      int32_t      code = pJoin->fpSet.getNextFn(pJoin, &pBlock);
+      EXPECT_EQ(code, TSDB_CODE_SUCCESS);
+      if (code != TSDB_CODE_SUCCESS || pBlock == nullptr) break;
+      for (int32_t i = 0; i < pBlock->info.rows; ++i) {
+        res.rows.push_back(tjtFloatRowSignature(pBlock, i, joinType, subType));
+      }
+    }
+    thetaJoinTestGetStats(pJoin, &res.useSortWindow, &res.fallbackToNestedLoop, &res.candidatePairs, res.skippedSort);
+    destroyOperator(pJoin);
+  }
+  nodesDestroyNode(reinterpret_cast<SNode*>(pJoinNode));
+  taosMemoryFree(pTask);
+  std::sort(res.rows.begin(), res.rows.end());
+  return res;
+}
+
+}  // namespace
+
+TEST(thetaJoinTest, floatSortWindowDifferentialAllTypesAndJoins) {
+  const std::pair<uint8_t, uint8_t> typePairs[] = {
+      {TSDB_DATA_TYPE_FLOAT, TSDB_DATA_TYPE_FLOAT},
+      {TSDB_DATA_TYPE_DOUBLE, TSDB_DATA_TYPE_DOUBLE},
+      {TSDB_DATA_TYPE_FLOAT, TSDB_DATA_TYPE_DOUBLE},
+      {TSDB_DATA_TYPE_DOUBLE, TSDB_DATA_TYPE_FLOAT},
+  };
+  const std::pair<EJoinType, EJoinSubType> joinKinds[] = {
+      {JOIN_TYPE_INNER, JOIN_STYPE_NONE},  {JOIN_TYPE_LEFT, JOIN_STYPE_OUTER},  {JOIN_TYPE_RIGHT, JOIN_STYPE_OUTER},
+      {JOIN_TYPE_FULL, JOIN_STYPE_OUTER},  {JOIN_TYPE_LEFT, JOIN_STYPE_SEMI},   {JOIN_TYPE_RIGHT, JOIN_STYPE_SEMI},
+      {JOIN_TYPE_LEFT, JOIN_STYPE_ANTI},   {JOIN_TYPE_RIGHT, JOIN_STYPE_ANTI},
+  };
+
+  for (const auto& tp : typePairs) {
+    const double eps = (tp.first == TSDB_DATA_TYPE_DOUBLE && tp.second == TSDB_DATA_TYPE_DOUBLE)
+                           ? static_cast<double>(FLT_COMPAR_TOL_FACTOR * DBL_EPSILON)
+                           : static_cast<double>(FLT_COMPAR_TOL_FACTOR * FLT_EPSILON);
+    const double base = 1.0;
+    const double hiExact = (tp.second == TSDB_DATA_TYPE_FLOAT)
+                               ? static_cast<double>(static_cast<float>(base + eps))
+                               : (base + eps);
+    const double loExact = (tp.second == TSDB_DATA_TYPE_FLOAT)
+                               ? static_cast<double>(static_cast<float>(base - eps))
+                               : (base - eps);
+    const double hiOut = (tp.second == TSDB_DATA_TYPE_FLOAT)
+                             ? static_cast<double>(std::nextafterf(static_cast<float>(hiExact), 2.0f))
+                             : std::nextafter(hiExact, 2.0);
+    const double loOut = (tp.second == TSDB_DATA_TYPE_FLOAT)
+                             ? static_cast<double>(std::nextafterf(static_cast<float>(loExact), 0.0f))
+                             : std::nextafter(loExact, 0.0);
+    // Overlapping windows: center matches both wingLo and wingHi, while wingLo != wingHi.
+    const double wingLo = base - 0.75 * eps;
+    const double wingHi = base + 0.75 * eps;
+
+    std::vector<std::vector<STjtFloatRow>> leftBlocks = {
+        {
+            {1, 10, false, 1e20},
+            {2, 11, false, -0.0},
+            {3, 12, true, 0.0},
+            {4, 13, false, base},
+            {5, 14, false, -5.25},
+        },
+        {
+            {6, 15, false, +0.0},
+            {7, 16, false, base},
+            {8, 17, false, wingLo},
+            {9, 18, false, wingHi},
+            {10, 19, false, 42.5},
+        },
+    };
+    std::vector<std::vector<STjtFloatRow>> rightBlocks = {
+        {
+            {101, 20, false, hiOut},
+            {102, 21, false, +0.0},
+            {103, 22, false, wingHi},
+            {104, 23, true, 0.0},
+            {105, 24, false, loExact},
+        },
+        {
+            {106, 25, false, -0.0},
+            {107, 26, false, hiExact},
+            {108, 27, false, loOut},
+            {109, 28, false, wingLo},
+            {110, 29, false, -5.25},
+            {111, 30, false, 1e20},
+            {112, 31, false, 99.0},
+        },
+    };
+
+    for (const auto& jk : joinKinds) {
+      SCOPED_TRACE(::testing::Message() << "lt=" << static_cast<int>(tp.first) << " rt=" << static_cast<int>(tp.second)
+                                        << " jt=" << jk.first << " st=" << jk.second);
+      STjtFloatRunResult expected = tjtRunFloatJoin(jk.first, jk.second, tp.first, tp.second, leftBlocks, rightBlocks, false);
+      STjtFloatRunResult actual = tjtRunFloatJoin(jk.first, jk.second, tp.first, tp.second, leftBlocks, rightBlocks, true);
+      EXPECT_TRUE(actual.useSortWindow);
+      EXPECT_FALSE(actual.fallbackToNestedLoop);
+      EXPECT_LT(actual.candidatePairs, expected.candidatePairs);
+      EXPECT_EQ(actual.rows, expected.rows);
+      if (jk.first == JOIN_TYPE_INNER && jk.second == JOIN_STYPE_NONE) {
+        auto hasPair = [&](int32_t lid, int32_t rid) {
+          const std::string lPrefix = std::to_string(lid) + "|";
+          const std::string rToken = "|" + std::to_string(rid) + "|";
+          for (const std::string& row : actual.rows) {
+            if (row.compare(0, lPrefix.size(), lPrefix) == 0 && row.find(rToken) != std::string::npos) return true;
+          }
+          return false;
+        };
+        // Exact boundary rows (24=loExact, 26=hiExact) must match base (13); outside rows (20=hiOut, 27=loOut) must not.
+        EXPECT_TRUE(hasPair(13, 24));
+        EXPECT_TRUE(hasPair(13, 26));
+        EXPECT_FALSE(hasPair(13, 20));
+        EXPECT_FALSE(hasPair(13, 27));
+        // Overlapping window: base (13) matches both wings (28, 22), while wings do not match each other.
+        EXPECT_TRUE(hasPair(13, 28));
+        EXPECT_TRUE(hasPair(13, 22));
+        EXPECT_FALSE(hasPair(17, 22));
+        EXPECT_FALSE(hasPair(18, 28));
+      }
+    }
+
+    // Implicit INNER JOIN where the float equality lives in node.pConditions (pFinFilter).
+    STjtFloatRunResult expWhere =
+        tjtRunFloatJoin(JOIN_TYPE_INNER, JOIN_STYPE_NONE, tp.first, tp.second, leftBlocks, rightBlocks, false, true);
+    STjtFloatRunResult actWhere =
+        tjtRunFloatJoin(JOIN_TYPE_INNER, JOIN_STYPE_NONE, tp.first, tp.second, leftBlocks, rightBlocks, true, true);
+    EXPECT_TRUE(actWhere.useSortWindow);
+    EXPECT_EQ(actWhere.rows, expWhere.rows);
+  }
+}
+
+TEST(thetaJoinTest, floatSortWindowEmptyAndAllNull) {
+  std::vector<std::vector<STjtFloatRow>> emptyBlocks;
+  std::vector<std::vector<STjtFloatRow>> allNullBlocks = {{{1, 1, true, 0.0}, {2, 2, true, 0.0}}};
+  std::vector<std::vector<STjtFloatRow>> normalBlocks = {{{3, 3, false, 1.5}, {4, 4, false, 2.5}}};
+
+  const std::pair<std::vector<std::vector<STjtFloatRow>>*, std::vector<std::vector<STjtFloatRow>>*> cases[] = {
+      {&emptyBlocks, &normalBlocks},
+      {&normalBlocks, &emptyBlocks},
+      {&emptyBlocks, &emptyBlocks},
+      {&allNullBlocks, &normalBlocks},
+      {&normalBlocks, &allNullBlocks},
+  };
+  const std::pair<EJoinType, EJoinSubType> joinKinds[] = {
+      {JOIN_TYPE_INNER, JOIN_STYPE_NONE}, {JOIN_TYPE_LEFT, JOIN_STYPE_OUTER}, {JOIN_TYPE_RIGHT, JOIN_STYPE_OUTER},
+      {JOIN_TYPE_FULL, JOIN_STYPE_OUTER}, {JOIN_TYPE_LEFT, JOIN_STYPE_ANTI},  {JOIN_TYPE_RIGHT, JOIN_STYPE_ANTI},
+  };
+  for (const auto& c : cases) {
+    for (const auto& jk : joinKinds) {
+      STjtFloatRunResult expected =
+          tjtRunFloatJoin(jk.first, jk.second, TSDB_DATA_TYPE_DOUBLE, TSDB_DATA_TYPE_DOUBLE, *c.first, *c.second, false);
+      STjtFloatRunResult actual =
+          tjtRunFloatJoin(jk.first, jk.second, TSDB_DATA_TYPE_DOUBLE, TSDB_DATA_TYPE_DOUBLE, *c.first, *c.second, true);
+      EXPECT_TRUE(actual.useSortWindow);
+      EXPECT_EQ(actual.candidatePairs, 0);
+      EXPECT_EQ(actual.rows, expected.rows);
+    }
+  }
+}
+
+TEST(thetaJoinTest, floatSortWindowSpecialValuesFallback) {
+  const double specials[] = {
+      std::numeric_limits<double>::quiet_NaN(),
+      std::numeric_limits<double>::infinity(),
+      -std::numeric_limits<double>::infinity(),
+  };
+  for (double special : specials) {
+    for (bool onLeft : {true, false}) {
+      std::vector<std::vector<STjtFloatRow>> left = {{{1, 1, false, 1.0}, {2, 2, false, onLeft ? special : 2.0}}};
+      std::vector<std::vector<STjtFloatRow>> right = {{{3, 3, false, 1.0}, {4, 4, false, onLeft ? 2.0 : special}}};
+      for (uint8_t type : {TSDB_DATA_TYPE_FLOAT, TSDB_DATA_TYPE_DOUBLE}) {
+        STjtFloatRunResult expected =
+            tjtRunFloatJoin(JOIN_TYPE_FULL, JOIN_STYPE_OUTER, type, type, left, right, false);
+        STjtFloatRunResult actual = tjtRunFloatJoin(JOIN_TYPE_FULL, JOIN_STYPE_OUTER, type, type, left, right, true);
+        EXPECT_FALSE(actual.useSortWindow);
+        EXPECT_TRUE(actual.fallbackToNestedLoop);
+        EXPECT_EQ(actual.rows, expected.rows);
+      }
+    }
+  }
+
+  // When one side is all-NULL and the opposite side contains NaN/Inf, equality can never match;
+  // stay on the 0-candidate fast path instead of falling back to N*M nested-loop comparisons.
+  std::vector<std::vector<STjtFloatRow>> allNullSide = {{{1, 1, true, 0.0}, {2, 2, true, 0.0}}};
+  std::vector<std::vector<STjtFloatRow>> specialSide = {{
+      {3, 3, false, std::numeric_limits<double>::quiet_NaN()},
+      {4, 4, false, std::numeric_limits<double>::infinity()},
+      {5, 5, false, -std::numeric_limits<double>::infinity()},
+      {6, 6, false, 1.0},
+  }};
+  const std::pair<EJoinType, EJoinSubType> outerAntiKinds[] = {
+      {JOIN_TYPE_FULL, JOIN_STYPE_OUTER},
+      {JOIN_TYPE_LEFT, JOIN_STYPE_ANTI},
+      {JOIN_TYPE_RIGHT, JOIN_STYPE_ANTI},
+  };
+  for (bool nullOnLeft : {true, false}) {
+    const auto& left = nullOnLeft ? allNullSide : specialSide;
+    const auto& right = nullOnLeft ? specialSide : allNullSide;
+    for (const auto& jk : outerAntiKinds) {
+      STjtFloatRunResult expected =
+          tjtRunFloatJoin(jk.first, jk.second, TSDB_DATA_TYPE_DOUBLE, TSDB_DATA_TYPE_DOUBLE, left, right, false);
+      STjtFloatRunResult actual =
+          tjtRunFloatJoin(jk.first, jk.second, TSDB_DATA_TYPE_DOUBLE, TSDB_DATA_TYPE_DOUBLE, left, right, true);
+      EXPECT_TRUE(actual.useSortWindow);
+      EXPECT_FALSE(actual.fallbackToNestedLoop);
+      EXPECT_EQ(actual.candidatePairs, 0);
+      EXPECT_EQ(actual.rows, expected.rows);
+    }
+  }
+}
+
+TEST(thetaJoinTest, floatSortWindowPresortedSkipsSort) {
+  std::vector<std::vector<STjtFloatRow>> left = {
+      {{1, 1, false, -2.0}, {2, 2, false, -0.0}},
+      {{3, 3, false, +0.0}, {4, 4, false, 3.5}},
+  };
+  std::vector<std::vector<STjtFloatRow>> right = {
+      {{5, 5, false, -2.0}, {6, 6, false, 0.0}},
+      {{7, 7, false, 3.5}, {8, 8, false, 10.0}},
+  };
+  STjtFloatRunResult expected =
+      tjtRunFloatJoin(JOIN_TYPE_INNER, JOIN_STYPE_NONE, TSDB_DATA_TYPE_FLOAT, TSDB_DATA_TYPE_FLOAT, left, right, false);
+  STjtFloatRunResult actual =
+      tjtRunFloatJoin(JOIN_TYPE_INNER, JOIN_STYPE_NONE, TSDB_DATA_TYPE_FLOAT, TSDB_DATA_TYPE_FLOAT, left, right, true);
+  EXPECT_TRUE(actual.useSortWindow);
+  EXPECT_TRUE(actual.skippedSort[0]);
+  EXPECT_TRUE(actual.skippedSort[1]);
+  EXPECT_EQ(actual.rows, expected.rows);
+}
+
+TEST(thetaJoinTest, floatSortWindowInvalidPlanAndRuntimeMismatch) {
+  SExecTaskInfo* pTask = tjtCreateTaskInfo("thetaInvalidPlan");
+  std::vector<std::vector<STjtFloatRow>> rows = {{{1, 1, false, 1.0}}};
+
+  // 1. Only pOnLeft populated -> rejected at operator creation.
+  {
+    SOperatorInfo*       downstream[] = {
+        tjtCreateFloatSourceOperator(TJT_LEFT_BLK_ID, TSDB_DATA_TYPE_FLOAT, rows, pTask),
+        tjtCreateFloatSourceOperator(TJT_RIGHT_BLK_ID, TSDB_DATA_TYPE_FLOAT, rows, pTask),
+    };
+    SThetaJoinPhysiNode* pNode =
+        tjtCreateFloatThetaJoinNode(JOIN_TYPE_INNER, JOIN_STYPE_NONE, TSDB_DATA_TYPE_FLOAT, TSDB_DATA_TYPE_FLOAT, false);
+    ASSERT_EQ(nodesListMakeAppend(&pNode->pOnLeft, reinterpret_cast<SNode*>(tjtMakeCol(TJT_LEFT_BLK_ID, 2, TSDB_DATA_TYPE_FLOAT))),
+              TSDB_CODE_SUCCESS);
+    SOperatorInfo* pJoin = nullptr;
+    EXPECT_EQ(createThetaJoinOperatorInfo(downstream, 2, pNode, pTask, &pJoin), TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
+    EXPECT_EQ(pJoin, nullptr);
+    nodesDestroyNode(reinterpret_cast<SNode*>(pNode));
+  }
+
+  // 2. Non-float key type -> rejected at operator creation.
+  {
+    SOperatorInfo*       downstream[] = {
+        tjtCreateFloatSourceOperator(TJT_LEFT_BLK_ID, TSDB_DATA_TYPE_FLOAT, rows, pTask),
+        tjtCreateFloatSourceOperator(TJT_RIGHT_BLK_ID, TSDB_DATA_TYPE_FLOAT, rows, pTask),
+    };
+    SThetaJoinPhysiNode* pNode =
+        tjtCreateFloatThetaJoinNode(JOIN_TYPE_INNER, JOIN_STYPE_NONE, TSDB_DATA_TYPE_FLOAT, TSDB_DATA_TYPE_FLOAT, false);
+    ASSERT_EQ(nodesListMakeAppend(&pNode->pOnLeft, reinterpret_cast<SNode*>(tjtMakeCol(TJT_LEFT_BLK_ID, 1, TSDB_DATA_TYPE_INT))),
+              TSDB_CODE_SUCCESS);
+    ASSERT_EQ(nodesListMakeAppend(&pNode->pOnRight, reinterpret_cast<SNode*>(tjtMakeCol(TJT_RIGHT_BLK_ID, 2, TSDB_DATA_TYPE_FLOAT))),
+              TSDB_CODE_SUCCESS);
+    SOperatorInfo* pJoin = nullptr;
+    EXPECT_EQ(createThetaJoinOperatorInfo(downstream, 2, pNode, pTask, &pJoin), TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
+    EXPECT_EQ(pJoin, nullptr);
+    nodesDestroyNode(reinterpret_cast<SNode*>(pNode));
+  }
+
+  // 3. Runtime column type mismatch (plan says FLOAT, block provides DOUBLE) -> rejected on getNext.
+  {
+    SOperatorInfo*       downstream[] = {
+        tjtCreateFloatSourceOperator(TJT_LEFT_BLK_ID, TSDB_DATA_TYPE_DOUBLE, rows, pTask),
+        tjtCreateFloatSourceOperator(TJT_RIGHT_BLK_ID, TSDB_DATA_TYPE_FLOAT, rows, pTask),
+    };
+    SThetaJoinPhysiNode* pNode =
+        tjtCreateFloatThetaJoinNode(JOIN_TYPE_INNER, JOIN_STYPE_NONE, TSDB_DATA_TYPE_FLOAT, TSDB_DATA_TYPE_FLOAT, true);
+    SOperatorInfo* pJoin = nullptr;
+    ASSERT_EQ(createThetaJoinOperatorInfo(downstream, 2, pNode, pTask, &pJoin), TSDB_CODE_SUCCESS);
+    SSDataBlock* pRes = nullptr;
+    EXPECT_EQ(pJoin->fpSet.getNextFn(pJoin, &pRes), TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
+    destroyOperator(pJoin);
+    nodesDestroyNode(reinterpret_cast<SNode*>(pNode));
+  }
+
+  taosMemoryFree(pTask);
+}
+
+TEST(thetaJoinTest, floatSortWindowResetAndAllocFailure) {
+  SExecTaskInfo*                         pTask = tjtCreateTaskInfo("thetaResetAlloc");
+  std::vector<std::vector<STjtFloatRow>> left = {{{1, 1, false, 3.0}, {2, 2, false, 1.0}}, {{3, 3, false, 2.0}}};
+  std::vector<std::vector<STjtFloatRow>> right = {{{4, 4, false, 2.0}, {5, 5, false, 4.0}}, {{6, 6, false, 1.0}}};
+
+  SOperatorInfo*       downstream[] = {
+      tjtCreateFloatSourceOperator(TJT_LEFT_BLK_ID, TSDB_DATA_TYPE_DOUBLE, left, pTask),
+      tjtCreateFloatSourceOperator(TJT_RIGHT_BLK_ID, TSDB_DATA_TYPE_DOUBLE, right, pTask),
+  };
+  SThetaJoinPhysiNode* pNode =
+      tjtCreateFloatThetaJoinNode(JOIN_TYPE_LEFT, JOIN_STYPE_OUTER, TSDB_DATA_TYPE_DOUBLE, TSDB_DATA_TYPE_DOUBLE, true);
+  SOperatorInfo* pJoin = nullptr;
+  ASSERT_EQ(createThetaJoinOperatorInfo(downstream, 2, pNode, pTask, &pJoin), TSDB_CODE_SUCCESS);
+
+  auto drainOnce = [&]() {
+    std::vector<std::string> out;
+    while (true) {
+      SSDataBlock* pBlock = nullptr;
+      EXPECT_EQ(pJoin->fpSet.getNextFn(pJoin, &pBlock), TSDB_CODE_SUCCESS);
+      if (pBlock == nullptr) break;
+      for (int32_t i = 0; i < pBlock->info.rows; ++i) {
+        out.push_back(tjtFloatRowSignature(pBlock, i, JOIN_TYPE_LEFT, JOIN_STYPE_OUTER));
+      }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+  };
+
+  std::vector<std::string> run1 = drainOnce();
+  ASSERT_EQ(run1.size(), 3u);
+
+  // Reset and re-run should produce identical results.
+  ASSERT_EQ(pJoin->fpSet.resetStateFn(pJoin), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(downstream[0]->fpSet.resetStateFn(downstream[0]), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(downstream[1]->fpSet.resetStateFn(downstream[1]), TSDB_CODE_SUCCESS);
+  pJoin->status = OP_NOT_OPENED;
+  std::vector<std::string> run2 = drainOnce();
+  EXPECT_EQ(run2, run1);
+
+  // Partial allocation failure on side 0 and side 1 must fail cleanly and recover after reset.
+  for (int32_t failSide : {0, 1}) {
+    ASSERT_EQ(pJoin->fpSet.resetStateFn(pJoin), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(downstream[0]->fpSet.resetStateFn(downstream[0]), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(downstream[1]->fpSet.resetStateFn(downstream[1]), TSDB_CODE_SUCCESS);
+    pJoin->status = OP_NOT_OPENED;
+    thetaJoinTestSetAllocFailSide(failSide);
+    SSDataBlock* pBlock = nullptr;
+    EXPECT_EQ(pJoin->fpSet.getNextFn(pJoin, &pBlock), TSDB_CODE_OUT_OF_MEMORY);
+    bool useSort = true;
+    thetaJoinTestGetStats(pJoin, &useSort, nullptr, nullptr, nullptr);
+    EXPECT_FALSE(useSort);
+    thetaJoinTestSetAllocFailSide(-1);
+  }
+
+  // Sort failure returned by the sort call itself must propagate through production error handling
+  // and never enable the sort window.
+  for (int32_t failSide : {0, 1}) {
+    ASSERT_EQ(pJoin->fpSet.resetStateFn(pJoin), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(downstream[0]->fpSet.resetStateFn(downstream[0]), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(downstream[1]->fpSet.resetStateFn(downstream[1]), TSDB_CODE_SUCCESS);
+    pJoin->status = OP_NOT_OPENED;
+    thetaJoinTestSetSortFailSide(failSide, tjtFailingSortStub);
+    SSDataBlock* pBlock = nullptr;
+    EXPECT_EQ(pJoin->fpSet.getNextFn(pJoin, &pBlock), TSDB_CODE_OUT_OF_MEMORY);
+    bool useSort = true;
+    thetaJoinTestGetStats(pJoin, &useSort, nullptr, nullptr, nullptr);
+    EXPECT_FALSE(useSort);
+    thetaJoinTestSetSortFailSide(-1, nullptr);
+  }
+
+  destroyOperator(pJoin);
+  nodesDestroyNode(reinterpret_cast<SNode*>(pNode));
+  taosMemoryFree(pTask);
+}
+
+TEST(thetaJoinTest, floatSortWindowDisjointNoMatchAndCancel) {
+  constexpr int32_t                      kRows = 2500;
+  std::vector<std::vector<STjtFloatRow>> left(1);
+  std::vector<std::vector<STjtFloatRow>> right(1);
+  for (int32_t i = 0; i < kRows; ++i) {
+    left[0].push_back({i, i, false, static_cast<double>(kRows - i)});
+    right[0].push_back({i, i, false, static_cast<double>(100000 + kRows - i)});
+  }
+
+  // Disjoint ranges produce 0 candidates and 0 output rows.
+  STjtFloatRunResult res =
+      tjtRunFloatJoin(JOIN_TYPE_INNER, JOIN_STYPE_NONE, TSDB_DATA_TYPE_DOUBLE, TSDB_DATA_TYPE_DOUBLE, left, right, true);
+  EXPECT_TRUE(res.useSortWindow);
+  EXPECT_EQ(res.candidatePairs, 0);
+  EXPECT_TRUE(res.rows.empty());
+
+  // 1. Task killed during index construction aborts promptly with task error code.
+  {
+    SExecTaskInfo* pTask = tjtCreateTaskInfo("thetaCancelPrep");
+    SOperatorInfo* pLeft = tjtCreateFloatSourceOperator(TJT_LEFT_BLK_ID, TSDB_DATA_TYPE_DOUBLE, left, pTask);
+    SOperatorInfo* pRight = tjtCreateFloatSourceOperator(TJT_RIGHT_BLK_ID, TSDB_DATA_TYPE_DOUBLE, right, pTask);
+    pRight->fpSet.getNextFn = [](SOperatorInfo* pOp, SSDataBlock** ppRes) -> int32_t {
+      int32_t code = tjtSourceNext(pOp, ppRes);
+      if (code == TSDB_CODE_SUCCESS && *ppRes == nullptr) {
+        pOp->pTaskInfo->code = TSDB_CODE_QRY_TASK_CANCELLED;
+      }
+      return code;
+    };
+    SOperatorInfo*       downstream[] = {pLeft, pRight};
+    SThetaJoinPhysiNode* pNode =
+        tjtCreateFloatThetaJoinNode(JOIN_TYPE_INNER, JOIN_STYPE_NONE, TSDB_DATA_TYPE_DOUBLE, TSDB_DATA_TYPE_DOUBLE, true);
+    SOperatorInfo* pJoin = nullptr;
+    ASSERT_EQ(createThetaJoinOperatorInfo(downstream, 2, pNode, pTask, &pJoin), TSDB_CODE_SUCCESS);
+    SSDataBlock* pOut = nullptr;
+    EXPECT_EQ(pJoin->fpSet.getNextFn(pJoin, &pOut), TSDB_CODE_QRY_TASK_CANCELLED);
+    EXPECT_EQ(pOut, nullptr);
+    destroyOperator(pJoin);
+    nodesDestroyNode(reinterpret_cast<SNode*>(pNode));
+    taosMemoryFree(pTask);
+  }
+
+  // 2. Task killed after sort completes, mid-way through disjoint no-match window scan in thetaBuildSortBatch.
+  {
+    SExecTaskInfo*       pTask = tjtCreateTaskInfo("thetaCancelScan");
+    SOperatorInfo*       downstream[] = {
+        tjtCreateFloatSourceOperator(TJT_LEFT_BLK_ID, TSDB_DATA_TYPE_DOUBLE, left, pTask),
+        tjtCreateFloatSourceOperator(TJT_RIGHT_BLK_ID, TSDB_DATA_TYPE_DOUBLE, right, pTask),
+    };
+    SThetaJoinPhysiNode* pNode =
+        tjtCreateFloatThetaJoinNode(JOIN_TYPE_INNER, JOIN_STYPE_NONE, TSDB_DATA_TYPE_DOUBLE, TSDB_DATA_TYPE_DOUBLE, true);
+    SOperatorInfo* pJoin = nullptr;
+    ASSERT_EQ(createThetaJoinOperatorInfo(downstream, 2, pNode, pTask, &pJoin), TSDB_CODE_SUCCESS);
+    thetaJoinTestSetCancelAfterScanWork(1024);
+    SSDataBlock* pOut = nullptr;
+    EXPECT_EQ(pJoin->fpSet.getNextFn(pJoin, &pOut), TSDB_CODE_QRY_TASK_CANCELLED);
+    thetaJoinTestSetCancelAfterScanWork(-1);
+    EXPECT_EQ(pOut, nullptr);
+    bool    useSort = false;
+    int64_t pairs = -1;
+    thetaJoinTestGetStats(pJoin, &useSort, nullptr, &pairs, nullptr);
+    EXPECT_TRUE(useSort);
+    EXPECT_EQ(pairs, 0);
+    destroyOperator(pJoin);
+    nodesDestroyNode(reinterpret_cast<SNode*>(pNode));
+    taosMemoryFree(pTask);
+  }
+}
+
+TEST(thetaJoinTest, floatSortWindowSparseCandidateReduction) {
+  constexpr int32_t                      kRows = 1000;
+  std::vector<std::vector<STjtFloatRow>> left(1);
+  std::vector<std::vector<STjtFloatRow>> right(1);
+  for (int32_t i = 0; i < kRows; ++i) {
+    int32_t shuffledL = (i * 73) % kRows;
+    int32_t shuffledR = (i * 137) % kRows;
+    left[0].push_back({i, shuffledL, false, static_cast<double>(shuffledL) * 1.0});
+    right[0].push_back({i, shuffledR, false, static_cast<double>(shuffledR) * 1.0});
+  }
+
+  STjtFloatRunResult actual =
+      tjtRunFloatJoin(JOIN_TYPE_INNER, JOIN_STYPE_NONE, TSDB_DATA_TYPE_DOUBLE, TSDB_DATA_TYPE_DOUBLE, left, right, true);
+  EXPECT_TRUE(actual.useSortWindow);
+  EXPECT_FALSE(actual.fallbackToNestedLoop);
+  EXPECT_EQ(actual.candidatePairs, kRows);
+  EXPECT_EQ(static_cast<int32_t>(actual.rows.size()), kRows);
 }

@@ -2683,8 +2683,13 @@ static int32_t qExplainResNodeToRowsImpl(SExplainResNode *pResNode, SExplainCtx 
       EXPLAIN_ROW_APPEND(EXPLAIN_BLANK_FORMAT);
       EXPLAIN_ROW_APPEND(EXPLAIN_INPUT_ORDER_FORMAT, EXPLAIN_ORDER_STRING(pJoinNode->node.inputTsOrder));
       EXPLAIN_ROW_APPEND(EXPLAIN_BLANK_FORMAT);
-      EXPLAIN_ROW_APPEND(EXPLAIN_JOIN_ALGO,
-                         QUERY_NODE_PHYSICAL_PLAN_THETA_JOIN == nodeType(pNode) ? "Theta(BlockNestedLoop)" : "Hash");
+      const char *joinAlgoStr = "Hash";
+      if (QUERY_NODE_PHYSICAL_PLAN_THETA_JOIN == nodeType(pNode)) {
+        joinAlgoStr = (LIST_LENGTH(pJoinNode->pOnLeft) == 1 && LIST_LENGTH(pJoinNode->pOnRight) == 1)
+                          ? "Theta(FloatSortWindow)"
+                          : "Theta(BlockNestedLoop)";
+      }
+      EXPLAIN_ROW_APPEND(EXPLAIN_JOIN_ALGO, joinAlgoStr);
       EXPLAIN_ROW_APPEND(EXPLAIN_RIGHT_PARENTHESIS_FORMAT);
       EXPLAIN_ROW_END();
       QRY_ERR_RET(qExplainResAppendRow(ctx, tbuf, tlen, level));

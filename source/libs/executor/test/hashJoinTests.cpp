@@ -296,15 +296,38 @@ void hjtCreateOutputDesc(SHashJoinPhysiNode* pJoin) {
   pJoin->node.pOutputDataBlockDesc = pDesc;
 }
 
-SHashJoinPhysiNode* hjtCreateHashJoinNode(EJoinType joinType, EJoinSubType subType, int64_t leftRows,
-                                          int64_t rightRows, int64_t limit) {
+SHashJoinPhysiNode* hjtCreateJoinNode(ENodeType nodeType, EJoinType joinType, EJoinSubType subType) {
   SHashJoinPhysiNode* pJoin = nullptr;
-  EXPECT_EQ(nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_HASH_JOIN, reinterpret_cast<SNode**>(&pJoin)), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(nodesMakeNode(nodeType, reinterpret_cast<SNode**>(&pJoin)), TSDB_CODE_SUCCESS);
   EXPECT_NE(pJoin, nullptr);
   if (pJoin == nullptr) return nullptr;
 
   pJoin->joinType = joinType;
   pJoin->subType = subType;
+  int32_t dstSlot = 0;
+  for (int32_t slot = 0; slot < HJT_COL_NUM; ++slot) {
+    hjtAppendTarget(pJoin, HJT_LEFT_BLK_ID, slot, dstSlot++);
+  }
+  for (int32_t slot = 0; slot < HJT_COL_NUM; ++slot) {
+    hjtAppendTarget(pJoin, HJT_RIGHT_BLK_ID, slot, dstSlot++);
+  }
+  hjtCreateOutputDesc(pJoin);
+
+  return pJoin;
+}
+
+SThetaJoinPhysiNode* hjtCreateThetaJoinNode(EJoinType joinType, EJoinSubType subType) {
+  auto* pJoin = hjtCreateJoinNode(QUERY_NODE_PHYSICAL_PLAN_THETA_JOIN, joinType, subType);
+  if (pJoin == nullptr) return nullptr;
+  pJoin->leftPrimSlotId = HJT_LEFT_BLK_ID;
+  pJoin->rightPrimSlotId = HJT_RIGHT_BLK_ID;
+  return pJoin;
+}
+
+SHashJoinPhysiNode* hjtCreateHashJoinNode(EJoinType joinType, EJoinSubType subType, int64_t leftRows,
+                                          int64_t rightRows, int64_t limit) {
+  auto* pJoin = hjtCreateJoinNode(QUERY_NODE_PHYSICAL_PLAN_HASH_JOIN, joinType, subType);
+  if (pJoin == nullptr) return nullptr;
   pJoin->leftPrimSlotId = HJT_TS_SLOT;
   pJoin->rightPrimSlotId = HJT_TS_SLOT;
   pJoin->timeRange.skey = INT64_MIN;
@@ -314,15 +337,6 @@ SHashJoinPhysiNode* hjtCreateHashJoinNode(EJoinType joinType, EJoinSubType subTy
 
   hjtAppendKey(&pJoin->pOnLeft, HJT_LEFT_BLK_ID, HJT_KEY_SLOT);
   hjtAppendKey(&pJoin->pOnRight, HJT_RIGHT_BLK_ID, HJT_KEY_SLOT);
-
-  int32_t dstSlot = 0;
-  for (int32_t slot = 0; slot < HJT_COL_NUM; ++slot) {
-    hjtAppendTarget(pJoin, HJT_LEFT_BLK_ID, slot, dstSlot++);
-  }
-  for (int32_t slot = 0; slot < HJT_COL_NUM; ++slot) {
-    hjtAppendTarget(pJoin, HJT_RIGHT_BLK_ID, slot, dstSlot++);
-  }
-  hjtCreateOutputDesc(pJoin);
 
   if (limit > 0) {
     SLimitNode* pLimit = nullptr;
@@ -592,10 +606,8 @@ TEST_F(ThetaConstructorFailureTest, releasesBothSourcesOnEarlyAndLaterFailure) {
     ASSERT_NE(sources[1], nullptr);
     sources[0]->fpSet.closeFn = countDestroy;
     sources[1]->fpSet.closeFn = countDestroy;
-    SHashJoinPhysiNode* node = hjtCreateHashJoinNode(JOIN_TYPE_INNER, JOIN_STYPE_OUTER, 4, 4, 0);
+    SThetaJoinPhysiNode* node = hjtCreateThetaJoinNode(JOIN_TYPE_INNER, JOIN_STYPE_NONE);
     ASSERT_NE(node, nullptr);
-    node->leftPrimSlotId = HJT_LEFT_BLK_ID;
-    node->rightPrimSlotId = HJT_RIGHT_BLK_ID;
     allocation = destroyed = 0;
     failAt = failure;
     if (failure < 3) {
@@ -1248,10 +1260,8 @@ TEST(HashJoinExecutor, thetaHonorsCancellationBeforeAndAfterLoading) {
         hjtCreateSourceOperator(HJT_LEFT_BLK_ID, hjtDefaultLeftBlocks(), task),
         hjtCreateSourceOperator(HJT_RIGHT_BLK_ID, hjtDefaultRightBlocks(), task),
     };
-    SHashJoinPhysiNode* node = hjtCreateHashJoinNode(JOIN_TYPE_INNER, JOIN_STYPE_OUTER, 4, 4, 0);
+    SThetaJoinPhysiNode* node = hjtCreateThetaJoinNode(JOIN_TYPE_INNER, JOIN_STYPE_NONE);
     ASSERT_NE(node, nullptr);
-    node->leftPrimSlotId = HJT_LEFT_BLK_ID;
-    node->rightPrimSlotId = HJT_RIGHT_BLK_ID;
     SOperatorInfo* join = nullptr;
     ASSERT_EQ(createThetaJoinOperatorInfo(sources, 2, node, task, &join), TSDB_CODE_SUCCESS);
     SSDataBlock* result = nullptr;
@@ -1280,10 +1290,8 @@ TEST(HashJoinExecutor, thetaRejectsInvalidTargetBeforeExecution) {
         hjtCreateSourceOperator(HJT_LEFT_BLK_ID, hjtDefaultLeftBlocks(), task),
         hjtCreateSourceOperator(HJT_RIGHT_BLK_ID, hjtDefaultRightBlocks(), task),
     };
-    SHashJoinPhysiNode* node = hjtCreateHashJoinNode(JOIN_TYPE_INNER, JOIN_STYPE_OUTER, 4, 4, 0);
+    SThetaJoinPhysiNode* node = hjtCreateThetaJoinNode(JOIN_TYPE_INNER, JOIN_STYPE_NONE);
     ASSERT_NE(node, nullptr);
-    node->leftPrimSlotId = HJT_LEFT_BLK_ID;
-    node->rightPrimSlotId = HJT_RIGHT_BLK_ID;
     auto* target = reinterpret_cast<STargetNode*>(nodesListGetNode(node->pTargets, 0));
     if (expressionTarget) {
       nodesDestroyNode(target->pExpr);
@@ -1408,15 +1416,13 @@ TEST(HashJoinExecutor, thetaSkipsEmptyInputBlocks) {
     taosMemoryFree(pTask);
     return;
   }
-  SHashJoinPhysiNode* pNode = hjtCreateHashJoinNode(JOIN_TYPE_INNER, JOIN_STYPE_OUTER, 4, 4, 0);
+  SThetaJoinPhysiNode* pNode = hjtCreateThetaJoinNode(JOIN_TYPE_INNER, JOIN_STYPE_NONE);
   if (pNode == nullptr) {
     destroyOperator(downstream[0]);
     destroyOperator(downstream[1]);
     taosMemoryFree(pTask);
     return;
   }
-  pNode->leftPrimSlotId = HJT_LEFT_BLK_ID;
-  pNode->rightPrimSlotId = HJT_RIGHT_BLK_ID;
   pNode->pFullOnCond = hjtCreateRightValueEqualsCond(100);
   SOperatorInfo* pJoin = nullptr;
   if (createThetaJoinOperatorInfo(downstream, 2, pNode, pTask, &pJoin) != TSDB_CODE_SUCCESS) {
@@ -1452,15 +1458,13 @@ TEST(HashJoinExecutor, thetaEmitsMultipleUnmatchedRowsAcrossCalls) {
     taosMemoryFree(pTask);
     return;
   }
-  SHashJoinPhysiNode* pNode = hjtCreateHashJoinNode(JOIN_TYPE_FULL, JOIN_STYPE_OUTER, 2, 1, 0);
+  SThetaJoinPhysiNode* pNode = hjtCreateThetaJoinNode(JOIN_TYPE_FULL, JOIN_STYPE_OUTER);
   if (pNode == nullptr) {
     destroyOperator(downstream[0]);
     destroyOperator(downstream[1]);
     taosMemoryFree(pTask);
     return;
   }
-  pNode->leftPrimSlotId = HJT_LEFT_BLK_ID;
-  pNode->rightPrimSlotId = HJT_RIGHT_BLK_ID;
   pNode->pFullOnCond = hjtCreateRightValueEqualsCond(100);
   SOperatorInfo* pJoin = nullptr;
   if (createThetaJoinOperatorInfo(downstream, 2, pNode, pTask, &pJoin) != TSDB_CODE_SUCCESS) {

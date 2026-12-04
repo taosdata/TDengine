@@ -227,6 +227,53 @@ class TestExternalWindowMultiGroup:
         finally:
             tdStream.dropAllStreamsAndDbs()
 
+    def test_window_join_floating_equality(self):
+        """Match nearby floating-point values within each trigger group
+
+        1. Fire two groups at the same timestamps with different floating-point values
+        2. Check that each group emits only its matching row from a fixed table
+
+        Catalog:
+            - Streams:SubQuery:ExternalWindow
+
+        Since: v3.4.4.0
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/defect/detail/7184243205
+
+        History:
+            - 2026-12-01 Tony Zhang Cover floating-point multigroup JOIN equality
+        """
+        db = "ext_float_eq"
+        tdSql.execute(f"drop database if exists {db}")
+        try:
+            tdSql.executes([
+                f"create database {db}",
+                f"create stable {db}.src (ts timestamp, v float) tags(g int)",
+                f"create table {db}.g0 using {db}.src tags(0)",
+                f"create table {db}.g1 using {db}.src tags(1)",
+                f"create table {db}.refvals (ts timestamp, f float, k int)",
+                f"insert into {db}.refvals values (1767225600000, 1.0000003576278687, 10) "
+                "(1767225601000, 2.000000238418579, 20)",
+                f"create stream {db}.s_float count_window(2) from {db}.src partition by tbname,g "
+                f"into {db}.result output_subtable(concat('out_',%%1)) (ts,k) tags(grp int as %%2) as "
+                "select a.ts,b.k from (select _twend ts,last(v) v from %%tbname "
+                "where ts>=_twstart and ts<=_twend) a join "
+                f"(select _twend ts,f,k from {db}.refvals) b on a.ts=b.ts and a.v=b.f",
+            ])
+            tdStream.checkStreamStatus("s_float")
+            tdSql.execute(
+                f"insert into {db}.g0 values (1767225600000, 1) (1767225601000, 1) "
+                f"{db}.g1 values (1767225600000, 2) (1767225601000, 2)"
+            )
+            query = f"select grp,k from {db}.result order by grp"
+            self._wait_rows(query, 2)
+            tdSql.query(query)
+            assert tdSql.queryResult == [(0, 10), (1, 20)], tdSql.queryResult
+        finally:
+            tdSql.execute(f"drop database if exists {db}")
+
     def test_local_window_join_fixed_sources(self):
         """Fixed normal/child sources preserve grouped JOIN results.
 
