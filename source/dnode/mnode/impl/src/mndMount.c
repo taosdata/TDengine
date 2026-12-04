@@ -503,8 +503,9 @@ static int32_t mndProcessCreateMountReq(SRpcMsg *pReq) {
   int64_t         tss = taosGetTimestampMs();
 
   TAOS_CHECK_EXIT(tDeserializeSCreateMountReq(pReq->pCont, pReq->contLen, &createReq));
-  mInfo("mount:%s, start to create on dnode %d from %s", createReq.mountName, *createReq.dnodeIds,
-        createReq.mountPaths[0]);  // TODO: mutiple mounts
+  mInfo("mount:%s, start to create on dnode %d from %s", createReq.mountName,
+        createReq.dnodeIds ? createReq.dnodeIds[0] : 0,
+        createReq.mountPaths ? createReq.mountPaths[0] : "");  // TODO: mutiple mounts
 
   if ((pObj = mndAcquireMount(pMnode, createReq.mountName))) {
     if (createReq.ignoreExist) {
