@@ -452,7 +452,7 @@ Deploy the new certificate, run `RELOAD`, and new connections automatically use 
 
 ```ini
 # taos.cfg
-# 0 = no compression  1 = fixed compression  2 = adaptive compression
+# -1: no messages are compressed; 0: all messages are compressed; N (N>0): only messages larger than N bytes are compressed
 compressMsgSize 0
 ```
 
