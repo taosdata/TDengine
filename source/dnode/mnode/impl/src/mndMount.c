@@ -429,6 +429,9 @@ static int32_t mndProcessRetrieveMountPathRsp(SRpcMsg *pRsp) {
   // step 1: decode and preprocess in mnode read thread
   tDecoderInit(&decoder, pRsp->pCont, pRsp->contLen);
   TAOS_CHECK_EXIT(tDeserializeSMountInfo(&decoder, &mntInfo, false));
+  if (mntInfo.pVal == NULL || mntInfo.valLen != (uint32_t)sizeof(SRpcHandleInfo)) {
+    TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  }
   const STraceId *trace = &pRsp->info.traceId;
   SRpcMsg         rsp = {
       // .code = pRsp->code,
@@ -503,8 +506,9 @@ static int32_t mndProcessCreateMountReq(SRpcMsg *pReq) {
   int64_t         tss = taosGetTimestampMs();
 
   TAOS_CHECK_EXIT(tDeserializeSCreateMountReq(pReq->pCont, pReq->contLen, &createReq));
-  mInfo("mount:%s, start to create on dnode %d from %s", createReq.mountName, *createReq.dnodeIds,
-        createReq.mountPaths[0]);  // TODO: mutiple mounts
+  mInfo("mount:%s, start to create on dnode %d from %s", createReq.mountName,
+        createReq.dnodeIds ? createReq.dnodeIds[0] : 0,
+        createReq.mountPaths ? createReq.mountPaths[0] : "");  // TODO: mutiple mounts
 
   if ((pObj = mndAcquireMount(pMnode, createReq.mountName))) {
     if (createReq.ignoreExist) {
@@ -571,6 +575,9 @@ static int32_t mndProcessExecuteMountReq(SRpcMsg *pReq) {
   tDecoderInit(&decoder, pReq->pCont, pReq->contLen);
 
   TAOS_CHECK_EXIT(tDeserializeSMountInfo(&decoder, &mntInfo, true));
+  if (mntInfo.pVal == NULL || mntInfo.valLen != (uint32_t)sizeof(SRpcHandleInfo)) {
+    TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  }
   rspToClient = true;
   mInfo("mount:%s, start to execute on mnode", mntInfo.mountName);
 

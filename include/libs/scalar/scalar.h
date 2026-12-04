@@ -77,6 +77,7 @@ typedef struct SScalarExtraInfo {
   const SCorrelationEvalContext*  pCorrelation;
 } SScalarExtraInfo;
 
+int64_t scalarGetStatementTimestamp(const SFunctionNode *pFunc, int64_t statementTimeNs);
 int32_t scalarGetOperatorResultType(SOperatorNode *pOp);
 int32_t scalarGetCompOperatorResultType(SOperatorNode *pOp);
 

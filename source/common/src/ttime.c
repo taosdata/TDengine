@@ -744,6 +744,65 @@ int64_t convertTimeAlignBound(int64_t ts, int8_t from, int8_t to, bool upper) {
   return base;
 }
 
+int32_t makeTimestampKey(int64_t ts, int32_t precision, STimestampKey* key) {
+  if (NULL == key || precision < TSDB_TIME_PRECISION_MILLI || precision > TSDB_TIME_PRECISION_NANO) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  int64_t ticksPerSecond = TSDB_TICK_PER_SECOND(precision);
+  int64_t remainder = ts % ticksPerSecond;
+  key->seconds = ts / ticksPerSecond;
+  if (remainder < 0) {
+    --key->seconds;
+    remainder += ticksPerSecond;
+  }
+  key->nanoseconds = remainder * (1000000000 / ticksPerSecond);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t compareTimestampPrecision(int64_t left, int32_t leftPrecision, int64_t right, int32_t rightPrecision,
+                                  int32_t* result) {
+  if (NULL == result) return TSDB_CODE_INVALID_PARA;
+  if (leftPrecision < TSDB_TIME_PRECISION_MILLI || leftPrecision > TSDB_TIME_PRECISION_NANO ||
+      rightPrecision < TSDB_TIME_PRECISION_MILLI || rightPrecision > TSDB_TIME_PRECISION_NANO) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (leftPrecision == rightPrecision) {
+    *result = (left > right) - (left < right);
+    return TSDB_CODE_SUCCESS;
+  }
+  STimestampKey leftKey = {0};
+  STimestampKey rightKey = {0};
+  TAOS_CHECK_RETURN(makeTimestampKey(left, leftPrecision, &leftKey));
+  TAOS_CHECK_RETURN(makeTimestampKey(right, rightPrecision, &rightKey));
+  *result = (leftKey.seconds > rightKey.seconds) - (leftKey.seconds < rightKey.seconds);
+  if (*result == 0) {
+    *result = (leftKey.nanoseconds > rightKey.nanoseconds) - (leftKey.nanoseconds < rightKey.nanoseconds);
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t convertTimePrecisionChecked(int64_t ts, int32_t fromPrecision, int32_t toPrecision, int64_t* result) {
+  if (result == NULL || fromPrecision < TSDB_TIME_PRECISION_MILLI || fromPrecision > TSDB_TIME_PRECISION_NANO ||
+      toPrecision < TSDB_TIME_PRECISION_MILLI || toPrecision > TSDB_TIME_PRECISION_NANO) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  int32_t difference = toPrecision - fromPrecision;
+  int64_t factor = (difference == 2 || difference == -2) ? 1000000 : 1000;
+  if (difference > 0) {
+    if (ts > INT64_MAX / factor || ts < INT64_MIN / factor) {
+      uError("timestamp precision conversion out of range, value:%" PRId64 " precision:%d->%d", ts,
+             fromPrecision, toPrecision);
+      return TSDB_CODE_OUT_OF_RANGE;
+    }
+    *result = ts * factor;
+  } else if (difference < 0) {
+    *result = ts / factor;
+  } else {
+    *result = ts;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 int64_t convertTimePrecision(int64_t utime, int32_t fromPrecision, int32_t toPrecision) {
   switch (fromPrecision) {
     case TSDB_TIME_PRECISION_MILLI: {
@@ -754,10 +813,16 @@ int64_t convertTimePrecision(int64_t utime, int32_t fromPrecision, int32_t toPre
           if (utime > INT64_MAX / 1000) {
             return INT64_MAX;
           }
+          if (utime < INT64_MIN / 1000) {
+            return INT64_MIN;
+          }
           return utime * 1000;
         case TSDB_TIME_PRECISION_NANO:
           if (utime > INT64_MAX / 1000000) {
             return INT64_MAX;
+          }
+          if (utime < INT64_MIN / 1000000) {
+            return INT64_MIN;
           }
           return utime * 1000000;
         default:
@@ -773,6 +838,9 @@ int64_t convertTimePrecision(int64_t utime, int32_t fromPrecision, int32_t toPre
         case TSDB_TIME_PRECISION_NANO:
           if (utime > INT64_MAX / 1000) {
             return INT64_MAX;
+          }
+          if (utime < INT64_MIN / 1000) {
+            return INT64_MIN;
           }
           return utime * 1000;
         default:
@@ -806,79 +874,24 @@ int64_t convertTimePrecision(int64_t utime, int32_t fromPrecision, int32_t toPre
 //  ((double)time * factors[fromPrecision][toPrecision]);
 //}
 
-// !!!!notice: double lose precison if time is too large, for example: 1626006833631000000*1.0 = double =
-// 1626006833631000064
 int32_t convertTimeFromPrecisionToUnit(int64_t time, int32_t fromPrecision, char toUnit, int64_t* pRes) {
-  if (fromPrecision != TSDB_TIME_PRECISION_MILLI && fromPrecision != TSDB_TIME_PRECISION_MICRO &&
-      fromPrecision != TSDB_TIME_PRECISION_NANO) {
-    TAOS_RETURN(TSDB_CODE_INVALID_PARA);
+  if (NULL == pRes || fromPrecision < TSDB_TIME_PRECISION_MILLI || fromPrecision > TSDB_TIME_PRECISION_NANO) {
+    return TSDB_CODE_INVALID_PARA;
   }
-
-  int64_t factors[3] = {NANOSECOND_PER_MSEC, NANOSECOND_PER_USEC, 1};
-  double  tmp = time;
+  int64_t seconds = 0;
   switch (toUnit) {
-    case 's': {
-      time /= (NANOSECOND_PER_SEC / factors[fromPrecision]);
-      tmp = (double)time;
-      break;
-    }
-    case 'm':
-      time /= (NANOSECOND_PER_MINUTE / factors[fromPrecision]);
-      tmp = (double)time;
-      break;
-    case 'h':
-      time /= (NANOSECOND_PER_HOUR / factors[fromPrecision]);
-      tmp = (double)time;
-      break;
-    case 'd':
-      time /= (NANOSECOND_PER_DAY / factors[fromPrecision]);
-      tmp = (double)time;
-      break;
-    case 'w':
-      time /= (NANOSECOND_PER_WEEK / factors[fromPrecision]);
-      tmp = (double)time;
-      break;
-    case 'a':
-      time /= (NANOSECOND_PER_MSEC / factors[fromPrecision]);
-      tmp = (double)time;
-      break;
-    case 'u':
-      // the result of (NANOSECOND_PER_USEC/(double)factors[fromPrecision]) maybe a double
-      switch (fromPrecision) {
-        case TSDB_TIME_PRECISION_MILLI: {
-          tmp *= 1000;
-          time *= 1000;
-          break;
-        }
-        case TSDB_TIME_PRECISION_MICRO: {
-          time /= 1;
-          tmp = (double)time;
-          break;
-        }
-        case TSDB_TIME_PRECISION_NANO: {
-          time /= 1000;
-          tmp = (double)time;
-          break;
-        }
-      }
-      break;
-    case 'b':
-      tmp *= factors[fromPrecision];
-      time *= factors[fromPrecision];
-      break;
-    default: {
-      TAOS_RETURN(TSDB_CODE_INVALID_PARA);
-    }
+    case 'a': return convertTimePrecisionChecked(time, fromPrecision, TSDB_TIME_PRECISION_MILLI, pRes);
+    case 'u': return convertTimePrecisionChecked(time, fromPrecision, TSDB_TIME_PRECISION_MICRO, pRes);
+    case 'b': return convertTimePrecisionChecked(time, fromPrecision, TSDB_TIME_PRECISION_NANO, pRes);
+    case 's': seconds = 1; break;
+    case 'm': seconds = 60; break;
+    case 'h': seconds = 3600; break;
+    case 'd': seconds = 86400; break;
+    case 'w': seconds = 604800; break;
+    default: return TSDB_CODE_INVALID_PARA;
   }
-  if (tmp >= (double)INT64_MAX) {
-    *pRes = INT64_MAX;
-  } else if (tmp <= (double)INT64_MIN) {
-    *pRes = INT64_MIN;
-  } else {
-    *pRes = time;
-  }
-
-  TAOS_RETURN(TSDB_CODE_SUCCESS);
+  *pRes = time / (seconds * TSDB_TICK_PER_SECOND(fromPrecision));
+  return TSDB_CODE_SUCCESS;
 }
 
 // Minimum days in N consecutive months (N = 0..12).
@@ -1062,51 +1075,22 @@ int32_t convertStringToTimestamp(int16_t type, char* inputData, int64_t timePrec
 }
 
 int32_t getDuration(int64_t val, char unit, int64_t* result, int32_t timePrecision) {
+  int64_t milliseconds = 0;
   switch (unit) {
-    case 's':
-      if (val > INT64_MAX / MILLISECOND_PER_SECOND) {
-        TAOS_RETURN(TSDB_CODE_OUT_OF_RANGE);
-      }
-      (*result) = convertTimePrecision(val * MILLISECOND_PER_SECOND, TSDB_TIME_PRECISION_MILLI, timePrecision);
-      break;
-    case 'm':
-      if (val > INT64_MAX / MILLISECOND_PER_MINUTE) {
-        TAOS_RETURN(TSDB_CODE_OUT_OF_RANGE);
-      }
-      (*result) = convertTimePrecision(val * MILLISECOND_PER_MINUTE, TSDB_TIME_PRECISION_MILLI, timePrecision);
-      break;
-    case 'h':
-      if (val > INT64_MAX / MILLISECOND_PER_HOUR || val < INT64_MIN / MILLISECOND_PER_HOUR) {
-        TAOS_RETURN(TSDB_CODE_OUT_OF_RANGE);
-      }
-      (*result) = convertTimePrecision(val * MILLISECOND_PER_HOUR, TSDB_TIME_PRECISION_MILLI, timePrecision);
-      break;
-    case 'd':
-      if (val > INT64_MAX / MILLISECOND_PER_DAY) {
-        TAOS_RETURN(TSDB_CODE_OUT_OF_RANGE);
-      }
-      (*result) = convertTimePrecision(val * MILLISECOND_PER_DAY, TSDB_TIME_PRECISION_MILLI, timePrecision);
-      break;
-    case 'w':
-      if (val > INT64_MAX / MILLISECOND_PER_WEEK) {
-        TAOS_RETURN(TSDB_CODE_OUT_OF_RANGE);
-      }
-      (*result) = convertTimePrecision(val * MILLISECOND_PER_WEEK, TSDB_TIME_PRECISION_MILLI, timePrecision);
-      break;
-    case 'a':
-      (*result) = convertTimePrecision(val, TSDB_TIME_PRECISION_MILLI, timePrecision);
-      break;
-    case 'u':
-      (*result) = convertTimePrecision(val, TSDB_TIME_PRECISION_MICRO, timePrecision);
-      break;
-    case 'b':
-      (*result) = convertTimePrecision(val, TSDB_TIME_PRECISION_NANO, timePrecision);
-      break;
-    default: {
-      TAOS_RETURN(TSDB_CODE_OUT_OF_RANGE);
-    }
+    case 'a': return convertTimePrecisionChecked(val, TSDB_TIME_PRECISION_MILLI, timePrecision, result);
+    case 'u': return convertTimePrecisionChecked(val, TSDB_TIME_PRECISION_MICRO, timePrecision, result);
+    case 'b': return convertTimePrecisionChecked(val, TSDB_TIME_PRECISION_NANO, timePrecision, result);
+    case 's': milliseconds = MILLISECOND_PER_SECOND; break;
+    case 'm': milliseconds = MILLISECOND_PER_MINUTE; break;
+    case 'h': milliseconds = MILLISECOND_PER_HOUR; break;
+    case 'd': milliseconds = MILLISECOND_PER_DAY; break;
+    case 'w': milliseconds = MILLISECOND_PER_WEEK; break;
+    default: return TSDB_CODE_OUT_OF_RANGE;
   }
-  TAOS_RETURN(TSDB_CODE_SUCCESS);
+  if (val > INT64_MAX / milliseconds || val < INT64_MIN / milliseconds) {
+    return TSDB_CODE_OUT_OF_RANGE;
+  }
+  return convertTimePrecisionChecked(val * milliseconds, TSDB_TIME_PRECISION_MILLI, timePrecision, result);
 }
 
 /**

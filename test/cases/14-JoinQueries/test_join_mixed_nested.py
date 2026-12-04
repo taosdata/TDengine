@@ -1,6 +1,7 @@
 from new_test_framework.utils import tdLog, tdSql
 
 from collections import Counter
+from math import copysign
 import re
 
 import pytest
@@ -701,13 +702,17 @@ class TestJoinMixedNested:
             "q.v, c.v from (select /*+ HASH_JOIN() */ a.ts, a.v from "
             "(select * from a order by ts desc limit 10) a join "
             "(select * from b order by ts desc limit 10) b "
-            "on a.v = 2 - b.v) q left join "
+            "on a.v = {key}) q left join "
             "(select * from c order by ts desc limit 10) c on q.ts = c.ts"
         )
         expected = [(0, 0), (1, 9), (2, 19)]
-        self.check_rows(f"select /*+ MERGE_JOIN() */ {sql}", expected)
-        # Compare rows in Python so an outer ORDER BY cannot alter the plan.
-        self.check_rows(f"select {sql}", expected)
+        for key, algo in (("2 - b.v", "Theta"), ("cast(2 - b.v as bigint)", "Hash")):
+            query = sql.format(key=key)
+            self.check_rows("select " + query, expected)
+            forced_merge = "select /*+ MERGE_JOIN() */ " + query
+            self.check_rows(forced_merge, expected)
+            tdSql.query("explain " + forced_merge)
+            assert any(f"algo={algo}" in row[0] for row in tdSql.queryResult), tdSql.queryResult
         print("Hash JOIN input order ..................... [ passed ]")
 
     def do_hash_join_output_order(self):
@@ -733,16 +738,220 @@ class TestJoinMixedNested:
         assert rows == tdSql.queryResult, (rows, tdSql.queryResult)
         print("Hash JOIN output order .................... [ passed ]")
 
+    def test_float_join_equality(self, join_regression_data):
+        """Match floating-point ON predicates using scalar equality
+
+        1. Check near, exact, and out-of-tolerance values with and without a timestamp key
+        2. Preserve unmatched rows and distinguish integer keys that round to the same DOUBLE
+        3. Check that a floating sort key still requires the second equality to match
+
+        Catalog:
+            - Query:Join
+
+        Since: v3.4.4.0
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-12-01 Tony Zhang Cover floating-point JOIN equality
+        """
+        tdSql.execute("create table fp_l (ts timestamp, f float, d double, i bigint)")
+        tdSql.execute("create table fp_r (ts timestamp, f float, d double, u bigint unsigned, k int)")
+        tdSql.execute("insert into fp_l values (1000, 1, 1, 9007199254740992)")
+        tdSql.execute(
+            "insert into fp_r values "
+            "(1000, 1.0000003576278687, 1.0000000000000007, 9007199254740993, 1) "
+            "(2000, 1, 1, 9007199254740992, 2) (3000, 2, 2, 0, 3)"
+        )
+        for column in ("f", "d"):
+            eq = f"l.{column} = r.{column}"
+            for hint in ("", "/*+ HASH_JOIN() */", "/*+ MERGE_JOIN() */"):
+                query = f"select {hint} r.k from fp_l l join fp_r r on "
+                self.check_rows(query + eq, [(1,), (2,)])
+                _, plan = self.explain_time_keys(query + eq)
+                assert "algo=Theta" in plan, plan
+                self.check_rows(query + "l.ts = r.ts and " + eq, [(1,)])
+            self.check_rows(
+                f"select r.k from fp_r r left anti join fp_l l on {eq}", [(3,)]
+            )
+        tdSql.execute("insert into fp_l values (4000, NULL, NULL, -1)")
+        self.check_rows("select r.k from fp_l l join fp_r r on cast(l.f as double) = r.d", [(1,), (2,)])
+        self.check_rows("select r.k from fp_l l join fp_r r on l.f = r.d", [(1,), (2,)])
+        for join, count in (("left join", 3), ("right join", 3), ("full join", 4),
+                            ("left semi join", 1), ("right semi join", 2),
+                            ("left anti join", 1), ("right anti join", 1)):
+            self.check_rows(f"select count(*) from fp_l l {join} fp_r r on l.f = r.f", [(count,)])
+        self.check_rows("select count(*) from fp_l l left join fp_r r on l.f = r.f and r.k = 3", [(2,)])
+        self.check_rows("select count(*) from fp_l l left join fp_r r on l.f = r.f where r.k = 3", [(0,)])
+
+        tdSql.execute(
+            "insert into fp_r values "
+            f"(5000, {1 + 4 * 2**-23}, {1 + 4 * 2**-52}, 0, 4) "
+            f"(6000, {1 + 5 * 2**-23}, {1 + 5 * 2**-52}, 0, 5)"
+        )
+        for col in ("f", "d"):
+            tdSql.query(
+                f"select r.k, l.{col} = r.{col} from fp_l l cross join fp_r r "
+                "where l.ts = 1000 order by r.k"
+            )
+            scalar_matches = [(k,) for k, equal in tdSql.queryResult if equal]
+            self.check_rows(f"select r.k from fp_l l join fp_r r on l.{col} = r.{col}", scalar_matches)
+
+        for temporal_join in ("left asof join fp_r r on l.ts >= r.ts and l.f = r.f",
+                              "left window join fp_r r on l.f = r.f window_offset(0s, 0s)"):
+            self.check_rows(f"select r.k from fp_r l {temporal_join} where l.k = 2", [(2,)])
+
+        tdSql.execute("insert into fp_r values (7000, NULL, NULL, 18446744073709551615, 6)")
+        self.check_rows("select u from fp_r where k = 6", [(2**64 - 1,)])
+        self.check_rows("select r.k from fp_l l join fp_r r on l.i = r.u", [(2,)])
+        self.check_rows("select r.k from fp_l l join fp_r r on r.u = l.i", [(2,)])
+
+        tdSql.execute("insert into fp_r values (8000, 1, 2, 0, 7) (9000, 2, 1, 0, 8)")
+        for hint, algo in (("", "FloatSortWindow"), ("/*+ JOIN_ALGO(THETA) */", "BlockNestedLoop")):
+            sql = f"select {hint} r.k from fp_l l join fp_r r on l.f = r.f and l.d = r.d"
+            _, plan = self.explain_time_keys(sql)
+            assert f"algo=Theta({algo})" in plan, plan
+            self.check_rows(sql, [(1,), (2,), (4,)])
+
+    def test_float_join_zero_and_outer_predicates(self, join_regression_data):
+        """Preserve signed zeros and outer rows when choosing JOIN keys
+
+        1. Check empty inputs, duplicate matches and both projected zero signs
+        2. Compare single-side ON and WHERE predicates and inspect their scan ranges
+        3. Recover exact keys after outer-to-inner rewriting while respecting a Theta hint
+
+        Catalog:
+            - Query:Join
+
+        Since: v3.4.4.0
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/defect/detail/7184243205
+
+        History:
+            - 2026-12-01 Tony Zhang Cover signed zero and rewritten JOINs
+        """
+        for table in ("zl", "zr"):
+            tdSql.execute(f"create table {table} (ts timestamp, f float, d double, id int)")
+        tdSql.execute("insert into zl values (1000,0,0,1) (2000,-0.0,-0.0,2) (3000,2,2,3)")
+        join = "from zl l left join zr r on l.f = r.f"
+        select = f"select l.id, r.id {join}"
+        self.check_rows(select, [(1, None), (2, None), (3, None)])
+        self.check_rows("select l.id from zl l join zr r on l.f = r.f", [])
+        tdSql.execute("insert into zr values (1000,-0.0,-0.0,1) (2000,0,0,2) (3000,3,3,3)")
+        for col in ("f", "d"):
+            for hint, exact, algo in (("", "", "Theta"), ("HASH_JOIN()", "l.id=r.id and ", "Hash"),
+                                      ("MERGE_JOIN()", "l.ts=r.ts and ", "Merge")):
+                prefix = f"/*+ {hint} */ " if hint else ""
+                sql = f"select {prefix}l.id,r.id,l.{col},r.{col} from zl l join zr r on {exact}l.{col}=r.{col}"
+                _, plan = self.explain_time_keys(sql)
+                assert f"algo={algo}" in plan, plan
+                tdSql.query(sql)
+                rows = sorted((i, j, copysign(1, x), copysign(1, y)) for i, j, x, y in tdSql.queryResult)
+                expected = [(i, j, lsign, rsign) for i, lsign in ((1, 1), (2, -1))
+                            for j, rsign in ((1, -1), (2, 1)) if not exact or i == j]
+                assert rows == expected, (sql, rows)
+
+        for side in ("l", "r"):
+            predicate = f"{side}.ts = 1000"
+            on_rows = ([(1, 1), (1, 2), (2, None), (3, None)] if side == "l"
+                       else [(1, 1), (2, 1), (3, None)])
+            where_rows = [(1, 1), (1, 2)] if side == "l" else [(1, 1), (2, 1)]
+            for clause, expected in (("and", on_rows), ("where", where_rows)):
+                sql = f"{select} {clause} {predicate}"
+                self.check_rows(sql, expected)
+                _, plan = self.explain_time_keys(sql)
+                scans = re.findall(r"Table Scan on (zl|zr) .*?Time Range: (\[[^\]]+\])", plan, re.S)
+                narrowed = [table for table, bounds in scans if bounds == "[1000, 1000]"]
+                assert len(scans) == 2, plan
+                assert narrowed == ([] if side == "l" and clause == "and" else ["z" + side]), plan
+
+        for key, algo in (("id", "Hash"), ("ts", "Merge")):
+            sql = f"{select} where l.{key}=r.{key}"
+            self.check_rows(sql, [(1, 1), (2, 2)])
+            _, plan = self.explain_time_keys(sql)
+            assert f"algo={algo}" in plan and "Inner Join" in plan, plan
+        forced = f"select /*+ join_algo(theta) */ l.id,r.id {join} where l.id=r.id"
+        self.check_rows(forced, [(1, 1), (2, 2)])
+        _, plan = self.explain_time_keys(forced)
+        assert "algo=Theta" in plan, plan
+
+    def test_float_multivgroup(self):
+        """Join near floating-point values across vgroups and within a timestamp group
+
+        1. Put equal timestamps and distinct row identifiers in sixteen child tables
+        2. Compare all matching pairs with narrow scan ranges under each algorithm
+
+        Catalog:
+            - Query:Join
+
+        Since: v3.4.4.0
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-12-01 Tony Zhang Cover distributed floating-point JOIN
+        """
+        db = "join_float_multivgroup"
+        tdSql.execute(f"drop database if exists {db}")
+        try:
+            tdSql.execute(f"create database {db} vgroups 2 keep 36500")
+            tdSql.execute(f"use {db}")
+            tdSql.execute("create stable fp (ts timestamp, f float, g float, k int) tags (n int, x float, y float)")
+            for n in range(16):
+                tdSql.execute(f"create table fp{n} using fp tags ({n}, 1, 1.0000003576278687)")
+                tdSql.execute(
+                    f"insert into fp{n} values (1000, 1, 1.0000003576278687, 7) (2000, 1, 1, 7)"
+                )
+            tdSql.query(f"select distinct vgroup_id from information_schema.ins_tables where db_name = '{db}'")
+            assert len(tdSql.queryResult) == 2, tdSql.queryResult
+            expected = [(left, right) for left in range(16) for right in range(16)]
+            for algo, condition in (
+                ("Theta", "a.f = b.g"),
+                ("Merge", "a.ts = b.ts and a.x = b.y"),
+                ("Hash", "a.k = b.k and a.f = b.g"),
+                ("Merge", "a.ts = b.ts and a.k = b.k and a.f = b.g"),
+            ):
+                hint = "" if algo == "Theta" else f"/*+ {algo}_JOIN() */"
+                sql = (f"select {hint} a.n, b.n from fp a join fp b on {condition} "
+                       "where a.ts = 1000 and b.ts = 1000")
+                self.check_rows(sql, expected)
+                _, plan = self.explain_time_keys(sql)
+                assert f"algo={algo}" in plan, plan
+                if algo == "Theta":
+                    assert plan.count("Time Range: [1000, 1000]") >= 2, plan
+                elif algo == "Merge":
+                    assert re.search(r"Join Prim Cond: [^\n]*`ts` = [^\n]*`ts`", plan), plan
+            self.check_rows(
+                "select j.ln, j.rn from "
+                "(select a.ts, a.n ln, b.n rn from fp a join fp b on a.f = b.g "
+                "where a.ts = 1000 and b.ts = 1000 limit 1000) j "
+                "join fp0 c on j.ts = c.ts",
+                expected,
+            )
+        finally:
+            tdSql.execute(f"drop database if exists {db}")
+
     def do_hash_join_stored_order(self):
         sql = (
             "q.v, c.v from (select /*+ HASH_JOIN() */ a.ts, a.v "
             "from ((select * from a order by ts asc limit 10) a "
             "left asof join b on a.ts >= b.ts) "
-            "join d on a.v = 2 - d.v) q left join c on q.ts = c.ts"
+            "join d on a.v = {key}) q left join c on q.ts = c.ts"
         )
         expected = [(0, 0), (1, 9), (2, 19)]
-        self.check_rows("select " + sql, expected)
-        self.check_rows("select /*+ MERGE_JOIN() */ " + sql, expected)
+        for key, algo in (("2 - d.v", "Theta"), ("cast(2 - d.v as bigint)", "Hash")):
+            query = sql.format(key=key)
+            self.check_rows("select " + query, expected)
+            forced_merge = "select /*+ MERGE_JOIN() */ " + query
+            self.check_rows(forced_merge, expected)
+            tdSql.query("explain " + forced_merge)
+            assert any(f"algo={algo}" in row[0] for row in tdSql.queryResult), tdSql.queryResult
         print("Hash JOIN stored order .................... [ passed ]")
 
     def do_semi_matching_time_order(self, right):
