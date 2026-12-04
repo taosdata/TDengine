@@ -2115,6 +2115,58 @@ static EFuncReturnRows diffEstReturnRows(SFunctionNode* pFunc) {
                                                                                 : FUNC_RETURN_ROWS_N_MINUS_1;
 }
 
+static bool lagLeadIntegerDefaultInRange(const SValueNode* pDefault, uint8_t inputType) {
+  if (!IS_INTEGER_TYPE(pDefault->node.resType.type)) {
+    return true;
+  }
+
+  if (IS_SIGNED_NUMERIC_TYPE(pDefault->node.resType.type)) {
+    int64_t value = pDefault->datum.i;
+    switch (inputType) {
+      case TSDB_DATA_TYPE_TINYINT:
+        return IS_VALID_TINYINT(value);
+      case TSDB_DATA_TYPE_SMALLINT:
+        return IS_VALID_SMALLINT(value);
+      case TSDB_DATA_TYPE_INT:
+        return IS_VALID_INT(value);
+      case TSDB_DATA_TYPE_BIGINT:
+        return true;
+      case TSDB_DATA_TYPE_UTINYINT:
+        return value >= 0 && value <= UINT8_MAX;
+      case TSDB_DATA_TYPE_USMALLINT:
+        return value >= 0 && value <= UINT16_MAX;
+      case TSDB_DATA_TYPE_UINT:
+        return value >= 0 && value <= UINT32_MAX;
+      case TSDB_DATA_TYPE_UBIGINT:
+        return value >= 0;
+      default:
+        return true;
+    }
+  }
+
+  uint64_t value = pDefault->datum.u;
+  switch (inputType) {
+    case TSDB_DATA_TYPE_TINYINT:
+      return value <= INT8_MAX;
+    case TSDB_DATA_TYPE_SMALLINT:
+      return value <= INT16_MAX;
+    case TSDB_DATA_TYPE_INT:
+      return value <= INT32_MAX;
+    case TSDB_DATA_TYPE_BIGINT:
+      return value <= INT64_MAX;
+    case TSDB_DATA_TYPE_UTINYINT:
+      return value <= UINT8_MAX;
+    case TSDB_DATA_TYPE_USMALLINT:
+      return value <= UINT16_MAX;
+    case TSDB_DATA_TYPE_UINT:
+      return value <= UINT32_MAX;
+    case TSDB_DATA_TYPE_UBIGINT:
+      return true;
+    default:
+      return true;
+  }
+}
+
 static int32_t validateLagLeadDefaultType(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
   int32_t numOfParams = LIST_LENGTH(pFunc->pParameterList);
   if (numOfParams < 3) {
@@ -2160,6 +2212,12 @@ static int32_t validateLagLeadDefaultType(SFunctionNode* pFunc, char* pErrBuf, i
 
   if (!compatible) {
     return invaildFuncParaTypeErrMsg(pErrBuf, len, pFunc->functionName);
+  }
+
+  SValueNode* pDefault = (SValueNode*)nodesListGetNode(pFunc->pParameterList, 2);
+  if (pDefault->placeholderNo == 0 && IS_INTEGER_TYPE(pInputType->type) && IS_INTEGER_TYPE(pDefaultType->type) &&
+      !lagLeadIntegerDefaultInRange(pDefault, pInputType->type)) {
+    return invaildFuncParaValueErrMsg(pErrBuf, len, pFunc->functionName);
   }
 
   return TSDB_CODE_SUCCESS;
