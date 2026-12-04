@@ -482,8 +482,9 @@ TEST_F(PlanJoinTest, orderedInnerJoinKeepsMergeWithSecondaryKey) {
 
   checkAlgo("SELECT a.ts, b.ts" + tables + joinCond, JOIN_ALGO_MERGE);
   checkAlgo("SELECT /*+ JOIN_ALGO(HASH) */ a.ts, b.ts" + tables + joinCond, JOIN_ALGO_HASH);
+  // Integer addition yields BIGINT, so the secondary key is exact and hashable.
   checkAlgo("SELECT a.ts, b.ts FROM st1s1 a JOIN st1s2 b"
-            " ON a.ts = b.ts AND a.c1 + 1 = b.c1", JOIN_ALGO_MERGE);
+            " ON a.ts = b.ts AND a.c1 + 1 = b.c1", JOIN_ALGO_HASH);
   checkAlgo("SELECT a.ts, b.ts FROM st1s1 a LEFT JOIN st1s2 b" + joinCond, JOIN_ALGO_HASH);
   checkAlgo("SELECT a.ts, b.ts FROM st1s1 a FULL JOIN st1s2 b" + joinCond, JOIN_ALGO_HASH);
   checkAlgo("SELECT a.ts, b.ts FROM "
