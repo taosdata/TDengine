@@ -1001,6 +1001,16 @@ static int32_t validateHistogramBinDesc(char* binDescStr, int8_t binType, char* 
     return TSDB_CODE_FUNC_HISTOGRAM_ERROR;
   }
 
+  // Reject specs that would produce more than HISTOGRAM_MAX_BINS_NUM bins before they reach
+  // execution: the linear/log form with "infinity":true makes numOfBins = count + 3, so the
+  // aggregate's fixed interbuf (sized for HISTOGRAM_MAX_BINS_NUM bins) would be overrun.
+  if (numOfBins - 1 > HISTOGRAM_MAX_BINS_NUM) {
+    (void)snprintf(errMsg, msgLen, "HISTOGRAM function generates too many bins, reduce \"count\"");
+    cJSON_Delete(binDesc);
+    taosMemoryFree(intervals);
+    return TSDB_CODE_FUNC_HISTOGRAM_ERROR;
+  }
+
   cJSON_Delete(binDesc);
   taosMemoryFree(intervals);
   return TSDB_CODE_SUCCESS;
