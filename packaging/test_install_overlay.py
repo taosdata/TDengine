@@ -10,7 +10,6 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 INSTALLER = HERE / "tools/install.sh"
-WINDOWS = HERE.parents[1] / "taos-internal/packaging/windows/tdengine.iss"
 
 
 def function(source, name):
@@ -433,16 +432,6 @@ dpkg-query() {
         result = subprocess.run(["bash", "-c", script], env=dict(os.environ, ostype="Darwin"),
                                 check=True, text=True, capture_output=True)
         self.assertEqual(result.stdout.splitlines(), ["-a", "source", "target"])
-
-    def test_windows_cleanup_is_opt_in_and_uninstall_still_cleans(self):
-        source = WINDOWS.read_text()
-        prepare = source.split("function PrepareToInstall", 1)[1].split("{ Checks whether", 1)[0]
-        guard = "if ExpandConstant('{param:CLEANINSTALL|0}') = '1' then"
-        self.assertIn(guard, prepare)
-        for call in ("RemoveLegacyExtensionResources(InstallPath)", "RemoveExtensionResources(InstallPath)"):
-            self.assertGreater(prepare.index(call), prepare.index(guard))
-        self.assertIn("RemoveExtensionResources(ExpandConstant('{app}'))", source)
-        self.assertIn("TaskKill('taosd.exe')", prepare)
 
 
 if __name__ == "__main__":

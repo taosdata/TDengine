@@ -1833,13 +1833,22 @@ static bool pdcJoinEqKeyTypesCompatible(const SDataType* pLeft, const SDataType*
     return IS_VAR_DATA_TYPE(pLeft->type) || pLeft->bytes == pRight->bytes;
   }
 
-  // Hash Join normalizes numeric keys to the common type before hashing, just
-  // as scalar comparison does. Non-numeric keys still require an exact type.
+  // Hash Join converts mixed numeric keys to a common type before hashing.
   if (!IS_NUMERIC_TYPE(pLeft->type) || !IS_NUMERIC_TYPE(pRight->type)) {
     return false;
   }
 
   return vectorGetConvertType(pLeft->type, pRight->type) >= TSDB_DATA_TYPE_NULL;
+}
+
+// Ordinary JOIN compares the original operands. Floating hash keys may split
+// tolerance-equal values or round distinct integers to the same double.
+static bool pdcJoinCanUseEqualKey(const SJoinLogicNode* pJoin, const SDataType* pLeft, const SDataType* pRight) {
+  if (!pdcJoinEqKeyTypesCompatible(pLeft, pRight)) return false;
+  if (IS_ASOF_JOIN(pJoin->subType) || IS_WINDOW_JOIN(pJoin->subType)) return true;
+  if (IS_FLOAT_TYPE(pLeft->type) || IS_FLOAT_TYPE(pRight->type)) return false;
+  int32_t keyType = vectorGetConvertType(pLeft->type, pRight->type);
+  return !IS_FLOAT_TYPE(keyType);
 }
 
 static bool pdcJoinHashEqKeyTypeUnsupported(const SDataType* pType) {
@@ -1918,7 +1927,7 @@ static int32_t pdcJoinSplitLogicCond(SJoinLogicNode* pJoin, SNode** pSrcCond, SN
                                      SNode** pRightChildCond, bool whereCond) {
   SLogicConditionNode* pLogicCond = (SLogicConditionNode*)*pSrcCond;
   if (LOGIC_COND_TYPE_AND != pLogicCond->condType) {
-    if (whereCond) {
+    if (whereCond || JOIN_ALGO_THETA == pJoin->joinAlgo) {
       return TSDB_CODE_SUCCESS;
     }
     return TSDB_CODE_PLAN_NOT_SUPPORT_JOIN_COND;
@@ -2521,6 +2530,8 @@ static bool pdcJoinIsPrimEqualCond(SJoinLogicNode* pJoin, SNode* pCond, bool con
   }
 
   SOperatorNode* pOper = (SOperatorNode*)pCond;
+  if (!IS_ASOF_JOIN(pJoin->subType) && !IS_WINDOW_JOIN(pJoin->subType) &&
+      (pOper->flag & OPERATOR_FLAG_TIMESTAMP_COMPARE)) return false;
   if (OP_TYPE_EQUAL != pOper->opType) {
     if (JOIN_STYPE_ASOF != pJoin->subType) {
       return false;
@@ -3019,7 +3030,9 @@ static int32_t pdcJoinTryNormalizeL2Eq(SJoinLogicNode* pJoin, SNode* pCond) {
     int8_t otherType = ((SExprNode*)pOther)->resType.type;
     int8_t sameType = ((SExprNode*)pTerms[sameIdx])->resType.type;
     int8_t isolatedType = ((SExprNode*)pTerms[isolatedIdx])->resType.type;
-    bool signedIntegerRule = IS_SIGNED_NUMERIC_TYPE(otherType) && IS_SIGNED_NUMERIC_TYPE(sameType) &&
+    // Ordinary JOIN must evaluate the original sum: moving a term across '=' changes DOUBLE rounding.
+    bool signedIntegerRule = (IS_ASOF_JOIN(pJoin->subType) || IS_WINDOW_JOIN(pJoin->subType)) &&
+                             IS_SIGNED_NUMERIC_TYPE(otherType) && IS_SIGNED_NUMERIC_TYPE(sameType) &&
                              IS_SIGNED_NUMERIC_TYPE(isolatedType);
     bool timestampOffsetRule = TSDB_DATA_TYPE_TIMESTAMP == otherType && IS_SIGNED_NUMERIC_TYPE(sameType) &&
                                TSDB_DATA_TYPE_TIMESTAMP == isolatedType;
@@ -3116,8 +3129,8 @@ static int32_t pdcJoinIsEqualOnCond(SJoinLogicNode* pJoin, SNode* pCond, bool* a
                       pLeft->node.resType.bytes == pRight->node.resType.bytes;
   if (!jsonTagEqual &&
       (!nodesIsExprNode(pOper->pLeft) || !nodesIsExprNode(pOper->pRight) ||
-       !pdcJoinEqKeyTypesCompatible(&((SExprNode*)pOper->pLeft)->resType,
-                                    &((SExprNode*)pOper->pRight)->resType))) {
+       !pdcJoinCanUseEqualKey(pJoin, &((SExprNode*)pOper->pLeft)->resType,
+                              &((SExprNode*)pOper->pRight)->resType))) {
     return code;
   }
 
@@ -3159,7 +3172,7 @@ static bool pdcJoinIsHashEqualOnCond(SJoinLogicNode* pJoin, SNode* pCond) {
     return false;
   }
 
-  if (!pdcJoinEqKeyTypesCompatible(&((SExprNode*)pOper->pLeft)->resType, &((SExprNode*)pOper->pRight)->resType)) {
+  if (!pdcJoinCanUseEqualKey(pJoin, &((SExprNode*)pOper->pLeft)->resType, &((SExprNode*)pOper->pRight)->resType)) {
     return false;
   }
   if (!pdcJoinIsSupportedKeyExpr(pOper->pLeft) || !pdcJoinIsSupportedKeyExpr(pOper->pRight)) {
@@ -4502,22 +4515,6 @@ static int32_t pdcDealJoin(SOptimizeContext* pCxt, SJoinLogicNode* pJoin) {
   if (OPTIMIZE_FLAG_TEST_MASK(pJoin->node.optimizedFlag, OPTIMIZE_FLAG_PUSH_DOWN_CONDE)) {
     return TSDB_CODE_SUCCESS;
   }
-  if (pdcShouldKeepNodeConditionsForExternalSubtree((SLogicNode*)pJoin, "join")) {
-    // Preserve the parent WHERE condition for federated pushdown, but still
-    // split the primary time-key condition from the JOIN ON clause.  The
-    // physical merge join consumes pPrimKeyEqCond to build its timestamp
-    // scale expression; skipping this split makes a cross-precision external
-    // join compare the provider-native timestamp directly with the local one.
-    if (NULL != pJoin->pFullOnCond && !IS_WINDOW_JOIN(pJoin->subType) && NULL == pJoin->addPrimEqCond &&
-        NULL == pJoin->pPrimKeyEqCond) {
-      int32_t code = pdcJoinSplitPrimEqCond(pCxt, pJoin);
-      if (TSDB_CODE_SUCCESS != code) {
-        return code;
-      }
-    }
-    OPTIMIZE_FLAG_SET_MASK(pJoin->node.optimizedFlag, OPTIMIZE_FLAG_PUSH_DOWN_CONDE);
-    return TSDB_CODE_SUCCESS;
-  }
   if (pJoin->joinAlgo != JOIN_ALGO_UNKNOWN) {
     return TSDB_CODE_SUCCESS;
   }
@@ -4530,23 +4527,23 @@ static int32_t pdcDealJoin(SOptimizeContext* pCxt, SJoinLogicNode* pJoin) {
   if (TSDB_CODE_SUCCESS == code) {
     code = pdcJoinCheckAllCond(pCxt, pJoin);
   }
-  if (TSDB_CODE_SUCCESS == code && JOIN_ALGO_THETA == pJoin->joinAlgo) {
-    pJoin->node.requireDataOrder = DATA_ORDER_LEVEL_NONE;
-    pJoin->node.resultDataOrder = DATA_ORDER_LEVEL_NONE;
-    planSetParentOrder((SLogicNode*)pJoin, TSDB_ORDER_NONE, NULL);
-    OPTIMIZE_FLAG_SET_MASK(pJoin->node.optimizedFlag, OPTIMIZE_FLAG_PUSH_DOWN_CONDE);
-    return TSDB_CODE_SUCCESS;
-  }
-
-  if (TSDB_CODE_SUCCESS == code && IS_ASOF_JOIN(pJoin->subType) && NULL != pJoin->pFullOnCond &&
-      NULL == pJoin->addPrimEqCond && NULL == pJoin->pPrimKeyEqCond) {
+  bool keepWhere = TSDB_CODE_SUCCESS == code && pdcShouldKeepNodeConditionsForExternalSubtree((SLogicNode*)pJoin, "join");
+  // Federated pushdown keeps WHERE here. Its merge join still needs the primary timestamp key for precision scaling.
+  if (TSDB_CODE_SUCCESS == code && (keepWhere || IS_ASOF_JOIN(s)) && !IS_WINDOW_JOIN(s) &&
+      JOIN_ALGO_THETA != pJoin->joinAlgo && NULL != pJoin->pFullOnCond && NULL == pJoin->addPrimEqCond &&
+      NULL == pJoin->pPrimKeyEqCond) {
     code = pdcJoinSplitPrimEqCond(pCxt, pJoin);
   }
-  while (true) {
+  while (!keepWhere) {
     if (TSDB_CODE_SUCCESS == code && !pJoin->scalarSubqueryJoin && NULL != pJoin->node.pConditions) {
       if (0 != gJoinWhereOpt[t][s].pushDownFlag) {
         code = pdcJoinSplitCond(pJoin, &pJoin->node.pConditions, &pOnCond, &pLeftChildCond, &pRightChildCond, true);
         if (TSDB_CODE_SUCCESS == code && NULL != pOnCond) {
+          // A WHERE equality moved into ON can supply the first exact key, including after outer-to-inner rewriting.
+          if (JOIN_ALGO_THETA == pJoin->joinAlgo && JOIN_ALGO_THETA != pJoin->joinAlgoHint &&
+              pdcJoinHasHashEqualOnCond(pJoin, pOnCond)) {
+            pJoin->joinAlgo = JOIN_ALGO_UNKNOWN;
+          }
           code = pdcJoinPushDownOnCond(pCxt, pJoin, &pOnCond);
         }
         if (TSDB_CODE_SUCCESS == code && NULL != pLeftChildCond) {
@@ -4574,6 +4571,19 @@ static int32_t pdcDealJoin(SOptimizeContext* pCxt, SJoinLogicNode* pJoin) {
     s = pJoin->subType;
   }
 
+  bool isTheta = JOIN_ALGO_THETA == pJoin->joinAlgo;
+  if (TSDB_CODE_SUCCESS == code && isTheta) {
+    pJoin->node.requireDataOrder = DATA_ORDER_LEVEL_NONE;
+    pJoin->node.resultDataOrder = DATA_ORDER_LEVEL_NONE;
+    planSetParentOrder((SLogicNode*)pJoin, TSDB_ORDER_NONE, NULL);
+  }
+  if (keepWhere) {
+    if (TSDB_CODE_SUCCESS == code) {
+      OPTIMIZE_FLAG_SET_MASK(pJoin->node.optimizedFlag, OPTIMIZE_FLAG_PUSH_DOWN_CONDE);
+    }
+    return code;
+  }
+
   if (TSDB_CODE_SUCCESS == code && NULL != pJoin->pFullOnCond && 0 != gJoinOnOpt[t][s].pushDownFlag) {
     code = pdcJoinSplitCond(pJoin, &pJoin->pFullOnCond, NULL, &pLeftChildCond, &pRightChildCond, false);
     if (TSDB_CODE_SUCCESS == code && NULL != pLeftChildCond) {
@@ -4584,7 +4594,7 @@ static int32_t pdcDealJoin(SOptimizeContext* pCxt, SJoinLogicNode* pJoin) {
     }
   }
 
-  if (TSDB_CODE_SUCCESS == code && NULL != pJoin->pFullOnCond && !IS_WINDOW_JOIN(pJoin->subType) &&
+  if (TSDB_CODE_SUCCESS == code && !isTheta && NULL != pJoin->pFullOnCond && !IS_WINDOW_JOIN(pJoin->subType) &&
       NULL == pJoin->addPrimEqCond && NULL == pJoin->pPrimKeyEqCond) {
     bool errCond = false;
     if (pdcJoinHasPrimEqualCond(pJoin, pJoin->pFullOnCond, &errCond)) {
@@ -4609,7 +4619,7 @@ static int32_t pdcDealJoin(SOptimizeContext* pCxt, SJoinLogicNode* pJoin) {
     }
   }
 
-  if (TSDB_CODE_SUCCESS == code) {
+  if (TSDB_CODE_SUCCESS == code && !isTheta) {
     code = pdcJoinPartEqualOnCond(pCxt, pJoin);
   }
 
@@ -20668,6 +20678,7 @@ static bool fqInflux18Predicate(SNode* pExpr, SScanLogicNode* pScan,
   }
   if (QUERY_NODE_OPERATOR != nodeType(pExpr)) return false;
   SOperatorNode* pOp = (SOperatorNode*)pExpr;
+  if (pOp->flag & OPERATOR_FLAG_TIMESTAMP_COMPARE) return false;
   if (!fqOpIsPushable(pOp->opType, pCap->dialect, pOverlay) ||
       capDisabled(pCap, pOverlay, EXT_DEMOTE_KIND_OP, &pOp->opType)) return false;
   SNode* pLeft = pOp->pLeft;
@@ -22877,6 +22888,8 @@ static bool fqShouldKeepAnalyzeInfluxScalarAggLocal(const SFunctionNode* pFunc, 
 static bool fqExprIsPushable(SNode* pExpr, SScanLogicNode* pScan, const SExtSourceCapability* pCap,
                              const SExtCapSessionOverlay* pOverlay, const SPlanContext* pPlanCxt) {
   if (pExpr == NULL) return true;
+  if (nodeType(pExpr) == QUERY_NODE_OPERATOR &&
+      (((SOperatorNode*)pExpr)->flag & OPERATOR_FLAG_TIMESTAMP_COMPARE)) return false;
   if (NULL != pCap && EXT_SQL_DIALECT_INFLUXDB_1_8 == pCap->dialect) {
     int8_t type = ((SExprNode*)pExpr)->resType.type;
     if (type > 0 && capDisabled(pCap, pOverlay, EXT_DEMOTE_KIND_TYPE, &type)) return false;

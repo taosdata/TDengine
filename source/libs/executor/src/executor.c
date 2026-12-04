@@ -2535,6 +2535,9 @@ int32_t streamClearStatesForOperators(qTaskInfo_t tInfo) {
   SExecTaskInfo* pTaskInfo = (SExecTaskInfo*)tInfo;
   SOperatorInfo* pOper = pTaskInfo->pRoot;
   pTaskInfo->code = TSDB_CODE_SUCCESS;
+  if (pTaskInfo->pStreamRuntimeInfo != NULL) {
+    pTaskInfo->pStreamRuntimeInfo->funcInfo.statementTimeNs = 0;
+  }
   // Increment stream generation so scalar remote value caches are invalidated
   if (pTaskInfo->pSubJobCtx) {
     pTaskInfo->pSubJobCtx->streamGen++;
@@ -2583,6 +2586,10 @@ int32_t streamExecuteTask(qTaskInfo_t tInfo, SSDataBlock** ppRes, bool* finished
   // thread-local scalar context here so scalar subqueries embedded in the
   // stream operator (e.g. WHERE ts >= (SELECT ...)) can find their subJobCtx.
   setTaskScalarExtraInfo(tInfo);
+  SStreamRuntimeFuncInfo* pStream = GET_STM_RTINFO(pTaskInfo);
+  if (pStream != NULL && pStream->statementTimeNs == 0) {
+    pStream->statementTimeNs = taosGetTimestampNs();
+  }
 
   if (pTaskInfo->cost.start == 0) {
     pTaskInfo->cost.start = taosGetTimestampUs();

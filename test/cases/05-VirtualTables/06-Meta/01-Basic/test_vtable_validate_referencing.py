@@ -2983,31 +2983,42 @@ class TestVtableValidateReferencing:
         tdSql.execute(f"drop database if exists {cross_db};")
         tdSql.execute(f"create database {cross_db};")
         tdSql.execute(f"use {cross_db};")
-        tdSql.execute(f"CREATE TABLE `src_cross` (ts timestamp, val int);")
-        tdSql.execute(f"INSERT INTO src_cross VALUES (now, 1);")
+        tdSql.execute(f"CREATE TABLE `src_cross` (ts timestamp, val int, val2 int);")
+        tdSql.execute(f"INSERT INTO src_cross VALUES (now, 1, 2);")
 
-        # Create virtual table in main db
+        # Create virtual table in main db. Two refs to the same dropped database
+        # exercise both the first (RPC) failure and the replay of the negative
+        # cache entry: the replayed err_msg must stay identical.
         tdSql.execute(f"use {DB_NAME};")
         tdSql.execute(f"CREATE VTABLE `vntb_cross_drop` ("
                       "ts timestamp, "
-                      f"v_val int from {cross_db}.src_cross.val);")
+                      f"v_val int from {cross_db}.src_cross.val, "
+                      f"v_val2 int from {cross_db}.src_cross.val2);")
 
         # Verify valid initially (vntb_cross_drop is virtual normal table - use info_schema)
         self._assert_show_validate_matches_info_schema(DB_NAME, 'vntb_cross_drop')
-        tdSql.checkRows(1)
+        tdSql.checkRows(2)
         tdSql.checkData(0, 8, TSDB_CODE_SUCCESS)
+        tdSql.checkData(1, 8, TSDB_CODE_SUCCESS)
 
         # Drop cross-database
         tdSql.execute(f"drop database {cross_db};")
 
         # Verify info_schema reports DB_NOT_EXIST
         self._assert_show_validate_matches_info_schema(DB_NAME, 'vntb_cross_drop')
-        tdSql.checkRows(1)
+        tdSql.checkRows(2)
         tdSql.checkData(0, 8, TSDB_CODE_MND_DB_NOT_EXIST)
+        tdSql.checkData(1, 8, TSDB_CODE_MND_DB_NOT_EXIST)
 
-        # Verify error message
-        err_msg = tdSql.queryResult[0][9]
-        assert err_msg is not None and len(str(err_msg).strip()) > 0, "err_msg should be non-empty"
+        # Verify error messages: both refs must render the database-specific
+        # message (failTb empty), not the generic strerror fallback.
+        err_msg = str(tdSql.queryResult[0][9]).strip()
+        err_msg2 = str(tdSql.queryResult[1][9]).strip()
+        assert err_msg and 'database' in err_msg.lower(), "err_msg should name the missing database"
+        # The per-column suffix ("(chain: ...)") legitimately differs; the
+        # database-missing prefix must be identical for the cached replay.
+        assert err_msg.split(' (chain:')[0] == err_msg2.split(' (chain:')[0], \
+            "negative-cache replay must keep the database-missing message identical"
 
         # Cleanup
         tdSql.execute(f"DROP TABLE vntb_cross_drop;")
@@ -4268,3 +4279,476 @@ class TestVtableValidateReferencing:
 
         tdSql.execute(f"DROP TABLE `vntb_like_many`;")
         tdSql.execute(f"DROP TABLE `src_like_many`;")
+
+    def test_scan_cache_reuse_across_children_and_vstables(self):
+        """Validate: source-table answers reused across children stay invisible
+
+        Validation resolves each referenced source table once per scan instead of
+        once per column ref, and the virtual_stable_name filter is applied before a
+        table is validated. Neither may change the reported rows, so exercise both
+        together: one virtual super table whose children reference the SAME source
+        table through several columns, and a second virtual super table in the same
+        database whose source table is gone (a cached terminal verdict that must not
+        bleed into the healthy one, and children the name filter must skip).
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.4.4.0
+
+        Labels: cache,validate,virtual,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-11-30 Created
+
+        """
+        tdLog.info(f"=== Test: per-scan source-table cache reuse ===")
+        tdSql.execute(f"use {DB_NAME};")
+
+        # The shared source lives in ANOTHER database: cross-db refs can never be
+        # answered by the local meta read, so every child really goes through the
+        # remote path this optimization caches. With a same-db source the outcome
+        # would depend on how tables happen to hash onto vgroups.
+        tdSql.execute(f"CREATE TABLE {CROSS_DB_NAME}.src_cache_shared (ts timestamp, c_int int, c_float float);")
+        tdSql.execute(f"CREATE STABLE `vstb_cache` (ts timestamp, v_int int, v_float float) "
+                      f"TAGS (tg int) VIRTUAL 1;")
+        # 3 children x 2 column refs, all pointing at the one source table
+        for i in range(3):
+            tdSql.execute(f"CREATE VTABLE `vctb_cache_{i}` ("
+                          f"v_int from {CROSS_DB_NAME}.src_cache_shared.c_int, "
+                          f"v_float from {CROSS_DB_NAME}.src_cache_shared.c_float) "
+                          f"USING `vstb_cache` TAGS ({i});")
+
+        # Source dropped afterwards: EVERY column reports the "source table is
+        # gone" verdict, and the 2nd/3rd ref are served by the cached verdict
+        # instead of a repeated RPC -- so give it more than one ref.
+        tdSql.execute(f"CREATE TABLE `src_cache_gone` (ts timestamp, g_int int, g_float float, g_double double);")
+        tdSql.execute(f"CREATE STABLE `vstb_cache_gone` (ts timestamp, v_gone int, v_gone2 float, v_gone3 double) "
+                      f"TAGS (tg int) VIRTUAL 1;")
+        tdSql.execute(f"CREATE VTABLE `vctb_cache_gone` ("
+                      "v_gone from src_cache_gone.g_int, "
+                      "v_gone2 from src_cache_gone.g_float, "
+                      "v_gone3 from src_cache_gone.g_double) "
+                      f"USING `vstb_cache_gone` TAGS (9);")
+        tdSql.execute(f"DROP TABLE `src_cache_gone`;")
+
+        def query_refs(vstable):
+            tdSql.query(f"select virtual_table_name, virtual_col_name, err_code, err_msg "
+                        f"from information_schema.ins_virtual_tables_referencing "
+                        f"where virtual_db_name = '{DB_NAME}' and virtual_stable_name = '{vstable}' "
+                        f"order by virtual_table_name, virtual_col_name;")
+
+        # Every child reports both of its column refs, and all of them are valid
+        query_refs('vstb_cache')
+        tdSql.checkRows(6)
+        for i in range(6):
+            tdSql.checkData(i, 2, TSDB_CODE_SUCCESS)
+
+        # The dropped source is reported per column, each with its OWN chain in
+        # err_msg: the cached verdict carries the table, not the column, so a
+        # column-agnostic message here would mean the chain was lost.
+        query_refs('vstb_cache_gone')
+        tdSql.checkRows(3)
+        for i, col in enumerate(['v_gone', 'v_gone2', 'v_gone3']):
+            tdSql.checkData(i, 2, TSDB_CODE_PAR_TABLE_NOT_EXIST)
+            err_msg = tdSql.queryResult[i][3]
+            assert 'src_cache_gone' in err_msg, f"err_msg should name the dropped source: {err_msg}"
+            assert f'vctb_cache_gone.{col}' in err_msg, f"err_msg should carry the chain of {col}: {err_msg}"
+
+        # The cached negative verdict of the other virtual super table must not
+        # leak into this one, and re-running the statement keeps reporting the same
+        query_refs('vstb_cache')
+        tdSql.checkRows(6)
+        for i in range(6):
+            tdSql.checkData(i, 2, TSDB_CODE_SUCCESS)
+
+        # SHOW VTABLE VALIDATE is a rewrite of the same scan: both paths must agree
+        self._assert_show_validate_matches_info_schema(DB_NAME, 'vctb_cache_0')
+        self._assert_show_validate_matches_info_schema(DB_NAME, 'vctb_cache_gone')
+
+        # Without a name filter nothing may be dropped by the pre-filter
+        tdSql.query(f"select distinct virtual_stable_name from information_schema.ins_virtual_tables_referencing "
+                    f"where virtual_db_name = '{DB_NAME}';")
+        vstables = [tdSql.queryResult[i][0] for i in range(tdSql.queryRows)]
+        assert 'vstb_cache' in vstables, f"missing vstb_cache in {vstables}"
+        assert 'vstb_cache_gone' in vstables, f"missing vstb_cache_gone in {vstables}"
+
+        tdSql.execute(f"DROP STABLE `vstb_cache_gone`;")
+        tdSql.execute(f"DROP STABLE `vstb_cache`;")
+        tdSql.execute(f"DROP TABLE {CROSS_DB_NAME}.src_cache_shared;")
+        tdLog.info(f"=== Test: per-scan source-table cache reuse done ===")
+
+    def test_cross_db_same_named_source_answers_from_referenced_db(self):
+        """Validate: a same-named table in the virtual table's own db must not answer
+
+        A vnode holds the tables of one database, so the local meta lookup is by bare
+        table name. A ref into ANOTHER database must not be resolved from a same-named
+        table that happens to live in this db: the referenced db's table is the only
+        valid answer. One vgroup per database pins both tables onto the same vnode,
+        which is what makes the wrong local hit possible at all.
+
+        Covered in both directions, against absolute expected values rather than a
+        before/after comparison:
+          - the local namesake LACKS the referenced column  -> the ref is still valid
+          - the local namesake HAS the column the source dropped -> the ref is broken
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.4.4.0
+
+        Labels: cache,cross-db,validate,virtual,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-11-30 Created
+
+        """
+        tdLog.info(f"=== Test: cross-db same-named source table ===")
+        src_db = "test_vtb_xdb_src"
+        vtb_db = "test_vtb_xdb_vtb"
+
+        tdSql.execute(f"drop database if exists {src_db};")
+        tdSql.execute(f"drop database if exists {vtb_db};")
+        # VGROUPS 1 on both sides: the virtual tables and the same-named local
+        # tables are then guaranteed to share a vnode.
+        tdSql.execute(f"create database {src_db} vgroups 1;")
+        tdSql.execute(f"create database {vtb_db} vgroups 1;")
+
+        # `t` exists in BOTH databases with a different schema; only src_db's has c1
+        tdSql.execute(f"create table {src_db}.t (ts timestamp, c1 int, c2 float);")
+        tdSql.execute(f"create table {vtb_db}.t (ts timestamp, other_col int);")
+        # `t2` exists in BOTH databases; the referenced column is dropped from the
+        # source afterwards while the local namesake keeps it
+        tdSql.execute(f"create table {src_db}.t2 (ts timestamp, c9 int, filler int);")
+        tdSql.execute(f"create table {vtb_db}.t2 (ts timestamp, c9 int, filler int);")
+
+        tdSql.execute(f"create vtable {vtb_db}.vt_keep (ts timestamp, v1 int from {src_db}.t.c1);")
+        tdSql.execute(f"create vtable {vtb_db}.vt_drop (ts timestamp, v9 int from {src_db}.t2.c9);")
+        tdSql.execute(f"alter table {src_db}.t2 drop column c9;")
+
+        def refs(table_name):
+            tdSql.query(f"select virtual_table_name, src_db_name, src_table_name, src_column_name, "
+                        f"err_code, err_msg from information_schema.ins_virtual_tables_referencing "
+                        f"where virtual_db_name = '{vtb_db}' and virtual_table_name = '{table_name}';")
+            tdSql.checkRows(1)
+            return tdSql.queryResult[0]
+
+        # The local namesake has no c1: answering from it would report a broken ref
+        row = refs('vt_keep')
+        assert row[1] == src_db and row[2] == 't' and row[3] == 'c1', f"unexpected ref row: {row}"
+        assert row[4] == TSDB_CODE_SUCCESS, (
+            f"ref to {src_db}.t.c1 must be valid: {src_db}.t has c1, only the local namesake lacks it, "
+            f"got err_code={row[4]} err_msg={row[5]}")
+
+        # The local namesake still has c9: answering from it would report a valid ref
+        row = refs('vt_drop')
+        assert row[4] == TSDB_CODE_PAR_INVALID_REF_COLUMN, (
+            f"ref to the dropped {src_db}.t2.c9 must be reported broken, "
+            f"got err_code={row[4]} err_msg={row[5]}")
+        assert f'{src_db}.t2.c9' in row[5], f"err_msg should name the dropped source column: {row[5]}"
+
+        # The whole-db scan takes the same decisions
+        tdSql.query(f"select virtual_table_name, err_code from information_schema.ins_virtual_tables_referencing "
+                    f"where virtual_db_name = '{vtb_db}' order by virtual_table_name;")
+        tdSql.checkRows(2)
+        tdSql.checkData(0, 0, 'vt_drop')
+        tdSql.checkData(0, 1, TSDB_CODE_PAR_INVALID_REF_COLUMN)
+        tdSql.checkData(1, 0, 'vt_keep')
+        tdSql.checkData(1, 1, TSDB_CODE_SUCCESS)
+
+        tdSql.execute(f"drop database if exists {src_db};")
+        tdSql.execute(f"drop database if exists {vtb_db};")
+        tdLog.info(f"=== Test: cross-db same-named source table done ===")
+
+    def test_name_filter_fallback_matches_pushed_down_result(self):
+        """Validate: filter shapes the pre-filter cannot read fall back exactly
+
+        The pre-filter only recognises a top-level ANDed `<column> = <VARCHAR literal>`
+        with the column on the left. Every other shape must reach the same rows through
+        the block-level filter alone. Each shape below is compared against the result of
+        the equivalent equality query, which does take the pre-filter path, so a shape
+        that silently lost rows (or kept extra ones) shows up as a diff.
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.4.4.0
+
+        Labels: filter,pushdown,validate,virtual,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-11-30 Created
+
+        """
+        tdLog.info(f"=== Test: name-filter fallback equivalence ===")
+        tdSql.execute(f"use {DB_NAME};")
+
+        def rows_of(where):
+            tdSql.query(f"select virtual_table_name, virtual_col_name, err_code "
+                        f"from information_schema.ins_virtual_tables_referencing "
+                        f"where virtual_db_name = '{DB_NAME}' and ({where}) "
+                        f"order by virtual_table_name, virtual_col_name;")
+            return [tuple(tdSql.queryResult[i]) for i in range(tdSql.queryRows)]
+
+        # Two virtual super tables of this database, so an OR over them is not
+        # expressible as a single equality. BOTH need children: with an empty
+        # second side the union below degenerates to the first side alone and the
+        # OR/LIKE assertions could not detect losing every row of the second one.
+        first, second = 'vstb', 'vstb_cache'
+        tdSql.execute(f"DROP STABLE IF EXISTS `vstb_cache`;")
+        tdSql.execute(f"CREATE STABLE `vstb_cache` (ts timestamp, v_int int, v_float float) "
+                      f"TAGS (tg int) VIRTUAL 1;")
+        for i in range(2):
+            tdSql.execute(f"CREATE VTABLE `vctb_fallback_{i}` ("
+                          "v_int from src_ntb.int_col, "
+                          "v_float from src_ntb.float_col) "
+                          f"USING `vstb_cache` TAGS ({i});")
+
+        pushed_first = rows_of(f"virtual_stable_name = '{first}'")
+        pushed_second = rows_of(f"virtual_stable_name = '{second}'")
+        assert pushed_first, f"expected rows for {first}"
+        assert pushed_second, f"expected rows for {second}"
+        assert not set(pushed_first) & set(pushed_second), "the two stables must not share rows"
+        expected_union = sorted(pushed_first + pushed_second)
+        assert len(expected_union) == len(pushed_first) + len(pushed_second)
+
+        # OR of two equalities: no single equality to push down
+        assert sorted(rows_of(f"virtual_stable_name = '{first}' or virtual_stable_name = '{second}'")) == expected_union, \
+            "OR of two stable names lost or gained rows"
+
+        # LIKE prefix that matches exactly these two
+        like_rows = rows_of("virtual_stable_name like 'vstb%'")
+        assert sorted(like_rows) == expected_union, \
+            f"LIKE 'vstb%' must match the same rows as its equality expansion, got {like_rows}"
+
+        # Reversed operands: the pre-filter requires the column on the left
+        assert sorted(rows_of(f"'{first}' = virtual_stable_name")) == sorted(pushed_first), \
+            "reversed equality lost or gained rows"
+
+        # A cast expression instead of a bare literal: not a VALUE node, so the
+        # pre-filter cannot read it (TDengine has no NCHAR literal syntax to use here)
+        assert sorted(rows_of(f"virtual_stable_name = cast('{first}' as varchar(64))")) == sorted(pushed_first), \
+            "equality against a cast expression lost or gained rows"
+
+        # Range predicates: complement must add up to the unfiltered scan
+        everything = rows_of("virtual_stable_name is not null or virtual_stable_name is null")
+        lt = rows_of(f"virtual_stable_name < '{first}'")
+        ge = rows_of(f"virtual_stable_name >= '{first}'")
+        assert sorted(lt + ge) == sorted(everything), "range complement does not cover the scan"
+
+        # IS NULL on a column that is never NULL: empty, and its complement is everything
+        assert rows_of("virtual_stable_name is null") == [], "virtual_stable_name is never NULL"
+        assert sorted(rows_of("virtual_stable_name is not null")) == sorted(everything), \
+            "IS NOT NULL lost rows"
+
+        # NOT over an equality
+        not_first = rows_of(f"virtual_stable_name != '{first}'")
+        assert sorted(not_first + pushed_first) == sorted(everything), \
+            "!= complement does not cover the scan"
+
+        # Dropping one side must shrink the OR result by exactly that side, which
+        # is only observable now that both sides carry rows.
+        tdSql.execute(f"DROP STABLE IF EXISTS `vstb_cache`;")
+        assert sorted(rows_of(f"virtual_stable_name = '{first}' or virtual_stable_name = '{second}'")) == \
+            sorted(pushed_first), "OR kept rows of a dropped virtual super table"
+        tdLog.info(f"=== Test: name-filter fallback equivalence done ===")
+
+    def test_name_filter_pushdown_covers_vstable_vtable_and_vntb(self):
+        """Validate: the three virtual table shapes under one name filter
+
+        virtual_stable_name means a different thing per shape: a virtual child reports
+        its parent, a virtual normal table reports ITSELF, and the virtual super table
+        row itself never appears. All three must come out of one filtered scan, so the
+        whole database is validated once and compared shape by shape.
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.4.4.0
+
+        Labels: filter,pushdown,validate,virtual,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-11-30 Created
+
+        """
+        tdLog.info(f"=== Test: pushdown across vstable / vtable / vntb ===")
+        db = "test_vtb_pushdown_shapes"
+        tdSql.execute(f"drop database if exists {db};")
+        tdSql.execute(f"create database {db} vgroups 2;")
+
+        tdSql.execute(f"create table {db}.src (ts timestamp, c_int int, c_float float);")
+        # two virtual super tables, plus a virtual normal table that reuses one of
+        # their names as its own stable name
+        tdSql.execute(f"create stable {db}.vs_a (ts timestamp, v1 int, v2 float) tags (tg int) virtual 1;")
+        tdSql.execute(f"create stable {db}.vs_b (ts timestamp, w1 int, w2 float) tags (tg int) virtual 1;")
+        for i in range(2):
+            tdSql.execute(f"create vtable {db}.a_{i} (v1 from {db}.src.c_int, v2 from {db}.src.c_float) "
+                          f"using {db}.vs_a tags ({i});")
+            tdSql.execute(f"create vtable {db}.b_{i} (w1 from {db}.src.c_int, w2 from {db}.src.c_float) "
+                          f"using {db}.vs_b tags ({i});")
+        # virtual normal table: its virtual_stable_name IS its own name
+        tdSql.execute(f"create vtable {db}.vntb_shape (ts timestamp, n1 int from {db}.src.c_int);")
+
+        def names(where):
+            tdSql.query(f"select distinct virtual_stable_name from information_schema.ins_virtual_tables_referencing "
+                        f"where {where} order by virtual_stable_name;")
+            return [tdSql.queryResult[i][0] for i in range(tdSql.queryRows)]
+
+        # one vstable: only its own children
+        assert names(f"virtual_db_name = '{db}' and virtual_stable_name = 'vs_a'") == ['vs_a'], \
+            "filtering one virtual super table returned more than its children"
+        assert names(f"virtual_db_name = '{db}' and virtual_stable_name = 'vs_b'") == ['vs_b']
+
+        # a virtual normal table named as the stable: exactly itself
+        assert names(f"virtual_db_name = '{db}' and virtual_stable_name = 'vntb_shape'") == ['vntb_shape'], \
+            "a virtual normal table must match its own name as virtual_stable_name"
+
+        # one child by virtual_table_name
+        tdSql.query(f"select virtual_stable_name, virtual_table_name, err_code "
+                    f"from information_schema.ins_virtual_tables_referencing "
+                    f"where virtual_db_name = '{db}' and virtual_table_name = 'a_1';")
+        tdSql.checkRows(2)
+        for i in range(2):
+            tdSql.checkData(i, 0, 'vs_a')
+            tdSql.checkData(i, 1, 'a_1')
+            tdSql.checkData(i, 2, TSDB_CODE_SUCCESS)
+
+        # no name filter: the whole database, all three shapes, nothing dropped
+        assert names(f"virtual_db_name = '{db}'") == ['vntb_shape', 'vs_a', 'vs_b'], \
+            "the unfiltered scan must report every shape of the database"
+
+        # a name that matches nothing
+        assert names(f"virtual_db_name = '{db}' and virtual_stable_name = 'no_such_stable'") == []
+
+        tdSql.execute(f"drop database if exists {db};")
+        tdLog.info(f"=== Test: pushdown across vstable / vtable / vntb done ===")
+
+    def test_refs_stay_valid_past_the_scan_cache_bound(self):
+        """Validate: refs resolve correctly after the scan table cache is full
+
+        The scan-level source-table cache stops growing at VTB_REF_TABLE_CACHE_MAX_NUM
+        (4096) entries and resolves the rest uncached. This crosses that bound with
+        more distinct source tables than it holds, each in another database so the
+        remote path is always taken, and asserts every ref is still reported and
+        still valid -- including the children validated after the bound, whose
+        entries are handed back unshared instead of being dropped.
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.4.4.0
+
+        Labels: cache,bound,validate,virtual,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-12-03 Created
+
+        """
+        tdLog.info(f"=== Test: refs stay valid past the scan cache bound ===")
+        src_db = "test_vtb_bound_src"
+        vtb_db = "test_vtb_bound_vtb"
+        # just above VTB_REF_TABLE_CACHE_MAX_NUM, so the tail of the scan runs uncached.
+        # The cache belongs to one scan task and the scan is split per vgroup, so
+        # the virtual tables have to live in a single vgroup for the bound to be
+        # crossed at all (4 vgroups would hold ~1050 entries each). The source
+        # tables stay in another database, which keeps every lookup on the remote
+        # path.
+        n_tables = 4200
+        # The children are scanned in uid order, so the ones created last are
+        # validated after the cache is full. Those follow a chain through a virtual
+        # table in a third database, and one of them through an intermediate whose
+        # second hop is broken: only a scan that keeps following chains past the
+        # bound through caller-owned entries can report that one.
+        chain_db = "test_vtb_bound_chain"
+        first_chain = n_tables - 10
+        broken_chain = n_tables - 2
+
+        tdSql.execute(f"drop database if exists {vtb_db};")
+        tdSql.execute(f"drop database if exists {src_db};")
+        tdSql.execute(f"drop database if exists {chain_db};")
+        tdSql.execute(f"create database {src_db} vgroups 4;")
+        tdSql.execute(f"create database {vtb_db} vgroups 1;")
+        tdSql.execute(f"create database {chain_db} vgroups 1;")
+
+        for i in range(n_tables):
+            tdSql.execute(f"create table {src_db}.t{i} (ts timestamp, c1 int, c2 float);")
+        tdSql.execute(f"create table {src_db}.t_chain_ok (ts timestamp, c1 int, c2 float);")
+        tdSql.execute(f"create table {src_db}.t_chain_bad (ts timestamp, c1 int, c2 float);")
+        tdSql.execute(f"create stable {chain_db}.cs (ts timestamp, v1 int, v2 float) "
+                      f"tags (tg int) virtual 1;")
+        tdSql.execute(f"create vtable {chain_db}.cv_ok ("
+                      f"v1 from {src_db}.t_chain_ok.c1, "
+                      f"v2 from {src_db}.t_chain_ok.c2) "
+                      f"using {chain_db}.cs tags (0);")
+        tdSql.execute(f"create vtable {chain_db}.cv_bad ("
+                      f"v1 from {src_db}.t_chain_bad.c1, "
+                      f"v2 from {src_db}.t_chain_bad.c2) "
+                      f"using {chain_db}.cs tags (1);")
+        # creation validates refs, so the second hop of cv_bad.v2 is broken after
+        # the fact; cv_bad.v1 and both cv_ok columns stay valid
+        tdSql.execute(f"alter table {src_db}.t_chain_bad drop column c2;")
+        tdSql.execute(f"create stable {vtb_db}.vs (ts timestamp, v1 int, v2 float) "
+                      f"tags (tg int) virtual 1;")
+        for i in range(n_tables):
+            if i < first_chain:
+                v1_src = f"{src_db}.t{i}.c1"
+                v2_src = f"{src_db}.t{i}.c2"
+            else:
+                v1_src = f"{chain_db}.cv_ok.v1"
+                v2_src = f"{chain_db}.cv_bad.v2" if i == broken_chain else f"{chain_db}.cv_ok.v2"
+            tdSql.execute(f"create vtable {vtb_db}.c{i} ("
+                          f"v1 from {v1_src}, "
+                          f"v2 from {v2_src}) "
+                          f"using {vtb_db}.vs tags ({i});")
+
+        # every ref reported, and exactly one of them broken: the one whose break
+        # sits one hop past the intermediate virtual table
+        tdSql.query(f"select count(*), sum(case when err_code = 0 then 1 else 0 end) "
+                    f"from information_schema.ins_virtual_tables_referencing "
+                    f"where virtual_db_name = '{vtb_db}' and virtual_stable_name = 'vs';")
+        tdSql.checkData(0, 0, 2 * n_tables)
+        tdSql.checkData(0, 1, 2 * n_tables - 1)
+
+        # the children validated after the cache filled up are the ones at risk of
+        # being skipped; check both ends explicitly
+        for child in (0, n_tables - 1):
+            tdSql.query(f"select virtual_col_name, err_code "
+                        f"from information_schema.ins_virtual_tables_referencing "
+                        f"where virtual_db_name = '{vtb_db}' and virtual_table_name = 'c{child}' "
+                        f"order by virtual_col_name;")
+            tdSql.checkRows(2)
+            for r in range(2):
+                tdSql.checkData(r, 1, TSDB_CODE_SUCCESS)
+
+        # the broken second hop must be reported for the late child as well: v1 is
+        # fine through cv_ok, v2 fails through cv_bad
+        tdSql.query(f"select virtual_col_name, err_code "
+                    f"from information_schema.ins_virtual_tables_referencing "
+                    f"where virtual_db_name = '{vtb_db}' and virtual_table_name = 'c{broken_chain}' "
+                    f"order by virtual_col_name;")
+        tdSql.checkRows(2)
+        tdSql.checkData(0, 1, TSDB_CODE_SUCCESS)
+        tdSql.checkData(1, 1, TSDB_CODE_PAR_INVALID_REF_COLUMN)
+
+        # SHOW VTABLE VALIDATE runs its own single-table scan and must agree with
+        # the info schema row for the same child. It is a consistency check only,
+        # not part of the bound coverage. The ref has to be db-qualified: this test
+        # never switches the session into vtb_db.
+        self._assert_show_validate_matches_info_schema(vtb_db, f'c{n_tables - 1}',
+                                                       table_ref=f"{vtb_db}.c{n_tables - 1}")
+
+        tdSql.execute(f"drop database if exists {vtb_db};")
+        tdSql.execute(f"drop database if exists {chain_db};")
+        tdSql.execute(f"drop database if exists {src_db};")
+        tdLog.info(f"=== Test: refs stay valid past the scan cache bound done ===")
