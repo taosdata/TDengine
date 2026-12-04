@@ -526,7 +526,8 @@ static int32_t mysqlTimeFunctionImpl(SScalarParam* input, int32_t inputNum, SSca
             int32_t fsp = argumentCount ? (int32_t)mysqlInteger(&input[0], row) : 0;
             if (fsp < 0 || fsp > 6) return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
             int64_t truncatedUs = nowUs - nowUs % quantum[fsp];
-            int64_t ticks = convertTimePrecision(truncatedUs, TSDB_TIME_PRECISION_MICRO, precision);
+            int64_t ticks = 0;
+            TAOS_CHECK_RETURN(convertTimePrecisionChecked(truncatedUs, TSDB_TIME_PRECISION_MICRO, precision, &ticks));
             code = colDataSetVal(output->columnData, row, (char*)&ticks, false);
           } else {
             value = nowUs / 1000000;
@@ -541,8 +542,9 @@ static int32_t mysqlTimeFunctionImpl(SScalarParam* input, int32_t inputNum, SSca
             valid = false;
             break;
           }
-          int64_t micros = convertTimePrecision(rawTicks, input[0].columnData->info.precision,
-                                                TSDB_TIME_PRECISION_MICRO);
+          int64_t micros = 0;
+          TAOS_CHECK_RETURN(convertTimePrecisionChecked(rawTicks, input[0].columnData->info.precision,
+                                                       TSDB_TIME_PRECISION_MICRO, &micros));
           code = mysqlWriteUnixTimestamp(output, row, micros);
           break;
         }

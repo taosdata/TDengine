@@ -35,6 +35,7 @@ typedef struct SOperatorValueType {
   int32_t  peerType;
   STypeMod selfTypeMod;
   STypeMod peerTypeMod;
+  bool     timestampKey;
 } SOperatorValueType;
 
 typedef struct SScalarStreamCtx {

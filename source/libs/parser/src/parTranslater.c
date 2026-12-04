@@ -5666,135 +5666,32 @@ _err:
   return code;
 }
 
-// Cross-precision TIMESTAMP scaling for IN/NOT IN operators.
-// target_precision = MAX(left precision, right side precision).
-// Scale the coarser side to the finer precision.
 static int32_t insertTimestampScaleForInOperator(STranslateContext* pCxt, SOperatorNode* pOp) {
   SExprNode* pLeft = (SExprNode*)pOp->pLeft;
-
-  // Left side must be TIMESTAMP
   if (pLeft->resType.type != TSDB_DATA_TYPE_TIMESTAMP) return TSDB_CODE_SUCCESS;
 
-  int32_t code = TSDB_CODE_SUCCESS;
-
+  bool needKey = false;
   if (QUERY_NODE_NODE_LIST == nodeType(pOp->pRight)) {
-    // Literal list: ts IN (v1, v2, v3)
-    SNodeListNode* pList = (SNodeListNode*)pOp->pRight;
-
-    // Find target precision = MAX(left, all TIMESTAMP elements in list)
-    int8_t targetPrec = pLeft->resType.precision;
     SNode* pItem = NULL;
-    FOREACH(pItem, pList->pNodeList) {
-      SExprNode* pExpr = (SExprNode*)pItem;
-      if (pExpr->resType.type == TSDB_DATA_TYPE_TIMESTAMP) {
-        targetPrec = TMAX(targetPrec, pExpr->resType.precision);
-      }
-    }
-
-    // Check if any TIMESTAMP element has different precision from target
-    bool needScale = (pLeft->resType.precision != targetPrec);
-    if (!needScale) {
-      FOREACH(pItem, pList->pNodeList) {
-        SExprNode* pExpr = (SExprNode*)pItem;
-        if (pExpr->resType.type == TSDB_DATA_TYPE_TIMESTAMP &&
-            pExpr->resType.precision != targetPrec) {
-          needScale = true;
-          break;
-        }
-      }
-    }
-    if (!needScale) return TSDB_CODE_SUCCESS;
-
-    // At least one side must require explicit cross-precision scaling.
-    bool needsExplicitScale = isColumnFromExternalOrVirtualTable(pCxt, pOp->pLeft);
-    if (!needsExplicitScale) {
-      FOREACH(pItem, pList->pNodeList) {
-        if (isColumnFromExternalOrVirtualTable(pCxt, pItem)) {
-          needsExplicitScale = true;
-          break;
-        }
-      }
-    }
-    if (!needsExplicitScale) return TSDB_CODE_SUCCESS;
-
-    // Scale left if coarser
-    if (pLeft->resType.precision < targetPrec) {
-      code = createTimestampScaleNode(pOp->pLeft, targetPrec, &pOp->pLeft);
-      if (TSDB_CODE_SUCCESS != code) return code;
-    }
-
-    // Scale each list element if coarser
-    FOREACH(pItem, pList->pNodeList) {
+    FOREACH(pItem, ((SNodeListNode*)pOp->pRight)->pNodeList) {
       SExprNode* pExpr = (SExprNode*)pItem;
       if (pExpr->resType.type == TSDB_DATA_TYPE_TIMESTAMP &&
-          pExpr->resType.precision < targetPrec) {
-        SNode* pScaled = NULL;
-        code = createTimestampScaleNode(pItem, targetPrec, &pScaled);
-        if (TSDB_CODE_SUCCESS != code) return code;
-        REPLACE_NODE(pScaled);
+          pExpr->resType.precision != pLeft->resType.precision) {
+        needKey = true;
       }
     }
-
-    pList->node.resType.precision = targetPrec;
-
   } else {
-    // Subquery / RemoteValueList case: ts IN (SELECT ts FROM source_table)
-
     SExprNode* pRight = (SExprNode*)pOp->pRight;
-    if (pRight->resType.type != TSDB_DATA_TYPE_TIMESTAMP) return TSDB_CODE_SUCCESS;
-    if (pLeft->resType.precision == pRight->resType.precision) return TSDB_CODE_SUCCESS;
-
-    int8_t targetPrec = TMAX(pLeft->resType.precision, pRight->resType.precision);
-
-    // Scale left if coarser
-    if (pLeft->resType.precision < targetPrec) {
-      code = createTimestampScaleNode(pOp->pLeft, targetPrec, &pOp->pLeft);
-      if (TSDB_CODE_SUCCESS != code) return code;
-    }
-
-    // Scale subquery output if coarser (modify subquery's projection list)
-    if (pRight->resType.precision < targetPrec &&
-        QUERY_NODE_REMOTE_VALUE_LIST == nodeType(pOp->pRight)) {
-      SRemoteValueListNode* pRemote = (SRemoteValueListNode*)pOp->pRight;
-      if (pCxt->pSubQueries && pRemote->subQIdx < (int32_t)pCxt->pSubQueries->length) {
-        SNode* pSubQuery = nodesListGetNode(pCxt->pSubQueries, pRemote->subQIdx);
-        if (pSubQuery) {
-          SNodeList* pProjList = NULL;
-          if (QUERY_NODE_SELECT_STMT == nodeType(pSubQuery)) {
-            pProjList = ((SSelectStmt*)pSubQuery)->pProjectionList;
-          } else if (QUERY_NODE_SET_OPERATOR == nodeType(pSubQuery)) {
-            pProjList = ((SSetOperator*)pSubQuery)->pProjectionList;
-          }
-          if (pProjList) {
-            SNode* pProj = NULL;
-            FOREACH(pProj, pProjList) {
-              SExprNode* pProjExpr = (SExprNode*)pProj;
-              if (pProjExpr->resType.type == TSDB_DATA_TYPE_TIMESTAMP &&
-                  pProjExpr->resType.precision < targetPrec) {
-                SNode* pScaled = NULL;
-                code = createTimestampScaleNode(pProj, targetPrec, &pScaled);
-                if (TSDB_CODE_SUCCESS != code) return code;
-                REPLACE_NODE(pScaled);
-                break;  // IN subquery has exactly one output column
-              }
-            }
-          }
-        }
-      }
-      pRight->resType.precision = targetPrec;
+    needKey = pRight->resType.type == TSDB_DATA_TYPE_TIMESTAMP &&
+              pRight->resType.precision != pLeft->resType.precision;
+    if (needKey && QUERY_NODE_REMOTE_VALUE_LIST == nodeType(pOp->pRight)) {
+      ((SRemoteValueListNode*)pOp->pRight)->flag |= VALUELIST_FLAG_TIMESTAMP_KEY;
     }
   }
-
+  if (needKey) pOp->flag |= OPERATOR_FLAG_TIMESTAMP_COMPARE;
   return TSDB_CODE_SUCCESS;
 }
 
-static bool isStmtPlaceholderValue(const SNode* pNode) {
-  return QUERY_NODE_VALUE == nodeType(pNode) && ((const SValueNode*)pNode)->placeholderNo > 0;
-}
-
-// Insert __timestamp_scale nodes for cross-precision TIMESTAMP comparisons.
-// When both sides are TIMESTAMP with different precision, scale the coarser side to the
-// finer precision. This applies to every query, including local cross-database queries.
 static int32_t insertTimestampScaleForOperator(STranslateContext* pCxt, SOperatorNode* pOp) {
   if (NULL == pOp->pLeft || NULL == pOp->pRight) return TSDB_CODE_SUCCESS;
 
@@ -5808,11 +5705,6 @@ static int32_t insertTimestampScaleForOperator(STranslateContext* pCxt, SOperato
 
   SExprNode* pLeft = (SExprNode*)pOp->pLeft;
   SExprNode* pRight = (SExprNode*)pOp->pRight;
-
-  // Statement parameters keep their existing bind-time timestamp handling.
-  if (isStmtPlaceholderValue(pOp->pLeft) || isStmtPlaceholderValue(pOp->pRight)) {
-    return TSDB_CODE_SUCCESS;
-  }
 
   // Both sides must be TIMESTAMP
   if (pLeft->resType.type != TSDB_DATA_TYPE_TIMESTAMP ||
@@ -5835,24 +5727,34 @@ static int32_t insertTimestampScaleForOperator(STranslateContext* pCxt, SOperato
   // precision differs from the local expression (for example MAX(ts) > int64).
   bool queryHasExternal = queryHasExternalTable(pCxt->pCurrStmt);
   if (!needsExplicitScaleLeft && !needsExplicitScaleRight && !queryHasExternal &&
-      (QUERY_NODE_VALUE == nodeType(pOp->pLeft) || QUERY_NODE_VALUE == nodeType(pOp->pRight))) {
+      ((QUERY_NODE_VALUE == nodeType(pOp->pLeft) && ((SValueNode*)pOp->pLeft)->placeholderNo <= 0) ||
+       (QUERY_NODE_VALUE == nodeType(pOp->pRight) && ((SValueNode*)pOp->pRight)->placeholderNo <= 0))) {
     return TSDB_CODE_SUCCESS;
   }
 
-  int8_t targetPrec = TMAX(pLeft->resType.precision, pRight->resType.precision);
-  int32_t code = TSDB_CODE_SUCCESS;
-
-  if (pLeft->resType.precision < targetPrec) {
-    code = createTimestampScaleNode(pOp->pLeft, targetPrec, &pOp->pLeft);
-    if (TSDB_CODE_SUCCESS != code) return code;
-  }
-
-  if (pRight->resType.precision < targetPrec) {
-    code = createTimestampScaleNode(pOp->pRight, targetPrec, &pOp->pRight);
-    if (TSDB_CODE_SUCCESS != code) return code;
-  }
-
+  pOp->flag |= OPERATOR_FLAG_TIMESTAMP_COMPARE;
   return TSDB_CODE_SUCCESS;
+}
+
+static EDealRes restoreTemporalTimestampScale(SNode* pNode, void* pContext) {
+  if (nodeType(pNode) != QUERY_NODE_OPERATOR) return DEAL_RES_CONTINUE;
+  SOperatorNode* pOp = (SOperatorNode*)pNode;
+  if (!(pOp->flag & OPERATOR_FLAG_TIMESTAMP_COMPARE) || pOp->opType == OP_TYPE_IN ||
+      pOp->opType == OP_TYPE_NOT_IN) return DEAL_RES_CONTINUE;
+  STranslateContext* pCxt = pContext;
+  SExprNode* pLeft = (SExprNode*)pOp->pLeft;
+  SExprNode* pRight = (SExprNode*)pOp->pRight;
+  int8_t targetPrecision = TMAX(pLeft->resType.precision, pRight->resType.precision);
+  if (pLeft->resType.precision < targetPrecision) {
+    pCxt->errCode = createTimestampScaleNode(pOp->pLeft, targetPrecision, &pOp->pLeft);
+    if (TSDB_CODE_SUCCESS != pCxt->errCode) return DEAL_RES_ERROR;
+  }
+  if (pRight->resType.precision < targetPrecision) {
+    pCxt->errCode = createTimestampScaleNode(pOp->pRight, targetPrecision, &pOp->pRight);
+    if (TSDB_CODE_SUCCESS != pCxt->errCode) return DEAL_RES_ERROR;
+  }
+  pOp->flag &= ~OPERATOR_FLAG_TIMESTAMP_COMPARE;
+  return DEAL_RES_CONTINUE;
 }
 
 static int32_t translateXnodeBlobFilterOperator(SOperatorNode* pOp, bool* pHandled) {
@@ -8904,6 +8806,10 @@ static int32_t selectCommonType(SDataType* commonType, const SDataType* newType)
     commonType->bytes = TMAX(TMAX(commonType->bytes, newType->bytes), TYPE_BYTES[resultType]);
   }
 
+  if (resultType == TSDB_DATA_TYPE_TIMESTAMP && type1 != TSDB_DATA_TYPE_TIMESTAMP &&
+      type2 == TSDB_DATA_TYPE_TIMESTAMP) {
+    commonType->precision = newType->precision;
+  }
   commonType->type = resultType;
 
   return TSDB_CODE_SUCCESS;
@@ -8959,13 +8865,7 @@ static EDealRes translateCaseWhen(STranslateContext* pCxt, SCaseWhenNode* pCaseW
       if (pCaseWhen->node.resType.type == TSDB_DATA_TYPE_TIMESTAMP &&
           pBranchExpr->resType.type == TSDB_DATA_TYPE_TIMESTAMP &&
           pBranchExpr->resType.precision != pCaseWhen->node.resType.precision) {
-        SNode* pScaleFunc = NULL;
-        pCxt->errCode = createTimestampScaleNode(pWhenThen->pThen,
-                                                  (int8_t)pCaseWhen->node.resType.precision, &pScaleFunc);
-        if (TSDB_CODE_SUCCESS != pCxt->errCode) {
-          return DEAL_RES_ERROR;
-        }
-        pWhenThen->pThen = pScaleFunc;
+        continue;
       } else {
         SNode* pCastFunc = NULL;
         pCxt->errCode = createCastFunc(pCxt, pWhenThen->pThen, pCaseWhen->node.resType, &pCastFunc);
@@ -8983,13 +8883,7 @@ static EDealRes translateCaseWhen(STranslateContext* pCxt, SCaseWhenNode* pCaseW
     if (pCaseWhen->node.resType.type == TSDB_DATA_TYPE_TIMESTAMP &&
         pElseExprCheck->resType.type == TSDB_DATA_TYPE_TIMESTAMP &&
         pElseExprCheck->resType.precision != pCaseWhen->node.resType.precision) {
-      SNode* pScaleFunc = NULL;
-      pCxt->errCode = createTimestampScaleNode(pCaseWhen->pElse,
-                                                (int8_t)pCaseWhen->node.resType.precision, &pScaleFunc);
-      if (TSDB_CODE_SUCCESS != pCxt->errCode) {
-        return DEAL_RES_ERROR;
-      }
-      pCaseWhen->pElse = pScaleFunc;
+      return DEAL_RES_CONTINUE;
     } else {
       SNode* pCastFunc = NULL;
       pCxt->errCode = createCastFunc(pCxt, pCaseWhen->pElse, pCaseWhen->node.resType, &pCastFunc);
@@ -11430,7 +11324,7 @@ static int32_t checkJoinTable(STranslateContext* pCxt, SJoinTableNode* pJoinTabl
       return code;
     }
 
-    if (isFederated) {
+    if (isFederated && IS_WINDOW_JOIN(pJoinTable->subType)) {
       uint8_t leftPrec = leftInput.precision;
       uint8_t rightPrec = rightInput.precision;
       if (leftPrec != rightPrec) {
@@ -15078,6 +14972,10 @@ static int32_t translateJoinTable(STranslateContext* pCxt, SNode** pTable, bool 
   code = translateExpr(pCxt, &pJoinTable->pOnCond);
   pCxt->inJoinOnCond = origInJoinOnCond;
   PAR_ERR_JRET(code);
+  if (IS_WINDOW_JOIN(pJoinTable->subType)) {
+    nodesWalkExpr(pJoinTable->pOnCond, restoreTemporalTimestampScale, pCxt);
+    PAR_ERR_JRET(pCxt->errCode);
+  }
   pJoinTable->hasSubQuery =
       (nodeType(pJoinTable->pLeft) != QUERY_NODE_REAL_TABLE) || (nodeType(pJoinTable->pRight) != QUERY_NODE_REAL_TABLE);
   if (nodeType(pJoinTable->pLeft) == QUERY_NODE_JOIN_TABLE) {
@@ -20556,41 +20454,6 @@ static int32_t setTableVgroupsFromEqualTbnameCond(STranslateContext* pCxt, SSele
   return code;
 }
 
-typedef struct {
-  uint8_t dstPrecision;
-} SFixStmtTsPlaceholderCtx;
-
-static EDealRes fixStmtTsPlaceholderPrecisionWalker(SNode* pNode, void* pContext) {
-  if (QUERY_NODE_VALUE != nodeType(pNode)) {
-    return DEAL_RES_CONTINUE;
-  }
-
-  SValueNode* pVal = (SValueNode*)pNode;
-  if (pVal->placeholderNo <= 0 || TSDB_DATA_TYPE_TIMESTAMP != pVal->node.resType.type) {
-    return DEAL_RES_CONTINUE;
-  }
-
-  SFixStmtTsPlaceholderCtx* pCxt = (SFixStmtTsPlaceholderCtx*)pContext;
-  uint8_t                   srcPrecision = pVal->node.resType.precision;
-  uint8_t                   dstPrecision = pCxt->dstPrecision;
-  if (srcPrecision != dstPrecision) {
-    pVal->datum.i = convertTimePrecision(pVal->datum.i, srcPrecision, dstPrecision);
-    *(int64_t*)&pVal->typeData = pVal->datum.i;
-    pVal->node.resType.precision = dstPrecision;
-  }
-
-  return DEAL_RES_CONTINUE;
-}
-
-static void fixStmtTsPlaceholderPrecisionInWhere(SSelectStmt* pSelect) {
-  if (NULL == pSelect || NULL == pSelect->pWhere) {
-    return;
-  }
-
-  SFixStmtTsPlaceholderCtx cxt = {.dstPrecision = pSelect->precision};
-  nodesWalkExpr(pSelect->pWhere, fixStmtTsPlaceholderPrecisionWalker, &cxt);
-}
-
 static int32_t translateWhere(STranslateContext* pCxt, SSelectStmt* pSelect) {
   pCxt->currClause = SQL_CLAUSE_WHERE;
   int32_t code = TSDB_CODE_SUCCESS;
@@ -20601,9 +20464,6 @@ static int32_t translateWhere(STranslateContext* pCxt, SSelectStmt* pSelect) {
   }
   PAR_ERR_RET(translateExpr(pCxt, &pSelect->pWhere));
   pSelect->timeRangeParamDependent = queryTimeRangeDependsOnParam(pSelect->pWhere, true);
-  if (pCxt->pParseCxt->stmtBindVersion == 2) {
-    fixStmtTsPlaceholderPrecisionInWhere(pSelect);
-  }
   PAR_ERR_RET(
       getQueryTimeRange(pCxt, &pSelect->pWhere, &pSelect->timeRange, &pSelect->pTimeRange, pSelect->pFromTable));
   if (pSelect->pWhere != NULL && pCxt->pParseCxt->topicQuery == false) {

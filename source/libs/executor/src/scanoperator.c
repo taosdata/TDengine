@@ -886,7 +886,7 @@ static int32_t doSetTagColumnData(STableScanBase* pTableScanInfo, SSDataBlock* p
   return code;
 }
 
-static void convertScanBlockTimestamps(const STableScanInfo* pTableScanInfo, SSDataBlock* pBlock) {
+static int32_t convertScanBlockTimestamps(const STableScanInfo* pTableScanInfo, SSDataBlock* pBlock) {
   if (pTableScanInfo->outputTsPrecision <= TSDB_TIME_PRECISION_NANO) {
     uint8_t srcPrecision = pTableScanInfo->srcPrecision;
     uint8_t dstPrecision = pTableScanInfo->outputTsPrecision;
@@ -898,14 +898,15 @@ static void convertScanBlockTimestamps(const STableScanInfo* pTableScanInfo, SSD
         }
         int64_t* pTimestamps = (int64_t*)pCol->pData;
         for (int32_t row = 0; row < pBlock->info.rows; ++row) {
-          if (!colDataIsNull_s(pCol, row) && TSKEY_MIN != pTimestamps[row] && TSKEY_MAX != pTimestamps[row]) {
-            pTimestamps[row] = convertTimePrecision(pTimestamps[row], srcPrecision, dstPrecision);
+          if (!colDataIsNull_s(pCol, row)) {
+            QRY_ERR_RET(convertTimePrecisionChecked(pTimestamps[row], srcPrecision, dstPrecision, &pTimestamps[row]));
           }
         }
         pCol->info.precision = dstPrecision;
       }
     }
   }
+  return TSDB_CODE_SUCCESS;
 }
 
 typedef struct SAlignSeedSlot {
@@ -2485,7 +2486,8 @@ static int32_t doTableScanImplNext(SOperatorInfo* pOperator, SSDataBlock** ppRes
       pBlock->info.id.uid = (uint64_t)tableIndex;
     }
 
-    convertScanBlockTimestamps(pTableScanInfo, pBlock);
+    code = convertScanBlockTimestamps(pTableScanInfo, pBlock);
+    QUERY_CHECK_CODE(code, lino, _end);
     if (pTaskInfo->localFetch.directBlock) {
       pBlock->recycleEnabled = canRecycleRawDirectBlock(pOperator, pBlock);
     }
