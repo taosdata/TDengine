@@ -1,0 +1,33 @@
+; Copyright (c) TAOS Data, Inc. All rights reserved.
+;
+; SPDX-License-Identifier: LicenseRef-TAOSData-Commercial
+;
+; This file is proprietary to TAOS Data, Inc. and may contain confidential
+; information. No rights are granted by this file. Use is permitted only
+; under a written agreement with TAOS Data, Inc. or an authorized affiliate.
+; Unauthorized copying, modification, distribution, or disclosure, in whole
+; or in part, by any medium, is strictly prohibited.
+
+; Enterprise native clients use the same dynamically loaded FQ providers as server.
+; Keep provider DLLs beside client tools, never in System32.
+Source: {#MyAppSourceDir}\libmariadb*.dll; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: {#MyAppSourceDir}\libmysql*.dll; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: {#MyAppSourceDir}\libpq*.dll; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: {#MyAppSourceDir}\libssl*.dll; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: {#MyAppSourceDir}\libcrypto*.dll; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: {#MyAppSourceDir}\libintl*.dll; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: {#MyAppSourceDir}\libiconv*.dll; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: {#MyAppSourceDir}\libwinpthread*.dll; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: {#MyAppSourceDir}\caching_sha2_password.dll; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: {#MyAppSourceDir}\sha256_password.dll; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: {#MyAppSourceDir}\client_ed25519.dll; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: {#MyAppSourceDir}\dialog.dll; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: {#MyAppSourceDir}\mysql_clear_password.dll; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: {#MyAppSourceDir}\pvio_shmem.dll; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: {#MyAppSourceDir}\taos_ext_influx_arrow*.dll; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: {#MyAppSourceDir}\driver\oracle\*; DestDir: "{app}\driver\oracle"; Excludes: "active"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+Source: {#MyAppSourceDir}\driver\oracle\active; DestDir: "{app}\driver\oracle"; Flags: ignoreversion skipifsourcedoesntexist; Check: ShouldInstallOracleDefault
+Source: {#MyAppSourceDir}\taos.dll; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: {#MyAppSourceDir}\taosnative.dll; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: {#MyAppSourceDir}\taosws.dll; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: {#MyAppSourceDir}\pthreadVC3.dll; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
