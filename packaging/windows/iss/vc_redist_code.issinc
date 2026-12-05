@@ -1,0 +1,41 @@
+#ifdef MyAppVCRedistSource
+#define VCRedistFileName "VC_redist.x64-14.50.35719.0.exe"
+
+function IsVCRuntimeSupported(): Boolean;
+var
+  Installed, Major, Minor, Build, Revision: Cardinal;
+begin
+  Result := RegQueryDWordValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Installed', Installed) and (Installed = 1) and RegQueryDWordValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Major', Major) and RegQueryDWordValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Minor', Minor) and RegQueryDWordValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Bld', Build) and RegQueryDWordValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Rbld', Revision);
+  if Result then Result := (Major > 14) or ((Major = 14) and (Minor >= 44));
+end;
+
+function EnsureVCRuntime(): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := IsVCRuntimeSupported();
+  if Result then exit;
+  if not WizardSilent() then
+    if MsgBox('Microsoft Visual C++ Redistributable 2015-2022 x64 version 14.44 or later is required.' + #13#10 + #13#10 + 'The installed version is outdated or missing.' + #13#10 + #13#10 + 'Would you like TDengine to install the bundled Microsoft Visual C++ Redistributable now?', mbConfirmation, MB_YESNO) <> IDYES then exit;
+  ExtractTemporaryFile('{#VCRedistFileName}');
+  if not Exec(ExpandConstant('{tmp}\{#VCRedistFileName}'), '/install /quiet /norestart', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then exit;
+  if (ResultCode <> 0) and (ResultCode <> 3010) then exit;
+  Result := IsVCRuntimeSupported();
+  if ResultCode = 3010 then
+  begin
+    if Result then
+      MsgBox('Microsoft Visual C++ Redistributable was installed successfully. A system restart is recommended.', mbInformation, MB_OK)
+    else
+    begin
+      MsgBox('Microsoft Visual C++ Redistributable installation requires a system restart (installer code 3010).' + #13#10 + #13#10 + 'Restart Windows, then run the TDengine installer again.', mbInformation, MB_OK);
+      Result := False;
+    end;
+  end
+  else if not Result then MsgBox('Failed to install Microsoft Visual C++ Redistributable.' + #13#10 + #13#10 + 'Please install it manually from:' + #13#10 + 'https://aka.ms/vc14/vc_redist.x64.exe', mbCriticalError, MB_OK);
+end;
+#else
+function EnsureVCRuntime(): Boolean;
+begin
+  Result := True;
+end;
+#endif
