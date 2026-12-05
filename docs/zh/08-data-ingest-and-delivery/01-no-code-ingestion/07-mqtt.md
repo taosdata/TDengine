@@ -105,7 +105,7 @@ taosX 可以使用 JSON 提取器解析数据，并允许用户在数据库中�
 
 在 **消息体** 中填写 MQTT 消息体中的示例数据。
 
-json 数据支持 JSONObject 或者 JSONArray，使用 json 解析器可以解析一下数据：
+JSON 数据支持 JSONObject 或者 JSONArray，使用 JSON 解析器可以解析以下数据：
 
 ``` json
 {"id": 1, "message": "hello-word"}
@@ -125,6 +125,32 @@ json 数据支持 JSONObject 或者 JSONArray，使用 json 解析器可以解�
 点击 **放大镜图标**  可查看预览解析结果。
 
 ![mqtt-07.webp](../../assets/mqtt-08.webp)
+
+解析全部字段并配置 `depth` 时，JSON 解析器会按指定深度递归展开嵌套对象，并使用下划线连接字段名。例如，`depth` 设置为 `10` 时，以下数据可以解析为 1 行，并生成值为 `42` 的 `payload_device_sensor_value` 字段：
+
+```json
+{"payload":{"device":{"sensor":{"value":42}}}}
+```
+
+对象中的数组会作为该字段的值保留，不会继续展开数组内的对象。例如：
+
+```json
+{"payload":{"device":{"id":7},"items":[{"reading":{"value":42}}]}}
+```
+
+以上数据可以解析为 1 行，生成值为 `7` 的 `payload_device_id` 字段；`payload_items` 字段的值为 `[{"reading":{"value":42}}]`，不会生成 `payload_items_reading_value` 字段。
+
+JSONArray 的非空元素必须是 JSONObject，`null` 元素会被跳过。例如，以下数据可以解析为 2 行，`payload_device_id` 字段的值分别为 `7` 和 `8`：
+
+```json
+[{"payload":{"device":{"id":7}}},null,{"payload":{"device":{"id":8}}}]
+```
+
+JSONArray 中混入标量时无法解析。例如，以下数据会返回 `UnsupportedJsonValue(5)` 错误：
+
+```json
+[{"id":1},5]
+```
 
 #### 字段拆分
 

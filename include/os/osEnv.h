@@ -28,7 +28,11 @@ extern "C" {
 extern char            tsOsName[];
 extern char            tsTimezoneStr[];
 extern char            tsCharset[];
+// Use atomic pointer access when reading or replacing the default context.
 extern void           *tsCharsetCxt;
+// Number of converter slot arrays kept resident by the charset cache (config
+// "charsetCacheSize"). Charset names themselves are unlimited.
+extern int32_t         tsCharsetCacheSize;
 extern char            tsLocale[];
 extern bool            tsEnableCoreFile;
 extern int64_t         tsPageSizeKB;

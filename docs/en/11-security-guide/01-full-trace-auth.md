@@ -644,7 +644,7 @@ ALTER USER alice ADD HOST '192.168.1.0/24';
 
 Enterprise Edition enforces the following password constraints (Community Edition does not enforce these constraints):
 
-- Length: 8 to 128 characters
+- Length: 8 to 255 characters
 - Must contain at least three of the following categories: uppercase letters, lowercase letters, digits, and special characters (`! @ # $ % ^ & * ( ) - _ + = [ ] { } : ; > < ? | ~ , .`)
 - Must not be identical to the username
 - History check: constrained by `PASSWORD_REUSE_TIME` and `PASSWORD_REUSE_MAX`
@@ -1031,15 +1031,19 @@ auditCreateTable  = 1
 
 | Error code | Meaning | Troubleshooting suggestion |
 |------------|---------|----------------------------|
-| `0x0375` | Source IP is not in the whitelist | Check `HOST` configuration |
-| `0x0376` | Source IP is in the blacklist | Check `NOT_ALLOW_HOST` configuration |
-| `0x0379` | Session count exceeded | Adjust the `SESSIONS` limit |
-| `0x037A` | Concurrent query limit exceeded | Adjust the `QUERIES` limit |
-| `0x037B` | Account locked (failed attempts exceeded) | `ALTER USER xxx ACCOUNT UNLOCK` |
-| `0x037C` | Account manually locked | `ALTER USER xxx ACCOUNT UNLOCK` |
-| `0x037D` | Password expired | Change the password and log in again |
-| `0x037E` | Incorrect TOTP code | Check time synchronization and obtain a new code |
-| `0x037F` | Login attempted during a denied time window | Check `DENIED_TIME` configuration |
+| `0x0303` | No privilege for the operation | Check the user's `ALL PRIVILEGES` or the corresponding grant |
+| `0x0309` | Connection count exceeded | Check the `maxShellConns` configuration |
+| `0x0134` | Source IP is not in the whitelist or is in the blacklist | Check the user's `HOST` / `NOT_ALLOW_HOST` configuration |
+| `0x023C` | Maximum session concurrency exceeded | Adjust `sessionMaxConcurrency` configuration |
+| `0x0351` | User does not exist | Check the user name spelling and the current login user |
+| `0x0357` | Authentication failed (incorrect user name or password) | Verify the user name/password and check the `HOST` whitelist |
+| `0x0358` | User object validation failed | Check whether the user record is corrupted or fails to read |
+| `0x0315` | User is disabled (stopped, locked, or in a denied login time window) | Check the user status; `ALTER USER xxx ENABLE 1` to unlock |
+| `0x0319` | Password expired | Change the password and log in again |
+| `0x035B` | Incorrect TOTP code | Check time synchronization and obtain a new code |
+| `0x035E` | TOTP secret not configured | Configure `TOTP_SECRET` for the user first |
+| `0x035F` | SASL session expired | Log in again |
+| `0x035A` | New password reused from history | Choose a different password |
 
 ### 9.2 Query Current User Status
 

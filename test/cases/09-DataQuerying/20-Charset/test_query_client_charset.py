@@ -15,6 +15,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 
+import concurrent.futures
 import os
 import re
 import shutil
@@ -46,12 +47,20 @@ class TestQueryClientCharset:
 
     updatecfgDict = {"charset": "UTF-8"}
 
+    # ASCII-compatible charsets: the literal 'ASCII' encodes identically in all
+    # of them, so the same query is valid from every client while still forcing
+    # the server to build a converter context for each distinct charset.
+    ASCII_CHARSETS = (
+        "UTF-8", "GBK", "GB18030", "BIG5", "ISO-8859-1", "ISO-8859-2",
+        "ISO-8859-15", "CP1252", "SHIFT_JIS", "EUC-JP", "EUC-KR", "KOI8-R",
+    )
+
     def teardown_method(self, method):
         workdir = getattr(self, "workdir", None)
         if workdir:
             shutil.rmtree(workdir, ignore_errors=True)
 
-    def _setup_cli(self):
+    def _setup_cli(self, charsets=None):
         build = tdCom.getBuildPath()
         executable = "taos.exe" if os.name == "nt" else "taos"
         self.taos = os.path.join(build, "build", "bin", executable)
@@ -63,9 +72,10 @@ class TestQueryClientCharset:
                 if not ln.strip().lower().startswith(("charset", "locale"))
             ]
         self.cfg = {}
-        charsets = ("UTF-8", "GBK")
-        if sys.platform.startswith("linux"):
-            charsets += ("CP936",)
+        if charsets is None:
+            charsets = ("UTF-8", "GBK")
+            if sys.platform.startswith("linux"):
+                charsets += ("CP936",)
         for cs in charsets:
             d = os.path.join(self.workdir, f"cfg_{cs}")
             os.makedirs(d, exist_ok=True)
@@ -91,7 +101,8 @@ class TestQueryClientCharset:
         # taos -f executes line by line, so each statement must be on ONE line;
         # collapse the readability newlines/indentation in the SQL.
         sql = " ".join(sql.split())
-        fpath = os.path.join(self.workdir, "q.sql")
+        # Per-charset file: the multi-charset test runs these concurrently.
+        fpath = os.path.join(self.workdir, f"q_{charset.replace('/', '_')}.sql")
         with open(fpath, "wb") as fh:
             fh.write((sql + ";\n").encode(charset))
         proc = subprocess.run(
@@ -712,3 +723,98 @@ class TestQueryClientCharset:
             assert self._count(charset, sql) == 5
 
         tdLog.success(f"{__file__} passed")
+
+    def do_more_than_ten_client_charsets(self):
+        self._prepare()
+        self._setup_cli(self.ASCII_CHARSETS)
+        if not os.path.isfile(self.taos):
+            tdLog.exit(f"taos CLI not found at {self.taos}")
+
+        sql = "select count(*) from cst.nt where nc = 'ASCII'"
+
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=len(self.ASCII_CHARSETS)
+        ) as pool:
+            counts = pool.map(lambda cs: self._count(cs, sql),
+                              self.ASCII_CHARSETS)
+            for charset, count in zip(self.ASCII_CHARSETS, counts):
+                assert count == 1, (charset, count)
+
+    def test_more_than_ten_client_charsets(self):
+        """Server keeps working past ten distinct client charsets.
+
+        1. Twelve clients with distinct ASCII-compatible charsets query the
+           same NCHAR row concurrently.
+        2. Every query returns the row, including clients beyond the old limit.
+
+        Since: v3.5.0.0
+
+        Labels: common,ci,functional
+
+        Catalog:
+            - Query
+
+        Jira: None
+
+        History:
+            - 2026-11-19 Tony Zhang Cover the removal of the ten-charset
+              cache limit.
+        """
+        self.do_more_than_ten_client_charsets()
+
+    def do_rebuild_charset_pool(self):
+        self._setup_cli(("UTF-8", "GBK"))
+        param = "charsetCacheSize"
+        show = f"show dnode 1 variables like '{param}'"
+        tdSql.query(show)
+        tdSql.checkRows(1)
+        previous = int(tdSql.getData(0, 2))
+        try:
+            tdSql.execute(f"alter all dnodes '{param}' '1'")
+            tdSql.checkDataLoop(0, 2, "1", show)
+            tdSql.executes(
+                [
+                    "drop database if exists charset_pool",
+                    "create database charset_pool vgroups 1",
+                    "create table charset_pool.t "
+                    "(ts timestamp, vc varchar(16))",
+                    "insert into charset_pool.t "
+                    "values (1751600000000, '你好')",
+                ]
+            )
+            # The same six stored bytes decode as three GBK or two UTF-8
+            # characters. The scalar reads a stored column on the server.
+            for charset, length in (("GBK", 3), ("UTF-8", 2), ("GBK", 3)):
+                sql = (
+                    "select count(*) from charset_pool.t "
+                    f"where char_length(vc) = {length}"
+                )
+                actual = self._count(charset, sql)
+                assert actual == 1, (charset, length, actual)
+        finally:
+            try:
+                tdSql.execute(f"alter all dnodes '{param}' '{previous}'")
+                tdSql.checkDataLoop(0, 2, str(previous), show)
+            finally:
+                tdSql.execute("drop database if exists charset_pool")
+
+    def test_charset_conversion_after_pool_eviction(self):
+        """Server uses the connection charset after converter pool eviction.
+
+        1. Set the server converter pool budget to one.
+        2. Query the same non-ASCII VARCHAR row with GBK, UTF-8, then GBK.
+        3. Verify that CHAR_LENGTH uses the connection charset each time.
+
+        Since: v3.5.0.0
+
+        Labels: common,ci,functional
+
+        Catalog:
+            - Query
+
+        Jira: None
+
+        History:
+            - 2026-11-26 Tony Zhang Add charset pool rebuild coverage.
+        """
+        self.do_rebuild_charset_pool()

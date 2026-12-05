@@ -127,7 +127,7 @@ TSDB 错误码包括 taosc 客户端和服务端，所有语言的连接器无�
 | 0x80000149 | Security level conflicts with user's role constraints | 指定的安全等级范围不满足用户角色的最低等级要求 | 调整安全等级以满足角色约束（如 SYSSEC 要求 min >= 4） |
 | 0x8000014A | Cannot enable MAC: preflight check failed | 持有安全策略权限的用户安全等级不足以激活 MAC | 先升级用户的 security_level 再启用 MAC |
 | 0x8000014B | Charset conversion failed | 输入内容无法在源字符集与目标字符集之间转换 | 检查字符集设置是否与输入编码一致 |
-| 0x8000014C | Charset conversion cache is full | 进程已达到缓存字符集转换上下文的数量上限 | 减少不同字符集的数量，或在活动转换完成后重启进程 |
+| 0x8000014C | Charset conversion cache is full | 旧版本中，同一进程使用第 11 种字符集时会返回此错误 | 如需使用超过 10 种字符集，请升级到支持 `charsetCacheSize` 的版本 |
 
 #### tsc
 

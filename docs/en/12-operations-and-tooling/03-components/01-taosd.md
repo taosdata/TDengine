@@ -330,7 +330,7 @@ Additional Notes:
 | maxShellConns          | Cancelled after 3.x     | Supported, effective after restart                           | Maximum number of connections allowed                        |
 | maxRetryWaitTime       |                         | Supported, effective after restart                           | Maximum timeout for reconnection,calculated from the time of retry,range is 3000-86400000,in milliseconds, default value 20000 |
 | `maxRetryTimes` | | Supported, effective after restart | Base retry count for query scheduling tasks. Integer, range 1-1000, default 12. The scheduler multiplies this value by a fixed factor of 3, then takes the greater of that result and either the count derived from `maxRetryWaitTime` or the number of candidate nodes, depending on the task type. This value is not a total query timeout |
-| shareConnLimit         | Added in 3.3.4.0        | Supported, effective after restart                           | Number of requests a connection can share, range 1-512, default value 10 |
+| shareConnLimit         | Added in 3.3.4.0        | Supported, effective after restart                           | Number of requests a connection can share, range 1-512, default value 16 |
 | readTimeout            | Added in 3.3.4.0        | Supported, effective after restart                           | Minimum timeout for a single request, range 64-604800, in seconds, default value 900 |
 | mqttPort               | After 3.3.6.23          | Not supported                                                | MQTT service listening port, range 1-65056, default value 6057 |
 | enableTLS              | After 3.3.8.4           | Supported, effective immediately                             | Whether to enable TLS connection; 0: disable, 1: enable; default value 0 |
@@ -410,6 +410,9 @@ The following parameters control server-side federated query behavior. Parameter
 | timezone       |                   | since 3.1.0.0        | Time zone; defaults to dynamically obtaining the current time zone setting from the system |
 | locale         |                   | since 3.1.0.0        | System locale information and encoding format, defaults to obtaining from the system |
 | charset        |                   | since 3.1.0.0        | Character set encoding, defaults to obtaining from the system |
+| charsetCacheSize | `v3.5.0.0` | Supported | Target number of character sets to keep cached for conversion in each taosd server process. Accepts integers from -2147483648 to 1024. Zero or a negative value keeps converter pools resident without a limit on their number. Default: 32. |
+
+A taosd server process can use more than 10 distinct character sets, subject to system support. For example, with `charsetCacheSize` set to 1, you can alternate between UTF-8 and GBK without restarting the process. With a positive limit, a smaller cache can save memory. A larger cache can improve the hit rate when switching frequently between character sets. To change the setting at runtime, use a statement such as `ALTER ALL DNODES 'charsetCacheSize' '64'`.
 
 :::info
 
