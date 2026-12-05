@@ -349,6 +349,7 @@ typedef struct SStmStatus {
   SArray*           trigReaders;        // SArray<SStmTaskStatus>
   SArray*           trigOReaders;       // SArray<SStmTaskStatus>*, virtable table only
   SList*            calcReaders;        // SList<SStmTaskStatus>
+  struct SNodeList* calcSubqueryEndpoints;  // Ordered Runner endpoints owned by this deployment generation.
   SStmTaskStatus*   triggerTask;
   SArray*           runners[MND_STREAM_RUNNER_DEPLOY_NUM];  // SArray<SStmTaskStatus>
 
