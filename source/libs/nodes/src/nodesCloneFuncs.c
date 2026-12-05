@@ -2166,6 +2166,10 @@ static int32_t physiSubplanCopy(const SSubplan* pSrc, SSubplan* pDst) {
   COPY_SCALAR_FIELD(dynamicRowThreshold);
   COPY_SCALAR_FIELD(rowsThreshold);
   COPY_SCALAR_FIELD(processOneBlock);
+  COPY_SCALAR_FIELD(streamSubquery);
+  COPY_SCALAR_FIELD(streamScalarSubquery);
+  COPY_SCALAR_FIELD(streamRunnerDeploys);
+  COPY_SCALAR_FIELD(streamRunnerReplicas);
   COPY_SCALAR_FIELD(delayFreeTask);
   COPY_SCALAR_FIELD(requiresAncestorContext);
   COPY_SCALAR_FIELD(inheritedMultiGroupJoin);

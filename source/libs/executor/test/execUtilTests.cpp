@@ -3672,8 +3672,8 @@ extern "C" int32_t       exchangeTestResetReaderExecution(void *owner, bool mult
 extern "C" int32_t       exchangeTestEnableReaderCallback(void *owner, SQueryAutoQWorkerPoolCB *worker);
 extern "C" int32_t       exchangeTestCallReaderCallback(void *owner, int64_t seqId, const void *rsp, int32_t len,
                                                         int32_t code);
-extern "C" void          exchangeTestReaderCallbackState(void *owner, int64_t *seqId, int32_t *code, const void **rsp,
-                                                         int32_t *status);
+extern "C" void          exchangeTestReaderCallbackState(void *owner, int32_t index, int64_t *seqId, int32_t *code,
+                                                         const void **rsp, int32_t *status);
 extern "C" int32_t       exchangeTestReaderGetNext(void *owner, SSDataBlock **block, bool cancel);
 extern "C" int32_t       exchangeTestDeliverReaderResponse(void *owner, int32_t source, const void *rsp, int32_t len);
 extern "C" int32_t exchangeTestSetReaderSourceGroups(void *owner, int32_t source, const uint64_t *gids, int32_t count);
@@ -15414,6 +15414,27 @@ TEST_F(StreamRunnerContextSendTest, ExchangeNullFramesEncodeCompleteObjects) { c
 TEST_F(StreamRunnerContextSendTest, ScalarRetainedFirstRequestsOwnExactContext) { checkFirstSends(true, true); }
 TEST_F(StreamRunnerContextSendTest, ScalarNullFramesEncodeCompleteObjects) { checkFirstSends(true, false); }
 
+TEST_F(StreamRunnerContextSendTest, FourthDeploymentRemainsReachableForLegacySubqueryPlans) {
+  SSubplan plan = {};
+  task.pSubplan = &plan;
+  runtime.execId = 15;
+  // Only the fourth endpoint is valid. The old plan carries neither topology field.
+  taosArrayClear(ctx.subEndPoints);
+  SDownstreamSourceNode *endpoint = nullptr;
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_NE(taosArrayPush(ctx.subEndPoints, &endpoint), nullptr);
+  }
+  endpoint = &source;
+  ASSERT_NE(taosArrayPush(ctx.subEndPoints, &endpoint), nullptr);
+  EXPECT_EQ(send(true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(forwardingMessages.size(), 1u);
+
+  plan.streamRunnerDeploys = 3;
+  plan.streamRunnerReplicas = 5;
+  EXPECT_EQ(send(true), TSDB_CODE_QRY_SUBQ_NOT_FOUND);
+  EXPECT_EQ(forwardingMessages.size(), 1u);
+}
+
 TEST_F(StreamRunnerContextSendTest, ReaderFirstSendPreparesOneViewWithoutAncestorClone) {
   auto         &info = runtime.funcInfo;
   const int32_t oldNodeId = 7;
@@ -21194,6 +21215,327 @@ ExchangeFetchResponseBytes makeLegacyExchangeResponse(uint64_t gid, std::initial
   }
   destroyProjectTestInputItem(&input);
   return result;
+}
+
+extern "C" int32_t exchangeTestPrepareStreamSubqueryFetch(void *owner, SQueryAutoQWorkerPoolCB *worker,
+                                                        SExecTaskInfo **task, int32_t planLevel);
+
+struct StreamSubqueryFetchTransport {
+  SExecTaskInfo *task = nullptr;
+  std::vector<SMsgSendInfo *> requests;
+  std::vector<int64_t> released;
+  int32_t waits = 0;
+
+  ~StreamSubqueryFetchTransport() {
+    for (auto *request : requests) destroySendMsgInfo(request);
+  }
+
+  int32_t deliver(size_t index, std::initializer_list<int32_t> values, bool completed = true) {
+    auto bytes = makeLegacyExchangeResponse(1, values, completed).bytes;
+    reinterpret_cast<SRetrieveTableRsp *>(bytes.data())->completed = completed;
+    SDataBuf response = {};
+    response.len = static_cast<int32_t>(bytes.size());
+    response.pData = taosMemoryMalloc(response.len);
+    if (response.pData == nullptr) return terrno;
+    memcpy(response.pData, bytes.data(), bytes.size());
+    auto *request = requests.at(index);
+    return request->fp(request->param, &response, TSDB_CODE_SUCCESS);
+  }
+};
+
+TEST(StreamSubqueryExchangeTest, ConsumesEachTerminalBlockOnceAcrossRounds) {
+  std::unique_ptr<void, decltype(&exchangeTestDestroyMultiGroupOwner)> owner(
+      exchangeTestCreateMultiSourceOwner(false, false, true, 3, nullptr, 0), exchangeTestDestroyMultiGroupOwner);
+  ASSERT_NE(owner, nullptr);
+  StreamSubqueryFetchTransport transport;
+  SQueryAutoQWorkerPoolCB worker = {
+      &transport,
+      [](void *context) -> int32_t {
+        auto &state = *static_cast<StreamSubqueryFetchTransport *>(context);
+        ++state.waits;
+        if (state.waits == 1 && state.requests.size() == 3) {
+          // The callback posts after wait registration, before the actual wait.
+          EXPECT_EQ(state.deliver(2, {30}, false), TSDB_CODE_SUCCESS);
+          EXPECT_EQ(state.deliver(2, {999}), TSDB_CODE_SUCCESS);
+          return state.deliver(1, {}, false);
+        }
+        if (state.waits == 2 && state.requests.size() == 4) {
+          EXPECT_EQ(state.deliver(2, {999}), TSDB_CODE_SUCCESS);
+          EXPECT_EQ(state.deliver(3, {31}), TSDB_CODE_SUCCESS);
+          return state.deliver(0, {10});
+        }
+        if (state.waits == 3 && state.requests.size() == 7) {
+          EXPECT_EQ(state.deliver(0, {999}), TSDB_CODE_SUCCESS);
+          EXPECT_EQ(state.deliver(5, {50}), TSDB_CODE_SUCCESS);
+          return state.deliver(4, {40});
+        }
+        if (state.waits == 4 && state.requests.size() == 10) {
+          const char detail[] = "lookup fetch timed out";
+          SDataBuf response = {};
+          response.len = sizeof(SRetrieveTableRsp) + sizeof(detail);
+          response.pData = taosMemoryCalloc(1, response.len);
+          if (response.pData == nullptr) return terrno;
+          memcpy(static_cast<SRetrieveTableRsp *>(response.pData)->data, detail, sizeof(detail));
+          auto *request = state.requests[7];
+          return request->fp(request->param, &response, TSDB_CODE_TIMEOUT_ERROR);
+        }
+        if (state.waits == 5 && state.requests.size() == 10) {
+          // Reset must settle both other sources after propagating the fetch error.
+          EXPECT_EQ(state.deliver(9, {90}), TSDB_CODE_SUCCESS);
+          return state.deliver(8, {80});
+        }
+        if (state.waits == 6 && state.requests.size() == 13) return state.deliver(10, {100});
+        if (state.waits == 7 && state.requests.size() == 13) {
+          return qAsyncKillTask(state.task, TSDB_CODE_TSC_QUERY_CANCELLED);
+        }
+        if (state.waits == 8 && state.requests.size() == 16) {
+          return qAsyncKillTask(state.task, TSDB_CODE_STREAM_EXEC_CANCELLED);
+        }
+        ADD_FAILURE() << "Unexpected wait or missing initial fan-out";
+        return TSDB_CODE_TIMEOUT_ERROR;
+      },
+      [](void *) -> int32_t { return TSDB_CODE_SUCCESS; }};
+  ASSERT_EQ(exchangeTestPrepareStreamSubqueryFetch(owner.get(), &worker, &transport.task, 0), TSDB_CODE_SUCCESS);
+  Stub stub;
+  stub.set(asyncSendMsgToServer,
+           +[](void *context, SEpSet *, int64_t *handle, SMsgSendInfo *request) -> int32_t {
+             auto &state = *static_cast<StreamSubqueryFetchTransport *>(context);
+             state.requests.push_back(request);
+             *handle = static_cast<int64_t>(state.requests.size());
+             if (state.requests.size() == 7) {
+               // Complete before sendStreamFetchRequest can publish the handle.
+               EXPECT_EQ(state.deliver(6, {60}), TSDB_CODE_SUCCESS);
+             }
+             return TSDB_CODE_SUCCESS;
+           });
+  stub.set(asyncFreeConnById, +[](void *context, int64_t handle) -> int32_t {
+    static_cast<StreamSubqueryFetchTransport *>(context)->released.push_back(handle);
+    return TSDB_CODE_SUCCESS;
+  });
+
+  auto expectRows = [&](std::initializer_list<int32_t> expected) {
+    SSDataBlock *block = nullptr;
+    for (auto value : expected) {
+      ASSERT_EQ(exchangeTestReaderGetNext(owner.get(), &block, false), TSDB_CODE_SUCCESS);
+      ASSERT_NE(block, nullptr);
+      ASSERT_EQ(block->info.rows, 1);
+      auto *col = static_cast<SColumnInfoData *>(taosArrayGet(block->pDataBlock, 0));
+      EXPECT_EQ(GET_INT32_VAL(colDataGetData(col, 0)), value);
+    }
+    ASSERT_EQ(exchangeTestReaderGetNext(owner.get(), &block, false), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(block, nullptr);
+  };
+  ASSERT_NO_FATAL_FAILURE(expectRows({30, 10, 31}));
+  ASSERT_EQ(exchangeTestResetMultiGroupOwner(owner.get()), TSDB_CODE_SUCCESS);
+  ASSERT_NO_FATAL_FAILURE(expectRows({60, 40, 50}));
+  ASSERT_EQ(exchangeTestResetMultiGroupOwner(owner.get()), TSDB_CODE_SUCCESS);
+
+  SSDataBlock *block = nullptr;
+  EXPECT_EQ(exchangeTestReaderGetNext(owner.get(), &block, false), TSDB_CODE_TIMEOUT_ERROR);
+  EXPECT_EQ(block, nullptr);
+  EXPECT_STREQ(qGetExtErrMsg(transport.task), "lookup fetch timed out");
+  ASSERT_EQ(exchangeTestResetMultiGroupOwner(owner.get()), TSDB_CODE_SUCCESS);
+
+  ASSERT_EQ(exchangeTestReaderGetNext(owner.get(), &block, false), TSDB_CODE_SUCCESS);
+  ASSERT_NE(block, nullptr);
+  EXPECT_EQ(exchangeTestResetMultiGroupOwner(owner.get()), TSDB_CODE_TSC_QUERY_CANCELLED);
+  EXPECT_EQ(transport.waits, 7);
+  EXPECT_EQ(transport.deliver(11, {110}), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(transport.deliver(12, {120}), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(streamClearStatesForOperators(transport.task), TSDB_CODE_SUCCESS);
+  // Undeploy can interrupt getNext before Runner error cleanup clears the task error.
+  ASSERT_EQ(exchangeTestReaderGetNext(owner.get(), &block, false), TSDB_CODE_STREAM_EXEC_CANCELLED);
+  EXPECT_EQ(streamClearStatesForOperators(transport.task), TSDB_CODE_STREAM_EXEC_CANCELLED);
+  EXPECT_EQ(transport.waits, 8);
+  for (size_t i = 13; i < 16; ++i) {
+    EXPECT_EQ(transport.deliver(i, {999}), TSDB_CODE_SUCCESS);
+  }
+  std::sort(transport.released.begin(), transport.released.end());
+  EXPECT_EQ(transport.released, (std::vector<int64_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}));
+}
+
+TEST(StreamSubqueryExchangeTest, IntermediateRunnerCannotPrefetchPastItsParent) {
+  std::unique_ptr<void, decltype(&exchangeTestDestroyMultiGroupOwner)> owner(
+      exchangeTestCreateMultiSourceOwner(false, false, true, 3, nullptr, 0), exchangeTestDestroyMultiGroupOwner);
+  ASSERT_NE(owner, nullptr);
+  StreamSubqueryFetchTransport transport;
+  SQueryAutoQWorkerPoolCB worker = {
+      &transport,
+      [](void *context) -> int32_t {
+        auto &state = *static_cast<StreamSubqueryFetchTransport *>(context);
+        if (state.requests.size() != 1 || ++state.waits != 1) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+        return state.deliver(0, {10}, false);
+      },
+      [](void *) -> int32_t { return TSDB_CODE_SUCCESS; }};
+  ASSERT_EQ(exchangeTestPrepareStreamSubqueryFetch(owner.get(), &worker, &transport.task, 1), TSDB_CODE_SUCCESS);
+  Stub stub;
+  stub.set(asyncSendMsgToServer, +[](void *context, SEpSet *, int64_t *handle, SMsgSendInfo *request) -> int32_t {
+    static_cast<StreamSubqueryFetchTransport *>(context)->requests.push_back(request);
+    *handle = 1;
+    return TSDB_CODE_SUCCESS;
+  });
+  stub.set(asyncFreeConnById, +[](void *context, int64_t handle) -> int32_t {
+    static_cast<StreamSubqueryFetchTransport *>(context)->released.push_back(handle);
+    return TSDB_CODE_SUCCESS;
+  });
+
+  SSDataBlock *block = nullptr;
+  ASSERT_EQ(exchangeTestReaderGetNext(owner.get(), &block, false), TSDB_CODE_SUCCESS);
+  ASSERT_NE(block, nullptr);
+  EXPECT_EQ(block->info.rows, 1);
+  EXPECT_EQ(transport.requests.size(), 1u);
+  EXPECT_EQ(transport.waits, 1);
+  EXPECT_EQ(transport.released, (std::vector<int64_t>{1}));
+}
+
+TEST(StreamSubqueryExchangeTest, TerminalConsumerDiscardsReadyAndLateRepliesBeforeReuse) {
+  std::unique_ptr<void, decltype(&exchangeTestDestroyMultiGroupOwner)> owner(
+      exchangeTestCreateMultiSourceOwner(false, false, true, 4, nullptr, 0), exchangeTestDestroyMultiGroupOwner);
+  ASSERT_NE(owner, nullptr);
+  StreamSubqueryFetchTransport transport;
+  SQueryAutoQWorkerPoolCB worker = {
+      &transport,
+      [](void *context) -> int32_t {
+        auto &state = *static_cast<StreamSubqueryFetchTransport *>(context);
+        ++state.waits;
+        if (state.waits == 1) return state.deliver(0, {10});
+        // The last outstanding Fetch settles during reset, after the terminal consumer returned.
+        if (state.waits == 2) return state.deliver(3, {40});
+        if (state.waits == 3) {
+          for (size_t i = 5; i < 8; ++i) EXPECT_EQ(state.deliver(i, {}), TSDB_CODE_SUCCESS);
+          return state.deliver(4, {50});
+        }
+        ADD_FAILURE() << "Unexpected wait";
+        return TSDB_CODE_TIMEOUT_ERROR;
+      },
+      [](void *) -> int32_t { return TSDB_CODE_SUCCESS; }};
+  ASSERT_EQ(exchangeTestPrepareStreamSubqueryFetch(owner.get(), &worker, &transport.task, 0), TSDB_CODE_SUCCESS);
+  Stub stub;
+  stub.set(asyncSendMsgToServer, +[](void *context, SEpSet *, int64_t *handle, SMsgSendInfo *request) -> int32_t {
+    auto &state = *static_cast<StreamSubqueryFetchTransport *>(context);
+    state.requests.push_back(request);
+    *handle = static_cast<int64_t>(state.requests.size());
+    return TSDB_CODE_SUCCESS;
+  });
+  stub.set(asyncFreeConnById, +[](void *context, int64_t handle) -> int32_t {
+    static_cast<StreamSubqueryFetchTransport *>(context)->released.push_back(handle);
+    return TSDB_CODE_SUCCESS;
+  });
+  auto buffered = [&](int32_t index) {
+    const void *response = nullptr;
+    int64_t seq = 0;
+    int32_t code = 0, status = 0;
+    exchangeTestReaderCallbackState(owner.get(), index, &seq, &code, &response, &status);
+    return response != nullptr;
+  };
+
+  SSDataBlock *block = nullptr;
+  ASSERT_EQ(exchangeTestReaderGetNext(owner.get(), &block, false), TSDB_CODE_SUCCESS);
+  ASSERT_NE(block, nullptr);
+  ASSERT_EQ(transport.requests.size(), 4);
+  ASSERT_EQ(transport.deliver(1, {20}), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(buffered(1));
+  streamDiscardSubqueryFetchResults(transport.task);
+  EXPECT_FALSE(buffered(1));
+  ASSERT_EQ(transport.deliver(2, {30}), TSDB_CODE_SUCCESS);
+  EXPECT_FALSE(buffered(2));
+  EXPECT_EQ(transport.waits, 1);
+
+  ASSERT_EQ(streamClearStatesForOperators(transport.task), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(transport.waits, 2);
+  ASSERT_EQ(exchangeTestReaderGetNext(owner.get(), &block, false), TSDB_CODE_SUCCESS);
+  ASSERT_NE(block, nullptr);
+  ASSERT_EQ(block->info.rows, 1);
+  auto *column = static_cast<SColumnInfoData *>(taosArrayGet(block->pDataBlock, 0));
+  EXPECT_EQ(GET_INT32_VAL(colDataGetData(column, 0)), 50);
+  ASSERT_EQ(exchangeTestReaderGetNext(owner.get(), &block, false), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(block, nullptr);
+  EXPECT_EQ(transport.requests.size(), 8);
+  std::sort(transport.released.begin(), transport.released.end());
+  EXPECT_EQ(transport.released, (std::vector<int64_t>{1, 2, 3, 4, 5, 6, 7, 8}));
+}
+
+TEST(StreamSubqueryExchangeTest, SubplanMarkersSurviveCloneAndSerialization) {
+  auto freeBytes = [](char *bytes) { taosMemoryFree(bytes); };
+  const bool markings[][2] = {{false, false}, {true, false}, {true, true}, {false, true}};
+  for (const auto &marking : markings) {
+    const bool subquery = marking[0];
+    const bool scalar = marking[1];
+    SNode *node = nullptr;
+    ASSERT_EQ(nodesMakeNode(QUERY_NODE_PHYSICAL_SUBPLAN, &node), TSDB_CODE_SUCCESS);
+    std::unique_ptr<SNode, decltype(&nodesDestroyNode)> plan(node, nodesDestroyNode);
+    auto *subplan = reinterpret_cast<SSubplan *>(plan.get());
+    subplan->streamSubquery = subquery;
+    subplan->streamScalarSubquery = scalar;
+    subplan->streamRunnerDeploys = subquery ? 2 : 0;
+    subplan->streamRunnerReplicas = subquery ? 4 : 0;
+    auto checkMarkers = [subquery, scalar](const SNode *result) {
+      const auto *decoded = reinterpret_cast<const SSubplan *>(result);
+      EXPECT_EQ(decoded->streamSubquery, subquery);
+      EXPECT_EQ(decoded->streamScalarSubquery, scalar);
+      EXPECT_EQ(decoded->streamRunnerDeploys, subquery ? 2 : 0);
+      EXPECT_EQ(decoded->streamRunnerReplicas, subquery ? 4 : 0);
+    };
+
+    ASSERT_EQ(nodesCloneNode(plan.get(), &node), TSDB_CODE_SUCCESS);
+    std::unique_ptr<SNode, decltype(&nodesDestroyNode)> copy(node, nodesDestroyNode);
+    checkMarkers(copy.get());
+
+    char *bytes = nullptr;
+    ASSERT_EQ(nodesNodeToString(plan.get(), false, &bytes, nullptr), TSDB_CODE_SUCCESS);
+    std::unique_ptr<char, decltype(freeBytes)> json(bytes, freeBytes);
+    ASSERT_EQ(nodesStringToNode(json.get(), &node), TSDB_CODE_SUCCESS);
+    copy.reset(node);
+    checkMarkers(copy.get());
+
+    int32_t length = 0;
+    ASSERT_EQ(nodesNodeToMsg(plan.get(), &bytes, &length), TSDB_CODE_SUCCESS);
+    std::unique_ptr<char, decltype(freeBytes)> message(bytes, freeBytes);
+    ASSERT_EQ(nodesMsgToNode(message.get(), length, &node), TSDB_CODE_SUCCESS);
+    copy.reset(node);
+    checkMarkers(copy.get());
+  }
+}
+
+TEST(StreamScalarExchangeTest, ValidatesFinalRowsAcrossBlocksIncludingNull) {
+  ProjectTestBlockSpec one;
+  one.values = {21};
+  ProjectTestBlockSpec null = one;
+  null.nulls = {true};
+  ProjectTestBlockSpec two;
+  two.values = {21, 22};
+
+  auto check = [](const std::vector<ProjectTestBlockSpec> &input, int32_t expected) {
+    SExecTaskInfo task = {};
+    SStreamRuntimeInfo runtime = {};
+    task.execModel = OPTR_EXEC_MODEL_STREAM;
+    task.pStreamRuntimeInfo = &runtime;
+    ProjectTestInput *state = nullptr;
+    ASSERT_EQ(createProjectTestInputOperator(&task, input, &task.pRoot, &state), TSDB_CODE_SUCCESS);
+    std::unique_ptr<SOperatorInfo, decltype(&destroyOperator)> op(task.pRoot, destroyOperator);
+    SSDataBlock *block = nullptr;
+    bool finished = false;
+    EXPECT_EQ(streamExecuteScalarTask(&task, &block, &finished), expected);
+    ScopedDataBlock owned(block, blockDataDestroy);
+    if (expected != TSDB_CODE_SUCCESS || input.empty()) {
+      EXPECT_EQ(block, nullptr);
+      return;
+    }
+    ASSERT_NE(block, nullptr);
+    EXPECT_TRUE(finished);
+    ASSERT_EQ(block->info.rows, 1);
+    auto *column = static_cast<SColumnInfoData *>(taosArrayGet(block->pDataBlock, 0));
+    const bool isNull = !input[0].nulls.empty();
+    EXPECT_EQ(colDataIsNull_s(column, 0), isNull);
+    if (!isNull) EXPECT_EQ(GET_INT32_VAL(colDataGetData(column, 0)), 21);
+  };
+
+  ASSERT_NO_FATAL_FAILURE(check({}, TSDB_CODE_SUCCESS));
+  ASSERT_NO_FATAL_FAILURE(check({one}, TSDB_CODE_SUCCESS));
+  ASSERT_NO_FATAL_FAILURE(check({null}, TSDB_CODE_SUCCESS));
+  ASSERT_NO_FATAL_FAILURE(check({two}, TSDB_CODE_PAR_INVALID_SCALAR_SUBQ_RES_ROWS));
+  ASSERT_NO_FATAL_FAILURE(check({one, null}, TSDB_CODE_PAR_INVALID_SCALAR_SUBQ_RES_ROWS));
+  ASSERT_NO_FATAL_FAILURE(check({null, one}, TSDB_CODE_PAR_INVALID_SCALAR_SUBQ_RES_ROWS));
 }
 
 TEST(ExchangeVtableRetentionTest, ConsumedBlocksDoNotAccumulateAcrossFetches) {
@@ -28328,7 +28670,7 @@ std::tuple<int64_t, int32_t, const void *, int32_t> readerCallbackState() {
   int64_t     seq = 0;
   int32_t     code = 0, status = 0;
   const void *rsp = nullptr;
-  exchangeTestReaderCallbackState(readerCallbackTransport->owner, &seq, &code, &rsp, &status);
+  exchangeTestReaderCallbackState(readerCallbackTransport->owner, 0, &seq, &code, &rsp, &status);
   return std::make_tuple(seq, code, rsp, status);
 }
 

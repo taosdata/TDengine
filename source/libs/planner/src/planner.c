@@ -102,6 +102,7 @@ typedef struct SPlanQueryUnit {
   bool            shared;
   SArray*         pDependencies;
   bool            canDecorrelate;
+  bool            streamSubqueryNeedsSerialFetch;
   const SCorrelatedSubqueryNode* pCorrelationCall;  // Borrowed from the state-owned snapshot.
 } SPlanQueryUnit;
 
@@ -1336,6 +1337,11 @@ static EDealRes planRewriteRemoteSubqueryWalker(SNode* pNode, void* pContext) {
   int32_t newIdx = pCtx->pOldToNew[oldIdx];
   if (newIdx >= 0) {
     *pSubQIdx = newIdx;
+    if (pCtx->pUnit->pCtx->streamCxt.isCalc && !pCtx->pUnit->isRoot) {
+      // All partitions call the nested Runner with the same execId. Even a single-block
+      // result can outlast the other partitions' busy retries on that execution slot.
+      pCtx->pUnit->streamSubqueryNeedsSerialFetch = true;
+    }
     if (pCtx->pState->concurrentSubqueries) {
       if (newIdx >= pCtx->dependencyLimit) {
         planError("QID:0x%" PRIx64 ", invalid subquery dependency %d -> %d",
@@ -1675,6 +1681,26 @@ static int32_t planBuildPhysiForUnit(SPlanQueryUnit* pUnit, SArray* pExecNodeLis
   return code;
 }
 
+static void markStreamSubquerySubplans(SQueryPlan* plan, bool needsSerialFetch) {
+  if (!needsSerialFetch) {
+    SNode* level = NULL;
+    FOREACH(level, plan->pSubplans) {
+      SNode* node = NULL;
+      FOREACH(node, ((SNodeListNode*)level)->pNodeList) {
+        ((SSubplan*)node)->streamSubquery = true;
+      }
+    }
+  }
+
+  bool singleRow = plan->subQType == E_SUB_QUERY_SCALAR || plan->subQType == E_SUB_QUERY_ROW;
+  if (singleRow && LIST_LENGTH(plan->pSubplans) > 0) {
+    SNodeListNode* output = (SNodeListNode*)nodesListGetNode(plan->pSubplans, 0);
+    if (LIST_LENGTH(output->pNodeList) == 1) {
+      ((SSubplan*)nodesListGetNode(output->pNodeList, 0))->streamScalarSubquery = true;
+    }
+  }
+}
+
 static int32_t planAppendRetainedSubqueryPlans(SPlanSubqueryState* pState) {
   SQueryPlan* pRootPlan = pState->rootUnit.pPhysiPlan;
   for (int32_t i = 0; i < pState->numSubQueries; ++i) {
@@ -1685,6 +1711,9 @@ static int32_t planAppendRetainedSubqueryPlans(SPlanSubqueryState* pState) {
     }
     pUnit->pPhysiPlan->subSql = nodesGetSubSql(pUnit->pAstRoot);
     nodesGetSubQType(pUnit->pAstRoot, (int32_t*)&pUnit->pPhysiPlan->subQType);
+    if (pUnit->pCtx->streamCxt.isCalc) {
+      markStreamSubquerySubplans(pUnit->pPhysiPlan, pUnit->streamSubqueryNeedsSerialFetch);
+    }
     int32_t code = nodesListMakeStrictAppend(&pRootPlan->pChildren, (SNode*)pUnit->pPhysiPlan);
     if (TSDB_CODE_SUCCESS != code) {
       return code;
