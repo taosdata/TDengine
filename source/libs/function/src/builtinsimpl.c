@@ -10111,6 +10111,207 @@ int32_t bitDurationFinalize(struct SqlFunctionCtx* pCtx, SSDataBlock* pBlock) {
   return functionFinalize(pCtx, pBlock);
 }
 
+// ---- MySQL-compatible bitwise aggregates: BIT_AND, BIT_OR, BIT_XOR ----
+
+// State layout. The numeric accumulator is one 64-bit pattern (8 bytes). The binary accumulator is
+// a per-group heap buffer allocated on demand with the actual byte length of the group's first
+// non-NULL value (FS 16.2) and released by bitsAggFunctionCleanup. Keeping it out of the
+// inter-buffer/result row is what keeps wide VARBINARY/BLOB inputs cheap: sizing the state from the
+// type maximum would make every group reserve the whole BLOB limit in the result row and in every
+// result-buffer page, i.e. "groups x 16 MB" instead of the "groups x length" cost model of FS 5.
+// The buffer is accounted for through pCtx->needCleanup/pendingCleanup, so it is reclaimed with the
+// rest of the aggregate state instead of leaking.
+typedef struct SBitsAggState {
+  uint64_t bits;  // numeric mode accumulator, starts at the function's neutral value
+  int32_t  len;   // binary mode value length in bytes, -1 until the first non-NULL value arrives
+  uint8_t* buf;   // binary mode accumulator, exactly len bytes, allocated with the first value
+} SBitsAggState;
+
+bool getBitsAggFuncEnv(SFunctionNode* pFunc, SFuncExecEnv* pEnv) {
+  // The binary accumulator is a separate allocation whose size depends on the data, so the state
+  // that lives in the result row is a fixed-size record for every input type.
+  pEnv->calcMemSize = sizeof(SBitsAggState);
+  return true;
+}
+
+int32_t bitsAggFunctionSetup(SqlFunctionCtx* pCtx, SResultRowEntryInfo* pResultInfo) {
+  if (pCtx == NULL || pResultInfo == NULL ||
+      pCtx->resDataInfo.interBufSize < (int32_t)sizeof(SBitsAggState)) {
+    return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+  if (pResultInfo->initialized) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  int32_t funcType = fmGetFuncTypeFromId(pCtx->functionId);
+  if (!fmBitsAggIsSupported(funcType)) {
+    return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+  }
+
+  int32_t code = functionSetup(pCtx, pResultInfo);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+
+  SBitsAggState* pState = GET_ROWCELL_INTERBUF(GET_RES_INFO(pCtx));
+  pState->bits = fmBitsAggNeutralValue(funcType);
+  pState->len = -1;
+  pState->buf = NULL;
+  return TSDB_CODE_SUCCESS;
+}
+
+void bitsAggFunctionCleanup(SqlFunctionCtx* pCtx) {
+  if (pCtx == NULL || GET_RES_INFO(pCtx) == NULL) {
+    return;
+  }
+
+  SBitsAggState* pState = GET_ROWCELL_INTERBUF(GET_RES_INFO(pCtx));
+  if (pState->buf != NULL) {
+    taosMemoryFreeClear(pState->buf);
+    pCtx->pendingCleanup -= 1;
+    pCtx->needCleanup = pCtx->pendingCleanup > 0;
+  }
+  // No value means no length, so a re-used state starts out as "nothing seen yet" again.
+  pState->len = -1;
+}
+
+static int32_t bitsAggReportLengthMismatch(SqlFunctionCtx* pCtx, int32_t expected, int32_t actual) {
+  SET_ERROR_MSG("%s: binary operands of bitwise operators must be of equal length, lengths %d and %d",
+                fmGetFuncName(pCtx->functionId), expected, actual);
+  qError("%s: binary operands of bitwise operators must be of equal length, lengths %d and %d",
+         fmGetFuncName(pCtx->functionId), expected, actual);
+  return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
+}
+
+static int32_t bitsAggProcessBinary(SqlFunctionCtx* pCtx, SBitsAggState* pState, SColumnInfoData* pCol,
+                                    int32_t funcType) {
+  int32_t type = pCol->info.type;
+  int32_t headerSize = IS_STR_DATA_BLOB(type) ? (int32_t)BLOBSTR_HEADER_SIZE : (int32_t)VARSTR_HEADER_SIZE;
+  int32_t start = pCtx->input.startRowIndex;
+  int32_t end = start + (int32_t)pCtx->input.numOfRows;
+
+  for (int32_t i = start; i < end; ++i) {
+    if (colDataIsNull_s(pCol, i)) {
+      continue;
+    }
+
+    char*    data = colDataGetData(pCol, i);
+    int32_t  len = IS_STR_DATA_BLOB(type) ? (int32_t)blobDataLen((void*)data) : (int32_t)varDataLen(data);
+    uint8_t* value = (uint8_t*)data + headerSize;
+
+    if (pState->len < 0) {
+      // The first non-NULL value fixes the group's length: allocate exactly that many bytes and seed
+      // the accumulator with it, so the cost stays "groups x length" (FS 5, FS 16.2).
+      if (len > 0) {
+        pState->buf = taosMemoryMalloc(len);
+        if (pState->buf == NULL) {
+          return terrno;
+        }
+        (void)memcpy(pState->buf, value, len);
+        pCtx->needCleanup = true;
+        pCtx->pendingCleanup += 1;
+      }
+      pState->len = len;
+      continue;
+    }
+
+    if (len != pState->len) {
+      return bitsAggReportLengthMismatch(pCtx, pState->len, len);
+    }
+
+    for (int32_t j = 0; j < len; ++j) {
+      pState->buf[j] = (uint8_t)fmBitsAggCombine(pState->buf[j], value[j], funcType);
+    }
+  }
+
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t bitsAggProcessNumeric(SqlFunctionCtx* pCtx, SBitsAggState* pState, SColumnInfoData* pCol,
+                                     int32_t funcType) {
+  int32_t type = pCol->info.type;
+  if (!(IS_INTEGER_TYPE(type) || type == TSDB_DATA_TYPE_BOOL)) {
+    return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+  }
+
+  int32_t typeMod = typeGetTypeModFromColInfo(&pCol->info);
+  int32_t start = pCtx->input.startRowIndex;
+  int32_t end = start + (int32_t)pCtx->input.numOfRows;
+  for (int32_t i = start; i < end; ++i) {
+    if (colDataIsNull_s(pCol, i)) {
+      continue;
+    }
+
+    uint64_t value = 0;
+    GET_TYPED_DATA(value, uint64_t, type, colDataGetData(pCol, i), typeMod);
+    pState->bits = fmBitsAggCombine(pState->bits, value, funcType);
+  }
+
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t bitsAggFunction(SqlFunctionCtx* pCtx) {
+  SResultRowEntryInfo*  pResInfo = GET_RES_INFO(pCtx);
+  SBitsAggState*        pState = GET_ROWCELL_INTERBUF(pResInfo);
+  SInputColumnInfoData* pInput = &pCtx->input;
+
+  if (pInput->numOfRows <= 0) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SColumnInfoData* pCol = pInput->pData[0];
+  if (pCol == NULL || IS_NULL_TYPE(pCol->info.type)) {
+    // A NULL-typed input still yields one result row (neutral value for the numeric mode, NULL for
+    // the binary mode). This is the shape used by the synthetic empty-input block, so mirror
+    // count-like functions and publish the value unconditionally.
+    SET_VAL(pResInfo, 1, 1);
+    return TSDB_CODE_SUCCESS;
+  }
+
+  int32_t funcType = fmGetFuncTypeFromId(pCtx->functionId);
+  int32_t code;
+  if (pCol->info.type == TSDB_DATA_TYPE_VARBINARY || IS_STR_DATA_BLOB(pCol->info.type)) {
+    code = bitsAggProcessBinary(pCtx, pState, pCol, funcType);
+  } else {
+    code = bitsAggProcessNumeric(pCtx, pState, pCol, funcType);
+  }
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+
+  // Both modes produce a value even when every row is NULL: the numeric accumulator keeps its
+  // neutral value and the binary accumulator keeps len == -1 (finalize turns that into NULL).
+  SET_VAL(pResInfo, 1, 1);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t bitsAggFinalize(SqlFunctionCtx* pCtx, SSDataBlock* pBlock) {
+  SResultRowEntryInfo* pResInfo = GET_RES_INFO(pCtx);
+  SBitsAggState*       pState = GET_ROWCELL_INTERBUF(pResInfo);
+  int32_t              slotId = pCtx->pExpr->base.resSchema.slotId;
+  SColumnInfoData*     pCol = taosArrayGet(pBlock->pDataBlock, slotId);
+  if (pCol == NULL) {
+    return TSDB_CODE_OUT_OF_RANGE;
+  }
+
+  int32_t currentRow = pBlock->info.rows;
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (IS_VAR_DATA_TYPE(pCol->info.type)) {
+    // Binary mode: no non-NULL input means no length, so the result is NULL rather than a
+    // zero-filled buffer of arbitrary length. A group of zero-length values has a length but no
+    // allocated buffer, so it must publish an empty (non-NULL) value.
+    bool        isNull = (pState->len < 0);
+    const char* pData = pState->buf != NULL ? (const char*)pState->buf : "";
+    pResInfo->isNullRes = isNull ? 1 : 0;
+    code = varColSetVarData(pCol, currentRow, pData, isNull ? 0 : pState->len, isNull);
+  } else {
+    pResInfo->isNullRes = 0;
+    code = colDataSetVal(pCol, currentRow, (const char*)&pState->bits, false);
+  }
+
+  return code;
+}
+
 // Generic time-weighted accumulation core, factored from twaFunction. Accumulates the
 // time-integral INT v dt into *pOutput (using linear trapezoid or locf rectangle per `locf`),
 // and, when wantSq is true, INT v^2 dt into *pd2Output. All timeline/dedup/order checks and

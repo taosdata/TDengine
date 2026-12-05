@@ -1511,6 +1511,24 @@ static int32_t translateOutUnsignedInt(SFunctionNode* pFunc, char* pErrBuf, int3
   return TSDB_CODE_SUCCESS;
 }
 
+// BIT_AND/BIT_OR/BIT_XOR: integer-family, BOOL and NULL inputs aggregate as 64-bit unsigned
+// values; VARBINARY/BLOB/MEDIUMBLOB inputs aggregate byte-wise and keep the input type and width.
+static int32_t translateBitAgg(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
+  FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
+
+  SDataType* pInType = getSDataTypeFromNode(nodesListGetNode(pFunc->pParameterList, 0));
+  if (pInType->type == TSDB_DATA_TYPE_VARBINARY || IS_STR_DATA_BLOB(pInType->type)) {
+    pFunc->node.resType = *pInType;
+  } else if (IS_INTEGER_TYPE(pInType->type) || pInType->type == TSDB_DATA_TYPE_BOOL ||
+             IS_NULL_TYPE(pInType->type)) {
+    pFunc->node.resType =
+        (SDataType){.bytes = tDataTypes[TSDB_DATA_TYPE_UBIGINT].bytes, .type = TSDB_DATA_TYPE_UBIGINT};
+  } else {
+    return invaildFuncParaTypeErrMsg(pErrBuf, len, pFunc->functionName);
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t translateSum(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
   FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
 
@@ -9871,7 +9889,115 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
     .sprocessFunc = bitLengthFunction,
     .finalizeFunc = NULL,
   },
+  // Append new functions: persisted plans store the registry index as funcId.
+  // Keep log10 at the tail so existing function IDs stay stable.
+  {
+    .name = "log10",
+    .type = FUNCTION_TYPE_LOG10,
+    .classification = FUNC_MGT_SCALAR_FUNC,
+    .parameters = {.minParamNum = 1,
+                   .maxParamNum = 1,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_DOUBLE_TYPE}},
+    .translateFunc = translateOutDouble,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = log10Function,
+    .finalizeFunc = NULL,
+  },
+  {
+    .name = "bit_and",
+    .type = FUNCTION_TYPE_BIT_AND,
+    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_IGNORE_NULL_FUNC | FUNC_MGT_COUNT_LIKE_FUNC,
+    .parameters = {.minParamNum = 1,
+                   .maxParamNum = 1,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_INTEGER_TYPE | FUNC_PARAM_SUPPORT_BOOL_TYPE |
+                                                             FUNC_PARAM_SUPPORT_NULL_TYPE | FUNC_PARAM_SUPPORT_VARB_TYPE |
+                                                             FUNC_PARAM_SUPPORT_BLOB_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_UBIGINT_TYPE | FUNC_PARAM_SUPPORT_VARB_TYPE |
+                                                       FUNC_PARAM_SUPPORT_BLOB_TYPE}},
+    .translateFunc = translateBitAgg,
+    .getEnvFunc = getBitsAggFuncEnv,
+    .initFunc = bitsAggFunctionSetup,
+    .processFunc = bitsAggFunction,
+    .sprocessFunc = bitAndScalarFunction,
+    .finalizeFunc = bitsAggFinalize,
+    .cleanupFunc = bitsAggFunctionCleanup,
+    .pPartialFunc = "bit_and",
+    .pMergeFunc = "bit_and",
+  },
+  {
+    .name = "bit_or",
+    .type = FUNCTION_TYPE_BIT_OR,
+    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_IGNORE_NULL_FUNC | FUNC_MGT_COUNT_LIKE_FUNC,
+    .parameters = {.minParamNum = 1,
+                   .maxParamNum = 1,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_INTEGER_TYPE | FUNC_PARAM_SUPPORT_BOOL_TYPE |
+                                                             FUNC_PARAM_SUPPORT_NULL_TYPE | FUNC_PARAM_SUPPORT_VARB_TYPE |
+                                                             FUNC_PARAM_SUPPORT_BLOB_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_UBIGINT_TYPE | FUNC_PARAM_SUPPORT_VARB_TYPE |
+                                                       FUNC_PARAM_SUPPORT_BLOB_TYPE}},
+    .translateFunc = translateBitAgg,
+    .getEnvFunc = getBitsAggFuncEnv,
+    .initFunc = bitsAggFunctionSetup,
+    .processFunc = bitsAggFunction,
+    .sprocessFunc = bitOrScalarFunction,
+    .finalizeFunc = bitsAggFinalize,
+    .cleanupFunc = bitsAggFunctionCleanup,
+    .pPartialFunc = "bit_or",
+    .pMergeFunc = "bit_or",
+  },
+  {
+    .name = "bit_xor",
+    .type = FUNCTION_TYPE_BIT_XOR,
+    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_IGNORE_NULL_FUNC | FUNC_MGT_COUNT_LIKE_FUNC,
+    .parameters = {.minParamNum = 1,
+                   .maxParamNum = 1,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_INTEGER_TYPE | FUNC_PARAM_SUPPORT_BOOL_TYPE |
+                                                             FUNC_PARAM_SUPPORT_NULL_TYPE | FUNC_PARAM_SUPPORT_VARB_TYPE |
+                                                             FUNC_PARAM_SUPPORT_BLOB_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_UBIGINT_TYPE | FUNC_PARAM_SUPPORT_VARB_TYPE |
+                                                       FUNC_PARAM_SUPPORT_BLOB_TYPE}},
+    .translateFunc = translateBitAgg,
+    .getEnvFunc = getBitsAggFuncEnv,
+    .initFunc = bitsAggFunctionSetup,
+    .processFunc = bitsAggFunction,
+    .sprocessFunc = bitXorScalarFunction,
+    .finalizeFunc = bitsAggFinalize,
+    .cleanupFunc = bitsAggFunctionCleanup,
+    .pPartialFunc = "bit_xor",
+    .pMergeFunc = "bit_xor",
+  },
 };
+
 // clang-format on
 #undef MYSQL_TIME_BUILTIN
 #undef MYSQL_TIME_STRING_TYPES

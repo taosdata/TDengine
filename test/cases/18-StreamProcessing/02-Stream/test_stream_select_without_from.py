@@ -52,7 +52,7 @@ class TestStreamSelectWithoutFrom:
         (start_ns, end_ns, elapsed_us, trigger_elapsed_us, trigger_us), = tdSql.getResult(
             "select start_ns, end_ns, elapsed_us, trigger_elapsed_us, cast(trigger_ts as bigint) from out_idle"
         )
-        expected_us = end_ns // 1000 - start_ns // 1000
+        expected_us = (end_ns - start_ns) // 1000
         assert expected_us > 0
         assert elapsed_us == expected_us
         assert trigger_elapsed_us == expected_us

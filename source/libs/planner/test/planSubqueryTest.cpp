@@ -2250,7 +2250,9 @@ TEST_F(PlanSubqeuryTest, preprocessFederatedSubqueryLimits) {
 TEST_F(PlanSubqeuryTest, preprocessMarksOnlyTransparentExchangeConsumers) {
   useDb("root", "test");
   for (const auto& entry : std::vector<std::pair<std::string, bool>>{
-           {"select c1 from st1", true}, {"select c1 + 1 from st1", false},
+           {"select c1 from st1", true},
+           // A computed slot on either side of the exchange prevents local reduction.
+           {"select c1 + 1 from st1", false}, {"select c1 + 1 from t1", false},
            {"select sum(c1) from st1 group by c2", false},
            {"select c1 from st1 order by ts limit 3 offset 1", false}}) {
     SCOPED_TRACE(entry.first);
@@ -2258,12 +2260,16 @@ TEST_F(PlanSubqeuryTest, preprocessMarksOnlyTransparentExchangeConsumers) {
                 [&](const SQueryPlan* plan) {
       ASSERT_EQ(1, LIST_LENGTH(plan->pChildren));
       auto* producer = (const SQueryPlan*)nodesListGetNode(plan->pChildren, 0);
+      int localSources = 0;
       int marked = 0;
       SNode* level;
       FOREACH(level, producer->pSubplans) {
         SNode* fragment;
         FOREACH(fragment, ((const SNodeListNode*)level)->pNodeList) {
           auto* subplan = (const SSubplan*)fragment;
+          if (subplan->localBlockExchange) {
+            ++localSources;
+          }
           if (subplan->localPreprocSubQType != E_SUB_QUERY_NOT_SET) {
             EXPECT_TRUE(subplan->localBlockExchange);
             EXPECT_EQ(producer->subQType, subplan->localPreprocSubQType);
@@ -2271,7 +2277,8 @@ TEST_F(PlanSubqeuryTest, preprocessMarksOnlyTransparentExchangeConsumers) {
           }
         }
       }
-      EXPECT_EQ(entry.second, marked > 0);
+      ASSERT_GT(localSources, 0);
+      EXPECT_EQ(entry.second ? localSources : 0, marked);
     });
   }
 }

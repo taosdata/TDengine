@@ -66,6 +66,9 @@ typedef enum EFunctionType {
   FUNCTION_TYPE_VALUE_CHANGES,
   FUNCTION_TYPE_BIT_CHANGES,
   FUNCTION_TYPE_BIT_DURATION,
+  FUNCTION_TYPE_BIT_AND,
+  FUNCTION_TYPE_BIT_OR,
+  FUNCTION_TYPE_BIT_XOR,
 
   // nonstandard SQL function
   FUNCTION_TYPE_BOTTOM = 500,
@@ -364,6 +367,7 @@ typedef enum EFunctionType {
   FUNCTION_TYPE_FQ_TIME_BUCKET = 4500,
   // TIME_ALIGN forward fill (NEXT); not user-facing, injected by the planner.
   FUNCTION_TYPE_FILL_NEXT = 4600,
+  FUNCTION_TYPE_LOG10 = 4700,
   // user defined funcion
   FUNCTION_TYPE_UDF = 10000
 } EFunctionType;
@@ -503,6 +507,58 @@ int32_t fmSetNormalFunc(int32_t funcId, SFuncExecFuncs* pFpSet);
 #endif
 
 const char* fmGetFuncName(int32_t funcId);
+
+// MySQL-compatible bitwise aggregates (BIT_AND, BIT_OR, BIT_XOR) must agree on four pieces of
+// semantics: which function types are bitwise aggregates at all, the value an empty group returns,
+// how two 64-bit operands are combined and the name used in error messages. The vectorized
+// aggregate path (function library) and the constant-input scalar path (scalar library) both need
+// them, so they live here instead of being duplicated.
+static FORCE_INLINE bool fmBitsAggIsSupported(EFunctionType funcType) {
+  return funcType == FUNCTION_TYPE_BIT_AND || funcType == FUNCTION_TYPE_BIT_OR ||
+         funcType == FUNCTION_TYPE_BIT_XOR;
+}
+
+static FORCE_INLINE uint64_t fmBitsAggNeutralValue(EFunctionType funcType) {
+  switch (funcType) {
+    case FUNCTION_TYPE_BIT_AND:
+      return UINT64_MAX;
+    case FUNCTION_TYPE_BIT_OR:
+    case FUNCTION_TYPE_BIT_XOR:
+      return 0;
+    default:
+      // Callers reject unsupported function types with fmBitsAggIsSupported() before aggregating,
+      // so this branch is not reachable; return a defined value instead of guessing an operation.
+      return 0;
+  }
+}
+
+static FORCE_INLINE uint64_t fmBitsAggCombine(uint64_t lhs, uint64_t rhs, EFunctionType funcType) {
+  switch (funcType) {
+    case FUNCTION_TYPE_BIT_AND:
+      return lhs & rhs;
+    case FUNCTION_TYPE_BIT_OR:
+      return lhs | rhs;
+    case FUNCTION_TYPE_BIT_XOR:
+      return lhs ^ rhs;
+    default:
+      // Unreachable (see fmBitsAggIsSupported()); leave the accumulator untouched rather than
+      // silently applying a different bitwise operation.
+      return lhs;
+  }
+}
+
+static FORCE_INLINE const char* fmBitsAggFuncName(EFunctionType funcType) {
+  switch (funcType) {
+    case FUNCTION_TYPE_BIT_AND:
+      return "bit_and";
+    case FUNCTION_TYPE_BIT_OR:
+      return "bit_or";
+    case FUNCTION_TYPE_BIT_XOR:
+      return "bit_xor";
+    default:
+      return "bit_agg";
+  }
+}
 
 bool    fmIsTSMASupportedFunc(func_id_t funcId);
 bool    fmIsRsmaSupportedFunc(func_id_t funcId);

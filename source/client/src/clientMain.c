@@ -1138,6 +1138,7 @@ typedef struct SFetchIpWhiteListInfo {
 
 int32_t fetchIpWhiteListCallbackFn(void *param, SDataBuf *pMsg, int32_t code) {
   int32_t lino = 0;
+  int32_t numWhiteLists = 0;
   char  **pWhiteLists = NULL;
 
   SGetUserIpWhiteListRsp wlRsp = {0};
@@ -1145,14 +1146,8 @@ int32_t fetchIpWhiteListCallbackFn(void *param, SDataBuf *pMsg, int32_t code) {
   SFetchIpWhiteListInfo *pInfo = (SFetchIpWhiteListInfo *)param;
   TAOS                  *taos = &pInfo->connId;
 
-  if (code != TSDB_CODE_SUCCESS) {
-    pInfo->userCbFn(pInfo->userParam, code, taos, 0, NULL);
-    TAOS_CHECK_GOTO(code, &lino, _error);
-  }
-
-  if ((code = tDeserializeSGetUserIpWhiteListDualRsp(pMsg->pData, pMsg->len, &wlRsp)) != TSDB_CODE_SUCCESS) {
-    TAOS_CHECK_GOTO(code, &lino, _error);
-  }
+  TAOS_CHECK_GOTO(code, &lino, _error);
+  TAOS_CHECK_GOTO(tDeserializeSGetUserIpWhiteListDualRsp(pMsg->pData, pMsg->len, &wlRsp), &lino, _error);
 
   pWhiteLists = taosMemoryMalloc(wlRsp.numWhiteLists * sizeof(char *));
   if (pWhiteLists == NULL) {
@@ -1160,7 +1155,6 @@ int32_t fetchIpWhiteListCallbackFn(void *param, SDataBuf *pMsg, int32_t code) {
     TAOS_CHECK_GOTO(code, &lino, _error);
   }
 
-  int32_t numWhiteLists = 0;
   for (int32_t i = 0; i < wlRsp.numWhiteLists; i++) {
     SIpRange *pIpRange = &wlRsp.pWhiteListsDual[i];
     if (!pInfo->supportNeg && pIpRange->neg) {
@@ -1195,8 +1189,15 @@ int32_t fetchIpWhiteListCallbackFn(void *param, SDataBuf *pMsg, int32_t code) {
     pWhiteLists[numWhiteLists++] = ip;
   }
 
-  pInfo->userCbFn(pInfo->userParam, code, taos, numWhiteLists, pWhiteLists);
 _error:
+  if (code == TSDB_CODE_SUCCESS) {
+    pInfo->userCbFn(pInfo->userParam, code, taos, numWhiteLists, pWhiteLists);
+  } else {
+    // taos_errstr(NULL) in the callback prefers thread-local detail over terrno.
+    taosClearErrMsg();
+    terrno = code;
+    pInfo->userCbFn(pInfo->userParam, code, taos, 0, NULL);
+  }
   if (pWhiteLists != NULL) {
     for (int32_t i = 0; i < numWhiteLists; i++) {
       taosMemFree(pWhiteLists[i]);
@@ -1205,7 +1206,6 @@ _error:
   }
   taosMemoryFree(pMsg->pData);
   taosMemoryFree(pMsg->pEpSet);
-  taosMemoryFree(pInfo);
   tFreeSGetUserIpWhiteListDualRsp(&wlRsp);
   return code;
 }
@@ -1272,12 +1272,17 @@ static void taosFetchIpWhiteList(TAOS *taos, __taos_async_whitelist_dual_stack_f
   pSendInfo->requestId = generateRequestId();
   pSendInfo->requestObjRefId = 0;
   pSendInfo->param = pParam;
+  pSendInfo->paramFreeFp = taosAutoMemoryFree;
   pSendInfo->fp = fetchIpWhiteListCallbackFn;
   pSendInfo->msgType = TDMT_MND_GET_USER_IP_WHITELIST_DUAL;
 
   SEpSet epSet = getEpSet_s(&pTsc->pAppInfo->mgmtEp);
-  if (TSDB_CODE_SUCCESS != asyncSendMsgToServer(pTsc->pAppInfo->pTransporter, &epSet, NULL, pSendInfo)) {
+  int32_t code = asyncSendMsgToServer(pTsc->pAppInfo->pTransporter, &epSet, NULL, pSendInfo);
+  if (code != TSDB_CODE_SUCCESS) {
     tscWarn("failed to async send msg to server");
+    taosClearErrMsg();
+    terrno = code;
+    fp(param, code, taos, 0, NULL);
   }
   releaseTscObj(connId);
   return;

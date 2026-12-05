@@ -737,7 +737,7 @@ mnode 的元数据（SDB，包括 dnode、vgroup、数据库、用户、全局�
 
 #### countAlwaysReturnValue
 
-- 说明：count/hyperloglog 函数在输入数据为空或者 NULL 的情况下是否返回值
+- 说明：count、hyperloglog、bit_and、bit_or、bit_xor 函数在输入数据为空或者 NULL 的情况下是否返回值
 - 类型：整数；0：返回空行，1：如果查询中含有 INTERVAL 子句或者该查询使用了 TSMA，且相应的组或窗口内数据为空或者 NULL，对应的组或窗口将不返回查询结果。
 - 默认值：1
 - 最小值：0

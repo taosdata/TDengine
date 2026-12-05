@@ -4423,6 +4423,7 @@ static int32_t buildFastIntervalResultBlock(SOperatorInfo* pOperator, SIntervalA
       return code;
     }
     pBlock->info.rows += pRow->numOfRows;
+    cleanupResultRowFunctionState(pSup, pRow);
   }
   if (pBlock->info.rows > 0) {
     code = blockDataUpdateTsWindow(pBlock, 0);
@@ -6518,6 +6519,24 @@ static int32_t buildFastMergeIntervalGroupResult(SOperatorInfo* pOperator) {
                                      pOperator->pTaskInfo);
 }
 
+static void cleanupMergeAlignedIntervalRowState(void* param) {
+  SMergeAlignedIntervalAggOperatorInfo* pInfo = param;
+  if (pInfo == NULL || pInfo->intervalAggOperatorInfo == NULL ||
+      pInfo->intervalAggOperatorInfo->pOperator == NULL) {
+    return;
+  }
+  if (pInfo->pFastInterval != NULL) {
+    cleanupFastMergeIntervalInfo(pInfo);
+  } else if (pInfo->pResultRow != NULL) {
+    SIntervalAggOperatorInfo* pInterval = pInfo->intervalAggOperatorInfo;
+    int32_t code = cleanupResultRowByPosition(&pInterval->pOperator->exprSupp, pInterval->aggSup.pResultBuf,
+                                              &pInterval->binfo.resultRowInfo.cur);
+    if (code != TSDB_CODE_SUCCESS) {
+      qError("%s failed to clean result row: %s", __func__, tstrerror(code));
+    }
+  }
+}
+
 void destroyMAIOperatorInfo(void* param) {
   SMergeAlignedIntervalAggOperatorInfo* miaInfo = (SMergeAlignedIntervalAggOperatorInfo*)param;
   if (miaInfo == NULL) {
@@ -6981,6 +7000,12 @@ static int32_t resetMergeAlignedIntervalOperState(SOperatorInfo* pOper) {
   SSDataBlock* prefetchedBlock;
   SResultRow*  pResultRow;
 
+  if (pInfo->pResultRow != NULL) {
+    SIntervalAggOperatorInfo* pInterval = pInfo->intervalAggOperatorInfo;
+    int32_t code = cleanupResultRowByPosition(&pOper->exprSupp, pInterval->aggSup.pResultBuf,
+                                              &pInterval->binfo.resultRowInfo.cur);
+    if (code != TSDB_CODE_SUCCESS) return code;
+  }
   pInfo->groupId = 0;
   pInfo->curTs = INT64_MIN;
   pInfo->prefetchedBlock = NULL;
@@ -7105,6 +7130,7 @@ int32_t createMergeAlignedIntervalOperatorInfo(SOperatorInfo* downstream, SMerge
   }
   pOperator->fpSet = createOperatorFpSet(optrDummyOpenFn, mergeAlignedIntervalAggNext, NULL, destroyMAIOperatorInfo,
                                          optrDefaultBufFn, NULL, optrDefaultGetNextExtFn, NULL);
+  setOperatorRowStateCleanupFn(pOperator, cleanupMergeAlignedIntervalRowState);
   setOperatorResetStateFn(pOperator, resetMergeAlignedIntervalOperState);
 
   code = appendDownstream(pOperator, &downstream, 1);
