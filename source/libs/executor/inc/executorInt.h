@@ -268,6 +268,14 @@ typedef struct SExchangeInfo {
   SArray*    pSourceDataInfo;
   tsem_t     ready;
   void*      pTransporter;
+  SRWLatch   streamFetchLock;
+  uint64_t   streamFetchId;
+  int32_t    streamFetchPending;
+  int32_t    streamFetchStopCode;  // Async stop survives the Runner clearing the task error before reset.
+  bool       streamFetchEligible;
+  bool       streamFetchActive;
+  bool       streamFetchWaiting;
+  bool       streamFetchDiscardResults;  // The terminal consumer will not read more blocks from this round.
 
   // SArray<SSDataBlock*>, result block list, used to keep the multi-block that
   // passed by downstream operator

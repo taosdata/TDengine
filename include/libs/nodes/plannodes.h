@@ -1599,6 +1599,10 @@ typedef struct SSubplan {
   bool           dynamicRowThreshold;
   int32_t        rowsThreshold;
   bool           processOneBlock;
+  bool           streamSubquery;        // Retained stream subquery eligible to prefetch independent sources.
+  bool           streamScalarSubquery;  // Result subplan with at most one output row.
+  int32_t        streamRunnerDeploys;
+  int32_t        streamRunnerReplicas;
   // Keep completed vnode task resources until scheduler drops the task.
   bool           delayFreeTask;
   bool           requiresAncestorContext;
