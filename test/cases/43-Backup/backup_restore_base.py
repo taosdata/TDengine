@@ -270,13 +270,15 @@ class BackupRestoreTestBase:
     def _start_taosd(self):
         tdLog.info("starting taosd")
         sc.dnodeStartAll()
-        deadline = time.time() + 60
-        while time.time() < deadline:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
             try:
-                tdSql.query("SELECT 1")
-                return
+                tdSql.query("SHOW DNODES", queryTimes=1)
+                if tdSql.queryRows == 1 and tdSql.getData(0, 4) == "ready":
+                    return
             except Exception:
-                time.sleep(1)
+                pass
+            time.sleep(1)
         tdLog.exit("taosd did not become ready after restart")
 
     def _clear_data(self):
