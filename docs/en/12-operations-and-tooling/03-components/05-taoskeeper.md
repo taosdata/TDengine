@@ -74,6 +74,13 @@ taosKeeper supports specifying a configuration file with the command `taoskeeper
 If no configuration file is specified, taosKeeper will use the default configuration file located at: `/etc/taos/taoskeeper.toml`.
 If neither a taosKeeper configuration file is specified nor does `/etc/taos/taoskeeper.toml` exist, the default configuration will be used.
 
+:::note
+If the password of the database user configured here is changed, update `[tdengine]` `username` and
+`password` (or the `--tdengine.username` / `--tdengine.password` command-line options) and restart taosKeeper.
+Otherwise taosKeeper cannot write monitoring data and the Explorer monitoring page shows missing data. For the
+full checklist, see [Password Change Impact and Remediation](../../05-tdengine-sql/07-user-and-privilege/03-password-change-impact.md).
+:::
+
 Below is an example of the configuration file:
 
 ```toml

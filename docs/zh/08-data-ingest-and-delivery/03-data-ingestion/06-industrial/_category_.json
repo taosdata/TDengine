@@ -1,0 +1,9 @@
+{
+  "label": "工业采集",
+  "position": 6,
+  "collapsed": true,
+  "link": {
+    "type": "doc",
+    "id": "index"
+  }
+}
