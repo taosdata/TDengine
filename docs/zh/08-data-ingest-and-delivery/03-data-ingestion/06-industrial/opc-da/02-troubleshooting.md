@@ -1,0 +1,73 @@
+---
+slug: /data-ingest-and-delivery/data-ingestion/industrial/opc-da/troubleshooting/
+title: "OPC DA 连接排查"
+description: "OPC DA 连接排查"
+sidebar_label: 连接排查
+---
+
+# OPC DA 连接排查 {#opc-da-连接排查}
+
+OPC DA 连接排查需要在能访问源端的实际 Windows 采集主机上进行，根据错误码、实际注册的 ProgID 和运行身份，区分注册、位数、COM/DCOM 权限和会话问题。恢复后要用同一服务身份读测试点并核对目标入库，不能凭一个错误码下结论。
+
+操作入口：实际采集 Windows 主机的 PowerShell、Windows 服务和事件查看器；taosExplorer 的 OPC-DA 连通性检查及任务日志。
+
+:::tip
+
+先记录错误全文、发生步骤、实际 Windows 主机、服务身份、Server 地址和 ProgID、插件版本。浏览器能连通，不代表采集主机能访问 COM；交互用户测试成功，也不代表服务身份有同样的权限。常规日志的获取方法统一见 [日志与性能](../../../08-operations/03-logs-and-performance.md)。
+
+:::
+
+## 1. 判断故障层 {#判断故障层}
+
+| 现象或错误 | 先检查 | 不能直接由此得出的结论 |
+| --- | --- | --- |
+| `0x800401F3` / Invalid class string | 服务地址解析、实际注册 ProgID、部署位置 | 不能把它等同于 `REGDB_E_CLASSNOTREG`，也不能把所有 ProgID 都改成空格分隔。 |
+| `0x80040154` / Class not registered | 组件是否注册、注册视图、客户端与服务端位数/厂商支持方式 | 不能只看安装目录存在，就认定注册正确。 |
+| `0x80070057` / The parameter is incorrect | 配置、Server 兼容性、服务身份与会话差异 | 不能只凭错误码就断言是 Session 0。 |
+| `0x80080005` / Server execution failed | Server 启动状态、启动/激活/访问权限及 Windows 事件日志 | 不能一律靠改成管理员或停服务来解决。 |
+| 可以连接但无点值 | Item ID、读取权限、质量、点表启用和目标映射 | 连接成功不代表采集和入库成功。 |
+
+## 2. 核对实际注册名与位数 {#核对实际注册名与位数}
+
+请 Server 管理员用厂商 OPC 客户端查看实际注册的 ProgID。`Matrikon.OPC.Simulation.1` 这类包含句点的名称是合法的；个别厂商显示名中有空格，但这不构成所有 ProgID 的命名规则。要严格复制已注册的名称，不要从显示名自行拼接。
+
+在采集 Windows 主机上运行只读检查，路径按实际 OPC 插件位置调整：
+
+```powershell
+$pluginPath = 'C:\TDengine\plugins\opc\taosx-opc.exe'
+$pluginBytes = [System.IO.File]::ReadAllBytes($pluginPath)
+$headerOffset = [BitConverter]::ToInt32($pluginBytes, 0x3C)
+$machineType = [BitConverter]::ToUInt16($pluginBytes, $headerOffset + 4)
+switch ($machineType) {
+    0x14c { 'OPC plugin: x86' }
+    0x8664 { 'OPC plugin: x64' }
+    default { '无法按 x86/x64 识别，请核对所用发行包。' }
+}
+Get-CimInstance Win32_Service -Filter "Name='taosx-agent'" |
+    Select-Object Name, State, StartName, PathName
+```
+
+命令输出显示插件架构和服务身份；厂商 COM 的注册、服务端形式和支持架构，仍要由管理员检查。不要在生产主机上随意重新注册 DLL 或替换不同位数的插件。
+
+<!-- autocorrect-disable -->
+
+## 3. 区分身份 权限与交互会话 {#区分身份-权限与交互会话}
+
+<!-- autocorrect-enable -->
+
+1. 对照 Agent 服务的 `StartName` 和交互测试用户，核对 COM/DCOM 的启动、激活、访问权限以及文件/配置访问权。
+2. 查看同一时段的 Windows 应用程序和系统事件，核对 Server 是否启动失败、拒绝身份或依赖交互桌面。
+3. 如果需要比较前台运行，安排在维护窗口或独立验证 Agent 上执行。先记录关联任务、配置、原服务身份和恢复方式，停止既有实例后再运行单一前台实例。前台验证通过后，继续比较身份、环境变量、目录和会话，确定与后台服务的差异。
+4. 前台验证结束后先退出前台进程，再恢复原服务或经审核的新部署方式，确认代理上线、原任务恢复和目标端有新值。禁止两个 Agent 用同一配置同时运行。
+
+部分旧 Server 依赖交互会话，可以由 Windows 管理员评估使用任务计划程序：使用专用账户、登录触发、**只在用户登录时运行**，程序填实际的 `taosx-agent.exe`，起始目录填安装目录，配置文件路径要明确。这个方案依赖用户登录，注销或重启后未登录会影响采集，不能当作无条件高可用方案。
+
+:::warning
+
+常规后台服务优先按厂商支持的方式配置最小权限账户。不要为了排障启用 Everyone 全权限、开放全部端口或“允许服务与桌面交互”。需要变更身份、停服务或修改任务计划时，由现场管理员审批后执行，不要直接照抄命令，影响其他接入任务。
+
+:::
+
+## 4. 恢复后验收 {#恢复后验收}
+
+连通性检查通过后，用同一个实际服务身份读取一个测试 Item ID，再启动原任务。在目标库检查最新的源时间、点值和质量；原点和新增点都要验证。如果仍然失败，提交错误全文、脱敏配置、运行身份、插件架构和对应的 Windows 事件，诊断材料的整理见 [诊断包与工单](../../../08-operations/09-diagnostics.md)。

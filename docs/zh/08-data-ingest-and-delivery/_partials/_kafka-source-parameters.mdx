@@ -1,0 +1,78 @@
+import Link from '@docusaurus/Link';
+
+## 10. Kafka 读取参数 {#kafka-读取参数}
+
+下面的参数用于 `taosx run --from` 内的 Kafka 源 DSN。消费和读取专用参数不用于 `--to` 发布；连接认证的定义也供 Kafka 发布方向复用。这些查询键都不是同名的独立 CLI 选项。
+
+本表列出连接认证、消费和已确认生效的读取批处理设置，共 28 个命名参数；通用的解析、映射、目标写入设置和动态客户端扩展不在本表范围内。默认值指直接 DSN 未设置、也没有被扩展配置覆盖时的行为，不是 taosExplorer 表单初值。操作步骤和界面说明见 [Kafka](../03-data-ingestion/04-messages/01-kafka.md)。
+
+DSN 的地址部分要逐个写出 `host:port`，多个 Broker 用逗号分隔，使用源管理员提供的地址和端口，不要假定省略端口会补成 9092。还要保证实际采集进程能访问 Broker 公告的地址。下面的必填性按正常采集和所选认证方式判断，解析器接受空值并不代表配置可用。
+
+### 10.1 消费与位置 {#消费与位置}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="kafka-source-topics" /> `topics`<br />字符串列表 | 无，必须配置非空主题名<br />单位：无 | 是；Kafka 读取方向 | 多个主题用逗号分隔。实际采集身份要有每个主题的读取权限；它不是目标超级表名。 |
+| <Link id="kafka-source-group" /> `group`<br />字符串 | 空字符串，不适合作为正常采集配置<br />单位：无 | 正常采集必须显式配置；Kafka 消费组 | 填写专用的消费组名。同一组的消费者共同分配分区，复制任务不能沿用组名，还指望各自读到全部数据；它不是 Client ID。 |
+| <Link id="kafka-source-fallback-offset" /> `fallback_offset`<br />枚举字符串 | Largest<br />单位：无 | 否，建议显式配置；消费组没有可用位点或原位置超出保留范围时 | 区分大小写：Smallest、Earliest、Beginning 从最早可用位置开始；Largest、Latest、End 从最新位置开始；Error 报错。其他值也会回退到 Largest，不要靠拼写错误触发回退。它不会重置已有的有效位点。 |
+| <Link id="kafka-source-seek-to-end" /> `seek_to_end`<br />布尔值 | false<br />单位：无 | 否；显式 true 时执行跳转到末尾的读取路径 | 它不是 fallback_offset 的别名。可能跳过待处理消息，只有在明确不需要历史积压并已获批准时才使用；持续采集的示例不要开启。 |
+| <Link id="kafka-source-timeout" /> `timeout`<br />时长字符串 | 0ms，持续等待<br />单位：显式写单位，如 30s | 否；采集等待新消息的超时判断 | 可以用 0ms 或 never 表示持续等待；有限值用于无消息时超时结束，它不是源连接或目标写入的超时，也不证明历史数据已经全部处理。 |
+| <Link id="kafka-source-client-id" /> `client_id`<br />字符串 | 不显式设置，交给 Kafka 客户端<br />单位：无 | 否；非空时设置客户端标识 | 用于源端日志和连接识别，不改变消费组隔离或分区分配规则。空字符串和省略都不会显式设置。 |
+| <Link id="kafka-source-enable-group-instance-id" /> `enable_group_instance_id`<br />布尔值 | false<br />单位：无 | 否；true 时为创建的消费者设置实例标识 | 标识由采集器生成，不是用户指定的固定名称；不保证进程重启后保留同一个标识，也不保证免于再均衡。非法布尔值也会回退 false，只应使用 true 或 false。 |
+| <Link id="kafka-source-char-encoding" /> `char_encoding`<br />枚举字符串 | 不进行字符转码<br />单位：无 | 否；解析消息体之前 | 可用 UTF_8、GBK、GB18030、BIG5，区分大小写。UTF_8 和省略值都不转码；其他编码会转成 UTF-8，仍要用真实消息验证后续解析。 |
+
+### 10.2 读取与提交 {#读取与提交}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="kafka-source-read-concurrency" /> `read_concurrency`<br />非负整数 | 按订阅主题的分区总数确定；0 采用相同行为<br />单位：读取实例数 | 否；Kafka 读取任务启动并获取源分区后 | 正整数会限制读取实例的数量，但不超过所订阅主题的分区总数。消费组中的其他消费者仍参与分区分配；这个值不是目标写入并发，也不能保证每个实例都分到分区。 |
+| <Link id="kafka-source-batch-size" /> `batch_size`<br />整数，正常配置使用正整数 | 1000<br />单位：条 Kafka 消息 | 否；读取消息构建批次时 | 和批次延时一起控制发送时机，不是目标唯一行数，也不是底层 Broker 的获取字节数。增大前先对照延迟、内存和目标负载；解析器接受 0，不代表可以约定为关闭批处理。 |
+| <Link id="kafka-source-batch-timeout" /> `batch_timeout`<br />非负整数 | 1000；有效环境值可覆盖 DSN<br />单位：毫秒，不带单位后缀 | 否；本批已接收首条消息后 | 批次未满时，到期也会发送；它不是无消息退出的超时，也不保证端到端延迟。0 表示不再为凑批等待，不是无限等待。实际采集进程环境里 TAOSX_KAFKA_BATCH_TIMEOUT_MS 的有效非负整数优先；非法环境值回退 DSN，再回退默认值。代理和服务要分别检查各自实际进程的环境。 |
+| <Link id="kafka-source-commit-interval" /> `commit_interval`<br />时长字符串 | 5s<br />单位：显式写单位，如 5s | 否；消费位点自动提交周期 | 对应 5000 ms 的初始提交周期。缩短周期不代表目标端恰好一次；故障恢复时仍要核对源位点和目标数据。 |
+| <Link id="kafka-source-fetch-max-wait-time" /> `fetch_max_wait_time`<br />时长字符串 | 500ms<br />单位：显式写单位，如 100ms | 否；Broker 等待凑足读取响应数据 | 和 fetch_min_bytes 一起影响读取等待和吞吐，不是无消息退出的超时。增大后可能增加低流量时的延迟。 |
+| <Link id="kafka-source-fetch-min-bytes" /> `fetch_min_bytes`<br />整数 | 1<br />单位：字节 | 否；Kafka 读取请求 | 期望 Broker 响应的最小数据量；不是消息条数。和等待时间一起调优，不要把字节数填成批次行数。 |
+| <Link id="kafka-source-fetch-max-bytes-per-partition" /> `fetch_max_bytes_per_partition`<br />整数 | 1048576<br />单位：字节每分区 | 否；Kafka 每分区初始读取大小 | 默认 1 MiB。对应每个主题分区的读取配置，不是整个 taosX 进程的内存上限，也不能保证是消息大小的绝对上限。 |
+| <Link id="kafka-source-fetch-crc-validation" /> `fetch_crc_validation`<br />布尔值 | 不显式设置，交给 Kafka 客户端<br />单位：无 | 否；显式设置时控制消费消息的 CRC 校验 | 使用 true 或 false，不要把它没设置写成固定关闭。这个校验不能代替源端、目标端的业务记录核对。 |
+| <Link id="kafka-source-connection-idle-timeout" /> `connection_idle_timeout`<br />时长字符串 | 不显式设置，交给 Kafka 客户端<br />单位：显式写单位，如 5m | 否；Broker 连接空闲关闭配置 | 控制空闲连接，不是任务空闲退出的时间。要与源端的连接策略协调，不能通过这个值修复认证或公告地址的错误。 |
+
+### 10.3 连接与认证 {#连接与认证}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="kafka-source-ca" /> `ca`<br />PEM 文本或 @文件路径 | 无；省略或空值不启用 TLS<br />单位：无 | 使用 TLS 时配置；非空值启用该 Kafka 连接入口的 TLS | 文件在实际执行 taosX 的主机上读取，建议用 @ 后接绝对路径。只填写 cert 或 use_ssl=true，不能替代这个入口的启用条件；TLS 身份校验的限制见本节说明。 |
+| <Link id="kafka-source-ca-password" /> `ca_password`<br />敏感字符串 | 无<br />单位：无 | 私钥加密且所用认证要求时配置；TLS 已启用 | 键名虽然是 ca_password，实际用于 Kafka 客户端的私钥口令，不是数据库密码，也不是 CA 文件的通用解密口令。这个字段不支持 @文件替换，不要在命令历史中保存真实口令。 |
+| <Link id="kafka-source-cert" /> `cert`<br />PEM 文本或 @文件路径 | 无<br />单位：无 | Broker 要求客户端证书时配置；TLS 已启用且使用客户端证书认证 | 客户端证书，与 cert_key 配套。@文件读取的是文本内容；上传浏览器主机上的路径后，远端进程并不能直接访问。 |
+| <Link id="kafka-source-cert-key" /> `cert_key`<br />PEM 文本或 @文件路径 | 无<br />单位：无 | 使用客户端证书时配置；TLS 已启用且使用客户端证书认证 | 客户端私钥，与 cert 配套。要限制文件访问权限；不能用服务器私钥或不匹配的客户端密钥代替。 |
+| <Link id="kafka-source-sasl-mechanism" /> `sasl_mechanism`<br />字符串 | 无；省略或空值不启用 SASL<br />单位：无 | 使用 SASL 时配置；非空值启用 SASL | 按 Broker 配置选择 PLAIN、SCRAM-SHA-256、SCRAM-SHA-512 或 GSSAPI。GSSAPI 必须保持这种大小写；SASL 本身不代表链路加密，TLS 仍由 ca 决定。 |
+| <Link id="kafka-source-sasl-username" /> `sasl_username`<br />字符串 | 无<br />单位：无 | 所选非 GSSAPI 机制要求时配置；SASL 已启用且机制不是 GSSAPI | Kafka 认证用户名，不是 TDengine 用户或 Kerberos Principal；要在这个查询键中填写，不能用地址里的用户段代替。权限由 Kafka 管理员按读取或发布方向授予，认证成功不代表获得主题、消费组或管理权限。 |
+| <Link id="kafka-source-sasl-password" /> `sasl_password`<br />敏感字符串 | 无<br />单位：无 | 所选非 GSSAPI 机制要求时配置；SASL 已启用且机制不是 GSSAPI | Kafka 认证密码，这个字段不支持 @文件替换。避免真实值出现在截图、命令历史、脚本仓库和诊断材料中。 |
+| <Link id="kafka-source-sasl-kerberos-service-name" /> `sasl_kerberos_service_name`<br />字符串 | 空字符串，不能作为有效配置保证<br />单位：无 | GSSAPI 需由管理员确认；sasl_mechanism=GSSAPI | 填写 Kafka 管理员提供的 Kerberos 服务名；不要把 kafka 当成所有部署的固定默认值。 |
+| <Link id="kafka-source-sasl-kerberos-principal" /> `sasl_kerberos_principal`<br />字符串 | 空字符串，不能作为有效配置保证<br />单位：无 | GSSAPI 需配置；sasl_mechanism=GSSAPI | 填写与密钥表对应的主体，通常包含 Realm。它会参与初始化命令的替换，必须由可信管理员提供，不能直接拼入不可信的文本。 |
+| <Link id="kafka-source-sasl-kerberos-kinit-cmd" /> `sasl_kerberos_kinit_cmd`<br />受信任的命令模板 | 使用下文所列 kinit 模板<br />单位：无 | 否，可使用默认模板；sasl_mechanism=GSSAPI，创建 Kafka 客户端之前执行 | 通过实际执行进程可用的 bash -c 执行，需要 bash、kinit、域配置和凭据权限。模板可以替换密钥表和主体；改动它等于修改要执行的命令，不是普通备注字段。 |
+| <Link id="kafka-source-sasl-kerberos-keytab" /> `sasl_kerberos_keytab`<br />密钥表文件路径 | 空字符串，不能作为有效配置保证<br />单位：无 | 使用默认 GSSAPI 初始化模板时配置；sasl_mechanism=GSSAPI | 建议填写实际执行 taosX 的主机可读的绝对路径。@相对路径表示相对于 taosX data_dir 的路径，不读取文件文本；不要套用 ca 的 @文件内容语义。 |
+
+本节的连接认证字段同时用于 Kafka 接入和 Kafka 发布，定义在这里统一维护。消费位置、读取批次和扩展入口仍按各自方向区分，不能把整段配置复制成发布配置。
+
+### 10.4 认证与扩展设置注意事项 {#认证与扩展设置注意事项}
+
+**TLS 边界：Kafka 的默认连接配置关闭 TLS 端点主机名校验。配置 CA 和启用 TLS，不代表已经严格验证 Broker 的主机名。**如果安全规范要求这项身份校验，先与安全管理员和技术支持确认满足要求的交付方案；不要把连通成功当成安全验收通过。
+
+`ca`、`cert`、`cert_key` 的 `@文件` 由实际采集进程读取文本，建议使用绝对路径并限制访问权限。Kerberos 密钥表的 `@相对路径` 则是相对于 `data_dir` 解析出的路径，两者不能互换。经代理运行时，先按代理部署和文件下发方式确认实际文件位置；浏览器能打开文件，不能证明采集进程有权限。
+
+GSSAPI 没有显式配置初始化命令时，使用下面的模板；这里是命令模板的说明，不是在 PowerShell 或 Bash 中直接粘贴执行的独立示例：
+
+```text
+kinit -R -t "%{sasl.kerberos.keytab}" -k %{sasl.kerberos.principal} || kinit -t "%{sasl.kerberos.keytab}" -k %{sasl.kerberos.principal}
+```
+
+模板中的密钥表和主体在运行时替换，然后通过 `bash -c` 执行。配置前检查实际采集进程的操作系统、bash/kinit、时钟、域配置、密钥表权限和源端授权；不能把 WSL 中命令可用，当成 Windows 采集进程已有这些依赖。
+
+高级排查时，Kafka 源还会读取 DSN 中带英文句点且不含大写字母的客户端扩展键；环境变量 `KAFKA_CONSUMER_EXTRAS` 可以按 `key=value,key=value` 提供扩展，同名的值会覆盖 DSN 中的扩展。这些扩展最后应用，可能覆盖表中的参数和采集器自身的设置。它们不是经过逐项确认的完整支持清单，不能据此随意修改位点的自动存储、提交或认证设置。扩展值可能写入日志，不要用这种方式传递密码、密钥或其他敏感材料；需要使用时，先与技术支持确认客户端版本、取值和恢复影响。
+
+例如，已经通过日志和 Kerberos 管理员确认问题是自动重登录过于频繁，而不是首次认证失败时，可在技术支持确认当前 librdkafka 支持后，为实际采集进程设置：
+
+```text
+KAFKA_CONSUMER_EXTRAS=sasl.kerberos.min.time.before.relogin=8640000
+```
+
+这里的 `8640000` 单位是毫秒，控制自动重登录的最小间隔，不是连接超时或票据有效期。它不能解决主体、keytab 或授权错误，也不能代替 DNS、时钟和 KDC 可用性检查。由管理员按 taosX 或 Agent 的实际部署方式持久化环境变量并重启相应进程，再观察重登录频率、票据续期和消费连续性；不要把个人 shell 中的一次 `export` 当成服务已经生效，也不要为消除报错随意增大该值。

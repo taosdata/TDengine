@@ -1,0 +1,58 @@
+Expand **Error Handling Policy** on the task page. Confirm each action below before saving. Preserve the original configuration before editing an existing task; do not overwrite approved policies with new-task defaults. These settings apply to target writes after reading, not source authentication, SQL queries, or data never collected.
+
+![Error action, cache, and archive controls and initial interface values](../assets/write-error-options-v34312.webp)
+
+### {props.sectionNumber}.{props.startNumber + 1} Choose each error action {#propssectionnumberpropsstartnumber--1-逐项选择异常动作}
+
+**Archive** saves error reasons and diagnostic samples, not complete copies of every failed record. Within one archive file, the same failure reason retains samples only from the first failed batch. **Discard** skips records; continued task operation does not recover them automatically. **Error** makes the task report failure. After repair, still check the range written before failure. **Cache** applies only to target connection errors supporting this action and preserves data awaiting rewriting. Recovery still depends on cache file availability and successful rewriting.
+
+The following table applies to write tasks providing this group of error settings. Defaults describe behavior when a corresponding policy is not explicitly set. Saved tasks use their actual configuration.
+
+| Error | Available actions | Behavior when unspecified and checks |
+| --- | --- | --- |
+| Target database connection error | Archive, discard, error, cache | Cache; rewrites only after target recovery and while cache remains available. Also check the cache failure policy. |
+| Target database missing | Archive, discard, error | Error; does not automatically create a database. |
+| Regular table missing | Archive, discard, error, automatically create table and retry | Automatically create and retry; confirm the model and table creation permissions first. |
+| Supertable missing | Archive, discard, error, automatically create table and retry | Inherits “table missing” unless configured separately, then uses this setting. |
+| Child table missing | Archive, discard, error, automatically create table and retry | Same as above. Archive or discard applies only to data for missing child tables, not necessarily the entire batch. |
+| Primary timestamp overflow | Archive, discard, error | Archive; check actual database time limits and source units. |
+| Null primary timestamp | Archive, discard, error, use current time | Archive; using current time changes business time semantics. |
+| Null composite primary key | Archive, discard, error | Archive; first check target composite primary key columns and mapping. |
+| Table name length overflow | Archive, discard, error, truncate, truncate and archive | Archive; check for name collisions after truncation. |
+| Invalid table name characters | Archive, discard, error, replace with specified string | Replaces with an empty string by default. Different names may collapse into one; preview first. |
+| Null table name template variable | Discard, leave empty, replace with specified string | Replaces with an empty string by default. “Leave empty” keeps other template parts; it does not automatically make the row valid. |
+| Missing column name | Archive, discard, error, automatically add missing columns | Automatically add; requires schema change permissions and model approval. |
+| Column name length overflow | Archive, discard, error | Archive; value truncation does not automatically shorten column names. |
+| Automatic column expansion | Enable, disable | Enabled by default; may modify target column lengths. Define whether this is permitted before production ingestion. |
+| Column length overflow | Archive, discard, error, truncate, truncate and archive | Archive; check whether expansion is enabled and successful and inspect actual target types. |
+| Other data errors | Archive, discard, error | Archive; check impact by the specific reason. |
+
+“Truncate and archive” continues processing with the truncated value and saves diagnostic samples. It does not mean the complete original value reached the database. For example, replacing the invalid character in `a.b` with `_` gives `a_b`; check for a collision with an existing `a_b` child table. With template `t_{device}`, a fixed replacement for empty device values may also merge devices into one child table. Automatic table creation, column addition, or expansion changes target schemas. Obtain permissions and confirm changes are allowed; after failures, inspect logs and target schemas as well.
+
+The target table name limit is `192` bytes and column name limit `64` bytes, not the same number of Chinese characters. Table name truncation counts characters. For multibyte names, the truncated character count does not guarantee the byte limit is met. Shorten the template first, then preview and test writes. Column value length also depends on target type and declared length; string and binary limits cannot use one character-count rule. Before production ingestion, test the longest actual identifiers and samples containing Chinese characters. Passing ASCII samples does not replace full validation.
+
+### {props.sectionNumber}.{props.startNumber + 2} Cache and archive retention settings {#propssectionnumberpropsstartnumber--2-缓存与归档的保留设置}
+
+Caches hold pending data after target errors; archives support error diagnosis. Plan capacity, directories, and failure actions separately.
+
+| Setting | Meaning and default | Operator action |
+| --- | --- | --- |
+| Connection timeout | Default `30s`; entered in seconds in the interface, range 1–600 | Record separately from source read timeout. Do not hide authentication failure with longer timeouts. |
+| Archive retention | Default `30d`; `0` falls back to default `30d` | Used for archive cleanup. Set positive integer days for the diagnostic window, also considering file count and actual files. It does not guarantee all samples remain within retention. |
+| Cache retention | Accepted configuration default `30d`, but pending rewrite caches are not automatically evicted by this time | Do not assume cache space is released after 30 days. Disk capacity must cover actual growth during interruptions and catch-up. |
+| Available space setting | Default `1GB`; supports `KB`, `MB`, `GB`; `0` falls back to the default | Actually rotates individual files by size, not a total directory quota. Existing size is checked before writing, so files may exceed the threshold. Configure separate directory and disk alerts. |
+| Rotated file count | Default `100`; used in archive cleanup, but not automatic eviction of pending rewrite cache | Do not assume caches have at most 100 files or archive retention days alone guarantee sample availability. |
+| File location | Default `cache/` and `archived/`; relative paths resolve under task and subtask directories | Files reside on the actual execution host. Check service account permissions; the browser host's download directory is not a substitute. |
+| Cache failure policy | Interface offers discard or error and stop; default discard | Discard may lose data awaiting rewriting. Selecting cache does not justify a no-data-loss guarantee. |
+| Archive failure policy | Delete old files, discard, or error and stop; default delete old files and retry | Deleting old files reduces diagnostic history but does not automatically expand disk capacity. Some archive paths only log errors after failed retries; task stops cannot be relied on for detection. “Discard” does not guarantee continued operation either. Check actual files and logs as described below when failures occur. |
+
+Archive rotation removes old files according to retention and file count. Samples may disappear before the business needs them, and failure policies may trigger additional rotation. Pending rewrite caches do not undergo this automatic cleanup; normal reclamation depends on successful rewriting. Do not manually delete caches not yet confirmed delivered merely to free space. The default archive directory is `${data_dir}/tasks/<任务 ID>/<子任务 ID>/archived/`, with sibling `cache/`. For custom locations, use actual configuration, execution nodes, and logs. For capacity inspection and estimation, see [Control disk growth](../08-operations/05-tuning-and-resources.md#控制磁盘增长).
+
+If archive writing or rotation fails, even with a running task, check service account write permissions, actual free disk space, whether the current file was created or is still growing, and the affected data range in the same time window. Preserve error context and readable archive copies following [Logs and performance](../08-operations/03-logs-and-performance.md). Do not infer that diagnostic samples are safely on disk because the task did not stop. To confirm whether a failure stops the task, check actual behavior in an authorized isolated scope, not by creating production disk failures.
+
+### {props.sectionNumber}.{props.startNumber + 3} Verify after saving {#propssectionnumberpropsstartnumber--3-保存后怎样验收}
+
+1. Before submitting, record selected actions, directories, and failure policies. Pay particular attention to automatic schema changes, truncation, and discarding.
+2. First confirm normal samples ingest in an isolated test scope, then test one authorized error type. Do not shut down production services or exhaust disks to create failures.
+3. Inspect error logs, completed archive copies, or target schemas according to the actual policy, and query target data for the same time range. Continued task operation does not mean abnormal rows were written.
+4. After repair, check new normal records and the affected window. Define source rereading or reingestion ranges separately for archived or discarded data; automatic recovery is not promised.

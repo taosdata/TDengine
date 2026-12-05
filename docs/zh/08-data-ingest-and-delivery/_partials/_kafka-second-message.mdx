@@ -1,0 +1,21 @@
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
+在同一台 Docker 主机上发送第二条消息。这条消息比第一条晚 1000 毫秒，温度为 `24.5`，用来验证持续消费：
+
+<Tabs groupId="operating-system">
+<TabItem value="linux" label="Linux">
+
+```bash
+printf '%s\n' '{"device":"d001","ts":1795132801000,"temperature":24.5}' | docker exec -i taosx-kafka-demo /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:29092 --topic taosx_quickstart
+```
+
+</TabItem>
+<TabItem value="windows" label="Windows">
+
+```powershell
+'{"device":"d001","ts":1795132801000,"temperature":24.5}' | docker exec -i taosx-kafka-demo /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:29092 --topic taosx_quickstart
+```
+
+</TabItem>
+</Tabs>

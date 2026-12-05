@@ -1,0 +1,23 @@
+import Link from '@docusaurus/Link';
+
+## 25. Parquet read parameters {#parquet-读取参数}
+
+The following 3 named keys belong inside the Parquet DSN for `taosx run --from`; they are not standalone CLI options. Direct DSN defaults do not replace graphical UI initial values. This table does not cover all transformation, target database write, source query, resource, or health settings. For operation, verification, and Troubleshooting, see [Parquet command-line import](../03-data-ingestion/07-files/03-parquet.md).
+
+The format is `parquet:/absolute/path/sample.parquet?batch_size=1000&projection=ts,device,temperature`. Paths belong to the host actually running taosX. On Windows and Linux, use paths on that host. Shell-quote the complete DSN and URL-encode reserved characters. Read parameters cannot be copied into export targets.
+
+| Parameter and type | When unset and units | Required and effective conditions | Usage |
+| --- | --- | --- | --- |
+| <Link id="parquet-source-batch-size" /> `batch_size`<br />Nonnegative integer; use a positive value | 1000<br />Unit: rows/batch | No; when building the Parquet reader for each file | Rows read per batch, not total import volume or export-side Row Group size. Uses the default when omitted or blank. Row width, backlog, and concurrent files jointly affect memory. |
+| <Link id="parquet-source-projection" /> `projection`<br />Comma-separated root field names or zero-based indices | All columns<br />Unit: none | No; selects columns from each input file's root schema | First attempts the entire list as nonnegative integers, then, on failure, matches the entire list by name. Do not mix them. Numbers start at 0 and apply only to root fields, not ORC type IDs or nested leaf column IDs. Names match exactly, including case; missing entries are ignored. Entry order does not reorder columns. Check actual output columns and model references. |
+| <Link id="parquet-source-unprocessed-batches" /> `unprocessed_batches`<br />Nonnegative integer; retain the default initially | Unset during parsing; runtime uses 64<br />Unit: batches | No; creates the batch channel between reading and processing/writing | Limits pending batches in this pipeline, not maximum imported files, rows, or resumable progress. Blank means unset. It is not durable disk cache. Obtain memory and write baselines before increasing it. |
+
+### 25.1 File selection and column projection {#文件选择与列投影}
+
+Separate multiple files with commas in the DSN path. Leading/trailing whitespace is removed from each path and empty segments are ignored. This is not directory scanning or shell wildcard expansion. Multiple files are read concurrently without a promised global order. First check each file's completeness, schema, and permissions. If paths contain commas, first use unambiguous isolated paths.
+
+`projection` first attempts to interpret all nonempty entries as nonnegative integers. Only on failure is the entire list interpreted as column names. Do not mix names and indices. This rule also cannot select columns whose names are all numeric. Names match root fields exactly, including case. Unknown names may be ignored rather than immediately raising an error. Check the actual selected fields and retain the time, tags, and values needed by the model. Projection selects columns without reordering them into entry order.
+
+Parquet numeric projection uses root field indices starting at `0`, not ORC type IDs or nested leaf column IDs. Name matching also applies only to root fields; `device.id` is not automatically interpreted as a nested path.
+
+Neither `batch_size` nor `unprocessed_batches` is a total import volume or progress checkpoint. Retain defaults for the first run and record memory and write load before increasing them. Rerunning after interruption may reread data. Check the target using the same device, window, primary keys, and field values rather than relying only on read-completed logs.

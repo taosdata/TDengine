@@ -19,7 +19,7 @@ sometimes without a visible error.
 | Explorer and other client sessions | Sessions using the old password are closed; queries fail with authentication errors | Sign in again; update other clients and reconnect |
 | taosKeeper | Cannot write monitoring data; `log.*` tables stop updating; the Explorer monitoring page shows every component offline or without data | Update `[tdengine]` username/password in `taoskeeper.toml` and restart |
 | XNode (`xnoded` daemon) | Fails to connect to `taosd` with the old credential; `SHOW XNODES` shows offline and tasks cannot run | Update the daemon credential with `ALTER XNODE SET` |
-| Existing XNode tasks | Data in/out, backup/restore, and active-active replication tasks keep the old password in their DSNs and fail | Sign in again, then re-save the task or recreate it |
+| Existing XNode tasks | Data in/out, backup/restore, and active-active replication tasks keep the old password in their DSNs and fail | Check and explicitly update saved source and target credentials; preserve active-active tasks and synchronization parameters |
 | External systems | Grafana/TDinsight, Telegraf, applications, connectors, BI tools, and scripts cannot connect | Update their connection strings or secrets |
 | Tokens | Not affected by a password change | Rotate or revoke them separately if needed |
 
@@ -81,11 +81,19 @@ Notes:
 Data in/out, backup/restore, and active-active replication tasks store connection strings (including
 credentials) when they are created. After the password change:
 
-1. Sign in to Explorer with the new password.
-2. Open each task and save the connection again (the UI rebuilds the DSN with the current login credential).
-3. Or delete and recreate the task.
+1. Sign in to Explorer with the new password, check the actual source and target credentials saved in each task,
+   and explicitly update connection strings that still use the old password.
+2. The active-active editor loads and submits saved `FROM` and `TO` values unchanged; it does not replace passwords
+   using the current login credential. Stop the original task within a maintenance window and replace the real credentials
+   in affected DSNs. Preserve the protocol, addresses, ports, databases, and both the values and presence or absence of
+   synchronization parameters. Do not add or remove immutable settings such as subscription starting points during a
+   password change. Encode reserved password characters according to DSN rules; do not enter `******` as a new password.
+3. Save and start the original task, then verify its status, subscription progress, and target data. For SQL updates,
+   follow the `ALTER XNODE TASK` rules in [Modify Task](../08-cluster-management/02-xnode.md#modify-task).
 
-Signing in again alone does not update credentials already saved in tasks. Check every running task.
+Signing in again or updating the `xnoded` credential does not automatically update saved task connection strings.
+Do not delete and recreate active-active tasks to change passwords: deletion removes dedicated topics, consumer groups,
+and offsets, and recreation does not inherit the old progress.
 
 ### 5. Update external systems
 

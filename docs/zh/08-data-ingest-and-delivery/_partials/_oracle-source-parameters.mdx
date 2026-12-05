@@ -1,0 +1,31 @@
+import Link from '@docusaurus/Link';
+
+## 29. Oracle 读取参数 {#oracle-读取参数}
+
+下面的命名查询键位于 `taosx run --from` 的 Oracle 源 DSN，共 13 个，不是独立的 CLI 选项。七个查询共用键见 [关系库查询共用参数](../09-reference/03-dsn-and-parameters.md#relational-query-options)，下表只列出该源专有的项。本表不包含共用的性能、健康、转换和目标写入参数；完整操作和界面初值见 [Oracle](../03-data-ingestion/05-databases/03-oracle.md)。
+
+地址结构为 `oracle://USER:PASSWORD@host:port/SERVICE_NAME`。用户名、密码、主机、端口和源服务标识必须显式填写；本入口只使用第一个地址，不把多个地址当作故障转移列表。源端身份和目标 TDengine 身份要分开。整个 DSN 要加 shell 引号，SQL、密码、路径、时区加号等保留字符还要按 URL 规则编码；shell 引号代替不了 URL 编码，明文凭据仍会进入进程参数。
+
+### 29.1 连接与会话 {#连接与会话}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="oracle-source-min-connections" /> `min_connections`<br />32 位无符号整数 | 先读 TAOSX_ORACLE_MIN_CONNECTIONS，缺失或解析失败为 5<br />单位：连接数 | 按源端连接配额审核；建立源连接池 | 显式 DSN 优先于环境变量，错误的显式值不会回退。有效最小值不能大于有效最大值；即使只填一项，也要结合环境变量和默认值一起审核。它不是读取并发数或每轮窗口数，客户端能解析的任意组合不代表源端已经验证过的容量。 |
+| <Link id="oracle-source-max-connections" /> `max_connections`<br />32 位无符号整数 | 先读 TAOSX_ORACLE_MAX_CONNECTIONS，缺失或解析失败为 20<br />单位：连接数 | 按源端连接配额审核；建立源连接池 | 显式 DSN 优先于环境变量，实际最大值不能小于最小值。本项限制连接池规模，不保证提高这个值就能提速；要分别检查读取并发、目标批次和 Oracle 配额。 |
+| <Link id="oracle-source-connection-timeout" /> `connection_timeout`<br />无符号整数秒，最终受客户端秒数范围限制 | 先读 TAOSX_ORACLE_TIMEOUT，缺失或解析失败为 20<br />单位：秒 | 否；配置源连接池的空闲连接回收 | 显式 DSN 优先于环境变量。实际用于连接池内空闲连接的回收，访问连接池时才处理回收；0 关闭这项空闲回收。界面虽然称为连接超时，但它不是建立连接、等待取连接、SQL 执行或样例请求的超时，不能用它中止慢查询。 |
+
+### 29.2 查询与窗口 {#查询与窗口}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="oracle-source-sql" /> `sql`<br />Oracle SQL 查询模板 | 无默认<br />单位：无 | 是；取样与正式读取 | 至少一组成对的起止占位符。日期时间展开为 `TO_DATE`，按秒处理，不额外加引号。定时模式只接受完整日期时间、`_no_tz` 或 `_date` 的成对组作为游标；只有 `_time` 组不满足定时要求。模板不自动补 `WHERE`，比较符由用户的 SQL 决定；列别名必须和实际映射一致，SQL 保留字符在 DSN 中要 URL 编码。 |
+| <Link id="oracle-source-run-mode" /> `run_mode`<br />continuous 或 scheduled_window，区分大小写 | continuous<br />单位：无 | 否；选择持续读取或单轮定时窗口路径 | continuous 先读历史，再按可见窗口持续查询，到达设定的历史结束点后结束；scheduled_window 每轮只处理安全可见范围内的有限窗口。定时模式要求起止为整秒、结束晚于开始、interval 为至少一秒的整秒时长；安全边界是当前时间减 delay，再受 end 限制并向下截到整秒。未知值或空字符串报错；单轮返回不代表源端历史已经全部追平，Cron 和触发周期不是本查询键。 |
+| <Link id="oracle-source-max-windows-per-run" /> `max_windows_per_run`<br />1 至 1000 的整数，包含边界 | 24<br />单位：窗口每轮 | 否；定时窗口模式限制单轮工作量；所有模式都校验取值 | 达到预算就结束本轮，积压由后续轮次继续处理；它不是总窗口数、并发数或每秒吞吐。窗口成功并完成目标确认后，才推进相应边界；失败时保留未确认的范围，供后续重试，仍需检查业务数据。连续模式不使用这个预算，但错误值同样会使配置失败。 |
+
+### 29.3 入口差异与验收 {#入口差异与验收}
+
+共用窗口时长的裸整数按秒解析，具体默认值和条件见上方共用参考，不要按界面预填值推断。各源 SQL 模板都不会自动添加时间条件；TLS、源端权限、数据写入和恢复要分别验收。
+
+Oracle 会设置源连接的会话时区。持续模式使用固定的 10 秒最小实时窗口，没有 `live_sync_min_window` 查询键。定时模式还要求整秒起止、窗口为整秒且至少 1 秒、结束晚于开始，并使用日期时间或日期的成对占位符，不接受只有时间的一组作为定时游标。
+
+`run_mode=scheduled_window` 只选择单轮窗口读取，不在源 DSN 中配置 Cron 或周期，也不会让一次 CLI 调用自动循环触发。任务计划在 Oracle 指南所述的 taosExplorer 入口配置；独立 CLI 没有持久的服务任务身份，不能因此承诺跨调用保留断点。

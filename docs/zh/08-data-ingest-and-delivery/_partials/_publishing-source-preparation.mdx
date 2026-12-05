@@ -1,0 +1,10 @@
+在独立测试环境中，由有权限的 TDengine TSDB 管理员在 taosExplorer 的“数据浏览器”或 taos CLI 中执行以下 SQL。库名已存在时，使用新的名称，并同步修改后续的主题和查询，不要覆盖业务库。
+
+```sql
+CREATE DATABASE taosx_out_demo PRECISION 'ms' WAL_RETENTION_PERIOD 86400;
+CREATE STABLE taosx_out_demo.meters (ts TIMESTAMP, value DOUBLE)
+TAGS (site VARCHAR(16));
+CREATE TABLE taosx_out_demo.meter_1 USING taosx_out_demo.meters TAGS ('lab');
+```
+
+先创建源对象和主题，再按所选方式准备消费端；消费端就绪后写入测试数据。已有数据的历史读取和订阅建立后的持续读取要分别验收，不能因为主题已创建就判定数据传输成功。

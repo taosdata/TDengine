@@ -1,0 +1,35 @@
+import Link from '@docusaurus/Link';
+
+## 30. PostgreSQL Read Parameters {#postgresql-读取参数}
+
+The following named query keys belong in the PostgreSQL source DSN for `taosx run --from`. There are 14 keys, not standalone CLI options. For seven shared query keys, see [Shared Relational Query Parameters](../09-reference/03-dsn-and-parameters.md#relational-query-options). The table below lists only source-specific options. It excludes shared performance, health, transformation, and target-write parameters. For full operations and initial UI values, see [PostgreSQL](../03-data-ingestion/05-databases/05-postgresql.md).
+
+The address structure is `postgres://USER:PASSWORD@host:port/DATABASE`. Explicitly provide username, password, host, port, and source database. Only the first address is used; multiple addresses are not a failover list. Keep source and target TDengine identities separate. Shell-quote the entire DSN and URL-encode reserved characters in SQL, passwords, paths, and time zone plus signs. Shell quoting does not replace URL encoding; plaintext credentials still enter process arguments.
+
+### 30.1 Connection and Session {#连接与会话}
+
+| Parameter and type | When unset and units | Required and effective conditions | Usage |
+| --- | --- | --- | --- |
+| <Link id="postgres-source-application-name" /> `application_name`<br />String | Empty string<br />Units: none | No; PostgreSQL connection establishment | Lowercased and used as the connection application name. Not a source database, schema, or target task name. When identifying connections in source monitoring, check the lowercase name actually saved. |
+
+### 30.2 TLS and Files {#tls-与文件}
+
+| Parameter and type | When unset and units | Required and effective conditions | Usage |
+| --- | --- | --- | --- |
+| <Link id="postgres-source-ssl-mode" /> `ssl_mode`<br />DISABLE, ALLOW, PREFER, REQUIRE, VERIFY_CA, or VERIFY_FULL | PREFER<br />Units: none | No; source connection establishment | Uppercased. Neither DISABLE nor ALLOW attempts TLS; ALLOW does not automatically switch to TLS after plaintext failure. PREFER prefers TLS but allows plaintext fallback. REQUIRE requires TLS, not strict identity verification. VERIFY_CA checks the certificate trust chain; VERIFY_FULL also checks identity. The UI offers only DISABLE, ALLOW, PREFER, and REQUIRE. Use a direct DSN for the last two verification modes. Do not apply MySQL mode spellings. |
+| <Link id="postgres-source-ssl-ca" /> `ssl_ca`<br />CA certificate file path | No file explicitly specified<br />Units: none | According to security policy; ssl_mode VERIFY_CA or VERIFY_FULL | Root certificate file readable by the runtime identity on the actual reading host, not file contents. The other four branches do not use it. Entering a path does not establish enabled trust-chain verification. |
+| <Link id="postgres-source-ssl-client-cert" /> `ssl_client_cert`<br />Client certificate file path | No file explicitly specified<br />Units: none | When the source requires a client certificate; ssl_mode VERIFY_FULL | Pair with a client private key. Path belongs to the actual reading host; other mode branches do not use it. Being able to enter or upload in the UI does not replace source authentication and TLS handshake verification. |
+| <Link id="postgres-source-ssl-client-key" /> `ssl_client_key`<br />Client private-key file path | No file explicitly specified<br />Units: none | When the source requires a client certificate; ssl_mode VERIFY_FULL | Enter the private-key path matching ssl_client_cert, not a passphrase or file contents. Restrict reading identities, exclude private keys from ordinary diagnostic packages, and redact complete authenticated DSNs. |
+
+### 30.3 Queries and Windows {#查询与窗口}
+
+| Parameter and type | When unset and units | Required and effective conditions | Usage |
+| --- | --- | --- | --- |
+| <Link id="postgres-source-sql" /> `sql`<br />PostgreSQL SQL query template | No default<br />Units: none | Yes; sampling and production reads | At least one paired start/end set. $&#123;start&#125;/$&#123;end&#125; expand to datetime literals with offsets; the _no_tz pair has none. Choose according to source column types, without extra quotation marks. Both datetime pairs expand to seconds. SQL determines operators; WHERE is not added automatically. URL-encode reserved characters in SQL and time zones. |
+| <Link id="postgres-source-live-sync-min-window" /> `live_sync_min_window`<br />Duration from 1s through 24h, inclusive | 10s<br />Units: duration with units; bare integers mean seconds | No; continuous phase after historical reads | Read the next window when the visible range exceeds the threshold. At an explicit end, a final fragment below the threshold is allowed. 0 or values above 24h are rejected. Not a query timeout, sleep, or schedule. Do not assume SQL Server has the same configurable option. |
+
+### 30.4 Entry Point Differences and Verification {#入口差异与验收}
+
+Bare integers for shared window durations are parsed as seconds. For specific defaults and conditions, see the shared reference above; do not infer them from prefilled UI values. No source SQL template automatically adds time conditions. Verify TLS, source permissions, data writes, and recovery separately.
+
+PostgreSQL `time_zone` controls window and template expansion and does not automatically set source session TimeZone. Match literals with and without offsets to source column types. Changing the task time zone is not a change to the database session.

@@ -183,6 +183,8 @@ To register the taosX instance with a different TDengine cluster, you must first
 
 Tasks define the source, destination, and data parsing rules for data synchronization.
 
+Task and Agent names must be 1–64 bytes long, measured after decoding, not 64 Chinese characters. Empty or overlong names return an error instead of being truncated. This limit applies when creating, renaming, or managing resources by name. The behavior is documented in the [v3.4.4.2 behavior changes](../../17-release-history/01-notes/3.4.4.2.md#62-behavior-changes); check version-specific behavior separately for older distributions.
+
 ### Create Task
 
 There are two types of tasks:
@@ -214,11 +216,13 @@ task_options:
 
 Syntax note: All task_options can be used simultaneously, separated by spaces, order independent
 
+In distributions that support this capability, using `TO DATABASE 'dbname'` with `CREATE XNODE TASK` or `ALTER XNODE TASK` creates or reuses a default token for the task owner to connect to that target database. Altering a task still uses the original task owner's identity, not the operator's identity. This token does not replace the required target database permissions and is separate from the cluster-wide `xnoded` daemon credential managed through `CREATE XNODE` and `ALTER XNODE SET`. Token names beginning with `__xnode_` are reserved by the system and cannot be used for user-created tokens. See the [v3.4.4.2 release notes](../../17-release-history/01-notes/3.4.4.2.md) and their [Behavior changes](../../17-release-history/01-notes/3.4.4.2.md#62-behavior-changes) for the related capabilities and behavior. Do not infer support in older distributions.
+
 **Parameter Description**
 
 | Parameter    | Description                                        |
 | :----------- | :------------------------------------------------- |
-| **name**     | Task name                                          |
+| **name**     | Task name, 1–64 bytes                               |
 | **from_dns** | Source connection string (e.g., `mqtt://...`)      |
 | **dbname**   | Database name                                      |
 | **topic**    | Topic name                                         |
@@ -577,7 +581,7 @@ agent_options:
 
 **Parameters**
 
-- **name**: Name of the Agent node
+- **name**: Name of the Agent node, 1–64 bytes
 - **status**: Specifies the initial status using the `WITH`clause
 
 **Example**
@@ -628,7 +632,7 @@ alter_options {
 **Parameters**
 
 - **agent_id** / **name**: ID or name of the Agent node
-- **name**: New name for the Agent node (in `WITH`)
+- **name**: New name for the Agent node (in `WITH`), 1–64 bytes
 - **status**: New status using the `WITH` clause
 
 **Example**

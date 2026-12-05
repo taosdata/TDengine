@@ -1,0 +1,11 @@
+Keep the new form's batching settings initially to establish a baseline, then adjust one setting at a time under the same message load. The values below are initial values for this page's protocol-ingestion form. Do not apply them to database queries, Kafka, or saved tasks.
+
+| Setting | Initial value and unit | How to decide whether to adjust |
+| --- | --- | --- |
+| Maximum processing batches | `100` batches | Limits batches entering processing simultaneously, with a minimum of `1`. Reaching the limit may cause upstream backlog. This is not the message count in one batch. |
+| Batch size | `1000` messages | Sends when full. Increasing it may improve throughput but adds per-batch processing and memory load. It is not the target's unique row count. |
+| Batch delay | `500` milliseconds | Measured from the first message in the batch. Sends on expiry even if the batch is not full. Together with batch size, it determines sending time; it is not the Broker consumption wait timeout. |
+| Write concurrency | Record the actual saved value | Controls concurrent tasks writing to TDengine, not device count, topic count, or subscription QoS. Compare write latency, errors, and target load before deciding to increase it. |
+| Health monitoring and write queue | Record this task's form values | The health window, Busy threshold, and queue are separate settings. A running task or normal status cannot replace data verification. |
+
+For actual throughput, backlog, process resources, and write results, see [Logs and performance](../08-operations/03-logs-and-performance.md). For tuning baselines, sampling windows, and rollback conditions, see [Tuning and resource control](../08-operations/05-tuning-and-resources.md). After changes, check both new-message latency and data that must be retained. Do not discard backlog to obtain better-looking latency figures.

@@ -155,7 +155,7 @@ taosx run \
 taosx run -f 'taos:///db1?mode=all' -t 'taos:///db2' -v
 ```
 
-1. Configure data synchronization through `--transform` or `-T` (only supports synchronization between 2.6 to 3.0 and within 3.0) for operations on table names and table fields during the process. You can also configure supported taosExplorer Data In tasks with [Transform Actions](../../08-data-ingest-and-delivery/01-no-code-ingestion/02-migrate.md#transform-actions). The command-line configuration is as follows:
+1. Configure data synchronization through `--transform` or `-T` (only supports synchronization between 2.6 to 3.0 and within 3.0) for operations on table names and table fields during the process. You can also configure supported taosExplorer Data In tasks with [Transform Actions](../../08-data-ingest-and-delivery/04-migration-and-sync/03-object-selection-and-renaming.md#选择转换规则). The command-line configuration is as follows:
 
   ```shell
   1.AddTag, add tag to a table. Setting example: -T add-tag:<tag1>=<value1>.
@@ -594,7 +594,7 @@ The `[resource]` section limits data-plane resource usage for the taosX process 
 - **CPU**: `maxCpuPercent` is duty-cycle feedback control. Crossing the high watermark pauses data-plane writes; writes resume below `cpuResumePercent`. Pauses are bounded by `maxPauseSecs`. `maxCpuCores` only sizes tokio worker pools and does not replace `maxCpuPercent`.
 - **Scope**: limits apply independently to each process. `taosx serve`, `taosx run`, and `taosx-agent` read their own configuration files. Restart the process after changing `[resource]` or cgroup limits.
 
-For recommended settings, metrics, and limitations, see [Resource Usage Control](../../08-data-ingest-and-delivery/06-resource-control.md). The same configuration for taosX-Agent is documented in [taosX-Agent Configuration Reference](./07-taosx-agent/01-configuration.md#resource-limits).
+For recommended settings, metrics, and limitations, see [Resource Usage Control](../../08-data-ingest-and-delivery/08-operations/05-tuning-and-resources.md). The same configuration for taosX-Agent is documented in [taosX-Agent Configuration Reference](07-taosx-agent/01-configuration.md#resource-limits).
 
 ### Start
 

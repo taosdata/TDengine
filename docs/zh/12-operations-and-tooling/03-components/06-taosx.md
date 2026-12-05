@@ -151,7 +151,7 @@ taosx run \
 taosx run -f 'taos:///db1?mode=all' -t 'taos:///db2' -v
 ```
 
-5. 通过 `--transform` 或 `-T` 配置数据同步（仅支持 2.6 到 3.0 以及 3.0 之间同步）过程中对于表名及表字段的一些操作。创建或编辑支持的 taosExplorer 数据写入任务时，也可通过[转换参数](../../08-data-ingest-and-delivery/01-no-code-ingestion/02-migrate.md#转换参数)进行配置。命令行配置说明如下：
+5. 通过 `--transform` 或 `-T` 配置数据同步（仅支持 2.6 到 3.0 以及 3.0 之间同步）过程中对于表名及表字段的一些操作。创建或编辑支持的 taosExplorer 数据写入任务时，也可通过[转换参数](../../08-data-ingest-and-delivery/04-migration-and-sync/03-object-selection-and-renaming.md#选择转换规则)进行配置。命令行配置说明如下：
 
   ```shell
   1.AddTag，为表添加 TAG。设置示例：-T add-tag:<tag1>=<value1>。
@@ -650,7 +650,7 @@ taosx run -f "taos+ws://root:taosdata@localhost:6041/test?query=select * from te
 - **CPU**：`maxCpuPercent` 是占空比式的反馈控制，超过高水位后暂停数据面写入，低于 `cpuResumePercent` 后恢复；暂停同样受 `maxPauseSecs` 约束。`maxCpuCores` 只调整 tokio 运行时 worker 数，不能替代 CPU 使用率上限。
 - **生效范围**：每个 taosX 进程独立生效；`taosx serve`、`taosx run` 和 `taosx-agent` 分别读取自己的配置文件。修改 `[resource]` 或 cgroup 限制后需重启进程生效。
 
-资源限制的编排建议、指标和限制说明请参考 [资源占用控制](../../08-data-ingest-and-delivery/06-resource-control.md)。taosX-Agent 的相同配置见 [taosX-Agent 配置参考](./07-taosx-agent/01-configuration.md#资源限制)。
+资源限制的编排建议、指标和限制说明请参考 [资源占用控制](../../08-data-ingest-and-delivery/08-operations/05-tuning-and-resources.md)。taosX-Agent 的相同配置见 [taosX-Agent 配置参考](07-taosx-agent/01-configuration.md#资源限制)。
 
 ### 启动
 

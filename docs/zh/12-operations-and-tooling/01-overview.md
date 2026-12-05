@@ -11,10 +11,10 @@ toc_max_heading_level: 4
 
 本章内容导航：
 
-- [运维指南](./02-operations/index.md)：容量与网络规划、安装升级、集群部署、维护与监控、可视化管理、多级存储、备份恢复、高可用与故障分析。
-- [产品组件](./03-components/index.md)：`taosd` / `taosc` / `taosAdapter` / `taosExplorer` / `taosKeeper` / `taosX` 等配置与行为参考。
-- [工具](./04-tools/index.md)：`taos` shell、taosgen、taosdump、taosBenchmark 及巡检工具。
-- [支持的平台](./05-supported-platforms.md)：服务端、客户端与连接器支持的操作系统与架构。
+- [运维指南](02-operations/index.md)：容量与网络规划、安装升级、集群部署、维护与监控、可视化管理、多级存储、备份恢复、高可用与故障分析。
+- [产品组件](03-components/index.md)：`taosd` / `taosc` / `taosAdapter` / `taosExplorer` / `taosKeeper` / `taosX` 等配置与行为参考。
+- [工具](04-tools/index.md)：`taos` shell、taosgen、taosdump、taosBenchmark 及巡检工具。
+- [支持的平台](05-supported-platforms.md)：服务端、客户端与连接器支持的操作系统与架构。
 
 ## taosd
 

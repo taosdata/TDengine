@@ -27,30 +27,36 @@ import com.taosdata.flink.source.entity.SplitType;
 import com.taosdata.flink.source.entity.TimestampSplitInfo;
 import com.taosdata.jdbc.TSDBDriver;
 import com.taosdata.jdbc.tmq.ConsumerRecords;
+import com.taosdata.jdbc.tmq.ConsumerRecord;
+import com.taosdata.flink.source.entity.SourceRecords;
+import org.apache.flink.api.common.functions.MapFunction;
+import org.apache.flink.api.common.restartstrategy.RestartStrategies;
+import org.apache.flink.streaming.api.datastream.DataStream;
+import java.util.Iterator;
+import static org.apache.flink.streaming.api.CheckpointingMode.AT_LEAST_ONCE;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.core.execution.JobClient;
-import org.apache.flink.shaded.curator5.com.google.common.base.Strings;
+
 import org.apache.flink.streaming.api.datastream.DataStreamSource;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.TableResult;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.apache.flink.table.data.RowData;
-import org.junit.Assert;
+
 
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.text.SimpleDateFormat;
+import java.time.LocalDateTime;
 import java.time.Duration;
 
 import java.time.ZoneId;
 import java.util.Arrays;
-import java.util.List;
 import java.util.Properties;
 
-import javax.xml.transform.Source;
+
 
 import org.apache.flink.streaming.api.CheckpointingMode;
 
@@ -62,7 +68,7 @@ public class Main {
         Properties properties = new Properties();
         properties.setProperty(TSDBDriver.PROPERTY_KEY_ENABLE_AUTO_RECONNECT, "true");
         properties.setProperty(TSDBDriver.PROPERTY_KEY_CHARSET, "UTF-8");
-        properties.setProperty(TSDBDriver.PROPERTY_KEY_TIME_ZONE, "UTC-8");
+        properties.setProperty(TSDBDriver.PROPERTY_KEY_TIME_ZONE, "Asia/Shanghai");
         String insertQuery = "INSERT INTO " +
                 "power.d1001 USING power.meters TAGS('California.SanFrancisco', 1) " +
                 "VALUES " +
@@ -91,11 +97,10 @@ public class Main {
         try (Connection connection = DriverManager.getConnection(jdbcUrl, properties);
              Statement stmt = connection.createStatement()) {
 
-            stmt.executeUpdate("DROP TOPIC IF EXISTS topic_meters");
+            // CREATE without IF NOT EXISTS fails safely when the demo database already exists.
 
-            stmt.executeUpdate("DROP database IF EXISTS power");
             // create database
-            int rowsAffected = stmt.executeUpdate("CREATE DATABASE IF NOT EXISTS power vgroups 5");
+            int rowsAffected = stmt.executeUpdate("CREATE DATABASE power vgroups 2");
 
             stmt.executeUpdate("use power");
             // you can check rowsAffected here
@@ -111,9 +116,8 @@ public class Main {
             // you can check affectedRows here
             System.out.println("Successfully inserted " + affectedRows + " rows to power.meters.");
 
-            stmt.executeUpdate("DROP database IF EXISTS power_sink");
             // create database
-            stmt.executeUpdate("CREATE DATABASE IF NOT EXISTS power_sink vgroups 5");
+            stmt.executeUpdate("CREATE DATABASE power_sink vgroups 2");
 
             stmt.executeUpdate("use power_sink");
             // you can check rowsAffected here
@@ -137,29 +141,37 @@ public class Main {
     }
 
     public static void main(String[] args) throws Exception {
-        prepare();
-        if (args != null && args.length > 0 &&  args[0].equals("source")) {
-            testSource();
-        } else if (args != null && args.length > 0 && args[0].equals("table")) {
-            testTableToSink();
-        } else if (args != null && args.length > 0 && args[0].equals("cdc")) {
-            testCustomTypeCdc();
-        }else if (args != null && args.length > 0 && args[0].equals("table-cdc")) {
-            testCdcTableToSink();
+        if (args.length != 1) {
+            throw new IllegalArgumentException("Choose prepare, source, source-batch, source-custom, cdc, cdc-batch, cdc-custom, source-sink, cdc-sink, table or table-cdc");
+        }
+        Main example = new Main();
+        switch (args[0]) {
+            case "prepare": prepare(); break;
+            case "source": testSource(); break;
+            case "source-batch": example.testBatchSource(); break;
+            case "source-custom": example.testCustomTypeSource(); break;
+            case "cdc": example.testTDengineCdc(); break;
+            case "cdc-batch": example.testTDengineCdcBatch(); break;
+            case "cdc-custom": testCustomTypeCdc(); break;
+            case "source-sink": testRowDataToSink(); break;
+            case "cdc-sink": testCdcToSink(); break;
+            case "table": testTableToSink(); break;
+            case "table-cdc": testCdcTableToSink(); break;
+            default: throw new IllegalArgumentException("Unknown example: " + args[0]);
         }
     }
 
     static SourceSplitSql getTimeSplit() {
 // ANCHOR: time_interval
 SourceSplitSql splitSql = new SourceSplitSql();
-splitSql.setSql("select  ts, `current`, voltage, phase, groupid, location, tbname from meters")
+splitSql.setSql("select  ts, `current`, voltage, phase, location, groupid, tbname from meters")
 .setSplitType(SplitType.SPLIT_TYPE_TIMESTAMP)
 .setTimestampSplitInfo(new TimestampSplitInfo(
-        "2024-12-19 16:12:48.000",
-        "2024-12-19 19:12:48.000",
+        LocalDateTime.of(2024, 12, 19, 16, 12, 48),
+        LocalDateTime.of(2024, 12, 19, 19, 12, 48),
         "ts",
         Duration.ofHours(1),
-        new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS"),
+
         ZoneId.of("Asia/Shanghai")));
 // ANCHOR_END: time_interval  
 return splitSql;   
@@ -168,54 +180,54 @@ return splitSql;
     static SourceSplitSql getTagSplit() throws Exception {
 // ANCHOR: tag_split        
 SourceSplitSql splitSql = new SourceSplitSql();
-splitSql.setSql("select  ts, current, voltage, phase, groupid, location from meters where voltage > 100")
-        .setTagList(Arrays.asList("groupid >100 and location = 'Shanghai'", 
-            "groupid >50 and groupid < 100 and location = 'Guangzhou'", 
-            "groupid >0 and groupid < 50 and location = 'Beijing'"))
+splitSql.setSql("select  ts, `current`, voltage, phase, location, groupid from meters where voltage > 100")
+        .setTagList(Arrays.asList("groupid = 1", "groupid = 2"))
         .setSplitType(SplitType.SPLIT_TYPE_TAG);                     
 // ANCHOR_END: tag_split 
 return splitSql;
     }
 
-    static SourceSplitSql getTableSqlit() {
+    static SourceSplitSql getTableSplit() {
 // ANCHOR: table_split          
 SourceSplitSql splitSql = new SourceSplitSql();
-splitSql.setSelect("ts, current, voltage, phase, groupid, location")
+splitSql.setSelect("ts, `current`, voltage, phase, location, groupid")
         .setTableList(Arrays.asList("d1001", "d1002"))
         .setOther("order by ts limit 100")
         .setSplitType(SplitType.SPLIT_TYPE_TABLE);
 // ANCHOR_END: table_split  
+        return splitSql;
     }
 
     //ANCHOR: source_test
     static void testSource() throws Exception {
         Properties connProps = new Properties();
         connProps.setProperty(TDengineConfigParams.PROPERTY_KEY_ENABLE_AUTO_RECONNECT, "true");
-        connProps.setProperty(TDengineConfigParams.PROPERTY_KEY_TIME_ZONE, "UTC-8");
+        connProps.setProperty(TDengineConfigParams.PROPERTY_KEY_TIME_ZONE, "Asia/Shanghai");
         connProps.setProperty(TDengineConfigParams.VALUE_DESERIALIZER, "RowData");
         connProps.setProperty(TDengineConfigParams.TD_JDBC_URL, "jdbc:TAOS-WS://localhost:6041/power?user=root&password=taosdata");
         StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
         env.setParallelism(3);
 
-        splitSql.setSql("select  ts, `current`, voltage, phase, groupid, location, tbname from meters")
+        SourceSplitSql splitSql = new SourceSplitSql();
+        splitSql.setSql("select  ts, `current`, voltage, phase, location, groupid, tbname from meters")
             .setSplitType(SplitType.SPLIT_TYPE_TIMESTAMP)
             .setTimestampSplitInfo(new TimestampSplitInfo(
-            "2024-12-19 16:12:48.000",
-            "2024-12-19 19:12:48.000",
+            LocalDateTime.of(2024, 12, 19, 16, 12, 48),
+            LocalDateTime.of(2024, 12, 19, 19, 12, 48),
             "ts",
             Duration.ofHours(1),
-            new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS"),
+
             ZoneId.of("Asia/Shanghai")));
 
-        TDengineSource<RowData> source = new TDengineSource<>(connProps, sql, RowData.class);
+        TDengineSource<RowData> source = new TDengineSource<>(connProps, splitSql, RowData.class);
         DataStreamSource<RowData> input = env.fromSource(source, WatermarkStrategy.noWatermarks(), "tdengine-source");
         DataStream<String> resultStream = input.map((MapFunction<RowData, String>) rowData -> {
             StringBuilder sb = new StringBuilder();
-            sb.append("ts: " + rowData.getTimestamp(0, 0) +
+            sb.append("ts: " + rowData.getTimestamp(0, 5) +
                     ", current: " + rowData.getFloat(1) +
                     ", voltage: " + rowData.getInt(2) +
                     ", phase: " + rowData.getFloat(3) +
-                    ", location: " + rowData.getString(4).toString());
+                    ", location: " + rowData.getString(4));
             sb.append("\n");
             return sb.toString();
         });
@@ -230,19 +242,19 @@ splitSql.setSelect("ts, current, voltage, phase, groupid, location")
         System.out.println("testTDengineSourceByTimeSplit start!");
         Properties connProps = new Properties();
         connProps.setProperty(TSDBDriver.PROPERTY_KEY_ENABLE_AUTO_RECONNECT, "true");
-        connProps.setProperty(TSDBDriver.PROPERTY_KEY_TIME_ZONE, "UTC-8");
-        connProps.setProperty(TDengineConfigParams.VALUE_DESERIALIZER, "com.taosdata.flink.entity.ResultSourceDeserialization");
+        connProps.setProperty(TSDBDriver.PROPERTY_KEY_TIME_ZONE, "Asia/Shanghai");
+        connProps.setProperty(TDengineConfigParams.VALUE_DESERIALIZER, "com.taosdata.flink.example.ResultSourceDeserialization");
         connProps.setProperty(TDengineConfigParams.TD_JDBC_URL, "jdbc:TAOS-WS://localhost:6041/power?user=root&password=taosdata");
         SourceSplitSql splitSql = new SourceSplitSql();
-        splitSql.setSql("select  ts, `current`, voltage, phase, groupid, location, tbname from meters")
+        splitSql.setSql("select  ts, `current`, voltage, phase, location, groupid, tbname from meters")
                 .setSplitType(SplitType.SPLIT_TYPE_TIMESTAMP)
                 //按照时间分片
                 .setTimestampSplitInfo(new TimestampSplitInfo(
-                        "2024-12-19 16:12:48.000",
-                        "2024-12-19 19:12:48.000",
+                        LocalDateTime.of(2024, 12, 19, 16, 12, 48),
+                        LocalDateTime.of(2024, 12, 19, 19, 12, 48),
                         "ts",
                         Duration.ofHours(1),
-                        new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS"),
+
                         ZoneId.of("Asia/Shanghai")));
 
         StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
@@ -259,7 +271,6 @@ splitSql.setSelect("ts, current, voltage, phase, groupid, location")
                     ", location" + rowData.getLocation() +
                     ", tbname: " + rowData.getTbname());
             sb.append("\n");
-            totalVoltage.addAndGet(rowData.getVoltage());
             return sb.toString();
         });
         resultStream.print();
@@ -268,10 +279,11 @@ splitSql.setSelect("ts, current, voltage, phase, groupid, location")
     //ANCHOR_END: source_custom_type_test
 
     //ANCHOR: source_batch_test
+    @SuppressWarnings("unchecked")
     void testBatchSource() throws Exception {
         Properties connProps = new Properties();
         connProps.setProperty(TDengineConfigParams.PROPERTY_KEY_ENABLE_AUTO_RECONNECT, "true");
-        connProps.setProperty(TDengineConfigParams.PROPERTY_KEY_TIME_ZONE, "UTC-8");
+        connProps.setProperty(TDengineConfigParams.PROPERTY_KEY_TIME_ZONE, "Asia/Shanghai");
         connProps.setProperty(TDengineConfigParams.VALUE_DESERIALIZER, "RowData");
         connProps.setProperty(TDengineConfigParams.TD_BATCH_MODE, "true");
         connProps.setProperty(TDengineConfigParams.TD_JDBC_URL, "jdbc:TAOS-WS://localhost:6041/power?user=root&password=taosdata");
@@ -285,14 +297,13 @@ splitSql.setSelect("ts, current, voltage, phase, groupid, location")
             StringBuilder sb = new StringBuilder();
             Iterator<RowData> iterator = records.iterator();
             while (iterator.hasNext()) {
-                GenericRowData row = (GenericRowData) iterator.next();
-                sb.append("ts: " + row.getTimestamp(0, 0) +
+                RowData row = iterator.next();
+                sb.append("ts: " + row.getTimestamp(0, 5) +
                         ", current: " + row.getFloat(1) +
                         ", voltage: " + row.getInt(2) +
                         ", phase: " + row.getFloat(3) +
-                        ", location: " + rowData.getString(4).toString());
+                        ", tbname: " + row.getString(4));
                 sb.append("\n");
-                totalVoltage.addAndGet(row.getInt(2));
             }
             return sb.toString();
         });
@@ -324,24 +335,24 @@ splitSql.setSelect("ts, current, voltage, phase, groupid, location")
         DataStreamSource<RowData> input = env.fromSource(tdengineSource, WatermarkStrategy.noWatermarks(), "tdengine-source");
         DataStream<String> resultStream = input.map((MapFunction<RowData, String>) rowData -> {
             StringBuilder sb = new StringBuilder();
-            sb.append("tsxx: " + rowData.getTimestamp(0, 0) +
+            sb.append("tsxx: " + rowData.getTimestamp(0, 5) +
                     ", current: " + rowData.getFloat(1) +
                     ", voltage: " + rowData.getInt(2) +
                     ", phase: " + rowData.getFloat(3) +
-                    ", location: " + rowData.getString(4).toString());
+                    ", location: " + rowData.getString(4));
             sb.append("\n");
-            totalVoltage.addAndGet(rowData.getInt(2));
             return sb.toString();
         });
         resultStream.print();
         JobClient jobClient = env.executeAsync("Flink test cdc Example");
-        Thread.sleep(5000L);
+        Thread.sleep(45000L);
         // The task submitted by Flink UI cannot be cancel and needs to be stopped on the UI page.
         jobClient.cancel().get();
     }
     //ANCHOR_END: cdc_source
 
     //ANCHOR: cdc_batch_source
+    @SuppressWarnings("unchecked")
     void testTDengineCdcBatch() throws Exception {
         StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
         env.setParallelism(3);
@@ -365,14 +376,13 @@ splitSql.setSelect("ts, current, voltage, phase, groupid, location")
             Iterator<ConsumerRecord<RowData>> iterator = records.iterator();
             StringBuilder sb = new StringBuilder();
             while (iterator.hasNext()) {
-                GenericRowData row = (GenericRowData) iterator.next().value();
-                sb.append("tsxx: " + row.getTimestamp(0, 0) +
+                RowData row = iterator.next().value();
+                sb.append("tsxx: " + row.getTimestamp(0, 5) +
                         ", current: " + row.getFloat(1) +
                         ", voltage: " + row.getInt(2) +
                         ", phase: " + row.getFloat(3) +
-                        ", location: " + rowData.getString(4).toString());
+                        ", location: " + row.getString(4));
                 sb.append("\n");
-                totalVoltage.addAndGet(row.getInt(2));
             }
             return sb.toString();
 
@@ -380,7 +390,7 @@ splitSql.setSelect("ts, current, voltage, phase, groupid, location")
 
         resultStream.print();
         JobClient jobClient = env.executeAsync("Flink test cdc Example");
-        Thread.sleep(5000L);
+        Thread.sleep(45000L);
         jobClient.cancel().get();
     }
     //ANCHOR_END: cdc_batch_source
@@ -402,7 +412,7 @@ splitSql.setSelect("ts, current, voltage, phase, groupid, location")
         config.setProperty(TDengineCdcParams.GROUP_ID, "group_1");
         config.setProperty(TDengineCdcParams.CONNECT_USER, "root");
         config.setProperty(TDengineCdcParams.CONNECT_PASS, "taosdata");
-        config.setProperty(TDengineCdcParams.VALUE_DESERIALIZER, "com.taosdata.flink.entity.ResultDeserializer");
+        config.setProperty(TDengineCdcParams.VALUE_DESERIALIZER, "com.taosdata.flink.example.ResultDeserializer");
         config.setProperty(TDengineCdcParams.VALUE_DESERIALIZER_ENCODING, "UTF-8");
         TDengineCdcSource<ResultBean> tdengineSource = new TDengineCdcSource<>("topic_meters", config, ResultBean.class);
         DataStreamSource<ResultBean> input = env.fromSource(tdengineSource, WatermarkStrategy.noWatermarks(), "tdengine-source");
@@ -416,12 +426,11 @@ splitSql.setSelect("ts, current, voltage, phase, groupid, location")
                     ", location" + rowData.getLocation() +
                     ", tbname: " + rowData.getTbname());
             sb.append("\n");
-            totalVoltage.addAndGet(rowData.getVoltage());
             return sb.toString();
         });
         resultStream.print();
         JobClient jobClient = env.executeAsync("Flink test cdc Example");
-        Thread.sleep(5000L);
+        Thread.sleep(45000L);
         jobClient.cancel().get();
     }
     //ANCHOR_END: cdc_custom_type_test
@@ -431,7 +440,7 @@ splitSql.setSelect("ts, current, voltage, phase, groupid, location")
         Properties connProps = new Properties();
         connProps.setProperty(TDengineConfigParams.VALUE_DESERIALIZER, "RowData");
         connProps.setProperty(TDengineConfigParams.TD_JDBC_URL, "jdbc:TAOS-WS://localhost:6041/power?user=root&password=taosdata");
-        SourceSplitSql sql = new SourceSplitSql("select ts, `current`, voltage, phase, tbname from meters");
+        SourceSplitSql sql = new SourceSplitSql("select ts, `current`, voltage, phase, location, groupid, tbname from meters");
         StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
         env.setParallelism(1);
         env.enableCheckpointing(1000, CheckpointingMode.AT_LEAST_ONCE);
@@ -440,14 +449,14 @@ splitSql.setSelect("ts, current, voltage, phase, groupid, location")
         Properties sinkProps = new Properties();
         sinkProps.setProperty(TDengineConfigParams.VALUE_DESERIALIZER, "RowData");
         sinkProps.setProperty(TDengineConfigParams.TD_SOURCE_TYPE, "tdengine_source");
-        sinkProps.setProperty(TDengineConfigParams.TD_DATABASE_NAME, "power_sink");
+        sinkProps.setProperty(TDengineConfigParams.PROPERTY_KEY_DBNAME, "power_sink");
         sinkProps.setProperty(TDengineConfigParams.TD_SUPERTABLE_NAME, "sink_meters");
         sinkProps.setProperty(TDengineConfigParams.TD_JDBC_URL, "jdbc:TAOS-WS://localhost:6041/power_sink?user=root&password=taosdata");
         sinkProps.setProperty(TDengineConfigParams.TD_BATCH_SIZE, "2000");
 
         // Arrays.asList The list of target table field names needs to be consistent with the data order
         TDengineSink<RowData> sink = new TDengineSink<>(sinkProps, 
-            Arrays.asList("ts", "current", "voltage", "phase", "groupid", "location", "tbname"));
+            Arrays.asList("ts", "current", "voltage", "phase", "location", "groupid", "tbname"));
         
         input.sinkTo(sink);
         env.execute("flink tdengine source");
@@ -477,9 +486,9 @@ splitSql.setSelect("ts, current, voltage, phase, groupid, location")
 
         Properties sinkProps = new Properties();
         sinkProps.setProperty(TSDBDriver.PROPERTY_KEY_ENABLE_AUTO_RECONNECT, "true");
-        sinkProps.setProperty(TSDBDriver.PROPERTY_KEY_TIME_ZONE, "UTC-8");
+        sinkProps.setProperty(TSDBDriver.PROPERTY_KEY_TIME_ZONE, "Asia/Shanghai");
         sinkProps.setProperty(TDengineConfigParams.VALUE_DESERIALIZER, "RowData");
-        sinkProps.setProperty(TDengineConfigParams.TD_DATABASE_NAME, "power_sink");
+        sinkProps.setProperty(TDengineConfigParams.PROPERTY_KEY_DBNAME, "power_sink");
         sinkProps.setProperty(TDengineConfigParams.TD_SUPERTABLE_NAME, "sink_meters");
         sinkProps.setProperty(TDengineConfigParams.TD_JDBC_URL, "jdbc:TAOS-WS://localhost:6041/power?user=root&password=taosdata");
         sinkProps.setProperty(TDengineConfigParams.TD_BATCH_SIZE, "2000");
@@ -487,7 +496,7 @@ splitSql.setSelect("ts, current, voltage, phase, groupid, location")
         TDengineSink<RowData> sink = new TDengineSink<>(sinkProps, Arrays.asList("ts", "current", "voltage", "phase", "location", "groupid", "tbname"));
         input.sinkTo(sink);
         JobClient jobClient = env.executeAsync("Flink test cdc Example");
-        Thread.sleep(6000L);
+        Thread.sleep(45000L);
         jobClient.cancel().get();
         System.out.println("testTDengineCdcToTdSink finish!");
     }
@@ -513,7 +522,7 @@ splitSql.setSelect("ts, current, voltage, phase, groupid, location")
                 "  'connector' = 'tdengine-connector'," +
                 "  'td.jdbc.url' = 'jdbc:TAOS-WS://localhost:6041/power?user=root&password=taosdata'," +
                 "  'td.jdbc.mode' = 'source'," +
-                "  'table-name' = 'meters'," +
+                "  'table.name' = 'meters'," +
                 "  'scan.query' = 'SELECT ts, `current`, voltage, phase, location, groupid, tbname FROM `meters`'" +
                 ")";
 
@@ -587,7 +596,7 @@ splitSql.setSelect("ts, current, voltage, phase, groupid, location")
 
         TableResult tableResult = tableEnv.executeSql("INSERT INTO sink_meters SELECT ts, `current`, voltage, phase, location, groupid, tbname FROM `meters`");
 
-        Thread.sleep(5000L);
+        Thread.sleep(45000L);
         tableResult.getJobClient().get().cancel().get();
     }
     //ANCHOR_END: cdc_table

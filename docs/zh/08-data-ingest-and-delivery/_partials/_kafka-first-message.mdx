@@ -1,0 +1,23 @@
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
+使用本页的 Docker 环境时，在 Docker 主机上发送第一条消息，不用另装 Kafka 命令行工具：
+
+<Tabs groupId="operating-system">
+<TabItem value="linux" label="Linux">
+
+```bash
+printf '%s\n' '{"device":"d001","ts":1795132800000,"temperature":23.5}' | docker exec -i taosx-kafka-demo /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:29092 --topic taosx_quickstart
+```
+
+</TabItem>
+<TabItem value="windows" label="Windows">
+
+```powershell
+'{"device":"d001","ts":1795132800000,"temperature":23.5}' | docker exec -i taosx-kafka-demo /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:29092 --topic taosx_quickstart
+```
+
+</TabItem>
+</Tabs>
+
+命令报错时，先处理容器、主题或连接问题；没有报错，也要用后续的目标查询确认数据已入库。使用现有 Kafka 时，由有写入权限的生产者向选定的测试主题发送相同消息，并加载该环境的认证配置，不要使用 Docker 内部地址。

@@ -1,0 +1,9 @@
+{
+  "label": "Industrial ingestion",
+  "position": 6,
+  "collapsed": true,
+  "link": {
+    "type": "doc",
+    "id": "index"
+  }
+}

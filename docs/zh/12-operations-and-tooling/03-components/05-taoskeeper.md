@@ -74,6 +74,10 @@ taosKeeper 支持用 `taoskeeper -c <keeper config file>` 命令来指定配置�
 若不指定配置文件，taosKeeper 会使用默认配置文件，其路径为：`/etc/taos/taoskeeper.toml` 。
 若既不指定 taosKeeper 配置文件，且 `/etc/taos/taoskeeper.toml` 也不存在，将使用默认配置。
 
+:::note
+如果修改了此处配置的数据库用户密码，请同步修改 `[tdengine]` 的 `username` 和 `password`（或命令行的 `--tdengine.username` / `--tdengine.password`），然后重启 taosKeeper。否则 taosKeeper 无法写入监控数据，Explorer 监控页会出现数据缺失。完整的检查清单见 [修改密码的影响与操作](../../05-tdengine-sql/07-user-and-privilege/03-password-change-impact.md)。
+:::
+
 **下面是配置文件的示例**：
 
 ```toml

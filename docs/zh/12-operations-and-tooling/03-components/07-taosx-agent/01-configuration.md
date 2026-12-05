@@ -10,7 +10,7 @@ taosX-Agent 的配置文件默认路径为 `/etc/taos/agent.toml`（Linux）或 
 
 | 参数 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `endpoint` | 是 | — | taosX 的 gRPC 服务地址，如 `http://localhost:6055`。可填写多个地址，以英文逗号分隔，详见 [高可用](./03-high-availability.md) |
+| `endpoint` | 是 | — | taosX 的 gRPC 服务地址，如 `http://localhost:6055`。可填写多个地址，以英文逗号分隔，详见 [高可用](03-high-availability.md) |
 | `token` | 是 | — | 在 taosExplorer 中创建 Agent 时生成的 Token |
 | `instanceId` | 否 | — | Agent 实例 ID。同一台机器部署多个 Agent 实例时，必须保证各实例 ID 唯一 |
 | `compression` | 否 | `false` | 是否开启 Agent 与 taosX 之间的通信数据压缩 |
@@ -53,7 +53,7 @@ systemctl restart taosx-agent
 - 交付超时只针对已发送、尚未确认的数据。数据源长时间没有新数据时，不会触发超时。
 - TDengine 写入较慢，或配置了 [资源限制](#资源限制) 时，建议适当调大 `TAOSX_AGENT_DELIVERY_TIMEOUT_SECS`。
 
-交付超时或网络中断时，taosX-Agent 保留未确认的数据并自动重连；认证失败、配置错误等无法自动恢复的错误会停止任务。各类情况的处理方式详见 [存储转发](./02-store-and-forward.md#确认与失败处理)。
+交付超时或网络中断时，taosX-Agent 保留未确认的数据并自动重连；认证失败、配置错误等无法自动恢复的错误会停止任务。各类情况的处理方式详见 [存储转发](02-store-and-forward.md#确认与失败处理)。
 
 ## 资源限制
 
@@ -71,7 +71,7 @@ Agent 可以使用与 taosX 相同的 `[resource]` 配置，限制本进程及�
 | `resource.cgroupPath` | 否 | — | 可选的 cgroup 目录；默认从 `/proc/self/cgroup` 解析 |
 | `resource.cpuPriority` | 否 | `0` | Linux 可选 nice 值 `1` 到 `19`；其他平台告警并忽略 |
 
-资源和数据平面行为的完整说明见 [资源占用控制](../../../08-data-ingest-and-delivery/06-resource-control.md)。Agent 不导出 `resource_*` 指标，也不提供本地 metrics 接口；可通过 Agent 日志观察 `resource ... armed`、暂停/恢复和 max-pause 事件。连接器子进程指标使用其连接 endpoint 的真实 `taosx_id`。
+资源和数据平面行为的完整说明见 [资源占用控制](../../../08-data-ingest-and-delivery/08-operations/05-tuning-and-resources.md)。Agent 不导出 `resource_*` 指标，也不提供本地 metrics 接口；可通过 Agent 日志观察 `resource ... armed`、暂停/恢复和 max-pause 事件。连接器子进程指标使用其连接 endpoint 的真实 `taosx_id`。
 
 ## 客户端端口范围
 

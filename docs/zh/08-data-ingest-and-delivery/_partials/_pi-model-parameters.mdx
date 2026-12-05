@@ -1,0 +1,52 @@
+import Link from '@docusaurus/Link';
+
+## 34. PI 模型与筛选参数 {#pi-模型与筛选参数}
+
+下面 19 个名称包含实际列出的前缀和别名，不是完整的 PI 参数；[连接与运行](../09-reference/03-dsn-and-parameters.md#pi-runtime-options) 另行列出，CSV 块、变量和实际映射操作见 [PI 模型配置文件](../03-data-ingestion/06-industrial/03-pi/03-models.md)。
+
+`single-column.` 和 `multi-column.` 前缀不会按当前模型自动隔离；同一组按已定义的顺序取第一个存在的值，不会把多组条件求交集。空值也可能挡住后面的窄范围设置；首次下载前要显式收窄，并检查匹配的对象。
+
+### 34.1 模型与扫描 {#模型与扫描}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="pi-model-model" /> `model`<br />single-column 或 multi-column，区分大小写，不去除首尾空白 | 扫描两键都缺省时为 single-column；正式采集与模型文件校验无默认<br />单位：无 | 正式采集及模型文件校验须提供本键或 only-choose-one$；选择默认模型扫描方式及正式模型文件的解析方式 | 优先于 only-choose-one$；本键存在但为空或非法时，不会回退到别名。single-column 按 Point 建子表，multi-column 按 AF 元素组织多列；多列所需的 AF 连接和系统设置要另行确认。扫描只允许非 AF 单列、AF 单列和 AF 多列三种组合，其他组合不支持，也不依赖自动修正。扫描时省略模型可以采用单列，不代表省略后正式任务能启动；模型文件内容必须和所选方式一致。 |
+| <Link id="pi-model-only-choose-one-dollar" /> `only-choose-one$`<br />model 的字符串别名；single-column 或 multi-column，区分大小写，不去除首尾空白 | 无单独默认；扫描两键都缺省时为单列，正式采集与模型文件校验仍须指定模型<br />单位：无 | model 缺省时，正式采集及模型文件校验必需；model 缺省时选择扫描及正式模型方式 | 键名末尾的 $ 是名称的一部分，不能省略，也不是需要展开的模板变量。model 已存在时忽略本键；不要用两个键配置不同的模型。空字符串不是有效的模型值，不要用扫描时的单列默认值推断正式任务的缺省行为。这个名称是 DSN 查询键，不是独立的 CLI 开关；完整 DSN 要按所用 shell 正确引用。 |
+| <Link id="pi-model-system-configuration" /> `system_configuration`<br />系统选择字符串，区分大小写，不去除首尾空白 | 缺省、空字符串或其他非匹配值都按非 AF 扫描判断<br />单位：无 | AF 单列或多列扫描须提供精确的 AF 系统选择值；默认模型下载及自动发现时选择 Archive 或 AF 扫描 | 只有精确值 PI Data Archive and Asset Framework (AF) Server 才选择 AF 扫描；拼写、大小写或空白有误时不会自动纠正，也不保证会作为非法枚举被拒绝。非 AF 只支持单列扫描，不能只把 model 改成 multi-column。这个键不是 AF 系统名，不能替代 PISystemName 或 AF 数据库路径；正式模型文件的解析方式由模型选择决定，系统选择正确也不能证明实际的 AF 连接可用。 |
+
+### 34.2 对象筛选 {#对象筛选}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="pi-model-filter-point" /> `filter_point`<br />Point 名称模式字符串，不去除首尾空白 | 未设置；Archive 单列最终无 Point 条件时使用 *<br />单位：无 | 否；首次接入应显式限定已批准的小范围；Archive 单列的默认模型扫描及可重放发现规则 | 按 Point 名称选择对象，支持名称通配符，不是路径、正则或入库记录的表达式。通用筛选值选择 point 种类时会覆盖本键；选中的空字符串会扩大为 *，纯空白不会自动清空。AF 扫描不用本键代替元素、路径或模板选择。固定的正式采集依赖模型中的 Point 映射，不会因为补填这个键就重新裁剪已有文件；启用自动新增还要审核保存规则。 |
+| <Link id="pi-model-filter-element" /> `filter_element`<br />AF 元素名称或父路径加名称模式字符串，不去除首尾空白 | 未设置；如果本键被选中且为空字符串，按 * 扫描元素<br />单位：无 | 否；首次接入应显式限定已批准的小范围；AF 单列或多列的默认模型扫描及可重放发现规则 | AF 的直接条件按 element、path、template 的存在顺序选择一个，不求交集；空的 element 也会遮住后面范围更窄的 path。通用值选择 element 种类时会覆盖本键。不带反斜杠时按名称查找；带反斜杠时，以最后一个分隔符区分精确父路径和名称模式，路径范围只返回叶子元素。多列命中一个带模板的元素时，仍可能按模板采集全部实例；正式范围要结合模型和独立元素设置来验收。 |
+| <Link id="pi-model-filter-path" /> `filter_path`<br />相对 AF 数据库根的完整路径通配模式字符串，不去除首尾空白 | 未设置；如果本键被选中且为空字符串，按 * 扫描全部叶子元素<br />单位：无 | 否；首次接入应显式限定已批准的小范围；AF 扫描在没有 element 条件时选择路径；自动发现重放相应规则 | 路径不包含 AF Server 和数据库前缀；* 可以跨层级，? 匹配一个字符，只返回叶子元素。末尾的反斜杠仍是模式的一部分，不按 element 的省略名称规则展开。element 条件优先于本键，本键优先于 template；通用 path 值可以覆盖本键，但不会消除已有的 element 条件。大小写由专门的路径选项控制。筛选的命中数不能代替多列模板初始化和正式目标清单的范围验收。 |
+| <Link id="pi-model-filter-template" /> `filter_template`<br />AF 模板名称模式字符串，不去除首尾空白 | 未设置；AF 无其他有效选择时默认以 * 扫描模板<br />单位：无 | 否；首次接入应显式限定已批准的小范围；AF 默认模型扫描及发现，且没有更优先的 element 或 path 条件 | 按模板名称选择，不是模板内的元素名单；通用值选择 template 种类时会覆盖本键。模板可能包含多个实例，要审核全部获准的实例和属性，不能因为下载文件里的映射行较少就限制正式初始化的范围。多列模板筛选不能和 ignore_template=true 同用。固定的正式任务按模型中的模板和映射运行，不会用本键重新筛掉模板的其他实例。 |
+
+### 34.3 筛选别名 {#筛选别名}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="pi-model-filter-value" /> `filter_value`<br />通用名称或路径模式字符串，不去除首尾空白 | 未设置；最终无条件时 Archive 为全部 Point，AF 通常为全部模板<br />单位：无 | 否；首次接入应显式限定范围而非依赖缺省；默认模型扫描及自动发现的通用筛选值 | 取值顺序为 filter_value、single-column.filter_value、multi-column.filter_value，取第一个存在的项，与当前模型之间没有自动的前缀隔离。所选种类决定覆盖哪个直接筛选项，但 AF 仍按 element、path、template 的顺序选一个，不是把所有条件求交集。空字符串也会覆盖相应条件，最终扩大为 *；表单里省略空值也不代表安全的空结果，必须检查保存后的种类、规则和实际对象。固定采集不会据此重新裁剪模型。 |
+| <Link id="pi-model-single-column-dot-filter-value" /> `single-column.filter_value`<br />filter_value 的带前缀字符串别名，不去除首尾空白 | 无单独默认；最终缺省范围取决于扫描模式和有效筛选种类<br />单位：无 | 否；filter_value 缺省时，先于 multi-column.filter_value 取值 | 名称带 single-column，不代表只在单列模型中生效；当前选择多列时，只要无前缀的值缺省，本键仍可能被选中。空字符串不会回退到多列前缀的值，最终可能变成全范围 *。筛选种类按另一组独立的优先级选择，不保证与本键前缀配对；不要同时保存多套冲突的值，也不要把它当作正式模型的额外范围限制。 |
+| <Link id="pi-model-multi-column-dot-filter-value" /> `multi-column.filter_value`<br />filter_value 的带前缀字符串别名，不去除首尾空白 | 无单独默认；最终缺省范围取决于扫描模式和有效筛选种类<br />单位：无 | 否；filter_value 和 single-column.filter_value 都缺省时 | 优先级不会因为选择多列而提高；前面的空值或其他模型前缀的值仍会遮住本键。选中的值按独立选择的筛选种类使用，不保证与 multi-column 前缀的种类配对，也不构成多个条件的交集。空字符串最终可能扩大为 *，固定的正式采集仍要审核实际的模型和模板范围。 |
+| <Link id="pi-model-filter-value-unit" /> `filter_value_unit`<br />筛选种类字符串：精确小写 point、element、path 或 template；不去除首尾空白 | 种类键全部缺省且有通用值时，Archive 默认 point、AF 默认 template；AF 无条件通常回退全部模板<br />单位：无；不是工程单位或时间单位 | 否；使用通用值时建议明确设置适合当前系统的种类；选择通用筛选值所覆盖的对象种类，并参与 AF 无值时的范围回退 | 六项依次为 filter_value_unit、single-column.filter_value_unit、multi-column.filter_value_unit、filter_value_type、single-column.filter_value_type、multi-column.filter_value_type，第一个存在的值生效，与当前模型和所选值的前缀不会自动配对。空白、大小写错误或未知种类不保证报错，可能忽略通用值，回退到其他条件或全部模板。只有种类而没有值时，element 或 path 仍会选择对应的全范围 *；不要把未填值理解为不采集。 |
+| <Link id="pi-model-single-column-dot-filter-value-unit" /> `single-column.filter_value_unit`<br />筛选种类别名；精确小写 point、element、path 或 template，不去除首尾空白 | 无单独默认；遵循 filter_value_unit 的模式缺省和范围回退<br />单位：无；不是工程单位 | 否；filter_value_unit 缺省时，先于其余带前缀 unit 和全部 type 名称 | 不会因为前缀是 single-column 就只在单列中生效，也不要求与单列前缀的值配套。本项优先于 multi-column.filter_value_unit 和三项 filter_value_type；空值或非法值不会回退到它们。种类必须和实际系统匹配，AF 不能用 point 代替元素筛选；错误配置可能扩大范围，必须重新预览或下载小范围模型确认。 |
+| <Link id="pi-model-multi-column-dot-filter-value-unit" /> `multi-column.filter_value_unit`<br />筛选种类别名；精确小写 point、element、path 或 template，不去除首尾空白 | 无单独默认；遵循 filter_value_unit 的模式缺省和范围回退<br />单位：无；不是工程单位 | 否；前两项 unit 名称都缺省时，仍先于全部 type 名称 | 单列任务也可能选中本键，多列任务也不保证优先采用它。选择值和种类的优先级相互独立，不能靠前缀防止其他模型残留的配置影响扫描。空字符串、大小写错误或未知值不会自动改用 type 别名，也不保证会被安全拒绝；没有值时，element 或 path 可能形成全范围扫描。 |
+| <Link id="pi-model-filter-value-type" /> `filter_value_type`<br />筛选种类别名；精确小写 point、element、path 或 template，不去除首尾空白 | 无单独默认；遵循 filter_value_unit 的模式缺省和范围回退<br />单位：无；不是 PI 或目标数据类型 | 否；三项 filter_value_unit 名称全部缺省时 | type 表示按 Point、元素、路径或模板筛选，不是 DOUBLE、FLOAT 等数据类型，也不是列映射转换。任何一个 unit 名称存在时都会优先于本键，包括带其他模型前缀的值；空值也不会触发别名回退。不要混填多组种类，错误或缺失的有效条件可能落到全范围扫描，必须检查实际匹配的对象。 |
+| <Link id="pi-model-single-column-dot-filter-value-type" /> `single-column.filter_value_type`<br />带前缀筛选种类别名；精确小写 point、element、path 或 template，不去除首尾空白 | 无单独默认；遵循 filter_value_unit 的模式缺省和范围回退<br />单位：无；不是数据类型 | 否；三项 unit 名称及 filter_value_type 都缺省时 | 只按固定优先级选择，不会由当前 model 自动启用或禁用；不能把 single-column 前缀当作隔离其他模型配置的边界。它只指定筛选种类，不改变源值、列类型或模型文件结构。空值和未知值不保证报错，也不保证回退到多列前缀，要检查实际生效的规则，避免全范围扫描。 |
+| <Link id="pi-model-multi-column-dot-filter-value-type" /> `multi-column.filter_value_type`<br />带前缀筛选种类别名；精确小写 point、element、path 或 template，不去除首尾空白 | 无单独默认；遵循 filter_value_unit 的模式缺省和范围回退<br />单位：无；不是数据类型 | 否；三项 unit 名称、filter_value_type 和 single-column.filter_value_type 都缺省时 | 本项是六项种类名称中最后的候选项，不会因为选择多列而获得更高的优先级。它只决定对象筛选种类，不转换时序数据类型；值和种类不按前缀自动配对。前面的空值也能使本键失效，不要同时填多套别名，也不能用这些筛选键代替正式模型和模板全部实例的范围验收。 |
+
+### 34.4 模型文件 {#模型文件}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="pi-model-transform-config-file" /> `transform_config_file`<br />实际采集或目标处理主机可读取的模型 CSV 路径；可带前导 @ | 无默认<br />单位：无 | 正式目标侧模型处理需要此无前缀名称；模型文件校验、采集对象列表读取及正式目标模型处理 | 对象列表读取和文件校验按无前缀、single-column 前缀、multi-column 前缀的顺序取第一个存在的值，不按当前模型选择；正式目标侧只读取这个无前缀键，带前缀的名称不能作为完整的等价替代。只去掉前导 @ 后按文件读取，不接受内联 CSV、Base64 或远程 URL。校验入口会清理首尾空白，正式读取不统一处理；相对路径的基准也可能不同，优先使用明确可见的绝对路径。校验通过不能证明正式文件、表达式或采集范围都已经验收。 |
+| <Link id="pi-model-single-column-dot-transform-config-file" /> `single-column.transform_config_file`<br />模型文件路径的带前缀别名；可带前导 @，不是内联内容 | 无单独默认<br />单位：无 | 不能单独替代正式目标侧所需的 transform_config_file；对象列表读取及文件校验在 transform_config_file 缺省时使用 | 优先于 multi-column.transform_config_file，且不按当前模型隔离；无前缀键存在但为空时，不会回退到本键。文件校验和对象列表读取接受这个名称，不代表正式目标侧也接受；至少本地正式任务和本地自动发现初始化还需要无前缀的文件键。不要让两个入口读取不同的文件，确认实际路径、文件内容和模型方式一致后再启动。 |
+| <Link id="pi-model-multi-column-dot-transform-config-file" /> `multi-column.transform_config_file`<br />模型文件路径的带前缀别名；可带前导 @，不是内联内容 | 无单独默认<br />单位：无 | 不能单独替代正式目标侧所需的 transform_config_file；对象列表读取及文件校验在前两项文件名称都缺省时使用 | 选择多列不会让本键优先于无前缀或单列前缀的键，前面的空字符串也会阻止回退。它只在部分读取和校验入口作为候选，不能因为文件校验成功就宣称正式采集全链路都支持这个别名。正式目标侧需要无前缀的文件键；同时检查模型选择、元素 ID、模板和实际对象范围，不要依赖原始筛选条件重新裁剪文件或模板实例。 |
+
+### 34.5 模型生成与正式采集 {#模型生成与正式采集}
+
+扫描时的单列缺省值不能代替正式任务的模型配置。模型文件的三个名称也不能当作全链路等价的别名：正式采集使用明确的无前缀 `transform_config_file` 和实际执行主机可见的模型文件。校验通过不能证明正式进程能读取相同的路径，不要把模型文件当作内联数据或远程下载地址。
+
+下载规则用于查找对象，不会自动约束固定正式任务中模板初始化的全部实例。使用 [PI 数据集筛选](../03-data-ingestion/06-industrial/03-pi/02-filters.md) 检查最终的筛选、模板范围和两个对照对象，再按相同的 Point/元素、窗口和值/状态验收。

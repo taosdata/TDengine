@@ -1,0 +1,9 @@
+{
+  "label": "快速上手",
+  "position": 2,
+  "collapsed": true,
+  "link": {
+    "type": "doc",
+    "id": "index"
+  }
+}

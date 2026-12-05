@@ -1,0 +1,50 @@
+import Link from '@docusaurus/Link';
+
+## 20. InfluxDB 读取参数 {#influxdb-读取参数}
+
+下面的命名查询参数用于 `taosx run --from` 内的 InfluxDB 源 DSN，共 15 个键，区分大小写。本表不包括共用的性能、读取模式、健康监测、JVM 和目标写入参数，不是完整的插件参数清单。表单位置、窗口单位、前置条件和数据验收见 [InfluxDB](../03-data-ingestion/05-databases/08-influxdb.md)。
+
+地址使用 `influxdb://host:port` 或 `influxdb+https://host:port`，不写协议后缀时使用 HTTP。主机和端口必须明确提供，不会自动补成 8086；生产环境按源端的 HTTPS 和身份要求配置。1.x 的用户名密码可以写在地址的认证部分，也可以写在下表的查询键中；同名查询键存在时优先，即使为空也不回退。2.x 使用组织 ID 和 Token，不沿用 1.x 的用户名密码配置。
+
+### 20.1 连接与认证 {#连接与认证}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="influxdb-source-version" /> `version`<br />版本字符串 | 无<br />单位：无 | 是；连接源端 | 填写实际的源版本：1.7、1.8，或 2.0—2.7 之间的两段版本号，例如 1.8 或 2.7。不能填 1.x、2.x 或任意大版本。配置接受某个值，不代表该版本在发行支持矩阵内，也不能代替现场的认证验收。 |
+| <Link id="influxdb-source-username" /> `username`<br />用户名字符串 | 使用地址认证部分的用户名<br />单位：无 | 1.x 必须提供用户名；选择 1.7 或 1.8 | 由源管理员提供能读取目标数据库和保留策略的账户。查询键存在时优先于地址中的用户名，空值不会回退；不要在两个位置填写不同的身份。2.x 使用 orgId 和 token。 |
+| <Link id="influxdb-source-password" /> `password`<br />密码字符串 | 使用地址认证部分的密码<br />单位：无 | 1.x 必须提供密码；选择 1.7 或 1.8 | 与所选源账户配对；查询键存在时优先于地址的认证部分，即使为空也不回退。保留字符按 URL 规则编码，完整 DSN 要加 shell 引号；引号和编码都不能加密密码。 |
+| <Link id="influxdb-source-orgid" /> `orgId`<br />组织 ID 字符串 | 无<br />单位：无 | 2.x 必填；选择 2.0—2.7 | 填写源 InfluxDB 的组织 ID，可在 Organization → About 中核对；它不是组织的显示名称，也不是目标数据库名。不能改写成 org_id，空值不能代替有效身份。 |
+| <Link id="influxdb-source-token" /> `token`<br />令牌字符串 | 无<br />单位：无 | 2.x 必填；选择 2.0—2.7 | 由源管理员授予所选 Bucket 的读取权限；需要建立 DBRP 时，再另外确认变更权限。不要因为 Schema 或查询失败就直接改用管理 Token，提交日志前要脱敏。 |
+| <Link id="influxdb-source-adddbrp" /> `addDbrp`<br />布尔开关 | false<br />单位：无 | 否；需建立 InfluxQL DBRP 映射时 | 只有字符串 true 才开启。自动添加数据库和保留策略映射会改变源配置，先确认现有映射并取得源管理员授权；它不是首次只读接入的必选步骤。这一项不能替代 Bucket 的读权限。 |
+
+### 20.2 读取范围 {#读取范围}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="influxdb-source-bucket" /> `bucket`<br />对象名称字符串 | 无<br />单位：无 | 是；生成源读取任务 | 指定一个源对象。2.x 使用实际的 Bucket；1.x 以获取 Schema 时返回的数据库/保留策略对象为准。要保留返回的名称，不要填目标库名；与 orgId 和源身份一起验收。 |
+| <Link id="influxdb-source-measurements" /> `measurements`<br />逗号分隔的名称列表 | 所选 Bucket 内全部 Measurement<br />单位：无 | 首次验证显式指定一个；选择读取对象 | 例如 temperature,pressure，每项会去掉首尾空白和空项。空值或只有分隔符会扩大范围；找不到测试对象时，先核对 Schema 和权限，不要通过清空配置绕过。 |
+| <Link id="influxdb-source-begintime" /> `beginTime`<br />带时区的时间字符串 | 无<br />单位：秒级时间格式 | 是；启动与读取窗口计算 | 例如 2026-11-20T00:00:00Z 或 2026-11-20T08:00:00+08:00；DSN 中的加号按 URL 规则编码。使用已知有数据的起点，不要填只有日期、没有时区的时间或 Unix 整数。键名不能换成 begin_time 或 start。 |
+| <Link id="influxdb-source-endtime" /> `endTime`<br />带时区的时间字符串 | 不设置固定终点，继续读取<br />单位：秒级时间格式 | 有限范围验证时建议填写；读取窗口计算 | 格式同 beginTime。终点晚于源端当前可读时间时，仍然需要等待；设置有限范围不表示提交后立即完成。1.x 的普通 tag set 查询包含终点，1.x 的 scan 查询不包含终点；2.x 的 Flux 查询使用 range 范围。不同版本和模式的边界记录要分别验收，不要用计数判断是否有重复或缺口。 |
+
+### 20.3 命名与读取方式 {#命名与读取方式}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="influxdb-source-tablenamepattern" /> `tableNamePattern`<br />子表名模板 | Measurement 与按 tag 键排序后的 tag 值组合，点号转下划线<br />单位：无 | 否；生成目标子表名 | 例如 $&#123;measurement&#125;_$&#123;host&#125;；变量是 Measurement 或对应的 tag。不存在的变量会替换为空，结果为空或只有分隔符时回退到默认名，点号转成下划线。检查不同 tag set 的名称是否唯一，不要只按 Measurement 分表，导致同一时间的数据相互覆盖；更改模板可能写入另一组表。 |
+| <Link id="influxdb-source-read-concurrency-type" /> `read_concurrency_type`<br />枚举字符串 | sequence<br />单位：无 | 否；读取任务分配 | 可选 queue、average、sequence，保留原任务的值，或先用默认值比较源负载。这一项控制读取分配，与最大读取并发数、tagset/scan 读取模式和目标写入并发是分开的；不保证目标数据的到达顺序。 |
+
+### 20.4 日志与恢复状态 {#日志与恢复状态}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="influxdb-source-log-level" /> `log_level`<br />日志级别字符串 | info<br />单位：无 | 否；插件日志配置 | 使用 error、warn、info、debug 或 trace，与 taosX 主进程的日志配置区分开。临时增加调试日志后，记录恢复安排和磁盘占用，不要依赖非法级别得到预期输出。 |
+| <Link id="influxdb-source-mode" /> `mode`<br />字符串 | normal<br />单位：无 | 否；源任务配置 | 保持 normal。能接受这个字符串，不能证明其他模式已经实现，也不能通过填写 resume 获得额外的恢复保证；恢复要保留原任务的配置和状态，并检查中断的时间范围。 |
+| <Link id="influxdb-source-breakpoints" /> `breakpoints`<br />恢复状态字符串 | 无<br />单位：各 Measurement 的 Unix 纳秒时间戳 | 首次任务不填写；根据恢复状态筛选源窗口 | 格式为 measurement1:timestamp&amp;measurement2:timestamp；分隔符放进 DSN 时要正确编码，单位与 OpenTSDB 的毫秒状态不同。它由原任务状态管理，不要手工改成当前时间来跳过积压；也不是目标逐行写入的确认。修复前要保存配置和状态，并联系技术支持。 |
+
+### 20.5 配置与验收 {#配置与验收}
+
+`addDbrp=true` 会修改源端配置，先由源管理员确认已有映射和变更权限。HTTP 连通成功不代表能读取 Bucket 或写入目标；获取 Schema、读取已知样本和目标查询要分别验收。填写示例中的源版本，也不代表该实际源或云服务已经通过兼容性认证。
+
+时间使用带时区的秒级日期时间，例如 `2026-11-20T00:00:00Z`；这个例子是 UTC，实际要选择源端有数据的时间范围。不要直接把其他连接器的 `begin_time`、`start` 或 `end` 当作本源的别名。起止值只限定读取范围，不会降低目标所需的纳秒时间精度。1.x 的普通 tag set 和 scan 读取对终点的判定不同，边界记录要按实际模式单独核对，不能套用查询迁移的结束边界。
+
+更换 Bucket、Measurement、目标命名或读取方式之前，保存原配置和中断窗口。不要用 `mode=resume`、修改 `breakpoints` 或清空 Measurements 代替恢复和缺数定位；原任务的恢复方法见 [重启、断点与存储转发](../08-operations/04-restart-and-recovery.md)。
