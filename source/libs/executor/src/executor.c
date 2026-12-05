@@ -1642,7 +1642,7 @@ void qRemoveTaskStopInfo(SExecTaskInfo* pTaskInfo, SExchangeOpStopInfo* pInfo) {
   taosWUnLockLatch(&pTaskInfo->stopInfo.lock);
 }
 
-void qStopTaskOperators(SExecTaskInfo* pTaskInfo) {
+static void qStopTaskOperators(SExecTaskInfo* pTaskInfo, int32_t stopCode) {
   if (pTaskInfo->pSubJobCtx) {
     pTaskInfo->pSubJobCtx->code = pTaskInfo->code;
     int32_t code = tsem_post(&pTaskInfo->pSubJobCtx->ready);
@@ -1659,6 +1659,9 @@ void qStopTaskOperators(SExecTaskInfo* pTaskInfo) {
     }
     SExchangeInfo* pExchangeInfo = taosAcquireRef(fetchObjRefPool, pStop->refId);
     if (pExchangeInfo) {
+      if (IS_STREAM_MODE(pTaskInfo)) {
+        atomic_store_32(&pExchangeInfo->streamFetchStopCode, stopCode);
+      }
       int32_t code = tsem_post(&pExchangeInfo->ready);
       if (code != TSDB_CODE_SUCCESS) {
         qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(code));
@@ -1684,7 +1687,7 @@ int32_t qAsyncKillTask(qTaskInfo_t qinfo, int32_t rspCode) {
   qDebug("%s execTask async killed", GET_TASKID(pTaskInfo));
 
   setTaskKilled(pTaskInfo, rspCode);
-  qStopTaskOperators(pTaskInfo);
+  qStopTaskOperators(pTaskInfo, rspCode);
 
   return TSDB_CODE_SUCCESS;
 }
@@ -2638,6 +2641,42 @@ int32_t streamExecuteTask(qTaskInfo_t tInfo, SSDataBlock** ppRes, bool* finished
 
   atomic_store_64(&pTaskInfo->owner, 0);
   return pTaskInfo->code;
+}
+
+bool streamTaskIsSubquery(qTaskInfo_t task) {
+  const SExecTaskInfo* info = task;
+  return info && info->pSubplan && info->pSubplan->streamSubquery;
+}
+
+bool streamTaskIsScalarSubquery(qTaskInfo_t task) {
+  const SExecTaskInfo* info = task;
+  return info && info->pSubplan && info->pSubplan->streamScalarSubquery;
+}
+
+int32_t streamExecuteScalarTask(qTaskInfo_t task, SSDataBlock** result, bool* finished) {
+  SSDataBlock* candidate = NULL;
+  int32_t code = TSDB_CODE_SUCCESS;
+  *result = NULL;
+  *finished = false;
+  while (!*finished) {
+    SSDataBlock* block = NULL;
+    code = streamExecuteTask(task, &block, finished);
+    if (code != TSDB_CODE_SUCCESS) break;
+    if (block == NULL || block->info.rows == 0) continue;
+    if (candidate || block->info.rows > 1) {
+      code = TSDB_CODE_PAR_INVALID_SCALAR_SUBQ_RES_ROWS;
+      break;
+    }
+    // getNext can reuse the block while we check for a second result row.
+    code = createOneDataBlock(block, true, &candidate);
+    if (code != TSDB_CODE_SUCCESS) break;
+  }
+  if (code == TSDB_CODE_SUCCESS) {
+    *result = candidate;
+  } else {
+    blockDataDestroy(candidate);
+  }
+  return code;
 }
 
 // void streamSetTaskRuntimeInfo(qTaskInfo_t tinfo, SStreamRuntimeInfo* pStreamRuntimeInfo) {

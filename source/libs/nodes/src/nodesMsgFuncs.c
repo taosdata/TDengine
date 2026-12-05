@@ -7550,6 +7550,10 @@ enum {
   SUBPLAN_CODE_SUBQUERY_DEPS,
   SUBPLAN_CODE_SUBQUERY_DEPS_KNOWN,
   SUBPLAN_CODE_CHARSET,
+  SUBPLAN_CODE_STREAM_SCALAR_SUBQUERY,
+  SUBPLAN_CODE_STREAM_SUBQUERY,
+  SUBPLAN_CODE_STREAM_RUNNER_DEPLOYS,
+  SUBPLAN_CODE_STREAM_RUNNER_REPLICAS,
 };
 
 typedef struct SSubplanInlineAttrs {
@@ -7650,6 +7654,18 @@ static int32_t encodeSubplanBody(const SSubplan* pNode, STlvEncoder* pEncoder, b
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeCStr(pEncoder, SUBPLAN_CODE_CHARSET, pNode->charsetName);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->streamRunnerDeploys > 0) {
+    code = tlvEncodeI32(pEncoder, SUBPLAN_CODE_STREAM_RUNNER_DEPLOYS, pNode->streamRunnerDeploys);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->streamRunnerReplicas > 0) {
+    code = tlvEncodeI32(pEncoder, SUBPLAN_CODE_STREAM_RUNNER_REPLICAS, pNode->streamRunnerReplicas);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->streamSubquery) {
+    code = tlvEncodeBool(pEncoder, SUBPLAN_CODE_STREAM_SUBQUERY, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->streamScalarSubquery) {
+    code = tlvEncodeBool(pEncoder, SUBPLAN_CODE_STREAM_SCALAR_SUBQUERY, true);
   }
   return code;
 }
@@ -7794,6 +7810,18 @@ static int32_t msgToSubplan(STlvDecoder* pDecoder, void* pObj) {
         break;
       case SUBPLAN_CODE_SUBQUERY_DEPS:
         code = msgToSubqueryDependencies(pTlv, &pNode->pSubqueryDeps);
+        break;
+      case SUBPLAN_CODE_STREAM_RUNNER_DEPLOYS:
+        code = tlvDecodeI32(pTlv, &pNode->streamRunnerDeploys);
+        break;
+      case SUBPLAN_CODE_STREAM_RUNNER_REPLICAS:
+        code = tlvDecodeI32(pTlv, &pNode->streamRunnerReplicas);
+        break;
+      case SUBPLAN_CODE_STREAM_SUBQUERY:
+        code = tlvDecodeBool(pTlv, &pNode->streamSubquery);
+        break;
+      case SUBPLAN_CODE_STREAM_SCALAR_SUBQUERY:
+        code = tlvDecodeBool(pTlv, &pNode->streamScalarSubquery);
         break;
       case SUBPLAN_CODE_CHARSET:
         code = tlvDecodeCStr(pTlv, pNode->charsetName, sizeof(pNode->charsetName));
