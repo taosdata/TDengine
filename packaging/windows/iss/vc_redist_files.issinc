@@ -1,0 +1,3 @@
+#ifdef MyAppVCRedistSource
+Source: "{#MyAppVCRedistSource}"; DestDir: "{tmp}"; Flags: dontcopy
+#endif

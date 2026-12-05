@@ -13,6 +13,8 @@
 ; You should have received a copy of the GNU Affero General Public License
 ; along with this program. If not, see <http://www.gnu.org/licenses/>.
 
+#define MyInstallerDir AddBackslash(ExtractFileDir((__PATHFILENAME__ == "") ? SourcePath + "\template.iss" : __PATHFILENAME__))
+
 #define MyAppName "TDengine"
 #define MyAppPublisher "taosdata"
 #define MyAppURL "http://www.taosdata.com/"
@@ -35,6 +37,7 @@
 ;#define MyAppVersion "3.0"
 ;#define MyAppInstallName "TDengine"
 [Setup]
+SourceDir={#MyInstallerDir}..\..\tools
 VersionInfoVersion={#MyAppVersion}
 AppId={{A0F7A93C-79C4-485D-B2B8-F0D03DF42FAB}
 AppName={#CusName}
@@ -66,12 +69,8 @@ Name: "chinesesimp"; MessagesFile: "compiler:Default.isl"
 ;Name: "english"; MessagesFile: "compiler:Languages\English.isl"
 
 [Files]
-#ifexist "..\..\..\taos-internal\packaging\vc_redist_files.issinc"
-#include "..\..\..\taos-internal\packaging\vc_redist_files.issinc"
-#else
-#include "..\..\..\enterprise\packaging\vc_redist_files.issinc"
-#endif
-;Source: {#MyAppSourceDir}{#MyAppAllFile}; DestDir: "{app}"; Flags: igNoreversion recursesubdirs createallsubdirs 
+#include "vc_redist_files.issinc"
+;Source: {#MyAppSourceDir}{#MyAppAllFile}; DestDir: "{app}"; Flags: igNoreversion recursesubdirs createallsubdirs
 Source: taos.bat; DestDir: "{app}\include"; Flags: igNoreversion;
 ;Source: taosdemo.png; DestDir: "{app}\include"; Flags: igNoreversion;
 ;Source: taosShell.png; DestDir: "{app}\include"; Flags: igNoreversion;
@@ -104,11 +103,7 @@ Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environmen
     Check: NeedsAddPath(ExpandConstant('{app}'))
 
 [Code]
-#ifexist "..\..\..\taos-internal\packaging\vc_redist_code.issinc"
-#include "..\..\..\taos-internal\packaging\vc_redist_code.issinc"
-#else
-#include "..\..\..\enterprise\packaging\vc_redist_code.issinc"
-#endif
+#include "vc_redist_code.issinc"
 
 function InitializeSetup(): Boolean;
 begin
@@ -224,22 +219,22 @@ end;
 
 function DeleteOdbcDsnRegistry: Boolean;
 begin
-  RegDeleteKeyIncludingSubkeys(HKCU, 'SOFTWARE\ODBC\ODBC.INI\TAOS_ODBC_DSN');  
+  RegDeleteKeyIncludingSubkeys(HKCU, 'SOFTWARE\ODBC\ODBC.INI\TAOS_ODBC_DSN');
   RegDeleteKeyIncludingSubkeys(HKCU, 'SOFTWARE\ODBC\ODBC.INI\TAOS_ODBC_WS_DSN')
 
-  RegDeleteValue(HKCU, 'SOFTWARE\ODBC\ODBC.INI\ODBC Data Sources', 'TAOS_ODBC_DSN'); 
-  RegDeleteValue(HKCU, 'SOFTWARE\ODBC\ODBC.INI\ODBC Data Sources', 'TAOS_ODBC_WS_DSN'); 
+  RegDeleteValue(HKCU, 'SOFTWARE\ODBC\ODBC.INI\ODBC Data Sources', 'TAOS_ODBC_DSN');
+  RegDeleteValue(HKCU, 'SOFTWARE\ODBC\ODBC.INI\ODBC Data Sources', 'TAOS_ODBC_WS_DSN');
 
   Result := True;
 end;
 
 function DeleteOdbcDriverRegistry: Boolean;
 begin
-  // Delete 64-bit ODBC driver registry 
-  RegDeleteKeyIncludingSubkeys(HKLM64, 'SOFTWARE\ODBC\ODBCINST.INI\TAOS_ODBC_DRIVER');    
+  // Delete 64-bit ODBC driver registry
+  RegDeleteKeyIncludingSubkeys(HKLM64, 'SOFTWARE\ODBC\ODBCINST.INI\TAOS_ODBC_DRIVER');
   RegDeleteValue(HKLM64, 'SOFTWARE\ODBC\ODBCINST.INI\ODBC Drivers', 'TAOS_ODBC_DRIVER');
 
-  // Delete 32-bit ODBC driver registry 
+  // Delete 32-bit ODBC driver registry
   RegDeleteKeyIncludingSubkeys(HKLM64, 'SOFTWARE\Wow6432Node\ODBC\ODBCINST.INI\TAOS_ODBC_DRIVER');
   RegDeleteValue(HKLM64, 'SOFTWARE\Wow6432Node\ODBC\ODBCINST.INI\ODBC Drivers', 'TAOS_ODBC_DRIVER');
 
@@ -259,7 +254,7 @@ end;
 Name: "{commonprograms}\TDengine"; Type: filesandordirs
 
 [UninstallDelete]
-Name: {app}\driver; Type: filesandordirs 
+Name: {app}\driver; Type: filesandordirs
 Name: {app}\connector; Type: filesandordirs
 Name: {app}\examples; Type: filesandordirs
 Name: {app}\include; Type: filesandordirs
@@ -272,7 +267,7 @@ Name:"{group}\Taos Shell"; Filename: "{app}\include\{#MyAppTaosExeName}" ; Param
 Name:"{group}\Installation Folder"; Filename: "{app}\"
 Name:"{group}\taosBenchmark"; Filename: "{app}\include\{#MyAppTaosExeName}" ; Parameters: "taosBenchmark.exe" ; IconFilename: "{app}\include\{#MyAppIco}"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}" ; IconFilename: "{app}\include\{#MyAppIco}"
-Name:"{commondesktop}\Taos Shell"; Filename: "{app}\include\{#MyAppTaosExeName}" ; Parameters: "taos.exe" ; Tasks: desktopicon; WorkingDir: "{app}" ; IconFilename: "{app}\include\{#MyAppIco}" 
+Name:"{commondesktop}\Taos Shell"; Filename: "{app}\include\{#MyAppTaosExeName}" ; Parameters: "taos.exe" ; Tasks: desktopicon; WorkingDir: "{app}" ; IconFilename: "{app}\include\{#MyAppIco}"
 
 
 [Messages]
