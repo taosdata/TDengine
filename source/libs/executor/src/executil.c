@@ -7968,24 +7968,31 @@ void cleanupStreamRunnerFetchRtInfo(SStreamRuntimeFuncInfo* pInfo) {
 int32_t sendFetchRemoteNodeReq(STaskSubJobCtx* ctx, int32_t subQIdx, SNode* pRes, bool reset) {
   int32_t                code = TSDB_CODE_SUCCESS;
   int32_t                lino = 0;
-  int32_t                innerIdx = 0;
+  int32_t                endpointIndex = subQIdx;
   SExecTaskInfo*         pTaskInfo = ctx->pTaskInfo;
   bool                   needStreamPesudoFuncVals = false;
   bool                   forwardContext = false;
   SStreamRuntimeFuncInfo rtInfo = {0};
 
   if (IS_STREAM_MODE(pTaskInfo)) {
-    innerIdx = pTaskInfo->pStreamRuntimeInfo->execId / STREAM_TASK_REPLICA_NUM;
-    if (subQIdx < 0 || innerIdx < 0 || subQIdx > (INT32_MAX - innerIdx) / STREAM_TASK_DEPLOY_NUM) {
+    const SSubplan* plan = pTaskInfo->pSubplan;
+    // The legacy stride indexes the endpoint list but does not bound the number of deployments.
+    bool hasDeployCount = plan && plan->streamRunnerDeploys > 0;
+    int32_t deploys = hasDeployCount ? plan->streamRunnerDeploys : STREAM_TASK_DEPLOY_NUM;
+    int32_t replicas = plan && plan->streamRunnerReplicas > 0 ? plan->streamRunnerReplicas : STREAM_TASK_REPLICA_NUM;
+    int32_t execId = pTaskInfo->pStreamRuntimeInfo->execId;
+    int32_t deployId = execId / replicas;
+    if (subQIdx < 0 || execId < 0 || (hasDeployCount && deployId >= deploys) ||
+        subQIdx > (INT32_MAX - deployId) / deploys) {
       return TSDB_CODE_QRY_SUBQ_NOT_FOUND;
     }
-    subQIdx = subQIdx * STREAM_TASK_DEPLOY_NUM + innerIdx;
+    endpointIndex = subQIdx * deploys + deployId;
   }
 
-  if (subQIdx < 0 || subQIdx >= taosArrayGetSize(ctx->subEndPoints)) {
+  if (endpointIndex < 0 || endpointIndex >= taosArrayGetSize(ctx->subEndPoints)) {
     return TSDB_CODE_QRY_SUBQ_NOT_FOUND;
   }
-  SDownstreamSourceNode* pSource = (SDownstreamSourceNode*)taosArrayGetP(ctx->subEndPoints, subQIdx);
+  SDownstreamSourceNode* pSource = (SDownstreamSourceNode*)taosArrayGetP(ctx->subEndPoints, endpointIndex);
   if (NULL == pSource || 0 == pSource->fetchMsgType) {
     return TSDB_CODE_QRY_SUBQ_NOT_FOUND;
   }
@@ -8020,7 +8027,6 @@ int32_t sendFetchRemoteNodeReq(STaskSubJobCtx* ctx, int32_t subQIdx, SNode* pRes
                                nodeType(pRes) == QUERY_NODE_REMOTE_ZERO_ROWS);
 
     needStreamPesudoFuncVals = true;
-    subQIdx = (subQIdx - innerIdx) / STREAM_TASK_DEPLOY_NUM;
   }
 
   int32_t msgSize = 0;

@@ -628,6 +628,7 @@ static int32_t handleStreamFetchData(SSnode* pSnode, void *pWorkerCb, SRpcMsg* p
   calcReq.brandNew = req.reset;
   calcReq.execId = req.execId;
   calcReq.runnerEogBatch = req.runnerEogBatch;
+  calcReq.forceFetchCompleted = req.forceFetchCompleted;
   if (req.pStRtFuncInfo) {
     calcReq.sessionId = req.pStRtFuncInfo->sessionId;
     calcReq.derivativeLogEpoch = req.pStRtFuncInfo->derivativeLogEpoch;

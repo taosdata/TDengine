@@ -2858,7 +2858,12 @@ static int32_t stRunnerExecuteRequest(SStreamRunnerTask* pTask, SSTriggerCalcReq
     pExec->runtimeInfo.pBlockingStatsParam = &blockingStats;
     pExec->runtimeInfo.blockingStatsFp = stRunnerRecordBlocking;
     int64_t calcStartMonoUs = streamTaskGetMonotonicUs();
-    code = streamExecuteTask(pExec->pExecutor, &frame->block, &frame->finished);
+    const bool scalarSubquery = !pTask->topTask && streamTaskIsScalarSubquery(pExec->pExecutor);
+    if (scalarSubquery) {
+      code = streamExecuteScalarTask(pExec->pExecutor, (SSDataBlock**)&pReq->pOutBlock, &frame->finished);
+    } else {
+      code = streamExecuteTask(pExec->pExecutor, &frame->block, &frame->finished);
+    }
     pExec->runtimeInfo.pBlockingStatsParam = NULL;
     pExec->runtimeInfo.blockingStatsFp = NULL;
     int64_t calcEndMonoUs = streamTaskGetMonotonicUs();
@@ -2925,14 +2930,19 @@ static int32_t stRunnerExecuteRequest(SStreamRunnerTask* pTask, SSTriggerCalcReq
         }
       }
     } else {
-      // Scalar subquery (non-topTask): return one block per call, then release immediately.
-      // The scalar subQ result is small enough to fit in one response (e.g. 50 groupids).
-      if (frame->block && frame->block->info.rows > 0) {
+      // The scalar collector returns an owned block. Other Runners fetch one block per call.
+      if (scalarSubquery && pReq->pOutBlock) {
+        stRunnerRecordReadyWindow(pTask, requestStartMonoUs, true);
+        stRunnerRecordOutput(pTask, 1, 1);
+      } else if (frame->block && frame->block->info.rows > 0) {
         STREAM_CHECK_RET_GOTO(createOneDataBlock(frame->block, true, (SSDataBlock**)&pReq->pOutBlock));
         stRunnerRecordReadyWindow(pTask, requestStartMonoUs, true);
         stRunnerRecordOutput(pTask, frame->block->info.rows, 1);
       } else {
         stRunnerRecordReadyWindow(pTask, requestStartMonoUs, false);
+      }
+      if (pReq->forceFetchCompleted || frame->finished) {
+        streamDiscardSubqueryFetchResults(pExec->pExecutor);
       }
       pReq->execId = pExec->runtimeInfo.execId;
       break;
@@ -2973,6 +2983,15 @@ end:
 
 _cleanup:
   if (frame->wait && code == TSDB_CODE_ACTION_IN_PROGRESS && frame->writing) return code;
+
+  if (code != TSDB_CODE_SUCCESS && !pTask->topTask && !pReq->isMultiGroupCalc &&
+      streamTaskIsSubquery(pExec->pExecutor)) {
+    // An error can leave Fetch requests in flight. Reset before releasing the execution slot.
+    int32_t resetCode = stRunnerResetTaskExec(pTask, pExec, true);
+    if (resetCode != TSDB_CODE_SUCCESS) {
+      ST_TASK_ELOG("failed to clean up stream subquery, code:%s", tstrerror(resetCode));
+    }
+  }
 
   if (!retainMultiGroupRuntime &&
       (acquireMode == STREAM_RUNNER_ACQUIRE_RETAINED_CONTINUATION || pExec->pGroupedContinuation != NULL ||

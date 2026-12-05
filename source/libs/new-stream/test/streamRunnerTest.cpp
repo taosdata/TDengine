@@ -105,6 +105,7 @@ struct RunnerCallState {
     int64_t     value = 0;
   };
 
+  int32_t                                  discardFetchCalls = 0;
   int32_t                                  resetCalls = 0;
   int32_t                                  buildCalls = 0;
   int32_t                                  setTaskIdCalls = 0;
@@ -1306,7 +1307,7 @@ class StreamRunnerTest : public ::testing::Test {
 
     auto *pExec = static_cast<SStreamRunnerTaskExecution *>(tdListReserve(task_.execMgr.pFreeExecs));
     ASSERT_NE(pExec, nullptr);
-    pExec->pExecutor = &executorSentinel_;
+    pExec->pExecutor = &executor_;
     pExec->outputMemoryValid = true;
     pExec->executorMemoryValid = true;
     pExec->executorMemoryBytes = kMockExecutorMemoryBytes;
@@ -1660,7 +1661,7 @@ class StreamRunnerTest : public ::testing::Test {
   }
 
   Stub                       stub_;
-  char                       executorSentinel_ = 0;
+  SExecTaskInfo              executor_ = {};
   char                       sinkSentinel_ = 0;
   char                       notifyUrl_[32] = "ws://unused/zero-window";
   RunnerResetState           rootReset_ = {};
@@ -2244,7 +2245,7 @@ TEST_F(StreamRunnerContextForwardingTest, SimultaneousSameGidExecutionsKeepTheir
   auto *first = Exec();
   auto *second = static_cast<SStreamRunnerTaskExecution *>(tdListReserve(task_.execMgr.pFreeExecs));
   ASSERT_NE(second, nullptr);
-  second->pExecutor = &executorSentinel_;
+  second->pExecutor = &executor_;
   second->pSinkHandle = &sinkSentinel_;
   second->runtimeInfo.execId = 8;
   second->runtimeInfo.funcInfo.withExternalWindow = true;
@@ -5864,6 +5865,47 @@ TEST_F(StreamRunnerTest, NonTopRunnerCountsReturnedBlock) {
   const SStreamRunnerPeriodStats stats = RotateRunnerStats();
   EXPECT_EQ(stats.outputRows, 5);
   EXPECT_EQ(stats.outputBlocks, 1);
+}
+
+TEST_F(StreamRunnerTest, SingleGroupFetchDiscardsPrefetchOnlyAfterTerminalResponse) {
+  ASSERT_TRUE(setUpPublicSnode());
+  SetWindows(1);
+  task_.topTask = false;
+  stub_.set(streamDiscardSubqueryFetchResults, +[](qTaskInfo_t) { ++gCalls.discardFetchCalls; });
+  SSDataBlock *block = makeCacheBlock(100, 7);
+  ASSERT_NE(block, nullptr);
+  ownedBlocks_.push_back(block);
+  gCalls.executeBlocks = {block, block, block};
+  gCalls.executeFinished = {false, false, false};
+
+  SStreamRuntimeFuncInfo runtime = {};
+  runtime.sessionId = request_.sessionId;
+  runtime.groupId = request_.gid;
+  runtime.pStreamPesudoFuncVals = request_.params;
+  SResFetchReq fetch = {};
+  fetch.queryId = task_.task.streamId;
+  fetch.taskId = task_.task.taskId;
+  fetch.execId = Exec()->runtimeInfo.execId;
+  fetch.reset = true;
+  fetch.pStRtFuncInfo = &runtime;
+  ASSERT_EQ(processRunnerFetch(&fetch), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(gResponseCode, TSDB_CODE_SUCCESS);
+  EXPECT_EQ(gRunnerFetchResponseCompleted, 0);
+  EXPECT_EQ(gCalls.discardFetchCalls, 0);
+
+  fetch.reset = false;
+  ASSERT_EQ(processRunnerFetch(&fetch), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(gResponseCode, TSDB_CODE_SUCCESS);
+  EXPECT_EQ(gRunnerFetchResponseCompleted, 0);
+  EXPECT_EQ(gCalls.discardFetchCalls, 0);
+
+  // Start a single-response lookup on the same slot. The executor still has more data.
+  fetch.reset = true;
+  fetch.forceFetchCompleted = true;
+  ASSERT_EQ(processRunnerFetch(&fetch), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(gResponseCode, TSDB_CODE_SUCCESS);
+  EXPECT_EQ(gRunnerFetchResponseCompleted, 1);
+  EXPECT_EQ(gCalls.discardFetchCalls, 1);
 }
 
 TEST_F(StreamRunnerTest, RuntimeInputCallbackRecordsRemoteAndFilteredLocalRows) {

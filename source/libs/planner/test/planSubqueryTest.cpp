@@ -28,6 +28,40 @@ using namespace std;
 
 class PlanSubqeuryTest : public PlannerTestBase {};
 
+TEST_F(PlanSubqeuryTest, StreamScalarSubqueryMarksThreeVgroupResultExchange) {
+  useDb("root", "stream_streamdb");
+  const char* db = "subquery_lookup";
+  g_mockCatalogService->createDatabase(db);
+  g_mockCatalogService->createTableBuilder(db, "filters", TSDB_SUPER_TABLE, 2, 1)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("cutoff", TSDB_DATA_TYPE_INT)
+      .addTag("part", TSDB_DATA_TYPE_INT)
+      .done();
+  for (int vg : {2, 3, 4}) {
+    g_mockCatalogService->createSubTable(db, "filters", "f" + to_string(vg), vg);
+  }
+  runCreateStream(
+      "create stream stream_streamdb.s_fetch interval(1d) sliding(1d) "
+      "from stream_triggerdb.st1 partition by tbname, tag1 into stream_outdb.stream_out as "
+      "select _twstart as ts, sum(c1) as total from %%tbname where ts >= _twstart and ts < _twend "
+      "and c1 > (select cutoff from subquery_lookup.filters where cutoff = %%2)",
+      [](const SQueryPlan& plan, const SArray*) {
+        ASSERT_EQ(1, LIST_LENGTH(plan.pChildren));
+        auto* subquery = reinterpret_cast<const SQueryPlan*>(nodesListGetNode(plan.pChildren, 0));
+        ASSERT_GE(LIST_LENGTH(subquery->pSubplans), 2);
+        auto* roots = reinterpret_cast<const SNodeListNode*>(nodesListGetNode(subquery->pSubplans, 0));
+        ASSERT_EQ(1, LIST_LENGTH(roots->pNodeList));
+        auto* root = reinterpret_cast<const SSubplan*>(nodesListGetNode(roots->pNodeList, 0));
+        EXPECT_EQ(0, root->level);
+        EXPECT_TRUE(root->streamSubquery);
+        EXPECT_TRUE(root->streamScalarSubquery);
+        ASSERT_NE(nullptr, root->pNode);
+        ASSERT_EQ(QUERY_NODE_PHYSICAL_PLAN_EXCHANGE, nodeType(root->pNode));
+        EXPECT_FALSE(reinterpret_cast<const SExchangePhysiNode*>(root->pNode)->seqRecvData);
+        EXPECT_EQ(3, LIST_LENGTH(root->pChildren));
+      });
+}
+
 TEST_F(PlanSubqeuryTest, joinFieldWalkPreservesFirstDependencyError) {
   SJoinLogicNode join = {};
   join.node.type = QUERY_NODE_LOGIC_PLAN_JOIN;
