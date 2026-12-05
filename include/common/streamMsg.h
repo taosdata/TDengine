@@ -2086,6 +2086,7 @@ typedef struct SSTriggerCalcRequest {
   bool                         runnerEogBatch;        // no serialize, negotiated fetch capability
   SStreamRunnerFetchBatch      outBatch;              // no serialize, owned runner output
   bool                         outFinished;           // no serialize
+  bool                         forceFetchCompleted;    // local copy of the single-response Fetch request flag
   uint64_t progressStepId;        // no serialize
   uint64_t progressRequestToken;  // no serialize
   SStreamManualRecalcAttemptId manualAttempt;         // no serialize

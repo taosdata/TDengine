@@ -582,6 +582,8 @@ void mstResetSStmStatus(SStmStatus* pStatus) {
   pStatus->trigOReaders = NULL;
   tdListFreeP(pStatus->calcReaders, mstDestroySStmTaskStatus);
   pStatus->calcReaders = NULL;
+  nodesDestroyList(pStatus->calcSubqueryEndpoints);
+  pStatus->calcSubqueryEndpoints = NULL;
   if (pStatus->triggerTask) {
     mstDestroySStmTaskStatus(pStatus->triggerTask);
   }

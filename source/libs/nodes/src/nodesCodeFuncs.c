@@ -7421,6 +7421,10 @@ static const char* jkSubplanIsView = "IsView";
 static const char* jkSubplanIsAudit = "IsAudit";
 static const char* jkSubplanDynTbname = "DynTbname";
 static const char* jkSubplanProcessOneBlock = "ProcessOneBlock";
+static const char* jkSubplanStreamSubquery = "StreamSubquery";
+static const char* jkSubplanStreamRunnerDeploys = "StreamRunnerDeploys";
+static const char* jkSubplanStreamRunnerReplicas = "StreamRunnerReplicas";
+static const char* jkSubplanStreamScalarSubquery = "StreamScalarSubquery";
 static const char* jkSubplanDelayFreeTask = "DelayFreeTask";
 static const char* jkSubplanRequiresAncestorContext = "RequiresAncestorContext";
 static const char* jkSubplanInheritedMultiGroupJoin = "InheritedMultiGroupJoin";
@@ -7502,6 +7506,18 @@ static int32_t subplanToJson(const void* pObj, SJson* pJson) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddBoolToObject(pJson, jkSubplanProcessOneBlock, pNode->processOneBlock);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->streamRunnerDeploys > 0) {
+    code = tjsonAddIntegerToObject(pJson, jkSubplanStreamRunnerDeploys, pNode->streamRunnerDeploys);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->streamRunnerReplicas > 0) {
+    code = tjsonAddIntegerToObject(pJson, jkSubplanStreamRunnerReplicas, pNode->streamRunnerReplicas);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->streamSubquery) {
+    code = tjsonAddBoolToObject(pJson, jkSubplanStreamSubquery, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->streamScalarSubquery) {
+    code = tjsonAddBoolToObject(pJson, jkSubplanStreamScalarSubquery, true);
   }
   if (TSDB_CODE_SUCCESS == code && pNode->delayFreeTask) {
     code = tjsonAddBoolToObject(pJson, jkSubplanDelayFreeTask, true);
@@ -7721,6 +7737,18 @@ static int32_t jsonToSubplan(const SJson* pJson, void* pObj) {
     if (NULL != tjsonGetObjectItem(pJson, jkSubplanInheritedMultiGroupJoin)) {
       code = tjsonGetBoolValue(pJson, jkSubplanInheritedMultiGroupJoin, &pNode->inheritedMultiGroupJoin);
     }
+  }
+  if (TSDB_CODE_SUCCESS == code && tjsonGetObjectItem(pJson, jkSubplanStreamRunnerDeploys) != NULL) {
+    code = tjsonGetIntValue(pJson, jkSubplanStreamRunnerDeploys, &pNode->streamRunnerDeploys);
+  }
+  if (TSDB_CODE_SUCCESS == code && tjsonGetObjectItem(pJson, jkSubplanStreamRunnerReplicas) != NULL) {
+    code = tjsonGetIntValue(pJson, jkSubplanStreamRunnerReplicas, &pNode->streamRunnerReplicas);
+  }
+  if (TSDB_CODE_SUCCESS == code && tjsonGetObjectItem(pJson, jkSubplanStreamSubquery) != NULL) {
+    code = tjsonGetBoolValue(pJson, jkSubplanStreamSubquery, &pNode->streamSubquery);
+  }
+  if (TSDB_CODE_SUCCESS == code && tjsonGetObjectItem(pJson, jkSubplanStreamScalarSubquery) != NULL) {
+    code = tjsonGetBoolValue(pJson, jkSubplanStreamScalarSubquery, &pNode->streamScalarSubquery);
   }
   if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkSubplanLocalBlockExchange)) {
     code = tjsonGetBoolValue(pJson, jkSubplanLocalBlockExchange, &pNode->localBlockExchange);

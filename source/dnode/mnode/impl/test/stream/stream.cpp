@@ -14452,6 +14452,7 @@ TEST_F(MndStreamDeployOwnershipTest, RunnerLossRebindsNestedSubqueryEndpoints) {
     for (auto id : current) EXPECT_EQ(oldTasks.end(), std::find(oldTasks.begin(), oldTasks.end(), id));
     oldTasks = current;
     std::vector<int64_t> delivered;
+    std::string readerPlan;
     auto checkEndpoint = [&](SNode *raw, int64_t task, int32_t dest, int32_t msgType, int64_t clientId) {
       ASSERT_NE(nullptr, raw);
       ASSERT_EQ(QUERY_NODE_DOWNSTREAM_SOURCE, nodeType(raw));
@@ -14509,6 +14510,7 @@ TEST_F(MndStreamDeployOwnershipTest, RunnerLossRebindsNestedSubqueryEndpoints) {
             if (isReader) {
               EXPECT_EQ(13, plan->id.subplanId);
               EXPECT_EQ(reader.taskId, task->task.taskId);
+              readerPlan = static_cast<const char *>(serialized);
             } else {
               auto parent = runner(task->task.deployId, 1);
               EXPECT_EQ(11, plan->id.subplanId);
@@ -14527,6 +14529,30 @@ TEST_F(MndStreamDeployOwnershipTest, RunnerLossRebindsNestedSubqueryEndpoints) {
     std::sort(delivered.begin(), delivered.end());
     std::sort(current.begin(), current.end());
     EXPECT_EQ(current, delivered);
+
+    // A Reader-only repair must carry the endpoints of this generation, including after Runner relocation.
+    ASSERT_FALSE(readerPlan.empty());
+    SStmTaskAction repair = {};
+    repair.type = STREAM_READER_TASK;
+    repair.streamId = kStreamA;
+    repair.generation = status->triggerTask->id.taskId;
+    repair.id = reader;
+    ASSERT_EQ(0, mstPostTaskAction(&actionQueue_, &repair, STREAM_ACT_DEPLOY));
+    HandleActions();
+    SStreamHbMsg hb = {};
+    hb.dnodeId = hb.snodeId = 1;
+    hb.pVgLeaders = taosArrayInit(1, sizeof(vg));
+    ASSERT_NE(nullptr, taosArrayPush(hb.pVgLeaders, &vg));
+    int repaired = 0;
+    ReadHeartbeatDeploys(hb, 0, [&](const SStmStreamDeploy &stream) {
+      ASSERT_EQ(1u, taosArrayGetSize(stream.readerTasks));
+      auto *task = static_cast<SStmTaskDeploy *>(taosArrayGet(stream.readerTasks, 0));
+      EXPECT_EQ(reader.taskId, task->task.taskId);
+      EXPECT_STREQ(readerPlan.c_str(), static_cast<const char *>(task->msg.reader.msg.calc.calcScanPlan));
+      ++repaired;
+    });
+    taosArrayDestroy(hb.pVgLeaders);
+    EXPECT_EQ(1, repaired);
   };
   ASSERT_NO_FATAL_FAILURE(checkGeneration(lostNode));
   static_cast<SStmSnodeStatus *>(taosHashGet(mStreamMgmt.snodeMap, &lostNode, sizeof(lostNode)))->runnerThreadNum = -1;
