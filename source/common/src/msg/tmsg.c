@@ -1153,7 +1153,7 @@ int32_t tDeserializeSMCreateStbReq(void *buf, int32_t bufLen, SMCreateStbReq *pR
       TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
     }
     for (int32_t i = 0; i < pReq->numParents; ++i) {
-      TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->parentStbFNames[i]));
+      TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->parentStbFNames[i], sizeof(pReq->parentStbFNames[i])));
     }
     TAOS_CHECK_EXIT(tDecodeI16(&decoder, &pReq->ownColStart));
     TAOS_CHECK_EXIT(tDecodeI16(&decoder, &pReq->ownTagStart));
@@ -1419,7 +1419,7 @@ int32_t tDeserializeSMAlterStbReq(void *buf, int32_t bufLen, SMAlterStbReq *pReq
       TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
     }
     for (int32_t i = 0; i < pReq->numParents; ++i) {
-      TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->parentStbFNames[i]));
+      TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->parentStbFNames[i], sizeof(pReq->parentStbFNames[i])));
     }
   }
   tEndDecode(&decoder);
@@ -1880,7 +1880,7 @@ int32_t tDeserializeSMAlterRsmaReq(void *buf, int32_t bufLen, SMAlterRsmaReq *pR
   tDecoderInit(&decoder, buf, bufLen);
 
   TAOS_CHECK_EXIT(tStartDecode(&decoder));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->name));
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->name, sizeof(pReq->name)));
   TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->alterType));
   TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->tbType));
   TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->igNotExists));
@@ -1900,11 +1900,20 @@ int32_t tDeserializeSMAlterRsmaReq(void *buf, int32_t bufLen, SMAlterRsmaReq *pR
   }
   TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pReq->sqlLen));
   if (pReq->sqlLen > 0) {
+    uint8_t* pSql = NULL;
+    uint32_t sqlWireLen = 0;
+    TAOS_CHECK_EXIT(tDecodeBinary(&decoder, &pSql, &sqlWireLen));
+    // sql is a length-prefixed heap buffer: the raw wire length must match the declared
+    // sqlLen, and the payload must carry its terminating NUL, so downstream C string
+    // consumers cannot read past the allocation.
+    if (sqlWireLen != (uint32_t)pReq->sqlLen || sqlWireLen == 0 || pSql[sqlWireLen - 1] != '\0') {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
     pReq->sql = taosMemoryMalloc(pReq->sqlLen);
     if (pReq->sql == NULL) {
       TAOS_CHECK_EXIT(terrno);
     }
-    TAOS_CHECK_EXIT(tDecodeCStrToN(&decoder, pReq->sql, pReq->sqlLen));
+    TAOS_MEMCPY(pReq->sql, pSql, sqlWireLen);
   }
 
   tEndDecode(&decoder);
@@ -2944,7 +2953,7 @@ int32_t tDeserializeSDnodeInfoReq(void *buf, int32_t bufLen, SDnodeInfoReq *pReq
 
   TAOS_CHECK_EXIT(tStartDecode(&decoder));
   TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pReq->dnodeId));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->machineId));
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->machineId, sizeof(pReq->machineId)));
 
   tEndDecode(&decoder);
 _exit:
@@ -3322,7 +3331,7 @@ int32_t tDeserializeSAlterRoleReq(void *buf, int32_t bufLen, SAlterRoleReq *pReq
   TAOS_CHECK_EXIT(tDecodeU8(&decoder, (int8_t *)&pReq->objType));
   TAOS_CHECK_EXIT(tDecodeU32v(&decoder, &pReq->flag));
   if (pReq->alterType == TSDB_ALTER_ROLE_ROLE) {
-    TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->roleName));
+    TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->roleName, sizeof(pReq->roleName)));
   } else if (pReq->alterType == TSDB_ALTER_ROLE_PRIVILEGES) {
     uint8_t groupCnt = 0;
     TAOS_CHECK_EXIT(tDecodeU8(&decoder, (int8_t *)&groupCnt));
@@ -3344,7 +3353,7 @@ int32_t tDeserializeSAlterRoleReq(void *buf, int32_t bufLen, SAlterRoleReq *pReq
       for (int32_t i = 0; i < nSelectCols; i++) {
         SColNameFlag *pCol = TARRAY_GET_ELEM(pReq->privileges.selectCols, i);
         TAOS_CHECK_EXIT(tDecodeI16v(&decoder, &pCol->colId));
-        TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pCol->colName));
+        TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pCol->colName, sizeof(pCol->colName)));
         TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pCol->flags));
       }
     }
@@ -3358,7 +3367,7 @@ int32_t tDeserializeSAlterRoleReq(void *buf, int32_t bufLen, SAlterRoleReq *pReq
       for (int32_t i = 0; i < nInsertCols; i++) {
         SColNameFlag *pCol = TARRAY_GET_ELEM(pReq->privileges.insertCols, i);
         TAOS_CHECK_EXIT(tDecodeI16v(&decoder, &pCol->colId));
-        TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pCol->colName));
+        TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pCol->colName, sizeof(pCol->colName)));
         TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pCol->flags));
       }
     }
@@ -3372,7 +3381,7 @@ int32_t tDeserializeSAlterRoleReq(void *buf, int32_t bufLen, SAlterRoleReq *pReq
       for (int32_t i = 0; i < nUpdateCols; i++) {
         SColNameFlag *pCol = TARRAY_GET_ELEM(pReq->privileges.updateCols, i);
         TAOS_CHECK_EXIT(tDecodeI16v(&decoder, &pCol->colId));
-        TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pCol->colName));
+        TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pCol->colName, sizeof(pCol->colName)));
         TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pCol->flags));
       }
     }
@@ -3382,9 +3391,9 @@ int32_t tDeserializeSAlterRoleReq(void *buf, int32_t bufLen, SAlterRoleReq *pReq
   } else if (pReq->alterType >= TSDB_ALTER_ROLE_MAX) {
     TAOS_CHECK_EXIT(TSDB_CODE_OPS_NOT_SUPPORT);
   }
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->principal));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->objFName));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->tblName));
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->principal, sizeof(pReq->principal)));
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->objFName, sizeof(pReq->objFName)));
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->tblName, sizeof(pReq->tblName)));
 
   DECODESQL();
   tEndDecode(&decoder);
@@ -3437,7 +3446,7 @@ int32_t tDeserializeSDropEncryptAlgrReq(void *buf, int32_t bufLen, SDropEncryptA
   tDecoderInit(&decoder, buf, bufLen);
 
   TAOS_CHECK_EXIT(tStartDecode(&decoder));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->algorithmId));
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->algorithmId, sizeof(pReq->algorithmId)));
   DECODESQL();
   tEndDecode(&decoder);
 
@@ -3839,11 +3848,11 @@ int32_t tDeserializeSCreateEncryptAlgrReq(void *buf, int32_t bufLen, SCreateEncr
   tDecoderInit(&decoder, buf, bufLen);
 
   TAOS_CHECK_EXIT(tStartDecode(&decoder));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->algorithmId));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->name));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->desc));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->type));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->osslAlgrName));
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->algorithmId, sizeof(pReq->algorithmId)));
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->name, sizeof(pReq->name)));
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->desc, sizeof(pReq->desc)));
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->type, sizeof(pReq->type)));
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->osslAlgrName, sizeof(pReq->osslAlgrName)));
   DECODESQL();
 
   tEndDecode(&decoder);
@@ -5208,7 +5217,7 @@ int32_t tDeserializeSCreateTotpSecretReq(void *buf, int32_t bufLen, SCreateTotpS
   tDecoderInit(&decoder, buf, bufLen);
 
   TAOS_CHECK_EXIT(tStartDecode(&decoder));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->user));
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->user, sizeof(pReq->user)));
   DECODESQL();
   tEndDecode(&decoder);
 
@@ -6359,8 +6368,8 @@ int32_t tDeserializeSMCfgClusterReq(void *buf, int32_t bufLen, SMCfgClusterReq *
   tDecoderInit(&decoder, buf, bufLen);
 
   TAOS_CHECK_EXIT(tStartDecode(&decoder));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->config));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->value));
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->config, sizeof(pReq->config)));
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->value, sizeof(pReq->value)));
   DECODESQL();
   tEndDecode(&decoder);
 
@@ -6616,8 +6625,8 @@ int32_t tDeserializeSMCfgDnodeReq(void *buf, int32_t bufLen, SMCfgDnodeReq *pReq
 
   TAOS_CHECK_EXIT(tStartDecode(&decoder));
   TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pReq->dnodeId));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->config));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->value));
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->config, sizeof(pReq->config)));
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->value, sizeof(pReq->value)));
   DECODESQL();
   tEndDecode(&decoder);
 
@@ -6659,7 +6668,7 @@ int32_t tDeserializeSMAlterEncryptKeyReq(void *buf, int32_t bufLen, SMAlterEncry
 
   TAOS_CHECK_EXIT(tStartDecode(&decoder));
   TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->keyType));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->newKey));
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->newKey, sizeof(pReq->newKey)));
   DECODESQL();
   tEndDecode(&decoder);
 
@@ -6701,7 +6710,7 @@ int32_t tDeserializeSMAlterKeyExpirationReq(void *buf, int32_t bufLen, SMAlterKe
 
   TAOS_CHECK_EXIT(tStartDecode(&decoder));
   TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pReq->days));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->strategy));
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->strategy, sizeof(pReq->strategy)));
   DECODESQL();
   tEndDecode(&decoder);
 
@@ -11560,7 +11569,7 @@ int32_t tDeserializeSSsMigrateDbReq(void *buf, int32_t bufLen, SSsMigrateDbReq *
   tDecoderInit(&decoder, buf, bufLen);
 
   TAOS_CHECK_EXIT(tStartDecode(&decoder));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->db));
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->db, sizeof(pReq->db)));
   tEndDecode(&decoder);
 
 _exit:
@@ -17605,12 +17614,17 @@ static int32_t tDecodeCorrelationName(SDecoder* pDecoder, char* pName, size_t ca
   int32_t  code = TSDB_CODE_SUCCESS;
   int32_t  lino = 0;
   char*    pWire = NULL;
-  uint32_t len = 0;
-  TAOS_CHECK_EXIT(tDecodeCStrAndLen(pDecoder, &pWire, &len));
+  uint32_t wireLen = 0;
+  TAOS_CHECK_EXIT(tDecodeBinary(pDecoder, (uint8_t**)&pWire, &wireLen));
   QUERY_CHECK_NULL(pWire, code, lino, _exit, TSDB_CODE_INVALID_MSG);
-  QUERY_CHECK_CONDITION(len < capacity && '\0' == pWire[len] && NULL == memchr(pWire, '\0', len), code, lino,
-                        _exit, TSDB_CODE_INVALID_MSG);
-  memcpy(pName, pWire, len + 1);
+  // wireLen == 0 is never produced by tEncodeCorrelationName()/tEncodeCStrWithLen(), which always
+  // write the trailing '\0' (empty string is wireLen == 1). tDecodeBinary() leaves pWire at the
+  // decoded region end for a zero length, so a field at the end of the frame becomes a one-past-end
+  // pointer; reading pWire[wireLen] then runs past the exact-sized RPC buffer (CWE-125).
+  QUERY_CHECK_CONDITION(wireLen > 0 && wireLen <= capacity && '\0' == pWire[wireLen - 1] &&
+                            NULL == memchr(pWire, '\0', wireLen - 1),
+                        code, lino, _exit, TSDB_CODE_INVALID_MSG);
+  memcpy(pName, pWire, wireLen);
 
 _exit:
   if (TSDB_CODE_SUCCESS != code) {
@@ -21672,7 +21686,7 @@ int tDecodeSVCreateStbReq(SDecoder *pCoder, SVCreateStbReq *pReq) {
     // after ownTagStart, so guard each read; leave names empty when absent.
     for (int32_t i = 0; i < pReq->numParents; ++i) {
       if (tDecodeIsEnd(pCoder)) break;
-      TAOS_CHECK_EXIT(tDecodeCStrTo(pCoder, pReq->parentStbFNames[i]));
+      TAOS_CHECK_EXIT(tDecodeCStrToFixed(pCoder, pReq->parentStbFNames[i], sizeof(pReq->parentStbFNames[i])));
     }
   } else {
     pReq->numParents = 0;
@@ -25010,7 +25024,7 @@ int32_t tDeserializeSViewMetaReq(void *buf, int32_t bufLen, SViewMetaReq *pReq) 
   tDecoderInit(&decoder, buf, bufLen);
 
   TAOS_CHECK_EXIT(tStartDecode(&decoder));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->fullname));
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->fullname, sizeof(pReq->fullname)));
 
   tEndDecode(&decoder);
 
@@ -25878,6 +25892,8 @@ void tDeleteMqBatchMetaRsp(SMqBatchMetaRsp *pRsp) {
 bool hasExtSchema(const SExtSchema *pExtSchema) { return pExtSchema->typeMod != 0; }
 
 #ifdef USE_MOUNT
+#include "libs/transport/trpc.h"
+
 int32_t tSerializeSMountStbInfo(void *buf, int32_t bufLen, int32_t *pFLen, SMountStbInfo *pInfo) {
   SEncoder        encoder = {0};
   int32_t         code = 0, lino = 0;
@@ -25981,12 +25997,21 @@ int32_t tDeserializeSCreateMountReq(void *buf, int32_t bufLen, SCreateMountReq *
   TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->mountName));
   TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->ignoreExist));
   TAOS_CHECK_EXIT(tDecodeI16v(&decoder, &pReq->nMounts));
+  // The handler logs *dnodeIds / mountPaths[0] right after decoding, before any privilege
+  // check, so a frame with no mounts would make it dereference NULL. Legal clients always
+  // send exactly one mount, hence anything <= 0 is malformed.
+  if (pReq->nMounts <= 0) {
+    TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  }
   if (pReq->nMounts > 0) {
     TSDB_CHECK_NULL((pReq->dnodeIds = taosMemoryMalloc(pReq->nMounts * sizeof(int32_t))), code, lino, _exit, terrno);
-    TSDB_CHECK_NULL((pReq->mountPaths = taosMemoryMalloc(pReq->nMounts * sizeof(char *))), code, lino, _exit, terrno);
+    // calloc so a partially decoded frame leaves the remaining slots NULL for
+    // tFreeSCreateMountReq(), which walks all nMounts entries.
+    TSDB_CHECK_NULL((pReq->mountPaths = taosMemoryCalloc(pReq->nMounts, sizeof(char *))), code, lino, _exit, terrno);
     for (int32_t i = 0; i < pReq->nMounts; ++i) {
       TAOS_CHECK_EXIT(tDecodeI32v(&decoder, &pReq->dnodeIds[i]));
-      TAOS_CHECK_EXIT(tDecodeCStrAlloc(&decoder, &pReq->mountPaths[i]));
+      // The handler passes mountPaths[i] to %s; require the terminator to be inside the blob.
+      TAOS_CHECK_EXIT(tDecodeCStrAllocChecked(&decoder, (void **)&pReq->mountPaths[i], NULL));
     }
   }
   DECODESQL();
@@ -26231,6 +26256,9 @@ int32_t tDeserializeSMountInfo(SDecoder *decoder, SMountInfo *pInfo, bool extrac
   TAOS_CHECK_EXIT(tDecodeI64v(decoder, &pInfo->clusterId));
   TAOS_CHECK_EXIT(tDecodeI32v(decoder, &pInfo->dnodeId));
   TAOS_CHECK_EXIT(tDecodeBinary(decoder, (uint8_t **)&pInfo->pVal, &pInfo->valLen));
+  if (pInfo->valLen != (uint32_t)sizeof(SRpcHandleInfo)) {
+    TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  }
   TAOS_CHECK_EXIT(tDecodeI32v(decoder, &nDb));
   if (nDb > 0) {
     TSDB_CHECK_NULL((pInfo->pDbs = taosArrayInit_s(sizeof(SMountDbInfo), nDb)), code, lino, _exit, terrno);
@@ -27062,7 +27090,7 @@ int32_t tDeserializeSRefreshExtSourceReq(void *buf, int32_t bufLen, SRefreshExtS
   int32_t  lino;
   tDecoderInit(&decoder, (char *)buf, bufLen);
   TAOS_CHECK_EXIT(tStartDecode(&decoder));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->source_name));
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->source_name, sizeof(pReq->source_name)));
   tEndDecode(&decoder);
 _exit:
   tDecoderClear(&decoder);

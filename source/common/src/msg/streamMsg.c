@@ -8020,10 +8020,8 @@ static int32_t tDeserializeSTriggerCalcParam(SDecoder* pDecoder, SArray**ppParam
 
     if (!ignoreNotificationInfo) {
       TAOS_CHECK_EXIT(tDecodeI32(pDecoder, &param->notifyType));
-      uint64_t pathLen = 0;
-      TAOS_CHECK_EXIT(tDecodeBinaryAlloc(pDecoder, (void**)&param->eventConditionPath, &pathLen));
-      uint64_t len = 0;
-      TAOS_CHECK_EXIT(tDecodeBinaryAlloc(pDecoder, (void**)&param->extraNotifyContent, &len));
+      TAOS_CHECK_EXIT(tDecodeCStrAllocChecked(pDecoder, (void**)&param->eventConditionPath, NULL));
+      TAOS_CHECK_EXIT(tDecodeCStrAllocChecked(pDecoder, (void**)&param->extraNotifyContent, NULL));
     }
   }
 
@@ -11869,8 +11867,7 @@ int32_t tDeserializeStRtFuncInfo(SDecoder* pDecoder, SStreamRuntimeFuncInfo* pIn
     TAOS_CHECK_EXIT(tDecodeU64(pDecoder, &pInfo->streamGen));
   }
   if (!tDecodeIsEnd(pDecoder)) {
-    uint64_t pathLen = 0;
-    TAOS_CHECK_EXIT(tDecodeBinaryAlloc(pDecoder, (void**)&pInfo->curEventConditionPath, &pathLen));
+    TAOS_CHECK_EXIT(tDecodeCStrAllocChecked(pDecoder, (void**)&pInfo->curEventConditionPath, NULL));
   }
 _exit:
   return code;

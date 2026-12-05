@@ -4522,16 +4522,14 @@ static int32_t checkTableClauseFirstToken(SInsertParseContext* pCxt, SVnodeModif
     return code;
   }
 
-  // MOD became a keyword when the infix remainder operator was introduced, but the grammar
-  // declares "%fallback NK_ID MOD" so that existing objects named mod keep working. The VALUES
-  // pre-parser re-tokenizes the raw SQL, so the token still carries TK_MOD instead of the
-  // fallback TK_NK_ID. Accept it here as an identifier, otherwise INSERT into such a table fails.
-  if (TK_MOD == pTbName->type) {
-    parserDebug("QID:0x%" PRIx64 ", accept keyword token MOD as table name: %.*s",
-                pCxt->pComCxt->requestId, pTbName->n, pTbName->z);
+  // The VALUES pre-parser reads raw tokens before the grammar applies its identifier fallback.
+  bool isKeywordName = TK_MOD == pTbName->type || TK_DIV == pTbName->type;
+  if (isKeywordName) {
+    parserDebug("QID:0x%" PRIx64 ", accept keyword as table name: %.*s", pCxt->pComCxt->requestId, pTbName->n,
+                pTbName->z);
   }
-  if (TK_NK_ID != pTbName->type && TK_NK_STRING != pTbName->type &&
-      TK_NK_QUESTION != pTbName->type && TK_MOD != pTbName->type) {
+  bool isTableIdentifier = TK_NK_ID == pTbName->type || isKeywordName;
+  if (!isTableIdentifier && TK_NK_STRING != pTbName->type && TK_NK_QUESTION != pTbName->type) {
     return buildSyntaxErrMsg(&pCxt->msg, "table_name is expected", pTbName->z);
   }
 
@@ -4562,9 +4560,7 @@ static int32_t checkTableClauseFirstToken(SInsertParseContext* pCxt, SVnodeModif
     return TSDB_CODE_SUCCESS;
   }
 
-  // Keep the fixed-name flag in sync with the identifier path above: MOD is accepted as an
-  // identifier for backward compatibility, so it is a fixed (non-bind) table name too.
-  if (TK_NK_ID == pTbName->type || TK_MOD == pTbName->type) {
+  if (isTableIdentifier) {
     pCxt->stmtTbNameFlag |= IS_FIXED_VALUE;
   }
 

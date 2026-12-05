@@ -39,13 +39,14 @@ class TestUdfC:
         """Udf for C language
 
         1. Compile UDF C code
-        2. Create scalar UDF function bit_and
+        2. Create scalar UDF function bitand
         3. Create aggregate UDF function l2norm
-        4. Test scalar UDF function bit_and
+        4. Test scalar UDF function bitand
 
         Since: v3.0.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -90,27 +91,27 @@ class TestUdfC:
 
         if platform.system().lower() == "windows":
             tdSql.execute(
-                f"create function bit_and as '{bitand_path}' outputtype int;"
+                f"create function bitand as '{bitand_path}' outputtype int;"
             )
             tdSql.execute(
                 f"create aggregate function l2norm as '{l2norm_path}' outputtype double bufSize 8;"
             )
         else:
             tdSql.execute(
-                f"create function bit_and as '{bitand_path}' outputtype int;"
+                f"create function bitand as '{bitand_path}' outputtype int;"
             )
             tdSql.execute(
                 f"create aggregate function l2norm as '{l2norm_path}' outputtype double bufSize 8;"
             )
 
         tdSql.error(
-            f"create function bit_and as '/tmp/udf/libbitand.so' oputtype json;"
+            f"create function bitand as '/tmp/udf/libbitand.so' oputtype json;"
         )
 
         tdSql.query(f"show functions;")
         tdSql.checkRows(2)
 
-        tdSql.query(f"select bit_and(f, f) from t;")
+        tdSql.query(f"select bitand(f, f) from t;")
         tdSql.checkRows(2)
 
         tdSql.checkData(0, 0, 1)
@@ -124,7 +125,7 @@ class TestUdfC:
 
         tdSql.execute(f"create table t2 (ts timestamp, f1 int, f2 int);")
         tdSql.execute(f"insert into t2 values(now, 0, 0)(now+1s, 1, 1);")
-        tdSql.query(f"select bit_and(f1, f2) from t2;")
+        tdSql.query(f"select bitand(f1, f2) from t2;")
         tdSql.checkRows(2)
 
         tdSql.checkData(0, 0, 0)
@@ -137,7 +138,7 @@ class TestUdfC:
         tdSql.checkData(0, 0, 1.414213562)
 
         tdSql.execute(f"insert into t2 values(now+2s, 1, null)(now+3s, null, 2);")
-        tdSql.query(f"select bit_and(f1, f2) from t2;")
+        tdSql.query(f"select bitand(f1, f2) from t2;")
         tdLog.info(
             f"{tdSql.getRows()}) , {tdSql.getData(0,0)} , {tdSql.getData(1,0)} , {tdSql.getData(2,0)} , {tdSql.getData(3,0)}"
         )
@@ -166,7 +167,7 @@ class TestUdfC:
 
         tdSql.checkData(0, 1, 18.547236991)
 
-        tdSql.query(f"select l2norm(bit_and(f2, f1)), l2norm(bit_and(f1, f2)) from t2;")
+        tdSql.query(f"select l2norm(bitand(f2, f1)), l2norm(bitand(f1, f2)) from t2;")
         tdLog.info(f"{tdSql.getRows()}) , {tdSql.getData(0,0)} , {tdSql.getData(0,1)}")
         tdSql.checkRows(1)
 
@@ -175,7 +176,7 @@ class TestUdfC:
         tdSql.checkData(0, 1, 1.414213562)
 
         tdSql.query(
-            f"select l2norm(f2) from udf.t2 group by 1-bit_and(f1, f2) order by 1-bit_and(f1,f2);"
+            f"select l2norm(f2) from udf.t2 group by 1-bitand(f1, f2) order by 1-bitand(f1,f2);"
         )
         tdLog.info(
             f"{tdSql.getRows()}) , {tdSql.getData(0,0)} , {tdSql.getData(1,0)} , {tdSql.getData(2,0)}"
@@ -191,7 +192,7 @@ class TestUdfC:
 
 
 
-# sql drop function bit_and;
+# sql drop function bitand;
 # sql show functions;
 # if $rows != 1 then
 #  return -1
