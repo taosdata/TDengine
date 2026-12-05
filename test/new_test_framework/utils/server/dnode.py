@@ -587,7 +587,8 @@ class TDDnode:
         if self.asan:
             stopCmd = "%s -s stop -n dnode%d" % (self.execPath, self.index)
             tdLog.info("execute script: " + stopCmd)
-            os.system(stopCmd)
+            if os.system(stopCmd) != 0:
+                tdLog.exit("failed to stop dnode%d; see stop script output and dnode logs" % self.index)
             return
 
         if not self.remoteIP == "":
@@ -648,7 +649,8 @@ class TDDnode:
         if self.asan:
             stopCmd = "%s -s stop -n dnode%d" % (self.execPath, self.index)
             tdLog.info("execute script: " + stopCmd)
-            os.system(stopCmd)
+            if os.system(stopCmd) != 0:
+                tdLog.exit("failed to stop dnode%d; see stop script output and dnode logs" % self.index)
             return
 
         if not self.remoteIP == "":

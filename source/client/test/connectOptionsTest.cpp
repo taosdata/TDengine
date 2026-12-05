@@ -1048,6 +1048,46 @@ TEST(charsetCase, charset_Test) {
 }
 
 #ifndef DISALLOW_NCHAR_WITHOUT_ICONV
+TEST(charsetCase, FetchStatefulNcharWithFinalShift) {
+  if (!taosValidateEncodec("ISO-2022-JP")) GTEST_SKIP();
+  std::unique_ptr<TAOS, decltype(&taos_close)> conn(
+      taos_connect("localhost", "root", "taosdata", nullptr, 0), taos_close);
+  ASSERT_NE(nullptr, conn.get());
+  ASSERT_EQ(0, taos_options_connection(conn.get(),
+                                       TSDB_OPTION_CONNECTION_CHARSET,
+                                       "ISO-2022-JP"));
+
+  // Each pair of hiragana occupies 8 bytes of UCS-4 and 10 encoded bytes.
+  const char sql[] =
+      "select v from ("
+      "select 1 as n, cast(char(27,36,66,36,34,36,34,27,40,66)"
+      " as nchar(2)) as v union all "
+      "select 2, cast(null as nchar(2)) union all "
+      "select 3, cast('' as nchar(2)) union all "
+      "select 4, cast(char(27,36,66,36,34,36,34,27,40,66) as nchar(2))"
+      ") q order by n";
+  std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> result(
+      taos_query(conn.get(), sql), taos_free_result);
+  ASSERT_EQ(0, taos_errno(result.get())) << taos_errstr(result.get());
+  const char kana[] = "\x1b$B$\"$\"\x1b(B";
+  const char* expected[] = {kana, nullptr, "", kana};
+  for (const char* value : expected) {
+    TAOS_ROW row = taos_fetch_row(result.get());
+    ASSERT_NE(nullptr, row) << taos_errstr(result.get());
+    if (value == nullptr) {
+      EXPECT_EQ(nullptr, row[0]);
+    } else {
+      ASSERT_NE(nullptr, row[0]);
+      const int* lengths = taos_fetch_lengths(result.get());
+      ASSERT_NE(nullptr, lengths);
+      ASSERT_EQ(strlen(value), (size_t)lengths[0]);
+      EXPECT_EQ(0, memcmp(row[0], value, lengths[0]));
+    }
+  }
+  EXPECT_EQ(nullptr, taos_fetch_row(result.get()));
+  EXPECT_EQ(0, taos_errno(result.get()));
+}
+
 TEST(charsetCase, CastVarcharLiteralToNchar) {
   // GBK and CP936 both encode '中' as D6 D0.
   const char sql[] = "select cast('\xD6\xD0\xD6\xD0\xD6\xD0' as nchar(2))";

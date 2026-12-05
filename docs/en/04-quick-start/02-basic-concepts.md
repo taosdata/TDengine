@@ -30,7 +30,7 @@ A metric refers to a physical quantity, such as current, voltage, or temperature
 
 ### Tag
 
-A tag refers to a static attribute associated with a sensor, device, or other data collection point. These are attributes that do not change over time, such as device model, color, or location. The data type of tags can be any type. Although tags themselves are static, in practical applications, you may need to modify, delete, or add tags. Unlike quantities collected, the amount of tag data stored remains relatively stable over time and does not show a significant growth trend. In the example of smart meters, location and group ID are typical tags.
+A tag refers to a static attribute associated with a sensor, device, or other data collection point. These are attributes that do not change over time, such as device model, color, or location. Tags support various data types such as integer, floating-point, boolean, and string (see [Data Types](../05-tdengine-sql/01-datatype.md) in the SQL manual for the full list). Although tags themselves are static, in practical applications, you may need to modify, delete, or add tags. Unlike quantities collected, the amount of tag data stored remains relatively stable over time and does not show a significant growth trend. In the example of smart meters, location and group ID are typical tags.
 
 ### Data Collection Point
 
@@ -102,7 +102,7 @@ Timestamps play a crucial role in time-series data processing, especially when a
 
 - Local date and time: The local time of a specific region, usually expressed as a string in the format `YYYY-MM-DD HH24:MI:SS.MS`, without time zone information, such as `2021-07-21 12:00:00.000`.
 - Time zone: Standard time for different geographic locations. Coordinated Universal Time (UTC) or Greenwich Mean Time is the international time standard; other time zones are usually expressed as an offset from UTC, such as `UTC+8` for UTC+08:00.
-- UTC timestamp: The number of milliseconds since the UNIX epoch (UTC 1970-01-01 00:00:00). For example, `1700000000000` corresponds to `2023-11-14 22:13:20 (UTC+0)`.
+- UTC timestamp: The elapsed time since the UNIX epoch (UTC 1970-01-01 00:00:00); TDengine supports millisecond, microsecond, or nanosecond precision, with millisecond as the default. For example, at millisecond precision, `1700000000000` corresponds to `2023-11-14 22:13:20` (UTC+0).
 
 When TDengine stores time-series data, it stores UTC timestamps. When writing data, TDengine handles timestamps in two ways:
 
