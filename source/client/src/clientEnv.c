@@ -1391,11 +1391,13 @@ void taos_init_imp(void) {
 
   initQueryModuleMsgHandle();
 #ifndef DISALLOW_NCHAR_WITHOUT_ICONV
-  if ((tsCharsetCxt = taosConvInit(tsCharset)) == NULL) {
+  void *charsetCxt = taosConvInit(tsCharset);
+  if (charsetCxt == NULL) {
     tscInitRes = terrno;
     tscError("failed to init conv");
     return;
   }
+  atomic_store_ptr(&tsCharsetCxt, charsetCxt);
 #endif
 #if !defined(TD_ASTRA)
   ENV_ERR_RET(tzInit(), "failed to init timezone");

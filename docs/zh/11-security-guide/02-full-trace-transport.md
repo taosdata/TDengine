@@ -453,7 +453,7 @@ ALTER DNODE <dnode_id> RELOAD TLS;
 
 ```ini
 # taos.cfg
-# 0=不压缩  1=固定压缩  2=自适应压缩
+# -1：所有消息都不压缩；0：所有消息都压缩；N (N>0)：只有大于 N 个字节的消息才压缩。
 compressMsgSize 0
 ```
 

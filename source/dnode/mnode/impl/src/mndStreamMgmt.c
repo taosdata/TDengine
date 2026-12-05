@@ -1307,6 +1307,8 @@ void* msmSearchCalcExtScanPlan(SArray* pList) {
   return NULL;
 }
 
+static int32_t msmBindCalcReaderPlan(const char* scanPlan, SNodeList* subEP, SStmStatus* pInfo, char** result);
+
 int32_t msmBuildReaderDeployInfo(SStmTaskDeploy* pDeploy, void* calcScanPlan, SStmStatus* pInfo, bool triggerReader) {
   SStreamReaderDeployMsg* pMsg = &pDeploy->msg.reader;
   pMsg->triggerReader = triggerReader;
@@ -1341,9 +1343,13 @@ int32_t msmBuildReaderDeployInfo(SStmTaskDeploy* pDeploy, void* calcScanPlan, SS
     SStreamReaderDeployFromCalc* pCalc = &pMsg->msg.calc;
     pCalc->execReplica = pInfo->runnerDeploys * atomic_load_32(&pInfo->runnerReplica);
     if (calcScanPlan) {
-      pCalc->calcScanPlan = taosStrdup(calcScanPlan);
-      if (NULL == pCalc->calcScanPlan) {
-        return terrno;
+      if (pInfo->calcSubqueryEndpoints) {
+        char* boundPlan = NULL;
+        TAOS_CHECK_RETURN(msmBindCalcReaderPlan(calcScanPlan, pInfo->calcSubqueryEndpoints, pInfo, &boundPlan));
+        pCalc->calcScanPlan = boundPlan;
+      } else {
+        pCalc->calcScanPlan = taosStrdup(calcScanPlan);
+        if (NULL == pCalc->calcScanPlan) return terrno;
       }
       pCalc->freeScanPlan = true;
     }
@@ -1619,6 +1625,10 @@ int32_t msmBuildRunnerDeployInfo(SStmTaskDeploy* pDeploy, SSubplan* plan, SStrea
   pMsg->streamName = pInfo->streamName;
   //TAOS_CHECK_EXIT(nodesCloneNode((SNode*)plan, (SNode**)&pMsg->pPlan));
   pMsg->pPlan = plan;
+  if (plan != NULL) {
+    plan->streamRunnerDeploys = pInfo->runnerDeploys;
+    plan->streamRunnerReplicas = pMsg->execReplica;
+  }
   pMsg->outDBFName = pInfo->pCreate->outDB;
   pMsg->outTblName = pInfo->pCreate->outTblName;
   pMsg->outTblType = pStream->pCreate->outTblType;
@@ -3253,32 +3263,33 @@ static int32_t msmBuildRunnerTasksImpl(SStmGrpCtx* pCtx, int32_t dagIdx, SStmSta
         msttDebug("runner task deploy built, subplan level:%d, taskIdx:%d, groupId:%d, subplanId:%d",
             i, pTask->taskIdx, plan->id.groupId, plan->id.subplanId);
 
-        if (subQ) {
-          if (i == 0) {
-            SStmTaskSrcAddr addr = {0};
-            SDownstreamSourceNode* pSource = NULL;
-
-            addr.taskId = pDeploy->task.taskId;
-            addr.vgId = pDeploy->task.nodeId;
-            addr.groupId = plan->id.groupId;
-            addr.epset = mndGetDnodeEpsetById(pCtx->pMnode, pDeploy->task.nodeId);
-            TAOS_CHECK_EXIT(msmRememberEndpoint(pCtx, SDB_DNODE, pDeploy->task.nodeId, &addr.epset));
-
-            TAOS_CHECK_EXIT(nodesMakeNode(QUERY_NODE_DOWNSTREAM_SOURCE, (SNode**)&pSource));
-            pSource->addr.epSet = addr.epset;
-            pSource->addr.nodeId = addr.vgId;
-
-            pSource->clientId = streamId;
-            pSource->taskId = pDeploy->task.taskId;
-            pSource->sId = 0;
-            pSource->execId = 0;
-            pSource->fetchMsgType = TDMT_STREAM_FETCH_FROM_RUNNER;
-            pSource->localExec = false;
-
-            TAOS_CHECK_EXIT(nodesListMakeStrictAppend(subEP, (SNode *)pSource));
-	  }
-        } else {
+        // Only consumers of other subqueries need the preceding Runner endpoints.
+        // Unmarked plans include consumers and plans created by older versions.
+        if (!subQ || !plan->streamSubquery) {
           TAOS_CHECK_EXIT(nodesCloneList(*subEP, &plan->pSubQ));
+        }
+        if (subQ && i == 0) {
+          SStmTaskSrcAddr addr = {0};
+          SDownstreamSourceNode* pSource = NULL;
+
+          addr.taskId = pDeploy->task.taskId;
+          addr.vgId = pDeploy->task.nodeId;
+          addr.groupId = plan->id.groupId;
+          addr.epset = mndGetDnodeEpsetById(pCtx->pMnode, pDeploy->task.nodeId);
+          TAOS_CHECK_EXIT(msmRememberEndpoint(pCtx, SDB_DNODE, pDeploy->task.nodeId, &addr.epset));
+
+          TAOS_CHECK_EXIT(nodesMakeNode(QUERY_NODE_DOWNSTREAM_SOURCE, (SNode**)&pSource));
+          pSource->addr.epSet = addr.epset;
+          pSource->addr.nodeId = addr.vgId;
+
+          pSource->clientId = streamId;
+          pSource->taskId = pDeploy->task.taskId;
+          pSource->sId = 0;
+          pSource->execId = 0;
+          pSource->fetchMsgType = TDMT_STREAM_FETCH_FROM_RUNNER;
+          pSource->localExec = false;
+
+          TAOS_CHECK_EXIT(nodesListMakeStrictAppend(subEP, (SNode *)pSource));
         }
       }
 
@@ -3477,7 +3488,7 @@ _exit:
 }
 
 // The caller owns subEP through serialization. Restore the decoded plan's original list before freeing it.
-static int32_t msmBindCalcReaderPlan(const char* scanPlan, SNodeList* subEP, char** result) {
+static int32_t msmBindCalcReaderPlan(const char* scanPlan, SNodeList* subEP, SStmStatus* pInfo, char** result) {
   SNode*  node = NULL;
   int32_t code = nodesStringToNode(scanPlan, &node);
   if (code == TSDB_CODE_SUCCESS) {
@@ -3487,6 +3498,8 @@ static int32_t msmBindCalcReaderPlan(const char* scanPlan, SNodeList* subEP, cha
       SSubplan*  plan = (SSubplan*)node;
       SNodeList* saved = plan->pSubQ;
       plan->pSubQ = subEP;
+      plan->streamRunnerDeploys = pInfo->runnerDeploys;
+      plan->streamRunnerReplicas = atomic_load_32(&pInfo->runnerReplica);
       code = nodesNodeToString(node, false, result, NULL);
       plan->pSubQ = saved;
       if (code == TSDB_CODE_SUCCESS && *result == NULL) code = TSDB_CODE_OUT_OF_MEMORY;
@@ -3516,7 +3529,7 @@ int32_t msmQueueVgroupCalcReaders(SStmGrpCtx* pCtx, SStreamObj* pStream, SStmSta
 #ifdef BUILD_TEST_SEAM
       if (pCtx && pCtx->draft && gTdSeam_msmDeployPhase) gTdSeam_msmDeployPhase("reader-bind", pStream->name);
 #endif
-      TAOS_CHECK_EXIT(msmBindCalcReaderPlan(scan->scanPlan, subEP, &boundPlan));
+      TAOS_CHECK_EXIT(msmBindCalcReaderPlan(scan->scanPlan, subEP, pInfo, &boundPlan));
       previous = scan;
     }
     TAOS_CHECK_EXIT(
@@ -3573,6 +3586,8 @@ static int32_t msmBuildRunnerTasks(SStmGrpCtx* pCtx, SStmStatus* pInfo, SStreamO
   TAOS_CHECK_EXIT(code);
 
   TAOS_CHECK_EXIT(msmQueueVgroupCalcReaders(pCtx, pStream, pInfo, pSubEP));
+  pInfo->calcSubqueryEndpoints = pSubEP;
+  pSubEP = NULL;
 
 _exit:
   nodesDestroyNode((SNode *)pPlan);
@@ -3795,6 +3810,8 @@ static int32_t msmPublishBuiltTasks(SStmGrpCtx* ctx, SStreamObj* stream, SStmSta
   int64_t published = taosGetTimestampMs();
   live->trigReaders = built->trigReaders;
   live->calcReaders = built->calcReaders;
+  live->calcSubqueryEndpoints = built->calcSubqueryEndpoints;
+  built->calcSubqueryEndpoints = NULL;
   live->calcReaderNum = built->calcReaderNum;
   live->triggerTask = built->triggerTask;
   built->trigReaders = NULL;
@@ -4372,8 +4389,10 @@ static int32_t msmReLaunchReaderTask(SMnode* mnode, SStreamObj* pStream, SStmTas
   entry.deploy.task.seriousId = pAction->id.seriousId;
   entry.deploy.task.nodeId = pAction->id.nodeId;
   entry.deploy.task.taskIdx = pAction->id.taskIdx;
+  if (!trigger) code = nodesCloneList(pStatus->calcSubqueryEndpoints, &snapshot.calcSubqueryEndpoints);
   msmUnlockActionBuild();
-  code = msmBuildReaderDeployInfo(&entry.deploy, scan ? scan->scanPlan : NULL, &snapshot, trigger);
+  if (!code) code = msmBuildReaderDeployInfo(&entry.deploy, scan ? scan->scanPlan : NULL, &snapshot, trigger);
+  nodesDestroyList(snapshot.calcSubqueryEndpoints);
   msmLockActionBuild();
 
   SStmStatus* live = msmSameBuildEpoch(epoch) ? taosHashGet(mStreamMgmt.streamMap, &streamId, sizeof(streamId)) : NULL;
@@ -7382,14 +7401,16 @@ static int32_t msmDeployRequestedCalcReaders(SStmGrpCtx* ctx, SStmTaskStatusMsg*
   SStreamObj           stream = {0};
   SStmPlacementVersion placement = msmPlacementVersion(ctx->pMnode->pSdb);
 
+  int32_t code = nodesCloneList(live->calcSubqueryEndpoints, &snapshot.calcSubqueryEndpoints);
   msmUnlockActionBuild();
-  int32_t code = mndAcquireStream(build.pMnode, input->name, &row);
+  if (!code) code = mndAcquireStream(build.pMnode, input->name, &row);
   if (!code && (!row || row->pCreate->streamId != streamId)) code = TSDB_CODE_MND_STREAM_NOT_RUNNING;
   if (!code) {
     msmSnapshotStreamRow(row, &stream);
     draft.tasks = taosArrayInit(taosArrayGetSize(missing), sizeof(SStmTaskToDeployExt));
     code = draft.tasks ? msmPrepareRequestedCalcReaders(&build, &stream, &snapshot, missing) : terrno;
   }
+  nodesDestroyList(snapshot.calcSubqueryEndpoints);
   msmResumeReaderRequest(ctx, epoch);
   live = ctx->runtimeExpired ? NULL : msmReaderRequestOwner(task);
   if (!live || live->deployInput != input || atomic_load_64(&live->buildVersion) != version ||

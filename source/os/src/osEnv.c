@@ -31,6 +31,7 @@ char            tsTimezoneStr[TD_TIMEZONE_LEN] = {0};
 char            tsLocale[TD_LOCALE_LEN] = {0};
 char            tsCharset[TD_CHARSET_LEN] = {0};
 void           *tsCharsetCxt = NULL;
+int32_t         tsCharsetCacheSize = 32;
 bool            tsEnableCoreFile = 1;
 int64_t         tsPageSizeKB = 0;
 int64_t         tsOpenMax = 0;

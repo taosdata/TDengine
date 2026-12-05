@@ -28,7 +28,8 @@ class TestStreamFetch:
     def test_stream_fetch(self):
         """Stream fetch data from runner
         
-        1. Check stream interval result
+        1. Wait for interval and count streams to become Running within a deadline.
+        2. Wait for output tables and complete row counts, then check detail values.
 
 
         Since: v3.3.8.11
@@ -39,6 +40,7 @@ class TestStreamFetch:
 
         History:
             - 2026-01-06 Stephen Jin Created
+            - 2026-12-03 hrchen-ci Bound readiness waits and tolerate missing output tables
 
         """
 
@@ -86,26 +88,12 @@ class TestStreamFetch:
             if "No stream available snode now" not in str(e):
                 raise Exception(f" user cant  create stream no snode ,but create success")
 
-        while True:
-            tdSql.query(f"select status from information_schema.ins_streams")
-            if tdSql.getData(0,0) == "Running":
-                tdLog.info("Stream is running!")
-                break
-
-            tdLog.debug(f"current stream status: {tdSql.getData(0,0)}")
-            time.sleep(1)
+        self.waitStreamRunning("meters_stream_interval_3")
 
     def checkIntervalResult(self):
         tdLog.info(f"checkIntervalResult start")
 
-        while True:
-            tdSql.query(f"select count(*) from db.`run_s_3#d0`")
-            if tdSql.getData(0,0) == 4000:
-                tdLog.info(f"get {tdSql.getData(0,0)} rows")
-                break
-
-            tdLog.debug(f"current row count: {tdSql.getData(0,0)}")
-            time.sleep(1)
+        self.waitOutputRows("run_s_3#d0", 4000, "meters_stream_interval_3")
 
         tdSql.query(f"select * from db.`run_s_3#d0` order by ts limit 3065,10")
         tdSql.checkData(7, 1, 9218000)
@@ -146,28 +134,70 @@ class TestStreamFetch:
             if "No stream available snode now" not in str(e):
                 raise Exception(f" user cant  create stream no snode ,but create success")
 
-        while True:
-            tdSql.query(f"select status from information_schema.ins_streams")
-            if tdSql.getData(0,0) == "Running":
-                tdLog.info("Stream is running!")
-                break
-
-            tdLog.debug(f"current stream status: {tdSql.getData(0,0)}")
-            time.sleep(1)
+        self.waitStreamRunning("meters_stream_count")
 
     def checkCountResult(self):
-        tdLog.info(f"checkIntervalResult start")
+        tdLog.info(f"checkCountResult start")
 
-        while True:
-            tdSql.query(f"select count(*) from db.`run_c_3#d0`")
-            if tdSql.getData(0,0) == 3999:
-                tdLog.info(f"get {tdSql.getData(0,0)} rows")
-                break
-
-            tdLog.debug(f"current row count: {tdSql.getData(0,0)}")
-            time.sleep(1)
+        self.waitOutputRows("run_c_3#d0", 3999, "meters_stream_count")
 
         tdSql.query(f"select * from db.`run_c_3#d0` order by ts limit 3065,10")
         tdSql.checkData(7, 1, 3073000)
 
         tdLog.info(f"check stream result successfully.")
+
+    def waitStreamRunning(self, stream_name, timeout=60):
+        deadline = time.monotonic() + timeout
+        status = None
+        while time.monotonic() < deadline:
+            tdSql.query(
+                "select status from information_schema.ins_streams "
+                f"where db_name='db' and stream_name='{stream_name}'",
+                queryTimes=1,
+            )
+            status = tdSql.getData(0, 0) if tdSql.queryRows else None
+            if status == "Running":
+                tdLog.info(f"Stream {stream_name} is running!")
+                return
+            time.sleep(min(1, max(0, deadline - time.monotonic())))
+        raise AssertionError(
+            f"Stream {stream_name} did not become Running within {timeout}s; status={status}"
+        )
+
+    def waitOutputRows(self, table_name, expected, stream_name, timeout=180):
+        deadline = time.monotonic() + timeout
+        rows = None
+        last_error = None
+        while time.monotonic() < deadline:
+            try:
+                # Let this deadline own retries, including asynchronous table creation.
+                tdSql.query(f"select count(*) from db.`{table_name}`", queryTimes=1)
+            except Exception as exc:
+                errno = getattr(exc, "errno", None)
+                if errno is None or (errno & 0xFFFF) != 0x2603:
+                    raise
+                rows = None
+                last_error = str(exc)
+            else:
+                rows = tdSql.getData(0, 0)
+                last_error = None
+                if rows == expected:
+                    tdSql.checkData(0, 0, expected)
+                    tdLog.info(f"get {rows} rows from db.`{table_name}`")
+                    return
+            tdLog.debug(f"db.`{table_name}`: rows={rows}, last_error={last_error}")
+            time.sleep(min(1, max(0, deadline - time.monotonic())))
+
+        try:
+            tdSql.query(
+                "select status from information_schema.ins_streams "
+                f"where db_name='db' and stream_name='{stream_name}'",
+                queryTimes=1,
+            )
+            status = tdSql.getData(0, 0) if tdSql.queryRows else None
+        except Exception as exc:
+            status = f"unavailable: {exc}"
+        raise AssertionError(
+            f"Stream {stream_name}: db.`{table_name}` did not reach {expected} rows "
+            f"within {timeout}s; status={status}, rows={rows}, last_error={last_error}"
+        )
