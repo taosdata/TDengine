@@ -295,7 +295,7 @@ def preserve_case_server_logs(work_dir, destination):
     if not os.path.isdir(source_root):
         return
     for node in os.listdir(source_root):
-        if not (node.startswith("dnode") and node[5:].isdigit()):
+        if node != "psim" and not (node.startswith("dnode") and node[5:].isdigit()):
             continue
         for section in ("cfg", "log"):
             source = os.path.join(source_root, node, section)
