@@ -49,7 +49,7 @@ InfoBeforeFile={#MyAppBeforeInstallTxt}
 OutputDir={#MyAppOutputDir}
 OutputBaseFilename={#MyAppInstallName}
 SetupIconFile={#MyAppIco}
-UninstallDisplayIcon={#MyAppIco}
+UninstallDisplayIcon={app}\include\{#ExtractFileName(MyAppIco)}
 Compression=lzma
 SolidCompression=yes
 DisableDirPage=no
@@ -257,12 +257,12 @@ Name: {app}\include; Type: filesandordirs
 Name: "desktopicon";Description: "{cm:CreateDesktopIcon}"; GroupDescription:"{cm:AdditionalIcons}"; Flags: checkablealone
 
 [Icons]
-Name:"{group}\{#CusPrompt} Shell"; Filename: "{app}\include\{#MyAppTaosExeName}" ; Parameters: "{#CusPrompt}.exe" ; IconFilename: "{app}\include\{#MyAppIco}"
+Name:"{group}\{#CusPrompt} Shell"; Filename: "{app}\include\{#MyAppTaosExeName}" ; Parameters: "{#CusPrompt}.exe" ; IconFilename: "{app}\include\{#ExtractFileName(MyAppIco)}"
 Name:"{group}\Open {#CusName} Directory"; Filename: "{app}\"
-Name:"{group}\{#CusPrompt}Benchmark"; Filename: "{app}\include\{#MyAppTaosExeName}" ; Parameters: "{#CusPrompt}Benchmark.exe" ; IconFilename: "{app}\include\{#MyAppIco}"
-Name:"{group}\{#CusPrompt}dump"; Filename: "{app}\include\{#MyAppTaosExeName}" ; Parameters: "{#CusPrompt}dump.exe" ; IconFilename: "{app}\include\{#MyAppIco}"
-Name:"{group}\{cm:UninstallProgram,{#CusName}}"; Filename: "{uninstallexe}" ; IconFilename: "{app}\include\{#MyAppIco}"
-Name:"{commondesktop}\{#CusPrompt} Shell"; Filename: "{app}\include\{#MyAppTaosExeName}" ; Parameters: "{#CusPrompt}.exe" ; Tasks: desktopicon; WorkingDir: "{app}" ; IconFilename: "{app}\include\{#MyAppIco}"
+Name:"{group}\{#CusPrompt}Benchmark"; Filename: "{app}\include\{#MyAppTaosExeName}" ; Parameters: "{#CusPrompt}Benchmark.exe" ; IconFilename: "{app}\include\{#ExtractFileName(MyAppIco)}"
+Name:"{group}\{#CusPrompt}dump"; Filename: "{app}\include\{#MyAppTaosExeName}" ; Parameters: "{#CusPrompt}dump.exe" ; IconFilename: "{app}\include\{#ExtractFileName(MyAppIco)}"
+Name:"{group}\{cm:UninstallProgram,{#CusName}}"; Filename: "{uninstallexe}" ; IconFilename: "{app}\include\{#ExtractFileName(MyAppIco)}"
+Name:"{commondesktop}\{#CusPrompt} Shell"; Filename: "{app}\include\{#MyAppTaosExeName}" ; Parameters: "{#CusPrompt}.exe" ; Tasks: desktopicon; WorkingDir: "{app}" ; IconFilename: "{app}\include\{#ExtractFileName(MyAppIco)}"
 
 
 [Messages]
