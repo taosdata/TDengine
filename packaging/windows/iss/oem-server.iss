@@ -29,7 +29,6 @@
 #define MyAppPluginsName "\plugins\*"
 #define MyAppExeName "\*.exe"
 #define MyAppTaosExeName "\taos.bat"
-#define MyAppTaosdemoExeName "\taosBenchmark.exe"
 #define MyAppDLLName "\*.dll"
 ;#define MyAppVersion "3.0"
 ;#define MyAppInstallName "TDengine"
@@ -69,7 +68,7 @@ Name: "chinesesimp"; MessagesFile: "compiler:Default.isl"
 #include "fq_runtime_files.issinc"
 ;Source: {#MyAppSourceDir}{#MyAppAllFile}; DestDir: "{app}"; Flags: igNoreversion recursesubdirs createallsubdirs
 Source: ..\windows\taos.bat; DestDir: "{app}\include"; Flags: igNoreversion;
-Source: {#CusPrompt}.ico; DestDir: "{app}\include"; Flags: igNoreversion;
+Source: {#MyAppIco}; DestDir: "{app}\include"; Flags: igNoreversion;
 Source: ..\windows\start-all.bat; DestDir: "{app}"; Flags: igNoreversion;
 Source: ..\windows\reconcile-tsdb-nodes.ps1; DestDir: "{app}"; Flags: ignoreversion;
 Source: ..\windows\stop-all.bat; DestDir: "{app}"; Flags: igNoreversion;
@@ -94,7 +93,6 @@ Source: {#MyAppSourceDir}{#MyAppIncludeName}; DestDir: "{app}\include"; Excludes
 Source: {#MyAppSourceDir}\plugins\*; DestDir: "{app}\plugins"; Flags: igNoreversion recursesubdirs createallsubdirs
 ;Source: {#MyAppSourceDir}\{#CusPrompt}_odbc\*; DestDir: "{app}\{#CusPrompt}_odbc"; Flags: igNoreversion recursesubdirs createallsubdirs
 Source: {#MyAppSourceDir}{#MyAppExeName}; DestDir: "{app}"; Excludes: {#MyAppExcludeSource} ; Flags: igNoreversion recursesubdirs createallsubdirs
-Source: {#MyAppSourceDir}{#MyAppTaosdemoExeName}; DestDir: "{app}"; Flags: igNoreversion recursesubdirs createallsubdirs
 Source: {#MyAppSourceDir}\*.dll; DestDir: "{app}"; Flags: igNoreversion recursesubdirs createallsubdirs
 Source: {#MyAppSourceDir}\*.xml; DestDir: "{app}"; Flags: igNoreversion recursesubdirs createallsubdirs
 
@@ -1130,10 +1128,10 @@ RunOnceId: "removeopc2"; Filename: "C:\Windows\SysWOW64\regsvr32.exe"; Parameter
 Name: "desktopicon";Description: "{cm:CreateDesktopIcon}"; GroupDescription:"{cm:AdditionalIcons}"; Flags: checkablealone
 
 [Icons]
-Name:"{group}\{#CusPrompt} Shell"; Filename: "{app}\include\{#MyAppTaosExeName}" ; Parameters: "{#CusPrompt}.exe" ; IconFilename: "{app}\include\{#MyAppIco}"
+Name:"{group}\{#CusPrompt} Shell"; Filename: "{app}\include\{#MyAppTaosExeName}" ; Parameters: "{#CusPrompt}.exe" ; IconFilename: "{app}\include\{#ExtractFileName(MyAppIco)}"
 Name:"{group}\Open {#CusName} Directory"; Filename: "{app}\"
-Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}" ; IconFilename: "{app}\include\{#MyAppIco}"
-Name:"{commondesktop}\{#CusPrompt} Shell"; Filename: "{app}\include\{#MyAppTaosExeName}" ; Parameters: "{#CusPrompt}.exe" ; Tasks: desktopicon; WorkingDir: "{app}" ; IconFilename: "{app}\include\{#MyAppIco}"
+Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}" ; IconFilename: "{app}\include\{#ExtractFileName(MyAppIco)}"
+Name:"{commondesktop}\{#CusPrompt} Shell"; Filename: "{app}\include\{#MyAppTaosExeName}" ; Parameters: "{#CusPrompt}.exe" ; Tasks: desktopicon; WorkingDir: "{app}" ; IconFilename: "{app}\include\{#ExtractFileName(MyAppIco)}"
 
 
 [Messages]
