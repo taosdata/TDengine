@@ -635,6 +635,97 @@ taos> SELECT MOD(1, 0);
 Query OK, 1 row(s) in set
 ```
 
+### OCT
+
+```sql
+OCT(N)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回 `N` 的八进制字符串表示，等价于 MySQL 的 `CONV(N,10,8)`。`N` 按无符号 64 位整数处理。
+
+**版本**：`v3.5.0.0`
+
+**返回结果类型**：`VARCHAR`，最长 22 个字符。
+
+**适用数据类型**
+
+- `N`：TINYINT、SMALLINT、INT、BIGINT 及其无符号类型、BOOL、FLOAT、DOUBLE、DECIMAL、VARCHAR、NCHAR、TIMESTAMP。
+- 不支持 VARBINARY、BLOB、MEDIUMBLOB、JSON、GEOMETRY。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 若 `N` 为 NULL，返回 NULL。
+- 结果不含前导零，`OCT(0)` 返回 `0`。
+- 有符号负数按 64 位补码回绕，结果不含负号。`CONV(N,10,8)` 的 `from_base` 为正，因此 `N` 按无符号处理。例如 `OCT(-1)` 返回 `1777777777777777777777`，`OCT(-2)` 返回 `1777777777777777777776`。
+- 无符号整数按 64 位零扩展。`OCT(18446744073709551615)` 返回 `1777777777777777777777`，即长度上界 22。
+- BOOL 的 TRUE 返回 `1`，FALSE 返回 `0`。
+- FLOAT、DOUBLE、DECIMAL 先四舍五入到最近的整数（恰好为半值时远离 0），再按 64 位补码取八进制；NaN、正负无穷以及四舍五入后超出 BIGINT 范围的值返回 NULL。例如 `OCT(16.5)` 返回 `21`（16.5 舍入为 17），`OCT(-2.5)` 返回 `1777777777777777777775`（舍入为 -3）。
+- VARCHAR、NCHAR 按十进制整数前缀解析：跳过前导空白，识别可选正负号，遇到非数字字符即结束；无法解析时返回 0，整数部分溢出时饱和到 BIGINT 边界，不产生告警。例如 `OCT('20')` 返回 `24`。
+- TIMESTAMP 按连接时区格式化为 `YYYYMMDDHHMMSS` 十进制数值，小数秒四舍五入到秒，再取八进制。同一时间文本在各自会话时区下解析时，`OCT` 结果一致（该数值只由本地日期时间分量构成）；反之，同一时刻（相同 tick 值）在不同时区会话下会渲染出不同的数字。无法换算为公元 0～9999 年内本地日期时间的值返回 NULL。
+- 取整、补码与文本解析规则与 [BIT_COUNT](#bit_count) 完全一致。
+
+**与 MySQL 8.0 的兼容性差异**
+
+- 返回类型：MySQL 返回当前字符集下的字符串，TDengine 返回 `VARCHAR`。内容恒为 ASCII 八进制数字，无字符集歧义。
+- 二进制参数：MySQL 会把 `VARBINARY`、`BLOB` 按字符串到数值的规则解析后取八进制，TDengine 在翻译期直接拒绝。需要该行为时，`BLOB`、`MEDIUMBLOB` 可先显式 `CAST(... AS VARCHAR)`；`VARBINARY` 不能作为 `CAST` 的输入，无此替代路径。
+- 浮点特殊值与越界值：NaN、正负无穷以及四舍五入后超出 64 位整数范围的值在 TDengine 返回 NULL，MySQL 的结果随版本和转换规则变化。
+- 文本参数：TDengine 不产生逐行告警，整数部分溢出时饱和到有符号 64 位边界；MySQL 按无符号 64 位及其告警规则处理。
+- TIMESTAMP：两端都使用 `+0` 的 `YYYYMMDDHHMMSS` 数值上下文；MySQL `DATETIME` 支持公元 1000～9999 年，TDengine 的 `TIMESTAMP` 范围由引擎定义。无法解析的时间文本作字面量时在 `CAST` 阶段报错，作列值在运行期转换失败时按 0（epoch）处理而不报错，此时 `OCT` 返回该 0 值对应的八进制结果。
+- 结果长度上限：MySQL 规定字符串函数结果超过 `max_allowed_packet` 时返回 NULL，TDengine 无该变量，且 `OCT` 的结果上界恒为 22 字节，不会触发该路径。
+- 其他类型：TDengine 在翻译期拒绝 JSON、GEOMETRY 参数。
+
+**示例**
+
+```sql
+taos> SELECT OCT(12);
+ oct(12) |
+==========
+ 14      |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT(0), OCT(8), OCT(20), OCT(1024);
+ oct(0) | oct(8) | oct(20) | oct(1024) |
+========================================
+ 0      | 10     | 24      | 2000      |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT(-1), OCT(-2);
+ oct(-1)                | oct(-2)                |
+==================================================
+ 1777777777777777777777 | 1777777777777777777776 |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT(16.5), OCT(16.4), OCT(2.5), OCT(-2.5);
+ oct(16.5) | oct(16.4) | oct(2.5) | oct(-2.5)              |
+============================================================
+ 21        | 20        | 3        | 1777777777777777777775 |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT('20'), OCT('12abc'), OCT('abc');
+ oct('20') | oct('12abc') | oct('abc') |
+========================================
+ 24        | 14           | 0          |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT(CAST('2026-11-23 15:45:22' AS TIMESTAMP));
+ oct(cast('2026-11-23 15:45:22' as timestamp)) |
+================================================
+ 446655103061132                               |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT(NULL), OCT(1e308);
+ oct(null) | oct(1e308) |
+=========================
+ NULL      | NULL       |
+Query OK, 1 row(s) in set
+```
+
 ### PI
 
 ```sql

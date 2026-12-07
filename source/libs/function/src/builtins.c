@@ -3143,6 +3143,10 @@ static int32_t translateOutVarchar(SFunctionNode* pFunc, char* pErrBuf, int32_t 
     case FUNCTION_TYPE_BLOCK_DIST_INFO:
       bytes = sizeof(STableBlockDistInfo);
       break;
+    case FUNCTION_TYPE_OCT:
+      // UINT64_MAX renders as 22 octal digits; the bound is fixed, not input-derived.
+      bytes = OCT_MAX_DIGITS + VARSTR_HEADER_SIZE;
+      break;
     case FUNCTION_TYPE_TO_CHAR:
     case FUNCTION_TYPE_DATE:
       bytes = 4096;
@@ -10279,6 +10283,48 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
     .initFunc     = NULL,
     // Directly reuse powFunction (libm pow() with NULL propagation and Inf/NaN -> NULL).
     .sprocessFunc = powFunction,
+    .finalizeFunc = NULL,
+  },
+  // Append new functions: persisted plans store the registry index as funcId.
+  // Keep oct at the tail so existing function IDs stay stable.
+  //
+  // Input whitelist note: the validDataType mask below MUST list the concrete
+  // string type bits (VARCHAR_TYPE, NCHAR_TYPE) rather than the composite
+  // FUNC_PARAM_SUPPORT_VAR_TYPE / FUNC_PARAM_SUPPORT_STRING_TYPE bits.
+  // paramSupportDataType dispatches each data type to its own paramSupport*
+  // predicate, and those predicates already accept the wide bits implicitly:
+  //   paramSupportVarBinary accepts VARB_TYPE / ALL_TYPE / VAR_TYPE / STRING_TYPE
+  //   paramSupportJSON      accepts JSON_TYPE / ALL_TYPE / VAR_TYPE
+  //   paramSupportGeometry  accepts GEOMETRY_TYPE / ALL_TYPE / VAR_TYPE
+  // So a whitelist containing VAR_TYPE would let VARBINARY, JSON and GEOMETRY all
+  // bypass the rejection logic. Likewise FUNC_PARAM_SUPPORT_BLOB_TYPE covers both
+  // BLOB and MEDIUMBLOB (they share paramSupportBlob); omitting it rejects both.
+  {
+    .name = "oct",
+    .type = FUNCTION_TYPE_OCT,
+    .classification = FUNC_MGT_SCALAR_FUNC,
+    .fqPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 1,
+                   .maxParamNum = 1,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE |
+                                                            FUNC_PARAM_SUPPORT_BOOL_TYPE |
+                                                            FUNC_PARAM_SUPPORT_VARCHAR_TYPE |
+                                                            FUNC_PARAM_SUPPORT_NCHAR_TYPE |
+                                                            FUNC_PARAM_SUPPORT_TIMESTAMP_TYPE |
+                                                            FUNC_PARAM_SUPPORT_DECIMAL_TYPE |
+                                                            FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE}},
+    .translateFunc = translateOutVarchar,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = octFunction,
     .finalizeFunc = NULL,
   },
 };

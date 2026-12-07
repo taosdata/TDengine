@@ -755,6 +755,97 @@ taos> SELECT MOD(1, 0);
 Query OK, 1 row(s) in set
 ```
 
+### OCT
+
+```sql
+OCT(N)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the octal string representation of `N`, equivalent to MySQL's `CONV(N,10,8)`. `N` is treated as an unsigned 64-bit integer.
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: `VARCHAR`, up to 22 characters long.
+
+**Applicable Data Types**:
+
+- `N`: TINYINT, SMALLINT, INT, BIGINT and their unsigned variants, BOOL, FLOAT, DOUBLE, DECIMAL, VARCHAR, NCHAR, TIMESTAMP.
+- VARBINARY, BLOB, MEDIUMBLOB, JSON and GEOMETRY are not supported.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Returns NULL if `N` is NULL.
+- The result contains no leading zeros, and `OCT(0)` returns `0`.
+- Signed negative numbers wrap in 64-bit two's complement, and the result carries no minus sign. The `from_base` of `CONV(N,10,8)` is positive, so `N` is treated as unsigned. For example, `OCT(-1)` returns `1777777777777777777777`, and `OCT(-2)` returns `1777777777777777777776`.
+- Unsigned integers are zero-extended to 64 bits. `OCT(18446744073709551615)` returns `1777777777777777777777`, which is the upper bound of 22 characters.
+- BOOL TRUE returns `1` and FALSE returns `0`.
+- FLOAT, DOUBLE and DECIMAL are first rounded to the nearest integer (half values away from zero), then converted to octal in 64-bit two's complement; NaN, positive or negative infinity, and values outside the BIGINT range after rounding return NULL. For example, `OCT(16.5)` returns `21` (16.5 rounds to 17), and `OCT(-2.5)` returns `1777777777777777777775` (rounds to -3).
+- VARCHAR and NCHAR are parsed as a decimal integer prefix: leading blanks are skipped, an optional sign is accepted, and parsing stops at the first non-digit character. Text that cannot be parsed returns 0; an integer part beyond the BIGINT range saturates at the BIGINT boundary without a warning. For example, `OCT('20')` returns `24`.
+- TIMESTAMP is formatted in the connection time zone as the decimal value `YYYYMMDDHHMMSS`, with the fractional second rounded to the nearest second, and the resulting value is then converted to octal. For the same timestamp text parsed in each session's own time zone, `OCT` returns the same result (the value is built from the local date-time components only); conversely, one instant (the same tick value) renders as different digits in different session time zones. Values that cannot be converted to a local date-time within years 0 to 9999 return NULL.
+- The rounding, two's complement and text parsing rules are identical to those of [BIT_COUNT](#bit_count).
+
+**Differences from MySQL 8.0**:
+
+- Return type: MySQL returns a string in the current character set, while TDengine returns `VARCHAR`. The content always consists of ASCII octal digits, so there is no character set ambiguity.
+- Binary arguments: MySQL parses `VARBINARY` and `BLOB` with the string-to-number rules before converting them to octal, while TDengine rejects them at translation time. If you need that behavior, `BLOB` and `MEDIUMBLOB` can first go through an explicit `CAST(... AS VARCHAR)`; `VARBINARY` is not accepted as `CAST` input, so no such workaround exists for it.
+- Floating-point special values and out-of-range values: NaN, positive or negative infinity, and values outside the 64-bit integer range after rounding return NULL in TDengine, while the MySQL result varies with the version and the conversion rules.
+- Text arguments: TDengine raises no per-row warning and saturates the integer part at the signed 64-bit boundary on overflow, while MySQL uses the unsigned 64-bit range and its own warning rules.
+- TIMESTAMP: both sides use the `+0` `YYYYMMDDHHMMSS` numeric context; MySQL `DATETIME` supports years 1000 to 9999, while the range of the TDengine `TIMESTAMP` type is defined by the engine. A time text that cannot be parsed reports an error at the `CAST` stage when it is a literal, but converts to 0 (the epoch) without an error when a column value fails at run time, in which case `OCT` returns the octal form of that 0 value.
+- Result length limit: MySQL returns NULL when the result of a string function exceeds `max_allowed_packet`; TDengine has no such variable, and the result of `OCT` is always at most 22 bytes, so this path is never triggered.
+- Other types: TDengine rejects JSON and GEOMETRY arguments at translation time.
+
+**Example**:
+
+```sql
+taos> SELECT OCT(12);
+ oct(12) |
+==========
+ 14      |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT(0), OCT(8), OCT(20), OCT(1024);
+ oct(0) | oct(8) | oct(20) | oct(1024) |
+========================================
+ 0      | 10     | 24      | 2000      |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT(-1), OCT(-2);
+ oct(-1)                | oct(-2)                |
+==================================================
+ 1777777777777777777777 | 1777777777777777777776 |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT(16.5), OCT(16.4), OCT(2.5), OCT(-2.5);
+ oct(16.5) | oct(16.4) | oct(2.5) | oct(-2.5)              |
+============================================================
+ 21        | 20        | 3        | 1777777777777777777775 |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT('20'), OCT('12abc'), OCT('abc');
+ oct('20') | oct('12abc') | oct('abc') |
+========================================
+ 24        | 14           | 0          |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT(CAST('2026-11-23 15:45:22' AS TIMESTAMP));
+ oct(cast('2026-11-23 15:45:22' as timestamp)) |
+================================================
+ 446655103061132                               |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT(NULL), OCT(1e308);
+ oct(null) | oct(1e308) |
+=========================
+ NULL      | NULL       |
+Query OK, 1 row(s) in set
+```
+
 ### RAND
 
 ```sql

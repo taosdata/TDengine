@@ -373,6 +373,10 @@ typedef enum EFunctionType {
   // TIME_ALIGN forward fill (NEXT); not user-facing, injected by the planner.
   FUNCTION_TYPE_FILL_NEXT = 4600,
   FUNCTION_TYPE_LOG10 = 4700,
+  // MySQL-compatible OCT(N): unsigned 64-bit octal string, equivalent to CONV(N,10,8).
+  // 4800 (not 4701) keeps the enum's 100-wide segmentation, leaving room in this
+  // segment for further same-family functions.
+  FUNCTION_TYPE_OCT = 4800,
   // user defined funcion
   FUNCTION_TYPE_UDF = 10000
 } EFunctionType;
