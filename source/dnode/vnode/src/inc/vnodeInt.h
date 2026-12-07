@@ -169,6 +169,9 @@ int             metaOpen(SVnode* pVnode, SMeta** ppMeta, int8_t rollback);
 int             metaUpgrade(SVnode* pVnode, SMeta** ppMeta);
 int32_t         metaRebuildVTableStats(SMeta* pMeta);
 void            metaClose(SMeta** pMeta);
+void            metaCloseStorage(SMeta* pMeta);
+void            metaReplaceStorage(SMeta* pMeta, SMeta* pSrc);
+int32_t         metaOpenCompacted(SVnode* pVnode, SMeta** ppMeta);
 int             metaBegin(SMeta* pMeta, int8_t fromSys);
 TXN*            metaGetTxn(SMeta* pMeta);
 int             metaCommit(SMeta* pMeta, TXN* txn);
@@ -543,7 +546,15 @@ struct SVnode {
   int32_t   diskPrimary;
   SVnodeCfg config;
   SMsgCb    msgCb;
-  bool      disableWrite;
+  bool      disableWrite;  // guarded by mutex: set by a meta compact or a snapshot writer while it replaces pMeta
+  int32_t   snapReaders;   // guarded by mutex: open snapshot readers, they keep pMeta cursors across calls, so a meta
+                           // compact must wait for them to close before it replaces pMeta
+  // Write requests being processed. Incremented together with the disableWrite check under mutex, so a meta compact
+  // that has set disableWrite (under the same mutex) sees every write admitted before it. Decremented and read with
+  // atomics only, so finishing a write takes no lock.
+  int32_t   writing;
+  bool      metaCompacting;  // guarded by mutex: true while a meta compact holds disableWrite; a snapshot writer
+                             // refuses to open in that case, otherwise it takes disableWrite over as it always did
   bool      mounted;
   int8_t    closing;  // atomic flag: 1 = vnodeClose in progress, async tasks should exit early
 
