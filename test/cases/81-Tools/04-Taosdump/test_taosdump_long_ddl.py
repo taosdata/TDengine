@@ -72,7 +72,7 @@ class TestTaosdumpLongDdl:
         )
         expected_stb_ddl = (
             f"CREATE STABLE `{stb}` (`ts` TIMESTAMP, {col_defs}) "
-            f"TAGS (`loc` INT) SECURITY_LEVEL 0 SECURE_DELETE 0"
+            f"TAGS (`loc` INT) SECURITY_LEVEL 0 SECURE_DELETE 0 RECORD_RECV_TIME 0"
         )
         # explicit runtime guard, not assert: python -O strips asserts, and a setup
         # regression that shrank the DDL below the boundary must fail the test here

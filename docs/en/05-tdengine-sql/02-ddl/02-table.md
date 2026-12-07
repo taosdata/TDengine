@@ -36,6 +36,7 @@ table_option: {
     COMMENT 'string_value'
   | SMA(col_name [, col_name] ...)
   | TTL value
+  | RECORD_RECV_TIME {0 | 1}
 }
 ```
 
@@ -55,6 +56,7 @@ Parameter Description:
 1. COMMENT: Table comment. Can be used for supertables, subtables, and basic tables. The maximum length is 1024 bytes.
 2. SMA: Small Materialized Aggregates, provides block-based pre-computation to accelerate aggregation queries. Pre-computation types include MAX, MIN, and SUM. By default, the system creates block-wise SMA for most columns (some types such as `BINARY` and `NCHAR` are not created by default); if `SMA(col_name, ...)` is specified at table creation, block-wise SMA is created only for the listed columns. Available for supertables and basic tables.
 3. TTL: Time to Live, a parameter used by users to specify the lifespan of a table. If this parameter is specified when creating a table, TDengine automatically deletes the table after its existence exceeds the specified TTL time. This TTL time is approximate, the system does not guarantee deletion at the exact time but ensures that such a mechanism exists and will eventually delete it. TTL is measured in days, with a range of [0, 2147483647], defaulting to 0, meaning no limit, with the expiration time being the table creation time plus TTL time. TTL is not associated with the database KEEP parameter; if KEEP is smaller than TTL, data may be deleted before the table is removed.
+4. RECORD_RECV_TIME: Whether to record the time when data reaches the server. The value is `0` (off, default) or `1` (on). It is a table-level option and is available for both super tables and normal tables; child tables inherit the setting of their super table. When enabled, the server records a receive time for each row, which can be queried through the [`_recv_time`](../04-data-query/01-query.md#pseudo-columns) pseudo column. `SELECT *` and `DESCRIBE` do not show the column, and users cannot write to it. It adds 8 bytes per row, which counts toward the row length limit. Rows written before the option was enabled read `NULL`; after turning the option off and on again, the column starts fresh and values recorded before it was turned off are not restored. Virtual tables and system tables do not support this option. Use `SHOW CREATE TABLE` to check the current value.
 
 ## Create Basic Table
 
@@ -143,6 +145,7 @@ alter_table_options:
 alter_table_option: {
     TTL value
   | COMMENT 'string_value'
+  | RECORD_RECV_TIME {0 | 1}
 }
 ```
 
@@ -161,11 +164,13 @@ The following modifications can be made to basic tables:
 9. `DROP TAG`: Drop a tag.
 10. `RENAME TAG`: Change the name of an owned tag. Only the display name changes; the tag value is preserved. The new name must not clash with an existing column or tag of the table. Supported since v3.4.3.0.
 11. Basic tables do not support tag references: `ADD TAG ... FROM ...` and `SET TAG ... = db_name.table_name.tag_name` are both rejected; `JSON` tags cannot be added with `ADD TAG`.
+12. RECORD_RECV_TIME: Turn receive-time recording on or off for an existing table. See Parameter Description below.
 
 Parameter Description:
 
 1. COMMENT: Table comment. Can be used for supertables, subtables, and basic tables. The maximum length is 1024 bytes.
 2. TTL: Time to Live, a parameter used by users to specify the lifespan of a table. If this parameter is specified when creating a table, TDengine automatically deletes the table after its existence exceeds the specified TTL time. This TTL time is approximate, and the system does not guarantee that it will definitely delete the table at that time, but only ensures that there is such a mechanism and it will eventually be deleted. The TTL unit is days, with a range of [0, 2147483647], defaulting to 0, meaning no limit, and the expiration time is the table creation time plus the TTL time. TTL is not related to the database KEEP parameter. If KEEP is smaller than TTL, data may already be deleted before the table is deleted.
+3. RECORD_RECV_TIME: Whether to record the time when data reaches the server. The value is `0` (off) or `1` (on). See the Parameter Description under [Create Table](#create-table). For a normal table, `SHOW CREATE TABLE` outputs `RECORD_RECV_TIME 1` when the option is on and omits it when the option is off.
 
 ### Add column
 
@@ -226,6 +231,27 @@ ALTER TABLE tb_name TTL value;
 ```sql
 ALTER TABLE tb_name COMMENT 'string_value';
 ```
+
+### Record Receive Time
+
+The table option `RECORD_RECV_TIME` controls whether the time when data reaches the server is recorded. It can be specified when creating a table or changed later:
+
+```sql
+-- Enable when creating the table
+CREATE TABLE dev_status (ts TIMESTAMP, status INT) RECORD_RECV_TIME 1;
+
+-- Enable or disable on an existing table
+ALTER TABLE dev_status RECORD_RECV_TIME 1;
+ALTER TABLE dev_status RECORD_RECV_TIME 0;
+
+-- Check the current value
+SHOW CREATE TABLE dev_status;
+
+-- Query the receive time
+SELECT ts, status, _recv_time FROM dev_status;
+```
+
+When enabled, every written row records the time when the server received it, which can be queried through the `_recv_time` pseudo column. The receive time is unrelated to the data timestamp `ts`: they are close for real-time writes but may differ greatly for backfilled historical data, so do not treat `_recv_time - ts` as the link latency. Rows written before the option was enabled read `NULL`. This option is usually enabled only for troubleshooting and should be turned off when no longer needed.
 
 ## Modify Subtable
 

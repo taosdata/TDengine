@@ -1831,7 +1831,16 @@ class TestTsma:
         tdSql.error('create tsma tsma_illegal on test.meters function(last(c1),last_row(c1)) interval(5m)',-2147471095) 
 
         #  Invalid function para type 
-        tdSql.error('create tsma tsma_illegal on test.meters function(avg(c8)) interval(5m)',-2147473406)  
+        tdSql.error('create tsma tsma_illegal on test.meters function(avg(c8)) interval(5m)',-2147473406)
+
+        # the hidden RECORD_RECV_TIME column is not a user column, so a tsma can never aggregate it
+        tdSql.execute('create stable test.meters_rt (ts timestamp, c1 int) tags (t1 int) record_recv_time 1')
+        tdSql.execute('create table test.norm_rt (ts timestamp, c1 int) record_recv_time 1')
+        tdSql.error('create tsma tsma_illegal on test.meters_rt function(count(_recv_time)) interval(5m)', -2147471096)
+        tdSql.error('create tsma tsma_illegal on test.meters_rt function(avg(c1), max(_recv_time)) interval(5m)', -2147471096)
+        tdSql.error('create tsma tsma_illegal on test.norm_rt function(last(_recv_time)) interval(5m)', -2147471096)
+        tdSql.execute('drop table test.norm_rt')
+        tdSql.execute('drop stable test.meters_rt')  
 
     def tsma_flush_query(self):
         tdSql.execute('insert into test.norm_tb (ts,c1,c2) values (now,1,2)(now+1s,2,3)(now+2s,2,3)(now+3s,2,3) (now+4s,1,2)(now+5s,2,3)(now+6s,2,3)(now+7s,2,3); select  /*+ skip_tsma()*/  avg(c1),avg(c2) from  test.norm_tb interval(10m);select  avg(c1),avg(c2) from  test.norm_tb interval(10m);select * from information_schema.ins_stream_tasks;', queryTimes=1)

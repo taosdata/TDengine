@@ -474,6 +474,7 @@ The reserved keywords are listed below:
 | `READ`           | |
 | `REBALANCE`      | `v3.3.7.0`+ |
 | `RECALCULATE`    | |
+| `RECORD_RECV_TIME` | |
 | `RECURSIVE`      | |
 | `REDISTRIBUTE`   | |
 | `REFRESH`        | `v3.4.2.0`+ |
@@ -723,6 +724,7 @@ The reserved keywords are listed below:
 | `_QDURATION`       | |
 | `_QEND`            | |
 | `_QSTART`          | |
+| `_RECV_TIME`       | |
 | `_ROWTS`           | |
 | `_TAGS`            | |
 | `_TCURRENT_TS`     | |

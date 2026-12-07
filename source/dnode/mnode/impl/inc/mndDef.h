@@ -1109,7 +1109,8 @@ typedef struct {
     uint32_t flags;
     struct {
       uint32_t securityLevel : 3;  // TD: 6671585124
-      uint32_t padding : 29;
+      uint32_t recordRecvTime : 1;  // RECORD_RECV_TIME: 0 off (also legacy objects), 1 on
+      uint32_t padding : 28;
     };
   };
   // VST inheritance

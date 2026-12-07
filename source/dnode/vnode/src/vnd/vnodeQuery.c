@@ -395,6 +395,18 @@ int32_t vnodeGetTableMeta(SVnode *pVnode, SRpcMsg *pMsg, bool direct) {
 
   code = tCloneVtableReferenceExt(&mer1.me.referenceExt, &metaRsp.referenceExt);
   if (code != TSDB_CODE_SUCCESS) goto _exit;
+
+  // RECORD_RECV_TIME: the hidden receive-time column (always the last column) is internal. Strip it from the meta
+  // returned to clients and tell them through recordRecvTime that it exists, so the parser can resolve _recv_time.
+  metaRsp.recordRecvTime = 0;
+  if (!hasColRef(mer1.me.type) && HAS_RECV_TIME_COL(metaRsp.pSchemas, metaRsp.numOfColumns)) {
+    if (metaRsp.numOfTags > 0) {
+      (void)memmove(&metaRsp.pSchemas[metaRsp.numOfColumns - 1], &metaRsp.pSchemas[metaRsp.numOfColumns],
+                    sizeof(SSchema) * metaRsp.numOfTags);
+    }
+    metaRsp.numOfColumns--;
+    metaRsp.recordRecvTime = 1;
+  }
   vnodeDebugTableMeta(&metaRsp);
 
   // encode and send response
@@ -717,6 +729,18 @@ int32_t vnodeGetTableCfg(SVnode *pVnode, SRpcMsg *pMsg, bool direct) {
         }
       }
     }
+  }
+
+  // RECORD_RECV_TIME: strip the hidden receive-time column (always last) from the cfg returned to clients
+  // (SHOW CREATE TABLE, taosdump). The vnode does not store the option value of a normal table, so an existing
+  // hidden column is reported as RECV_TIME_ON.
+  if (!hasColRef(cfgRsp.tableType) && HAS_RECV_TIME_COL(cfgRsp.pSchemas, cfgRsp.numOfColumns)) {
+    if (cfgRsp.numOfTags > 0) {
+      (void)memmove(&cfgRsp.pSchemas[cfgRsp.numOfColumns - 1], &cfgRsp.pSchemas[cfgRsp.numOfColumns],
+                    sizeof(SSchema) * cfgRsp.numOfTags);
+    }
+    cfgRsp.numOfColumns--;
+    cfgRsp.recordRecvTime = RECV_TIME_ON;
   }
 
   code = tCloneVtableReferenceExt(&mer1.me.referenceExt, &cfgRsp.referenceExt);

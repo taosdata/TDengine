@@ -506,3 +506,104 @@ TEST(MetaColRefDecode, InvalidColRefCountRejected) {
   EXPECT_EQ(TSDB_CODE_INVALID_MSG, meteDecodeColRefEntry(&dec, &entry));
   tDecoderClear(&dec);
 }
+
+// ============================================================================
+// The hidden receive-time column owns the fixed col id TSDB_RECV_TIME_COL_ID (INT16_MAX - 1). Column and tag ids of a
+// normal table come from one counter (ncid) that only grows, so ADD COLUMN and ADD TAG must stop handing out ids
+// before that value. The table is created directly with a last column id close to the limit, so no ADD/DROP loop is
+// needed to burn ids.
+// ============================================================================
+namespace {
+
+class MetaRecvTimeColId : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    memset(&vnode_, 0, sizeof(vnode_));
+    vnode_.config.vgId = 1;
+    vnode_.config.szPage = 4096;
+    vnode_.config.szCache = 256;
+    vnode_.config.cacheLast = 0;
+    taosRemoveDir(kTestDir);
+    taosMkDir(kTestDir);
+    vnode_.path = (char*)kTestDir;
+    ASSERT_EQ(0, metaOpen(&vnode_, &pMeta_, 0));
+    ASSERT_NE(nullptr, pMeta_);
+    vnode_.pMeta = pMeta_;
+    ASSERT_EQ(0, metaBegin(pMeta_, META_BEGIN_HEAP_OS));
+  }
+
+  void TearDown() override {
+    metaClose(&pMeta_);
+    taosRemoveDir(kTestDir);
+  }
+
+  // ts(id 1), c1(id 2), c2(id lastColId): the next free id of the table is lastColId + 1
+  void createTable(const char* name, int64_t uid, col_id_t lastColId) {
+    SSchema cols[3] = {};
+    cols[0].type = TSDB_DATA_TYPE_TIMESTAMP;
+    cols[0].colId = 1;
+    cols[0].bytes = 8;
+    tstrncpy(cols[0].name, "ts", TSDB_COL_NAME_LEN);
+    cols[1].type = TSDB_DATA_TYPE_INT;
+    cols[1].colId = 2;
+    cols[1].bytes = 4;
+    tstrncpy(cols[1].name, "c1", TSDB_COL_NAME_LEN);
+    cols[2].type = TSDB_DATA_TYPE_INT;
+    cols[2].colId = lastColId;
+    cols[2].bytes = 4;
+    tstrncpy(cols[2].name, "c2", TSDB_COL_NAME_LEN);
+
+    SVCreateTbReq req = {};
+    req.name = const_cast<char*>(name);
+    req.uid = uid;
+    req.type = TSDB_NORMAL_TABLE;
+    req.ntb.schemaRow.nCols = 3;
+    req.ntb.schemaRow.version = 1;
+    req.ntb.schemaRow.pSchema = cols;
+    ASSERT_EQ(0, metaCreateTable2(pMeta_, ++version_, &req, nullptr));
+  }
+
+  // ADD COLUMN / ADD TAG on a normal table; the response must be a real one, the alter path fills it
+  int32_t alter(const char* tb, int8_t action, const char* field) {
+    SVAlterTbReq req = {};
+    req.tbName = const_cast<char*>(tb);
+    req.action = action;
+    req.colName = const_cast<char*>(field);
+    req.type = TSDB_DATA_TYPE_INT;
+    req.bytes = 4;
+    req.recordRecvTime = -1;
+    STableMetaRsp rsp = {};
+    int32_t       code = metaAlterTable(pMeta_, ++version_, &req, &rsp);
+    tFreeSTableMetaRsp(&rsp);
+    return code;
+  }
+
+  int32_t addColumn(const char* tb, const char* name) { return alter(tb, TSDB_ALTER_TABLE_ADD_COLUMN, name); }
+  int32_t addTag(const char* tb, const char* name) { return alter(tb, TSDB_ALTER_TABLE_ADD_TAG, name); }
+
+  SVnode  vnode_;
+  SMeta*  pMeta_ = nullptr;
+  int64_t version_ = 100;
+};
+
+}  // namespace
+
+// the last id below the hidden column id is still handed out, then the table is full for columns and tags alike
+TEST_F(MetaRecvTimeColId, LastIdBelowRecvTimeColIdIsAcceptedThenRejected) {
+  createTable("nt_col", 800001, TSDB_RECV_TIME_COL_ID - 2);  // next id: TSDB_RECV_TIME_COL_ID - 1
+  ASSERT_EQ(0, addColumn("nt_col", "c3"));
+  EXPECT_EQ(TSDB_CODE_VND_EXCEED_MAX_COL_ID, addColumn("nt_col", "c4"));
+  EXPECT_EQ(TSDB_CODE_VND_EXCEED_MAX_COL_ID, addTag("nt_col", "t1"));
+
+  createTable("nt_tag", 800002, TSDB_RECV_TIME_COL_ID - 2);
+  ASSERT_EQ(0, addTag("nt_tag", "t1"));
+  EXPECT_EQ(TSDB_CODE_VND_EXCEED_MAX_COL_ID, addTag("nt_tag", "t2"));
+  EXPECT_EQ(TSDB_CODE_VND_EXCEED_MAX_COL_ID, addColumn("nt_tag", "c3"));
+}
+
+// a table whose counter already sits on the hidden column id never hands it out
+TEST_F(MetaRecvTimeColId, IdEqualToRecvTimeColIdIsRejected) {
+  createTable("nt_full", 800003, TSDB_RECV_TIME_COL_ID - 1);  // next id: TSDB_RECV_TIME_COL_ID
+  EXPECT_EQ(TSDB_CODE_VND_EXCEED_MAX_COL_ID, addColumn("nt_full", "c3"));
+  EXPECT_EQ(TSDB_CODE_VND_EXCEED_MAX_COL_ID, addTag("nt_full", "t1"));
+}
