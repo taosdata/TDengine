@@ -33,6 +33,7 @@
 #include "query.h"
 #include "querytask.h"
 #include "streamMsg.h"
+#include "../../test/scopedTempDir.h"
 #include "taoserror.h"
 #include "tarray.h"
 #include "thash.h"
@@ -44,8 +45,48 @@ extern "C" int32_t processOrgTbVg(SVtbScanDynCtrlInfo *pVtbScan, SExecTaskInfo *
 extern "C" int32_t vtbScanNext(SOperatorInfo *pOperator, SSDataBlock **pRes);
 extern "C" int32_t buildVirtualNormalChildTableScanChildTableMap(SOperatorInfo *pOperator);
 extern "C" void    destroyColRefInfo(void *info);
+extern "C" int32_t virtualScanTestClassifySources(SOperatorInfo **ppOperators, int32_t count, bool *pCanBorrow);
+extern "C" int32_t virtualScanTestLoadNextBlock(SOperatorInfo *pOperator, bool canBorrow, SSDataBlock **ppBlock);
+extern "C" int32_t virtualScanTestLoadNextParamBlock(SOperatorInfo *pOperator, bool canBorrow, int32_t *pOutputSlotIds,
+                                                     int32_t numOutputSlotIds, SSDataBlock **ppBlock);
+extern "C" int32_t virtualScanTestReleaseSourceAtLimit(SOperatorInfo *pSource, SSDataBlock *pOutput,
+                                                       bool *pReachedEof);
 
 namespace {
+
+int32_t returnVirtualSourceBlock(SOperatorInfo *pOperator, SSDataBlock **ppBlock) {
+  *ppBlock = static_cast<SSDataBlock *>(pOperator->info);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t returnParamVirtualSourceBlock(SOperatorInfo *pOperator, SOperatorParam *, SSDataBlock **ppBlock) {
+  return returnVirtualSourceBlock(pOperator, ppBlock);
+}
+
+SSDataBlock *makeVirtualSourceBlock(int64_t timestamp) {
+  SSDataBlock *pBlock = nullptr;
+  if (createDataBlock(&pBlock) != TSDB_CODE_SUCCESS) return nullptr;
+  SColumnInfoData column = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(timestamp), 1);
+  SColumnInfoData valueColumn = createColumnInfoData(TSDB_DATA_TYPE_BIGINT, sizeof(timestamp), 2);
+  if (blockDataAppendColInfo(pBlock, &column) != TSDB_CODE_SUCCESS ||
+      blockDataAppendColInfo(pBlock, &valueColumn) != TSDB_CODE_SUCCESS ||
+      blockDataEnsureCapacity(pBlock, 1) != TSDB_CODE_SUCCESS) {
+    blockDataDestroy(pBlock);
+    return nullptr;
+  }
+  auto *pColumn = static_cast<SColumnInfoData *>(taosArrayGet(pBlock->pDataBlock, 0));
+  auto *pValueColumn = static_cast<SColumnInfoData *>(taosArrayGet(pBlock->pDataBlock, 1));
+  int64_t value = timestamp * 10;
+  if (colDataSetVal(pColumn, 0, reinterpret_cast<char *>(&timestamp), false) != TSDB_CODE_SUCCESS ||
+      colDataSetVal(pValueColumn, 0, reinterpret_cast<char *>(&value), false) != TSDB_CODE_SUCCESS) {
+    blockDataDestroy(pBlock);
+    return nullptr;
+  }
+  pColumn->hasNull = false;
+  pValueColumn->hasNull = false;
+  pBlock->info.rows = 1;
+  return pBlock;
+}
 
 // Reusable wiring for virtualTableScanCheckNeedRedeploy: a task whose stream
 // runtime holds the vtable deploy state plus an operator stub. The vtbScan
@@ -221,6 +262,118 @@ TEST(VtbTimeAlignDependencyTest, ChecksOnlyPlannedRootsBeforeOpeningExternalSour
       }
     }
   }
+}
+
+TEST(VtbSourceBorrowTest, BorrowsExclusiveSourceAndCopiesSharedSource) {
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> first(makeVirtualSourceBlock(10), blockDataDestroy);
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> second(makeVirtualSourceBlock(20), blockDataDestroy);
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+
+  SOperatorInfo firstOperator = {};
+  SOperatorInfo secondOperator = {};
+  firstOperator.info = first.get();
+  secondOperator.info = second.get();
+  firstOperator.fpSet.getNextFn = returnVirtualSourceBlock;
+  secondOperator.fpSet.getNextFn = returnVirtualSourceBlock;
+
+  SOperatorInfo *sources[] = {&firstOperator, &secondOperator, &firstOperator};
+  bool canBorrow[3] = {};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, virtualScanTestClassifySources(sources, 3, canBorrow));
+  EXPECT_FALSE(canBorrow[0]);
+  EXPECT_TRUE(canBorrow[1]);
+  EXPECT_FALSE(canBorrow[2]);
+
+  SSDataBlock *borrowed = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, virtualScanTestLoadNextBlock(&secondOperator, canBorrow[1], &borrowed));
+  ASSERT_EQ(borrowed, second.get());
+  auto *borrowedColumn = static_cast<SColumnInfoData *>(taosArrayGet(borrowed->pDataBlock, 0));
+  EXPECT_EQ(*reinterpret_cast<int64_t *>(colDataGetData(borrowedColumn, 0)), 20);
+
+  SSDataBlock *copied = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, virtualScanTestLoadNextBlock(&firstOperator, canBorrow[0], &copied));
+  ASSERT_NE(copied, nullptr);
+  ASSERT_NE(copied, first.get());
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> ownedCopy(copied, blockDataDestroy);
+  auto *sourceColumn = static_cast<SColumnInfoData *>(taosArrayGet(first->pDataBlock, 0));
+  int64_t nextTimestamp = 30;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            colDataSetVal(sourceColumn, 0, reinterpret_cast<char *>(&nextTimestamp), false));
+  auto *copyColumn = static_cast<SColumnInfoData *>(taosArrayGet(copied->pDataBlock, 0));
+  EXPECT_EQ(*reinterpret_cast<int64_t *>(colDataGetData(copyColumn, 0)), 10);
+  EXPECT_EQ(borrowed, second.get());
+
+  auto *borrowColumn = static_cast<SColumnInfoData *>(taosArrayGet(second->pDataBlock, 0));
+  borrowColumn->hasNull = true;
+  SSDataBlock *nullFlagCopy = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, virtualScanTestLoadNextBlock(&secondOperator, canBorrow[1], &nullFlagCopy));
+  ASSERT_NE(nullFlagCopy, nullptr);
+  ASSERT_NE(nullFlagCopy, second.get());
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> ownedNullFlagCopy(nullFlagCopy, blockDataDestroy);
+}
+
+TEST(VtbSourceBorrowTest, ParamScanPreservesMappedSourceAndLimitOwnership) {
+  ScopedTestTempDir directory;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, directory.code);
+  struct RestoreTempSpace {
+    int64_t space;
+    std::string path;
+    ~RestoreTempSpace() {
+      tsTempSpace.size.avail = space;
+      tstrncpy(tsTempDir, path.c_str(), PATH_MAX);
+    }
+  } restore{tsTempSpace.size.avail, tsTempDir};
+  tsTempSpace.size.avail = 1024 * 1024 * 1024;
+  tstrncpy(tsTempDir, directory.path, PATH_MAX);
+
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> source(makeVirtualSourceBlock(40), blockDataDestroy);
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> output(makeVirtualSourceBlock(99), blockDataDestroy);
+  ASSERT_NE(source, nullptr);
+  ASSERT_NE(output, nullptr);
+
+  SOperatorInfo sourceOperator = {};
+  sourceOperator.info = source.get();
+  sourceOperator.fpSet.getNextFn = returnVirtualSourceBlock;
+  sourceOperator.fpSet.getNextExtFn = returnParamVirtualSourceBlock;
+
+  SSDataBlock *borrowed = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, virtualScanTestLoadNextParamBlock(&sourceOperator, true, nullptr, 0, &borrowed));
+  ASSERT_EQ(borrowed, source.get());
+
+  int32_t mappedSlots[] = {0, 9};
+  SSDataBlock *mapped = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, virtualScanTestLoadNextParamBlock(&sourceOperator, true, mappedSlots, 2, &mapped));
+  ASSERT_NE(mapped, nullptr);
+  ASSERT_NE(mapped, source.get());
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> ownedMapped(mapped, blockDataDestroy);
+  auto *sourceValue = static_cast<SColumnInfoData *>(taosArrayGet(source->pDataBlock, 1));
+  auto *mappedValue = static_cast<SColumnInfoData *>(taosArrayGet(mapped->pDataBlock, 1));
+  EXPECT_EQ(sourceValue->info.slotId, 2);
+  EXPECT_EQ(mappedValue->info.slotId, 9);
+
+  int64_t nextValue = 500;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            colDataSetVal(sourceValue, 0, reinterpret_cast<char *>(&nextValue), false));
+  EXPECT_EQ(*reinterpret_cast<int64_t *>(colDataGetData(mappedValue, 0)), 400);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataEnsureCapacity(source.get(), 2));
+  auto *sourceTimestamp = static_cast<SColumnInfoData *>(taosArrayGet(source->pDataBlock, 0));
+  int64_t secondTimestamp = 41;
+  int64_t secondValue = 410;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            colDataSetVal(sourceTimestamp, 1, reinterpret_cast<char *>(&secondTimestamp), false));
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            colDataSetVal(sourceValue, 1, reinterpret_cast<char *>(&secondValue), false));
+  source->info.rows = 2;
+
+  bool reachedEof = false;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, virtualScanTestReleaseSourceAtLimit(&sourceOperator, output.get(), &reachedEof));
+  ASSERT_TRUE(reachedEof);
+  ASSERT_EQ(output->info.rows, 1);
+  auto *outputTimestamp = static_cast<SColumnInfoData *>(taosArrayGet(output->pDataBlock, 0));
+  ASSERT_FALSE(colDataIsNull(outputTimestamp, output->info.rows, 0, nullptr));
+  ASSERT_EQ(*reinterpret_cast<int64_t *>(colDataGetData(outputTimestamp, 0)), 40);
+  EXPECT_EQ(*reinterpret_cast<int64_t *>(colDataGetData(sourceValue, 0)), 500);
 }
 
 class VtbTimeAlignLifetimeTest : public testing::TestWithParam<bool> {

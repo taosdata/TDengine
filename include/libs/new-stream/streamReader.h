@@ -366,6 +366,9 @@ typedef struct SStreamTriggerReaderCalcInfo {
   bool                   readerGroupAccepted;
   bool                   readerGroupModeSet;
   bool                   requiresContextPolicy;
+  bool                   readerParamsReleased;
+  bool                   readerHasPendingOutput;
+  int8_t                 fetchInProgress;
   qTaskInfo_t pTaskInfo;
   SStreamRuntimeInfo rtInfo;
   SStreamRuntimeFuncInfo tmpRtFuncInfo;
@@ -380,6 +383,8 @@ int32_t stReaderBindDimensionGroup(SStreamTriggerReaderCalcInfo* pCalc, uint64_t
 void    stReaderClearDimensionBatch(SStreamTriggerReaderCalcInfo* pCalc);
 
 int32_t stReaderSetGroupOutputMode(SStreamTriggerReaderCalcInfo* pCalc, const SResFetchReq* pReq);
+bool stReaderCanSkipReleasedParams(const SStreamTriggerReaderCalcInfo* pCalc, const SResFetchReq* pReq);
+void stReaderRecordFetchResult(SStreamTriggerReaderCalcInfo* pCalc, bool hasNext);
 
 typedef struct SStreamReaderCalcProjection SStreamReaderCalcProjection;
 
