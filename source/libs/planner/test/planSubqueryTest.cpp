@@ -2249,6 +2249,8 @@ TEST_F(PlanSubqeuryTest, preprocessFederatedSubqueryLimits) {
 
 TEST_F(PlanSubqeuryTest, preprocessMarksOnlyTransparentExchangeConsumers) {
   useDb("root", "test");
+  // Local reduction is only valid for an unmodified column slot; a computed
+  // expression such as c1 + 1 must not be marked.
   for (const auto& entry : std::vector<std::pair<std::string, bool>>{
            {"select c1 from st1", true}, {"select c1 + 1 from st1", false},
            {"select sum(c1) from st1 group by c2", false},

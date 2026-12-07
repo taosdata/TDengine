@@ -6319,6 +6319,102 @@ TEST(ScalarFunctionTest, ceilFunction_column) {
   scltDestroyDataBlock(pOutput);
 }
 
+TEST(ScalarFunctionTest, ceilingFunction_constant) {
+  SScalarParam *pInput, *pOutput;
+  int32_t       code = TSDB_CODE_SUCCESS;
+  int32_t       rowNum = 3;
+  int32_t       type;
+  double        result = 10.0;
+
+  // CEILING shares ceilFunction: integer input stays unchanged.
+  int8_t val_tinyint = 10;
+  type = TSDB_DATA_TYPE_TINYINT;
+  code = scltMakeDataBlock(&pInput, type, &val_tinyint, rowNum, true);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeDataBlock(&pOutput, type, 0, rowNum, false);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  PRINTF("tiny_int before CEILING:%d\n", *((int8_t *)pInput->data));
+
+  code = ceilFunction(pInput, 1, pOutput);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  for (int32_t i = 0; i < rowNum; ++i) {
+    ASSERT_EQ(*((int8_t *)colDataGetData(pOutput->columnData, i)), (int8_t)result);
+    PRINTF("tiny_int after CEILING:%d\n", *((int8_t *)colDataGetData(pOutput->columnData, i)));
+  }
+  scltDestroyDataBlock(pInput);
+  scltDestroyDataBlock(pOutput);
+
+  // CEILING rounds 9.5 upward to 10.0, exactly as CEIL does.
+  float val_float = 9.5;
+  type = TSDB_DATA_TYPE_FLOAT;
+  code = scltMakeDataBlock(&pInput, type, &val_float, rowNum, true);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeDataBlock(&pOutput, type, 0, rowNum, false);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  PRINTF("float before CEILING:%f\n", *((float *)pInput->data));
+
+  code = ceilFunction(pInput, 1, pOutput);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  for (int32_t i = 0; i < rowNum; ++i) {
+    ASSERT_EQ(*((float *)colDataGetData(pOutput->columnData, i)), (float)result);
+    PRINTF("float after CEILING:%f\n", *((float *)colDataGetData(pOutput->columnData, i)));
+  }
+
+  scltDestroyDataBlock(pInput);
+  scltDestroyDataBlock(pOutput);
+}
+
+TEST(ScalarFunctionTest, ceilingFunction_column) {
+  SScalarParam *pInput, *pOutput;
+  int32_t       code = TSDB_CODE_SUCCESS;
+  int32_t       rowNum = 3;
+  int32_t       type;
+  double        result[] = {-10.0, 0.0, 10.0};
+
+  // TINYINT inputs are already integral and must remain unchanged.
+  int8_t val_tinyint[] = {-10, 0, 10};
+  type = TSDB_DATA_TYPE_TINYINT;
+  code = scltMakeDataBlock(&pInput, type, 0, rowNum, false);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeDataBlock(&pOutput, type, 0, rowNum, false);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  for (int32_t i = 0; i < rowNum; ++i) {
+    *((int8_t *)colDataGetData(pInput->columnData, i)) = val_tinyint[i];
+    PRINTF("tiny_int before CEILING:%d\n", *((int8_t *)colDataGetData(pInput->columnData, i)));
+  }
+
+  code = ceilFunction(pInput, 1, pOutput);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  for (int32_t i = 0; i < rowNum; ++i) {
+    ASSERT_EQ(*((int8_t *)colDataGetData(pOutput->columnData, i)), result[i]);
+    PRINTF("tiny_int after CEILING:%d\n", *((int8_t *)colDataGetData(pOutput->columnData, i)));
+  }
+  scltDestroyDataBlock(pInput);
+  scltDestroyDataBlock(pOutput);
+
+  // Negative values must move toward +infinity: -10.5 -> -10.0.
+  float val_float[] = {-10.5, 0.0, 9.5};
+  type = TSDB_DATA_TYPE_FLOAT;
+  code = scltMakeDataBlock(&pInput, type, 0, rowNum, false);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeDataBlock(&pOutput, type, 0, rowNum, false);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  for (int32_t i = 0; i < rowNum; ++i) {
+    *((float *)colDataGetData(pInput->columnData, i)) = val_float[i];
+    PRINTF("float before CEILING:%f\n", *((float *)colDataGetData(pInput->columnData, i)));
+  }
+
+  code = ceilFunction(pInput, 1, pOutput);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  for (int32_t i = 0; i < rowNum; ++i) {
+    ASSERT_EQ(*((float *)colDataGetData(pOutput->columnData, i)), result[i]);
+    PRINTF("float after CEILING:%f\n", *((float *)colDataGetData(pOutput->columnData, i)));
+  }
+
+  scltDestroyDataBlock(pInput);
+  scltDestroyDataBlock(pOutput);
+}
+
 TEST(ScalarFunctionTest, floorFunction_constant) {
   SScalarParam *pInput, *pOutput;
   int32_t       code = TSDB_CODE_SUCCESS;
