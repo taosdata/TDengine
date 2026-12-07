@@ -35,6 +35,7 @@
 #include "mndVgroup.h"
 #include "taos_monitor.h"
 #include "tconfig.h"
+#include "tencrypt.h"
 #include "tjson.h"
 #include "tmisce.h"
 #include "tunit.h"
@@ -2510,66 +2511,14 @@ static int32_t mndProcessKeySyncReq(SRpcMsg *pReq) {
   mInfo("received key sync req from dnode:%d, keyVersion:%d", req.dnodeId, req.keyVersion);
 
 #if defined(TD_ENTERPRISE) && defined(TD_HAS_TAOSK)
-  // Load mnode's encryption keys
-  char masterKeyFile[PATH_MAX] = {0};
-  snprintf(masterKeyFile, sizeof(masterKeyFile), "%s%sdnode%sconfig%smaster.bin", tsDataDir, TD_DIRSEP, TD_DIRSEP,
-           TD_DIRSEP);
-  char derivedKeyFile[PATH_MAX] = {0};
-  snprintf(derivedKeyFile, sizeof(derivedKeyFile), "%s%sdnode%sconfig%sderived.bin", tsDataDir, TD_DIRSEP, TD_DIRSEP,
-           TD_DIRSEP);
-  char    svrKey[ENCRYPT_KEY_LEN + 1] = {0};
-  char    dbKey[ENCRYPT_KEY_LEN + 1] = {0};
-  char    cfgKey[ENCRYPT_KEY_LEN + 1] = {0};
-  char    metaKey[ENCRYPT_KEY_LEN + 1] = {0};
-  char    dataKey[ENCRYPT_KEY_LEN + 1] = {0};
-  int32_t algorithm = 0;
-  int32_t cfgAlgorithm = 0;
-  int32_t metaAlgorithm = 0;
-  int32_t fileVersion = 0;
-  int32_t keyVersion = 0;
-  int64_t createTime = 0;
-  int64_t svrKeyUpdateTime = 0;
-  int64_t dbKeyUpdateTime = 0;
-
-  if (tsEncryptKeysStatus == TSDB_ENCRYPT_KEY_STAT_LOADED) {
-    keyVersion = tsEncryptKeyVersion;
-    tstrncpy(svrKey, tsSvrKey, ENCRYPT_KEY_LEN + 1);
-    tstrncpy(dbKey, tsDbKey, ENCRYPT_KEY_LEN + 1);
-    tstrncpy(cfgKey, tsCfgKey, ENCRYPT_KEY_LEN + 1);
-    tstrncpy(metaKey, tsMetaKey, ENCRYPT_KEY_LEN + 1);
-    tstrncpy(dataKey, tsDataKey, ENCRYPT_KEY_LEN + 1);
-    algorithm = tsEncryptAlgorithmType;
-    cfgAlgorithm = tsCfgAlgorithm;
-    metaAlgorithm = tsMetaAlgorithm;
-    fileVersion = tsEncryptFileVersion;
-    createTime = tsEncryptKeyCreateTime;
-    svrKeyUpdateTime = tsSvrKeyUpdateTime;
-    dbKeyUpdateTime = tsDbKeyUpdateTime;
-    rsp.encryptionKeyStatus = TSDB_ENCRYPT_KEY_STAT_LOADED;
-  } else {
-    rsp.encryptionKeyStatus = TSDB_ENCRYPT_KEY_STAT_DISABLED;
+  // Kept for dnodes of older versions; current dnodes sync keys directly with the authority dnode.
+  code = taosBuildKeySyncRsp(&req, &rsp);
+  if (code != 0) {
+    mWarn("dnode:%d key sync req rejected since %s", req.dnodeId, tstrerror(code));
+    goto _OVER;
   }
-
-  // Check if dnode needs update
-  if (req.keyVersion != keyVersion) {
-    mInfo("dnode:%d key version mismatch, mnode:%d, dnode:%d, will send keys", req.dnodeId, keyVersion, req.keyVersion);
-
-    rsp.keyVersion = keyVersion;
-    rsp.needUpdate = 1;
-    tstrncpy(rsp.svrKey, svrKey, sizeof(rsp.svrKey));
-    tstrncpy(rsp.dbKey, dbKey, sizeof(rsp.dbKey));
-    tstrncpy(rsp.cfgKey, cfgKey, sizeof(rsp.cfgKey));
-    tstrncpy(rsp.metaKey, metaKey, sizeof(rsp.metaKey));
-    tstrncpy(rsp.dataKey, dataKey, sizeof(rsp.dataKey));
-    rsp.algorithm = algorithm;
-    rsp.createTime = createTime;
-    rsp.svrKeyUpdateTime = svrKeyUpdateTime;
-    rsp.dbKeyUpdateTime = dbKeyUpdateTime;
-  } else {
-    mInfo("dnode:%d key version matches, version:%d", req.dnodeId, keyVersion);
-    rsp.keyVersion = keyVersion;
-    rsp.needUpdate = 0;
-  }
+  mInfo("dnode:%d key sync done, needUpdate:%d, version:%d fp:%.8s", req.dnodeId, rsp.needUpdate, rsp.keyVersion,
+        rsp.fingerprint);
 #else
   // Community edition - no encryption support
   mWarn("enterprise features not enabled, key sync not supported");

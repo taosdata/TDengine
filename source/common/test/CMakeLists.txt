@@ -146,6 +146,21 @@ add_test(
     COMMAND machineCodeTest
 )
 
+# keySyncTest.cpp - taosk cluster key fingerprint, confirmed marker, backup and key sync protocol
+add_executable(keySyncTest "keySyncTest.cpp")
+DEP_ext_gtest(keySyncTest)
+target_link_libraries(keySyncTest PRIVATE os util common)
+target_include_directories(
+    keySyncTest
+    PUBLIC "${TD_SOURCE_DIR}/include/common"
+    PUBLIC "${TD_SOURCE_DIR}/include/os"
+    PUBLIC "${TD_SOURCE_DIR}/include/util"
+)
+add_test(
+    NAME keySyncTest
+    COMMAND keySyncTest
+)
+
 add_executable(streamWindowPlanTest "streamWindowPlanTest.cpp")
 DEP_ext_gtest(streamWindowPlanTest)
 DEP_ext_cppstub(streamWindowPlanTest)

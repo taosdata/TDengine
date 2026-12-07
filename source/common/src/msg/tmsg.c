@@ -2839,6 +2839,8 @@ int32_t tSerializeSKeySyncReq(void *buf, int32_t bufLen, SKeySyncReq *pReq) {
   TAOS_CHECK_EXIT(tStartEncode(&encoder));
   TAOS_CHECK_EXIT(tEncodeI32(&encoder, pReq->dnodeId));
   TAOS_CHECK_EXIT(tEncodeI32(&encoder, pReq->keyVersion));
+  TAOS_CHECK_EXIT(tEncodeI8(&encoder, pReq->force));
+  TAOS_CHECK_EXIT(tEncodeCStr(&encoder, pReq->fingerprint));
   tEndEncode(&encoder);
 _exit:
   if (code) {
@@ -2858,6 +2860,11 @@ int32_t tDeserializeSKeySyncReq(void *buf, int32_t bufLen, SKeySyncReq *pReq) {
   TAOS_CHECK_EXIT(tStartDecode(&decoder));
   TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pReq->dnodeId));
   TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pReq->keyVersion));
+  // fields below are absent when the peer runs an older version
+  if (!tDecodeIsEnd(&decoder)) {
+    TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->force));
+    TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->fingerprint));
+  }
 
   tEndDecode(&decoder);
 _exit:
@@ -2888,6 +2895,8 @@ int32_t tSerializeSKeySyncRsp(void *buf, int32_t bufLen, SKeySyncRsp *pRsp) {
     TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRsp->svrKeyUpdateTime));
     TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRsp->dbKeyUpdateTime));
   }
+  TAOS_CHECK_EXIT(tEncodeI8(&encoder, pRsp->confirmed));
+  TAOS_CHECK_EXIT(tEncodeCStr(&encoder, pRsp->fingerprint));
   tEndEncode(&encoder);
 _exit:
   if (code) {
@@ -2920,6 +2929,11 @@ int32_t tDeserializeSKeySyncRsp(void *buf, int32_t bufLen, SKeySyncRsp *pRsp) {
     TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRsp->createTime));
     TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRsp->svrKeyUpdateTime));
     TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRsp->dbKeyUpdateTime));
+  }
+  // fields below are absent when the peer runs an older version
+  if (!tDecodeIsEnd(&decoder)) {
+    TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pRsp->confirmed));
+    TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pRsp->fingerprint));
   }
 
   tEndDecode(&decoder);
