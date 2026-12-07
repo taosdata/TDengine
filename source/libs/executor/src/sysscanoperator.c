@@ -3024,7 +3024,9 @@ static SSDataBlock* sysTableScanUserTags(SOperatorInfo* pOperator) {
   uint64_t condSuid = 0;
   if (hasCondStableName) {
     SMetaReader smrCondStable = {0};
-    pAPI->metaReaderFn.initReader(&smrCondStable, pInfo->readHandle.vnode, META_READER_NOLOCK, &pAPI->metaFn,
+    // META_READER_LOCK: no meta lock is held here (pInfo->pCur is not open yet or paused), and the lookup reads the
+    // meta tables, which "compact ... meta_only" replaces under the write lock.
+    pAPI->metaReaderFn.initReader(&smrCondStable, pInfo->readHandle.vnode, META_READER_LOCK, &pAPI->metaFn,
                                   pInfo->readHandle.txnId);
     smrCondStable.txnId = pInfo->readHandle.txnId;
     int32_t stableCode = pAPI->metaReaderFn.getTableEntryByName(&smrCondStable, condStableName);
