@@ -8070,7 +8070,7 @@ int32_t tDeserializeSCreateDbReq(void *buf, int32_t bufLen, SCreateDbReq *pReq) 
   }
 
   if (!tDecodeIsEnd(&decoder)) {
-    TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->encryptAlgrName));
+    TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->encryptAlgrName, sizeof(pReq->encryptAlgrName)));
     TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->isAudit));
   } else {
     pReq->encryptAlgrName[0] = '\0';
@@ -8243,7 +8243,7 @@ int32_t tDeserializeSAlterDbReq(void *buf, int32_t bufLen, SAlterDbReq *pReq) {
   }
 
   if (!tDecodeIsEnd(&decoder)) {
-    TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->encryptAlgrName));
+    TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->encryptAlgrName, sizeof(pReq->encryptAlgrName)));
     TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->isAudit));
   } else {
     pReq->encryptAlgrName[0] = '\0';
@@ -14655,7 +14655,7 @@ int32_t tDeserializeSCreateVnodeReq(void *buf, int32_t bufLen, SCreateVnodeReq *
     TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->ssCompact));
   }
   if (!tDecodeIsEnd(&decoder)) {
-    TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->encryptAlgrName));
+    TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->encryptAlgrName, sizeof(pReq->encryptAlgrName)));
   }
   if (!tDecodeIsEnd(&decoder)) {
     TAOS_CHECK_EXIT(tDecodeU8(&decoder, &pReq->flags));
