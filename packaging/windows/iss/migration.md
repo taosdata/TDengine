@@ -279,3 +279,14 @@ Server/Core/OEM Server 全量构建和安装仍未在本轮完成；Community �
 ## 17. Review 处理（2026-12-04）
 
 按维护者决定不恢复 check-windows-install；CI 运维支持矩阵和变更记录说明当前无等价自动静态守护，真实安装验收仍需执行。Community Client 去掉 mimalloc 许可和切换脚本；README 指向 main 内部发布工具；CI 合成路径用例使用统一目录，并反映 ISS 不触发 Linux/macOS 构建的现行规则。模板定义移到版权头之后；企业模板在路径分类中精确保留商业许可，未改变原许可。新增测试补齐版权头。
+
+
+## 18. Community/OEM 安装路径修复（2026-12-05）
+
+OEM Client/Server 将编译时图标来源与安装后文件名分开，快捷方式只引用安装目录中的图标文件名。OEM Server 去掉重命名前 taosBenchmark.exe 的重复必需收包项，保留客户品牌后的程序。
+
+Community ODBC 在安装后按最终安装目录直接写入 x86/x64 Unicode 驱动注册及共享用户 DSN；卸载按实际 TDengine/MyTDengine 名称、对应注册表视图及 DLL 路径归属清理，避免删除被其他安装接管的注册。两个 Community 模板共用实现。Windows Community Server 当前暂不打包，本次不启用打包或补做服务生命周期优化。
+
+本地针对性回归 22 passed、4 subtests passed；另经独立代码复查。未执行 Windows 原生 Inno 编译、ODBC 实际注册/查询、覆盖安装及卸载。注册路径已改用 Unicode 注册表写入，移除 ANSI INI 编码损耗；含非系统代码页字符路径及注册/连接仍需原生验证，不能将静态检查视为安装验收。
+
+2026-12-05 review 跟进：沿用 Server 的 Unicode 注册逻辑，保留已有 DSN 连接属性及其他驱动拥有的同名 DSN；补注释说明 HKCU 用户 DSN 不按 WOW64 重定向，两遍清理分别检查 x64/x86 DLL 路径归属。

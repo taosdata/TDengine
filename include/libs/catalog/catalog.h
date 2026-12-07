@@ -156,6 +156,7 @@ typedef struct SCatalogReq {
   bool    svrVerRequired;
   bool    forceUpdate;
   bool    forceUpdateTbMetaOnly;  // preserve cached DB vgroup routing while refreshing table metadata
+  bool    deferMissingVtableSources;  // Stream plans resolve the columns they consume at execution.
   bool    cloned;
   bool    forceFetchViewMeta;
 } SCatalogReq;

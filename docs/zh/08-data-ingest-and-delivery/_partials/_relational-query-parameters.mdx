@@ -1,0 +1,21 @@
+import Link from '@docusaurus/Link';
+
+## 32. 关系库查询共用参数 {#关系库查询共用参数}
+
+本表用于本页的 MySQL、Oracle、PostgreSQL 和 SQL Server 读取方向。下面七个参数的共性定义只在这里维护；各源专有的连接、TLS、SQL 展开和实时选项见对应的参考，不要默认其他数据库的同名配置也一样有效。
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="relational-source-subtable-fields" /><Link id="mysql-source-subtable-fields" /> `subtable_fields`<br />可选源 SQL 查询模板 | 不按此查询拆分源读取<br />单位：无 | 否；按查询结果枚举源读取对象 | 内容是取得分组字段组合的 SQL，不是逗号分隔的列名或目标子表模板。通常用 DISTINCT 查询组合，再由数据 SQL 使用对应的字段占位符；日期占位符按窗口展开，查询和权限在源端单独检查。 |
+| <Link id="relational-source-start" /><Link id="mysql-source-start" /> `start`<br />RFC 3339 时间，带 Z 或偏移 | 无默认<br />单位：时间点 | 是；取样与正式读取的起始窗口 | 例如 2024-01-01T00:00:00+08:00，DSN 中的加号写作 %2B。start/end 表示绝对时刻，time_zone 不改变它们；转换为同一时间基准后再计算窗口；省略不表示从最早的数据读取，也不会自动回查已有游标之前的历史修改。SQL 模板的输出精度仍要另行检查。 |
+| <Link id="relational-source-end" /><Link id="mysql-source-end" /> `end`<br />可选 RFC 3339 时间 | 不设最终结束点，按运行模式继续查询<br />单位：时间点 | 有界迁移应显式提供；限制任务最终读取窗口 | 空字符串不代表省略。结束点在未来时，按可见窗口推进到该点；终点是否包含取决于 SQL 的比较符。持续或分轮执行见对应源的运行模式，Oracle 的定时模式另有整秒和边界限制。首次使用已经提交的过去时间段，不要把尚未到达结束点当作任务卡住。 |
+| <Link id="relational-source-time-zone" /><Link id="mysql-source-time-zone" /> `time_zone`<br />固定偏移字符串 | 采用 start 的时区偏移<br />单位：时区偏移 | 否；计算窗口、展开日期和时间模板 | 仅接受 +08:00、+0800 等固定偏移或 UTC、Z，DSN 中加号必须编码。不接受 IANA 地区名称，偏移不随夏令时变化；无效值在任务启动或预览时报错。界面没有独立字段，默认来源是设置起始时间时的页面偏移。会话、各库偏移范围及 PostgreSQL/SQL Server 的模板校验条件见下方时间规则。 |
+| <Link id="relational-source-interval" /><Link id="mysql-source-interval" /> `interval`<br />正时长 | 1d<br />单位：带单位时长；裸整数为秒 | 否；切分历史和持续读取窗口 | 例如 1m 或 1h，0 会被拒绝。它不是源端抓取的行数、任务休眠或定时计划；窗口不跨任务固定时区的午夜；超过 1 天按 1 天处理，首尾窗口可能更短。 |
+| <Link id="relational-source-delay" /><Link id="mysql-source-delay" /> `delay`<br />非负时长 | 直接 DSN 为 5s，界面初值另查对应源<br />单位：带单位时长；裸整数为秒 | 否；历史转实时及持续阶段的可见边界 | 安全水位是当前时间减 delay。在持续同步模式下，未设结束时间或结束时间在未来时，历史部分读到该水位后，约每秒检查一次，待读范围超过最小实时窗口才读取。定时模式由计划触发，不按此频率轮询。MySQL/PostgreSQL 默认最小窗口 10 秒，Oracle/SQL Server 固定 10 秒。0 不额外保留延迟。它不是查询请求的超时，也不保证能回查已经越过窗口的迟到提交、修改或删除。 |
+| <Link id="relational-source-sample-data-limit" /><Link id="mysql-source-sample-data-limit" /> `sample_data_limit`<br />32 位无符号整数 | 5<br />单位：样例行 | 否；从源检索样例 | 只限制返回的样例，不限制正式迁移的总行数，不等同于服务端的 SQL LIMIT 或查询成本上限。0 不是全量读取，首次使用小的正数；没有样例时，检查窗口、SQL、权限和已提交的数据。 |
+
+### 32.1 单位、时间和验收 {#单位时间和验收}
+
+这些读取路径的时长裸整数按秒解析，推荐显式填写 `1m`、`5s` 等单位，不要套用 Kafka 发布端裸整数按毫秒的规则。SQL 模板不会自动添加时间条件，必须使用一整组成对的起止占位符和正确的比较符；日期时间模板按秒展开，不能因为 RFC 3339 接受小数秒就认为亚秒边界能精确读取。完整的占位符、源时间类型和左闭右开示例集中见 [关系库共同规则](../03-data-ingestion/05-databases/01-relational-rules.md)，任务时区的来源、编辑保留规则和各数据库偏移范围见 [时间与时区](../03-data-ingestion/05-databases/01-relational-rules.md#time-and-time-zone)。
+
+先验收已经提交的小窗口，逐项检查源端和目标端的时间、设备、标签、空值、业务值和唯一主键数量。样例上限不是源查询成本，也不是正式迁移的总量；持续查询也不是能捕获所有旧记录更新和删除的 CDC。恢复时要保留原任务和状态，再检查中断窗口，见 [重启、断点与存储转发](../08-operations/04-restart-and-recovery.md)。

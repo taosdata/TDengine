@@ -1,0 +1,94 @@
+import Link from '@docusaurus/Link';
+
+## 8. Shared Advanced Parameter Parsing and Scope {#共享高级参数的解析与生效范围}
+
+The eight optional names below describe only parsing and runtime limits when a source DSN is passed directly through `taosx run --from`. They are not standalone CLI options and cover only the four entry-point groups below, not every connector, UI, or process configuration. Check initial values, whether values are passed, and conversions for same-named form controls separately. This table does not prove a control is effective or ineffective. When omitted, all shared parsed results are empty; no uniform runtime defaults are provided. Consult each group for actual defaults, zero-value handling, and conditions. Invalid values may fail configuration parsing even if the field does not participate in runtime control.
+
+### 8.1 Shared Names and Types {#共用名称与类型}
+
+| Name | Type | Parsing rules |
+| --- | --- | --- |
+| <Link id="shared-advanced-log-level" /> `log_level` | Optional enum | Shared parsing accepts only lowercase error, warn, info, debug, trace without trimming whitespace. Whether it controls source logging depends on the groups and source-specific descriptions below, not the field name. |
+| <Link id="shared-advanced-read-concurrency" /> `read_concurrency` | Optional nonnegative integer | Parsed within the execution platform's unsigned integer range. Empty strings, whitespace, negatives, or out-of-range values fail. 0 parses, but handling differs by group; no uniform zero behavior or default is provided. |
+| <Link id="shared-advanced-write-concurrency" /> `write_concurrency` | Optional nonnegative integer | Parsed within the execution platform's unsigned integer range. Empty strings, whitespace, negatives, or out-of-range values fail. Parseability does not mean it controls target write concurrency. None of the four groups below can use it to adjust actual write concurrency. |
+| <Link id="shared-advanced-batch-size" /> `batch_size` | Optional nonnegative integer | Parsed within the execution platform's unsigned integer range. Empty strings, whitespace, negatives, or out-of-range values fail. Units, defaults, and zero handling depend on the group; not a uniform memory, network fetch, or target batch limit for all sources. |
+| <Link id="shared-advanced-batch-timeout" /> `batch_timeout` | Optional nonnegative integer | Parsed within the execution platform's unsigned integer range; declared unit is milliseconds. Empty strings, whitespace, negatives, or out-of-range values fail. None of the four groups below use it to control actual batch waits or timeouts. |
+| <Link id="shared-advanced-keep-raw-data" /> `keep_raw_data` | Optional boolean | Accepts only exact true or false. Empty strings, whitespace, 0, 1, and other letter cases are not equivalent. Used only by groups with retention writing integrated; successful parsing does not prove files were generated. |
+| <Link id="shared-advanced-keep-raw-data-days" /> `keep_raw_data_days` | Optional nonnegative integer | Parsed within the execution platform's unsigned integer range. Empty strings, whitespace, negatives, or out-of-range values fail. The word days does not mean actual retention in days; the Historian reader listed here uses it as a rotated-file count. |
+| <Link id="shared-advanced-keep-raw-data-dir" /> `keep_raw_data_dir` | Optional string | Preserves the directory string without trimming whitespace. An explicit empty string is not omission. The directory belongs to the host running the actual collection process, not the browser host. |
+
+<Link id="shared-query-options" />
+
+### 8.2 MySQL, PostgreSQL, Oracle, SQL Server, and MongoDB Query Sources {#mysqlpostgresqloraclesql-server-与-mongodb-查询源}
+
+Read concurrency limits jobs expanded from filter combinations, using the same rules for historical and continuous queries. Increasing the value does not automatically add jobs when no combinations can be split. Batch size is not a uniform memory limit: SQL Server first collects an entire query window's results, then splits batches, so query windows still need limits. Batches are not an SQL total-row limit, a database network fetch batch, or a guarantee of final target row counts.
+
+| Effective name | Group default | Units and conditions | Runtime limits |
+| --- | --- | --- | --- |
+| <Link id="shared-query-read-concurrency" /> `read_concurrency` | 1 | Concurrent jobs; read tasks expanded by child table or filter combination in historical and continuous queries | 0 is treated as 1; positive values limit concurrency of expanded read tasks. Without splittable combinations, the original single query remains; increasing this value does not split the same window automatically. Not total source connections, target write concurrency, or a concurrency limit for every operation. |
+| <Link id="shared-query-batch-size" /> `batch_size` | 10000 | Records per batch after row or document conversion; when query results become output batches | Omission and 0 both use 10000; positive values split batches as configured. Not SQL LIMIT, network fetch count, or a uniform memory limit. SQL Server collects an entire window before batching. Other sources also require separate window and memory controls; reducing this value alone does not prevent memory growth. |
+
+| Other name | Group limits |
+| --- | --- |
+| `log_level` | Production query read paths in this group do not use this shared item to control logs. Process logging configuration is separate; DSN acceptance does not prove a changed log level. |
+| `write_concurrency` | Production query read paths in this group do not use this item for target write concurrency; not a target write tuning switch. |
+| `batch_timeout` | Output batch paths in this group do not use it for batch waiting, source SQL timeout, or target write timeout. |
+| `keep_raw_data` | This group has no raw-data file retention path integrated with this shared switch. true does not guarantee retention files. |
+| `keep_raw_data_days` | This group does not use this shared item to manage file retention; no day or file-count guarantee. |
+| `keep_raw_data_dir` | This group does not use this shared directory to create raw-data retention files. Does not change the process data directory or target path. |
+
+<Link id="shared-historian-options" />
+
+### 8.3 AVEVA Historian {#aveva-historian}
+
+| Effective name | Group default | Units and conditions | Runtime limits |
+| --- | --- | --- | --- |
+| <Link id="shared-historian-read-concurrency" /> `read_concurrency` | 1 | Historical read tasks; historical migration and the historical backfill phase of synchronization mode | 0 is treated as 1; positive values control historical task concurrency. Does not control real-time new-value query concurrency or provide a total connection limit shared by all modes. |
+| <Link id="shared-historian-batch-size" /> `batch_size` | 10000 | Rows; historical migration and the historical backfill phase of synchronization mode | Only omission uses 10000. 0 does not fall back and may accumulate a whole window's results before forming a batch at the end; do not use it. Configure a positive value. Historical queries collect batches for the window before sending, so this does not guarantee total memory stays below the value. The real-time new-value path does not use it for batching. |
+| <Link id="shared-historian-keep-raw-data" /> `keep_raw_data` | false | Boolean; file-retention path for production collection | true enables collected-data file writing; false does not generate these retention files. Content comes from converted collected batches, not complete raw source protocol records, and does not prove successful target writing. Check actual directories, permissions, and file contents. |
+| <Link id="shared-historian-keep-raw-data-days" /> `keep_raw_data_days` | 30 | Number of rotated files, not days; keep_raw_data=true | Positive values specify rotated-file count. 0 uses the process logging global rotation count, not unlimited retention. For an exact count, use 1..65535; larger integers are truncated and do not guarantee the original count. Compression, rotation size, and reserved disk space remain subject to global log settings. |
+| <Link id="shared-historian-keep-raw-data-dir" /> `keep_raw_data_dir` | Execution context data directory when omitted | Execution-host directory; written when keep_raw_data=true | Creates a retention location under this directory by tasks/task ID/job ID. Explicit empty or whitespace-only strings do not fall back to the default; do not use them. Relative paths use the execution process working directory. Check the actual task, job, and execution host; do not apply browser paths, other sources' directories, or previous task locations. |
+
+| Other name | Group limits |
+| --- | --- |
+| `log_level` | This source does not use this shared item to change log level; do not confuse it with process logging configuration. |
+| `write_concurrency` | This source's production collection path does not use it to adjust target write concurrency. |
+| `batch_timeout` | This source's production collection path does not use it to control batch waiting, query timeouts, or write timeouts. |
+
+<Link id="shared-influxdb-options" />
+
+### 8.4 InfluxDB {#influxdb}
+
+| Effective name | Group default | Units and conditions | Runtime limits |
+| --- | --- | --- | --- |
+| <Link id="shared-influxdb-read-concurrency" /> `read_concurrency` | 50 | Read scheduling threads; production collection read scheduling | Omission uses 50. 0 does not fall back and invalidates the read thread pool configuration. Use a positive value no greater than 2147483647 and start far below that limit. Not a limit on total database connections, target write concurrency, or total threads. |
+| <Link id="shared-influxdb-batch-size" /> `batch_size` | 5000 | Cached records; when taking data from the collection cache for output | Omission uses 5000. Positive values limit data taken from cache at once, not total source query rows, network fetch batches, or task-wide memory. 0 does not fall back and may prevent cached data retrieval; do not use it. Configure a positive value no greater than 2147483647 and check actual batches with scoped collection. |
+
+| Other name | Group limits |
+| --- | --- |
+| `log_level` | Configure separately using the [InfluxDB source-specific description](../09-reference/03-dsn-and-parameters.md#influxdb-source-log-level). Not redefined here; a shared field unused for performance control does not mean logging configuration is ineffective. |
+| `write_concurrency` | Forwarded into intermediate performance configuration, but the collection plugin does not load the corresponding item. Forwarding or configuration logs do not prove actual write concurrency changed. |
+| `batch_timeout` | Forwarded into intermediate performance configuration, but the collection plugin does not load the corresponding item. Cannot adjust actual batch waiting or query timeouts. |
+| `keep_raw_data` | This source has not integrated this shared file-retention switch. true does not guarantee retention files. |
+| `keep_raw_data_days` | This source has not integrated this shared retention count or time control; no retention-day guarantee. |
+| `keep_raw_data_dir` | This source has not integrated this shared retention directory setting. Does not change the collection plugin cache directory. |
+
+<Link id="shared-opentsdb-options" />
+
+### 8.5 OpenTSDB {#opentsdb}
+
+| Effective name | Group default | Units and conditions | Runtime limits |
+| --- | --- | --- | --- |
+| <Link id="shared-opentsdb-read-concurrency" /> `read_concurrency` | 50 | Read scheduling threads; production collection read scheduling | Omission uses 50. 0 does not fall back and invalidates the read thread pool configuration. Use a positive value no greater than 2147483647 and start far below that limit. Not a limit on total database connections, target write concurrency, or total threads. |
+
+| Other name | Group limits |
+| --- | --- |
+| `log_level` | Configure separately using the [OpenTSDB source-specific description](../09-reference/03-dsn-and-parameters.md#opentsdb-source-log-level). Not redefined here; a shared field unused for performance control does not mean logging configuration is ineffective. |
+| `write_concurrency` | Forwarded into intermediate performance configuration, but the collection plugin does not load the corresponding item. Forwarding does not prove actual write concurrency changed. |
+| `batch_size` | Forwarded into intermediate performance configuration, but the collection plugin does not load the corresponding item. Actual output uses the plugin's own batch settings. Neither a shared forwarded value of 5000 nor a custom DSN value is the actual output batch size. |
+| `batch_timeout` | Forwarded into intermediate performance configuration, but the collection plugin does not load the corresponding item. Cannot control actual batch waiting or query timeouts. |
+| `keep_raw_data` | This source has not integrated this shared file-retention switch. true does not guarantee retention files. |
+| `keep_raw_data_days` | This source has not integrated this shared retention count or time control; no retention-day guarantee. |
+| `keep_raw_data_dir` | This source has not integrated this shared retention directory setting. Does not change other collection plugin data directories. |
+
+After configuration, check actual source reads, output batches, and target results in an approved small window. For retention, also check execution-host paths, permissions, and files. Configuration acceptance, a successful connection check, or configuration logs do not replace verification that the parameter actually takes effect.

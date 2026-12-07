@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="650" viewBox="0 0 1120 650" role="img" aria-labelledby="title desc">
+  <title id="title">taosX management and data paths</title>
+  <desc id="desc">taosExplorer manages registered taosX nodes through cluster management information and xnoded. Data sources feed taosX directly or through an Agent. taosX connects to taosd through WebSocket and taosAdapter or a native connection. Standalone command-line execution does not use service-task scheduling.</desc>
+  <defs><marker id="arrow" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0 0 L10 4 L0 8Z" fill="#315877"/></marker></defs>
+  <rect width="1120" height="650" fill="#fff"/>
+  <g font-family="Arial, sans-serif" font-size="17" fill="#19354a">
+    <text x="35" y="35" font-size="23">Management and data paths</text>
+    <g fill="#eaf3fa" stroke="#315877" stroke-width="2">
+      <rect x="35" y="70" width="210" height="70" rx="8"/>
+      <rect x="345" y="70" width="250" height="70" rx="8"/>
+      <rect x="710" y="70" width="210" height="70" rx="8"/>
+      <rect x="35" y="310" width="180" height="70" rx="8"/>
+      <rect x="320" y="255" width="200" height="70" rx="8"/>
+      <rect x="610" y="310" width="200" height="70" rx="8"/>
+      <rect x="890" y="235" width="200" height="70" rx="8"/>
+      <rect x="890" y="400" width="200" height="70" rx="8"/>
+      <rect x="320" y="490" width="250" height="70" rx="8"/>
+    </g>
+    <text x="75" y="112">taosExplorer</text>
+    <text x="365" y="101">taosd cluster management</text><text x="365" y="125" font-size="15">Node and task configuration</text>
+    <text x="765" y="112">xnoded</text>
+    <text x="73" y="352">Data sources</text>
+    <text x="350" y="296">taosX-Agent</text>
+    <text x="630" y="340">taosX</text><text x="630" y="365" font-size="15">Registered as Xnode</text>
+    <text x="925" y="276">taosAdapter</text>
+    <text x="930" y="429">taosd</text><text x="907" y="454" font-size="15">Target data and queries</text>
+    <text x="345" y="532">Standalone taosx run</text>
+    <g fill="none" stroke="#315877" stroke-width="2" marker-end="url(#arrow)">
+      <path d="M245 105H345" stroke-dasharray="7 5"/><path d="M595 105H710" stroke-dasharray="7 5"/>
+      <path d="M815 140V195H710V310" stroke-dasharray="7 5"/>
+      <path d="M215 330L320 290"/><path d="M520 290L610 330"/>
+      <path d="M215 365H610"/>
+      <path d="M810 330L890 270"/><path d="M990 305V400"/>
+      <path d="M810 360L890 420"/>
+      <path d="M125 380V525H320"/>
+    </g>
+    <text x="220" y="267" font-size="14">Via Agent</text><text x="355" y="390" font-size="14">Direct collection</text>
+    <text x="822" y="285" font-size="14">+ws</text><text x="780" y="415" font-size="14">Native</text>
+    <text x="530" y="183" font-size="14">Registration and task management</text>
+    <text x="610" y="515" font-size="15">Standalone CLI selects its connection by target DSN</text>
+    <text x="610" y="544" font-size="15">+ws via taosAdapter; native connection to taosd</text>
+    <text x="35" y="602" font-size="15">Dashed: management relationships. Solid: data direction. Standalone CLI bypasses service-task scheduling.</text>
+    <text x="35" y="628" font-size="15">Components may run on separate hosts. Plugins, SDKs, certificates, and caches stay on the host using them.</text>
+  </g>
+</svg>

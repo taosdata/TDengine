@@ -78,9 +78,12 @@ static void *dmConfigThreadFp(void *param) {
   return NULL;
 }
 
+#define KEY_FP_CHECK_INTERVAL_MS 30000
+
 static void *dmKeySyncThreadFp(void *param) {
   SDnodeMgmt *pMgmt = param;
   int64_t     lastTime = taosGetTimestampMs();
+  int64_t     lastFpCheckTime = lastTime;
   setThreadName("dnode-keysync");
   taosSetCpuAffinity(THREAD_CAT_MANAGEMENT);
 
@@ -167,6 +170,13 @@ static void *dmKeySyncThreadFp(void *param) {
             dError("failed to reload encryption keys since %s", tstrerror(code));
           }
 #endif
+        }
+
+        // Compare the key fingerprint with the cluster; a mismatch is only reported here, the keys of a
+        // running node are replaced by the startup sync only.
+        if (curTime - lastFpCheckTime >= KEY_FP_CHECK_INTERVAL_MS) {
+          dmSendKeySyncReq(pMgmt);
+          lastFpCheckTime = curTime;
         }
       } else if (tsEncryptKeysStatus == TSDB_ENCRYPT_KEY_STAT_DISABLED) {
         dInfo("encryption keys are disabled, stopping key sync thread");
@@ -806,6 +816,9 @@ static void dmProcessMgmtQueue(SQueueInfo *pInfo, SRpcMsg *pMsg) {
       break;
     case TDMT_DND_CREATE_ENCRYPT_KEY:
       code = dmProcessCreateEncryptKeyReq(pMgmt, pMsg);
+      break;
+    case TDMT_DND_KEY_SYNC:
+      code = dmProcessKeySyncReq(pMgmt, pMsg);
       break;
     case TDMT_DND_ALTER_ENCRYPT_KEY:
       code = dmProcessAlterEncryptKeyReq(pMgmt, pMsg);

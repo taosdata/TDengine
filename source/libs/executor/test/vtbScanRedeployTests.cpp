@@ -30,10 +30,11 @@
 #include "executor.h"
 #include "operator.h"
 #include "os.h"
+#include "query.h"
 #include "querytask.h"
 #include "streamMsg.h"
-#include "tarray.h"
 #include "taoserror.h"
+#include "tarray.h"
 #include "thash.h"
 
 // processOrgTbVg() is a file-local entry point of dynqueryctrloperator.c with no public prototype.
@@ -41,6 +42,8 @@
 // only through a full executor pipeline.
 extern "C" int32_t processOrgTbVg(SVtbScanDynCtrlInfo *pVtbScan, SExecTaskInfo *pTaskInfo, int32_t rversion);
 extern "C" int32_t vtbScanNext(SOperatorInfo *pOperator, SSDataBlock **pRes);
+extern "C" int32_t buildVirtualNormalChildTableScanChildTableMap(SOperatorInfo *pOperator);
+extern "C" void    destroyColRefInfo(void *info);
 
 namespace {
 
@@ -103,6 +106,122 @@ bool initVgSets(RedeployCheckHarness *h, std::initializer_list<int32_t> exist, s
 }
 
 }  // namespace
+
+TEST(VtbTimeAlignDependencyTest, ChecksOnlyPlannedRootsBeforeOpeningExternalSources) {
+  // Feed the actual metadata resolver one root row and, for a local first hop, one virtual-table edge.
+  struct Source {
+    SSDataBlock *block = nullptr;
+    bool         indirect = false;
+    bool         tag = false;
+    int          reads = 0;
+    ~Source() { blockDataDestroy(block); }
+  } source;
+  ASSERT_EQ(0, createDataBlock(&source.block));
+  const int8_t types[] = {TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_VARCHAR,
+                          TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_BIGINT,  TSDB_DATA_TYPE_INT,
+                          TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_INT,     TSDB_DATA_TYPE_INT,
+                          TSDB_DATA_TYPE_INT};
+  for (int16_t i = 0; i < 10; ++i) {
+    auto col = createColumnInfoData(types[i], types[i] == TSDB_DATA_TYPE_VARCHAR ? 128 : TYPE_BYTES[types[i]], i + 1);
+    ASSERT_EQ(0, blockDataAppendColInfo(source.block, &col));
+  }
+  ASSERT_EQ(0, blockDataEnsureCapacity(source.block, 1));
+  SOperatorInfo metadata{};
+  metadata.info = &source;
+  metadata.fpSet.getNextFn = [](SOperatorInfo *, SSDataBlock **result) {
+    *result = nullptr;
+    return 0;
+  };
+  metadata.fpSet.getNextExtFn = [](SOperatorInfo *op, SOperatorParam *param, SSDataBlock **result) {
+    auto *src = static_cast<Source *>(op->info);
+    bool  root = src->reads++ == 0;
+    if (!root) {
+      auto *reqs = static_cast<SSysTableScanOperatorParam *>(param->value)->pVtbRefReqs;
+      EXPECT_EQ(sizeof(SStreamVtbRefReq), reqs->elemSize);
+      auto *lookup = static_cast<const SStreamVtbRefReq *>(taosArrayGet(reqs, 0));
+      EXPECT_STREQ("pressure", lookup->virtualColName);
+      EXPECT_STREQ("middle", lookup->req.tbName);
+    }
+    freeOperatorParam(param, OP_GET_PARAM);
+    const char *names[] = {root ? "input" : "middle",
+                           "vst",
+                           "db",
+                           root ? (src->tag ? "" : "pressure") : "val",
+                           nullptr,
+                           nullptr,
+                           root && src->indirect ? "db.middle.val" : "external.db.readings.v"};
+    blockDataCleanup(src->block);
+    for (int i = 0; i < 10; ++i) {
+      auto   *col = static_cast<SColumnInfoData *>(taosArrayGet(src->block->pDataBlock, i));
+      int64_t uid = 1;
+      int32_t number = i == 5 ? 2 : (i == 9 ? static_cast<int32_t>(src->tag) : 1);
+      if (i < 7 && names[i]) {
+        char var[128] = {};
+        STR_TO_VARSTR(var, names[i]);
+        EXPECT_EQ(0, colDataSetVal(col, 0, var, false));
+      } else {
+        EXPECT_EQ(0, colDataSetVal(col, 0, i == 4 ? reinterpret_cast<char *>(&uid) : reinterpret_cast<char *>(&number),
+                                   false));
+      }
+    }
+    src->block->info.rows = 1;
+    *result = src->block;
+    return 0;
+  };
+  for (bool used : {false, true}) {
+    for (bool indirect : {false, true}) {
+      for (bool tag : {false, true}) {
+        RedeployCheckHarness   h;
+        SDynQueryCtrlPhysiNode plan{};
+        h.op.pPhyNode = &plan;
+        h.dynInfo.qType = DYN_QTYPE_VTB_SCAN;
+        plan.vtbScan.numValueCols = 1;
+        SOperatorInfo *children[] = {nullptr, &metadata};
+        h.op.pDownstream = children;
+        char db[] = "db", table[] = "input", id[] = "align-test";
+        h.taskInfo.id.str = id;
+        auto &scan = h.dynInfo.vtbScan;
+        scan.dbName = db;
+        scan.tbName = table;
+        SDBVgInfo   dbInfo{};
+        SVgroupInfo vg{};
+        vg.hashEnd = UINT32_MAX;
+        vg.vgId = 1;
+        SUseDbOutput dbUse{};
+        dbUse.dbVgroup = &dbInfo;
+        auto *cached = &dbUse;
+        dbInfo.vgArray = taosArrayInit(1, sizeof(vg));
+        ASSERT_NE(nullptr, taosArrayPush(dbInfo.vgArray, &vg));
+        scan.dbVgInfoMap = taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), true, HASH_NO_LOCK);
+        ASSERT_EQ(0, taosHashPut(scan.dbVgInfoMap, db, strlen(db), &cached, sizeof(cached)));
+        col_id_t    idToRead = used ? 2 : 3;
+        SColumnNode planned{};
+        planned.node.type = QUERY_NODE_COLUMN;
+        planned.colId = idToRead;
+        planned.colType = tag ? COLUMN_TYPE_TAG : COLUMN_TYPE_COLUMN;
+        tstrncpy(planned.colName, used ? "pressure" : "unrelated", sizeof(planned.colName));
+        SListCell cell{nullptr, nullptr, reinterpret_cast<SNode *>(&planned)};
+        SNodeList columns{1, &cell, &cell};
+        plan.vtbScan.pScanCols = &columns;
+        scan.readColList = taosArrayInit(1, sizeof(idToRead));
+        ASSERT_NE(nullptr, taosArrayPush(scan.readColList, &idToRead));
+        source.indirect = indirect;
+        source.tag = tag;
+        source.reads = 0;
+        EXPECT_EQ(used ? TSDB_CODE_STREAM_INVALID_QUERY : TSDB_CODE_SUCCESS,
+                  buildVirtualNormalChildTableScanChildTableMap(&h.op));
+        EXPECT_EQ(used && indirect ? 2 : 1, source.reads);
+        if (used)
+          EXPECT_NE(nullptr,
+                    strstr(h.taskInfo.extErrMsg, "pressure references external source external.db.readings.v"));
+        taosArrayDestroyEx(scan.colRefInfo, destroyColRefInfo);
+        taosArrayDestroy(scan.readColList);
+        taosHashCleanup(scan.dbVgInfoMap);
+        taosArrayDestroy(dbInfo.vgArray);
+      }
+    }
+  }
+}
 
 class VtbTimeAlignLifetimeTest : public testing::TestWithParam<bool> {
  protected:

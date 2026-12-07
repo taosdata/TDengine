@@ -1,6 +1,6 @@
 # TDengine TSDB Docker Project
 
-简体中文 | [English](README.md)
+[简体中文](README-CN.md) | English
 
 This project provides a Dockerized version of the TDengine TSDB application. It contains all the files needed to build, run, and deploy TDengine TSDB applications using Docker. (Use this project for v3.3.8.8 and above)
 
@@ -29,7 +29,7 @@ source/taos-community/packaging/docker/v3/tsdb/
 
 
 Enterprise builds for the 3.3.6 release line are supported from 3.3.6.67 onward.
-Installation packages support both `.tar.gz` and `.tar.xz`.
+Installation packages support both `.tar.gz` and `.tar.xz`. Use a Linux package that matches the image architecture: `linux-x64` for `linux/amd64`, or `linux-arm64` for `linux/arm64`. Building the Enterprise base requires access to the Debian package repositories to install `openjdk-17-jre-headless` and its dependencies.
 
 For offline delivery, export and load the image without a registry:
 
@@ -40,21 +40,23 @@ docker load -i tdengine-tsdb-docker.tar.gz
 
 ## Build Docker Images
 
-To build the TDengine TSDB Docker image, navigate to the project directory and run the following commands. You can use the `BUILD_ENTERPRISE` parameter to choose whether to build the Enterprise or Community version. The base image is shared by both editions and takes no build arguments.
+Both editions use `Dockerfile.base`, but they use separate base tags. Build the Enterprise base with `BUILD_ENTERPRISE=1` and pass its tag as `BASE_IMAGE` when building the Enterprise image. The Community build defaults to the base without Java.
 The example below shows how to build the TDengine TSDB Enterprise image for the arm platform:
 
 **Note**: Please replace `<version>` with the actual version number.
 
 ```bash
 cd source/taos-community/packaging/docker/v3/tsdb
-# Build the base image
-docker build -t tdengine/tsdb-base:1.2 \
+# Build the Enterprise base image
+docker build -t tdengine/tsdb-base:1.2-ee \
+             --build-arg BUILD_ENTERPRISE=1 \
              -f Dockerfile.base .
 
 # Build the TDengine TSDB Enterprise image
 docker build --rm -f Dockerfile \
              --network=host \
              -t tdengine/tsdb-ee:<version> . \
+             --build-arg BASE_IMAGE=tdengine/tsdb-base:1.2-ee \
              --build-arg BUILD_ENTERPRISE=1 \
              --build-arg pkgFile=tdengine-tsdb-enterprise-<version>-linux-arm64.tar.xz \
              --build-arg BUILDKIT_SANDBOX_HOSTNAME=localhost
@@ -86,15 +88,9 @@ docker build --rm -f Dockerfile \
 
 ### Reducing the pull size with zstd
 
-By default Docker compresses layers with gzip. Building with `zstd` instead
-reduces the published (pull) size by roughly 12% at the default level, or 23% at
-level 19, with no change to the image contents:
-
-| Compression | Pull size |
-| ----------- | --------- |
-| gzip (default) | 444 MB |
-| zstd, level 3 | 389 MB |
-| zstd, level 19 | 339 MB |
+By default Docker compresses layers with gzip. Using `zstd` can reduce the pull
+size without changing the image contents. The savings depend on the release,
+architecture, and compression level.
 
 This requires `docker buildx` and pushing directly to a registry:
 
@@ -102,8 +98,9 @@ This requires `docker buildx` and pushing directly to a registry:
 docker buildx build --rm -f Dockerfile \
              --network=host \
              -t <registry>/tdengine/tsdb-ee:<version> . \
+             --build-arg BASE_IMAGE=tdengine/tsdb-base:1.2-ee \
              --build-arg BUILD_ENTERPRISE=1 \
-             --build-arg pkgFile=tdengine-tsdb-enterprise-<version>-linux-arm64.tar.gz \
+             --build-arg pkgFile=tdengine-tsdb-enterprise-<version>-linux-arm64.tar.xz \
              --build-arg BUILDKIT_SANDBOX_HOSTNAME=localhost \
              --output type=image,compression=zstd,compression-level=19,force-compression=true,push=true
 ```
@@ -114,31 +111,40 @@ support older clients.
 
 ## Image Contents
 
+Enterprise images built from this Dockerfile keep the taosX plugins supplied by
+the installation package, including InfluxDB, OpenTSDB, PI/pspace, and OPC when
+present. The first three use the bundled OpenJDK 17 headless runtime; OPC does
+not require Java. The Community image does not install Java.
+
+If an older image lacks the InfluxDB source plugin, use a newer image tag that
+includes it, or rebuild from an Enterprise installation package that carries
+it. Installing Java alone does not restore a missing plugin. This plugin reads
+from InfluxDB; it is separate from taosAdapter's InfluxDB-compatible write API.
+
+To check a built Enterprise image, set `IMAGE` to its tag or digest. This check
+runs without network access or starting TDengine services. It checks Java and
+the InfluxDB plugin version, not connectivity or migration:
+
+```bash
+docker run --rm --network none --hostname localhost --entrypoint sh "$IMAGE" -ec '
+  java -version
+  plugin=/usr/local/taos/plugins/influxdb/taosx-influxdb.jar
+  test -s "$plugin"
+  java -jar "$plugin" -version
+'
+```
+
 To keep the image small, the following are **not** included:
 
 | Removed | Size | Reason |
 | ------- | ---- | ------ |
-| `openjdk-17-jre-headless` | 185 MB | Only needed by the JVM-based taosX plugins below |
-| taosX `influxdb`, `opentsdb`, `pspace` plugins | 97 MB | Java plugins requiring the JRE |
 | `taos-jdbcdriver-*.jar` | 26 MB | Not used by any component in the image |
 | Package docs, man pages, locale sources | 22 MB | Not needed at runtime |
 
-Removing the JRE also drops its dependencies (`libnss3`, `libnspr4`,
-`libpcsclite1`, `libpng16`, fonts), so the total saving is larger than the sum
-above: the image went from 2.02 GB to 1.46 GB uncompressed, and from 634 MB to
-444 MB compressed (339 MB with zstd level 19).
-
-The native taosX `opc` plugin **is** included, as it does not need a JVM.
-
 Notes:
 
-- If you need the InfluxDB, OpenTSDB or PI/pspace taosX ingest routes, or the
-  JDBC driver, use an image built with those retained.
 - Debugging tools (`gdb`, `valgrind`, `vim-tiny`, `curl`, `netcat`, `net-tools`,
   `iputils-ping`) are deliberately kept.
-- The base image tag is `1.2`. A cached `tsdb-base:1.1` will still build
-  successfully but produces an image that retains the JRE, so rebuild the base
-  image after updating.
 
 ## Quick Start
 

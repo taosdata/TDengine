@@ -1,0 +1,58 @@
+import Link from '@docusaurus/Link';
+
+## 11. Pulsar 读取参数 {#pulsar-读取参数}
+
+下列参数用于 `taosx run --from` 的 Apache Pulsar 或涂鸦 Pulsar 源 DSN，共 21 个命名查询参数，按认证方式和来源选择。默认值按直接 DSN 判断，不等同于 taosExplorer 的表单初值。图形操作、消息解析、异常处理和验收见 [Pulsar](../03-data-ingestion/04-messages/02-pulsar.md)。
+
+Apache Pulsar 使用 `pulsar://host:port?...`，涂鸦使用区分大小写的 `pulsarTuya://host:port?...`；地址和端口由源端管理员提供，不能直接套用旧截图中的地址。例如 `pulsar://broker.example.com:6650?topics=persistent://public/default/taosx_test&consumer_name=taosx_demo_reader&subscription=taosx_demo_sub&initial_position=Earliest&timeout=0ms&char_encoding=UTF_8` 只展示未启用认证的 DSN 格式，不是生产安全配置，也不是完整的写入命令。
+
+### 11.1 连接与认证 {#连接与认证}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="pulsar-source-ba-username" /> `ba_username`<br />字符串 | 不设置 Basic Auth 身份<br />单位：无 | 选择 Basic Auth 时必填；Apache Pulsar，须同时提供 ba_password | 源端用户名，不是 TDengine 的目标用户名。只提供一项不会构成 Basic Auth 身份；不要同时填写 JWT、证书认证或自定义认证。 |
+| <Link id="pulsar-source-ba-password" /> `ba_password`<br />字符串 | 不设置 Basic Auth 密码<br />单位：无 | 选择 Basic Auth 时必填；Apache Pulsar，须同时提供 ba_username | 源端密码，保留字符按 DSN 规则编码。这个字段没有通用的 @ 文件插值；不要把真实密码写进共享脚本或诊断材料。 |
+| <Link id="pulsar-source-jwt-token" /> `jwt_token`<br />字符串 | 不设置 JWT 身份<br />单位：无 | 选择 JWT 时必填；Apache Pulsar JWT 认证，不混填其他认证组 | 完整的 Token，要检查有效期、主题和订阅权限。本字段没有自动续签，也没有通用的 @ 文件读取约定；轮换后要按源端授权和采集结果验收。 |
+| <Link id="pulsar-source-cert" /> `cert`<br />PEM 字符串或 @文件路径 | 无客户端证书<br />单位：无 | 选择 mTLS 时必填；Apache Pulsar mTLS；非空值使 Broker 连接使用 TLS | 客户端证书，与 cert_key 配套，不是单独的服务端 CA 字段。文件由实际采集进程读取；不要同时提供 Basic Auth 或 JWT，以免选中的身份分支不一致。 |
+| <Link id="pulsar-source-cert-key" /> `cert_key`<br />PEM 字符串或 @文件路径 | 无客户端私钥<br />单位：无 | 选择 mTLS 时必填；Apache Pulsar，必须与 cert 匹配 | 客户端私钥，单独设置不会启用证书认证。检查服务账户对绝对路径的读取权限，不要把私钥放进普通诊断包。 |
+| <Link id="pulsar-source-custom-auth-name" /> `custom_auth_name`<br />字符串 | 无自定义认证方法<br />单位：无 | 选择自定义认证时必填；Apache Pulsar，须同时提供 custom_auth_data，且不混填其他认证组 | Broker 规定的认证方法名称，不能任意命名。它和认证数据分别填写；是否使用 TLS 由 custom_is_ssl 控制。 |
+| <Link id="pulsar-source-custom-auth-data" /> `custom_auth_data`<br />字符串 | 无自定义认证数据<br />单位：无 | 选择自定义认证时必填；Apache Pulsar，须同时提供 custom_auth_name | 按源端认证机制规定的格式填写，不要求所有机制都使用 JSON。这个字段没有通用的 @ 文件插值；含保留字符时按 DSN 规则编码。 |
+| <Link id="pulsar-source-custom-is-ssl" /> `custom_is_ssl`<br />布尔值 true / false | false<br />单位：无 | 按自定义认证端点要求设置；连接端口必须与实际 TLS 或普通 Broker 服务一致 | 自定义认证的 TLS 连接开关，true 会让连接使用 TLS；只改端口或只写 pulsar+ssl 前缀，不能代替这项配置。这个开关不代表已经配置了客户端证书身份。 |
+
+### 11.2 涂鸦身份 {#涂鸦身份}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="pulsar-source-tuya-access-id" /> `tuya_access_id`<br />字符串 | 无<br />单位：无 | 涂鸦必填；pulsarTuya 驱动，Apache Pulsar 不使用本项 | 平台 Access Id；消费者自动为 taosx-&#123;Access Id&#125;，订阅自动为 &#123;Access Id&#125;-sub。不同任务共用同一个身份时，可能共用同一个订阅；涂鸦从服务器检索样例也使用这个订阅并确认消息，不代表这是独立且无影响的预览。 |
+| <Link id="pulsar-source-tuya-access-key" /> `tuya_access_key`<br />字符串 | 无<br />单位：无 | 涂鸦必填；pulsarTuya 驱动，与 Access Id 及项目配套 | 平台 Access Key，用于平台认证和消息解密；不是 TDengine 的密码。凭据轮换后，要分别确认认证和真实设备事件的解密，不要在截图或工单中暴露。 |
+| <Link id="pulsar-source-tuya-env" /> `tuya_env`<br />字符串 prod / test，区分大小写 | 直接 DSN 无默认，必须指定<br />单位：无 | 涂鸦必填；pulsarTuya 驱动 | prod 生成 &#123;Access Id&#125;/out/event，test 生成 &#123;Access Id&#125;/out/event-test。两者不是可以互换的主题；要确认平台已经开通对应环境的事件订阅。 |
+
+### 11.3 订阅与读取 {#订阅与读取}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="pulsar-source-topics" /> `topics`<br />逗号分隔的主题列表 | Apache Pulsar 无默认<br />单位：无 | Apache Pulsar 必填，至少一项；涂鸦主题自动生成，不用此项覆盖 | 填写完整的 Topic，例如 persistent://public/default/taosx_test；去掉空白后必须有有效项，所有主题和实际的 Broker 地址都要可达且已授权。 |
+| <Link id="pulsar-source-consumer-name" /> `consumer_name`<br />非空字符串 | Apache Pulsar 无默认<br />单位：无 | Apache Pulsar 必填；涂鸦由身份自动生成 | 消费者实例名称，直接 DSN 会原样使用，不自动添加界面的前缀。消费恢复由订阅状态关联，消费者名称不能代替 subscription。 |
+| <Link id="pulsar-source-subscription" /> `subscription`<br />非空字符串 | Apache Pulsar 无默认<br />单位：无 | Apache Pulsar 必填；涂鸦由身份自动生成 | 关联源端的消费状态。采集使用 Failover 订阅模式，共用主题和订阅的多个消费者不代表各自都能完整读取；停止和恢复要保留原订阅，不要通过删除订阅来排障。 |
+| <Link id="pulsar-source-initial-position" /> `initial_position`<br />字符串 Earliest / Latest，不区分大小写 | Earliest<br />单位：无 | 否，首次练习显式设置；Apache Pulsar 与涂鸦 | 新订阅起点的请求值，Earliest 为最早、Latest 为最新；它不会强制重置已有订阅的进度，也不能代替源端的消息保留策略。 |
+| <Link id="pulsar-source-seek-to-end" /> `seek_to_end`<br />布尔值 true / false | 不执行跳到末尾的操作<br />单位：无 | 否，正常采集及恢复保持不设置；Apache Pulsar；涂鸦不支持以此重置订阅 | true 会取消原订阅并重新建立 Latest 消费者，可能影响共享该订阅的业务，并跳过未消费的消息。这需要源端管理员明确批准；不能用于常规的无数据排障，也不要认为 false 会恢复已经被跳过的位置。 |
+| <Link id="pulsar-source-timeout" /> `timeout`<br />持续时间字符串，如 5s、1m；0ms 或 never 表示持续等待 | 0ms，不设无消息等待上限<br />单位：带单位的时间；界面默认按毫秒填写 | 否；Apache Pulsar 与涂鸦，用于无消息读取 | 为正值时，到期且没有新消息就可以结束本轮采集；它不是目标写入超时，也不是强制结束整个迁移的总时限。持续采集可以使用 0ms；不保证在网络或源端出错后永久运行。 |
+| <Link id="pulsar-source-char-encoding" /> `char_encoding`<br />字符串 UTF_8 / GBK / GB18030 / BIG5，区分大小写 | 直接 DSN 不设置额外转码；界面初选 UTF_8<br />单位：无 | 与生产者消息编码对应；Apache Pulsar 与涂鸦消息体处理 | 按实际编码解码，不会自动猜测。用包含中文和业务字段的真实样本检查；涂鸦仍需通过平台的消息解密，编码配置不能修复 Access Key 不匹配的问题。 |
+
+### 11.4 读取批处理 {#读取批处理}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="pulsar-source-read-concurrency" /> `read_concurrency`<br />非负整数 | 不设置或为 0 时，按展开后的主题分区数配置<br />单位：消费者数 | 否；Apache Pulsar 与涂鸦读取；不是全进程线程上限 | 为正值时，实际消费者数取这个值和展开后分区数中较大的一个；填小于分区数的值，不能把消费者数限制为该数量。Failover 订阅下新增的消费者可能处于待命状态，不保证增加并发就能提高吞吐。 |
+| <Link id="pulsar-source-batch-size" /> `batch_size`<br />非负整数，正常使用正值 | 1000<br />单位：消息数阈值 | 否；Apache Pulsar 与涂鸦读取批处理 | 达到阈值后发送读取批次；一次取到的消息块可能让批次超过这个数，它不是目标行数的硬上限。Payload 拆分、过滤和同主键覆盖都会改变目标行数。 |
+| <Link id="pulsar-source-batch-timeout" /> `batch_timeout`<br />非负整数，正常使用正值 | 1000<br />单位：毫秒 | 否；Apache Pulsar 与涂鸦读取批处理，直接 DSN 参数 | 批次不足时等待发送的时间阈值，由读取轮询检查；它不保证端到端延迟，也不是源端无消息时的 timeout。不能照搬 MQTT 的 500 毫秒默认值。 |
+
+### 11.5 认证与恢复边界 {#认证与恢复边界}
+
+每次只配置实际采用的一组认证。Basic Auth、JWT、mTLS 和自定义认证不是可以任意叠加的独立开关。证书和私钥必须匹配，`@文件` 只用于 `cert` 和 `cert_key`，由实际采集进程读取；要使用绝对路径，并检查服务账户的权限。直接 DSN 只把前缀改成 `pulsar+ssl://`，不能代替 TLS 的配置条件。普通连接通过证书配置启用 TLS，自定义认证按 `custom_is_ssl` 设置，涂鸦路径使用 TLS。
+
+**涂鸦连接不会严格验证服务端证书和主机名。**如果生产规范要求严格校验，先向技术支持确认满足要求的交付方案；Access 凭据正确、连接已加密，都不能代替服务端身份的验收。
+
+`seek_to_end=true` 会改变原订阅的读取位置，Apache Pulsar 路径还包含取消订阅后重新建立的操作；不要对共享的业务订阅用它排障，也不要为了立即收到新消息而使用它。恢复时要保留原订阅、目标模型和源端的保留条件，再按中断前后的业务样本验收，不能只看确认计数。
+
+本表不包括通用转换、目标写入和未逐项确认的客户端扩展。不要把 Kafka 的点号扩展键或客户端参数直接复制给 Pulsar，也不要因为字段能被解析就推断它已经生效。
