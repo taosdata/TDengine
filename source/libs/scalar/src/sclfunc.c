@@ -6724,7 +6724,119 @@ static int32_t doScalarFunction2(SScalarParam *pInput, int32_t inputNum, SScalar
   return TSDB_CODE_SUCCESS;
 }
 
+// Read D for one row. The caller resolves broadcast, so pIsNull only reports
+// NULL values and unsupported D types.
+static int32_t sclGetRoundD(SScalarParam* pD, int32_t idx, bool* pIsNull) {
+  *pIsNull = false;
+  if (pD == NULL || IS_NULL_TYPE(GET_PARAM_TYPE(pD))) {
+    *pIsNull = true;
+    return 0;
+  }
+  if (colDataIsNull_s(pD->columnData, idx)) {
+    *pIsNull = true;
+    return 0;
+  }
+  int8_t      type = GET_PARAM_TYPE(pD);
+  const void* data = colDataGetData(pD->columnData, idx);
+  int64_t     value = 0;
+  if (IS_DECIMAL_TYPE(type)) {
+    uint8_t prec = (uint8_t)GET_PARAM_PRECISON(pD);
+    if (prec == 0) {
+      prec = GET_DEICMAL_MAX_PRECISION(type);
+    }
+    value = decimalToInt64(data, type, prec, (uint8_t)GET_PARAM_SCALE(pD));
+  } else {
+    double dv = 0;
+    GET_TYPED_DATA(dv, double, type, data, typeGetTypeModFromColInfo(&pD->columnData->info));
+    // Clamp before narrowing: NaN fails both comparisons, infinities and huge
+    // unsigned values are saturated, so the cast stays well-defined.
+    if (dv > 30.0) {
+      value = 30;
+    } else if (dv < -30.0) {
+      value = -30;
+    } else if (dv == dv) {
+      value = (int64_t)dv;
+    }
+  }
+  value = TMIN(TMAX(value, -30LL), 30LL);
+  return (int32_t)value;
+}
+
+// DECIMAL inputs never go through the double conversion path: it would lose
+// precision for 38-digit values and change the .5 boundary semantics.
+static int32_t roundDecimalFunction(SScalarParam* pInput, int32_t inputNum, SScalarParam* pOutput) {
+  SScalarParam* pD = (inputNum == 2) ? &pInput[1] : NULL;
+  int32_t       numOfRows = (pD == NULL) ? pInput->numOfRows : TMAX(pInput->numOfRows, pD->numOfRows);
+  int8_t        inType = GET_PARAM_TYPE(pInput);
+  int8_t        outType = GET_PARAM_TYPE(pOutput);
+  uint8_t       inScale = (uint8_t)GET_PARAM_SCALE(pInput);
+  uint8_t       outPrec = (uint8_t)GET_PARAM_PRECISON(pOutput);
+  uint8_t       outScale = (uint8_t)GET_PARAM_SCALE(pOutput);
+
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    int32_t xIdx = (pInput->numOfRows == 1) ? 0 : i;
+    if (colDataIsNull_s(pInput->columnData, xIdx)) {
+      colDataSetNULL(pOutput->columnData, i);
+      continue;
+    }
+    bool    dNull = false;
+    int32_t d = 0;
+    if (pD != NULL) {
+      // Resolve broadcast here so X and D each use their own row mapping;
+      // one side can be a constant while the other has multiple rows.
+      int32_t dIdx = (pD->numOfRows == 1) ? 0 : i;
+      d = sclGetRoundD(pD, dIdx, &dNull);
+      if (dNull) {
+        colDataSetNULL(pOutput->columnData, i);
+        continue;
+      }
+    }
+    if (d >= inScale && outScale == inScale) {
+      // translateRound only changes the declared scale for a constant D, and
+      // in that case d < inScale. With a non-constant D the scales are equal,
+      // so copying the stored value keeps both the value and its scale.
+      colDataSetVal(pOutput->columnData, i,
+                    (const char*)colDataGetData(pInput->columnData, xIdx), false);
+      continue;
+    }
+
+    // If the scales ever differ, round to the declared output scale instead of
+    // copying an unscaled value into a column with a different scale.
+    int32_t    targetScale = (d >= inScale) ? (int32_t)outScale : d;
+    Decimal128 result = DECIMAL128_ZERO;
+    int32_t    code = decimalRound(colDataGetData(pInput->columnData, xIdx), inType,
+                                   inScale, targetScale, outPrec, outScale, &result);
+    if (code != TSDB_CODE_SUCCESS) {
+      sclWarn("ROUND decimal failed, inType:%d scale:%d d:%d targetScale:%d outPrec:%d outScale:%d code:%d",
+              inType, inScale, d, targetScale, outPrec, outScale, code);
+      colDataSetNULL(pOutput->columnData, i);
+      continue;
+    }
+    if (outType == TSDB_DATA_TYPE_DECIMAL64) {
+      // decimalRound validates the result against outPrecision (<= 38), but a
+      // DECIMAL64 column can only hold 18 digits. translateRound enforces that
+      // for constant D; check it here too so a malformed typeMod cannot make
+      // the low-word cast below silently truncate the high word.
+      if (outPrec > TSDB_DECIMAL64_MAX_PRECISION) {
+        sclWarn("ROUND decimal64 precision overflow, outPrec:%d outScale:%d", outPrec, outScale);
+        colDataSetNULL(pOutput->columnData, i);
+        continue;
+      }
+      Decimal64 dec64 = DECIMAL64_ZERO;
+      DECIMAL64_SET_VALUE(&dec64, DECIMAL128_LOW_WORD(&result));
+      colDataSetVal(pOutput->columnData, i, (const char*)&dec64, false);
+    } else {
+      colDataSetVal(pOutput->columnData, i, (const char*)&result, false);
+    }
+  }
+  pOutput->numOfRows = numOfRows;
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t roundFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  if (IS_DECIMAL_TYPE(GET_PARAM_TYPE(&pInput[0]))) {
+    return roundDecimalFunction(pInput, inputNum, pOutput);
+  }
   if (inputNum == 1) {
     return doScalarFunction(pInput, inputNum, pOutput, roundf, round);
   } else {
