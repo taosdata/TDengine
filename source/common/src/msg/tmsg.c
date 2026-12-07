@@ -16667,7 +16667,19 @@ int32_t tDeserializeSVArbSetAssignedLeaderReq(void *buf, int32_t bufLen, SVArbSe
   if ((pReq->arbToken = taosMemoryMalloc(TSDB_ARB_TOKEN_SIZE)) == NULL) {
     TAOS_CHECK_EXIT(terrno);
   }
-  TAOS_CHECK_EXIT(tDecodeCStrToN(&decoder, pReq->arbToken, TSDB_ARB_TOKEN_SIZE));
+  {
+    // Decode the raw wire blob first: a zero-length field carries no payload, so a
+    // tDecodeCStrToN() call would read one byte past the decode window when this token is the
+    // last field of the message. A legal encoder always emits strlen + 1 bytes (>= 1, NUL
+    // terminated), so reject anything else before touching the payload.
+    uint8_t *pTok = NULL;
+    uint32_t tokLen = 0;
+    TAOS_CHECK_EXIT(tDecodeBinary(&decoder, &pTok, &tokLen));
+    if (tokLen == 0 || tokLen > TSDB_ARB_TOKEN_SIZE || pTok[tokLen - 1] != '\0') {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
+    TAOS_MEMCPY(pReq->arbToken, pTok, tokLen);
+  }
   // Same wire-decode contract as tDeserializeSVArbHeartBeatReq(): arbToken/memberToken are
   // printed with %s in syncBecomeAssignedLeader(), so both must be NUL terminated.
   if (memchr(pReq->arbToken, '\0', TSDB_ARB_TOKEN_SIZE) == NULL) {
@@ -16677,7 +16689,17 @@ int32_t tDeserializeSVArbSetAssignedLeaderReq(void *buf, int32_t bufLen, SVArbSe
   if ((pReq->memberToken = taosMemoryMalloc(TSDB_ARB_TOKEN_SIZE)) == NULL) {
     TAOS_CHECK_EXIT(terrno);
   }
-  TAOS_CHECK_EXIT(tDecodeCStrToN(&decoder, pReq->memberToken, TSDB_ARB_TOKEN_SIZE));
+  {
+    // See arbToken above: memberToken may be the last field when the optional force flag is
+    // omitted, which is exactly the wireLen == 0 one-past-end read this rejects.
+    uint8_t *pTok = NULL;
+    uint32_t tokLen = 0;
+    TAOS_CHECK_EXIT(tDecodeBinary(&decoder, &pTok, &tokLen));
+    if (tokLen == 0 || tokLen > TSDB_ARB_TOKEN_SIZE || pTok[tokLen - 1] != '\0') {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
+    TAOS_MEMCPY(pReq->memberToken, pTok, tokLen);
+  }
   if (memchr(pReq->memberToken, '\0', TSDB_ARB_TOKEN_SIZE) == NULL) {
     TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
   }
