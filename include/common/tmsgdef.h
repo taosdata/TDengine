@@ -193,6 +193,8 @@
   TD_DEF_MSG_TYPE(TDMT_DND_KILL_BACKUP, "dnode-kill-backup", SBackupProgressReq, NULL)
   // dnode backup agent -> SNode dnode: package requested stream checkpoints
   TD_DEF_MSG_TYPE(TDMT_DND_BACKUP_SNODE, "dnode-backup-snode", SBackupSnodeReq, SBackupSnodeRsp)
+  // dnode -> authority dnode: startup encryption key sync, served by the dnode itself (no mnode leader needed)
+  TD_DEF_MSG_TYPE(TDMT_DND_KEY_SYNC, "dnode-key-sync", SKeySyncReq, SKeySyncRsp)
   TD_CLOSE_MSG_SEG(TDMT_DND_MSG)
 
   TD_NEW_MSG_SEG(TDMT_MND_MSG)  // 1<<8

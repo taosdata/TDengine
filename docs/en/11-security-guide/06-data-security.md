@@ -278,6 +278,7 @@ The Enterprise parameters [encryptAlgorithm](../12-operations-and-tooling/03-com
 - Encrypted databases from historical versions can be migrated compatibly by specifying `DATA_KEY` and related options, depending on the actual upgrade notes.
 - After storage security is enabled, **do not roll back** to historical versions that do not support storage security.
 - The `v3.3`-era single-key flow such as `CREATE ENCRYPT_KEY` / `taosd -y` is retained only for compatibility understanding. New deployments should use `taosk`.
+- From `v3.5.0.0`, a node synchronizes its keys with dnode 1 on every startup (see [Cluster Key Sync at Startup](#key-sync-at-startup)). During a rolling upgrade, upgrade and restart dnode 1 first. Nodes running an older version do not recognize the new sync message and are not prevented from starting.
 
 ### 1.12 Encryption Algorithm Management {#encrypt-algorithm-management}
 
@@ -472,6 +473,53 @@ Enablement notes:
 1. First generate keys as described above and ensure `DATA_KEY` exists and can be loaded by `taosd`; confirm that the `data` scope is `enabled` through `SHOW ENCRYPT_STATUS` / `ins_encrypt_status`.
 2. After that, newly created users or password changes are written through the encrypted-storage path. Existing users whose passwords were not stored encrypted are not backfilled automatically; change the password or recreate the user to store it encrypted.
 3. `encryptPassAlgorithm`: `taos.cfg` / [taosd](../12-operations-and-tooling/03-components/01-taosd.md) may still list this parameter, introduced in `v3.3.7.0`, with values such as `sm4`. It belongs to the earlier "stored-password encryption switch plus single key" model. For new `v3.4+` deployments, whether `DATA_KEY` has been generated and loaded is the main path. Do not treat it and `taosk` hierarchical keys as two separate, equivalent workflows that both must be configured. For upgraded environments still relying on old parameters and `CREATE ENCRYPT_KEY`, follow implementation behavior and release notes.
+
+### 1.15 Cluster Key Sync at Startup {#key-sync-at-startup}
+
+Starting from `v3.5.0.0`, an Enterprise Edition node that loads `taosk` keys synchronizes its keys with the cluster on every startup, before mnode, vnode, or any other module is opened. Previously only `keyVersion` was compared, so nodes that each ran `taosk` separately could end up with different keys under the same version and keep the cluster inconsistent indefinitely.
+
+- **The authority is always dnode 1**, the node of `firstEp`. It does not change with mnode leader elections.
+- **Consistency is judged by fingerprint**: a SHA-256 digest over `SVR_KEY`, `DB_KEY`, `CFG_KEY`, `META_KEY`, `DATA_KEY`, the algorithm type, and `keyVersion`. Logs print only the first 8 hexadecimal characters of the fingerprint, never key material.
+- **Confirmed marker**: after a successful sync, or when the node itself is the authority, `<dataDir>/dnode/config/keysync.confirmed` records the confirmed fingerprint. Only a node that holds this marker and whose marker fingerprint matches its current keys can serve as a key source for other nodes.
+
+Startup behavior:
+
+| Local state | Behavior |
+| --- | --- |
+| No keys were loaded | The startup sync is skipped; the background thread still fetches keys from the cluster |
+| This node is the authority (dnode 1) | Writes the confirmed marker and continues to start |
+| Fingerprint matches the authority | Writes the confirmed marker and continues to start |
+| Fingerprint differs from the authority | Backs up the local key files, overwrites them with the authority's keys, writes the marker, and continues to start |
+| Authority unreachable, marker present and matching the local fingerprint | Starts with the local keys and logs a WARN |
+| Authority unreachable, no marker | Retries for up to `keySyncStartupTimeout` (default 120 seconds) and exits with `TSDB_CODE_DNODE_KEY_SYNC_TIMEOUT` |
+| Authority unreachable, marker present but not matching the local fingerprint | Treats the key files as replaced and exits with `TSDB_CODE_DNODE_KEY_FILE_TAMPERED` |
+
+While the node runs, the fingerprint is compared every 30 seconds. A mismatch only logs a warning (`local encryption keys differ from the cluster keys`); keys in active use are never replaced online, and the node must be restarted to run the startup sync again.
+
+#### Data Risk After Overwriting and Recovery
+
+If this node has already written data encrypted with the old keys (`sdb.data`, WAL, time-series data files, configuration files), those files cannot be decrypted with the new keys after an overwrite and become unreadable. The key files are therefore backed up first:
+
+```text
+<dataDir>/dnode/config/master.bin.bak.<yyyyMMddHHmmss>
+<dataDir>/dnode/config/derived.bin.bak.<yyyyMMddHHmmss>
+```
+
+`keySyncBackupKeep` backups are kept (default 5), and the oldest ones beyond that are removed. Backup files are set to permission `0600`.
+
+To return to the keys that were in place before an overwrite:
+
+1. Stop `taosd`.
+2. Copy the `master.bin.bak.*` and `derived.bin.bak.*` files of the matching timestamp back to `master.bin` and `derived.bin`.
+3. Delete `<dataDir>/dnode/config/keysync.confirmed`; otherwise the node refuses to start because the local fingerprint does not match the marker.
+4. Start `taosd`. Note that if the authority still holds the new keys, this node is overwritten again on its next startup. To return the whole cluster to the old keys, restore the backups on every node, or point `firstEp` at a node that holds those keys.
+
+#### Operational Guidance
+
+- **New cluster**: run `taosk` only on dnode 1. Other nodes fetch the keys from the authority at startup and need no separate generation.
+- **Rolling upgrade**: upgrade and restart dnode 1 first, then the other nodes. Nodes running an older version do not recognize the new startup-sync message; an unconfirmed node keeps its local keys, starts with a WARN, and syncs once the upgrade is complete.
+- **Behavior change**: previously each node could generate its own keys with `taosk`; now the keys are unified to the authority's keys at startup, and the previous keys remain in the backup files. This change is required to fix key inconsistency.
+- **Troubleshooting**: compare the fingerprint prefixes in the startup logs to tell whether nodes agree; keys do not need to be exported. Log keywords: `key sync`, `fingerprint`, `confirmed`.
 
 ## 2. Secure Delete {#secure-delete}
 

@@ -278,6 +278,7 @@ ALTER SYSTEM SET KEY_EXPIRATION 90 DAYS STRATEGY 'ALARM';
 - 历史版本加密数据库可通过指定 `DATA_KEY` 等方式兼容迁入（以实际升级说明为准）。
 - 启用存储安全后，**不能回退**到不支持存储安全的历史版本。
 - `v3.3` 时代的 `CREATE ENCRYPT_KEY` / `taosd -y` 等单密钥流程仅作兼容理解；新部署请使用 `taosk`。
+- `v3.5.0.0` 起，节点每次启动都会与 dnode 1 同步密钥（见 [集群密钥启动同步](#key-sync-at-startup)）。滚动升级请先升级并重启 dnode 1；旧版本节点不认识新的同步消息，不会因此无法启动。
 
 ### 1.12 加密算法管理 {#encrypt-algorithm-management}
 
@@ -472,6 +473,53 @@ FROM information_schema.ins_databases;
 1. 先按上文完成密钥生成，确保 `DATA_KEY` 已存在并可被 `taosd` 加载（可用 `SHOW ENCRYPT_STATUS` / `ins_encrypt_status` 确认 `data` 范围为 `enabled`）。
 2. 之后新建用户或修改密码时，新口令会按加密存储路径落盘；已存在、未加密存储的旧用户口令不会自动回填，需改密或重建用户后才会带上落盘加密。
 3. `encryptPassAlgorithm`：`taos.cfg` / [taosd](../12-operations-and-tooling/03-components/01-taosd.md#encryptpassalgorithm) 仍可能列出该参数（`v3.3.7.0` 引入，取值如 `sm4`），属早期“口令落盘加密开关 + 单密钥”文档口径。`v3.4+` 新部署以是否已生成并加载 `DATA_KEY` 为准；勿再把它与 `taosk` 分级密钥理解成两套互不等价、必须同时配置的主流程。升级环境若仍依赖旧参数与 `CREATE ENCRYPT_KEY`，以实现与发行说明为准。
+
+### 1.15 集群密钥启动同步 {#key-sync-at-startup}
+
+`v3.5.0.0` 起，企业版 `taosk` 节点每次启动都会在打开 mnode、vnode 等模块之前，与集群同步一次密钥。此前只比较 `keyVersion`，各节点分别执行 `taosk` 生成密钥时版本号可能相同而密钥内容不同，集群会长期处于密钥不一致状态。
+
+- **权威源固定为 dnode 1**（`firstEp` 所在节点），不随 mnode leader 变化。
+- **按指纹判断一致**：对 `SVR_KEY`、`DB_KEY`、`CFG_KEY`、`META_KEY`、`DATA_KEY`、算法类型和 `keyVersion` 计算 SHA-256 摘要，启动时比较摘要而不是版本号。日志中只打印指纹前 8 位十六进制，不输出密钥内容。
+- **confirmed 标记**：同步成功（或本节点就是权威源）后，在本节点写入 `<dataDir>/dnode/config/keysync.confirmed`，记录已确认的指纹。只有持有该标记、且标记指纹与当前密钥一致的节点，才能作为其他节点的密钥来源。
+
+启动时的行为：
+
+| 本地情况 | 行为 |
+| --- | --- |
+| 没有加载到密钥 | 跳过启动同步，仍由后台线程从集群获取密钥 |
+| 本节点是权威源（dnode 1） | 写入 confirmed 标记，继续启动 |
+| 与权威源的指纹一致 | 写入 confirmed 标记，继续启动 |
+| 与权威源的指纹不一致 | 备份本地密钥文件后，用权威源的密钥覆盖，写入标记，继续启动 |
+| 权威源不可达，有标记且与本地指纹一致 | 用本地密钥继续启动，输出 WARN |
+| 权威源不可达，没有标记 | 按 `keySyncStartupTimeout` 重试（默认 120 秒），超时后以 `TSDB_CODE_DNODE_KEY_SYNC_TIMEOUT` 退出 |
+| 权威源不可达，有标记但与本地指纹不一致 | 视为密钥文件被替换，以 `TSDB_CODE_DNODE_KEY_FILE_TAMPERED` 退出 |
+
+运行期间每 30 秒比对一次指纹。发现不一致时只输出告警（`local encryption keys differ from the cluster keys`），不会在线替换正在使用的密钥；此时需要重启该节点才会重新执行启动同步。
+
+#### 覆盖后的数据风险与恢复
+
+如果本节点已经用旧密钥写入过加密数据（`sdb.data`、WAL、时序数据文件、配置文件），密钥被覆盖后这些文件无法用新密钥解密，原有数据不可读。因此覆盖前会先把密钥文件备份为：
+
+```text
+<dataDir>/dnode/config/master.bin.bak.<yyyyMMddHHmmss>
+<dataDir>/dnode/config/derived.bin.bak.<yyyyMMddHHmmss>
+```
+
+备份保留 `keySyncBackupKeep` 份（默认 5），超出后删除最早的一份。备份文件的权限会被设置为 `0600`。
+
+需要回到覆盖前的密钥状态时：
+
+1. 停止 `taosd`。
+2. 把对应时间戳的 `master.bin.bak.*`、`derived.bin.bak.*` 复制回 `master.bin`、`derived.bin`。
+3. 删除 `<dataDir>/dnode/config/keysync.confirmed`，否则启动时会因本地指纹与标记不一致而拒绝启动。
+4. 启动 `taosd`。注意：如果权威源仍持有覆盖后的新密钥，本节点下次启动会被再次覆盖。要让整个集群回到旧密钥，需要在所有节点上同时还原备份，或把 `firstEp` 指向持有该密钥的节点。
+
+#### 运维建议
+
+- **新建集群**：只在 dnode 1 执行 `taosk` 生成密钥，其他节点启动时自动从权威源获取，无需单独生成。
+- **滚动升级**：先升级并重启 dnode 1，再升级其他节点。旧版本节点不认识新的启动同步消息，未确认的节点会保留本地密钥继续启动并输出 WARN。
+- **行为变化**：此前允许各节点分别执行 `taosk` 生成密钥，现在启动时会统一为权威源的密钥，旧密钥保留在备份文件中。这也是修复密钥不一致问题的必要行为。
+- **排查**：查看启动日志中的指纹前缀即可判断节点之间密钥是否一致，不需要导出密钥。日志关键字：`key sync`、`fingerprint`、`confirmed`。
 
 ## 2. 安全删除 {#安全删除}
 

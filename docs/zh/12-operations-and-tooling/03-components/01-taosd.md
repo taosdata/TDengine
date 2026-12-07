@@ -1780,6 +1780,28 @@ charset 的有效值是 UTF-8。
 - 动态修改：支持通过 SQL 修改，立即生效。
 - 支持版本：从 `v3.3.7.0` 版本开始引入
 
+#### keySyncBackupKeep
+
+- 说明：启动密钥同步覆盖本地密钥前，保留的密钥备份份数。备份文件为 `master.bin.bak.<yyyyMMddHHmmss>` 与 `derived.bin.bak.<yyyyMMddHHmmss>`，存放在 `<dataDir>/dnode/config/` 下，超出份数的最早备份会被删除 **`企业版参数`**。详见 [集群密钥启动同步](../../11-security-guide/06-data-security.md#key-sync-at-startup)。
+- 类型：整数
+- 默认值：5
+- 最小值：1
+- 最大值：100
+- 参数类型：本地配置参数
+- 动态修改：不支持
+- 支持版本：`v3.5.0.0` 引入
+
+#### keySyncStartupTimeout
+
+- 说明：启动密钥同步等待集群权威节点（默认 dnode 1，即 `firstEp` 所在节点）的最长时间，单位秒。仅当本节点没有 confirmed（已确认）标记且权威节点不可达时生效；超时后 `taosd` 以 `TSDB_CODE_DNODE_KEY_SYNC_TIMEOUT` 退出。设为 `0` 表示不等待，立即失败 **`企业版参数`**。详见 [集群密钥启动同步](../../11-security-guide/06-data-security.md#key-sync-at-startup)。
+- 类型：整数
+- 默认值：120
+- 最小值：0
+- 最大值：3600
+- 参数类型：本地配置参数
+- 动态修改：不支持
+- 支持版本：`v3.5.0.0` 引入
+
 #### enableWhiteList
 
 - 说明：白名单功能开关 **`企业版参数`**

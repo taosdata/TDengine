@@ -340,6 +340,10 @@ Below are the business error codes for each module.
 | 0x8000040F | Snode already deployed | Already deployed                    | Confirm if correct  |
 | 0x80000410 | Snode not found        | Internal error                      | Report issue        |
 | 0x80000411 | Snode not deployed     | Already deployed                    | Confirm if correct  |
+| 0x8000041A | Encryption keys are not confirmed by the cluster | The node has no confirmed key marker and cannot act as a key source, or its key sync request was rejected | Check that dnode/config/keysync.confirmed exists and matches the keys, and that the authority node dnode 1 is running |
+| 0x8000041B | Encryption key sync timeout | The startup key sync did not finish within keySyncStartupTimeout and the local keys were never confirmed by the cluster | Make sure dnode 1 (the node of firstEp) is running and reachable; increase keySyncStartupTimeout if needed |
+| 0x8000041C | Local encryption keys do not match the confirmed fingerprint | The local key files were replaced or tampered with, and no reachable authority can correct them | Restore the key files from the `master.bin.bak.<timestamp>` / `derived.bin.bak.<timestamp>` backups; if the new keys are intended, delete keysync.confirmed and restart |
+| 0x8000041D | Failed to back up encryption key files | The backup before overwriting the local keys failed, usually due to insufficient disk space or a non-writable directory | Check disk space and permissions on dataDir/dnode/config and restart; the existing keys are not overwritten when the backup fails |
 | 0x8000042D | Request does not match the local dnode | FQDN or port in taos.cfg is changed. | Change it back  |
 
 #### vnode

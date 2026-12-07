@@ -165,6 +165,12 @@ int32_t dmRunDnode(SDnode *pDnode) {
 
   tsDndStartOsUptime = taosGetOsUptime();
 
+  // Sync the encryption keys with the cluster before any module is opened with them.
+  if ((code = dmStartupKeySync(pDnode)) != 0) {
+    dError("failed to sync encryption keys at startup since %s", tstrerror(code));
+    return code;
+  }
+
   if ((code = dmOpenNodes(pDnode)) != 0) {
     dError("failed to open nodes since %s", tstrerror(code));
     dmCloseNodes(pDnode);
