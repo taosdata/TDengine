@@ -1893,6 +1893,16 @@ int32_t sclExecFunction(SFunctionNode *node, SScalarCtx *ctx, SScalarParam *outp
     params[0].firstDayOfWeek = node->firstDayOfWeek;
   }
 
+  const SScalarPartitionEval *partition = ctx->partitionEval;
+  if (rowNum == 0 || (node->funcType != FUNCTION_TYPE_RAND && node->funcType != FUNCTION_TYPE_SYSDATE &&
+                      node->funcType != FUNCTION_TYPE_SLEEP && node->funcType != FUNCTION_TYPE_UDF)) {
+    partition = NULL;
+  }
+  if (partition && partition->replay) {
+    code = partition->replay(partition->context, node, params, paramNum, output);
+    if (code || output->columnData) goto _return;
+  }
+
   if (fmIsUserDefinedFunc(node->funcId)) {
     code = callUdfScalarFunc(node->functionName, params, paramNum, output);
     if (code != 0) {
@@ -1932,6 +1942,9 @@ int32_t sclExecFunction(SFunctionNode *node, SScalarCtx *ctx, SScalarParam *outp
       sclError("scalar function exec failed, funcId:%d, code:%s", node->funcId, tstrerror(code));
       SCL_ERR_JRET(code);
     }
+  }
+  if (partition && partition->capture) {
+    code = partition->capture(partition->context, node, params, paramNum, output);
   }
 
 _return:
@@ -3902,6 +3915,7 @@ int32_t scalarCalculateInRange(SNode *pNode, SArray *pBlockList, SScalarParam *p
     gTaskScalarExtra.isTaskKilled = pExtra->isTaskKilled;
     ctx.streamGen = pExtra->streamGen;
     ctx.pCorrelation = pExtra->pCorrelation;
+    ctx.partitionEval = pExtra->partitionEval;
   }
 
   if (NULL != ctx.pCorrelation) {

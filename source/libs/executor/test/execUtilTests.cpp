@@ -7130,7 +7130,8 @@ class StreamWalGroupMetadataTest : public ::testing::Test {
     nodesDestroyList(partition_);
   }
 
-  int32_t filter(std::initializer_list<uint64_t> uids, bool constants = false, bool scalarFirst = false) {
+  int32_t filter(std::initializer_list<uint64_t> uids, bool constants = false, bool scalarFirst = false,
+                 SHashObj *inputs = nullptr) {
     taosArrayClear(uids_);
     for (uint64_t uid : uids) {
       if (taosArrayPush(uids_, &uid) == nullptr) return terrno;
@@ -7182,7 +7183,7 @@ class StreamWalGroupMetadataTest : public ::testing::Test {
     taosArrayDestroy(tables_);
     tables_ = nullptr;
     return qStreamFilterTableListForReader(this, uids_, 123, partition_, nullptr, nullptr, &api_, groups_, 7001,
-                                           &tables_);
+                                           &tables_, inputs);
   }
 
   static int32_t appendTag(SNodeList **list, col_id_t colId = 4) {
@@ -7298,6 +7299,262 @@ TEST_F(StreamWalGroupMetadataTest, ScalarBeforeTbnameKeepsUidGroupAfterTagRefres
     EXPECT_EQ(value, static_cast<SStreamGroupValue *>(taosArrayGet(*values, 2))->data.val);
     EXPECT_TRUE(qStreamPartitionByTbname(partition_));
   }
+}
+
+class StreamPartitionInputTest : public StreamWalGroupMetadataTest {
+ protected:
+  void SetUp() override {
+    StreamWalGroupMetadataTest::SetUp();
+    inputs_ = taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);
+    ASSERT_NE(nullptr, inputs_);
+    taosHashSetFreeFp(inputs_, qDestroyStreamPartitionInputs);
+    source_ = taosArrayInit(3, sizeof(STagVal));
+    ASSERT_NE(nullptr, source_);
+    api_.metaFn.getTableTagsByUidVersion = [](void *ctx, int64_t, SArray *tables, int64_t, int64_t) {
+      auto   *self = static_cast<StreamPartitionInputTest *>(ctx);
+      auto   *row = static_cast<STUidTagInfo *>(taosArrayGet(tables, 0));
+      STag   *tag = nullptr;
+      int32_t code = tTagNew(self->source_, 1, self->json_, &tag);
+      row->pTagVal = tag;
+      return code;
+    };
+    api_.metaFn.extractTagVal = [](const void *tags, int16_t type, STagVal *val) -> const void * {
+      if (type == TSDB_DATA_TYPE_JSON) return tags;
+      return tTagGet(static_cast<const STag *>(tags), val) ? val : nullptr;
+    };
+  }
+  void TearDown() override {
+    taosArrayDestroy(source_);
+    taosHashCleanup(inputs_);
+    StreamWalGroupMetadataTest::TearDown();
+  }
+  void registerGroup(std::initializer_list<uint64_t> uids) {
+    taosArrayClear(uids_);
+    for (uint64_t uid : uids) {
+      ASSERT_NE(nullptr, taosArrayPush(uids_, &uid));
+    }
+    taosArrayDestroy(tables_);
+    tables_ = nullptr;
+    ASSERT_EQ(0, qStreamFilterTableListForReader(this, uids_, 123, partition_, nullptr, nullptr, &api_, groups_, 7001,
+                                                 &tables_, inputs_));
+  }
+  const SStreamPartitionInputs *saved() {
+    return static_cast<SStreamPartitionInputs *>(taosHashGet(inputs_, &uid_, sizeof(uid_)));
+  }
+  void appendJsonMember(EOperatorType opType, const char *member) {
+    SOperatorNode *op = nullptr;
+    ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_OPERATOR, reinterpret_cast<SNode **>(&op)));
+    ASSERT_EQ(0, nodesListMakeStrictAppend(&partition_, reinterpret_cast<SNode *>(op)));
+    op->opType = opType;
+    op->node.resType.type = opType == OP_TYPE_JSON_CONTAINS ? TSDB_DATA_TYPE_BOOL : TSDB_DATA_TYPE_JSON;
+    op->node.resType.bytes = opType == OP_TYPE_JSON_CONTAINS ? sizeof(bool) : TSDB_MAX_JSON_TAG_LEN;
+    op->pLeft = makeTagColumn(3, TSDB_DATA_TYPE_JSON, TSDB_MAX_JSON_TAG_LEN);
+    ASSERT_EQ(0,
+              nodesMakeValueNodeFromString(const_cast<char *>(member), reinterpret_cast<SValueNode **>(&op->pRight)));
+  }
+
+  SHashObj      *inputs_ = nullptr;
+  SArray        *source_ = nullptr;
+  bool           json_ = false;
+  const uint64_t uid_ = 99;
+};
+
+TEST_F(StreamPartitionInputTest, AbsRetainsOnlyItsIntegerAcrossUnrelatedWidths) {
+  STagVal code{};
+  code.cid = 3;
+  code.type = TSDB_DATA_TYPE_INT;
+  code.i64 = -42;
+  STagVal direct = code;
+  direct.cid = 4;
+  STagVal payload{};
+  payload.cid = 5;
+  payload.type = TSDB_DATA_TYPE_VARCHAR;
+  for (size_t width : {1, 8192}) {
+    SCOPED_TRACE(width);
+    std::string bytes(width, 'x');
+    payload.pData = reinterpret_cast<uint8_t *>(&bytes[0]);
+    payload.nData = width;
+    taosArrayClear(source_);
+    ASSERT_NE(nullptr, taosArrayPush(source_, &code));
+    ASSERT_NE(nullptr, taosArrayPush(source_, &direct));
+    ASSERT_NE(nullptr, taosArrayPush(source_, &payload));
+    // abs(tag 3), tbname, tag 4. Neither the standalone name nor tag 5 is a scalar input.
+    ASSERT_EQ(0, filter({uid_}, false, true, inputs_));
+    ASSERT_NE(nullptr, saved());
+    EXPECT_EQ(nullptr, saved()->tbname);
+    ASSERT_NE(nullptr, saved()->tags);
+    EXPECT_EQ(1, saved()->tags->nTag);
+    EXPECT_EQ(sizeof(STag) + 3 + sizeof(int32_t), saved()->tags->len);  // index, cid, type, INT
+    STagVal actual{};
+    actual.cid = code.cid;
+    ASSERT_TRUE(tTagGet(saved()->tags, &actual));
+    EXPECT_EQ(-42, static_cast<int32_t>(actual.i64));
+  }
+  taosArrayClear(source_);
+  ASSERT_EQ(0, filter({uid_}, false, true, inputs_));
+  ASSERT_NE(nullptr, saved());
+  EXPECT_EQ(nullptr, saved()->tags);
+  EXPECT_EQ(nullptr, saved()->tbname);
+}
+
+TEST_F(StreamPartitionInputTest, RandSamplesMatchRegisteredRowsAndKeySlots) {
+  // The fixture gives the first UID tag 3. The second UID and tag 4 have no seed.
+  STagVal seed{};
+  seed.cid = 3;
+  seed.type = TSDB_DATA_TYPE_INT;
+  seed.i64 = 123;
+  ASSERT_NE(nullptr, taosArrayPush(source_, &seed));
+  for (col_id_t cid : {3, 4}) {
+    SFunctionNode *rand = nullptr;
+    ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_FUNCTION, reinterpret_cast<SNode **>(&rand)));
+    ASSERT_EQ(0, nodesListMakeStrictAppend(&partition_, reinterpret_cast<SNode *>(rand)));
+    tstrncpy(rand->functionName, "rand", sizeof(rand->functionName));
+    rand->funcId = fmGetFuncId("rand");
+    rand->funcType = FUNCTION_TYPE_RAND;
+    rand->node.resType.type = TSDB_DATA_TYPE_DOUBLE;
+    rand->node.resType.bytes = sizeof(double);
+    ASSERT_EQ(0, appendTag(&rand->pParameterList, cid));
+  }
+
+  STableListInfo list{};
+  list.idInfo.suid = 7001;
+  list.partitionInputs = inputs_;
+  list.pTableList = tables_ = taosArrayInit(2, sizeof(STableKeyInfo));
+  for (uint64_t uid : {99, 101}) {
+    STableKeyInfo table{};
+    table.uid = uid;
+    ASSERT_NE(nullptr, taosArrayPush(list.pTableList, &table));
+  }
+  SReadHandle handle{};
+  handle.vnode = this;
+  ASSERT_EQ(0, getColInfoResultForGroupby(&handle, partition_, &list, nullptr, &api_, false, groups_, false));
+  for (size_t row = 0; row < 2; ++row) {
+    auto *table = static_cast<STableKeyInfo *>(taosArrayGet(tables_, row));
+    auto *snapshot = static_cast<SStreamPartitionInputs *>(taosHashGet(inputs_, &table->uid, sizeof(table->uid)));
+    auto *keys = static_cast<SArray **>(taosHashGet(groups_, &table->groupId, sizeof(table->groupId)));
+    ASSERT_NE(nullptr, snapshot);
+    ASSERT_NE(nullptr, keys);
+    ASSERT_EQ(2, taosArrayGetSize(snapshot->samples));
+    ASSERT_EQ(2, taosArrayGetSize(*keys));
+    for (int32_t slot = 0; slot < 2; ++slot) {
+      auto *sample = static_cast<SStreamPartitionSample *>(taosArrayGet(snapshot->samples, slot));
+      auto *key = static_cast<SStreamGroupValue *>(taosArrayGet(*keys, slot));
+      EXPECT_EQ(slot, sample->keySlot);
+      EXPECT_EQ(row == 0 && slot == 0 ? 123 : INT64_MIN, sample->seed);
+      EXPECT_FALSE(key->isNull);
+      EXPECT_EQ(TSDB_DATA_TYPE_DOUBLE, key->data.type);
+      EXPECT_EQ(key->data.type, sample->type);
+      EXPECT_EQ(0, memcmp(&key->data.val, &sample->valueBits, sizeof(sample->valueBits)));
+    }
+  }
+}
+
+TEST_F(StreamPartitionInputTest, OnlyTagDependentKeysRetainRandSamples) {
+  auto unary = [](const char *name, SNode *arg) -> SNode * {
+    SFunctionNode *func = nullptr;
+    EXPECT_EQ(0, nodesMakeNode(QUERY_NODE_FUNCTION, reinterpret_cast<SNode **>(&func)));
+    tstrncpy(func->functionName, name, sizeof(func->functionName));
+    EXPECT_EQ(0, nodesListMakeStrictAppend(&func->pParameterList, arg));
+    EXPECT_EQ(0, fmGetFuncInfo(func, nullptr, 0));
+    return reinterpret_cast<SNode *>(func);
+  };
+
+  auto *name = reinterpret_cast<SColumnNode *>(makeTagColumn(-1, TSDB_DATA_TYPE_VARCHAR, TSDB_TABLE_FNAME_LEN));
+  name->colType = COLUMN_TYPE_TBNAME;
+  SNode *rand = unary("rand", unary("length", reinterpret_cast<SNode *>(name)));
+  ASSERT_EQ(0, nodesListMakeStrictAppend(&partition_, rand));
+  ASSERT_EQ(
+      0, nodesListMakeStrictAppend(&partition_, unary("abs", makeTagColumn(3, TSDB_DATA_TYPE_INT, sizeof(int32_t)))));
+  registerGroup({99, 101});
+  for (uint64_t uid : {99, 101}) {
+    SCOPED_TRACE(uid);
+    auto *snapshot = static_cast<SStreamPartitionInputs *>(taosHashGet(inputs_, &uid, sizeof(uid)));
+    ASSERT_NE(nullptr, snapshot);
+    EXPECT_EQ(nullptr, snapshot->samples);
+  }
+
+  // The same RAND subtree needs replay when a sibling in its own key reads a tag.
+  SNode *mixedRand = nullptr;
+  ASSERT_EQ(0, nodesCloneNode(rand, &mixedRand));
+  ASSERT_EQ(0, nodesListMakeStrictAppend(
+                   &partition_, makeEqualCond(mixedRand, makeTagColumn(3, TSDB_DATA_TYPE_INT, sizeof(int32_t)))));
+  registerGroup({98, 102});
+  for (uint64_t uid : {98, 102}) {
+    SCOPED_TRACE(uid);
+    auto *snapshot = static_cast<SStreamPartitionInputs *>(taosHashGet(inputs_, &uid, sizeof(uid)));
+    ASSERT_NE(nullptr, snapshot);
+    ASSERT_EQ(1, taosArrayGetSize(snapshot->samples));
+    auto *sample = static_cast<SStreamPartitionSample *>(taosArrayGet(snapshot->samples, 0));
+    EXPECT_EQ(2, sample->keySlot);
+    EXPECT_EQ(uid == 98 ? 8 : 9, sample->seed);
+  }
+}
+
+TEST_F(StreamPartitionInputTest, ScalarUsingTableNameKeepsItWithNullTag) {
+  auto *name = reinterpret_cast<SColumnNode *>(makeTagColumn(-1, TSDB_DATA_TYPE_VARCHAR, TSDB_TABLE_FNAME_LEN));
+  name->colType = COLUMN_TYPE_TBNAME;
+  ASSERT_EQ(0, nodesListMakeStrictAppend(&partition_, makeEqualCond(reinterpret_cast<SNode *>(name),
+                                                                    makeTagColumn(3, TSDB_DATA_TYPE_VARCHAR, 32))));
+  registerGroup({uid_});
+  ASSERT_NE(nullptr, saved());
+  EXPECT_STREQ("child_99", saved()->tbname);
+  EXPECT_EQ(nullptr, saved()->tags);
+}
+
+TEST_F(StreamPartitionInputTest, StaticJsonMembersRetainOnlyObservedData) {
+  json_ = true;
+  appendJsonMember(OP_TYPE_JSON_CONTAINS, "present");
+  appendJsonMember(OP_TYPE_JSON_CONTAINS, "used");
+  appendJsonMember(OP_TYPE_JSON_GET_VALUE, "used");
+  appendJsonMember(OP_TYPE_JSON_GET_VALUE, "null");
+  appendJsonMember(OP_TYPE_JSON_GET_VALUE, "absent");
+  std::vector<TdUcs4> wide(1024, 'x');
+  STagVal             field{};
+  for (const char *key : {"present", "unused", "used", "null"}) {
+    field.pKey = const_cast<char *>(key);
+    if (strcmp(key, "used") == 0 || strcmp(key, "null") == 0) {
+      field.type = strcmp(key, "used") == 0 ? TSDB_DATA_TYPE_BOOL : TSDB_DATA_TYPE_NULL;
+      field.i64 = field.type == TSDB_DATA_TYPE_BOOL;
+    } else {
+      field.type = TSDB_DATA_TYPE_NCHAR;
+      field.pData = reinterpret_cast<uint8_t *>(wide.data());
+      field.nData = wide.size() * sizeof(TdUcs4);
+    }
+    ASSERT_NE(nullptr, taosArrayPush(source_, &field));
+  }
+  registerGroup({uid_});
+  ASSERT_NE(nullptr, saved());
+  ASSERT_NE(nullptr, saved()->tags);
+  const STag *tag = saved()->tags;
+  EXPECT_TRUE(tTagIsJson(tag));
+  EXPECT_EQ(3, tag->nTag);
+  EXPECT_LT(tag->len, 64);
+  for (const char *key : {"present", "unused", "used", "null", "absent"}) {
+    field.pKey = const_cast<char *>(key);
+    bool found = false;
+    ASSERT_TRUE(tTagGetJsonBounded(tag, tag->len, &field, &found));
+    EXPECT_EQ(strcmp(key, "unused") != 0 && strcmp(key, "absent") != 0, found);
+    if (found && strcmp(key, "used") == 0) {
+      EXPECT_EQ(TSDB_DATA_TYPE_BOOL, field.type);
+      EXPECT_EQ(1, field.i64);
+    } else if (found) {
+      EXPECT_EQ(TSDB_DATA_TYPE_NULL, field.type);
+    }
+  }
+
+  // A second scalar reads the whole container, so the same registration must retain all four members.
+  SOperatorNode *isNull = nullptr;
+  ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_OPERATOR, reinterpret_cast<SNode **>(&isNull)));
+  ASSERT_EQ(0, nodesListMakeStrictAppend(&partition_, reinterpret_cast<SNode *>(isNull)));
+  isNull->opType = OP_TYPE_IS_NULL;
+  isNull->node.resType.type = TSDB_DATA_TYPE_BOOL;
+  isNull->node.resType.bytes = sizeof(bool);
+  isNull->pLeft = makeTagColumn(3, TSDB_DATA_TYPE_JSON, TSDB_MAX_JSON_TAG_LEN);
+  registerGroup({uid_});
+  ASSERT_NE(nullptr, saved());
+  ASSERT_NE(nullptr, saved()->tags);
+  EXPECT_EQ(4, saved()->tags->nTag);
+  EXPECT_GT(saved()->tags->len, 8192);
 }
 
 TEST(StreamGroupTableListTest, FromCondKeepsSameUidInEachGid) {

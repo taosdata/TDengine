@@ -10421,6 +10421,10 @@ static int32_t setVSuperTableVgroupList(STranslateContext* pCxt, SName* pName, S
   return code;
 }
 
+static bool isMissingLocalVtableSource(int32_t code) {
+  return code == TSDB_CODE_PAR_TABLE_NOT_EXIST || code == TSDB_CODE_MND_DB_NOT_EXIST;
+}
+
 static int32_t setVSuperTableRefScanVgroupList(STranslateContext* pCxt, SName* pName, SRealTableNode* pRefScanTable) {
   int32_t    code = TSDB_CODE_SUCCESS;
   int32_t    lino = 0;
@@ -10461,7 +10465,12 @@ static int32_t setVSuperTableRefScanVgroupList(STranslateContext* pCxt, SName* p
       if (!tSimpleHashGet(dbNameHash, pDb, strlen(pDb))) {
         PAR_ERR_JRET(tSimpleHashPut(dbNameHash, pDb, strlen(pDb), NULL, 0));
         PAR_ERR_JRET(tNameSetDbName(&dbName, pName->acctId, pDb, strlen(pDb)));
-        PAR_ERR_JRET(getDBVgInfoImpl(pCxt, &dbName, &tmpVgroupList));
+        code = getDBVgInfoImpl(pCxt, &dbName, &tmpVgroupList);
+        if (pCxt->streamTimeAlignInput && code == TSDB_CODE_MND_DB_NOT_EXIST) {
+          code = TSDB_CODE_SUCCESS;
+          continue;
+        }
+        PAR_ERR_JRET(code);
         QUERY_CHECK_NULL(taosArrayAddAll(vgroupList, tmpVgroupList), code, lino, _return, terrno);
         taosArrayDestroy(tmpVgroupList);
         tmpVgroupList = NULL;
@@ -10469,11 +10478,11 @@ static int32_t setVSuperTableRefScanVgroupList(STranslateContext* pCxt, SName* p
     }
   }
 
-  pCxt->pParseCxt->async = tmpasyn;
   taosMemoryFreeClear(pRefScanTable->pVgroupList);
   PAR_ERR_JRET(toVgroupsInfo(vgroupList, &pRefScanTable->pVgroupList));
 
 _return:
+  pCxt->pParseCxt->async = tmpasyn;
   if (code) {
     qError("%s failed, code:%d", __func__, code);
   }
@@ -11730,14 +11739,14 @@ static int32_t buildLeafSelectStmt(const char* dbName, const char* tableName, co
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t getVstRefsSync(SParseContext* ctx, SArray* names, bool checkStreamOrigins, SArray** ppRefs);
+static int32_t getVstRefsSync(SParseContext* ctx, SCatalogReq* req, SArray** ppRefs);
 
 // The leaf names first become available during translation. Fetch their reference
 // metadata in one catalog request before planning any of the generated scans.
 static int32_t translateVstLeafQuery(STranslateContext* pCxt, SNode** pTable, bool inJoin,
-                                     const SVstLeavesRsp* pLeaves, bool checkStreamOrigins) {
+                                     const SVstLeavesRsp* pLeaves) {
   int32_t          code = TSDB_CODE_SUCCESS;
-  SCatalogReq      req = {0};
+  SCatalogReq      req = {.deferMissingVtableSources = pCxt->streamTimeAlignInput};
   SMetaData        meta = {0};
   SParseMetaCache  refs = {0};
   SParseMetaCache* pSavedCache = pCxt->pMetaCache;
@@ -11757,7 +11766,7 @@ static int32_t translateVstLeafQuery(STranslateContext* pCxt, SNode** pTable, bo
     }
   }
 
-  PAR_ERR_JRET(getVstRefsSync(pCxt->pParseCxt, req.pVStbRefDbs, checkStreamOrigins, &meta.pVStbRefDbs));
+  PAR_ERR_JRET(getVstRefsSync(pCxt->pParseCxt, &req, &meta.pVStbRefDbs));
   PAR_ERR_JRET(putMetaDataToCache(&req, &meta, &refs));
   leafCache.pVStbRefDbs = refs.pVStbRefDbs;
   leafCache.pVStbRefParent = pSavedCache;
@@ -11774,7 +11783,7 @@ _return:
 
 // Rewrite a non-leaf VST query to UNION ALL of leaf descendants (projecting parent's schema)
 static int32_t rewriteNonLeafVstQuery(STranslateContext* pCxt, SNode** pTable, SRealTableNode* pRealTable,
-                                      bool inJoin, bool checkStreamOrigins) {
+                                      bool inJoin) {
   int32_t        code = TSDB_CODE_SUCCESS;
   SParseContext* pParCxt = pCxt->pParseCxt;
   SVstLeavesRsp  rsp = {0};
@@ -11800,7 +11809,7 @@ static int32_t rewriteNonLeafVstQuery(STranslateContext* pCxt, SNode** pTable, S
   }
 
   EStreamPlaceholder placeholder =
-      checkStreamOrigins && pRealTable->placeholderType == SP_PARTITION_TBNAME ? SP_PARTITION_TBNAME : SP_NONE;
+      pCxt->streamTimeAlignInput && pRealTable->placeholderType == SP_PARTITION_TBNAME ? SP_PARTITION_TBNAME : SP_NONE;
   if (rsp.numLeaves == 1) {
     // Single leaf: build SELECT <parent_cols> FROM leaf as subquery
     SNode* pSubquery = NULL;
@@ -11829,7 +11838,7 @@ static int32_t rewriteNonLeafVstQuery(STranslateContext* pCxt, SNode** pTable, S
 
     nodesDestroyNode(*pTable);
     *pTable = (SNode*)pTempTable;
-    code = translateVstLeafQuery(pCxt, pTable, inJoin, &rsp, checkStreamOrigins);
+    code = translateVstLeafQuery(pCxt, pTable, inJoin, &rsp);
     tFreeSVstLeavesRsp(&rsp);
     return code;
   }
@@ -11861,7 +11870,7 @@ static int32_t rewriteNonLeafVstQuery(STranslateContext* pCxt, SNode** pTable, S
 
   nodesDestroyNode(*pTable);
   *pTable = (SNode*)pTempTable;
-  code = translateVstLeafQuery(pCxt, pTable, inJoin, &rsp, checkStreamOrigins);
+  code = translateVstLeafQuery(pCxt, pTable, inJoin, &rsp);
   tFreeSVstLeavesRsp(&rsp);
   return code;
 
@@ -12053,7 +12062,9 @@ static int32_t translateVirtualSuperTable(STranslateContext* pCxt, SNode** pTabl
       }
     }
   }
-  PAR_ERR_JRET(collectVStbExternalSourceList(pCxt, pName, pVTable));
+  if (!pCxt->streamTimeAlignInput) {
+    PAR_ERR_JRET(collectVStbExternalSourceList(pCxt, pName, pVTable));
+  }
   if (pRealTable->pVgroupList->numOfVgroups == 0) {
     // no vgroups, means virtual super table do not have child table, make a fake one is ok.
     taosMemoryFreeClear(pRealTable->pVgroupList);
@@ -12125,6 +12136,7 @@ static int32_t translateVirtualSuperTable(STranslateContext* pCxt, SNode** pTabl
 
       for (int32_t i = 0; i < taosArrayGetSize(pPendingRefs); i++) {
         SColRef* pRef = taosArrayGet(pPendingRefs, i);
+        if (pCxt->streamTimeAlignInput && (pRef->refType || pRef->refSourceName[0])) continue;
 
         char   tableNameKey[TSDB_TABLE_FNAME_LEN] = {0};
         TSlice buf = {0};
@@ -12145,6 +12157,16 @@ static int32_t translateVirtualSuperTable(STranslateContext* pCxt, SNode** pTabl
 
         if (taosHashGet(pTagRefDedup, tableNameKey, strlen(tableNameKey)) != NULL) continue;
 
+        code = taosHashPut(pTagRefDedup, tableNameKey, strlen(tableNameKey), NULL, 0);
+        if (code != TSDB_CODE_SUCCESS) {
+          taosArrayDestroy(pNextRefs);
+          taosArrayDestroy(pPendingRefs);
+          pCxt->refTable = false;
+          pCxt->pParseCxt->async = tmpAsync;
+          taosHashCleanup(pTagRefDedup);
+          goto _return;
+        }
+
         SRealTableNode* pRefNode = NULL;
         code = nodesMakeNode(QUERY_NODE_REAL_TABLE, (SNode**)&pRefNode);
         if (code != TSDB_CODE_SUCCESS) {
@@ -12157,6 +12179,10 @@ static int32_t translateVirtualSuperTable(STranslateContext* pCxt, SNode** pTabl
         }
         setTableNameByColRef(pRefNode, pRef);
         int32_t rc = translateTable(pCxt, (SNode**)&pRefNode, false);
+        if (pCxt->streamTimeAlignInput && isMissingLocalVtableSource(rc)) {
+          nodesDestroyNode((SNode*)pRefNode);
+          continue;
+        }
         if (rc != TSDB_CODE_SUCCESS) {
           vtbRefSetSrcTableErrMsg(pCxt, rc, pRef, pVTable->table.dbName, pVTable->table.tableName);
           nodesDestroyNode((SNode*)pRefNode);
@@ -12177,16 +12203,6 @@ static int32_t translateVirtualSuperTable(STranslateContext* pCxt, SNode** pTabl
           taosHashCleanup(pTagRefDedup);
           goto _return;
         }
-        code = taosHashPut(pTagRefDedup, tableNameKey, strlen(tableNameKey), NULL, 0);
-        if (code != TSDB_CODE_SUCCESS) {
-          taosArrayDestroy(pNextRefs);
-          taosArrayDestroy(pPendingRefs);
-          pCxt->refTable = false;
-          pCxt->pParseCxt->async = tmpAsync;
-          taosHashCleanup(pTagRefDedup);
-          goto _return;
-        }
-
         // If this source is also virtual with tag-refs, queue its refs for next depth
         if (pRefNode->pMeta && pRefNode->pMeta->tagRef && pRefNode->pMeta->numOfTagRefs > 0) {
           for (int32_t j = 0; j < pRefNode->pMeta->numOfTagRefs; j++) {
@@ -12368,6 +12384,7 @@ static int32_t translateVirtualNormalChildTableInStream(STranslateContext* pCxt,
   int32_t         code = TSDB_CODE_SUCCESS;
   SHashObj*       pTableVgHash = NULL;
   SHashObj*       pTagRefTables = NULL;
+  SSHashObj*      missingDbs = NULL;
   SRealTableNode* pRealTable = (SRealTableNode*)*pTable;
   STableMeta*     pMeta = pRealTable->pMeta;
   int32_t         lino = 0;
@@ -12394,7 +12411,21 @@ static int32_t translateVirtualNormalChildTableInStream(STranslateContext* pCxt,
       SVgroupInfo refVgInfo = {0};
       SName       refName = {0};
       toName(pCxt->pParseCxt->acctId, pMeta->colRef[i].refDbName, pMeta->colRef[i].refTableName, &refName);
-      PAR_ERR_JRET(getTableHashVgroupImpl(pCxt, &refName, &refVgInfo));
+      if (missingDbs && tSimpleHashGet(missingDbs, refName.dbname, strlen(refName.dbname))) {
+        // Keep tracking referenced tables even when the database has no route.
+        PAR_ERR_JRET(collectUseTable(&refName, pCxt->pTables));
+        continue;
+      }
+      code = getTableHashVgroupImpl(pCxt, &refName, &refVgInfo);
+      if (pCxt->streamTimeAlignInput && code == TSDB_CODE_MND_DB_NOT_EXIST) {
+        if (missingDbs == NULL) {
+          missingDbs = tSimpleHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY));
+          QUERY_CHECK_NULL(missingDbs, code, lino, _return, terrno);
+        }
+        PAR_ERR_JRET(tSimpleHashPut(missingDbs, refName.dbname, strlen(refName.dbname), NULL, 0));
+        continue;
+      }
+      PAR_ERR_JRET(code);
       if (taosHashGet(pTableVgHash, &refVgInfo.vgId, sizeof(refVgInfo.vgId)) == NULL) {
         PAR_ERR_JRET(taosHashPut(pTableVgHash, &refVgInfo.vgId, sizeof(refVgInfo.vgId), NULL, 0));
         void* px = taosArrayPush(tmpVgroupList, &refVgInfo);
@@ -12426,7 +12457,7 @@ static int32_t translateVirtualNormalChildTableInStream(STranslateContext* pCxt,
     pCxt->pParseCxt->async = false;
     for (int32_t i = 0; i < pVTable->pMeta->numOfTagRefs; ++i) {
       SColRef* pRef = &pVTable->pMeta->tagRef[i];
-      if (!pRef->hasRef) {
+      if (!pRef->hasRef || (pCxt->streamTimeAlignInput && (pRef->refType || pRef->refSourceName[0]))) {
         continue;
       }
       char   key[TSDB_TABLE_FNAME_LEN] = {0};
@@ -12439,17 +12470,24 @@ static int32_t translateVirtualNormalChildTableInStream(STranslateContext* pCxt,
         continue;
       }
 
+      PAR_ERR_JRET(taosHashPut(pTagRefTables, key, strlen(key), NULL, 0));
+
       PAR_ERR_JRET(nodesMakeNode(QUERY_NODE_REAL_TABLE, (SNode**)&pRefTable));
       setTableNameByColRef(pRefTable, pRef);
       pCxt->refTable = true;
       code = translateTable(pCxt, (SNode**)&pRefTable, false);
+      if (pCxt->streamTimeAlignInput && isMissingLocalVtableSource(code)) {
+        nodesDestroyNode((SNode*)pRefTable);
+        pRefTable = NULL;
+        code = TSDB_CODE_SUCCESS;
+        continue;
+      }
       if (TSDB_CODE_SUCCESS != code) {
         vtbRefSetSrcTableErrMsg(pCxt, code, pRef, pVTable->table.dbName, pVTable->table.tableName);
         goto _return;
       }
       PAR_ERR_JRET(nodesListMakeAppend(&pVTable->refTables, (SNode*)pRefTable));
       pRefTable = NULL;
-      PAR_ERR_JRET(taosHashPut(pTagRefTables, key, strlen(key), NULL, 0));
     }
   }
 
@@ -12459,6 +12497,7 @@ _return:
   }
   pCxt->pParseCxt->async = savedAsync;
   pCxt->refTable = savedRefTable;
+  tSimpleHashCleanup(missingDbs);
   taosHashCleanup(pTableVgHash);
   taosHashCleanup(pTagRefTables);
   taosArrayDestroy(tmpVgroupList);
@@ -13801,7 +13840,7 @@ static int32_t translateRealTable(STranslateContext* pCxt, SNode** pTable, bool 
         // restore the original mode. Mirrors setVSuperTableRefScanVgroupList's async toggle.
         bool savedAsync = pCxt->pParseCxt->async;
         pCxt->pParseCxt->async = false;
-        code = rewriteNonLeafVstQuery(pCxt, pTable, pRealTable, inJoin, pLocalVstExpanded != NULL);
+        code = rewriteNonLeafVstQuery(pCxt, pTable, pRealTable, inJoin);
         pCxt->pParseCxt->async = savedAsync;
         PAR_ERR_JRET(code);
         if (nodeType(*pTable) == QUERY_NODE_TEMP_TABLE) {
@@ -15750,34 +15789,23 @@ static void markTempAlignKeepProjections(SNode* pStmt) {
   }
 }
 
-static int32_t checkStreamTimeAlignRefDbs(const SArray* refs) {
-  if (taosArrayGetSize(refs) == 0) return TSDB_CODE_STREAM_INVALID_TRIGGER;
-  for (int32_t i = 0; i < taosArrayGetSize(refs); ++i) {
-    const SVStbRefDbsRsp* rsp = taosArrayGet(refs, i);
-    if (taosArrayGetSize(rsp->pExtSources) > 0) return TSDB_CODE_STREAM_INVALID_TRIGGER;
-  }
-  return TSDB_CODE_SUCCESS;
-}
-
 typedef struct {
   tsem_t   sem;
   int32_t  code;
   size_t   count;
-  bool     checkStreamOrigins;
   SArray** ppRefs;
 } SVstRefLookup;
 
 static void finishVstRefLookup(SMetaData* meta, void* param, int32_t code) {
   SVstRefLookup* lookup = param;
   if (!code && (!meta || taosArrayGetSize(meta->pVStbRefDbs) != lookup->count)) {
-    code = lookup->checkStreamOrigins ? TSDB_CODE_STREAM_INVALID_TRIGGER : TSDB_CODE_CTG_INTERNAL_ERROR;
+    code = TSDB_CODE_CTG_INTERNAL_ERROR;
   }
   for (size_t i = 0; !code && i < lookup->count; ++i) {
     const SMetaRes* result = taosArrayGet(meta->pVStbRefDbs, i);
     code = result->code;
-    if (!code && lookup->checkStreamOrigins) code = checkStreamTimeAlignRefDbs(result->pRes);
   }
-  if (!code && lookup->ppRefs) {
+  if (!code) {
     // The translation cache borrows these results until all generated leaf scans have been translated.
     *lookup->ppRefs = meta->pVStbRefDbs;
     meta->pVStbRefDbs = NULL;
@@ -15786,9 +15814,8 @@ static void finishVstRefLookup(SMetaData* meta, void* param, int32_t code) {
   TAOS_UNUSED(tsem_post(&lookup->sem));
 }
 
-static int32_t getVstRefsSync(SParseContext* ctx, SArray* names, bool checkStreamOrigins, SArray** ppRefs) {
-  SCatalogReq      req = {.pVStbRefDbs = names};
-  SVstRefLookup    lookup = {.count = taosArrayGetSize(names), .checkStreamOrigins = checkStreamOrigins, .ppRefs = ppRefs};
+static int32_t getVstRefsSync(SParseContext* ctx, SCatalogReq* req, SArray** ppRefs) {
+  SVstRefLookup    lookup = {.count = taosArrayGetSize(req->pVStbRefDbs), .ppRefs = ppRefs};
   SRequestConnInfo conn = {0};
   parseCxtToConnInfo(ctx, &conn);
   TAOS_CHECK_RETURN(tsem_init(&lookup.sem, 0, 0));
@@ -15796,7 +15823,7 @@ static int32_t getVstRefsSync(SParseContext* ctx, SArray* names, bool checkStrea
   bool    worker = taosInAsyncTask();
   int32_t code = worker ? taosAsyncWait() : 0;
   if (!code) {
-    code = catalogAsyncGetAllMeta(ctx->pCatalog, &conn, &req, finishVstRefLookup, &lookup, NULL);
+    code = catalogAsyncGetAllMeta(ctx->pCatalog, &conn, req, finishVstRefLookup, &lookup, NULL);
     if (!code) code = tsem_wait(&lookup.sem);
     if (!code) code = lookup.code;
     if (worker) {
@@ -15808,34 +15835,14 @@ static int32_t getVstRefsSync(SParseContext* ctx, SArray* names, bool checkStrea
   return code;
 }
 
-static int32_t checkStreamTimeAlignSource(STranslateContext* pCxt, SNode* pNode) {
-  STableMeta* pMeta = NULL;
-  if (nodeType(pNode) == QUERY_NODE_REAL_TABLE && ((SRealTableNode*)pNode)->pExtTableNode == NULL) {
-    pMeta = ((SRealTableNode*)pNode)->pMeta;
-  } else if (nodeType(pNode) == QUERY_NODE_VIRTUAL_TABLE) {
-    pMeta = ((SVirtualTableNode*)pNode)->pMeta;
+static bool isStreamTimeAlignSource(SNode* table) {
+  STableMeta* meta = NULL;
+  if (nodeType(table) == QUERY_NODE_VIRTUAL_TABLE) {
+    meta = ((SVirtualTableNode*)table)->pMeta;
+  } else if (nodeType(table) == QUERY_NODE_REAL_TABLE && ((SRealTableNode*)table)->pExtTableNode == NULL) {
+    meta = ((SRealTableNode*)table)->pMeta;
   }
-  if (pMeta == NULL || (!isVirtualTable(pMeta) && !isVirtualSTable(pMeta))) return TSDB_CODE_STREAM_INVALID_TRIGGER;
-  for (int32_t kind = 0; kind < 2; ++kind) {
-    const SColRef* pRefs = kind == 0 ? pMeta->colRef : pMeta->tagRef;
-    int32_t        count = kind == 0 ? pMeta->numOfColRefs : pMeta->numOfTagRefs;
-    for (int32_t i = 0; i < count; ++i) {
-      if (pRefs[i].hasRef && (pRefs[i].refType != 0 || pRefs[i].refSourceName[0] != '\0'))
-        return TSDB_CODE_STREAM_INVALID_TRIGGER;
-    }
-  }
-  SName name = {0};
-  toName(pCxt->pParseCxt->acctId, ((STableNode*)pNode)->dbName, ((STableNode*)pNode)->tableName, &name);
-  if (pCxt->pMetaCache == NULL) {
-    SArray* names = taosArrayInit(1, sizeof(name));
-    if (!names) return terrno;
-    int32_t code = taosArrayPush(names, &name) ? getVstRefsSync(pCxt->pParseCxt, names, true, NULL) : terrno;
-    taosArrayDestroy(names);
-    return code;
-  }
-  SArray* pVStbRefs = NULL;
-  TAOS_CHECK_RETURN(getVStbRefDbsFromCache(pCxt->pMetaCache, &name, &pVStbRefs));
-  return checkStreamTimeAlignRefDbs(pVStbRefs);
+  return meta != NULL && (isVirtualTable(meta) || isVirtualSTable(meta));
 }
 
 static void freeStreamSourceWidths(void* entry) { tSimpleHashCleanup(*(SSHashObj**)entry); }
@@ -15848,10 +15855,15 @@ static int32_t getStreamSourceWidths(STranslateContext* pCxt, SSHashObj* sources
     return TSDB_CODE_SUCCESS;
   }
   STableMeta* source = NULL;
-  TAOS_CHECK_RETURN(getTargetMeta(pCxt, name, &source, false));
+  int32_t     code = getTargetMeta(pCxt, name, &source, false);
+  if (isMissingLocalVtableSource(code)) {
+    *result = NULL;  // Cache the absence for the rest of this translation.
+    return tSimpleHashPut(sources, name, sizeof(*name), result, sizeof(*result));
+  }
+  TAOS_CHECK_RETURN(code);
   SSHashObj* widths =
       tSimpleHashInit(source->tableInfo.numOfColumns, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY));
-  int32_t code = widths ? TSDB_CODE_SUCCESS : terrno;
+  code = widths ? TSDB_CODE_SUCCESS : terrno;
   for (int32_t i = 0; !code && i < source->tableInfo.numOfColumns; ++i) {
     const SSchema* col = &source->schema[i];
     code = tSimpleHashPut(widths, col->name, strlen(col->name), &col->bytes, sizeof(col->bytes));
@@ -15868,10 +15880,12 @@ static int32_t getStreamSourceWidths(STranslateContext* pCxt, SSHashObj* sources
 
 // The trigger plans a flat virtual table as a real scan. Give its scan slots and
 // PREV rules the same source width as a normal virtual scan.
-static int32_t widenStreamTimeAlignColumns(STranslateContext* pCxt, STableMeta* meta) {
+static int32_t widenStreamTimeAlignColumns(STranslateContext* pCxt, SRealTableNode* table) {
+  STableMeta*   meta = table->pMeta;
   SColRefIndex* index = NULL;
   int32_t       maxId = 0, code = 0;
   SSHashObj*    sources = NULL;
+  bool*         used = NULL;
   bool          savedAsync = pCxt->pParseCxt->async;
   pCxt->pParseCxt->async = false;
   for (int32_t i = 1; i < meta->tableInfo.numOfColumns; ++i) {
@@ -15879,21 +15893,33 @@ static int32_t widenStreamTimeAlignColumns(STranslateContext* pCxt, STableMeta* 
     if (!IS_VAR_DATA_TYPE(col->type)) continue;
     if (!index) {
       PAR_ERR_JRET(buildColRefIndex(meta, NULL, &index, &maxId));
+      if (!table->outputRaw) {
+        used = taosMemoryCalloc(maxId + 1, sizeof(*used));
+        if (!used) PAR_ERR_JRET(terrno);
+        for (int32_t j = 0; j < taosArrayGetSize(table->pAlignCols); ++j) {
+          const SAlignOutCol* rule = taosArrayGet(table->pAlignCols, j);
+          if (rule->srcColId > 0 && rule->srcColId <= maxId) used[rule->srcColId] = true;
+        }
+      }
       sources = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY));
       if (!sources) PAR_ERR_JRET(terrno);
       tSimpleHashSetFreeFp(sources, freeStreamSourceWidths);
     }
     if (col->colId <= 0 || col->colId > maxId || !index[col->colId].colRefIndex) continue;
+    if (used && !used[col->colId]) continue;
     const SColRef* ref = &meta->colRef[index[col->colId].colRefIndex - 1];
-    SName          name = {0};
+    if (ref->refType || ref->refSourceName[0]) continue;
+    SName name = {0};
     toName(pCxt->pParseCxt->acctId, ref->refDbName, ref->refTableName, &name);
     SSHashObj* widths = NULL;
     PAR_ERR_JRET(getStreamSourceWidths(pCxt, sources, &name, &widths));
+    if (!widths) continue;  // The runtime reader will resolve the mapping; keep the declared width.
     const int32_t* bytes = tSimpleHashGet(widths, ref->refColName, strlen(ref->refColName));
     if (bytes) col->bytes = TMAX(col->bytes, *bytes);
   }
 _return:
   pCxt->pParseCxt->async = savedAsync;
+  taosMemoryFree(used);
   taosMemoryFree(index);
   tSimpleHashCleanup(sources);
   return code;
@@ -15927,20 +15953,20 @@ static int32_t translateTimeAlignTable(STranslateContext* pCxt, SNode** pTable, 
   tstrncpy(pInput->tableAlias, pAlign->table.tableAlias, sizeof(pInput->tableAlias));
   bool streamInput = inStreamCalcClause(pCxt) || inStreamTriggerClause(pCxt);
   bool localVstExpanded = false;
+  bool savedAlignInput = pCxt->streamTimeAlignInput;
+  pCxt->streamTimeAlignInput = streamInput;
   code = nodeType(pInner) == QUERY_NODE_PLACE_HOLDER_TABLE
              ? translatePlaceHolderTable(pCxt, &pInner, inJoin, &localVstExpanded)
              : translateRealTable(pCxt, &pInner, inJoin, streamInput ? &localVstExpanded : NULL);
+  pCxt->streamTimeAlignInput = savedAlignInput;
   if (code != TSDB_CODE_SUCCESS) {
     nodesDestroyNode(pInner);
     return code;
   }
-  if (streamInput && !localVstExpanded) {
-    code = checkStreamTimeAlignSource(pCxt, pInner);
-    if (code != TSDB_CODE_SUCCESS) {
-      nodesDestroyNode(pInner);
-      return generateSyntaxErrMsgExt(&pCxt->msgBuf, code,
-                                     "Stream TIME_ALIGN requires a local virtual table without external references");
-    }
+  if (streamInput && !localVstExpanded && !isStreamTimeAlignSource(pInner)) {
+    nodesDestroyNode(pInner);
+    return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_TRIGGER,
+                                   "Stream TIME_ALIGN requires a local virtual table");
   }
   if (nodeType(pInner) == QUERY_NODE_VIRTUAL_TABLE) {
     SVirtualTableNode* pVTable = (SVirtualTableNode*)pInner;
@@ -15953,16 +15979,12 @@ static int32_t translateTimeAlignTable(STranslateContext* pCxt, SNode** pTable, 
       return generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_TABLE_TYPE,
                                   "TIME_ALIGN does not support system tables");
     }
-    if (inStreamTriggerClause(pCxt) && pRealTable->pMeta->tableType == TSDB_VIRTUAL_NORMAL_TABLE) {
-      code = widenStreamTimeAlignColumns(pCxt, pRealTable->pMeta);
-      if (code) {
-        nodesDestroyNode(pInner);
-        return code;
-      }
-    }
     bool rowOrder = externalTimeAlignRowOrder(pRealTable);
     code = buildTimeAlignCols(pCxt, pRealTable->pMeta, &pRealTable->pAlignCols, &pRealTable->outputRaw,
                               pAlign->outputRaw, pAlign->columnList, rowOrder);
+    if (!code && inStreamTriggerClause(pCxt) && pRealTable->pMeta->tableType == TSDB_VIRTUAL_NORMAL_TABLE) {
+      code = widenStreamTimeAlignColumns(pCxt, pRealTable);
+    }
     if (TSDB_CODE_SUCCESS == code) {
       pRealTable->timeAlignRowOrder = rowOrder;
     }
@@ -38773,6 +38795,7 @@ static int32_t updateStreamSubquery(STranslateContext* pCxt, STranslateContext* 
   if (inStreamCalcClause(pCxt)) {
     pSubCxt->origStmtType = pCxt->origStmtType;
     pSubCxt->streamInfo = pCxt->streamInfo;
+    pSubCxt->streamTimeAlignInput = pCxt->streamTimeAlignInput;
     pSubCxt->streamTimezone = pCxt->streamTimezone;
     pSubCxt->pStreamTimeConfig = pCxt->pStreamTimeConfig;
   }

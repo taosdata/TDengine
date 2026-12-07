@@ -778,9 +778,13 @@ static bool needReLoadTableList(SStreamTriggerReaderInfo* sStreamReaderInfo, int
       sStreamReaderInfo->tableType == TD_SUPER_TABLE && 
       suid == sStreamReaderInfo->suid) {
     taosRLockLatch(&sStreamReaderInfo->lock);
-    uint64_t gid = qStreamGetGroupIdFromOrigin(sStreamReaderInfo, uid);
+    // A no-prefix ROLLUP child is already registered. Replaying its CREATE
+    // must not rebase its path on metadata changed after registration.
+    bool known = sStreamReaderInfo->tableList.rollupPaths
+                     ? taosHashGet(sStreamReaderInfo->tableList.rollupPaths, &uid, sizeof(uid)) != NULL
+                     : qStreamGetGroupIdFromOrigin(sStreamReaderInfo, uid) != (uint64_t)-1;
     taosRUnLockLatch(&sStreamReaderInfo->lock);
-    if (gid == (uint64_t)-1) return true;
+    return !known;
   }
   return false;
 }
@@ -854,6 +858,7 @@ static int32_t  qTransformStreamTableList(SStreamTriggerReaderInfo* sStreamReade
                     &sStreamReaderInfo->storageApi, info->uid, 0, NULL);
     if (code != 0){
       ST_TASK_WLOG("%s cacheTag trigger failed for uid:%" PRId64",code:%d", __func__, info->uid, code);
+      TAOS_CHECK_RETURN(qStreamRemoveRegisteredUid(tableInfo->partitionInputs, info->uid));
       continue;
     }
     code = cacheTag(sStreamReaderInfo->pVnode, sStreamReaderInfo->pTableMetaCacheCalc,
@@ -861,6 +866,7 @@ static int32_t  qTransformStreamTableList(SStreamTriggerReaderInfo* sStreamReade
                     &sStreamReaderInfo->storageApi, info->uid, 0, NULL);
     if (code != 0){
       ST_TASK_WLOG("%s cacheTag calc failed for uid:%" PRId64",code:%d", __func__, info->uid, code);
+      TAOS_CHECK_RETURN(qStreamRemoveRegisteredUid(tableInfo->partitionInputs, info->uid));
       continue;
     }
     code = qStreamSetTableList(tableInfo, info->uid, info->groupId);
@@ -871,8 +877,8 @@ static int32_t  qTransformStreamTableList(SStreamTriggerReaderInfo* sStreamReade
   return 0;
 }
 
-static int32_t readRollupTagPath(SStreamTriggerReaderInfo* sStreamReaderInfo, SMetaReader* pReader, char** ppPath,
-                                 int32_t* pPathLen, bool* pSkipped) {
+static int32_t readRollupTagPath(SStreamTriggerReaderInfo* sStreamReaderInfo, const void* tags, char** ppPath,
+                                 int32_t* pPathLen, bool* pSkipped, SHashObj* registeredPaths, uint64_t uid) {
   int32_t      code = TSDB_CODE_SUCCESS;
   char*        pData = NULL;
   char*        path = NULL;
@@ -894,7 +900,13 @@ static int32_t readRollupTagPath(SStreamTriggerReaderInfo* sStreamReaderInfo, SM
   }
 
   STagVal     tagVal = {.cid = pRollupCol->colId};
-  const char* pTagVal = sStreamReaderInfo->storageApi.metaFn.extractTagVal(pReader->me.ctbEntry.pTags, type, &tagVal);
+  const char* pTagVal = sStreamReaderInfo->storageApi.metaFn.extractTagVal(tags, type, &tagVal);
+  if (registeredPaths != NULL) {
+    const STagVal* value = (const STagVal*)pTagVal;
+    // NULL and empty paths both produce no prefixes. Keep the UID in either case.
+    code = taosHashPut(registeredPaths, &uid, sizeof(uid), value ? value->pData : NULL, value ? value->nData : 0);
+    if (code) goto end;
+  }
   if (pTagVal == NULL) {
     code = streamRollupSkipped(pSkipped);
     goto end;
@@ -1162,7 +1174,7 @@ static bool isRollupFilterTagCol(const SColumnNode* pRollupCol, const SColumnInf
          pDst->info.type == pRollupCol->node.resType.type;
 }
 
-static int32_t setRollupFilterTagVal(SStreamTriggerReaderInfo* sStreamReaderInfo, SMetaReader* pReader,
+static int32_t setRollupFilterTagVal(SStreamTriggerReaderInfo* sStreamReaderInfo, uint64_t uid, const void* tags,
                                      SColumnInfoData* pDst) {
   int32_t      code = TSDB_CODE_SUCCESS;
   int32_t      lino = 0;
@@ -1175,7 +1187,7 @@ static int32_t setRollupFilterTagVal(SStreamTriggerReaderInfo* sStreamReaderInfo
   if (pDst->info.colId == -1) {
     char tbname[TSDB_TABLE_FNAME_LEN + VARSTR_HEADER_SIZE] = {0};
     STREAM_CHECK_RET_GOTO(
-        sStreamReaderInfo->storageApi.metaFn.getTableNameByUid(sStreamReaderInfo->pVnode, pReader->me.uid, tbname, 0));
+        sStreamReaderInfo->storageApi.metaFn.getTableNameByUid(sStreamReaderInfo->pVnode, uid, tbname, 0));
     STREAM_CHECK_RET_GOTO(colDataSetVal(pDst, 0, tbname, false));
     goto end;
   }
@@ -1185,7 +1197,7 @@ static int32_t setRollupFilterTagVal(SStreamTriggerReaderInfo* sStreamReaderInfo
   }
 
   STagVal tagVal = {.cid = pDst->info.colId};
-  pTagVal = sStreamReaderInfo->storageApi.metaFn.extractTagVal(pReader->me.ctbEntry.pTags, pDst->info.type, &tagVal);
+  pTagVal = sStreamReaderInfo->storageApi.metaFn.extractTagVal(tags, pDst->info.type, &tagVal);
   if (pTagVal != NULL && pDst->info.type != TSDB_DATA_TYPE_JSON) {
     data = tTagValToData((const STagVal*)pTagVal, false);
     STREAM_CHECK_CONDITION_GOTO(data == NULL && IS_VAR_DATA_TYPE(((const STagVal*)pTagVal)->type), terrno);
@@ -1204,8 +1216,8 @@ end:
   return code;
 }
 
-static int32_t createRollupPrefixFilterBlock(SStreamTriggerReaderInfo* sStreamReaderInfo, SMetaReader* pReader,
-                                             SArray* pColList, SSDataBlock** ppBlock) {
+static int32_t createRollupPrefixFilterBlock(SStreamTriggerReaderInfo* sStreamReaderInfo, uint64_t uid,
+                                             const void* tags, SArray* pColList, SSDataBlock** ppBlock) {
   int32_t      code = TSDB_CODE_SUCCESS;
   int32_t      lino = 0;
   SSDataBlock* pBlock = NULL;
@@ -1221,7 +1233,7 @@ static int32_t createRollupPrefixFilterBlock(SStreamTriggerReaderInfo* sStreamRe
   for (int32_t i = 0; i < numOfCols; ++i) {
     SColumnInfoData* pDst = taosArrayGet(pBlock->pDataBlock, i);
     STREAM_CHECK_NULL_GOTO(pDst, terrno);
-    STREAM_CHECK_RET_GOTO(setRollupFilterTagVal(sStreamReaderInfo, pReader, pDst));
+    STREAM_CHECK_RET_GOTO(setRollupFilterTagVal(sStreamReaderInfo, uid, tags, pDst));
   }
 
   *ppBlock = pBlock;
@@ -1283,11 +1295,13 @@ end:
 }
 
 static int32_t appendRollupGroupsForUid(SStreamTriggerReaderInfo* sStreamReaderInfo, uint64_t uid, SArray* pTableList,
-                                        StreamTableListInfo* tableInfo, SArray* pTagFilterCols) {
+                                        StreamTableListInfo* tableInfo, SArray* pTagFilterCols,
+                                        const STUidTagInfo* resolved, SHashObj* registeredPaths) {
   int32_t      code = TSDB_CODE_SUCCESS;
   char*        path = NULL;
   int32_t      pathLen = 0;
   bool         skipped = false;
+  const char*  side = "trigger";
   void*        pTask = sStreamReaderInfo->pTask;
   SRollupPath  rollupPath = {0};
   SArray*      prefixes = NULL;
@@ -1296,14 +1310,18 @@ static int32_t appendRollupGroupsForUid(SStreamTriggerReaderInfo* sStreamReaderI
   SMetaReader  mr = {0};
   SStorageAPI* api = &sStreamReaderInfo->storageApi;
 
-  api->metaReaderFn.initReader(&mr, sStreamReaderInfo->pVnode, META_READER_LOCK, &api->metaFn, 0);
-  code = api->metaReaderFn.getEntryGetUidCache(&mr, uid);
-  api->metaReaderFn.readerReleaseLock(&mr);
-  if (code != TSDB_CODE_SUCCESS) {
-    goto end;
+  const void* tags = NULL;
+  if (resolved != NULL) {
+    tags = resolved->pTagVal;
+  } else {
+    api->metaReaderFn.initReader(&mr, sStreamReaderInfo->pVnode, META_READER_LOCK, &api->metaFn, 0);
+    code = api->metaReaderFn.getEntryGetUidCache(&mr, uid);
+    api->metaReaderFn.readerReleaseLock(&mr);
+    if (code != TSDB_CODE_SUCCESS) goto end;
+    tags = mr.me.ctbEntry.pTags;
   }
 
-  code = readRollupTagPath(sStreamReaderInfo, &mr, &path, &pathLen, &skipped);
+  code = readRollupTagPath(sStreamReaderInfo, tags, &path, &pathLen, &skipped, registeredPaths, uid);
   if (skipped) {
     goto end;
   }
@@ -1314,17 +1332,19 @@ static int32_t appendRollupGroupsForUid(SStreamTriggerReaderInfo* sStreamReaderI
   code = cacheTag(sStreamReaderInfo->pVnode, sStreamReaderInfo->pTableMetaCacheTrigger,
                   sStreamReaderInfo->pExprInfoTriggerTag, sStreamReaderInfo->numOfExprTriggerTag,
                   &sStreamReaderInfo->storageApi, uid, 0, NULL);
-  if (code != TSDB_CODE_SUCCESS) {
-    ST_TASK_WLOG("%s cacheTag trigger failed for uid:%" PRId64 ",code:%d", __func__, uid, code);
-    code = TSDB_CODE_SUCCESS;
-    goto end;
+  if (code == TSDB_CODE_SUCCESS) {
+    side = "calc";
+    code =
+        cacheTag(sStreamReaderInfo->pVnode, sStreamReaderInfo->pTableMetaCacheCalc, sStreamReaderInfo->pExprInfoCalcTag,
+                 sStreamReaderInfo->numOfExprCalcTag, &sStreamReaderInfo->storageApi, uid, 0, NULL);
   }
-  code =
-      cacheTag(sStreamReaderInfo->pVnode, sStreamReaderInfo->pTableMetaCacheCalc, sStreamReaderInfo->pExprInfoCalcTag,
-               sStreamReaderInfo->numOfExprCalcTag, &sStreamReaderInfo->storageApi, uid, 0, NULL);
   if (code != TSDB_CODE_SUCCESS) {
-    ST_TASK_WLOG("%s cacheTag calc failed for uid:%" PRId64 ",code:%d", __func__, uid, code);
-    code = TSDB_CODE_SUCCESS;
+    ST_TASK_WLOG("%s cacheTag %s failed for uid:%" PRId64 ",code:%d", __func__, side, uid, code);
+    if (registeredPaths && (code == TSDB_CODE_PAR_TABLE_NOT_EXIST || code == TSDB_CODE_TDB_TABLE_NOT_EXIST)) {
+      code = taosHashRemove(registeredPaths, &uid, sizeof(uid));
+    } else {
+      code = TSDB_CODE_SUCCESS;
+    }
     goto end;
   }
 
@@ -1343,7 +1363,7 @@ static int32_t appendRollupGroupsForUid(SStreamTriggerReaderInfo* sStreamReaderI
 
   code = buildRollupPrefixes(&rollupPath, &prefixes);
   if (code == TSDB_CODE_SUCCESS && sStreamReaderInfo->pTagCond != NULL) {
-    code = createRollupPrefixFilterBlock(sStreamReaderInfo, &mr, pTagFilterCols, &pFilterBlock);
+    code = createRollupPrefixFilterBlock(sStreamReaderInfo, uid, tags, pTagFilterCols, &pFilterBlock);
   }
   if (code == TSDB_CODE_SUCCESS && sStreamReaderInfo->pTagCond != NULL) {
     pFilterBlockList = taosArrayInit(1, POINTER_BYTES);
@@ -1397,79 +1417,69 @@ end:
   taosArrayDestroyP(prefixes, NULL);
   destroyRollupPath(&rollupPath);
   taosMemoryFree(path);
-  api->metaReaderFn.clearReader(&mr);
+  if (resolved == NULL) api->metaReaderFn.clearReader(&mr);
   return code;
 }
 
-static int32_t qTransformRollupStreamTableList(SStreamTriggerReaderInfo* sStreamReaderInfo, void* pTableListInfo,
-                                               StreamTableListInfo* tableInfo) {
-  int32_t code = TSDB_CODE_SUCCESS;
-  SArray* pList = qStreamGetTableListArray(pTableListInfo);
-  SArray* pTagFilterCols = NULL;
+static void freeRollupTags(void* item) { taosMemoryFree(((STUidTagInfo*)item)->pTagVal); }
 
-  if (sStreamReaderInfo->pTagCond != NULL) {
-    code = qGetColumnsFromNodeList(sStreamReaderInfo->pTagCond, false, &pTagFilterCols);
-    if (code != TSDB_CODE_SUCCESS) {
-      goto end;
+static int32_t appendRollupGroups(SStreamTriggerReaderInfo* reader, SArray* sourceTables, SArray* output,
+                                  StreamTableListInfo* tableInfo, SHashObj** paths, SArray* excluded) {
+  int32_t code = 0, lino = 0;
+  SArray* filterCols = NULL;
+  SArray* cids = NULL;
+  SArray* resolved = NULL;
+  int32_t count = taosArrayGetSize(sourceTables);
+
+  if (reader->requireLocalVtableRefs) {
+    *paths = taosHashInit(TMAX(count, 1), taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);
+    if (!*paths) return terrno;
+  }
+  if (count == 0) return 0;
+  if (reader->pTagCond != NULL) {
+    TAOS_CHECK_EXIT(qGetColumnsFromNodeList(reader->pTagCond, false, &filterCols));
+  }
+  if (reader->requireLocalVtableRefs) {
+    // Resolve the whole candidate list before a NULL path can exclude a child.
+    TAOS_CHECK_EXIT(streamCollectTagCidsFromPartitionCols(reader->pRollupTagCols, &cids));
+    for (int32_t i = 0; i < taosArrayGetSize(filterCols); ++i) {
+      SColumnInfo* col = taosArrayGet(filterCols, i);
+      if (col->colId >= 0 && taosArrayPush(cids, &col->colId) == NULL) TAOS_CHECK_EXIT(terrno);
+    }
+    taosArraySort(cids, compareInt16Val);
+    taosArrayRemoveDuplicate(cids, compareInt16Val, NULL);
+    resolved = taosArrayInit(count, sizeof(STUidTagInfo));
+    if (resolved == NULL) TAOS_CHECK_EXIT(terrno);
+    for (int32_t i = 0; i < count; ++i) {
+      STableKeyInfo* table = taosArrayGet(sourceTables, i);
+      STUidTagInfo   tag = {.uid = table->uid};
+      if (taosArrayPush(resolved, &tag) == NULL) TAOS_CHECK_EXIT(terrno);
+    }
+    TAOS_CHECK_EXIT(reader->storageApi.metaFn.resolveVTableTagChain(reader->pVnode, reader->suid, resolved, cids, 0));
+  }
+
+  for (int32_t i = 0; i < count; ++i) {
+    STableKeyInfo* table = taosArrayGet(sourceTables, i);
+    size_t         before = taosArrayGetSize(output);
+    TAOS_CHECK_EXIT(appendRollupGroupsForUid(reader, table->uid, output, tableInfo, filterCols,
+                                             resolved ? taosArrayGet(resolved, i) : NULL, *paths));
+    if (*paths && excluded && before == taosArrayGetSize(output) && !taosArrayPush(excluded, &table->uid)) {
+      TAOS_CHECK_EXIT(terrno);
     }
   }
 
-  int32_t totalSize = taosArrayGetSize(pList);
-  for (int32_t i = 0; i < totalSize; ++i) {
-    STableKeyInfo* info = taosArrayGet(pList, i);
-    if (info == NULL) {
-      continue;
-    }
-
-    code = appendRollupGroupsForUid(sStreamReaderInfo, info->uid, NULL, tableInfo, pTagFilterCols);
-    if (code != TSDB_CODE_SUCCESS) {
-      goto end;
-    }
-  }
-
-end:
-  taosArrayDestroy(pTagFilterCols);
+_exit:
+  taosArrayDestroyEx(resolved, freeRollupTags);
+  taosArrayDestroy(cids);
+  taosArrayDestroy(filterCols);
+  STREAM_PRINT_LOG_END(code, lino);
   return code;
 }
 
-static int32_t buildRollupTableListFromSource(SStreamTriggerReaderInfo* sStreamReaderInfo, SArray* pSourceTableList,
-                                              SArray** ppTableList) {
-  int32_t code = TSDB_CODE_SUCCESS;
-  SArray* pTableList = NULL;
-  SArray* pTagFilterCols = NULL;
-
-  *ppTableList = NULL;
-  pTableList = taosArrayInit(TMAX(taosArrayGetSize(pSourceTableList), 1), sizeof(STableKeyInfo));
-  if (pTableList == NULL) {
-    return terrno;
-  }
-
-  if (sStreamReaderInfo->pTagCond != NULL) {
-    code = qGetColumnsFromNodeList(sStreamReaderInfo->pTagCond, false, &pTagFilterCols);
-    if (code != TSDB_CODE_SUCCESS) {
-      goto end;
-    }
-  }
-  int32_t totalSize = taosArrayGetSize(pSourceTableList);
-  for (int32_t i = 0; i < totalSize; ++i) {
-    STableKeyInfo* info = taosArrayGet(pSourceTableList, i);
-    if (info == NULL) {
-      continue;
-    }
-
-    code = appendRollupGroupsForUid(sStreamReaderInfo, info->uid, pTableList, NULL, pTagFilterCols);
-    if (code != TSDB_CODE_SUCCESS) {
-      goto end;
-    }
-  }
-
-  *ppTableList = pTableList;
-  pTableList = NULL;
-
-end:
-  taosArrayDestroy(pTagFilterCols);
-  taosArrayDestroy(pTableList);
-  return code;
+static SHashObj* createPartitionInputMap(SHashLockTypeE lockType) {
+  SHashObj* inputs = taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, lockType);
+  taosHashSetFreeFp(inputs, qDestroyStreamPartitionInputs);
+  return inputs;
 }
 
 static int32_t generateTablistForStreamReader(SVnode* pVnode, SStreamTriggerReaderInfo* sStreamReaderInfo) {
@@ -1480,16 +1490,22 @@ static int32_t generateTablistForStreamReader(SVnode* pVnode, SStreamTriggerRead
 
   if (!sStreamReaderInfo->isRollupReader) {
     STREAM_CHECK_RET_GOTO(nodesCloneList(sStreamReaderInfo->partitionCols, &groupNew));
+    if (sStreamReaderInfo->requireLocalVtableRefs && streamHasPartitionTagExpr(groupNew, false)) {
+      sStreamReaderInfo->tableList.partitionInputs = createPartitionInputMap(HASH_ENTRY_LOCK);
+      STREAM_CHECK_NULL_GOTO(sStreamReaderInfo->tableList.partitionInputs, terrno);
+    }
   }
 
   STREAM_CHECK_RET_GOTO(qStreamCreateTableListForReader(
       pVnode, sStreamReaderInfo->suid, sStreamReaderInfo->uid, sStreamReaderInfo->tableType, groupNew, true,
       sStreamReaderInfo->pTagCond, sStreamReaderInfo->pTagIndexCond, &sStreamReaderInfo->storageApi, &pTableListInfo,
-      sStreamReaderInfo->isRollupReader ? NULL : sStreamReaderInfo->groupIdMap));
+      sStreamReaderInfo->isRollupReader ? NULL : sStreamReaderInfo->groupIdMap,
+      sStreamReaderInfo->tableList.partitionInputs));
 
   if (sStreamReaderInfo->isRollupReader) {
-    STREAM_CHECK_RET_GOTO(
-        qTransformRollupStreamTableList(sStreamReaderInfo, pTableListInfo, &sStreamReaderInfo->tableList));
+    STREAM_CHECK_RET_GOTO(appendRollupGroups(sStreamReaderInfo, qStreamGetTableListArray(pTableListInfo), NULL,
+                                             &sStreamReaderInfo->tableList, &sStreamReaderInfo->tableList.rollupPaths,
+                                             NULL));
     logRollupGroupSummary(sStreamReaderInfo);
   } else {
     STREAM_CHECK_RET_GOTO(qTransformStreamTableList(sStreamReaderInfo, pTableListInfo, &sStreamReaderInfo->tableList));
@@ -1833,6 +1849,24 @@ static int32_t scanDropTableNew(SStreamTriggerReaderInfo* sStreamReaderInfo, SST
     STREAM_CHECK_RET_GOTO(addUidListToBlock(uidListDel, &rsp->tableBlock, ver, &rsp->totalRows, TABLE_BLOCK_RETIRE));
   }
 
+  SHashObj* registrations = sStreamReaderInfo->isRollupReader ? sStreamReaderInfo->tableList.rollupPaths
+                                                              : sStreamReaderInfo->tableList.partitionInputs;
+  if (registrations && ver > sStreamReaderInfo->tableList.version) {
+    // Historical table entries still serve WAL replay. Retire only the live registration and its cached mapping.
+    SStreamVTableInfoCache* cache = sStreamReaderInfo->vtbCache;
+    if (cache) taosWLockLatch(&cache->lock);
+    taosWLockLatch(&sStreamReaderInfo->lock);
+    for (int32_t i = 0; i < req.nReqs; ++i) {
+      SVDropTbReq* drop = &req.pReqs[i];
+      if (matchTriggerTable(sStreamReaderInfo, drop->suid, drop->uid) &&
+          taosHashRemove(registrations, &drop->uid, sizeof(drop->uid)) == 0 && cache) {
+        (void)streamCacheEvictInactiveGroup(sStreamReaderInfo, drop->uid);
+      }
+    }
+    taosWUnLockLatch(&sStreamReaderInfo->lock);
+    if (cache) taosWUnLockLatch(&cache->lock);
+  }
+
 end:
   taosArrayDestroy(uidList);
   taosArrayDestroy(uidListDel);
@@ -1842,13 +1876,15 @@ end:
 }
 
 static int32_t qStreamModifyTableList(SStreamTriggerReaderInfo* sStreamReaderInfo, SArray* tableListAdd,
-                                      SArray* tableListDel, int64_t version) {
+                                      SArray* tableListDel, int64_t version, SHashObj* groupKeys,
+                                      SHashObj* partitionInputs) {
   int32_t    code = 0;
   int32_t    lino = 0;
   void*      pTask = sStreamReaderInfo->pTask;
   SSHashObj* removedUidMap = NULL;
 
-  if (isRollupMultiReader(sStreamReaderInfo)) {
+  if (isRollupMultiReader(sStreamReaderInfo) ||
+      (sStreamReaderInfo->requireLocalVtableRefs && sStreamReaderInfo->isRollupReader)) {
     removedUidMap = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
     if (removedUidMap == NULL) {
       return terrno;
@@ -1863,6 +1899,9 @@ static int32_t qStreamModifyTableList(SStreamTriggerReaderInfo* sStreamReaderInf
       continue;
     }
     STREAM_CHECK_RET_GOTO(qStreamRemoveTableListAtVersion(&sStreamReaderInfo->tableList, *uid, version));
+    if (sStreamReaderInfo->tableList.rollupPaths && !taosHashGet(groupKeys, uid, sizeof(*uid))) {
+      STREAM_CHECK_RET_GOTO(qStreamRemoveRegisteredUid(sStreamReaderInfo->tableList.rollupPaths, *uid));
+    }
   }
 
   totalSize = tableListAdd == NULL ? 0 : taosArrayGetSize(tableListAdd);
@@ -1904,16 +1943,62 @@ static int32_t qStreamModifyTableList(SStreamTriggerReaderInfo* sStreamReaderInf
     SStreamTableKeyInfo* table = taosArrayGetP(entries, taosArrayGetSize(entries) - 1);
     STREAM_CHECK_NULL_GOTO(table, TSDB_CODE_INTERNAL_ERROR);
     table->addedVersion = version;
+    if (partitionInputs) {
+      SStreamPartitionInputs* saved = taosHashGet(partitionInputs, &info->uid, sizeof(info->uid));
+      code = saved ? taosHashPut(sStreamReaderInfo->tableList.partitionInputs, &info->uid, sizeof(info->uid), saved,
+                                 sizeof(*saved))
+                   : TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+      if (code) {
+        (void)qStreamRemoveTableListAtVersion(&sStreamReaderInfo->tableList, info->uid, version);
+        goto end;
+      }
+      *saved = (SStreamPartitionInputs){0};
+    }
+    if (groupKeys && !sStreamReaderInfo->isRollupReader) {
+      SArray** values = taosHashGet(groupKeys, &info->groupId, sizeof(info->groupId));
+      code = values ? taosHashPut(sStreamReaderInfo->groupIdMap, &info->groupId, sizeof(info->groupId), values,
+                                  sizeof(*values))
+                    : TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+      if (code) {
+        (void)qStreamRemoveTableListAtVersion(&sStreamReaderInfo->tableList, info->uid, version);
+        goto end;
+      }
+      *values = NULL;  // live groupIdMap owns the values after this point
+    }
+  }
+
+  void* path = NULL;
+  while (sStreamReaderInfo->isRollupReader && (path = taosHashIterate(groupKeys, path))) {
+    int64_t* uid = taosHashGetKey(path, NULL);
+    code = taosHashPut(sStreamReaderInfo->tableList.rollupPaths, uid, sizeof(*uid), path, taosHashGetValueSize(path));
+    if (code) {
+      taosHashCancelIterate(groupKeys, path);
+      goto end;
+    }
+    ++sStreamReaderInfo->rollupRegistrationGeneration;
   }
 
 end:
   taosWUnLockLatch(&sStreamReaderInfo->lock);
+  // SET TAG can exclude a previously active UID. Recheck its live registration after releasing the
+  // reader latch so cacheTagAtVersion and other metadata reads above never hold the cache latch.
+  if (taosArrayGetSize(tableListDel) && sStreamReaderInfo->vtbCache &&
+      (sStreamReaderInfo->tableList.partitionInputs || sStreamReaderInfo->tableList.rollupPaths)) {
+    taosWLockLatch(&sStreamReaderInfo->vtbCache->lock);
+    taosRLockLatch(&sStreamReaderInfo->lock);
+    for (int32_t i = 0; i < taosArrayGetSize(tableListDel); ++i) {
+      int64_t* uid = taosArrayGet(tableListDel, i);
+      if (uid) (void)streamCacheEvictInactiveGroup(sStreamReaderInfo, *uid);
+    }
+    taosRUnLockLatch(&sStreamReaderInfo->lock);
+    taosWUnLockLatch(&sStreamReaderInfo->vtbCache->lock);
+  }
   tSimpleHashCleanup(removedUidMap);
   return code;
 }
 
 static int32_t processTableList(SStreamTriggerReaderInfo* sStreamReaderInfo, SArray* uidList, int64_t version,
-                                SArray** tableList) {
+                                SArray** tableList, SHashObj** groupKeys, SHashObj** partitionInputs) {
   int32_t code = 0;
   int32_t lino = 0;
   SNodeList* groupNew = NULL;
@@ -1923,16 +2008,35 @@ static int32_t processTableList(SStreamTriggerReaderInfo* sStreamReaderInfo, SAr
     return 0;
   }
 
+  SHashObj* values = NULL;
   if (!sStreamReaderInfo->isRollupReader) {
     STREAM_CHECK_RET_GOTO(nodesCloneList(sStreamReaderInfo->partitionCols, &groupNew));
+    values = sStreamReaderInfo->groupIdMap;
+    if (sStreamReaderInfo->tableList.partitionInputs) {
+      *partitionInputs = createPartitionInputMap(HASH_NO_LOCK);
+      STREAM_CHECK_NULL_GOTO(*partitionInputs, terrno);
+    }
+    // The UID does not change when a companion key changes. A deferred WAL
+    // page must leave the registered values visible until its table-list update.
+    if (sStreamReaderInfo->requireLocalVtableRefs && sStreamReaderInfo->groupByTbname && LIST_LENGTH(groupNew) > 1) {
+      *groupKeys = qStreamCreateGroupValueMap(HASH_NO_LOCK);
+      STREAM_CHECK_NULL_GOTO(*groupKeys, terrno);
+      values = *groupKeys;
+    }
   }
   STREAM_CHECK_RET_GOTO(qStreamFilterTableListForReader(
       sStreamReaderInfo->pVnode, uidList, version, groupNew, sStreamReaderInfo->pTagCond,
-      sStreamReaderInfo->pTagIndexCond, &sStreamReaderInfo->storageApi,
-      sStreamReaderInfo->isRollupReader ? NULL : sStreamReaderInfo->groupIdMap, sStreamReaderInfo->suid,
-      sStreamReaderInfo->isRollupReader ? &sourceTableList : tableList));
+      sStreamReaderInfo->pTagIndexCond, &sStreamReaderInfo->storageApi, values, sStreamReaderInfo->suid,
+      sStreamReaderInfo->isRollupReader ? &sourceTableList : tableList, *partitionInputs));
   if (sStreamReaderInfo->isRollupReader) {
-    STREAM_CHECK_RET_GOTO(buildRollupTableListFromSource(sStreamReaderInfo, sourceTableList, tableList));
+    SArray* output = taosArrayInit(taosArrayGetSize(sourceTableList), sizeof(STableKeyInfo));
+    STREAM_CHECK_NULL_GOTO(output, terrno);
+    code = appendRollupGroups(sStreamReaderInfo, sourceTableList, output, NULL, groupKeys, uidList);
+    if (code != 0) {
+      taosArrayDestroy(output);
+      goto end;
+    }
+    *tableList = output;
   }
 
 end:
@@ -1948,6 +2052,8 @@ static int32_t scanCreateTableNew(SStreamTriggerReaderInfo* sStreamReaderInfo, S
   SDecoder decoder = {0};
   SArray*  uidList = NULL;
   SArray*  tableList = NULL;
+  SHashObj* groupKeys = NULL;
+  SHashObj* partitionInputs = NULL;
   SArray*  uidListAdd = NULL;
   void* pTask = sStreamReaderInfo->pTask;
 
@@ -1974,18 +2080,20 @@ static int32_t scanCreateTableNew(SStreamTriggerReaderInfo* sStreamReaderInfo, S
     ST_TASK_ILOG("stream reader scan create table %s", pCreateReq->name);
     STREAM_CHECK_NULL_GOTO(taosArrayPush(uidList, &pCreateReq->uid), terrno);
   }
-  
-  STREAM_CHECK_RET_GOTO(processTableList(sStreamReaderInfo, uidList, ver, &tableList));
+
+  STREAM_CHECK_RET_GOTO(processTableList(sStreamReaderInfo, uidList, ver, &tableList, &groupKeys, &partitionInputs));
   STREAM_CHECK_RET_GOTO(qStreamGetAddTable(sStreamReaderInfo, tableList, uidListAdd));
   if (sStreamReaderInfo->isVtableStream) {
     STREAM_CHECK_RET_GOTO(addUidListToBlock(uidListAdd, &rsp->tableBlock, ver, &rsp->totalRows, TABLE_BLOCK_ADD));
   }
 
-  STREAM_CHECK_RET_GOTO(qStreamModifyTableList(sStreamReaderInfo, tableList, uidList, ver));
+  STREAM_CHECK_RET_GOTO(qStreamModifyTableList(sStreamReaderInfo, tableList, uidList, ver, groupKeys, partitionInputs));
 end:
   taosArrayDestroy(uidList);
   taosArrayDestroy(uidListAdd);
   taosArrayDestroy(tableList);
+  taosHashCleanup(groupKeys);
+  taosHashCleanup(partitionInputs);
   tDeleteSVCreateTbBatchReq(&req);
   tDecoderClear(&decoder);
   return code;
@@ -1997,6 +2105,8 @@ static int32_t processAutoCreateTableNew(SStreamTriggerReaderInfo* sStreamReader
   void*    pTask = sStreamReaderInfo->pTask;
   SArray*  uidList = NULL;
   SArray*  tableList = NULL;
+  SHashObj* groupKeys = NULL;
+  SHashObj* partitionInputs = NULL;
 
   ST_TASK_DLOG("%s start, name:%s uid:%"PRId64, __func__, pCreateReq->name, pCreateReq->uid);
   if (!needReLoadTableList(sStreamReaderInfo, pCreateReq->type, pCreateReq->ctb.suid, pCreateReq->uid, false) ||
@@ -2009,11 +2119,13 @@ static int32_t processAutoCreateTableNew(SStreamTriggerReaderInfo* sStreamReader
   STREAM_CHECK_NULL_GOTO(taosArrayPush(uidList, &pCreateReq->uid), terrno);
   ST_TASK_DLOG("stream reader scan auto create table %s", pCreateReq->name);
 
-  STREAM_CHECK_RET_GOTO(processTableList(sStreamReaderInfo, uidList, ver, &tableList));
-  STREAM_CHECK_RET_GOTO(qStreamModifyTableList(sStreamReaderInfo, tableList, uidList, ver));
+  STREAM_CHECK_RET_GOTO(processTableList(sStreamReaderInfo, uidList, ver, &tableList, &groupKeys, &partitionInputs));
+  STREAM_CHECK_RET_GOTO(qStreamModifyTableList(sStreamReaderInfo, tableList, uidList, ver, groupKeys, partitionInputs));
 end:
   taosArrayDestroy(uidList);
   taosArrayDestroy(tableList);
+  taosHashCleanup(groupKeys);
+  taosHashCleanup(partitionInputs);
   return code;
 }
 
@@ -2202,6 +2314,8 @@ static int32_t scanAlterTableTagVal(SStreamTriggerReaderInfo* sStreamReaderInfo,
   SArray* uidListAdd = NULL;
   SArray* uidListDel = NULL;
   SArray* tableList = NULL;
+  SHashObj* groupKeys = NULL;
+  SHashObj* partitionInputs = NULL;
 
   if (sStreamReaderInfo->isVtableStream) {
     uidListAdd = taosArrayInit(8, sizeof(tb_uid_t));
@@ -2211,7 +2325,7 @@ static int32_t scanAlterTableTagVal(SStreamTriggerReaderInfo* sStreamReaderInfo,
   uidListDel = taosArrayInit(8, sizeof(tb_uid_t));
   STREAM_CHECK_NULL_GOTO(uidListDel, terrno);
 
-  STREAM_CHECK_RET_GOTO(processTableList(sStreamReaderInfo, uidList, ver, &tableList));
+  STREAM_CHECK_RET_GOTO(processTableList(sStreamReaderInfo, uidList, ver, &tableList, &groupKeys, &partitionInputs));
   STREAM_CHECK_RET_GOTO(qStreamGetDelTable(sStreamReaderInfo, uidList, uidListDel));
 
   if (rsp->checkAlter && taosArrayGetSize(uidListDel) > 0 && rsp->totalDataRows > 0) {
@@ -2226,7 +2340,7 @@ static int32_t scanAlterTableTagVal(SStreamTriggerReaderInfo* sStreamReaderInfo,
     STREAM_CHECK_RET_GOTO(addUidListToBlock(uidListAdd, &rsp->tableBlock, ver, &rsp->totalRows, TABLE_BLOCK_ADD));
     STREAM_CHECK_RET_GOTO(addUidListToBlock(uidListDel, &rsp->tableBlock, ver, &rsp->totalRows, TABLE_BLOCK_RETIRE));
   }
-  STREAM_CHECK_RET_GOTO(qStreamModifyTableList(sStreamReaderInfo, tableList, uidList, ver));
+  STREAM_CHECK_RET_GOTO(qStreamModifyTableList(sStreamReaderInfo, tableList, uidList, ver, groupKeys, partitionInputs));
 
   int32_t pendingBefore = taosArrayGetSize(sStreamReaderInfo->pendingGroupColRefresh);
   if (pendingBefore == 0) {
@@ -2240,6 +2354,8 @@ end:
   taosArrayDestroy(uidListAdd);
   taosArrayDestroy(uidListDel);
   taosArrayDestroy(tableList);
+  taosHashCleanup(groupKeys);
+  taosHashCleanup(partitionInputs);
   STREAM_PRINT_LOG_END_WITHID(code, lino);
   return code;
 }
@@ -7961,120 +8077,39 @@ end:
   return code;
 }
 
-// Collect all rollup gids for a given uid from uIdMap (under read-lock) into rollupGids.
-// Returns TSDB_CODE_SUCCESS on success; caller owns rollupGids and must destroy it.
-static int32_t collectRollupGids(SVnode* pVnode, SStreamTriggerReaderInfo* sStreamReaderInfo,
-                                 int64_t uid, const char* caller, SArray** ppRollupGids) {
-  void* pTask = sStreamReaderInfo->pTask;
-  SArray* rollupGids = taosArrayInit(4, sizeof(uint64_t));
-  if (rollupGids == NULL) return terrno;
+typedef struct {
+  SArray* cids;
+  int32_t code;
+} STimeAlignTagCids;
 
-  taosRLockLatch(&sStreamReaderInfo->lock);
-  SArray** pElements = taosHashGet(sStreamReaderInfo->tableList.uIdMap, &uid, LONG_BYTES);
-  if (pElements != NULL) {
-    int32_t numOfElements = taosArrayGetSize(*pElements);
-    ST_TASK_DLOG("vgId:%d %s uid:%" PRId64 " rollup gid count:%d", TD_VID(pVnode), caller, uid, numOfElements);
-    for (int32_t j = 0; j < numOfElements; ++j) {
-      SStreamTableMapElement* element = taosArrayGet(*pElements, j);
-      if (element == NULL || element->table == NULL || element->table->markedDeleted) continue;
-      if (taosArrayPush(rollupGids, &element->table->groupId) == NULL) {
-        taosRUnLockLatch(&sStreamReaderInfo->lock);
-        taosArrayDestroy(rollupGids);
-        return terrno;
-      }
+static EDealRes collectTimeAlignTagCid(SNode* node, void* param) {
+  STimeAlignTagCids* tags = param;
+  if (tags->code != 0) return DEAL_RES_ERROR;
+  if (nodeType(node) == QUERY_NODE_COLUMN) {
+    SColumnNode* col = (SColumnNode*)node;
+    if (col->colType == COLUMN_TYPE_TAG && !taosArrayPush(tags->cids, &col->colId)) {
+      tags->code = terrno;
+      return DEAL_RES_ERROR;
     }
-  } else {
-    ST_TASK_WLOG("vgId:%d %s uid:%" PRId64 " not found in uIdMap", TD_VID(pVnode), caller, uid);
   }
-  taosRUnLockLatch(&sStreamReaderInfo->lock);
-
-  *ppRollupGids = rollupGids;
-  return TSDB_CODE_SUCCESS;
+  return DEAL_RES_CONTINUE;
 }
 
-// Fill VTableInfo entries for all uids in uid2Result (fullScan path).
-// For rollup vstb streams every uid maps to multiple rollup gids; for regular vtable
-// streams each uid maps to a single groupId looked up via qStreamGetGroupIdFromOrigin.
-static int32_t getAllVinfo(SVnode* pVnode, SStreamMsgVTableInfo* vTableInfo, SSHashObj* uid2Result,
-                           SArray* cids, int64_t ver, SMetaReader* metaReader,
-                           SStreamTriggerReaderInfo* sStreamReaderInfo) {
-  int32_t code = 0;
-  void*   pTask = sStreamReaderInfo->pTask;
-
-  void*   iter = NULL;
-  int32_t it   = 0;
-  while ((iter = tSimpleHashIterate(uid2Result, iter, &it)) != NULL) {
-    int64_t              uid = *(int64_t*)tSimpleHashGetKey(iter, NULL);
-    SVTableResolveResult* r  = *(SVTableResolveResult**)iter;
-
-    if (sStreamReaderInfo->isRollupReader) {
-      // vstb rollup: one uid  ->  multiple rollup gids
-      SArray* rollupGids = NULL;
-      code = collectRollupGids(pVnode, sStreamReaderInfo, uid, __func__, &rollupGids);
-      if (code != 0) return code;
-
-      for (int32_t j = 0; j < taosArrayGetSize(rollupGids); ++j) {
-        uint64_t rollupGid = *(uint64_t*)taosArrayGet(rollupGids, j);
-        int32_t  rc = streamFillVTableInfoFromResolved(pVnode, sStreamReaderInfo, uid, rollupGid,
-                                                       ver, cids, r, metaReader, vTableInfo->infos);
-        if (rc != 0) { taosArrayDestroy(rollupGids); return rc; }
-      }
-      taosArrayDestroy(rollupGids);
-    } else {
-      // regular vtable stream: one uid  ->  one groupId
-      taosRLockLatch(&sStreamReaderInfo->lock);
-      uint64_t groupId = qStreamGetGroupIdFromOrigin(sStreamReaderInfo, uid);
-      taosRUnLockLatch(&sStreamReaderInfo->lock);
-      if (groupId == (uint64_t)-1) continue;
-
-      int32_t rc = streamFillVTableInfoFromResolved(pVnode, sStreamReaderInfo, uid, groupId,
-                                                    ver, cids, r, metaReader, vTableInfo->infos);
-      if (rc != 0) return rc;
-    }
-  }
-  return TSDB_CODE_SUCCESS;
-}
-
-// Fill VTableInfo entries for the specific uids listed in req->virTableInfoReq.uids
-// (non-fullScan path).  uid2Result provides the resolved vtable metadata for each uid.
-static int32_t getSpicificVinfo(SVnode* pVnode, SStreamMsgVTableInfo* vTableInfo, SSHashObj* uid2Result,
-                                SArray* uids, SArray* cids, int64_t ver, SMetaReader* metaReader,
-                                SStreamTriggerReaderInfo* sStreamReaderInfo) {
-  int32_t code  = 0;
-  void*   pTask = sStreamReaderInfo->pTask;
-  int32_t nReq  = (int32_t)taosArrayGetSize(uids);
-
-  for (int32_t i = 0; i < nReq; ++i) {
-    int64_t              uid = *(int64_t*)taosArrayGet(uids, i);
-    SVTableResolveResult** pp = (SVTableResolveResult**)tSimpleHashGet(uid2Result, &uid, sizeof(uid));
-    if (pp == NULL || *pp == NULL) continue;
-
-    if (sStreamReaderInfo->isRollupReader) {
-      // vstb rollup: one uid  ->  multiple rollup gids
-      SArray* rollupGids = NULL;
-      code = collectRollupGids(pVnode, sStreamReaderInfo, uid, __func__, &rollupGids);
-      if (code != 0) return code;
-
-      for (int32_t j = 0; j < taosArrayGetSize(rollupGids); ++j) {
-        uint64_t rollupGid = *(uint64_t*)taosArrayGet(rollupGids, j);
-        int32_t  rc = streamFillVTableInfoFromResolved(pVnode, sStreamReaderInfo, uid, rollupGid,
-                                                       ver, cids, *pp, metaReader, vTableInfo->infos);
-        if (rc != 0) { taosArrayDestroy(rollupGids); return rc; }
-      }
-      taosArrayDestroy(rollupGids);
-    } else {
-      // regular vtable stream: one uid  ->  one groupId
-      taosRLockLatch(&sStreamReaderInfo->lock);
-      uint64_t groupId = qStreamGetGroupIdFromOrigin(sStreamReaderInfo, uid);
-      taosRUnLockLatch(&sStreamReaderInfo->lock);
-      if (groupId == (uint64_t)-1) continue;
-
-      int32_t rc = streamFillVTableInfoFromResolved(pVnode, sStreamReaderInfo, uid, groupId,
-                                                    ver, cids, *pp, metaReader, vTableInfo->infos);
-      if (rc != 0) return rc;
-    }
-  }
-  return TSDB_CODE_SUCCESS;
+static int32_t collectTimeAlignTagCids(SStreamTriggerReaderInfo* reader, SArray** result) {
+  SArray* cids = taosArrayInit(0, sizeof(col_id_t));
+  if (!cids) return terrno;
+  *result = cids;
+  STimeAlignTagCids tags = {.cids = cids};
+  nodesWalkExprs(reader->partitionCols, collectTimeAlignTagCid, &tags);
+  nodesWalkExprs(reader->pRollupTagCols, collectTimeAlignTagCid, &tags);
+  nodesWalkExprs(reader->triggerPseudoCols, collectTimeAlignTagCid, &tags);
+  nodesWalkExpr(reader->pTagCond, collectTimeAlignTagCid, &tags);
+  nodesWalkExpr(reader->pTagIndexCond, collectTimeAlignTagCid, &tags);
+  nodesWalkExpr(reader->pConditions, collectTimeAlignTagCid, &tags);
+  if (tags.code != 0) return tags.code;
+  taosArraySort(cids, compareInt16Val);
+  taosArrayRemoveDuplicate(cids, compareInt16Val, NULL);
+  return 0;
 }
 
 static int32_t vnodeProcessStreamVTableInfoReq(SVnode* pVnode, SRpcMsg* pMsg, SSTriggerPullRequestUnion* req,
@@ -8086,6 +8121,7 @@ static int32_t vnodeProcessStreamVTableInfoReq(SVnode* pVnode, SRpcMsg* pMsg, SS
   size_t               size = 0;
   SStreamMsgVTableInfo vTableInfo = {0};
   SMetaReader          metaReader = {0};
+  SArray*              tables = NULL;
   SArray              *tagCids   = NULL;
   SSHashObj           *uid2Result = NULL;
 
@@ -8116,32 +8152,41 @@ static int32_t vnodeProcessStreamVTableInfoReq(SVnode* pVnode, SRpcMsg* pMsg, SS
   // Holding META_READER_LOCK across those RPCs risks deadlock if the remote vnode
   // needs to acquire the same lock on this vnode during its own meta read. Delay
   // initReader until after the resolve round-trip completes.
-  STREAM_CHECK_RET_GOTO(streamCollectTagCidsFromPartitionCols(sStreamReaderInfo->partitionCols, &tagCids));
-
-  SArray *uidList = fullScan ? NULL : req->virTableInfoReq.uids;
-  // A local virtual reference can resolve through another virtual table to an external column.
-  // Validate every visible terminal during metadata admission, then project only the requested cids below.
-  SArray* resolveCids = sStreamReaderInfo->requireLocalVtableRefs ? NULL : cids;
-  STREAM_CHECK_RET_GOTO(streamResolveVTableRefChain(pVnode, sStreamReaderInfo->vtbCache, sStreamReaderInfo,
-                                                    req->virTableInfoReq.ver, uidList, resolveCids, tagCids,
-                                                    &uid2Result, 0));
-
-  // Acquire meta reader lock only after the cross-vnode RPC round-trip is done.
-  sStreamReaderInfo->storageApi.metaReaderFn.initReader(&metaReader, pVnode, META_READER_LOCK, &sStreamReaderInfo->storageApi.metaFn, 0);
-
-  // Encode response: iterate the resolved set.
-  int32_t expected = (int32_t)tSimpleHashGetSize(uid2Result);
-  vTableInfo.infos = taosArrayInit(expected, sizeof(VTableInfo));
-  STREAM_CHECK_NULL_GOTO(vTableInfo.infos, terrno);
-
-  if (fullScan) {
-    STREAM_CHECK_RET_GOTO(getAllVinfo(pVnode, &vTableInfo, uid2Result, cids, req->virTableInfoReq.ver, &metaReader, sStreamReaderInfo));
+  if (sStreamReaderInfo->requireLocalVtableRefs) {
+    STREAM_CHECK_RET_GOTO(collectTimeAlignTagCids(sStreamReaderInfo, &tagCids));
   } else {
-    STREAM_CHECK_RET_GOTO(getSpicificVinfo(pVnode, &vTableInfo, uid2Result, req->virTableInfoReq.uids, cids, req->virTableInfoReq.ver, &metaReader, sStreamReaderInfo));
+    STREAM_CHECK_RET_GOTO(streamCollectTagCidsFromPartitionCols(sStreamReaderInfo->partitionCols, &tagCids));
   }
+
+  int32_t registrationCount = fullScan ? 0 : -1;
+  if (fullScan && (sStreamReaderInfo->tableList.rollupPaths || sStreamReaderInfo->tableList.partitionInputs)) {
+    taosRLockLatch(&sStreamReaderInfo->lock);
+    registrationCount = taosArrayGetSize(sStreamReaderInfo->tableList.pTableList);
+    taosRUnLockLatch(&sStreamReaderInfo->lock);
+  }
+  SArray *uidList = fullScan ? NULL : req->virTableInfoReq.uids;
+  STREAM_CHECK_RET_GOTO(streamResolveVTableGroupRefs(pVnode, sStreamReaderInfo, req->virTableInfoReq.ver, uidList, cids,
+                                                     tagCids, &uid2Result));
+
+  tables = taosArrayInit(tSimpleHashGetSize(uid2Result), sizeof(STableKeyInfo));
+  STREAM_CHECK_NULL_GOTO(tables, terrno);
+  STREAM_CHECK_RET_GOTO(streamCollectVTableGroups(sStreamReaderInfo, uidList, uid2Result, tables));
+  sStreamReaderInfo->storageApi.metaReaderFn.initReader(&metaReader, pVnode, META_READER_LOCK, &sStreamReaderInfo->storageApi.metaFn, 0);
+  vTableInfo.infos = taosArrayInit(taosArrayGetSize(tables), sizeof(VTableInfo));
+  STREAM_CHECK_NULL_GOTO(vTableInfo.infos, terrno);
+  for (int32_t i = 0; i < taosArrayGetSize(tables); ++i) {
+    STableKeyInfo*         table = taosArrayGet(tables, i);
+    SVTableResolveResult** res = tSimpleHashGet(uid2Result, &table->uid, sizeof(table->uid));
+    STREAM_CHECK_RET_GOTO(streamFillVTableInfoFromResolved(pVnode, sStreamReaderInfo, table->uid, table->groupId,
+                                                           req->virTableInfoReq.ver, cids, *res, &metaReader,
+                                                           vTableInfo.infos));
+  }
+  sStreamReaderInfo->storageApi.metaReaderFn.readerReleaseLock(&metaReader);
 
   ST_TASK_DLOG("vgId:%d %s end, size:%"PRIzu, TD_VID(pVnode), __func__, taosArrayGetSize(vTableInfo.infos));
   STREAM_CHECK_RET_GOTO(buildVTableInfoRsp(&vTableInfo, &buf, &size));
+
+  STREAM_CHECK_RET_GOTO(streamCacheCommitResolved(sStreamReaderInfo, registrationCount, cids, tagCids, &uid2Result));
 
   // A virtual table that maps no source column at all has nothing to be configured by the set table request.
   // Its reader is ready to serve the following pull requests as soon as the (empty) table list is resolved,
@@ -8152,14 +8197,9 @@ static int32_t vnodeProcessStreamVTableInfoReq(SVnode* pVnode, SRpcMsg* pMsg, SS
     ST_TASK_DLOG("vgId:%d virtual table reader is ready, no source table is referenced", TD_VID(pVnode));
   }
 
-  int32_t rc = streamCacheCommitResolved(sStreamReaderInfo->vtbCache, fullScan, resolveCids, tagCids, &uid2Result);
-  if (rc != 0) {
-    code = rc;
-    lino = __LINE__;
-    goto end;
-  }
 
 end:
+  taosArrayDestroy(tables);
   if (tagCids != NULL) taosArrayDestroy(tagCids);
   tSimpleHashCleanup(uid2Result);
   tDestroySStreamMsgVTableInfo(&vTableInfo);
@@ -8401,7 +8441,7 @@ static int32_t vnodeProcessStreamVTableTagInfoReq(SVnode* pVnode, SRpcMsg* pMsg,
         STREAM_CHECK_RET_GOTO(colDataSetVal(pDst, 0, NULL, true));
         continue;
       }
-      if (IS_VAR_DATA_TYPE(pDst->info.type)) {
+      if (IS_VAR_DATA_TYPE(pDst->info.type) && pDst->info.type != TSDB_DATA_TYPE_JSON) {
         STREAM_CHECK_RET_GOTO(varColSetVarData(pDst, 0, (*ppv)->pData, (*ppv)->nLen, false));
       } else {
         STREAM_CHECK_RET_GOTO(colDataSetVal(pDst, 0, (*ppv)->pData, false));
@@ -8909,13 +8949,17 @@ int32_t vnodeTestProcessStreamFetchMsg(int32_t vgId, SRpcMsg* pMsg) {
 static int32_t initTableList(SStreamTriggerReaderInfo* sStreamReaderInfo, SVnode* pVnode) {
   int32_t code = 0;
   void*   pTask = sStreamReaderInfo->pTask;
-  if (sStreamReaderInfo->tableList.pTableList != NULL) {  
-    return code;
-  }
+  taosRLockLatch(&sStreamReaderInfo->lock);
+  bool initialized = sStreamReaderInfo->tableList.pTableList != NULL;
+  taosRUnLockLatch(&sStreamReaderInfo->lock);
+  if (initialized) return 0;
   taosWLockLatch(&sStreamReaderInfo->lock);
-  sStreamReaderInfo->pVnode = pVnode;
-  initStorageAPI(&sStreamReaderInfo->storageApi);
   if (sStreamReaderInfo->tableList.pTableList == NULL) {
+    sStreamReaderInfo->pVnode = pVnode;
+    initStorageAPI(&sStreamReaderInfo->storageApi);
+    if (sStreamReaderInfo->requireLocalVtableRefs) {
+      sStreamReaderInfo->storageApi.metaFn.resolveVTableTagChain = vnodeResolveLocalVTableTagChain;
+    }
     code = initStreamTableListInfo(&sStreamReaderInfo->tableList,
                                    sStreamReaderInfo->isRollupReader ? UIDMAP_MULTI : UIDMAP_SINGLE);
     if (code == 0) {
@@ -8923,6 +8967,7 @@ static int32_t initTableList(SStreamTriggerReaderInfo* sStreamReaderInfo, SVnode
       if (code != 0) {
         qStreamDestroyTableInfo(&sStreamReaderInfo->tableList);
       } else {
+        if (sStreamReaderInfo->tableList.rollupPaths) ++sStreamReaderInfo->rollupRegistrationGeneration;
         sStreamReaderInfo->tableList.version = pVnode->state.applied;
         ST_TASK_DLOG("vgId:%d %s initialized table list, tables:%zu, version:%" PRId64, TD_VID(pVnode), __func__,
                      taosArrayGetSize(sStreamReaderInfo->tableList.pTableList), sStreamReaderInfo->tableList.version);
