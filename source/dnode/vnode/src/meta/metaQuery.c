@@ -903,10 +903,11 @@ void metaCloseTbCursor(SMTbCursor *pTbCur) {
     tdbFree(pTbCur->pKey);
     tdbFree(pTbCur->pVal);
     if (!pTbCur->paused) {
-      metaReaderClear(&pTbCur->mr);
+      // close the tdb cursor while the reader still holds the meta lock (see metaCloseStorage())
       if (pTbCur->pDbc) {
         tdbTbcClose((TBC *)pTbCur->pDbc);
       }
+      metaReaderClear(&pTbCur->mr);
     }
     taosMemoryFree(pTbCur);
   }
@@ -914,8 +915,9 @@ void metaCloseTbCursor(SMTbCursor *pTbCur) {
 
 void metaPauseTbCursor(SMTbCursor *pTbCur) {
   if (!pTbCur->paused) {
-    metaReaderClear(&pTbCur->mr);
+    // close the tdb cursor while the reader still holds the meta lock (see metaCloseStorage())
     tdbTbcClose((TBC *)pTbCur->pDbc);
+    metaReaderClear(&pTbCur->mr);
     pTbCur->paused = 1;
   }
 }
@@ -1616,10 +1618,11 @@ SMCtbCursor *metaOpenCtbCursor(void *pVnode, tb_uid_t uid, int lock, int64_t txn
 void metaCloseCtbCursor(SMCtbCursor *pCtbCur) {
   if (pCtbCur) {
     if (!pCtbCur->paused) {
-      if (pCtbCur->pMeta && pCtbCur->lock) metaULock(pCtbCur->pMeta);
+      // close the tdb cursor before the meta lock is released (see metaCloseStorage())
       if (pCtbCur->pCur) {
         tdbTbcClose(pCtbCur->pCur);
       }
+      if (pCtbCur->pMeta && pCtbCur->lock) metaULock(pCtbCur->pMeta);
     }
     tdbFree(pCtbCur->pKey);
     tdbFree(pCtbCur->pVal);
@@ -1814,13 +1817,14 @@ SMStbCursor *metaOpenStbCursor(SMeta *pMeta, tb_uid_t suid) {
 
 void metaCloseStbCursor(SMStbCursor *pStbCur) {
   if (pStbCur) {
-    if (pStbCur->pMeta) metaULock(pStbCur->pMeta);
+    // close the tdb cursor before the meta lock is released (see metaCloseStorage())
     if (pStbCur->pCur) {
       tdbTbcClose(pStbCur->pCur);
 
       tdbFree(pStbCur->pKey);
       tdbFree(pStbCur->pVal);
     }
+    if (pStbCur->pMeta) metaULock(pStbCur->pMeta);
 
     taosMemoryFree(pStbCur);
   }
@@ -1982,23 +1986,28 @@ int32_t metaGetTbTSchemaEx(SMeta *pMeta, tb_uid_t suid, tb_uid_t uid, int32_t sv
       skmDbKey.uid = suid ? suid : uid;
       skmDbKey.sver = INT32_MAX;
 
+      // Take the lock before the cursor is opened on pMeta->pSkmDb: a meta compact replaces the tables under the
+      // write lock, a cursor opened before the lock could point into the replaced storage.
       stage = "schema-cursor-open";
-      code = tdbTbcOpen(pMeta->pSkmDb, &pSkmDbC, NULL);
-      TSDB_CHECK_CODE(code, lino, _exit);
       metaRLock(pMeta);
+      code = tdbTbcOpen(pMeta->pSkmDb, &pSkmDbC, NULL);
+      if (code) {
+        metaULock(pMeta);
+        TSDB_CHECK_CODE(code, lino, _exit);
+      }
 
       stage = "schema-cursor-seek";
       storageCode = tdbTbcMoveTo(pSkmDbC, &skmDbKey, sizeof(skmDbKey), &c);
       if (storageCode < 0) {
-        metaULock(pMeta);
         tdbTbcClose(pSkmDbC);
+        metaULock(pMeta);
         code = TSDB_CODE_NOT_FOUND;
         goto _exit;
       }
 
       if (c == 0) {
-        metaULock(pMeta);
         tdbTbcClose(pSkmDbC);
+        metaULock(pMeta);
         code = TSDB_CODE_FAILED;
         metaError("meta/query: incorrect c: %" PRId32 ".", c);
         goto _exit;
@@ -2015,16 +2024,16 @@ int32_t metaGetTbTSchemaEx(SMeta *pMeta, tb_uid_t suid, tb_uid_t uid, int32_t sv
       stage = "schema-cursor-entry";
       storageCode = ret;
       if (ret != 0 || ((SSkmDbKey *)pKey)->uid != skmDbKey.uid) {
-        metaULock(pMeta);
         tdbTbcClose(pSkmDbC);
+        metaULock(pMeta);
         code = TSDB_CODE_NOT_FOUND;
         goto _exit;
       }
 
       sver = ((SSkmDbKey *)pKey)->sver;
 
+      tdbTbcClose(pSkmDbC);  // before the unlock, see metaCloseStorage()
       metaULock(pMeta);
-      tdbTbcClose(pSkmDbC);
     }
   }
 
@@ -2178,7 +2187,7 @@ SMSmaCursor *metaOpenSmaCursor(SMeta *pMeta, tb_uid_t uid) {
 
 void metaCloseSmaCursor(SMSmaCursor *pSmaCur) {
   if (pSmaCur) {
-    if (pSmaCur->pMeta) metaULock(pSmaCur->pMeta);
+    // close the tdb cursor before the meta lock is released (see metaCloseStorage())
     if (pSmaCur->pCur) {
       tdbTbcClose(pSmaCur->pCur);
       pSmaCur->pCur = NULL;
@@ -2186,6 +2195,7 @@ void metaCloseSmaCursor(SMSmaCursor *pSmaCur) {
       tdbFree(pSmaCur->pKey);
       tdbFree(pSmaCur->pVal);
     }
+    if (pSmaCur->pMeta) metaULock(pSmaCur->pMeta);
 
     taosMemoryFree(pSmaCur);
   }
@@ -2479,8 +2489,9 @@ int32_t metaFilterCreateTime(void *pVnode, SMetaFltParam *arg, SArray *pUids) {
   } while (1);
 
 END:
-  if (pCursor->pMeta) metaULock(pCursor->pMeta);
+  // close the tdb cursor before the meta lock is released (see metaCloseStorage())
   if (pCursor->pCur) tdbTbcClose(pCursor->pCur);
+  if (pCursor->pMeta) metaULock(pCursor->pMeta);
   taosMemoryFree(pCursor);
   return ret;
 }
@@ -2554,8 +2565,9 @@ int32_t metaFilterTableName(void *pVnode, SMetaFltParam *arg, SArray *pUids) {
   } while (1);
 
 END:
-  if (pCursor->pMeta) metaULock(pCursor->pMeta);
+  // close the tdb cursor before the meta lock is released (see metaCloseStorage())
   if (pCursor->pCur) tdbTbcClose(pCursor->pCur);
+  if (pCursor->pMeta) metaULock(pCursor->pMeta);
   taosMemoryFree(buf);
   taosMemoryFree(pKey);
 
@@ -2586,8 +2598,9 @@ int32_t metaFilterTtl(void *pVnode, SMetaFltParam *arg, SArray *pUids) {
   // ret = tdbTbcOpen(pMeta->pTtlIdx, &pCursor->pCur, NULL);
 
 END:
-  if (pCursor->pMeta) metaULock(pCursor->pMeta);
+  // close the tdb cursor before the meta lock is released (see metaCloseStorage())
   if (pCursor->pCur) tdbTbcClose(pCursor->pCur);
+  if (pCursor->pMeta) metaULock(pCursor->pMeta);
   taosMemoryFree(buf);
   taosMemoryFree(pKey);
 
@@ -2756,8 +2769,9 @@ int32_t metaFilterTableIds(void *pVnode, SMetaFltParam *arg, SArray *pUids) {
   } while (1);
 
 END:
-  if (pCursor->pMeta) metaULock(pCursor->pMeta);
+  // close the tdb cursor before the meta lock is released (see metaCloseStorage())
   if (pCursor->pCur) tdbTbcClose(pCursor->pCur);
+  if (pCursor->pMeta) metaULock(pCursor->pMeta);
   if (oStbEntry.pBuf) taosMemoryFree(oStbEntry.pBuf);
   tDecoderClear(&dc);
   tdbFree(pData);

@@ -299,6 +299,68 @@ void metaCacheClose(SMeta* pMeta) {
   }
 }
 
+// Drop the content of every cache but keep the SMetaCache container and the locks, hash tables and LRU caches in it.
+// Readers reach the tag filter, group and ref db caches through their own locks without pMeta->lock, so those objects
+// must stay valid while the storage of a live SMeta is replaced (see metaCloseStorage()). The caller holds the write
+// lock of pMeta->lock, which protects the entry cache and the stats cache; the other caches are cleared under their own
+// locks (lock order: pMeta->lock first, then the cache lock, as everywhere else).
+void metaCacheReset(SMeta* pMeta) {
+  SMetaCache* pCache = pMeta->pCache;
+  if (pCache == NULL) return;
+
+  // entry cache
+  for (int32_t iBucket = 0; iBucket < pCache->sEntryCache.nBucket; iBucket++) {
+    SMetaCacheEntry* pEntry = pCache->sEntryCache.aBucket[iBucket];
+    while (pEntry) {
+      SMetaCacheEntry* tEntry = pEntry->next;
+      taosMemoryFree(pEntry);
+      pEntry = tEntry;
+    }
+    pCache->sEntryCache.aBucket[iBucket] = NULL;
+  }
+  pCache->sEntryCache.nEntry = 0;
+
+  // stats cache
+  for (int32_t iBucket = 0; iBucket < pCache->sStbStatsCache.nBucket; iBucket++) {
+    SMetaStbStatsEntry* pEntry = pCache->sStbStatsCache.aBucket[iBucket];
+    while (pEntry) {
+      SMetaStbStatsEntry* tEntry = pEntry->next;
+      taosMemoryFree(pEntry);
+      pEntry = tEntry;
+    }
+    pCache->sStbStatsCache.aBucket[iBucket] = NULL;
+  }
+  pCache->sStbStatsCache.nEntry = 0;
+
+  // tag filter result cache
+  (void)taosThreadMutexLock(&pCache->sTagFilterResCache.lock);
+  taosHashClear(pCache->sTagFilterResCache.pTableEntry);
+  taosLRUCacheEraseUnrefEntries(pCache->sTagFilterResCache.pUidResCache);
+  pCache->sTagFilterResCache.accTimes = 0;
+  (void)taosThreadMutexUnlock(&pCache->sTagFilterResCache.lock);
+
+  // stable tag filter cache
+  (void)taosThreadRwlockWrlock(&pCache->sStableTagFilterResCache.rwlock);
+  taosHashClear(pCache->sStableTagFilterResCache.pTableEntry);
+  pCache->sStableTagFilterResCache.accTimes = 0;
+  pCache->sStableTagFilterResCache.hitTimes = 0;
+  pCache->sStableTagFilterResCache.numTagDataEntries = 0;
+  (void)taosThreadRwlockUnlock(&pCache->sStableTagFilterResCache.rwlock);
+
+  // group result cache
+  (void)taosThreadMutexLock(&pCache->STbGroupResCache.lock);
+  taosHashClear(pCache->STbGroupResCache.pTableEntry);
+  taosLRUCacheEraseUnrefEntries(pCache->STbGroupResCache.pResCache);
+  pCache->STbGroupResCache.accTimes = 0;
+  (void)taosThreadMutexUnlock(&pCache->STbGroupResCache.lock);
+
+  // ref db cache
+  (void)taosThreadMutexLock(&pCache->STbRefDbCache.lock);
+  taosHashClear(pCache->STbRefDbCache.pStbRefs);
+  taosHashClear(pCache->STbRefDbCache.pStbExtSources);
+  (void)taosThreadMutexUnlock(&pCache->STbRefDbCache.lock);
+}
+
 static void metaRehashCache(SMetaCache* pCache, int8_t expand) {
   int32_t code = 0;
   int32_t nBucket;
@@ -628,6 +690,9 @@ int32_t metaGetCachedTableUidList(void* pVnode, tb_uid_t suid, const uint8_t* pK
   STagFilterResEntry** pEntry = taosHashGet(pTableMap, &suid, sizeof(uint64_t));
   if (NULL == pEntry) {
     metaError("meta/cache: pEntry should not be NULL.");
+    // release the handle and the mutex: metaCacheReset() takes this mutex while a meta compact replaces the storage
+    TAOS_UNUSED(taosLRUCacheRelease(pCache, pHandle, false));
+    (void)taosThreadMutexUnlock(pLock);
     return TSDB_CODE_NOT_FOUND;
   }
 
@@ -638,7 +703,10 @@ int32_t metaGetCachedTableUidList(void* pVnode, tb_uid_t suid, const uint8_t* pK
 
   // set the result into the buffer
   if (taosArrayAddBatch(pList1, p + sizeof(int32_t), size) == NULL) {
-    return terrno;
+    int32_t addCode = terrno;
+    TAOS_UNUSED(taosLRUCacheRelease(pCache, pHandle, false));
+    (void)taosThreadMutexUnlock(pLock);
+    return addCode;
   }
 
   (*pEntry)->hitTimes += 1;
@@ -1093,14 +1161,18 @@ int32_t metaWarmupStableTagFilterCache(void* pVnode, uint64_t suid, const void* 
   int32_t vgId = TD_VID(pMeta->pVnode);
 
   SHashObj*       pDigestUidMap = NULL;
-  SHashObj*       pTableEntry = pMeta->pCache->sStableTagFilterResCache.pTableEntry;
-  TdThreadRwlock* pRwlock = &pMeta->pCache->sStableTagFilterResCache.rwlock;
+  SHashObj*       pTableEntry = NULL;
+  TdThreadRwlock* pRwlock = NULL;
 
   if (acquireRes != NULL) {
     *acquireRes = false;
   }
 
+  // Take pMeta->lock before reading pMeta->pCache: a meta compact replaces the storage of this SMeta in place under
+  // the write lock, and pCache is only guaranteed stable while the read lock is held.
   metaRLock(pMeta);
+  pTableEntry = pMeta->pCache->sStableTagFilterResCache.pTableEntry;
+  pRwlock = &pMeta->pCache->sStableTagFilterResCache.rwlock;
   // Transaction visibility can change without maintaining this snapshot. Retry
   // after commit/rollback and vacuum have removed all pending shadow entries.
   if (metaHasPendingTxnEntries(pMeta)) {
@@ -1673,6 +1745,9 @@ int32_t metaGetCachedTbGroup(void* pVnode, tb_uid_t suid, const uint8_t* pKey, i
   STagFilterResEntry** pEntry = taosHashGet(pTableMap, &suid, sizeof(uint64_t));
   if (NULL == pEntry) {
     metaDebug("suid %" PRIu64 " not in tb group cache", suid);
+    // release the handle and the mutex: metaCacheReset() takes this mutex while a meta compact replaces the storage
+    TAOS_UNUSED(taosLRUCacheRelease(pCache, pHandle, false));
+    (void)taosThreadMutexUnlock(pLock);
     return TSDB_CODE_NOT_FOUND;
   }
 

@@ -321,7 +321,10 @@ _error:
   return code;
 }
 
-static int32_t metaOpenInternal(SVnode *pVnode, SMeta **ppMeta, const char *metaDir, int8_t rollback, bool openJsonIndex) {
+// resetTmpDir: drop an existing meta.tmp first and open an empty one (the start of a rebuild). metaOpenCompacted() passes
+// false: it opens the meta.tmp that a rebuild has just written, to check it.
+static int32_t metaOpenInternal(SVnode *pVnode, SMeta **ppMeta, const char *metaDir, int8_t rollback, bool openJsonIndex,
+                                bool resetTmpDir) {
   SMeta  *pMeta = NULL;
   int32_t code = 0;
   int32_t lino = 0;
@@ -334,7 +337,7 @@ static int32_t metaOpenInternal(SVnode *pVnode, SMeta **ppMeta, const char *meta
   offset = strlen(path);
   snprintf(path + offset, TSDB_PATH_LEN - offset - 1, "%s%s", TD_DIRSEP, metaDir);
 
-  if (strncmp(metaDir, VNODE_META_TMP_DIR, strlen(VNODE_META_TMP_DIR)) == 0) {
+  if (resetTmpDir && strncmp(metaDir, VNODE_META_TMP_DIR, strlen(VNODE_META_TMP_DIR)) == 0) {
     taosRemoveDir(path);
   }
 
@@ -461,13 +464,33 @@ _exit:
 }
 
 int32_t metaOpenImpl(SVnode *pVnode, SMeta **ppMeta, const char *metaDir, int8_t rollback) {
-  return metaOpenInternal(pVnode, ppMeta, metaDir, rollback, true);
+  return metaOpenInternal(pVnode, ppMeta, metaDir, rollback, true, true);
 }
 
 void vnodeGetMetaPath(SVnode *pVnode, const char *metaDir, char *fname) {
   vnodeGetPrimaryPath(pVnode, false, fname, TSDB_PATH_LEN);
   int32_t offset = strlen(fname);
   snprintf(fname + offset, TSDB_PATH_LEN - offset - 1, "%s%s", TD_DIRSEP, metaDir);
+}
+
+// Open the meta in metaDir and hand it back to the caller. Used by "compact ... meta_only" to make sure the rebuilt
+// meta can be read back before it replaces the live one: the caller keeps this SMeta and adopts its storage once the
+// directories are swapped, so nothing has to be opened after the old meta is closed. A missing directory is an error
+// here (an open would create it and succeed on an empty meta), and nothing in metaDir is removed or reset.
+int32_t metaOpenCompacted(SVnode *pVnode, SMeta **ppMeta) {
+  char path[TSDB_PATH_LEN] = {0};
+  vnodeGetMetaPath(pVnode, VNODE_META_TMP_DIR, path);
+  if (!taosCheckExistFile(path)) {
+    metaError("vgId:%d, %s failed since meta dir %s is missing", TD_VID(pVnode), __func__, path);
+    TAOS_RETURN(TSDB_CODE_FILE_CORRUPTED);
+  }
+
+  int32_t code = metaOpenInternal(pVnode, ppMeta, VNODE_META_TMP_DIR, 0, true, false);
+  if (code) {
+    metaError("vgId:%d, %s failed to open %s since %s", TD_VID(pVnode), __func__, path, tstrerror(code));
+    TAOS_RETURN(code);
+  }
+  return 0;
 }
 
 static bool metaShouldForceRepair(SVnode *pVnode, EDmRepairStrategy *pStrategy) {
@@ -1003,7 +1026,7 @@ int32_t metaOpen(SVnode *pVnode, SMeta **ppMeta, int8_t rollback) {
   // Repair reads the source metadata directly. Its derived index may itself need repair.
   EDmRepairStrategy strategy = DM_REPAIR_STRATEGY_META_FROM_UID;
   bool repair = metaShouldForceRepair(pVnode, &strategy);
-  code = metaOpenInternal(pVnode, ppMeta, VNODE_META_DIR, rollback, !repair);
+  code = metaOpenInternal(pVnode, ppMeta, VNODE_META_DIR, rollback, !repair, true);
   if (code) {
     metaError("vgId:%d, %s failed at %s:%d since %s", TD_VID(pVnode), __func__, __FILE__, __LINE__, tstrerror(code));
     TAOS_RETURN(code);
@@ -1116,6 +1139,114 @@ static void metaCleanup(SMeta **ppMeta) {
     taosHashCleanup(pMeta->uidNameHash);
     taosMemoryFreeClear(*ppMeta);
   }
+}
+
+// The block kept across a storage swap must hold exactly pCache, vtableGen and tableEntryGen, in this order: a field
+// added in between would silently survive the swap, a field moved out of it would be overwritten. Compile-time check.
+// Spelled with a fallback because this file is also built with MSVC on Windows, whose C compiler does not support
+// _Static_assert; GCC/Clang accept it as an extension in gnu99, the C standard used by this project.
+#if defined(__GNUC__) || defined(__clang__)
+_Static_assert(offsetof(SMeta, vtableGen) == offsetof(SMeta, pCache) + sizeof(void *) &&
+                   offsetof(SMeta, tableEntryGen) == offsetof(SMeta, vtableGen) + sizeof(int64_t) &&
+                   offsetof(SMeta, uidSuidHash) == offsetof(SMeta, tableEntryGen) + sizeof(int64_t),
+               "SMeta layout changed: review metaStorageFields()");
+#else
+// The negative-size array fails to compile when the layout drifts.
+typedef char metaStorageLayoutCheck[(offsetof(SMeta, vtableGen) == offsetof(SMeta, pCache) + sizeof(void *) &&
+                                     offsetof(SMeta, tableEntryGen) == offsetof(SMeta, vtableGen) + sizeof(int64_t) &&
+                                     offsetof(SMeta, uidSuidHash) == offsetof(SMeta, tableEntryGen) + sizeof(int64_t))
+                                        ? 1
+                                        : -1];
+#endif
+
+// Fields that are replaced when the storage of a live SMeta is swapped: everything from 'changed' on, except the block
+// [pCache, uidSuidHash) which holds pCache, vtableGen and tableEntryGen.
+// - lock, path and pVnode sit in front of 'changed', and pCache is skipped, because readers reach them without
+//   pMeta->lock (cache entry points, TD_VID(pMeta->pVnode), logging). They must never be seen as NULL, not even for the
+//   moment between a memset and a restore.
+// - vtableGen and tableEntryGen are generation stamps read lock-free (atomic) by stream readers and compared for
+//   equality. They must keep growing across the swap: resetting them would let an old stamp match again (ABA) and keep
+//   a stale cache alive, and overwriting them with memcpy would race with the atomic readers. metaReplaceStorage()
+//   bumps them instead, which invalidates every cache taken before the swap.
+// pSrc == NULL zeroes the fields, otherwise they are copied from pSrc.
+static void metaStorageFields(SMeta *pDst, const SMeta *pSrc) {
+  const size_t kBegin = offsetof(SMeta, changed);
+  const size_t kKeepBegin = offsetof(SMeta, pCache);
+  const size_t kKeepEnd = offsetof(SMeta, uidSuidHash);
+  if (pSrc == NULL) {
+    memset((char *)pDst + kBegin, 0, kKeepBegin - kBegin);
+    memset((char *)pDst + kKeepEnd, 0, sizeof(SMeta) - kKeepEnd);
+  } else {
+    memcpy((char *)pDst + kBegin, (const char *)pSrc + kBegin, kKeepBegin - kBegin);
+    memcpy((char *)pDst + kKeepEnd, (const char *)pSrc + kKeepEnd, sizeof(SMeta) - kKeepEnd);
+  }
+}
+
+// Close the storage of a live SMeta but keep the SMeta object, its lock, pVnode and path. The caller must hold the write
+// lock of pMeta->lock (taken with metaWLock) and has to call metaReplaceStorage() before releasing it. Unlike
+// metaCleanup() this must not call metaAbort(): that goes through metaCacheClear() which takes the same lock again.
+void metaCloseStorage(SMeta *pMeta) {
+  if (pMeta == NULL) return;
+  metaInfo("vgId:%d meta close storage in place, path:%s", TD_VID(pMeta->pVnode), pMeta->path);
+  if (pMeta->pEnv && pMeta->txn) {
+    tdbAbort(pMeta->pEnv, pMeta->txn);
+    pMeta->txn = NULL;
+  }
+  // The cache container and the locks inside it are reached by readers without pMeta->lock, so they must outlive the
+  // swap: only its content is dropped, it is destroyed by metaClose() when the vnode closes.
+  if (pMeta->pCache) metaCacheReset(pMeta);
+  if (pMeta->pTxnIdx) tdbTbClose(pMeta->pTxnIdx);
+  if (pMeta->pTxnMeta) tdbTbClose(pMeta->pTxnMeta);
+  if (pMeta->pStreamDb) tdbTbClose(pMeta->pStreamDb);
+  if (pMeta->pNcolIdx) tdbTbClose(pMeta->pNcolIdx);
+  if (pMeta->pBtimeIdx) tdbTbClose(pMeta->pBtimeIdx);
+  if (pMeta->pSmaIdx) tdbTbClose(pMeta->pSmaIdx);
+  if (pMeta->pTtlMgr) ttlMgrClose(pMeta->pTtlMgr);
+  if (pMeta->pTagIvtIdx) indexClose(pMeta->pTagIvtIdx);
+  if (pMeta->pTagIdx) tdbTbClose(pMeta->pTagIdx);
+  if (pMeta->pCtbIdx) tdbTbClose(pMeta->pCtbIdx);
+  if (pMeta->pSuidIdx) tdbTbClose(pMeta->pSuidIdx);
+  if (pMeta->pNameIdx) tdbTbClose(pMeta->pNameIdx);
+  if (pMeta->pUidIdx) tdbTbClose(pMeta->pUidIdx);
+  if (pMeta->pSkmDb) tdbTbClose(pMeta->pSkmDb);
+  if (pMeta->pSkmExtDb) tdbTbClose(pMeta->pSkmExtDb);
+  if (pMeta->pTbDb) tdbTbClose(pMeta->pTbDb);
+  if (pMeta->pEnv) tdbClose(pMeta->pEnv);
+  taosHashCleanup(pMeta->uidSuidHash);
+  taosHashCleanup(pMeta->uidNameHash);
+
+  // leave no dangling internal pointer behind; lock, pVnode, path, pCache and the generation stamps are never touched,
+  // so readers that reach them without pMeta->lock never see NULL or a stamp going backwards
+  metaStorageFields(pMeta, NULL);
+}
+
+// Move the storage of pSrc into the live SMeta and free the empty shell of pSrc. pSrc must be an SMeta opened by
+// metaOpenImpl()/metaOpenCompacted() and the caller must have closed the storage of pMeta with metaCloseStorage().
+// Nothing here does I/O and nothing can fail, which is what makes the swap of a compacted meta atomic.
+void metaReplaceStorage(SMeta *pMeta, SMeta *pSrc) {
+  // move the opened storage into the live object. lock, path, pVnode, pCache and the generation stamps are not copied
+  // (see metaStorageFields()): readers may reach them without pMeta->lock, so they are never rewritten.
+  metaStorageFields(pMeta, pSrc);
+
+  // Every table entry may have changed under the readers' feet, so invalidate whatever was cached against the old
+  // storage: the stamps only ever grow, a reader holding an old stamp sees a mismatch and rebuilds.
+  (void)atomic_add_fetch_64(&pMeta->tableEntryGen, 1);
+  (void)atomic_add_fetch_64(&pMeta->vtableGen, 1);
+
+  // The live cache container stays (readers hold pointers into it). Its content belongs to the old storage, so
+  // drop it. If there was no live cache (should not happen), adopt the one opened by the temporary object.
+  if (pMeta->pCache != NULL) {
+    metaCacheReset(pMeta);
+    metaCacheClose(pSrc);  // frees the fresh cache of the temporary object, pSrc->pCache is cleared by it
+  } else {
+    pMeta->pCache = pSrc->pCache;
+    pSrc->pCache = NULL;
+  }
+
+  // free only the empty shell, its storage now belongs to pMeta
+  metaDestroyLock(pSrc);
+  taosMemoryFree(pSrc);
+  metaInfo("vgId:%d meta storage replaced in place, path:%s", TD_VID(pMeta->pVnode), pMeta->path);
 }
 
 static int tbDbKeyCmpr(const void *pKey1, int kLen1, const void *pKey2, int kLen2) {

@@ -244,3 +244,56 @@ TEST(SyncSnapshotPrepData, TlvHeaderMustMatchPayload) {
   memcpy(buf + 1, &head, sizeof(head));
   EXPECT_EQ(0, syncSnapCheckPrepData(buf + 1, sizeof(SSyncTLV) + 8));
 }
+
+// Write gate around compact meta_only: the disableWrite check of vnodeProcessWriteMsg and the early exit of the
+// snapshot writer while a meta compact holds disableWrite. The SVnode is built by hand: every path checked here
+// returns before it touches pMeta, pTsdb or the sync module.
+namespace {
+
+class VnodeMetaCompactGateTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    pVnode = (SVnode *)taosMemoryCalloc(1, sizeof(SVnode));
+    ASSERT_NE(nullptr, pVnode);
+    pVnode->config.vgId = 2;
+    ASSERT_EQ(0, taosThreadMutexInit(&pVnode->mutex, nullptr));
+    ASSERT_EQ(0, taosThreadRwlockInit(&pVnode->metaRWLock, nullptr));
+  }
+
+  void TearDown() override {
+    (void)taosThreadRwlockDestroy(&pVnode->metaRWLock);
+    (void)taosThreadMutexDestroy(&pVnode->mutex);
+    taosMemoryFree(pVnode);
+  }
+
+  int32_t writing() { return atomic_load_32(&pVnode->writing); }
+
+  SVnode *pVnode = nullptr;
+};
+
+}  // namespace
+
+TEST_F(VnodeMetaCompactGateTest, WriteRetriedWhileMetaIsReplaced) {
+  pVnode->disableWrite = true;
+  pVnode->metaCompacting = true;
+
+  SRpcMsg msg = {};
+  SRpcMsg rsp = {};
+  // retryable: the caller loops on exactly this code, and nothing is counted as in flight
+  EXPECT_EQ(TSDB_CODE_VND_WRITE_DISABLED, vnodeProcessWriteMsg(pVnode, &msg, 1, &rsp));
+  EXPECT_EQ(0, writing());
+}
+
+// The snapshot writer is opened in the vnode-sync thread: it must refuse at once while a meta compact runs, not wait
+// (a wait would stall every other sync message of the vnode). Not closing, so a wait would hang this test.
+TEST_F(VnodeMetaCompactGateTest, SnapWriterOpenRefusedAtOnceWhileMetaCompact) {
+  pVnode->disableWrite = true;
+  pVnode->metaCompacting = true;
+
+  SSnapshotParam param = {};
+  SVSnapWriter  *pWriter = (SVSnapWriter *)0x1;
+  EXPECT_EQ(TSDB_CODE_VND_WRITE_DISABLED, vnodeSnapWriterOpen(pVnode, &param, &pWriter));
+  EXPECT_EQ(nullptr, pWriter);
+  EXPECT_TRUE(pVnode->disableWrite);  // belongs to the meta compact, the writer must not clear it
+  EXPECT_TRUE(pVnode->metaCompacting);
+}

@@ -5131,6 +5131,10 @@ static int32_t metaGetChildUidsByTagCond(SMeta *pMeta, tb_uid_t suid, SNode *pTa
         .metaFilterCreateTime = metaFilterCreateTime,
         .metaFilterTableName = metaFilterTableName,
         .metaFilterTtl = metaFilterTtl,
+        // Search the JSON tag index under the meta read lock: the caller does not hold pMeta->lock here, and a
+        // concurrent "compact ... meta_only" could close and reopen pMeta->pTagIvtIdx, so the pointer taken above
+        // (metaArg.ivtIdx) must not be searched directly.
+        .metaJsonIndexSearch = metaJsonIndexSearch,
     };
 
     SIdxFltStatus idxStatus = SFLT_NOT_INDEX;
