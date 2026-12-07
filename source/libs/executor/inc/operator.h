@@ -131,6 +131,8 @@ int32_t createTagScanOperatorInfo(SReadHandle* pReadHandle, STagScanPhysiNode* p
 int32_t createTagRefSourceOperatorInfo(STagRefSourcePhysiNode* pTagRefSourceNode, SReadHandle* pReadHandle, STableListInfo* pTableListInfo, bool remoteResolve, SExecTaskInfo* pTaskInfo, SOperatorInfo** pInfo);
 
 int32_t createSysTableScanOperatorInfo(void* readHandle, SSystemTableScanPhysiNode* pScanPhyNode, STableListInfo* pTableListInfo, const char* pUser, SExecTaskInfo* pTaskInfo, SOperatorInfo** pInfo);
+void reportStreamAlignMissingSource(SExecTaskInfo* task, const char* virtualColName, const char* dbName,
+                                    const char* tbName, const char* colName);
 
 int32_t createTableCountScanOperatorInfo(SReadHandle* handle, STableCountScanPhysiNode* pNode, SExecTaskInfo* pTaskInfo, SOperatorInfo** pInfo);
 

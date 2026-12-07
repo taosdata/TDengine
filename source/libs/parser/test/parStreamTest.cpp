@@ -17621,7 +17621,7 @@ TEST_F(TimeAlignTriggerContract, RejectsExpandedViewTrigger) {
 }
 #endif
 
-TEST_F(TimeAlignTriggerContract, RejectsExternalAndMixedOrigins) {
+TEST_F(TimeAlignTriggerContract, DefersVirtualMappingsAndRejectsDirectExternalInput) {
   AsyncFlagGuard asyncGuard(false);
   registerTables();
   for (int externalCount : {1, 3}) {
@@ -17636,7 +17636,8 @@ TEST_F(TimeAlignTriggerContract, RejectsExternalAndMixedOrigins) {
       tstrncpy(refs[i].refColName, "v", sizeof(refs[i].refColName));
     }
     g_mockCatalogService->setTableRefs("stream_triggerdb", "align_vn", refs, {});
-    run(sql("interval(1s)"), TSDB_CODE_STREAM_INVALID_TRIGGER);
+    run(sql("interval(1s)", "align_vn", "'a:PREV:_a'", "",
+            "select _twstart as ts, count(*) as n from stream_triggerdb.align_src_a"));
   }
 #ifdef TD_ENTERPRISE
   FederatedFlagGuard federatedGuard(true);
@@ -17649,12 +17650,14 @@ TEST_F(TimeAlignTriggerContract, RejectsExternalAndMixedOrigins) {
 #endif
 }
 
-TEST_F(TimeAlignTriggerContract, RejectsExternalVirtualSuperTable) {
+TEST_F(TimeAlignTriggerContract, DefersVirtualSuperTableMappings) {
   AsyncFlagGuard asyncGuard(false);
   registerTables();
   g_mockCatalogService->setVstbExternalSource("ext_mysql");
-  run(sql("interval(1s)", "align_vs"), TSDB_CODE_STREAM_INVALID_TRIGGER);
-  runAsyncOnly(sql("interval(1s)", "align_vs"), TSDB_CODE_STREAM_INVALID_TRIGGER);
+  const auto statement = sql("interval(1s)", "align_vs", "'a:PREV:_a'", "",
+                             "select _twstart as ts, count(*) as n from stream_triggerdb.align_src_a");
+  run(statement);
+  runAsyncOnly(statement);
   g_mockCatalogService->setVstbExternalSource("");
 }
 
@@ -17760,6 +17763,147 @@ TEST_F(TimeAlignTriggerContract, WideRuleListPreservesSchemaOrderAndTypes) {
     }
   });
   run(sql("state_window(c0_p)", tableName, "'" + rules + "'"));
+}
+
+TEST_F(TimeAlignTriggerContract, LooksUpMissingWidthSourceOncePerTranslation) {
+  AsyncFlagGuard asyncGuard(false);
+  registerTables();
+  auto& table =
+      g_mockCatalogService->createTableBuilder("stream_triggerdb", "align_width_missing", TSDB_VIRTUAL_NORMAL_TABLE, 4);
+  table.setVgid(2).addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP);
+  std::vector<SColRef> refs(3);
+  for (int i = 0; i < 3; ++i) {
+    table.addColumn("v" + std::to_string(i), TSDB_DATA_TYPE_BINARY, 12);
+    refs[i].hasRef = true;
+    refs[i].id = i + 2;
+    tstrncpy(refs[i].refDbName, "stream_triggerdb", sizeof(refs[i].refDbName));
+    tstrncpy(refs[i].refTableName, "align_src_a", sizeof(refs[i].refTableName));
+    tstrncpy(refs[i].refColName, "v", sizeof(refs[i].refColName));
+  }
+  table.done();
+  g_mockCatalogService->setTableRefs("stream_triggerdb", "align_width_missing", refs, {});
+  static int widthLookups;
+  widthLookups = 0;
+  catalogStub.set(
+      catalogGetTableMeta, +[](SCatalog*, SRequestConnInfo*, const SName* name, STableMeta** meta) {
+        if (strcmp(name->tname, "align_src_a") == 0) {
+          ++widthLookups;
+          return TSDB_CODE_PAR_TABLE_NOT_EXIST;
+        }
+        return g_mockCatalogService->catalogGetTableMeta(name, meta);
+      });
+  runAsyncOnly(sql("count_window(1)", "align_width_missing", "true, 'v0:PREV:_p'", "",
+                   "select _twstart as ts, count(*) as n from stream_triggerdb.align_src_b"));
+  EXPECT_EQ(2, widthLookups);  // One lookup in each of the two translations run by runAsyncOnly.
+}
+
+static SColRef alignRef(col_id_t id, const char* db, const char* table, const char* column) {
+  SColRef ref{};
+  ref.hasRef = true;
+  ref.id = id;
+  tstrncpy(ref.refDbName, db, sizeof(ref.refDbName));
+  tstrncpy(ref.refTableName, table, sizeof(ref.refTableName));
+  tstrncpy(ref.refColName, column, sizeof(ref.refColName));
+  return ref;
+}
+
+TEST_F(TimeAlignTriggerContract, DeduplicatesMissingDatabaseRoutes) {
+  AsyncFlagGuard asyncGuard(false);
+  registerTables();
+  g_mockCatalogService->setTableRefs("stream_triggerdb", "align_vn",
+                                     {alignRef(2, "dropped_db", "old_a", "v"), alignRef(3, "dropped_db", "old_b", "v"),
+                                      alignRef(4, "stream_triggerdb", "align_src_b", "v")},
+                                     {});
+  static int missingRoutes;
+  missingRoutes = 0;
+  catalogStub.set(
+      catalogGetTableHashVgroup, +[](SCatalog*, SRequestConnInfo*, const SName* name, SVgroupInfo* vg) {
+        if (strcmp(name->dbname, "dropped_db") == 0) {
+          ++missingRoutes;
+          return TSDB_CODE_MND_DB_NOT_EXIST;
+        }
+        if (strcmp(name->tname, "align_src_b") == 0) {
+          vg->vgId = 12;
+          return TSDB_CODE_SUCCESS;
+        }
+        return g_mockCatalogService->catalogGetTableHashVgroup(name, vg);
+      });
+  setCheckDdlFunc([](const SQuery* query, ParserStage) {
+    SCMCreateStreamReq                                                 req{};
+    unique_ptr<SCMCreateStreamReq, decltype(&tFreeSCMCreateStreamReq)> guard(&req, tFreeSCMCreateStreamReq);
+    ASSERT_EQ(0, tDeserializeSCMCreateStreamReq(query->pCmdMsg->pMsg, query->pCmdMsg->msgLen, &req));
+    bool hasHealthyRoute = false;
+    for (int i = 0; i < taosArrayGetSize(req.calcScanPlanList); ++i) {
+      const auto* scan = static_cast<const SStreamCalcScan*>(taosArrayGet(req.calcScanPlanList, i));
+      for (int j = 0; j < taosArrayGetSize(scan->vgList); ++j) {
+        if (*static_cast<const int32_t*>(taosArrayGet(scan->vgList, j)) == 12) hasHealthyRoute = true;
+      }
+    }
+    EXPECT_TRUE(hasHealthyRoute);
+  });
+  runAsyncOnly(
+      "create stream stream_streamdb.s_align interval(10s) from stream_triggerdb.align_src_a "
+      "into stream_outdb.stream_out as select _twstart as ts, max(c_p) as v "
+      "from table(time_align(table stream_triggerdb.align_vn, false, 'c:PREV:_p'))");
+  EXPECT_EQ(2, missingRoutes);  // One lookup in each translation run by runAsyncOnly.
+}
+
+TEST_F(TimeAlignTriggerContract, DeduplicatesMissingTagTables) {
+  AsyncFlagGuard asyncGuard(false);
+  registerTables();
+  std::vector<SColRef> tags{alignRef(3, "stream_triggerdb", "old_tags", "x"),
+                            alignRef(4, "stream_triggerdb", "old_tags", "y")};
+  SRefColInfo          vstTags[2]{};
+  for (int i = 0; i < 2; ++i) {
+    vstTags[i].colId = tags[i].id;
+    tstrncpy(vstTags[i].refDbName, tags[i].refDbName, sizeof(vstTags[i].refDbName));
+    tstrncpy(vstTags[i].refTableName, tags[i].refTableName, sizeof(vstTags[i].refTableName));
+    tstrncpy(vstTags[i].refColName, tags[i].refColName, sizeof(vstTags[i].refColName));
+  }
+  SVStbRefDbsRsp rsp{};
+  rsp.numOfTagRefs = 2;
+  rsp.pTagRefCols = vstTags;
+  unique_ptr<SArray, decltype(&taosArrayDestroy)> refs(taosArrayInit(1, sizeof(rsp)), taosArrayDestroy);
+  ASSERT_NE(nullptr, refs);
+  ASSERT_NE(nullptr, taosArrayPush(refs.get(), &rsp));
+  static SArray* vstRefs;
+  vstRefs = refs.get();
+  catalogStub.set(
+      getVStbRefDbsFromCache, +[](SParseMetaCache*, const SName* name, SArray** out) {
+        *out = strcmp(name->tname, "tag_dedup_vs") == 0 ? vstRefs : nullptr;
+        return TSDB_CODE_SUCCESS;
+      });
+  static int missingTables;
+  catalogStub.set(
+      catalogGetTableMeta, +[](SCatalog*, SRequestConnInfo*, const SName* name, STableMeta** meta) {
+        if (strcmp(name->tname, "old_tags") == 0) {
+          ++missingTables;
+          return TSDB_CODE_PAR_TABLE_NOT_EXIST;
+        }
+        return g_mockCatalogService->catalogGetTableMeta(name, meta);
+      });
+  for (bool super : {false, true}) {
+    const char* name = super ? "tag_dedup_vs" : "tag_dedup_vn";
+    SCOPED_TRACE(name);
+    g_mockCatalogService
+        ->createTableBuilder("stream_triggerdb", name, super ? TSDB_SUPER_TABLE : TSDB_VIRTUAL_NORMAL_TABLE, 2, 2)
+        .setVgid(2)
+        .setVirtualSuperTable(super)
+        .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+        .addColumn("a", TSDB_DATA_TYPE_INT)
+        .addTag("one", TSDB_DATA_TYPE_INT)
+        .addTag("two", TSDB_DATA_TYPE_INT)
+        .done();
+    if (!super)
+      g_mockCatalogService->setTableRefs("stream_triggerdb", name,
+                                         {alignRef(2, "stream_triggerdb", "align_src_b", "v")}, tags);
+    missingTables = 0;
+    runAsyncOnly(std::string("create stream stream_streamdb.s_align interval(10s) from stream_triggerdb.align_src_a "
+                             "into stream_outdb.stream_out as select _twstart as ts, max(a_p) as v "
+                             "from table(time_align(table stream_triggerdb.") +
+                 name + ", false, 'a:PREV:_p'))");
+    EXPECT_EQ(2, missingTables);  // One lookup in each translation run by runAsyncOnly.
+  }
 }
 
 TEST_F(TimeAlignTriggerContract, WideFlatVariableColumnsResolvePhysicalWidths) {
@@ -18002,8 +18146,8 @@ TEST_F(TimeAlignTriggerContract, NonLeafPlaceholderBindsTriggerChildInEachLeafSc
   run(statement);
   runAsyncOnly(statement);
   g_mockCatalogService->setVstbExternalSource("ext_mysql");
-  run(statement, TSDB_CODE_STREAM_INVALID_TRIGGER);
-  runAsyncOnly(statement, TSDB_CODE_STREAM_INVALID_TRIGGER);
+  run(statement);
+  runAsyncOnly(statement);
   g_mockCatalogService->setVstbExternalSource("");
 }
 

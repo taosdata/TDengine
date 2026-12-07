@@ -37,7 +37,9 @@
 #include "dynqueryctrl.h"
 #include "ttime.h"
 
-#define DYN_COL_REF_NAME_LEN (TSDB_EXT_SOURCE_NAME_LEN + TSDB_DB_NAME_LEN + TSDB_TABLE_NAME_LEN + TSDB_COL_NAME_LEN + 4)
+#define DYN_COL_REF_NAME_LEN                                                                        \
+  (TSDB_EXT_SOURCE_NAME_LEN + TSDB_DB_NAME_LEN + TSDB_EXT_SOURCE_SCHEMA_LEN + TSDB_TABLE_NAME_LEN + \
+   TSDB_COL_NAME_LEN + 4)
 
 // Upper bound for the vtable redeploy chain (heartbeat -> mnode deploy ->
 // response -> addedVgInfo). Beyond this deadline the calc fails with an
@@ -75,6 +77,7 @@ struct SDynVtbRefResolveCtx {
 
 typedef struct SDynRefKey {
   char colRef[DYN_COL_REF_NAME_LEN];
+  const char* virtualColName;  // borrowed from the root metadata or scan plan during aligned stream resolution
 } SDynRefKey;
 
 typedef struct SDynRefEdge {
@@ -3465,6 +3468,34 @@ static void cacheResolvedTags(SVtbScanDynCtrlInfo* pVtbScan, uint64_t uid, SArra
   }
 }
 
+static bool isStreamAlignVtbScan(const SOperatorInfo* pOperator) {
+  const SDynQueryCtrlOperatorInfo* info = pOperator->info;
+  const SDynQueryCtrlPhysiNode*    plan = pOperator->pPhyNode;
+  return info->qType == DYN_QTYPE_VTB_SCAN && plan && plan->vtbScan.numValueCols > 0;
+}
+
+static const char* streamAlignVirtualColumnName(const SOperatorInfo* pOperator, const SColRefInfo* ref) {
+  if (ref->colName && ref->colName[0]) return ref->colName;
+  // The stored tag binding carries its virtual colId, but not the virtual tag name.
+  const SDynQueryCtrlPhysiNode* plan = pOperator->pPhyNode;
+  SNode*                        node = NULL;
+  FOREACH(node, plan->vtbScan.pScanCols) {
+    const SColumnNode* col = (const SColumnNode*)node;
+    if (col->colType == COLUMN_TYPE_TAG && col->colId == ref->colId && !col->isAlignOut && col->colName[0]) {
+      return col->colName;
+    }
+  }
+  return NULL;
+}
+
+static int32_t rejectStreamAlignExternalRef(SOperatorInfo* pOperator, const char* virtualColName, const char* ref) {
+  SExecTaskInfo* task = pOperator->pTaskInfo;
+  tsnprintf(task->extErrMsg, sizeof(task->extErrMsg),
+            "Stream TIME_ALIGN virtual column %s references external source %s", virtualColName, ref);
+  qError("%s, %s", GET_TASKID(task), task->extErrMsg);
+  return TSDB_CODE_STREAM_INVALID_QUERY;
+}
+
 // Follow the tag-ref chain for a single TagRef column until reaching a physical table,
 // then extract the terminal tag value into ppResolvedTags.
 static int32_t resolveOneTagRefChain(SOperatorInfo* pOperator, SVtbScanDynCtrlInfo* pVtbScan,
@@ -3474,6 +3505,10 @@ static int32_t resolveOneTagRefChain(SOperatorInfo* pOperator, SVtbScanDynCtrlIn
   char*    refTbName = NULL;
   char*    refColName = NULL;
 
+  bool alignedCalc = isStreamAlignVtbScan(pOperator);
+  if (alignedCalc && dynIsExternalColRefName(pKV->colrefName)) {
+    return rejectStreamAlignExternalRef(pOperator, streamAlignVirtualColumnName(pOperator, pKV), pKV->colrefName);
+  }
   code = extractColRefName(pKV->colrefName, &refDbName, &refTbName, &refColName);
   if (code != TSDB_CODE_SUCCESS) goto _cleanup;
 
@@ -3499,34 +3534,49 @@ static int32_t resolveOneTagRefChain(SOperatorInfo* pOperator, SVtbScanDynCtrlIn
       goto _cleanup;
     }
 
-    // Check if the referenced tag is itself a tag-ref (chain continues)
-    bool chainContinues = false;
-    if (pCfgRsp->pTagRefs != NULL && pCfgRsp->numOfTagRefs > 0 && pCfgRsp->pSchemas != NULL) {
-      col_id_t refTagColId = -1;
+    const SSchema* pTagSchema = NULL;
+    if (pCfgRsp->pSchemas != NULL) {
       for (int32_t tagIdx = 0; tagIdx < pCfgRsp->numOfTags; ++tagIdx) {
         SSchema* pSchema = &pCfgRsp->pSchemas[pCfgRsp->numOfColumns + tagIdx];
         if (0 == strcmp(pSchema->name, refColName)) {
-          refTagColId = pSchema->colId;
+          pTagSchema = pSchema;
           break;
         }
       }
-      if (refTagColId >= 0) {
-        for (int32_t t = 0; t < pCfgRsp->numOfTagRefs; ++t) {
-          SColRef* pChainRef = &pCfgRsp->pTagRefs[t];
-          if (pChainRef->hasRef && pChainRef->id == refTagColId) {
-            taosMemoryFree(refDbName);
-            taosMemoryFree(refTbName);
-            taosMemoryFree(refColName);
-            refDbName = taosStrdup(pChainRef->refDbName);
-            refTbName = taosStrdup(pChainRef->refTableName);
-            refColName = taosStrdup(pChainRef->refColName);
-            if (!refDbName || !refTbName || !refColName) {
-              code = terrno;
-              goto _cleanup;
-            }
-            chainContinues = true;
-            break;
+    }
+    if (pTagSchema == NULL) {
+      if (alignedCalc) {
+        reportStreamAlignMissingSource(pOperator->pTaskInfo, streamAlignVirtualColumnName(pOperator, pKV), refDbName,
+                                       refTbName, refColName);
+        code = TSDB_CODE_VTABLE_SRC_COL_NOT_FOUND;
+      }
+      goto _cleanup;
+    }
+
+    // Check if the referenced tag is itself a tag-ref (chain continues)
+    bool chainContinues = false;
+    if (pCfgRsp->pTagRefs != NULL) {
+      for (int32_t t = 0; t < pCfgRsp->numOfTagRefs; ++t) {
+        SColRef* pChainRef = &pCfgRsp->pTagRefs[t];
+        if (pChainRef->hasRef && pChainRef->id == pTagSchema->colId) {
+          if (alignedCalc && (pChainRef->refType == 1 || pChainRef->refSourceName[0])) {
+            // Tag values use a second metadata read. A rebind may have changed this hop since the sys scan.
+            code = rejectStreamAlignExternalRef(pOperator, streamAlignVirtualColumnName(pOperator, pKV),
+                                                pChainRef->refSourceName);
+            goto _cleanup;
           }
+          taosMemoryFree(refDbName);
+          taosMemoryFree(refTbName);
+          taosMemoryFree(refColName);
+          refDbName = taosStrdup(pChainRef->refDbName);
+          refTbName = taosStrdup(pChainRef->refTableName);
+          refColName = taosStrdup(pChainRef->refColName);
+          if (!refDbName || !refTbName || !refColName) {
+            code = terrno;
+            goto _cleanup;
+          }
+          chainContinues = true;
+          break;
         }
       }
     }
@@ -3536,32 +3586,26 @@ static int32_t resolveOneTagRefChain(SOperatorInfo* pOperator, SVtbScanDynCtrlIn
     }
 
     // Terminal: extract the tag value
-    if (pCfgRsp->pTags != NULL && pCfgRsp->pSchemas != NULL) {
-      const SSchema* pTagSchema = NULL;
-      for (int32_t tagIdx = 0; tagIdx < pCfgRsp->numOfTags; ++tagIdx) {
-        SSchema* pSchema = &pCfgRsp->pSchemas[pCfgRsp->numOfColumns + tagIdx];
-        if (0 == strcmp(pSchema->name, refColName)) {
-          pTagSchema = pSchema;
-          break;
-        }
-      }
-
-      if (pTagSchema != NULL) {
+    if (pCfgRsp->pTags != NULL) {
+      if (*ppResolvedTags == NULL) {
+        *ppResolvedTags = taosArrayInit(taosArrayGetSize(pColRefInfo), sizeof(STagVal));
         if (*ppResolvedTags == NULL) {
-          *ppResolvedTags = taosArrayInit(taosArrayGetSize(pColRefInfo), sizeof(STagVal));
-          if (*ppResolvedTags == NULL) {
-            code = terrno;
-            goto _cleanup;
-          }
+          code = terrno;
+          goto _cleanup;
         }
-        code = appendResolvedTagVal(*ppResolvedTags, pKV->colId, pTagSchema, (const STag*)pCfgRsp->pTags);
       }
+      code = appendResolvedTagVal(*ppResolvedTags, pKV->colId, pTagSchema, (const STag*)pCfgRsp->pTags);
     }
 
     break;
   }
 
 _cleanup:
+  if (alignedCalc && (code == TSDB_CODE_MND_DB_NOT_EXIST || code == TSDB_CODE_TDB_TABLE_NOT_EXIST ||
+                      code == TSDB_CODE_PAR_TABLE_NOT_EXIST)) {
+    reportStreamAlignMissingSource(pOperator->pTaskInfo, streamAlignVirtualColumnName(pOperator, pKV), refDbName,
+                                   refTbName, NULL);
+  }
   taosMemoryFree(refDbName);
   taosMemoryFree(refTbName);
   taosMemoryFree(refColName);
@@ -3922,11 +3966,12 @@ static void destroySysScanReqArray(void* info) {
  *
  * @param pOperator dyn operator context
  * @param colRef    referenced column name in db.table.col format
+ * @param virtualColName root column of the aligned calculation, if any
  * @param pVgId     output vgroup id
  *
  * @return TSDB_CODE_SUCCESS on success, otherwise an error code
  */
-static int32_t dynGetRefVgId(SOperatorInfo* pOperator, const char* colRef, int32_t* pVgId) {
+static int32_t dynGetRefVgId(SOperatorInfo* pOperator, const char* colRef, const char* virtualColName, int32_t* pVgId) {
   int32_t         code = TSDB_CODE_SUCCESS;
   int32_t         line = 0;
   SDBVgInfo*      dbVgInfo = NULL;
@@ -3944,6 +3989,9 @@ static int32_t dynGetRefVgId(SOperatorInfo* pOperator, const char* colRef, int32
   toName(((SDynQueryCtrlOperatorInfo*)pOperator->info)->vtbScan.acctId, dbName, tbName, &name);
 
   code = getDbVgInfo(pOperator, &name, &dbVgInfo);
+  if (virtualColName != NULL && code == TSDB_CODE_MND_DB_NOT_EXIST) {
+    reportStreamAlignMissingSource(pOperator->pTaskInfo, virtualColName, dbName, tbName, NULL);
+  }
   QUERY_CHECK_CODE(code, line, _return);
   code = tNameGetFullDbName(&name, dbFName);
   QUERY_CHECK_CODE(code, line, _return);
@@ -3978,11 +4026,12 @@ static int32_t buildSysTableScanOperatorParam(SOperatorParam** ppRes, SHashObj* 
   pSysScan = taosMemoryCalloc(1, sizeof(SSysTableScanOperatorParam));
   QUERY_CHECK_NULL(pSysScan, code, line, _return, terrno);
 
-  pReqs = taosArrayInit(taosHashGetSize(pReqByVg), sizeof(SSysTableScanVtbRefReq));
-  QUERY_CHECK_NULL(pReqs, code, line, _return, terrno);
-
   while ((pIter = taosHashIterate(pReqByVg, pIter)) != NULL) {
     SArray* pLocalReqs = *(SArray**)pIter;
+    if (pReqs == NULL) {
+      pReqs = taosArrayInit(taosHashGetSize(pReqByVg), pLocalReqs->elemSize);
+      QUERY_CHECK_NULL(pReqs, code, line, _return, terrno);
+    }
     for (int32_t i = 0; i < taosArrayGetSize(pLocalReqs); ++i) {
       SSysTableScanVtbRefReq* pReq = taosArrayGet(pLocalReqs, i);
       QUERY_CHECK_NULL(taosArrayPush(pReqs, pReq), code, line, _return, terrno);
@@ -4377,19 +4426,22 @@ _return:
  *
  * @return TSDB_CODE_SUCCESS on success, otherwise an error code
  */
-static int32_t dynAddSysScanReqToMap(SHashObj* pReqByVg, int32_t vgId, const char* colRef) {
+static int32_t dynAddSysScanReqToMap(SHashObj* pReqByVg, int32_t vgId, const SDynRefKey* pRef) {
   int32_t                  code = TSDB_CODE_SUCCESS;
   int32_t                  line = 0;
   SArray**                 ppReqs = (SArray**)taosHashGet(pReqByVg, &vgId, sizeof(vgId));
   SArray*                  pReqs = NULL;
-  SSysTableScanVtbRefReq   req = {.vgId = vgId};
+  SStreamVtbRefReq         lookup = {0};
+  SSysTableScanVtbRefReq*  req = &lookup.req;
+  const char*              colRef = pRef->colRef;
   SColRefNameView          refView = {0};
 
+  req->vgId = vgId;
   code = parseColRefNameView(colRef, &refView);
   QUERY_CHECK_CODE(code, line, _return);
 
   if (ppReqs == NULL) {
-    pReqs = taosArrayInit(1, sizeof(SSysTableScanVtbRefReq));
+    pReqs = taosArrayInit(1, pRef->virtualColName ? sizeof(lookup) : sizeof(*req));
     QUERY_CHECK_NULL(pReqs, code, line, _return, terrno);
     code = taosHashPut(pReqByVg, &vgId, sizeof(vgId), &pReqs, POINTER_BYTES);
     QUERY_CHECK_CODE(code, line, _return);
@@ -4397,10 +4449,11 @@ static int32_t dynAddSysScanReqToMap(SHashObj* pReqByVg, int32_t vgId, const cha
     QUERY_CHECK_NULL(ppReqs, code, line, _return, terrno);
   }
 
-  memcpy(req.dbName, refView.dbName, refView.dbNameLen);
-  memcpy(req.tbName, refView.tbName, refView.tbNameLen);
-  memcpy(req.colName, refView.colName, refView.colNameLen);
-  QUERY_CHECK_NULL(taosArrayPush(*ppReqs, &req), code, line, _return, terrno);
+  memcpy(req->dbName, refView.dbName, refView.dbNameLen);
+  memcpy(req->tbName, refView.tbName, refView.tbNameLen);
+  memcpy(req->colName, refView.colName, refView.colNameLen);
+  if (pRef->virtualColName) tstrncpy(lookup.virtualColName, pRef->virtualColName, sizeof(lookup.virtualColName));
+  QUERY_CHECK_NULL(taosArrayPush(*ppReqs, &lookup), code, line, _return, terrno);
   return code;
 
 _return:
@@ -4447,9 +4500,9 @@ static int32_t dynBuildSysScanLayerReqs(SOperatorInfo* pOperator, SDynVtbRefReso
 
       code = taosHashPut(pCtx->pSeenRef, pCurrentRef->colRef, strlen(pCurrentRef->colRef), &seen, sizeof(seen));
       QUERY_CHECK_CODE(code, line, _return);
-      code = dynGetRefVgId(pOperator, pCurrentRef->colRef, &vgId);
+      code = dynGetRefVgId(pOperator, pCurrentRef->colRef, pCurrentRef->virtualColName, &vgId);
       QUERY_CHECK_CODE(code, line, _return);
-      code = dynAddSysScanReqToMap(pCtx->pReqByVg, vgId, pCurrentRef->colRef);
+      code = dynAddSysScanReqToMap(pCtx->pReqByVg, vgId, pCurrentRef);
       QUERY_CHECK_CODE(code, line, _return);
     }
   }
@@ -4633,7 +4686,7 @@ static int32_t dynBuildResolvedColRefsFromEdgeMap(SOperatorInfo* pOperator, SHas
         continue;
       }
 
-      code = dynGetRefVgId(pOperator, currentRef, &vgId);
+      code = dynGetRefVgId(pOperator, currentRef, pRootRef->virtualColName, &vgId);
       QUERY_CHECK_CODE(code, line, _return);
       code = dynPutResolvedColRef(pVtbScan, pRootRef->colRef, currentRef, vgId, NULL);
       QUERY_CHECK_CODE(code, line, _return);
@@ -4703,8 +4756,15 @@ static int32_t dynResolvePendingColRefsLayerBySysScan(SOperatorInfo* pOperator, 
       code = taosHashPut(pEdgeMap, pCurrentRef->colRef, strlen(pCurrentRef->colRef), pEdge, sizeof(*pEdge));
       QUERY_CHECK_CODE(code, line, _return);
 
-      if (!dynIsExternalColRefName(pEdge->nextRef.colRef)) {
-        code = taosHashPut(pCtx->pNextPending, rootRef, keyLen, &pEdge->nextRef, sizeof(pEdge->nextRef));
+      if (dynIsExternalColRefName(pEdge->nextRef.colRef)) {
+        if (pCurrentRef->virtualColName) {
+          code = rejectStreamAlignExternalRef(pOperator, pCurrentRef->virtualColName, pEdge->nextRef.colRef);
+          QUERY_CHECK_CODE(code, line, _return);
+        }
+      } else {
+        SDynRefKey next = pEdge->nextRef;
+        next.virtualColName = pCurrentRef->virtualColName;
+        code = taosHashPut(pCtx->pNextPending, rootRef, keyLen, &next, sizeof(next));
         QUERY_CHECK_CODE(code, line, _return);
       }
     } else {
@@ -4809,23 +4869,30 @@ static int32_t dynResolveFinalColRef(SOperatorInfo* pOperator, const char* colRe
  * @param pOperator   dyn operator context
  * @param pPendingMap pending refs keyed by root ref, value current ref
  * @param pRootRefs   all root refs to be resolved
- * @param rootRef     root ref in db.table.col format
+ * @param pColRef     virtual column and its current root reference
  *
  * @return TSDB_CODE_SUCCESS on success, otherwise an error code
  */
 static int32_t dynAddPendingRootRef(SOperatorInfo* pOperator, SHashObj* pPendingMap, SArray* pRootRefs,
-                                    const char* rootRef) {
+                                    const SColRefInfo* pColRef) {
   int32_t                    code = TSDB_CODE_SUCCESS;
   int32_t                    line = 0;
   SDynQueryCtrlOperatorInfo* pInfo = pOperator->info;
   SDynRefKey                 pending = {0};
+  const char*                rootRef = pColRef->colrefName;
+  bool                       alignedCalc = isStreamAlignVtbScan(pOperator);
+  if ((alignedCalc || pColRef->refType == 0) && !colNeedScan(pOperator, pColRef->colId)) return TSDB_CODE_SUCCESS;
 
   if (rootRef == NULL) {
     return code;
   }
 
+  if (alignedCalc) {
+    pending.virtualColName = streamAlignVirtualColumnName(pOperator, pColRef);
+    QUERY_CHECK_NULL(pending.virtualColName, code, line, _return, TSDB_CODE_INVALID_MSG);
+  }
   if (dynIsExternalColRefName(rootRef)) {
-    return code;
+    return alignedCalc ? rejectStreamAlignExternalRef(pOperator, pending.virtualColName, rootRef) : TSDB_CODE_SUCCESS;
   }
 
   if (taosHashGet(pInfo->vtbScan.resolvedColRefMap, rootRef, strlen(rootRef)) != NULL ||
@@ -4876,11 +4943,7 @@ static int32_t dynResolveColRefArrayBySysScan(SOperatorInfo* pOperator, SOperato
     SColRefInfo* pColRef = taosArrayGet(pColRefInfo, i);
     QUERY_CHECK_NULL(pColRef, code, line, _return, terrno);
 
-    if (pColRef->refType == 0 && !colNeedScan(pOperator, pColRef->colId)) {
-      continue;
-    }
-
-    code = dynAddPendingRootRef(pOperator, pCtx->pPendingMap, pCtx->pRootRefs, pColRef->colrefName);
+    code = dynAddPendingRootRef(pOperator, pCtx->pPendingMap, pCtx->pRootRefs, pColRef);
     QUERY_CHECK_CODE(code, line, _return);
   }
 
@@ -4935,11 +4998,7 @@ static int32_t dynResolveChildTableRefsBySysScan(SOperatorInfo* pOperator, SOper
       SColRefInfo* pColRef = taosArrayGet(pColRefArray, j);
       QUERY_CHECK_NULL(pColRef, code, line, _return, terrno);
 
-      if (pColRef->refType == 0 && !colNeedScan(pOperator, pColRef->colId)) {
-        continue;
-      }
-
-      code = dynAddPendingRootRef(pOperator, pCtx->pPendingMap, pCtx->pRootRefs, pColRef->colrefName);
+      code = dynAddPendingRootRef(pOperator, pCtx->pPendingMap, pCtx->pRootRefs, pColRef);
       QUERY_CHECK_CODE(code, line, _return);
     }
   }
@@ -8439,6 +8498,7 @@ static int32_t resetDynQueryCtrlOperState(SOperatorInfo* pOper) {
     case DYN_QTYPE_VTB_AGG:
     case DYN_QTYPE_VTB_INTERVAL: {
       SVtbScanDynCtrlInfo* pVtbScan = &pDyn->vtbScan;
+      cleanupVtbRefResolveCtx(pVtbScan);
       taosHashClear(pVtbScan->extTableMetaCache);
       
       if (pVtbScan->otbNameToOtbInfoMap) {

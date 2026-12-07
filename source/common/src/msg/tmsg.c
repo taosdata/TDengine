@@ -19401,6 +19401,50 @@ _exit:
   return code;
 }
 
+static SSysTableScanOperatorParam *tFetchSysScanParam(const SResFetchReq *req) {
+  const SOperatorParam *op = req->pOpParam;
+  return op != NULL && op->opType == QUERY_NODE_PHYSICAL_PLAN_SYSTABLE_SCAN ? op->value : NULL;
+}
+
+// The base operator param remains readable by older nodes, which skip this diagnostic frame.
+static int32_t tEncodeVtbRefColumns(SEncoder *encoder, const SResFetchReq *req) {
+  SSysTableScanOperatorParam *param = tFetchSysScanParam(req);
+  SArray                     *lookups = param ? param->pVtbRefReqs : NULL;
+  if (!lookups || lookups->elemSize != sizeof(SStreamVtbRefReq) || lookups->size == 0) return TSDB_CODE_SUCCESS;
+  TAOS_CHECK_RETURN(tStartEncodeStreamTailFrame(encoder, SRES_FETCH_VTB_REF_COLUMNS_FRAME_MAGIC, 1, 0));
+  TAOS_CHECK_RETURN(tEncodeI32(encoder, taosArrayGetSize(lookups)));
+  for (int32_t i = 0; i < taosArrayGetSize(lookups); ++i) {
+    const SStreamVtbRefReq *lookup = taosArrayGet(lookups, i);
+    TAOS_CHECK_RETURN(tEncodeCStr(encoder, lookup->virtualColName));
+  }
+  tEndEncodeStreamTailFrame(encoder);
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t tDecodeVtbRefColumns(SStreamTailFrameDecoder *frame, SResFetchReq *req) {
+  SSysTableScanOperatorParam *param = tFetchSysScanParam(req);
+  SArray                     *lookups = param ? param->pVtbRefReqs : NULL;
+  if (frame->version != 1 || frame->flags != 0 || !lookups || lookups->elemSize != sizeof(SSysTableScanVtbRefReq))
+    return TSDB_CODE_INVALID_MSG;
+  int32_t count = 0;
+  TAOS_CHECK_RETURN(tDecodeI32(&frame->payloadDecoder, &count));
+  if (count <= 0 || count != taosArrayGetSize(lookups)) return TSDB_CODE_INVALID_MSG;
+  SArray *named = taosArrayInit_s(sizeof(SStreamVtbRefReq), count);
+  if (!named) return terrno;
+  for (int32_t i = 0; i < count; ++i) {
+    SStreamVtbRefReq *lookup = taosArrayGet(named, i);
+    lookup->req = *(SSysTableScanVtbRefReq *)taosArrayGet(lookups, i);
+    int32_t code = tDecodeCStrToFixed(&frame->payloadDecoder, lookup->virtualColName, sizeof(lookup->virtualColName));
+    if (code || !lookup->virtualColName[0]) {
+      taosArrayDestroy(named);
+      return code ? code : TSDB_CODE_INVALID_MSG;
+    }
+  }
+  taosArrayDestroy(lookups);
+  param->pVtbRefReqs = named;
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t tEncodeSResFetchReq(void *buf, int32_t bufLen, SResFetchReq *pReq, bool needStreamRtInfo,
                                    bool needStreamGrpInfo, const SStreamContextPolicy *pContextPolicy,
                                    const SStreamAncestorContext       *pAncestorContext,
@@ -19517,6 +19561,7 @@ static int32_t tEncodeSResFetchReq(void *buf, int32_t bufLen, SResFetchReq *pReq
     TAOS_CHECK_EXIT(tEncodeU64(&encoder, pReq->readerFetchId));
     tEndEncodeStreamTailFrame(&encoder);
   }
+  TAOS_CHECK_EXIT(tEncodeVtbRefColumns(&encoder, pReq));
   if (pReq->allowFollowerRead) {
     TAOS_CHECK_EXIT(tStartEncodeStreamTailFrame(&encoder, SRES_FETCH_FOLLOWER_READ_FRAME_MAGIC,
                                                 SRES_FETCH_FOLLOWER_READ_FRAME_VERSION, 0));
@@ -19750,6 +19795,13 @@ static int32_t tDeserializeSResFetchReqImpl(void *buf, int32_t bufLen, SResFetch
         tFinishDecodeStreamTailFrame(&frame, false);
       }
       TAOS_CHECK_EXIT(code);
+      continue;
+    }
+    if (frame.magic == SRES_FETCH_VTB_REF_COLUMNS_FRAME_MAGIC) {
+      code = tDecodeVtbRefColumns(&frame, pReq);
+      int32_t finishCode = tFinishDecodeStreamTailFrame(&frame, code == TSDB_CODE_SUCCESS);
+      TAOS_CHECK_EXIT(code);
+      TAOS_CHECK_EXIT(finishCode);
       continue;
     }
     if (frame.magic == SRES_FETCH_FOLLOWER_READ_FRAME_MAGIC) {

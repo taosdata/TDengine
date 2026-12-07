@@ -5971,6 +5971,12 @@ typedef struct SSysTableScanVtbRefReq {
   char    colName[TSDB_COL_NAME_LEN];      // referenced column name on the target table
 } SSysTableScanVtbRefReq;
 
+// Only aligned stream lookups carry the original virtual column through layered reference resolution.
+typedef struct SStreamVtbRefReq {
+  SSysTableScanVtbRefReq req;
+  char                   virtualColName[TSDB_COL_NAME_LEN];
+} SStreamVtbRefReq;
+
 typedef struct SSysTableScanOperatorParam {
   SArray* pVtbRefReqs;  // SArray<SSysTableScanVtbRefReq>
 } SSysTableScanOperatorParam;
@@ -6089,6 +6095,7 @@ typedef struct {
 } SResFetchReq;
 
 #define SRES_FETCH_FOLLOWER_READ_FRAME_VERSION 1
+#define SRES_FETCH_VTB_REF_COLUMNS_FRAME_MAGIC UINT32_C(0x5652434c)
 #define SRES_FETCH_FOLLOWER_READ_FRAME_MAGIC   UINT32_C(0x46525244)
 
 int32_t tSerializeSResFetchReq(void* buf, int32_t bufLen, SResFetchReq* pReq, bool needStreamRtInfo, bool needStreamGrpInfo);

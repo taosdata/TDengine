@@ -2686,7 +2686,8 @@ int32_t streamExecuteScalarTask(qTaskInfo_t task, SSDataBlock** result, bool* fi
 
 int32_t qStreamCreateTableListForReader(void* pVnode, uint64_t suid, uint64_t uid, int8_t tableType,
                                         SNodeList* pGroupTags, bool groupSort, SNode* pTagCond, SNode* pTagIndexCond,
-                                        SStorageAPI* storageAPI, void** pTableListInfo, SHashObj* groupIdMap) {
+                                        SStorageAPI* storageAPI, void** pTableListInfo, SHashObj* groupIdMap,
+                                        SHashObj* partitionInputs) {
   int32_t code = 0;                                        
   if (*pTableListInfo != NULL) {
     qDebug("table list already exists, no need to create again");
@@ -2699,6 +2700,7 @@ int32_t qStreamCreateTableListForReader(void* pVnode, uint64_t suid, uint64_t ui
     goto end;
   }
 
+  pList->partitionInputs = partitionInputs;
   SScanPhysiNode pScanNode = {.suid = suid, .uid = uid, .tableType = tableType};
   SReadHandle    pHandle = {.vnode = pVnode, .version = -1};
   SExecTaskInfo  pTaskInfo = {.id.str = "", .storageAPI = *storageAPI};
@@ -2739,9 +2741,10 @@ static int32_t doFilterTableByTagCond(void* pVnode, STableListInfo* pListInfo, S
   return code;
 }
 
-int32_t qStreamFilterTableListForReader(void* pVnode, SArray* uidList, int64_t version,
-                                        SNodeList* pGroupTags, SNode* pTagCond, SNode* pTagIndexCond,
-                                        SStorageAPI* storageAPI, SHashObj* groupIdMap, uint64_t suid, SArray** tableList) {
+int32_t qStreamFilterTableListForReader(void* pVnode, SArray* uidList, int64_t version, SNodeList* pGroupTags,
+                                        SNode* pTagCond, SNode* pTagIndexCond, SStorageAPI* storageAPI,
+                                        SHashObj* groupIdMap, uint64_t suid, SArray** tableList,
+                                        SHashObj* partitionInputs) {
   int32_t code = TSDB_CODE_SUCCESS;
   SArray* uidListCopy = NULL;
   STableListInfo* pList = tableListCreate();
@@ -2749,6 +2752,7 @@ int32_t qStreamFilterTableListForReader(void* pVnode, SArray* uidList, int64_t v
     code = terrno;
     goto end;
   }
+  pList->partitionInputs = partitionInputs;
   uidListCopy = taosArrayDup(uidList, NULL);
   if (uidListCopy == NULL) {
     code = terrno;
