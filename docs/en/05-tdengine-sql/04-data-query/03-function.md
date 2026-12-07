@@ -429,11 +429,14 @@ LOG10(expr)
 
 ```sql
 POW(expr1, expr2)
+POWER(expr1, expr2)
 ```
 
 **Function Classification**: Scalar function.
 
 **Function Description**: Gets the power of expr1 raised to the exponent expr2.
+
+**Synonym**: `POWER` is a synonym of `POW`; both have identical semantics and return values.
 
 **Return Type**: DOUBLE.
 
