@@ -667,6 +667,10 @@ Notes:
 - If a file is corrupted, the command automatically salvages the readable parts and prints a warning. If no complete data can be salvaged, the command fails with a non-zero exit code. If any input file fails, the process exits with a non-zero exit code.
 - Archive files are deduplicated: only the first batch is kept for each failure reason in each file, so an archive file does not contain every invalid row. Refer to the task monitoring metrics for the total number of invalid rows.
 
+1. Inspect data parsing plugins
+
+To check the file fingerprint, ELF format, or exported plugin name, version, and ABI version of installed custom data parsing plugins without starting the taosX service or initializing log directories, use the `taosx plugins info` subcommand. For the command syntax, options, and examples, see [Inspecting Plugin Information](#inspecting-plugin-information).
+
 ### Migrate Tasks When Upgrading from a Version Before v3.4 to v3.4.x
 
 Versions of taosX before v3.4 store tasks in SQLite, while v3.4.x stores them in mnode. The upgrade does not migrate existing tasks automatically. Without exporting them before the upgrade, the tasks will not appear in taosExplorer afterward. Follow these steps in order:
@@ -845,6 +849,96 @@ The taosX Parser plugin is a dynamic library compatible with the C ABI, develope
 After the plugin development is completed, the compilation environment needs to be compatible with the target operating environment. Copy the compiled plugin dynamic library to the plugin directory. After taosX starts, the system initializes and loads the plugin the first time it is used. You can check whether it is loaded successfully on the kafka or mqtt data access configuration page in explorer.
 
 The plugin directory reuses the plugins configuration in the `taosx.toml` configuration file, appending `/parsers` as the plugin installation path. The default value in UNIX environment is `/usr/local/taos/plugins/parsers`, and in Windows it is `C:\TDengine\plugins\parsers`.
+
+### Inspecting Plugin Information
+
+Use the `taosx plugins info` subcommand to inspect the cryptographic hash, ELF binary metadata, and exported plugin name, version, and ABI version of Linux `.so` parser plugins:
+
+```shell
+taosx plugins info [--json] [PATH]...
+```
+
+**Arguments and Options**
+
+- `[PATH]...`: Optional. One or more plugin files or directories to inspect. When omitted, the command scans `${plugins_home}/parsers` (configured via `--plugins-home <PLUGINS_HOME>`, the `PLUGINS_HOME` environment variable, or `plugins_home` in the file specified by `-c, --config <CONFIG>`; defaults to `/usr/local/taos/plugins/parsers` on Linux), ignoring subdirectories and dot-prefixed hidden files.
+- `--json`: Print the inspection report as JSON for scripting and automated verification.
+
+**Behavior and Notes**
+
+- On a compatible Linux host, the command loads matching Linux ELF shared libraries and reads `parser_name`, `parser_version`, and `parser_abi_version`. When a file is not a shared library, is a plain file, or targets another architecture or OS (for example, inspecting a Linux `.so` on macOS), dynamic loading is safely skipped and reported as `probe: skipped (...)` while still returning the format and SHA-256 fingerprint.
+- If loading a compatible Linux shared library or reading its ABI symbols fails, that entry reports `probe: failed (...)` (`"probe-failed"` in JSON output).
+- Passing an explicit `PATH` that does not exist exits with a non-zero status. When `[PATH]...` is omitted and the default `${plugins_home}/parsers` directory is absent or empty, the command outputs `No plugins found.` and exits with status `0`.
+- The command executes synchronously after argument and configuration parsing, without starting the service runtime or requiring a writable log directory.
+- Because inspecting compatible Linux shared libraries loads them into the current process, only inspect trusted plugin files.
+
+**Examples**
+
+1. Scan the configured parser directory and inspect plugin metadata on Linux:
+
+```shell
+# Specify a configuration file via -c or override via PLUGINS_HOME
+taosx -c /etc/taos/taosx.toml plugins info
+```
+
+Sample output:
+
+```text
+plugins_dir: /usr/local/taos/plugins/parsers
+file:    /usr/local/taos/plugins/parsers/libhebeipower.so
+plugin:  hebeipower
+version: 0.1.0 (abi-2)
+format:  ELF64 (x86_64)
+sha256:  f067eeff50882c0882a0b2a56e41bdf1cebfbf17942f07dfca8f41230d0b80e8
+```
+
+2. Inspect a specific plugin file directly:
+
+```shell
+taosx plugins info /usr/local/taos/plugins/parsers/libhebeipower.so
+```
+
+Sample output:
+
+```text
+file:    /usr/local/taos/plugins/parsers/libhebeipower.so
+plugin:  hebeipower
+version: 0.1.0 (abi-2)
+format:  ELF64 (x86_64)
+sha256:  f067eeff50882c0882a0b2a56e41bdf1cebfbf17942f07dfca8f41230d0b80e8
+```
+
+3. Print the inspection report in JSON format:
+
+```shell
+taosx plugins info --json /usr/local/taos/plugins/parsers/libhebeipower.so
+```
+
+Sample output:
+
+```json
+{
+  "plugins_dir": null,
+  "plugins": [
+    {
+      "file": "/usr/local/taos/plugins/parsers/libhebeipower.so",
+      "format": {
+        "kind": "ELF64",
+        "os": "linux",
+        "arch": "x86_64",
+        "endian": "little",
+        "is_shared_lib": true
+      },
+      "sha256": "f067eeff50882c0882a0b2a56e41bdf1cebfbf17942f07dfca8f41230d0b80e8",
+      "probe": {
+        "status": "probed",
+        "name": "hebeipower",
+        "version": "0.1.0",
+        "abi_version": 2
+      }
+    }
+  ]
+}
+```
 
 ### Plugin API Description
 
