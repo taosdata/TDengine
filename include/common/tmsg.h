@@ -1586,6 +1586,7 @@ typedef struct {
   SVtableReferenceExt referenceExt;
   int8_t        secureDelete;
   int8_t        hasInheritors;  // 1 if other VSTs inherit from this STB (non-leaf)
+  int8_t        recordRecvTime;  // 1 if RECORD_RECV_TIME of the table is on (hidden column exists)
 } STableMetaRsp;
 
 typedef struct {
@@ -2095,6 +2096,7 @@ typedef struct {
   int8_t   virtualStb;
   int8_t   secureDelete;
   int8_t   securityLevel;
+  int8_t   recordRecvTime;  // 0 off, 1 on
   // VST inheritance
   int8_t   numParents;
   char     parentStbFNames[TSDB_MAX_VST_PARENTS][TSDB_TABLE_FNAME_LEN];
@@ -2144,6 +2146,7 @@ typedef struct {
   SArray* pTypeMods;
   int8_t  secureDelete;
   int8_t  securityLevel;
+  int8_t  recordRecvTime;  // TSDB_ALTER_TABLE_UPDATE_OPTIONS: -1 not specified in this ALTER, else 0/1
   // VST inheritance: for ADD_BASE_ON / DROP_BASE_ON
   int8_t   numParents;
   char     parentStbFNames[TSDB_MAX_VST_PARENTS][TSDB_TABLE_FNAME_LEN];
@@ -2972,6 +2975,7 @@ typedef struct {
   char     parentStbNames[TSDB_MAX_VST_PARENTS][TSDB_TABLE_NAME_LEN];
   int16_t  ownColStart;  // index of first own (non-inherited) column; 0 when no inheritance
   int16_t  ownTagStart;  // index of first own (non-inherited) tag; 0 when no inheritance
+  int8_t   recordRecvTime;  // 0 off, 1 on; a normal table reports 1 when the hidden column exists
 } STableCfg;
 
 typedef STableCfg STableCfgRsp;
@@ -6447,6 +6451,11 @@ typedef struct SVCreateStbReq {
 int tEncodeSVCreateStbReq(SEncoder* pCoder, const SVCreateStbReq* pReq);
 int tDecodeSVCreateStbReq(SDecoder* pCoder, SVCreateStbReq* pReq);
 
+// RECORD_RECV_TIME: grow the column arrays from n to n + 1 entries and fill the last one with the hidden receive-time
+// column (reserved column id, always last). ppCmpr and ppExt may be NULL when the caller has no such array. The
+// caller updates its own column counts.
+int32_t tAppendRecvTimeColumn(SSchema** ppCols, SColCmpr** ppCmpr, SExtSchema** ppExt, int32_t n);
+
 // TDMT_VND_DROP_STB ==============
 typedef struct SVDropStbReq {
   char*    name;
@@ -6545,6 +6554,7 @@ typedef struct SVCreateTbReq {
   int32_t           nOwnTagDefs;
   SVChildOwnTagDef *pOwnTagDefs;
   SVtableReferenceExt referenceExt;
+  int8_t              recordRecvTime;  // 0 off, 1 on; normal table only (a super table uses SMCreateStbReq, a child table follows its super table)
 } SVCreateTbReq;
 
 int  tEncodeSVCreateTbReq(SEncoder* pCoder, const SVCreateTbReq* pReq);
@@ -6678,6 +6688,7 @@ typedef struct SVAlterTbReq {
   int32_t  newCommentLen;
   char*    newComment;
   int64_t  ctimeMs;    // fill by vnode
+  int8_t   recordRecvTime;  // -1 not specified in this ALTER, else 0/1
   int8_t   source;     // TD_REQ_FROM_TAOX-taosX or TD_REQ_FROM_APP-taosClient
   uint32_t compress;   // TSDB_ALTER_TABLE_UPDATE_COLUMN_COMPRESS
   SArray*  pMultiTag;  // TSDB_ALTER_TABLE_ADD_MULTI_TAGS and TSDB_ALTER_TABLE_UPDATE_CHILD_TABLE_TAG_VAL

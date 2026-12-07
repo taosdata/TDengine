@@ -119,6 +119,7 @@ typedef enum ETableOptionType {
   TABLE_OPTION_VIRTUAL,
   TABLE_OPTION_SECURE_DELETE,
   TABLE_OPTION_SECURITY_LEVEL,
+  TABLE_OPTION_RECORD_RECV_TIME,
 } ETableOptionType;
 
 typedef enum EColumnOptionType {

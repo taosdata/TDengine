@@ -929,6 +929,75 @@ class TestCase:
         tdSql.query("show d0.stables")
         tdSql.checkRows(1)
 
+    def s12_record_recv_time(self):
+        tdLog.info("rsma on a super table with RECORD_RECV_TIME")
+        tdSql.execute("drop database if exists d2")
+        tdSql.execute("create database d2 replica 1 keep 36500d")
+        tdSql.execute("use d2")
+        tdSql.execute("create stable stb_rt (ts timestamp, c0 int, c1 bigint) tags(t0 int) record_recv_time 1")
+        tdSql.execute("create table ctb_rt0 using stb_rt tags(0)")
+        rows = [
+            ("2024-10-01 08:00:01.001", 1, 10),
+            ("2024-10-01 08:00:02.002", 2, 20),
+            ("2024-10-01 08:00:03.003", 3, 30),
+            ("2024-10-01 08:01:00.001", 4, 40),
+            ("2024-10-01 08:02:00.002", 5, 50),
+        ]
+        for ts, c0, c1 in rows:
+            tdSql.execute(f"insert into ctb_rt0 values('{ts}', {c0}, {c1})")
+            time.sleep(0.05)  # keep the receive time of every row distinct
+
+        # the hidden column is not a user column, so a function can never be specified on it
+        tdSql.error("create rsma rsma_rt_bad on d2.stb_rt function(min(_recv_time)) interval(1m,5m)",
+                    expectErrInfo="Invalid func param for rsma since column does not exist: min(_recv_time)", fullMatched=False)
+        tdSql.error("create rsma rsma_rt_bad on d2.stb_rt function(min(c0), last(_recv_time)) interval(1m,5m)",
+                    expectErrInfo="Invalid func param for rsma since column does not exist: last(_recv_time)", fullMatched=False)
+        tdSql.query("show d2.rsmas")
+        tdSql.checkRows(0)
+
+        # RECORD_RECV_TIME does not stop an rsma from being created, the hidden column is rolled up with last
+        tdSql.execute("create rsma rsma_rt on d2.stb_rt function(min(c0)) interval(1m,5m)")
+        tdSql.error("alter rsma rsma_rt function(max(_recv_time))",
+                    expectErrInfo="Invalid func param for rsma since column does not exist: max(_recv_time)", fullMatched=False)
+        tdSql.query("show d2.rsmas")
+        tdSql.checkRows(1)
+        tdSql.query("show create rsma d2.rsma_rt")
+        tdSql.checkRows(1)
+
+        # receive time of every row before the rollup; _recv_time of a rolled up row follows last(), i.e. the last row
+        # (by ts) of its 1m window, which are the rows 2, 3 and 4
+        tdSql.query("select ts, _recv_time from d2.ctb_rt0 order by ts")
+        tdSql.checkRows(5)
+        before = [tdSql.getData(i, 1) for i in range(5)]
+        expected = [before[2], before[3], before[4]]
+
+        tdSql.execute("flush database d2")
+        tdSql.execute("alter database d2 keep 30d,36500d")
+        tdSql.execute("rollup database d2")
+        self.s5_0_wait_task_done()
+
+        tdSql.query("select * from d2.ctb_rt0 order by ts")
+        tdSql.checkRows(3)
+        assert len(tdSql.queryResult[0]) == 3, "the hidden column must not appear in select *"
+        tdSql.checkData(0, 1, 1)   # min(c0) of the window
+        tdSql.checkData(1, 1, 4)
+        tdSql.checkData(2, 1, 5)
+        tdSql.checkData(0, 2, 30)  # no function specified, default last
+        tdSql.checkData(1, 2, 40)
+        tdSql.checkData(2, 2, 50)
+        tdSql.query("select ts, _recv_time from d2.ctb_rt0 order by ts")
+        tdSql.checkRows(3)
+        for i in range(3):
+            assert tdSql.getData(i, 1) == expected[i], \
+                f"row {i}: _recv_time {tdSql.getData(i, 1)} after rollup, expected {expected[i]}"
+        tdSql.query("select ts, _recv_time from d2.stb_rt order by ts")
+        tdSql.checkRows(3)
+        for i in range(3):
+            assert tdSql.getData(i, 1) == expected[i]
+
+        tdSql.execute("drop rsma d2.rsma_rt")
+        tdSql.execute("drop database d2")
+
     def test_rsma(self):
         """RSMAs basic
         
@@ -948,6 +1017,8 @@ class TestCase:
         14. Rollup automatically when execute: trim database.
         15. Rollup manually when execute: rollup database.
         16. SSMigrate with/without rsma and verify the result.
+        17. Rsma on a super table with RECORD_RECV_TIME: errors when a function is specified on _recv_time, and
+            _recv_time defaults to last after rollup.
 
         Catalog:
             - Rollup SMA:Create/Drop/Show/Query/Trim/Rollup
@@ -967,6 +1038,7 @@ class TestCase:
             - 2026-09-24: Use a unique payload per row in the ssmigrate test, so that the data
                           file is always larger than the 16MB migration threshold and does not
                           depend on the compression ratio anymore.
+            - 2026-12-04: Add rsma with RECORD_RECV_TIME case from Kaili Xu(TS-6511195205).
         """
         self.s1_create_db_table()
         self.s2_create_rsma()
@@ -979,5 +1051,6 @@ class TestCase:
         self.s9_negative_ts()
         self.s10_ssmigrate_without_rsma()
         self.s11_ssmigrate_with_rsma()
+        self.s12_record_recv_time()
 
 

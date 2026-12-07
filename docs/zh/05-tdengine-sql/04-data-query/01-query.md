@@ -600,6 +600,27 @@ SELECT
 FROM meters;
 ```
 
+**`_RECV_TIME`**
+
+`_recv_time` 表示数据到达服务端的时间，类型为 `TIMESTAMP`。只有开启了表选项 [`RECORD_RECV_TIME`](../02-ddl/02-table.md#记录接收时间) 的表才有该伪列，未开启时引用会报错，而不是返回 `NULL`。
+
+```sql
+-- 查看每行数据的接收时间
+SELECT ts, current, _recv_time FROM meters;
+
+-- 查询某个时间段内到达服务端的数据
+SELECT COUNT(*) FROM meters
+  WHERE _recv_time >= '2026-11-20 00:00:00'
+    AND _recv_time < '2026-11-20 01:00:00';
+```
+
+- 接收时间与数据自身的时间戳 `ts` 无关：`ts` 由写入端决定，实时写入时二者接近，历史数据补录时可能相差很大；判断链路延迟时应同时限定 `ts` 与 `_recv_time` 的范围。
+- 同一写入请求内所有行的取值相同；相同主键覆盖写入时，更新为新请求的接收时间。
+- 开启之前写入的历史行读出 `NULL`。
+- `SELECT *`、`DESCRIBE` 不显示该列；隐藏列由服务端生成，用户不能写入。
+- 取值为 leader 节点的本地时钟，精度与数据库一致（微秒、纳秒精度库中实际为毫秒分辨率）；不包含 Raft 同步与写入存储的耗时，不代表数据已经可以查询。
+- 可用于 `SELECT` 列表、`WHERE`、`ORDER BY`；超级表、子表、普通表均可使用。
+
 **`_IROWTS`**
 
 `_irowts` 伪列只能与 `INTERP` 函数一起使用，用于返回插值结果对应的时间戳列。

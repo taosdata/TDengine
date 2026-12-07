@@ -1820,6 +1820,16 @@ _err:
 
 SNode* createFunctionNode(SAstCreateContext* pCxt, const SToken* pFuncName, SNodeList* pParameterList) {
   CHECK_PARSER_STATUS(pCxt);
+  // RECORD_RECV_TIME: _recv_time is a pseudo column keyword reading the hidden receive-time column (reserved column id).
+  // The translator binds it to the table meta, or reports an error when the table does not record the receive time.
+  if (pFuncName->n == strlen("_recv_time") && 0 == strncasecmp("_recv_time", pFuncName->z, pFuncName->n)) {
+    SColumnNode* pRecvCol = NULL;
+    pCxt->errCode = nodesMakeNode(QUERY_NODE_COLUMN, (SNode**)&pRecvCol);
+    CHECK_MAKE_NODE(pRecvCol);
+    pRecvCol->colId = TSDB_RECV_TIME_COL_ID;
+    tstrncpy(pRecvCol->colName, "_recv_time", TSDB_COL_NAME_LEN);
+    return (SNode*)pRecvCol;
+  }
   if (0 == strncasecmp("_rowts", pFuncName->z, pFuncName->n) || 0 == strncasecmp("_c0", pFuncName->z, pFuncName->n)) {
     return createPrimaryKeyCol(pCxt, pFuncName);
   }
@@ -4046,6 +4056,7 @@ SNode* createAlterTableOptions(SAstCreateContext* pCxt) {
   pOptions->keep = -1;
   pOptions->secureDelete = -1;
   pOptions->securityLevel = -1;
+  pOptions->recordRecvTime = -1;  // not specified in this ALTER
   return (SNode*)pOptions;
 _err:
   return NULL;
@@ -4107,6 +4118,16 @@ SNode* setTableOption(SAstCreateContext* pCxt, SNode* pOptions, ETableOptionType
         pCxt->errCode = TSDB_CODE_TSC_VALUE_OUT_OF_RANGE;
       } else {
         ((STableOptions*)pOptions)->secureDelete = (int8_t)secureDelete;
+      }
+      break;
+    }
+    case TABLE_OPTION_RECORD_RECV_TIME: {
+      // only 0 (off) and 1 (on) are accepted
+      int64_t recordRecvTime = taosStr2Int64(((SToken*)pVal)->z, NULL, 10);
+      if (recordRecvTime != RECV_TIME_OFF && recordRecvTime != RECV_TIME_ON) {
+        pCxt->errCode = TSDB_CODE_PAR_INVALID_OPTION_VALUE;
+      } else {
+        ((STableOptions*)pOptions)->recordRecvTime = (int8_t)recordRecvTime;
       }
       break;
     }
