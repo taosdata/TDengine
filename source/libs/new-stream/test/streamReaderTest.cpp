@@ -2937,6 +2937,28 @@ TEST(StreamReaderGroupModeTest, UnsupportedFallbackAndResetFailureDoNotClaimGrou
   EXPECT_EQ(TSDB_CODE_INVALID_PARA, stReaderSetGroupOutputMode(&calc, &req));
 }
 
+TEST(StreamReaderGroupModeTest, ReleasedParamsRetainParameterizedContinuation) {
+  SStreamTriggerReaderCalcInfo calc = {};
+  SResFetchReq req = {};
+  calc.readerParamsReleased = true;
+  calc.readerGroupModeSet = true;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stReaderSetGroupOutputMode(&calc, &req));
+  EXPECT_TRUE(stReaderCanSkipReleasedParams(&calc, &req));
+
+  SOperatorParam param = {};
+  req.pOpParam = &param;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stReaderSetGroupOutputMode(&calc, &req));
+  EXPECT_FALSE(stReaderCanSkipReleasedParams(&calc, &req));
+
+  stReaderRecordFetchResult(&calc, true);
+  req.pOpParam = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stReaderSetGroupOutputMode(&calc, &req));
+  EXPECT_FALSE(stReaderCanSkipReleasedParams(&calc, &req));
+
+  stReaderRecordFetchResult(&calc, false);
+  EXPECT_TRUE(stReaderCanSkipReleasedParams(&calc, &req));
+}
+
 TEST(StreamReaderFetchStateTest, StaleContinuationPreservesReplacement) {
   SStreamTriggerReaderCalcInfo calc = {};
   SStreamRuntimeFuncInfo       runtime = {};

@@ -1634,10 +1634,11 @@ int32_t mJoinGetRowBitmapOffset(SMJoinTableCtx* pTable, int32_t rowNum, int32_t*
   int64_t reqSize = pTable->rowBitmapOffset + bitmapLen;
   if (reqSize > pTable->rowBitmapSize) {
     int64_t newSize = reqSize * 1.1;
-    pTable->pRowBitmap = taosMemoryRealloc(pTable->pRowBitmap, newSize);
-    if (NULL == pTable->pRowBitmap) {
+    void* pBitmap = taosMemoryRealloc(pTable->pRowBitmap, newSize);
+    if (NULL == pBitmap) {
       return terrno;
     }
+    pTable->pRowBitmap = pBitmap;
     pTable->rowBitmapSize = newSize;
   }
 

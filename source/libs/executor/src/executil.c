@@ -990,8 +990,9 @@ static int32_t genTbGroupDigest(const SNode* pGroup, uint8_t* filterDigest, T_MD
   QUERY_CHECK_CODE(code, lino, _end);
 
   if (filterDigest[0]) {
-    payload = taosMemoryRealloc(payload, len + tListLen(pContext->digest));
-    QUERY_CHECK_NULL(payload, code, lino, _end, terrno);
+    char* pExpanded = taosMemoryRealloc(payload, len + tListLen(pContext->digest));
+    QUERY_CHECK_NULL(pExpanded, code, lino, _end, terrno);
+    payload = pExpanded;
     memcpy(payload + len, filterDigest + 1, tListLen(pContext->digest));
     len += tListLen(pContext->digest);
   }

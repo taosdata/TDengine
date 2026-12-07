@@ -199,16 +199,22 @@ _return:
 int32_t mpDirectFullRealloc(SMemPool* pPool, SMPSession* pSession, void **pPtr, int64_t* size, int64_t* origSize) {
   int32_t code = TSDB_CODE_SUCCESS;
   int64_t nSize = *size;
+  void*   pNew = NULL;
 
   MP_LOCK(MP_READ, &pPool->cfgLock);
 
   MP_ERR_JRET(mpChkFullQuota(pPool, pSession, *size - *origSize));
   
-  *pPtr = taosMemRealloc(*pPtr, *size);
-  if (NULL != *pPtr) {
-    nSize = taosMemSize(*pPtr);
-    mpUpdateAllocSize(pPool, pSession, nSize - *origSize, nSize - *size + *origSize);
+  pNew = taosMemRealloc(*pPtr, *size);
+  if (NULL != pNew) {
+    *pPtr = pNew;
+    nSize = taosMemSize(pNew);
+    mpUpdateAllocSize(pPool, pSession, nSize - *origSize, nSize - *size);
   } else {
+    if (NULL != pSession) {
+      (void)atomic_sub_fetch_64(&pSession->pJob->job.allocMemSize, *size - *origSize);
+    }
+    (void)atomic_sub_fetch_64(&pPool->allocMemSize, *size - *origSize);
     MP_ERR_JRET(terrno);
   }
 
@@ -216,18 +222,11 @@ _return:
 
   MP_UNLOCK(MP_READ, &pPool->cfgLock);
 
-  if (code) {
-    mpDirectFullFree(pPool, pSession, *pPtr, origSize);
-    *pPtr = NULL;
-  }
-
   *size = nSize;
-  
-  return TSDB_CODE_SUCCESS;
+
+  MP_RET(code);
 }
 
 int32_t mpDirectTrim(SMemPool* pPool, SMPSession* pSession, int32_t size, bool* trimed) {
   return taosMemTrim(size, trimed);
 }
-
-

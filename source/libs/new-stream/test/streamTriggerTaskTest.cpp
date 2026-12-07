@@ -137,6 +137,7 @@ int32_t stTestCheckAlignedHandoffPage(SSTriggerHistoryContext* ctx, int64_t firs
 int32_t stTestRealtimeGroupAddMeta(SSTriggerRealtimeGroup* pGroup, int32_t vgId,
                                    const SSTriggerReaderDataKey* pReaderKey, SSTriggerMetaData* pMeta, int64_t nowNs,
                                    int64_t virtualUid = 0);
+void stTestRealtimeGroupClearMetadatas(SSTriggerRealtimeGroup* pGroup);
 }
 
 static void destroyPoolDropRequest(SSTriggerDropRequest** ppRequest) {
@@ -37756,6 +37757,130 @@ TEST_F(StreamTriggerRetryObservabilityTest, CalcParamPoolShrinksOnlyWhenEmptyAnd
   check();
   EXPECT_EQ(context_.calcParamPool.capacity, 1024);
   taosObjPoolDestroy(&context_.calcParamPool);
+}
+
+TEST_F(StreamTriggerRetryObservabilityTest, MetaPoolShrinksOnlyWhenEmptyAndCanGrowAgain) {
+  gCalcParamPoolShrinkTestMonoUs = 120000001;
+  stub_.set(stTriggerTaskReleaseRequest, releaseTriggerRetryRequestForCheck);
+  stub_.set(streamReadCheckPoint, failTriggerCheckpointRead);
+  stub_.set(streamTaskGetMonotonicUs, calcParamPoolShrinkTestMonotonicUs);
+  ASSERT_EQ(taosObjPoolInit(&context_.metaPool, 4096, sizeof(SSTriggerMetaData)), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjPoolInit(&context_.calcParamPool, 1024, sizeof(SSTriggerCalcParam)), TSDB_CODE_SUCCESS);
+  context_.lastMetaPoolShrinkMonoUs = 60000001;
+  context_.status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
+  context_.haveReadCheckpoint = false;
+  atomic_store_8(&task_.checkpointSyncState, STREAM_CHECKPOINT_SYNC_READY);
+
+  SSTriggerAHandle responseAhandle = {};
+  responseAhandle.param = &request_;
+  SMsgSendInfo responseSendInfo = {};
+  responseSendInfo.param = &responseAhandle;
+  SRpcMsg response = {};
+  response.msgType = TDMT_STREAM_TRIGGER_CALC_RSP;
+  response.info.ahandle = &responseSendInfo;
+  auto check = [&]() {
+    int64_t errorTaskId = 0;
+    EXPECT_EQ(stTriggerTaskProcessRsp(&task_.task, &response, &errorTaskId), TSDB_CODE_FAILED);
+  };
+
+  SObjList metas = {};
+  SSTriggerMetaData meta = {};
+  ASSERT_EQ(taosObjListInit(&metas, &context_.metaPool), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjListAppend(&metas, &meta), TSDB_CODE_SUCCESS);
+  check();
+  EXPECT_EQ(context_.metaPool.capacity, 4096);
+  gCalcParamPoolShrinkTestMonoUs += 60000000;
+  taosObjListClear(&metas);
+  check();
+  EXPECT_EQ(context_.metaPool.capacity, 4096);
+
+  void* originalData = context_.metaPool.pData;
+  gCalcParamPoolShrinkTestMonoUs += 60000000;
+  {
+    Stub allocationStub;
+    allocationStub.set(taosMemRealloc, failCalcParamPoolShrinkRealloc);
+    check();
+  }
+  EXPECT_EQ(context_.metaPool.pData, originalData);
+  EXPECT_EQ(context_.metaPool.capacity, 4096);
+  check();
+  EXPECT_EQ(context_.metaPool.capacity, 4096);
+
+  gCalcParamPoolShrinkTestMonoUs += 60000000;
+  check();
+  EXPECT_EQ(context_.metaPool.capacity, 2048);
+  EXPECT_EQ(task_.realtimeDebugGauges.metaPoolCapacity, 2048);
+  EXPECT_EQ(task_.realtimeDebugGauges.metaPoolBytes, 2048 * context_.metaPool.nodeSize);
+  ASSERT_EQ(taosObjListAppend(&metas, &meta), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(metas.neles, 1);
+  check();
+  EXPECT_EQ(context_.metaPool.capacity, 2048);
+  taosObjListClear(&metas);
+
+  gCalcParamPoolShrinkTestMonoUs += 60000000;
+  check();
+  EXPECT_EQ(context_.metaPool.capacity, 2048);
+  gCalcParamPoolShrinkTestMonoUs += 60000000;
+  check();
+  EXPECT_EQ(context_.metaPool.capacity, 1024);
+  taosObjPoolDestroy(&context_.calcParamPool);
+  taosObjPoolDestroy(&context_.metaPool);
+}
+
+TEST_F(StreamTriggerRetryObservabilityTest, MetaPoolIdleStartsAfterProductionClear) {
+  gCalcParamPoolShrinkTestMonoUs = 120000001;
+  stub_.set(stTriggerTaskReleaseRequest, releaseTriggerRetryRequestForCheck);
+  stub_.set(streamReadCheckPoint, failTriggerCheckpointRead);
+  stub_.set(streamTaskGetMonotonicUs, calcParamPoolShrinkTestMonotonicUs);
+  ASSERT_EQ(taosObjPoolInit(&context_.metaPool, 4096, sizeof(SSTriggerMetaData)), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjPoolInit(&context_.calcParamPool, 1024, sizeof(SSTriggerCalcParam)), TSDB_CODE_SUCCESS);
+  context_.lastMetaPoolShrinkMonoUs = gCalcParamPoolShrinkTestMonoUs;
+  context_.status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
+  context_.haveReadCheckpoint = false;
+  task_.triggerType = STREAM_TRIGGER_PERIOD;
+  atomic_store_8(&task_.checkpointSyncState, STREAM_CHECKPOINT_SYNC_READY);
+
+  SSTriggerRealtimeGroup group = {};
+  group.pContext = &context_;
+  group.pWalMetas = tSimpleHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT));
+  ASSERT_NE(group.pWalMetas, nullptr);
+  tSimpleHashSetFreeFp(group.pWalMetas, reinterpret_cast<FDelete>(taosObjListClear));
+
+  gCalcParamPoolShrinkTestMonoUs += 60000000;
+  SSTriggerMetaData meta = {};
+  meta.skey = 1;
+  meta.ekey = 1;
+  ASSERT_EQ(stTestRealtimeGroupAddMeta(&group, 1, nullptr, &meta, 0), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(context_.metaPool.size, 1);
+  EXPECT_EQ(context_.lastMetaPoolShrinkMonoUs, 0);
+
+  gCalcParamPoolShrinkTestMonoUs += 60000000;
+  stTestRealtimeGroupClearMetadatas(&group);
+  EXPECT_EQ(context_.metaPool.size, 0);
+  EXPECT_EQ(context_.lastMetaPoolShrinkMonoUs, gCalcParamPoolShrinkTestMonoUs);
+
+  SSTriggerAHandle responseAhandle = {};
+  responseAhandle.param = &request_;
+  SMsgSendInfo responseSendInfo = {};
+  responseSendInfo.param = &responseAhandle;
+  SRpcMsg response = {};
+  response.msgType = TDMT_STREAM_TRIGGER_CALC_RSP;
+  response.info.ahandle = &responseSendInfo;
+  auto check = [&]() {
+    int64_t errorTaskId = 0;
+    EXPECT_EQ(stTriggerTaskProcessRsp(&task_.task, &response, &errorTaskId), TSDB_CODE_FAILED);
+  };
+
+  gCalcParamPoolShrinkTestMonoUs += 59000000;
+  check();
+  EXPECT_EQ(context_.metaPool.capacity, 4096);
+  gCalcParamPoolShrinkTestMonoUs += 1000000;
+  check();
+  EXPECT_EQ(context_.metaPool.capacity, 2048);
+
+  tSimpleHashCleanup(group.pWalMetas);
+  taosObjPoolDestroy(&context_.calcParamPool);
+  taosObjPoolDestroy(&context_.metaPool);
 }
 
 TEST_F(StreamTriggerRetryObservabilityTest, FailedResponseRefreshesMutatedOwnerGauges) {
