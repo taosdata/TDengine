@@ -72,6 +72,8 @@ void stTriggerTestSetClock(const int64_t *wallNs, const int64_t *monoNs) {
 #define STREAM_TRIGGER_IDLE_TIME_NS       1 * NANOSECOND_PER_SEC  // 1s, todo(kjq): increase the wait time to 10s
 #define STREAM_TRIGGER_NOTICE_RETRY_NS    (50 * NANOSECOND_PER_MSEC)
 #define STREAM_TRIGGER_MAX_METAS          1 * 1024 * 1024         // 1M
+#define STREAM_TRIGGER_META_POOL_MIN_CAP 1024
+#define STREAM_TRIGGER_META_POOL_SHRINK_INTERVAL_US (60 * 1000000LL)
 #define STREAM_TRIGGER_CALC_PARAM_POOL_MIN_CAP 1024
 #define STREAM_TRIGGER_CALC_PARAM_POOL_SHRINK_INTERVAL_US (60 * 1000000LL)
 
@@ -25674,7 +25676,7 @@ static int32_t stRealtimeContextInit(SSTriggerRealtimeContext *pContext, SStream
 
   pContext->periodWindow = (STimeWindow){.skey = INT64_MIN, .ekey = INT64_MIN};
   pContext->calcRange = (STimeWindow){.skey = INT64_MIN, .ekey = INT64_MIN};
-  code = taosObjPoolInit(&pContext->metaPool, 1024, sizeof(SSTriggerMetaData));
+  code = taosObjPoolInit(&pContext->metaPool, STREAM_TRIGGER_META_POOL_MIN_CAP, sizeof(SSTriggerMetaData));
   QUERY_CHECK_CODE(code, lino, _end);
   int32_t tableRefSize =
       pTask->isVirtualTable ? sizeof(SSTriggerVirtualTableSliceRef) : sizeof(int64_t) * 2;
@@ -25684,6 +25686,7 @@ static int32_t stRealtimeContextInit(SSTriggerRealtimeContext *pContext, SStream
   QUERY_CHECK_CODE(code, lino, _end);
   code = taosObjPoolInit(&pContext->calcParamPool, STREAM_TRIGGER_CALC_PARAM_POOL_MIN_CAP, sizeof(SSTriggerCalcParam));
   QUERY_CHECK_CODE(code, lino, _end);
+  pContext->lastMetaPoolShrinkMonoUs = streamTaskGetMonotonicUs();
   pContext->lastCalcParamPoolShrinkMonoUs = streamTaskGetMonotonicUs();
 
   if (pTask->placeHolderBitmap & PLACE_HOLDER_PARTITION_ROWS) {
@@ -30455,6 +30458,42 @@ static void stTriggerTaskShrinkCalcParamPool(SStreamTriggerTask *pTask, SObjPool
                sessionId, oldCap, pPool->capacity, (oldCap - pPool->capacity) * pPool->nodeSize);
 }
 
+static void stTriggerTaskShrinkMetaPool(SSTriggerRealtimeContext *pContext, int64_t nowMonoUs) {
+  SStreamTriggerTask *pTask = pContext->pTask;
+  SObjPool *pPool = &pContext->metaPool;
+  if (pContext != pTask->pRealtimeContext || pPool->pData == NULL ||
+      pPool->capacity <= STREAM_TRIGGER_META_POOL_MIN_CAP) {
+    return;
+  }
+
+  int64_t *pLastShrinkMonoUs = &pContext->lastMetaPoolShrinkMonoUs;
+  if (pPool->size != 0) {
+    *pLastShrinkMonoUs = 0;
+    return;
+  }
+  if (*pLastShrinkMonoUs == 0 || nowMonoUs < *pLastShrinkMonoUs) {
+    *pLastShrinkMonoUs = nowMonoUs;
+    return;
+  }
+  if (nowMonoUs - *pLastShrinkMonoUs < STREAM_TRIGGER_META_POOL_SHRINK_INTERVAL_US) {
+    return;
+  }
+
+  *pLastShrinkMonoUs = nowMonoUs;
+  int64_t oldCap = pPool->capacity;
+  int64_t newCap = TMAX(STREAM_TRIGGER_META_POOL_MIN_CAP, oldCap / 2);
+  int32_t code = taosObjPoolShrinkEmpty(pPool, newCap);
+  if (code != TSDB_CODE_SUCCESS) {
+    ST_TASK_WLOG("failed to shrink meta pool, context session:%" PRId64
+                 ", capacity:%" PRId64 ", target:%" PRId64 ", code:%d (%s)",
+                 pContext->sessionId, oldCap, newCap, code, tstrerror(code));
+    return;
+  }
+  ST_TASK_DLOG("shrunk meta pool, context session:%" PRId64
+               ", capacity:%" PRId64 " -> %" PRId64 ", released bytes:%" PRId64,
+               pContext->sessionId, oldCap, pPool->capacity, (oldCap - pPool->capacity) * pPool->nodeSize);
+}
+
 static int32_t stRealtimeContextCheck(SSTriggerRealtimeContext *pContext) {
   return stRealtimeContextCheckAt(pContext, taosGetTimestampNs());
 }
@@ -31608,6 +31647,7 @@ static int32_t stRealtimeContextCheckAt(SSTriggerRealtimeContext *pContext, int6
   }
   stTriggerTaskApplyPrevWindowUpdates(pTask, false);
 
+  stTriggerTaskShrinkMetaPool(pContext, checkStartMonoUs);
   stTriggerTaskShrinkCalcParamPool(pTask, &pContext->calcParamPool, &pContext->lastCalcParamPoolShrinkMonoUs,
                                    checkStartMonoUs, pContext->sessionId);
 
@@ -39852,7 +39892,16 @@ static void stRealtimeGroupClearMetadatas(SSTriggerRealtimeGroup *pGroup) {
     pGroup->oldThreshold = pGroup->newThreshold;
   }
   if (pGroup->ordinaryOverlap && !stCheckpointOrdinaryGroup(pGroup)) pGroup->ordinaryOverlap = false;
+  if (pContext->metaPool.size == 0 && pContext->lastMetaPoolShrinkMonoUs == 0) {
+    pContext->lastMetaPoolShrinkMonoUs = streamTaskGetMonotonicUs();
+  }
 }
+
+#ifdef BUILD_TEST_SEAM
+void stTestRealtimeGroupClearMetadatas(SSTriggerRealtimeGroup *pGroup) {
+  stRealtimeGroupClearMetadatas(pGroup);
+}
+#endif
 
 static int32_t stRealtimeGroupRecordInput(SSTriggerRealtimeGroup *pGroup, int64_t nowNs) {
   int32_t                   code = TSDB_CODE_SUCCESS;
@@ -39991,6 +40040,7 @@ static int32_t stRealtimeGroupAddMeta(SSTriggerRealtimeGroup *pGroup, int32_t vg
   if (pTask->triggerType == STREAM_TRIGGER_PERIOD) {
     code = taosObjListAppend(pMetas, pMeta);
     QUERY_CHECK_CODE(code, lino, _end);
+    pContext->lastMetaPoolShrinkMonoUs = 0;
     pGroup->oldThreshold = INT64_MIN;
     pGroup->newThreshold = INT64_MAX;
     goto _end;
@@ -40037,6 +40087,7 @@ static int32_t stRealtimeGroupAddMeta(SSTriggerRealtimeGroup *pGroup, int32_t vg
   if (pGroup->repairCountDisorder) {
     code = taosObjListAppend(pMetas, pMeta);
     QUERY_CHECK_CODE(code, lino, _end);
+    pContext->lastMetaPoolShrinkMonoUs = 0;
     goto _end;
   }
 
@@ -40075,6 +40126,7 @@ static int32_t stRealtimeGroupAddMeta(SSTriggerRealtimeGroup *pGroup, int32_t vg
     }
     code = taosObjListAppend(pMetas, pMeta);
     QUERY_CHECK_CODE(code, lino, _end);
+    pContext->lastMetaPoolShrinkMonoUs = 0;
     // The last recovery metadata batch can be checked after the context switches back to live.
     if (stRealtimeGroupNeedsFirstCloseRecalc(pGroup) &&
         !tSimpleHashGet(pTask->pFirstCloseRepairs, &pGroup->gid, sizeof(pGroup->gid))) {
@@ -40126,6 +40178,7 @@ static int32_t stRealtimeGroupAddVirtualExtCalcMeta(SSTriggerRealtimeGroup *pGro
   SSTriggerMetaData meta = {.skey = pRange->skey, .ekey = pRange->ekey, .ver = 0};
   code = taosObjListAppend(pMetas, &meta);
   QUERY_CHECK_CODE(code, lino, _end);
+  pContext->lastMetaPoolShrinkMonoUs = 0;
   ST_TASK_DLOG("ext: add virtual CALC_DATA_EXT meta readerKind:%d readerId:%" PRIu64
                ", logicalUid:%" PRId64 ", range:[%" PRId64 ",%" PRId64 "]",
                pReaderKey->readerKind, pReaderKey->stableReaderId, pReaderKey->logicalUid,
