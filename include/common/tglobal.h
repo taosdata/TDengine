@@ -258,6 +258,8 @@ extern int32_t  tsEncryptKeyVersion;       // Key update version (starts from 1,
 extern int64_t  tsEncryptKeyCreateTime;    // Key creation timestamp
 extern int64_t  tsSvrKeyUpdateTime;        // SVR_KEY last update timestamp
 extern int64_t  tsDbKeyUpdateTime;         // DB_KEY last update timestamp
+extern int32_t  tsKeySyncStartupTimeout;  // Max seconds to wait for startup key sync (default: 120)
+extern int32_t  tsKeySyncBackupKeep;      // Number of key file backups to keep (default: 5)
 extern int32_t  tsKeyExpirationDays;       // Key expiration days (default: 30)
 extern char     tsKeyExpirationStrategy[ENCRYPT_KEY_EXPIRE_STRATEGY_LEN + 1];  // Key expiration strategy (default: "ALARM")
 

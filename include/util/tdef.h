@@ -265,6 +265,7 @@ typedef enum {
 
 #define ENCRYPTED_LEN(len)  (len / 16) * 16 + (len % 16 ? 1 : 0) * 16
 #define ENCRYPT_KEY_LEN     16
+#define KEY_FINGERPRINT_HEX_LEN 64  // hex form of a SHA-256 digest of the taosk keys
 #define ENCRYPT_KEY_LEN_MIN 8
 
 #define ENCRYPT_KEY_EXPIRE_STRATEGY_LEN 16

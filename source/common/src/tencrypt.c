@@ -21,6 +21,8 @@
 #include "os.h"
 #include "tdef.h"
 #include "tglobal.h"
+#include "tmsg.h"
+#include "tsha.h"
 
 /**
  * Write file with encryption header using atomic file replacement.
@@ -762,4 +764,226 @@ int32_t taosWaitCfgKeyLoaded(void) {
   uDebug("skip encryption key verification in non-enterprise mode");
   return 0;
 #endif
+}
+
+// ---------------------------------------------------------------------------
+// taosk cluster key fingerprint / confirmed marker / backup helpers
+// ---------------------------------------------------------------------------
+#define TD_KEY_CONFIRMED_FILE "keysync.confirmed"
+
+static void taosShaPutI32(sha256_ctx *ctx, int32_t v) {
+  uint8_t b[4] = {(uint8_t)(v & 0xFF), (uint8_t)((v >> 8) & 0xFF), (uint8_t)((v >> 16) & 0xFF),
+                  (uint8_t)((v >> 24) & 0xFF)};  // fixed byte order, safe across architectures
+  sha256_update(ctx, b, 4);
+}
+
+static void taosShaPutKey(sha256_ctx *ctx, const char *key) {
+  int32_t len = (int32_t)strlen(key);
+  taosShaPutI32(ctx, len);
+  sha256_update(ctx, (const uint8_t *)key, len);
+}
+
+// out must hold KEY_FINGERPRINT_HEX_LEN + 1 bytes
+void taosCalcKeyFingerprintEx(const char *svrKey, const char *dbKey, const char *cfgKey, const char *metaKey,
+                            const char *dataKey, int32_t algorithm, int32_t keyVersion, char *out) {
+  sha256_ctx ctx;
+  uint8_t    digest[SHA256_DIGEST_SIZE] = {0};
+  sha256_init(&ctx);
+  taosShaPutI32(&ctx, algorithm);
+  taosShaPutI32(&ctx, keyVersion);
+  taosShaPutKey(&ctx, svrKey);
+  taosShaPutKey(&ctx, dbKey);
+  taosShaPutKey(&ctx, cfgKey);
+  taosShaPutKey(&ctx, metaKey);
+  taosShaPutKey(&ctx, dataKey);
+  sha256_final(&ctx, digest);
+  for (int32_t i = 0; i < SHA256_DIGEST_SIZE; ++i) {
+    snprintf(out + i * 2, 3, "%02x", digest[i]);
+  }
+  out[KEY_FINGERPRINT_HEX_LEN] = '\0';
+}
+
+// Fingerprint of the keys currently held in the global variables.
+void taosCalcKeyFingerprint(char *out) {
+  taosCalcKeyFingerprintEx(tsSvrKey, tsDbKey, tsCfgKey, tsMetaKey, tsDataKey, tsEncryptAlgorithmType,
+                         tsEncryptKeyVersion, out);
+}
+
+static int32_t taosKeyConfirmedPath(char *path, int32_t len) {
+  int32_t n = snprintf(path, len, "%s%sdnode%sconfig%s%s", tsDataDir, TD_DIRSEP, TD_DIRSEP, TD_DIRSEP,
+                       TD_KEY_CONFIRMED_FILE);
+  return (n <= 0 || n >= len) ? TSDB_CODE_OUT_OF_BUFFER : 0;
+}
+
+// Returns 0 and fills fp (KEY_FINGERPRINT_HEX_LEN + 1 bytes) when a valid marker exists.
+int32_t taosReadKeyConfirmed(char *fp) {
+  char    path[PATH_MAX] = {0};
+  char    buf[KEY_FINGERPRINT_HEX_LEN + 64] = {0};
+  int32_t code = taosKeyConfirmedPath(path, sizeof(path));
+  if (code != 0) return code;
+
+  TdFilePtr pFile = taosOpenFile(path, TD_FILE_READ);
+  if (pFile == NULL) return TSDB_CODE_NOT_FOUND;
+  int64_t n = taosReadFile(pFile, buf, sizeof(buf) - 1);
+  (void)taosCloseFile(&pFile);
+  if (n < KEY_FINGERPRINT_HEX_LEN) return TSDB_CODE_INVALID_DATA_FMT;
+  for (int32_t i = 0; i < KEY_FINGERPRINT_HEX_LEN; ++i) {
+    if (!isxdigit((unsigned char)buf[i])) return TSDB_CODE_INVALID_DATA_FMT;
+  }
+  memcpy(fp, buf, KEY_FINGERPRINT_HEX_LEN);
+  fp[KEY_FINGERPRINT_HEX_LEN] = '\0';
+  return 0;
+}
+
+// Atomically write the confirmed marker (temp file + rename), mode 0600.
+int32_t taosWriteKeyConfirmed(const char *fp) {
+  char    path[PATH_MAX] = {0};
+  char    tmp[PATH_MAX + 8] = {0};
+  char    buf[KEY_FINGERPRINT_HEX_LEN + 40] = {0};
+  int32_t code = taosKeyConfirmedPath(path, sizeof(path));
+  if (code != 0) return code;
+  snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+
+  int32_t len = snprintf(buf, sizeof(buf), "%s %" PRId64 "\n", fp, taosGetTimestampMs());
+  TdFilePtr pFile = taosOpenFile(tmp, TD_FILE_WRITE | TD_FILE_CREATE | TD_FILE_TRUNC);
+  if (pFile == NULL) return terrno;
+  (void)taosFchmodFile(pFile, 0600);
+  if (taosWriteFile(pFile, buf, len) != len) {
+    code = terrno ? terrno : TSDB_CODE_FAILED;
+  } else if (taosFsyncFile(pFile) != 0) {
+    code = terrno ? terrno : TSDB_CODE_FAILED;
+  }
+  (void)taosCloseFile(&pFile);
+  if (code == 0) code = taosRenameFile(tmp, path);
+  if (code != 0) (void)taosRemoveFile(tmp);
+  return code;
+}
+
+static int taosKeyCmpStr(const void *a, const void *b) { return strcmp(*(const char **)a, *(const char **)b); }
+
+// Back up master.bin / derived.bin as <name>.bak.<yyyyMMddHHmmss>, keep at most tsKeySyncBackupKeep sets.
+int32_t taosBackupKeyFiles() {
+  char dir[PATH_MAX] = {0};
+  snprintf(dir, sizeof(dir), "%s%sdnode%sconfig", tsDataDir, TD_DIRSEP, TD_DIRSEP);
+
+  char       stamp[32] = {0};
+  time_t     now = 0;
+  (void)taosTime(&now);
+  struct tm  tmBuf;
+  struct tm *ptm = taosLocalTime(&now, &tmBuf, NULL, 0, NULL);
+  if (ptm == NULL || taosStrfTime(stamp, sizeof(stamp), "%Y%m%d%H%M%S", ptm) == 0) {
+    tstrncpy(stamp, "unknown", sizeof(stamp));
+  }
+
+  static const char *names[] = {"master.bin", "derived.bin"};
+  for (int32_t i = 0; i < 2; ++i) {
+    char src[PATH_MAX] = {0};
+    char dst[PATH_MAX + 40] = {0};
+    snprintf(src, sizeof(src), "%s%s%s", dir, TD_DIRSEP, names[i]);
+    if (!taosCheckExistFile(src)) continue;  // nothing to back up
+    snprintf(dst, sizeof(dst), "%s.bak.%s", src, stamp);
+    if (taosCopyFile(src, dst) < 0) {
+      uError("failed to back up %s to %s since %s", src, dst, tstrerror(terrno));
+      return TSDB_CODE_DNODE_KEY_BACKUP_FAILED;
+    }
+    TdFilePtr pFile = taosOpenFile(dst, TD_FILE_READ | TD_FILE_WRITE);
+    if (pFile != NULL) {
+      (void)taosFchmodFile(pFile, 0600);
+      (void)taosCloseFile(&pFile);
+    }
+    uInfo("encryption key file backed up to %s", dst);
+  }
+
+  // prune old backups: names sort chronologically thanks to the fixed-width timestamp
+  for (int32_t i = 0; i < 2; ++i) {
+    char prefix[64] = {0};
+    snprintf(prefix, sizeof(prefix), "%s.bak.", names[i]);
+    int32_t  prefixLen = (int32_t)strlen(prefix);
+    int32_t  cap = 0, cnt = 0;
+    char   **list = NULL;
+    TdDirPtr pDir = taosOpenDir(dir);
+    if (pDir == NULL) continue;
+    TdDirEntryPtr pEntry = NULL;
+    while ((pEntry = taosReadDir(pDir)) != NULL) {
+      char *name = taosGetDirEntryName(pEntry);
+      if (name == NULL || strncmp(name, prefix, prefixLen) != 0) continue;
+      if (cnt == cap) {
+        int32_t newCap = cap ? cap * 2 : 16;
+        char  **tmp = taosMemoryRealloc(list, sizeof(char *) * newCap);
+        if (tmp == NULL) break;
+        list = tmp;
+        cap = newCap;
+      }
+      list[cnt] = taosStrdup(name);
+      if (list[cnt] != NULL) cnt++;
+    }
+    (void)taosCloseDir(&pDir);
+    if (list != NULL) {
+      taosSort(list, cnt, sizeof(char *), taosKeyCmpStr);
+      for (int32_t k = 0; k < cnt; ++k) {
+        if (cnt - k > tsKeySyncBackupKeep) {
+          char old[PATH_MAX + 300] = {0};
+          snprintf(old, sizeof(old), "%s%s%s", dir, TD_DIRSEP, list[k]);
+          (void)taosRemoveFile(old);
+        }
+        taosMemoryFree(list[k]);
+      }
+      taosMemoryFree(list);
+    }
+  }
+  return 0;
+}
+
+// Make sure the confirmed marker matches the keys currently held in memory.
+int32_t taosEnsureKeyConfirmed(void) {
+  char cur[KEY_FINGERPRINT_HEX_LEN + 1] = {0};
+  char fp[KEY_FINGERPRINT_HEX_LEN + 1] = {0};
+  taosCalcKeyFingerprint(fp);
+  if (taosReadKeyConfirmed(cur) == 0 && strcmp(cur, fp) == 0) return 0;
+  return taosWriteKeyConfirmed(fp);
+}
+
+// Build the answer to a key sync request from the keys held by this node. Shared by the mnode handler
+// (legacy dnodes) and the dnode handler used by the startup sync.
+// Only a node that holds a confirmed marker matching its current keys may act as key source; being the
+// mnode leader is irrelevant. Returns TSDB_CODE_DNODE_KEY_NOT_CONFIRMED otherwise.
+int32_t taosBuildKeySyncRsp(const SKeySyncReq *req, SKeySyncRsp *rsp) {
+  if (atomic_load_32(&tsEncryptKeysStatus) != TSDB_ENCRYPT_KEY_STAT_LOADED) {
+    // no keys to hand out; never push empty keys to a requester
+    rsp->encryptionKeyStatus = TSDB_ENCRYPT_KEY_STAT_DISABLED;
+    rsp->keyVersion = 0;
+    rsp->needUpdate = 0;
+    return 0;
+  }
+  rsp->encryptionKeyStatus = TSDB_ENCRYPT_KEY_STAT_LOADED;
+
+  char confirmedFp[KEY_FINGERPRINT_HEX_LEN + 1] = {0};
+  taosCalcKeyFingerprint(rsp->fingerprint);
+  if (taosReadKeyConfirmed(confirmedFp) != 0 || strcmp(confirmedFp, rsp->fingerprint) != 0) {
+    return TSDB_CODE_DNODE_KEY_NOT_CONFIRMED;
+  }
+  rsp->confirmed = 1;
+  rsp->keyVersion = tsEncryptKeyVersion;
+
+  bool needUpdate = false;
+  if (req->fingerprint[0] != '\0') {
+    needUpdate = strcmp(req->fingerprint, rsp->fingerprint) != 0;  // keyVersion is informational only
+  } else {
+    needUpdate = req->keyVersion != tsEncryptKeyVersion;  // legacy dnode without fingerprint
+  }
+  rsp->needUpdate = needUpdate ? 1 : 0;
+  if (needUpdate) {
+    tstrncpy(rsp->svrKey, tsSvrKey, sizeof(rsp->svrKey));
+    tstrncpy(rsp->dbKey, tsDbKey, sizeof(rsp->dbKey));
+    tstrncpy(rsp->cfgKey, tsCfgKey, sizeof(rsp->cfgKey));
+    tstrncpy(rsp->metaKey, tsMetaKey, sizeof(rsp->metaKey));
+    tstrncpy(rsp->dataKey, tsDataKey, sizeof(rsp->dataKey));
+    rsp->algorithm = tsEncryptAlgorithmType;
+    rsp->cfgAlgorithm = tsCfgAlgorithm;
+    rsp->metaAlgorithm = tsMetaAlgorithm;
+    rsp->createTime = tsEncryptKeyCreateTime;
+    rsp->svrKeyUpdateTime = tsSvrKeyUpdateTime;
+    rsp->dbKeyUpdateTime = tsDbKeyUpdateTime;
+  }
+  return 0;
 }
