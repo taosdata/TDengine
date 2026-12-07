@@ -256,6 +256,7 @@ BIT_COUNT(expr)
 
 ```sql
 CEIL(expr)
+CEILING(expr)
 ```
 
 **函数分类**：标量函数。
@@ -270,7 +271,7 @@ CEIL(expr)
 
 **嵌套子查询支持**：适用于内层查询和外层查询。
 
-**使用说明**：只能与普通列，选择（Selection）、投影（Projection）函数一起使用，不能与聚合（Aggregation）函数一起使用。
+**使用说明**：只能与普通列，选择（Selection）、投影（Projection）函数一起使用，不能与聚合（Aggregation）函数一起使用。`CEILING` 是 `CEIL` 的同义词，对包括 `NULL`、负数、精确值数值类型在内的所有输入，返回值和类型与 `CEIL` 完全一致。
 
 ### CORR
 
