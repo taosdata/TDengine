@@ -1203,6 +1203,22 @@ TEST(FunctionMgtTest, identifiesCumulativeSqlWindowFunctions) {
   EXPECT_FALSE(fmIsCumulativeSqlWindowFunc(fmGetFuncId("mavg")));
 }
 
+TEST(FunctionMgtTest, ceilingSharesCeilFunctionType) {
+  ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
+
+  // CEILING is a synonym of CEIL: both names must resolve to the same function type.
+  const int32_t ceilId = fmGetFuncId("ceil");
+  const int32_t ceilingId = fmGetFuncId("ceiling");
+
+  ASSERT_GT(ceilId, -1) << "ceil must be registered";
+  ASSERT_GT(ceilingId, -1) << "ceiling must be registered";
+  EXPECT_EQ(fmGetFuncTypeFromId(ceilId), FUNCTION_TYPE_CEIL);
+  EXPECT_EQ(fmGetFuncTypeFromId(ceilingId), FUNCTION_TYPE_CEIL);
+  EXPECT_EQ(fmGetFuncTypeFromId(ceilingId), fmGetFuncTypeFromId(ceilId));
+  EXPECT_STREQ("ceil", fmGetFuncName(ceilId));
+  EXPECT_STREQ("ceiling", fmGetFuncName(ceilingId));
+}
+
 TEST(FunctionMgtTest, identifiesBitDurationFunctions) {
   ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
 

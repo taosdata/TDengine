@@ -252,6 +252,7 @@ BIT_COUNT(expr)
 
 ```sql
 CEIL(expr)
+CEILING(expr)
 ```
 
 **Function Classification**: Scalar function.
@@ -266,7 +267,7 @@ CEIL(expr)
 
 **Nested Subquery Support**: Applicable to both inner and outer queries.
 
-**Usage Notes**: Can only be used with normal columns, selection, and projection functions, not with aggregation functions.
+**Usage Notes**: Can only be used with normal columns, selection, and projection functions, not with aggregation functions. `CEILING` is a synonym for `CEIL`; it returns identical values and types for all inputs, including `NULL`, negative numbers, and exact-value numeric types.
 
 ### CORR
 
