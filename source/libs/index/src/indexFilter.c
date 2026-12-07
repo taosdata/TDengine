@@ -990,7 +990,13 @@ static int32_t sifDoIndex(SIFParam *left, SIFParam *right, int8_t operType, SIFP
       return ret;
     }
 
-    ret = indexJsonSearch(arg->ivtIdx, mtm, output->result);
+    // Through the vnode when it can: the index belongs to the meta storage, which "compact ... meta_only" closes and
+    // reopens under the meta lock, so a pointer taken earlier (arg->ivtIdx) may be gone by now.
+    if (left->api.metaJsonIndexSearch != NULL) {
+      ret = left->api.metaJsonIndexSearch(arg->metaEx, mtm, output->result);
+    } else {
+      ret = indexJsonSearch(arg->ivtIdx, mtm, output->result);
+    }
     indexMultiTermQueryDestroy(mtm);
   } else {
     int8_t useIndex = sifShouldUseIndexBasedOnType(left, right);

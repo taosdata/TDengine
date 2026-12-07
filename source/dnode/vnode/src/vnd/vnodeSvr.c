@@ -1125,20 +1125,34 @@ static int32_t inline vnodeSubmitBlobData(SVnode *pVnode, SSubmitTbData *pData) 
   return code;
 }
 
+static int32_t vnodeProcessWriteMsgImpl(SVnode *pVnode, SRpcMsg *pMsg, int64_t ver, SRpcMsg *pRsp);
+
 int32_t vnodeProcessWriteMsg(SVnode *pVnode, SRpcMsg *pMsg, int64_t ver, SRpcMsg *pRsp) {
+  // Check the gate and count the write in the same critical section (the one lock main took here as well): a meta
+  // compact sets disableWrite under this mutex, then waits for writing == 0, so it sees every write admitted before it.
+  (void)taosThreadMutexLock(&pVnode->mutex);
+  if (pVnode->disableWrite) {
+    (void)taosThreadMutexUnlock(&pVnode->mutex);
+    // callers retry every 200ms, so keep this out of the error log
+    vDebug("vgId:%d write is disabled for snapshot or meta compact, version:%" PRId64, TD_VID(pVnode), ver);
+    return TSDB_CODE_VND_WRITE_DISABLED;
+  }
+  (void)atomic_add_fetch_32(&pVnode->writing, 1);
+  (void)taosThreadMutexUnlock(&pVnode->mutex);
+
+  int32_t code = vnodeProcessWriteMsgImpl(pVnode, pMsg, ver, pRsp);
+
+  // no lock: the compact only polls the count, and the atomic gives its read the changes made by this write
+  (void)atomic_sub_fetch_32(&pVnode->writing, 1);
+  return code;
+}
+
+static int32_t vnodeProcessWriteMsgImpl(SVnode *pVnode, SRpcMsg *pMsg, int64_t ver, SRpcMsg *pRsp) {
   int32_t code = 0;
   int32_t lino = 0;
   void   *ptr = NULL;
   void   *pReq;
   int32_t len;
-
-  (void)taosThreadMutexLock(&pVnode->mutex);
-  if (pVnode->disableWrite) {
-    (void)taosThreadMutexUnlock(&pVnode->mutex);
-    vError("vgId:%d write is disabled for snapshot, version:%" PRId64, TD_VID(pVnode), ver);
-    return TSDB_CODE_VND_WRITE_DISABLED;
-  }
-  (void)taosThreadMutexUnlock(&pVnode->mutex);
 
   if (ver <= pVnode->state.applied) {
     vError("vgId:%d, duplicate write request. ver: %" PRId64 ", applied: %" PRId64, TD_VID(pVnode), ver,
@@ -1433,7 +1447,7 @@ static bool vnodeAllowFollowerFetch(SVnode *pVnode, SRpcMsg *pMsg) {
 
 int32_t vnodeProcessQueryMsg(SVnode *pVnode, SRpcMsg *pMsg, SQueueInfo *pInfo) {
   const STraceId *trace = &pMsg->info.traceId;
-  vDebug("vgId:%d, msg:%s, %p in vnode query queue is processing, %" PRIx64 ":%" PRIx64, 
+  vDebug("vgId:%d, msg:%s, %p in vnode query queue is processing, %" PRIx64 ":%" PRIx64,
     pVnode->config.vgId, TMSG_INFO(pMsg->msgType), pMsg, TRACE_GET_ROOTID(trace), TRACE_GET_MSGID(trace));
 
   if (pMsg->msgType == TDMT_VND_SUBMIT) return vnodeAdmitStreamResult(pVnode, pMsg, pInfo);
@@ -1565,27 +1579,52 @@ int32_t vnodeProcessFetchMsg(SVnode *pVnode, SRpcMsg *pMsg, SQueueInfo *pInfo) {
       return qWorkerProcessNotifyMsg(pVnode, pVnode->pQuery, pMsg, 0);
     case TDMT_SCH_QUERY_HEARTBEAT:
       return qWorkerProcessHbMsg(pVnode, pVnode->pQuery, pMsg, 0);
+    // pVnode->pMeta may be replaced by "compact ... meta_only" (vnodeCompactMetaCommit holds metaRWLock for write),
+    // so the meta fetches below must hold the read lock.
     case TDMT_VND_TABLE_META:
     case TDMT_VND_TABLE_NAME:
-      return vnodeGetTableMeta(pVnode, pMsg, true);
+      (void)taosThreadRwlockRdlock(&pVnode->metaRWLock);
+      code = vnodeGetTableMeta(pVnode, pMsg, true);
+      (void)taosThreadRwlockUnlock(&pVnode->metaRWLock);
+      return code;
     case TDMT_VND_TABLE_CFG:
-      return vnodeGetTableCfg(pVnode, pMsg, true);
+      (void)taosThreadRwlockRdlock(&pVnode->metaRWLock);
+      code = vnodeGetTableCfg(pVnode, pMsg, true);
+      (void)taosThreadRwlockUnlock(&pVnode->metaRWLock);
+      return code;
     case TDMT_VND_BATCH_META: {
+      (void)taosThreadRwlockRdlock(&pVnode->metaRWLock);
       METRICS_TIMING_BLOCK(pVnode->writeMetrics.fetch_batch_meta_time, METRIC_LEVEL_LOW,
                            { code = vnodeGetBatchMeta(pVnode, pMsg); });
+      (void)taosThreadRwlockUnlock(&pVnode->metaRWLock);
       METRICS_UPDATE(pVnode->writeMetrics.fetch_batch_meta_count, METRIC_LEVEL_LOW, 1);
       return code;
     }
     case TDMT_VND_VSUBTABLES_META:
-      return vnodeGetVSubtablesMeta(pVnode, pMsg);
+      (void)taosThreadRwlockRdlock(&pVnode->metaRWLock);
+      code = vnodeGetVSubtablesMeta(pVnode, pMsg);
+      (void)taosThreadRwlockUnlock(&pVnode->metaRWLock);
+      return code;
     case TDMT_VND_VSTB_REF_DBS:
-      return vnodeGetVStbRefDbs(pVnode, pMsg);
+      (void)taosThreadRwlockRdlock(&pVnode->metaRWLock);
+      code = vnodeGetVStbRefDbs(pVnode, pMsg);
+      (void)taosThreadRwlockUnlock(&pVnode->metaRWLock);
+      return code;
     case TDMT_VND_CHECK_HAS_CTB:
-      return vnodeProcessCheckHasCtbReq(pVnode, pMsg);
+      (void)taosThreadRwlockRdlock(&pVnode->metaRWLock);
+      code = vnodeProcessCheckHasCtbReq(pVnode, pMsg);
+      (void)taosThreadRwlockUnlock(&pVnode->metaRWLock);
+      return code;
     case TDMT_VND_CHECK_STB_ALTER_NAME:
-      return vnodeProcessCheckStbAlterNameReq(pVnode, pMsg);
+      (void)taosThreadRwlockRdlock(&pVnode->metaRWLock);
+      code = vnodeProcessCheckStbAlterNameReq(pVnode, pMsg);
+      (void)taosThreadRwlockUnlock(&pVnode->metaRWLock);
+      return code;
     case TDMT_VND_VTB_TAG_COND:
-      return vnodeGetVTbTagCond(pVnode, pMsg, true);
+      (void)taosThreadRwlockRdlock(&pVnode->metaRWLock);
+      code = vnodeGetVTbTagCond(pVnode, pMsg, true);
+      (void)taosThreadRwlockUnlock(&pVnode->metaRWLock);
+      return code;
     case TDMT_VND_QUERY_SCAN_PROGRESS:
       return vnodeQueryScanProgress(pVnode, pMsg);
 #ifdef TD_ENTERPRISE
