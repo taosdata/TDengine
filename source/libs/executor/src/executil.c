@@ -1060,9 +1060,6 @@ static SArray* qBuildTagCidList(SArray* pColList) {
   for (int32_t i = 0; i < taosArrayGetSize(pColList); ++i) {
     SColumnInfo* pCol = (SColumnInfo*)taosArrayGet(pColList, i);
     if (pCol == NULL || pCol->colId < 0) continue;  // tbname pseudo column
-    // A JSON container TAG cannot take part in ref resolution: the vnode side reads
-    // literal tags by cid, while JSON STags are keyed by their inner JSON key.
-    if (pCol->type == TSDB_DATA_TYPE_JSON) continue;
 
     if (taosArrayPush(pTagCids, &pCol->colId) == NULL) {
       taosArrayDestroy(pTagCids);
@@ -1169,7 +1166,7 @@ static int32_t buildGroupInfo(SColumnInfoData* pValue, int32_t i, SArray* gInfo)
         code = terrno;
         goto end;
       }
-      memcpy(&v->data.pData, data, pValue->info.bytes);
+      memcpy(v->data.pData, data, pValue->info.bytes);
       qDebug("buildGroupInfo:%d add data type:%d, data:%"PRId64, i, pValue->info.type, v->data.val);
     } else {  // reader todo decimal
       v->data.type = pValue->info.type;
@@ -1185,6 +1182,285 @@ end:
     }
   }
   return code;
+}
+
+const char* qGetJsonTagMember(const SNode* node, col_id_t* cid) {
+  if (nodeType(node) != QUERY_NODE_OPERATOR) return NULL;
+  const SOperatorNode* op = (const SOperatorNode*)node;
+  if ((op->opType != OP_TYPE_JSON_GET_VALUE && op->opType != OP_TYPE_JSON_CONTAINS) || !op->pLeft ||
+      nodeType(op->pLeft) != QUERY_NODE_COLUMN || !op->pRight || nodeType(op->pRight) != QUERY_NODE_VALUE) {
+    return NULL;
+  }
+  const SColumnNode* col = (const SColumnNode*)op->pLeft;
+  const SValueNode*  key = (const SValueNode*)op->pRight;
+  if (col->colType != COLUMN_TYPE_TAG || col->node.resType.type != TSDB_DATA_TYPE_JSON || !key->translate ||
+      key->isNull || !IS_STR_DATA_TYPE(key->node.resType.type) || !key->datum.p) {
+    return NULL;
+  }
+  *cid = col->colId;
+  return varDataVal(key->datum.p);
+}
+
+typedef struct {
+  col_id_t    cid;
+  const char* member;
+  bool        needsValue;
+} SPartitionTagInput;
+
+typedef struct {
+  SArray* tags;  // unique SPartitionTagInput entries across the computed keys
+  bool    wholeJson;
+  bool    hasTag;
+  int32_t tbnameSlot;
+  int32_t code;
+} SPartitionExprInputs;
+
+static EDealRes collectPartitionExprInput(SNode* node, void* param) {
+  SPartitionExprInputs* ctx = param;
+  SPartitionTagInput    tag = {0};
+  tag.member = qGetJsonTagMember(node, &tag.cid);
+  if (tag.member) {
+    tag.needsValue = ((SOperatorNode*)node)->opType == OP_TYPE_JSON_GET_VALUE;
+  } else {
+    if (nodeType(node) != QUERY_NODE_COLUMN) return DEAL_RES_CONTINUE;
+    SColumnNode* col = (SColumnNode*)node;
+    if (col->colType == COLUMN_TYPE_TBNAME) ctx->tbnameSlot = col->slotId;
+    if (col->colType != COLUMN_TYPE_TAG) return DEAL_RES_CONTINUE;
+    tag.cid = col->colId;
+    ctx->wholeJson |= col->node.resType.type == TSDB_DATA_TYPE_JSON;
+  }
+  ctx->hasTag = true;
+  for (int32_t i = 0; i < taosArrayGetSize(ctx->tags); ++i) {
+    SPartitionTagInput* old = taosArrayGet(ctx->tags, i);
+    if (old->cid == tag.cid &&
+        ((!old->member && !tag.member) || (old->member && tag.member && strcmp(old->member, tag.member) == 0))) {
+      old->needsValue |= tag.needsValue;
+      return DEAL_RES_IGNORE_CHILD;
+    }
+  }
+  if (!taosArrayPush(ctx->tags, &tag)) {
+    ctx->code = terrno;
+    return DEAL_RES_ERROR;
+  }
+  return DEAL_RES_IGNORE_CHILD;
+}
+
+static int32_t projectPartitionTags(SPartitionExprInputs* ctx, STUidTagInfo* info, SArray* values, STag** result) {
+  STag* source = info->pTagVal;
+  if (!source || !source->nTag) return TSDB_CODE_SUCCESS;
+  bool json = tTagIsJson(source);
+  if (json && ctx->wholeJson) {
+    *result = source;
+    info->pTagVal = NULL;
+    return TSDB_CODE_SUCCESS;
+  }
+  taosArrayClear(values);
+  for (int32_t i = 0; i < taosArrayGetSize(ctx->tags); ++i) {
+    SPartitionTagInput* input = taosArrayGet(ctx->tags, i);
+    STagVal             value = {.cid = input->cid};
+    bool                found = false;
+    if (json != (input->member != NULL)) return TSDB_CODE_INVALID_MSG;
+    if (json) {
+      value.pKey = (char*)input->member;
+      if (!tTagGetJsonBounded(source, source->len, &value, &found)) return TSDB_CODE_INVALID_MSG;
+      // CONTAINS only observes presence. An arrow on the same member keeps its value.
+      if (!input->needsValue) {
+        value.type = TSDB_DATA_TYPE_NULL;
+        value.i64 = 0;
+      }
+    } else {
+      found = tTagGet(source, &value);
+    }
+    if (found && !taosArrayPush(values, &value)) return terrno;
+  }
+  return taosArrayGetSize(values) ? tTagNew(values, source->ver, json, result) : TSDB_CODE_SUCCESS;
+}
+
+static int32_t saveStreamPartitionInputs(SHashObj* inputs, SNodeList* group, SSDataBlock* block, SArray* uidTags) {
+  if (!inputs) return TSDB_CODE_SUCCESS;
+  int32_t                code = 0;
+  SStreamPartitionInputs saved = {0};
+  SPartitionExprInputs   ctx = {.tags = taosArrayInit(4, sizeof(SPartitionTagInput))};
+  SArray*                values = taosArrayInit(4, sizeof(STagVal));
+  SColumnInfoData*       names = NULL;
+  if (!ctx.tags || !values) {
+    code = terrno;
+    goto end;
+  }
+  SNode* key = NULL;
+  FOREACH(key, group) {
+    if (nodeType(key) == QUERY_NODE_COLUMN || nodeType(key) == QUERY_NODE_VALUE) continue;
+    ctx.hasTag = false;
+    ctx.tbnameSlot = -1;
+    nodesWalkExpr(key, collectPartitionExprInput, &ctx);
+    if ((code = ctx.code)) goto end;
+    // A separate tbname grouping key already has its registered output.
+    if (ctx.hasTag && ctx.tbnameSlot >= 0) names = taosArrayGet(block->pDataBlock, ctx.tbnameSlot);
+  }
+  for (int32_t row = 0; row < taosArrayGetSize(uidTags); ++row) {
+    STUidTagInfo* info = taosArrayGet(uidTags, row);
+    code = projectPartitionTags(&ctx, info, values, &saved.tags);
+    if (code) goto end;
+    taosMemoryFreeClear(info->pTagVal);
+    if (names) {
+      char* name = colDataGetData(names, row);
+      saved.tbname = taosMemoryCalloc(1, varDataLen(name) + 1);
+      if (!saved.tbname) {
+        code = terrno;
+        goto end;
+      }
+      memcpy(saved.tbname, varDataVal(name), varDataLen(name));
+    }
+    code = taosHashPut(inputs, &info->uid, sizeof(info->uid), &saved, sizeof(saved));
+    if (code) goto end;
+    saved = (SStreamPartitionInputs){0};
+  }
+end:
+  taosMemoryFree(saved.tags);
+  taosMemoryFree(saved.tbname);
+  taosArrayDestroy(values);
+  taosArrayDestroy(ctx.tags);
+  return code;
+}
+
+typedef struct {
+  SHashObj* inputs;
+  SArray*   uidTags;
+  int32_t   keySlot;
+} SPartitionSampleCapture;
+
+// Placeholder and execution-time values can change even when represented by a value node.
+static bool isFixedPartitionLiteral(const SNode* arg) {
+  if (nodeType(arg) != QUERY_NODE_VALUE) return false;
+  const SValueNode* val = (const SValueNode*)arg;
+  return val->placeholderNo <= 0 &&
+         !(val->flag & (VALUE_FLAG_VAL_UNSET | VALUE_FLAG_DEFERRED_QUERY_TIME | VALUE_FLAG_REMOTE_PLAN));
+}
+
+// UDF dispatch extends a shorter input column by repeating its last row.
+static int32_t copyPartitionCallCell(SColumnInfoData* cell, const SScalarParam* param, int32_t row) {
+  if (!param->columnData || param->numOfRows <= 0) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  cell->info = param->columnData->info;
+  TAOS_CHECK_RETURN(colInfoDataEnsureCapacity(cell, 1, true));
+  return colDataAssignNRows(cell, 0, param->columnData, TMIN(row, param->numOfRows - 1), 1);
+}
+
+int32_t qSaveStreamPartitionCall(const SFunctionNode* node, const SScalarParam* input, const SScalarParam* output,
+                                 int32_t row, SArray** call) {
+  size_t cellCount = 1;  // The result is always at slot zero.
+  SNode* arg = NULL;
+  FOREACH(arg, node->pParameterList) {
+    if (!isFixedPartitionLiteral(arg)) ++cellCount;
+  }
+  SArray* cells = taosArrayInit_s(sizeof(SColumnInfoData), cellCount);
+  if (!cells) return terrno;
+  int32_t code = copyPartitionCallCell(taosArrayGet(cells, 0), output, row);
+  int32_t i = 0;
+  size_t  slot = 1;
+  FOREACH(arg, node->pParameterList) {
+    if (code) break;
+    const SScalarParam* param = &input[i++];
+    if (!isFixedPartitionLiteral(arg)) code = copyPartitionCallCell(taosArrayGet(cells, slot++), param, row);
+  }
+  if (code) {
+    taosArrayDestroyEx(cells, (FDelete)colDataDestroy);
+  } else {
+    *call = cells;
+  }
+  return code;
+}
+
+bool qStreamPartitionCallMatches(const SArray* call, const SFunctionNode* node, const SScalarParam* input) {
+  if (!call) return false;
+  size_t  cells = taosArrayGetSize(call);
+  size_t  slot = 1;
+  int32_t i = 0;
+  SNode*  arg = NULL;
+  FOREACH(arg, node->pParameterList) {
+    const SScalarParam* param = &input[i++];
+    if (isFixedPartitionLiteral(arg)) continue;
+    if (slot >= cells) return false;
+    const SColumnInfoData* old = taosArrayGet(call, slot++);
+    const SColumnInfoData* now = param->columnData;
+    if (!now || param->numOfRows != 1 || old->info.type != now->info.type || old->info.bytes != now->info.bytes ||
+        old->info.precision != now->info.precision || old->info.scale != now->info.scale)
+      return false;
+    if (colDataIsNull_s(old, 0) != colDataIsNull_s(now, 0)) return false;
+    int32_t len = colDataGetRowLength(old, 0);
+    if (len != colDataGetRowLength(now, 0) || (len && memcmp(colDataGetData(old, 0), colDataGetData(now, 0), len))) {
+      return false;
+    }
+  }
+  return slot == cells;
+}
+
+static void destroyPartitionSample(void* entry) {
+  SStreamPartitionSample* sample = entry;
+  if (sample->funcType == FUNCTION_TYPE_UDF || sample->funcType == FUNCTION_TYPE_SLEEP) {
+    taosArrayDestroyEx(sample->call, (FDelete)colDataDestroy);
+    taosArrayDestroyEx(sample->lastCall, (FDelete)colDataDestroy);
+  }
+}
+
+void qDestroyStreamPartitionInputs(void* entry) {
+  SStreamPartitionInputs* inputs = entry;
+  taosMemoryFree(inputs->tags);
+  taosMemoryFree(inputs->tbname);
+  taosArrayDestroyEx(inputs->samples, destroyPartitionSample);
+}
+
+static int32_t capturePartitionSample(void* context, const SFunctionNode* node, const SScalarParam* input,
+                                      int32_t inputNum, const SScalarParam* output) {
+  SPartitionSampleCapture* capture = context;
+  int32_t rows = taosArrayGetSize(capture->uidTags);
+  if (!output->columnData || (output->numOfRows != 1 && output->numOfRows != rows)) {
+    return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+  for (int32_t i = 0; i < rows; ++i) {
+    STUidTagInfo*           info = taosArrayGet(capture->uidTags, i);
+    SStreamPartitionInputs* saved = taosHashGet(capture->inputs, &info->uid, sizeof(info->uid));
+    if (!saved) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    if (!saved->samples) {
+      saved->samples = taosArrayInit(1, sizeof(SStreamPartitionSample));
+      if (!saved->samples) return terrno;
+    }
+    SStreamPartitionSample value = {
+        .keySlot = capture->keySlot, .funcType = node->funcType, .type = output->columnData->info.type};
+    SStreamPartitionSample* sample = taosArrayPush(saved->samples, &value);
+    if (!sample) return terrno;
+    if (node->funcType == FUNCTION_TYPE_UDF || node->funcType == FUNCTION_TYPE_SLEEP) {
+      TAOS_CHECK_RETURN(qSaveStreamPartitionCall(node, input, output, i, &sample->call));
+    } else {
+      int32_t row = output->numOfRows == 1 ? 0 : i;
+      if (node->funcType == FUNCTION_TYPE_RAND) sample->seed = scalarRandSeed(input, row);
+      memcpy(&sample->valueBits, colDataGetData(output->columnData, row), sizeof(sample->valueBits));
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static EDealRes queryFilterHasTag(SNode* pNode, void* pContext) {
+  if (nodeType(pNode) == QUERY_NODE_COLUMN && ((SColumnNode*)pNode)->colType == COLUMN_TYPE_TAG) {
+    *(bool*)pContext = true;
+    return DEAL_RES_END;
+  }
+  return DEAL_RES_CONTINUE;
+}
+
+static int32_t calculatePartitionExpr(SNode* key, SArray* blocks, SScalarParam* output, SHashObj* inputs,
+                                      SArray* uidTags, int32_t keySlot) {
+  gTaskScalarExtra.pStreamInfo = NULL;
+  gTaskScalarExtra.pStreamRange = NULL;
+  // Validation only reevaluates keys that read a tag.
+  bool hasTag = false;
+  if (inputs) nodesWalkExpr(key, queryFilterHasTag, &hasTag);
+  if (!hasTag) return scalarCalculate(key, blocks, output, &gTaskScalarExtra);
+
+  SPartitionSampleCapture capture = {.inputs = inputs, .uidTags = uidTags, .keySlot = keySlot};
+  SScalarPartitionEval    partitionEval = {.context = &capture, .capture = capturePartitionSample};
+  SScalarExtraInfo      extra = gTaskScalarExtra;
+  extra.partitionEval = &partitionEval;
+  return scalarCalculate(key, blocks, output, &extra);
 }
 
 static int32_t getColInfoResultForGroupbyForStream(void* pVnode, SNodeList* group, STableListInfo* pTableListInfo,
@@ -1287,6 +1563,8 @@ static int32_t getColInfoResultForGroupbyForStream(void* pVnode, SNodeList* grou
     code = terrno;
     goto end;
   }
+  code = saveStreamPartitionInputs(pTableListInfo->partitionInputs, group, pResBlock, pUidTagList);
+  QUERY_CHECK_CODE(code, lino, end);
 
   pBlockList = taosArrayInit(2, POINTER_BYTES);
   QUERY_CHECK_NULL(pBlockList, code, lino, end, terrno);
@@ -1328,9 +1606,8 @@ static int32_t getColInfoResultForGroupbyForStream(void* pVnode, SNodeList* grou
     } else if (nodeType(pNode) == QUERY_NODE_VALUE) {
       continue;
     } else {
-      gTaskScalarExtra.pStreamInfo = NULL;
-      gTaskScalarExtra.pStreamRange = NULL;
-      code = scalarCalculate(pNode, pBlockList, &output, &gTaskScalarExtra);
+      code = calculatePartitionExpr(pNode, pBlockList, &output, pTableListInfo->partitionInputs, pUidTagList,
+                                    taosArrayGetSize(groupData));
     }
 
     if (code != TSDB_CODE_SUCCESS) {
@@ -1578,6 +1855,8 @@ int32_t getColInfoResultForGroupby(SReadHandle* pHandle, SNodeList* group, STabl
     code = terrno;
     goto end;
   }
+  code = saveStreamPartitionInputs(pTableListInfo->partitionInputs, group, pResBlock, pUidTagList);
+  QUERY_CHECK_CODE(code, lino, end);
 
   //  int64_t st1 = taosGetTimestampUs();
   //  qDebug("generate tag block rows:%d, cost:%ld us", rows, st1-st);
@@ -1628,9 +1907,8 @@ int32_t getColInfoResultForGroupby(SReadHandle* pHandle, SNodeList* group, STabl
     } else if (nodeType(pNode) == QUERY_NODE_VALUE) {
       continue;
     } else {
-      gTaskScalarExtra.pStreamInfo = NULL;
-      gTaskScalarExtra.pStreamRange = NULL;
-      code = scalarCalculate(pNode, pBlockList, &output, &gTaskScalarExtra);
+      code = calculatePartitionExpr(pNode, pBlockList, &output, pTableListInfo->partitionInputs, pUidTagList,
+                                    taosArrayGetSize(groupData));
     }
 
     if (code != TSDB_CODE_SUCCESS) {
@@ -2457,14 +2735,6 @@ typedef struct {
   SArray*         pCols;
   SRefChainCtx    refs;
 } STagRefChildFilterCtx;
-
-static EDealRes queryFilterHasTag(SNode* pNode, void* pContext) {
-  if (nodeType(pNode) == QUERY_NODE_COLUMN && ((SColumnNode*)pNode)->colType == COLUMN_TYPE_TAG) {
-    *(bool*)pContext = true;
-    return DEAL_RES_END;
-  }
-  return DEAL_RES_CONTINUE;
-}
 
 static EDealRes queryFilterHasRefTag(SNode* pNode, void* pContext) {
   if (nodeType(pNode) == QUERY_NODE_COLUMN && ((SColumnNode*)pNode)->colType == COLUMN_TYPE_TAG &&

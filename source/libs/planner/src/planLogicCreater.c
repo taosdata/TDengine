@@ -55,6 +55,7 @@ typedef struct SLogicPlanContext {
   SLogicNode*   pCurrRoot;
   SSHashObj*    pChildTables;
   SSHashObj*    pInheritedPrunedCols;
+  SSHashObj*    pInheritedRowsetCols;  // explicit TIME_ALIGN timestamp sources when output_raw is false
   bool          inheritedPrunedData;  // pruned data columns still contribute timestamps
   const SArray* pInheritedAlignRules;
   const SNode*  pInheritedRange;
@@ -2602,13 +2603,34 @@ static int32_t createInheritedAlignInput(SLogicPlanContext* pCxt, SSelectStmt* p
     nodesDestroyList(required);
     return terrno;
   }
+  SSHashObj* rowset = NULL;
+  if (!pTable->outputRaw) {
+    rowset = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY));
+    if (!rowset) PLAN_ERR_JRET(terrno);
+  }
   PLAN_ERR_JRET(collectInheritedJoinTimeCols(pSelect->pFromTable, pTable->table.tableAlias, &required));
   // Generated leaves expose the parent schema in order, with the primary timestamp first.
   // A nested temporal JOIN inherits a different driving key only from an input that consumes it.
-  bool prunedData = false;
+  SSelectStmt* firstLeaf = (SSelectStmt*)(set ? setOperatorChildAt(set, 0) : pTable->pSubquery);
+  if (!firstLeaf->pFromTable || nodeType(firstLeaf->pFromTable) != QUERY_NODE_VIRTUAL_TABLE) {
+    PLAN_ERR_JRET(TSDB_CODE_PAR_INVALID_TABLE_TYPE);
+  }
+  const STableMeta* leafMeta = ((SVirtualTableNode*)firstLeaf->pFromTable)->pMeta;
+  bool              hasDataRule = false;
+  bool              prunedData = false;
   for (int32_t j = taosArrayGetSize(pTable->pAlignCols); j-- > 0;) {
     const SAlignOutCol* rule = taosArrayGet(pTable->pAlignCols, j);
-    if (!referencesAlignOutput(required, rule->outName)) taosArrayRemove(pTable->pAlignCols, j);
+    bool                used = referencesAlignOutput(required, rule->outName);
+    if (rowset) {
+      hasDataRule = hasDataRule || getNormalColSchemaIndex(leafMeta, rule->srcName) > 0;
+      PLAN_ERR_JRET(tSimpleHashPut(rowset, rule->srcName, strlen(rule->srcName), NULL, 0));
+      // A rule that shadows a projected column retains its timestamps even when only count(*) consumes the row.
+      if (strcmp(rule->srcName, rule->outName) != 0) {
+        SColumnNode* shadow = (SColumnNode*)findAlignInputTarget(firstLeaf->pProjectionList, rule->outName);
+        if (shadow) PLAN_ERR_JRET(tSimpleHashPut(rowset, shadow->colName, strlen(shadow->colName), NULL, 0));
+      }
+    }
+    if (!used) taosArrayRemove(pTable->pAlignCols, j);
   }
   // Aligned references consume their rule's source, even if another raw column has the output name.
   filterTimeAlignNodes(required);
@@ -2648,16 +2670,21 @@ static int32_t createInheritedAlignInput(SLogicPlanContext* pCxt, SSelectStmt* p
     }
   }
   pCxt->pInheritedPrunedCols = pruned;
+  // A tag or the primary timestamp has a value on every input row. With no data rule,
+  // retain the timestamp sources of the original leaf projection.
+  pCxt->pInheritedRowsetCols = hasDataRule ? rowset : NULL;
   pCxt->inheritedPrunedData = prunedData;
   pCxt->pInheritedAlignRules = pTable->pAlignCols;
   // The outer SELECT range belongs to the JOIN result when this table is one input.
   pCxt->pInheritedRange = pSelect->pFromTable == (SNode*)pTable ? pSelect->pTimeRange : NULL;
   code = createQueryLogicNode(pCxt, pTable->pSubquery, pRoot);
   pCxt->pInheritedPrunedCols = NULL;
+  pCxt->pInheritedRowsetCols = NULL;
   pCxt->inheritedPrunedData = false;
   pCxt->pInheritedAlignRules = NULL;
   pCxt->pInheritedRange = NULL;
 _return:
+  tSimpleHashCleanup(rowset);
   tSimpleHashCleanup(pruned);
   nodesDestroyList(required);
   return code;
@@ -6627,7 +6654,7 @@ static bool hasVirtualTagRefPseudoCol(SVirtualTableNode* pVirtualTable, SVirtual
   return false;
 }
 
-static int32_t keepOnlyLocalTagPseudoCols(SVirtualTableNode* pVirtualTable, SVirtualScanLogicNode* pVtableScan) {
+static int32_t keepOnlyLocalTagPseudoCols(SVirtualScanLogicNode* pVtableScan) {
   int32_t code = TSDB_CODE_SUCCESS;
 
   if (pVtableScan->pScanPseudoCols == NULL) {
@@ -6639,18 +6666,9 @@ static int32_t keepOnlyLocalTagPseudoCols(SVirtualTableNode* pVirtualTable, SVir
 
   SNode* pNode = NULL;
   FOREACH(pNode, pVtableScan->pScanPseudoCols) {
-    bool keepInPseudoCols = true;
-
-    if (nodeType(pNode) == QUERY_NODE_COLUMN) {
-      // const-ref tags (vntb/ntb source) stay -- the scan operator resolves them itself;
-      // membership in the classified pConstRefTags is the single source of truth
-      if (isVirtualTagRefCol(pVirtualTable, pNode) &&
-          !isClassifiedConstRefTag(pVtableScan, ((SColumnNode*)pNode)->colId)) {
-        keepInPseudoCols = false;
-      }
-    }
-
-    if (keepInPseudoCols) {
+    // Only tags provided by a separate reference scan leave the pseudo-column list.
+    if (nodeType(pNode) != QUERY_NODE_COLUMN ||
+        !timeAlignScanColExists(pVtableScan->pRefTagCols, ((SColumnNode*)pNode)->colId)) {
       SNode* pClone = NULL;
       code = nodesCloneNode(pNode, &pClone);
       if (code != TSDB_CODE_SUCCESS) {
@@ -6979,12 +6997,23 @@ static void freeTagClassifyResult(STagClassifyResult* pResult) {
   memset(pResult, 0, sizeof(STagClassifyResult));
 }
 
+// A deferred tag is filled in the virtual table's slot. Consumers must use that same slot key.
+static EDealRes useDeferredTagSlot(SNode* node, void* context) {
+  if (nodeType(node) != QUERY_NODE_COLUMN) return DEAL_RES_CONTINUE;
+  SColumnNode*       col = (SColumnNode*)node;
+  const SColumnNode* tag = context;
+  if (col->colType == COLUMN_TYPE_TAG && !col->isAlignOut && col->colId == tag->colId && col->tableId == tag->tableId &&
+      strcmp(col->tableAlias, tag->tableAlias) == 0) {
+    col->hasRef = false;
+  }
+  return DEAL_RES_CONTINUE;
+}
+
 /**
  * Classify tag columns into local tags and referenced tags
  */
-static int32_t classifyTagColumns(SVirtualTableNode* pVirtualTable,
-                                   SVirtualScanLogicNode* pVtableScan,
-                                   STagClassifyResult* pResult) {
+static int32_t classifyTagColumns(SVirtualTableNode* pVirtualTable, SVirtualScanLogicNode* pVtableScan,
+                                  STagClassifyResult* pResult, SSelectStmt* pSelect, SHashObj* alignRefTables) {
   if (!pVtableScan->pScanPseudoCols) {
     return TSDB_CODE_SUCCESS;
   }
@@ -7025,6 +7054,15 @@ static int32_t classifyTagColumns(SVirtualTableNode* pVirtualTable,
         planError("Invalid ref table key for db=%s table=%s",
                   pTagRef->refDbName, pTagRef->refTableName);
         PLAN_ERR_RET(TSDB_CODE_INVALID_PARA);
+      }
+
+      if (alignRefTables && !taosHashGet(alignRefTables, refKey, strlen(refKey))) {
+        // DynQueryCtrl reads the child's current binding on open. Keep a tag slot even when its
+        // source cannot be planned, so the runtime lookup can report it or use a repaired binding.
+        pCol->hasRef = false;
+        nodesWalkSelectStmt(pSelect, SQL_CLAUSE_FROM, useDeferredTagSlot, pCol);
+        PLAN_ERR_RET(nodesListStrictAppend(pResult->pLocalTags, pNode));
+        continue;
       }
 
       SNodeList** ppRefCols = taosHashGet(pResult->pRefSourceMap, refKey, strlen(refKey));
@@ -7673,9 +7711,12 @@ static int32_t createVirtualSuperTableLogicNode(SLogicPlanContext* pCxt, SSelect
   // === Phase 0: Classify tags into local tags and referenced tags ===
   STagClassifyResult tagResult = {0};
   PLAN_ERR_JRET(initTagClassifyResult(&tagResult));
-  PLAN_ERR_JRET(appendCondTagPseudoCols(pSelect->pWhere, &pVtableScan->pScanPseudoCols));
+  bool alignStream = alignedCalc || pCxt->pInheritedPrunedCols;
+  // The aligned scan already collected WHERE tags for its own table alias.
+  if (!alignStream) PLAN_ERR_JRET(appendCondTagPseudoCols(pSelect->pWhere, &pVtableScan->pScanPseudoCols));
   PLAN_ERR_JRET(eliminateDupVirtualTagCols(pVtableScan->pScanPseudoCols));
-  PLAN_ERR_JRET(classifyTagColumns(pVirtualTable, pVtableScan, &tagResult));
+  PLAN_ERR_JRET(
+      classifyTagColumns(pVirtualTable, pVtableScan, &tagResult, pSelect, alignStream ? pRefTableNodeMap : NULL));
 
   // Set flags based on classification
   pVtableScan->hasTagRef = (tagResult.pRefTagCols && LIST_LENGTH(tagResult.pRefTagCols) > 0);
@@ -7695,7 +7736,7 @@ static int32_t createVirtualSuperTableLogicNode(SLogicPlanContext* pCxt, SSelect
     PLAN_ERR_JRET(eliminateDupVirtualTagCols(pVtableScan->pConstRefTags));
   }
 
-  PLAN_ERR_JRET(keepOnlyLocalTagPseudoCols(pVirtualTable, pVtableScan));
+  PLAN_ERR_JRET(keepOnlyLocalTagPseudoCols(pVtableScan));
 
   planDebug("[SuperTable] TagRef classification: hasTagRef=%d, hasLocalTag=%d, refTags=%d, localTags=%d",
             pVtableScan->hasTagRef, pVtableScan->hasLocalTag,
@@ -7880,7 +7921,9 @@ static int32_t createVirtualSuperTableLogicNode(SLogicPlanContext* pCxt, SSelect
   if (alignedCalc || pCxt->pInheritedPrunedCols) {
     // A generated leaf whose original projection contained only ts/tags read
     // every referenced source, including columns declared by the leaf itself.
-    bool inheritedAllSources = pCxt->pInheritedPrunedCols && scanAllCols && !pCxt->inheritedPrunedData;
+    SSHashObj* inheritedSources = pCxt->pInheritedRowsetCols ? pCxt->pInheritedRowsetCols : pCxt->pInheritedPrunedCols;
+    bool       inheritedAllSources =
+        pCxt->pInheritedPrunedCols && !pCxt->pInheritedRowsetCols && scanAllCols && !pCxt->inheritedPrunedData;
     // The prefix follows the compact value slots. Additional references only select timestamp sources.
     SNodeList* cols = pDynCtrl->vtbScan.pScanCols;
     pDynCtrl->vtbScan.numValueCols = LIST_LENGTH(cols);
@@ -7888,8 +7931,7 @@ static int32_t createVirtualSuperTableLogicNode(SLogicPlanContext* pCxt, SSelect
       const SSchema* schema = &pVirtualTable->pMeta->schema[i];
       if (timeAlignScanColExists(cols, schema->colId)) continue;
       bool contributes = inheritedAllSources || pVirtualTable->outputRaw ||
-                         (pCxt->pInheritedPrunedCols &&
-                          tSimpleHashGet(pCxt->pInheritedPrunedCols, schema->name, strlen(schema->name)));
+                         (inheritedSources && tSimpleHashGet(inheritedSources, schema->name, strlen(schema->name)));
       for (int32_t j = 0; !contributes && j < taosArrayGetSize(pVirtualTable->pAlignCols); ++j) {
         const SAlignOutCol* out = taosArrayGet(pVirtualTable->pAlignCols, j);
         contributes = out->srcColId == schema->colId;
@@ -8141,7 +8183,7 @@ static int32_t createVirtualNormalChildTableLogicNode(SLogicPlanContext* pCxt, S
   PLAN_ERR_JRET(initTagClassifyResult(&tagResult));
   PLAN_ERR_JRET(appendCondTagPseudoCols(pSelect->pWhere, &pVtableScan->pScanPseudoCols));
   PLAN_ERR_JRET(eliminateDupVirtualTagCols(pVtableScan->pScanPseudoCols));
-  PLAN_ERR_JRET(classifyTagColumns(pVirtualTable, pVtableScan, &tagResult));
+  PLAN_ERR_JRET(classifyTagColumns(pVirtualTable, pVtableScan, &tagResult, pSelect, NULL));
 
   // Set flags based on classification
   pVtableScan->hasTagRef = (tagResult.pRefTagCols && LIST_LENGTH(tagResult.pRefTagCols) > 0);

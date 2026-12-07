@@ -63,6 +63,7 @@ typedef struct STranslateContext {
   bool                     dual;  // whether select stmt without from stmt, true for without.
   bool                     skipCheck;
   bool                     refTable;
+  bool                     streamTimeAlignInput;  // Only local scan operators may be built for this input.
   bool                     isCurrOpIn;
   bool                     inJoinOnCond;
   SNode*                   pStreamCalcRoot;  // borrowed root query while translating CREATE STREAM AS

@@ -5828,6 +5828,54 @@ TEST(StreamAncestorContextTest, SingleLayerFetchGoldenUnchanged) {
             bytes);
 }
 
+TEST(StreamAlignVtbRefTest, BatchPreservesVirtualColumnsAndAcceptsLegacyRequests) {
+  SStreamVtbRefReq lookups[2] = {};
+  tstrncpy(lookups[0].req.tbName, "pressure", sizeof(lookups[0].req.tbName));
+  tstrncpy(lookups[1].req.tbName, "temperature", sizeof(lookups[1].req.tbName));
+  tstrncpy(lookups[0].virtualColName, "ds", sizeof(lookups[0].virtualColName));
+  tstrncpy(lookups[1].virtualColName, "temp", sizeof(lookups[1].virtualColName));
+  SSysTableScanVtbRefReq legacyLookup[] = {lookups[0].req, lookups[1].req};
+  SArray                 refs = {};
+  refs.size = refs.capacity = 2;
+  SSysTableScanOperatorParam scan = {&refs};
+  SOperatorParam             op = {};
+  op.opType = QUERY_NODE_PHYSICAL_PLAN_SYSTABLE_SCAN;
+  op.value = &scan;
+  SResFetchReq source = {};
+  source.pOpParam = &op;
+
+  for (bool named : {false, true}) {
+    refs.elemSize = named ? sizeof(lookups[0]) : sizeof(legacyLookup[0]);
+    refs.pData = named ? static_cast<void*>(lookups) : static_cast<void*>(legacyLookup);
+    auto         bytes = serializeFetchRequest(source, false, false);
+    const size_t offset = frameOffset(bytes, SRES_FETCH_VTB_REF_COLUMNS_FRAME_MAGIC);
+    EXPECT_EQ(named, offset < bytes.size());
+    for (bool badCount : {false, true}) {
+      if (badCount && !named) continue;
+      if (badCount) writeU32(&bytes, offset + 2 * sizeof(uint32_t) + 2 * sizeof(uint16_t), 1);
+      FetchRequestGuard decoded;
+      int32_t           code = tDeserializeSResFetchReq(bytes.data(), bytes.size(), &decoded.request);
+      EXPECT_EQ(badCount ? TSDB_CODE_INVALID_MSG : TSDB_CODE_SUCCESS, code);
+      ASSERT_NE(nullptr, decoded.request.pOpParam);
+      auto* result = static_cast<SSysTableScanOperatorParam*>(decoded.request.pOpParam->value);
+      ASSERT_NE(nullptr, result);
+      if (code == 0) {
+        ASSERT_EQ(refs.elemSize, result->pVtbRefReqs->elemSize);
+        for (int i = 0; i < 2; ++i) {
+          const auto* req = static_cast<const SSysTableScanVtbRefReq*>(taosArrayGet(result->pVtbRefReqs, i));
+          EXPECT_STREQ(lookups[i].req.tbName, req->tbName);
+          if (named) {
+            EXPECT_STREQ(lookups[i].virtualColName, reinterpret_cast<const SStreamVtbRefReq*>(req)->virtualColName);
+          }
+        }
+      }
+      taosArrayDestroy(result->pVtbRefReqs);
+      taosMemoryFree(result);
+      taosMemoryFree(decoded.request.pOpParam);
+    }
+  }
+}
+
 TEST(StreamFetchResetModeTest, AbsentFrameKeepsLegacyBytesAndDefaultsFresh) {
   SResFetchReq source = {};
   source.header.vgId = 7;

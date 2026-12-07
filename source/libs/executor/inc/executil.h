@@ -197,6 +197,7 @@ typedef struct STableListInfo {
   int32_t*         groupOffset;       // keep the offset value for each group in the tableList
   SArray*          pTableList;
   SHashObj*        map;           // speedup acquire the tableQueryInfo by table uid
+  SHashObj*        partitionInputs;  // borrowed from the TIME_ALIGN reader during registration
   SHashObj*        pTbnameMap;    // key: uid, value: an owned name resolved from a tbname condition
   SHashObj*        remainGroups;  // remaining group has not yet processed the empty group
   // Optional reusable scalar group results. pGroupDataSlots is derived from the

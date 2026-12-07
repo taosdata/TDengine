@@ -186,6 +186,7 @@ typedef struct SCollectMetaKeyCxt {
   SParseMetaCache* pMetaCache;
   SNode*           pStmt;
   bool             collectVStbRefDbs;
+  bool             createStream;
 } SCollectMetaKeyCxt;
 
 typedef struct SCollectMetaKeyFromExprCxt {
@@ -561,6 +562,7 @@ static EDealRes collectMetaKeyFromExprImpl(SNode* pNode, void* pContext) {
     case QUERY_NODE_REAL_TABLE:
       return collectMetaKeyFromRealTable(pCxt, (SRealTableNode*)pNode);
     case QUERY_NODE_TIME_ALIGN_TABLE: {
+      if (pCxt->pComCxt->createStream) pCxt->pComCxt->pMetaCache->deferMissingVtableSources = true;
       STimeAlignTableNode* pAlign = (STimeAlignTableNode*)pNode;
       if (pAlign->pRealTableNode != NULL) {
         return DEAL_RES_CONTINUE;  // The type-aware walker visits the input child.
@@ -1568,7 +1570,9 @@ static int32_t collectMetaKeyFromCreateStream(SCollectMetaKeyCxt* pCxt, SCreateS
   }
   PAR_ERR_RET(reserveDbCfgInCache(pCxt->pParseCxt->acctId, pStmt->streamDbName, pCxt->pMetaCache));
   SNode* pTriggerSource = ((SStreamTriggerNode*)pStmt->pTrigger)->pTrigerTable;
+  pCxt->createStream = true;
   if (pTriggerSource != NULL && nodeType(pTriggerSource) == QUERY_NODE_TIME_ALIGN_TABLE) {
+    pCxt->pMetaCache->deferMissingVtableSources = true;
     pTriggerSource = ((STimeAlignTableNode*)pTriggerSource)->pRealTableNode;
   }
   SRealTableNode* pTriggerTable = (SRealTableNode*)pTriggerSource;

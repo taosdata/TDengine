@@ -2850,6 +2850,7 @@ int32_t cloneCatalogReq(SCatalogReq **ppTarget, SCatalogReq *pSrc) {
     pTarget->svrVerRequired = pSrc->svrVerRequired;
     pTarget->forceUpdate = pSrc->forceUpdate;
     pTarget->forceUpdateTbMetaOnly = pSrc->forceUpdateTbMetaOnly;
+    pTarget->deferMissingVtableSources = pSrc->deferMissingVtableSources;
     pTarget->cloned = true;
     pTarget->pExtSourceCheck = taosArrayDup(pSrc->pExtSourceCheck, NULL);
     pTarget->pExtTableMeta = taosArrayDup(pSrc->pExtTableMeta, NULL);
