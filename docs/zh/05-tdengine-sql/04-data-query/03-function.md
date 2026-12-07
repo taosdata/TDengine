@@ -674,11 +674,14 @@ Query OK, 1 row(s) in set
 
 ```sql
 POW(expr1, expr2)
+POWER(expr1, expr2)
 ```
 
 **函数分类**：标量函数。
 
 **功能说明**：获得 expr1 的指数为 expr2 的幂。
+
+**同义词**：`POWER` 是 `POW` 的同义词，二者语义与返回结果完全一致。
 
 **返回结果类型**：`DOUBLE`。
 

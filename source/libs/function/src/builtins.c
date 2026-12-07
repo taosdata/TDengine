@@ -10241,6 +10241,46 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
     .sprocessFunc = ceilFunction,
     .finalizeFunc = NULL,
   },
+  // POWER is a synonym of POW (MySQL-compatible). It reuses the exact same function type,
+  // translate function, and scalar execution function as POW; only the registered name differs.
+  // Reusing FUNCTION_TYPE_POW also keeps federated-query SQL dialect rendering (PostgreSQL,
+  // SQL Server, Oracle, InfluxQL emit POWER) working without any extra changes.
+  //
+  // This entry MUST stay at the end of funcMgtBuiltins[]. fmGetFuncId() returns the index
+  // of this table, so inserting a new entry in the middle would renumber every following
+  // function and break serialized plans that store function IDs (e.g. parserTest golden data).
+  {
+    .name = "power",
+    .type = FUNCTION_TYPE_POW,
+    .classification = FUNC_MGT_SCALAR_FUNC,
+    .fqPushCap = 0x7 | FQ_CAP_SQLSERVER | FQ_CAP_ORACLE,  // FQ_CAP_ALL + SQL Server + Oracle
+    .parameters = {.minParamNum = 2,
+                   .maxParamNum = 2,
+                   .paramInfoPattern = 1,
+                   // POWER(X, Y): both arguments accept numeric types or NULL, same as POW.
+                   .inputParaInfo[0][0] = {.isLastParam = false,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][1] = {.isLastParam = true,
+                                           .startParam = 2,
+                                           .endParam = 2,
+                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   // The result of POWER is always DOUBLE, identical to POW.
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_DOUBLE_TYPE}},
+    .translateFunc = translateOutDouble,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    // Directly reuse powFunction (libm pow() with NULL propagation and Inf/NaN -> NULL).
+    .sprocessFunc = powFunction,
+    .finalizeFunc = NULL,
+  },
 };
 
 // clang-format on
