@@ -1000,6 +1000,10 @@ int32_t tSerializeSMCreateStbReq(void *buf, int32_t bufLen, SMCreateStbReq *pReq
   }
   TAOS_CHECK_EXIT(tEncodeI16(&encoder, pReq->ownColStart));
   TAOS_CHECK_EXIT(tEncodeI16(&encoder, pReq->ownTagStart));
+  // RECORD_RECV_TIME, appended last for compatibility; a virtual super table does not support it
+  if (!pReq->virtualStb) {
+    TAOS_CHECK_EXIT(tEncodeI8(&encoder, pReq->recordRecvTime));
+  }
 
   tEndEncode(&encoder);
 
@@ -1161,6 +1165,13 @@ int32_t tDeserializeSMCreateStbReq(void *buf, int32_t bufLen, SMCreateStbReq *pR
     pReq->numParents = 0;
   }
 
+  // RECORD_RECV_TIME: absent in messages from older versions and for a virtual super table, means off
+  if (!pReq->virtualStb && !tDecodeIsEnd(&decoder)) {
+    TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->recordRecvTime));
+  } else {
+    pReq->recordRecvTime = RECV_TIME_OFF;
+  }
+
   tEndDecode(&decoder);
 
 _exit:
@@ -1300,6 +1311,10 @@ int32_t tSerializeSMAlterStbReq(void *buf, int32_t bufLen, SMAlterStbReq *pReq) 
       TAOS_CHECK_EXIT(tEncodeCStr(&encoder, pReq->parentStbFNames[i]));
     }
   }
+  // RECORD_RECV_TIME, appended last for compatibility
+  if (pReq->alterType == TSDB_ALTER_TABLE_UPDATE_OPTIONS) {
+    TAOS_CHECK_EXIT(tEncodeI8(&encoder, pReq->recordRecvTime));
+  }
   tEndEncode(&encoder);
 
 _exit:
@@ -1421,6 +1436,12 @@ int32_t tDeserializeSMAlterStbReq(void *buf, int32_t bufLen, SMAlterStbReq *pReq
     for (int32_t i = 0; i < pReq->numParents; ++i) {
       TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->parentStbFNames[i], sizeof(pReq->parentStbFNames[i])));
     }
+  }
+  // -1: not specified in this ALTER
+  if (pReq->alterType == TSDB_ALTER_TABLE_UPDATE_OPTIONS && !tDecodeIsEnd(&decoder)) {
+    TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->recordRecvTime));
+  } else {
+    pReq->recordRecvTime = -1;
   }
   tEndDecode(&decoder);
 
@@ -7542,6 +7563,11 @@ int32_t tSerializeSTableCfgRsp(void *buf, int32_t bufLen, STableCfgRsp *pRsp) {
   if (hasColRef(pRsp->tableType)) {
     TAOS_CHECK_EXIT(tEncodeVtableReferenceExt(&encoder, &pRsp->referenceExt));
   }
+  // RECORD_RECV_TIME, appended last for compatibility; virtual tables (normal, child and
+  // super) do not support the feature, so they do not carry it
+  if (!hasColRef(pRsp->tableType) && !pRsp->virtualStb) {
+    TAOS_CHECK_EXIT(tEncodeI8(&encoder, pRsp->recordRecvTime));
+  }
   tEndEncode(&encoder);
 
 _exit:
@@ -7767,6 +7793,11 @@ int32_t tDeserializeSTableCfgRsp(void *buf, int32_t bufLen, STableCfgRsp *pRsp) 
 
   if (hasColRef(pRsp->tableType) && !tDecodeIsEnd(&decoder)) {
     TAOS_CHECK_EXIT(tDecodeVtableReferenceExt(&decoder, &pRsp->referenceExt));
+  }
+  if (!tDecodeIsEnd(&decoder) && !hasColRef(pRsp->tableType) && !pRsp->virtualStb) {
+    TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pRsp->recordRecvTime));
+  } else {
+    pRsp->recordRecvTime = RECV_TIME_OFF;
   }
   tEndDecode(&decoder);
 
@@ -12902,6 +12933,11 @@ static int32_t tEncodeSTableMetaRsp(SEncoder *pEncoder, STableMetaRsp *pRsp) {
     TAOS_CHECK_RETURN(tEncodeI32(pEncoder, TMSG_TABLE_META_REFERENCE_MARKER));
     TAOS_CHECK_RETURN(tEncodeVtableReferenceExt(pEncoder, &pRsp->referenceExt));
   }
+  // RECORD_RECV_TIME, appended last for compatibility; virtual tables (normal, child and super)
+  // do not support the feature, so they do not carry it
+  if (!hasColRef(pRsp->tableType) && !pRsp->virtualStb) {
+    TAOS_CHECK_RETURN(tEncodeI8(pEncoder, pRsp->recordRecvTime));
+  }
   return 0;
 }
 
@@ -13057,7 +13093,8 @@ static int32_t tableMetaScanFrame(const void *buf, int32_t bufLen) {
   }
 
   if (cursor.p == cursor.end) return TSDB_CODE_SUCCESS;
-  TAOS_CHECK_RETURN(tableMetaScanFixed(&cursor, sizeof(int8_t), NULL));
+  const uint8_t *pVirtualStb = NULL;
+  TAOS_CHECK_RETURN(tableMetaScanFixed(&cursor, sizeof(int8_t), &pVirtualStb));
   int32_t numOfColRefs = 0;
   bool    colHasRefs[TSDB_MAX_COLUMNS] = {0};
   TAOS_CHECK_RETURN(tableMetaScanI32(&cursor, &numOfColRefs));
@@ -13163,6 +13200,10 @@ static int32_t tableMetaScanFrame(const void *buf, int32_t bufLen) {
     tDecoderClear(&extensionDecoder);
     TAOS_CHECK_RETURN(code);
     return complete ? TSDB_CODE_SUCCESS : TSDB_CODE_INVALID_MSG;
+  }
+  // RECORD_RECV_TIME: one trailing int8 appended last for non-virtual tables
+  if (!hasColRef((int8_t)*pTableType) && !*pVirtualStb && cursor.p != cursor.end) {
+    TAOS_CHECK_RETURN(tableMetaScanFixed(&cursor, sizeof(int8_t), NULL));
   }
   return cursor.p == cursor.end ? TSDB_CODE_SUCCESS : TSDB_CODE_INVALID_MSG;
 }
@@ -13348,6 +13389,11 @@ static int32_t tDecodeSTableMetaRsp(SDecoder *pDecoder, STableMetaRsp *pRsp) {
       TAOS_CHECK_RETURN(tDecodeI32(pDecoder, &marker));
       TAOS_CHECK_RETURN(tDecodeVtableReferenceExt(pDecoder, &pRsp->referenceExt));
     }
+  }
+  if (!tDecodeIsEnd(pDecoder) && !hasColRef(pRsp->tableType) && !pRsp->virtualStb) {
+    TAOS_CHECK_RETURN(tDecodeI8(pDecoder, &pRsp->recordRecvTime));
+  } else {
+    pRsp->recordRecvTime = 0;
   }
   return 0;
 }
@@ -21830,6 +21876,10 @@ int tEncodeSVCreateTbReq(SEncoder *pCoder, const SVCreateTbReq *pReq) {
   if (hasColRef(pReq->type)) {
     TAOS_CHECK_EXIT(tEncodeVtableReferenceExt(pCoder, &pReq->referenceExt));
   }
+  // RECORD_RECV_TIME, appended last for compatibility (normal table only)
+  if (pReq->type == TSDB_NORMAL_TABLE) {
+    TAOS_CHECK_EXIT(tEncodeI8(pCoder, pReq->recordRecvTime));
+  }
   tEndEncode(pCoder);
 _exit:
   return code;
@@ -22060,6 +22110,12 @@ int tDecodeSVCreateTbReq(SDecoder *pCoder, SVCreateTbReq *pReq) {
 
   if (hasColRef(pReq->type) && !tDecodeIsEnd(pCoder)) {
     TAOS_CHECK_EXIT(tDecodeVtableReferenceExt(pCoder, &pReq->referenceExt));
+  }
+  // RECORD_RECV_TIME: appended last, absent from older messages means not set
+  if (pReq->type == TSDB_NORMAL_TABLE && !tDecodeIsEnd(pCoder)) {
+    TAOS_CHECK_EXIT(tDecodeI8(pCoder, &pReq->recordRecvTime));
+  } else {
+    pReq->recordRecvTime = RECV_TIME_OFF;
   }
   tEndDecode(pCoder);
 _exit:
@@ -22707,6 +22763,8 @@ int32_t tEncodeSVAlterTbReq(SEncoder *pEncoder, const SVAlterTbReq *pReq) {
   TAOS_CHECK_EXIT(tEncodeBool(pEncoder, pReq->hasExpectedRversion));
   TAOS_CHECK_EXIT(tEncodeI32(pEncoder, pReq->expectedRversion));
   TAOS_CHECK_EXIT(tEncodeCStr(pEncoder, pReq->charset ? pReq->charset : ""));
+  // RECORD_RECV_TIME, appended last for compatibility
+  TAOS_CHECK_EXIT(tEncodeI8(pEncoder, pReq->recordRecvTime));
   tEndEncode(pEncoder);
 _exit:
   return code;
@@ -23252,6 +23310,12 @@ int32_t tDecodeSVAlterTbReq(SDecoder *pDecoder, SVAlterTbReq *pReq) {
     char *charset = NULL;
     TAOS_CHECK_EXIT(tDecodeBoundedCStr(pDecoder, &charset, TD_CHARSET_LEN));
     if (charset != NULL && charset[0] != 0) pReq->charset = charset;
+  }
+  // RECORD_RECV_TIME: appended last; -1 means not specified (absent from older messages)
+  if (!tDecodeIsEnd(pDecoder)) {
+    TAOS_CHECK_EXIT(tDecodeI8(pDecoder, &pReq->recordRecvTime));
+  } else {
+    pReq->recordRecvTime = -1;
   }
   for (int32_t i = 0; i < taosArrayGetSize(pReq->pMultiTag); ++i) {
     SUpdatedTagVal *tag = taosArrayGet(pReq->pMultiTag, i);
@@ -27270,4 +27334,53 @@ _OVER:
 
 void tFreeSExtSourceHbRsp(SExtSourceHbRsp *pRsp) {
   if (pRsp) taosArrayDestroy(pRsp->pSources);
+}
+
+int32_t tAppendRecvTimeColumn(SSchema **ppCols, SColCmpr **ppCmpr, SExtSchema **ppExt, int32_t n) {
+  SSchema *pCols = taosMemoryRealloc(*ppCols, sizeof(SSchema) * (n + 1));
+  if (pCols == NULL) return terrno;
+  /* *ppCols original buffer is now freed by realloc; hold pCols until all succeed */
+
+  SColCmpr *pCmpr = NULL;
+  if (ppCmpr != NULL && *ppCmpr != NULL) {
+    pCmpr = taosMemoryRealloc(*ppCmpr, sizeof(SColCmpr) * (n + 1));
+    if (pCmpr == NULL) {
+      taosMemoryFree(pCols);
+      *ppCols = NULL;
+      return terrno;
+    }
+  }
+
+  SExtSchema *pExt = NULL;
+  if (ppExt != NULL && *ppExt != NULL) {
+    pExt = taosMemoryRealloc(*ppExt, sizeof(SExtSchema) * (n + 1));
+    if (pExt == NULL) {
+      taosMemoryFree(pCols);
+      *ppCols = NULL;
+      if (pCmpr != NULL) {
+        taosMemoryFree(pCmpr);
+        *ppCmpr = NULL;
+      }
+      return terrno;
+    }
+  }
+
+  *ppCols = pCols;
+  if (pCmpr != NULL) *ppCmpr = pCmpr;
+  if (pExt != NULL) {
+    *ppExt = pExt;
+    memset(&pExt[n], 0, sizeof(SExtSchema));
+  }
+
+  SSchema *pHidden = &pCols[n];
+  memset(pHidden, 0, sizeof(SSchema));
+  pHidden->type = TSDB_DATA_TYPE_TIMESTAMP;
+  pHidden->bytes = tDataTypes[TSDB_DATA_TYPE_TIMESTAMP].bytes;
+  pHidden->colId = TSDB_RECV_TIME_COL_ID;  // reserved id, not taken from nextColId
+  tstrncpy(pHidden->name, TSDB_RECV_TIME_COL_NAME, TSDB_COL_NAME_LEN);
+  if (ppCmpr != NULL && *ppCmpr != NULL) {
+    (*ppCmpr)[n].id = TSDB_RECV_TIME_COL_ID;
+    (*ppCmpr)[n].alg = createDefaultColCmprByType(TSDB_DATA_TYPE_TIMESTAMP);
+  }
+  return TSDB_CODE_SUCCESS;
 }

@@ -1105,6 +1105,11 @@ int32_t tqCheckSchema(STqReader* pReader, SSubmitTbData* pSubmitTbData, bool* pS
       taosMemoryFree(pExtSchema);
       return TSDB_CODE_TQ_TABLE_SCHEMA_NOT_FOUND;
     }
+    // RECORD_RECV_TIME: rows in the WAL are the client's rows, built without the hidden receive-time column, and the
+    // subscription must not expose it. Drop it (always the last column) from the schema used to read them.
+    if (HAS_RECV_TIME_COL(pSchemaWrapper->pSchema, pSchemaWrapper->nCols)) {
+      pSchemaWrapper->nCols--;
+    }
     pTSchema = tBuildTSchema(pSchemaWrapper->pSchema, pSchemaWrapper->nCols, pSchemaWrapper->version);
     if (pTSchema == NULL) {
       int32_t code = terrno;
@@ -2249,6 +2254,10 @@ static int32_t tqRetrieveTaosxBlock(STqReader* pReader, SMqDataRsp* pRsp, SArray
            pReader->pWalReader->pWal->cfg.vgId, uid, sversion);
     pReader->cachedSchemaSuid = 0;
     return TSDB_CODE_TQ_TABLE_SCHEMA_NOT_FOUND;
+  }
+  // RECORD_RECV_TIME: the hidden receive-time column (always last) is internal and must not reach subscribers
+  if (HAS_RECV_TIME_COL(pReader->pSchemaWrapper->pSchema, pReader->pSchemaWrapper->nCols)) {
+    pReader->pSchemaWrapper->nCols--;
   }
 
   if (pSubmitTbData->pCreateTbReq != NULL && fetchMeta != ONLY_DATA) {

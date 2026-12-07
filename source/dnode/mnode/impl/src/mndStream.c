@@ -1382,7 +1382,12 @@ static int32_t mndStreamBuildStbMetaSnapshot(SMnode *pMnode, const SCMCreateStre
   tstrncpy(pMeta->tbName, pCreate->triggerTblName, sizeof(pMeta->tbName));
   tstrncpy(pMeta->stbName, pCreate->triggerTblName, sizeof(pMeta->stbName));
   pMeta->dbId = pDb->uid;
-  pMeta->numOfColumns = pStb->numOfColumns;
+  // the hidden receive-time column is internal and always last: strip it from the snapshot below
+  int32_t nVisibleCols = pStb->numOfColumns;
+  if (HAS_RECV_TIME_COL(pStb->pColumns, nVisibleCols)) {
+    nVisibleCols--;
+  }
+  pMeta->numOfColumns = nVisibleCols;
   pMeta->numOfTags = pStb->numOfTags;
   pMeta->precision = pDb->cfg.precision;
   pMeta->tableType = TSDB_SUPER_TABLE;
@@ -1392,11 +1397,11 @@ static int32_t mndStreamBuildStbMetaSnapshot(SMnode *pMnode, const SCMCreateStre
   pMeta->tuid = pStb->uid;
   pMeta->vgId = 0;
   pMeta->virtualStb = pStb->virtualStb;
-  memcpy(pMeta->pSchemas, pStb->pColumns, sizeof(SSchema) * pStb->numOfColumns);
+  memcpy(pMeta->pSchemas, pStb->pColumns, sizeof(SSchema) * nVisibleCols);
   if (pStb->numOfTags > 0) {
-    memcpy(pMeta->pSchemas + pStb->numOfColumns, pStb->pTags, sizeof(SSchema) * pStb->numOfTags);
+    memcpy(pMeta->pSchemas + nVisibleCols, pStb->pTags, sizeof(SSchema) * pStb->numOfTags);
   }
-  for (int32_t i = 0; i < pStb->numOfColumns; ++i) {
+  for (int32_t i = 0; i < nVisibleCols; ++i) {
     pMeta->pSchemaExt[i].colId = pStb->pColumns[i].colId;
     if (pStb->pCmpr != NULL) {
       pMeta->pSchemaExt[i].compress = pStb->pCmpr[i].alg;
