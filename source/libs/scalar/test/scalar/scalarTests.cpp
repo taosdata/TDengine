@@ -24,6 +24,7 @@
 
 #include <gtest/gtest.h>
 #include <iostream>
+#include <memory>
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wwrite-strings"
@@ -6605,6 +6606,126 @@ TEST(ScalarFunctionTest, roundFunction_column) {
 
   scltDestroyDataBlock(pInput);
   scltDestroyDataBlock(pOutput);
+}
+
+// Own SScalarParam blocks with a deleter so ASSERT_* failures in a test do not
+// leak the already allocated input/D/output blocks.
+using ScalarParamGuard = std::unique_ptr<SScalarParam, decltype(&scltDestroyDataBlock)>;
+
+static void scltMakeDecimalParam(ScalarParamGuard& p, int8_t type, uint8_t prec, uint8_t scale, int32_t rows) {
+  p.reset((SScalarParam*)taosMemoryCalloc(1, sizeof(SScalarParam)));
+  ASSERT_NE(p.get(), nullptr);
+  p->columnData = (SColumnInfoData*)taosMemoryCalloc(1, sizeof(SColumnInfoData));
+  ASSERT_NE(p->columnData, nullptr);
+  p->numOfRows = rows;
+  p->columnData->info = createColumnInfo(0, type, tDataTypes[type].bytes);
+  p->columnData->info.precision = prec;
+  p->columnData->info.scale = scale;
+  ASSERT_EQ(colInfoDataEnsureCapacity(p->columnData, rows, true), TSDB_CODE_SUCCESS);
+}
+
+TEST(ScalarFunctionTest, roundFunction_decimal_half_away) {
+  ScalarParamGuard pIn(nullptr, scltDestroyDataBlock), pOut(nullptr, scltDestroyDataBlock);
+  Decimal64        v = DECIMAL64_ZERO;
+  ASSERT_EQ(decimal64FromStr("2.5", strlen("2.5"), 2, 1, &v), TSDB_CODE_SUCCESS);
+  scltMakeDecimalParam(pIn, TSDB_DATA_TYPE_DECIMAL64, 2, 1, 1);
+  scltMakeDecimalParam(pOut, TSDB_DATA_TYPE_DECIMAL64, 2, 0, 1);
+  ASSERT_EQ(colDataSetVal(pIn->columnData, 0, (const char*)&v, false), TSDB_CODE_SUCCESS);
+
+  ASSERT_EQ(roundFunction(pIn.get(), 1, pOut.get()), TSDB_CODE_SUCCESS);
+  char buf[64] = {0};
+  ASSERT_EQ(decimalToStr((DecimalType*)colDataGetData(pOut->columnData, 0),
+                         TSDB_DATA_TYPE_DECIMAL64, 2, 0, buf, sizeof(buf)), TSDB_CODE_SUCCESS);
+  ASSERT_STREQ(buf, "3");
+}
+
+TEST(ScalarFunctionTest, roundFunction_decimal_negative_d) {
+  ScalarParamGuard pIn(nullptr, scltDestroyDataBlock), pD(nullptr, scltDestroyDataBlock),
+      pOut(nullptr, scltDestroyDataBlock);
+  Decimal128 v = DECIMAL128_ZERO;
+  int32_t    d = -1;
+  ASSERT_EQ(decimal128FromStr("99.999", strlen("99.999"), 5, 3, &v), TSDB_CODE_SUCCESS);
+  scltMakeDecimalParam(pIn, TSDB_DATA_TYPE_DECIMAL, 5, 3, 1);
+  scltMakeDecimalParam(pD, TSDB_DATA_TYPE_INT, 0, 0, 1);
+  scltMakeDecimalParam(pOut, TSDB_DATA_TYPE_DECIMAL, 3, 0, 1);
+  ASSERT_EQ(colDataSetVal(pIn->columnData, 0, (const char*)&v, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataSetVal(pD->columnData, 0, (const char*)&d, false), TSDB_CODE_SUCCESS);
+
+  SScalarParam inputs[2] = {*pIn, *pD};
+  ASSERT_EQ(roundFunction(inputs, 2, pOut.get()), TSDB_CODE_SUCCESS);
+  char buf[64] = {0};
+  ASSERT_EQ(decimalToStr((DecimalType*)colDataGetData(pOut->columnData, 0),
+                         TSDB_DATA_TYPE_DECIMAL, 3, 0, buf, sizeof(buf)), TSDB_CODE_SUCCESS);
+  ASSERT_STREQ(buf, "100");
+}
+
+TEST(ScalarFunctionTest, roundFunction_decimal_nonconst_overflow) {
+  ScalarParamGuard pIn(nullptr, scltDestroyDataBlock), pD(nullptr, scltDestroyDataBlock),
+      pOut(nullptr, scltDestroyDataBlock);
+  Decimal128 v = DECIMAL128_ZERO;
+  int32_t    d = -1;
+  ASSERT_EQ(decimal128FromStr("9.99", strlen("9.99"), 3, 2, &v), TSDB_CODE_SUCCESS);
+  scltMakeDecimalParam(pIn, TSDB_DATA_TYPE_DECIMAL, 3, 2, 1);
+  scltMakeDecimalParam(pD, TSDB_DATA_TYPE_INT, 0, 0, 1);
+  scltMakeDecimalParam(pOut, TSDB_DATA_TYPE_DECIMAL, 3, 2, 1);
+  ASSERT_EQ(colDataSetVal(pIn->columnData, 0, (const char*)&v, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataSetVal(pD->columnData, 0, (const char*)&d, false), TSDB_CODE_SUCCESS);
+
+  SScalarParam inputs[2] = {*pIn, *pD};
+  ASSERT_EQ(roundFunction(inputs, 2, pOut.get()), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(colDataIsNull_s(pOut->columnData, 0));
+}
+
+TEST(ScalarFunctionTest, roundFunction_decimal_null_and_copy) {
+  ScalarParamGuard pIn(nullptr, scltDestroyDataBlock), pD(nullptr, scltDestroyDataBlock),
+      pOut(nullptr, scltDestroyDataBlock);
+  Decimal128 v = DECIMAL128_ZERO;
+  int32_t    d = 5;  // D >= scale: the stored value must be copied as-is.
+  ASSERT_EQ(decimal128FromStr("1.23", strlen("1.23"), 3, 2, &v), TSDB_CODE_SUCCESS);
+  scltMakeDecimalParam(pIn, TSDB_DATA_TYPE_DECIMAL, 3, 2, 2);
+  scltMakeDecimalParam(pD, TSDB_DATA_TYPE_INT, 0, 0, 2);
+  scltMakeDecimalParam(pOut, TSDB_DATA_TYPE_DECIMAL, 3, 2, 2);
+  ASSERT_EQ(colDataSetVal(pIn->columnData, 0, (const char*)&v, false), TSDB_CODE_SUCCESS);
+  colDataSetNULL(pIn->columnData, 1);
+  for (int32_t i = 0; i < 2; ++i) {
+    ASSERT_EQ(colDataSetVal(pD->columnData, i, (const char*)&d, false), TSDB_CODE_SUCCESS);
+  }
+
+  SScalarParam inputs[2] = {*pIn, *pD};
+  ASSERT_EQ(roundFunction(inputs, 2, pOut.get()), TSDB_CODE_SUCCESS);
+  char buf[64] = {0};
+  ASSERT_EQ(decimalToStr((DecimalType*)colDataGetData(pOut->columnData, 0),
+                         TSDB_DATA_TYPE_DECIMAL, 3, 2, buf, sizeof(buf)), TSDB_CODE_SUCCESS);
+  ASSERT_STREQ(buf, "1.23");
+  ASSERT_TRUE(colDataIsNull_s(pOut->columnData, 1));
+}
+
+TEST(ScalarFunctionTest, roundFunction_decimal_broadcast_d) {
+  // X has several rows while D is a one-row constant. Each X row must use the
+  // same D value; the row index must not be shared between the two operands.
+  ScalarParamGuard pIn(nullptr, scltDestroyDataBlock), pD(nullptr, scltDestroyDataBlock),
+      pOut(nullptr, scltDestroyDataBlock);
+  Decimal128 values[2] = {DECIMAL128_ZERO, DECIMAL128_ZERO};
+  int32_t    d = 1;
+  ASSERT_EQ(decimal128FromStr("1.25", strlen("1.25"), 3, 2, &values[0]), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(decimal128FromStr("2.35", strlen("2.35"), 3, 2, &values[1]), TSDB_CODE_SUCCESS);
+  scltMakeDecimalParam(pIn, TSDB_DATA_TYPE_DECIMAL, 3, 2, 2);
+  scltMakeDecimalParam(pD, TSDB_DATA_TYPE_INT, 0, 0, 1);
+  scltMakeDecimalParam(pOut, TSDB_DATA_TYPE_DECIMAL, 2, 1, 2);
+  for (int32_t i = 0; i < 2; ++i) {
+    ASSERT_EQ(colDataSetVal(pIn->columnData, i, (const char*)&values[i], false), TSDB_CODE_SUCCESS);
+  }
+  ASSERT_EQ(colDataSetVal(pD->columnData, 0, (const char*)&d, false), TSDB_CODE_SUCCESS);
+
+  SScalarParam inputs[2] = {*pIn, *pD};
+  ASSERT_EQ(roundFunction(inputs, 2, pOut.get()), TSDB_CODE_SUCCESS);
+  char buf[64] = {0};
+  ASSERT_EQ(decimalToStr((DecimalType*)colDataGetData(pOut->columnData, 0),
+                         TSDB_DATA_TYPE_DECIMAL, 2, 1, buf, sizeof(buf)), TSDB_CODE_SUCCESS);
+  ASSERT_STREQ(buf, "1.3");
+  ASSERT_EQ(decimalToStr((DecimalType*)colDataGetData(pOut->columnData, 1),
+                         TSDB_DATA_TYPE_DECIMAL, 2, 1, buf, sizeof(buf)), TSDB_CODE_SUCCESS);
+  ASSERT_STREQ(buf, "2.4");
 }
 
 TEST(ScalarFunctionTest, sqrtFunction_constant) {

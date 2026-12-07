@@ -1735,6 +1735,84 @@ TEST(decimal, outOfRangePrecScale) {
   ASSERT_STREQ(buf, ("0." + string(38, '9')).c_str());
 }
 
+TEST(decimal, roundHalfAwayFromZero) {
+  struct Case {
+    const char* in;
+    uint8_t     prec;
+    uint8_t     scale;
+    int32_t     d;
+    uint8_t     outPrec;
+    uint8_t     outScale;
+    const char* expect;
+  };
+  Case cases[] = {
+      {"2.5", 2, 1, 0, 2, 0, "3"},
+      {"-2.5", 2, 1, 0, 2, 0, "-3"},
+      {"1.004", 4, 3, 2, 4, 2, "1.00"},
+      {"9.95", 3, 2, 1, 3, 1, "10.0"},
+      {"99.999", 5, 3, 2, 5, 2, "100.00"},
+      {"99.999", 5, 3, -1, 3, 0, "100"},
+      {"-99.999", 5, 3, -1, 3, 0, "-100"},
+      {"0.5", 1, 1, 0, 1, 0, "1"},
+      {"-0.5", 1, 1, 0, 1, 0, "-1"},
+      {"1.25", 3, 2, 1, 3, 1, "1.3"},
+      {"0.0", 2, 1, 0, 1, 0, "0"},
+      {"1", 1, 0, -30, 1, 0, "0"},
+  };
+  for (const auto& c : cases) {
+    Decimal128 dec = DECIMAL128_ZERO;
+    ASSERT_EQ(decimal128FromStr(c.in, strlen(c.in), c.prec, c.scale, &dec), TSDB_CODE_SUCCESS) << c.in;
+    Decimal128 out = DECIMAL128_ZERO;
+    int32_t    code = decimalRound(&dec, TSDB_DATA_TYPE_DECIMAL, c.scale, c.d, c.outPrec, c.outScale, &out);
+    ASSERT_EQ(code, TSDB_CODE_SUCCESS) << c.in << " d=" << c.d;
+    checkDecimal(&out, TSDB_DATA_TYPE_DECIMAL, c.outPrec, c.outScale, c.expect);
+  }
+}
+
+TEST(decimal, roundDecimal64Input) {
+  Decimal64  dec = DECIMAL64_ZERO;
+  Decimal128 out = DECIMAL128_ZERO;
+  ASSERT_EQ(decimal64FromStr("2.5", strlen("2.5"), 2, 1, &dec), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(decimalRound(&dec, TSDB_DATA_TYPE_DECIMAL64, 1, 0, 2, 0, &out), TSDB_CODE_SUCCESS);
+  checkDecimal(&out, TSDB_DATA_TYPE_DECIMAL, 2, 0, "3");
+}
+
+TEST(decimal, roundOverflowReturnsOverflow) {
+  Decimal128 dec = DECIMAL128_ZERO;
+  const char* s = "999.99";
+  ASSERT_EQ(decimal128FromStr(s, strlen(s), 5, 2, &dec), TSDB_CODE_SUCCESS);
+  Decimal128 out = DECIMAL128_ZERO;
+  // 999.99 rounded to -1 is 1000, which needs precision 4, not 3.
+  ASSERT_EQ(decimalRound(&dec, TSDB_DATA_TYPE_DECIMAL, 2, -1, 3, 0, &out), TSDB_CODE_DECIMAL_OVERFLOW);
+
+  // Scale-up alone can consume all declared digits: 9.9 rounded to tens is 10,
+  // which does not fit DECIMAL(1,0). The check must happen before multiplying.
+  ASSERT_EQ(decimal128FromStr("9.9", strlen("9.9"), 2, 1, &dec), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(decimalRound(&dec, TSDB_DATA_TYPE_DECIMAL, 1, -1, 1, 0, &out), TSDB_CODE_DECIMAL_OVERFLOW);
+}
+
+TEST(decimal, roundRejectsUnsupportedScaleContract) {
+  Decimal128 dec = DECIMAL128_ZERO;
+  Decimal128 out = DECIMAL128_ZERO;
+  ASSERT_EQ(decimal128FromStr("1.2", strlen("1.2"), 2, 1, &dec), TSDB_CODE_SUCCESS);
+  // The caller keeps the input value when D is not smaller than the scale.
+  ASSERT_EQ(decimalRound(&dec, TSDB_DATA_TYPE_DECIMAL, 1, 2, 3, 1, &out), TSDB_CODE_TSC_INVALID_OPERATION);
+}
+
+TEST(decimal, roundScalesUpToDeclaredScale) {
+  Decimal128 dec = DECIMAL128_ZERO;
+  Decimal128 out = DECIMAL128_ZERO;
+  ASSERT_EQ(decimal128FromStr("1.23", strlen("1.23"), 3, 2, &dec), TSDB_CODE_SUCCESS);
+  // Round to one place but keep the declared scale 2: 1.23 -> 1.20.
+  ASSERT_EQ(decimalRound(&dec, TSDB_DATA_TYPE_DECIMAL, 2, 1, 3, 2, &out), TSDB_CODE_SUCCESS);
+  checkDecimal(&out, TSDB_DATA_TYPE_DECIMAL, 3, 2, "1.20");
+
+  // A non-constant D keeps DECIMAL(3,2); 9.99 rounded to tens is 10.00,
+  // which needs precision 4 and must overflow.
+  ASSERT_EQ(decimal128FromStr("9.99", strlen("9.99"), 3, 2, &dec), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(decimalRound(&dec, TSDB_DATA_TYPE_DECIMAL, 2, -1, 3, 2, &out), TSDB_CODE_DECIMAL_OVERFLOW);
+}
+
 int main(int argc, char** argv) {
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
