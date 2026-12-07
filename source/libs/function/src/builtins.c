@@ -19,6 +19,7 @@
 #include "builtinsimpl.h"
 #include "cJSON.h"
 #include "crypt.h"
+#include "decimal.h"
 #include "functionMgt.h"
 #include "functionMgtInt.h"
 #include "geomFunc.h"
@@ -31,6 +32,7 @@
 #include "tbase64.h"
 #include "tcompare.h"
 #include "tglobal.h"
+#include "tlog.h"
 #include "tmysqltime.h"
 #include "ttime.h"
 #include "ttypes.h"
@@ -1366,6 +1368,143 @@ static int32_t translateOutNum(SFunctionNode* pFunc, char* pErrBuf, int32_t len)
     paraType = TSDB_DATA_TYPE_BIGINT;
   }
   pFunc->node.resType = (SDataType){.bytes = tDataTypes[paraType].bytes, .type = paraType};
+  return TSDB_CODE_SUCCESS;
+}
+
+// Read the integer value of a constant D argument. DECIMAL literals use
+// MySQL's exact-value conversion (half away from zero); floating-point
+// literals are truncated toward zero just like a C cast.
+static int32_t roundConstD(SValueNode* pD) {
+  int8_t  type = pD->node.resType.type;
+  int64_t value = 0;
+  switch (type) {
+    case TSDB_DATA_TYPE_TINYINT:
+    case TSDB_DATA_TYPE_SMALLINT:
+    case TSDB_DATA_TYPE_INT:
+    case TSDB_DATA_TYPE_BIGINT:
+      value = pD->datum.i;
+      break;
+    case TSDB_DATA_TYPE_UTINYINT:
+    case TSDB_DATA_TYPE_USMALLINT:
+    case TSDB_DATA_TYPE_UINT:
+    case TSDB_DATA_TYPE_UBIGINT:
+      // Saturate before narrowing so a huge unsigned D clamps to +30 instead
+      // of wrapping to a negative value.
+      value = pD->datum.u > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)pD->datum.u;
+      break;
+    case TSDB_DATA_TYPE_FLOAT:
+    case TSDB_DATA_TYPE_DOUBLE:
+      // NaN fails both comparisons; infinities clamp before the cast, which
+      // keeps the conversion to int64 well-defined.
+      if (pD->datum.d > 30.0) {
+        value = 30;
+      } else if (pD->datum.d < -30.0) {
+        value = -30;
+      } else if (pD->datum.d == pD->datum.d) {
+        value = (int64_t)pD->datum.d;
+      }
+      break;
+    default:
+      if (type == TSDB_DATA_TYPE_DECIMAL64) {
+        // DECIMAL64 literals are stored in typeData, not in datum.p.
+        Decimal64 dec64 = DECIMAL64_ZERO;
+        DECIMAL64_SET_VALUE(&dec64, pD->typeData);
+        value = decimalToInt64(&dec64, type, pD->node.resType.precision,
+                               pD->node.resType.scale);
+      } else if (type == TSDB_DATA_TYPE_DECIMAL && pD->datum.p != NULL) {
+        value = decimalToInt64(pD->datum.p, type, pD->node.resType.precision,
+                               pD->node.resType.scale);
+      }
+      break;
+  }
+  // MySQL truncates any |D| beyond 30.
+  value = TMIN(TMAX(value, -30LL), 30LL);
+  return (int32_t)value;
+}
+
+// MySQL 8.0.21+ return type rules for ROUND(). Non-DECIMAL inputs keep the
+// legacy translateOutNum behaviour. For DECIMAL inputs, attributes are
+// copied unless D is a constant that requires fewer decimal places.
+static int32_t translateRound(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
+  SDataType* pX = getSDataTypeFromNode(nodesListGetNode(pFunc->pParameterList, 0));
+  if (pX == NULL || !IS_DECIMAL_TYPE(pX->type)) {
+    return translateOutNum(pFunc, pErrBuf, len);
+  }
+  FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
+
+  bool    hasConstD = false;
+  int32_t d = 0;
+  SNode*  pDNode = nodesListGetNode(pFunc->pParameterList, 1);
+  if (pDNode == NULL) {
+    hasConstD = true;  // ROUND(X) is ROUND(X, 0) with a constant D.
+  } else if (nodeType(pDNode) == QUERY_NODE_VALUE) {
+    SValueNode* pD = (SValueNode*)pDNode;
+    // Placeholders and unset literals may change between executions, so they
+    // cannot be used to derive a fixed result type.
+    if (pD->translate && pD->placeholderNo == 0 && !IS_VAL_UNSET(pD->flag) &&
+        !pD->isNull && !IS_NULL_TYPE(pD->node.resType.type)) {
+      d = roundConstD(pD);
+      hasConstD = true;
+    }
+  }
+
+  // Upstream nodes may leave precision unset. Fall back to the type maximum
+  // so integerDigits cannot go negative and produce an invalid result type.
+  int32_t inPrecision = pX->precision;
+  int32_t inScale = pX->scale;
+  if (inPrecision <= 0) {
+    inPrecision = GET_DEICMAL_MAX_PRECISION(pX->type);
+  }
+  if (inScale > inPrecision) {
+    inScale = inPrecision;
+  }
+  int32_t integerDigits = inPrecision - inScale;
+  int32_t precisionOut = inPrecision;
+  int32_t scaleOut = inScale;
+  uint8_t typeOut = pX->type;
+
+  if (hasConstD) {
+    if (d >= inScale) {
+      // ROUND never pads zeros: value and type attributes stay unchanged.
+    } else if (d >= 0) {
+      scaleOut = d;
+      // ROUND (unlike TRUNCATE) gains one extra integer digit for carry.
+      precisionOut = integerDigits + 1 + d;
+    } else {
+      scaleOut = 0;
+      precisionOut = integerDigits + (-d);
+    }
+
+    if (precisionOut > TSDB_DECIMAL_MAX_PRECISION) {
+      int32_t delta = precisionOut - TSDB_DECIMAL_MAX_PRECISION;
+      precisionOut = TSDB_DECIMAL_MAX_PRECISION;
+      scaleOut = TMAX(0, scaleOut - delta);
+    }
+    if (precisionOut < 1) {
+      precisionOut = 1;
+    }
+    // The max-precision truncation above reduces scale as well; make sure the
+    // final SDataType still satisfies scale <= precision.
+    scaleOut = TMIN(scaleOut, precisionOut);
+    // Keep a DECIMAL64 result while it fits; promote to DECIMAL128 otherwise.
+    if (pX->type == TSDB_DATA_TYPE_DECIMAL64 &&
+        precisionOut <= TSDB_DECIMAL64_MAX_PRECISION) {
+      typeOut = TSDB_DATA_TYPE_DECIMAL64;
+    } else {
+      typeOut = TSDB_DATA_TYPE_DECIMAL;
+    }
+  } else {
+    // A non-constant D cannot change the declared type. A negative runtime D
+    // may need more integer digits than the input declares; decimalRound then
+    // reports overflow and the affected row becomes NULL.
+  }
+
+  uTrace("ROUND result type:%d precision:%d scale:%d input type:%d d:%d constant:%d",
+         typeOut, precisionOut, scaleOut, pX->type, d, hasConstD);
+  pFunc->node.resType = (SDataType){.type = typeOut,
+                                    .bytes = tDataTypes[typeOut].bytes,
+                                    .precision = (uint8_t)precisionOut,
+                                    .scale = (uint8_t)scaleOut};
   return TSDB_CODE_SUCCESS;
 }
 
@@ -5179,19 +5318,19 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
                    .inputParaInfo[0][0] = {.isLastParam = false,
                                            .startParam = 1,
                                            .endParam = 1,
-                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_DECIMAL_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
                                            .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
                                            .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
                                            .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
                    .inputParaInfo[0][1] = {.isLastParam = true,
                                            .startParam = 2,
                                            .endParam = 2,
-                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_DECIMAL_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
                                            .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
                                            .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
                                            .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
-                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_DOUBLE_TYPE}},
-    .translateFunc = translateOutNum,
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_DOUBLE_TYPE | FUNC_PARAM_SUPPORT_DECIMAL_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE}},
+    .translateFunc = translateRound,
     .getEnvFunc   = NULL,
     .initFunc     = NULL,
     .sprocessFunc = roundFunction,
