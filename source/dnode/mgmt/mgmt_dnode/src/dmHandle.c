@@ -498,58 +498,55 @@ int32_t dmProcessKeySyncRsp(SDnodeMgmt *pMgmt, SRpcMsg *pRsp) {
   // fully applied. Publishing it earlier would let a concurrent SDB snapshot writer observe
   // status==LOADED while tsMetaKey is still empty, producing a mixed plaintext/ciphertext
   // sdb.data file that cannot be read back uniformly.
+  // A node that already runs with local keys (status LOADED) never has its keys replaced here: sdb,
+  // WAL and data files are open and encrypted with them. Overwriting is done only by the startup sync
+  // (see dmStartupKeySync) before any module is opened, so here a mismatch is only reported.
+  bool localLoaded = (atomic_load_32(&tsEncryptKeysStatus) == TSDB_ENCRYPT_KEY_STAT_LOADED);
+  bool peerLoaded = (keySyncRsp.encryptionKeyStatus == TSDB_ENCRYPT_KEY_STAT_LOADED);
+
   if (keySyncRsp.needUpdate) {
 #if defined(TD_ENTERPRISE) && defined(TD_HAS_TAOSK)
-    // Get encrypt file path from tsDataDir
-    char masterKeyFile[PATH_MAX] = {0};
-    char derivedKeyFile[PATH_MAX] = {0};
-    snprintf(masterKeyFile, sizeof(masterKeyFile), "%s%sdnode%sconfig%smaster.bin", tsDataDir, TD_DIRSEP, TD_DIRSEP,
-             TD_DIRSEP);
-    snprintf(derivedKeyFile, sizeof(derivedKeyFile), "%s%sdnode%sconfig%sderived.bin", tsDataDir, TD_DIRSEP, TD_DIRSEP,
-             TD_DIRSEP);
+    if (!peerLoaded) {
+      dWarn("mnode reports no usable encryption keys, keep local keys");
+    } else if (localLoaded) {
+      // The check runs every 30s; log at error level only when the cluster fingerprint changes, then
+      // fall back to debug so a persistent mismatch does not flood the log until the node restarts.
+      static char lastMismatchFp[9] = {0};
+      if (strncmp(lastMismatchFp, keySyncRsp.fingerprint, 8) != 0) {
+        tstrncpy(lastMismatchFp, keySyncRsp.fingerprint, sizeof(lastMismatchFp));
+        dError("local encryption keys differ from the cluster keys, mnode keyVersion:%d fingerprint:%.8s, local "
+               "keyVersion:%d; restart this node to resync the keys",
+               keySyncRsp.keyVersion, keySyncRsp.fingerprint, tsEncryptKeyVersion);
+      } else {
+        dDebug("local encryption keys still differ from the cluster keys, fingerprint:%.8s", lastMismatchFp);
+      }
+    } else {
+      code = dmApplyKeySyncRsp(&keySyncRsp);
+      if (code != 0) goto _exit;
+      dInfo("successfully updated local encryption keys to version:%d", tsLocalKeyVersion);
 
-    dInfo("updating local encryption keys from mnode, key file is saved in %s and %s, keyVersion:%d -> %d",
-          masterKeyFile, derivedKeyFile, tsLocalKeyVersion, keySyncRsp.keyVersion);
-
-    // Save keys to master.bin and derived.bin
-    // Use the same algorithm for cfg and meta keys (backward compatible)
-    code = taoskSaveEncryptKeys(masterKeyFile, derivedKeyFile, keySyncRsp.svrKey, keySyncRsp.dbKey, keySyncRsp.cfgKey, keySyncRsp.metaKey,
-                                keySyncRsp.dataKey, keySyncRsp.algorithm, keySyncRsp.algorithm, keySyncRsp.algorithm,
-                                keySyncRsp.keyVersion, keySyncRsp.createTime,
-                                keySyncRsp.svrKeyUpdateTime, keySyncRsp.dbKeyUpdateTime);
-    if (code != 0) {
-      dError("failed to save encryption keys since %s", tstrerror(code));
-      goto _exit;
-    }
-
-    // Update global variables with synced keys
-    tstrncpy(tsSvrKey, keySyncRsp.svrKey, sizeof(tsSvrKey));
-    tstrncpy(tsDbKey, keySyncRsp.dbKey, sizeof(tsDbKey));
-    tstrncpy(tsCfgKey, keySyncRsp.cfgKey, sizeof(tsCfgKey));
-    tstrncpy(tsMetaKey, keySyncRsp.metaKey, sizeof(tsMetaKey));
-    tstrncpy(tsDataKey, keySyncRsp.dataKey, sizeof(tsDataKey));
-    tsEncryptAlgorithmType = keySyncRsp.algorithm;
-    tsEncryptKeyVersion = keySyncRsp.keyVersion;
-    tsEncryptKeyCreateTime = keySyncRsp.createTime;
-    tsSvrKeyUpdateTime = keySyncRsp.svrKeyUpdateTime;
-    tsDbKeyUpdateTime = keySyncRsp.dbKeyUpdateTime;
-
-    // Update local key version
-    tsLocalKeyVersion = keySyncRsp.keyVersion;
-    dInfo("successfully updated local encryption keys to version:%d", tsLocalKeyVersion);
-
-    // Encrypt existing plaintext config files
-    code = taosEncryptExistingCfgFiles(tsDataDir);
-    if (code != 0) {
-      dWarn("failed to encrypt existing config files since %s, will retry on next write", tstrerror(code));
-      // Don't fail the key sync, files will be encrypted on next write
-      code = 0;
+      // Encrypt existing plaintext config files
+      code = taosEncryptExistingCfgFiles(tsDataDir);
+      if (code != 0) {
+        dWarn("failed to encrypt existing config files since %s, will retry on next write", tstrerror(code));
+        // Don't fail the key sync, files will be encrypted on next write
+        code = 0;
+      }
     }
 #else
     dWarn("enterprise features not enabled, skipping key sync");
 #endif
   } else {
     dDebug("local keys are up to date, version:%d", tsLocalKeyVersion);
+#if defined(TD_ENTERPRISE) && defined(TD_HAS_TAOSK)
+    // A legacy peer (no fingerprint field) judges equality by keyVersion only, so it cannot confirm
+    // key *content*. Writing the marker on its say-so would let a same-version, different-content key
+    // (exactly the split this fix targets) pass for confirmed during a rolling upgrade.
+    if (localLoaded && peerLoaded && keySyncRsp.confirmed) {
+      int32_t cfCode = taosEnsureKeyConfirmed();
+      if (cfCode != 0) dWarn("failed to write key confirmed marker since %s", tstrerror(cfCode));
+    }
+#endif
   }
 
   // Publish the encryption key status ONLY AFTER every key field (tsMetaKey included) has been
@@ -558,7 +555,10 @@ int32_t dmProcessKeySyncRsp(SDnodeMgmt *pMgmt, SRpcMsg *pRsp) {
   // matching atomic store to establish the happens-before relation and avoid a data race / UB. This
   // guarantees readers also see a fully-populated tsMetaKey, preventing SDB writers from encrypting
   // with an empty key or mixing plaintext/ciphertext within a single sdb.data file.
-  atomic_store_32(&tsEncryptKeysStatus, keySyncRsp.encryptionKeyStatus);
+  // A node that already holds local keys keeps its status: a peer without keys must not downgrade it.
+  if (!localLoaded) {
+    atomic_store_32(&tsEncryptKeysStatus, keySyncRsp.encryptionKeyStatus);
+  }
 
   code = TSDB_CODE_SUCCESS;
 
@@ -567,12 +567,52 @@ _exit:
   return code;
 }
 
+// Key sync request served by this dnode with its own keys. Only a node whose keys are confirmed (see
+// taosBuildKeySyncRsp) answers; which dnode currently leads the mnode plays no role.
+int32_t dmProcessKeySyncReq(SDnodeMgmt *pMgmt, SRpcMsg *pMsg) {
+  SKeySyncReq req = {0};
+  SKeySyncRsp rsp = {0};
+  int32_t     code = tDeserializeSKeySyncReq(pMsg->pCont, pMsg->contLen, &req);
+  if (code != 0) {
+    dError("failed to deserialize key sync req since %s", tstrerror(code));
+    return code;
+  }
+
+#if defined(TD_ENTERPRISE) && defined(TD_HAS_TAOSK)
+  code = taosBuildKeySyncRsp(&req, &rsp);
+  if (code != 0) {
+    dWarn("key sync req from dnode:%d rejected since %s", req.dnodeId, tstrerror(code));
+    return code;
+  }
+  dInfo("key sync req from dnode:%d, needUpdate:%d, keyVersion:%d fp:%.8s", req.dnodeId, rsp.needUpdate,
+        rsp.keyVersion, rsp.fingerprint);
+#else
+  rsp.needUpdate = 0;
+#endif
+
+  int32_t contLen = tSerializeSKeySyncRsp(NULL, 0, &rsp);
+  if (contLen < 0) return contLen;
+  void *pHead = rpcMallocCont(contLen);
+  if (pHead == NULL) return TSDB_CODE_OUT_OF_MEMORY;
+  contLen = tSerializeSKeySyncRsp(pHead, contLen, &rsp);
+  if (contLen < 0) {
+    rpcFreeCont(pHead);
+    return contLen;
+  }
+  pMsg->info.rsp = pHead;
+  pMsg->info.rspLen = contLen;
+  return 0;
+}
+
 void dmSendKeySyncReq(SDnodeMgmt *pMgmt) {
   int32_t     code = 0;
   SKeySyncReq req = {0};
 
   req.dnodeId = pMgmt->pData->dnodeId;
   req.keyVersion = tsLocalKeyVersion;
+  if (atomic_load_32(&tsEncryptKeysStatus) == TSDB_ENCRYPT_KEY_STAT_LOADED) {
+    taosCalcKeyFingerprint(req.fingerprint);
+  }
   dDebug("send key sync req to mnode, dnodeId:%d keyVersion:%d", req.dnodeId, req.keyVersion);
 
   int32_t contLen = tSerializeSKeySyncReq(NULL, 0, &req);
@@ -1443,6 +1483,8 @@ static int32_t dmUpdateSvrKey(const char *newKey) {
   tsEncryptionKeyChksum = taosCalcChecksum(0, (const uint8_t *)tsEncryptKey, strlen(tsEncryptKey));
 
   dInfo("successfully updated SVR_KEY to version:%d", newKeyVersion);
+  // the rotated keys were distributed by the cluster, so they are the confirmed keys now
+  if (taosEnsureKeyConfirmed() != 0) dWarn("failed to refresh key confirmed marker after rotation");
   return 0;
 }
 
@@ -1565,6 +1607,8 @@ static int32_t dmUpdateDbKey(const char *newKey) {
   tsEncryptionKeyChksum = taosCalcChecksum(0, (const uint8_t *)tsEncryptKey, strlen(tsEncryptKey));
 
   dInfo("successfully updated DB_KEY to version:%d", newKeyVersion);
+  // the rotated keys were distributed by the cluster, so they are the confirmed keys now
+  if (taosEnsureKeyConfirmed() != 0) dWarn("failed to refresh key confirmed marker after rotation");
   return 0;
 }
 #endif
@@ -2102,6 +2146,7 @@ SArray *dmGetMsgHandles() {
   if (dmSetMgmtHandle(pArray, TDMT_DND_ALTER_KEY_EXPIRATION, dmPutNodeMsgToMgmtQueue, 0) == NULL) goto _OVER;
   if (dmSetMgmtHandle(pArray, TDMT_MND_STREAM_HEARTBEAT_RSP, dmPutMsgToStreamMgmtQueue, 0) == NULL) goto _OVER;
   if (dmSetMgmtHandle(pArray, TDMT_DND_RELOAD_DNODE_TLS, dmPutNodeMsgToMgmtQueue, 0) == NULL) goto _OVER;
+  if (dmSetMgmtHandle(pArray, TDMT_DND_KEY_SYNC, dmPutNodeMsgToMgmtQueue, 0) == NULL) goto _OVER;
 
   // Requests handled by MNODE
   if (dmSetMgmtHandle(pArray, TDMT_MND_GRANT, dmPutNodeMsgToMgmtQueue, 0) == NULL) goto _OVER;

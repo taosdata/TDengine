@@ -341,6 +341,10 @@ TSDB 错误码包括 taosc 客户端和服务端，所有语言的连接器无�
 | 0x8000040F | Snode already deployed                  | 已部署                                  | 确认操作是否正确   |
 | 0x80000410 | Snode not found                         | 内部错误                                | 上报 issue         |
 | 0x80000411 | Snode not deployed                      | 已部署                                  | 确认操作是否正确   |
+| 0x8000041A | Encryption keys are not confirmed by the cluster | 该节点没有 confirmed 密钥标记，不能作为密钥来源；或向其同步密钥被拒绝 | 检查节点 dnode/config/keysync.confirmed 是否存在且与密钥匹配，确认集群中存在权威节点 dnode 1 |
+| 0x8000041B | Encryption key sync timeout             | 启动密钥同步在 keySyncStartupTimeout 内未完成，且本地密钥从未被集群确认 | 确认 dnode 1（firstEp 所在节点）已启动且网络可达；必要时调大 keySyncStartupTimeout |
+| 0x8000041C | Local encryption keys do not match the confirmed fingerprint | 本地密钥文件被替换或篡改，且没有可达的权威源可纠正 | 从 `master.bin.bak.<时间戳>` / `derived.bin.bak.<时间戳>` 备份恢复密钥文件；如确认新密钥有效，删除 keysync.confirmed 后重启 |
+| 0x8000041D | Failed to back up encryption key files | 覆盖本地密钥前的备份失败，通常为磁盘空间不足或目录不可写 | 检查 dataDir/dnode/config 的磁盘空间和权限后重启；备份失败时不会覆盖原有密钥 |
 | 0x8000042D | Request does not match the local dnode | taos.cfg 中的 FQDN 或者 port 被错误修改 | 取消修改           |
 
 #### vnode
