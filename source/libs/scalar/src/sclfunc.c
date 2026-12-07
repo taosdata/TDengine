@@ -745,6 +745,140 @@ _return:
   return code;
 }
 
+// MySQL's OCT(N) is CONV(N,10,8). CONV treats N as unsigned whenever from_base
+// is positive, so negative arguments wrap into their 64-bit two's-complement
+// octal form -- OCT(-1) = '1777777777777777777777' -- and the result never
+// carries a sign. Argument normalization is shared with bitCountFunction above
+// on purpose: OCT(x) and BIT_COUNT(x) must agree on rounding, two's complement
+// and text-prefix parsing for the same x, otherwise the two MySQL-compatible
+// numeric-context functions drift apart as soon as one of them is adjusted.
+// VARBINARY and BLOB are rejected rather than read as raw bytes, because octal
+// has no byte-level meaning and MySQL's OCT() exposes no binary-string form.
+int32_t octFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  SColumnInfoData *pInputData = pInput->columnData;
+  SColumnInfoData *pOutputData = pOutput->columnData;
+  int8_t           inputType = (int8_t)GET_PARAM_TYPE(&pInput[0]);
+
+  int32_t    timePrecision = pInputData->info.precision;
+  int8_t     decimalPrecision = GET_PARAM_PRECISON(&pInput[0]);
+  int8_t     decimalScale = GET_PARAM_SCALE(&pInput[0]);
+  timezone_t tz = pInput->tz;
+
+  int32_t code = TSDB_CODE_SUCCESS;
+  char   *convBuf = NULL;
+  int32_t convBufLen = 0;
+
+  // The extra byte holds the snprintf terminator; varDataSetLen excludes it.
+  char *outBuf = taosMemoryCalloc(OCT_MAX_DIGITS + VARSTR_HEADER_SIZE + 1, 1);
+  if (outBuf == NULL) {
+    qError("oct function alloc memory failed");
+    SCL_ERR_RET(terrno);
+  }
+
+  for (int32_t i = 0; i < pInput->numOfRows; ++i) {
+    if (colDataIsNull_s(pInputData, i)) {
+      colDataSetNULL(pOutputData, i);
+      continue;
+    }
+
+    char    *input = colDataGetData(pInputData, i);
+    uint64_t value = 0;
+
+    switch (inputType) {
+      case TSDB_DATA_TYPE_BOOL:
+      case TSDB_DATA_TYPE_TINYINT:
+      case TSDB_DATA_TYPE_SMALLINT:
+      case TSDB_DATA_TYPE_INT:
+      case TSDB_DATA_TYPE_BIGINT:
+      case TSDB_DATA_TYPE_UTINYINT:
+      case TSDB_DATA_TYPE_USMALLINT:
+      case TSDB_DATA_TYPE_UINT:
+      case TSDB_DATA_TYPE_UBIGINT:
+        // Reading a signed column into uint64_t performs the two's-complement
+        // wrap here, which is exactly MySQL's unsigned CONV behaviour. GET_TYPED_DATA
+        // expands to (_v) = (_finalType)GET_INTxx_VAL(_data), and C defines a
+        // negative-to-unsigned conversion as modulo 2^64.
+        GET_TYPED_DATA(value, uint64_t, inputType, input, 0);
+        break;
+
+      case TSDB_DATA_TYPE_TIMESTAMP: {
+        int64_t ticks = 0;
+        GET_TYPED_DATA(ticks, int64_t, inputType, input, 0);
+        int64_t number = 0;
+        if (!bitCountTimestampToInt64(ticks, timePrecision, tz, &number)) {
+          colDataSetNULL(pOutputData, i);
+          continue;
+        }
+        value = (uint64_t)number;
+        break;
+      }
+
+      case TSDB_DATA_TYPE_FLOAT:
+      case TSDB_DATA_TYPE_DOUBLE: {
+        double  number = (inputType == TSDB_DATA_TYPE_FLOAT) ? (double)GET_FLOAT_VAL(input) : GET_DOUBLE_VAL(input);
+        int64_t ival = 0;
+        if (!bitCountFloatToInt64(number, &ival)) {
+          colDataSetNULL(pOutputData, i);
+          continue;
+        }
+        value = (uint64_t)ival;
+        break;
+      }
+
+      case TSDB_DATA_TYPE_DECIMAL64:
+      case TSDB_DATA_TYPE_DECIMAL: {
+        int64_t ival = 0;
+        if (!bitCountDecimalToInt64(input, inputType, decimalPrecision, decimalScale, &ival)) {
+          colDataSetNULL(pOutputData, i);
+          continue;
+        }
+        value = (uint64_t)ival;
+        break;
+      }
+
+      case TSDB_DATA_TYPE_VARCHAR:
+      case TSDB_DATA_TYPE_NCHAR: {
+        int64_t ival = 0;
+        code = bitCountParseString(inputType, input, &convBuf, &convBufLen, pInput->charsetCxt, &ival);
+        if (code != TSDB_CODE_SUCCESS) {
+          // Not a hot path: the first failure aborts the whole batch, so the extra
+          // row index and type are free and make an NCHAR conversion failure
+          // attributable without a debugger.
+          qError("oct function parse string failed, row %d, inputType %d, code:%s", i, inputType, tstrerror(code));
+          goto _return;
+        }
+        value = (uint64_t)ival;
+        break;
+      }
+
+      default:
+        // Translate-time validation is the primary gate, but do not degrade to
+        // per-row NULL if the whitelist and this switch ever diverge.
+        qError("oct function unexpected input type %d at row %d", inputType, i);
+        code = TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+        goto _return;
+    }
+
+    // PRIo64 mirrors the PRIu64 formatting already used in this file.
+    int32_t len = snprintf(varDataVal(outBuf), OCT_MAX_DIGITS + 1, "%" PRIo64, value);
+    if (len < 1 || len > OCT_MAX_DIGITS) {
+      // Reaching this means the 22-digit bound no longer holds for uint64.
+      qError("oct function rendered %d digits, expected 1..%d for value %" PRIu64, len, OCT_MAX_DIGITS, value);
+      code = TSDB_CODE_OUT_OF_RANGE;
+      goto _return;
+    }
+    varDataSetLen(outBuf, len);
+    SCL_ERR_JRET(colDataSetVal(pOutputData, i, outBuf, false));
+  }
+
+  pOutput->numOfRows = pInput->numOfRows;
+
+_return:
+  taosMemoryFree(outBuf);
+  taosMemoryFree(convBuf);
+  return code;
+}
+
 int32_t signFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
   SColumnInfoData *pInputData = pInput->columnData;
   SColumnInfoData *pOutputData = pOutput->columnData;

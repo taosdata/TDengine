@@ -114,6 +114,12 @@ int32_t  scalarBuildRemoteListHash(char* idStr, SRemoteValueListNode* pRemote, S
 /* Math functions */
 int32_t absFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t bitCountFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+// OCT(N) is CONV(N,10,8); a positive from_base makes CONV treat N as an unsigned
+// 64-bit value, so the widest possible result is UINT64_MAX rendered in octal,
+// which is 22 digits. builtins.c sizes the VARCHAR result with this constant and
+// sclfunc.c bounds snprintf with it, so it must live in one shared header.
+#define OCT_MAX_DIGITS 22
+int32_t octFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t logFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t log10Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t powFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
