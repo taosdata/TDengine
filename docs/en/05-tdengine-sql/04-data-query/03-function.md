@@ -1132,6 +1132,64 @@ CONCAT_WS(separator_expr, expr1, expr2 [, expr] ... )
 
 **Applicable to**: Tables and supertables.
 
+### FORMAT
+
+```sql
+FORMAT(X, D [, locale])
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Rounds the number `X` to `D` decimal places and formats it as a string with thousands grouping, in the form `#,###,###.##`. The semantics follow [MySQL FORMAT](https://mysql.net.cn/doc/refman/8.0/en/string-functions.html#function_format).
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: `VARCHAR`.
+
+**Applicable Data Types**: `X` is a numeric type (integer or floating point) or `DECIMAL`; `D` is a numeric type; `locale` is a string constant.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**
+
+- Returns NULL when `X` or `D` is NULL.
+- A negative `D` is treated as 0, so the result has no decimal point or fractional part; a non-integer `D` is rounded to an integer first; a `D` greater than 30 is treated as 30.
+- When `locale` is omitted or NULL, the default `en_US` is used.
+- The supported locales are `en_US` (thousands separator `,`, decimal point `.`) and `de_DE` (thousands separator `.`, decimal point `,`). Both group digits in threes.
+- Specifying an unsupported `locale` raises an error.
+- For a negative number the minus sign comes first, and thousands grouping applies only to its absolute value.
+- `DECIMAL` values are rounded in exact decimal arithmetic without a floating-point conversion.
+
+**Examples**
+
+```sql
+taos> SELECT FORMAT(12332.123456, 4);
+ format(12332.123456,4) |
+==========================
+            12,332.1235 |
+Query OK, 1 row(s) in set
+
+taos> SELECT FORMAT(12332.2, 0);
+ format(12332.2,0) |
+====================
+            12,332 |
+Query OK, 1 row(s) in set
+
+taos> SELECT FORMAT(12332.2, 2, 'de_DE');
+ format(12332.2,2,'de_DE') |
+============================
+                   12.332,20 |
+Query OK, 1 row(s) in set
+
+taos> SELECT FORMAT(NULL, 2);
+ format(null,2) |
+=================
+ NULL           |
+Query OK, 1 row(s) in set
+```
+
 ### FIND_IN_SET
 
 ```sql

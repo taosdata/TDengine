@@ -3078,6 +3078,43 @@ static int32_t translateToChar(SFunctionNode* pFunc, char* pErrBuf, int32_t len)
   return TSDB_CODE_SUCCESS;
 }
 
+// MySQL FORMAT(X, D[, locale]) translation.
+// D is normalized at runtime (negative -> 0, >30 -> 30, non-integer rounded),
+// so only the locale constant is rejected here.
+static int32_t translateMySqlFormat(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
+  FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
+  int32_t numOfParams = LIST_LENGTH(pFunc->pParameterList);
+  if (numOfParams == 3) {
+    SNode* pNode = nodesListGetNode(pFunc->pParameterList, 2);
+    if (nodeType(pNode) == QUERY_NODE_VALUE) {
+      SValueNode* pValue = (SValueNode*)pNode;
+      // NULL locale falls back to en_US at runtime. A placeholder is not a
+      // locale yet (placeholderNo != 0), so it must not be validated here.
+      // NCHAR constants are UCS4; runtime converts them. Only BINARY constants
+      // are checked, and only when the whole name fits FORMAT_LOCALE_BUF.
+      if (pValue->placeholderNo == 0 && !pValue->isNull && pValue->datum.p != NULL &&
+          (pValue->node.resType.type == TSDB_DATA_TYPE_BINARY || pValue->node.resType.type == TSDB_DATA_TYPE_VARCHAR)) {
+        int32_t localeLen = (int32_t)varDataLen(pValue->datum.p);
+        if (localeLen >= FORMAT_LOCALE_BUF) {
+          return buildFuncErrMsg(pErrBuf, len, TSDB_CODE_FUNC_FUNTION_PARA_VALUE, "locale name length %d exceeds %d",
+                                 localeLen, FORMAT_LOCALE_BUF - 1);
+        }
+        char locale[FORMAT_LOCALE_BUF] = {0};
+        (void)memcpy(locale, varDataVal(pValue->datum.p), (size_t)localeLen);
+        locale[localeLen] = '\0';
+        if (!formatLocaleSupported(locale)) {
+          return buildFuncErrMsg(pErrBuf, len, TSDB_CODE_FUNC_FUNTION_PARA_VALUE, "Unknown locale: '%s'", locale);
+        }
+      }
+    }
+  }
+  // Content length only. calcSchemaBytesFromTypeBytes adds the varstr header.
+  // 4096 was the TO_CHAR width and inflated projection rowSize for no reason:
+  // the longest published string is FORMAT_OUT_CONTENT bytes.
+  pFunc->node.resType = (SDataType){.bytes = FORMAT_OUT_CONTENT, .type = TSDB_DATA_TYPE_BINARY};
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t translateOutVarchar(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
   FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
   int32_t bytes = 0;
@@ -9893,6 +9930,51 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
     .getEnvFunc   = NULL,
     .initFunc     = NULL,
     .sprocessFunc = bitCountFunction,
+    .finalizeFunc = NULL,
+  },
+  {
+    .name = "format",
+    .type = FUNCTION_TYPE_MYSQL_FORMAT,
+    .classification = FUNC_MGT_SCALAR_FUNC,
+    // Not pushed down: remote engines format numbers with their own locale rules.
+    .fqPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 2,
+                   .maxParamNum = 3,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = false,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE |
+                                                            FUNC_PARAM_SUPPORT_DECIMAL_TYPE |
+                                                            FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   // D is numeric, not integer-only: MySQL rounds a non-integer D
+                   // half away from zero (format(1.5, 0.5) = '1.5'). NUMERIC covers
+                   // the integer and floating families; DECIMAL is not accepted.
+                   .inputParaInfo[0][1] = {.isLastParam = false,
+                                           .startParam = 2,
+                                           .endParam = 2,
+                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE |
+                                                            FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][2] = {.isLastParam = true,
+                                           .startParam = 3,
+                                           .endParam = 3,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE |
+                                                            FUNC_PARAM_SUPPORT_NCHAR_TYPE |
+                                                            FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_VALUE_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE}},
+    .translateFunc = translateMySqlFormat,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = formatFunction,
     .finalizeFunc = NULL,
   },
   {

@@ -208,6 +208,13 @@ int32_t weekFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutp
 int32_t weekofyearFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t dateFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t mysqlTimeFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t formatFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+// Locale names longer than this (including the terminating NUL) are rejected
+// at translate time and at runtime. Keep the two checks on the same limit.
+#define FORMAT_LOCALE_BUF 64
+// Longest FORMAT result content. Schema bytes add VARSTR_HEADER_SIZE on top.
+#define FORMAT_OUT_CONTENT 511
+bool    formatLocaleSupported(const char *locale);
 int32_t sysdateFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 
 bool getTimePseudoFuncEnv(struct SFunctionNode *pFunc, SFuncExecEnv *pEnv);
