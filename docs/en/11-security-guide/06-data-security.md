@@ -291,7 +291,7 @@ TDengine Enterprise includes Chinese commercial cryptography algorithms and inte
 | 1 | `SM4-CBC` | Symmetric encryption | GB/T 32907-2016 | 128-bit key | Database, configuration, metadata, and user-password encryption |
 | 2 | `AES-128-CBC` | Symmetric encryption | FIPS 197 | 128-bit key | Database, configuration, and metadata encryption |
 | 7 | `AES-256-CBC` | Symmetric encryption | FIPS 197 | 256-bit key | Database, configuration, and metadata encryption |
-| 3 | `SM3` | Digest | GB/T 32905-2016 | 256-bit digest | Encrypted-file integrity, SM2 TLS, and the SQL function `SM3()` |
+| 3 | `SM3` | Digest | GB/T 32905-2016 | 256-bit digest | Encrypted-file integrity and SM2 TLS |
 | 4 | `SHA-256` | Digest | FIPS 180-4 | 256-bit digest | Encrypted-file integrity, TLS, and the SQL function `SHA2()` |
 | 5 | `SM2` | Asymmetric encryption | GB/T 32918-2016 | 256-bit key | SM2 TLS certificates and key-backup encryption |
 | 6 | `RSA` | Asymmetric encryption | RFC 8017 (PKCS #1) | 2048 bits or more | TLS certificates and key-backup encryption |
