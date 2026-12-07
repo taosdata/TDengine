@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 import pytest
 
 from new_test_framework.utils import tdDnodes, tdLog, tdSql, tdStream
+from new_test_framework.utils.log_reader import LogReader
 
 
 class TestSubqueryTimeAlign:
@@ -59,6 +60,246 @@ class TestSubqueryTimeAlign:
             func=lambda: list(tdSql.queryResult) == [(ws, 2, 0 if avg_temp is None else 2, avg_temp)],
             retry=60,
         )
+
+    def _check_missing_source(self, reader, column, source, source_kind="table"):
+        diagnostic = f"Stream TIME_ALIGN virtual column {column} references missing source {source_kind} {source}"
+        deadline = time.monotonic() + 45
+        while diagnostic not in reader.read():
+            assert time.monotonic() < deadline, f"missing runtime diagnostic: {diagnostic}"
+            time.sleep(0.2)
+
+    @pytest.mark.parametrize("missing_pressure", [False, True], ids=["unused", "calculation"])
+    @pytest.mark.parametrize("drop_database", [False, True], ids=["table", "database"])
+    def test_recreate_with_missing_source(self, missing_pressure, drop_database):
+        """Recreate a pressure stream after dropping a virtual column's source table.
+
+        Check the calculated difference when only the old result disappears. When the
+        drive pressure disappears, the calculation must identify the failed mapping.
+
+        Catalog:
+            - Streams:Subquery:TimeAlign
+
+        Since: v3.4.4.2
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/defect/detail/7196454532
+
+        History:
+            - 2026-12-04 OpenAI Created
+        """
+        tdSql.prepare(dbname="align_recreate", drop=True, vgroups=1, precision="ms")
+        tdSql.prepare(dbname="align_recreate_inputs", drop=True, vgroups=1, precision="ms")
+        tdSql.execute("create table drive_pressure (ts timestamp, reading double)")
+        tdSql.prepare(dbname="align_recreate_old", drop=True, vgroups=1, precision="ms")
+        tdSql.execute("use align_recreate")
+        tdSql.execute("create table raw (ts timestamp, upflag int, os double)")
+        tdSql.execute("create table align_recreate_old.old_result (ts timestamp, diff double)")
+        tdSql.execute("create stable mills (ts timestamp, upflag int, ds double, os double, old_diff double) "
+                      "tags(site int) virtual 1")
+        tdSql.execute("create vtable mill1 (upflag from raw.upflag, ds from align_recreate_inputs.drive_pressure.reading, "
+                      "os from raw.os, old_diff from align_recreate_old.old_result.diff) using mills tags(1)")
+        history_start = int(time.time() * 1000) - 60_000
+        create = ("create stream analysis count_window(1, upflag) from mills partition by tbname "
+                  f"stream_options(ignore_disorder | pre_filter(upflag=1) | fill_history({history_start})) "
+                  "into pressure nodelay_create_subtable output_subtable(concat('out_', tbname)) "
+                  "as select _twstart+0s as output_timestamp, abs(ds-os) as diff "
+                  "from table(time_align(table %%tbname, 'ds:PREV:;os:PREV:')) "
+                  "where ts >= _twstart and ts <= _twend and _c0 >= _twstart and _c0 <= _twend")
+        tdSql.execute(create)
+        self.streams.append("analysis")
+        tdSql.execute("drop stream analysis")
+        if missing_pressure:
+            tdSql.execute("drop database align_recreate_inputs" if drop_database else
+                          "drop table align_recreate_inputs.drive_pressure")
+            reader = LogReader([str(Path(tdDnodes.getDnodeDir(1)) / "log" / "taosdlog.[0-9]*")])
+        else:
+            tdSql.execute("drop database align_recreate_old" if drop_database else
+                          "drop table align_recreate_old.old_result")
+        tdSql.execute(create)
+        if not missing_pressure:
+            tdStream.checkStreamStatus("analysis")
+        ts = int(time.time() * 1000)
+        if not missing_pressure:
+            tdSql.execute(f"insert into align_recreate_inputs.drive_pressure values ({ts}, 11.5)")
+        tdSql.execute(f"insert into raw values ({ts}, 1, 3.0)")
+        if missing_pressure:
+            self._check_missing_source(reader, "ds", "align_recreate_inputs.drive_pressure")
+            return
+        tdSql.checkResultsByArray(
+            "select cast(output_timestamp as bigint), diff from pressure",
+            [(ts, 8.5)],
+            retry=45,
+        )
+
+    def _create_tag_window(self, expr):
+        history_start = int(time.time() * 1000) - 60_000
+        tdSql.execute("create stream tag_calc count_window(1) from ticks "
+                      f"stream_options(fill_history({history_start})) into tag_result (ts, result) "
+                      f"as select ts, {expr} as result from table(time_align(table mills, true, 'reading:PREV:_p')) "
+                      "where ts >= _twstart and ts <= _twend")
+        self.streams.append("tag_calc")
+
+    def _trigger_tag_window(self):
+        ts = int(time.time() * 1000)
+        tdSql.execute(f"insert into readings values ({ts}, 13)")
+        tdSql.execute(f"insert into ticks values ({ts}, 1)")
+        return ts
+
+    @pytest.mark.parametrize("use_tag", [False, True], ids=["unused", "calculation"])
+    def test_calculation_with_missing_tag_source(self, use_tag):
+        """Calculate a reading after the physical source of a virtual tag is dropped.
+
+        An independent tick triggers the same window in both cases. The reading
+        remains available. Adding the site tag to it must identify the missing table.
+
+        Catalog:
+            - Streams:Subquery:TimeAlign
+
+        Since: v3.4.4.2
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/defect/detail/7196454532
+
+        History:
+            - 2026-12-04 OpenAI Created
+        """
+        tdSql.prepare(dbname="align_missing_tag", drop=True, vgroups=1, precision="ms")
+        tdSql.execute("create table ticks (ts timestamp, flag int)")
+        tdSql.execute("create table readings (ts timestamp, v int)")
+        tdSql.execute("create stable labels (ts timestamp, v int) tags(line_code int)")
+        tdSql.execute("create table mill_labels using labels tags(7)")
+        tdSql.execute("create stable mills (ts timestamp, reading int) tags(site int) virtual 1")
+        tdSql.execute("create vtable mill1 (reading from readings.v) using mills "
+                      "tags(from align_missing_tag.mill_labels.line_code)")
+        tdSql.execute("drop table mill_labels")
+        expr = "reading_p + site" if use_tag else "reading_p"
+        if use_tag:
+            reader = LogReader([str(Path(tdDnodes.getDnodeDir(1)) / "log" / "taosdlog.[0-9]*")])
+        self._create_tag_window(expr)
+        ts = self._trigger_tag_window()
+        if use_tag:
+            self._check_missing_source(reader, "site", "align_missing_tag.mill_labels")
+        else:
+            tdSql.checkResultsByArray("select cast(ts as bigint), result from tag_result", [(ts, 13)], retry=45)
+
+    @pytest.mark.parametrize("scenario", ["middle_column", "physical_column", "local_value", "local_null"])
+    def test_calculation_with_chained_tag_source(self, scenario):
+        """Resolve an aligned calculation's tag through an intermediate virtual child.
+
+        A dropped tag on either hop must identify the root tag and the missing
+        column. A local tag on the intermediate table may contain a value or NULL.
+
+        Catalog:
+            - Streams:Subquery:TimeAlign
+
+        Since: v3.4.4.2
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/defect/detail/7196454532
+
+        History:
+            - 2026-12-04 OpenAI Created
+        """
+        tdSql.prepare(dbname="align_tag_chain", drop=True, vgroups=1, precision="ms")
+        tdSql.execute("create table ticks (ts timestamp, flag int)")
+        tdSql.execute("create table readings (ts timestamp, v int)")
+        tdSql.execute("create stable labels (ts timestamp, v int) tags(keep_tag int, line_code int)")
+        tdSql.execute("create table mill_labels using labels tags(1, 7)")
+        tdSql.execute("create stable zones (ts timestamp, v int) tags(keep_tag int, zone int) virtual 1")
+        zone = {"local_value": "7", "local_null": "NULL"}.get(scenario, "from align_tag_chain.mill_labels.line_code")
+        tdSql.execute(f"create vtable mill_zone (v from readings.v) using zones tags(1, {zone})")
+        tdSql.execute("create stable mills (ts timestamp, reading int) tags(site int) virtual 1")
+        tdSql.execute("create vtable mill1 (reading from readings.v) using mills tags(from align_tag_chain.mill_zone.zone)")
+        self._create_tag_window("reading_p + site")
+        reader = LogReader([str(Path(tdDnodes.getDnodeDir(1)) / "log" / "taosdlog.[0-9]*")])
+        missing = None
+        if scenario == "middle_column":
+            tdSql.execute("alter stable zones drop tag zone")
+            missing = "align_tag_chain.mill_zone.zone"
+        elif scenario == "physical_column":
+            tdSql.execute("alter stable labels drop tag line_code")
+            missing = "align_tag_chain.mill_labels.line_code"
+        ts = self._trigger_tag_window()
+        if missing:
+            self._check_missing_source(reader, "site", missing, "column")
+        else:
+            expected = 20 if scenario == "local_value" else None
+            tdSql.checkResultsByArray("select cast(ts as bigint), result from tag_result", [(ts, expected)], retry=45)
+
+    def test_named_trigger_with_unused_missing_string(self):
+        """Trigger from a named virtual table with an unused string source missing.
+
+        Align the live flag and check the emitted window's timestamp. The dropped
+        table previously supplied a VARCHAR wider than the virtual declaration.
+
+        Catalog:
+            - Streams:Trigger:TimeAlign
+
+        Since: v3.4.4.2
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/defect/detail/7196454532
+
+        History:
+            - 2026-12-04 OpenAI Created
+        """
+        tdSql.prepare(dbname="align_missing_string", drop=True, vgroups=1, precision="ms")
+        tdSql.execute("create table labels (ts timestamp, val varchar(128))")
+        tdSql.execute("create table flags (ts timestamp, val int)")
+        tdSql.execute("create vtable sensor (ts timestamp, flag int from flags.val, label varchar(8) from labels.val)")
+        tdSql.execute("drop table labels")
+        tdSql.execute("create stream flag_window count_window(1) "
+                      "from table(time_align(table sensor, false, 'flag:PREV:_p')) "
+                      "stream_options(pre_filter(flag_p=1)) into flags_out as "
+                      "select _twstart as ws, count(*) as n from flags where ts >= _twstart and ts <= _twend")
+        self.streams.append("flag_window")
+        tdStream.checkStreamStatus("flag_window")
+        ts = int(time.time() * 1000)
+        tdSql.execute(f"insert into flags values ({ts}, 1)")
+        tdSql.checkResultsByArray("select cast(ws as bigint), n from flags_out", [(ts, 1)], retry=45)
+
+    def test_trigger_with_dropped_source_database(self):
+        """Report the trigger column when its source database no longer exists.
+
+        Drop the source database before creating the stream so the first Reader
+        lookup has no cached route. The calculation reads a separate live table.
+
+        Catalog:
+            - Streams:Trigger:TimeAlign
+
+        Since: v3.4.4.2
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/defect/detail/7196454532
+
+        History:
+            - 2026-12-04 OpenAI Created
+        """
+        tdSql.prepare(dbname="align_trigger_inputs", drop=True, vgroups=1)
+        tdSql.execute("create table flags (ts timestamp, val int)")
+        tdSql.prepare(dbname="align_trigger_route", drop=True, vgroups=1)
+        tdSql.execute("create table probe (ts timestamp, v int)")
+        tdSql.execute("create stable sensors (ts timestamp, flag int) tags(site int) virtual 1")
+        tdSql.execute("create vtable sensor (flag from align_trigger_inputs.flags.val) using sensors tags(1)")
+        tdSql.execute("drop database align_trigger_inputs")
+
+        reader = LogReader([str(Path(tdDnodes.getDnodeDir(1)) / "log" / "taosdlog.[0-9]*")])
+        tdSql.execute("create stream flag_window count_window(1) "
+                      "from table(time_align(table sensors, false, 'flag:PREV:_p')) partition by tbname "
+                      "stream_options(pre_filter(flag_p=1)) into flags_out as "
+                      "select _twstart as ws, count(*) as n from probe")
+        self.streams.append("flag_window")
+        diagnostic = (r"TIME_ALIGN virtual table sensor .* column=flag .* "
+                      r"source=align_trigger_inputs\.flags\.val: Database does not exist")
+        deadline = time.monotonic() + 45
+        while not re.search(diagnostic, reader.read()):
+            assert time.monotonic() < deadline, "missing Reader diagnostic for the dropped trigger source database"
+            time.sleep(0.2)
 
     def test_window_external_predecessor(self):
         """Read a temperature preceding the calculation window from a named source.
@@ -555,6 +796,42 @@ class TestSubqueryTimeAlign:
                 retry=60,
             )
 
+    @pytest.mark.parametrize("column", ["site", "ts"])
+    def test_inherited_tag_or_timestamp_rule_keeps_rows(self, column):
+        """Keep physical timestamps when a parent PREV rule consumes a tag or the primary key.
+
+        Two separate sources each contribute one row to the same calculation.
+        Both rows have a value for the aligned tag or timestamp.
+
+        Catalog:
+            - Streams:Subquery:TimeAlign
+
+        Since: v3.4.4.2
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/defect/detail/7196454532
+
+        History:
+            - 2026-12-04 OpenAI Created
+        """
+        db = "align_inherited_metadata"
+        self._prepare(db)
+        tdSql.execute("create stable parent_vst (ts timestamp, reading int, beat int) tags(site int) virtual 1")
+        tdSql.execute(f"create stable leaf_vst (ts timestamp, aux int) tags(zone int) base on {db}.parent_vst virtual 1")
+        tdSql.execute("create vtable leaf_input (reading from temperatures.v, beat from pulses.v) "
+                      "using leaf_vst tags(7, 2)")
+        tdSql.execute("create table ticks (ts timestamp, v int)")
+        tdSql.execute(f"insert into pulses values ({self.base + 12000}, 1)")
+        tdSql.execute("create stream metadata_calc interval(10s) from ticks into metadata_out as "
+                      f"select _twstart as ws, count(*) as n, count({column}_p) as filled "
+                      f"from table(time_align(table parent_vst, false, '{column}:PREV:_p'))")
+        self.streams.append("metadata_calc")
+        tdStream.checkStreamStatus("metadata_calc")
+        tdSql.execute(f"insert into ticks values ({self.base + 11000}, 1) ({self.base + 21000}, 2)")
+        tdSql.checkResultsByArray(f"select n, filled from metadata_out where ws = {self.base + 10000}",
+                                  [(2, 2)], retry=30)
+
     def _log_scan_plans(self, request):
         tdSql.query("show dnode 1 variables like 'stDebugFlag'")
         previous_flag = int(tdSql.queryResult[0][2])
@@ -615,6 +892,11 @@ class TestSubqueryTimeAlign:
         cases = (("aligned", "false", "reading:PREV:_p", "", (4, 65)),
                  ("other_rule", "false", "reading:PREV:_p;reading_p:PREV:_f", " where v.reading_p_f > 905", (2, 50)),
                  ("direct_raw", "true", "reading:PREV:_f", " where v.reading_f > 25", (3, 904)))
+        tdSql.execute("create stream count_only interval(10s) from ticks into count_only_out as "
+                      "select _twstart as ws, count(*) as n "
+                      "from table(time_align(table parent_vst, false, 'reading:PREV:_p')) v")
+        self.streams.append("count_only")
+        tdStream.checkStreamStatus("count_only")
         for name, raw, rules, condition, _ in cases:
             tdSql.execute(f"create stream {name} interval(10s) from ticks into {name}_out as "
                           "select _twstart as ws, count(*) as n, avg(v.reading_p) as val "
@@ -628,7 +910,8 @@ class TestSubqueryTimeAlign:
                 func=lambda expected=expected: list(tdSql.queryResult) == [expected],
                 retry=30,
             )
-        self._check_leaf_scan_columns(db, {"aligned": {"ts", "reading"},
+        tdSql.checkResultsByArray(f"select n from count_only_out where ws = {self.base + 10000}", [(4,)], retry=30)
+        self._check_leaf_scan_columns(db, {"count_only": {"ts"}, "aligned": {"ts", "reading"},
                                            "other_rule": {"ts", "reading", "reading_p"},
                                            "direct_raw": {"ts", "reading", "reading_p"}})
 

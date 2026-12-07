@@ -1,0 +1,43 @@
+import Link from '@docusaurus/Link';
+
+## 19. OpenTSDB Read Parameters {#opentsdb-读取参数}
+
+The following named query parameters belong in the OpenTSDB source DSN for `taosx run --from`. There are 13 keys, including individually listed aliases. Keys are case-sensitive; alias precedence follows the table below. This table excludes shared performance, health-monitoring, JVM, target-write, and internal plugin configuration and is not a complete plugin parameter list. For UI configuration, dependencies, data checks, and initial failure handling, see [OpenTSDB](../03-data-ingestion/05-databases/09-opentsdb.md).
+
+Use `opentsdb://host:port` or `opentsdb+https://host:port`; without a protocol suffix, HTTP is used. Explicitly provide host and port; 4242 is not supplied automatically. For example, `opentsdb://opentsdb.example.com:4242?metrics=temperature&beginTime=2026-11-20T00:00:00Z&endTime=2026-11-20T00:01:00Z` shows only the configuration format for an isolated HTTP source, not a complete write command or production security plan. Example times are UTC. Use a range confirmed by the source administrator to contain data.
+
+### 19.1 Read Range {#读取范围}
+
+| Parameter and type | When unset and units | Required and effective conditions | Usage |
+| --- | --- | --- | --- |
+| <Link id="opentsdb-source-metrics" /> `metrics`<br />Comma-separated string list | Read all Metrics<br />Units: none | Specify explicitly for initial verification; source query generation | Separate names with commas. Leading/trailing whitespace and empty entries are removed. Match actual Metric names, for example temperature,pressure. An empty value or separators alone expand to all sources. Do not use this to bypass failed list retrieval. |
+| <Link id="opentsdb-source-begintime" /> `beginTime`<br />Time string with time zone | None<br />Units: second-precision time format | At least one nonempty valid value of beginTime or begin_time; task startup and read-window calculation | Start, such as 2026-11-20T00:00:00Z or 2026-11-20T08:00:00+08:00. URL-encode plus signs and reserved characters in the DSN. Takes precedence over begin_time whenever present, with no fallback even if empty. Do not substitute a date without a time zone or a Unix integer. |
+| <Link id="opentsdb-source-begin-time" /> `begin_time`<br />Time string with time zone | None<br />Units: second-precision time format | Required if beginTime absent; only when beginTime key does not exist | Alternative to beginTime with the same format and read-start meaning. Do not set both keys or treat another source's start key as synonymous. |
+| <Link id="opentsdb-source-endtime" /> `endTime`<br />Time string with time zone | No fixed end; continue reading<br />Units: second-precision time format | Recommended for bounded verification; read-window calculation | Same format as beginTime, for example 2026-11-20T00:01:00Z. Takes precedence over end_time when present; empty values do not fall back. Use a small known-data window initially. Verify source query boundaries and actual records separately; start/end configuration alone does not prove no gaps. |
+| <Link id="opentsdb-source-end-time" /> `end_time`<br />Time string with time zone | No fixed end; continue reading<br />Units: second-precision time format | No; only when endTime key absent | Alternative to endTime with the same format and restrictions. Do not set both keys. |
+
+### 19.2 Target Naming {#目标命名}
+
+| Parameter and type | When unset and units | Required and effective conditions | Usage |
+| --- | --- | --- | --- |
+| <Link id="opentsdb-source-timestampfieldname" /> `timestampFieldName`<br />Field name string | timestamp<br />Units: none | No; target time-field generation | Renames the target time field, without selecting source Metrics or changing source time units. Takes precedence over timestamp_field_name when present. Empty values ultimately use the default name, not the other key. Avoid conflicts with value fields and tag names. |
+| <Link id="opentsdb-source-timestamp-field-name" /> `timestamp_field_name`<br />Field name string | timestamp<br />Units: none | No; only when timestampFieldName absent | Alternative to timestampFieldName with the same target meaning and default name. Use only one key and query actual generated column names during verification. |
+| <Link id="opentsdb-source-valuefieldname" /> `valueFieldName`<br />Field name string | value<br />Units: none | No; target value-field generation | Renames the target value field, not a source-value filter. Takes precedence over value_field_name when present. Empty values ultimately use the default name rather than the other key. Recheck target structure and columns holding existing data after changes. |
+| <Link id="opentsdb-source-value-field-name" /> `value_field_name`<br />Field name string | value<br />Units: none | No; only when valueFieldName absent | Alternative to valueFieldName with the same meaning and default. Do not configure together with the camelCase key. |
+| <Link id="opentsdb-source-tablenamepattern" /> `tableNamePattern`<br />String template | Metric combined with tag values sorted by tag key; dots become underscores<br />Units: none | No; target child table name generation | For example $&#123;metric&#125;_$&#123;host&#125; uses the Metric and host tag. Missing variables become empty strings. Empty results or results containing only underscores, hyphens, and dots fall back to default naming; dots ultimately become underscores. Confirm unique, valid names across all tag sets. Partitioning only by Metric can overwrite data at the same time. |
+
+### 19.3 Logs and Recovery State {#日志与恢复状态}
+
+| Parameter and type | When unset and units | Required and effective conditions | Usage |
+| --- | --- | --- | --- |
+| <Link id="opentsdb-source-log-level" /> `log_level`<br />Log level string | info<br />Units: none | No; plugin log configuration | Use error, warn, info, debug, or trace; retain info initially. Separate from main taosX process logging. Record debug scope and rollback time; invalid levels do not provide expected logs. |
+| <Link id="opentsdb-source-mode" /> `mode`<br />String | normal<br />Units: none | No; source task configuration | Retain normal. Accepting strings does not mean other modes are implemented. Setting resume gives no recovery guarantee. Retain original task state and check interrupted windows for continued reads. |
+| <Link id="opentsdb-source-breakpoints" /> `breakpoints`<br />Recovery state string | None<br />Units: Unix millisecond timestamps per Metric | Leave unset for initial tasks; read-window filtering based on recovery state | Format: metric1:timestamp&amp;metric2:timestamp. Correctly encode separators in a DSN so they are not split into other query parameters. Managed by original task state. Do not manually change values to current time to skip backlogs. Save configuration and progress and contact technical support before repair. Not evidence that every record was successfully written. |
+
+### 19.4 Change and Recovery Boundaries {#修改与恢复的边界}
+
+Do not set both aliases for time or field names. A camelCase key takes precedence whenever present, even if empty, with no fallback to snake_case. Empty time values can still prevent startup. Do not treat other connectors' `start`, `end`, or `timestamp` as synonyms for this source.
+
+Handle target child table naming expressions separately from general message mapping. Even with unchanged source Metrics and tag sets, changing expressions can write to another target table. Confirm original table names and complete tag sets before recovery. Do not clear Metrics, delete progress, or rename objects to eliminate missing-data issues.
+
+The `mode` field provides no additional recovery-mode guarantee; `resume` does not provide arbitrary historical backfill. `breakpoints` is recovery state, not an ordinary time filter. Leave it empty for initial tasks, and retain original configuration and state during maintenance. For progress repair, first record interrupted windows using [Restart, Checkpoints, and Store-and-Forward](../08-operations/04-restart-and-recovery.md), confirm with technical support, then proceed and check the same source/target window.

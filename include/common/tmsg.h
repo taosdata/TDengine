@@ -4180,6 +4180,8 @@ void    tFreeSConfigRsp(SConfigRsp* pRsp);
 typedef struct {
   int32_t dnodeId;
   int32_t keyVersion;  // Local key version
+  int8_t  force;       // 1: startup sync, compare fingerprint only (ignore keyVersion)
+  char    fingerprint[KEY_FINGERPRINT_HEX_LEN + 1];  // hex SHA-256 of local keys, empty if unknown
 } SKeySyncReq;
 
 int32_t tSerializeSKeySyncReq(void* buf, int32_t bufLen, SKeySyncReq* pReq);
@@ -4200,10 +4202,15 @@ typedef struct {
   int64_t createTime;        // Key creation time
   int64_t svrKeyUpdateTime;  // Server key update time
   int64_t dbKeyUpdateTime;   // Database key update time
+  int8_t  confirmed;         // 1 if the responder holds a confirmed key marker
+  char    fingerprint[KEY_FINGERPRINT_HEX_LEN + 1];  // hex SHA-256 of responder's keys
 } SKeySyncRsp;
 
 int32_t tSerializeSKeySyncRsp(void* buf, int32_t bufLen, SKeySyncRsp* pRsp);
 int32_t tDeserializeSKeySyncRsp(void* buf, int32_t bufLen, SKeySyncRsp* pRsp);
+
+// Build the answer to a key sync request from this node's keys (implemented in tencrypt.c)
+int32_t taosBuildKeySyncRsp(const SKeySyncReq* req, SKeySyncRsp* rsp);
 
 typedef struct {
   int32_t reserved;
@@ -5975,6 +5982,12 @@ typedef struct SSysTableScanVtbRefReq {
   char    colName[TSDB_COL_NAME_LEN];      // referenced column name on the target table
 } SSysTableScanVtbRefReq;
 
+// Only aligned stream lookups carry the original virtual column through layered reference resolution.
+typedef struct SStreamVtbRefReq {
+  SSysTableScanVtbRefReq req;
+  char                   virtualColName[TSDB_COL_NAME_LEN];
+} SStreamVtbRefReq;
+
 typedef struct SSysTableScanOperatorParam {
   SArray* pVtbRefReqs;  // SArray<SSysTableScanVtbRefReq>
 } SSysTableScanOperatorParam;
@@ -6093,6 +6106,7 @@ typedef struct {
 } SResFetchReq;
 
 #define SRES_FETCH_FOLLOWER_READ_FRAME_VERSION 1
+#define SRES_FETCH_VTB_REF_COLUMNS_FRAME_MAGIC UINT32_C(0x5652434c)
 #define SRES_FETCH_FOLLOWER_READ_FRAME_MAGIC   UINT32_C(0x46525244)
 
 int32_t tSerializeSResFetchReq(void* buf, int32_t bufLen, SResFetchReq* pReq, bool needStreamRtInfo, bool needStreamGrpInfo);

@@ -51,6 +51,7 @@ typedef struct SColResolveItem {
 
 typedef struct STagValue {
   int8_t   type;
+  bool     fromRef;
   int32_t  nLen;
   char*    pData;  // owned; NULL means SQL NULL, non-NULL with nLen=0 means empty string
 } STagValue;
@@ -58,6 +59,9 @@ typedef struct STagValue {
 typedef struct SVTableResolveResult {
   SSHashObj *colMap;    // key: virtual col cid (col_id_t), value: SColResolveItem*
   SSHashObj *tagMap;    // key: virtual tag cid (col_id_t), value: STagValue*
+  uint32_t   validatedPartitionSlot;  // one-based index of the validated reader table-list entry
+  bool       skipGroupMapping;        // no registered ROLLUP prefix, or retired while resolving
+  char*      groupTableName;  // owned root name for a grouping expression combining tbname and tags
 } SVTableResolveResult;
 
 // Per-table per-column resolved ref cache. Flat single-level hash keyed by
@@ -77,8 +81,8 @@ typedef struct SStreamVTableInfoCache {
   int64_t     lastCheckMs;
   // Sliced recheck cursor: every throttle tick scans at most
   // STREAM_VTB_RECHECK_SLICE_SIZE uids from uidSlice[sliceCursor..]; when the
-  // cursor wraps to 0, uidSlice is rebuilt from the current uid2Result keys
-  // so newly-added uids are picked up on the next round.
+  // cursor wraps to 0, uidSlice is rebuilt from the registered tables or
+  // ROLLUP candidates, including children with no cached column mapping.
   SArray     *uidSlice;       // SArray<int64_t>: snapshot of uids to scan
   int32_t     sliceCursor;
   bool        valid;
@@ -182,11 +186,42 @@ typedef struct SStreamTableMapElement {
 
 typedef enum { UIDMAP_SINGLE, UIDMAP_MULTI } EUidMapMode;
 
+typedef struct SStreamPartitionSample {
+  int32_t keySlot;  // compact non-constant partition key index
+  int32_t funcType;
+  int8_t  type;
+  union {
+    struct {
+      int64_t  seed;
+      uint64_t valueBits;  // native RAND or SYSDATE result
+    };
+    struct {
+      SArray* call;      // one-row columns: native result, then nonliteral arguments
+      SArray* lastCall;  // most recently validated alternate arguments and result
+    };
+  };
+} SStreamPartitionSample;
+
+// Inputs consumed by the partition scalar at registration, owned by the UID entry.
+typedef struct SStreamPartitionInputs {
+  STag* tags;
+  char* tbname;
+  SArray* samples;  // SStreamPartitionSample in scalar evaluation order
+  SRWLatch sampleLock;  // protects lastCall while this UID registration is pinned
+} SStreamPartitionInputs;
+
+int32_t qSaveStreamPartitionCall(const SFunctionNode* node, const SScalarParam* input, const SScalarParam* output,
+                                 int32_t row, SArray** call);
+bool    qStreamPartitionCallMatches(const SArray* call, const SFunctionNode* node, const SScalarParam* input);
+void    qDestroyStreamPartitionInputs(void* entry);
+
 typedef struct StreamTableListInfo {
   SArray*          pTableList;   // element type: SStreamTableKeyInfo*
   SHashObj*        gIdMap;       // key: groupId/suid, value: SStreamTableList
   SHashObj*        historyGIdMap;
   SHashObj*        uIdMap;       // SINGLE: uid -> SStreamTableMapElement; MULTI: uid -> SArray<SStreamTableMapElement>*
+  SHashObj*        partitionInputs;  // TIME_ALIGN uid -> SStreamPartitionInputs for computed tag keys
+  SHashObj*        rollupPaths;  // TIME_ALIGN candidate uid -> raw path bytes, including zero-length paths
   EUidMapMode      uIdMapMode;
   void*            pIter;        // iterator for gIdMap
   int64_t          version;
@@ -211,6 +246,7 @@ typedef struct SStreamTriggerReaderInfo {
   SNode*       pConditions;
   SNodeList*   partitionCols;
   SNodeList*   pRollupTagCols;  // SNodeList<SColumnNode>; NULL = not rollup
+  uint64_t     rollupRegistrationGeneration;      // reader lock protects path publication and recheck retirement
   SNodeList*   triggerCols;
   SNodeList*   triggerPseudoCols;
   SHashObj*    streamTaskMap;
@@ -408,6 +444,7 @@ int32_t createStreamTask(void* pVnode, SStreamOptions* options, SStreamReaderTas
 int32_t createStreamTaskForTs(SStreamOptions* options, SStreamReaderTaskInner** ppTask, SStorageAPI* api);
 bool isRollupMultiReader(SStreamTriggerReaderInfo* sStreamReaderInfo);
 
+SHashObj* qStreamCreateGroupValueMap(SHashLockTypeE lockType);
 int32_t initStreamTableListInfo(StreamTableListInfo* pTableListInfo, EUidMapMode uIdMapMode);
 // Stream partitions may place other expressions before the bare tbname key.
 bool     qStreamPartitionByTbname(SNodeList* pGroupList);
@@ -426,6 +463,7 @@ int32_t  qStreamIterTableList(StreamTableListInfo* sStreamReaderInfo, STableKeyI
 uint64_t qStreamGetGroupIdFromOrigin(SStreamTriggerReaderInfo* sStreamReaderInfo, int64_t uid);
 uint64_t qStreamGetGroupIdFromSet(SStreamTriggerReaderInfo* sStreamReaderInfo, int64_t uid);
 int32_t  qStreamRemoveTableList(StreamTableListInfo* pTableListInfo, int64_t uid);
+int32_t  qStreamRemoveRegisteredUid(SHashObj* registry, int64_t uid);
 int32_t  qStreamRemoveTableListAtVersion(StreamTableListInfo* pTableListInfo, int64_t uid, int64_t version);
 
 #ifdef __cplusplus

@@ -1,0 +1,23 @@
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
+With this page's Docker environment, send the first message on the Docker host without installing separate Kafka command-line tools:
+
+<Tabs groupId="operating-system">
+<TabItem value="linux" label="Linux">
+
+```bash
+printf '%s\n' '{"device":"d001","ts":1795132800000,"temperature":23.5}' | docker exec -i taosx-kafka-demo /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:29092 --topic taosx_quickstart
+```
+
+</TabItem>
+<TabItem value="windows" label="Windows">
+
+```powershell
+'{"device":"d001","ts":1795132800000,"temperature":23.5}' | docker exec -i taosx-kafka-demo /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:29092 --topic taosx_quickstart
+```
+
+</TabItem>
+</Tabs>
+
+If the command fails, resolve container, topic, or connection issues first. Even without an error, confirm ingestion with the target queries below. For existing Kafka, use a producer with write permission to send the same message to the selected test topic with that environment's authentication settings. Do not use Docker-internal addresses.
