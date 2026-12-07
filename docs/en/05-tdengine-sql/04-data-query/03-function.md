@@ -454,7 +454,7 @@ ROUND(expr[, digits])
 
 **Function Description**: Obtains the rounded result of the specified field.
 
-**Return Result Type**: Consistent with the original data type of the specified field.
+**Return Result Type**: For `DECIMAL64`/`DECIMAL` inputs the result is DECIMAL; integer inputs return BIGINT; `FLOAT`/`DOUBLE` inputs return DOUBLE. For DECIMAL inputs, the result precision and scale depend on `digits` as described below.
 
 **Applicable Data Types**:
 
@@ -472,7 +472,9 @@ ROUND(expr[, digits])
 - If the input value is of INTEGER type, regardless of the value of `digits`, it will only return INTEGER type, without retaining decimals.
 - `digits` greater than zero means operating on the decimal places, rounding to `digits` decimal places. If the number of decimal places is less than `digits`, no rounding operation is performed, and it is returned directly.
 - `digits` less than zero means discarding the decimal places and rounding the number to the left of the decimal point by `digits` places. If the number of places to the left of the decimal point is less than `digits`, returns 0.
-- Since the DECIMAL type is not yet supported, this function will use DOUBLE and FLOAT to represent results containing decimals, but DOUBLE and FLOAT have precision limits, and using this function may be meaningless when there are too many digits.
+- `DECIMAL64` and `DECIMAL` inputs are supported. Exact values are rounded half away from zero (for example, 2.5 becomes 3 and -2.5 becomes -3), while `FLOAT` and `DOUBLE` inputs keep the C library `round()` behavior.
+- For DECIMAL inputs with input precision `p` and scale `s`, a constant `digits` that requires fewer decimal places sets the result scale to `digits` (or 0 when `digits` is negative) and the precision to `(p-s)+1+digits` for non-negative `digits`, or `(p-s)+|digits|` for negative `digits`. A DECIMAL64 result is promoted to DECIMAL128 when its precision exceeds 18. A non-constant `digits` copies the input type attributes. If the rounded value does not fit the result precision, NULL is returned.
+- Any `|digits|` greater than 30 is truncated to 30.
 - Can only be used with regular columns, selection (Selection), projection (Projection) functions, and cannot be used with aggregation (Aggregation) functions.
 - `digits` is supported from version 3.3.3.0.
 

@@ -87,6 +87,27 @@ int32_t decimal128ToDataVal(Decimal128* dec, SValue* pVal);
 int32_t decimalToStr(const DecimalType* pDec, int8_t type, int8_t precision, int8_t scale, char* pBuf, int32_t bufLen);
 
 int32_t decimalGetRetType(const SDataType* pLeftT, const SDataType* pRightT, EOperatorType opType, SDataType* pOutType);
+
+// Round an exact-value DECIMAL to the requested scale using MySQL's rule:
+// round half away from zero. A negative targetScale rounds to the left of the
+// decimal point; the returned value then has scale 0 and is a multiple of
+// 10^(-targetScale). pInput points to Decimal64 when inputType is
+// TSDB_DATA_TYPE_DECIMAL64, otherwise to Decimal128. pResult receives the
+// unscaled Decimal128 value with outScale fractional digits. Callers keep the
+// input value when targetScale >= scale, so this API requires a smaller
+// targetScale. outScale may be larger than the rounding scale (for example
+// when a non-constant D cannot change the declared result scale); the value is
+// The precision check uses the unscaled DECIMAL representation: a DECIMAL(p, s)
+// holds an unscaled integer in [0, 10^p - 1], so pResult must satisfy
+// |unscaled| <= 10^outPrecision - 1 after any scale-up. The scale-up steps are
+// bounded by |targetScale| <= 30 and outScale <= outPrecision <= 38, and each
+// one is checked before multiplying so a 128-bit overflow is reported instead
+// of silently wrapping. Returns TSDB_CODE_TSC_INVALID_OPERATION when the
+// arguments violate that contract, and TSDB_CODE_DECIMAL_OVERFLOW when the
+// rounded result cannot be represented.
+int32_t decimalRound(const void* pInput, int8_t inputType, uint8_t scale, int32_t targetScale,
+                     uint8_t outPrecision, uint8_t outScale, Decimal128* pResult);
+
 bool    decimal64Compare(EOperatorType op, const SDecimalCompareCtx* pLeft, const SDecimalCompareCtx* pRight);
 bool    decimalCompare(EOperatorType op, const SDecimalCompareCtx* pLeft, const SDecimalCompareCtx* pRight);
 int32_t decimalOp(EOperatorType op, const SDataType* pLeftT, const SDataType* pRightT, const SDataType* pOutT,

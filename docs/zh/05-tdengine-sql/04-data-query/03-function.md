@@ -732,7 +732,7 @@ ROUND(expr[, digits])
 
 **功能说明**：获得指定字段的四舍五入的结果。
 
-**返回结果类型**：与指定字段的原始数据类型一致。
+**返回结果类型**：`DECIMAL64`/`DECIMAL` 输入返回 DECIMAL，整数类型返回 BIGINT，`FLOAT`/`DOUBLE` 输入返回 DOUBLE。DECIMAL 输入的精度与标度根据下述 `digits` 规则调整。
 
 **适用数据类型**
 
@@ -750,7 +750,9 @@ ROUND(expr[, digits])
 - 若输入值是 INTEGER 类型，无论 `digits` 值为多少，都只会返回 INTEGER 类型，不会保留小数。
 - `digits` 大于零表示对小数位进行操作，四舍五入到 `digits` 位小数。若小数位数小于 `digits` 位，不进行四舍五入操作，直接返回。
 - `digits` 小于零表示丢掉小数位，并将数字四舍五入到小数点左侧 `digits` 位。若小数点左侧的位数小于 `digits`位，返回 0。
-- 由于暂未支持 DECIMAL 类型，所以该函数会用 DOUBLE 和 FLOAT 来表示包含小数的结果，但是 DOUBLE 和 FLOAT 是有精度上限的，当位数太多时使用该函数可能没有意义。
+- 支持 `DECIMAL64` 和 `DECIMAL` 类型。精确值采用四舍五入远离零的方式（例如 2.5 变为 3，-2.5 变为 -3），`FLOAT` 和 `DOUBLE` 输入仍遵循 C 库 `round()` 的行为。
+- 对于 DECIMAL 输入，设输入精度为 `p`、标度为 `s`，当 `digits` 为常量且需要保留的小数位更少时，结果标度调整为 `digits`（`digits` 为负时为 0），精度为：`digits` 非负时 `(p-s)+1+digits`，`digits` 为负时 `(p-s)+|digits|`。DECIMAL64 结果精度超过 18 时提升为 DECIMAL128。`digits` 非常量时复制输入的类型属性。舍入结果超出结果精度时返回 NULL。
+- `|digits|` 大于 30 时截断为 30。
 - 只能与普通列，选择（Selection）、投影（Projection）函数一起使用，不能与聚合（Aggregation）函数一起使用。
 - `digits` 从 `v3.3.3.0` 开始支持。
 
