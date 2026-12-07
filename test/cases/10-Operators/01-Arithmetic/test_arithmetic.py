@@ -13,12 +13,65 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 
+import math
+
 from new_test_framework.utils import tdLog, tdSql, tdStream, sc, clusterComCheck
 
 class TestArithmetic:
 
     def setup_class(cls):
         tdLog.debug(f"start to execute {__file__}")
+
+    def test_cot(self):
+        """MySQL cotangent function
+
+        1. Check numeric types, negative values, and NULL.
+        2. Verify zero arguments fail for constants and columns.
+
+        Catalog:
+            - Operators
+
+        Since: v3.5.0.0
+
+        Labels: common,ci
+
+        Jira: None
+
+        History:
+            - 2026-12-03 Add COT coverage
+        """
+        tdSql.execute("create database if not exists cot_test")
+        tdSql.execute("use cot_test")
+        tdSql.execute("create table cot_values (ts timestamp, ti tinyint, si smallint, i int, bi bigint, uti tinyint unsigned, usi smallint unsigned, ui int unsigned, ubi bigint unsigned, f float, d double, dec decimal(20,4))")
+        tdSql.execute("insert into cot_values values (now-2s, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1) (now-1s, -1, -1, -1, -1, 1, 1, 1, 1, -1, -1, -1) (now, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)")
+        tdSql.query("select cot(ti), cot(si), cot(i), cot(bi), cot(uti), cot(usi), cot(ui), cot(ubi), cot(f), cot(d), cot(dec) from cot_values order by ts")
+        expected = 1.0 / math.tan(1.0)
+        for col in range(11):
+            assert abs(tdSql.getData(0, col) - expected) < 1e-10
+            assert abs(tdSql.getData(1, col) - (expected if 4 <= col <= 7 else -expected)) < 1e-10
+            tdSql.checkData(2, col, None)
+        tdSql.query("select cot(1), cot(-1), cot(NULL)")
+        assert abs(tdSql.getData(0, 0) - expected) < 1e-10
+        assert abs(tdSql.getData(0, 1) + expected) < 1e-10
+        tdSql.checkData(0, 2, None)
+        tdSql.query("select cot(cast('0.5000' as decimal(20,4))), cot(cast('-0.5000' as decimal(20,4)))")
+        assert abs(tdSql.getData(0, 0) - 1.0 / math.tan(0.5)) < 1e-10
+        assert abs(tdSql.getData(0, 1) + 1.0 / math.tan(0.5)) < 1e-10
+        tdSql.query("select cot(cast('0.5000' as decimal(10,4))), cot(cast('-0.5000' as decimal(38,4)))")
+        assert abs(tdSql.getData(0, 0) - 1.0 / math.tan(0.5)) < 1e-10
+        assert abs(tdSql.getData(0, 1) + 1.0 / math.tan(0.5)) < 1e-10
+        tdSql.execute("create table cot_decimals (ts timestamp, small_dec decimal(10,4), large_dec decimal(38,4))")
+        tdSql.execute("insert into cot_decimals values (now, 0.5, -0.5)")
+        tdSql.query("select cot(small_dec), cot(large_dec) from cot_decimals")
+        assert abs(tdSql.getData(0, 0) - 1.0 / math.tan(0.5)) < 1e-10
+        assert abs(tdSql.getData(0, 1) + 1.0 / math.tan(0.5)) < 1e-10
+        tdSql.error("select cot(0)")
+        tdSql.error("select cot(-0.0)")
+        tdSql.error("select cot(cast('0.0000' as decimal(20,4)))")
+        tdSql.error("select cot(i - 1) from cot_values")
+        tdSql.error("select cot()")
+        tdSql.error("select cot(1, 2)")
+        tdSql.error("select cot('not a number')")
 
     def test_mysql_remainder(self):
         """MySQL remainder operators

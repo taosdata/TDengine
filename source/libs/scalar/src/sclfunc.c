@@ -6650,6 +6650,48 @@ int32_t tanFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutpu
   return doScalarFunctionUnique(pInput, inputNum, pOutput, tan);
 }
 
+int32_t cotFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t type = GET_PARAM_TYPE(pInput);
+  SColumnInfoData *input = pInput->columnData;
+  SColumnInfoData *output = pOutput->columnData;
+  _getDoubleValue_fn_t getValueFn = NULL;
+  if (!IS_DECIMAL_TYPE(type) && !IS_NULL_TYPE(type)) {
+    SCL_ERR_RET(getVectorDoubleValueFn(type, &getValueFn));
+  }
+
+  for (int32_t row = 0; row < pInput->numOfRows; ++row) {
+    if (IS_NULL_TYPE(type) || colDataIsNull_s(input, row)) {
+      colDataSetNULL(output, row);
+      continue;
+    }
+    double value = 0;
+    if (IS_DECIMAL_TYPE(type)) {
+      char text[64] = {0};
+      if (input->info.precision == 0 || input->info.precision > TSDB_DECIMAL_MAX_PRECISION ||
+          input->info.scale > input->info.precision) {
+        SCL_ERR_RET(TSDB_CODE_INVALID_PARA);
+      }
+      SCL_ERR_RET(decimalToStr((const DecimalType *)colDataGetData(input, row), type, input->info.precision,
+                               input->info.scale, text, sizeof(text)));
+      text[sizeof(text) - 1] = '\0';
+      value = taosStr2Double(text, NULL);
+    } else {
+      SCL_ERR_RET(getValueFn(input->pData, row, &value, pInput->charsetCxt));
+    }
+    if (value == 0.0) {
+      SCL_ERR_RET(TSDB_CODE_OUT_OF_RANGE);
+    }
+    double result = 1.0 / tan(value);
+    if (isinf(result) || isnan(result)) {
+      colDataSetNULL(output, row);
+    } else {
+      ((double *)output->pData)[row] = result;
+    }
+  }
+  pOutput->numOfRows = pInput->numOfRows;
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t asinFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
   return doScalarFunctionUnique(pInput, inputNum, pOutput, asin);
 }

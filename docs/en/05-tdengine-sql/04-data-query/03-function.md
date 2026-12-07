@@ -560,6 +560,24 @@ TAN(expr)
 
 **Usage Instructions**: Can only be used with regular columns, selection (Selection), projection (Projection) functions, and cannot be used with aggregation (Aggregation) functions.
 
+### COT
+
+```sql
+COT(expr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the cotangent of `expr`, expressed in radians. Returns `NULL` for a `NULL` input. A zero input causes the query to return an out-of-range error.
+
+**Return Result Type**: DOUBLE.
+
+**Applicable Data Types**: Numeric types, including `DECIMAL`.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
 ### PI
 
 ```sql

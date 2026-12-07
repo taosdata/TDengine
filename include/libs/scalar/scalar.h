@@ -139,6 +139,7 @@ int32_t sqrtFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutp
 int32_t sinFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t cosFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t tanFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t cotFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t asinFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t acosFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t atanFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
