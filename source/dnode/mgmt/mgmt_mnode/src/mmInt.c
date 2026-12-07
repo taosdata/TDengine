@@ -150,6 +150,12 @@ static int32_t mmOpen(SMgmtInputOpt *pInput, SMgmtOutputOpt *pOutput) {
     option.numOfTotalReplicas = 0;
     if ((code = mmWriteFile(pMgmt->path, &option)) != 0) {
       dError("failed to write mnode file since %s", tstrerror(code));
+      // The mnode and its worker/heartbeat threads are already running. Return
+      // through the normal teardown path instead of leaking them: a retried
+      // open would re-initialize the process-wide auth/CLS heartbeat state on
+      // top of the leaked threads, and the later close would wait forever on a
+      // thread it no longer owns.
+      mmClose(pMgmt);
       return code;
     }
   }
