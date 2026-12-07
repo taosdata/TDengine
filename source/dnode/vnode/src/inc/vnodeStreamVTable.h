@@ -57,8 +57,19 @@ int32_t streamFillVTableInfoFromResolved(SVnode *pVnode, SStreamTriggerReaderInf
                                          int64_t uid, uint64_t gid, int64_t ver, SArray *cids,
                                          SVTableResolveResult *pRes, SMetaReader *metaReader,
                                          SArray *infos);
-int32_t streamCacheCommitResolved(SStreamVTableInfoCache *pCache, bool fullScan,
-                                  SArray *cids, SArray *tagCids, SSHashObj **ppUid2Result);
+// Resolve VTABLE_INFO and WAL rechecks, checking only the path for prefix-free ROLLUP candidates.
+int32_t streamResolveVTableGroupRefs(SVnode *vnode, SStreamTriggerReaderInfo *reader, int64_t ver, SArray *uids,
+                                     SArray *cols, SArray *tags, SSHashObj **results);
+bool    streamHasPartitionTagExpr(SNodeList *keys, bool withTbname);
+// Validate TIME_ALIGN group keys and collect registered groups. When walking the entire result hash,
+// remove validation-only ROLLUP results before a full cache swap or a recheck diff.
+int32_t streamCollectVTableGroups(SStreamTriggerReaderInfo *reader, SArray *uids, SSHashObj *uid2Result,
+                                  SArray *tables);
+// The caller holds the cache write latch and reader latch, in that order.
+bool streamCacheEvictInactiveGroup(SStreamTriggerReaderInfo *reader, int64_t uid);
+// Pass the table-list length from the start of a full pull, or -1 for a targeted pull.
+int32_t streamCacheCommitResolved(SStreamTriggerReaderInfo *reader, int32_t fullScanTableCount, SArray *cids,
+                                  SArray *tagCids, SSHashObj **ppUid2Result);
 
 // Drive multi-hop resolution of vtable column/tag refs on the triggering vnode.
 // Each batch is grouped by target vgId and dispatched via one RPC per vg group.
@@ -74,6 +85,7 @@ int32_t streamCacheCommitResolved(SStreamVTableInfoCache *pCache, bool fullScan,
 // A final single-ref batch does not allocate a new ref cache.
 // pReaderInfo (optional): when vtbUids is NULL/empty, all live uids are pulled
 //                          from qStreamGetTableArrayList(pReaderInfo).
+// A Reader requiring local references fails on the first unresolved or external dependency.
 // virtColCids: NULL resolves EVERY column ref of each vtable ("full resolve");
 //              an empty array resolves no columns at all. The two sentinels are
 //              NOT symmetric with virtTagCids, so callers that only need tags
@@ -86,15 +98,8 @@ int32_t streamResolveVTableRefChain(SVnode *pVnode, SStreamVTableInfoCache *pCac
                                     SArray *vtbUids, SArray *virtColCids, SArray *virtTagCids,
                                     SSHashObj **ppUid2Result, int64_t txnId);
 
-// Same as streamResolveVTableRefChain, but also reports the first per-item resolve
-// error (mid-chain ref table/column missing, tag changed, ...) through pItemErr.
-// A failing uid produces no entry in *ppUid2Result, so a caller that only consumes
-// the result cannot tell a broken reference from a disappeared child. Callers that
-// need the real cause (the reader's tag filter path) must use this variant: the
-// resolve call itself still returns success and keeps every other uid's result, so
-// the caller can rebuild the healthy children first and report the item error after.
-// *pItemErr is only written when this function returns TSDB_CODE_SUCCESS, and is set
-// to TSDB_CODE_SUCCESS when every item resolved fine.
+// With ordinary Reader semantics, pItemErr receives the first failed item while
+// the result retains the other resolved references. Only written on success.
 int32_t streamResolveVTableRefChainWithErr(SVnode *pVnode, SStreamVTableInfoCache *pCache,
                                            SStreamTriggerReaderInfo *pReaderInfo, int64_t ver,
                                            SArray *vtbUids, SArray *virtColCids, SArray *virtTagCids,
@@ -186,6 +191,10 @@ void       streamDbRouteMemoDestroy(SStreamDbRouteMemo *pMemo);
 int32_t vnodeResolveVTableTagChain(void *pVnode, int64_t suid, SArray *pUidTagList, const SArray *pTagCids,
                                    int64_t txnId);
 
+// TIME_ALIGN Reader callback used while filtering or partitioning candidate children.
+int32_t vnodeResolveLocalVTableTagChain(void *pVnode, int64_t suid, SArray *pUidTagList, const SArray *pTagCids,
+                                        int64_t txnId);
+
 // true when suid is a virtual super table (whose children may carry TAG refs).
 bool vnodeIsVirtualSuperTable(void *pVnode, int64_t suid, int64_t txnId);
 
@@ -227,6 +236,8 @@ void               streamFanoutSyncDestroy(SStreamFanoutSync *p);
 bool               streamFanoutSyncRelease(SStreamFanoutSync *p);
 
 bool tagValueEqual(const STagValue *a, const STagValue *b);
+bool streamJsonPartitionMemberMatches(const STag *registered, const STagValue *current, const char *key,
+                                      EOperatorType op);
 bool streamColResolveItemEqual(const SColResolveItem *pLeft, const SColResolveItem *pRight);
 
 void streamBuildTblColKey(const char *db, const char *tb, const char *col,

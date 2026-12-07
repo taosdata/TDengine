@@ -1059,6 +1059,12 @@ static int32_t ctgCollectVStbFinalExtSource(SHashObj** ppRefExtSources, const ch
 
   return TSDB_CODE_SUCCESS;
 }
+
+static bool ctgDeferMissingVStbSource(const SCtgJob* job, int32_t code) {
+  return job->deferMissingVtableSources &&
+         (code == TSDB_CODE_PAR_TABLE_NOT_EXIST || code == TSDB_CODE_MND_DB_NOT_EXIST);
+}
+
 /*
  * Resolve one layer of referenced tables into either referenced dbs or next-hop refs.
  * curLayer is the current layer number, starting from 1 for the first-hop table metas.
@@ -1107,16 +1113,14 @@ static int32_t ctgBuildVStbNextLayerReqs(SCtgJob* pJob, int32_t curLayer, SArray
         CTG_ERR_JRET(TSDB_CODE_CTG_INTERNAL_ERROR);
       }
 
-      if (TSDB_CODE_SUCCESS != pRes->code) {
+      if (pRes->code == TSDB_CODE_SUCCESS) {
+        pMeta = (STableMeta*)pRes->pRes;
+        if (NULL == pMeta) CTG_ERR_JRET(TSDB_CODE_REF_NOT_EXIST);
+        CTG_ERR_JRET(ctgSetReferenceRouting(pJob, pTbName, pMeta));
+      } else if (!ctgDeferMissingVStbSource(pJob, pRes->code)) {
         CTG_ERR_JRET(pRes->code);
       }
-
-      pMeta = (STableMeta*)pRes->pRes;
-      if (NULL == pMeta) {
-        CTG_ERR_JRET(TSDB_CODE_REF_NOT_EXIST);
-      }
-
-      CTG_ERR_JRET(ctgSetReferenceRouting(pJob, pTbName, pMeta));
+      // Keep a NULL entry for a missing local table. Its database is already in the routing set.
       tsnprintf(tbKey, sizeof(tbKey), "%s.%s", pTbName->dbname, pTbName->tname);
       CTG_ERR_JRET(taosHashPut(pMetaHash, tbKey, strlen(tbKey) + 1, &pMeta, POINTER_BYTES));
     }
@@ -1134,9 +1138,10 @@ static int32_t ctgBuildVStbNextLayerReqs(SCtgJob* pJob, int32_t curLayer, SArray
 
     tsnprintf(tbKey, sizeof(tbKey), "%s.%s", pRef->dbName, pRef->tbName);
     ppMeta = taosHashGet(pMetaHash, tbKey, strlen(tbKey) + 1);
-    if (NULL == ppMeta || NULL == *ppMeta) {
+    if (NULL == ppMeta) {
       CTG_ERR_JRET(TSDB_CODE_CTG_INTERNAL_ERROR);
     }
+    if (*ppMeta == NULL) continue;
 
     if (pRef->isTagRef) {
       // Tag-ref chain: look in tagRef array of the target table
@@ -2358,6 +2363,7 @@ int32_t ctgInitJob(SCatalog* pCtg, SRequestConnInfo* pConn, SCtgJob** job, const
   pJob->tsmaNum = tsmaNum;
   pJob->tbNameNum = tbNameNum;
   pJob->vstbRefDbNum = vstbRefDbsNum;
+  pJob->deferMissingVtableSources = pReq->deferMissingVtableSources;
   pJob->extSourceCheckNum = extSourceCheckNum;
   pJob->pExtTableMetaReqs = pReq->pExtTableMeta;  // borrowed reference
 
@@ -3774,6 +3780,10 @@ _return:
       if (NULL != pName) {
         ctgTaskError("Get table %d.%s.%s meta failed with error %s", pName->acctId, pName->dbname, pName->tname,
                      tstrerror(code));
+      }
+      if (pTask->subTask && ctgDeferMissingVStbSource(pTask->pJob, code)) {
+        // The parent needs all per-table results even if the last reply reports a missing source.
+        code = TSDB_CODE_SUCCESS;
       }
       if (0 == atomic_sub_fetch_32(&ctx->fetchNum, 1)) {
         TSWAP(pTask->res, ctx->pResList);

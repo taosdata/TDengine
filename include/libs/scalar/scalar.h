@@ -65,6 +65,15 @@ typedef struct SCorrelationEvalContext {
   int32_t (*recordStats)(void* pContext, int32_t templateId, bool called, int64_t elapsedUs);
 } SCorrelationEvalContext;
 
+// Hooks run after arguments are prepared. Replay fills output on a hit, capture records a successful native call.
+typedef struct SScalarPartitionEval {
+  void *context;
+  int32_t (*replay)(void *context, const SFunctionNode *node, const SScalarParam *input, int32_t inputNum,
+                    SScalarParam *output);
+  int32_t (*capture)(void *context, const SFunctionNode *node, const SScalarParam *input, int32_t inputNum,
+                     const SScalarParam *output);
+} SScalarPartitionEval;
+
 typedef struct SScalarExtraInfo {
   void*              pStreamInfo;
   void*              pStreamRange;
@@ -75,6 +84,7 @@ typedef struct SScalarExtraInfo {
   void*              pTaskInfo;    // opaque task handle for kill check
   sclIsTaskKilled    isTaskKilled; // points to executor's isTaskKilled()
   const SCorrelationEvalContext*  pCorrelation;
+  const SScalarPartitionEval     *partitionEval;
 } SScalarExtraInfo;
 
 int64_t scalarGetStatementTimestamp(const SFunctionNode *pFunc, int64_t statementTimeNs);
@@ -98,6 +108,7 @@ pDst need to freed in caller
 */
 int32_t scalarCalculate(SNode *pNode, SArray *pBlockList, SScalarParam *pDst, SScalarExtraInfo* pExtra);
 int32_t scalarCalculateInRange(SNode *pNode, SArray *pBlockList, SScalarParam *pDst, int32_t rowStartIdx, int32_t rowEndIdx, SScalarExtraInfo* pExtra);
+int32_t sclCreateColumnInfoData(SDataType *pType, int32_t numOfRows, SScalarParam *pParam);
 void    sclFreeParam(SScalarParam* param);
 int32_t scalarAssignPlaceHolderRes(SColumnInfoData* pResColData, int64_t offset, int64_t rows, int16_t funcId, const void* pExtraParams, SNode* pParamNode);
 int32_t scalarGetOperatorParamNum(EOperatorType type);
@@ -137,6 +148,8 @@ int32_t modFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutpu
 int32_t signFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t degreesFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t radiansFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+// Returns RAND's signed 32-bit seed, or INT64_MIN when no seed is supplied.
+int64_t scalarRandSeed(const SScalarParam *input, int32_t row);
 int32_t randFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t sleepFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t greatestFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);

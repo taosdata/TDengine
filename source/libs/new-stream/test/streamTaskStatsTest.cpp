@@ -29,6 +29,7 @@
 
 extern "C" {
 #include "streamInt.h"
+#include "streamReader.h"
 #include "streamTaskStats.h"
 
 uint64_t streamTaskMetricMask(const SStreamTask *pTask);
@@ -279,6 +280,33 @@ TEST_F(StreamTaskStatsDebugTest, IdleReaderPrintsZeroAndNa) {
   EXPECT_NE(line.find("active_scan_contexts=NA"), std::string::npos);
   EXPECT_NE(line.find("table_count=NA"), std::string::npos);
   EXPECT_NE(line.find("cache_entries=NA"), std::string::npos);
+}
+
+TEST(StreamReaderMemoryTest, CountsRegisteredGroupInputHashes) {
+  SStreamReaderTask        task{};
+  SStreamTriggerReaderInfo reader{};
+  task.info = &reader;
+  task.triggerReader = 1;
+  int64_t baseline = 0, bytes = 0;
+  ASSERT_TRUE(stReaderTaskGetShallowMemoryEstimate(&task, &baseline));
+
+  const int64_t uid = 1;
+  auto         &paths = reader.tableList.rollupPaths;
+  paths = taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);
+  ASSERT_NE(nullptr, paths);
+  ASSERT_EQ(0, taosHashPut(paths, &uid, sizeof(uid), "", 0));
+  ASSERT_TRUE(stReaderTaskGetShallowMemoryEstimate(&task, &bytes));
+  EXPECT_EQ(baseline + static_cast<int64_t>(taosHashGetMemSize(paths)), bytes);
+
+  int64_t withPaths = bytes;
+  auto   &inputs = reader.tableList.partitionInputs;
+  inputs = taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);
+  ASSERT_NE(nullptr, inputs);
+  SStreamPartitionInputs values{};
+  ASSERT_EQ(0, taosHashPut(inputs, &uid, sizeof(uid), &values, sizeof(values)));
+  ASSERT_TRUE(stReaderTaskGetShallowMemoryEstimate(&task, &bytes));
+  EXPECT_EQ(withPaths + static_cast<int64_t>(taosHashGetMemSize(inputs)), bytes);
+  qStreamDestroyTableInfo(&reader.tableList);
 }
 
 TEST_F(StreamTaskStatsDebugTest, ReaderPeriodContainsEveryCommonIdentityField) {

@@ -4678,8 +4678,8 @@ _end:
 // Fill one tag-ref row for ins_vc_cols. Same schema as column-ref rows but with colType=1.
 static int32_t sysTableUserColsFillOneVirtualTableTagRef(const char* dbname, int32_t* pNumOfRows,
                                                          const SSDataBlock* dataBlock, char* tName, char* stName,
-                                                         SColRef* pTagRef, tb_uid_t uid, int32_t vgId,
-                                                         int32_t refVersion) {
+                                                         const SColRef* pTagRef, const char* tagName, tb_uid_t uid,
+                                                         int32_t vgId, int32_t refVersion) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
 
@@ -4710,7 +4710,7 @@ static int32_t sysTableUserColsFillOneVirtualTableTagRef(const char* dbname, int
 
   // 3: colName (tag name)
   char colName[TSDB_COL_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
-  STR_TO_VARSTR(colName, pTagRef->colName);
+  STR_TO_VARSTR(colName, tagName);
   pColInfoData = taosArrayGet(dataBlock->pDataBlock, 3);
   QUERY_CHECK_NULL(pColInfoData, code, lino, _end, terrno);
   code = colDataSetVal(pColInfoData, numOfRows, colName, false);
@@ -4725,18 +4725,22 @@ static int32_t sysTableUserColsFillOneVirtualTableTagRef(const char* dbname, int
   // 5: colId
   pColInfoData = taosArrayGet(dataBlock->pDataBlock, 5);
   QUERY_CHECK_NULL(pColInfoData, code, lino, _end, terrno);
-  code = colDataSetVal(pColInfoData, numOfRows, (char*)&pTagRef->id, false);
+  int32_t tagId = pTagRef->id;
+  code = colDataSetVal(pColInfoData, numOfRows, (char*)&tagId, false);
   QUERY_CHECK_CODE(code, lino, _end);
 
-  // 6: refColName (format "db.[schema.]table.col")
+  // 6: refColName (format "[source.]db.[schema.]table.col")
   {
-    char   refColName[TSDB_EXT_SOURCE_SCHEMA_LEN + TSDB_DB_NAME_LEN + TSDB_NAME_DELIMITER_LEN * 2 +
-                      TSDB_COL_FNAME_LEN + VARSTR_HEADER_SIZE + 1] = {0};
-    char   tmpColName[TSDB_EXT_SOURCE_SCHEMA_LEN + TSDB_DB_NAME_LEN + TSDB_NAME_DELIMITER_LEN * 2 +
-                      TSDB_COL_FNAME_LEN + 1] = {0};
+    char   refColName[TSDB_EXT_SOURCE_NAME_LEN + TSDB_EXT_SOURCE_SCHEMA_LEN + TSDB_DB_NAME_LEN +
+                    TSDB_NAME_DELIMITER_LEN * 2 + TSDB_COL_FNAME_LEN + VARSTR_HEADER_SIZE + 1] = {0};
+    char   tmpColName[sizeof(refColName) - VARSTR_HEADER_SIZE] = {0};
     TSlice refColNameBuf = {0};
 
     sliceInit(&refColNameBuf, tmpColName, sizeof(tmpColName));
+    if (pTagRef->refSourceName[0] != '\0') {
+      QUERY_CHECK_CODE(sliceAppend(&refColNameBuf, pTagRef->refSourceName, strlen(pTagRef->refSourceName)), lino, _end);
+      QUERY_CHECK_CODE(sliceAppend(&refColNameBuf, ".", 1), lino, _end);
+    }
     QUERY_CHECK_CODE(sliceAppend(&refColNameBuf, pTagRef->refDbName, strlen(pTagRef->refDbName)), lino, _end);
     QUERY_CHECK_CODE(sliceAppend(&refColNameBuf, ".", 1), lino, _end);
     // Schema is rendered whenever the reference carries one (same rule as
@@ -4821,8 +4825,9 @@ static int32_t sysTableUserColsFillOneVirtualTableCols(const SSysTableScanInfo* 
     int32_t     refVersion = colRef->version;
     for (int32_t i = 0; i < colRef->nTagRefs; ++i) {
       if (colRef->pTagRef[i].hasRef) {
-        code = sysTableUserColsFillOneVirtualTableTagRef(dbname, pNumOfRows, dataBlock, tName, stName,
-                                                         &colRef->pTagRef[i], uid, vgId, refVersion);
+        code =
+            sysTableUserColsFillOneVirtualTableTagRef(dbname, pNumOfRows, dataBlock, tName, stName, &colRef->pTagRef[i],
+                                                      colRef->pTagRef[i].colName, uid, vgId, refVersion);
         QUERY_CHECK_CODE(code, lino, _end);
       }
     }
@@ -4859,7 +4864,7 @@ static void destroySysTableScanVtbRefReqs(SSysTableScanInfo* pInfo) {
  *
  * @return TSDB_CODE_SUCCESS on success, otherwise an error code
  */
-static int32_t findVirtualTableColIndex(SSchemaWrapper* schemaRow, const char* colName, int32_t* pColIdx) {
+static int32_t findVirtualTableColIndex(const SSchemaWrapper* schemaRow, const char* colName, int32_t* pColIdx) {
   for (int32_t i = 0; i < schemaRow->nCols; ++i) {
     if (strcmp(schemaRow->pSchema[i].name, colName) == 0) {
       *pColIdx = i;
@@ -4868,6 +4873,20 @@ static int32_t findVirtualTableColIndex(SSchemaWrapper* schemaRow, const char* c
   }
 
   return TSDB_CODE_PAR_INVALID_REF_COLUMN;
+}
+
+void reportStreamAlignMissingSource(SExecTaskInfo* task, const char* virtualColName, const char* dbName,
+                                    const char* tbName, const char* colName) {
+  if (colName != NULL) {
+    tsnprintf(task->extErrMsg, sizeof(task->extErrMsg),
+              "Stream TIME_ALIGN virtual column %s references missing source column %s.%s.%s", virtualColName, dbName,
+              tbName, colName);
+  } else {
+    tsnprintf(task->extErrMsg, sizeof(task->extErrMsg),
+              "Stream TIME_ALIGN virtual column %s references missing source table %s.%s", virtualColName, dbName,
+              tbName);
+  }
+  qError("%s, %s", GET_TASKID(task), task->extErrMsg);
 }
 
 /*
@@ -4883,7 +4902,8 @@ static int32_t findVirtualTableColIndex(SSchemaWrapper* schemaRow, const char* c
 static bool vtbRefColExistsInSchema(SSchema* pSchemas, int32_t numOfCols, int32_t numOfTags, const char* colName);
 
 static int32_t sysTableScanFillRequestedVirtualTableCol(SOperatorInfo* pOperator, const SSysTableScanVtbRefReq* pReq,
-                                                        const SSDataBlock* dataBlock, int32_t* pNumOfRows) {
+                                                        const char* virtualColName, const SSDataBlock* dataBlock,
+                                                        int32_t* pNumOfRows) {
   int32_t            code = TSDB_CODE_SUCCESS;
   int32_t            lino = 0;
   SExecTaskInfo*     pTaskInfo = pOperator->pTaskInfo;
@@ -4908,11 +4928,16 @@ static int32_t sysTableScanFillRequestedVirtualTableCol(SOperatorInfo* pOperator
     // here is by construction a broken vtable dependency: upgrade to the
     // dedicated code so clients can tell it from a plain missing table, and
     // name the missing source in the client-visible detail text.
-    qError("virtual table ref resolution failed since source table %s.%s (col %s) does not exist, code:%s; "
-           "run SHOW VTABLE VALIDATE for details",
-           pReq->dbName, pReq->tbName, pReq->colName, tstrerror(code));
-    (void)snprintf(pTaskInfo->extErrMsg, sizeof(pTaskInfo->extErrMsg), "%s: %s.%s",
-                   tstrerror(TSDB_CODE_VTABLE_SRC_TABLE_NOT_EXIST), pReq->dbName, pReq->tbName);
+    if (virtualColName) {
+      reportStreamAlignMissingSource(pTaskInfo, virtualColName, pReq->dbName, pReq->tbName, NULL);
+    } else {
+      qError(
+          "virtual table ref resolution failed since source table %s.%s (col %s) does not exist, code:%s; "
+          "run SHOW VTABLE VALIDATE for details",
+          pReq->dbName, pReq->tbName, pReq->colName, tstrerror(code));
+      (void)snprintf(pTaskInfo->extErrMsg, sizeof(pTaskInfo->extErrMsg), "%s: %s.%s",
+                     tstrerror(TSDB_CODE_VTABLE_SRC_TABLE_NOT_EXIST), pReq->dbName, pReq->tbName);
+    }
     code = TSDB_CODE_VTABLE_SRC_TABLE_NOT_EXIST;
   }
   QUERY_CHECK_CODE(code, lino, _return);
@@ -4946,11 +4971,16 @@ static int32_t sysTableScanFillRequestedVirtualTableCol(SOperatorInfo* pOperator
         found = vtbRefColExistsInSchema(pTagSchema->pSchema, pTagSchema->nCols, 0, pReq->colName);
       }
       if (!found) {
-        qError("virtual table ref resolution failed since source column %s.%s.%s not found; "
-               "run SHOW VTABLE VALIDATE for details",
-               pReq->dbName, pReq->tbName, pReq->colName);
-        (void)snprintf(pTaskInfo->extErrMsg, sizeof(pTaskInfo->extErrMsg), "%s: %s.%s.%s",
-                       tstrerror(TSDB_CODE_VTABLE_SRC_COL_NOT_FOUND), pReq->dbName, pReq->tbName, pReq->colName);
+        if (virtualColName != NULL) {
+          reportStreamAlignMissingSource(pTaskInfo, virtualColName, pReq->dbName, pReq->tbName, pReq->colName);
+        } else {
+          qError(
+              "virtual table ref resolution failed since source column %s.%s.%s not found; "
+              "run SHOW VTABLE VALIDATE for details",
+              pReq->dbName, pReq->tbName, pReq->colName);
+          (void)snprintf(pTaskInfo->extErrMsg, sizeof(pTaskInfo->extErrMsg), "%s: %s.%s.%s",
+                         tstrerror(TSDB_CODE_VTABLE_SRC_COL_NOT_FOUND), pReq->dbName, pReq->tbName, pReq->colName);
+        }
         code = TSDB_CODE_VTABLE_SRC_COL_NOT_FOUND;
         QUERY_CHECK_CODE(code, lino, _return);
       }
@@ -5012,12 +5042,30 @@ static int32_t sysTableScanFillRequestedVirtualTableCol(SOperatorInfo* pOperator
   } else {
     // Column not found in column schema - check tag refs
     code = TSDB_CODE_SUCCESS;
-    if (colRef != NULL && colRef->pTagRef != NULL) {
-      for (int32_t i = 0; i < colRef->nTagRefs; ++i) {
-        if (colRef->pTagRef[i].hasRef && strcmp(colRef->pTagRef[i].colName, pReq->colName) == 0) {
+    if (colRef->pTagRef != NULL || virtualColName != NULL) {
+      const SSchemaWrapper*   tags = smrTable.me.type == TSDB_VIRTUAL_NORMAL_TABLE
+                                         ? &smrTable.me.ntbEntry.schemaTag
+                                         : sysTxnStbTagSchema(pInfo, &smrSuperTable.me);
+      const SVChildOwnSchema* own = &smrTable.me.own;
+      SSchemaWrapper          ownTags = {.nCols = own->nOwnTags, .pSchema = own->pOwnTagSchemas};
+      int32_t                 tagIdx = -1;
+      if (findVirtualTableColIndex(tags, pReq->colName, &tagIdx) != TSDB_CODE_SUCCESS) {
+        if (smrTable.me.type != TSDB_VIRTUAL_CHILD_TABLE ||
+            findVirtualTableColIndex(&ownTags, pReq->colName, &tagIdx) != TSDB_CODE_SUCCESS) {
+          if (virtualColName != NULL) {
+            reportStreamAlignMissingSource(pTaskInfo, virtualColName, pReq->dbName, pReq->tbName, pReq->colName);
+            code = TSDB_CODE_VTABLE_SRC_COL_NOT_FOUND;
+            QUERY_CHECK_CODE(code, lino, _return);
+          }
+          goto _return;
+        }
+        tags = &ownTags;
+      }
+      for (int32_t i = 0; colRef->pTagRef != NULL && i < colRef->nTagRefs; ++i) {
+        if (colRef->pTagRef[i].hasRef && colRef->pTagRef[i].id == tags->pSchema[tagIdx].colId) {
           code = sysTableUserColsFillOneVirtualTableTagRef(dbname, pNumOfRows, dataBlock, tableName, stableName,
-                                                           &colRef->pTagRef[i], smrTable.me.uid, pReq->vgId,
-                                                           colRef->version);
+                                                           &colRef->pTagRef[i], pReq->colName, smrTable.me.uid,
+                                                           pReq->vgId, colRef->version);
           QUERY_CHECK_CODE(code, lino, _return);
           break;
         }
@@ -5117,7 +5165,10 @@ static SSDataBlock* sysTableScanUserVcColsByReqs(SOperatorInfo* pOperator) {
       continue;
     }
 
-    code = sysTableScanFillRequestedVirtualTableCol(pOperator, pReq, pDataBlock, &numOfRows);
+    const char* virtualColName = pInfo->pVtbRefReqs->elemSize == sizeof(SStreamVtbRefReq)
+                                     ? ((const SStreamVtbRefReq*)pReq)->virtualColName
+                                     : NULL;
+    code = sysTableScanFillRequestedVirtualTableCol(pOperator, pReq, virtualColName, pDataBlock, &numOfRows);
     QUERY_CHECK_CODE(code, lino, _end);
 
     if (numOfRows >= pOperator->resultInfo.capacity) {

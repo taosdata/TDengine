@@ -24,18 +24,22 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstdarg>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "functionMgt.h"
 #include "query.h"
+#include "scalar.h"
 #include "streamMsg.h"
 #include "streamReader.h"
 #include "stub.h"
 #include "tarray.h"
 #include "thash.h"
+#include "tudf.h"
 #include "vnodeInt.h"
 #include "vnodeStreamVTable.h"
 
@@ -274,7 +278,7 @@ class VnodeStreamVTableMetadataTest : public testing::Test {
   SArray *infos_ = nullptr;
 };
 
-TEST_F(VnodeStreamVTableMetadataTest, TimeAlignRejectsUnprojectedColumnOwnColumnAndTagBeforeReply) {
+TEST_F(VnodeStreamVTableMetadataTest, TimeAlignIgnoresUnprojectedColumnOwnColumnAndTag) {
   readerInfo_.timeAlignConsumer = true;
   readerInfo_.requireLocalVtableRefs = true;
   item_.refType = 0;
@@ -301,15 +305,17 @@ TEST_F(VnodeStreamVTableMetadataTest, TimeAlignRejectsUnprojectedColumnOwnColumn
     return TSDB_CODE_SUCCESS;
   };
   // This stream only requested cid 2; none of the three external references is projected.
-  for (tb_uid_t uid : {1, 2, 3}) EXPECT_EQ(TSDB_CODE_STREAM_INVALID_TRIGGER, fill(uid, cids_));
+  for (tb_uid_t uid : {1, 2, 3}) EXPECT_EQ(TSDB_CODE_SUCCESS, fill(uid, cids_));
   readerInfo_.tableType = TSDB_SUPER_TABLE;
   EXPECT_EQ(TSDB_CODE_SUCCESS, fill(2, cids_));  // A supertable cannot see the child's private column.
 }
 
-TEST_F(VnodeStreamVTableMetadataTest, TimeAlignPeriodChecksUnprojectedResolvedTerminal) {
+TEST_F(VnodeStreamVTableMetadataTest, TimeAlignPeriodChecksOnlyProjectedResolvedTerminals) {
   readerInfo_.requireLocalVtableRefs = true;
   *static_cast<col_id_t *>(taosArrayGet(cids_, 0)) = 3;
   // The local view resolves cid 2 to an external terminal; cid 3 stays local.
+  EXPECT_EQ(TSDB_CODE_SUCCESS, fill(3, cids_));
+  *static_cast<col_id_t *>(taosArrayGet(cids_, 0)) = 2;
   EXPECT_EQ(TSDB_CODE_STREAM_INVALID_TRIGGER, fill(3, cids_));
   item_.refType = 0;
   EXPECT_EQ(TSDB_CODE_SUCCESS, fill(3, cids_));
@@ -852,6 +858,34 @@ TEST(VnodeStreamVTableHelpers, tagValueEqual_ContentEqualAndDiffer) {
   EXPECT_FALSE(tagValueEqual(&a, &c));
 }
 
+TEST(VnodeStreamVTableHelpers, PartitionJsonMemberUsesTheOperatorResult) {
+  char    before[] = R"({"removed":null,"kind":true,"value":1,"text":"a","same":"x"})";
+  char    after[] = R"({"kind":1,"value":2,"text":"b","same":"x"})";
+  SArray *entries = taosArrayInit(5, sizeof(STagVal));
+  ASSERT_NE(nullptr, entries);
+  STag *old = nullptr, *next = nullptr;
+  ASSERT_EQ(0, parseJsontoTagData(before, entries, &old, nullptr, nullptr));
+  taosArrayClear(entries);
+  ASSERT_EQ(0, parseJsontoTagData(after, entries, &next, nullptr, nullptr));
+  STagValue current{};
+  current.type = TSDB_DATA_TYPE_JSON;
+  current.pData = reinterpret_cast<char *>(next);
+  current.nLen = next->len;
+
+  EXPECT_TRUE(streamJsonPartitionMemberMatches(old, &current, "missing", OP_TYPE_JSON_GET_VALUE));
+  EXPECT_TRUE(streamJsonPartitionMemberMatches(old, &current, "same", OP_TYPE_JSON_GET_VALUE));
+  EXPECT_FALSE(streamJsonPartitionMemberMatches(old, &current, "removed", OP_TYPE_JSON_GET_VALUE));
+  EXPECT_FALSE(streamJsonPartitionMemberMatches(old, &current, "removed", OP_TYPE_JSON_CONTAINS));
+  EXPECT_FALSE(streamJsonPartitionMemberMatches(old, &current, "kind", OP_TYPE_JSON_GET_VALUE));
+  EXPECT_TRUE(streamJsonPartitionMemberMatches(old, &current, "kind", OP_TYPE_JSON_CONTAINS));
+  EXPECT_FALSE(streamJsonPartitionMemberMatches(old, &current, "value", OP_TYPE_JSON_GET_VALUE));
+  EXPECT_FALSE(streamJsonPartitionMemberMatches(old, &current, "text", OP_TYPE_JSON_GET_VALUE));
+
+  tTagFree(next);
+  tTagFree(old);
+  taosArrayDestroy(entries);
+}
+
 // ---------------------------------------------------------------------------
 // streamBuildTblColKey
 // ---------------------------------------------------------------------------
@@ -1358,6 +1392,24 @@ void capturePullResponse(SRpcMsg *response) {
   rpcFreeCont(response->pCont);
 }
 
+int32_t dispatchPull(SVnode *vnode, SSTriggerPullRequestUnion &request) {
+  int32_t length = tSerializeSTriggerPullRequest(nullptr, 0, &request.base);
+  EXPECT_GT(length, 0);
+  if (length <= 0) return TSDB_CODE_INVALID_MSG;
+  std::vector<char> content(sizeof(SMsgHead) + length);
+  EXPECT_EQ(length, tSerializeSTriggerPullRequest(content.data() + sizeof(SMsgHead), length, &request.base));
+  SRpcMsg message = {};
+  message.msgType = TDMT_STREAM_TRIGGER_PULL;
+  message.pCont = content.data();
+  message.contLen = static_cast<int32_t>(content.size());
+  gPullResponseCode = TSDB_CODE_SUCCESS;
+  gPullResponseCount = 0;
+  int32_t code = vnodeProcessStreamReaderMsg(vnode, &message, nullptr);
+  EXPECT_EQ(1, gPullResponseCount);
+  EXPECT_EQ(gPullResponseCode == TSDB_CODE_STREAM_NO_DATA ? 0 : gPullResponseCode, code);
+  return code;
+}
+
 int32_t failBuildVTableList(SStreamTriggerReaderInfo *) {
   return TSDB_CODE_OUT_OF_MEMORY;
 }
@@ -1394,21 +1446,7 @@ class VnodeStreamSetTableTest : public ::testing::Test {
       request.tsdbMetaReq.order = TSDB_ORDER_ASC;
       request.tsdbMetaReq.uids = uids;
     }
-    int32_t length = tSerializeSTriggerPullRequest(nullptr, 0, &request.base);
-    EXPECT_GT(length, 0);
-    if (length <= 0) return TSDB_CODE_INVALID_MSG;
-    std::vector<char> content(sizeof(SMsgHead) + length);
-    EXPECT_EQ(length, tSerializeSTriggerPullRequest(content.data() + sizeof(SMsgHead), length, &request.base));
-    SRpcMsg message = {};
-    message.msgType = TDMT_STREAM_TRIGGER_PULL;
-    message.pCont = content.data();
-    message.contLen = static_cast<int32_t>(content.size());
-    gPullResponseCode = TSDB_CODE_SUCCESS;
-    gPullResponseCount = 0;
-    int32_t code = vnodeProcessStreamReaderMsg(&vnode_, &message, nullptr);
-    EXPECT_EQ(1, gPullResponseCount);
-    EXPECT_EQ(code, gPullResponseCode);
-    return code;
+    return dispatchPull(&vnode_, request);
   }
 
   Stub stub_;
@@ -2059,6 +2097,323 @@ class VnodeStreamWalRecoveryTest : public VnodeStreamSetTableTest {
 
 VnodeStreamWalRecoveryTest *VnodeStreamWalRecoveryTest::active_ = nullptr;
 
+// Exercise the production WAL encoder, reader dispatch, registration, and cache publication.
+// The metadata fixture keeps returning the old TAG after DROP so an in-flight resolve can finish.
+class VnodeStreamGroupRetirementTest : public VnodeStreamWalRecoveryTest {
+ protected:
+  void SetUp() override {
+    VnodeStreamWalRecoveryTest::SetUp();
+    reader_.pVnode = &vnode_;
+    reader_.requireLocalVtableRefs = true;
+    reader_.tableType = TSDB_SUPER_TABLE;
+    reader_.suid = 1234;
+    reader_.tableList.version = -1;
+    ASSERT_EQ(0, qStreamSetTableList(&reader_.vSetTableList, 10001, 1));
+    reader_.groupIdMap = qStreamCreateGroupValueMap(HASH_ENTRY_LOCK);
+    ASSERT_NE(nullptr, reader_.groupIdMap);
+    ASSERT_EQ(0, streamVTableInfoCacheInit(&cache_));
+    reader_.vtbCache = &cache_;
+    initStorageAPI(&reader_.storageApi);
+    STagVal tag{};
+    tag.cid = 4;
+    tag.type = TSDB_DATA_TYPE_VARCHAR;
+    char path[] = "north.east";
+    tag.pData = reinterpret_cast<uint8_t *>(path);
+    tag.nData = sizeof(path) - 1;
+    SArray values{1, 1, sizeof(tag), &tag};
+    ASSERT_EQ(0, tTagNew(&values, 1, false, &tag_));
+    tagSchema_.colId = tag.cid;
+    tagSchema_.type = tag.type;
+    tagSchema_.bytes = 32;
+    column_.id = 3;
+    ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_COLUMN, reinterpret_cast<SNode **>(&path_)));
+    path_->colId = tag.cid;
+    path_->colType = COLUMN_TYPE_TAG;
+    path_->node.resType.type = tag.type;
+    path_->node.resType.bytes = tagSchema_.bytes;
+    stub_.set(metaReaderDoInit, +[](SMetaReader *r, SMeta *, int32_t, int64_t) { *r = {}; });
+    stub_.set(metaReaderClear, +[](SMetaReader *) {});
+    stub_.set(metaReaderReleaseLock, +[](SMetaReader *) {});
+    stub_.set(
+        metaReaderGetTableEntryByUid, +[](SMetaReader *r, tb_uid_t uid) -> int32_t {
+          auto *self = static_cast<VnodeStreamGroupRetirementTest *>(active_);
+          r->me = {};
+          if (uid == self->republishNullUid_) {
+            self->republishNullUid_ = 0;
+            self->requestMeta(1, INT64_MAX, TSDB_CODE_STREAM_NO_DATA, 2, {});
+            EXPECT_EQ(nullptr, taosHashGet(self->reader_.tableList.rollupPaths, &uid, sizeof(uid)));
+            self->appendDdl(2, TDMT_VND_CREATE_TABLE, uid);
+            self->requestMeta(2, INT64_MAX, TSDB_CODE_STREAM_NO_DATA, 3, {});
+            EXPECT_NE(nullptr, taosHashGet(self->reader_.tableList.rollupPaths, &uid, sizeof(uid)));
+            return TSDB_CODE_PAR_TABLE_NOT_EXIST;  // The outer lookup observed the DROP before the new CREATE.
+          }
+          if (uid == self->reader_.suid) {
+            r->me.type = TSDB_SUPER_TABLE;
+            TABLE_SET_VIRTUAL(r->me.flags);
+            r->me.stbEntry.schemaTag.nCols = 1;
+            r->me.stbEntry.schemaTag.pSchema = &self->tagSchema_;
+          } else {
+            r->me.type = TSDB_VIRTUAL_CHILD_TABLE;
+            r->me.name = const_cast<char *>("child");
+            r->me.ctbEntry.suid = self->reader_.suid;
+            r->me.ctbEntry.pTags = reinterpret_cast<uint8_t *>(self->tag_);
+            r->me.colRef.nCols = 1;
+            r->me.colRef.pColRef = &self->column_;
+          }
+          return 0;
+        });
+    reader_.storageApi.metaFn.resolveVTableTagChain = vnodeResolveLocalVTableTagChain;
+    stub_.set(
+        qStreamFilterTableListForReader,
+        +[](void *, SArray *uids, int64_t, SNodeList *, SNode *, SNode *, SStorageAPI *, SHashObj *, uint64_t,
+            SArray **tables, SHashObj *inputs) -> int32_t {
+          *tables = taosArrayInit(1, sizeof(STableKeyInfo));
+          if (static_cast<VnodeStreamGroupRetirementTest *>(active_)->excludeChildren_) return 0;
+          for (size_t i = 0; i < taosArrayGetSize(uids); ++i) {
+            STableKeyInfo table{};
+            table.uid = *static_cast<int64_t *>(taosArrayGet(uids, i));
+            table.groupId = 42;
+            if (!taosArrayPush(*tables, &table)) return terrno;
+            SStreamPartitionInputs value{};
+            if (inputs && taosHashPut(inputs, &table.uid, sizeof(table.uid), &value, sizeof(value))) return terrno;
+          }
+          taosArrayClear(uids);
+          return 0;
+        });
+  }
+
+  void TearDown() override {
+    taosMemoryFree(tag_);
+    nodesDestroyList(reader_.pRollupTagCols);
+    nodesDestroyList(reader_.partitionCols);
+    taosHashCleanup(reader_.groupIdMap);
+    streamVTableInfoCacheDestroy(&cache_);
+    VnodeStreamWalRecoveryTest::TearDown();
+  }
+
+  void appendDdl(int64_t ver, tmsg_t type, int64_t uid) {
+    std::vector<char> body(sizeof(SMsgHead) + 512);
+    SEncoder          encoder{};
+    tEncoderInit(&encoder, reinterpret_cast<uint8_t *>(body.data()) + sizeof(SMsgHead), 512);
+    if (type == TDMT_VND_CREATE_TABLE) {
+      SVCreateTbReq child{};
+      child.uid = uid;
+      child.name = const_cast<char *>("child");
+      child.type = TSDB_VIRTUAL_CHILD_TABLE;
+      child.ctb.suid = reader_.suid;
+      child.ctb.stbName = const_cast<char *>("stable");
+      child.ctb.pTag = reinterpret_cast<uint8_t *>(tag_);
+      SArray             items{1, 1, sizeof(child), &child};
+      SVCreateTbBatchReq batch{};
+      batch.pArray = &items;
+      ASSERT_EQ(0, tEncodeSVCreateTbBatchReq(&encoder, &batch));
+    } else if (type == TDMT_VND_ALTER_TABLE) {
+      SVAlterTbReq alter{};
+      alter.tbName = const_cast<char *>("stable");
+      alter.action = TSDB_ALTER_TABLE_UPDATE_CHILD_TABLE_TAG_VAL;
+      SUpdatedTagVal value{};
+      value.tagName = const_cast<char *>("path");
+      value.colId = 4;
+      value.tagType = TSDB_DATA_TYPE_VARCHAR;
+      value.isNull = true;
+      SArray items{1, 1, sizeof(value), &value};
+      alter.pMultiTag = &items;
+      ASSERT_EQ(0, tEncodeSVAlterTbReq(&encoder, &alter));
+    } else {
+      SVDropTbReq child{};
+      child.uid = uid;
+      child.suid = reader_.suid;
+      child.name = const_cast<char *>("child");
+      child.isVirtual = 1;
+      SArray           items{1, 1, sizeof(child), &child};
+      SVDropTbBatchReq batch{};
+      batch.pArray = &items;
+      ASSERT_EQ(0, tEncodeSVDropTbBatchReq(&encoder, &batch));
+    }
+    size_t length = sizeof(SMsgHead) + encoder.pos;
+    tEncoderClear(&encoder);
+    ASSERT_EQ(0, walAppendLog(vnode_.pWal, ver, type, {}, body.data(), length, 0, nullptr));
+    ASSERT_EQ(0, walCommit(vnode_.pWal, ver));
+    walApplyVer(vnode_.pWal, ver);
+  }
+
+  void pullMapping(int64_t uid) {
+    SArray                    uids{1, 1, sizeof(uid), &uid};
+    col_id_t                  ts = PRIMARYKEY_TIMESTAMP_COL_ID;
+    SArray                    cols{1, 1, sizeof(ts), &ts};
+    SSTriggerPullRequestUnion req{};
+    req.base.type = STRIGGER_PULL_VTABLE_INFO;
+    req.virTableInfoReq.ver = -1;
+    req.virTableInfoReq.fetchAllTable = uid == 0;
+    req.virTableInfoReq.cids = &cols;
+    req.virTableInfoReq.uids = uid ? &uids : nullptr;
+    ASSERT_EQ(0, dispatchPull(&vnode_, req));
+    ASSERT_EQ(0, gPullResponseCode);
+  }
+
+  // Process DROP A and CREATE B after the in-flight recheck validates A, then pull only B.
+  static int32_t retireAfterValidation(SStreamTriggerReaderInfo *r, SArray *ids, SSHashObj *resolved, SArray *tables) {
+    auto *self = static_cast<VnodeStreamGroupRetirementTest *>(active_);
+    self->stub_.reset(streamCollectVTableGroups);
+    int32_t code = streamCollectVTableGroups(r, ids, resolved, tables);
+    EXPECT_EQ(1, tSimpleHashGetSize(resolved));
+    self->requestMeta(1, INT64_MAX, 0, 3, {});
+    EXPECT_EQ(0, tSimpleHashGetSize(self->cache_.uid2Result));
+    self->pullMapping(202);
+    return code;
+  }
+
+  bool                   excludeChildren_ = false;
+  tb_uid_t               republishNullUid_ = 0;
+  SStreamVTableInfoCache cache_{};
+  STag                  *tag_ = nullptr;
+  SColumnNode           *path_ = nullptr;
+  SSchema                tagSchema_{};
+  SColRef                column_{};
+};
+
+TEST_F(VnodeStreamGroupRetirementTest, DropReleasesOnlyLiveExpressionRegistration) {
+  SFunctionNode *expr = nullptr;
+  ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_FUNCTION, reinterpret_cast<SNode **>(&expr)));
+  expr->funcType = FUNCTION_TYPE_LENGTH;
+  ASSERT_EQ(0, nodesListMakeAppend(&expr->pParameterList, reinterpret_cast<SNode *>(path_)));
+  ASSERT_EQ(0, nodesListMakeAppend(&reader_.partitionCols, reinterpret_cast<SNode *>(expr)));
+  reader_.tableList.partitionInputs =
+      taosHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_ENTRY_LOCK);
+  ASSERT_NE(nullptr, reader_.tableList.partitionInputs);
+  reader_.tableList.version = 0;
+  appendDdl(0, TDMT_VND_DROP_TABLE, 201);
+  int64_t version = 1;
+  for (int64_t uid : {201, 202, 203}) {
+    SCOPED_TRACE(uid);
+    appendDdl(version, TDMT_VND_CREATE_TABLE, uid);
+    requestMeta(version, INT64_MAX, 0, version + 1, {});
+    ASSERT_EQ(1, taosHashGetSize(reader_.tableList.partitionInputs));
+    if (uid == 201) {
+      requestMeta(0, INT64_MAX, 0, version + 1, {});  // DROP at the deployment version is historical.
+      ASSERT_EQ(1, taosHashGetSize(reader_.tableList.partitionInputs));
+    }
+    SArray     uids{1, 1, sizeof(uid), &uid};
+    SSHashObj *resolved = nullptr;
+    ASSERT_EQ(0, streamResolveVTableGroupRefs(&vnode_, &reader_, -1, &uids, nullptr, nullptr, &resolved));
+    ASSERT_EQ(1, tSimpleHashGetSize(resolved));
+    appendDdl(version + 1, TDMT_VND_DROP_TABLE, uid);
+    requestMeta(version + 1, INT64_MAX, 0, version + 2, {});
+    EXPECT_EQ(0, taosHashGetSize(reader_.tableList.partitionInputs));
+    EXPECT_EQ(42, qStreamGetGroupIdFromOrigin(&reader_, uid));
+    SArray *tables = taosArrayInit(1, sizeof(STableKeyInfo));
+    ASSERT_EQ(0, streamCollectVTableGroups(&reader_, &uids, resolved, tables));
+    EXPECT_EQ(0, taosArrayGetSize(tables));
+    ASSERT_EQ(0, streamCacheCommitResolved(&reader_, -1, nullptr, nullptr, &resolved));
+    EXPECT_EQ(0, tSimpleHashGetSize(cache_.uid2Result));
+    taosArrayDestroy(tables);
+    tSimpleHashCleanup(resolved);
+    version += 2;
+  }
+}
+
+TEST_F(VnodeStreamGroupRetirementTest, RollupDropAndTargetedAddSurviveInFlightPublications) {
+  reader_.isRollupReader = true;
+  qStreamDestroyTableInfo(&reader_.tableList);
+  ASSERT_EQ(0, initStreamTableListInfo(&reader_.tableList, UIDMAP_MULTI));
+  reader_.tableList.version = -1;
+  ASSERT_EQ(0, nodesListMakeAppend(&reader_.pRollupTagCols, reinterpret_cast<SNode *>(path_)));
+  reader_.tableList.rollupPaths =
+      taosHashInit(2, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);
+  ASSERT_NE(nullptr, reader_.tableList.rollupPaths);
+  int64_t a = 201, b = 202;
+  appendDdl(0, TDMT_VND_CREATE_TABLE, a);
+  requestMeta(0, INT64_MAX, 0, 1, {});
+  pullMapping(0);
+  auto **entry = static_cast<SVTableResolveResult **>(tSimpleHashGet(cache_.uid2Result, &a, sizeof(a)));
+  ASSERT_NE(nullptr, entry);
+  ASSERT_EQ(1, tSimpleHashGetSize((*entry)->tagMap));
+  ASSERT_EQ(1, tSimpleHashGetSize((*entry)->colMap));
+
+  SArray     uids{1, 1, sizeof(a), &a};
+  col_id_t   cid = path_->colId;
+  SArray     tags{1, 1, sizeof(cid), &cid};
+  int32_t    count = taosArrayGetSize(reader_.tableList.pTableList);
+  SSHashObj *full = nullptr, *partial = nullptr;
+  ASSERT_EQ(0, streamResolveVTableGroupRefs(&vnode_, &reader_, -1, nullptr, nullptr, &tags, &full));
+  ASSERT_EQ(0, streamCollectVTableGroups(&reader_, nullptr, full, nullptr));
+  ASSERT_EQ(0, streamResolveVTableGroupRefs(&vnode_, &reader_, -1, &uids, nullptr, &tags, &partial));
+  ASSERT_EQ(0, streamCollectVTableGroups(&reader_, &uids, partial, nullptr));
+  appendDdl(1, TDMT_VND_DROP_TABLE, a);
+  appendDdl(2, TDMT_VND_CREATE_TABLE, b);
+
+  stub_.set(streamCollectVTableGroups, retireAfterValidation);
+  cache_.lastCheckMs = 0;
+  SSTriggerWalNewRsp rechecked{};
+  ASSERT_EQ(0, streamMaybeRecheckVTableCache(&vnode_, &reader_, 3, &rechecked));
+  EXPECT_EQ(0, rechecked.totalRows);
+  blockDataDestroy(static_cast<SSDataBlock *>(rechecked.tableBlock));
+  auto checkCache = [&] {
+    EXPECT_EQ(1, taosHashGetSize(reader_.tableList.rollupPaths));
+    EXPECT_EQ(1, tSimpleHashGetSize(cache_.uid2Result));
+    EXPECT_EQ(nullptr, tSimpleHashGet(cache_.uid2Result, &a, sizeof(a)));
+    EXPECT_NE(nullptr, tSimpleHashGet(cache_.uid2Result, &b, sizeof(b)));
+  };
+  checkCache();
+  ASSERT_EQ(0, streamCacheCommitResolved(&reader_, count, nullptr, &tags, &full));
+  checkCache();
+  ASSERT_EQ(0, streamCacheCommitResolved(&reader_, -1, nullptr, &tags, &partial));
+  checkCache();
+  tSimpleHashCleanup(full);
+  tSimpleHashCleanup(partial);
+
+  // A bulk SET TAG excludes the previously cached B from the storage filter.
+  stub_.set(
+      metaGetTableTypeSuidByName, +[](void *, char *, ETableType *type, uint64_t *suid, int64_t) -> int32_t {
+        *type = TSDB_SUPER_TABLE;
+        *suid = 1234;
+        return 0;
+      });
+  stub_.set(
+      vnodeGetCtbIdList, +[](void *, int64_t, SArray *uids) -> int32_t {
+        int64_t uid = 202;
+        return taosArrayPush(uids, &uid) ? 0 : terrno;
+      });
+  excludeChildren_ = true;
+  appendDdl(3, TDMT_VND_ALTER_TABLE, b);
+  requestMeta(3, INT64_MAX, 0, 4, {});
+  EXPECT_EQ(0, taosHashGetSize(reader_.tableList.rollupPaths));
+  EXPECT_EQ(0, tSimpleHashGetSize(cache_.uid2Result));
+}
+
+TEST_F(VnodeStreamGroupRetirementTest, RecheckKeepsRepublishedNullRollupPath) {
+  reader_.isRollupReader = true;
+  qStreamDestroyTableInfo(&reader_.tableList);
+  ASSERT_EQ(0, initStreamTableListInfo(&reader_.tableList, UIDMAP_MULTI));
+  reader_.tableList.version = -1;
+  ASSERT_EQ(0, nodesListMakeAppend(&reader_.pRollupTagCols, reinterpret_cast<SNode *>(path_)));
+  reader_.tableList.rollupPaths =
+      taosHashInit(2, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);
+  ASSERT_NE(nullptr, reader_.tableList.rollupPaths);
+  taosMemoryFreeClear(tag_);
+  STagVal tagSlot{};
+  SArray  empty{0, 1, sizeof(tagSlot), &tagSlot};
+  ASSERT_EQ(0, tTagNew(&empty, 1, false, &tag_));
+
+  tb_uid_t uid = 201;
+  appendDdl(0, TDMT_VND_CREATE_TABLE, uid);
+  requestMeta(0, INT64_MAX, TSDB_CODE_STREAM_NO_DATA, 1, {});
+  ASSERT_NE(nullptr, taosHashGet(reader_.tableList.rollupPaths, &uid, sizeof(uid)));
+  ASSERT_EQ(nullptr, taosHashGet(reader_.tableList.uIdMap, &uid, sizeof(uid)));
+  pullMapping(0);
+  appendDdl(1, TDMT_VND_DROP_TABLE, uid);
+  republishNullUid_ = uid;
+  cache_.lastCheckMs = 0;
+  SSTriggerWalNewRsp rsp{};
+  ASSERT_EQ(0, streamMaybeRecheckVTableCache(&vnode_, &reader_, 3, &rsp));
+  EXPECT_EQ(0, republishNullUid_);
+  EXPECT_EQ(0, rsp.totalRows);
+  blockDataDestroy(static_cast<SSDataBlock *>(rsp.tableBlock));
+  auto *path = taosHashGet(reader_.tableList.rollupPaths, &uid, sizeof(uid));
+  ASSERT_NE(nullptr, path);
+  EXPECT_EQ(0, taosHashGetValueSize(path));
+}
+
 class VnodeStreamPhysicalTagBatchTest : public VnodeStreamWalRecoveryTest,
                                        public testing::WithParamInterface<int32_t> {};
 
@@ -2100,20 +2455,21 @@ TEST_P(VnodeStreamPhysicalTagBatchTest, PreservesRelevantTagBoundaries) {
     *uid = 101 + (suffix == nullptr ? 0 : atoi(suffix + 5));
     return 0;
   });
-  stub_.set(qStreamFilterTableListForReader,
-            +[](void*, SArray* uids, int64_t, SNodeList*, SNode*, SNode*, SStorageAPI*, SHashObj*, uint64_t,
-                SArray** tables) -> int32_t {
-              *tables = taosArrayInit(taosArrayGetSize(uids), sizeof(STableKeyInfo));
-              if (*tables == nullptr) return terrno;
-              for (int32_t index = 0; index < taosArrayGetSize(uids); ++index) {
-                STableKeyInfo table = {};
-                table.uid = *static_cast<tb_uid_t*>(taosArrayGet(uids, index));
-                table.groupId = table.uid;
-                if (taosArrayPush(*tables, &table) == nullptr) return terrno;
-              }
-              taosArrayClear(uids);
-              return 0;
-            });
+  stub_.set(
+      qStreamFilterTableListForReader,
+      +[](void *, SArray *uids, int64_t, SNodeList *, SNode *, SNode *, SStorageAPI *, SHashObj *, uint64_t,
+          SArray **tables, SHashObj *) -> int32_t {
+        *tables = taosArrayInit(taosArrayGetSize(uids), sizeof(STableKeyInfo));
+        if (*tables == nullptr) return terrno;
+        for (int32_t index = 0; index < taosArrayGetSize(uids); ++index) {
+          STableKeyInfo table = {};
+          table.uid = *static_cast<tb_uid_t *>(taosArrayGet(uids, index));
+          table.groupId = table.uid;
+          if (taosArrayPush(*tables, &table) == nullptr) return terrno;
+        }
+        taosArrayClear(uids);
+        return 0;
+      });
   for (int64_t version = 0; version < 6; ++version) {
     if (version % 2 == 0) {
       append(version, 101, {0}, CV_FLAG_VALUE, reader_.suid);
@@ -3292,6 +3648,8 @@ TEST(VnodeStreamVTableHelpers, streamVTableInfoCacheInit_LeavesRefCacheToResolve
 // vtable info and the stream never started.
 TEST(VnodeStreamVTableHelpers, streamCacheCommitResolved_FirstPartialCommitAcceptsMissingUid) {
   SStreamVTableInfoCache cache{};
+  SStreamTriggerReaderInfo reader{};
+  reader.vtbCache = &cache;
   ASSERT_EQ(TSDB_CODE_SUCCESS, streamVTableInfoCacheInit(&cache));
   ASSERT_EQ(0, (int32_t)tSimpleHashGetSize(cache.uid2Result));
 
@@ -3304,7 +3662,7 @@ TEST(VnodeStreamVTableHelpers, streamCacheCommitResolved_FirstPartialCommitAccep
   ASSERT_NE(nullptr, pRes);
   ASSERT_EQ(0, tSimpleHashPut(resolved, &uid, sizeof(uid), &pRes, POINTER_BYTES));
 
-  EXPECT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&cache, /*fullScan=*/false, nullptr, nullptr, &resolved));
+  EXPECT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, nullptr, nullptr, &resolved));
   EXPECT_TRUE(cache.valid);
 
   EXPECT_EQ(1, (int32_t)tSimpleHashGetSize(cache.uid2Result));
@@ -3321,6 +3679,8 @@ TEST(VnodeStreamVTableHelpers, streamCacheCommitResolved_FirstPartialCommitAccep
 // releases the previous one; tSimpleHashPut() alone would leak it.
 TEST(VnodeStreamVTableHelpers, streamCacheCommitResolved_PartialRecommitReplacesCachedUid) {
   SStreamVTableInfoCache cache{};
+  SStreamTriggerReaderInfo reader{};
+  reader.vtbCache = &cache;
   ASSERT_EQ(TSDB_CODE_SUCCESS, streamVTableInfoCacheInit(&cache));
 
   const int64_t uid = 7;
@@ -3333,7 +3693,7 @@ TEST(VnodeStreamVTableHelpers, streamCacheCommitResolved_PartialRecommitReplaces
     ASSERT_NE(nullptr, pRes);
     ASSERT_EQ(0, tSimpleHashPut(resolved, &uid, sizeof(uid), &pRes, POINTER_BYTES));
 
-    EXPECT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&cache, /*fullScan=*/false, nullptr, nullptr, &resolved));
+    EXPECT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, nullptr, nullptr, &resolved));
     auto **ppCached = static_cast<SVTableResolveResult **>(tSimpleHashGet(cache.uid2Result, &uid, sizeof(uid)));
     ASSERT_NE(nullptr, ppCached);
     EXPECT_EQ(pRes, *ppCached);
@@ -3484,9 +3844,12 @@ class VnodeSparseRefResolveTest : public ::testing::Test {
       TABLE_SET_VIRTUAL(reader->me.flags);
       reader->me.stbEntry.schemaTag.nCols = 1;
       reader->me.stbEntry.schemaTag.pSchema = &self->schema_;
+      reader->me.stbEntry.schemaRow.nCols = 1;
+      reader->me.stbEntry.schemaRow.pSchema = &self->dataSchema_;
     } else {
       reader->me.type = TSDB_VIRTUAL_CHILD_TABLE;
       reader->me.ctbEntry.suid = kStableUid;
+      reader->me.name = const_cast<char *>("mill1");
       reader->me.colRef.nCols = self->columnCount_;
       reader->me.colRef.pColRef = &self->column_;
       reader->me.ctbEntry.pTags = reinterpret_cast<uint8_t *>(self->literal_);
@@ -3536,13 +3899,24 @@ class VnodeSparseRefResolveTest : public ::testing::Test {
       item.code = self->itemError_;
       int32_t value = 42;
       item.terminated = true;
-      item.nextRef.kind = STREAM_VREF_KIND_TAG;
+      item.nextRef.kind = static_cast<SVTableRefResolveColSpec *>(taosArrayGet(group->cols, 0))->kind;
+      if (self->externalTerminal_) {
+        item.nextRef.hasRef = true;
+        item.nextRef.refType = 1;
+        tstrncpy(item.nextRef.refSourceName, "external", sizeof(item.nextRef.refSourceName));
+      }
       item.tagType = TSDB_DATA_TYPE_INT;
       item.tagLen = self->nullTag_ ? 0 : sizeof(value);
       item.tagData = self->nullTag_ ? nullptr : reinterpret_cast<char *>(&value);
       if (self->emptyTag_) {
         item.tagType = TSDB_DATA_TYPE_BINARY;
         item.tagLen = 0;
+      }
+      if (self->rollupPath_ != nullptr) {
+        const char *path = self->resolveRequests_ == 1 ? "north.east" : self->rollupPath_;
+        item.tagType = TSDB_DATA_TYPE_VARCHAR;
+        item.tagLen = static_cast<int32_t>(strlen(path));
+        item.tagData = const_cast<char *>(path);
       }
       taosArrayPush(reply.items, &item);
       response.len = tSerializeSVTableRefResolveRsp(nullptr, 0, &reply);
@@ -3667,6 +4041,7 @@ class VnodeSparseRefResolveTest : public ::testing::Test {
   SVnode vnode_ = {};
   SSchema schema_ = {};
   SColRef ref_ = {};
+  SSchema                dataSchema_ = {};
   SColRef                column_ = {};
   int32_t                columnCount_ = 0;
   STag *literal_ = nullptr;
@@ -3681,6 +4056,8 @@ class VnodeSparseRefResolveTest : public ::testing::Test {
   SArray *uidTags_ = nullptr;
   int32_t rpcError_ = TSDB_CODE_SUCCESS;
   int32_t itemError_ = TSDB_CODE_SUCCESS;
+  bool                   externalTerminal_ = false;
+  const char            *rollupPath_ = nullptr;
   bool nullTag_ = false;
   bool                   emptyTag_ = false;
   tb_uid_t extraRemoteUid_ = 0;
@@ -3689,7 +4066,635 @@ class VnodeSparseRefResolveTest : public ::testing::Test {
 
 VnodeSparseRefResolveTest *VnodeSparseRefResolveTest::active_ = nullptr;
 
-TEST_F(VnodeSparseRefResolveTest, TimeAlignRechecksAddedAndReplacedUnprojectedChildColumns) {
+class VnodeInitialPartitionTest : public VnodeSparseRefResolveTest,
+                                  public testing::WithParamInterface<std::tuple<bool, bool>> {
+ protected:
+  static int32_t listChildren(void *, int64_t, SArray *uids) {
+    auto          *self = static_cast<VnodeInitialPartitionTest *>(active_);
+    const tb_uid_t candidates[] = {self->dropped_, self->live_, self->nullPath_, self->goneNull_, self->retryNull_};
+    return taosArrayAddBatch(uids, candidates, self->reader_.isRollupReader ? 5 : 2) ? 0 : terrno;
+  }
+
+  static int32_t readCachedEntry(SMetaReader *r, tb_uid_t uid) {
+    auto *self = static_cast<VnodeInitialPartitionTest *>(active_);
+    if (uid == self->dropped_) {
+      auto &list = self->reader_.tableList;
+      EXPECT_NE(nullptr,
+                taosHashGet(self->reader_.isRollupReader ? list.rollupPaths : list.partitionInputs, &uid, sizeof(uid)));
+      self->metaMissingUid_ = uid;
+      ++self->vnode_.state.applied;
+      return TSDB_CODE_PAR_TABLE_NOT_EXIST;
+    }
+    return readEntry(r, uid);
+  }
+
+  static void finishInitialList(void *list) {
+    auto *self = static_cast<VnodeInitialPartitionTest *>(active_);
+    self->stub_.reset(qStreamDestroyTableList);
+    qStreamDestroyTableList(list);
+    auto *path = taosHashGet(self->reader_.tableList.rollupPaths, &self->goneNull_, sizeof(self->goneNull_));
+    ASSERT_NE(nullptr, path);
+    EXPECT_EQ(0, taosHashGetValueSize(path));
+    ++self->vnode_.state.applied;
+    self->goneNullDropped_ = true;
+  }
+
+  static int32_t readInitialEntry(SMetaReader *r, tb_uid_t uid) {
+    auto *self = static_cast<VnodeInitialPartitionTest *>(active_);
+    if (self->goneNullDropped_ && uid == self->goneNull_) return TSDB_CODE_PAR_TABLE_NOT_EXIST;
+    return readEntry(r, uid);
+  }
+
+  static int32_t readRecheckedEntry(SMetaReader *r, tb_uid_t uid) {
+    auto *self = static_cast<VnodeInitialPartitionTest *>(active_);
+    if (uid != kStableUid) self->reads_.push_back(uid);
+    if (uid == self->retryNull_ && self->readsBeforeRetry_++ == 0) return TSDB_CODE_OUT_OF_MEMORY;
+    return readInitialEntry(r, uid);
+  }
+
+  void TearDown() override {
+    gPullReaderInfo = nullptr;
+    blockDataDestroy(static_cast<SSDataBlock *>(reader_.metaBlock));
+    qStreamDestroyTableInfo(&reader_.tableList);
+    nodesDestroyList(reader_.partitionCols);
+    nodesDestroyList(reader_.pRollupTagCols);
+    taosHashCleanup(reader_.groupIdMap);
+    taosHashCleanup(reader_.pTableMetaCacheTrigger);
+    taosHashCleanup(reader_.pTableMetaCacheCalc);
+    VnodeSparseRefResolveTest::TearDown();
+  }
+
+  SStreamTriggerReaderInfo reader_{};
+  const tb_uid_t           dropped_ = 2, live_ = 1, nullPath_ = 3, goneNull_ = 4, retryNull_ = 5;
+  bool                     goneNullDropped_ = false;
+  int                      readsBeforeRetry_ = 0;
+  std::vector<tb_uid_t>    reads_;
+};
+
+TEST_P(VnodeInitialPartitionTest, SkippedChildIsAbsentFromConsecutiveRechecks) {
+  SStreamReaderTask task{};
+  reader_.pTask = &task;
+  reader_.isVtableStream = true;
+  reader_.isRollupReader = std::get<0>(GetParam());
+  reader_.requireLocalVtableRefs = true;
+  reader_.tableType = TSDB_SUPER_TABLE;
+  reader_.suid = kStableUid;
+  reader_.vtbCache = &shared_;
+  reader_.groupIdMap = qStreamCreateGroupValueMap(HASH_ENTRY_LOCK);
+  ASSERT_NE(nullptr, reader_.groupIdMap);
+  SColumnNode *code = nullptr;
+  ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_COLUMN, reinterpret_cast<SNode **>(&code)));
+  code->colId = kTagCid;
+  code->colType = COLUMN_TYPE_TAG;
+  if (reader_.isRollupReader) {
+    // Both non-NULL children reference the same valid path. Drop one NULL child after all paths were recorded.
+    stub_.set(qStreamDestroyTableList, finishInitialList);
+    stub_.set(metaReaderGetTableEntryByUid, readInitialEntry);
+    extraRemoteUid_ = dropped_;
+    rollupPath_ = "north.east";
+    schema_.type = TSDB_DATA_TYPE_VARCHAR;
+    schema_.bytes = 64;
+    taosMemoryFreeClear(literal_);
+    ASSERT_EQ(0, nodesListMakeAppend(&reader_.pRollupTagCols, reinterpret_cast<SNode *>(code)));
+  } else {
+    emptyChunks_ = 1;
+    SFunctionNode *abs = nullptr;
+    ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_FUNCTION, reinterpret_cast<SNode **>(&abs)));
+    ASSERT_EQ(0, nodesListMakeAppend(&reader_.partitionCols, reinterpret_cast<SNode *>(abs)));
+    ASSERT_EQ(0, nodesListMakeAppend(&abs->pParameterList, reinterpret_cast<SNode *>(code)));
+    tstrncpy(abs->functionName, "abs", sizeof(abs->functionName));
+    abs->funcId = fmGetFuncId("abs");
+    abs->funcType = FUNCTION_TYPE_ABS;
+    abs->node.resType.type = schema_.type;
+    abs->node.resType.bytes = schema_.bytes;
+  }
+  code->node.resType.type = schema_.type;
+  code->node.resType.bytes = schema_.bytes;
+
+  // Request a cached pseudo-column on just one side to exercise both admission checks.
+  tExprNode name{};
+  name._function.functionId = fmGetFuncId("tbname");
+  name._function.functionType = FUNCTION_TYPE_TBNAME;
+  SExprInfo cached{};
+  cached.pExpr = &name;
+  const bool trigger = std::get<1>(GetParam());
+  (trigger ? reader_.pExprInfoTriggerTag : reader_.pExprInfoCalcTag) = &cached;
+  (trigger ? reader_.numOfExprTriggerTag : reader_.numOfExprCalcTag) = 1;
+  auto &cache = trigger ? reader_.pTableMetaCacheTrigger : reader_.pTableMetaCacheCalc;
+  cache = taosHashInit(2, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);
+  ASSERT_NE(nullptr, cache);
+  taosHashSetFreeFp(cache, [](void *p) { taosArrayDestroyP(*static_cast<SArray **>(p), taosMemFree); });
+
+  stub_.set(syncIsReadyForRead, readyForStreamRead);
+  stub_.set(qStreamGetReaderInfo, getPullReaderInfo);
+  stub_.set(tmsgSendRsp, capturePullResponse);
+  stub_.set(vnodeGetCtbIdList, listChildren);
+  stub_.set(metaGetTableTagsByUidsVersion, +[](void *, int64_t, SArray *, int64_t, int64_t) { return 0; });
+  stub_.set(
+      metaReaderGetTableEntryByVersionUid, +[](SMetaReader *r, int64_t, tb_uid_t uid) { return readEntry(r, uid); });
+  stub_.set(metaReaderGetTableEntryByUidCache, readCachedEntry);
+  gPullReaderInfo = &reader_;
+  SSTriggerPullRequestUnion req{};
+  req.base.type = STRIGGER_PULL_VTABLE_INFO;
+  req.virTableInfoReq.ver = -1;
+  req.virTableInfoReq.fetchAllTable = true;
+  const col_id_t ts = PRIMARYKEY_TIMESTAMP_COL_ID;
+  ASSERT_NE(nullptr, taosArrayPush(cols_, &ts));
+  req.virTableInfoReq.cids = cols_;
+  ASSERT_EQ(0, dispatchPull(&vnode_, req));
+  ASSERT_EQ(dropped_, metaMissingUid_);
+  ASSERT_EQ(reader_.isRollupReader ? 2 : 1, reader_.tableList.version);
+  ASSERT_EQ(reader_.isRollupReader ? 2 : 1, taosArrayGetSize(reader_.tableList.pTableList));
+  ASSERT_NE(nullptr, tSimpleHashGet(shared_.uid2Result, &live_, sizeof(live_)));
+
+  SWal wal{};
+  wal.vers.lastVer = reader_.tableList.version;
+  vnode_.pWal = &wal;
+  SSTriggerPullRequestUnion walReq{};
+  walReq.base.type = STRIGGER_PULL_WAL_META_NEW;
+  walReq.walMetaNewReq.lastVer = wal.vers.lastVer + 1;
+  walReq.walMetaNewReq.ctime = INT64_MAX;
+  stub_.set(metaReaderGetTableEntryByUid, readRecheckedEntry);
+  for (int round = 0; round < 2; ++round) {
+    SCOPED_TRACE(round);
+    reads_.clear();
+    shared_.lastCheckMs = 0;
+    ASSERT_EQ(0, dispatchPull(&vnode_, walReq));
+    EXPECT_EQ(TSDB_CODE_STREAM_NO_DATA, gPullResponseCode);
+    std::vector<tb_uid_t> expected{live_};
+    if (reader_.isRollupReader) {
+      expected.push_back(nullPath_);
+      if (round == 0) expected.push_back(goneNull_);
+      expected.push_back(retryNull_);
+    }
+    std::sort(reads_.begin(), reads_.end());
+    EXPECT_EQ(expected, reads_);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(TagCache, VnodeInitialPartitionTest, testing::Combine(testing::Bool(), testing::Bool()));
+
+TEST_F(VnodeSparseRefResolveTest, FirstVTableInfoRejectsRollupPathChangedSinceRegistration) {
+  SStreamReaderTask        task{};
+  SStreamTriggerReaderInfo reader{};
+  reader.pTask = &task;
+  reader.isVtableStream = true;
+  reader.isRollupReader = true;
+  reader.requireLocalVtableRefs = true;
+  reader.suid = kStableUid;
+  reader.tableType = TSDB_SUPER_TABLE;
+  reader.vtbCache = &shared_;
+  reader.groupIdMap = taosHashInit(2, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_NO_LOCK);
+  ASSERT_NE(nullptr, reader.groupIdMap);
+  taosHashSetFreeFp(
+      reader.groupIdMap, +[](void *p) { taosArrayDestroyEx(*static_cast<SArray **>(p), tDestroySStreamGroupValue); });
+  schema_.type = TSDB_DATA_TYPE_VARCHAR;
+  schema_.bytes = 64;
+  SColumnNode *col = nullptr;
+  ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_COLUMN, reinterpret_cast<SNode **>(&col)));
+  col->colId = kTagCid;
+  col->colType = COLUMN_TYPE_TAG;
+  col->node.resType.type = schema_.type;
+  col->node.resType.bytes = schema_.bytes;
+  ASSERT_EQ(0, nodesListMakeAppend(&reader.pRollupTagCols, reinterpret_cast<SNode *>(col)));
+  stub_.set(syncIsReadyForRead, readyForStreamRead);
+  stub_.set(qStreamGetReaderInfo, getPullReaderInfo);
+  stub_.set(tmsgSendRsp, capturePullResponse);
+  stub_.set(
+      qStreamCreateTableListForReader,
+      +[](void *, uint64_t, uint64_t, int8_t, SNodeList *, bool, SNode *, SNode *, SStorageAPI *, void **list,
+          SHashObj *, SHashObj *) -> int32_t {
+        STableKeyInfo candidate{};
+        candidate.uid = 1;
+        SArray *tables = taosArrayInit(1, sizeof(candidate));
+        *list = tables;
+        return taosArrayPush(tables, &candidate) ? 0 : terrno;
+      });
+  stub_.set(qStreamGetTableListArray, +[](void *list) { return static_cast<SArray *>(list); });
+  stub_.set(qStreamDestroyTableList, +[](void *list) { taosArrayDestroy(static_cast<SArray *>(list)); });
+  stub_.set(
+      metaReaderGetTableEntryByVersionUid,
+      +[](SMetaReader *meta, int64_t, tb_uid_t uid) { return readEntry(meta, uid); });
+  gPullReaderInfo = &reader;
+  SSTriggerPullRequestUnion request{};
+  request.base.type = STRIGGER_PULL_VTABLE_INFO;
+  request.virTableInfoReq.ver = -1;
+  request.virTableInfoReq.fetchAllTable = true;
+  request.virTableInfoReq.cids = cols_;
+  col_id_t ts = PRIMARYKEY_TIMESTAMP_COL_ID;
+  ASSERT_NE(nullptr, taosArrayPush(cols_, &ts));
+
+  // The same remote tag returns north.east at registration and south at the first metadata pull.
+  rollupPath_ = "south";
+  EXPECT_EQ(TSDB_CODE_STREAM_VTB_TAG_CHANGED, dispatchPull(&vnode_, request));
+  EXPECT_EQ(2, resolveRequests_);
+  EXPECT_EQ(2, taosHashGetSize(reader.groupIdMap));
+  EXPECT_FALSE(reader.vTableReady);
+  EXPECT_FALSE(shared_.valid);
+  EXPECT_EQ(0, tSimpleHashGetSize(shared_.uid2Result));
+
+  rollupPath_ = "north.east";
+  EXPECT_EQ(0, dispatchPull(&vnode_, request));
+  EXPECT_TRUE(shared_.valid);
+  EXPECT_EQ(1, tSimpleHashGetSize(shared_.uid2Result));
+  gPullReaderInfo = nullptr;
+  qStreamDestroyTableInfo(&reader.tableList);
+  taosHashCleanup(reader.groupIdMap);
+  nodesDestroyList(reader.pRollupTagCols);
+}
+
+TEST_F(VnodeSparseRefResolveTest, RollupCachesOnlyMembersAcrossPullsAndRechecks) {
+  SStreamTriggerReaderInfo reader{};
+  reader.requireLocalVtableRefs = true;
+  reader.isRollupReader = true;
+  reader.tableType = TSDB_SUPER_TABLE;
+  reader.tableList.uIdMapMode = UIDMAP_MULTI;
+  reader.vtbCache = &shared_;
+  SColumnNode col{};
+  col.node.type = QUERY_NODE_COLUMN;
+  col.colType = COLUMN_TYPE_TAG;
+  col.colId = kTagCid;
+  col.node.resType.type = TSDB_DATA_TYPE_VARCHAR;
+  ASSERT_EQ(0, nodesListMakeAppend(&reader.pRollupTagCols, reinterpret_cast<SNode *>(&col)));
+  const int64_t member = 1, candidate = 2;
+  const char    path[] = "north.east";
+  rollupPath_ = path;
+  schema_.type = TSDB_DATA_TYPE_VARCHAR;
+  taosMemoryFreeClear(literal_);  // The candidate has no literal path TAG.
+  columnCount_ = 1;
+  column_.id = 3;
+  ASSERT_EQ(0, qStreamSetTableList(&reader.tableList, member, 42));
+  auto *paths = taosHashInit(2, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);
+  ASSERT_NE(nullptr, paths);
+  reader.tableList.rollupPaths = paths;
+  ASSERT_EQ(0, taosHashPut(paths, &member, sizeof(member), path, sizeof(path) - 1));
+  ASSERT_EQ(0, taosHashPut(paths, &candidate, sizeof(candidate), "", 0));
+  ASSERT_NE(nullptr, taosArrayPush(uids_, &candidate));
+
+  auto pull = [&](SArray *uids, size_t members) {
+    SSHashObj *resolved = nullptr;
+    ASSERT_EQ(0, streamResolveVTableGroupRefs(&vnode_, &reader, -1, uids, nullptr, tags_, &resolved));
+    SArray *tables = taosArrayInit(1, sizeof(STableKeyInfo));
+    ASSERT_NE(nullptr, tables);
+    EXPECT_EQ(0, streamCollectVTableGroups(&reader, uids, resolved, tables));
+    EXPECT_EQ(members, taosArrayGetSize(tables));
+    EXPECT_EQ(0, streamCacheCommitResolved(
+                     &reader, uids ? -1 : static_cast<int32_t>(taosArrayGetSize(reader.tableList.pTableList)), nullptr,
+                     tags_, &resolved));
+    taosArrayDestroy(tables);
+    tSimpleHashCleanup(resolved);
+  };
+  auto recheck = [&]() {
+    shared_.lastCheckMs = 0;
+    SSTriggerWalNewRsp rsp{};
+    EXPECT_EQ(0, streamMaybeRecheckVTableCache(&vnode_, &reader, 1, &rsp));
+    EXPECT_EQ(0, rsp.totalRows);
+    blockDataDestroy(static_cast<SSDataBlock *>(rsp.tableBlock));
+  };
+
+  pull(nullptr, 1);
+  auto **cached = static_cast<SVTableResolveResult **>(tSimpleHashGet(shared_.uid2Result, &member, sizeof(member)));
+  ASSERT_NE(nullptr, cached);
+  EXPECT_EQ(1, tSimpleHashGetSize((*cached)->colMap));
+  EXPECT_EQ(1, tSimpleHashGetSize(shared_.uid2Result));
+  pull(uids_, 0);
+  EXPECT_EQ(nullptr, tSimpleHashGet(shared_.uid2Result, &candidate, sizeof(candidate)));
+  recheck();
+  EXPECT_EQ(1, tSimpleHashGetSize(shared_.uid2Result));
+  ASSERT_EQ(0, taosHashRemove(paths, &candidate, sizeof(candidate)));
+  recheck();
+  EXPECT_EQ(1, tSimpleHashGetSize(shared_.uid2Result));
+  EXPECT_NE(nullptr, tSimpleHashGet(shared_.uid2Result, &member, sizeof(member)));
+
+  // Losing the last prefix must evict the member's previous columns without publishing a column change.
+  ASSERT_EQ(0, qStreamRemoveTableList(&reader.tableList, member));
+  recheck();
+  EXPECT_EQ(0, tSimpleHashGetSize(shared_.uid2Result));
+  taosArrayClear(uids_);
+  ASSERT_NE(nullptr, taosArrayPush(uids_, &member));
+  ASSERT_EQ(0, qStreamSetTableList(&reader.tableList, member, 42));
+  pull(uids_, 1);
+  EXPECT_NE(nullptr, tSimpleHashGet(shared_.uid2Result, &member, sizeof(member)));
+  ASSERT_EQ(0, qStreamRemoveTableList(&reader.tableList, member));
+  pull(uids_, 0);
+  EXPECT_EQ(0, tSimpleHashGetSize(shared_.uid2Result));
+
+  qStreamDestroyTableInfo(&reader.tableList);
+  nodesClearList(reader.pRollupTagCols);
+}
+
+enum class PartitionCall { IntUdf, VarcharUdf, Sleep };
+
+class VnodePartitionCallTest : public VnodeSparseRefResolveTest, public testing::WithParamInterface<PartitionCall> {
+ protected:
+  static VnodePartitionCallTest *self() { return static_cast<VnodePartitionCallTest *>(active_); }
+
+  static int32_t readCallEntry(SMetaReader *r, tb_uid_t uid) {
+    int32_t code = readEntry(r, uid);
+    if (!code && uid == kStableUid) {
+      r->me.stbEntry.schemaTag.nCols = 2;
+      r->me.stbEntry.schemaTag.pSchema = self()->tagSchema_;
+    } else if (!code && uid == 3) {
+      r->me.ctbEntry.pTags = reinterpret_cast<uint8_t *>(self()->secondTags_);
+    }
+    return code;
+  }
+
+  static int32_t countUdf(char *name, SScalarParam *args, int32_t count, SScalarParam *out) {
+    EXPECT_STREQ("udf1", name);
+    bool varchar = GetParam() == PartitionCall::VarcharUdf;
+    EXPECT_EQ(varchar ? 3 : 1, count);
+    const int rows = args[0].numOfRows;
+    EXPECT_EQ(varchar && !self()->calls_ ? 2 : 1, rows);
+    if (varchar) {
+      EXPECT_EQ(1, args[1].numOfRows);
+      const char *rule = colDataGetData(args[1].columnData, 0);
+      EXPECT_EQ(self()->rule_, std::string(varDataVal(rule), varDataLen(rule)));
+      EXPECT_EQ(rows, args[2].numOfRows);
+    }
+    ++self()->calls_;
+    out->columnData = static_cast<SColumnInfoData *>(taosMemoryCalloc(1, sizeof(SColumnInfoData)));
+    if (!out->columnData) return terrno;
+    out->colAlloced = true;
+    out->numOfRows = rows;
+    *out->columnData =
+        createColumnInfoData(varchar ? TSDB_DATA_TYPE_VARCHAR : TSDB_DATA_TYPE_INT, varchar ? 64 : sizeof(int32_t), 0);
+    int32_t code = colInfoDataEnsureCapacity(out->columnData, rows, true);
+    if (code) return code;
+    if (varchar) {
+      // CRC32 in the parent expression consumes the full variable-width return value.
+      const char value[] = "registered scalar result";
+      for (int row = 0; row < rows; ++row) {
+        char *arg = colDataIsNull_s(args[0].columnData, row) ? nullptr : colDataGetData(args[0].columnData, row);
+        if (arg && varDataLen(arg) == 4 && memcmp(varDataVal(arg), "null", 4) == 0) {
+          colDataSetNULL(out->columnData, row);
+        } else {
+          code = varColSetVarData(out->columnData, row, value, sizeof(value) - 1, false);
+          if (code) return code;
+        }
+      }
+      return 0;
+    }
+    int32_t value = 42;
+    return colDataSetVal(out->columnData, 0, reinterpret_cast<char *>(&value), false);
+  }
+
+  static int32_t countSleep(SScalarParam *args, int32_t count, SScalarParam *out) {
+    EXPECT_EQ(1, count);
+    EXPECT_EQ(1, args[0].numOfRows);
+    ++self()->calls_;
+    out->numOfRows = 1;
+    int32_t zero = 0;
+    return colDataSetVal(out->columnData, 0, reinterpret_cast<char *>(&zero), false);
+  }
+
+  static SNode *function(const char *name, std::initializer_list<SNode *> args) {
+    SFunctionNode *fn = nullptr;
+    EXPECT_EQ(0, nodesMakeNode(QUERY_NODE_FUNCTION, reinterpret_cast<SNode **>(&fn)));
+    tstrncpy(fn->functionName, name, sizeof(fn->functionName));
+    for (SNode *arg : args) EXPECT_EQ(0, nodesListMakeStrictAppend(&fn->pParameterList, arg));
+    if (strcmp(name, "udf1") == 0) {
+      fn->funcId = FUNC_SCALAR_UDF_ID;
+      fn->funcType = FUNCTION_TYPE_UDF;
+      fn->node.resType.type = GetParam() == PartitionCall::VarcharUdf ? TSDB_DATA_TYPE_VARCHAR : TSDB_DATA_TYPE_INT;
+      fn->node.resType.bytes = GetParam() == PartitionCall::VarcharUdf ? 64 : sizeof(int32_t);
+    } else {
+      EXPECT_EQ(0, fmGetFuncInfo(fn, nullptr, 0));
+    }
+    return reinterpret_cast<SNode *>(fn);
+  }
+
+  SNode *column(size_t i) {
+    SColumnNode *col = nullptr;
+    EXPECT_EQ(0, nodesMakeNode(QUERY_NODE_COLUMN, reinterpret_cast<SNode **>(&col)));
+    col->colType = COLUMN_TYPE_TAG;
+    col->colId = tagSchema_[i].colId;
+    col->node.resType.type = tagSchema_[i].type;
+    col->node.resType.bytes = tagSchema_[i].bytes;
+    return reinterpret_cast<SNode *>(col);
+  }
+
+  void SetUp() override {
+    VnodeSparseRefResolveTest::SetUp();
+    tagSchema_[0] = schema_;
+    tagSchema_[0].type = TSDB_DATA_TYPE_VARCHAR;
+    tagSchema_[0].bytes = 64;
+    tstrncpy(tagSchema_[0].name, "code", sizeof(tagSchema_[0].name));
+    tagSchema_[1] = schema_;
+    ++tagSchema_[1].colId;
+    tstrncpy(tagSchema_[1].name, "peer", sizeof(tagSchema_[1].name));
+
+    SOperatorNode *sum = nullptr;
+    ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_OPERATOR, reinterpret_cast<SNode **>(&sum)));
+    ASSERT_EQ(0, nodesListMakeStrictAppend(&reader_.partitionCols, reinterpret_cast<SNode *>(sum)));
+    sum->opType = OP_TYPE_ADD;
+    sum->node.resType.type = TSDB_DATA_TYPE_DOUBLE;
+    sum->node.resType.bytes = sizeof(double);
+    sum->pRight = function("abs", {column(1)});
+    if (GetParam() == PartitionCall::Sleep) {
+      sum->pLeft = function("sleep", {function("length", {column(0)})});
+    } else if (GetParam() == PartitionCall::VarcharUdf) {
+      SValueNode *constant = nullptr;
+      ASSERT_EQ(0, nodesMakeValueNodeFromString(&rule_[0], &constant));
+      sum->pLeft = function(
+          "crc32", {function("udf1", {column(0), reinterpret_cast<SNode *>(constant), function("abs", {column(1)})})});
+    } else {
+      sum->pLeft = function("udf1", {column(0)});
+    }
+
+    reader_.pTask = &task_;
+    reader_.suid = kStableUid;
+    reader_.isVtableStream = true;
+    reader_.requireLocalVtableRefs = true;
+    reader_.tableType = TSDB_SUPER_TABLE;
+    reader_.vtbCache = &shared_;
+    reader_.groupIdMap = qStreamCreateGroupValueMap(HASH_ENTRY_LOCK);
+    ASSERT_NE(nullptr, reader_.groupIdMap);
+    stub_.set(callUdfScalarFunc, countUdf);
+    stub_.set(sleepFunction, countSleep);
+    stub_.set(syncIsReadyForRead, readyForStreamRead);
+    stub_.set(qStreamGetReaderInfo, getPullReaderInfo);
+    stub_.set(tmsgSendRsp, capturePullResponse);
+    stub_.set(
+        vnodeGetCtbIdList, +[](void *, int64_t, SArray *uids) -> int32_t {
+          const tb_uid_t children[] = {2, 3};  // Both TAGs are local literals.
+          return taosArrayAddBatch(uids, children, self()->secondTags_ ? 2 : 1) ? 0 : terrno;
+        });
+    stub_.set(metaGetTableTagsByUidsVersion, +[](void *, int64_t, SArray *, int64_t, int64_t) { return 0; });
+    stub_.set(metaReaderGetTableEntryByUid, readCallEntry);
+    stub_.set(
+        metaReaderGetTableEntryByVersionUid,
+        +[](SMetaReader *r, int64_t, tb_uid_t uid) { return readCallEntry(r, uid); });
+    gPullReaderInfo = &reader_;
+  }
+
+  void TearDown() override {
+    gPullReaderInfo = nullptr;
+    qStreamDestroyTableInfo(&reader_.tableList);
+    taosHashCleanup(reader_.groupIdMap);
+    nodesDestroyList(reader_.partitionCols);
+    taosMemoryFree(secondTags_);
+    VnodeSparseRefResolveTest::TearDown();
+  }
+
+  void setTags(const char *code, int32_t peer, tb_uid_t uid = 2) {
+    SArray *tags = taosArrayInit(2, sizeof(STagVal));
+    ASSERT_NE(nullptr, tags);
+    STagVal val{};
+    if (code) {
+      val.cid = tagSchema_[0].colId;
+      val.type = TSDB_DATA_TYPE_VARCHAR;
+      val.pData = reinterpret_cast<uint8_t *>(const_cast<char *>(code));
+      val.nData = strlen(code);
+      ASSERT_NE(nullptr, taosArrayPush(tags, &val));
+    }
+    val.cid = tagSchema_[1].colId;
+    val.type = TSDB_DATA_TYPE_INT;
+    val.i64 = peer;
+    ASSERT_NE(nullptr, taosArrayPush(tags, &val));
+    STag *&dest = uid == 2 ? literal_ : secondTags_;
+    taosMemoryFreeClear(dest);
+    ASSERT_EQ(0, tTagNew(tags, 1, false, &dest));
+    taosArrayDestroy(tags);
+  }
+
+  void registerTable() {
+    SSTriggerPullRequestUnion req{};
+    req.base.type = STRIGGER_PULL_VTABLE_INFO;
+    req.virTableInfoReq.ver = -1;
+    req.virTableInfoReq.fetchAllTable = true;
+    const col_id_t ts = PRIMARYKEY_TIMESTAMP_COL_ID;
+    ASSERT_NE(nullptr, taosArrayPush(cols_, &ts));
+    req.virTableInfoReq.cids = cols_;
+    ASSERT_EQ(0, dispatchPull(&vnode_, req));
+    ASSERT_TRUE(shared_.valid);
+    ASSERT_EQ(secondTags_ ? 2 : 1, taosArrayGetSize(reader_.tableList.pTableList));
+    ASSERT_EQ(1, calls_);
+    if (secondTags_) {
+      for (tb_uid_t uid : {2, 3}) {
+        uint64_t gid = qStreamGetGroupIdFromOrigin(&reader_, uid);
+        auto   **group = static_cast<SArray **>(taosHashGet(reader_.groupIdMap, &gid, sizeof(gid)));
+        ASSERT_NE(nullptr, group);
+        auto *key = static_cast<SStreamGroupValue *>(taosArrayGet(*group, 0));
+        ASSERT_NE(nullptr, key);
+        ASSERT_EQ(uid == 3, key->isNull);
+        if (uid == 2) {
+          double value;
+          memcpy(&value, &key->data.val, sizeof(value));
+          EXPECT_EQ(1909674697.0 + 4, value);  // CRC32("registered scalar result") + ABS(peer)
+        }
+      }
+    }
+  }
+
+  void checkSavedArgs(tb_uid_t uid, bool latest) {
+    SCOPED_TRACE(testing::Message() << "uid=" << uid << ", latest=" << latest);
+    auto *inputs =
+        static_cast<SStreamPartitionInputs *>(taosHashGet(reader_.tableList.partitionInputs, &uid, sizeof(uid)));
+    ASSERT_NE(nullptr, inputs);
+    ASSERT_EQ(1, taosArrayGetSize(inputs->samples));
+    auto   *sample = static_cast<SStreamPartitionSample *>(taosArrayGet(inputs->samples, 0));
+    SArray *call = latest ? sample->lastCall : sample->call;
+    ASSERT_NE(nullptr, call);
+    EXPECT_EQ(3, taosArrayGetSize(call));  // result, code, ABS(peer)
+    for (size_t i = 1; i < taosArrayGetSize(call); ++i) {
+      auto *cell = static_cast<SColumnInfoData *>(taosArrayGet(call, i));
+      EXPECT_LT(colDataGetRowLength(cell, 0), rule_.size());
+    }
+  }
+
+  void recheck(const char *code, int32_t peer, int expectedCalls, int32_t expectedResult = 0) {
+    SCOPED_TRACE(testing::Message() << "code=" << (code ? code : "NULL") << ", peer=" << peer);
+    setTags(code, peer);
+    shared_.lastCheckMs = 0;
+    int before = calls_;
+    EXPECT_EQ(expectedResult, streamMaybeRecheckVTableCache(&vnode_, &reader_, ++vnode_.state.applied, nullptr));
+    EXPECT_EQ(expectedCalls, calls_ - before);
+  }
+
+  SStreamReaderTask        task_{};
+  SStreamTriggerReaderInfo reader_{};
+  SSchema                  tagSchema_[2]{};
+  int                      calls_ = 0;
+  STag                    *secondTags_ = nullptr;
+  std::string              rule_ = std::string(4096, 'r');
+};
+
+TEST_P(VnodePartitionCallTest, ReusesResultsOnlyForUnchangedCallArguments) {
+  setTags("", 4);
+  if (GetParam() == PartitionCall::VarcharUdf) setTags("null", 4, 3);
+  ASSERT_NO_FATAL_FAILURE(registerTable());
+  if (secondTags_) {
+    checkSavedArgs(2, false);
+    checkSavedArgs(3, false);
+    setTags("null", -4, 3);
+  }
+  recheck("", -4, 0);
+  recheck("bbb", -4, 1);
+  if (secondTags_) checkSavedArgs(2, true);
+  recheck("bbb", 4, 0);
+  // LENGTH('bbb') and LENGTH('ccc') give SLEEP the same argument.
+  recheck("ccc", -4, GetParam() == PartitionCall::Sleep ? 0 : 1);
+  recheck(nullptr, -4, 1);
+  recheck(nullptr, 4, 0);
+  recheck("", -4, 0);  // The registered call already supplied this result.
+  // The second UDF argument is ABS(peer). Only that UDF gets a changed argument here.
+  recheck("", -5, GetParam() == PartitionCall::VarcharUdf ? 1 : 0, TSDB_CODE_STREAM_VTB_TAG_CHANGED);
+}
+
+INSTANTIATE_TEST_SUITE_P(Scalar, VnodePartitionCallTest,
+                         testing::Values(PartitionCall::IntUdf, PartitionCall::VarcharUdf, PartitionCall::Sleep));
+
+TEST_F(VnodeSparseRefResolveTest, VTableInfoChecksRegisteredPartitionValueOnPartialPull) {
+  SStreamTriggerReaderInfo reader{};
+  reader.requireLocalVtableRefs = true;
+  reader.vtbCache = &shared_;
+  SColumnNode col{};
+  col.node.type = QUERY_NODE_COLUMN;
+  col.colType = COLUMN_TYPE_TAG;
+  col.colId = kTagCid;
+  col.node.resType.type = TSDB_DATA_TYPE_INT;
+  col.node.resType.bytes = sizeof(int32_t);
+  ASSERT_EQ(0, nodesListMakeAppend(&reader.partitionCols, reinterpret_cast<SNode *>(&col)));
+  const uint64_t gid = 123;
+  ASSERT_EQ(0, qStreamSetTableList(&reader.tableList, 1, gid));
+  reader.groupIdMap = taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_NO_LOCK);
+  SArray *registered = taosArrayInit(1, sizeof(SStreamGroupValue));
+  auto   *value = static_cast<SStreamGroupValue *>(taosArrayReserve(registered, 1));
+  ASSERT_NE(nullptr, value);
+  value->data.type = TSDB_DATA_TYPE_INT;
+  value->data.val = 7;
+  ASSERT_EQ(0, taosHashPut(reader.groupIdMap, &gid, sizeof(gid), &registered, sizeof(registered)));
+  resolve(1, true);  // uid 1 now resolves to 42.
+  SArray *tables = taosArrayInit(1, sizeof(STableKeyInfo));
+  ASSERT_NE(nullptr, tables);
+  EXPECT_EQ(TSDB_CODE_STREAM_VTB_TAG_CHANGED, streamCollectVTableGroups(&reader, uids_, results_, tables));
+  EXPECT_EQ(0u, taosArrayGetSize(tables));
+
+  value->data.val = 42;
+  EXPECT_EQ(0, streamCollectVTableGroups(&reader, uids_, results_, tables));
+  EXPECT_EQ(1u, taosArrayGetSize(tables));
+  if (taosArrayGetSize(tables) == 1) {
+    EXPECT_EQ(gid, static_cast<STableKeyInfo *>(taosArrayGet(tables, 0))->groupId);
+  }
+  ASSERT_EQ(0, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_));
+  tSimpleHashCleanup(results_);
+  results_ = nullptr;
+  ASSERT_EQ(0, qStreamRemoveTableListAtVersion(&reader.tableList, 1, 10));
+  ASSERT_EQ(0, qStreamSetTableList(&reader.tableList, 1, gid));
+  value->data.val = 7;
+  ASSERT_EQ(0, streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1, uids_, cols_, tags_, &results_, 0));
+  taosArrayClear(tables);
+  EXPECT_EQ(TSDB_CODE_STREAM_VTB_TAG_CHANGED, streamCollectVTableGroups(&reader, uids_, results_, tables));
+  EXPECT_EQ(0u, taosArrayGetSize(tables));
+  taosArrayDestroy(tables);
+  taosArrayDestroy(registered);
+  taosHashCleanup(reader.groupIdMap);
+  qStreamDestroyTableInfo(&reader.tableList);
+  nodesClearList(reader.partitionCols);
+}
+
+TEST_F(VnodeSparseRefResolveTest, TimeAlignTimestampUnionRechecksAddedAndReplacedChildColumns) {
   SStreamTriggerReaderInfo reader{};
   reader.requireLocalVtableRefs = true;
   reader.tableType = TSDB_SUPER_TABLE;
@@ -3703,7 +4708,7 @@ TEST_F(VnodeSparseRefResolveTest, TimeAlignRechecksAddedAndReplacedUnprojectedCh
   ASSERT_NE(nullptr, taosArrayPush(uids_, &key.uid));
   ASSERT_EQ(TSDB_CODE_SUCCESS,
             streamResolveVTableRefChain(&vnode_, &shared_, &reader, -1, uids_, nullptr, nullptr, &results_, 0));
-  ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&shared_, true, nullptr, nullptr, &results_));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, 1, nullptr, nullptr, &results_));
 
   auto recheck = [&](int32_t expectedRows) {
     shared_.lastCheckMs = 0;
@@ -3715,20 +4720,107 @@ TEST_F(VnodeSparseRefResolveTest, TimeAlignRechecksAddedAndReplacedUnprojectedCh
   recheck(0);
   columnCount_ = 1;
   column_.id = 3;
-  column_.hasRef = true;
-  column_.refType = 1;
-  tstrncpy(column_.refSourceName, "external", sizeof(column_.refSourceName));
-  tstrncpy(column_.refTableName, "table", sizeof(column_.refTableName));
-  tstrncpy(column_.refColName, "value", sizeof(column_.refColName));
+  column_.hasRef = false;
   recheck(1);
   recheck(0);
   column_.id = 4;
   recheck(1);
-  column_.hasRef = false;
-  recheck(1);
   columnCount_ = 0;
   recheck(1);
   recheck(0);
+  taosArrayDestroy(reader.tableList.pTableList);
+}
+
+namespace {
+std::string missingSourceLog;
+void        captureMissingSourceLog(const char *, int32_t, int32_t, const char *format, ...) {
+  if (!strstr(format, "TIME_ALIGN virtual table")) return;
+  char    buffer[2048];
+  va_list args;
+  va_start(args, format);
+  vsnprintf(buffer, sizeof(buffer), format, args);
+  va_end(args);
+  missingSourceLog = buffer;
+}
+}  // namespace
+
+TEST_F(VnodeSparseRefResolveTest, TimeAlignFailsUsedMissingSourceAndOrdinaryResolverKeepsPartialResults) {
+  SStreamTriggerReaderInfo reader{};
+  reader.requireLocalVtableRefs = true;
+  int64_t uid = 2;
+  ASSERT_NE(nullptr, taosArrayPush(uids_, &uid));
+  columnCount_ = 1;
+  column_ = ref_;
+  ASSERT_NE(nullptr, taosArrayPush(cols_, &column_.id));
+  itemError_ = TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST;
+  dataSchema_.colId = column_.id;
+  tstrncpy(dataSchema_.name, "pressure", sizeof(dataSchema_.name));
+  missingSourceLog.clear();
+  stub_.set(taosPrintLog, captureMissingSourceLog);
+
+  EXPECT_EQ(itemError_,
+            streamResolveVTableRefChain(&vnode_, &shared_, &reader, -1, uids_, cols_, nullptr, &results_, 0));
+  EXPECT_EQ(nullptr, results_);
+  EXPECT_NE(std::string::npos, missingSourceLog.find("virtual table mill1"));
+  EXPECT_NE(std::string::npos, missingSourceLog.find("column=pressure"));
+  EXPECT_NE(std::string::npos, missingSourceLog.find("source=db.remote.tag"));
+  reader.requireLocalVtableRefs = false;
+  EXPECT_EQ(TSDB_CODE_SUCCESS,
+            streamResolveVTableRefChain(&vnode_, &shared_, &reader, -1, uids_, cols_, nullptr, &results_, 0));
+  EXPECT_NE(nullptr, results_);
+}
+
+TEST_F(VnodeSparseRefResolveTest, TimeAlignRejectsUsedExternalTagAtEitherEndOfChain) {
+  SStreamTriggerReaderInfo reader{};
+  reader.requireLocalVtableRefs = true;
+  int64_t uid = 1;
+  ASSERT_NE(nullptr, taosArrayPush(uids_, &uid));
+  // An external source name is sufficient even in old metadata without refType.
+  tstrncpy(ref_.refSourceName, "external", sizeof(ref_.refSourceName));
+  EXPECT_EQ(TSDB_CODE_STREAM_INVALID_TRIGGER,
+            streamResolveVTableRefChain(&vnode_, &shared_, &reader, -1, uids_, cols_, tags_, &results_, 0));
+  EXPECT_EQ(0, resolveRequests_);
+  ref_.refSourceName[0] = 0;
+  externalTerminal_ = true;
+  EXPECT_EQ(TSDB_CODE_STREAM_INVALID_TRIGGER,
+            streamResolveVTableRefChain(&vnode_, &shared_, &reader, -1, uids_, cols_, tags_, &results_, 0));
+  EXPECT_EQ(1, resolveRequests_);
+}
+
+TEST_F(VnodeSparseRefResolveTest, TimeAlignFilterRejectsExternalTagBeforeItCanExcludeAChild) {
+  prepareTagChain();
+  externalTerminal_ = true;
+  nullTag_ = true;
+  EXPECT_EQ(TSDB_CODE_STREAM_INVALID_TRIGGER, vnodeResolveLocalVTableTagChain(&vnode_, kStableUid, uidTags_, tags_, 0));
+  auto *entry = static_cast<STUidTagInfo *>(taosArrayGet(uidTags_, 0));
+  EXPECT_EQ(nullptr, entry->pTagVal);
+  // Preserve the ordinary predicate resolver's handling of the returned NULL tag.
+  EXPECT_EQ(TSDB_CODE_SUCCESS, vnodeResolveVTableTagChain(&vnode_, kStableUid, uidTags_, tags_, 0));
+  EXPECT_NE(nullptr, entry->pTagVal);
+}
+
+TEST_F(VnodeSparseRefResolveTest, TimeAlignRecheckRejectsNewExternalTerminalBeforePublishingMapping) {
+  SStreamTriggerReaderInfo reader{};
+  reader.requireLocalVtableRefs = true;
+  reader.vtbCache = &shared_;
+  SStreamTableKeyInfo key{};
+  key.uid = 2;
+  auto *pKey = &key;
+  reader.tableList.pTableList = taosArrayInit(1, sizeof(pKey));
+  ASSERT_NE(nullptr, taosArrayPush(reader.tableList.pTableList, &pKey));
+  ASSERT_NE(nullptr, taosArrayPush(uids_, &key.uid));
+  columnCount_ = 1;
+  column_ = ref_;
+  ASSERT_NE(nullptr, taosArrayPush(cols_, &column_.id));
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            streamResolveVTableRefChain(&vnode_, &shared_, &reader, -1, uids_, cols_, nullptr, &results_, 0));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, 1, cols_, nullptr, &results_));
+  externalTerminal_ = true;
+  shared_.lastCheckMs = 0;
+  SSTriggerWalNewRsp rsp{};
+  EXPECT_EQ(TSDB_CODE_STREAM_INVALID_TRIGGER, streamMaybeRecheckVTableCache(&vnode_, &reader, 1, &rsp));
+  EXPECT_EQ(TSDB_CODE_STREAM_INVALID_TRIGGER, streamMaybeRecheckVTableCache(&vnode_, &reader, 1, &rsp));
+  EXPECT_EQ(0, rsp.totalRows);
   taosArrayDestroy(reader.tableList.pTableList);
 }
 
