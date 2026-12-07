@@ -219,6 +219,11 @@ typedef enum EFunctionType {
   // Reads the clock on every evaluation instead of the statement clock; kept outside the
   // MySQL time function range on purpose.
   FUNCTION_TYPE_SYSDATE,
+  // FORMAT is not a MySQL time function: it must stay outside the
+  // [FUNCTION_TYPE_MYSQL_CURDATE, FUNCTION_TYPE_MYSQL_YEARWEEK] range checked by
+  // fmValidateFuncNode / fmValidateFuncInputTypes / parTranslater, which require
+  // the trailing (TINYINT, TINYINT, BIGINT) runtime context of time functions.
+  FUNCTION_TYPE_MYSQL_FORMAT,
 
   // system function
   FUNCTION_TYPE_DATABASE = 3000,

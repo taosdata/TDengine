@@ -15,7 +15,8 @@
 
 aux_source_directory(src SCALAR_SRC)
 
-add_library(scalar STATIC ${SCALAR_SRC})
+add_library(scalar STATIC ${SCALAR_SRC}
+    src/sclmysqlformat.c)
 target_include_directories(
     scalar
     PUBLIC "${TD_SOURCE_DIR}/include/libs/scalar"
