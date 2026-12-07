@@ -3028,7 +3028,9 @@ static SSDataBlock* sysTableScanUserTags(SOperatorInfo* pOperator) {
   uint64_t condSuid = 0;
   if (hasCondStableName) {
     SMetaReader smrCondStable = {0};
-    pAPI->metaReaderFn.initReader(&smrCondStable, pInfo->readHandle.vnode, META_READER_NOLOCK, &pAPI->metaFn,
+    // META_READER_LOCK: no meta lock is held here (pInfo->pCur is not open yet or paused), and the lookup reads the
+    // meta tables, which "compact ... meta_only" replaces under the write lock.
+    pAPI->metaReaderFn.initReader(&smrCondStable, pInfo->readHandle.vnode, META_READER_LOCK, &pAPI->metaFn,
                                   pInfo->readHandle.txnId);
     smrCondStable.txnId = pInfo->readHandle.txnId;
     int32_t stableCode = pAPI->metaReaderFn.getTableEntryByName(&smrCondStable, condStableName);
@@ -10059,10 +10061,23 @@ int32_t createSysTableScanOperatorInfo(void* readHandle, SSystemTableScanPhysiNo
   filterSetExecContext(pOperator->exprSupp.pFilterInfo, pTaskInfo, isTaskKilled);
 
   initLimitInfo(pScanPhyNode->scan.node.pLimit, pScanPhyNode->scan.node.pSlimit, &pInfo->limitInfo);
-  // since max column changed from 4096 -> 32767, we set the initial result size to 32K
+  // Keep the logical batch size large enough for wide local column scans.
   initResultSizeInfo(&pOperator->resultInfo, 32768);
-  code = blockDataEnsureCapacity(pInfo->pRes, pOperator->resultInfo.capacity);
-  QUERY_CHECK_CODE(code, lino, _error);
+  bool localScan = strncasecmp(name, TSDB_INS_TABLE_TABLES, TSDB_TABLE_FNAME_LEN) == 0 ||
+                   strncasecmp(name, TSDB_INS_TABLE_TAGS, TSDB_TABLE_FNAME_LEN) == 0 ||
+                   (strncasecmp(name, TSDB_INS_TABLE_COLS, TSDB_TABLE_FNAME_LEN) == 0 &&
+                    ((SReadHandle*)readHandle)->mnd == NULL) ||
+                   (strncasecmp(name, TSDB_INS_TABLE_VC_COLS, TSDB_TABLE_FNAME_LEN) == 0 &&
+                    ((SReadHandle*)readHandle)->mnd == NULL) ||
+                   strncasecmp(name, TSDB_INS_DISK_USAGE, TSDB_TABLE_FNAME_LEN) == 0 ||
+                   strncasecmp(name, TSDB_INS_TABLE_LAST_CACHE_STATS, TSDB_TABLE_FNAME_LEN) == 0 ||
+                   strncasecmp(name, TSDB_INS_TABLE_FILESETS, TSDB_TABLE_FNAME_LEN) == 0 ||
+                   strncasecmp(name, TSDB_INS_TABLE_TABLE_FIXED_DISTRIBUTED, TSDB_TABLE_FNAME_LEN) == 0 ||
+                   strncasecmp(name, TSDB_INS_TABLE_VIRTUAL_TABLES_REFERENCING, TSDB_TABLE_FNAME_LEN) == 0;
+  if (localScan) {
+    code = blockDataEnsureCapacity(pInfo->pRes, pOperator->resultInfo.capacity);
+    QUERY_CHECK_CODE(code, lino, _error);
+  }
 
   if (strncasecmp(name, TSDB_INS_TABLE_TABLES, TSDB_TABLE_FNAME_LEN) == 0 ||
       strncasecmp(name, TSDB_INS_TABLE_TAGS, TSDB_TABLE_FNAME_LEN) == 0 ||

@@ -140,6 +140,14 @@ int32_t stReaderSetGroupOutputMode(SStreamTriggerReaderCalcInfo* pCalc, const SR
   return TSDB_CODE_SUCCESS;
 }
 
+bool stReaderCanSkipReleasedParams(const SStreamTriggerReaderCalcInfo* pCalc, const SResFetchReq* pReq) {
+  return pCalc->readerParamsReleased && !pCalc->readerHasPendingOutput && pReq->pOpParam == NULL;
+}
+
+void stReaderRecordFetchResult(SStreamTriggerReaderCalcInfo* pCalc, bool hasNext) {
+  pCalc->readerHasPendingOutput = hasNext;
+}
+
 #define STREAM_READER_PERIOD_LOG_BUFFER_SIZE 2048
 // Six int64 values, one int32, the longest status, eight uint64 values, two rates, ten optional values, and a bool.
 #define STREAM_READER_PERIOD_LOG_VALUE_BYTES (6 * 21 + 11 + 10 + 8 * 20 + 2 * 32 + 10 * 32 + 5)

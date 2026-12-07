@@ -201,6 +201,7 @@ void initMetaFilterAPI(SMetaDataFilterAPI* pFilter) {
   pFilter->metaFilterTableIds = metaFilterTableIds;
   pFilter->metaFilterTableName = metaFilterTableName;
   pFilter->metaFilterTtl = metaFilterTtl;
+  pFilter->metaJsonIndexSearch = metaJsonIndexSearch;
 }
 
 void initCacheFn(SStoreCacheReader* pCache) {

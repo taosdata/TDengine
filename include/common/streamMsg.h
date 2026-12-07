@@ -1992,6 +1992,8 @@ typedef struct SSTriggerCalcParam {
   int64_t triggerTime;  // _tlocaltime
 
   int32_t notifyType;           // See also: ESTriggerEventType
+  bool    hasPrevWindow;
+  int8_t  snapshotEventType;
   char*   eventConditionPath;   // _event_condition_path
   char*   extraNotifyContent;   // NULL if not available
   char*   resultNotifyContent;  // does not serialize
@@ -2000,10 +2002,8 @@ typedef struct SSTriggerCalcParam {
   // Keep the legacy plain prefix unchanged; these values use a separate wire frame.
   int64_t prevWstart;  // _tpre_wstart
   int64_t prevWend;    // _tpre_wend
-  bool    hasPrevWindow;
   // Trigger-local snapshot identity; not serialized to readers or runners.
   int64_t countWindowIndex;
-  int8_t  snapshotEventType;
   SArray* stateEndKey;
 } SSTriggerCalcParam;
 

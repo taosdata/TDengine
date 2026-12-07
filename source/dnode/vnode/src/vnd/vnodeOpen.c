@@ -710,6 +710,16 @@ _err:
 }
 
 void vnodePreClose(SVnode *pVnode) {
+  // Raise the closing flag before the dnode drains and joins the write/sync/apply workers (vmCloseVnode), not only in
+  // vnodeClose(): loops that wait while writes are disabled (write retry in vnodeHandleWriteMsg/vnodeApplyWriteMsg, the
+  // snapshot writer waiting for a meta compact, the meta compact waiting for in-flight writes) run in those workers and
+  // give up on this flag. Set only in vnodeClose(), it would come after the join and they could block the close forever.
+  atomic_store_8(&pVnode->closing, 1);
+  // Wait for a meta compact here, not only in vnodeClose(): vmCloseVnode() may commit the vnode (vgroup split) between
+  // the pre-close and vnodeClose(), and must not do so while the compact replaces pMeta. mnode keeps a split away
+  // from a database with a compact row, but "kill compact ... force" drops the row while the task is still running.
+  // The task sees the closing flag and gives up while it waits or copies, so this does not wait for a whole rebuild.
+  vnodeAWait(&pVnode->metaCompactTask);
   streamRemoveVnodeLeader(pVnode->config.vgId);
   vnodeCloseBackupSnap(pVnode);
   vnodeSyncPreClose(pVnode);
@@ -728,6 +738,10 @@ void vnodeClose(SVnode *pVnode) {
     stStreamVcColsCacheCleanupVg(pVnode->config.vgId);
     vnodeAWait(&pVnode->commitTask2);
     vnodeAWait(&pVnode->commitTask);
+    // The meta compact runs in the COMPACT_TASK_ASYNC pool and holds pMeta and pTsdb while it rebuilds them. Before the
+    // meta compact became asynchronous it ran in the apply thread, so draining the apply queue used to wait for it;
+    // now nothing else does, and closing pMeta/pTsdb under it would leave the task reading freed memory.
+    vnodeAWait(&pVnode->metaCompactTask);
 
     // Vacuum may submit follow-up vacuum tasks (chained submission inside
     // vnodeTxnVacuumExecute when more entries remain). Loop until vacuumRunning

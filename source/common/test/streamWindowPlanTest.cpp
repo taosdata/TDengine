@@ -1843,6 +1843,8 @@ TEST(StreamWindowPlanTest, heartbeatPreservesSingleLayerGoldenBytes) {
 }
 
 static_assert(offsetof(SSTriggerCalcParam, notifyType) == 40, "SSTriggerCalcParam::notifyType offset changed");
+static_assert(sizeof(void*) != 8 || sizeof(SSTriggerCalcParam) == 112,
+              "SSTriggerCalcParam layout should use 112 bytes on 64-bit targets");
 
 SStreamContextPolicyEntry makeContextPolicyEntry(int64_t gid, int32_t paramIndex, int8_t contextPolicy) {
   SStreamContextPolicyEntry entry = {};

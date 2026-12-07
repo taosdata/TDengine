@@ -48,6 +48,7 @@
 #include "tvariant.h"
 #include "../inc/tmempoolInt.h"
 #include "tglobal.h"
+#include "stub.h"
 
 namespace {
 
@@ -2448,6 +2449,108 @@ TEST(functionsTest, jobQuotaRollbackOnRejectedAlloc) {
   while (gMemPoolHandle) {
     taosMsleep(10);
   }
+}
+
+TEST(functionsTest, fullPoolReallocQuotaRejectionPreservesOriginalTable) {
+  void* pJob = NULL;
+  void* pSession = NULL;
+  int8_t savedFullFunc = tsMemPoolFullFunc;
+  int32_t savedQuota = tsSingleQueryMaxMemorySize;
+
+  mptInitPool();
+  TD_ALWAYS_ASSERT(0 == taosMemPoolCallocJob(0, 0, &pJob));
+  TD_ALWAYS_ASSERT(0 == taosMemPoolInitSession(gMemPoolHandle, &pSession, pJob, "id"));
+
+  tsMemPoolFullFunc = 1;
+  tsSingleQueryMaxMemorySize = 1;
+  mptEnableMemoryPoolUsage(gMemPoolHandle, pSession);
+
+  int64_t initialJobAllocated = atomic_load_64(&((SMemPoolJob*)pJob)->allocMemSize);
+  int64_t initialPoolAllocated = atomic_load_64(&((SMemPool*)gMemPoolHandle)->allocMemSize);
+  void** pTable = (void**)mptMemoryCalloc(10, sizeof(void*));
+  TD_ALWAYS_ASSERT(NULL != pTable);
+  pTable[0] = pTable;
+  int64_t allocated = atomic_load_64(&((SMemPoolJob*)pJob)->allocMemSize);
+  int64_t poolAllocated = atomic_load_64(&((SMemPool*)gMemPoolHandle)->allocMemSize);
+
+  TD_ALWAYS_ASSERT(NULL == mptMemoryRealloc(pTable, 2 * 1048576L));
+  TD_ALWAYS_ASSERT(TSDB_CODE_QRY_REACH_QMEM_THRESHOLD == terrno);
+  TD_ALWAYS_ASSERT(pTable[0] == pTable);
+  TD_ALWAYS_ASSERT(allocated == atomic_load_64(&((SMemPoolJob*)pJob)->allocMemSize));
+  TD_ALWAYS_ASSERT(poolAllocated == atomic_load_64(&((SMemPool*)gMemPoolHandle)->allocMemSize));
+
+  pTable = (void**)mptMemoryRealloc(pTable, 160);
+  TD_ALWAYS_ASSERT(NULL != pTable);
+
+  mptMemoryFree(pTable);
+  TD_ALWAYS_ASSERT(initialJobAllocated == atomic_load_64(&((SMemPoolJob*)pJob)->allocMemSize));
+  TD_ALWAYS_ASSERT(initialPoolAllocated == atomic_load_64(&((SMemPool*)gMemPoolHandle)->allocMemSize));
+  mptDisableMemoryPoolUsage();
+  taosMemPoolDestroySession(gMemPoolHandle, pSession);
+  taosMemPoolReleaseJob(pJob);
+  tsSingleQueryMaxMemorySize = savedQuota;
+  tsMemPoolFullFunc = savedFullFunc;
+  taosMemPoolClose(gMemPoolHandle);
+  while (gMemPoolHandle) {
+    taosMsleep(10);
+  }
+}
+
+TEST(functionsTest, fullPoolReallocAllocatorFailurePreservesAccounting) {
+  void* pJob = NULL;
+  void* pSession = NULL;
+  int8_t savedFullFunc = tsMemPoolFullFunc;
+  int32_t savedQuota = tsSingleQueryMaxMemorySize;
+
+  mptInitPool();
+  TD_ALWAYS_ASSERT(0 == taosMemPoolCallocJob(0, 0, &pJob));
+  TD_ALWAYS_ASSERT(0 == taosMemPoolInitSession(gMemPoolHandle, &pSession, pJob, "id"));
+
+  tsMemPoolFullFunc = 1;
+  tsSingleQueryMaxMemorySize = 1;
+  mptEnableMemoryPoolUsage(gMemPoolHandle, pSession);
+
+  void** pTable = (void**)mptMemoryCalloc(10, sizeof(void*));
+  TD_ALWAYS_ASSERT(NULL != pTable);
+  pTable[0] = pTable;
+  int64_t jobAllocated = atomic_load_64(&((SMemPoolJob*)pJob)->allocMemSize);
+  int64_t poolAllocated = atomic_load_64(&((SMemPool*)gMemPoolHandle)->allocMemSize);
+  {
+    Stub allocationStub;
+    allocationStub.set(taosMemRealloc, +[](void*, int64_t) -> void* {
+      terrno = TSDB_CODE_OUT_OF_MEMORY;
+      return nullptr;
+    });
+    TD_ALWAYS_ASSERT(NULL == mptMemoryRealloc(pTable, 160));
+  }
+  TD_ALWAYS_ASSERT(TSDB_CODE_OUT_OF_MEMORY == terrno);
+  TD_ALWAYS_ASSERT(pTable[0] == pTable);
+  TD_ALWAYS_ASSERT(jobAllocated == atomic_load_64(&((SMemPoolJob*)pJob)->allocMemSize));
+  TD_ALWAYS_ASSERT(poolAllocated == atomic_load_64(&((SMemPool*)gMemPoolHandle)->allocMemSize));
+
+  mptMemoryFree(pTable);
+  mptDisableMemoryPoolUsage();
+  taosMemPoolDestroySession(gMemPoolHandle, pSession);
+  taosMemPoolReleaseJob(pJob);
+  tsSingleQueryMaxMemorySize = savedQuota;
+  tsMemPoolFullFunc = savedFullFunc;
+  taosMemPoolClose(gMemPoolHandle);
+  while (gMemPoolHandle) {
+    taosMsleep(10);
+  }
+}
+
+TEST(functionsTest, strsplitReallocFailureReleasesTokenArray) {
+  char input[] = "one,two,three,four";
+  int32_t count = 0;
+  Stub allocationStub;
+  allocationStub.set(taosMemRealloc, +[](void*, int64_t) -> void* {
+    terrno = TSDB_CODE_OUT_OF_MEMORY;
+    return nullptr;
+  });
+
+  EXPECT_EQ(strsplit(input, ",", &count), nullptr);
+  EXPECT_EQ(count, 4);
 }
 #endif
 
