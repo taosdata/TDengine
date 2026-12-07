@@ -476,6 +476,64 @@ taos> SELECT EXP(2);
 Query OK, 1 row(s) in set
 ```
 
+### FORMAT
+
+```sql
+FORMAT(X, D [, locale])
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：将数值 `X` 四舍五入到 `D` 位小数，并按千分位分组格式化为字符串，形如 `#,###,###.##`。语义参照 [MySQL FORMAT](https://mysql.net.cn/doc/refman/8.0/en/string-functions.html#function_format)。
+
+**版本**：`v3.5.0.0`
+
+**返回结果类型**：`VARCHAR`。
+
+**适用数据类型**：`X` 为数值类型（整数、浮点）或 `DECIMAL`；`D` 为数值类型；`locale` 为字符串常量。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `X` 或 `D` 为 NULL 时返回 NULL。
+- `D` 为负数时按 0 处理，结果不含小数点及小数部分；`D` 为非整数时先四舍五入取整；`D` 大于 30 时按 30 处理。
+- `locale` 省略或为 NULL 时使用默认 `en_US`。
+- 目前支持的 `locale` 为 `en_US`（千分位符 `,`、小数点符 `.`）和 `de_DE`（千分位符 `.`、小数点符 `,`），两者均按每 3 位分组。
+- 指定不支持的 `locale` 时报错。
+- 负数的负号位于结果最前，千分位分组只作用于其绝对值部分。
+- `DECIMAL` 类型按精确十进制舍入，不经过浮点转换。
+
+**示例**
+
+```sql
+taos> SELECT FORMAT(12332.123456, 4);
+ format(12332.123456,4) |
+==========================
+            12,332.1235 |
+Query OK, 1 row(s) in set
+
+taos> SELECT FORMAT(12332.2, 0);
+ format(12332.2,0) |
+====================
+            12,332 |
+Query OK, 1 row(s) in set
+
+taos> SELECT FORMAT(12332.2, 2, 'de_DE');
+ format(12332.2,2,'de_DE') |
+============================
+                   12.332,20 |
+Query OK, 1 row(s) in set
+
+taos> SELECT FORMAT(NULL, 2);
+ format(null,2) |
+=================
+ NULL           |
+Query OK, 1 row(s) in set
+```
+
 ### FLOOR
 
 ```sql
