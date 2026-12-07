@@ -62,6 +62,21 @@ target_link_libraries(timezoneTest PRIVATE common)
 target_include_directories(timezoneTest PRIVATE
     "${TD_SOURCE_DIR}/source/os/inc")
 add_test(NAME timezoneTest COMMAND timezoneTest)
+
+# tencryptCfgWriteTest.cpp
+add_executable(tencryptCfgWriteTest "tencryptCfgWriteTest.cpp")
+DEP_ext_gtest(tencryptCfgWriteTest)
+target_link_libraries(tencryptCfgWriteTest PRIVATE os util common)
+target_include_directories(
+    tencryptCfgWriteTest
+    PUBLIC "${TD_SOURCE_DIR}/include/common"
+    PUBLIC "${TD_SOURCE_DIR}/include/util"
+    PUBLIC "${TD_SOURCE_DIR}/include/os"
+)
+add_test(
+    NAME tencryptCfgWriteTest
+    COMMAND tencryptCfgWriteTest
+)
 if(TD_WINDOWS)
     foreach(_dll timezoneTestA timezoneTestB)
         add_library(${_dll} SHARED "timezoneTestDll.c")

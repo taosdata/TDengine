@@ -25,6 +25,36 @@
 #include "tsha.h"
 
 /**
+ * Build a per-call temporary file path next to the target file.
+ *
+ * Two threads may write the same config file (and different files in the same
+ * directory) at the same time while the mnode is being created or switched.
+ * A fixed "<filepath>.tmp" makes those writers share one temporary file, so
+ * one writer's rename() or failure cleanup can remove the temporary file the
+ * other writer is about to rename, which surfaces as a spurious ENOENT on
+ * mnode.json. Include the process id and a monotonically increasing sequence
+ * number so every write owns a distinct temporary file.
+ *
+ * @param buf Output buffer for the temporary path
+ * @param bufLen Size of buf
+ * @param filepath Target file path
+ * @return 0 on success, TSDB_CODE_OUT_OF_BUFFER if the path does not fit
+ */
+static int32_t taosBuildCfgTempPath(char *buf, int32_t bufLen, const char *filepath) {
+  static int32_t sTempSeq = 0;
+  int32_t        seq = atomic_add_fetch_32(&sTempSeq, 1);
+  int32_t        n = snprintf(buf, bufLen, "%s.tmp.%d.%d", filepath, taosGetPId(), seq);
+  if (n < 0 || n >= bufLen) {
+    // Leave buf empty so callers never remove a truncated or unrelated path.
+    if (bufLen > 0) {
+      buf[0] = '\0';
+    }
+    return TSDB_CODE_OUT_OF_BUFFER;
+  }
+  return 0;
+}
+
+/**
  * Write file with encryption header using atomic file replacement.
  *
  * This function writes data to a file with an encryption header at the beginning.
@@ -35,7 +65,7 @@
  * - Length of encrypted data
  *
  * Atomic file replacement strategy:
- * 1. Write to temporary file: filepath.tmp.timestamp
+ * 1. Write to a per-call temporary file: filepath.tmp.<pid>.<seq>
  * 2. Sync temporary file to disk
  * 3. Atomically rename temporary file to target filepath
  * 4. Remove old file if rename succeeds
@@ -53,7 +83,7 @@ int32_t taosWriteEncryptFileHeader(const char *filepath, int32_t algorithm, cons
   int32_t   code = 0;
   int32_t   lino = 0;
   TdFilePtr pFile = NULL;
-  char      tempFile[PATH_MAX] = {0};
+  char      tempFile[PATH_MAX + 64] = {0};
 
   if (filepath == NULL) {
     code = TSDB_CODE_INVALID_PARA;
@@ -81,7 +111,8 @@ int32_t taosWriteEncryptFileHeader(const char *filepath, int32_t algorithm, cons
   header.dataLen = dataLen;
 
   // Create temporary file for atomic write
-  snprintf(tempFile, sizeof(tempFile), "%s.tmp", filepath);
+  code = taosBuildCfgTempPath(tempFile, sizeof(tempFile), filepath);
+  TSDB_CHECK_CODE(code, lino, _exit);
 
   // Open temp file
   pFile = taosOpenFile(tempFile, TD_FILE_CREATE | TD_FILE_WRITE | TD_FILE_TRUNC);
@@ -239,10 +270,15 @@ bool taosIsEncryptedFile(const char *filepath, int32_t *algorithm) {
  * and writes it with an encryption header. Otherwise, it writes the file normally.
  *
  * Atomic file replacement strategy (same for both encrypted and plain files):
- * 1. Write to temporary file: filepath.tmp
+ * 1. Write to a per-call temporary file: filepath.tmp.<pid>.<seq>
  * 2. Sync temporary file to disk
  * 3. Atomically rename temporary file to target filepath
  * 4. Remove old file if rename succeeds
+ *
+ * The temporary file name is unique per call because the same config file can
+ * be rewritten concurrently (e.g. mnode.json while a mnode is created or the
+ * mnode role is switched). A shared temporary name lets one writer's cleanup
+ * delete the file another writer is about to rename.
  *
  * @param filepath Target file path
  * @param data Data buffer to write
@@ -253,7 +289,11 @@ int32_t taosWriteCfgFile(const char *filepath, const void *data, int32_t dataLen
   int32_t   code = 0;
   int32_t   lino = 0;
   TdFilePtr pFile = NULL;
-  char      tempFile[PATH_MAX] = {0};
+  // Only set when this call created its own temporary file (plaintext path).
+  // The encrypted path delegates the whole write to taosWriteEncryptFileHeader,
+  // which creates and cleans up its own temporary file; removing a path here
+  // could delete a different writer's in-flight temporary file.
+  char      tempFile[PATH_MAX + 64] = {0};
   char     *plainBuf = NULL;
   char     *encryptedBuf = NULL;
 
@@ -262,11 +302,12 @@ int32_t taosWriteCfgFile(const char *filepath, const void *data, int32_t dataLen
     TSDB_CHECK_CODE(code, lino, _exit);
   }
 
-  snprintf(tempFile, sizeof(tempFile), "%s.tmp", filepath);
-
   // Check if CFG_KEY encryption is enabled
   if (tsCfgKey[0] == '\0') {
     // No encryption, write file normally with atomic operation
+    code = taosBuildCfgTempPath(tempFile, sizeof(tempFile), filepath);
+    TSDB_CHECK_CODE(code, lino, _exit);
+
     pFile = taosOpenFile(tempFile, TD_FILE_CREATE | TD_FILE_WRITE | TD_FILE_TRUNC);
     if (pFile == NULL) {
       code = terrno;
