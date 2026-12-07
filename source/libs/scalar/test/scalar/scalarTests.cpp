@@ -5829,6 +5829,59 @@ TEST(ScalarFunctionTest, cosFunction_column) {
   scltDestroyDataBlock(pOutput);
 }
 
+TEST(ScalarFunctionTest, cotFunction_values_and_zero) {
+  SScalarParam *input = nullptr, *output = nullptr;
+  double values[] = {1.0, -1.0, 2.0};
+  ASSERT_EQ(scltMakeDataBlock(&input, TSDB_DATA_TYPE_DOUBLE, nullptr, 3, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeDataBlock(&output, TSDB_DATA_TYPE_DOUBLE, nullptr, 3, false), TSDB_CODE_SUCCESS);
+  for (int32_t row = 0; row < 3; ++row) {
+    ASSERT_EQ(colDataSetVal(input->columnData, row, (const char *)&values[row], false), TSDB_CODE_SUCCESS);
+  }
+  colDataSetNULL(input->columnData, 2);
+  ASSERT_EQ(cotFunction(input, 1, output), TSDB_CODE_SUCCESS);
+  ASSERT_NEAR(*(double *)colDataGetData(output->columnData, 0), 1.0 / tan(1.0), 1e-15);
+  ASSERT_NEAR(*(double *)colDataGetData(output->columnData, 1), -1.0 / tan(1.0), 1e-15);
+  ASSERT_TRUE(colDataIsNull_s(output->columnData, 2));
+  scltDestroyDataBlock(input);
+  scltDestroyDataBlock(output);
+
+  double columnValues[] = {1.0, 0.0};
+  ASSERT_EQ(scltMakeDataBlock(&input, TSDB_DATA_TYPE_DOUBLE, nullptr, 2, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeDataBlock(&output, TSDB_DATA_TYPE_DOUBLE, nullptr, 2, false), TSDB_CODE_SUCCESS);
+  for (int32_t row = 0; row < 2; ++row) {
+    ASSERT_EQ(colDataSetVal(input->columnData, row, (const char *)&columnValues[row], false), TSDB_CODE_SUCCESS);
+  }
+  ASSERT_EQ(cotFunction(input, 1, output), TSDB_CODE_OUT_OF_RANGE);
+  scltDestroyDataBlock(input);
+  scltDestroyDataBlock(output);
+
+  double zero = -0.0;
+  ASSERT_EQ(scltMakeDataBlock(&input, TSDB_DATA_TYPE_DOUBLE, &zero, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeDataBlock(&output, TSDB_DATA_TYPE_DOUBLE, nullptr, 1, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(cotFunction(input, 1, output), TSDB_CODE_OUT_OF_RANGE);
+  scltDestroyDataBlock(input);
+  scltDestroyDataBlock(output);
+}
+
+TEST(ScalarFunctionTest, cotFunction_integer_and_float) {
+  SScalarParam *input = nullptr, *output = nullptr;
+  int32_t integerValue = -1;
+  ASSERT_EQ(scltMakeDataBlock(&input, TSDB_DATA_TYPE_INT, &integerValue, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeDataBlock(&output, TSDB_DATA_TYPE_DOUBLE, nullptr, 1, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(cotFunction(input, 1, output), TSDB_CODE_SUCCESS);
+  ASSERT_NEAR(*(double *)colDataGetData(output->columnData, 0), -1.0 / tan(1.0), 1e-15);
+  scltDestroyDataBlock(input);
+  scltDestroyDataBlock(output);
+
+  float floatValue = 0.5f;
+  ASSERT_EQ(scltMakeDataBlock(&input, TSDB_DATA_TYPE_FLOAT, &floatValue, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeDataBlock(&output, TSDB_DATA_TYPE_DOUBLE, nullptr, 1, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(cotFunction(input, 1, output), TSDB_CODE_SUCCESS);
+  ASSERT_NEAR(*(double *)colDataGetData(output->columnData, 0), 1.0 / tan(0.5), 1e-15);
+  scltDestroyDataBlock(input);
+  scltDestroyDataBlock(output);
+}
+
 TEST(ScalarFunctionTest, tanFunction_constant) {
   SScalarParam *pInput, *pOutput;
   int32_t       code = TSDB_CODE_SUCCESS;
