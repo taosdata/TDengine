@@ -350,8 +350,12 @@ static int32_t tRowBuildTupleRow(SArray *aColVal, const SRowBuildScanInfo *sinfo
             *(int32_t *)(fixed + schema->columns[i].offset) = varlen - fixed - sinfo->tupleFixedSize;
             varlen += tPutU32v(varlen, colValArray[colValIndex].value.nData);
             if (colValArray[colValIndex].value.nData) {
-              (void)memcpy(varlen, colValArray[colValIndex].value.pData, colValArray[colValIndex].value.nData);
-              varlen += colValArray[colValIndex].value.nData;
+              // a blob cell of an already built row holds only the 8-byte sequence, the payload lives in the blob set
+              int32_t nCopy = (sinfo->hasBlob && IS_STR_DATA_BLOB(schema->columns[i].type))
+                                  ? BSE_SEQUECE_SIZE
+                                  : colValArray[colValIndex].value.nData;
+              (void)memcpy(varlen, colValArray[colValIndex].value.pData, nCopy);
+              varlen += nCopy;
             }
           } else {
             (void)memcpy(fixed + schema->columns[i].offset,
@@ -661,9 +665,12 @@ static int32_t tRowBuildKVRow(SArray *aColVal, const SRowBuildScanInfo *sinfo, c
             payloadSize += tPutI16v(payload + payloadSize, colValArray[colValIndex].cid);
             payloadSize += tPutU32v(payload + payloadSize, colValArray[colValIndex].value.nData);
             if (colValArray[colValIndex].value.nData > 0) {
-              (void)memcpy(payload + payloadSize, colValArray[colValIndex].value.pData,
-                           colValArray[colValIndex].value.nData);
-              payloadSize += colValArray[colValIndex].value.nData;
+              // a blob cell of an already built row holds only the 8-byte sequence
+              int32_t nCopy = (sinfo->hasBlob && IS_STR_DATA_BLOB(schema->columns[i].type))
+                                  ? BSE_SEQUECE_SIZE
+                                  : colValArray[colValIndex].value.nData;
+              (void)memcpy(payload + payloadSize, colValArray[colValIndex].value.pData, nCopy);
+              payloadSize += nCopy;
             }
           } else {
             payloadSize += tPutI16v(payload + payloadSize, colValArray[colValIndex].cid);

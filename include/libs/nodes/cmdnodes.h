@@ -334,6 +334,7 @@ typedef struct STableOptions {
   SValueNode* pKeepNode;
   int32_t     keep;
   int8_t      secureDelete;
+  int8_t      recordRecvTime;  // RECORD_RECV_TIME: 0 off (default on create), 1 on; ALTER uses -1 for "not specified"
 } STableOptions;
 
 typedef struct SColumnOptions {

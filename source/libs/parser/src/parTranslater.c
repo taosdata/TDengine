@@ -3469,6 +3469,24 @@ static int32_t findAndSetRealTableColumn(STranslateContext* pCxt, SColumnNode** 
 
   SRealTableNode*   pRealTable = (SRealTableNode*)pTable;
   const STableMeta* pMeta = pRealTable->pMeta;
+  // RECORD_RECV_TIME: the pseudo column _recv_time carries the reserved column id of the hidden column, which the
+  // table meta returned to clients does not list. Bind it with a synthetic schema when the table records the
+  // receive time, otherwise report an error instead of returning NULL.
+  if (TSDB_RECV_TIME_COL_ID == pCol->colId && 0 == strcmp(pCol->colName, "_recv_time")) {
+    if (!pMeta->recordRecvTime || TSDB_SYSTEM_TABLE == pMeta->tableType) {
+      return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_COLUMN,
+                                     "Table '%s' does not record the receive time (RECORD_RECV_TIME is off): _recv_time",
+                                     pTable->tableName);
+    }
+    SSchema recvSchema = {0};
+    recvSchema.type = TSDB_DATA_TYPE_TIMESTAMP;
+    recvSchema.bytes = tDataTypes[TSDB_DATA_TYPE_TIMESTAMP].bytes;
+    recvSchema.colId = TSDB_RECV_TIME_COL_ID;
+    tstrncpy(recvSchema.name, "_recv_time", TSDB_COL_NAME_LEN);
+    setColumnInfoBySchema(pRealTable, &recvSchema, -1, pCol, NULL);
+    *pFound = true;
+    return TSDB_CODE_SUCCESS;
+  }
   if (isInternalPrimaryKey(pCol) && !pRealTable->timeAlignRowOrder) {
     if (TSDB_SYSTEM_TABLE == pMeta->tableType) {
       return generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_COLUMN, pCol->colName);
@@ -24501,7 +24519,7 @@ static int32_t checkTableTagsSchema(STranslateContext* pCxt, SHashObj* pHash, SN
 }
 
 static int32_t checkTableColsSchema(STranslateContext* pCxt, SHashObj* pHash, int32_t ntags, SNodeList* pCols,
-                                    SNodeList* pRollupFuncs, bool calBytes, bool isVirtual) {
+                                    SNodeList* pRollupFuncs, bool calBytes, bool isVirtual, int32_t extraRowBytes) {
   int32_t ncols = LIST_LENGTH(pCols);
   int32_t maxCols = isVirtual ? TSDB_MAX_COLUMNS : TSDB_MAX_COLUMNS_NON_VIRTUAL;
   int32_t maxBytesPerRow = isVirtual ? TSDB_MAX_BYTES_PER_ROW_VIRTUAL : TSDB_MAX_BYTES_PER_ROW;
@@ -24584,7 +24602,8 @@ static int32_t checkTableColsSchema(STranslateContext* pCxt, SHashObj* pHash, in
     ++colIndex;
   }
 
-  if (TSDB_CODE_SUCCESS == code && rowSize > maxBytesPerRow) {
+  // extraRowBytes: the hidden RECORD_RECV_TIME column is not in pCols but takes row length
+  if (TSDB_CODE_SUCCESS == code && rowSize + extraRowBytes > maxBytesPerRow) {
     code = generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_ROW_LENGTH, maxBytesPerRow);
   }
 
@@ -24592,7 +24611,7 @@ static int32_t checkTableColsSchema(STranslateContext* pCxt, SHashObj* pHash, in
 }
 
 static int32_t checkTableSchemaImpl(STranslateContext* pCxt, SNodeList* pTags, SNodeList* pCols,
-                                    SNodeList* pRollupFuncs, bool calBytes, bool isVirtual) {
+                                    SNodeList* pRollupFuncs, bool calBytes, bool isVirtual, int32_t extraRowBytes) {
   SHashObj* pHash = taosHashInit(LIST_LENGTH(pTags) + LIST_LENGTH(pCols),
                                  taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false, HASH_NO_LOCK);
   if (NULL == pHash) {
@@ -24601,7 +24620,8 @@ static int32_t checkTableSchemaImpl(STranslateContext* pCxt, SNodeList* pTags, S
 
   int32_t code = checkTableTagsSchema(pCxt, pHash, pTags, calBytes);
   if (TSDB_CODE_SUCCESS == code) {
-    code = checkTableColsSchema(pCxt, pHash, LIST_LENGTH(pTags), pCols, pRollupFuncs, calBytes, isVirtual);
+    code = checkTableColsSchema(pCxt, pHash, LIST_LENGTH(pTags), pCols, pRollupFuncs, calBytes, isVirtual,
+                                extraRowBytes);
   }
 
   taosHashCleanup(pHash);
@@ -24609,12 +24629,14 @@ static int32_t checkTableSchemaImpl(STranslateContext* pCxt, SNodeList* pTags, S
 }
 
 static int32_t checkTableSchema(STranslateContext* pCxt, SCreateTableStmt* pStmt) {
+  int32_t extraRowBytes =
+      (!pStmt->pOptions->virtualStb && pStmt->pOptions->recordRecvTime == RECV_TIME_ON) ? TSDB_RECV_TIME_COL_BYTES : 0;
   return checkTableSchemaImpl(pCxt, pStmt->pTags, pStmt->pCols, pStmt->pOptions->pRollupFuncs, true,
-                              pStmt->pOptions->virtualStb);
+                              pStmt->pOptions->virtualStb, extraRowBytes);
 }
 
 static int32_t checkVTableSchema(STranslateContext* pCxt, SCreateVTableStmt* pStmt) {
-  return checkTableSchemaImpl(pCxt, NULL, pStmt->pCols, NULL, true, true);
+  return checkTableSchemaImpl(pCxt, NULL, pStmt->pCols, NULL, true, true, 0);
 }
 
 static int32_t getTableDelayOrWatermarkOption(STranslateContext* pCxt, const char* pName, int64_t minVal,
@@ -25248,6 +25270,12 @@ static int32_t buildCreateStbReq(STranslateContext* pCxt, SCreateTableStmt* pStm
   if (TSDB_CODE_SUCCESS == code) {
     pReq->virtualStb = pStmt->pOptions->virtualStb;
     pReq->secureDelete = pStmt->pOptions->secureDelete;
+    pReq->recordRecvTime = pStmt->pOptions->recordRecvTime;
+    if (pReq->virtualStb && pReq->recordRecvTime == RECV_TIME_ON) {
+      // a virtual super table does not support RECORD_RECV_TIME 1
+      code = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_TABLE_OPTION,
+                                     "RECORD_RECV_TIME is not supported on a virtual super table");
+    }
     pReq->txnId = pCxt->pParseCxt->txnId;
   }
   return code;
@@ -25388,6 +25416,8 @@ static int32_t buildAlterSuperTableReq(STranslateContext* pCxt, SAlterTableStmt*
     } else {
       pAlterReq->securityLevel = -1;
     }
+
+    pAlterReq->recordRecvTime = pStmt->pOptions->recordRecvTime;  // -1 if not specified
 
     return TSDB_CODE_SUCCESS;
   }
@@ -25648,7 +25678,7 @@ static int32_t checkAlterSuperTableBySchema(STranslateContext* pCxt, SAlterTable
         return generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_VAR_COLUMN_LEN);
       }
 
-      if (pTableMeta->tableInfo.rowSize + calcTypeBytes(pStmt->dataType) - pSchema->bytes > maxBytesPerRow) {
+      if (pTableMeta->tableInfo.rowSize + (pTableMeta->recordRecvTime ? TSDB_RECV_TIME_COL_BYTES : 0) + calcTypeBytes(pStmt->dataType) - pSchema->bytes > maxBytesPerRow) {
         return generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_ROW_LENGTH, maxBytesPerRow);
       }
     }
@@ -25676,7 +25706,7 @@ static int32_t checkAlterSuperTableBySchema(STranslateContext* pCxt, SAlterTable
       return generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_VAR_COLUMN_LEN);
     }
 
-    if (pTableMeta->tableInfo.rowSize + calcTypeBytes(pStmt->dataType) > maxBytesPerRow) {
+    if (pTableMeta->tableInfo.rowSize + (pTableMeta->recordRecvTime ? TSDB_RECV_TIME_COL_BYTES : 0) + calcTypeBytes(pStmt->dataType) > maxBytesPerRow) {
       return generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_ROW_LENGTH, maxBytesPerRow);
     }
   }
@@ -29783,7 +29813,7 @@ static int32_t createStreamReqBuildOutTable(STranslateContext* pCxt, SCreateStre
     PAR_ERR_JRET(code);
   }
 
-  PAR_ERR_JRET(checkTableSchemaImpl(pCxt, pStmt->pTags, pStmt->pCols, NULL, false, false));
+  PAR_ERR_JRET(checkTableSchemaImpl(pCxt, pStmt->pTags, pStmt->pCols, NULL, false, false, 0));
   if (pReq->outTblType == TSDB_SUPER_TABLE) {
     PAR_ERR_JRET(streamTagDefNodeToField(pStmt->pTags, &pReq->outTags,
                                          false));  // tag bytes has been calculated in createStreamReqSetDefaultTag
@@ -41317,6 +41347,7 @@ static int32_t buildNormalTableBatchReq(STranslateContext* pCxt, const SCreateTa
   }
   SNode*   pCol;
   col_id_t index = 0;
+  req.recordRecvTime = pStmt->pOptions->recordRecvTime;
   int32_t  code = tInitDefaultSColCmprWrapperByCols(&req.colCmpr, req.ntb.schemaRow.nCols);
   if (TSDB_CODE_SUCCESS != code) {
     tdDestroySVCreateTbReq(&req);
@@ -43597,7 +43628,7 @@ static int32_t buildAddColReq(STranslateContext* pCxt, SAlterTableStmt* pStmt, S
     return generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_TOO_MANY_COLUMNS);
   }
 
-  if (pTableMeta->tableInfo.rowSize + calcTypeBytes(pStmt->dataType) > maxBytesPerRow) {
+  if (pTableMeta->tableInfo.rowSize + (pTableMeta->recordRecvTime ? TSDB_RECV_TIME_COL_BYTES : 0) + calcTypeBytes(pStmt->dataType) > maxBytesPerRow) {
     return generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_ROW_LENGTH, maxBytesPerRow);
   }
 
@@ -43813,7 +43844,7 @@ static int32_t buildUpdateColReq(STranslateContext* pCxt, SAlterTableStmt* pStmt
       (TSDB_VIRTUAL_NORMAL_TABLE == pTableMeta->tableType || TSDB_VIRTUAL_CHILD_TABLE == pTableMeta->tableType)
           ? TSDB_MAX_BYTES_PER_ROW_VIRTUAL
           : TSDB_MAX_BYTES_PER_ROW;
-  if (pTableMeta->tableInfo.rowSize + pReq->colModBytes - pSchema->bytes > maxBytesPerRow) {
+  if (pTableMeta->tableInfo.rowSize + (pTableMeta->recordRecvTime ? TSDB_RECV_TIME_COL_BYTES : 0) + pReq->colModBytes - pSchema->bytes > maxBytesPerRow) {
     return generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_ROW_LENGTH, maxBytesPerRow);
   }
 
@@ -43948,8 +43979,23 @@ static int32_t buildRenameTagReq(STranslateContext* pCxt, SAlterTableStmt* pStmt
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t buildUpdateOptionsReq(STranslateContext* pCxt, SAlterTableStmt* pStmt, SVAlterTbReq* pReq) {
+static int32_t buildUpdateOptionsReq(STranslateContext* pCxt, SAlterTableStmt* pStmt, STableMeta* pTableMeta,
+                                     SVAlterTbReq* pReq) {
   int32_t code = TSDB_CODE_SUCCESS;
+
+  // RECORD_RECV_TIME: -1 means not specified in this ALTER. Child tables follow their super table,
+  // virtual tables do not support the option.
+  pReq->recordRecvTime = pStmt->pOptions->recordRecvTime;
+  if (-1 != pReq->recordRecvTime) {
+    if (isVirtualTable(pTableMeta)) {
+      return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_TABLE_OPTION,
+                                     "RECORD_RECV_TIME is not supported on a virtual table");
+    }
+    if (TSDB_CHILD_TABLE == pTableMeta->tableType) {
+      return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_TABLE_OPTION,
+                                     "RECORD_RECV_TIME cannot be set on a child table, it follows its super table");
+    }
+  }
 
   if (-1 != pStmt->pOptions->ttl) {
     pReq->updateTTL = true;
@@ -44581,7 +44627,7 @@ static int32_t buildAlterTbReqImpl(STranslateContext* pCxt, SAlterTableStmt* pSt
     case TSDB_ALTER_TABLE_UPDATE_COLUMN_BYTES:
       return buildUpdateColReq(pCxt, pStmt, pTableMeta, pReq);
     case TSDB_ALTER_TABLE_UPDATE_OPTIONS:
-      return buildUpdateOptionsReq(pCxt, pStmt, pReq);
+      return buildUpdateOptionsReq(pCxt, pStmt, pTableMeta, pReq);
     case TSDB_ALTER_TABLE_UPDATE_COLUMN_NAME:
       return buildRenameColReq(pCxt, pStmt, pTableMeta, pReq);
     case TSDB_ALTER_TABLE_UPDATE_COLUMN_COMPRESS:

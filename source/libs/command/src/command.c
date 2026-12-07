@@ -1413,6 +1413,14 @@ static int32_t appendTableOptions(char* buf, int32_t bufSize, int32_t* len, SDbC
 
   if (TSDB_SUPER_TABLE == pCfg->tableType) {
     APPEND_OPTION(" SECURE_DELETE %d", pCfg->secureDelete);
+    // super table level RECORD_RECV_TIME is always emitted: 0 off, 1 on
+    if (!pCfg->virtualStb) {
+      APPEND_OPTION(" RECORD_RECV_TIME %d", (int32_t)pCfg->recordRecvTime);
+    }
+  } else if (TSDB_NORMAL_TABLE == pCfg->tableType && pCfg->recordRecvTime == RECV_TIME_ON) {
+    // the vnode does not store the table level value of a normal table, it only reports whether the hidden column
+    // exists (RECV_TIME_ON), so emit the option only when it is on to keep the output replayable
+    APPEND_OPTION(" RECORD_RECV_TIME 1");
   }
 #undef APPEND_OPTION
   return TSDB_CODE_SUCCESS;

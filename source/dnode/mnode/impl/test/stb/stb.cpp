@@ -12,6 +12,8 @@
 #include "sut.h"
 #include "tcompression.h"
 #include "tcol.h"
+#include "mndDef.h"
+#include "mndStb.h"
 
 class MndTestStb : public ::testing::Test {
  protected:
@@ -1321,3 +1323,119 @@ TEST_F(MndTestStb, 12_Alter_Stb_ModifyColumnCompress) {
     rpcFreeCont(pRsp->pCont);
   }
 }
+
+// ---- col id budget of ADD COLUMN / ADD TAG (no server needed) ----
+// Column and tag ids of a super table come from one ever-growing counter (nextColId) and are never reused. The hidden
+// receive-time column owns the fixed id TSDB_RECV_TIME_COL_ID (INT16_MAX - 1), so ADD COLUMN / ADD TAG must stop handing
+// out ids before that value, with or without the hidden column. The counter is set directly on the object, so no
+// ADD/DROP loop is needed to burn ids.
+namespace {
+
+void setName(char* dst, const char* src) { tstrncpy(dst, src, TSDB_COL_NAME_LEN); }
+
+// ts + c1 (+ the hidden column), one tag, nextColId as given
+struct StbFixture {
+  SStbObj stb = {};
+
+  StbFixture(int32_t nextColId, bool withRecvCol) {
+    tstrncpy(stb.name, "1.db.stb", sizeof(stb.name));
+    stb.nextColId = nextColId;
+    stb.numOfColumns = withRecvCol ? 3 : 2;
+    stb.numOfTags = 1;
+    stb.pColumns = (SSchema*)taosMemoryCalloc(stb.numOfColumns, sizeof(SSchema));
+    stb.pCmpr = (SColCmpr*)taosMemoryCalloc(stb.numOfColumns, sizeof(SColCmpr));
+    stb.pTags = (SSchema*)taosMemoryCalloc(1, sizeof(SSchema));
+    stb.pColumns[0] = {TSDB_DATA_TYPE_TIMESTAMP, 0, 1, 8, ""};
+    setName(stb.pColumns[0].name, "ts");
+    stb.pColumns[1] = {TSDB_DATA_TYPE_INT, 0, 2, 4, ""};
+    setName(stb.pColumns[1].name, "c1");
+    if (withRecvCol) {
+      stb.pColumns[2] = {TSDB_DATA_TYPE_TIMESTAMP, 0, TSDB_RECV_TIME_COL_ID, 8, ""};
+      setName(stb.pColumns[2].name, "__taos_recv_time_col");
+    }
+    for (int32_t i = 0; i < stb.numOfColumns; ++i) stb.pCmpr[i].id = stb.pColumns[i].colId;
+    stb.pTags[0] = {TSDB_DATA_TYPE_INT, 0, 3, 4, ""};
+    setName(stb.pTags[0].name, "t1");
+  }
+
+  ~StbFixture() {
+    taosMemoryFree(stb.pColumns);
+    taosMemoryFree(stb.pCmpr);
+    taosMemoryFree(stb.pTags);
+  }
+};
+
+// frees what mndAllocStbSchemas gave the working copy
+void freeNew(SStbObj* pNew) {
+  taosMemoryFreeClear(pNew->pColumns);
+  taosMemoryFreeClear(pNew->pCmpr);
+  taosMemoryFreeClear(pNew->pTags);
+  taosMemoryFreeClear(pNew->pExtSchemas);
+}
+
+int32_t addColumn(const StbFixture& f, const char* name, SStbObj* pNew) {
+  SMAlterStbReq req = {};
+  req.numOfFields = 1;
+  req.pFields = taosArrayInit(1, sizeof(SField));
+  SField field = {};
+  field.type = TSDB_DATA_TYPE_INT;
+  field.bytes = 4;
+  setName(field.name, name);
+  taosArrayPush(req.pFields, &field);
+  *pNew = f.stb;
+  int32_t code = mndAddSuperTableColumn(&f.stb, pNew, &req, 1, 0);
+  taosArrayDestroy(req.pFields);
+  return code;
+}
+
+int32_t addTag(const StbFixture& f, const char* name, SStbObj* pNew) {
+  SArray* pFields = taosArrayInit(1, sizeof(SField));
+  SField  field = {};
+  field.type = TSDB_DATA_TYPE_INT;
+  field.bytes = 4;
+  setName(field.name, name);
+  taosArrayPush(pFields, &field);
+  *pNew = f.stb;
+  int32_t code = mndAddSuperTableTag(&f.stb, pNew, pFields, 1);
+  taosArrayDestroy(pFields);
+  return code;
+}
+
+}  // namespace
+
+class MndStbColId : public ::testing::TestWithParam<bool> {};
+
+// the last id below the hidden column id is still handed out, and the id is not the hidden one
+TEST_P(MndStbColId, LastIdBelowRecvTimeColIdIsAccepted) {
+  StbFixture f(TSDB_RECV_TIME_COL_ID - 2, GetParam());
+  SStbObj    n = {};
+  ASSERT_EQ(0, addColumn(f, "c_last", &n));
+  EXPECT_EQ(TSDB_RECV_TIME_COL_ID - 2, n.pColumns[f.stb.numOfColumns - (GetParam() ? 1 : 0)].colId);
+  EXPECT_EQ(TSDB_RECV_TIME_COL_ID - 1, n.nextColId);
+  if (GetParam()) EXPECT_EQ(TSDB_RECV_TIME_COL_ID, n.pColumns[n.numOfColumns - 1].colId);  // hidden column still last
+  freeNew(&n);
+
+  SStbObj t = {};
+  ASSERT_EQ(0, addTag(f, "t_last", &t));
+  EXPECT_EQ(TSDB_RECV_TIME_COL_ID - 2, t.pTags[1].colId);
+  freeNew(&t);
+}
+
+// once the counter reaches the hidden column id, neither a column nor a tag may be added
+TEST_P(MndStbColId, IdReachingRecvTimeColIdIsRejected) {
+  // a plain array instead of a braced-init-list: MSVC cannot deduce auto&&/initializer_list
+  // element type here, and INT16_MAX may resolve to a narrower type on Windows.
+  const int32_t nextIds[] = {(int32_t)(TSDB_RECV_TIME_COL_ID - 1), (int32_t)TSDB_RECV_TIME_COL_ID,
+                             (int32_t)(TSDB_RECV_TIME_COL_ID + 1), (int32_t)INT16_MAX};
+  for (int32_t next : nextIds) {
+    StbFixture f(next, GetParam());
+    SStbObj    n = {};
+    EXPECT_NE(0, addColumn(f, "c_over", &n)) << "nextColId " << next;
+    freeNew(&n);
+    SStbObj t = {};
+    EXPECT_NE(0, addTag(f, "t_over", &t)) << "nextColId " << next;
+    freeNew(&t);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(WithAndWithoutRecvCol, MndStbColId, ::testing::Bool());
