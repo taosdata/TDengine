@@ -263,6 +263,7 @@ int32_t qResetStreamDimensionScan(qTaskInfo_t task, SReadHandle* handle, EQueryT
 // End a retained task's dimension preparation before retiring its batch runtime.
 int32_t qClearStreamDimensionPreparation(qTaskInfo_t task);
 bool    qNeedReset(qTaskInfo_t pInfo);
+bool    qReleaseStreamReaderParams(qTaskInfo_t task);
 
 /**
  * Create the exec task for queue mode

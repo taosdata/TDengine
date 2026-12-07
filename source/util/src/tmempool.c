@@ -915,6 +915,9 @@ void mpLogStat(SMemPool* pPool, SMPSession* pSession, EMPStatLogItem item, SMPSt
       if (MP_GET_FLAG(gMPMgmt.ctrl.statFlags, MP_LOG_FLAG_ALL_MEM)) {
         mpLogDetailStat(&pPool->stat.statDetail, item, pInput);
       }
+      if (item == E_MP_STAT_LOG_MEM_REALLOC && MP_GET_FLAG(pInput->procFlags, MP_STAT_PROC_FLAG_RES_FAIL)) {
+        break;
+      }
       if (pSession && MP_GET_FLAG(pSession->ctrl.statFlags, MP_LOG_FLAG_ALL_POS)) {
         taosSaveDisableMemPoolUsage(enablePool, randErr);
         mpLogPosStat(&pSession->stat.posStat, item, pInput, true);
@@ -1355,10 +1358,10 @@ void *taosMemPoolRealloc(void* poolHandle, void* session, void *ptr, int64_t siz
 
   code = mpRealloc(pPool, pSession, &input.pMem, &input.size, &input.origSize);
 
-  if (NULL != input.pMem) {
+  if (TSDB_CODE_SUCCESS == code && NULL != input.pMem) {
     MP_SET_FLAG(input.procFlags, MP_STAT_PROC_FLAG_RES_SUCC);
     mpLogStat(pPool, pSession, E_MP_STAT_LOG_MEM_REALLOC, &input);
-  } else if (0 == size){
+  } else if (TSDB_CODE_SUCCESS == code && 0 == size){
     input.pMem = input.pOrigMem;
     input.pOrigMem = NULL;
     input.size = input.origSize;
@@ -1369,12 +1372,6 @@ void *taosMemPoolRealloc(void* poolHandle, void* session, void *ptr, int64_t siz
     MP_SET_FLAG(input.procFlags, MP_STAT_PROC_FLAG_RES_FAIL);
     mpLogStat(pPool, pSession, E_MP_STAT_LOG_MEM_REALLOC, &input);
 
-    input.pMem = input.pOrigMem;
-    input.pOrigMem = NULL;
-    input.size = input.origSize;
-    input.procFlags = MP_STAT_PROC_FLAG_EXEC;
-    MP_SET_FLAG(input.procFlags, MP_STAT_PROC_FLAG_RES_SUCC);
-    mpLogStat(pPool, pSession, E_MP_STAT_LOG_MEM_FREE, &input);
     input.pMem = NULL;
   }
 

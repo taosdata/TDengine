@@ -8608,6 +8608,7 @@ static int32_t vnodeProcessStreamFetchMsg(SVnode* pVnode, SRpcMsg* pMsg, SQueueI
   SStreamTriggerReaderCalcInfo  retired = {0};
   SStreamReaderFetchState       candidate = {0};
   SStreamTriggerReaderCalcInfo* sStreamReaderCalcInfo = NULL;
+  SStreamTriggerReaderCalcInfo* pFetchOwner = NULL;
   SStreamReaderTask*            pReaderTask = NULL;
   SArray*                       calcInfoList = NULL;
 
@@ -8622,6 +8623,14 @@ static int32_t vnodeProcessStreamFetchMsg(SVnode* pVnode, SRpcMsg* pMsg, SQueueI
   STREAM_CHECK_CONDITION_GOTO(req.execId < 0, TSDB_CODE_INVALID_PARA);
   sStreamReaderCalcInfo = taosArrayGetP(calcInfoList, req.execId);
   STREAM_CHECK_NULL_GOTO(sStreamReaderCalcInfo, terrno);
+  if (atomic_val_compare_exchange_8(&sStreamReaderCalcInfo->fetchInProgress, 0, 1) != 0) {
+    pReaderTask = (SStreamReaderTask*)sStreamReaderCalcInfo->pTask;
+    qDestroyOperatorParam(req.pOpParam);
+    req.pOpParam = NULL;
+    sStreamReaderCalcInfo = NULL;
+    STREAM_CHECK_RET_GOTO(TSDB_CODE_QRY_IN_EXEC);
+  }
+  pFetchOwner = sStreamReaderCalcInfo;
   bool readerFetch = req.pStRtFuncInfo->isMultiGroupCalc && req.pOpParam == NULL &&
                      (req.readerDimensionBatch || req.pStRtFuncInfo->curGrpRead != NULL);
   bool continuation =
@@ -8684,6 +8693,8 @@ static int32_t vnodeProcessStreamFetchMsg(SVnode* pVnode, SRpcMsg* pMsg, SQueueI
       sStreamReaderCalcInfo->readerGroupModeSet = true;
       sStreamReaderCalcInfo->readerGroupRequested = true;
       sStreamReaderCalcInfo->readerGroupAccepted = true;
+      sStreamReaderCalcInfo->readerParamsReleased = false;
+      sStreamReaderCalcInfo->readerHasPendingOutput = false;
       STREAM_CHECK_RET_GOTO(vnodeInstallDimensionBatch(sStreamReaderCalcInfo, &req));
     }
     sStreamReaderCalcInfo->rtInfo.execId = req.execId;
@@ -8702,10 +8713,12 @@ static int32_t vnodeProcessStreamFetchMsg(SVnode* pVnode, SRpcMsg* pMsg, SQueueI
 
   if (!req.reset) {
     STREAM_CHECK_RET_GOTO(stReaderSetGroupOutputMode(sStreamReaderCalcInfo, &req));
+    if (stReaderCanSkipReleasedParams(sStreamReaderCalcInfo, &req)) goto end;
   }
 
   if (req.reset) {
     stReaderClearDimensionBatch(sStreamReaderCalcInfo);
+    sStreamReaderCalcInfo->readerHasPendingOutput = false;
     if (readerFetch) stReaderCaptureFetchState(&candidate, &req, TD_VID(pVnode));
     stReaderInvalidateFetchState(sStreamReaderCalcInfo);
     sStreamReaderCalcInfo->fetchState.enabled = candidate.enabled;
@@ -8770,6 +8783,7 @@ static int32_t vnodeProcessStreamFetchMsg(SVnode* pVnode, SRpcMsg* pMsg, SQueueI
                                     prev->curIdx == next->curIdx && prev->groupId == next->groupId;
     }
     TSWAP(sStreamReaderCalcInfo->rtInfo.funcInfo, *req.pStRtFuncInfo);
+    sStreamReaderCalcInfo->readerParamsReleased = false;
     sStreamReaderCalcInfo->rtInfo.funcInfo.hasPlaceHolder = sStreamReaderCalcInfo->hasPlaceHolder;
     handle.streamRtInfo = &sStreamReaderCalcInfo->rtInfo;
 
@@ -8821,6 +8835,7 @@ static int32_t vnodeProcessStreamFetchMsg(SVnode* pVnode, SRpcMsg* pMsg, SQueueI
   setTaskScalarExtraInfo(sStreamReaderCalcInfo->pTaskInfo);
   code = qExecTaskOpt(sStreamReaderCalcInfo->pTaskInfo, pResList, &ts, &hasNext, NULL, req.pOpParam != NULL);
   STREAM_CHECK_RET_GOTO(code);
+  stReaderRecordFetchResult(sStreamReaderCalcInfo, hasNext);
 
   for(size_t i = 0; i < taosArrayGetSize(pResList); i++){
     SSDataBlock* pBlock = taosArrayGetP(pResList, i);
@@ -8852,6 +8867,14 @@ end: {
   if (fetchStateTouched && !preparationClearOwnerRejected && (code != TSDB_CODE_SUCCESS || !hasNext)) {
     if (!dimensionResults) qFinishReaderGroupRead(sStreamReaderCalcInfo->pTaskInfo);
     stReaderInvalidateFetchState(sStreamReaderCalcInfo);
+  }
+  if (fetchStateTouched && !dimensionResults && code == TSDB_CODE_SUCCESS && !hasNext &&
+      !sStreamReaderCalcInfo->rtInfo.funcInfo.isMultiGroupCalc &&
+      sStreamReaderCalcInfo->rtInfo.funcInfo.pStreamPesudoFuncVals != NULL &&
+      qReleaseStreamReaderParams(sStreamReaderCalcInfo->pTaskInfo)) {
+    sStreamReaderCalcInfo->readerParamsReleased = true;
+    SSTriggerCalcParam* pTmp = taosArrayGet(sStreamReaderCalcInfo->tmpRtFuncInfo.pStreamPesudoFuncVals, 0);
+    if (pTmp != NULL) memset(pTmp, 0, sizeof(*pTmp));
   }
   taosArrayDestroy(readRanges);
   if (dimensionResults && code != TSDB_CODE_SUCCESS && !preparationClearOwnerRejected) {
@@ -8890,6 +8913,7 @@ end: {
       stError("vgId:%d %s failed, code:%d - %s", TD_VID(pVnode), __func__, code, tstrerror(code));
     }
   }
+  if (pFetchOwner != NULL) atomic_store_8(&pFetchOwner->fetchInProgress, 0);
   streamReleaseTask(taskAddr);
   tmsgSendRsp(&rsp);
   return code;

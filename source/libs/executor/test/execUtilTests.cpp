@@ -35,6 +35,10 @@
 #include <tuple>
 #include <vector>
 
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
+
 #include "../../test/scopedTempDir.h"
 #include "../../function/inc/builtinsimpl.h"
 #include "dataSinkMgt.h"
@@ -3607,6 +3611,11 @@ extern "C" void handleRemoteValueRes(SScalarFetchParam*, STaskSubJobCtx*, SRetri
 extern "C" void handleRemoteValueListRes(SScalarFetchParam*, STaskSubJobCtx*, SRetrieveTableRsp*, bool*);
 extern "C" void handleRemoteZeroRowsRes(SScalarFetchParam*, STaskSubJobCtx*, SRetrieveTableRsp*, bool*);
 extern "C" void handleRemoteTableRes(SScalarFetchParam*, STaskSubJobCtx*, SRetrieveTableRsp*, bool*);
+extern "C" int32_t extWinTestProbeResultRows(bool aggregateMode, int32_t rowSizeBytes, int32_t rowCount,
+                                              int32_t *pChunkRows,
+                                              int64_t *pAllocatedBefore, int64_t *pAllocatedAfter, bool *pFirstRetained);
+extern "C" int32_t extWinTestProbeResultRowsReallocFailure(bool *pTablePreserved);
+extern "C" int32_t extWinTestProbeResultRowCtxRelease(bool atEof, int32_t *pCleanupCalls, bool *pContextUnbound);
 extern "C" int32_t   extWinTestGetMergeAlignedAggBufferState(SOperatorInfo *pOperator, int32_t *pPageCount,
                                                              int32_t *pCurrentPageId, int32_t *pCurrentPageUsed);
 extern "C" int32_t   extWinTestConfigureBroadcastBenchmark(SOperatorInfo *pOperator, bool legacy);
@@ -13685,6 +13694,82 @@ class ExternalWindowOperatorTest : public ::testing::Test {
 
   Stub stub;
 };
+
+TEST_F(ExternalWindowOperatorTest, ResultRowChunksIndexAcrossBoundaryAndReleaseOversizedFirstChunk) {
+  int32_t chunkRows = 0;
+  int64_t allocatedBefore = 0;
+  int64_t allocatedAfter = 0;
+  bool firstRetained = false;
+
+  ASSERT_EQ(extWinTestProbeResultRows(true, 8192, 0, &chunkRows, &allocatedBefore, &allocatedAfter, &firstRetained),
+            TSDB_CODE_SUCCESS);
+  EXPECT_EQ(chunkRows, 512);
+  EXPECT_EQ(allocatedBefore, 0);
+  EXPECT_EQ(allocatedAfter, 0);
+  EXPECT_FALSE(firstRetained);
+
+  ASSERT_EQ(extWinTestProbeResultRows(true, 256, 1, &chunkRows, &allocatedBefore, &allocatedAfter, &firstRetained),
+            TSDB_CODE_SUCCESS);
+  EXPECT_EQ(chunkRows, 4096);
+  EXPECT_EQ(allocatedBefore, 4096);
+  EXPECT_EQ(allocatedAfter, 4096);
+  EXPECT_TRUE(firstRetained);
+
+  ASSERT_EQ(extWinTestProbeResultRows(true, 8192, 513, &chunkRows, &allocatedBefore, &allocatedAfter, &firstRetained),
+            TSDB_CODE_SUCCESS);
+  EXPECT_EQ(chunkRows, 512);
+  EXPECT_EQ(allocatedBefore, 1024);
+  EXPECT_EQ(allocatedAfter, 1024);
+  EXPECT_TRUE(firstRetained);
+
+  ASSERT_EQ(extWinTestProbeResultRows(true, 9 * 1024 * 1024, 1, &chunkRows, &allocatedBefore, &allocatedAfter,
+                                      &firstRetained), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(chunkRows, 1);
+  EXPECT_EQ(allocatedBefore, 1);
+  EXPECT_EQ(allocatedAfter, 0);
+  EXPECT_FALSE(firstRetained);
+}
+
+TEST_F(ExternalWindowOperatorTest, IndefiniteRowsKeepOriginalChunkCapacity) {
+  int32_t chunkRows = 0;
+  int64_t allocatedBefore = 0;
+  int64_t allocatedAfter = 0;
+  bool firstRetained = false;
+  ASSERT_EQ(extWinTestProbeResultRows(false, 8192, 1, &chunkRows, &allocatedBefore, &allocatedAfter, &firstRetained),
+            TSDB_CODE_SUCCESS);
+  EXPECT_EQ(chunkRows, 4096);
+  EXPECT_EQ(allocatedBefore, 4096);
+  EXPECT_EQ(allocatedAfter, 4096);
+  EXPECT_TRUE(firstRetained);
+
+  ASSERT_EQ(extWinTestProbeResultRows(false, 32 * 1024, 1, &chunkRows, &allocatedBefore, &allocatedAfter,
+                                      &firstRetained), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(chunkRows, 2048);
+  EXPECT_EQ(allocatedBefore, 2048);
+  EXPECT_EQ(allocatedAfter, 2048);
+  EXPECT_TRUE(firstRetained);
+}
+
+TEST_F(ExternalWindowOperatorTest, ResultRowReleaseUnbindsFunctionContext) {
+  for (bool atEof : {false, true}) {
+    int32_t cleanupCalls = 0;
+    bool contextUnbound = false;
+    ASSERT_EQ(extWinTestProbeResultRowCtxRelease(atEof, &cleanupCalls, &contextUnbound), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(cleanupCalls, 1);
+    EXPECT_TRUE(contextUnbound);
+  }
+}
+
+TEST_F(ExternalWindowOperatorTest, FailedChunkTableGrowthKeepsOriginalAllocation) {
+  bool tablePreserved = false;
+  Stub allocationStub;
+  allocationStub.set(taosMemRealloc, +[](void *, int64_t) -> void * {
+    terrno = TSDB_CODE_OUT_OF_MEMORY;
+    return nullptr;
+  });
+  EXPECT_EQ(extWinTestProbeResultRowsReallocFailure(&tablePreserved), TSDB_CODE_OUT_OF_MEMORY);
+  EXPECT_TRUE(tablePreserved);
+}
 
 TEST_F(ExternalWindowOperatorTest, ReaderAggregatePublishesBeforeAccessingUnfinishedNextGroup) {
   stub.set(qExchangeRequestReaderGroupOutput, externalWindowRequestReaderGroups);
@@ -29757,6 +29842,9 @@ int                  fetchReceiveAdmissionCalls = 0;
 int                  fetchReceiveBindingCalls = 0;
 int                  fetchReceiveNextTaskId = 0;
 int                  fetchReceiveDestroyCalls = 0;
+int                  fetchReceiveStatsCalls = 0;
+int32_t              fetchReceiveStatsCode = 0;
+int                  fetchReceiveParamDestroyCalls = 0;
 std::array<int, 4>   fetchReceiveSlotExecCalls = {};
 
 struct FetchReceiveLifetimeProbe {
@@ -29831,7 +29919,16 @@ int32_t fetchReceiveExec(qTaskInfo_t task, SArray *blocks, uint64_t *, bool *mor
   if (fetchReceiveBlock != nullptr) taosArrayPush(blocks, &fetchReceiveBlock);
   return 0;
 }
-void    fetchReceiveStats(SStreamReaderTask *, const SStreamReaderResponseStats *, int32_t, int64_t, int64_t) {}
+void fetchReceiveStats(SStreamReaderTask *, const SStreamReaderResponseStats *, int32_t code, int64_t, int64_t) {
+  ++fetchReceiveStatsCalls;
+  fetchReceiveStatsCode = code;
+}
+void fetchReceiveDestroyParam(SOperatorParam *param) {
+  ++fetchReceiveParamDestroyCalls;
+  forwardingProbe->reset(qDestroyOperatorParam);
+  qDestroyOperatorParam(param);
+  forwardingProbe->set(qDestroyOperatorParam, fetchReceiveDestroyParam);
+}
 int32_t fetchReceiveSend(SRpcMsg *response) {
   fetchReceiveResponseCode = response->code;
   fetchReceiveResponse.clear();
@@ -30371,6 +30468,9 @@ class StreamReaderFetchReceiveTest : public StreamRunnerContextSendTest {
     fetchReceiveAdmissionCalls = fetchReceiveBindingCalls = 0;
     fetchReceiveNextTaskId = 0;
     fetchReceiveDestroyCalls = 0;
+    fetchReceiveStatsCalls = 0;
+    fetchReceiveStatsCode = 0;
+    fetchReceiveParamDestroyCalls = 0;
     fetchReceiveSlotExecCalls.fill(0);
     fetchReceiveLifetime = {};
     probe.set(qStreamGetReaderInfo, fetchReceiveLookup);
@@ -32228,6 +32328,24 @@ class StreamReaderDynamicFetchTest : public StreamReaderFetchReceiveTest {
   SExecTaskInfo scanTask = {};
 };
 
+TEST_F(StreamReaderDynamicFetchTest, BusySlotReleasesDecodedDynamicParameterAndRecordsFailure) {
+  ASSERT_EQ(exchangeTestSendReaderFetch(owner, 0), 0);
+  ASSERT_EQ(forwardingMessages.size(), 1);
+  CheckWire(0, true);
+  probe.set(qDestroyOperatorParam, fetchReceiveDestroyParam);
+  atomic_store_8(&calc.fetchInProgress, 1);
+  EXPECT_EQ(Receive(0), TSDB_CODE_QRY_IN_EXEC);
+  EXPECT_EQ(fetchReceiveResponseCode, TSDB_CODE_QRY_IN_EXEC);
+  EXPECT_EQ(fetchReceiveParamDestroyCalls, 1);
+  EXPECT_EQ(fetchReceiveStatsCalls, 1);
+  EXPECT_EQ(fetchReceiveStatsCode, TSDB_CODE_QRY_IN_EXEC);
+  EXPECT_EQ(fetchReceiveExecCalls, 0);
+  EXPECT_EQ(scanTask.pOpParam, nullptr);
+  EXPECT_EQ(atomic_load_8(&calc.fetchInProgress), 1);
+  atomic_store_8(&calc.fetchInProgress, 0);
+  probe.reset(qDestroyOperatorParam);
+}
+
 TEST_F(StreamReaderDynamicFetchTest, ConsumedDynamicParameterContinuesWithFullContextAndNoId) {
   ASSERT_EQ(exchangeTestSendReaderFetch(owner, 0), 0);
   ASSERT_EQ(forwardingMessages.size(), 1);
@@ -32251,6 +32369,666 @@ TEST_F(StreamReaderDynamicFetchTest, ConsumedDynamicParameterContinuesWithFullCo
   EXPECT_EQ(calc.fetchState.id, 0);
   EXPECT_EQ(calc.rtInfo.funcInfo.pGroupCalcInfos, installed);
   EXPECT_EQ(scanTask.pOpParam, installedParam);
+}
+
+class StreamReaderParamReleaseTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    task.pRoot = &root;
+    task.pStreamRuntimeInfo = &runtime;
+    root.pPhyNode = &plan;
+    root.status = OP_EXEC_DONE;
+    plan.node.type = QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN;
+    runtime.funcInfo.streamGen = 17;
+    runtime.funcInfo.sessionId = 23;
+    runtime.funcInfo.pStreamPesudoFuncVals =
+        taosArrayInit_s(sizeof(SSTriggerCalcParam), 40960);
+    ASSERT_NE(runtime.funcInfo.pStreamPesudoFuncVals, nullptr);
+    auto *param = static_cast<SSTriggerCalcParam *>(
+        taosArrayGet(runtime.funcInfo.pStreamPesudoFuncVals, 0));
+    param->eventConditionPath = taosStrdup("completed-window");
+    ASSERT_NE(param->eventConditionPath, nullptr);
+  }
+  void TearDown() override { tDestroyStRtFuncInfo(&runtime.funcInfo); }
+  SExecTaskInfo task = {};
+  SOperatorInfo root = {};
+  SScanPhysiNode plan = {};
+  SStreamRuntimeInfo runtime = {};
+};
+
+TEST_F(StreamReaderParamReleaseTest, ReleasesCompletedArrayAndKeepsRuntimeIdentity) {
+  ASSERT_TRUE(qReleaseStreamReaderParams(&task));
+  EXPECT_EQ(runtime.funcInfo.pStreamPesudoFuncVals, nullptr);
+  EXPECT_EQ(runtime.funcInfo.streamGen, 17);
+  EXPECT_EQ(runtime.funcInfo.sessionId, 23);
+  EXPECT_EQ(task.pRoot, &root);
+  EXPECT_EQ(task.pStreamRuntimeInfo, &runtime);
+  EXPECT_EQ(task.owner, 0);
+  EXPECT_TRUE(qNeedReset(&task));
+  EXPECT_FALSE(qReleaseStreamReaderParams(&task));
+}
+
+TEST_F(StreamReaderParamReleaseTest, BusyUnfinishedAndFailedTasksKeepParameters) {
+  auto *params = runtime.funcInfo.pStreamPesudoFuncVals;
+  task.owner = 123;
+  EXPECT_FALSE(qReleaseStreamReaderParams(&task));
+  EXPECT_EQ(task.owner, 123);
+  task.owner = 0;
+  root.status = OP_NOT_OPENED;
+  EXPECT_FALSE(qReleaseStreamReaderParams(&task));
+  root.status = OP_EXEC_DONE;
+  task.code = TSDB_CODE_OUT_OF_MEMORY;
+  EXPECT_FALSE(qReleaseStreamReaderParams(&task));
+  EXPECT_EQ(runtime.funcInfo.pStreamPesudoFuncVals, params);
+  EXPECT_EQ(task.owner, 0);
+}
+
+TEST_F(StreamReaderParamReleaseTest, BorrowedAndDynamicExecutionKeepsParameters) {
+  auto *params = runtime.funcInfo.pStreamPesudoFuncVals;
+  runtime.funcInfo.isMultiGroupCalc = true;
+  EXPECT_FALSE(qReleaseStreamReaderParams(&task));
+  runtime.funcInfo.isMultiGroupCalc = false;
+  runtime.fetchInfo.active = true;
+  EXPECT_FALSE(qReleaseStreamReaderParams(&task));
+  runtime.fetchInfo.active = false;
+  root.dynamicTask = true;
+  EXPECT_FALSE(qReleaseStreamReaderParams(&task));
+  root.dynamicTask = false;
+  plan.node.dynamicOp = true;
+  EXPECT_FALSE(qReleaseStreamReaderParams(&task));
+  plan.node.dynamicOp = false;
+  plan.virtualStableScan = true;
+  EXPECT_FALSE(qReleaseStreamReaderParams(&task));
+  plan.virtualStableScan = false;
+  root.numOfRealDownstream = 1;
+  EXPECT_FALSE(qReleaseStreamReaderParams(&task));
+  root.numOfRealDownstream = 0;
+  SOperatorParam parameter = {};
+  task.pOpParam = &parameter;
+  EXPECT_FALSE(qReleaseStreamReaderParams(&task));
+  task.pOpParam = nullptr;
+  SStreamContextFrames frames = {};
+  runtime.pContextFrames = &frames;
+  EXPECT_FALSE(qReleaseStreamReaderParams(&task));
+  runtime.pContextFrames = nullptr;
+  plan.node.type = QUERY_NODE_PHYSICAL_PLAN_HASH_AGG;
+  EXPECT_FALSE(qReleaseStreamReaderParams(&task));
+  EXPECT_EQ(runtime.funcInfo.pStreamPesudoFuncVals, params);
+  EXPECT_EQ(task.owner, 0);
+}
+
+TEST_F(StreamReaderParamReleaseTest, ResettableScanTypesKeepTheirExecutor) {
+  for (ENodeType type : {QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN,
+                        QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN,
+                        QUERY_NODE_PHYSICAL_PLAN_SYSTABLE_SCAN,
+                        QUERY_NODE_PHYSICAL_PLAN_TAG_SCAN}) {
+    if (runtime.funcInfo.pStreamPesudoFuncVals == nullptr) {
+      runtime.funcInfo.pStreamPesudoFuncVals =
+          taosArrayInit_s(sizeof(SSTriggerCalcParam), 1);
+      ASSERT_NE(runtime.funcInfo.pStreamPesudoFuncVals, nullptr);
+    }
+    plan.node.type = type;
+    EXPECT_TRUE(qReleaseStreamReaderParams(&task));
+    EXPECT_EQ(task.pRoot, &root);
+    EXPECT_TRUE(qNeedReset(&task));
+  }
+}
+
+TEST_F(StreamReaderParamReleaseTest, RepeatedBatchesReleaseArrayAndNestedAllocations) {
+  tDestroyStRtFuncInfo(&runtime.funcInfo);
+  TagPreparationMeasurement measurement;
+  int64_t peakBytes = 0;
+  for (int batch = 0; batch < 8; ++batch) {
+    runtime.funcInfo.pStreamPesudoFuncVals =
+        taosArrayInit_s(sizeof(SSTriggerCalcParam), 40960);
+    ASSERT_NE(runtime.funcInfo.pStreamPesudoFuncVals, nullptr);
+    auto *param = static_cast<SSTriggerCalcParam *>(
+        taosArrayGet(runtime.funcInfo.pStreamPesudoFuncVals, 0));
+    param->eventConditionPath =
+        static_cast<char *>(taosMemoryCalloc(1, sizeof("completed-window")));
+    param->extraNotifyContent =
+        static_cast<char *>(taosMemoryCalloc(1, sizeof("notify")));
+    param->resultNotifyContent =
+        static_cast<char *>(taosMemoryCalloc(1, sizeof("result")));
+    param->pExternalWindowData = taosArrayInit(1, sizeof(SStreamGroupValue));
+    ASSERT_NE(param->eventConditionPath, nullptr);
+    ASSERT_NE(param->extraNotifyContent, nullptr);
+    ASSERT_NE(param->resultNotifyContent, nullptr);
+    ASSERT_NE(param->pExternalWindowData, nullptr);
+    EXPECT_GE(dimensionLedger.live.size(), 7U);
+    EXPECT_GT(dimensionLedger.bytes[1], 0);
+    peakBytes = (std::max)(peakBytes, dimensionLedger.bytes[1]);
+    ASSERT_TRUE(qReleaseStreamReaderParams(&task));
+    EXPECT_EQ(dimensionLedger.bytes[1], 0);
+    EXPECT_TRUE(dimensionLedger.live.empty());
+  }
+  RecordProperty("batches", 8);
+  RecordProperty("params_per_batch", 40960);
+  RecordProperty("tracked_peak_bytes", std::to_string(peakBytes));
+  RecordProperty("tracked_live_after_eof", std::to_string(dimensionLedger.bytes[1]));
+}
+
+TEST_F(StreamReaderParamReleaseTest, CompletedSlotRetentionBaselineComparison) {
+  tDestroyStRtFuncInfo(&runtime.funcInfo);
+  for (int paramCount : {1, 1024, 40960}) {
+    for (int slotCount : {1, 16}) {
+      for (bool releaseAtEof : {false, true}) {
+        TagPreparationMeasurement measurement;
+        std::vector<SStreamRuntimeInfo> slots(slotCount);
+        const std::string prefix = std::string(releaseAtEof ? "candidate_" : "baseline_") +
+                                   std::to_string(slotCount) + "slots_" + std::to_string(paramCount) + "params_";
+        int64_t activeBytes = 0;
+        for (int cycle = 0; cycle < 4; ++cycle) {
+          for (auto &slot : slots) {
+            SArray *next = taosArrayInit_s(sizeof(SSTriggerCalcParam), paramCount);
+            ASSERT_NE(next, nullptr);
+            taosArrayDestroyEx(slot.funcInfo.pStreamPesudoFuncVals, tDestroySSTriggerCalcParam);
+            slot.funcInfo.pStreamPesudoFuncVals = next;
+          }
+          activeBytes = dimensionLedger.requestedBytes[1];
+          const int64_t perSlot = activeBytes / slotCount;
+          for (int slotIndex = 0; slotIndex < slotCount; ++slotIndex) {
+            task.pStreamRuntimeInfo = &slots[slotIndex];
+            root.status = OP_NOT_OPENED;
+            EXPECT_FALSE(qReleaseStreamReaderParams(&task));
+            root.status = OP_EXEC_DONE;
+            if (releaseAtEof) EXPECT_TRUE(qReleaseStreamReaderParams(&task));
+            const int remaining = releaseAtEof ? slotCount - slotIndex - 1 : slotCount;
+            EXPECT_EQ(dimensionLedger.requestedBytes[1], perSlot * remaining);
+            if (cycle == 0 && slotIndex + 1 == slotCount / 2) {
+              RecordProperty(prefix + "half_eof_bytes", std::to_string(dimensionLedger.requestedBytes[1]));
+            }
+          }
+          EXPECT_EQ(dimensionLedger.requestedBytes[1], releaseAtEof ? 0 : activeBytes);
+        }
+        RecordProperty(prefix + "active_bytes", std::to_string(activeBytes));
+        RecordProperty(prefix + "idle_bytes", std::to_string(dimensionLedger.requestedBytes[1]));
+        for (auto &slot : slots) tDestroyStRtFuncInfo(&slot.funcInfo);
+        EXPECT_TRUE(dimensionLedger.live.empty());
+        EXPECT_EQ(dimensionLedger.acquired[1], dimensionLedger.released[1]);
+        RecordProperty(prefix + "after_destroy_bytes", std::to_string(dimensionLedger.requestedBytes[1]));
+        task.pStreamRuntimeInfo = &runtime;
+      }
+    }
+  }
+}
+
+TEST_F(StreamReaderParamReleaseTest, EofVersusResetCostBaselineComparison) {
+  if (std::getenv("TD_STREAM_READER_PARAM_BENCHMARK") == nullptr)
+    GTEST_SKIP() << "Set TD_STREAM_READER_PARAM_BENCHMARK=1";
+  tDestroyStRtFuncInfo(&runtime.funcInfo);
+  using Clock = std::chrono::steady_clock;
+  std::array<std::vector<double>, 2> eofTimes, resetTimes, lifecycleTimes;
+  for (int round = 0; round < 55; ++round) {
+    for (int order = 0; order < 2; ++order) {
+      const int mode = (round + order) % 2;
+      runtime.funcInfo.pStreamPesudoFuncVals = taosArrayInit_s(sizeof(SSTriggerCalcParam), 40960);
+      ASSERT_NE(runtime.funcInfo.pStreamPesudoFuncVals, nullptr);
+      const auto start = Clock::now();
+      if (mode != 0) ASSERT_TRUE(qReleaseStreamReaderParams(&task));
+      const auto eof = Clock::now();
+      SArray *next = taosArrayInit_s(sizeof(SSTriggerCalcParam), 40960);
+      ASSERT_NE(next, nullptr);
+      taosArrayDestroyEx(runtime.funcInfo.pStreamPesudoFuncVals, tDestroySSTriggerCalcParam);
+      runtime.funcInfo.pStreamPesudoFuncVals = next;
+      const auto reset = Clock::now();
+      tDestroyStRtFuncInfo(&runtime.funcInfo);
+      const auto finish = Clock::now();
+      if (round >= 5) {
+        eofTimes[mode].push_back(std::chrono::duration<double, std::micro>(eof - start).count());
+        resetTimes[mode].push_back(std::chrono::duration<double, std::micro>(reset - eof).count());
+        lifecycleTimes[mode].push_back(std::chrono::duration<double, std::micro>(finish - start).count());
+      }
+    }
+  }
+  for (int mode = 0; mode < 2; ++mode) {
+    const std::string prefix = mode == 0 ? "baseline_" : "candidate_";
+    auto record = [&](const char *phase, std::vector<double> &samples) {
+      std::sort(samples.begin(), samples.end());
+      RecordProperty(prefix + phase + "_p50_us", std::to_string(samples[24]));
+      RecordProperty(prefix + phase + "_p95_us", std::to_string(samples[47]));
+    };
+    record("eof", eofTimes[mode]);
+    record("reset", resetTimes[mode]);
+    record("lifecycle", lifecycleTimes[mode]);
+  }
+  RecordProperty("measured_rounds_per_mode", 50);
+  RecordProperty("warmup_rounds_per_mode", 5);
+  RecordProperty("params_per_slot", 40960);
+}
+
+TEST_F(StreamReaderParamReleaseTest, PopulatedParametersTimingAndPageFaultComparison) {
+  if (std::getenv("TD_STREAM_READER_PARAM_BENCHMARK") == nullptr)
+    GTEST_SKIP() << "Set TD_STREAM_READER_PARAM_BENCHMARK=1";
+  tDestroyStRtFuncInfo(&runtime.funcInfo);
+  using Clock = std::chrono::steady_clock;
+  auto minorFaults = []() -> int64_t {
+#if defined(__linux__)
+    struct rusage usage = {};
+    return getrusage(RUSAGE_SELF, &usage) == 0 ? usage.ru_minflt : -1;
+#else
+    return -1;
+#endif
+  };
+  auto populate = [](SArray *params) {
+    for (int index = 0; index < taosArrayGetSize(params); ++index) {
+      auto *param = static_cast<SSTriggerCalcParam *>(taosArrayGet(params, index));
+      param->wstart = index * INT64_C(1000);
+      param->wend = param->wstart + 999;
+    }
+  };
+  for (bool populated : {false, true}) {
+    std::array<std::array<std::vector<double>, 3>, 2> times;
+    std::array<std::array<int64_t, 3>, 2> faults = {};
+    for (int round = 0; round < 270; ++round) {
+      for (int order = 0; order < 2; ++order) {
+        const int mode = (round + order) % 2;
+        runtime.funcInfo.pStreamPesudoFuncVals = taosArrayInit_s(sizeof(SSTriggerCalcParam), 40960);
+        ASSERT_NE(runtime.funcInfo.pStreamPesudoFuncVals, nullptr);
+        if (populated) populate(runtime.funcInfo.pStreamPesudoFuncVals);
+        int64_t previousFaults = minorFaults();
+        const auto start = Clock::now();
+        if (mode != 0) ASSERT_TRUE(qReleaseStreamReaderParams(&task));
+        const double eofUs = std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+        const int64_t eofFaults = minorFaults();
+        const auto resetStart = Clock::now();
+        SArray *next = taosArrayInit_s(sizeof(SSTriggerCalcParam), 40960);
+        ASSERT_NE(next, nullptr);
+        if (populated) populate(next);
+        taosArrayDestroyEx(runtime.funcInfo.pStreamPesudoFuncVals, tDestroySSTriggerCalcParam);
+        runtime.funcInfo.pStreamPesudoFuncVals = next;
+        const double resetUs = std::chrono::duration<double, std::micro>(Clock::now() - resetStart).count();
+        const int64_t resetFaults = minorFaults();
+        const auto destroyStart = Clock::now();
+        tDestroyStRtFuncInfo(&runtime.funcInfo);
+        const double destroyUs = std::chrono::duration<double, std::micro>(Clock::now() - destroyStart).count();
+        const int64_t destroyFaults = minorFaults();
+        if (round >= 20) {
+          times[mode][0].push_back(eofUs);
+          times[mode][1].push_back(resetUs);
+          times[mode][2].push_back(eofUs + resetUs + destroyUs);
+          faults[mode][0] += eofFaults - previousFaults;
+          faults[mode][1] += resetFaults - eofFaults;
+          faults[mode][2] += destroyFaults - previousFaults;
+        }
+      }
+    }
+    for (int mode = 0; mode < 2; ++mode) {
+      const std::string prefix = std::string(populated ? "populated_" : "zero_") +
+                                 (mode == 0 ? "baseline_" : "candidate_");
+      const char *phases[] = {"eof", "reset", "cycle"};
+      for (int phase = 0; phase < 3; ++phase) {
+        auto &samples = times[mode][phase];
+        std::sort(samples.begin(), samples.end());
+        RecordProperty(prefix + phases[phase] + "_p50_us", std::to_string(samples[124]));
+        RecordProperty(prefix + phases[phase] + "_p95_us", std::to_string(samples[237]));
+        RecordProperty(prefix + phases[phase] + "_p99_us", std::to_string(samples[247]));
+        RecordProperty(prefix + phases[phase] + "_minor_faults", std::to_string(faults[mode][phase]));
+      }
+    }
+  }
+  RecordProperty("minor_faults_available", minorFaults() >= 0 ? 1 : 0);
+  RecordProperty("measured_rounds_per_mode", 250);
+  RecordProperty("warmup_rounds_per_mode", 20);
+}
+
+class StreamReaderCompletedParamsTest : public StreamReaderFetchReceiveTest {
+ protected:
+  void SetUp() override {
+    StreamReaderFetchReceiveTest::SetUp();
+    single.pStreamPesudoFuncVals =
+        taosArrayInit_s(sizeof(SSTriggerCalcParam), 40960);
+    ASSERT_NE(single.pStreamPesudoFuncVals, nullptr);
+    single.streamGen = 29;
+    single.sessionId = 31;
+    request.pStRtFuncInfo = &single;
+    request.readerFetchId = 0;
+    request.readerGroupMode = false;
+    calc.requiresContextPolicy = false;
+    calc.tmpRtFuncInfo.pStreamPesudoFuncVals =
+        taosArrayInit_s(sizeof(SSTriggerCalcParam), 1);
+    ASSERT_NE(calc.tmpRtFuncInfo.pStreamPesudoFuncVals, nullptr);
+    probe.reset(qNeedReset);
+    probe.set(qExecTaskOpt,
+              +[](qTaskInfo_t task, SArray *blocks, uint64_t *useconds,
+                  bool *more, SLocalFetch *local, bool oneBlock) {
+                const int32_t code = fetchReceiveExec(
+                    task, blocks, useconds, more, local, oneBlock);
+                if (code == TSDB_CODE_SUCCESS && !*more) {
+                  static_cast<SExecTaskInfo *>(task)->pRoot->status = OP_EXEC_DONE;
+                }
+                return code;
+              });
+    task.pRoot = &root;
+    task.pStreamRuntimeInfo = &calc.rtInfo;
+    root.pPhyNode = &scan.scan.node;
+    root.status = OP_NOT_OPENED;
+    calc.pTaskInfo = &task;
+  }
+  void TearDown() override {
+    qDestroyOperatorParam(task.pOpParam);
+    task.pOpParam = nullptr;
+    qCleanExecTaskBlockBuf(&task);
+    taosArrayDestroy(task.pResultBlockList);
+    task.pResultBlockList = nullptr;
+    tDestroyStRtFuncInfo(&single);
+    taosArrayDestroy(calc.tmpRtFuncInfo.pStreamPesudoFuncVals);
+    calc.tmpRtFuncInfo.pStreamPesudoFuncVals = nullptr;
+    StreamReaderFetchReceiveTest::TearDown();
+  }
+  SStreamRuntimeFuncInfo single = {};
+  SExecTaskInfo task = {};
+  SOperatorInfo root = {};
+};
+
+TEST_F(StreamReaderCompletedParamsTest, EofReleasesAfterEncodingAndAllowsReuseReset) {
+  fetchReceiveHasNext = true;
+  ASSERT_EQ(Send(&request), 0);
+  ASSERT_NE(calc.rtInfo.funcInfo.pStreamPesudoFuncVals, nullptr);
+  EXPECT_FALSE(calc.readerParamsReleased);
+  probe.set(streamBuildFetchRsp,
+            +[](const SArray *, bool more, void **data, size_t *size, int8_t) {
+              auto *slot = static_cast<SStreamTriggerReaderCalcInfo *>(
+                  taosArrayGetP(fetchReceiveSlots, 0));
+              EXPECT_FALSE(more);
+              EXPECT_EQ(atomic_load_8(&slot->fetchInProgress), 1);
+              EXPECT_NE(slot->rtInfo.funcInfo.pStreamPesudoFuncVals, nullptr);
+              *data = nullptr;
+              *size = 0;
+              return TSDB_CODE_SUCCESS;
+            });
+  request.reset = false;
+  fetchReceiveHasNext = false;
+  ASSERT_EQ(Send(&request), 0);
+  EXPECT_TRUE(calc.readerParamsReleased);
+  EXPECT_EQ(calc.rtInfo.funcInfo.pStreamPesudoFuncVals, nullptr);
+  EXPECT_EQ(calc.pTaskInfo, &task);
+  EXPECT_EQ(fetchReceiveDestroyCalls, 0);
+  probe.reset(streamBuildFetchRsp);
+  ASSERT_EQ(Send(&request), 0);
+  EXPECT_EQ(fetchReceiveExecCalls, 2);
+  auto *response = reinterpret_cast<SRetrieveTableRsp *>(fetchReceiveResponse.data());
+  ASSERT_NE(response, nullptr);
+  EXPECT_EQ(response->completed, 1);
+  request.reset = true;
+  request.reuseReader = true;
+  fetchReceiveHasNext = true;
+  ASSERT_EQ(Send(&request), 0);
+  EXPECT_FALSE(calc.readerParamsReleased);
+  EXPECT_NE(calc.rtInfo.funcInfo.pStreamPesudoFuncVals, nullptr);
+  EXPECT_EQ(fetchReceiveExecCalls, 3);
+  EXPECT_EQ(fetchReceiveDestroyCalls, 0);
+}
+
+TEST_F(StreamReaderCompletedParamsTest, ParameterizedFetchContinuesAfterCompletedBatch) {
+  root.operatorType = QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN;
+  fetchReceiveHasNext = false;
+  ASSERT_EQ(Send(&request), TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(calc.readerParamsReleased);
+  EXPECT_EQ(fetchReceiveExecCalls, 1);
+
+  SSDataBlock *first = nullptr;
+  SSDataBlock *second = nullptr;
+  ASSERT_EQ(createDataBlock(&first), TSDB_CODE_SUCCESS);
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> firstOwner(first, blockDataDestroy);
+  ASSERT_EQ(createDataBlock(&second), TSDB_CODE_SUCCESS);
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> secondOwner(second, blockDataDestroy);
+  for (auto *block : {first, second}) {
+    SColumnInfoData column = createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(int32_t), 1);
+    ASSERT_EQ(blockDataAppendColInfo(block, &column), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(blockDataEnsureCapacity(block, 1), TSDB_CODE_SUCCESS);
+    block->info.rows = 1;
+    block->info.dataLoad = 1;
+  }
+  int32_t firstValue = 10;
+  int32_t secondValue = 20;
+  ASSERT_EQ(colDataSetVal(static_cast<SColumnInfoData *>(taosArrayGet(first->pDataBlock, 0)), 0,
+                          reinterpret_cast<const char *>(&firstValue), false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataSetVal(static_cast<SColumnInfoData *>(taosArrayGet(second->pDataBlock, 0)), 0,
+                          reinterpret_cast<const char *>(&secondValue), false), TSDB_CODE_SUCCESS);
+
+  STableScanOperatorParam scanParam = {};
+  scanParam.paramType = NOTIFY_TYPE_SCAN_PARAM;
+  scanParam.notifyToProcess = true;
+  SOperatorParam param = {};
+  param.opType = root.operatorType;
+  param.value = &scanParam;
+  request.reset = false;
+  request.pOpParam = &param;
+  fetchReceiveBlock = first;
+  fetchReceiveHasNext = true;
+  ASSERT_EQ(Send(&request), TSDB_CODE_SUCCESS);
+  ASSERT_GE(fetchReceiveResponse.size(), sizeof(SRetrieveTableRsp) + INT_BYTES * 2);
+  const auto *firstResponse = reinterpret_cast<const SRetrieveTableRsp *>(fetchReceiveResponse.data());
+  EXPECT_EQ(firstResponse->completed, 0);
+  EXPECT_EQ(firstResponse->numOfBlocks, htonl(1));
+  EXPECT_EQ(firstResponse->numOfRows, htobe64(1));
+  int32_t firstCompressed = 0;
+  int32_t firstRaw = 0;
+  memcpy(&firstCompressed, firstResponse->data, INT_BYTES);
+  memcpy(&firstRaw, firstResponse->data + INT_BYTES, INT_BYTES);
+  ASSERT_GT(firstCompressed, 0);
+  ASSERT_EQ(firstCompressed, firstRaw);
+  ASSERT_EQ(firstResponse->payloadLen, htonl(INT_BYTES * 2 + firstRaw));
+  ASSERT_EQ(fetchReceiveResponse.size(), sizeof(SRetrieveTableRsp) + INT_BYTES * 2 + firstRaw);
+  SSDataBlock *decodedFirst = nullptr;
+  ASSERT_EQ(createDataBlock(&decodedFirst), TSDB_CODE_SUCCESS);
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> decodedFirstOwner(decodedFirst, blockDataDestroy);
+  blockDataFreeRes(decodedFirst);
+  ASSERT_EQ(blockDecodeInternalBounded(decodedFirst, firstResponse->data + INT_BYTES * 2, firstRaw, nullptr),
+            TSDB_CODE_SUCCESS);
+  ASSERT_EQ(decodedFirst->info.rows, 1);
+  auto *decodedFirstColumn = static_cast<SColumnInfoData *>(taosArrayGet(decodedFirst->pDataBlock, 0));
+  EXPECT_EQ(*reinterpret_cast<int32_t *>(colDataGetData(decodedFirstColumn, 0)), firstValue);
+  EXPECT_EQ(fetchReceiveExecCalls, 2);
+  EXPECT_TRUE(calc.readerHasPendingOutput);
+
+  request.pOpParam = nullptr;
+  fetchReceiveBlock = second;
+  fetchReceiveHasNext = false;
+  ASSERT_EQ(Send(&request), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(fetchReceiveExecCalls, 3);
+  ASSERT_GE(fetchReceiveResponse.size(), sizeof(SRetrieveTableRsp) + INT_BYTES * 2);
+  auto *response = reinterpret_cast<const SRetrieveTableRsp *>(fetchReceiveResponse.data());
+  EXPECT_EQ(response->completed, 1);
+  EXPECT_EQ(response->numOfBlocks, htonl(1));
+  EXPECT_EQ(response->numOfRows, htobe64(1));
+  SSDataBlock *decoded = nullptr;
+  ASSERT_EQ(createDataBlock(&decoded), TSDB_CODE_SUCCESS);
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> decodedOwner(decoded, blockDataDestroy);
+  int32_t compressed = 0;
+  int32_t raw = 0;
+  memcpy(&compressed, response->data, INT_BYTES);
+  memcpy(&raw, response->data + INT_BYTES, INT_BYTES);
+  ASSERT_GT(compressed, 0);
+  ASSERT_EQ(compressed, raw);
+  ASSERT_EQ(response->payloadLen, htonl(INT_BYTES * 2 + raw));
+  ASSERT_EQ(fetchReceiveResponse.size(), sizeof(SRetrieveTableRsp) + INT_BYTES * 2 + raw);
+  blockDataFreeRes(decoded);
+  ASSERT_EQ(blockDecodeInternalBounded(decoded, response->data + INT_BYTES * 2, raw, nullptr), TSDB_CODE_SUCCESS);
+  auto *decodedColumn = static_cast<SColumnInfoData *>(taosArrayGet(decoded->pDataBlock, 0));
+  EXPECT_EQ(*reinterpret_cast<int32_t *>(colDataGetData(decodedColumn, 0)), secondValue);
+  fetchReceiveBlock = nullptr;
+}
+
+TEST_F(StreamReaderCompletedParamsTest, EncodingAndExecutionFailuresKeepParameters) {
+  fetchReceiveHasNext = false;
+  probe.set(streamBuildFetchRsp, fetchReceiveEncodeFailure);
+  ASSERT_EQ(Send(&request), TSDB_CODE_OUT_OF_MEMORY);
+  EXPECT_FALSE(calc.readerParamsReleased);
+  EXPECT_NE(calc.rtInfo.funcInfo.pStreamPesudoFuncVals, nullptr);
+  EXPECT_EQ(atomic_load_8(&calc.fetchInProgress), 0);
+  probe.reset(streamBuildFetchRsp);
+  fetchReceiveFailure = 4;
+  ASSERT_EQ(Send(&request), TSDB_CODE_OUT_OF_MEMORY);
+  EXPECT_FALSE(calc.readerParamsReleased);
+  EXPECT_NE(calc.rtInfo.funcInfo.pStreamPesudoFuncVals, nullptr);
+  EXPECT_EQ(atomic_load_8(&calc.fetchInProgress), 0);
+}
+
+TEST_F(StreamReaderCompletedParamsTest, ConcurrentFetchCannotChangeOwnedSlot) {
+  fetchReceiveHasNext = true;
+  ASSERT_EQ(Send(&request), 0);
+  auto *installed = calc.rtInfo.funcInfo.pStreamPesudoFuncVals;
+  const int calls = fetchReceiveExecCalls;
+  std::atomic<bool> acquired{false};
+  std::atomic<bool> release{false};
+  std::thread holder([&]() {
+    EXPECT_EQ(atomic_val_compare_exchange_8(&calc.fetchInProgress, 0, 1), 0);
+    acquired.store(true);
+    while (!release.load()) std::this_thread::yield();
+    atomic_store_8(&calc.fetchInProgress, 0);
+  });
+  while (!acquired.load()) std::this_thread::yield();
+  for (bool reset : {false, true}) {
+    request.reset = reset;
+    EXPECT_EQ(Send(&request), TSDB_CODE_QRY_IN_EXEC);
+    EXPECT_EQ(fetchReceiveResponseCode, TSDB_CODE_QRY_IN_EXEC);
+    EXPECT_EQ(fetchReceiveExecCalls, calls);
+    EXPECT_EQ(calc.rtInfo.funcInfo.pStreamPesudoFuncVals, installed);
+    EXPECT_EQ(atomic_load_8(&calc.fetchInProgress), 1);
+    EXPECT_FALSE(calc.readerParamsReleased);
+  }
+  release.store(true);
+  holder.join();
+  request.reset = false;
+  fetchReceiveHasNext = false;
+  ASSERT_EQ(Send(&request), 0);
+  EXPECT_TRUE(calc.readerParamsReleased);
+  EXPECT_EQ(atomic_load_8(&calc.fetchInProgress), 0);
+  ASSERT_EQ(Send(&request), 0);
+  EXPECT_EQ(fetchReceiveExecCalls, calls + 1);
+  request.reset = request.reuseReader = true;
+  fetchReceiveHasNext = true;
+  ASSERT_EQ(Send(&request), 0);
+  EXPECT_FALSE(calc.readerParamsReleased);
+  EXPECT_NE(calc.rtInfo.funcInfo.pStreamPesudoFuncVals, nullptr);
+  EXPECT_EQ(atomic_load_8(&calc.fetchInProgress), 0);
+}
+
+TEST_F(StreamReaderCompletedParamsTest, RepeatedWireResetAndEofKeepResponsesAndBorrowedParamsSafe) {
+  auto *source = static_cast<SSTriggerCalcParam *>(taosArrayGet(single.pStreamPesudoFuncVals, 0));
+  source->wstart = 123;
+  SSDataBlock *data = nullptr;
+  ASSERT_EQ(createDataBlock(&data), 0);
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> dataOwner(data, blockDataDestroy);
+  SColumnInfoData column = createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(int32_t), 1);
+  ASSERT_EQ(blockDataAppendColInfo(data, &column), 0);
+  ASSERT_EQ(blockDataEnsureCapacity(data, 1), 0);
+  int32_t value = 42;
+  ASSERT_EQ(colDataSetVal(static_cast<SColumnInfoData *>(taosArrayGet(data->pDataBlock, 0)), 0,
+                          reinterpret_cast<const char *>(&value), false), 0);
+  data->info.rows = 1;
+  data->info.dataLoad = 1;
+  std::vector<uint8_t> firstActive, firstEof;
+  for (int cycle = 0; cycle < 16; ++cycle) {
+    request.reset = true;
+    request.reuseReader = true;
+    root.status = OP_NOT_OPENED;
+    fetchReceiveHasNext = true;
+    fetchReceiveBlock = data;
+    ASSERT_EQ(Send(&request), TSDB_CODE_SUCCESS);
+    ASSERT_NE(calc.rtInfo.funcInfo.pStreamPesudoFuncVals, nullptr);
+    auto *installed = static_cast<SSTriggerCalcParam *>(
+        taosArrayGet(calc.rtInfo.funcInfo.pStreamPesudoFuncVals, 0));
+    EXPECT_EQ(installed->wstart, source->wstart);
+    installed->eventConditionPath = taosStrdup("a1-window-path");
+    installed->extraNotifyContent = taosStrdup("a1-window-notification");
+    ASSERT_NE(installed->eventConditionPath, nullptr);
+    ASSERT_NE(installed->extraNotifyContent, nullptr);
+    auto *borrowed = static_cast<SSTriggerCalcParam *>(
+        taosArrayGet(calc.tmpRtFuncInfo.pStreamPesudoFuncVals, 0));
+    *borrowed = *installed;
+    if (cycle == 0) firstActive = fetchReceiveResponse;
+    EXPECT_EQ(firstActive, fetchReceiveResponse);
+    ASSERT_GE(fetchReceiveResponse.size(), sizeof(SRetrieveTableRsp));
+    auto *response = reinterpret_cast<SRetrieveTableRsp *>(fetchReceiveResponse.data());
+    EXPECT_EQ(response->numOfRows, htobe64(1));
+    EXPECT_EQ(response->completed, 0);
+    request.reset = false;
+    request.reuseReader = false;
+    fetchReceiveHasNext = false;
+    fetchReceiveBlock = nullptr;
+    ASSERT_EQ(Send(&request), TSDB_CODE_SUCCESS);
+    EXPECT_TRUE(calc.readerParamsReleased);
+    EXPECT_EQ(calc.rtInfo.funcInfo.pStreamPesudoFuncVals, nullptr);
+    EXPECT_EQ(borrowed->eventConditionPath, nullptr);
+    EXPECT_EQ(borrowed->extraNotifyContent, nullptr);
+    if (cycle == 0) firstEof = fetchReceiveResponse;
+    EXPECT_EQ(firstEof, fetchReceiveResponse);
+    const int execCalls = fetchReceiveExecCalls;
+    ASSERT_EQ(Send(&request), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(execCalls, fetchReceiveExecCalls);
+    EXPECT_EQ(firstEof, fetchReceiveResponse);
+    EXPECT_EQ(fetchReceiveDestroyCalls, 0);
+    EXPECT_EQ(calc.pTaskInfo, &task);
+  }
+  EXPECT_EQ(fetchReceiveExecCalls, 32);
+}
+
+TEST_F(StreamReaderCompletedParamsTest, RealExecutorReadsNewParametersAfterEofAndReset) {
+  probe.reset(qExecTaskOpt);
+  SSubplan subplan = {};
+  subplan.dynamicRowThreshold = true;
+  subplan.rowsThreshold = 1;
+  task.pSubplan = &subplan;
+  task.pResultBlockList = taosArrayInit(1, POINTER_BYTES);
+  ASSERT_NE(task.pResultBlockList, nullptr);
+  root.pTaskInfo = &task;
+  root.operatorType = QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN;
+  SSDataBlock *data = nullptr;
+  ASSERT_EQ(createDataBlock(&data), 0);
+  ScopedDataBlock dataOwner(data, blockDataDestroy);
+  SColumnInfoData column = createColumnInfoData(TSDB_DATA_TYPE_BIGINT, sizeof(int64_t), 1);
+  ASSERT_EQ(blockDataAppendColInfo(data, &column), 0);
+  ASSERT_EQ(blockDataEnsureCapacity(data, 1), 0);
+  data->info.rows = 1;
+  data->info.dataLoad = 1;
+  struct ParameterScan {
+    SSDataBlock *block;
+    int calls;
+  } state = {data, 0};
+  root.info = &state;
+  root.fpSet.getNextFn = +[](SOperatorInfo *op, SSDataBlock **result) -> int32_t {
+    auto *state = static_cast<ParameterScan *>(op->info);
+    ++state->calls;
+    if (op->status == OP_OPENED) {
+      op->status = OP_EXEC_DONE;
+      *result = nullptr;
+      return 0;
+    }
+    auto *params = op->pTaskInfo->pStreamRuntimeInfo->funcInfo.pStreamPesudoFuncVals;
+    if (params == nullptr) return TSDB_CODE_INVALID_PARA;
+    const auto *param = static_cast<SSTriggerCalcParam *>(taosArrayGet(params, 0));
+    auto *column = static_cast<SColumnInfoData *>(taosArrayGet(state->block->pDataBlock, 0));
+    const int32_t code = colDataSetVal(column, 0, reinterpret_cast<const char *>(&param->wstart), false);
+    op->status = OP_OPENED;
+    *result = state->block;
+    return code;
+  };
+  for (int cycle = 0; cycle < 16; ++cycle) {
+    const int64_t expected = 1000 + cycle;
+    static_cast<SSTriggerCalcParam *>(taosArrayGet(single.pStreamPesudoFuncVals, 0))->wstart = expected;
+    request.reset = request.reuseReader = true;
+    root.status = OP_NOT_OPENED;
+    ASSERT_EQ(Send(&request), 0);
+    ASSERT_NE(calc.rtInfo.funcInfo.pStreamPesudoFuncVals, nullptr);
+    ASSERT_EQ(taosArrayGetSize(task.pResultBlockList), 1);
+    auto *copy = static_cast<SSDataBlock *>(taosArrayGetP(task.pResultBlockList, 0));
+    auto *copiedColumn = static_cast<SColumnInfoData *>(taosArrayGet(copy->pDataBlock, 0));
+    EXPECT_NE(copy, data);
+    EXPECT_EQ(*reinterpret_cast<int64_t *>(colDataGetData(copiedColumn, 0)), expected);
+    request.reset = request.reuseReader = false;
+    ASSERT_EQ(Send(&request), 0);
+    EXPECT_EQ(root.status, OP_EXEC_DONE);
+    EXPECT_TRUE(calc.readerParamsReleased);
+    EXPECT_EQ(task.owner, 0);
+    EXPECT_EQ(calc.rtInfo.funcInfo.pStreamPesudoFuncVals, nullptr);
+    EXPECT_EQ(*reinterpret_cast<int64_t *>(colDataGetData(copiedColumn, 0)), expected);
+    ASSERT_EQ(Send(&request), 0);
+    EXPECT_EQ(state.calls, (cycle + 1) * 2);
+    EXPECT_EQ(fetchReceiveDestroyCalls, 0);
+  }
 }
 
 namespace {

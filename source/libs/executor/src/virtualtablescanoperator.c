@@ -106,6 +106,7 @@ typedef struct SLoadNextCtx {
   int32_t*        pOutputSlotIds;
   int32_t         numOutputSlotIds;
   bool            isFederated;
+  bool            canBorrowBlock;
 } SLoadNextCtx;
 
 static void    resetTimeAlignState(SVirtualTableScanInfo* pInfo);
@@ -948,14 +949,19 @@ int32_t virtualScanloadNextDataBlock(void* param, SSDataBlock** ppBlock) {
 
   VTS_ERR_JRET(pOperator->fpSet.getNextFn(pOperator, &pRes));
   VTS_ERR_JRET(blockDataCheck(pRes));
-  if (pRes) {
-    VTS_ERR_JRET(createOneDataBlock(pRes, true, &pCtx->pIntermediateBlock));
-    SColumnInfoData* p = taosArrayGet(pCtx->pIntermediateBlock->pDataBlock, 0);
+  if (pRes && pRes->info.rows > 0) {
+    SColumnInfoData* p = taosArrayGet(pRes->pDataBlock, 0);
     QUERY_CHECK_NULL(p, code, line, _return, terrno);
-    if (p->info.type == TSDB_DATA_TYPE_TIMESTAMP) {
-      p->hasNull = false;
+    if (pCtx->canBorrowBlock && p->info.type == TSDB_DATA_TYPE_TIMESTAMP && !p->hasNull) {
+      *ppBlock = pRes;
+    } else {
+      VTS_ERR_JRET(createOneDataBlock(pRes, true, &pCtx->pIntermediateBlock));
+      p = taosArrayGet(pCtx->pIntermediateBlock->pDataBlock, 0);
+      if (p->info.type == TSDB_DATA_TYPE_TIMESTAMP) {
+        p->hasNull = false;
+      }
+      *ppBlock = pCtx->pIntermediateBlock;
     }
-    *ppBlock = pCtx->pIntermediateBlock;
   } else {
     *ppBlock = NULL;
   }
@@ -1070,27 +1076,33 @@ static int32_t virtualScanLoadRawNextDataBlockFromParam(void* param, SSDataBlock
     SExchangeOperatorParam* pParam = (SExchangeOperatorParam*)pOperatorGetParam->value;
     pParam->basic.isNewParam = false;
   }
-  if ((pRes)) {
+  if (pRes && pRes->info.rows > 0) {
     qDebug("%s load from downstream, blockId:%" PRId64, __func__, pCtx->blockId);
     (pRes)->info.id.blockId = pCtx->blockId;
 
-    code = createOneDataBlock(pRes, true, &pCtx->pIntermediateBlock);
-    QUERY_CHECK_CODE(code, lino, _return);
+    SColumnInfoData* pFirstCol = taosArrayGet(pRes->pDataBlock, 0);
+    bool borrowBlock = pCtx->canBorrowBlock && pCtx->pOutputSlotIds == NULL && pFirstCol != NULL &&
+                       pFirstCol->info.type == TSDB_DATA_TYPE_TIMESTAMP && !pFirstCol->hasNull;
+    if (!borrowBlock) {
+      code = createOneDataBlock(pRes, true, &pCtx->pIntermediateBlock);
+      QUERY_CHECK_CODE(code, lino, _return);
+    }
+    SSDataBlock* pMergeBlock = borrowBlock ? pRes : pCtx->pIntermediateBlock;
 
     // A local dynamic table scan can place its timestamp after mapped value
     // columns. Its runtime mapping is defined against the canonical
     // [timestamp, colMap...] layout, so normalize the column order first.
     if (!isFederated) {
-      code = moveTimestampColumnToFront(pCtx->pIntermediateBlock);
+      code = moveTimestampColumnToFront(pMergeBlock);
       QUERY_CHECK_CODE(code, lino, _return);
     }
 
     // Dynamic source scans use their child-plan slot IDs. Restore the virtual
     // row destination slots before merging local and federated source blocks.
     if (pCtx->pOutputSlotIds) {
-      int32_t nCols = (int32_t)taosArrayGetSize(pCtx->pIntermediateBlock->pDataBlock);
+      int32_t nCols = (int32_t)taosArrayGetSize(pMergeBlock->pDataBlock);
       for (int32_t ci = 0; ci < nCols; ci++) {
-        SColumnInfoData* pCol = taosArrayGet(pCtx->pIntermediateBlock->pDataBlock, ci);
+        SColumnInfoData* pCol = taosArrayGet(pMergeBlock->pDataBlock, ci);
         if (pCol) {
           pCol->info.slotId = ci < pCtx->numOutputSlotIds ? pCtx->pOutputSlotIds[ci] : -1;
         }
@@ -1104,13 +1116,13 @@ static int32_t virtualScanLoadRawNextDataBlockFromParam(void* param, SSDataBlock
     // slot: timestamp is position 0 in every source block, and slotId still
     // tells VirtualScan where to write the value in the reconstructed row.
     if (isFederated) {
-      code = moveTimestampColumnToFront(pCtx->pIntermediateBlock);
+      code = moveTimestampColumnToFront(pMergeBlock);
       QUERY_CHECK_CODE(code, lino, _return);
     }
 
-    code = getTimeWindowOfBlock(pCtx->pIntermediateBlock, &pCtx->window.skey, &pCtx->window.ekey);
+    code = getTimeWindowOfBlock(pMergeBlock, &pCtx->window.skey, &pCtx->window.ekey);
     QUERY_CHECK_CODE(code, lino, _return);
-    *ppBlock = pCtx->pIntermediateBlock;
+    *ppBlock = pMergeBlock;
   } else {
     pCtx->window.ekey = INT64_MAX;
     *ppBlock = NULL;
@@ -1162,23 +1174,202 @@ static void cleanupLoadNextCtx(SLoadNextCtx* pCtx) {
   taosMemoryFree(pCtx);
 }
 
+static void markBorrowableLoadNextCtx(SArray* pCtxList) {
+  int32_t numCtx = taosArrayGetSize(pCtxList);
+  for (int32_t i = 0; i < numCtx; ++i) {
+    SLoadNextCtx* pCtx = *(SLoadNextCtx**)taosArrayGet(pCtxList, i);
+    pCtx->canBorrowBlock = false;
+  }
+  SSHashObj* pCounts = tSimpleHashInit(numCtx, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY));
+  if (pCounts == NULL) {
+    return;
+  }
+
+  for (int32_t i = 0; i < numCtx; ++i) {
+    SLoadNextCtx* pCtx = *(SLoadNextCtx**)taosArrayGet(pCtxList, i);
+    int32_t* pCount = tSimpleHashGet(pCounts, &pCtx->pOperator, sizeof(pCtx->pOperator));
+    int32_t count = pCount == NULL ? 1 : *pCount + 1;
+    if (tSimpleHashPut(pCounts, &pCtx->pOperator, sizeof(pCtx->pOperator), &count, sizeof(count)) != TSDB_CODE_SUCCESS) {
+      tSimpleHashCleanup(pCounts);
+      return;
+    }
+  }
+
+  for (int32_t i = 0; i < numCtx; ++i) {
+    SLoadNextCtx* pCtx = *(SLoadNextCtx**)taosArrayGet(pCtxList, i);
+    int32_t* pCount = tSimpleHashGet(pCounts, &pCtx->pOperator, sizeof(pCtx->pOperator));
+    pCtx->canBorrowBlock = pCount != NULL && *pCount == 1;
+  }
+  tSimpleHashCleanup(pCounts);
+}
+
+#ifdef BUILD_TEST_SEAM
+int32_t virtualScanTestClassifySources(SOperatorInfo** ppOperators, int32_t count, bool* pCanBorrow) {
+  SArray* pCtxList = taosArrayInit(count, sizeof(SLoadNextCtx*));
+  if (pCtxList == NULL) {
+    return terrno;
+  }
+  SLoadNextCtx* pContexts = taosMemoryCalloc(count, sizeof(SLoadNextCtx));
+  if (pContexts == NULL) {
+    taosArrayDestroy(pCtxList);
+    return terrno;
+  }
+  int32_t code = TSDB_CODE_SUCCESS;
+  for (int32_t i = 0; i < count; ++i) {
+    pContexts[i].pOperator = ppOperators[i];
+    SLoadNextCtx* pCtx = &pContexts[i];
+    if (taosArrayPush(pCtxList, &pCtx) == NULL) {
+      code = terrno;
+      break;
+    }
+  }
+  if (code == TSDB_CODE_SUCCESS) {
+    markBorrowableLoadNextCtx(pCtxList);
+    for (int32_t i = 0; i < count; ++i) {
+      pCanBorrow[i] = pContexts[i].canBorrowBlock;
+    }
+  }
+  taosMemoryFree(pContexts);
+  taosArrayDestroy(pCtxList);
+  return code;
+}
+
+int32_t virtualScanTestLoadNextBlock(SOperatorInfo* pOperator, bool canBorrow, SSDataBlock** ppBlock) {
+  SLoadNextCtx context = {.pOperator = pOperator, .canBorrowBlock = canBorrow};
+  int32_t code = virtualScanloadNextDataBlock(&context, ppBlock);
+  if (code == TSDB_CODE_SUCCESS) {
+    context.pIntermediateBlock = NULL;
+  }
+  blockDataDestroy(context.pIntermediateBlock);
+  return code;
+}
+
+int32_t virtualScanTestLoadNextParamBlock(SOperatorInfo* pOperator, bool canBorrow, int32_t* pOutputSlotIds,
+                                          int32_t numOutputSlotIds, SSDataBlock** ppBlock) {
+  SExchangeOperatorParam exchangeParam = {0};
+  SOperatorParam operatorParam = {.value = &exchangeParam};
+  SLoadNextCtx context = {.pOperator = pOperator,
+                          .pOperatorGetParam = &operatorParam,
+                          .pOutputSlotIds = pOutputSlotIds,
+                          .numOutputSlotIds = numOutputSlotIds,
+                          .canBorrowBlock = canBorrow};
+  int32_t code = virtualScanLoadRawNextDataBlockFromParam(&context, ppBlock);
+  if (code == TSDB_CODE_SUCCESS) {
+    context.pIntermediateBlock = NULL;
+  }
+  blockDataDestroy(context.pIntermediateBlock);
+  return code;
+}
+#endif
+
+static void releaseVirtualScanSources(SVirtualTableScanInfo* pInfo) {
+  if (pInfo->pSortHandle != NULL) {
+    tsortDestroySortHandle(pInfo->pSortHandle);
+    pInfo->pSortHandle = NULL;
+  }
+  if (pInfo->pSortCtxList != NULL) {
+    for (int32_t i = 0; i < taosArrayGetSize(pInfo->pSortCtxList); ++i) {
+      SLoadNextCtx* pCtx = *(SLoadNextCtx**)taosArrayGet(pInfo->pSortCtxList, i);
+      cleanupLoadNextCtx(pCtx);
+    }
+    taosArrayDestroy(pInfo->pSortCtxList);
+    pInfo->pSortCtxList = NULL;
+  }
+}
+
+#ifdef BUILD_TEST_SEAM
+int32_t virtualTableGetNext(SOperatorInfo* pOperator, SSDataBlock** pResBlock);
+int32_t createSortHandle(SOperatorInfo* pOperator);
+
+static int32_t virtualScanTestOpen(SOperatorInfo* pOperator) {
+  TAOS_UNUSED(pOperator);
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t virtualScanTestNextSourceBlock(SOperatorInfo* pOperator, SSDataBlock** ppBlock) {
+  SExchangeInfo* exchange = pOperator->info;
+  *ppBlock = pOperator->status == OP_NOT_OPENED ? exchange->pDummyBlock : NULL;
+  pOperator->status = OP_EXEC_DONE;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t virtualScanTestGetNext(SOperatorInfo* pOperator, SSDataBlock** ppBlock) {
+  if (setjmp(pOperator->pTaskInfo->env) != 0) {
+    *ppBlock = NULL;
+    return pOperator->pTaskInfo->code;
+  }
+  return virtualTableGetNext(pOperator, ppBlock);
+}
+
+int32_t virtualScanTestReleaseSourceAtLimit(SOperatorInfo* pSource, SSDataBlock* pOutput, bool* pReachedEof) {
+  SVirtualScanMergeOperatorInfo mergeInfo = {0};
+  SVirtualTableScanInfo* pScanInfo = &mergeInfo.virtualScanInfo;
+  SExchangeInfo exchange = {.pDummyBlock = pSource->info};
+  SOperatorInfo source = *pSource;
+  source.info = &exchange;
+  source.operatorType = QUERY_NODE_PHYSICAL_PLAN_EXCHANGE;
+  source.status = OP_NOT_OPENED;
+  source.fpSet._openFn = virtualScanTestOpen;
+  source.fpSet.getNextFn = virtualScanTestNextSourceBlock;
+  pScanInfo->tagBlockId = -1;
+  pScanInfo->tagDownStreamId = -1;
+  pScanInfo->tsSlotId = 0;
+  pScanInfo->scanAllCols = true;
+  pScanInfo->ownedTagsFetched = true;
+  pScanInfo->constRefTagsFetched = true;
+  pScanInfo->pInputBlock = pOutput;
+  pScanInfo->bufPageSize = 1024;
+  pScanInfo->sortBufSize = 2048;
+  int32_t code = TSDB_CODE_SUCCESS;
+  pScanInfo->pSortInfo = taosArrayInit(1, sizeof(SBlockOrderInfo));
+  if (pScanInfo->pSortInfo == NULL) {
+    code = terrno;
+  } else {
+    SBlockOrderInfo order = {.order = TSDB_ORDER_ASC, .slotId = 0};
+    if (taosArrayPush(pScanInfo->pSortInfo, &order) == NULL) code = terrno;
+  }
+  if (code == TSDB_CODE_SUCCESS) {
+    SExecTaskInfo taskInfo = {0};
+    SOperatorInfo* downstream = &source;
+    mergeInfo.binfo.pRes = pOutput;
+    mergeInfo.limitInfo.limit.limit = 1;
+    SOperatorInfo scanOperator = {.info = &mergeInfo, .pTaskInfo = &taskInfo, .pDownstream = &downstream,
+                                  .numOfDownstream = 1};
+    scanOperator.fpSet._openFn = virtualScanTestOpen;
+    scanOperator.resultInfo.capacity = 1;
+    code = createSortHandle(&scanOperator);
+    if (code == TSDB_CODE_SUCCESS &&
+        (pScanInfo->pSortCtxList == NULL ||
+         !(*(SLoadNextCtx**)taosArrayGet(pScanInfo->pSortCtxList, 0))->canBorrowBlock)) {
+      code = TSDB_CODE_FAILED;
+    }
+    if (code == TSDB_CODE_SUCCESS) {
+      SSDataBlock* pNext = NULL;
+      code = virtualScanTestGetNext(&scanOperator, &pNext);
+      if (code == TSDB_CODE_SUCCESS &&
+          (pNext != pOutput || !mergeInfo.limitReached || pScanInfo->pSortHandle != NULL ||
+           pScanInfo->pSortCtxList != NULL || mergeInfo.pSavedTuple != NULL)) {
+        code = TSDB_CODE_FAILED;
+      }
+      if (code == TSDB_CODE_SUCCESS) {
+        code = virtualScanTestGetNext(&scanOperator, &pNext);
+        *pReachedEof = code == TSDB_CODE_SUCCESS && pNext == NULL;
+      }
+    }
+  }
+  blockDataDestroy(pScanInfo->pIntermediateBlock);
+  taosArrayDestroy(pScanInfo->pSortInfo);
+  releaseVirtualScanSources(pScanInfo);
+  return code;
+}
+#endif
+
 void cleanUpVirtualScanInfo(SVirtualTableScanInfo* pVirtualScanInfo) {
   if (pVirtualScanInfo->pSortInfo) {
     taosArrayDestroy(pVirtualScanInfo->pSortInfo);
     pVirtualScanInfo->pSortInfo = NULL;
   }
-  if (pVirtualScanInfo->pSortHandle) {
-    tsortDestroySortHandle(pVirtualScanInfo->pSortHandle);
-    pVirtualScanInfo->pSortHandle = NULL;
-  }
-  if (pVirtualScanInfo->pSortCtxList) {
-    for (int32_t i = 0; i < taosArrayGetSize(pVirtualScanInfo->pSortCtxList); i++) {
-      SLoadNextCtx* pCtx = *(SLoadNextCtx**)taosArrayGet(pVirtualScanInfo->pSortCtxList, i);
-      cleanupLoadNextCtx(pCtx);
-    }
-    taosArrayDestroy(pVirtualScanInfo->pSortCtxList);
-    pVirtualScanInfo->pSortCtxList = NULL;
-  }
+  releaseVirtualScanSources(pVirtualScanInfo);
   pVirtualScanInfo->vtableName[0] = '\0';
 
   taosArrayDestroy(pVirtualScanInfo->pTagRefSourceBlockIds);
@@ -1469,6 +1660,7 @@ int32_t createSortHandleFromParam(SOperatorInfo* pOperator) {
     }
   }
 
+  markBorrowableLoadNextCtx(pVirtualScanInfo->pSortCtxList);
   VTS_ERR_JRET(tsortOpen(pVirtualScanInfo->pSortHandle));
 
 _return:
@@ -1613,6 +1805,7 @@ int32_t createSortHandle(SOperatorInfo* pOperator) {
     ps = NULL;
   }
 
+  markBorrowableLoadNextCtx(pVirtualScanInfo->pSortCtxList);
   VTS_ERR_JRET(tsortOpen(pVirtualScanInfo->pSortHandle));
 
 _return:
@@ -2597,6 +2790,10 @@ int32_t virtualTableGetNext(SOperatorInfo* pOperator, SSDataBlock** pResBlock) {
     // Count complete virtual rows after filtering, rather than source tuples.
     pInfo->limitReached = applyLimitOffset(&pInfo->limitInfo, *pResBlock,
                                           pTaskInfo);
+    if (pInfo->limitReached) {
+      releaseVirtualScanSources(pVirtualScanInfo);
+      pInfo->pSavedTuple = NULL;
+    }
     if ((*pResBlock)->info.rows > 0) {
       break;
     }
