@@ -347,7 +347,7 @@ WHERE name = 'test';
 | 3   | `service_time` | VARCHAR(19) | 服务时间 |
 | 4   | `expired`      | VARCHAR(5)  | 是否到期 |
 | 5   | `state`        | VARCHAR(9)  | 授权状态 |
-| 6   | `timeseries`   | VARCHAR(43) | 授权测点数量 |
+| 6   | `timeseries`   | VARCHAR(43) | 授权测点数量，统计范围见 [测点统计范围](../../12-operations-and-tooling/03-components/09-license-center/04-timeseries.md) |
 | 7   | `dnodes`       | VARCHAR(21) | 授权 `dnode` 数量。关键字列，查询时需用反引号转义（如 `` `dnodes` ``） |
 | 8   | `cpu_cores`    | VARCHAR(21) | 授权 CPU 核心数量 |
 | 9   | `vnodes`       | VARCHAR(21) | 授权 `vnode` 数量。关键字列，查询时需用反引号转义（如 `` `vnodes` ``） |

@@ -39,3 +39,4 @@ CLS 短暂不可用时，已接入的 TSDB / IDMP 能继续运行多久，取决
 - [License Center 参考手册](./index.md)
 - [部署与授权](./01-deploy-and-activate.md)
 - [配额与槽位](./02-quota-and-slots.md)
+- [测点统计范围](./04-timeseries.md)

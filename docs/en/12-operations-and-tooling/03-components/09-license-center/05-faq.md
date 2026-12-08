@@ -66,3 +66,4 @@ The `version` field in the output is the CLS version.
 - [Deploy and Activate](./01-deploy-and-activate.md)
 - [Quotas and Slots](./02-quota-and-slots.md)
 - [Usage and Availability](./03-usage-and-availability.md)
+- [Time-Series Point Counting](./04-timeseries.md)

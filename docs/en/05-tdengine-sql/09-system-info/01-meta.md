@@ -347,7 +347,7 @@ Provides an overview of Enterprise Edition licensing, including license status, 
 | 3   | `service_time` | VARCHAR(19) | Service time |
 | 4   | `expired`      | VARCHAR(5)  | Whether expired |
 | 5   | `state`        | VARCHAR(9)  | License status |
-| 6   | `timeseries`   | VARCHAR(43) | Licensed time-series point count |
+| 6   | `timeseries`   | VARCHAR(43) | Licensed time-series point count. See [Time-Series Point Counting](../../12-operations-and-tooling/03-components/09-license-center/04-timeseries.md) |
 | 7   | `dnodes`       | VARCHAR(21) | Licensed `dnode` count. This column is a keyword and must be escaped with backticks in queries (for example, `` `dnodes` ``) |
 | 8   | `cpu_cores`    | VARCHAR(21) | Licensed CPU core count |
 | 9   | `vnodes`       | VARCHAR(21) | Licensed `vnode` count. This column is a keyword and must be escaped with backticks in queries (for example, `` `vnodes` ``) |
