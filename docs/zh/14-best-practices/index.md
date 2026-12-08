@@ -11,8 +11,8 @@ toc_max_heading_level: 4
 
 本章包含：
 
-- [车联网](./01-car.md)
-- [新能源](./02-new-energy.md)
-- [智慧油田](./03-oil.md)
-- [智能制造](./04-manufacture.md)
-- [金融](./05-finance.md)
+- [车联网](01-car.md)
+- [新能源](02-new-energy.md)
+- [智慧油田](03-oil.md)
+- [智能制造](04-manufacture.md)
+- [金融](05-finance.md)

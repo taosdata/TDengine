@@ -53,6 +53,10 @@ void mndExtractTbNameFromStbFullName(const char *stbFullName, char *dst, int32_t
 const char *mndGetStbStr(const char *src);
 
 int32_t mndAllocStbSchemas(const SStbObj *pOld, SStbObj *pNew);
+// exported for unit tests: they drive the column id budget of an ALTER STB without a running cluster
+int32_t mndAddSuperTableTag(const SStbObj *pOld, SStbObj *pNew, SArray *pFields, int32_t ntags);
+int32_t mndAddSuperTableColumn(const SStbObj *pOld, SStbObj *pNew, const SMAlterStbReq *pReq, int32_t ncols,
+                               int8_t withCompress);
 void   *mndBuildVCreateStbReq(SMnode *pMnode, SVgObj *pVgroup, SStbObj *pStb, int32_t *pContLen, void *alterOriData,
                               int32_t alterOriDataLen, txn_id_t wireTxnId);
 int32_t mndSetForceDropCreateStbRedoActions(SMnode *pMnode, STrans *pTrans, SVgObj *pVgroup, SStbObj *pStb);

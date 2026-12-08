@@ -341,6 +341,8 @@ typedef struct SParseMetaCache {
   SHashObj* pExtSources;      // key is sourceName (varchar), element is SMetaRes* -> SExtSourceInfo*
   SHashObj* pExtTableMetaReq; // key is ext-table composite key, element is SExtTableMetaReq
   SHashObj* pExtTableMeta;    // key is ext-table composite key, element is SMetaRes* -> SExtTableMeta*
+
+  bool deferMissingVtableSources;
 } SParseMetaCache;
 
 int32_t collectMetaKey(SParseContext* pParseCxt, SQuery* pQuery, SParseMetaCache* pMetaCache);

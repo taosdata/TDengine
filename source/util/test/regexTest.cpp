@@ -462,22 +462,39 @@ static void *regexCancelableWorker(void *arg) {
 static bool regexCancelAndReusePool() {
   taosRegexSetPoolSize(1);
   void *charset = taosConvInit("UTF-8");
-  if (charset == nullptr) return false;
+  if (charset == nullptr) {
+    fprintf(stderr, "regexCancelAndReusePool: taosConvInit failed\n");
+    return false;
+  }
   // Warm up the single-slot pool before racing cancellation with borrowing.
-  if (taosExecRegexMatchCharset("\xe4\xb8\xad", "^(.{1})$", charset) != 0) return false;
+  if (taosExecRegexMatchCharset("\xe4\xb8\xad", "^(.{1})$", charset) != 0) {
+    fprintf(stderr, "regexCancelAndReusePool: warm-up regex match failed\n");
+    return false;
+  }
   for (int iteration = 0; iteration < 128; ++iteration) {
     RegexCancelTest state = {};
     state.charset = charset;
     TdThread worker;
-    if (taosThreadCreate(&worker, nullptr, regexCancelableWorker, &state) != 0) return false;
+    if (taosThreadCreate(&worker, nullptr, regexCancelableWorker, &state) != 0) {
+      fprintf(stderr, "regexCancelAndReusePool: iteration %d thread create failed\n", iteration);
+      return false;
+    }
     while (!state.started.load()) std::this_thread::yield();
     for (int i = 0; i < iteration % 16; ++i) std::this_thread::yield();
     if (taosThreadCancel(worker) != 0) std::abort();
     void *result = nullptr;
     if (taosThreadJoin(worker, &result) != 0) std::abort();
-    if (!state.cleaned || !state.restored) return false;
+    if (!state.cleaned || !state.restored) {
+      // Log the exact cancellation outcome so a flaky CI failure can be diagnosed.
+      fprintf(stderr, "regexCancelAndReusePool: iteration %d cleanup=%d restored=%d\n",
+              iteration, state.cleaned, state.restored);
+      return false;
+    }
     // Check slot/lock release after every cancellation, with a process deadline.
-    if (taosExecRegexMatchCharset("\xe4\xb8\xad", "^(.{1})$", charset) != 0) return false;
+    if (taosExecRegexMatchCharset("\xe4\xb8\xad", "^(.{1})$", charset) != 0) {
+      fprintf(stderr, "regexCancelAndReusePool: iteration %d pool reuse failed\n", iteration);
+      return false;
+    }
   }
   return true;
 }

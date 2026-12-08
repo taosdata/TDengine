@@ -1027,6 +1027,7 @@ struct SSTriggerRealtimeContext {
   SObjPool              tableUidPool;   // SObjPool<{uid, vgId}>
   SObjPool              windowPool;     // SObjPool<SSTriggerWindow>
   SObjPool              calcParamPool;  // SObjPool<SSTriggerCalcParam>
+  int64_t               lastMetaPoolShrinkMonoUs;
   int64_t               lastCalcParamPoolShrinkMonoUs;
 
   void     *pCalcDataCache;

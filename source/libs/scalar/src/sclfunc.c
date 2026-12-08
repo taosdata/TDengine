@@ -745,6 +745,140 @@ _return:
   return code;
 }
 
+// MySQL's OCT(N) is CONV(N,10,8). CONV treats N as unsigned whenever from_base
+// is positive, so negative arguments wrap into their 64-bit two's-complement
+// octal form -- OCT(-1) = '1777777777777777777777' -- and the result never
+// carries a sign. Argument normalization is shared with bitCountFunction above
+// on purpose: OCT(x) and BIT_COUNT(x) must agree on rounding, two's complement
+// and text-prefix parsing for the same x, otherwise the two MySQL-compatible
+// numeric-context functions drift apart as soon as one of them is adjusted.
+// VARBINARY and BLOB are rejected rather than read as raw bytes, because octal
+// has no byte-level meaning and MySQL's OCT() exposes no binary-string form.
+int32_t octFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  SColumnInfoData *pInputData = pInput->columnData;
+  SColumnInfoData *pOutputData = pOutput->columnData;
+  int8_t           inputType = (int8_t)GET_PARAM_TYPE(&pInput[0]);
+
+  int32_t    timePrecision = pInputData->info.precision;
+  int8_t     decimalPrecision = GET_PARAM_PRECISON(&pInput[0]);
+  int8_t     decimalScale = GET_PARAM_SCALE(&pInput[0]);
+  timezone_t tz = pInput->tz;
+
+  int32_t code = TSDB_CODE_SUCCESS;
+  char   *convBuf = NULL;
+  int32_t convBufLen = 0;
+
+  // The extra byte holds the snprintf terminator; varDataSetLen excludes it.
+  char *outBuf = taosMemoryCalloc(OCT_MAX_DIGITS + VARSTR_HEADER_SIZE + 1, 1);
+  if (outBuf == NULL) {
+    qError("oct function alloc memory failed");
+    SCL_ERR_RET(terrno);
+  }
+
+  for (int32_t i = 0; i < pInput->numOfRows; ++i) {
+    if (colDataIsNull_s(pInputData, i)) {
+      colDataSetNULL(pOutputData, i);
+      continue;
+    }
+
+    char    *input = colDataGetData(pInputData, i);
+    uint64_t value = 0;
+
+    switch (inputType) {
+      case TSDB_DATA_TYPE_BOOL:
+      case TSDB_DATA_TYPE_TINYINT:
+      case TSDB_DATA_TYPE_SMALLINT:
+      case TSDB_DATA_TYPE_INT:
+      case TSDB_DATA_TYPE_BIGINT:
+      case TSDB_DATA_TYPE_UTINYINT:
+      case TSDB_DATA_TYPE_USMALLINT:
+      case TSDB_DATA_TYPE_UINT:
+      case TSDB_DATA_TYPE_UBIGINT:
+        // Reading a signed column into uint64_t performs the two's-complement
+        // wrap here, which is exactly MySQL's unsigned CONV behaviour. GET_TYPED_DATA
+        // expands to (_v) = (_finalType)GET_INTxx_VAL(_data), and C defines a
+        // negative-to-unsigned conversion as modulo 2^64.
+        GET_TYPED_DATA(value, uint64_t, inputType, input, 0);
+        break;
+
+      case TSDB_DATA_TYPE_TIMESTAMP: {
+        int64_t ticks = 0;
+        GET_TYPED_DATA(ticks, int64_t, inputType, input, 0);
+        int64_t number = 0;
+        if (!bitCountTimestampToInt64(ticks, timePrecision, tz, &number)) {
+          colDataSetNULL(pOutputData, i);
+          continue;
+        }
+        value = (uint64_t)number;
+        break;
+      }
+
+      case TSDB_DATA_TYPE_FLOAT:
+      case TSDB_DATA_TYPE_DOUBLE: {
+        double  number = (inputType == TSDB_DATA_TYPE_FLOAT) ? (double)GET_FLOAT_VAL(input) : GET_DOUBLE_VAL(input);
+        int64_t ival = 0;
+        if (!bitCountFloatToInt64(number, &ival)) {
+          colDataSetNULL(pOutputData, i);
+          continue;
+        }
+        value = (uint64_t)ival;
+        break;
+      }
+
+      case TSDB_DATA_TYPE_DECIMAL64:
+      case TSDB_DATA_TYPE_DECIMAL: {
+        int64_t ival = 0;
+        if (!bitCountDecimalToInt64(input, inputType, decimalPrecision, decimalScale, &ival)) {
+          colDataSetNULL(pOutputData, i);
+          continue;
+        }
+        value = (uint64_t)ival;
+        break;
+      }
+
+      case TSDB_DATA_TYPE_VARCHAR:
+      case TSDB_DATA_TYPE_NCHAR: {
+        int64_t ival = 0;
+        code = bitCountParseString(inputType, input, &convBuf, &convBufLen, pInput->charsetCxt, &ival);
+        if (code != TSDB_CODE_SUCCESS) {
+          // Not a hot path: the first failure aborts the whole batch, so the extra
+          // row index and type are free and make an NCHAR conversion failure
+          // attributable without a debugger.
+          qError("oct function parse string failed, row %d, inputType %d, code:%s", i, inputType, tstrerror(code));
+          goto _return;
+        }
+        value = (uint64_t)ival;
+        break;
+      }
+
+      default:
+        // Translate-time validation is the primary gate, but do not degrade to
+        // per-row NULL if the whitelist and this switch ever diverge.
+        qError("oct function unexpected input type %d at row %d", inputType, i);
+        code = TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+        goto _return;
+    }
+
+    // PRIo64 mirrors the PRIu64 formatting already used in this file.
+    int32_t len = snprintf(varDataVal(outBuf), OCT_MAX_DIGITS + 1, "%" PRIo64, value);
+    if (len < 1 || len > OCT_MAX_DIGITS) {
+      // Reaching this means the 22-digit bound no longer holds for uint64.
+      qError("oct function rendered %d digits, expected 1..%d for value %" PRIu64, len, OCT_MAX_DIGITS, value);
+      code = TSDB_CODE_OUT_OF_RANGE;
+      goto _return;
+    }
+    varDataSetLen(outBuf, len);
+    SCL_ERR_JRET(colDataSetVal(pOutputData, i, outBuf, false));
+  }
+
+  pOutput->numOfRows = pInput->numOfRows;
+
+_return:
+  taosMemoryFree(outBuf);
+  taosMemoryFree(convBuf);
+  return code;
+}
+
 int32_t signFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
   SColumnInfoData *pInputData = pInput->columnData;
   SColumnInfoData *pOutputData = pOutput->columnData;
@@ -6516,6 +6650,48 @@ int32_t tanFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutpu
   return doScalarFunctionUnique(pInput, inputNum, pOutput, tan);
 }
 
+int32_t cotFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t type = GET_PARAM_TYPE(pInput);
+  SColumnInfoData *input = pInput->columnData;
+  SColumnInfoData *output = pOutput->columnData;
+  _getDoubleValue_fn_t getValueFn = NULL;
+  if (!IS_DECIMAL_TYPE(type) && !IS_NULL_TYPE(type)) {
+    SCL_ERR_RET(getVectorDoubleValueFn(type, &getValueFn));
+  }
+
+  for (int32_t row = 0; row < pInput->numOfRows; ++row) {
+    if (IS_NULL_TYPE(type) || colDataIsNull_s(input, row)) {
+      colDataSetNULL(output, row);
+      continue;
+    }
+    double value = 0;
+    if (IS_DECIMAL_TYPE(type)) {
+      char text[64] = {0};
+      if (input->info.precision == 0 || input->info.precision > TSDB_DECIMAL_MAX_PRECISION ||
+          input->info.scale > input->info.precision) {
+        SCL_ERR_RET(TSDB_CODE_INVALID_PARA);
+      }
+      SCL_ERR_RET(decimalToStr((const DecimalType *)colDataGetData(input, row), type, input->info.precision,
+                               input->info.scale, text, sizeof(text)));
+      text[sizeof(text) - 1] = '\0';
+      value = taosStr2Double(text, NULL);
+    } else {
+      SCL_ERR_RET(getValueFn(input->pData, row, &value, pInput->charsetCxt));
+    }
+    if (value == 0.0) {
+      SCL_ERR_RET(TSDB_CODE_OUT_OF_RANGE);
+    }
+    double result = 1.0 / tan(value);
+    if (isinf(result) || isnan(result)) {
+      colDataSetNULL(output, row);
+    } else {
+      ((double *)output->pData)[row] = result;
+    }
+  }
+  pOutput->numOfRows = pInput->numOfRows;
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t asinFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
   return doScalarFunctionUnique(pInput, inputNum, pOutput, asin);
 }
@@ -6552,17 +6728,22 @@ int32_t floorFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOut
   return doScalarFunction(pInput, inputNum, pOutput, floorf, floor);
 }
 
-int32_t randFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+int64_t scalarRandSeed(const SScalarParam *input, int32_t row) {
+  int32_t i = input->numOfRows == 1 ? 0 : row;
+  if (IS_NULL_TYPE(GET_PARAM_TYPE(input)) || colDataIsNull_s(input->columnData, i)) return INT64_MIN;
   int32_t seed;
+  GET_TYPED_DATA(seed, int32_t, GET_PARAM_TYPE(input), colDataGetData(input->columnData, i),
+                 typeGetTypeModFromColInfo(&input->columnData->info));
+  return seed;
+}
+
+int32_t randFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
   int32_t numOfRows = inputNum == 1 ? pInput[0].numOfRows : TMAX(pInput[0].numOfRows, pInput[1].numOfRows);
   for (int32_t i = 0; i < numOfRows; ++i) {
     // for constant seed, only set seed once
     if ((pInput[0].numOfRows == 1 && i == 0) || (pInput[0].numOfRows != 1)) {
-      if (!IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[0])) && !colDataIsNull_s(pInput[0].columnData, i)) {
-        GET_TYPED_DATA(seed, int32_t, GET_PARAM_TYPE(&pInput[0]), colDataGetData(pInput[0].columnData, i),
-                       typeGetTypeModFromColInfo(&pInput[0].columnData->info));
-        taosSeedRand(seed);
-      }
+      int64_t seed = scalarRandSeed(pInput, i);
+      if (seed != INT64_MIN) taosSeedRand((int32_t)seed);
     }
     double random_value = (double)(taosRand() % RAND_MAX) / RAND_MAX;
     colDataSetDouble(pOutput->columnData, i, &random_value);
@@ -6768,7 +6949,119 @@ static int32_t doScalarFunction2(SScalarParam *pInput, int32_t inputNum, SScalar
   return TSDB_CODE_SUCCESS;
 }
 
+// Read D for one row. The caller resolves broadcast, so pIsNull only reports
+// NULL values and unsupported D types.
+static int32_t sclGetRoundD(SScalarParam* pD, int32_t idx, bool* pIsNull) {
+  *pIsNull = false;
+  if (pD == NULL || IS_NULL_TYPE(GET_PARAM_TYPE(pD))) {
+    *pIsNull = true;
+    return 0;
+  }
+  if (colDataIsNull_s(pD->columnData, idx)) {
+    *pIsNull = true;
+    return 0;
+  }
+  int8_t      type = GET_PARAM_TYPE(pD);
+  const void* data = colDataGetData(pD->columnData, idx);
+  int64_t     value = 0;
+  if (IS_DECIMAL_TYPE(type)) {
+    uint8_t prec = (uint8_t)GET_PARAM_PRECISON(pD);
+    if (prec == 0) {
+      prec = GET_DEICMAL_MAX_PRECISION(type);
+    }
+    value = decimalToInt64(data, type, prec, (uint8_t)GET_PARAM_SCALE(pD));
+  } else {
+    double dv = 0;
+    GET_TYPED_DATA(dv, double, type, data, typeGetTypeModFromColInfo(&pD->columnData->info));
+    // Clamp before narrowing: NaN fails both comparisons, infinities and huge
+    // unsigned values are saturated, so the cast stays well-defined.
+    if (dv > 30.0) {
+      value = 30;
+    } else if (dv < -30.0) {
+      value = -30;
+    } else if (dv == dv) {
+      value = (int64_t)dv;
+    }
+  }
+  value = TMIN(TMAX(value, -30LL), 30LL);
+  return (int32_t)value;
+}
+
+// DECIMAL inputs never go through the double conversion path: it would lose
+// precision for 38-digit values and change the .5 boundary semantics.
+static int32_t roundDecimalFunction(SScalarParam* pInput, int32_t inputNum, SScalarParam* pOutput) {
+  SScalarParam* pD = (inputNum == 2) ? &pInput[1] : NULL;
+  int32_t       numOfRows = (pD == NULL) ? pInput->numOfRows : TMAX(pInput->numOfRows, pD->numOfRows);
+  int8_t        inType = GET_PARAM_TYPE(pInput);
+  int8_t        outType = GET_PARAM_TYPE(pOutput);
+  uint8_t       inScale = (uint8_t)GET_PARAM_SCALE(pInput);
+  uint8_t       outPrec = (uint8_t)GET_PARAM_PRECISON(pOutput);
+  uint8_t       outScale = (uint8_t)GET_PARAM_SCALE(pOutput);
+
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    int32_t xIdx = (pInput->numOfRows == 1) ? 0 : i;
+    if (colDataIsNull_s(pInput->columnData, xIdx)) {
+      colDataSetNULL(pOutput->columnData, i);
+      continue;
+    }
+    bool    dNull = false;
+    int32_t d = 0;
+    if (pD != NULL) {
+      // Resolve broadcast here so X and D each use their own row mapping;
+      // one side can be a constant while the other has multiple rows.
+      int32_t dIdx = (pD->numOfRows == 1) ? 0 : i;
+      d = sclGetRoundD(pD, dIdx, &dNull);
+      if (dNull) {
+        colDataSetNULL(pOutput->columnData, i);
+        continue;
+      }
+    }
+    if (d >= inScale && outScale == inScale) {
+      // translateRound only changes the declared scale for a constant D, and
+      // in that case d < inScale. With a non-constant D the scales are equal,
+      // so copying the stored value keeps both the value and its scale.
+      colDataSetVal(pOutput->columnData, i,
+                    (const char*)colDataGetData(pInput->columnData, xIdx), false);
+      continue;
+    }
+
+    // If the scales ever differ, round to the declared output scale instead of
+    // copying an unscaled value into a column with a different scale.
+    int32_t    targetScale = (d >= inScale) ? (int32_t)outScale : d;
+    Decimal128 result = DECIMAL128_ZERO;
+    int32_t    code = decimalRound(colDataGetData(pInput->columnData, xIdx), inType,
+                                   inScale, targetScale, outPrec, outScale, &result);
+    if (code != TSDB_CODE_SUCCESS) {
+      sclWarn("ROUND decimal failed, inType:%d scale:%d d:%d targetScale:%d outPrec:%d outScale:%d code:%d",
+              inType, inScale, d, targetScale, outPrec, outScale, code);
+      colDataSetNULL(pOutput->columnData, i);
+      continue;
+    }
+    if (outType == TSDB_DATA_TYPE_DECIMAL64) {
+      // decimalRound validates the result against outPrecision (<= 38), but a
+      // DECIMAL64 column can only hold 18 digits. translateRound enforces that
+      // for constant D; check it here too so a malformed typeMod cannot make
+      // the low-word cast below silently truncate the high word.
+      if (outPrec > TSDB_DECIMAL64_MAX_PRECISION) {
+        sclWarn("ROUND decimal64 precision overflow, outPrec:%d outScale:%d", outPrec, outScale);
+        colDataSetNULL(pOutput->columnData, i);
+        continue;
+      }
+      Decimal64 dec64 = DECIMAL64_ZERO;
+      DECIMAL64_SET_VALUE(&dec64, DECIMAL128_LOW_WORD(&result));
+      colDataSetVal(pOutput->columnData, i, (const char*)&dec64, false);
+    } else {
+      colDataSetVal(pOutput->columnData, i, (const char*)&result, false);
+    }
+  }
+  pOutput->numOfRows = numOfRows;
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t roundFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  if (IS_DECIMAL_TYPE(GET_PARAM_TYPE(&pInput[0]))) {
+    return roundDecimalFunction(pInput, inputNum, pOutput);
+  }
   if (inputNum == 1) {
     return doScalarFunction(pInput, inputNum, pOutput, roundf, round);
   } else {

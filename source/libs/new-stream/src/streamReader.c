@@ -140,6 +140,14 @@ int32_t stReaderSetGroupOutputMode(SStreamTriggerReaderCalcInfo* pCalc, const SR
   return TSDB_CODE_SUCCESS;
 }
 
+bool stReaderCanSkipReleasedParams(const SStreamTriggerReaderCalcInfo* pCalc, const SResFetchReq* pReq) {
+  return pCalc->readerParamsReleased && !pCalc->readerHasPendingOutput && pReq->pOpParam == NULL;
+}
+
+void stReaderRecordFetchResult(SStreamTriggerReaderCalcInfo* pCalc, bool hasNext) {
+  pCalc->readerHasPendingOutput = hasNext;
+}
+
 #define STREAM_READER_PERIOD_LOG_BUFFER_SIZE 2048
 // Six int64 values, one int32, the longest status, eight uint64 values, two rates, ten optional values, and a bool.
 #define STREAM_READER_PERIOD_LOG_VALUE_BYTES (6 * 21 + 11 + 10 + 8 * 20 + 2 * 32 + 10 * 32 + 5)
@@ -196,6 +204,11 @@ bool stReaderTaskGetShallowMemoryEstimate(const SStreamReaderTask *pTask, int64_
 
   SStreamTriggerReaderInfo* pInfo = (SStreamTriggerReaderInfo*)pTask->info;
   int64_t total = sizeof(*pInfo);
+  taosRLockLatch(&pInfo->lock);
+  bool groupInputsCounted = stReaderAddMemoryBytes(&total, taosHashGetMemSize(pInfo->tableList.rollupPaths)) &&
+                            stReaderAddMemoryBytes(&total, taosHashGetMemSize(pInfo->tableList.partitionInputs));
+  taosRUnLockLatch(&pInfo->lock);
+  if (!groupInputsCounted) return false;
   taosRLockLatch(&pInfo->timeAlignScanLock);
   size_t scanBytes = taosHashGetMemSize(pInfo->pTimeAlignScans);
   size_t roundBytes = taosHashGetMemSize(pInfo->pTimeAlignRounds);
@@ -801,6 +814,10 @@ void qStreamDestroyTableInfo(StreamTableListInfo* pTableListInfo) {
   pTableListInfo->historyGIdMap = NULL;
   taosHashCleanup(pTableListInfo->uIdMap);
   pTableListInfo->uIdMap = NULL;
+  taosHashCleanup(pTableListInfo->partitionInputs);
+  pTableListInfo->partitionInputs = NULL;
+  taosHashCleanup(pTableListInfo->rollupPaths);
+  pTableListInfo->rollupPaths = NULL;
   pTableListInfo->uIdMapMode = UIDMAP_SINGLE;
 }
 
@@ -819,6 +836,8 @@ void qStreamClearTableInfo(StreamTableListInfo* pTableListInfo){
     taosHashClear(pTableListInfo->uIdMap);
   }
   taosHashClear(pTableListInfo->historyGIdMap);
+  taosHashClear(pTableListInfo->partitionInputs);
+  taosHashClear(pTableListInfo->rollupPaths);
 }
 
 static int32_t removeList(SHashObj* idMap, SStreamTableKeyInfo* table, uint64_t key){
@@ -962,6 +981,13 @@ end:
   return code;
 }
 
+// A skipped or previously retired child may have no live registration.
+int32_t qStreamRemoveRegisteredUid(SHashObj* registry, int64_t uid) {
+  if (taosHashGetSize(registry) == 0) return TSDB_CODE_SUCCESS;
+  int32_t code = taosHashRemove(registry, &uid, sizeof(uid));
+  return code == TSDB_CODE_NOT_FOUND ? TSDB_CODE_SUCCESS : code;
+}
+
 int32_t qStreamRemoveTableListAtVersion(StreamTableListInfo* pTableListInfo, int64_t uid, int64_t version) {
   int32_t code = 0;
   int32_t lino = 0;
@@ -1000,6 +1026,7 @@ int32_t qStreamRemoveTableListAtVersion(StreamTableListInfo* pTableListInfo, int
       tmp->removedVersion = version;
     }
   }
+  STREAM_CHECK_RET_GOTO(qStreamRemoveRegisteredUid(pTableListInfo->partitionInputs, uid));
   code = taosHashRemove(pTableListInfo->uIdMap, &uid, LONG_BYTES);
   
 end:
@@ -2107,6 +2134,7 @@ void streamVTableResolveResultDestroy(void *ptr) {
   if (pRes == NULL) return;
   tSimpleHashCleanup(pRes->colMap);
   tSimpleHashCleanup(pRes->tagMap);
+  taosMemoryFree(pRes->groupTableName);
   taosMemoryFree(pRes);
 }
 
@@ -2235,6 +2263,12 @@ static void releaseGroupIdMap(void* p) {
   SArray* gInfo = *((SArray**)p);
   if (gInfo == NULL) return;
   taosArrayDestroyEx(gInfo, tDestroySStreamGroupValue);
+}
+
+SHashObj* qStreamCreateGroupValueMap(SHashLockTypeE lockType) {
+  SHashObj* groups = taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, lockType);
+  taosHashSetFreeFp(groups, releaseGroupIdMap);
+  return groups;
 }
 
 static int32_t setColIdForCalcResBlock(SNodeList* colList, SArray* pDataBlock){
@@ -2398,10 +2432,8 @@ static SStreamTriggerReaderInfo* createStreamReaderInfo(void* pTask, const SStre
   STREAM_CHECK_RET_GOTO(
       qStreamBuildSchema(sStreamReaderInfo->tsSchemas, TSDB_DATA_TYPE_TIMESTAMP, LONG_BYTES, PRIMARYKEY_TIMESTAMP_COL_ID))  // first ts
   STREAM_CHECK_RET_GOTO(createDataBlockForTs(&sStreamReaderInfo->tsBlock));
-  sStreamReaderInfo->groupIdMap =
-      taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_ENTRY_LOCK);
+  sStreamReaderInfo->groupIdMap = qStreamCreateGroupValueMap(HASH_ENTRY_LOCK);
   STREAM_CHECK_NULL_GOTO(sStreamReaderInfo->groupIdMap, terrno);
-  taosHashSetFreeFp(sStreamReaderInfo->groupIdMap, releaseGroupIdMap);
 
   sStreamReaderInfo->streamTaskMap =
       taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);

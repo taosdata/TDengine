@@ -240,6 +240,9 @@ typedef struct SMetaDataFilterAPI {
   int32_t (*metaFilterCreateTime)(void *pVnode, SMetaFltParam *arg, SArray *pUids);
   int32_t (*metaFilterTableName)(void *pVnode, SMetaFltParam *arg, SArray *pUids);
   int32_t (*metaFilterTtl)(void *pVnode, SMetaFltParam *arg, SArray *pUids);
+  // Search the JSON tag inverted index of the vnode under the meta lock. Optional: when NULL, SIndexMetaArg.ivtIdx is
+  // searched directly, which is only safe for a caller that keeps the meta storage from being replaced.
+  int32_t (*metaJsonIndexSearch)(void *pVnode, SIndexJsonMultiTermQuery *pQuery, SArray *pUids);
 } SMetaDataFilterAPI;
 
 typedef enum { SFLT_NOT_INDEX, SFLT_COARSE_INDEX, SFLT_ACCURATE_INDEX } SIdxFltStatus;

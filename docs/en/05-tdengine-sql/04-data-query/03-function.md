@@ -252,6 +252,7 @@ BIT_COUNT(expr)
 
 ```sql
 CEIL(expr)
+CEILING(expr)
 ```
 
 **Function Classification**: Scalar function.
@@ -266,7 +267,7 @@ CEIL(expr)
 
 **Nested Subquery Support**: Applicable to both inner and outer queries.
 
-**Usage Notes**: Can only be used with normal columns, selection, and projection functions, not with aggregation functions.
+**Usage Notes**: Can only be used with normal columns, selection, and projection functions, not with aggregation functions. `CEILING` is a synonym for `CEIL`; it returns identical values and types for all inputs, including `NULL`, negative numbers, and exact-value numeric types.
 
 ### CORR
 
@@ -428,11 +429,14 @@ LOG10(expr)
 
 ```sql
 POW(expr1, expr2)
+POWER(expr1, expr2)
 ```
 
 **Function Classification**: Scalar function.
 
 **Function Description**: Gets the power of expr1 raised to the exponent expr2.
+
+**Synonym**: `POWER` is a synonym of `POW`; both have identical semantics and return values.
 
 **Return Type**: DOUBLE.
 
@@ -454,7 +458,7 @@ ROUND(expr[, digits])
 
 **Function Description**: Obtains the rounded result of the specified field.
 
-**Return Result Type**: Consistent with the original data type of the specified field.
+**Return Result Type**: For `DECIMAL64`/`DECIMAL` inputs the result is DECIMAL; integer inputs return BIGINT; `FLOAT`/`DOUBLE` inputs return DOUBLE. For DECIMAL inputs, the result precision and scale depend on `digits` as described below.
 
 **Applicable Data Types**:
 
@@ -472,7 +476,9 @@ ROUND(expr[, digits])
 - If the input value is of INTEGER type, regardless of the value of `digits`, it will only return INTEGER type, without retaining decimals.
 - `digits` greater than zero means operating on the decimal places, rounding to `digits` decimal places. If the number of decimal places is less than `digits`, no rounding operation is performed, and it is returned directly.
 - `digits` less than zero means discarding the decimal places and rounding the number to the left of the decimal point by `digits` places. If the number of places to the left of the decimal point is less than `digits`, returns 0.
-- Since the DECIMAL type is not yet supported, this function will use DOUBLE and FLOAT to represent results containing decimals, but DOUBLE and FLOAT have precision limits, and using this function may be meaningless when there are too many digits.
+- `DECIMAL64` and `DECIMAL` inputs are supported. Exact values are rounded half away from zero (for example, 2.5 becomes 3 and -2.5 becomes -3), while `FLOAT` and `DOUBLE` inputs keep the C library `round()` behavior.
+- For DECIMAL inputs with input precision `p` and scale `s`, a constant `digits` that requires fewer decimal places sets the result scale to `digits` (or 0 when `digits` is negative) and the precision to `(p-s)+1+digits` for non-negative `digits`, or `(p-s)+|digits|` for negative `digits`. A DECIMAL64 result is promoted to DECIMAL128 when its precision exceeds 18. A non-constant `digits` copies the input type attributes. If the rounded value does not fit the result precision, NULL is returned.
+- Any `|digits|` greater than 30 is truncated to 30.
 - Can only be used with regular columns, selection (Selection), projection (Projection) functions, and cannot be used with aggregation (Aggregation) functions.
 - `digits` is supported from version 3.3.3.0.
 
@@ -553,6 +559,24 @@ TAN(expr)
 **Applicable to**: Tables and supertables.
 
 **Usage Instructions**: Can only be used with regular columns, selection (Selection), projection (Projection) functions, and cannot be used with aggregation (Aggregation) functions.
+
+### COT
+
+```sql
+COT(expr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the cotangent of `expr`, expressed in radians. Returns `NULL` for a `NULL` input. A zero input causes the query to return an out-of-range error.
+
+**Return Result Type**: DOUBLE.
+
+**Applicable Data Types**: Numeric types, including `DECIMAL`.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
 
 ### PI
 
@@ -746,6 +770,97 @@ taos> SELECT MOD(1, 0);
          mod(1,0)          |
 ============================
  NULL                      |
+Query OK, 1 row(s) in set
+```
+
+### OCT
+
+```sql
+OCT(N)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the octal string representation of `N`, equivalent to MySQL's `CONV(N,10,8)`. `N` is treated as an unsigned 64-bit integer.
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: `VARCHAR`, up to 22 characters long.
+
+**Applicable Data Types**:
+
+- `N`: TINYINT, SMALLINT, INT, BIGINT and their unsigned variants, BOOL, FLOAT, DOUBLE, DECIMAL, VARCHAR, NCHAR, TIMESTAMP.
+- VARBINARY, BLOB, MEDIUMBLOB, JSON and GEOMETRY are not supported.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Returns NULL if `N` is NULL.
+- The result contains no leading zeros, and `OCT(0)` returns `0`.
+- Signed negative numbers wrap in 64-bit two's complement, and the result carries no minus sign. The `from_base` of `CONV(N,10,8)` is positive, so `N` is treated as unsigned. For example, `OCT(-1)` returns `1777777777777777777777`, and `OCT(-2)` returns `1777777777777777777776`.
+- Unsigned integers are zero-extended to 64 bits. `OCT(18446744073709551615)` returns `1777777777777777777777`, which is the upper bound of 22 characters.
+- BOOL TRUE returns `1` and FALSE returns `0`.
+- FLOAT, DOUBLE and DECIMAL are first rounded to the nearest integer (half values away from zero), then converted to octal in 64-bit two's complement; NaN, positive or negative infinity, and values outside the BIGINT range after rounding return NULL. For example, `OCT(16.5)` returns `21` (16.5 rounds to 17), and `OCT(-2.5)` returns `1777777777777777777775` (rounds to -3).
+- VARCHAR and NCHAR are parsed as a decimal integer prefix: leading blanks are skipped, an optional sign is accepted, and parsing stops at the first non-digit character. Text that cannot be parsed returns 0; an integer part beyond the BIGINT range saturates at the BIGINT boundary without a warning. For example, `OCT('20')` returns `24`.
+- TIMESTAMP is formatted in the connection time zone as the decimal value `YYYYMMDDHHMMSS`, with the fractional second rounded to the nearest second, and the resulting value is then converted to octal. For the same timestamp text parsed in each session's own time zone, `OCT` returns the same result (the value is built from the local date-time components only); conversely, one instant (the same tick value) renders as different digits in different session time zones. Values that cannot be converted to a local date-time within years 0 to 9999 return NULL.
+- The rounding, two's complement and text parsing rules are identical to those of [BIT_COUNT](#bit_count).
+
+**Differences from MySQL 8.0**:
+
+- Return type: MySQL returns a string in the current character set, while TDengine returns `VARCHAR`. The content always consists of ASCII octal digits, so there is no character set ambiguity.
+- Binary arguments: MySQL parses `VARBINARY` and `BLOB` with the string-to-number rules before converting them to octal, while TDengine rejects them at translation time. If you need that behavior, `BLOB` and `MEDIUMBLOB` can first go through an explicit `CAST(... AS VARCHAR)`; `VARBINARY` is not accepted as `CAST` input, so no such workaround exists for it.
+- Floating-point special values and out-of-range values: NaN, positive or negative infinity, and values outside the 64-bit integer range after rounding return NULL in TDengine, while the MySQL result varies with the version and the conversion rules.
+- Text arguments: TDengine raises no per-row warning and saturates the integer part at the signed 64-bit boundary on overflow, while MySQL uses the unsigned 64-bit range and its own warning rules.
+- TIMESTAMP: both sides use the `+0` `YYYYMMDDHHMMSS` numeric context; MySQL `DATETIME` supports years 1000 to 9999, while the range of the TDengine `TIMESTAMP` type is defined by the engine. A time text that cannot be parsed reports an error at the `CAST` stage when it is a literal, but converts to 0 (the epoch) without an error when a column value fails at run time, in which case `OCT` returns the octal form of that 0 value.
+- Result length limit: MySQL returns NULL when the result of a string function exceeds `max_allowed_packet`; TDengine has no such variable, and the result of `OCT` is always at most 22 bytes, so this path is never triggered.
+- Other types: TDengine rejects JSON and GEOMETRY arguments at translation time.
+
+**Example**:
+
+```sql
+taos> SELECT OCT(12);
+ oct(12) |
+==========
+ 14      |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT(0), OCT(8), OCT(20), OCT(1024);
+ oct(0) | oct(8) | oct(20) | oct(1024) |
+========================================
+ 0      | 10     | 24      | 2000      |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT(-1), OCT(-2);
+ oct(-1)                | oct(-2)                |
+==================================================
+ 1777777777777777777777 | 1777777777777777777776 |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT(16.5), OCT(16.4), OCT(2.5), OCT(-2.5);
+ oct(16.5) | oct(16.4) | oct(2.5) | oct(-2.5)              |
+============================================================
+ 21        | 20        | 3        | 1777777777777777777775 |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT('20'), OCT('12abc'), OCT('abc');
+ oct('20') | oct('12abc') | oct('abc') |
+========================================
+ 24        | 14           | 0          |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT(CAST('2026-11-23 15:45:22' AS TIMESTAMP));
+ oct(cast('2026-11-23 15:45:22' as timestamp)) |
+================================================
+ 446655103061132                               |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT(NULL), OCT(1e308);
+ oct(null) | oct(1e308) |
+=========================
+ NULL      | NULL       |
 Query OK, 1 row(s) in set
 ```
 
@@ -1128,6 +1243,64 @@ CONCAT_WS(separator_expr, expr1, expr2 [, expr] ... )
 **Nested Subquery Support**: Applicable to both inner and outer queries.
 
 **Applicable to**: Tables and supertables.
+
+### FORMAT
+
+```sql
+FORMAT(X, D [, locale])
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Rounds the number `X` to `D` decimal places and formats it as a string with thousands grouping, in the form `#,###,###.##`. The semantics follow [MySQL FORMAT](https://mysql.net.cn/doc/refman/8.0/en/string-functions.html#function_format).
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: `VARCHAR`.
+
+**Applicable Data Types**: `X` is a numeric type (integer or floating point) or `DECIMAL`; `D` is a numeric type; `locale` is a string constant.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**
+
+- Returns NULL when `X` or `D` is NULL.
+- A negative `D` is treated as 0, so the result has no decimal point or fractional part; a non-integer `D` is rounded to an integer first; a `D` greater than 30 is treated as 30.
+- When `locale` is omitted or NULL, the default `en_US` is used.
+- The supported locales are `en_US` (thousands separator `,`, decimal point `.`) and `de_DE` (thousands separator `.`, decimal point `,`). Both group digits in threes.
+- Specifying an unsupported `locale` raises an error.
+- For a negative number the minus sign comes first, and thousands grouping applies only to its absolute value.
+- `DECIMAL` values are rounded in exact decimal arithmetic without a floating-point conversion.
+
+**Examples**
+
+```sql
+taos> SELECT FORMAT(12332.123456, 4);
+ format(12332.123456,4) |
+==========================
+            12,332.1235 |
+Query OK, 1 row(s) in set
+
+taos> SELECT FORMAT(12332.2, 0);
+ format(12332.2,0) |
+====================
+            12,332 |
+Query OK, 1 row(s) in set
+
+taos> SELECT FORMAT(12332.2, 2, 'de_DE');
+ format(12332.2,2,'de_DE') |
+============================
+                   12.332,20 |
+Query OK, 1 row(s) in set
+
+taos> SELECT FORMAT(NULL, 2);
+ format(null,2) |
+=================
+ NULL           |
+Query OK, 1 row(s) in set
+```
 
 ### FIND_IN_SET
 
@@ -1984,41 +2157,6 @@ SHA2(expr, hash_length)
 taos> SELECT SHA2('mytext', 224) \G;
 *************************** 1.row ***************************
 sha2('mytext', 224): 576e8f2cf59ebc59dd7659c48916f162ae0cf35937563999d5a7800e
-Query OK, 1 row(s) in set
-```
-
-#### SM3
-
-```sql
-SM3(expr)
-```
-
-**Function Classification**: Scalar function.
-
-**Function Description**: Calculates a digest of `expr` with the SM3 hash algorithm (GB/T 32905-2016) and returns the 256-bit digest as a 64-character lowercase hexadecimal string.
-
-**Return Type**: VARCHAR.
-
-**Applicable Data Types**:
-
-- `expr`: VARCHAR, NCHAR, VARBINARY.
-
-**Nested Subquery Support**: Applicable to both inner and outer queries.
-
-**Applicable to**: Tables and supertables.
-
-**Usage Notes**:
-
-- If `expr` is NULL, returns NULL.
-- An `NCHAR` value is encoded as UTF-8 before the digest is calculated.
-- Use it to compare data or check integrity, for example by calculating the digest of the same field in the source database and in TDengine.
-
-**Example**:
-
-```sql
-taos> SELECT sm3('abc') \G;
-*************************** 1.row ***************************
-sm3('abc'): 66c7f0f462eeedd9d1f2d46bdc10e4e24167c4875cf2f7a2297da02b8f4ba8e0
 Query OK, 1 row(s) in set
 ```
 

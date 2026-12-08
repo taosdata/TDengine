@@ -270,6 +270,7 @@ typedef enum {
 
 #define ENCRYPTED_LEN(len)  (len / 16) * 16 + (len % 16 ? 1 : 0) * 16
 #define ENCRYPT_KEY_LEN     16
+#define KEY_FINGERPRINT_HEX_LEN 64  // hex form of a SHA-256 digest of the taosk keys
 #define ENCRYPT_KEY_LEN_MIN 8
 
 #define ENCRYPT_KEY_EXPIRE_STRATEGY_LEN 16
@@ -788,6 +789,24 @@ static inline bool tsdbReplicaCfgInRange(int32_t count, int32_t selfIndex, int32
 #define TSDB_SHOW_VALIDATE_VIRTUAL_TABLE_ERROR 512
 
 #define PRIMARYKEY_TIMESTAMP_COL_ID    1
+// Reserved column id of the hidden receive-time column (RECORD_RECV_TIME). User column ids are always smaller,
+// and the column stays last in a schema ordered by column id. It is INT16_MAX - 1 rather than INT16_MAX because
+// tsdbDataFileRW.c / tsdbSttFileRW.c use cid == INT16_MAX as the end-of-block-columns sentinel.
+#define TSDB_RECV_TIME_COL_ID          (INT16_MAX - 1)
+#define IS_RECV_TIME_COL_ID(colId)     ((colId) == TSDB_RECV_TIME_COL_ID)
+// True if the column array pCols[0..nCols) ends with the hidden receive-time column. Works on any array of structs
+// that have a colId member (SSchema, SFieldWithOptions, ...). It only asks whether the last column is the hidden
+// one, so it makes no assumption about the first column. pCols and nCols may be evaluated twice.
+#define HAS_RECV_TIME_COL(pCols, nCols) ((nCols) > 0 && IS_RECV_TIME_COL_ID((pCols)[(nCols) - 1].colId))
+// Internal name of the hidden receive-time column. It is only used inside the server and is never shown to
+// clients. Name based lookups (add / drop / rename / modify column, duplicate check) skip the hidden column and
+// identify it by TSDB_RECV_TIME_COL_ID, so a user column with the same name does not conflict with it.
+#define TSDB_RECV_TIME_COL_NAME        "__taos_recv_time_col"
+// Row length taken by the hidden column; it counts against the row length limit of a table that has it.
+#define TSDB_RECV_TIME_COL_BYTES       8
+// RECORD_RECV_TIME option values (table level only).
+#define RECV_TIME_OFF       0
+#define RECV_TIME_ON        1
 #define ROWSET_COL_ID_START            (PRIMARYKEY_TIMESTAMP_COL_ID + 1)
 #define COL_REACH_END(colId, maxColId) ((colId) > (maxColId))
 

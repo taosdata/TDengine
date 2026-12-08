@@ -1,0 +1,22 @@
+import Link from '@docusaurus/Link';
+
+## 26. Parquet Export Parameters {#parquet-导出参数}
+
+The following 4 named keys belong inside the Parquet DSN for `taosx run --to`, not as standalone CLI options. Direct DSN defaults do not replace GUI initial values. This table does not cover all transformations, target database writes, source queries, resources, or health settings. See [Export Parquet](../05-publishing-and-export/03-parquet-export.md) for operation, verification, and troubleshooting.
+
+Format: `parquet:/absolute/path/sample.parquet?overwrite=false&compression=zstd`. The path belongs to the actual taosX execution host; use that host's Windows or Linux paths. Quote the entire DSN for the shell and URL-encode reserved characters. Read parameters cannot be copied to export targets.
+
+| Parameter and type | When unset and unit | Required and applicability | Usage |
+| --- | --- | --- | --- |
+| <Link id="parquet-sink-overwrite" /> `overwrite`<br />Boolean string true or false | false<br />Unit: none | No; output preparation and promotion of temporary files to final files | Only lowercase true/false are accepted, not 1, 0, or empty strings. With false, an existing final file or same-named .part causes failure; final placement also requires a filesystem supporting and permitting same-directory hard links. true deletes an existing .part first, then deletes the old final file after the new file completes before attempting replacement. The old file is not guaranteed to remain if replacement fails. Preserve old results first and prefer new filenames. This does not append. |
+| <Link id="parquet-sink-compression" /> `compression`<br />Enum string | uncompressed<br />Unit: none | No; Parquet writer creation | Supports case-sensitive uncompressed, snappy, gzip, brotli, lz4_raw, zstd; lz4 and empty strings are invalid. Confirm downstream reader support first. |
+| <Link id="parquet-sink-compression-level" /> `compression_level`<br />Nonnegative integer, range checked by compression method | Unset; compression library default level<br />Unit: level | No; only with compression zstd, gzip, or brotli | zstd: 1–22; gzip: 0–9; brotli: 0–11. Setting it for uncompressed, snappy, or lz4_raw causes an error. Empty strings differ from omission. Higher levels may increase CPU use and duration; do not treat them as production defaults. |
+| <Link id="parquet-sink-row-group-size" /> `row_group_size`<br />Integer, 1024–10000000 | 131072<br />Unit: rows/Row Group | No; Parquet writer creation | Maximum rows per group, not whole-file rows or read-side batch_size. Smaller values may flush more often but reduce compression and increase metadata overhead. Measure representative queries first. Empty strings and out-of-range values cause errors. |
+
+### 26.1 Output and Overwrite Boundaries {#输出与覆盖边界}
+
+Paths must end in lowercase `.parquet`. Write to same-directory `<文件名>.part` first, then place the final file. A `.part` file, correct extension, or command exit code 0 does not replace standard-reader verification of rows, schema, and values.
+
+With `overwrite=false`, an existing final file or same-named `.part` prevents export. Check the execution node and both paths first. Do not delete running tasks' files to retry. This mode also requires filesystem support and runtime permission for same-directory hard links. Write permission alone does not establish this, and changing filenames within an unsupported filesystem does not fix it. `overwrite=true` deletes an existing same-named `.part` during preparation. After writing the new file, it deletes the old final file before attempting replacement. Failed replacement does not guarantee preservation of the old file or cross-platform atomic overwrite. Preserve old results and prefer new filenames. Appending is unsupported.
+
+Compression must be compatible with downstream readers. Higher levels may increase CPU and duration. Row Group limits rows per group, not per file. Actual activity and metric interpretation is maintained in the export guide.

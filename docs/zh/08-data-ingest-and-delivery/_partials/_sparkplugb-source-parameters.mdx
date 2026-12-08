@@ -1,0 +1,26 @@
+import Link from '@docusaurus/Link';
+
+## 13. Sparkplug B 读取参数 {#sparkplug-b-读取参数}
+
+下面的命名键位于 `taosx run --from` 的 `sparkplugb://` 源 DSN 内，共 10 个，其中六个连接参数复用 MQTT 的定义，四个订阅参数见下表。它们不是独立的 CLI 选项，也不包含全部共享高级、消息映射或目标写入参数。完整操作见 [Sparkplug B](../03-data-ingestion/04-messages/04-sparkplug-b.md)。
+
+连接参数的类型、默认值、证书和文件读取语法只维护一份：[`ca`](../09-reference/03-dsn-and-parameters.md#mqtt-source-ca)、[`cert`](../09-reference/03-dsn-and-parameters.md#mqtt-source-cert)、[`cert_key`](../09-reference/03-dsn-and-parameters.md#mqtt-source-cert-key)、[`client_id`](../09-reference/03-dsn-and-parameters.md#mqtt-source-client-id)、[`keep_alive`](../09-reference/03-dsn-and-parameters.md#mqtt-source-keep-alive)、[`version`](../09-reference/03-dsn-and-parameters.md#mqtt-source-version)。这里只复用上面六个键，不代表普通 MQTT 的其他选项也同样有效。
+
+地址格式为 `sparkplugb://USER:PASSWORD@broker.example.com:1883`；认证需要用户名和密码配套，只提供一项不会组成认证对。多 Broker 是并行建立连接，不是故障转移列表；每个有效地址都要有主机和端口，配置里不完整的地址会被跳过，完全没有有效地址时报错。同一业务经多个 Broker 转发时，先检查重复接入和实际的源标识。
+
+### 13.1 订阅与协议 {#订阅与协议}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="sparkplugb-source-group-id" /> `group_id`<br />非空字符串，区分大小写 | 无默认<br />单位：无 | 是；生成 spBv1.0 下的订阅主题 | 源端的 Sparkplug 分组标识，不是 Client ID 或 Kafka 消费组。整项会去掉首尾空白，空值视为缺失并报错；要和源主题逐字检查。首次选择已获授权的具体分组，不要用扩大通配符代替权限和对象的检查。 |
+| <Link id="sparkplugb-source-node-device-list" /> `node_device_list`<br />英文逗号分隔的节点或节点/设备列表 | 未设置或全为空白时，按选定消息类型订阅组内 # 范围<br />单位：节点或设备标识 | 首次建议显式限定；按消息类型生成具体订阅主题 | 例如 node1,node1/device1；节点类型使用 node1，设备类型使用 node1/device1，STATE 使用节点。只填 node1 却选择 DDATA 时，不会生成设备订阅。只有逗号等非空但没有有效条目时，会形成空列表，没有订阅，也不代表未设置；整项的首尾空白会被裁剪，内部的每一项不要附加空格。多 Broker 下的同一业务还要排除重复。 |
+| <Link id="sparkplugb-source-message-types" /> `message_types`<br />英文逗号分隔的 NBIRTH、NDEATH、DBIRTH、DDEATH、NDATA、DDATA、NCMD、DCMD、STATE | 无默认<br />单位：消息类型 | 是；订阅和解码 | 必须使用大写，逐项去掉首尾空白；缺失或全为空白时报错，未知类型也会报错。只有逗号会得到空列表，不产生订阅；应主动选择业务类型。需要解析 alias 名称时，要包含对应的 Birth，不要把 NCMD/DCMD 的订阅权当作主动控制设备的授权。 |
+| <Link id="sparkplugb-source-rebirth-cmd" /> `rebirth_cmd`<br />布尔字符串 true 或 false | false；未设置或空白都不开启<br />单位：无 | 否；启用须获源端控制授权；正式采集和服务器取样中的 REBIRTH 请求 | 只接受小写的 true/false，其他非空字符串会报错。启用后会对已指定的节点发送初始请求，也可能在后续无法解析 alias 名称时发送请求；取样同样可能发送，不能当作无副作用的检索。需要授权发布到 spBv1.0/分组/NCMD/节点，不能靠反复控制生产节点来补救缺失的 Birth。 |
+
+### 13.2 固定会话与验收 {#固定会话与验收}
+
+本入口固定使用 Clean Session / Clean Start，订阅 QoS 固定为 `1`。普通 MQTT 的 `topics`、`clean_session`、缓存和原始留存查询键不能照搬。固定 Client ID 不代表保留会话，MQTT 重连也不保证补回断线期间的历史变化。
+
+检索样例时会建立独立 Client ID 的真实订阅；启用 `rebirth_cmd` 后，取样也可能向源端发送控制消息，不是无副作用的预览。源端的 ACL 要分别覆盖采集、连通性检查和取样的客户端标识；配置、日志和授权的排查见指南。
+
+先检索获准小范围的 Birth 和新值，在目标端检查 Group、节点、设备、metric 的名称和类型、时间和值。没有数据时先检查实际的订阅主题和空列表，再检查 Birth/alias，不要用扩大通配范围或反复 REBIRTH 代替排障。日志和指标的获取见 [日志与性能](../08-operations/03-logs-and-performance.md)，重启后仍要重新验收映射和新值，不要把连接成功当作恢复完成。

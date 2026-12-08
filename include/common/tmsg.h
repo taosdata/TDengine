@@ -1586,6 +1586,7 @@ typedef struct {
   SVtableReferenceExt referenceExt;
   int8_t        secureDelete;
   int8_t        hasInheritors;  // 1 if other VSTs inherit from this STB (non-leaf)
+  int8_t        recordRecvTime;  // 1 if RECORD_RECV_TIME of the table is on (hidden column exists)
 } STableMetaRsp;
 
 typedef struct {
@@ -2095,6 +2096,7 @@ typedef struct {
   int8_t   virtualStb;
   int8_t   secureDelete;
   int8_t   securityLevel;
+  int8_t   recordRecvTime;  // 0 off, 1 on
   // VST inheritance
   int8_t   numParents;
   char     parentStbFNames[TSDB_MAX_VST_PARENTS][TSDB_TABLE_FNAME_LEN];
@@ -2144,6 +2146,7 @@ typedef struct {
   SArray* pTypeMods;
   int8_t  secureDelete;
   int8_t  securityLevel;
+  int8_t  recordRecvTime;  // TSDB_ALTER_TABLE_UPDATE_OPTIONS: -1 not specified in this ALTER, else 0/1
   // VST inheritance: for ADD_BASE_ON / DROP_BASE_ON
   int8_t   numParents;
   char     parentStbFNames[TSDB_MAX_VST_PARENTS][TSDB_TABLE_FNAME_LEN];
@@ -2972,6 +2975,7 @@ typedef struct {
   char     parentStbNames[TSDB_MAX_VST_PARENTS][TSDB_TABLE_NAME_LEN];
   int16_t  ownColStart;  // index of first own (non-inherited) column; 0 when no inheritance
   int16_t  ownTagStart;  // index of first own (non-inherited) tag; 0 when no inheritance
+  int8_t   recordRecvTime;  // 0 off, 1 on; a normal table reports 1 when the hidden column exists
 } STableCfg;
 
 typedef STableCfg STableCfgRsp;
@@ -4176,6 +4180,8 @@ void    tFreeSConfigRsp(SConfigRsp* pRsp);
 typedef struct {
   int32_t dnodeId;
   int32_t keyVersion;  // Local key version
+  int8_t  force;       // 1: startup sync, compare fingerprint only (ignore keyVersion)
+  char    fingerprint[KEY_FINGERPRINT_HEX_LEN + 1];  // hex SHA-256 of local keys, empty if unknown
 } SKeySyncReq;
 
 int32_t tSerializeSKeySyncReq(void* buf, int32_t bufLen, SKeySyncReq* pReq);
@@ -4196,10 +4202,15 @@ typedef struct {
   int64_t createTime;        // Key creation time
   int64_t svrKeyUpdateTime;  // Server key update time
   int64_t dbKeyUpdateTime;   // Database key update time
+  int8_t  confirmed;         // 1 if the responder holds a confirmed key marker
+  char    fingerprint[KEY_FINGERPRINT_HEX_LEN + 1];  // hex SHA-256 of responder's keys
 } SKeySyncRsp;
 
 int32_t tSerializeSKeySyncRsp(void* buf, int32_t bufLen, SKeySyncRsp* pRsp);
 int32_t tDeserializeSKeySyncRsp(void* buf, int32_t bufLen, SKeySyncRsp* pRsp);
+
+// Build the answer to a key sync request from this node's keys (implemented in tencrypt.c)
+int32_t taosBuildKeySyncRsp(const SKeySyncReq* req, SKeySyncRsp* rsp);
 
 typedef struct {
   int32_t reserved;
@@ -5971,6 +5982,12 @@ typedef struct SSysTableScanVtbRefReq {
   char    colName[TSDB_COL_NAME_LEN];      // referenced column name on the target table
 } SSysTableScanVtbRefReq;
 
+// Only aligned stream lookups carry the original virtual column through layered reference resolution.
+typedef struct SStreamVtbRefReq {
+  SSysTableScanVtbRefReq req;
+  char                   virtualColName[TSDB_COL_NAME_LEN];
+} SStreamVtbRefReq;
+
 typedef struct SSysTableScanOperatorParam {
   SArray* pVtbRefReqs;  // SArray<SSysTableScanVtbRefReq>
 } SSysTableScanOperatorParam;
@@ -6089,6 +6106,7 @@ typedef struct {
 } SResFetchReq;
 
 #define SRES_FETCH_FOLLOWER_READ_FRAME_VERSION 1
+#define SRES_FETCH_VTB_REF_COLUMNS_FRAME_MAGIC UINT32_C(0x5652434c)
 #define SRES_FETCH_FOLLOWER_READ_FRAME_MAGIC   UINT32_C(0x46525244)
 
 int32_t tSerializeSResFetchReq(void* buf, int32_t bufLen, SResFetchReq* pReq, bool needStreamRtInfo, bool needStreamGrpInfo);
@@ -6447,6 +6465,11 @@ typedef struct SVCreateStbReq {
 int tEncodeSVCreateStbReq(SEncoder* pCoder, const SVCreateStbReq* pReq);
 int tDecodeSVCreateStbReq(SDecoder* pCoder, SVCreateStbReq* pReq);
 
+// RECORD_RECV_TIME: grow the column arrays from n to n + 1 entries and fill the last one with the hidden receive-time
+// column (reserved column id, always last). ppCmpr and ppExt may be NULL when the caller has no such array. The
+// caller updates its own column counts.
+int32_t tAppendRecvTimeColumn(SSchema** ppCols, SColCmpr** ppCmpr, SExtSchema** ppExt, int32_t n);
+
 // TDMT_VND_DROP_STB ==============
 typedef struct SVDropStbReq {
   char*    name;
@@ -6545,6 +6568,7 @@ typedef struct SVCreateTbReq {
   int32_t           nOwnTagDefs;
   SVChildOwnTagDef *pOwnTagDefs;
   SVtableReferenceExt referenceExt;
+  int8_t              recordRecvTime;  // 0 off, 1 on; normal table only (a super table uses SMCreateStbReq, a child table follows its super table)
 } SVCreateTbReq;
 
 int  tEncodeSVCreateTbReq(SEncoder* pCoder, const SVCreateTbReq* pReq);
@@ -6678,6 +6702,7 @@ typedef struct SVAlterTbReq {
   int32_t  newCommentLen;
   char*    newComment;
   int64_t  ctimeMs;    // fill by vnode
+  int8_t   recordRecvTime;  // -1 not specified in this ALTER, else 0/1
   int8_t   source;     // TD_REQ_FROM_TAOX-taosX or TD_REQ_FROM_APP-taosClient
   uint32_t compress;   // TSDB_ALTER_TABLE_UPDATE_COLUMN_COMPRESS
   SArray*  pMultiTag;  // TSDB_ALTER_TABLE_ADD_MULTI_TAGS and TSDB_ALTER_TABLE_UPDATE_CHILD_TABLE_TAG_VAL

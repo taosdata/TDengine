@@ -38,6 +38,7 @@ table_option: {
     COMMENT 'string_value'
   | SMA(col_name [, col_name] ...)
   | TTL value
+  | RECORD_RECV_TIME {0 | 1}
 }
 ```
 
@@ -57,6 +58,7 @@ table_option: {
 1. `COMMENT`：表注释。可用于超级表、子表和普通表。最大长度为 1024 个字节。
 2. `SMA`：Small Materialized Aggregates，提供基于数据块的预计算以加速聚合查询。预计算类型包括 `MAX`、`MIN` 和 `SUM`。默认情况下，系统会为大多数列创建块级 `SMA`，部分类型如 `BINARY`、`NCHAR` 等默认不创建；当建表时显式指定 `SMA(col_name, ...)` 时，仅对指定列创建块级 `SMA`。可用于超级表和普通表。
 3. `TTL`：Time to Live，用于指定表的生命周期。指定 `TTL` 后，当该表的存在时间超过 `TTL` 指定的时间后，TDengine 会自动删除该表。这个删除时间只是大致时间，系统不保证到期后立即删除，但会保证最终删除。`TTL` 单位是天，取值范围为 `[0, 2147483647]`，默认为 `0`，表示不限制，到期时间为表创建时间加上 `TTL` 时间。`TTL` 与数据库 `KEEP` 参数没有关联，如果 `KEEP` 比 `TTL` 小，在表被删除之前数据也可能已经被删除。
+4. `RECORD_RECV_TIME`：是否记录数据到达服务端的时间。取值为 `0`（关闭，默认）或 `1`（开启），仅支持表级设置，超级表与普通表均可用，子表继承超级表的设置。开启后，服务端为每行记录一个接收时间，可通过伪列 [`_recv_time`](../04-data-query/01-query.md#伪列) 查询，`SELECT *` 和 `DESCRIBE` 不显示该列，用户也不能写入该列。每行增加 8 字节，计入行长度上限。开启前写入的历史行读出 `NULL`；关闭后再次开启，得到的是全新的列，不恢复关闭期间的值。虚拟表、系统表不支持该选项。当前取值可用 `SHOW CREATE TABLE` 查看。
 
 ### 创建普通表
 
@@ -145,6 +147,7 @@ alter_table_options:
 alter_table_option: {
     TTL value
   | COMMENT 'string_value'
+  | RECORD_RECV_TIME {0 | 1}
 }
 ```
 
@@ -163,11 +166,13 @@ alter_table_option: {
 9. `DROP TAG`：删除标签。
 10. `RENAME TAG`：修改自有标签的名称。仅改变标签的显示名称，标签值保持不变。新名称不能与该表已有的列名或标签名重复。自 3.4.3.0 版本开始支持。
 11. 普通表不支持标签引用：`ADD TAG ... FROM ...` 和 `SET TAG ... = db_name.table_name.tag_name` 均报错；`JSON` 类型标签不能通过 `ADD TAG` 追加。
+12. `RECORD_RECV_TIME`：开启或关闭接收时间记录，对已存在的表生效，说明见下方“参数说明”。
 
 **参数说明**
 
 1. `COMMENT`：表注释。可用于超级表、子表和普通表。最大长度为 1024 个字节。
 2. `TTL`：表的生命周期（单位：天）。取值为 `[0, 2147483647]`，`0` 表示不限制。超过该天数后，系统会最终自动删除该表（不保证到期立即删除）。到期时间按表创建时间起算；与数据库 `KEEP` 无关。
+3. `RECORD_RECV_TIME`：是否记录数据到达服务端的时间，取值为 `0`（关闭）或 `1`（开启）。说明见[创建表](#创建表)的参数说明。对普通表执行 `SHOW CREATE TABLE` 时，开启的表会输出 `RECORD_RECV_TIME 1`，关闭的表不输出该选项。
 
 #### 增加列
 
@@ -228,6 +233,27 @@ ALTER TABLE tb_name TTL value;
 ```sql
 ALTER TABLE tb_name COMMENT 'string_value';
 ```
+
+#### 记录接收时间
+
+表选项 `RECORD_RECV_TIME` 控制是否记录数据到达服务端的时间，可在建表时指定，也可对已存在的表修改：
+
+```sql
+-- 建表时开启
+CREATE TABLE dev_status (ts TIMESTAMP, status INT) RECORD_RECV_TIME 1;
+
+-- 对已存在的表开启或关闭
+ALTER TABLE dev_status RECORD_RECV_TIME 1;
+ALTER TABLE dev_status RECORD_RECV_TIME 0;
+
+-- 查看当前取值
+SHOW CREATE TABLE dev_status;
+
+-- 查询接收时间
+SELECT ts, status, _recv_time FROM dev_status;
+```
+
+开启后，写入的每一行都会记录一个服务端接收时间，可通过伪列 `_recv_time` 查询。接收时间与数据自身的时间戳 `ts` 无关：实时写入时二者接近，历史数据补录时可能相差很大，因此不要直接把 `_recv_time - ts` 当作链路延迟。开启之前写入的历史行读出 `NULL`。该选项通常只用于问题排查，排查结束后应及时关闭。
 
 ### 修改子表
 

@@ -11,8 +11,8 @@ For no-code ingestion and delivery, see [Data Ingest and Delivery](../08-data-in
 
 This chapter includes:
 
-- [Connected Vehicles](./01-car.md)
-- [New Energy](./02-new-energy.md)
-- [Smart Oilfield](./03-oil.md)
-- [Smart Manufacturing](./04-manufacture.md)
-- [Finance](./05-finance.md)
+- [Connected Vehicles](01-car.md)
+- [New Energy](02-new-energy.md)
+- [Smart Oilfield](03-oil.md)
+- [Smart Manufacturing](04-manufacture.md)
+- [Finance](05-finance.md)
