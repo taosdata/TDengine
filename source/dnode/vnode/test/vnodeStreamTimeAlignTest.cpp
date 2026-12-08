@@ -21,6 +21,7 @@
 #include <future>
 #include <utility>
 #include <vector>
+#include "functionMgt.h"
 #include "meta.h"
 #include "monitor.h"
 #include "qworker.h"
@@ -30,7 +31,7 @@
 #include "tcompare.h"
 #include "tworker.h"
 #include "vnodeInt.h"
-#include "functionMgt.h"
+#include "vnodeStreamVTable.h"
 
 extern "C" int32_t vnodeTestFillWalTags(SStreamTriggerReaderInfo* reader, int64_t uid, int64_t version,
                                         bool strict, SSDataBlock* block);
@@ -1002,6 +1003,62 @@ TEST_F(TimeAlignDataReaderTest, UnalignedDeploymentCannotOpenRawCursor) {
   info.timeAlignConsumer = false;
   EXPECT_EQ(TSDB_CODE_STREAM_NO_CONTEXT, pull());
   EXPECT_EQ(0, opened);
+}
+
+TEST_F(TimeAlignDataDispatchTest, TableListUsesLocalTagResolverOnlyForAlignedReaders) {
+  qStreamDestroyTableInfo(&info.tableList);
+  stub.set(
+      qStreamCreateTableListForReader,
+      +[](void*, uint64_t, uint64_t, int8_t, SNodeList*, bool, SNode*, SNode*, SStorageAPI* api, void**, SHashObj*,
+          SHashObj*) -> int32_t {
+        EXPECT_EQ(activeReader->requireLocalVtableRefs ? vnodeResolveLocalVTableTagChain : vnodeResolveVTableTagChain,
+                  api->metaFn.resolveVTableTagChain);
+        return TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST;
+      });
+  for (bool aligned : {true, false}) {
+    info.requireLocalVtableRefs = aligned;
+    EXPECT_EQ(TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST, pull());
+  }
+}
+
+TEST_F(TimeAlignDataReaderTest, VtableMetadataPassesSelectedDataAndFilterTagsToResolver) {
+  info.requireLocalVtableRefs = true;
+  SColumnNode tag{};
+  tag.node.type = QUERY_NODE_COLUMN;
+  tag.colType = COLUMN_TYPE_TAG;
+  tag.colId = 7;
+  info.pTagCond = reinterpret_cast<SNode*>(&tag);
+  static bool allSources;
+  stub.set(
+      streamResolveVTableGroupRefs,
+      +[](SVnode*, SStreamTriggerReaderInfo*, int64_t, SArray*, SArray* cols, SArray* tags, SSHashObj**) -> int32_t {
+        if (allSources) {
+          EXPECT_EQ(nullptr, cols);
+        } else {
+          EXPECT_EQ(2u, taosArrayGetSize(cols));
+          if (taosArrayGetSize(cols) == 2) {
+            EXPECT_EQ(1, *static_cast<col_id_t*>(taosArrayGet(cols, 0)));
+            EXPECT_EQ(3, *static_cast<col_id_t*>(taosArrayGet(cols, 1)));
+          }
+        }
+        EXPECT_EQ(1u, taosArrayGetSize(tags));
+        if (taosArrayGetSize(tags) == 1) EXPECT_EQ(7, *static_cast<col_id_t*>(taosArrayGet(tags, 0)));
+        return TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST;
+      });
+  SSTriggerPullRequestUnion meta{};
+  meta.virTableInfoReq = {};
+  meta.base = req.base;
+  meta.base.type = STRIGGER_PULL_VTABLE_INFO;
+  meta.virTableInfoReq.cids = req.timeAlignDataReq.cids;
+  taosArrayPop(meta.virTableInfoReq.cids);  // [ts, selected value]
+  allSources = false;
+  EXPECT_EQ(TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST, historyPull(meta));
+  info.timeAlignConsumer = false;  // PERIOD uses the same rowset contributors.
+  EXPECT_EQ(TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST, historyPull(meta));
+  taosArrayPop(meta.virTableInfoReq.cids);  // [ts] is the all-source timestamp union.
+  allSources = true;
+  EXPECT_EQ(TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST, historyPull(meta));
+  info.pTagCond = nullptr;
 }
 
 TEST_F(TimeAlignDataReaderTest, PeriodMetadataAdmissionCannotOpenRawCursor) {

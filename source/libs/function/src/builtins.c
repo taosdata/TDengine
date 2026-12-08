@@ -19,6 +19,7 @@
 #include "builtinsimpl.h"
 #include "cJSON.h"
 #include "crypt.h"
+#include "decimal.h"
 #include "functionMgt.h"
 #include "functionMgtInt.h"
 #include "geomFunc.h"
@@ -31,6 +32,7 @@
 #include "tbase64.h"
 #include "tcompare.h"
 #include "tglobal.h"
+#include "tlog.h"
 #include "tmysqltime.h"
 #include "ttime.h"
 #include "ttypes.h"
@@ -1366,6 +1368,143 @@ static int32_t translateOutNum(SFunctionNode* pFunc, char* pErrBuf, int32_t len)
     paraType = TSDB_DATA_TYPE_BIGINT;
   }
   pFunc->node.resType = (SDataType){.bytes = tDataTypes[paraType].bytes, .type = paraType};
+  return TSDB_CODE_SUCCESS;
+}
+
+// Read the integer value of a constant D argument. DECIMAL literals use
+// MySQL's exact-value conversion (half away from zero); floating-point
+// literals are truncated toward zero just like a C cast.
+static int32_t roundConstD(SValueNode* pD) {
+  int8_t  type = pD->node.resType.type;
+  int64_t value = 0;
+  switch (type) {
+    case TSDB_DATA_TYPE_TINYINT:
+    case TSDB_DATA_TYPE_SMALLINT:
+    case TSDB_DATA_TYPE_INT:
+    case TSDB_DATA_TYPE_BIGINT:
+      value = pD->datum.i;
+      break;
+    case TSDB_DATA_TYPE_UTINYINT:
+    case TSDB_DATA_TYPE_USMALLINT:
+    case TSDB_DATA_TYPE_UINT:
+    case TSDB_DATA_TYPE_UBIGINT:
+      // Saturate before narrowing so a huge unsigned D clamps to +30 instead
+      // of wrapping to a negative value.
+      value = pD->datum.u > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)pD->datum.u;
+      break;
+    case TSDB_DATA_TYPE_FLOAT:
+    case TSDB_DATA_TYPE_DOUBLE:
+      // NaN fails both comparisons; infinities clamp before the cast, which
+      // keeps the conversion to int64 well-defined.
+      if (pD->datum.d > 30.0) {
+        value = 30;
+      } else if (pD->datum.d < -30.0) {
+        value = -30;
+      } else if (pD->datum.d == pD->datum.d) {
+        value = (int64_t)pD->datum.d;
+      }
+      break;
+    default:
+      if (type == TSDB_DATA_TYPE_DECIMAL64) {
+        // DECIMAL64 literals are stored in typeData, not in datum.p.
+        Decimal64 dec64 = DECIMAL64_ZERO;
+        DECIMAL64_SET_VALUE(&dec64, pD->typeData);
+        value = decimalToInt64(&dec64, type, pD->node.resType.precision,
+                               pD->node.resType.scale);
+      } else if (type == TSDB_DATA_TYPE_DECIMAL && pD->datum.p != NULL) {
+        value = decimalToInt64(pD->datum.p, type, pD->node.resType.precision,
+                               pD->node.resType.scale);
+      }
+      break;
+  }
+  // MySQL truncates any |D| beyond 30.
+  value = TMIN(TMAX(value, -30LL), 30LL);
+  return (int32_t)value;
+}
+
+// MySQL 8.0.21+ return type rules for ROUND(). Non-DECIMAL inputs keep the
+// legacy translateOutNum behaviour. For DECIMAL inputs, attributes are
+// copied unless D is a constant that requires fewer decimal places.
+static int32_t translateRound(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
+  SDataType* pX = getSDataTypeFromNode(nodesListGetNode(pFunc->pParameterList, 0));
+  if (pX == NULL || !IS_DECIMAL_TYPE(pX->type)) {
+    return translateOutNum(pFunc, pErrBuf, len);
+  }
+  FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
+
+  bool    hasConstD = false;
+  int32_t d = 0;
+  SNode*  pDNode = nodesListGetNode(pFunc->pParameterList, 1);
+  if (pDNode == NULL) {
+    hasConstD = true;  // ROUND(X) is ROUND(X, 0) with a constant D.
+  } else if (nodeType(pDNode) == QUERY_NODE_VALUE) {
+    SValueNode* pD = (SValueNode*)pDNode;
+    // Placeholders and unset literals may change between executions, so they
+    // cannot be used to derive a fixed result type.
+    if (pD->translate && pD->placeholderNo == 0 && !IS_VAL_UNSET(pD->flag) &&
+        !pD->isNull && !IS_NULL_TYPE(pD->node.resType.type)) {
+      d = roundConstD(pD);
+      hasConstD = true;
+    }
+  }
+
+  // Upstream nodes may leave precision unset. Fall back to the type maximum
+  // so integerDigits cannot go negative and produce an invalid result type.
+  int32_t inPrecision = pX->precision;
+  int32_t inScale = pX->scale;
+  if (inPrecision <= 0) {
+    inPrecision = GET_DEICMAL_MAX_PRECISION(pX->type);
+  }
+  if (inScale > inPrecision) {
+    inScale = inPrecision;
+  }
+  int32_t integerDigits = inPrecision - inScale;
+  int32_t precisionOut = inPrecision;
+  int32_t scaleOut = inScale;
+  uint8_t typeOut = pX->type;
+
+  if (hasConstD) {
+    if (d >= inScale) {
+      // ROUND never pads zeros: value and type attributes stay unchanged.
+    } else if (d >= 0) {
+      scaleOut = d;
+      // ROUND (unlike TRUNCATE) gains one extra integer digit for carry.
+      precisionOut = integerDigits + 1 + d;
+    } else {
+      scaleOut = 0;
+      precisionOut = integerDigits + (-d);
+    }
+
+    if (precisionOut > TSDB_DECIMAL_MAX_PRECISION) {
+      int32_t delta = precisionOut - TSDB_DECIMAL_MAX_PRECISION;
+      precisionOut = TSDB_DECIMAL_MAX_PRECISION;
+      scaleOut = TMAX(0, scaleOut - delta);
+    }
+    if (precisionOut < 1) {
+      precisionOut = 1;
+    }
+    // The max-precision truncation above reduces scale as well; make sure the
+    // final SDataType still satisfies scale <= precision.
+    scaleOut = TMIN(scaleOut, precisionOut);
+    // Keep a DECIMAL64 result while it fits; promote to DECIMAL128 otherwise.
+    if (pX->type == TSDB_DATA_TYPE_DECIMAL64 &&
+        precisionOut <= TSDB_DECIMAL64_MAX_PRECISION) {
+      typeOut = TSDB_DATA_TYPE_DECIMAL64;
+    } else {
+      typeOut = TSDB_DATA_TYPE_DECIMAL;
+    }
+  } else {
+    // A non-constant D cannot change the declared type. A negative runtime D
+    // may need more integer digits than the input declares; decimalRound then
+    // reports overflow and the affected row becomes NULL.
+  }
+
+  uTrace("ROUND result type:%d precision:%d scale:%d input type:%d d:%d constant:%d",
+         typeOut, precisionOut, scaleOut, pX->type, d, hasConstD);
+  pFunc->node.resType = (SDataType){.type = typeOut,
+                                    .bytes = tDataTypes[typeOut].bytes,
+                                    .precision = (uint8_t)precisionOut,
+                                    .scale = (uint8_t)scaleOut};
   return TSDB_CODE_SUCCESS;
 }
 
@@ -2939,6 +3078,43 @@ static int32_t translateToChar(SFunctionNode* pFunc, char* pErrBuf, int32_t len)
   return TSDB_CODE_SUCCESS;
 }
 
+// MySQL FORMAT(X, D[, locale]) translation.
+// D is normalized at runtime (negative -> 0, >30 -> 30, non-integer rounded),
+// so only the locale constant is rejected here.
+static int32_t translateMySqlFormat(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
+  FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
+  int32_t numOfParams = LIST_LENGTH(pFunc->pParameterList);
+  if (numOfParams == 3) {
+    SNode* pNode = nodesListGetNode(pFunc->pParameterList, 2);
+    if (nodeType(pNode) == QUERY_NODE_VALUE) {
+      SValueNode* pValue = (SValueNode*)pNode;
+      // NULL locale falls back to en_US at runtime. A placeholder is not a
+      // locale yet (placeholderNo != 0), so it must not be validated here.
+      // NCHAR constants are UCS4; runtime converts them. Only BINARY constants
+      // are checked, and only when the whole name fits FORMAT_LOCALE_BUF.
+      if (pValue->placeholderNo == 0 && !pValue->isNull && pValue->datum.p != NULL &&
+          (pValue->node.resType.type == TSDB_DATA_TYPE_BINARY || pValue->node.resType.type == TSDB_DATA_TYPE_VARCHAR)) {
+        int32_t localeLen = (int32_t)varDataLen(pValue->datum.p);
+        if (localeLen >= FORMAT_LOCALE_BUF) {
+          return buildFuncErrMsg(pErrBuf, len, TSDB_CODE_FUNC_FUNTION_PARA_VALUE, "locale name length %d exceeds %d",
+                                 localeLen, FORMAT_LOCALE_BUF - 1);
+        }
+        char locale[FORMAT_LOCALE_BUF] = {0};
+        (void)memcpy(locale, varDataVal(pValue->datum.p), (size_t)localeLen);
+        locale[localeLen] = '\0';
+        if (!formatLocaleSupported(locale)) {
+          return buildFuncErrMsg(pErrBuf, len, TSDB_CODE_FUNC_FUNTION_PARA_VALUE, "Unknown locale: '%s'", locale);
+        }
+      }
+    }
+  }
+  // Content length only. calcSchemaBytesFromTypeBytes adds the varstr header.
+  // 4096 was the TO_CHAR width and inflated projection rowSize for no reason:
+  // the longest published string is FORMAT_OUT_CONTENT bytes.
+  pFunc->node.resType = (SDataType){.bytes = FORMAT_OUT_CONTENT, .type = TSDB_DATA_TYPE_BINARY};
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t translateOutVarchar(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
   FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
   int32_t bytes = 0;
@@ -2966,6 +3142,10 @@ static int32_t translateOutVarchar(SFunctionNode* pFunc, char* pErrBuf, int32_t 
     case FUNCTION_TYPE_BLOCK_DIST:
     case FUNCTION_TYPE_BLOCK_DIST_INFO:
       bytes = sizeof(STableBlockDistInfo);
+      break;
+    case FUNCTION_TYPE_OCT:
+      // UINT64_MAX renders as 22 octal digits; the bound is fixed, not input-derived.
+      bytes = OCT_MAX_DIGITS + VARSTR_HEADER_SIZE;
       break;
     case FUNCTION_TYPE_TO_CHAR:
     case FUNCTION_TYPE_DATE:
@@ -5179,19 +5359,19 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
                    .inputParaInfo[0][0] = {.isLastParam = false,
                                            .startParam = 1,
                                            .endParam = 1,
-                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_DECIMAL_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
                                            .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
                                            .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
                                            .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
                    .inputParaInfo[0][1] = {.isLastParam = true,
                                            .startParam = 2,
                                            .endParam = 2,
-                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_DECIMAL_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
                                            .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
                                            .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
                                            .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
-                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_DOUBLE_TYPE}},
-    .translateFunc = translateOutNum,
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_DOUBLE_TYPE | FUNC_PARAM_SUPPORT_DECIMAL_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE}},
+    .translateFunc = translateRound,
     .getEnvFunc   = NULL,
     .initFunc     = NULL,
     .sprocessFunc = roundFunction,
@@ -9757,6 +9937,51 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
     .finalizeFunc = NULL,
   },
   {
+    .name = "format",
+    .type = FUNCTION_TYPE_MYSQL_FORMAT,
+    .classification = FUNC_MGT_SCALAR_FUNC,
+    // Not pushed down: remote engines format numbers with their own locale rules.
+    .fqPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 2,
+                   .maxParamNum = 3,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = false,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE |
+                                                            FUNC_PARAM_SUPPORT_DECIMAL_TYPE |
+                                                            FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   // D is numeric, not integer-only: MySQL rounds a non-integer D
+                   // half away from zero (format(1.5, 0.5) = '1.5'). NUMERIC covers
+                   // the integer and floating families; DECIMAL is not accepted.
+                   .inputParaInfo[0][1] = {.isLastParam = false,
+                                           .startParam = 2,
+                                           .endParam = 2,
+                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE |
+                                                            FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][2] = {.isLastParam = true,
+                                           .startParam = 3,
+                                           .endParam = 3,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE |
+                                                            FUNC_PARAM_SUPPORT_NCHAR_TYPE |
+                                                            FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_VALUE_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE}},
+    .translateFunc = translateMySqlFormat,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = formatFunction,
+    .finalizeFunc = NULL,
+  },
+  {
     .name = "localtime",
     .type = FUNCTION_TYPE_NOW,
     .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_DATETIME_FUNC | FUNC_MGT_KEEP_ORDER_FUNC,
@@ -9995,6 +10220,134 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
     .cleanupFunc = bitsAggFunctionCleanup,
     .pPartialFunc = "bit_xor",
     .pMergeFunc = "bit_xor",
+  },
+  // CEILING is appended at the end of the array on purpose: inserting it in the
+  // middle would shift every later funcId and break persisted plans and tests.
+  {
+    .name = "ceiling",
+    .type = FUNCTION_TYPE_CEIL,
+    .classification = FUNC_MGT_SCALAR_FUNC,
+    .fqPushCap = 0x7 | FQ_CAP_SQLSERVER | FQ_CAP_ORACLE,  // FQ_CAP_ALL + SQL Server + Oracle
+    .parameters = {.minParamNum = 1,
+                   .maxParamNum = 1,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE}},
+    .translateFunc = translateOutNum,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = ceilFunction,
+    .finalizeFunc = NULL,
+  },
+  // POWER is a synonym of POW (MySQL-compatible). It reuses the exact same function type,
+  // translate function, and scalar execution function as POW; only the registered name differs.
+  // Reusing FUNCTION_TYPE_POW also keeps federated-query SQL dialect rendering (PostgreSQL,
+  // SQL Server, Oracle, InfluxQL emit POWER) working without any extra changes.
+  //
+  // This entry MUST stay at the end of funcMgtBuiltins[]. fmGetFuncId() returns the index
+  // of this table, so inserting a new entry in the middle would renumber every following
+  // function and break serialized plans that store function IDs (e.g. parserTest golden data).
+  {
+    .name = "power",
+    .type = FUNCTION_TYPE_POW,
+    .classification = FUNC_MGT_SCALAR_FUNC,
+    .fqPushCap = 0x7 | FQ_CAP_SQLSERVER | FQ_CAP_ORACLE,  // FQ_CAP_ALL + SQL Server + Oracle
+    .parameters = {.minParamNum = 2,
+                   .maxParamNum = 2,
+                   .paramInfoPattern = 1,
+                   // POWER(X, Y): both arguments accept numeric types or NULL, same as POW.
+                   .inputParaInfo[0][0] = {.isLastParam = false,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][1] = {.isLastParam = true,
+                                           .startParam = 2,
+                                           .endParam = 2,
+                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   // The result of POWER is always DOUBLE, identical to POW.
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_DOUBLE_TYPE}},
+    .translateFunc = translateOutDouble,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    // Directly reuse powFunction (libm pow() with NULL propagation and Inf/NaN -> NULL).
+    .sprocessFunc = powFunction,
+    .finalizeFunc = NULL,
+  },
+  // Append new functions: persisted plans store the registry index as funcId.
+  // Keep oct at the tail so existing function IDs stay stable.
+  //
+  // Input whitelist note: the validDataType mask below MUST list the concrete
+  // string type bits (VARCHAR_TYPE, NCHAR_TYPE) rather than the composite
+  // FUNC_PARAM_SUPPORT_VAR_TYPE / FUNC_PARAM_SUPPORT_STRING_TYPE bits.
+  // paramSupportDataType dispatches each data type to its own paramSupport*
+  // predicate, and those predicates already accept the wide bits implicitly:
+  //   paramSupportVarBinary accepts VARB_TYPE / ALL_TYPE / VAR_TYPE / STRING_TYPE
+  //   paramSupportJSON      accepts JSON_TYPE / ALL_TYPE / VAR_TYPE
+  //   paramSupportGeometry  accepts GEOMETRY_TYPE / ALL_TYPE / VAR_TYPE
+  // So a whitelist containing VAR_TYPE would let VARBINARY, JSON and GEOMETRY all
+  // bypass the rejection logic. Likewise FUNC_PARAM_SUPPORT_BLOB_TYPE covers both
+  // BLOB and MEDIUMBLOB (they share paramSupportBlob); omitting it rejects both.
+  {
+    .name = "oct",
+    .type = FUNCTION_TYPE_OCT,
+    .classification = FUNC_MGT_SCALAR_FUNC,
+    .fqPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 1,
+                   .maxParamNum = 1,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE |
+                                                            FUNC_PARAM_SUPPORT_BOOL_TYPE |
+                                                            FUNC_PARAM_SUPPORT_VARCHAR_TYPE |
+                                                            FUNC_PARAM_SUPPORT_NCHAR_TYPE |
+                                                            FUNC_PARAM_SUPPORT_TIMESTAMP_TYPE |
+                                                            FUNC_PARAM_SUPPORT_DECIMAL_TYPE |
+                                                            FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE}},
+    .translateFunc = translateOutVarchar,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = octFunction,
+    .finalizeFunc = NULL,
+  },
+  {
+    .name = "cot",
+    .type = FUNCTION_TYPE_COT,
+    .classification = FUNC_MGT_SCALAR_FUNC,
+    .fqPushCap = 0,
+    .parameters = {.minParamNum = 1,
+                   .maxParamNum = 1,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_DECIMAL_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_DOUBLE_TYPE}},
+    .translateFunc = translateOutDouble,
+    .getEnvFunc = NULL,
+    .initFunc = NULL,
+    .sprocessFunc = cotFunction,
+    .finalizeFunc = NULL,
   },
 };
 

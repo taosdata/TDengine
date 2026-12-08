@@ -731,6 +731,7 @@ static int32_t snapshotReceiverFinish(SSyncSnapshotReceiver *pReceiver, SyncSnap
                                                              &pReceiver->snapshot);
       if (code != 0) {
         sRError(pReceiver, "snapshot receiver apply failed since %s", tstrerror(code));
+        (void)taosThreadMutexUnlock(&pReceiver->writerMutex);
         TAOS_RETURN(code);
       }
       pReceiver->pWriter = NULL;

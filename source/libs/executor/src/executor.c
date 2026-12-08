@@ -574,6 +574,38 @@ bool qNeedReset(qTaskInfo_t pInfo) {
           QUERY_NODE_PHYSICAL_PLAN_TAG_SCAN == node);
 }
 
+bool qReleaseStreamReaderParams(qTaskInfo_t task) {
+  if (task == NULL) return false;
+  SExecTaskInfo* pTask = task;
+  int64_t owner = taosGetSelfPthreadId();
+  taosWLockLatch(&pTask->lock);
+  int64_t previousOwner = atomic_val_compare_exchange_64(&pTask->owner, 0, owner);
+  taosWUnLockLatch(&pTask->lock);
+  if (previousOwner != 0) return false;
+
+  SOperatorInfo* pRoot = pTask->pRoot;
+  SStreamRuntimeInfo* pRuntime = pTask->pStreamRuntimeInfo;
+  bool released = false;
+  if (pTask->code == TSDB_CODE_SUCCESS && pRoot != NULL &&
+      pRoot->status == OP_EXEC_DONE && !pRoot->dynamicTask &&
+      pRoot->numOfRealDownstream == 0 && qNeedReset(task) &&
+      !((const SPhysiNode*)pRoot->pPhyNode)->dynamicOp &&
+      !((const SScanPhysiNode*)pRoot->pPhyNode)->virtualStableScan &&
+      pTask->pOpParam == NULL && pRuntime != NULL &&
+      !pRuntime->funcInfo.isMultiGroupCalc && !pRuntime->fetchInfo.active &&
+      pRuntime->pPreparedFetchContext == NULL &&
+      pRuntime->pContextFrames == NULL &&
+      pRuntime->funcInfo.pStreamPesudoFuncVals != NULL) {
+    taosArrayDestroyEx(pRuntime->funcInfo.pStreamPesudoFuncVals,
+                       tDestroySSTriggerCalcParam);
+    pRuntime->funcInfo.pStreamPesudoFuncVals = NULL;
+    qClearStreamFetchRuntime(pRuntime);
+    released = true;
+  }
+  atomic_store_64(&pTask->owner, 0);
+  return released;
+}
+
 static void setReadHandle(SReadHandle* pHandle, STableScanBase* pScanBaseInfo) {
   if (pHandle == NULL || pScanBaseInfo == NULL) {
     return;
@@ -2686,7 +2718,8 @@ int32_t streamExecuteScalarTask(qTaskInfo_t task, SSDataBlock** result, bool* fi
 
 int32_t qStreamCreateTableListForReader(void* pVnode, uint64_t suid, uint64_t uid, int8_t tableType,
                                         SNodeList* pGroupTags, bool groupSort, SNode* pTagCond, SNode* pTagIndexCond,
-                                        SStorageAPI* storageAPI, void** pTableListInfo, SHashObj* groupIdMap) {
+                                        SStorageAPI* storageAPI, void** pTableListInfo, SHashObj* groupIdMap,
+                                        SHashObj* partitionInputs) {
   int32_t code = 0;                                        
   if (*pTableListInfo != NULL) {
     qDebug("table list already exists, no need to create again");
@@ -2699,6 +2732,7 @@ int32_t qStreamCreateTableListForReader(void* pVnode, uint64_t suid, uint64_t ui
     goto end;
   }
 
+  pList->partitionInputs = partitionInputs;
   SScanPhysiNode pScanNode = {.suid = suid, .uid = uid, .tableType = tableType};
   SReadHandle    pHandle = {.vnode = pVnode, .version = -1};
   SExecTaskInfo  pTaskInfo = {.id.str = "", .storageAPI = *storageAPI};
@@ -2739,9 +2773,10 @@ static int32_t doFilterTableByTagCond(void* pVnode, STableListInfo* pListInfo, S
   return code;
 }
 
-int32_t qStreamFilterTableListForReader(void* pVnode, SArray* uidList, int64_t version,
-                                        SNodeList* pGroupTags, SNode* pTagCond, SNode* pTagIndexCond,
-                                        SStorageAPI* storageAPI, SHashObj* groupIdMap, uint64_t suid, SArray** tableList) {
+int32_t qStreamFilterTableListForReader(void* pVnode, SArray* uidList, int64_t version, SNodeList* pGroupTags,
+                                        SNode* pTagCond, SNode* pTagIndexCond, SStorageAPI* storageAPI,
+                                        SHashObj* groupIdMap, uint64_t suid, SArray** tableList,
+                                        SHashObj* partitionInputs) {
   int32_t code = TSDB_CODE_SUCCESS;
   SArray* uidListCopy = NULL;
   STableListInfo* pList = tableListCreate();
@@ -2749,6 +2784,7 @@ int32_t qStreamFilterTableListForReader(void* pVnode, SArray* uidList, int64_t v
     code = terrno;
     goto end;
   }
+  pList->partitionInputs = partitionInputs;
   uidListCopy = taosArrayDup(uidList, NULL);
   if (uidListCopy == NULL) {
     code = terrno;

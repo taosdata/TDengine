@@ -133,6 +133,7 @@ typedef enum EFunctionType {
   FUNCTION_TYPE_LEAST,
   FUNCTION_TYPE_CRC32,
   FUNCTION_TYPE_BIT_COUNT,
+  FUNCTION_TYPE_COT,
 
   // string function
   FUNCTION_TYPE_LENGTH = 1500,
@@ -222,6 +223,11 @@ typedef enum EFunctionType {
   // Reads the clock on every evaluation instead of the statement clock; kept outside the
   // MySQL time function range on purpose.
   FUNCTION_TYPE_SYSDATE,
+  // FORMAT is not a MySQL time function: it must stay outside the
+  // [FUNCTION_TYPE_MYSQL_CURDATE, FUNCTION_TYPE_MYSQL_YEARWEEK] range checked by
+  // fmValidateFuncNode / fmValidateFuncInputTypes / parTranslater, which require
+  // the trailing (TINYINT, TINYINT, BIGINT) runtime context of time functions.
+  FUNCTION_TYPE_MYSQL_FORMAT,
 
   // system function
   FUNCTION_TYPE_DATABASE = 3000,
@@ -368,6 +374,10 @@ typedef enum EFunctionType {
   // TIME_ALIGN forward fill (NEXT); not user-facing, injected by the planner.
   FUNCTION_TYPE_FILL_NEXT = 4600,
   FUNCTION_TYPE_LOG10 = 4700,
+  // MySQL-compatible OCT(N): unsigned 64-bit octal string, equivalent to CONV(N,10,8).
+  // 4800 (not 4701) keeps the enum's 100-wide segmentation, leaving room in this
+  // segment for further same-family functions.
+  FUNCTION_TYPE_OCT = 4800,
   // user defined funcion
   FUNCTION_TYPE_UDF = 10000
 } EFunctionType;

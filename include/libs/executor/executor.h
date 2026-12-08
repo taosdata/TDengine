@@ -263,6 +263,7 @@ int32_t qResetStreamDimensionScan(qTaskInfo_t task, SReadHandle* handle, EQueryT
 // End a retained task's dimension preparation before retiring its batch runtime.
 int32_t qClearStreamDimensionPreparation(qTaskInfo_t task);
 bool    qNeedReset(qTaskInfo_t pInfo);
+bool    qReleaseStreamReaderParams(qTaskInfo_t task);
 
 /**
  * Create the exec task for queue mode
@@ -272,6 +273,8 @@ bool    qNeedReset(qTaskInfo_t pInfo);
  */
 qTaskInfo_t qCreateQueueExecTaskInfo(void* msg, SReadHandle* pReaderHandle, int32_t vgId, uint64_t id);
 
+// Returns a borrowed, NUL-terminated member name from a cloned or deserialized stream partition expression.
+const char*  qGetJsonTagMember(const SNode* node, col_id_t* cid);
 int32_t qGetColumnsFromNodeList(void* data, bool isList, SArray** pColList);
 SSDataBlock* createDataBlockFromDescNode(void* pNode);
 void    printDataBlock(SSDataBlock* pBlock, const char* flag, const char* taskIdStr, int64_t qId, void *charsetCxt);
@@ -462,11 +465,13 @@ bool     qIsMultiGroupEogBlock(const SSDataBlock* pBlock);
 void     streamDestroyExecTask(qTaskInfo_t tInfo);
 int32_t  qStreamCreateTableListForReader(void* pVnode, uint64_t suid, uint64_t uid, int8_t tableType,
                                          SNodeList* pGroupTags, bool groupSort, SNode* pTagCond, SNode* pTagIndexCond,
-                                         SStorageAPI* storageAPI, void** pTableListInfo, SHashObj* groupIdMap);
+                                         SStorageAPI* storageAPI, void** pTableListInfo, SHashObj* groupIdMap,
+                                         SHashObj* partitionInputs);
 
-int32_t  qStreamFilterTableListForReader(void* pVnode, SArray* uidList, int64_t version,
-                                        SNodeList* pGroupTags, SNode* pTagCond, SNode* pTagIndexCond,
-                                        SStorageAPI* storageAPI, SHashObj* groupIdMap, uint64_t suid, SArray** tableList);
+int32_t qStreamFilterTableListForReader(void* pVnode, SArray* uidList, int64_t version, SNodeList* pGroupTags,
+                                        SNode* pTagCond, SNode* pTagIndexCond, SStorageAPI* storageAPI,
+                                        SHashObj* groupIdMap, uint64_t suid, SArray** tableList,
+                                        SHashObj* partitionInputs);
 
 SArray*  qStreamGetTableListArray(void* pTableListInfo);
 void     qStreamDestroyTableList(void* pTableListInfo);

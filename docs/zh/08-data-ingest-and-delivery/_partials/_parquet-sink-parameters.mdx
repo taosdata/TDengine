@@ -1,0 +1,22 @@
+import Link from '@docusaurus/Link';
+
+## 26. Parquet 导出参数 {#parquet-导出参数}
+
+下面 4 个命名键位于 `taosx run --to` 的 Parquet DSN 内，不是独立的 CLI 选项。直接 DSN 的默认值不能代替图形界面的初值；本表不包含全部转换、目标数据库写入、源查询、资源和健康设置。操作、验收和排障见 [导出 Parquet](../05-publishing-and-export/03-parquet-export.md)。
+
+格式为 `parquet:/absolute/path/sample.parquet?overwrite=false&compression=zstd`。路径属于实际执行 taosX 的主机，Windows 和 Linux 分别使用该主机上的路径。完整 DSN 要加 shell 引号，保留字符按 URL 规则编码；读取参数不能复制到导出目标中使用。
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="parquet-sink-overwrite" /> `overwrite`<br />布尔字符串 true 或 false | false<br />单位：无 | 否；准备输出及将临时文件提升为最终文件 | 只接受小写的 true/false，不接受 1、0 或空字符串。false 遇到已有的最终文件或同名 .part 会失败；最终就位还要求输出文件系统支持并允许创建同目录硬链接。true 会先删除已有的 .part；新文件完成后删除旧最终文件，再尝试替换，不保证替换失败时仍保留旧文件。先保全旧结果，优先使用新文件名；本项不是追加。 |
+| <Link id="parquet-sink-compression" /> `compression`<br />枚举字符串 | uncompressed<br />单位：无 | 否；创建 Parquet 写入器 | 支持 uncompressed、snappy、gzip、brotli、lz4_raw、zstd，区分大小写；不接受 lz4 或空字符串。先确认下游阅读器支持对应的编码。 |
+| <Link id="parquet-sink-compression-level" /> `compression_level`<br />非负整数，并按压缩方式检查范围 | 不显式设置；使用对应压缩库默认等级<br />单位：等级 | 否；仅 compression 为 zstd、gzip 或 brotli | zstd 为 1–22，gzip 为 0–9，brotli 为 0–11；uncompressed、snappy、lz4_raw 配置此项会报错。空字符串和省略不是一回事。更高的等级可能增加 CPU 占用和耗时，不要当作生产默认值。 |
+| <Link id="parquet-sink-row-group-size" /> `row_group_size`<br />整数，1024–10000000 | 131072<br />单位：行/Row Group | 否；创建 Parquet 写入器 | 设置每组最大的行数，不是整个文件的行数或读取侧的 batch_size。较小的值可能写出更频繁，也可能降低压缩率、增加元数据开销；先用有代表性的查询测量。空字符串和超出范围的值会报错。 |
+
+### 26.1 输出与覆盖边界 {#输出与覆盖边界}
+
+路径必须以小写的 `.parquet` 结尾。先写同目录的 `<文件名>.part`，再把最终文件就位；`.part` 存在、扩展名正确或命令退出码为 0，都不能代替标准读取工具对行数、schema 和值的验收。
+
+`overwrite=false` 时，已有最终文件或同名 `.part` 都会阻止导出；先检查执行节点和这两个路径，不要删除正在运行任务的文件来重试。这个模式还要求输出文件系统支持并允许运行身份创建同目录硬链接；只有写权限不能证明满足条件，在不支持的文件系统内换个文件名也无法解决。`overwrite=true` 会在准备阶段删除已有的同名 `.part`，写完新文件后还会删除旧最终文件，再尝试替换。替换失败不能保证旧文件仍在，也不能保证跨平台原子覆盖；先保全旧结果，优先使用新文件名。它不支持追加。
+
+压缩方式必须与下游读取工具兼容；更高的压缩等级可能增加 CPU 占用和耗时。Row Group 限制每组的行数，不限制整个文件；实际的活动和指标判读在导出指南中统一维护。

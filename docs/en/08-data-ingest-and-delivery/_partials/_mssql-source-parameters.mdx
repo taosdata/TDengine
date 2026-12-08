@@ -1,0 +1,34 @@
+import Link from '@docusaurus/Link';
+
+## 31. SQL Server Read Parameters {#sql-server-读取参数}
+
+The following named query keys belong in the SQL Server source DSN for `taosx run --from`. There are 13 keys, not standalone CLI options. For seven shared query keys, see [Shared Relational Query Parameters](../09-reference/03-dsn-and-parameters.md#relational-query-options). The table below lists only source-specific options. It excludes shared performance, health, transformation, and target-write parameters. For full operations and initial UI values, see [SQL Server](../03-data-ingestion/05-databases/06-sql-server.md).
+
+The address structure is `mssql://USER:PASSWORD@host:port/DATABASE`. Explicitly provide username, password, host, port, and source database. Only the first address is used; multiple addresses are not a failover list. Source and target TDengine identities are separate. Shell-quote the entire DSN, and URL-encode reserved characters in SQL, passwords, paths, and time zone plus signs. Shell quoting does not replace URL encoding or keep plaintext credentials out of process arguments.
+
+### 31.1 Connection and Session {#连接与会话}
+
+| Parameter and type | When unset and units | Required and effective conditions | Usage |
+| --- | --- | --- | --- |
+| <Link id="mssql-source-instance-name" /> `instance_name`<br />Instance name string | Empty string<br />Units: none | Confirm against source topology; SQL Server connection establishment | Passed to the connection client. Does not replace database name or host/port. This entry point still establishes TCP connections using explicit host and port. Entering an instance name does not enable SQL Browser discovery; obtain the named instance's actual listener port from the source administrator. |
+| <Link id="mssql-source-application-name" /> `application_name`<br />String | Empty string<br />Units: none | No; SQL Server connection establishment | Passed to the client as a case-sensitive connection application name. Not the connector task name or source database. Do not apply PostgreSQL's lowercasing rule for this field. |
+
+### 31.2 TLS and Files {#tls-与文件}
+
+| Parameter and type | When unset and units | Required and effective conditions | Usage |
+| --- | --- | --- | --- |
+| <Link id="mssql-source-encryption" /> `encryption`<br />Off, On, NotSupported, or Required; case-sensitive | NotSupported; initial UI value Off<br />Units: none | Explicitly review in production; connection encryption negotiation | Off requests encryption only for login; On requests encryption throughout; NotSupported indicates no encryption support; Required requires encryption throughout and fails if unavailable. Final behavior also depends on server policy. Unknown strings fall back to NotSupported instead of errors. Lowercase required or misspellings do not establish enabled encryption. Verify certificate trust separately. |
+| <Link id="mssql-source-trust-cert" /> `trust_cert`<br />String-evaluated Boolean switch | false<br />Units: none | Set explicitly according to source security requirements; controls custom CA or unconditional trust settings | After lowercasing, only true enables it. All other values, including 1 and misspellings, mean false rather than consistently raising errors. true without trust_cert_ca unconditionally trusts the server certificate; do not substitute this for production identity verification. true with a CA uses the custom CA path. false does not apply even a supplied CA. |
+| <Link id="mssql-source-trust-cert-ca" /> `trust_cert_ca`<br />CA certificate file path | Not supplied<br />Units: none | For custom CA verification; trust_cert=true | Path belongs to the actual reading host and must be readable by the runtime identity. It is not a client certificate or private key. Check together with trust_cert conditions; saving a filename does not establish server identity verification. |
+
+### 31.3 Queries and Windows {#查询与窗口}
+
+| Parameter and type | When unset and units | Required and effective conditions | Usage |
+| --- | --- | --- | --- |
+| <Link id="mssql-source-sql" /> `sql`<br />SQL Server SQL query template | No default<br />Units: none | Yes; sampling and production reads | Include at least one paired set of start/end placeholders. $&#123;start&#125;/$&#123;end&#125; include offsets; the _no_tz pair does not. Select according to actual column types, without extra quotation marks. Datetime templates expand to seconds. Return only one result set with unique, nonempty aliases for all columns. Multi-result scripts or duplicate column names are not usable query templates. |
+
+### 31.4 Entry Point Differences and Verification {#入口差异与验收}
+
+Bare integers for shared window durations are parsed as seconds. For specific defaults and conditions, see the shared reference above; do not infer them from prefilled UI values. No source SQL template automatically adds time conditions. Verify TLS, source permissions, data writes, and recovery separately.
+
+SQL Server continuous reads use a fixed 10-second minimum window and have no `live_sync_min_window` query key. `time_zone` does not automatically set the source session time zone. Verify columns with and without time zones according to their types. Encryption configuration is case-sensitive; unknown values fall back to NotSupported. Acceptance of a spelling does not prove encryption is enabled.

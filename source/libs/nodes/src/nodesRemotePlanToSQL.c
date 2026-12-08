@@ -5086,6 +5086,7 @@ static int32_t dynAppendFunctionExpr(SDynSQL* s, const SFunctionNode* pFunc,
     case FUNCTION_TYPE_SIN:     return dynRenderNamedFunc(s, "SIN",     pFunc, dialect, pExtMeta, pCtx);
     case FUNCTION_TYPE_COS:     return dynRenderNamedFunc(s, "COS",     pFunc, dialect, pExtMeta, pCtx);
     case FUNCTION_TYPE_TAN:     return dynRenderNamedFunc(s, "TAN",     pFunc, dialect, pExtMeta, pCtx);
+    case FUNCTION_TYPE_COT:     return dynRenderNamedFunc(s, "COT",     pFunc, dialect, pExtMeta, pCtx);
     case FUNCTION_TYPE_ASIN:    return dynRenderNamedFunc(s, "ASIN",    pFunc, dialect, pExtMeta, pCtx);
     case FUNCTION_TYPE_ACOS:    return dynRenderNamedFunc(s, "ACOS",    pFunc, dialect, pExtMeta, pCtx);
     case FUNCTION_TYPE_ATAN:    return dynRenderNamedFunc(s, "ATAN",    pFunc, dialect, pExtMeta, pCtx);

@@ -107,6 +107,8 @@ int32_t metaBuildMergedTagView(const SMetaEntry* pEntry, const SSchemaWrapper* p
 // metaCache ==================
 int32_t metaCacheOpen(SMeta* pMeta);
 void    metaCacheClose(SMeta* pMeta);
+// Drop the content of all caches but keep the cache container and its locks (used while a live SMeta is replaced in place).
+void    metaCacheReset(SMeta* pMeta);
 int32_t metaCacheUpsert(SMeta* pMeta, SMetaInfo* pInfo);
 // Caller holds the meta read lock. Read at most 64 cache entries, without I/O
 // or allocation. A miss with truncated=true is inconclusive, not an absence.
@@ -272,6 +274,7 @@ int32_t metaFilterTableIds(void* pVnode, SMetaFltParam* param, SArray* results);
 int32_t metaFilterCreateTime(void* pVnode, SMetaFltParam* parm, SArray* pUids);
 int32_t metaFilterTableName(void* pVnode, SMetaFltParam* param, SArray* pUids);
 int32_t metaFilterTtl(void* pVnode, SMetaFltParam* param, SArray* pUids);
+int32_t metaJsonIndexSearch(void* pVnode, SIndexJsonMultiTermQuery* pQuery, SArray* pUids);
 
 int32_t metaGetColCmpr(SMeta* pMeta, tb_uid_t uid, SHashObj** colCmprObj);
 int32_t updataTableColRef(SColRefWrapper* pWp, const SSchema* pSchema, int8_t add, SColRef* pColRef);

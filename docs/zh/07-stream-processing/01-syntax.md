@@ -100,7 +100,7 @@ FROM TABLE(TIME_ALIGN(TABLE [db_name.]virtual_table [, output_raw] [, 'column_li
 
 流按虚拟子表归并来源时间戳，用各列最近的非 NULL 值填充，再应用 `PRE_FILTER` 并判断窗口。被过滤的行仍可为后续行提供前值。`PREV(8s)` 包含恰好八秒前的读数；超过期限后，下一条输入在该列得到 NULL。`output_raw=FALSE` 为默认值，此时参与的时间戳由规则选中的输入列决定。设为 TRUE 时，全部原始数据列都贡献时间戳。
 
-引用来源须全部为本地表。触发规则支持 `PREV` 和 `PREV(duration)`。普通 TIME_ALIGN 查询仍支持 `NEXT`。使用对齐触发源时，`%%trows` 以及 `PERIOD` 与 `PRE_FILTER` 的组合会在建流时报错。单用 `PERIOD` 时，所选来源决定是否有输入。在符合分组条件的计算查询中，`%%tbname` 指向实际表；需要对齐或过滤计算输入时，在计算查询中显式指定。
+流运行时，参与对齐、贡献时间戳以及用于分组或过滤的列都必须引用本地来源。未使用的虚拟列所引用的表或数据库已删除时，仍可以重建流。触发规则支持 `PREV` 和 `PREV(duration)`。普通 TIME_ALIGN 查询仍支持 `NEXT`。使用对齐触发源时，`%%trows` 以及 `PERIOD` 与 `PRE_FILTER` 的组合会在建流时报错。单用 `PERIOD` 时，所选来源决定是否有输入。在符合分组条件的计算查询中，`%%tbname` 指向实际表；需要对齐或过滤计算输入时，在计算查询中显式指定。
 
 ### 流式计算的触发方式
 

@@ -65,6 +65,15 @@ typedef struct SCorrelationEvalContext {
   int32_t (*recordStats)(void* pContext, int32_t templateId, bool called, int64_t elapsedUs);
 } SCorrelationEvalContext;
 
+// Hooks run after arguments are prepared. Replay fills output on a hit, capture records a successful native call.
+typedef struct SScalarPartitionEval {
+  void *context;
+  int32_t (*replay)(void *context, const SFunctionNode *node, const SScalarParam *input, int32_t inputNum,
+                    SScalarParam *output);
+  int32_t (*capture)(void *context, const SFunctionNode *node, const SScalarParam *input, int32_t inputNum,
+                     const SScalarParam *output);
+} SScalarPartitionEval;
+
 typedef struct SScalarExtraInfo {
   void*              pStreamInfo;
   void*              pStreamRange;
@@ -75,6 +84,7 @@ typedef struct SScalarExtraInfo {
   void*              pTaskInfo;    // opaque task handle for kill check
   sclIsTaskKilled    isTaskKilled; // points to executor's isTaskKilled()
   const SCorrelationEvalContext*  pCorrelation;
+  const SScalarPartitionEval     *partitionEval;
 } SScalarExtraInfo;
 
 int64_t scalarGetStatementTimestamp(const SFunctionNode *pFunc, int64_t statementTimeNs);
@@ -98,6 +108,7 @@ pDst need to freed in caller
 */
 int32_t scalarCalculate(SNode *pNode, SArray *pBlockList, SScalarParam *pDst, SScalarExtraInfo* pExtra);
 int32_t scalarCalculateInRange(SNode *pNode, SArray *pBlockList, SScalarParam *pDst, int32_t rowStartIdx, int32_t rowEndIdx, SScalarExtraInfo* pExtra);
+int32_t sclCreateColumnInfoData(SDataType *pType, int32_t numOfRows, SScalarParam *pParam);
 void    sclFreeParam(SScalarParam* param);
 int32_t scalarAssignPlaceHolderRes(SColumnInfoData* pResColData, int64_t offset, int64_t rows, int16_t funcId, const void* pExtraParams, SNode* pParamNode);
 int32_t scalarGetOperatorParamNum(EOperatorType type);
@@ -114,6 +125,12 @@ int32_t  scalarBuildRemoteListHash(char* idStr, SRemoteValueListNode* pRemote, S
 /* Math functions */
 int32_t absFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t bitCountFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+// OCT(N) is CONV(N,10,8); a positive from_base makes CONV treat N as an unsigned
+// 64-bit value, so the widest possible result is UINT64_MAX rendered in octal,
+// which is 22 digits. builtins.c sizes the VARCHAR result with this constant and
+// sclfunc.c bounds snprintf with it, so it must live in one shared header.
+#define OCT_MAX_DIGITS 22
+int32_t octFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t logFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t log10Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t powFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
@@ -122,6 +139,7 @@ int32_t sqrtFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutp
 int32_t sinFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t cosFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t tanFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t cotFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t asinFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t acosFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t atanFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
@@ -138,6 +156,8 @@ int32_t modFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutpu
 int32_t signFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t degreesFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t radiansFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+// Returns RAND's signed 32-bit seed, or INT64_MIN when no seed is supplied.
+int64_t scalarRandSeed(const SScalarParam *input, int32_t row);
 int32_t randFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t sleepFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t greatestFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
@@ -208,6 +228,13 @@ int32_t weekFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutp
 int32_t weekofyearFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t dateFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t mysqlTimeFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t formatFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+// Locale names longer than this (including the terminating NUL) are rejected
+// at translate time and at runtime. Keep the two checks on the same limit.
+#define FORMAT_LOCALE_BUF 64
+// Longest FORMAT result content. Schema bytes add VARSTR_HEADER_SIZE on top.
+#define FORMAT_OUT_CONTENT 511
+bool    formatLocaleSupported(const char *locale);
 int32_t sysdateFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 
 bool getTimePseudoFuncEnv(struct SFunctionNode *pFunc, SFuncExecEnv *pEnv);

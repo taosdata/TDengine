@@ -259,6 +259,7 @@ int32_t dmCheckEpSetInCluster(SDnodeData *pData, int32_t nodeId, const SEpSet *p
 void    dmGetDnodeEp(void *pData, int32_t dnodeId, char *pEp, char *pFqdn, uint16_t *pPort);
 int32_t dmUpdateEncryptKey(char *key, bool toLogFile);
 int32_t dmGetEncryptKey();
+int32_t dmApplyKeySyncRsp(const SKeySyncRsp *rsp);
 
 SEpSet* dmGetSynEpset(int32_t leaderId);
 #ifdef __cplusplus

@@ -299,7 +299,7 @@ typedef struct STableMeta {
       // shape (normal/super + schemaExt) for parser/planner compatibility, but it does
       // not carry real TDengine column-compression metadata.
       uint8_t extSrcSynthetic : 1;
-      uint8_t reserved : 1;
+      uint8_t recordRecvTime : 1;  // RECORD_RECV_TIME is on: the hidden receive-time column exists
     };
   };
   int64_t ownerId;
