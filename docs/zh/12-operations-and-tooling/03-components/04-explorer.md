@@ -47,6 +47,11 @@ log_level = "info"
 # data_dir = "/var/lib/taos/explorer" # Default for Linux
 # data_dir = "C:\\TDengine\\data\\explorer" # Default for Windows
 
+# Root directory containing external data source and parser plugins.
+# Restart Explorer after changing this setting.
+# plugins_home = "/usr/local/taos/plugins" # Default for Linux/macOS
+# plugins_home = "C:\\TDengine\\plugins" # Default for Windows
+
 # REST API endpoint to connect to the cluster.
 # This configuration is also the target for data migration tasks.
 #
@@ -209,6 +214,7 @@ cors = true
 - `ipv6`：taosExplorer 服务绑定的 IPv6 地址，默认不绑定 IPv6 地址。
 - `instanceId`：当前 explorer 服务的实例 ID，如果同一台机器上启动了多个 explorer 实例，必须保证各个实例的实例 ID 互不相同。
 - `log_level`：日志级别，可选值为 "error"、"warn"、"info"、"debug"、"trace"。此参数已弃用，请使用 `log.level` 代替。
+- `plugins_home`：外部数据源与解析器插件的根目录。Linux/macOS 默认值为 `/usr/local/taos/plugins`，Windows 默认值为 `C:\TDengine\plugins`。优先级：`--plugins-home` > `EXPLORER_PLUGINS_HOME` > `PLUGINS_HOME` > `explorer.toml` 中的 `plugins_home` > 平台默认值。修改后需重启 taosExplorer 生效。
 - `cluster`：TDengine 集群的 taosAdapter 地址。
 - `cluster_native`：TDengine 集群的原生连接地址，默认关闭。
 - `x_api`：taosX 的 gRPC 地址。
