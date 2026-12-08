@@ -162,6 +162,9 @@ void destroyVersionTagList(SArray* tags) {
 }
 
 constexpr tb_uid_t    kSuid = 700001;
+constexpr tb_uid_t    kVstSuidA = 710001;
+constexpr tb_uid_t    kVstSuidB = 710002;
+constexpr tb_uid_t    kVcUidA = 720001;
 constexpr col_id_t    kTagId = 100;
 constexpr int64_t     kTxnId = 42;
 const uint8_t         kCondition[] = "100";
@@ -349,6 +352,63 @@ class MetaTagFilterCacheTest : public ::testing::Test {
     return metaHandleEntry2(vnode_.pMeta, &child);
   }
 
+  int32_t createVirtualStb(tb_uid_t suid, const char* name) {
+    SSchema rows[2] = {};
+    rows[0].type = TSDB_DATA_TYPE_TIMESTAMP;
+    rows[0].colId = 1;
+    rows[0].bytes = sizeof(int64_t);
+    tstrncpy(rows[0].name, "ts", sizeof(rows[0].name));
+    rows[1].type = TSDB_DATA_TYPE_INT;
+    rows[1].colId = 2;
+    rows[1].bytes = sizeof(int32_t);
+    tstrncpy(rows[1].name, "v", sizeof(rows[1].name));
+    SColCmpr compression[2] = {};
+    for (int i = 0; i < 2; ++i) {
+      compression[i].id = rows[i].colId;
+      compression[i].alg = createDefaultColCmprByType(rows[i].type);
+    }
+    SVCreateStbReq request = {};
+    request.name = const_cast<char*>(name);
+    request.suid = suid;
+    request.virtualStb = 1;
+    request.colCmpred = 1;
+    request.schemaRow.nCols = 2;
+    request.schemaRow.pSchema = rows;
+    request.schemaTag.nCols = 1;
+    request.schemaTag.pSchema = &tagSchema_;
+    request.colCmpr.nCols = 2;
+    request.colCmpr.pColCmpr = compression;
+    return metaCreateSuperTable(vnode_.pMeta, ++version_, &request);
+  }
+
+  int32_t putVirtualChild(tb_uid_t uid, tb_uid_t suid, int32_t value) {
+    STagVal tag = {};
+    tag.cid = kTagId;
+    tag.type = TSDB_DATA_TYPE_INT;
+    tag.i64 = value;
+    ArrayOwner values(taosArrayInit(1, sizeof(STagVal)), taosArrayDestroy);
+    if (values == nullptr) return terrno;
+    if (taosArrayPush(values.get(), &tag) == nullptr) return terrno;
+    STag*   raw = nullptr;
+    int32_t code = tTagNew(values.get(), 0, 0, &raw);
+    TagOwner tags(raw, tTagFree);
+    if (code != 0) return code;
+    const std::string name = "vc" + std::to_string(uid);
+    SColRef           columnRef = {};
+    columnRef.id = 2;
+    SMetaEntry        child = {};
+    child.version = ++version_;
+    child.type = TSDB_VIRTUAL_CHILD_TABLE;
+    child.uid = uid;
+    child.name = const_cast<char*>(name.c_str());
+    child.ctbEntry.suid = suid;
+    child.ctbEntry.pTags = reinterpret_cast<uint8_t*>(tags.get());
+    child.colRef.nCols = 1;
+    child.colRef.pColRef = &columnRef;
+    child.txnStatus = META_TXN_NORMAL;
+    return metaHandleEntry2(vnode_.pMeta, &child);
+  }
+
   CacheResult lookup(int32_t value, bool warmup = false) { return lookup(tagKey(value), warmup); }
 
   CacheResult lookup(const std::array<uint8_t, 16>& key, bool warmup = false) {
@@ -479,6 +539,205 @@ TEST_F(MetaTagFilterCacheTest, TableEntryGenerationTracksMetadataMutations) {
   generation = atomic_load_64(&vnode_.pMeta->tableEntryGen);
   ASSERT_EQ(0, commitPendingChildren());
   EXPECT_GT(atomic_load_64(&vnode_.pMeta->tableEntryGen), generation);
+}
+
+// Virtual-table metadata changes are attributed to the virtual super table they
+// belong to, so rebuilding one element template no longer invalidates the cached
+// vc_cols scans of the other templates living in the same vnode.
+TEST_F(MetaTagFilterCacheTest, VtableGenerationIsScopedToTheChangedSuperTable) {
+  ASSERT_EQ(0, createVirtualStb(kVstSuidA, "vst_a"));
+  ASSERT_EQ(0, createVirtualStb(kVstSuidB, "vst_b"));
+  SMeta*        pMeta = vnode_.pMeta;
+  EXPECT_EQ(0, taosHashGetSize(pMeta->vtableSuidGen));
+  const int64_t vnodeGen = metaGetVtableGen(pMeta);
+  EXPECT_EQ(0, metaGetRegisteredVtableSuidGenFromVnode(&vnode_, kVstSuidA));
+  EXPECT_EQ(0, taosHashGetSize(pMeta->vtableSuidGen));
+  const int64_t changedBefore = metaGetVtableSuidGen(pMeta, kVstSuidA);
+  const int64_t otherBefore = metaGetVtableSuidGen(pMeta, kVstSuidB);
+  ASSERT_GT(changedBefore, 0);
+  ASSERT_GT(otherBefore, 0);
+  EXPECT_EQ(vnodeGen, changedBefore);
+  EXPECT_EQ(vnodeGen, otherBefore);
+  EXPECT_EQ(vnodeGen, metaGetVtableGen(pMeta));
+
+  metaBumpVtableSuidGen(pMeta, kVstSuidA);
+  EXPECT_GT(metaGetVtableSuidGen(pMeta, kVstSuidA), changedBefore);
+  EXPECT_EQ(otherBefore, metaGetVtableSuidGen(pMeta, kVstSuidB));
+
+  // A change that cannot be tied to one super table still invalidates every suid.
+  metaBumpVtableGen(pMeta);
+  EXPECT_GT(metaGetRegisteredVtableSuidGenFromVnode(&vnode_, kVstSuidB), otherBefore);
+}
+
+// The attribution rule itself: a vnode-wide bump is only used when the changed entry cannot be
+// tied to one virtual super table. A virtual child drop tombstone carries no suid, so it has to
+// fall back to the floor and invalidate every super table.
+TEST_F(MetaTagFilterCacheTest, VtableGenAttributionFollowsTheEntryType) {
+  ASSERT_EQ(0, createVirtualStb(kVstSuidA, "vst_a"));
+  ASSERT_EQ(0, createVirtualStb(kVstSuidB, "vst_b"));
+  SMeta*        pMeta = vnode_.pMeta;
+  const int64_t changed = kVstSuidA;
+  const int64_t other = kVstSuidB;
+  const int64_t changedBefore = metaGetVtableSuidGen(pMeta, changed);
+  const int64_t otherBefore = metaGetVtableSuidGen(pMeta, other);
+
+  SMetaEntry child = {};
+  child.type = TSDB_VIRTUAL_CHILD_TABLE;
+  child.uid = 800101;
+  child.ctbEntry.suid = changed;
+  metaBumpVtableGenForEntry(pMeta, &child);
+  EXPECT_GT(metaGetVtableSuidGen(pMeta, changed), changedBefore);
+  EXPECT_EQ(otherBefore, metaGetVtableSuidGen(pMeta, other));
+
+  SMetaEntry vst = {};
+  vst.type = TSDB_SUPER_TABLE;
+  vst.uid = other;
+  TABLE_SET_VIRTUAL(vst.flags);
+  metaBumpVtableGenForEntry(pMeta, &vst);
+  EXPECT_GT(metaGetVtableSuidGen(pMeta, other), otherBefore);
+
+  // A virtual normal table can be referenced from other super tables: unattributable, so the floor moves.
+  const int64_t afterVst = metaGetVtableSuidGen(pMeta, changed);
+  SMetaEntry    vnodeTable = {};
+  vnodeTable.type = TSDB_VIRTUAL_NORMAL_TABLE;
+  vnodeTable.uid = 800102;
+  metaBumpVtableGenForEntry(pMeta, &vnodeTable);
+  EXPECT_GT(metaGetVtableSuidGen(pMeta, changed), afterVst);
+
+  SMetaEntry tombstone = {};
+  tombstone.type = -TSDB_VIRTUAL_CHILD_TABLE;
+  tombstone.uid = 800101;
+  const int64_t afterNormal = metaGetVtableSuidGen(pMeta, changed);
+  metaBumpVtableGenForEntry(pMeta, &tombstone);
+  EXPECT_GT(metaGetVtableSuidGen(pMeta, other), afterNormal);
+}
+
+// Dropping a virtual child invalidates only its own super table: the drop tombstone has no suid,
+// so metaHandleVirtualChildTableDrop has to attribute the bump from the entries it fetched.
+TEST_F(MetaTagFilterCacheTest, VirtualChildDropInvalidatesOnlyItsSuperTable) {
+  ASSERT_EQ(0, createVirtualStb(kVstSuidA, "vst_a"));
+  ASSERT_EQ(0, createVirtualStb(kVstSuidB, "vst_b"));
+  ASSERT_EQ(0, putVirtualChild(kVcUidA, kVstSuidA, 11));
+
+  const int64_t genA = metaGetVtableSuidGen(vnode_.pMeta, kVstSuidA);
+  const int64_t genB = metaGetVtableSuidGen(vnode_.pMeta, kVstSuidB);
+
+  SMetaEntry drop = {};
+  drop.version = ++version_;
+  drop.type = -TSDB_VIRTUAL_CHILD_TABLE;
+  drop.uid = kVcUidA;
+  ASSERT_EQ(0, metaHandleEntry2(vnode_.pMeta, &drop));
+
+  EXPECT_GT(metaGetVtableSuidGen(vnode_.pMeta, kVstSuidA), genA);
+  EXPECT_EQ(genB, metaGetVtableSuidGen(vnode_.pMeta, kVstSuidB));
+}
+
+TEST_F(MetaTagFilterCacheTest, InlineCommitOfVirtualChildDropKeepsOtherSuperTableGeneration) {
+  ASSERT_EQ(0, createVirtualStb(kVstSuidA, "vst_a"));
+  ASSERT_EQ(0, createVirtualStb(kVstSuidB, "vst_b"));
+  ASSERT_EQ(0, putVirtualChild(kVcUidA, kVstSuidA, 11));
+  ASSERT_EQ(0, vnodeTxnEnsureEntry(&vnode_, kTxnId, version_ + 1));
+
+  SMeta* pMeta = vnode_.pMeta;
+  std::string name = "vc" + std::to_string(kVcUidA);
+  SVDropTbReq drop = {};
+  drop.name = &name[0];
+  drop.uid = kVcUidA;
+  drop.suid = kVstSuidA;
+  drop.txnId = kTxnId;
+  drop.isVirtual = true;
+  ASSERT_EQ(0, metaDropTable2(pMeta, ++version_, &drop));
+  ASSERT_EQ(0, vnodeTxnTrackTable(&vnode_, kTxnId, kVcUidA));
+  const int64_t genA = metaGetVtableSuidGen(pMeta, kVstSuidA);
+  const int64_t genB = metaGetVtableSuidGen(pMeta, kVstSuidB);
+
+  atomic_store_8(&vnode_.vacuumRunning, 1);
+  const int32_t code = commitPendingChildren();
+  atomic_store_8(&vnode_.vacuumRunning, 0);
+  EXPECT_EQ(0, code);
+  EXPECT_GT(metaGetVtableSuidGen(pMeta, kVstSuidA), genA);
+  EXPECT_EQ(genB, metaGetVtableSuidGen(pMeta, kVstSuidB));
+}
+
+TEST_F(MetaTagFilterCacheTest, VirtualChildTxnStatusInvalidatesOnlyItsSuperTable) {
+  ASSERT_EQ(0, createVirtualStb(kVstSuidA, "vst_a"));
+  ASSERT_EQ(0, createVirtualStb(kVstSuidB, "vst_b"));
+  ASSERT_EQ(0, putVirtualChild(kVcUidA, kVstSuidA, 11));
+  const int64_t originalVersion = version_;
+  ASSERT_EQ(0, putVirtualChild(kVcUidA, kVstSuidA, 12));
+
+  SMeta* pMeta = vnode_.pMeta;
+  const int64_t genA = metaGetVtableSuidGen(pMeta, kVstSuidA);
+  const int64_t genB = metaGetVtableSuidGen(pMeta, kVstSuidB);
+  ASSERT_EQ(0, metaMarkTableTxnStatus(pMeta, kVcUidA, kTxnId, META_TXN_PRE_ALTER, originalVersion));
+  const int64_t preparedGenA = metaGetVtableSuidGen(pMeta, kVstSuidA);
+  EXPECT_GT(preparedGenA, genA);
+  EXPECT_EQ(genB, metaGetVtableSuidGen(pMeta, kVstSuidB));
+
+  ASSERT_EQ(0, metaMarkTableTxnStatus(pMeta, kVcUidA, 0, META_TXN_NORMAL, -1));
+  EXPECT_GT(metaGetVtableSuidGen(pMeta, kVstSuidA), preparedGenA);
+  EXPECT_EQ(genB, metaGetVtableSuidGen(pMeta, kVstSuidB));
+}
+
+TEST_F(MetaTagFilterCacheTest, VirtualSuperTableDropReclaimsGenerationAndCache) {
+  ASSERT_EQ(0, createVirtualStb(kVstSuidA, "vst_a"));
+  ASSERT_EQ(0, createVirtualStb(kVstSuidB, "vst_b"));
+  SMeta* pMeta = vnode_.pMeta;
+  SStorageAPI storageApi = {};
+  initStorageAPI(&storageApi);
+  const auto getRegisteredGeneration = storageApi.metaFn.getRegisteredVtableSuidGen;
+  ASSERT_NE(nullptr, storageApi.metaFn.getVtableSuidGen);
+  ASSERT_NE(nullptr, storageApi.metaFn.getVtableGenForAll);
+  ASSERT_NE(nullptr, getRegisteredGeneration);
+  const int64_t genA = storageApi.metaFn.getVtableSuidGen(&vnode_, kVstSuidA);
+  const int64_t genB = storageApi.metaFn.getVtableSuidGen(&vnode_, kVstSuidB);
+  const int64_t floor = storageApi.metaFn.getVtableGenForAll(&vnode_);
+  const uint64_t fp[2] = {1, 2};
+  auto unref = stStreamVcColsCacheUnref;
+  std::unique_ptr<SStreamVcColsCache, decltype(unref)> pinned(
+      stStreamVcColsCacheAcquireChecked(TD_VID(&vnode_), kVstSuidA, fp, genA, floor, &vnode_, getRegisteredGeneration),
+      unref);
+  std::unique_ptr<SStreamVcColsCache, decltype(unref)> other(
+      stStreamVcColsCacheAcquireChecked(TD_VID(&vnode_), kVstSuidB, fp, genB, floor, &vnode_, getRegisteredGeneration),
+      unref);
+  ASSERT_NE(pinned, nullptr);
+  ASSERT_NE(other, nullptr);
+  auto* empty = taosArrayInit(1, POINTER_BYTES);
+  ASSERT_NE(empty, nullptr);
+  stStreamVcColsCacheCommit(pinned.get(), empty, stStreamVcColsCacheGetGeneration(pinned.get()), 0);
+  ASSERT_TRUE(stStreamVcColsCacheIsValid(pinned.get()));
+
+  SMetaEntry drop = {};
+  drop.version = ++version_;
+  drop.type = -TSDB_SUPER_TABLE;
+  drop.uid = kVstSuidA;
+  ASSERT_EQ(0, metaHandleEntry2(pMeta, &drop));
+  EXPECT_FALSE(stStreamVcColsCacheIsValid(pinned.get()));
+  EXPECT_EQ(1, taosHashGetSize(pMeta->vtableSuidGen));
+  EXPECT_EQ(0, getRegisteredGeneration(&vnode_, kVstSuidA));
+  EXPECT_EQ(0, metaGetVtableSuidGen(pMeta, kVstSuidA));
+  EXPECT_EQ(genB, metaGetVtableSuidGen(pMeta, kVstSuidB));
+  metaBumpVtableSuidGen(pMeta, kVstSuidA);
+  EXPECT_EQ(1, taosHashGetSize(pMeta->vtableSuidGen));
+  void*& readLockSeam = *seamSlot(gTdSeam_metaRLock, "gTdSeam_metaRLock");
+  void* const savedReadLockSeam = readLockSeam;
+  readLockSeam = reinterpret_cast<void*>(+[](SMeta* meta) {
+    ADD_FAILURE() << "Cache generation revalidation acquired the metadata read lock";
+    bypassSeam(*seamSlot(gTdSeam_metaRLock, "gTdSeam_metaRLock"), [&] {
+      metaRLock(meta);
+      return 0;
+    });
+  });
+  std::unique_ptr<SStreamVcColsCache, decltype(unref)> stale(
+      stStreamVcColsCacheAcquireChecked(TD_VID(&vnode_), kVstSuidA, fp, genA, floor, &vnode_, getRegisteredGeneration),
+      unref);
+  readLockSeam = savedReadLockSeam;
+  EXPECT_EQ(stale, nullptr);
+  std::unique_ptr<SStreamVcColsCache, decltype(unref)> surviving(
+      stStreamVcColsCacheAcquireChecked(TD_VID(&vnode_), kVstSuidB, fp, genB, floor, &vnode_, getRegisteredGeneration),
+      unref);
+  EXPECT_EQ(other.get(), surviving.get());
+  stStreamVcColsCacheCleanupVg(TD_VID(&vnode_));
 }
 
 TEST_F(MetaTagFilterCacheTest, LazyTransactionCommitInvalidatesHistoryValidationGeneration) {

@@ -532,11 +532,12 @@ TEST(MetaStorageReplace, SMetaLockAndCacheContainerSurviveReopen) {
   ASSERT_NE(nullptr, pMeta);
   vnode.pMeta = pMeta;
 
-  // committed baseline: one super table
+  // Committed baseline: one virtual super table.
   {
     ASSERT_EQ(0, metaBegin(pMeta, META_BEGIN_HEAP_OS));
     SVCreateStbReq req;
     buildStbReq(&req, /*nRowCols=*/2, /*schemaVer=*/0, /*txnId=*/0);
+    req.virtualStb = 1;
     int32_t code = metaCreateSuperTable(pMeta, 100, &req);
     freeStbReq(&req);
     ASSERT_EQ(0, code);
@@ -556,6 +557,10 @@ TEST(MetaStorageReplace, SMetaLockAndCacheContainerSurviveReopen) {
   void*       pLockBefore = &pMeta->lock;
   SMetaCache* pCacheBefore = pMeta->pCache;
   ASSERT_NE(nullptr, pCacheBefore);
+  SHashObj* const pSuidGenBefore = pMeta->vtableSuidGen;
+  const int64_t suidGenBefore = metaGetVtableSuidGen(pMeta, kSuid);
+  ASSERT_GT(suidGenBefore, 0);
+  ASSERT_EQ(1, taosHashGetSize(pSuidGenBefore));
   // generation stamps: stream readers compare them for equality, so they must not restart from a fresh object's value
   int64_t tableGenBefore = atomic_load_64(&pMeta->tableEntryGen);
   int64_t vtableGenBefore = atomic_load_64(&pMeta->vtableGen);
@@ -568,6 +573,7 @@ TEST(MetaStorageReplace, SMetaLockAndCacheContainerSurviveReopen) {
   EXPECT_EQ(nullptr, pMeta->pTbDb);
   EXPECT_EQ(nullptr, pMeta->pUidIdx);
   EXPECT_EQ(pCacheBefore, pMeta->pCache);
+  EXPECT_EQ(pSuidGenBefore, pMeta->vtableSuidGen);
   EXPECT_EQ(&vnode, pMeta->pVnode);
   EXPECT_NE(nullptr, pMeta->path);
   EXPECT_EQ(tableGenBefore, atomic_load_64(&pMeta->tableEntryGen));
@@ -591,6 +597,10 @@ TEST(MetaStorageReplace, SMetaLockAndCacheContainerSurviveReopen) {
   // bumped, never reset: every stamp taken before the swap is now stale
   EXPECT_GT(atomic_load_64(&pMeta->tableEntryGen), tableGenBefore);
   EXPECT_GT(atomic_load_64(&pMeta->vtableGen), vtableGenBefore);
+  EXPECT_EQ(pSuidGenBefore, pMeta->vtableSuidGen);
+  EXPECT_EQ(0, taosHashGetSize(pSuidGenBefore));
+  EXPECT_GT(atomic_load_64(&pMeta->vtableGenForAll), vtableGenBefore);
+  EXPECT_GT(metaGetVtableSuidGen(pMeta, kSuid), suidGenBefore);
 
   // the data written before the swap is still there, read through the same SMeta pointer
   SMetaInfo after = {};

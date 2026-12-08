@@ -58,6 +58,12 @@ int32_t metaGetTableVersionHistory(SMeta* pMeta, int64_t minVersion, int64_t max
 // Exposed to the executor via SStoreMeta.getVtableGen: returns the vnode-wide
 // virtual-table metadata generation counter (see SMeta.vtableGen).
 int64_t metaGetVtableGenFromVnode(void* pVnode);
+// Exposed to the executor via SStoreMeta.getVtableSuidGen: returns the
+// generation of one virtual super table, so a change to a different super
+// table in the same vnode does not invalidate its cached vc_cols scan.
+int64_t metaGetVtableSuidGenFromVnode(void* pVnode, int64_t suid);
+int64_t metaGetRegisteredVtableSuidGenFromVnode(void* pVnode, int64_t suid);
+int64_t metaGetVtableGenForAllFromVnode(void* pVnode);
 
 // metaIdx ==================
 int  metaOpenIdx(SMeta* pMeta);
@@ -151,6 +157,14 @@ struct SMeta {
 
   char*   path;
   SVnode* pVnode;
+
+  // The last vnode-wide invalidation is the generation floor for every suid.
+  int64_t       vtableGenForAll;
+  // Track the last attributed generation of each registered virtual super table.
+  // The mutex serializes updates to the registered generations.
+  SHashObj*     vtableSuidGen;
+  TdThreadMutex vtableGenLock;
+
   bool    changed;
   TDB*    pEnv;
   TXN*    txn;
@@ -183,9 +197,7 @@ struct SMeta {
 
   SMetaCache* pCache;
 
-  // vc_cols scan result cache invalidation: bumped on every virtual-table
-  // (VIRTUAL_NORMAL/VIRTUAL_CHILD) entry create/update/drop so calc-side
-  // readers can detect a stale cached scan with a single atomic load.
+  // Vnode-wide generation for virtual-table metadata changes.
   int64_t vtableGen;
   int64_t tableEntryGen;
 
@@ -197,9 +209,18 @@ struct SMeta {
 // readers that cached an ins_virtual_child_columns full scan can cheaply detect
 // staleness. Read with metaGetVtableGen, bump with metaBumpVtableGen.
 static FORCE_INLINE int64_t metaGetVtableGen(SMeta* pMeta) { return atomic_load_64(&pMeta->vtableGen); }
+// Return max(vnode-wide floor, registered generation), or zero if unavailable.
+int64_t metaGetVtableSuidGen(SMeta* pMeta, int64_t suid);
 // Bump is a real function (not inline) so the vnode txn unit test can seam it
 // out with a dummy SMeta pointer instead of dereferencing it.
+// metaBumpVtableGen() cannot tell which super table changed, so it invalidates
+// every suid of the vnode; prefer metaBumpVtableSuidGen() whenever the changed
+// entry is known.
 void metaBumpVtableGen(SMeta* pMeta);
+void metaBumpVtableSuidGen(SMeta* pMeta, int64_t suid);
+// Bump for a changed virtual-table entry: attributed to the entry's virtual
+// super table when that is unambiguous, otherwise the vnode-wide floor.
+void metaBumpVtableGenForEntry(SMeta* pMeta, const SMetaEntry* pEntry);
 
 typedef struct {
   int64_t  version;

@@ -352,6 +352,12 @@ static int32_t metaOpenInternal(SVnode *pVnode, SMeta **ppMeta, const char *meta
   // started from 0, a stale cached result could be treated as still valid. The
   // seed is monotonic wall time so it differs across reopen cycles.
   pMeta->vtableGen = taosGetTimestampNs();
+  pMeta->vtableGenForAll = pMeta->vtableGen;
+  code = taosThreadMutexInit(&pMeta->vtableGenLock, NULL);
+  if (code != TSDB_CODE_SUCCESS) {
+    taosMemoryFreeClear(pMeta);
+    TSDB_CHECK_CODE(code, lino, _exit);
+  }
 
   metaInitLock(pMeta);
 
@@ -439,6 +445,9 @@ static int32_t metaOpenInternal(SVnode *pVnode, SMeta **ppMeta, const char *meta
 
   pMeta->uidNameHash = taosHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_ENTRY_LOCK);
   TSDB_CHECK_NULL(pMeta->uidNameHash, code, lino, _exit, terrno);
+
+  pMeta->vtableSuidGen = taosHashInit(16, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_ENTRY_LOCK);
+  TSDB_CHECK_NULL(pMeta->vtableSuidGen, code, lino, _exit, terrno);
 
   if (openJsonIndex) {
     code = metaOpenJsonIndex(pMeta);
@@ -1137,6 +1146,8 @@ static void metaCleanup(SMeta **ppMeta) {
 
     taosHashCleanup(pMeta->uidSuidHash);
     taosHashCleanup(pMeta->uidNameHash);
+    taosHashCleanup(pMeta->vtableSuidGen);
+    (void)taosThreadMutexDestroy(&pMeta->vtableGenLock);
     taosMemoryFreeClear(*ppMeta);
   }
 }
@@ -1168,6 +1179,8 @@ typedef char metaStorageLayoutCheck[(offsetof(SMeta, vtableGen) == offsetof(SMet
 //   equality. They must keep growing across the swap: resetting them would let an old stamp match again (ABA) and keep
 //   a stale cache alive, and overwriting them with memcpy would race with the atomic readers. metaReplaceStorage()
 //   bumps them instead, which invalidates every cache taken before the swap.
+// - vtableGenForAll, vtableSuidGen and vtableGenLock also sit in front of 'changed' so the live generation state
+//   survives. metaReplaceStorage() raises the generation floor and clears the registrations in place.
 // pSrc == NULL zeroes the fields, otherwise they are copied from pSrc.
 static void metaStorageFields(SMeta *pDst, const SMeta *pSrc) {
   const size_t kBegin = offsetof(SMeta, changed);
@@ -1215,23 +1228,30 @@ void metaCloseStorage(SMeta *pMeta) {
   taosHashCleanup(pMeta->uidSuidHash);
   taosHashCleanup(pMeta->uidNameHash);
 
-  // leave no dangling internal pointer behind; lock, pVnode, path, pCache and the generation stamps are never touched,
-  // so readers that reach them without pMeta->lock never see NULL or a stamp going backwards
+  // Keep the locks, pVnode, path, cache container and virtual-table generation state available to readers.
   metaStorageFields(pMeta, NULL);
 }
 
 // Move the storage of pSrc into the live SMeta and free the empty shell of pSrc. pSrc must be an SMeta opened by
 // metaOpenImpl()/metaOpenCompacted() and the caller must have closed the storage of pMeta with metaCloseStorage().
-// Nothing here does I/O and nothing can fail, which is what makes the swap of a compacted meta atomic.
+// The storage swap itself needs no I/O. The caller holds the live metadata write lock throughout.
 void metaReplaceStorage(SMeta *pMeta, SMeta *pSrc) {
-  // move the opened storage into the live object. lock, path, pVnode, pCache and the generation stamps are not copied
-  // (see metaStorageFields()): readers may reach them without pMeta->lock, so they are never rewritten.
   metaStorageFields(pMeta, pSrc);
 
   // Every table entry may have changed under the readers' feet, so invalidate whatever was cached against the old
   // storage: the stamps only ever grow, a reader holding an old stamp sees a mismatch and rebuilds.
   (void)atomic_add_fetch_64(&pMeta->tableEntryGen, 1);
-  (void)atomic_add_fetch_64(&pMeta->vtableGen, 1);
+  metaBumpVtableGen(pMeta);
+
+  int32_t code = taosThreadMutexLock(&pMeta->vtableGenLock);
+  if (code == TSDB_CODE_SUCCESS) {
+    taosHashClear(pMeta->vtableSuidGen);
+    (void)taosThreadMutexUnlock(&pMeta->vtableGenLock);
+    metaDebug("vgId:%d cleared registered vc_cols generations after storage replacement", TD_VID(pMeta->pVnode));
+  } else {
+    metaError("vgId:%d failed to lock vc_cols generations after storage replacement, code:%d", TD_VID(pMeta->pVnode),
+              code);
+  }
 
   // The live cache container stays (readers hold pointers into it). Its content belongs to the old storage, so
   // drop it. If there was no live cache (should not happen), adopt the one opened by the temporary object.
@@ -1243,7 +1263,9 @@ void metaReplaceStorage(SMeta *pMeta, SMeta *pSrc) {
     pSrc->pCache = NULL;
   }
 
-  // free only the empty shell, its storage now belongs to pMeta
+  // Free the temporary object's generation state and shell after moving its storage.
+  taosHashCleanup(pSrc->vtableSuidGen);
+  (void)taosThreadMutexDestroy(&pSrc->vtableGenLock);
   metaDestroyLock(pSrc);
   taosMemoryFree(pSrc);
   metaInfo("vgId:%d meta storage replaced in place, path:%s", TD_VID(pMeta->pVnode), pMeta->path);
