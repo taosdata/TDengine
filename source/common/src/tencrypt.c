@@ -888,7 +888,9 @@ int32_t taosWriteKeyConfirmed(const char *fp) {
   int32_t len = snprintf(buf, sizeof(buf), "%s %" PRId64 "\n", fp, taosGetTimestampMs());
   TdFilePtr pFile = taosOpenFile(tmp, TD_FILE_WRITE | TD_FILE_CREATE | TD_FILE_TRUNC);
   if (pFile == NULL) return terrno;
+#ifndef WINDOWS
   (void)taosFchmodFile(pFile, 0600);
+#endif
   if (taosWriteFile(pFile, buf, len) != len) {
     code = terrno ? terrno : TSDB_CODE_FAILED;
   } else if (taosFsyncFile(pFile) != 0) {
@@ -929,7 +931,9 @@ int32_t taosBackupKeyFiles() {
     }
     TdFilePtr pFile = taosOpenFile(dst, TD_FILE_READ | TD_FILE_WRITE);
     if (pFile != NULL) {
+#ifndef WINDOWS
       (void)taosFchmodFile(pFile, 0600);
+#endif
       (void)taosCloseFile(&pFile);
     }
     uInfo("encryption key file backed up to %s", dst);
