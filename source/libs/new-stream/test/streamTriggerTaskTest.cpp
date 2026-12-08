@@ -16130,14 +16130,18 @@ class NestedHistoryHarness {
     return respondAllVirtualLastTs();
   }
 
+  int32_t respondVirtualFirstTs(CapturedPullAttempt& attempt, bool empty = false) {
+    const int64_t        readerTaskId = attempt.request.value().base.readerTaskId;
+    std::vector<STsInfo> rows;
+    if (!empty && readerTaskId == kOriginalReaderTaskA) rows.push_back({kPhysicalUidA, kScanStart});
+    if (!empty && readerTaskId == kOriginalReaderTaskB) rows.push_back({kPhysicalUidB, kScanStart + 1});
+    return respondTsRows(attempt, rows);
+  }
+
   int32_t respondAllVirtualFirstTs(bool empty = false) {
     int32_t code = TSDB_CODE_SUCCESS;
     while (CapturedPullAttempt* pAttempt = findPull(STRIGGER_PULL_FIRST_TS, kHistorySession)) {
-      const int64_t        readerTaskId = pAttempt->request.value().base.readerTaskId;
-      std::vector<STsInfo> rows;
-      if (!empty && readerTaskId == kOriginalReaderTaskA) rows.push_back({kPhysicalUidA, kScanStart});
-      if (!empty && readerTaskId == kOriginalReaderTaskB) rows.push_back({kPhysicalUidB, kScanStart + 1});
-      code = respondTsRows(*pAttempt, rows);
+      code = respondVirtualFirstTs(*pAttempt, empty);
       if (code != TSDB_CODE_SUCCESS) return code;
     }
     return code;
@@ -16248,6 +16252,11 @@ class NestedHistoryHarness {
   int32_t respondFirstTs(TSKEY ts = kScanStart) {
     CapturedPullAttempt* pAttempt = findPull(STRIGGER_PULL_FIRST_TS, kHistorySession);
     return pAttempt == nullptr ? TSDB_CODE_INTERNAL_ERROR : respondTs(*pAttempt, ts);
+  }
+
+  int32_t respondEmptyFirstTs() {
+    CapturedPullAttempt* pAttempt = findPull(STRIGGER_PULL_FIRST_TS, kHistorySession);
+    return pAttempt == nullptr ? TSDB_CODE_INTERNAL_ERROR : respondTsRows(*pAttempt, std::vector<STsInfo>{});
   }
 
   int32_t respondMeta(int64_t uid = kTableUid, int64_t nrows = 2) { return respondMetaAt(kScanStart, uid, nrows); }
@@ -17779,6 +17788,30 @@ TEST(StreamHistoryVirtualInitTest, RecalculationOnlyPreparesRequestedGroupAndReu
       expectHistoryExecutionUnprepared(harness);
     }
   }
+}
+
+TEST(StreamHistoryVirtualInitTest, FirstTimestampReadErrorAfterSiblingSuccessRetriesFailedReader) {
+  using H = NestedHistoryHarness;
+  H harness;
+  ASSERT_TRUE(harness.deployVirtual());
+  harness.setVirtualTableBindings({{2001, 42}}, {{2257, 43}});
+  ASSERT_EQ(0, harness.driveVirtualDiscovery());
+  ASSERT_EQ(0, harness.startHistoryRequest());
+
+  auto* first = harness.findPullForReader(STRIGGER_PULL_FIRST_TS, H::kHistorySession, H::kOriginalReaderTaskA);
+  ASSERT_NE(nullptr, first);
+  ASSERT_EQ(0, harness.respondVirtualFirstTs(*first));
+  auto* second = harness.findPullForReader(STRIGGER_PULL_FIRST_TS, H::kHistorySession, H::kOriginalReaderTaskB);
+  ASSERT_NE(nullptr, second);
+  int64_t errorTask = 0;
+  EXPECT_EQ(TSDB_CODE_FILE_CORRUPTED, harness.respondVirtualPullError(*second, TSDB_CODE_FILE_CORRUPTED, &errorTask));
+  EXPECT_EQ(H::kOriginalReaderTaskB, errorTask);
+  EXPECT_EQ(STRIGGER_CONTEXT_ADJUST_START, harness.historyContext()->status);
+  ASSERT_EQ(1, listNEles(&harness.historyContext()->retryPullReqs));
+  EXPECT_EQ(0, harness.calcAttemptCount());
+  ASSERT_EQ(0, harness.dispatchSerializedHistoryStart());
+  EXPECT_EQ(nullptr, harness.findPullForReader(STRIGGER_PULL_FIRST_TS, H::kHistorySession, H::kOriginalReaderTaskA));
+  EXPECT_NE(nullptr, harness.findPullForReader(STRIGGER_PULL_FIRST_TS, H::kHistorySession, H::kOriginalReaderTaskB));
 }
 
 TEST(StreamHistoryVirtualInitTest, MetadataInvalidationRebuildsIndexWithoutChangingActiveCopies) {
@@ -22968,6 +23001,30 @@ TEST_F(StreamNestedHistoryRangeTest, PureSlidingKeepsEmptyWindowWhenFirstRowIsAf
   EXPECT_EQ(0, pParam->prevTs);
   EXPECT_EQ(1000, pParam->currentTs);
   EXPECT_EQ(2000, pParam->nextTs);
+}
+
+// A manual recalculation over a partitioned stream revisits every group, including the ones that
+// hold no row in the requested range. Such a group never receives a FIRST_TS row, so it has no
+// anchor for its first window: that is "no data" and must not fail the whole job.
+TEST_F(StreamNestedHistoryRangeTest, PureSlidingRecalcWithoutFirstTimestampFinishesAsNoData) {
+  NestedHistoryHarness harness;
+  ASSERT_TRUE(harness.deploy(NestedHistoryPlan::PureSliding, 0, 0, false, 0, false, false, 2, false, false));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startAndCreateHistory());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondRealtimeWal(2000, 99));
+  SSTriggerRealtimeGroup* pRealtimeGroup = harness.realtimeGroup();
+  ASSERT_NE(nullptr, pRealtimeGroup);
+  STimeWindow requested = {1000, 1000};
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            stTriggerTaskAddRecalcRequest(harness.task(), pRealtimeGroup, &requested, false, true, true, 0));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.dispatchSerializedHistoryStart());
+
+  CapturedPullAttempt* pFirstTs = harness.findPull(STRIGGER_PULL_FIRST_TS, NestedHistoryHarness::kHistorySession);
+  ASSERT_NE(nullptr, pFirstTs);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, harness.respondEmptyFirstTs());
+  EXPECT_EQ(0, harness.calcAttemptCount());
+  EXPECT_EQ(0, listNEles(harness.task()->pRecalcRequests));
+  EXPECT_NE(STREAM_STATUS_FAILED, harness.task()->task.status);
+  EXPECT_EQ(0, harness.task()->task.errorCode);
 }
 
 TEST_F(StreamNestedHistoryRangeTest, PureSlidingUsesPrevAndCurrentTsForEligibility) {
