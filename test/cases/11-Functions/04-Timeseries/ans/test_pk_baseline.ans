@@ -799,8 +799,8 @@ taos> SELECT count(*) FROM (SELECT * FROM t_base ORDER BY val) COUNT_WINDOW(2);
 taos> SELECT _wstart, _wend, count(*) FROM (SELECT * FROM t_base ORDER BY val) external_window((SELECT ts, endtime FROM t_ext_bounds) w);
          _wstart         |          _wend          |       count(*)        |
 ============================================================================
- 2024-01-01 00:00:01.000 | 2024-01-01 00:00:02.000 |                     1 |
- 2024-01-01 00:00:03.000 | 2024-01-01 00:00:05.000 |                     4 |
+ 2024-01-01 00:00:01.000 | 2024-01-01 00:00:02.000 |                     2 |
+ 2024-01-01 00:00:03.000 | 2024-01-01 00:00:05.000 |                     3 |
 
 taos> SELECT count(*) FROM (SELECT * FROM t_base ORDER BY t2) INTERVAL(2s);
        count(*)        |
@@ -841,8 +841,8 @@ taos> SELECT count(*) FROM (SELECT * FROM t_base ORDER BY t2) COUNT_WINDOW(2);
 taos> SELECT _wstart, _wend, count(*) FROM (SELECT * FROM t_base ORDER BY t2) external_window((SELECT ts, endtime FROM t_ext_bounds) w);
          _wstart         |          _wend          |       count(*)        |
 ============================================================================
- 2024-01-01 00:00:01.000 | 2024-01-01 00:00:02.000 |                     1 |
- 2024-01-01 00:00:03.000 | 2024-01-01 00:00:05.000 |                     4 |
+ 2024-01-01 00:00:01.000 | 2024-01-01 00:00:02.000 |                     2 |
+ 2024-01-01 00:00:03.000 | 2024-01-01 00:00:05.000 |                     3 |
 
 taos> SELECT count(*) FROM t_dup INTERVAL(2s);
        count(*)        |
@@ -883,19 +883,20 @@ taos> SELECT _wstart, _wend, count(*) FROM t_base external_window((SELECT ts, en
 taos> SELECT _wstart, _wend, count(*) FROM (SELECT * FROM t_base ORDER BY ts DESC) external_window((SELECT ts, endtime FROM t_ext_bounds) w);
          _wstart         |          _wend          |       count(*)        |
 ============================================================================
- 2024-01-01 00:00:03.000 | 2024-01-01 00:00:05.000 |                     5 |
+ 2024-01-01 00:00:01.000 | 2024-01-01 00:00:02.000 |                     2 |
+ 2024-01-01 00:00:03.000 | 2024-01-01 00:00:05.000 |                     3 |
 
 taos> SELECT _wstart, _wend, count(*) FROM (SELECT * FROM t_base ORDER BY val) external_window((SELECT ts, endtime FROM t_ext_bounds) w);
          _wstart         |          _wend          |       count(*)        |
 ============================================================================
- 2024-01-01 00:00:01.000 | 2024-01-01 00:00:02.000 |                     1 |
- 2024-01-01 00:00:03.000 | 2024-01-01 00:00:05.000 |                     4 |
+ 2024-01-01 00:00:01.000 | 2024-01-01 00:00:02.000 |                     2 |
+ 2024-01-01 00:00:03.000 | 2024-01-01 00:00:05.000 |                     3 |
 
 taos> SELECT _wstart, _wend, count(*) FROM (SELECT * FROM t_base ORDER BY t2) external_window((SELECT ts, endtime FROM t_ext_bounds) w);
          _wstart         |          _wend          |       count(*)        |
 ============================================================================
- 2024-01-01 00:00:01.000 | 2024-01-01 00:00:02.000 |                     1 |
- 2024-01-01 00:00:03.000 | 2024-01-01 00:00:05.000 |                     4 |
+ 2024-01-01 00:00:01.000 | 2024-01-01 00:00:02.000 |                     2 |
+ 2024-01-01 00:00:03.000 | 2024-01-01 00:00:05.000 |                     3 |
 
 taos> SELECT _wstart, _wend, count(*) FROM t_dup external_window((SELECT ts, endtime FROM t_ext_bounds) w);
          _wstart         |          _wend          |       count(*)        |

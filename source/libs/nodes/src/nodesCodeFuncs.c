@@ -738,7 +738,6 @@ const char* nodesNodeName(ENodeType type) {
       return "PhysiSubplan";
     case QUERY_NODE_PHYSICAL_PLAN:
       return "PhysiPlan";
-    case QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW:
     case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
       return "PhysiExternalWindow";
     case QUERY_NODE_PHYSICAL_PLAN_WINDOW_FUNC:
@@ -5792,6 +5791,7 @@ static const char* jkExternalPhysiPlanFillExprs = "FillExprs";
 static const char* jkExternalPhysiPlanFillValues = "FillValues";
 static const char* jkExternalPhysiPlanBroadcastInputReusable = "BroadcastInputReusable";
 static const char* jkExternalPhysiPlanBroadcastReaderBatch = "BroadcastReaderBatch";
+static const char* jkExternalPhysiPlanTimeRangePushDownTarget = "TimeRangePushDownTarget";
 
 static int32_t physiExternalNodeToJson(const void* pObj, SJson* pJson) {
   const SExternalWindowPhysiNode* pNode = (const SExternalWindowPhysiNode*)pObj;
@@ -5847,6 +5847,9 @@ static int32_t physiExternalNodeToJson(const void* pObj, SJson* pJson) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddBoolToObject(pJson, jkExternalPhysiPlanBroadcastReaderBatch, pNode->broadcastReaderBatch);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->timeRangePushDownTarget != 0) {
+    code = tjsonAddIntegerToObject(pJson, jkExternalPhysiPlanTimeRangePushDownTarget, pNode->timeRangePushDownTarget);
   }
   return code;
 }
@@ -5906,6 +5909,9 @@ static int32_t jsonToPhysiExternalNode(const SJson* pJson, void* pObj) {
   }
   if (TSDB_CODE_SUCCESS == code && tjsonGetObjectItem(pJson, jkExternalPhysiPlanBroadcastReaderBatch) != NULL) {
     code = tjsonGetBoolValue(pJson, jkExternalPhysiPlanBroadcastReaderBatch, &pNode->broadcastReaderBatch);
+  }
+  if (TSDB_CODE_SUCCESS == code && tjsonGetObjectItem(pJson, jkExternalPhysiPlanTimeRangePushDownTarget) != NULL) {
+    code = tjsonGetIntValue(pJson, jkExternalPhysiPlanTimeRangePushDownTarget, &pNode->timeRangePushDownTarget);
   }
   return code;
 }
@@ -15745,7 +15751,6 @@ static int32_t specificNodeToJson(const void* pObj, SJson* pJson) {
     case QUERY_NODE_PHYSICAL_PLAN_HASH_INTERVAL:
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_INTERVAL:
       return physiIntervalNodeToJson(pObj, pJson);
-    case QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW:
     case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL:
       return physiExternalNodeToJson(pObj, pJson);
@@ -16308,7 +16313,6 @@ static int32_t jsonToSpecificNode(const SJson* pJson, void* pObj) {
     case QUERY_NODE_PHYSICAL_PLAN_HASH_INTERVAL:
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_INTERVAL:
       return jsonToPhysiIntervalNode(pJson, pObj);
-    case QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW:
     case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL:
       return jsonToPhysiExternalNode(pJson, pObj);

@@ -2717,7 +2717,7 @@ class PlanBroadcastReuseTest : public testing::Test {
 
   void SetUp() override {
     runner = make<SSubplan>(QUERY_NODE_PHYSICAL_SUBPLAN);
-    window = make<SExternalWindowPhysiNode>(QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW);
+    window = make<SExternalWindowPhysiNode>(QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL);
     exchange = make<SExchangePhysiNode>(QUERY_NODE_PHYSICAL_PLAN_EXCHANGE);
     runner->pNode = &window->window.node;
     runner->inheritedMultiGroupJoin = true;
@@ -2949,8 +2949,7 @@ TEST(PlanBroadcastReuseFixtureTest, PersistedCustomerPlan) {
   ASSERT_EQ(20, LIST_LENGTH(readers));
   int32_t                          accepted = 0, dependent = 0;
   std::function<void(SPhysiNode*)> check = [&](SPhysiNode* node) {
-    if (nodeType(node) == QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW ||
-        nodeType(node) == QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL) {
+    if (nodeType(node) == QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL) {
       auto* window = reinterpret_cast<SExternalWindowPhysiNode*>(node);
       auto* child = nodesListGetNode(node->pChildren, 0);
       if (child && nodeType(child) == QUERY_NODE_PHYSICAL_PLAN_EXCHANGE) {
@@ -4854,3 +4853,127 @@ TEST_F(PlanJoinTest, StreamSingleGroupFloatJoinSkipsThetaSortWindow) {
                   });
   EXPECT_EQ(1, thetaJoins);
 }
+
+#ifdef BUILD_TEST_SEAM
+extern "C" int32_t planTestExternalWindowTimeRangeTarget(const SExternalWindowPhysiNode*, const SNodeList*);
+
+namespace {
+struct ExtWinPlanList {
+  SListCell cell = {};
+  SNodeList list = {1, &cell, &cell};
+  explicit ExtWinPlanList(void* node) { cell.pNode = static_cast<SNode*>(node); }
+};
+}
+
+TEST(ExternalWindowTimeRangePlanTest, FollowPrimaryTimestampAcrossUnaryOperators) {
+  SExternalWindowPhysiNode window = {};
+  SRemoteTableNode subquery = {};
+  SColumnNode ts = {}, input = {}, passthrough = {};
+  STargetNode scanTarget = {}, target = {};
+  STableScanPhysiNode scan = {};
+  SProjectPhysiNode project = {};
+  SPartitionPhysiNode partition = {};
+  SSortPhysiNode sort = {};
+  SDataBlockDescNode scanDesc = {}, middleDesc = {};
+  SNode expression = {};
+
+  window.window.node.type = QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL;
+  window.pSubquery = reinterpret_cast<SNode*>(&subquery);
+  subquery.type = QUERY_NODE_REMOTE_TABLE;
+  ts.node.type = QUERY_NODE_COLUMN;
+  window.window.pTspk = reinterpret_cast<SNode*>(&ts);
+  scan.scan.node.type = QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN;
+  scan.scan.outputTsPrecision = UINT8_MAX;
+  scan.scan.node.pOutputDataBlockDesc = &scanDesc;
+  scanDesc.dataBlockId = 3;
+  input.node.type = QUERY_NODE_COLUMN;
+  input.node.resType.type = TSDB_DATA_TYPE_TIMESTAMP;
+  input.colType = COLUMN_TYPE_COLUMN;
+  input.colId = PRIMARYKEY_TIMESTAMP_COL_ID;
+  scanTarget.type = QUERY_NODE_TARGET;
+  scanTarget.slotId = 4;
+  scanTarget.pExpr = reinterpret_cast<SNode*>(&input);
+  ExtWinPlanList scanCols(&scanTarget), scanChild(&scan);
+  scan.scan.pScanCols = &scanCols.list;
+  ts.dataBlockId = scanDesc.dataBlockId;
+  ts.slotId = scanTarget.slotId;
+  auto check = [&](SNodeList* children) { return planTestExternalWindowTimeRangeTarget(&window, children); };
+  EXPECT_EQ(QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN, check(&scanChild.list));
+  scan.scan.node.type = QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN;
+  EXPECT_EQ(QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN, check(&scanChild.list));
+  scan.scan.node.type = QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN;
+
+  for (bool* flag : {&scan.scan.virtualStableScan, &scan.scan.useTriggerTableList, &scan.alignSourceRange,
+                     &scan.twoPassRescanSource, &scan.scan.node.dynamicOp, &window.window.node.dynamicOp}) {
+    *flag = true;
+    EXPECT_EQ(0, check(&scanChild.list));
+    *flag = false;
+  }
+  scan.scan.outputTsPrecision = 0;
+  EXPECT_EQ(0, check(&scanChild.list));
+  scan.scan.outputTsPrecision = UINT8_MAX;
+  scan.alignSeedMode = ALIGN_SEED_PREV;
+  EXPECT_EQ(0, check(&scanChild.list));
+  scan.alignSeedMode = ALIGN_SEED_NONE;
+  scan.pAlignCols = &scanCols.list;
+  EXPECT_EQ(0, check(&scanChild.list));
+  scan.pAlignCols = nullptr;
+  scan.scan.node.pLimit = &expression;
+  EXPECT_EQ(0, check(&scanChild.list));
+  scan.scan.node.pLimit = nullptr;
+  window.window.node.type = QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL;
+  EXPECT_EQ(0, check(&scanChild.list));
+  window.window.node.type = QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL;
+  window.pSubquery = nullptr;
+  EXPECT_EQ(0, check(&scanChild.list));
+  window.pSubquery = reinterpret_cast<SNode*>(&subquery);
+  input.colId++;
+  EXPECT_EQ(0, check(&scanChild.list));
+  input.colId = PRIMARYKEY_TIMESTAMP_COL_ID;
+
+  project.node.type = QUERY_NODE_PHYSICAL_PLAN_PROJECT;
+  project.node.pChildren = &scanChild.list;
+  project.node.pOutputDataBlockDesc = &middleDesc;
+  middleDesc.dataBlockId = 5;
+  target.type = QUERY_NODE_TARGET;
+  target.slotId = 8;
+  passthrough = ts;
+  target.pExpr = reinterpret_cast<SNode*>(&passthrough);
+  ExtWinPlanList targets(&target), projectChild(&project);
+  project.pProjections = &targets.list;
+  ts.dataBlockId = middleDesc.dataBlockId;
+  ts.slotId = target.slotId;
+  EXPECT_EQ(QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN, check(&projectChild.list));
+  expression.type = QUERY_NODE_OPERATOR;
+  target.pExpr = &expression;
+  EXPECT_EQ(0, check(&projectChild.list));
+  target.pExpr = reinterpret_cast<SNode*>(&passthrough);
+  project.node.pSlimit = &expression;
+  EXPECT_EQ(0, check(&projectChild.list));
+  project.node.pSlimit = nullptr;
+  project.node.type = QUERY_NODE_PHYSICAL_PLAN_EXCHANGE;
+  EXPECT_EQ(0, check(&projectChild.list));
+
+  sort.node.pChildren = &scanChild.list;
+  sort.node.pOutputDataBlockDesc = &middleDesc;
+  sort.pTargets = &targets.list;
+  ExtWinPlanList sortChild(&sort), partitionChild(&partition);
+  SDataBlockDescNode partDesc = {};
+  SColumnNode partCol = ts;
+  STargetNode partTarget = target;
+  ExtWinPlanList partTargets(&partTarget);
+  partDesc.dataBlockId = 9;
+  partTarget.slotId = 1;
+  partTarget.pExpr = reinterpret_cast<SNode*>(&partCol);
+  partition.node.type = QUERY_NODE_PHYSICAL_PLAN_PARTITION;
+  partition.node.pChildren = &sortChild.list;
+  partition.node.pOutputDataBlockDesc = &partDesc;
+  partition.pTargets = &partTargets.list;
+  ts.dataBlockId = partDesc.dataBlockId;
+  ts.slotId = partTarget.slotId;
+  for (auto kind : {QUERY_NODE_PHYSICAL_PLAN_SORT, QUERY_NODE_PHYSICAL_PLAN_GROUP_SORT}) {
+    sort.node.type = kind;
+    EXPECT_EQ(QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN, check(&partitionChild.list));
+  }
+}
+#endif

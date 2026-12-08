@@ -2418,7 +2418,8 @@ void freeOperatorParam(SOperatorParam* pParam, SOperatorParamType type) {
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_INTERVAL:
       type == OP_GET_PARAM ? freeMergeGetOperatorParam(pParam) : freeMergeNotifyOperatorParam(pParam);
       break;
-    case QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW:
+    case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL:
       type == OP_GET_PARAM ? freeExternalWindowGetOperatorParam(pParam) : freeExternalWindowNotifyOperatorParam(pParam);
       break;
     case QUERY_NODE_PHYSICAL_PLAN_DYN_QUERY_CTRL:
@@ -2530,10 +2531,14 @@ FORCE_INLINE int32_t getNextBlockFromDownstreamImpl(struct SOperatorInfo* pOpera
 
   int32_t code = 0;
   if (pOperator->pDownstreamGetParams && pOperator->pDownstreamGetParams[idx]) {
+    SOperatorParam* pGetParam = pOperator->pDownstreamGetParams[idx];
+    bool            detachedOneShot = isDetachedScanTimeRangeParam(pGetParam);
+    if (detachedOneShot) {
+      pOperator->pDownstreamGetParams[idx] = NULL;
+    }
     qDebug("DynOp: op %s start to get block from downstream %s", pOperator->name, pOperator->pDownstream[idx]->name);
-    code = pOperator->pDownstream[idx]->fpSet.getNextExtFn(pOperator->pDownstream[idx],
-                                                           pOperator->pDownstreamGetParams[idx], pResBlock);
-    if (clearParam && (code == 0)) {
+    code = pOperator->pDownstream[idx]->fpSet.getNextExtFn(pOperator->pDownstream[idx], pGetParam, pResBlock);
+    if (!detachedOneShot && clearParam && (code == 0)) {
       qDebug("%s clear downstream param, operator:%s type:%d idx:%d downstream:%s param:%p", __func__,
              pOperator->name, pOperator->operatorType, idx, pOperator->pDownstream[idx]->name,
              pOperator->pDownstreamGetParams[idx]);

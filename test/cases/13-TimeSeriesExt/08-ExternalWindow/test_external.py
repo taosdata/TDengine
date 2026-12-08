@@ -22,6 +22,57 @@ from new_test_framework.utils import tdLog, tdSql, sc, clusterComCheck, tdCom
 
 
 class TestExternal:
+    def do_time_range_pushdown(self):
+        base = 1704067200000
+        tdSql.execute("drop database if exists extwin_scan_range")
+        tdSql.execute("create database extwin_scan_range vgroups 3")
+        tdSql.execute("use extwin_scan_range")
+        tdSql.execute("create stable readings(ts timestamp, v int) tags(id int)")
+        tdSql.execute("create table windows(ts timestamp, end_ts timestamp)")
+        tdSql.execute(f"insert into windows values ({base + 5001},{base + 43001})")
+        for table in range(8):
+            tdSql.execute(f"create table d{table} using readings tags({table})")
+            for start in range(0, 4500, 500):
+                rows = " ".join(f"({base + 10 * i},{int(i == 500)})" for i in range(start, start + 500))
+                tdSql.execute(f"insert into d{table} values {rows}")
+        window = "external_window((select ts, end_ts from windows) w)"
+        tdSql.query(f"select count(*) from d0 where ts >= {base + 40000} {window}")
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, 301)
+        tdSql.query(f"select ts from d0 where ts < {base + 5000} {window}")
+        tdSql.checkRows(0)
+        tdSql.query(f"select bit_duration(v,1,0), count(*) from d0 {window}")
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, 9)
+        tdSql.checkData(0, 1, 3800)
+        tdSql.query(f"select id, count(*) from readings partition by id {window} order by id")
+        tdSql.checkRows(8)
+        for table in range(8):
+            tdSql.checkData(table, 0, table)
+            tdSql.checkData(table, 1, 3800)
+        print("external window scan time range [passed]")
+
+    def test_time_range_pushdown(self):
+        """External window scan boundaries and predecessor rows
+
+        1. Check partially overlapping and disjoint timestamp predicates.
+        2. Check bit_duration with a predecessor outside the window.
+        3. Count multiple blocks across partitioned tables and vgroups.
+
+        Catalog:
+            - TimeSeriesExt:ExternalWindow
+
+        Since: v3.4.4.2
+
+        Labels: common,ci
+
+        Jira: None
+
+        History:
+            - 2026-12-03 Joey Sima Added scan range regression coverage.
+        """
+        self.do_time_range_pushdown()
+
     def do_partition_batch_hint_regression(self):
         database = "extwin_partition_batch_case"
         base = 1700000000000

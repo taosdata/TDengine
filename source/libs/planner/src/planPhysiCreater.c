@@ -7686,6 +7686,100 @@ static int32_t getExternalWindowOutputIndexByExpr(const SWindowLogicNode* pWindo
   return -1;
 }
 
+static bool resolvePassthroughTargetCol(const SNodeList* pTargetList, int16_t outSlotId,
+                                        int64_t* pNextBlockId, int16_t* pNextSlotId) {
+  if (pTargetList == NULL || pNextBlockId == NULL || pNextSlotId == NULL) {
+    return false;
+  }
+  SNode* pItem = NULL;
+  FOREACH(pItem, pTargetList) {
+    if (nodeType(pItem) != QUERY_NODE_TARGET) {
+      continue;
+    }
+    const STargetNode* pTarget = (const STargetNode*)pItem;
+    if (pTarget->slotId != outSlotId) {
+      continue;
+    }
+    if (pTarget->pExpr == NULL || nodeType(pTarget->pExpr) != QUERY_NODE_COLUMN) {
+      return false;
+    }
+    const SColumnNode* pCol = (const SColumnNode*)pTarget->pExpr;
+    *pNextBlockId = pCol->dataBlockId;
+    *pNextSlotId = pCol->slotId;
+    return true;
+  }
+  return false;
+}
+
+static int32_t determineExternalWindowTimeRangePushDownTarget(const SExternalWindowPhysiNode* pExternal,
+                                                            const SNodeList* pChildren) {
+  if (pExternal == NULL || nodeType(pExternal) != QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL ||
+      pExternal->window.node.dynamicOp || pExternal->pSubquery == NULL ||
+      nodeType(pExternal->pSubquery) != QUERY_NODE_REMOTE_TABLE || pExternal->window.pTspk == NULL ||
+      nodeType(pExternal->window.pTspk) != QUERY_NODE_COLUMN || LIST_LENGTH(pChildren) != 1) {
+    return 0;
+  }
+
+  const SColumnNode* pTsCol = (const SColumnNode*)pExternal->window.pTspk;
+  int64_t tsBlockId = pTsCol->dataBlockId;
+  int16_t tsSlotId = pTsCol->slotId;
+  const SPhysiNode* pCur = (const SPhysiNode*)nodesListGetNode((SNodeList*)pChildren, 0);
+  while (pCur != NULL && !pCur->dynamicOp && pCur->pLimit == NULL && pCur->pSlimit == NULL &&
+         pCur->pOutputDataBlockDesc != NULL && pCur->pOutputDataBlockDesc->dataBlockId == tsBlockId) {
+    const SNodeList* pTargets = NULL;
+    switch (nodeType(pCur)) {
+      case QUERY_NODE_PHYSICAL_PLAN_PROJECT: {
+        const SProjectPhysiNode* pProj = (const SProjectPhysiNode*)pCur;
+        if (pProj->timeAlignProject || pProj->isUnionDedup) return 0;
+        pTargets = pProj->pProjections;
+        break;
+      }
+      case QUERY_NODE_PHYSICAL_PLAN_PARTITION:
+        pTargets = ((const SPartitionPhysiNode*)pCur)->pTargets;
+        break;
+      case QUERY_NODE_PHYSICAL_PLAN_SORT:
+      case QUERY_NODE_PHYSICAL_PLAN_GROUP_SORT:
+        pTargets = ((const SSortPhysiNode*)pCur)->pTargets;
+        break;
+      case QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN: {
+        const STableScanPhysiNode* pScan = (const STableScanPhysiNode*)pCur;
+        if (LIST_LENGTH(pCur->pChildren) != 0 || pScan->scan.virtualStableScan || pScan->scan.useTriggerTableList ||
+            pScan->scan.outputTsPrecision != UINT8_MAX || pScan->pAlignCols != NULL || pScan->alignSourceRange ||
+            pScan->alignSeedMode != ALIGN_SEED_NONE || pScan->pExtScanRange != NULL || pScan->pExtTimeRange != NULL ||
+            pScan->pTimeRange != NULL || pScan->interpMode != INTERP_MODE_LEGACY || pScan->twoPassRescanSource) {
+          return 0;
+        }
+        SNode* pItem = NULL;
+        FOREACH(pItem, pScan->scan.pScanCols) {
+          if (nodeType(pItem) != QUERY_NODE_TARGET) continue;
+          const STargetNode* pTarget = (const STargetNode*)pItem;
+          if (pTarget->slotId != tsSlotId) continue;
+          if (pTarget->pExpr == NULL || nodeType(pTarget->pExpr) != QUERY_NODE_COLUMN) return 0;
+          const SColumnNode* pCol = (const SColumnNode*)pTarget->pExpr;
+          return pCol->colType == COLUMN_TYPE_COLUMN && pCol->colId == PRIMARYKEY_TIMESTAMP_COL_ID &&
+                         pCol->node.resType.type == TSDB_DATA_TYPE_TIMESTAMP
+                     ? nodeType(pCur) : 0;
+        }
+        return 0;
+      }
+      default:
+        return 0;
+    }
+    if (LIST_LENGTH(pCur->pChildren) != 1 || !resolvePassthroughTargetCol(pTargets, tsSlotId, &tsBlockId, &tsSlotId)) {
+      return 0;
+    }
+    pCur = (const SPhysiNode*)nodesListGetNode(pCur->pChildren, 0);
+  }
+  return 0;
+}
+
+#ifdef BUILD_TEST_SEAM
+int32_t planTestExternalWindowTimeRangeTarget(const SExternalWindowPhysiNode* pExternal, const SNodeList* pChildren) {
+  return determineExternalWindowTimeRangePushDownTarget(pExternal, pChildren);
+}
+#endif
+
 static int32_t createExternalWindowPhysiNode(SPhysiPlanContext* pCxt, SNodeList* pChildren,
                                              SWindowLogicNode* pWindowLogicNode, SPhysiNode** pPhyNode) {
   int32_t code = TSDB_CODE_SUCCESS;
@@ -7763,6 +7857,7 @@ static int32_t createExternalWindowPhysiNode(SPhysiPlanContext* pCxt, SNodeList*
   if (pWindowLogicNode->extFill.pFillValues != NULL) {
     PLAN_ERR_JRET(nodesCloneNode(pWindowLogicNode->extFill.pFillValues, &pExternal->extFill.pFillValues));
   }
+  pExternal->timeRangePushDownTarget = determineExternalWindowTimeRangePushDownTarget(pExternal, pChildren);
   *pPhyNode = (SPhysiNode*)pExternal;
 
   return code;

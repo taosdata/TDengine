@@ -920,16 +920,39 @@ taos> INSERT INTO t_ext_bounds2 VALUES ('2024-06-01 00:00:01', '2024-06-01 00:00
 Insert OK, 2 row(s) affected
 
 taos> SELECT _wstart, _wend, count(*) FROM (SELECT event_time, val, st FROM t_event) external_window((SELECT ts, endtime FROM t_ext_bounds2) w);
+         _wstart         |          _wend          |       count(*)        |
+============================================================================
+ 2024-06-01 00:00:01.000 | 2024-06-01 00:00:02.000 |                     2 |
+ 2024-06-01 00:00:03.000 | 2024-06-01 00:00:05.000 |                     3 |
 
 taos> SELECT _wstart, _wend, count(*) FROM (SELECT event_time, val, st FROM t_event_desc) external_window((SELECT ts, endtime FROM t_ext_bounds2) w);
+         _wstart         |          _wend          |       count(*)        |
+============================================================================
+ 2024-06-01 00:00:01.000 | 2024-06-01 00:00:02.000 |                     2 |
+ 2024-06-01 00:00:03.000 | 2024-06-01 00:00:05.000 |                     3 |
 
 taos> SELECT _wstart, _wend, count(*) FROM (SELECT event_time, val, st FROM t_event_rand) external_window((SELECT ts, endtime FROM t_ext_bounds2) w);
+         _wstart         |          _wend          |       count(*)        |
+============================================================================
+ 2024-06-01 00:00:01.000 | 2024-06-01 00:00:02.000 |                     2 |
+ 2024-06-01 00:00:03.000 | 2024-06-01 00:00:05.000 |                     3 |
 
 taos> SELECT _wstart, _wend, count(*) FROM (SELECT event_time, val, st FROM t_event_dup) external_window((SELECT ts, endtime FROM t_ext_bounds2) w);
+         _wstart         |          _wend          |       count(*)        |
+============================================================================
+ 2024-06-01 00:00:01.000 | 2024-06-01 00:00:02.000 |                     3 |
+ 2024-06-01 00:00:03.000 | 2024-06-01 00:00:05.000 |                     2 |
 
 taos> SELECT _wstart, _wend, count(*) FROM (SELECT event_time, val, st FROM t_event_null) external_window((SELECT ts, endtime FROM t_ext_bounds2) w);
+         _wstart         |          _wend          |       count(*)        |
+============================================================================
+ 2024-06-01 00:00:01.000 | 2024-06-01 00:00:02.000 |                     1 |
+ 2024-06-01 00:00:03.000 | 2024-06-01 00:00:05.000 |                     3 |
 
 taos> SELECT _wstart, _wend, count(*) FROM (SELECT event_time, val, st FROM t_event_nulls) external_window((SELECT ts, endtime FROM t_ext_bounds2) w);
+         _wstart         |          _wend          |       count(*)        |
+============================================================================
+ 2024-06-01 00:00:03.000 | 2024-06-01 00:00:05.000 |                     3 |
 
 taos> SELECT interp(val) FROM (SELECT event_time, val FROM t_event) RANGE('2024-06-01 00:00:01', '2024-06-01 00:00:05') EVERY(1s) FILL(LINEAR);
  interp(val) |

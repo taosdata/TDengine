@@ -21821,7 +21821,7 @@ TEST(MndBroadcastReuseTest, CommonDeploymentQualifiesOldPlansBeforeErasingRefere
   ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_PHYSICAL_SUBPLAN, &raw));
   auto                                               *runner = reinterpret_cast<SSubplan *>(raw);
   std::unique_ptr<SNode, decltype(&nodesDestroyNode)> ownedRunner(raw, nodesDestroyNode);
-  ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW, reinterpret_cast<SNode **>(&runner->pNode)));
+  ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL, reinterpret_cast<SNode **>(&runner->pNode)));
   auto *window = reinterpret_cast<SExternalWindowPhysiNode *>(runner->pNode);
   window->extWinInputMode = EXT_WIN_INPUT_BROADCAST;
   SNode *child = nullptr;

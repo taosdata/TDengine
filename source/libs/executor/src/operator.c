@@ -812,11 +812,6 @@ int32_t createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHand
        ++i, pChildrenCell = (NULL != pChildrenCell ? pChildrenCell->pNext : NULL)) {
     SPhysiNode* pChildNode = (SPhysiNode*)(NULL != pChildrenCell ? pChildrenCell->pNode : NULL);
     pChildNode->pParent = pPhyNode;
-    // For external window parent, pre-initialize runtime from subquery before building children
-    if (QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW == type && i == 0) {
-      // best-effort pre-init; ignore errors here and let later construction handle them
-      (void)extWinPreInitFromSubquery(pPhyNode, pTaskInfo);
-    }
     code = createOperator(pChildNode, pTaskInfo, pHandle, pTagCond, pTagIndexCond, pUser, dbname, &ops[i], model);
     if (ops[i] == NULL || code != 0) {
       qError("%s failed at line %d, code:0x%x, error:%s, task:%s, "
@@ -1184,11 +1179,19 @@ int32_t setOperatorParams(struct SOperatorInfo* pOperator, SOperatorParam* pInpu
   if (NULL == *pppDownstramParam) {
     *pppDownstramParam = taosMemoryCalloc(pOperator->numOfDownstream, POINTER_BYTES);
     if (NULL == *pppDownstramParam) {
-      return terrno;
+      int32_t code = terrno;
+      if (*ppParam == NULL && type == OP_GET_PARAM && isDetachedScanTimeRangeParam(pInput)) {
+        freeOperatorParam(pInput, type);
+      }
+      return code;
     }
   }
 
   if (NULL == *ppParam) {
+    if (pOperator->numOfDownstream <= 0 && type == OP_GET_PARAM && isDetachedScanTimeRangeParam(pInput)) {
+      freeOperatorParam(pInput, type);
+      return TSDB_CODE_SUCCESS;
+    }
     for (int32_t i = 0; i < pOperator->numOfDownstream; ++i) {
       (*pppDownstramParam)[i] = pInput;
     }
@@ -1632,7 +1635,7 @@ int32_t optrResolveStreamJoinFilter(SOperatorInfo* pProbe, SStreamJoinFilterSpec
   switch (pProbe->operatorType) {
     case QUERY_NODE_PHYSICAL_PLAN_PROJECT:
       return projectResolveStreamJoinFilter(pProbe, pSpec, pEligible);
-    case QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW:
+    case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
       return extWinResolveStreamJoinFilter(pProbe, pSpec, pEligible);
     default:
       return TSDB_CODE_SUCCESS;
@@ -1644,7 +1647,7 @@ int32_t optrInstallStreamJoinFilter(SOperatorInfo* pProbe, SStreamJoinFilter** p
   switch (pProbe->operatorType) {
     case QUERY_NODE_PHYSICAL_PLAN_PROJECT:
       return projectInstallStreamJoinFilter(pProbe, ppFilter);
-    case QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW:
+    case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
       return extWinInstallStreamJoinFilter(pProbe, ppFilter);
     default:
       return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;

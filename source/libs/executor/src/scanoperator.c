@@ -2247,6 +2247,14 @@ static bool tableScanNotifyMatchesSource(
       outerEpoch, pNotify);
 }
 
+static void applyStaticScanTimeRange(STableScanBase* pBase, const STimeWindow* pRange) {
+  STimeWindow* pWindow = &pBase->cond.twindows;
+  pWindow->skey = TMAX(pWindow->skey, pRange->skey);
+  pWindow->ekey = TMIN(pWindow->ekey, pRange->ekey);
+  // Only dynamic scans start with a separate orgCond. Save the effective static range here.
+  pBase->orgCond.twindows = *pWindow;
+}
+
 /**
   @brief prepare table scan, if the get param contains notify info,
   notify the table scan operator's reader that current step is done
@@ -2313,6 +2321,44 @@ static int32_t prepareTableScan(SOperatorInfo* pOperator) {
     /**
       Set getParam to NULL to avoid impacting following table scan operation.
     */
+    pOperator->pOperatorGetParam = NULL;
+  } else if (pGetParam != NULL && pGetParam->value != NULL &&
+             ((STableScanOperatorParam*)pGetParam->value)->paramType == TIME_RANGE_SCAN_PARAM) {
+    STableScanOperatorParam* pRangeParam = (STableScanOperatorParam*)pGetParam->value;
+    STableScanInfo*          pTableScanInfo = pOperator->info;
+    if (pTableScanInfo != NULL && pTableScanInfo->base.dataReader == NULL &&
+        pRangeParam->window.skey != INT64_MAX && pRangeParam->window.ekey != INT64_MIN &&
+        pRangeParam->window.skey <= pRangeParam->window.ekey) {
+      if (pRangeParam->includePredecessor) {
+        if (!pOperator->dynamicTask && pTableScanInfo->scanInfo.numOfAsc == 1 &&
+            pTableScanInfo->scanInfo.numOfDesc == 0 && pTableScanInfo->base.cond.order == TSDB_ORDER_ASC &&
+            pTableScanInfo->base.cond.type == TIMEWINDOW_RANGE_CONTAINED) {
+          STimeWindow sourceRange = pTableScanInfo->base.cond.twindows;
+          applyStaticScanTimeRange(&pTableScanInfo->base, &pRangeParam->window);
+          SQueryTableDataCond* pCond = &pTableScanInfo->base.cond;
+          pCond->type = TIMEWINDOW_RANGE_EXTERNAL;
+          pCond->mainFirst = true;
+          pCond->extTwindows[0] = (STimeWindow){.skey = INT64_MAX, .ekey = INT64_MIN};
+          pCond->extTwindows[1] = (STimeWindow){.skey = INT64_MAX, .ekey = INT64_MIN};
+          if (pRangeParam->window.skey > INT64_MIN) {
+            sourceRange.ekey = TMIN(sourceRange.ekey, pRangeParam->window.skey - 1);
+            if (sourceRange.skey <= sourceRange.ekey) {
+              pCond->extTwindows[0] = sourceRange;
+            }
+          }
+        } else {
+          STimeWindow fallbackRange = {.skey = INT64_MIN, .ekey = pRangeParam->window.ekey};
+          applyStaticScanTimeRange(&pTableScanInfo->base, &fallbackRange);
+        }
+      } else {
+        applyStaticScanTimeRange(&pTableScanInfo->base, &pRangeParam->window);
+      }
+    }
+    if (!pGetParam->reUse) {
+      freeOperatorParam(pOperator->pOperatorGetParam, OP_GET_PARAM);
+    } else {
+      pGetParam->reUse = false;
+    }
     pOperator->pOperatorGetParam = NULL;
   }
 
@@ -8887,6 +8933,25 @@ static void consumeTableMergeScanNotify(SOperatorInfo* pOperator) {
   }
 
   STableScanOperatorParam* pNotify = pGetParam->value;
+  if (pNotify->paramType == TIME_RANGE_SCAN_PARAM) {
+    STableMergeScanInfo* pInfo = pOperator->info;
+    if (pInfo != NULL && !pInfo->hasGroupId && pInfo->base.dataReader == NULL &&
+        pNotify->window.skey != INT64_MAX && pNotify->window.ekey != INT64_MIN &&
+        pNotify->window.skey <= pNotify->window.ekey) {
+      STimeWindow effRange = pNotify->window;
+      if (pNotify->includePredecessor) {
+        effRange.skey = INT64_MIN;
+      }
+      applyStaticScanTimeRange(&pInfo->base, &effRange);
+    }
+    if (!pGetParam->reUse) {
+      freeOperatorParam(pGetParam, OP_GET_PARAM);
+    } else {
+      pGetParam->reUse = false;
+    }
+    pOperator->pOperatorGetParam = NULL;
+    return;
+  }
   if (pNotify->paramType != NOTIFY_TYPE_SCAN_PARAM ||
       !pNotify->notifyToProcess) {
     return;
@@ -8932,6 +8997,14 @@ static void consumeTableMergeScanNotify(SOperatorInfo* pOperator) {
   }
   pOperator->pOperatorGetParam = NULL;
 }
+
+#if defined(BUILD_TEST)
+int32_t scanTestConsumeExternalWindowRange(SOperatorInfo* pOperator) {
+  if (pOperator->operatorType == QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN) return prepareTableScan(pOperator);
+  consumeTableMergeScanNotify(pOperator);
+  return TSDB_CODE_SUCCESS;
+}
+#endif
 
 // all data produced by this function only belongs to one group
 // slimit/soffset does not need to be concerned here, since this function only deal with data within one group.

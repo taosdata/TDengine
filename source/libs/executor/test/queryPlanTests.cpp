@@ -3458,7 +3458,7 @@ SNode* qptDecodeWithoutTrailingTlvFields(SNode* pNode, int32_t trailingFieldCoun
   return pResult;
 }
 
-SNode* qptDecodeWithoutTlvField(SNode* pNode, int16_t fieldType) {
+SNode* qptDecodeWithoutTlvField(SNode* pNode, int16_t fieldType, int16_t lastFieldType = 0) {
   char*  pMsg = NULL;
   int32_t len = 0;
   SNode* pResult = NULL;
@@ -3480,7 +3480,7 @@ SNode* qptDecodeWithoutTlvField(SNode* pNode, int16_t fieldType) {
     memcpy(&fieldLen, pMsg + readOffset + sizeof(type), sizeof(fieldLen));
     fieldLen = ntohl(fieldLen);
     int32_t encodedFieldLen = kTlvHeaderSize + fieldLen;
-    if (ntohs(type) != fieldType) {
+    if (ntohs(type) < fieldType || ntohs(type) > (lastFieldType ? lastFieldType : fieldType)) {
       if (writeOffset != readOffset) {
         memmove(pMsg + writeOffset, pMsg + readOffset, encodedFieldLen);
       }
@@ -3547,7 +3547,7 @@ TEST(PlanNodeExtensionTest, ExternalWindowLogicJsonRoundTripKeepsFields) {
 
 TEST(PlanNodeExtensionTest, ExternalWindowPhysicalJsonRoundTripKeepsFields) {
   SExternalWindowPhysiNode* pPhysical = NULL;
-  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW, (SNode**)&pPhysical));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL, (SNode**)&pPhysical));
   pPhysical->extWinInputMode = EXT_WIN_INPUT_BROADCAST;
   pPhysical->pWindowConditions = qptMakeExternalWindowDurationCondition();
 
@@ -3567,9 +3567,62 @@ TEST(PlanNodeExtensionTest, ExternalWindowPhysicalJsonRoundTripKeepsFields) {
   nodesDestroyNode(pOldNode);
 }
 
+TEST(PlanNodeExtensionTest, ExternalWindowScanTargetWireCompatibility) {
+  SExternalWindowPhysiNode* plan = nullptr;
+  ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL, (SNode**)&plan));
+  const char* fields[] = {"TimeRangePushDownTarget"};
+  for (int target : {0, (int)QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN, (int)QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN}) {
+    plan->timeRangePushDownTarget = target;
+    SNode* copy = nullptr;
+    ASSERT_EQ(0, nodesCloneNode((SNode*)plan, &copy));
+    EXPECT_EQ(target, ((SExternalWindowPhysiNode*)copy)->timeRangePushDownTarget);
+    nodesDestroyNode(copy);
+    char* json = nullptr;
+    ASSERT_EQ(0, nodesNodeToString((SNode*)plan, false, &json, nullptr));
+    EXPECT_EQ(target != 0, strstr(json, fields[0]) != nullptr);
+    ASSERT_EQ(0, nodesStringToNode(json, &copy));
+    EXPECT_EQ(target, ((SExternalWindowPhysiNode*)copy)->timeRangePushDownTarget);
+    nodesDestroyNode(copy);
+    taosMemoryFree(json);
+
+    char* wire = nullptr;
+    int32_t len = 0;
+    ASSERT_EQ(0, nodesNodeToMsg((SNode*)plan, &wire, &len));
+    constexpr int16_t kScanTargetTag = 21;
+    const int header = sizeof(int16_t) + sizeof(int32_t);
+    bool found = false;
+    for (int offset = header; offset < len;) {
+      uint16_t tag;
+      uint32_t size;
+      ASSERT_LE(offset + header, len);
+      memcpy(&tag, wire + offset, sizeof(tag));
+      memcpy(&size, wire + offset + sizeof(tag), sizeof(size));
+      ASSERT_LE(ntohl(size), (uint32_t)(len - offset - header));
+      found |= ntohs(tag) == kScanTargetTag;
+      offset += header + ntohl(size);
+    }
+    EXPECT_EQ(target != 0, found);
+    ASSERT_EQ(0, nodesMsgToNode(wire, len, &copy));
+    EXPECT_EQ(target, ((SExternalWindowPhysiNode*)copy)->timeRangePushDownTarget);
+    nodesDestroyNode(copy);
+    taosMemoryFree(wire);
+    if (target != 0) {
+      copy = qptDecodeWithoutTlvField((SNode*)plan, kScanTargetTag);
+      ASSERT_NE(nullptr, copy);
+      EXPECT_EQ(0, ((SExternalWindowPhysiNode*)copy)->timeRangePushDownTarget);
+      nodesDestroyNode(copy);
+      copy = qptJsonRoundTripWithoutFields((SNode*)plan, fields, 1);
+      ASSERT_NE(nullptr, copy);
+      EXPECT_EQ(0, ((SExternalWindowPhysiNode*)copy)->timeRangePushDownTarget);
+      nodesDestroyNode(copy);
+    }
+  }
+  nodesDestroyNode((SNode*)plan);
+}
+
 TEST(PlanNodeExtensionTest, ExternalWindowPhysicalTlvRoundTripKeepsFields) {
   SExternalWindowPhysiNode* pPhysical = NULL;
-  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW, (SNode**)&pPhysical));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL, (SNode**)&pPhysical));
   pPhysical->extWinInputMode = EXT_WIN_INPUT_BROADCAST;
   pPhysical->pWindowConditions = qptMakeExternalWindowDurationCondition();
 
@@ -3579,7 +3632,9 @@ TEST(PlanNodeExtensionTest, ExternalWindowPhysicalTlvRoundTripKeepsFields) {
   qptAssertDurationCondition(pDecoded->pWindowConditions);
   nodesDestroyNode(pDecodedNode);
 
-  SNode*                    pOldNode = qptDecodeWithoutTrailingTlvFields((SNode*)pPhysical, 2);
+  constexpr int16_t         kInputModeTag = 17;
+  constexpr int16_t         kWindowConditionsTag = 18;
+  SNode*                    pOldNode = qptDecodeWithoutTlvField((SNode*)pPhysical, kInputModeTag, kWindowConditionsTag);
   SExternalWindowPhysiNode* pOld = (SExternalWindowPhysiNode*)pOldNode;
   ASSERT_EQ(EXT_WIN_INPUT_WINDOW_BOUND, pOld->extWinInputMode);
   ASSERT_EQ(nullptr, pOld->pWindowConditions);
