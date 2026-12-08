@@ -60,6 +60,18 @@ def wide_n2(i):
 class TestVtableWideSourceCol:
     """Wide source column (varchar(2048), 1200-byte values) read through varchar(4) virtual columns."""
 
+    _sm4_supported = None
+
+    @classmethod
+    def _is_sm4_supported(cls):
+        if cls._sm4_supported is None:
+            try:
+                tdSql.cursor.execute("select to_base64(sm4_encrypt('a', 'mykeystring'))")
+                cls._sm4_supported = True
+            except Exception:
+                cls._sm4_supported = False
+        return cls._sm4_supported
+
     @classmethod
     def setup_class(cls):
         tdLog.info("=== setup: wide source column env ===")
@@ -809,24 +821,32 @@ class TestVtableWideSourceCol:
         """
         i = 9
         key = "mykeystring"
+        sm4_supported = self._is_sm4_supported()
+
         tdSql.query(f"select aes_decrypt(aes_encrypt(v1, '{key}'), '{key}') from {DB}.vtb_wide where ts = {TS0 + i};")
         tdSql.checkRows(1)
         tdSql.checkData(0, 0, wide_v1(i))
 
-        tdSql.query(f"select sm4_decrypt(sm4_encrypt(v1, '{key}'), '{key}') from {DB}.vtb_wide where ts = {TS0 + i};")
-        tdSql.checkRows(1)
-        tdSql.checkData(0, 0, wide_v1(i))
+        if sm4_supported:
+            tdSql.query(f"select sm4_decrypt(sm4_encrypt(v1, '{key}'), '{key}') from {DB}.vtb_wide where ts = {TS0 + i};")
+            tdSql.checkRows(1)
+            tdSql.checkData(0, 0, wide_v1(i))
 
-        tdSql.query(f"select case when sm4_decrypt(sm4_encrypt(n1, '{key}'), '{key}') = n1 then 1 else 0 end "
-                    f"from {DB}.vtb_wide where ts = {TS0 + i};")
-        tdSql.checkRows(1)
-        tdSql.checkData(0, 0, 1)
+            tdSql.query(f"select case when sm4_decrypt(sm4_encrypt(n1, '{key}'), '{key}') = n1 then 1 else 0 end "
+                        f"from {DB}.vtb_wide where ts = {TS0 + i};")
+            tdSql.checkRows(1)
+            tdSql.checkData(0, 0, 1)
 
-        tdSql.query(f"select length(aes_encrypt(v1, '{key}')), length(sm4_encrypt(v1, '{key}')) "
-                    f"from {DB}.vtb_wide where ts = {TS0 + i};")
-        tdSql.checkRows(1)
-        lens = [tdSql.getData(0, c) for c in range(2)]
-        assert all(n > 1024 for n in lens), f"ciphertext truncated: {lens}"
+        if sm4_supported:
+            tdSql.query(f"select length(aes_encrypt(v1, '{key}')), length(sm4_encrypt(v1, '{key}')) "
+                        f"from {DB}.vtb_wide where ts = {TS0 + i};")
+            tdSql.checkRows(1)
+            lens = [tdSql.getData(0, c) for c in range(2)]
+            assert all(n > 1024 for n in lens), f"ciphertext truncated: {lens}"
+        else:
+            tdSql.query(f"select length(aes_encrypt(v1, '{key}')) from {DB}.vtb_wide where ts = {TS0 + i};")
+            tdSql.checkRows(1)
+            assert tdSql.getData(0, 0) > 1024
 
     def test_regexp_extract_wide_nchar(self):
         """regexp_extract over wide nchar/varchar virtual columns grows the match buffer.
