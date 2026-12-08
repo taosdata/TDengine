@@ -47044,10 +47044,16 @@ static int32_t stHistoryGroupDoSlidingCheck(SSTriggerHistoryGroup *pGroup) {
   } else {
     if (IS_TRIGGER_GROUP_NONE_WINDOW(pGroup)) {
       void *px = tSimpleHashGet(pContext->pFirstTsMap, &pGroup->gid, sizeof(int64_t));
-      QUERY_CHECK_NULL(px, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
-      int64_t ts = *(int64_t *)px;
-      code = stHistoryGroupOpenWindow(pGroup, ts, NULL, false, false, false, false);
-      QUERY_CHECK_CODE(code, lino, _end);
+      if (px == NULL) {
+        // A group without a first timestamp has no row in the scan range, e.g. an empty partition
+        // of a partitioned stream. Nothing anchors its first window, so the group has no data
+        // rather than a broken pending first timestamp.
+        ST_TASK_DLOG("no first timestamp for group:%" PRId64 ", skip it as no data", pGroup->gid);
+      } else {
+        int64_t ts = *(int64_t *)px;
+        code = stHistoryGroupOpenWindow(pGroup, ts, NULL, false, false, false, false);
+        QUERY_CHECK_CODE(code, lino, _end);
+      }
     }
     allTableProcessed = true;
   }

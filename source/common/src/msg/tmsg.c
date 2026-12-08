@@ -5643,6 +5643,11 @@ int32_t tDeserializeSGetUserAuthRspImpl(SDecoder *pDecoder, SGetUserAuthRsp *pRs
         int32_t keyLen = 0;
         char   *key = NULL;
         TAOS_CHECK_EXIT(tDecodeCStrAndLen(pDecoder, &key, &keyLen));
+        // Same empty-encoding case: taosHashPut copies keyLen + 1 bytes from key, which is a
+        // one-past-end pointer when keyLen == 0, and an empty database name is not a valid key.
+        if (keyLen == 0) {
+          TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+        }
         TAOS_CHECK_EXIT(taosHashPut(pRsp->ownedDbs, key, keyLen + 1, NULL, 0));
       }
     }
@@ -7122,6 +7127,12 @@ int32_t tDeserializeSCreateFuncReq(void *buf, int32_t bufLen, SCreateFuncReq *pR
       TAOS_CHECK_EXIT(terrno);
     }
     TAOS_CHECK_EXIT(tDecodeCStrToN(&decoder, pReq->pComment, commentSize));
+    // tDecodeCStrToN() accepts a wire string that exactly fills the destination without
+    // requiring a terminating NUL, but mndCreateFunc() later calls strlen() on this
+    // exact-size allocation. Reject any frame whose comment is not terminated inside it.
+    if (memchr(pReq->pComment, '\0', (size_t)commentSize) == NULL) {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
   }
 
   if (!tDecodeIsEnd(&decoder)) {
@@ -16528,6 +16539,24 @@ _exit:
   return tlen;
 }
 
+// Decode an arbitrator token into its fixed-size, NUL-terminated buffer. tEncodeCStr() always
+// writes strlen+1 >= 1 bytes for a non-NULL token, so a zero wire length can only come from a
+// crafted message; reject it up front because tDecodeBinary() then returns a one-past-end pointer
+// for a field at the end of the message, which tDecodeCStrToN() would dereference (CWE-125).
+// Deliberately not tDecodeCStrToFixed(): that helper accepts the zero length as an empty string,
+// while here it is rejected as malformed. The other checks match that helper - the terminator
+// must be inside the TSDB_ARB_TOKEN_SIZE allocation and the payload must fit it.
+static int32_t tDecodeArbToken(SDecoder *decoder, char *pToken) {
+  char    *pStr = NULL;
+  uint32_t wireLen = 0;
+  TAOS_CHECK_RETURN(tDecodeBinary(decoder, (uint8_t **)&pStr, &wireLen));
+  if (wireLen == 0 || wireLen > TSDB_ARB_TOKEN_SIZE || pStr[wireLen - 1] != '\0') {
+    TAOS_RETURN(TSDB_CODE_INVALID_MSG);
+  }
+  TAOS_MEMCPY(pToken, pStr, wireLen);
+  return 0;
+}
+
 int32_t tDeserializeSVArbCheckSyncReq(void *buf, int32_t bufLen, SVArbCheckSyncReq *pReq) {
   SDecoder decoder = {0};
   int32_t  code = 0;
@@ -16538,7 +16567,9 @@ int32_t tDeserializeSVArbCheckSyncReq(void *buf, int32_t bufLen, SVArbCheckSyncR
   if ((pReq->arbToken = taosMemoryMalloc(TSDB_ARB_TOKEN_SIZE)) == NULL) {
     TAOS_CHECK_EXIT(terrno);
   }
-  TAOS_CHECK_EXIT(tDecodeCStrToN(&decoder, pReq->arbToken, TSDB_ARB_TOKEN_SIZE));
+  // Each token must fit its TSDB_ARB_TOKEN_SIZE allocation and carry its own NUL terminator;
+  // see tDecodeArbToken().
+  TAOS_CHECK_EXIT(tDecodeArbToken(&decoder, pReq->arbToken));
   // Same wire-decode contract as tDeserializeSVArbHeartBeatReq(): vnodeProcessArbCheckSyncReq()
   // prints this token with %s, so it must be NUL terminated inside its allocation.
   if (memchr(pReq->arbToken, '\0', TSDB_ARB_TOKEN_SIZE) == NULL) {
@@ -16548,14 +16579,14 @@ int32_t tDeserializeSVArbCheckSyncReq(void *buf, int32_t bufLen, SVArbCheckSyncR
   if ((pReq->member0Token = taosMemoryMalloc(TSDB_ARB_TOKEN_SIZE)) == NULL) {
     TAOS_CHECK_EXIT(terrno);
   }
-  TAOS_CHECK_EXIT(tDecodeCStrToN(&decoder, pReq->member0Token, TSDB_ARB_TOKEN_SIZE));
+  TAOS_CHECK_EXIT(tDecodeArbToken(&decoder, pReq->member0Token));
   if (memchr(pReq->member0Token, '\0', TSDB_ARB_TOKEN_SIZE) == NULL) {
     TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
   }
   if ((pReq->member1Token = taosMemoryMalloc(TSDB_ARB_TOKEN_SIZE)) == NULL) {
     TAOS_CHECK_EXIT(terrno);
   }
-  TAOS_CHECK_EXIT(tDecodeCStrToN(&decoder, pReq->member1Token, TSDB_ARB_TOKEN_SIZE));
+  TAOS_CHECK_EXIT(tDecodeArbToken(&decoder, pReq->member1Token));
   if (memchr(pReq->member1Token, '\0', TSDB_ARB_TOKEN_SIZE) == NULL) {
     TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
   }

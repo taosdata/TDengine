@@ -484,6 +484,20 @@ static FORCE_INLINE int32_t tDecodeCStrAndLen(SDecoder* pCoder, char** val, uint
   TAOS_CHECK_RETURN(tDecodeBinary(pCoder, (uint8_t**)val, len));
   if (*len > 0) {  // notice!!!  *len maybe 0
     (*len) -= 1;
+  } else {
+    // Empty encoding (tEncodeCStr(NULL)): the length prefix has no payload, so the pointer handed
+    // back by tDecodeBinary() sits at (or, for the last field, one past) the decoded region.
+    // Return a real empty string instead, so callers that copy *len + 1 bytes, read val[0], or
+    // hand the pointer to strlen()/taosHashPut() never touch memory outside the message (CWE-125).
+    // The per-site len == 0 checks (tDecodeCStrToN, tDecodeCStrToFixed, the SGetUserAuthRsp
+    // ownedDbs loop) stay as cheap fast paths and strict semantic checks.
+    // Contract: for a zero-length payload *val may be this shared, read-only, zero-filled buffer
+    // instead of a pointer into the message. Callers must treat *val as read-only (strlen(),
+    // memcpy(), taosHashPut() and friends are fine); never write through it.
+    static const char emptyCStr[1] = {0};
+    if (val) {
+      *val = (char *)emptyCStr;
+    }
   }
   return 0;
 }
@@ -509,6 +523,16 @@ static int32_t tDecodeCStrToN(SDecoder* pCoder, char* val, uint32_t valSize) {
   char*    pStr = NULL;
   uint32_t len = 0;
   TAOS_CHECK_RETURN(tDecodeCStrAndLen(pCoder, &pStr, &len));
+
+  // A NULL / empty encoding (tEncodeCStr(NULL) / tEncodeCStrWithLen(NULL, n)) carries no payload
+  // after the length prefix: tDecodeCStrAndLen returns len == 0 with pStr pointing at (or, when the
+  // field is the last one in the message, one past) the decoded region. Copying len + 1 == 1 bytes
+  // from pStr would read a byte that does not belong to the field and store it in val[0]. Write an
+  // empty string instead, like tDecodeCStrToFixed() does.
+  if (len == 0) {
+    val[0] = '\0';
+    return 0;
+  }
 
   // len is the string length without the terminating NUL, which is copied as well
   if (len + 1 > valSize) {

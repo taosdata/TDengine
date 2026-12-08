@@ -932,7 +932,9 @@ int32_t taosBackupKeyFiles() {
 #ifndef WINDOWS
     TdFilePtr pFile = taosOpenFile(dst, TD_FILE_READ | TD_FILE_WRITE);
     if (pFile != NULL) {
+#ifndef WINDOWS
       (void)taosFchmodFile(pFile, 0600);
+#endif
       (void)taosCloseFile(&pFile);
     }
 #endif
