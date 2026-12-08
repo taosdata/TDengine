@@ -7101,6 +7101,12 @@ int32_t tDeserializeSCreateFuncReq(void *buf, int32_t bufLen, SCreateFuncReq *pR
       TAOS_CHECK_EXIT(terrno);
     }
     TAOS_CHECK_EXIT(tDecodeCStrToN(&decoder, pReq->pComment, commentSize));
+    // tDecodeCStrToN() accepts a wire string that exactly fills the destination without
+    // requiring a terminating NUL, but mndCreateFunc() later calls strlen() on this
+    // exact-size allocation. Reject any frame whose comment is not terminated inside it.
+    if (memchr(pReq->pComment, '\0', (size_t)commentSize) == NULL) {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
   }
 
   if (!tDecodeIsEnd(&decoder)) {
