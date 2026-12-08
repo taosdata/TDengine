@@ -1596,6 +1596,117 @@ TEST(td_msg_test, check_col_ref_req_codec_rejects_col_name_exactly_at_capacity) 
   ASSERT_NE(decodeForgedCheckColRefReq(buf), 0);
 }
 
+namespace {
+
+// Forge a message whose only field carries the empty encoding that tEncodeCStr(NULL) emits: a zero
+// U32v length prefix and no payload. One sentinel byte that does not belong to the message is kept
+// right after the body, so a decoder that reads the terminator from the one-past-end pointer that
+// tDecodeCStrAndLen() used to return for that encoding picks the sentinel up instead of producing
+// an empty string. buf.size() - 1 is the message length.
+std::vector<uint8_t> forgeEmptyCStrMessage(uint8_t sentinel) {
+  // tStartEncode() reserves a fixed sizeof(int32_t) block-length prefix, tEncodeCStr(NULL) writes a
+  // single-byte U32v zero, and the last byte is the sentinel the encoder never touches.
+  const int32_t        bodyLen = (int32_t)sizeof(int32_t) + 1;
+  std::vector<uint8_t> buf((size_t)bodyLen + 1, sentinel);
+  SEncoder             encoder = {0};
+  tEncoderInit(&encoder, buf.data(), (int32_t)buf.size());
+  EncoderScope guard(&encoder);
+  int32_t      rc = tStartEncode(&encoder);
+  EXPECT_EQ(rc, 0);
+  if (rc != 0) return {};
+  rc = tEncodeCStr(&encoder, NULL);
+  EXPECT_EQ(rc, 0);
+  if (rc != 0) return {};
+  tEndEncode(&encoder);
+  EXPECT_EQ(encoder.pos, bodyLen);
+  if (encoder.pos != bodyLen) return {};
+  return buf;
+}
+
+}  // namespace
+
+TEST(td_msg_test, empty_cstr_encoding_decodes_as_empty_string) {
+  // A borrowed pointer or a len + 1 copy must never read the byte that follows the message body.
+  std::vector<uint8_t> buf = forgeEmptyCStrMessage(0xAB);
+  ASSERT_FALSE(buf.empty());
+  const int32_t msgLen = (int32_t)buf.size() - 1;
+
+  {
+    SDecoder decoder = {0};
+    tDecoderInit(&decoder, buf.data(), msgLen);
+    ASSERT_EQ(tStartDecode(&decoder), 0);
+    char*    str = NULL;
+    uint32_t len = 0;
+    ASSERT_EQ(tDecodeCStrAndLen(&decoder, &str, &len), 0);
+    ASSERT_EQ(len, 0u);
+    ASSERT_NE(str, nullptr);
+    ASSERT_EQ(str[0], '\0');  // must not be the 0xAB sentinel
+    tDecoderClear(&decoder);
+  }
+
+  {
+    SDecoder decoder = {0};
+    tDecoderInit(&decoder, buf.data(), msgLen);
+    ASSERT_EQ(tStartDecode(&decoder), 0);
+    char* borrowed = (char*)0x1;
+    ASSERT_EQ(tDecodeCStr(&decoder, &borrowed), 0);
+    ASSERT_STREQ(borrowed, "");
+    tDecoderClear(&decoder);
+  }
+
+  {
+    SDecoder decoder = {0};
+    tDecoderInit(&decoder, buf.data(), msgLen);
+    ASSERT_EQ(tStartDecode(&decoder), 0);
+    char dst[8];
+    memset(dst, 0xCD, sizeof(dst));
+    ASSERT_EQ(tDecodeCStrToN(&decoder, dst, sizeof(dst)), 0);
+    ASSERT_STREQ(dst, "");
+    ASSERT_EQ(dst[0], '\0');  // the sentinel must not leak into the destination
+    tDecoderClear(&decoder);
+  }
+}
+
+TEST(td_msg_test, get_user_whitelist_req_rejects_empty_user) {
+  // mndProcessGetUserWhiteListReq logs wlReq.user and looks the user up with it, so the payload has
+  // to carry its NUL terminator; the empty encoding (no payload at all) is rejected outright.
+  std::vector<uint8_t> buf = forgeEmptyCStrMessage(0xAB);
+  ASSERT_FALSE(buf.empty());
+
+  SGetUserWhiteListReq req = {0};
+  ASSERT_NE(tDeserializeSGetUserWhiteListReq(buf.data(), (int32_t)buf.size() - 1, &req), 0);
+}
+
+TEST(td_msg_test, get_user_auth_rsp_rejects_empty_owned_db_key) {
+  // taosHashPut() copies keyLen + 1 bytes; an empty db key would copy the byte after the message.
+  SGetUserAuthRsp rsp = {0};
+  rsp.ownedDbs =
+      taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_VARCHAR), false, HASH_ENTRY_LOCK);
+  ASSERT_NE(rsp.ownedDbs, nullptr);
+  const char key[] = "d";
+  ASSERT_EQ(taosHashPut(rsp.ownedDbs, key, sizeof(key), NULL, 0), 0);
+
+  std::vector<uint8_t> buf(4096, 0x5A);
+  int32_t              len = tSerializeSGetUserAuthRsp(buf.data(), (int32_t)buf.size(), &rsp);
+  tFreeSGetUserAuthRsp(&rsp);
+  ASSERT_GT(len, 3);
+  // The owned-db list is the last section: [nOwnedDbs U32v][keyLen U32v]['d']['\0'].
+  ASSERT_EQ(buf[len - 2], 'd');
+  ASSERT_EQ(buf[len - 1], '\0');
+  // Zero only the keyLen prefix and keep the whole message: shortening the buffer would make
+  // tStartDecode() fail with TSDB_CODE_OUT_OF_RANGE before the key length is even inspected.
+  // The exact code is asserted below on purpose: this pins that the empty-key guard, and not a
+  // later bounds/length check, is what rejects the message.
+  buf[len - 3] = 0;
+
+  SGetUserAuthRsp decoded = {0};
+  ASSERT_EQ(tDeserializeSGetUserAuthRsp(buf.data(), len, &decoded), TSDB_CODE_INVALID_MSG);
+  // Safety property itself: nothing may be inserted into the hash on the rejection path, so no
+  // nameless key (and no copy of the byte after the message) ever reaches the map.
+  ASSERT_EQ(taosHashGetSize(decoded.ownedDbs), 0);
+  tFreeSGetUserAuthRsp(&decoded);
+}
+
 class SubmitRawDecodeTest : public testing::Test {
  protected:
   SDecoder    decoder_ = {};
