@@ -46,6 +46,11 @@ log_level = "info"
 # data_dir = "/var/lib/taos/explorer" # Default for Linux
 # data_dir = "C:\\TDengine\\data\\explorer" # Default for Windows
 
+# Root directory containing external data source and parser plugins.
+# Restart Explorer after changing this setting.
+# plugins_home = "/usr/local/taos/plugins" # Default for Linux/macOS
+# plugins_home = "C:\\TDengine\\plugins" # Default for Windows
+
 # REST API endpoint to connect to the cluster.
 # This configuration is also the target for data migration tasks.
 #
@@ -208,6 +213,7 @@ Description:
 - `ipv6`: The IPv6 address to which the taosExplorer service is bound, by default no IPv6 address is bound.
 - `instanceId`: The instance ID of the current explorer service. If multiple explorer instances are started on the same machine, it is necessary to ensure that the instance IDs of each instance are unique.
 - `log_level`: Log level, options are "error", "warn", "info", "debug", "trace". This parameter is deprecated, please use `log.level` instead.
+- `plugins_home`: Root directory containing external data source and parser plugins. Default is `/usr/local/taos/plugins` on Linux/macOS and `C:\TDengine\plugins` on Windows. Precedence: `--plugins-home` > `EXPLORER_PLUGINS_HOME` > `PLUGINS_HOME` > `plugins_home` in `explorer.toml` > platform default. Restart taosExplorer after modifying this value for changes to take effect.
 - `cluster`: The taosAdapter address of the TDengine cluster.
 - `cluster_native`: The native connection address of the TDengine cluster, off by default.
 - `x_api`: The gRPC address of taosX.
