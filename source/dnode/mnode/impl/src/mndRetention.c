@@ -178,7 +178,8 @@ SSdbRow *mndRetentionActionDecode(SSdbRaw *pRaw) {
 OVER:
   taosMemoryFreeClear(buf);
   if (terrno != TSDB_CODE_SUCCESS) {
-    mError("retention:%" PRId32 ", failed to decode from raw:%p since %s", pObj->id, pRaw, terrstr());
+    mError("retention:%" PRId32 ", failed to decode from raw:%p since %s", pObj != NULL ? pObj->id : -1, pRaw,
+           terrstr());
     taosMemoryFreeClear(pRow);
     return NULL;
   }
@@ -459,7 +460,7 @@ static int32_t mndKillRetention(SMnode *pMnode, SRpcMsg *pReq, SRetentionObj *pO
 
   void *pIter = NULL;
   while (1) {
-    SCompactDetailObj *pDetail = NULL;
+    SRetentionDetailObj *pDetail = NULL;
     pIter = sdbFetch(pMnode->pSdb, SDB_RETENTION_DETAIL, pIter, (void **)&pDetail);
     if (pIter == NULL) break;
 
@@ -576,7 +577,7 @@ static int32_t mndUpdateRetentionProgress(SMnode *pMnode, SRpcMsg *pReq, int32_t
     sdbRelease(pMnode->pSdb, pDetail);
   }
 
-  return TSDB_CODE_MND_COMPACT_DETAIL_NOT_EXIST;
+  return TSDB_CODE_MND_RETENTION_DETAIL_NOT_EXIST;
 }
 
 int32_t mndProcessQueryRetentionRsp(SRpcMsg *pReq) {
@@ -735,7 +736,7 @@ static int32_t mndSaveRetentionProgress(SMnode *pMnode, int32_t id) {
 
     if (pDetail->id == id) {
       mInfo(
-          "retention:%d, trans:%d, check compact progress, vgId:%d, dnodeId:%d, numberFileset:%d, finished:%d, "
+          "retention:%d, trans:%d, check retention progress, vgId:%d, dnodeId:%d, numberFileset:%d, finished:%d, "
           "newNumberFileset:%d, newFinished:%d",
           pDetail->id, pTrans->id, pDetail->vgId, pDetail->dnodeId, pDetail->numberFileset, pDetail->finished,
           pDetail->newNumberFileset, pDetail->newFinished);
@@ -743,7 +744,7 @@ static int32_t mndSaveRetentionProgress(SMnode *pMnode, int32_t id) {
       pDetail->numberFileset = pDetail->newNumberFileset;
       pDetail->finished = pDetail->newFinished;
 
-      SSdbRaw *pCommitRaw = mndCompactDetailActionEncode(pDetail);
+      SSdbRaw *pCommitRaw = mndRetentionDetailActionEncode(pDetail);
       if (pCommitRaw == NULL) {
         sdbCancelFetch(pMnode->pSdb, pIter);
         sdbRelease(pMnode->pSdb, pDetail);
@@ -778,7 +779,7 @@ static int32_t mndSaveRetentionProgress(SMnode *pMnode, int32_t id) {
     if (pIter == NULL) break;
 
     if (pDetail->id == id) {
-      mInfo("retention:%d, trans:%d, check compact finished, vgId:%d, dnodeId:%d, numberFileset:%d, finished:%d",
+      mInfo("retention:%d, trans:%d, check retention finished, vgId:%d, dnodeId:%d, numberFileset:%d, finished:%d",
             pDetail->id, pTrans->id, pDetail->vgId, pDetail->dnodeId, pDetail->numberFileset, pDetail->finished);
 
       if (pDetail->numberFileset == -1 && pDetail->finished == -1) {
@@ -833,7 +834,7 @@ static int32_t mndSaveRetentionProgress(SMnode *pMnode, int32_t id) {
           mndTransDrop(pTrans);
           TAOS_RETURN(code);
         }
-        mInfo("retention:%d, add drop compactdetail action", pDetail->compactDetailId);
+        mInfo("retention:%d, add drop retentionDetail action", pDetail->detailId);
       }
 
       sdbRelease(pMnode->pSdb, pDetail);
@@ -864,7 +865,7 @@ static int32_t mndSaveRetentionProgress(SMnode *pMnode, int32_t id) {
       mndTransDrop(pTrans);
       TAOS_RETURN(code);
     }
-    mInfo("retention:%d, add drop compact action", pObj->id);
+    mInfo("retention:%d, add drop retention action", pObj->id);
   }
 
   if ((code = mndTransPrepare(pMnode, pTrans)) != 0) {

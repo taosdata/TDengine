@@ -93,9 +93,17 @@ class TestStreamOptionsBasic:
         History:
             - 2026-09-11 Created
         """
-        tdStream.dropAllStreamsAndDbs()
         tdStream.ensureSnode()
-        tdSql.prepare(dbname="sdb_pre_filter_time", vgroups=1)
+        mode = "history" if fill_history else "realtime"
+        dbname = f"sdb_pre_filter_{mode}"
+        tdSql.prepare(dbname=dbname, vgroups=1)
+        try:
+            self.check_pre_filter_time_range(fill_history)
+        finally:
+            tdSql.execute(f"drop stream if exists {dbname}.s_time_filter")
+            tdSql.execute(f"drop database {dbname}")
+
+    def check_pre_filter_time_range(self, fill_history):
         tdSql.execute("create stable stb (ts timestamp, v int) tags(kind int)")
         tdSql.execute("create table c1 using stb tags(1)")
         tdSql.execute("create table c2 using stb tags(2)")

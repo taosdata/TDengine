@@ -484,6 +484,15 @@ static FORCE_INLINE int32_t tDecodeCStrAndLen(SDecoder* pCoder, char** val, uint
   TAOS_CHECK_RETURN(tDecodeBinary(pCoder, (uint8_t**)val, len));
   if (*len > 0) {  // notice!!!  *len maybe 0
     (*len) -= 1;
+  } else {
+    // Empty encoding (tEncodeCStr(NULL)): the length prefix has no payload, so the pointer handed
+    // back by tDecodeBinary() sits at (or, for the last field, one past) the decoded region.
+    // Return a real empty string instead, so callers that copy *len + 1 bytes, read val[0], or
+    // hand the pointer to strlen()/taosHashPut() never touch memory outside the message (CWE-125).
+    // The per-site len == 0 checks (tDecodeCStrToN, tDecodeCStrToFixed, the SGetUserAuthRsp
+    // ownedDbs loop) stay as cheap fast paths and strict semantic checks.
+    static char emptyCStr[1] = {0};
+    *val = emptyCStr;
   }
   return 0;
 }

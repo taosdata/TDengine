@@ -22,8 +22,11 @@
 #include <limits.h>
 #ifndef WINDOWS
 #include <atomic>
+#include <cstdlib>
 #include <locale.h>
 #include <setjmp.h>
+#include <string>
+#include <unistd.h>
 #include <thread>
 #include <vector>
 #endif
@@ -431,12 +434,14 @@ TEST_F(RegexCharsetTest, regexClientCharsetPool) {
 struct RegexCancelTest {
   void *charset;
   std::atomic<bool> started;
+  bool cleaned;
   bool restored;
   locale_t original;
 };
 
 static void regexCancelCleanup(void *arg) {
   RegexCancelTest *state = static_cast<RegexCancelTest *>(arg);
+  state->cleaned = true;
   state->restored = uselocale((locale_t)0) == state->original;
 }
 
@@ -454,22 +459,63 @@ static void *regexCancelableWorker(void *arg) {
   return nullptr;
 }
 
-TEST_F(RegexCharsetTest, regexPoolRestoresLocaleBeforeThreadCancellation) {
+static bool regexCancelAndReusePool() {
   taosRegexSetPoolSize(1);
-  RegexCancelTest state = {};
-  state.charset = taosConvInit("UTF-8");
-  ASSERT_NE(state.charset, nullptr);
-  // Avoid racing first-use locale discovery with the cancellation itself.
-  ASSERT_EQ(taosExecRegexMatchCharset("\xe4\xb8\xad", "^(.{1})$", state.charset), 0);
-  TdThread worker;
-  ASSERT_EQ(taosThreadCreate(&worker, nullptr, regexCancelableWorker, &state), 0);
-  while (!state.started.load()) std::this_thread::yield();
-  ASSERT_EQ(taosThreadCancel(worker), 0);
-  void *result = nullptr;
-  ASSERT_EQ(taosThreadJoin(worker, &result), 0);
-  EXPECT_TRUE(state.restored);
-  // A leaked borrowed slot would hang the sole remaining user here.
-  EXPECT_EQ(taosExecRegexMatchCharset("\xe4\xb8\xad", "^(.{1})$", state.charset), 0);
+  void *charset = taosConvInit("UTF-8");
+  if (charset == nullptr) return false;
+  // Warm up the single-slot pool before racing cancellation with borrowing.
+  if (taosExecRegexMatchCharset("\xe4\xb8\xad", "^(.{1})$", charset) != 0) return false;
+  for (int iteration = 0; iteration < 128; ++iteration) {
+    RegexCancelTest state = {};
+    state.charset = charset;
+    TdThread worker;
+    if (taosThreadCreate(&worker, nullptr, regexCancelableWorker, &state) != 0) return false;
+    while (!state.started.load()) std::this_thread::yield();
+    for (int i = 0; i < iteration % 16; ++i) std::this_thread::yield();
+    if (taosThreadCancel(worker) != 0) std::abort();
+    void *result = nullptr;
+    if (taosThreadJoin(worker, &result) != 0) std::abort();
+    if (!state.cleaned || !state.restored) return false;
+    // Check slot/lock release after every cancellation, with a process deadline.
+    if (taosExecRegexMatchCharset("\xe4\xb8\xad", "^(.{1})$", charset) != 0) return false;
+  }
+  return true;
+}
+
+TEST_F(RegexCharsetTest, regexPoolRestoresLocaleBeforeThreadCancellation) {
+  // Re-exec instead of forking the regex cache's running timer thread. Isolate
+  // leaked locks/slots so a regression fails promptly without hanging CTest.
+  const std::string previousStyle = testing::FLAGS_gtest_death_test_style;
+  testing::FLAGS_gtest_death_test_style = "threadsafe";
+  EXPECT_EXIT({
+    alarm(20);
+    std::_Exit(regexCancelAndReusePool() ? 0 : 1);
+  }, testing::ExitedWithCode(0), "");
+  testing::FLAGS_gtest_death_test_style = previousStyle;
+}
+
+TEST_F(RegexCharsetTest, regexPoolPreservesCancellationSettings) {
+  void *charset = taosConvInit("UTF-8");
+  ASSERT_NE(charset, nullptr);
+  for (int state : {PTHREAD_CANCEL_ENABLE, PTHREAD_CANCEL_DISABLE}) {
+    for (int type : {PTHREAD_CANCEL_DEFERRED, PTHREAD_CANCEL_ASYNCHRONOUS}) {
+      int32_t originalState = 0, originalType = 0;
+      ASSERT_EQ(taosThreadSetCancelState(state, &originalState), 0);
+      ASSERT_EQ(taosThreadSetCancelType(type, &originalType), 0);
+      EXPECT_EQ(taosCheckRegexLocale(charset), 0);
+      int32_t actualState = 0, actualType = 0;
+      EXPECT_EQ(taosThreadSetCancelState(state, &actualState), 0);
+      EXPECT_EQ(taosThreadSetCancelType(type, &actualType), 0);
+      EXPECT_EQ(actualState, state);
+      EXPECT_EQ(actualType, type);
+      EXPECT_EQ(taosExecRegexMatchCharset("a", "^(a)$", charset), 0);
+      EXPECT_NE(taosCheckRegexCharset("[", charset), 0);
+      EXPECT_EQ(taosThreadSetCancelState(originalState, &actualState), 0);
+      EXPECT_EQ(taosThreadSetCancelType(originalType, &actualType), 0);
+      EXPECT_EQ(actualState, state);
+      EXPECT_EQ(actualType, type);
+    }
+  }
 }
 #endif
 #ifndef WINDOWS

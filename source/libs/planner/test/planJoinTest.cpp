@@ -26,6 +26,7 @@
 #include "mockCatalogService.h"
 #include "planner.h"
 #include "streamMsg.h"
+#include "taosdef.h"
 #include "tglobal.h"
 #include "stub.h"
 
@@ -373,16 +374,31 @@ class PlanJoinTest : public PlannerTestBase {
         }
       } else if (QUERY_NODE_PHYSICAL_PLAN_HASH_JOIN == nodeType(pNode)) {
         auto* pJoin = (const SHashJoinPhysiNode*)pNode;
-        if (!pJoin->multiGroupJoin) {
+        if (pJoin->timeRangeTarget == HASH_JOIN_TIME_RANGE_MATCH_ONLY) {
+          EXPECT_FALSE(pJoin->multiGroupJoin);
+          EXPECT_TRUE(IS_TSWINDOW_SPECIFIED(pJoin->timeRange));
+        } else if (!pJoin->multiGroupJoin) {
           EXPECT_EQ(pJoin->timeRangeTarget, 0);
           EXPECT_EQ(pJoin->timeRange.skey, TSKEY_MIN);
           EXPECT_EQ(pJoin->timeRange.ekey, TSKEY_MAX);
+        }
+        if (pJoin->pFullOnCond) {
+          ASSERT_NE(pNode->pOutputDataBlockDesc, nullptr);
+          nodesWalkExpr(
+              pJoin->pFullOnCond,
+              [](SNode* expr, void* ctx) {
+                if (nodeType(expr) == QUERY_NODE_COLUMN) {
+                  EXPECT_EQ(((SColumnNode*)expr)->dataBlockId,
+                            ((SDataBlockDescNode*)ctx)->dataBlockId);
+                }
+                return DEAL_RES_CONTINUE;
+              },
+              pNode->pOutputDataBlockDesc);
         }
         checkPhysiJoinExprs(pJoin->pOnLeft, &ids);
         checkPhysiJoinExprs(pJoin->pOnRight, &ids);
         checkPhysiJoinExpr(pJoin->pLeftOnCond, &ids);
         checkPhysiJoinExpr(pJoin->pRightOnCond, &ids);
-        checkPhysiJoinExpr(pJoin->pFullOnCond, &ids);
         checkPhysiJoinExpr(pJoin->pPrimKeyCond, &ids);
         checkPhysiJoinExpr(pJoin->pColEqCond, &ids);
         checkPhysiJoinExpr(pJoin->pTagEqCond, &ids);
@@ -418,6 +434,20 @@ class PlanJoinTest : public PlannerTestBase {
     FOREACH(pChildPlan, pPlan->pChildren) {
       expectPhysiJoinDirectChildContract((const SQueryPlan*)pChildPlan);
     }
+  }
+
+  void checkMatchOnlyHashJoin(EJoinType type, TSKEY start, TSKEY end,
+                              bool hasResidual) {
+    int32_t checked = 0;
+    checkHashJoins([&](const SHashJoinPhysiNode& join) {
+      ++checked;
+      EXPECT_EQ(join.joinType, type);
+      EXPECT_EQ(join.timeRangeTarget, HASH_JOIN_TIME_RANGE_MATCH_ONLY);
+      EXPECT_EQ(join.timeRange.skey, start);
+      EXPECT_EQ(join.timeRange.ekey, end);
+      EXPECT_EQ(join.pFullOnCond != nullptr, hasResidual);
+    });
+    EXPECT_EQ(checked, 1);
   }
 };
 
@@ -701,16 +731,16 @@ TEST_F(PlanJoinTest, hashJoinOnTimeRangeExtraction) {
     ASSERT_EQ(QUERY_NODE_LOGIC_PLAN_SCAN, nodeType(pLeft));
     ASSERT_EQ(QUERY_NODE_LOGIC_PLAN_SCAN, nodeType(pRight));
     EXPECT_NE(nullptr, pJoin->pColOnCond);
-    EXPECT_EQ(TSKEY_MIN, pJoin->timeRange.skey);
+    EXPECT_EQ(1704067201000LL, pJoin->timeRange.skey);
     EXPECT_EQ(TSKEY_MAX, pJoin->timeRange.ekey);
-    EXPECT_EQ(0, pJoin->timeRangeTarget);
+    EXPECT_EQ(HASH_JOIN_TIME_RANGE_MATCH_ONLY, pJoin->timeRangeTarget);
   });
   run("SELECT /*+ HASH_JOIN() */ a.ts, b.ts FROM stream_t2 a "
       "LEFT JOIN stream_t2 b ON a.ts = b.ts AND "
-      "a.ts >= TIMESTAMP '2024-01-01 00:00:01'");
+      "a.ts >= TIMESTAMP '2024-01-01 00:00:01+00:00'");
   run("SELECT /*+ HASH_JOIN() */ a.ts, b.ts FROM stream_t2 a "
       "FULL JOIN stream_t2 b ON a.ts = b.ts AND "
-      "a.ts >= TIMESTAMP '2024-01-01 00:00:01'");
+      "a.ts >= TIMESTAMP '2024-01-01 00:00:01+00:00'");
 
   setLogicPlanCheck([](const SLogicNode* pRoot, bool optimized) {
     if (!optimized) return;
@@ -723,13 +753,13 @@ TEST_F(PlanJoinTest, hashJoinOnTimeRangeExtraction) {
     ASSERT_EQ(QUERY_NODE_LOGIC_PLAN_SCAN, nodeType(pLeft));
     ASSERT_EQ(QUERY_NODE_LOGIC_PLAN_SCAN, nodeType(pRight));
     EXPECT_NE(nullptr, pJoin->pColOnCond);
-    EXPECT_EQ(TSKEY_MIN, pJoin->timeRange.skey);
+    EXPECT_EQ(1704067201000LL, pJoin->timeRange.skey);
     EXPECT_EQ(TSKEY_MAX, pJoin->timeRange.ekey);
-    EXPECT_EQ(0, pJoin->timeRangeTarget);
+    EXPECT_EQ(HASH_JOIN_TIME_RANGE_MATCH_ONLY, pJoin->timeRangeTarget);
   });
   run("SELECT /*+ HASH_JOIN() */ a.ts, b.ts FROM stream_t2 a "
       "LEFT JOIN stream_t2 b ON a.ts = b.ts AND a.c1 = b.c1 "
-      "AND a.ts >= TIMESTAMP '2024-01-01 00:00:01'");
+      "AND a.ts >= TIMESTAMP '2024-01-01 00:00:01+00:00'");
 
   setLogicPlanCheck([](const SLogicNode* pRoot, bool optimized) {
     if (!optimized) return;
@@ -748,6 +778,41 @@ TEST_F(PlanJoinTest, hashJoinOnTimeRangeExtraction) {
       "LEFT JOIN (SELECT TIMESTAMP '2024-01-01 00:00:00' "
       "AS ts, c1 FROM stream_t2) r "
       "ON l.ts = r.ts AND l.c1 = r.c1");
+}
+
+TEST_F(PlanJoinTest, fullHashJoinDerivesMatchOnlyTimeRange) {
+  useDb("root", "test");
+  setPhysiPlanCheck([](const SQueryPlan* pPlan) {
+    expectPhysiJoinDirectChildContract(pPlan);
+  });
+  run("SELECT a.ts, b.ts FROM st1s1 a FULL JOIN st1s2 b "
+      "ON a.ts = b.ts AND a.c1 = b.c1 "
+      "AND a.ts > TIMESTAMP '1000' AND b.ts < TIMESTAMP '2000'");
+
+  checkMatchOnlyHashJoin(JOIN_TYPE_FULL, 1001, 1999, true);
+}
+
+TEST_F(PlanJoinTest, leftHashJoinDerivesMatchOnlyTimeRange) {
+  useDb("root", "test");
+  setPhysiPlanCheck([](const SQueryPlan* plan) {
+    expectPhysiJoinDirectChildContract(plan);
+  });
+  run("SELECT /*+ HASH_JOIN() */ a.ts, b.ts FROM stream_t2 a "
+      "LEFT JOIN stream_t2 b ON a.ts = b.ts AND a.c1 = b.c1 "
+      "AND a.ts >= TIMESTAMP '1000'");
+  checkMatchOnlyHashJoin(JOIN_TYPE_LEFT, 1000, TSKEY_MAX, true);
+}
+
+TEST_F(PlanJoinTest, innerHashJoinDerivesMatchOnlyTimeRangeAfterLimit) {
+  useDb("root", "test");
+  setPhysiPlanCheck([](const SQueryPlan* plan) {
+    expectPhysiJoinDirectChildContract(plan);
+  });
+  run("SELECT /*+ HASH_JOIN() */ a.ts FROM "
+      "(SELECT ts, c1 FROM stream_t2 ORDER BY ts LIMIT 3) a "
+      "JOIN stream_t2 b ON a.ts = b.ts AND a.c1 = b.c1 "
+      "AND b.ts > TIMESTAMP '1000' AND b.ts < TIMESTAMP '2000'");
+  checkMatchOnlyHashJoin(JOIN_TYPE_INNER, 1001, 1999, false);
 }
 
 TEST_F(PlanJoinTest, nestedHashInputDoesNotInheritLeafOrder) {
