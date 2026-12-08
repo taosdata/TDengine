@@ -14479,7 +14479,18 @@ int32_t tEncodeSReplica(SEncoder *pEncoder, SReplica *pReplica) {
 int32_t tDecodeSReplica(SDecoder *pDecoder, SReplica *pReplica) {
   TAOS_CHECK_RETURN(tDecodeI32(pDecoder, &pReplica->id));
   TAOS_CHECK_RETURN(tDecodeU16(pDecoder, &pReplica->port));
-  TAOS_CHECK_RETURN(tDecodeCStrTo(pDecoder, pReplica->fqdn));
+
+  // tEncodeSReplica() always writes the fqdn with tEncodeCStr(), i.e. wireLen == strlen + 1 >= 1
+  // and a trailing NUL. Decode the raw blob and validate it here: tDecodeCStrTo() accepts a zero
+  // wireLen, which makes tDecodeBinaryWithSize() hand back a one-past-end pointer and
+  // tDecodeCStrToN() copy one byte past the RPC frame (CWE-125).
+  uint8_t *pFqdn = NULL;
+  uint32_t fqdnLen = 0;
+  TAOS_CHECK_RETURN(tDecodeBinary(pDecoder, &pFqdn, &fqdnLen));
+  if (fqdnLen == 0 || fqdnLen > sizeof(pReplica->fqdn) || pFqdn[fqdnLen - 1] != '\0') {
+    TAOS_RETURN(TSDB_CODE_INVALID_MSG);
+  }
+  TAOS_MEMCPY(pReplica->fqdn, pFqdn, fqdnLen);
   return 0;
 }
 
