@@ -491,8 +491,13 @@ static FORCE_INLINE int32_t tDecodeCStrAndLen(SDecoder* pCoder, char** val, uint
     // hand the pointer to strlen()/taosHashPut() never touch memory outside the message (CWE-125).
     // The per-site len == 0 checks (tDecodeCStrToN, tDecodeCStrToFixed, the SGetUserAuthRsp
     // ownedDbs loop) stay as cheap fast paths and strict semantic checks.
-    static char emptyCStr[1] = {0};
-    *val = emptyCStr;
+    // Contract: for a zero-length payload *val may be this shared, read-only, zero-filled buffer
+    // instead of a pointer into the message. Callers must treat *val as read-only (strlen(),
+    // memcpy(), taosHashPut() and friends are fine); never write through it.
+    static const char emptyCStr[1] = {0};
+    if (val) {
+      *val = (char *)emptyCStr;
+    }
   }
   return 0;
 }

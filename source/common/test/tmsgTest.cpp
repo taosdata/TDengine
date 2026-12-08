@@ -1693,11 +1693,18 @@ TEST(td_msg_test, get_user_auth_rsp_rejects_empty_owned_db_key) {
   // The owned-db list is the last section: [nOwnedDbs U32v][keyLen U32v]['d']['\0'].
   ASSERT_EQ(buf[len - 2], 'd');
   ASSERT_EQ(buf[len - 1], '\0');
-  const int32_t msgLen = len - 2;  // drop the payload, keep the (now zero) length prefix
+  // Zero only the keyLen prefix and keep the whole message: shortening the buffer would make
+  // tStartDecode() fail with TSDB_CODE_OUT_OF_RANGE before the key length is even inspected.
+  // The exact code is asserted below on purpose: this pins that the empty-key guard, and not a
+  // later bounds/length check, is what rejects the message.
   buf[len - 3] = 0;
 
   SGetUserAuthRsp decoded = {0};
-  ASSERT_NE(tDeserializeSGetUserAuthRsp(buf.data(), msgLen, &decoded), 0);
+  ASSERT_EQ(tDeserializeSGetUserAuthRsp(buf.data(), len, &decoded), TSDB_CODE_INVALID_MSG);
+  // Safety property itself: nothing may be inserted into the hash on the rejection path, so no
+  // nameless key (and no copy of the byte after the message) ever reaches the map.
+  ASSERT_EQ(taosHashGetSize(decoded.ownedDbs), 0);
+  tFreeSGetUserAuthRsp(&decoded);
 }
 
 class SubmitRawDecodeTest : public testing::Test {
