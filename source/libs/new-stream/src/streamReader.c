@@ -1657,22 +1657,23 @@ void stStreamVcColsCacheClear(SStreamVcColsCache *pCache) {
 }
 
 typedef struct {
-  int32_t  vgId;
-  int64_t  suid;            // virtual super table uid (calc-side identity)
-  uint64_t fingerprint[2];  // 128-bit tag-filter map fingerprint
-} SVcColsCacheKey;
+  int64_t suid;
+  int32_t vgId;
+} SVcColsCacheGroupKey;
 
+typedef struct {
+  int64_t   vtableGen;
+  SHashObj *pEntries;
+} SVcColsCacheGroup;
+
+// Group by (vgId, suid) so advancing one generation drops only that group's fingerprints.
 static SHashObj      *gVcColsCacheMap = NULL;
+static SHashObj      *gVcColsCacheVgFloors = NULL;
 static TdThreadMutex  gVcColsCacheMapLock;
 static TdThreadOnce   gVcColsCacheMapLockOnce = PTHREAD_ONCE_INIT;
 static bool           gVcColsCacheMapLockReady = false;
 
-// Per-vgId vtable generation, consulted before the key lookup so a key miss
-// (fingerprint changed) still reaps stale entries for that vnode.
-static SHashObj *gVcColsVgGenMap = NULL;
-
-// The registry lock cannot be statically initialized (a zero-initialized
-// CRITICAL_SECTION is not usable on Windows), so initialize it on first use.
+// Windows requires explicit initialization of the registry mutex.
 static void stStreamVcColsCacheMapLockInit(void) {
   gVcColsCacheMapLockReady = taosThreadMutexInit(&gVcColsCacheMapLock, NULL) == TSDB_CODE_SUCCESS;
 }
@@ -1685,308 +1686,223 @@ static bool stStreamVcColsCacheMapLockAcquire(void) {
   return taosThreadMutexLock(&gVcColsCacheMapLock) == TSDB_CODE_SUCCESS;
 }
 
-static void stStreamVcColsCacheMapInit(void) {
-  if (gVcColsCacheMap == NULL) {
-    gVcColsCacheMap = taosHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), true, HASH_ENTRY_LOCK);
-  }
+static void stStreamVcColsCacheDeleteEntry(void *pValue) {
+  SStreamVcColsCache *pCache = *(SStreamVcColsCache **)pValue;
+  stStreamVcColsCacheClear(pCache);
+  stStreamVcColsCacheUnref(pCache);
 }
 
-static void stStreamVcColsCacheVgGenMapInit(void) {
-  if (gVcColsVgGenMap == NULL) {
-    gVcColsVgGenMap = taosHashInit(16, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), true, HASH_ENTRY_LOCK);
-  }
+static void stStreamVcColsCacheDeleteGroup(void *pValue) {
+  SVcColsCacheGroup *pGroup = pValue;
+  taosHashCleanup(pGroup->pEntries);
 }
 
-// Called with gVcColsCacheMapLock held: remove and free every registry entry
-// whose key carries vgId. The vtable metadata generation is per-vnode, so once
-// one entry for this vgId is seen stale, all of them are stale (including keys
-// no reader visits anymore). Dropping them releases their installed blocks and
-// budget instead of pinning them until the vnode is reopened.
-static bool stStreamVcColsCacheCleanupVgLocked(int32_t vgId) {
+static SVcColsCacheGroup *stStreamVcColsCacheGetGroup(const SVcColsCacheGroupKey *pKey, int64_t vtableGen) {
   if (gVcColsCacheMap == NULL) {
+    gVcColsCacheMap = taosHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false, HASH_NO_LOCK);
+    if (gVcColsCacheMap == NULL) {
+      return NULL;
+    }
+    taosHashSetFreeFp(gVcColsCacheMap, stStreamVcColsCacheDeleteGroup);
+  }
+
+  SVcColsCacheGroup *pGroup = taosHashGet(gVcColsCacheMap, pKey, sizeof(*pKey));
+  if (pGroup == NULL) {
+    SVcColsCacheGroup group = {.vtableGen = vtableGen};
+    group.pEntries = taosHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false, HASH_NO_LOCK);
+    if (group.pEntries == NULL) {
+      return NULL;
+    }
+    taosHashSetFreeFp(group.pEntries, stStreamVcColsCacheDeleteEntry);
+    int32_t code = taosHashPut(gVcColsCacheMap, pKey, sizeof(*pKey), &group, sizeof(group));
+    if (code != TSDB_CODE_SUCCESS) {
+      taosHashCleanup(group.pEntries);
+      qError("failed to register vc_cols cache group vgId:%d suid:%" PRId64 ", code:%d", pKey->vgId, pKey->suid, code);
+      return NULL;
+    }
+    return taosHashGet(gVcColsCacheMap, pKey, sizeof(*pKey));
+  }
+  // A caller can sample the metadata generation before another caller acquires the registry lock.
+  if (vtableGen < pGroup->vtableGen) {
+    return NULL;
+  }
+  if (vtableGen > pGroup->vtableGen) {
+    qDebug("invalidating vc_cols cache vgId:%d suid:%" PRId64 ", entries:%d, generation:%" PRId64 " -> %" PRId64,
+           pKey->vgId, pKey->suid, taosHashGetSize(pGroup->pEntries), pGroup->vtableGen, vtableGen);
+    taosHashClear(pGroup->pEntries);
+    pGroup->vtableGen = vtableGen;
+  }
+  return pGroup;
+}
+
+static bool stStreamVcColsCacheCleanupVgLocked(int32_t vgId, int64_t generationFloor) {
+  SVcColsCacheGroup *pGroup = NULL;
+  bool success = true;
+  while ((pGroup = taosHashIterate(gVcColsCacheMap, pGroup)) != NULL) {
+    const SVcColsCacheGroupKey *pKey = taosHashGetKey(pGroup, NULL);
+    if (pKey->vgId == vgId && (generationFloor == 0 || pGroup->vtableGen < generationFloor)) {
+      int32_t code = taosHashRemove(gVcColsCacheMap, pKey, sizeof(*pKey));
+      if (code != TSDB_CODE_SUCCESS) {
+        qError("failed to remove vc_cols cache group vgId:%d suid:%" PRId64 ", code:%d", vgId, pKey->suid, code);
+        success = false;
+      }
+    }
+  }
+  return success;
+}
+
+static bool stStreamVcColsCacheApplyFloor(int32_t vgId, int64_t vtableGen, int64_t generationFloor) {
+  if (gVcColsCacheVgFloors == NULL) {
+    gVcColsCacheVgFloors = taosHashInit(16, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT), true, HASH_NO_LOCK);
+    if (gVcColsCacheVgFloors == NULL) {
+      qError("failed to allocate vc_cols cache generation floors, vgId:%d, code:%d", vgId, terrno);
+      return false;
+    }
+  }
+
+  int64_t *pAppliedFloor = taosHashGet(gVcColsCacheVgFloors, &vgId, sizeof(vgId));
+  // Register every vnode before creating any group, including callers without a floor.
+  // A missing registration guarantees there are no groups for this vnode.
+  if (pAppliedFloor == NULL) {
+    int32_t code = taosHashPut(gVcColsCacheVgFloors, &vgId, sizeof(vgId), &generationFloor, sizeof(generationFloor));
+    if (code != TSDB_CODE_SUCCESS) {
+      qError("failed to record vc_cols cache generation floor, vgId:%d, code:%d", vgId, code);
+      return false;
+    }
+    qDebug("registered vc_cols cache generation floor, vgId:%d, generation floor:%" PRId64, vgId, generationFloor);
     return true;
   }
-  SArray *pKeys = taosArrayInit(8, sizeof(SVcColsCacheKey));
-  if (pKeys == NULL) {
-    qError("failed to allocate vc_cols cache cleanup keys for vgId:%d", vgId);
-    return false;
+  if (*pAppliedFloor >= generationFloor) {
+    return vtableGen >= *pAppliedFloor;
   }
-  bool ok = true;
-  void *pIter = taosHashIterate(gVcColsCacheMap, NULL);
-  while (pIter != NULL) {
-    size_t keyLen = 0;
-    void  *pKey = taosHashGetKey(pIter, &keyLen);
-    if (pKey != NULL && keyLen == sizeof(SVcColsCacheKey) && ((SVcColsCacheKey *)pKey)->vgId == vgId) {
-      if (taosArrayPush(pKeys, pKey) == NULL) {
-        qError("failed to record vc_cols cache cleanup key for vgId:%d", vgId);
-        ok = false;
-        break;
-      }
-    }
-    pIter = taosHashIterate(gVcColsCacheMap, pIter);
-  }
-  if (!ok) {
-    if (pIter != NULL) {
-      taosHashCancelIterate(gVcColsCacheMap, pIter);
-    }
-    taosArrayDestroy(pKeys);
-    return false;
-  }
-  for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pKeys); ++i) {
-    SVcColsCacheKey     *pKey = (SVcColsCacheKey *)taosArrayGet(pKeys, i);
-    SStreamVcColsCache **ppCache = taosHashGet(gVcColsCacheMap, pKey, sizeof(*pKey));
-    if (ppCache == NULL) {
-      continue;
-    }
-    SStreamVcColsCache *pCache = *ppCache;
-    // Free installed blocks and their budget, then drop the registry entry and
-    // its permanent reference. In-flight serves still hold their own reference,
-    // so the shell survives until they Unref.
-    stStreamVcColsCacheClear(pCache);
-    int32_t code = taosHashRemove(gVcColsCacheMap, pKey, sizeof(*pKey));
-    if (code != TSDB_CODE_SUCCESS) {
-      qError("failed to remove stale vc_cols cache vgId:%d suid:%" PRId64 ", code:%d", pKey->vgId, pKey->suid,
-             code);
-      ok = false;
-      continue;
-    }
-    stStreamVcColsCacheUnref(pCache);
-  }
-  taosArrayDestroy(pKeys);
-  return ok;
+  if (!stStreamVcColsCacheCleanupVgLocked(vgId, generationFloor)) return false;
+  *pAppliedFloor = generationFloor;
+  qDebug("reclaimed old vc_cols cache groups, vgId:%d, generation floor:%" PRId64, vgId, generationFloor);
+  return true;
 }
 
-// Public eviction entry point for vnode close/remove: release every installed
-// cache and its budget for one vgId. Without it, a dropped or migrated vnode
-// keeps its vc_cols caches pinned until process exit.
 void stStreamVcColsCacheCleanupVg(int32_t vgId) {
-  if (stStreamVcColsCacheMapLockAcquire()) {
-    if (stStreamVcColsCacheCleanupVgLocked(vgId)) {
-      // Drop the per-vgId generation index entry too, otherwise repeated vnode
-      // create/drop/migrate leaves one stale (unbilled) hash node per vgId.
-      if (gVcColsVgGenMap != NULL) {
-        int32_t code = taosHashRemove(gVcColsVgGenMap, &vgId, sizeof(vgId));
-        if (code != TSDB_CODE_SUCCESS && code != TSDB_CODE_NOT_FOUND) {
-          qError("failed to remove vc_cols vgId gen index vgId:%d, code:%d", vgId, code);
-        }
-      }
-    }
-    taosThreadMutexUnlock(&gVcColsCacheMapLock);
+  if (!stStreamVcColsCacheMapLockAcquire()) {
+    return;
   }
+  if (stStreamVcColsCacheCleanupVgLocked(vgId, 0) && gVcColsCacheVgFloors != NULL &&
+      taosHashGet(gVcColsCacheVgFloors, &vgId, sizeof(vgId)) != NULL) {
+    int32_t code = taosHashRemove(gVcColsCacheVgFloors, &vgId, sizeof(vgId));
+    if (code != TSDB_CODE_SUCCESS) {
+      qError("failed to remove vc_cols cache generation floor, vgId:%d, code:%d", vgId, code);
+    }
+  }
+  taosThreadMutexUnlock(&gVcColsCacheMapLock);
 }
 
-// Evict idle cache entries (refCount == 1: only the registry reference, no
-// in-flight serve), releasing their installed blocks and budget. Called with
-// the registry lock held; returns the number of bytes released.
-static int64_t stStreamVcColsCacheEvictIdleLocked(void) {
-  if (gVcColsCacheMap == NULL) {
-    return 0;
+void stStreamVcColsCacheCleanupSuid(int32_t vgId, int64_t suid, int64_t dropGen) {
+  if (!stStreamVcColsCacheMapLockAcquire()) {
+    return;
   }
-  SArray *pKeys = taosArrayInit(8, sizeof(SVcColsCacheKey));
-  if (pKeys == NULL) {
-    return 0;
+  SVcColsCacheGroupKey key;
+  memset(&key, 0, sizeof(key));
+  key.vgId = vgId;
+  key.suid = suid;
+  SVcColsCacheGroup *pGroup = taosHashGet(gVcColsCacheMap, &key, sizeof(key));
+  if (pGroup != NULL && pGroup->vtableGen < dropGen) {
+    int32_t code = taosHashRemove(gVcColsCacheMap, &key, sizeof(key));
+    qDebug("drop vc_cols cache group vgId:%d suid:%" PRId64 ", generation:%" PRId64 ", code:%d",
+           vgId, suid, dropGen, code);
   }
-  void *pIter = taosHashIterate(gVcColsCacheMap, NULL);
-  while (pIter != NULL) {
-    size_t keyLen = 0;
-    void  *pKey = taosHashGetKey(pIter, &keyLen);
-    if (pKey != NULL && keyLen == sizeof(SVcColsCacheKey)) {
-      SStreamVcColsCache **ppCache = taosHashGet(gVcColsCacheMap, pKey, sizeof(SVcColsCacheKey));
-      if (ppCache != NULL && *ppCache != NULL && atomic_load_32(&(*ppCache)->refCount) == 1 &&
-          (*ppCache)->bytes > 0) {
-        if (taosArrayPush(pKeys, pKey) == NULL) {
-          taosHashCancelIterate(gVcColsCacheMap, pIter);
-          taosArrayDestroy(pKeys);
-          return 0;
-        }
-      }
-    }
-    pIter = taosHashIterate(gVcColsCacheMap, pIter);
-  }
-  int64_t released = 0;
-  for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pKeys); ++i) {
-    SVcColsCacheKey     *pKey = (SVcColsCacheKey *)taosArrayGet(pKeys, i);
-    SStreamVcColsCache **ppCache = taosHashGet(gVcColsCacheMap, pKey, sizeof(*pKey));
-    if (ppCache == NULL || *ppCache == NULL) {
-      continue;
-    }
-    SStreamVcColsCache *pCache = *ppCache;
-    if (atomic_load_32(&pCache->refCount) != 1) {
-      // A serve grabbed a reference between collection and eviction; keep it.
-      continue;
-    }
-    released += pCache->bytes;
-    stStreamVcColsCacheClear(pCache);
-    int32_t code = taosHashRemove(gVcColsCacheMap, pKey, sizeof(*pKey));
-    if (code != TSDB_CODE_SUCCESS) {
-      qError("failed to evict vc_cols cache vgId:%d suid:%" PRId64 ", code:%d", pKey->vgId, pKey->suid, code);
-      continue;
-    }
-    stStreamVcColsCacheUnref(pCache);
-  }
-  taosArrayDestroy(pKeys);
-  return released;
+  taosThreadMutexUnlock(&gVcColsCacheMapLock);
 }
 
 static int64_t stStreamVcColsCacheEvictIdle(void) {
   if (!stStreamVcColsCacheMapLockAcquire()) {
     return 0;
   }
-  int64_t released = stStreamVcColsCacheEvictIdleLocked();
+
+  int64_t released = 0;
+  SVcColsCacheGroup *pGroup = NULL;
+  while ((pGroup = taosHashIterate(gVcColsCacheMap, pGroup)) != NULL) {
+    SStreamVcColsCache **ppCache = NULL;
+    while ((ppCache = taosHashIterate(pGroup->pEntries, ppCache)) != NULL) {
+      SStreamVcColsCache *pCache = *ppCache;
+      if (atomic_load_32(&pCache->refCount) != 1 || pCache->bytes <= 0) {
+        continue;
+      }
+      size_t keyLen = 0;
+      const void *pKey = taosHashGetKey(ppCache, &keyLen);
+      int32_t code = taosHashRemove(pGroup->pEntries, pKey, keyLen);
+      if (code == TSDB_CODE_SUCCESS) {
+        released += pCache->bytes;
+      } else {
+        qError("failed to evict idle vc_cols cache, code:%d", code);
+      }
+    }
+    if (taosHashGetSize(pGroup->pEntries) == 0) {
+      const void *pKey = taosHashGetKey(pGroup, NULL);
+      int32_t code = taosHashRemove(gVcColsCacheMap, pKey, sizeof(SVcColsCacheGroupKey));
+      if (code != TSDB_CODE_SUCCESS) {
+        qError("failed to evict empty vc_cols cache group, code:%d", code);
+      }
+    }
+  }
   taosThreadMutexUnlock(&gVcColsCacheMapLock);
   return released;
 }
 
-// Called with gVcColsCacheMapLock held: release every installed cache and clear
-// the per-vgId generation index. In-flight callers keep their own references.
-static bool stStreamVcColsCacheCleanupAllLocked(void) {
-  if (gVcColsCacheMap == NULL || taosHashGetSize(gVcColsCacheMap) == 0) {
-    if (gVcColsVgGenMap != NULL) {
-      taosHashClear(gVcColsVgGenMap);
-    }
-    return true;
-  }
-  SArray *pKeys = taosArrayInit(8, sizeof(SVcColsCacheKey));
-  if (pKeys == NULL) {
-    qError("failed to allocate vc_cols cache cleanup keys");
-    return false;
-  }
-  bool ok = true;
-  void *pIter = taosHashIterate(gVcColsCacheMap, NULL);
-  while (pIter != NULL) {
-    size_t keyLen = 0;
-    void  *pKey = taosHashGetKey(pIter, &keyLen);
-    if (pKey != NULL && keyLen == sizeof(SVcColsCacheKey)) {
-      if (taosArrayPush(pKeys, pKey) == NULL) {
-        qError("failed to record vc_cols cache cleanup key");
-        ok = false;
-        break;
-      }
-    }
-    pIter = taosHashIterate(gVcColsCacheMap, pIter);
-  }
-  if (!ok) {
-    if (pIter != NULL) {
-      taosHashCancelIterate(gVcColsCacheMap, pIter);
-    }
-    taosArrayDestroy(pKeys);
-    return false;
-  }
-  for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pKeys); ++i) {
-    SVcColsCacheKey     *pKey = (SVcColsCacheKey *)taosArrayGet(pKeys, i);
-    SStreamVcColsCache **ppCache = taosHashGet(gVcColsCacheMap, pKey, sizeof(*pKey));
-    if (ppCache == NULL) {
-      continue;
-    }
-    SStreamVcColsCache *pCache = *ppCache;
-    stStreamVcColsCacheClear(pCache);
-    int32_t code = taosHashRemove(gVcColsCacheMap, pKey, sizeof(*pKey));
-    if (code != TSDB_CODE_SUCCESS) {
-      qError("failed to remove disabled vc_cols cache vgId:%d suid:%" PRId64 ", code:%d", pKey->vgId, pKey->suid,
-             code);
-      ok = false;
-      continue;
-    }
-    stStreamVcColsCacheUnref(pCache);
-  }
-  taosArrayDestroy(pKeys);
-  if (ok && gVcColsVgGenMap != NULL) {
-    taosHashClear(gVcColsVgGenMap);
-  }
-  return ok;
-}
-
-// Calc-side get-or-create: looks up the shared cache under
-// (vgId, suid, fingerprint[2]) and takes a reference. Before the key lookup, the
-// per-vgId vtable generation is checked so that a moved generation drops every
-// entry for that vnode (including keys no reader visits anymore), releasing
-// stale blocks and budget; then the requested key is created empty if needed.
-// Newly created objects take a globally monotonic generation, so a generation
-// captured by an in-flight scan round is never mistaken for the generation of a
-// later recreated object. Returns NULL on alloc/insert failure.
-SStreamVcColsCache *stStreamVcColsCacheAcquire(int32_t vgId, int64_t suid, const uint64_t fingerprint[2],
-                                               int64_t vtableGen) {
-  bool cleanupAll = false;
-  if (!tsStreamVcColsCache || tsStreamVcColsCacheSize <= 0) {
-    cleanupAll = true;  // caching disabled
-  } else if (atomic_load_64(&gVcColsCacheTotalBytes) > tsStreamVcColsCacheSize) {
-    // The cap was lowered below what is already installed: release everything
-    // so the existing occupancy converges to the new limit instead of staying
-    // pinned until the metadata generation moves.
-    cleanupAll = true;
-  }
-  if (cleanupAll) {
-    // Disabling the cache is also a lifecycle boundary: release any installed
-    // blocks immediately so a dynamic disable actually returns their budget.
-    if (stStreamVcColsCacheMapLockAcquire()) {
-      stStreamVcColsCacheCleanupAllLocked();
-      taosThreadMutexUnlock(&gVcColsCacheMapLock);
-    }
-    if (!tsStreamVcColsCache || tsStreamVcColsCacheSize <= 0) {
-      return NULL;
-    }
-  }
-  SStreamVcColsCache *pCache = NULL;
+SStreamVcColsCache *stStreamVcColsCacheAcquireChecked(int32_t vgId, int64_t suid, const uint64_t fingerprint[2],
+                                                     int64_t vtableGen, int64_t generationFloor, void *pVnode,
+                                                     int64_t (*getRegisteredGeneration)(void *, int64_t)) {
   if (!stStreamVcColsCacheMapLockAcquire()) {
     return NULL;
   }
-  stStreamVcColsCacheMapInit();
-  stStreamVcColsCacheVgGenMapInit();
-  if (gVcColsCacheMap == NULL || gVcColsVgGenMap == NULL) {
+  if (!tsStreamVcColsCache || tsStreamVcColsCacheSize <= 0 ||
+      atomic_load_64(&gVcColsCacheTotalBytes) > tsStreamVcColsCacheSize) {
+    if (taosHashGetSize(gVcColsCacheMap) > 0) {
+      taosHashClear(gVcColsCacheMap);
+    }
+    if (taosHashGetSize(gVcColsCacheVgFloors) > 0) {
+      taosHashClear(gVcColsCacheVgFloors);
+    }
+    if (!tsStreamVcColsCache || tsStreamVcColsCacheSize <= 0) {
+      taosThreadMutexUnlock(&gVcColsCacheMapLock);
+      return NULL;
+    }
+  }
+
+  if (getRegisteredGeneration != NULL && (vtableGen == 0 || getRegisteredGeneration(pVnode, suid) != vtableGen)) {
     taosThreadMutexUnlock(&gVcColsCacheMapLock);
     return NULL;
   }
 
-  // vnode-wide generation check: when it moved, every entry for this vgId is
-  // stale (including keys with an old fingerprint that no reader visits). Drop
-  // them all before the key lookup so a key miss also reclaims their blocks and
-  // budget instead of pinning them until the vnode is reopened.
-  int64_t *pVgGen = taosHashGet(gVcColsVgGenMap, &vgId, sizeof(vgId));
-  if (pVgGen == NULL) {
-    int64_t gen = vtableGen;
-    if (taosHashPut(gVcColsVgGenMap, &vgId, sizeof(vgId), &gen, sizeof(gen)) != TSDB_CODE_SUCCESS) {
-      taosThreadMutexUnlock(&gVcColsCacheMapLock);
-      return NULL;
-    }
-  } else if (*pVgGen != vtableGen) {
-    if (!stStreamVcColsCacheCleanupVgLocked(vgId)) {
-      taosThreadMutexUnlock(&gVcColsCacheMapLock);
-      return NULL;
-    }
-    *pVgGen = vtableGen;
+  if (vtableGen < generationFloor || !stStreamVcColsCacheApplyFloor(vgId, vtableGen, generationFloor)) {
+    taosThreadMutexUnlock(&gVcColsCacheMapLock);
+    return NULL;
   }
 
-  SVcColsCacheKey key;
+  SVcColsCacheGroupKey key;
   memset(&key, 0, sizeof(key));
   key.vgId = vgId;
   key.suid = suid;
-  if (fingerprint != NULL) {
-    key.fingerprint[0] = fingerprint[0];
-    key.fingerprint[1] = fingerprint[1];
+  SVcColsCacheGroup *pGroup = stStreamVcColsCacheGetGroup(&key, vtableGen);
+  if (pGroup == NULL) {
+    taosThreadMutexUnlock(&gVcColsCacheMapLock);
+    return NULL;
   }
-  SStreamVcColsCache **ppCache = taosHashGet(gVcColsCacheMap, &key, sizeof(key));
-  if (ppCache != NULL) {
-    pCache = *ppCache;
-    if (pCache->vtableGen != vtableGen) {
-      // Defensive: the vg-level check above should have dropped this entry, but
-      // keep the shell alive and clear it so the caller re-scans.
-      pCache->vtableGen = vtableGen;
-      stStreamVcColsCacheClear(pCache);
-    }
-  } else {
+
+  const uint64_t emptyFingerprint[2] = {0};
+  const uint64_t *pFingerprint = fingerprint != NULL ? fingerprint : emptyFingerprint;
+  SStreamVcColsCache **ppCache = taosHashGet(pGroup->pEntries, pFingerprint, sizeof(emptyFingerprint));
+  SStreamVcColsCache *pCache = ppCache != NULL ? *ppCache : NULL;
+  if (pCache == NULL) {
     pCache = taosMemoryCalloc(1, sizeof(SStreamVcColsCache));
     if (pCache != NULL) {
       stStreamVcColsCacheInit(pCache);
       pCache->vtableGen = vtableGen;
-      pCache->refCount = 1;  // permanent registry reference (empty shell)
-      // Take a fresh, never-reused generation so an in-flight scan round that
-      // captured an older object's generation cannot commit into this object.
+      pCache->refCount = 1;
       pCache->generation = atomic_add_fetch_64(&gVcColsCacheGeneration, 1);
-      if (taosHashPut(gVcColsCacheMap, &key, sizeof(key), &pCache, POINTER_BYTES) != TSDB_CODE_SUCCESS) {
-        // Insert failed: the object is not in the registry, so the phantom
-        // registry reference must not survive. Tear it down and fail.
+      int32_t code = taosHashPut(pGroup->pEntries, pFingerprint, sizeof(emptyFingerprint), &pCache, POINTER_BYTES);
+      if (code != TSDB_CODE_SUCCESS) {
         stStreamVcColsCacheReleaseLast(pCache);
         pCache = NULL;
+        qError("failed to register vc_cols cache entry vgId:%d suid:%" PRId64 ", code:%d", vgId, suid, code);
       }
     }
   }
@@ -1996,6 +1912,11 @@ SStreamVcColsCache *stStreamVcColsCacheAcquire(int32_t vgId, int64_t suid, const
   }
   taosThreadMutexUnlock(&gVcColsCacheMapLock);
   return pCache;
+}
+
+SStreamVcColsCache *stStreamVcColsCacheAcquire(int32_t vgId, int64_t suid, const uint64_t fingerprint[2],
+                                               int64_t vtableGen) {
+  return stStreamVcColsCacheAcquireChecked(vgId, suid, fingerprint, vtableGen, 0, NULL, NULL);
 }
 
 void stStreamVcColsCacheUnref(SStreamVcColsCache *pCache) {
@@ -2017,7 +1938,7 @@ bool stStreamVcColsCacheIsValid(SStreamVcColsCache *pCache) {
   return valid;
 }
 
-int32_t stStreamVcColsCacheReadBlock(SStreamVcColsCache *pCache, int32_t idx, SSDataBlock *pDst,
+int32_t stStreamVcColsCacheReadBlock(SStreamVcColsCache *pCache, int64_t vtableGen, int32_t idx, SSDataBlock *pDst,
                                      uint64_t *pGeneration, bool *pFinished) {
   if (pCache == NULL || pDst == NULL || pGeneration == NULL || pFinished == NULL || idx < 0) {
     return TSDB_CODE_INVALID_PARA;
@@ -2026,7 +1947,7 @@ int32_t stStreamVcColsCacheReadBlock(SStreamVcColsCache *pCache, int32_t idx, SS
   *pFinished = false;
   taosThreadMutexLock(&pCache->lock);
   int32_t n = pCache->pBlocks != NULL ? taosArrayGetSize(pCache->pBlocks) : 0;
-  if (!pCache->valid || (idx > 0 && *pGeneration != pCache->generation)) {
+  if (!pCache->valid || pCache->vtableGen != vtableGen || (idx > 0 && *pGeneration != pCache->generation)) {
     code = idx == 0 ? TSDB_CODE_NOT_FOUND : TSDB_CODE_STREAM_INTERNAL_ERROR;
     goto end;
   }

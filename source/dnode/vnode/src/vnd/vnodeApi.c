@@ -109,6 +109,9 @@ void initMetadataAPI(SStoreMeta* pMeta) {
   pMeta->getVnodePrecision = vnodeGetTsdbPrecision;
   pMeta->getNumOfChildTables = metaGetStbStats;
   pMeta->getVtableGen = metaGetVtableGenFromVnode;
+  pMeta->getVtableSuidGen = metaGetVtableSuidGenFromVnode;
+  pMeta->getRegisteredVtableSuidGen = metaGetRegisteredVtableSuidGenFromVnode;
+  pMeta->getVtableGenForAll = metaGetVtableGenForAllFromVnode;
 
   pMeta->getChildTableList = vnodeGetCtbIdList;
 

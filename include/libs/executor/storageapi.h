@@ -468,6 +468,14 @@ typedef struct SStoreMeta {
   // vnode-wide virtual-table metadata generation counter, bumped on every virtual
   // table entry create/update/drop. Used by the vc_cols scan cache to detect staleness.
   int64_t (*getVtableGen)(void* pVnode);
+  // Per virtual super table generation. Preferred over getVtableGen: a change to
+  // one super table no longer invalidates the cached scans of the others in the
+  // same vnode. Falls back to the vnode-wide counter when the change cannot be
+  // attributed to a single super table. Zero means the table cannot be cached.
+  int64_t (*getVtableSuidGen)(void* pVnode, int64_t suid);
+  // Lookup only, safe under the vc_cols registry lock. Zero means unregistered.
+  int64_t (*getRegisteredVtableSuidGen)(void* pVnode, int64_t suid);
+  int64_t (*getVtableGenForAll)(void* pVnode);
   void (*getBasicInfo)(void* pVnode, const char** dbname, int32_t* vgId, SVnodeTableNums* pNums);
   // true when this vnode's [hashBegin, hashEnd] can own tbName under the
   // table-placement hash; false means the meta name lookup can be skipped

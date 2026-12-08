@@ -1709,7 +1709,9 @@ int32_t metaMarkTableTxnStatus(SMeta *pMeta, int64_t uid, int64_t txnId, int8_t 
   code = tdbTbUpsert(pMeta->pTbDb, &key, sizeof(key), newValue, encodeSize, pMeta->txn);
   taosMemoryFree(newValue);
   if (code == TSDB_CODE_SUCCESS && bumpVtableGen) {
-    metaBumpVtableGen(pMeta);
+    metaBumpVtableGenForEntry(pMeta, &entry);
+    metaDebug("vgId:%d, invalidated vc_cols metadata for uid:%" PRId64 ", type:%d, txnId:%" PRId64 ", status:%d",
+              TD_VID(pMeta->pVnode), uid, entry.type, txnId, txnStatus);
   }
   metaULock(pMeta);
   if (code) {

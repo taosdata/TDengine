@@ -3321,14 +3321,13 @@ TEST(StreamVcColsCacheTest, SharesOneEntryPerVnodeSuidAndFingerprint) {
   EXPECT_NE(pOtherFp, pFirst);
   stStreamVcColsCacheUnref(pOtherFp);
 
-  // A stale vtableGen drops the entry (and any others for this vgId) and
-  // recreates an empty one under the new generation. The old object survives
-  // only via this test's own reference until it is released below.
+  // A new generation replaces the cache entries for this (vgId, suid).
   ASSERT_TRUE(installVcColsTestBlocks(pFirst, 1));
   EXPECT_TRUE(stStreamVcColsCacheIsValid(pFirst));
   SStreamVcColsCache *pStale = stStreamVcColsCacheAcquire(101, 1001, fp, 2);
   ASSERT_NE(pStale, nullptr);
   EXPECT_NE(pStale, pFirst);
+  EXPECT_FALSE(stStreamVcColsCacheIsValid(pFirst));
   EXPECT_FALSE(stStreamVcColsCacheIsValid(pStale));
   stStreamVcColsCacheUnref(pStale);
 
@@ -3337,6 +3336,46 @@ TEST(StreamVcColsCacheTest, SharesOneEntryPerVnodeSuidAndFingerprint) {
   // 0 disables the cache completely.
   tsStreamVcColsCacheSize = 0;
   EXPECT_EQ(stStreamVcColsCacheAcquire(101, 1003, fp, 1), nullptr);
+
+  tsStreamVcColsCacheSize = savedSize;
+}
+
+// A generation bump for one virtual super table must leave the cached scans of
+// the other super tables in the same vnode serveable: that is what stops a
+// rebuild of one element template from invalidating every other stream's
+// vc_cols cache on the vnode.
+TEST(StreamVcColsCacheTest, SuidGenerationScopesInvalidationToItsSuperTable) {
+  int64_t savedSize = tsStreamVcColsCacheSize;
+  tsStreamVcColsCacheSize = 2LL * 1024 * 1024 * 1024;
+  const int64_t baseBytes = stStreamVcColsCacheGetTotalBytes();
+
+  const uint64_t      fp[2] = {0x0f0f0f0f0f0f0f0fULL, 0xf0f0f0f0f0f0f0f0ULL};
+  SStreamVcColsCache *pChanged = stStreamVcColsCacheAcquire(301, 9001, fp, 7);
+  ASSERT_NE(pChanged, nullptr);
+  SStreamVcColsCache *pOther = stStreamVcColsCacheAcquire(301, 9002, fp, 7);
+  ASSERT_NE(pOther, nullptr);
+  ASSERT_NE(pChanged, pOther);
+  ASSERT_TRUE(installVcColsTestBlocks(pChanged, 1));
+  ASSERT_TRUE(installVcColsTestBlocks(pOther, 1));
+  ASSERT_TRUE(stStreamVcColsCacheIsValid(pChanged));
+  ASSERT_TRUE(stStreamVcColsCacheIsValid(pOther));
+
+  // Only 9001 moved to generation 8.
+  SStreamVcColsCache *pRescan = stStreamVcColsCacheAcquire(301, 9001, fp, 8);
+  ASSERT_NE(pRescan, nullptr);
+  EXPECT_NE(pRescan, pChanged);
+  EXPECT_FALSE(stStreamVcColsCacheIsValid(pChanged));
+  EXPECT_FALSE(stStreamVcColsCacheIsValid(pRescan));
+  EXPECT_TRUE(stStreamVcColsCacheIsValid(pOther));
+
+  // Return the installed blocks of the untouched super table to the shared budget; the registry keeps the
+  // shell alive, so a leftover entry would be charged to the byte-budget tests that run after this one.
+  stStreamVcColsCacheClear(pOther);
+  EXPECT_EQ(baseBytes, stStreamVcColsCacheGetTotalBytes());
+  stStreamVcColsCacheUnref(pRescan);
+  stStreamVcColsCacheUnref(pChanged);
+  stStreamVcColsCacheUnref(pOther);
+  stStreamVcColsCacheCleanupVg(301);
 
   tsStreamVcColsCacheSize = savedSize;
 }
@@ -3358,19 +3397,19 @@ TEST(StreamVcColsCacheTest, ServesInstalledBlocksAndReportsEof) {
   ASSERT_NE(pDst, nullptr);
   uint64_t generation = 0;
   bool finished = false;
-  ASSERT_EQ(TSDB_CODE_SUCCESS, stStreamVcColsCacheReadBlock(pCache, 0, pDst, &generation, &finished));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stStreamVcColsCacheReadBlock(pCache, 1, 0, pDst, &generation, &finished));
   EXPECT_FALSE(finished);
   EXPECT_EQ(2, pDst->info.rows);
   SColumnInfoData *pCol = static_cast<SColumnInfoData *>(taosArrayGet(pDst->pDataBlock, 0));
   int32_t *pValue = reinterpret_cast<int32_t *>(colDataGetData(pCol, 0));
   ASSERT_NE(pValue, nullptr);
   EXPECT_EQ(10, *pValue);
-  ASSERT_EQ(TSDB_CODE_SUCCESS, stStreamVcColsCacheReadBlock(pCache, 1, pDst, &generation, &finished));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stStreamVcColsCacheReadBlock(pCache, 1, 1, pDst, &generation, &finished));
   EXPECT_FALSE(finished);
   pValue = reinterpret_cast<int32_t *>(colDataGetData(pCol, 0));
   ASSERT_NE(pValue, nullptr);
   EXPECT_EQ(20, *pValue);
-  ASSERT_EQ(TSDB_CODE_SUCCESS, stStreamVcColsCacheReadBlock(pCache, 2, pDst, &generation, &finished));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stStreamVcColsCacheReadBlock(pCache, 1, 2, pDst, &generation, &finished));
   EXPECT_TRUE(finished);
 
   // A different destination schema cannot be served from this cache.
@@ -3380,7 +3419,7 @@ TEST(StreamVcColsCacheTest, ServesInstalledBlocksAndReportsEof) {
   ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataAppendColInfo(pOther, &tsColumn));
   uint64_t otherGeneration = 0;
   EXPECT_EQ(TSDB_CODE_NOT_FOUND,
-            stStreamVcColsCacheReadBlock(pCache, 0, pOther, &otherGeneration, &finished));
+            stStreamVcColsCacheReadBlock(pCache, 1, 0, pOther, &otherGeneration, &finished));
 
   // A second committer is discarded and its reservation released.
   int64_t bytesBeforeSecondCommit = stStreamVcColsCacheGetTotalBytes();
@@ -3399,7 +3438,7 @@ TEST(StreamVcColsCacheTest, ServesInstalledBlocksAndReportsEof) {
   EXPECT_EQ(baseBytes, stStreamVcColsCacheGetTotalBytes());
   uint64_t clearedGeneration = 0;
   EXPECT_EQ(TSDB_CODE_NOT_FOUND,
-            stStreamVcColsCacheReadBlock(pCache, 0, pDst, &clearedGeneration, &finished));
+            stStreamVcColsCacheReadBlock(pCache, 1, 0, pDst, &clearedGeneration, &finished));
 
   // Clearing returns the installed blocks to the budget; the empty shell stays.
   ASSERT_TRUE(installVcColsTestBlocks(pCache, 1));
@@ -3430,11 +3469,57 @@ TEST(StreamVcColsCacheTest, CachesEmptyResultAsEof) {
   ASSERT_NE(pDst, nullptr);
   uint64_t generation = 0;
   bool finished = false;
-  EXPECT_EQ(TSDB_CODE_SUCCESS, stStreamVcColsCacheReadBlock(pCache, 0, pDst, &generation, &finished));
+  EXPECT_EQ(TSDB_CODE_SUCCESS, stStreamVcColsCacheReadBlock(pCache, 1, 0, pDst, &generation, &finished));
   EXPECT_TRUE(finished);
 
   blockDataDestroy(pDst);
   stStreamVcColsCacheUnref(pCache);
+  tsStreamVcColsCacheSize = savedSize;
+}
+
+TEST(StreamVcColsCacheTest, NewFingerprintInvalidatesPinnedAndEmptyEntries) {
+  int64_t savedSize = tsStreamVcColsCacheSize;
+  tsStreamVcColsCacheSize = 2LL * 1024 * 1024 * 1024;
+  const uint64_t pinnedFp[2] = {1, 2};
+  const uint64_t emptyFp[2] = {3, 4};
+  const uint64_t newFp[2] = {5, 6};
+  SStreamVcColsCache *pPinned = stStreamVcColsCacheAcquire(307, 9101, pinnedFp, 7);
+  SStreamVcColsCache *pEmpty = stStreamVcColsCacheAcquire(307, 9101, emptyFp, 7);
+  ASSERT_NE(pPinned, nullptr);
+  ASSERT_NE(pEmpty, nullptr);
+  ASSERT_TRUE(installVcColsTestBlocks(pPinned, 2));
+  SArray *pEmptyBlocks = taosArrayInit(1, POINTER_BYTES);
+  ASSERT_NE(pEmptyBlocks, nullptr);
+  stStreamVcColsCacheCommit(pEmpty, pEmptyBlocks, stStreamVcColsCacheGetGeneration(pEmpty), 0);
+
+  SSDataBlock *pDst = makeVcColsTestBlock(0, 0);
+  ASSERT_NE(pDst, nullptr);
+  uint64_t pinnedGeneration = 0;
+  bool finished = false;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stStreamVcColsCacheReadBlock(pPinned, 7, 0, pDst, &pinnedGeneration, &finished));
+  EXPECT_EQ(TSDB_CODE_STREAM_INTERNAL_ERROR,
+            stStreamVcColsCacheReadBlock(pPinned, 8, 1, pDst, &pinnedGeneration, &finished));
+  EXPECT_TRUE(stStreamVcColsCacheIsValid(pPinned));
+
+  SStreamVcColsCache *pNew = stStreamVcColsCacheAcquire(307, 9101, newFp, 8);
+  ASSERT_NE(pNew, nullptr);
+  EXPECT_EQ(TSDB_CODE_STREAM_INTERNAL_ERROR,
+            stStreamVcColsCacheReadBlock(pPinned, 8, 1, pDst, &pinnedGeneration, &finished));
+  EXPECT_FALSE(stStreamVcColsCacheIsValid(pEmpty));
+
+  SStreamVcColsCache *pRebuiltEmpty = stStreamVcColsCacheAcquire(307, 9101, emptyFp, 8);
+  ASSERT_NE(pRebuiltEmpty, nullptr);
+  EXPECT_NE(pEmpty, pRebuiltEmpty);
+  SStreamVcColsCache *pStale = stStreamVcColsCacheAcquire(307, 9101, pinnedFp, 7);
+  EXPECT_EQ(nullptr, pStale);
+  stStreamVcColsCacheUnref(pStale);
+
+  stStreamVcColsCacheUnref(pRebuiltEmpty);
+  stStreamVcColsCacheUnref(pNew);
+  stStreamVcColsCacheUnref(pEmpty);
+  stStreamVcColsCacheUnref(pPinned);
+  blockDataDestroy(pDst);
+  stStreamVcColsCacheCleanupVg(307);
   tsStreamVcColsCacheSize = savedSize;
 }
 
@@ -3452,12 +3537,12 @@ TEST(StreamVcColsCacheTest, ClearRejectsPinnedServeRoundAndStaleCommit) {
   ASSERT_NE(pDst, nullptr);
   uint64_t pinnedGeneration = 0;
   bool finished = false;
-  ASSERT_EQ(TSDB_CODE_SUCCESS, stStreamVcColsCacheReadBlock(pCache, 0, pDst, &pinnedGeneration, &finished));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stStreamVcColsCacheReadBlock(pCache, 1, 0, pDst, &pinnedGeneration, &finished));
 
   // Invalidate mid-serve: the pinned round must not silently continue.
   stStreamVcColsCacheClear(pCache);
   EXPECT_EQ(TSDB_CODE_STREAM_INTERNAL_ERROR,
-            stStreamVcColsCacheReadBlock(pCache, 1, pDst, &pinnedGeneration, &finished));
+            stStreamVcColsCacheReadBlock(pCache, 1, 1, pDst, &pinnedGeneration, &finished));
 
   // A scan that started before the invalidation must not reinstall its result.
   SArray *pStale = taosArrayInit(1, POINTER_BYTES);
@@ -3498,6 +3583,101 @@ TEST(StreamVcColsCacheTest, BudgetBoundsInstalledAndInFlightBytes) {
   EXPECT_EQ(baseBytes, stStreamVcColsCacheGetTotalBytes());
 
   stStreamVcColsCacheUnref(pCache);
+  tsStreamVcColsCacheSize = savedSize;
+}
+
+TEST(StreamVcColsCacheTest, GenerationFloorReclaimsOldEmptyResultsOnlyInItsVnode) {
+  const int32_t vgId = 309;
+  const int32_t otherVgId = 310;
+  const int64_t emptySuid = 9301;
+  const int64_t activeSuid = 9302;
+  const int64_t newerSuid = 9303;
+  const uint64_t fp[2] = {1, 2};
+  auto unref = stStreamVcColsCacheUnref;
+  using CacheRef = std::unique_ptr<SStreamVcColsCache, decltype(unref)>;
+  auto acquire = [&](int32_t cacheVgId, int64_t suid, int64_t gen, int64_t floor) {
+    return CacheRef(stStreamVcColsCacheAcquireChecked(cacheVgId, suid, fp, gen, floor, nullptr, nullptr), unref);
+  };
+
+  auto empty = acquire(vgId, emptySuid, 7, 7);
+  auto newer = acquire(vgId, newerSuid, 10, 7);
+  auto otherVnode = acquire(otherVgId, emptySuid, 7, 7);
+  ASSERT_NE(empty, nullptr);
+  ASSERT_NE(newer, nullptr);
+  ASSERT_NE(otherVnode, nullptr);
+  ASSERT_TRUE(installVcColsTestBlocks(empty.get(), 0));
+  ASSERT_TRUE(installVcColsTestBlocks(newer.get(), 0));
+  ASSERT_TRUE(installVcColsTestBlocks(otherVnode.get(), 0));
+
+  ASSERT_NE(acquire(vgId, activeSuid, 8, 7), nullptr);
+  EXPECT_TRUE(stStreamVcColsCacheIsValid(empty.get()));
+  ASSERT_NE(acquire(vgId, activeSuid, 9, 9), nullptr);
+  EXPECT_FALSE(stStreamVcColsCacheIsValid(empty.get()));
+  EXPECT_TRUE(stStreamVcColsCacheIsValid(newer.get()));
+  EXPECT_TRUE(stStreamVcColsCacheIsValid(otherVnode.get()));
+  EXPECT_EQ(acquire(vgId, emptySuid, 7, 7), nullptr);
+  EXPECT_EQ(acquire(vgId, emptySuid, 7, 0), nullptr);
+
+  stStreamVcColsCacheCleanupVg(vgId);
+  // The first lookup with a positive floor must reclaim groups created without one.
+  auto withoutFloor = acquire(vgId, emptySuid, 7, 0);
+  ASSERT_NE(withoutFloor, nullptr);
+  ASSERT_TRUE(installVcColsTestBlocks(withoutFloor.get(), 0));
+  ASSERT_NE(acquire(vgId, activeSuid, 9, 9), nullptr);
+  EXPECT_FALSE(stStreamVcColsCacheIsValid(withoutFloor.get()));
+  EXPECT_TRUE(stStreamVcColsCacheIsValid(otherVnode.get()));
+
+  stStreamVcColsCacheCleanupVg(vgId);
+  stStreamVcColsCacheCleanupVg(otherVgId);
+}
+
+TEST(StreamVcColsCacheTest, BudgetEvictsIdleFingerprintsAndKeepsPinnedEntries) {
+  const int64_t savedSize = tsStreamVcColsCacheSize;
+  tsStreamVcColsCacheSize = 2LL * 1024 * 1024 * 1024;
+  const uint64_t firstFp[2] = {1, 2};
+  const uint64_t secondFp[2] = {3, 4};
+  const uint64_t fillingFp[2] = {5, 6};
+  const uint64_t emptyFp[2] = {7, 8};
+  SStreamVcColsCache *pPinned = stStreamVcColsCacheAcquire(308, 9201, firstFp, 1);
+  SStreamVcColsCache *pIdle = stStreamVcColsCacheAcquire(308, 9201, secondFp, 1);
+  SStreamVcColsCache *pOtherIdle = stStreamVcColsCacheAcquire(308, 9202, firstFp, 2);
+  ASSERT_NE(pPinned, nullptr);
+  ASSERT_NE(pIdle, nullptr);
+  ASSERT_NE(pOtherIdle, nullptr);
+  ASSERT_TRUE(installVcColsTestBlocks(pPinned, 1));
+  ASSERT_TRUE(installVcColsTestBlocks(pIdle, 1));
+  ASSERT_TRUE(installVcColsTestBlocks(pOtherIdle, 1));
+  SStreamVcColsCache *pFilling = stStreamVcColsCacheAcquire(308, 9201, fillingFp, 1);
+  SStreamVcColsCache *pEmpty = stStreamVcColsCacheAcquire(308, 9201, emptyFp, 1);
+  ASSERT_NE(pFilling, nullptr);
+  ASSERT_NE(pEmpty, nullptr);
+  const uint64_t fillingGen = stStreamVcColsCacheGetGeneration(pFilling);
+  ASSERT_TRUE(installVcColsTestBlocks(pEmpty, 0));
+  stStreamVcColsCacheUnref(pIdle);
+  stStreamVcColsCacheUnref(pOtherIdle);
+  stStreamVcColsCacheUnref(pFilling);
+  stStreamVcColsCacheUnref(pEmpty);
+
+  const int64_t bytesBeforeEviction = stStreamVcColsCacheGetTotalBytes();
+  tsStreamVcColsCacheSize = bytesBeforeEviction;
+  ASSERT_TRUE(stStreamVcColsCacheTryReserve(1));
+  EXPECT_LT(stStreamVcColsCacheGetTotalBytes(), bytesBeforeEviction);
+  EXPECT_TRUE(stStreamVcColsCacheIsValid(pPinned));
+  SStreamVcColsCache *pEvicted = stStreamVcColsCacheAcquire(308, 9202, firstFp, 1);
+  ASSERT_NE(pEvicted, nullptr);
+  EXPECT_FALSE(stStreamVcColsCacheIsValid(pEvicted));
+  stStreamVcColsCacheUnref(pEvicted);
+  pFilling = stStreamVcColsCacheAcquire(308, 9201, fillingFp, 1);
+  pEmpty = stStreamVcColsCacheAcquire(308, 9201, emptyFp, 1);
+  ASSERT_NE(pFilling, nullptr);
+  ASSERT_NE(pEmpty, nullptr);
+  EXPECT_EQ(fillingGen, stStreamVcColsCacheGetGeneration(pFilling));
+  EXPECT_TRUE(stStreamVcColsCacheIsValid(pEmpty));
+  stStreamVcColsCacheUnref(pFilling);
+  stStreamVcColsCacheUnref(pEmpty);
+  stStreamVcColsCacheRelease(1);
+  stStreamVcColsCacheUnref(pPinned);
+  stStreamVcColsCacheCleanupVg(308);
   tsStreamVcColsCacheSize = savedSize;
 }
 

@@ -862,15 +862,6 @@ static int32_t vnodeTxnPromoteShadowEntries(SVnode *pVnode, SVnodeTxnEntry *pEnt
         code = metaMarkTableTxnStatus(pVnode->pMeta, uid, 0, META_TXN_NORMAL, -1);
         if (code == 0) {
           vnodeTxnCollectTagCacheSuid(&pCacheSuids, &cacheSuidsLost, pME);
-          // The commit makes the new version visible to other sessions. The
-          // earlier ALTER/CREATE already bumped vtableGen, but a concurrent
-          // reader can have cached the pre-commit (txnOrigVer) columns under
-          // that bumped generation. Bump again so calc-side vc_cols caches
-          // cannot keep serving the stale snapshot after the commit.
-          if (pME->type == TSDB_VIRTUAL_NORMAL_TABLE || pME->type == TSDB_VIRTUAL_CHILD_TABLE ||
-              (pME->type == TSDB_SUPER_TABLE && TABLE_IS_VIRTUAL(pME->flags))) {
-            metaBumpVtableGen(pVnode->pMeta);
-          }
           vInfo("vgId:%d, commit: promoted uid %" PRId64 " (status %d -> NORMAL)", TD_VID(pVnode), uid, pME->txnStatus);
         } else {
           vError("vgId:%d, commit: failed to promote uid %" PRId64 ", code:0x%x", TD_VID(pVnode), uid, code);
@@ -895,6 +886,9 @@ static int32_t vnodeTxnPromoteShadowEntries(SVnode *pVnode, SVnodeTxnEntry *pEnt
           dropReq.suid =
               (pME->type == TSDB_CHILD_TABLE || pME->type == TSDB_VIRTUAL_CHILD_TABLE) ? pME->ctbEntry.suid : 0;
           dropReq.txnId = 0;  // non-txn drop = physical delete
+          dropReq.isVirtual = (pME->type == TSDB_VIRTUAL_CHILD_TABLE || pME->type == TSDB_VIRTUAL_NORMAL_TABLE);
+          vDebug("vgId:%d, inline commit drop uid:%" PRId64 ", type:%d, virtual:%d", TD_VID(pVnode), uid, pME->type,
+                 dropReq.isVirtual);
           code = metaDropTable2(pVnode->pMeta, -1, &dropReq);
         }
         if (code == 0) {
@@ -1025,11 +1019,6 @@ static int32_t vnodeTxnUndoPreAlter(SVnode *pVnode, SVnodeTxnEntry *pEntry, tb_u
              code);
       return code;
     }
-    if (pME != NULL &&
-        (pME->type == TSDB_VIRTUAL_NORMAL_TABLE || pME->type == TSDB_VIRTUAL_CHILD_TABLE ||
-         (pME->type == TSDB_SUPER_TABLE && TABLE_IS_VIRTUAL(pME->flags)))) {
-      metaBumpVtableGen(pVnode->pMeta);
-    }
     vWarn("vgId:%d, rollback: ALTER uid %" PRId64 " old version not found, cleared status (snapshot degraded)",
           TD_VID(pVnode), uid);
     return 0;
@@ -1049,7 +1038,7 @@ static int32_t vnodeTxnUndoPreAlter(SVnode *pVnode, SVnodeTxnEntry *pEntry, tb_u
   if (pME != NULL &&
       (pME->type == TSDB_VIRTUAL_NORMAL_TABLE || pME->type == TSDB_VIRTUAL_CHILD_TABLE ||
        (pME->type == TSDB_SUPER_TABLE && TABLE_IS_VIRTUAL(pME->flags)))) {
-    metaBumpVtableGen(pVnode->pMeta);
+    metaBumpVtableGenForEntry(pVnode->pMeta, pME);
   }
 
   // Chained undo: If the restored entry is a PRE_CREATE from this same txn, the CREATE
@@ -1294,7 +1283,9 @@ static int32_t vnodeTxnFinalizeLazy(SVnode *pVnode, SVnodeTxnEntry *pEntry, int8
   // visible) and a ROLLBACK restores the old version, but neither path re-runs
   // metaHandleEntry2 here (vacuum applies the B+ tree change later). Bump the
   // vtable generation so a calc-side vc_cols cache filled with the pre-finalize
-  // columns is invalidated immediately, without waiting for vacuum.
+  // columns is invalidated immediately, without waiting for vacuum. Finalize is
+  // O(1) by design and has no per-entry context here, so this stays a vnode-wide
+  // bump; the per-entry bumps above already cover the affected super tables.
   metaBumpVtableGen(pVnode->pMeta);
   // Same for the tag filter caches (uid lists, table groups, stable tag filter results): what a tag condition
   // matches changes for every reader now, not when the vacuum reaches each table. The vacuum does no per-table
@@ -1512,13 +1503,6 @@ static int32_t vnodeTxnVacuumOneTxn(SVnode *pVnode, SVnodeTxnEntry *pEntry, int3
           code = metaMarkTableTxnStatus(pVnode->pMeta, uid, 0, META_TXN_NORMAL, -1);
           if (code == 0) {
             // tag filter caches: dropped at finalize (vnodeTxnFinalizeLazy), see there
-            // Promote makes the committed version visible to other sessions;
-            // bump the vtable generation so a calc-side vc_cols cache that was
-            // filled with the pre-commit (txnOrigVer) columns gets invalidated.
-            if (pME->type == TSDB_VIRTUAL_NORMAL_TABLE || pME->type == TSDB_VIRTUAL_CHILD_TABLE ||
-                (pME->type == TSDB_SUPER_TABLE && TABLE_IS_VIRTUAL(pME->flags))) {
-              metaBumpVtableGen(pVnode->pMeta);
-            }
             vDebug("vgId:%d, vacuum-commit: promoted uid %" PRId64 " (status %d -> NORMAL)", TD_VID(pVnode), uid,
                    pME->txnStatus);
           }

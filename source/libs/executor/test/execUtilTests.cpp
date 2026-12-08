@@ -62,6 +62,7 @@
 #include "querynodes.h"
 #include "querytask.h"
 #include "scalar.h"
+#include "storageapi.h"
 #include "stream.h"
 #include "streamMsg.h"
 
@@ -71,6 +72,8 @@
 // leave global-namespace names unmangled, so this only breaks on Windows).
 extern "C" {
 SDmNotifyHandle dmNotifyHdl = {};
+SStreamVcColsCache* sysTableScanAcquireVcColsCache(const SStoreMeta* pMeta, void* pVnode, int32_t vgId, int64_t suid,
+                                                 const uint64_t fingerprint[2], int64_t vtableGen);
 }
 #include "stub.h"
 #include "tcompare.h"
@@ -90,6 +93,32 @@ SDmNotifyHandle dmNotifyHdl = {};
 #endif
 
 namespace {
+
+TEST(VcColsCache, LegacyVnodeGenerationReclaimsOtherSuperTableEmptyResults) {
+  constexpr int32_t vgId = 311;
+  constexpr uint64_t fingerprint[2] = {1, 2};
+  int64_t generation = 7;
+  SStoreMeta meta = {};
+  meta.getVtableGen = +[](void* vnode) { return *static_cast<const int64_t*>(vnode); };
+  using CacheRef = std::unique_ptr<SStreamVcColsCache, decltype(&stStreamVcColsCacheUnref)>;
+  auto acquire = [&](int64_t suid) {
+    return CacheRef(sysTableScanAcquireVcColsCache(&meta, &generation, vgId, suid, fingerprint,
+                                                  meta.getVtableGen(&generation)),
+                    stStreamVcColsCacheUnref);
+  };
+
+  auto old = acquire(9301);
+  ASSERT_NE(nullptr, old);
+  SArray* emptyBlocks = taosArrayInit(1, POINTER_BYTES);
+  ASSERT_NE(nullptr, emptyBlocks);
+  stStreamVcColsCacheCommit(old.get(), emptyBlocks, stStreamVcColsCacheGetGeneration(old.get()), 0);
+  ASSERT_TRUE(stStreamVcColsCacheIsValid(old.get()));
+
+  ++generation;
+  EXPECT_NE(nullptr, acquire(9302));
+  EXPECT_FALSE(stStreamVcColsCacheIsValid(old.get()));
+  stStreamVcColsCacheCleanupVg(vgId);
+}
 
 extern "C" int32_t qTestCommitStateWinTrueForStablePrefix(SOperatorInfo* pOperator);
 

@@ -53,6 +53,7 @@ void *gTdSeam_metaTxnMetaGet = NULL;
 void *gTdSeam_metaTxnMetaUpsert = NULL;
 void *gTdSeam_metaMarkTableTxnStatus = NULL;
 void *gTdSeam_metaBumpVtableGen = NULL;
+void *gTdSeam_metaBumpVtableSuidGen = NULL;
 void *gTdSeam_metaTagFilterCachesClearAll = NULL;
 void *gTdSeam_metaTagFilterCachesClearSuid = NULL;
 void *gTdSeam_metaRLock = NULL;

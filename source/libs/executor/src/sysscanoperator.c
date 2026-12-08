@@ -1737,6 +1737,33 @@ static void sysTableScanDiscardVcColsAccum(SSysTableScanInfo* pInfo) {
   pInfo->vcColsAccumBytes = 0;
 }
 
+// Generation used to validate a cached vc_cols scan. Prefer the per virtual
+// super table generation: a change to another super table living in the same
+// vnode must not invalidate this super table's cached blocks. Storage layers
+// that only expose the vnode-wide counter keep the previous behaviour.
+static int64_t sysTableScanVtableSuidGen(SSysTableScanInfo* pInfo, SStorageAPI* pAPI, int64_t suid) {
+  if (!tsStreamVcColsCache || tsStreamVcColsCacheSize <= 0) {
+    return 0;
+  }
+  if (pAPI->metaFn.getVtableSuidGen != NULL) {
+    return pAPI->metaFn.getVtableSuidGen(pInfo->readHandle.vnode, suid);
+  }
+  return pAPI->metaFn.getVtableGen(pInfo->readHandle.vnode);
+}
+
+#ifndef BUILD_TEST_SEAM
+static
+#endif
+SStreamVcColsCache* sysTableScanAcquireVcColsCache(const SStoreMeta* pMeta, void* pVnode, int32_t vgId, int64_t suid,
+                                                 const uint64_t fingerprint[2], int64_t vtableGen) {
+  int64_t generationFloor = vtableGen;
+  if (pMeta->getVtableSuidGen != NULL) {
+    generationFloor = pMeta->getVtableGenForAll != NULL ? pMeta->getVtableGenForAll(pVnode) : 0;
+  }
+  return stStreamVcColsCacheAcquireChecked(vgId, suid, fingerprint, vtableGen, generationFloor, pVnode,
+                                          pMeta->getRegisteredVtableSuidGen);
+}
+
 // Try to serve one cached vc_cols block for a stream reader, instead of
 // re-walking the vnode meta B-tree on every fetch. Only the full-scan path is
 // cached; the layered ByReqs lookup keeps its own targeted path. The cache is
@@ -1767,7 +1794,7 @@ static SSDataBlock* sysTableScanUserVcColsTryServeFromCache(SOperatorInfo* pOper
   }
 
   bool midServe = pInfo->vcColsServeIdx > 0;
-  int64_t vtableGen = pAPI->metaFn.getVtableGen(pInfo->readHandle.vnode);
+  int64_t vtableGen = sysTableScanVtableSuidGen(pInfo, pAPI, vcColsSuid);
 
   SStreamVcColsCache *pVcColsCache = NULL;
   bool keepPinned = false;  // pVcColsCache is the round pin already held in pInfo
@@ -1778,8 +1805,8 @@ static SSDataBlock* sysTableScanUserVcColsTryServeFromCache(SOperatorInfo* pOper
     pVcColsCache = pInfo->pVcColsServeCache;
     keepPinned = true;
   } else {
-    pVcColsCache = stStreamVcColsCacheAcquire(
-        pTaskInfo->id.vgId, vcColsSuid, pInfo->pSubTableListInfo->mapFingerprint, vtableGen);
+    pVcColsCache = sysTableScanAcquireVcColsCache(&pAPI->metaFn, pInfo->readHandle.vnode, pTaskInfo->id.vgId, vcColsSuid,
+                                                  pInfo->pSubTableListInfo->mapFingerprint, vtableGen);
     if (pVcColsCache == NULL) {
       if (midServe) {
         // The shared cache vanished mid-serve (dynamic disable or reader drop):
@@ -1805,7 +1832,7 @@ static SSDataBlock* sysTableScanUserVcColsTryServeFromCache(SOperatorInfo* pOper
   }
 
   bool finished = false;
-  int32_t code = stStreamVcColsCacheReadBlock(pVcColsCache, pInfo->vcColsServeIdx, pInfo->pRes,
+  int32_t code = stStreamVcColsCacheReadBlock(pVcColsCache, vtableGen, pInfo->vcColsServeIdx, pInfo->pRes,
                                               &pInfo->vcColsServeGen, &finished);
   if (code == TSDB_CODE_NOT_FOUND && !midServe) {
     // No rows have been emitted: a fresh scan is safe on a cache miss. This
@@ -1944,10 +1971,10 @@ static void sysTableScanUserVcColsCommitCache(SSysTableScanInfo* pInfo, SExecTas
     return;
   }
 
-  int64_t vtableGen = pAPI->metaFn.getVtableGen(pInfo->readHandle.vnode);
-  SStreamVcColsCache *pVcColsCache = stStreamVcColsCacheAcquire(
-      pTaskInfo->id.vgId, (int64_t)pInfo->pSubTableListInfo->idInfo.suid,
-      pInfo->pSubTableListInfo->mapFingerprint, vtableGen);
+  int64_t suid = (int64_t)pInfo->pSubTableListInfo->idInfo.suid;
+  int64_t vtableGen = sysTableScanVtableSuidGen(pInfo, pAPI, suid);
+  SStreamVcColsCache *pVcColsCache = sysTableScanAcquireVcColsCache(
+      &pAPI->metaFn, pInfo->readHandle.vnode, pTaskInfo->id.vgId, suid, pInfo->pSubTableListInfo->mapFingerprint, vtableGen);
   if (pVcColsCache == NULL) {
     // The shared cache became unavailable during this scan round (dynamic
     // disable or reader drop): a partially accumulated result would install a
