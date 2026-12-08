@@ -1727,6 +1727,16 @@ TEST_F(VnodeStreamMetaSchemaTest, LastTimestampAlsoIsolatesOrdinarySchemas) {
   EXPECT_EQ(2, opens_);
 }
 
+TEST_F(VnodeStreamMetaSchemaTest, FirstTimestampReturnsStorageReadError) {
+  addTable(101, 0);
+  mockEmptyFirstLastScan();
+  reader_.storageApi.tsdReader.tsdNextFirstLastTsBlock = [](void *, SSDataBlock *, bool *) -> int32_t {
+    return TSDB_CODE_FILE_CORRUPTED;
+  };
+  EXPECT_EQ(TSDB_CODE_FILE_CORRUPTED, pull(STRIGGER_PULL_FIRST_TS));
+  EXPECT_EQ(1, opens_);
+}
+
 // Exercise serialized Reader requests against real WAL segments, including
 // retention between the index and data passes.
 class VnodeStreamWalRecoveryTest : public VnodeStreamSetTableTest {

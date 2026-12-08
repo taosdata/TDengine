@@ -5659,7 +5659,9 @@ static int32_t vnodeProcessStreamFirstTsReq(SVnode* pVnode, SRpcMsg* pMsg, SSTri
 
 end:
   ST_TASK_DLOG("vgId:%d %s get result size:%"PRIzu", ver:%"PRId64, TD_VID(pVnode), __func__, taosArrayGetSize(tsRsp.tsInfo), tsRsp.ver);
-  code = buildTsRsp(&tsRsp, &buf, &size);
+  if (code == TSDB_CODE_SUCCESS) {
+    code = buildTsRsp(&tsRsp, &buf, &size);
+  }
   STREAM_PRINT_LOG_END_WITHID(code, lino);
   sendTriggerPullRsp(pMsg, sStreamReaderInfo, buf, size, code, pRspStats);
   taosArrayDestroy(tsRsp.tsInfo);
