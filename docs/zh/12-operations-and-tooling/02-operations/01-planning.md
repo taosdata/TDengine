@@ -188,6 +188,7 @@ TDengine 的多级存储功能在使用上还具备以下优点。
 |       | Moment       | 6066      | TCP     | 模型服务 |
 |       | Reserved     | 6067-6070 | TCP     | 预留模型服务端口 |
 | CLS   | CLS          | 6059      | HTTP    | Web UI / 许可证服务 |
+|       |              | 6058      | TCP     | P2P（ELS 同步与 SDK 连接） |
 
 ### 仅本机通信的端口
 
