@@ -153,10 +153,11 @@ int32_t taosUnLockFileAt(TdFilePtr pFile, int64_t offset, int64_t length);
 
 int32_t taosUmaskFile(int32_t maskVal);
 
-#ifndef WINDOWS
 // Set permissions through an open file descriptor without changing umask.
+// On Windows there is no fchmod; the call is accepted and returns success so
+// callers can keep a single code path (POSIX mode bits have no ACL equivalent
+// without heavyweight security-descriptor work).
 int32_t taosFchmodFile(TdFilePtr pFile, int32_t mode);
-#endif
 
 int32_t taosStatFile(const char *path, int64_t *size, int64_t *mtime, int64_t *atime);
 /* Returns permission bits only; file-type bits are removed on every platform.

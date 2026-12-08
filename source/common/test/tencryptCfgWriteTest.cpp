@@ -100,7 +100,7 @@ TEST_F(TencryptCfgWriteTest, ConcurrentWritesUseDistinctTemporaryFiles) {
   threads.reserve(kThreads);
 
   for (int32_t t = 0; t < kThreads; ++t) {
-    threads.emplace_back([this, t, &failures, &tolerated, &start]() {
+    threads.emplace_back([this, t, &failures, &tolerated, &start, kPadding, kWritesPerThread]() {
       const std::string payload = std::string(kPadding, static_cast<char>('a' + t)) + std::to_string(t);
       while (!start.load(std::memory_order_acquire)) {
         std::this_thread::yield();

@@ -1158,6 +1158,10 @@ int32_t taosFchmodFile(TdFilePtr pFile, int32_t mode) {
   }
   return 0;
 }
+#else
+// Windows has no fchmod; POSIX permission bits have no direct ACL equivalent.
+// Accept the call and return success so callers keep a single code path.
+int32_t taosFchmodFile(TdFilePtr pFile, int32_t mode) { return 0; }
 #endif
 
 int32_t taosLockFile(TdFilePtr pFile) {
