@@ -2178,8 +2178,8 @@ bool colNeedScan(SOperatorInfo* pOperator, col_id_t colId) {
   return pInfo->vtbScan.scanAllCols || vtbReadColumn(&pInfo->vtbScan, colId);
 }
 
-static int32_t buildExternalWindowOperatorParam(uint16_t downstreamType, SOperatorParam** ppRes, SArray* pWins,
-                                                int32_t idx) {
+static int32_t buildExternalWindowOperatorParam(uint16_t extWinOpType, uint16_t downstreamType,
+                                                SOperatorParam** ppRes, SArray* pWins, int32_t idx) {
   int32_t                       code = TSDB_CODE_SUCCESS;
   int32_t                       lino = 0;
   SExternalWindowOperatorParam* pExtWinOp = NULL;
@@ -2213,7 +2213,7 @@ static int32_t buildExternalWindowOperatorParam(uint16_t downstreamType, SOperat
   }
   QUERY_CHECK_NULL(taosArrayPush((*ppRes)->pChildren, &pDownstreamParam), code, lino, _return, terrno)
 
-  (*ppRes)->opType = QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW;
+  (*ppRes)->opType = extWinOpType;
   (*ppRes)->downstreamIdx = idx;
   (*ppRes)->value = pExtWinOp;
   (*ppRes)->reUse = false;
@@ -2268,7 +2268,8 @@ static int32_t buildMergeOperatorParam(SOperatorInfo* pMergeOpInfo, SOperatorPar
     QUERY_CHECK_NULL(pExtWinOp, code, lino, _return, TSDB_CODE_INVALID_PARA)
     QUERY_CHECK_CONDITION(1 == pExtWinOp->numOfDownstream, code, lino, _return, TSDB_CODE_INVALID_PARA)
     QUERY_CHECK_NULL(pExtWinOp->pDownstream[0], code, lino, _return, TSDB_CODE_INVALID_PARA)
-    code = buildExternalWindowOperatorParam(pExtWinOp->pDownstream[0]->operatorType, &pExternalWinParam, pWins, i);
+    code = buildExternalWindowOperatorParam(pExtWinOp->operatorType, pExtWinOp->pDownstream[0]->operatorType,
+                                            &pExternalWinParam, pWins, i);
     QUERY_CHECK_CODE(code, lino, _return);
     QUERY_CHECK_NULL(taosArrayPush((*ppRes)->pChildren, &pExternalWinParam), code, lino, _return, terrno)
   }
@@ -8174,7 +8175,7 @@ static int32_t buildExternalWindowOperatorParamEx(SDynQueryCtrlOperatorInfo* pIn
   QUERY_CHECK_NULL(taosArrayPush((*ppRes)->pChildren, &pExchangeParam), code, lino, _return, terrno)
   pExchangeParam = NULL;
 
-  (*ppRes)->opType = QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW;
+  (*ppRes)->opType = (pExtWinOperator != NULL) ? pExtWinOperator->operatorType : QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL;
   (*ppRes)->downstreamIdx = idx;
   (*ppRes)->value = pExtWinOp;
   (*ppRes)->reUse = false;
@@ -8229,8 +8230,8 @@ static int32_t buildMergeOperatorParamEx(SDynQueryCtrlOperatorInfo* pInfo, SOper
   for (int32_t i = 0; i < pMergeOp->numOfDownstream; ++i) {
     SOperatorInfo* pExtWin = pMergeOp->pDownstream[i];
     QUERY_CHECK_NULL(pExtWin, code, lino, _return, TSDB_CODE_INVALID_PARA);
-    QUERY_CHECK_CONDITION(QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW == pExtWin->operatorType ||
-                              QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL == pExtWin->operatorType,
+    QUERY_CHECK_CONDITION(QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL == pExtWin->operatorType ||
+                              QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL == pExtWin->operatorType,
                           code, lino, _return, TSDB_CODE_INVALID_PARA);
     SOperatorInfo* pScanOp = pExtWin->numOfDownstream == 1 ? pExtWin->pDownstream[0] : NULL;
     SOperatorInfo* pFedScanOp = findFederatedScanInUnaryBranch(pScanOp);

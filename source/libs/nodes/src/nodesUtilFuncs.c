@@ -1782,7 +1782,6 @@ int32_t nodesMakeNode(ENodeType type, SNode** ppNodeOut) {
     case QUERY_NODE_PHYSICAL_PLAN_TAG_REF_SOURCE:
       code = makeNode(type, sizeof(STagRefSourcePhysiNode), &pNode);
       break;
-    case QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW:
     case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL:
       code = makeNode(type, sizeof(SExternalWindowPhysiNode), &pNode);
@@ -3427,7 +3426,6 @@ void nodesDestroyNode(SNode* pNode) {
     case QUERY_NODE_ALTER_EXT_SOURCE_STMT:
       nodesDestroyList(((SAlterExtSourceStmt*)pNode)->pAlterItems);
       break;
-    case QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW:
     case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL: {
       SExternalWindowPhysiNode* pPhyNode = (SExternalWindowPhysiNode*)pNode;
@@ -5324,7 +5322,6 @@ int32_t nodesValidateCorrelationNode(const SNode* pNode) {
         case QUERY_NODE_PHYSICAL_PLAN_HASH_INTERVAL:
         case QUERY_NODE_PHYSICAL_PLAN_MERGE_INTERVAL:
         case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_INTERVAL:
-        case QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW:
         case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
         case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL:
         case QUERY_NODE_PHYSICAL_PLAN_INTERP_FUNC:

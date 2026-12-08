@@ -1462,6 +1462,7 @@ typedef struct SExternalWindowPhysiNode {
   SNode*           pSubquery;
   bool               broadcastInputReusable;
   bool               broadcastReaderBatch;
+  int32_t            timeRangePushDownTarget;  // Local scan node type, or zero to disable pushdown.
 } SExternalWindowPhysiNode;
 
 typedef struct SWindowFuncPhysiNode {

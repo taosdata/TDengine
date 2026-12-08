@@ -4678,7 +4678,6 @@ static int32_t initTimeRangeTarget(SPhysiNode* pNode, const SCorrelationTimeRang
                                 pInterval->firstDayOfWeek, pInterval->timezone, range);
       return TSDB_CODE_SUCCESS;
     }
-    case QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW:
     case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL:
       ((SExternalWindowPhysiNode*)pNode)->timeRange = range;
@@ -4997,7 +4996,6 @@ static void qVisitPhysicalCorrelationExprs(SPhysiNode* pNode, SCorrelationBindCo
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_EVENT:
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_COUNT:
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_ANOMALY:
-    case QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW:
     case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL: {
       SWindowPhysiNode* pWindow = (SWindowPhysiNode*)pNode;
@@ -5013,8 +5011,7 @@ static void qVisitPhysicalCorrelationExprs(SPhysiNode* pNode, SCorrelationBindCo
         VISIT_EXPR(((SEventWinodwPhysiNode*)pNode)->pEndCond);
       } else if (QUERY_NODE_PHYSICAL_PLAN_MERGE_ANOMALY == nodeType(pNode)) {
         VISIT_EXPRS(((SAnomalyWindowPhysiNode*)pNode)->pAnomalyKeys);
-      } else if (QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW == nodeType(pNode) ||
-                 QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL == nodeType(pNode) ||
+      } else if (QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL == nodeType(pNode) ||
                  QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL == nodeType(pNode)) {
         SExternalWindowPhysiNode* pExternal = (SExternalWindowPhysiNode*)pNode;
         VISIT_EXPR(pExternal->pTimeRange);
@@ -7132,7 +7129,8 @@ char* getStreamOpName(uint16_t opType) {
       return "stream scan";
     case QUERY_NODE_PHYSICAL_PLAN_PROJECT:
       return "project";
-    case QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW:
+    case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL:
       return "external window";
   }
   return "error name";

@@ -1269,6 +1269,17 @@ int32_t getExchangeReaderSourceOpType(const struct SOperatorInfo* pOperator);
 int32_t setTbNameColData(const SSDataBlock* pBlock, SColumnInfoData* pColInfoData, int32_t functionId,
                          const char* name);
 void    freeExchangeGetBasicOperatorParam(void* pParam);
+static inline bool isDetachedScanTimeRangeParam(const SOperatorParam* pParam) {
+  if (pParam == NULL || pParam->reUse || pParam->value == NULL) {
+    return false;
+  }
+  if (pParam->opType != QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN &&
+      pParam->opType != QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN) {
+    return false;
+  }
+  return ((const STableScanOperatorParam*)pParam->value)->paramType == TIME_RANGE_SCAN_PARAM;
+}
+
 int32_t setOperatorParams(struct SOperatorInfo* pOperator,
                           SOperatorParam* pInput,
                           SOperatorParamType type);

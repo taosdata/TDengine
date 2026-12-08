@@ -278,7 +278,7 @@ SELECT count(*) FROM (SELECT * FROM t_base ORDER BY val) STATE_WINDOW(st);
 SELECT count(*) FROM (SELECT * FROM t_base ORDER BY val) EVENT_WINDOW START WITH val >= 30 END WITH val >= 40;
 ## F3e - COUNT_WINDOW 乱序 (expect: error)
 SELECT count(*) FROM (SELECT * FROM t_base ORDER BY val) COUNT_WINDOW(2);
-## F3f - EXTERNAL_WINDOW 乱序 (expect: error)
+## F3f - EXTERNAL_WINDOW 乱序（按时间值归窗）
 SELECT _wstart, _wend, count(*) FROM (SELECT * FROM t_base ORDER BY val) external_window((SELECT ts, endtime FROM t_ext_bounds) w);
 
 ## F6a - INTERVAL ORDER BY t2 (should work)
@@ -291,7 +291,7 @@ SELECT count(*) FROM (SELECT * FROM t_base ORDER BY t2) STATE_WINDOW(st);
 SELECT count(*) FROM (SELECT * FROM t_base ORDER BY t2) EVENT_WINDOW START WITH val >= 30 END WITH val >= 40;
 ## F6e - COUNT_WINDOW ORDER BY t2 (expect: error)
 SELECT count(*) FROM (SELECT * FROM t_base ORDER BY t2) COUNT_WINDOW(2);
-## F6f - EXTERNAL_WINDOW ORDER BY t2 (expect: error)
+## F6f - EXTERNAL_WINDOW ORDER BY t2（按时间值归窗）
 SELECT _wstart, _wend, count(*) FROM (SELECT * FROM t_base ORDER BY t2) external_window((SELECT ts, endtime FROM t_ext_bounds) w);
 
 ## F4a - INTERVAL 重复ts
@@ -309,9 +309,9 @@ SELECT count(*) FROM t_dup COUNT_WINDOW(2);
 SELECT _wstart, _wend, count(*) FROM t_base external_window((SELECT ts, endtime FROM t_ext_bounds) w);
 ## F5b - EXTERNAL_WINDOW 倒序
 SELECT _wstart, _wend, count(*) FROM (SELECT * FROM t_base ORDER BY ts DESC) external_window((SELECT ts, endtime FROM t_ext_bounds) w);
-## F5c - EXTERNAL_WINDOW 乱序 (expect: error)
+## F5c - EXTERNAL_WINDOW 乱序（按时间值归窗）
 SELECT _wstart, _wend, count(*) FROM (SELECT * FROM t_base ORDER BY val) external_window((SELECT ts, endtime FROM t_ext_bounds) w);
-## F5e - EXTERNAL_WINDOW ORDER BY t2 (expect: error)
+## F5e - EXTERNAL_WINDOW ORDER BY t2（按时间值归窗）
 SELECT _wstart, _wend, count(*) FROM (SELECT * FROM t_base ORDER BY t2) external_window((SELECT ts, endtime FROM t_ext_bounds) w);
 ## F5d - EXTERNAL_WINDOW 重复ts
 SELECT _wstart, _wend, count(*) FROM t_dup external_window((SELECT ts, endtime FROM t_ext_bounds) w);

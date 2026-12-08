@@ -1587,7 +1587,6 @@ static void planWalkPhysiCorrelationExprs(SPhysiNode* pNode, FNodeWalker walker,
     }
     case QUERY_NODE_PHYSICAL_PLAN_HASH_INTERVAL:
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_INTERVAL:
-    case QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW:
     case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL: {
       SWindowPhysiNode* pWindow = (SWindowPhysiNode*)pNode;
@@ -1861,7 +1860,6 @@ static int32_t planCollectTimeRangeInitTargets(SCorrelationTemplateNode* pTempla
     case QUERY_NODE_PHYSICAL_PLAN_HASH_INTERVAL:
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_INTERVAL:
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_INTERVAL:
-    case QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW:
     case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL:
       needsInit = pSelect->timeRangeParamDependent;
@@ -2721,8 +2719,7 @@ static void streamSetBroadcastReuse(SPhysiNode* pNode, const SSubplan* pRunner, 
   if (nodeType(pNode) == QUERY_NODE_PHYSICAL_PLAN_HASH_JOIN && ((SHashJoinPhysiNode*)pNode)->multiGroupJoin) {
     multiGroupJoinQualified = true;
   }
-  if (nodeType(pNode) == QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW ||
-      nodeType(pNode) == QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL ||
+  if (nodeType(pNode) == QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL ||
       nodeType(pNode) == QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL) {
     SExternalWindowPhysiNode* pWindow = (SExternalWindowPhysiNode*)pNode;
     pWindow->broadcastInputReusable = false;

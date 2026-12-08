@@ -2014,6 +2014,7 @@ static int32_t physiExternalCopy(const SExternalWindowPhysiNode* pSrc, SExternal
   CLONE_NODE_FIELD(pSubquery);
   COPY_SCALAR_FIELD(broadcastInputReusable);
   COPY_SCALAR_FIELD(broadcastReaderBatch);
+  COPY_SCALAR_FIELD(timeRangePushDownTarget);
   return TSDB_CODE_SUCCESS;
 }
 
@@ -2921,7 +2922,6 @@ int32_t nodesCloneNode(const SNode* pNode, SNode** ppNode) {
     case QUERY_NODE_PHYSICAL_PLAN_HASH_AGG:
       code = physiAggCopy((const SAggPhysiNode*)pNode, (SAggPhysiNode*)pDst);
       break;
-    case QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW:
     case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL:
       code = physiExternalCopy((const SExternalWindowPhysiNode*)pNode, (SExternalWindowPhysiNode*)pDst);

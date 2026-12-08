@@ -5998,7 +5998,8 @@ enum {
   PHY_EXT_CODE_INPUT_MODE,
   PHY_EXT_CODE_WINDOW_CONDITIONS,
   PHY_EXT_CODE_BROADCAST_INPUT_REUSABLE,
-  PHY_EXT_CODE_BROADCAST_READER_BATCH = 20
+  PHY_EXT_CODE_BROADCAST_READER_BATCH = 20,
+  PHY_EXT_CODE_TIME_RANGE_PUSHDOWN_TARGET = 21
 };
 
 static int32_t physiExternalWindowNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
@@ -6061,6 +6062,9 @@ static int32_t physiExternalWindowNodeToMsg(const void* pObj, STlvEncoder* pEnco
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeBool(pEncoder, PHY_EXT_CODE_BROADCAST_READER_BATCH, pNode->broadcastReaderBatch);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->timeRangePushDownTarget != 0) {
+    code = tlvEncodeI32(pEncoder, PHY_EXT_CODE_TIME_RANGE_PUSHDOWN_TARGET, pNode->timeRangePushDownTarget);
   }
   return code;
 }
@@ -6128,6 +6132,9 @@ static int32_t msgToPhysiExternalWindowNode(STlvDecoder* pDecoder, void* pObj) {
         break;
       case PHY_EXT_CODE_BROADCAST_INPUT_REUSABLE:
         code = tlvDecodeBool(pTlv, &pNode->broadcastInputReusable);
+        break;
+      case PHY_EXT_CODE_TIME_RANGE_PUSHDOWN_TARGET:
+        code = tlvDecodeI32(pTlv, &pNode->timeRangePushDownTarget);
         break;
       case PHY_EXT_CODE_BROADCAST_READER_BATCH:
         code = tlvDecodeBool(pTlv, &pNode->broadcastReaderBatch);
@@ -9529,7 +9536,6 @@ static int32_t specificNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_SESSION:
       code = physiSessionWindowNodeToMsg(pObj, pEncoder);
       break;
-    case QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW:
     case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL:
       code = physiExternalWindowNodeToMsg(pObj, pEncoder);
@@ -9794,7 +9800,6 @@ static int32_t msgToSpecificNode(STlvDecoder* pDecoder, void* pObj) {
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_SESSION:
       code = msgToPhysiSessionWindowNode(pDecoder, pObj);
       break;
-    case QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW:
     case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL:
       code = msgToPhysiExternalWindowNode(pDecoder, pObj);

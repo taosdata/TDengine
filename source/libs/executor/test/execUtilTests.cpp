@@ -19006,7 +19006,7 @@ TEST(execUtilTest, externalWindowMergeAlignedBatchDrainsWithoutStreamRuntime) {
     extWin.resWinIdx = -1;
     ASSERT_NE(taosArrayPush(pExtParam->ExtWins, &extWin), nullptr);
   }
-  pGetParam->opType = QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW;
+  pGetParam->opType = QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL;
   pGetParam->value = pExtParam;
   owner.pTaskInfo->pRoot->pOperatorGetParam = pGetParam;
 
@@ -19589,6 +19589,247 @@ _error:
   nodesDestroyNode(reinterpret_cast<SNode *>(pTarget));
   nodesDestroyNode(reinterpret_cast<SNode *>(pColumn));
   return code;
+}
+
+extern "C" int32_t scanTestConsumeExternalWindowRange(SOperatorInfo* op);
+
+SOperatorParam* makeScanTimeRangeParam(ENodeType type, STimeWindow range, bool predecessor) {
+  auto* param = static_cast<SOperatorParam*>(taosMemoryCalloc(1, sizeof(SOperatorParam)));
+  auto* scan = static_cast<STableScanOperatorParam*>(taosMemoryCalloc(1, sizeof(STableScanOperatorParam)));
+  if (!param || !scan) {
+    taosMemoryFree(param);
+    taosMemoryFree(scan);
+    return nullptr;
+  }
+  param->opType = type;
+  param->value = scan;
+  scan->paramType = TIME_RANGE_SCAN_PARAM;
+  scan->window = range;
+  scan->includePredecessor = predecessor;
+  return param;
+}
+
+TEST(ExternalWindowScanRangeTest, ConsumeBeforeReaderAndRetainPredecessor) {
+  SExecTaskInfo task = {};
+  for (auto type : {QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN, QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN}) {
+    for (bool predecessor : {false, true}) {
+      for (bool opened : {false, true}) {
+        STableScanInfo table = {};
+        STableMergeScanInfo merge = {};
+        SOperatorInfo op = {};
+        bool tableScan = type == QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN;
+        STableScanBase& base = tableScan ? table.base : merge.base;
+        op.operatorType = type;
+        op.info = tableScan ? static_cast<void*>(&table) : static_cast<void*>(&merge);
+        op.pTaskInfo = &task;
+        table.scanInfo.numOfAsc = 1;
+        base.cond.order = TSDB_ORDER_ASC;
+        base.cond.type = TIMEWINDOW_RANGE_CONTAINED;
+        base.cond.twindows = {10, 90};  // Static scans initialize cond only.
+        if (opened) base.dataReader = reinterpret_cast<STsdbReader*>(&task);
+        op.pOperatorGetParam = makeScanTimeRangeParam(type, {20, 60}, predecessor);
+        ASSERT_NE(nullptr, op.pOperatorGetParam);
+        ASSERT_EQ(0, scanTestConsumeExternalWindowRange(&op));
+        EXPECT_EQ(nullptr, op.pOperatorGetParam);
+        EXPECT_EQ(opened || (!tableScan && predecessor) ? 10 : 20, base.cond.twindows.skey);
+        EXPECT_EQ(opened ? 90 : 60, base.cond.twindows.ekey);
+        EXPECT_EQ(opened ? 0 : base.cond.twindows.skey, base.orgCond.twindows.skey);
+        EXPECT_EQ(opened ? 0 : base.cond.twindows.ekey, base.orgCond.twindows.ekey);
+        bool external = !opened && tableScan && predecessor;
+        EXPECT_EQ(external, base.cond.mainFirst);
+        EXPECT_EQ(external ? TIMEWINDOW_RANGE_EXTERNAL : TIMEWINDOW_RANGE_CONTAINED, base.cond.type);
+        if (external) {
+          EXPECT_EQ(10, base.cond.extTwindows[0].skey);
+          EXPECT_EQ(19, base.cond.extTwindows[0].ekey);
+        }
+      }
+    }
+  }
+}
+
+TEST(ExternalWindowScanRangeTest, RoutingSlotAllocationFailurePreservesSingleOwner) {
+  for (bool target : {false, true}) {
+    SOperatorInfo op = {};
+    op.operatorType = target ? QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN : QUERY_NODE_PHYSICAL_PLAN_PROJECT;
+    op.numOfDownstream = target ? 0 : 1;
+    SOperatorParam* param = makeScanTimeRangeParam(QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN, {1, 2}, false);
+    ASSERT_NE(nullptr, param);
+    int code;
+    {
+      Stub stub;
+      stub.set(taosMemCalloc, failInterpStoreCalloc);
+      code = setOperatorParams(&op, param, OP_GET_PARAM);
+    }
+    EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY, code);
+    EXPECT_EQ(target ? param : nullptr, op.pOperatorGetParam);
+    freeResetOperatorParams(&op, OP_GET_PARAM, true);
+  }
+  SOperatorInfo leaf = {};
+  leaf.operatorType = QUERY_NODE_PHYSICAL_PLAN_PROJECT;
+  ASSERT_EQ(0, setOperatorParams(&leaf, makeScanTimeRangeParam(QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN, {1, 2}, false),
+                                 OP_GET_PARAM));
+  EXPECT_EQ(nullptr, leaf.pOperatorGetParam);
+  freeResetOperatorParams(&leaf, OP_GET_PARAM, true);
+}
+
+// Keep the production scan preparation and replace only storage reads with test blocks.
+struct ExternalWindowRangeScan {
+  STableScanInfo scan = {};
+  std::vector<ProjectTestInputItem> blocks;
+  size_t cursor = 0;
+  int deliveries = 0;
+
+  ExternalWindowRangeScan() {
+    scan.base.cond.twindows = scan.base.orgCond.twindows = {INT64_MIN, INT64_MAX};
+  }
+  ~ExternalWindowRangeScan() {
+    for (auto& item : blocks) {
+      blockDataDestroy(item.pBlock);
+      taosArrayDestroy(item.pLineage);
+    }
+  }
+  static int32_t next(SOperatorInfo* op, SSDataBlock** out) {
+    auto* self = static_cast<ExternalWindowRangeScan*>(op->info);
+    if (op->pOperatorGetParam != nullptr) {
+      ++self->deliveries;
+      EXPECT_TRUE(isDetachedScanTimeRangeParam(op->pOperatorGetParam));
+    }
+    int code = scanTestConsumeExternalWindowRange(op);
+    *out = self->cursor < self->blocks.size() ? self->blocks[self->cursor++].pBlock : nullptr;
+    return code;
+  }
+  SOperatorInfo* makeOperator(SExecTaskInfo* task) {
+    auto* op = static_cast<SOperatorInfo*>(taosMemoryCalloc(1, sizeof(SOperatorInfo)));
+    if (op != nullptr) {
+      setOperatorInfo(op, "RangeTestScan", QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN, false, OP_NOT_OPENED, this, task);
+      op->fpSet = createOperatorFpSet(optrDummyOpenFn, next, nullptr, nullptr, optrDefaultBufFn, nullptr,
+                                      optrDefaultGetNextExtFn, nullptr);
+      initOperatorCostInfo(op);
+    }
+    return op;
+  }
+};
+
+TEST(ExternalWindowScanRangeTest, InstallOnlyOnOpenAndAgainAfterReset) {
+  enum Scenario { enabled, disabled, emptyWindows };
+  for (auto scenario : {enabled, disabled, emptyWindows}) {
+    SCOPED_TRACE(scenario);
+    ExternalWindowRangeScan input;
+    ExternalWindowFactoryOwner owner;
+    ASSERT_EQ(0, owner.init({}, QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL, "count", false, false, 1, false, false,
+                            false, {}, false, {}, false, false, FILL_MODE_NONE, {}, OPTR_EXEC_MODEL_BATCH));
+    destroyOperator(owner.pTaskInfo->pRoot);
+    owner.pTaskInfo->pRoot = nullptr;
+    auto* scan = input.makeOperator(owner.pTaskInfo);
+    ASSERT_NE(nullptr, scan);
+    owner.pNode->timeRangePushDownTarget = scenario == disabled ? 0 : QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN;
+    auto* runtime = &owner.pTaskInfo->pStreamRuntimeInfo->funcInfo;
+    ASSERT_FALSE(runtime->isMultiGroupCalc);
+    ASSERT_NE(nullptr, runtime->pStreamPesudoFuncVals);
+    ASSERT_EQ(0, createExternalWindowOperator(scan, (SPhysiNode*)owner.pNode, owner.pTaskInfo, &owner.pTaskInfo->pRoot));
+    if (scenario == emptyWindows) {
+      taosArrayClearEx(runtime->pStreamPesudoFuncVals, tDestroySSTriggerCalcParam);
+    }
+    auto* root = owner.pTaskInfo->pRoot;
+    EXPECT_EQ(INT64_MIN, input.scan.base.cond.twindows.skey);
+    EXPECT_EQ(INT64_MAX, input.scan.base.orgCond.twindows.ekey);
+    for (int run = 1; run <= 2; ++run) {
+      if (run == 2) ASSERT_EQ(0, root->fpSet.resetStateFn(root));
+      auto* windows = runtime->pStreamPesudoFuncVals;
+      STimeWindow expected = {INT64_MIN, INT64_MAX};
+      if (scenario == enabled) {
+        expected = {INT64_MAX, INT64_MIN};
+        for (int i = 0; i < taosArrayGetSize(windows); ++i) {
+          auto* win = static_cast<SSTriggerCalcParam*>(taosArrayGet(windows, i));
+          expected.skey = std::min(expected.skey, win->wstart);
+          expected.ekey = std::max(expected.ekey, win->wend);
+        }
+      }
+      ASSERT_EQ(0, root->fpSet._openFn(root));
+      EXPECT_EQ(scenario == enabled ? run : 0, input.deliveries);
+      EXPECT_EQ(expected.skey, input.scan.base.cond.twindows.skey);
+      EXPECT_EQ(expected.ekey, input.scan.base.cond.twindows.ekey);
+      EXPECT_EQ(expected.skey, input.scan.base.orgCond.twindows.skey);
+      EXPECT_EQ(expected.ekey, input.scan.base.orgCond.twindows.ekey);
+    }
+  }
+}
+
+TEST(ExternalWindowScanRangeTest, ForwardOnceAcrossBlockingAndStreamingOperators) {
+  for (bool projectSort : {true, false}) {
+    SCOPED_TRACE(projectSort ? "Project -> Sort" : "Partition -> GroupSort");
+    ExternalWindowRangeScan input;
+    ExternalWindowFactoryOwner owner;
+    ASSERT_EQ(0, owner.init({}, QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL, "count", false, false, 1, false, false,
+                            false, {}, false, {}, false, false, FILL_MODE_NONE, {}, OPTR_EXEC_MODEL_BATCH));
+    auto* task = owner.pTaskInfo;
+    destroyOperator(task->pRoot);
+    task->pRoot = input.makeOperator(task);
+    ASSERT_NE(nullptr, task->pRoot);
+    for (int i = 0; i < 3; ++i) {
+      ProjectTestBlockSpec spec;
+      spec.values = {2, 1};
+      input.blocks.emplace_back();
+      ASSERT_EQ(0, makeProjectTestDataBlock(spec, &input.blocks.back()));
+    }
+    SProjectPhysiNode plan = {};
+    SDataBlockDescNode* desc = nullptr;
+    ASSERT_EQ(0, makeProjectTestDesc(TSDB_DATA_TYPE_INT, 4, &desc));
+    std::unique_ptr<SNode, decltype(&nodesDestroyNode)> ownedDesc((SNode*)desc, nodesDestroyNode);
+    ASSERT_EQ(0, appendProjectTestColumnProjection(&plan));
+    std::unique_ptr<SNodeList, decltype(&nodesDestroyList)> targets(plan.pProjections, nodesDestroyList);
+    auto* col = ((STargetNode*)nodesListGetNode(plan.pProjections, 0))->pExpr;
+    SOrderByExprNode key = {};
+    key.type = QUERY_NODE_ORDER_BY_EXPR;
+    key.order = ORDER_ASC;
+    key.pExpr = col;
+    SListCell orderCell = {nullptr, nullptr, (SNode*)&key};
+    SNodeList keys = {1, &orderCell, &orderCell};
+    SSortPhysiNode sort = {};
+    sort.node.type = projectSort ? QUERY_NODE_PHYSICAL_PLAN_SORT : QUERY_NODE_PHYSICAL_PLAN_GROUP_SORT;
+    sort.node.pOutputDataBlockDesc = desc;
+    sort.pTargets = targets.get();
+    sort.pSortKeys = &keys;
+    SOperatorInfo* sorted = nullptr;
+    int code = projectSort ? createSortOperatorInfo(task->pRoot, &sort, task, &sorted)
+                           : createGroupSortOperatorInfo(task->pRoot, &sort, task, &sorted);
+    ASSERT_EQ(0, code);
+    task->pRoot = sorted;
+    SOperatorInfo* top = nullptr;
+    SPartitionPhysiNode part = {};
+    SListCell groupCell = {nullptr, nullptr, col};
+    SNodeList groups = {1, &groupCell, &groupCell};
+    if (projectSort) {
+      plan.node.type = QUERY_NODE_PHYSICAL_PLAN_PROJECT;
+      plan.node.pOutputDataBlockDesc = desc;
+      ASSERT_EQ(0, createProjectOperatorInfo(sorted, &plan, task, &top));
+    } else {
+      part.node.type = QUERY_NODE_PHYSICAL_PLAN_PARTITION;
+      part.node.pOutputDataBlockDesc = desc;
+      part.pTargets = targets.get();
+      part.pPartitionKeys = &groups;
+      ASSERT_EQ(0, createPartitionOperatorInfo(sorted, &part, task, &top));
+    }
+    task->pRoot = top;
+    auto* param = makeScanTimeRangeParam(QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN, {20, 60}, false);
+    ASSERT_NE(nullptr, param);
+    SSDataBlock* out = nullptr;
+    ASSERT_EQ(0, top->fpSet.getNextExtFn(top, param, &out));
+    int rows = 0;
+    while (out != nullptr) {
+      rows += out->info.rows;
+      ASSERT_EQ(0, top->fpSet.getNextFn(top, &out));
+    }
+    EXPECT_EQ(6, rows);
+    EXPECT_EQ(1, input.deliveries);
+    EXPECT_EQ(3U, input.cursor);
+    EXPECT_EQ(nullptr, top->pDownstreamGetParams[0]);
+    EXPECT_EQ(nullptr, sorted->pDownstreamGetParams[0]);
+    EXPECT_EQ(20, input.scan.base.cond.twindows.skey);
+    EXPECT_EQ(60, input.scan.base.orgCond.twindows.ekey);
+    destroyOperator(task->pRoot);
+    task->pRoot = nullptr;
+  }
 }
 
 int32_t wrapExternalWindowWithInheritedProject(ExternalWindowFactoryOwner *pOwner, bool inheritedMultiGroupJoin,

@@ -1156,7 +1156,7 @@ typedef enum ENodeType {
   QUERY_NODE_PHYSICAL_PLAN_UNUSED_23,
   QUERY_NODE_PHYSICAL_PLAN_WINDOW_FUNC,
   QUERY_NODE_PHYSICAL_PLAN_VIRTUAL_TABLE_SCAN,
-  QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW,
+  QUERY_NODE_PHYSICAL_PLAN_UNUSED_24,
   QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL,
   QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL,
   QUERY_NODE_PHYSICAL_PLAN_STREAM_INSERT,
@@ -5934,6 +5934,7 @@ typedef enum {
 typedef enum {
   DYN_TYPE_SCAN_PARAM = 1,
   NOTIFY_TYPE_SCAN_PARAM,
+  TIME_RANGE_SCAN_PARAM,
 } ETableScanGetParamType;
 
 typedef struct STableScanOperatorParam {
@@ -5953,6 +5954,7 @@ typedef struct STableScanOperatorParam {
   TSKEY    notifyTs;           // notify timestamp
   int8_t   notifyPhase;        // EScanPhase of the source scan
   uint64_t notifyScanGroupId;  // source scan group identity
+  bool     includePredecessor;  // Keep the row before window.skey for bit_duration.
 } STableScanOperatorParam;
 
 typedef struct STagScanOperatorParam {

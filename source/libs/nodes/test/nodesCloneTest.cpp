@@ -138,7 +138,7 @@ TEST(NodesCodeTest, legacyAndCurrentNodesCanShareOneList) {
 }
 
 TEST(NodesCodeTest, currentSharedNamesPreserveNodeIdentity) {
-  for (ENodeType type : {QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW, QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL,
+  for (ENodeType type : {QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL,
                          QUERY_NODE_LOGIC_PLAN_WINDOW_FUNC, QUERY_NODE_PHYSICAL_PLAN_WINDOW_FUNC}) {
     SCOPED_TRACE(type);
     const std::string name = nodesNodeName(type);
@@ -2531,7 +2531,7 @@ TEST(NodesSysScanCharsetTest, emptyCharsetNameRoundTrips) {
 TEST(NodesBroadcastReuseTest, CloneJsonAndTlvRoundTrip) {
   for (bool reusable : {false, true}) {
     SNode* raw = nullptr;
-    ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW, &raw));
+    ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL, &raw));
     std::unique_ptr<SNode, decltype(&nodesDestroyNode)> source(raw, nodesDestroyNode);
     reinterpret_cast<SExternalWindowPhysiNode*>(raw)->broadcastInputReusable = reusable;
     SNode* copy = nullptr;
@@ -2577,7 +2577,7 @@ TEST(NodesBroadcastReuseTest, CloneJsonAndTlvRoundTrip) {
 TEST(NodesBroadcastReuseTest, DimensionBatchCloneJsonAndTlvRoundTrip) {
   for (bool enabled : {false, true}) {
     SNode* raw = nullptr;
-    ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW, &raw));
+    ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL, &raw));
     std::unique_ptr<SNode, decltype(&nodesDestroyNode)> source(raw, nodesDestroyNode);
     auto*                                               window = reinterpret_cast<SExternalWindowPhysiNode*>(raw);
     window->broadcastReaderBatch = enabled;

@@ -1360,7 +1360,8 @@ int32_t doProjectOperation(SOperatorInfo* pOperator, SSDataBlock** pResBlock) {
   detachOperatorRoutingParam(pOperator);
   if (pOperator->numOfDownstream > 0 &&
       pOperator->pDownstreamGetParams != NULL &&
-      pOperator->pDownstreamGetParams[0] != NULL) {
+      pOperator->pDownstreamGetParams[0] != NULL &&
+      !isDetachedScanTimeRangeParam(pOperator->pDownstreamGetParams[0])) {
     pOperator->pDownstreamGetParams[0]->reUse = true;
   }
   blockDataCleanup(pFinalRes);
@@ -2912,7 +2913,7 @@ int32_t projectResolveStreamJoinFilter(SOperatorInfo* pOperator, SStreamJoinFilt
   switch (pDownstream->operatorType) {
     case QUERY_NODE_PHYSICAL_PLAN_PROJECT:
       return projectResolveStreamJoinFilter(pDownstream, pSpec, pEligible);
-    case QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW:
+    case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
       return extWinResolveStreamJoinFilter(pDownstream, pSpec, pEligible);
     default:
       return TSDB_CODE_SUCCESS;
