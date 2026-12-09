@@ -360,6 +360,7 @@ typedef enum EFunctionType {
 
   // internal functions (not user-callable)
   FUNCTION_TYPE_TIMESTAMP_SCALE = 4400,
+  FUNCTION_TYPE_TIMESTAMP_JOIN_KEY,
 
   // FQ-internal functions (not user-callable; used to carry interval metadata
   // through the logic-plan->physical-plan->remote-SQL pipeline)

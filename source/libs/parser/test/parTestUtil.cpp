@@ -349,7 +349,7 @@ class ParserTestBaseImpl {
   }
 
   void doCalculateConstant(SParseContext* pCxt, SQuery* pQuery) {
-    DO_WITH_THROW(calculateConstant, pCxt, pQuery);
+    DO_WITH_THROW(calculateConstant, pCxt, pQuery, nullptr);
     checkQuery(pQuery, PARSER_STAGE_CALC_CONST);
     lastExecMode_ = pQuery->execMode;
     res_.calcConstAst_ = toString(pQuery->pRoot);

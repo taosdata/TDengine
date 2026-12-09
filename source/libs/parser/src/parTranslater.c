@@ -630,7 +630,7 @@ static int32_t  translateTableSubquery(STranslateContext* pCxt, SNode* pNode);
 static int32_t  translateExprSubqueryImpl(STranslateContext* pCxt, SNode* pNode);
 static int32_t  translateQuery(STranslateContext* pCxt, SNode* pNode);
 static EDealRes translateValue(STranslateContext* pCxt, SValueNode* pVal);
-static int32_t  translateQuery(STranslateContext* pCxt, SNode* pNode);
+
 static EDealRes translateFunction(STranslateContext* pCxt, SFunctionNode** pFunc);
 static int32_t  validateSqlWindowFunction(STranslateContext* pCxt, SFunctionNode* pFunc);
 static int32_t  validateNoSqlWindowFunc(STranslateContext* pCxt, SNode* pNode);
@@ -3177,7 +3177,7 @@ static int32_t createColumnsByTempTable(STranslateContext* pCxt, const STableNod
   FOREACH(pNode, pProjectList) {
     PAR_ERR_JRET(nodesMakeNode(QUERY_NODE_COLUMN, (SNode**)&pCol));
     freeCol = true;
-    PAR_ERR_JRET(nodesListStrictAppend(pList, (SNode*)pCol));
+    PAR_ERR_JRET(nodesListAppend(pList, (SNode*)pCol));
     freeCol = false;
 
     SListCell* pCell = pList->pTail;
@@ -5697,15 +5697,16 @@ static bool hasExternalOrVirtualTableInExpr(STranslateContext* pCxt, SNode* pNod
   nodesWalkExpr(pNode, hasExternalOrVirtualTableInExprWalker, &cxt);
   return cxt.found;
 }
-// Create a __timestamp_scale(expr, target_precision) function node.
 // Ownership of pExpr transfers on success; the caller retains it on failure.
-static int32_t createTimestampScaleNode(SNode* pExpr, int8_t targetPrec, SNode** ppOut) {
+static int32_t createTimestampFunc(SNode* pExpr, int8_t precision,
+                                   const char* name, bool useColumnAlias,
+                                   bool checkRange, SNode** ppOut) {
   int32_t code = TSDB_CODE_SUCCESS;
   SFunctionNode* pFunc = NULL;
   code = nodesMakeNode(QUERY_NODE_FUNCTION, (SNode**)&pFunc);
   if (TSDB_CODE_SUCCESS != code) return code;
 
-  snprintf(pFunc->functionName, sizeof(pFunc->functionName), "__timestamp_scale");
+  tstrncpy(pFunc->functionName, name, sizeof(pFunc->functionName));
 
   // Param 1: the timestamp expression
   code = nodesListMakeAppend(&pFunc->pParameterList, pExpr);
@@ -5713,7 +5714,6 @@ static int32_t createTimestampScaleNode(SNode* pExpr, int8_t targetPrec, SNode**
     goto _err;
   }
 
-  // Param 2: target precision constant (TINYINT)
   SValueNode* pPrec = NULL;
   code = nodesMakeNode(QUERY_NODE_VALUE, (SNode**)&pPrec);
   if (TSDB_CODE_SUCCESS != code) {
@@ -5721,7 +5721,7 @@ static int32_t createTimestampScaleNode(SNode* pExpr, int8_t targetPrec, SNode**
   }
   pPrec->node.resType = (SDataType){.type = TSDB_DATA_TYPE_TINYINT,
                                     .bytes = tDataTypes[TSDB_DATA_TYPE_TINYINT].bytes};
-  code = nodesSetValueNodeValue(pPrec, &targetPrec);
+  code = nodesSetValueNodeValue(pPrec, &precision);
   if (TSDB_CODE_SUCCESS != code) {
     nodesDestroyNode((SNode*)pPrec);
     goto _err;
@@ -5730,6 +5730,13 @@ static int32_t createTimestampScaleNode(SNode* pExpr, int8_t targetPrec, SNode**
   code = nodesListStrictAppend(pFunc->pParameterList, (SNode*)pPrec);
   if (TSDB_CODE_SUCCESS != code) {
     goto _err;
+  }
+  if (checkRange) {
+    SValueNode* pCheck = NULL;
+    code = nodesMakeValueNodeFromBool(true, &pCheck);
+    if (TSDB_CODE_SUCCESS != code) goto _err;
+    code = nodesListStrictAppend(pFunc->pParameterList, (SNode*)pCheck);
+    if (TSDB_CODE_SUCCESS != code) goto _err;
   }
 
   // Resolve the function (sets funcId, funcType, resType via translateFunc)
@@ -5740,11 +5747,12 @@ static int32_t createTimestampScaleNode(SNode* pExpr, int8_t targetPrec, SNode**
 
   // Set aliasName so that the physical plan's slot-hash can identify this expression.
   // Use the inner expression's aliasName (if column) prefixed to ensure uniqueness.
-  if (QUERY_NODE_COLUMN == nodeType(pExpr)) {
+  if (useColumnAlias && QUERY_NODE_COLUMN == nodeType(pExpr)) {
     snprintf(pFunc->node.aliasName, sizeof(pFunc->node.aliasName), "__ts_scale_%s",
              ((SColumnNode*)pExpr)->colName);
   } else {
-    snprintf(pFunc->node.aliasName, sizeof(pFunc->node.aliasName), "__ts_scale_%p", pExpr);
+    snprintf(pFunc->node.aliasName, sizeof(pFunc->node.aliasName),
+             "%s_%p", name, pExpr);
   }
   snprintf(pFunc->node.userAlias, sizeof(pFunc->node.userAlias), "%s", pFunc->node.aliasName);
 
@@ -5760,6 +5768,241 @@ _err:
   return code;
 }
 
+int32_t createTimestampScaleNode(SNode* pExpr, int8_t precision,
+                                 SNode** ppOut) {
+  return createTimestampFunc(pExpr, precision, "__timestamp_scale", true,
+                             false, ppOut);
+}
+
+int32_t createTimestampJoinKey(SNode** ppKey) {
+  int8_t precision = ((SExprNode*)*ppKey)->resType.precision;
+  return createTimestampFunc(*ppKey, precision, "__timestamp_join_key", false,
+                             false, ppKey);
+}
+
+static SListCell* timestampSetScaleInput(SNode* expr) {
+  if (expr == NULL || nodeType(expr) != QUERY_NODE_FUNCTION) return NULL;
+  SFunctionNode* func = (SFunctionNode*)expr;
+  if (func->funcType != FUNCTION_TYPE_TIMESTAMP_SCALE ||
+      LIST_LENGTH(func->pParameterList) != 3) return NULL;
+  return func->pParameterList->pHead;
+}
+
+static void setTimestampKeyColumn(SColumnNode* column, SDataType keyType) {
+  column->node.resType = keyType;
+  column->isPrimTs = false;
+  column->colId = 0;
+}
+
+typedef struct {
+  const SColumnNode* column;
+  const SDataType*   keyType;
+  bool               safe;
+} STimestampKeyFilter;
+
+static bool isTimestampKeyRef(SNode* node, const SColumnNode* key) {
+  if (node == NULL || nodeType(node) != QUERY_NODE_COLUMN) return false;
+  const SColumnNode* col = (const SColumnNode*)node;
+  return strcmp(col->tableAlias, key->tableAlias) == 0 &&
+         strcmp(col->colName, key->colName) == 0;
+}
+
+static EDealRes visitTimestampKeyFilter(SNode* node, void* param) {
+  STimestampKeyFilter* filter = param;
+  if (nodeType(node) == QUERY_NODE_OPERATOR) {
+    SOperatorNode* op = (SOperatorNode*)node;
+    if ((op->opType == OP_TYPE_IS_NULL || op->opType == OP_TYPE_IS_NOT_NULL) &&
+        isTimestampKeyRef(op->pLeft, filter->column)) {
+      if (filter->keyType != NULL) {
+        setTimestampKeyColumn((SColumnNode*)op->pLeft, *filter->keyType);
+      }
+      return DEAL_RES_IGNORE_CHILD;
+    }
+  }
+  if (isTimestampKeyRef(node, filter->column)) {
+    filter->safe = false;
+    return DEAL_RES_END;
+  }
+  return DEAL_RES_CONTINUE;
+}
+
+static void rewriteTimestampKeyOrder(SNodeList* orders,
+                                      STimestampKeyFilter* filter) {
+  SNode* node = NULL;
+  FOREACH(node, orders) {
+    SNode* key = ((SOrderByExprNode*)node)->pExpr;
+    if (isTimestampKeyRef(key, filter->column)) {
+      if (filter->keyType) {
+        setTimestampKeyColumn((SColumnNode*)key, *filter->keyType);
+      }
+    } else {
+      nodesWalkExpr(key, visitTimestampKeyFilter, filter);
+    }
+  }
+}
+
+static SNode* timestampKeyDerivedInput(SNode* query, SNode* projection,
+                                       int32_t* index) {
+  if (projection == NULL || nodeType(query) != QUERY_NODE_SELECT_STMT ||
+      nodeType(projection) != QUERY_NODE_COLUMN) return NULL;
+  SSelectStmt* select = (SSelectStmt*)query;
+  if (LIST_LENGTH(select->pProjectionList) != 1 || !select->pFromTable ||
+      nodeType(select->pFromTable) != QUERY_NODE_TEMP_TABLE ||
+      select->pGroupByList || select->pPartitionByList || select->pWindow ||
+      select->pHaving || select->pSlimit || select->pSubQueries) {
+    return NULL;
+  }
+
+  SNode* input = ((STempTableNode*)select->pFromTable)->pSubquery;
+  if (input == NULL) return NULL;
+  const SColumnNode* column = (const SColumnNode*)projection;
+  STimestampKeyFilter filter = {.column = column, .safe = true};
+  nodesWalkExpr(select->pWhere, visitTimestampKeyFilter, &filter);
+  rewriteTimestampKeyOrder(select->pOrderByList, &filter);
+  if (!filter.safe) return NULL;
+
+  SNodeList* projects = getProjectList(input);
+  int32_t pos = 0;
+  SNode* node = NULL;
+  FOREACH(node, projects) {
+    const SExprNode* expr = (const SExprNode*)node;
+    if (IS_TIMESTAMP_TYPE(expr->resType.type) &&
+        strcmp(expr->aliasName, column->colName) == 0) {
+      *index = pos;
+      return input;
+    }
+    ++pos;
+  }
+  return NULL;
+}
+
+static bool timestampSetHasUpscale(SNode* query, int32_t index) {
+  if (query == NULL) return false;
+  if (nodeType(query) == QUERY_NODE_SET_OPERATOR) {
+    SSetOperator* set = (SSetOperator*)query;
+    for (int32_t i = 0; i < setOperatorChildCount(set); ++i) {
+      if (timestampSetHasUpscale(setOperatorChildAt(set, i), index)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  SNodeList* projects = getProjectList(query);
+  SNode* projection = nodesListGetNode(projects, index);
+  SNode* input = timestampKeyDerivedInput(query, projection, &index);
+  return timestampSetScaleInput(projection) != NULL ||
+         (input != NULL && timestampSetHasUpscale(input, index));
+}
+
+static bool timestampSetKeyCanPushDown(SNode* query, int32_t index) {
+  SNode* projection = nodesListGetNode(getProjectList(query), index);
+  if (nodeType(query) == QUERY_NODE_SET_OPERATOR) {
+    SSetOperator* set = (SSetOperator*)query;
+    STimestampKeyFilter filter = {.column = (SColumnNode*)projection,
+                                  .safe = true};
+    rewriteTimestampKeyOrder(set->pOrderByList, &filter);
+    if (!filter.safe) return false;
+
+    for (int32_t i = 0; i < setOperatorChildCount(set); ++i) {
+      if (!timestampSetKeyCanPushDown(setOperatorChildAt(set, i), index)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  SNode* input = timestampKeyDerivedInput(query, projection, &index);
+  return input == NULL || !timestampSetHasUpscale(input, index) ||
+         timestampSetKeyCanPushDown(input, index);
+}
+
+static int32_t wrapSetQuery(SNode** ppQuery, bool translated);
+
+static int32_t encodeTimestampKeyProjection(SListCell* cell) {
+  SExprNode* expr = (SExprNode*)cell->pNode;
+  // Nested set operators can add more than one precision conversion.
+  SListCell* source = NULL;
+  SNode* value = cell->pNode;
+  for (SListCell* arg = timestampSetScaleInput(value); arg != NULL;
+       arg = timestampSetScaleInput(value)) {
+    source = arg;
+    value = arg->pNode;
+  }
+  PAR_ERR_RET(createTimestampJoinKey(&value));
+  SExprNode* key = (SExprNode*)value;
+  tstrncpy(key->aliasName, expr->aliasName, sizeof(key->aliasName));
+  tstrncpy(key->userAlias, expr->userAlias, sizeof(key->userAlias));
+  if (source != NULL) {
+    source->pNode = NULL;
+    nodesDestroyNode(cell->pNode);
+  }
+  cell->pNode = value;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t encodeTimestampSetProjection(SNode* query, int32_t index,
+                                            SDataType keyType) {
+  if (query == NULL) return TSDB_CODE_PAR_INTERNAL_ERROR;
+  SNodeList* projections = getProjectList(query);
+  SListCell* cell = nodesListGetCell(projections, index);
+  if (cell == NULL || cell->pNode == NULL) {
+    return TSDB_CODE_PAR_INTERNAL_ERROR;
+  }
+  if (nodeType(query) == QUERY_NODE_SET_OPERATOR) {
+    SSetOperator* set = (SSetOperator*)query;
+    SColumnNode* column = (SColumnNode*)cell->pNode;
+    for (int32_t i = 0; i < setOperatorChildCount(set); ++i) {
+      PAR_ERR_RET(encodeTimestampSetProjection(setOperatorChildAt(set, i),
+                                               index, keyType));
+    }
+    STimestampKeyFilter filter = {.column = column, .keyType = &keyType,
+                                  .safe = true};
+    rewriteTimestampKeyOrder(set->pOrderByList, &filter);
+    setTimestampKeyColumn(column, keyType);
+    set->timeLineResMode = TIME_LINE_NONE;
+    set->timeLineFromOrderBy = false;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SNode* input = timestampKeyDerivedInput(query, cell->pNode, &index);
+  if (input == NULL || !timestampSetHasUpscale(input, index)) {
+    return encodeTimestampKeyProjection(cell);
+  }
+
+  // Only cross a projection that forwards the set column unchanged.
+  PAR_ERR_RET(encodeTimestampSetProjection(input, index, keyType));
+  SColumnNode* column = (SColumnNode*)cell->pNode;
+  setTimestampKeyColumn(column, keyType);
+  SSelectStmt* select = (SSelectStmt*)query;
+  STimestampKeyFilter filter = {.column = column, .keyType = &keyType,
+                                .safe = true};
+  nodesWalkExpr(select->pWhere, visitTimestampKeyFilter, &filter);
+  rewriteTimestampKeyOrder(select->pOrderByList, &filter);
+  select->timeLineCurMode = TIME_LINE_NONE;
+  select->timeLineResMode = TIME_LINE_NONE;
+  select->timeLineFromOrderBy = false;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t encodeTimestampMembershipQuery(SNode** ppQuery,
+                                              SDataType keyType) {
+  if (timestampSetKeyCanPushDown(*ppQuery, 0)) {
+    return encodeTimestampSetProjection(*ppQuery, 0, keyType);
+  }
+
+  // Evaluate the sort expression and limit on the original set columns.
+  if (nodeType(*ppQuery) == QUERY_NODE_SET_OPERATOR) {
+    const SSetOperator* set = (const SSetOperator*)*ppQuery;
+    PAR_ERR_RET(wrapSetQuery(ppQuery, true));
+    SSelectStmt* select = (SSelectStmt*)*ppQuery;
+    select->subQType = set->subQType;
+    select->timeLineCurMode = TIME_LINE_NONE;
+    select->timeLineResMode = TIME_LINE_NONE;
+  }
+  return encodeTimestampKeyProjection(getProjectList(*ppQuery)->pHead);
+}
+
+// Keep subquery membership keys exact even outside the finer timestamp range.
 static int32_t insertTimestampScaleForInOperator(STranslateContext* pCxt, SOperatorNode* pOp) {
   SExprNode* pLeft = (SExprNode*)pOp->pLeft;
   if (pLeft->resType.type != TSDB_DATA_TYPE_TIMESTAMP) return TSDB_CODE_SUCCESS;
@@ -5775,12 +6018,24 @@ static int32_t insertTimestampScaleForInOperator(STranslateContext* pCxt, SOpera
       }
     }
   } else {
-    SExprNode* pRight = (SExprNode*)pOp->pRight;
-    needKey = pRight->resType.type == TSDB_DATA_TYPE_TIMESTAMP &&
-              pRight->resType.precision != pLeft->resType.precision;
-    if (needKey && QUERY_NODE_REMOTE_VALUE_LIST == nodeType(pOp->pRight)) {
-      ((SRemoteValueListNode*)pOp->pRight)->flag |= VALUELIST_FLAG_TIMESTAMP_KEY;
+    SExprNode* right = (SExprNode*)pOp->pRight;
+    if (right->resType.type != TSDB_DATA_TYPE_TIMESTAMP) {
+      return TSDB_CODE_SUCCESS;
     }
+    if (nodeType(right) != QUERY_NODE_REMOTE_VALUE_LIST) {
+      pOp->flag |= OPERATOR_FLAG_TIMESTAMP_COMPARE;
+      return TSDB_CODE_SUCCESS;
+    }
+    int32_t index = ((SRemoteValueListNode*)right)->subQIdx;
+    SListCell* query = nodesListGetCell(pCxt->pSubQueries, index);
+    if (query == NULL || query->pNode == NULL) {
+      return TSDB_CODE_PAR_INTERNAL_ERROR;
+    }
+    if (right->resType.precision == pLeft->resType.precision &&
+        !timestampSetHasUpscale(query->pNode, 0)) return TSDB_CODE_SUCCESS;
+    PAR_ERR_RET(createTimestampJoinKey(&pOp->pLeft));
+    right->resType = ((SExprNode*)pOp->pLeft)->resType;
+    PAR_ERR_RET(encodeTimestampMembershipQuery(&query->pNode, right->resType));
   }
   if (needKey) pOp->flag |= OPERATOR_FLAG_TIMESTAMP_COMPARE;
   return TSDB_CODE_SUCCESS;
@@ -5809,6 +6064,28 @@ static int32_t insertTimestampScaleForOperator(STranslateContext* pCxt, SOperato
   // Precisions must differ - if they match, nothing to scale.
   if (pLeft->resType.precision == pRight->resType.precision) {
     return TSDB_CODE_SUCCESS;
+  }
+
+  // Quantified comparisons carry empty-set and NULL state on the remote row.
+  if (nodeType(pRight) == QUERY_NODE_REMOTE_ROW) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if ((nodesExprHasColumn(pOp->pLeft) || nodesExprHasCorrelation(pOp->pLeft) ||
+       nodeType(pOp->pLeft) == QUERY_NODE_REMOTE_VALUE) &&
+      (nodesExprHasColumn(pOp->pRight) ||
+       nodesExprHasCorrelation(pOp->pRight) ||
+       nodeType(pOp->pRight) == QUERY_NODE_REMOTE_VALUE)) {
+    if (pCxt->inJoinOnCond) {
+      // Select temporal time keys before normalizing other JOIN comparisons.
+      return TSDB_CODE_SUCCESS;
+    }
+    if (pCxt->currClause == SQL_CLAUSE_SELECT) {
+      // Scalar comparisons can use the original timestamp precisions.
+      return TSDB_CODE_SUCCESS;
+    }
+    PAR_ERR_RET(createTimestampJoinKey(&pOp->pLeft));
+    return createTimestampJoinKey(&pOp->pRight);
   }
 
   bool needsExplicitScaleLeft  = hasExternalOrVirtualTableInExpr(pCxt, pOp->pLeft);
@@ -5856,6 +6133,22 @@ static int32_t translateXnodeBlobFilterOperator(SOperatorNode* pOp, bool* pHandl
   return *pHandled ? scalarGetCompOperatorResultType(pOp) : TSDB_CODE_SUCCESS;
 }
 
+static int32_t alignTimestampDuration(STranslateContext* pCxt, SExprNode* ts,
+                                      SNode* duration) {
+  if (ts && IS_TIMESTAMP_TYPE(ts->resType.type) && duration &&
+      nodeType(duration) == QUERY_NODE_VALUE) {
+    SValueNode* value = (SValueNode*)duration;
+    if (IS_DURATION_VAL(value->flag) && value->literal &&
+        value->node.resType.precision != ts->resType.precision) {
+      value->node.resType.precision = ts->resType.precision;
+      if (translateDurationValue(pCxt, value) == DEAL_RES_ERROR) {
+        return pCxt->errCode;
+      }
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static EDealRes translateOperator(STranslateContext* pCxt, SOperatorNode* pOp) {
   int32_t code = TSDB_CODE_SUCCESS;
   if (isMultiResFunc(pOp->pLeft)) {
@@ -5869,6 +6162,17 @@ static EDealRes translateOperator(STranslateContext* pCxt, SOperatorNode* pOp) {
 
   if (E_SUB_QUERY_NOT_SET != pCxt->expSubQueryType && E_SUB_QUERY_SCALAR != pCxt->expSubQueryType && E_SUB_QUERY_TABLE != pCxt->expSubQueryType) {
     code = rewriteExprSubQuery(pCxt, pOp);
+  }
+
+  if (code == TSDB_CODE_SUCCESS &&
+      (pOp->opType == OP_TYPE_ADD || pOp->opType == OP_TYPE_SUB)) {
+    SExprNode* right = (SExprNode*)pOp->pRight;
+    if (pOp->opType == OP_TYPE_ADD && right &&
+        IS_TIMESTAMP_TYPE(right->resType.type)) {
+      code = alignTimestampDuration(pCxt, right, pOp->pLeft);
+    } else {
+      code = alignTimestampDuration(pCxt, (SExprNode*)pOp->pLeft, pOp->pRight);
+    }
   }
 
   if (TSDB_CODE_SUCCESS == code) {
@@ -5885,7 +6189,8 @@ static EDealRes translateOperator(STranslateContext* pCxt, SOperatorNode* pOp) {
   }
 
   if (TSDB_CODE_SUCCESS != code) {
-    if (pCxt->inJoinOnCond && TSDB_CODE_BLOB_OP_NOT_SUPPORTED == code && OP_TYPE_EQUAL == pOp->opType) {
+    if (pCxt->inJoinOnCond && TSDB_CODE_BLOB_OP_NOT_SUPPORTED == code &&
+        OP_TYPE_EQUAL == pOp->opType) {
       pCxt->errCode = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_NOT_SUPPORT_JOIN,
                                               "Not supported join since 'Hash Join does not support JSON, BLOB or "
                                               "MEDIUMBLOB as equality key'");
@@ -6155,6 +6460,14 @@ static int32_t getFuncInfo(STranslateContext* pCxt, SFunctionNode* pFunc) {
   pFunc->dual = pCxt->dual;
   if (!IS_DECIMAL_TYPE(pFunc->node.resType.type))
     pFunc->node.resType.precision = getPrecisionFromCurrStmt(pCxt->pCurrStmt, TSDB_TIME_PRECISION_MILLI);
+  if (0 == strcasecmp(pFunc->functionName, "timetruncate")) {
+    SExprNode* ts = (SExprNode*)nodesListGetNode(pFunc->pParameterList, 0);
+    SNode* unit = nodesListGetNode(pFunc->pParameterList, 1);
+    if (ts && IS_TIMESTAMP_TYPE(ts->resType.type)) {
+      pFunc->node.resType.precision = ts->resType.precision;
+      PAR_ERR_RET(alignTimestampDuration(pCxt, ts, unit));
+    }
+  }
   int32_t code = fmGetFuncInfo(pFunc, pCxt->msgBuf.buf, pCxt->msgBuf.len);
   if (code == TSDB_CODE_SUCCESS && fmIsMySqlTimeFunc(pFunc->funcType)) {
     bool currentTimeFunc = pFunc->funcType == FUNCTION_TYPE_MYSQL_CURDATE ||
@@ -8592,7 +8905,10 @@ _return:
 }
 
 static EDealRes translateFunction(STranslateContext* pCxt, SFunctionNode** pFunc) {
-  if (0 == strcasecmp((*pFunc)->functionName, "_stream_derivative_factor") ||
+  if (0 == strcasecmp((*pFunc)->functionName, "__timestamp_join_key") ||
+      (0 == strcasecmp((*pFunc)->functionName, "__timestamp_scale") &&
+       LIST_LENGTH((*pFunc)->pParameterList) > 2) ||
+      0 == strcasecmp((*pFunc)->functionName, "_stream_derivative_factor") ||
       0 == strcasecmp((*pFunc)->functionName, "_stream_derivative")) {
     return generateDealNodeErrMsg(pCxt, TSDB_CODE_PAR_NOT_ALLOWED_FUNC, (*pFunc)->functionName);
   }
@@ -11312,45 +11628,20 @@ static bool isTemporalJoinInput(SNode* pTable) {
   }
 }
 
-// A WINDOW_OFFSET may not be finer than the join's time precision.
-static int32_t checkWindowJoinOffsetUnits(STranslateContext* pCxt,
-                                          SJoinTableNode* pJoinTable,
-                                          uint8_t winPrec) {
-  SWindowOffsetNode* pWinOffset =
-      (SWindowOffsetNode*)pJoinTable->pWindowOffset;
-  SValueNode* pStart = (SValueNode*)pWinOffset->pStartOffset;
-  SValueNode* pEnd = (SValueNode*)pWinOffset->pEndOffset;
-  switch (winPrec) {
-    case TSDB_TIME_PRECISION_MILLI:
-      if (TIME_UNIT_NANOSECOND == pStart->unit ||
-          TIME_UNIT_MICROSECOND == pStart->unit) {
-        return generateSyntaxErrMsg(&pCxt->msgBuf,
-                                    TSDB_CODE_PAR_INVALID_WIN_OFFSET_UNIT,
-                                    pStart->unit);
-      }
-      if (TIME_UNIT_NANOSECOND == pEnd->unit ||
-          TIME_UNIT_MICROSECOND == pEnd->unit) {
-        return generateSyntaxErrMsg(&pCxt->msgBuf,
-                                    TSDB_CODE_PAR_INVALID_WIN_OFFSET_UNIT,
-                                    pEnd->unit);
-      }
-      break;
-    case TSDB_TIME_PRECISION_MICRO:
-      if (TIME_UNIT_NANOSECOND == pStart->unit) {
-        return generateSyntaxErrMsg(&pCxt->msgBuf,
-                                    TSDB_CODE_PAR_INVALID_WIN_OFFSET_UNIT,
-                                    pStart->unit);
-      }
-      if (TIME_UNIT_NANOSECOND == pEnd->unit) {
-        return generateSyntaxErrMsg(&pCxt->msgBuf,
-                                    TSDB_CODE_PAR_INVALID_WIN_OFFSET_UNIT,
-                                    pEnd->unit);
-      }
-      break;
+static uint8_t minJoinTimePrecision(const SNode* pTable) {
+  switch (nodeType(pTable)) {
+    case QUERY_NODE_REAL_TABLE:
+    case QUERY_NODE_VIRTUAL_TABLE:
+      return ((const STableNode*)pTable)->precision;
+    case QUERY_NODE_JOIN_TABLE: {
+      const SJoinTableNode* pJoin = (const SJoinTableNode*)pTable;
+      uint8_t left = minJoinTimePrecision(pJoin->pLeft);
+      uint8_t right = minJoinTimePrecision(pJoin->pRight);
+      return TMIN(left, right);
+    }
     default:
-      break;
+      return TSDB_TIME_PRECISION_MILLI;
   }
-  return TSDB_CODE_SUCCESS;
 }
 
 static int32_t checkJoinTable(STranslateContext* pCxt, SJoinTableNode* pJoinTable) {
@@ -11364,8 +11655,8 @@ static int32_t checkJoinTable(STranslateContext* pCxt, SJoinTableNode* pJoinTabl
         "JOIN requires an ON clause; use CROSS JOIN for an unconditional join");
   }
 
-  bool temporalJoin = IS_ASOF_JOIN(pJoinTable->subType) ||
-                      IS_WINDOW_JOIN(pJoinTable->subType);
+  bool windowJoin = IS_WINDOW_JOIN(pJoinTable->subType);
+  bool temporalJoin = IS_ASOF_JOIN(pJoinTable->subType) || windowJoin;
 
   if (temporalJoin && (!isTemporalJoinInput(pJoinTable->pLeft) ||
                        !isTemporalJoinInput(pJoinTable->pRight))) {
@@ -11376,8 +11667,8 @@ static int32_t checkJoinTable(STranslateContext* pCxt, SJoinTableNode* pJoinTabl
 
   bool hasJoinInput = getBothJoinContais(pJoinTable->pLeft,
                                         pJoinTable->pRight);
-  // Default JOIN time keys and their precision are selected by the planner.
-  // Explicit keys remain bound to their public inputs here.
+  // Default keys for nested JOIN inputs and their window offsets are resolved
+  // by the planner once it has selected the time keys.
   if (temporalJoin && (!hasJoinInput || NULL != pJoinTable->pWindowTime)) {
     SJoinTimeInput leftInput = {0};
     SJoinTimeInput rightInput = {0};
@@ -11401,23 +11692,11 @@ static int32_t checkJoinTable(STranslateContext* pCxt, SJoinTableNode* pJoinTabl
     if (TSDB_CODE_SUCCESS != code) {
       return code;
     }
-    bool isFederated = tableHasExternalTable(pJoinTable->pLeft) ||
-                       tableHasExternalTable(pJoinTable->pRight);
-    if (IS_WINDOW_JOIN(pJoinTable->subType)) {
-      uint8_t leftPrec = leftInput.precision;
-      uint8_t rightPrec = rightInput.precision;
-      if (leftPrec != rightPrec && !isFederated) {
-        return generateSyntaxErrMsgExt(
-            &pCxt->msgBuf, TSDB_CODE_PAR_NOT_SUPPORT_JOIN,
-            "Only support WINDOW join between tables with same precision");
-      }
-
-      uint8_t winPrec = isFederated ? TMAX(leftPrec, rightPrec) : leftPrec;
-      int32_t offsetCode =
-          checkWindowJoinOffsetUnits(pCxt, pJoinTable, winPrec);
-      if (TSDB_CODE_SUCCESS != offsetCode) {
-        return offsetCode;
-      }
+    uint8_t targetPrec = TMAX(leftInput.precision, rightInput.precision);
+    if (windowJoin) {
+      PAR_ERR_RET(translateWindowJoinOffset(
+          (SWindowOffsetNode*)pJoinTable->pWindowOffset, targetPrec,
+          &pCxt->msgBuf));
     }
 
     code = addPrimJoinEqCond(&pJoinTable->addPrimCond, &leftInput,
@@ -11426,26 +11705,16 @@ static int32_t checkJoinTable(STranslateContext* pCxt, SJoinTableNode* pJoinTabl
     if (TSDB_CODE_SUCCESS != code) {
       return code;
     }
-
-    if (isFederated && IS_WINDOW_JOIN(pJoinTable->subType)) {
-      uint8_t leftPrec = leftInput.precision;
-      uint8_t rightPrec = rightInput.precision;
-      if (leftPrec != rightPrec) {
-        int8_t targetPrec = (int8_t)TMAX(leftPrec, rightPrec);
-        SOperatorNode* pOp = (SOperatorNode*)pJoinTable->addPrimCond;
-        if (leftPrec < (uint8_t)targetPrec) {
-          code = createTimestampScaleNode(pOp->pLeft, targetPrec, &pOp->pLeft);
-          if (TSDB_CODE_SUCCESS != code) return code;
-        }
-        if (rightPrec < (uint8_t)targetPrec) {
-          code = createTimestampScaleNode(pOp->pRight, targetPrec, &pOp->pRight);
-          if (TSDB_CODE_SUCCESS != code) return code;
-        }
-      }
-    }
+  } else if (windowJoin) {
+    // Reject overflow even when an empty result skips time key selection.
+    uint8_t left = minJoinTimePrecision(pJoinTable->pLeft);
+    uint8_t right = minJoinTimePrecision(pJoinTable->pRight);
+    PAR_ERR_RET(validateWindowJoinOffset(
+        (SWindowOffsetNode*)pJoinTable->pWindowOffset, TMAX(left, right),
+        false, &pCxt->msgBuf));
   }
 
-  if (IS_WINDOW_JOIN(pJoinTable->subType)) {
+  if (windowJoin) {
     SSelectStmt* pCurrSmt = (SSelectStmt*)(pCxt->pCurrStmt);
     if (NULL != pCurrSmt->pWindow || NULL != pCurrSmt->pPartitionByList || NULL != pCurrSmt->pGroupByList) {
       return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_NOT_SUPPORT_JOIN,
@@ -11515,40 +11784,6 @@ static int32_t translateJoinTableImpl(STranslateContext* pCxt, SJoinTableNode* p
   }
 
   return code;
-}
-
-static int32_t translateWindowJoinOffset(STranslateContext* pCxt,
-                                         SJoinTableNode* pJoin) {
-  if (!IS_WINDOW_JOIN(pJoin->subType)) return TSDB_CODE_SUCCESS;
-
-  uint8_t leftPrec = ((STableNode*)pJoin->pLeft)->precision;
-  uint8_t rightPrec = ((STableNode*)pJoin->pRight)->precision;
-  bool external = tableHasExternalTable(pJoin->pLeft) ||
-                  tableHasExternalTable(pJoin->pRight);
-  SSelectStmt* pSelect = (SSelectStmt*)pCxt->pCurrStmt;
-  uint8_t originalPrecision = pSelect->precision;
-  pSelect->precision = external ? TMAX(leftPrec, rightPrec) : leftPrec;
-  int32_t code = translateExpr(pCxt, &pJoin->pWindowOffset);
-  pSelect->precision = originalPrecision;
-  if (TSDB_CODE_SUCCESS != code) return code;
-
-  SWindowOffsetNode* pOffset = (SWindowOffsetNode*)pJoin->pWindowOffset;
-  SValueNode* pStart = (SValueNode*)pOffset->pStartOffset;
-  SValueNode* pEnd = (SValueNode*)pOffset->pEndOffset;
-  if (TIME_UNIT_MONTH == pStart->unit || TIME_UNIT_YEAR == pStart->unit) {
-    return generateSyntaxErrMsg(&pCxt->msgBuf,
-                                TSDB_CODE_PAR_INVALID_WIN_OFFSET_UNIT,
-                                pStart->unit);
-  }
-  if (TIME_UNIT_MONTH == pEnd->unit || TIME_UNIT_YEAR == pEnd->unit) {
-    return generateSyntaxErrMsg(&pCxt->msgBuf,
-                                TSDB_CODE_PAR_INVALID_WIN_OFFSET_UNIT,
-                                pEnd->unit);
-  }
-  if (pStart->datum.i > pEnd->datum.i) {
-    TSWAP(pOffset->pStartOffset, pOffset->pEndOffset);
-  }
-  return TSDB_CODE_SUCCESS;
 }
 
 typedef struct SJoinCondsValidateContext {
@@ -15082,7 +15317,6 @@ static int32_t translateJoinTable(STranslateContext* pCxt, SNode** pTable, bool 
   PAR_ERR_JRET(translateTable(pCxt, &pJoinTable->pLeft, true));
   PAR_ERR_JRET(translateTable(pCxt, &pJoinTable->pRight, true));
 
-  PAR_ERR_JRET(translateWindowJoinOffset(pCxt, pJoinTable));
   PAR_ERR_JRET(checkJoinTable(pCxt, pJoinTable));
 
   if (!inJoin && pCurrSmt->pWhere && JOIN_TYPE_INNER == pJoinTable->joinType) {
@@ -21886,65 +22120,6 @@ static int32_t rewriteTableFixedDistQuery(STranslateContext* pCxt, SSelectStmt* 
   return code;
 }
 
-// C API result blocks have one precision for every TIMESTAMP field. Convert
-// projections to the SELECT result precision before the physical plan assigns
-// result slots; changing only SDataType.precision would misinterpret the value.
-static int32_t normalizeTimestampProjectionPrecision(STranslateContext* pCxt, SSelectStmt* pSelect) {
-  if (NULL == pSelect->pProjectionList) {
-    return TSDB_CODE_SUCCESS;
-  }
-
-  SNode* pProjection = NULL;
-  FOREACH(pProjection, pSelect->pProjectionList) {
-    SExprNode* pExpr = (SExprNode*)pProjection;
-    if (TSDB_DATA_TYPE_TIMESTAMP != pExpr->resType.type || pExpr->resType.precision == pSelect->precision) {
-      continue;
-    }
-
-    if (inStreamCalcClause(pCxt) && nodeType(pProjection) == QUERY_NODE_FUNCTION) {
-      SFunctionNode* pFunc = (SFunctionNode*)pProjection;
-      if (pFunc->funcType == FUNCTION_TYPE_TPREV_LOCALTIME || pFunc->funcType == FUNCTION_TYPE_TNEXT_LOCALTIME) {
-        continue;
-      }
-    }
-
-    char aliasName[TSDB_COL_NAME_LEN] = {0};
-    char userAlias[TSDB_COL_NAME_LEN] = {0};
-    char srcTable[TSDB_TABLE_NAME_LEN] = {0};
-    tstrncpy(aliasName, pExpr->aliasName, sizeof(aliasName));
-    tstrncpy(userAlias, pExpr->userAlias, sizeof(userAlias));
-    tstrncpy(srcTable, pExpr->srcTable, sizeof(srcTable));
-
-    bool    asAlias = pExpr->asAlias;
-    bool    asParam = pExpr->asParam;
-    bool    asPosition = pExpr->asPosition;
-    bool    joinSrc = pExpr->joinSrc;
-    bool    hasNull = pExpr->hasNull;
-    int32_t projIdx = pExpr->projIdx;
-    int32_t relatedTo = pExpr->relatedTo;
-    int32_t bindExprID = pExpr->bindExprID;
-
-    SNode* pScaled = NULL;
-    PAR_ERR_RET(createTimestampScaleNode(pProjection, pSelect->precision, &pScaled));
-
-    SExprNode* pScaledExpr = (SExprNode*)pScaled;
-    tstrncpy(pScaledExpr->aliasName, aliasName, sizeof(pScaledExpr->aliasName));
-    tstrncpy(pScaledExpr->userAlias, userAlias, sizeof(pScaledExpr->userAlias));
-    tstrncpy(pScaledExpr->srcTable, srcTable, sizeof(pScaledExpr->srcTable));
-    pScaledExpr->asAlias = asAlias;
-    pScaledExpr->asParam = asParam;
-    pScaledExpr->asPosition = asPosition;
-    pScaledExpr->joinSrc = joinSrc;
-    pScaledExpr->hasNull = hasNull;
-    pScaledExpr->projIdx = projIdx;
-    pScaledExpr->relatedTo = relatedTo;
-    pScaledExpr->bindExprID = bindExprID;
-    REPLACE_NODE(pScaled);
-  }
-
-  return TSDB_CODE_SUCCESS;
-}
-
 static EDealRes findInheritedAlignOutput(SNode* node, void* result) {
   if (nodeType(node) == QUERY_NODE_COLUMN && ((SColumnNode*)node)->isAlignOut) {
     *(bool*)result = true;
@@ -22190,9 +22365,6 @@ static int32_t translateSelectFrom(STranslateContext* pCxt, SSelectStmt* pSelect
     }
   }
   if (TSDB_CODE_SUCCESS == code) {
-    code = normalizeTimestampProjectionPrecision(pCxt, pSelect);
-  }
-  if (TSDB_CODE_SUCCESS == code) {
     code = validateUsedExternalColRefs(pCxt, pSelect);
   }
   if (TSDB_CODE_SUCCESS == code) {
@@ -22210,11 +22382,7 @@ static int32_t translateSelect(STranslateContext* pCxt, SSelectStmt* pSelect) {
     if (inStreamCalcClause(pCxt) && getStreamTriggerTable(pCxt) != NULL) {
       pSelect->precision = ((STableNode*)getStreamTriggerTable(pCxt))->precision;
     }
-    int32_t code = translateSelectWithoutFrom(pCxt, pSelect);
-    if (TSDB_CODE_SUCCESS == code) {
-      code = normalizeTimestampProjectionPrecision(pCxt, pSelect);
-    }
-    return code;
+    return translateSelectWithoutFrom(pCxt, pSelect);
   } else {
     return translateSelectFrom(pCxt, pSelect);
   }
@@ -22277,9 +22445,13 @@ static int32_t castSetOperandColumn(STranslateContext* pCxt, SNode* pQuery, int3
   }
 
   SNode* pCast = NULL;
-  if (TSDB_DATA_TYPE_TIMESTAMP == pExpr->resType.type && TSDB_DATA_TYPE_TIMESTAMP == pTargetType->type &&
+  if (IS_TIMESTAMP_TYPE(pExpr->resType.type) &&
+      IS_TIMESTAMP_TYPE(pTargetType->type) &&
       pExpr->resType.precision != pTargetType->precision) {
-    PAR_ERR_RET(createTimestampScaleNode(pCell->pNode, pTargetType->precision, &pCast));
+    bool checkRange = pExpr->resType.precision < pTargetType->precision;
+    PAR_ERR_RET(createTimestampFunc(pCell->pNode, pTargetType->precision,
+                                    "__timestamp_scale", true, checkRange,
+                                    &pCast));
   } else {
     PAR_ERR_RET(createCastFunc(pCxt, pCell->pNode, *pTargetType, &pCast));
   }
@@ -22292,7 +22464,28 @@ static int32_t castSetOperandColumn(STranslateContext* pCxt, SNode* pQuery, int3
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t translateSetOperProject(STranslateContext* pCxt, SSetOperator* pSetOperator) {
+static int32_t resolveSetColumnType(SSetOperator* pSet, int32_t index,
+                                    const SExprNode* pBaseExpr,
+                                    SDataType* pTarget) {
+  if (pBaseExpr == NULL) return TSDB_CODE_PAR_INTERNAL_ERROR;
+  *pTarget = pBaseExpr->resType;
+  for (int32_t operand = 1; operand < setOperatorChildCount(pSet); ++operand) {
+    SNodeList* pProjects = getProjectList(setOperatorChildAt(pSet, operand));
+    SExprNode* pExpr = (SExprNode*)nodesListGetNode(pProjects, index);
+    if (pExpr == NULL) return TSDB_CODE_PAR_INTERNAL_ERROR;
+    if (dataTypeComp(pTarget, &pExpr->resType) < 0) {
+      *pTarget = pExpr->resType;
+    }
+    if (IS_TIMESTAMP_TYPE(pTarget->type) &&
+        IS_TIMESTAMP_TYPE(pExpr->resType.type)) {
+      pTarget->precision = TMAX(pTarget->precision, pExpr->resType.precision);
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t translateSetOperProject(STranslateContext* pCxt,
+                                       SSetOperator* pSetOperator) {
   SNode* pBaseQuery = setOperatorChildAt(pSetOperator, 0);
   if (NULL == pBaseQuery) return TSDB_CODE_PAR_INTERNAL_ERROR;
   SNodeList* pBaseProjections = getProjectList(pBaseQuery);
@@ -22307,22 +22500,14 @@ static int32_t translateSetOperProject(STranslateContext* pCxt, SSetOperator* pS
     }
   }
 
+  int8_t precision = -1;
   for (int32_t index = 0; index < LIST_LENGTH(pBaseProjections); ++index) {
     SExprNode* pBaseExpr = (SExprNode*)nodesListGetNode(pBaseProjections, index);
-    if (NULL == pBaseExpr) return TSDB_CODE_PAR_INTERNAL_ERROR;
-    SDataType  targetType = pBaseExpr->resType;
-    // Resolve the final type before casting so later widening covers every operand.
-    for (int32_t operand = 1; operand < setOperatorChildCount(pSetOperator); ++operand) {
-      SExprNode* pExpr = (SExprNode*)nodesListGetNode(
-          getProjectList(setOperatorChildAt(pSetOperator, operand)), index);
-      if (NULL == pExpr) return TSDB_CODE_PAR_INTERNAL_ERROR;
-      int32_t comp = dataTypeComp(&targetType, &pExpr->resType);
-      if (comp < 0) {
-        targetType = pExpr->resType;
-      }
-      if (targetType.type == TSDB_DATA_TYPE_TIMESTAMP && pExpr->resType.type == TSDB_DATA_TYPE_TIMESTAMP) {
-        targetType.precision = TMAX(targetType.precision, pExpr->resType.precision);
-      }
+    SDataType targetType = {0};
+    PAR_ERR_RET(resolveSetColumnType(pSetOperator, index, pBaseExpr,
+                                     &targetType));
+    if (IS_TIMESTAMP_TYPE(targetType.type)) {
+      precision = TMAX(precision, (int8_t)targetType.precision);
     }
 
     for (int32_t operand = 0; operand < setOperatorChildCount(pSetOperator); ++operand) {
@@ -22357,6 +22542,7 @@ static int32_t translateSetOperProject(STranslateContext* pCxt, SSetOperator* pS
       pCol->isPrimTs = true;
     }
   }
+  if (precision >= 0) pSetOperator->precision = precision;
   return TSDB_CODE_SUCCESS;
 }
 
@@ -22443,7 +22629,8 @@ static int32_t checkSetOperLimit(STranslateContext* pCxt, SLimitNode* pLimit) {
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t translateSetOperator(STranslateContext* pCxt, SSetOperator* pSetOperator) {
+static int32_t translateSetOperator(STranslateContext* pCxt,
+                                    SSetOperator* pSetOperator) {
   if (pCxt->pParseCxt && pCxt->pParseCxt->setQueryFp) {
     (*pCxt->pParseCxt->setQueryFp)(pCxt->pParseCxt->requestRid);
   }
@@ -22451,7 +22638,8 @@ static int32_t translateSetOperator(STranslateContext* pCxt, SSetOperator* pSetO
   bool    hasTrows = false;
   int32_t code = TSDB_CODE_SUCCESS;
   for (int32_t i = 0; i < setOperatorChildCount(pSetOperator); ++i) {
-    PAR_ERR_RET(translateQuery(pCxt, setOperatorChildAt(pSetOperator, i)));
+    SNode* operand = setOperatorChildAt(pSetOperator, i);
+    PAR_ERR_RET(translateQuery(pCxt, operand));
     if (inStreamCalcClause(pCxt)) {
       bool operandHasTrows = BIT_FLAG_TEST_MASK(pCxt->streamInfo.placeHolderBitmap, PLACE_HOLDER_PARTITION_ROWS);
       if (operandHasTrows && hasTrows) {
@@ -32219,33 +32407,36 @@ static int32_t replaceSubPlanFromList(SNode* pTarget, SNodeList* pList) {
 }
 
 typedef struct SCheckNotifyCondContext {
-  STranslateContext* pTransCxt;
-  bool               valid;
+  SNodeList* projections;
+  bool setOutput;
+  bool valid;
+  int32_t code;
 } SCheckNotifyCondContext;
 
 static EDealRes doCheckNotifyCond(SNode** pNode, void* pContext) {
   SCheckNotifyCondContext* pCxt = (SCheckNotifyCondContext*)pContext;
-  SSelectStmt*             pSelect = (SSelectStmt*)pCxt->pTransCxt->pCurrStmt;
   SNode*                   pProj = NULL;
 
   if (nodeType(*pNode) == QUERY_NODE_VALUE) {
     return DEAL_RES_CONTINUE;
   }
 
-  FOREACH(pProj, pSelect->pProjectionList) {
-    if (nodesEqualNode(pProj, *pNode)) {
+  FOREACH(pProj, pCxt->projections) {
+    bool same = nodesEqualNode(pProj, *pNode);
+    if (same && !pCxt->setOutput) {
       return DEAL_RES_IGNORE_CHILD;
     }
     if (nodesIsStar(pProj) && nodeType(pProj) == QUERY_NODE_COLUMN) {
       // if projection is *, then all columns are valid
       return DEAL_RES_IGNORE_CHILD;
     }
-    if (strcmp(((SExprNode*)pProj)->userAlias, ((SExprNode*)*pNode)->aliasName) == 0) {
-      SNode*  tmpNode = NULL;
-      int32_t code = nodesCloneNode(pProj, &tmpNode);
-      if (TSDB_CODE_SUCCESS != code) {
+    const char* alias = ((SExprNode*)pProj)->userAlias;
+    if (same || strcmp(alias, ((SExprNode*)*pNode)->aliasName) == 0) {
+      SNode* tmpNode = NULL;
+      pCxt->code = pCxt->setOutput ? createProjectCol(alias, &tmpNode)
+                                   : nodesCloneNode(pProj, &tmpNode);
+      if (TSDB_CODE_SUCCESS != pCxt->code) {
         nodesDestroyNode(tmpNode);
-        parserError("%s failed, code:%d", __func__, code);
         return DEAL_RES_ERROR;
       }
       nodesDestroyNode(*pNode);
@@ -32335,8 +32526,12 @@ static void transferSubQueries(STranslateContext* pCxt, SNode* pNode) {
   }
 }
 
-static int32_t translateStreamCalcQuery(STranslateContext* pCxt, SNode* pTriggerTbl, SNode* pStreamCalcQuery,
-                                        SNode** ppNotifyCond, SNode* pTriggerWindow) {
+static int32_t translateStreamCalcQuery(STranslateContext* pCxt,
+                                        SNode* pTriggerTbl,
+                                        SNode* pStreamCalcQuery,
+                                        SNode** ppNotifyCond,
+                                        SNode* pTriggerWindow,
+                                        SNodeList* notifySetCols) {
   int32_t    code = TSDB_CODE_SUCCESS;
   ESqlClause currClause = pCxt->currClause;
   SNode*     pCurrStmt = pCxt->pCurrStmt;
@@ -32344,7 +32539,6 @@ static int32_t translateStreamCalcQuery(STranslateContext* pCxt, SNode* pTrigger
   SNode*     pPrevCalcRoot = pCxt->pStreamCalcRoot;
   SNode*     pPrevTriggerTbl = pCxt->streamInfo.triggerTbl;
   bool       prevCalcClause = pCxt->streamInfo.calcClause;
-  SNode*     pNotifyCond = ppNotifyCond ? *ppNotifyCond : NULL;
 
   parserDebug("translate create stream req start translate calculate query");
 
@@ -32361,38 +32555,23 @@ static int32_t translateStreamCalcQuery(STranslateContext* pCxt, SNode* pTrigger
   // value to judge whether to send notify later
   if (ppNotifyCond && *ppNotifyCond) {
     SNode* pNotifyCond = *ppNotifyCond;
-    SCheckNotifyCondContext checkNotifyCondCxt = {.pTransCxt = pCxt, .valid = true};
+    SCheckNotifyCondContext checkNotifyCondCxt = {
+        .projections = notifySetCols ? notifySetCols
+                                     : getProjectList(pStreamCalcQuery),
+        .setOutput = notifySetCols != NULL,
+        .valid = true};
     nodesRewriteExpr(&pNotifyCond, doCheckNotifyCond, &checkNotifyCondCxt);
     if (ppNotifyCond) {
       *ppNotifyCond = pNotifyCond;
     }
+    PAR_ERR_JRET(checkNotifyCondCxt.code);
     if (!checkNotifyCondCxt.valid) {
       PAR_ERR_JRET(generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_NOTIFY_COND,
                                            "notify condition can only contain expr from query clause"));
     }
 
-    switch (nodeType(pStreamCalcQuery)) {
-      case QUERY_NODE_SET_OPERATOR: {
-        PAR_ERR_JRET(nodesListMakeAppend(&((SSetOperator*)pStreamCalcQuery)->pProjectionList, pNotifyCond));
-        pNotifyCond = NULL;
-        if (ppNotifyCond) {
-          *ppNotifyCond = NULL;
-        }
-        break;
-      }
-      case QUERY_NODE_SELECT_STMT: {
-        PAR_ERR_JRET(nodesListMakeAppend(&((SSelectStmt*)pStreamCalcQuery)->pProjectionList, pNotifyCond));
-        pNotifyCond = NULL;
-        if (ppNotifyCond) {
-          *ppNotifyCond = NULL;
-        }
-        break;
-      }
-      default: {
-        PAR_ERR_JRET(generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_QUERY,
-                                             "Stream query must be a select or union statement"));
-      }
-    }
+    SSelectStmt* select = (SSelectStmt*)pStreamCalcQuery;
+    PAR_ERR_JRET(nodesListMakeAppend(&select->pProjectionList, pNotifyCond));
     *ppNotifyCond = NULL;
   }
 
@@ -32991,12 +33170,107 @@ static int32_t checkStreamDerivativeWindow(STranslateContext* pCxt, const SCreat
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t createStarCol(SNode** ppNode);
+
+static int32_t wrapSetQuery(SNode** ppQuery, bool translated) {
+  SSetOperator* set = (SSetOperator*)*ppQuery;
+  SSelectStmt* select = NULL;
+  PAR_ERR_RET(createSelectStmtImpl(false, NULL, NULL, NULL, (SNode**)&select));
+  int32_t code = nodesMakeNode(QUERY_NODE_TEMP_TABLE, &select->pFromTable);
+  if (code != TSDB_CODE_SUCCESS) {
+    nodesDestroyNode((SNode*)select);
+    return code;
+  }
+  STempTableNode* table = (STempTableNode*)select->pFromTable;
+  tstrncpy(table->table.tableAlias, set->stmtName, TSDB_TABLE_NAME_LEN);
+  table->table.precision = set->precision;
+  if (translated) {
+    select->precision = set->precision;
+    select->timeLineCurMode = set->timeLineResMode;
+    select->timeLineResMode = set->timeLineResMode;
+    select->joinContains = set->joinContains;
+    code = nodesMakeList(&select->pProjectionList);
+    if (code == TSDB_CODE_SUCCESS) {
+      table->pSubquery = (SNode*)set;
+      code = createColumnsByTempTable(NULL, &table->table, false,
+                                      select->pProjectionList, true);
+      table->pSubquery = NULL;
+    }
+  } else {
+    SNode* star = NULL;
+    code = createStarCol(&star);
+    if (code == TSDB_CODE_SUCCESS) {
+      code = nodesListMakeStrictAppend(&select->pProjectionList, star);
+    }
+  }
+  if (TSDB_CODE_SUCCESS != code) {
+    nodesDestroyNode((SNode*)select);
+    return code;
+  }
+  select->pSubQueries = set->pSubQueries;
+  set->pSubQueries = NULL;
+  *ppQuery = (SNode*)select;
+  table->pSubquery = (SNode*)set;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t scaleStreamOutput(SNode** query, uint8_t precision) {
+  SNodeList* projections = getProjectList(*query);
+  SNode* node;
+  FOREACH(node, projections) {
+    SExprNode* expr = (SExprNode*)node;
+    if (!IS_TIMESTAMP_TYPE(expr->resType.type) ||
+        expr->resType.precision == precision) {
+      continue;
+    }
+    if (nodeType(node) == QUERY_NODE_FUNCTION) {
+      SFunctionNode* pFunc = (SFunctionNode*)node;
+      int32_t type = pFunc->funcType;
+      if (type == FUNCTION_TYPE_TPREV_LOCALTIME ||
+          type == FUNCTION_TYPE_TNEXT_LOCALTIME) {
+        continue;
+      }
+      if (type == FUNCTION_TYPE_CAST) {
+        const SExprNode* pArg = (const SExprNode*)
+            nodesListGetNode(pFunc->pParameterList, 0);
+        if (pArg && IS_NUMERIC_TYPE(pArg->resType.type)) {
+          // Numeric casts already supply ticks in the destination unit.
+          expr->resType.precision = precision;
+          continue;
+        }
+      }
+    }
+    if (nodeType(*query) == QUERY_NODE_SET_OPERATOR) {
+      // Preserve UNION's comparison keys until its result reaches the sink.
+      PAR_ERR_RET(wrapSetQuery(query, true));
+      return scaleStreamOutput(query, precision);
+    }
+    SNode* scaled = NULL;
+    PAR_ERR_RET(createTimestampScaleNode(node, precision, &scaled));
+    SExprNode* output = (SExprNode*)scaled;
+    tstrncpy(output->aliasName, expr->aliasName, sizeof(output->aliasName));
+    tstrncpy(output->userAlias, expr->userAlias, sizeof(output->userAlias));
+    tstrncpy(output->srcTable, expr->srcTable, sizeof(output->srcTable));
+    output->asAlias = expr->asAlias;
+    output->asParam = expr->asParam;
+    output->asPosition = expr->asPosition;
+    output->joinSrc = expr->joinSrc;
+    output->hasNull = expr->hasNull;
+    output->projIdx = expr->projIdx;
+    output->relatedTo = expr->relatedTo;
+    output->bindExprID = expr->bindExprID;
+    REPLACE_NODE(scaled);
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 // Build calculate part in create stream request
 static int32_t createStreamReqBuildCalc(STranslateContext* pCxt, SCreateStreamStmt* pStmt, SNodeList* pTriggerPartition,
                                         SSelectStmt* pTriggerSelect, SNode* pTriggerWindow, SNode** ppNotifyCond,
                                         SCMCreateStreamReq* pReq, SNodeList** ppResultCols) {
   int32_t     code = TSDB_CODE_SUCCESS;
   SQueryPlan* calcPlan = NULL;
+  SPlanContext calcCxt = {0};
   SArray*     pScanPlanArray = NULL;
   SHashObj*   pDbs = NULL;
   SNodeList*  pProjectionList = NULL;
@@ -33015,8 +33289,20 @@ static int32_t createStreamReqBuildCalc(STranslateContext* pCxt, SCreateStreamSt
   }
 
   pCxt->streamInfo.calcDbs = pDbs;
-  PAR_ERR_JRET(translateStreamCalcQuery(pCxt, pTriggerSelect ? pTriggerSelect->pFromTable : NULL, pStmt->pQuery,
-                                        ppNotifyCond, pTriggerWindow));
+  SNodeList* notifySetCols = NULL;
+  if (ppNotifyCond && *ppNotifyCond &&
+      nodeType(pStmt->pQuery) == QUERY_NODE_SET_OPERATOR) {
+    SNode* first = pStmt->pQuery;
+    do {
+      first = setOperatorChildAt((SSetOperator*)first, 0);
+    } while (nodeType(first) == QUERY_NODE_SET_OPERATOR);
+    notifySetCols = getProjectList(first);
+    PAR_ERR_JRET(wrapSetQuery(&pStmt->pQuery, false));
+  }
+  SNode* triggerTable = pTriggerSelect ? pTriggerSelect->pFromTable : NULL;
+  PAR_ERR_JRET(translateStreamCalcQuery(pCxt, triggerTable, pStmt->pQuery,
+                                        ppNotifyCond, pTriggerWindow,
+                                        notifySetCols));
   PAR_ERR_JRET(checkStreamDerivativeWindow(pCxt, pStmt));
   if (pCxt->streamInfo.derivativeTagCols != NULL) {
     PAR_ERR_JRET(prepareStreamDerivativeSnapshot(pCxt, pStmt, pTriggerSelect, pReq));
@@ -33038,18 +33324,18 @@ static int32_t createStreamReqBuildCalc(STranslateContext* pCxt, SCreateStreamSt
     }
   }
 
-  pProjectionList = nodeType(pStmt->pQuery) == QUERY_NODE_SELECT_STMT ? ((SSelectStmt*)pStmt->pQuery)->pProjectionList
-                                                                      : ((SSetOperator*)pStmt->pQuery)->pProjectionList;
-
-  PAR_ERR_JRET(createStreamReqSetDefaultOutCols(pCxt, pStmt, pProjectionList, pReq, ppResultCols));
+  if (pStmt->targetDbName[0]) {
+    SDbCfgInfo dbCfg = {0};
+    PAR_ERR_JRET(getDBCfg(pCxt, pStmt->targetDbName, &dbCfg));
+    PAR_ERR_JRET(scaleStreamOutput(&pStmt->pQuery, dbCfg.precision));
+  }
+  pProjectionList = getProjectList(pStmt->pQuery);
+  PAR_ERR_JRET(createStreamReqSetDefaultOutCols(pCxt, pStmt, pProjectionList,
+                                                pReq, ppResultCols));
 
   PAR_ERR_JRET(createStreamReqBuildForceOutput(pCxt, pStmt, pReq));
 
-  SQuery pQuery = {.pRoot = pStmt->pQuery};
-  // calculate constant in stream's calculate query
-  PAR_ERR_JRET(calculateConstant(pCxt->pParseCxt, &pQuery));
-
-  SPlanContext calcCxt = {
+  calcCxt = (SPlanContext){
       .acctId = pCxt->pParseCxt->acctId,
       .mgmtEpSet = pCxt->pParseCxt->mgmtEpSet,
       .pAstRoot = pStmt->pQuery,
@@ -33082,6 +33368,15 @@ static int32_t createStreamReqBuildCalc(STranslateContext* pCxt, SCreateStreamSt
     }
   }
 
+  SQuery query = {.pRoot = pStmt->pQuery};
+  code = calculateConstant(pCxt->pParseCxt, &query, &calcCxt);
+  pStmt->pQuery = query.pRoot;
+  PAR_ERR_JRET(code);
+  calcCxt.pAstRoot = query.pRoot;
+  calcCxt.streamCxt.disableExtWindow =
+      streamQueryHasExprSubqueryRef(query.pRoot) ||
+      streamQueryHasTimeAlign(query.pRoot);
+
   PAR_ERR_JRET(qCreateQueryPlan(&calcCxt, &calcPlan, NULL));
   pReq->vtableCalc = (int8_t)calcCxt.streamCxt.isVtableCalc;
 
@@ -33099,7 +33394,9 @@ static int32_t createStreamReqBuildCalc(STranslateContext* pCxt, SCreateStreamSt
   if (BIT_FLAG_TEST_MASK(pReq->placeHolderBitmap, PLACE_HOLDER_PARTITION_ROWS) &&
       LIST_LENGTH(calcCxt.streamCxt.triggerScanList) > 0) {
     // need collect scan cols and put into trigger's scan list
-    PAR_ERR_JRET(nodesListAppendList(pTriggerSelect->pProjectionList, calcCxt.streamCxt.triggerScanList));
+    PAR_ERR_JRET(nodesListAppendList(pTriggerSelect->pProjectionList,
+                                     calcCxt.streamCxt.triggerScanList));
+    calcCxt.streamCxt.triggerScanList = NULL;
     SNode* pCol = NULL;
     FOREACH(pCol, pTriggerSelect->pProjectionList) {
       if (nodeType(pCol) == QUERY_NODE_COLUMN) {
@@ -33121,6 +33418,7 @@ _return:
   }
   taosArrayDestroyEx(pScanPlanArray, destroyLocalStreamCalcScan);
   taosHashCleanup(pDbs);
+  nodesDestroyList(calcCxt.streamCxt.triggerScanList);
   nodesDestroyNode((SNode*)calcPlan);
   return code;
 }
@@ -38317,9 +38615,10 @@ static int32_t translateQuery(STranslateContext* pCxt, SNode* pNode) {
   }
 
   switch (nodeType(pNode)) {
-    case QUERY_NODE_SELECT_STMT:
+    case QUERY_NODE_SELECT_STMT: {
       code = translateSelect(pCxt, (SSelectStmt*)pNode);
       break;
+    }
     case QUERY_NODE_SET_OPERATOR:
       code = translateSetOperator(pCxt, (SSetOperator*)pNode);
       break;
@@ -39022,6 +39321,8 @@ static int32_t translateExprSubqueryImpl(STranslateContext* pCxt, SNode* pNode) 
   }
   if (TSDB_CODE_SUCCESS == code) {
     updateContextFromSubQ(pCxt, pNode, &cxt);
+    pCxt->streamInfo.placeHolderBitmap |=
+        cxt.streamInfo.placeHolderBitmap & PLACE_HOLDER_PARTITION_ROWS;
   }
   int32_t tmpCode = mergeTranslateContextMetas(pCxt, &cxt);
   if (TSDB_CODE_SUCCESS == code) {

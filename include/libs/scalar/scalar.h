@@ -119,6 +119,8 @@ int32_t  vectorConvertSingleColImpl(const SScalarParam *pIn, SScalarParam *pOut,
                                     int32_t numOfRows);
 int32_t  vectorConvertSingleCol(SScalarParam *input, SScalarParam *output, int32_t type, STypeMod typeMod,
                                 int32_t startIndex, int32_t numOfRows);
+int32_t  vectorConvertSingleColWithPrec(SScalarParam *input, SScalarParam *output, int32_t type, STypeMod typeMod,
+                                        uint8_t tsPrecision, int32_t startIndex, int32_t numOfRows);
 STypeMod getConvertTypeMod(int32_t type, const SColumnInfo *pCol1, SScalarParam *param2);
 int32_t  scalarBuildRemoteListHash(char* idStr, SRemoteValueListNode* pRemote, SColumnInfoData* pCol, int64_t rows);
 
@@ -298,6 +300,8 @@ int32_t streamCalcCurrWinTimeRange(STimeRangeNode *node, void *pStRtFuncInfo, ST
 int32_t streamCalcClosedWinTimeRange(STimeRangeNode *node, void *runtime, STimeWindow *window);
 int32_t scalarCalculateExtWinsTimeRange(STimeRangeNode *pNode, const void *pExtraParam, SExtWinTimeWindow *pWins);
 
+int32_t timestampJoinKeyFunction(SScalarParam *pInput, int32_t inputNum,
+                               SScalarParam *pOutput);
 int32_t timestampScaleFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 
 extern threadlocal SScalarExtraInfo gTaskScalarExtra;

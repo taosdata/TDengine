@@ -4091,8 +4091,8 @@ TIMETRUNCATE(expr, time_unit [, timezone_or_flag])
 **Usage Instructions**:
 
 - Supported time units are listed in [Time Units](../01-datatype.md#time-units). For natural calendar truncation, `1n`, `1q`, and `1y` are supported.
-- The precision of the returned timestamp is consistent with the time precision set in the current DATABASE.
-- The precision of the input timestamp is determined by the precision of the table being queried; if no table is specified, the precision is milliseconds.
+- With a time-unit literal, TIMETRUNCATE uses the precision of its TIMESTAMP input for the calculation and preserves that precision in the returned timestamp.
+- String and integer inputs use the query precision. With no table specified, they use millisecond precision.
 - Returns NULL if the input contains strings that do not conform to the date-time format.
 - The third parameter supports both integer flags and timezone strings.
   - Integer `0`: truncates on fixed boundaries on the UTC timeline. For example, `1d` aligns to UTC `00:00`, and `1w` aligns to UTC week boundaries. The returned timestamp is still displayed in the current connection timezone.

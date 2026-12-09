@@ -2837,6 +2837,23 @@ TEST_F(ResultBlockValidationTest, UsesResultMetadataWhenDecimalBlockMetadataIsAb
   }
 }
 
+TEST_F(ResultBlockValidationTest, UsesResultPrecisionWithoutExtendedSchema) {
+  SSchema schema = {};
+  schema.type = TSDB_DATA_TYPE_TIMESTAMP;
+  schema.bytes = sizeof(int64_t);
+  ASSERT_EQ(setResSchemaInfo(&result_, &schema, 1, nullptr, false),
+            TSDB_CODE_SUCCESS);
+  setResPrecision(&result_, TSDB_TIME_PRECISION_MICRO);
+  EXPECT_EQ(result_.fields[0].precision, TSDB_TIME_PRECISION_MICRO);
+
+  SExtSchema ext = {};
+  ext.typeMod = TSDB_TIME_PRECISION_MILLI;
+  ASSERT_EQ(setResSchemaInfo(&result_, &schema, 1, &ext, false),
+            TSDB_CODE_SUCCESS);
+  setResPrecision(&result_, TSDB_TIME_PRECISION_MICRO);
+  EXPECT_EQ(result_.fields[0].precision, TSDB_TIME_PRECISION_MILLI);
+}
+
 TEST_F(ResultBlockValidationTest, RejectsMalformedBlocksAndIncompatibleTypes) {
   ASSERT_NO_FATAL_FAILURE(setField(TSDB_DATA_TYPE_VARCHAR, 32));
   char value[32] = {};

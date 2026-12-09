@@ -354,6 +354,7 @@ typedef struct SReqResultInfo {
   bool           localResultFetched;
   bool           completed;
   bool           convertUcs4;
+  bool           hasExtSchema;
   char*          decompBuf;
   int32_t        decompBufSize;
   int32_t        precision;

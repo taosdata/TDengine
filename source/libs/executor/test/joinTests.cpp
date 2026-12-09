@@ -929,6 +929,31 @@ SSortMergeJoinPhysiNode* createDummySortMergeJoinPhysiNode(SJoinTestParam* param
   updateColRowInfo();
   createBlockDescNode(&p->node.pOutputDataBlockDesc);
 
+  for (int32_t side = 0; side < 2; ++side) {
+    SPhysiNode* input = nullptr;
+    code = nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_ROWSET_SOURCE,
+                         (SNode**)&input);
+    TD_ALWAYS_ASSERT(code == TSDB_CODE_SUCCESS);
+    TD_ALWAYS_ASSERT(TSDB_CODE_SUCCESS ==
+                     nodesListMakeStrictAppend(&p->node.pChildren,
+                                               (SNode*)input));
+    code = nodesMakeNode(QUERY_NODE_DATABLOCK_DESC,
+                         (SNode**)&input->pOutputDataBlockDesc);
+    TD_ALWAYS_ASSERT(code == TSDB_CODE_SUCCESS);
+    input->pOutputDataBlockDesc->dataBlockId = side;
+    for (int32_t i = 0; i < MAX_SLOT_NUM; ++i) {
+      SSlotDescNode* slot = nullptr;
+      code = nodesMakeNode(QUERY_NODE_SLOT_DESC, (SNode**)&slot);
+      TD_ALWAYS_ASSERT(code == TSDB_CODE_SUCCESS);
+      slot->slotId = i;
+      slot->dataType.type = jtInputColType[i];
+      slot->dataType.bytes = tDataTypes[jtInputColType[i]].bytes;
+      TD_ALWAYS_ASSERT(TSDB_CODE_SUCCESS ==
+                       nodesListMakeStrictAppend(
+                           &input->pOutputDataBlockDesc->pSlots, (SNode*)slot));
+    }
+  }
+
   return p;
 }
 

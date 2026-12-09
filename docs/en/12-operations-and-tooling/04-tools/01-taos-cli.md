@@ -79,12 +79,18 @@ You can change the behavior of the TDengine CLI by configuring command line para
 - -q TOKEN: Use token to connect to the server (Enterprise Edition only).
   - If the `-q` parameter is not followed by a token string, the user will be prompted to enter the token, e.g., `taos -u root -q`.
   - If the `-q` parameter is directly followed by a token string, that token will be used for connection, e.g., `taos -u root -q<token_string>`.
-- -r: Convert time columns to unsigned 64-bit integer type output (i.e., uint64_t in C language).
+- -r: Print raw timestamp values as signed 64-bit integers in the units of their result columns.
 - -t: Test the startup status of the server, status same as -k.
 - -w DISPLAYWIDTH: Client column display width.
 - -z TIMEZONE: Specifies the timezone, default is the local timezone.
 - -V: Print the current version number.
 - -Z: The connection method, with 0 indicating the use of native connection method, 1 indicating the use of WebSocket connection method, and default to native connection method.
+
+## Timestamp Output
+
+For queries over native and WebSocket connections, `taos` formats each `TIMESTAMP` result column using its own precision. Millisecond, microsecond, and nanosecond columns in the same row display 3, 6, and 9 fractional digits, for example `00:00:00.123`, `00:00:00.123456`, and `00:00:00.123456001`. This applies to table output, vertical output with `\G`, and CSV exports.
+
+WebSocket queries require a driver and taosAdapter that support per-column precision metadata. When the result API provides no extended column metadata, `taos` uses the result set precision. This applies to WebSocket TMQ subscriptions.
 
 ## Data Export/Import
 

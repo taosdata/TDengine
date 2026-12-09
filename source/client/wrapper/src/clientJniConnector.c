@@ -628,6 +628,7 @@ JNIEXPORT jint JNICALL Java_com_taosdata_jdbc_TSDBJNIConnector_fetchRowImp(JNIEn
   JNI_REQUIRE_CACHED_IDS(TSDB_CODE_DLL_NOT_LOAD);
 
   TAOS_FIELD *fields = taos_fetch_fields(result);
+  TAOS_FIELD_E *ext = taos_fetch_fields_e(result);
 
   int32_t numOfFields = taos_num_fields(result);
   if (numOfFields == 0) {
@@ -708,7 +709,7 @@ JNIEXPORT jint JNICALL Java_com_taosdata_jdbc_TSDBJNIConnector_fetchRowImp(JNIEn
         break;
       }
       case TSDB_DATA_TYPE_TIMESTAMP: {
-        int precision = taos_result_precision(result);
+        int precision = ext ? ext[i].precision : taos_result_precision(result);
         (*env)->CallVoidMethod(env, rowobj, g_rowdataSetTimestampFp, i, (jlong) * ((int64_t *)row[i]), precision);
         break;
       }

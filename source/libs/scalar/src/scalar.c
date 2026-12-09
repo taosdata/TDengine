@@ -44,6 +44,7 @@ int32_t scalarGetOperatorParamNum(EOperatorType type) {
 }
 
 int32_t sclConvertToTsValueNode(int8_t precision, SValueNode *valueNode) {
+  valueNode->node.resType.precision = precision;
   if (valueNode->isNull || valueNode->datum.p == NULL) {
     // NULL value node: update the result type to TIMESTAMP for type consistency
     // with non-null behavior, but skip datum conversion to avoid dereferencing
@@ -2739,19 +2740,63 @@ static uint8_t sclGetOpValueNodeTsPrecision(SNode *pLeft, SNode *pRight) {
   return 0;
 }
 
+// A fallback precision must preserve every fractional digit that the finest
+// WHEN could distinguish. Otherwise no timestamp branch can match.
+static int32_t sclTimestampFractionDigits(const SValueNode *value) {
+  const char *data = varDataVal(value->datum.p);
+  int32_t size = varDataLen(value->datum.p);
+  bool wide = value->node.resType.type == TSDB_DATA_TYPE_NCHAR;
+  int32_t width = wide ? sizeof(TdUcs4) : 1;
+  int32_t digits = -1;
+  int32_t significant = 0;
+  for (int32_t i = 0; i + width <= size; i += width) {
+    TdUcs4 ch = (uint8_t)data[i];
+    if (wide) memcpy(&ch, data + i, sizeof(ch));
+    if (digits < 0) {
+      if (ch == '.') digits = 0;
+    } else {
+      if (ch < '0' || ch > '9' || digits == 9) break;
+      ++digits;
+      if (ch != '0') significant = digits;
+    }
+  }
+  return significant;
+}
+
 int32_t sclConvertCaseWhenValueNodeTs(SCaseWhenNode *node) {
   if (NULL == node->pCase) {
     return TSDB_CODE_SUCCESS;
   }
 
   if (SCL_IS_VAR_VALUE_NODE(node->pCase)) {
+    int8_t precision = -1;
+    int8_t coarsest = TSDB_TIME_PRECISION_NANO;
     SNode *pNode;
     FOREACH(pNode, node->pWhenThenList) {
       SExprNode *pExpr = (SExprNode *)((SWhenThenNode *)pNode)->pWhen;
-      if (TSDB_DATA_TYPE_TIMESTAMP == pExpr->resType.type) {
-        SCL_ERR_RET(sclConvertToTsValueNode(pExpr->resType.precision, (SValueNode *)node->pCase));
-        break;
+      if (IS_TIMESTAMP_TYPE(pExpr->resType.type)) {
+        precision = TMAX(precision, pExpr->resType.precision);
+        coarsest = TMIN(coarsest, pExpr->resType.precision);
       }
+    }
+    if (precision >= 0) {
+      SValueNode *value = (SValueNode *)node->pCase;
+      int32_t code = sclConvertToTsValueNode(precision, value);
+      if (coarsest == precision || code == TSDB_CODE_SUCCESS) return code;
+      if (code != TSDB_CODE_INVALID_TIMESTAMP &&
+          code != TSDB_CODE_INVALID_PARA) return code;
+      int32_t digits = sclTimestampFractionDigits(value);
+      digits = TMIN(digits, (precision + 1) * 3);
+      while (--precision >= coarsest) {
+        code = sclConvertToTsValueNode(precision, value);
+        if (code == TSDB_CODE_SUCCESS) {
+          value->isNull = digits > (precision + 1) * 3;
+          break;
+        }
+        if (code != TSDB_CODE_INVALID_TIMESTAMP &&
+            code != TSDB_CODE_INVALID_PARA) break;
+      }
+      return code;
     }
   } else if (TSDB_DATA_TYPE_TIMESTAMP == ((SExprNode *)node->pCase)->resType.type) {
     SNode *pNode;

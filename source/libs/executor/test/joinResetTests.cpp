@@ -239,6 +239,26 @@ SOperatorInfo* makeJoin(const JoinSpec& spec, SOperatorInfo* left,
     auto* node = makeNode<SSortMergeJoinPhysiNode>(
         QUERY_NODE_PHYSICAL_PLAN_MERGE_JOIN);
     fillJoin(node, spec, children, id);
+    for (const auto* child : children) {
+      auto* input = makeNode<SPhysiNode>(
+          QUERY_NODE_PHYSICAL_PLAN_ROWSET_SOURCE);
+      EXPECT_EQ(nodesListMakeStrictAppend(&node->node.pChildren,
+                                          reinterpret_cast<SNode*>(input)),
+                TSDB_CODE_SUCCESS);
+      auto* desc = makeNode<SDataBlockDescNode>(QUERY_NODE_DATABLOCK_DESC);
+      input->pOutputDataBlockDesc = desc;
+      desc->dataBlockId = child->resultDataBlockId;
+      for (int slot = 0; slot < 2; ++slot) {
+        auto* output = makeNode<SSlotDescNode>(QUERY_NODE_SLOT_DESC);
+        output->slotId = slot;
+        output->dataType.type = slot == 0 ? TSDB_DATA_TYPE_TIMESTAMP :
+                                           TSDB_DATA_TYPE_BIGINT;
+        output->dataType.bytes = sizeof(int64_t);
+        EXPECT_EQ(nodesListMakeStrictAppend(&desc->pSlots,
+                                            reinterpret_cast<SNode*>(output)),
+                  TSDB_CODE_SUCCESS);
+      }
+    }
     node->node.inputTsOrder = spec.order;
     node->asofOpType = spec.comparison;
     if (spec.subtype == JOIN_STYPE_ASOF || spec.subtype == JOIN_STYPE_WIN) {

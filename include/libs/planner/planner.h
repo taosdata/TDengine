@@ -122,6 +122,10 @@ bool qSysTableNeedsTxnStbSchemas(const char* pSysTableName);
 // Create the physical plan for the query, according to the AST.
 int32_t qCreateQueryPlan(SPlanContext* pCxt, SQueryPlan** pPlan, SArray* pExecNodeList);
 
+// Validate deferred WINDOW JOIN offsets before discarding an empty query.
+int32_t qValidateWindowJoinOffsets(const SPlanContext* pCxt,
+                                   const SNode* pRoot);
+
 // Set datasource of this subplan, multiple calls may be made to a subplan.
 // @pSubplan subplan to be schedule
 // @groupId id of a group of datasource subplans of this @pSubplan

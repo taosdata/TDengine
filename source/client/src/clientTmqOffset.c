@@ -640,9 +640,11 @@ int32_t tmqGetNextResInfo(TAOS_RES* res, bool convertUcs4, SReqResultInfo** pRes
   if (pRspObj->resIter < data->blockNum) {
     doFreeReqResultInfo(&pRspObj->resInfo);
     SSchemaWrapper* pSW = (SSchemaWrapper*)taosArrayGetP(data->blockSchema, pRspObj->resIter);
-    if (pSW) {
-      TAOS_CHECK_RETURN(setResSchemaInfo(&pRspObj->resInfo, pSW->pSchema, pSW->nCols, NULL, false));
-    }
+    if (pSW == NULL) return TSDB_CODE_INVALID_MSG;
+    const SExtSchema* ext = data->blockExtSchemas
+        ? taosArrayGetP(data->blockExtSchemas, pRspObj->resIter) : NULL;
+    TAOS_CHECK_RETURN(setResSchemaInfo(&pRspObj->resInfo, pSW->pSchema,
+                                       pSW->nCols, ext, false));
     void*   pRetrieve = taosArrayGetP(data->blockData, pRspObj->resIter);
     void*   rawData = NULL;
     int64_t rows = 0;
@@ -683,7 +685,7 @@ int32_t tmqGetNextResInfo(TAOS_RES* res, bool convertUcs4, SReqResultInfo** pRes
     pRspObj->resInfo.payloadLen = payloadLen;
     pRspObj->resInfo.numOfRows = rows;
     pRspObj->resInfo.current = 0;
-    pRspObj->resInfo.precision = precision;
+    setResPrecision(&pRspObj->resInfo, precision);
 
     pRspObj->resInfo.totalRows += pRspObj->resInfo.numOfRows;
     int32_t code = setResultDataPtr(&pRspObj->resInfo, convertUcs4, false);

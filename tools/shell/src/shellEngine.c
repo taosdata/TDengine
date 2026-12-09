@@ -40,7 +40,8 @@ typedef struct {
 
   int32_t     numFields;
   TAOS_FIELD *fields;
-  int32_t     precision;
+  const TAOS_FIELD_E *extendedFields;
+  int32_t     resultPrecision;
   timezone_t  tz;
 
   int32_t maxColNameLen;            // for vertical print
@@ -55,7 +56,8 @@ static void    shellRecordCommandToHistory(char *command);
 static int32_t shellRunCommand(char *command, bool recordHistory);
 static void    shellRunSingleCommandImp(char *command);
 static char   *shellFormatTimestamp(char *buf, int32_t bufSize, int64_t val, int32_t precision, timezone_t tz);
-static int64_t shellDumpResultToFile(const char *fname, TAOS_RES *tres);
+static int64_t shellDumpResultToFile(const char *fname, TAOS_RES *tres,
+                                     const tsDumpInfo *info);
 static void    shellPrintNChar(const char *str, int32_t length, int32_t width);
 static void    shellPrintGeometry(const unsigned char *str, int32_t length, int32_t width);
 static void    shellVerticalPrintResult(TAOS_RES *tres, tsDumpInfo *dump_info);
@@ -543,6 +545,11 @@ void shellRunSingleCommandImp(char *command) {
   (void)printf("\r\n");
 }
 
+static int32_t shellColumnPrecision(const tsDumpInfo *info, int32_t col) {
+  return info->extendedFields != NULL ? info->extendedFields[col].precision
+                                     : info->resultPrecision;
+}
+
 char *shellFormatTimestamp(char *buf, int32_t bufSize, int64_t val, int32_t precision, timezone_t tz) {
   if (shell.args.is_raw_time) {
     (void)sprintf(buf, "%" PRId64, val);
@@ -759,7 +766,8 @@ void shellDumpFieldToFile(TdFilePtr pFile, const char *val, TAOS_FIELD *field,
   }
 }
 
-int64_t shellDumpResultToFile(const char *fname, TAOS_RES *tres) {
+int64_t shellDumpResultToFile(const char *fname, TAOS_RES *tres,
+                             const tsDumpInfo *info) {
   char fullname[PATH_MAX] = {0};
   if (taosExpandDir(fname, fullname, PATH_MAX) != 0) {
     tstrncpy(fullname, fname, PATH_MAX);
@@ -776,27 +784,24 @@ int64_t shellDumpResultToFile(const char *fname, TAOS_RES *tres) {
     return -1;
   }
 
-  TAOS_FIELD *fields = taos_fetch_fields(tres);
-  int32_t     num_fields = taos_num_fields(tres);
-  int32_t     precision = taos_result_precision(tres);
-  timezone_t  tz = (timezone_t)taos_get_result_tz(tres);
-
-  for (int32_t col = 0; col < num_fields; col++) {
+  for (int32_t col = 0; col < info->numFields; col++) {
     if (col > 0) {
       taosFprintfFile(pFile, ",");
     }
-    taosFprintfFile(pFile, "%s", fields[col].name);
+    taosFprintfFile(pFile, "%s", info->fields[col].name);
   }
   taosFprintfFile(pFile, "\r\n");
 
   int64_t numOfRows = 0;
   do {
     int32_t *length = taos_fetch_lengths(tres);
-    for (int32_t i = 0; i < num_fields; i++) {
+    for (int32_t i = 0; i < info->numFields; i++) {
       if (i > 0) {
         taosFprintfFile(pFile, ",");
       }
-      shellDumpFieldToFile(pFile, (const char *)row[i], fields + i, length[i], precision, tz);
+      int32_t precision = shellColumnPrecision(info, i);
+      shellDumpFieldToFile(pFile, (const char *)row[i], info->fields + i,
+                           length[i], precision, info->tz);
     }
     taosFprintfFile(pFile, "\r\n");
 
@@ -1161,16 +1166,12 @@ bool shellIsShowQuery(const char *sql) {
   return false;
 }
 
-void init_dump_info(tsDumpInfo *dump_info, TAOS_RES *tres, const char *sql, bool vertical) {
+static void init_dump_info(tsDumpInfo *dump_info, const char *sql,
+                           bool vertical) {
   dump_info->sql = sql;
   dump_info->vertical = vertical;
   tsem_init(&dump_info->sem, 0, 0);
   dump_info->numOfAllRows = 0;
-
-  dump_info->numFields = taos_num_fields(tres);
-  dump_info->fields = taos_fetch_fields(tres);
-  dump_info->precision = taos_result_precision(tres);
-  dump_info->tz = (timezone_t)taos_get_result_tz(tres);
 
   dump_info->resShowMaxNum = UINT64_MAX;
 
@@ -1188,7 +1189,9 @@ void init_dump_info(tsDumpInfo *dump_info, TAOS_RES *tres, const char *sql, bool
     }
   } else {
     for (int32_t col = 0; col < dump_info->numFields; col++) {
-      dump_info->width[col] = shellCalcColWidth(dump_info->fields + col, dump_info->precision);
+      int32_t precision = shellColumnPrecision(dump_info, col);
+      dump_info->width[col] = shellCalcColWidth(dump_info->fields + col,
+                                               precision);
     }
     // set an appropriate width for token and totp_secret display
     if (shellRegexMatch(sql, "^[\t ]*create[ \t]+token[ \t]+.*", REG_EXTENDED | REG_ICASE)) {
@@ -1225,7 +1228,9 @@ void shellVerticalPrintResult(TAOS_RES *tres, tsDumpInfo *dump_info) {
       int32_t padding = (int32_t)(dump_info->maxColNameLen - strlen(name));
       (void)printf("%*.s%s: ", padding, " ", name);
 
-      shellPrintField((const char *)row[i], field, 0, length[i], dump_info->precision, dump_info->tz);
+      int32_t precision = shellColumnPrecision(dump_info, i);
+      shellPrintField((const char *)row[i], field, 0, length[i], precision,
+                      dump_info->tz);
       putchar('\r');
       putchar('\n');
     }
@@ -1382,9 +1387,11 @@ void shellHorizontalPrintResult(TAOS_RES *tres, tsDumpInfo *dump_info) {
   while (row != NULL) {
     int32_t *length = taos_fetch_lengths(tres);
     for (int32_t i = 0; i < dump_info->numFields; i++) {
+      int32_t precision = shellColumnPrecision(dump_info, i);
       putchar(' ');
-      shellPrintField((const char *)row[i], dump_info->fields + i, dump_info->width[i], length[i],
-                      dump_info->precision, dump_info->tz);
+      shellPrintField((const char *)row[i], dump_info->fields + i,
+                      dump_info->width[i], length[i], precision,
+                      dump_info->tz);
       putchar(' ');
       putchar('|');
     }
@@ -1444,17 +1451,34 @@ void shellDumpResultCallback(void *param, TAOS_RES *tres, int num_of_rows) {
 }
 
 int64_t shellDumpResult(TAOS_RES *tres, char *fname, int32_t *error_no, bool vertical, const char *sql) {
+  tsDumpInfo info = {
+      .numFields = taos_num_fields(tres),
+      .fields = taos_fetch_fields(tres),
+      .extendedFields = taos_fetch_fields_e(tres),
+      .tz = (timezone_t)taos_get_result_tz(tres),
+  };
+  if (info.extendedFields == NULL) {
+    info.resultPrecision = taos_result_precision(tres);
+  } else {
+    for (int32_t col = 0; col < info.numFields; col++) {
+      if (info.fields[col].type == TSDB_DATA_TYPE_TIMESTAMP &&
+          (info.extendedFields[col].type != TSDB_DATA_TYPE_TIMESTAMP ||
+           info.extendedFields[col].precision > TSDB_TIME_PRECISION_NANO)) {
+        (void)fprintf(stderr, "Invalid timestamp precision for column %s.\n",
+                      info.fields[col].name);
+        return -1;
+      }
+    }
+  }
+
   int64_t num_of_rows = 0;
   if (fname != NULL) {
-    num_of_rows = shellDumpResultToFile(fname, tres);
-  } else {
-    tsDumpInfo dump_info;
-    if (!shellCmdkilled) {
-      init_dump_info(&dump_info, tres, sql, vertical);
-      taos_fetch_rows_a(tres, shellDumpResultCallback, &dump_info);
-      tsem_wait(&dump_info.sem);
-      num_of_rows = dump_info.numOfAllRows;
-    }
+    num_of_rows = shellDumpResultToFile(fname, tres, &info);
+  } else if (!shellCmdkilled) {
+    init_dump_info(&info, sql, vertical);
+    taos_fetch_rows_a(tres, shellDumpResultCallback, &info);
+    tsem_wait(&info.sem);
+    num_of_rows = info.numOfAllRows;
   }
 
   *error_no = shellCmdkilled ? TSDB_CODE_TSC_QUERY_KILLED : taos_errno(tres);
@@ -1901,12 +1925,13 @@ TAOS *createConnect(SShellArgs *pArgs) {
 
 int32_t shellExecute(int argc, char *argv[]) {
   int32_t code = 0;
+  SShellArgs *pArgs = &shell.args;
+  bool native = workingMode(pArgs->connMode, pArgs->dsn) == CONN_MODE_NATIVE;
   (void)printf(shell.info.clientVersion, shell.info.cusName,
-         workingMode(shell.args.connMode, shell.args.dsn) == CONN_MODE_NATIVE ? STR_NATIVE : STR_WEBSOCKET,
-         taos_get_client_info(), shell.info.cusName);
+               native ? STR_NATIVE : STR_WEBSOCKET, taos_get_client_info(),
+               shell.info.cusName);
   fflush(stdout);
 
-  SShellArgs *pArgs = &shell.args;
   shell.conn = createConnect(pArgs);
 
   if (shell.conn == NULL) {

@@ -3360,3 +3360,62 @@ TEST(FunctionMgtTest, absentFunctionNodeKeepsResultWidthFallback) {
   test.functionNodePresent = false;
   EXPECT_EQ(runAggregateWidthCase(test), TSDB_CODE_QRY_NOT_ENOUGH_BUFFER);
 }
+
+TEST(FunctionMgtTest, toUnixtimestampPreservesTimestampPrecision) {
+  const uint8_t precisions[] = {
+      TSDB_TIME_PRECISION_MILLI,
+      TSDB_TIME_PRECISION_MICRO,
+      TSDB_TIME_PRECISION_NANO,
+  };
+  char message[128] = {0};
+
+  // String input with flag == 1 uses the surrounding database precision.
+  for (size_t i = 0; i < sizeof(precisions) / sizeof(precisions[0]); ++i) {
+    const int8_t paramTypes[] = {TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_BIGINT};
+    SFunctionNode* pFunc = createFunctionNode("to_unixtimestamp", paramTypes, 2);
+    ASSERT_NE(pFunc, nullptr);
+    pFunc->node.resType.precision = precisions[i];
+    SValueNode* pFlag = (SValueNode*)nodesListGetNode(pFunc->pParameterList, 1);
+    pFlag->datum.i = 1;
+
+    ASSERT_EQ(TSDB_CODE_SUCCESS, fmGetFuncInfo(pFunc, message, sizeof(message)));
+    EXPECT_EQ(pFunc->node.resType.type, TSDB_DATA_TYPE_TIMESTAMP);
+    EXPECT_EQ(pFunc->node.resType.precision, precisions[i]);
+    nodesDestroyNode((SNode*)pFunc);
+  }
+
+  // TIMESTAMP input with flag == 1 preserves the input column precision even
+  // when the query database precision differs.
+  for (size_t i = 0; i < sizeof(precisions) / sizeof(precisions[0]); ++i) {
+    const int8_t paramTypes[] = {TSDB_DATA_TYPE_TIMESTAMP, TSDB_DATA_TYPE_BIGINT};
+    SFunctionNode* pFunc = createFunctionNode("to_unixtimestamp", paramTypes, 2);
+    ASSERT_NE(pFunc, nullptr);
+    pFunc->node.resType.precision = TSDB_TIME_PRECISION_MILLI;
+    SValueNode* pTsArg = (SValueNode*)nodesListGetNode(pFunc->pParameterList, 0);
+    pTsArg->node.resType.precision = precisions[i];
+    SValueNode* pFlag = (SValueNode*)nodesListGetNode(pFunc->pParameterList, 1);
+    pFlag->datum.i = 1;
+
+    ASSERT_EQ(TSDB_CODE_SUCCESS, fmGetFuncInfo(pFunc, message, sizeof(message)));
+    EXPECT_EQ(pFunc->node.resType.type, TSDB_DATA_TYPE_TIMESTAMP);
+    EXPECT_EQ(pFunc->node.resType.precision, precisions[i]);
+    nodesDestroyNode((SNode*)pFunc);
+  }
+
+  // Flag == 0 and 1-argument forms return BIGINT with precision 0.
+  {
+    const int8_t paramTypes[] = {TSDB_DATA_TYPE_TIMESTAMP, TSDB_DATA_TYPE_BIGINT};
+    SFunctionNode* pFunc = createFunctionNode("to_unixtimestamp", paramTypes, 2);
+    ASSERT_NE(pFunc, nullptr);
+    pFunc->node.resType.precision = TSDB_TIME_PRECISION_MICRO;
+    SValueNode* pTsArg = (SValueNode*)nodesListGetNode(pFunc->pParameterList, 0);
+    pTsArg->node.resType.precision = TSDB_TIME_PRECISION_NANO;
+    SValueNode* pFlag = (SValueNode*)nodesListGetNode(pFunc->pParameterList, 1);
+    pFlag->datum.i = 0;
+
+    ASSERT_EQ(TSDB_CODE_SUCCESS, fmGetFuncInfo(pFunc, message, sizeof(message)));
+    EXPECT_EQ(pFunc->node.resType.type, TSDB_DATA_TYPE_BIGINT);
+    EXPECT_EQ(pFunc->node.resType.precision, 0);
+    nodesDestroyNode((SNode*)pFunc);
+  }
+}

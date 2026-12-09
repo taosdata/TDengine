@@ -74,6 +74,10 @@ add_test(
         COMMAND tmqTest --gtest_filter=tmqStartTimestamp.*
 )
 add_test(
+        NAME tmqColumnPrecisionTest
+        COMMAND tmqTest --gtest_filter=tmqColumnPrecision.*
+)
+add_test(
         NAME tmqPollResponseTest
         COMMAND tmqTest --gtest_filter=testCase.metadata_only_response_updates_begin_offset_Test:testCase.response_union_aliases_do_not_report_data_Test
 )

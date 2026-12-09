@@ -23,6 +23,8 @@ import socket
 import os
 import platform
 import re
+from pathlib import Path
+from tempfile import TemporaryDirectory
 if platform.system().lower() != 'windows':
     import pexpect as taosExpect
 
@@ -249,6 +251,91 @@ class TestTaosShell:
             if "crash" in value:
                 tdLog.exit(f"command: {commands} crash") 
 
+    def check_column_time_precision(self, build_path, cfg_path):
+        ms_db = "shell_column_precision_ms"
+        fine_inputs = (
+            ("shell_column_precision_us", "us", 1767225600123456,
+             "456u", "457u", ".123456"),
+            ("shell_column_precision_ns", "ns", 1767225600123456001,
+             "456001b", "456002b", ".123456001"),
+        )
+        databases = [(ms_db, "ms")] + [(db, p) for db, p, *_ in fine_inputs]
+        executable = "taos.exe" if platform.system() == "Windows" else "taos"
+        cli = [
+            str(Path(build_path) / "build" / "bin" / executable),
+            "-c", cfg_path, "-h", self.hostname, "-P", str(self.serverPort),
+        ]
+        fraction = r"\d{2}:\d{2}:\d{2}(\.\d+)"
+
+        def run(sql, *options, cwd=None, rows=1):
+            result = subprocess.run(
+                [*cli, "-Z", "0", *options, "-s", sql], cwd=cwd,
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", check=True, timeout=30,
+            )
+            assert f"Query OK, {rows} row(s)" in result.stdout, (
+                result.stdout + result.stderr
+            )
+            return result.stdout
+
+        try:
+            negative = run("select cast(-1 as timestamp) as ts", "-r")
+            assert re.search(r"(?m)^\s*-1\s*\|", negative), negative
+            for db, precision in databases:
+                tdSql.execute(f"drop database if exists {db}")
+                tdSql.execute(
+                    f"create database {db} precision '{precision}' keep 36500"
+                )
+                tdSql.execute(f"create table {db}.t (ts timestamp, v int)")
+            tdSql.execute(
+                f"insert into {ms_db}.t values (1767225600123, 1)"
+            )
+            for db, _, ticks, offset, next_offset, fine_fraction in fine_inputs:
+                tdSql.execute(f"insert into {db}.t values ({ticks}, 1)")
+                join = (
+                    f"from {ms_db}.t a left window join {db}.t b on a.v = b.v"
+                )
+                select = f"select a.ts coarse_ts, b.ts fine_ts {join}"
+                sql = f"{select} window_offset({offset}, {offset})"
+                expected = [".123", fine_fraction]
+                output = run(sql)
+                assert re.findall(fraction, output) == expected, output
+                reverse = (
+                    f"select b.ts fine_ts, a.ts coarse_ts from {db}.t b "
+                    f"left window join {ms_db}.t a on a.v = b.v "
+                    f"window_offset(-{offset}, -{offset})"
+                )
+                output = run(reverse)
+                assert re.findall(fraction, output) == expected[::-1], output
+                output = run(f"{sql} union all {sql}", rows=2)
+                assert re.findall(fraction, output) == expected * 2, output
+                vertical = run(sql + r" \G")
+                assert re.findall(fraction, vertical) == expected, vertical
+                raw = run(sql, "-r")
+                assert str(ticks) in raw and "1767225600123 " in raw, raw
+                with TemporaryDirectory() as directory:
+                    run(sql + " >> output.csv", cwd=directory)
+                    csv = (Path(directory) / "output.csv").read_text()
+                    assert re.findall(fraction, csv) == expected, csv
+                tdSql.execute(f"insert into {db}.t values ({ticks + 1}, 1)")
+                distinct = (
+                    f"select distinct a.ts coarse_ts, b.ts fine_ts {join} "
+                    f"window_offset({offset}, {next_offset})"
+                )
+                union = (
+                    f"{sql} union {select} "
+                    f"window_offset({next_offset}, {next_offset})"
+                )
+                for dedup in (distinct, union):
+                    output = run(dedup, rows=2)
+                    parts = re.findall(fraction, output)
+                    assert parts[::2] == [".123", ".123"], output
+                    next_fraction = f".{int(fine_fraction[1:]) + 1}"
+                    assert sorted(parts[1::2]) == [fine_fraction, next_fraction]
+        finally:
+            for db, _ in databases:
+                tdSql.execute(f"drop database if exists {db}")
+
     def test_tool_taos_shell(self):
         """taos-CLI command line
         
@@ -258,6 +345,7 @@ class TestTaosShell:
         4. taos-CLI parameters include: -h, -P, -u, -p, -a, -A, -c, -C, -s, -r, -f, -t, -n, -l, -N, -V, -d, -w
         5. taos-CLI test -k repeatly
         6. taos-CLI test environment: taosd with cluster mode
+        7. Native CLI displays mixed-precision timestamps by default
 
         Since: v3.0.0.0
 
@@ -289,6 +377,7 @@ class TestTaosShell:
         else:
             cfgPath = buildPath + "/../sim/psim/cfg"
         tdLog.info("cfgPath: %s" % cfgPath)
+        self.check_column_time_precision(buildPath, cfgPath)
 
         checkNetworkStatus = ['0: unavailable', '1: network ok', '2: service ok', '3: service degraded', '4: exiting']
         netrole            = ['client', 'server']

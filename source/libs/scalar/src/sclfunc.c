@@ -23,6 +23,7 @@
 #include "filter.h"
 #include "function.h"
 #include "functionMgt.h"
+#include "osSocket.h"
 #include "osThread.h"
 #include "scalar.h"
 #include "sclInt.h"
@@ -9763,7 +9764,9 @@ static int32_t greatestLeastImpl(SScalarParam *pInput, int32_t inputNum, SScalar
     if (oldType != outputType) {
       pCovertParams[outIdx].covertParam = (SScalarParam){0};
       setTzCharset(&pCovertParams[outIdx].covertParam, pParam->tz, pParam->charsetCxt);
-      SCL_ERR_JRET(vectorConvertSingleCol(pParam, &pCovertParams[outIdx].covertParam, outputType, 0, 0, pParam->numOfRows));
+      SCL_ERR_JRET(vectorConvertSingleColWithPrec(
+          pParam, &pCovertParams[outIdx].covertParam, outputType, 0,
+          pOutputData->info.precision, 0, pParam->numOfRows));
       pCovertParams[outIdx].param = &pCovertParams[outIdx].covertParam;
       pCovertParams[outIdx].converted = true;
     } else {
@@ -9900,6 +9903,47 @@ int32_t streamCalcClosedWinTimeRange(STimeRangeNode *node, void *runtime, STimeW
   return calcStreamWinRange(node, runtime, window, NULL, 3, true);
 }
 
+int32_t timestampJoinKeyFunction(SScalarParam *pInput, int32_t inputNum,
+                               SScalarParam *pOutput) {
+  if (inputNum != 2 || !pInput || !pOutput || !pOutput->columnData ||
+      !pInput[0].columnData || !pInput[1].columnData ||
+      GET_PARAM_TYPE(&pInput[0]) != TSDB_DATA_TYPE_TIMESTAMP ||
+      GET_PARAM_TYPE(&pInput[1]) != TSDB_DATA_TYPE_TINYINT ||
+      pInput[1].numOfRows != 1 || colDataIsNull_s(pInput[1].columnData, 0)) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  SColumnInfoData *input = pInput[0].columnData;
+  int8_t prec = *(int8_t *)colDataGetData(pInput[1].columnData, 0);
+  if (prec < TSDB_TIME_PRECISION_MILLI || prec > TSDB_TIME_PRECISION_NANO) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  int64_t ticks = TSDB_TICK_PER_SECOND(prec);
+  int64_t nanosPerTick = 1000000000 / ticks;
+  struct {
+    VarDataLenT len;
+    char data[sizeof(int64_t) + sizeof(int32_t)];
+  } key = {.len = sizeof(key.data)};
+  for (int32_t i = 0; i < pInput[0].numOfRows; ++i) {
+    if (colDataIsNull_s(input, i)) {
+      colDataSetNULL(pOutput->columnData, i);
+      continue;
+    }
+    // Split before scaling so the fractional part always fits in 32 bits.
+    int64_t ts = *(int64_t *)colDataGetData(input, i);
+    int64_t seconds = ts / ticks;
+    int32_t nanos = (int32_t)((ts % ticks) * nanosPerTick);
+    // Bias signed fields and store big-endian for bytewise time ordering.
+    uint64_t secKey = htobe64((uint64_t)seconds ^ (UINT64_C(1) << 63));
+    uint32_t nsKey = htonl((uint32_t)nanos ^ (UINT32_C(1) << 31));
+    memcpy(key.data, &secKey, sizeof(secKey));
+    memcpy(key.data + sizeof(secKey), &nsKey, sizeof(nsKey));
+    int32_t code = colDataSetVal(pOutput->columnData, i, (char *)&key, false);
+    if (code != TSDB_CODE_SUCCESS) return code;
+  }
+  pOutput->numOfRows = pInput[0].numOfRows;
+  return TSDB_CODE_SUCCESS;
+}
+
 // __timestamp_scale(expr, target_precision)  -  internal scalar function
 // Scales a TIMESTAMP column from its source precision to target precision
 int32_t timestampScaleFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
@@ -9914,6 +9958,9 @@ int32_t timestampScaleFunction(SScalarParam *pInput, int32_t inputNum, SScalarPa
 
   int8_t srcPrec = pInputData->info.precision;
   pOutputData->info.precision = targetPrec;
+  bool checkRange = inputNum == 3 && pInput[2].numOfRows == 1 &&
+                    !colDataIsNull_s(pInput[2].columnData, 0) &&
+                    *(bool *)colDataGetData(pInput[2].columnData, 0);
 
   int64_t *in  = (int64_t *)pInputData->pData;
   int64_t *out = (int64_t *)pOutputData->pData;
@@ -9923,7 +9970,12 @@ int32_t timestampScaleFunction(SScalarParam *pInput, int32_t inputNum, SScalarPa
       colDataSetNULL(pOutputData, i);
       continue;
     }
-    SCL_ERR_RET(convertTimePrecisionChecked(in[i], srcPrec, targetPrec, &out[i]));
+    int32_t code = convertTimePrecisionChecked(in[i], srcPrec, targetPrec,
+                                               &out[i]);
+    if (checkRange && code == TSDB_CODE_OUT_OF_RANGE) {
+      return TSDB_CODE_TDB_TIMESTAMP_OUT_OF_RANGE;
+    }
+    SCL_ERR_RET(code);
   }
 
   pOutput->numOfRows = pInput[0].numOfRows;
