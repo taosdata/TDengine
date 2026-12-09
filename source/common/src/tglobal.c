@@ -644,6 +644,14 @@ int32_t taosSetTfsCfg(SConfig *pCfg) {
   TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "dataDir");
   (void)memset(tsDataDir, 0, PATH_MAX);
 
+  int32_t dataDirLen = (pItem->str != NULL) ? (int32_t)strlen(pItem->str) : 0;
+  if (dataDirLen > TSDB_DATADIR_MAX_LEN) {
+    uError("dataDir:%s is %d bytes, exceeding the max %d bytes; paths beneath dataDir are limited to %d bytes, "
+           "please shorten dataDir to avoid silent truncation",
+           pItem->str, dataDirLen, TSDB_DATADIR_MAX_LEN, TSDB_FILENAME_LEN);
+    TAOS_RETURN(TSDB_CODE_INVALID_CFG);
+  }
+
   int32_t size = taosArrayGetSize(pItem->array);
   tsDiskCfgNum = 1;
   tstrncpy(tsDiskCfg[0].dir, pItem->str, TSDB_FILENAME_LEN);

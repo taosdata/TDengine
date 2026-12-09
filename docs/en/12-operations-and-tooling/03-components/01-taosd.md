@@ -501,7 +501,7 @@ The effective value of charset is UTF-8.
 
 | Parameter Name           | Supported Version | Dynamic Modification               | Description                                                  |
 | ------------------------ | ----------------- | ---------------------------------- | ------------------------------------------------------------ |
-| dataDir                  |                   | Not supported                      | Directory for data files, all data files are written to this directory, default value /var/lib/taos |
+| dataDir                  |                   | Not supported                      | Directory for data files, all data files are written to this directory, default value /var/lib/taos. The absolute path length must not exceed 66 bytes, otherwise taosd fails to start |
 | tempDir                  |                   | Not supported                      | Specifies the directory for generating temporary files during system operation, default value /tmp |
 | minimalDataDirGB         |                   | Not supported                      | Minimum space to be reserved in the time-series data storage directory specified by dataDir, in GB, default value 2 |
 | minimalTmpDirGB          |                   | Not supported                      | Minimum space to be reserved in the temporary file directory specified by tempDir, in GB, default value 1 |
