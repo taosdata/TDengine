@@ -2800,7 +2800,7 @@ TEST_F(ResultBlockValidationTest, AcceptsDecimalBlocksAfterStringConversion) {
       ASSERT_EQ(setResultDataPtr(&result_, true, false), TSDB_CODE_SUCCESS);
       EXPECT_EQ(result_.fields[0].bytes, 64);
       doSetOneRowPtr(&result_);
-      EXPECT_STREQ(static_cast<const char*>(result_.row[0]), "0");
+      EXPECT_STREQ(static_cast<const char*>(result_.row[0]), "0.00");
       EXPECT_EQ(result_.fields[0].precision, 10);
       EXPECT_EQ(result_.fields[0].scale, 2);
     }
