@@ -10821,6 +10821,118 @@ TEST(execUtilTest, remoteScalarCacheSurvivesFirstConsumerDestruction) {
   }
 }
 
+extern "C" int32_t fetchRemoteNodeImpl(STaskSubJobCtx*, int32_t, SNode*);
+
+TEST_F(TableScanResetModeTest, streamScalarCacheBelongsToOneReaderScan) {
+  SStreamRuntimeInfo runtime = {};
+  handle_.uid = 42;
+  handle_.winRangeValid = true;
+  handle_.winRange.skey = 100;
+  handle_.winRange.ekey = 199;
+  handle_.streamRtInfo = &runtime;
+  task_.execModel = OPTR_EXEC_MODEL_STREAM;
+  task_.pStreamRuntimeInfo = &runtime;
+  STaskSubJobCtx ctx = {};
+  task_.pSubJobCtx = &ctx;
+  ctx.isStream = true;
+  ctx.idStr = const_cast<char*>("stream scalar test");
+  ctx.pTaskInfo = &task_;
+  ctx.subEndPoints = taosArrayInit_s(POINTER_BYTES, 2);
+  ctx.subResNodes = taosArrayInit_s(POINTER_BYTES, 2);
+  ASSERT_NE(ctx.subEndPoints, nullptr);
+  ASSERT_NE(ctx.subResNodes, nullptr);
+  ASSERT_EQ(0, reset(QUERY_TABLE_SCAN_RESET_FRESH));
+  EXPECT_TRUE(ctx.cacheStreamScalars);
+  EXPECT_EQ(nullptr, ctx.subResCache);
+
+  SRemoteValueNode remote = {};
+  remote.val.node.type = QUERY_NODE_REMOTE_VALUE;
+  remote.val.node.resType.type = TSDB_DATA_TYPE_VARCHAR;
+  remote.val.node.resType.bytes = 32;
+  remote.val.literal = taosStrdup("select value");
+  auto* node = reinterpret_cast<SNode*>(&remote);
+  // A failed fetch (no endpoint) must never become a cached NULL.
+  EXPECT_EQ(TSDB_CODE_QRY_SUBQ_NOT_FOUND, qFetchRemoteNode(&ctx, 1, node));
+  EXPECT_EQ(nullptr, ctx.subResCache);
+
+  struct FetchResult {
+    const char* value;
+    int scalarCalls;
+    int listCalls;
+  } result = {};
+  ctx.rpcHandle = &result;
+  Stub stub;
+  stub.set(fetchRemoteNodeImpl, +[](STaskSubJobCtx* ctx, int32_t, SNode* node) -> int32_t {
+    auto* response = static_cast<FetchResult*>(ctx->rpcHandle);
+    if (nodeType(node) == QUERY_NODE_REMOTE_VALUE_LIST) {
+      ++response->listCalls;
+      return TSDB_CODE_SUCCESS;
+    }
+    ++response->scalarCalls;
+    auto* value = reinterpret_cast<SValueNode*>(node);
+    value->translate = true;
+    value->isNull = response->value == nullptr;
+    if (!value->isNull) {
+      value->datum.p = static_cast<char*>(taosMemoryMalloc(VARSTR_HEADER_SIZE + 3));
+      if (!value->datum.p) return terrno;
+      varDataSetLen(value->datum.p, 3);
+      memcpy(varDataVal(value->datum.p), response->value, 3);
+    }
+    return TSDB_CODE_SUCCESS;
+  });
+
+  SRemoteValueListNode list = {};
+  list.node.type = QUERY_NODE_REMOTE_VALUE_LIST;
+  for (int n = 0; n < 2; ++n) {
+    ASSERT_EQ(0, qFetchRemoteNode(&ctx, 0, reinterpret_cast<SNode*>(&list)));
+    EXPECT_EQ(nullptr, ctx.subResCache);
+  }
+  EXPECT_EQ(2, result.listCalls);
+
+  const char* values[] = {"abc", "xyz", nullptr};
+  for (int scan = 0; scan < 3; ++scan) {
+    SCOPED_TRACE(scan);
+    // A recalculation can reuse this Reader with exactly the same UID and time range.
+    ASSERT_EQ(0, reset(QUERY_TABLE_SCAN_RESET_REUSE_READER));
+    EXPECT_EQ(nullptr, ctx.subResCache);
+    result.value = values[scan];
+    SRemoteValueNode first = {};
+    first.val.node = remote.val.node;
+    ASSERT_EQ(0, qFetchRemoteNode(&ctx, 1, reinterpret_cast<SNode*>(&first)));
+    nodesClearValueNode(&first.val);
+    ASSERT_NE(nullptr, ctx.subResCache);
+    EXPECT_EQ(nullptr, taosArrayGetP(ctx.subResCache, 0));
+    ASSERT_EQ(0, qFetchRemoteNode(&ctx, 1, node));
+    ASSERT_EQ(0, qFetchRemoteNode(&ctx, 1, node));
+    EXPECT_EQ(scan + 1, result.scalarCalls);
+    EXPECT_EQ(QUERY_NODE_REMOTE_VALUE, nodeType(node));
+    EXPECT_STREQ("select value", remote.val.literal);
+    EXPECT_EQ(values[scan] == nullptr, remote.val.isNull);
+    if (values[scan]) {
+      ASSERT_NE(nullptr, remote.val.datum.p);
+      EXPECT_EQ(0, memcmp(varDataVal(remote.val.datum.p), values[scan], 3));
+    }
+  }
+
+  runtime.funcInfo.isMultiGroupCalc = true;
+  ASSERT_EQ(0, reset(QUERY_TABLE_SCAN_RESET_FRESH));
+  EXPECT_FALSE(ctx.cacheStreamScalars);
+  EXPECT_EQ(nullptr, ctx.subResCache);
+  runtime.funcInfo.isMultiGroupCalc = false;
+  runtime.funcInfo.withExternalWindow = true;
+  ASSERT_EQ(0, reset(QUERY_TABLE_SCAN_RESET_FRESH));
+  EXPECT_FALSE(ctx.cacheStreamScalars);
+  runtime.funcInfo.withExternalWindow = false;
+  handle_.uid = 0;
+  ASSERT_EQ(0, reset(QUERY_TABLE_SCAN_RESET_FRESH));
+  EXPECT_FALSE(ctx.cacheStreamScalars);
+
+  nodesClearValueNode(&remote.val);
+  taosArrayDestroy(ctx.subResNodes);
+  taosArrayDestroy(ctx.subEndPoints);
+  task_.pSubJobCtx = nullptr;
+}
+
 TEST(execUtilTest, remoteScalarCopyPreservesConsumerBindings) {
   SValueNode source = {};
   source.node.type = QUERY_NODE_VALUE;
