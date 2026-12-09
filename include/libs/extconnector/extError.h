@@ -35,6 +35,16 @@ int32_t extBuildPushdownDiagnostic(int32_t tdCode, const SExtConnectorError* pEr
 int32_t extMapDiagnosticToCode(int32_t tdCode, const SExtPushdownDiagnostic* pDiag);
 int32_t extFormatPushdownDiagnosticHint(const SExtPushdownDiagnostic* pDiag, char* pBuf, int32_t bufLen);
 
+// Format the remote-side detail of a connector error into pBuf as a bracketed
+// suffix, e.g.
+//   "[source=s1, type=mysql, remote_code=1146, remote_message=Table '...' doesn't exist]"
+// Only fields that apply to the source type are printed (MySQL: remote_code,
+// PostgreSQL: remote_sqlstate, SQL Server / Oracle: both, InfluxDB:
+// http_status); remote_message is printed whenever non-empty.  pBuf is always
+// NUL-terminated.  Returns TSDB_CODE_SUCCESS when a detail was produced and
+// TSDB_CODE_INVALID_PARA when pErr is NULL or carries no remote information.
+int32_t extFormatErrorDetail(const SExtConnectorError* pErr, char* pBuf, int32_t bufLen);
+
 #ifdef __cplusplus
 }
 #endif

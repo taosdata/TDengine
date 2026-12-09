@@ -1352,11 +1352,13 @@ static int32_t extOpenReaderConnector(const SStreamTask *pTask, const SStreamExt
   extBuildSourceCfg(pExtSpec, plainPwd, &cfg);
   memset(plainPwd, 0, sizeof(plainPwd));
 
-  code = extConnectorOpen(&cfg, ppConn);
+  SExtConnectorError connErr = {0};
+  code = extConnectorOpenEx(&cfg, ppConn, &connErr);
   memset(cfg.password, 0, sizeof(cfg.password));
   if (code != TSDB_CODE_SUCCESS) {
-    ST_TASK_ELOG("ext: extConnectorOpen failed code:%d source=%s host=%s port=%d",
-                 code, pExtSpec->sourceName, pExtSpec->host, (int)pExtSpec->port);
+    ST_TASK_ELOG("ext: extConnectorOpen failed code:%d source=%s host=%s port=%d remoteMessage=%s",
+                 code, pExtSpec->sourceName, pExtSpec->host, (int)pExtSpec->port,
+                 connErr.remoteMessage[0] != '\0' ? connErr.remoteMessage : "(none)");
     return code;
   }
 
@@ -2780,10 +2782,12 @@ static int32_t extInflux18EnsureSchema(SStreamExtReaderInfo *pInfo, SExtConnecto
     return TSDB_CODE_SUCCESS;
   }
   SExtTableMeta *pMeta = NULL;
-  code = extConnectorGetTableSchema(pConn, pInfo->pInflux18Table, &pMeta);
+  SExtConnectorError schemaErr = {0};
+  code = extConnectorGetTableSchemaEx(pConn, pInfo->pInflux18Table, &pMeta, &schemaErr);
   if (code != TSDB_CODE_SUCCESS) {
-    ST_TASK_ELOG("ext: influx18 getTableSchema failed code:%d source:%s table:%s",
-                 code, pInfo->spec.sourceName, pInfo->spec.extTable);
+    ST_TASK_ELOG("ext: influx18 getTableSchema failed code:%d source:%s table:%s remoteMessage=%s",
+                 code, pInfo->spec.sourceName, pInfo->spec.extTable,
+                 schemaErr.remoteMessage[0] != '\0' ? schemaErr.remoteMessage : "(none)");
     return code;
   }
   pInfo->pInflux18Meta = pMeta;

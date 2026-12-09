@@ -6109,7 +6109,7 @@ TAOS_RES* stmtUseResult2(TAOS_STMT2* stmt) {
 }
 
 int32_t stmtAsyncBindThreadFunc(void* args) {
-  qInfo("async stmt bind thread started");
+  qDebug("async stmt bind thread started");
 
   ThreadArgs* targs = (ThreadArgs*)args;
   STscStmt2*  pStmt = (STscStmt2*)targs->stmt;
@@ -6158,7 +6158,7 @@ int32_t stmtAsyncBindThreadFunc(void* args) {
   (void)taosThreadMutexUnlock(&(pStmt->asyncBindParam.mutex));
   taosMemoryFree(args);
 
-  qInfo("async stmt bind thread stopped");
+  qDebug("async stmt bind thread stopped");
 
   return code;
 }
