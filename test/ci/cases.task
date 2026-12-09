@@ -149,6 +149,7 @@
 ,,y,.,./ci/pytest.sh pytest cases/30-NameLimits/test_db_tb_name_check.py
 ,,y,.,./ci/pytest.sh pytest cases/02-Databases/05-Sync/test_redistribute_vgroup_replica3_v2.py -N 6
 100,,y,.,env FQ_REQUIRED_SERVICES=mysql ./ci/pytest.sh pytest cases/18-StreamProcessing/20-UseCase/test_virtual_stream_ext_recovery.py
+100,,y,.,env FQ_REQUIRED_SERVICES=mysql ./ci/pytest.sh pytest cases/18-StreamProcessing/20-UseCase/test_virtual_stream_ext_error_detail.py
 ,1,y,.,./ci/pytest.sh pytest cases/14-JoinQueries/test_join.py
 ,,n,.,pytest cases/09-DataQuerying/08-SubQuery/test_scalar_sub3a.py
 100,,y,.,./ci/pytest.sh pytest cases/04-SuperTables/01-Create/test_stable_create_rowlength64k_benchmark.py
@@ -749,6 +750,13 @@
 100,,n,.,env FQ_REQUIRED_SERVICES=oracle ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_19_runtime_libs.py::TestFq19RuntimeLibs::test_oracle_runtime_libs_available cases/09-DataQuerying/19-FederatedQuery/test_fq_19_runtime_libs.py::TestFq19RuntimeLibs::test_oracle_missing_driver_uses_provider_error cases/09-DataQuerying/19-FederatedQuery/test_fq_19_runtime_libs.py::TestFq19RuntimeLibs::test_oracle_missing_unixodbc_uses_provider_error
 100,,n,.,env FQ_REQUIRED_SERVICES=oracle ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_19_runtime_libs.py::TestFq19RuntimeLibs::test_oracle_missing_instant_client_uses_provider_error cases/09-DataQuerying/19-FederatedQuery/test_fq_19_runtime_libs.py::TestFq19RuntimeLibs::test_oracle_pool_disconnect_reconnects
 100,,y,.,env FQ_REQUIRED_SERVICES=oracle ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_24_wide_column_list.py
+100,,y,.,env FQ_REQUIRED_SERVICES=mysql ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_01_external_source_lifecycle cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_02_connect_stage_detail cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_03_metadata_stage_detail cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_04_scan_stage_detail cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_05_use_namespace_error
+100,,y,.,env FQ_REQUIRED_SERVICES=mysql ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_06_virtual_table_flow cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_07_virtual_table_break_detail
+100,,y,.,env FQ_REQUIRED_SERVICES=mysql ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_12_client_statement_matrix cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_13_explain_flow cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_14_vstable_flow
+100,,y,.,env FQ_REQUIRED_SERVICES=pg ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_08_pg_auth_detail
+100,,y,.,env FQ_REQUIRED_SERVICES=sqlserver ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_09_sqlserver_auth_detail
+100,,y,.,env FQ_REQUIRED_SERVICES=oracle ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_10_oracle_auth_detail
+100,,y,.,env FQ_REQUIRED_SERVICES=influx ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_11_influx_auth_detail
 100,,y,.,env FQ_REQUIRED_SERVICES=mysql ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_mysql_window_order.py
 100,,y,.,env FQ_REQUIRED_SERVICES=pg ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_pg_window_order.py
 100,,y,.,env FQ_REQUIRED_SERVICES=oracle ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_oracle_window_order.py

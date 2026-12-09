@@ -237,7 +237,7 @@ int32_t qwBuildAndSendQueryRsp(int32_t rspType, SRpcHandleInfo *pConn, int32_t c
   // Propagate the executor's detailed error message when available.
   // Snapshot under extErrLock (dedicated latch, never nested in ctx->lock);
   // the serializer runs after unlock on the local copy.
-  char extBuf[512] = {0};
+  char extBuf[TSDB_EXT_ERR_MSG_LEN] = {0};
   if (ctx) {
     QW_LOCK(QW_READ, &ctx->extErrLock);
     const char* extMsg = ctx->taskHandle ? qGetExtErrMsg(ctx->taskHandle) : ctx->extErrMsg;
@@ -351,7 +351,7 @@ int32_t qwBuildAndSendFetchRsp(SQWTaskCtx *ctx, int32_t rspType, SRpcHandleInfo 
                                int32_t code) {
   bool localBlockFetch = ctx != NULL && ctx->localBlockSink;
   // Snapshot under extErrLock (dedicated latch, never nested in ctx->lock)
-  char extErrBuf[512] = {0};
+  char extErrBuf[TSDB_EXT_ERR_MSG_LEN] = {0};
   if (ctx != NULL && code != TSDB_CODE_SUCCESS) {
     QW_LOCK(QW_READ, &ctx->extErrLock);
     if (ctx->extErrMsg[0] != '\0') {

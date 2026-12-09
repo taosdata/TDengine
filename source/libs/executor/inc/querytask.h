@@ -121,7 +121,7 @@ struct SExecTaskInfo {
   const SCorrelationRuntimeOps* pCorrelationOps;
   SCorrelationTaskSession*      pCorrelationSession;
   SArray*                       pCorrelationStats;  // SExplainCorrelationStat entries for this task.
-  char                     extErrMsg[512];    // federated query: remote-side error message (empty string = none)
+  char                     extErrMsg[TSDB_EXT_ERR_MSG_LEN];  // federated query: remote-side error message (empty string = none)
   bool                     hasExtPushdownDiag;
   SExtPushdownDiagnostic   extPushdownDiag;
   void *charsetCxt;  // Cached connection converter; not owned by the task.

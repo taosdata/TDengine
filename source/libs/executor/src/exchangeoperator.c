@@ -175,7 +175,7 @@ typedef struct SSourceDataInfo {
   bool                tableSeq;
   char*               decompBuf;
   int32_t             decompBufSize;
-  char                extErrMsg[512]; // detail text carried back from the source task's failed fetch response
+  char                extErrMsg[TSDB_EXT_ERR_MSG_LEN]; // detail text carried back from the source task's failed fetch response
   SOrgTbInfo*         orgTbInfo;
   SArray*             batchOrgTbInfo; // SArray<SOrgTbInfo>
   SArray*             tagList;

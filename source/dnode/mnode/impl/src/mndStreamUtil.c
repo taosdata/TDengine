@@ -593,6 +593,7 @@ void mstResetSStmStatus(SStmStatus* pStatus) {
     pStatus->runners[i] = NULL;
   }
   pStatus->lastTrigMgmtReqId = 0;
+  pStatus->schemaErrMsg[0] = '\0';
 #ifdef TD_ENTERPRISE
   taosHashCleanup(pStatus->retiredExtReaders);
   pStatus->retiredExtReaders = NULL;

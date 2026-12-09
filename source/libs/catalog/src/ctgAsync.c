@@ -17,6 +17,7 @@
 
 #include "catalogInt.h"
 #include "extConnector.h"
+#include "extError.h"
 #include "extDialect.h"
 #include "query.h"
 #include "querynodes.h"
@@ -6740,6 +6741,21 @@ int32_t ctgDumpExtSourceRes(SCtgTask* pTask) {
   return TSDB_CODE_SUCCESS;
 }
 
+// Attach the connector's remote-side detail to a per-table result.  The parser
+// reads errMsg back through getExtTableMetaFromCache() and appends it to the
+// client-visible error text.  A NULL detail (no remote information, e.g. pool
+// exhaustion) leaves the message empty.
+static void ctgSetExtTableErrMsg(SMetaRes* pRes, const SExtConnectorError* pErr) {
+  if (NULL == pRes || NULL == pErr || pRes->errMsg != NULL) {
+    return;
+  }
+  char detail[TSDB_EXT_ERR_MSG_LEN] = {0};
+  if (TSDB_CODE_SUCCESS != extFormatErrorDetail(pErr, detail, (int32_t)sizeof(detail))) {
+    return;
+  }
+  pRes->errMsg = taosStrdup(detail);
+}
+
 // -----------------------------------------------------------------------------
 // Federated query Phase B: ctgFetchExtTableMetas
 //
@@ -6911,10 +6927,12 @@ int32_t ctgFetchExtTableMetas(SCtgJob* pJob) {
     // On TSDB_CODE_EXT_RESOURCE_EXHAUSTED the error propagates to the user callback;
     // the client must retry asynchronously using pJob->refId (not a pointer) so that
     // the reference stays valid even if the job is freed before the retry fires.
-    int32_t rc = extConnectorOpen(&cfg, &pHandle);
+    SExtConnectorError openErr = {0};
+    int32_t rc = extConnectorOpenEx(&cfg, &pHandle, &openErr);
     if (0 != rc) {
       qError("Phase B: extConnectorOpen for source '%s' failed, code:%d", pReq->sourceName, rc);
       res.code = rc;
+      ctgSetExtTableErrMsg(&res, &openErr);
       if (NULL == taosArrayPush(pJob->jobRes.pExtTableMetaRsp, &res)) { code = terrno; break; }
       continue;
     }
@@ -6991,13 +7009,16 @@ int32_t ctgFetchExtTableMetas(SCtgJob* pJob) {
     }
 
     SExtTableMeta* pMeta = NULL;
-    rc = extConnectorGetTableSchema(pHandle, &tblNode, &pMeta);
+    SExtConnectorError schemaErr = {0};
+    rc = extConnectorGetTableSchemaEx(pHandle, &tblNode, &pMeta, &schemaErr);
     extConnectorClose(pHandle);
 
     if (0 != rc) {
-      qError("Phase B: getTableSchema source='%s' table='%s' failed, code:%d",
-             pReq->sourceName, pReq->tableName, rc);
+      qError("Phase B: getTableSchema source='%s' table='%s' failed, code:%d, detail:%s",
+             pReq->sourceName, pReq->tableName, rc,
+             schemaErr.remoteMessage[0] != '\0' ? schemaErr.remoteMessage : "(none)");
       res.code = rc;
+      ctgSetExtTableErrMsg(&res, &schemaErr);
     } else {
       // Write a clone to the catalog cache (async, non-blocking); original goes to the caller.
       SExtTableMeta* pCacheCopy = extConnectorCloneTableSchema(pMeta);

@@ -2034,6 +2034,18 @@ static void fedScanFormatError(SFederatedScanOperatorInfo* pInfo, int32_t code,
   }
 }
 
+// Format a connector error that happened outside the query/fetch path (open or
+// schema lookup) and copy it to the task-level buffer.  Prefetch workers share
+// the task with the main operator, which owns the buffer, so they keep the
+// message in pInfo only.
+static void fedScanSetConnectorError(SFederatedScanOperatorInfo* pInfo, SExecTaskInfo* pTaskInfo, int32_t code,
+                                     const SExtConnectorError* pErr) {
+  fedScanFormatError(pInfo, code, pErr, NULL);
+  if (!pInfo->parallelPrefetch && NULL != pTaskInfo) {
+    tstrncpy(pTaskInfo->extErrMsg, pInfo->extErrMsg, sizeof(pTaskInfo->extErrMsg));
+  }
+}
+
 // ---------------------------------------------------------------------------
 // VStb dynamic query: build SQL + column type mappings at runtime
 // ---------------------------------------------------------------------------
@@ -2176,11 +2188,14 @@ static int32_t fedScanBuildVStbQueryAndMappings(SFederatedScanOperatorInfo* pInf
   }
 
   // Get ext table schema from remote source
-  code = extConnectorGetTableSchema(pInfo->pConnHandle, &tempExtTable, &pMeta);
+  SExtConnectorError schemaErr = {0};
+  code = extConnectorGetTableSchemaEx(pInfo->pConnHandle, &tempExtTable, &pMeta, &schemaErr);
   if (code != TSDB_CODE_SUCCESS || pMeta == NULL) {
-    qError("FederatedScan VStb: getTableSchema failed for %s.%s, code=0x%x",
-           pFsParam->dbName, pFsParam->tableName, code);
     code = code ? code : TSDB_CODE_EXT_TABLE_NOT_EXIST;
+    fedScanFormatError(pInfo, code, &schemaErr, NULL);
+    qError("FederatedScan VStb: getTableSchema failed for %s.%s, code=0x%x %s",
+           pFsParam->dbName, pFsParam->tableName, code,
+           pInfo->extErrMsg[0] != '\0' ? pInfo->extErrMsg : tstrerror(code));
     QUERY_CHECK_CODE(code, lino, _return);
   }
 
@@ -2853,8 +2868,12 @@ static int32_t fedScanPrepareInfluxV1(SFederatedScanOperatorInfo* pInfo, SExecTa
     tstrncpy(table.srcDatabase, database, sizeof(table.srcDatabase));
     tstrncpy(table.table.tableName, param->tableName, sizeof(table.table.tableName));
     tstrncpy(table.remoteTableName, param->tableName, sizeof(table.remoteTableName));
-    code = extConnectorGetTableSchema(pInfo->pConnHandle, &table, &meta);
-    if (code != TSDB_CODE_SUCCESS) goto _return;
+    SExtConnectorError schemaErr = {0};
+    code = extConnectorGetTableSchemaEx(pInfo->pConnHandle, &table, &meta, &schemaErr);
+    if (code != TSDB_CODE_SUCCESS) {
+      fedScanSetConnectorError(pInfo, pTaskInfo, code, &schemaErr);
+      goto _return;
+    }
     int32_t numColumns = 1 + (int32_t)taosArrayGetSize(param->colMap);
     mappings = taosMemoryCalloc(numColumns, sizeof(*mappings));
     if (mappings == NULL) { code = TSDB_CODE_OUT_OF_MEMORY; goto _return; }
@@ -3261,11 +3280,13 @@ _restart:  // Entry point for phase-2 re-execution in twoPassMode
            fedScanSourceTypeName(pFedNode->sourceType));
 
     // 1.2 Open connection
-    code = extConnectorOpen(&cfg, &pInfo->pConnHandle);
+    SExtConnectorError connErr = {0};
+    code = extConnectorOpenEx(&cfg, &pInfo->pConnHandle, &connErr);
     code = fedScanNormalizeInfluxAuthCode(pInfo, code);
     if (code) {
+      fedScanSetConnectorError(pInfo, pTaskInfo, code, &connErr);
       qError("FederatedScan: connect failed, source=%s host=%s:%d, code=0x%x %s",
-             cfg.source_name, cfg.host, cfg.port, code, tstrerror(code));
+             cfg.source_name, cfg.host, cfg.port, code, pInfo->extErrMsg);
       QUERY_CHECK_CODE(code, lino, _return);
     }
 
@@ -3281,6 +3302,9 @@ _restart:  // Entry point for phase-2 re-execution in twoPassMode
         SExtPushdownDiagnostic diag = {0};
         code = fedScanInfluxV1PushdownError(pInfo, code, &diag);
         fedScanRememberDiagnostic(pInfo, pTaskInfo, &diag);
+        if (!pInfo->parallelPrefetch && '\0' != pInfo->extErrMsg[0]) {
+          tstrncpy(pTaskInfo->extErrMsg, pInfo->extErrMsg, sizeof(pTaskInfo->extErrMsg));
+        }
         extConnectorClose(pInfo->pConnHandle);
         pInfo->pConnHandle = NULL;
         QUERY_CHECK_CODE(code, lino, _return);

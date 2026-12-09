@@ -192,7 +192,8 @@ static inline void freeExtSourceInfo(SExtSourceInfo* pInfo) {
 }
 int32_t getExtTableMetaFromCache(SParseMetaCache* pMetaCache, const char* sourceName,
                                   const char* mid0, const char* mid1,
-                                  const char* tableName, SExtTableMeta** ppMeta);
+                                  const char* tableName, SExtTableMeta** ppMeta,
+                                  const char** ppErrMsg);
 int32_t getTableMetaFromCache(SParseMetaCache* pMetaCache, const SName* pName, STableMeta** pMeta);
 int32_t getTableNameFromCache(SParseMetaCache* pMetaCache, const SName* pName, char* pTbName);
 int32_t getViewMetaFromCache(SParseMetaCache* pMetaCache, const SName* pName, STableMeta** pMeta);
