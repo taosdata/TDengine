@@ -106,7 +106,20 @@ static int32_t tDeserializeSMonitorParas(SDecoder *decoder, SMonitorParas *pMoni
   TAOS_CHECK_RETURN(tDecodeI32(decoder, &pMonitorParas->tsSlowLogMaxLen));
   TAOS_CHECK_RETURN(tDecodeI32(decoder, &pMonitorParas->tsSlowLogThreshold));
   TAOS_CHECK_RETURN(tDecodeI32(decoder, &pMonitorParas->tsSlowLogThresholdTest));  // Obsolete
-  TAOS_CHECK_RETURN(tDecodeCStrTo(decoder, pMonitorParas->tsSlowLogExceptDb));
+  // tDecodeCStrTo() cannot tell a zero wire length (no payload) from an empty string: with wireLen == 0
+  // at the end of the decode window it memcpy's the terminating NUL from one-past-end. The encoder
+  // (tEncodeCStr) never emits wireLen == 0 for this char array, so decode the raw blob and require a
+  // non-zero length, the array capacity as upper bound, and a trailing '\0' before copying.
+  {
+    uint8_t *pStr = NULL;
+    uint32_t strLen = 0;
+    TAOS_CHECK_RETURN(tDecodeBinary(decoder, &pStr, &strLen));
+    if (strLen == 0 || strLen > sizeof(pMonitorParas->tsSlowLogExceptDb) ||
+        pStr[strLen - 1] != '\0') {
+      TAOS_RETURN(TSDB_CODE_INVALID_MSG);
+    }
+    TAOS_MEMCPY(pMonitorParas->tsSlowLogExceptDb, pStr, strLen);
+  }
   return 0;
 }
 
