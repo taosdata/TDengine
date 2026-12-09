@@ -1133,10 +1133,33 @@ static int32_t syncHbTimerStart(SSyncNode* pSyncNode, SSyncTimer* pSyncTimer) {
   int32_t code = 0;
   int64_t tsNow = taosGetTimestampMs();
   if (syncIsInit()) {
+    // syncHbTimerDataAcquire() returns a referenced object.  Keep that
+    // reference until this function is done with pData; otherwise a
+    // concurrent syncHbTimerStop() may drop the last reference and free the
+    // object while we are still reading pData->rid below.
     SSyncHbTimerData* pData = syncHbTimerDataAcquire(pSyncTimer->hbDataRid);
     if (pData == NULL) {
       pData = taosMemoryMalloc(sizeof(SSyncHbTimerData));
+      if (pData == NULL) {
+        sError("vgId:%d, failed to allocate hb timer data", pSyncNode->vgId);
+        return TSDB_CODE_OUT_OF_MEMORY;
+      }
       pData->rid = syncHbTimerDataAdd(pData);
+      if (pData->rid <= 0) {
+        sError("vgId:%d, failed to register hb timer data, rid:%" PRId64, pSyncNode->vgId, pData->rid);
+        taosMemoryFree(pData);
+        return TSDB_CODE_SYN_INTERNAL_ERROR;
+      }
+      // syncHbTimerDataAdd() leaves one reference owned by the timer manager,
+      // which syncHbTimerStop() removes.  Take a second reference for this
+      // call so that the object cannot be freed underneath us when stop runs
+      // from the vnode management thread at the same time.
+      if (syncHbTimerDataAcquire(pData->rid) == NULL) {
+        sError("vgId:%d, failed to hold hb timer data, rid:%" PRId64, pSyncNode->vgId, pData->rid);
+        syncHbTimerDataRemove(pData->rid);
+        return TSDB_CODE_SYN_INTERNAL_ERROR;
+      }
+      sDebug("vgId:%d, hb timer data created, rid:%" PRId64, pSyncNode->vgId, pData->rid);
     }
     pSyncTimer->hbDataRid = pData->rid;
     pSyncTimer->timeStamp = tsNow;
@@ -1155,6 +1178,13 @@ static int32_t syncHbTimerStart(SSyncNode* pSyncNode, SSyncTimer* pSyncTimer) {
     if (stopped) {
       sWarn("vgId:%d, reset hb timer stopped:%d", pSyncNode->vgId, stopped);
     }
+
+    sDebug("vgId:%d, hb timer started, rid:%" PRId64 ", logicClock:%" PRIu64, pSyncNode->vgId, pData->rid,
+           pSyncTimer->logicClock);
+    // Drop the reference acquired above.  If a concurrent stop already
+    // removed the timer manager's reference, this is the last one and frees
+    // pData only after all reads above have completed.
+    syncHbTimerDataRelease(pData);
   } else {
     code = TSDB_CODE_SYN_INTERNAL_ERROR;
     sError("vgId:%d, start ctrl hb timer error, sync env is stop", pSyncNode->vgId);
