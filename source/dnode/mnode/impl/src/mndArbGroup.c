@@ -324,7 +324,7 @@ _OVER:
   (void)taosThreadMutexUnlock(&pOld->mutex);
 
   if (mndIsLeader(pSdb->pMnode)) {
-    mInfo("arbgroup:%d, remove from arb Update Hash", pOld->vgId);
+    mDebug("arbgroup:%d, remove from arb Update Hash", pOld->vgId);
     if (taosHashRemove(arbUpdateHash, &pOld->vgId, sizeof(int32_t)) != 0) {
       mError("arbgroup:%d, failed to remove from arb Update Hash", pOld->vgId);
     }
@@ -653,7 +653,7 @@ static int32_t mndSendArbSetAssignedLeaderReq(SMnode *pMnode, int32_t dnodeId, i
   if (code != 0) {
     mError("arbgroup:%d, failed to send arb-set-assigned request to dnode:%d since 0x%x", vgId, dnodeId, code);
   } else {
-    mInfo("arbgroup:%d, send arb-set-assigned request to dnode:%d", vgId, dnodeId);
+    mDebug("arbgroup:%d, send arb-set-assigned request to dnode:%d", vgId, dnodeId);
   }
   return code;
 }
@@ -919,7 +919,7 @@ static int32_t mndArbProcessTimer(SRpcMsg *pReq) {
       case CHECK_SYNC_CHECK_SYNC:
         (void)mndSendArbCheckSyncReq(pMnode, vgId, arbToken, term, arbGroupDup.members[0].state.token,
                                      arbGroupDup.members[1].state.token);
-        mInfo("arbgroup:%d, send vnode-arb-check-sync request", vgId);
+        mDebug("arbgroup:%d, send vnode-arb-check-sync request", vgId);
         break;
       case CHECK_SYNC_UPDATE:
         if (!pUpdateArray) {
@@ -1009,7 +1009,7 @@ static int32_t mndArbPutUpdateArbIntoWQ(SMnode *pMnode, SArbGroup *pNewGroup) {
   ret = tmsgPutToQueue(&pMnode->msgCb, WRITE_QUEUE, &rpcMsg);
   if (ret != 0) goto _OVER;
 
-  mInfo("arbgroup:%d, put into arb update hash", pNewGroup->vgId);
+  mDebug("arbgroup:%d, put into arb update hash", pNewGroup->vgId);
   if ((ret = taosHashPut(arbUpdateHash, &pNewGroup->vgId, sizeof(pNewGroup->vgId), NULL, 0)) != 0) goto _OVER;
 
 _OVER:
@@ -1036,7 +1036,7 @@ static int32_t mndArbPutBatchUpdateIntoWQ(SMnode *pMnode, SArray *newGroupArray)
     mndInitArbUpdateGroup(pNewGroup, &newGroup);
 
     if (taosArrayPush(pArray, &newGroup) == NULL) goto _OVER;
-    mInfo("arbgroup:%d, put into arb update hash in array", pNewGroup->vgId);
+    mDebug("arbgroup:%d, put into arb update hash in array", pNewGroup->vgId);
     if ((ret = taosHashPut(arbUpdateHash, &pNewGroup->vgId, sizeof(pNewGroup->vgId), NULL, 0)) != 0) {
       mError("arbgroup:%d, failed to put into arb update hash since %s", pNewGroup->vgId, tstrerror(ret));
       goto _OVER;

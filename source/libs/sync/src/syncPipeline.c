@@ -716,7 +716,7 @@ int32_t syncFsmExecute(SSyncNode* pNode, SSyncFSM* pFsm, ESyncState role, SyncTe
   }
 
   if (pEntry->originalRpcType == TDMT_VND_COMMIT) {
-    sInfo("vgId:%d, index:%" PRId64 ", fsm execute vnode commit, term:%" PRId64, pNode->vgId, pEntry->index,
+    sDebug("vgId:%d, index:%" PRId64 ", fsm execute vnode commit, term:%" PRId64, pNode->vgId, pEntry->index,
           pEntry->term);
   }
 
@@ -831,7 +831,7 @@ int32_t syncLogBufferCommit(SSyncLogBuffer* pBuf, SSyncNode* pNode, int64_t comm
   if (commitIndex <= pBuf->commitIndex) {
     sGDebug(trace, "vgId:%d, stale commit index:%" PRId64 ", notified:%" PRId64, vgId, commitIndex, pBuf->commitIndex);
     if (!pNode->restoreFinish && commitIndex > 0 && commitIndex == pBuf->commitIndex) {
-      sInfo("vgId:%d, try to get entry for restore check at index:%" PRId64, vgId, commitIndex);
+      sDebug("vgId:%d, try to get entry for restore check at index:%" PRId64, vgId, commitIndex);
       int32_t ret = syncLogBufferGetOneEntry(pBuf, pNode, commitIndex, &inBuf, &pEntry);
       if (ret != 0) {
         sWarn("vgId:%d, failed to get entry for restore check at index:%" PRId64, vgId, commitIndex);

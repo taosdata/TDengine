@@ -3603,7 +3603,7 @@ static int32_t getTableListImpl(void* pVnode, SScanPhysiNode* pScanNode, SNode* 
     numOfTables = taosArrayGetSize(pUidList);
 
     if (!bypassTagFilterCache && canCacheTagEqCondFilter) {
-      qInfo("%s, suid:%" PRIu64 ", add uid list to stable tag filter cache, "
+      qDebug("%s, suid:%" PRIu64 ", add uid list to stable tag filter cache, "
             "uidListSize:%d, origin key:%" PRIu64 ",%" PRIu64,
             idstr, pScanNode->suid, (int32_t)numOfTables,
             *(uint64_t*)context.digest, *(uint64_t*)(context.digest + 8));

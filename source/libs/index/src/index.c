@@ -536,14 +536,14 @@ static int32_t idxTermSearch(SIndex* sIdx, SIndexTermQuery* query, SArray** resu
         goto END;
       }
       int64_t tfCost = taosGetTimestampUs() - st;
-      indexInfo("tfile search cost: %" PRIu64 "us", tfCost);
+      indexDebug("tfile search cost: %" PRIu64 "us", tfCost);
     }
   } else {
     indexError("corrupt at index(cache) col:%s val: %s", term->colName, term->colVal);
     goto END;
   }
   int64_t cost = taosGetTimestampUs() - st;
-  indexInfo("search cost: %" PRIu64 "us", cost);
+  indexDebug("search cost: %" PRIu64 "us", cost);
 
   code = idxTRsltMergeTo(tr, *result);
   TAOS_CHECK_GOTO(code, NULL, END);
@@ -753,7 +753,7 @@ int32_t idxFlushCacheToTFile(SIndex* sIdx, void* cache, bool quit) {
     indexError("failed to merge since %s", tstrerror(code));
   } else {
     int64_t cost = taosGetTimestampUs() - st;
-    indexInfo("success to merge , time cost: %" PRId64 "ms", cost / 1000);
+    indexDebug("success to merge , time cost: %" PRId64 "ms", cost / 1000);
   }
 
 _exception:
@@ -804,7 +804,7 @@ static int64_t idxGetAvailableVer(SIndex* sIdx, IndexCache* cache) {
 
   if (rd != NULL) {
     ver = (ver > rd->header.version ? ver : rd->header.version) + 1;
-    indexInfo("header: %" PRId64 ", ver: %" PRId64, rd->header.version, ver);
+    indexDebug("header: %" PRId64 ", ver: %" PRId64, rd->header.version, ver);
   }
   tfileReaderUnRef(rd);
   return ver;
@@ -836,7 +836,7 @@ static int32_t idxGenTFile(SIndex* sIdx, IndexCache* cache, SArray* batch) {
   if (code != 0) {
     goto END;
   }
-  indexInfo("success to create tfile, reopen it, %s", reader->ctx->file.buf);
+  indexDebug("success to create tfile, reopen it, %s", reader->ctx->file.buf);
 
   IndexTFile* tf = (IndexTFile*)sIdx->tindex;
 

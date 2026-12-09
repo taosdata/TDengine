@@ -4642,7 +4642,7 @@ void destroyIntervalOperatorInfo(void* param) {
 
   if (pInfo->pOperator != NULL && pInfo->pOperator->pTaskInfo != NULL) {
     SIntervalTimingInfo* pTiming = &pInfo->timing;
-    qInfo("%s interval timing open:%" PRId64 "/%.3fms downstream:%" PRId64 "/%.3fms "
+    qDebug("%s interval timing open:%" PRId64 "/%.3fms downstream:%" PRId64 "/%.3fms "
           "set_input:%" PRId64 "/%.3fms hash:%" PRId64 "/%.3fms output:%" PRId64 "/%.3fms "
           "apply:%" PRId64 "/%.3fms seek:%" PRId64 "/%.3fms init:%" PRId64 "/%.3fms "
           "build:%" PRId64 "/%.3fms filter:%" PRId64 "/%.3fms",

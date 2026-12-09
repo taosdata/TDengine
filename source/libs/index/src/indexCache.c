@@ -734,7 +734,7 @@ int idxCacheSearch(void* cache, SIndexTermQuery* query, SIdxTRslt* result, STerm
 
   idxMemUnRef(mem);
   idxMemUnRef(imm);
-  indexInfo("cache search, time cost %" PRIu64 "us", taosGetTimestampUs() - st);
+  indexDebug("cache search, time cost %" PRIu64 "us", taosGetTimestampUs() - st);
 
   return ret;
 }

@@ -984,7 +984,7 @@ _error:
 
 int8_t bseSkipCommit(SBse *pBse, SBseLiveFileInfo *info) {
   if (info->size == 0) {
-    bseInfo("vgId:%d no data to commit", BSE_VGID(pBse));
+    bseDebug("vgId:%d no data to commit", BSE_VGID(pBse));
     return 1;
   }
   return 0;

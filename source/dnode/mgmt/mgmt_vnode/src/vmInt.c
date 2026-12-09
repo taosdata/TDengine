@@ -235,7 +235,7 @@ void vmReleaseVnode(SVnodeMgmt *pMgmt, SVnodeObj *pVnode) {
 
 static int32_t vmRegisterRunningState(SVnodeMgmt *pMgmt, SVnodeObj *pVnode) {
   SVnodeObj *pOld = NULL;
-  dInfo("vgId:%d, put vnode into running hash", pVnode->vgId);
+  dDebug("vgId:%d, put vnode into running hash", pVnode->vgId);
 
   int32_t r = taosHashGetDup(pMgmt->runngingHash, &pVnode->vgId, sizeof(int32_t), (void *)&pOld);
   if (r != 0) {
@@ -250,7 +250,7 @@ static int32_t vmRegisterRunningState(SVnodeMgmt *pMgmt, SVnodeObj *pVnode) {
 }
 
 static void vmUnRegisterRunningState(SVnodeMgmt *pMgmt, int32_t vgId) {
-  dInfo("vgId:%d, remove from hash", vgId);
+  dDebug("vgId:%d, remove from hash", vgId);
   int32_t r = taosHashRemove(pMgmt->runngingHash, &vgId, sizeof(int32_t));
   if (r != 0) {
     dError("vgId:%d, failed to remove vnode since %s", vgId, tstrerror(r));
@@ -259,7 +259,7 @@ static void vmUnRegisterRunningState(SVnodeMgmt *pMgmt, int32_t vgId) {
 
 static int32_t vmRegisterClosedState(SVnodeMgmt *pMgmt, SVnodeObj *pVnode) {
   int32_t    code = 0;
-  dInfo("vgId:%d, put into closed hash", pVnode->vgId);
+  dDebug("vgId:%d, put into closed hash", pVnode->vgId);
   SVnodeObj *pClosedVnode = taosMemoryCalloc(1, sizeof(SVnodeObj));
   if (pClosedVnode == NULL) {
     dError("failed to alloc vnode since %s", terrstr());
@@ -282,7 +282,7 @@ static int32_t vmRegisterClosedState(SVnodeMgmt *pMgmt, SVnodeObj *pVnode) {
   if (pOld) {
     vmFreeVnodeObj(&pOld);
   }
-  dInfo("vgId:%d, put vnode to closedHash", pVnode->vgId);
+  dDebug("vgId:%d, put vnode to closedHash", pVnode->vgId);
   r = taosHashPut(pMgmt->closedHash, &pVnode->vgId, sizeof(int32_t), &pClosedVnode, sizeof(SVnodeObj *));
   if (r != 0) {
     dError("vgId:%d, failed to put vnode to closedHash", pVnode->vgId);
@@ -293,14 +293,14 @@ static int32_t vmRegisterClosedState(SVnodeMgmt *pMgmt, SVnodeObj *pVnode) {
 
 static void vmUnRegisterClosedState(SVnodeMgmt *pMgmt, SVnodeObj *pVnode) {
   SVnodeObj *pOld = NULL;
-  dInfo("vgId:%d, remove from closed hash", pVnode->vgId);
+  dDebug("vgId:%d, remove from closed hash", pVnode->vgId);
   int32_t r = taosHashGetDup(pMgmt->closedHash, &pVnode->vgId, sizeof(int32_t), (void *)&pOld);
   if (r != 0) {
     dError("vgId:%d, failed to get vnode from closedHash", pVnode->vgId);
   }
   if (pOld != NULL) {
     vmFreeVnodeObj(&pOld);
-    dInfo("vgId:%d, remove from closedHash", pVnode->vgId);
+    dDebug("vgId:%d, remove from closedHash", pVnode->vgId);
     r = taosHashRemove(pMgmt->closedHash, &pVnode->vgId, sizeof(int32_t));
     if (r != 0) {
       if (r == TSDB_CODE_NOT_FOUND) {
@@ -477,45 +477,45 @@ void vmCloseVnode(SVnodeMgmt *pMgmt, SVnodeObj *pVnode, bool commitAndRemoveWal,
   if (pVnode->failed) {
     goto _closed;
   }
-  dInfo("vgId:%d, pre close", pVnode->vgId);
+  dDebug("vgId:%d, pre close", pVnode->vgId);
   vnodePreClose(pVnode->pImpl);
 
-  dInfo("vgId:%d, wait for vnode ref become 0", pVnode->vgId);
+  dDebug("vgId:%d, wait for vnode ref become 0", pVnode->vgId);
   while (pVnode->refCount > 0) taosMsleep(10);
 
-  dInfo("vgId:%d, wait for vnode write queue:%p is empty, thread:%08" PRId64, pVnode->vgId, pVnode->pWriteW.queue,
+  dDebug("vgId:%d, wait for vnode write queue:%p is empty, thread:%08" PRId64, pVnode->vgId, pVnode->pWriteW.queue,
         taosQueueGetThreadId(pVnode->pWriteW.queue));
   tMultiWorkerCleanup(&pVnode->pWriteW);
 
-  dInfo("vgId:%d, wait for vnode sync queue:%p is empty, thread:%08" PRId64, pVnode->vgId, pVnode->pSyncW.queue,
+  dDebug("vgId:%d, wait for vnode sync queue:%p is empty, thread:%08" PRId64, pVnode->vgId, pVnode->pSyncW.queue,
         taosQueueGetThreadId(pVnode->pSyncW.queue));
   tMultiWorkerCleanup(&pVnode->pSyncW);
 
-  dInfo("vgId:%d, wait for vnode sync rd queue:%p is empty, thread:%08" PRId64, pVnode->vgId, pVnode->pSyncRdW.queue,
+  dDebug("vgId:%d, wait for vnode sync rd queue:%p is empty, thread:%08" PRId64, pVnode->vgId, pVnode->pSyncRdW.queue,
         taosQueueGetThreadId(pVnode->pSyncRdW.queue));
   tMultiWorkerCleanup(&pVnode->pSyncRdW);
 
-  dInfo("vgId:%d, wait for vnode apply queue:%p is empty, thread:%08" PRId64, pVnode->vgId, pVnode->pApplyW.queue,
+  dDebug("vgId:%d, wait for vnode apply queue:%p is empty, thread:%08" PRId64, pVnode->vgId, pVnode->pApplyW.queue,
         taosQueueGetThreadId(pVnode->pApplyW.queue));
   tMultiWorkerCleanup(&pVnode->pApplyW);
 
-  dInfo("vgId:%d, wait for vnode fetch queue:%p is empty, thread:%08" PRId64, pVnode->vgId, pVnode->pFetchQ,
+  dDebug("vgId:%d, wait for vnode fetch queue:%p is empty, thread:%08" PRId64, pVnode->vgId, pVnode->pFetchQ,
         taosQueueGetThreadId(pVnode->pFetchQ));
   while (!taosQueueEmpty(pVnode->pFetchQ)) taosMsleep(10);
 
-    dInfo("vgId:%d, wait for vnode backup queue:%p is empty, thread:%08" PRId64, pVnode->vgId, pVnode->pBackupQ,
+    dDebug("vgId:%d, wait for vnode backup queue:%p is empty, thread:%08" PRId64, pVnode->vgId, pVnode->pBackupQ,
       taosQueueGetThreadId(pVnode->pBackupQ));
     while (!taosQueueEmpty(pVnode->pBackupQ)) taosMsleep(10);
 
-  dInfo("vgId:%d, wait for vnode query queue:%p is empty", pVnode->vgId, pVnode->pQueryQ);
+  dDebug("vgId:%d, wait for vnode query queue:%p is empty", pVnode->vgId, pVnode->pQueryQ);
   while (!taosQueueEmpty(pVnode->pQueryQ)) taosMsleep(10);
 
-  dInfo("vgId:%d, wait for vnode stream reader queue:%p is empty", pVnode->vgId, pVnode->pStreamReaderQ);
+  dDebug("vgId:%d, wait for vnode stream reader queue:%p is empty", pVnode->vgId, pVnode->pStreamReaderQ);
   while (!taosQueueEmpty(pVnode->pStreamReaderQ)) taosMsleep(10);
 
-  dInfo("vgId:%d, all vnode queues are empty", pVnode->vgId);
+  dDebug("vgId:%d, all vnode queues are empty", pVnode->vgId);
 
-  dInfo("vgId:%d, post close", pVnode->vgId);
+  dDebug("vgId:%d, post close", pVnode->vgId);
   vnodePostClose(pVnode->pImpl);
 
   vmFreeQueue(pMgmt, pVnode);

@@ -713,7 +713,7 @@ int32_t metaGetCachedTableUidList(void* pVnode, tb_uid_t suid, const uint8_t* pK
 
   uint32_t acc = pMeta->pCache->sTagFilterResCache.accTimes;
   if ((*pEntry)->hitTimes % 5000 == 0 && (*pEntry)->hitTimes > 0) {
-    metaInfo("vgId:%d cache hit:%d, total acc:%d, rate:%.2f", vgId, (*pEntry)->hitTimes, acc,
+    metaDebug("vgId:%d cache hit:%d, total acc:%d, rate:%.2f", vgId, (*pEntry)->hitTimes, acc,
              ((double)(*pEntry)->hitTimes) / acc);
   }
 
@@ -830,7 +830,7 @@ static void freeUidCachePayload(const void* key, size_t keyLen, void* value, voi
     int32_t code = taosHashRemove((*pEntry)->set, &p[2], sizeof(uint64_t) * 2);
     if (code == TSDB_CODE_SUCCESS) {
       double el = (taosGetTimestampUs() - st) / 1000.0;
-      metaInfo("clear items in meta-cache, remain cached item:%d, elapsed time:%.2fms", taosHashGetSize((*pEntry)->set),
+      metaDebug("clear items in meta-cache, remain cached item:%d, elapsed time:%.2fms", taosHashGetSize((*pEntry)->set),
                el);
     }
   }
@@ -1757,7 +1757,7 @@ int32_t metaGetCachedTbGroup(void* pVnode, tb_uid_t suid, const uint8_t* pKey, i
 
   uint32_t acc = pMeta->pCache->STbGroupResCache.accTimes;
   if ((*pEntry)->hitTimes % 5000 == 0 && (*pEntry)->hitTimes > 0) {
-    metaInfo("vgId:%d tb group cache hit:%d, total acc:%d, rate:%.2f", vgId, (*pEntry)->hitTimes, acc,
+    metaDebug("vgId:%d tb group cache hit:%d, total acc:%d, rate:%.2f", vgId, (*pEntry)->hitTimes, acc,
              ((double)(*pEntry)->hitTimes) / acc);
   }
 

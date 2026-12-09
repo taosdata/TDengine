@@ -317,7 +317,7 @@ int32_t bseTableMgtCommit(STableMgt *pMgt, SBseLiveFileInfo *pInfo) {
 
   SSubTableMgt *pSubMgt = pMgt->pCurrTableMgt;
   if (pSubMgt == NULL) {
-    bseInfo("nothing to commit table");
+    bseDebug("nothing to commit table");
     return code;
   }
 
@@ -327,7 +327,7 @@ _error:
   if (code != 0) {
     bseError("failed to commit table at line %d since %s", lino, tstrerror(code));
   } else {
-    bseInfo("succ to commit bse table");
+    bseDebug("succ to commit bse table");
   }
   return code;
 }
@@ -589,7 +589,7 @@ int32_t tableBuilderMgtCommit(STableBuilderMgt *pMgt, SBseLiveFileInfo *pInfo) {
   (void)taosThreadRwlockWrlock(&pMgt->mutex);
   pBuilder = pMgt->p;
 
-  bseInfo("start to commit bse table builder mem %p, immu mem %p", pBuilder->pMemTable, pBuilder->pImmuMemTable);
+  bseDebug("start to commit bse table builder mem %p, immu mem %p", pBuilder->pMemTable, pBuilder->pImmuMemTable);
   pBuilder->pImmuMemTable = pBuilder->pMemTable;
   pBuilder->pMemTable = NULL;
   (void)taosThreadRwlockUnlock(&pMgt->mutex);

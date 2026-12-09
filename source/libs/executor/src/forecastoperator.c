@@ -418,7 +418,7 @@ static int32_t forecastAggregateBlocks(SForecastSupp* pSupp, SSDataBlock* pResBl
   code = forecastAnalysis(pSupp, pResBlock, pId);
   QUERY_CHECK_CODE(code, lino, _end);
 
-  uInfo("%s block:%d, forecast finalize", pId, pSupp->numOfBlocks);
+  uDebug("%s block:%d, forecast finalize", pId, pSupp->numOfBlocks);
 
 _end:
   pSupp->numOfBlocks = 0;

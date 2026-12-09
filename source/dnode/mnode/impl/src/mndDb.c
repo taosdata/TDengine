@@ -3016,7 +3016,7 @@ static int32_t mndTrimDbWal(SMnode *pMnode, SDbObj *pDb) {
     if (code != 0) {
       mError("vgId:%d, failed to send vnode-trim-wal request since 0x%x", pVgroup->vgId, code);
     } else {
-      mInfo("vgId:%d, send vnode-trim-wal request to vnode", pVgroup->vgId);
+      mDebug("vgId:%d, send vnode-trim-wal request to vnode", pVgroup->vgId);
     }
     sdbRelease(pSdb, pVgroup);
   }

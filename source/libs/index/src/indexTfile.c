@@ -272,7 +272,7 @@ static int32_t tfSearchTerm(void* reader, SIndexTerm* tem, SIdxTRslt* tr) {
   if (fstGet(((TFileReader*)reader)->fst, &key, &offset)) {
     int64_t et = taosGetTimestampUs();
     int64_t cost = et - st;
-    indexInfo("index: %" PRIu64 ", col: %s, colVal: %s, found table info in tindex, time cost: %" PRIu64 "us",
+    indexDebug("index: %" PRIu64 ", col: %s, colVal: %s, found table info in tindex, time cost: %" PRIu64 "us",
               tem->suid, tem->colName, tem->colVal, cost);
 
     ret = tfileReaderLoadTableIds((TFileReader*)reader, offset, tr->total);
@@ -282,7 +282,7 @@ static int32_t tfSearchTerm(void* reader, SIndexTerm* tem, SIdxTRslt* tr) {
       return ret;
     }
     cost = taosGetTimestampUs() - et;
-    indexInfo("index: %" PRIu64 ", col: %s, colVal: %s, load all table info, time cost: %" PRIu64 "us", tem->suid,
+    indexDebug("index: %" PRIu64 ", col: %s, colVal: %s, load all table info, time cost: %" PRIu64 "us", tem->suid,
               tem->colName, tem->colVal, cost);
   }
   fstSliceDestroy(&key);
@@ -419,7 +419,7 @@ static int32_t tfSearchTerm_JSON(void* reader, SIndexTerm* tem, SIdxTRslt* tr) {
   if (fstGet(((TFileReader*)reader)->fst, &key, &offset)) {
     int64_t et = taosGetTimestampUs();
     int64_t cost = et - st;
-    indexInfo("index: %" PRIu64 ", col: %s, colVal: %s, found table info in tindex, time cost: %" PRIu64 "us",
+    indexDebug("index: %" PRIu64 ", col: %s, colVal: %s, found table info in tindex, time cost: %" PRIu64 "us",
               tem->suid, tem->colName, tem->colVal, cost);
 
     ret = tfileReaderLoadTableIds((TFileReader*)reader, offset, tr->total);
@@ -430,7 +430,7 @@ static int32_t tfSearchTerm_JSON(void* reader, SIndexTerm* tem, SIdxTRslt* tr) {
       return ret;
     }
     cost = taosGetTimestampUs() - et;
-    indexInfo("index: %" PRIu64 ", col: %s, colVal: %s, load all table info, offset: %" PRIu64
+    indexDebug("index: %" PRIu64 ", col: %s, colVal: %s, load all table info, offset: %" PRIu64
               ", size: %d, time cost: %" PRIu64 "us",
               tem->suid, tem->colName, tem->colVal, offset, (int)taosArrayGetSize(tr->total), cost);
   }
@@ -794,7 +794,7 @@ int idxTFileSearch(void* tfile, SIndexTermQuery* query, SIdxTRslt* result) {
     return 0;
   }
   int64_t cost = taosGetTimestampUs() - st;
-  indexInfo("index tfile stage 1 cost: %" PRId64, cost);
+  indexDebug("index tfile stage 1 cost: %" PRId64, cost);
 
   return tfileReaderSearch(reader, query, result);
 }
@@ -992,7 +992,7 @@ static int tfileWriteFstOffset(TFileWriter* tw, int32_t offset) {
   if (sizeof(fstOffset) != tw->ctx->write(tw->ctx, (char*)&fstOffset, sizeof(fstOffset))) {
     return -1;
   }
-  indexInfo("tfile write fst offset: %d", tw->ctx->size(tw->ctx));
+  indexDebug("tfile write fst offset: %d", tw->ctx->size(tw->ctx));
   tw->offset += sizeof(fstOffset);
   return 0;
 }
@@ -1003,7 +1003,7 @@ static int tfileWriteHeader(TFileWriter* writer) {
   TFileHeader* header = &writer->header;
   memcpy(buf, (char*)header, sizeof(buf));
 
-  indexInfo("tfile pre write header size: %d", writer->ctx->size(writer->ctx));
+  indexDebug("tfile pre write header size: %d", writer->ctx->size(writer->ctx));
   int nwrite = writer->ctx->write(writer->ctx, buf, sizeof(buf));
   if (sizeof(buf) != nwrite) {
     code = TAOS_SYSTEM_ERROR(ERRNO);
@@ -1011,7 +1011,7 @@ static int tfileWriteHeader(TFileWriter* writer) {
     return code;
   }
 
-  indexInfo("tfile after write header size: %d", writer->ctx->size(writer->ctx));
+  indexDebug("tfile after write header size: %d", writer->ctx->size(writer->ctx));
   writer->offset = nwrite;
   return 0;
 }
@@ -1032,7 +1032,7 @@ static int tfileWriteFooter(TFileWriter* write) {
   TAOS_UNUSED(taosEncodeFixedU64((void**)(void*)&pBuf, FILE_MAGIC_NUMBER));
   int nwrite = write->ctx->write(write->ctx, (uint8_t*)buf, (int32_t)strlen(buf));
 
-  indexInfo("tfile write footer size: %d", write->ctx->size(write->ctx));
+  indexDebug("tfile write footer size: %d", write->ctx->size(write->ctx));
   if (nwrite != sizeof(FILE_MAGIC_NUMBER)) {
     return TAOS_SYSTEM_ERROR(ERRNO);
   } else {
