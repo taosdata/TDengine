@@ -16,6 +16,7 @@
  */
 
 #include "cmdnodes.h"
+#include "extError.h"
 #include "functionMgt.h"
 #include "libs/new-stream/stream.h"
 #include "mndDb.h"
@@ -145,6 +146,9 @@ typedef struct SStmExtSchema {
   int8_t                     queued;
   int8_t                     legacyDispatched;
   int32_t                    code;
+  // Remote-side detail of a failed connector open / schema lookup, published
+  // to the stream status when this schema failure stops the stream.
+  char                       errMsg[TSDB_EXT_ERR_MSG_LEN];
 } SStmExtSchema;
 
 enum { MST_SCHEMA_STARTED = 1, MST_SCHEMA_CANCELED = 2 };
@@ -326,6 +330,11 @@ void msmStopStreamByError(int64_t streamId, SStmStatus* pStatus, int32_t errCode
   pStatus->fatalRetryTimes++;
   pStatus->fatalError = errCode;
   TAOS_CHECK_EXIT(mstSetExtraErrMsg(&pStatus->extraErrMsg, NULL));
+  if (pStatus->schemaErrMsg[0] != '\0') {
+    // The remote source's own diagnostics are more useful than the TDengine code alone. Keep the
+    // pending detail until the status is reset so a task-level status message cannot erase it.
+    (void)mstSetExtraErrMsg(&pStatus->extraErrMsg, pStatus->schemaErrMsg);
+  }
   pStatus->fatalRetryDuration = (pStatus->fatalRetryTimes > 10) ? MST_MAX_RETRY_DURATION : MST_ISOLATION_DURATION;
   pStatus->fatalRetryTs = currTs + pStatus->fatalRetryDuration;
 
@@ -5927,7 +5936,13 @@ void msmHandleTaskAbnormalStatus(SStmGrpCtx* pCtx, SStmTaskStatusMsg* pMsg, SStm
                  pMsg->taskIdx);
         msmStopStreamByError(streamId, pStatus, pMsg->errorCode, pCtx->currTs);
         (void)mstWaitLock(&pStatus->resetLock, false);
-        code = mstSetExtraErrMsg(&pStatus->extraErrMsg, pMsg->extraErrMsg);
+        // Reader tasks report only a code; keep the external source detail recorded by the schema
+        // fetch instead of clearing it with an absent task-level message.
+        const char* extra = pMsg->extraErrMsg;
+        if ((NULL == extra || extra[0] == '\0') && pStatus->schemaErrMsg[0] != '\0') {
+          extra = pStatus->schemaErrMsg;
+        }
+        code = mstSetExtraErrMsg(&pStatus->extraErrMsg, extra);
         taosWUnLockLatch(&pStatus->resetLock);
         TAOS_CHECK_EXIT(code);
       } else {
@@ -8149,13 +8164,17 @@ static int32_t msmSchemaFetchStatus(SStmSchemaBatch* batch) {
 }
 
 static int32_t msmFetchExtOrigTblReaderMeta(SStmSchemaBatch* batch, const SExtSourceObj* pSource,
-                                            const SStreamExtOrigTblReaderReq* pReq, SExtTableMeta** ppMeta) {
+                                            const SStreamExtOrigTblReaderReq* pReq, SExtTableMeta** ppMeta,
+                                            char* errMsg, int32_t errMsgLen) {
   int32_t code = TSDB_CODE_SUCCESS;
   SExtConnectorHandle *pHandle = NULL;
   char plainPassword[TSDB_EXT_SOURCE_PASSWORD_LEN] = {0};
   SExtSourceCfg cfg = {0};
   SExtTableNode table = {0};
 
+  if (NULL != errMsg && errMsgLen > 0) {
+    errMsg[0] = '\0';
+  }
   if (pSource == NULL || pReq == NULL || ppMeta == NULL) {
     return TSDB_CODE_INVALID_PARA;
   }
@@ -8200,18 +8219,27 @@ static int32_t msmFetchExtOrigTblReaderMeta(SStmSchemaBatch* batch, const SExtSo
 
   code = msmSchemaFetchStatus(batch);
   if (code) goto _exit;
-  code = extConnectorOpen(&cfg, &pHandle);
+  SExtConnectorError connErr = {0};
+  code = extConnectorOpenEx(&cfg, &pHandle, &connErr);
   if (code != TSDB_CODE_SUCCESS) {
-    mstWarn("external reader schema connector open failed, source:%s, table:%s, code:%s",
-            pReq->identity.sourceName, pReq->identity.tableName, tstrerror(code));
+    mstWarn("external reader schema connector open failed, source:%s, table:%s, code:%s, remoteMessage:%s",
+            pReq->identity.sourceName, pReq->identity.tableName, tstrerror(code),
+            connErr.remoteMessage[0] != '\0' ? connErr.remoteMessage : "(none)");
+    if (NULL != errMsg && errMsgLen > 0) {
+      (void)extFormatErrorDetail(&connErr, errMsg, errMsgLen);
+    }
     goto _exit;
   }
   code = msmSchemaFetchStatus(batch);
   if (code) goto _exit;
-  code = extConnectorGetTableSchema(pHandle, &table, ppMeta);
+  code = extConnectorGetTableSchemaEx(pHandle, &table, ppMeta, &connErr);
   if (code != TSDB_CODE_SUCCESS) {
-    mstWarn("external reader schema fetch failed, source:%s, table:%s, code:%s",
-            pReq->identity.sourceName, pReq->identity.tableName, tstrerror(code));
+    mstWarn("external reader schema fetch failed, source:%s, table:%s, code:%s, remoteMessage:%s",
+            pReq->identity.sourceName, pReq->identity.tableName, tstrerror(code),
+            connErr.remoteMessage[0] != '\0' ? connErr.remoteMessage : "(none)");
+    if (NULL != errMsg && errMsgLen > 0) {
+      (void)extFormatErrorDetail(&connErr, errMsg, errMsgLen);
+    }
   }
 
 _exit:
@@ -8258,7 +8286,8 @@ static void msmPrepareExtReaderSchema(SStmSchemaBatch* batch, const SStreamExtOr
   if (gTdSeam_msmDeployPhase) gTdSeam_msmDeployPhase("ext-schema", batch->input->name);
 #endif
   SExtTableMeta* meta = NULL;
-  schema->code = msmFetchExtOrigTblReaderMeta(batch, &snapshot, req, &meta);
+  schema->code = msmFetchExtOrigTblReaderMeta(batch, &snapshot, req, &meta,
+                                              schema->errMsg, (int32_t)sizeof(schema->errMsg));
   if (!schema->code) schema->code = msmSchemaFetchStatus(batch);
   if (!schema->code) {
     schema->code = msmPrepareExtOrigTblReader(batch->streamId, batch->input->create, &snapshot, req, meta,
@@ -8373,6 +8402,20 @@ int32_t msmInitSchemaWorker(SMnode* mnode) {
 
 void msmCleanupSchemaWorker(SMnode* mnode) { tSingleWorkerCleanup(&mnode->streamSchemaWorker); }
 
+// Keeps the remote-side detail of the most recent failed external reader schema fetch on the stream
+// status. The stop path publishes it as extraErrMsg; mstResetSStmStatus clears it for the next run.
+// A successful or detail-less result leaves the recorded detail alone: one batch can contain several
+// registry entries, and the failure that stops the stream must keep its detail even when a later
+// entry in the same batch succeeds.
+static void msmRememberExtSchemaResult(SStmStatus* live, const SStmExtSchema* schema) {
+  if (NULL == live || NULL == schema || schema->code == TSDB_CODE_SUCCESS || schema->errMsg[0] == '\0') {
+    return;
+  }
+  (void)mstWaitLock(&live->resetLock, false);
+  tstrncpy(live->schemaErrMsg, schema->errMsg, sizeof(live->schemaErrMsg));
+  taosWUnLockLatch(&live->resetLock);
+}
+
 static int32_t msmCommitExtReaderSchema(SStmGrpCtx* ctx, SStmTaskStatusMsg* task, SStreamObj* stream,
                                         const SStreamExtOrigTblReaderReq* req, SStmExtSchema* schema,
                                         SStmExtReaderLookup* lookup, SStreamExtOrigTblReaderRsp* rsp) {
@@ -8387,6 +8430,7 @@ static int32_t msmCommitExtReaderSchema(SStmGrpCtx* ctx, SStmTaskStatusMsg* task
       !msmReaderStreamIsCurrent(ctx->pMnode, stream, batch->snode)) {
     return TSDB_CODE_MND_STREAM_NOT_RUNNING;
   }
+  msmRememberExtSchemaResult(live, schema);
   SStmTaskStatus*  single = NULL;
   SStmTaskStatus** slot = NULL;
   if (msmNeedsExtSchema(req)) {

@@ -164,6 +164,11 @@ typedef struct SCatalogReq {
 typedef struct SMetaRes {
   int32_t code;
   void*   pRes;
+  // Optional remote-side detail (owned by the producer; freed together with the
+  // result array).  Only federated-query external table metadata fills it today:
+  // it carries the external source's error code and message so the planner can
+  // append them to the user-visible error text.
+  char*   errMsg;
 } SMetaRes;
 
 typedef struct SMetaData {

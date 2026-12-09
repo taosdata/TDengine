@@ -41,6 +41,24 @@ add_test(
   COMMAND extConnectorBoundaryTest
 )
 
+ADD_EXECUTABLE(extErrorFormatTest extErrorFormatTest.cpp)
+DEP_ext_gtest(extErrorFormatTest)
+
+TARGET_INCLUDE_DIRECTORIES(
+  extErrorFormatTest
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
+)
+
+TARGET_LINK_LIBRARIES(
+  extErrorFormatTest
+  PUBLIC extconnector os util common qcom nodes crypt
+)
+
+add_test(
+  NAME extErrorFormatTest
+  COMMAND extErrorFormatTest
+)
+
 if(TD_ENTERPRISE AND BUILD_WITH_ODBC)
   # The SQL Server provider sources are compiled into extconnector only for
   # enterprise builds with ODBC support (HAVE_ODBC); macOS builds leave them

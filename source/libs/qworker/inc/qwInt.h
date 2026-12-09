@@ -225,7 +225,7 @@ typedef struct SQWTaskCtx {
   void      *taskHandle;
   void      *sinkHandle;
   SArray    *tbInfo; // STbVerInfo
-  char       extErrMsg[512];  // survives taskHandle destruction on executor error
+  char       extErrMsg[TSDB_EXT_ERR_MSG_LEN];  // survives taskHandle destruction on executor error
   SRWLatch   extErrLock;      // guards extErrMsg only; NEVER nested inside ctx->lock
 
   int64_t    lastAckTs;

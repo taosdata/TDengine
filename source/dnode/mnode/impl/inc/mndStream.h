@@ -341,6 +341,10 @@ typedef struct SStmStatus {
   int64_t           lastActionTs;
   int32_t           fatalError;
   char*             extraErrMsg;
+  // Remote-side detail of the last external-reader schema failure.  The stop
+  // path publishes it as extraErrMsg so information_schema shows the external
+  // source's own diagnostics next to the TDengine error code.
+  char              schemaErrMsg[TSDB_EXT_ERR_MSG_LEN];
   int64_t           fatalRetryDuration;
   int64_t           fatalRetryTs;
   int64_t           fatalRetryTimes;
