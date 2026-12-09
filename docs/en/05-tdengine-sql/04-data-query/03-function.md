@@ -413,6 +413,22 @@ LOG(expr1[, expr2])
 
 **Usage Notes**: Can only be used with normal columns, selection, and projection functions, not with aggregation functions.
 
+### LOG2
+
+```sql
+LOG2(expr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the base-2 logarithm of a numeric expression. Exact powers of two return the exact integer exponent, matching MySQL; for example, `LOG2(1024)` returns 10 and `LOG2(536870912)` returns 29. Results can differ in the last bit from `LOG(expr, 2)`. NULL, zero, and negative inputs return NULL.
+
+**Return Type**: DOUBLE.
+
+**Applicable Data Types**: Numeric types and NULL.
+
+**Applicable to**: Tables and supertables.
+
 ### LOG10
 
 ```sql
