@@ -368,7 +368,7 @@ typedef struct SFederatedScanOperatorInfo {
   SSDataBlock*              pFetchedBlock;      // owned block returned by extConnectorFetchBlock
   char                      remoteSql[TSDB_SHOW_SQL_LEN];  // actual SQL sent to the remote source
   char                      influxRp[TSDB_EXT_INFLUX_RP_LEN]; // active scan namespace; never changes the plan
-  char                      extErrMsg[512];     // formatted remote error message
+  char                      extErrMsg[TSDB_EXT_ERR_MSG_LEN];  // formatted remote error message
   // Per-table context cache for VStb multi-table dispatch
   SHashObj*                 pTableCtxMap;       // key: source/db/table/filter hashes, value: SFedScanTableCtx
   char                      activeTableKey[FED_SCAN_TABLE_KEY_LEN];
