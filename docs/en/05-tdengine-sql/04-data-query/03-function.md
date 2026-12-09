@@ -1302,6 +1302,38 @@ taos> SELECT FORMAT(NULL, 2);
 Query OK, 1 row(s) in set
 ```
 
+### EXPORT_SET
+
+```sql
+EXPORT_SET(bits, on, off[, separator[, number_of_bits]])
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Expands each bit of `bits` into a readable string. Bit i (starting from 0, where 0 is the least significant bit) emits `on` when it is 1 and `off` when it is 0, with adjacent items joined by `separator`. The result is ordered from the least significant to the most significant bit and only the low `number_of_bits` bits are checked, up to 64.
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: `NCHAR` if any of `on`, `off`, or `separator` is NCHAR; otherwise, `VARCHAR`.
+
+**Applicable Data Types**:
+
+- `bits`: integer types (including unsigned), BOOL, FLOAT, DOUBLE, DECIMAL, VARCHAR, NCHAR, NULL.
+- `on`, `off`: VARCHAR, NCHAR, NULL. Empty strings are allowed.
+- `separator`: VARCHAR, NCHAR, NULL. May be empty or multi-character; defaults to `,`.
+- `number_of_bits`: integer types (including unsigned), BOOL, FLOAT, DOUBLE, DECIMAL, VARCHAR, NCHAR, NULL; defaults to 64.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- `bits` is converted to a 64-bit integer and reinterpreted as an unsigned bit pattern; negative values use the 64-bit two's complement form, for example all low 64 bits of `-1` are 1. Strings use the decimal integer prefix, so `'5'`, `'5.9'`, and `'5abc'` all yield 5 and unparsable strings yield 0; FLOAT, DOUBLE, and DECIMAL are first rounded half away from zero.
+- `number_of_bits` is converted to a 64-bit integer, interpreted as an unsigned 64-bit value, and clipped to 64: 0 returns an empty string, 1 to 64 expand that many bits, and values above 64 together with negative integers (such as `-1` or `-4.9`) are treated as 64; `number_of_bits` may be a column or expression and applies per row.
+- `on`, `off`, and `separator` may be empty strings. Empty `on`/`off` still emit the separators, and an empty `separator` concatenates the items directly.
+- If any parameter is NULL, the result is NULL.
+
 ### FIND_IN_SET
 
 ```sql
