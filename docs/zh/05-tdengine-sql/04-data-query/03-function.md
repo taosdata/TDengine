@@ -1529,6 +1529,38 @@ taos> SELECT CONCAT_WS('-', '2026', '04', '22');
 Query OK, 1 row(s) in set
 ```
 
+### EXPORT_SET
+
+```sql
+EXPORT_SET(bits, on, off[, separator[, number_of_bits]])
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：把 `bits` 的每一位展开为可读字符串。第 i 位（从 0 开始，0 为最低位）为 1 时输出 `on`，为 0 时输出 `off`，相邻输出项之间用 `separator` 连接。结果字符串从左到右依次对应从低位到高位，仅检查低 `number_of_bits` 位，最多 64 位。
+
+**版本**：`v3.5.0.0`
+
+**返回结果类型**：`on`、`off`、`separator` 中存在 NCHAR 类型时为 `NCHAR`，否则为 `VARCHAR`。
+
+**适用数据类型**：
+
+- `bits`：整数类型（含有无符号类型）、BOOL、FLOAT、DOUBLE、DECIMAL、VARCHAR、NCHAR、NULL。
+- `on`、`off`：VARCHAR、NCHAR、NULL，可为空串。
+- `separator`：VARCHAR、NCHAR、NULL，可为空串或多字符，默认值为逗号 `,`。
+- `number_of_bits`：整数类型（含有无符号类型）、BOOL、FLOAT、DOUBLE、DECIMAL、VARCHAR、NCHAR、NULL，默认值为 64。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**：
+
+- `bits` 先转换为 64 位整数再按无符号位型解释，负数按 64 位补码处理，例如 `-1` 的低 64 位全为 1。字符串按十进制整数前缀解析，`'5'`、`'5.9'`、`'5abc'` 均得 5，无法解析时得 0；FLOAT、DOUBLE、DECIMAL 先四舍五入到最近的整数（恰好为半值时远离 0）。
+- `number_of_bits` 先转换为 64 位整数，再按无符号 64 位整数解释并裁剪到 64，0 返回空串，1 到 64 按该位数展开，大于 64、负整数（如 `-1`、`-4.9`）均按 64 处理。`number_of_bits` 可以是列或表达式，逐行生效。
+- `on`、`off`、`separator` 可以是空字符串；`on`、`off` 为空串时只输出分隔符，`separator` 为空串时各项直接拼接。
+- 任一参数为 NULL 时结果为 NULL。
+
 ### FIND_IN_SET
 
 ```sql
