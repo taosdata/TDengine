@@ -132,6 +132,7 @@ int32_t bitCountFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *p
 #define OCT_MAX_DIGITS 22
 int32_t octFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t logFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t log2Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t log10Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t powFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t sqrtFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
@@ -169,6 +170,7 @@ int32_t charLengthFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam 
 int32_t bitLengthFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t concatFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t concatWsFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t exportSetFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t lowerFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t upperFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t ltrimFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
@@ -194,6 +196,8 @@ int32_t repeatFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOu
 int32_t substrIdxFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t base64Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t base64FunctionFrom(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t hexFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t unhexFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t crc32Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t findInSetFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t likeInSetFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);

@@ -300,7 +300,7 @@ void vnodeProposeCommitOnNeed(SVnode *pVnode, bool atExit) {
   rpcMsg.pCont = pHead;
   rpcMsg.info.noResp = 1;
 
-  vInfo("vgId:%d, propose vnode commit", pVnode->config.vgId);
+  vDebug("vgId:%d, propose vnode commit", pVnode->config.vgId);
   bool isWeak = false;
 
   if (!atExit) {

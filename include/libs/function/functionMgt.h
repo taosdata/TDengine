@@ -172,6 +172,9 @@ typedef enum EFunctionType {
   FUNCTION_TYPE_REGEXP_EXTRACT,
   FUNCTION_TYPE_STRCMP,
   FUNCTION_TYPE_BIT_LENGTH,
+  FUNCTION_TYPE_EXPORT_SET,
+  FUNCTION_TYPE_HEX,
+  FUNCTION_TYPE_UNHEX,
 
   // conversion function
   FUNCTION_TYPE_CAST = 2000,
@@ -373,6 +376,7 @@ typedef enum EFunctionType {
   FUNCTION_TYPE_FQ_TIME_BUCKET = 4500,
   // TIME_ALIGN forward fill (NEXT); not user-facing, injected by the planner.
   FUNCTION_TYPE_FILL_NEXT = 4600,
+  FUNCTION_TYPE_LOG2 = 4601,
   FUNCTION_TYPE_LOG10 = 4700,
   // MySQL-compatible OCT(N): unsigned 64-bit octal string, equivalent to CONV(N,10,8).
   // 4800 (not 4701) keeps the enum's 100-wide segmentation, leaving room in this

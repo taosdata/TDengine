@@ -116,7 +116,8 @@ TEST(StreamMsgTest, HistoricalTriggerTagVersionIsOptionalAndPreservedOnContinuat
                                                              : dst.tsdbTriggerDataReq.historyTagVersion);
       }
       tDestroySTriggerPullRequest(&dst);
-      for (int32_t truncated = 0; truncated < len; ++truncated) {
+      // The trailing capability byte is optional on the wire, so dropping only that byte still decodes.
+      for (int32_t truncated = 0; truncated < len - 1; ++truncated) {
         SSTriggerPullRequestUnion invalid = {};
         EXPECT_NE(TSDB_CODE_SUCCESS, tDeserializeSTriggerPullRequest(bytes.data(), truncated, &invalid));
         tDestroySTriggerPullRequest(&invalid);
@@ -156,14 +157,28 @@ TEST(StreamMsgTest, WalRecoveryHistoryMembersAreOptionalAndValidated) {
       ASSERT_EQ(history ? 2 : 0, taosArrayGetSize(decoded));
       if (history) EXPECT_EQ(123, *static_cast<int64_t*>(taosArrayGet(decoded, 1)));
       tDestroySTriggerPullRequest(&dst);
-      for (int32_t truncated = 0; truncated < len; ++truncated) {
+      // The trailing capability byte is optional on the wire, so dropping only that byte still decodes.
+      for (int32_t truncated = 0; truncated < len - 1; ++truncated) {
         SSTriggerPullRequestUnion invalid = {};
         EXPECT_NE(0, tDeserializeSTriggerPullRequest(bytes.data(), truncated, &invalid));
         tDestroySTriggerPullRequest(&invalid);
       }
       if (history) {
-        int32_t invalidCount = INT32_MAX;
-        memcpy(bytes.data() + len - 2 * sizeof(int64_t) - sizeof(int32_t), &invalidCount, sizeof(invalidCount));
+        SDecoder decoder = {};
+        tDecoderInit(&decoder, bytes.data(), len);
+        int32_t frameSize = 0;
+        ASSERT_EQ(0, tDecodeI32(&decoder, &frameSize));
+        const size_t frameEnd = decoder.pos + frameSize;
+        tDecoderClear(&decoder);
+        ASSERT_EQ(frameEnd + 1, bytes.size());
+        const size_t tailSize = 2 * sizeof(int64_t) + sizeof(int32_t);
+        ASSERT_GE(frameEnd, tailSize);
+        uint8_t* countField = bytes.data() + frameEnd - tailSize;
+        int32_t count = 0;
+        memcpy(&count, countField, sizeof(count));
+        ASSERT_EQ(2, count);
+        count = INT32_MAX;
+        memcpy(countField, &count, sizeof(count));
         EXPECT_EQ(TSDB_CODE_INVALID_MSG, tDeserializeSTriggerPullRequest(bytes.data(), len, &dst));
         tDestroySTriggerPullRequest(&dst);
       }
@@ -228,7 +243,8 @@ TEST(StreamMsgTest, WalMetaHistoryMembersRoundTrip) {
   EXPECT_EQ(0, *static_cast<int64_t*>(taosArrayGet(dst.walMetaDataNewReq.historyGroups, 0)));
   EXPECT_EQ(123, *static_cast<int64_t*>(taosArrayGet(dst.walMetaDataNewReq.historyGroups, 1)));
   tDestroySTriggerPullRequest(&dst);
-  for (int32_t truncated = len - 28; truncated < len; ++truncated) {
+  // The trailing capability byte is optional on the wire, so dropping only that byte still decodes.
+  for (int32_t truncated = len - 28; truncated < len - 1; ++truncated) {
     SSTriggerPullRequestUnion invalid = {};
     EXPECT_NE(0, tDeserializeSTriggerPullRequest(bytes.data(), truncated, &invalid));
     tDestroySTriggerPullRequest(&invalid);

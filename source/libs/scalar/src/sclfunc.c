@@ -15,6 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <math.h>
 #include <stdint.h>
 #include "cJSON.h"
 #include "crypt.h"
@@ -876,6 +877,484 @@ int32_t octFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutpu
 _return:
   taosMemoryFree(outBuf);
   taosMemoryFree(convBuf);
+  return code;
+}
+
+// ---------------------------------------------------------------------------
+// EXPORT_SET(bits, on, off[, separator[, number_of_bits]])
+// ---------------------------------------------------------------------------
+
+#define EXPORT_SET_MAX_BITS            64
+#define EXPORT_SET_INT64_EXCLUSIVE_ABS 9223372036854775808.0
+
+typedef struct SExportSetBuf {
+  char   *data;  // varstr buffer including the length header
+  int32_t cap;   // payload capacity in bytes
+  int32_t len;   // current payload length in bytes
+} SExportSetBuf;
+
+typedef struct SExportSetCharParam {
+  const char *data;     // bytes appended to the result
+  int32_t     len;      // payload length in bytes
+  char       *convBuf;  // UCS-4LE buffer used when the result is NCHAR
+  int32_t     convCap;
+} SExportSetCharParam;
+
+// Round half away from zero and saturate to the BIGINT range; NaN becomes 0.
+static int64_t exportSetFloatToInt64(double v) {
+  if (isnan(v)) {
+    return 0;
+  }
+  double rounded = round(v);
+  if (rounded >= EXPORT_SET_INT64_EXCLUSIVE_ABS) {
+    return INT64_MAX;
+  }
+  if (rounded <= -EXPORT_SET_INT64_EXCLUSIVE_ABS) {
+    return INT64_MIN;
+  }
+  return (int64_t)rounded;
+}
+
+// Round the textual form of a DECIMAL value half away from zero and saturate
+// to the BIGINT range instead of failing.
+static int64_t exportSetDecimalTextToInt64(const char *text) {
+  const char *p = text;
+  bool        negative = false;
+  while (*p == ' ' || *p == '\t') {
+    ++p;
+  }
+  if (*p == '+' || *p == '-') {
+    negative = (*p == '-');
+    ++p;
+  }
+
+  uint64_t limit = negative ? (uint64_t)INT64_MAX + 1 : (uint64_t)INT64_MAX;
+  uint64_t magnitude = 0;
+  bool     overflow = false;
+  while (*p >= '0' && *p <= '9') {
+    uint64_t digit = (uint64_t)(*p - '0');
+    if (!overflow) {
+      if (magnitude > (limit - digit) / 10) {
+        overflow = true;
+      } else {
+        magnitude = magnitude * 10 + digit;
+      }
+    }
+    ++p;
+  }
+
+  if (*p == '.' && p[1] >= '5' && p[1] <= '9') {
+    if (overflow || magnitude == limit) {
+      overflow = true;
+    } else {
+      magnitude += 1;
+    }
+  }
+  if (overflow) {
+    return negative ? INT64_MIN : INT64_MAX;
+  }
+
+  if (negative) {
+    return (magnitude == (uint64_t)INT64_MAX + 1) ? INT64_MIN : -(int64_t)magnitude;
+  }
+  return (int64_t)magnitude;
+}
+
+static int64_t exportSetDecimalToInt64(const void *data, int8_t type, int8_t precision, int8_t scale) {
+  char text[64] = {0};
+  if (precision < 0 || precision > TSDB_DECIMAL_MAX_PRECISION) {
+    return 0;
+  }
+  if (decimalToStr((const DecimalType *)data, type, precision, scale, text, (int32_t)sizeof(text)) != 0) {
+    return 0;
+  }
+  return exportSetDecimalTextToInt64(text);
+}
+
+// Parse the decimal integer prefix.  Positive overflow keeps the all-ones bit
+// pattern (UINT64_MAX), negative overflow takes the INT64_MIN bit pattern.
+static uint64_t exportSetParseStringInt(const char *s, int32_t len) {
+  const char *p = s;
+  const char *end = s + len;
+
+  while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f' || *p == '\v')) {
+    ++p;
+  }
+
+  bool negative = false;
+  if (p < end && (*p == '+' || *p == '-')) {
+    negative = (*p == '-');
+    ++p;
+  }
+
+  uint64_t magnitude = 0;
+  bool     overflow = false;
+  bool     hasDigit = false;
+  while (p < end && *p >= '0' && *p <= '9') {
+    uint64_t digit = (uint64_t)(*p - '0');
+    hasDigit = true;
+    if (!overflow) {
+      if (magnitude > (UINT64_MAX - digit) / 10) {
+        overflow = true;
+      } else {
+        magnitude = magnitude * 10 + digit;
+      }
+    }
+    ++p;
+  }
+
+  // Empty string, or a lone sign: MySQL yields 0.
+  if (!hasDigit) {
+    return 0;
+  }
+  if (overflow) {
+    return negative ? (uint64_t)INT64_MIN : UINT64_MAX;
+  }
+  if (negative) {
+    if (magnitude >= (uint64_t)INT64_MAX + 1) {
+      return (uint64_t)INT64_MIN;
+    }
+    return (uint64_t)(-(int64_t)magnitude);
+  }
+  return magnitude;
+}
+
+// Read the index-th UCS-4LE code point from a value payload.  The payload
+// follows a two-byte VARSTR header and is not guaranteed to be 4-byte aligned,
+// so the bytes are assembled explicitly instead of dereferencing a TdUcs4
+// pointer, which would be undefined behaviour on strict-alignment platforms.
+static TdUcs4 exportSetUcs4At(const char *data, int32_t index) {
+  const uint8_t *p = (const uint8_t *)data + (int32_t)(index * TSDB_NCHAR_SIZE);
+  return (TdUcs4)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24));
+}
+
+// Parse the decimal integer prefix of an NCHAR value directly from its UCS-4LE
+// code points.  Only ASCII blanks, signs and digits are recognized and any
+// other code point stops the scan.  Decoding through the connection character
+// set first would fail for code points that charset cannot represent, while the
+// design requires the ASCII prefix to be parsed regardless.
+static uint64_t exportSetParseUcs4Int(const char *s, int32_t byteLen) {
+  int32_t numChars = byteLen / TSDB_NCHAR_SIZE;
+  int32_t i = 0;
+
+  while (i < numChars) {
+    TdUcs4 c = exportSetUcs4At(s, i);
+    if (c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '\f' && c != '\v') {
+      break;
+    }
+    ++i;
+  }
+
+  bool negative = false;
+  if (i < numChars) {
+    TdUcs4 c = exportSetUcs4At(s, i);
+    if (c == '+' || c == '-') {
+      negative = (c == '-');
+      ++i;
+    }
+  }
+
+  uint64_t magnitude = 0;
+  bool     overflow = false;
+  bool     hasDigit = false;
+  while (i < numChars) {
+    TdUcs4 c = exportSetUcs4At(s, i);
+    if (c < '0' || c > '9') {
+      break;
+    }
+    uint64_t digit = (uint64_t)(c - '0');
+    hasDigit = true;
+    if (!overflow) {
+      if (magnitude > (UINT64_MAX - digit) / 10) {
+        overflow = true;
+      } else {
+        magnitude = magnitude * 10 + digit;
+      }
+    }
+    ++i;
+  }
+
+  if (!hasDigit) {
+    return 0;
+  }
+  if (overflow) {
+    return negative ? (uint64_t)INT64_MIN : UINT64_MAX;
+  }
+  if (negative) {
+    if (magnitude >= (uint64_t)INT64_MAX + 1) {
+      return (uint64_t)INT64_MIN;
+    }
+    return (uint64_t)(-(int64_t)magnitude);
+  }
+  return magnitude;
+}
+
+// Interpret an integer-like scalar value as a 64-bit bit pattern, following the
+// implicit conversion rules of the design document.
+static int32_t exportSetIntegerValue(SScalarParam *p, int32_t rowIdx, uint64_t *pValue) {
+  int8_t type = (int8_t)GET_PARAM_TYPE(p);
+  char  *data = colDataGetData(p->columnData, rowIdx);
+
+  switch (type) {
+    case TSDB_DATA_TYPE_BOOL:
+    case TSDB_DATA_TYPE_TINYINT:
+    case TSDB_DATA_TYPE_SMALLINT:
+    case TSDB_DATA_TYPE_INT:
+    case TSDB_DATA_TYPE_BIGINT:
+    case TSDB_DATA_TYPE_UTINYINT:
+    case TSDB_DATA_TYPE_USMALLINT:
+    case TSDB_DATA_TYPE_UINT:
+    case TSDB_DATA_TYPE_UBIGINT:
+      GET_TYPED_DATA(*pValue, uint64_t, type, data, 0);
+      break;
+
+    case TSDB_DATA_TYPE_FLOAT:
+      *pValue = (uint64_t)exportSetFloatToInt64((double)GET_FLOAT_VAL(data));
+      break;
+    case TSDB_DATA_TYPE_DOUBLE:
+      *pValue = (uint64_t)exportSetFloatToInt64(GET_DOUBLE_VAL(data));
+      break;
+
+    case TSDB_DATA_TYPE_DECIMAL64:
+    case TSDB_DATA_TYPE_DECIMAL:
+      *pValue = (uint64_t)exportSetDecimalToInt64(data, type, GET_PARAM_PRECISON(p), GET_PARAM_SCALE(p));
+      break;
+
+    case TSDB_DATA_TYPE_VARCHAR:
+      *pValue = exportSetParseStringInt(varDataVal(data), (int32_t)varDataLen(data));
+      break;
+    case TSDB_DATA_TYPE_NCHAR:
+      *pValue = exportSetParseUcs4Int(varDataVal(data), (int32_t)varDataLen(data));
+      break;
+
+    default:
+      // Translate-time validation is the primary gate; never degrade silently.
+      return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t exportSetBufInit(SExportSetBuf *pBuf) {
+  pBuf->cap = 64;
+  pBuf->len = 0;
+  pBuf->data = taosMemoryCalloc(1, VARSTR_HEADER_SIZE + pBuf->cap);
+  if (pBuf->data == NULL) {
+    return terrno;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+// Prepare one on/off/separator value for the current row.  When the result is
+// NCHAR, a VARCHAR value is decoded to UCS-4LE once per row, so the conversion
+// is reused by every emitted item and parameters that the bit pattern never
+// selects are validated as well.
+static int32_t exportSetPrepareCharParam(SScalarParam *p, int32_t rowIdx, bool nchar,
+                                         SExportSetCharParam *pParam) {
+  char   *row = colDataGetData(p->columnData, rowIdx);
+  int8_t  type = (int8_t)GET_PARAM_TYPE(p);
+  int32_t len = (int32_t)varDataLen(row);
+
+  pParam->data = varDataVal(row);
+  pParam->len = (len > 0) ? len : 0;
+
+  if (!nchar || type == TSDB_DATA_TYPE_NCHAR || pParam->len == 0) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  int64_t need = ((int64_t)pParam->len + 1) * TSDB_NCHAR_SIZE;
+  if (need > pParam->convCap) {
+    char *tmp = taosMemoryRealloc(pParam->convBuf, (size_t)need);
+    if (tmp == NULL) {
+      return terrno;
+    }
+    pParam->convBuf = tmp;
+    pParam->convCap = (int32_t)need;
+  }
+
+  int32_t outLen = 0;
+  if (!taosMbsToUcs4(pParam->data, pParam->len, (TdUcs4 *)pParam->convBuf, pParam->convCap, &outLen,
+                     p->charsetCxt)) {
+    return TSDB_CODE_SCALAR_CONVERT_NCHAR_ERROR;
+  }
+  pParam->data = pParam->convBuf;
+  pParam->len = outLen;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t exportSetBufAppend(SExportSetBuf *pBuf, const char *data, int32_t dataLen) {
+  if (dataLen <= 0) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  const int32_t maxPayload = TSDB_MAX_FIELD_LEN - (int32_t)VARSTR_HEADER_SIZE;
+  if (dataLen > maxPayload || pBuf->len > maxPayload - dataLen) {
+    qError("export_set result needs %d bytes, buffer capacity is %d", pBuf->len + dataLen, maxPayload);
+    return TSDB_CODE_QRY_NOT_ENOUGH_BUFFER;
+  }
+  if (pBuf->len + dataLen > pBuf->cap) {
+    int32_t newCap = pBuf->cap;
+    while (newCap < pBuf->len + dataLen) {
+      newCap *= 2;
+    }
+    char *tmp = taosMemoryRealloc(pBuf->data, VARSTR_HEADER_SIZE + newCap);
+    if (tmp == NULL) {
+      return terrno;
+    }
+    pBuf->data = tmp;
+    pBuf->cap = newCap;
+  }
+  (void)memcpy(varDataVal(pBuf->data) + pBuf->len, data, dataLen);
+  pBuf->len += dataLen;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t exportSetFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t          code = TSDB_CODE_SUCCESS;
+  SColumnInfoData *pOutputData = pOutput->columnData;
+  bool             nchar = (GET_PARAM_TYPE(pOutput) == TSDB_DATA_TYPE_NCHAR) ? true : false;
+
+  int32_t numOfRows = 0;
+  for (int32_t i = 0; i < inputNum; ++i) {
+    numOfRows = TMAX(pInput[i].numOfRows, numOfRows);
+  }
+
+  // Any NULL constant makes every row NULL and skips all bit expansion.
+  for (int32_t i = 0; i < inputNum; ++i) {
+    if (IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[i]))) {
+      colDataSetNNULL(pOutputData, 0, numOfRows);
+      pOutput->numOfRows = numOfRows;
+      return TSDB_CODE_SUCCESS;
+    }
+  }
+
+  SExportSetBuf       buf = {0};
+  SExportSetCharParam on = {0};
+  SExportSetCharParam off = {0};
+  SExportSetCharParam sep = {0};
+  TdUcs4              defaultSep = ',';  // a NCHAR result stores UCS-4LE
+
+  code = exportSetBufInit(&buf);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+
+  int32_t sepIdx = (inputNum >= 4) ? 3 : -1;
+  int32_t numBitsIdx = (inputNum >= 5) ? 4 : -1;
+
+  for (int32_t k = 0; k < numOfRows; ++k) {
+    bool isNull = false;
+
+    int32_t bitsRow = (pInput[0].numOfRows == 1) ? 0 : k;
+    if (colDataIsNull_s(pInput[0].columnData, bitsRow)) {
+      isNull = true;
+    }
+    for (int32_t i = 1; i < inputNum && !isNull; ++i) {
+      if (i == numBitsIdx) {
+        continue;
+      }
+      int32_t row = (pInput[i].numOfRows == 1) ? 0 : k;
+      if (colDataIsNull_s(pInput[i].columnData, row)) {
+        isNull = true;
+      }
+    }
+    if (!isNull && numBitsIdx >= 0) {
+      int32_t row = (pInput[numBitsIdx].numOfRows == 1) ? 0 : k;
+      if (colDataIsNull_s(pInput[numBitsIdx].columnData, row)) {
+        isNull = true;
+      }
+    }
+    if (isNull) {
+      colDataSetNULL(pOutputData, k);
+      continue;
+    }
+
+    int32_t numBits = EXPORT_SET_MAX_BITS;
+    if (numBitsIdx >= 0) {
+      int32_t  numBitsRow = (pInput[numBitsIdx].numOfRows == 1) ? 0 : k;
+      uint64_t requested = 0;
+      code = exportSetIntegerValue(&pInput[numBitsIdx], numBitsRow, &requested);
+      if (code != TSDB_CODE_SUCCESS) {
+        goto _return;
+      }
+      // Unsigned interpretation: any value above 64, including negative
+      // integers reinterpreted as unsigned, is clipped to 64.
+      numBits = (requested > EXPORT_SET_MAX_BITS) ? EXPORT_SET_MAX_BITS : (int32_t)requested;
+    }
+
+    // N=0 emits the empty string without decoding any character parameter, so
+    // an invalid encoding in on/off/separator cannot turn it into an error.
+    if (numBits == 0) {
+      buf.len = 0;
+      varDataSetLen(buf.data, 0);
+      code = colDataSetVal(pOutputData, k, buf.data, false);
+      if (code != TSDB_CODE_SUCCESS) {
+        goto _return;
+      }
+      continue;
+    }
+
+    uint64_t bits = 0;
+    code = exportSetIntegerValue(&pInput[0], bitsRow, &bits);
+    if (code != TSDB_CODE_SUCCESS) {
+      goto _return;
+    }
+
+    // Decode every character parameter once per row: the conversion is reused
+    // by all items and values the bit pattern never selects are also validated.
+    int32_t onRow = (pInput[1].numOfRows == 1) ? 0 : k;
+    code = exportSetPrepareCharParam(&pInput[1], onRow, nchar, &on);
+    if (code != TSDB_CODE_SUCCESS) {
+      goto _return;
+    }
+    int32_t offRow = (pInput[2].numOfRows == 1) ? 0 : k;
+    code = exportSetPrepareCharParam(&pInput[2], offRow, nchar, &off);
+    if (code != TSDB_CODE_SUCCESS) {
+      goto _return;
+    }
+    if (sepIdx >= 0) {
+      int32_t sepRow = (pInput[sepIdx].numOfRows == 1) ? 0 : k;
+      code = exportSetPrepareCharParam(&pInput[sepIdx], sepRow, nchar, &sep);
+      if (code != TSDB_CODE_SUCCESS) {
+        goto _return;
+      }
+    } else if (nchar) {
+      sep.data = (const char *)&defaultSep;
+      sep.len = TSDB_NCHAR_SIZE;
+    } else {
+      sep.data = ",";
+      sep.len = 1;
+    }
+
+    buf.len = 0;
+    for (int32_t i = 0; i < numBits; ++i) {
+      const SExportSetCharParam *item = (bits & (UINT64_C(1) << i)) ? &on : &off;
+      code = exportSetBufAppend(&buf, item->data, item->len);
+      if (code != TSDB_CODE_SUCCESS) {
+        goto _return;
+      }
+
+      if (i + 1 < numBits) {
+        code = exportSetBufAppend(&buf, sep.data, sep.len);
+        if (code != TSDB_CODE_SUCCESS) {
+          goto _return;
+        }
+      }
+    }
+
+    varDataSetLen(buf.data, buf.len);
+    code = colDataSetVal(pOutputData, k, buf.data, false);
+    if (code != TSDB_CODE_SUCCESS) {
+      goto _return;
+    }
+  }
+
+  pOutput->numOfRows = numOfRows;
+
+_return:
+  taosMemoryFree(on.convBuf);
+  taosMemoryFree(off.convBuf);
+  taosMemoryFree(sep.convBuf);
+  taosMemoryFree(buf.data);
   return code;
 }
 
@@ -4621,6 +5100,310 @@ _return:
   return code;
 }
 
+/* Byte-level constants shared by HEX() and UNHEX(). */
+#define HEX_DIGITS_PER_BYTE 2
+#define HEX_BIGINT_DIGITS   16
+#define HEX_NIBBLE_SHIFT    4
+#define HEX_LOW_MASK        0x0F
+/* Reserve the varstr header inside the output buffer: the usable payload is
+   TSDB_MAX_FIELD_LEN - VARSTR_HEADER_SIZE bytes after the header is written. */
+#define HEX_MAX_SRC_BYTES ((TSDB_MAX_FIELD_LEN - VARSTR_HEADER_SIZE) / HEX_DIGITS_PER_BYTE)
+
+static const char kHexUpperDigits[] = "0123456789ABCDEF";
+
+/* MySQL interprets a numeric HEX(N) argument as a signed BIGINT value.
+   Returns false when the value has no BIGINT representation (NaN). */
+static bool scalarHexNumericToInt64(const SScalarParam *pInput, int32_t row, int64_t *pValue) {
+  int8_t      type = GET_PARAM_TYPE(pInput);
+  const char *data = colDataGetData(pInput->columnData, row);
+
+  if (type == TSDB_DATA_TYPE_BOOL) {
+    *pValue = GET_INT8_VAL(data) != 0 ? 1 : 0;
+    return true;
+  }
+  if (IS_DECIMAL_TYPE(type)) {
+    uint8_t prec = GET_PARAM_PRECISON(pInput), scale = GET_PARAM_SCALE(pInput);
+    *pValue = decimalToInt64(data, type, prec, scale);
+    return true;
+  }
+  if (type == TSDB_DATA_TYPE_FLOAT || type == TSDB_DATA_TYPE_DOUBLE) {
+    double value = (type == TSDB_DATA_TYPE_FLOAT) ? (double)GET_FLOAT_VAL(data) : GET_DOUBLE_VAL(data);
+    if (isnan(value)) {
+      return false;
+    }
+    /* Out-of-range values, including +/-Inf, saturate to the BIGINT bounds. */
+    if (value >= (double)INT64_MAX) {
+      *pValue = INT64_MAX;
+    } else if (value <= (double)INT64_MIN) {
+      *pValue = INT64_MIN;
+    } else {
+      /* CAST AS SIGNED rounds half away from zero instead of truncating. */
+      *pValue = (int64_t)round(value);
+    }
+    return true;
+  }
+
+  GET_TYPED_DATA(*pValue, int64_t, type, data, 0);
+  return true;
+}
+
+/* Negative values keep all 16 two's-complement digits; positive values drop
+   leading zeroes but always keep one digit, so HEX(0) returns a single "0"
+   with length 1 rather than an empty string. */
+static int32_t scalarHexFormatInt64(char *out, int64_t value) {
+  char     tmp[HEX_BIGINT_DIGITS] = {0};
+  uint64_t bits = (uint64_t)value;
+  for (int32_t i = HEX_BIGINT_DIGITS - 1; i >= 0; --i) {
+    tmp[i] = kHexUpperDigits[bits & HEX_LOW_MASK];
+    bits >>= HEX_NIBBLE_SHIFT;
+  }
+  if (value < 0) {
+    memcpy(out, tmp, HEX_BIGINT_DIGITS);
+    return HEX_BIGINT_DIGITS;
+  }
+
+  int32_t first = 0;
+  while (first < HEX_BIGINT_DIGITS - 1 && tmp[first] == '0') {
+    ++first;
+  }
+  int32_t len = HEX_BIGINT_DIGITS - first;
+  memmove(out, tmp + first, len);
+  return len;
+}
+
+/* Grow the varstr scratch buffer to hold payloadLen bytes. Sizing follows the
+   longest row seen so far instead of always reserving TSDB_MAX_FIELD_LEN. */
+static int32_t scalarHexReserveBuffer(char **pBuffer, int32_t *pCapacity, int32_t payloadLen) {
+  int32_t required = payloadLen + VARSTR_HEADER_SIZE;
+  if (required <= *pCapacity) {
+    return TSDB_CODE_SUCCESS;
+  }
+  char *buffer = taosMemoryRealloc(*pBuffer, required);
+  if (buffer == NULL) {
+    return terrno;
+  }
+  *pBuffer = buffer;
+  *pCapacity = required;
+  return TSDB_CODE_SUCCESS;
+}
+
+/* Render every input byte as two uppercase hexadecimal characters. */
+static void scalarHexFormatBytes(char *out, const uint8_t *src, int32_t len) {
+  for (int32_t i = 0; i < len; ++i) {
+    out[i * HEX_DIGITS_PER_BYTE] = kHexUpperDigits[src[i] >> HEX_NIBBLE_SHIFT];
+    out[i * HEX_DIGITS_PER_BYTE + 1] = kHexUpperDigits[src[i] & HEX_LOW_MASK];
+  }
+}
+
+int32_t hexFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t code = TSDB_CODE_SUCCESS;
+
+  /* The scalar framework always builds these objects, but guard direct calls
+     (for example from unit tests) so a bad parameter cannot crash the server. */
+  if (inputNum != 1 || pInput == NULL || pOutput == NULL || pInput->columnData == NULL ||
+      pOutput->columnData == NULL) {
+    sclDebug("hexFunction: invalid parameters, inputNum:%d", inputNum);
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  SColumnInfoData *pIn = pInput->columnData;
+  SColumnInfoData *pOut = pOutput->columnData;
+  int8_t           type = GET_PARAM_TYPE(pInput);
+  char            *buffer = NULL;
+  int32_t          capacity = 0;
+  sclDebug("hexFunction: type:%d rows:%d", (int32_t)type, pInput->numOfRows);
+
+  for (int32_t i = 0; i < pInput->numOfRows; ++i) {
+    if (colDataIsNull_s(pIn, i)) {
+      colDataSetNULL(pOut, i);
+      continue;
+    }
+
+    int32_t outLen = 0;
+    if (type == TSDB_DATA_TYPE_BOOL || IS_NUMERIC_TYPE(type) || IS_DECIMAL_TYPE(type)) {
+      int64_t value = 0;
+      if (!scalarHexNumericToInt64(pInput, i, &value)) {
+        sclDebug("hexFunction: NaN has no BIGINT value row:%d", i);
+        colDataSetNULL(pOut, i);
+        continue;
+      }
+      SCL_ERR_JRET(scalarHexReserveBuffer(&buffer, &capacity, HEX_BIGINT_DIGITS));
+      outLen = scalarHexFormatInt64(buffer + VARSTR_HEADER_SIZE, value);
+    } else if (IS_VAR_DATA_TYPE(type)) {
+      const char *data = colDataGetData(pIn, i);
+      const char *bytes = varDataVal(data);
+      int32_t     bytesLen = varDataLen(data);
+      char       *utf8 = NULL;
+
+      if (type == TSDB_DATA_TYPE_NCHAR) {
+        int32_t utf8Len = 0;
+        code = convBetweenNcharAndVarchar((char *)bytes, &utf8, bytesLen, &utf8Len,
+                                          TSDB_DATA_TYPE_VARBINARY, pInput->charsetCxt);
+        if (code != TSDB_CODE_SUCCESS) {
+          sclDebug("hexFunction: nchar convert failed row:%d code:0x%x", i, code);
+          colDataSetNULL(pOut, i);
+          /* convNcharToVarchar freed utf8 on failure but left the pointer
+             dangling; never free it again here. */
+          utf8 = NULL;
+          code = TSDB_CODE_SUCCESS;
+          continue;
+        }
+        bytes = utf8;
+        bytesLen = utf8Len;
+      }
+
+      /* Like MySQL, a result that cannot fit in the output type yields NULL for
+         that row instead of failing the whole query. */
+      if (bytesLen < 0 || bytesLen > HEX_MAX_SRC_BYTES) {
+        sclDebug("hexFunction: result too long row:%d bytes:%d", i, bytesLen);
+        taosMemoryFree(utf8);
+        colDataSetNULL(pOut, i);
+        continue;
+      }
+      outLen = bytesLen * HEX_DIGITS_PER_BYTE;
+      code = scalarHexReserveBuffer(&buffer, &capacity, outLen);
+      if (code != TSDB_CODE_SUCCESS) {
+        taosMemoryFree(utf8);
+        goto _return;
+      }
+      scalarHexFormatBytes(buffer + VARSTR_HEADER_SIZE, (const uint8_t *)bytes, bytesLen);
+      taosMemoryFree(utf8);
+    } else {
+      /* Fixed-length non-numeric types (e.g. TIMESTAMP) are rejected by the
+         function registry; keep the execution path defensive as well. */
+      sclDebug("hexFunction: unsupported type:%d row:%d", (int32_t)type, i);
+      code = TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+      goto _return;
+    }
+
+    varDataSetLen(buffer, outLen);
+    SCL_ERR_JRET(colDataSetVal(pOut, i, buffer, false));
+  }
+
+_return:
+  /* Report the number of processed rows even when a later row fails, so the
+     caller never sees a stale/zero row count with partially filled output. */
+  pOutput->numOfRows = pInput->numOfRows;
+  taosMemoryFree(buffer);
+  return code;
+}
+
+/* Return the numeric value of one hex digit, or -1 for any other character. */
+static int32_t scalarUnhexNibble(char c) {
+  if (c >= '0' && c <= '9') {
+    return c - '0';
+  }
+  if (c >= 'A' && c <= 'F') {
+    return c - 'A' + 10;
+  }
+  if (c >= 'a' && c <= 'f') {
+    return c - 'a' + 10;
+  }
+  return -1;
+}
+
+int32_t unhexFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t code = TSDB_CODE_SUCCESS;
+
+  /* Same defensive parameter check as hexFunction; see the comment there. */
+  if (inputNum != 1 || pInput == NULL || pOutput == NULL || pInput->columnData == NULL ||
+      pOutput->columnData == NULL) {
+    sclDebug("unhexFunction: invalid parameters, inputNum:%d", inputNum);
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  SColumnInfoData *pIn = pInput->columnData;
+  SColumnInfoData *pOut = pOutput->columnData;
+  int8_t           type = GET_PARAM_TYPE(pInput);
+  char            *buffer = NULL;
+  int32_t          capacity = 0;
+  sclDebug("unhexFunction: type:%d rows:%d", (int32_t)type, pInput->numOfRows);
+
+  /* UNHEX only reads varstr payloads. Reading varDataVal() from a fixed-length
+     column would interpret ordinary data as a varstr header and overrun. */
+  if (!IS_VAR_DATA_TYPE(type) && type != TSDB_DATA_TYPE_NULL) {
+    sclDebug("unhexFunction: unsupported type:%d", (int32_t)type);
+    code = TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+    goto _return;
+  }
+
+  for (int32_t i = 0; i < pInput->numOfRows; ++i) {
+    if (colDataIsNull_s(pIn, i)) {
+      colDataSetNULL(pOut, i);
+      continue;
+    }
+
+    const char *data = colDataGetData(pIn, i);
+    const char *bytes = varDataVal(data);
+    int32_t     bytesLen = varDataLen(data);
+    char       *utf8 = NULL;
+
+    if (type == TSDB_DATA_TYPE_NCHAR) {
+      int32_t utf8Len = 0;
+      code = convBetweenNcharAndVarchar((char *)bytes, &utf8, bytesLen, &utf8Len,
+                                        TSDB_DATA_TYPE_VARBINARY, pInput->charsetCxt);
+      if (code != TSDB_CODE_SUCCESS) {
+        sclDebug("unhexFunction: nchar convert failed row:%d code:0x%x", i, code);
+        colDataSetNULL(pOut, i);
+        /* convNcharToVarchar freed utf8 on failure; do not free it twice. */
+        utf8 = NULL;
+        code = TSDB_CODE_SUCCESS;
+        continue;
+      }
+      bytes = utf8;
+      bytesLen = utf8Len;
+    }
+
+    /* Each output byte consumes exactly two hex digits; an odd or negative
+       length cannot be decoded. */
+    if (bytesLen < 0 || bytesLen % HEX_DIGITS_PER_BYTE != 0) {
+      sclDebug("unhexFunction: odd digits row:%d len:%d", i, bytesLen);
+      colDataSetNULL(pOut, i);
+      taosMemoryFree(utf8);
+      continue;
+    }
+    int32_t outLen = bytesLen / HEX_DIGITS_PER_BYTE;
+    if (outLen > TSDB_MAX_FIELD_LEN - VARSTR_HEADER_SIZE) {
+      sclDebug("unhexFunction: result too long row:%d len:%d", i, outLen);
+      taosMemoryFree(utf8);
+      colDataSetNULL(pOut, i);
+      continue;
+    }
+    code = scalarHexReserveBuffer(&buffer, &capacity, outLen);
+    if (code != TSDB_CODE_SUCCESS) {
+      taosMemoryFree(utf8);
+      goto _return;
+    }
+
+    char *out = buffer + VARSTR_HEADER_SIZE;
+    bool  valid = true;
+    for (int32_t j = 0; j < outLen; ++j) {
+      int32_t high = scalarUnhexNibble(bytes[j * HEX_DIGITS_PER_BYTE]);
+      int32_t low = scalarUnhexNibble(bytes[j * HEX_DIGITS_PER_BYTE + 1]);
+      if (high < 0 || low < 0) {
+        sclDebug("unhexFunction: invalid digit row:%d byte:%d", i, j);
+        valid = false;
+        break;
+      }
+      out[j] = (char)((high << HEX_NIBBLE_SHIFT) | low);
+    }
+    taosMemoryFree(utf8);
+    if (!valid) {
+      colDataSetNULL(pOut, i);
+      continue;
+    }
+
+    varDataSetLen(buffer, outLen);
+    SCL_ERR_JRET(colDataSetVal(pOut, i, buffer, false));
+  }
+
+_return:
+  /* Same row-count convention as hexFunction, including error paths. */
+  pOutput->numOfRows = pInput->numOfRows;
+  taosMemoryFree(buffer);
+  return code;
+}
+
 static int32_t repeatResultLength(int32_t inputLen, uint64_t count, int32_t *resultLen) {
   if (resultLen == NULL || inputLen < 0) return TSDB_CODE_INVALID_PARA;
   if (count == 0 || inputLen == 0) {
@@ -6710,6 +7493,16 @@ int32_t logFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutpu
   } else {
     return doScalarFunctionUnique2(pInput, inputNum, pOutput, tlog2);
   }
+}
+
+// Use the C library log2() rather than log(v)/log(2): the latter loses the last
+// bit for powers of two (e.g. 29.000000000000004 instead of 29.0), which
+// diverges from MySQL's LOG2(). NULL handling for 0/negative/NaN/Inf is done by
+// doScalarFunctionUnique() via isinf()/isnan() checks.
+static double tlogBase2(double value) { return log2(value); }
+
+int32_t log2Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  return doScalarFunctionUnique(pInput, inputNum, pOutput, tlogBase2);
 }
 
 int32_t log10Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {

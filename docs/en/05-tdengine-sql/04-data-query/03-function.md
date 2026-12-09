@@ -413,6 +413,22 @@ LOG(expr1[, expr2])
 
 **Usage Notes**: Can only be used with normal columns, selection, and projection functions, not with aggregation functions.
 
+### LOG2
+
+```sql
+LOG2(expr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the base-2 logarithm of a numeric expression. Exact powers of two return the exact integer exponent, matching MySQL; for example, `LOG2(1024)` returns 10 and `LOG2(536870912)` returns 29. Results can differ in the last bit from `LOG(expr, 2)`. NULL, zero, and negative inputs return NULL.
+
+**Return Type**: DOUBLE.
+
+**Applicable Data Types**: Numeric types and NULL.
+
+**Applicable to**: Tables and supertables.
+
 ### LOG10
 
 ```sql
@@ -1302,6 +1318,38 @@ taos> SELECT FORMAT(NULL, 2);
 Query OK, 1 row(s) in set
 ```
 
+### EXPORT_SET
+
+```sql
+EXPORT_SET(bits, on, off[, separator[, number_of_bits]])
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Expands each bit of `bits` into a readable string. Bit i (starting from 0, where 0 is the least significant bit) emits `on` when it is 1 and `off` when it is 0, with adjacent items joined by `separator`. The result is ordered from the least significant to the most significant bit and only the low `number_of_bits` bits are checked, up to 64.
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: `NCHAR` if any of `on`, `off`, or `separator` is NCHAR; otherwise, `VARCHAR`.
+
+**Applicable Data Types**:
+
+- `bits`: integer types (including unsigned), BOOL, FLOAT, DOUBLE, DECIMAL, VARCHAR, NCHAR, NULL.
+- `on`, `off`: VARCHAR, NCHAR, NULL. Empty strings are allowed.
+- `separator`: VARCHAR, NCHAR, NULL. May be empty or multi-character; defaults to `,`.
+- `number_of_bits`: integer types (including unsigned), BOOL, FLOAT, DOUBLE, DECIMAL, VARCHAR, NCHAR, NULL; defaults to 64.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- `bits` is converted to a 64-bit integer and reinterpreted as an unsigned bit pattern; negative values use the 64-bit two's complement form, for example all low 64 bits of `-1` are 1. Strings use the decimal integer prefix, so `'5'`, `'5.9'`, and `'5abc'` all yield 5 and unparsable strings yield 0; FLOAT, DOUBLE, and DECIMAL are first rounded half away from zero.
+- `number_of_bits` is converted to a 64-bit integer, interpreted as an unsigned 64-bit value, and clipped to 64: 0 returns an empty string, 1 to 64 expand that many bits, and values above 64 together with negative integers (such as `-1` or `-4.9`) are treated as 64; `number_of_bits` may be a column or expression and applies per row.
+- `on`, `off`, and `separator` may be empty strings. Empty `on`/`off` still emit the separators, and an empty `separator` concatenates the items directly.
+- If any parameter is NULL, the result is NULL.
+
 ### FIND_IN_SET
 
 ```sql
@@ -2051,6 +2099,81 @@ taos> SELECT FROM_BASE64("SGVsbG8sIHdvcmxkIQ==");
  from_base64("SGVsbG8sIHdvcmxkIQ==") |
 ======================================
  Hello, world!                       |
+Query OK, 1 row(s) in set
+```
+
+#### HEX
+
+```sql
+HEX(N_or_S)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the hexadecimal representation of a numeric or string argument. Numeric arguments are interpreted as `BIGINT` values, producing the same result as MySQL's `CONV(N,10,16)`; negative values are rendered as 64-bit two's-complement digits. For string arguments, each byte is converted to two uppercase hexadecimal digits. NCHAR values are converted to UTF-8 before encoding.
+
+**Return Type**: VARCHAR.
+
+**Applicable Data Types**:
+
+- `N`: numeric types and DECIMAL.
+- `S`: VARCHAR, VARBINARY, NCHAR.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- If the argument is NULL, returns NULL.
+- An empty string returns an empty string.
+- FLOAT, DOUBLE, and DECIMAL arguments are rounded to `BIGINT`, with halves rounded away from zero. Values outside the `BIGINT` range, including positive and negative infinity, are clamped to the `BIGINT` maximum or minimum. NaN returns NULL.
+- If the encoded result of a string argument exceeds the maximum VARCHAR length, that row returns NULL.
+
+**Example**:
+
+```sql
+taos> SELECT HEX(255), HEX(-1), HEX('abc'), HEX('汉'), HEX('');
+ hex(255) | hex(-1)           | hex('abc') | hex('汉') | hex('') |
+==========+====================+============+===========+=========
+ FF       | FFFFFFFFFFFFFFFF | 616263     | E6B189    |         |
+Query OK, 1 row(s) in set
+```
+
+#### UNHEX
+
+```sql
+UNHEX(str)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: The inverse of `HEX(str)`. Each pair of hexadecimal digits is interpreted as one byte and the result is a VARBINARY string. Both uppercase and lowercase hexadecimal digits are accepted.
+
+**Return Type**: VARBINARY.
+
+**Applicable Data Types**:
+
+- `str`: VARCHAR, VARBINARY, NCHAR.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- If `str` is NULL, returns NULL.
+- Returns NULL when `str` has an odd number of digits or contains any non-hexadecimal character.
+- An empty string returns an empty VARBINARY value.
+- `UNHEX()` is not the numeric inverse of `HEX(N)`. It decodes hexadecimal digits into bytes and does not restore the original number.
+
+**Example**:
+
+```sql
+taos> SELECT UNHEX('4D7953514C'), UNHEX('GG'), UNHEX('4D7953514'), UNHEX(HEX('abc'));
+ unhex('4D7953514C') | unhex('GG') | unhex('4D7953514') | unhex(hex('abc')) |
+=====================+=============+====================+====================
+ MySQL               | NULL        | NULL               | abc                |
 Query OK, 1 row(s) in set
 ```
 

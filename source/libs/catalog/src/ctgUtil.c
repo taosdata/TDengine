@@ -2251,7 +2251,14 @@ static void ctgFreeExtSourceInfoPRes(void* p) {
     taosMemoryFree(pInfo);
   }
 }
-static void ctgFreeExtTableMetaPRes(void* p) { extConnectorFreeTableSchema((SExtTableMeta*)((SMetaRes*)p)->pRes); }
+static void ctgFreeExtTableMetaPRes(void* p) {
+  SMetaRes* pRes = (SMetaRes*)p;
+  if (NULL == pRes) {
+    return;
+  }
+  extConnectorFreeTableSchema((SExtTableMeta*)pRes->pRes);
+  taosMemoryFreeClear(pRes->errMsg);
+}
 
 int32_t ctgCloneDbCfgInfo(void* pSrc, SDbCfgInfo** ppDst) {
   SDbCfgInfo* pDst = taosMemoryMalloc(sizeof(SDbCfgInfo));

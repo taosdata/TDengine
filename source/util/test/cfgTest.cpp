@@ -538,6 +538,47 @@ TEST_F(CfgTest, cfgLoadFromEnvFile) {
   taosRemoveFile(envFilePath);
 }
 
+#ifndef WINDOWS
+TEST_F(CfgTest, dataDirLengthLimit) {
+  SConfig *pConfig = NULL;
+  ASSERT_EQ(cfgInit(&pConfig), TSDB_CODE_SUCCESS);
+  ASSERT_NE(pConfig, nullptr);
+
+  // dataDir is registered exactly as the engine does.
+  ASSERT_EQ(cfgAddDir(pConfig, "dataDir", TD_TMP_DIR_PATH, CFG_SCOPE_SERVER, CFG_DYN_SERVER, CFG_CATEGORY_LOCAL,
+                      CFG_PRIV_SYSTEM),
+            TSDB_CODE_SUCCESS);
+
+  // 66 bytes is exactly at the limit and must be accepted; 67 bytes exceeds it
+  // and must be rejected before the path gets silently truncated.
+  std::string okDir = std::string("/tmp/") + std::string(61, 'a');
+  std::string longDir = std::string("/tmp/") + std::string(62, 'b');
+  ASSERT_EQ(okDir.size(), (size_t)TSDB_DATADIR_MAX_LEN);
+  ASSERT_EQ(longDir.size(), (size_t)TSDB_DATADIR_MAX_LEN + 1);
+
+  const char *cfgPath = TD_TMP_DIR_PATH "cfgTest_dataDir.cfg";
+
+  TdFilePtr pFile = taosOpenFile(cfgPath, TD_FILE_CREATE | TD_FILE_WRITE | TD_FILE_TRUNC);
+  ASSERT_NE(pFile, nullptr);
+  std::string content = "dataDir " + longDir + "\n";
+  taosWriteFile(pFile, content.c_str(), content.size());
+  taosCloseFile(&pFile);
+
+  EXPECT_EQ(cfgLoad(pConfig, CFG_STYPE_CFG_FILE, cfgPath), TSDB_CODE_INVALID_CFG);
+
+  pFile = taosOpenFile(cfgPath, TD_FILE_CREATE | TD_FILE_WRITE | TD_FILE_TRUNC);
+  ASSERT_NE(pFile, nullptr);
+  content = "dataDir " + okDir + "\n";
+  taosWriteFile(pFile, content.c_str(), content.size());
+  taosCloseFile(&pFile);
+
+  EXPECT_EQ(cfgLoad(pConfig, CFG_STYPE_CFG_FILE, cfgPath), TSDB_CODE_SUCCESS);
+
+  taosRemoveFile(cfgPath);
+  cfgCleanup(pConfig);
+}
+#endif
+
 TEST_F(CfgTest, cfgLoadFromApollUrl) {
   SConfig *pConfig = NULL;
   int32_t  code = cfgInit(&pConfig);

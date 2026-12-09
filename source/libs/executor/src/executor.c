@@ -663,6 +663,8 @@ int32_t qResetTableScan(qTaskInfo_t pInfo, SReadHandle* handle, EQueryTableScanR
     }
   }
 
+  resetStreamScanScalarCache(pTaskInfo->pSubJobCtx, handle);
+
   void*           info = pOperator->info;
   STableScanBase* pScanBaseInfo = NULL;
 
@@ -869,7 +871,7 @@ static int32_t filterUnqualifiedTables(const STmqQueryScanInfo* pScanInfo, const
       }
 
       if (!qualified) {
-        qInfo("table uid:0x%" PRIx64 " is unqualified for tag condition, %s", t->childUid, idstr);
+        qDebug("table uid:0x%" PRIx64 " is unqualified for tag condition, %s", t->childUid, idstr);
         continue;
       }
     }

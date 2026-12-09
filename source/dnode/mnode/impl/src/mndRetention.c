@@ -724,7 +724,7 @@ static int32_t mndSaveRetentionProgress(SMnode *pMnode, int32_t id) {
     if (terrno != 0) code = terrno;
     TAOS_RETURN(code);
   }
-  mInfo("retention:%d, trans:%d, used to update retention progress.", id, pTrans->id);
+  mDebug("retention:%d, trans:%d, used to update retention progress.", id, pTrans->id);
 
   mndTransSetDbName(pTrans, dbname, NULL);
 
@@ -834,7 +834,7 @@ static int32_t mndSaveRetentionProgress(SMnode *pMnode, int32_t id) {
           mndTransDrop(pTrans);
           TAOS_RETURN(code);
         }
-        mInfo("retention:%d, add drop retentionDetail action", pDetail->detailId);
+        mDebug("retention:%d, add drop retentionDetail action", pDetail->detailId);
       }
 
       sdbRelease(pMnode->pSdb, pDetail);
@@ -897,10 +897,10 @@ static void mndRetentionPullup(SMnode *pMnode) {
 
   for (int32_t i = 0; i < taosArrayGetSize(pArray); ++i) {
     int32_t *pId = taosArrayGet(pArray, i);
-    mInfo("begin to pull up retention:%d", *pId);
+    mDebug("begin to pull up retention:%d", *pId);
     SRetentionObj *pObj = mndAcquireRetention(pMnode, *pId);
     if (pObj != NULL) {
-      mInfo("retention:%d, begin to pull up", pObj->id);
+      mDebug("retention:%d, begin to pull up", pObj->id);
       mndRetentionSendProgressReq(pMnode, pObj);
       if ((code = mndSaveRetentionProgress(pMnode, pObj->id)) != 0) {
         mError("retention:%d, failed to save retention progress since %s", pObj->id, tstrerror(code));

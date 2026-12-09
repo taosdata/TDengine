@@ -560,7 +560,7 @@ static int32_t uploadDataFile(SRTNer* rtner, STFileObj* fobj) {
 
   // manifest must be uploaded before copy last chunk, otherwise, failed to upload manifest
   // will result in a broken migration
-  tsdbInfo("vgId:%d, fid:%d, data file migrated, begin generate & upload manifest", vid, f->fid);
+  tsdbDebug("vgId:%d, fid:%d, data file migrated, begin generate & upload manifest", vid, f->fid);
 
   // manifest, this also commit the migration
   code = uploadManifest(vnodeNodeId(rtner->tsdb->pVnode), vid, rtner->fset, getSsMigrateId(rtner->tsdb));
@@ -569,7 +569,7 @@ static int32_t uploadDataFile(SRTNer* rtner, STFileObj* fobj) {
     return code;
   }
 
-  tsdbInfo("vgId:%d, fid:%d, manifest uploaded, begin remove garbage files", vid, f->fid);
+  tsdbDebug("vgId:%d, fid:%d, manifest uploaded, begin remove garbage files", vid, f->fid);
   tsdbRemoveSsGarbageFiles(vid, rtner->fset);
 
   setMigrationState(rtner->tsdb, SSMIGRATE_FILESET_STATE_SUCCEEDED);
@@ -823,7 +823,7 @@ static int32_t tsdbFollowerDoSsMigrate(SRTNer *rtner) {
     return 0;
   }
 
-  tsdbInfo("vgId:%d, fid:%d, manifest downloaded, begin downloading head file", vid, fset->fid);
+  tsdbDebug("vgId:%d, fid:%d, manifest downloaded, begin downloading head file", vid, fset->fid);
   code = downloadFile(rtner, pRemoteFset->farr[TSDB_FTYPE_HEAD]);
   if (code != TSDB_CODE_SUCCESS) {
     tsdbTFileSetClear(&pRemoteFset);
@@ -837,7 +837,7 @@ static int32_t tsdbFollowerDoSsMigrate(SRTNer *rtner) {
     return code;
   }
 
-  tsdbInfo("vgId:%d, fid:%d, head file downloaded, begin downloading sma file", vid, fset->fid);
+  tsdbDebug("vgId:%d, fid:%d, head file downloaded, begin downloading sma file", vid, fset->fid);
   code = downloadFile(rtner, pRemoteFset->farr[TSDB_FTYPE_SMA]);
   if (code != TSDB_CODE_SUCCESS) {
     tsdbTFileSetClear(&pRemoteFset);
@@ -851,7 +851,7 @@ static int32_t tsdbFollowerDoSsMigrate(SRTNer *rtner) {
     return code;
   }
 
-  tsdbInfo("vgId:%d, fid:%d, sma file downloaded, begin downloading tomb file", vid, fset->fid);
+  tsdbDebug("vgId:%d, fid:%d, sma file downloaded, begin downloading tomb file", vid, fset->fid);
   code = downloadFile(rtner, pRemoteFset->farr[TSDB_FTYPE_TOMB]);
   if (code != TSDB_CODE_SUCCESS) {
     tsdbTFileSetClear(&pRemoteFset);
@@ -874,7 +874,7 @@ static int32_t tsdbFollowerDoSsMigrate(SRTNer *rtner) {
     return code;
   }
 
-  tsdbInfo("vgId:%d, fid:%d, tomb file downloaded, begin downloading stt files", vid, fset->fid);
+  tsdbDebug("vgId:%d, fid:%d, tomb file downloaded, begin downloading stt files", vid, fset->fid);
   SSttLvl* lvl;
   TARRAY2_FOREACH(fset->lvlArr, lvl) {
     STFileObj* fobj;
@@ -906,7 +906,7 @@ static int32_t tsdbFollowerDoSsMigrate(SRTNer *rtner) {
     }
   }
 
-  tsdbInfo("vgId:%d, fid:%d, stt files downloaded, begin downloading data file", vid, fset->fid);
+  tsdbDebug("vgId:%d, fid:%d, stt files downloaded, begin downloading data file", vid, fset->fid);
   code = downloadDataFileLastChunk(rtner, pRemoteFset->farr[TSDB_FTYPE_DATA]);
   if (code != TSDB_CODE_SUCCESS) {
     tsdbTFileSetClear(&pRemoteFset);
@@ -931,21 +931,21 @@ static int32_t tsdbLeaderDoSsMigrate(SRTNer *rtner) {
   SVnodeCfg *pCfg = &rtner->tsdb->pVnode->config;
   STFileSet *fset = rtner->fset;
 
-  tsdbInfo("vgId:%d, fid:%d, vnode is leader, migration started", vid, fset->fid);
+  tsdbDebug("vgId:%d, fid:%d, vnode is leader, migration started", vid, fset->fid);
 
   if (!shouldMigrate(rtner, &code)) {
     return code;
   }
 
   // head file
-  tsdbInfo("vgId:%d, fid:%d, begin migrate head file", vid, fset->fid);
+  tsdbDebug("vgId:%d, fid:%d, begin migrate head file", vid, fset->fid);
   code = uploadFile(rtner, fset->farr[TSDB_FTYPE_HEAD]);
   if (code != TSDB_CODE_SUCCESS) {
     setMigrationState(rtner->tsdb, SSMIGRATE_FILESET_STATE_FAILED);
     return code;
   }
 
-  tsdbInfo("vgId:%d, fid:%d, head file migrated, begin migrate sma file", vid, fset->fid);
+  tsdbDebug("vgId:%d, fid:%d, head file migrated, begin migrate sma file", vid, fset->fid);
 
   // sma file
   code = uploadFile(rtner, fset->farr[TSDB_FTYPE_SMA]);
@@ -954,7 +954,7 @@ static int32_t tsdbLeaderDoSsMigrate(SRTNer *rtner) {
     return code;
   }
 
-  tsdbInfo("vgId:%d, fid:%d, sma file migrated, begin migrate tomb file", vid, fset->fid);
+  tsdbDebug("vgId:%d, fid:%d, sma file migrated, begin migrate tomb file", vid, fset->fid);
 
   // tomb file
   code = uploadFile(rtner, fset->farr[TSDB_FTYPE_TOMB]);
@@ -963,7 +963,7 @@ static int32_t tsdbLeaderDoSsMigrate(SRTNer *rtner) {
     return code;
   }
 
-  tsdbInfo("vgId:%d, fid:%d, tomb file migrated, begin migrate stt files", vid, fset->fid);
+  tsdbDebug("vgId:%d, fid:%d, tomb file migrated, begin migrate stt files", vid, fset->fid);
 
   // stt files
   SSttLvl* lvl;
@@ -978,7 +978,7 @@ static int32_t tsdbLeaderDoSsMigrate(SRTNer *rtner) {
     }
   }
   
-  tsdbInfo("vgId:%d, fid:%d, stt files migrated, begin migrate data file", vid, fset->fid);
+  tsdbDebug("vgId:%d, fid:%d, stt files migrated, begin migrate data file", vid, fset->fid);
 
   // data file
   code = uploadDataFile(rtner, fset->farr[TSDB_FTYPE_DATA]);

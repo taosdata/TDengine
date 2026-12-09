@@ -3227,6 +3227,60 @@ int64_t metaGetVtableGenFromVnode(void* pVnode) {
   return metaGetVtableGen(pVnodeObj->pMeta);
 }
 
+static int64_t metaLookupVtableSuidGen(SMeta *pMeta, int64_t suid) {
+  int64_t gen = 0;
+  if (taosHashGetDup(pMeta->vtableSuidGen, &suid, sizeof(suid), &gen) != TSDB_CODE_SUCCESS || gen == 0) {
+    return 0;
+  }
+  int64_t floor = atomic_load_64(&pMeta->vtableGenForAll);
+  return TMAX(gen, floor);
+}
+
+int64_t metaGetVtableSuidGen(SMeta *pMeta, int64_t suid) {
+  int64_t gen = metaLookupVtableSuidGen(pMeta, suid);
+  if (gen == 0) {
+    metaRLock(pMeta);
+    int32_t code = taosThreadMutexLock(&pMeta->vtableGenLock);
+    if (code == TSDB_CODE_SUCCESS) {
+      gen = metaLookupVtableSuidGen(pMeta, suid);
+      if (gen == 0) {
+        code = tdbTbGet(pMeta->pUidIdx, &suid, sizeof(suid), NULL, NULL);
+        if (code == TSDB_CODE_SUCCESS) {
+          gen = atomic_load_64(&pMeta->vtableGen);
+          code = taosHashPut(pMeta->vtableSuidGen, &suid, sizeof(suid), &gen, sizeof(gen));
+          if (code == TSDB_CODE_SUCCESS) {
+            metaDebug("vgId:%d, registered vc_cols generation:%" PRId64 " for suid:%" PRId64,
+                      TD_VID(pMeta->pVnode), gen, suid);
+          }
+        }
+      }
+      (void)taosThreadMutexUnlock(&pMeta->vtableGenLock);
+    }
+    metaULock(pMeta);
+    if (code != TSDB_CODE_SUCCESS) {
+      metaDebug("vgId:%d, vc_cols generation unavailable for suid:%" PRId64 ", code:%d",
+                TD_VID(pMeta->pVnode), suid, code);
+      return 0;
+    }
+  }
+  return gen;
+}
+
+int64_t metaGetVtableSuidGenFromVnode(void *pVnode, int64_t suid) {
+  SVnode *pVnodeObj = pVnode;
+  return metaGetVtableSuidGen(pVnodeObj->pMeta, suid);
+}
+
+int64_t metaGetRegisteredVtableSuidGenFromVnode(void *pVnode, int64_t suid) {
+  SVnode *pVnodeObj = pVnode;
+  return metaLookupVtableSuidGen(pVnodeObj->pMeta, suid);
+}
+
+int64_t metaGetVtableGenForAllFromVnode(void *pVnode) {
+  SVnode *pVnodeObj = pVnode;
+  return atomic_load_64(&pVnodeObj->pMeta->vtableGenForAll);
+}
+
 void metaUpdateStbStats(SMeta *pMeta, int64_t uid, int64_t deltaCtb, int32_t deltaCol, int64_t deltaKeep) {
   SMetaStbStats stats = {0};
 
