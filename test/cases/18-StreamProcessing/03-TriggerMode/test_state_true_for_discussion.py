@@ -19,6 +19,7 @@ from new_test_framework.utils.log_reader import LogReader
 import glob
 import json
 import os
+import re
 import runpy
 import struct
 import pytest
@@ -318,7 +319,107 @@ class TestStateTrueForDiscussion:
         tdSql.execute("drop stream target")
         print(f"target {scenario}: candidate timing ............. [ passed ]")
 
-    def do_checkpoint_after_wal_rotation(self, stage):
+    def wal_versions(self, wal_path, deadline=None):
+        if deadline is None:
+            deadline = time.monotonic() + 10
+        paths = []
+        last_error = None
+        while time.monotonic() < deadline:
+            # Rotation can unlink a listed file before open; enumerate again on retry.
+            try:
+                with os.scandir(wal_path) as entries:
+                    paths = [
+                        os.path.join(wal_path, entry.name)
+                        for entry in entries
+                        if re.fullmatch(r"meta-ver[0-9]+", entry.name)
+                    ]
+            except FileNotFoundError as error:
+                last_error = f"{wal_path}: {type(error).__name__}: {error}"
+                paths = []
+            for path in sorted(paths, key=lambda path: int(os.path.basename(path).removeprefix("meta-ver")), reverse=True):
+                try:
+                    with open(path, encoding="utf-8") as metadata_file:
+                        metadata = json.load(metadata_file)["meta"]
+                    return int(metadata["firstVer"]), int(metadata["lastVer"])
+                except (FileNotFoundError, json.JSONDecodeError) as error:
+                    last_error = f"{path}: {type(error).__name__}: {error}"
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(0.1, remaining))
+        raise AssertionError(
+            f"WAL metadata is unavailable before deadline: wal_path={wal_path}, "
+            f"paths={paths}, last_error={last_error}"
+        )
+
+    def do_wal_metadata_retry(self, tmp_path, scenario):
+        from unittest.mock import Mock, patch
+
+        old = tmp_path / "meta-ver9"
+        new = tmp_path / "meta-ver10"
+        metadata = '{"meta": {"firstVer": "12", "lastVer": "34"}}'
+        clock = [0.0]
+
+        def advance(seconds):
+            clock[0] += seconds
+            if scenario not in ("timeout", "timeout_invalid", "temporary_only"):
+                new.write_text(metadata, encoding="utf-8")
+
+        real_scandir = os.scandir
+
+        class ScandirEntries(list):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+        def enumerate_paths(path):
+            entries = ScandirEntries(real_scandir(path))
+            if scenario == "disappeared" and old.exists():
+                old.unlink()
+                new.write_text(metadata, encoding="utf-8")
+            return entries
+
+        if scenario in ("newest", "temporary_only"):
+            for name in ("meta-ver.tmp", "meta-ver.tmp.tmp.195.131", "meta-ver11.tmp",
+                         "meta-ver11.tmp.195.131", "meta-ver", "meta-ver11.json",
+                         "meta-ver-1", "meta-ver1e2", "meta-ver\u00b2", "meta-ver\u0661"):
+                (tmp_path / name).write_text("{", encoding="utf-8")
+        if scenario in ("disappeared", "invalid", "timeout_invalid", "permission", "newest"):
+            old.write_text("{" if scenario in ("invalid", "timeout_invalid") else metadata, encoding="utf-8")
+        if scenario == "newest":
+            old.write_text('{"meta": {"firstVer": "1", "lastVer": "2"}}', encoding="utf-8")
+            new.write_text(metadata, encoding="utf-8")
+
+        fake_time = Mock(monotonic=lambda: clock[0], sleep=advance)
+        with patch(f"{__name__}.time", fake_time), patch.object(os, "scandir", side_effect=enumerate_paths):
+            if scenario in ("timeout", "timeout_invalid", "temporary_only"):
+                with pytest.raises(AssertionError) as error:
+                    self.wal_versions(str(tmp_path), deadline=0.25)
+                assert str(tmp_path) in str(error.value)
+                if scenario in ("timeout", "temporary_only"):
+                    assert "paths=[]" in str(error.value)
+                    assert "last_error=None" in str(error.value)
+                else:
+                    assert str(old) in str(error.value)
+                    assert "JSONDecodeError" in str(error.value)
+                assert clock[0] == 0.25
+            elif scenario == "permission":
+                with patch.object(os, "scandir", side_effect=PermissionError("denied")):
+                    with pytest.raises(PermissionError):
+                        self.wal_versions(str(tmp_path), deadline=0.25)
+                assert clock[0] == 0
+            else:
+                assert self.wal_versions(str(tmp_path), deadline=0.25) == (12, 34)
+                assert clock[0] == (0.1 if scenario in ("empty", "disappeared", "invalid") else 0)
+        print(f"WAL metadata {scenario} ....................... [ passed ]")
+
+    def do_checkpoint_after_wal_rotation(self, stage, tmp_path):
+        for scenario in ("empty", "disappeared", "invalid", "timeout", "timeout_invalid", "permission", "newest", "temporary_only"):
+            scenario_path = tmp_path / scenario
+            scenario_path.mkdir()
+            self.do_wal_metadata_retry(scenario_path, scenario)
+
         database = "tf_discussion_wal_recovery"
         self.db = database
         tdStream.ensureSnode()
@@ -357,25 +458,14 @@ class TestStateTrueForDiscussion:
         vgroup_id = tdSql.getData(0, 0)
         wal_path = os.path.join(tdDnodes.getDnodeDir(1), "data", "vnode", f"vnode{vgroup_id}", "wal")
 
-        def wal_versions():
-            paths = [path for path in glob.glob(os.path.join(wal_path, "meta-ver*")) if not path.endswith(".tmp")]
-            for path in sorted(paths, key=lambda path: int(os.path.basename(path).removeprefix("meta-ver")), reverse=True):
-                try:
-                    with open(path, encoding="utf-8") as metadata_file:
-                        metadata = json.load(metadata_file)["meta"]
-                    return int(metadata["firstVer"]), int(metadata["lastVer"])
-                except (FileNotFoundError, json.JSONDecodeError):
-                    continue
-            raise AssertionError("WAL metadata is unavailable")
-
         tdSql.execute(f"flush database {database}")
-        _, deployment_last_version = wal_versions()
+        _, deployment_last_version = self.wal_versions(wal_path)
 
         if not history:
             tdSql.execute(initial_rows)
         self.check_stream("target", [(0, 1000, 2, 3)], retry=20)
         tdSql.execute(f"flush database {database}")
-        _, pending_wal_floor = wal_versions()
+        _, pending_wal_floor = self.wal_versions(wal_path)
         pending_wal_floor += 1
         tdSql.execute(f"alter vgroup {vgroup_id} set keep {pending_wal_floor}")
         if not history:
@@ -420,7 +510,7 @@ class TestStateTrueForDiscussion:
         tdSql.execute(f"flush database {database}")
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
-            first_version, _ = wal_versions()
+            first_version, _ = self.wal_versions(wal_path, deadline=deadline)
             if first_version > deployment_last_version:
                 assert first_version <= pending_wal_floor, "WAL rotation removed pending input"
                 break
@@ -985,12 +1075,14 @@ class TestStateTrueForDiscussion:
         self.do_target_stream_confirmation()
 
     @pytest.mark.parametrize("stage", ["open", "end_pending", "closed", "history", "history_super"])
-    def test_checkpoint_after_wal_rotation(self, stage):
+    def test_checkpoint_after_wal_rotation(self, stage, tmp_path):
         """Verify snapshot recovery after deployment WAL rotation, including history.
 
         Verify that a checkpoint can resume from retained recent input after the
         deployment WAL has rotated, without repeating a confirmed output. Cover
         both normal tables and supertable history grouped by child table.
+        Before recovery, verify bounded metadata read retries, numeric version
+        order, exclusion of temporary and malformed filenames, and access errors.
 
         Catalog:
             - Streams:StateWindow
@@ -1003,8 +1095,10 @@ class TestStateTrueForDiscussion:
 
         History:
             - 2026-11-29 Codex Add old-WAL checkpoint recovery regression
+            - 2026-12-03 hrchen-ci Retry metadata reads across WAL rotation
+            - 2026-12-08 hrchen Include all eight metadata read regression scenarios
         """
-        self.do_checkpoint_after_wal_rotation(stage)
+        self.do_checkpoint_after_wal_rotation(stage, tmp_path)
 
     @pytest.mark.parametrize("scenario", ["d2", "h_ordered_candidates"])
     def test_target_candidate_timing(self, scenario):
