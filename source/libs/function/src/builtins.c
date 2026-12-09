@@ -1604,6 +1604,40 @@ static int32_t translateBase64From(SFunctionNode* pFunc, char* pErrBuf, int32_t 
   return TSDB_CODE_SUCCESS;
 }
 
+/* HEX(str) needs two output characters per input byte; numeric inputs are
+   formatted as a signed BIGINT, so their textual width is the upper bound. */
+static int32_t translateHex(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
+  FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
+
+  SDataType* pType = getSDataTypeFromNode(nodesListGetNode(pFunc->pParameterList, 0));
+  int32_t    inputBytes = pType->bytes;
+  if (!IS_VAR_DATA_TYPE(pType->type) && pType->type != TSDB_DATA_TYPE_NULL) {
+    inputBytes = TSDB_DECIMAL_MAX_PRECISION + 2;
+  }
+  /* NCHAR holds UCS-4; UTF-8 never needs more bytes per code point than UCS-4. */
+  int64_t outputLength = (int64_t)inputBytes * 2 + VARSTR_HEADER_SIZE;
+  if (outputLength > TSDB_MAX_FIELD_LEN + VARSTR_HEADER_SIZE) {
+    outputLength = TSDB_MAX_FIELD_LEN + VARSTR_HEADER_SIZE;
+  }
+
+  pFunc->node.resType = (SDataType){.bytes = (int32_t)outputLength, .type = TSDB_DATA_TYPE_VARCHAR};
+  return TSDB_CODE_SUCCESS;
+}
+
+/* UNHEX(str) consumes two hex digits per output byte and yields VARBINARY. */
+static int32_t translateUnhex(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
+  FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
+
+  SDataType* pType = getSDataTypeFromNode(nodesListGetNode(pFunc->pParameterList, 0));
+  int32_t    outputLength = pType->bytes / 2 + VARSTR_HEADER_SIZE;
+  if (outputLength > TSDB_MAX_FIELD_LEN + VARSTR_HEADER_SIZE) {
+    outputLength = TSDB_MAX_FIELD_LEN + VARSTR_HEADER_SIZE;
+  }
+
+  pFunc->node.resType = (SDataType){.bytes = outputLength, .type = TSDB_DATA_TYPE_VARBINARY};
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t translateTrimStr(SFunctionNode* pFunc, char* pErrBuf, int32_t len, bool isLtrim) {
   FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
 
@@ -10381,7 +10415,7 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
     .finalizeFunc = NULL,
   },
   // Append new functions: persisted plans store the registry index as funcId.
-  // Keep oct at the tail so existing function IDs stay stable.
+  // Keep newly appended functions at the tail so existing function IDs stay stable.
   //
   // Input whitelist note: the validDataType mask below MUST list the concrete
   // string type bits (VARCHAR_TYPE, NCHAR_TYPE) rather than the composite
@@ -10509,6 +10543,54 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
   },
   // Appended after all existing entries so existing funcIds (array indices)
   // stay stable for plans serialized by older clients/servers.
+  {
+    .name = "hex",
+    .type = FUNCTION_TYPE_HEX,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_STRING_FUNC,
+    .fqPushCap = 0x3,  // FQ_CAP_MYSQL_PG
+    .fqArg0NcharPushCapSet = true,
+    .fqArg0NcharPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 1,
+                   .maxParamNum = 1,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_BOOL_TYPE | FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_DECIMAL_TYPE | FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_VARB_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE}},
+    .translateFunc = translateHex,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = hexFunction,
+    .finalizeFunc = NULL
+  },
+  {
+    .name = "unhex",
+    .type = FUNCTION_TYPE_UNHEX,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_STRING_FUNC,
+    .fqPushCap = 0x3,  // FQ_CAP_MYSQL_PG
+    .fqArg0NcharPushCapSet = true,
+    .fqArg0NcharPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 1,
+                   .maxParamNum = 1,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_VARB_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARB_TYPE}},
+    .translateFunc = translateUnhex,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = unhexFunction,
+    .finalizeFunc = NULL
+  },
 };
 
 // clang-format on

@@ -2102,6 +2102,79 @@ taos> SELECT FROM_BASE64("SGVsbG8sIHdvcmxkIQ==");
 Query OK, 1 row(s) in set
 ```
 
+#### HEX
+
+```sql
+HEX(N_or_S)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the hexadecimal representation of a numeric or string argument. Numeric arguments are interpreted as `BIGINT` values, which is equivalent to `CONV(N,10,16)`; negative values are rendered as 64-bit two's-complement digits. For string arguments, each byte is converted to two uppercase hexadecimal digits. NCHAR values are converted to UTF-8 before encoding.
+
+**Return Type**: VARCHAR.
+
+**Applicable Data Types**:
+
+- `N`: numeric types and DECIMAL.
+- `S`: VARCHAR, VARBINARY, NCHAR.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- If the argument is NULL, returns NULL.
+- An empty string returns an empty string.
+
+**Example**:
+
+```sql
+taos> SELECT HEX(255), HEX(-1), HEX('abc'), HEX('汉'), HEX('');
+ hex(255) | hex(-1)           | hex('abc') | hex('汉') | hex('') |
+==========+====================+============+===========+=========
+ FF       | FFFFFFFFFFFFFFFF | 616263     | E6B189    |         |
+Query OK, 1 row(s) in set
+```
+
+#### UNHEX
+
+```sql
+UNHEX(str)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: The inverse of `HEX(str)`. Each pair of hexadecimal digits is interpreted as one byte and the result is a VARBINARY string. Both uppercase and lowercase hexadecimal digits are accepted.
+
+**Return Type**: VARBINARY.
+
+**Applicable Data Types**:
+
+- `str`: VARCHAR, VARBINARY, NCHAR.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- If `str` is NULL, returns NULL.
+- Returns NULL when `str` has an odd number of digits or contains any non-hexadecimal character.
+- An empty string returns an empty VARBINARY value.
+- `UNHEX()` is not the numeric inverse of `HEX(N)`; use `CONV(HEX(N),16,10)` for that purpose.
+
+**Example**:
+
+```sql
+taos> SELECT UNHEX('4D7953514C'), UNHEX('GG'), UNHEX('4D7953514'), UNHEX(HEX('abc'));
+ unhex('4D7953514C') | unhex('GG') | unhex('4D7953514') | unhex(hex('abc')) |
+=====================+=============+====================+====================
+ MySQL               | NULL        | NULL               | abc                |
+Query OK, 1 row(s) in set
+```
+
 ### Hashing Functions
 
 #### MD5

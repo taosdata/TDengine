@@ -15,6 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <math.h>
 #include <stdint.h>
 #include "cJSON.h"
 #include "crypt.h"
@@ -5096,6 +5097,281 @@ int32_t base64FunctionFrom(SScalarParam *pInput, int32_t inputNum, SScalarParam 
   pOutput->numOfRows = pInput->numOfRows;
 _return:
   taosMemoryFree(outputBuf);
+  return code;
+}
+
+/* Byte-level constants shared by HEX() and UNHEX(). */
+#define HEX_DIGITS_PER_BYTE 2
+#define HEX_BIGINT_DIGITS   16
+#define HEX_NIBBLE_SHIFT    4
+#define HEX_LOW_MASK        0x0F
+/* Reserve the varstr header inside the output buffer: the usable payload is
+   TSDB_MAX_FIELD_LEN - VARSTR_HEADER_SIZE bytes after the header is written. */
+#define HEX_MAX_SRC_BYTES ((TSDB_MAX_FIELD_LEN - VARSTR_HEADER_SIZE) / HEX_DIGITS_PER_BYTE)
+
+static const char kHexUpperDigits[] = "0123456789ABCDEF";
+
+/* MySQL interprets a numeric HEX(N) argument as a signed BIGINT value. */
+static int64_t scalarHexNumericToInt64(const SScalarParam *pInput, int32_t row) {
+  int8_t      type = GET_PARAM_TYPE(pInput);
+  const char *data = colDataGetData(pInput->columnData, row);
+
+  if (type == TSDB_DATA_TYPE_BOOL) {
+    return GET_INT8_VAL(data) != 0 ? 1 : 0;
+  }
+  if (IS_DECIMAL_TYPE(type)) {
+    uint8_t prec = GET_PARAM_PRECISON(pInput), scale = GET_PARAM_SCALE(pInput);
+    return decimalToInt64(data, type, prec, scale);
+  }
+  if (type == TSDB_DATA_TYPE_FLOAT || type == TSDB_DATA_TYPE_DOUBLE) {
+    double value = (type == TSDB_DATA_TYPE_FLOAT) ? (double)GET_FLOAT_VAL(data) : GET_DOUBLE_VAL(data);
+    if (!isfinite(value)) {
+      sclDebug("scalarHexNumericToInt64: non-finite float value, use 0");
+      return 0;
+    }
+    if (value >= (double)INT64_MAX) {
+      return INT64_MAX;
+    }
+    if (value <= (double)INT64_MIN) {
+      return INT64_MIN;
+    }
+    /* CAST AS SIGNED rounds half away from zero instead of truncating. */
+    return (int64_t)(value < 0 ? value - 0.5 : value + 0.5);
+  }
+
+  int64_t value = 0;
+  GET_TYPED_DATA(value, int64_t, type, data, 0);
+  return value;
+}
+
+/* Negative values keep all 16 two's-complement digits; positive values drop
+   leading zeroes but always keep one digit, so HEX(0) returns a single "0"
+   with length 1 rather than an empty string. */
+static int32_t scalarHexFormatInt64(char *out, int64_t value) {
+  char     tmp[HEX_BIGINT_DIGITS] = {0};
+  uint64_t bits = (uint64_t)value;
+  for (int32_t i = HEX_BIGINT_DIGITS - 1; i >= 0; --i) {
+    tmp[i] = kHexUpperDigits[bits & HEX_LOW_MASK];
+    bits >>= HEX_NIBBLE_SHIFT;
+  }
+  if (value < 0) {
+    memcpy(out, tmp, HEX_BIGINT_DIGITS);
+    return HEX_BIGINT_DIGITS;
+  }
+
+  int32_t first = 0;
+  while (first < HEX_BIGINT_DIGITS - 1 && tmp[first] == '0') {
+    ++first;
+  }
+  int32_t len = HEX_BIGINT_DIGITS - first;
+  memmove(out, tmp + first, len);
+  return len;
+}
+
+/* Render every input byte as two uppercase hexadecimal characters. */
+static void scalarHexFormatBytes(char *out, const uint8_t *src, int32_t len) {
+  for (int32_t i = 0; i < len; ++i) {
+    out[i * HEX_DIGITS_PER_BYTE] = kHexUpperDigits[src[i] >> HEX_NIBBLE_SHIFT];
+    out[i * HEX_DIGITS_PER_BYTE + 1] = kHexUpperDigits[src[i] & HEX_LOW_MASK];
+  }
+}
+
+int32_t hexFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t code = TSDB_CODE_SUCCESS;
+
+  /* The scalar framework always builds these objects, but guard direct calls
+     (for example from unit tests) so a bad parameter cannot crash the server. */
+  if (inputNum != 1 || pInput == NULL || pOutput == NULL || pInput->columnData == NULL ||
+      pOutput->columnData == NULL) {
+    sclDebug("hexFunction: invalid parameters, inputNum:%d", inputNum);
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  SColumnInfoData *pIn = pInput->columnData;
+  SColumnInfoData *pOut = pOutput->columnData;
+  int8_t           type = GET_PARAM_TYPE(pInput);
+  char            *buffer = taosMemoryMalloc(TSDB_MAX_FIELD_LEN + VARSTR_HEADER_SIZE);
+
+  if (buffer == NULL) {
+    sclDebug("hexFunction: malloc failed, size:%d", (int32_t)(TSDB_MAX_FIELD_LEN + VARSTR_HEADER_SIZE));
+    SCL_ERR_RET(terrno);
+  }
+  char *out = buffer + VARSTR_HEADER_SIZE;
+  sclDebug("hexFunction: type:%d rows:%d", (int32_t)type, pInput->numOfRows);
+
+  for (int32_t i = 0; i < pInput->numOfRows; ++i) {
+    if (colDataIsNull_s(pIn, i)) {
+      colDataSetNULL(pOut, i);
+      continue;
+    }
+
+    int32_t outLen = 0;
+    if (type == TSDB_DATA_TYPE_BOOL || IS_NUMERIC_TYPE(type) || IS_DECIMAL_TYPE(type)) {
+      outLen = scalarHexFormatInt64(out, scalarHexNumericToInt64(pInput, i));
+    } else if (IS_VAR_DATA_TYPE(type)) {
+      const char *data = colDataGetData(pIn, i);
+      const char *bytes = varDataVal(data);
+      int32_t     bytesLen = varDataLen(data);
+      char       *utf8 = NULL;
+
+      if (type == TSDB_DATA_TYPE_NCHAR) {
+        int32_t utf8Len = 0;
+        code = convBetweenNcharAndVarchar((char *)bytes, &utf8, bytesLen, &utf8Len,
+                                          TSDB_DATA_TYPE_VARBINARY, pInput->charsetCxt);
+        if (code != TSDB_CODE_SUCCESS) {
+          sclDebug("hexFunction: nchar convert failed row:%d code:0x%x", i, code);
+          colDataSetNULL(pOut, i);
+          /* convNcharToVarchar freed utf8 on failure but left the pointer
+             dangling; never free it again here. */
+          utf8 = NULL;
+          code = TSDB_CODE_SUCCESS;
+          continue;
+        }
+        bytes = utf8;
+        bytesLen = utf8Len;
+      }
+
+      if (bytesLen < 0 || bytesLen > HEX_MAX_SRC_BYTES) {
+        sclDebug("hexFunction: result too long row:%d bytes:%d", i, bytesLen);
+        taosMemoryFree(utf8);
+        code = TSDB_CODE_FUNC_INVALID_RES_LENGTH;
+        goto _return;
+      }
+      scalarHexFormatBytes(out, (const uint8_t *)bytes, bytesLen);
+      outLen = bytesLen * HEX_DIGITS_PER_BYTE;
+      taosMemoryFree(utf8);
+    } else {
+      /* Fixed-length non-numeric types (e.g. TIMESTAMP) are rejected by the
+         function registry; keep the execution path defensive as well. */
+      sclDebug("hexFunction: unsupported type:%d row:%d", (int32_t)type, i);
+      code = TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+      goto _return;
+    }
+
+    varDataSetLen(buffer, outLen);
+    SCL_ERR_JRET(colDataSetVal(pOut, i, buffer, false));
+  }
+
+_return:
+  /* Report the number of processed rows even when a later row fails, so the
+     caller never sees a stale/zero row count with partially filled output. */
+  pOutput->numOfRows = pInput->numOfRows;
+  taosMemoryFree(buffer);
+  return code;
+}
+
+/* Return the numeric value of one hex digit, or -1 for any other character. */
+static int32_t scalarUnhexNibble(char c) {
+  if (c >= '0' && c <= '9') {
+    return c - '0';
+  }
+  if (c >= 'A' && c <= 'F') {
+    return c - 'A' + 10;
+  }
+  if (c >= 'a' && c <= 'f') {
+    return c - 'a' + 10;
+  }
+  return -1;
+}
+
+int32_t unhexFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t code = TSDB_CODE_SUCCESS;
+
+  /* Same defensive parameter check as hexFunction; see the comment there. */
+  if (inputNum != 1 || pInput == NULL || pOutput == NULL || pInput->columnData == NULL ||
+      pOutput->columnData == NULL) {
+    sclDebug("unhexFunction: invalid parameters, inputNum:%d", inputNum);
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  SColumnInfoData *pIn = pInput->columnData;
+  SColumnInfoData *pOut = pOutput->columnData;
+  int8_t           type = GET_PARAM_TYPE(pInput);
+  char            *buffer = taosMemoryMalloc(TSDB_MAX_FIELD_LEN + VARSTR_HEADER_SIZE);
+
+  if (buffer == NULL) {
+    sclDebug("unhexFunction: malloc failed, size:%d", (int32_t)(TSDB_MAX_FIELD_LEN + VARSTR_HEADER_SIZE));
+    SCL_ERR_RET(terrno);
+  }
+  char *out = buffer + VARSTR_HEADER_SIZE;
+  sclDebug("unhexFunction: type:%d rows:%d", (int32_t)type, pInput->numOfRows);
+
+  /* UNHEX only reads varstr payloads. Reading varDataVal() from a fixed-length
+     column would interpret ordinary data as a varstr header and overrun. */
+  if (!IS_VAR_DATA_TYPE(type) && type != TSDB_DATA_TYPE_NULL) {
+    sclDebug("unhexFunction: unsupported type:%d", (int32_t)type);
+    code = TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+    goto _return;
+  }
+
+  for (int32_t i = 0; i < pInput->numOfRows; ++i) {
+    if (colDataIsNull_s(pIn, i)) {
+      colDataSetNULL(pOut, i);
+      continue;
+    }
+
+    const char *data = colDataGetData(pIn, i);
+    const char *bytes = varDataVal(data);
+    int32_t     bytesLen = varDataLen(data);
+    char       *utf8 = NULL;
+
+    if (type == TSDB_DATA_TYPE_NCHAR) {
+      int32_t utf8Len = 0;
+      code = convBetweenNcharAndVarchar((char *)bytes, &utf8, bytesLen, &utf8Len,
+                                        TSDB_DATA_TYPE_VARBINARY, pInput->charsetCxt);
+      if (code != TSDB_CODE_SUCCESS) {
+        sclDebug("unhexFunction: nchar convert failed row:%d code:0x%x", i, code);
+        colDataSetNULL(pOut, i);
+        /* convNcharToVarchar freed utf8 on failure; do not free it twice. */
+        utf8 = NULL;
+        code = TSDB_CODE_SUCCESS;
+        continue;
+      }
+      bytes = utf8;
+      bytesLen = utf8Len;
+    }
+
+    /* Each output byte consumes exactly two hex digits; an odd or negative
+       length cannot be decoded. */
+    if (bytesLen < 0 || bytesLen % HEX_DIGITS_PER_BYTE != 0) {
+      sclDebug("unhexFunction: odd digits row:%d len:%d", i, bytesLen);
+      colDataSetNULL(pOut, i);
+      taosMemoryFree(utf8);
+      continue;
+    }
+    int32_t outLen = bytesLen / HEX_DIGITS_PER_BYTE;
+    if (outLen > TSDB_MAX_FIELD_LEN - VARSTR_HEADER_SIZE) {
+      sclDebug("unhexFunction: result too long row:%d len:%d", i, outLen);
+      taosMemoryFree(utf8);
+      code = TSDB_CODE_FUNC_INVALID_RES_LENGTH;
+      goto _return;
+    }
+
+    bool valid = true;
+    for (int32_t j = 0; j < outLen; ++j) {
+      int32_t high = scalarUnhexNibble(bytes[j * HEX_DIGITS_PER_BYTE]);
+      int32_t low = scalarUnhexNibble(bytes[j * HEX_DIGITS_PER_BYTE + 1]);
+      if (high < 0 || low < 0) {
+        sclDebug("unhexFunction: invalid digit row:%d byte:%d", i, j);
+        valid = false;
+        break;
+      }
+      out[j] = (char)((high << HEX_NIBBLE_SHIFT) | low);
+    }
+    taosMemoryFree(utf8);
+    if (!valid) {
+      colDataSetNULL(pOut, i);
+      continue;
+    }
+
+    varDataSetLen(buffer, outLen);
+    SCL_ERR_JRET(colDataSetVal(pOut, i, buffer, false));
+  }
+
+_return:
+  /* Same row-count convention as hexFunction, including error paths. */
+  pOutput->numOfRows = pInput->numOfRows;
+  taosMemoryFree(buffer);
   return code;
 }
 

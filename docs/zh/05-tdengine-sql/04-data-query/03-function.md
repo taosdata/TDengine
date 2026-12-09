@@ -2326,6 +2326,79 @@ taos> SELECT FROM_BASE64("SGVsbG8sIHdvcmxkIQ==");
 Query OK, 1 row(s) in set
 ```
 
+#### HEX
+
+```sql
+HEX(N_or_S)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**: 返回数值或字符串参数的十六进制表示。数值参数按 `BIGINT` 解释，语义等价于 `CONV(N,10,16)`，负数输出 64 位补码；字符串参数按字节输出两位大写十六进制字符，NCHAR 先转换为 UTF-8 再编码。
+
+**返回结果类型**: VARCHAR
+
+**适用数据类型**
+
+- `N`: 数值类型和 DECIMAL。
+- `S`: VARCHAR、VARBINARY、NCHAR。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 若参数为 NULL，返回 NULL。
+- 空字符串返回空字符串。
+
+**示例**
+
+```sql
+taos> SELECT HEX(255), HEX(-1), HEX('abc'), HEX('汉'), HEX('');
+ hex(255) | hex(-1)           | hex('abc') | hex('汉') | hex('') |
+==========+====================+============+===========+=========
+ FF       | FFFFFFFFFFFFFFFF | 616263     | E6B189    |         |
+Query OK, 1 row(s) in set
+```
+
+#### UNHEX
+
+```sql
+UNHEX(str)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**: `HEX(str)` 的逆操作。每两位十六进制数字解释为一个字节，返回 VARBINARY，大小写十六进制数字均可。
+
+**返回结果类型**: VARBINARY
+
+**适用数据类型**
+
+- `str`: VARCHAR、VARBINARY、NCHAR。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 若 `str` 为 NULL，返回 NULL。
+- 当 `str` 位数为奇数或包含非十六进制字符时，返回 NULL。
+- 空字符串返回空 VARBINARY 值。
+- `UNHEX()` 不是 `HEX(N)` 的数值逆运算，数值逆转换应使用 `CONV(HEX(N),16,10)`。
+
+**示例**
+
+```sql
+taos> SELECT UNHEX('4D7953514C'), UNHEX('GG'), UNHEX('4D7953514'), UNHEX(HEX('abc'));
+ unhex('4D7953514C') | unhex('GG') | unhex('4D7953514') | unhex(hex('abc')) |
+=====================+=============+====================+====================
+ MySQL               | NULL        | NULL               | abc                |
+Query OK, 1 row(s) in set
+```
+
 ### 哈希函数
 
 #### CRC32
