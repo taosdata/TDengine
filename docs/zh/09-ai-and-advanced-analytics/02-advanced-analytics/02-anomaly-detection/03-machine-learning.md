@@ -8,7 +8,7 @@ Autoencoder<sup>[1]</sup>：TDgpt 提供了一个使用自编码器（Autoencode
 该示例模型默认既不在 `model` 目录中，也不会自动出现在算法列表里。要正常运行，需要：
 
 1. 从 [sample-ad-autoencoder](https://github.com/taosdata/TDengine/tree/main/tools/tdgpt/model/sample-ad-autoencoder/) 下载模型文件，并放到 `/var/lib/taos/taosanode/model/sample-ad-autoencoder/`；
-2. 将示例适配代码 [misc/autoencoder.py](https://github.com/taosdata/TDengine/blob/main/tools/tdgpt/taosanalytics/misc/autoencoder.py) 复制到 `algo/ad/`；
+2. 将示例适配代码 [misc/autoencoder.py](https://github.com/taosdata/TDengine/blob/main/tools/tdgpt/lib/taosanalytics/misc/autoencoder.py) 复制到 `algo/ad/`；
 3. 重启 taosanode，并执行 `UPDATE ALL ANODES`。
 
 相关操作原理及方式请参考 [添加机器学习模型](../../01-tdgpt/06-dev/02-ml/index.md)。
