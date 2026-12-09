@@ -1604,6 +1604,7 @@ int32_t setResSchemaInfo(SReqResultInfo* pResInfo, const SSchema* pSchema, int32
   pResInfo->fields = pFields;
   pResInfo->userFields = pUserFields;
   pResInfo->numOfCols = numOfCols;
+  pResInfo->hasExtSchema = pExtSchema != NULL;
   return TSDB_CODE_SUCCESS;
 }
 
@@ -1614,6 +1615,14 @@ void setResPrecision(SReqResultInfo* pResInfo, int32_t precision) {
   }
 
   pResInfo->precision = precision;
+  // Zero is a valid column precision when extended schema is present.
+  if (!pResInfo->hasExtSchema) {
+    for (uint32_t i = 0; i < pResInfo->numOfCols; ++i) {
+      if (pResInfo->fields[i].type == TSDB_DATA_TYPE_TIMESTAMP) {
+        pResInfo->fields[i].precision = (uint8_t)precision;
+      }
+    }
+  }
 }
 
 int32_t buildVnodePolicyNodeList(SRequestObj* pRequest, SArray** pNodeList, SArray* pMnodeList, SArray* pDbVgList) {

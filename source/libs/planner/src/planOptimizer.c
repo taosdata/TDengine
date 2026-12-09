@@ -3070,6 +3070,39 @@ static bool pdcJoinIsMergeTimestampExprEq(SJoinLogicNode* pJoin, SNode* pCond) {
   return true;
 }
 
+static SNode* pdcJoinTimeArgument(SNode* expr, EFunctionType type) {
+  if (!expr || nodeType(expr) != QUERY_NODE_FUNCTION) return NULL;
+  SFunctionNode* func = (SFunctionNode*)expr;
+  if (func->funcType != type) return NULL;
+  return nodesListGetNode(func->pParameterList, 0);
+}
+
+// The exact comparison refines the coarse merge key inside each time group.
+static bool pdcJoinRefinesTimeKey(SJoinLogicNode* join, SOperatorNode* eq) {
+  SNode* prim = join->pPrimKeyEqCond;
+  if (!prim || nodeType(prim) != QUERY_NODE_OPERATOR ||
+      eq->opType != OP_TYPE_EQUAL) return false;
+  SOperatorNode* coarse = (SOperatorNode*)prim;
+  if (coarse->opType != OP_TYPE_EQUAL) return false;
+  SNode* exact[2] = {eq->pLeft, eq->pRight};
+  SNode* keys[2] = {coarse->pLeft, coarse->pRight};
+  bool scaled = false;
+  for (int i = 0; i < 2; ++i) {
+    exact[i] = pdcJoinTimeArgument(exact[i], FUNCTION_TYPE_TIMESTAMP_JOIN_KEY);
+    if (!exact[i]) return false;
+    SNode* arg = pdcJoinTimeArgument(keys[i], FUNCTION_TYPE_TIMESTAMP_SCALE);
+    if (arg) {
+      keys[i] = arg;
+      scaled = true;
+    }
+  }
+  return scaled &&
+         ((nodesEqualNode(exact[0], keys[0]) &&
+           nodesEqualNode(exact[1], keys[1])) ||
+          (nodesEqualNode(exact[0], keys[1]) &&
+           nodesEqualNode(exact[1], keys[0])));
+}
+
 static int32_t pdcJoinIsEqualOnCond(SJoinLogicNode* pJoin, SNode* pCond, bool* allTags, bool* pRes) {
   *pRes = false;
   // Correlated predicates need the candidate row and must remain residuals.
@@ -3091,6 +3124,19 @@ static int32_t pdcJoinIsEqualOnCond(SJoinLogicNode* pJoin, SNode* pCond, bool* a
   }
   if (!pdcJoinIsSupportedKeyExpr(pOper->pLeft) || !pdcJoinIsSupportedKeyExpr(pOper->pRight)) {
     return code;
+  }
+  // Merge can use only column slots as secondary keys. Evaluate expression
+  // equalities as residual conditions within each primary-time group.
+  if (pJoin->joinAlgo != JOIN_ALGO_HASH &&
+      pdcJoinRefinesTimeKey(pJoin, pOper)) {
+    *allTags = false;
+    return TSDB_CODE_SUCCESS;
+  }
+  if (pJoin->joinAlgoHint == JOIN_ALGO_MERGE && pJoin->pPrimKeyEqCond &&
+      (QUERY_NODE_COLUMN != nodeType(pOper->pLeft) ||
+       QUERY_NODE_COLUMN != nodeType(pOper->pRight))) {
+    *allTags = false;
+    return TSDB_CODE_SUCCESS;
   }
   SNode* eqExprs[2] = {pOper->pLeft, pOper->pRight};
   for (int32_t i = 0; i < 2; ++i) {
@@ -3222,7 +3268,8 @@ static bool pdcJoinHasHashExprKey(SJoinLogicNode* pJoin, SNode* pCond) {
   // supported expression validation, and type compatibility.  Merge Join can
   // consume ordinary column keys, but it cannot evaluate a scalar expression
   // as a key, so any non-column operand must keep the Hash Join path.
-  if (!pdcJoinIsHashEqualOnCond(pJoin, pCond)) {
+  if (pdcJoinRefinesTimeKey(pJoin, (SOperatorNode*)pCond) ||
+      !pdcJoinIsHashEqualOnCond(pJoin, pCond)) {
     return false;
   }
   SOperatorNode* pOper = (SOperatorNode*)pCond;
@@ -3944,7 +3991,22 @@ static int32_t pdcFilterAsofBuildGroupKeys(SOptimizeContext* pCxt,
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t pdcJoinHandleGrpJoinCond(SOptimizeContext* pCxt, SJoinLogicNode* pJoin) {
+static bool pdcJoinGroupHasPrimaryTime(SNodeList* pKeys) {
+  SNode* pKey = NULL;
+  FOREACH(pKey, pKeys) {
+    SNode* pTime = pdcJoinTimeArgument(pKey, FUNCTION_TYPE_TIMESTAMP_JOIN_KEY);
+    if (pTime == NULL) pTime = pKey;
+    if (QUERY_NODE_COLUMN == nodeType(pTime)) {
+      const SColumnNode* pCol = (const SColumnNode*)pTime;
+      if (COLUMN_TYPE_TAG != pCol->colType &&
+          PRIMARYKEY_TIMESTAMP_COL_ID == pCol->colId) return true;
+    }
+  }
+  return false;
+}
+
+static int32_t pdcJoinHandleGrpJoinCond(SOptimizeContext* pCxt,
+                                        SJoinLogicNode* pJoin) {
   switch (pJoin->subType) {
     case JOIN_STYPE_ASOF:
     case JOIN_STYPE_WIN: {
@@ -3957,24 +4019,12 @@ static int32_t pdcJoinHandleGrpJoinCond(SOptimizeContext* pCxt, SJoinLogicNode* 
       pJoin->pTagEqCond = NULL;
       nodesDestroyNode(pJoin->pFullOnCond);
       pJoin->pFullOnCond = NULL;
-      if (!pJoin->allEqTags) {
-        SNode* pNode = NULL;
-        FOREACH(pNode, pJoin->pLeftEqNodes) {
-          if (QUERY_NODE_COLUMN != nodeType(pNode)) continue;
-          SColumnNode* pCol = (SColumnNode*)pNode;
-          if (COLUMN_TYPE_TAG != pCol->colType && PRIMARYKEY_TIMESTAMP_COL_ID == pCol->colId) {
-            return generateUsageErrMsg(pCxt->pPlanCxt->pMsg, pCxt->pPlanCxt->msgLen,
-                                       TSDB_CODE_PLAN_NOT_SUPPORT_JOIN_COND);
-          }
-        }
-        FOREACH(pNode, pJoin->pRightEqNodes) {
-          if (QUERY_NODE_COLUMN != nodeType(pNode)) continue;
-          SColumnNode* pCol = (SColumnNode*)pNode;
-          if (COLUMN_TYPE_TAG != pCol->colType && PRIMARYKEY_TIMESTAMP_COL_ID == pCol->colId) {
-            return generateUsageErrMsg(pCxt->pPlanCxt->pMsg, pCxt->pPlanCxt->msgLen,
-                                       TSDB_CODE_PLAN_NOT_SUPPORT_JOIN_COND);
-          }
-        }
+      if (!pJoin->allEqTags &&
+          (pdcJoinGroupHasPrimaryTime(pJoin->pLeftEqNodes) ||
+           pdcJoinGroupHasPrimaryTime(pJoin->pRightEqNodes))) {
+        return generateUsageErrMsg(pCxt->pPlanCxt->pMsg,
+                                   pCxt->pPlanCxt->msgLen,
+                                   TSDB_CODE_PLAN_NOT_SUPPORT_JOIN_COND);
       }
       break;
     }
@@ -7668,10 +7718,13 @@ static bool joinCondMayBeOptimized(SLogicNode* pNode, void* pCtx) {
 
 static bool joinCondHasValidPrimKeyCond(SJoinLogicNode* pJoin) {
   if (!joinCondHasPrimKeyColumnCond(pJoin)) return false;
-  SOperatorNode* pOp = (SOperatorNode*)pJoin->pPrimKeyEqCond;
+  const SOperatorNode* pOp = (const SOperatorNode*)pJoin->pPrimKeyEqCond;
+  const SColumnNode* pLeft = (const SColumnNode*)pOp->pLeft;
+  const SColumnNode* pRight = (const SColumnNode*)pOp->pRight;
   // Scan ranges constrain physical timestamps, even for event-time joins.
-  return PRIMARYKEY_TIMESTAMP_COL_ID == ((SColumnNode*)pOp->pLeft)->colId &&
-         PRIMARYKEY_TIMESTAMP_COL_ID == ((SColumnNode*)pOp->pRight)->colId;
+  return PRIMARYKEY_TIMESTAMP_COL_ID == pLeft->colId &&
+         PRIMARYKEY_TIMESTAMP_COL_ID == pRight->colId &&
+         pLeft->node.resType.precision == pRight->node.resType.precision;
 }
 
 static void joinCondMergeScanRange(STimeWindow* pDst, STimeWindow* pSrc) {
@@ -13935,12 +13988,35 @@ static int32_t grpJoinOptPartByTags(SLogicNode* pNode) {
   return code;
 }
 
+static SScanLogicNode* grpJoinOptSingleVgroupScan(SNode* pNode) {
+  SLogicNode* node = (SLogicNode*)pNode;
+  while (LIST_LENGTH(node->pChildren) == 1) {
+    node = (SLogicNode*)nodesListGetNode(node->pChildren, 0);
+  }
+  if (nodeType(node) != QUERY_NODE_LOGIC_PLAN_SCAN) return NULL;
+  SScanLogicNode* scan = (SScanLogicNode*)node;
+  return scan->pVgroupList && scan->pVgroupList->numOfVgroups == 1 ? scan
+                                                                   : NULL;
+}
+
 static int32_t grpJoinOptRewriteGroupJoin(SOptimizeContext* pCxt, SLogicNode* pNode, SLogicSubplan* pLogicSubplan) {
   SJoinLogicNode* pJoin = (SJoinLogicNode*)pNode;
   bool scanChildren = true;
   SNode* pChild = NULL;
   FOREACH(pChild, pNode->pChildren) {
     scanChildren &= QUERY_NODE_LOGIC_PLAN_SCAN == nodeType(pChild);
+  }
+  if (!pJoin->isSingleTableJoin && LIST_LENGTH(pNode->pChildren) == 2) {
+    SScanLogicNode* left =
+        grpJoinOptSingleVgroupScan(nodesListGetNode(pNode->pChildren, 0));
+    SScanLogicNode* right =
+        grpJoinOptSingleVgroupScan(nodesListGetNode(pNode->pChildren, 1));
+    // Inputs in different vgroups must execute their scans on separate vnodes.
+    if (left && right && left->pVgroupList->vgroups[0].vgId !=
+                             right->pVgroupList->vgroups[0].vgId) {
+      left->needSplit = true;
+      right->needSplit = true;
+    }
   }
   int32_t code = (pJoin->allEqTags && !pJoin->hasSubQuery &&
                   !pJoin->batchScanHint && scanChildren) ?

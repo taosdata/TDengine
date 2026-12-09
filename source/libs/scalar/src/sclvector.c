@@ -1247,8 +1247,21 @@ STypeMod getConvertTypeMod(int32_t type, const SColumnInfo *pCol1, SScalarParam 
   return 0;
 }
 
-int32_t vectorConvertSingleCol(SScalarParam *input, SScalarParam *output, int32_t type, STypeMod typeMod,
-                               int32_t startIndex, int32_t numOfRows) {
+static uint8_t getConvertTsPrecision(int32_t targetType, const SScalarParam *pParam1, const SScalarParam *pParam2) {
+  if (!IS_TIMESTAMP_TYPE(targetType)) {
+    return TSDB_TIME_PRECISION_MILLI;
+  }
+  if (pParam1 != NULL && pParam1->columnData != NULL && IS_TIMESTAMP_TYPE(pParam1->columnData->info.type)) {
+    return pParam1->columnData->info.precision;
+  }
+  if (pParam2 != NULL && pParam2->columnData != NULL && IS_TIMESTAMP_TYPE(pParam2->columnData->info.type)) {
+    return pParam2->columnData->info.precision;
+  }
+  return TSDB_TIME_PRECISION_MILLI;
+}
+
+int32_t vectorConvertSingleColWithPrec(SScalarParam *input, SScalarParam *output, int32_t type, STypeMod typeMod,
+                                       uint8_t tsPrecision, int32_t startIndex, int32_t numOfRows) {
   if (input->columnData == NULL && input->hashParam.hasHashParam) {
     return TSDB_CODE_SUCCESS;
   }
@@ -1261,8 +1274,13 @@ int32_t vectorConvertSingleCol(SScalarParam *input, SScalarParam *output, int32_
   } else if (IS_VAR_DATA_TYPE(t.type)) {
     t.bytes = TMAX(t.bytes, (int32_t)VARSTR_HEADER_SIZE);
   }
-  t.precision =
-      (IS_TIMESTAMP_TYPE(t.type) && input->columnData) ? input->columnData->info.precision : TSDB_TIME_PRECISION_MILLI;
+  if (IS_TIMESTAMP_TYPE(t.type)) {
+    t.precision = (input->columnData != NULL && IS_TIMESTAMP_TYPE(input->columnData->info.type))
+                      ? input->columnData->info.precision
+                      : tsPrecision;
+  } else {
+    t.precision = TSDB_TIME_PRECISION_MILLI;
+  }
   if (IS_DECIMAL_TYPE(type)) {
     extractTypeFromTypeMod(type, typeMod, &t.precision, &t.scale, NULL);
     // We do not change scale here for decimal types.
@@ -1280,6 +1298,12 @@ int32_t vectorConvertSingleCol(SScalarParam *input, SScalarParam *output, int32_
   }
 
   return TSDB_CODE_SUCCESS;
+}
+
+int32_t vectorConvertSingleCol(SScalarParam *input, SScalarParam *output, int32_t type, STypeMod typeMod,
+                               int32_t startIndex, int32_t numOfRows) {
+  return vectorConvertSingleColWithPrec(input, output, type, typeMod, TSDB_TIME_PRECISION_MILLI, startIndex,
+                                        numOfRows);
 }
 
 int32_t vectorConvertCols(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pLeftOut, SScalarParam *pRightOut,
@@ -1307,13 +1331,20 @@ int32_t vectorConvertCols(SScalarParam *pLeft, SScalarParam *pRight, SScalarPara
     return TSDB_CODE_SCALAR_CONVERT_ERROR;
   }
   outTypeMod = getConvertTypeMod(type, &param1->columnData->info, param2);
+  // Implicitly converting an integer or string operand to TIMESTAMP for
+  // comparison adopts the peer TIMESTAMP precision before allocating and
+  // populating the temporary column, so integers keep their raw epoch ticks
+  // in the peer unit and strings parse at the peer precision.
+  uint8_t tsPrecision = getConvertTsPrecision(type, param1, param2);
 
   if (type != GET_PARAM_TYPE(param1)) {
-    SCL_ERR_RET(vectorConvertSingleCol(param1, paramOut1, type, outTypeMod, startIndex, numOfRows));
+    SCL_ERR_RET(
+        vectorConvertSingleColWithPrec(param1, paramOut1, type, outTypeMod, tsPrecision, startIndex, numOfRows));
   }
 
   if (type != GET_PARAM_TYPE(param2)) {
-    SCL_ERR_RET(vectorConvertSingleCol(param2, paramOut2, type, outTypeMod, startIndex, numOfRows));
+    SCL_ERR_RET(
+        vectorConvertSingleColWithPrec(param2, paramOut2, type, outTypeMod, tsPrecision, startIndex, numOfRows));
   }
 
   return TSDB_CODE_SUCCESS;
@@ -3659,6 +3690,21 @@ static int32_t vectorMathBinaryOpForDecimal(SScalarParam *pLeft, SScalarParam *p
 bool compareForType(__compar_fn_t fp, int32_t optr, SColumnInfoData *pColL, int32_t idxL, SColumnInfoData *pColR,
                     int32_t idxR) {
   void *pLeftData = colDataGetData(pColL, idxL), *pRightData = colDataGetData(pColR, idxR);
+  if (pColL->info.type == TSDB_DATA_TYPE_TIMESTAMP &&
+      pColR->info.type == TSDB_DATA_TYPE_TIMESTAMP &&
+      pColL->info.precision != pColR->info.precision) {
+    int64_t left = taosGetInt64Aligned((int64_t *)pLeftData);
+    int64_t right = taosGetInt64Aligned((int64_t *)pRightData);
+    int64_t lTicks = TSDB_TICK_PER_SECOND(pColL->info.precision);
+    int64_t rTicks = TSDB_TICK_PER_SECOND(pColR->info.precision);
+    // Compare seconds first so scaling the fraction cannot overflow.
+    int64_t lSec = left / lTicks;
+    int64_t rSec = right / rTicks;
+    if (lSec != rSec) return filterDoCompare(fp, optr, &lSec, &rSec);
+    int64_t lFrac = (left % lTicks) * (1000000000 / lTicks);
+    int64_t rFrac = (right % rTicks) * (1000000000 / rTicks);
+    return filterDoCompare(fp, optr, &lFrac, &rFrac);
+  }
   if (IS_DECIMAL_TYPE(pColL->info.type) || IS_DECIMAL_TYPE(pColR->info.type)) {
     SDecimalCompareCtx ctxL = {.pData = pLeftData,
                                .type = pColL->info.type,

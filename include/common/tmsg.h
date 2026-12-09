@@ -7877,6 +7877,7 @@ typedef struct {
   SArray*      blockData;
   SArray*      blockTbName;
   SArray*      blockSchema;
+  SArray*      blockExtSchemas;  // One SExtSchema array per result block.
 
   union {
     struct {

@@ -355,7 +355,7 @@ TDengine 客户端驱动支持 WebSocket 连接和原生连接两种方式。大
 
 - `int taos_result_precision(TAOS_RES *res)`
 
-  - **接口说明**：返回结果集时间戳字段的精度类别。
+  - **接口说明**：返回结果集精度。解码含不同精度时间列的结果时，请使用 `taos_fetch_fields_e()` 返回的对应列的 `precision`。
   - **参数说明**：
     - res：[入参] 结果集。
   - **返回值**：`0`：毫秒，`1`：微秒，`2`：纳秒。

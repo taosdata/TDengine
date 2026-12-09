@@ -24026,12 +24026,22 @@ _exit:
   return code;
 }
 
+static int32_t tEncodeMqExtSchemas(SEncoder *enc, const SMqDataRsp *rsp) {
+  if (!rsp->withSchema || !rsp->blockExtSchemas) return 0;
+  for (int32_t i = 0; i < rsp->blockNum; ++i) {
+    SSchemaWrapper *schema = taosArrayGetP(rsp->blockSchema, i);
+    SExtSchema *ext = taosArrayGetP(rsp->blockExtSchemas, i);
+    if (!schema || !ext) TAOS_RETURN(TSDB_CODE_INVALID_MSG);
+    TAOS_CHECK_RETURN(tEncodeSExtSchemas(enc, ext, schema->nCols));
+  }
+  return 0;
+}
+
 int32_t tEncodeMqDataRsp(SEncoder *pEncoder, const SMqDataRsp *pRsp) {
   TAOS_CHECK_RETURN(tEncodeMqDataRspCommon(pEncoder, pRsp));
   TAOS_CHECK_RETURN(tEncodeI64(pEncoder, pRsp->sleepTime));
   TAOS_CHECK_RETURN(tEncodeI8(pEncoder, pRsp->timeout));
-
-  return 0;
+  return tEncodeMqExtSchemas(pEncoder, pRsp);
 }
 
 int32_t tDecodeMqDataRspCommon(SDecoder *pDecoder, SMqDataRsp *pRsp) {
@@ -24106,6 +24116,32 @@ _exit:
   return code;
 }
 
+static int32_t tDecodeMqExtSchemas(SDecoder *dec, SMqDataRsp *rsp) {
+  if (tDecodeIsEnd(dec)) return 0;
+  if (!rsp->withSchema || rsp->blockNum <= 0) {
+    TAOS_RETURN(TSDB_CODE_INVALID_MSG);
+  }
+  rsp->blockExtSchemas = taosArrayInit_s(sizeof(SExtSchema *), rsp->blockNum);
+  if (!rsp->blockExtSchemas) {
+    TAOS_RETURN(TAOS_GET_TERRNO(TSDB_CODE_OUT_OF_MEMORY));
+  }
+  for (int32_t i = 0; i < rsp->blockNum; ++i) {
+    SSchemaWrapper *schema = taosArrayGetP(rsp->blockSchema, i);
+    if (!schema || schema->nCols <= 0 || schema->nCols > TSDB_MAX_COLUMNS) {
+      TAOS_RETURN(TSDB_CODE_INVALID_MSG);
+    }
+    SExtSchema **ext = taosArrayGet(rsp->blockExtSchemas, i);
+    TAOS_CHECK_RETURN(tDecodeSExtSchemasAlloc(dec, ext, schema->nCols));
+    for (int32_t j = 0; j < schema->nCols; ++j) {
+      if (IS_TIMESTAMP_TYPE(schema->pSchema[j].type) &&
+          (uint32_t)(*ext)[j].typeMod > TSDB_TIME_PRECISION_NANO) {
+        TAOS_RETURN(TSDB_CODE_INVALID_MSG);
+      }
+    }
+  }
+  return 0;
+}
+
 int32_t tDecodeMqDataRsp(SDecoder *pDecoder, SMqDataRsp *pRsp) {
   TAOS_CHECK_RETURN(tDecodeMqDataRspCommon(pDecoder, pRsp));
   if (!tDecodeIsEnd(pDecoder)) {
@@ -24114,8 +24150,7 @@ int32_t tDecodeMqDataRsp(SDecoder *pDecoder, SMqDataRsp *pRsp) {
   if (!tDecodeIsEnd(pDecoder)) {
     TAOS_CHECK_RETURN(tDecodeI8(pDecoder, (int8_t *)(&pRsp->timeout)));
   }
-
-  return 0;
+  return tDecodeMqExtSchemas(pDecoder, pRsp);
 }
 
 int32_t tDecodeMqRawDataRsp(SDecoder *pDecoder, SMqDataRsp *pRsp) {
@@ -24140,6 +24175,8 @@ static void tDeleteMqDataRspCommon(SMqDataRsp *pRsp) {
   pRsp->blockData = NULL;
   taosArrayDestroyP(pRsp->blockSchema, (FDelete)tDeleteSchemaWrapper);
   pRsp->blockSchema = NULL;
+  taosArrayDestroyP(pRsp->blockExtSchemas, NULL);
+  pRsp->blockExtSchemas = NULL;
   taosArrayDestroyP(pRsp->blockTbName, NULL);
   pRsp->blockTbName = NULL;
   tOffsetDestroy(&pRsp->reqOffset);
@@ -24164,6 +24201,7 @@ int32_t tEncodeSTaosxRsp(SEncoder *pEncoder, const SMqDataRsp *pRsp) {
   }
 
   TAOS_CHECK_EXIT(tEncodeI8(pEncoder, pRsp->timeout));
+  TAOS_CHECK_EXIT(tEncodeMqExtSchemas(pEncoder, pRsp));
 
 _exit:
   return code;
@@ -24199,6 +24237,7 @@ int32_t tDecodeSTaosxRsp(SDecoder *pDecoder, SMqDataRsp *pRsp) {
   if (!tDecodeIsEnd(pDecoder)) {
     TAOS_CHECK_RETURN(tDecodeI8(pDecoder, (int8_t *)(&pRsp->timeout)));
   }
+  TAOS_CHECK_EXIT(tDecodeMqExtSchemas(pDecoder, pRsp));
 _exit:
   return code;
 }

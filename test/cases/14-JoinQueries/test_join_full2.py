@@ -3186,6 +3186,20 @@ class TestJoin:
                     }
                 },
                 {
+                    "id": "lw_mixed_precision",
+                    "desc": "left window join with us and ns inputs",
+                    "is_ci": True,
+                    "exception": False,
+                    "sql": [
+                        "select count(*), count(lts), count(rts) from ("
+                        "select t1.ts lts, t2.ts rts from db1.db1_st1 t1 "
+                        f"left window join db_{unit}.db_{unit}_t t2 "
+                        "window_offset(-100a, 100a))"
+                        for unit in ("us", "ns")
+                    ],
+                    "res": {"total_rows": 1, "rows": [[18, 18, 10]]},
+                },
+                {
                     "id": "lw_c4_1",
                     "desc": "left window join for super table with exceptions",
                     "is_ci": True,
@@ -3203,8 +3217,6 @@ class TestJoin:
                             "select _wstart, count(t2.*) from db1_st1 t1 left window join db1_st2 t2 window_offset(-1a, 1a) partition by t1.tbname;",
                             "select first(t1.ts), count(t2.*) from db1_st1 t1 left window join db1_st2 t2 on t1.v_int = t2.v_int window_offset(-1a, 1a) slimit 1;",
                             "select * from db1_st1 t1 left window join db1_st2 t2 window_offset(-1y, 1y);",
-                            "select * from db1.db1_st1 t1 left window join db_us.db_us_t t2 window_offset(-100a, 100a);",
-                            "select * from db1.db1_st1 t1 left window join db_ns.db_ns_t t2 window_offset(-100a, 100a);",
                         ]
                 }
             ],
@@ -3493,6 +3505,20 @@ class TestJoin:
                     }
                 },
                 {
+                    "id": "rw_mixed_precision",
+                    "desc": "right window join with us and ns inputs",
+                    "is_ci": True,
+                    "exception": False,
+                    "sql": [
+                        "select count(*), count(lts), count(rts) from ("
+                        "select t1.ts lts, t2.ts rts from db1.db1_st1 t1 "
+                        f"right window join db_{unit}.db_{unit}_t t2 "
+                        "window_offset(-100a, 100a))"
+                        for unit in ("us", "ns")
+                    ],
+                    "res": {"total_rows": 1, "rows": [[10, 10, 10]]},
+                },
+                {
                     "id": "rw_c4_1",
                     "desc": "right window join for super table with exceptions",
                     "is_ci": True,
@@ -3510,8 +3536,6 @@ class TestJoin:
                             "select _wstart, count(t2.*) from db1_st1 t1 right window join db1_st2 t2 window_offset(-1a, 1a) partition by t1.tbname;",
                             "select first(t1.ts), count(t2.*) from db1_st1 t1 right window join db1_st2 t2 on t1.v_int = t2.v_int window_offset(-1a, 1a) slimit 1;",
                             "select * from db1_st1 t1 right window join db1_st2 t2 window_offset(-1y, 1y);",
-                            "select * from db1.db1_st1 t1 right window join db_us.db_us_t t2 window_offset(-100a, 100a);",
-                            "select * from db1.db1_st1 t1 right window join db_ns.db_ns_t t2 window_offset(-100a, 100a);",
                         ]
                 }
             ],

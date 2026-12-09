@@ -4094,9 +4094,11 @@ static int32_t alignTemporalJoinInputs(SJoinLogicNode* pJoin,
       pSort->requireDataOrder = DATA_ORDER_LEVEL_NONE;
       setTemporalJoinInputPrimaryOrder(
           pSort, primaryTime[i] ? order : TSDB_ORDER_NONE);
-      bool groupSort = IS_ASOF_JOIN(pJoin->subType) && pJoin->grpJoin &&
-                       QUERY_NODE_LOGIC_PLAN_PARTITION == nodeType(pChild);
+      bool groupSort = pJoin->grpJoin;
       pSort->groupAction = groupSort ? GROUP_ACTION_KEEP : GROUP_ACTION_CLEAR;
+      if (groupSort && primaryTime[i]) {
+        pSort->resultDataOrder = DATA_ORDER_LEVEL_IN_GROUP;
+      }
       ((SSortLogicNode*)pSort)->groupSort = groupSort;
       // Keep the complete subquery below this corrective sort, including
       // its original ordering, row limits and order-sensitive calculations.
@@ -4137,87 +4139,22 @@ int32_t planRefreshJoinRewriteInputs(SPlanContext* pCxt, SLogicNode* pRoot) {
   return code;
 }
 
-static int32_t cloneTemporalTimeKey(SNode* pExpr, int8_t precision,
-                                    SNode** ppKey) {
-  if (((SExprNode*)pExpr)->resType.precision == precision) {
-    return nodesCloneNode(pExpr, ppKey);
-  }
-  SFunctionNode* pFunc = NULL;
-  PLAN_ERR_RET(nodesMakeNode(QUERY_NODE_FUNCTION, (SNode**)&pFunc));
-  tstrncpy(pFunc->functionName, "__timestamp_scale",
-           sizeof(pFunc->functionName));
-  SNode* pClone = NULL;
-  int32_t code = nodesCloneNode(pExpr, &pClone);
-  if (TSDB_CODE_SUCCESS == code) {
-    code = nodesListMakeStrictAppend(&pFunc->pParameterList, pClone);
-  }
-  SValueNode* pPrecision = NULL;
-  if (TSDB_CODE_SUCCESS == code) {
-    code = nodesMakeNode(QUERY_NODE_VALUE, (SNode**)&pPrecision);
-  }
-  if (TSDB_CODE_SUCCESS == code) {
-    pPrecision->node.resType.type = TSDB_DATA_TYPE_TINYINT;
-    pPrecision->node.resType.bytes =
-        tDataTypes[TSDB_DATA_TYPE_TINYINT].bytes;
-    code = nodesSetValueNodeValue(pPrecision, &precision);
-    pPrecision->translate = true;
-    if (TSDB_CODE_SUCCESS == code) {
-      code = nodesListStrictAppend(pFunc->pParameterList,
-                                   (SNode*)pPrecision);
-    } else {
-      nodesDestroyNode((SNode*)pPrecision);
-    }
-  }
-  if (TSDB_CODE_SUCCESS == code) code = fmGetFuncInfo(pFunc, NULL, 0);
-  if (TSDB_CODE_SUCCESS != code) {
-    nodesDestroyNode((SNode*)pFunc);
-    return code;
-  }
-  snprintf(pFunc->node.aliasName, sizeof(pFunc->node.aliasName),
-           "__join_time_%p", pExpr);
-  tstrncpy(pFunc->node.userAlias, pFunc->node.aliasName,
-           sizeof(pFunc->node.userAlias));
-  *ppKey = (SNode*)pFunc;
-  return TSDB_CODE_SUCCESS;
-}
-
-static int32_t validateNestedWindowTime(SJoinLogicNode* pJoin,
-                                        SOperatorNode* pCond) {
+static int32_t resolveNestedWindowOffset(SPlanContext* pCxt,
+                                         SJoinLogicNode* pJoin,
+                                         const SOperatorNode* pCond) {
   if (!IS_WINDOW_JOIN(pJoin->subType)) return TSDB_CODE_SUCCESS;
-  SLogicNode* pLeft =
-      (SLogicNode*)nodesListGetNode(pJoin->node.pChildren, 0);
-  SLogicNode* pRight =
-      (SLogicNode*)nodesListGetNode(pJoin->node.pChildren, 1);
-  if (!logicTreeHasJoin(pLeft) && !logicTreeHasJoin(pRight)) return 0;
-  SExprNode* pLeftKey =
-      (SExprNode*)asofJoinInputTimeColumn(pCond->pLeft);
-  SExprNode* pRightKey =
-      (SExprNode*)asofJoinInputTimeColumn(pCond->pRight);
-  int8_t leftPrecision = pLeftKey->resType.precision;
-  int8_t rightPrecision = pRightKey->resType.precision;
-  bool external = logicNodeHasExternalScan(&pJoin->node);
-  if (!external && leftPrecision != rightPrecision) {
-    return TSDB_CODE_PAR_NOT_SUPPORT_JOIN;
-  }
-  int8_t precision = TMAX(leftPrecision, rightPrecision);
+
+  const SExprNode* pLeftKey = (const SExprNode*)pCond->pLeft;
+  const SExprNode* pRightKey = (const SExprNode*)pCond->pRight;
+  uint8_t precision = TMAX(pLeftKey->resType.precision,
+                           pRightKey->resType.precision);
   SWindowOffsetNode* pOffset = (SWindowOffsetNode*)pJoin->pWindowOffset;
   if (NULL == pOffset) return TSDB_CODE_PLAN_INTERNAL_ERROR;
-  SValueNode* pValues[2] = {(SValueNode*)pOffset->pStartOffset,
-                           (SValueNode*)pOffset->pEndOffset};
-  for (int32_t i = 0; i < 2; ++i) {
-    SValueNode* pValue = pValues[i];
-    if ((TSDB_TIME_PRECISION_MILLI == precision &&
-         (TIME_UNIT_NANOSECOND == pValue->unit ||
-          TIME_UNIT_MICROSECOND == pValue->unit)) ||
-        (TSDB_TIME_PRECISION_MICRO == precision &&
-         TIME_UNIT_NANOSECOND == pValue->unit)) {
-      return TSDB_CODE_PAR_INVALID_WIN_OFFSET_UNIT;
-    }
-    if (pValue->node.resType.precision != precision) {
-      pValue->datum.i = convertTimePrecision(
-          pValue->datum.i, pValue->node.resType.precision, precision);
-      pValue->node.resType.precision = precision;
-    }
+  const SValueNode* pStart = (const SValueNode*)pOffset->pStartOffset;
+  if (!pStart->translate || pStart->node.resType.precision != precision) {
+    SMsgBuf msgBuf = {.buf = pCxt->pMsg,
+                      .len = pCxt->pMsg != NULL ? pCxt->msgLen : 0};
+    PLAN_ERR_RET(translateWindowJoinOffset(pOffset, precision, &msgBuf));
   }
   pJoin->node.precision = precision;
   return TSDB_CODE_SUCCESS;
@@ -4256,15 +4193,9 @@ static int32_t createDefaultTemporalTimeCond(SPlanContext* pCxt,
                                          OP_TYPE_LOWER_EQUAL;
   pCond->node.resType.type = TSDB_DATA_TYPE_BOOL;
   pCond->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_BOOL].bytes;
-  int8_t precision = TMAX(pKeys[0]->type.precision,
-                          pKeys[1]->type.precision);
-  int32_t code = IS_ASOF_JOIN(pJoin->subType)
-                     ? nodesCloneNode(pKeys[0]->pExpr, &pCond->pLeft)
-                     : cloneTemporalTimeKey(pKeys[0]->pExpr, precision, &pCond->pLeft);
+  int32_t code = nodesCloneNode(pKeys[0]->pExpr, &pCond->pLeft);
   if (TSDB_CODE_SUCCESS == code) {
-    code = IS_ASOF_JOIN(pJoin->subType)
-               ? nodesCloneNode(pKeys[1]->pExpr, &pCond->pRight)
-               : cloneTemporalTimeKey(pKeys[1]->pExpr, precision, &pCond->pRight);
+    code = nodesCloneNode(pKeys[1]->pExpr, &pCond->pRight);
   }
   if (TSDB_CODE_SUCCESS != code) {
     nodesDestroyNode((SNode*)pCond);
@@ -4342,7 +4273,12 @@ static int32_t finalizeTemporalJoinNode(SPlanContext* pCxt,
       (SLogicNode*)nodesListGetNode(pNode->pChildren, 0);
   SLogicNode* pRightInput =
       (SLogicNode*)nodesListGetNode(pNode->pChildren, 1);
-  if (!logicTreeHasJoin(pLeftInput) && !logicTreeHasJoin(pRightInput)) {
+  const SWindowOffsetNode* pOffset =
+      (const SWindowOffsetNode*)pJoin->pWindowOffset;
+  bool resolveOffset = IS_WINDOW_JOIN(pJoin->subType) && NULL != pOffset &&
+                       !((const SValueNode*)pOffset->pStartOffset)->translate;
+  if (!resolveOffset && !logicTreeHasJoin(pLeftInput) &&
+      !logicTreeHasJoin(pRightInput)) {
     return buildJoinInputProps(pStore, pNode);
   }
   SOperatorNode* pCond = (SOperatorNode*)(
@@ -4408,7 +4344,7 @@ static int32_t finalizeTemporalJoinNode(SPlanContext* pCxt,
       }
     }
   }
-  PLAN_ERR_RET(validateNestedWindowTime(pJoin, pCond));
+  PLAN_ERR_RET(resolveNestedWindowOffset(pCxt, pJoin, pCond));
   PLAN_ERR_RET(alignTemporalJoinInputs(pJoin, pStore));
   for (int32_t i = 0; i < 2; ++i) {
     SLogicNode* pChild =
@@ -4429,6 +4365,110 @@ int32_t planFinalizeTemporalJoins(SPlanContext* pCxt, SLogicNode* pRoot) {
   int32_t code = finalizeTemporalJoinNode(pCxt, pRoot);
   if (TSDB_CODE_SUCCESS != code) planDestroyJoinPropsStore(pCxt);
   return code;
+}
+
+// Keep an ordered merge key at the coarser precision. Sub-tick rows may
+// share this key, so the original equality must still be checked exactly.
+static int32_t createCoarseJoinTimeCond(SJoinLogicNode* pJoin, SNode* pCond,
+                                        SSHashObj* pTables[2], SNode** ppKey) {
+  if (NULL == pCond) return TSDB_CODE_SUCCESS;
+  if (QUERY_NODE_LOGIC_CONDITION == nodeType(pCond)) {
+    SLogicConditionNode* logic = (SLogicConditionNode*)pCond;
+    if (logic->condType == LOGIC_COND_TYPE_AND) {
+      SNode* child = NULL;
+      FOREACH(child, logic->pParameterList) {
+        PLAN_ERR_RET(createCoarseJoinTimeCond(pJoin, child, pTables, ppKey));
+        if (*ppKey) break;
+      }
+    }
+    return TSDB_CODE_SUCCESS;
+  }
+  if (QUERY_NODE_OPERATOR != nodeType(pCond)) return TSDB_CODE_SUCCESS;
+  SOperatorNode* op = (SOperatorNode*)pCond;
+  if (op->opType != OP_TYPE_EQUAL || QUERY_NODE_COLUMN != nodeType(op->pLeft) ||
+      QUERY_NODE_COLUMN != nodeType(op->pRight) ||
+      !isPrimaryKeyImpl(op->pLeft) || !isPrimaryKeyImpl(op->pRight)) {
+    return TSDB_CODE_SUCCESS;
+  }
+  SDataType left = ((SExprNode*)op->pLeft)->resType;
+  SDataType right = ((SExprNode*)op->pRight)->resType;
+  if (left.type != TSDB_DATA_TYPE_TIMESTAMP ||
+      right.type != TSDB_DATA_TYPE_TIMESTAMP ||
+      left.precision == right.precision) return TSDB_CODE_SUCCESS;
+
+  for (int32_t i = 0; i < 2; ++i) {
+    if (NULL != pTables[i]) continue;
+    SNode* pChild = nodesListGetNode(pJoin->node.pChildren, i);
+    PLAN_ERR_RET(collectTableAliasFromNodes(pChild, &pTables[i]));
+  }
+  const char* leftAlias = ((SColumnNode*)op->pLeft)->tableAlias;
+  const char* rightAlias = ((SColumnNode*)op->pRight)->tableAlias;
+  size_t      leftLen = strlen(leftAlias);
+  size_t      rightLen = strlen(rightAlias);
+  bool forward = tSimpleHashGet(pTables[0], leftAlias, leftLen) &&
+                 tSimpleHashGet(pTables[1], rightAlias, rightLen);
+  bool reverse = tSimpleHashGet(pTables[1], leftAlias, leftLen) &&
+                 tSimpleHashGet(pTables[0], rightAlias, rightLen);
+  if (!forward && !reverse) return TSDB_CODE_SUCCESS;
+
+  PLAN_ERR_RET(nodesCloneNode(pCond, ppKey));
+  op = (SOperatorNode*)*ppKey;
+  SNode** fine = left.precision > right.precision ? &op->pLeft : &op->pRight;
+  return createTimestampScaleNode(*fine, TMIN(left.precision, right.precision),
+                                  fine);
+}
+
+typedef struct SJoinTimestampNormalization {
+  int32_t code;
+  bool    explicitMerge;
+  bool    nativeExternalCompare;
+} SJoinTimestampNormalization;
+
+static bool isMergeInputPrimaryTime(SNode* pExpr) {
+  SNode* pColumn = asofJoinInputTimeColumn(pExpr);
+  if (pColumn == NULL || nodeType(pColumn) != QUERY_NODE_COLUMN) {
+    return false;
+  }
+  const SColumnNode* pTime = (const SColumnNode*)pColumn;
+  return pTime->colId == PRIMARYKEY_TIMESTAMP_COL_ID &&
+         pTime->tableType != TSDB_SYSTEM_TABLE &&
+         pTime->node.resType.type == TSDB_DATA_TYPE_TIMESTAMP;
+}
+
+static EDealRes normalizeJoinTimestampComparison(SNode* pNode,
+                                                 void* pContext) {
+  if (QUERY_NODE_OPERATOR != nodeType(pNode)) return DEAL_RES_CONTINUE;
+  SOperatorNode* pOp = (SOperatorNode*)pNode;
+  if (pOp->opType < OP_TYPE_GREATER_THAN || pOp->opType > OP_TYPE_NOT_EQUAL) {
+    return DEAL_RES_CONTINUE;
+  }
+  const SDataType* left = &((SExprNode*)pOp->pLeft)->resType;
+  const SDataType* right = &((SExprNode*)pOp->pRight)->resType;
+  if (left->type != TSDB_DATA_TYPE_TIMESTAMP ||
+      right->type != TSDB_DATA_TYPE_TIMESTAMP ||
+      left->precision == right->precision || !nodesExprHasColumn(pOp->pLeft) ||
+      !nodesExprHasColumn(pOp->pRight)) {
+    return DEAL_RES_CONTINUE;
+  }
+  SJoinTimestampNormalization* pNormalize = pContext;
+  if (pNormalize->nativeExternalCompare) {
+    pOp->flag |= OPERATOR_FLAG_TIMESTAMP_COMPARE;
+    return DEAL_RES_CONTINUE;
+  }
+  if (pNormalize->explicitMerge && pOp->opType == OP_TYPE_EQUAL &&
+      (nodeType(pOp->pLeft) == QUERY_NODE_FUNCTION ||
+       nodeType(pOp->pRight) == QUERY_NODE_FUNCTION) &&
+      isMergeInputPrimaryTime(pOp->pLeft) &&
+      isMergeInputPrimaryTime(pOp->pRight)) {
+    // Keep the explicit merge time key visible to the join optimizer.
+    return DEAL_RES_CONTINUE;
+  }
+  pNormalize->code = createTimestampJoinKey(&pOp->pLeft);
+  if (TSDB_CODE_SUCCESS == pNormalize->code) {
+    pNormalize->code = createTimestampJoinKey(&pOp->pRight);
+  }
+  return TSDB_CODE_SUCCESS == pNormalize->code ? DEAL_RES_IGNORE_CHILD
+                                              : DEAL_RES_ERROR;
 }
 
 static int32_t createJoinLogicNode(SLogicPlanContext* pCxt, SSelectStmt* pSelect, SJoinTableNode* pJoinTable,
@@ -4526,6 +4566,35 @@ static int32_t createJoinLogicNode(SLogicPlanContext* pCxt, SSelectStmt* pSelect
   if (TSDB_CODE_SUCCESS == code) {
     code = planPrepareAsofJoinTimeCondition(pJoin);
   }
+  bool ordinary = !IS_ASOF_JOIN(pJoin->subType) &&
+                  !IS_WINDOW_JOIN(pJoin->subType);
+  bool nativeExternalCompare = TSDB_CODE_SUCCESS == code && ordinary &&
+      pJoin->joinAlgoHint == JOIN_ALGO_UNKNOWN &&
+      (logicNodeHasExternalScan(pLeft) || logicNodeHasExternalScan(pRight));
+  SNode* coarseKey = NULL;
+  if (TSDB_CODE_SUCCESS == code && ordinary && !nativeExternalCompare &&
+      pJoin->joinAlgoHint != JOIN_ALGO_HASH &&
+      pJoin->joinAlgoHint != JOIN_ALGO_THETA) {
+    SSHashObj* pTables[2] = {NULL, NULL};
+    code = createCoarseJoinTimeCond(pJoin, pJoin->pFullOnCond, pTables,
+                                   &coarseKey);
+    tSimpleHashCleanup(pTables[0]);
+    tSimpleHashCleanup(pTables[1]);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    SJoinTimestampNormalization normalize = {
+        .code = TSDB_CODE_SUCCESS,
+        .explicitMerge = pJoin->joinAlgoHint == JOIN_ALGO_MERGE,
+        .nativeExternalCompare = nativeExternalCompare,
+    };
+    nodesWalkExpr(pJoin->pFullOnCond, normalizeJoinTimestampComparison,
+                  &normalize);
+    code = normalize.code;
+  }
+  if (TSDB_CODE_SUCCESS == code && coarseKey) {
+    code = nodesMergeNode(&pJoin->pFullOnCond, &coarseKey);
+  }
+  nodesDestroyNode(coarseKey);
   SNode* pTimeCondNode = planGetTemporalJoinTimeCond(pJoin);
   if (TSDB_CODE_SUCCESS == code && NULL != pTimeCondNode &&
       QUERY_NODE_OPERATOR == nodeType(pTimeCondNode) &&

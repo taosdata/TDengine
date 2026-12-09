@@ -23,6 +23,7 @@
 #include "querynodes.h"
 #include "tarray.h"
 #include "tlog.h"
+#include "ttime.h"
 
 #define USER_AUTH_KEY_MAX_LEN TSDB_USER_LEN + TSDB_TABLE_FNAME_LEN + 2
 
@@ -343,6 +344,7 @@ static char* getSyntaxErrFormat(int32_t errCode) {
 }
 
 int32_t generateSyntaxErrMsg(SMsgBuf* pBuf, int32_t errCode, ...) {
+  if (pBuf->buf == NULL) return errCode;
   va_list vArgList;
   va_start(vArgList, errCode);
   (void)vsnprintf(pBuf->buf, pBuf->len, getSyntaxErrFormat(errCode), vArgList);
@@ -356,6 +358,101 @@ int32_t generateSyntaxErrMsgExt(SMsgBuf* pBuf, int32_t errCode, const char* pFor
   (void)vsnprintf(pBuf->buf, pBuf->len, pFormat, vArgList);
   va_end(vArgList);
   return errCode;
+}
+
+static int32_t convertWindowJoinOffset(const char* pLiteral, uint8_t precision,
+                                       bool precisionResolved, int64_t* pValue,
+                                       char* pUnit, SMsgBuf* pMsgBuf) {
+  bool negative = pLiteral[0] == '-';
+  const char* pDigits = pLiteral;
+  if (negative) {
+    ++pDigits;
+    uint32_t type = 0;
+    uint32_t len = tGetToken(pDigits, &type, NULL);
+    while (TK_NK_SPACE == type || TK_NK_COMMENT == type) {
+      pDigits += len;
+      len = tGetToken(pDigits, &type, NULL);
+    }
+  }
+
+  char* pEnd = NULL;
+  SET_ERRNO(0);
+  uint64_t magnitude = taosStr2UInt64(pDigits, &pEnd, 10);
+  if (ERRNO != 0 || pEnd == pDigits || *pEnd == '\0' || pEnd[1] != '\0' ||
+      magnitude > (uint64_t)INT64_MAX + negative) {
+    return generateSyntaxErrMsg(pMsgBuf, TSDB_CODE_PAR_WRONG_VALUE_TYPE,
+                                pLiteral);
+  }
+  *pUnit = *pEnd;
+  if (IS_CALENDAR_TIME_DURATION(*pUnit)) {
+    return generateSyntaxErrMsg(pMsgBuf, TSDB_CODE_PAR_INVALID_WIN_OFFSET_UNIT,
+                                *pUnit);
+  }
+  uint8_t unitPrecision = TSDB_TIME_PRECISION_MILLI;
+  if (TIME_UNIT_NANOSECOND == *pUnit) {
+    unitPrecision = TSDB_TIME_PRECISION_NANO;
+  } else if (TIME_UNIT_MICROSECOND == *pUnit) {
+    unitPrecision = TSDB_TIME_PRECISION_MICRO;
+  }
+  if (precisionResolved && precision < unitPrecision) {
+    return generateSyntaxErrMsg(pMsgBuf, TSDB_CODE_PAR_INVALID_WIN_OFFSET_UNIT,
+                                *pUnit);
+  }
+  precision = TMAX(precision, unitPrecision);
+  int64_t value = magnitude > INT64_MAX ? INT64_MIN :
+      negative ? -(int64_t)magnitude : (int64_t)magnitude;
+  int64_t factor = 0;
+  int32_t code = getDuration(1, *pUnit, &factor, precision);
+  if (TSDB_CODE_SUCCESS != code || factor <= 0 ||
+      value < INT64_MIN / factor || value > INT64_MAX / factor) {
+    return generateSyntaxErrMsg(pMsgBuf, TSDB_CODE_PAR_WRONG_VALUE_TYPE,
+                                pLiteral);
+  }
+  *pValue = value * factor;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t validateWindowJoinOffset(const SWindowOffsetNode* pOffset,
+                                 uint8_t precision, bool precisionResolved,
+                                 SMsgBuf* pMsgBuf) {
+  const SValueNode* pStart = (const SValueNode*)pOffset->pStartOffset;
+  const SValueNode* pEnd = (const SValueNode*)pOffset->pEndOffset;
+  int64_t value = 0;
+  char unit = 0;
+  int32_t code = convertWindowJoinOffset(pStart->literal, precision,
+                                         precisionResolved, &value, &unit,
+                                         pMsgBuf);
+  if (TSDB_CODE_SUCCESS != code) {
+    return code;
+  }
+  return convertWindowJoinOffset(pEnd->literal, precision, precisionResolved,
+                                 &value, &unit, pMsgBuf);
+}
+
+int32_t translateWindowJoinOffset(SWindowOffsetNode* pOffset, uint8_t precision,
+                                  SMsgBuf* pMsgBuf) {
+  SValueNode* pValues[] = {(SValueNode*)pOffset->pStartOffset,
+                           (SValueNode*)pOffset->pEndOffset};
+  for (int32_t i = 0; i < 2; ++i) {
+    SValueNode* pValue = pValues[i];
+    int64_t duration = 0;
+    char unit = 0;
+    int32_t code = convertWindowJoinOffset(pValue->literal, precision, true,
+                                           &duration, &unit, pMsgBuf);
+    if (TSDB_CODE_SUCCESS != code) {
+      return code;
+    }
+    code = nodesSetValueNodeValue(pValue, &duration);
+    if (TSDB_CODE_SUCCESS != code) return code;
+    pValue->unit = unit;
+    pValue->node.resType.precision = precision;
+    pValue->node.resType.scale = unit;
+    pValue->translate = true;
+  }
+  if (pValues[0]->datum.i > pValues[1]->datum.i) {
+    TSWAP(pOffset->pStartOffset, pOffset->pEndOffset);
+  }
+  return TSDB_CODE_SUCCESS;
 }
 
 int32_t buildInvalidOperationMsg(SMsgBuf* pBuf, const char* msg) {
@@ -2068,17 +2165,6 @@ int64_t int64SafeSub(int64_t a, int64_t b) {
   }
   return res;
 }
-
-STypeMod calcTypeMod(const SDataType* pType) {
-  if (IS_DECIMAL_TYPE(pType->type)) {
-    return decimalCalcTypeMod(pType->precision, pType->scale);
-  }
-  if (pType->type == TSDB_DATA_TYPE_TIMESTAMP) {
-    return (STypeMod)pType->precision;
-  }
-  return 0;
-}
-
 
 int32_t validateExprSubQuery(SNode* pNode) {
   int32_t code = TSDB_CODE_SUCCESS;

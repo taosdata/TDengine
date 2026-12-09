@@ -1952,6 +1952,28 @@ TEST_F(ParserStreamTest, DirectTrowsWindowTimeRetainsTriggerColumn) {
   }
 }
 
+TEST_F(ParserStreamTest, TrowsScalarSubqueryRetainsTriggerColumn) {
+  useDb("root", "stream_streamdb");
+  setCheckDdlFunc([](const SQuery* query, ParserStage stage) {
+    if (stage != PARSER_STAGE_TRANSLATE) return;
+    SCMCreateStreamReq req = {};
+    unique_ptr<SCMCreateStreamReq, decltype(&tFreeSCMCreateStreamReq)>
+        reqGuard(&req, tFreeSCMCreateStreamReq);
+    auto* msg = query->pCmdMsg;
+    ASSERT_EQ(0, tDeserializeSCMCreateStreamReq(msg->pMsg, msg->msgLen, &req));
+    SNode* trigger = nullptr;
+    ASSERT_EQ(0, nodesStringToNode((const char*)req.triggerScanPlan, &trigger));
+    unique_ptr<SNode, decltype(&nodesDestroyNode)> guard(trigger,
+                                                        nodesDestroyNode);
+    ASSERT_EQ(QUERY_NODE_PHYSICAL_SUBPLAN, nodeType(trigger));
+    EXPECT_TRUE(pstScanHasColumn(((SSubplan*)trigger)->pNode, 4));
+  });
+  run("create stream stream_streamdb.s_cache_sub interval(10s) "
+      "from stream_triggerdb.stream_t2 into stream_outdb.stream_out as "
+      "select ts, (select max(c3) from %%trows) as v "
+      "from stream_querydb.stream_t1");
+}
+
 static int32_t pstCheckCacheExchangeOrder(const SPhysiNode* pNode, int32_t groupId) {
   if (nullptr == pNode) return 0;
   int32_t count = 0;
@@ -9504,6 +9526,69 @@ TEST_F(ParserStreamTest, TestNotifyWhereFilterFlag) {
       "notify('ws://localhost:8080/notify_where') on (window_close) where max_v >= 20 "
       "into stream_outdb.stream_out as "
       "select _twstart, c1, count(*) as cnt, max(c1) as max_v from %%trows partition by c1");
+}
+
+TEST_F(ParserStreamTest, UnionNotifyFilterProjection) {
+  useDb("root", "stream_streamdb");
+  setCheckDdlFunc([&](const SQuery* query, ParserStage stage) {
+    if (stage != PARSER_STAGE_TRANSLATE) return;
+    ASSERT_NE(nullptr, query->pCmdMsg);
+    auto* msg = query->pCmdMsg;
+    SCMCreateStreamReq req = {};
+    unique_ptr<SCMCreateStreamReq, decltype(&tFreeSCMCreateStreamReq)>
+        reqGuard(&req, tFreeSCMCreateStreamReq);
+    ASSERT_EQ(0, tDeserializeSCMCreateStreamReq(msg->pMsg, msg->msgLen, &req));
+    EXPECT_NE(0, req.addOptions & NOTIFY_HAS_FILTER);
+    ASSERT_NE(nullptr, req.outCols);
+    EXPECT_EQ(2, taosArrayGetSize(req.outCols));
+    SNode* plan = nullptr;
+    ASSERT_NE(nullptr, req.calcPlan);
+    ASSERT_EQ(0, nodesStringToNode((const char*)req.calcPlan, &plan));
+    unique_ptr<SNode, decltype(&nodesDestroyNode)> guard(plan,
+                                                      nodesDestroyNode);
+    ASSERT_EQ(QUERY_NODE_PHYSICAL_PLAN, nodeType(plan));
+    auto* levels = ((SQueryPlan*)plan)->pSubplans;
+    auto* level = (SNodeListNode*)nodesListGetNode(levels, 0);
+    ASSERT_NE(nullptr, level);
+    auto* root = (SSubplan*)nodesListGetNode(level->pNodeList, 0);
+    ASSERT_NE(nullptr, root);
+    ASSERT_NE(nullptr, root->pNode);
+    auto* desc = root->pNode->pOutputDataBlockDesc;
+    ASSERT_NE(nullptr, desc);
+    std::vector<int> output;
+    SNode* slot = nullptr;
+    FOREACH(slot, desc->pSlots) {
+      auto* col = (SSlotDescNode*)slot;
+      if (col->output) output.push_back(col->dataType.type);
+    }
+    EXPECT_EQ((std::vector<int>{TSDB_DATA_TYPE_TIMESTAMP, TSDB_DATA_TYPE_INT,
+                                TSDB_DATA_TYPE_BOOL}), output);
+  });
+  std::string create =
+      "create stream stream_streamdb.s_notify_union count_window(1) "
+      "from stream_triggerdb.stream_t1 notify('ws://localhost:8080') "
+      "on(window_close) where v > 0 into stream_outdb.stream_out as ";
+  std::string left = "select ts, c1 as v from stream_querydb.stream_t2";
+  std::string right = "select ts, c1 from stream_querydb.stream_t2";
+  run(create + left + " union all " + right);
+  run(create + left + " where 0=1 union all " + right);
+  run(create + left + " union all " + right + " where 0=1");
+}
+
+TEST_F(ParserStreamTest, UnionNotifyUsesFirstBranchProjections) {
+  useDb("root", "stream_streamdb");
+  std::string create =
+      "create stream stream_streamdb.s_notify_union count_window(1) "
+      "from stream_triggerdb.stream_t1 notify('ws://localhost:8080') "
+      "on(window_close) where ";
+  std::string query =
+      " > 0 into stream_outdb.stream_out as "
+      "select ts, c1+1 as v from stream_querydb.stream_t2 where 0=1 "
+      "union all select ts, c1 as w from stream_querydb.stream_t2";
+  run(create + "c1+1" + query);
+  run(create + "v" + query);
+  run(create + "w" + query, TSDB_CODE_STREAM_INVALID_NOTIFY_COND);
+  run(create + "c1" + query, TSDB_CODE_STREAM_INVALID_NOTIFY_COND);
 }
 
 TEST_F(ParserStreamTest, TestOutTable) {

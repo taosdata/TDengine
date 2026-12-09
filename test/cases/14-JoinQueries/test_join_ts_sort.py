@@ -342,7 +342,7 @@ class TestJoinTsSort:
                     query = (f"select cast(t as bigint) from (select t from {left_table} where rid={value_index} "
                              f"union all select t from {right_table} where rid={zero_index})")
                     if expected is not None and not minimum <= expected <= maximum:
-                        tdSql.error(query, expectedErrno=0x0112)
+                        tdSql.error(query, expectedErrno=0x060B)
                     else:
                         tdSql.query(query)
                         assert sorted(tdSql.queryResult, key=repr) == sorted([(expected,), (0,)], key=repr)
@@ -3656,6 +3656,1231 @@ class TestJoinTsSort:
                 )
         finally:
             tdSql.execute(f"drop database {DB_EXPR_US}")
+
+    def do_window_cross_precision(self):
+        ms_db = "window_join_precision_ms"
+        us_db = "window_join_precision_us"
+        ns_db = "window_join_precision_ns"
+        databases = ((ms_db, "ms"), (us_db, "us"), (ns_db, "ns"))
+        try:
+            for db, precision in databases:
+                tdSql.execute(f"drop database if exists {db}")
+                block_options = (
+                    " duration 1d minrows 10 maxrows 200 stt_trigger 1"
+                    if db == us_db else ""
+                )
+                tdSql.execute(
+                    f"create database {db} precision '{precision}' "
+                    f"vgroups 1 keep 36500{block_options}"
+                )
+                tdSql.execute(f"create table {db}.t (ts timestamp, v int)")
+            tdSql.execute(
+                f"insert into {ms_db}.t values (1767225600123, 1) "
+                "(1767225600126, 2)"
+            )
+            tdSql.execute(
+                f"insert into {us_db}.t values (1767225600123455, 1) "
+                "(1767225600123456, 1) (1767225600123457, 1) "
+                "(1767225600123458, 1) (1767225600126456, 9)"
+            )
+            tdSql.execute(
+                f"insert into {ns_db}.t values (1767225600123456001, 1) "
+                "(1767225600123456002, 1)"
+            )
+
+            left = f"{ms_db}.t a"
+            right = f"{us_db}.t b"
+            select = "select cast(a.ts as bigint), cast(b.ts as bigint) from "
+            expected = [
+                (1767225600123, 1767225600123456),
+                (1767225600123, 1767225600123457),
+                (1767225600126, None),
+            ]
+            for join, keys in (
+                (f"{left} left window join {right} on a.v = b.v", "a.ts, b.ts"),
+                (
+                    f"{right} right window join {left} on a.v = b.v",
+                    "b.ts, a.ts",
+                ),
+            ):
+                tdSql.checkResultsByArray(
+                    select + join + f" window_time({keys}) "
+                    "window_offset(457u, 456u) order by a.ts, b.ts",
+                    expected,
+                    retry=1,
+                )
+                tdSql.checkResultsByArray(
+                    select + join + " window_offset(0s, 0s) order by a.ts",
+                    [(1767225600123, None), (1767225600126, None)],
+                    retry=1,
+                )
+
+            tdSql.checkResultsByArray(
+                select + f"{left} left window join {right} on a.v = b.v "
+                "window_time(a.ts + 1a, b.ts) window_offset(-544u, -543u) "
+                "order by a.ts, b.ts",
+                expected,
+                retry=1,
+            )
+            nested = (
+                f"({left} join {ms_db}.t c on a.ts = c.ts) "
+                f"left window join {right} on a.v = b.v"
+            )
+            tdSql.checkResultsByArray(
+                select + nested + " window_offset(456u, 457u) "
+                "order by a.ts, b.ts",
+                expected,
+                retry=1,
+            )
+            for unit in ("n", "q", "y"):
+                tdSql.error(
+                    select + nested + f" window_offset(0s, 1{unit}) limit 0",
+                    expectedErrno=0x2673,
+                )
+            overflow = (
+                select + f"({left} join {ms_db}.t c on a.ts = c.ts) "
+                f"left window join {ms_db}.t b "
+                "window_offset(0s, 9223372036854775807s)"
+            )
+            for limit in ("", " limit 0", " jlimit 0"):
+                tdSql.error(overflow + limit, expectedErrno=0x2605)
+            other = (
+                "select cast(ts as bigint), cast(v as bigint) "
+                f"from {ms_db}.t where v = 1"
+            )
+            for db in (ns_db, ms_db):
+                sql = (
+                    select + f"(select a.ts from {db}.t a join {db}.t c "
+                    f"on a.ts = c.ts) a left window join {ms_db}.t b "
+                    "window_offset(0s, 10000000000s)"
+                )
+                for limit in ("", " limit 0", " jlimit 0"):
+                    if db == ns_db:
+                        tdSql.error(sql + limit, expectedErrno=0x2605)
+                    else:
+                        tdSql.query(sql + limit)
+                        tdSql.checkRows(0 if limit else 3)
+                union = f"({sql} union all {other} limit 0) union all {other}"
+                if db == ns_db:
+                    tdSql.error(union, expectedErrno=0x2605)
+                else:
+                    tdSql.checkResultsByArray(
+                        union,
+                        [(1767225600123, 1)],
+                        retry=1,
+                    )
+                    tdSql.query(f"{sql} union all ({other} limit 0)")
+                    tdSql.checkRows(3)
+            for limit in ("", " limit 0"):
+                tdSql.error(
+                    select + nested + " window_offset(0s, 1b)" + limit,
+                    expectedErrno=0x2673,
+                )
+            tdSql.error(
+                f"select (select a.v from {nested} "
+                f"window_offset(0s, 1b) limit 0) from {ms_db}.t",
+                expectedErrno=0x2673,
+            )
+            tdSql.checkResultsByArray(
+                select + f"{right} right window join {ns_db}.t a "
+                "on a.v = b.v window_offset(-1b, -1b) order by a.ts",
+                [(1767225600123456001, 1767225600123456),
+                 (1767225600123456002, None)],
+                retry=1,
+            )
+            tdSql.error(
+                f"select a.v from {left} left window join {right} "
+                "window_offset(0s, 1b)",
+                expectedErrno=0x2673,
+            )
+            self.check_timestamp_projection(ms_db, us_db, ns_db)
+            self.check_stream_timestamp_projection(ms_db, us_db, ns_db)
+            self.check_join_timestamp_keys(ms_db, ns_db)
+            self.check_window_cross_precision_bounds(ms_db, ns_db)
+            self.check_window_cross_precision_desc_blocks(ms_db, us_db)
+        finally:
+            for db, _ in databases:
+                tdSql.execute(f"drop database if exists {db}")
+        print("cross-precision WINDOW JOIN .............. [ passed ]")
+
+    def check_timestamp_projection(self, ms_db, us_db, ns_db):
+        from ctypes import POINTER, c_int64, c_void_p, cast
+        from taos.cinterface import (
+            taos_fetch_fields_e, taos_fetch_row_raw, taos_result_precision,
+        )
+
+        for db, precision, offset, ticks in (
+            (us_db, 1, "456u", 1767225600123456),
+            (ns_db, 2, "456001b", 1767225600123456001),
+        ):
+            join = (f"from {ms_db}.t a left window join {db}.t b "
+                    f"on a.v=b.v window_offset({offset},{offset})")
+            sql = f"select a.ts as ats,b.ts as bts {join} order by a.ts"
+            tdSql.cursor.execute(sql)
+            result = tdSql.cursor._result
+            fields = taos_fetch_fields_e(result)
+            assert taos_result_precision(result) == 0
+            assert [f.precision for f in fields] == [0, precision]
+            rows = []
+            while True:
+                row = taos_fetch_row_raw(result)
+                if not row:
+                    break
+                cells = cast(row, POINTER(c_void_p))
+                rows.append(tuple(c_int64.from_address(cell).value
+                                  if cell else None for cell in cells[:2]))
+            assert rows == [(1767225600123, ticks),
+                            (1767225600126, None)]
+            tdSql.checkResultsByArray(
+                f"select cast(bts as bigint) from ({sql}) q order by ats",
+                [(ticks,), (None,)], retry=1,
+            )
+            tdSql.checkResultsByArray(
+                f"select cast(cast(bts as timestamp) as bigint) "
+                f"from ({sql}) q order by ats",
+                [(ticks,), (None,)], retry=1,
+            )
+            tdSql.cursor.execute(
+                f"select cast(bts as timestamp) from ({sql}) q "
+                "where bts is not null"
+            )
+            result = tdSql.cursor._result
+            assert taos_result_precision(result) == 0
+            assert taos_fetch_fields_e(result)[0].precision == precision
+            cell = cast(taos_fetch_row_raw(result), POINTER(c_void_p))[0]
+            assert c_int64.from_address(cell).value == ticks
+            tdSql.cursor.execute(
+                f"select min(bts),max(bts) from ({sql}) q where bts is not null"
+            )
+            result = tdSql.cursor._result
+            fields = taos_fetch_fields_e(result)
+            assert [f.precision for f in fields] == [precision, precision]
+            cells = cast(taos_fetch_row_raw(result), POINTER(c_void_p))
+            assert [c_int64.from_address(c).value for c in cells[:2]] == [
+                ticks, ticks,
+            ]
+            matches = (f"from {ms_db}.t a left window join {db}.t b "
+                       "on a.v=b.v window_offset(0s,1a) where b.v=1")
+            branch = f"select b.ts as t {matches}"
+            distinct = f"select distinct b.ts as t {matches}"
+            first, last = ((1767225600123455, 1767225600123458)
+                           if precision == 1 else (ticks, ticks + 1))
+            fine_count = last - first + 1
+            for dedup in (distinct, f"{branch} union {branch}"):
+                tdSql.query(dedup, queryTimes=1)
+                tdSql.checkRows(fine_count)
+                tdSql.checkResultsByArray(
+                    "select count(*),cast(min(t) as bigint),"
+                    f"cast(max(t) as bigint) from ({dedup}) q",
+                    [(fine_count, first, last)], retry=1,
+                )
+            fine = f"select ts from {db}.t where v=1"
+            tdSql.query(f"{branch} union {fine}", queryTimes=1)
+            tdSql.checkRows(fine_count)
+
+            coarse = f"select ts from {ms_db}.t where v=1"
+            nulls = f"select null from {db}.t where v=1"
+            for op, null_count in (("union", 1), ("union all", fine_count)):
+                for left, right in ((coarse, nulls), (nulls, coarse)):
+                    tdSql.cursor.execute(f"{left} {op} {right}")
+                    result = tdSql.cursor._result
+                    assert taos_result_precision(result) == 0
+                    assert taos_fetch_fields_e(result)[0].precision == 0
+                    values = []
+                    while row := taos_fetch_row_raw(result):
+                        cell = cast(row, POINTER(c_void_p))[0]
+                        values.append(c_int64.from_address(cell).value
+                                      if cell else None)
+                    assert values.count(None) == null_count
+                    assert [v for v in values if v is not None] == [
+                        1767225600123,
+                    ]
+            tdSql.execute(
+                f"create table {db}.joined (ts timestamp, t timestamp)"
+            )
+            tdSql.execute(f"insert into {db}.joined {sql}")
+            tdSql.checkResultsByArray(
+                f"select cast(t as bigint) from {db}.joined order by ts",
+                [(ticks,), (None,)], retry=1,
+            )
+            second = 1000 ** (precision + 1)
+            tdSql.checkResultsByArray(
+                "select date(b.ts),weekday(b.ts),dayofweek(b.ts),week(b.ts),"
+                "weekofyear(b.ts),cast(b.ts+1s as bigint),"
+                f"cast(b.ts-1s as bigint) {join} where b.v=1",
+                [("2026-01-01", 3, 5, 0, 1, ticks + second, ticks - second)],
+                retry=1,
+            )
+            tdSql.checkResultsByArray(
+                "select timediff(b.ts+5s,a.ts,1s),timediff(a.ts,b.ts+5s,1s),"
+                "timediff(b.ts+5s,a.ts),timediff(a.ts,b.ts+5s) "
+                f"{join} where b.v=1", [(5, -5, 5000, -5000)], retry=1,
+            )
+            tdSql.error(
+                f"select timediff(b.ts,a.ts,1u) {join}", expectedErrno=0x280b
+            )
+            literal = ("'2026-01-01T00:00:00.123456Z'" if precision == 1
+                       else "'2026-01-01T00:00:00.123456001Z'")
+            tdSql.checkResultsByArray(
+                f"select case {literal} when a.ts then 1 when b.ts then 2 "
+                f"else 0 end,case {literal} when b.ts then 2 when a.ts then 1 "
+                f"else 0 end {join} where b.v=1", [(2, 2)], retry=1,
+            )
+        tdSql.checkResultsByArray(
+            f"select cast(timetruncate((select max(ts) from {us_db}.t),1s) "
+            f"as bigint) from {ms_db}.t limit 1",
+            [(1767225600000000,)], retry=1,
+        )
+
+    def check_stream_timestamp_projection(self, ms_db, us_db, ns_db):
+        from new_test_framework.utils.streamUtil import tdStream
+
+        tdSql.query("show snodes")
+        create_snode = tdSql.getRows() == 0
+        streams = []
+        try:
+            if create_snode:
+                tdSql.execute("create snode on dnode 1")
+            tdSql.execute(f"create table {ms_db}.trigger_t(ts timestamp,v int)")
+            tdSql.execute(
+                f"create table {us_db}.dst(ats timestamp,bts timestamp)"
+            )
+            calc = (
+                f"select a.ts as ats,b.ts as bts from {ms_db}.t a "
+                f"left window join {us_db}.t b on a.v=b.v "
+                "window_offset(456u,456u) where b.v=1"
+            )
+            # The second branch makes both UNION columns microsecond outputs.
+            union = f"{calc} union select ts,ts from {us_db}.t where v<0"
+            for stream, target in (("auto_dst", ms_db), ("existing", us_db)):
+                tdSql.execute(
+                    f"create stream {ms_db}.{stream} count_window(1) "
+                    f"from {ms_db}.trigger_t into {target}.dst as {union}"
+                )
+                streams.append(stream)
+            for stream, projection, union_op in (
+                ("all_dst", "v", "union all"),
+                ("subq_dst", f"(select max(v) from {us_db}.t) as v", "union"),
+            ):
+                tdSql.execute(
+                    f"create stream {ms_db}.{stream} count_window(1) "
+                    f"from {ms_db}.trigger_t into {ms_db}.{stream}_out as "
+                    f"select ts,{projection} from {us_db}.t "
+                    f"where ts=1767225600123456 {union_op} "
+                    f"select ts,v from {us_db}.t where v=9"
+                )
+                streams.append(stream)
+            for stream, source, ratio, ticks in (
+                ("cast_us", us_db, 1000, 1767225600123456),
+                ("cast_ns", ns_db, 1000000, 1767225600123456001),
+            ):
+                tdSql.execute(
+                    f"create stream {ms_db}.{stream} count_window(1) "
+                    f"from {ms_db}.trigger_t into {ms_db}.{stream}_out as "
+                    f"select cast(ts/{ratio} as timestamp) as ats, "
+                    f"cast(ts as timestamp) as bts from {source}.t "
+                    f"where ts={ticks}"
+                )
+                streams.append(stream)
+            for stream in streams:
+                tdStream.waitStreamStatus(ms_db, stream, "Running")
+            tdSql.execute(f"insert into {ms_db}.trigger_t values(now,1)")
+            for db, values in (
+                (ms_db, (1767225600123, 1767225600123)),
+                (us_db, (1767225600123000, 1767225600123456)),
+            ):
+                tdSql.checkResultsByArray(
+                    f"select cast(ats as bigint),cast(bts as bigint) "
+                    f"from {db}.dst", [values], retry=30,
+                )
+            for stream, first in (("all_dst", 1), ("subq_dst", 9)):
+                tdSql.checkResultsByArray(
+                    f"select cast(ts as bigint),v "
+                    f"from {ms_db}.{stream}_out order by ts",
+                    [(1767225600123, first), (1767225600126, 9)],
+                    retry=30,
+                )
+            for stream in ("cast_us", "cast_ns"):
+                tdSql.checkResultsByArray(
+                    "select cast(ats as bigint),cast(bts as bigint) "
+                    f"from {ms_db}.{stream}_out",
+                    [(1767225600123, 1767225600123)], retry=30,
+                )
+        finally:
+            for stream in streams:
+                tdSql.execute(f"drop stream {ms_db}.{stream}")
+            if create_snode:
+                tdSql.execute("drop snode on dnode 1")
+
+    def check_join_timestamp_keys(self, ms_db, ns_db):
+        origin = 1767225600000
+        for db, scale, keys in (
+            (ms_db, 1, (9223372036855, -9223372036855, -1234, 5678)),
+            (ns_db, 1000000, (2**63 - 1, 2**63 - 224192, -1234000000,
+                              5678000001)),
+        ):
+            tdSql.execute(
+                f"create table {db}.keys_t (ts timestamp, k timestamp, v int)"
+            )
+            values = " ".join(
+                f"({(origin + i) * scale}, {key}, {i})"
+                for i, key in enumerate(keys, 1)
+            )
+            tdSql.execute(f"insert into {db}.keys_t values {values}")
+
+        for left, right in ((ms_db, ns_db), (ns_db, ms_db)):
+            a, b = f"{left}.keys_t a", f"{right}.keys_t b"
+            expected = [(1, None), (2, None), (3, 3), (4, None)]
+            tdSql.checkResultsByArray(
+                "select case when a.k=b.k then 1 else 0 end, "
+                f"case a.k when b.k then 1 else 0 end from {a} join {b} "
+                "on a.ts=b.ts order by a.v",
+                [(0, 0), (0, 0), (1, 1), (0, 0)], retry=1,
+            )
+            scalar = f"(select max(b.k) from {b} where b.v=1)"
+            tdSql.checkResultsByArray(
+                f"select a.k={scalar},a.k>{scalar} from {a} where a.v=1",
+                [(False, left == ms_db)], retry=1,
+            )
+            keys = f"select b.k from {b}"
+            tdSql.checkResultsByArray(
+                f"select a.v,(select max(b.v) from {b} where b.k=a.k) "
+                f"from {a} order by a.v", expected, retry=1,
+            )
+            tdSql.query(
+                f"select a.v from {a} join {b} on a.ts=b.ts "
+                f"and a.k>all({keys}) order by a.v", queryTimes=1,
+            )
+            assert list(tdSql.queryResult) == ([(1,)] if left == ms_db else [])
+            for condition, rows in (
+                (f"in ({keys})", [(3,)]),
+                (f"not in ({keys})", [(1,), (2,), (4,)]),
+                (f"not in ({keys} where b.v < 0)", [(1,), (2,), (3,), (4,)]),
+                (f"not in ({keys} union all "
+                 f"select cast(null as timestamp) from {b})", []),
+            ):
+                sql = f"select a.v from {a} where a.k {condition} order by a.v"
+                tdSql.query(sql, queryTimes=1)
+                assert list(tdSql.queryResult) == rows, sql
+            nullable = (f"select cast(null as timestamp) from {b} "
+                        f"union all {keys}")
+            for predicate, expected_values in (
+                (f"> all ({keys})", [1] if left == ms_db else []),
+                (f"< any ({keys})", [2, 3, 4] if left == ms_db else
+                 [1, 2, 3, 4]),
+                (f"> all ({nullable})", []),
+                (f"> all ({keys} where b.v<0)", [1, 2, 3, 4]),
+                (f"< any ({keys} where b.v<0)", []),
+            ):
+                sql = f"select a.v from {a} where a.k {predicate} order by a.v"
+                tdSql.query(sql, queryTimes=1)
+                assert [row[0] for row in tdSql.queryResult] == expected_values
+            scale = 1 if left == ms_db else 1000000
+            tdSql.checkResultsByArray(
+                f"select a.v,b.v from {a} left asof join {b} on a.ts>=b.ts "
+                f"where a.ts<={(origin + 2) * scale} order by a.v",
+                [(1, 1), (2, 2)], retry=1,
+            )
+            for direction in ("left", "right"):
+                for join, suffix in (("window", "window_offset(0s, 0s)"),
+                                     ("asof", "")):
+                    probe, build = ("a", "b") if direction == "left" else (
+                        "b", "a"
+                    )
+                    sql = (
+                        f"select {probe}.v, {build}.v from {a} {direction} "
+                        f"{join} join {b} on a.k = b.k {suffix} "
+                        f"order by {probe}.v"
+                    )
+                    tdSql.checkResultsByArray(sql, expected, retry=1)
+
+            for hint in ("", "/*+ JOIN_ALGO(HASH) */"):
+                sql = (f"select {hint} a.v,b.v from {a} join {b} "
+                       "on a.ts=b.ts and a.k=b.k")
+                tdSql.checkResultsByArray(sql, [(3, 3)], retry=1)
+            for join, rows in (("semi", [(3,)]), ("anti", [(1,), (2,), (4,)])):
+                sql = (f"select a.v from {a} left {join} join {b} "
+                       "on a.ts=b.ts and a.k=b.k order by a.v")
+                tdSql.checkResultsByArray(sql, rows, retry=1)
+
+            for op, matches in (
+                (">", [1] if left == ms_db else [2, 4]),
+                ("<", [2, 4] if left == ms_db else [1]),
+                ("!=", [1, 2, 4]),
+            ):
+                sql = (f"select /*+ JOIN_ALGO(THETA) */ a.v from {a} join {b} "
+                       f"on a.ts=b.ts and a.k{op}b.k order by a.v")
+                tdSql.checkResultsByArray(sql, [(v,) for v in matches], retry=1)
+
+            for cond, matches in (
+                ("", [1, 2, 3, 4]),
+                ("on a.ts = b.ts", [1, 2, 3, 4]),
+                ("on timetruncate(a.ts, 1a) >= b.ts", [1, 2, 3, 4]),
+                ("on a.ts > b.ts", [None, 1, 2, 3]),
+                ("on a.ts < b.ts", [2, 3, 4, None]),
+            ):
+                sql = (f"select a.v,b.v from {a} left asof join {b} {cond} "
+                       "order by a.v")
+                tdSql.checkResultsByArray(
+                    sql, list(enumerate(matches, 1)), retry=1
+                )
+
+        a, b = f"{ms_db}.keys_t a", f"{ns_db}.keys_t b"
+        source = f"from {a} join {b} on a.ts=b.ts"
+        for row, second, fraction in (
+            (1, "2262-04-11T23:47:16", "855"),
+            (2, "1677-09-21T00:12:43", "145"),
+        ):
+            for suffix, expected in (("000000", 1), ("000001", 0)):
+                literal = f"'{second}.{fraction}{suffix}Z'"
+                tdSql.checkResultsByArray(
+                    f"select case {literal} when a.k then 1 when b.k then 2 "
+                    f"else 0 end, case cast({literal} as nchar(32)) "
+                    f"when b.k then 2 when a.k then 1 else 0 end "
+                    f"{source} where a.v={row}", [(expected, expected)],
+                    retry=1,
+                )
+        tdSql.error(f"select case 'invalid' when a.k then 1 when b.k then 2 "
+                    f"end {source}", expectedErrno=0x0127)
+        tdSql.error(f"select __timestamp_join_key(k, 0) from {ms_db}.keys_t",
+                    expectedErrno=0x264F)
+        tables = f"({a} join {b} on a.ts=b.ts) join {ms_db}.keys_t c"
+        sql = (f"select /*+ JOIN_ALGO(MERGE) */ a.v,b.v,c.v from {tables} "
+               "on a.ts=b.ts and b.ts=c.ts order by a.v")
+        tdSql.query("explain " + sql)
+        joins = [str(row[0]) for row in tdSql.queryResult if "algo=" in row[0]]
+        assert len(joins) >= 2 and "algo=Merge" in joins[0], joins
+        expected = [(i, i, i) for i in range(1, 5)]
+        tdSql.checkResultsByArray(sql, expected, retry=1)
+
+        sql = (f"select a.v,b.v from {a} join {b} "
+               "on a.ts=b.ts and CAST(a.v+1 AS BIGINT)=b.v")
+        tdSql.query("explain " + sql)
+        assert any("algo=Hash" in row[0] for row in tdSql.queryResult)
+        tdSql.query(sql, queryTimes=1)
+        tdSql.checkRows(0)
+
+        for left, right in ((ms_db, ms_db), (ms_db, ns_db), (ns_db, ms_db)):
+            tables = f"{left}.keys_t a {{}} {right}.keys_t b"
+            for condition in ("a.ts=b.ts", "a.ts=b.k", "a.k=b.ts"):
+                sql = ("select a.v from " + tables.format("left window join")
+                       + f" on {condition} window_offset(-1a,1a)")
+                tdSql.error(sql, expectedErrno=0x2703)
+            tables = tables.format("left asof join")
+            for condition in ("a.ts=b.k", "a.k=b.ts"):
+                sql = (f"select a.v from {tables} on a.ts>=b.ts "
+                       f"and {condition}")
+                tdSql.error(sql, expectedErrno=0x0733)
+
+        sql = (f"select /*+ JOIN_ALGO(THETA) */ a.v from {ms_db}.keys_t a "
+               f"join {ns_db}.keys_t b on a.ts=b.ts and "
+               "timetruncate(a.k, 1a) > b.k order by a.v")
+        tdSql.checkResultsByArray(sql, [(1,)], retry=1)
+
+        tdSql.execute(
+            f"insert into {ms_db}.keys_t values ({origin + 5}, 0, 5)"
+        )
+        tdSql.execute(
+            f"insert into {ns_db}.keys_t values "
+            f"({(origin + 5) * 1000000 + 1}, 0, 5)"
+        )
+        tables = f"{ms_db}.keys_t a left asof join {ns_db}.keys_t b"
+        for op, match in (("=", None), (">=", 4), ("<=", 5)):
+            sql = (f"select b.v from {tables} on a.ts {op} b.ts "
+                   "where a.v = 5")
+            tdSql.checkResultsByArray(sql, [(match,)], retry=1)
+
+    def check_window_cross_precision_bounds(self, ms_db, ns_db):
+        for db in (ms_db, ns_db):
+            tdSql.execute(
+                f"create table {db}.bounds (ts timestamp, k timestamp, v int)"
+            )
+        tdSql.execute(
+            f"insert into {ms_db}.bounds values "
+            "(1767225600123, 9223372036855, 1) "
+            "(1767225600124, -9223372036855, 2)"
+        )
+        tdSql.execute(
+            f"insert into {ns_db}.bounds values "
+            "(1767225600123000000, 9223372036854775806, 1) "
+            "(1767225600124000000, -9223372036854775807, 2)"
+        )
+        for probe, build, offsets in (
+            (ms_db, ns_db, ((-1, -224194), (1, 224193))),
+            (ns_db, ms_db, ((1, 224194), (-1, -224193))),
+        ):
+            for key, (miss, hit) in enumerate(offsets, 1):
+                sql = (
+                    f"select a.v, b.v from {probe}.bounds a left window join "
+                    f"{build}.bounds b on a.v = b.v window_time(a.k, b.k) "
+                )
+                for offset, expected in ((miss, None), (hit, key)):
+                    tdSql.checkResultsByArray(
+                        sql + f"window_offset({offset}b, {offset}b) "
+                        f"where a.v = {key}",
+                        [(key, expected)],
+                        retry=1,
+                    )
+
+        for key, miss, hit in ((1, (2, 3), (0, 2)), (2, (-3, -2), (-2, 0))):
+            sql = (
+                f"select a.v, b.v from {ns_db}.bounds a left window join "
+                f"{ns_db}.bounds b on a.v = b.v window_time(a.k, b.k) "
+            )
+            for (lo, hi), expected in ((miss, None), (hit, key)):
+                start = f"{lo}b" if lo else "0s"
+                end = f"{hi}b" if hi else "0s"
+                tdSql.checkResultsByArray(
+                    sql + f"window_offset({start}, {end}) where a.v = {key}",
+                    [(key, expected)],
+                    retry=1,
+                )
+        tdSql.error(
+            f"select a.v from {ns_db}.bounds a left window join "
+            f"{ns_db}.bounds b window_offset(-9223372036854775807s, 0s)",
+            expectedErrno=0x2605,
+        )
+
+    def check_window_cross_precision_desc_blocks(self, ms_db, us_db):
+        probe = f"{ms_db}.block_probe"
+        build = f"{us_db}.block_build"
+        for table in (probe, build):
+            tdSql.execute(f"create table {table} (ts timestamp, v int)")
+
+        probe_ts = 1767225600123
+        match_ts = probe_ts * 1000 - 1
+        tdSql.execute(f"insert into {probe} values ({probe_ts}, 1)")
+        # Separate file sets put the matching row at the start of the second
+        # block in a descending scan. All rows in the first block are later.
+        for end in (match_ts, match_ts + 172800000000):
+            values = " ".join(f"({end - i}, {i})" for i in range(20))
+            tdSql.execute(f"insert into {build} values {values}")
+        tdSql.execute(f"flush database {us_db}")
+        tdSql.checkResultsByFunc(
+            f"show table distributed {build}",
+            lambda: any("Total_Blocks=[2]" in row[0]
+                        for row in tdSql.queryResult),
+            retry=15,
+        )
+
+        sql = (
+            "select a.v, cast(b.ts as bigint) from "
+            f"(select ts, v from {probe} order by ts desc) a "
+            f"left window join {build} b window_offset(-1u, -1u)"
+        )
+        tdSql.query("explain " + sql)
+        assert any(
+            "Left Window Join" in row[0] and "input_order=desc" in row[0]
+            for row in tdSql.queryResult
+        ), tdSql.queryResult
+        tdSql.checkResultsByArray(sql, [(1, match_ts)], retry=1)
+
+    def test_8_13_window_join_cross_precision(self):
+        """Match WINDOW JOIN time keys at the finer input precision.
+
+        Check LEFT and RIGHT joins, default and explicit time keys, and
+        inclusive microsecond and nanosecond offsets across databases.
+        Verify cross-precision ASOF ordering and ordinary JOIN comparisons.
+        Verify matched and unmatched rows at both integer boundaries.
+        Match the first row of the next build block in descending order.
+        Reject overflowing offsets even in UNION ALL branches with LIMIT 0.
+        Reject invalid units with and without LIMIT 0.
+
+        Since: v3.4.4.0
+
+        Labels: common,ci
+
+        History:
+            - 2026-11-27 Tony Zhang Added mixed-precision WINDOW JOIN coverage
+        """
+        self.do_window_cross_precision()
+
+    def do_window_offset_query_wrappers(self):
+        ms_db = "window_offset_wrappers_ms"
+        us_db = "window_offset_wrappers_us"
+        try:
+            for db, precision in ((ms_db, "ms"), (us_db, "us")):
+                tdSql.execute(f"drop database if exists {db}")
+                tdSql.execute(f"create database {db} precision '{precision}'")
+                tdSql.execute(f"create table {db}.t (ts timestamp, v int)")
+            tdSql.execute(f"create table {ms_db}.dst (ts timestamp, v int)")
+            tdSql.execute(f"insert into {ms_db}.t values (1767225600123, 1)")
+
+            for db in (us_db, ms_db):
+                window = (
+                    f"from ({ms_db}.t a join {ms_db}.t b on a.ts = b.ts) "
+                    f"left window join {db}.t c window_offset(0s, 1u)"
+                )
+                explain = f"explain select a.v {window} where 0 = 1"
+                insert = (
+                    f"insert into {ms_db}.dst "
+                    f"select ts, (select a.v {window} limit 0) from {ms_db}.t"
+                )
+                union = (f"insert into {ms_db}.dst select a.ts,a.v {window} "
+                         f"where 0=1 union all select ts,v from {ms_db}.t")
+                if db == us_db:
+                    tdSql.query(explain)
+                    tdSql.checkRows(0)
+                    tdSql.execute(insert, queryTimes=1)
+                    tdSql.query(f"select v from {ms_db}.dst")
+                    tdSql.checkRows(1)
+                    tdSql.checkData(0, 0, None)
+                    tdSql.execute(union, queryTimes=1)
+                    tdSql.checkResultsByArray(f"select v from {ms_db}.dst",
+                                              [(1,)], retry=1)
+                else:
+                    tdSql.error(union, expectedErrno=0x2673)
+                    tdSql.error(explain, expectedErrno=0x2673)
+                    tdSql.error(insert, expectedErrno=0x2673)
+        finally:
+            for db in (us_db, ms_db):
+                tdSql.execute(f"drop database if exists {db}")
+        print("WINDOW_OFFSET in EXPLAIN and INSERT ...... [ passed ]")
+
+    def test_8_14_window_offset_query_wrappers(self):
+        """Validate deferred WINDOW_OFFSET in EXPLAIN and INSERT SELECT.
+
+        Accept microsecond offsets for mixed precisions and reject them when
+        both time keys use milliseconds, even for empty inputs.
+
+        Since: v3.4.4.0
+
+        Labels: common,ci
+
+        History:
+            - 2026-11-27 Tony Zhang Added deferred offset validation coverage
+        """
+        self.do_window_offset_query_wrappers()
+
+    def do_window_offset_after_union_pruning(self):
+        db = "window_offset_union_pruning"
+        try:
+            tdSql.execute(f"drop database if exists {db}")
+            tdSql.execute(f"create database {db} precision 'ms'")
+            tdSql.execute(f"create table {db}.t (ts timestamp, v int)")
+            tdSql.execute(f"insert into {db}.t values (1767225600123, 1)")
+            sql = (
+                f"select x.v, c.v from (select a.ts, a.v from {db}.t a "
+                f"join {db}.t b on a.ts = b.ts where 0 = 1 union all "
+                f"select ts, v from {db}.t) x left window join {db}.t c "
+            )
+            tdSql.checkResultsByArray(
+                sql + "window_offset(0s, 1a)", [(1, 1)], retry=1
+            )
+            tdSql.query(sql + "window_offset(0s, 1a) limit 0")
+            tdSql.checkRows(0)
+            inner = (f"select a.v from ({db}.t a join {db}.t b on a.ts=b.ts) "
+                     f"left window join {db}.t c "
+                     "window_offset(0s, {offset}) where a.v=o.v limit 0")
+            outer = (f"select case when 1=0 then ({inner}) else 7 end "
+                     f"from {db}.t o")
+            tdSql.checkResultsByArray(outer.format(offset="10000000000s"),
+                                      [(7,)], retry=1)
+            tdSql.error(outer.format(offset="1u"), expectedErrno=0x2673)
+            keep = f"select (select max(v) from {db}.t), v from {db}.t"
+            drop = sql + "window_offset(0s, 10000000000s) where 0=1"
+            tdSql.checkResultsByArray(
+                f"{drop} union all {keep}", [(1, 1)], retry=1
+            )
+            tdSql.error(
+                f"{sql}window_offset(0s, 1u) where 0=1 union all {keep}",
+                expectedErrno=0x2673,
+            )
+            for limit in ("", " limit 0"):
+                tdSql.error(
+                    sql + "window_offset(0s, 1u)" + limit,
+                    expectedErrno=0x2673,
+                )
+        finally:
+            tdSql.execute(f"drop database if exists {db}")
+        print("WINDOW_OFFSET after UNION ALL pruning .... [ passed ]")
+
+    def test_8_15_window_offset_after_union_pruning(self):
+        """Validate the surviving WINDOW JOIN after UNION ALL pruning.
+
+        Prune the only UNION ALL branch with a nested join, then check that
+        the outer window binds its time keys and rejects invalid units.
+
+        Since: v3.4.4.0
+
+        Labels: common,ci
+
+        History:
+            - 2026-11-27 Tony Zhang Covered the surviving window after pruning
+        """
+        self.do_window_offset_after_union_pruning()
+
+    def do_stream_window_offset_before_union_pruning(self):
+        db = "window_offset_stream"
+        created_snode = False
+        try:
+            tdSql.execute(f"drop database if exists {db}")
+            tdSql.execute(f"create database {db} precision 'ms'")
+            tdSql.execute(f"create table {db}.t (ts timestamp, v int)")
+            tdSql.query("show snodes")
+            if tdSql.getRows() == 0:
+                tdSql.execute("create snode on dnode 1")
+                created_snode = True
+            sql = (
+                f"create stream {db}.s count_window(1) from {db}.t "
+                f"into {db}.dst as select ts, v from ("
+                f"select a.ts, a.v from ({db}.t a join {db}.t b "
+                f"on a.ts = b.ts) left window join {db}.t c "
+                "window_offset(0s, {offset}) where 0 = 1 union all "
+                f"select ts, v from {db}.t) q"
+            )
+            tdSql.error(sql.format(offset="1u"), expectedErrno=0x2673)
+            tdSql.execute(sql.format(offset="10000000000s"), queryTimes=1)
+            tdSql.execute(f"drop stream {db}.s")
+        finally:
+            try:
+                tdSql.execute(f"drop database if exists {db}")
+            finally:
+                if created_snode:
+                    tdSql.execute("drop snode on dnode 1")
+        print("Stream WINDOW_OFFSET before pruning ...... [ passed ]")
+
+    def test_8_16_stream_window_offset_before_union_pruning(self):
+        """Validate WINDOW_OFFSET before pruning stream calculation branches.
+
+        An empty UNION ALL operand contains a nested millisecond WINDOW JOIN.
+        Reject a microsecond offset and accept a large offset that fits at
+        millisecond precision.
+
+        Since: v3.4.4.0
+
+        Labels: common,ci
+
+        History:
+            - 2026-11-27 Tony Zhang Covered deferred offsets in stream queries
+        """
+        self.do_stream_window_offset_before_union_pruning()
+
+    def test_8_17_cross_precision_join_types(self):
+        """Compare all JOIN types on ms/us, ms/ns and us/ns primary keys.
+
+        Check both input orders, sub-tick differences and values outside the
+        nanosecond range. Use Python integer timestamps as the exact oracle.
+
+        Since: v3.4.4.0
+
+        Labels: common,ci
+        """
+        self.do_cross_precision_join_types()
+
+    def do_cross_precision_join_types(self):
+        precisions = (("ms", 1000000), ("us", 1000), ("ns", 1))
+        try:
+            for precision, _ in precisions:
+                tdSql.execute(f"drop database if exists join_keys_{precision}")
+                keep = 36500 if precision == "ns" else 365000
+                tdSql.execute(
+                    f"create database join_keys_{precision} vgroups 1 "
+                    f"precision '{precision}' keep {keep}"
+                )
+            for idx, (coarse, nc) in enumerate(precisions):
+                for fine, nf in precisions[idx + 1:]:
+                    origin = 1767225600000000000
+                    base, ratio = origin // nc, nc // nf
+                    left = [base, base + 2, base + 5]
+                    right = [base * ratio - 1, base * ratio,
+                             (base + 2) * ratio + 1, (base + 4) * ratio]
+                    if coarse == "ms" and fine == "ns":
+                        # A signed 64-bit product would wrap onto a real row.
+                        left.extend([-16679518473709, 9223372036855, -1, 0])
+                        right.extend([1767225600000551616, -ratio - 1,
+                                      -ratio, -ratio + 1, -1, 0, 1])
+                    inputs = []
+                    for prec, unit, keys in ((coarse, nc, left),
+                                             (fine, nf, right)):
+                        table = f"join_keys_{prec}.t_{coarse}_{fine}"
+                        tdSql.execute(f"create table {table} "
+                                      "(ts timestamp, v int)")
+                        values = " ".join(f"({t}, {i})"
+                                          for i, t in enumerate(keys))
+                        tdSql.execute(f"insert into {table} values {values}")
+                        inputs.append((table, [t * unit for t in keys]))
+                    coarse_prec = idx
+                    merge_key = (
+                        f"a.ts=__timestamp_scale(b.ts,{coarse_prec})"
+                    )
+                    self.check_primary_join_results(*inputs, merge_key)
+                    merge_key = (
+                        f"b.ts=__timestamp_scale(a.ts,{coarse_prec})"
+                    )
+                    self.check_primary_join_results(*reversed(inputs),
+                                                    merge_key)
+                    self.check_primary_join_dedup(coarse, fine, base, ratio)
+        finally:
+            for precision, _ in precisions:
+                tdSql.execute(f"drop database if exists join_keys_{precision}")
+
+    def check_primary_join_dedup(self, coarse, fine, base, ratio):
+        left = f"join_keys_{coarse}.dedup_{coarse}_{fine}"
+        right = f"join_keys_{fine}.dedup_{coarse}_{fine}"
+        for table in (left, right):
+            tdSql.execute(
+                f"create table {table} (ts timestamp, fine timestamp, v int)"
+            )
+        tdSql.execute(
+            f"insert into {left} values ({base}, null, 1) "
+            f"({base + 1}, null, 2) ({base + 2}, null, 3)"
+        )
+        fine_base = base * ratio
+        tdSql.execute(
+            f"insert into {right} values ({fine_base}, {fine_base + 1}, 10) "
+            f"({fine_base + ratio}, {fine_base + 2}, 20) "
+            f"({fine_base + 2 * ratio + 1}, {fine_base + 3}, 30)"
+        )
+        join = f"from {left} a join {right} b on a.ts=b.ts"
+        tdSql.checkResultsByArray(
+            f"select a.v,b.v {join} order by a.v",
+            [(1, 10), (2, 20)], retry=1,
+        )
+        projection = f"select b.fine as t {join}"
+        first = f"{projection} where a.v=1"
+        second = f"{projection} where a.v=2"
+        for dedup in (
+            f"select distinct b.fine as t {join}",
+            f"{first} union {second}",
+            f"select distinct t from ({projection}) j",
+        ):
+            tdSql.query(dedup, queryTimes=1)
+            tdSql.checkRows(2)
+            tdSql.checkResultsByArray(
+                f"select count(*),cast(min(t) as bigint) from ({dedup}) q",
+                [(2, fine_base + 1)], retry=1,
+            )
+        tdSql.checkResultsByArray(
+            "select cast(t as bigint) "
+            f"from ({first} union all {second}) q order by t",
+            [(fine_base + 1,), (fine_base + 2,)], retry=1,
+        )
+
+    def test_8_18_grouped_asof_vgroups(self):
+        """Check exact grouped ASOF matches across database vgroups.
+
+        Include equal timestamps in different groups and a one-nanosecond
+        difference. Check the requested order on nested, same-precision inputs.
+
+        Since: v3.4.4.0
+
+        Labels: common,ci
+        """
+        self.do_grouped_asof_vgroups()
+
+    def do_grouped_asof_vgroups(self):
+        dbs = ("join_asof_left", "join_asof_right", "join_asof_ns",
+               "join_asof_multi")
+        try:
+            for db, prec, vgroups in zip(dbs, ("ms", "ms", "ns", "ns"),
+                                         (1, 1, 1, 2)):
+                tdSql.execute(f"drop database if exists {db}")
+                tdSql.execute(f"create database {db} vgroups {vgroups} "
+                              f"precision '{prec}'")
+                tdSql.execute(f"create stable {db}.s(ts timestamp, v int) "
+                              "tags(g int)")
+                scale = 1000000 if prec == "ns" else 1
+                ts = 1767225600000 * scale
+                end = ts + 2 * scale + (prec == "ns")
+                for g in (1, 2):
+                    tdSql.execute(f"create table {db}.c{g} using {db}.s "
+                                  f"tags({g})")
+                    tdSql.execute(f"insert into {db}.c{g} values "
+                                  f"({ts}, {g}) ({end}, {g + 10})")
+            coarse, same, fine, multi = (db + ".s" for db in dbs)
+            join = "on a.ts=b.ts and a.g=b.g order by a.ts desc, a.g"
+            for left, right in ((coarse, same), (coarse, fine),
+                                (coarse, multi), (multi, coarse)):
+                late = [(11, 11), (12, 12)] if right == same else [
+                    (11, None), (12, None)
+                ]
+                for inputs in ("{}", "(select ts,v,g from {} order by v desc)",
+                               "(select ts,v,g from {} order by ts limit 4)"):
+                    sql = (f"select a.v,b.v from {inputs.format(left)} a "
+                           f"left asof join {inputs.format(right)} b {join}")
+                    tdSql.checkResultsByArray(sql, late + [(1, 1), (2, 2)],
+                                              retry=1)
+        finally:
+            for db in dbs:
+                tdSql.execute(f"drop database if exists {db}")
+
+    def check_primary_join_results(self, left, right, merge_key):
+        from collections import Counter
+        import operator
+
+        lt, ls = left
+        rt, rs = right
+        pairs = [(i, j) for i, t in enumerate(ls)
+                 for j, u in enumerate(rs) if t == u]
+        missing_l = [(i, None) for i, t in enumerate(ls) if t not in rs]
+        missing_r = [(None, j) for j, t in enumerate(rs) if t not in ls]
+
+        def check(sql, expected):
+            tdSql.query(sql, queryTimes=1)
+            assert Counter(tdSql.queryResult) == Counter(expected), (
+                sql, tdSql.queryResult, expected
+            )
+
+        for kind, cols, rows in (
+            ("inner", "a.v,b.v", pairs),
+            ("left", "a.v,b.v", pairs + missing_l),
+            ("right", "a.v,b.v", pairs + missing_r),
+            ("full", "a.v,b.v", pairs + missing_l + missing_r),
+            ("left semi", "a.v", [(i,) for i, _ in pairs]),
+            ("right semi", "b.v", [(j,) for _, j in pairs]),
+            ("left anti", "a.v", [(i,) for i, _ in missing_l]),
+            ("right anti", "b.v", [(j,) for _, j in missing_r]),
+        ):
+            for hint in ("", "/*+ JOIN_ALGO(MERGE) */",
+                         "/*+ JOIN_ALGO(HASH) */", "/*+ JOIN_ALGO(THETA) */"):
+                sql = (f"select {hint} {cols} from {lt} a {kind} join {rt} b "
+                       "on a.ts = b.ts")
+                check(sql, rows)
+            if kind in ("left", "right", "full"):
+                sql = (f"select /*+ MERGE_JOIN() */ {cols} "
+                       f"from {lt} a {kind} join {rt} b "
+                       f"on {merge_key} and a.ts=b.ts")
+                tdSql.query(f"explain {sql}", queryTimes=1)
+                assert any("algo=Merge" in row[0]
+                           for row in tdSql.queryResult), tdSql.queryResult
+                check(sql, rows)
+
+        truncated = [(i, j) for i, t in enumerate(ls)
+                     for j, u in enumerate(rs) if t // 1000000 == u // 1000000]
+        for algo in ("MERGE", "HASH", "THETA"):
+            sql = (f"select /*+ JOIN_ALGO({algo}) */ a.v,b.v from {lt} a "
+                   f"join {rt} b on ")
+            check(sql + "timetruncate(a.ts,1a)=timetruncate(b.ts,1a)",
+                  truncated)
+            check(sql + "a.ts=b.ts and a.v+1=b.v",
+                  [(i, j) for i, j in pairs if i + 1 == j])
+
+        check(f"select a.v,b.v from {lt} a cross join {rt} b",
+              [(i, j) for i in range(len(ls)) for j in range(len(rs))])
+        check(f"select a.v,b.v from {lt} a, {rt} b where a.ts = b.ts", pairs)
+        for side in ("left", "right"):
+            window = f"select a.v,b.v from {lt} a {side} window join {rt} b"
+            check(window + " window_offset(0s,0s)",
+                  pairs + (missing_l if side == "left" else missing_r))
+            probe, build = (ls, rs) if side == "left" else (rs, ls)
+            for op, compare in (("=", operator.eq), ("<", operator.lt),
+                                ("<=", operator.le), (">", operator.gt),
+                                (">=", operator.ge)):
+                rows = []
+                for i, t in enumerate(probe):
+                    candidates = []
+                    for j, u in enumerate(build):
+                        a, b = (t, u) if side == "left" else (u, t)
+                        if compare(a, b):
+                            candidates.append((abs(t - u), j))
+                    matches = [j for _, j in sorted(candidates)[:2]] or [None]
+                    rows.extend((i, j) if side == "left" else (j, i)
+                                for j in matches)
+                sql = (f"select a.v,b.v from {lt} a {side} asof join {rt} b "
+                       f"on a.ts {op} b.ts jlimit 2")
+                check(sql, rows)
+
+    def test_8_19_timestamp_set_precision_boundaries(self):
+        """Preserve timestamp values at mixed-precision set boundaries.
+
+        Check exact IN and NOT IN through sets and simple derived tables.
+        Check ASC and DESC limits on ordinary and primary timestamp keys.
+        Evaluate timestamp sort expressions before selecting set members.
+        Verify that a NULL operand preserves the timestamp result precision.
+        Reject overflow when a result genuinely requires nanosecond precision.
+
+        Since: v3.4.4.0
+
+        Labels: common,ci
+
+        History:
+            - 2026-12-04 Tony Zhang Covered timestamp set precision boundaries
+        """
+        self.do_timestamp_set_precision_boundaries()
+
+    def do_timestamp_set_precision_boundaries(self):
+        from ctypes import POINTER, c_int64, c_void_p, cast
+        from taos.cinterface import (
+            taos_fetch_fields_e, taos_fetch_row_raw, taos_result_precision,
+        )
+
+        fine_db = "timestamp_set_ns"
+        inputs = (
+            ("timestamp_set_ms", "ms", 0, 10**6),
+            ("timestamp_set_us", "us", 1, 10**3),
+            (fine_db, "ns", 2, 1),
+        )
+        maximum = 2**63 - 1
+        try:
+            for db, unit, _, _ in inputs:
+                tdSql.execute(f"drop database if exists {db}")
+                tdSql.execute(
+                    f"create database {db} precision '{unit}' keep 36500"
+                )
+                tdSql.execute(
+                    f"create table {db}.t (ts timestamp, k timestamp, v int)"
+                )
+            tdSql.execute(
+                f"insert into {fine_db}.t values "
+                f"(1767225600000000000, {maximum}, 1)"
+            )
+            for db, _, precision, factor in inputs[:2]:
+                boundary = maximum // factor
+                values = (boundary + 1, boundary + 2, -boundary - 1)
+                rows = " ".join(
+                    f"({1767225600000000000 // factor + i}, {value}, {i})"
+                    for i, value in enumerate(values, 1)
+                )
+                tdSql.execute(f"insert into {db}.t values {rows}")
+                coarse = f"select k from {db}.t"
+                fine = f"select k from {fine_db}.t"
+                for union in ("union all", "union"):
+                    for fine_filter in (" where 1=0", ""):
+                        keys = f"{coarse} {union} {fine}{fine_filter}"
+                        tdSql.checkResultsByArray(
+                            f"select k in ({keys}), k not in ({keys}) "
+                            f"from {db}.t order by v",
+                            [(True, False)] * len(values), retry=1,
+                        )
+                    keys = f"{coarse} {union} {fine} where 1=0"
+                    tdSql.checkResultsByArray(
+                        f"select k in ({keys}), k not in ({keys}) "
+                        f"from {fine_db}.t", [(False, True)], retry=1,
+                    )
+                    nullable = f"select null as k from {fine_db}.t"
+                    for left, right in ((coarse, nullable), (nullable, coarse)):
+                        tdSql.cursor.execute(f"{left} {union} {right}")
+                        result = tdSql.cursor._result
+                        assert taos_result_precision(result) == precision
+                        assert taos_fetch_fields_e(result)[0].precision == (
+                            precision
+                        )
+                        actual = []
+                        while row := taos_fetch_row_raw(result):
+                            cell = cast(row, POINTER(c_void_p))[0]
+                            actual.append(c_int64.from_address(cell).value
+                                          if cell else None)
+                        assert actual.count(None) == 1
+                        assert sorted(v for v in actual if v is not None) == (
+                            sorted(values)
+                        )
+                    for value_id in (1, 3):
+                        tdSql.error(
+                            f"{coarse} where v={value_id} {union} {fine}",
+                            expectedErrno=0x060B,
+                        )
+                keys = f"{coarse} union all {fine} where 1=0"
+                for key, first, last in (("k", 3, 2), ("ts", 1, 3)):
+                    ordered = keys.replace("select k", f"select {key}")
+                    for order, match in (("asc", first), ("desc", last)):
+                        top = f"{ordered} order by {key} {order} limit 1"
+                        tdSql.checkResultsByArray(
+                            f"select v from {db}.t where {key} in ({top})",
+                            [(match,)], retry=1,
+                        )
+                for order, offset, match in (
+                    ("asc", 0, 3), ("desc", 0, 2), ("desc", 1, 1),
+                ):
+                    members = (
+                        f"select q.k from ({coarse} union all {fine}) q "
+                        "where q.k is not null "
+                        f"order by q.k {order} limit 1 offset {offset}"
+                    )
+                    expected = [(i == match, i != match) for i in (1, 2, 3)]
+                    tdSql.checkResultsByArray(
+                        f"select k in ({members}), k not in ({members}) "
+                        f"from {db}.t order by v", expected, retry=1,
+                    )
+                for union in ("union", "union all"):
+                    ordered = (
+                        f"select ts k from {db}.t {union} "
+                        f"select ts from {fine_db}.t "
+                        "order by -cast(k as bigint) limit 1 offset 1"
+                    )
+                    for members in (
+                        ordered,
+                        f"select q.k from ({ordered}) q where q.k is not null",
+                        f"({ordered}) union all select ts from {fine_db}.t",
+                    ):
+                        tdSql.checkResultsByArray(
+                            f"select ts in ({members}), ts not in ({members}) "
+                            f"from {db}.t order by v",
+                            [(False, True), (True, False), (False, True)],
+                            retry=1,
+                        )
+                tagged = keys.replace("select k", "select v,k")
+                for derived in (
+                    f"select k from ({keys}) q",
+                    f"select q.k from ({keys}) q where q.k is not null",
+                    f"select distinct q.k from ({tagged}) q "
+                    "where q.k is not null and q.v > 0",
+                    f"select t from (select k as t from ({keys}) q) p",
+                ):
+                    tdSql.checkResultsByArray(
+                        f"select k in ({derived}), k not in ({derived}) "
+                        f"from {db}.t order by v",
+                        [(True, False)] * len(values), retry=1,
+                    )
+                    tdSql.checkResultsByArray(
+                        f"select k in ({derived}) from {fine_db}.t",
+                        [(False,)], retry=1,
+                    )
+                subset = (f"select q.k from ({tagged}) q "
+                          "where q.k is not null and q.v=1")
+                tdSql.checkResultsByArray(
+                    f"select k in ({subset}), k not in ({subset}) "
+                    f"from {db}.t order by v",
+                    [(True, False), (False, True), (False, True)], retry=1,
+                )
+                nullable = (f"{keys} union all select cast(null as timestamp) "
+                            f"from {fine_db}.t")
+                for predicate, expected in (
+                    ("q.k is null", (None, None)),
+                    ("q.k is null and q.k is not null", (False, True)),
+                ):
+                    keys_sql = f"select q.k from ({nullable}) q where "
+                    members = keys_sql + predicate
+                    tdSql.checkResultsByArray(
+                        f"select k in ({members}), k not in ({members}) "
+                        f"from {db}.t order by v",
+                        [expected] * len(values), retry=1,
+                    )
+            coarse_db, middle_db = inputs[0][0], inputs[1][0]
+            inner = (
+                f"select k from {coarse_db}.t union all "
+                f"select k from {middle_db}.t where 1=0"
+            )
+            for op in ("union", "union all"):
+                tdSql.cursor.execute(
+                    f"select ts as t1,ts as t2 from {coarse_db}.t "
+                    f"where v=1 {op} "
+                    f"select a.ts,b.ts from {middle_db}.t a "
+                    f"join {fine_db}.t b on a.v=b.v where a.v=1"
+                )
+                result = tdSql.cursor._result
+                fields = taos_fetch_fields_e(result)
+                assert [f.precision for f in fields] == [1, 2]
+                start = 1767225600000000000
+                expected = [(start // 1000 + 1, start),
+                            (start // 1000 + 1000, start + 1000000)]
+                raw = []
+                while row := taos_fetch_row_raw(result):
+                    cells = cast(row, POINTER(c_void_p))
+                    raw.append(tuple(c_int64.from_address(c).value
+                                     for c in cells[:2]))
+                assert sorted(raw) == expected, raw
+            nested = (
+                f"({inner}) union select k from {fine_db}.t "
+                "where 1=0 order by k desc limit 1"
+            )
+            tdSql.checkResultsByArray(
+                f"select k in ({nested}) from {coarse_db}.t order by v",
+                [(False,), (True,), (False,)], retry=1,
+            )
+        finally:
+            for db, _, _, _ in inputs:
+                tdSql.execute(f"drop database if exists {db}")
 
     # Group 9: Regression (FS section 4.2 unchanged scenarios)
 

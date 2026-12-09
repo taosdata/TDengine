@@ -1522,7 +1522,9 @@ static int32_t translateMinMax(SFunctionNode* pFunc, char* pErrBuf, int32_t len)
   SDataType* dataType = getSDataTypeFromNode(nodesListGetNode(pFunc->pParameterList, 0));
   uint8_t    paraType = IS_NULL_TYPE(dataType->type) ? TSDB_DATA_TYPE_BIGINT : dataType->type;
   int32_t    bytes = IS_STR_DATA_TYPE(paraType) ? dataType->bytes : tDataTypes[paraType].bytes;
-  uint8_t    prec = IS_DECIMAL_TYPE(paraType) ? dataType->precision : pFunc->node.resType.precision;
+  bool keepPrecision = IS_DECIMAL_TYPE(paraType) || IS_TIMESTAMP_TYPE(paraType);
+  uint8_t prec = keepPrecision ? dataType->precision
+                               : pFunc->node.resType.precision;
   pFunc->node.resType = (SDataType){.bytes = bytes, .type = paraType, .precision = prec, .scale = dataType->scale};
   return TSDB_CODE_SUCCESS;
 }
@@ -2820,9 +2822,22 @@ static int32_t translateRepeat(SFunctionNode* pFunc, char* pErrBuf, int32_t len)
   return TSDB_CODE_SUCCESS;
 }
 
-// __timestamp_scale(expr, target_precision): internal function for cross-precision TIMESTAMP scaling
+static int32_t translateTimestampJoinKey(SFunctionNode* pFunc, char* pErrBuf,
+                                       int32_t len) {
+  FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
+  SValueNode* prec = (SValueNode*)nodesListGetNode(pFunc->pParameterList, 1);
+  if (prec == NULL || nodeType(prec) != QUERY_NODE_VALUE || prec->isNull ||
+      prec->datum.i < TSDB_TIME_PRECISION_MILLI ||
+      prec->datum.i > TSDB_TIME_PRECISION_NANO) {
+    return invaildFuncParaValueErrMsg(pErrBuf, len, pFunc->functionName);
+  }
+  pFunc->node.resType = (SDataType){.type = TSDB_DATA_TYPE_VARBINARY,
+      .bytes = VARSTR_HEADER_SIZE + sizeof(int64_t) + sizeof(int32_t)};
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t translateTimestampScale(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
-  // 2 params: TIMESTAMP expr, TINYINT target_precision constant
+  // TIMESTAMP expr, TINYINT target precision, optional BOOL range check.
   SNode* pPrecNode = nodesListGetNode(pFunc->pParameterList, 1);
   if (QUERY_NODE_VALUE != nodeType(pPrecNode)) {
     return buildFuncErrMsg(pErrBuf, len, TSDB_CODE_FUNC_FUNTION_PARA_TYPE,
@@ -2878,7 +2893,11 @@ static int32_t translateCast(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
     }
   }
 
-  // add database precision as param
+  if (IS_TIMESTAMP_TYPE(para0Type) && IS_TIMESTAMP_TYPE(para2Type)) {
+    pFunc->node.resType.precision = pPara0->resType.precision;
+  }
+
+  // String inputs use the database precision.
   uint8_t dbPrec = pFunc->node.resType.precision;
   int32_t code = addUint8Param(&pFunc->pParameterList, dbPrec);
   if (code != TSDB_CODE_SUCCESS) {
@@ -2911,6 +2930,13 @@ static int32_t translateToIso8601(SFunctionNode* pFunc, char* pErrBuf, int32_t l
   return TSDB_CODE_SUCCESS;
 }
 
+static uint8_t timeInputPrecision(SFunctionNode* pFunc) {
+  SNode* input = nodesListGetNode(pFunc->pParameterList, 0);
+  SDataType* type = getSDataTypeFromNode(input);
+  return IS_TIMESTAMP_TYPE(type->type) ? type->precision
+                                       : pFunc->node.resType.precision;
+}
+
 static int32_t translateToUnixtimestamp(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
   FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
   SNode* pParam = nodesListGetNode(pFunc->pParameterList, 0);
@@ -2937,12 +2963,16 @@ static int32_t translateToUnixtimestamp(SFunctionNode* pFunc, char* pErrBuf, int
 
   // add database precision as param
   uint8_t dbPrec = pFunc->node.resType.precision;
+  // When returning TIMESTAMP (2nd arg == 1), string inputs are parsed at
+  // dbPrec while TIMESTAMP inputs pass through untouched at their own
+  // precision.
+  uint8_t resPrec = (resType == TSDB_DATA_TYPE_TIMESTAMP) ? timeInputPrecision(pFunc) : 0;
   int32_t code = addUint8Param(&pFunc->pParameterList, dbPrec);
   if (code != TSDB_CODE_SUCCESS) {
     return code;
   }
 
-  pFunc->node.resType = (SDataType){.bytes = tDataTypes[resType].bytes, .type = resType};
+  pFunc->node.resType = (SDataType){.bytes = tDataTypes[resType].bytes, .type = resType, .precision = resPrec};
   return TSDB_CODE_SUCCESS;
 }
 
@@ -3081,10 +3111,10 @@ static int32_t translateTimeTruncate(SFunctionNode* pFunc, char* pErrBuf, int32_
 static int32_t translateAddPrecOutBigint(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
   FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
 
-  // add database precision as param
-  uint8_t dbPrec = pFunc->node.resType.precision;
-
-  int32_t code = addUint8Param(&pFunc->pParameterList, dbPrec);
+  uint8_t precision = pFunc->funcType == FUNCTION_TYPE_TIMEDIFF
+                          ? pFunc->node.resType.precision
+                          : timeInputPrecision(pFunc);
+  int32_t code = addUint8Param(&pFunc->pParameterList, precision);
   if (code != TSDB_CODE_SUCCESS) {
     return code;
   }
@@ -3502,10 +3532,8 @@ static int32_t translateGreatestleast(SFunctionNode* pFunc, char* pErrBuf, int32
 static int32_t translateDate(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
   FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
 
-  // add database precision as param
-  uint8_t dbPrec = pFunc->node.resType.precision;
-
-  int32_t code = addUint8Param(&pFunc->pParameterList, dbPrec);
+  int32_t code = addUint8Param(&pFunc->pParameterList,
+                               timeInputPrecision(pFunc));
   if (code != TSDB_CODE_SUCCESS) {
     return code;
   }
@@ -9462,7 +9490,7 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
     .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_DATETIME_FUNC,
     .fqPushCap = 0x0,  // FQ_CAP_NONE
     .parameters = {.minParamNum = 2,
-                   .maxParamNum = 2,
+                   .maxParamNum = 3,
                    .paramInfoPattern = 1,
                    .inputParaInfo[0][0] = {.isLastParam = false,
                                            .startParam = 1,
@@ -9471,13 +9499,22 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
                                            .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
                                            .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
                                            .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
-                   .inputParaInfo[0][1] = {.isLastParam = true,
+                   .inputParaInfo[0][1] = {.isLastParam = false,
                                            .startParam = 2,
                                            .endParam = 2,
                                            .validDataType = FUNC_PARAM_SUPPORT_TINYINT_TYPE,
                                            .validNodeType = FUNC_PARAM_SUPPORT_VALUE_NODE,
                                            .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
                                            .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][2] = {
+                       .isLastParam = true,
+                       .startParam = 3,
+                       .endParam = 3,
+                       .validDataType = FUNC_PARAM_SUPPORT_BOOL_TYPE,
+                       .validNodeType = FUNC_PARAM_SUPPORT_VALUE_NODE,
+                       .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                       .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,
+                   },
                    .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_TIMESTAMP_TYPE}},
     .translateFunc = translateTimestampScale,
     .getEnvFunc   = NULL,
@@ -10624,6 +10661,24 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
     .initFunc = NULL,
     .sprocessFunc = binFunction,
     .finalizeFunc = NULL
+  },
+  {
+    .name = "__timestamp_join_key",
+    .type = FUNCTION_TYPE_TIMESTAMP_JOIN_KEY,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_DATETIME_FUNC,
+    .parameters = {
+      .minParamNum = 2, .maxParamNum = 2, .paramInfoPattern = 1,
+      .inputParaInfo[0][0] = {
+        .startParam = 1, .endParam = 1,
+        .validDataType = FUNC_PARAM_SUPPORT_TIMESTAMP_TYPE,
+        .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE},
+      .inputParaInfo[0][1] = {
+        .isLastParam = true, .startParam = 2, .endParam = 2,
+        .validDataType = FUNC_PARAM_SUPPORT_TINYINT_TYPE,
+        .validNodeType = FUNC_PARAM_SUPPORT_VALUE_NODE},
+      .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARB_TYPE}},
+    .translateFunc = translateTimestampJoinKey,
+    .sprocessFunc = timestampJoinKeyFunction,
   },
 };
 

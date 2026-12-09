@@ -375,6 +375,122 @@ TEST(testCase, replay_success_publishes_next_block_after_response_is_ready) {
   resetReplayTestState();
 }
 
+TEST(testCase, wal_poll_retries_from_requested_offset_after_block_failure) {
+  SSchema timestamp = {};
+  timestamp.colId = PRIMARYKEY_TIMESTAMP_COL_ID;
+  timestamp.type = TSDB_DATA_TYPE_TIMESTAMP;
+  timestamp.bytes = sizeof(int64_t);
+  SSchemaWrapper schema = {};
+  schema.nCols = 1;
+  schema.pSchema = &timestamp;
+  schemaReloadWrapper = &schema;
+
+  SColData column = {};
+  tColDataInit(&column, timestamp.colId, timestamp.type, 0);
+  SColVal value = {};
+  value.cid = timestamp.colId;
+  value.flag = CV_FLAG_VALUE;
+  value.value.type = timestamp.type;
+  value.value.val = 1000;
+  ASSERT_EQ(tColDataAppendValue(&column, &value), TSDB_CODE_SUCCESS);
+
+  SSubmitTbData table = {};
+  table.uid = 42;
+  table.sver = 1;
+  table.flags = SUBMIT_REQ_COLUMN_DATA_FORMAT;
+  table.aCol = taosArrayInit(1, sizeof(SColData));
+  ASSERT_NE(taosArrayPush(table.aCol, &column), nullptr);
+  SSubmitReq2 submit = {};
+  submit.aSubmitTbData = taosArrayInit(1, sizeof(SSubmitTbData));
+  ASSERT_NE(taosArrayPush(submit.aSubmitTbData, &table), nullptr);
+
+  int32_t len = 0;
+  int32_t code = 0;
+  tEncodeSize(tEncodeSubmitReq, &submit, len, code);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  std::vector<char> record(sizeof(SWalCkHead) + sizeof(SSubmitReq2Msg) + len);
+  auto* head = reinterpret_cast<SWalCkHead*>(record.data());
+  head->head.bodyLen = sizeof(SSubmitReq2Msg) + len;
+  head->head.msgType = TDMT_VND_SUBMIT;
+  SEncoder encoder = {};
+  auto* payload = reinterpret_cast<uint8_t*>(head->head.body);
+  tEncoderInit(&encoder, payload + sizeof(SSubmitReq2Msg), len);
+  ASSERT_EQ(tEncodeSubmitReq(&encoder, &submit), TSDB_CODE_SUCCESS);
+  tEncoderClear(&encoder);
+  tDestroySubmitReq(&submit, TSDB_MSG_FLG_ENCODE);
+
+  SWal wal = {};
+  ASSERT_EQ(taosThreadRwlockInit(&wal.mutex, nullptr), TSDB_CODE_SUCCESS);
+  wal.vers.firstVer = 1;
+  wal.vers.lastVer = 1;
+  wal.vers.commitVer = 1;
+  wal.vers.appliedVer = 1;
+  SWalReader walReader = {};
+  walReader.pWal = &wal;
+  walReader.pHead = head;
+  SVnode vnode = {};
+  STQ queue = {};
+  queue.pVnode = &vnode;
+  STqReader reader = {};
+  reader.pVnode = &vnode;
+  reader.pWalReader = &walReader;
+  STqHandle handle = {};
+  handle.pWalReader = &walReader;
+  handle.execHandle.pTqReader = &reader;
+  handle.execHandle.subType = TOPIC_SUB_TYPE__DB;
+  handle.fetchMeta = ONLY_DATA;
+
+  Stub stub;
+  stub.set(walFetchHead, +[](SWalReader* walReader, int64_t version) {
+    EXPECT_EQ(version, 1);
+    walReader->pHead->head.version = version;
+    return TSDB_CODE_SUCCESS;
+  });
+  stub.set(walFetchBody, +[](SWalReader*) { return TSDB_CODE_SUCCESS; });
+  stub.set(metaReaderDoInit, +[](SMetaReader*, SMeta*, int32_t, int64_t) {});
+  stub.set(metaReaderClear, +[](SMetaReader*) {});
+  stub.set(metaReaderGetTableEntryByUidCache,
+           +[](SMetaReader* reader, tb_uid_t) {
+             reader->me.name = const_cast<char*>("t");
+             return TSDB_CODE_SUCCESS;
+           });
+  stub.set(metaGetTableSchema,
+           +[](SMeta*, tb_uid_t, int32_t, int, SExtSchema**, int8_t, bool) {
+             return tCloneSSchemaWrapper(schemaReloadWrapper);
+           });
+  stub.set(blockEncode, +[](const SSDataBlock*, char*, size_t, int32_t) {
+    terrno = TSDB_CODE_OUT_OF_MEMORY;
+    return TSDB_CODE_OUT_OF_MEMORY;
+  });
+  static int32_t responses = 0;
+  responses = 0;
+  stub.set(tqSendDataRsp,
+           +[](STqHandle*, const SRpcMsg*, const SMqPollReq*, SMqDataRsp* rsp,
+               int32_t, int32_t) {
+             ++responses;
+             EXPECT_EQ(rsp->blockNum, 1);
+             EXPECT_EQ(rsp->rspOffset.version, 2);
+             return TSDB_CODE_SUCCESS;
+           });
+  SMqPollReq request = {};
+  request.reqOffset.type = TMQ_OFFSET__LOG;
+  request.reqOffset.version = 1;
+  request.minPollRows = 1;
+  SRpcMsg message = {};
+
+  EXPECT_EQ(tqExtractDataForMq(&queue, &handle, &request, &message),
+            TSDB_CODE_OUT_OF_MEMORY);
+  EXPECT_EQ(responses, 0);
+  stub.reset(blockEncode);
+  EXPECT_EQ(tqExtractDataForMq(&queue, &handle, &request, &message),
+            TSDB_CODE_SUCCESS);
+  EXPECT_EQ(responses, 1);
+
+  tDeleteSchemaWrapper(reader.pSchemaWrapper);
+  (void)taosThreadRwlockDestroy(&wal.mutex);
+  resetSchemaReloadTestState();
+}
+
 TEST(testCase, schema_reload_failure_keeps_previous_reader_cache) {
   resetSchemaReloadTestState();
   SWal wal = {};

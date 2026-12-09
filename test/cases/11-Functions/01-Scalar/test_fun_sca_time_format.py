@@ -410,6 +410,63 @@ class TestFunScaTimeFormat:
         tdSql.checkEqual(tdSql.queryResult[0][0], 0)
 
 
+    def timestamp_precision_compare_and_return_type(self):
+        cases = [
+            ("us", "2024-01-01 00:00:00.123456"),
+            ("ns", "2024-01-01 00:00:00.123456789"),
+        ]
+        for prec, literal in cases:
+            db = f"{self.dbname}_prec_{prec}"
+            tdSql.execute(f"drop database if exists {db}")
+            tdSql.execute(f"create database {db} precision '{prec}'")
+            tdSql.execute(f"use {db}")
+            tdSql.execute(f"create table {db}.t (ts timestamp, v int)")
+            tdSql.execute(f"insert into {db}.t values ('{literal}', 1)")
+
+            # Implicit BIGINT -> TIMESTAMP comparison in WHERE (both operand orders).
+            tdSql.query(f"select count(*) from {db}.t where to_unixtimestamp('2023-01-01 00:00:00.000') < now")
+            tdSql.checkData(0, 0, 1)
+            tdSql.query(f"select count(*) from {db}.t where now > to_unixtimestamp('2023-01-01 00:00:00.000')")
+            tdSql.checkData(0, 0, 1)
+            tdSql.query(f"select count(*) from {db}.t where to_unixtimestamp('2023-01-01 00:00:00.000') > now")
+            tdSql.checkRows(0)
+            tdSql.query(f"select count(*) from {db}.t where now < to_unixtimestamp('2023-01-01 00:00:00.000')")
+            tdSql.checkRows(0)
+            tdSql.query(f"select count(*) from {db}.t where to_unixtimestamp('2024-01-01 00:00:00.000') < now + 1y")
+            tdSql.checkData(0, 0, 1)
+            tdSql.query(f"select count(*) from {db}.t where now + 1y > to_unixtimestamp('2024-01-01 00:00:00.000')")
+            tdSql.checkData(0, 0, 1)
+
+            # Both implicit BIGINT and explicit TIMESTAMP (arg2=1) preserve sub-ms precision.
+            tdSql.query(
+                f"select "
+                f"to_unixtimestamp(ts, 1) = ts, ts = to_unixtimestamp(ts, 1), "
+                f"to_unixtimestamp('{literal}', 1) = ts, ts = to_unixtimestamp('{literal}', 1), "
+                f"to_unixtimestamp(ts) = ts, ts = to_unixtimestamp(ts), "
+                f"to_unixtimestamp('{literal}') = ts, ts = to_unixtimestamp('{literal}') "
+                f"from {db}.t"
+            )
+            tdSql.checkRows(1)
+            for col_idx in range(8):
+                tdSql.checkEqual(tdSql.queryResult[0][col_idx], True)
+
+            tdSql.query(
+                f"select ts, to_unixtimestamp(ts, 1), to_unixtimestamp('{literal}', 1), "
+                f"cast(ts as bigint), cast(to_unixtimestamp(ts, 1) as bigint), "
+                f"cast(to_unixtimestamp('{literal}', 1) as bigint) "
+                f"from {db}.t"
+            )
+            tdSql.checkRows(1)
+            row = tdSql.queryResult[0]
+            assert row[0] is not None
+            tdSql.checkEqual(row[1], row[0])
+            tdSql.checkEqual(row[2], row[0])
+            tdSql.checkEqual(row[4], row[3])
+            tdSql.checkEqual(row[5], row[3])
+
+            tdSql.execute(f"drop database {db}")
+
+
     def test_fun_sca_to_unixtimestamp(self):
         """ Fun: to_unixtimestamp()
 
@@ -418,6 +475,7 @@ class TestFunScaTimeFormat:
         3. Query from different time zone string
         4. Query Error timestamp format string
         5. Verify statement time constants with default and explicit return types
+        6. Verify us/ns precision preservation for implicit comparisons and explicit timestamp returns
         
         Since: v3.0.0.0
 
@@ -435,6 +493,7 @@ class TestFunScaTimeFormat:
         self.timestamp_change_check_stb()
         self.timestamp_change_return_type()
         self.timestamp_extended_timezone()
+        self.timestamp_precision_compare_and_return_type()
 
 
     def check_ms_timestamp(self,unit,date_time, ignore_tz):

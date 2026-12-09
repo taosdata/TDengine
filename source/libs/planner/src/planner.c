@@ -1109,6 +1109,10 @@ static int32_t planCreateAllLogicPlans(SPlanContext* pRootCxt, SPlanSubqueryStat
     if (TSDB_CODE_SUCCESS == code) {
       code = planCreateLogicForUnit(pUnit);
     }
+    // Column collection can allocate or replace the inherited list.
+    pRootCxt->streamCxt.triggerScanList =
+        pUnit->pCtx->streamCxt.triggerScanList;
+    pUnit->pCtx->streamCxt.triggerScanList = NULL;
     if (TSDB_CODE_SUCCESS != code) {
       planDestroyQueryUnit(pUnit, false);
       taosMemoryFree(pUnit);
@@ -2151,6 +2155,42 @@ static int32_t planDecorrelateQueryUnits(SPlanContext* ctx, SPlanSubqueryState* 
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t createAndOptimizeLogicPlans(SPlanContext* pCxt,
+                                           SPlanSubqueryState** ppState) {
+  pCxt->splitScan = hasSplitScanHint(pCxt->pAstRoot);
+  PLAN_ERR_RET(planCreateSubqueryState(pCxt, ppState));
+  SPlanSubqueryState* pState = *ppState;
+  PLAN_ERR_RET(planCollectCorrelationCalls(pState));
+  pState->concurrentSubqueries = !pCxt->topicQuery && !pCxt->rSmaQuery &&
+      !pCxt->streamCxt.isCalc && !pCxt->streamCxt.isTrigger &&
+      !pCxt->streamCxt.isVtableCalc;
+  PLAN_ERR_RET(planCollectSharedSubqueries(pCxt, pState));
+
+  // Create logic plans for the root and all global subqueries.
+  PLAN_ERR_RET(planCreateAllLogicPlans(pCxt, pState));
+  PLAN_ERR_RET(planDecorrelateQueryUnits(pCxt, pState));
+  // Optimize the root first, then the subqueries that have not been absorbed.
+  return planOptimizeAllLogicPlans(pState);
+}
+
+int32_t qValidateWindowJoinOffsets(const SPlanContext* pCxt,
+                                   const SNode* pRoot) {
+  // Planning may rewrite the AST and populate stream outputs.
+  SPlanContext plan = *pCxt;
+  plan.pAstRoot = NULL;
+  plan.streamCxt.calcScanPlanArray = NULL;
+  plan.streamCxt.triggerScanList = NULL;
+  int32_t code = nodesCloneNode(pRoot, &plan.pAstRoot);
+  if (code != TSDB_CODE_SUCCESS) return code;
+
+  SPlanSubqueryState* pState = NULL;
+  code = createAndOptimizeLogicPlans(&plan, &pState);
+  planDestroySubqueryState(pState, false);
+  nodesDestroyList(plan.streamCxt.triggerScanList);
+  nodesDestroyNode(plan.pAstRoot);
+  return code;
+}
+
 int32_t qCreateQueryPlan(SPlanContext* pCxt, SQueryPlan** pPlan, SArray* pExecNodeList) {
   SPlanSubqueryState* pState = NULL;
   int32_t             code = TSDB_CODE_SUCCESS;
@@ -2163,19 +2203,7 @@ int32_t qCreateQueryPlan(SPlanContext* pCxt, SQueryPlan** pPlan, SArray* pExecNo
             pCxt->queryId, pCxt->allocatorId, pCxt->pAstRoot ? (int)nodeType(pCxt->pAstRoot) : -1, pCxt->subqueryIndex);
 
   TAOS_CHECK_EXIT(nodesAcquireAllocator(pCxt->allocatorId));
-  pCxt->splitScan = hasSplitScanHint(pCxt->pAstRoot);
-  TAOS_CHECK_EXIT(planCreateSubqueryState(pCxt, &pState));
-  TAOS_CHECK_EXIT(planCollectCorrelationCalls(pState));
-  pState->concurrentSubqueries = !pCxt->topicQuery && !pCxt->rSmaQuery &&
-      !pCxt->streamCxt.isCalc && !pCxt->streamCxt.isTrigger && !pCxt->streamCxt.isVtableCalc;
-  TAOS_CHECK_EXIT(planCollectSharedSubqueries(pCxt, pState));
-
-  // Stage 1: create logic plans for root + all global subqueries.
-  TAOS_CHECK_EXIT(planCreateAllLogicPlans(pCxt, pState));
-  TAOS_CHECK_EXIT(planDecorrelateQueryUnits(pCxt, pState));
-
-  // Stage 2: optimize root first, then subqueries in global order, skipping absorbed ones.
-  TAOS_CHECK_EXIT(planOptimizeAllLogicPlans(pState));
+  TAOS_CHECK_EXIT(createAndOptimizeLogicPlans(pCxt, &pState));
 
   // Stage 3: remove pushed-down subqueries, renumber surviving subqueries, and attach render logic.
   TAOS_CHECK_EXIT(planReorderAllSubqueries(pState, &pOldToNew, &retainedSubQueries));

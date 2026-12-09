@@ -2428,6 +2428,66 @@ TEST_F(ParserSelectTest, nestedJoinDirectInputs) {
       "WINDOW_OFFSET(-1s, 1s)");
 }
 
+TEST_F(ParserSelectDdlTest, explainUsesColumnTimestampPrecision) {
+  useDb("root", "test");
+  g_mockCatalogService
+      ->createTableBuilder("testus", "t_nano_explain", TSDB_NORMAL_TABLE, 2)
+      .setPrecision(TSDB_TIME_PRECISION_NANO)
+      .setVgid(1)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .done();
+  const std::string sql =
+      "SELECT a.ts, b.ts FROM t1 a LEFT WINDOW JOIN testus.t_nano_explain b "
+      "WINDOW_OFFSET(-1s, 1s)";
+  setCheckDdlFunc([](const SQuery* query, ParserStage stage) {
+    if (stage != PARSER_STAGE_TRANSLATE) return;
+    const SNode* root = query->pRoot;
+    if (nodeType(root) == QUERY_NODE_EXPLAIN_STMT) {
+      root = reinterpret_cast<const SExplainStmt*>(root)->pQuery;
+    }
+    ASSERT_EQ(nodeType(root), QUERY_NODE_SELECT_STMT);
+    const auto* select = reinterpret_cast<const SSelectStmt*>(root);
+    const SNode* field = nodesListGetNode(select->pProjectionList, 1);
+    ASSERT_NE(field, nullptr);
+    const auto* expr = reinterpret_cast<const SExprNode*>(field);
+    EXPECT_EQ(expr->resType.precision, TSDB_TIME_PRECISION_NANO);
+  });
+  run(sql);
+  run("EXPLAIN " + sql);
+  run("EXPLAIN ANALYZE " + sql);
+}
+
+TEST_F(ParserSelectDdlTest, timestampSetMembershipSortUsesEncodedColumn) {
+  useDb("root", "test");
+  g_mockCatalogService
+      ->createTableBuilder("testus", "t_nano_membership", TSDB_NORMAL_TABLE, 2)
+      .setPrecision(TSDB_TIME_PRECISION_NANO)
+      .setVgid(1)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .done();
+  setCheckDdlFunc([](const SQuery* query, ParserStage stage) {
+    if (stage != PARSER_STAGE_TRANSLATE) return;
+    ASSERT_EQ(nodeType(query->pRoot), QUERY_NODE_SELECT_STMT);
+    const auto* select = reinterpret_cast<const SSelectStmt*>(query->pRoot);
+    const SNode* inner = nodesListGetNode(select->pSubQueries, 0);
+    ASSERT_NE(inner, nullptr);
+    ASSERT_EQ(nodeType(inner), QUERY_NODE_SET_OPERATOR);
+    const auto* set = reinterpret_cast<const SSetOperator*>(inner);
+    const auto* order = reinterpret_cast<const SOrderByExprNode*>(
+        nodesListGetNode(set->pOrderByList, 0));
+    ASSERT_NE(order, nullptr);
+    ASSERT_NE(order->pExpr, nullptr);
+    ASSERT_EQ(nodeType(order->pExpr), QUERY_NODE_COLUMN);
+    const auto* key = reinterpret_cast<const SColumnNode*>(order->pExpr);
+    EXPECT_EQ(key->node.resType.type, TSDB_DATA_TYPE_VARBINARY);
+    EXPECT_FALSE(key->isPrimTs);
+    EXPECT_EQ(set->timeLineResMode, TIME_LINE_NONE);
+  });
+  run("SELECT ts IN (SELECT ts FROM t1 UNION ALL "
+      "SELECT ts FROM testus.t_nano_membership ORDER BY ts DESC LIMIT 1) "
+      "FROM t1");
+}
+
 // The planner checks precision and offset units after choosing the JOIN
 // input's effective time column, which can differ from subtree precision.
 TEST_F(ParserSelectTest, windowJoinOverJoinInputDefersTimeChecks) {

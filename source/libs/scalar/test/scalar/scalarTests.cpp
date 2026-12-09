@@ -83,6 +83,27 @@ SColumnInfo createColumnInfo(int32_t colId, int32_t type, int32_t bytes) {
   return info;
 }
 
+TEST(ScalarTimestampJoinKey, RequiresOneNonNullPrecision) {
+  auto ts = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 0);
+  auto prec = createColumnInfoData(TSDB_DATA_TYPE_TINYINT, sizeof(int8_t), 1);
+  SColumnInfoData result = {};
+  SScalarParam input[2] = {}, output = {};
+  input[0].columnData = &ts;
+  input[1].columnData = &prec;
+  output.columnData = &result;
+  char bitmap = 0;
+  char value = TSDB_TIME_PRECISION_MILLI;
+  prec.nullbitmap = &bitmap;
+  prec.pData = &value;
+
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA,
+            timestampJoinKeyFunction(input, 2, &output));
+  input[1].numOfRows = 1;
+  colDataSetNULL(&prec, 0);
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA,
+            timestampJoinKeyFunction(input, 2, &output));
+}
+
 int64_t scltLeftV = 21, scltRightV = 10;
 double  scltLeftVd = 21.0, scltRightVd = 10.0;
 
@@ -9121,4 +9142,162 @@ TEST(ScalarFunctionTest, stringBoundariesUseConnectionCharset) {
     taosMemoryFree(param.columnData);
   }
   colDataDestroy(&column);
+}
+
+TEST(ScalarCompareTest, ImplicitTimestampConversionAdoptsPeerPrecision) {
+  struct PrecisionCase {
+    uint8_t     precision;
+    int64_t     earlier;
+    int64_t     target;
+    const char *literal;
+  };
+  const PrecisionCase cases[] = {
+      {TSDB_TIME_PRECISION_MILLI, 1672531200000LL, 1704067200123LL, "2024-01-01 00:00:00.123Z"},
+      {TSDB_TIME_PRECISION_MICRO, 1672531200000000LL, 1704067200123456LL, "2024-01-01 00:00:00.123456Z"},
+      {TSDB_TIME_PRECISION_NANO, 1672531200000000000LL, 1704067200123456789LL, "2024-01-01 00:00:00.123456789Z"},
+  };
+
+  for (size_t idx = 0; idx < sizeof(cases) / sizeof(cases[0]); ++idx) {
+    const PrecisionCase &tc = cases[idx];
+    SColumnInfoData tsCol = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 0);
+    tsCol.info.precision = tc.precision;
+    SColumnInfoData intCol = createColumnInfoData(TSDB_DATA_TYPE_BIGINT, sizeof(int64_t), 1);
+    SColumnInfoData strCol = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 64, 2);
+    SColumnInfoData resultCol = createColumnInfoData(TSDB_DATA_TYPE_BOOL, sizeof(bool), 3);
+
+    ASSERT_EQ(colInfoDataEnsureCapacity(&tsCol, 1, true), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(colInfoDataEnsureCapacity(&intCol, 1, true), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(colInfoDataEnsureCapacity(&strCol, 1, true), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(colInfoDataEnsureCapacity(&resultCol, 1, true), TSDB_CODE_SUCCESS);
+    tsCol.hasNull = intCol.hasNull = strCol.hasNull = false;
+
+    ASSERT_EQ(colDataSetVal(&tsCol, 0, reinterpret_cast<const char *>(&tc.target), false), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(colDataSetVal(&intCol, 0, reinterpret_cast<const char *>(&tc.earlier), false), TSDB_CODE_SUCCESS);
+
+    char varBuf[VARSTR_HEADER_SIZE + 64] = {};
+    int32_t litLen = (int32_t)strlen(tc.literal);
+    varDataSetLen(varBuf, litLen);
+    memcpy(varDataVal(varBuf), tc.literal, litLen);
+    ASSERT_EQ(colDataSetVal(&strCol, 0, varBuf, false), TSDB_CODE_SUCCESS);
+
+    SScalarParam tsParam = {}, intParam = {}, strParam = {}, output = {};
+    tsParam.columnData = &tsCol;
+    tsParam.numOfRows = 1;
+    intParam.columnData = &intCol;
+    intParam.numOfRows = 1;
+    strParam.columnData = &strCol;
+    strParam.numOfRows = 1;
+    output.columnData = &resultCol;
+
+    // BIGINT < TIMESTAMP and swapped TIMESTAMP > BIGINT (original CI failure shape).
+    output.numOfQualified = 0;
+    ASSERT_EQ(vectorCompareImpl(&intParam, &tsParam, &output, -1, -1, OP_TYPE_LOWER_THAN), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(*colDataGetData(&resultCol, 0), 1);
+
+    output.numOfQualified = 0;
+    ASSERT_EQ(vectorCompareImpl(&tsParam, &intParam, &output, -1, -1, OP_TYPE_GREATER_THAN), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(*colDataGetData(&resultCol, 0), 1);
+
+    // BIGINT == TIMESTAMP and swapped TIMESTAMP == BIGINT.
+    ASSERT_EQ(colDataSetVal(&intCol, 0, reinterpret_cast<const char *>(&tc.target), false), TSDB_CODE_SUCCESS);
+    output.numOfQualified = 0;
+    ASSERT_EQ(vectorCompareImpl(&intParam, &tsParam, &output, -1, -1, OP_TYPE_EQUAL), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(*colDataGetData(&resultCol, 0), 1);
+
+    output.numOfQualified = 0;
+    ASSERT_EQ(vectorCompareImpl(&tsParam, &intParam, &output, -1, -1, OP_TYPE_EQUAL), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(*colDataGetData(&resultCol, 0), 1);
+
+    // VARCHAR == TIMESTAMP and swapped TIMESTAMP == VARCHAR preserve sub-ms precision.
+    output.numOfQualified = 0;
+    ASSERT_EQ(vectorCompareImpl(&strParam, &tsParam, &output, -1, -1, OP_TYPE_EQUAL), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(*colDataGetData(&resultCol, 0), 1);
+
+    output.numOfQualified = 0;
+    ASSERT_EQ(vectorCompareImpl(&tsParam, &strParam, &output, -1, -1, OP_TYPE_EQUAL), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(*colDataGetData(&resultCol, 0), 1);
+
+    colDataDestroy(&tsCol);
+    colDataDestroy(&intCol);
+    colDataDestroy(&strCol);
+    colDataDestroy(&resultCol);
+  }
+
+  // Two TIMESTAMP operands with different precisions still keep cross-precision comparison.
+  SColumnInfoData msCol = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 0);
+  msCol.info.precision = TSDB_TIME_PRECISION_MILLI;
+  SColumnInfoData usCol = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 1);
+  usCol.info.precision = TSDB_TIME_PRECISION_MICRO;
+  SColumnInfoData resultCol = createColumnInfoData(TSDB_DATA_TYPE_BOOL, sizeof(bool), 2);
+  ASSERT_EQ(colInfoDataEnsureCapacity(&msCol, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colInfoDataEnsureCapacity(&usCol, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colInfoDataEnsureCapacity(&resultCol, 1, true), TSDB_CODE_SUCCESS);
+  msCol.hasNull = usCol.hasNull = false;
+
+  int64_t msVal = 1704067200000LL;
+  int64_t usVal = 1704067200000000LL;
+  ASSERT_EQ(colDataSetVal(&msCol, 0, reinterpret_cast<const char *>(&msVal), false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataSetVal(&usCol, 0, reinterpret_cast<const char *>(&usVal), false), TSDB_CODE_SUCCESS);
+
+  SScalarParam msParam = {}, usParam = {}, output = {};
+  msParam.columnData = &msCol;
+  msParam.numOfRows = 1;
+  usParam.columnData = &usCol;
+  usParam.numOfRows = 1;
+  output.columnData = &resultCol;
+
+  ASSERT_EQ(vectorCompareImpl(&msParam, &usParam, &output, -1, -1, OP_TYPE_EQUAL), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(*colDataGetData(&resultCol, 0), 1);
+
+  colDataDestroy(&msCol);
+  colDataDestroy(&usCol);
+  colDataDestroy(&resultCol);
+}
+
+TEST(ScalarFunctionTest, GreatestLeastImplicitTimestampAdoptsOutputPrecision) {
+  SColumnInfoData tsCol = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 0);
+  tsCol.info.precision = TSDB_TIME_PRECISION_MICRO;
+  SColumnInfoData strCol = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 64, 1);
+  SColumnInfoData flagCol = createColumnInfoData(TSDB_DATA_TYPE_UTINYINT, sizeof(uint8_t), 2);
+  SColumnInfoData outCol = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 3);
+  outCol.info.precision = TSDB_TIME_PRECISION_MICRO;
+
+  ASSERT_EQ(colInfoDataEnsureCapacity(&tsCol, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colInfoDataEnsureCapacity(&strCol, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colInfoDataEnsureCapacity(&flagCol, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colInfoDataEnsureCapacity(&outCol, 1, true), TSDB_CODE_SUCCESS);
+
+  int64_t tsVal = 1704067200123000LL;
+  uint8_t ignoreNull = 0;
+  const char *lit = "2024-01-01 00:00:00.123456Z";
+  char varBuf[VARSTR_HEADER_SIZE + 64] = {};
+  int32_t litLen = (int32_t)strlen(lit);
+  varDataSetLen(varBuf, litLen);
+  memcpy(varDataVal(varBuf), lit, litLen);
+
+  ASSERT_EQ(colDataSetVal(&tsCol, 0, reinterpret_cast<const char *>(&tsVal), false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataSetVal(&strCol, 0, varBuf, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataSetVal(&flagCol, 0, reinterpret_cast<const char *>(&ignoreNull), false), TSDB_CODE_SUCCESS);
+
+  SScalarParam inputs[3] = {};
+  inputs[0].columnData = &tsCol;
+  inputs[0].numOfRows = 1;
+  inputs[1].columnData = &strCol;
+  inputs[1].numOfRows = 1;
+  inputs[2].columnData = &flagCol;
+  inputs[2].numOfRows = 1;
+
+  SScalarParam output = {};
+  output.columnData = &outCol;
+
+  ASSERT_EQ(greatestFunction(inputs, 3, &output), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(*(int64_t *)colDataGetData(&outCol, 0), 1704067200123456LL);
+
+  ASSERT_EQ(leastFunction(inputs, 3, &output), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(*(int64_t *)colDataGetData(&outCol, 0), tsVal);
+
+  colDataDestroy(&tsCol);
+  colDataDestroy(&strCol);
+  colDataDestroy(&flagCol);
+  colDataDestroy(&outCol);
 }

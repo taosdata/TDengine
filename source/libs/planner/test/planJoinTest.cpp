@@ -1218,17 +1218,24 @@ TEST_F(PlanJoinTest, temporalJoinFederatedPrecision) {
     if (optimized) return;
     auto* join = findNode(root, QUERY_NODE_LOGIC_PLAN_JOIN);
     ASSERT_NE(join, nullptr);
-    auto* condition = (SOperatorNode*)((SJoinLogicNode*)join)->addPrimEqCond;
+    auto* temporal = (const SJoinLogicNode*)join;
+    auto* condition = (const SOperatorNode*)temporal->addPrimEqCond;
     ASSERT_NE(condition, nullptr);
-    if (((SJoinLogicNode*)join)->subType == JOIN_STYPE_WIN) {
-      ASSERT_EQ(nodeType(condition->pLeft), QUERY_NODE_FUNCTION);
-      EXPECT_STREQ(((SFunctionNode*)condition->pLeft)->functionName, "__timestamp_scale");
-    } else {
-      ASSERT_EQ(nodeType(condition->pLeft), QUERY_NODE_COLUMN);
-      EXPECT_EQ(((SExprNode*)condition->pLeft)->resType.precision, TSDB_TIME_PRECISION_MILLI);
+    ASSERT_EQ(nodeType(condition->pLeft), QUERY_NODE_COLUMN);
+    EXPECT_EQ(((const SExprNode*)condition->pLeft)->resType.precision,
+              TSDB_TIME_PRECISION_MILLI);
+    if (IS_WINDOW_JOIN(temporal->subType)) {
+      auto* offset = (const SWindowOffsetNode*)temporal->pWindowOffset;
+      ASSERT_NE(offset, nullptr);
+      for (auto* bound : {offset->pStartOffset, offset->pEndOffset}) {
+        ASSERT_EQ(nodeType(bound), QUERY_NODE_VALUE);
+        EXPECT_EQ(((const SValueNode*)bound)->node.resType.precision,
+                  TSDB_TIME_PRECISION_MICRO);
+      }
     }
     ASSERT_EQ(nodeType(condition->pRight), QUERY_NODE_COLUMN);
-    EXPECT_EQ(((SExprNode*)condition->pRight)->resType.precision, TSDB_TIME_PRECISION_MICRO);
+    EXPECT_EQ(((const SExprNode*)condition->pRight)->resType.precision,
+              TSDB_TIME_PRECISION_MICRO);
     auto* left = (SLogicNode*)nodesListGetNode(join->pChildren, 0);
     ASSERT_EQ(nodeType(left), QUERY_NODE_LOGIC_PLAN_SCAN);
     EXPECT_EQ(left->pConditions, nullptr);
@@ -1274,11 +1281,13 @@ TEST_F(PlanJoinTest, temporalJoinFederatedPrecision) {
     auto* condition = (const SOperatorNode*)(
         (const SJoinLogicNode*)join)->addPrimEqCond;
     ASSERT_NE(condition, nullptr);
-    ASSERT_EQ(QUERY_NODE_FUNCTION, nodeType(condition->pLeft));
-    auto* scale = (const SFunctionNode*)condition->pLeft;
-    EXPECT_EQ(FUNCTION_TYPE_TIMESTAMP_SCALE, scale->funcType);
-    EXPECT_EQ(QUERY_NODE_OPERATOR,
-              nodeType(nodesListGetNode(scale->pParameterList, 0)));
+    ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(condition->pLeft));
+    auto* key = (const SOperatorNode*)condition->pLeft;
+    EXPECT_EQ(OP_TYPE_ADD, key->opType);
+    EXPECT_EQ(TSDB_TIME_PRECISION_MILLI, key->node.resType.precision);
+    ASSERT_EQ(QUERY_NODE_COLUMN, nodeType(condition->pRight));
+    EXPECT_EQ(TSDB_TIME_PRECISION_MICRO,
+              ((const SExprNode*)condition->pRight)->resType.precision);
   });
   setPhysiPlanCheck([](const SQueryPlan* pPlan) {
     bool found = false;
@@ -1323,6 +1332,55 @@ TEST_F(PlanJoinTest, federatedFloatingJoinRetainsOnOnlyColumn) {
   }
 }
 #endif
+
+TEST_F(PlanJoinTest, mixedPrecisionFederatedJoinAlgorithms) {
+#ifndef TD_ENTERPRISE
+  GTEST_SKIP() << "Federated query requires TD_ENTERPRISE";
+#else
+  struct RestoreFlag {
+    bool value;
+    ~RestoreFlag() { tsFederatedQueryEnable = value; }
+  } restore{tsFederatedQueryEnable};
+  tsFederatedQueryEnable = true;
+  useDb("root", "test");
+  for (bool nano : {false, true}) {
+    string name = nano ? "join_ns" : "join_us";
+    auto source = nano ? EXT_SOURCE_INFLUXDB : EXT_SOURCE_MYSQL;
+    g_mockCatalogService->createExtSource(name, source, "127.0.0.1", 1, "user",
+                                          "db", "");
+    vector<MockCatalogService::MockExtColDef> columns = {
+        {"ts", TSDB_DATA_TYPE_TIMESTAMP, true, false, false,
+         nano ? "Timestamp" : "datetime"},
+        {"region", TSDB_DATA_TYPE_INT, false, true, false,
+         nano ? "Int32" : "int"},
+        {"voltage", TSDB_DATA_TYPE_DOUBLE, false, true, false,
+         nano ? "Float64" : "double"},
+        {"current", TSDB_DATA_TYPE_DOUBLE, false, true, false,
+         nano ? "Float64" : "double"}};
+    auto precision =
+        nano ? TSDB_TIME_PRECISION_NANO : TSDB_TIME_PRECISION_MICRO;
+    g_mockCatalogService->createExtTable(name, "", "", "sensor", columns,
+                                         precision);
+  }
+  for (string left : {"join_ns", "join_us"}) {
+    string right = left == "join_ns" ? "join_us" : "join_ns";
+    string from = " FROM " + left + ".sensor m JOIN " + right +
+                  ".sensor p ON m.ts = p.ts AND m.region = p.region";
+    for (string sql : {"SELECT m.ts, m.voltage, p.current" + from,
+                       "SELECT abs(m.voltage - 220.0), p.current" + from,
+                       "SELECT csum(m.voltage), p.current" + from,
+                       "SELECT m.voltage, p.current" + from +
+                           " WHERE m.voltage > 219.0 AND p.current > 1.0"}) {
+      SCOPED_TRACE(sql);
+      run(sql);
+      EXPECT_EQ(1, countPlanNode("PhysiHashJoin"));
+      sql.insert(sizeof("SELECT ") - 1, "/*+ MERGE_JOIN() */ ");
+      run(sql);
+      EXPECT_EQ(1, countPlanNode("PhysiMergeJoin"));
+    }
+  }
+#endif
+}
 
 TEST_F(PlanJoinTest, temporalJoinFederatedFilteredOrder) {
 #ifndef TD_ENTERPRISE
@@ -4393,9 +4451,6 @@ TEST_F(PlanJoinTest, nestedTemporalValidatesSelectedPrecision) {
       .done();
   const vector<pair<string, int32_t>> invalid = {
       {"SELECT a.c1 FROM st1s1 a LEFT WINDOW JOIN "
-       "(testus.nested_nano b JOIN testus.nested_nano c ON b.ts = c.ts) "
-       "WINDOW_OFFSET(-1s, 1s)", TSDB_CODE_PAR_NOT_SUPPORT_JOIN},
-      {"SELECT a.c1 FROM st1s1 a LEFT WINDOW JOIN "
        "(st1s2 b JOIN st1s3 c ON b.ts = c.ts) WINDOW_OFFSET(-1u, 1u)",
        TSDB_CODE_PAR_INVALID_WIN_OFFSET_UNIT},
       {"SELECT a.c1 FROM (st1s1 a JOIN st1s2 b ON a.ts = b.ts) "
@@ -4414,6 +4469,9 @@ TEST_F(PlanJoinTest, nestedTemporalValidatesSelectedPrecision) {
   setPhysiPlanCheck([](const SQueryPlan* pPlan) {
     expectPhysiJoinDirectChildContract(pPlan);
   });
+  run("SELECT a.c1 FROM st1s1 a LEFT WINDOW JOIN "
+      "(testus.nested_nano b JOIN testus.nested_nano c ON b.ts = c.ts) "
+      "WINDOW_OFFSET(-1b, 1b)");
   run("SELECT a.c1 FROM st1s1 a LEFT ASOF JOIN "
       "(testus.nested_nano b JOIN testus.nested_nano c ON b.ts = c.ts)");
 }

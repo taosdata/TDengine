@@ -412,6 +412,7 @@ STypeMod typeGetTypeMod(uint8_t type, uint8_t prec, uint8_t scale, int32_t bytes
 STypeMod typeGetTypeModFromDataType(const SDataType *pDataType);
 uint8_t  decimalTypeFromPrecision(uint8_t precision);
 STypeMod decimalCalcTypeMod(uint8_t prec, uint8_t scale);
+STypeMod calcTypeMod(const SDataType* pType);
 void     decimalFromTypeMod(STypeMod typeMod, uint8_t *precision, uint8_t *scale);
 // pType->type should has been set
 void    fillTypeFromTypeMod(SDataType *pType, STypeMod mod);

@@ -243,6 +243,16 @@ uint8_t decimalTypeFromPrecision(uint8_t precision) {
 
 STypeMod decimalCalcTypeMod(uint8_t prec, uint8_t scale) { return ((STypeMod)prec << 8) + scale; }
 
+STypeMod calcTypeMod(const SDataType* pType) {
+  if (IS_DECIMAL_TYPE(pType->type)) {
+    return decimalCalcTypeMod(pType->precision, pType->scale);
+  }
+  if (pType->type == TSDB_DATA_TYPE_TIMESTAMP) {
+    return (STypeMod)pType->precision;
+  }
+  return 0;
+}
+
 void decimalFromTypeMod(STypeMod typeMod, uint8_t *precision, uint8_t *scale) {
   if (precision) *precision = (uint8_t)((typeMod >> 8) & 0xFF);
   if (scale) *scale = (uint8_t)(typeMod & 0xFF);

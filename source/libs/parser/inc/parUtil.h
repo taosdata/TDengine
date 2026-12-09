@@ -121,6 +121,14 @@ typedef struct SParseStreamInfo {
 
 int32_t generateSyntaxErrMsg(SMsgBuf* pBuf, int32_t errCode, ...);
 int32_t generateSyntaxErrMsgExt(SMsgBuf* pBuf, int32_t errCode, const char* pFormat, ...);
+int32_t validateWindowJoinOffset(const SWindowOffsetNode* pOffset,
+                                 uint8_t precision, bool precisionResolved,
+                                 SMsgBuf* pMsgBuf);
+int32_t createTimestampScaleNode(SNode* pExpr, int8_t precision,
+                                 SNode** ppOut);
+int32_t createTimestampJoinKey(SNode** ppKey);
+int32_t translateWindowJoinOffset(SWindowOffsetNode* pOffset, uint8_t precision,
+                                  SMsgBuf* pMsgBuf);
 int32_t buildInvalidOperationMsg(SMsgBuf* pMsgBuf, const char* msg);
 int32_t buildInvalidOperationMsgExt(SMsgBuf* pBuf, const char* pFormat, ...);
 int32_t buildSyntaxErrMsg(SMsgBuf* pBuf, const char* additionalInfo, const char* sourceStr);
@@ -219,7 +227,6 @@ int32_t getTsmaFromCache(SParseMetaCache* pMetaCache, const SName* pTsmaName, ST
  * @retval val range between [INT64_MIN, INT64_MAX]
  */
 int64_t int64SafeSub(int64_t a, int64_t b);
-STypeMod calcTypeMod(const SDataType* pType);
 
 static inline SDataType getProjectionResultType(SDataType type) {
   if (type.type == TSDB_DATA_TYPE_NULL) {

@@ -125,7 +125,6 @@ typedef struct SMJoinTableCtx {
   bool               dsFetchDone;
   SNode*             primExpr;
   SMJoinPrimExprCtx  primCtx;
-  int8_t            timePrecision;
   SExprSupp          primExprSupp;
   SExecTaskInfo*     taskInfo;
 
@@ -242,6 +241,7 @@ typedef struct SMJoinMergeCtx {
   bool                lastEqTsValid;
   SSDataBlock*        midBlk;
   int64_t             lastEqTs;
+  int32_t             timeScale;
   SMJoinGrpRows       probeNEqGrp;
   SMJoinGrpRows       buildNEqGrp;
   bool                hashJoin;
@@ -268,6 +268,11 @@ typedef struct SMJoinWinCache {
 
 typedef int32_t (*joinMoveWin)(void*);
 
+typedef struct SMJoinWinBound {
+  int64_t ts;        // Bound in build-side ticks when representable.
+  int8_t  overflow;  // -1 below INT64_MIN, 1 above INT64_MAX, 0 in range.
+} SMJoinWinBound;
+
 typedef struct SMJoinWindowCtx {
   // KEEP IT FIRST
   struct SMJoinOperatorInfo* pJoin;
@@ -284,6 +289,10 @@ typedef struct SMJoinWindowCtx {
   // KEEP IT FIRST
   
   int32_t                    asofOpType;
+  // Signed fine-to-coarse ratio. Negative when build is coarser.
+  int32_t                    asofScale;
+  // Last equality match in native build-side ticks.
+  int64_t                    lastBuildTs;
   int64_t                    winBeginOffset;
   int64_t                    winEndOffset;
   bool                       lowerRowsAcq;
@@ -291,10 +300,12 @@ typedef struct SMJoinWindowCtx {
   bool                       greaterRowsAcq;
   bool                       forwardRowsAcq;
 
-  // WINDOW bounds belong to lastTs until the window cache is reset.
+  int64_t                    offsetTicksPerSecond;
+  // Number of offset ticks per build-side tick.
+  int64_t                    buildScale;
+  SMJoinWinBound             winBegin;
+  SMJoinWinBound             winEnd;
   bool                       hasWindow;
-  int64_t                    winBeginTs;
-  int64_t                    winEndTs;
   joinMoveWin                moveWinBeginFp;
   joinMoveWin                moveWinEndFp;
   bool                       eqPostDone;
@@ -370,9 +381,29 @@ typedef struct SMJoinOperatorInfo {
 
 #define SET_SAME_TS_GRP_HJOIN(_pair, _octx) ((_pair)->hashJoin = (_octx)->hashCan && REACH_HJOIN_THRESHOLD(_pair))
 
-#define PROBE_TS_NMATCH(_asc, _pts, _bts) (((_asc) && (_pts) < (_bts)) || (!(_asc) && (_pts) > (_bts)))
-#define PROBE_TS_NREACH(_asc, _pts, _bts) (((_asc) && (_pts) > (_bts)) || (!(_asc) && (_pts) < (_bts)))
-#define MJOIN_BUILD_BLK_OOR(_asc, _pts, _pidx, _bts, _bnum) (((_asc) && (*((int64_t*)(_pts) + (_pidx)) > *((int64_t*)(_bts) + (_bnum) - 1))) || ((!(_asc)) && (*((int64_t*)(_pts) + (_pidx)) < *((int64_t*)(_bts) + (_bnum) - 1))))
+// A negative scale means the build side is coarser.
+static FORCE_INLINE int32_t mJoinCompareTime(int64_t probe, int64_t build,
+                                             int32_t scale) {
+  if (scale == 1) return (probe > build) - (probe < build);
+
+  int64_t fine = scale > 0 ? build : probe;
+  int64_t coarse = scale > 0 ? probe : build;
+  int32_t ratio = scale > 0 ? scale : -scale;
+  int64_t quotient = fine / ratio;
+  int32_t cmp = (coarse > quotient) - (coarse < quotient);
+  if (cmp == 0) {
+    // A sub-tick timestamp sorts between coarse keys and cannot match.
+    int64_t rem = fine % ratio;
+    cmp = (rem < 0) - (rem > 0);
+  }
+  return scale > 0 ? cmp : -cmp;
+}
+
+static FORCE_INLINE int32_t mJoinCompareInOrder(const SMJoinMergeCtx* pCtx,
+                                                int64_t probe, int64_t build) {
+  int32_t cmp = mJoinCompareTime(probe, build, pCtx->timeScale);
+  return pCtx->ascTs ? cmp : -cmp;
+}
 
 #define MJOIN_PRIM_EXPR_GOT(_pJoin) ((_pJoin)->probe->primCtx.type > 0 || (_pJoin)->build->primCtx.type > 0)
 
@@ -503,7 +534,8 @@ int32_t mJoinRetrieveEqGrpRows(SMJoinOperatorInfo* pJoin, SMJoinTableCtx* pTable
 int32_t mJoinCreateFullBuildTbHash(SMJoinOperatorInfo* pJoin, SMJoinTableCtx* pTable);
 int32_t mJoinCreateBuildTbHash(SMJoinOperatorInfo* pJoin, SMJoinTableCtx* pTable);
 int32_t mJoinSetKeyColsData(SSDataBlock* pBlock, SMJoinTableCtx* pTable);
-int32_t mJoinProcessEqualGrp(SMJoinMergeCtx* pCtx, int64_t timestamp, bool lastBuildGrp);
+int32_t mJoinProcessEqualGrp(SMJoinMergeCtx* pCtx, int64_t probeTs,
+                             int64_t buildTs, bool lastBuildGrp);
 int32_t mJoinHashGrpCart(SSDataBlock* pBlk, SMJoinGrpRows* probeGrp, bool append, SMJoinTableCtx* probe, SMJoinTableCtx* build, bool* cont);
 int32_t mJoinMergeGrpCart(SMJoinOperatorInfo* pJoin, SSDataBlock* pRes, bool append, SMJoinGrpRows* pFirst, SMJoinGrpRows* pSecond);
 int32_t mJoinHandleMidRemains(SMJoinMergeCtx* pCtx);
@@ -520,7 +552,6 @@ int32_t mJoinProcessGreaterGrp(SMJoinMergeCtx* pCtx, SMJoinTableCtx* pTb, SColum
 int32_t mJoinFilterAndKeepSingleRow(SSDataBlock* pBlock, SFilterInfo* pFilterInfo, SExecTaskInfo* pTaskInfo);
 int32_t mJoinFilterAndNoKeepRows(SSDataBlock* pBlock, SFilterInfo* pFilterInfo, SExecTaskInfo* pTaskInfo);
 int32_t mJoinBuildEqGrp(SMJoinTableCtx* pTable, int64_t timestamp, bool* wholeBlk, SMJoinGrpRows* pGrp);
-int32_t mJoinCompareTimeKeys(SMJoinOperatorInfo* pJoin, int64_t probeTs, int64_t buildTs, int32_t* result);
 
 
 #ifdef __cplusplus

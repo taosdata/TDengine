@@ -669,7 +669,7 @@ static int32_t analyseSemantic(SParseContext* pCxt, SQuery* pQuery, SParseMetaCa
     code = translate(pCxt, pQuery, pMetaCache);
   }
   if (TSDB_CODE_SUCCESS == code) {
-    code = calculateConstant(pCxt, pQuery);
+    code = calculateConstant(pCxt, pQuery, NULL);
   }
   return code;
 }
@@ -1230,7 +1230,7 @@ int32_t qStmtParseQuerySql(SParseContext* pCxt, SQuery* pQuery, SMetaData* pMeta
 
   code = translate(pCxt, pQuery, &metaCache);
   if (TSDB_CODE_SUCCESS == code) {
-    code = calculateConstant(pCxt, pQuery);
+    code = calculateConstant(pCxt, pQuery, NULL);
   }
   destoryParseMetaCache(&metaCache, false);
   return code;

@@ -1887,11 +1887,19 @@ static int32_t tqAddRawDataToRsp(const void* rawData, SMqDataRsp* pRsp, int8_t p
   return code;
 }
 
-static int32_t tqAddBlockDataToRsp(const SSDataBlock* pBlock, SMqDataRsp* pRsp, const SSchemaWrapper* pSW, int8_t precision) {
+static int32_t tqAddBlockDataToRsp(const SSDataBlock* pBlock, SMqDataRsp* pRsp,
+                                   const SSchemaWrapper* pSW, int8_t precision,
+                                   bool queryTopic) {
   int32_t code = 0;
   int32_t lino = 0;
   SSchemaWrapper* pSchema = NULL;
-  
+  SExtSchema* ext = NULL;
+  SArray* pExtSchemas = pRsp->blockExtSchemas;
+  size_t dataCount = taosArrayGetSize(pRsp->blockData);
+  size_t lenCount = taosArrayGetSize(pRsp->blockDataLen);
+  size_t schemaCount = taosArrayGetSize(pRsp->blockSchema);
+  size_t extCount = taosArrayGetSize(pExtSchemas);
+
   size_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
   int32_t dataStrLen = sizeof(SRetrieveTableRspForTmq) + dataEncodeBufSize;
   void*   buf = taosMemoryCalloc(1, dataStrLen);
@@ -1906,19 +1914,55 @@ static int32_t tqAddBlockDataToRsp(const SSDataBlock* pBlock, SMqDataRsp* pRsp, 
   int32_t actualLen = blockEncode(pBlock, pRetrieve->data, dataEncodeBufSize, pSW->nCols);
   TSDB_CHECK_CONDITION(actualLen >= 0, code, lino, END, terrno);
 
-  actualLen += sizeof(SRetrieveTableRspForTmq);
-  TSDB_CHECK_NULL(taosArrayPush(pRsp->blockDataLen, &actualLen), code, lino, END, terrno);
-  TSDB_CHECK_NULL(taosArrayPush(pRsp->blockData, &buf), code, lino, END, terrno);
   pSchema = tCloneSSchemaWrapper(pSW);
   TSDB_CHECK_NULL(pSchema, code, lino, END, terrno);
-  TSDB_CHECK_NULL(taosArrayPush(pRsp->blockSchema, &pSchema), code, lino, END, terrno);
-  pSchema = NULL;
+  ext = taosMemoryCalloc(pSW->nCols, sizeof(SExtSchema));
+  TSDB_CHECK_NULL(ext, code, lino, END, terrno);
+  for (int32_t i = 0; i < pSW->nCols; ++i) {
+    SColumnInfoData* col = taosArrayGet(pBlock->pDataBlock, i);
+    TSDB_CHECK_NULL(col, code, lino, END, TSDB_CODE_INVALID_PARA);
+    SDataType type = {.type = col->info.type, .precision = col->info.precision,
+                      .scale = col->info.scale, .bytes = col->info.bytes};
+    // Stored table columns use the database's timestamp precision.
+    if (!queryTopic && IS_TIMESTAMP_TYPE(type.type)) type.precision = precision;
+    ext[i].typeMod = calcTypeMod(&type);
+  }
+  if (!pExtSchemas) {
+    pExtSchemas = taosArrayInit(1, sizeof(SExtSchema*));
+    TSDB_CHECK_NULL(pExtSchemas, code, lino, END, terrno);
+  }
+
+  actualLen += sizeof(SRetrieveTableRspForTmq);
+  TSDB_CHECK_NULL(taosArrayPush(pRsp->blockDataLen, &actualLen), code, lino,
+                  END, terrno);
+  TSDB_CHECK_NULL(taosArrayPush(pRsp->blockData, &buf), code, lino, END,
+                  terrno);
+  TSDB_CHECK_NULL(taosArrayPush(pRsp->blockSchema, &pSchema), code, lino,
+                  END, terrno);
+  TSDB_CHECK_NULL(taosArrayPush(pExtSchemas, &ext), code, lino, END, terrno);
+  pRsp->blockExtSchemas = pExtSchemas;
   pRsp->blockDataElementFree = true;
   tqTrace("tqAddBlockDataToRsp add block data to block array, blockDataLen:%d, blockData:%p", dataStrLen, buf);
 
 END:
-  tDeleteSchemaWrapper(pSchema);
-  if (code != TSDB_CODE_SUCCESS){
+  if (code != TSDB_CODE_SUCCESS) {
+    if (taosArrayGetSize(pRsp->blockSchema) > schemaCount) {
+      taosArrayPopTailBatch(pRsp->blockSchema, 1);
+    }
+    if (taosArrayGetSize(pRsp->blockData) > dataCount) {
+      taosArrayPopTailBatch(pRsp->blockData, 1);
+    }
+    if (taosArrayGetSize(pRsp->blockDataLen) > lenCount) {
+      taosArrayPopTailBatch(pRsp->blockDataLen, 1);
+    }
+    if (taosArrayGetSize(pExtSchemas) > extCount) {
+      taosArrayPopTailBatch(pExtSchemas, 1);
+    }
+    if (pExtSchemas != pRsp->blockExtSchemas) {
+      taosArrayDestroy(pExtSchemas);
+    }
+    tDeleteSchemaWrapper(pSchema);
+    taosMemoryFree(ext);
     taosMemoryFree(buf);
     tqError("%s failed at line %d with msg:%s", __func__, lino, tstrerror(code));
   }
@@ -2024,7 +2068,8 @@ static int32_t tqProcessReplayRsp(STQ* pTq, STqHandle* pHandle, SMqDataRsp* pRsp
   }
 
   const STqExecHandle* pExec = &pHandle->execHandle;
-  code = tqAddBlockDataToRsp(pCurrentBlock, pRsp, &pExec->execCol.pSW, pTq->pVnode->config.tsdbCfg.precision);
+  code = tqAddBlockDataToRsp(pCurrentBlock, pRsp, &pExec->execCol.pSW,
+                             pTq->pVnode->config.tsdbCfg.precision, true);
   TSDB_CHECK_CODE(code, lino, END);
 
   pRsp->blockNum++;
@@ -2102,7 +2147,8 @@ static int32_t tqScanData(STQ* pTq, STqHandle* pHandle, SMqDataRsp* pRsp, STqOff
     if (pDataBlock == NULL) {
       break;
     }
-    code = tqAddBlockDataToRsp(pDataBlock, pRsp, &pExec->execCol.pSW, pTq->pVnode->config.tsdbCfg.precision);
+    code = tqAddBlockDataToRsp(pDataBlock, pRsp, &pExec->execCol.pSW,
+                               pTq->pVnode->config.tsdbCfg.precision, true);
     TSDB_CHECK_CODE(code, lino, END);
 
     pRsp->blockNum++;
@@ -2165,7 +2211,8 @@ static int32_t tqScanTaosx(STQ* pTq, const STqHandle* pHandle, SMqDataRsp* pRsp,
         tbName = NULL;
       }
 
-      code = tqAddBlockDataToRsp(pDataBlock, pRsp, qExtractSchemaFromTask(task), pTq->pVnode->config.tsdbCfg.precision);
+      code = tqAddBlockDataToRsp(pDataBlock, pRsp, qExtractSchemaFromTask(task),
+                                 pTq->pVnode->config.tsdbCfg.precision, false);
       TSDB_CHECK_CODE(code, lino, END);
 
       pRsp->blockNum++;
@@ -2369,8 +2416,9 @@ static bool tqSubmitAllRowsBefore(const SSubmitTbData* pSubmitTbData, int64_t ts
   return true;
 }
 
-static void tqProcessSubData(STQ* pTq, STqHandle* pHandle, SMqDataRsp* pRsp, int32_t* totalRows,
-                             const SMqPollReq* pRequest, SArray* rawList, int64_t version){
+static int32_t tqProcessSubData(STQ* pTq, STqHandle* pHandle, SMqDataRsp* pRsp,
+                                int32_t* totalRows, const SMqPollReq* pRequest,
+                                SArray* rawList, int64_t version) {
   int32_t code = 0;
   int32_t lino = 0;
   SArray* pBlocks = NULL;
@@ -2410,6 +2458,11 @@ static void tqProcessSubData(STQ* pTq, STqHandle* pHandle, SMqDataRsp* pRsp, int
   TSDB_CHECK_NULL(pSchemas, code, lino, END, terrno);
   
   code = tqRetrieveTaosxBlock(pReader, pRsp, pBlocks, pSchemas, pSubmitTbData, rawList, pHandle->fetchMeta);
+  if (code == TSDB_CODE_TQ_TABLE_SCHEMA_NOT_FOUND) {
+    // A dropped table can still have older submits in the WAL.
+    code = TSDB_CODE_SUCCESS;
+    goto END;
+  }
   if (code != TSDB_CODE_SUCCESS) {
     tqError("consumer:0x%" PRIx64 " vgId:%d failed to retrieve taosx block, QID:0x%" PRIx64
             ", wal version:%" PRId64 ", block:%d/%d, uid:%" PRId64 ", suid:%" PRId64
@@ -2460,10 +2513,9 @@ static void tqProcessSubData(STQ* pTq, STqHandle* pHandle, SMqDataRsp* pRsp, int
     if (rawData == NULL) {
       goto END;
     }
-    if (tqAddRawDataToRsp(rawData, pRsp, pTq->pVnode->config.tsdbCfg.precision) != 0){
-      tqError("vgId:%d, failed to add block to rsp msg", pTq->pVnode->config.vgId);
-      goto END;
-    }
+    code = tqAddRawDataToRsp(rawData, pRsp,
+                             pTq->pVnode->config.tsdbCfg.precision);
+    TSDB_CHECK_CODE(code, lino, END);
     *totalRows += *(uint32_t *)rawData + INT_BYTES; // bytes actually
     pRsp->blockNum++;
   } else {
@@ -2474,10 +2526,9 @@ static void tqProcessSubData(STQ* pTq, STqHandle* pHandle, SMqDataRsp* pRsp, int
       }
 
       SSchemaWrapper* pSW = (SSchemaWrapper*)taosArrayGetP(pSchemas, i);
-      if (tqAddBlockDataToRsp(pBlock, pRsp, pSW, pTq->pVnode->config.tsdbCfg.precision) != 0){
-        tqError("vgId:%d, failed to add block to rsp msg", pTq->pVnode->config.vgId);
-        continue;
-      }
+      int8_t precision = pTq->pVnode->config.tsdbCfg.precision;
+      code = tqAddBlockDataToRsp(pBlock, pRsp, pSW, precision, false);
+      TSDB_CHECK_CODE(code, lino, END);
       *totalRows += pBlock->info.rows;
       pRsp->blockNum++;
     }
@@ -2489,6 +2540,7 @@ END:
   }
   taosArrayDestroyEx(pBlocks, (FDelete)blockDataFreeRes);
   taosArrayDestroyP(pSchemas, (FDelete)tDeleteSchemaWrapper);
+  return code;
 }
 
 static void tqPreProcessSubmitMsg(STqHandle* pHandle, const SMqPollReq* pRequest, SArray** rawList){
@@ -2579,7 +2631,9 @@ static int32_t tqTaosxScanLog(STQ* pTq, STqHandle* pHandle, SPackedData submit, 
 
   int32_t blockSz = taosArrayGetSize(pReader->submit.aSubmitTbData);
   while (pReader->nextBlk < blockSz) {
-    tqProcessSubData(pTq, pHandle, pRsp, totalRows, pRequest, rawList, submit.ver);
+    code = tqProcessSubData(pTq, pHandle, pRsp, totalRows, pRequest, rawList,
+                            submit.ver);
+    TSDB_CHECK_CODE(code, lino, END);
     pReader->nextBlk++;
   }
 

@@ -20,6 +20,7 @@ import os
 import time
 import datetime 
 import platform
+import re
 import pyotp
 import subprocess
 
@@ -27,6 +28,63 @@ class TestTaosCli:
     updatecfgDict = {
         'slowLogScope':"query"
     }
+
+    def test_websocket_mixed_precision_output(self, tmp_path):
+        """Display and export timestamps from a mixed-precision WebSocket JOIN.
+
+        Check that table output, vertical output and CSV export preserve
+        the millisecond and microsecond fractions of the two timestamp columns.
+
+        Catalog:
+            - Tools:taos
+
+        Since: v3.4.4.0
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-12-08 Tony Zhang Cover mixed-precision WebSocket output
+        """
+        ms_db, us_db = "cli_ws_precision_ms", "cli_ws_precision_us"
+        try:
+            for db, unit, ticks in (
+                (ms_db, "ms", 1767225600123),
+                (us_db, "us", 1767225600123456),
+            ):
+                tdSql.execute(f"drop database if exists {db}")
+                tdSql.execute(f"create database {db} precision '{unit}'")
+                tdSql.execute(f"create table {db}.t (ts timestamp, v int)")
+                tdSql.execute(f"insert into {db}.t values ({ticks}, 1)")
+
+            sql = (
+                f"select a.ts coarse_ts, b.ts fine_ts from {ms_db}.t a "
+                f"left window join {us_db}.t b on a.v = b.v "
+                "window_offset(456u, 456u)"
+            )
+            for suffix in ("", r" \G", " >> result.csv"):
+                result = subprocess.run(
+                    [etool.taosFile(), "-Z", "1", "-X",
+                     f"http://{self.host}:6041", "-s", sql + suffix],
+                    cwd=tmp_path, capture_output=True, text=True,
+                    errors="replace", timeout=30,
+                )
+                assert result.returncode == 0, result.stdout + result.stderr
+                assert "Query OK, 1 row(s)" in result.stdout, (
+                    result.stdout + result.stderr
+                )
+                output = result.stdout
+                if suffix.endswith(".csv"):
+                    output = (tmp_path / "result.csv").read_text()
+                stamps = re.findall(
+                    r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\.(\d+)", output
+                )
+                assert [frac for _, frac in stamps] == ["123", "123456"], output
+                assert stamps[0][0] == stamps[1][0], output
+        finally:
+            for db in (ms_db, us_db):
+                tdSql.execute(f"drop database if exists {db}")
 
     def checkDescribe(self):
         tdLog.info(f"check describe show full.")
