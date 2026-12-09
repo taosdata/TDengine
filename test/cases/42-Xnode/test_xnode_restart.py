@@ -17,12 +17,14 @@
 XNode restart command error-path coverage.
 
 Verifies that RESTART XNODE reaches the mnode handler and reports the
-credential-missing error when no xnoded credentials have been configured.
+credential-missing error without preventing subsequent XNode creation.
 """
 
 import uuid
 
 from new_test_framework.utils import tdLog, tdSql
+
+XNODED_CI_MOCK_MODE = "syntax"
 
 TSDB_CODE_MND_XNODE_USER_PASS_NOT_EXIST = 0x800E
 
@@ -47,6 +49,7 @@ class TestXnodeRestart:
 
         1. Execute RESTART XNODE as superuser on a fresh cluster
         2. Verify the credential-missing error is returned instead of a syntax error
+        3. Create the first XNode and verify it is registered
 
         Since: v3.4.2.8
 
@@ -57,8 +60,16 @@ class TestXnodeRestart:
         History:
             - 2026-09-21 Created
         """
+        self.do_restart_without_credentials()
+
+    def do_restart_without_credentials(self):
         tdSql.error(
             "RESTART XNODE",
             expectedErrno=TSDB_CODE_MND_XNODE_USER_PASS_NOT_EXIST,
         )
-        tdLog.success("Test 1 passed: RESTART XNODE reports missing xnoded credentials")
+        endpoint = f"restart-{self.suffix}:6055"
+        tdSql.execute(f"CREATE XNODE '{endpoint}' USER root PASS 'taosdata'", queryTimes=1)
+        tdSql.query(f"SHOW XNODES WHERE url = '{endpoint}'")
+        tdSql.checkRows(1)
+        tdSql.execute(f"DROP XNODE FORCE '{endpoint}'", queryTimes=1)
+        tdLog.success("First XNode created after RESTART XNODE reported missing credentials")
