@@ -8607,6 +8607,22 @@ const SNode* qPeekRemoteResult(void* pCtx, int32_t subQIdx) {
   return taosArrayGetP(ctx->subResCache, subQIdx);
 }
 
+// Copy only the resolved datum. The Reader's expression retains its original SQL,
+// bindings and REMOTE_VALUE type for the next scan.
+static int32_t restoreStreamScalarValue(const SValueNode* cached, SValueNode* consumer) {
+  SValueNode copy = {0};
+  int32_t code = valueNodeCopy(cached, &copy);
+  if (code == TSDB_CODE_SUCCESS) {
+    TSWAP(copy.datum, consumer->datum);
+    consumer->typeData = copy.typeData;
+    consumer->isNull = copy.isNull;
+    consumer->translate = true;
+    consumer->flag &= ~VALUE_FLAG_VAL_UNSET;
+  }
+  nodesClearValueNode(&copy);
+  return code;
+}
+
 int32_t qFetchRemoteNode(void* pCtx, int32_t subQIdx, SNode* pRes) {
   STaskSubJobCtx*  ctx = (STaskSubJobCtx*)pCtx;
   int32_t code = 0, lino = 0;
@@ -8622,31 +8638,17 @@ int32_t qFetchRemoteNode(void* pCtx, int32_t subQIdx, SNode* pRes) {
     }
   }
 
-  // In stream mode the subquery must be re-evaluated for every trigger event;
-  // a cached SNode from an earlier event would replay a stale value and turn
-  // dynamic subqueries (e.g. WHERE ts >= (SELECT last_row(ts) FROM ref))
-  // into constants.  Always go to the wire so req.reset=true reaches the
-  // vnode reader and rebuilds its task with the current ranges.
-  //
-  // pRes belongs to the operator's AST. Ordinary queries retain owned snapshots
-  // separately from response-handler state, which may be updated by a late
-  // response after a timeout. Such a borrowed pointer must never be freed as a
-  // cached result when the last callback releases the context.
-  // In stream mode the slot must not retain a stale pRes across trigger
-  // events or be treated as owning pRes: a stale entry would create a
-  // dangling alias once the AST is rebuilt, and freeing through that slot
-  // would double-free the AST node.  Stream response handlers (e.g.
-  // handleRemoteValueRes) may still use subResNodes[] transiently during a
-  // single fetch to distinguish data from the completion sentinel; the
-  // requirement here is to clear the slot to NULL before each refetch so
-  // that only stale per-event state is invalidated, not to take ownership.
   SNode** ppRes = taosArrayGet(ctx->isStream ? ctx->subResNodes : ctx->subResCache, subQIdx);
   if (ctx->isStream) {
-    // Stream mode: re-evaluate subquery for every trigger event.
-    // Save previous slot value so we can restore it if the fetch fails.
-    // This prevents a failed fetch from leaving NULL in the slot, which
-    // would cause the next event's callback to misinterpret state as
-    // "first-call empty" if the error is swallowed upstream.
+    // Only an uncorrelated scalar in a single-table, single-window Reader has a scan cache.
+    bool cacheScalar = ctx->cacheStreamScalars && nodeType(pRes) == QUERY_NODE_REMOTE_VALUE;
+    const SValueNode* cached = cacheScalar && ctx->subResCache ? taosArrayGetP(ctx->subResCache, subQIdx) : NULL;
+    if (cached) {
+      TAOS_CHECK_EXIT(restoreStreamScalarValue(cached, (SValueNode*)pRes));
+      return TSDB_CODE_SUCCESS;
+    }
+
+    // The response handler uses this borrowed slot to distinguish data from the completion sentinel.
     SNode* prevRes = ppRes ? *ppRes : NULL;
     if (ppRes) {
       *ppRes = NULL;
@@ -8656,6 +8658,15 @@ int32_t qFetchRemoteNode(void* pCtx, int32_t subQIdx, SNode* pRes) {
       *ppRes = prevRes;
     }
     TAOS_CHECK_EXIT(code);
+    if (cacheScalar) {
+      if (ctx->subResCache == NULL) {
+        ctx->subResCache = taosArrayInit_s(POINTER_BYTES, subEndPoinsNum);
+        TSDB_CHECK_NULL(ctx->subResCache, code, lino, _exit, terrno);
+      }
+      SValueNode value = ((SRemoteValueNode*)pRes)->val;
+      value.node.type = QUERY_NODE_VALUE;
+      TAOS_CHECK_EXIT(qCloneRemoteResult((SNode*)&value, taosArrayGet(ctx->subResCache, subQIdx)));
+    }
   } else if (NULL == *ppRes) {
     code = fetchRemoteNodeImpl(ctx, subQIdx, pRes);
     TAOS_CHECK_EXIT(code);
