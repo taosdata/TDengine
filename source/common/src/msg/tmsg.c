@@ -483,6 +483,24 @@ static int32_t tSerializeSClientHbReq(SEncoder *pEncoder, const SClientHbReq *pR
   return 0;
 }
 
+// Decode a length-prefixed C string into a fixed-size array of SClientHbReq. tSerializeSClientHbReq()
+// always writes these fields with tEncodeCStr() (wire length == strlen + 1 >= 1, trailing NUL), so a
+// zero wire length can only come from a crafted message: tDecodeBinaryWithSize() then returns a
+// one-past-end pointer for a field at the end of the frame and tDecodeCStrToN() copies one byte past
+// the RPC content (CWE-125). A payload that exactly fills the destination without its own '\0' is
+// likewise rejected. Deliberately not tDecodeCStrToFixed(): that helper accepts the zero length as an
+// empty string, while here it is malformed.
+static int32_t tDecodeClientHbCStr(SDecoder *pDecoder, char *pVal, uint32_t valSize) {
+  uint8_t *pStr = NULL;
+  uint32_t wireLen = 0;
+  TAOS_CHECK_RETURN(tDecodeBinary(pDecoder, &pStr, &wireLen));
+  if (wireLen == 0 || wireLen > valSize || pStr[wireLen - 1] != '\0') {
+    TAOS_RETURN(TSDB_CODE_INVALID_MSG);
+  }
+  TAOS_MEMCPY(pVal, pStr, wireLen);
+  return 0;
+}
+
 static int32_t tDeserializeSClientHbReq(SDecoder *pDecoder, SClientHbReq *pReq) {
   int32_t code = 0;
   int32_t line = 0;
@@ -498,7 +516,7 @@ static int32_t tDeserializeSClientHbReq(SDecoder *pDecoder, SClientHbReq *pReq) 
   if (pReq->connKey.connType == CONN_TYPE__QUERY || pReq->connKey.connType == CONN_TYPE__TMQ) {
     TAOS_CHECK_RETURN(tDecodeI64(pDecoder, &pReq->app.appId));
     TAOS_CHECK_RETURN(tDecodeI32(pDecoder, &pReq->app.pid));
-    TAOS_CHECK_RETURN(tDecodeCStrTo(pDecoder, pReq->app.name));
+    TAOS_CHECK_RETURN(tDecodeClientHbCStr(pDecoder, pReq->app.name, sizeof(pReq->app.name)));
     TAOS_CHECK_RETURN(tDecodeI64(pDecoder, &pReq->app.startTime));
     TAOS_CHECK_RETURN(tDecodeU64(pDecoder, &pReq->app.summary.numOfInsertsReq));
     TAOS_CHECK_RETURN(tDecodeU64(pDecoder, &pReq->app.summary.numOfInsertRows));
@@ -534,7 +552,7 @@ static int32_t tDeserializeSClientHbReq(SDecoder *pDecoder, SClientHbReq *pReq) 
 
         for (int32_t i = 0; i < num; ++i) {
           SQueryDesc desc = {0};
-          code = tDecodeCStrTo(pDecoder, desc.sql);
+          code = tDecodeClientHbCStr(pDecoder, desc.sql, sizeof(desc.sql));
           TAOS_CHECK_GOTO(code, &line, _error);
 
           code = tDecodeU64(pDecoder, &desc.queryId);
@@ -555,7 +573,7 @@ static int32_t tDeserializeSClientHbReq(SDecoder *pDecoder, SClientHbReq *pReq) 
           code = tDecodeI8(pDecoder, (int8_t *)&desc.isSubQuery);
           TAOS_CHECK_GOTO(code, &line, _error);
 
-          code = tDecodeCStrTo(pDecoder, desc.fqdn);
+          code = tDecodeClientHbCStr(pDecoder, desc.fqdn, sizeof(desc.fqdn));
           TAOS_CHECK_GOTO(code, &line, _error);
 
           code = tDecodeI32(pDecoder, &desc.subPlanNum);
@@ -575,7 +593,7 @@ static int32_t tDeserializeSClientHbReq(SDecoder *pDecoder, SClientHbReq *pReq) 
               code = tDecodeI64(pDecoder, &sDesc.tid);
               TAOS_CHECK_GOTO(code, &line, _error);
 
-              code = (tDecodeCStrTo(pDecoder, sDesc.status));
+              code = tDecodeClientHbCStr(pDecoder, sDesc.status, sizeof(sDesc.status));
               TAOS_CHECK_GOTO(code, &line, _error);
 
               code = tDecodeI64(pDecoder, &sDesc.startTs);
@@ -628,18 +646,18 @@ static int32_t tDeserializeSClientHbReq(SDecoder *pDecoder, SClientHbReq *pReq) 
   }
   if (!tDecodeIsEnd(pDecoder)) {
     TAOS_CHECK_GOTO(tDecodeU32(pDecoder, &pReq->userIp), &line, _error);
-    TAOS_CHECK_GOTO(tDecodeCStrTo(pDecoder, pReq->userApp), &line, _error);
+    TAOS_CHECK_GOTO(tDecodeClientHbCStr(pDecoder, pReq->userApp, sizeof(pReq->userApp)), &line, _error);
   }
 
   if (!tDecodeIsEnd(pDecoder)) {
     TAOS_CHECK_GOTO(tDeserializeIpRange(pDecoder, (SIpRange *)&pReq->userDualIp, true), &line, _error);
-    TAOS_CHECK_GOTO(tDecodeCStrTo(pDecoder, pReq->sVer), &line, _error);
-    TAOS_CHECK_GOTO(tDecodeCStrTo(pDecoder, pReq->cInfo), &line, _error);
+    TAOS_CHECK_GOTO(tDecodeClientHbCStr(pDecoder, pReq->sVer, sizeof(pReq->sVer)), &line, _error);
+    TAOS_CHECK_GOTO(tDecodeClientHbCStr(pDecoder, pReq->cInfo, sizeof(pReq->cInfo)), &line, _error);
   }
 
   if (!tDecodeIsEnd(pDecoder)) {
-    TAOS_CHECK_GOTO(tDecodeCStrTo(pDecoder, pReq->user), &line, _error);
-    TAOS_CHECK_GOTO(tDecodeCStrTo(pDecoder, pReq->tokenName), &line, _error);
+    TAOS_CHECK_GOTO(tDecodeClientHbCStr(pDecoder, pReq->user, sizeof(pReq->user)), &line, _error);
+    TAOS_CHECK_GOTO(tDecodeClientHbCStr(pDecoder, pReq->tokenName, sizeof(pReq->tokenName)), &line, _error);
   }
 
   if (!tDecodeIsEnd(pDecoder)) {
