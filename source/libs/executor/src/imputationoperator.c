@@ -833,7 +833,7 @@ static int32_t doAnalysis(SAnalysisOperatorInfo* pInfo, SExecTaskInfo* pTaskInfo
   code = doAnalysisImpl(pInfo, pSupp, pRes, id);
   QUERY_CHECK_CODE(code, lino, _end);
 
-  uInfo("%s block:%d, analysis finalize", id, pSupp->numOfBlocks);
+  uDebug("%s block:%d, analysis finalize", id, pSupp->numOfBlocks);
 
 _end:
   pSupp->numOfBlocks = 0;

@@ -391,7 +391,7 @@ int32_t tsdbFSetPartListToRangeDiff(STsdbFSetPartList* pList, TFileSetRangeArray
   }
   ppRanges[0] = pDiff;
 
-  tsdbInfo("pDiff size:%d", TARRAY2_SIZE(pDiff));
+  tsdbDebug("pDiff size:%d", TARRAY2_SIZE(pDiff));
   return 0;
 
 _err:
