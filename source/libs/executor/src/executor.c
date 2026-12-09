@@ -663,6 +663,8 @@ int32_t qResetTableScan(qTaskInfo_t pInfo, SReadHandle* handle, EQueryTableScanR
     }
   }
 
+  resetStreamScanScalarCache(pTaskInfo->pSubJobCtx, handle);
+
   void*           info = pOperator->info;
   STableScanBase* pScanBaseInfo = NULL;
 
