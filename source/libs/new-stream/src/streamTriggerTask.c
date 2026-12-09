@@ -2254,6 +2254,17 @@ static void    stRealtimeContextDestroy(void *ptr);
 static int32_t stRealtimeContextFinishVtablePatch(SSTriggerRealtimeContext *pContext);
 static int32_t stFinishEmptyVtablePatch(SSTriggerRealtimeContext *pContext);
 static int32_t stPublishVtableBindings(SSTriggerRealtimeContext *ctx);
+static int32_t stPublishVtableBindingsToIdleReaders(SSTriggerRealtimeContext *ctx, int32_t *pPublished,
+                                                    bool *pDeferred);
+static int32_t stRealtimeContextTryPublishDirtyBindings(SSTriggerRealtimeContext *ctx);
+static int32_t stRealtimeContextScheduleBindingRetry(SSTriggerRealtimeContext *ctx, int32_t error);
+static SSTriggerWalProgress *stRealtimeContextFindReaderProgressById(SSTriggerRealtimeContext *ctx,
+                                                                   int64_t                 readerTaskId);
+static int32_t stRealtimeContextSendPullReq(SSTriggerRealtimeContext *pContext, ESTriggerPullType type);
+static int32_t stTriggerTaskRequestReaderBinding(SStreamTriggerTask *pTask, int64_t sessionId, int64_t readerTaskId);
+static int32_t stTriggerTaskRebindOnNotReady(SStreamTriggerTask *pTask, int64_t sessionId, int64_t readerTaskId,
+                                            int32_t replyCode);
+static int32_t stCancelHistoryTimeAlignRound(SSTriggerHistoryContext *ctx);
 static void    stRealtimeContextDestroyWalProgress(void *ptr);
 static bool    stRealtimeContextHasWalProgress(const SSTriggerRealtimeContext *pContext);
 static bool    stRealtimeContextHasPendingWalPulls(const SSTriggerRealtimeContext *pContext);
@@ -4496,10 +4507,12 @@ static int32_t stTriggerTaskAddWait(SStreamTriggerTask *pTask, int64_t sessionId
   };
   int64_t *wakeId = NULL;
   if (reason == STREAM_TRIGGER_WAIT_WAL_CHECKPOINT) wakeId = &pTask->walCheckpointWakeId;
+  if (reason == STREAM_TRIGGER_WAIT_PULL_RETRY && sessionId == STREAM_TRIGGER_HISTORY_SESSIONID)
+    wakeId = &pTask->historyPullRetryWakeId;
   if (reason == STREAM_TRIGGER_WAIT_GROUP_COL_RETRY) wakeId = &pTask->pRealtimeContext->calcGroupValueWakeId;
   int64_t currentId = wakeId ? atomic_load_64(wakeId) : 0;
   if (wakeId) {
-    if (currentId && reason != STREAM_TRIGGER_WAIT_WAL_CHECKPOINT) return TSDB_CODE_SUCCESS;
+    if (currentId && reason == STREAM_TRIGGER_WAIT_GROUP_COL_RETRY) return TSDB_CODE_SUCCESS;
     info.controlMsgId = currentId ? currentId : tGenIdPI64();
   }
   taosWLockLatch(&gStreamTriggerWaitLatch);
@@ -4565,6 +4578,30 @@ static void stCancelWalCheckpointWake(SStreamTriggerTask *task) {
 
 static int32_t stTriggerTaskAddWaitSession(SStreamTriggerTask *pTask, int64_t sessionId, int64_t resumeTime) {
   return stTriggerTaskAddWaitSessionForReason(pTask, sessionId, resumeTime, STREAM_TRIGGER_WAIT_GENERIC);
+}
+
+// A PULL_RETRY wake was armed with the deadline of the wait it was created for. Once the reader binding is
+// confirmed the retry list is driven directly, so keep the stale wake from delivering a second copy of the
+// same request and drop the armed wakes of that session.
+static void stTriggerTaskCancelPullRetryWake(SStreamTriggerTask *pTask, int64_t sessionId) {
+  atomic_store_64(&pTask->historyPullRetryWakeId, 0);
+  for (;;) {
+    SListIter  iter = {0};
+    SListNode *node = NULL;
+    taosWLockLatch(&gStreamTriggerWaitLatch);
+    tdListInitIter(&gStreamTriggerWaitList, &iter, TD_LIST_FORWARD);
+    while ((node = tdListNext(&iter)) != NULL) {
+      StreamTriggerWaitInfo *wait = (StreamTriggerWaitInfo *)node->data;
+      if (wait->reason == STREAM_TRIGGER_WAIT_PULL_RETRY && wait->streamId == pTask->task.streamId &&
+          wait->taskId == pTask->task.taskId && wait->sessionId == sessionId) {
+        TD_DLIST_POP(&gStreamTriggerWaitList, node);
+        break;
+      }
+    }
+    taosWUnLockLatch(&gStreamTriggerWaitLatch);
+    if (node == NULL) return;
+    taosMemoryFree(node);
+  }
 }
 
 static SSTriggerRecalcRequest *stTriggerTaskFindBackoffRecalc(SStreamTriggerTask *pTask, uint64_t chainId) {
@@ -4754,6 +4791,8 @@ static void stTriggerTaskCheckWaitSession(void *param, void *tmrId) {
         .sessionId = pInfo->sessionId};
     if (pInfo->reason == STREAM_TRIGGER_WAIT_WAL_CHECKPOINT) req.type = STRIGGER_CTRL_WAL_CHECKPOINT;
     if (pInfo->reason == STREAM_TRIGGER_WAIT_GROUP_COL_RETRY) req.type = STRIGGER_CTRL_GROUP_COL_RETRY;
+    if (pInfo->reason == STREAM_TRIGGER_WAIT_PULL_RETRY && pInfo->sessionId == STREAM_TRIGGER_HISTORY_SESSIONID)
+      req.type = STRIGGER_CTRL_HISTORY_PULL_RETRY;
     SRpcMsg msg = {.msgType = TDMT_STREAM_TRIGGER_CTRL};
     msg.contLen = tSerializeSTriggerCtrlRequest(NULL, 0, &req);
     if (msg.contLen > 0) {
@@ -4821,6 +4860,9 @@ static void stTriggerTaskCheckWaitSession(void *param, void *tmrId) {
       bool cancelled = pInfo->reason == STREAM_TRIGGER_WAIT_WAL_CHECKPOINT &&
                        (pTask->type != STREAM_TRIGGER_TASK ||
                         pInfo->controlMsgId != atomic_load_64(&((SStreamTriggerTask *)pTask)->walCheckpointWakeId));
+      if (req.type == STRIGGER_CTRL_HISTORY_PULL_RETRY)
+        cancelled = pTask->type != STREAM_TRIGGER_TASK ||
+                    pInfo->controlMsgId != atomic_load_64(&((SStreamTriggerTask *)pTask)->historyPullRetryWakeId);
       if (!cancelled) tdListAppendNode(&gStreamTriggerWaitList, pNode);
       taosWUnLockLatch(&gStreamTriggerWaitLatch);
       if (cancelled) taosMemoryFree(pNode);
@@ -5359,7 +5401,7 @@ static int32_t stDropTimeAlignBoundary(SSTriggerRealtimeContext *context, bool c
     progress->timeAlignBoundLen = 0;
     progress->timeAlignRound = 0;
     progress->timeAlignHasVersion = false;
-    progress->pendingPulls = 0;
+    if (!progress->vtableBindingRepublish) progress->pendingPulls = 0;
   }
   if (completed || !context->timeAlignRestart) {
     tSimpleHashCleanup(context->pOrdinaryBeforeInput);
@@ -5483,6 +5525,10 @@ static int32_t stHistoryTimeAlignBoundaryRsp(SSTriggerHistoryContext *ctx, SSTri
   int32_t                vgId = (int32_t)route->requestGid;
   SSTriggerTsdbProgress *progress = tSimpleHashGet(ctx->pReaderTsdbProgress, &vgId, sizeof(vgId));
   if (!progress || progress->taskAddr.taskId != req->base.readerTaskId || progress->timeAlignBound) return 0;
+  if (rsp->code == TSDB_CODE_STREAM_TASK_NOT_READY && ctx->pTask->isVirtualTable) {
+    TAOS_CHECK_RETURN(stTriggerTaskRebindOnNotReady(ctx->pTask, ctx->sessionId, progress->taskAddr.taskId, rsp->code));
+    return stCancelHistoryTimeAlignRound(ctx);
+  }
   if (rsp->code) {
     if (route->manualAttempt.chainId && stRetryTimeAlignScanPage(rsp->code))
       return stFailManualTimeAlignRead(ctx, route, rsp->code);
@@ -5566,6 +5612,13 @@ static int32_t stReceiveTimeAlignBound(SSTriggerWalProgress *progress, const SRp
 static bool stStateTrueForRequiresWalReplay(const SStreamTriggerTask *pTask);
 
 static int32_t stTimeAlignBoundaryRsp(SStreamTriggerTask *task, SSTriggerAHandle *route, SRpcMsg *rsp) {
+  SRpcMsg reply = *rsp;
+  if (rsp->code == TSDB_CODE_STREAM_TASK_NOT_EXIST && rsp->contLen == sizeof(uint32_t) && rsp->pCont) {
+    uint32_t reason = 0;
+    memcpy(&reason, rsp->pCont, sizeof(reason));
+    if (ntohl(reason) == (uint32_t)TSDB_CODE_STREAM_TASK_NOT_READY) reply.code = TSDB_CODE_STREAM_TASK_NOT_READY;
+  }
+  rsp = &reply;
   if (route->sessionId == STREAM_TRIGGER_HISTORY_SESSIONID)
     return stHistoryTimeAlignBoundaryRsp(task->pHistoryContext, route, rsp);
   SSTriggerRealtimeContext             *context = stTimeAlignRealtimeOwner(task);
@@ -5577,8 +5630,21 @@ static int32_t stTimeAlignBoundaryRsp(SStreamTriggerTask *task, SSTriggerAHandle
   if (!context->timeAlignBoundsPending) return 0;
   int32_t               vgId = (int32_t)route->requestGid;
   SSTriggerWalProgress *progress = tSimpleHashGet(context->pReaderWalProgress, &vgId, sizeof(vgId));
-  if (!progress || progress->pTaskAddr->taskId != req->base.readerTaskId) return 0;
+  if (!progress) return 0;
+  if (progress->pTaskAddr->taskId != req->base.readerTaskId) {
+    if (!task->isVirtualTable || !progress->vtableBindingStale || progress->timeAlignRound != id) return 0;
+    // This round cannot admit a boundary from the retired Reader.
+    stDebug("discard aligned boundary after reader replacement, streamId:%" PRIx64 ", round:%" PRIu64 ", node:%d",
+            task->task.streamId, id, vgId);
+    if (context->pRecovery) return stTriggerTaskAbortNestedRecovery(task, context->pRecovery, TSDB_CODE_NEED_RETRY);
+    return stDropTimeAlignBoundary(context, false);
+  }
   if (progress->timeAlignRound != id || progress->timeAlignBoundRsp) return 0;
+  if (rsp->code == TSDB_CODE_STREAM_TASK_NOT_READY && task->isVirtualTable) {
+    TAOS_CHECK_RETURN(stTriggerTaskRebindOnNotReady(task, context->sessionId, progress->pTaskAddr->taskId, rsp->code));
+    return context->pRecovery ? stTriggerTaskAbortNestedRecovery(task, context->pRecovery, TSDB_CODE_NEED_RETRY)
+                              : stCancelRealtimeTimeAlignRound(context);
+  }
   int32_t code = rsp->code ? rsp->code : stReceiveTimeAlignBound(progress, rsp);
   if (code) {
     if (context->pRecovery) return stTriggerTaskAbortNestedRecovery(task, context->pRecovery, code);
@@ -6292,6 +6358,10 @@ static int32_t stTimeAlignWalCheckRsp(SStreamTriggerTask *task, const STimeAlign
   SSTriggerWalProgress *progress = tSimpleHashGet(ctx->pReaderWalProgress, &page->vgId, sizeof(page->vgId));
   if (!progress || !progress->timeAlignWalCheck.metaReply || progress->timeAlignWalCheck.pageId != page->pageId)
     return 0;
+  if (rsp->code == TSDB_CODE_STREAM_TASK_NOT_READY && task->isVirtualTable) {
+    TAOS_CHECK_RETURN(stTriggerTaskRebindOnNotReady(task, ctx->sessionId, progress->pTaskAddr->taskId, rsp->code));
+    return stCancelRealtimeTimeAlignRound(ctx);
+  }
   if (rsp->code && rsp->code != TSDB_CODE_STREAM_NO_DATA) return stRetryTimeAlignWalCheck(ctx, progress, rsp->code);
   STimeAlignWalProbe *cells = taosArrayGet(progress->timeAlignWalCheck.cells, progress->timeAlignWalCheck.offset);
   if (rsp->code == TSDB_CODE_STREAM_NO_DATA) {
@@ -6561,14 +6631,15 @@ static int32_t stResultReaderReply(SStreamTriggerTask *task, const SSTriggerAHan
     stFinishResultCheck(*owner, check, TSDB_CODE_STREAM_EXEC_CANCELLED);
   } else if (check->deadlineNs <= taosGetMonoTimestampNs()) {
     stFinishResultCheck(*owner, check, TSDB_CODE_NEED_RETRY);
-  } else if (code == TSDB_CODE_STREAM_TASK_NOT_EXIST) {
+  } else if (code == TSDB_CODE_STREAM_TASK_NOT_EXIST || code == TSDB_CODE_STREAM_TASK_NOT_READY) {
+    TAOS_CHECK_RETURN(stTriggerTaskRebindOnNotReady(task, route->sessionId, route->requestGid, code));
     stFinishResultCheck(*owner, check, TSDB_CODE_STREAM_EXEC_CANCELLED);
     if (route->sessionId == STREAM_TRIGGER_HISTORY_SESSIONID) {
       TAOS_CHECK_RETURN(stCancelHistoryTimeAlignRound(task->pHistoryContext));
     } else {
       TAOS_CHECK_RETURN(stCancelRealtimeTimeAlignRound(task->pRealtimeContext));
     }
-    return code;
+    return code == TSDB_CODE_STREAM_TASK_NOT_READY && task->isVirtualTable ? TSDB_CODE_SUCCESS : code;
   } else {
     stFinishResultCheck(*owner, check, code ? TSDB_CODE_NEED_RETRY : 0);
   }
@@ -6592,6 +6663,10 @@ static int32_t stTimeAlignValidationRsp(SStreamTriggerTask *task, const SSTrigge
   const SStreamTaskAddr *addr = hist ? &tsdb->taskAddr : wal->pTaskAddr;
   uint64_t              *ack = hist ? &tsdb->timeAlignValidationAck : &wal->timeAlignValidationAck;
   if (addr->taskId != route->requestGid || *ack == op) return 0;
+  if (code == TSDB_CODE_STREAM_TASK_NOT_READY && task->isVirtualTable) {
+    TAOS_CHECK_RETURN(stTriggerTaskRebindOnNotReady(task, route->sessionId, addr->taskId, code));
+    code = TSDB_CODE_STREAM_NO_CONTEXT;
+  }
   if (code) return stTimeAlignValidationError(task, route->sessionId, state, code);
   *ack = op;
   if (--state->pending) return 0;
@@ -6630,6 +6705,10 @@ static int32_t stTimeAlignSeedRsp(SStreamTriggerTask *task, SSTriggerAHandle *ha
     return 0;
   input->inFlight = false;
   int32_t code = rpc->code;
+  if (code == TSDB_CODE_STREAM_TASK_NOT_READY && task->isVirtualTable) {
+    TAOS_CHECK_RETURN(stTriggerTaskRebindOnNotReady(task, route->key.session, input->address.taskId, code));
+    return stEndTimeAlignScan(task, route->key.session, TSDB_CODE_STREAM_NO_CONTEXT);
+  }
   if (code && code != TSDB_CODE_STREAM_NO_DATA) goto page_error;
   SSTriggerTimeAlignDataRsp result = {.done = code == TSDB_CODE_STREAM_NO_DATA};
   if (result.done) {
@@ -6769,6 +6848,10 @@ static int32_t stTimeAlignBodyRsp(SStreamTriggerTask *task, SSTriggerAHandle *rp
         !body->inFlight)
       continue;
     body->inFlight = false;
+    if (rpc->code == TSDB_CODE_STREAM_TASK_NOT_READY && task->isVirtualTable) {
+      TAOS_CHECK_RETURN(stTriggerTaskRebindOnNotReady(task, ctx->sessionId, body->address.taskId, rpc->code));
+      return stEndTimeAlignScan(task, ctx->sessionId, TSDB_CODE_STREAM_NO_CONTEXT);
+    }
     if (rpc->code && rpc->code != TSDB_CODE_STREAM_NO_DATA) {
       if (!stRetryTimeAlignScanPage(rpc->code)) return stEndTimeAlignScan(task, ctx->sessionId, rpc->code);
       if (rpcRoute->manualAttempt.chainId) return stFailManualTimeAlignRead(ctx, rpcRoute, rpc->code);
@@ -18258,37 +18341,79 @@ int32_t stTriggerTaskUndeploy(SStreamTriggerTask **ppTask, bool force) {
   return stTriggerTaskUndeployImpl(ppTask, &pTask->task.undeployMsg, pTask->task.undeployCb);
 }
 
-static int32_t stTriggerTaskRequestRealtimeWake(SStreamTriggerTask *pTask) {
-  if (pTask == NULL || pTask->pRealtimeContext == NULL) {
-    return TSDB_CODE_INVALID_PARA;
+static int32_t stTriggerTaskQueueRealtimeControl(SStreamTriggerTask *pTask, ESTriggerCtrlType type,
+                                                int64_t readerTaskId, const SStreamMgmtRsp *pReaderInfo) {
+  SSTriggerCtrlRequest req = {.type = type,
+                            .streamId = pTask->task.streamId,
+                            .taskId = pTask->task.taskId,
+                            .sessionId = type == STRIGGER_CTRL_READER_BOUND ? STREAM_TRIGGER_HISTORY_SESSIONID
+                                                                          : STREAM_TRIGGER_REALTIME_SESSIONID,
+                            .readerTaskId = readerTaskId};
+  int32_t headerLen = tSerializeSTriggerCtrlRequest(NULL, 0, &req);
+  if (headerLen <= 0) return headerLen < 0 ? headerLen : TSDB_CODE_INTERNAL_ERROR;
+  SEncoder encoder = {0};
+  uint32_t bodySize = 0;
+  if (pReaderInfo != NULL) {
+    tEncoderInit(&encoder, NULL, 0);
+    int32_t code = tEncodeSStreamMgmtRsp(&encoder, pReaderInfo);
+    bodySize = encoder.pos;
+    tEncoderClear(&encoder);
+    TAOS_CHECK_RETURN(code);
   }
-
-  SSTriggerCtrlRequest req = {.type = STRIGGER_CTRL_START,
-                              .streamId = pTask->task.streamId,
-                              .taskId = pTask->task.taskId,
-                              .sessionId = pTask->pRealtimeContext->sessionId};
-  SRpcMsg              msg = {.msgType = TDMT_STREAM_TRIGGER_CTRL};
-  msg.contLen = tSerializeSTriggerCtrlRequest(NULL, 0, &req);
-  if (msg.contLen <= 0) {
-    return TSDB_CODE_INTERNAL_ERROR;
-  }
+  if (bodySize > (uint32_t)(INT32_MAX - headerLen)) return TSDB_CODE_OUT_OF_RANGE;
+  int32_t bodyLen = (int32_t)bodySize;
+  SRpcMsg msg = {.msgType = TDMT_STREAM_TRIGGER_CTRL, .contLen = headerLen + bodyLen};
   msg.pCont = rpcMallocCont(msg.contLen);
-  if (msg.pCont == NULL) {
-    return terrno;
+  if (msg.pCont == NULL) return terrno;
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (tSerializeSTriggerCtrlRequest(msg.pCont, headerLen, &req) != headerLen) {
+    code = TSDB_CODE_INTERNAL_ERROR;
+  } else if (pReaderInfo != NULL) {
+    tEncoderInit(&encoder, (char *)msg.pCont + headerLen, bodyLen);
+    code = tEncodeSStreamMgmtRsp(&encoder, pReaderInfo);
+    tEncoderClear(&encoder);
   }
-  int32_t tlen = tSerializeSTriggerCtrlRequest(msg.pCont, msg.contLen, &req);
-  if (tlen != msg.contLen) {
-    rpcFreeCont(msg.pCont);
-    return TSDB_CODE_INTERNAL_ERROR;
+  if (code == TSDB_CODE_SUCCESS) {
+    TRACE_SET_ROOTID(&msg.info.traceId, pTask->task.streamId);
+    TRACE_SET_MSGID(&msg.info.traceId, tGenIdPI64());
+    SMsgCb *pCb = &gStreamMgmt.msgCb;
+    code = pCb->putToQueueFp(pCb->mgmt, STREAM_TRIGGER_QUEUE, &msg);
   }
-  TRACE_SET_ROOTID(&msg.info.traceId, pTask->task.streamId);
-  TRACE_SET_MSGID(&msg.info.traceId, tGenIdPI64());
-
-  SMsgCb *pCb = &gStreamMgmt.msgCb;
-  int32_t code = pCb->putToQueueFp(pCb->mgmt, STREAM_TRIGGER_QUEUE, &msg);
   if (code != TSDB_CODE_SUCCESS) {
     rpcFreeCont(msg.pCont);
+    ST_TASK_WLOG("failed to queue realtime control, type:%d, readerTaskId:%" PRIx64 ", code:%s", (int32_t)type,
+                 readerTaskId, tstrerror(code));
   }
+  return code;
+}
+
+static int32_t stTriggerTaskRequestRealtimeWake(SStreamTriggerTask *pTask) {
+  if (pTask == NULL || pTask->pRealtimeContext == NULL) return TSDB_CODE_INVALID_PARA;
+  return stTriggerTaskQueueRealtimeControl(pTask, STRIGGER_CTRL_START, 0, NULL);
+}
+
+int32_t stTriggerTaskQueueReaderInfo(SStreamTriggerTask *pTask, const SStreamMgmtRsp *pRsp) {
+  return stTriggerTaskQueueRealtimeControl(pTask, STRIGGER_CTRL_READER_INFO, 0, pRsp);
+}
+
+static int32_t stTriggerTaskApplyQueuedReaderInfo(SStreamTriggerTask *pTask, const SSTriggerCtrlRequest *pReq,
+                                                const SRpcMsg *pMsg) {
+  int32_t headerLen = tSerializeSTriggerCtrlRequest(NULL, 0, pReq);
+  if (headerLen <= 0 || headerLen >= pMsg->contLen) return TSDB_CODE_INVALID_MSG;
+  SStreamMgmtRsp rsp = {0};
+  SDecoder       decoder = {0};
+  tDecoderInit(&decoder, (char *)pMsg->pCont + headerLen, pMsg->contLen - headerLen);
+  int32_t code = tDecodeSStreamMgmtRsp(&decoder, &rsp);
+  if (code == TSDB_CODE_SUCCESS) {
+    if (rsp.header.msgType == STREAM_MSG_ORIGTBL_READER_INFO ||
+        rsp.header.msgType == STREAM_MSG_MIXED_ORIGTBL_READER_INFO) {
+      code = stTriggerTaskExecute(pTask, &rsp.header);
+    } else {
+      code = TSDB_CODE_INVALID_MSG;
+    }
+  }
+  tFreeSStreamMgmtRsp(&rsp);
+  tDecoderClear(&decoder);
   return code;
 }
 
@@ -18559,6 +18684,7 @@ int32_t stTriggerTaskExecute(SStreamTriggerTask *pTask, const SStreamMsg *pMsg) 
                               _end, TSDB_CODE_INVALID_PARA);
       }
       QUERY_CHECK_NULL(pTask->readerList, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
+      taosWLockLatch(&pTask->readerListLock);
       SArray *pRespReaders = pRsp->cont.readerList;
       for (int32_t i = 0; pRespReaders != NULL && i < taosArrayGetSize(pRespReaders); i++) {
         SStreamTaskAddr *pRespReader = taosArrayGet(pRespReaders, i);
@@ -18574,13 +18700,21 @@ int32_t stTriggerTaskExecute(SStreamTriggerTask *pTask, const SStreamMsg *pMsg) 
           if (pReader->taskId != pRespReader->taskId) {
             ST_TASK_DLOG("update WAL reader task for nodeId:%d oldTaskId:%" PRId64 " newTaskId:%" PRId64,
                          pReader->nodeId, pReader->taskId, pRespReader->taskId);
+            // A replaced reader task starts unbound on the vnode side just like a new one.
+            SSTriggerWalProgress *pReplaced =
+                tSimpleHashGet(pTask->pRealtimeContext->pReaderWalProgress, &pReader->nodeId, sizeof(int32_t));
+            if (pReplaced != NULL) pReplaced->vtableBindingStale = true;
           }
           *pReader = *pRespReader;
         } else {
           void *px = taosArrayPush(pTask->readerList, pRespReader);
-          QUERY_CHECK_NULL(px, code, lino, _end, terrno);
+          if (px == NULL) {
+            taosWUnLockLatch(&pTask->readerListLock);
+            QUERY_CHECK_NULL(px, code, lino, _end, terrno);
+          }
         }
       }
+      taosWUnLockLatch(&pTask->readerListLock);
 
       for (int32_t i = 0; i < TARRAY_SIZE(pTask->readerList); i++) {
         SStreamTaskAddr *pReader = TARRAY_GET_ELEM(pTask->readerList, i);
@@ -18597,6 +18731,10 @@ int32_t stTriggerTaskExecute(SStreamTriggerTask *pTask, const SStreamMsg *pMsg) 
         pProgress = tSimpleHashGet(pTask->pRealtimeContext->pReaderWalProgress, &pReader->nodeId, sizeof(int32_t));
         QUERY_CHECK_NULL(pProgress, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
         pProgress->pTaskAddr = pReader;
+        // A reader created after the last binding publish has an unbound vnode-side task.
+        pProgress->vtableBindingStale = true;
+        pProgress->needsInitialBindingBoundary = pTask->virTableInfoReady && !pContext->boundDetermined &&
+                                                 pContext->status == STRIGGER_CONTEXT_DETERMINE_BOUND;
         SSTriggerPullRequest *pPullReq = &pProgress->pullReq.base;
         pPullReq->streamId = pTask->task.streamId;
         pPullReq->sessionId = pContext->sessionId;
@@ -18622,6 +18760,9 @@ int32_t stTriggerTaskExecute(SStreamTriggerTask *pTask, const SStreamMsg *pMsg) 
         pProgress->pCalcBlock = taosMemoryCalloc(1, sizeof(SSDataBlock));
         QUERY_CHECK_NULL(pProgress->pCalcBlock, code, lino, _end, terrno);
         stTriggerTaskUpdateReaderProgress(pTask, pProgress);
+      }
+      if (pTask->isVirtualTable && pTask->pRealtimeContext != NULL) {
+        pTask->pRealtimeContext->bindingsDirty = true;
       }
       atomic_store_64(&pTask->waitingMgmtReqId, -1);
       atomic_store_8(&pTask->realtimeStarted, 0);
@@ -20814,24 +20955,35 @@ static int32_t stTriggerTaskProcNestedInputRspAt(SSTriggerRealtimeContext *pCont
     return owner == STREAM_NESTED_INPUT_REALTIME ? TSDB_CODE_SUCCESS : TSDB_CODE_INVALID_MSG;
   }
 
-  if (pRsp->code == TSDB_CODE_RPC_NETWORK_UNAVAIL || pRsp->code == TSDB_CODE_STREAM_TASK_NOT_EXIST) {
+  // A missing reader task is still being created or dropped, and a not-ready one has not received its vtable
+  // binding yet: both are transient, so retry them within the same budget instead of failing the nested owner.
+  const bool missingReaderTask =
+      pRsp->code == TSDB_CODE_STREAM_TASK_NOT_EXIST || pRsp->code == TSDB_CODE_STREAM_TASK_NOT_READY;
+  if (pRsp->code == TSDB_CODE_RPC_NETWORK_UNAVAIL || missingReaderTask) {
     if (owner == STREAM_NESTED_INPUT_RECOVERY) {
       return pRsp->code;
     }
-    if (pRsp->code == TSDB_CODE_STREAM_TASK_NOT_EXIST &&
-        !stTriggerTaskConsumeMissingTaskRetry(&pSource->request.base)) {
+    if (missingReaderTask && !stTriggerTaskConsumeMissingTaskRetry(&pSource->request.base)) {
       pSource->inFlight = false;
       pSource->failed = true;
       pSource->errorCode = pRsp->code;
       ST_TASK_DLOG("nested input route exceeded missing reader task retry budget, readerTaskId:%" PRIx64
-                   ", retryCount:%u",
-                   pSource->request.base.readerTaskId, pSource->request.base.retryCount);
+                   ", retryCount:%u, code:%s",
+                   pSource->request.base.readerTaskId, pSource->request.base.retryCount, tstrerror(pRsp->code));
       int32_t clearCode = stRealtimeGroupClearNestedInputOwner(pGroup, true, true, false);
       return clearCode != TSDB_CODE_SUCCESS ? clearCode : pRsp->code;
     }
-    if (pRsp->code == TSDB_CODE_STREAM_TASK_NOT_EXIST) {
-      ST_TASK_DLOG("retry nested input route due to missing reader task, readerTaskId:%" PRIx64 ", retryCount:%u",
-                   pSource->request.base.readerTaskId, pSource->request.base.retryCount);
+    if (missingReaderTask) {
+      ST_TASK_DLOG("retry nested input route due to missing or not-ready reader task, readerTaskId:%" PRIx64
+                   ", retryCount:%u, code:%s",
+                   pSource->request.base.readerTaskId, pSource->request.base.retryCount, tstrerror(pRsp->code));
+      // The reader that could not answer may be missing its vtable binding.
+      if (pRsp->code == TSDB_CODE_STREAM_TASK_NOT_READY && pTask->isVirtualTable) {
+        pContext->bindingsDirty = true;
+        SSTriggerWalProgress *pNotReady =
+            stRealtimeContextFindReaderProgressById(pContext, pSource->request.base.readerTaskId);
+        if (pNotReady != NULL) pNotReady->vtableBindingStale = true;
+      }
     } else {
       ST_TASK_DLOG("retry nested input route since reader task transient error:%s", tstrerror(pRsp->code));
     }
@@ -22012,6 +22164,84 @@ static bool stHistoryIndexPull(int32_t type) {
   return type == STRIGGER_PULL_FIRST_TS || type == STRIGGER_PULL_TSDB_META || type == STRIGGER_PULL_TSDB_META_NEXT;
 }
 
+static void stRealtimeContextMarkReaderBindingStale(SSTriggerRealtimeContext *pContext, int64_t readerTaskId) {
+  SSTriggerWalProgress *pProgress = stRealtimeContextFindReaderProgressById(pContext, readerTaskId);
+  if (pProgress == NULL || pProgress->vtableBindingRepublish) return;
+  pProgress->vtableBindingStale = true;
+  pContext->bindingsDirty = true;
+}
+
+static bool stRealtimeContextDeferUnboundPull(SSTriggerRealtimeContext *pContext, const SSTriggerAHandle *pHandle,
+                                                const SSTriggerPullRequest *pReq) {
+  if (pContext == NULL || !pContext->pTask->virTableInfoReady || pContext->pRecovery != NULL ||
+      IS_PATCHING_VITRUAL_TABLE(pContext) ||
+      pContext->timeAlignRound || pHandle->timeAlignRound || pReq->timeAlignWalRound)
+    return false;
+  bool boundary = pReq->type == STRIGGER_PULL_LAST_TS && pContext->status == STRIGGER_CONTEXT_DETERMINE_BOUND;
+  bool walMeta = pContext->status == STRIGGER_CONTEXT_FETCH_META &&
+                 (pReq->type == STRIGGER_PULL_WAL_META_NEW || pReq->type == STRIGGER_PULL_WAL_META_DATA_NEW);
+  if (!boundary && !walMeta)
+    return false;
+  SSTriggerWalProgress *pProgress = stRealtimeContextFindReaderProgressById(pContext, pReq->readerTaskId);
+  if (pProgress == NULL || &pProgress->pullReq.base != pReq || pProgress->pendingPulls != 1 ||
+      pProgress->pullType != pReq->type ||
+      pProgress->pullBindingRetries >= STREAM_PULL_TASK_NOT_EXIST_RETRY_LIMIT)
+    return false;
+  ++pProgress->pullBindingRetries;
+  --pProgress->pendingPulls;
+  if (boundary)
+    pProgress->needsInitialBindingBoundary = true;
+  else
+    pProgress->walMetaAfterBinding = pReq->type;
+  pProgress->historyGroupsInstalled = false;
+  return true;
+}
+
+static int32_t stTriggerTaskRequestReaderBinding(SStreamTriggerTask *pTask, int64_t sessionId, int64_t readerTaskId) {
+  ST_TASK_DLOG("request binding for reader, sessionId:%" PRId64 ", readerTaskId:%" PRIx64, sessionId, readerTaskId);
+  if (sessionId == STREAM_TRIGGER_REALTIME_SESSIONID) {
+    stRealtimeContextMarkReaderBindingStale(pTask->pRealtimeContext, readerTaskId);
+    return TSDB_CODE_SUCCESS;
+  }
+  return stTriggerTaskQueueRealtimeControl(pTask, STRIGGER_CTRL_REBIND_READER, readerTaskId, NULL);
+}
+
+static int32_t stTriggerTaskRebindOnNotReady(SStreamTriggerTask *pTask, int64_t sessionId, int64_t readerTaskId,
+                                            int32_t replyCode) {
+  if (!pTask->isVirtualTable || replyCode != TSDB_CODE_STREAM_TASK_NOT_READY) return TSDB_CODE_SUCCESS;
+  TAOS_CHECK_RETURN(stTriggerTaskRequestReaderBinding(pTask, sessionId, readerTaskId));
+  if (sessionId == STREAM_TRIGGER_HISTORY_SESSIONID) {
+    SSTriggerHistoryContext *ctx = pTask->pHistoryContext;
+    ctx->bindingRoundReaderId = readerTaskId;
+    ctx->bindingRoundRetries = 0;
+    ctx->bindingRoundRetryAtNs = taosGetMonoTimestampNs() + STREAM_ACT_MIN_DELAY_MSEC * NANOSECOND_PER_MSEC;
+    return stTriggerTaskAddWaitSessionForReason(pTask, sessionId, ctx->bindingRoundRetryAtNs,
+                                                STREAM_TRIGGER_WAIT_PULL_RETRY);
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static bool stHistoryPullOpensItsOwnCursor(ESTriggerPullType type) {
+  switch (type) {
+    case STRIGGER_PULL_FIRST_TS:
+    case STRIGGER_PULL_TSDB_META:
+    case STRIGGER_PULL_TSDB_TS_DATA:
+    case STRIGGER_PULL_TSDB_TRIGGER_DATA:
+    case STRIGGER_PULL_TSDB_CALC_DATA:
+    case STRIGGER_PULL_TSDB_DATA:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static int32_t stHistoryContextWaitForReaderBinding(SSTriggerHistoryContext *ctx, SSTriggerPullRequest *pReq) {
+  TAOS_CHECK_RETURN(stTriggerTaskRequestReaderBinding(ctx->pTask, ctx->sessionId, pReq->readerTaskId));
+  pReq->waitForReaderBinding = true;
+  pReq->retryDueNs = taosGetMonoTimestampNs() + STREAM_ACT_MIN_DELAY_MSEC * NANOSECOND_PER_MSEC;
+  return stTriggerTaskAddWaitSessionForReason(ctx->pTask, ctx->sessionId, pReq->retryDueNs, STREAM_TRIGGER_WAIT_PULL_RETRY);
+}
+
 int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t *pErrTaskId) {
   int32_t             code = 0;
   int32_t             lino = 0;
@@ -22021,6 +22251,7 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
   bool                retryScheduled = false;
   bool                failureRecordedByChild = false;
   int64_t             debugSessionId = 0;
+  int64_t             workerSessionId = 0;
 
   *pErrTaskId = pStreamTask->taskId;
 
@@ -22032,6 +22263,7 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
     SSTriggerAHandle *pAhandle = ahandle->param;
     QUERY_CHECK_NULL(pAhandle, code, lino, _end, TSDB_CODE_INVALID_MSG);
     QUERY_CHECK_NULL(pAhandle->param, code, lino, _end, TSDB_CODE_INVALID_MSG);
+    workerSessionId = pAhandle->sessionId;
     if (pAhandle->paramType == STRIGGER_AHANDLE_PARAM_RESULT_VALIDATE) {
       if (pAhandle->streamId == pTask->task.streamId && pAhandle->taskId == pTask->task.taskId)
         code = stResultReaderReply(pTask, pAhandle, pRsp->code);
@@ -22103,6 +22335,9 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
       goto _end;
     }
     if (pAhandle->paramType == STRIGGER_AHANDLE_PARAM_PERIOD_INPUT) {
+      if (pAhandle->streamId != pTask->task.streamId || pAhandle->taskId != pTask->task.taskId ||
+          pAhandle->sessionId != STREAM_TRIGGER_REALTIME_SESSIONID)
+        goto _end;
       SSTriggerPeriodInput *pPeriodInput = stRealtimePeriodFindInput(pTask->pRealtimeContext, pAhandle->param);
       if (pPeriodInput == NULL || !pPeriodInput->inFlight || pAhandle->requestGeneration != pPeriodInput->generation ||
           pAhandle->requestType != pPeriodInput->request.base.type)
@@ -22132,11 +22367,21 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
             pAhandle->param != &progress->pullReq.base || pAhandle->requestType != progress->pullReq.base.type)
           goto _end;
         progress->timeAlignIndexRequest = 0;
-        if ((pRsp->code == TSDB_CODE_STREAM_NO_CONTEXT || pRsp->code == TSDB_CODE_STREAM_TASK_NOT_EXIST) &&
+        if ((pRsp->code == TSDB_CODE_STREAM_NO_CONTEXT || pRsp->code == TSDB_CODE_STREAM_TASK_NOT_EXIST ||
+             pRsp->code == TSDB_CODE_STREAM_TASK_NOT_READY) &&
             (!pAhandle->manualAttempt.chainId ||
              (stTriggerTaskIsCurrentManualResponse(pTask, pAhandle) && !ctx->pManualRecalcRequest->retryScheduled))) {
-          missingHistoryIndexReader = pRsp->code == TSDB_CODE_STREAM_TASK_NOT_EXIST;
-          code = stEndTimeAlignScan(pTask, ctx->sessionId, pRsp->code);
+          // A not-ready reader never served the index pull, so it counts as a missing reader: the scan is
+          // ended and the code is reported for recovery instead of failing the current attempt.
+          if (pRsp->code == TSDB_CODE_STREAM_TASK_NOT_READY && pTask->isVirtualTable) {
+            code = stTriggerTaskRebindOnNotReady(pTask, workerSessionId, progress->taskAddr.taskId, pRsp->code);
+            QUERY_CHECK_CODE(code, lino, _end);
+            code = stEndTimeAlignScan(pTask, ctx->sessionId, TSDB_CODE_STREAM_NO_CONTEXT);
+          } else {
+            missingHistoryIndexReader =
+                pRsp->code == TSDB_CODE_STREAM_TASK_NOT_EXIST || pRsp->code == TSDB_CODE_STREAM_TASK_NOT_READY;
+            code = stEndTimeAlignScan(pTask, ctx->sessionId, pRsp->code);
+          }
           goto _end;
         }
       }
@@ -22164,6 +22409,58 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
     }
     SSTriggerPullRequest *pReq = pAhandle->param;
     debugSessionId = pReq->sessionId;
+    if (workerSessionId == STREAM_TRIGGER_REALTIME_SESSIONID && pReq->type == STRIGGER_PULL_SET_TABLE &&
+        pTask->pRealtimeContext) {
+      SSTriggerRealtimeContext *ctx = pTask->pRealtimeContext;
+      SSTriggerWalProgress *progress = stRealtimeContextFindReaderProgressById(ctx, pReq->readerTaskId);
+      if (progress && &progress->pullReq.base == pReq) {
+        if (pRsp->code == TSDB_CODE_SUCCESS) {
+          // The reader accepted the binding; a later loss starts a new budget.
+          progress->vtableBindingRepublishFails = 0;
+        } else if (progress->vtableBindingRepublish && progress->pendingPulls == 1 &&
+                   (pRsp->code == TSDB_CODE_STREAM_TASK_NOT_EXIST ||
+                    pRsp->code == TSDB_CODE_STREAM_TASK_NOT_READY || stTimeAlignSourceRoundNeedsRetry(pRsp->code))) {
+          --progress->pendingPulls;
+          progress->vtableBindingRepublish = false;
+          progress->vtableBindingStale = true;
+          ctx->bindingsDirty = true;
+          // A reader that keeps answering after the republish is gone rather than unbound. The resend clears
+          // the request retry count, so bound the consecutive failures per reader instead of re-arming the
+          // backoff forever and letting the other readers wait on this batch.
+          if (++progress->vtableBindingRepublishFails >= STREAM_PULL_TASK_NOT_EXIST_RETRY_LIMIT) {
+            progress->vtableBindingRepublishFails = 0;
+            *pErrTaskId = pStreamTask->taskId;
+            code = pRsp->code;
+            ST_TASK_WLOG("vtable binding republish failed %d times, report failure for recovery, readerTaskId:%"
+                         PRIx64, STREAM_PULL_TASK_NOT_EXIST_RETRY_LIMIT, pReq->readerTaskId);
+            goto _end;
+          }
+          code = stRealtimeContextScheduleBindingRetry(ctx, pRsp->code);
+          goto _end;
+        }
+      }
+    }
+    bool historyNotReady = pRsp->code == TSDB_CODE_STREAM_TASK_NOT_READY && pTask->isVirtualTable &&
+                           workerSessionId == STREAM_TRIGGER_HISTORY_SESSIONID && pTask->pHistoryContext &&
+                           pAhandle->streamId == pTask->task.streamId && pAhandle->taskId == pTask->task.taskId &&
+                           pReq->sessionId == workerSessionId;
+    if (historyNotReady && !pAhandle->timeAlignRound &&
+        (!pAhandle->manualAttempt.chainId ||
+         (stTriggerTaskIsCurrentManualResponse(pTask, pAhandle) &&
+          !pTask->pHistoryContext->pManualRecalcRequest->retryScheduled)) &&
+        stHistoryPullOpensItsOwnCursor(pReq->type) && stTriggerTaskConsumeMissingTaskRetry(pReq)) {
+      SSTriggerHistoryContext *ctx = pTask->pHistoryContext;
+      code = stHistoryContextWaitForReaderBinding(ctx, pReq);
+      QUERY_CHECK_CODE(code, lino, _end);
+      code = tdListAppend(&ctx->retryPullReqs, &pReq);
+      QUERY_CHECK_CODE(code, lino, _end);
+      SSTriggerHistoryPeerSource *pSource = stHistoryContextFindNestedSourceByRequest(ctx, pReq);
+      if (pSource != NULL) pSource->inFlight = false;
+      retryScheduled = true;
+      ST_TASK_DLOG("wait for reader binding before retrying history request, readerTaskId:%" PRIx64 ", type:%d",
+                   pReq->readerTaskId, (int32_t)pReq->type);
+      goto _end;
+    }
     if (pAhandle->manualAttempt.chainId != 0) {
       bool                    current = stTriggerTaskIsCurrentManualResponse(pTask, pAhandle);
       SSTriggerRecalcRequest *pManualReq = current ? pTask->pHistoryContext->pManualRecalcRequest : NULL;
@@ -22171,6 +22468,9 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
       bool                    failed = pRsp->code != TSDB_CODE_SUCCESS && pRsp->code != TSDB_CODE_STREAM_NO_DATA &&
                     pRsp->code != TSDB_CODE_STREAM_NO_CONTEXT;
       if (!current || failed || draining) {
+        if (historyNotReady && current && !draining) {
+          TAOS_UNUSED(stTriggerTaskRequestReaderBinding(pTask, workerSessionId, pReq->readerTaskId));
+        }
         code = stTriggerTaskDrainManualResponse(pTask, pAhandle, true, failed ? pRsp->code : TSDB_CODE_SUCCESS);
         QUERY_CHECK_CODE(code, lino, _end);
         goto _end;
@@ -22269,7 +22569,32 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
           code = pRsp->code;
           QUERY_CHECK_CODE(code, lino, _end);
         }
-        bool missingTask = pRsp->code == TSDB_CODE_STREAM_TASK_NOT_EXIST;
+        bool notReady = pRsp->code == TSDB_CODE_STREAM_TASK_NOT_READY;
+        if (notReady && pTask->isVirtualTable) {
+          TAOS_UNUSED(stTriggerTaskRequestReaderBinding(pTask, workerSessionId, pReq->readerTaskId));
+          ST_TASK_DLOG("reader task is not ready, republish vtable bindings, readerTaskId:%" PRIx64,
+                       pReq->readerTaskId);
+          if (workerSessionId == STREAM_TRIGGER_REALTIME_SESSIONID &&
+              stRealtimeContextDeferUnboundPull(pTask->pRealtimeContext, pAhandle, pReq)) {
+            ST_TASK_DLOG("defer pull type:%d until reader binding is confirmed, readerTaskId:%" PRIx64,
+                         pReq->type, pReq->readerTaskId);
+            SSTriggerRealtimeContext *pContext = pTask->pRealtimeContext;
+            code = stRealtimeContextTryPublishDirtyBindings(pContext);
+            QUERY_CHECK_CODE(code, lino, _end);
+            goto _end;
+          }
+        }
+        // A not-ready reader never served the request, so it must not be reported as an empty answer:
+        // that would let the history side confirm a range with missing rows. Route it through the same
+        // retry-with-budget path as a reader that is still being created, and only report a failure for
+        // recovery when the pull cannot be resent safely (vtable WAL/FIRST_TS pulls) or the budget is gone.
+        if (notReady && pTask->isVirtualTable && pTask->pRealtimeContext != NULL &&
+            workerSessionId == STREAM_TRIGGER_REALTIME_SESSIONID) {
+          stRealtimeContextMarkReaderBindingStale(pTask->pRealtimeContext, pReq->readerTaskId);
+          code = stRealtimeContextTryPublishDirtyBindings(pTask->pRealtimeContext);
+          QUERY_CHECK_CODE(code, lino, _end);
+        }
+        bool missingTask = pRsp->code == TSDB_CODE_STREAM_TASK_NOT_EXIST || notReady;
         if (missingTask) {
           // A reader answers STREAM_TASK_NOT_EXIST while it is still being created - a deploy that adds
           // readers at runtime publishes them to the trigger before the vnode holds the task - or while it
@@ -22284,7 +22609,7 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
           if (!retryQueued) {
             *pErrTaskId = pStreamTask->taskId;
             code = pRsp->code;
-            ST_TASK_WLOG("reader task is missing, report trigger failure for recovery, readerTaskId:%" PRIx64
+            ST_TASK_WLOG("reader task is missing or not ready, report failure for recovery, readerTaskId:%" PRIx64
                          ", triggerTaskId:%" PRIx64 ", retryCount:%u",
                          pReq->readerTaskId, pStreamTask->taskId, pReq->retryCount);
             QUERY_CHECK_CODE(code, lino, _end);
@@ -22339,6 +22664,7 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
     QUERY_CHECK_NULL(ahandle, code, lino, _end, TSDB_CODE_INVALID_MSG);
     SSTriggerAHandle *pAhandle = ahandle->param;
     QUERY_CHECK_NULL(pAhandle, code, lino, _end, TSDB_CODE_INVALID_MSG);
+    workerSessionId = pAhandle->sessionId;
     SSTriggerCalcRequest *pReq = pAhandle->param;
     QUERY_CHECK_NULL(pReq, code, lino, _end, TSDB_CODE_INVALID_MSG);
     uint64_t generation = 0;
@@ -22423,11 +22749,63 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
     code = tDeserializeSTriggerCtrlRequest(pRsp->pCont, pRsp->contLen, &req);
     QUERY_CHECK_CODE(code, lino, _end);
     debugSessionId = req.sessionId;
+    workerSessionId = req.sessionId;
     switch (req.type) {
+      case STRIGGER_CTRL_READER_INFO:
+        if (req.sessionId != STREAM_TRIGGER_REALTIME_SESSIONID) break;
+        code = stTriggerTaskApplyQueuedReaderInfo(pTask, &req, pRsp);
+        QUERY_CHECK_CODE(code, lino, _end);
+        break;
+      case STRIGGER_CTRL_REBIND_READER:
+        if (req.sessionId != STREAM_TRIGGER_REALTIME_SESSIONID ||
+            atomic_load_32((int32_t *)&pStreamTask->status) == STREAM_STATUS_FAILED)
+          break;
+        stRealtimeContextMarkReaderBindingStale(pTask->pRealtimeContext, req.readerTaskId);
+        {
+          SSTriggerWalProgress *progress =
+              stRealtimeContextFindReaderProgressById(pTask->pRealtimeContext, req.readerTaskId);
+          if (progress) progress->notifyHistoryOnBinding = true;
+        }
+        break;
+      case STRIGGER_CTRL_READER_BOUND: {
+        SSTriggerHistoryContext *ctx = pTask->pHistoryContext;
+        if (req.sessionId != STREAM_TRIGGER_HISTORY_SESSIONID || ctx == NULL) break;
+        bool resume = false;
+        if (ctx->bindingRoundReaderId == req.readerTaskId) {
+          ctx->bindingRoundReaderId = 0;
+          resume = ctx->timeAlignRestart;
+        }
+        bool requeued = false;
+        for (SListNode *node = TD_DLIST_HEAD(&ctx->retryPullReqs); node; node = TD_DLIST_NODE_NEXT(node)) {
+          SSTriggerPullRequest *pReq = *(SSTriggerPullRequest **)node->data;
+          if (pReq->readerTaskId != req.readerTaskId || !pReq->waitForReaderBinding) continue;
+          pReq->waitForReaderBinding = false;
+          pReq->retryDueNs = 0;
+          requeued = true;
+          resume = true;
+        }
+        if (resume) {
+          // The retry list is driven directly below, so drop the deadline it was armed with; the binding
+          // round alone keeps its own wake because no request is re-sent for it here.
+          if (requeued) stTriggerTaskCancelPullRetryWake(pTask, STREAM_TRIGGER_HISTORY_SESSIONID);
+          code = stHistoryContextCheck(ctx);
+        }
+        QUERY_CHECK_CODE(code, lino, _end);
+        break;
+      }
       case STRIGGER_CTRL_GROUP_COL_RETRY:
+      case STRIGGER_CTRL_HISTORY_PULL_RETRY:
       case STRIGGER_CTRL_WAL_CHECKPOINT:
       case STRIGGER_CTRL_CALC_RETRY:
       case STRIGGER_CTRL_START: {
+        if (req.type == STRIGGER_CTRL_HISTORY_PULL_RETRY) {
+          int64_t wakeId = TRACE_GET_MSGID(&pRsp->info.traceId);
+          if (req.sessionId != STREAM_TRIGGER_HISTORY_SESSIONID || !wakeId ||
+              atomic_val_compare_exchange_64(&pTask->historyPullRetryWakeId, wakeId, 0) != wakeId) {
+            ST_TASK_DLOG("ignore expired history pull retry, wakeId:%" PRIx64, wakeId);
+            break;
+          }
+        }
         if (req.type == STRIGGER_CTRL_WAL_CHECKPOINT || req.type == STRIGGER_CTRL_GROUP_COL_RETRY) {
           SSTriggerRealtimeContext *ctx = pTask->pRealtimeContext;
           if (req.sessionId != STREAM_TRIGGER_REALTIME_SESSIONID || !ctx) break;
@@ -22449,7 +22827,14 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
           while (atomic_load_8(&pTask->realtimeStarted) == 0) {
             taosMsleep(5);
           }
-          if (pTask->pRealtimeContext && pTask->pRealtimeContext->timeAlignRestart) {
+          if (req.type == STRIGGER_CTRL_START) {
+            code = stRealtimeContextTryPublishDirtyBindings(pTask->pRealtimeContext);
+            QUERY_CHECK_CODE(code, lino, _end);
+          }
+          if (req.type == STRIGGER_CTRL_START && pTask->pRealtimeContext && pTask->pRealtimeContext->timeAlignRestart) {
+            if (pTask->pRealtimeContext->bindingsDirty ||
+                stRealtimeContextHasPendingWalPulls(pTask->pRealtimeContext))
+              break;
             code = stRestartRealtimeTimeAlignRound(pTask);
             QUERY_CHECK_CODE(code, lino, _end);
             break;
@@ -22516,6 +22901,7 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
     // serialized by tSerializeSSTriggerExtPullRsp on the snode side.
     SMsgSendInfo         *ahandle = pRsp->info.ahandle;
     SSTriggerAHandle     *pAhandle = (SSTriggerAHandle *)ahandle->param;
+    workerSessionId = pAhandle->sessionId;
     SSTriggerExtProgress *pProgress = (SSTriggerExtProgress *)pAhandle->param;
     ESTriggerPullType     requestType = (ESTriggerPullType)pAhandle->requestType;
     // Clear in-flight flag before calling proc so it may re-send immediately.
@@ -22571,12 +22957,15 @@ _end:
         pRsp->info.ahandle != NULL) {
       SMsgSendInfo     *pSendInfo = pRsp->info.ahandle;
       SSTriggerAHandle *pAhandle = pSendInfo->param;
-      // A current missing Reader must reach the worker, including during a manual scan or destination validation.
-      bool missingReader =
-          pAhandle && pRsp->code == TSDB_CODE_STREAM_TASK_NOT_EXIST && code == pRsp->code &&
-          (missingHistoryIndexReader || pAhandle->paramType == STRIGGER_AHANDLE_PARAM_TIME_ALIGN_SEED ||
-           pAhandle->paramType == STRIGGER_AHANDLE_PARAM_TIME_ALIGN_BODY ||
-           pAhandle->paramType == STRIGGER_AHANDLE_PARAM_RESULT_VALIDATE);
+      // A current missing or not-ready Reader must reach the worker, including during a manual scan or
+      // destination validation: the attempt stays alive so the redeployed reader can serve it again.
+      bool missingReader = pAhandle &&
+                           (pRsp->code == TSDB_CODE_STREAM_TASK_NOT_EXIST ||
+                            pRsp->code == TSDB_CODE_STREAM_TASK_NOT_READY) &&
+                           code == pRsp->code &&
+                           (missingHistoryIndexReader || pAhandle->paramType == STRIGGER_AHANDLE_PARAM_TIME_ALIGN_SEED ||
+                            pAhandle->paramType == STRIGGER_AHANDLE_PARAM_TIME_ALIGN_BODY ||
+                            pAhandle->paramType == STRIGGER_AHANDLE_PARAM_RESULT_VALIDATE);
       if (pAhandle != NULL && pAhandle->manualAttempt.chainId != 0 && !missingReader &&
           pAhandle->paramType != STRIGGER_AHANDLE_PARAM_TIME_ALIGN_BOUND &&
           !(pTask->pHistoryContext && pTask->pHistoryContext->timeAlignValidation.error == code)) {
@@ -22615,6 +23004,10 @@ _end:
     stTriggerTaskUpdateRealtimeDebugGauges(pTask, pTask->pRealtimeContext);
   } else if (debugSessionId == STREAM_TRIGGER_HISTORY_SESSIONID && pTask->pHistoryContext != NULL) {
     stTriggerTaskUpdateHistoryDebugGauges(pTask, pTask->pHistoryContext);
+  }
+  if (workerSessionId == STREAM_TRIGGER_REALTIME_SESSIONID && code == TSDB_CODE_SUCCESS &&
+      atomic_load_32((int32_t *)&pStreamTask->status) != STREAM_STATUS_FAILED) {
+    code = stRealtimeContextTryPublishDirtyBindings(pTask->pRealtimeContext);
   }
   return code;
 }
@@ -24859,6 +25252,19 @@ static void stPruneTimeAlignWalInputs(SSTriggerRealtimeContext *ctx) {
   }
 }
 
+static void stRealtimeContextDiscardDeferredWalMeta(SSTriggerRealtimeContext *pContext) {
+  SStreamTriggerTask *pTask = pContext->pTask;
+  int32_t             iter = 0;
+  SSTriggerWalProgress *pProgress = NULL;
+  while ((pProgress = tSimpleHashIterate(pContext->pReaderWalProgress, pProgress, &iter)) != NULL) {
+    if (!pProgress->walMetaAfterBinding) continue;
+    ST_TASK_DLOG("discard deferred WAL pull:%d after vtable change, readerTaskId:%" PRIx64,
+                 pProgress->walMetaAfterBinding, pProgress->pTaskAddr->taskId);
+    pProgress->walMetaAfterBinding = 0;
+    pProgress->pullBindingRetries = 0;
+  }
+}
+
 static int32_t stRealtimeContextFinishVtablePatch(SSTriggerRealtimeContext *pContext) {
   int32_t             code = TSDB_CODE_SUCCESS;
   int32_t             lino = 0;
@@ -24868,6 +25274,8 @@ static int32_t stRealtimeContextFinishVtablePatch(SSTriggerRealtimeContext *pCon
   QUERY_CHECK_CODE(code, lino, _end);
   pTask->virTableInfoReady = stTriggerTaskExtBindingsReady(pTask->pExtOrigTableRefs);
   QUERY_CHECK_CONDITION(pTask->virTableInfoReady, code, lino, _end, TSDB_CODE_INVALID_MSG);
+  stRealtimeContextDiscardDeferredWalMeta(pContext);
+  pContext->bindingRepublishContinuation = STRIGGER_PULL_SET_TABLE;
   if (TD_DLIST_NELES(&pContext->groupsToCheck) > 0) {
     pContext->status = STRIGGER_CONTEXT_FETCH_META;
     if (stRealtimeContextHasWalProgress(pContext)) {
@@ -31589,6 +31997,15 @@ static int32_t stRealtimeContextCheckAt(SSTriggerRealtimeContext *pContext, int6
   bool                periodicCheckpointChecked = false;
   bool                wasDrainingWal = pContext->drainingWalCheckpoint;
 
+  if (pContext->bindingsRetryAtNs && !stRealtimeContextHasPendingWalPulls(pContext)) {
+    TAOS_CHECK_RETURN(stRealtimeContextTryPublishDirtyBindings(pContext));
+    if (pContext->bindingsRetryAtNs || stRealtimeContextHasPendingWalPulls(pContext)) {
+      // A pending vtable patch suppresses the republish above, so parking this session would also park
+      // the patch: only the patch handling further down can publish the mapping and clear the deadline.
+      if (!IS_PATCHING_VITRUAL_TABLE(pContext)) return TSDB_CODE_SUCCESS;
+    }
+  }
+
   if (stStateTrueForRequiresWalReplay(pTask) && pTask->fillHistory && pTask->historyCalcStarted &&
       !pContext->stateTrueForHistoryApplied) {
     if (!atomic_load_8(&pTask->historyFinished)) {
@@ -31823,7 +32240,23 @@ static int32_t stRealtimeContextCheckAt(SSTriggerRealtimeContext *pContext, int6
     }
     // Let the active calculation drain without overwriting its shared status with GATHER_VTABLE_INFO.
     bool dispatchBusy = pContext->pPeriod->pDispatch != NULL && !pContext->pPeriod->dispatchDone;
-    if (periodPatchBusy && !dispatchBusy) goto _end;
+    if (periodPatchBusy && !dispatchBusy) {
+      if (taosGetMonoTimestampNs() < pContext->bindingsRetryAtNs) {
+        return stTriggerTaskAddWaitSessionForReason(pTask, pContext->sessionId, pContext->bindingsRetryAtNs,
+                                                    STREAM_TRIGGER_WAIT_PULL_RETRY);
+      }
+      // A reader that is only waiting for its binding must not hold the patch: republish the mapping the
+      // batch was started with so the batch can commit, instead of waiting for a rebind that the patch
+      // itself suppresses. A failed send keeps the old behavior and only defers to the binding retry.
+      int32_t published = 0;
+      bool    deferred = false;
+      code = stPublishVtableBindingsToIdleReaders(pContext, &published, &deferred);
+      if (code != TSDB_CODE_SUCCESS) {
+        code = stRealtimeContextScheduleBindingRetry(pContext, code);
+      }
+      QUERY_CHECK_CODE(code, lino, _end);
+      goto _end;
+    }
     periodPatchBusy = periodPatchBusy || dispatchBusy;
   }
   bool finishingAlignCalc = pContext->timeAlignRound && pContext->pCalcReq;
@@ -33350,14 +33783,138 @@ int32_t stTriggerTestLegacyFlatBindingWidth(const SStreamTriggerTask *task, int6
 static int32_t stPublishVtableBindings(SSTriggerRealtimeContext *ctx) {
   SStreamTriggerTask *task = ctx->pTask;
   if (task->pTimeAlign) TAOS_CHECK_RETURN(stBuildTimeAlignWalProjection(ctx, NULL));
-  for (ctx->curReaderIdx = 0; ctx->curReaderIdx < taosArrayGetSize(task->readerList); ++ctx->curReaderIdx)
+  for (ctx->curReaderIdx = 0; ctx->curReaderIdx < taosArrayGetSize(task->readerList); ++ctx->curReaderIdx) {
     TAOS_CHECK_RETURN(stRealtimeContextSendPullReq(ctx, STRIGGER_PULL_SET_TABLE));
+    SStreamTaskAddr      *pReader = taosArrayGet(task->readerList, ctx->curReaderIdx);
+    SSTriggerWalProgress *pProgress =
+        pReader == NULL ? NULL : tSimpleHashGet(ctx->pReaderWalProgress, &pReader->nodeId, sizeof(int32_t));
+    if (pProgress != NULL) pProgress->vtableBindingStale = false;
+  }
+  ctx->bindingsDirty = false;
+  ctx->bindingsRetryAtNs = 0;
+  return 0;
+}
+
+// A reader that already has a pull in flight was bound before that round started, so only idle readers can be
+// missing a binding. Publishing to those alone keeps the in-flight pull requests of the other readers intact;
+// sending SET_TABLE to a busy reader is rejected because one reader carries a single pull request at a time.
+// Readers whose binding is already published are skipped as well: a republish is triggered by a single new or
+// not-ready reader, and rebinding the healthy ones would rebuild their vnode-side table list for nothing.
+static int32_t stPublishVtableBindingsToIdleReaders(SSTriggerRealtimeContext *ctx, int32_t *pPublished,
+                                                  bool *pDeferred) {
+  SStreamTriggerTask *pTask = ctx->pTask;
+  *pPublished = 0;
+  *pDeferred = false;
+  int32_t savedReaderIdx = ctx->curReaderIdx;
+  for (int32_t i = 0; i < taosArrayGetSize(pTask->readerList); ++i) {
+    SStreamTaskAddr      *pReader = taosArrayGet(pTask->readerList, i);
+    if (pReader == NULL) continue;
+    SSTriggerWalProgress *pProgress = tSimpleHashGet(ctx->pReaderWalProgress, &pReader->nodeId, sizeof(int32_t));
+    if (pProgress == NULL || !pProgress->vtableBindingStale) continue;
+    if (pProgress->pendingPulls > 0) {
+      *pDeferred = true;
+      continue;
+    }
+    ctx->curReaderIdx = i;
+    pProgress->vtableBindingRepublish = true;
+    int32_t code = stRealtimeContextSendPullReq(ctx, STRIGGER_PULL_SET_TABLE);
+    ctx->curReaderIdx = savedReaderIdx;
+    // Re-read the entry: sending a pull may reallocate the progress hash.
+    pProgress = tSimpleHashGet(ctx->pReaderWalProgress, &pReader->nodeId, sizeof(int32_t));
+    if (pProgress != NULL) {
+      pProgress->vtableBindingRepublish = code == TSDB_CODE_SUCCESS && pProgress->pendingPulls > 0;
+      if (code == TSDB_CODE_SUCCESS) pProgress->vtableBindingStale = false;
+      if (pProgress->vtableBindingRepublish) ++(*pPublished);
+    }
+    TAOS_CHECK_RETURN(code);
+  }
   return 0;
 }
 
 static int32_t stFinishEmptyVtablePatch(SSTriggerRealtimeContext *ctx) {
   if (ctx->pTask->pTimeAlign && taosArrayGetSize(ctx->pTask->readerList)) return stPublishVtableBindings(ctx);
   return stRealtimeContextFinishVtablePatch(ctx);
+}
+
+// Readers deployed after the initial binding publish (typically calc readers for vtable
+// vgroups) start with an empty vtable binding on the vnode side. Nothing publishes SET_TABLE
+// to them until a vtable patch happens, so their first data pull is rejected as not-ready and
+// the trigger fails fast. Publish the current binding here instead, once the context is
+// quiescent so no data pull can race the binding refresh.
+static int32_t stRealtimeContextScheduleBindingRetry(SSTriggerRealtimeContext *ctx, int32_t error) {
+  SStreamTriggerTask *pTask = ctx->pTask;
+  ctx->bindingsRetryAtNs = taosGetMonoTimestampNs() + NANOSECOND_PER_SEC;
+  ST_TASK_WLOG("failed to republish vtable bindings since %s, retry in %d ms", tstrerror(error),
+               (int32_t)(NANOSECOND_PER_SEC / NANOSECOND_PER_MSEC));
+  return stTriggerTaskAddWaitSessionForReason(pTask, ctx->sessionId, ctx->bindingsRetryAtNs,
+                                             STREAM_TRIGGER_WAIT_PULL_RETRY);
+}
+
+static int32_t stRealtimeContextTryPublishDirtyBindings(SSTriggerRealtimeContext *ctx) {
+  if (ctx == NULL || ctx->pTask == NULL || !ctx->bindingsDirty) return TSDB_CODE_SUCCESS;
+  if (IS_PATCHING_VITRUAL_TABLE(ctx)) return TSDB_CODE_SUCCESS;
+  SStreamTriggerTask *pTask = ctx->pTask;
+  if (taosArrayGetSize(pTask->readerList) == 0) return TSDB_CODE_SUCCESS;
+  // Only a running stream can lose a binding this way. During the initial gather the normal
+  // discovery path publishes SET_TABLE once the reader set is known; republishing here would
+  // duplicate that round.
+  if (!pTask->virTableInfoReady) return TSDB_CODE_SUCCESS;
+  // Every later pull response retries a dirty publish, so a persistent failure must not be re-attempted
+  // (and re-logged) on each of them.
+  int64_t nowNs = taosGetMonoTimestampNs();
+  if (nowNs < ctx->bindingsRetryAtNs) {
+    return stTriggerTaskAddWaitSessionForReason(pTask, ctx->sessionId, ctx->bindingsRetryAtNs,
+                                                STREAM_TRIGGER_WAIT_PULL_RETRY);
+  }
+
+  int32_t published = 0;
+  bool    deferred = false;
+  int32_t code = stPublishVtableBindingsToIdleReaders(ctx, &published, &deferred);
+  if (code != TSDB_CODE_SUCCESS) return stRealtimeContextScheduleBindingRetry(ctx, code);
+  ctx->bindingsDirty = deferred;
+  ctx->bindingsRetryAtNs = 0;
+  if (published > 0) {
+    ST_TASK_DLOG("republished vtable bindings to %d readers", published);
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+#if defined(BUILD_TEST)
+int32_t stTriggerTestTryPublishDirtyBindings(SSTriggerRealtimeContext *ctx) {
+  return stRealtimeContextTryPublishDirtyBindings(ctx);
+}
+#endif
+
+static int32_t stRealtimeContextWaitForWalBatch(SSTriggerRealtimeContext *ctx, ESTriggerPullType continuation,
+                                               bool *pWaiting) {
+  TAOS_CHECK_RETURN(stRealtimeContextTryPublishDirtyBindings(ctx));
+  int32_t               iter = 0;
+  SSTriggerWalProgress *pProgress = NULL;
+  bool                  waitingForBinding = ctx->bindingsRetryAtNs != 0;
+  while ((pProgress = tSimpleHashIterate(ctx->pReaderWalProgress, pProgress, &iter)) != NULL) {
+    if (pProgress->pendingPulls == 0) continue;
+    if (!pProgress->vtableBindingRepublish) {
+      *pWaiting = true;
+      return TSDB_CODE_SUCCESS;
+    }
+    waitingForBinding = true;
+  }
+  ctx->bindingRepublishContinuation = waitingForBinding ? continuation : STRIGGER_PULL_SET_TABLE;
+  *pWaiting = waitingForBinding;
+  return TSDB_CODE_SUCCESS;
+}
+
+// Reader progress is keyed by vnode id, but a pull response only carries the reader task id, so find the
+// entry that owns that task. The reader list of a stream is small, and this runs only on a not-ready answer.
+static SSTriggerWalProgress *stRealtimeContextFindReaderProgressById(SSTriggerRealtimeContext *ctx,
+                                                                   int64_t                 readerTaskId) {
+  if (ctx == NULL || ctx->pReaderWalProgress == NULL) return NULL;
+  int32_t               iter = 0;
+  SSTriggerWalProgress *pProgress = NULL;
+  while ((pProgress = tSimpleHashIterate(ctx->pReaderWalProgress, pProgress, &iter)) != NULL) {
+    if (pProgress->pTaskAddr != NULL && pProgress->pTaskAddr->taskId == readerTaskId) return pProgress;
+  }
+  return NULL;
 }
 
 static int32_t stTriggerTaskContinueVtableInfo(SStreamTriggerTask *pTask, SSTriggerRealtimeContext *pContext) {
@@ -33502,6 +34059,7 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
   SStreamMsgVTableInfo      vtableInfo = {0};
   SSTriggerOrigTableInfoRsp otableInfo = {0};
   SArray                   *pOrigTableNames = NULL;
+  bool                      waitingForWalBatch = false;
   *pFailureRecordedByChild = false;
 
   SMsgSendInfo         *ahandle = pRsp->info.ahandle;
@@ -33583,6 +34141,7 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
       ST_CLEAR_WAL_PENDING(pProgress);
       QUERY_CHECK_CONDITION(pContext->status == STRIGGER_CONTEXT_DETERMINE_BOUND || IS_PATCHING_VITRUAL_TABLE(pContext),
                             code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
+      pProgress->pullBindingRetries = 0;
       int32_t vgId = pProgress->pTaskAddr->nodeId;
 
       pDataBlock = taosMemoryCalloc(1, sizeof(SSDataBlock));
@@ -33680,12 +34239,19 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
         }
       }
 
-      if (publishing ? !pAhandle->timeAlignDone : stRealtimeContextHasPendingWalPulls(pContext)) {
+      if (!publishing || pAhandle->timeAlignDone) {
+        code = stRealtimeContextWaitForWalBatch(pContext, STRIGGER_PULL_LAST_TS, &waitingForWalBatch);
+        QUERY_CHECK_CODE(code, lino, _end);
+      } else {
+        waitingForWalBatch = true;
+      }
+      if (waitingForWalBatch) {
         ST_TASK_DLOG("wal: wait for remaining LAST_TS responses after reader task:%" PRIx64,
                      pProgress->pTaskAddr != NULL ? pProgress->pTaskAddr->taskId : 0);
         goto _end;
       }
 
+    _resumeLastTs:
       // all readers responded; send first GROUP_COL_VALUE pull for nodelay create-table if any
       if (pTask->nodelayCreateSubtable && pTask->isVirtualTable) {
         code = stRealtimeContextQueueVirtualCreateTables(pContext);
@@ -33723,6 +34289,7 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
       }
       QUERY_CHECK_NULL(pProgress, code, lino, _end, TSDB_CODE_INVALID_PARA);
       ST_CLEAR_WAL_PENDING(pProgress);
+      pProgress->pullBindingRetries = 0;
       QUERY_CHECK_CONDITION(pContext->status == STRIGGER_CONTEXT_FETCH_META, code, lino, _end,
                             TSDB_CODE_INTERNAL_ERROR);
 
@@ -33779,7 +34346,9 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
         pContext->continueToFetch = true;
       }
 
-      if (stRealtimeContextHasPendingWalPulls(pContext)) {
+      code = stRealtimeContextWaitForWalBatch(pContext, STRIGGER_PULL_WAL_META_NEW, &waitingForWalBatch);
+      QUERY_CHECK_CODE(code, lino, _end);
+      if (waitingForWalBatch) {
         ST_TASK_DLOG("wal: wait for remaining META responses after reader task:%" PRIx64,
                      pProgress->pTaskAddr != NULL ? pProgress->pTaskAddr->taskId : 0);
         goto _end;
@@ -33924,6 +34493,7 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
       }
       QUERY_CHECK_NULL(pProgress, code, lino, _end, TSDB_CODE_INVALID_PARA);
       ST_CLEAR_WAL_PENDING(pProgress);
+      pProgress->pullBindingRetries = 0;
       QUERY_CHECK_CONDITION(pContext->status == STRIGGER_CONTEXT_FETCH_META, code, lino, _end,
                             TSDB_CODE_INTERNAL_ERROR);
       stPreparePhysicalWalBlock(pTask, &pProgress->walLayoutGeneration[0], pProgress->pTrigBlock);
@@ -34116,7 +34686,9 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
         QUERY_CHECK_CODE(code, lino, _end);
       }
 
-      if (stRealtimeContextHasPendingWalPulls(pContext)) {
+      code = stRealtimeContextWaitForWalBatch(pContext, pReq->type, &waitingForWalBatch);
+      QUERY_CHECK_CODE(code, lino, _end);
+      if (waitingForWalBatch) {
         ST_TASK_DLOG("wal: wait for remaining DATA responses after reader task:%" PRIx64,
                      pProgress->pTaskAddr != NULL ? pProgress->pTaskAddr->taskId : 0);
         goto _end;
@@ -34245,12 +34817,15 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
         }
       }
 
-      if (stRealtimeContextHasPendingWalPulls(pContext)) {
+      code = stRealtimeContextWaitForWalBatch(pContext, STRIGGER_PULL_WAL_CALC_DATA_NEW, &waitingForWalBatch);
+      QUERY_CHECK_CODE(code, lino, _end);
+      if (waitingForWalBatch) {
         ST_TASK_DLOG("wal: wait for remaining CALC_DATA responses after reader task:%" PRIx64,
                      pProgress->pTaskAddr != NULL ? pProgress->pTaskAddr->taskId : 0);
         goto _end;
       }
 
+    _resumeWalCalc:
       pContext->curReaderIdx = 0;
       code = stTriggerTaskAttributeChildFailure(stRealtimeContextCheckForTurn(pContext, nowNs),
                                                 pFailureRecordedByChild);
@@ -34765,8 +35340,9 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
 
     case STRIGGER_PULL_SET_TABLE: {
       SSTriggerWalProgress *pProgress = NULL;
-      for (int32_t i = 0; i < TARRAY_SIZE(pTask->readerList); i++) {
-        SStreamTaskAddr      *pReader = TARRAY_GET_ELEM(pTask->readerList, i);
+      int32_t readerIdx = 0;
+      for (; readerIdx < TARRAY_SIZE(pTask->readerList); ++readerIdx) {
+        SStreamTaskAddr      *pReader = TARRAY_GET_ELEM(pTask->readerList, readerIdx);
         SSTriggerWalProgress *pTempProgress =
             tSimpleHashGet(pContext->pReaderWalProgress, &pReader->nodeId, sizeof(int32_t));
         QUERY_CHECK_NULL(pTempProgress, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
@@ -34777,6 +35353,70 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
       }
       QUERY_CHECK_NULL(pProgress, code, lino, _end, TSDB_CODE_INVALID_PARA);
       ST_CLEAR_WAL_PENDING(pProgress);
+      if (pProgress->vtableBindingRepublish) {
+        pProgress->vtableBindingRepublish = false;
+        if (pProgress->notifyHistoryOnBinding && !pProgress->vtableBindingStale && !pRsp->code) {
+          code = stTriggerTaskQueueRealtimeControl(pTask, STRIGGER_CTRL_READER_BOUND,
+                                                    pProgress->pTaskAddr->taskId, NULL);
+          QUERY_CHECK_CODE(code, lino, _end);
+          pProgress->notifyHistoryOnBinding = false;
+        }
+        if (pProgress->walMetaAfterBinding && !pProgress->vtableBindingStale) {
+          QUERY_CHECK_CODE(pRsp->code, lino, _end);
+          QUERY_CHECK_CONDITION(pContext->status == STRIGGER_CONTEXT_FETCH_META, code, lino, _end,
+                                TSDB_CODE_INTERNAL_ERROR);
+          ESTriggerPullType type = pProgress->walMetaAfterBinding;
+          pProgress->walMetaAfterBinding = 0;
+          int32_t savedReaderIdx = pContext->curReaderIdx;
+          pContext->curReaderIdx = readerIdx;
+          ST_TASK_DLOG("resume WAL meta after reader binding, readerTaskId:%" PRIx64 ", lastScanVer:%" PRId64,
+                       pProgress->pTaskAddr->taskId, pProgress->lastScanVer);
+          code = stRealtimeContextSendPullReq(pContext, type);
+          pContext->curReaderIdx = savedReaderIdx;
+          QUERY_CHECK_CODE(code, lino, _end);
+          break;
+        }
+        if (pContext->timeAlignRestart) {
+          if (!pContext->bindingsDirty && !stRealtimeContextHasPendingWalPulls(pContext)) {
+            code = stTriggerTaskRequestRealtimeWake(pTask);
+            QUERY_CHECK_CODE(code, lino, _end);
+          }
+          break;
+        }
+        ESTriggerPullType continuation = pContext->bindingRepublishContinuation;
+        if (pProgress->needsInitialBindingBoundary && !pProgress->vtableBindingStale) {
+          QUERY_CHECK_CODE(pRsp->code, lino, _end);
+          pProgress->needsInitialBindingBoundary = false;
+          if (pContext->timeAlignRound) {
+            code = stCancelRealtimeTimeAlignRound(pContext);
+            QUERY_CHECK_CODE(code, lino, _end);
+            break;
+          }
+          int32_t savedReaderIdx = pContext->curReaderIdx;
+          pContext->curReaderIdx = readerIdx;
+          ST_TASK_DLOG("request initial boundary after binding, readerTaskId:%" PRIx64, pProgress->pTaskAddr->taskId);
+          code = stRealtimeContextSendPullReq(pContext, STRIGGER_PULL_LAST_TS);
+          pContext->curReaderIdx = savedReaderIdx;
+          QUERY_CHECK_CODE(code, lino, _end);
+          break;
+        }
+        code = stRealtimeContextWaitForWalBatch(pContext, continuation, &waitingForWalBatch);
+        QUERY_CHECK_CODE(code, lino, _end);
+        if (waitingForWalBatch) break;
+        ST_TASK_DLOG("runtime vtable bindings installed, WAL continuation:%d", (int32_t)continuation);
+        switch (continuation) {
+          case STRIGGER_PULL_LAST_TS: goto _resumeLastTs;
+          case STRIGGER_PULL_WAL_META_NEW: goto _resumeWalMetaIdle;
+          case STRIGGER_PULL_WAL_DATA_NEW:
+          case STRIGGER_PULL_WAL_META_DATA_NEW: goto _resumeWalDataIdle;
+          case STRIGGER_PULL_WAL_CALC_DATA_NEW: goto _resumeWalCalc;
+          default: break;
+        }
+        code = stTriggerTaskAttributeChildFailure(stRealtimeContextCheckForTurn(pContext, nowNs),
+                                                  pFailureRecordedByChild);
+        QUERY_CHECK_CODE(code, lino, _end);
+        break;
+      }
       if (stRealtimeContextHasPendingWalPulls(pContext)) {
         ST_TASK_DLOG("wal: wait for remaining SET_TABLE responses after reader task:%" PRIx64,
                      pProgress->pTaskAddr != NULL ? pProgress->pTaskAddr->taskId : 0);
@@ -34799,6 +35439,8 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
         ST_TASK_DLOG("%s", "original table reader bindings installed, completing virtual table patch");
         code = stRealtimeContextFinishVtablePatch(pContext);
         QUERY_CHECK_CODE(code, lino, _end);
+      } else {
+        stRealtimeContextDiscardDeferredWalMeta(pContext);
       }
       code = stTriggerTaskAttributeChildFailure(stRealtimeContextCheckForTurn(pContext, nowNs),
                                                 pFailureRecordedByChild);
@@ -35518,18 +36160,19 @@ static int32_t stHistoryContextPrepareExecution(SSTriggerHistoryContext *pContex
   pContext->pReaderTsdbProgress = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT));
   QUERY_CHECK_NULL(pContext->pReaderTsdbProgress, code, lino, _end, terrno);
   tSimpleHashSetFreeFp(pContext->pReaderTsdbProgress, stHistoryContextDestroyTsdbProgress);
-  int32_t nReaders = taosArrayGetSize(pTask->readerList);
-  if (stUsesTimeAlignRows(pTask)) {
-    pContext->timeAlignReaders = taosArrayInit(nReaders, sizeof(SStreamTaskAddr));
+  if (pTask->isVirtualTable || stUsesTimeAlignRows(pTask)) {
+    taosRLockLatch(&pTask->readerListLock);
+    pContext->timeAlignReaders = pTask->readerList ? taosArrayDup(pTask->readerList, NULL)
+                                                : taosArrayInit(0, sizeof(SStreamTaskAddr));
+    taosRUnLockLatch(&pTask->readerListLock);
     QUERY_CHECK_NULL(pContext->timeAlignReaders, code, lino, _end, terrno);
   }
+  const SArray *readers = stHistoryContextReaders(pContext);
+  int32_t nReaders = taosArrayGetSize(readers);
   for (int32_t i = 0; i < nReaders; i++) {
-    SStreamTaskAddr *pReader = TARRAY_GET_ELEM(pTask->readerList, i);
+    SStreamTaskAddr *pReader = TARRAY_GET_ELEM(readers, i);
     if (tSimpleHashGet(pContext->pReaderTsdbProgress, &pReader->nodeId, sizeof(int32_t)) != NULL) {
       continue;
-    }
-    if (pContext->timeAlignReaders) {
-      QUERY_CHECK_NULL(taosArrayPush(pContext->timeAlignReaders, pReader), code, lino, _end, terrno);
     }
     SSTriggerTsdbProgress progress = {0};
     code = tSimpleHashPut(pContext->pReaderTsdbProgress, &pReader->nodeId, sizeof(int32_t), &progress,
@@ -36251,6 +36894,13 @@ static int32_t stHistoryContextSendPullReq(SSTriggerHistoryContext *pContext, ES
         pDataReq = &pNestedSource->dataRequest;
         pReqCids = pNestedSource->pDataReqCids;
         pReq = &pDataReq->base;
+        // A nested source reuses one request object for different columns and ranges, so a new logical
+        // fetch gets its own missing-reader budget. Only the re-sends of the same fetch keep counting, and
+        // a fetch that is still waiting for its binding keeps waiting.
+        if (!pReq->waitForReaderBinding) {
+          pReq->retryCount = 0;
+          pReq->retryDueNs = 0;
+        }
       } else {
         pDataReq = &pProgress->pullReq.tsdbDataReq;
         pReqCids = pProgress->reqCids;
@@ -36654,6 +37304,23 @@ static int32_t stHistoryContextRetryPullRequest(SSTriggerHistoryContext *pContex
   QUERY_CHECK_NULL(pNode, code, lino, _end, TSDB_CODE_INVALID_PARA);
   QUERY_CHECK_NULL(pReq, code, lino, _end, TSDB_CODE_INVALID_PARA);
   QUERY_CHECK_CONDITION(*(SSTriggerPullRequest **)pNode->data == pReq, code, lino, _end, TSDB_CODE_INVALID_PARA);
+  if (pReq->waitForReaderBinding) {
+    const SSTriggerRecalcRequest *manual = pContext->pManualRecalcRequest;
+    bool draining = manual && manual->retryScheduled;
+    if (!draining && stTriggerTaskConsumeMissingTaskRetry(pReq)) {
+      return stHistoryContextWaitForReaderBinding(pContext, pReq);
+    }
+    pReq->waitForReaderBinding = false;
+    taosMemoryFree(tdListPopNode(&pContext->retryPullReqs, pNode));
+    if (pReq->manualAttempt.chainId) {
+      SSTriggerAHandle route = {.manualAttempt = pReq->manualAttempt,
+                               .progressStepId = pReq->progressStepId,
+                               .progressRequestToken = pReq->progressRequestToken};
+      return stTriggerTaskDrainManualResponse(pTask, &route, true,
+                                              draining ? TSDB_CODE_SUCCESS : TSDB_CODE_STREAM_TASK_NOT_READY);
+    }
+    return TSDB_CODE_STREAM_TASK_NOT_READY;
+  }
 
   const SArray *readers = stHistoryContextReaders(pContext);
   for (int32_t i = 0; i < taosArrayGetSize(readers); i++) {
@@ -36938,6 +37605,7 @@ static int32_t stAlignedWalRangeRsp(SSTriggerHistoryContext *ctx, const SAligned
   SAlignedChainUpdate *update = task->pAlignedChainUpdate;
   int32_t              code = 0;
   bool                 retry = false;
+  int64_t              unboundReaderId = 0;
   SAlignedChainReader *reader = stAlignedReaderForVg(update, route->vgId);
   bool                 wake = false;
   if (reader && update->round == route->round && reader->proofPage == route->pageId &&
@@ -36947,6 +37615,10 @@ static int32_t stAlignedWalRangeRsp(SSTriggerHistoryContext *ctx, const SAligned
     if (update->checked) {
       // Realtime can retire the handoff while proofs are in flight.
       wake = update->pendingProofs == 0;
+      goto end;
+    }
+    if (rpc->code == TSDB_CODE_STREAM_TASK_NOT_READY && task->isVirtualTable) {
+      unboundReaderId = reader->taskId;
       goto end;
     }
     if (rpc->code == TSDB_CODE_INVALID_MSG && reader->selectionId && !reader->registeredSelection) {
@@ -36983,6 +37655,10 @@ static int32_t stAlignedWalRangeRsp(SSTriggerHistoryContext *ctx, const SAligned
   }
 end:
   taosWUnLockLatch(&task->prevWindowUpdateLock);
+  if (unboundReaderId) {
+    TAOS_CHECK_RETURN(stTriggerTaskRebindOnNotReady(task, ctx->sessionId, unboundReaderId, rpc->code));
+    return stCancelHistoryTimeAlignRound(ctx);
+  }
   if (retry) return stCancelHistoryTimeAlignRound(ctx);
   return code || !wake ? code : stHistoryContextCheck(ctx);
 }
@@ -37547,7 +38223,20 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
   stTriggerTaskShrinkCalcParamPool(pTask, &pContext->calcParamPool, &pContext->lastCalcParamPoolShrinkMonoUs,
                                    checkStartMonoUs, pContext->sessionId);
 
-  if (pContext->timeAlignRestart) return stRestartHistoryTimeAlignRound(pContext);
+  if (pContext->timeAlignRestart) {
+    if (!pContext->bindingRoundReaderId) return stRestartHistoryTimeAlignRound(pContext);
+    int64_t now = taosGetMonoTimestampNs();
+    if (now < pContext->bindingRoundRetryAtNs) {
+      return stTriggerTaskAddWaitSessionForReason(pTask, pContext->sessionId, pContext->bindingRoundRetryAtNs,
+                                                  STREAM_TRIGGER_WAIT_PULL_RETRY);
+    }
+    if (++pContext->bindingRoundRetries > STREAM_PULL_TASK_NOT_EXIST_RETRY_LIMIT)
+      return TSDB_CODE_STREAM_TASK_NOT_READY;
+    TAOS_CHECK_RETURN(stTriggerTaskRequestReaderBinding(pTask, pContext->sessionId, pContext->bindingRoundReaderId));
+    pContext->bindingRoundRetryAtNs = now + STREAM_ACT_MIN_DELAY_MSEC * NANOSECOND_PER_MSEC;
+    return stTriggerTaskAddWaitSessionForReason(pTask, pContext->sessionId, pContext->bindingRoundRetryAtNs,
+                                                STREAM_TRIGGER_WAIT_PULL_RETRY);
+  }
   bool proving = false;
   bool validateFinish = pContext->pendingToFinish;
   if (pContext->alignedChainPosted && pContext->pendingToFinish) {
@@ -48840,7 +49529,10 @@ static int32_t stRealtimePeriodPoll(SSTriggerRealtimeContext *pContext, int64_t 
   SSTriggerPeriodInput *pInput = tSimpleHashIterate(pState->pInputs, NULL, &iter);
   while (pInput != NULL) {
     SSTriggerPeriodReader *pReader = tSimpleHashGet(pInput->pCycle->pReaders, &pInput->address.nodeId, sizeof(int32_t));
-    if (!pInput->inFlight && !pReader->atCutoff && (!patching || pInput->retry)) {
+    SSTriggerWalProgress *pProgress =
+        tSimpleHashGet(pContext->pReaderWalProgress, &pInput->address.nodeId, sizeof(pInput->address.nodeId));
+    bool bindingPending = pProgress && (pProgress->vtableBindingStale || pProgress->vtableBindingRepublish);
+    if (!pInput->inFlight && !pReader->atCutoff && !bindingPending && (!patching || pInput->retry)) {
       bool due = pInput->retry ? (taosGetMonoTimestampNs() >= pInput->request.base.retryDueNs)
                                : (now >= pInput->nextPoll);
       if (due) {
@@ -48986,9 +49678,11 @@ static int32_t stRealtimePeriodProcRsp(SSTriggerRealtimeContext *pContext, SSTri
       case TSDB_CODE_STREAM_VTB_REF_TOO_DEEP:
         return pRsp->code;
       case TSDB_CODE_STREAM_TASK_NOT_EXIST:
-        // A vtable reader answers NOT_EXIST for its WAL pulls while the binding it lost is missing, and
-        // re-sending cannot restore it, so that keeps the fail-fast recovery.
-        if (!stTriggerTaskPullResendSafe(&pInput->request.base, pTask->isVirtualTable)) {
+      case TSDB_CODE_STREAM_TASK_NOT_READY:
+        TAOS_CHECK_RETURN(stTriggerTaskRebindOnNotReady(pTask, pContext->sessionId, pInput->address.taskId,
+                                                       pRsp->code));
+        if (pRsp->code != TSDB_CODE_STREAM_TASK_NOT_READY &&
+            !stTriggerTaskPullResendSafe(&pInput->request.base, pTask->isVirtualTable)) {
           return pRsp->code;
         }
         if (!stTriggerTaskConsumeMissingTaskRetry(&pInput->request.base)) {

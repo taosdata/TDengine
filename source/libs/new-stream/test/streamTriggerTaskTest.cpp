@@ -12573,6 +12573,7 @@ TEST_F(StreamNestedRecoveryTest, RecoveryResponseDetachesInnerAndFreesOuterExact
 struct NestedRouteQueuedControl {
   OwnedRpcPayload payload;
   int32_t         len = 0;
+  int64_t         msgId = 0;
 };
 
 struct ObservedScopedRow {
@@ -16072,6 +16073,63 @@ class NestedHistoryHarness {
     }
     taosArrayDestroy(response.cont.vgIds);
     taosArrayDestroy(response.cont.readerList);
+    if (code == TSDB_CODE_SUCCESS && throughMgmt) code = dispatchControl(kRealtimeSession);
+    return code == TSDB_CODE_SUCCESS ? dispatchControl(kRealtimeSession) : code;
+  }
+
+  // Simulates a reader added after discovery: the calc-reader batch that MNode deploys after the
+  // trigger has already published its initial bindings. No vtable change happens, so only the
+  // reader-list hook can publish SET_TABLE to the new reader.
+  //
+  // The trigger only accepts a reader-info response while it waits for that exact mgmt request, and
+  // the message that announces a new calc reader goes to the runner rather than to the trigger. A
+  // unit test therefore has to stand in for the pending request; `mismatchReqId` answers with an id
+  // the trigger is not waiting for, which must be dropped.
+  int32_t respondVirtualMgmtReadersWithExtraReader(int64_t extraTaskId, int32_t extraNodeId,
+                                                  bool mismatchReqId = false) {
+    const int64_t reqId = 0x1eadbeef;  // positive id the trigger is told it is waiting for
+    atomic_store_64(&task_.waitingMgmtReqId, mismatchReqId ? reqId + 1 : reqId);
+    SStreamMgmtRsp response = {};
+    response.header.msgType = STREAM_MSG_ORIGTBL_READER_INFO;
+    response.reqId = reqId;
+    response.task = task_.task;
+    response.cont.vgIds = taosArrayInit(2, sizeof(int32_t));
+    response.cont.readerList = taosArrayInit(3, sizeof(SStreamTaskAddr));
+    if (response.cont.vgIds == nullptr || response.cont.readerList == nullptr) {
+      taosArrayDestroy(response.cont.vgIds);
+      taosArrayDestroy(response.cont.readerList);
+      return terrno;
+    }
+    const int32_t vgIds[] = {kOriginalNodeA, kOriginalNodeB};
+    for (int32_t vgId : vgIds) {
+      if (taosArrayPush(response.cont.vgIds, &vgId) == nullptr) {
+        taosArrayDestroy(response.cont.vgIds);
+        taosArrayDestroy(response.cont.readerList);
+        return terrno;
+      }
+    }
+    SStreamTaskAddr readerA = {};
+    readerA.taskId = kOriginalReaderTaskA;
+    readerA.nodeId = kOriginalNodeA;
+    SStreamTaskAddr readerB = {};
+    readerB.taskId = kOriginalReaderTaskB;
+    readerB.nodeId = kOriginalNodeB;
+    SStreamTaskAddr extra = {};
+    extra.taskId = extraTaskId;
+    extra.nodeId = extraNodeId;
+    if (addEpIntoEpSet(&readerA.epset, "virtual-original-a.test", 6841) != TSDB_CODE_SUCCESS ||
+        addEpIntoEpSet(&readerB.epset, "virtual-original-b.test", 6842) != TSDB_CODE_SUCCESS ||
+        addEpIntoEpSet(&extra.epset, "virtual-extra-reader.test", 6843) != TSDB_CODE_SUCCESS ||
+        taosArrayPush(response.cont.readerList, &readerA) == nullptr ||
+        taosArrayPush(response.cont.readerList, &readerB) == nullptr ||
+        taosArrayPush(response.cont.readerList, &extra) == nullptr) {
+      taosArrayDestroy(response.cont.vgIds);
+      taosArrayDestroy(response.cont.readerList);
+      return TSDB_CODE_OUT_OF_MEMORY;
+    }
+    int32_t code = stTriggerTaskExecute(&task_, &response.header);
+    taosArrayDestroy(response.cont.vgIds);
+    taosArrayDestroy(response.cont.readerList);
     return code == TSDB_CODE_SUCCESS ? dispatchControl(kRealtimeSession) : code;
   }
 
@@ -16637,6 +16695,17 @@ class NestedHistoryHarness {
     return count;
   }
 
+  int32_t pullAttemptCountForReader(ESTriggerPullType type, int64_t sessionId, int64_t readerTaskId) const {
+    int32_t count = 0;
+    for (const auto& attempt : attempts_) {
+      const SSTriggerPullRequest& request = attempt.request.value().base;
+      if (request.type == type && request.sessionId == sessionId && request.readerTaskId == readerTaskId) {
+        ++count;
+      }
+    }
+    return count;
+  }
+
   CapturedPullAttempt* findVirtualDataPull(int64_t uid = 0) {
     for (auto& attempt : attempts_) {
       const auto& request = attempt.request.value();
@@ -17153,6 +17222,7 @@ class NestedHistoryHarness {
     control.payload = OwnedRpcPayload(pMsg->pCont);
     control.len = pMsg->contLen;
     gNestedHistoryHarness->controls_.push_back(std::move(control));
+    gNestedHistoryHarness->controls_.back().msgId = TRACE_GET_MSGID(&pMsg->info.traceId);
     pMsg->pCont = nullptr;
     pMsg->contLen = 0;
     return TSDB_CODE_SUCCESS;
@@ -17261,6 +17331,7 @@ class NestedHistoryHarness {
       NestedRouteQueuedControl control = std::move(*iter);
       controls_.erase(iter);
       SRpcMsg response = {.msgType = TDMT_STREAM_TRIGGER_CTRL, .pCont = control.payload.get(), .contLen = control.len};
+      TRACE_SET_MSGID(&response.info.traceId, control.msgId);
       int64_t errorTaskId = 0;
       return stTriggerTaskProcessRsp(&task_.task, &response, &errorTaskId);
     }
@@ -17268,15 +17339,18 @@ class NestedHistoryHarness {
   }
 
   int32_t respondVirtualTableInfo(CapturedPullAttempt& attempt) {
-    const int64_t readerTaskId = attempt.request.value().base.readerTaskId;
+    const auto& request = attempt.request.value().virTableInfoReq;
+    const int64_t readerTaskId = request.base.readerTaskId;
     const bool    sourceA = readerTaskId == kPartitionReaderTaskA;
-    if (!sourceA && readerTaskId != kPartitionReaderTaskB) return TSDB_CODE_INVALID_PARA;
+    const bool    emptyPatch = !request.fetchAllTable && taosArrayGetSize(request.uids) == 0;
+    if (!emptyPatch && !sourceA && readerTaskId != kPartitionReaderTaskB) return TSDB_CODE_INVALID_PARA;
 
     SStreamMsgVTableInfo response = {};
     response.infos = taosArrayInit(1, sizeof(VTableInfo));
     if (response.infos == nullptr) return terrno;
     const auto& bindings = sourceA ? virtualBindingsA_ : virtualBindingsB_;
     for (const auto& binding : bindings) {
+      if (emptyPatch) break;
       auto* pInfo = static_cast<VTableInfo*>(taosArrayReserve(response.infos, 1));
       if (pInfo == nullptr) {
         tDestroySStreamMsgVTableInfo(&response);
@@ -18979,6 +19053,9 @@ class StreamTriggerMgmtReplyTest : public ::testing::Test {
     response_.header.msgType = STREAM_MSG_ORIGTBL_READER_INFO;
     response_.reqId = pending_->reqId;
     response_.task = harness_.task()->task;
+    // The task copy must not keep the borrowed request: it is owned by the live task and freed once
+    // the matching reply is applied, so a late duplicate reply would re-encode freed memory.
+    response_.task.pMgmtReq = nullptr;
   }
 
   void TearDown() override { tFreeSStreamMgmtRsp(&response_); }
@@ -19020,7 +19097,8 @@ class StreamTriggerMgmtReplyTest : public ::testing::Test {
 };
 
 TEST_F(StreamTriggerMgmtReplyTest, RejectsEmptyReplyBeforeConsumingRequest) {
-  EXPECT_EQ(smHandleTaskMgmtRsp(&response_), TSDB_CODE_INVALID_PARA);
+  ASSERT_EQ(smHandleTaskMgmtRsp(&response_), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(harness_.dispatchQueuedControl(NestedHistoryHarness::kRealtimeSession), TSDB_CODE_INVALID_PARA);
   EXPECT_EQ(harness_.task()->task.pMgmtReq, pending_);
   EXPECT_EQ(harness_.task()->waitingMgmtReqId, response_.reqId);
 }
@@ -19028,7 +19106,8 @@ TEST_F(StreamTriggerMgmtReplyTest, RejectsEmptyReplyBeforeConsumingRequest) {
 TEST_F(StreamTriggerMgmtReplyTest, RejectsShortReplyBeforeUpdatingVgroups) {
   ASSERT_NO_FATAL_FAILURE(setVgroups(1));
   const auto before = originalTableState();
-  EXPECT_EQ(smHandleTaskMgmtRsp(&response_), TSDB_CODE_INVALID_PARA);
+  ASSERT_EQ(smHandleTaskMgmtRsp(&response_), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(harness_.dispatchQueuedControl(NestedHistoryHarness::kRealtimeSession), TSDB_CODE_INVALID_PARA);
   EXPECT_EQ(originalTableState(), before);
   EXPECT_EQ(harness_.task()->task.pMgmtReq, pending_);
 }
@@ -19036,23 +19115,24 @@ TEST_F(StreamTriggerMgmtReplyTest, RejectsShortReplyBeforeUpdatingVgroups) {
 TEST_F(StreamTriggerMgmtReplyTest, RejectsOversizedReplyBeforeUpdatingVgroups) {
   ASSERT_NO_FATAL_FAILURE(setVgroups(3));
   const auto before = originalTableState();
-  EXPECT_EQ(smHandleTaskMgmtRsp(&response_), TSDB_CODE_INVALID_PARA);
+  ASSERT_EQ(smHandleTaskMgmtRsp(&response_), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(harness_.dispatchQueuedControl(NestedHistoryHarness::kRealtimeSession), TSDB_CODE_INVALID_PARA);
   EXPECT_EQ(originalTableState(), before);
   EXPECT_EQ(harness_.task()->task.pMgmtReq, pending_);
 }
 
 TEST_F(StreamTriggerMgmtReplyTest, PropagatesErrorBeforeReadingReplyBody) {
   response_.code = TSDB_CODE_MND_STREAM_STOPPED;
-  EXPECT_EQ(smHandleTaskMgmtRsp(&response_), TSDB_CODE_MND_STREAM_STOPPED);
+  ASSERT_EQ(smHandleTaskMgmtRsp(&response_), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(harness_.dispatchQueuedControl(NestedHistoryHarness::kRealtimeSession), TSDB_CODE_MND_STREAM_STOPPED);
   EXPECT_EQ(harness_.task()->task.pMgmtReq, pending_);
-  EXPECT_EQ(harness_.task()->task.status, STREAM_STATUS_FAILED);
-  EXPECT_EQ(harness_.task()->task.errorCode, TSDB_CODE_MND_STREAM_STOPPED);
 }
 
 TEST_F(StreamTriggerMgmtReplyTest, IgnoresStaleErrorWithoutConsumingCurrentRequest) {
   ++response_.reqId;
   response_.code = TSDB_CODE_MND_STREAM_STOPPED;
   EXPECT_EQ(smHandleTaskMgmtRsp(&response_), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(harness_.dispatchQueuedControl(NestedHistoryHarness::kRealtimeSession), TSDB_CODE_SUCCESS);
   EXPECT_EQ(harness_.task()->task.pMgmtReq, pending_);
   EXPECT_EQ(harness_.task()->task.status, STREAM_STATUS_RUNNING);
 }
@@ -19071,6 +19151,8 @@ TEST_F(StreamTriggerMgmtReplyTest, CompleteReplyResumesDiscoveryAndLateDuplicate
     ASSERT_NE(taosArrayPush(response_.cont.readerList, &reader), nullptr);
   }
   ASSERT_EQ(smHandleTaskMgmtRsp(&response_), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(harness_.task()->task.pMgmtReq, pending_);
+  ASSERT_EQ(harness_.dispatchQueuedControl(NestedHistoryHarness::kRealtimeSession), TSDB_CODE_SUCCESS);
   EXPECT_EQ(harness_.task()->task.pMgmtReq, nullptr);
   EXPECT_EQ(harness_.task()->waitingMgmtReqId, -1);
   EXPECT_EQ(taosArrayGetSize(harness_.task()->readerList), 4);
@@ -19078,6 +19160,7 @@ TEST_F(StreamTriggerMgmtReplyTest, CompleteReplyResumesDiscoveryAndLateDuplicate
   EXPECT_EQ(taosArrayGetSize(harness_.task()->readerList), 4);
   ASSERT_EQ(harness_.dispatchQueuedControl(NestedHistoryHarness::kRealtimeSession), TSDB_CODE_SUCCESS);
   EXPECT_NE(harness_.findPull(STRIGGER_PULL_OTABLE_INFO, NestedHistoryHarness::kRealtimeSession), nullptr);
+  ASSERT_EQ(harness_.dispatchQueuedControl(NestedHistoryHarness::kRealtimeSession), TSDB_CODE_SUCCESS);
 }
 
 class StreamNestedHistoryIntegrationTest : public ::testing::Test {};
@@ -23467,6 +23550,378 @@ TEST_F(StreamNestedHistoryVirtualTest, WaitsForExistingDiscoveryReadiness) {
                                    {{NestedHistoryHarness::kScanStart + 1, NestedHistoryHarness::kScanStart + 1,
                                      NestedHistoryHarness::kPhysicalUidB, 1}}));
   ASSERT_NE(nullptr, harness.findVirtualDataPull());
+}
+
+TEST_F(StreamNestedHistoryVirtualTest, NotReadyHistoryDataRestartsAfterBindingAck) {
+  using Harness = NestedHistoryHarness;
+  NestedHistoryHarness harness;
+  ASSERT_TRUE(harness.deployVirtual());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.driveVirtualDiscovery());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.driveVirtualHistoryToMeta());
+  CapturedPullAttempt* dataPull = harness.findVirtualDataPull();
+  ASSERT_NE(nullptr, dataPull);
+  const int32_t realtimeWakes = harness.pendingControlCount(NestedHistoryHarness::kRealtimeSession);
+  const int32_t bindings =
+      harness.pullAttemptCount(STRIGGER_PULL_SET_TABLE, NestedHistoryHarness::kRealtimeSession);
+  const auto    readerSnapshot = snapshotVirtualReaders(harness);
+  const int32_t dataAttemptCount =
+      harness.pullAttemptCount(STRIGGER_PULL_TSDB_DATA, NestedHistoryHarness::kHistorySession);
+  const int64_t reader = dataPull->request.value().base.readerTaskId;
+  const int64_t uid = dataPull->request.value().tsdbDataReq.uid;
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualPullError(*dataPull, TSDB_CODE_STREAM_TASK_NOT_READY));
+  EXPECT_EQ(readerSnapshot, snapshotVirtualReaders(harness));
+  EXPECT_EQ(dataAttemptCount,
+            harness.pullAttemptCount(STRIGGER_PULL_TSDB_DATA, NestedHistoryHarness::kHistorySession));
+  EXPECT_EQ(1, listNEles(&harness.historyContext()->retryPullReqs));
+  EXPECT_EQ(bindings, harness.pullAttemptCount(STRIGGER_PULL_SET_TABLE, NestedHistoryHarness::kRealtimeSession));
+  EXPECT_EQ(realtimeWakes + 1, harness.pendingControlCount(NestedHistoryHarness::kRealtimeSession));
+  EXPECT_FALSE(harness.task()->pRealtimeContext->bindingsDirty);
+  for (int32_t wake = 0; wake <= realtimeWakes; ++wake) {
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.dispatchQueuedControl(Harness::kRealtimeSession));
+  }
+  for (auto type : {STRIGGER_PULL_WAL_META_NEW, STRIGGER_PULL_WAL_META_DATA_NEW}) {
+    if (auto* wal = harness.findPullForReader(type, Harness::kRealtimeSession, reader)) {
+      ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualWalPage(*wal, 14));
+    }
+  }
+  ASSERT_NE(nullptr, harness.findPullForReader(STRIGGER_PULL_SET_TABLE, Harness::kRealtimeSession, reader));
+  EXPECT_EQ(dataAttemptCount, harness.pullAttemptCount(STRIGGER_PULL_TSDB_DATA, Harness::kHistorySession));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllSetTable());
+  ScopedNestedHistoryTimerTask timerTask(harness.task());
+  Stub timerStub;
+  timerStub.set(streamAcquireTask, captureNestedHistoryTimerAcquire);
+  timerStub.set(streamReleaseTask, captureNestedHistoryTimerRelease);
+  timerStub.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
+  auto* retryNode = TD_DLIST_HEAD(&harness.historyContext()->retryPullReqs);
+  ASSERT_NE(nullptr, retryNode);
+  const auto* waiting = *reinterpret_cast<SSTriggerPullRequest**>(retryNode->data);
+  ScopedRealtimePipelinePhaseClock clock(taosGetTimestampNs(), waiting->retryDueNs + 1);
+  ASSERT_NE(nullptr, gRealtimePipelineWaitTimerCallback);
+  invokeRealtimePipelineWaitTimer(gRealtimePipelineWaitTimerCallback);
+  ASSERT_EQ(2, harness.pendingControlCount(Harness::kHistorySession));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.dispatchQueuedControl(Harness::kHistorySession));
+  auto* retry = harness.findPullForReader(STRIGGER_PULL_TSDB_DATA, Harness::kHistorySession, reader);
+  ASSERT_NE(nullptr, retry);
+  EXPECT_EQ(uid, retry->request.value().tsdbDataReq.uid);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.dispatchQueuedControl(Harness::kHistorySession));
+  EXPECT_EQ(dataAttemptCount + 1, harness.pullAttemptCount(STRIGGER_PULL_TSDB_DATA, Harness::kHistorySession));
+  EXPECT_EQ(0, listNEles(&harness.historyContext()->retryPullReqs));
+}
+
+// A reader appended after the initial binding publish must still receive SET_TABLE even when no vtable
+// change triggers a patch. MNode deploys readers in two batches, so the second batch used to stay unbound
+// forever and answered not-ready on its first data pull.
+//
+// This drives the deferred-republish state machine directly: the pending mgmt request is represented by
+// the waiting id, because the trigger only accepts reader info it asked for and the announcement of a new
+// calc reader is delivered to the runner. The end-to-end path (MNode deploy, real rebind, task identity)
+// is covered by test_stream_vtable_reader_binding.py.
+TEST_F(StreamNestedHistoryVirtualTest, NewReaderGetsSetTableWithoutVtablePatch) {
+  NestedHistoryHarness harness;
+  ASSERT_TRUE(harness.deployVirtual());
+
+  // Stop right after the binding publish: virTableInfoReady is set, so the deferred republish is expected to
+  // run immediately instead of waiting for the next pull response. The existing readers already have their WAL
+  // pull in flight here, which must not keep the newly added reader from being bound.
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startVirtualDiscovery());
+  harness.task()->pRealtimeContext->walMode = STRIGGER_WAL_META_THEN_DATA;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllVirtualTableInfo());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualMgmtReaders());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllOriginalTableInfo());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllSetTable());
+  ASSERT_TRUE(harness.task()->virTableInfoReady);
+
+  const int32_t readersBefore = harness.readerCount();
+  const int32_t setTableBefore =
+      harness.pullAttemptCount(STRIGGER_PULL_SET_TABLE, NestedHistoryHarness::kRealtimeSession);
+  const int32_t setTableForA = harness.pullAttemptCountForReader(STRIGGER_PULL_SET_TABLE,
+                                                                 NestedHistoryHarness::kRealtimeSession,
+                                                                 NestedHistoryHarness::kOriginalReaderTaskA);
+  const int32_t setTableForB = harness.pullAttemptCountForReader(STRIGGER_PULL_SET_TABLE,
+                                                                 NestedHistoryHarness::kRealtimeSession,
+                                                                 NestedHistoryHarness::kOriginalReaderTaskB);
+  const int64_t extraTaskId = 0x7f01;
+  const int32_t extraNodeId = 0x7e01;
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualMgmtReadersWithExtraReader(extraTaskId, extraNodeId));
+  EXPECT_EQ(readersBefore + 1, harness.readerCount());
+  EXPECT_NE(nullptr,
+            harness.findPullForReader(STRIGGER_PULL_SET_TABLE, NestedHistoryHarness::kRealtimeSession, extraTaskId));
+  EXPECT_GT(harness.pullAttemptCount(STRIGGER_PULL_SET_TABLE, NestedHistoryHarness::kRealtimeSession), setTableBefore);
+  // Only the new reader is rebound: a republish caused by one reader must not send SET_TABLE to the readers
+  // that already hold their binding.
+  EXPECT_EQ(setTableForA, harness.pullAttemptCountForReader(STRIGGER_PULL_SET_TABLE, NestedHistoryHarness::kRealtimeSession,
+                                                            NestedHistoryHarness::kOriginalReaderTaskA));
+  EXPECT_EQ(setTableForB, harness.pullAttemptCountForReader(STRIGGER_PULL_SET_TABLE, NestedHistoryHarness::kRealtimeSession,
+                                                            NestedHistoryHarness::kOriginalReaderTaskB));
+  EXPECT_FALSE(harness.task()->pRealtimeContext->bindingsDirty);
+  constexpr auto session = NestedHistoryHarness::kRealtimeSession;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllSetTable());
+  ASSERT_NE(nullptr, harness.findPullForReader(STRIGGER_PULL_LAST_TS, session, extraTaskId));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllVirtualLastTs(STRIGGER_PULL_LAST_TS, 31));
+  auto* firstWal = harness.findPullForReader(STRIGGER_PULL_WAL_META_NEW, session, extraTaskId);
+  ASSERT_NE(nullptr, firstWal);
+  EXPECT_EQ(31, firstWal->request.value().walMetaNewReq.lastVer);
+}
+
+// The same announcement must be ignored when the trigger is not waiting for that request, so the case above
+// cannot pass on a code path that binds readers nobody asked for.
+TEST_F(StreamNestedHistoryVirtualTest, ReaderInfoWithMismatchedReqIdIsIgnored) {
+  NestedHistoryHarness harness;
+  ASSERT_TRUE(harness.deployVirtual());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startVirtualDiscovery());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllVirtualTableInfo());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualMgmtReaders());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllOriginalTableInfo());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllSetTable());
+
+  const int32_t readersBefore = harness.readerCount();
+  const int32_t setTableBefore =
+      harness.pullAttemptCount(STRIGGER_PULL_SET_TABLE, NestedHistoryHarness::kRealtimeSession);
+  const int64_t extraTaskId = 0x7f02;
+  const int32_t extraNodeId = 0x7e02;
+
+  // The dropped response leaves no wake-up behind, so the follow-up session dispatch has nothing to run; only
+  // the observable effect matters here.
+  (void)harness.respondVirtualMgmtReadersWithExtraReader(extraTaskId, extraNodeId, true);
+  EXPECT_EQ(readersBefore, harness.readerCount());
+  EXPECT_EQ(nullptr,
+            harness.findPullForReader(STRIGGER_PULL_SET_TABLE, NestedHistoryHarness::kRealtimeSession, extraTaskId));
+  EXPECT_EQ(setTableBefore, harness.pullAttemptCount(STRIGGER_PULL_SET_TABLE, NestedHistoryHarness::kRealtimeSession));
+}
+
+TEST_F(StreamNestedHistoryVirtualTest, RuntimeBindingPreservesWalBatchContinuation) {
+  for (bool bindingFirst : {false, true}) {
+    SCOPED_TRACE(bindingFirst);
+    NestedHistoryHarness harness;
+    ASSERT_TRUE(harness.deployVirtual());
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startVirtualDiscovery());
+    auto* ctx = harness.task()->pRealtimeContext;
+    ASSERT_NE(nullptr, ctx);
+    ctx->walMode = STRIGGER_WAL_META_THEN_DATA;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllVirtualTableInfo());
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualMgmtReaders());
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllOriginalTableInfo());
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllSetTable());
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllVirtualLastTs());
+    ASSERT_EQ(STRIGGER_CONTEXT_FETCH_META, ctx->status);
+
+    const int64_t extraTaskId = 0x7f03;
+    const int32_t extraNodeId = 0x7e03;
+    constexpr auto session = NestedHistoryHarness::kRealtimeSession;
+    std::vector<int64_t> readers;
+    for (size_t i = 0; i < taosArrayGetSize(harness.task()->readerList); ++i) {
+      const auto* reader = static_cast<const SStreamTaskAddr*>(taosArrayGet(harness.task()->readerList, i));
+      readers.push_back(reader->taskId);
+    }
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualMgmtReadersWithExtraReader(extraTaskId, extraNodeId));
+    ASSERT_NE(nullptr, harness.findPullForReader(STRIGGER_PULL_SET_TABLE, session, extraTaskId));
+    if (bindingFirst) ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllSetTable());
+
+    for (int64_t reader : readers) {
+      auto* pull = harness.findPullForReader(STRIGGER_PULL_WAL_META_NEW, session, reader);
+      ASSERT_NE(nullptr, pull);
+      ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualWalPage(*pull, 4));
+    }
+    if (!bindingFirst) ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllSetTable());
+    EXPECT_NE(nullptr, harness.findPullForReader(STRIGGER_PULL_WAL_DATA_NEW, session, extraTaskId));
+  }
+}
+
+TEST_F(StreamNestedHistoryVirtualTest, RebuiltReaderResumesWalMetaAfterBindingAck) {
+  using Harness = NestedHistoryHarness;
+  Harness harness;
+  ASSERT_TRUE(harness.deployVirtual());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startVirtualDiscovery());
+  auto* ctx = harness.task()->pRealtimeContext;
+  ASSERT_NE(nullptr, ctx);
+  ctx->walMode = STRIGGER_WAL_META_THEN_DATA;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllVirtualTableInfo());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualMgmtReaders());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllOriginalTableInfo());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllSetTable());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllVirtualLastTs(STRIGGER_PULL_LAST_TS, 12));
+
+  constexpr auto session = Harness::kRealtimeSession;
+  const int64_t reader = Harness::kOriginalReaderTaskA;
+  auto* meta = harness.findPullForReader(STRIGGER_PULL_WAL_META_NEW, session, reader);
+  ASSERT_NE(nullptr, meta);
+  ASSERT_EQ(12, meta->request.value().walMetaNewReq.lastVer);
+  const int32_t metaCount = harness.pullAttemptCountForReader(STRIGGER_PULL_WAL_META_NEW, session, reader);
+  std::vector<int64_t> otherReaders;
+  for (size_t index = 0; index < taosArrayGetSize(harness.task()->readerList); ++index) {
+    const auto* address = static_cast<const SStreamTaskAddr*>(taosArrayGet(harness.task()->readerList, index));
+    if (address->taskId != reader) otherReaders.push_back(address->taskId);
+  }
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualPullError(*meta, TSDB_CODE_STREAM_TASK_NOT_READY));
+  auto* binding = harness.findPullForReader(STRIGGER_PULL_SET_TABLE, session, reader);
+  ASSERT_NE(nullptr, binding);
+  EXPECT_EQ(metaCount, harness.pullAttemptCountForReader(STRIGGER_PULL_WAL_META_NEW, session, reader));
+  for (int64_t otherReader : otherReaders) {
+    auto* other = harness.findPullForReader(STRIGGER_PULL_WAL_META_NEW, session, otherReader);
+    ASSERT_NE(nullptr, other);
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualWalPage(*other, 14));
+  }
+  EXPECT_EQ(nullptr, harness.findPullForReader(STRIGGER_PULL_WAL_DATA_NEW, session, reader));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllSetTable());
+  meta = harness.findPullForReader(STRIGGER_PULL_WAL_META_NEW, session, reader);
+  ASSERT_NE(nullptr, meta);
+  EXPECT_EQ(12, meta->request.value().walMetaNewReq.lastVer);
+  EXPECT_EQ(metaCount + 1, harness.pullAttemptCountForReader(STRIGGER_PULL_WAL_META_NEW, session, reader));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualWalPage(*meta, 14));
+  EXPECT_NE(nullptr, harness.findPullForReader(STRIGGER_PULL_WAL_DATA_NEW, session, reader));
+}
+
+TEST_F(StreamNestedHistoryVirtualTest, FullBindingSupersedesDeferredWalMeta) {
+  using Harness = NestedHistoryHarness;
+  Harness harness;
+  ASSERT_TRUE(harness.deployVirtual());
+  ASSERT_EQ(0, harness.startVirtualDiscovery());
+  ASSERT_EQ(0, harness.respondAllVirtualTableInfo());
+  ASSERT_EQ(0, harness.respondVirtualMgmtReaders());
+  auto* ctx = harness.task()->pRealtimeContext;
+  const int32_t node = Harness::kOriginalNodeA;
+  ctx->walMode = STRIGGER_WAL_META_THEN_DATA;
+  auto* progress = static_cast<SSTriggerWalProgress*>(tSimpleHashGet(ctx->pReaderWalProgress, &node, sizeof(node)));
+  ASSERT_NE(nullptr, progress);
+  progress->walMetaAfterBinding = STRIGGER_PULL_WAL_META_NEW;
+  progress->pullBindingRetries = 1;
+  ASSERT_EQ(0, harness.respondAllOriginalTableInfo());
+  ASSERT_EQ(0, harness.respondAllSetTable());
+  progress = static_cast<SSTriggerWalProgress*>(tSimpleHashGet(ctx->pReaderWalProgress, &node, sizeof(node)));
+  ASSERT_NE(nullptr, progress);
+  EXPECT_EQ(0, progress->walMetaAfterBinding);
+  EXPECT_EQ(0u, progress->pullBindingRetries);
+  ASSERT_EQ(0, harness.respondAllVirtualLastTs(STRIGGER_PULL_LAST_TS, 12));
+  EXPECT_NE(nullptr, harness.findPullForReader(STRIGGER_PULL_WAL_META_NEW, Harness::kRealtimeSession,
+                                              Harness::kOriginalReaderTaskA));
+}
+
+TEST_F(StreamNestedHistoryVirtualTest, RetireOnlyPatchSupersedesDeferredWalMeta) {
+  using Harness = NestedHistoryHarness;
+  constexpr auto session = Harness::kRealtimeSession;
+  constexpr auto reader = Harness::kOriginalReaderTaskA;
+  NestedHistoryHarness harness;
+  ASSERT_TRUE(harness.deployVirtual());
+  ASSERT_EQ(0, harness.startVirtualDiscovery());
+  auto* ctx = harness.task()->pRealtimeContext;
+  ASSERT_NE(nullptr, ctx);
+  ctx->walMode = STRIGGER_WAL_META_THEN_DATA;
+  ASSERT_EQ(0, harness.respondAllVirtualTableInfo());
+  ASSERT_EQ(0, harness.respondVirtualMgmtReaders());
+  ASSERT_EQ(0, harness.respondAllOriginalTableInfo());
+  ASSERT_EQ(0, harness.respondAllSetTable());
+  ASSERT_EQ(0, harness.respondAllVirtualLastTs());
+
+  auto* meta = harness.findPullForReader(STRIGGER_PULL_WAL_META_NEW, session, reader);
+  ASSERT_NE(nullptr, meta);
+  ScopedRealtimePipelinePhaseClock clock(taosGetTimestampNs(), taosGetMonoTimestampNs());
+  harness.failNextPullSend(STRIGGER_PULL_SET_TABLE, TSDB_CODE_RPC_NETWORK_UNAVAIL);
+  ASSERT_EQ(0, harness.respondVirtualPullError(*meta, TSDB_CODE_STREAM_TASK_NOT_READY));
+  ASSERT_EQ(1, harness.failedPullSendCount());
+  const int32_t node = Harness::kOriginalNodeA;
+  auto* progress = static_cast<SSTriggerWalProgress*>(tSimpleHashGet(ctx->pReaderWalProgress, &node, sizeof(node)));
+  ASSERT_NE(nullptr, progress);
+  ASSERT_EQ(STRIGGER_PULL_WAL_META_NEW, progress->walMetaAfterBinding);
+
+  const int64_t retiredUid = Harness::kVirtualUidB;
+  SSTriggerVTablePatchItem item = {};
+  item.vtbUid = retiredUid;
+  item.ver = 14;
+  item.vgId = Harness::kPartitionNodeB;
+  item.op = TABLE_BLOCK_RETIRE;
+  ASSERT_EQ(0, tSimpleHashPut(ctx->patchContext.pPatchItems, &retiredUid, sizeof(retiredUid), &item, sizeof(item)));
+  while (auto* other = harness.findPull(STRIGGER_PULL_WAL_META_NEW, session)) {
+    ASSERT_NE(reader, other->request.value().base.readerTaskId);
+    ASSERT_EQ(0, harness.respondVirtualWalPage(*other, 14));
+  }
+  ASSERT_EQ(0, harness.dispatchSerializedControl(session, STRIGGER_CTRL_START));
+  ASSERT_NE(nullptr, harness.findPull(STRIGGER_PULL_VTABLE_INFO, session));
+  ASSERT_EQ(0, harness.respondAllVirtualTableInfo());
+  ASSERT_EQ(0, tSimpleHashGetSize(ctx->patchContext.pPatchItems));
+  ASSERT_EQ(STRIGGER_CONTEXT_IDLE, ctx->status);
+  EXPECT_EQ(nullptr, tSimpleHashGet(harness.task()->pVirtTableInfos, &retiredUid, sizeof(retiredUid)));
+  EXPECT_EQ(nullptr, harness.findPullForReader(STRIGGER_PULL_SET_TABLE, session, reader));
+
+  clock.reset(taosGetTimestampNs(), ctx->bindingsRetryAtNs + 1);
+  ASSERT_EQ(0, stTriggerTestTryPublishDirtyBindings(ctx));
+  ASSERT_NE(nullptr, harness.findPullForReader(STRIGGER_PULL_SET_TABLE, session, reader));
+  ASSERT_EQ(0, harness.respondAllSetTable());
+  EXPECT_EQ(0, progress->walMetaAfterBinding);
+  EXPECT_EQ(0u, progress->pullBindingRetries);
+  EXPECT_NE(nullptr, harness.findPullForReader(STRIGGER_PULL_WAL_META_NEW, session, reader));
+}
+
+TEST_F(StreamNestedHistoryVirtualTest, FailedBindingDispatchKeepsWalBatchUntilTimerRetry) {
+  using Harness = NestedHistoryHarness;
+  NestedHistoryHarness harness;
+  ASSERT_TRUE(harness.deployVirtual());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startVirtualDiscovery());
+  auto* ctx = harness.task()->pRealtimeContext;
+  ctx->walMode = STRIGGER_WAL_META_THEN_DATA;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllVirtualTableInfo());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualMgmtReaders());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllOriginalTableInfo());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllSetTable());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllVirtualLastTs(STRIGGER_PULL_LAST_TS, 12));
+
+  constexpr auto session = Harness::kRealtimeSession;
+  constexpr auto reader = Harness::kOriginalReaderTaskA;
+  auto* meta = harness.findPullForReader(STRIGGER_PULL_WAL_META_NEW, session, reader);
+  ASSERT_NE(nullptr, meta);
+  ScopedRealtimePipelinePhaseClock clock(taosGetTimestampNs(), taosGetMonoTimestampNs());
+  harness.failNextPullSend(STRIGGER_PULL_SET_TABLE, TSDB_CODE_RPC_NETWORK_UNAVAIL);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualPullError(*meta, TSDB_CODE_STREAM_TASK_NOT_READY));
+  ASSERT_EQ(1, harness.failedPullSendCount());
+  ASSERT_GT(ctx->bindingsRetryAtNs, taosGetMonoTimestampNs());
+  ASSERT_TRUE(ctx->bindingsDirty);
+  for (size_t index = 0; index < taosArrayGetSize(harness.task()->readerList); ++index) {
+    const auto* address = static_cast<const SStreamTaskAddr*>(taosArrayGet(harness.task()->readerList, index));
+    if (address->taskId == reader) continue;
+    auto* other = harness.findPullForReader(STRIGGER_PULL_WAL_META_NEW, session, address->taskId);
+    ASSERT_NE(nullptr, other);
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualWalPage(*other, 14));
+  }
+  EXPECT_EQ(nullptr, harness.findPullForReader(STRIGGER_PULL_WAL_DATA_NEW, session, reader));
+  ScopedNestedHistoryTimerTask timerTask(harness.task());
+  Stub timerStub;
+  timerStub.set(streamAcquireTask, captureNestedHistoryTimerAcquire);
+  timerStub.set(streamReleaseTask, captureNestedHistoryTimerRelease);
+  timerStub.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
+  ASSERT_NE(nullptr, gRealtimePipelineWaitTimerCallback);
+  clock.reset(taosGetTimestampNs(), ctx->bindingsRetryAtNs + NANOSECOND_PER_MSEC);
+  invokeRealtimePipelineWaitTimer(gRealtimePipelineWaitTimerCallback);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.resumeRealtime());
+  ASSERT_NE(nullptr, harness.findPullForReader(STRIGGER_PULL_SET_TABLE, session, reader));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllSetTable());
+  meta = harness.findPullForReader(STRIGGER_PULL_WAL_META_NEW, session, reader);
+  ASSERT_NE(nullptr, meta);
+  EXPECT_EQ(12, meta->request.value().walMetaNewReq.lastVer);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualWalPage(*meta, 14));
+  EXPECT_NE(nullptr, harness.findPullForReader(STRIGGER_PULL_WAL_DATA_NEW, session, reader));
+}
+
+TEST_F(StreamNestedHistoryVirtualTest, ReplacedReaderGetsBindingAfterPendingPull) {
+  NestedHistoryHarness harness;
+  ASSERT_TRUE(harness.deployVirtual());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startVirtualDiscovery());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllVirtualTableInfo());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualMgmtReaders());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllOriginalTableInfo());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllSetTable());
+  auto* ctx = harness.task()->pRealtimeContext;
+  constexpr auto session = NestedHistoryHarness::kRealtimeSession;
+  constexpr int64_t replacementTaskId = 0x7f04;
+  ASSERT_NE(nullptr, harness.findPullForReader(STRIGGER_PULL_LAST_TS, session, NestedHistoryHarness::kOriginalReaderTaskA));
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualMgmtReadersWithExtraReader(
+                                 replacementTaskId, NestedHistoryHarness::kOriginalNodeA));
+  EXPECT_TRUE(ctx->bindingsDirty);
+  EXPECT_EQ(nullptr, harness.findPullForReader(STRIGGER_PULL_SET_TABLE, session, replacementTaskId));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllVirtualLastTs());
+  EXPECT_NE(nullptr, harness.findPullForReader(STRIGGER_PULL_SET_TABLE, session, replacementTaskId));
 }
 
 TEST_F(StreamNestedHistoryVirtualTest, OneExistingMergerPerLogicalTable) {
@@ -50939,7 +51394,9 @@ static void checkOriginalReaderResponseCount(int32_t responseCount, bool through
     gManualAcquiredTask = &pTask->task;
     stub.set(streamAcquireTask, acquireManualTriggerTask);
     stub.set(streamReleaseTask, releaseManualTriggerTask);
-    EXPECT_EQ(TSDB_CODE_INVALID_PARA, smHandleTaskMgmtRsp(&response));
+    EXPECT_EQ(TSDB_CODE_SUCCESS, smHandleTaskMgmtRsp(&response));
+    EXPECT_EQ(pPending, pTask->task.pMgmtReq);
+    EXPECT_EQ(TSDB_CODE_INVALID_PARA, harness.dispatchQueuedControl(NestedHistoryHarness::kRealtimeSession));
     EXPECT_EQ(pPending, pTask->task.pMgmtReq);
     gManualAcquiredTask = nullptr;
   } else {
@@ -50951,10 +51408,7 @@ static void checkOriginalReaderResponseCount(int32_t responseCount, bool through
   EXPECT_EQ(waitingReqId, pTask->waitingMgmtReqId);
   EXPECT_EQ(readerCount, taosArrayGetSize(pTask->readerList));
   taosArrayDestroy(response.cont.vgIds);
-  if (throughMgmt) {
-    EXPECT_EQ(STREAM_STATUS_FAILED, pTask->task.status);
-    EXPECT_EQ(TSDB_CODE_INVALID_PARA, pTask->task.errorCode);
-  } else {
+  if (!throughMgmt) {
     ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualMgmtReaders());
   }
 }
@@ -51004,6 +51458,9 @@ TEST_F(StreamTriggerTaskTest, OriginalReaderMgmtResponseIgnoresStaleAndCompletes
   SStreamMgmtRsp response = {};
   response.header.msgType = STREAM_MSG_ORIGTBL_READER_INFO;
   response.task = pTask->task;
+  // The reply carries a task copy for wire compatibility only; the pending request stays owned by the
+  // live task and is freed after the matched reply, so a late duplicate reply must not resend it.
+  response.task.pMgmtReq = nullptr;
   response.reqId = waitingReqId + 1;
   Stub stub;
   gManualAcquiredTask = &pTask->task;
@@ -51012,12 +51469,15 @@ TEST_F(StreamTriggerTaskTest, OriginalReaderMgmtResponseIgnoresStaleAndCompletes
   EXPECT_EQ(TSDB_CODE_SUCCESS, smHandleTaskMgmtRsp(&response));
   EXPECT_EQ(pPending, pTask->task.pMgmtReq);
   EXPECT_EQ(waitingReqId, pTask->waitingMgmtReqId);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, harness.dispatchQueuedControl(NestedHistoryHarness::kRealtimeSession));
+  EXPECT_EQ(pPending, pTask->task.pMgmtReq);
   EXPECT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualMgmtReaders(true));
   EXPECT_EQ(nullptr, pTask->task.pMgmtReq);
   EXPECT_EQ(-1, pTask->waitingMgmtReqId);
   EXPECT_EQ(4, taosArrayGetSize(pTask->readerList));
   response.reqId = waitingReqId;
   EXPECT_EQ(TSDB_CODE_SUCCESS, smHandleTaskMgmtRsp(&response));
+  EXPECT_EQ(TSDB_CODE_SUCCESS, harness.dispatchQueuedControl(NestedHistoryHarness::kRealtimeSession));
   EXPECT_EQ(4, taosArrayGetSize(pTask->readerList));
   gManualAcquiredTask = nullptr;
 }
@@ -53800,6 +54260,26 @@ TEST_F(StreamPeriodPipelineTest, MetadataPatchWaitsForInFlightCollector) {
   EXPECT_EQ(harness_.pendingPullCount(STRIGGER_PULL_VTABLE_INFO), 2);
 }
 
+TEST_F(StreamPeriodPipelineTest, DrainingPatchHonorsBindingRetryDeadline) {
+  ASSERT_TRUE(Init(true, 2, true, true));
+  ASSERT_TRUE(Advance(1));
+  auto* ctx = harness_.context();
+  putVtablePatchItem(ctx->patchContext.pPatchItems, 5001, TABLE_BLOCK_RETIRE);
+  const int32_t node = harness_.reader(0)->nodeId;
+  auto* progress = static_cast<SSTriggerWalProgress*>(tSimpleHashGet(ctx->pReaderWalProgress, &node, sizeof(node)));
+  ASSERT_NE(nullptr, progress);
+  progress->vtableBindingStale = true;
+  ctx->bindingsDirty = true;
+  ctx->bindingsRetryAtNs = taosGetMonoTimestampNs() + NANOSECOND_PER_SEC;
+  ASSERT_TRUE(harness_.dispatchSerializedRealtimeStart());
+  EXPECT_EQ(0, harness_.pendingPullCount(STRIGGER_PULL_SET_TABLE));
+  ASSERT_TRUE(harness_.feedPeriodInput({}, 2, harness_.reader(0)->taskId));
+  EXPECT_EQ(0, harness_.pendingPullCount(STRIGGER_PULL_SET_TABLE));
+  gRealtimePipelineClockNs += NANOSECOND_PER_SEC;
+  ASSERT_TRUE(harness_.dispatchSerializedRealtimeStart());
+  EXPECT_EQ(1, harness_.pendingPullCount(STRIGGER_PULL_SET_TABLE));
+}
+
 TEST_F(StreamPeriodPipelineTest, ReaderBackoffIsNotShortenedByOrdinaryStartControls) {
   ASSERT_TRUE(Init(true, 2));
   ASSERT_TRUE(Advance(1));
@@ -55032,3 +55512,81 @@ TEST(StreamDurationTagTest, NcharDurationIndependentOfCreatorCharset) {
     EXPECT_EQ(3 * NANOSECOND_PER_SEC, frozen.frozenMaxDelayNs) << charset;
   }
 }
+
+// A vtable reader that MNode rebuilt in place answers the first realtime LAST_TS with not-ready. The binding
+// must be republished and the pull retried within the missing-reader budget instead of stopping the stream.
+TEST_F(StreamNestedHistoryVirtualTest, NotReadyRealtimeLastTsKeepsStreamRunning) {
+  NestedHistoryHarness harness;
+  ASSERT_TRUE(harness.deployVirtual());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startVirtualDiscovery());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllVirtualTableInfo());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualMgmtReaders());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllOriginalTableInfo());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllSetTable());
+  ASSERT_TRUE(harness.task()->virTableInfoReady);
+
+  constexpr auto       session = NestedHistoryHarness::kRealtimeSession;
+  CapturedPullAttempt* lastTs =
+      harness.findPullForReader(STRIGGER_PULL_LAST_TS, session, NestedHistoryHarness::kOriginalReaderTaskA);
+  ASSERT_NE(nullptr, lastTs);
+  const int64_t reader = lastTs->request.value().base.readerTaskId;
+
+  int64_t errorTask = 0;
+  EXPECT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualPullError(*lastTs, TSDB_CODE_STREAM_TASK_NOT_READY, &errorTask));
+  EXPECT_EQ(STREAM_STATUS_RUNNING, harness.task()->task.status);
+  ASSERT_NE(nullptr, harness.findPullForReader(STRIGGER_PULL_SET_TABLE, session, reader));
+  EXPECT_EQ(nullptr, harness.findPullForReader(STRIGGER_PULL_LAST_TS, session, reader));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllSetTable());
+  ASSERT_NE(nullptr, harness.findPullForReader(STRIGGER_PULL_LAST_TS, session, reader));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllVirtualLastTs(STRIGGER_PULL_LAST_TS, 31));
+  const int32_t node = NestedHistoryHarness::kOriginalNodeA;
+  auto* progress = static_cast<SSTriggerWalProgress*>(
+      tSimpleHashGet(harness.task()->pRealtimeContext->pReaderWalProgress, &node, sizeof(node)));
+  ASSERT_NE(nullptr, progress);
+  EXPECT_EQ(31, progress->startVer);
+  EXPECT_EQ(0u, progress->pullBindingRetries);
+  EXPECT_EQ(STREAM_STATUS_RUNNING, harness.task()->task.status);
+}
+
+// The republish re-send clears the request retry count, so the consecutive failures of one reader have to be
+// bounded on their own. Without the budget the trigger keeps re-arming the backoff and the other readers wait
+// on this batch forever.
+TEST_F(StreamNestedHistoryVirtualTest, BindingRepublishFailureBudgetReportsRecovery) {
+  NestedHistoryHarness harness;
+  ASSERT_TRUE(harness.deployVirtual());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startVirtualDiscovery());
+  harness.task()->pRealtimeContext->walMode = STRIGGER_WAL_META_THEN_DATA;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllVirtualTableInfo());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualMgmtReaders());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllOriginalTableInfo());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllSetTable());
+  ASSERT_TRUE(harness.task()->virTableInfoReady);
+
+  constexpr auto session = NestedHistoryHarness::kRealtimeSession;
+  const int64_t  extraTaskId = 0x7f31;
+  const int32_t  extraNodeId = 0x7e31;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualMgmtReadersWithExtraReader(extraTaskId, extraNodeId));
+  auto* ctx = harness.task()->pRealtimeContext;
+  ASSERT_NE(nullptr, ctx);
+
+  int32_t attempts = 0;
+  int64_t errorTask = 0;
+  for (;;) {
+    CapturedPullAttempt* pull = harness.findPullForReader(STRIGGER_PULL_SET_TABLE, session, extraTaskId);
+    ASSERT_NE(nullptr, pull);
+    const int32_t code = harness.respondVirtualPullError(*pull, TSDB_CODE_STREAM_TASK_NOT_READY, &errorTask);
+    ++attempts;
+    if (code != TSDB_CODE_SUCCESS) {
+      EXPECT_EQ(TSDB_CODE_STREAM_TASK_NOT_READY, code);
+      EXPECT_EQ(harness.task()->task.taskId, errorTask);
+      break;
+    }
+    ASSERT_LT(attempts, STREAM_PULL_TASK_NOT_EXIST_RETRY_LIMIT);
+    EXPECT_EQ(STREAM_STATUS_RUNNING, harness.task()->task.status);
+    // Skip the one-second backoff and let the republish run again.
+    ctx->bindingsRetryAtNs = 0;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTestTryPublishDirtyBindings(ctx));
+  }
+  EXPECT_EQ(STREAM_PULL_TASK_NOT_EXIST_RETRY_LIMIT, attempts);
+}
+
