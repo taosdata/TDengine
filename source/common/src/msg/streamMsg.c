@@ -7056,6 +7056,9 @@ int32_t tSerializeSTriggerPullRequest(void* buf, int32_t bufLen, const SSTrigger
     }
   }
   tEndEncode(&encoder);
+  if (pReq->type != STRIGGER_PULL_TIME_ALIGN_BOUND) {
+    TAOS_CHECK_EXIT(tEncodeBool(&encoder, true));
+  }
 
 _exit:
   if (code != TSDB_CODE_SUCCESS) {
@@ -7124,6 +7127,7 @@ int32_t tDeserializeSTriggerPullRequest(void* buf, int32_t bufLen, SSTriggerPull
   pBase->retryCount = 0;
   pBase->timeAlignWalRound = 0;
   pBase->timeAlignWalRequest = 0;
+  pBase->supportsTaskNotReady = false;
 
   tDecoderInit(&decoder, buf, bufLen);
   TAOS_CHECK_EXIT(tStartDecode(&decoder));
@@ -7615,6 +7619,10 @@ int32_t tDeserializeSTriggerPullRequest(void* buf, int32_t bufLen, SSTriggerPull
   }
   tEndDecode(&decoder);
   if (type == STRIGGER_PULL_TIME_ALIGN_BOUND && !tDecodeIsEnd(&decoder)) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  if (!tDecodeIsEnd(&decoder)) {
+    TAOS_CHECK_EXIT(tDecodeBool(&decoder, &pBase->supportsTaskNotReady));
+    if (!tDecodeIsEnd(&decoder)) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  }
 
 _exit:
   if (code && (type == STRIGGER_PULL_WAL_META_NEW || type == STRIGGER_PULL_WAL_META_DATA_NEW)) {
@@ -11643,6 +11651,9 @@ int32_t tSerializeSTriggerCtrlRequest(void* buf, int32_t bufLen, const SSTrigger
   TAOS_CHECK_EXIT(tEncodeI64(&encoder, pReq->streamId));
   TAOS_CHECK_EXIT(tEncodeI64(&encoder, pReq->taskId));
   TAOS_CHECK_EXIT(tEncodeI64(&encoder, pReq->sessionId));
+  if (pReq->type == STRIGGER_CTRL_REBIND_READER || pReq->type == STRIGGER_CTRL_READER_BOUND) {
+    TAOS_CHECK_EXIT(tEncodeI64(&encoder, pReq->readerTaskId));
+  }
 
   tEndEncode(&encoder);
 
@@ -11670,6 +11681,9 @@ int32_t tDeserializeSTriggerCtrlRequest(void* buf, int32_t bufLen, SSTriggerCtrl
   TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pReq->streamId));
   TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pReq->taskId));
   TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pReq->sessionId));
+  if (pReq->type == STRIGGER_CTRL_REBIND_READER || pReq->type == STRIGGER_CTRL_READER_BOUND) {
+    TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pReq->readerTaskId));
+  }
 
   tEndDecode(&decoder);
 
