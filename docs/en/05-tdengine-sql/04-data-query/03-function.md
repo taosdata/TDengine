@@ -248,6 +248,46 @@ BIT_COUNT(expr)
 - VARBINARY, BLOB and MEDIUMBLOB are counted bit by bit over the raw bytes without numeric parsing or charset conversion; an empty value returns 0.
 - TIMESTAMP is formatted in the connection time zone as the decimal value `YYYYMMDDHHMMSS`, with the fractional second rounded to the nearest second; the resulting value is then counted in 64-bit two's complement.
 
+### BIN
+
+```sql
+BIN(expr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the binary string representation of `expr` interpreted as a 64-bit integer. This is equivalent to MySQL `CONV(expr,10,2)`.
+
+**Version**: v3.5.0.0
+
+**Return Type**: VARCHAR, at most 64 characters without leading zeros.
+
+**Applicable Data Types**: TINYINT, SMALLINT, INT, BIGINT and their unsigned variants, BOOL, FLOAT, DOUBLE, DECIMAL, VARCHAR, NCHAR, TIMESTAMP.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**
+
+- Returns NULL when `expr` is NULL.
+- Signed integers are printed in 64-bit two's complement, so negative values produce exactly 64 characters; unsigned integers are zero-extended and leading zeros are omitted.
+- BOOL TRUE is treated as 1 and FALSE as 0.
+- FLOAT, DOUBLE and DECIMAL are rounded to the nearest integer (half away from zero) first; NaN, infinities and values outside the BIGINT range return NULL.
+- VARCHAR and NCHAR are parsed as a decimal integer prefix: leading blanks are skipped, an optional sign is accepted, parsing stops at the first non-digit, and text that cannot be parsed returns 0. Overflow saturates at the BIGINT boundary without a warning.
+- TIMESTAMP is formatted in the connection time zone as `YYYYMMDDHHMMSS` before printing.
+- `VARBINARY`, `BLOB`, `MEDIUMBLOB`, `JSON` and `GEOMETRY` are not supported.
+
+**Examples**
+
+```sql
+SELECT BIN(12);                                  -- '1100'
+SELECT BIN(0);                                   -- '0'
+SELECT BIN(-1);                                  -- 64 '1' characters
+SELECT BIN('12abc');                             -- '1100'
+SELECT BIN(CAST(18446744073709551615 AS BIGINT UNSIGNED)); -- 64 '1' characters
+```
+
 ### CEIL
 
 ```sql

@@ -746,6 +746,161 @@ _return:
   return code;
 }
 
+/* BIN(N): MySQL-compatible binary string of a 64-bit integer value.
+ * The bitCount* conversion helpers above are shared with BIT_COUNT; they
+ * implement MySQL's numeric-context rules so both functions agree on edge
+ * cases. BIN deliberately does not accept binary types, unlike BIT_COUNT. */
+#define BIN_OUTPUT_BYTES (BIN_MAX_DIGITS + VARSTR_HEADER_SIZE)
+
+static void binFormatBits(char *output, uint64_t bits) {
+  // `output` starts with the VarDataLenT header; digits go after it. Writing
+  // the length anywhere else leaves the header uninitialized, and colDataSetVal
+  // would then read a garbage length from it during constant folding.
+  char *out = output + VARSTR_HEADER_SIZE;
+  if (bits == 0) {
+    out[0] = '0';
+    varDataSetLen(output, 1);
+    return;
+  }
+
+  // Single pass from the most significant bit: skip leading zeros, then emit
+  // every remaining bit. No leading-zero padding is added.
+  int32_t pos = 0;
+  bool    started = false;
+  for (int32_t bit = BIN_MAX_DIGITS - 1; bit >= 0; --bit) {
+    bool one = (bits >> bit) & UINT64_C(1);
+    if (!started && !one) {
+      continue;
+    }
+    started = true;
+    out[pos++] = one ? '1' : '0';
+  }
+  varDataSetLen(output, pos);
+}
+
+int32_t binFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t          code = TSDB_CODE_SUCCESS;
+  SColumnInfoData *pInputData = pInput->columnData;
+  SColumnInfoData *pOutputData = pOutput->columnData;
+  int8_t           inputType = (int8_t)GET_PARAM_TYPE(&pInput[0]);
+  int32_t          timePrecision = pInputData->info.precision;
+  int8_t           decimalPrecision = GET_PARAM_PRECISON(&pInput[0]);
+  int8_t           decimalScale = GET_PARAM_SCALE(&pInput[0]);
+  timezone_t       tz = pInput->tz;
+
+  char *output = taosMemoryMalloc(BIN_OUTPUT_BYTES);
+  if (output == NULL) {
+    qError("BIN: failed to allocate %d bytes for output buffer", (int32_t)BIN_OUTPUT_BYTES);
+    SCL_ERR_RET(terrno);
+  }
+
+  // Reused across rows for VARCHAR/NCHAR conversion, as in bitCountFunction.
+  char   *convBuf = NULL;
+  int32_t convBufLen = 0;
+
+  qDebug("BIN: start, rows:%d, inputType:%d, precision:%d, scale:%d",
+         pInput->numOfRows, (int32_t)inputType, (int32_t)decimalPrecision, (int32_t)decimalScale);
+
+  for (int32_t i = 0; i < pInput->numOfRows; ++i) {
+    if (colDataIsNull_s(pInputData, i)) {
+      colDataSetNULL(pOutputData, i);
+      continue;
+    }
+
+    char    *input = colDataGetData(pInputData, i);
+    uint64_t bits = 0;
+
+    switch (inputType) {
+      case TSDB_DATA_TYPE_BOOL:
+      case TSDB_DATA_TYPE_TINYINT:
+      case TSDB_DATA_TYPE_SMALLINT:
+      case TSDB_DATA_TYPE_INT:
+      case TSDB_DATA_TYPE_BIGINT:
+      case TSDB_DATA_TYPE_UTINYINT:
+      case TSDB_DATA_TYPE_USMALLINT:
+      case TSDB_DATA_TYPE_UINT:
+      case TSDB_DATA_TYPE_UBIGINT:
+        // GET_TYPED_DATA sign-extends signed inputs and zero-extends unsigned
+        // ones directly into the 64-bit pattern that must be printed.
+        GET_TYPED_DATA(bits, uint64_t, inputType, input, 0);
+        break;
+
+      case TSDB_DATA_TYPE_TIMESTAMP: {
+        int64_t ticks = 0;
+        int64_t ival = 0;
+        GET_TYPED_DATA(ticks, int64_t, inputType, input, 0);
+        if (!bitCountTimestampToInt64(ticks, timePrecision, tz, &ival)) {
+          qDebug("BIN: TIMESTAMP conversion failed at row %d", i);
+          colDataSetNULL(pOutputData, i);
+          continue;
+        }
+        bits = (uint64_t)ival;
+        break;
+      }
+
+      case TSDB_DATA_TYPE_FLOAT:
+      case TSDB_DATA_TYPE_DOUBLE: {
+        double val = (inputType == TSDB_DATA_TYPE_FLOAT) ? (double)GET_FLOAT_VAL(input) : GET_DOUBLE_VAL(input);
+        int64_t ival = 0;
+        if (!bitCountFloatToInt64(val, &ival)) {
+          qDebug("BIN: floating point conversion failed at row %d", i);
+          colDataSetNULL(pOutputData, i);
+          continue;
+        }
+        bits = (uint64_t)ival;
+        break;
+      }
+
+      case TSDB_DATA_TYPE_DECIMAL64:
+      case TSDB_DATA_TYPE_DECIMAL: {
+        int64_t ival = 0;
+        if (!bitCountDecimalToInt64(input, inputType, decimalPrecision, decimalScale, &ival)) {
+          qDebug("BIN: DECIMAL conversion failed at row %d", i);
+          colDataSetNULL(pOutputData, i);
+          continue;
+        }
+        bits = (uint64_t)ival;
+        break;
+      }
+
+      case TSDB_DATA_TYPE_VARCHAR:
+      case TSDB_DATA_TYPE_NCHAR: {
+        int64_t ival = 0;
+        code = bitCountParseString(inputType, input, &convBuf, &convBufLen, pInput->charsetCxt, &ival);
+        if (code != TSDB_CODE_SUCCESS) {
+          qError("BIN: string conversion failed at row %d, code:%s", i, tstrerror(code));
+          goto _return;
+        }
+        bits = (uint64_t)ival;
+        break;
+      }
+
+      default:
+        // Translate-time validation is the primary gate; keep a defensive
+        // runtime check in case the whitelist and this switch ever diverge.
+        qError("BIN: unsupported parameter type %d", (int32_t)inputType);
+        code = TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+        goto _return;
+    }
+
+    binFormatBits(output, bits);
+    SCL_ERR_JRET(colDataSetVal(pOutputData, i, output, false));
+  }
+
+  pOutput->numOfRows = pInput->numOfRows;
+  qDebug("BIN: completed, rows:%d", pInput->numOfRows);
+
+_return:
+  // Keep failure semantics explicit: callers must not observe a partial row
+  // count when this function returns an error.
+  if (code != TSDB_CODE_SUCCESS) {
+    pOutput->numOfRows = 0;
+  }
+  taosMemoryFree(convBuf);
+  taosMemoryFree(output);
+  return code;
+}
+
 // MySQL's OCT(N) is CONV(N,10,8). CONV treats N as unsigned whenever from_base
 // is positive, so negative arguments wrap into their 64-bit two's-complement
 // octal form -- OCT(-1) = '1777777777777777777777' -- and the result never

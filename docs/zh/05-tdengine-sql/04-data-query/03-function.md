@@ -292,6 +292,46 @@ BIT_COUNT(expr)
 - VARBINARY、BLOB、MEDIUMBLOB 按原始字节逐位计数，不做数值解析和字符集转换；空串返回 0。
 - TIMESTAMP 按连接时区格式化为 `YYYYMMDDHHMMSS` 十进制数值，小数秒四舍五入到秒；再对该数值按 64 位补码计数。
 
+### BIN
+
+```sql
+BIN(expr)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回 `expr` 按 64 位整数解释后的二进制字符串表示，等价于 MySQL 的 `CONV(expr,10,2)`。
+
+**版本**：`v3.5.0.0`
+
+**返回结果类型**：`VARCHAR`，最长 64 字符，无前导零。
+
+**适用数据类型**：TINYINT、SMALLINT、INT、BIGINT 及其无符号类型、BOOL、FLOAT、DOUBLE、DECIMAL、VARCHAR、NCHAR、TIMESTAMP。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 若 `expr` 为 NULL，返回 NULL。
+- 有符号整数按 64 位补码输出，因此负数结果固定为 64 字符；无符号整数按 64 位零扩展，正数输出省略前导零。
+- BOOL 的 TRUE 视为 1，FALSE 视为 0。
+- FLOAT、DOUBLE、DECIMAL 先四舍五入到最近的整数（恰好为半值时远离 0）；NaN、正负无穷以及超出 BIGINT 范围的值返回 NULL。
+- VARCHAR、NCHAR 按十进制整数前缀解析：跳过前导空白，识别可选正负号，遇到非数字字符即结束；无法解析时返回 0；整数部分溢出时饱和到 BIGINT 边界，不产生告警。
+- TIMESTAMP 按连接时区格式化为 `YYYYMMDDHHMMSS` 后再输出。
+- 不支持 `VARBINARY`、`BLOB`、`MEDIUMBLOB`、`JSON`、`GEOMETRY`。
+
+**示例**
+
+```sql
+SELECT BIN(12);                                  -- '1100'
+SELECT BIN(0);                                   -- '0'
+SELECT BIN(-1);                                  -- 64 个 '1'
+SELECT BIN('12abc');                             -- '1100'
+SELECT BIN(CAST(18446744073709551615 AS BIGINT UNSIGNED)); -- 64 个 '1'
+```
+
 ### CEIL
 
 ```sql

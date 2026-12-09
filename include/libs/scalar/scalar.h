@@ -168,6 +168,11 @@ int32_t leastFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOut
 int32_t lengthFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t charLengthFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t bitLengthFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+// BIN(N) prints a 64-bit pattern, so the widest result is 64 binary digits.
+// builtins.c sizes the VARCHAR result with this constant and sclfunc.c sizes
+// the output buffer with it, so it must be shared through this header.
+#define BIN_MAX_DIGITS 64
+int32_t binFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t concatFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t concatWsFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t exportSetFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
