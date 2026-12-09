@@ -56,8 +56,8 @@ class CTestRuntimeTest(unittest.TestCase):
                 server.wait.assert_called_once_with(timeout=15)
                 psutil.wait_procs.assert_called_once_with([child], timeout=15)
 
-    def test_runtime_removal_retries_only_windows_sharing_violations(self):
-        for winerror, clears in ((32, True), (32, False), (5, False)):
+    def test_runtime_removal_retries_transient_windows_deletion_errors(self):
+        for winerror, clears in ((32, True), (145, True), (32, False), (145, False), (5, False)):
             with self.subTest(winerror=winerror, clears=clears), tempfile.TemporaryDirectory() as directory:
                 runtime = Path(directory) / "runtime"
                 runtime.mkdir()
@@ -75,17 +75,94 @@ class CTestRuntimeTest(unittest.TestCase):
                      patch.object(ci.time, "sleep") as sleep:
                     if clears:
                         ci.remove_ctest_runtime(runtime, health)
-                    elif winerror == 32:
+                    elif winerror in (32, 145):
                         with self.assertRaisesRegex(RuntimeError, "remaining files retained"):
                             ci.remove_ctest_runtime(runtime, health)
                     else:
                         with self.assertRaises(PermissionError):
                             ci.remove_ctest_runtime(runtime, health)
-                self.assertEqual(delete.call_count, 2 if clears else (6 if winerror == 32 else 1))
+                self.assertEqual(delete.call_count, 2 if clears else (12 if winerror in (32, 145) else 1))
                 self.assertEqual(sleep.call_count, delete.call_count - 1)
                 self.assertEqual(runtime.exists(), not clears)
-                if winerror == 32:
+                if winerror in (32, 145):
                     self.assertIn("WAL file in use", health.read_text())
+
+    def test_sharing_violation_then_nonempty_directory_can_recover(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory) / "runtime"
+            runtime.mkdir()
+            (runtime / "pending.idx").touch()
+            health = Path(directory) / "health.log"
+            sharing = OSError("pending WAL handle")
+            sharing.winerror = 32
+            nonempty = OSError("pending cache.rdb deletion")
+            nonempty.winerror = 145
+            real_remove = ci.shutil.rmtree
+
+            def remove(path):
+                if delete.call_count < 3:
+                    raise sharing if delete.call_count == 1 else nonempty
+                real_remove(path)
+
+            with patch.object(ci.shutil, "rmtree", side_effect=remove) as delete, \
+                 patch.object(ci.time, "sleep"):
+                ci.remove_ctest_runtime(runtime, health)
+            self.assertFalse(runtime.exists())
+            self.assertIn("pending WAL handle", health.read_text())
+            self.assertIn("pending cache.rdb deletion", health.read_text())
+
+    def test_cleanup_failure_keeps_passed_tests_and_runs_serial_group(self):
+        from xml.etree import ElementTree
+
+        with tempfile.TemporaryDirectory() as directory:
+            debug = Path(directory)
+            stopped = []
+
+            def run_group(ctest_dir, debug_dir, group, **kwargs):
+                suite = ElementTree.Element("testsuite", name=group, tests="1", failures="0")
+                ElementTree.SubElement(suite, "testcase", name=f"{group}-passed")
+                ElementTree.ElementTree(suite).write(debug / f"junit-windows-{group}.xml")
+                return 0
+
+            def remove(runtime, health):
+                self.assertTrue(stopped)
+                raise RuntimeError(f"remaining files retained at {runtime}")
+
+            server = Mock(pid=123)
+            server.poll.return_value = None
+            with patch.object(ci.subprocess, "Popen", return_value=server), \
+                 patch.object(ci, "ctest_port_owned_by", return_value=True), \
+                 patch.object(ci, "ctest_readiness_error", return_value=None), \
+                 patch.object(ci, "stop_ctest_server", side_effect=lambda *args: stopped.append(True)), \
+                 patch.object(ci, "remove_ctest_runtime", side_effect=remove), \
+                 patch.object(ci, "run_ctest_command", side_effect=run_group) as run:
+                result, failures = ci.run_ctest(debug, debug, {})
+            self.assertEqual(result, 1)
+            self.assertEqual([call.args[2] for call in run.call_args_list], ["parallel", "serial"])
+            report = ElementTree.parse(debug / "junit-windows.xml").getroot()
+            names = [case.get("name") for case in report.iter("testcase")]
+            self.assertIn("parallel-passed", names)
+            self.assertIn("serial-passed", names)
+            self.assertIn("windows-ctest-cleanup", names)
+            self.assertEqual(len(list(report.iter("failure"))), 1)
+            self.assertEqual(len(failures), 1)
+            self.assertTrue(list(debug.glob("ctest-taosd-*")))
+
+    def test_taskkill_nonzero_verifies_processes_instead_of_parsing_message(self):
+        for alive in (False, True):
+            with self.subTest(alive=alive):
+                process = Mock(pid=123, info={"name": "taosd.exe"})
+                psutil = Mock()
+                psutil.Error = RuntimeError
+                psutil.process_iter.return_value = [process]
+                psutil.wait_procs.return_value = ([], [process]) if alive else ([process], [])
+                with patch.dict(sys.modules, psutil=psutil), \
+                     patch.object(ci.subprocess, "run", return_value=subprocess.CompletedProcess([], 255, "localized error")):
+                    if alive:
+                        with self.assertRaisesRegex(RuntimeError, "remaining PIDs: 123"):
+                            ci.stop_process_images(("taosd",))
+                    else:
+                        ci.stop_process_images(("taosd",))
 
     def test_readiness_requires_write_and_readback(self):
         replies = ["Create OK,", "Create OK,", "Insert OK,", "  42 |\nQuery OK, 1 row(s)", "Drop OK,"]
@@ -130,6 +207,24 @@ class CTestRuntimeTest(unittest.TestCase):
             with self.assertRaisesRegex(ci.CTestPortError, "unexpected listener"):
                 ci.ctest_readiness_error(server, ["taos.exe"], io.StringIO(), cwd="runtime", env={})
         shell.assert_called_once()
+
+    def test_reused_debug_reports_are_not_included_in_startup_failure(self):
+        for stale in ('<testsuite tests="1"><testcase name="previous-run-passed"/></testsuite>',
+                      'malformed previous report'):
+            with self.subTest(stale=stale), tempfile.TemporaryDirectory() as directory:
+                debug = Path(directory)
+                for group in ("parallel", "serial"):
+                    (debug / f"junit-windows-{group}.xml").write_text(stale)
+                (debug / "junit-windows.xml").write_text(stale)
+                with patch.object(ci, "ctest_listener_pids", return_value={444}), \
+                     redirect_stdout(io.StringIO()):
+                    with self.assertRaisesRegex(ci.CTestPortError, "unexpected listener"):
+                        ci.run_ctest(debug, debug)
+                report = (debug / "junit-windows.xml").read_text()
+                self.assertNotIn("previous-run-passed", report)
+                self.assertNotIn("malformed", report)
+                self.assertIn("unexpected listener", report)
+                self.assertIn("serial CTest not run", report)
 
     def test_preexisting_listener_blocks_ctest_without_starting_or_stopping_tdengine(self):
         for owners in ({444}, {None}):
