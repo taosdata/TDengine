@@ -1017,10 +1017,19 @@ int32_t tDeserializeSMCreateStbReq(void *buf, int32_t bufLen, SMCreateStbReq *pR
   SDecoder decoder = {0};
   int32_t  code = 0;
   int32_t  lino;
+  char*    pStr = NULL;
+  uint32_t wireLen = 0;
   tDecoderInit(&decoder, buf, bufLen);
 
   TAOS_CHECK_EXIT(tStartDecode(&decoder));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->name));
+  // Same contract as tDeserializeSMAlterStbReq(): pReq->name is a NUL-terminated C string and
+  // wireLen == 0 would make tDecodeCStrToN() read 1 byte past the end of the decode window
+  // (CWE-125). tEncodeCStr() always emits at least the terminator, so reject empty payloads.
+  TAOS_CHECK_EXIT(tDecodeBinary(&decoder, (uint8_t**)&pStr, &wireLen));
+  if (wireLen == 0 || wireLen > sizeof(pReq->name) || pStr[wireLen - 1] != '\0') {
+    TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  }
+  TAOS_MEMCPY(pReq->name, pStr, wireLen);
   TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->igExists));
   TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->source));
   for (int32_t i = 0; i < sizeof(pReq->reserved) / sizeof(int8_t); ++i) {
@@ -1056,7 +1065,7 @@ int32_t tDeserializeSMCreateStbReq(void *buf, int32_t bufLen, SMCreateStbReq *pR
     TAOS_CHECK_EXIT(tDecodeI8(&decoder, &field.type));
     TAOS_CHECK_EXIT(tDecodeI8(&decoder, &field.flags));
     TAOS_CHECK_EXIT(tDecodeI32(&decoder, &field.bytes));
-    TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, field.name));
+    TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, field.name, sizeof(field.name)));
     TAOS_CHECK_EXIT(tDecodeU32(&decoder, &field.compress));
     TAOS_CHECK_EXIT(tDecodeI32(&decoder, &field.typeMod));
     if (taosArrayPush(pReq->pColumns, &field) == NULL) {
@@ -1069,7 +1078,7 @@ int32_t tDeserializeSMCreateStbReq(void *buf, int32_t bufLen, SMCreateStbReq *pR
     TAOS_CHECK_EXIT(tDecodeI8(&decoder, &field.type));
     TAOS_CHECK_EXIT(tDecodeI8(&decoder, &field.flags));
     TAOS_CHECK_EXIT(tDecodeI32(&decoder, &field.bytes));
-    TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, field.name));
+    TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, field.name, sizeof(field.name)));
     if (taosArrayPush(pReq->pTags, &field) == NULL) {
       TAOS_CHECK_EXIT(terrno);
     }
@@ -1316,10 +1325,22 @@ int32_t tDeserializeSMAlterStbReq(void *buf, int32_t bufLen, SMAlterStbReq *pReq
   SDecoder decoder = {0};
   int32_t  code = 0;
   int32_t  lino;
+  char*    pStr = NULL;
+  uint32_t wireLen = 0;
   tDecoderInit(&decoder, buf, bufLen);
 
   TAOS_CHECK_EXIT(tStartDecode(&decoder));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->name));
+  // pReq->name is a fixed-size array consumed as a NUL-terminated C string (mInfo %s,
+  // mndAcquireDbByStb() -> tNameFromString() -> strlen()), so the payload must carry its
+  // terminator. wireLen == 0 is rejected as well: when the field ends the decode window,
+  // tDecodeBinary() yields a one-past-end pointer and tDecodeCStrToN() lets the len + 1 > valSize
+  // check pass, then copies 1 byte from it (CWE-125). tEncodeCStr() never emits wireLen 0 for a
+  // non-NULL name, so only a malformed frame is rejected here.
+  TAOS_CHECK_EXIT(tDecodeBinary(&decoder, (uint8_t**)&pStr, &wireLen));
+  if (wireLen == 0 || wireLen > sizeof(pReq->name) || pStr[wireLen - 1] != '\0') {
+    TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  }
+  TAOS_MEMCPY(pReq->name, pStr, wireLen);
   TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->alterType));
   TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pReq->numOfFields));
   // Allocate the field array ONCE, with the element size chosen by alterType. The previous code
@@ -1341,7 +1362,7 @@ int32_t tDeserializeSMAlterStbReq(void *buf, int32_t bufLen, SMAlterStbReq *pReq
       SFieldWithOptions field = {0};
       TAOS_CHECK_EXIT(tDecodeI8(&decoder, &field.type));
       TAOS_CHECK_EXIT(tDecodeI32(&decoder, &field.bytes));
-      TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, field.name));
+      TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, field.name, sizeof(field.name)));
       TAOS_CHECK_EXIT(tDecodeU32(&decoder, &field.compress));
       if (taosArrayPush(pReq->pFields, &field) == NULL) {
         TAOS_CHECK_EXIT(terrno);
@@ -1350,7 +1371,7 @@ int32_t tDeserializeSMAlterStbReq(void *buf, int32_t bufLen, SMAlterStbReq *pReq
       SField field = {0};
       TAOS_CHECK_EXIT(tDecodeI8(&decoder, &field.type));
       TAOS_CHECK_EXIT(tDecodeI32(&decoder, &field.bytes));
-      TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, field.name));
+      TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, field.name, sizeof(field.name)));
       if (taosArrayPush(pReq->pFields, &field) == NULL) {
         TAOS_CHECK_EXIT(terrno);
       }
