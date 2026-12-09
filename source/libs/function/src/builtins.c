@@ -10129,8 +10129,30 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
     .sprocessFunc = bitLengthFunction,
     .finalizeFunc = NULL,
   },
-  // Append new functions: persisted plans store the registry index as funcId.
-  // Keep log10 at the tail so existing function IDs stay stable.
+  // fmGetFuncId() returns the index of this table, so new entries MUST be appended.
+  // Inserting in the middle would renumber every following function and break
+  // serialized plans that store function IDs (e.g. parserTest golden data).
+  {
+    .name = "log2",
+    .type = FUNCTION_TYPE_LOG2,
+    .classification = FUNC_MGT_SCALAR_FUNC,
+    .parameters = {.minParamNum = 1,
+                   .maxParamNum = 1,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_DOUBLE_TYPE}},
+    .translateFunc = translateOutDouble,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = log2Function,
+    .finalizeFunc = NULL,
+  },
   {
     .name = "log10",
     .type = FUNCTION_TYPE_LOG10,

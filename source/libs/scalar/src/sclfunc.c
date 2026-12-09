@@ -6712,6 +6712,16 @@ int32_t logFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutpu
   }
 }
 
+// Use the C library log2() rather than log(v)/log(2): the latter loses the last
+// bit for powers of two (e.g. 29.000000000000004 instead of 29.0), which
+// diverges from MySQL's LOG2(). NULL handling for 0/negative/NaN/Inf is done by
+// doScalarFunctionUnique() via isinf()/isnan() checks.
+static double tlogBase2(double value) { return log2(value); }
+
+int32_t log2Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  return doScalarFunctionUnique(pInput, inputNum, pOutput, tlogBase2);
+}
+
 int32_t log10Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
   return doScalarFunctionUnique(pInput, inputNum, pOutput, tlog10);
 }

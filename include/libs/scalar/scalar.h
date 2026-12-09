@@ -132,6 +132,7 @@ int32_t bitCountFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *p
 #define OCT_MAX_DIGITS 22
 int32_t octFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t logFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t log2Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t log10Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t powFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t sqrtFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
