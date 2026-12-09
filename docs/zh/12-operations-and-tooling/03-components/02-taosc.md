@@ -681,7 +681,7 @@ taosc 和 taosd 存在许多同名参数，虽然名称相同但作用范围可�
 
 #### workloadRecord
 
-- 说明：开启 Native 客户端工作负载录制。`0` 表示关闭，`1` 表示开启；`2`～`255` 为保留值，录制不会启动。录制与回放的操作步骤见 [工作负载录制与回放](../02-operations/13-analysis-and-debug/06-workload-record-and-replay.md)。
+- 说明：开启 Native 客户端工作负载录制。`0` 表示关闭，`1` 表示开启；`2`～`255` 为保留值，录制不会启动。录制与回放的操作步骤见 [录制与回放](../02-operations/13-analysis-and-debug/06-workload-record-and-replay.md)。
 - 类型：整数
 - 默认值：0
 - 取值范围：0～255

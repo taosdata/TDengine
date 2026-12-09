@@ -1,18 +1,56 @@
 ---
-sidebar_label: 工作负载录制与回放
-title: 工作负载录制与回放
+sidebar_label: 录制与回放
+title: 录制与回放
 toc_max_heading_level: 3
 ---
 
-工作负载录制在 Native 客户端进程中保存 API 调用，`taosreplay` 可检查录制文件，并在测试集群中重新执行这些调用，用于复现问题。录制仅覆盖 Native 连接，不覆盖 WebSocket 或 REST 连接。每个客户端进程生成一个录制会话；同一目录可以包含多个会话。
+工作负载录制把应用发往 TDengine 的操作记录下来，`taosreplay` 再在测试集群上原样重放，用于复现现场问题、性能分析和回归验证。
 
 :::warning
 录制文件包含未经脱敏的 SQL 和参数绑定数据。请限制目录和文件的访问权限，传输、保存及删除时按敏感数据处理。回放可能执行写入和 DDL；务必指定隔离测试集群的地址，并确认目标数据库及账号权限，不要对生产集群执行回放。
 :::
 
+## 支持的操作系统
+
+| 能力 | 支持情况 |
+| --- | --- |
+| 录制 | Windows 和 Linux |
+| 回放 | 仅 Linux（`taosreplay` 只在 Linux 源码构建中生成，不随安装包发布） |
+
+Windows 上录制的文件可复制到 Linux 机器直接检查和回放。
+
+## 工作原理
+
+录制与回放只在客户端库 `libtaos` 内完成，不修改服务端，也不改通信协议。
+
+**录制** 相当于给 `libtaos` 装了一台「行车记录仪」：应用每调用一次公开 API（连接、SQL、STMT、schemaless、取结果等），就记下调了什么、参数是什么、什么时间、返回了什么，再由后台线程落盘成 `.wlr` 文件；写盘失败时录制停止，该次会话可能不完整。
+
+**回放** 相反：`taosreplay` 读取 `.wlr` 文件，按原来的连接数、线程数和节奏在测试集群上重放一遍。
+
+## 三种连接方式与录制开关
+
+开关要写在**加载 `libtaos` 的那个进程**的 `taos.cfg` 里，并重启该进程才能生效：
+
+| 连接方式 | 谁加载 libtaos | 改哪个 `taos.cfg` | 重启哪个应用 |
+| --- | --- | --- | --- |
+| 原生（Native） | 应用自身（taos CLI、taosBenchmark、连接器、自研程序等） | 该应用的 `taos.cfg` | 该应用 |
+| WebSocket | taosAdapter | taosAdapter 的 `taos.cfg` | taosAdapter |
+| REST | taosAdapter | taosAdapter 的 `taos.cfg` | taosAdapter |
+
+WebSocket 和 REST 的请求都由 taosAdapter 内部的 libtaos 执行，因此在 taosAdapter 上开启录制即可录下这两种连接的操作。
+
+`taos.cfg` 的位置：
+
+- 默认：
+  - Linux：`/etc/taos/taos.cfg`
+  - Windows：`C:\TDengine\cfg\taos.cfg`
+- 指定：
+  - taosAdapter，`taosadapter.toml` 里设置了 `taosConfigDir`，修改此位置下的 `taos.cfg`。
+  - 其它应用（如工具及连接器等），修改此应用指定加载的 `taos.cfg`
+
 ## 开启录制
 
-在运行应用的机器上，修改 **客户端**使用的 `taos.cfg`，例如：
+在加载 `libtaos` 的进程的 `taos.cfg` 中加入：
 
 ```ini
 workloadRecord 1
@@ -20,9 +58,17 @@ workloadRecordDir /var/log/taos/workload
 workloadRecordBufferSize 256
 ```
 
-重启客户端应用使配置生效，然后执行要复现的业务操作。录制文件会写入 `workloadRecordDir`；如果未设置该目录，默认使用客户端 `logDir` 下的 `workload` 目录。目录中生成以 `wlr-` 开头、以 `.wlr` 结尾的分段文件以及会话清单。建议在操作结束后正常退出客户端，再复制录制文件用于分析。停止录制时，将 `workloadRecord` 改为 `0` 并重启客户端应用。
+- `workloadRecord`：`0` 关闭，`1` 开启；`2`～`255` 为保留值，按关闭处理。
+- `workloadRecordDir`：录制文件目录，默认 `logDir/workload`。
+- `workloadRecordBufferSize`：录制缓冲大小（MB），范围 `16`～`4096`。
 
-这三个参数均不支持动态修改，参数含义和取值范围见 [taosc 配置参数](../../03-components/02-taosc.md#workloadrecord)。录制目录不可用或录制写入失败时，客户端业务调用继续执行，但本次录制可能不完整；检查客户端日志中的 `WLR` 信息确认录制状态。
+注意：
+
+- 三个参数只在启动时读取，改完需重启应用。
+- 录制文件为 `wlr-*.wlr` 分段文件和会话清单，建议业务操作结束后正常退出再复制。
+- 停止录制时把 `workloadRecord` 改回 `0` 并重启。
+- 参数详见 [taosc 配置参数](../../03-components/02-taosc.md#workloadrecord)。
+- 录制目录不可用或写盘失败时，业务调用继续执行，但录制可能不完整；可在客户端日志中查看 `WLR` 信息确认状态。
 
 ## 检查录制文件
 
@@ -57,11 +103,59 @@ unset TAOSREPLAY_USER_PASSWORD
 
 多个录制账号可重复使用 `--user-password user=password` 指定密码；该方式会把密码暴露在进程列表和 shell 历史中，应仅在受控环境使用。若需将不同的原始地址分别映射到测试地址，可重复使用 `--endpoint-map old-host:port=new-host:port`，但不能与 `--target-host` 或 `--target-port` 同时使用。请为每个录制地址提供映射，避免意外连接到原集群。
 
+录制中的连接地址通常是现场环境的 FQDN，与公司测试集群的 FQDN 往往不同。回放时用 `--target-host` 把全部连接统一指向测试集群，或按 `--endpoint-map 现场FQDN:6030=测试FQDN:6030` 逐条映射，避免连接回落到原集群。FQDN 的解析与配置方式见 [网络与 FQDN 配置](../09-network.md)。
+
 默认拒绝存在事件缺口的录制文件。确认可接受只回放完整前缀时，才使用 `--allow-incomplete`；仅有尚未结束的调用不属于事件缺口。`--unfinished-timeout` 设置未完成调用的等待上限，默认 300 秒，设为 `0` 可取消该限制。使用 `--report-dir` 可将 `replay-report.json` 写入已存在的目录；不指定时仍会在终端输出回放报告。
 
 默认按录制时的时间节奏回放。`--time-scale` 压缩或拉伸该节奏，例如 `--time-scale 10` 把录制中 10 秒的间隔压到 1 秒；它只改变发送节奏，不减少调用次数，也不改变调用顺序。
 
 默认还拒绝「异步调用在 DONE 之前同线程又发起后续调用」的依赖形状：此时 lane 的同步等待会把后续的 kill/stop 排在被取消操作之后，回放结果不可信。确认可接受按录制发起顺序串行重放时，使用 `--allow-async-overlap`。该参数不会复现重叠本身——异步 API 仍以同步方式重发，每个调用都在下一个调用开始前结束——但能让这类录制（例如 taosAdapter 的异步 STMT2 写入）真正回放起来。若录制的 `connect` 携带了目标端尚不存在的数据库，回放会在默认库不存在时改为不指定默认库重连，让录制中的 `CREATE DATABASE` 与 `use` 自行建立——因此从空实例开始录制的会话可以自举。重连成功后终端会提示该连接已无默认库，此时依赖默认库且未先 `use` 的语句会失败；其他连接失败（密码、网络等）不会重试，直接报错。
+
+## 完整示例
+
+下面以一个典型场景为例，说明从现场录制到公司环境回放的完整过程。
+
+1. **在现场客户端上开启录制。** 按连接方式找到加载 `libtaos` 的进程（见上文「三种连接方式与录制开关」），编辑该进程使用的 `taos.cfg`，添加：
+
+   ```ini
+   workloadRecord 1
+   workloadRecordDir /var/log/taos/workload
+   workloadRecordBufferSize 256
+   ```
+
+   重启客户端进程，然后执行需要复现的业务操作。操作完成后正常退出客户端。
+
+2. **打包录制文件。** 录制目录下会生成 `wlr-*.wlr` 分段文件和会话清单。把整个目录打包并传到公司环境：
+
+   ```bash
+   tar -czf workload.tgz -C /var/log/taos/workload .
+   ```
+
+   Windows 上录制的文件同样可以直接复制到 Linux 机器使用。
+
+3. **在 Linux 机器上检查录制。** 解压后用 `taosreplay inspect` 查看会话汇总：
+
+   ```bash
+   tar -xzf workload.tgz -C /tmp/workload
+   taosreplay inspect --input /tmp/workload
+   ```
+
+   需要时用 `--verbose` 查看逐条事件，或用 `taosreplay export --format jsonl` 做离线统计。
+
+4. **准备测试集群。** 在隔离的测试集群上导入现场数据快照，创建录制中使用到的数据库和账号。录制中的连接地址通常是现场 FQDN，与测试集群不同，回放时用 `--target-host` 统一指向测试集群，或按 FQDN 逐条映射。
+
+5. **回放。** 用环境变量提供账号密码，避免密码出现在命令行历史中：
+
+   ```bash
+   export TAOSREPLAY_USER_PASSWORD='root=测试集群密码'
+   taosreplay replay --input /tmp/workload \
+     --target-host test-taos.example.com --target-port 6030
+   unset TAOSREPLAY_USER_PASSWORD
+   ```
+
+   如需加速复现，追加 `--time-scale 10` 把节奏压缩到十分之一；只加速发送，不减少调用次数。
+
+6. **查看回放报告。** 回放结束后终端会输出报告，包含成功、失败和跳过的调用数。用 `--report-dir /tmp/replay-report` 可把 `replay-report.json` 写入指定目录。
 
 ## taosreplay 参数
 
