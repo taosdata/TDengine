@@ -868,7 +868,7 @@ TEST(ExtConnectorValueConvertTest, TimeIntervalAndDecimalOverflowNeverRoundForEa
     EXPECT_EQ("0.01", getDecimal128(column.get(), 5));
     ASSERT_EQ(TSDB_CODE_SUCCESS,
               extValueConvert(provider, TSDB_DATA_TYPE_DECIMAL, "0e-1000", 7, column.get(), 6));
-    EXPECT_EQ("0", getDecimal128(column.get(), 6));
+    EXPECT_EQ("0.00", getDecimal128(column.get(), 6));
   }
 }
 

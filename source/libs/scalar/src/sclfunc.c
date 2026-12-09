@@ -3681,9 +3681,12 @@ int32_t crc32Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOut
   SColumnInfoData *pOutputData = pOutput->columnData;
   int16_t          inputType = GET_PARAM_TYPE(&pInput[0]);
   uint32_t        *out = (uint32_t *)pOutputData->pData;
+  int32_t          precision = pInputData->info.precision;
 
   int32_t code = TSDB_CODE_SUCCESS;
-  int32_t bufLen = TMAX(MD5_OUTPUT_LEN + VARSTR_HEADER_SIZE + 1, pInputData->info.bytes);
+  // A DECIMAL can expand to 38 digits plus sign, decimal point and the NUL terminator,
+  // which is longer than the declared column width.
+  int32_t bufLen = TMAX((int32_t)(TSDB_DECIMAL_MAX_PRECISION + 4), pInputData->info.bytes);
   char   *pOutputBuf = taosMemoryMalloc(bufLen);
   if (!pOutputBuf) {
     qError("crc32 function alloc memory failed");
@@ -3710,18 +3713,18 @@ int32_t crc32Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOut
       } else {
         NUM_TO_STRING(inputType, input, bufLen, pOutputBuf);
       }
-      out[i] = crc32(pOutputBuf, strnlen(pOutputBuf, bufLen));
+      out[i] = crc32((const uint8_t *)pOutputBuf, strnlen(pOutputBuf, bufLen));
     } else if (inputType == TSDB_DATA_TYPE_TIMESTAMP) {
       /* The format used by MySQL in the conversion from timestamp to string */
       char   *format = "yyyy-mm-dd hh24:mi:ss";
       SArray *formats = NULL;
-      SCL_ERR_JRET(taosTs2Char(format, &formats, *(int64_t *)input, 0, pOutputBuf, bufLen, pInput->tz));
-      out[i] = crc32(pOutputBuf, strlen(pOutputBuf));
+      SCL_ERR_JRET(taosTs2Char(format, &formats, *(int64_t *)input, precision, pOutputBuf, bufLen, pInput->tz));
+      out[i] = crc32((const uint8_t *)pOutputBuf, strlen(pOutputBuf));
       taosArrayDestroy(formats);
     } else if (IS_STR_DATA_BLOB(inputType)) {
-      out[i] = crc32(blobDataVal(input), blobDataLen(input));
+      out[i] = crc32((const uint8_t *)blobDataVal(input), blobDataLen(input));
     } else {
-      out[i] = crc32(varDataVal(input), varDataLen(input));
+      out[i] = crc32((const uint8_t *)varDataVal(input), varDataLen(input));
     }
   }
 

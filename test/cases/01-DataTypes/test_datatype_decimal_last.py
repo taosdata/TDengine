@@ -1077,8 +1077,13 @@ class DecimalCastFunction(DecimalFunction):
         if len(calc_res) == 0:
             return True
         for v, calc_v, p in zip(res, calc_res, params):
-            query_v = self.execute_cast(v)
-            if isinstance(calc_v, float):
+            if self.res_type_.type in (TypeEnum.VARCHAR, TypeEnum.NCHAR) and v != 'NULL':
+                query_v = v
+            else:
+                query_v = self.execute_cast(v)
+            if isinstance(calc_v, str):
+                eq = query_v == calc_v
+            elif isinstance(calc_v, float):
                 eq = math.isclose(query_v, calc_v, rel_tol=1e-7)
             elif isinstance(calc_v, numpy.float32):
                 eq = math.isclose(query_v, calc_v, abs_tol=1e-6, rel_tol=1e-6)
@@ -1112,9 +1117,9 @@ class DecimalCastFunction(DecimalFunction):
         elif self.res_type_.type == TypeEnum.DOUBLE:
             return float(val)
         elif self.res_type_.type == TypeEnum.VARCHAR or self.res_type_.type == TypeEnum.NCHAR:
-            if Decimal(val) == 0:
-                return "0"
-            return str(val)[0:self.res_type_.length]
+            if isinstance(val, Decimal):
+                val = format(abs(val) if val == 0 else val, "f")
+            return str(val)[:self.res_type_.length or None]
         elif self.res_type_.type == TypeEnum.UTINYINT:
             dec = Decimal(val).quantize(Decimal("1"), ROUND_HALF_UP)
             return int(dec) & 0xFF
@@ -1985,6 +1990,24 @@ class TestDecimal3:
     def log_test(self, name: str):
         tdLog.info(f"{datetime.now()} start to test {name}")
 
+    def check_decimal_cast_string_model(self):
+        cases = [
+            ("9150.20", "decimal(10,2)", 0, "9150.20"),
+            ("-0.00", "decimal(10,2)", 0, "0.00"),
+            ("0.0000000001", "decimal(38,10)", 0, "0.0000000001"),
+            ("0." + "0" * 38, "decimal(38,38)", 0, "0." + "0" * 38),
+            ("9150.20", "decimal(10,2)", 3, "915"),
+            (None, "decimal(10,2)", 0, None),
+        ]
+        cast_func = DecimalCastFunction()
+        for value, decimal_type, length, expected in cases:
+            cast_func.res_type_ = DataType(TypeEnum.NCHAR, length)
+            sql_value = f"'{value}'" if value is not None else "NULL"
+            tdSql.query(f"select cast(cast({sql_value} as {decimal_type}) as {cast_func.res_type_})")
+            tdSql.checkRows(1)
+            tdSql.checkData(0, 0, expected)
+            assert cast_func.execute_cast(Decimal(value) if value is not None else None) == expected
+
     def test_decimal3(self):
         """DataTypes: decimal last
 
@@ -1992,16 +2015,19 @@ class TestDecimal3:
         2. Insert decimal values
         3. Query decimal with last/last_row
         4. Query decimal view with last/last_row
+        5. Check decimal casts to NCHAR
 
         Since: v3.0.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
             - 2025-10-17 Alex Duan Migrated from uncatalog/system-test/2-query/test_decimal1.py
         """
 
+        self.check_decimal_cast_string_model()
         self.check_decimal_ddl()
         #self.no_decimal_table_test()
         self.check_insert_decimal_values()
