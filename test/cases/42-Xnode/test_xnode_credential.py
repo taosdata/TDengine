@@ -26,12 +26,14 @@ import os
 import re
 import time
 import uuid
+from pathlib import Path
 
 from new_test_framework.utils import tdDnodes, tdLog, tdSql
 
 XNODED_CI_MOCK_MODE = "syntax"
 
 TSDB_CODE_MND_XNODE_CREDENTIAL_MISMATCH = 0x802C
+TSDB_CODE_MND_XNODE_URL_CANT_ACCESS = 0x8009
 TOKEN = "vcUTCJ6spXeIVPFBvyuHlqgd9XgJHAFVoSqO6HLS4rUDLT2OgQxN96WMWBZpExJ"
 
 
@@ -63,6 +65,30 @@ class TestXnodeCredential:
     def show_xnode(self, endpoint):
         return tdSql.query(f"SHOW XNODES WHERE url = '{endpoint}'", row_tag=True)
 
+    def check_rotation_timeout(self):
+        data_dir = tdDnodes.dnodes[0].dataDir
+        if isinstance(data_dir, list):
+            data_dir = data_dir[0].split()[0]
+        delay_file = Path(data_dir) / ".taosxnoded.sock.listen-delay"
+        rotation_sql = f"ALTER XNODE SET TOKEN '{TOKEN}'"
+        endpoint = f"mock-rotated-credential-{self.suffix}-timeout:6055"
+        create_sql = f"CREATE XNODE '{endpoint}' TOKEN '{TOKEN}'"
+        try:
+            delay_file.write_text("1500", encoding="ascii")
+            tdSql.execute(rotation_sql, queryTimes=1)
+            tdSql.execute(create_sql, queryTimes=1)
+            tdSql.execute(f"DROP XNODE FORCE '{endpoint}'", queryTimes=1)
+
+            delay_file.write_text("12000", encoding="ascii")
+            tdSql.execute(rotation_sql, queryTimes=1)
+            tdSql.error(create_sql, expectedErrno=TSDB_CODE_MND_XNODE_URL_CANT_ACCESS)
+            assert not self.show_xnode(endpoint)
+        finally:
+            delay_file.unlink(missing_ok=True)
+        tdSql.execute("RESTART XNODE", queryTimes=1)
+        tdSql.execute(create_sql, queryTimes=1)
+        tdSql.execute(f"DROP XNODE FORCE '{endpoint}'", queryTimes=1)
+
     def read_taosd_logs(self):
         """Return the current taosd log text from the first dnode."""
         log_dir = tdDnodes.dnodes[0].logDir
@@ -92,10 +118,11 @@ class TestXnodeCredential:
         2. Create with a different password and verify 0x802C, no XNode row
         3. Create with the identical USER/PASS and verify success
         4. Create with a token while USER/PASS is stored and verify 0x802C
-        5. Switch the credential to a token, verify the ALTER updates the row created in step 1, then verify user/password is rejected
+        5. Switch to a token and immediately create against xnoded using the new credential
         6. Create with the identical token (success) and a different token (0x802C)
         7. Create without a credential and verify the stored credential is reused
-        8. Drop the created XNodes
+        8. Delay the replacement daemon and verify successful waiting, timeout without metadata, and recovery
+        9. Drop the created XNodes
 
         Since: v3.4.4.2
 
@@ -140,8 +167,12 @@ class TestXnodeCredential:
         assert len(self.show_xnode(ep_token_mismatch)) == 0
 
         alter_log_count = self.log_match_count(r"alter xnode user pass, target id:\d+")
+        ep_token_same = f"mock-rotated-credential-{self.suffix}-6:6055"
         tdSql.execute(f"ALTER XNODE SET TOKEN '{TOKEN}'", queryTimes=1)
+        tdSql.execute(f"CREATE XNODE '{ep_token_same}' TOKEN '{TOKEN}'", queryTimes=1)
+        created.append(ep_token_same)
         self.wait_transaction_to_commit()
+        assert len(self.show_xnode(ep_token_same)) == 1
         alter_id = self.wait_new_log_match(r"alter xnode user pass, target id:(\d+)", alter_log_count)
         assert alter_id == create_id, (
             f"ALTER XNODE must update credential row {create_id}, but targeted row {alter_id}"
@@ -155,12 +186,6 @@ class TestXnodeCredential:
             fullMatched=False,
         )
         assert len(self.show_xnode(ep_user_after_token)) == 0
-
-        ep_token_same = f"cred-{self.suffix}-6:6055"
-        tdSql.execute(f"CREATE XNODE '{ep_token_same}' TOKEN '{TOKEN}'", queryTimes=1)
-        self.wait_transaction_to_commit()
-        created.append(ep_token_same)
-        assert len(self.show_xnode(ep_token_same)) == 1
 
         ep_token_diff = f"cred-{self.suffix}-7:6055"
         tdSql.error(
@@ -176,6 +201,9 @@ class TestXnodeCredential:
         self.wait_transaction_to_commit()
         created.append(ep_no_credential)
         assert len(self.show_xnode(ep_no_credential)) == 1
+
+        if os.getenv("XNODED_TEST_MOCK_MODE") == XNODED_CI_MOCK_MODE:
+            self.check_rotation_timeout()
 
         for endpoint in created:
             tdSql.execute(f"DROP XNODE FORCE '{endpoint}'", queryTimes=1)

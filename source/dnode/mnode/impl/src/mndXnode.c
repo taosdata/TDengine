@@ -83,6 +83,7 @@ static int32_t mndXnodeParseDesiredState(const CowStr *value, int8_t *desiredSta
 }
 #ifdef WINDOWS
 #define XNODED_PIPE_SOCKET_URL "http://localhost:6051"
+#define XNODED_LISTENER_PROBE_URL "http://127.0.0.1:6051/"
 #else
 #define XNODED_PIPE_SOCKET_URL "http://localhost"
 #endif
@@ -192,7 +193,8 @@ static void    mndCancelGetNextXnodeAgent(SMnode *pMnode, void *pIter);
 
 /** @section xnoded mgmt */
 int32_t mndStartXnoded(SMnode *pMnode, const char *user, const char *pass, const char *token);
-int32_t mndRestartXnoded(SMnode *pMnode);
+static int32_t mndRestartXnoded(SMnode *pMnode, const SMUpdateXnodeReq *pUpdate);
+static int32_t taosCurlGetRequest(const char *url, SCurlResp *pRsp, int64_t timeout, const char *socketPath);
 
 /** @section others */
 static int32_t mndGetXnodeStatus(SXnodeObj *pObj, char *status, int32_t statusLen);
@@ -928,9 +930,44 @@ static int32_t mndWaitCreatedXnode(SMnode *pMnode, const char *url, bool waitUse
   return TSDB_CODE_SUCCESS;
 }
 
-// mndStartXnoded waits for spawn, not for xnoded to bind its control endpoint.
-// Sending POST /xnode before the endpoint is ready fails as URL_CANT_ACCESS.
-static int32_t mndWaitXnodedSocket(SMnode *pMnode, int32_t timeoutMs) {
+#ifdef WINDOWS
+// xnoded binds its control listener before Controller::create() and answers
+// HTTP only after start_http() starts, which is after the controller (and its
+// mnode writes) finish initializing. Probing the listener with a TCP connect
+// therefore avoids a circular wait with the mnode write worker; the connect
+// succeeds as soon as the listener is bound, even before it accepts requests.
+static bool mndProbeXnodedListener(int64_t timeoutMs) {
+  CURL *curl = curl_easy_init();
+  if (curl == NULL) return false;
+
+  bool ready = false;
+  if (curl_easy_setopt(curl, CURLOPT_URL, XNODED_LISTENER_PROBE_URL) == CURLE_OK &&
+      curl_easy_setopt(curl, CURLOPT_CONNECT_ONLY, 1L) == CURLE_OK &&
+      curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, (long)timeoutMs) == CURLE_OK &&
+      curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L) == CURLE_OK &&
+      curl_easy_setopt(curl, CURLOPT_NOPROXY, "*") == CURLE_OK) {
+    ready = (curl_easy_perform(curl) == CURLE_OK);
+  }
+  curl_easy_cleanup(curl);
+  return ready;
+}
+#endif
+
+// Probes the xnoded control API once. Any HTTP answer, including an error
+// response, proves that the HTTP service is running.
+static bool mndProbeXnodedService(const char *url, const char *socketPath, int64_t timeoutMs) {
+  SCurlResp response = {0};
+  int32_t   code = taosCurlGetRequest(url, &response, timeoutMs, socketPath);
+  taosMemoryFree(response.data);
+  return code == TSDB_CODE_SUCCESS || code == TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
+}
+
+// Waits until xnoded's control endpoint exists (bind-level readiness).
+// mndStartXnoded only waits for spawn. ALTER and first CREATE only need the
+// endpoint to exist before their follow-up operations; they must not wait for
+// controller init: controller init can issue mnode writes (ALTER XNODE TASK/JOB)
+// that are queued on the same mnode write worker executing this wait.
+static int32_t mndWaitXnodedListener(SMnode *pMnode, int32_t timeoutMs) {
 #ifndef WINDOWS
   char socketPath[PATH_MAX] = {0};
   getXnodedPipeName(socketPath, sizeof(socketPath));
@@ -946,29 +983,59 @@ static int32_t mndWaitXnodedSocket(SMnode *pMnode, int32_t timeoutMs) {
     taosMsleep(100);
   }
 #else
-  char xnodeUrl[TSDB_XNODE_URL_LEN + 1] = {0};
-  snprintf(xnodeUrl, sizeof(xnodeUrl), "%s/xnode/0", XNODED_PIPE_SOCKET_URL);
   int64_t deadlineMs = taosGetTimestampMs() + timeoutMs;
   while (true) {
     if (mndGetStop(pMnode)) return TSDB_CODE_MNODE_STOPPED;
     if (!mndIsLeader(pMnode)) return TSDB_CODE_SYN_NOT_LEADER;
-    SJson *pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_GET, 3000, NULL, 0);
-    int32_t requestCode = terrno;
-    bool ready = pJson != NULL ||
-                 (requestCode != TSDB_CODE_MND_XNODE_URL_CANT_ACCESS &&
-                  requestCode != TSDB_CODE_MND_XNODE_URL_RESP_TIMEOUT);
-    if (pJson != NULL) tjsonDelete(pJson);
-    if (ready) break;
-    if (taosGetTimestampMs() >= deadlineMs) {
-      mError("xnode xnoded endpoint:%s not ready after %dms", xnodeUrl, timeoutMs);
+    int64_t remainingMs = deadlineMs - taosGetTimestampMs();
+    if (remainingMs <= 0) {
+      mError("xnode xnoded listener:%s not ready after %dms", XNODED_LISTENER_PROBE_URL, timeoutMs);
       return TSDB_CODE_MND_XNODE_URL_CANT_ACCESS;
     }
+    if (mndProbeXnodedListener(TMIN(remainingMs, 1000))) break;
     taosMsleep(100);
   }
 #endif
   if (mndGetStop(pMnode)) return TSDB_CODE_MNODE_STOPPED;
   if (!mndIsLeader(pMnode)) return TSDB_CODE_SYN_NOT_LEADER;
   return TSDB_CODE_SUCCESS;
+}
+
+// Waits until xnoded's control API is ready to serve. Explicit RESTART XNODE
+// uses this wait because returning before the daemon serves requests reports a
+// false success.
+// Windows: xnoded binds its listener before Controller::create() and answers
+// HTTP only after start_http(). If controller init needs the mnode write worker
+// executing this wait, the wait ends at timeoutMs with an error instead of a
+// false success.
+// Unix: readiness has always been the private socket, so keep the listener wait
+// here. Requesting HTTP would newly block the write worker on controller init.
+static int32_t mndWaitXnodedService(SMnode *pMnode, int32_t timeoutMs) {
+#ifndef WINDOWS
+  return mndWaitXnodedListener(pMnode, timeoutMs);
+#else
+  char socketPath[PATH_MAX] = {0};
+  char url[TSDB_XNODE_URL_LEN + 1] = {0};
+  getXnodedPipeName(socketPath, sizeof(socketPath));
+  snprintf(url, sizeof(url), "%s/xnode/0", XNODED_PIPE_SOCKET_URL);
+
+  int64_t deadlineMs = taosGetTimestampMs() + timeoutMs;
+  while (true) {
+    if (mndGetStop(pMnode)) return TSDB_CODE_MNODE_STOPPED;
+    if (!mndIsLeader(pMnode)) return TSDB_CODE_SYN_NOT_LEADER;
+    int64_t remainingMs = deadlineMs - taosGetTimestampMs();
+    if (remainingMs <= 0) {
+      mError("xnode xnoded service:%s not ready after %dms", url, timeoutMs);
+      return TSDB_CODE_MND_XNODE_URL_CANT_ACCESS;
+    }
+    if (mndProbeXnodedService(url, socketPath, TMIN(remainingMs, 250))) break;
+    int64_t sleepMs = deadlineMs - taosGetTimestampMs();
+    if (sleepMs > 0) taosMsleep((int32_t)TMIN(sleepMs, 100));
+  }
+  if (mndGetStop(pMnode)) return TSDB_CODE_MNODE_STOPPED;
+  if (!mndIsLeader(pMnode)) return TSDB_CODE_SYN_NOT_LEADER;
+  return TSDB_CODE_SUCCESS;
+#endif
 }
 
 static bool mndCancelCreatedXnode(int32_t id, int64_t deadlineMs) {
@@ -984,6 +1051,41 @@ static bool mndCancelCreatedXnode(int32_t id, int64_t deadlineMs) {
     mError("xnode:%d, failed to confirm xnoded cancellation since %s", id, tstrerror(code));
   }
   return code == TSDB_CODE_SUCCESS;
+}
+
+static int32_t mndWaitReplacementXnoded(SMnode *pMnode, int64_t deadline) {
+  char socketPath[PATH_MAX] = {0};
+  char url[TSDB_XNODE_URL_LEN + 1] = {0};
+  getXnodedPipeName(socketPath, sizeof(socketPath));
+  snprintf(url, sizeof(url), "%s/xnode/0", XNODED_PIPE_SOCKET_URL);
+  while (true) {
+    if (mndGetStop(pMnode)) return TSDB_CODE_MNODE_STOPPED;
+    if (!mndIsLeader(pMnode)) return terrno;
+    int64_t version = atomic_load_64(&pMnode->xnodeRestartVersion);
+    if (version == pMnode->xnodeReadyVersion) return TSDB_CODE_SUCCESS;
+    int64_t remaining = deadline - taosGetMonotonicMs();
+    if (remaining <= 0) return TSDB_CODE_MND_XNODE_URL_CANT_ACCESS;
+    if (version % 2 == 0) {
+      int32_t restartStatus = atomic_load_32(&pMnode->xnodeRestartStatus);
+      int64_t restartTerm = atomic_load_64(&pMnode->xnodeRestartTerm);
+      if (version != atomic_load_64(&pMnode->xnodeRestartVersion)) continue;
+      if (restartStatus != TSDB_CODE_SUCCESS && restartTerm == mndGetTerm(pMnode)) return restartStatus;
+#ifndef WINDOWS
+      if (taosCheckPrivateSocket(socketPath) == TSDB_CODE_SUCCESS)
+#endif
+      {
+        if (mndProbeXnodedService(url, socketPath, TMIN(remaining, 250)) &&
+            version == atomic_load_64(&pMnode->xnodeRestartVersion)) {
+          if (mndGetStop(pMnode)) return TSDB_CODE_MNODE_STOPPED;
+          if (!mndIsLeader(pMnode)) return terrno;
+          pMnode->xnodeReadyVersion = version;
+          return TSDB_CODE_SUCCESS;
+        }
+      }
+    }
+    remaining = deadline - taosGetMonotonicMs();
+    if (remaining > 0) taosMsleep((int32_t)TMIN(remaining, 100));
+  }
 }
 
 static void mndCleanupCreatedXnode(SMnode *pMnode, const char *url, SXnodeObj *pObj, bool createUserPass,
@@ -1010,28 +1112,29 @@ static void mndCleanupCreatedXnode(SMnode *pMnode, const char *url, SXnodeObj *p
   }
 }
 
-static bool mndXnodeCredentialEquals(const SXnodeUserPassObj *pStored, const SMCreateXnodeReq *pCreate) {
-  bool reqHasToken = pCreate->token.ptr != NULL;
-  bool reqHasUser = pCreate->user != NULL;
+static bool mndXnodeCredentialEquals(const SXnodeUserPassObj *pStored, const char *user, int32_t userLen,
+                                     const char *pass, int32_t passLen, const CowStr *pToken) {
+  bool reqHasToken = pToken->ptr != NULL;
+  bool reqHasUser = user != NULL;
 
   // The SQL grammar allows either USER ... PASS ... or TOKEN, never both.
   if (reqHasToken && reqHasUser) return false;
   if (!reqHasToken && !reqHasUser) return true;  // reuse the existing daemon credential
-  if (reqHasUser && pCreate->pass == NULL) return false;
+  if (reqHasUser && pass == NULL) return false;
 
   if (reqHasToken) {
     // Stored tokenLen includes the trailing NUL; CowStr.len does not.
     return pStored->token != NULL && pStored->tokenLen > 0 &&
-           pStored->tokenLen == pCreate->token.len + 1 &&
-           memcmp(pStored->token, pCreate->token.ptr, pCreate->token.len) == 0;
+           pStored->tokenLen == pToken->len + 1 &&
+           memcmp(pStored->token, pToken->ptr, pToken->len) == 0;
   }
 
   if (pStored->user == NULL || pStored->pass == NULL || pStored->userLen <= 0 || pStored->passLen <= 0) {
     return false;
   }
-  return pStored->userLen == pCreate->userLen && pStored->passLen == pCreate->passLen &&
-         memcmp(pStored->user, pCreate->user, pCreate->userLen) == 0 &&
-         memcmp(pStored->pass, pCreate->pass, pCreate->passLen) == 0;
+  return pStored->userLen == userLen && pStored->passLen == passLen &&
+         memcmp(pStored->user, user, userLen - 1) == 0 &&
+         memcmp(pStored->pass, pass, passLen - 1) == 0;
 }
 
 static int32_t mndCheckXnodeCredentialMatch(SMnode *pMnode, const SMCreateXnodeReq *pCreate) {
@@ -1048,7 +1151,8 @@ static int32_t mndCheckXnodeCredentialMatch(SMnode *pMnode, const SMCreateXnodeR
   // row's write latch. Compare under the read latch so the lengths and buffers
   // stay consistent and are not freed by a concurrent update.
   taosRLockLatch(&pStored->lock);
-  bool match = mndXnodeCredentialEquals(pStored, pCreate);
+  bool match = mndXnodeCredentialEquals(pStored, pCreate->user, pCreate->userLen, pCreate->pass, pCreate->passLen,
+                                        &pCreate->token);
   taosRUnLockLatch(&pStored->lock);
   mndReleaseXnodeUserPass(pMnode, pStored);
   // Clear terrno left by the earlier acquire helper on the success path; the handler result is the return code.
@@ -1082,6 +1186,8 @@ static int32_t mndProcessCreateXnodeReq(SRpcMsg *pReq) {
     goto _OVER;
   }
 
+  int64_t restartDeadline = taosGetMonotonicMs() + createXnodeHttpTimeout;
+  TAOS_CHECK_GOTO(mndWaitReplacementXnoded(pMnode, restartDeadline), &lino, _OVER);
   createUserPass = sdbGetSize(pMnode->pSdb, SDB_XNODE_USER_PASS) <= 0;
   if (createUserPass) {
     if (createReq.user != NULL) {
@@ -1123,7 +1229,7 @@ static int32_t mndProcessCreateXnodeReq(SRpcMsg *pReq) {
       goto _CLEANUP;
     }
     xnodedStarted = true;
-    code = mndWaitXnodedSocket(pMnode, createXnodeHttpTimeout);
+    code = mndWaitXnodedListener(pMnode, createXnodeHttpTimeout);
     if (code != TSDB_CODE_SUCCESS) {
       lino = __LINE__;
       if (code == TSDB_CODE_MNODE_STOPPED || code == TSDB_CODE_SYN_NOT_LEADER) {
@@ -1132,6 +1238,14 @@ static int32_t mndProcessCreateXnodeReq(SRpcMsg *pReq) {
       }
       goto _CLEANUP;
     }
+  } else {
+    code = mndWaitReplacementXnoded(pMnode, taosGetMonotonicMs() + createXnodeHttpTimeout);
+    if (code != TSDB_CODE_SUCCESS) {
+      lino = __LINE__;
+      if (code == TSDB_CODE_MNODE_STOPPED || code == TSDB_CODE_SYN_NOT_LEADER) goto _OVER;
+      goto _CLEANUP;
+    }
+    TAOS_CHECK_GOTO(mndCheckXnodeCredentialMatch(pMnode, &createReq), &lino, _CLEANUP);
   }
 
   // send request
@@ -1210,19 +1324,19 @@ static int32_t mndUpdateXnodeUserPassToken(SMnode *pMnode, SRpcMsg *pReq, SMUpda
   if (pUpdate->user.ptr != NULL) {
     upObj.userLen = pUpdate->user.len + 1;
     upObj.user = taosMemoryCalloc(1, upObj.userLen);
-    if (upObj.user == NULL) goto _OVER;
+    TSDB_CHECK_NULL(upObj.user, code, lino, _OVER, terrno);
     (void)memcpy(upObj.user, pUpdate->user.ptr, pUpdate->user.len);
   }
   if (pUpdate->pass.ptr != NULL) {
     upObj.passLen = pUpdate->pass.len + 1;
     upObj.pass = taosMemoryCalloc(1, upObj.passLen);
-    if (upObj.pass == NULL) goto _OVER;
+    TSDB_CHECK_NULL(upObj.pass, code, lino, _OVER, terrno);
     (void)memcpy(upObj.pass, pUpdate->pass.ptr, pUpdate->pass.len);
   }
   if (pUpdate->token.ptr != NULL) {
     upObj.tokenLen = pUpdate->token.len + 1;
     upObj.token = taosMemoryCalloc(1, upObj.tokenLen);
-    if (upObj.token == NULL) goto _OVER;
+    TSDB_CHECK_NULL(upObj.token, code, lino, _OVER, terrno);
     (void)memcpy(upObj.token, pUpdate->token.ptr, pUpdate->token.len);
   }
 
@@ -1265,11 +1379,23 @@ static int32_t mndProcessUpdateXnodeReq(SRpcMsg *pReq) {
   TAOS_CHECK_GOTO(tDeserializeSMUpdateXnodeReq(pReq->pCont, pReq->contLen, &updateReq), NULL, _OVER);
 
   if (updateReq.token.ptr != NULL || (updateReq.user.ptr != NULL && updateReq.pass.ptr != NULL)) {
+    // CREATE can observe the odd version as soon as the ALTER response is sent
+    // (at transaction FINISH, before the restart below runs), so publish the
+    // transition before the helper can make the transaction visible.
+    int64_t prevVersion = atomic_load_64(&pMnode->xnodeRestartVersion);
+    (void)atomic_add_fetch_64(&pMnode->xnodeRestartVersion, 1);
     code = mndUpdateXnodeUserPassToken(pMnode, pReq, &updateReq);
+    if (code == TSDB_CODE_ACTION_IN_PROGRESS) {
+      restartCode = mndRestartXnoded(pMnode, &updateReq);
+      (void)atomic_add_fetch_64(&pMnode->xnodeRestartVersion, 1);
+    } else {
+      // No credential transaction was prepared and no daemon transition will
+      // happen; restore the version so CREATE is not left waiting for it.
+      (void)atomic_store_64(&pMnode->xnodeRestartVersion, prevVersion);
+    }
     if (code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS) {
       goto _OVER;
     }
-    restartCode = mndRestartXnoded(pMnode);
     if (restartCode != TSDB_CODE_SUCCESS) {
       mError("xnode:%d, failed to restart xnoded after credential update since %s", updateReq.id,
              tstrerror(restartCode));
@@ -1298,7 +1424,7 @@ static int32_t mndProcessRestartXnodeReq(SRpcMsg *pReq) {
   }
   TAOS_CHECK_GOTO(tDeserializeSMRestartXnodeReq(pReq->pCont, pReq->contLen, &restartReq), NULL, _OVER);
 
-  code = mndRestartXnoded(pMnode);
+  code = mndRestartXnoded(pMnode, NULL);
   if (code == TSDB_CODE_SUCCESS) {
     double duration = (double)(taosGetTimestampMs() - startMs) / 1000.0;
     auditRecord(pReq, pMnode->clusterId, "restartXnode", "", "", restartReq.sql, restartReq.sqlLen, duration, 0);
@@ -9393,13 +9519,61 @@ void mndXnodeHandleBecomeNotLeader() {
   mndCloseXnd();
 }
 
-int32_t mndRestartXnoded(SMnode *pMnode) {
+static int32_t mndRestartXnoded(SMnode *pMnode, const SMUpdateXnodeReq *pUpdate) {
+  if (mndGetStop(pMnode)) return TSDB_CODE_MNODE_STOPPED;
+  if (!mndIsLeader(pMnode)) return terrno;
+  int64_t term = mndGetTerm(pMnode);
   mInfo("mndxnode restart xnoded");
-  SXnodeUserPassObj *pObj = mndAcquireFirstXnodeUserPass(pMnode);
-  if (pObj == NULL) {
-    mInfo("mndXnode restart found no xnoded user pass");
-    return TSDB_CODE_MND_XNODE_USER_PASS_NOT_EXIST;
+
+  SXnodeUserPassObj *pObj = NULL;
+  const char        *user = NULL;
+  const char        *pass = NULL;
+  const char        *token = NULL;
+
+  if (pUpdate != NULL) {
+    // ALTER can reach this point while its credential transaction is still
+    // completing on the write worker, so the stored row may still hold the
+    // previous credential. That transaction only carries a commit action and
+    // has no automatic rollback path, and the ALTER response is sent when the
+    // transaction reaches FINISH, so restart with the requested credential and
+    // let the stored row catch up instead of failing and suppressing later
+    // restarts for the whole term.
+    user = pUpdate->user.ptr;
+    pass = pUpdate->pass.ptr;
+    token = pUpdate->token.ptr;
+    if (token == NULL && (user == NULL || pass == NULL)) {
+      return TSDB_CODE_MND_XNODE_NEED_USER_PASS;
+    }
+
+    // Diagnostic only: log when the row has not caught up yet.
+    pObj = mndAcquireFirstXnodeUserPass(pMnode);
+    if (pObj != NULL) {
+      bool committed = false;
+      taosRLockLatch(&pObj->lock);
+      committed = mndXnodeCredentialEquals(pObj, user, pUpdate->user.len + 1, pass, pUpdate->pass.len + 1,
+                                           &pUpdate->token);
+      taosRUnLockLatch(&pObj->lock);
+      mndReleaseXnodeUserPass(pMnode, pObj);
+      pObj = NULL;
+      if (!committed) {
+        mInfo("xnode: credential transaction is still in flight, restarting xnoded with the requested credential");
+      }
+    }
+  } else {
+    pObj = mndAcquireFirstXnodeUserPass(pMnode);
+    if (pObj == NULL) {
+      mInfo("mndXnode restart found no xnoded user pass");
+      return TSDB_CODE_MND_XNODE_USER_PASS_NOT_EXIST;
+    }
+    (void)atomic_add_fetch_64(&pMnode->xnodeRestartVersion, 1);
+    user = pObj->user;
+    pass = pObj->pass;
+    token = pObj->token;
   }
+
+  // Publish the restart state only once a restart is actually going to happen.
+  atomic_store_64(&pMnode->xnodeRestartTerm, term);
+  atomic_store_32(&pMnode->xnodeRestartStatus, TSDB_CODE_MND_XNODE_URL_CANT_ACCESS);
 
   mndCloseXnd();
 
@@ -9407,17 +9581,41 @@ int32_t mndRestartXnoded(SMnode *pMnode) {
   // forked xnoded process a short grace period to release its resources before
   // starting the new instance.
   taosMsleep(200);
-  int32_t code = mndStartXnoded(pMnode, pObj->user, pObj->pass, pObj->token);
-  mndReleaseXnodeUserPass(pMnode, pObj);
-  if (code != TSDB_CODE_SUCCESS) {
-    return code;
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (mndGetStop(pMnode)) {
+    code = TSDB_CODE_MNODE_STOPPED;
+  } else if (!mndIsLeader(pMnode)) {
+    code = terrno;
+  } else if (term != mndGetTerm(pMnode)) {
+    code = TSDB_CODE_SYN_NOT_LEADER;
+  } else if (pObj != NULL) {
+    taosRLockLatch(&pObj->lock);
+    code = mndStartXnoded(pMnode, pObj->user, pObj->pass, pObj->token);
+    taosRUnLockLatch(&pObj->lock);
+  } else {
+    code = mndStartXnoded(pMnode, user, pass, token);
   }
-  code = mndWaitXnodedSocket(pMnode, createXnodeHttpTimeout);
+  if (pObj != NULL) mndReleaseXnodeUserPass(pMnode, pObj);
+  if (code != TSDB_CODE_SUCCESS) goto _OVER;
+  atomic_store_32(&pMnode->xnodeRestartStatus, TSDB_CODE_SUCCESS);
+  if (pUpdate == NULL) {
+    // Explicit RESTART XNODE must report success only after the control API answers.
+    code = mndWaitXnodedService(pMnode, createXnodeHttpTimeout);
+  } else {
+    // ALTER-triggered restarts only need the endpoint to exist before the ALTER
+    // response is delivered.
+    code = mndWaitXnodedListener(pMnode, createXnodeHttpTimeout);
+  }
   if (code != TSDB_CODE_SUCCESS) {
     mError("mndxnode xnoded restart is still being monitored after readiness check failed since %s",
            tstrerror(code));
-    return code;
+    goto _OVER;
   }
   mInfo("mndxnode xnoded restarted");
-  return TSDB_CODE_SUCCESS;
+
+_OVER:
+  if (pUpdate == NULL) {
+    (void)atomic_add_fetch_64(&pMnode->xnodeRestartVersion, 1);
+  }
+  return code;
 }
