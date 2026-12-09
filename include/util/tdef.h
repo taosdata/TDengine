@@ -456,6 +456,24 @@ typedef enum {
 #else
 #define TSDB_PATH_LEN             TSDB_FILENAME_LEN
 #endif
+
+/* dataDir must be short enough that every path built beneath it still fits in
+ * the engine's 128-byte path buffers.  The longest such path is a tsdb chunk
+ * data file, built by tsdbTFileLastChunkName() into STFileObj.fname[128] (on
+ * POSIX) and by tfsInitFile() into STfsFile.aname[128] on every platform:
+ *
+ *   <dataDir>/vnode/vnode<vgId>/tsdb/v<vgId>f<fid>ver<cid>.m<mid>.<lcn>.<suffix>
+ *
+ * The suffix is unbounded (vgId/fid/cid/mid/lcn digits all grow), so this
+ * config-time limit is a heuristic rather than a hard guarantee.  It reaches
+ * 61 bytes with vgId up to 4 digits (1024 vgroups), cid at int64 max (19
+ * digits) and single-digit fid/mid/lcn, so 66 bytes is the conservative
+ * dataDir bound; a complete fix needs per-path length checks at construction
+ * time.  A longer dataDir gets silently truncated, which can make distinct
+ * files collide and silently lose data, so reject it here. */
+#define TSDB_DATADIR_SUFFIX_MAX_LEN 61
+#define TSDB_DATADIR_MAX_LEN        (TSDB_FILENAME_LEN - TSDB_DATADIR_SUFFIX_MAX_LEN - 1)  // 66
+
 #define TSDB_SHOW_SQL_LEN         2048
 #define TSDB_INS_STREAM_SQL_LEN   (48 * 1024)
 #define TSDB_SHOW_SCHEMA_JSON_LEN TSDB_MAX_COLUMNS * 256
