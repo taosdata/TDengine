@@ -2289,6 +2289,9 @@ TEST_F(PlanSubqeuryTest, preprocessMarksOnlyTransparentExchangeConsumers) {
            {"select c1 from st1", true},
            // A computed slot on either side of the exchange prevents local reduction.
            {"select c1 + 1 from st1", false}, {"select c1 + 1 from t1", false},
+           {"select c1 * 1.0 from st1", false},
+           {"select -c1 from st1", false},
+           {"select cast(c1 as bigint) from st1", false},
            {"select sum(c1) from st1 group by c2", false},
            {"select c1 from st1 order by ts limit 3 offset 1", false}}) {
     SCOPED_TRACE(entry.first);
