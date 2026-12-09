@@ -13,6 +13,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 
+import base64
+
 from new_test_framework.utils import tdLog, tdSql
 
 
@@ -171,9 +173,10 @@ class TestBlobCastFunc:
         cases = [
             ("decimal(10,2)", "1.50", b"1.50"),
             ("decimal(10,2)", "-1234.56", b"-1234.56"),
-            ("decimal(10,2)", "0.00", b"0"),
+            ("decimal(10,2)", "0.00", b"0.00"),
             ("decimal(18,0)", "999999999999999999", b"999999999999999999"),
             ("decimal(18,18)", "-0.000000000000000001", b"-0.000000000000000001"),
+            ("decimal(18,18)", "-0." + "0" * 18, b"0." + b"0" * 18),
             (
                 "decimal(38,18)",
                 "12345678901234567890.123456789012345678",
@@ -184,9 +187,12 @@ class TestBlobCastFunc:
                 "-12345678901234567890.123456789012345678",
                 b"-12345678901234567890.123456789012345678",
             ),
-            ("decimal(38,18)", "0.000000000000000000", b"0"),
+            ("decimal(38,18)", "0.000000000000000000", b"0.000000000000000000"),
+            ("decimal(38,38)", "-0." + "0" * 38, b"0." + b"0" * 38),
         ]
         for index, (data_type, value, expected) in enumerate(cases):
+            scale = int(data_type.rstrip(")").split(",")[1])
+            zero = "0" + ("." + "0" * scale if scale else "")
             table = f"{DB}.t_decimal_{index}"
             tdSql.execute(f"create table {table} (ts timestamp, v {data_type})")
             tdSql.execute(
@@ -209,7 +215,13 @@ class TestBlobCastFunc:
                 tdSql.checkRows(3)
                 tdSql.checkData(0, 0, want)
                 tdSql.checkData(1, 0, None)
-                tdSql.checkData(2, 0, b"0" if target == "blob" else "0")
+                want_zero = zero.encode("ascii") if target == "blob" else zero[:width]
+                tdSql.checkData(2, 0, want_zero)
+            tdSql.query(f"select to_base64(v) from {table} order by ts")
+            tdSql.checkRows(3)
+            tdSql.checkData(0, 0, base64.b64encode(expected).decode("ascii"))
+            tdSql.checkData(1, 0, None)
+            tdSql.checkData(2, 0, base64.b64encode(zero.encode("ascii")).decode("ascii"))
         tdLog.info("decimal to blob and strings ................ [ passed ]")
 
 

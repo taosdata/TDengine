@@ -2306,7 +2306,7 @@ CRC32(expr)
 - If `expr` is NULL, it returns NULL.
 - If `expr` is the empty string, it returns 0.
 - If `expr` is a non string, it is interpreted as a string.
-- This function is multibyte safe.
+- The function hashes the original bytes of strings. For `NCHAR`, these are the internal UCS-4LE bytes.
 
 **Example**:
 
