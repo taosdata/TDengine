@@ -6106,7 +6106,7 @@ int32_t nodesMakeValueNodeFromString(char* literal, SValueNode** ppValNode) {
     pValNode->datum.p = p;
     pValNode->literal = tstrdup(literal);
     if(pValNode->literal == NULL) {
-      taosMemoryFree(p);
+      // nodesDestroyNode releases datum.p, so it must not be freed here as well.
       nodesDestroyNode((SNode*)pValNode);
       return terrno;
     }

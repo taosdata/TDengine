@@ -512,13 +512,11 @@ int32_t decimal64ToStr(const DecimalType* pInt, uint8_t scale, char* pBuf, int32
   pos += snprintf(buf + pos, sizeof(buf) - pos, "%" PRId64, DECIMAL64_GET_VALUE(&whole));
   if (scale > 0) {
     decimal64GetFrac(pInt, scale, &frac);
-    if (DECIMAL64_GET_VALUE(&frac) != 0 || DECIMAL64_GET_VALUE(&whole) != 0) {
-      TAOS_STRCAT(buf + pos, ".");
-      pos += 1;
-      // NOTE: never generate format string dynamically
-      //       decimalTest has been passed.
-      snprintf(buf + pos, sizeof(buf) - pos, "%0*" PRIu64, scale, DECIMAL64_GET_VALUE(&frac));
-    }
+    TAOS_STRCAT(buf + pos, ".");
+    pos += 1;
+    // NOTE: never generate format string dynamically
+    //       decimalTest has been passed.
+    snprintf(buf + pos, sizeof(buf) - pos, "%0*" PRIu64, scale, DECIMAL64_GET_VALUE(&frac));
   }
   TAOS_STRNCPY(pBuf, buf, bufLen);
   return 0;
@@ -774,8 +772,7 @@ int32_t decimal128ToStr(const DecimalType* pInt, uint8_t scale, char* pBuf, int3
     extractDecimal128Digits(pDec, segments, &digitNum);
   }
   if (digitNum == 0) {
-    TAOS_STRNCPY(pBuf, "0", bufLen);
-    return 0;
+    digitNum = 1;
   }
   for (int32_t i = digitNum - 1; i >= 0; --i) {
     len += snprintf(buf + len, 64 - len, i == digitNum - 1 ? "%" PRIu64 : "%018" PRIu64, segments[i]);
