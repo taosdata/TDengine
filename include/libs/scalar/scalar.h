@@ -169,6 +169,7 @@ int32_t charLengthFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam 
 int32_t bitLengthFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t concatFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t concatWsFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t exportSetFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t lowerFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t upperFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t ltrimFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
