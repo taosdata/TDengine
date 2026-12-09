@@ -106,7 +106,7 @@ The following indicates that Time-MoE has been deployed:
 
 ## Load the Model into TDgpt
 
-You can modify the  [timemoe.py](https://github.com/taosdata/TDengine/blob/main/tools/tdgpt/taosanalytics/algo/fc/timemoe.py) file and use it in TDgpt. In this example, Time-MoE is adapted to provide forecasting.
+You can modify the  [timemoe.py](https://github.com/taosdata/TDengine/blob/main/tools/tdgpt/lib/taosanalytics/algo/fc/timemoe.py) file and use it in TDgpt. In this example, Time-MoE is adapted to provide forecasting.
 
 ```python
 class _TimeMOEService(TsfmBaseService):
