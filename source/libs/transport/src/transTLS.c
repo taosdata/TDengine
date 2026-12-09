@@ -185,7 +185,7 @@ void transTlsCxtRef(SSslCtx* pCtx) {
     return;
   }
   int32_t count = atomic_fetch_add_32(&pCtx->refCount, 1);
-  tInfo("ref tls context %p, current refCount:%d", pCtx, count + 1);
+  tDebug("ref tls context %p, current refCount:%d", pCtx, count + 1);
 }
 void transTlsCxtUnref(SSslCtx* pCtx) {
   if (pCtx == NULL) {
@@ -193,10 +193,10 @@ void transTlsCxtUnref(SSslCtx* pCtx) {
   }
 
   if (atomic_sub_fetch_32(&pCtx->refCount, 1) == 0) {
-    tInfo("ref tls context %p, current refCount:%d, try to destroy", pCtx, atomic_load_32(&pCtx->refCount));
+    tDebug("ref tls context %p, current refCount:%d, try to destroy", pCtx, atomic_load_32(&pCtx->refCount));
     transTlsCtxDestroy(pCtx);
   } else {
-    tInfo("ref tls context %p, current refCount:%d", pCtx, atomic_load_32(&pCtx->refCount));
+    tDebug("ref tls context %p, current refCount:%d", pCtx, atomic_load_32(&pCtx->refCount));
   }
 }
 

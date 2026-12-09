@@ -898,7 +898,7 @@ int32_t stmtAsyncOutput(STscStmt* pStmt, void* param) {
 void* stmtBindThreadFunc(void* param) {
   setThreadName("stmtBind");
 
-  qInfo("stmt bind thread started");
+  qDebug("stmt bind thread started");
 
   STscStmt* pStmt = (STscStmt*)param;
 
@@ -918,7 +918,7 @@ void* stmtBindThreadFunc(void* param) {
     }
   }
 
-  qInfo("stmt bind thread stopped");
+  qDebug("stmt bind thread stopped");
 
   return NULL;
 }

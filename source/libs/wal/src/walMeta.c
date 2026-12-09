@@ -1089,12 +1089,12 @@ int32_t walCheckAndRepairMeta(SWal* pWal) {
     SWalFileInfo* pFileInfo = taosArrayGet(pWal->fileInfoSet, fileIdx);
 
     walBuildLogName(pWal, pFileInfo->firstVer, fnameStr);
-    wInfo("vgId:%d, check file %s", pWal->cfg.vgId, fnameStr);
+    wDebug("vgId:%d, check file %s", pWal->cfg.vgId, fnameStr);
     TAOS_CHECK_EXIT(taosStatFile(fnameStr, &fileSize, NULL, NULL));
 
     if (pFileInfo->lastVer >= pFileInfo->firstVer && fileSize == pFileInfo->fileSize &&
         !(fileIdx == sz - 1 && tsWalForceRepair)) {
-      wInfo("vgId:%d, file %s is valid, fileSize:%" PRId64 ", fileSize in meta:%" PRId64, pWal->cfg.vgId, fnameStr,
+      wDebug("vgId:%d, file %s is valid, fileSize:%" PRId64 ", fileSize in meta:%" PRId64, pWal->cfg.vgId, fnameStr,
             fileSize, pFileInfo->fileSize);
       totSize += pFileInfo->fileSize;
       continue;
@@ -1672,7 +1672,7 @@ int32_t walSaveMeta(SWal* pWal) {
     if (code) {
       wError("vgId:%d, failed to remove file %s since %s", pWal->cfg.vgId, fnameStr, strerror(ERRNO));
     } else {
-      wInfo("vgId:%d, remove old meta file %s", pWal->cfg.vgId, fnameStr);
+      wDebug("vgId:%d, remove old meta file %s", pWal->cfg.vgId, fnameStr);
     }
   }
 

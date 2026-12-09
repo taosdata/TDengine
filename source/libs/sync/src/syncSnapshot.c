@@ -1332,7 +1332,7 @@ static int32_t syncSnapSenderExchgSnapInfo(SSyncNode *pSyncNode, SSyncSnapshotSe
 
   pParam->data = data;
   data = NULL;
-  sSInfo(pSender, "data of snapshot param. len: %d", datHead->len);
+  sSDebug(pSender, "data of snapshot param. len: %d", datHead->len);
   return 0;
 }
 

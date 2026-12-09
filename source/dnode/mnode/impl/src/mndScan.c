@@ -381,7 +381,7 @@ static void *mndBuildKillScanReq(SMnode *pMnode, SVgObj *pVgroup, int32_t *pCont
   req.dnodeId = dnodeid;
   terrno = 0;
 
-  mInfo("vgId:%d, build scan vnode config req", pVgroup->vgId);
+  mDebug("vgId:%d, build scan vnode config req", pVgroup->vgId);
   int32_t contLen = tSerializeSVKillScanReq(NULL, 0, &req);
   if (contLen < 0) {
     terrno = TSDB_CODE_OUT_OF_MEMORY;
@@ -736,7 +736,7 @@ static int32_t mndSaveScanProgress(SMnode *pMnode, int32_t scanId) {
     if (terrno != 0) code = terrno;
     TAOS_RETURN(code);
   }
-  mInfo("scan:%d, trans:%d, used to update scan progress.", scanId, pTrans->id);
+  mDebug("scan:%d, trans:%d, used to update scan progress.", scanId, pTrans->id);
 
   mndTransSetDbName(pTrans, dbname, NULL);
 
@@ -845,7 +845,7 @@ static int32_t mndSaveScanProgress(SMnode *pMnode, int32_t scanId) {
           mndTransDrop(pTrans);
           TAOS_RETURN(code);
         }
-        mInfo("scan:%d, add drop scandetail action", pDetail->scanDetailId);
+        mDebug("scan:%d, add drop scandetail action", pDetail->scanDetailId);
       }
 
       sdbRelease(pMnode->pSdb, pDetail);
@@ -907,11 +907,11 @@ static void mndScanPullup(SMnode *pMnode) {
   }
 
   for (int32_t i = 0; i < taosArrayGetSize(pArray); ++i) {
-    mInfo("begin to pull up");
+    mDebug("begin to pull up");
     int32_t  *pScanId = taosArrayGet(pArray, i);
     SScanObj *pScan = mndAcquireScan(pMnode, *pScanId);
     if (pScan != NULL) {
-      mInfo("scan:%d, begin to pull up", pScan->scanId);
+      mDebug("scan:%d, begin to pull up", pScan->scanId);
       mndScanSendProgressReq(pMnode, pScan);
       if ((code = mndSaveScanProgress(pMnode, pScan->scanId)) != 0) {
         mError("scan:%d, failed to save scan progress since %s", pScan->scanId, tstrerror(code));
@@ -975,7 +975,7 @@ static void *mndBuildScanVnodeReq(SMnode *pMnode, SDbObj *pDb, SVgObj *pVgroup, 
   scanReq.tw = tw;
   tstrncpy(scanReq.db, pDb->name, TSDB_DB_FNAME_LEN);
 
-  mInfo("vgId:%d, build scan vnode config req", pVgroup->vgId);
+  mDebug("vgId:%d, build scan vnode config req", pVgroup->vgId);
   int32_t contLen = tSerializeSScanVnodeReq(NULL, 0, &scanReq);
   if (contLen < 0) {
     terrno = TSDB_CODE_OUT_OF_MEMORY;

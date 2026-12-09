@@ -83,7 +83,7 @@ static void tsdbScanSttFile(STFileObj *fobj, SScanContext *pCtx) {
 
   snprintf(logPrefix, sizeof(logPrefix), "[SCAN] fname:%s", fobj->fname);
 
-  tsdbInfo("vgId:%d %s start scan stt file %s", TD_VID(pCtx->tsdb->pVnode), logPrefix, fobj->fname);
+  tsdbDebug("vgId:%d %s start scan stt file %s", TD_VID(pCtx->tsdb->pVnode), logPrefix, fobj->fname);
 
   // Open the STT file reader
   SSttFileReaderConfig config = {
@@ -133,7 +133,7 @@ static void tsdbScanSttFile(STFileObj *fobj, SScanContext *pCtx) {
 _exit:
   tBlockDataDestroy(&blockData);
   tsdbSttFileReaderClose(&reader);
-  tsdbInfo("vgId:%d %s, finish scan stt file %s", TD_VID(pCtx->tsdb->pVnode), logPrefix, fobj->fname);
+  tsdbDebug("vgId:%d %s, finish scan stt file %s", TD_VID(pCtx->tsdb->pVnode), logPrefix, fobj->fname);
 }
 
 static void tsdbScanDataFile(SScanContext *pCtx) {
@@ -149,7 +149,7 @@ static void tsdbScanDataFile(SScanContext *pCtx) {
 
   snprintf(logPrefix, sizeof(logPrefix), "[SCAN] data file:%s", pCtx->fset->farr[TSDB_FTYPE_DATA]->fname);
 
-  tsdbInfo("vgId:%d %s start scan data file", TD_VID(pCtx->tsdb->pVnode), logPrefix);
+  tsdbDebug("vgId:%d %s start scan data file", TD_VID(pCtx->tsdb->pVnode), logPrefix);
 
   // Open the data file reader
   SDataFileReaderConfig config = {
@@ -217,7 +217,7 @@ static void tsdbScanDataFile(SScanContext *pCtx) {
 _exit:
   tBlockDataDestroy(&blockData);
   tsdbDataFileReaderClose(&reader);
-  tsdbInfo("vgId:%d %s finish scan data file", TD_VID(pCtx->tsdb->pVnode), logPrefix);
+  tsdbDebug("vgId:%d %s finish scan data file", TD_VID(pCtx->tsdb->pVnode), logPrefix);
 }
 
 static void tsdbDoScanFileSet(SScanContext *pCtx) {
@@ -369,7 +369,7 @@ static void tsdbRemoveScanMonitorTask(STsdb *tsdb, SVATaskID *taskId) {
   for (int32_t i = 0; i < taosArrayGetSize(tsdb->pScanMonitor->tasks); i++) {
     SScanState *state = (SScanState *)taosArrayGet(tsdb->pScanMonitor->tasks, i);
     if (state->taskId.async == taskId->async && state->taskId.id == taskId->id) {
-      tsdbInfo("vid:%d, fid:%d, taskId:%" PRId64 " is removed from scan monitor", TD_VID(tsdb->pVnode), state->fid,
+      tsdbDebug("vid:%d, fid:%d, taskId:%" PRId64 " is removed from scan monitor", TD_VID(tsdb->pVnode), state->fid,
                taskId->id);
       tsdb->pScanMonitor->finishedScanSize += state->scanSize;
       tsdb->pScanMonitor->lastUpdateFinishedSizeTime = taosGetTimestampSec();

@@ -111,13 +111,13 @@ int32_t syncStart(int64_t rid) {
     sError("vgId:%d, failed to restore sync log buffer since %s", pSyncNode->vgId, tstrerror(code));
     goto _err;
   }
-  sInfo("vgId:%d, sync node restore is executed", pSyncNode->vgId);
+  sDebug("vgId:%d, sync node restore is executed", pSyncNode->vgId);
 
   if ((code = syncNodeStart(pSyncNode)) < 0) {
     sError("vgId:%d, failed to start sync node since %s", pSyncNode->vgId, tstrerror(code));
     goto _err;
   }
-  sInfo("vgId:%d, sync node start is executed", pSyncNode->vgId);
+  sDebug("vgId:%d, sync node start is executed", pSyncNode->vgId);
 
   syncNodeRelease(pSyncNode);
 
@@ -699,7 +699,7 @@ int32_t syncNodeLeaderTransferTo(SSyncNode* pSyncNode, SNodeInfo newLeader) {
 
 int32_t syncResetTimer(int64_t rid, int32_t electInterval, int32_t heartbeatInterval) {
   int32_t code = 0;
-  sInfo("sync Reset Timer, rid:%" PRId64, rid);
+  sDebug("sync Reset Timer, rid:%" PRId64, rid);
   SSyncNode* pSyncNode = syncNodeAcquire(rid);
   if (pSyncNode == NULL) {
     code = TSDB_CODE_SYN_RETURN_VALUE_NULL;
@@ -742,7 +742,7 @@ SSyncState syncGetState(int64_t rid) {
       state.progress = -1;
     }
     if (pSyncNode->state == TAOS_SYNC_STATE_LEARNER) {
-      sInfo("vgId:%d, learner progress state, commitIndex:%" PRId64 " totalIndex:%" PRId64
+      sDebug("vgId:%d, learner progress state, commitIndex:%" PRId64 " totalIndex:%" PRId64
             ", "
             "progress:%lf, progress:%d",
             pSyncNode->vgId, pSyncNode->pLogBuf->commitIndex, pSyncNode->pLogBuf->totalIndex, progress, state.progress);

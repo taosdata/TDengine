@@ -53,7 +53,7 @@ static int32_t mndRetrieveScanDetail(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock
   char           *sep = NULL;
   SDbObj         *pDb = NULL;
 
-  mInfo("retrieve scan detail");
+  mDebug("retrieve scan detail");
 
   if (strlen(pShow->db) > 0) {
     sep = strchr(pShow->db, '.');

@@ -10044,7 +10044,7 @@ static void msmCheckLoopStreamSdbUnlocked(SMnode* pMnode, SStmCheckStatusCtx* pC
     pIter = sdbFetch(pMnode->pSdb, SDB_STREAM, pIter, (void**)&pStream);
     int64_t fetchWaitMs = taosGetMonoTimestampMs() - fetchStartMs;
     if (fetchWaitMs >= 100) {
-      mstInfo("stream health check waited %" PRId64 " ms to fetch the next stream, checked:%d", fetchWaitMs, checked);
+      mstDebug("stream health check waited %" PRId64 " ms to fetch the next stream, checked:%d", fetchWaitMs, checked);
     }
     if (pIter == NULL) {
       break;
@@ -10064,7 +10064,7 @@ static void msmCheckLoopStreamSdbUnlocked(SMnode* pMnode, SStmCheckStatusCtx* pC
 
   int64_t elapsedMs = taosGetMonoTimestampMs() - loopStartMs;
   if (elapsedMs >= 100) {
-    mstInfo("stream health check finished, checked:%d, elapsed:%" PRId64 " ms", checked, elapsedMs);
+    mstDebug("stream health check finished, checked:%d, elapsed:%" PRId64 " ms", checked, elapsedMs);
   } else {
     mstDebug("stream health check finished, checked:%d, elapsed:%" PRId64 " ms", checked, elapsedMs);
   }

@@ -2324,7 +2324,7 @@ static int32_t mndProcessTrimDbTimer(SRpcMsg *pReq) {
     if (code != 0) {
       mError("vgId:%d, timer failed to send vnode-trim request to vnode since 0x%x", pVgroup->vgId, code);
     } else {
-      mInfo("vgId:%d, timer send vnode-trim request to vnode, time:%" PRIi64 " ms", pVgroup->vgId, trimReq.tw.ekey);
+      mDebug("vgId:%d, timer send vnode-trim request to vnode, time:%" PRIi64 " ms", pVgroup->vgId, trimReq.tw.ekey);
     }
     sdbRelease(pSdb, pVgroup);
   }
@@ -3177,7 +3177,7 @@ static int32_t mndCheckAlterColForTSma(SMnode *pMnode, const char *stbFullName, 
     pIter = sdbFetch(pSdb, SDB_SMA, pIter, (void **)&pSma);
     if (pIter == NULL) break;
 
-    mInfo("tsma:%s, check tag and column modifiable, stb:%s suid:%" PRId64 " colId:%d, sql:%s", pSma->name, stbFullName,
+    mDebug("tsma:%s, check tag and column modifiable, stb:%s suid:%" PRId64 " colId:%d, sql:%s", pSma->name, stbFullName,
           suid, colId, pSma->sql);
 
     if (isTag) {
@@ -3220,10 +3220,10 @@ static int32_t mndCheckAlterColForTSma(SMnode *pMnode, const char *stbFullName, 
     SNode *pNode = NULL;
     FOREACH(pNode, pNodeList) {
       SColumnNode *pCol = (SColumnNode *)pNode;
-      mInfo("tsma:%s, check colId:%d tableId:%" PRId64, pSma->name, pCol->colId, pCol->tableId);
+      mDebug("tsma:%s, check colId:%d tableId:%" PRId64, pSma->name, pCol->colId, pCol->tableId);
 
       if ((pCol->tableId != suid) && (pSma->stbUid != suid)) {
-        mInfo("tsma:%s, check colId:%d passed", pSma->name, pCol->colId);
+        mDebug("tsma:%s, check colId:%d passed", pSma->name, pCol->colId);
         goto NEXT;
       }
       if ((pCol->colId) > 0 && (pCol->colId == colId)) {
@@ -3235,7 +3235,7 @@ static int32_t mndCheckAlterColForTSma(SMnode *pMnode, const char *stbFullName, 
         sdbCancelFetch(pSdb, pIter);
         TAOS_RETURN(code);
       }
-      mInfo("tsma:%s, check colId:%d passed", pSma->name, pCol->colId);
+      mDebug("tsma:%s, check colId:%d passed", pSma->name, pCol->colId);
     }
 
   NEXT:
@@ -6674,13 +6674,13 @@ static int32_t mndProcessTableMetaReq(SRpcMsg *pReq) {
   TAOS_CHECK_GOTO(tDeserializeSTableInfoReq(pReq->pCont, pReq->contLen, &infoReq), NULL, _OVER);
 
   if (0 == strcmp(infoReq.dbFName, TSDB_INFORMATION_SCHEMA_DB)) {
-    mInfo("information_schema table:%s.%s, start to retrieve meta", infoReq.dbFName, infoReq.tbName);
+    mDebug("information_schema table:%s.%s, start to retrieve meta", infoReq.dbFName, infoReq.tbName);
     TAOS_CHECK_GOTO(mndBuildInsTableSchema(pMnode, infoReq.dbFName, infoReq.tbName, sysinfo, &metaRsp), NULL, _OVER);
   } else if (0 == strcmp(infoReq.dbFName, TSDB_PERFORMANCE_SCHEMA_DB)) {
-    mInfo("performance_schema table:%s.%s, start to retrieve meta", infoReq.dbFName, infoReq.tbName);
+    mDebug("performance_schema table:%s.%s, start to retrieve meta", infoReq.dbFName, infoReq.tbName);
     TAOS_CHECK_GOTO(mndBuildPerfsTableSchema(pMnode, infoReq.dbFName, infoReq.tbName, &metaRsp), NULL, _OVER);
   } else {
-    mInfo("stb:%s.%s, start to retrieve meta", infoReq.dbFName, infoReq.tbName);
+    mDebug("stb:%s.%s, start to retrieve meta", infoReq.dbFName, infoReq.tbName);
     // batch-meta-txn: hide PRE_CREATE/PRE_CREATE_DROP STBs from other sessions.
     // PRE_ALTER and PRE_DROP remain visible (redo-log model  -  schema unchanged until COMMIT).
     {
@@ -6779,13 +6779,13 @@ static int32_t mndProcessTableCfgReq(SRpcMsg *pReq) {
   char dbName[TSDB_DB_NAME_LEN] = {0};
   TAOS_CHECK_GOTO(mndExtractShortDbNameFromDbFullName(cfgReq.dbFName, dbName), NULL, _OVER);
   if (0 == strcmp(dbName, TSDB_INFORMATION_SCHEMA_DB)) {
-    mInfo("information_schema table:%s.%s, start to retrieve cfg", cfgReq.dbFName, cfgReq.tbName);
+    mDebug("information_schema table:%s.%s, start to retrieve cfg", cfgReq.dbFName, cfgReq.tbName);
     TAOS_CHECK_GOTO(mndBuildInsTableCfg(pMnode, cfgReq.dbFName, cfgReq.tbName, &cfgRsp), NULL, _OVER);
   } else if (0 == strcmp(dbName, TSDB_PERFORMANCE_SCHEMA_DB)) {
-    mInfo("performance_schema table:%s.%s, start to retrieve cfg", cfgReq.dbFName, cfgReq.tbName);
+    mDebug("performance_schema table:%s.%s, start to retrieve cfg", cfgReq.dbFName, cfgReq.tbName);
     TAOS_CHECK_GOTO(mndBuildPerfsTableCfg(pMnode, cfgReq.dbFName, cfgReq.tbName, &cfgRsp), NULL, _OVER);
   } else {
-    mInfo("stb:%s.%s, start to retrieve cfg", cfgReq.dbFName, cfgReq.tbName);
+    mDebug("stb:%s.%s, start to retrieve cfg", cfgReq.dbFName, cfgReq.tbName);
     TAOS_CHECK_GOTO(mndBuildStbCfg(pMnode, cfgReq.dbFName, cfgReq.tbName, cfgReq.txnId, &cfgRsp), NULL, _OVER);
   }
 
@@ -7817,7 +7817,7 @@ static int32_t mndProcessCheckColRefReq(SRpcMsg *pReq) {
     TAOS_RETURN(code);
   }
 
-  mInfo("stb:%s, start to check col ref for colId:%d colName:%s", req.tbFName, req.colId, req.colName);
+  mDebug("stb:%s, start to check col ref for colId:%d colName:%s", req.tbFName, req.colId, req.colName);
 
   // Authorize before answering. The reply distinguishes "referenced by a user policy" from
   // "referenced by a role policy" for an arbitrary (table, colId), so without a check any connected
@@ -7888,7 +7888,7 @@ static int32_t mndProcessCheckColRefReq(SRpcMsg *pReq) {
   pReq->info.rspLen = rspLen;
 
   if (code == 0) {
-    mInfo("stb:%s, check col ref success, no privilege reference found", req.tbFName);
+    mDebug("stb:%s, check col ref success, no privilege reference found", req.tbFName);
   } else {
     mInfo("stb:%s, col ref referenced by privilege, rename will be rejected since %s", req.tbFName, tstrerror(code));
   }
