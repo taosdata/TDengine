@@ -417,10 +417,31 @@ TEST_F(StreamMgmtLifecycleTest, DeferredUndeployRetainsTaskUntilCallbackComplete
   EXPECT_EQ(taosHashGetSize(gStreamMgmt.stmGrp[gid_]), 0);
 }
 
+static int32_t dispatchReaderInfoForTest(void *, EQueueType, SRpcMsg *msg) {
+  SSTriggerCtrlRequest req = {};
+  if (msg->msgType == TDMT_STREAM_TRIGGER_CTRL &&
+      tDeserializeSTriggerCtrlRequest(msg->pCont, msg->contLen, &req) == TSDB_CODE_SUCCESS &&
+      req.type == STRIGGER_CTRL_READER_INFO) {
+    SStreamTask *task = nullptr;
+    void *ref = nullptr;
+    int32_t code = streamAcquireTask(req.streamId, req.taskId, &task, &ref);
+    if (code == TSDB_CODE_SUCCESS) {
+      int64_t errorTaskId = 0;
+      code = stTriggerTaskProcessRsp(task, msg, &errorTaskId);
+      if (code != TSDB_CODE_SUCCESS) streamHandleTaskError(req.streamId, errorTaskId, code);
+      streamReleaseTask(ref);
+    }
+  }
+  rpcFreeCont(msg->pCont);
+  return TSDB_CODE_SUCCESS;
+}
+
 class StreamReaderNodeTest : public StreamMgmtLifecycleTest {
  protected:
   void SetUp() override {
     ASSERT_NO_FATAL_FAILURE(StreamMgmtLifecycleTest::SetUp());
+    savedMsgCb_ = gStreamMgmt.msgCb;
+    gStreamMgmt.msgCb.putToQueueFp = dispatchReaderInfoForTest;
     savedVgroups_ = gStreamMgmt.vgroupMap;
     gStreamMgmt.vgroupMap = taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT), false, HASH_ENTRY_LOCK);
     ASSERT_NE(nullptr, gStreamMgmt.vgroupMap);
@@ -431,6 +452,7 @@ class StreamReaderNodeTest : public StreamMgmtLifecycleTest {
   }
 
   void TearDown() override {
+    gStreamMgmt.msgCb = savedMsgCb_;
     taosHashCleanup(gStreamMgmt.vgroupMap);
     gStreamMgmt.vgroupMap = savedVgroups_;
     gStreamMgmt.hb.lastErrCode = savedHbError_;
@@ -438,6 +460,7 @@ class StreamReaderNodeTest : public StreamMgmtLifecycleTest {
   }
 
  private:
+  SMsgCb savedMsgCb_ = {};
   SHashObj *savedVgroups_ = nullptr;
   int32_t   savedHbError_ = 0;
 };
@@ -1210,10 +1233,6 @@ class StreamColocatedReaderDeliveryTest : public StreamRemoteReaderDeliveryTest,
   void SetUp() override {
     ASSERT_NO_FATAL_FAILURE(StreamRemoteReaderDeliveryTest::SetUp());
     savedCb_ = gStreamMgmt.msgCb;
-    gStreamMgmt.msgCb.putToQueueFp = [](void *, EQueueType, SRpcMsg *msg) {
-      rpcFreeCont(msg->pCont);
-      return 0;
-    };
     response_.rsps.rspList = taosArrayInit_s(sizeof(SStreamMgmtRsp), 2);
     ASSERT_NE(nullptr, response_.rsps.rspList);
     for (int i = 0; i < 2; ++i) {

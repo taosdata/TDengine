@@ -900,7 +900,11 @@ int32_t smHandleTaskMgmtRsp(SStreamMgmtRsp* pRsp) {
           taosMemoryFree(pReq);
         }
       }
-      STM_CHK_SET_ERROR_EXIT(stTriggerTaskExecute((SStreamTriggerTask*)pTask, &pRsp->header));
+      if (pRsp->header.msgType == STREAM_MSG_EXT_SOURCE_IDENTITY_INFO) {
+        STM_CHK_SET_ERROR_EXIT(stTriggerTaskExecute((SStreamTriggerTask*)pTask, &pRsp->header));
+      } else {
+        STM_CHK_SET_ERROR_EXIT(stTriggerTaskQueueReaderInfo((SStreamTriggerTask*)pTask, pRsp));
+      }
       break;
     }
     case STREAM_MSG_UPDATE_RUNNER:

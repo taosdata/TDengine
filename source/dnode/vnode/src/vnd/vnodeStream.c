@@ -9046,7 +9046,19 @@ int32_t vnodeProcessStreamReaderMsg(SVnode* pVnode, SRpcMsg* pMsg, SQueueInfo *p
           stWarn("vgId:%d virtual table reader is not ready, type:%d, streamId:%" PRIx64
                  ", readerTaskId:%" PRIx64 ", sessionId:%" PRIx64 ", set table is required",
                  TD_VID(pVnode), req.base.type, req.base.streamId, req.base.readerTaskId, req.base.sessionId);
-          STREAM_CHECK_RET_GOTO(TSDB_CODE_STREAM_TASK_NOT_EXIST);
+          // A not-ready reader still exists; report it with a dedicated code so the trigger can
+          // republish the binding instead of failing the whole stream as if the task were gone.
+          if (req.base.type == STRIGGER_PULL_TIME_ALIGN_BOUND) {
+            uint32_t* reason = rpcMallocCont(sizeof(*reason));
+            if (reason != NULL) {
+              *reason = htonl((uint32_t)TSDB_CODE_STREAM_TASK_NOT_READY);
+              sendTriggerPullRsp(pMsg, sStreamReaderInfo, reason, sizeof(*reason), TSDB_CODE_STREAM_TASK_NOT_EXIST,
+                                 &rspStats);
+              sendRsp = true;
+            }
+          }
+          STREAM_CHECK_RET_GOTO(req.base.supportsTaskNotReady ? TSDB_CODE_STREAM_TASK_NOT_READY
+                                                             : TSDB_CODE_STREAM_TASK_NOT_EXIST);
       }
     }
     STREAM_CHECK_RET_GOTO(initTableList(sStreamReaderInfo, pVnode));

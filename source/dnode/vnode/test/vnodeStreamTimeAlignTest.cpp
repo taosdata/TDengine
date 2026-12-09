@@ -56,8 +56,10 @@ void capture(SRpcMsg* rsp) {
   ++responseCount;
   responseCode = rsp->code;
   responseWire.clear();
-  if ((responseCode == 0 || responseCode == TSDB_CODE_STREAM_NO_DATA) && rsp->contLen > 0) {
+  if (rsp->pCont != nullptr && rsp->contLen > 0) {
     responseWire.assign(static_cast<char*>(rsp->pCont), static_cast<char*>(rsp->pCont) + rsp->contLen);
+  }
+  if ((responseCode == 0 || responseCode == TSDB_CODE_STREAM_NO_DATA) && !responseWire.empty()) {
     if (responseCode == TSDB_CODE_STREAM_NO_DATA) {
       memcpy(&nextCursor, rsp->pCont, sizeof(nextCursor));
     } else if (pullType == STRIGGER_PULL_TIME_ALIGN_BOUND || pullType == STRIGGER_PULL_FIRST_TS) {
@@ -792,6 +794,10 @@ TEST_F(TimeAlignDataDispatchTest, HistoryBoundaryRequiresSetTableOnRestart) {
   info.vTableReady = 0;
   req.base.sessionId = STREAM_TRIGGER_HISTORY_SESSIONID;
   EXPECT_EQ(TSDB_CODE_STREAM_TASK_NOT_EXIST, round(STRIGGER_PULL_TIME_ALIGN_BOUND));
+  ASSERT_EQ(sizeof(uint32_t), responseWire.size());
+  uint32_t reason = 0;
+  memcpy(&reason, responseWire.data(), sizeof(reason));
+  EXPECT_EQ(static_cast<uint32_t>(TSDB_CODE_STREAM_TASK_NOT_READY), ntohl(reason));
   EXPECT_EQ(0, taosHashGetSize(info.pTimeAlignRounds));
 }
 
@@ -807,7 +813,7 @@ TEST_F(TimeAlignDataReaderTest, ValidationAfterReaderRestartRequiresSetTableInBo
     ASSERT_EQ(0, round(STRIGGER_PULL_TIME_ALIGN_BOUND));
     ASSERT_EQ(0, round(STRIGGER_PULL_TIME_ALIGN_VALIDATE));
     activeReader = &restarted;
-    EXPECT_EQ(TSDB_CODE_STREAM_TASK_NOT_EXIST, round(STRIGGER_PULL_TIME_ALIGN_VALIDATE));
+    EXPECT_EQ(TSDB_CODE_STREAM_TASK_NOT_READY, round(STRIGGER_PULL_TIME_ALIGN_VALIDATE));
     activeReader = &info;
   }
 }
