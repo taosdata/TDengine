@@ -137,6 +137,7 @@ int32_t createExecTaskInfo(SSubplan* pPlan, SExecTaskInfo** pTaskInfo, SReadHand
                            int32_t vgId, char* sql, EOPTR_EXEC_MODEL model, SArray** subEndPoints, bool enableExplain);
 int32_t qAppendTaskStopInfo(SExecTaskInfo* pTaskInfo, SExchangeOpStopInfo* pInfo);
 int32_t getTableListInfo(const SExecTaskInfo* pTaskInfo, SArray** pList);
+void resetStreamScanScalarCache(STaskSubJobCtx* ctx, const SReadHandle* handle);
 void destroySubJobCtx(STaskSubJobCtx* pCtx);
 
 #ifdef __cplusplus
