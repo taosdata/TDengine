@@ -19882,8 +19882,8 @@ TEST(ExternalWindowScanRangeTest, InstallOnlyOnOpenAndAgainAfterReset) {
         expected = {INT64_MAX, INT64_MIN};
         for (int i = 0; i < taosArrayGetSize(windows); ++i) {
           auto* win = static_cast<SSTriggerCalcParam*>(taosArrayGet(windows, i));
-          expected.skey = std::min(expected.skey, win->wstart);
-          expected.ekey = std::max(expected.ekey, win->wend);
+          expected.skey = (std::min)(expected.skey, win->wstart);
+          expected.ekey = (std::max)(expected.ekey, win->wend);
         }
       }
       ASSERT_EQ(0, root->fpSet._openFn(root));

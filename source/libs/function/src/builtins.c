@@ -1604,6 +1604,16 @@ static int32_t translateBase64From(SFunctionNode* pFunc, char* pErrBuf, int32_t 
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t translateBin(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
+  FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
+
+  // Use the shared width so the result schema and the runtime output buffer
+  // cannot drift apart when the binary digit bound changes.
+  pFunc->node.resType =
+      (SDataType){.bytes = BIN_MAX_DIGITS + VARSTR_HEADER_SIZE, .type = TSDB_DATA_TYPE_VARCHAR};
+  return TSDB_CODE_SUCCESS;
+}
+
 /* HEX(str) needs two output characters per input byte; numeric inputs are
    formatted as a signed BIGINT, so their textual width is the upper bound. */
 static int32_t translateHex(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
@@ -10589,6 +10599,30 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
     .getEnvFunc   = NULL,
     .initFunc     = NULL,
     .sprocessFunc = unhexFunction,
+    .finalizeFunc = NULL
+  },
+  // BIN is appended after the dev-added functions: funcId is this array index,
+  // so inserting it earlier would renumber existing functions.
+  {
+    .name = "bin",
+    .type = FUNCTION_TYPE_BIN,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_STRING_FUNC,
+    .fqPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 1,
+                   .maxParamNum = 1,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_BOOL_TYPE | FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_DECIMAL_TYPE | FUNC_PARAM_SUPPORT_TIMESTAMP_TYPE | FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE}},
+    .translateFunc = translateBin,
+    .getEnvFunc = NULL,
+    .initFunc = NULL,
+    .sprocessFunc = binFunction,
     .finalizeFunc = NULL
   },
 };
