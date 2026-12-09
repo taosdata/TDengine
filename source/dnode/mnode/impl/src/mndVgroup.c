@@ -874,7 +874,7 @@ static bool mndBuildDnodesArrayFp(SMnode *pMnode, void *pObj, void *p1, void *p2
   pDnode->numOfVnodes = mndGetVnodesNum(pMnode, pDnode->id);
   pDnode->memUsed = mndGetVnodesMemory(pMnode, pDnode->id);
 
-  mInfo("dnode:%d, vnodes:%d supportVnodes:%d isMnode:%d online:%d memory avail:%" PRId64 " used:%" PRId64, pDnode->id,
+  mDebug("dnode:%d, vnodes:%d supportVnodes:%d isMnode:%d online:%d memory avail:%" PRId64 " used:%" PRId64, pDnode->id,
         pDnode->numOfVnodes, pDnode->numOfSupportVnodes, isMnode, online, pDnode->memAvail, pDnode->memUsed);
 
   if (isMnode) {
@@ -1365,9 +1365,9 @@ static int32_t mndRetrieveVgroups(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *p
         if (pVgroup->vnodeGid[i].syncState == TAOS_SYNC_STATE_LEARNER &&
             (pVgroup->vnodeGid[i].snapSeq > 0 && pVgroup->vnodeGid[i].snapSeq < SYNC_SNAPSHOT_SEQ_END)) {
           if (pDb != NULL) {
-            mInfo("db:%s, learner progress:%d", pDb->name, pVgroup->vnodeGid[i].learnerProgress);
+            mDebug("db:%s, learner progress:%d", pDb->name, pVgroup->vnodeGid[i].learnerProgress);
           } else {
-            mInfo("db:null, learner progress:%d", pVgroup->vnodeGid[i].learnerProgress);
+            mDebug("db:null, learner progress:%d", pVgroup->vnodeGid[i].learnerProgress);
           }
 
           snprintf(applyStr, sizeof(applyStr), "%" PRId64 "/%" PRId64 "/%" PRId64 "(snap:%d)(learner:%d)",
@@ -1376,9 +1376,9 @@ static int32_t mndRetrieveVgroups(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *p
                    pVgroup->vnodeGid[i].learnerProgress);
         } else if (pVgroup->vnodeGid[i].syncState == TAOS_SYNC_STATE_LEARNER) {
           if (pDb != NULL) {
-            mInfo("db:%s, learner progress:%d", pDb->name, pVgroup->vnodeGid[i].learnerProgress);
+            mDebug("db:%s, learner progress:%d", pDb->name, pVgroup->vnodeGid[i].learnerProgress);
           } else {
-            mInfo("db:null, learner progress:%d", pVgroup->vnodeGid[i].learnerProgress);
+            mDebug("db:null, learner progress:%d", pVgroup->vnodeGid[i].learnerProgress);
           }
 
           snprintf(applyStr, sizeof(applyStr), "%" PRId64 "/%" PRId64 "/%" PRId64 "(learner:%d)",
@@ -4135,7 +4135,7 @@ static int32_t mndBalanceVgroup(SMnode *pMnode, SRpcMsg *pReq, SArray *pArray) {
     taosArraySort(pArray, (__compar_fn_t)mndCompareDnodeVnodes);
     for (int32_t i = 0; i < taosArrayGetSize(pArray); ++i) {
       SDnodeObj *pDnode = taosArrayGet(pArray, i);
-      mInfo("dnode:%d, equivalent vnodes:%d others:%d support:%d, score:%f", pDnode->id, pDnode->numOfVnodes,
+      mDebug("dnode:%d, equivalent vnodes:%d others:%d support:%d, score:%f", pDnode->id, pDnode->numOfVnodes,
             pDnode->numOfSupportVnodes, pDnode->numOfOtherNodes, mndGetDnodeScore(pDnode, 0, 1));
     }
 
@@ -4271,7 +4271,7 @@ static void *mndBuildCompactVnodeReq(SMnode *pMnode, SDbObj *pDb, SVgObj *pVgrou
   compactReq.triggerType = triggerType;
   tstrncpy(compactReq.db, pDb->name, TSDB_DB_FNAME_LEN);
 
-  mInfo("vgId:%d, build compact vnode config req", pVgroup->vgId);
+  mDebug("vgId:%d, build compact vnode config req", pVgroup->vgId);
   int32_t contLen = tSerializeSCompactVnodeReq(NULL, 0, &compactReq);
   if (contLen < 0) {
     terrno = TSDB_CODE_OUT_OF_MEMORY;

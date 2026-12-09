@@ -5955,7 +5955,7 @@ _OVER:
 }
 
 SSdbRow *mndXnodeJobActionDecode(SSdbRaw *pRaw) {
-  mInfo("xnode, start to decode from raw:%p", pRaw);
+  mDebug("xnode, start to decode from raw:%p", pRaw);
   int32_t code = 0;
   int32_t lino = 0;
   terrno = TSDB_CODE_OUT_OF_MEMORY;
@@ -6041,7 +6041,7 @@ _OVER:
 }
 
 int32_t mndXnodeJobActionInsert(SSdb *pSdb, SXnodeJobObj *pObj) {
-  mInfo("xnode tid:%d, jid:%d, perform insert action, row:%p", pObj->taskId, pObj->id, pObj);
+  mDebug("xnode tid:%d, jid:%d, perform insert action, row:%p", pObj->taskId, pObj->id, pObj);
   return 0;
 }
 

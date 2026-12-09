@@ -98,7 +98,7 @@ int32_t tqSnapRead(STqSnapReader* pReader, uint8_t** ppData) {
   pHdr->type = pReader->type;
   pHdr->size = vLen;
   (void)memcpy(pHdr->data, pVal, vLen);
-  tqInfo("vgId:%d, vnode tq snapshot read data, vLen:%d", TD_VID(pReader->pTq->pVnode), vLen);
+  tqDebug("vgId:%d, vnode tq snapshot read data, vLen:%d", TD_VID(pReader->pTq->pVnode), vLen);
 
 end:
   if (code != 0) {
@@ -204,7 +204,7 @@ int32_t tqSnapHandleWrite(STqSnapWriter* pWriter, uint8_t* pData, uint32_t nData
                         nData - sizeof(SSnapDataHdr));
   taosWUnLockLatch(&pTq->lock);
   TSDB_CHECK_CODE(code, lino, end);
-  tqInfo("vgId:%d, vnode tq snapshot write success", TD_VID(pTq->pVnode));
+  tqDebug("vgId:%d, vnode tq snapshot write success", TD_VID(pTq->pVnode));
 
 end:
   tDecoderClear(pDecoder);
@@ -232,7 +232,7 @@ int32_t tqSnapOffsetWrite(STqSnapWriter* pWriter, uint8_t* pData, uint32_t nData
   taosWUnLockLatch(&pTq->lock);
   tDeleteSTqOffset(&info);
   TSDB_CHECK_CODE(code, lino, end);
-  tqInfo("vgId:%d, vnode tq offset write success", TD_VID(pTq->pVnode));
+  tqDebug("vgId:%d, vnode tq offset write success", TD_VID(pTq->pVnode));
 
 end:
   if (code != 0){
