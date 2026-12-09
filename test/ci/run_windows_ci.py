@@ -157,7 +157,24 @@ def stop_process_images(names):
         # taskkill returns 128 when no matching process is running.
         print(f"[windows-ci] stop {name}.exe: exit={result.returncode}; {result.stdout.strip()}", flush=True)
         if result.returncode not in (0, 128):
-            errors.append(f"cleanup failed stopping {name}.exe: exit={result.returncode}")
+            import psutil
+
+            remaining = []
+            try:
+                for process in psutil.process_iter(["name"]):
+                    if (process.info["name"] or "").lower() == f"{name}.exe".lower():
+                        remaining.append(process)
+                # At most 15 additional seconds per image, only after taskkill fails.
+                _, alive = psutil.wait_procs(remaining, timeout=15)
+            except psutil.Error as error:
+                errors.append(f"cannot verify {name}.exe cleanup: {error}")
+                continue
+            if alive:
+                errors.append(f"cleanup failed stopping {name}.exe: exit={result.returncode}; "
+                              f"remaining PIDs: {', '.join(str(process.pid) for process in alive)}")
+            else:
+                print(f"[windows-ci] stop {name}.exe: exit={result.returncode} but no matching "
+                      "process remains; continuing", flush=True)
     if errors:
         raise RuntimeError("; ".join(errors))
 
@@ -832,6 +849,25 @@ def write_ctest_failure_junit(path, name, message):
     ElementTree.ElementTree(suite).write(path, encoding="utf-8", xml_declaration=True)
 
 
+def append_ctest_failure_junit(path, name, message):
+    """Keep completed CTest cases when infrastructure fails after the tests."""
+    if not path.exists():
+        write_ctest_failure_junit(path, name, message)
+        return
+    tree = ElementTree.parse(path)
+    root = tree.getroot()
+    suite = root
+    if root.tag == "testsuites":
+        suite = ElementTree.SubElement(root, "testsuite", name=name)
+    case = ElementTree.SubElement(suite, "testcase", name=name, classname="windows.ctest")
+    ElementTree.SubElement(case, "failure", message=message).text = message
+    elements = [suite] if suite is root else [suite, root]
+    for element in elements:
+        for key in ("tests", "failures"):
+            element.set(key, str(int(element.get(key, "0")) + 1))
+    tree.write(path, encoding="utf-8", xml_declaration=True)
+
+
 def run_ctest_command(ctest_dir, debug_dir, group, *, include_pattern=None, exclude_pattern=None, jobs=1, env=None):
     junit = debug_dir / f"junit-windows-{group}.xml"
     log = debug_dir / f"ctest-{group}.log"
@@ -1016,18 +1052,27 @@ def stop_ctest_server(server, health_file):
 
 
 def remove_ctest_runtime(runtime, health_log):
-    for attempt in range(6):
+    # Waiting for the process is necessary but does not guarantee that Windows
+    # has released mapped files or completed pending directory deletions. Both
+    # sharing violations and nonempty directories can occur during teardown.
+    retryable_winerrors = {32, 145}
+    attempts = 12
+    for attempt in range(attempts):
         try:
             shutil.rmtree(runtime)
             return
         except OSError as error:
-            if getattr(error, "winerror", None) != 32:
+            if getattr(error, "winerror", None) not in retryable_winerrors:
                 raise
             with health_log.open("a", encoding="utf-8") as health_file:
-                print(f"CTest runtime still in use (attempt {attempt + 1}/6): {error}", file=health_file)
-            if attempt == 5:
-                raise RuntimeError(f"CTest runtime still in use; remaining files retained at {runtime}") from error
-            time.sleep(0.5)
+                print(f"CTest runtime cleanup pending (attempt {attempt + 1}/{attempts}): {error}", file=health_file)
+            if attempt == attempts - 1:
+                with health_log.open("a", encoding="utf-8") as health_file:
+                    for directory, directories, files in os.walk(runtime):
+                        print(f"Retained: {directory}: directories={directories}, files={files}",
+                              file=health_file)
+                raise RuntimeError(f"CTest runtime cleanup incomplete; remaining files retained at {runtime}") from error
+            time.sleep(min(0.5 * (attempt + 1), 2.0))
 
 
 def run_parallel_ctest(debug_dir, ctest_dir, env):
@@ -1039,6 +1084,7 @@ def run_parallel_ctest(debug_dir, ctest_dir, env):
     print(f"[windows-ci] isolated CTest data directory: {runtime / 'data'}", flush=True)
     server = None
     server_stopped = False
+    parallel_result = 1
     endpoint = f"{CTEST_HOST}:{CTEST_PORT}"
     isolated_keys = {"datadir", "logdir", "tempdir", "fqdn", "serverport", "firstep", "secondep", "apollourl",
                      "testconfigdir", "stmt2testcfgdir"}
@@ -1070,7 +1116,7 @@ def run_parallel_ctest(debug_dir, ctest_dir, env):
                     raise CTestPortError(f"taosd lost TCP port {CTEST_PORT} before parallel CTest")
                 parallel_env = dict(isolated_env, TDENGINE_DRIVER="native", TAOS_TEST_CONFIG_DIR=str(runtime),
                                     TAOS_STMT2_TEST_CFG_DIR=str(runtime))
-                return run_ctest_command(
+                parallel_result = run_ctest_command(
                     ctest_dir, debug_dir, "parallel", exclude_pattern=SERIAL_CTEST_PATTERN, jobs=4, env=parallel_env
                 )
             finally:
@@ -1078,10 +1124,23 @@ def run_parallel_ctest(debug_dir, ctest_dir, env):
                 server_stopped = True
     finally:
         if server is None or server_stopped:
-            remove_ctest_runtime(runtime, health_log)
+            try:
+                remove_ctest_runtime(runtime, health_log)
+            except (OSError, RuntimeError) as error:
+                message = f"CTest runtime cleanup failed: {error}"
+                with health_log.open("a", encoding="utf-8") as health_file:
+                    print(message, file=health_file, flush=True)
+                append_ctest_failure_junit(debug_dir / "junit-windows-parallel.xml",
+                                           "windows-ctest-cleanup", message)
+                parallel_result = 1
+    return parallel_result
 
 
 def run_ctest(debug_dir, ctest_dir, env=None):
+    # --skip-build reuses debug_dir: only reports produced by this invocation
+    # may be retained when an infrastructure failure is appended.
+    for report in ("junit-windows-parallel.xml", "junit-windows-serial.xml", "junit-windows.xml"):
+        (debug_dir / report).unlink(missing_ok=True)
     group = "parallel"
     try:
         parallel_result = run_parallel_ctest(debug_dir, ctest_dir, env)
@@ -1090,12 +1149,14 @@ def run_ctest(debug_dir, ctest_dir, env=None):
         serial_result = run_ctest_command(
             ctest_dir, debug_dir, "serial", include_pattern=SERIAL_CTEST_PATTERN, jobs=1, env=env
         )
-    except CTestPortError as error:
+    except Exception as error:
         with (debug_dir / "taosd-ctest-health.log").open("a", encoding="utf-8") as health_file:
             print(error, file=health_file)
-        for blocked_group in (("parallel", "serial") if group == "parallel" else ("serial",)):
-            write_ctest_failure_junit(debug_dir / f"junit-windows-{blocked_group}.xml",
-                                      f"windows-{blocked_group}-ctest", str(error))
+        append_ctest_failure_junit(debug_dir / f"junit-windows-{group}.xml",
+                                   f"windows-{group}-infrastructure", str(error))
+        if group == "parallel":
+            write_ctest_failure_junit(debug_dir / "junit-windows-serial.xml", "windows-serial-ctest",
+                                      "serial CTest not run because parallel infrastructure failed")
         merge_ctest_junit(debug_dir)
         print_ctest_failure_logs(debug_dir, write_ctest_failure_logs(debug_dir))
         raise
