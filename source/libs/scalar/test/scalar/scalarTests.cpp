@@ -24,6 +24,7 @@
 
 #include <gtest/gtest.h>
 #include <iostream>
+#include <limits>
 #include <memory>
 
 #pragma GCC diagnostic push
@@ -5325,6 +5326,44 @@ TEST(ScalarFunctionTest, hexFunction_numeric_edges_and_rounding) {
   scltDestroyDataBlock(pOutput);
 }
 
+TEST(ScalarFunctionTest, hexFunction_non_finite_double) {
+  struct Case {
+    double      value;
+    const char *expected;
+  };
+  const Case cases[] = {
+      {std::numeric_limits<double>::infinity(), "7FFFFFFFFFFFFFFF"},
+      {-std::numeric_limits<double>::infinity(), "8000000000000000"},
+      {1e300, "7FFFFFFFFFFFFFFF"},
+      {-1e300, "8000000000000000"},
+  };
+  for (const Case &c : cases) {
+    SCOPED_TRACE(c.expected);
+    SScalarParam *pInput = NULL;
+    SScalarParam *pOutput = NULL;
+    double        value = c.value;
+    ASSERT_EQ(scltMakeDataBlock(&pInput, TSDB_DATA_TYPE_DOUBLE, &value, 1, true), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeDataBlock(&pOutput, TSDB_DATA_TYPE_VARCHAR, NULL, 1, false), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(hexFunction(pInput, 1, pOutput), TSDB_CODE_SUCCESS);
+    const char *row0 = colDataGetData(pOutput->columnData, 0);
+    ASSERT_EQ(varDataLen(row0), 16);
+    EXPECT_EQ(memcmp(varDataVal(row0), c.expected, 16), 0);
+    scltDestroyDataBlock(pInput);
+    scltDestroyDataBlock(pOutput);
+  }
+
+  /* NaN has no BIGINT value, so HEX(NaN) is NULL. */
+  SScalarParam *pInput = NULL;
+  SScalarParam *pOutput = NULL;
+  double        nanValue = std::numeric_limits<double>::quiet_NaN();
+  ASSERT_EQ(scltMakeDataBlock(&pInput, TSDB_DATA_TYPE_DOUBLE, &nanValue, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeDataBlock(&pOutput, TSDB_DATA_TYPE_VARCHAR, NULL, 1, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(hexFunction(pInput, 1, pOutput), TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(colDataIsNull_s(pOutput->columnData, 0));
+  scltDestroyDataBlock(pInput);
+  scltDestroyDataBlock(pOutput);
+}
+
 TEST(ScalarFunctionTest, hexFunction_result_too_long) {
   const int32_t srcLen = (TSDB_MAX_FIELD_LEN - VARSTR_HEADER_SIZE) / 2 + 1;
   std::string   value(srcLen, 'A');
@@ -5335,7 +5374,10 @@ TEST(ScalarFunctionTest, hexFunction_result_too_long) {
   scltMakeRawStringParam(&output, TSDB_DATA_TYPE_VARCHAR, "", 0);
   output.columnData->info.bytes = TSDB_MAX_FIELD_LEN;
 
-  EXPECT_EQ(hexFunction(&input, 1, &output), TSDB_CODE_FUNC_INVALID_RES_LENGTH);
+  /* An oversized row becomes NULL; it must not fail the whole query. */
+  EXPECT_EQ(hexFunction(&input, 1, &output), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(output.numOfRows, 1);
+  EXPECT_TRUE(colDataIsNull_s(output.columnData, 0));
 
   colDataDestroy(input.columnData);
   taosMemoryFree(input.columnData);

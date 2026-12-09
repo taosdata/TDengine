@@ -2110,7 +2110,7 @@ HEX(N_or_S)
 
 **Function Classification**: Scalar function.
 
-**Function Description**: Returns the hexadecimal representation of a numeric or string argument. Numeric arguments are interpreted as `BIGINT` values, which is equivalent to `CONV(N,10,16)`; negative values are rendered as 64-bit two's-complement digits. For string arguments, each byte is converted to two uppercase hexadecimal digits. NCHAR values are converted to UTF-8 before encoding.
+**Function Description**: Returns the hexadecimal representation of a numeric or string argument. Numeric arguments are interpreted as `BIGINT` values, producing the same result as MySQL's `CONV(N,10,16)`; negative values are rendered as 64-bit two's-complement digits. For string arguments, each byte is converted to two uppercase hexadecimal digits. NCHAR values are converted to UTF-8 before encoding.
 
 **Return Type**: VARCHAR.
 
@@ -2127,6 +2127,8 @@ HEX(N_or_S)
 
 - If the argument is NULL, returns NULL.
 - An empty string returns an empty string.
+- FLOAT, DOUBLE, and DECIMAL arguments are rounded to `BIGINT`, with halves rounded away from zero. Values outside the `BIGINT` range, including positive and negative infinity, are clamped to the `BIGINT` maximum or minimum. NaN returns NULL.
+- If the encoded result of a string argument exceeds the maximum VARCHAR length, that row returns NULL.
 
 **Example**:
 
@@ -2163,7 +2165,7 @@ UNHEX(str)
 - If `str` is NULL, returns NULL.
 - Returns NULL when `str` has an odd number of digits or contains any non-hexadecimal character.
 - An empty string returns an empty VARBINARY value.
-- `UNHEX()` is not the numeric inverse of `HEX(N)`; use `CONV(HEX(N),16,10)` for that purpose.
+- `UNHEX()` is not the numeric inverse of `HEX(N)`. It decodes hexadecimal digits into bytes and does not restore the original number.
 
 **Example**:
 
