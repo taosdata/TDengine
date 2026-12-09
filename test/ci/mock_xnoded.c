@@ -89,6 +89,11 @@ static int read_request(int client, char *method, char *path, int *owner_conflic
   }
   *owner_conflict = strcmp(method, "POST") == 0 && strcmp(path, "/xnode") == 0 &&
                     strstr(headers_end + 4, "mock-owner-conflict") != NULL;
+  const char *token = getenv("XNODED_TOKEN");
+  int credential_mismatch = strcmp(method, "POST") == 0 && strcmp(path, "/xnode") == 0 &&
+                            strstr(headers_end + 4, "mock-rotated-credential") != NULL &&
+                            (token == NULL || *token == '\0');
+  if (credential_mismatch) *owner_conflict = 2;
   *response_lost = strcmp(method, "POST") == 0 && strcmp(path, "/xnode") == 0 &&
                    (strstr(headers_end + 4, "mock-response-lost") != NULL ||
                     strstr(headers_end + 4, "mock-cancel-unavailable") != NULL);
@@ -136,7 +141,9 @@ static void serve_client(int client, int syntax_mode) {
     return;
   }
 
-  const char *body = owner_conflict ? "Xnode is already owned by another cluster" : "{}";
+  const char *body = owner_conflict == 2 ? "xnoded is still using the previous credential"
+                    : owner_conflict    ? "Xnode is already owned by another cluster"
+                                        : "{}";
   if (strcmp(method, "POST") == 0 && strncmp(path, "/task/drop/", 11) == 0) {
     body = "{\"cleanup_required\":true}";
   }
@@ -194,10 +201,28 @@ int main(void) {
   if (stop_requested) return 0;
 
   int listener = socket(AF_UNIX, SOCK_STREAM, 0);
-  if (listener < 0 || bind(listener, (struct sockaddr *)&address, sizeof(address)) != 0 || listen(listener, 16) != 0) {
-    fprintf(stderr, "mock xnoded cannot listen on %s: %s\n", socket_path, strerror(errno));
+  if (listener < 0 || bind(listener, (struct sockaddr *)&address, sizeof(address)) != 0) {
+    fprintf(stderr, "mock xnoded cannot bind %s: %s\n", socket_path, strerror(errno));
     if (listener >= 0) close(listener);
     return 1;
+  }
+
+  char delay_path[sizeof(address.sun_path) + sizeof(".listen-delay")];
+  snprintf(delay_path, sizeof(delay_path), "%s.listen-delay", socket_path);
+  FILE *delay_file = fopen(delay_path, "r");
+  if (delay_file != NULL) {
+    long listen_delay_ms = 0;
+    int matched = fscanf(delay_file, "%ld", &listen_delay_ms);
+    fclose(delay_file);
+    if (matched == 1 && listen_delay_ms > 0) {
+      struct timespec delay = {.tv_sec = listen_delay_ms / 1000, .tv_nsec = (listen_delay_ms % 1000) * 1000000L};
+      while (nanosleep(&delay, &delay) != 0 && errno == EINTR && !stop_requested) {
+      }
+    }
+  }
+  if (stop_requested || listen(listener, 16) != 0) {
+    close(listener);
+    return stop_requested ? 0 : 1;
   }
   fprintf(stderr, "mock xnoded listening on %s (mode=%s)\n", socket_path, mode);
 

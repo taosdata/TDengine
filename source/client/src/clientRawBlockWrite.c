@@ -1179,7 +1179,7 @@ static int32_t taosAlterTable(TAOS* taos, void* meta, uint32_t metaLen) {
       pIter = taosHashIterate(pVgroupHashmap, pIter);
     }
 
-    uInfo(LOG_ID_TAG " Type 1 batch alter: grouped %d tables into %d vnodes",
+    uDebug(LOG_ID_TAG " Type 1 batch alter: grouped %d tables into %d vnodes",
           LOG_ID_VALUE, nTables, (int32_t)taosArrayGetSize(pArray));
   } else if (req.action == TSDB_ALTER_TABLE_UPDATE_CHILD_TABLE_TAG_VAL) {
     char dbFName[TSDB_DB_FNAME_LEN] = {0};

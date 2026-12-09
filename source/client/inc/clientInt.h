@@ -40,7 +40,7 @@ extern "C" {
 #include "tconfig.h"
 #include "clientWlr.h"
 
-#define ERROR_MSG_BUF_DEFAULT_SIZE 512
+#define ERROR_MSG_BUF_DEFAULT_SIZE TSDB_EXT_ERR_MSG_LEN
 #define HEARTBEAT_INTERVAL         1500  // ms
 
 enum {

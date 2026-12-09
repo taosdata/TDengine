@@ -608,7 +608,7 @@ _error:
   if (code != 0) {
     bseError("failed to commit table builder at line %d since %s ", lino, tstrerror(code));
   } else {
-    bseInfo("succ to commit table %s", p->name);
+    bseDebug("succ to commit table %s", p->name);
   }
   taosArrayDestroy(pMetaBlock);
   return code;

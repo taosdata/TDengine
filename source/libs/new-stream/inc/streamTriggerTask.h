@@ -521,6 +521,18 @@ typedef struct {
 
 typedef struct SSTriggerWalProgress {
   bool                      historyGroupsInstalled;
+  // The vnode-side task of this reader still has to receive SET_TABLE: it was added after the last
+  // binding publish, or it answered a pull with TASK_NOT_READY. Scoped to the reader so a republish
+  // triggered by one reader does not rebind the healthy ones.
+  bool                      vtableBindingStale;
+  bool                      vtableBindingRepublish;
+  // Consecutive republish attempts this reader answered with a missing or not-ready task. Re-sending
+  // clears the request retry count, so this is the only budget that bounds the republish loop.
+  uint32_t                  vtableBindingRepublishFails;
+  ESTriggerPullType          walMetaAfterBinding;
+  bool                      notifyHistoryOnBinding;
+  bool                      needsInitialBindingBoundary;
+  uint32_t                  pullBindingRetries;
   int64_t                   historyValidationScanVer;
   uint64_t                  walLayoutGeneration[2];
   SArray                   *physicalAliases[2];  // Reader-local extra slots -> logical template slots
@@ -966,6 +978,15 @@ struct SSTriggerRealtimeContext {
   bool                        catchUp;  // whether all readers have caught up the latest wal data
   bool                        continueToFetch;
   SSTriggerVTablePatchContext patchContext;
+  // Set when readers are added at runtime (e.g. calc readers deployed after the initial
+  // binding publish). Their vnode-side task starts unbound and must receive SET_TABLE
+  // before it can serve data pulls. The per-reader SSTriggerWalProgress.vtableBindingStale
+  // flag records which readers still need it.
+  bool bindingsDirty;
+  // Earliest time the failed binding republish may be retried, so a persistent failure is not
+  // re-attempted (and re-logged) on every pull response.
+  int64_t bindingsRetryAtNs;
+  ESTriggerPullType bindingRepublishContinuation;
 
   SSDataBlock *pMetaBlock;
   SSDataBlock *pDeleteBlock;
@@ -1159,6 +1180,9 @@ typedef struct SSTriggerHistoryContext {
   struct STriggerResultChecks *resultChecks;  // pending destination checks owned by this session
   SArray                      *timeAlignBodies;
   SArray                      *timeAlignReaders;     // frozen, one SStreamTaskAddr per vgroup
+  int64_t                      bindingRoundReaderId;
+  int64_t                      bindingRoundRetryAtNs;
+  int32_t                      bindingRoundRetries;
   SSHashObj *pReaderTsdbProgress;  // SSHashObj<vgId, SSTriggerTsdbProgress>
   int32_t    curReaderIdx;
 
@@ -1442,6 +1466,7 @@ typedef struct SStreamTriggerTask {
 
   // task info
   int32_t leaderSnodeId;
+  SRWLatch readerListLock;
   SArray *readerList;  // SArray<SStreamTaskAddr>
   SArray *runnerList;  // SArray<SStreamRunnerTarget>
 
@@ -1518,6 +1543,7 @@ typedef struct SStreamTriggerTask {
   bool                      pendingPeriodicCheckpoint;
   int64_t                   checkpointSyncRetryMonoUs;
   int64_t                   walCheckpointWakeId;  // Also checked by the timer before retrying delivery.
+  int64_t                   historyPullRetryWakeId;
   char                     *streamName;
   uint64_t                  nestedRecoveryGeneration;
   int32_t                   nestedRecoveryError;
@@ -1565,6 +1591,7 @@ void    stTriggerTaskDestroyRecalcRequest(SSTriggerRecalcRequest **ppReq);
 int32_t stTriggerTaskDeploy(SStreamTriggerTask *pTask, SStreamTriggerDeployMsg *pMsg);
 int32_t stTriggerTaskUndeploy(SStreamTriggerTask **ppTask, bool force);
 int32_t stTriggerTaskExecute(SStreamTriggerTask *pTask, const SStreamMsg *pMsg);
+int32_t stTriggerTaskQueueReaderInfo(SStreamTriggerTask *pTask, const SStreamMgmtRsp *pRsp);
 int32_t stTriggerTaskCopyReaderProgress(SStreamTriggerTask *pTask, SArray **ppSnapshots);
 int32_t stTriggerTaskRefreshRealtimeLag(SStreamTriggerTask *pTask, int64_t nowMs);
 int32_t stTriggerTaskGetMetrics(SStreamTriggerTask *pTask, SStreamTaskMetricsSnapshot *pSnapshot);
@@ -1639,6 +1666,7 @@ bool stTriggerTestExtRegistryBindingsEqual(const SSTriggerExtOrigTableRef *pLeft
                                            const SSTriggerExtOrigTableRef *pRight);
 int32_t stTriggerTestProcWalMeta(SSTriggerRealtimeContext *pContext, SSTriggerWalProgress *pProgress,
                                  int64_t nowNs);
+int32_t stTriggerTestTryPublishDirtyBindings(SSTriggerRealtimeContext *ctx);
 #endif
 
 #ifdef __cplusplus

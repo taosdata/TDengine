@@ -15,6 +15,7 @@
 
 import os
 from pathlib import Path
+import shutil
 import stat
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -91,8 +92,9 @@ class TestTempDirectory(unittest.TestCase):
             with patch.object(runner.subprocess, "Popen", return_value=process), patch.object(
                 runner.subprocess, "run", return_value=SimpleNamespace(returncode=0)
             ):
-                _, log, _ = runner.start_taosd(root / "debug", artifacts)
+                _, log, _, data_dir = runner.start_taosd(root / "debug", artifacts)
                 log.close()
+                shutil.rmtree(data_dir, ignore_errors=True)
             temp_dir = artifacts / "taos-config" / "tmp"
             config = (artifacts / "taos-config" / "taos.cfg").read_text()
             self.assertIn(f"tempDir {temp_dir}\n", config)

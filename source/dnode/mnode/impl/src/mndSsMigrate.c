@@ -743,7 +743,7 @@ static void mndSendSsMigrateListFileSetsReq(SMnode* pMnode, SSsMigrateObj* pSsMi
     pSsMigrate->vgState = SSMIGRATE_VGSTATE_INIT;
     pSsMigrate->vgIdx++;
   } else {
-    mInfo("ssmigrate:%d, vgId:%d, list filesets request was sent to vnode", req.ssMigrateId, vgId);
+    mDebug("ssmigrate:%d, vgId:%d, list filesets request was sent to vnode", req.ssMigrateId, vgId);
     pSsMigrate->vgState = SSMIGRATE_VGSTATE_WAITING_FSET_LIST;
   }
 
@@ -806,7 +806,7 @@ static int32_t mndProcessSsMigrateListFileSetsRsp(SRpcMsg *pMsg) {
     pSsMigrate->vgIdx++;
     pSsMigrate->vgState = SSMIGRATE_VGSTATE_INIT;
   } else {
-    mInfo("ssmigrate:%d, vgId:%d, filesets received.", pSsMigrate->id, rsp.vgId);
+    mDebug("ssmigrate:%d, vgId:%d, filesets received.", pSsMigrate->id, rsp.vgId);
     pSsMigrate->currFset.nodeId = 0;
     pSsMigrate->currFset.vgId = vgId;
     pSsMigrate->currFset.fid = *(int32_t*)taosArrayGet(pSsMigrate->fileSets, 0);
@@ -866,7 +866,7 @@ static void mndSendSsMigrateFileSetReq(SMnode* pMnode, SSsMigrateObj* pSsMigrate
     pSsMigrate->vgState = SSMIGRATE_VGSTATE_INIT;
     pSsMigrate->vgIdx++;
   } else {
-    mInfo("ssmigrate:%d, vgId:%d, fid:%d, migrate fileset request was sent to vnode", req.ssMigrateId, vgId, req.fid);
+    mDebug("ssmigrate:%d, vgId:%d, fid:%d, migrate fileset request was sent to vnode", req.ssMigrateId, vgId, req.fid);
     pSsMigrate->vgState = SSMIGRATE_VGSTATE_FSET_STARTING;
     pSsMigrate->currFset.startTime = req.startTimeSec;
   }
