@@ -20,6 +20,7 @@ import signal
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from xml.etree import ElementTree
@@ -158,11 +159,12 @@ def start_taosd(debug_dir, artifact_dir):
     taosd = bin_dir / "taosd"
     taos = bin_dir / "taos"
     config_dir = artifact_dir / "taos-config"
-    data_dir = config_dir / "data"
+    # Keep dataDir short: paths beneath it are limited to 128 bytes, and the
+    # deep CI workspace path would exceed the configured dataDir limit.
+    data_dir = Path(tempfile.mkdtemp(prefix="tsdb-data-"))
     log_dir = config_dir / "log"
     temp_dir = config_dir / "tmp"
     config_dir.mkdir(parents=True, exist_ok=True)
-    data_dir.mkdir(exist_ok=True)
     log_dir.mkdir(exist_ok=True)
     prepare_temp_dir(temp_dir)
     print(f"[macos-ci] prepared isolated temp directory: {temp_dir}", flush=True)
@@ -222,7 +224,7 @@ def start_taosd(debug_dir, artifact_dir):
         details = Path(log.name).read_text(encoding="utf-8", errors="replace")[-4000:]
         print(f"[macos-ci] taosd startup log:\n{details}", flush=True)
         raise RuntimeError("taosd did not become query-ready within 300 seconds")
-    return server, log, environment
+    return server, log, environment, data_dir
 
 
 def write_junit(artifact_dir, group_results):
@@ -308,12 +310,13 @@ def main():
     except Exception as error:
         print(f"[macos-ci] WARNING: core dump setup skipped: {error}", flush=True)
     cleanup_taosd()
-    server, taosd_log, environment = start_taosd(debug_dir, artifact_dir)
+    server, taosd_log, environment, data_dir = start_taosd(debug_dir, artifact_dir)
     try:
         parallel_rc, parallel_results = run_group(debug_dir, artifact_dir, "parallel", environment, exclude=PARALLEL_EXCLUDES, jobs=10)
         serial_rc, serial_results = run_group(debug_dir, artifact_dir, "serial", environment, include=f"^({SERIAL_TESTS})$", jobs=1)
     finally:
         stop_taosd_process(server, taosd_log)
+        shutil.rmtree(data_dir, ignore_errors=True)
     group_results = {"parallel": parallel_results, "serial": serial_results}
     write_junit(artifact_dir, group_results)
     failures = failed_cases(group_results)
