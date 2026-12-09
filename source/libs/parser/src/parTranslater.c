@@ -48130,6 +48130,47 @@ static int32_t setQuery(STranslateContext* pCxt, SQuery* pQuery) {
   return TSDB_CODE_SUCCESS;
 }
 
+void parRecordExtErrMsg(STranslateContext* pCxt, const char* errMsg) {
+  if (NULL == pCxt || NULL == errMsg || '\0' == errMsg[0]) {
+    return;
+  }
+  // Keep the first record: it is the failure closest to the root cause and
+  // corresponds to the TDengine error code that will be reported.
+  if ('\0' != pCxt->extErrMsg[0]) {
+    return;
+  }
+  tstrncpy(pCxt->extErrMsg, errMsg, sizeof(pCxt->extErrMsg));
+}
+
+void parFlushExtErrMsg(STranslateContext* pCxt, int32_t code) {
+  if (NULL == pCxt || TSDB_CODE_SUCCESS == code || '\0' == pCxt->extErrMsg[0]) {
+    return;
+  }
+  SParseContext* pParseCxt = pCxt->pParseCxt;
+  if (NULL == pParseCxt || NULL == pParseCxt->pMsg || pParseCxt->msgLen <= 0) {
+    return;
+  }
+
+  char*   pMsg = pParseCxt->pMsg;
+  int32_t msgLen = pParseCxt->msgLen;
+  size_t  used = strlen(pMsg);
+  // generateSyntaxErrMsg() falls back to "Unknown error" for codes without a
+  // registered format; replace that placeholder with the real code text.
+  if (0 == used || 0 == strcmp(pMsg, "Unknown error")) {
+    // Nothing more specific was written: show the TDengine error text first so
+    // the message keeps its usual meaning, then the remote detail.
+    (void)snprintf(pMsg, (size_t)msgLen, "%s %s", tstrerror(code), pCxt->extErrMsg);
+    return;
+  }
+  if (NULL != strstr(pMsg, pCxt->extErrMsg)) {
+    return;  // caller already included the detail
+  }
+  if (used >= (size_t)msgLen - 1) {
+    return;
+  }
+  (void)snprintf(pMsg + used, (size_t)(msgLen - (int32_t)used), " %s", pCxt->extErrMsg);
+}
+
 int32_t translate(SParseContext* pParseCxt, SQuery* pQuery, SParseMetaCache* pMetaCache) {
   STranslateContext cxt = {0};
 
@@ -48179,6 +48220,9 @@ int32_t translate(SParseContext* pParseCxt, SQuery* pQuery, SParseMetaCache* pMe
   int32_t tmpCode = setRefreshMeta(&cxt, pQuery);
   if (TSDB_CODE_SUCCESS == code) code = tmpCode;
   pQuery->hasMySqlContextFunc = cxt.hasMySqlContextFunc;
+  if (TSDB_CODE_SUCCESS != code) {
+    parFlushExtErrMsg(&cxt, code);
+  }
   destroyTranslateContext(&cxt);
   return code;
 }

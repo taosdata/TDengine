@@ -395,6 +395,27 @@ typedef struct SExtCapDemoteSpec {
   uint8_t reasonCode;
 } SExtCapDemoteSpec;
 
+// Maximum length of the formatted remote-side error detail carried by the
+// user-visible buffers (executor, qworker, parser, catalog, stream status and
+// the client request buffer).  The raw provider message is capped by the
+// provider ABI field below; this larger buffer keeps the formatted prefix
+// (source/type/code) and diagnostics from squeezing the raw text.
+#define TSDB_EXT_ERR_MSG_LEN 1024
+
+// Historical fixed size of the raw remote message in SExtProvider /
+// SExtConnectorError.  That struct crosses the dynamically loaded InfluxDB
+// Arrow provider boundary, so its trailing array must not grow: a new provider
+// writing more than an old caller's 512-byte array would overrun the caller.
+#define TSDB_EXT_PROVIDER_MSG_LEN 512
+
+// Wire-compatible size of SExtPushdownDiagnostic.remoteMessage.  The encoder
+// writes it as a C string, but older nodes decode it into this fixed-size
+// array; tDecodeCStrToN() rejects a longer string when no NUL falls inside the
+// destination, so growing this field would break mixed-version clusters.
+// The user-visible detail travels in SQueryTableRsp.extErrMsg (heap C string,
+// decoded with tDecodeCStrAlloc and truncated client-side without error).
+#define TSDB_EXT_PUSHDOWN_DIAG_MSG_LEN 512
+
 typedef struct SExtPushdownDiagnostic {
   int32_t          classifiedCode;
   EExtDemoteReason reasonCode;
@@ -408,7 +429,7 @@ typedef struct SExtPushdownDiagnostic {
   char     remoteSqlState[8];
   int32_t  remoteCode;
   int32_t  httpStatus;
-  char     remoteMessage[512];
+  char     remoteMessage[TSDB_EXT_PUSHDOWN_DIAG_MSG_LEN];
   char     generatedSql[2048];
 } SExtPushdownDiagnostic;
 

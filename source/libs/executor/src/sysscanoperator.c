@@ -17,6 +17,7 @@
 
 #include "executorInt.h"
 #include "extConnector.h"
+#include "extError.h"
 #include "extTypeMap.h"
 #include "filter.h"
 #include "functionMgt.h"
@@ -405,6 +406,7 @@ typedef struct SVtbRefFailure {
   int32_t chainLen;     // bytes in use starting at chainOff
   int32_t chainOff;     // 0 until tail-preserving truncation shifts the window
   bool    useGenericMsg;  // keep the stock strerror text (e.g. no-RPC-channel path)
+  char    extDetail[TSDB_EXT_ERR_MSG_LEN];  // remote-side detail of the external source error
 } SVtbRefFailure;
 
 static void vtbRefFailSet(SVtbRefFailure* pFail, int32_t errCode, const char* db, const char* tb, const char* col) {
@@ -614,6 +616,11 @@ static int32_t buildVtbRefErrMsg(const SVtbRefFailure* pFail, char* errMsg, int3
         n += snprintf(buf + n, sizeof(buf) - n, " (chain: ...%.*s)", tailLen, tail);
       }
     }
+  }
+  if (pFail->extDetail[0] != '\0' && n < (int32_t)sizeof(buf) - 1) {
+    // Remote-side detail of the external source error, captured while the
+    // connector opened the source / fetched the schema.
+    n += snprintf(buf + n, sizeof(buf) - n, " %s", pFail->extDetail);
   }
   if (n >= (int32_t)sizeof(buf)) {
     buf[sizeof(buf) - 1] = 0;  // snprintf already bounded; keep paranoia local
@@ -6579,6 +6586,11 @@ typedef struct {
 typedef struct {
   int32_t errCode;
   SExtTableMeta *pMeta;
+  // Remote-side detail captured when the connector failed (empty on success or
+  // when the failure produced no remote information).  Reported in the
+  // SHOW VTABLE VALIDATE error text so the user sees the external source's own
+  // diagnostics.
+  char errMsg[TSDB_EXT_ERR_MSG_LEN];
 } SVtbRefExternalTable;
 
 typedef struct {
@@ -6621,7 +6633,10 @@ static int32_t vtbRefFetchExternalSource(const SSysTableScanInfo *pInfo, const c
 
 static int32_t vtbRefGetExternalMeta(const SSysTableScanInfo *pInfo, const SReferenceEntry *pReference,
                                     SVtbRefExternalCache *pCache, EExtSourceType *pSourceType,
-                                    const SExtTableMeta **ppMeta) {
+                                    const SExtTableMeta **ppMeta, char *errMsg, int32_t errMsgLen) {
+  if (NULL != errMsg && errMsgLen > 0) {
+    errMsg[0] = '\0';
+  }
   if (pCache->pSources == NULL) {
     pCache->pSources = taosHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), true, HASH_NO_LOCK);
     if (pCache->pSources == NULL) return terrno;
@@ -6654,6 +6669,9 @@ static int32_t vtbRefGetExternalMeta(const SSysTableScanInfo *pInfo, const SRefe
   SVtbRefExternalTable *pCached = taosHashGet(pCache->pTables, &key, sizeof(key));
   if (pCached != NULL) {
     *ppMeta = pCached->pMeta;
+    if (NULL != errMsg && errMsgLen > 0) {
+      tstrncpy(errMsg, pCached->errMsg, (size_t)errMsgLen);
+    }
     return pCached->errCode;
   }
 
@@ -6678,13 +6696,20 @@ static int32_t vtbRefGetExternalMeta(const SSysTableScanInfo *pInfo, const SRefe
     tstrncpy(table.schemaName, pReference->schemaName, sizeof(table.schemaName));
   }
   tstrncpy(table.table.tableName, pReference->objectName, sizeof(table.table.tableName));
-  cached.errCode = extConnectorOpen(&config, &connection);
+  SExtConnectorError connErr = {0};
+  cached.errCode = extConnectorOpenEx(&config, &connection, &connErr);
   if (cached.errCode == TSDB_CODE_SUCCESS) {
-    cached.errCode = extConnectorGetTableSchema(connection, &table, &cached.pMeta);
+    cached.errCode = extConnectorGetTableSchemaEx(connection, &table, &cached.pMeta, &connErr);
   }
   extConnectorClose(connection);
   if (cached.errCode == TSDB_CODE_SUCCESS && cached.pMeta == NULL) {
     cached.errCode = TSDB_CODE_EXT_TABLE_NOT_EXIST;
+  }
+  if (cached.errCode != TSDB_CODE_SUCCESS) {
+    (void)extFormatErrorDetail(&connErr, cached.errMsg, (int32_t)sizeof(cached.errMsg));
+    if (NULL != errMsg && errMsgLen > 0) {
+      tstrncpy(errMsg, cached.errMsg, (size_t)errMsgLen);
+    }
   }
   int32_t code = taosHashPut(pCache->pTables, &key, sizeof(key), &cached, sizeof(cached));
   if (code != TSDB_CODE_SUCCESS) {
@@ -6697,10 +6722,11 @@ static int32_t vtbRefGetExternalMeta(const SSysTableScanInfo *pInfo, const SRefe
 
 static int32_t vtbRefValidateExternal(const SSysTableScanInfo *pInfo, SExecTaskInfo *pTaskInfo,
                                      const SReferenceEntry *pReference, const SColRef *pRef,
-                                     const SSchema *pSchema, SVtbRefExternalCache *pCache) {
+                                     const SSchema *pSchema, SVtbRefExternalCache *pCache,
+                                     char *errMsg, int32_t errMsgLen) {
   EExtSourceType sourceType = 0;
   const SExtTableMeta *metadata = NULL;
-  int32_t code = vtbRefGetExternalMeta(pInfo, pReference, pCache, &sourceType, &metadata);
+  int32_t code = vtbRefGetExternalMeta(pInfo, pReference, pCache, &sourceType, &metadata, errMsg, errMsgLen);
   if (code == TSDB_CODE_SUCCESS) {
     int32_t timeIndex = -1;
     SExternalBindingContext binding = {VTABLE_BINDING_REFERENCE, pReference->timeColumn};
@@ -6786,7 +6812,7 @@ static int32_t validateSrcTableColRef(const SSysTableScanInfo* pInfo, SExecTaskI
           tVtableReferenceForColumn(pRef->pReferenceExt, pColRef->pColRef[i].id);
       int32_t validation = pReference == NULL ? TSDB_CODE_SUCCESS :
           vtbRefValidateExternal(pInfo, pTaskInfo, pReference, &pColRef->pColRef[i], &pSchema->pSchema[i],
-                                 pExternalCache);
+                                 pExternalCache, fail.extDetail, (int32_t)sizeof(fail.extDetail));
       if (validation != TSDB_CODE_SUCCESS) {
         vtbRefFailSet(&fail, validation, pColRef->pColRef[i].refDbName,
                       pColRef->pColRef[i].refTableName, pColRef->pColRef[i].refColName);
@@ -7174,7 +7200,8 @@ static int32_t sysTableFillOneVirtualTableRefImpl(const SSysTableScanInfo* pInfo
     SColumnInfoData *column = taosArrayGet(dataBlock->pDataBlock, 7);
     code = colDataSetVal(column, numOfRows, (char *)&declarationType, false);
     QUERY_CHECK_CODE(code, lino, _end);
-    int64_t validation = vtbRefValidateExternal(pInfo, pTaskInfo, declaration, NULL, NULL, &externalCache);
+    int64_t validation = vtbRefValidateExternal(pInfo, pTaskInfo, declaration, NULL, NULL, &externalCache,
+                                                NULL, 0);
     column = taosArrayGet(dataBlock->pDataBlock, 8);
     code = colDataSetVal(column, numOfRows, (char *)&validation, false);
     QUERY_CHECK_CODE(code, lino, _end);

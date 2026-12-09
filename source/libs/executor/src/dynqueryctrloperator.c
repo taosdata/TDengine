@@ -17,6 +17,7 @@
 
 #include "executorInt.h"
 #include "extConnector.h"
+#include "extError.h"
 #include "extTypeMap.h"
 #include "filter.h"
 #include "nodes.h"
@@ -6103,7 +6104,7 @@ static void dynDestroyExtTableMeta(void* pValue) { extConnectorFreeTableSchema(*
 
 static int32_t dynGetForeignTableMeta(SVtbScanDynCtrlInfo* pVtbScan, const SFederatedScanPhysiNode* pScan,
                                       const char* dbName, const char* schemaName, const char* tableName,
-                                      SExtTableMeta** ppMeta) {
+                                      SExtTableMeta** ppMeta, SExtConnectorError* pOutErr) {
   int32_t              code = TSDB_CODE_SUCCESS;
   int32_t              lino = 0;
   SExtConnectorHandle* pHandle = NULL;
@@ -6167,9 +6168,9 @@ static int32_t dynGetForeignTableMeta(SVtbScanDynCtrlInfo* pVtbScan, const SFede
     // (Oracle DS 5.3.3 / 5.3.10).
     tstrncpy(table.schemaName, ('\0' != schema[0]) ? schema : pScan->srcSchema, sizeof(table.schemaName));
   }
-  code = extConnectorOpen(&cfg, &pHandle);
+  code = extConnectorOpenEx(&cfg, &pHandle, pOutErr);
   QUERY_CHECK_CODE(code, lino, _return);
-  code = extConnectorGetTableSchema(pHandle, &table, &pMeta);
+  code = extConnectorGetTableSchemaEx(pHandle, &table, &pMeta, pOutErr);
   QUERY_CHECK_CODE(code, lino, _return);
   QUERY_CHECK_NULL(pMeta, code, lino, _return, TSDB_CODE_EXT_TABLE_NOT_EXIST);
   code = taosHashPut(pVtbScan->extTableMetaCache, key, sizeof(key), &pMeta, sizeof(pMeta));
@@ -6196,6 +6197,7 @@ static int32_t dynValidateForeignColRef(SOperatorInfo* pOperator, const SColRefI
   char                           reason[256] = {0};
   timezone_t                     timezone = NULL;
   SExtTableMeta*                 pMeta = NULL;
+  SExtConnectorError             connErr = {0};
   const char*                    useDb = dbName;
   const char*                    useSchema = (NULL != schemaName) ? schemaName : "";
   SDynQueryCtrlOperatorInfo*     pInfo = pOperator->info;
@@ -6218,7 +6220,14 @@ static int32_t dynValidateForeignColRef(SOperatorInfo* pOperator, const SColRefI
     useSchema = ('\0' != useSchema[0]) ? useSchema : dbName;
     useDb = "";
   }
-  code = dynGetForeignTableMeta(&pInfo->vtbScan, pScan, useDb, useSchema, tableName, &pMeta);
+  code = dynGetForeignTableMeta(&pInfo->vtbScan, pScan, useDb, useSchema, tableName, &pMeta, &connErr);
+  if (TSDB_CODE_SUCCESS != code && NULL != pOperator->pTaskInfo) {
+    char detail[TSDB_EXT_ERR_MSG_LEN] = {0};
+    if (TSDB_CODE_SUCCESS == extFormatErrorDetail(&connErr, detail, (int32_t)sizeof(detail))) {
+      (void)snprintf(pOperator->pTaskInfo->extErrMsg, sizeof(pOperator->pTaskInfo->extErrMsg), "%s %s",
+                     tstrerror(code), detail);
+    }
+  }
   QUERY_CHECK_CODE(code, lino, _return);
   if (pRef->filterCondLen > 0) {
     timezone = tzalloc('\0' != pScan->timezone[0] ? pScan->timezone : NULL);
