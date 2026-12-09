@@ -778,11 +778,11 @@ static int32_t mndTransGetActionErrCode(SArray *pActions) {
 }
 
 static void mndTransTestStartFunc(SMnode *pMnode, void *param, int32_t paramLen) {
-  mInfo("test trans start, param:%s, len:%d", (char *)param, paramLen);
+  mDebug("test trans start, param:%s, len:%d", (char *)param, paramLen);
 }
 
 static void mndTransTestStopFunc(SMnode *pMnode, void *param, int32_t paramLen) {
-  mInfo("test trans stop, param:%s, len:%d", (char *)param, paramLen);
+  mDebug("test trans stop, param:%s, len:%d", (char *)param, paramLen);
 }
 
 static TransCbFp mndTransGetCbFp(ETrnFunc ftype) {
@@ -839,7 +839,7 @@ static void mndTransPublishStreamBeforeRsp(SSdb *pSdb, STrans *pTrans) {
 }
 
 static int32_t mndTransActionInsert(SSdb *pSdb, STrans *pTrans) {
-  mInfo("trans:%d, perform insert action, row:%p stage:%s, callfunc:1, startFunc:%d", pTrans->id, pTrans,
+  mDebug("trans:%d, perform insert action, row:%p stage:%s, callfunc:1, startFunc:%d", pTrans->id, pTrans,
         mndTransStr(pTrans->stage), pTrans->startFunc);
 
   (void)taosThreadMutexInit(&pTrans->mutex, NULL);
@@ -945,7 +945,7 @@ void mndTransFreeDecoded(SSdbRow *pRow) {
 }
 
 static int32_t mndTransDelete(SSdb *pSdb, STrans *pTrans, bool callFunc) {
-  mInfo("trans:%d, perform delete action, row:%p stage:%s callfunc:%d, stopFunc:%d", pTrans->id, pTrans,
+  mDebug("trans:%d, perform delete action, row:%p stage:%s callfunc:%d, stopFunc:%d", pTrans->id, pTrans,
         mndTransStr(pTrans->stage), callFunc, pTrans->stopFunc);
 
   if (pTrans->stopFunc > 0 && callFunc && !mndTransIsStreamStopCallback(pTrans->stopFunc)) {
@@ -987,7 +987,7 @@ static void mndTransUpdateActions(SArray *pOldArray, SArray *pNewArray) {
 }
 
 static int32_t mndTransActionUpdate(SSdb *pSdb, STrans *pOld, STrans *pNew) {
-  mInfo("trans:%d, perform update action, old row:%p stage:%s create:%" PRId64 ", new row:%p stage:%s create:%" PRId64,
+  mDebug("trans:%d, perform update action, old row:%p stage:%s create:%" PRId64 ", new row:%p stage:%s create:%" PRId64,
         pOld->id, pOld, mndTransStr(pOld->stage), pOld->createdTime, pNew, mndTransStr(pNew->stage), pNew->createdTime);
 
   if (pOld->createdTime != pNew->createdTime) {
@@ -1052,7 +1052,7 @@ STrans *mndAcquireTrans(SMnode *pMnode, int32_t transId) {
 
 void mndReleaseTrans(SMnode *pMnode, STrans *pTrans) {
   SSdb *pSdb = pMnode->pSdb;
-  if (pTrans != NULL) mInfo("vgId:1, trans:%d, release transaction", pTrans->id);
+  if (pTrans != NULL) mDebug("vgId:1, trans:%d, release transaction", pTrans->id);
   sdbRelease(pSdb, pTrans);
 }
 
@@ -1171,7 +1171,7 @@ static int32_t mndTransAddActionToGroup(STrans *pTrans, STransAction *pAction) {
     }
   }
   if (redoAction != NULL) {
-    mInfo("trans:%d, append action into group %d, msgType:%s", pTrans->id, pAction->groupId,
+    mDebug("trans:%d, append action into group %d, msgType:%s", pTrans->id, pAction->groupId,
           TMSG_INFO(pAction->msgType));
     void *ptr = taosArrayPush(*redoAction, &pAction);
     if (ptr == NULL) {
@@ -1289,7 +1289,7 @@ int32_t mndSetRpcInfoForDbTrans(SMnode *pMnode, SRpcMsg *pMsg, EOperType oper, c
 
     if (pTrans->oper == oper) {
       if (taosStrcasecmp(dbname, pTrans->dbname) == 0) {
-        mInfo("trans:%d, db:%s oper:%d matched with input", pTrans->id, dbname, oper);
+        mDebug("trans:%d, db:%s oper:%d matched with input", pTrans->id, dbname, oper);
         taosWLockLatch(&pTrans->lockRpcArray);
         if (pTrans->pRpcArray == NULL) {
           pTrans->pRpcArray = taosArrayInit(4, sizeof(SRpcHandleInfo));
@@ -1646,39 +1646,39 @@ int32_t mndTransPrepareWithSyncStatus(SMnode *pMnode, STrans *pTrans, bool *pSyn
     TAOS_CHECK_RETURN(TSDB_CODE_INVALID_PARA);
   }
 
-  mInfo("trans:%d, action list:", pTrans->id);
+  mDebug("trans:%d, action list:", pTrans->id);
   int32_t index = 0;
   for (int32_t i = 0; i < taosArrayGetSize(pTrans->prepareActions); ++i, ++index) {
     STransAction *pAction = taosArrayGet(pTrans->prepareActions, i);
-    mInfo("trans:%d, action:%d, %s:%d sdbType:%s, sdbStatus:%s", pTrans->id, index, mndTransStr(pAction->stage),
+    mDebug("trans:%d, action:%d, %s:%d sdbType:%s, sdbStatus:%s", pTrans->id, index, mndTransStr(pAction->stage),
           pAction->id, sdbTableName(pAction->pRaw->type), sdbStatusName(pAction->pRaw->status));
   }
 
   for (int32_t i = 0; i < taosArrayGetSize(pTrans->redoActions); ++i, ++index) {
     STransAction *pAction = taosArrayGet(pTrans->redoActions, i);
     if (pAction->actionType == TRANS_ACTION_MSG) {
-      mInfo("trans:%d, action:%d, %s:%d msgType:%s", pTrans->id, index, mndTransStr(pAction->stage), pAction->id,
+      mDebug("trans:%d, action:%d, %s:%d msgType:%s", pTrans->id, index, mndTransStr(pAction->stage), pAction->id,
             TMSG_INFO(pAction->msgType));
       ;
     } else {
-      mInfo("trans:%d, action:%d, %s:%d sdbType:%s, sdbStatus:%s", pTrans->id, index, mndTransStr(pAction->stage),
+      mDebug("trans:%d, action:%d, %s:%d sdbType:%s, sdbStatus:%s", pTrans->id, index, mndTransStr(pAction->stage),
             pAction->id, sdbTableName(pAction->pRaw->type), sdbStatusName(pAction->pRaw->status));
     }
   }
 
   for (int32_t i = 0; i < taosArrayGetSize(pTrans->commitActions); ++i, ++index) {
     STransAction *pAction = taosArrayGet(pTrans->commitActions, i);
-    mInfo("trans:%d, action:%d, %s:%d sdbType:%s, sdbStatus:%s", pTrans->id, index, mndTransStr(pAction->stage), i,
+    mDebug("trans:%d, action:%d, %s:%d sdbType:%s, sdbStatus:%s", pTrans->id, index, mndTransStr(pAction->stage), i,
           sdbTableName(pAction->pRaw->type), sdbStatusName(pAction->pRaw->status));
   }
 
   for (int32_t i = 0; i < taosArrayGetSize(pTrans->undoActions); ++i, ++index) {
     STransAction *pAction = taosArrayGet(pTrans->undoActions, i);
     if (pAction->actionType == TRANS_ACTION_MSG) {
-      mInfo("trans:%d, action:%d, %s:%d msgType:%s", pTrans->id, index, mndTransStr(pAction->stage), pAction->id,
+      mDebug("trans:%d, action:%d, %s:%d msgType:%s", pTrans->id, index, mndTransStr(pAction->stage), pAction->id,
             TMSG_INFO(pAction->msgType));
     } else {
-      mInfo("trans:%d, action:%d, %s:%d sdbType:%s, sdbStatus:%s", pTrans->id, index, mndTransStr(pAction->stage),
+      mDebug("trans:%d, action:%d, %s:%d sdbType:%s, sdbStatus:%s", pTrans->id, index, mndTransStr(pAction->stage),
             pAction->id, sdbTableName(pAction->pRaw->type), sdbStatusName(pAction->pRaw->status));
     }
   }
@@ -1715,7 +1715,7 @@ int32_t mndTransPrepareWithSyncStatus(SMnode *pMnode, STrans *pTrans, bool *pSyn
   pTrans->rpcRsp = NULL;
   pTrans->rpcRspLen = 0;
 
-  mInfo("trans:%d, execute transaction in prepare", pTrans->id);
+  mDebug("trans:%d, execute transaction in prepare", pTrans->id);
   mndTransExecute(pMnode, pNew, false);
   mndReleaseTrans(pMnode, pNew);
   // TDOD change to TAOS_RETURN(code);
@@ -1793,7 +1793,7 @@ static void mndTransSendRpcRsp(SMnode *pMnode, STrans *pTrans) {
           mndTransStr(pTrans->stage), pTrans->failedTimes, code);
   }
 
-  mInfo("vgId:1, trans:%d, start to lock rpc array", pTrans->id);
+  mDebug("vgId:1, trans:%d, start to lock rpc array", pTrans->id);
   taosWLockLatch(&pTrans->lockRpcArray);
   int32_t size = taosArrayGetSize(pTrans->pRpcArray);
   if (size <= 0) {
@@ -1820,7 +1820,7 @@ static void mndTransSendRpcRsp(SMnode *pMnode, STrans *pTrans) {
       SRpcMsg rspMsg = {.code = code, .info = *pInfo};
 
       if (pTrans->originRpcType == TDMT_MND_CREATE_DB) {
-        mInfo("trans:%d, origin msgtype:%s", pTrans->id, TMSG_INFO(pTrans->originRpcType));
+        mDebug("trans:%d, origin msgtype:%s", pTrans->id, TMSG_INFO(pTrans->originRpcType));
 
         // Stamp each newly created vgroup's leader immediately after commit, using the leader dnodeId
         // captured from the alter-confirm responses. This closes the heartbeat-lag window during which
@@ -2047,7 +2047,7 @@ int32_t mndTransProcessRsp(SRpcMsg *pRsp) {
     mInfo("trans:%d, invalid action, index:%d, code:0x%x", transId, action, pRsp->code);
   }
 
-  mInfo("trans:%d, execute transaction in process response", pTrans->id);
+  mDebug("trans:%d, execute transaction in process response", pTrans->id);
   mndTransExecute(pMnode, pTrans, true);
 
 _OVER:
@@ -2127,7 +2127,7 @@ static int32_t mndTransWriteSingleLog(SMnode *pMnode, STrans *pTrans, STransActi
     pAction->rawWritten = true;
     pAction->errCode = 0;
     code = 0;
-    mInfo("trans:%d, %s:%d write to sdb, type:%s status:%s", pTrans->id, mndTransStr(pAction->stage), pAction->id,
+    mDebug("trans:%d, %s:%d write to sdb, type:%s status:%s", pTrans->id, mndTransStr(pAction->stage), pAction->id,
           sdbTableName(pAction->pRaw->type), sdbStatusName(pAction->pRaw->status));
 
     mndSetTransLastAction(pTrans, pAction);
@@ -2252,7 +2252,7 @@ static int32_t mndTransExecNullMsg(SMnode *pMnode, STrans *pTrans, STransAction 
   if (!topHalf) return TSDB_CODE_MND_TRANS_CTX_SWITCH;
   pAction->rawWritten = 0;
   pAction->errCode = 0;
-  mInfo("trans:%d, %s:%d confirm action executed", pTrans->id, mndTransStr(pAction->stage), pAction->id);
+  mDebug("trans:%d, %s:%d confirm action executed", pTrans->id, mndTransStr(pAction->stage), pAction->id);
 
   mndSetTransLastAction(pTrans, pAction);
   return 0;
@@ -2315,7 +2315,7 @@ static int32_t mndTransExecuteActions(SMnode *pMnode, STrans *pTrans, SArray *pA
 
   if (numOfExecuted == numOfActions) {
     if (errCode == 0) {
-      mInfo("trans:%d, all %d actions execute successfully", pTrans->id, numOfActions);
+      mDebug("trans:%d, all %d actions execute successfully", pTrans->id, numOfActions);
       return 0;
     } else {
       mError("trans:%d, all %d actions executed, code:0x%x", pTrans->id, numOfActions, errCode & 0XFFFF);
@@ -2324,7 +2324,7 @@ static int32_t mndTransExecuteActions(SMnode *pMnode, STrans *pTrans, SArray *pA
       return errCode;
     }
   } else {
-    mInfo("trans:%d, %d of %d actions executed", pTrans->id, numOfExecuted, numOfActions);
+    mDebug("trans:%d, %d of %d actions executed", pTrans->id, numOfExecuted, numOfActions);
 
     for (int32_t action = 0; action < numOfActions; ++action) {
       STransAction *pAction = taosArrayGet(pArray, action);
@@ -2386,7 +2386,7 @@ static int32_t mndTransExecuteActionsSerial(SMnode *pMnode, STrans *pTrans, SArr
     return code;
   }
 
-  mInfo("trans:%d, execute %d actions serial, begin at action:%d, stage:%s", pTrans->id, numOfActions,
+  mDebug("trans:%d, execute %d actions serial, begin at action:%d, stage:%s", pTrans->id, numOfActions,
         pTrans->actionPos, mndTransStr(pTrans->stage));
 
   for (int32_t action = pTrans->actionPos; action < numOfActions; ++action) {
@@ -2397,7 +2397,7 @@ static int32_t mndTransExecuteActionsSerial(SMnode *pMnode, STrans *pTrans, SArr
       break;
     }
 
-    mInfo("trans:%d, current action:%d, stage:%s, actionType(1:msg,2:log):%d, msgSent:%d, msgReceived:%d", pTrans->id,
+    mDebug("trans:%d, current action:%d, stage:%s, actionType(1:msg,2:log):%d, msgSent:%d, msgReceived:%d", pTrans->id,
           pTrans->actionPos, mndTransStr(pAction->stage), pAction->actionType, pAction->msgSent, pAction->msgReceived);
 
     code = mndTransExecSingleAction(pMnode, pTrans, pAction, topHalf, false);
@@ -2409,7 +2409,7 @@ static int32_t mndTransExecuteActionsSerial(SMnode *pMnode, STrans *pTrans, SArr
             code = pAction->errCode;
             reset = true;
           } else {
-            mInfo("trans:%d, %s:%d execute successfully", pTrans->id, mndTransStr(pAction->stage), pAction->id);
+            mDebug("trans:%d, %s:%d execute successfully", pTrans->id, mndTransStr(pAction->stage), pAction->id);
           }
         } else {
           int64_t timestamp = taosGetTimestampMs();
@@ -2463,7 +2463,7 @@ static int32_t mndTransExecuteActionsSerial(SMnode *pMnode, STrans *pTrans, SArr
     if (code == 0) {
       pTrans->code = 0;
       pTrans->actionPos++;
-      mInfo("trans:%d, %s:%d is executed and need sync to other mnodes", pTrans->id, mndTransStr(pAction->stage),
+      mDebug("trans:%d, %s:%d is executed and need sync to other mnodes", pTrans->id, mndTransStr(pAction->stage),
             pAction->id);
       (void)taosThreadMutexUnlock(&pTrans->mutex);
       code = mndTransSync(pMnode, pTrans, NULL);
@@ -2476,7 +2476,7 @@ static int32_t mndTransExecuteActionsSerial(SMnode *pMnode, STrans *pTrans, SArr
         break;
       }
     } else if (code == TSDB_CODE_ACTION_IN_PROGRESS) {
-      mInfo("trans:%d, %s:%d is in progress and wait it finish", pTrans->id, mndTransStr(pAction->stage), pAction->id);
+      mDebug("trans:%d, %s:%d is in progress and wait it finish", pTrans->id, mndTransStr(pAction->stage), pAction->id);
       break;
     } else if (code == pAction->retryCode || code == TSDB_CODE_SYN_PROPOSE_NOT_READY ||
                code == TSDB_CODE_SYN_RESTORING || code == TSDB_CODE_SYN_NOT_LEADER) {
@@ -2518,7 +2518,7 @@ static int32_t mndTransExecuteActionsSerialGroup(SMnode *pMnode, STrans *pTrans,
   }
 
   if (*actionPos >= numOfActions) {
-    mInfo("trans:%d, this serial group is finished, actionPos:%d >= numOfActions:%d at group %d", pTrans->id,
+    mDebug("trans:%d, this serial group is finished, actionPos:%d >= numOfActions:%d at group %d", pTrans->id,
           *actionPos, numOfActions, groupId);
     return TSDB_CODE_MND_TRANS_GROUP_FINISHED;
   }
@@ -2537,7 +2537,7 @@ static int32_t mndTransExecuteActionsSerialGroup(SMnode *pMnode, STrans *pTrans,
       break;
     }
 
-    mInfo(
+    mDebug(
         "trans:%d, %s:%d (%d/%d at group %d) begin to execute, current state(actionType(1:msg,2:log):%d, "
         "msgSent:%d, msgReceived:%d), transaction(action pos:%d)",
         pTrans->id, mndTransStr(pTrans->stage), pAction->id, action, numOfActions, groupId, pAction->actionType,
@@ -2551,7 +2551,7 @@ static int32_t mndTransExecuteActionsSerialGroup(SMnode *pMnode, STrans *pTrans,
             code = pAction->errCode;
             mndTransResetAction(pMnode, pTrans, pAction);
           } else {
-            mInfo("trans:%d, %s:%d (%d/%d at group %d) successfully executed", pTrans->id, mndTransStr(pAction->stage),
+            mDebug("trans:%d, %s:%d (%d/%d at group %d) successfully executed", pTrans->id, mndTransStr(pAction->stage),
                   pAction->id, action, numOfActions, groupId);
           }
         } else {
@@ -2560,7 +2560,7 @@ static int32_t mndTransExecuteActionsSerialGroup(SMnode *pMnode, STrans *pTrans,
         int8_t *msgSent = taosHashGet(pHash, &pAction->id, sizeof(int32_t));
         if (msgSent != NULL) {
           *msgSent = pAction->msgSent;
-          mInfo("trans:%d, action:%d, set tmp msgSent:%d", pTrans->id, pAction->id, pAction->msgSent);
+          mDebug("trans:%d, action:%d, set tmp msgSent:%d", pTrans->id, pAction->id, pAction->msgSent);
         } else {
           mWarn("trans:%d, action:%d, failed set tmp msgSent:%d", pTrans->id, pAction->id, pAction->msgSent);
         }
@@ -2607,18 +2607,18 @@ static int32_t mndTransExecuteActionsSerialGroup(SMnode *pMnode, STrans *pTrans,
       pTrans->code = 0;
       pTrans->actionPos++;
       (*actionPos)++;
-      mInfo("trans:%d, %s:%d is finished and need sync to other mnodes", pTrans->id, mndTransStr(pAction->stage),
+      mDebug("trans:%d, %s:%d is finished and need sync to other mnodes", pTrans->id, mndTransStr(pAction->stage),
             pAction->id);
       (void)taosThreadMutexUnlock(&pTrans->mutex);
       code = mndTransSync(pMnode, pTrans, NULL);
       (void)taosThreadMutexLock(&pTrans->mutex);
-      mInfo("trans:%d, try to reset all action msgSent except:%d", pTrans->id, pAction->id);
+      mDebug("trans:%d, try to reset all action msgSent except:%d", pTrans->id, pAction->id);
       for (int32_t i = 0; i < taosArrayGetSize(pTrans->redoActions); ++i) {
         STransAction *pTmpAction = taosArrayGet(pTrans->redoActions, i);
         int8_t       *msgSent = taosHashGet(pHash, &pTmpAction->id, sizeof(int32_t));
         if (pTmpAction->id != pAction->id && pTmpAction->msgSent != *msgSent) {
           pTmpAction->msgSent = *msgSent;
-          mInfo("trans:%d, action:%d, reset msgSent:%d", pTrans->id, pTmpAction->id, *msgSent);
+          mDebug("trans:%d, action:%d, reset msgSent:%d", pTrans->id, pTmpAction->id, *msgSent);
         }
       }
       if (code != 0) {
@@ -2630,7 +2630,7 @@ static int32_t mndTransExecuteActionsSerialGroup(SMnode *pMnode, STrans *pTrans,
         break;
       }
     } else if (code == TSDB_CODE_ACTION_IN_PROGRESS) {
-      mInfo("trans:%d, %s:%d is executed and still in progress and wait it finish", pTrans->id,
+      mDebug("trans:%d, %s:%d is executed and still in progress and wait it finish", pTrans->id,
             mndTransStr(pAction->stage), pAction->id);
       break;
     } else if (code == pAction->retryCode || code == TSDB_CODE_SYN_PROPOSE_NOT_READY ||
@@ -2711,7 +2711,7 @@ static int32_t mndTransExecuteRedoActionGroup(SMnode *pMnode, STrans *pTrans, bo
     //       activeCount);
   }
 
-  mInfo("trans:%d, redo action group begin to execute, total group count:%d, group parallel limit:%d, active groups:%d",
+  mDebug("trans:%d, redo action group begin to execute, total group count:%d, group parallel limit:%d, active groups:%d",
         pTrans->id, groupCount, parallelNum, activeCount);
   void   *pIter = taosHashIterate(pTrans->redoGroupActions, NULL);
   int32_t currentGroup = 1;
@@ -2736,13 +2736,13 @@ static int32_t mndTransExecuteRedoActionGroup(SMnode *pMnode, STrans *pTrans, bo
             continue;
           }
           // About to start a new group, count it as active
-          mInfo("trans:%d, About to start a new group, activeCount:%d", pTrans->id, activeCount);
+          mDebug("trans:%d, About to start a new group, activeCount:%d", pTrans->id, activeCount);
           activeCount++;
         }
       }
     }
 
-    mInfo("trans:%d, group:%d/%d(%d) begin to execute, current group(action count:%d) transaction(action pos:%d)",
+    mDebug("trans:%d, group:%d/%d(%d) begin to execute, current group(action count:%d) transaction(action pos:%d)",
           pTrans->id, currentGroup, groupCount, *key, actionCount, pTrans->actionPos);
     code = mndTransExecuteActionsSerialGroup(pMnode, pTrans, *redoActions, topHalf, *key, currentGroup, groupCount,
                                              notSend, pHash);
@@ -2750,10 +2750,10 @@ static int32_t mndTransExecuteRedoActionGroup(SMnode *pMnode, STrans *pTrans, bo
       mInfo("trans:%d, group:%d/%d(%d) not able to execute, code:%s", pTrans->id, currentGroup, groupCount, *key,
             tstrerror(code));
     } else if (code == TSDB_CODE_ACTION_IN_PROGRESS) {
-      mInfo("trans:%d, group:%d/%d(%d) is executed and still in progress", pTrans->id, currentGroup, groupCount, *key);
+      mDebug("trans:%d, group:%d/%d(%d) is executed and still in progress", pTrans->id, currentGroup, groupCount, *key);
     } else if (code == TSDB_CODE_MND_TRANS_GROUP_FINISHED) {
       successCount++;
-      mInfo("trans:%d, group:%d/%d(%d) is finished, successCount:%d, activeCount:%d", pTrans->id, currentGroup,
+      mDebug("trans:%d, group:%d/%d(%d) is finished, successCount:%d, activeCount:%d", pTrans->id, currentGroup,
             groupCount, *key, successCount, activeCount);
       // if (parallelNum > 0 && activeCount > 0) activeCount--;
     } else if (code != 0) {
@@ -2791,7 +2791,7 @@ static int32_t mndTransExecuteRedoActionGroup(SMnode *pMnode, STrans *pTrans, bo
         }
         pCountIter = taosHashIterate(pTrans->redoGroupActions, pCountIter);
       }
-      mInfo("trans:%d, group parallel limit:%d, active groups:%d", pTrans->id, parallelNum, activeCount);
+      mDebug("trans:%d, group parallel limit:%d, active groups:%d", pTrans->id, parallelNum, activeCount);
     }
   }
 
@@ -2800,7 +2800,7 @@ static int32_t mndTransExecuteRedoActionGroup(SMnode *pMnode, STrans *pTrans, bo
   if (successCount == groupCount) {
     total_code = 0;
   } else {
-    mInfo("trans:%d, redo action group is executed, %d of %d groups are executed", pTrans->id, successCount, groupCount);
+    mDebug("trans:%d, redo action group is executed, %d of %d groups are executed", pTrans->id, successCount, groupCount);
   }
 
   return total_code;
@@ -2852,7 +2852,7 @@ bool mndTransPerformPrepareStage(SMnode *pMnode, STrans *pTrans, bool topHalf) {
   int32_t numOfActions = taosArrayGetSize(pTrans->prepareActions);
   if (numOfActions == 0) goto _OVER;
 
-  mInfo("trans:%d, execute %d prepare actions.", pTrans->id, numOfActions);
+  mDebug("trans:%d, execute %d prepare actions.", pTrans->id, numOfActions);
 
   for (int32_t action = 0; action < numOfActions; ++action) {
     STransAction *pAction = taosArrayGet(pTrans->prepareActions, action);
@@ -3093,7 +3093,7 @@ void mndTransExecuteImp(SMnode *pMnode, STrans *pTrans, bool topHalf, bool notSe
   bool continueExec = true;
 
   while (continueExec) {
-    mInfo("trans:%d, continue to execute stage:%s in %s, createTime:%" PRId64, pTrans->id,
+    mDebug("trans:%d, continue to execute stage:%s in %s, createTime:%" PRId64, pTrans->id,
           mndTransStr(pTrans->stage), mndStrExecutionContext(topHalf), pTrans->createdTime);
     pTrans->lastExecTime = taosGetTimestampMs();
     switch (pTrans->stage) {
@@ -3259,7 +3259,7 @@ void mndTransPullup(SMnode *pMnode) {
     int32_t *pTransId = taosArrayGet(pArray, i);
     STrans  *pTrans = mndAcquireTrans(pMnode, *pTransId);
     if (pTrans != NULL) {
-      mInfo("trans:%d, execute transaction in trans pullup", pTrans->id);
+      mDebug("trans:%d, execute transaction in trans pullup", pTrans->id);
       mndTransExecute(pMnode, pTrans, false);
     }
     mndReleaseTrans(pMnode, pTrans);
@@ -3708,7 +3708,7 @@ typedef struct STransDetailIter {
 static void mndTransShowActions(SSdb *pSdb, STransDetailIter *pShowIter, SShowObj *pShow, SSDataBlock *pBlock,
                                 int32_t rows, int32_t *numOfRows, SArray *pActions, int32_t end, int32_t start) {
   int32_t actionNum = taosArrayGetSize(pActions);
-  mInfo("stage:%s, Actions num:%d", mndTransStr(pShowIter->stage), actionNum);
+  mDebug("stage:%s, Actions num:%d", mndTransStr(pShowIter->stage), actionNum);
 
   for (int32_t i = start; i < actionNum; ++i) {
     // FIX (entry 191): fetch the action from the same stage-selected array `pActions`
@@ -3747,7 +3747,7 @@ static int32_t mndRetrieveTransDetail(SRpcMsg *pReq, SShowObj *pShow, SSDataBloc
   int32_t code = 0;
   int32_t lino = 0;
 
-  mInfo("start to mndRetrieveTransDetail, rows:%d, pShow->numOfRows:%d, pShow->pIter:%p", rows, pShow->numOfRows,
+  mDebug("start to mndRetrieveTransDetail, rows:%d, pShow->numOfRows:%d, pShow->pIter:%p", rows, pShow->numOfRows,
         pShow->pIter);
 
   if (pShow->pIter == NULL) {
@@ -3766,7 +3766,7 @@ static int32_t mndRetrieveTransDetail(SRpcMsg *pReq, SShowObj *pShow, SSDataBloc
       pShowIter->pIter = sdbFetch(pSdb, SDB_TRANS, pShowIter->pIter, (void **)&(pShowIter->pTrans));
       mDebug("retrieve trans detail from fetch, pShow->pIter:%p, pTrans:%p", pShowIter->pIter, pShowIter->pTrans);
       if (pShowIter->pIter == NULL) break;
-      mInfo("retrieve trans detail from fetch, id:%d, trans stage:%d, IterNum:%d", pShowIter->pTrans->id,
+      mDebug("retrieve trans detail from fetch, id:%d, trans stage:%d, IterNum:%d", pShowIter->pTrans->id,
             pShowIter->pTrans->stage, pShowIter->num);
 
       SArray *pActions = mndTransGetAction(pShowIter->pTrans, pShowIter->pTrans->stage);
@@ -3774,7 +3774,7 @@ static int32_t mndRetrieveTransDetail(SRpcMsg *pReq, SShowObj *pShow, SSDataBloc
       mndTransShowActions(pSdb, pShowIter, pShow, pBlock, rows, &numOfRows, pActions, taosArrayGetSize(pActions), 0);
       break;
     } else {
-      mInfo("retrieve trans detail from iter, id:%d, iterStage:%d, IterNum:%d", pShowIter->pTrans->id, pShowIter->stage,
+      mDebug("retrieve trans detail from iter, id:%d, iterStage:%d, IterNum:%d", pShowIter->pTrans->id, pShowIter->stage,
             pShowIter->num);
       SArray *pActions = mndTransGetAction(pShowIter->pTrans, pShowIter->stage);
 
@@ -3790,7 +3790,7 @@ _OVER:
   if (code != 0) {
     mError("failed to retrieve at line:%d, since %s", lino, tstrerror(code));
   } else {
-    mInfo("retrieve trans detail, numOfRows:%d, pShow->numOfRows:%d", numOfRows, pShow->numOfRows)
+    mDebug("retrieve trans detail, numOfRows:%d, pShow->numOfRows:%d", numOfRows, pShow->numOfRows)
   }
   if (numOfRows == 0) {
     taosMemoryFree(pShow->pIter);

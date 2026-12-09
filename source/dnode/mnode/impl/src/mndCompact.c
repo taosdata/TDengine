@@ -384,7 +384,7 @@ static void *mndBuildKillCompactReq(SMnode *pMnode, SVgObj *pVgroup, int32_t *pC
   req.dnodeId = dnodeid;
   terrno = 0;
 
-  mInfo("vgId:%d, build compact vnode config req", pVgroup->vgId);
+  mDebug("vgId:%d, build compact vnode config req", pVgroup->vgId);
   int32_t contLen = tSerializeSVKillCompactReq(NULL, 0, &req);
   if (contLen < 0) {
     terrno = TSDB_CODE_OUT_OF_MEMORY;
@@ -864,7 +864,7 @@ static int32_t mndSaveCompactProgress(SMnode *pMnode, int32_t compactId) {
     if (terrno != 0) code = terrno;
     TAOS_RETURN(code);
   }
-  mInfo("compact:%d, trans:%d, used to update compact progress.", compactId, pTrans->id);
+  mDebug("compact:%d, trans:%d, used to update compact progress.", compactId, pTrans->id);
 
   mndTransSetDbName(pTrans, dbname, NULL);
 
@@ -974,7 +974,7 @@ static int32_t mndSaveCompactProgress(SMnode *pMnode, int32_t compactId) {
           mndTransDrop(pTrans);
           TAOS_RETURN(code);
         }
-        mInfo("compact:%d, add drop compactdetail action", pDetail->compactDetailId);
+        mDebug("compact:%d, add drop compactdetail action", pDetail->compactDetailId);
       }
 
       sdbRelease(pMnode->pSdb, pDetail);
@@ -1036,11 +1036,11 @@ static void mndCompactPullup(SMnode *pMnode) {
   }
 
   for (int32_t i = 0; i < taosArrayGetSize(pArray); ++i) {
-    mInfo("begin to pull up");
+    mDebug("begin to pull up");
     int32_t     *pCompactId = taosArrayGet(pArray, i);
     SCompactObj *pCompact = mndAcquireCompact(pMnode, *pCompactId);
     if (pCompact != NULL) {
-      mInfo("compact:%d, begin to pull up", pCompact->compactId);
+      mDebug("compact:%d, begin to pull up", pCompact->compactId);
       mndCompactSendProgressReq(pMnode, pCompact);
       if ((code = mndSaveCompactProgress(pMnode, pCompact->compactId)) != 0) {
         mError("compact:%d, failed to save compact progress since %s", pCompact->compactId, tstrerror(code));

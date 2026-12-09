@@ -119,6 +119,17 @@ void setTaskStatus(SExecTaskInfo* pTaskInfo, int8_t status) {
 }
 
 
+void resetStreamScanScalarCache(STaskSubJobCtx* ctx, const SReadHandle* handle) {
+  if (ctx == NULL || !ctx->isStream) return;
+
+  // A Reader reset starts a new scan, even when recalculating the same table and window.
+  // Continuation fetches keep the task and do not reset it.
+  taosArrayDestroyP(ctx->subResCache, (FDelete)nodesDestroyNode);
+  ctx->subResCache = NULL;
+  const SStreamRuntimeInfo* rt = handle ? handle->streamRtInfo : NULL;
+  ctx->cacheStreamScalars = rt && handle->uid != 0 && !rt->funcInfo.isMultiGroupCalc && !rt->funcInfo.withExternalWindow;
+}
+
 int32_t initTaskSubJobCtx(SExecTaskInfo* pTaskInfo, SArray** subEndPoints, SReadHandle* readHandle) {
   int32_t code = 0, lino = 0;
   int32_t subJobNum = taosArrayGetSize(*subEndPoints);
@@ -149,7 +160,9 @@ int32_t initTaskSubJobCtx(SExecTaskInfo* pTaskInfo, SArray** subEndPoints, SRead
   
   TAOS_CHECK_EXIT(tsem_init(&ctx->ready, 0, 0));
 
-  if (!ctx->isStream) {
+  if (ctx->isStream) {
+    resetStreamScanScalarCache(ctx, readHandle);
+  } else {
     ctx->subResCache = taosArrayInit_s(POINTER_BYTES, subJobNum);
     TSDB_CHECK_NULL(ctx->subResCache, code, lino, _exit, terrno);
   }

@@ -1,6 +1,6 @@
 ---
 title: 常见问题（FAQ）
-sidebar_label: 常见问题（FAQ）
+sidebar_label: 常见问题
 toc_max_heading_level: 4
 ---
 
@@ -66,3 +66,4 @@ build: linux-x86_64 2026-07-31 10:24:41 +08:00
 - [部署与授权](./01-deploy-and-activate.md)
 - [配额与槽位](./02-quota-and-slots.md)
 - [用量查看与可用性](./03-usage-and-availability.md)
+- [测点统计范围](./04-timeseries.md)

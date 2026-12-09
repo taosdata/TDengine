@@ -82,7 +82,7 @@ void tsdbRemoveRetentionMonitorTask(STsdb *tsdb, SVATaskID *taskId) {
   for (int32_t i = 0; i < TARRAY2_SIZE(&tsdb->pRetentionMonitor->stateArr); i++) {
     SRetentionState *state = TARRAY2_GET_PTR(&tsdb->pRetentionMonitor->stateArr, i);
     if (state->taskId.async == taskId->async && state->taskId.id == taskId->id) {
-      tsdbInfo("vid:%d, fid:%d, taskId:%" PRId64 " is removed from retention monitor, number of tasks:%d",
+      tsdbDebug("vid:%d, fid:%d, taskId:%" PRId64 " is removed from retention monitor, number of tasks:%d",
                TD_VID(tsdb->pVnode), state->fid, taskId->id, TARRAY2_SIZE(&tsdb->pRetentionMonitor->stateArr));
       tsdb->pRetentionMonitor->finishedSize += state->fileSize;
       tsdb->pRetentionMonitor->lastUpdateFinishedSizeTime = taosGetTimestampSec();

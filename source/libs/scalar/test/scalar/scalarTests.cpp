@@ -24,6 +24,7 @@
 
 #include <gtest/gtest.h>
 #include <iostream>
+#include <limits>
 #include <memory>
 
 #pragma GCC diagnostic push
@@ -5211,6 +5212,256 @@ TEST(ScalarFunctionTest, lowerFunction_reassigned_varchar_column) {
     ASSERT_EQ(varDataLen(output), sizeof(text) - 1);
     ASSERT_EQ(memcmp(varDataVal(output), "abcd", sizeof(text) - 1), 0);
   }
+
+  scltDestroyDataBlock(pInput);
+  scltDestroyDataBlock(pOutput);
+}
+
+TEST(ScalarFunctionTest, hexFunction_bytes_and_null) {
+  const int32_t rowNum = 3;
+  SScalarParam *pInput = NULL;
+  SScalarParam *pOutput = NULL;
+  char          text[VARSTR_HEADER_SIZE + 3] = {0};
+  char          empty[VARSTR_HEADER_SIZE] = {0};
+
+  varDataSetLen(text, 3);
+  (void)memcpy(varDataVal(text), "abc", 3);
+  varDataSetLen(empty, 0);
+
+  ASSERT_EQ(scltMakeDataBlock(&pInput, TSDB_DATA_TYPE_VARCHAR, NULL, rowNum, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeDataBlock(&pOutput, TSDB_DATA_TYPE_VARCHAR, NULL, rowNum, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataSetVal(pInput->columnData, 0, text, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataSetVal(pInput->columnData, 1, empty, false), TSDB_CODE_SUCCESS);
+  colDataSetNULL(pInput->columnData, 2);
+  ASSERT_TRUE(colDataIsNull_s(pInput->columnData, 2));
+
+  ASSERT_EQ(hexFunction(pInput, 1, pOutput), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(pOutput->numOfRows, rowNum);
+
+  const char *row0 = colDataGetData(pOutput->columnData, 0);
+  ASSERT_EQ(varDataLen(row0), 6);
+  ASSERT_EQ(memcmp(varDataVal(row0), "616263", 6), 0);
+  const char *row1 = colDataGetData(pOutput->columnData, 1);
+  ASSERT_EQ(varDataLen(row1), 0);
+  ASSERT_TRUE(colDataIsNull_s(pOutput->columnData, 2));
+
+  scltDestroyDataBlock(pInput);
+  scltDestroyDataBlock(pOutput);
+}
+
+TEST(ScalarFunctionTest, hexFunction_numeric_twos_complement) {
+  SScalarParam *pInput = NULL;
+  SScalarParam *pOutput = NULL;
+  int64_t       value = -1;
+
+  ASSERT_EQ(scltMakeDataBlock(&pInput, TSDB_DATA_TYPE_BIGINT, &value, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeDataBlock(&pOutput, TSDB_DATA_TYPE_VARCHAR, NULL, 1, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(hexFunction(pInput, 1, pOutput), TSDB_CODE_SUCCESS);
+
+  const char *row0 = colDataGetData(pOutput->columnData, 0);
+  ASSERT_EQ(varDataLen(row0), 16);
+  ASSERT_EQ(memcmp(varDataVal(row0), "FFFFFFFFFFFFFFFF", 16), 0);
+
+  scltDestroyDataBlock(pInput);
+  scltDestroyDataBlock(pOutput);
+}
+
+TEST(ScalarFunctionTest, hexFunction_numeric_edges_and_rounding) {
+  SScalarParam *pInput = NULL;
+  SScalarParam *pOutput = NULL;
+
+  /* HEX(0) must keep a single "0" rather than an empty string. */
+  int64_t value = 0;
+  ASSERT_EQ(scltMakeDataBlock(&pInput, TSDB_DATA_TYPE_BIGINT, &value, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeDataBlock(&pOutput, TSDB_DATA_TYPE_VARCHAR, NULL, 1, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(hexFunction(pInput, 1, pOutput), TSDB_CODE_SUCCESS);
+  const char *zero = colDataGetData(pOutput->columnData, 0);
+  ASSERT_EQ(varDataLen(zero), 1);
+  ASSERT_EQ(memcmp(varDataVal(zero), "0", 1), 0);
+  scltDestroyDataBlock(pInput);
+  scltDestroyDataBlock(pOutput);
+
+  /* HEX(255) == "FF". */
+  value = 255;
+  ASSERT_EQ(scltMakeDataBlock(&pInput, TSDB_DATA_TYPE_BIGINT, &value, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeDataBlock(&pOutput, TSDB_DATA_TYPE_VARCHAR, NULL, 1, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(hexFunction(pInput, 1, pOutput), TSDB_CODE_SUCCESS);
+  const char *positive = colDataGetData(pOutput->columnData, 0);
+  ASSERT_EQ(varDataLen(positive), 2);
+  ASSERT_EQ(memcmp(varDataVal(positive), "FF", 2), 0);
+  scltDestroyDataBlock(pInput);
+  scltDestroyDataBlock(pOutput);
+
+  /* BOOL input follows the same numeric path: HEX(TRUE) == "1". */
+  int8_t boolValue = 1;
+  ASSERT_EQ(scltMakeDataBlock(&pInput, TSDB_DATA_TYPE_TINYINT, &boolValue, 1, true), TSDB_CODE_SUCCESS);
+  pInput->columnData->info.type = TSDB_DATA_TYPE_BOOL;
+  ASSERT_EQ(scltMakeDataBlock(&pOutput, TSDB_DATA_TYPE_VARCHAR, NULL, 1, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(hexFunction(pInput, 1, pOutput), TSDB_CODE_SUCCESS);
+  const char *boolHex = colDataGetData(pOutput->columnData, 0);
+  ASSERT_EQ(varDataLen(boolHex), 1);
+  ASSERT_EQ(memcmp(varDataVal(boolHex), "1", 1), 0);
+  scltDestroyDataBlock(pInput);
+  scltDestroyDataBlock(pOutput);
+
+  /* CAST AS SIGNED rounds half away from zero: 1.5 -> 2, -1.5 -> -2. */
+  double doubleValue = 1.5;
+  ASSERT_EQ(scltMakeDataBlock(&pInput, TSDB_DATA_TYPE_DOUBLE, &doubleValue, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeDataBlock(&pOutput, TSDB_DATA_TYPE_VARCHAR, NULL, 1, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(hexFunction(pInput, 1, pOutput), TSDB_CODE_SUCCESS);
+  const char *roundedUp = colDataGetData(pOutput->columnData, 0);
+  ASSERT_EQ(varDataLen(roundedUp), 1);
+  ASSERT_EQ(memcmp(varDataVal(roundedUp), "2", 1), 0);
+  scltDestroyDataBlock(pInput);
+  scltDestroyDataBlock(pOutput);
+
+  doubleValue = -1.5;
+  ASSERT_EQ(scltMakeDataBlock(&pInput, TSDB_DATA_TYPE_DOUBLE, &doubleValue, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeDataBlock(&pOutput, TSDB_DATA_TYPE_VARCHAR, NULL, 1, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(hexFunction(pInput, 1, pOutput), TSDB_CODE_SUCCESS);
+  const char *roundedDown = colDataGetData(pOutput->columnData, 0);
+  ASSERT_EQ(varDataLen(roundedDown), 16);
+  ASSERT_EQ(memcmp(varDataVal(roundedDown), "FFFFFFFFFFFFFFFE", 16), 0);
+  scltDestroyDataBlock(pInput);
+  scltDestroyDataBlock(pOutput);
+}
+
+TEST(ScalarFunctionTest, hexFunction_non_finite_double) {
+  struct Case {
+    double      value;
+    const char *expected;
+  };
+  const Case cases[] = {
+      {std::numeric_limits<double>::infinity(), "7FFFFFFFFFFFFFFF"},
+      {-std::numeric_limits<double>::infinity(), "8000000000000000"},
+      {1e300, "7FFFFFFFFFFFFFFF"},
+      {-1e300, "8000000000000000"},
+  };
+  for (const Case &c : cases) {
+    SCOPED_TRACE(c.expected);
+    SScalarParam *pInput = NULL;
+    SScalarParam *pOutput = NULL;
+    double        value = c.value;
+    ASSERT_EQ(scltMakeDataBlock(&pInput, TSDB_DATA_TYPE_DOUBLE, &value, 1, true), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeDataBlock(&pOutput, TSDB_DATA_TYPE_VARCHAR, NULL, 1, false), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(hexFunction(pInput, 1, pOutput), TSDB_CODE_SUCCESS);
+    const char *row0 = colDataGetData(pOutput->columnData, 0);
+    ASSERT_EQ(varDataLen(row0), 16);
+    EXPECT_EQ(memcmp(varDataVal(row0), c.expected, 16), 0);
+    scltDestroyDataBlock(pInput);
+    scltDestroyDataBlock(pOutput);
+  }
+
+  /* NaN has no BIGINT value, so HEX(NaN) is NULL. */
+  SScalarParam *pInput = NULL;
+  SScalarParam *pOutput = NULL;
+  double        nanValue = std::numeric_limits<double>::quiet_NaN();
+  ASSERT_EQ(scltMakeDataBlock(&pInput, TSDB_DATA_TYPE_DOUBLE, &nanValue, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeDataBlock(&pOutput, TSDB_DATA_TYPE_VARCHAR, NULL, 1, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(hexFunction(pInput, 1, pOutput), TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(colDataIsNull_s(pOutput->columnData, 0));
+  scltDestroyDataBlock(pInput);
+  scltDestroyDataBlock(pOutput);
+}
+
+TEST(ScalarFunctionTest, hexFunction_result_too_long) {
+  const int32_t srcLen = (TSDB_MAX_FIELD_LEN - VARSTR_HEADER_SIZE) / 2 + 1;
+  std::string   value(srcLen, 'A');
+
+  SScalarParam input = {0}, output = {0};
+  scltMakeRawStringParam(&input, TSDB_DATA_TYPE_VARCHAR, value.data(), srcLen);
+  input.columnData->info.bytes = TSDB_MAX_FIELD_LEN;
+  scltMakeRawStringParam(&output, TSDB_DATA_TYPE_VARCHAR, "", 0);
+  output.columnData->info.bytes = TSDB_MAX_FIELD_LEN;
+
+  /* An oversized row becomes NULL; it must not fail the whole query. */
+  EXPECT_EQ(hexFunction(&input, 1, &output), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(output.numOfRows, 1);
+  EXPECT_TRUE(colDataIsNull_s(output.columnData, 0));
+
+  colDataDestroy(input.columnData);
+  taosMemoryFree(input.columnData);
+  colDataDestroy(output.columnData);
+  taosMemoryFree(output.columnData);
+}
+
+TEST(ScalarFunctionTest, hexUnhexNcharInputUsesUtf8) {
+  void *utf8Cxt = taosConvInit("UTF-8");
+  ASSERT_NE(utf8Cxt, nullptr);
+
+  /* HEX(NCHAR '汉') uses UTF-8 bytes E6B189. */
+  const TdUcs4 han = 0x6C49;
+  SScalarParam input = {0}, output = {0};
+  scltMakeRawStringParam(&input, TSDB_DATA_TYPE_NCHAR, &han, sizeof(han));
+  input.charsetCxt = utf8Cxt;
+  scltMakeRawStringParam(&output, TSDB_DATA_TYPE_VARCHAR, "", 0);
+  output.columnData->info.bytes = VARSTR_HEADER_SIZE + 16;
+
+  EXPECT_EQ(hexFunction(&input, 1, &output), TSDB_CODE_SUCCESS);
+  const char *hex = colDataGetData(output.columnData, 0);
+  EXPECT_EQ(varDataLen(hex), 6);
+  EXPECT_EQ(memcmp(varDataVal(hex), "E6B189", 6), 0);
+
+  colDataDestroy(input.columnData);
+  taosMemoryFree(input.columnData);
+  colDataDestroy(output.columnData);
+  taosMemoryFree(output.columnData);
+
+  /* UNHEX(NCHAR '4d') decodes the hex digits after UTF-8 conversion. */
+  const TdUcs4 digits[] = {'4', 'd'};
+  SScalarParam hexInput = {0}, binOutput = {0};
+  scltMakeRawStringParam(&hexInput, TSDB_DATA_TYPE_NCHAR, digits, sizeof(digits));
+  hexInput.charsetCxt = utf8Cxt;
+  scltMakeRawStringParam(&binOutput, TSDB_DATA_TYPE_VARBINARY, "", 0);
+  binOutput.columnData->info.bytes = VARSTR_HEADER_SIZE + 8;
+
+  EXPECT_EQ(unhexFunction(&hexInput, 1, &binOutput), TSDB_CODE_SUCCESS);
+  const char *decoded = colDataGetData(binOutput.columnData, 0);
+  EXPECT_EQ(varDataLen(decoded), 1);
+  EXPECT_EQ((uint8_t)varDataVal(decoded)[0], 0x4D);
+
+  colDataDestroy(hexInput.columnData);
+  taosMemoryFree(hexInput.columnData);
+  colDataDestroy(binOutput.columnData);
+  taosMemoryFree(binOutput.columnData);
+}
+
+TEST(ScalarFunctionTest, unhexFunction_valid_and_invalid) {
+  const int32_t rowNum = 5;
+  SScalarParam *pInput = NULL;
+  SScalarParam *pOutput = NULL;
+  char          mixed[VARSTR_HEADER_SIZE + 10] = {0};
+  char          odd[VARSTR_HEADER_SIZE + 9] = {0};
+  char          invalid[VARSTR_HEADER_SIZE + 2] = {0};
+  char          halfInvalid[VARSTR_HEADER_SIZE + 2] = {0};
+  char          empty[VARSTR_HEADER_SIZE] = {0};
+
+  varDataSetLen(mixed, 10);
+  (void)memcpy(varDataVal(mixed), "4d7953514C", 10);
+  varDataSetLen(odd, 9);
+  (void)memcpy(varDataVal(odd), "4D7953514", 9);
+  varDataSetLen(invalid, 2);
+  (void)memcpy(varDataVal(invalid), "GG", 2);
+  varDataSetLen(halfInvalid, 2);
+  (void)memcpy(varDataVal(halfInvalid), "4G", 2);
+  varDataSetLen(empty, 0);
+
+  ASSERT_EQ(scltMakeDataBlock(&pInput, TSDB_DATA_TYPE_VARCHAR, NULL, rowNum, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeDataBlock(&pOutput, TSDB_DATA_TYPE_VARBINARY, NULL, rowNum, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataSetVal(pInput->columnData, 0, mixed, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataSetVal(pInput->columnData, 1, odd, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataSetVal(pInput->columnData, 2, invalid, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataSetVal(pInput->columnData, 3, empty, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataSetVal(pInput->columnData, 4, halfInvalid, false), TSDB_CODE_SUCCESS);
+
+  ASSERT_EQ(unhexFunction(pInput, 1, pOutput), TSDB_CODE_SUCCESS);
+  const char *row0 = colDataGetData(pOutput->columnData, 0);
+  ASSERT_EQ(varDataLen(row0), 5);
+  ASSERT_EQ(memcmp(varDataVal(row0), "MySQL", 5), 0);
+  ASSERT_TRUE(colDataIsNull_s(pOutput->columnData, 1));
+  ASSERT_TRUE(colDataIsNull_s(pOutput->columnData, 2));
+  ASSERT_EQ(varDataLen(colDataGetData(pOutput->columnData, 3)), 0);
+  ASSERT_TRUE(colDataIsNull_s(pOutput->columnData, 4));
 
   scltDestroyDataBlock(pInput);
   scltDestroyDataBlock(pOutput);

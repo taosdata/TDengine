@@ -1822,6 +1822,17 @@ TEST(FunctionMgtTest, preservesPreMySqlBitDurationPlanId) {
   }
 }
 
+TEST(FunctionMgtTest, preservesBuiltinFunctionIdsAfterLog2) {
+  ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
+  // fmGetFuncId() returns the index in funcMgtBuiltins[]. New entries must be
+  // appended: inserting log2 between log and pow renumbered every following
+  // function and broke serialized stream plans in parserTest.
+  EXPECT_EQ(fmGetFuncId("log") + 1, fmGetFuncId("pow"));
+  // log2 was added after bit_count, which used to be the last builtin entry.
+  EXPECT_GT(fmGetFuncId("log2"), fmGetFuncId("bit_count"));
+  EXPECT_EQ(FUNCTION_TYPE_LOG2, fmGetFuncTypeFromId(fmGetFuncId("log2")));
+}
+
 TEST(FunctionMgtTest, preservesMySqlDecimalConstantProjection) {
   const int64_t micros = 1709210096123456LL;
   Decimal128 decimal = DEFINE_DECIMAL128(micros, 0);

@@ -677,6 +677,22 @@ LOG(expr1[, expr2])
 
 **使用说明**：只能与普通列，选择（Selection）、投影（Projection）函数一起使用，不能与聚合（Aggregation）函数一起使用。
 
+### LOG2
+
+```sql
+LOG2(expr)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回数值表达式以 2 为底的对数。输入为 2 的整数次幂时返回精确的整数指数，与 MySQL 一致；例如，`LOG2(1024)` 返回 10，`LOG2(536870912)` 返回 29。结果可能与 `LOG(expr, 2)` 存在末位精度差异。输入为 NULL、零或负数时返回 NULL。
+
+**返回结果类型**：`DOUBLE`。
+
+**适用数据类型**：数值类型和 NULL。
+
+**适用于**：表和超级表。
+
 ### LOG10
 
 ```sql
@@ -1513,6 +1529,38 @@ taos> SELECT CONCAT_WS('-', '2026', '04', '22');
 Query OK, 1 row(s) in set
 ```
 
+### EXPORT_SET
+
+```sql
+EXPORT_SET(bits, on, off[, separator[, number_of_bits]])
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：把 `bits` 的每一位展开为可读字符串。第 i 位（从 0 开始，0 为最低位）为 1 时输出 `on`，为 0 时输出 `off`，相邻输出项之间用 `separator` 连接。结果字符串从左到右依次对应从低位到高位，仅检查低 `number_of_bits` 位，最多 64 位。
+
+**版本**：`v3.5.0.0`
+
+**返回结果类型**：`on`、`off`、`separator` 中存在 NCHAR 类型时为 `NCHAR`，否则为 `VARCHAR`。
+
+**适用数据类型**：
+
+- `bits`：整数类型（含有无符号类型）、BOOL、FLOAT、DOUBLE、DECIMAL、VARCHAR、NCHAR、NULL。
+- `on`、`off`：VARCHAR、NCHAR、NULL，可为空串。
+- `separator`：VARCHAR、NCHAR、NULL，可为空串或多字符，默认值为逗号 `,`。
+- `number_of_bits`：整数类型（含有无符号类型）、BOOL、FLOAT、DOUBLE、DECIMAL、VARCHAR、NCHAR、NULL，默认值为 64。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**：
+
+- `bits` 先转换为 64 位整数再按无符号位型解释，负数按 64 位补码处理，例如 `-1` 的低 64 位全为 1。字符串按十进制整数前缀解析，`'5'`、`'5.9'`、`'5abc'` 均得 5，无法解析时得 0；FLOAT、DOUBLE、DECIMAL 先四舍五入到最近的整数（恰好为半值时远离 0）。
+- `number_of_bits` 先转换为 64 位整数，再按无符号 64 位整数解释并裁剪到 64，0 返回空串，1 到 64 按该位数展开，大于 64、负整数（如 `-1`、`-4.9`）均按 64 处理。`number_of_bits` 可以是列或表达式，逐行生效。
+- `on`、`off`、`separator` 可以是空字符串；`on`、`off` 为空串时只输出分隔符，`separator` 为空串时各项直接拼接。
+- 任一参数为 NULL 时结果为 NULL。
+
 ### FIND_IN_SET
 
 ```sql
@@ -2275,6 +2323,81 @@ taos> SELECT FROM_BASE64("SGVsbG8sIHdvcmxkIQ==");
  from_base64("SGVsbG8sIHdvcmxkIQ==") |
 ======================================
  Hello, world!                       |
+Query OK, 1 row(s) in set
+```
+
+#### HEX
+
+```sql
+HEX(N_or_S)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**: 返回数值或字符串参数的十六进制表示。数值参数按 `BIGINT` 解释，结果与 MySQL 的 `CONV(N,10,16)` 一致，负数输出 64 位补码；字符串参数按字节输出两位大写十六进制字符，NCHAR 先转换为 UTF-8 再编码。
+
+**返回结果类型**: VARCHAR
+
+**适用数据类型**
+
+- `N`: 数值类型和 DECIMAL。
+- `S`: VARCHAR、VARBINARY、NCHAR。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 若参数为 NULL，返回 NULL。
+- 空字符串返回空字符串。
+- FLOAT、DOUBLE、DECIMAL 参数先四舍五入（半数远离零）为 `BIGINT`；超出 `BIGINT` 范围的值（包括正负无穷）取 `BIGINT` 的最大值或最小值，NaN 返回 NULL。
+- 字符串参数编码后的结果超过 VARCHAR 最大长度时，该行返回 NULL。
+
+**示例**
+
+```sql
+taos> SELECT HEX(255), HEX(-1), HEX('abc'), HEX('汉'), HEX('');
+ hex(255) | hex(-1)           | hex('abc') | hex('汉') | hex('') |
+==========+====================+============+===========+=========
+ FF       | FFFFFFFFFFFFFFFF | 616263     | E6B189    |         |
+Query OK, 1 row(s) in set
+```
+
+#### UNHEX
+
+```sql
+UNHEX(str)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**: `HEX(str)` 的逆操作。每两位十六进制数字解释为一个字节，返回 VARBINARY，大小写十六进制数字均可。
+
+**返回结果类型**: VARBINARY
+
+**适用数据类型**
+
+- `str`: VARCHAR、VARBINARY、NCHAR。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 若 `str` 为 NULL，返回 NULL。
+- 当 `str` 位数为奇数或包含非十六进制字符时，返回 NULL。
+- 空字符串返回空 VARBINARY 值。
+- `UNHEX()` 不是 `HEX(N)` 的数值逆运算：它把十六进制数字解码为字节序列，不会还原出原来的数值。
+
+**示例**
+
+```sql
+taos> SELECT UNHEX('4D7953514C'), UNHEX('GG'), UNHEX('4D7953514'), UNHEX(HEX('abc'));
+ unhex('4D7953514C') | unhex('GG') | unhex('4D7953514') | unhex(hex('abc')) |
+=====================+=============+====================+====================
+ MySQL               | NULL        | NULL               | abc                |
 Query OK, 1 row(s) in set
 ```
 

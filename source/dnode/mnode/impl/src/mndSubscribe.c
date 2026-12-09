@@ -244,7 +244,7 @@ int32_t mndSchedInitSubEp(SMnode *pMnode, const SMqTopicObj *pTopic, SMqSubscrib
       sdbCancelFetch(pSdb, pIter);
       goto END;
     }
-    mInfo("init subscription %s for topic:%s assign vgId:%d", pSub->key, pTopic->name, vgId);
+    mDebug("init subscription %s for topic:%s assign vgId:%d", pSub->key, pTopic->name, vgId);
     sdbRelease(pSdb, pVgroup);
   }
 
@@ -492,7 +492,7 @@ static int32_t processRemovedConsumers(SMqRebOutputObj *pOutput, SHashObj *pHash
     mError("tmq rebalance sub:%s mq rebalance removedNum:%d does not match the actual:%d", pOutput->pSub->key,
            numOfRemoved, actualRemoved);
   } else {
-    mInfo("tmq rebalance sub:%s removed %d consumers", pOutput->pSub->key, numOfRemoved);
+    mDebug("tmq rebalance sub:%s removed %d consumers", pOutput->pSub->key, numOfRemoved);
   }
 END:
   PRINT_LOG_END
@@ -637,7 +637,7 @@ static int32_t processRemoveAddVgs(SMnode *pMnode, SMqRebOutputObj *pOutput) {
         }
       }
       if (!find) {
-        mInfo("tmq rebalance processRemoveAddVgs old vgId:%d", *pVgIdTmp);
+        mDebug("tmq rebalance processRemoveAddVgs old vgId:%d", *pVgIdTmp);
         taosArrayRemove(pConsumerEp->vgs, j);
         continue;
       }
@@ -647,7 +647,7 @@ static int32_t processRemoveAddVgs(SMnode *pMnode, SMqRebOutputObj *pOutput) {
 
   if (taosArrayGetSize(pOutput->pSub->unassignedVgs) == 0 && taosArrayGetSize(newVgs) != 0) {
     MND_TMQ_NULL_CHECK(taosArrayAddAll(pOutput->pSub->unassignedVgs, newVgs));
-    mInfo("tmq rebalance processRemoveAddVgs add new vg num:%d", (int)taosArrayGetSize(newVgs));
+    mDebug("tmq rebalance processRemoveAddVgs add new vg num:%d", (int)taosArrayGetSize(newVgs));
   }
 
 END:
@@ -659,7 +659,7 @@ END:
     mError("tmq rebalance processRemoveAddVgs failed, code:%d", code);
     return code;
   } else {
-    mInfo("tmq rebalance processRemoveAddVgs completed, total vg num:%d", totalVgNum);
+    mDebug("tmq rebalance processRemoveAddVgs completed, total vg num:%d", totalVgNum);
     return totalVgNum;
   }
 }
@@ -711,7 +711,7 @@ static int32_t processSubOffsetRows(SMnode *pMnode, const SMqRebInputObj *pInput
           d2->offset = d1->offset;
           d2->ever = d1->ever;
           find = true;
-          mInfo("pSub->offsetRows add vgId:%d, after:%" PRId64 ", before:%" PRId64, d2->vgId, d2->rows, d1->rows);
+          mDebug("pSub->offsetRows add vgId:%d, after:%" PRId64 ", before:%" PRId64, d2->vgId, d2->rows, d1->rows);
           break;
         }
       }
@@ -731,7 +731,7 @@ END:
 
 static void printRebalanceLog(SMqRebOutputObj *pOutput) {
   if (pOutput == NULL) return;
-  mInfo("sub:%s mq rebalance calculation completed, re-balanced vg", pOutput->pSub->key);
+  mDebug("sub:%s mq rebalance calculation completed, re-balanced vg", pOutput->pSub->key);
   for (int32_t i = 0; i < taosArrayGetSize(pOutput->rebVgs); i++) {
     SMqRebOutputVg *pOutputRebVg = taosArrayGet(pOutput->rebVgs, i);
     if (pOutputRebVg == NULL) continue;
@@ -770,9 +770,9 @@ static void calcVgroupsCnt(const SMqRebInputObj *pInput, int32_t totalVgNum, con
     *minVgCnt = totalVgNum / numOfFinal;
     *remainderVgCnt = totalVgNum % numOfFinal;
   } else {
-    mInfo("tmq rebalance sub:%s no consumer subscribe this topic", pSubKey);
+    mDebug("tmq rebalance sub:%s no consumer subscribe this topic", pSubKey);
   }
-  mInfo(
+  mDebug(
       "tmq rebalance sub:%s mq rebalance %d vgroups, existed consumers:%d, added:%d, removed:%d, minVg:%d "
       "remainderVg:%d",
       pSubKey, totalVgNum, pInput->oldConsumerNum, numOfAdded, numOfRemoved, *minVgCnt, *remainderVgCnt);
@@ -819,7 +819,7 @@ static int32_t assignVgroups(SMqRebOutputObj *pOutput, SHashObj *pHash, int32_t 
     if (taosArrayGetSize(pConsumerEp->vgs) == minVgCnt) {
       pAssignIter = taosHashIterate(pHash, pAssignIter);
       if (pAssignIter == NULL) {
-        mInfo("tmq rebalance sub:%s assign iter is used up", pOutput->pSub->key);
+        mDebug("tmq rebalance sub:%s assign iter is used up", pOutput->pSub->key);
         break;
       }
 
@@ -1210,17 +1210,17 @@ END:
 
 bool mndRebTryStart() {
   int32_t old = atomic_val_compare_exchange_32(&mqRebInExecCnt, 0, 1);
-  if (old > 0) mInfo("tmq rebalance counter old val:%d", old) return old == 0;
+  if (old > 0) mDebug("tmq rebalance counter old val:%d", old) return old == 0;
 }
 
 void mndRebCntInc() {
   int32_t val = atomic_add_fetch_32(&mqRebInExecCnt, 1);
-  if (val > 0) mInfo("tmq rebalance cnt inc, value:%d", val)
+  if (val > 0) mDebug("tmq rebalance cnt inc, value:%d", val)
 }
 
 void mndRebCntDec() {
   int32_t val = atomic_sub_fetch_32(&mqRebInExecCnt, 1);
-  if (val > 0) mInfo("tmq rebalance cnt sub, value:%d", val)
+  if (val > 0) mDebug("tmq rebalance cnt sub, value:%d", val)
 }
 
 static void clearRebOutput(SMqRebOutputObj *rebOutput) {
@@ -1285,12 +1285,12 @@ static int32_t buildRebOutput(SMnode *pMnode, SMqRebInputObj *rebInput, SMqRebOu
     rebInput->oldConsumerNum = 0;
     MND_TMQ_RETURN_CHECK(mndCreateSubscription(pMnode, pTopic, key, &rebOutput->pSub));
     (void)memcpy(rebOutput->pSub->dbName, pTopic->db, TSDB_DB_FNAME_LEN);
-    mInfo("tmq rebalance sub topic:%s has no consumers sub yet", key);
+    mDebug("tmq rebalance sub topic:%s has no consumers sub yet", key);
   } else {
     MND_TMQ_RETURN_CHECK(tCloneSubscribeObj(pSub, &rebOutput->pSub));
     rebInput->oldConsumerNum = taosHashGetSize(rebOutput->pSub->consumerHash);
 
-    mInfo("tmq rebalance sub topic:%s has %d consumers sub till now", key,
+    mDebug("tmq rebalance sub topic:%s has %d consumers sub till now", key,
           taosHashGetSize(rebOutput->pSub->consumerHash));
   }
 

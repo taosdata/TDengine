@@ -1377,7 +1377,7 @@ static void cliRecvCbSSL(uv_stream_t* handle, ssize_t nread, const uv_buf_t* buf
         }
         // check if auth completed
         if (saslAuthIsInited(conn->saslConn)) {
-          tInfo("%s conn:%p, sasl auth completed", CONN_GET_INST_LABEL(conn), conn);
+          tDebug("%s conn:%p, sasl auth completed", CONN_GET_INST_LABEL(conn), conn);
         }
       }
       return;

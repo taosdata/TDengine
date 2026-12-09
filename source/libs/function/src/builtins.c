@@ -57,6 +57,13 @@ static int32_t invaildFuncParaValueErrMsg(char* pErrBuf, int32_t len, const char
   return buildFuncErrMsg(pErrBuf, len, TSDB_CODE_FUNC_FUNTION_PARA_VALUE, "Invalid parameter value : %s", pFuncName);
 }
 
+#if !defined(TD_ENTERPRISE) && !defined(TD_ASTRA)
+static int32_t enterpriseOnlyFuncErrMsg(char* pErrBuf, int32_t len, const char* pFuncName) {
+  return buildFuncErrMsg(pErrBuf, len, TSDB_CODE_OPS_NOT_SUPPORT,
+                         "%s is only supported in TDengine Enterprise edition", pFuncName);
+}
+#endif
+
 static int32_t validateTimeUnitParam(uint8_t dbPrec, const SValueNode* pVal) {
   if (!IS_DURATION_VAL(pVal->flag)) {
     return TSDB_CODE_FUNC_TIME_UNIT_INVALID;
@@ -1597,6 +1604,40 @@ static int32_t translateBase64From(SFunctionNode* pFunc, char* pErrBuf, int32_t 
   return TSDB_CODE_SUCCESS;
 }
 
+/* HEX(str) needs two output characters per input byte; numeric inputs are
+   formatted as a signed BIGINT, so their textual width is the upper bound. */
+static int32_t translateHex(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
+  FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
+
+  SDataType* pType = getSDataTypeFromNode(nodesListGetNode(pFunc->pParameterList, 0));
+  int32_t    inputBytes = pType->bytes;
+  if (!IS_VAR_DATA_TYPE(pType->type) && pType->type != TSDB_DATA_TYPE_NULL) {
+    inputBytes = TSDB_DECIMAL_MAX_PRECISION + 2;
+  }
+  /* NCHAR holds UCS-4; UTF-8 never needs more bytes per code point than UCS-4. */
+  int64_t outputLength = (int64_t)inputBytes * 2 + VARSTR_HEADER_SIZE;
+  if (outputLength > TSDB_MAX_FIELD_LEN + VARSTR_HEADER_SIZE) {
+    outputLength = TSDB_MAX_FIELD_LEN + VARSTR_HEADER_SIZE;
+  }
+
+  pFunc->node.resType = (SDataType){.bytes = (int32_t)outputLength, .type = TSDB_DATA_TYPE_VARCHAR};
+  return TSDB_CODE_SUCCESS;
+}
+
+/* UNHEX(str) consumes two hex digits per output byte and yields VARBINARY. */
+static int32_t translateUnhex(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
+  FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
+
+  SDataType* pType = getSDataTypeFromNode(nodesListGetNode(pFunc->pParameterList, 0));
+  int32_t    outputLength = pType->bytes / 2 + VARSTR_HEADER_SIZE;
+  if (outputLength > TSDB_MAX_FIELD_LEN + VARSTR_HEADER_SIZE) {
+    outputLength = TSDB_MAX_FIELD_LEN + VARSTR_HEADER_SIZE;
+  }
+
+  pFunc->node.resType = (SDataType){.bytes = outputLength, .type = TSDB_DATA_TYPE_VARBINARY};
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t translateTrimStr(SFunctionNode* pFunc, char* pErrBuf, int32_t len, bool isLtrim) {
   FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
 
@@ -2500,6 +2541,64 @@ static int32_t translateConcatWs(SFunctionNode* pFunc, char* pErrBuf, int32_t le
   return translateConcatImpl(pFunc, pErrBuf, len, 3, 9, true);
 }
 
+static int32_t exportSetParamPayloadBytes(const SDataType* pType, bool resultNchar) {
+  int32_t payload = pType->bytes - VARSTR_HEADER_SIZE;
+  if (payload < 0) {
+    payload = 0;
+  }
+  // A VARCHAR parameter promoted into an NCHAR result occupies up to
+  // TSDB_NCHAR_SIZE bytes per source byte once decoded to UCS-4LE.
+  if (resultNchar && pType->type == TSDB_DATA_TYPE_VARCHAR) {
+    return payload * TSDB_NCHAR_SIZE;
+  }
+  return payload;
+}
+
+static int32_t translateExportSet(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
+  FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
+
+  SNodeList* paramList = pFunc->pParameterList;
+  int32_t    numOfParams = LIST_LENGTH(paramList);
+
+  // Only on/off/separator take part in the result type promotion; bits and
+  // number_of_bits may be NCHAR without changing the result type.
+  uint8_t resultType = TSDB_DATA_TYPE_VARCHAR;
+  for (int32_t i = 1; i < numOfParams && i < 4; ++i) {
+    if (TSDB_DATA_TYPE_NCHAR == getSDataTypeFromNode(nodesListGetNode(paramList, i))->type) {
+      resultType = TSDB_DATA_TYPE_NCHAR;
+    }
+  }
+  bool resultNchar = (TSDB_DATA_TYPE_NCHAR == resultType);
+
+  int32_t onBytes = exportSetParamPayloadBytes(getSDataTypeFromNode(nodesListGetNode(paramList, 1)), resultNchar);
+  int32_t offBytes = exportSetParamPayloadBytes(getSDataTypeFromNode(nodesListGetNode(paramList, 2)), resultNchar);
+  int32_t sepBytes;
+  if (numOfParams >= 4) {
+    sepBytes = exportSetParamPayloadBytes(getSDataTypeFromNode(nodesListGetNode(paramList, 3)), resultNchar);
+  } else {
+    sepBytes = resultNchar ? TSDB_NCHAR_SIZE : 1;  // default separator ','
+  }
+
+  // The widest result checks 64 bits, so reserve for that many items even when
+  // number_of_bits is a constant or a column (see FS 4.4.4 and section 10).
+  int64_t maxItemBytes = TMAX(onBytes, offBytes);
+  int64_t resultPayload = 64 * maxItemBytes + 63 * (int64_t)sepBytes;
+  int64_t resultBytes = VARSTR_HEADER_SIZE + resultPayload;
+
+  int32_t maxResultBytes = TSDB_MAX_FIELD_LEN;
+  if (resultNchar) {
+    maxResultBytes = ((TSDB_MAX_FIELD_LEN - VARSTR_HEADER_SIZE) / TSDB_NCHAR_SIZE) * TSDB_NCHAR_SIZE +
+                     VARSTR_HEADER_SIZE;
+  }
+  resultBytes = TMIN(resultBytes, (int64_t)maxResultBytes);
+  if (resultBytes < VARSTR_HEADER_SIZE) {
+    resultBytes = VARSTR_HEADER_SIZE;
+  }
+
+  pFunc->node.resType = (SDataType){.bytes = (int32_t)resultBytes, .type = resultType};
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t translateGroupConcat(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
   FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
 
@@ -2655,6 +2754,10 @@ static int32_t translateOutAesDe(SFunctionNode* pFunc, char* pErrBuf, int32_t le
 }
 
 static int32_t translateOutSm4(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
+#if !defined(TD_ENTERPRISE) && !defined(TD_ASTRA)
+  return enterpriseOnlyFuncErrMsg(pErrBuf, len, pFunc->functionName);
+#endif
+
   FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
 
   uint8_t orgType = getSDataTypeFromNode(nodesListGetNode(pFunc->pParameterList, 0))->type;
@@ -2668,6 +2771,10 @@ static int32_t translateOutSm4(SFunctionNode* pFunc, char* pErrBuf, int32_t len)
 }
 
 static int32_t translateOutSm4De(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
+#if !defined(TD_ENTERPRISE) && !defined(TD_ASTRA)
+  return enterpriseOnlyFuncErrMsg(pErrBuf, len, pFunc->functionName);
+#endif
+
   FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
 
   uint8_t orgType = getSDataTypeFromNode(nodesListGetNode(pFunc->pParameterList, 0))->type;
@@ -10114,8 +10221,30 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
     .sprocessFunc = bitLengthFunction,
     .finalizeFunc = NULL,
   },
-  // Append new functions: persisted plans store the registry index as funcId.
-  // Keep log10 at the tail so existing function IDs stay stable.
+  // fmGetFuncId() returns the index of this table, so new entries MUST be appended.
+  // Inserting in the middle would renumber every following function and break
+  // serialized plans that store function IDs (e.g. parserTest golden data).
+  {
+    .name = "log2",
+    .type = FUNCTION_TYPE_LOG2,
+    .classification = FUNC_MGT_SCALAR_FUNC,
+    .parameters = {.minParamNum = 1,
+                   .maxParamNum = 1,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_DOUBLE_TYPE}},
+    .translateFunc = translateOutDouble,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = log2Function,
+    .finalizeFunc = NULL,
+  },
   {
     .name = "log10",
     .type = FUNCTION_TYPE_LOG10,
@@ -10286,7 +10415,7 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
     .finalizeFunc = NULL,
   },
   // Append new functions: persisted plans store the registry index as funcId.
-  // Keep oct at the tail so existing function IDs stay stable.
+  // Keep newly appended functions at the tail so existing function IDs stay stable.
   //
   // Input whitelist note: the validDataType mask below MUST list the concrete
   // string type bits (VARCHAR_TYPE, NCHAR_TYPE) rather than the composite
@@ -10348,6 +10477,119 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
     .initFunc = NULL,
     .sprocessFunc = cotFunction,
     .finalizeFunc = NULL,
+  },
+  {
+    .name = "export_set",
+    .type = FUNCTION_TYPE_EXPORT_SET,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_STRING_FUNC,
+    .fqPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 3,
+                   .maxParamNum = 5,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = false,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE |
+                                                            FUNC_PARAM_SUPPORT_BOOL_TYPE |
+                                                            FUNC_PARAM_SUPPORT_DECIMAL_TYPE |
+                                                            FUNC_PARAM_SUPPORT_VARCHAR_TYPE |
+                                                            FUNC_PARAM_SUPPORT_NCHAR_TYPE |
+                                                            FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][1] = {.isLastParam = false,
+                                           .startParam = 2,
+                                           .endParam = 2,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE |
+                                                            FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][2] = {.isLastParam = false,
+                                           .startParam = 3,
+                                           .endParam = 3,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE |
+                                                            FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][3] = {.isLastParam = false,
+                                           .startParam = 4,
+                                           .endParam = 4,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE |
+                                                            FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][4] = {.isLastParam = true,
+                                           .startParam = 5,
+                                           .endParam = 5,
+                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE |
+                                                            FUNC_PARAM_SUPPORT_BOOL_TYPE |
+                                                            FUNC_PARAM_SUPPORT_DECIMAL_TYPE |
+                                                            FUNC_PARAM_SUPPORT_VARCHAR_TYPE |
+                                                            FUNC_PARAM_SUPPORT_NCHAR_TYPE |
+                                                            FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE}},
+    .translateFunc = translateExportSet,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = exportSetFunction,
+    .finalizeFunc = NULL,
+  },
+  // Appended after all existing entries so existing funcIds (array indices)
+  // stay stable for plans serialized by older clients/servers.
+  {
+    .name = "hex",
+    .type = FUNCTION_TYPE_HEX,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_STRING_FUNC,
+    .fqPushCap = 0x3,  // FQ_CAP_MYSQL_PG
+    .fqArg0NcharPushCapSet = true,
+    .fqArg0NcharPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 1,
+                   .maxParamNum = 1,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_BOOL_TYPE | FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_DECIMAL_TYPE | FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_VARB_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE}},
+    .translateFunc = translateHex,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = hexFunction,
+    .finalizeFunc = NULL
+  },
+  {
+    .name = "unhex",
+    .type = FUNCTION_TYPE_UNHEX,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_STRING_FUNC,
+    .fqPushCap = 0x3,  // FQ_CAP_MYSQL_PG
+    .fqArg0NcharPushCapSet = true,
+    .fqArg0NcharPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 1,
+                   .maxParamNum = 1,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_VARB_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARB_TYPE}},
+    .translateFunc = translateUnhex,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = unhexFunction,
+    .finalizeFunc = NULL
   },
 };
 
