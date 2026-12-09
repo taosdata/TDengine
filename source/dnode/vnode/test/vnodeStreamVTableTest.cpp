@@ -1392,12 +1392,13 @@ void capturePullResponse(SRpcMsg *response) {
   rpcFreeCont(response->pCont);
 }
 
-int32_t dispatchPull(SVnode *vnode, SSTriggerPullRequestUnion &request) {
+int32_t dispatchPull(SVnode *vnode, SSTriggerPullRequestUnion &request, bool legacy = false) {
   int32_t length = tSerializeSTriggerPullRequest(nullptr, 0, &request.base);
   EXPECT_GT(length, 0);
   if (length <= 0) return TSDB_CODE_INVALID_MSG;
   std::vector<char> content(sizeof(SMsgHead) + length);
   EXPECT_EQ(length, tSerializeSTriggerPullRequest(content.data() + sizeof(SMsgHead), length, &request.base));
+  if (legacy) content.pop_back();
   SRpcMsg message = {};
   message.msgType = TDMT_STREAM_TRIGGER_PULL;
   message.pCont = content.data();
@@ -1437,7 +1438,7 @@ class VnodeStreamSetTableTest : public ::testing::Test {
     gPullReaderInfo = nullptr;
   }
 
-  int32_t pull(int32_t type, SArray *uids = nullptr) {
+  int32_t pull(int32_t type, SArray *uids = nullptr, bool legacy = false) {
     SSTriggerPullRequestUnion request = {};
     request.base.type = static_cast<decltype(request.base.type)>(type);
     request.base.streamId = task_.task.streamId;
@@ -1446,7 +1447,7 @@ class VnodeStreamSetTableTest : public ::testing::Test {
       request.tsdbMetaReq.order = TSDB_ORDER_ASC;
       request.tsdbMetaReq.uids = uids;
     }
-    return dispatchPull(&vnode_, request);
+    return dispatchPull(&vnode_, request, legacy);
   }
 
   Stub stub_;
@@ -1456,11 +1457,11 @@ class VnodeStreamSetTableTest : public ::testing::Test {
 };
 
 TEST_F(VnodeStreamSetTableTest, RejectsLastTimestampBeforeSetTable) {
-  EXPECT_EQ(TSDB_CODE_STREAM_TASK_NOT_EXIST, pull(STRIGGER_PULL_LAST_TS));
+  EXPECT_EQ(TSDB_CODE_STREAM_TASK_NOT_READY, pull(STRIGGER_PULL_LAST_TS));
 }
 
 TEST_F(VnodeStreamSetTableTest, RejectsMetadataContinuationBeforeSetTable) {
-  EXPECT_EQ(TSDB_CODE_STREAM_TASK_NOT_EXIST, pull(STRIGGER_PULL_TSDB_META_NEXT));
+  EXPECT_EQ(TSDB_CODE_STREAM_TASK_NOT_READY, pull(STRIGGER_PULL_TSDB_META_NEXT));
 }
 
 TEST_F(VnodeStreamSetTableTest, RejectsDataRequestsBeforeSetTable) {
@@ -1473,7 +1474,7 @@ TEST_F(VnodeStreamSetTableTest, RejectsDataRequestsBeforeSetTable) {
       STRIGGER_PULL_WAL_META_DATA_NEW, STRIGGER_PULL_WAL_CALC_DATA_NEW};
   for (int32_t type : requestTypes) {
     SCOPED_TRACE(type);
-    EXPECT_EQ(TSDB_CODE_STREAM_TASK_NOT_EXIST, pull(type));
+    EXPECT_EQ(TSDB_CODE_STREAM_TASK_NOT_READY, pull(type));
   }
 }
 
@@ -1486,10 +1487,24 @@ TEST_F(VnodeStreamSetTableTest, FailedSetTableInvalidatesPreviousState) {
   ASSERT_EQ(TSDB_CODE_SUCCESS, pull(STRIGGER_PULL_SET_TABLE));
   stub_.set(qBuildVTableList, failBuildVTableList);
   ASSERT_EQ(TSDB_CODE_OUT_OF_MEMORY, pull(STRIGGER_PULL_SET_TABLE));
-  EXPECT_EQ(TSDB_CODE_STREAM_TASK_NOT_EXIST, pull(STRIGGER_PULL_LAST_TS));
+  EXPECT_EQ(TSDB_CODE_STREAM_TASK_NOT_READY, pull(STRIGGER_PULL_LAST_TS));
   stub_.reset(qBuildVTableList);
   ASSERT_EQ(TSDB_CODE_SUCCESS, pull(STRIGGER_PULL_SET_TABLE));
   EXPECT_EQ(TSDB_CODE_SUCCESS, pull(STRIGGER_PULL_LAST_TS));
+}
+
+// A not-ready reader is a recoverable state: the trigger must be able to tell it apart from a
+// missing task and republish the binding instead of failing the whole stream.
+TEST_F(VnodeStreamSetTableTest, NotReadyIsDistinctFromMissingTask) {
+  const int32_t code = pull(STRIGGER_PULL_TSDB_DATA);
+  EXPECT_EQ(TSDB_CODE_STREAM_TASK_NOT_READY, code);
+  EXPECT_NE(TSDB_CODE_STREAM_TASK_NOT_EXIST, code);
+  EXPECT_EQ(TSDB_CODE_STREAM_TASK_NOT_READY, gPullResponseCode);
+}
+
+TEST_F(VnodeStreamSetTableTest, LegacyWalPullReportsMissingTaskBeforeBinding) {
+  EXPECT_EQ(TSDB_CODE_STREAM_TASK_NOT_EXIST, pull(STRIGGER_PULL_WAL_META_NEW, nullptr, true));
+  EXPECT_EQ(TSDB_CODE_STREAM_TASK_NOT_EXIST, gPullResponseCode);
 }
 
 TEST_F(VnodeStreamSetTableTest, NormalTableDoesNotRequireSetTable) {

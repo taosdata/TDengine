@@ -1511,8 +1511,10 @@ typedef struct SSTriggerPullRequest {
   SStreamManualRecalcAttemptId manualAttempt;         // does not serialize
   uint32_t          retryCount;  // does not serialize
   int64_t           retryDueNs;  // does not serialize, earliest re-send of a retried pull
+  bool              waitForReaderBinding;
   uint64_t                     timeAlignWalRound;    // WAL reads for an admitted TIME_ALIGN round
   uint64_t                     timeAlignWalRequest;  // stable across a transport retry
+  bool                         supportsTaskNotReady;
 } SSTriggerPullRequest;
 
 #define STREAM_TIME_ALIGN_WAL_CHECK_CELLS 256
@@ -2123,6 +2125,10 @@ typedef enum ESTriggerCtrlType {
   STRIGGER_CTRL_CALC_RETRY = 2,
   STRIGGER_CTRL_WAL_CHECKPOINT = 3,
   STRIGGER_CTRL_GROUP_COL_RETRY = 4,
+  STRIGGER_CTRL_REBIND_READER = 5,
+  STRIGGER_CTRL_READER_INFO = 6,
+  STRIGGER_CTRL_READER_BOUND = 7,
+  STRIGGER_CTRL_HISTORY_PULL_RETRY = 8,
 } ESTriggerCtrlType;
 
 typedef enum {
@@ -2136,6 +2142,7 @@ typedef struct SSTriggerCtrlRequest {
   int64_t           streamId;
   int64_t           taskId;
   int64_t           sessionId;
+  int64_t           readerTaskId;
 } SSTriggerCtrlRequest;
 
 int32_t tSerializeSTriggerCtrlRequest(void* buf, int32_t bufLen, const SSTriggerCtrlRequest* pReq);
