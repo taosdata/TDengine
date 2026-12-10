@@ -221,6 +221,8 @@ int32_t  tsdbSetTableList2(void *pReader, const void *pTableList, int32_t num);
 int32_t  tsdbReaderSetId(void *pReader, const char *idstr);
 void     tsdbReaderClose2(void *pReader);
 int32_t  tsdbNextDataBlock2(void *pReader, bool *hasNext);
+bool tsdbReaderFilesetEnd2(void *reader, int64_t *endTs);
+int32_t  tsdbNextDataBlockWithCutoff2(void *pReader, int64_t cutoffTs, bool *hasNext);
 // sourceRows is the physical block size, independent of candidate rows.
 int32_t  tsdbRetrieveDatablockSMA2(void *reader, SSDataBlock *block,
                                  bool *allHave, bool *hasNullSMA,

@@ -94,16 +94,22 @@ class TestJoinConditionRelaxation:
     # --- impl ---
 
     def do_arithmetic_keys(self):
-        # Addition returns DOUBLE even for integer inputs; ABS and the explicit BIGINT casts keep exact keys.
+        # Integer sums are exact BIGINT keys on 3.0.
         cases = [
             (
                 "a.k + 1 = b.k",
                 "(select id, k + 1 as ek from l_expr) a join r_expr b on a.ek = b.k",
-                "Theta(BlockNestedLoop)",
+                "Hash",
             ),
             (
                 "a.x + a.y = b.x",
                 "(select id, x + y as ek from l_expr) a join r_expr b on a.ek = b.x",
+                "Hash",
+            ),
+            (
+                "cast(a.k as double) + 1 = b.k",
+                "(select id, cast(k as double) + 1 as ek from l_expr) a "
+                "join r_expr b on a.ek = b.k",
                 "Theta(BlockNestedLoop)",
             ),
             (
@@ -340,7 +346,8 @@ class TestJoinConditionRelaxation:
         for hint in ("join_algo(merge)", "merge_join", "join_algo(hash)", "hash_join"):
             for condition, algorithm in (
                 ("lower(a.name) = lower(b.name)", "Hash"),
-                ("a.k + 1 = b.k", "Theta(BlockNestedLoop)"),
+                ("a.k + 1 = b.k", "Hash"),
+                ("cast(a.k as double) + 1 = b.k", "Theta(BlockNestedLoop)"),
                 ("a.x < b.x", "Theta(BlockNestedLoop)"),
             ):
                 sql = f"select /*+ {hint} */ a.id, b.id from l_expr a join r_expr b on {condition}"
@@ -441,19 +448,21 @@ class TestJoinConditionRelaxation:
             "Merge",
             require_sort=True,
         )
-        # At 2^53, adding one rounds back to the same DOUBLE; subtracting the operands first gives zero.
+        # At 2^53, adding one rounds back to the same value only for DOUBLE.
         tdSql.execute("create table l_add(ts timestamp, id int, grp int, x bigint)")
         tdSql.execute("create table r_add(ts timestamp, id int, k bigint, x bigint)")
         tdSql.execute("insert into l_add values (1767225600000, 1, 1, 1) (1767225600001, 2, 1, 64)")
         tdSql.execute("insert into r_add values (1767225600000, 1, 9007199254740992, 9007199254740992)")
-        for condition, algorithm in (
-            ("a.x + b.k = b.x", "Theta(BlockNestedLoop)"),
-            ("a.grp = b.id and a.x + b.k = b.x", "Hash"),
+        float_sum = "cast(a.x as double) + b.k = b.x"
+        for condition, algorithm, expected in (
+            ("a.x + b.k = b.x", "Theta(BlockNestedLoop)", []),
+            (float_sum, "Theta(BlockNestedLoop)", [(1, 1)]),
+            (f"a.grp = b.id and {float_sum}", "Hash", [(1, 1)]),
         ):
             sql = f"select a.id, b.id from l_add a join r_add b on {condition}"
             self.check_plan(sql, algorithm)
             tdSql.query(sql)
-            tdSql.checkEqual(tdSql.queryResult, [(1, 1)])
+            tdSql.checkEqual(tdSql.queryResult, expected)
         print("L2 arithmetic equality and timestamp offsets ...... [ passed ]")
 
     def do_l2_join_type_edges(self):

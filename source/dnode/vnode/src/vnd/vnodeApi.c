@@ -53,6 +53,8 @@ void initTsdbReaderAPI(TsdReader* pReader) {
   pReader->tsdReaderClose = tsdbReaderClose2;
 
   pReader->tsdNextDataBlock = tsdbNextDataBlock2;
+  pReader->tsdReaderFilesetEnd = tsdbReaderFilesetEnd2;
+  pReader->tsdNextDataBlockWithCutoff = tsdbNextDataBlockWithCutoff2;
 
   pReader->tsdReaderRetrieveDataBlock = tsdbRetrieveDataBlock2;
   pReader->tsdReaderReleaseDataBlock = tsdbReleaseDataBlock2;

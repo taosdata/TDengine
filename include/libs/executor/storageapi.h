@@ -238,12 +238,18 @@ typedef struct {
 typedef enum {
   TSD_READER_NOTIFY_DURATION_START,
   TSD_READER_NOTIFY_NEXT_DURATION_BLOCK,
+  TSD_READER_CHECK_FILE_BLOCK,
+  TSD_READER_CHECK_FILESET,
 } ETsdReaderNotifyType;
 
 typedef union {
   struct {
     int32_t filesetId;
   } duration;
+  struct {
+    STimeWindow window;
+    bool        skip;
+  } fileRange;
 } STsdReaderNotifyInfo;
 
 typedef void (*TsdReaderNotifyCbFn)(ETsdReaderNotifyType type, STsdReaderNotifyInfo* info, void* param);
@@ -269,6 +275,8 @@ typedef struct TsdReader {
   int32_t      (*tsdSetReaderTaskId)(void* pReader, const char* pId);
   int32_t      (*tsdSetQueryTableList)(void* p, const void* pTableList, int32_t num);
   int32_t      (*tsdNextDataBlock)(void* pReader, bool* hasNext);
+  bool (*tsdReaderFilesetEnd)(void* reader, int64_t* endTs);
+  int32_t      (*tsdNextDataBlockWithCutoff)(void* pReader, int64_t cutoffTs, bool* hasNext);
 
   int32_t (*tsdReaderRetrieveBlockSMAInfo)(void* reader, SSDataBlock* block,
                                           bool* allHave, bool* hasNullSma,
