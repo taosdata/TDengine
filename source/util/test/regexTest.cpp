@@ -29,6 +29,7 @@
 #include <unistd.h>
 #include <thread>
 #include <vector>
+#include "regexCancelTest.h"
 #endif
 #include <taosdef.h>
 #include "os.h"
@@ -431,57 +432,9 @@ TEST_F(RegexCharsetTest, regexClientCharsetPool) {
   EXPECT_EQ(taosExecRegexMatchCharset("\xe4\xb8\xad", "^(.)$", utf8), 0);
 }
 
-struct RegexCancelTest {
-  void *charset;
-  std::atomic<bool> started;
-  bool cleaned;
-  bool restored;
-  locale_t original;
-};
-
-static void regexCancelCleanup(void *arg) {
-  RegexCancelTest *state = static_cast<RegexCancelTest *>(arg);
-  state->cleaned = true;
-  state->restored = uselocale((locale_t)0) == state->original;
-}
-
-static void *regexCancelableWorker(void *arg) {
-  RegexCancelTest *state = static_cast<RegexCancelTest *>(arg);
-  state->original = uselocale((locale_t)0);
-  taosThreadCleanupPush(regexCancelCleanup, state);
-  (void)taosThreadSetCancelType(PTHREAD_CANCEL_ASYNCHRONOUS, nullptr);
-  state->started.store(true);
-  for (;;) {
-    (void)taosExecRegexMatchCharset("\xe4\xb8\xad", "^(.{1})$", state->charset);
-    taosThreadTestCancel();
-  }
-  taosThreadCleanupPop(1);
-  return nullptr;
-}
-
-static bool regexCancelAndReusePool() {
-  taosRegexSetPoolSize(1);
-  void *charset = taosConvInit("UTF-8");
-  if (charset == nullptr) return false;
-  // Warm up the single-slot pool before racing cancellation with borrowing.
-  if (taosExecRegexMatchCharset("\xe4\xb8\xad", "^(.{1})$", charset) != 0) return false;
-  for (int iteration = 0; iteration < 128; ++iteration) {
-    RegexCancelTest state = {};
-    state.charset = charset;
-    TdThread worker;
-    if (taosThreadCreate(&worker, nullptr, regexCancelableWorker, &state) != 0) return false;
-    while (!state.started.load()) std::this_thread::yield();
-    for (int i = 0; i < iteration % 16; ++i) std::this_thread::yield();
-    if (taosThreadCancel(worker) != 0) std::abort();
-    void *result = nullptr;
-    if (taosThreadJoin(worker, &result) != 0) std::abort();
-    if (!state.cleaned || !state.restored) return false;
-    // Check slot/lock release after every cancellation, with a process deadline.
-    if (taosExecRegexMatchCharset("\xe4\xb8\xad", "^(.{1})$", charset) != 0) return false;
-  }
-  return true;
-}
-
+// The cancellation worker is compiled as C: glibc's C++ cleanup guard uses
+// exception unwinding, which does not cover arbitrary asynchronous cancellation
+// points (for example the atomic start notification) with normal C++ flags.
 TEST_F(RegexCharsetTest, regexPoolRestoresLocaleBeforeThreadCancellation) {
   // Re-exec instead of forking the regex cache's running timer thread. Isolate
   // leaked locks/slots so a regression fails promptly without hanging CTest.
@@ -489,7 +442,19 @@ TEST_F(RegexCharsetTest, regexPoolRestoresLocaleBeforeThreadCancellation) {
   testing::FLAGS_gtest_death_test_style = "threadsafe";
   EXPECT_EXIT({
     alarm(20);
-    std::_Exit(regexCancelAndReusePool() ? 0 : 1);
+    std::_Exit(regexCancelAndReusePool(true) ? 0 : 1);
+  }, testing::ExitedWithCode(0), "");
+  testing::FLAGS_gtest_death_test_style = previousStyle;
+}
+
+TEST_F(RegexCharsetTest, regexCancellationCleanupWithoutPool) {
+  // Check the cancellation probe itself, including cancellation before the
+  // first regex call. No pool or locale operation can mask a missing cleanup.
+  const std::string previousStyle = testing::FLAGS_gtest_death_test_style;
+  testing::FLAGS_gtest_death_test_style = "threadsafe";
+  EXPECT_EXIT({
+    alarm(20);
+    std::_Exit(regexCancelAndReusePool(false) ? 0 : 1);
   }, testing::ExitedWithCode(0), "");
   testing::FLAGS_gtest_death_test_style = previousStyle;
 }
