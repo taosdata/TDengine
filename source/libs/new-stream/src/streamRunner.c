@@ -927,9 +927,7 @@ static int32_t stRunnerGetNotifyTbName(SStreamRunnerTask* pTask, SStreamRunnerTa
                                        const char** ppTbName) {
   if (pExec->tbname[0] == '\0') {
     if (pTask->notification.calcNotifyOnly && pTask->pSubTableExpr == NULL) {
-      const char* pStreamName = pTask->streamName;
-      const char* pos = strstr(pStreamName, TS_PATH_DELIMITER);
-      *ppTbName = pos ? pos + 1 : pStreamName;
+      *ppTbName = NULL;
       return TSDB_CODE_SUCCESS;
     } else {
       int32_t code = streamCalcOutputTbName(pTask->pSubTableExpr, pExec->tbname, &pExec->runtimeInfo.funcInfo);
