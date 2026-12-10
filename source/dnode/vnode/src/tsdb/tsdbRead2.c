@@ -423,7 +423,7 @@ _end:
   return code;
 }
 
-static bool isEmptyQueryTimeWindow(STimeWindow* pWindow) {
+static bool isEmptyQueryTimeWindow(const STimeWindow* pWindow) {
   return (pWindow == NULL) || (pWindow->skey > pWindow->ekey);
 }
 
@@ -696,6 +696,18 @@ static int32_t filesetIteratorNext(SFilesetIter* pIter, STsdbReader* pReader, bo
         break;
       }
       continue;
+    }
+
+    if (pReader->bFilesetDelimited && pReader->notifyFn &&
+        pReader->type == TIMEWINDOW_RANGE_CONTAINED) {
+      STsdReaderNotifyInfo info = {0};
+      info.fileRange.window = win;
+      pReader->notifyFn(TSD_READER_CHECK_FILESET, &info, pReader->notifyParam);
+      if (info.fileRange.skip) {
+        // Later filesets are farther away. The caller still drains memory.
+        *hasNext = false;
+        break;
+      }
     }
 
     pReader->status.pCurrentFileset = fileset;
@@ -2655,7 +2667,8 @@ static bool canProbeLastScanBlock(STsdbReader* reader,
 }
 
 static int32_t fileBlockShouldLoad(STsdbReader* pReader, SFileDataBlockInfo* pBlockInfo, STableBlockScanInfo* pScanInfo,
-                                   TSDBKEY keyInBuf, bool* load, bool* probe) {
+                                   TSDBKEY keyInBuf, bool* load, bool* probe,
+                                   bool* independent) {
   int32_t              code = TSDB_CODE_SUCCESS;
   int32_t              lino = 0;
   SDataBlockToLoadInfo info = {0};
@@ -2669,6 +2682,9 @@ static int32_t fileBlockShouldLoad(STsdbReader* pReader, SFileDataBlockInfo* pBl
   *load = (info.overlapWithNeighborBlock || info.hasDupTs || info.partiallyRequired || info.overlapWithKeyInBuf ||
            info.moreThanCapcity || info.overlapWithDelInfo || info.overlapWithSttBlock);
 
+  *independent = !info.overlapWithNeighborBlock && !info.hasDupTs &&
+                 !info.overlapWithDelInfo && !info.overlapWithKeyInBuf &&
+                 !info.overlapWithSttBlock;
   *probe = canProbeLastScanBlock(pReader, pBlockInfo, &info);
   if (*probe) *load = false;
 
@@ -2847,11 +2863,12 @@ static int32_t nextRowFromSttBlocks(SSttBlockReader* pSttBlockReader, STableBloc
       goto _end;
     }
 
-    TSDBROW* pRow = tMergeTreeGetRow(&pSttBlockReader->mergeTree);
-    int64_t  key = pRow->pBlockData->aTSKEY[pRow->iRow];
-    int64_t  ver = pRow->pBlockData->aVersion[pRow->iRow];
-    if (pScanInfo->hasTableRange && outOfTimeWindow(key, &pScanInfo->window)) {
-      if ((step > 0 && key > pScanInfo->window.ekey) || (step < 0 && key < pScanInfo->window.skey)) {
+    TSDBROW*           pRow = tMergeTreeGetRow(&pSttBlockReader->mergeTree);
+    int64_t            key = pRow->pBlockData->aTSKEY[pRow->iRow];
+    int64_t            ver = pRow->pBlockData->aVersion[pRow->iRow];
+    const STimeWindow* pEffWin = pScanInfo->hasTableRange ? &pScanInfo->window : &pSttBlockReader->window;
+    if (outOfTimeWindow(key, pEffWin)) {
+      if ((step > 0 && key > pEffWin->ekey) || (step < 0 && key < pEffWin->skey)) {
         pScanInfo->sttKeyInfo.status = STT_FILE_NO_DATA;
         goto _end;
       }
@@ -3946,6 +3963,10 @@ static int32_t loadNeighborIfOverlap(SFileDataBlockInfo* pBlockInfo, STableBlock
 
   // load next block
   if (overlapWithNeighborBlock2(pBlockInfo, &rec, order, pReader->suppInfo.pk.type, pReader->suppInfo.numOfPks)) {
+    const STimeWindow* pWin = tableScanWindow(pReader, pBlockScanInfo);
+    if ((step > 0 && rec.firstKey.key.ts > pWin->ekey) || (step < 0 && rec.lastKey.key.ts < pWin->skey)) {
+      goto _end;
+    }
     SReaderStatus*  pStatus = &pReader->status;
     SDataBlockIter* pBlockIter = &pStatus->blockIter;
 
@@ -5098,6 +5119,12 @@ static int32_t doBuildDataBlock(STsdbReader* pReader) {
   code = getTableBlockScanInfo(pReader->status.pTableMap, pBlockInfo->uid, &pScanInfo, pReader->idStr);
   TSDB_CHECK_CODE(code, lino, _end);
 
+  const STimeWindow* pWin = tableScanWindow(pReader, pScanInfo);
+  if ((asc && pBlockInfo->firstKey > pWin->ekey) || (!asc && pBlockInfo->lastKey < pWin->skey)) {
+    setBlockAllDumped(&pStatus->fBlockDumpInfo, pBlockInfo->lastKey, pReader->info.order);
+    goto _end;
+  }
+
   if ((pScanInfo->sttKeyInfo.status == STT_FILE_READER_UNINIT) || (pSttBlockReader->uid != pScanInfo->uid)) {
     initSttBlockReader(pSttBlockReader, pScanInfo, pReader);
     code = pReader->code;
@@ -5108,10 +5135,27 @@ static int32_t doBuildDataBlock(STsdbReader* pReader) {
   TSDB_CHECK_CODE(code, lino, _end);
   bool load = false;
   bool probe = false;
+  bool independent = false;
   code = fileBlockShouldLoad(pReader, pBlockInfo, pScanInfo, keyInBuf, &load,
-                              &probe);
+                             &probe, &independent);
   TSDB_CHECK_CODE(code, lino, _end);
   if (load) {
+    // Only retire a file block when no buffered source needs to precede it.
+    if (independent && pReader->bFilesetDelimited && pReader->notifyFn &&
+        pReader->type == TIMEWINDOW_RANGE_CONTAINED &&
+        !pStatus->bProcMemPreFileset && !hasDataInSttBlock(pScanInfo) &&
+        keyInBuf.ts == TSKEY_INITIAL_VAL) {
+      STsdReaderNotifyInfo info = {0};
+      info.fileRange.window.skey = pBlockInfo->firstKey;
+      info.fileRange.window.ekey = pBlockInfo->lastKey;
+      pReader->notifyFn(TSD_READER_CHECK_FILE_BLOCK, &info,
+                        pReader->notifyParam);
+      if (info.fileRange.skip) {
+        setBlockAllDumped(&pStatus->fBlockDumpInfo, pBlockInfo->lastKey,
+                          pReader->info.order);
+        goto _end;
+      }
+    }
     code = doLoadFileBlockData(pReader, pBlockIter, &pStatus->fileBlockData, pScanInfo->uid);
     TSDB_CHECK_CODE(code, lino, _end);
 
@@ -7626,6 +7670,24 @@ static int32_t releaseReaderIfComposed(STsdbReader* pReader,
   return code;
 }
 
+static int32_t nextContainedBlockUnderLock(STsdbReader* pReader, bool* hasNext, bool* acquired) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (pReader->flag == READER_STATUS_SUSPEND) {
+    code = tsdbReaderResume2(pReader);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+  }
+  code = doTsdbNextDataBlock2(pReader, hasNext);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  if (*hasNext) {
+    code = releaseReaderIfComposed(pReader, pReader->status.composedDataBlock, acquired);
+  }
+  return code;
+}
+
 static void setExternalBlockScanPhase(STsdbReader* pReader,
                                       SSDataBlock* pBlock) {
   if (pBlock != NULL && pReader->type == TIMEWINDOW_RANGE_EXTERNAL) {
@@ -7734,6 +7796,16 @@ int32_t tsdbNextDataBlock2(void* p, bool* hasNext) {
   acquired = true;
 
   tsdbTrace("tsdb/read: %p, take read mutex, code: %d", pReader, code);
+
+  if (pReader->type == TIMEWINDOW_RANGE_CONTAINED &&
+      pReader->innerReader[0] == NULL && pReader->innerReader[1] == NULL) {
+    code = nextContainedBlockUnderLock(pReader, hasNext, &acquired);
+    TSDB_CHECK_CODE(code, lino, _end);
+    if (*hasNext) {
+      return code;
+    }
+    goto _release;
+  }
 
   if (pReader->flag == READER_STATUS_SUSPEND) {
     code = tsdbReaderResume2(pReader);
@@ -7922,6 +7994,178 @@ _end:
   }
   if (acquired) {
     tsdbTrace("tsdb/read: %p, unlock read mutex", pReader);
+    (void)tsdbReleaseReader(pReader);
+  }
+  return code;
+}
+
+static void tightenReaderCutoffUnderLock(STsdbReader* pReader, STableBlockScanInfo* pScanInfo, int64_t cutoffTs) {
+  bool asc = ASCENDING_TRAVERSE(pReader->info.order);
+  if (asc) {
+    if (cutoffTs < pReader->info.window.ekey) {
+      pReader->info.window.ekey = cutoffTs;
+    }
+  } else {
+    if (cutoffTs > pReader->info.window.skey) {
+      pReader->info.window.skey = cutoffTs;
+    }
+  }
+
+  if (pScanInfo->hasTableRange) {
+    if (pReader->info.window.skey > pScanInfo->window.skey) {
+      pScanInfo->window.skey = pReader->info.window.skey;
+    }
+    if (pReader->info.window.ekey < pScanInfo->window.ekey) {
+      pScanInfo->window.ekey = pReader->info.window.ekey;
+    }
+  }
+
+  if (pReader->flag != READER_STATUS_NORMAL) {
+    return;
+  }
+
+  const STimeWindow* pEffWin = tableScanWindow(pReader, pScanInfo);
+  pScanInfo->iter.window = *pEffWin;
+  pScanInfo->iiter.window = *pEffWin;
+
+  SSttBlockReader* pSttBlockReader = pReader->status.fileIter.pSttBlockReader;
+  if (pSttBlockReader != NULL) {
+    pSttBlockReader->window = *pEffWin;
+    if (pScanInfo->sttKeyInfo.status == STT_FILE_HAS_DATA) {
+      int64_t headTs = pSttBlockReader->currentKey.ts;
+      if ((asc && headTs > pEffWin->ekey) || (!asc && headTs < pEffWin->skey)) {
+        pScanInfo->sttKeyInfo.status = STT_FILE_NO_DATA;
+      }
+    }
+  }
+
+  SArray* pLevels = pReader->status.pLDataIterArray;
+  if (pLevels != NULL) {
+    int32_t numLevels = (int32_t)taosArrayGetSize(pLevels);
+    for (int32_t lvl = 0; lvl < numLevels; ++lvl) {
+      SArray* pFileIters = taosArrayGetP(pLevels, lvl);
+      if (pFileIters == NULL) {
+        continue;
+      }
+      int32_t numIters = (int32_t)taosArrayGetSize(pFileIters);
+      for (int32_t idx = 0; idx < numIters; ++idx) {
+        SLDataIter* pLIter = taosArrayGetP(pFileIters, idx);
+        if (pLIter == NULL) {
+          continue;
+        }
+        if (asc) {
+          if (pEffWin->ekey < pLIter->timeWindow.ekey) {
+            pLIter->timeWindow.ekey = pEffWin->ekey;
+          }
+        } else {
+          if (pEffWin->skey > pLIter->timeWindow.skey) {
+            pLIter->timeWindow.skey = pEffWin->skey;
+          }
+        }
+      }
+    }
+  }
+}
+
+// A suspended reader has released its scan state. Let its next read resume it.
+bool tsdbReaderFilesetEnd2(void* ptr, int64_t* endTs) {
+  STsdbReader* reader = ptr;
+  if (tsdbAcquireReader(reader) != TSDB_CODE_SUCCESS) {
+    return false;
+  }
+  SReaderStatus* status = &reader->status;
+  SDataBlockIter* blocks = &status->blockIter;
+  bool asc = ASCENDING_TRAVERSE(reader->info.order);
+  bool known = false;
+  if (reader->flag == READER_STATUS_NORMAL && status->loadFromFile &&
+      reader->type == TIMEWINDOW_RANGE_CONTAINED && status->pCurrentFileset &&
+      status->fBlockDumpInfo.allDumped && blocks->numOfBlocks > 0 &&
+      blocks->index == (asc ? blocks->numOfBlocks - 1 : 0) &&
+      tSimpleHashGetSize(status->pTableMap) == 1) {
+    int32_t iter = 0;
+    STableBlockScanInfo** scan =
+        tSimpleHashIterate(status->pTableMap, NULL, &iter);
+    if (scan && *scan && (*scan)->iterInit && !(*scan)->iter.hasVal &&
+        !(*scan)->iiter.hasVal &&
+        (*scan)->sttKeyInfo.status == STT_FILE_NO_DATA) {
+      int32_t fid = status->pCurrentFileset->fid;
+      const STsdbKeepCfg* cfg = &reader->pTsdb->keepCfg;
+      if (fid > tsdbKeyFid(INT64_MIN, cfg->days, cfg->precision) &&
+          fid < tsdbKeyFid(INT64_MAX, cfg->days, cfg->precision)) {
+        STimeWindow win;
+        tsdbFidKeyRange(fid, cfg->days, cfg->precision, &win.skey, &win.ekey);
+        *endTs = asc ? win.ekey : win.skey;
+        known = true;
+      }
+    }
+  }
+  (void)tsdbReleaseReader(reader);
+  return known;
+}
+
+int32_t tsdbNextDataBlockWithCutoff2(void* p, int64_t cutoffTs, bool* hasNext) {
+  int32_t              code = TSDB_CODE_SUCCESS;
+  int32_t              lino = 0;
+  bool                 acquired = false;
+  int32_t              iter = 0;
+  STableBlockScanInfo* pScanInfo = NULL;
+
+  STsdbReader* pReader = (STsdbReader*)p;
+  TSDB_CHECK_NULL(pReader, code, lino, _end, TSDB_CODE_INVALID_PARA);
+  TSDB_CHECK_NULL(hasNext, code, lino, _end, TSDB_CODE_INVALID_PARA);
+
+  *hasNext = false;
+
+  code = tsdbAcquireReader(pReader);
+  TSDB_CHECK_CODE(code, lino, _end);
+  acquired = true;
+
+  tsdbTrace("tsdb/read-cutoff: %p, take read mutex, cutoff:%" PRId64, pReader, cutoffTs);
+
+  code = pReader->code;
+  TSDB_CHECK_CODE(code, lino, _end);
+
+  if (pReader->type != TIMEWINDOW_RANGE_CONTAINED || pReader->groupReader || pReader->bFilesetDelimited ||
+      pReader->innerReader[0] != NULL || pReader->innerReader[1] != NULL ||
+      pReader->info.execMode == READER_EXEC_ROWS || pReader->status.pTableMap == NULL ||
+      tSimpleHashGetSize(pReader->status.pTableMap) != 1) {
+    code = TSDB_CODE_INVALID_PARA;
+    TSDB_CHECK_CODE(code, lino, _end);
+  }
+
+  STableBlockScanInfo** ppInfo = tSimpleHashIterate(pReader->status.pTableMap, NULL, &iter);
+  if (ppInfo == NULL || *ppInfo == NULL) {
+    code = TSDB_CODE_INTERNAL_ERROR;
+    TSDB_CHECK_CODE(code, lino, _end);
+  }
+  pScanInfo = *ppInfo;
+
+  tightenReaderCutoffUnderLock(pReader, pScanInfo, cutoffTs);
+
+  if (isEmptyQueryTimeWindow(tableScanWindow(pReader, pScanInfo))) {
+    clearLastScanBlock(pReader);
+    goto _release;
+  }
+
+  code = nextContainedBlockUnderLock(pReader, hasNext, &acquired);
+  TSDB_CHECK_CODE(code, lino, _end);
+
+  if (*hasNext) {
+    return code;
+  }
+
+_release:
+  tsdbTrace("tsdb/read-cutoff: %p, unlock read mutex", pReader);
+  code = tsdbReleaseReader(pReader);
+  acquired = false;
+  TSDB_CHECK_CODE(code, lino, _end);
+
+_end:
+  if (code != TSDB_CODE_SUCCESS) {
+    tsdbError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
+  }
+  if (acquired) {
+    tsdbTrace("tsdb/read-cutoff: %p, unlock read mutex", pReader);
     (void)tsdbReleaseReader(pReader);
   }
   return code;

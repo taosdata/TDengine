@@ -4056,6 +4056,7 @@ int32_t observeTableScanReset(SOperatorInfo *pOperator) {
 }
 
 struct ScanReaderLifecycleSpy {
+  int32_t               mergeReadCalls[2] = {};
   int32_t               openCalls = 0;
   int32_t               closeCalls = 0;
   int32_t               setListCalls = 0;
@@ -6253,7 +6254,6 @@ TEST_F(ScanReaderLifecycleTest, FreshSharedTableMergeFlushesAndClosesThenNextIni
   mergeInfo.pReaderBlock = block_;
   mergeInfo.pSortInputBlock = block_;
   mergeInfo.bufPageSize = 4096;
-  mergeInfo.mergeLimit = -1;
   mergeInfo.filesetDelimited = true;
   mergeInfo.tableEndIndex = 41;
   mergeInfo.hasGroupId = true;
@@ -6314,6 +6314,111 @@ TEST_F(ScanReaderLifecycleTest, FreshSharedTableMergeFlushesAndClosesThenNextIni
   cleanupProductionReset(&mergeInfo.base, &runtime);
 }
 
+TEST_F(ScanReaderLifecycleTest, TableMergeLimitResetsForNextGroup) {
+  ExecutorTempDirGuard tempDir;
+  ASSERT_EQ(tempDir.code, TSDB_CODE_SUCCESS);
+  SColumnInfoData ts = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, 8, 1);
+  ASSERT_EQ(blockDataAppendColInfo(block_, &ts), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataEnsureCapacity(block_, 2), TSDB_CODE_SUCCESS);
+  SSDataBlock* out = nullptr;
+  ASSERT_EQ(createOneDataBlock(block_, false, &out), TSDB_CODE_SUCCESS);
+  ScopedDataBlock output(out, blockDataDestroy);
+  ASSERT_EQ(blockDataEnsureCapacity(out, 2), TSDB_CODE_SUCCESS);
+
+  STableMergeScanInfo scan = {};
+  scan.base = base_;
+  scan.base.cond.order = TSDB_ORDER_ASC;
+  scan.base.cond.type = TIMEWINDOW_RANGE_CONTAINED;
+  scan.base.cond.twindows = {0, 10000};
+  scan.base.limitInfo.limit.limit = -1;
+  scan.base.dataBlockLoadFlag = FUNC_DATA_REQUIRED_DATA_LOAD;
+  scan.base.pTableListInfo = tableListCreate();
+  ASSERT_NE(scan.base.pTableListInfo, nullptr);
+  for (uint64_t uid : {1, 2, 3, 4}) {
+    ASSERT_EQ(tableListAddTableInfo(scan.base.pTableListInfo, uid,
+                                     uid < 3 ? 1 : 2),
+              TSDB_CODE_SUCCESS);
+  }
+  scan.limitInfo.limit.limit = 2;
+  scan.pReaderBlock = block_;
+  scan.pSortInputBlock = block_;
+  scan.pResBlock = out;
+  scan.bufPageSize = 4096;
+  scan.filesetDelimited = true;
+  SBlockOrderInfo order = {};
+  order.order = TSDB_ORDER_ASC;
+  order.compFn = reinterpret_cast<void*>(
+      getKeyComparFunc(TSDB_DATA_TYPE_TIMESTAMP, order.order));
+  scan.pSortInfo = taosArrayInit(1, sizeof(order));
+  ASSERT_NE(scan.pSortInfo, nullptr);
+  ASSERT_NE(taosArrayPush(scan.pSortInfo, &order), nullptr);
+
+  char taskId[] = "merge-limit-group-reset";
+  SExecTaskInfo task = {};
+  task.id.str = taskId;
+  auto& reader = task.storageAPI.tsdReader;
+  reader = scan.base.readerAPI;
+  reader.tsdReaderRetrieveDataBlock = [](void*, SSDataBlock** dst) -> int32_t {
+    auto* spy = gScanReaderLifecycleSpy;
+    *dst = const_cast<SSDataBlock*>(
+        static_cast<const SSDataBlock*>(spy->openBlock));
+    return TSDB_CODE_SUCCESS;
+  };
+  reader.tsdReaderReleaseDataBlock = [](void*) {};
+  reader.tsdNextDataBlock = [](void*, bool* next) -> int32_t {
+    auto* spy = gScanReaderLifecycleSpy;
+    auto* scan = static_cast<STableMergeScanInfo*>(spy->notifyParam);
+    int32_t group = static_cast<int32_t>(scan->groupId - 1);
+    int32_t call = spy->mergeReadCalls[group]++;
+    int64_t start = 1000 * group + (call == 0 ? 100 : 200);
+    STsdReaderNotifyInfo check = {};
+    check.fileRange.window = {start, start + 1};
+    spy->notifyFn(TSD_READER_CHECK_FILESET, &check, scan);
+    EXPECT_EQ(check.fileRange.skip, call != 0);
+    *next = !check.fileRange.skip && call == 0;
+    if (!*next) return TSDB_CODE_SUCCESS;
+
+    SSDataBlock* block = scan->pReaderBlock;
+    auto* col = static_cast<SColumnInfoData*>(
+        taosArrayGet(block->pDataBlock, 0));
+    for (int32_t i = 0; i < 2; ++i) {
+      int64_t ts = start + i;
+      int32_t code = colDataSetVal(col, i, reinterpret_cast<char*>(&ts), false);
+      if (code != TSDB_CODE_SUCCESS) return code;
+    }
+    block->info.id.uid = 2 * group + 1;
+    block->info.window = check.fileRange.window;
+    block->info.dataLoad = 1;
+    block->info.rows = 2;
+    return TSDB_CODE_SUCCESS;
+  };
+
+  SOperatorInfo op = {};
+  op.info = &scan;
+  op.pTaskInfo = &task;
+  op.operatorType = QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN;
+  op.resultInfo.capacity = 2;
+  op.fpSet._openFn = optrDummyOpenFn;
+  for (uint64_t group : {1, 2}) {
+    SSDataBlock* result = nullptr;
+    ASSERT_EQ(doTableMergeScanNext(&op, &result), TSDB_CODE_SUCCESS);
+    ASSERT_NE(result, nullptr);
+    ASSERT_EQ(result->info.rows, 2);
+    EXPECT_EQ(result->info.id.groupId, group);
+    auto* col = static_cast<SColumnInfoData*>(
+        taosArrayGet(result->pDataBlock, 0));
+    auto* timestamps = reinterpret_cast<const int64_t*>(col->pData);
+    EXPECT_EQ(timestamps[0], 1000 * (group - 1) + 100);
+    EXPECT_EQ(timestamps[1], 1000 * (group - 1) + 101);
+  }
+  SSDataBlock* result = nullptr;
+  EXPECT_EQ(doTableMergeScanNext(&op, &result), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(result, nullptr);
+  EXPECT_EQ(spy_.setListCalls, 1);
+  taosArrayDestroy(scan.pSortInfo);
+  tableListDestroy(scan.base.pTableListInfo);
+}
+
 TEST_F(ScanReaderLifecycleTest, ReuseSharedTableMergePreservesThenNextInitRebindsSameReaderOnce) {
   STableMergeScanInfo mergeInfo = {};
   STableScanPhysiNode node = {};
@@ -6326,7 +6431,6 @@ TEST_F(ScanReaderLifecycleTest, ReuseSharedTableMergePreservesThenNextInitRebind
   mergeInfo.pReaderBlock = block_;
   mergeInfo.pSortInputBlock = block_;
   mergeInfo.bufPageSize = 4096;
-  mergeInfo.mergeLimit = -1;
   mergeInfo.filesetDelimited = true;
   mergeInfo.tableEndIndex = 41;
   mergeInfo.hasGroupId = true;
@@ -35188,7 +35292,9 @@ TEST_F(ExternalWindowOperatorTest, RuntimeFilterHighMatchRate) {
 }
 
 TEST(SortSpillSecurityTest, RowIdFileRoundTripAcrossReadBlocks) {
-  const int32_t rowCount = 1000;
+  // 15,000 row-id entries (~300 KiB) cross the 256 KiB sort index page as well
+  // as multiple 4 KiB spill read-cache blocks.
+  const int32_t rowCount = 15000;
   const int32_t pageSize = 4096;
   const int32_t rowCacheSize = 4096;
   const int64_t valueMultiplier = 7;
@@ -35292,6 +35398,232 @@ TEST(SortSpillSecurityTest, RowIdFileRoundTripAcrossReadBlocks) {
   STupleHandle* tuple = nullptr;
   EXPECT_EQ(tsortNextTuple(handle, &tuple), 0);
   EXPECT_EQ(tuple, nullptr);
+}
+
+static void runRowIdSort(int8_t payloadType, int32_t schemaBytes,
+                         int32_t numBlocks, int32_t rowsPerBlock,
+                         const std::vector<int32_t>& rowPayloadSizes,
+                         int32_t extMemSize,
+                         void (*afterFirstRow)(SSortHandle*, SSDataBlock*) =
+                             nullptr) {
+  ExecutorTempDirGuard tempDir;
+  ASSERT_EQ(tempDir.code, TSDB_CODE_SUCCESS);
+  tsTempSpace.size.avail = 1024 * 1024 * 1024;
+
+  const int32_t rowCount = numBlocks * rowsPerBlock;
+  std::vector<SSDataBlock*> inputs;
+  SSDataBlock* output = nullptr;
+  SArray* orders = nullptr;
+  SSortHandle* handle = nullptr;
+  SSortSource* source = nullptr;
+  struct Cleanup {
+    std::vector<SSDataBlock*>& inputs;
+    SSDataBlock*& output;
+    SArray*& orders;
+    SSortHandle*& handle;
+    SSortSource*& source;
+    ~Cleanup() {
+      tsortDestroySortHandle(handle);
+      taosMemoryFree(source);
+      taosArrayDestroy(orders);
+      blockDataDestroy(output);
+      for (SSDataBlock* blk : inputs) {
+        blockDataDestroy(blk);
+      }
+    }
+  } cleanup{inputs, output, orders, handle, source};
+
+  const bool isBlob = IS_STR_DATA_BLOB(payloadType);
+  const int32_t headerBytes =
+      isBlob ? BLOBSTR_HEADER_SIZE : VARSTR_HEADER_SIZE;
+  // Place payload at slot 0 and timestamp at slot 1 to exercise tsSlotId
+  // remapping in initRowIdSort across multiple spilled runs.
+  for (int32_t b = 0; b < numBlocks; ++b) {
+    SSDataBlock* blk = nullptr;
+    ASSERT_EQ(createDataBlock(&blk), 0);
+    inputs.push_back(blk);
+    auto payload = createColumnInfoData(payloadType, schemaBytes, 1);
+    SColumnInfoData ts = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, 8, 2);
+    ASSERT_EQ(blockDataAppendColInfo(blk, &payload), 0);
+    ASSERT_EQ(blockDataAppendColInfo(blk, &ts), 0);
+    ASSERT_EQ(blockDataEnsureCapacity(blk, rowsPerBlock), 0);
+    blk->info.id.uid = static_cast<uint64_t>(b + 1);
+
+    auto* pCol =
+        static_cast<SColumnInfoData*>(taosArrayGet(blk->pDataBlock, 0));
+    auto* tsCol =
+        static_cast<SColumnInfoData*>(taosArrayGet(blk->pDataBlock, 1));
+    for (int32_t r = 0; r < rowsPerBlock; ++r) {
+      int32_t origIdx = b * rowsPerBlock + r;
+      int32_t len = rowPayloadSizes[origIdx];
+      std::vector<char> buf(static_cast<size_t>(headerBytes + len));
+      if (isBlob) {
+        blobDataSetLen(buf.data(), len);
+      } else {
+        varDataSetLen(buf.data(), len);
+      }
+      for (int32_t pos = 0; pos < len; pos += 4096) {
+        char value = (char)((origIdx + pos / 4096) % 251);
+        std::memset(buf.data() + headerBytes + pos, value,
+                    (std::min)(4096, len - pos));
+      }
+      int64_t tsVal = (int64_t)r * numBlocks + (numBlocks - 1 - b);
+      ASSERT_EQ(colDataSetVal(pCol, r, buf.data(), false), 0);
+      ASSERT_EQ(colDataSetVal(tsCol, r, reinterpret_cast<char*>(&tsVal),
+                              false), 0);
+    }
+    blk->info.rows = rowsPerBlock;
+  }
+
+  orders = taosArrayInit(1, sizeof(SBlockOrderInfo));
+  ASSERT_NE(orders, nullptr);
+  SBlockOrderInfo order = {};
+  order.order = TSDB_ORDER_ASC;
+  order.slotId = 1;
+  order.compFn = reinterpret_cast<void*>(
+      getKeyComparFunc(TSDB_DATA_TYPE_TIMESTAMP, TSDB_ORDER_ASC));
+  ASSERT_NE(taosArrayPush(orders, &order), nullptr);
+
+  ASSERT_EQ(tsortCreateSortHandle(orders, SORT_BLOCK_TS_MERGE, 4096, 4,
+                                  inputs[0], "spill-batch", 0, 0, 0, &handle),
+            0);
+  ASSERT_EQ(tsortSetSortByRowId(handle, extMemSize), 0);
+  struct FetchState {
+    const std::vector<SSDataBlock*>& blocks;
+    size_t next;
+  } fetchState{inputs, 0};
+  tsortSetFetchRawDataFp(
+      handle,
+      [](void* param, SSDataBlock** res) {
+        auto* st = static_cast<FetchState*>(param);
+        *res = st->next == st->blocks.size() ? nullptr
+                                             : st->blocks[st->next++];
+        return 0;
+      },
+      nullptr, nullptr);
+  source = static_cast<SSortSource*>(taosMemoryCalloc(1, sizeof(*source)));
+  ASSERT_NE(source, nullptr);
+  source->param = &fetchState;
+  source->onlyRef = true;
+  ASSERT_EQ(tsortAddSource(handle, source), 0);
+  source = nullptr;
+  ASSERT_EQ(tsortOpen(handle), 0);
+
+  ASSERT_EQ(createOneDataBlock(inputs[0], false, &output), 0);
+  ASSERT_EQ(blockDataEnsureCapacity(output, 1), 0);
+  for (int32_t outIdx = 0; outIdx < rowCount; ++outIdx) {
+    STupleHandle* tuple = nullptr;
+    ASSERT_EQ(tsortNextTuple(handle, &tuple), 0);
+    ASSERT_NE(tuple, nullptr);
+    blockDataCleanup(output);
+    ASSERT_EQ(tsortAppendTupleToBlock(handle, output, tuple), 0);
+    int32_t b = numBlocks - 1 - (outIdx % numBlocks);
+    int32_t r = outIdx / numBlocks;
+    int32_t origIdx = b * rowsPerBlock + r;
+    int32_t expectedLen = rowPayloadSizes[origIdx];
+    auto* pCol =
+        static_cast<SColumnInfoData*>(taosArrayGet(output->pDataBlock, 0));
+    auto* tsCol =
+        static_cast<SColumnInfoData*>(taosArrayGet(output->pDataBlock, 1));
+    EXPECT_EQ(*reinterpret_cast<int64_t*>(colDataGetData(tsCol, 0)), outIdx);
+    const char* raw = colDataGetData(pCol, 0);
+    int32_t actualLen = isBlob ? blobDataLen(raw) : varDataLen(raw);
+    ASSERT_EQ(actualLen, expectedLen);
+    auto* inputCol =
+        static_cast<SColumnInfoData*>(taosArrayGet(inputs[b]->pDataBlock, 0));
+    EXPECT_EQ(std::memcmp(raw, colDataGetData(inputCol, r),
+                          headerBytes + expectedLen), 0);
+    if (outIdx == 0 && afterFirstRow != nullptr) {
+      afterFirstRow(handle, output);
+      return;
+    }
+  }
+  STupleHandle* tuple = nullptr;
+  EXPECT_EQ(tsortNextTuple(handle, &tuple), 0);
+  EXPECT_EQ(tuple, nullptr);
+}
+
+TEST(SortSpillSecurityTest, RowIdSpillBatchesWideAndBlobRows) {
+  // 4,500 bounded wide rows (~9 MiB) cross two 4 MiB write buffers and spill
+  // into two 5 MiB regions.
+  std::vector<int32_t> wideSizes(4500, 2000);
+  runRowIdSort(TSDB_DATA_TYPE_VARCHAR, 2000 + VARSTR_HEADER_SIZE, 18, 250,
+               wideSizes, 5 * 1024 * 1024);
+
+  // Unbounded BLOB rows cross the 4 MiB write buffer and exercise buffer growth
+  // for a single > 4 MiB serialized row.
+  std::vector<int32_t> blobSizes = {2 * 1024 * 1024, 3 * 1024 * 1024,
+                                    4 * 1024 * 1024 + 64 * 1024};
+  runRowIdSort(TSDB_DATA_TYPE_BLOB, 16, 3, 1, blobSizes, 16 * 1024 * 1024);
+
+  // One region shares a 1 MiB read cache across all three ordered rows.
+  // The large row starts inside the first block and ends in the fifth.
+  runRowIdSort(TSDB_DATA_TYPE_BLOB, 16, 1, 3, {17, 4 * 1024 * 1024 + 64, 31},
+               1024 * 1024);
+}
+
+TEST(SortSpillSecurityTest, LaterRowBlockShortReadReturnsFileCorrupted) {
+  static constexpr int32_t blockSize = 1024 * 1024;
+  runRowIdSort(TSDB_DATA_TYPE_BLOB, 16, 1, 3, {17, 4 * blockSize + 64, 31},
+               blockSize, [](SSortHandle* handle, SSDataBlock* output) {
+    char taskId[] = "row-spill-short-read";
+    SExecTaskInfo task = {};
+    task.id.str = taskId;
+    STableListInfo tables = {};
+    STableMergeScanInfo scan = {};
+    scan.base.pTableListInfo = &tables;
+    scan.hasGroupId = true;
+    scan.pSortHandle = handle;
+    scan.pResBlock = output;
+    SOperatorInfo op = {};
+    op.info = &scan;
+    op.pTaskInfo = &task;
+    op.resultInfo.capacity = 1;
+    op.fpSet = createOperatorFpSet(optrDummyOpenFn, doTableMergeScanNext,
+                                  nullptr, nullptr, nullptr, nullptr, nullptr,
+                                  nullptr);
+    task.pRoot = &op;
+
+    // The first row primed block zero. Read block one normally, then
+    // return a one-byte short read on block two with stale thread errno.
+    static int readCalls;
+    readCalls = 0;
+    Stub stub;
+    stub.set(taosReadFile, +[](TdFilePtr file, void* buf, int64_t count) {
+      int64_t offset = taosLSeekFile(file, 0, SEEK_CUR);
+      ++readCalls;
+      EXPECT_EQ(offset, (int64_t)readCalls * blockSize);
+      EXPECT_EQ(count, (int64_t)blockSize);
+      if (readCalls == 2) {
+        --count;
+      }
+      int64_t bytes = taosPReadFile(file, buf, count, offset);
+      EXPECT_EQ(bytes, count);
+      terrno = TSDB_CODE_INVALID_PARA;
+      return bytes;
+    });
+
+    // Verify the append boundary, then leave stale errno for the scan caller.
+    static Stub* appendStub;
+    appendStub = &stub;
+    stub.set(tsortAppendTupleToBlock,
+             +[](SSortHandle* sort, SSDataBlock* block, STupleHandle* tuple) {
+      appendStub->reset(tsortAppendTupleToBlock);
+      int32_t code = tsortAppendTupleToBlock(sort, block, tuple);
+      EXPECT_EQ(code, TSDB_CODE_FILE_CORRUPTED);
+      EXPECT_EQ(terrno, code);
+      terrno = TSDB_CODE_INVALID_PARA;
+      return code;
+    });
+
+    SSDataBlock* result = nullptr;
+    uint64_t elapsed = 0;
+    EXPECT_EQ(qExecTask(&task, &result, &elapsed), TSDB_CODE_FILE_CORRUPTED);
+    EXPECT_EQ(task.code, TSDB_CODE_FILE_CORRUPTED);
+    EXPECT_EQ(result, nullptr);
+    EXPECT_EQ(readCalls, 2);
+    appendStub = nullptr;
+  });
 }
 
 namespace {
@@ -35416,7 +35748,9 @@ _end:
 int32_t runMergeLimitSort(const std::vector<SMergeLimitFetchBlock>& script, int32_t order, int64_t mergeLimit,
                           int64_t maxRows, std::vector<std::pair<int64_t, int64_t>>* out,
                           std::vector<uint64_t>* prunedUids = nullptr,
-                          std::vector<int64_t>* rowsAfterTrim = nullptr) {
+                          std::vector<int64_t>* rowsAfterTrim = nullptr,
+                          bool sortByPk = false,
+                          int64_t* groupCutoff = nullptr) {
   SMergeLimitFetchCtx ctx;
   SArray*             orders = nullptr;
   SSortHandle*        handle = nullptr;
@@ -35436,6 +35770,12 @@ int32_t runMergeLimitSort(const std::vector<SMergeLimitFetchBlock>& script, int3
     orderInfo.slotId = 0;
     orderInfo.compFn = reinterpret_cast<void*>(getKeyComparFunc(TSDB_DATA_TYPE_TIMESTAMP, order));
     if (taosArrayPush(orders, &orderInfo) == nullptr) goto _end;
+    if (sortByPk) {
+      orderInfo.slotId = 1;
+      orderInfo.compFn = reinterpret_cast<void*>(
+          getKeyComparFunc(TSDB_DATA_TYPE_BIGINT, order));
+      if (taosArrayPush(orders, &orderInfo) == nullptr) goto _end;
+    }
   }
   // The merge path builds its page buffer from the schema of the first input
   // block, so hand it one (the handle takes a copy and does not own it).
@@ -35443,6 +35783,7 @@ int32_t runMergeLimitSort(const std::vector<SMergeLimitFetchBlock>& script, int3
                                "merge-limit-test", 0, 0, 0, &handle);
   if (code != 0) goto _end;
   tsortSetMergeLimit(handle, mergeLimit);
+  tsortBindGroupMergeLimitTs(handle, groupCutoff);
   ctx.pruneHandle = handle;
   ctx.rowsAfterTrim = rowsAfterTrim;
   tsortSetFetchRawDataFp(handle, mergeLimitTestFetch, nullptr, nullptr);
@@ -35472,6 +35813,34 @@ _end:
   destroyMergeLimitFetchCtx(&ctx);
   taosArrayDestroy(orders);
   return code;
+}
+
+TEST(SortMergeLimitTest, GroupCutoffSurvivesReplacingSorter) {
+  ExecutorTempDirGuard tempDir;
+  ASSERT_EQ(tempDir.code, TSDB_CODE_SUCCESS);
+  for (int32_t order : {TSDB_ORDER_ASC, TSDB_ORDER_DESC}) {
+    SCOPED_TRACE(order);
+    bool asc = order == TSDB_ORDER_ASC;
+    int64_t sign = asc ? 1 : -1;
+    int64_t cutoff = asc ? INT64_MAX : INT64_MIN;
+    std::vector<std::pair<int64_t, int64_t>> out;
+    std::vector<SMergeLimitFetchBlock> prefix = {
+        {1, {10 * sign, 20 * sign, 30 * sign}, {10, 20, 30}}};
+    ASSERT_EQ(runMergeLimitSort(prefix, order, 2, 2, &out, nullptr, nullptr,
+                                false, &cutoff),
+              TSDB_CODE_SUCCESS);
+    ASSERT_EQ(cutoff, 20 * sign);
+
+    std::vector<SMergeLimitFetchBlock> next = {
+        {2, {40 * sign, 50 * sign}, {40, 50}},
+        {3, {20 * sign}, {20}},
+    };
+    ASSERT_EQ(runMergeLimitSort(next, order, 2, 2, &out, nullptr, nullptr,
+                                false, &cutoff),
+              TSDB_CODE_SUCCESS);
+    ASSERT_EQ(out.size(), 1U);
+    EXPECT_EQ(out[0].first, 20 * sign);
+  }
 }
 
 // The merge-limit fetch path must emit exactly the first mergeLimit rows of
@@ -35532,6 +35901,38 @@ TEST(SortMergeLimitTest, LimitedOutputMatchesUnlimitedPrefixDesc) {
     EXPECT_EQ(limited.size(), (size_t)TMIN(mergeLimit, (int64_t)unlimited.size()));
     for (size_t i = 0; i < limited.size(); ++i) {
       EXPECT_EQ(limited[i], unlimited[i]) << "row " << i << " of " << mergeLimit;
+    }
+  }
+}
+
+TEST(SortMergeLimitTest, UnlimitedMergeKeepsOrderAcrossPageChanges) {
+  ExecutorTempDirGuard tempDir;
+  ASSERT_EQ(tempDir.code, TSDB_CODE_SUCCESS);
+  constexpr int32_t runCount = 3;
+  constexpr int32_t rowsPerRun = 400;
+  constexpr int32_t totalRows = runCount * rowsPerRun;
+
+  for (int32_t order : {TSDB_ORDER_ASC, TSDB_ORDER_DESC}) {
+    SCOPED_TRACE(order);
+    std::vector<SMergeLimitFetchBlock> script(runCount);
+    for (int32_t i = 0; i < runCount; ++i) {
+      auto& run = script[i];
+      run.uid = i + 1;
+      for (int32_t row = 0; row < rowsPerRun; ++row) {
+        int64_t ts = order == TSDB_ORDER_ASC ? row : rowsPerRun - 1 - row;
+        run.ts.push_back(ts);
+        int64_t pkOffset = order == TSDB_ORDER_ASC ? runCount - 1 - i : i;
+        run.val.push_back(ts * runCount + pkOffset);
+      }
+    }
+
+    std::vector<std::pair<int64_t, int64_t>> out;
+    ASSERT_EQ(runMergeLimitSort(script, order, -1, totalRows + 1, &out, nullptr,
+                                nullptr, true), 0);
+    ASSERT_EQ(out.size(), static_cast<size_t>(totalRows));
+    for (int64_t row = 0; row < totalRows; ++row) {
+      int64_t pk = order == TSDB_ORDER_ASC ? row : totalRows - 1 - row;
+      EXPECT_EQ(out[row], std::make_pair(pk / runCount, pk));
     }
   }
 }
@@ -36645,3 +37046,1483 @@ TEST_F(LastScanConditionTest, WrappedInputSlotMustMatchScanMapping) {
   EXPECT_EQ(LAST_SCAN_NONE, cond_.lastScanType);
   EXPECT_FALSE(cond_.allowLastScanTail);
 }
+
+extern "C" int32_t doTableMergeScanParaSubTablesNext(SOperatorInfo* pOperator,
+                                                     SSDataBlock** ppRes);
+
+namespace {
+
+struct ParaMergeTestRow {
+  uint64_t groupId;
+  int64_t  ts;
+  int32_t  pk;
+  int32_t  val;
+
+  bool operator==(const ParaMergeTestRow& other) const {
+    return groupId == other.groupId && ts == other.ts && pk == other.pk &&
+           val == other.val;
+  }
+};
+
+struct ParaMergeScriptedBlock {
+  int32_t              blockId;
+  std::vector<int64_t> ts;
+  std::vector<int32_t> pk;
+  std::vector<int32_t> val;
+};
+
+struct ParaMergeOpenRecord {
+  uint64_t    uid;
+  STimeWindow window;
+  int32_t     order;
+};
+
+struct ParaMergeMockStorage;
+
+struct ParaMergeMockReader {
+  ParaMergeMockStorage* storage;
+  uint64_t              uid;
+  STimeWindow           window;
+  int32_t               order;
+  SSDataBlock*          resBlock;
+  size_t                nextBlockIdx;
+  bool                  hasActiveBlock;
+  int32_t               activeBlockId;
+  std::vector<int64_t>  activeTs;
+  std::vector<int32_t>  activePk;
+  std::vector<int32_t>  activeVal;
+};
+
+struct ParaMergeCutoffCall {
+  uint64_t uid;
+  int64_t  cutoffTs;
+};
+
+struct ParaMergeMockStorage {
+  std::map<int32_t, int64_t> filesetEnds;
+  std::map<uint64_t, std::vector<ParaMergeScriptedBlock>> tableBlocks;
+  std::map<uint64_t, size_t>                              tableProgress;
+  std::vector<ParaMergeOpenRecord>                        opens;
+  std::vector<ParaMergeCutoffCall>                        cutoffCalls;
+  std::vector<int32_t>                                    nextBlockIds;
+  std::vector<int32_t>                                    retrievedBlockIds;
+  int32_t                                                 openCalls;
+  int32_t                                                 closeCalls;
+  int32_t                                                 nextCalls;
+  int32_t                                                 nextCutoffCalls;
+  int32_t                                                 retrieveCalls;
+  int32_t                                                 releaseCalls;
+
+  ParaMergeMockStorage()
+      : openCalls(0),
+        closeCalls(0),
+        nextCalls(0),
+        nextCutoffCalls(0),
+        retrieveCalls(0),
+        releaseCalls(0) {}
+
+  void resetCounts() {
+    tableProgress.clear();
+    opens.clear();
+    cutoffCalls.clear();
+    nextBlockIds.clear();
+    retrievedBlockIds.clear();
+    openCalls = 0;
+    closeCalls = 0;
+    nextCalls = 0;
+    nextCutoffCalls = 0;
+    retrieveCalls = 0;
+    releaseCalls = 0;
+  }
+};
+
+Stub*   gParaMergeTreeStub = nullptr;
+int32_t gParaMergeTreeCreateCalls = 0;
+
+int32_t countedParaMergeTreeCreate(SMultiwayMergeTreeInfo** pTree,
+                                   uint32_t numOfEntries, void* param,
+                                   __merge_compare_fn_t compareFn) {
+  ++gParaMergeTreeCreateCalls;
+  gParaMergeTreeStub->reset(tMergeTreeCreate);
+  int32_t code = tMergeTreeCreate(pTree, numOfEntries, param, compareFn);
+  gParaMergeTreeStub->set(tMergeTreeCreate, countedParaMergeTreeCreate);
+  return code;
+}
+
+void paraMergeMockMetaInit(SMetaReader* pReader, void* pVnode, int32_t flags,
+                           SStoreMeta* pMetaFn, int64_t txnId) {
+  (void)pVnode;
+  (void)flags;
+  (void)pMetaFn;
+  (void)txnId;
+  if (pReader != nullptr) {
+    memset(pReader, 0, sizeof(*pReader));
+  }
+}
+
+int32_t paraMergeMockMetaGetByUid(SMetaReader* pReader, tb_uid_t uid) {
+  if (pReader == nullptr) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  pReader->me.type = TSDB_CHILD_TABLE;
+  pReader->me.uid = uid;
+  pReader->me.ctbEntry.suid = 1000;
+  return TSDB_CODE_SUCCESS;
+}
+
+void paraMergeMockMetaReleaseLock(SMetaReader* pReader) { (void)pReader; }
+void paraMergeMockMetaClear(SMetaReader* pReader) { (void)pReader; }
+
+int32_t paraMergeMockReaderOpen(void* pVnode, SQueryTableDataCond* pCond,
+                                void* pTableList, int32_t numOfTables,
+                                SSDataBlock* pResBlock, void** ppReader,
+                                const char* idstr, SHashObj** pIgnoreTables) {
+  (void)idstr;
+  (void)pIgnoreTables;
+  if (pVnode == nullptr || pCond == nullptr || pTableList == nullptr ||
+      numOfTables != 1 || ppReader == nullptr) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  ParaMergeMockStorage* storage = static_cast<ParaMergeMockStorage*>(pVnode);
+  const STableKeyInfo*  keyInfo =
+      static_cast<const STableKeyInfo*>(pTableList);
+  ++storage->openCalls;
+  ParaMergeOpenRecord rec;
+  rec.uid = keyInfo->uid;
+  rec.window = pCond->twindows;
+  rec.order = pCond->order;
+  storage->opens.push_back(rec);
+
+  ParaMergeMockReader* reader = new ParaMergeMockReader();
+  reader->storage = storage;
+  reader->uid = keyInfo->uid;
+  reader->window = pCond->twindows;
+  reader->order = pCond->order;
+  reader->resBlock = pResBlock;
+  reader->nextBlockIdx = storage->tableProgress[keyInfo->uid];
+  reader->hasActiveBlock = false;
+  reader->activeBlockId = -1;
+  *ppReader = reader;
+  return TSDB_CODE_SUCCESS;
+}
+
+void paraMergeMockReaderClose(void* pReader) {
+  if (pReader == nullptr) {
+    return;
+  }
+  ParaMergeMockReader* reader = static_cast<ParaMergeMockReader*>(pReader);
+  reader->storage->tableProgress[reader->uid] = reader->nextBlockIdx;
+  ++reader->storage->closeCalls;
+  delete reader;
+}
+
+int32_t paraMergeMockNextBlockImpl(ParaMergeMockReader* reader, bool* hasNext) {
+  if (reader == nullptr || hasNext == nullptr) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *hasNext = false;
+  reader->hasActiveBlock = false;
+  ++reader->storage->nextCalls;
+
+  if (reader->window.skey > reader->window.ekey) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  std::map<uint64_t, std::vector<ParaMergeScriptedBlock>>::const_iterator it =
+      reader->storage->tableBlocks.find(reader->uid);
+  if (it == reader->storage->tableBlocks.end()) {
+    return TSDB_CODE_SUCCESS;
+  }
+  const std::vector<ParaMergeScriptedBlock>& blocks = it->second;
+  const bool asc = (reader->order == TSDB_ORDER_ASC);
+
+  while (reader->nextBlockIdx < blocks.size()) {
+    const ParaMergeScriptedBlock& blk = blocks[reader->nextBlockIdx];
+    if (blk.ts.empty()) {
+      ++reader->nextBlockIdx;
+      continue;
+    }
+    int64_t minTs = (std::min)(blk.ts.front(), blk.ts.back());
+    int64_t maxTs = (std::max)(blk.ts.front(), blk.ts.back());
+    if (blk.blockId != -99) {
+      if ((asc && minTs > reader->window.ekey) ||
+          (!asc && maxTs < reader->window.skey)) {
+        return TSDB_CODE_SUCCESS;
+      }
+      ++reader->nextBlockIdx;
+      if ((asc && maxTs < reader->window.skey) ||
+          (!asc && minTs > reader->window.ekey)) {
+        continue;
+      }
+    } else {
+      ++reader->nextBlockIdx;
+    }
+
+    reader->activeTs.clear();
+    reader->activePk.clear();
+    reader->activeVal.clear();
+    for (size_t i = 0; i < blk.ts.size(); ++i) {
+      int64_t t = blk.ts[i];
+      if (blk.blockId == -99 ||
+          (t >= reader->window.skey && t <= reader->window.ekey)) {
+        reader->activeTs.push_back(t);
+        reader->activePk.push_back(blk.pk[i]);
+        reader->activeVal.push_back(blk.val[i]);
+      }
+    }
+    if (reader->activeTs.empty()) {
+      continue;
+    }
+
+    reader->hasActiveBlock = true;
+    reader->activeBlockId = blk.blockId;
+    reader->storage->nextBlockIds.push_back(blk.blockId);
+
+    SSDataBlock* out = reader->resBlock;
+    blockDataCleanup(out);
+    out->info.rows = static_cast<int64_t>(reader->activeTs.size());
+    out->info.id.uid = reader->uid;
+    out->info.window.skey =
+        (std::min)(reader->activeTs.front(), reader->activeTs.back());
+    out->info.window.ekey =
+        (std::max)(reader->activeTs.front(), reader->activeTs.back());
+    out->info.lastScanCandidate = false;
+    *hasNext = true;
+    return TSDB_CODE_SUCCESS;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t paraMergeMockNextDataBlock(void* pReader, bool* hasNext) {
+  return paraMergeMockNextBlockImpl(
+      static_cast<ParaMergeMockReader*>(pReader), hasNext);
+}
+
+int32_t paraMergeMockNextDataBlockWithCutoff(void* pReader, int64_t cutoffTs,
+                                             bool* hasNext) {
+  ParaMergeMockReader* reader = static_cast<ParaMergeMockReader*>(pReader);
+  if (reader == nullptr || hasNext == nullptr) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  ++reader->storage->nextCutoffCalls;
+  ParaMergeCutoffCall rec;
+  rec.uid = reader->uid;
+  rec.cutoffTs = cutoffTs;
+  reader->storage->cutoffCalls.push_back(rec);
+  if (reader->order == TSDB_ORDER_ASC) {
+    if (cutoffTs < reader->window.ekey) {
+      reader->window.ekey = cutoffTs;
+    }
+  } else {
+    if (cutoffTs > reader->window.skey) {
+      reader->window.skey = cutoffTs;
+    }
+  }
+  return paraMergeMockNextBlockImpl(reader, hasNext);
+}
+
+int32_t paraMergeMockRetrieveDataBlock(void* pReader, SSDataBlock** ppBlock) {
+  if (pReader == nullptr || ppBlock == nullptr) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  ParaMergeMockReader* reader = static_cast<ParaMergeMockReader*>(pReader);
+  if (!reader->hasActiveBlock) {
+    return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+  ++reader->storage->retrieveCalls;
+  reader->storage->retrievedBlockIds.push_back(reader->activeBlockId);
+
+  SSDataBlock* out = reader->resBlock;
+  int32_t      rows = static_cast<int32_t>(reader->activeTs.size());
+  int32_t      code = blockDataEnsureCapacity(out, rows);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  SColumnInfoData* tsCol =
+      static_cast<SColumnInfoData*>(taosArrayGet(out->pDataBlock, 0));
+  SColumnInfoData* pkCol =
+      static_cast<SColumnInfoData*>(taosArrayGet(out->pDataBlock, 1));
+  SColumnInfoData* valCol =
+      static_cast<SColumnInfoData*>(taosArrayGet(out->pDataBlock, 2));
+  for (int32_t i = 0; i < rows; ++i) {
+    code = colDataSetVal(tsCol, i,
+                         reinterpret_cast<const char*>(&reader->activeTs[i]),
+                         false);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    code = colDataSetVal(pkCol, i,
+                         reinterpret_cast<const char*>(&reader->activePk[i]),
+                         false);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    code = colDataSetVal(valCol, i,
+                         reinterpret_cast<const char*>(&reader->activeVal[i]),
+                         false);
+    if (code != TSDB_CODE_SUCCESS) return code;
+  }
+  out->info.rows = rows;
+  out->info.dataLoad = 1;
+  reader->hasActiveBlock = false;
+  *ppBlock = out;
+  return TSDB_CODE_SUCCESS;
+}
+
+void paraMergeMockReleaseDataBlock(void* pReader) {
+  if (pReader == nullptr) {
+    return;
+  }
+  ParaMergeMockReader* reader = static_cast<ParaMergeMockReader*>(pReader);
+  reader->hasActiveBlock = false;
+  ++reader->storage->releaseCalls;
+}
+
+int32_t paraMergeMockRetrieveSMA(void* pReader, SSDataBlock* pBlock,
+                                 bool* allHave, bool* hasNullSma,
+                                 int64_t* sourceRows) {
+  (void)pReader;
+  if (allHave != nullptr) *allHave = false;
+  if (hasNullSma != nullptr) *hasNullSma = false;
+  if (sourceRows != nullptr && pBlock != nullptr) {
+    *sourceRows = pBlock->info.rows;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+void paraMergeMockSetExecInfo(const void* pReader,
+                              STableScanAnalyzeInfo* pExecInfo) {
+  (void)pReader;
+  (void)pExecInfo;
+}
+
+class ParaTablesSortMergeTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    ASSERT_EQ(tempDir_.code, TSDB_CODE_SUCCESS);
+    savedCountAlwaysReturnValue_ = tsCountAlwaysReturnValue;
+    ASSERT_EQ(qExecutorInit(), TSDB_CODE_SUCCESS);
+    gParaMergeTreeCreateCalls = 0;
+    gParaMergeTreeStub = &treeStub_;
+    treeStub_.set(tMergeTreeCreate, countedParaMergeTreeCreate);
+  }
+
+  void TearDown() override {
+    destroyBuiltOperator();
+    treeStub_.reset(tMergeTreeCreate);
+    gParaMergeTreeStub = nullptr;
+    tsCountAlwaysReturnValue = savedCountAlwaysReturnValue_;
+  }
+
+  void destroyBuiltOperator() {
+    if (op_ != nullptr) {
+      destroyOperator(op_);
+      op_ = nullptr;
+    }
+    if (scanNode_ != nullptr) {
+      nodesDestroyNode(reinterpret_cast<SNode*>(scanNode_));
+      scanNode_ = nullptr;
+    }
+  }
+
+  SColumnNode* makeScanColumn(col_id_t colId, int8_t type, int32_t bytes,
+                              int32_t slotId, bool isPk) {
+    SColumnNode* col = nullptr;
+    if (nodesMakeNode(QUERY_NODE_COLUMN, reinterpret_cast<SNode**>(&col)) !=
+        TSDB_CODE_SUCCESS) {
+      return nullptr;
+    }
+    col->node.resType.type = type;
+    col->node.resType.bytes = bytes;
+    col->colId = colId;
+    col->colType = COLUMN_TYPE_COLUMN;
+    col->slotId = slotId;
+    col->dataBlockId = 1;
+    col->isPrimTs = (colId == PRIMARYKEY_TIMESTAMP_COL_ID);
+    col->isPk = isPk;
+    return col;
+  }
+
+  SDataBlockDescNode* makeThreeColDesc() {
+    SDataBlockDescNode* desc = nullptr;
+    if (nodesMakeNode(QUERY_NODE_DATABLOCK_DESC,
+                      reinterpret_cast<SNode**>(&desc)) != TSDB_CODE_SUCCESS) {
+      return nullptr;
+    }
+    desc->dataBlockId = 1;
+    const int8_t  types[3] = {TSDB_DATA_TYPE_TIMESTAMP, TSDB_DATA_TYPE_INT,
+                              TSDB_DATA_TYPE_INT};
+    const int32_t sizes[3] = {static_cast<int32_t>(sizeof(int64_t)),
+                              static_cast<int32_t>(sizeof(int32_t)),
+                              static_cast<int32_t>(sizeof(int32_t))};
+    int32_t totalBytes = 0;
+    for (int32_t i = 0; i < 3; ++i) {
+      SSlotDescNode* slot = nullptr;
+      if (nodesMakeNode(QUERY_NODE_SLOT_DESC,
+                        reinterpret_cast<SNode**>(&slot)) !=
+          TSDB_CODE_SUCCESS) {
+        nodesDestroyNode(reinterpret_cast<SNode*>(desc));
+        return nullptr;
+      }
+      slot->slotId = i;
+      slot->dataType.type = types[i];
+      slot->dataType.bytes = sizes[i];
+      slot->output = true;
+      totalBytes += sizes[i];
+      if (nodesListMakeStrictAppend(&desc->pSlots,
+                                    reinterpret_cast<SNode*>(slot)) !=
+          TSDB_CODE_SUCCESS) {
+        nodesDestroyNode(reinterpret_cast<SNode*>(desc));
+        return nullptr;
+      }
+    }
+    desc->totalRowSize = totalBytes;
+    desc->outputRowSize = totalBytes;
+    return desc;
+  }
+
+  void buildOperator(const std::vector<std::pair<uint64_t, uint64_t>>& tables,
+                     int32_t order, int64_t limit, int64_t offset,
+                     int32_t capacity, bool paraTablesSort = true,
+                     bool dynamicOp = false, bool needCountEmpty = false,
+                     STimeWindow scanRange = {0, 1000000000LL},
+                     bool filterValEqOne = false,
+                     bool installCutoffApi = true,
+                     bool enableTimeAlign = false) {
+    destroyBuiltOperator();
+    storage_.resetCounts();
+    gParaMergeTreeCreateCalls = 0;
+
+    memset(&task_, 0, sizeof(task_));
+    snprintf(taskId_, sizeof(taskId_), "para-merge-test");
+    task_.id.str = taskId_;
+    task_.window = scanRange;
+    task_.storageAPI.tsdReader.tsdReaderFilesetEnd =
+        [](void* ptr, int64_t* bound) {
+          auto* r = static_cast<ParaMergeMockReader*>(ptr);
+          auto it = r->storage->filesetEnds.find(r->activeBlockId);
+          if (it == r->storage->filesetEnds.end()) return false;
+          *bound = it->second;
+          return true;
+        };
+    task_.storageAPI.tsdReader.tsdReaderOpen = paraMergeMockReaderOpen;
+    task_.storageAPI.tsdReader.tsdReaderClose = paraMergeMockReaderClose;
+    task_.storageAPI.tsdReader.tsdNextDataBlock = paraMergeMockNextDataBlock;
+    task_.storageAPI.tsdReader.tsdNextDataBlockWithCutoff =
+        installCutoffApi ? paraMergeMockNextDataBlockWithCutoff : nullptr;
+    task_.storageAPI.tsdReader.tsdReaderRetrieveDataBlock =
+        paraMergeMockRetrieveDataBlock;
+    task_.storageAPI.tsdReader.tsdReaderReleaseDataBlock =
+        paraMergeMockReleaseDataBlock;
+    task_.storageAPI.tsdReader.tsdReaderRetrieveBlockSMAInfo =
+        paraMergeMockRetrieveSMA;
+    task_.storageAPI.tsdReader.tsdReaderSetExecInfo = paraMergeMockSetExecInfo;
+    task_.storageAPI.metaReaderFn.initReader = paraMergeMockMetaInit;
+    task_.storageAPI.metaReaderFn.getTableEntryByUid =
+        paraMergeMockMetaGetByUid;
+    task_.storageAPI.metaReaderFn.readerReleaseLock =
+        paraMergeMockMetaReleaseLock;
+    task_.storageAPI.metaReaderFn.clearReader = paraMergeMockMetaClear;
+
+    ASSERT_EQ(nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN,
+                            reinterpret_cast<SNode**>(&scanNode_)),
+              TSDB_CODE_SUCCESS);
+    scanNode_->paraTablesSort = paraTablesSort;
+    scanNode_->scan.node.dynamicOp = dynamicOp;
+    scanNode_->needCountEmptyTable = needCountEmpty;
+    scanNode_->scanRange = scanRange;
+    if (order == TSDB_ORDER_ASC) {
+      scanNode_->scanSeq[0] = 1;
+      scanNode_->scanSeq[1] = 0;
+    } else {
+      scanNode_->scanSeq[0] = 0;
+      scanNode_->scanSeq[1] = 1;
+    }
+    scanNode_->scan.node.pOutputDataBlockDesc = makeThreeColDesc();
+    ASSERT_NE(scanNode_->scan.node.pOutputDataBlockDesc, nullptr);
+
+    const col_id_t colIds[3] = {PRIMARYKEY_TIMESTAMP_COL_ID, 2, 3};
+    const int8_t   colTypes[3] = {TSDB_DATA_TYPE_TIMESTAMP, TSDB_DATA_TYPE_INT,
+                                  TSDB_DATA_TYPE_INT};
+    const int32_t  colBytes[3] = {static_cast<int32_t>(sizeof(int64_t)),
+                                  static_cast<int32_t>(sizeof(int32_t)),
+                                  static_cast<int32_t>(sizeof(int32_t))};
+    for (int32_t i = 0; i < 3; ++i) {
+      STargetNode* target = nullptr;
+      ASSERT_EQ(nodesMakeNode(QUERY_NODE_TARGET,
+                              reinterpret_cast<SNode**>(&target)),
+                TSDB_CODE_SUCCESS);
+      target->slotId = i;
+      target->pExpr = reinterpret_cast<SNode*>(
+          makeScanColumn(colIds[i], colTypes[i], colBytes[i], i, i == 1));
+      ASSERT_NE(target->pExpr, nullptr);
+      ASSERT_EQ(nodesListMakeStrictAppend(&scanNode_->scan.pScanCols,
+                                          reinterpret_cast<SNode*>(target)),
+                TSDB_CODE_SUCCESS);
+    }
+
+    if (filterValEqOne) {
+      SColumnNode* filterCol =
+          makeScanColumn(3, TSDB_DATA_TYPE_INT,
+                         static_cast<int32_t>(sizeof(int32_t)), 2, false);
+      ASSERT_NE(filterCol, nullptr);
+      scanNode_->scan.node.pConditions = makeEqualCond(
+          reinterpret_cast<SNode*>(filterCol), makeIntValue(1));
+      ASSERT_NE(scanNode_->scan.node.pConditions, nullptr);
+    }
+
+    if (enableTimeAlign) {
+      SColumnNode* alignCol =
+          makeScanColumn(3, TSDB_DATA_TYPE_INT,
+                         static_cast<int32_t>(sizeof(int32_t)), 2, false);
+      ASSERT_NE(alignCol, nullptr);
+      alignCol->alignMethod = 0;
+      ASSERT_EQ(nodesListMakeStrictAppend(&scanNode_->pAlignCols,
+                                          reinterpret_cast<SNode*>(alignCol)),
+                TSDB_CODE_SUCCESS);
+    }
+
+    if (limit >= 0) {
+      SLimitNode* limitNode = nullptr;
+      SValueNode* limitVal = nullptr;
+      ASSERT_EQ(nodesMakeNode(QUERY_NODE_LIMIT,
+                              reinterpret_cast<SNode**>(&limitNode)),
+                TSDB_CODE_SUCCESS);
+      ASSERT_EQ(nodesMakeNode(QUERY_NODE_VALUE,
+                              reinterpret_cast<SNode**>(&limitVal)),
+                TSDB_CODE_SUCCESS);
+      limitVal->node.resType.type = TSDB_DATA_TYPE_BIGINT;
+      limitVal->node.resType.bytes = sizeof(limit);
+      ASSERT_EQ(nodesSetValueNodeValue(limitVal, &limit), TSDB_CODE_SUCCESS);
+      limitVal->translate = true;
+      limitNode->limit = limitVal;
+      if (offset >= 0) {
+        SValueNode* offsetVal = nullptr;
+        ASSERT_EQ(nodesMakeNode(QUERY_NODE_VALUE,
+                                reinterpret_cast<SNode**>(&offsetVal)),
+                  TSDB_CODE_SUCCESS);
+        offsetVal->node.resType.type = TSDB_DATA_TYPE_BIGINT;
+        offsetVal->node.resType.bytes = sizeof(offset);
+        ASSERT_EQ(nodesSetValueNodeValue(offsetVal, &offset),
+                  TSDB_CODE_SUCCESS);
+        offsetVal->translate = true;
+        limitNode->offset = offsetVal;
+      }
+      scanNode_->scan.node.pLimit = reinterpret_cast<SNode*>(limitNode);
+    }
+
+    STableListInfo* tableList = tableListCreate();
+    ASSERT_NE(tableList, nullptr);
+    for (size_t i = 0; i < tables.size(); ++i) {
+      ASSERT_EQ(
+          tableListAddTableInfo(tableList, tables[i].first, tables[i].second),
+          TSDB_CODE_SUCCESS);
+    }
+
+    SReadHandle readHandle = {};
+    readHandle.vnode = &storage_;
+
+    ASSERT_EQ(createTableMergeScanOperatorInfo(scanNode_, &readHandle,
+                                               tableList, &task_, &op_),
+              TSDB_CODE_SUCCESS);
+    ASSERT_NE(op_, nullptr);
+    op_->resultInfo.capacity = capacity;
+    STableMergeScanInfo* info = static_cast<STableMergeScanInfo*>(op_->info);
+    ASSERT_EQ(blockDataEnsureCapacity(info->pResBlock, capacity),
+              TSDB_CODE_SUCCESS);
+  }
+
+  int32_t fetchOneBatch(std::vector<ParaMergeTestRow>* outBatch,
+                        bool* gotBlock) {
+    SSDataBlock* res = nullptr;
+    int32_t      jmpCode = setjmp(task_.env);
+    if (jmpCode != TSDB_CODE_SUCCESS) {
+      return jmpCode;
+    }
+    int32_t code = op_->fpSet.getNextFn(op_, &res);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+    if (res == nullptr) {
+      *gotBlock = false;
+      return TSDB_CODE_SUCCESS;
+    }
+    *gotBlock = true;
+    SColumnInfoData* tsCol =
+        static_cast<SColumnInfoData*>(taosArrayGet(res->pDataBlock, 0));
+    SColumnInfoData* pkCol =
+        static_cast<SColumnInfoData*>(taosArrayGet(res->pDataBlock, 1));
+    SColumnInfoData* valCol =
+        static_cast<SColumnInfoData*>(taosArrayGet(res->pDataBlock, 2));
+    const int64_t* tsData = reinterpret_cast<const int64_t*>(tsCol->pData);
+    const int32_t* pkData = reinterpret_cast<const int32_t*>(pkCol->pData);
+    const int32_t* valData = reinterpret_cast<const int32_t*>(valCol->pData);
+    for (int64_t i = 0; i < res->info.rows; ++i) {
+      ParaMergeTestRow row;
+      row.groupId = res->info.id.groupId;
+      row.ts = tsData[i];
+      row.pk = pkData[i];
+      row.val = valData[i];
+      outBatch->push_back(row);
+    }
+    return TSDB_CODE_SUCCESS;
+  }
+
+  int32_t drainAll(std::vector<ParaMergeTestRow>* outRows,
+                   int32_t* numNonNullBatches = nullptr) {
+    outRows->clear();
+    int32_t batches = 0;
+    while (true) {
+      bool gotBlock = false;
+      int32_t code = fetchOneBatch(outRows, &gotBlock);
+      if (code != TSDB_CODE_SUCCESS) {
+        return code;
+      }
+      if (!gotBlock) {
+        break;
+      }
+      ++batches;
+    }
+    if (numNonNullBatches != nullptr) {
+      *numNonNullBatches = batches;
+    }
+    return TSDB_CODE_SUCCESS;
+  }
+
+  ExecutorTempDirGuard tempDir_;
+  Stub                 treeStub_;
+  int32_t              savedCountAlwaysReturnValue_ = 0;
+  ParaMergeMockStorage storage_;
+  SExecTaskInfo        task_ = {};
+  char                 taskId_[64] = {};
+  STableScanPhysiNode* scanNode_ = nullptr;
+  SOperatorInfo*       op_ = nullptr;
+};
+
+TEST_F(ParaTablesSortMergeTest,
+       LimitZeroOffsetFiveMultiGroupSkipsReadersTreeAndEmptyCount) {
+  tsCountAlwaysReturnValue = 1;
+  for (int32_t order : {TSDB_ORDER_ASC, TSDB_ORDER_DESC}) {
+    SCOPED_TRACE(order);
+    storage_.tableBlocks.clear();
+    ParaMergeScriptedBlock blk;
+    blk.blockId = 1;
+    blk.ts = (order == TSDB_ORDER_ASC) ? std::vector<int64_t>{10, 20}
+                                       : std::vector<int64_t>{20, 10};
+    blk.pk = {1, 2};
+    blk.val = {100, 200};
+    storage_.tableBlocks[101].push_back(blk);
+    storage_.tableBlocks[102].push_back(blk);
+    // Group 20 intentionally has no blocks to also exercise needCountEmptyTable.
+    storage_.tableBlocks[301].push_back(blk);
+    storage_.tableBlocks[302].push_back(blk);
+
+    std::vector<std::pair<uint64_t, uint64_t>> tables;
+    tables.push_back(std::make_pair(101ULL, 10ULL));
+    tables.push_back(std::make_pair(102ULL, 10ULL));
+    tables.push_back(std::make_pair(201ULL, 20ULL));
+    tables.push_back(std::make_pair(202ULL, 20ULL));
+    tables.push_back(std::make_pair(203ULL, 20ULL));
+    tables.push_back(std::make_pair(301ULL, 30ULL));
+    tables.push_back(std::make_pair(302ULL, 30ULL));
+
+    ASSERT_NO_FATAL_FAILURE(
+        buildOperator(tables, order, 0, 5, 16, true, false, true));
+
+    std::vector<ParaMergeTestRow> rows;
+    int32_t                       batches = -1;
+    ASSERT_EQ(drainAll(&rows, &batches), TSDB_CODE_SUCCESS);
+    EXPECT_TRUE(rows.empty());
+    EXPECT_EQ(batches, 0);
+    EXPECT_EQ(op_->status, OP_EXEC_DONE);
+    EXPECT_EQ(storage_.openCalls, 0);
+    EXPECT_EQ(storage_.nextCalls, 0);
+    EXPECT_EQ(storage_.retrieveCalls, 0);
+    EXPECT_EQ(gParaMergeTreeCreateCalls, 0);
+
+    STableMergeScanInfo* info = static_cast<STableMergeScanInfo*>(op_->info);
+    EXPECT_EQ(info->groupId, 30ULL);
+    EXPECT_EQ(info->tableStartIndex, 5);
+    EXPECT_EQ(info->tableEndIndex, 6);
+  }
+}
+
+TEST_F(ParaTablesSortMergeTest,
+       CrossBatchOffsetAndBlockTailLastRowStopsWithoutReplenish) {
+  for (int32_t order : {TSDB_ORDER_ASC, TSDB_ORDER_DESC}) {
+    SCOPED_TRACE(order);
+    storage_.tableBlocks.clear();
+
+    // Total needed rows = LIMIT 10 + OFFSET 2000 = 2010, with capacity = 1024.
+    // Interleave uid 101 (even positions 0, 2, ..., 2008 -> 1005 rows in block
+    // 11, followed by tail block 12) and uid 102 (odd positions 1, 3, ..., 2009
+    // -> 1005 rows in block 21, followed by tail block 22).
+    // The 2010th merged row (0-based index 2009) is the EXACT LAST ROW of
+    // block 21 on uid 102. Replenishing uid 102 after copying that row would
+    // fetch tail block 22.
+    ParaMergeScriptedBlock b11;
+    b11.blockId = 11;
+    ParaMergeScriptedBlock b12;
+    b12.blockId = 12;
+    ParaMergeScriptedBlock b21;
+    b21.blockId = 21;
+    ParaMergeScriptedBlock b22;
+    b22.blockId = 22;
+
+    std::vector<ParaMergeTestRow> fullExpected;
+    const int64_t                 baseTs = 100000;
+    for (int32_t idx = 0; idx < 2200; ++idx) {
+      int64_t ts = (order == TSDB_ORDER_ASC) ? (baseTs + idx * 10)
+                                             : (baseTs + (3000 - idx) * 10);
+      int32_t pk = (idx % 2 == 0) ? 1 : 2;
+      int32_t val = idx + 1;
+      ParaMergeTestRow r;
+      r.groupId = 1ULL;
+      r.ts = ts;
+      r.pk = pk;
+      r.val = val;
+      fullExpected.push_back(r);
+
+      if (idx % 2 == 0) {
+        ParaMergeScriptedBlock& dst = (b11.ts.size() < 1005U) ? b11 : b12;
+        dst.ts.push_back(ts);
+        dst.pk.push_back(pk);
+        dst.val.push_back(val);
+      } else {
+        ParaMergeScriptedBlock& dst = (b21.ts.size() < 1005U) ? b21 : b22;
+        dst.ts.push_back(ts);
+        dst.pk.push_back(pk);
+        dst.val.push_back(val);
+      }
+    }
+    storage_.tableBlocks[101].push_back(b11);
+    storage_.tableBlocks[101].push_back(b12);
+    storage_.tableBlocks[102].push_back(b21);
+    storage_.tableBlocks[102].push_back(b22);
+
+    std::vector<std::pair<uint64_t, uint64_t>> tables;
+    tables.push_back(std::make_pair(101ULL, 1ULL));
+    tables.push_back(std::make_pair(102ULL, 1ULL));
+
+    ASSERT_NO_FATAL_FAILURE(
+        buildOperator(tables, order, 10, 2000, 1024, true, false, false));
+
+    std::vector<ParaMergeTestRow> rows;
+    bool                          gotBlock = false;
+    ASSERT_EQ(fetchOneBatch(&rows, &gotBlock), TSDB_CODE_SUCCESS);
+    ASSERT_TRUE(gotBlock);
+    ASSERT_EQ(rows.size(), 10U);
+    for (size_t i = 0; i < 10U; ++i) {
+      EXPECT_EQ(rows[i], fullExpected[2000 + i]) << "row " << i;
+    }
+
+    // Block 11 was exhausted at merged row 2009 (1-based), so block 12 had to
+    // be loaded to compare against row 2010; but row 2010 was the final row of
+    // block 21 AND satisfied the group's entire budget, so block 22 MUST NOT be
+    // fetched!
+    EXPECT_EQ(std::count(storage_.nextBlockIds.begin(),
+                         storage_.nextBlockIds.end(), 22),
+              0)
+        << "last needed row on block tail must not trigger block replenishment";
+
+    const int32_t nextCallsAfterLastBatch = storage_.nextCalls;
+    gotBlock = true;
+    ASSERT_EQ(fetchOneBatch(&rows, &gotBlock), TSDB_CODE_SUCCESS);
+    EXPECT_FALSE(gotBlock);
+    EXPECT_EQ(op_->status, OP_EXEC_DONE);
+    EXPECT_EQ(storage_.nextCalls, nextCallsAfterLastBatch)
+        << "subsequent fetch after reaching limit must finish group directly";
+    EXPECT_EQ(storage_.openCalls, storage_.closeCalls);
+  }
+}
+
+TEST_F(ParaTablesSortMergeTest, DefersReaderUntilFilesetBoundaryWins) {
+  for (int32_t order : {TSDB_ORDER_ASC, TSDB_ORDER_DESC}) {
+    const int64_t step = order == TSDB_ORDER_ASC ? 1 : -1;
+    const int64_t end = 100 + 3 * step;
+    storage_.tableBlocks[101] = {{1, {100}, {1}, {1}},
+                                 {2, {end + step}, {1}, {4}}};
+    storage_.tableBlocks[102] = {{3, {100 + step, end}, {1, 1}, {2, 3}}};
+    storage_.filesetEnds[1] = end;
+    for (int limit : {3, 4, 5}) {
+      buildOperator({{101, 1}, {102, 1}}, order, limit, 0, 1);
+      std::vector<ParaMergeTestRow> out;
+      ASSERT_EQ(drainAll(&out), TSDB_CODE_SUCCESS);
+      ASSERT_EQ(out.size(), static_cast<size_t>((std::min)(limit, 4)));
+      for (size_t i = 0; i < out.size(); ++i) {
+        EXPECT_EQ(out[i].val, static_cast<int>(i + 1));
+      }
+      if (limit == 3) {
+        EXPECT_EQ(storage_.nextCalls, 2);
+      }
+    }
+  }
+}
+
+TEST_F(ParaTablesSortMergeTest,
+       MultiGroupPartitionByResetsBudgetBeforeStartingNextGroup) {
+  for (int32_t order : {TSDB_ORDER_ASC, TSDB_ORDER_DESC}) {
+    SCOPED_TRACE(order);
+    storage_.tableBlocks.clear();
+
+    const int32_t groupIds[3] = {10, 20, 30};
+    const int32_t groupRowCounts[3] = {20, 12, 4};
+    std::vector<ParaMergeTestRow> expected;
+
+    int32_t nextBlockId = 100;
+    for (int32_t g = 0; g < 3; ++g) {
+      uint64_t gid = static_cast<uint64_t>(groupIds[g]);
+      uint64_t uidA = gid * 10 + 1;
+      uint64_t uidB = gid * 10 + 2;
+      int32_t  total = groupRowCounts[g];
+      std::vector<ParaMergeTestRow> groupFull;
+
+      ParaMergeScriptedBlock curA;
+      curA.blockId = nextBlockId++;
+      ParaMergeScriptedBlock curB;
+      curB.blockId = nextBlockId++;
+
+      for (int32_t i = 0; i < total; ++i) {
+        // Pair every two rows on the same timestamp to exercise (ts, pk) ties.
+        int32_t pairIdx = i / 2;
+        int64_t ts = (order == TSDB_ORDER_ASC) ? (1000 + pairIdx * 10)
+                                               : (1000 + (100 - pairIdx) * 10);
+        bool    toFirst = (i % 2 == 0);
+        int32_t pk = (order == TSDB_ORDER_ASC) ? (toFirst ? 10 : 20)
+                                               : (toFirst ? 20 : 10);
+        int32_t val = static_cast<int32_t>(gid * 100 + i);
+
+        ParaMergeTestRow r;
+        r.groupId = gid;
+        r.ts = ts;
+        r.pk = pk;
+        r.val = val;
+        groupFull.push_back(r);
+
+        ParaMergeScriptedBlock& dst = toFirst ? curA : curB;
+        dst.ts.push_back(ts);
+        dst.pk.push_back(pk);
+        dst.val.push_back(val);
+        if (dst.ts.size() == 3U) {
+          storage_.tableBlocks[toFirst ? uidA : uidB].push_back(dst);
+          dst.ts.clear();
+          dst.pk.clear();
+          dst.val.clear();
+          dst.blockId = nextBlockId++;
+        }
+      }
+      if (!curA.ts.empty()) storage_.tableBlocks[uidA].push_back(curA);
+      if (!curB.ts.empty()) storage_.tableBlocks[uidB].push_back(curB);
+
+      // Expected slice for LIMIT 3 OFFSET 2 on this group:
+      for (int32_t i = 2; i < (std::min)(total, 5); ++i) {
+        expected.push_back(groupFull[i]);
+      }
+    }
+
+    std::vector<std::pair<uint64_t, uint64_t>> tables;
+    tables.push_back(std::make_pair(101ULL, 10ULL));
+    tables.push_back(std::make_pair(102ULL, 10ULL));
+    tables.push_back(std::make_pair(201ULL, 20ULL));
+    tables.push_back(std::make_pair(202ULL, 20ULL));
+    tables.push_back(std::make_pair(301ULL, 30ULL));
+    tables.push_back(std::make_pair(302ULL, 30ULL));
+
+    // LIMIT 3 OFFSET 2, capacity = 4 (forces multi-batch inside group 10 & 20).
+    ASSERT_NO_FATAL_FAILURE(
+        buildOperator(tables, order, 3, 2, 4, true, false, false));
+
+    std::vector<ParaMergeTestRow> actual;
+    ASSERT_EQ(drainAll(&actual), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(op_->status, OP_EXEC_DONE);
+    ASSERT_EQ(actual.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+      EXPECT_EQ(actual[i], expected[i]) << "row " << i;
+    }
+    // Group 10 has 4 blocks on uid 101 and 4 blocks on uid 102 (3+3+3+1 rows
+    // each). Budget 5 needs at most 3 rows from uid 101 (first block!) and 2
+    // rows from uid 102 (first block!), and row 5 is rowIdx=2 (block tail!) of
+    // uid 101's first block -> uid 101's 2nd/3rd/4th blocks MUST NOT be loaded!
+    const int32_t group10SecondBlockA = storage_.tableBlocks[101][1].blockId;
+    EXPECT_EQ(std::count(storage_.nextBlockIds.begin(),
+                         storage_.nextBlockIds.end(), group10SecondBlockA),
+              0)
+        << "group 10 trailing block must not be loaded when budget=5 ends at "
+           "first block tail";
+    EXPECT_EQ(storage_.openCalls, storage_.closeCalls);
+  }
+}
+
+TEST_F(ParaTablesSortMergeTest, BudgetOverflowFallsBackUntilRepresentable) {
+  for (int32_t order : {TSDB_ORDER_ASC, TSDB_ORDER_DESC}) {
+    SCOPED_TRACE(order);
+    storage_.tableBlocks.clear();
+
+    ParaMergeScriptedBlock b1;
+    b1.blockId = 1;
+    ParaMergeScriptedBlock b2;
+    b2.blockId = 2;
+    std::vector<ParaMergeTestRow> full;
+    for (int32_t i = 0; i < 8; ++i) {
+      int64_t ts = (order == TSDB_ORDER_ASC) ? (100 + i * 10)
+                                             : (100 + (8 - i) * 10);
+      int32_t pk = (i % 2 == 0) ? 1 : 2;
+      int32_t val = 1000 + i;
+      ParaMergeTestRow r;
+      r.groupId = 1ULL;
+      r.ts = ts;
+      r.pk = pk;
+      r.val = val;
+      full.push_back(r);
+      ParaMergeScriptedBlock& dst = (i % 2 == 0) ? b1 : b2;
+      dst.ts.push_back(ts);
+      dst.pk.push_back(pk);
+      dst.val.push_back(val);
+    }
+    storage_.tableBlocks[101].push_back(b1);
+    storage_.tableBlocks[102].push_back(b2);
+
+    std::vector<std::pair<uint64_t, uint64_t>> tables;
+    tables.push_back(std::make_pair(101ULL, 1ULL));
+    tables.push_back(std::make_pair(102ULL, 1ULL));
+
+    // (INT64_MAX - 2) + 5 overflows int64_t on the first outer-loop iteration
+    // (capacity = 4); after consuming 4 offset rows, remaining offset is 1 and
+    // (INT64_MAX - 2) + 1 = INT64_MAX - 1 becomes representable.
+    ASSERT_NO_FATAL_FAILURE(buildOperator(tables, order, INT64_MAX - 2, 5, 4,
+                                          true, false, false));
+
+    std::vector<ParaMergeTestRow> actual;
+    ASSERT_EQ(drainAll(&actual), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(actual.size(), 3U);
+    for (size_t i = 0; i < 3U; ++i) {
+      EXPECT_EQ(actual[i], full[5 + i]) << "row " << i;
+    }
+  }
+}
+
+TEST_F(ParaTablesSortMergeTest,
+       SingleTableEstablishesPreTreeCutoffAndIsolatesGroups) {
+  for (int32_t order : {TSDB_ORDER_ASC, TSDB_ORDER_DESC}) {
+    SCOPED_TRACE(order);
+    storage_.tableBlocks.clear();
+    const int64_t step = (order == TSDB_ORDER_ASC) ? 10 : -10;
+    const int64_t baseTs = (order == TSDB_ORDER_ASC) ? 10000 : 900000;
+
+    // Table 100 alone supplies the 575-row bound before later readers open.
+    {
+      ParaMergeScriptedBlock filteredOut;
+      filteredOut.blockId = 99;
+      for (int32_t r = 0; r < 200; ++r) {
+        filteredOut.ts.push_back(baseTs + (r - 300) * step);
+        filteredOut.pk.push_back(1);
+        filteredOut.val.push_back(0);
+      }
+      storage_.tableBlocks[101].push_back(filteredOut);
+    }
+
+    for (int32_t t = 0; t < 5; ++t) {
+      uint64_t               uid = static_cast<uint64_t>(100 + t);
+      ParaMergeScriptedBlock first;
+      first.blockId = 100 + t;
+      const int32_t rows = t == 0 ? 575 : 128;
+      for (int32_t r = 0; r < rows; ++r) {
+        int32_t rank = t == 0 ? r : r * 5 + t;
+        first.ts.push_back(baseTs + rank * step);
+        first.pk.push_back(20 + t);
+        first.val.push_back(1);
+      }
+      storage_.tableBlocks[uid].push_back(first);
+
+      ParaMergeScriptedBlock laterFileset;
+      laterFileset.blockId = 200 + t;
+      for (int32_t r = 0; r < 32; ++r) {
+        laterFileset.ts.push_back(baseTs + (5000 + t * 100 + r) * step);
+        laterFileset.pk.push_back(20 + t);
+        laterFileset.val.push_back(1);
+      }
+      storage_.tableBlocks[uid].push_back(laterFileset);
+    }
+
+    const int64_t expectedPreTreeCutoff = baseTs + 574 * step;
+
+    // uid 105: only later-fileset block 205 strictly beyond cutoff.
+    {
+      ParaMergeScriptedBlock outBlk;
+      outBlk.blockId = 205;
+      outBlk.ts.push_back(baseTs + 6000 * step);
+      outBlk.pk.push_back(25);
+      outBlk.val.push_back(1);
+      storage_.tableBlocks[105].push_back(outBlk);
+    }
+
+    // uid 106: tie row == expectedPreTreeCutoff with better PK, plus later block 206.
+    {
+      ParaMergeScriptedBlock tieBlk;
+      tieBlk.blockId = 106;
+      tieBlk.ts.push_back(expectedPreTreeCutoff);
+      tieBlk.pk.push_back((order == TSDB_ORDER_ASC) ? 1 : 999);
+      tieBlk.val.push_back(1);
+      storage_.tableBlocks[106].push_back(tieBlk);
+
+      ParaMergeScriptedBlock outBlk;
+      outBlk.blockId = 206;
+      outBlk.ts.push_back(baseTs + 7000 * step);
+      outBlk.pk.push_back(26);
+      outBlk.val.push_back(1);
+      storage_.tableBlocks[106].push_back(outBlk);
+    }
+
+    // uid 107 (bInMemReader == false): block 171 (early), block 172 (reopen up
+    // to expectedPreTreeCutoff), block 207 (out-of-cutoff -> empty reopen skip).
+    {
+      ParaMergeScriptedBlock b1;
+      b1.blockId = 171;
+      b1.ts.push_back(baseTs + 10 * step);
+      b1.pk.push_back((order == TSDB_ORDER_ASC) ? 2 : 998);
+      b1.val.push_back(1);
+      storage_.tableBlocks[107].push_back(b1);
+
+      ParaMergeScriptedBlock b2;
+      b2.blockId = 172;
+      b2.ts.push_back(expectedPreTreeCutoff);
+      b2.pk.push_back((order == TSDB_ORDER_ASC) ? 3 : 997);
+      b2.val.push_back(1);
+      storage_.tableBlocks[107].push_back(b2);
+
+      ParaMergeScriptedBlock b3;
+      b3.blockId = 207;
+      b3.ts.push_back(baseTs + 8000 * step);
+      b3.pk.push_back(27);
+      b3.val.push_back(1);
+      storage_.tableBlocks[107].push_back(b3);
+    }
+
+    // Group 20 (uids 201, 202): timestamps are strictly beyond Group 10's
+    // cutoffTs so Group 20 would return 0 rows if Group 10's cutoff leaked!
+    for (int32_t t = 0; t < 2; ++t) {
+      uint64_t               uid = static_cast<uint64_t>(201 + t);
+      ParaMergeScriptedBlock g2Blk;
+      g2Blk.blockId = 301 + t;
+      for (int32_t r = 0; r < 300; ++r) {
+        int32_t rank = r * 2 + t;
+        g2Blk.ts.push_back(baseTs + (20000 + rank) * step);
+        g2Blk.pk.push_back(10 + t);
+        g2Blk.val.push_back(1);
+      }
+      storage_.tableBlocks[uid].push_back(g2Blk);
+    }
+
+    std::vector<std::pair<uint64_t, uint64_t>> tables;
+    for (uint64_t uid = 100; uid <= 107; ++uid) {
+      tables.push_back(std::make_pair(uid, 10ULL));
+    }
+    tables.push_back(std::make_pair(201ULL, 20ULL));
+    tables.push_back(std::make_pair(202ULL, 20ULL));
+
+    // Reference result: unlimited run with paraTablesSort=true, limit=-1.
+    ASSERT_NO_FATAL_FAILURE(buildOperator(tables, order, -1, -1, 256, true,
+                                          false, false, {0, 2000000000LL},
+                                          true, true));
+    std::vector<ParaMergeTestRow> unlimited;
+    ASSERT_EQ(drainAll(&unlimited), TSDB_CODE_SUCCESS);
+    std::vector<ParaMergeTestRow> expected;
+    for (uint64_t gid : {10ULL, 20ULL}) {
+      std::vector<ParaMergeTestRow> grp;
+      for (size_t i = 0; i < unlimited.size(); ++i) {
+        if (unlimited[i].groupId == gid) grp.push_back(unlimited[i]);
+      }
+      ASSERT_GE(grp.size(), 575U);
+      for (size_t i = 475; i < 575; ++i) expected.push_back(grp[i]);
+    }
+
+    // Pruned run: LIMIT 100 OFFSET 475, capacity=256.
+    ASSERT_NO_FATAL_FAILURE(buildOperator(tables, order, 100, 475, 256, true,
+                                          false, false, {0, 2000000000LL},
+                                          true, true));
+    std::vector<ParaMergeTestRow> actual;
+    ASSERT_EQ(drainAll(&actual), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(actual, expected);
+
+    // Every later-fileset out-of-cutoff block (200..207) must have 0 retrieves!
+    for (int32_t bid = 200; bid <= 207; ++bid) {
+      EXPECT_EQ(std::count(storage_.retrievedBlockIds.begin(),
+                           storage_.retrievedBlockIds.end(), bid),
+                0)
+          << "out-of-cutoff block " << bid << " should be pruned";
+    }
+    // uid 107 (reopen path): opened for block 171 and reopened with narrowed
+    // window for block 172, then skipped empty reopen before block 207 (2 opens total).
+    int32_t uid107Opens = 0;
+    for (size_t i = 0; i < storage_.opens.size(); ++i) {
+      if (storage_.opens[i].uid == 107ULL) {
+        ++uid107Opens;
+        if (order == TSDB_ORDER_ASC) {
+          EXPECT_LE(storage_.opens[i].window.ekey, expectedPreTreeCutoff);
+        } else {
+          EXPECT_GE(storage_.opens[i].window.skey, expectedPreTreeCutoff);
+        }
+      }
+      if (storage_.opens[i].uid == 105ULL) {
+        if (order == TSDB_ORDER_ASC) {
+          EXPECT_EQ(storage_.opens[i].window.ekey, expectedPreTreeCutoff);
+        } else {
+          EXPECT_EQ(storage_.opens[i].window.skey, expectedPreTreeCutoff);
+        }
+      }
+    }
+    EXPECT_EQ(uid107Opens, 2);
+    EXPECT_GT(storage_.nextCutoffCalls, 0);
+
+    // Also verify fallback when tsdNextDataBlockWithCutoff == nullptr.
+    ASSERT_NO_FATAL_FAILURE(buildOperator(tables, order, 100, 475, 256, true,
+                                          false, false, {0, 2000000000LL},
+                                          true, false));
+    std::vector<ParaMergeTestRow> fallbackActual;
+    ASSERT_EQ(drainAll(&fallbackActual), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(fallbackActual, expected);
+    EXPECT_EQ(storage_.nextCutoffCalls, 0);
+
+    // Also verify empty initial open window in initSubTableInputs skips tsdReaderOpen:
+    storage_.tableBlocks.clear();
+    ParaMergeScriptedBlock seedBlk;
+    seedBlk.blockId = -99;
+    if (order == TSDB_ORDER_ASC) {
+      seedBlk.ts = {100, 110};
+    } else {
+      seedBlk.ts = {900110, 900100};
+    }
+    seedBlk.pk = {1, 2};
+    seedBlk.val = {1, 1};
+    storage_.tableBlocks[100].push_back(seedBlk);
+    storage_.tableBlocks[101].push_back(seedBlk);
+    storage_.tableBlocks[102].push_back(seedBlk);
+    std::vector<std::pair<uint64_t, uint64_t>> threeTbls;
+    threeTbls.push_back(std::make_pair(100ULL, 1ULL));
+    threeTbls.push_back(std::make_pair(101ULL, 1ULL));
+    threeTbls.push_back(std::make_pair(102ULL, 1ULL));
+    ASSERT_NO_FATAL_FAILURE(buildOperator(threeTbls, order, 2, 0, 16, true,
+                                          false, false, {50000, 200000}, false,
+                                          true));
+    std::vector<ParaMergeTestRow> tinyOut;
+    ASSERT_EQ(drainAll(&tinyOut), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(tinyOut.size(), 2U);
+    EXPECT_EQ(storage_.openCalls, 1)
+        << "empty intersected open window must skip tsdReaderOpen for "
+           "subsequent tables";
+  }
+}
+
+TEST_F(ParaTablesSortMergeTest,
+       SingleTableUnconsumedBounds) {
+  for (int32_t order : {TSDB_ORDER_ASC, TSDB_ORDER_DESC}) {
+    SCOPED_TRACE(order);
+    const int64_t step = (order == TSDB_ORDER_ASC) ? 1 : -1;
+    const int64_t baseTs = (order == TSDB_ORDER_ASC) ? 100000 : 1000000;
+
+    // 2. K_init = 4097 with a single 4200-row first block on uid 100: O(1)
+    // single-table bound establishes cutoffTs before uid 101 opens, pruning 901.
+    {
+      storage_.tableBlocks.clear();
+      ParaMergeScriptedBlock bigBlk;
+      bigBlk.blockId = 100;
+      for (int32_t r = 0; r < 4200; ++r) {
+        bigBlk.ts.push_back(baseTs + r * step);
+        bigBlk.pk.push_back(1);
+        bigBlk.val.push_back(r);
+      }
+      storage_.tableBlocks[100].push_back(bigBlk);
+
+      ParaMergeScriptedBlock farBlk;
+      farBlk.blockId = 901;
+      farBlk.ts.push_back(baseTs + 50000 * step);
+      farBlk.pk.push_back(2);
+      farBlk.val.push_back(50000);
+      storage_.tableBlocks[101].push_back(farBlk);
+
+      std::vector<std::pair<uint64_t, uint64_t>> tables;
+      tables.push_back(std::make_pair(100ULL, 1ULL));
+      tables.push_back(std::make_pair(101ULL, 1ULL));
+      ASSERT_NO_FATAL_FAILURE(
+          buildOperator(tables, order, 97, 4000, 1024, true, false, false));
+      std::vector<ParaMergeTestRow> out;
+      ASSERT_EQ(drainAll(&out), TSDB_CODE_SUCCESS);
+      EXPECT_EQ(out.size(), 97U);
+      EXPECT_EQ(std::count(storage_.retrievedBlockIds.begin(),
+                           storage_.retrievedBlockIds.end(), 901),
+                0)
+          << "single-table 4200-row block must prune block 901 for K_init=4097";
+    }
+
+    // 3. K_init = 4097 pre-replenishment unconsumed bound:
+    // - Case 3A (can establish bound after consuming uid 100's 2000-row block):
+    //   uid 100 has block 100 (2000 rows, ranks 0..1999) + far block 900.
+    //   uid 101 has block 101 (2500 rows, ranks 2000..4499).
+    //   When uid 100 finishes block 100 at merged row 2000, K_rem = 4097 - 2000
+    //   = 2097, and uid 101 still has 2500 >= 2097 unconsumed rows -> establishes
+    //   cutoffTs right before replenishing uid 100 and prunes block 900!
+    {
+      storage_.tableBlocks.clear();
+      ParaMergeScriptedBlock b100;
+      b100.blockId = 100;
+      for (int32_t r = 0; r < 2000; ++r) {
+        b100.ts.push_back(baseTs + r * step);
+        b100.pk.push_back(1);
+        b100.val.push_back(r);
+      }
+      ParaMergeScriptedBlock b900;
+      b900.blockId = 900;
+      b900.ts.push_back(baseTs + 80000 * step);
+      b900.pk.push_back(1);
+      b900.val.push_back(80000);
+      storage_.tableBlocks[100].push_back(b100);
+      storage_.tableBlocks[100].push_back(b900);
+
+      ParaMergeScriptedBlock b101;
+      b101.blockId = 101;
+      for (int32_t r = 0; r < 2500; ++r) {
+        b101.ts.push_back(baseTs + (2000 + r) * step);
+        b101.pk.push_back(2);
+        b101.val.push_back(2000 + r);
+      }
+      storage_.tableBlocks[101].push_back(b101);
+
+      ParaMergeScriptedBlock b102;
+      b102.blockId = 102;
+      b102.ts.push_back(baseTs + 90000 * step);
+      b102.pk.push_back(3);
+      b102.val.push_back(90000);
+      storage_.tableBlocks[102].push_back(b102);
+
+      std::vector<std::pair<uint64_t, uint64_t>> tables;
+      tables.push_back(std::make_pair(100ULL, 1ULL));
+      tables.push_back(std::make_pair(101ULL, 1ULL));
+      tables.push_back(std::make_pair(102ULL, 1ULL));
+
+      ASSERT_NO_FATAL_FAILURE(
+          buildOperator(tables, order, 97, 4000, 1024, true, false, false));
+      std::vector<ParaMergeTestRow> out;
+      ASSERT_EQ(drainAll(&out), TSDB_CODE_SUCCESS);
+      ASSERT_EQ(out.size(), 97U);
+      EXPECT_EQ(out.front().val, 4000);
+      EXPECT_EQ(out.back().val, 4096);
+      EXPECT_EQ(std::count(storage_.retrievedBlockIds.begin(),
+                           storage_.retrievedBlockIds.end(), 900),
+                0)
+          << "pre-replenishment unconsumed bound on uid 101 must prune uid "
+             "100's far block 900";
+    }
+
+    // - Case 3B (consumed prefix on uid 101 leaves insufficient unconsumed rows,
+    //   so counting from 0 instead of rowIdx would falsely prune needed rows!):
+    //   uid 101 has 2200 rows: first 600 rows interleave BEFORE uid 100's end,
+    //   so when uid 100 finishes its 1500-row block 100 at merged row 2100
+    //   (K_rem = 4097 - 2100 = 1997), uid 101 has total 2200 >= 1997 rows in
+    //   its block, BUT only 2200 - 600 = 1600 < 1997 UNCONSUMED rows! So uid
+    //   100's second block 105 (holding ranks 3700..4200) MUST NOT be pruned!
+    {
+      storage_.tableBlocks.clear();
+      ParaMergeScriptedBlock b100;
+      b100.blockId = 100;
+      for (int32_t r = 0; r < 1500; ++r) {
+        b100.ts.push_back(baseTs + (600 + r) * step);
+        b100.pk.push_back(1);
+        b100.val.push_back(600 + r);
+      }
+      ParaMergeScriptedBlock b105;
+      b105.blockId = 105;
+      for (int32_t r = 0; r < 500; ++r) {
+        b105.ts.push_back(baseTs + (3700 + r) * step);
+        b105.pk.push_back(1);
+        b105.val.push_back(3700 + r);
+      }
+      storage_.tableBlocks[100].push_back(b100);
+      storage_.tableBlocks[100].push_back(b105);
+
+      ParaMergeScriptedBlock b101;
+      b101.blockId = 101;
+      for (int32_t r = 0; r < 600; ++r) {
+        b101.ts.push_back(baseTs + r * step);
+        b101.pk.push_back(2);
+        b101.val.push_back(r);
+      }
+      for (int32_t r = 0; r < 1600; ++r) {
+        b101.ts.push_back(baseTs + (2100 + r) * step);
+        b101.pk.push_back(2);
+        b101.val.push_back(2100 + r);
+      }
+      storage_.tableBlocks[101].push_back(b101);
+
+      std::vector<std::pair<uint64_t, uint64_t>> tables;
+      tables.push_back(std::make_pair(100ULL, 1ULL));
+      tables.push_back(std::make_pair(101ULL, 1ULL));
+
+      ASSERT_NO_FATAL_FAILURE(
+          buildOperator(tables, order, 97, 4000, 1024, true, false, false));
+      std::vector<ParaMergeTestRow> out;
+      ASSERT_EQ(drainAll(&out), TSDB_CODE_SUCCESS);
+      ASSERT_EQ(out.size(), 97U);
+      EXPECT_EQ(out.front().val, 4000);
+      EXPECT_EQ(out.back().val, 4096);
+      EXPECT_EQ(std::count(storage_.retrievedBlockIds.begin(),
+                           storage_.retrievedBlockIds.end(), 105),
+                1);
+    }
+
+    // 4. Multi-table large-OFFSET (K_init = 5000 > 4096) with small 256-row
+    // blocks: while K_rem > maxBlockRows (256), active-subtable scan fast-skips
+    // in O(1) with 0 cutoffs; once K_rem drops to <= 256 (after 4744 rows are
+    // consumed), uid 101's fresh 256-row block establishes cutoffTs before uid
+    // 100 replenishes its final far block 990!
+    {
+      storage_.tableBlocks.clear();
+      // uids 100..107: 8 tables, 3 blocks of 256 rows each (8 * 3 * 256 = 6144 rows).
+      // Make uid 100 finish its 3rd block slightly before uid 101 starts its 3rd
+      // 256-row block so when uid 100 exhausts block 3 around merged row 4800
+      // (K_rem = 200 <= 256), uid 101 has >= 200 unconsumed rows and prunes 990.
+      std::vector<std::pair<uint64_t, uint64_t>> tables;
+      for (int32_t t = 0; t < 8; ++t) {
+        uint64_t uid = static_cast<uint64_t>(100 + t);
+        tables.push_back(std::make_pair(uid, 1ULL));
+        for (int32_t b = 0; b < 2; ++b) {
+          ParaMergeScriptedBlock blk;
+          blk.blockId = t * 10 + b;
+          for (int32_t r = 0; r < 256; ++r) {
+            int32_t rank = (b * 256 + r) * 8 + t;  // ranks 0..4095
+            blk.ts.push_back(baseTs + rank * step);
+            blk.pk.push_back(t + 1);
+            blk.val.push_back(rank);
+          }
+          storage_.tableBlocks[uid].push_back(blk);
+        }
+      }
+      // After 4096 rows: uids 100..102 each have a 240-row block (ranks 4096..4815)
+      // while uid 103 has a 256-row block starting at rank 4816..5071.
+      // When uid 100 finishes its 240-row block at rank 4813 (~4814 rows merged,
+      // K_rem = 5000 - 4814 = 186 <= 256), uid 103 has 256 >= 186 unconsumed rows!
+      for (int32_t t = 0; t < 3; ++t) {
+        uint64_t               uid = static_cast<uint64_t>(100 + t);
+        ParaMergeScriptedBlock blk3;
+        blk3.blockId = 300 + t;
+        for (int32_t r = 0; r < 240; ++r) {
+          int32_t rank = 4096 + r * 3 + t;  // ranks 4096..4815
+          blk3.ts.push_back(baseTs + rank * step);
+          blk3.pk.push_back(t + 1);
+          blk3.val.push_back(rank);
+        }
+        storage_.tableBlocks[uid].push_back(blk3);
+      }
+      {
+        ParaMergeScriptedBlock far990;
+        far990.blockId = 990;
+        far990.ts.push_back(baseTs + 90000 * step);
+        far990.pk.push_back(1);
+        far990.val.push_back(90000);
+        storage_.tableBlocks[100].push_back(far990);
+      }
+      {
+        ParaMergeScriptedBlock blk103;
+        blk103.blockId = 303;
+        for (int32_t r = 0; r < 256; ++r) {
+          int32_t rank = 4816 + r;  // ranks 4816..5071
+          blk103.ts.push_back(baseTs + rank * step);
+          blk103.pk.push_back(4);
+          blk103.val.push_back(rank);
+        }
+        storage_.tableBlocks[103].push_back(blk103);
+      }
+
+      ASSERT_NO_FATAL_FAILURE(
+          buildOperator(tables, order, 100, 4900, 512, true, false, false));
+      std::vector<ParaMergeTestRow> out;
+      ASSERT_EQ(drainAll(&out), TSDB_CODE_SUCCESS);
+      ASSERT_EQ(out.size(), 100U);
+      EXPECT_EQ(out.front().val, 4900);
+      EXPECT_EQ(out.back().val, 4999);
+      STableMergeScanInfo* info = static_cast<STableMergeScanInfo*>(op_->info);
+      if (info->pSubTablesMergeInfo != nullptr) {
+        EXPECT_EQ(info->pSubTablesMergeInfo->maxBlockRows, 256);
+      }
+      EXPECT_EQ(std::count(storage_.retrievedBlockIds.begin(),
+                           storage_.retrievedBlockIds.end(), 990),
+                0)
+          << "once K_rem <= maxBlockRows (256), uid 103 unconsumed bound must "
+             "prune uid 100 far block 990";
+    }
+  }
+}
+
+TEST_F(ParaTablesSortMergeTest, GuardConditionsKeepBaselinePathsUnchanged) {
+  std::vector<std::pair<uint64_t, uint64_t>> tables;
+  tables.push_back(std::make_pair(101ULL, 1ULL));
+  tables.push_back(std::make_pair(102ULL, 1ULL));
+
+  // 1. Without PARA_TABLES_SORT() and dynamicOp=false, dispatch selects shared-reader doTableMergeScanNext.
+  ASSERT_NO_FATAL_FAILURE(
+      buildOperator(tables, TSDB_ORDER_ASC, 2, 0, 16, false, false, false));
+  EXPECT_EQ(op_->fpSet._nextFn, doTableMergeScanNext);
+
+  // 2. With PARA_TABLES_SORT() and no scan-local LIMIT (limit = -1), no cutoff is applied.
+  storage_.tableBlocks.clear();
+  ParaMergeScriptedBlock b1;
+  b1.blockId = 1;
+  b1.ts = {10, 20};
+  b1.pk = {1, 1};
+  b1.val = {100, 200};
+  ParaMergeScriptedBlock b2;
+  b2.blockId = 2;
+  b2.ts = {30, 40};
+  b2.pk = {1, 1};
+  b2.val = {300, 400};
+  storage_.tableBlocks[101].push_back(b1);
+  storage_.tableBlocks[101].push_back(b2);
+  storage_.tableBlocks[102].push_back(b2);
+
+  ASSERT_NO_FATAL_FAILURE(
+      buildOperator(tables, TSDB_ORDER_ASC, -1, -1, 16, true, false, false));
+  EXPECT_EQ(op_->fpSet._nextFn, doTableMergeScanParaSubTablesNext);
+  std::vector<ParaMergeTestRow> rows;
+  ASSERT_EQ(drainAll(&rows), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(rows.size(), 6U);
+  EXPECT_EQ(storage_.nextCutoffCalls, 0);
+
+  // 3. Dynamic Table Merge Scan (dynamicOp = true): must keep pruning disabled even if limit node is set.
+  ASSERT_NO_FATAL_FAILURE(
+      buildOperator(tables, TSDB_ORDER_ASC, 1, 0, 16, false, true, false));
+  EXPECT_EQ(op_->fpSet._nextFn, doTableMergeScanParaSubTablesNext);
+  STableMergeScanInfo* dynInfo = static_cast<STableMergeScanInfo*>(op_->info);
+  // Restore cond from orgCond (normally populated by batch param) to execute one group.
+  ASSERT_EQ(dumpQueryTableCond(&dynInfo->base.orgCond, &dynInfo->base.cond),
+            TSDB_CODE_SUCCESS);
+  rows.clear();
+  ASSERT_EQ(drainAll(&rows), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(rows.size(), 1U);
+  EXPECT_EQ(storage_.nextCutoffCalls, 0);
+  // Both blocks of uid 101 were fetched because dynamicOp disables Step 1 & Step 2 pruning.
+  EXPECT_GE(storage_.retrieveCalls, 3);
+
+  // 4. Real TIME_ALIGN stage (pInfo->pAlignStage != NULL) and dynamicTask=true both disable pruning.
+  // createScanAlignStage clears pNode->scan.node.pLimit before initLimitInfo; verify both that
+  // normal TIME_ALIGN has no scan limit AND that forcing limitInfo.limit.limit >= 0 still disables pruning.
+  ASSERT_NO_FATAL_FAILURE(buildOperator(tables, TSDB_ORDER_ASC, -1, -1, 16,
+                                        true, false, false, {0, 1000000000LL},
+                                        false, true, true));
+  STableMergeScanInfo* alignInfo = static_cast<STableMergeScanInfo*>(op_->info);
+  ASSERT_NE(alignInfo->pAlignStage, nullptr);
+  EXPECT_EQ(alignInfo->limitInfo.limit.limit, -1);
+  alignInfo->limitInfo.limit.limit = 1;
+  alignInfo->limitInfo.limit.offset = 0;
+  alignInfo->limitInfo.remainOffset = 0;
+  rows.clear();
+  ASSERT_EQ(drainAll(&rows), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(rows.size(), 1U);
+  EXPECT_EQ(storage_.nextCutoffCalls, 0);
+  EXPECT_GE(storage_.retrieveCalls, 3);
+
+  ASSERT_NO_FATAL_FAILURE(
+      buildOperator(tables, TSDB_ORDER_ASC, 0, 0, 16, true, false, false));
+  op_->dynamicTask = true;
+  rows.clear();
+  ASSERT_EQ(drainAll(&rows), TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(rows.empty());
+  EXPECT_GT(storage_.openCalls, 0)
+      << "dynamicTask=true must disable LIMIT 0 pruning short-circuit";
+}
+
+}  // namespace

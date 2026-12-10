@@ -50,6 +50,8 @@ typedef struct SSortSource {
   };
   int64_t fetchUs;
   int64_t fetchNum;
+  const int64_t* pMergeTimestamps;
+  int64_t        mergeTimestamp;
 } SSortSource;
 
 // Values of SMsortComparParam.fastKeyState.
@@ -160,6 +162,7 @@ void tsortSetComparFp(SSortHandle* pHandle, _sort_merge_compar_fn_t fp);
  * 
 */
 void tsortSetMergeLimit(SSortHandle* pHandle, int64_t mergeLimit);
+void tsortBindGroupMergeLimitTs(SSortHandle* pHandle, int64_t* groupLimitTs);
 typedef enum EMergeBlockPrune {
   MERGE_BLOCK_KEEP,
   MERGE_BLOCK_SKIP,

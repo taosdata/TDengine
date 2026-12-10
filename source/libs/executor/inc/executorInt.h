@@ -571,6 +571,8 @@ typedef struct STmsSubTableInput {
   SQueryTableDataCond tblCond;
   STableKeyInfo*      pKeyInfo;
   bool                bInMemReader;
+  bool                atFilesetEnd;
+  int64_t             currentTs;
   ESubTableInputType  type;
   SSDataBlock*        pReaderBlock;
 
@@ -597,6 +599,12 @@ typedef struct STmsSubTablesMergeInfo {
   SDiskbasedBuf* pBlocksBuf;
 
   int32_t numInMemReaders;
+
+  bool    pruningEnabled;
+  bool    hasCutoff;
+  int64_t cutoffTs;
+  int32_t maxBlockRows;
+  int32_t nextCutoffSearchRows;
 } STmsSubTablesMergeInfo;
 
 typedef struct STableMergeScanInfo {
@@ -626,13 +634,13 @@ typedef struct STableMergeScanInfo {
   SSampleExecInfo sample;         // sample execution info
   SSHashObj*      mTableNumRows;  // uid->num of table rows
   SHashObj*       mSkipTables;
-  int64_t         mergeLimit;
   SSortExecInfo   sortExecInfo;
   bool            needCountEmptyTable;
   bool            bGroupProcessed;  // the group return data means processed
   bool            filesetDelimited;
   bool            bNewFilesetEvent;
   bool            bNextDurationBlockEvent;
+  int64_t         groupMergeLimitTs;
   int32_t         numNextDurationBlocks;
   SSDataBlock*    nextDurationBlocks[2];
   bool            rtnNextDurationBlocks;

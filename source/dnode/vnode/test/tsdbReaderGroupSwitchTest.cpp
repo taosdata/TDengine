@@ -3778,4 +3778,873 @@ TEST_P(TsdbReaderGroupSwitchTest, SnapshotReseekClosesDataFile) {
 INSTANTIATE_TEST_SUITE_P(Storage, TsdbReaderGroupSwitchTest,
                          ::testing::Combine(::testing::Values(Data, PartialData, Stt, Mem, IMem, Merged),
                                             ::testing::Values(TSDB_ORDER_ASC, TSDB_ORDER_DESC)));
+
+struct LoadedDataBlockId {
+  uint64_t uid;
+  int64_t  firstTs;
+  int64_t  lastTs;
+  int32_t  numRow;
+};
+
+Stub*                          cutoffBlockReadStub = nullptr;
+std::vector<LoadedDataBlockId> cutoffLoadedBlocks;
+int32_t                        cutoffTakeSnapCalls = 0;
+
+int32_t takeCutoffSnap(STsdbReader*, _query_reseek_func_t reseek, STsdbReadSnap** out, const char*) {
+  ++cutoffTakeSnapCalls;
+  snapshotReseek = reseek;
+  *out = snapshot;
+  return 0;
+}
+
+int32_t trackedDataBlockReadByCol(SDataFileReader* reader, const SBrinRecord* record, SBlockData* bData,
+                                  STSchema* pTSchema, int16_t cids[], int32_t ncid) {
+  if (record != nullptr) {
+    LoadedDataBlockId id;
+    id.uid = record->uid;
+    id.firstTs = record->firstKey.key.ts;
+    id.lastTs = record->lastKey.key.ts;
+    id.numRow = record->numRow;
+    cutoffLoadedBlocks.push_back(id);
+  }
+  cutoffBlockReadStub->reset(tsdbDataFileReadBlockDataByColumn);
+  int32_t code = tsdbDataFileReadBlockDataByColumn(reader, record, bData, pTSchema, cids, ncid);
+  cutoffBlockReadStub->set(tsdbDataFileReadBlockDataByColumn, trackedDataBlockReadByCol);
+  return code;
+}
+
+struct CutoffSeedRow {
+  int64_t ts;
+  int64_t pk;
+  int64_t ver;
+  int64_t val;
+};
+
+class TsdbReaderCutoffTest : public ::testing::Test {
+ protected:
+  static const int64_t kDayMs = 60000LL;  // keepCfg.days=1 is in minutes (60000 ms per fid)
+
+  void SetUp() override {
+    static int32_t nextCutoffVgId = 5000;
+    cutoffLoadedBlocks.clear();
+    cutoffTakeSnapCalls = 0;
+    char path[] = "/tmp/tsdb-reader-cutoff-XXXXXX";
+    ASSERT_NE(nullptr, mkdtemp(path));
+    path_ = path;
+    tsdb_.path = const_cast<char*>(path_.c_str());
+    vnode_.pTsdb = &tsdb_;
+    tsdb_.pVnode = &vnode_;
+    vnode_.config.vgId = nextCutoffVgId++;
+    vnode_.config.tsdbCfg.maxRows = 128;
+    vnode_.config.tsdbCfg.minRows = 1;
+    vnode_.config.tsdbCfg.slLevel = 5;
+    vnode_.config.tsdbCfg.days = 1;
+    vnode_.config.tsdbPageSize = 4096;
+    tsdb_.keepCfg.days = 1;
+    tsdb_.keepCfg.precision = TSDB_TIME_PRECISION_MILLI;
+    vnode_.state.applied = 20;
+    for (int i = 0; i < 3; ++i) {
+      schemas[i] = {};
+      schemas[i].colId = i + 1;
+      schemas[i].type = i == 0 ? TSDB_DATA_TYPE_TIMESTAMP : TSDB_DATA_TYPE_BIGINT;
+      schemas[i].bytes = 8;
+      columns_[i].colId = i + 1;
+      columns_[i].type = schemas[i].type;
+      columns_[i].bytes = 8;
+      slots_[i] = i;
+    }
+    schemas[1].flags = COL_IS_KEY;
+    columns_[1].pk = true;
+    schema_ = tBuildTSchema(schemas, 3, 1);
+    ASSERT_NE(nullptr, schema_);
+    TARRAY2_INIT(&files_);
+    snap_.pfSetArray = &files_;
+    snapshot = &snap_;
+
+    cutoffBlockReadStub = &stub_;
+    stub_.set(metaGetTbTSchemaMaybeNull, schemaMaybe);
+    stub_.set(metaGetTbTSchemaEx, schemaEx);
+    stub_.set(metaGetColCmpr, colCmpr);
+    stub_.set(metaGetInfo, tableInfo);
+    stub_.set(tsdbCacheDel, cacheDel);
+    stub_.set(tsdbGetEarliestTs, earliest);
+    stub_.set(tsdbTakeReadSnap2, takeCutoffSnap);
+    stub_.set(tsdbUntakeReadSnap2, releaseSnap);
+    stub_.set(vnodeBufPoolRef, poolRef);
+    stub_.set(vnodeBufPoolUnRef, poolUnref);
+    stub_.set(vnodeBufPoolMalloc, poolAlloc);
+    stub_.set(vnodeBufPoolMallocAligned, poolAlloc);
+    stub_.set(tsdbAllocateDisk, allocateDisk);
+    stub_.set(tsdbDataFileReadBlockDataByColumn, trackedDataBlockReadByCol);
+  }
+
+  void TearDown() override {
+    closeReader();
+    resetStorageData();
+    stub_.reset(tsdbDataFileReadBlockDataByColumn);
+    cutoffBlockReadStub = nullptr;
+    taosMemoryFree(schema_);
+    schema_ = nullptr;
+    taosRemoveDir(path_.c_str());
+    snapshot = nullptr;
+  }
+
+  void closeReader() {
+    if (reader_ != nullptr) {
+      tsdbReaderClose2(reader_);
+      reader_ = nullptr;
+    }
+  }
+
+  void resetStorageData() {
+    closeReader();
+    if (snap_.pMem != nullptr) {
+      tsdbMemTableDestroy(snap_.pMem, false);
+      snap_.pMem = nullptr;
+    }
+    if (snap_.pIMem != nullptr) {
+      tsdbMemTableDestroy(snap_.pIMem, false);
+      snap_.pIMem = nullptr;
+    }
+    for (size_t i = 0; i < allocations.size(); ++i) {
+      taosMemoryFree(allocations[i]);
+    }
+    allocations.clear();
+    for (int i = 0; i < files_.size; ++i) {
+      tsdbTFileSetClear(&files_.data[i]);
+    }
+    TARRAY2_DESTROY(&files_, nullptr);
+    TARRAY2_INIT(&files_);
+    cutoffLoadedBlocks.clear();
+    cutoffTakeSnapCalls = 0;
+    nextCid_ = 1;
+  }
+
+  SQueryTableDataCond makeCond(int order, int64_t skey, int64_t ekey) {
+    SQueryTableDataCond c = {};
+    c.order = order;
+    c.numOfCols = 3;
+    c.colList = columns_;
+    c.pSlotList = slots_;
+    c.type = TIMEWINDOW_RANGE_CONTAINED;
+    c.twindows.skey = skey;
+    c.twindows.ekey = ekey;
+    c.startVersion = -1;
+    c.endVersion = 10;
+    c.suid = 1;
+    return c;
+  }
+
+  SRow* buildRow(int64_t ts, int64_t pk, int64_t value) {
+    SArray* vals = taosArrayInit(3, sizeof(SColVal));
+    int64_t values[3] = {ts, pk, value};
+    for (int i = 0; i < 3; ++i) {
+      SColVal v = {};
+      v.cid = i + 1;
+      v.value.type = schemas[i].type;
+      v.value.val = values[i];
+      taosArrayPush(vals, &v);
+    }
+    SRow*             row = nullptr;
+    SRowBuildScanInfo scan = {};
+    EXPECT_EQ(0, tRowBuild(vals, schema_, &row, &scan));
+    taosArrayDestroy(vals);
+    return row;
+  }
+
+  STFileSet* ensureFileset(int fid) {
+    for (int i = 0; i < files_.size; ++i) {
+      if (files_.data[i]->fid == fid) {
+        return files_.data[i];
+      }
+    }
+    STFileSet* fs = nullptr;
+    EXPECT_EQ(0, tsdbTFileSetInit(fid, &fs));
+    EXPECT_EQ(0, TARRAY2_APPEND(&files_, fs));
+    return fs;
+  }
+
+  void writeDataBlocks(int fid, uint64_t uid, const std::vector<std::vector<CutoffSeedRow>>& blocks) {
+    SDataFileWriterConfig cfg = {};
+    cfg.tsdb = &tsdb_;
+    cfg.maxRow = 128;
+    cfg.szPage = 4096;
+    cfg.cid = nextCid_++;
+    cfg.fid = fid;
+    SDataFileWriter* writer = nullptr;
+    ASSERT_EQ(0, tsdbDataFileWriterOpen(&cfg, &writer));
+    for (size_t b = 0; b < blocks.size(); ++b) {
+      SBlockData block = {};
+      TABLEID    id = {};
+      id.suid = 1;
+      id.uid = uid;
+      ASSERT_EQ(0, tBlockDataInit(&block, &id, schema_, nullptr, 0));
+      for (size_t r = 0; r < blocks[b].size(); ++r) {
+        const CutoffSeedRow& sr = blocks[b][r];
+        SRow*                row = buildRow(sr.ts, sr.pk, sr.val);
+        ASSERT_NE(nullptr, row);
+        TSDBROW input = {};
+        input.type = TSDBROW_ROW_FMT;
+        input.version = sr.ver;
+        input.pTSRow = row;
+        ASSERT_EQ(0, tBlockDataAppendRow(&block, &input, schema_, uid));
+        taosMemoryFree(row);
+      }
+      ASSERT_EQ(0, tsdbDataFileWriteBlockData(writer, &block));
+      tBlockDataDestroy(&block);
+    }
+    TFileOpArray ops = {};
+    ASSERT_EQ(0, tsdbDataFileWriterClose(&writer, 0, &ops));
+    STFileSet* fs = ensureFileset(fid);
+    for (int i = 0; i < ops.size; ++i) {
+      ASSERT_EQ(0, tsdbTFileSetEdit(&tsdb_, fs, &ops.data[i]));
+    }
+    TARRAY2_DESTROY(&ops, nullptr);
+  }
+
+  void addSttFile(int fid, int level, uint64_t uid, const std::vector<CutoffSeedRow>& rows) {
+    SSttFileWriterConfig cfg = {};
+    cfg.tsdb = &tsdb_;
+    cfg.maxRow = 128;
+    cfg.szPage = 4096;
+    cfg.cid = nextCid_++;
+    cfg.fid = fid;
+    cfg.level = level;
+    SSttFileWriter* writer = nullptr;
+    ASSERT_EQ(0, tsdbSttFileWriterOpen(&cfg, &writer));
+    SBlockData block = {};
+    TABLEID    id = {};
+    id.suid = 1;
+    id.uid = uid;
+    ASSERT_EQ(0, tBlockDataInit(&block, &id, schema_, nullptr, 0));
+    for (size_t r = 0; r < rows.size(); ++r) {
+      const CutoffSeedRow& sr = rows[r];
+      SRow*                row = buildRow(sr.ts, sr.pk, sr.val);
+      ASSERT_NE(nullptr, row);
+      TSDBROW input = {};
+      input.type = TSDBROW_ROW_FMT;
+      input.version = sr.ver;
+      input.pTSRow = row;
+      ASSERT_EQ(0, tBlockDataAppendRow(&block, &input, schema_, uid));
+      taosMemoryFree(row);
+    }
+    ASSERT_EQ(0, tsdbSttFileWriteBlockData(writer, &block));
+    tBlockDataDestroy(&block);
+    TFileOpArray ops = {};
+    ASSERT_EQ(0, tsdbSttFileWriterClose(&writer, 0, &ops));
+    STFileSet* fs = ensureFileset(fid);
+    for (int i = 0; i < ops.size; ++i) {
+      ASSERT_EQ(0, tsdbTFileSetEdit(&tsdb_, fs, &ops.data[i]));
+    }
+    TARRAY2_DESTROY(&ops, nullptr);
+  }
+
+  void insertMemRows(bool immutable, uint64_t uid, const std::vector<CutoffSeedRow>& rows) {
+    SMemTable** target = immutable ? &snap_.pIMem : &snap_.pMem;
+    if (*target == nullptr) {
+      ASSERT_EQ(0, tsdbMemTableCreate(&tsdb_, target));
+    }
+    tsdb_.mem = *target;
+    for (size_t i = 0; i < rows.size(); ++i) {
+      const CutoffSeedRow& sr = rows[i];
+      SRow*                row = buildRow(sr.ts, sr.pk, sr.val);
+      ASSERT_NE(nullptr, row);
+      SSubmitTbData submit = {};
+      submit.suid = 1;
+      submit.uid = uid;
+      submit.sver = 1;
+      submit.aRowP = taosArrayInit(1, sizeof(SRow*));
+      taosArrayPush(submit.aRowP, &row);
+      int32_t affected = 0;
+      ASSERT_EQ(0, tsdbInsertTableData(&tsdb_, sr.ver, &submit, &affected));
+      taosArrayDestroy(submit.aRowP);
+      taosMemoryFree(row);
+    }
+  }
+
+  void appendRetrievedRows(SSDataBlock* block, std::vector<Row>* out) {
+    ASSERT_NE(nullptr, block);
+    SColumnInfoData* c0 = static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 0));
+    SColumnInfoData* c1 = static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 1));
+    SColumnInfoData* c2 = static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 2));
+    const int64_t*   ts = reinterpret_cast<const int64_t*>(c0->pData);
+    const int64_t*   pk = reinterpret_cast<const int64_t*>(c1->pData);
+    const int64_t*   val = reinterpret_cast<const int64_t*>(c2->pData);
+    for (int64_t i = 0; i < block->info.rows; ++i) {
+      out->push_back(std::make_tuple(block->info.id.uid, ts[i], pk[i], val[i]));
+    }
+  }
+
+  std::vector<Row> drainWithCutoff(int64_t cutoffTs) {
+    std::vector<Row> out;
+    for (int step = 0; step < 500; ++step) {
+      bool hasNext = false;
+      EXPECT_EQ(TSDB_CODE_SUCCESS, tsdbNextDataBlockWithCutoff2(reader_, cutoffTs, &hasNext));
+      if (!hasNext) {
+        return out;
+      }
+      SSDataBlock* block = nullptr;
+      EXPECT_EQ(TSDB_CODE_SUCCESS, tsdbRetrieveDataBlock2(reader_, &block));
+      appendRetrievedRows(block, &out);
+    }
+    ADD_FAILURE() << "drainWithCutoff did not terminate";
+    return out;
+  }
+
+  std::vector<Row> readReferenceWindow(uint64_t uid, int order, int64_t skey, int64_t ekey) {
+    void*         refReader = nullptr;
+    auto          c = makeCond(order, skey, ekey);
+    STableKeyInfo table = {};
+    table.uid = uid;
+    EXPECT_EQ(TSDB_CODE_SUCCESS,
+              tsdbReaderOpen2(&vnode_, &c, &table, 1, nullptr, &refReader, "cutoff-ref", nullptr));
+    std::vector<Row> out;
+    for (int step = 0; step < 500; ++step) {
+      bool hasNext = false;
+      EXPECT_EQ(TSDB_CODE_SUCCESS, tsdbNextDataBlock2(refReader, &hasNext));
+      if (!hasNext) {
+        break;
+      }
+      SSDataBlock* block = nullptr;
+      EXPECT_EQ(TSDB_CODE_SUCCESS, tsdbRetrieveDataBlock2(refReader, &block));
+      appendRetrievedRows(block, &out);
+    }
+    tsdbReaderClose2(refReader);
+    return out;
+  }
+
+  int countBlockLoads(uint64_t uid, int64_t firstTs, int64_t lastTs) const {
+    int count = 0;
+    for (size_t i = 0; i < cutoffLoadedBlocks.size(); ++i) {
+      if (cutoffLoadedBlocks[i].uid == uid && cutoffLoadedBlocks[i].firstTs == firstTs &&
+          cutoffLoadedBlocks[i].lastTs == lastTs) {
+        ++count;
+      }
+    }
+    return count;
+  }
+
+  Stub          stub_;
+  std::string   path_;
+  SVnode        vnode_ = {};
+  STsdb         tsdb_ = {};
+  STsdbReadSnap snap_ = {};
+  TFileSetArray files_ = {};
+  SColumnInfo   columns_[3] = {};
+  int32_t       slots_[3] = {};
+  STSchema*     schema_ = nullptr;
+  void*         reader_ = nullptr;
+  int64_t       nextCid_ = 1;
+};
+
+TEST_F(TsdbReaderCutoffTest, FilesetEndRequiresAllSourcesExhausted) {
+  for (int order : {TSDB_ORDER_ASC, TSDB_ORDER_DESC}) {
+    for (int source = 0; source < 5; ++source) {
+      SCOPED_TRACE(order * 10 + source);
+      resetStorageData();
+      const int64_t diskTs = 100;
+      const int64_t tail = order == TSDB_ORDER_ASC ? 110 : 90;
+      std::vector<std::vector<CutoffSeedRow>> blocks = {{{diskTs, 1, 1, 1}}};
+      if (source == 1) {
+        blocks.insert(order == TSDB_ORDER_ASC ? blocks.end() : blocks.begin(),
+                      {{tail, 1, 1, 2}});
+      }
+      writeDataBlocks(0, 7, blocks);
+      if (source == 2) addSttFile(0, 0, 7, {{tail, 1, 2, 2}});
+      if (source >= 3) insertMemRows(source == 4, 7, {{tail, 1, 3, 2}});
+      auto cond = makeCond(order, 0, kDayMs - 1);
+      STableKeyInfo table = {};
+      table.uid = 7;
+      ASSERT_EQ(0, tsdbReaderOpen2(&vnode_, &cond, &table, 1, nullptr,
+                                   &reader_, "fileset-end", nullptr));
+      int64_t end = -1;
+      EXPECT_FALSE(tsdbReaderFilesetEnd2(reader_, &end));
+      bool hasNext = false;
+      ASSERT_EQ(0, tsdbNextDataBlock2(reader_, &hasNext));
+      ASSERT_TRUE(hasNext);
+      SSDataBlock* block = nullptr;
+      ASSERT_EQ(0, tsdbRetrieveDataBlock2(reader_, &block));
+      ASSERT_EQ(block->info.rows, 1);
+      EXPECT_EQ(tsdbReaderFilesetEnd2(reader_, &end), source == 0);
+      if (source == 0) EXPECT_EQ(end, order == TSDB_ORDER_ASC ? kDayMs - 1 : 0);
+    }
+  }
+}
+
+TEST_F(TsdbReaderCutoffTest, EnumeratedCleanImmediateAndSubsequentFilesetZeroPhysicalLoads) {
+  // ASC: fid=0 has clean [100,110], clean [200,210] (deferred retrieve inside cutoff),
+  // clean [300,310] (> cutoff), immediate-load multi-ver [400,410] (> cutoff);
+  // fid=1 has clean [kDayMs+100, kDayMs+110] (> cutoff).
+  {
+    resetStorageData();
+    std::vector<std::vector<CutoffSeedRow>> fid0Blocks;
+    fid0Blocks.push_back({{100, 1, 1, 1001}, {110, 1, 1, 1101}});
+    fid0Blocks.push_back({{200, 1, 1, 2001}, {210, 1, 1, 2101}});
+    fid0Blocks.push_back({{300, 1, 1, 3001}, {310, 1, 1, 3101}});
+    fid0Blocks.push_back({{400, 1, 1, 4001}, {400, 1, 3, 9401}, {410, 1, 1, 4101}});
+    writeDataBlocks(0, 7, fid0Blocks);
+    writeDataBlocks(1, 7, {{{kDayMs + 100, 1, 1, 5001}, {kDayMs + 110, 1, 1, 5101}}});
+
+    auto          c = makeCond(TSDB_ORDER_ASC, 0, 2 * kDayMs - 1);
+    STableKeyInfo table = {};
+    table.uid = 7;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbReaderOpen2(&vnode_, &c, &table, 1, nullptr, &reader_, "cutoff-asc", nullptr));
+
+    bool         hasNext = false;
+    SSDataBlock* block = nullptr;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbNextDataBlock2(reader_, &hasNext));
+    ASSERT_TRUE(hasNext);
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbRetrieveDataBlock2(reader_, &block));
+    EXPECT_EQ(1, countBlockLoads(7, 100, 110));
+
+    // Tighten cutoff to 210: clean block [200,210] must be returned as deferred header first.
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbNextDataBlockWithCutoff2(reader_, 210, &hasNext));
+    ASSERT_TRUE(hasNext);
+    EXPECT_FALSE(static_cast<STsdbReader*>(reader_)->status.composedDataBlock);
+    EXPECT_EQ(0, countBlockLoads(7, 200, 210));
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbRetrieveDataBlock2(reader_, &block));
+    EXPECT_EQ(1, countBlockLoads(7, 200, 210));
+    EXPECT_EQ(2, block->info.rows);
+
+    // Next fetch with cutoff=210 must skip enumerated clean [300,310], immediate [400,410], and fid=1.
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbNextDataBlockWithCutoff2(reader_, 210, &hasNext));
+    EXPECT_FALSE(hasNext);
+    if (hasNext) tsdbReleaseDataBlock2(reader_);
+    EXPECT_EQ(0, countBlockLoads(7, 300, 310));
+    EXPECT_EQ(0, countBlockLoads(7, 400, 410));
+    EXPECT_EQ(0, countBlockLoads(7, kDayMs + 100, kDayMs + 110));
+    EXPECT_EQ(2, static_cast<STsdbReader*>(reader_)->cost.fileLoadCalls);
+  }
+
+  // DESC mirror: fid=1 scanned first from [kDayMs+400,kDayMs+410] down, cutoff=kDayMs+300.
+  {
+    resetStorageData();
+    writeDataBlocks(0, 7, {{{100, 1, 1, 1001}, {110, 1, 1, 1101}}});
+    std::vector<std::vector<CutoffSeedRow>> fid1Blocks;
+    fid1Blocks.push_back({{kDayMs + 100, 1, 1, 1001}, {kDayMs + 100, 1, 3, 9101}, {kDayMs + 110, 1, 1, 1101}});
+    fid1Blocks.push_back({{kDayMs + 200, 1, 1, 2001}, {kDayMs + 210, 1, 1, 2101}});
+    fid1Blocks.push_back({{kDayMs + 300, 1, 1, 3001}, {kDayMs + 310, 1, 1, 3101}});
+    fid1Blocks.push_back({{kDayMs + 400, 1, 1, 4001}, {kDayMs + 410, 1, 1, 4101}});
+    writeDataBlocks(1, 7, fid1Blocks);
+
+    auto          c = makeCond(TSDB_ORDER_DESC, 0, 2 * kDayMs - 1);
+    STableKeyInfo table = {};
+    table.uid = 7;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbReaderOpen2(&vnode_, &c, &table, 1, nullptr, &reader_, "cutoff-desc", nullptr));
+
+    bool         hasNext = false;
+    SSDataBlock* block = nullptr;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbNextDataBlock2(reader_, &hasNext));
+    ASSERT_TRUE(hasNext);
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbRetrieveDataBlock2(reader_, &block));
+    EXPECT_EQ(1, countBlockLoads(7, kDayMs + 400, kDayMs + 410));
+
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbNextDataBlockWithCutoff2(reader_, kDayMs + 300, &hasNext));
+    ASSERT_TRUE(hasNext);
+    EXPECT_FALSE(static_cast<STsdbReader*>(reader_)->status.composedDataBlock);
+    EXPECT_EQ(0, countBlockLoads(7, kDayMs + 300, kDayMs + 310));
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbRetrieveDataBlock2(reader_, &block));
+    EXPECT_EQ(1, countBlockLoads(7, kDayMs + 300, kDayMs + 310));
+    EXPECT_EQ(2, block->info.rows);
+
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbNextDataBlockWithCutoff2(reader_, kDayMs + 300, &hasNext));
+    EXPECT_FALSE(hasNext);
+    if (hasNext) tsdbReleaseDataBlock2(reader_);
+    EXPECT_EQ(0, countBlockLoads(7, kDayMs + 200, kDayMs + 210));
+    EXPECT_EQ(0, countBlockLoads(7, kDayMs + 100, kDayMs + 110));
+    EXPECT_EQ(0, countBlockLoads(7, 100, 110));
+    EXPECT_EQ(2, static_cast<STsdbReader*>(reader_)->cost.fileLoadCalls);
+  }
+}
+
+TEST_F(TsdbReaderCutoffTest, PartialBlockOverlappingNeighborBeyondVsEqualCutoff) {
+  // ASC: Block 1 [100..130] overlaps Neighbor Block 2 [130..140] on ts=130.
+  for (int64_t cutoffTs : {int64_t{115}, int64_t{130}}) {
+    SCOPED_TRACE(cutoffTs);
+    resetStorageData();
+    std::vector<std::vector<CutoffSeedRow>> blocks;
+    blocks.push_back({{100, 1, 1, 1001}, {110, 1, 1, 1101}, {120, 1, 1, 1201}, {130, 1, 1, 1301}});
+    blocks.push_back({{130, 1, 3, 9301}, {130, 2, 1, 1302}, {140, 1, 1, 1401}});
+    writeDataBlocks(0, 7, blocks);
+
+    auto          c = makeCond(TSDB_ORDER_ASC, 0, 1000);
+    STableKeyInfo table = {};
+    table.uid = 7;
+    ASSERT_EQ(TSDB_CODE_SUCCESS,
+              tsdbReaderOpen2(&vnode_, &c, &table, 1, nullptr, &reader_, "partial-neighbor-asc", nullptr));
+    static_cast<STsdbReader*>(reader_)->resBlockInfo.capacity = 2;
+
+    std::vector<Row> actual;
+    bool             hasNext = false;
+    SSDataBlock*     block = nullptr;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbNextDataBlock2(reader_, &hasNext));
+    ASSERT_TRUE(hasNext);
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbRetrieveDataBlock2(reader_, &block));
+    appendRetrievedRows(block, &actual);
+    ASSERT_EQ(2U, actual.size());
+
+    std::vector<Row> tail = drainWithCutoff(cutoffTs);
+    actual.insert(actual.end(), tail.begin(), tail.end());
+
+    if (cutoffTs == 115) {
+      EXPECT_EQ(0, countBlockLoads(7, 130, 140));
+      EXPECT_EQ(2U, actual.size());
+    } else {
+      EXPECT_EQ(1, countBlockLoads(7, 130, 140));
+      std::vector<Row> expected = readReferenceWindow(7, TSDB_ORDER_ASC, 0, 130);
+      EXPECT_EQ(expected, actual);
+    }
+  }
+
+  // DESC: Block 2 [110..140] read first (capacity=2), overlaps Neighbor Block 1 [100..110] on ts=110.
+  for (int64_t cutoffTs : {int64_t{125}, int64_t{110}}) {
+    SCOPED_TRACE(cutoffTs);
+    resetStorageData();
+    std::vector<std::vector<CutoffSeedRow>> blocks;
+    blocks.push_back({{100, 1, 1, 1001}, {110, 1, 1, 1101}, {110, 2, 3, 9112}});
+    blocks.push_back({{110, 2, 1, 1102}, {120, 1, 1, 1201}, {130, 1, 1, 1301}, {140, 1, 1, 1401}});
+    writeDataBlocks(0, 7, blocks);
+
+    auto          c = makeCond(TSDB_ORDER_DESC, 0, 1000);
+    STableKeyInfo table = {};
+    table.uid = 7;
+    ASSERT_EQ(TSDB_CODE_SUCCESS,
+              tsdbReaderOpen2(&vnode_, &c, &table, 1, nullptr, &reader_, "partial-neighbor-desc", nullptr));
+    static_cast<STsdbReader*>(reader_)->resBlockInfo.capacity = 2;
+
+    std::vector<Row> actual;
+    bool             hasNext = false;
+    SSDataBlock*     block = nullptr;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbNextDataBlock2(reader_, &hasNext));
+    ASSERT_TRUE(hasNext);
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbRetrieveDataBlock2(reader_, &block));
+    appendRetrievedRows(block, &actual);
+    ASSERT_EQ(2U, actual.size());
+
+    std::vector<Row> tail = drainWithCutoff(cutoffTs);
+    actual.insert(actual.end(), tail.begin(), tail.end());
+
+    if (cutoffTs == 125) {
+      EXPECT_EQ(0, countBlockLoads(7, 100, 110));
+      EXPECT_EQ(2U, actual.size());
+    } else {
+      EXPECT_EQ(1, countBlockLoads(7, 100, 110));
+      std::vector<Row> expected = readReferenceWindow(7, TSDB_ORDER_DESC, 110, 1000);
+      EXPECT_EQ(expected, actual);
+    }
+  }
+}
+
+TEST_F(TsdbReaderCutoffTest, SameRowCountStaleFileBlockDataNotReusedWithInWindowSttAndMem) {
+  for (int order : {TSDB_ORDER_ASC, TSDB_ORDER_DESC}) {
+    SCOPED_TRACE(order);
+    resetStorageData();
+
+    // Both disk blocks have EXACTLY numRow = 3 rows, with distinct timestamps and values.
+    // Multi-version rows force immediate load into reader->status.fileBlockData (nRow = 3).
+    std::vector<std::vector<CutoffSeedRow>> blocks;
+    blocks.push_back({{100, 1, 1, 1000}, {100, 1, 2, 1100}, {120, 1, 1, 1200}});
+    blocks.push_back({{500, 1, 1, 5000}, {500, 1, 2, 5100}, {520, 1, 1, 5200}});
+    writeDataBlocks(0, 7, blocks);
+
+    // STT and mem/imem have rows between 120 and 500, including exact cutoff boundaries.
+    addSttFile(0, 0, 7, {{200, 1, 2, 2000}, {300, 1, 2, 3000}, {400, 1, 2, 4000}});
+    insertMemRows(false, 7, {{250, 1, 4, 2500}, {300, 2, 4, 3002}, {350, 1, 4, 3500}});
+    insertMemRows(true, 7, {{220, 1, 3, 2200}, {300, 1, 3, 3003}});
+
+    auto          c = makeCond(order, 0, 1000);
+    STableKeyInfo table = {};
+    table.uid = 7;
+    ASSERT_EQ(TSDB_CODE_SUCCESS,
+              tsdbReaderOpen2(&vnode_, &c, &table, 1, nullptr, &reader_, "same-nrow-cutoff", nullptr));
+    static_cast<STsdbReader*>(reader_)->resBlockInfo.capacity = 2;
+
+    std::vector<Row> actual;
+    bool             hasNext = false;
+    SSDataBlock*     block = nullptr;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbNextDataBlock2(reader_, &hasNext));
+    ASSERT_TRUE(hasNext);
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbRetrieveDataBlock2(reader_, &block));
+    appendRetrievedRows(block, &actual);
+    ASSERT_EQ(2U, actual.size());
+
+    // In ASC, Block 1 [100,120] (nRow=3) was loaded; tighten cutoff to 300 so Block 2 [500,520] (nRow=3) is pruned.
+    // In DESC, Block 2 [500,520] (nRow=3) was loaded; tighten cutoff to 300 so Block 1 [100,120] (nRow=3) is pruned.
+    std::vector<Row> tail = drainWithCutoff(300);
+    actual.insert(actual.end(), tail.begin(), tail.end());
+
+    if (order == TSDB_ORDER_ASC) {
+      EXPECT_EQ(1, countBlockLoads(7, 100, 120));
+      EXPECT_EQ(0, countBlockLoads(7, 500, 520));
+      EXPECT_EQ(readReferenceWindow(7, TSDB_ORDER_ASC, 0, 300), actual);
+    } else {
+      EXPECT_EQ(1, countBlockLoads(7, 500, 520));
+      EXPECT_EQ(0, countBlockLoads(7, 100, 120));
+      EXPECT_EQ(readReferenceWindow(7, TSDB_ORDER_DESC, 300, 1000), actual);
+    }
+  }
+}
+
+TEST_F(TsdbReaderCutoffTest, MultiLevelPrefetchedSttAndPureMemTailRespectTightenedCutoff) {
+  for (int order : {TSDB_ORDER_ASC, TSDB_ORDER_DESC}) {
+    for (int subcase = 0; subcase < 2; ++subcase) {
+      SCOPED_TRACE(order * 10 + subcase);
+      resetStorageData();
+
+      // fid=0 and fid=1 disk blocks + 2-level STT in fid=0 + mem + imem (including pure memory tail).
+      if (order == TSDB_ORDER_ASC) {
+        writeDataBlocks(0, 7, {{{100, 1, 1, 1001}, {110, 1, 1, 1101}, {260, 1, 1, 2601}},
+                               {{400, 1, 1, 4001}, {410, 1, 1, 4101}}});
+        writeDataBlocks(1, 7, {{{kDayMs + 100, 1, 1, 8001}, {kDayMs + 110, 1, 1, 8101}}});
+        if (subcase == 0) {
+          // Level 0 and Level 1 both accessed in batch 1; Level 0 prefetches ==cutoff (250), Level 1 prefetches >cutoff (320).
+          addSttFile(0, 0, 7, {{105, 1, 2, 2105}, {250, 1, 2, 2250}, {340, 1, 2, 2340}});
+          addSttFile(0, 1, 7, {{108, 1, 3, 3108}, {320, 1, 3, 3320}, {360, 1, 3, 3360}});
+          insertMemRows(false, 7, {{240, 1, 5, 5240}, {250, 2, 5, 5252}, {500, 1, 5, 5500}});
+          insertMemRows(true, 7, {{250, 1, 4, 4250}, {310, 1, 4, 4310}});
+        } else {
+          // Subcase 1: STT head currentKey.ts (350) is ALREADY prefetched strictly > cutoff (250) when batch 1 reads [100,110],
+          // while mem/imem has pure memory tail rows at [220, 250] (and out-of-cutoff [kDayMs+50]).
+          addSttFile(0, 0, 7, {{350, 1, 2, 2350}, {380, 1, 2, 2380}});
+          addSttFile(0, 1, 7, {{360, 1, 3, 3360}, {390, 1, 3, 3390}});
+          insertMemRows(false, 7, {{220, 1, 5, 5220}, {250, 1, 5, 5250}, {kDayMs + 50, 1, 5, 9050}});
+          insertMemRows(true, 7, {{230, 1, 4, 4230}, {250, 2, 4, 4252}});
+        }
+
+        auto          c = makeCond(TSDB_ORDER_ASC, 0, 2 * kDayMs - 1);
+        STableKeyInfo table = {};
+        table.uid = 7;
+        ASSERT_EQ(TSDB_CODE_SUCCESS,
+                  tsdbReaderOpen2(&vnode_, &c, &table, 1, nullptr, &reader_, "multilevel-stt-asc", nullptr));
+        static_cast<STsdbReader*>(reader_)->resBlockInfo.capacity = 2;
+
+        std::vector<Row> actual;
+        bool             hasNext = false;
+        SSDataBlock*     block = nullptr;
+        ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbNextDataBlock2(reader_, &hasNext));
+        ASSERT_TRUE(hasNext);
+        ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbRetrieveDataBlock2(reader_, &block));
+        appendRetrievedRows(block, &actual);
+
+        std::vector<Row> tail = drainWithCutoff(250);
+        actual.insert(actual.end(), tail.begin(), tail.end());
+
+        EXPECT_EQ(0, countBlockLoads(7, 400, 410));
+        EXPECT_EQ(0, countBlockLoads(7, kDayMs + 100, kDayMs + 110));
+        EXPECT_EQ(readReferenceWindow(7, TSDB_ORDER_ASC, 0, 250), actual);
+      } else {
+        // DESC mirror: fid=1 has blocks & 2-level STT, fid=0 is out-of-cutoff subsequent fileset.
+        writeDataBlocks(0, 7, {{{100, 1, 1, 8001}, {110, 1, 1, 8101}}});
+        writeDataBlocks(1, 7, {{{kDayMs + 100, 1, 1, 4001}, {kDayMs + 110, 1, 1, 4101}},
+                               {{kDayMs + 240, 1, 1, 2401}, {kDayMs + 390, 1, 1, 3901}, {kDayMs + 400, 1, 1, 4002}}});
+        const int64_t cutoff = kDayMs + 250;
+        if (subcase == 0) {
+          addSttFile(1, 0, 7, {{kDayMs + 160, 1, 2, 2160}, {cutoff, 1, 2, 2250}, {kDayMs + 395, 1, 2, 2395}});
+          addSttFile(1, 1, 7, {{kDayMs + 140, 1, 3, 3140}, {kDayMs + 180, 1, 3, 3180}, {kDayMs + 392, 1, 3, 3392}});
+          insertMemRows(false, 7, {{kDayMs + 90, 1, 5, 5090}, {cutoff, 2, 5, 5252}, {kDayMs + 260, 1, 5, 5260}});
+          insertMemRows(true, 7, {{kDayMs + 190, 1, 4, 4190}, {cutoff, 1, 4, 4250}});
+        } else {
+          // STT head currentKey.ts (kDayMs+150) already prefetched strictly < cutoff (kDayMs+250).
+          addSttFile(1, 0, 7, {{kDayMs + 120, 1, 2, 2120}, {kDayMs + 150, 1, 2, 2150}});
+          addSttFile(1, 1, 7, {{kDayMs + 110, 1, 3, 3110}, {kDayMs + 140, 1, 3, 3140}});
+          insertMemRows(false, 7, {{50, 1, 5, 9050}, {cutoff, 1, 5, 5250}, {kDayMs + 280, 1, 5, 5280}});
+          insertMemRows(true, 7, {{cutoff, 2, 4, 4252}, {kDayMs + 270, 1, 4, 4270}});
+        }
+
+        auto          c = makeCond(TSDB_ORDER_DESC, 0, 2 * kDayMs - 1);
+        STableKeyInfo table = {};
+        table.uid = 7;
+        ASSERT_EQ(TSDB_CODE_SUCCESS,
+                  tsdbReaderOpen2(&vnode_, &c, &table, 1, nullptr, &reader_, "multilevel-stt-desc", nullptr));
+        static_cast<STsdbReader*>(reader_)->resBlockInfo.capacity = 2;
+
+        std::vector<Row> actual;
+        bool             hasNext = false;
+        SSDataBlock*     block = nullptr;
+        ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbNextDataBlock2(reader_, &hasNext));
+        ASSERT_TRUE(hasNext);
+        ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbRetrieveDataBlock2(reader_, &block));
+        appendRetrievedRows(block, &actual);
+
+        std::vector<Row> tail = drainWithCutoff(cutoff);
+        actual.insert(actual.end(), tail.begin(), tail.end());
+
+        EXPECT_EQ(0, countBlockLoads(7, kDayMs + 100, kDayMs + 110));
+        EXPECT_EQ(0, countBlockLoads(7, 100, 110));
+        EXPECT_EQ(readReferenceWindow(7, TSDB_ORDER_DESC, cutoff, 2 * kDayMs - 1), actual);
+      }
+    }
+  }
+}
+
+TEST_F(TsdbReaderCutoffTest, SuspendedReaderEmptyVsNonEmptyCutoffAndInvalidShapes) {
+  // 1. Initial suspend tightened to empty window: must NOT acquire snapshot or resume.
+  for (int order : {TSDB_ORDER_ASC, TSDB_ORDER_DESC}) {
+    SCOPED_TRACE(order);
+    resetStorageData();
+    writeDataBlocks(0, 7, {{{100, 1, 1, 1001}, {200, 1, 1, 2001}}});
+    auto          c = makeCond(order, 50, 250);
+    STableKeyInfo table = {};
+    table.uid = 7;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbReaderOpen2(&vnode_, &c, &table, 1, nullptr, &reader_, "suspend-empty", nullptr));
+    auto* reader = static_cast<STsdbReader*>(reader_);
+    ASSERT_EQ(READER_STATUS_SUSPEND, reader->flag);
+    ASSERT_EQ(0, cutoffTakeSnapCalls);
+
+    bool          hasNext = true;
+    const int64_t emptyCutoff = (order == TSDB_ORDER_ASC) ? 49 : 251;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbNextDataBlockWithCutoff2(reader_, emptyCutoff, &hasNext));
+    EXPECT_FALSE(hasNext);
+    if (hasNext) tsdbReleaseDataBlock2(reader_);
+    EXPECT_EQ(0, cutoffTakeSnapCalls);
+    EXPECT_EQ(READER_STATUS_SUSPEND, reader->flag);
+    EXPECT_EQ(0, taosThreadMutexTryLock(&reader->readerMutex));
+    EXPECT_EQ(0, taosThreadMutexUnlock(&reader->readerMutex));
+  }
+
+  // 2. Mid-scan suspend -> non-empty cutoff resumes from cursor; mid-scan suspend -> empty cutoff does not resume.
+  for (int order : {TSDB_ORDER_ASC, TSDB_ORDER_DESC}) {
+    SCOPED_TRACE(order);
+    resetStorageData();
+    writeDataBlocks(0, 7, {{{100, 1, 1, 1001}, {110, 1, 1, 1101}},
+                           {{200, 1, 1, 2001}, {210, 1, 1, 2101}},
+                           {{300, 1, 1, 3001}, {310, 1, 1, 3101}}});
+    insertMemRows(false, 7, {{150, 1, 2, 1501}, {210, 2, 2, 2102}, {350, 1, 2, 3501}});
+
+    auto          c = makeCond(order, 50, 400);
+    STableKeyInfo table = {};
+    table.uid = 7;
+    ASSERT_EQ(TSDB_CODE_SUCCESS,
+              tsdbReaderOpen2(&vnode_, &c, &table, 1, nullptr, &reader_, "suspend-resume", nullptr));
+    auto* reader = static_cast<STsdbReader*>(reader_);
+
+    std::vector<Row> actual;
+    bool             hasNext = false;
+    SSDataBlock*     block = nullptr;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbNextDataBlock2(reader_, &hasNext));
+    ASSERT_TRUE(hasNext);
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbRetrieveDataBlock2(reader_, &block));
+    appendRetrievedRows(block, &actual);
+    ASSERT_EQ(1, cutoffTakeSnapCalls);
+
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbReaderSuspend2(reader));
+    ASSERT_EQ(READER_STATUS_SUSPEND, reader->flag);
+
+    const int64_t cutoff = (order == TSDB_ORDER_ASC) ? 210 : 200;
+    // Tighten via cutoff while suspended, then check monotonic ignore of a looser cutoff.
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbNextDataBlockWithCutoff2(reader_, cutoff, &hasNext));
+    ASSERT_TRUE(hasNext);
+    EXPECT_EQ(2, cutoffTakeSnapCalls);
+    EXPECT_EQ(READER_STATUS_NORMAL, reader->flag);
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbRetrieveDataBlock2(reader_, &block));
+    appendRetrievedRows(block, &actual);
+
+    const int64_t looserCutoff = (order == TSDB_ORDER_ASC) ? 390 : 60;
+    std::vector<Row> rest = drainWithCutoff(looserCutoff);
+    actual.insert(actual.end(), rest.begin(), rest.end());
+
+    if (order == TSDB_ORDER_ASC) {
+      EXPECT_EQ(210, reader->info.window.ekey);
+      EXPECT_EQ(0, countBlockLoads(7, 300, 310));
+      EXPECT_EQ(readReferenceWindow(7, TSDB_ORDER_ASC, 50, 210), actual);
+    } else {
+      EXPECT_EQ(200, reader->info.window.skey);
+      EXPECT_EQ(0, countBlockLoads(7, 100, 110));
+      EXPECT_EQ(readReferenceWindow(7, TSDB_ORDER_DESC, 200, 400), actual);
+    }
+
+    // Also verify clean-block release unlocks mutex and mid-scan suspend + empty cutoff skips resume.
+    closeReader();
+    ASSERT_EQ(TSDB_CODE_SUCCESS,
+              tsdbReaderOpen2(&vnode_, &c, &table, 1, nullptr, &reader_, "release-and-suspend-empty", nullptr));
+    reader = static_cast<STsdbReader*>(reader_);
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbNextDataBlockWithCutoff2(reader_, cutoff, &hasNext));
+    ASSERT_TRUE(hasNext);
+    tsdbReleaseDataBlock2(reader_);
+    EXPECT_EQ(0, taosThreadMutexTryLock(&reader->readerMutex));
+    EXPECT_EQ(0, taosThreadMutexUnlock(&reader->readerMutex));
+
+    const int32_t snapsBefore = cutoffTakeSnapCalls;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbReaderSuspend2(reader));
+    const int64_t emptyCutoff = (order == TSDB_ORDER_ASC) ? 49 : 401;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tsdbNextDataBlockWithCutoff2(reader_, emptyCutoff, &hasNext));
+    EXPECT_FALSE(hasNext);
+    if (hasNext) tsdbReleaseDataBlock2(reader_);
+    EXPECT_EQ(snapsBefore, cutoffTakeSnapCalls);
+  }
+
+  // 3. Unsupported reader shapes must return TSDB_CODE_INVALID_PARA and leave mutex unlocked.
+  resetStorageData();
+  writeDataBlocks(0, 7, {{{100, 1, 1, 1001}}});
+  writeDataBlocks(0, 8, {{{100, 1, 1, 8001}}});
+
+  bool hasNext = false;
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, tsdbNextDataBlockWithCutoff2(nullptr, 100, &hasNext));
+
+  auto          c = makeCond(TSDB_ORDER_ASC, 0, 500);
+  STableKeyInfo singleTable = {};
+  singleTable.uid = 7;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tsdbReaderOpen2(&vnode_, &c, &singleTable, 1, nullptr, &reader_, "null-hasnext", nullptr));
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, tsdbNextDataBlockWithCutoff2(reader_, 100, nullptr));
+  closeReader();
+
+  // Multi-table reader (pTableMap size == 2)
+  STableKeyInfo twoTables[2] = {};
+  twoTables[0].uid = 7;
+  twoTables[1].uid = 8;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tsdbReaderOpen2(&vnode_, &c, twoTables, 2, nullptr, &reader_, "multi-table", nullptr));
+  hasNext = false;
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, tsdbNextDataBlockWithCutoff2(reader_, 100, &hasNext));
+  if (hasNext) tsdbReleaseDataBlock2(reader_);
+  EXPECT_EQ(0, taosThreadMutexTryLock(&static_cast<STsdbReader*>(reader_)->readerMutex));
+  EXPECT_EQ(0, taosThreadMutexUnlock(&static_cast<STsdbReader*>(reader_)->readerMutex));
+  closeReader();
+
+  // Group reader
+  STableScanRange range = {};
+  range.table.uid = 7;
+  range.window = {0, 500};
+  range.valid = true;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tsdbReaderOpenGroup2(&vnode_, &c, &range, 1, nullptr, &reader_, "group-reader", nullptr));
+  hasNext = false;
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, tsdbNextDataBlockWithCutoff2(reader_, 100, &hasNext));
+  if (hasNext) tsdbReleaseDataBlock2(reader_);
+  EXPECT_EQ(0, taosThreadMutexTryLock(&static_cast<STsdbReader*>(reader_)->readerMutex));
+  EXPECT_EQ(0, taosThreadMutexUnlock(&static_cast<STsdbReader*>(reader_)->readerMutex));
+  closeReader();
+
+  // Fileset-delimited reader
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tsdbReaderOpen2(&vnode_, &c, &singleTable, 1, nullptr, &reader_, "fileset-delim", nullptr));
+  tsdbSetFilesetDelimited(static_cast<STsdbReader*>(reader_));
+  hasNext = false;
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, tsdbNextDataBlockWithCutoff2(reader_, 100, &hasNext));
+  if (hasNext) tsdbReleaseDataBlock2(reader_);
+  closeReader();
+
+  // External 3-segment reader
+  auto extCond = makeCond(TSDB_ORDER_ASC, 100, 200);
+  extCond.type = TIMEWINDOW_RANGE_EXTERNAL;
+  extCond.extTwindows[0] = {10, 99};
+  extCond.extTwindows[1] = {201, 300};
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tsdbReaderOpen2(&vnode_, &extCond, &singleTable, 1, nullptr, &reader_, "ext-reader", nullptr));
+  hasNext = false;
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, tsdbNextDataBlockWithCutoff2(reader_, 150, &hasNext));
+  if (hasNext) tsdbReleaseDataBlock2(reader_);
+  closeReader();
+
+  // READER_EXEC_ROWS mode
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tsdbReaderOpen2(&vnode_, &c, &singleTable, 1, nullptr, &reader_, "exec-rows", nullptr));
+  static_cast<STsdbReader*>(reader_)->info.execMode = READER_EXEC_ROWS;
+  hasNext = false;
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, tsdbNextDataBlockWithCutoff2(reader_, 100, &hasNext));
+  if (hasNext) tsdbReleaseDataBlock2(reader_);
+  closeReader();
+}
+
 }  // namespace
