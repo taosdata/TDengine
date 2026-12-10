@@ -46,6 +46,10 @@ ENDIF()
 
 ADD_EXECUTABLE(bseTest bseTest.cpp)
 DEP_ext_gtest(bseTest)
+IF(TD_LINUX)
+    add_test(NAME bse_open_failure
+             COMMAND bseTest --gtest_filter=bseTest.openFailureWithMissingParent)
+ENDIF()
 TARGET_LINK_LIBRARIES(
          bseTest
          PUBLIC os util common vnode
