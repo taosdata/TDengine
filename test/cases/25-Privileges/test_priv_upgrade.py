@@ -23,6 +23,115 @@ from new_test_framework.utils import (
     tdCom
 )
 
+_MNODE_QUERY_END = ("Query OK", "Query terminated", "Query interrupted")
+
+
+def parse_mnodes(output):
+    """Parse a completed SHOW MNODES CLI table into id/role/status rows.
+
+    Returns None when the output has no complete table (for example the CLI was
+    killed while the old mnode was still blocked). The readiness poll treats
+    that as "not ready yet" instead of trusting partial banner text.
+    """
+    lines = output.splitlines()
+    separator = None
+    for index, line in enumerate(lines):
+        text = line.strip()
+        if len(text) >= 10 and set(text) == {"="}:
+            separator = index
+            break
+    if separator is None:
+        return None
+
+    role_col, status_col = 2, 3
+    for index in range(separator - 1, -1, -1):
+        header = lines[index].strip()
+        if not header:
+            continue
+        columns = [cell.strip().lower() for cell in header.split("|")]
+        if "role" in columns and "status" in columns:
+            role_col, status_col = columns.index("role"), columns.index("status")
+        break
+
+    rows = []
+    for line in lines[separator + 1:]:
+        text = line.strip()
+        if not text:
+            continue
+        if any(text.startswith(marker) for marker in _MNODE_QUERY_END):
+            break
+        if len(text) >= 10 and set(text) == {"="}:
+            break
+        cells = [cell.strip() for cell in text.split("|")]
+        if len(cells) <= status_col:
+            continue
+        rows.append({"id": cells[0], "role": cells[role_col], "status": cells[status_col]})
+    return rows
+
+
+def poll_mnodes_ready(run_once, expected_count, timeout=180, attempt_timeout=30,
+                      sleep=time.sleep, monotonic=time.monotonic, log=tdLog.info):
+    """Poll SHOW MNODES until every expected mnode reports ready with a leader.
+
+    Adding the 2nd/3rd replica makes the old leader stream a metadata snapshot
+    to the new mnode. While that is in flight, SHOW MNODES blocks in metadata
+    retrieval instead of returning a partial list (Windows 3.3.6 CI, job
+    1023079), so a single fixed CLI call would surface as a raw 30s
+    subprocess.TimeoutExpired. run_once(seconds) must return the combined CLI
+    output and may raise subprocess.TimeoutExpired; each attempt gets its own
+    bounded deadline, so a blocked attempt is retried instead of consuming the
+    whole budget. Raises TimeoutError carrying the last observed state when the
+    budget is exhausted.
+    """
+    started = monotonic()
+    deadline = started + timeout
+    attempt = 0
+    last_status = None
+    last_error = None
+    last_output = ""
+    while True:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        attempt += 1
+        status = None
+        error = None
+        try:
+            output = run_once(min(attempt_timeout, remaining))
+        except subprocess.TimeoutExpired as exc:
+            error = f"SHOW MNODES did not return within {attempt_timeout}s"
+            partial = exc.stdout or ""
+            if isinstance(partial, bytes):
+                partial = partial.decode("utf-8", "replace")
+            if partial:
+                last_output = partial
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        else:
+            last_output = output
+            status = parse_mnodes(output)
+            if status is None:
+                error = "SHOW MNODES returned no complete table"
+        last_status, last_error = status, error
+        ready = sum(1 for row in (status or []) if row["status"].lower() == "ready")
+        leaders = sum(1 for row in (status or []) if row["role"].lower().startswith("leader"))
+        elapsed = monotonic() - started
+        log(f"mnode readiness: attempt={attempt}, elapsed={elapsed:.1f}s/{timeout}s, "
+            f"ready={ready}/{expected_count}, leaders={leaders}, "
+            f"status={status!r}, error={error!r}")
+        if (error is None and status is not None and len(status) >= expected_count
+                and ready >= expected_count and leaders >= 1):
+            return status
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        sleep(min(2, remaining))
+    raise TimeoutError(
+        f"{expected_count}-replica mnode did not become ready within {timeout}s: "
+        f"attempts={attempt}, last_status={last_status!r}, last_error={last_error!r}, "
+        f"last_output_tail={last_output[-800:]!r}; check the taosd logs in the sim "
+        f"dnode log directories for an mnode metadata or snapshot stall")
+
 # Force cleanup at module import time, before any fixture runs
 print("\n" + "="*80)
 print("RBAC Upgrade Test: Cleaning environment before fixture runs...")
@@ -157,7 +266,7 @@ class TestRBACUpgrade:
             time.sleep(1)
         tdLog.exit("Failed to stop all taosd processes within 10s")
 
-    def runCli(self, cli_prefix, sql, check=True):
+    def runCli(self, cli_prefix, sql, check=True, timeout=30):
         bin_dir, lib_dir = cli_prefix
         env = os.environ.copy()
         if os.name == "nt":
@@ -169,7 +278,7 @@ class TestRBACUpgrade:
         proc = subprocess.run(
             [os.path.join(bin_dir, "taos.exe" if os.name == "nt" else "taos"),
              "-h", "localhost", "-P", "6030", "-s", sql],
-            env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=30,
+            env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout,
         )
         output = proc.stdout + proc.stderr
         if check and (proc.returncode or "DB error:" in output):
@@ -186,6 +295,49 @@ class TestRBACUpgrade:
             time.sleep(2)
         tdLog.exit(f"Dnodes not ready within {timeout}s")
         return False
+
+    def createMnode(self, old_taos_cli, dnode_id, attempts=30):
+        """Create an mnode, retrying the documented transaction-conflict error.
+
+        Creating one mnode can race the previous global transaction's commit
+        (0x03D3), which conftest's own _create_mnodes retries as well.
+        """
+        for attempt in range(attempts):
+            try:
+                proc = self.runCli(old_taos_cli, f"CREATE MNODE ON DNODE {dnode_id}", check=False)
+            except subprocess.TimeoutExpired:
+                tdLog.exit(f"CREATE MNODE ON DNODE {dnode_id} did not return within 30s")
+            output = proc.stdout + proc.stderr
+            if "Create OK" in proc.stdout:
+                return
+            if any(code in output.lower() for code in ("[0x800003d3]", "[0x03d3]")):
+                tdLog.info(f"  CREATE MNODE {dnode_id} transaction conflict, "
+                           f"retrying ({attempt + 1}/{attempts})")
+                time.sleep(1)
+                continue
+            tdLog.exit(f"Failed to create mnode on dnode {dnode_id}: {output}")
+        tdLog.exit(f"Failed to create mnode on dnode {dnode_id}: "
+                   f"transaction conflict persisted for {attempts}s")
+
+    def waitMnodesReady(self, old_taos_cli, expected_count):
+        """Wait until every expected mnode is ready, tolerating hung CLI reads.
+
+        SHOW MNODES blocks in metadata retrieval while the leader streams the
+        snapshot to a newly added replica, so give each CLI attempt its own
+        bounded deadline and retry; a stalled attempt must not become the whole
+        test's opaque TimeoutExpired.
+        """
+        def show_mnodes(per_attempt_timeout):
+            proc = self.runCli(old_taos_cli, "SHOW MNODES", check=False,
+                               timeout=per_attempt_timeout)
+            return proc.stdout + proc.stderr
+
+        try:
+            status = poll_mnodes_ready(show_mnodes, expected_count)
+        except TimeoutError as exc:
+            tdLog.exit(str(exc))
+        tdLog.info(f"  Current mnodes: {status}")
+        return status
 
     def teardown_class(cls):
         if os.name == "nt":
@@ -227,6 +379,9 @@ class TestRBACUpgrade:
         History:
             - 2026-08-11: Initial version from Kaili Xu.
             - 2026-10-30 Use checked CLI arguments and Windows config-specific lifecycle.
+            - 2026-12-09 AlexDuan Poll mnode readiness over bounded CLI attempts so an
+              old 3-replica mnode snapshot stall yields a locatable diagnostic instead
+              of a raw 30s subprocess timeout.
 
         Note:
             Run without -N/-M parameters, this case manages the cluster itself.
@@ -275,17 +430,16 @@ class TestRBACUpgrade:
             tdLog.info(f"Step 4: Creating {mnode_replica}-replica mnode...")
             for i in range(2, mnode_replica + 1):
                 tdLog.info(f"  Creating mnode on dnode {i}...")
-                proc = self.runCli(_old_taos, f"CREATE MNODE ON DNODE {i}")
-                if "Create OK" not in proc.stdout:
-                    tdLog.exit(f"Failed to create mnode on dnode {i}")
-            time.sleep(3)
+                self.createMnode(_old_taos, i)
 
-        # Preserve the mnode readiness diagnostic without shared /tmp files.
-        proc = self.runCli(_old_taos, "SHOW MNODES")
-        tdLog.info(f"  Current mnodes:\n{proc.stdout}")
-        ready_mnodes = proc.stdout.count("ready")
-        if ready_mnodes < mnode_replica:
-            tdLog.info(f"  WARNING: Only {ready_mnodes}/{mnode_replica} mnodes are ready")
+        # Verify readiness through the real mnode state before touching the old
+        # cluster again. A fixed sleep is not a readiness signal: after the
+        # 2nd/3rd replica is added the old leader streams a metadata snapshot to
+        # it and SHOW MNODES blocks in metadata retrieval rather than returning a
+        # partial list. Poll with one bounded CLI process per attempt so a hung
+        # attempt cannot consume the whole budget or surface as an opaque
+        # subprocess.TimeoutExpired, and fail with a locatable diagnostic.
+        self.waitMnodesReady(_old_taos, mnode_replica)
 
         # Step 2: Prepare test data and users
         tdLog.info("Step 5: Preparing test data and users...")
