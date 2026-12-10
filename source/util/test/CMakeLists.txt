@@ -137,6 +137,9 @@ add_test(
 )
 
 add_executable(regexTest "regexTest.cpp")
+if(NOT TD_WINDOWS)
+    target_sources(regexTest PRIVATE "regexCancelTest.c")
+endif()
 DEP_ext_gtest(regexTest)
 target_link_libraries(regexTest PRIVATE os util)
 add_test(
