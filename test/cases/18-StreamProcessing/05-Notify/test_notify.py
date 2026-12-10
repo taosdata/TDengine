@@ -2508,7 +2508,7 @@ class TestStreamNotifyTrigger:
                 and rows[0]["val"] == 190
                 and rows[0]["alarm_level"] == 2,
             )
-            assert event.tableName == f"{self.db}.notify_stream_s1_5w_0_v10"
+            assert "tableName" not in event.raw, event.raw
 
             tdSql.query("show tables like 'notify_stream_s1_5w_0_v10'")
             tdSql.checkRows(0)
