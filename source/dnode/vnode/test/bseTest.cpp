@@ -195,6 +195,24 @@ int32_t testAllCompress(SBse *bse) {
   }
   return 0;
 }
+TEST(bseTest, openFailureWithMissingParent) {
+  char path[] = "/tmp/bse-open-failure-XXXXXX";
+  ASSERT_NE(mkdtemp(path), nullptr);
+  const std::string missingPath = std::string(path) + "/missing/bse";
+  SBseCfg cfg = {};
+  cfg.vgId = 15;
+  SBse *bse = nullptr;
+
+  const int32_t oldDebugFlag = bseDebugFlag;
+  bseDebugFlag |= DEBUG_ERROR;
+  const int32_t code = bseOpen(missingPath.c_str(), &cfg, &bse);
+  bseDebugFlag = oldDebugFlag;
+  taosRemoveDir(path);
+
+  EXPECT_NE(code, 0);
+  EXPECT_EQ(bse, nullptr);
+}
+
 int32_t benchTest() {
   SBse                *bse = NULL;
   std::vector<int64_t> data;

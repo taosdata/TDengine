@@ -469,7 +469,7 @@ int32_t bseOpen(const char *path, SBseCfg *pCfg, SBse **pBse) {
 _err:
   if (code != 0) {
     bseClose(p);
-    bseError("vgId:%d failed to open bse at line %d since %s", BSE_VGID(p), lino, tstrerror(code));
+    bseError("vgId:%d failed to open bse at line %d since %s", pCfg->vgId, lino, tstrerror(code));
   }
   return code;
 }
