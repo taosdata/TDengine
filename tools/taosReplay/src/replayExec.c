@@ -254,8 +254,9 @@ static int32_t replayResolveEndpoint(const SReplayOpts *opts, const char *recEp,
  */
 #define REPLAY_BIND_OOM (-2)
 
-static int32_t replayBuildBinds(const uint8_t *blob, uint32_t blobLen, TAOS_MULTI_BIND *out,
-                                int32_t capacity, bool fixedStride, int32_t **ownedLengths) {
+static int32_t replayBuildBinds(const uint8_t *blob, uint32_t blobLen, const SReplayOpts *opts,
+                                TAOS_MULTI_BIND *out, int32_t capacity, bool fixedStride,
+                                int32_t **ownedLengths) {
   SWlrBindCol cols[REPLAY_MAX_BIND_COLUMNS];
   int32_t     count = 0;
   int32_t     encodedCount = 0;
@@ -268,16 +269,32 @@ static int32_t replayBuildBinds(const uint8_t *blob, uint32_t blobLen, TAOS_MULT
   if (capacity > 0) {
     memset(ownedLengths, 0, (size_t)capacity * sizeof(*ownedLengths));
   }
-  if (blob == NULL || blobLen == 0) return -1;
-  if (wlrDecodeBind(blob, blobLen, NULL, 0, &encodedCount) != WLR_DECODE_OK) return -1;
+
+  /*
+   * Rewrite the bound timestamps before anything reads the blob, so every bind variant
+   * (single, batch, STMT2 by index, STMT2 by column) shares one implementation. A blob
+   * without a shiftable timestamp column comes back NULL and is bound as recorded.
+   */
+  uint8_t *shiftedBlob = NULL;
+  if (blob != NULL && blobLen != 0 && opts != NULL && opts->timeShiftUs != 0) {
+    uint32_t shiftedLen = 0;
+    shiftedBlob = replayShiftBindTimestamps(blob, blobLen, opts->timeShiftUs, &shiftedLen);
+    if (shiftedBlob != NULL) {
+      blob = shiftedBlob;
+      blobLen = shiftedLen;
+    }
+  }
+
+  if (blob == NULL || blobLen == 0) goto bind_build_failed;
+  if (wlrDecodeBind(blob, blobLen, NULL, 0, &encodedCount) != WLR_DECODE_OK) goto bind_build_failed;
   if (encodedCount <= 0 || encodedCount > capacity ||
       encodedCount > colCapacity) {
     (void)fprintf(stderr, "replay: bind payload has %d columns; maximum supported is %d\n",
                   encodedCount, (int32_t)(sizeof(cols) / sizeof(cols[0])));
-    return -1;
+    goto bind_build_failed;
   }
-  if (wlrDecodeBind(blob, blobLen, cols, colCapacity, &count) != WLR_DECODE_OK) return -1;
-  if (count <= 0 || count > colCapacity || count > capacity) return -1;
+  if (wlrDecodeBind(blob, blobLen, cols, colCapacity, &count) != WLR_DECODE_OK) goto bind_build_failed;
+  if (count <= 0 || count > colCapacity || count > capacity) goto bind_build_failed;
 
   for (i = 0; i < count; ++i) {
     uint32_t width = wlrTypeFixedWidth(cols[i].type);
@@ -353,9 +370,11 @@ static int32_t replayBuildBinds(const uint8_t *blob, uint32_t blobLen, TAOS_MULT
       if (packedOff != cols[i].valueBytes) goto bind_build_failed;
     }
   }
+  taosMemoryFree(shiftedBlob);
   return count;
 
 bind_build_failed:
+  taosMemoryFree(shiftedBlob);
   for (int32_t k = 0; k < capacity; ++k) {
     taosMemoryFree(ownedLengths[k]);
     ownedLengths[k] = NULL;
@@ -426,7 +445,7 @@ static int32_t replayBuildStmt2Tags(const uint8_t *blob, uint32_t blobLen, int32
     if (length > blobLen - offset) goto failed;
     if (length > 0) {
       TAOS_MULTI_BIND flat[REPLAY_MAX_BIND_COLUMNS];
-      int32_t count = replayBuildBinds(blob + offset, length, flat, REPLAY_MAX_BIND_COLUMNS - total,
+      int32_t count = replayBuildBinds(blob + offset, length, NULL, flat, REPLAY_MAX_BIND_COLUMNS - total,
                                        false, ownedLengths + total);
       if (count <= 0) {
         if (count == REPLAY_BIND_OOM) error = REPLAY_BIND_OOM;
@@ -884,6 +903,21 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
         sql[e->sqlLen] = 0;
 
         /*
+         * Repetition shift (DS 6.23): a recorded write is re-issued at
+         * recorded_ts + shift so the next round lands on new primary keys instead of
+         * overwriting the previous one. Non-write statements return NULL here and keep
+         * the recorded text untouched.
+         */
+        if (sh->opts != NULL && sh->opts->timeShiftUs != 0) {
+          int32_t shiftedLen = 0;
+          char   *shifted = replayShiftSqlTimestamps(sql, e->sqlLen, sh->opts->timeShiftUs, &shiftedLen);
+          if (shifted != NULL) {
+            taosMemoryFree(sql);
+            sql = shifted;
+          }
+        }
+
+        /*
          * A recorded reqid is reissued verbatim rather than letting the driver mint a
          * fresh one. FS 4.5 records it precisely so an application's own logs still
          * correlate with server traces after a replay; regenerating it would break that
@@ -1123,11 +1157,7 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
           tbnameKey = tbnameKeyBuf;
         }
 
-        bool isRaw = (e->apiType == WLR_API_SML_INSERT_RAW ||
-                      e->apiType == WLR_API_SML_INSERT_RAW_WITH_REQID ||
-                      e->apiType == WLR_API_SML_INSERT_RAW_TTL ||
-                      e->apiType == WLR_API_SML_INSERT_RAW_TTL_WITH_REQID ||
-                      e->apiType == WLR_API_SML_INSERT_RAW_TTL_WITH_REQID_TBNAME_KEY);
+        bool isRaw = replaySmlEventIsRaw(e->apiType);
         int32_t replayCode = 0;
         bool resultRegistered = true;
 
@@ -1148,10 +1178,21 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
             return replayFatalEvent(sh, REPLAY_EXIT_INTERNAL, nExec, nSkip, nErr, nMis);
           memcpy(raw, e->smlPayload, e->smlPayloadLen);
           raw[e->smlPayloadLen] = 0;
+          int32_t rawLen = (int32_t)e->smlPayloadLen;
+          if (sh->opts != NULL && sh->opts->timeShiftUs != 0) {
+            int32_t shiftedLen = 0;
+            char   *shifted =
+                replayShiftSmlTimestamps(raw, rawLen, e->smlPrecision, sh->opts->timeShiftUs, &shiftedLen);
+            if (shifted != NULL) {
+              taosMemoryFree(raw);
+              raw = shifted;
+              rawLen = shiftedLen;
+            }
+          }
           int32_t   totalRows = 0;
           terrno = 0;
           TAOS_RES *r = taos_schemaless_insert_raw_ttl_with_reqid_tbname_key(
-              taos, raw, (int32_t)e->smlPayloadLen, &totalRows, e->smlProtocol, e->smlPrecision,
+              taos, raw, rawLen, &totalRows, e->smlProtocol, e->smlPrecision,
               e->smlTtl, e->reqid, tbnameKey);
           replayCode = r == NULL ? terrno : taos_errno(r);
           if (r != NULL) {
@@ -1199,6 +1240,16 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
             }
             if (lines[li].length > 0) memcpy(argv[li], lines[li].bytes, lines[li].length);
             argv[li][lines[li].length] = 0;
+            if (sh->opts != NULL && sh->opts->timeShiftUs != 0) {
+              int32_t shiftedLen = 0;
+              char   *shifted =
+                  replayShiftSmlLine(argv[li], lines[li].length, e->smlPrecision, sh->opts->timeShiftUs,
+                                     &shiftedLen);
+              if (shifted != NULL) {
+                taosMemoryFree(argv[li]);
+                argv[li] = shifted;
+              }
+            }
           }
           if (ok) {
             terrno = 0;
@@ -1338,7 +1389,7 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
           ++nSkip;
           break;
         }
-        n = replayBuildBinds(e->bindBytes, e->bindLen, binds, REPLAY_MAX_BIND_COLUMNS, true, ownedLengths);
+        n = replayBuildBinds(e->bindBytes, e->bindLen, sh->opts, binds, REPLAY_MAX_BIND_COLUMNS, true, ownedLengths);
         if (n == REPLAY_BIND_OOM) {
           return replayFatalEvent(sh, REPLAY_EXIT_INTERNAL, nExec, nSkip, nErr, nMis);
         }
@@ -1374,7 +1425,7 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
           ++nSkip;
           break;
         }
-        n = replayBuildBinds(e->bindBytes, e->bindLen, binds, REPLAY_MAX_BIND_COLUMNS, true, ownedLengths);
+        n = replayBuildBinds(e->bindBytes, e->bindLen, sh->opts, binds, REPLAY_MAX_BIND_COLUMNS, true, ownedLengths);
         if (n == REPLAY_BIND_OOM) {
           return replayFatalEvent(sh, REPLAY_EXIT_INTERNAL, nExec, nSkip, nErr, nMis);
         }
@@ -1559,7 +1610,7 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
           (void)fprintf(stderr,
                         "replay: asynchronous STMT2 row bind is replayed synchronously; callback timing is not reproduced\n");
         }
-        n = replayBuildBinds(e->bindBytes, e->bindLen, flat, REPLAY_MAX_BIND_COLUMNS, false, ownedLengths);
+        n = replayBuildBinds(e->bindBytes, e->bindLen, sh->opts, flat, REPLAY_MAX_BIND_COLUMNS, false, ownedLengths);
         if (n == REPLAY_BIND_OOM) {
           return replayFatalEvent(sh, REPLAY_EXIT_INTERNAL, nExec, nSkip, nErr, nMis);
         }
@@ -1756,7 +1807,7 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
           (void)fprintf(stderr,
                         "replay: asynchronous STMT2 column bind is replayed synchronously; callback timing is not reproduced\n");
         }
-        n = replayBuildBinds(e->bindBytes, e->bindLen, flat, REPLAY_MAX_BIND_COLUMNS, false, ownedLengths);
+        n = replayBuildBinds(e->bindBytes, e->bindLen, sh->opts, flat, REPLAY_MAX_BIND_COLUMNS, false, ownedLengths);
         if (n == REPLAY_BIND_OOM) {
           return replayFatalEvent(sh, REPLAY_EXIT_INTERNAL, nExec, nSkip, nErr, nMis);
         }

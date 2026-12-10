@@ -28,6 +28,11 @@
 extern "C" {
 #endif
 
+/* Rounds a bare --start-time implies; see replayResolveRepeat. */
+#define REPLAY_REPEAT_DEFAULT 24
+/* Gap between the last write of one round and the first write of the next. */
+#define REPLAY_ROUND_GAP_US INT64_C(1000)
+
 #define REPLAY_MAX_INPUTS 32
 
 /* Total segment files a run can load, shared across ALL --input paths (not per input).
@@ -50,6 +55,15 @@ extern "C" {
  * or loaded in pieces; bounding the recorder by event count as well is the real fix. */
 #define REPLAY_MAX_EVENTS 5000000
 
+
+/* The raw schemaless family carries newline-separated text directly; the line family
+ * wraps the same lines in a length-prefixed payload. One predicate so the replay path and
+ * the --start-time probe can never disagree about which shape they hold. */
+static inline bool replaySmlEventIsRaw(uint16_t apiType) {
+  return apiType == WLR_API_SML_INSERT_RAW || apiType == WLR_API_SML_INSERT_RAW_WITH_REQID ||
+         apiType == WLR_API_SML_INSERT_RAW_TTL || apiType == WLR_API_SML_INSERT_RAW_TTL_WITH_REQID ||
+         apiType == WLR_API_SML_INSERT_RAW_TTL_WITH_REQID_TBNAME_KEY;
+}
 
 static inline bool replayPhaseTerminatesCall(uint16_t apiType, bool stmt2Async, uint16_t phase) {
   if (phase == WLR_PHASE_DONE) return true;
@@ -102,6 +116,32 @@ typedef struct {
   bool        allowAsyncOverlap;
   bool        verbose;
   int32_t     unfinishedTimeoutSec;
+  /*
+   * Replay start time and repetition (DS 6.23).
+   *
+   * A recorded write carries the instant it happened, so replaying the same session
+   * twice writes the same primary keys and the second pass overwrites the first.
+   * --start-time rebases the recording instead of merely nudging it: the recorded
+   * absolute times are dropped and only the deltas between them survive.
+   *
+   * Round r (zero based) writes at
+   *   startTimeUs + (recorded_ts - dataMinUs) + r * (dataMaxUs - dataMinUs + 1ms)
+   * which is the single constant offset replayMain computes below. Because every
+   * recorded thread shares one timeline, that one offset also gives each thread its
+   * own anchor: the earliest write lands exactly on startTimeUs, and a thread whose
+   * first write is later by d starts at startTimeUs + d.
+   */
+  bool    haveStartTime;
+  /* "now" is kept symbolic until the input is loaded, so the replay starts at the
+   * instant the round actually begins rather than at argument parsing. */
+  bool    startTimeIsNow;
+  /* Resolved start instant, microseconds since the epoch; meaningful only with
+   * haveStartTime. */
+  int64_t startTimeUs;
+  /* Rounds (>= 1): 24 by default with --start-time, otherwise 1. */
+  int32_t repeat;
+  /* Offset of the round currently executing; set by replayMain. 0 = as recorded. */
+  int64_t timeShiftUs;
 } SReplayOpts;
 
 /*
@@ -257,6 +297,79 @@ int32_t replayPrintExport(const SReplayOpts *opts, const SReplaySession *session
 
 /* replayExec.c */
 int32_t replayExecute(const SReplayOpts *opts, SReplaySession *session);
+/*
+ * Measure the write timestamps this session would produce, in microseconds since the
+ * epoch, and lower/raise *minUs/*maxUs accordingly (callers seed them with INT64_MAX
+ * and INT64_MIN). Callers pass the true data range rather than the event wall-clock
+ * range because --start-time anchors on the former: a client that backfills history
+ * writes timestamps far away from the instant it called, and only those matter.
+ */
+void replayProbeWriteTimestamps(const SReplaySession *session, int64_t *minUs, int64_t *maxUs);
+
+/* replayShift.c */
+/*
+ * Rewrite the timestamps of one replayed write so a repetition lands on new primary
+ * keys instead of overwriting the previous round.
+ *
+ * Both helpers return a freshly allocated NUL-terminated buffer (outLen receives the
+ * byte length excluding the NUL), or NULL when the payload needs no rewrite -- a
+ * non-write statement, a payload with no shiftable timestamp, or shiftUs == 0. The
+ * caller then keeps using the original buffer. Returning NULL for "unchanged" keeps
+ * the common path free of extra copies.
+ */
+char *replayShiftSqlTimestamps(const char *sql, int32_t len, int64_t shiftUs, int32_t *outLen);
+char *replayShiftSmlTimestamps(const char *payload, int32_t len, int32_t precision, int64_t shiftUs,
+                               int32_t *outLen);
+/* Single line of the SML char*[] form; same contract as above. */
+char *replayShiftSmlLine(const char *line, int32_t len, int32_t precision, int64_t shiftUs,
+                         int32_t *outLen);
+
+/*
+ * --start-time value: an ISO 8601 date-time ('YYYY-MM-DD[ T]HH:MM:SS[.frac][Z|+hh:mm]',
+ * a bare date, timezone suffix optional and absent meaning local time), an epoch integer
+ * of 10/13/16/19 digits (s/ms/us/ns), or the word "now" in any case, which is reported
+ * through *isNow instead of being resolved here.
+ */
+bool replayParseStartTime(const char *text, int64_t *outUs, bool *isNow);
+/* Format an instant as 'YYYY-MM-DD HH:MM:SS.mmm' in local time (banner output). */
+bool replayFormatLocalTime(int64_t us, char *out, size_t outCap);
+
+/*
+ * Resolve --repeat against --start-time. Zero means "not given" and resolves to 24 when
+ * an origin exists and to 1 otherwise; more than one round without an origin is
+ * rejected, because every round would rewrite the recorded timestamps.
+ */
+bool replayResolveRepeat(bool haveStartTime, int32_t requested, int32_t *out);
+
+/*
+ * Round stepping. cycle = recorded span + 1 ms, so the next round starts strictly after
+ * the previous round's last write; a zero span still advances by 1 ms. shift(r) rebases
+ * the recording onto startTimeUs and then advances r whole cycles, which is the single
+ * constant offset the rewrite helpers apply.
+ */
+int64_t replayRoundCycleUs(int64_t spanUs);
+int64_t replayRoundShiftUs(int64_t startTimeUs, int64_t dataMinUs, int64_t spanUs, int32_t round);
+
+/* Probe only: lowest/highest rewritten timestamp of one write, in microseconds since
+ * the epoch, following exactly the same rules as the rewrite helpers above. */
+void replayProbeSqlTimestamps(const char *sql, int32_t len, int64_t *minUs, int64_t *maxUs);
+void replayProbeSmlTimestamps(const char *payload, int32_t len, int32_t precision, int64_t *minUs,
+                              int64_t *maxUs);
+void replayProbeSmlLine(const char *line, int32_t len, int32_t precision, int64_t *minUs, int64_t *maxUs);
+
+/*
+ * Shift the TIMESTAMP columns of one recorded STMT/STMT2 bind payload and return a
+ * freshly encoded blob (outLen receives its length), or NULL when the payload has no
+ * shiftable timestamp column and the caller should bind the recorded bytes unchanged.
+ *
+ * The recording stores bound values as raw integers in the database precision, which is
+ * not part of the bind call, so the unit is inferred from the magnitude of the column's
+ * first non-null value (10/13/16/19 digits = s/ms/us/ns). A column whose values fit none
+ * of those is left alone rather than shifted by a guessed factor. Only column values are
+ * touched: tag payloads and table-name lists are not time series data.
+ */
+uint8_t *replayShiftBindTimestamps(const uint8_t *blob, uint32_t blobLen, int64_t shiftUs,
+                                   uint32_t *outLen);
 
 #ifdef __cplusplus
 }
