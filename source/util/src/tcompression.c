@@ -403,6 +403,20 @@ int8_t tsGetCompressL2Level(uint8_t alg, uint8_t lvl) {
   return 1;
 }
 
+// Windows ships only LZ4 as the second-stage compressor, yet columns written on Windows still
+// record their configured algorithm (zlib/zstd/xz) in the metadata. When such data is read on
+// another platform the recorded algorithm fails to decompress, so retry with LZ4 (the algorithm
+// Windows actually used) before reporting a real failure.
+static int32_t l2DecompressWithLz4Fallback(const char *const input, int32_t compressedSize, char *const output,
+                                           int32_t outputSize, const char type, uint8_t l2) {
+  int32_t ret = compressL2Dict[l2].decomprFn(input, compressedSize, output, outputSize, type);
+  if (ret < 0 && (l2 == L2_ZLIB || l2 == L2_ZSTD || l2 == L2_XZ)) {
+    uTrace("decompress with %s failed, retry with lz4", compressL2Dict[l2].name);
+    ret = compressL2Dict[L2_LZ4].decomprFn(input, compressedSize, output, outputSize, type);
+  }
+  return ret;
+}
+
 static const int32_t TEST_NUMBER = 1;
 #define is_bigendian()     ((*(char *)&TEST_NUMBER) == 0)
 #define SIMPLE8B_MAX_INT64 ((uint64_t)1152921504606846974LL)
@@ -1904,7 +1918,7 @@ int32_t tsDecompressBigint(void *pIn, int32_t nIn, int32_t nEle, void *pOut, int
       } else {                                                                                                        \
         uTrace("dencode:%s, decompress:%s, level:%d, type:%s", compressL1Dict[l1].name, compressL2Dict[l2].name, lvl, \
                tDataTypes[type].name);                                                                                \
-        int32_t bufLen = compressL2Dict[l2].decomprFn(pIn, nIn, pBuf, nBuf, type);                                    \
+        int32_t bufLen = l2DecompressWithLz4Fallback(pIn, nIn, pBuf, nBuf, type, l2);                                    \
         if (bufLen < 0) return -1;                                                                                    \
         return compressL1Dict[l1].decomprFn(pBuf, bufLen, nEle, pOut, type);                                          \
       }                                                                                                               \
@@ -1916,7 +1930,7 @@ int32_t tsDecompressBigint(void *pIn, int32_t nIn, int32_t nEle, void *pOut, int
       } else {                                                                                                        \
         uTrace("dencode:%s, decompress:%s, level:%d, type:%s", "disabled", compressL2Dict[l2].name, lvl,              \
                tDataTypes[type].name);                                                                                \
-        return compressL2Dict[l2].decomprFn(pIn, nIn, pOut, nOut, type);                                              \
+        return l2DecompressWithLz4Fallback(pIn, nIn, pOut, nOut, type, l2);                                              \
       }                                                                                                               \
     }                                                                                                                 \
     return TSDB_CODE_INVALID_PARA;                                                                                    \
@@ -1998,7 +2012,7 @@ int32_t tsDecompressString2(void *pIn, int32_t nIn, int32_t nEle, void *pOut, in
     uError("invalid l2 compression algorithm:%d", l2);
     return TSDB_CODE_INVALID_PARA;
   }
-  return compressL2Dict[l2].decomprFn(pIn, nIn, pOut, nOut, TSDB_DATA_TYPE_BINARY);
+  return l2DecompressWithLz4Fallback(pIn, nIn, pOut, nOut, TSDB_DATA_TYPE_BINARY, l2);
 }
 
 // Bool =====================================================
