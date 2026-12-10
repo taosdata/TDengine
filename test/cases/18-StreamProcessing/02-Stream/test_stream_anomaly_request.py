@@ -350,8 +350,11 @@ class TestStreamAnomalyRequest:
                     "anomaly_window(v,'algo=ksigma,wncheck=0,test_error=1')",
                     expectErrInfo="anode return error", fullMatched=False)
         tdSql.execute(f"create table {self.db}.oversized (ts timestamp, v int)")
-        for offset in range(0, 8193, 1000):
-            values = " ".join(f"({self.BASE_TS + i},1)" for i in range(offset, min(offset + 1000, 8193)))
+        # ANALY_ANOMALY_WINDOW_MAX_ROWS is 40000; insert one row past the cap.
+        oversized_rows = 40001
+        for offset in range(0, oversized_rows, 1000):
+            values = " ".join(f"({self.BASE_TS + i},1)"
+                              for i in range(offset, min(offset + 1000, oversized_rows)))
             tdSql.execute(f"insert into {self.db}.oversized values {values}")
         tdSql.error(f"select count(*) from {self.db}.oversized {window}",
                     expectErrInfo="too many input rows", fullMatched=False)
@@ -453,6 +456,7 @@ class TestStreamAnomalyRequest:
             - 2026-11-05 Peng Rongkun Cover ignored keys for single-column models.
             - 2026-11-05 Peng Rongkun Cover case-insensitive single-column algorithm names.
             - 2026-11-12 Peng Rongkun Cover placeholder-qualified columns in anomaly windows.
+            - 2026-12-08 Haojun Liao Cover the raised anomaly window row cap.
 
         """
         self.do_anomaly_request()

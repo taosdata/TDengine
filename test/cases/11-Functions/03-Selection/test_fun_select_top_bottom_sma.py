@@ -38,6 +38,14 @@ class TestSelectTopBottomSma:
     block_rows = 200
     large_block_rows = 40000
     large_insert_batch = 2000
+    scan_stat_keys = (
+        "total_blocks",
+        "file_load_blocks",
+        "mem_load_blocks",
+        "composed_blocks",
+        "sma_load_blocks",
+        "check_rows",
+    )
 
     def setup_class(cls):
         tdLog.debug(f"start to execute {__file__}")
@@ -67,9 +75,64 @@ class TestSelectTopBottomSma:
         )
         tdSql.execute(f"insert into {table} values {values}")
 
-    def flush_db(self, dbname=None):
+    def parse_scan_stats(self, text):
+        stats = {}
+        for key in self.scan_stat_keys:
+            # explain prints "key=N"; a scan split over more than one node
+            # prints "key=avg(max)" instead (EXPLAIN_*_FORMAT_EXT). Keep the
+            # parenthesized max, which is the conservative side for the
+            # mem/composed wait.
+            matched = re.search(rf"{key}=([0-9.]+)(?:\((\d+)\))?", text)
+            if matched:
+                if matched.group(2) is not None:
+                    stats[key] = int(matched.group(2))
+                else:
+                    stats[key] = int(float(matched.group(1)))
+        return stats
+
+    def explain_text(self, sql):
+        tdSql.query(f"explain analyze verbose true {sql}")
+        return "\n".join(str(row[0]) for row in tdSql.queryResult)
+
+    def wait_blocks_on_disk(self, table, timeout=120.0):
+        # flush database only enqueues an asynchronous vnode commit and returns
+        # before that commit moves the mem blocks into the file set. Block SMA
+        # exists only on file blocks, so TOP/BOTTOM pruning still sees the old
+        # mem blocks until the commit ends. A fixed sleep is not a guarantee on
+        # a slow (ASAN) machine: wait for the reader to report no mem/composed
+        # blocks instead.
+        sql = f"select count(ts) from {table}"
+        wait_keys = ("total_blocks", "mem_load_blocks", "composed_blocks")
+        deadline = time.monotonic() + timeout
+        while True:
+            text = self.explain_text(sql)
+            stats = self.parse_scan_stats(text)
+            missing = [key for key in wait_keys if key not in stats]
+            # A missing counter means "not observed", not zero: treating it as
+            # zero would let the wait succeed on an explain output it does not
+            # understand (fail-open), so keep polling.
+            if not missing and (
+                stats["total_blocks"] > 0
+                and stats["mem_load_blocks"] == 0
+                and stats["composed_blocks"] == 0
+            ):
+                return
+            if time.monotonic() >= deadline:
+                if missing:
+                    reason = "explain analyze output is missing " + ", ".join(missing)
+                else:
+                    reason = "last counters: " + ", ".join(
+                        f"{key}={stats[key]}" for key in wait_keys
+                    )
+                raise Exception(
+                    f"blocks of {table} were not committed to disk within "
+                    f"{timeout}s ({reason}), last explain analyze output:\n{text}"
+                )
+            time.sleep(0.05)
+
+    def flush_db(self, table, dbname=None):
         tdSql.execute(f"flush database {dbname or self.dbname}")
-        time.sleep(0.5)
+        self.wait_blocks_on_disk(table)
 
     def query_values(self, sql):
         tdSql.query(sql)
@@ -95,13 +158,10 @@ class TestSelectTopBottomSma:
             tdSql.checkEqual(actual, expected)
 
     def scan_stats(self, sql):
-        tdSql.query(f"explain analyze verbose true {sql}")
-        text = "\n".join(str(row[0]) for row in tdSql.queryResult)
-        stats = {}
+        text = self.explain_text(sql)
+        stats = self.parse_scan_stats(text)
         for key in ("total_blocks", "sma_load_blocks", "check_rows"):
-            matched = re.search(rf"{key}=(\d+)", text)
-            assert matched, f"'{key}' missing from explain analyze output:\n{text}"
-            stats[key] = int(matched.group(1))
+            assert key in stats, f"'{key}' missing from explain analyze output:\n{text}"
         return stats
 
     def create_synthetic_table(self, stable, column_type, initial, later):
@@ -121,7 +181,7 @@ class TestSelectTopBottomSma:
         )
         tdSql.execute(f"insert into {child} values {first}")
         tdSql.execute(f"insert into {child} values {second}")
-        self.flush_db()
+        self.flush_db(child)
         self.check_top_bottom(child, column="val")
 
     def do_synthetic_sma_fallback(self):
@@ -161,7 +221,7 @@ class TestSelectTopBottomSma:
         )
         for start_ts, value in blocks:
             self.insert_block(table, start_ts, value)
-        self.flush_db()
+        self.flush_db(table)
 
     def do_three_block_prune(self):
         self.create_block_table(
@@ -200,7 +260,7 @@ class TestSelectTopBottomSma:
                 f"({start_ts + i},{v},{w})" for i in range(self.block_rows)
             )
             tdSql.execute(f"insert into {table} values {values}")
-        self.flush_db()
+        self.flush_db(table)
 
         tdSql.query(f"select top(v,3),bottom(w,3) from {table}")
         tdSql.checkRows(3)
@@ -252,7 +312,7 @@ class TestSelectTopBottomSma:
         tdSql.execute(f"insert into {table} values {values_one}")
         tdSql.execute(f"insert into {table} values {values_two}")
         tdSql.execute(f"insert into {table} values {values_three}")
-        self.flush_db()
+        self.flush_db(table)
 
         tdSql.query(f"select top(v,3),ts,w from {table}")
         top_rows = list(tdSql.queryResult)
@@ -292,7 +352,7 @@ class TestSelectTopBottomSma:
         )
         tdSql.execute(f"insert into {table} values {values_high}")
         tdSql.execute(f"insert into {table} values {values_low}")
-        self.flush_db()
+        self.flush_db(table)
         tdSql.query(f"select bottom(v,3),ts,w from {table}")
         bottom_rows = list(tdSql.queryResult)
         expected = self.query_values(
@@ -324,7 +384,7 @@ class TestSelectTopBottomSma:
             tdSql.execute(f"create table {child} using {stable} tags({gid})")
             for start_ts, value in blocks:
                 self.insert_value_block(child, start_ts, value)
-        self.flush_db()
+        self.flush_db(stable)
 
     def check_group_top_bottom(self, stable, function, direction):
         expected = []
@@ -372,7 +432,7 @@ class TestSelectTopBottomSma:
     def do_fallback_cases(self):
         tdSql.execute("create table short_values(ts timestamp,v int,w bigint) sma(v)")
         tdSql.execute("insert into short_values values (0,100,0),(1,50,1)")
-        self.flush_db()
+        self.flush_db("short_values")
         self.check_top_bottom("short_values", limit=5)
 
         table = "null_block"
@@ -391,7 +451,7 @@ class TestSelectTopBottomSma:
         tdSql.execute(f"insert into {table} values {first}")
         tdSql.execute(f"insert into {table} values {second}")
         tdSql.execute(f"insert into {table} values {third}")
-        self.flush_db()
+        self.flush_db(table)
         self.check_top_bottom(table, expected_nonnull=True)
         stats = self.scan_stats(f"select top(v,3) from {table}")
         tdSql.checkEqual(stats["total_blocks"], 3)
@@ -410,7 +470,7 @@ class TestSelectTopBottomSma:
         tdSql.execute(f"create table {table}(ts timestamp,v int,w bigint) sma(v)")
         self.insert_block(table, 0, 100)
         self.insert_block(table, self.block_rows, 1)
-        self.flush_db()
+        self.flush_db(table)
 
         tdSql.query(f"select max(v) from {table}")
         tdSql.checkRows(1)
@@ -456,7 +516,7 @@ class TestSelectTopBottomSma:
         }
         tdSql.execute(f"insert into {table} values {values[0]}")
         tdSql.execute(f"insert into {table} values {values[self.block_rows]}")
-        self.flush_db()
+        self.flush_db(table)
 
         tdSql.query(f"select last(v),max(u) from {table}")
         tdSql.checkRows(1)
@@ -507,7 +567,7 @@ class TestSelectTopBottomSma:
                 (self.large_block_rows, last_value),
             ):
                 self.insert_large_block(table, start_ts, value)
-                self.flush_db(db)
+                self.flush_db(table, db)
             self.check_top_bottom(table)
             stats = self.scan_stats(f"select {function}(v,3) from {table}")
             tdSql.checkEqual(stats["total_blocks"], 2)
@@ -522,7 +582,7 @@ class TestSelectTopBottomSma:
         tdSql.execute(f"create table {table}(ts timestamp,v int) sma(v)")
         self.insert_value_block(table, 0, first_value)
         self.insert_value_block(table, 1000, second_value)
-        self.flush_db()
+        self.flush_db(table)
 
     def check_interval_windows(self, table, function, first_value, second_value):
         tdSql.query(f"select {function}(v,3) from {table} interval(1s)")

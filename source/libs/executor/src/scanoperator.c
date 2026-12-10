@@ -7390,8 +7390,8 @@ static int32_t subTblRowCompareTsFn(const void* pLeft, const void* pRight, void*
     return -1;
   }
 
-  int64_t leftTs = pInfo->aInputs[left].aTs[leftIdx];
-  int64_t rightTs = pInfo->aInputs[right].aTs[rightIdx];
+  int64_t leftTs = pInfo->aInputs[left].currentTs;
+  int64_t rightTs = pInfo->aInputs[right].currentTs;
   int32_t ret = leftTs > rightTs ? 1 : ((leftTs < rightTs) ? -1 : 0);
   if (pInfo->pTsOrderInfo->order == TSDB_ORDER_DESC) {
     ret = -1 * ret;
@@ -7413,13 +7413,18 @@ static int32_t subTblRowCompareTsPkFn(const void* pLeft, const void* pRight, voi
     return -1;
   }
 
-  int64_t leftTs = pInfo->aInputs[left].aTs[leftIdx];
-  int64_t rightTs = pInfo->aInputs[right].aTs[rightIdx];
+  int64_t leftTs = pInfo->aInputs[left].currentTs;
+  int64_t rightTs = pInfo->aInputs[right].currentTs;
   int32_t ret = leftTs > rightTs ? 1 : ((leftTs < rightTs) ? -1 : 0);
   if (pInfo->pTsOrderInfo->order == TSDB_ORDER_DESC) {
     ret = -1 * ret;
   }
   if (ret == 0 && pInfo->pPkOrderInfo) {
+    bool leftBoundary = pInfo->aInputs[left].atFilesetEnd;
+    bool rightBoundary = pInfo->aInputs[right].atFilesetEnd;
+    if (leftBoundary || rightBoundary) {
+      return leftBoundary - rightBoundary;
+    }
     ret = tsortComparBlockCell(pInfo->aInputs[left].pInputBlock, pInfo->aInputs[right].pInputBlock, leftIdx, rightIdx,
                                pInfo->pPkOrderInfo);
   }
@@ -7526,6 +7531,13 @@ static int32_t copyAlignedBlockToReaderBlock(SSDataBlock* pDst, const SSDataBloc
   return TSDB_CODE_SUCCESS;
 }
 
+static bool isParaSubTableCondCutoffApplicable(const SQueryTableDataCond* pCond);
+static bool applyParaCutoffToOpenWindow(const STmsSubTablesMergeInfo* pSubTblsInfo,
+                                        const SQueryTableDataCond* pCond,
+                                        STimeWindow* pWin);
+static void observeParaSubTableFetchedBlock(const SOperatorInfo* pOperator, const STableMergeScanInfo* pInfo,
+                                            STmsSubTablesMergeInfo* pSubTblsInfo, const SSDataBlock* pBlock);
+
 static int32_t fetchNextSubTableBlockFromReader(SOperatorInfo* pOperator, STmsSubTableInput* pInput,
                                                 bool* pSubTableHasBlock) {
   int32_t code = 0;
@@ -7541,7 +7553,16 @@ static int32_t fetchNextSubTableBlockFromReader(SOperatorInfo* pOperator, STmsSu
   if (!pInput->bInMemReader) {
     STimeWindow original = pInput->tblCond.twindows;
     code = prepareScanRemoteWindow(&pInfo->base, &pInput->tblCond.twindows);
-    QUERY_CHECK_CODE(code, lino, _end);
+    if (code != TSDB_CODE_SUCCESS) {
+      pInput->tblCond.twindows = original;
+      QUERY_CHECK_CODE(code, lino, _end);
+    }
+    if (applyParaCutoffToOpenWindow(pSubTblsInfo, &pInput->tblCond, &pInput->tblCond.twindows)) {
+      pInput->tblCond.twindows = original;
+      *pSubTableHasBlock = false;
+      pInfo->base.dataReader = NULL;
+      return TSDB_CODE_SUCCESS;
+    }
     code = pAPI->tsdReader.tsdReaderOpen(pHandle->vnode, &pInput->tblCond, pInput->pKeyInfo, 1, pInput->pReaderBlock,
                                          (void**)&pInput->pReader, GET_TASKID(pTaskInfo), NULL);
     pInput->tblCond.twindows = original;
@@ -7552,7 +7573,13 @@ static int32_t fetchNextSubTableBlockFromReader(SOperatorInfo* pOperator, STmsSu
 
   while (true) {
     bool hasNext = false;
-    code = pAPI->tsdReader.tsdNextDataBlock(pInfo->base.dataReader, &hasNext);
+    if (pSubTblsInfo != NULL && pSubTblsInfo->pruningEnabled && pSubTblsInfo->hasCutoff &&
+        isParaSubTableCondCutoffApplicable(&pInput->tblCond) &&
+        pAPI->tsdReader.tsdNextDataBlockWithCutoff != NULL) {
+      code = pAPI->tsdReader.tsdNextDataBlockWithCutoff(pInfo->base.dataReader, pSubTblsInfo->cutoffTs, &hasNext);
+    } else {
+      code = pAPI->tsdReader.tsdNextDataBlock(pInfo->base.dataReader, &hasNext);
+    }
     if (code != 0) {
       // tsdNextDataBlock has already released the reader lock when it fails, do not release it again.
       pInfo->base.dataReader = NULL;
@@ -7639,6 +7666,7 @@ static int32_t fetchNextSubTableBlockFromReader(SOperatorInfo* pOperator, STmsSu
     QUERY_CHECK_NULL(pInput->pKeyInfo, code, lino, _end, TSDB_CODE_INVALID_PARA);
     pInput->pReaderBlock->info.id.groupId = pInput->pKeyInfo->groupId;
     pInput->pReaderBlock->info.id.baseGId = pInput->pKeyInfo->baseGId;
+    observeParaSubTableFetchedBlock(pOperator, pInfo, pSubTblsInfo, pInput->pReaderBlock);
     /*
      * See getBlockForTableMergeScan: resultInfo.totalRows is the OUTPUT-row
      * counter (maintained by recordOpExecEnd). Adding sort-input rows here
@@ -7703,32 +7731,180 @@ static int32_t openSubTablesMergeSort(STmsSubTablesMergeInfo* pSubTblsInfo) {
       return terrno;
     }
     pInput->aTs = (int64_t*)col->pData;
+    pInput->currentTs = pInput->aTs[pInput->rowIdx];
   }
 
   __merge_compare_fn_t mergeCompareFn = (!pSubTblsInfo->pPkOrderInfo) ? subTblRowCompareTsFn : subTblRowCompareTsPkFn;
   return tMergeTreeCreate(&pSubTblsInfo->pTree, pSubTblsInfo->numSubTables, pSubTblsInfo, mergeCompareFn);
 }
 
-static int32_t initSubTablesMergeInfo(STableMergeScanInfo* pInfo) {
-  int32_t code = setGroupStartEndIndex(pInfo);
-  if (code != TSDB_CODE_SUCCESS) {
-    qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(code));
-    return code;
+static bool isParaSubTablesLimitPruningEnabled(const SOperatorInfo* pOperator,
+                                               const STableMergeScanInfo* pInfo) {
+  if (pOperator == NULL || pInfo == NULL || pOperator->pPhyNode == NULL) {
+    return false;
   }
+  const STableScanPhysiNode* pScanNode = (const STableScanPhysiNode*)pOperator->pPhyNode;
+  return pScanNode->paraTablesSort && !pScanNode->scan.node.dynamicOp && !pOperator->dynamicTask &&
+         pInfo->pAlignStage == NULL && pInfo->limitInfo.limit.limit >= 0;
+}
+
+// Returns remaining row budget for the current group: <0 if pruning is disabled
+// or the remaining sum overflows int64_t, 0 when the group is exhausted, >0 otherwise.
+static int64_t calcParaSubTablesRemBudget(const SOperatorInfo* pOperator,
+                                          const STableMergeScanInfo* pInfo) {
+  if (!isParaSubTablesLimitPruningEnabled(pOperator, pInfo)) {
+    return -1;
+  }
+  int64_t limit = pInfo->limitInfo.limit.limit;
+  int64_t outputRows = pInfo->limitInfo.numOfOutputRows;
+  if (limit <= 0 || outputRows >= limit) {
+    return 0;
+  }
+  int64_t needOutput = limit - outputRows;
+  int64_t remOffset = (pInfo->limitInfo.remainOffset > 0) ? pInfo->limitInfo.remainOffset : 0;
+  if (needOutput > INT64_MAX - remOffset) {
+    return -1;
+  }
+  return needOutput + remOffset;
+}
+
+static bool isParaSubTableCondCutoffApplicable(const SQueryTableDataCond* pCond) {
+  return pCond != NULL && pCond->type == TIMEWINDOW_RANGE_CONTAINED && !pCond->notLoadData;
+}
+
+static void tightenParaSubTablesCutoff(STmsSubTablesMergeInfo* pSubTblsInfo, int64_t candidateTs) {
+  if (pSubTblsInfo == NULL || !pSubTblsInfo->pruningEnabled || pSubTblsInfo->pTsOrderInfo == NULL) {
+    return;
+  }
+  bool asc = (pSubTblsInfo->pTsOrderInfo->order == TSDB_ORDER_ASC);
+  if (!pSubTblsInfo->hasCutoff) {
+    pSubTblsInfo->cutoffTs = candidateTs;
+    pSubTblsInfo->hasCutoff = true;
+    return;
+  }
+  if ((asc && candidateTs < pSubTblsInfo->cutoffTs) || (!asc && candidateTs > pSubTblsInfo->cutoffTs)) {
+    pSubTblsInfo->cutoffTs = candidateTs;
+  }
+}
+
+static bool applyParaCutoffToOpenWindow(const STmsSubTablesMergeInfo* pSubTblsInfo,
+                                        const SQueryTableDataCond* pCond,
+                                        STimeWindow* pWin) {
+  if (pWin == NULL || pSubTblsInfo == NULL || !pSubTblsInfo->pruningEnabled || !pSubTblsInfo->hasCutoff ||
+      !isParaSubTableCondCutoffApplicable(pCond)) {
+    return false;
+  }
+  if (pCond->order == TSDB_ORDER_ASC) {
+    if (pSubTblsInfo->cutoffTs < pWin->ekey) {
+      pWin->ekey = pSubTblsInfo->cutoffTs;
+    }
+  } else {
+    if (pSubTblsInfo->cutoffTs > pWin->skey) {
+      pWin->skey = pSubTblsInfo->cutoffTs;
+    }
+  }
+  return pWin->skey > pWin->ekey;
+}
+
+static void observeParaSubTableFetchedBlock(const SOperatorInfo* pOperator, const STableMergeScanInfo* pInfo,
+                                            STmsSubTablesMergeInfo* pSubTblsInfo, const SSDataBlock* pBlock) {
+  if (pSubTblsInfo == NULL || !pSubTblsInfo->pruningEnabled || pBlock == NULL || pBlock->info.rows <= 0 ||
+      pSubTblsInfo->pTsOrderInfo == NULL) {
+    return;
+  }
+  SColumnInfoData* tsCol = taosArrayGet(pBlock->pDataBlock, pSubTblsInfo->pTsOrderInfo->slotId);
+  if (tsCol == NULL || tsCol->pData == NULL) {
+    return;
+  }
+  const int64_t* aTs = (const int64_t*)tsCol->pData;
+  int32_t        rows = (int32_t)pBlock->info.rows;
+  if (rows > pSubTblsInfo->maxBlockRows) {
+    pSubTblsInfo->maxBlockRows = rows;
+  }
+
+  int64_t remBudget = calcParaSubTablesRemBudget(pOperator, pInfo);
+  if (remBudget > 0) {
+    int64_t inFlightRows = (pSubTblsInfo->pTree != NULL && pInfo->pResBlock != NULL) ? pInfo->pResBlock->info.rows : 0;
+    int64_t kRem = remBudget - inFlightRows;
+    if (kRem >= 1 && (int64_t)rows >= kRem) {
+      tightenParaSubTablesCutoff(pSubTblsInfo, aTs[(int32_t)(kRem - 1)]);
+    }
+  }
+}
+
+static void updateCutoffFromActiveSubTablesBeforeReplenish(const SOperatorInfo* pOperator,
+                                                           const STableMergeScanInfo* pInfo,
+                                                           STmsSubTablesMergeInfo* pSubTblsInfo,
+                                                           int32_t chosenIdx) {
+  if (pSubTblsInfo == NULL || !pSubTblsInfo->pruningEnabled ||
+      pSubTblsInfo->pTsOrderInfo == NULL) {
+    return;
+  }
+  int64_t remBudget = calcParaSubTablesRemBudget(pOperator, pInfo);
+  if (remBudget <= 0) {
+    return;
+  }
+  int64_t inFlightRows = (pInfo->pResBlock != NULL) ? pInfo->pResBlock->info.rows : 0;
+  int64_t kRem = remBudget - inFlightRows;
+  if (kRem <= 0 || kRem > pSubTblsInfo->maxBlockRows ||
+      kRem > pSubTblsInfo->nextCutoffSearchRows) {
+    return;
+  }
+  // Bound full-group checks logarithmically. New blocks still supply an
+  // immediate bound when they contain enough rows.
+  pSubTblsInfo->nextCutoffSearchRows = (int32_t)(kRem / 2);
+  for (int32_t j = 0; j < pSubTblsInfo->numSubTables; ++j) {
+    if (j == chosenIdx) {
+      continue;
+    }
+    const STmsSubTableInput* pOther = pSubTblsInfo->aInputs + j;
+    if (pOther->rowIdx < 0 || pOther->atFilesetEnd) {
+      continue;
+    }
+    const SSDataBlock* pBlk = pOther->pInputBlock;
+    if (pBlk->info.rows <= pOther->rowIdx) {
+      continue;
+    }
+    int64_t unconsumed = pBlk->info.rows - (int64_t)pOther->rowIdx;
+    if (unconsumed < kRem) {
+      continue;
+    }
+    const int64_t* aTs = pOther->aTs;
+    if (aTs == NULL) {
+      SColumnInfoData* tsCol = taosArrayGet(pBlk->pDataBlock, pSubTblsInfo->pTsOrderInfo->slotId);
+      if (tsCol == NULL || tsCol->pData == NULL) {
+        continue;
+      }
+      aTs = (const int64_t*)tsCol->pData;
+    }
+    int64_t boundIdx = (int64_t)pOther->rowIdx + kRem - 1;
+    if (boundIdx < 0 || boundIdx >= pBlk->info.rows || boundIdx > INT32_MAX) {
+      continue;
+    }
+    tightenParaSubTablesCutoff(pSubTblsInfo, aTs[(int32_t)boundIdx]);
+  }
+}
+
+static int32_t initSubTablesMergeInfo(SOperatorInfo* pOperator, STableMergeScanInfo* pInfo) {
+  int32_t                 code = TSDB_CODE_SUCCESS;
   STmsSubTablesMergeInfo* pSubTblsInfo = taosMemoryCalloc(1, sizeof(STmsSubTablesMergeInfo));
   if (pSubTblsInfo == NULL) {
     return terrno;
   }
   pSubTblsInfo->pTsOrderInfo = taosArrayGet(pInfo->pSortInfo, 0);
   if (!pSubTblsInfo->pTsOrderInfo) {
-    qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(terrno));
-    return terrno;
+    int32_t err = terrno;
+    qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(err));
+    taosMemoryFree(pSubTblsInfo);
+    return err;
   }
   if (taosArrayGetSize(pInfo->pSortInfo) == 2) {
     pSubTblsInfo->pPkOrderInfo = taosArrayGet(pInfo->pSortInfo, 1);
     if (!pSubTblsInfo->pPkOrderInfo) {
-      qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(terrno));
-      return terrno;
+      int32_t err = terrno;
+      qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(err));
+      taosMemoryFree(pSubTblsInfo);
+      return err;
     }
   } else {
     pSubTblsInfo->pPkOrderInfo = NULL;
@@ -7749,7 +7925,11 @@ static int32_t initSubTablesMergeInfo(STableMergeScanInfo* pInfo) {
   }
   pSubTblsInfo->numTableBlocksInMem = pSubTblsInfo->numSubTables;
   pSubTblsInfo->numInMemReaders = pSubTblsInfo->numSubTables;
-
+  pSubTblsInfo->pruningEnabled = isParaSubTablesLimitPruningEnabled(pOperator, pInfo);
+  pSubTblsInfo->hasCutoff = false;
+  pSubTblsInfo->cutoffTs = 0;
+  pSubTblsInfo->maxBlockRows = 0;
+  pSubTblsInfo->nextCutoffSearchRows = INT32_MAX;
   pInfo->pSubTablesMergeInfo = pSubTblsInfo;
   return TSDB_CODE_SUCCESS;
 }
@@ -7832,7 +8012,18 @@ static int32_t initSubTableInputs(SOperatorInfo* pOperator, STableMergeScanInfo*
     if (i + 1 < pSubTblsInfo->numInMemReaders) {
       STimeWindow original = pInput->tblCond.twindows;
       code = prepareScanRemoteWindow(&pInfo->base, &pInput->tblCond.twindows);
-      QUERY_CHECK_CODE(code, lino, _end);
+      if (code != TSDB_CODE_SUCCESS) {
+        pInput->tblCond.twindows = original;
+        QUERY_CHECK_CODE(code, lino, _end);
+      }
+      if (applyParaCutoffToOpenWindow(pSubTblsInfo, &pInput->tblCond, &pInput->tblCond.twindows)) {
+        pInput->tblCond.twindows = original;
+        pInput->pReader = NULL;
+        pInput->bInMemReader = false;
+        pInput->rowIdx = -1;
+        ++pSubTblsInfo->numSubTablesCompleted;
+        continue;
+      }
       code = pAPI->tsdReader.tsdReaderOpen(pHandle->vnode, &pInput->tblCond, keyInfo, 1, pInput->pReaderBlock,
                                            (void**)&pInput->pReader, GET_TASKID(pTaskInfo), NULL);
       pInput->tblCond.twindows = original;
@@ -7867,8 +8058,12 @@ static void adjustSubTableFromMemBlock(SOperatorInfo* pOperatorInfo, STmsSubTabl
   int32_t              lino = 0;
   SExecTaskInfo*       pTaskInfo = pOperatorInfo->pTaskInfo;
   STableMergeScanInfo* pInfo = pOperatorInfo->info;
-  STmsSubTableInput*   pInput = pSubTblsInfo->aInputs + tMergeTreeGetChosenIndex(pSubTblsInfo->pTree);
+  int32_t              chosenIdx = tMergeTreeGetChosenIndex(pSubTblsInfo->pTree);
+  STmsSubTableInput*   pInput = pSubTblsInfo->aInputs + chosenIdx;
   bool                 hasNext = true;
+
+  updateCutoffFromActiveSubTablesBeforeReplenish(pOperatorInfo, pInfo, pSubTblsInfo, chosenIdx);
+
   code = fetchNextSubTableBlockFromReader(pOperatorInfo, pInput, &hasNext);
   QUERY_CHECK_CODE(code, lino, _end);
 
@@ -7892,10 +8087,23 @@ static int32_t adjustSubTableForNextRow(SOperatorInfo* pOperatorInfo, STmsSubTab
   STmsSubTableInput*   pInput = pSubTblsInfo->aInputs + tMergeTreeGetChosenIndex(pSubTblsInfo->pTree);
 
   SSDataBlock* pInputBlock = (pInput->type == SUB_TABLE_MEM_BLOCK) ? pInput->pReaderBlock : pInput->pPageBlock;
-  if (pInput->rowIdx < pInputBlock->info.rows - 1) {
+  if (!pInput->atFilesetEnd && pInput->rowIdx < pInputBlock->info.rows - 1) {
     ++pInput->rowIdx;
-  } else if (pInput->rowIdx == pInputBlock->info.rows - 1) {
+    pInput->currentTs = pInput->aTs[pInput->rowIdx];
+  } else {
+    const TsdReader* api = &pOperatorInfo->pTaskInfo->storageAPI.tsdReader;
+    if (!pInput->atFilesetEnd && pInput->type == SUB_TABLE_MEM_BLOCK &&
+        pSubTblsInfo->pruningEnabled &&
+        pInput->bInMemReader && api->tsdReaderFilesetEnd &&
+        isParaSubTableCondCutoffApplicable(&pInput->tblCond) &&
+        api->tsdReaderFilesetEnd(pInput->pReader, &pInput->currentTs)) {
+      // Keep the fileset boundary in the tree until this input wins again.
+      pInput->atFilesetEnd = true;
+      return tMergeTreeAdjust(pSubTblsInfo->pTree,
+                              tMergeTreeGetAdjustIndex(pSubTblsInfo->pTree));
+    }
     if (pInput->type == SUB_TABLE_MEM_BLOCK) {
+      pInput->atFilesetEnd = false;
       adjustSubTableFromMemBlock(pOperatorInfo, pSubTblsInfo);
     }
     if (pInput->rowIdx != -1) {
@@ -7906,17 +8114,18 @@ static int32_t adjustSubTableForNextRow(SOperatorInfo* pOperatorInfo, STmsSubTab
       }
       pInput->pInputBlock = pInputBlock;
       pInput->aTs = (int64_t*)col->pData;
+      pInput->currentTs = pInput->aTs[pInput->rowIdx];
     }
   }
 
   return tMergeTreeAdjust(pSubTblsInfo->pTree, tMergeTreeGetAdjustIndex(pSubTblsInfo->pTree));
 }
 
-static int32_t appendChosenRowToDataBlock(STmsSubTablesMergeInfo* pSubTblsInfo, SSDataBlock* pBlock) {
-  int32_t            code = TSDB_CODE_SUCCESS;
-  int32_t            lino = 0;
-  STmsSubTableInput* pInput = pSubTblsInfo->aInputs + tMergeTreeGetChosenIndex(pSubTblsInfo->pTree);
-  SSDataBlock*       pInputBlock = (pInput->type == SUB_TABLE_MEM_BLOCK) ? pInput->pReaderBlock : pInput->pPageBlock;
+static int32_t appendChosenRowToDataBlock(STmsSubTableInput* pInput,
+                                          SSDataBlock* pBlock) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t lino = 0;
+  SSDataBlock* pInputBlock = pInput->pInputBlock;
 
   for (int32_t i = 0; i < taosArrayGetSize(pBlock->pDataBlock); ++i) {
     SColumnInfoData* pColInfo = taosArrayGet(pBlock->pDataBlock, i);
@@ -7958,23 +8167,50 @@ static int32_t getSubTablesSortedBlock(SOperatorInfo* pOperator, SSDataBlock* pB
   bool                    finished = false;
 
   QRY_PARAM_CHECK(pResBlock);
+  *pResBlock = NULL;
+
+  if (pSubTblsInfo == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
 
   blockDataCleanup(pBlock);
 
   while (true) {
+    int64_t remBudget = calcParaSubTablesRemBudget(pOperator, pInfo);
+    if (remBudget == 0) {
+      break;
+    }
+
+    int32_t batchTarget = capacity;
+    if (remBudget > 0 && remBudget < (int64_t)batchTarget) {
+      batchTarget = (int32_t)remBudget;
+    }
+
     while (true) {
       if (pSubTblsInfo->numSubTablesCompleted >= pSubTblsInfo->numSubTables) {
         finished = true;
         break;
       }
 
-      code = appendChosenRowToDataBlock(pSubTblsInfo, pBlock);
+      int32_t winner = tMergeTreeGetChosenIndex(pSubTblsInfo->pTree);
+      STmsSubTableInput* input = &pSubTblsInfo->aInputs[winner];
+      if (input->atFilesetEnd) {
+        code = adjustSubTableForNextRow(pOperator, pSubTblsInfo);
+        QUERY_CHECK_CODE(code, lino, _end);
+        continue;
+      }
+
+      code = appendChosenRowToDataBlock(input, pBlock);
       QUERY_CHECK_CODE(code, lino, _end);
+
+      if (remBudget > 0 && (int64_t)pBlock->info.rows >= remBudget) {
+        break;
+      }
 
       code = adjustSubTableForNextRow(pOperator, pSubTblsInfo);
       QUERY_CHECK_CODE(code, lino, _end);
 
-      if (pBlock->info.rows >= capacity) {
+      if (pBlock->info.rows >= batchTarget) {
         break;
       }
     }
@@ -8006,7 +8242,18 @@ static int32_t startSubTablesTableMergeScan(SOperatorInfo* pOperator) {
   int32_t              lino = 0;
   STableMergeScanInfo* pInfo = pOperator->info;
 
-  code = initSubTablesMergeInfo(pInfo);
+  if (pInfo->pResBlock != NULL) {
+    blockDataCleanup(pInfo->pResBlock);
+  }
+
+  code = setGroupStartEndIndex(pInfo);
+  QUERY_CHECK_CODE(code, lino, _end);
+
+  if (calcParaSubTablesRemBudget(pOperator, pInfo) == 0) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  code = initSubTablesMergeInfo(pOperator, pInfo);
   QUERY_CHECK_CODE(code, lino, _end);
 
   code = initSubTableInputs(pOperator, pInfo);
@@ -8251,14 +8498,17 @@ int32_t doTableMergeScanParaSubTablesNext(SOperatorInfo* pOperator, SSDataBlock*
       break;
     }
 
-    code = getSubTablesSortedBlock(pOperator, pInfo->pResBlock, pOperator->resultInfo.capacity, &pBlock);
-    QUERY_CHECK_CODE(code, lino, _end);
+    pBlock = NULL;
+    if (calcParaSubTablesRemBudget(pOperator, pInfo) != 0) {
+      code = getSubTablesSortedBlock(pOperator, pInfo->pResBlock, pOperator->resultInfo.capacity, &pBlock);
+      QUERY_CHECK_CODE(code, lino, _end);
 
-    if (pBlock == NULL && !pInfo->bGroupProcessed && pInfo->needCountEmptyTable) {
-      STableKeyInfo* tbInfo = tableListGetInfo(pInfo->base.pTableListInfo, pInfo->tableStartIndex);
-      QUERY_CHECK_NULL(tbInfo, code, lino, _end, terrno);
+      if (pBlock == NULL && !pInfo->bGroupProcessed && pInfo->needCountEmptyTable) {
+        STableKeyInfo* tbInfo = tableListGetInfo(pInfo->base.pTableListInfo, pInfo->tableStartIndex);
+        QUERY_CHECK_NULL(tbInfo, code, lino, _end, terrno);
 
-      pBlock = getOneRowResultBlock(pTaskInfo, &pInfo->base, pInfo->pResBlock, tbInfo);
+        pBlock = getOneRowResultBlock(pTaskInfo, &pInfo->base, pInfo->pResBlock, tbInfo);
+      }
     }
 
     if (pBlock != NULL) {
@@ -8287,9 +8537,9 @@ int32_t doTableMergeScanParaSubTablesNext(SOperatorInfo* pOperator, SSDataBlock*
       QUERY_CHECK_NULL(pTmpGpId, code, lino, _end, terrno);
 
       pInfo->groupId = pTmpGpId->groupId;
+      resetLimitInfoForNextGroup(&pInfo->limitInfo);
       code = startSubTablesTableMergeScan(pOperator);
       QUERY_CHECK_CODE(code, lino, _end);
-      resetLimitInfoForNextGroup(&pInfo->limitInfo);
     }
   }
 
@@ -8368,7 +8618,7 @@ static int32_t doGetBlockForTableMergeScan(SOperatorInfo* pOperator, bool* pFini
   bool skipUnloaded = pBlock->info.dataLoad == 0 && contained;
   EMergeBlockPrune prune = MERGE_BLOCK_KEEP;
 
-  // The sort threshold belongs to the current duration.
+  // Keep duration notifications available to the sorter even on skipped input.
   if ((hasFilter || skipUnloaded) && pInfo->pAlignStage == NULL &&
       !pInfo->base.cond.mainFirst && !pInfo->bNewFilesetEvent &&
       !pInfo->bNextDurationBlockEvent) {
@@ -8645,6 +8895,15 @@ static int32_t setTableMergeScanPhase(STableMergeScanInfo* pInfo,
 
 void tableMergeScanTsdbNotifyCb(ETsdReaderNotifyType type, STsdReaderNotifyInfo* info, void* param) {
   STableMergeScanInfo* pTmsInfo = param;
+  if (type == TSD_READER_CHECK_FILE_BLOCK ||
+      type == TSD_READER_CHECK_FILESET) {
+    info->fileRange.skip =
+        pTmsInfo->filesetDelimited && pTmsInfo->pSortHandle != NULL &&
+        pTmsInfo->pAlignStage == NULL && !pTmsInfo->base.cond.mainFirst &&
+        tsortGetMergeBlockPrune(pTmsInfo->pSortHandle, &info->fileRange.window,
+                                false) == MERGE_BLOCK_SKIP;
+    return;
+  }
   if (type == TSD_READER_NOTIFY_DURATION_START) {
     pTmsInfo->bNewFilesetEvent = true;
   } else if (type == TSD_READER_NOTIFY_NEXT_DURATION_BLOCK) {
@@ -8686,7 +8945,25 @@ int32_t startDurationForGroupTableMergeScan(SOperatorInfo* pOperator) {
     QUERY_CHECK_CODE(code, lino, _end);
   }
 
-  tsortSetMergeLimit(pInfo->pSortHandle, pInfo->mergeLimit);
+  const SLimitInfo* limitInfo = &pInfo->limitInfo;
+  int64_t mergeLimit = limitInfo->limit.limit;
+  if (mergeLimit >= 0) {
+    int64_t offset = limitInfo->limit.offset;
+    if (pInfo->filesetDelimited && mergeLimit > 0) {
+      // Earlier durations have already contributed their ordered prefix.
+      mergeLimit -= limitInfo->numOfOutputRows;
+      offset = limitInfo->remainOffset;
+    }
+    if (offset > 0) {
+      mergeLimit = mergeLimit > INT64_MAX - offset ? -1 : mergeLimit + offset;
+    }
+  }
+  tsortSetMergeLimit(pInfo->pSortHandle, mergeLimit);
+  if (pInfo->filesetDelimited && pInfo->pAlignStage == NULL &&
+      !pInfo->base.cond.mainFirst &&
+      pInfo->base.cond.type == TIMEWINDOW_RANGE_CONTAINED && mergeLimit > 0) {
+    tsortBindGroupMergeLimitTs(pInfo->pSortHandle, &pInfo->groupMergeLimitTs);
+  }
   tsortSetMergeLimitReachedFp(pInfo->pSortHandle, tableMergeScanDoSkipTable, pOperator);
   tsortSetAbortCheckFn(pInfo->pSortHandle, isTaskKilled, pOperator->pTaskInfo);
 
@@ -8765,6 +9042,8 @@ void startGroupTableMergeScan(SOperatorInfo* pOperator) {
   qDebug("%s table merge scan start group %" PRIu64 ":%" PRIu64, GET_TASKID(pTaskInfo), pInfo->baseGroupId,
          pInfo->groupId);
 
+  pInfo->groupMergeLimitTs =
+      pInfo->base.cond.order == TSDB_ORDER_ASC ? INT64_MAX : INT64_MIN;
   pInfo->bGroupProcessed = false;
   int32_t tableStartIdx = pInfo->tableStartIndex;
   int32_t tableEndIdx = pInfo->tableEndIndex;
@@ -9042,7 +9321,7 @@ SSDataBlock* getSortedTableMergeScanBlockData(SSortHandle* pHandle, SSDataBlock*
       code = tsortAppendTupleToBlock(pInfo->pSortHandle, pResBlock, pTupleHandle);
       if (code != TSDB_CODE_SUCCESS) {
         qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(code));
-        T_LONG_JMP(pOperator->pTaskInfo->env, terrno);
+        T_LONG_JMP(pOperator->pTaskInfo->env, code);
       }
 
       if (pResBlock->info.rows >= capacity) {
@@ -9145,12 +9424,16 @@ int32_t doTableMergeScanNext(SOperatorInfo* pOperator, SSDataBlock** ppRes) {
       startGroupTableMergeScan(pOperator);
     }
 
-    if (pInfo->groupDone) {
-      pInfo->groupDone = false;
-      qDebug("%s MAIN_FIRST early-stop skipped table_merge group "
-             "phase:%d scanGroupId:%" PRIu64,
-             GET_TASKID(pTaskInfo), pInfo->currentPhase,
-             pInfo->groupId);
+    bool groupLimitReached =
+        pInfo->filesetDelimited && pInfo->limitInfo.limit.limit > 0 &&
+        pInfo->limitInfo.numOfOutputRows >= pInfo->limitInfo.limit.limit;
+    if (pInfo->groupDone || groupLimitReached) {
+      if (pInfo->groupDone) {
+        pInfo->groupDone = false;
+        qDebug("%s MAIN_FIRST early-stop skipped table_merge group "
+               "phase:%d scanGroupId:%" PRIu64,
+               GET_TASKID(pTaskInfo), pInfo->currentPhase, pInfo->groupId);
+      }
       code = advanceTableMergeScanGroup(pOperator, tableListSize);
       QUERY_CHECK_CODE(code, lino, _end);
       continue;
@@ -9477,14 +9760,7 @@ int32_t createTableMergeScanOperatorInfo(STableScanPhysiNode* pTableScanNode, SR
 
   initLimitInfo(pTableScanNode->scan.node.pLimit, pTableScanNode->scan.node.pSlimit, &pInfo->limitInfo);
 
-  pInfo->mergeLimit = -1;
   bool hasLimit = pInfo->limitInfo.limit.limit != -1;
-  if (hasLimit) {
-    pInfo->mergeLimit = pInfo->limitInfo.limit.offset != -1
-                            ? pInfo->limitInfo.limit.limit + pInfo->limitInfo.limit.offset
-                            : pInfo->limitInfo.limit.limit;
-    pInfo->mSkipTables = NULL;
-  }
 
   initResultSizeInfo(&pOperator->resultInfo, 1024);
   pInfo->pResBlock = createDataBlockFromDescNode(pDescNode);

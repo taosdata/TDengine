@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import tempfile
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -88,13 +89,24 @@ class TestTempDirectory(unittest.TestCase):
             root = Path(directory)
             artifacts = root / "artifacts"
             artifacts.mkdir()
+            long_temp = root / ("long-macos-temp-" + "x" * 70)
+            long_temp.mkdir()
             process = SimpleNamespace(poll=lambda: None)
             with patch.object(runner.subprocess, "Popen", return_value=process), patch.object(
                 runner.subprocess, "run", return_value=SimpleNamespace(returncode=0)
+            ), patch.dict(os.environ, {"TMPDIR": str(long_temp)}), patch.object(
+                tempfile, "tempdir", str(long_temp)
             ):
                 _, log, _, data_dir = runner.start_taosd(root / "debug", artifacts)
-                log.close()
-                shutil.rmtree(data_dir, ignore_errors=True)
+                try:
+                    self.assertLessEqual(len(os.fsencode(data_dir.resolve())), 66)
+                    self.assertTrue(data_dir.is_dir())
+                    self.assertEqual(stat.S_IMODE(data_dir.stat().st_mode), 0o700)
+                    config = (artifacts / "taos-config" / "taos.cfg").read_text()
+                    self.assertIn(f"dataDir {data_dir}\n", config)
+                finally:
+                    log.close()
+                    shutil.rmtree(data_dir, ignore_errors=True)
             temp_dir = artifacts / "taos-config" / "tmp"
             config = (artifacts / "taos-config" / "taos.cfg").read_text()
             self.assertIn(f"tempDir {temp_dir}\n", config)

@@ -18,13 +18,18 @@
 #ifndef _TD_TEST_SERVER_H_
 #define _TD_TEST_SERVER_H_
 
+#include <atomic>
+
 class TestServer {
  public:
   bool Start();
   void Stop();
-  bool running;
+  bool running = false;
   
  private:
+  friend void* serverLoop(void* param);
+  std::atomic<bool> exited{false};
+  bool started = false;
   TdThread threadId;
 };
 
