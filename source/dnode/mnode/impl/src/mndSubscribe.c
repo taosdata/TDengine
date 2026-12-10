@@ -213,7 +213,7 @@ int32_t mndInitSubscribe(SMnode *pMnode) {
   mndSetMsgHandle(pMnode, TDMT_MND_TMQ_DROP_CGROUP_RSP, mndTransProcessRsp);
 
   mndAddShowRetrieveHandle(pMnode, TSDB_MGMT_TABLE_SUBSCRIPTIONS, mndRetrieveSubscribe);
-  mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_TOPICS, mndCancelGetNextSubscribe);
+  mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_SUBSCRIPTIONS, mndCancelGetNextSubscribe);
 
   return sdbSetTable(pMnode->pSdb, table);
 }
@@ -2194,7 +2194,12 @@ int32_t mndRetrieveSubscribe(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock
   pShow->numOfRows += numOfRows;
 
 END:
-  sdbCancelFetch(pSdb, pShow->pIter);
+  if (code != 0) {
+    if (pShow->pIter != NULL) {
+      sdbCancelFetch(pSdb, pShow->pIter);
+      pShow->pIter = NULL;
+    }
+  }
   sdbRelease(pSdb, pSub);
   mndReleaseUser(pMnode, pOperUser);
 
