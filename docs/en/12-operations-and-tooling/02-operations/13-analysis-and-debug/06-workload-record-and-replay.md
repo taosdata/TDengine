@@ -1,18 +1,56 @@
 ---
-sidebar_label: Workload Recording and Replay
-title: Workload Recording and Replay
+sidebar_label: Recording and Replay
+title: Recording and Replay
 toc_max_heading_level: 3
 ---
 
-Workload recording captures API calls in a Native client process. Use `taosreplay` to inspect the recording and reissue those calls against a test cluster to reproduce an issue. Recording covers Native connections, not WebSocket or REST connections. Each client process creates one recording session; a directory can contain multiple sessions.
+Workload recording captures the operations an application sends to TDengine, and `taosreplay` reissues them on a test cluster to reproduce issues, analyse performance, or run regression checks.
 
 :::warning
 Recordings contain unmasked SQL and bound parameter values. Restrict access to the recording directory and files, and handle copies as sensitive data. Replay can execute writes and DDL. Always specify the address of an isolated test cluster, and verify the target database and account permissions before replaying. Never replay against a production cluster.
 :::
 
-## Start Recording
+## Supported Operating Systems
 
-On the machine running the application, set these options in the **client's** `taos.cfg`:
+| Capability | Supported platforms |
+| --- | --- |
+| Recording | Windows and Linux |
+| Replay | Linux only (`taosreplay` is built from source on Linux and is not shipped in the installation package) |
+
+Recordings made on Windows can be copied to a Linux machine and inspected or replayed there.
+
+## How It Works
+
+Recording and replay happen entirely inside the client library `libtaos`; neither the server nor the wire protocol is modified.
+
+**Recording** is like a dashcam fitted to `libtaos`: each public API call (connect, SQL, STMT, schemaless, result fetching, and so on) is noted with its parameters, timing, and result, then flushed to `.wlr` files by a background thread; if a write fails, recording stops and that session may be incomplete.
+
+**Replay** is the reverse: `taosreplay` reads the `.wlr` files and reissues the calls on the test cluster with the original connection count, thread count, and pacing.
+
+## Where to Enable Recording (Three Connection Types)
+
+Enable the switch in the `taos.cfg` of **the process that loads `libtaos`**, then restart that process:
+
+| Connection type | Who loads libtaos | Which `taos.cfg` to edit | Which application to restart |
+| --- | --- | --- | --- |
+| Native | The application itself (taos CLI, taosBenchmark, connectors, custom programs, and so on) | That application's `taos.cfg` | That application |
+| WebSocket | taosAdapter | taosAdapter's `taos.cfg` | taosAdapter |
+| REST | taosAdapter | taosAdapter's `taos.cfg` | taosAdapter |
+
+WebSocket and REST requests are executed by the libtaos inside taosAdapter, so enabling recording in taosAdapter captures both.
+
+The `taos.cfg` location:
+
+- Default:
+  - Linux: `/etc/taos/taos.cfg`
+  - Windows: `C:\TDengine\cfg\taos.cfg`
+- Custom:
+  - taosAdapter: set `taosConfigDir` in its `taosadapter.toml`, then edit the `taos.cfg` under that directory.
+  - Other applications (tools, connectors, and so on): edit the `taos.cfg` that the application is configured to load.
+
+## Enable Recording
+
+In the `taos.cfg` of the process that loads `libtaos`, add:
 
 ```ini
 workloadRecord 1
@@ -20,9 +58,17 @@ workloadRecordDir /var/log/taos/workload
 workloadRecordBufferSize 256
 ```
 
-Restart the client application, then run the workload you want to reproduce. Recordings are written to `workloadRecordDir`. If it is unset, the default is the `workload` directory under the client's `logDir`. The directory contains segment files whose names start with `wlr-` and end with `.wlr`, along with session manifests. After the workload finishes, exit the client normally before copying the recording for analysis. To stop recording, set `workloadRecord` to `0` and restart the application.
+- `workloadRecord`: `0` disables recording, `1` enables it; `2`–`255` are reserved and leave recording disabled.
+- `workloadRecordDir`: directory for recording files, default `logDir/workload`.
+- `workloadRecordBufferSize`: recording buffer size in MB, `16`–`4096`.
 
-These settings cannot be changed dynamically. See the [taosc configuration parameters](../../03-components/02-taosc.md#debugging-related) for their values and ranges. If the directory is unavailable or a recording write fails, client API calls continue, but the recording may be incomplete. Check the client logs for `WLR` messages to confirm the recording status.
+Note:
+
+- All three are read only at startup, so restart the application after changing them.
+- Recordings are `wlr-*.wlr` segment files plus session manifests; exit the client normally before copying them.
+- To stop recording, set `workloadRecord` back to `0` and restart.
+- See [taosc configuration parameters](../../03-components/02-taosc.md#debugging-related) for details.
+- If the directory is unavailable or a write fails, business calls continue but the recording may be incomplete; check the client logs for `WLR` messages.
 
 ## Inspect the Recording
 
@@ -57,11 +103,59 @@ unset TAOSREPLAY_USER_PASSWORD
 
 For recordings with multiple users, repeat `--user-password user=password` for each account. This exposes passwords in the process list and shell history; use it only in a controlled environment. To redirect distinct recorded addresses separately, repeat `--endpoint-map old-host:port=new-host:port` instead. Endpoint mappings cannot be combined with `--target-host` or `--target-port`. Map every recorded address so no connection reaches the original cluster by accident.
 
+The address in a recording is usually the site's FQDN, which typically differs from the test cluster's FQDN. Redirect all connections with `--target-host`, or map them one by one with `--endpoint-map site-FQDN:6030=test-FQDN:6030`, so no connection falls back to the original cluster. See [Network Configuration](../09-network.md) for FQDN resolution and configuration.
+
 By default, replay refuses a recording with a gap in its events. Use `--allow-incomplete` only if replaying the intact prefix is acceptable. A call with a BEGIN event but no END event does not, by itself, count as an event gap. `--unfinished-timeout` bounds the wait for unfinished calls; it defaults to 300 seconds, and `0` removes the limit. `--report-dir` writes `replay-report.json` to an existing directory; replay also prints a report to the terminal.
 
 Replay reproduces the recorded pacing by default. `--time-scale` compresses or stretches it: `--time-scale 10` turns a recorded 10-second gap into one second. It changes only the send timing — neither the number nor the order of calls changes.
 
 Replay by default also refuses the shape where an asynchronous call has not reached DONE before the same recorded thread issues another call: the lane's synchronous wait would then queue a recorded kill or stop behind the operation it was meant to cancel. Use `--allow-async-overlap` when replaying such calls serially in recorded begin order is acceptable. The flag does not reproduce the overlap itself — asynchronous APIs are still reissued synchronously, so each call finishes before the next begins — but it lets recordings such as taosAdapter's asynchronous STMT2 writes replay at all. If a recorded `connect` names a database the target does not have yet, replay reconnects without the default database and lets the recording's own `CREATE DATABASE` and `use` establish it, so a session recorded from an empty instance bootstraps itself. That retry happens only when the failure is the missing database; replay then reports that the connection has no default database, because statements relying on it fail until the recording issues `use`. Other connection failures (credentials, network) are reported as they are and are not retried.
+
+## Complete Example
+
+The following walkthrough covers recording on site and replaying in the lab.
+
+1. **Enable recording on the on-site client.** Find the process that loads `libtaos` for your connection type (see "Where to Enable Recording" above) and edit its `taos.cfg`, adding:
+
+   ```ini
+   workloadRecord 1
+   workloadRecordDir /var/log/taos/workload
+   workloadRecordBufferSize 256
+   ```
+
+   Restart the client process, run the workload you want to reproduce, then exit the client normally.
+
+2. **Package the recording.** The recording directory contains `wlr-*.wlr` segment files and session manifests. Package the whole directory and transfer it to the lab:
+
+   ```bash
+   tar -czf workload.tgz -C /var/log/taos/workload .
+   ```
+
+   Recordings made on Windows can be copied to Linux unchanged.
+
+3. **Inspect the recording on Linux.** Extract it and list the session summary:
+
+   ```bash
+   tar -xzf workload.tgz -C /tmp/workload
+   taosreplay inspect --input /tmp/workload
+   ```
+
+   Use `--verbose` for per-event detail, or `taosreplay export --format jsonl` for offline analysis.
+
+4. **Prepare the test cluster.** Import the on-site data snapshot into an isolated test cluster and create the databases and accounts used in the recording. The recorded address is usually the site FQDN, which differs from the test cluster, so redirect connections with `--target-host` or map FQDNs individually.
+
+5. **Replay.** Supply credentials through an environment variable so passwords do not appear in shell history:
+
+   ```bash
+   export TAOSREPLAY_USER_PASSWORD='root=test-cluster-password'
+   taosreplay replay --input /tmp/workload \
+     --target-host test-taos.example.com --target-port 6030
+   unset TAOSREPLAY_USER_PASSWORD
+   ```
+
+   Add `--time-scale 10` to compress the pacing to one tenth for faster reproduction; it speeds up sending without dropping calls.
+
+6. **Read the replay report.** Replay prints a report to the terminal with the counts of succeeded, failed, and skipped calls. Use `--report-dir /tmp/replay-report` to write `replay-report.json` to a directory.
 
 ## taosreplay Options
 
