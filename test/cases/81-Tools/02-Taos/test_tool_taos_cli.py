@@ -22,6 +22,7 @@ import datetime
 import platform
 import pyotp
 import subprocess
+import tempfile
 
 class TestTaosCli:
     updatecfgDict = {
@@ -566,6 +567,66 @@ class TestTaosCli:
             self.checkListString(rlist, results[idx])
             idx += 1
 
+    def checkFileExit(self):
+        """One-shot ``taos`` must exit once its SQL has run.
+
+        Regression for the Windows ``-f``/``-s`` hang: the CLI reached client
+        cleanup only from the client DLL's atexit (DLL_PROCESS_DETACH), after
+        ExitProcess had already killed its worker threads.  A thread killed while
+        holding the log file write lock left it held, so cleanup blocked on it
+        forever and the CI command only ended at its outer timeout.  The CLI now
+        releases the client before returning from main; these runs bound the
+        process lifetime so a regression fails here instead of at the job timeout.
+        """
+        tdLog.info("check one-shot taos -f/-s exits after execution")
+        timeout = 180
+
+        def runOneShot(args):
+            started = time.monotonic()
+            try:
+                result = subprocess.run(
+                    [etool.taosFile(), "-c", tdCom.getClientCfgPath()] + args,
+                    env=tdCom._result_cli_env(),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    errors="replace",
+                    timeout=timeout,
+                )
+            except subprocess.TimeoutExpired as exc:
+                elapsed = time.monotonic() - started
+                output = exc.output or ""
+                if isinstance(output, bytes):
+                    output = output.decode("utf-8", errors="replace")
+                raise AssertionError(
+                    f"taos {' '.join(args)} did not exit within {timeout}s "
+                    f"(ran {elapsed:.1f}s); output so far: {output[-2000:]!r}"
+                ) from exc
+            tdLog.info(
+                f"taos {' '.join(args)}: rc={result.returncode} "
+                f"elapsed={time.monotonic() - started:.2f}s"
+            )
+            return result
+
+        def assertExits(args):
+            result = runOneShot(args)
+            assert result.returncode == 0, (
+                f"taos {' '.join(args)} exited with {result.returncode}: "
+                f"{result.stdout[-2000:]}"
+            )
+            assert "Query OK" in result.stdout, (
+                f"taos {' '.join(args)} produced no query output: "
+                f"{result.stdout[-2000:]}"
+            )
+
+        assertExits(["-s", "select server_version();"])
+
+        with tempfile.TemporaryDirectory(prefix="taos-file-exit-") as tmpdir:
+            sql_file = os.path.join(tmpdir, "file_exit.in")
+            with open(sql_file, "w", encoding="utf-8", newline="") as sql:
+                sql.write("select server_version();\n")
+            assertExits(["-f", sql_file])
+
     # run
     def test_tool_taos_cli(self):
         """taos-CLI basic test
@@ -581,6 +642,7 @@ class TestTaosCli:
         9. Check totp code with input
         10. Check password expired tips
         11. Check token login with input/args
+        12. Check one-shot -f/-s exit
 
         Since: v3.0.0.0
 
@@ -594,6 +656,8 @@ class TestTaosCli:
             - 2026-06-23 checkExceptCmd: replace cloud DSN with local unreachable
               endpoint and add -T 5; avoid ~13min/blocking connect in CI
             - 2026-06-23 trivial touch for incremental CI probe (cases.task edit)
+            - 2026-12-09 Alex Duan Merge one-shot -f/-s exit check (Windows CLI
+              cleanup hang regression, moved from test_tool_taos_file_exit.py)
 
         """
         tdLog.debug(f"start to excute {__file__}")
@@ -621,3 +685,5 @@ class TestTaosCli:
         self.checkPasswordExpiredTips()
         # token login
         self.checkTokenLogin()
+        # one-shot -f/-s exit
+        self.checkFileExit()
