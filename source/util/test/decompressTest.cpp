@@ -728,3 +728,106 @@ TEST(utilTest, decompressTimestampPerf) {
   refreshSeed();
   decompressPerfTest<int64_t>("timestamp", tsCompressTimestamp, tsDecompressTimestamp, 0, 1000000000L);
 }
+
+// On Windows only LZ4 is available as the second-stage compressor, but the column metadata still
+// records the configured algorithm (zlib/zstd/xz). Such data therefore carries an LZ4 payload while
+// its metadata claims another algorithm. Decompressing it elsewhere must fall back to LZ4 instead of
+// failing. These tests emulate that situation: compress with LZ4, then decompress while pretending
+// the metadata says zlib/zstd/xz.
+
+TEST(utilTest, decompressStringLz4FallbackForWindowsData) {
+  const int32_t     nBytes = 4096;
+  const char        pattern[] = "abcdefgh";
+  std::vector<char> input(nBytes);
+  for (int32_t i = 0; i < nBytes; ++i) input[i] = pattern[i % (sizeof(pattern) - 1)];
+
+  std::vector<char> compressed(nBytes + 64);
+  std::vector<char> compBuf(nBytes + 64);
+
+  // Actual payload is LZ4 (as written by Windows), regardless of the configured algorithm.
+  uint32_t cmprAlgLz4 = 0;
+  SET_COMPRESS(L1_DISABLED, L2_LZ4, L2_LVL_MEDIUM, cmprAlgLz4);
+  int32_t clen = tsCompressString2(input.data(), nBytes, nBytes, compressed.data(),
+                                   static_cast<int32_t>(compressed.size()), cmprAlgLz4, compBuf.data(),
+                                   static_cast<int32_t>(compBuf.size()));
+  ASSERT_GT(clen, 0);
+  // Ensure the payload is actually compressed (indicator 1), so the recorded algorithm genuinely
+  // fails and the LZ4 fallback path is exercised.
+  ASSERT_EQ(compressed[0], 1);
+
+  const uint8_t l2Algs[] = {L2_ZLIB, L2_ZSTD, L2_XZ};
+  for (uint8_t l2 : l2Algs) {
+    uint32_t cmprAlgMeta = 0;
+    SET_COMPRESS(L1_DISABLED, l2, L2_LVL_MEDIUM, cmprAlgMeta);
+
+    std::vector<char> output(nBytes, 0);
+    std::vector<char> decBuf(nBytes + 64);
+    int32_t dlen = tsDecompressString2(compressed.data(), clen, nBytes, output.data(), nBytes, cmprAlgMeta,
+                                       decBuf.data(), static_cast<int32_t>(decBuf.size()));
+    ASSERT_EQ(dlen, nBytes) << "l2 algorithm " << static_cast<int>(l2) << " must fall back to lz4";
+    EXPECT_EQ(input, output) << "l2 algorithm " << static_cast<int>(l2);
+  }
+}
+
+TEST(utilTest, decompressIntTwoStageLz4FallbackForWindowsData) {
+  const int32_t       num = 4096;
+  std::vector<int32_t> input(num);
+  for (int32_t i = 0; i < num; ++i) input[i] = i % 16;
+
+  const int32_t     nBytes = num * static_cast<int32_t>(sizeof(int32_t));
+  std::vector<char> compressed(nBytes + 64);
+  std::vector<char> compBuf(nBytes + 64);
+
+  // Two-stage path: L1 simple8b + L2 LZ4 (the combination Windows actually produces).
+  uint32_t cmprAlgLz4 = 0;
+  SET_COMPRESS(L1_SIMPLE_8B, L2_LZ4, L2_LVL_MEDIUM, cmprAlgLz4);
+  int32_t clen = tsCompressInt2(input.data(), nBytes, num, compressed.data(),
+                                static_cast<int32_t>(compressed.size()), cmprAlgLz4, compBuf.data(),
+                                static_cast<int32_t>(compBuf.size()));
+  ASSERT_GT(clen, 0);
+
+  const uint8_t l2Algs[] = {L2_ZLIB, L2_ZSTD, L2_XZ};
+  for (uint8_t l2 : l2Algs) {
+    uint32_t cmprAlgMeta = 0;
+    SET_COMPRESS(L1_SIMPLE_8B, l2, L2_LVL_MEDIUM, cmprAlgMeta);
+
+    std::vector<int32_t> output(num, 0);
+    std::vector<char>    decBuf(nBytes + 64);
+    int32_t dlen = tsDecompressInt2(compressed.data(), clen, num, output.data(), nBytes, cmprAlgMeta, decBuf.data(),
+                                    static_cast<int32_t>(decBuf.size()));
+    ASSERT_EQ(dlen, nBytes) << "l2 algorithm " << static_cast<int>(l2) << " must fall back to lz4";
+    EXPECT_EQ(input, output) << "l2 algorithm " << static_cast<int>(l2);
+  }
+}
+
+// A genuinely corrupt payload must still fail: the fallback is best-effort, not a bypass of the
+// integrity check. Truncating an LZ4 payload makes both the recorded algorithm and LZ4 fail.
+TEST(utilTest, decompressLz4FallbackStillFailsOnCorruptData) {
+  const int32_t     nBytes = 4096;
+  std::vector<char> compressed(nBytes + 64);
+  std::vector<char> compBuf(nBytes + 64);
+  std::vector<char> input(nBytes, 'A');
+
+  uint32_t cmprAlgLz4 = 0;
+  SET_COMPRESS(L1_DISABLED, L2_LZ4, L2_LVL_MEDIUM, cmprAlgLz4);
+  int32_t clen = tsCompressString2(input.data(), nBytes, nBytes, compressed.data(),
+                                   static_cast<int32_t>(compressed.size()), cmprAlgLz4, compBuf.data(),
+                                   static_cast<int32_t>(compBuf.size()));
+  ASSERT_GT(clen, 1);
+  ASSERT_EQ(compressed[0], 1);
+
+  // Corrupt the payload while keeping the indicator byte, so both zstd and LZ4 reject it.
+  std::vector<char> corrupt(compressed.begin(), compressed.begin() + clen);
+  for (int32_t i = 1; i < clen; ++i) corrupt[i] = static_cast<char>(0xFF);
+
+  uint32_t cmprAlgMeta = 0;
+  SET_COMPRESS(L1_DISABLED, L2_ZSTD, L2_LVL_MEDIUM, cmprAlgMeta);
+
+  std::vector<char> output(nBytes, 0);
+  std::vector<char> decBuf(nBytes + 64);
+  int32_t dlen = tsDecompressString2(corrupt.data(), clen, nBytes, output.data(), nBytes, cmprAlgMeta, decBuf.data(),
+                                     static_cast<int32_t>(decBuf.size()));
+  // A successful decompress returns exactly nBytes; anything less (an error or a partial decode) means
+  // the corruption was correctly detected even after the LZ4 fallback.
+  EXPECT_LT(dlen, nBytes) << "corrupt data must not be reported as successfully decompressed";
+}
