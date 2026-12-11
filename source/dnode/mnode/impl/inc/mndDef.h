@@ -985,6 +985,7 @@ typedef struct {
   void*     pTsma;
   int32_t   numOfCachedTables;
   int32_t   syncConfChangeVer;
+  int32_t   initialVgId;  // Immutable creation identity; split children retain their ancestor ID, 0 for legacy rows.
   int32_t   mountVgId;  // TS-5868
   int64_t   keepVersion;  // WAL keep version, -1 for disabled
   int64_t   keepVersionTime;  // WAL keep version time
