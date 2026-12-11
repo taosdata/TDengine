@@ -9285,11 +9285,28 @@ static bool validateNotifyUrl(const char* url) {
 }
 
 SNode* createStreamNotifyOptions(SAstCreateContext* pCxt, SNodeList* pAddrUrls, int64_t eventType, SNode* pWhere,
-                                 int64_t notifyType) {
+                                 int64_t notifyType, SStreamNotifyPersistClause* pPersist) {
   SNode* pNode = NULL;
   CHECK_PARSER_STATUS(pCxt);
 
-  if (LIST_LENGTH(pAddrUrls) == 0) {
+  bool hasPersist = (pPersist != NULL) && pPersist->declared;
+  bool hasPersistDb = hasPersist && pPersist->hasDb;
+
+  char notifyDb[TSDB_DB_NAME_LEN] = {0};
+  if (hasPersistDb) {
+    char    raw[TSDB_DB_NAME_LEN + 2] = {0};
+    int32_t n = pPersist->dbName.n < 2 ? 0 : trimString(pPersist->dbName.z, pPersist->dbName.n, raw, sizeof(raw));
+    if (n <= 0 || n >= TSDB_DB_NAME_LEN || strchr(raw, TS_PATH_DELIMITER[0]) != NULL ||
+        strspn(raw, " \t\r\n\f\v") == (size_t)n) {
+      qDebug("invalid NOTIFY_PERSIST database name, decoded length:%d", n);
+      pCxt->errCode = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_NOTIFY_DB_INVALID,
+                                              "invalid NOTIFY_PERSIST database name");
+      goto _err;
+    }
+    memcpy(notifyDb, raw, n);
+  }
+
+  if (LIST_LENGTH(pAddrUrls) == 0 && !hasPersist) {
     pCxt->errCode =
         generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_SYNTAX_ERROR, "notification address cannot be empty");
     goto _err;
@@ -9317,6 +9334,11 @@ SNode* createStreamNotifyOptions(SAstCreateContext* pCxt, SNodeList* pAddrUrls, 
   pNotifyOptions->pWhere = pWhere;
   pNotifyOptions->eventType = eventType;
   pNotifyOptions->notifyType = notifyType;
+  pNotifyOptions->hasNotifyPersist = hasPersist;
+  pNotifyOptions->hasNotifyDb = hasPersistDb;
+  if (hasPersistDb) {
+    tstrncpy(pNotifyOptions->notifyDb, notifyDb, TSDB_DB_NAME_LEN);
+  }
   return (SNode*)pNotifyOptions;
 _err:
   nodesDestroyList(pAddrUrls);

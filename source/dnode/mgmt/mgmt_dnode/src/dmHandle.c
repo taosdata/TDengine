@@ -333,6 +333,9 @@ void dmSendStatusReq(SDnodeMgmt *pMgmt) {
     (*pMgmt->collectVnodeTxnIdleFp)(&req.pTxnActiveQueries);
   }
 
+  // Every component of this build understands the deploy extension, so this dnode declares it and
+  // mnode refuses a notification stream while any peer declares less.
+
   req.statusSeq = pMgmt->statusSeq;
   req.ipWhiteVer = pMgmt->pData->ipWhiteVer;
   req.analVer = taosAnalyGetVersion();

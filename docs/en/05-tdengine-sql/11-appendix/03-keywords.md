@@ -6,7 +6,7 @@ description: List of reserved keywords
 
 ## Reserved Keywords
 
-TDengine currently lists **588** reserved keywords, of which **501** are active
+TDengine currently lists **589** reserved keywords, of which **502** are active
 in the lexical analysis of the current version. The remaining **87** are keywords
 whose definitions are retained at the syntax level or in historical documentation.
 Although they are not currently active, they are included for reference and
@@ -381,6 +381,7 @@ The reserved keywords are listed below:
 | `NOTIFY`                  | `v3.3.6.0`+ |
 | `NOTIFY_HISTORY`          | `v3.3.6.0`+ |
 | `NOTIFY_OPTIONS`          | `v3.3.7.0`+ |
+| `NOTIFY_PERSIST`          | `v3.5.0.0`+ |
 | `NOTNULL`                 | |
 | `NOT_ALLOW_DATETIME`      | `v3.4.0.0`+ |
 | `NOT_ALLOW_HOST`          | `v3.4.0.0`+ |

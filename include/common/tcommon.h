@@ -37,6 +37,7 @@ extern "C" {
   || x == TDMT_VND_DELETE         \
   || x == TDMT_VND_TXN_COMMIT     \
   || x == TDMT_VND_TXN_ROLLBACK   \
+  || x == TDMT_VND_STREAM_NOTIFY_OBJECT \
 )
 // clang-format on
 

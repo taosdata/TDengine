@@ -183,6 +183,27 @@ int32_t         metaAlterSuperTable(SMeta* pMeta, int64_t version, SVCreateStbRe
 int32_t         metaDropSuperTable(SMeta* pMeta, int64_t verison, SVDropStbReq* pReq);
 int32_t         metaCreateTable2(SMeta* pMeta, int64_t version, SVCreateTbReq* pReq, STableMetaRsp** ppRsp);
 int32_t         metaDropTable2(SMeta* pMeta, int64_t version, SVDropTbReq* pReq);
+
+// Strict stream-notification object protocol (DS 6.4). The decision values are
+// non-negative; a negative return is an internal error (terrno).
+enum {
+  META_NOTIFY_CREATE_PROCEED = 0,  // name free / entry absent -> create
+  META_NOTIFY_CREATE_REPLAY = 1,   // same (uid, suid, type, txnId) -> idempotent success
+  META_NOTIFY_CREATE_CONFLICT = 2, // other active txn PRE_CREATE occupies the name
+  META_NOTIFY_CREATE_REJECT = 3,   // committed object with different identity occupies the name
+  META_NOTIFY_CREATE_PREPARED_REPLAY = 4,
+};
+enum {
+  META_NOTIFY_DROP_DELETE = 0,         // name maps to expected uid -> drop
+  META_NOTIFY_DROP_SKIP_MISSING = 1,   // name absent -> cleanup already done
+  META_NOTIFY_DROP_SKIP_REPLACED = 2,  // name reclaimed by a different uid -> do not clobber
+};
+
+int32_t         metaGetNameIdxUid(SMeta* pMeta, const char* name, tb_uid_t* pUid);
+int32_t         metaCheckStreamNotifyCreateReq(SMeta* pMeta, SStreamNotifyObjectReq* pReq);
+int32_t         metaCheckStreamNotifyDropReq(SMeta* pMeta, SStreamNotifyObjectReq* pReq);
+int32_t         vnodeProcessStreamNotifyObjectReq(SVnode* pVnode, int64_t ver, void* pReq, int32_t len,
+                                                  SRpcMsg* pRsp, SRpcMsg* pOriginRpc);
 int32_t         metaDropOrphanedEntry(SMeta* pMeta, tb_uid_t uid, const SMetaEntry* pOldEntry);
 int32_t         metaTrimTables(SMeta* pMeta, int64_t version);
 int32_t         metaDropMultipleTables(SMeta* pMeta, int64_t version, SArray* tbUids);
@@ -753,6 +774,7 @@ int32_t vnodeCollectIdleTxns(SVnode* pVnode, SArray** ppQueries);
 
 // Shadow-in-B+tree: ensure txn entry exists (lazy create), track ALTER old versions
 int32_t vnodeTxnEnsureEntry(SVnode* pVnode, int64_t txnId, int64_t ver);
+int32_t vnodeTxnEnsureNotifyEntry(SVnode* pVnode, int64_t txnId, int64_t ver);
 int32_t vnodeTxnTrackTable(SVnode* pVnode, int64_t txnId, tb_uid_t uid);
 int32_t vnodeTxnTrackAlter(SVnode* pVnode, int64_t txnId, tb_uid_t uid, int64_t prevVersion);
 

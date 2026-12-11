@@ -520,7 +520,7 @@ static void vnodeRemoveTxnEntry(SVnode *pVnode, int64_t txnId) {
  * Ensure a txn entry exists for the given txnId (lazy create).
  * Called by DDL handlers in vnodeSvr.c before writing to meta.
  */
-int32_t vnodeTxnEnsureEntry(SVnode *pVnode, int64_t txnId, int64_t ver) {
+static int32_t vnodeTxnEnsureEntryInternal(SVnode *pVnode, int64_t txnId, int64_t ver, bool preserveAcrossTerms) {
   if (pVnode->pTxnHash == NULL || txnId == 0) {
     return TSDB_CODE_SUCCESS;
   }
@@ -532,8 +532,13 @@ int32_t vnodeTxnEnsureEntry(SVnode *pVnode, int64_t txnId, int64_t ver) {
   if (pEntry == NULL) {
     // ver is the WAL index of the first DDL that triggers this txn entry creation.
     // Subsequent EnsureEntry calls for the same txn are no-ops (entry already exists).
-    code = vnodeCreateTxnEntry(pVnode, txnId, pVnode->maxSeenTerm, ver);
+    int64_t term = preserveAcrossTerms ? 0 : pVnode->maxSeenTerm;
+    code = vnodeCreateTxnEntry(pVnode, txnId, term, ver);
     if (code == 0) {
+      if (preserveAcrossTerms) {
+        vDebug("vgId:%d, notify txnId:%" PRId64 " awaits the coordinator decision across terms", TD_VID(pVnode),
+               txnId);
+      }
       // Write a TXN_META_NONE begin-record to txn.meta to persist beginWalIndex.
       // This allows crash recovery to restore WAL keepVersion even before COMMIT/ROLLBACK.
       // The record is later overwritten (upserted) by vnodeTxnFinalizeLazy with the final status.
@@ -549,10 +554,23 @@ int32_t vnodeTxnEnsureEntry(SVnode *pVnode, int64_t txnId, int64_t ver) {
               ver);
       }
     }
+  } else if (preserveAcrossTerms && pEntry->stage == VTXN_STAGE_ACTIVE && pEntry->status == TXN_META_NONE &&
+             pEntry->term != 0) {
+    pEntry->term = 0;
+    vDebug("vgId:%d, txnId:%" PRId64 " now has a notification participant protected across terms",
+           TD_VID(pVnode), txnId);
   }
 
   (void)taosThreadMutexUnlock(&pVnode->txnMutex);
   return code;
+}
+
+int32_t vnodeTxnEnsureEntry(SVnode *pVnode, int64_t txnId, int64_t ver) {
+  return vnodeTxnEnsureEntryInternal(pVnode, txnId, ver, false);
+}
+
+int32_t vnodeTxnEnsureNotifyEntry(SVnode *pVnode, int64_t txnId, int64_t ver) {
+  return vnodeTxnEnsureEntryInternal(pVnode, txnId, ver, true);
 }
 
 /**

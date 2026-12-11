@@ -15,6 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "mndDnode.h"
 #include "mndStream.h"
 #include "audit.h"
 #include "functionMgt.h"
@@ -27,6 +28,7 @@
 #include "mndStreamRecalc.h"
 #include "mndTrans.h"
 #include "mndTxn.h"
+#include "mndTxnSeq.h"
 #include "mndUser.h"
 #include "mndVgroup.h"
 #include "osMemory.h"
@@ -68,6 +70,7 @@ typedef struct {
   uint64_t               nonce;
   SMnode                *pMnode;
   SRpcHandleInfo         clientInfo;
+  int16_t                origMsgType;  // protocol the client used; the continuation must reply on it
   void                  *pCreateReq;
   int32_t                createReqLen;
   void                  *pMetaRsp;
@@ -331,9 +334,9 @@ static int32_t mndStreamDecodeContinuationPayload(const void *pPayload, int32_t 
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t mndStreamCreateQueuedPreflight(SMnode *pMnode, const SRpcHandleInfo *pClientInfo, const void *pCreateReq,
-                                              int32_t createReqLen, const void *pMetaRsp, int32_t metaRspLen,
-                                              SStreamPreflightEntry **ppEntry) {
+static int32_t mndStreamCreateQueuedPreflight(SMnode *pMnode, const SRpcHandleInfo *pClientInfo, int16_t origMsgType,
+                                              const void *pCreateReq, int32_t createReqLen, const void *pMetaRsp,
+                                              int32_t metaRspLen, SStreamPreflightEntry **ppEntry) {
   if (pMnode == NULL || pClientInfo == NULL || pCreateReq == NULL || createReqLen <= 0 || pMetaRsp == NULL ||
       metaRspLen <= 0 || ppEntry == NULL) {
     return TSDB_CODE_INVALID_PARA;
@@ -361,6 +364,7 @@ static int32_t mndStreamCreateQueuedPreflight(SMnode *pMnode, const SRpcHandleIn
   memcpy(pEntry->pMetaRsp, pMetaRsp, metaRspLen);
   pEntry->pMnode = pMnode;
   pEntry->clientInfo = *pClientInfo;
+  pEntry->origMsgType = origMsgType;
   pEntry->createReqLen = createReqLen;
   pEntry->metaRspLen = metaRspLen;
   pEntry->state = STREAM_PREFLIGHT_ENQUEUEING;
@@ -606,6 +610,7 @@ static int32_t mndStreamActionUpdate(SSdb *pSdb, SStreamObj *pOldStream, SStream
   // pNew->txnId in mndStbActionUpdate.
   pOldStream->txnId = pNewStream->txnId;
   pOldStream->txnStatus = pNewStream->txnStatus;
+  pOldStream->txnNotifyDropVgId = pNewStream->txnNotifyDropVgId;
   // flags are otherwise immutable after create; only the txn target bit is updated here.
   pOldStream->flags = (pOldStream->flags & ~STREAM_FLAG_TXN_TARGET_STOPPED) |
                       (pNewStream->flags & STREAM_FLAG_TXN_TARGET_STOPPED);
@@ -664,6 +669,608 @@ SSdbRow *mndStreamSeqActionDecode(SSdbRaw *pRaw) { return NULL; }
 int32_t  mndStreamSeqActionInsert(SSdb *pSdb, SStreamSeq *pStream) { return 0; }
 int32_t  mndStreamSeqActionDelete(SSdb *pSdb, SStreamSeq *pStream) { return 0; }
 int32_t  mndStreamSeqActionUpdate(SSdb *pSdb, SStreamSeq *pOldStream, SStreamSeq *pNewStream) { return 0; }
+
+// ---------------------------------------------------------------------------
+// Stream notification object persistence (DS 6.5, FS 4)
+//
+// The notify super table and its child tables have exactly one identity and one
+// schema. Create, write and drop all derive them from the helpers below so the
+// contract cannot drift between the three paths.
+// ---------------------------------------------------------------------------
+#define STREAM_NOTIFY_STB_NAME        "stream_notifications"
+#define STREAM_NOTIFY_COL_MSGID       "messageId"
+#define STREAM_NOTIFY_COL_MSG         "msg"
+#define STREAM_NOTIFY_TAG_STREAM_NAME "stream_name"
+#define STREAM_NOTIFY_TAG_STREAM_ID   "stream_id"
+
+#define STREAM_NOTIFY_MSGID_LEN 36
+#define STREAM_NOTIFY_MSG_LEN   32768
+#define STREAM_NOTIFY_NAME_LEN  257
+
+#define STREAM_NOTIFY_NUM_COLS 3
+#define STREAM_NOTIFY_NUM_TAGS 2
+
+int32_t mndStreamNotifyCtbName(int64_t streamId, char *buf, int32_t bufLen) {
+  if (buf == NULL || bufLen <= 0) return TSDB_CODE_INVALID_PARA;
+
+  int32_t n = snprintf(buf, (size_t)bufLen, STREAM_NOTIFY_STB_NAME "_%" PRIx64, (uint64_t)streamId);
+  if (n < 0 || n >= bufLen) return TSDB_CODE_INVALID_PARA;
+
+  return TSDB_CODE_SUCCESS;
+}
+
+void mndStreamNotifyBuildStbSchema(SSchema *pCols, SSchema *pTags) {
+  memset(pCols, 0, sizeof(SSchema) * STREAM_NOTIFY_NUM_COLS);
+  memset(pTags, 0, sizeof(SSchema) * STREAM_NOTIFY_NUM_TAGS);
+
+  pCols[0].type = TSDB_DATA_TYPE_TIMESTAMP;
+  pCols[0].bytes = (int32_t)sizeof(int64_t);
+  pCols[0].colId = PRIMARYKEY_TIMESTAMP_COL_ID;
+  (void)snprintf(pCols[0].name, TSDB_COL_NAME_LEN, "ts");
+
+  pCols[1].type = TSDB_DATA_TYPE_VARCHAR;
+  pCols[1].bytes = STREAM_NOTIFY_MSGID_LEN + VARSTR_HEADER_SIZE;
+  pCols[1].colId = 2;
+  pCols[1].flags = COL_IS_KEY;
+  (void)snprintf(pCols[1].name, TSDB_COL_NAME_LEN, STREAM_NOTIFY_COL_MSGID);
+
+  pCols[2].type = TSDB_DATA_TYPE_BINARY;
+  pCols[2].bytes = STREAM_NOTIFY_MSG_LEN + VARSTR_HEADER_SIZE;
+  pCols[2].colId = 3;
+  (void)snprintf(pCols[2].name, TSDB_COL_NAME_LEN, STREAM_NOTIFY_COL_MSG);
+
+  pTags[0].type = TSDB_DATA_TYPE_VARCHAR;
+  pTags[0].bytes = STREAM_NOTIFY_NAME_LEN + VARSTR_HEADER_SIZE;
+  pTags[0].colId = 4;
+  (void)snprintf(pTags[0].name, TSDB_COL_NAME_LEN, STREAM_NOTIFY_TAG_STREAM_NAME);
+
+  pTags[1].type = TSDB_DATA_TYPE_BIGINT;
+  pTags[1].bytes = (int32_t)sizeof(int64_t);
+  pTags[1].colId = 5;
+  (void)snprintf(pTags[1].name, TSDB_COL_NAME_LEN, STREAM_NOTIFY_TAG_STREAM_ID);
+}
+
+static bool mndStreamNotifySchemaArrayEqual(const SSchema *pLhs, int32_t numOfLhs, const SSchema *pRhs,
+                                            int32_t numOfRhs) {
+  if (pLhs == NULL || pRhs == NULL || numOfLhs != numOfRhs) return false;
+
+  for (int32_t i = 0; i < numOfLhs; ++i) {
+    if (pLhs[i].type != pRhs[i].type) return false;
+    if (pLhs[i].bytes != pRhs[i].bytes) return false;
+    if (pLhs[i].colId != pRhs[i].colId) return false;
+    if ((pLhs[i].flags & COL_IS_KEY) != (pRhs[i].flags & COL_IS_KEY)) return false;
+    if (strcmp(pLhs[i].name, pRhs[i].name) != 0) return false;
+  }
+
+  return true;
+}
+
+bool mndStreamNotifySchemaCompatible(const SSchema *pCols, int32_t numOfCols, const SSchema *pTags, int32_t numOfTags) {
+  SSchema cols[STREAM_NOTIFY_NUM_COLS];
+  SSchema tags[STREAM_NOTIFY_NUM_TAGS];
+  mndStreamNotifyBuildStbSchema(cols, tags);
+
+  if (!mndStreamNotifySchemaArrayEqual(cols, STREAM_NOTIFY_NUM_COLS, pCols, numOfCols)) return false;
+  if (!mndStreamNotifySchemaArrayEqual(tags, STREAM_NOTIFY_NUM_TAGS, pTags, numOfTags)) return false;
+
+  return true;
+}
+
+// Returns (creating it in the stream transaction when absent) the shared notify
+// super table for pDb. An existing super table is re-used only when it carries
+// exactly the notify schema; a foreign same-name table is a hard conflict.
+int32_t mndStreamNotifyEnsureStb(SMnode *pMnode, STrans *pTrans, SDbObj *pDb, txn_id_t txnId, int64_t *pStbUid,
+                                int32_t *pTagVer, int32_t *pColVer, bool outputStbPending, bool *pStbCreated) {
+  int32_t code = 0;
+  char    stbFullName[TSDB_TABLE_FNAME_LEN] = {0};
+
+  if (pStbCreated != NULL) *pStbCreated = false;
+  if (pMnode == NULL || pDb == NULL || pStbUid == NULL || pTagVer == NULL) return TSDB_CODE_INVALID_PARA;
+
+  (void)snprintf(stbFullName, sizeof(stbFullName), "%s.%s", pDb->name, STREAM_NOTIFY_STB_NAME);
+
+  code = mndTxnCheckStbConflict(pMnode, stbFullName, txnId);
+  if (code != TSDB_CODE_SUCCESS) return code;
+
+  SStbObj *pStb = mndAcquireStb(pMnode, stbFullName);
+  if (pStb != NULL) {
+    taosRLockLatch(&pStb->lock);
+    if (pStb->txnId != 0 && (pStb->txnId != txnId || pStb->txnStatus == META_TXN_PRE_DROP ||
+                             pStb->txnStatus == META_TXN_PRE_CREATE_DROP)) {
+      code = TSDB_CODE_TXN_RESOURCE_BUSY;
+      mstDebug("notify super table %s is reserved by txn:%" PRId64 ", status:%d, caller txn:%" PRId64,
+               stbFullName, pStb->txnId, pStb->txnStatus, txnId);
+    } else if (pStb->virtualStb || pStb->keep > 0 ||
+               !mndStreamNotifySchemaCompatible(pStb->pColumns, pStb->numOfColumns, pStb->pTags, pStb->numOfTags)) {
+      code = TSDB_CODE_STREAM_NOTIFY_STB_INCOMPATIBLE;
+      mstError("notify super table %s is incompatible, virtual:%d, keep:%" PRId64, stbFullName,
+               pStb->virtualStb, pStb->keep);
+    } else {
+      *pStbUid = pStb->uid;
+      *pTagVer = pStb->tagVer;
+      if (pColVer != NULL) *pColVer = pStb->colVer;
+      mstDebug("reusing notify super table %s, tag version:%d, column version:%d", stbFullName,
+               pStb->tagVer, pStb->colVer);
+    }
+    taosRUnLockLatch(&pStb->lock);
+    mndReleaseStb(pMnode, pStb);
+    return code;
+  }
+
+  if (pTrans == NULL) return TSDB_CODE_INVALID_PARA;
+
+  int32_t numOfStbs = -1;
+  if ((code = mndGetNumOfStbs(pMnode, pDb->name, &numOfStbs)) != TSDB_CODE_SUCCESS) return code;
+  if (pDb->cfg.numOfStables == 1 && (numOfStbs != 0 || outputStbPending)) {
+    mstDebug("notify db:%s allows one super table, existing:%d, output pending:%d", pDb->name, numOfStbs,
+             outputStbPending);
+    return TSDB_CODE_MND_SINGLE_STB_MODE_DB;
+  }
+
+  SSchema cols[STREAM_NOTIFY_NUM_COLS];
+  SSchema tags[STREAM_NOTIFY_NUM_TAGS];
+  mndStreamNotifyBuildStbSchema(cols, tags);
+
+  SMCreateStbReq createReq = {0};
+  createReq.txnId = txnId;
+  (void)snprintf(createReq.name, sizeof(createReq.name), "%s.%s", pDb->name, STREAM_NOTIFY_STB_NAME);
+  createReq.numOfColumns = STREAM_NOTIFY_NUM_COLS;
+  createReq.numOfTags = STREAM_NOTIFY_NUM_TAGS;
+
+  createReq.pColumns = taosArrayInit_s(sizeof(SFieldWithOptions), STREAM_NOTIFY_NUM_COLS);
+  if (createReq.pColumns == NULL) return terrno;
+  for (int32_t i = 0; i < STREAM_NOTIFY_NUM_COLS; ++i) {
+    SFieldWithOptions *pField = taosArrayGet(createReq.pColumns, i);
+    if (pField == NULL) {
+      code = terrno;
+      goto _OVER;
+    }
+    tstrncpy(pField->name, cols[i].name, TSDB_COL_NAME_LEN);
+    pField->flags = cols[i].flags;
+    pField->type = cols[i].type;
+    pField->bytes = cols[i].bytes;
+    pField->compress = createDefaultColCmprByType(pField->type);
+  }
+
+  createReq.pTags = taosArrayInit_s(sizeof(SField), STREAM_NOTIFY_NUM_TAGS);
+  if (createReq.pTags == NULL) {
+    code = terrno;
+    goto _OVER;
+  }
+  for (int32_t i = 0; i < STREAM_NOTIFY_NUM_TAGS; ++i) {
+    SField *pField = taosArrayGet(createReq.pTags, i);
+    if (pField == NULL) {
+      code = terrno;
+      goto _OVER;
+    }
+    tstrncpy(pField->name, tags[i].name, TSDB_COL_NAME_LEN);
+    pField->flags = tags[i].flags;
+    pField->type = tags[i].type;
+    pField->bytes = tags[i].bytes;
+  }
+
+  if ((code = mndCheckCreateStbReq(&createReq)) != TSDB_CODE_SUCCESS) goto _OVER;
+
+  SStbObj stbObj = {0};
+  if ((code = mndBuildStbFromReq(pMnode, &stbObj, &createReq, pDb)) != TSDB_CODE_SUCCESS) goto _OVER;
+
+  stbObj.uid = mndGenerateUid(createReq.name, (int32_t)strlen(createReq.name));
+
+  char dbName[TSDB_DB_FNAME_LEN] = {0};
+  tstrncpy(dbName, pTrans->dbname, sizeof(dbName));
+  code = mndAddStbToTrans(pMnode, pTrans, pDb, &stbObj);
+  mndTransSetDbName(pTrans, dbName, NULL);
+  if (code != TSDB_CODE_SUCCESS) {
+    mndFreeStb(&stbObj);
+    goto _OVER;
+  }
+  mndTransSetSerial(pTrans);
+  if (txnId != 0) {
+    code = mndTxnAddShadowOp(pMnode, txnId, MND_SHADOW_OP_CREATE_STB, createReq.name, stbObj.uid, pDb->name, NULL, 0);
+    if (code != TSDB_CODE_SUCCESS) {
+      mndFreeStb(&stbObj);
+      goto _OVER;
+    }
+  }
+
+  *pStbUid = stbObj.uid;
+  *pTagVer = stbObj.tagVer;
+  if (pColVer != NULL) *pColVer = stbObj.colVer;
+  if (pStbCreated != NULL) *pStbCreated = true;
+
+  mndFreeStb(&stbObj);
+
+_OVER:
+  tFreeSMCreateStbReq(&createReq);
+  return code;
+}
+
+static int32_t mndStreamNotifyEncodeObjectReq(SStreamNotifyObjectReq *pReq, int32_t vgId, void **ppCont,
+                                              int32_t *pContLen) {
+  int32_t contLen = 0;
+  int32_t ret = 0;
+  tEncodeSize(tEncodeSStreamNotifyObjectReq, pReq, contLen, ret);
+  if (ret < 0) return terrno;
+
+  contLen += sizeof(SMsgHead);
+  SMsgHead *pHead = taosMemoryCalloc(1, contLen);
+  if (pHead == NULL) return terrno;
+  pHead->contLen = htonl(contLen);
+  pHead->vgId = htonl(vgId);
+
+  SEncoder encoder = {0};
+  tEncoderInit(&encoder, POINTER_SHIFT(pHead, sizeof(SMsgHead)), contLen - sizeof(SMsgHead));
+  int32_t code = tEncodeSStreamNotifyObjectReq(&encoder, pReq);
+  tEncoderClear(&encoder);
+  if (code < 0) {
+    taosMemoryFree(pHead);
+    return code;
+  }
+
+  *ppCont = pHead;
+  *pContLen = contLen;
+  return TSDB_CODE_SUCCESS;
+}
+
+// Appends one notify-object action to the stream transaction. No acceptable/retry code is
+// set on purpose: an already-existing name is only a replay when the vnode confirms the
+// expected identity (STREAM_NOTIFY_ACT_REPLAYED). Treating TSDB_CODE_TDB_TABLE_ALREADY_EXIST
+// as acceptable would also swallow the identity-mismatch rejection (DS 6.4).
+static int32_t mndStreamNotifyAppendAction(SMnode *pMnode, STrans *pTrans, SStreamNotifyObjectReq *pReq,
+                                           SVgObj *pVgroup, ETrnStage stage) {
+  void *pCont = NULL;
+  int32_t contLen = 0;
+  int32_t code = mndStreamNotifyEncodeObjectReq(pReq, pVgroup->vgId, &pCont, &contLen);
+  if (code != TSDB_CODE_SUCCESS) return code;
+
+  STransAction action = {0};
+  action.mTraceId = pTrans->mTraceId;
+  action.epSet = mndGetVgroupEpset(pMnode, pVgroup);
+  action.pCont = pCont;
+  action.contLen = contLen;
+  action.msgType = TDMT_VND_STREAM_NOTIFY_OBJECT;
+  action.groupId = pVgroup->vgId;
+
+  switch (stage) {
+    case TRN_STAGE_REDO_ACTION:
+      code = mndTransAppendRedoAction(pTrans, &action);
+      break;
+    case TRN_STAGE_UNDO_ACTION:
+      code = mndTransAppendUndoAction(pTrans, &action);
+      break;
+    default:
+      code = TSDB_CODE_INVALID_PARA;
+      break;
+  }
+  if (code != TSDB_CODE_SUCCESS) taosMemoryFree(pCont);
+
+  return code;
+}
+
+// FS 4: the stream_name tag stores "<stream db>.<stream name>" with the account prefix
+// removed, the same form the notifier publishes (streamUtil.c). pCreate->name is the fully
+// qualified "<acctId>.<db>.<name>", so skip the first component.
+static void mndStreamNotifyStreamTagName(const char *name, char *buf, int32_t bufLen) {
+  if (buf == NULL || bufLen <= 0) return;
+  buf[0] = 0;
+  if (name == NULL) return;
+
+  const char *p = strchr(name, TS_PATH_DELIMITER[0]);
+  (void)snprintf(buf, (size_t)bufLen, "%s", p == NULL ? name : p + 1);
+}
+
+// Builds the packed tag blob carried by every notify-object request. Create and drop share
+// it so a rollback re-creates the child table with exactly the tags the original create used.
+static int32_t mndStreamNotifyBuildTag(int64_t streamId, const char *streamName, int32_t schemaVer, STag **ppTag) {
+  char     tagName[STREAM_NOTIFY_NAME_LEN + 1] = {0};
+  SArray  *pTagVals = NULL;
+  int32_t  code = 0;
+
+  if (ppTag == NULL) return TSDB_CODE_INVALID_PARA;
+
+  mndStreamNotifyStreamTagName(streamName, tagName, sizeof(tagName));
+
+  if ((pTagVals = taosArrayInit(STREAM_NOTIFY_NUM_TAGS, sizeof(STagVal))) == NULL) {
+    code = terrno;
+    goto _OVER;
+  }
+
+  STagVal tagVal = {0};
+  tagVal.cid = 4;  // stream_name
+  tagVal.type = TSDB_DATA_TYPE_VARCHAR;
+  tagVal.nData = (int32_t)strlen(tagName);
+  tagVal.pData = tagName;
+  if (taosArrayPush(pTagVals, &tagVal) == NULL) {
+    code = terrno;
+    goto _OVER;
+  }
+
+  memset(&tagVal, 0, sizeof(tagVal));
+  tagVal.cid = 5;  // stream_id
+  tagVal.type = TSDB_DATA_TYPE_BIGINT;
+  tagVal.i64 = streamId;
+  if (taosArrayPush(pTagVals, &tagVal) == NULL) {
+    code = terrno;
+    goto _OVER;
+  }
+
+  code = tTagNew(pTagVals, (int8_t)schemaVer, false, ppTag);
+
+_OVER:
+  taosArrayDestroy(pTagVals);
+  return code;
+}
+
+static SVgObj *mndStreamAcquireNotifyVgroup(SMnode *pMnode, const SDbObj *pDb, const char *ctbName) {
+  char fullName[TSDB_TABLE_FNAME_LEN];
+  (void)snprintf(fullName, sizeof(fullName), "%s.%s", pDb->name, ctbName);
+  uint32_t hash = taosGetTbHashVal(fullName, strlen(fullName), pDb->cfg.hashMethod, pDb->cfg.hashPrefix,
+                                 pDb->cfg.hashSuffix);
+  void *pIter = NULL;
+  SVgObj *pVgroup = NULL;
+  while ((pIter = sdbFetch(pMnode->pSdb, SDB_VGROUP, pIter, (void **)&pVgroup)) != NULL) {
+    if (pVgroup->dbUid == pDb->uid && !pVgroup->isTsma && pVgroup->vgId > 0 &&
+        hash >= pVgroup->hashBegin && hash <= pVgroup->hashEnd) {
+      sdbCancelFetchByType(pMnode->pSdb, pIter, SDB_VGROUP);
+      return pVgroup;
+    }
+    sdbRelease(pMnode->pSdb, pVgroup);
+  }
+  return NULL;
+}
+
+static int32_t mndStreamNotifyPrepareCreate(SMnode *pMnode, STrans *pTrans, SCMCreateStreamReq *pCreate,
+                                            txn_id_t txnId, bool implicit, bool outputStbPending, bool *pStbCreated) {
+  int32_t    code = 0;
+  int32_t    lino = 0;
+  SDbObj    *pDb = NULL;
+  SVgObj    *pVgroup = NULL;
+  STag      *pTag = NULL;
+  int32_t    vgId = 0;
+  int64_t    stbUid = 0;
+  int32_t    stbVer = 0;
+  int32_t    stbColVer = 0;
+  char       stbFullName[TSDB_DB_FNAME_LEN] = {0};
+  char       ctbName[TSDB_TABLE_NAME_LEN] = {0};
+
+  if (pMnode == NULL || pTrans == NULL || pCreate == NULL) return TSDB_CODE_INVALID_PARA;
+  if (pCreate->notifyPersist == 0) return TSDB_CODE_SUCCESS;
+
+  pDb = mndAcquireDb(pMnode, pCreate->notifyDb);
+  if (pDb == NULL) {
+    code = TSDB_CODE_STREAM_NOTIFY_DB_INVALID;
+    mstError("stream:%s failed to acquire notify db:%s", pCreate->name, pCreate->notifyDb);
+    goto _OVER;
+  }
+  if (pDb->cfg.precision != TSDB_TIME_PRECISION_MICRO) {
+    code = TSDB_CODE_STREAM_NOTIFY_DB_INVALID;
+    mstError("stream:%s notify db:%s has precision:%d, expected microsecond", pCreate->name, pDb->name,
+             pDb->cfg.precision);
+    goto _OVER;
+  }
+
+  if (pCreate->streamDB != NULL) {
+    tstrncpy(pTrans->streamDb, pCreate->streamDB, sizeof(pTrans->streamDb));
+    tstrncpy(pTrans->notifyDb, pDb->name, sizeof(pTrans->notifyDb));
+    if (pTrans->conflict == TRN_CONFLICT_NOTHING) pTrans->conflict = TRN_CONFLICT_DB_INSIDE;
+    mstDebug("trans:%d protects stream db:%s and notify db:%s", pTrans->id, pTrans->streamDb, pTrans->notifyDb);
+  }
+
+  // The shared super table is created in this transaction when absent, so the child table
+  // can always reference it. Its action lands on the same vgroup and is appended first.
+  bool sameDbOutputPending = outputStbPending && pCreate->outDB != NULL && strcmp(pCreate->outDB, pDb->name) == 0;
+  code = mndStreamNotifyEnsureStb(pMnode, pTrans, pDb, implicit ? 0 : txnId, &stbUid, &stbVer, &stbColVer,
+                                 sameDbOutputPending, pStbCreated);
+  if (code != TSDB_CODE_SUCCESS) {
+    mstError("stream:%s failed to ensure notify super table in db:%s, code:%s", pCreate->name, pDb->name,
+             tstrerror(code));
+    goto _OVER;
+  }
+  pCreate->notifyDbUid = pDb->uid;
+  pCreate->notifyStbSuid = (uint64_t)stbUid;
+  pCreate->notifyStbSver = stbVer;
+  pCreate->notifyStbColVer = stbColVer;
+
+  code = mndStreamNotifyCtbName(pCreate->streamId, ctbName, sizeof(ctbName));
+  if (code != TSDB_CODE_SUCCESS) {
+    mstError("stream:%s failed to build notify child table name, streamId:%" PRId64, pCreate->name, pCreate->streamId);
+    goto _OVER;
+  }
+
+  pVgroup = mndStreamAcquireNotifyVgroup(pMnode, pDb, ctbName);
+  if (pVgroup == NULL) {
+    code = TSDB_CODE_MND_VGROUP_NOT_EXIST;
+    mstError("stream:%s notify child table:%s has no vgroup in db:%s", pCreate->name, ctbName, pDb->name);
+    goto _OVER;
+  }
+  vgId = pVgroup->vgId;
+
+  // FS 1.7: the child-table create must register its vgroup. When the super table already
+  // exists no CREATE_STB shadow op carries this vgroup, and mndCollectTxnVgroupIds derives
+  // participants from pTxn->pVgList only - without this the vnode never sees COMMIT.
+  code = implicit ? mndTxnAddStreamParticipant(pMnode, pTrans, txnId, pVgroup)
+                  : mndTxnAddVgId(pMnode, txnId, vgId);
+  if (code != TSDB_CODE_SUCCESS) {
+    mstError("stream:%s failed to register notify child table vgId:%d to txn:%" PRId64 ", code:%s", pCreate->name,
+             vgId, txnId, tstrerror(code));
+    goto _OVER;
+  }
+
+  code = mndStreamNotifyBuildTag(pCreate->streamId, pCreate->name, stbVer, &pTag);
+  if (code != TSDB_CODE_SUCCESS) {
+    mstError("stream:%s failed to build notify child table tags, code:%s", pCreate->name, tstrerror(code));
+    goto _OVER;
+  }
+  (void)snprintf(stbFullName, sizeof(stbFullName), "%s%s%s", pDb->name, TS_PATH_DELIMITER, STREAM_NOTIFY_STB_NAME);
+
+  const int64_t ctbUid = mndGenerateUid(ctbName, (int32_t)strlen(ctbName));
+
+  // Publish the identity on the request so the persisted stream object and every later
+  // writer derive the same objects instead of re-resolving them.
+  pCreate->notifyCtbUid = (uint64_t)ctbUid;
+  pCreate->notifyVgId = vgId;
+
+  SStreamNotifyObjectReq createReq = {0};
+  createReq.op = STREAM_NOTIFY_OP_CREATE;
+  createReq.txnId = (int64_t)txnId;
+  createReq.implicitTxn = implicit;
+  createReq.dbUid = pDb->uid;
+  createReq.type = TSDB_CHILD_TABLE;
+  createReq.ctbUid = ctbUid;
+  createReq.btime = taosGetTimestampMs();
+  createReq.stbUid = stbUid;
+  createReq.schemaVer = stbVer;
+  createReq.stbName = stbFullName;
+  createReq.ctbName = ctbName;
+  createReq.tagNum = STREAM_NOTIFY_NUM_TAGS;
+  createReq.pTag = (uint8_t *)pTag;
+  createReq.tagLen = pTag->len;
+
+  code = mndStreamNotifyAppendAction(pMnode, pTrans, &createReq, pVgroup, TRN_STAGE_REDO_ACTION);
+  if (code != TSDB_CODE_SUCCESS) {
+    mstError("stream:%s failed to append notify child table create action, code:%s", pCreate->name,
+             tstrerror(code));
+    goto _OVER;
+  }
+
+  if (implicit) goto _OVER;
+
+  // Undo is a conditional drop of the same identity: the vnode skips it unless the object
+  // still carries this uid, so a rollback can never remove a replacement object.
+  SStreamNotifyObjectReq dropReq = {0};
+  dropReq.op = STREAM_NOTIFY_OP_DROP;
+  dropReq.txnId = (int64_t)txnId;
+  dropReq.dbUid = pDb->uid;
+  dropReq.type = TSDB_CHILD_TABLE;
+  dropReq.ctbUid = ctbUid;
+  dropReq.stbUid = stbUid;
+  dropReq.schemaVer = stbVer;
+  dropReq.stbName = stbFullName;
+  dropReq.ctbName = ctbName;
+  dropReq.tagNum = STREAM_NOTIFY_NUM_TAGS;
+  dropReq.pTag = (uint8_t *)pTag;
+  dropReq.tagLen = pTag->len;
+
+  code = mndStreamNotifyAppendAction(pMnode, pTrans, &dropReq, pVgroup, TRN_STAGE_UNDO_ACTION);
+  if (code != TSDB_CODE_SUCCESS) {
+    mstError("stream:%s failed to append notify child table drop action, code:%s", pCreate->name, tstrerror(code));
+    goto _OVER;
+  }
+
+  mInfo("stream:%s txn:%" PRId64 " prepared notify objects: db:%s super table:%s child table:%s vgId:%d",
+        pCreate->name, txnId, pDb->name, stbFullName, ctbName, vgId);
+
+_OVER:
+  tTagFree(pTag);
+  if (pVgroup != NULL) mndReleaseVgroup(pMnode, pVgroup);
+  if (pDb != NULL) mndReleaseDb(pMnode, pDb);
+  return code;
+}
+
+int32_t mndStreamNotifyPrepareObjects(SMnode *pMnode, STrans *pTrans, SCMCreateStreamReq *pCreate, txn_id_t txnId,
+                                     bool outputStbPending, bool *pStbCreated) {
+  return mndStreamNotifyPrepareCreate(pMnode, pTrans, pCreate, txnId, false, outputStbPending, pStbCreated);
+}
+
+int32_t mndStreamNotifyBuildDeployTarget(SStreamObj *pStream, SStreamNotifyPersistTarget **ppTarget) {
+  int32_t code = TSDB_CODE_SUCCESS;
+
+  if (pStream == NULL || pStream->pCreate == NULL || ppTarget == NULL) return TSDB_CODE_INVALID_PARA;
+
+  // The slot is only disowned, never released: mnode builds runner deploys into one reused array,
+  // so an earlier build of this slot may already have been handed to the deploy queue, which keeps
+  // the pointer and encodes it into every heartbeat response. Freeing it here was a use after free.
+  if (*ppTarget != NULL) {
+    mstWarn("stream:%s notification deploy target slot is already occupied, dropping the stale "
+            "reference without releasing it",
+            pStream->name);
+    *ppTarget = NULL;
+  }
+  if (!pStream->pCreate->notifyPersist) return TSDB_CODE_SUCCESS;
+
+  SSchema cols[STREAM_NOTIFY_NUM_COLS];
+  SSchema tags[STREAM_NOTIFY_NUM_TAGS];
+  mndStreamNotifyBuildStbSchema(cols, tags);
+
+  char ctbName[TSDB_TABLE_NAME_LEN] = {0};
+  code = mndStreamNotifyCtbName(pStream->pCreate->streamId, ctbName, sizeof(ctbName));
+  if (code != TSDB_CODE_SUCCESS) {
+    mstError("stream:%s failed to build notify child table name, streamId:%" PRId64, pStream->name,
+             pStream->pCreate->streamId);
+    return code;
+  }
+
+  SStreamNotifyPersistTarget *pTarget = taosMemoryCalloc(1, sizeof(*pTarget));
+  if (pTarget == NULL) return TSDB_CODE_OUT_OF_MEMORY;
+
+  code = streamNotifyPersistTargetBuildDeploy(pStream->pCreate, ctbName, cols, STREAM_NOTIFY_NUM_COLS, pTarget);
+  if (code != TSDB_CODE_SUCCESS) {
+    mstError("stream:%s failed to build the notification deploy target, code:%s", pStream->name, tstrerror(code));
+    taosMemoryFree(pTarget);
+    return code;
+  }
+
+  *ppTarget = pTarget;
+  return code;
+}
+
+static int32_t mndStreamAppendDropUndeploy(const SStreamObj *pStream, SArray **ppBatch) {
+  if (*ppBatch == NULL) {
+    *ppBatch = taosArrayInit(4, sizeof(SStreamDropBatchEntry));
+    if (*ppBatch == NULL) {
+      mstError("stream:%s failed to allocate the deferred teardown batch", pStream->name);
+      return terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+    }
+  }
+
+  SStreamDropBatchEntry entry = {0};
+  entry.streamId = pStream->pCreate->streamId;
+  tstrncpy(entry.streamName, pStream->name, sizeof(entry.streamName));
+  if (taosArrayPush(*ppBatch, &entry) == NULL) {
+    mstError("stream:%s failed to append to the deferred teardown batch", pStream->name);
+    return terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t mndStreamDeferDropUndeploy(SMnode *pMnode, SStreamObj *pStream, SArray **ppBatch) {
+  if (pMnode == NULL || pStream == NULL || pStream->pCreate == NULL || ppBatch == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (!pStream->pCreate->notifyPersist) {
+    msmUndeployStream(pMnode, pStream->pCreate->streamId, pStream->pCreate->name);
+    return TSDB_CODE_SUCCESS;
+  }
+  return mndStreamAppendDropUndeploy(pStream, ppBatch);
+}
+
+int32_t mndStreamFlushDropUndeploy(STrans *pTrans, SArray **ppBatch) {
+  if (ppBatch == NULL) return TSDB_CODE_INVALID_PARA;
+  if (*ppBatch == NULL) return TSDB_CODE_SUCCESS;
+  if (pTrans == NULL) {
+    taosArrayDestroy(*ppBatch);
+    *ppBatch = NULL;
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  int32_t numOfStreams = (int32_t)taosArrayGetSize(*ppBatch);
+  int32_t paramLen = (int32_t)sizeof(SStreamDropBatchTransParam) + numOfStreams * (int32_t)sizeof(SStreamDropBatchEntry);
+  SStreamDropBatchTransParam *pParam = taosMemoryCalloc(1, paramLen);
+  if (pParam == NULL) {
+    taosArrayDestroy(*ppBatch);
+    *ppBatch = NULL;
+    return terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+  }
+  pParam->numOfStreams = numOfStreams;
+  memcpy(pParam->entries, taosArrayGet(*ppBatch, 0), numOfStreams * sizeof(SStreamDropBatchEntry));
+
+  taosArrayDestroy(*ppBatch);
+  *ppBatch = NULL;
+
+  // The transaction owns the parameter from here, so it must not be freed on this path.
+  mndTransSetCb(pTrans, 0, TRANS_STOP_FUNC_STREAM_DROP_BATCH, pParam, paramLen);
+  return TSDB_CODE_SUCCESS;
+}
 
 static void mndStreamBuildObj(SMnode *pMnode, SStreamObj *pObj, SCMCreateStreamReq *pCreate, SUserObj *pOperUser,
                               int32_t snodeId) {
@@ -893,9 +1500,13 @@ static int32_t mndStreamCreateOutTable(SMnode *pMnode, STrans *pTrans, const SCM
   createReq.ttl = TSDB_DEFAULT_TABLE_TTL;
   // batch-meta-txn (stream phase 2): inside a txn the output table must be created with
   // the txn marker, so vnodeProcessCreateTbReq writes it as META_TXN_PRE_CREATE - visible
-  // to this txn only, undone by ROLLBACK. flags stay as-is; the txn branch in vnodeSvr.c
-  // does not consult TD_CREATE_IF_NOT_EXISTS.
+  // to this txn only, undone by ROLLBACK.
   createReq.txnId = (int64_t)txnId;
+  if (txnId != 0 && pStream->notifyPersist) {
+    createReq.flags |= TD_CREATE_PRESERVE_TXN_TERM;
+    if (pStream->txnId == 0) createReq.flags |= TD_CREATE_SINGLE_TABLE_STATUS;
+    mstDebug("stream:%s preparing result table %s across coordinator terms", pStream->name, pStream->outTblName);
+  }
   createReq.commentLen = -1;
   createReq.name = taosStrdup(pStream->outTblName);
   if (createReq.name == NULL) {
@@ -1013,12 +1624,20 @@ static int32_t mndStreamCreateOutTable(SMnode *pMnode, STrans *pTrans, const SCM
     goto _OVER;
   }
 
+  if (txnId != 0 && pStream->notifyPersist && pStream->txnId == 0) {
+    code = mndTxnAddStreamParticipant(pMnode, pTrans, txnId, pVgroup);
+    goto _OVER;
+  }
+
   // Build undo action (drop table if transaction fails)
   SVDropTbReq dropReq = {0};
   dropReq.name = createReq.name;  // vnode metaCheckDropTableReq requires name
   dropReq.uid = createReq.uid;
   dropReq.igNotExists = 1;  // Ignore if table doesn't exist
   dropReq.isVirtual = 0;
+  dropReq.requireUidMatch = pStream->notifyPersist;
+  mDebug("stream:%s prepared output table undo, name:%s uid:%" PRId64 " requireUidMatch:%d", pStream->name,
+         dropReq.name, dropReq.uid, dropReq.requireUidMatch);
 
   SVDropTbBatchReq dropBatchReq = {0};
   dropBatchReq.nReqs = 1;
@@ -1294,6 +1913,41 @@ static int32_t mndStreamValidateCreate(SMnode *pMnode, SRpcMsg *pReq, SCMCreateS
                 tstrerror(code));
     }
     TSDB_CHECK_CODE(code, lino, _OVER);
+  }
+
+  if (pCreate->notifyPersist) {
+    // DS Sec.6.5: validate the notification target db (existence, precision, write
+    // privilege) before any object/transaction mutation, so a bad target can never
+    // leave a partially-created stream or a dangling notify sub-table.
+    if (pCreate->notifyDb == NULL || pCreate->notifyDb[0] == '\0') {
+      code = TSDB_CODE_STREAM_NOTIFY_DB_INVALID;
+      mstsError("user %s failed to create stream %s since notify db is missing or empty", pUser, pCreate->name);
+      TSDB_CHECK_CODE(code, lino, _OVER);
+    }
+    SDbObj *pNotifyDb = mndAcquireDb(pMnode, pCreate->notifyDb);
+    if (pNotifyDb == NULL) {
+      code = TSDB_CODE_MND_DB_NOT_EXIST;
+      mstsError("user %s failed to create stream %s since notify db %s does not exist", pUser, pCreate->name,
+                pCreate->notifyDb);
+      TSDB_CHECK_CODE(code, lino, _OVER);
+    }
+    code = mndCheckDbPrivilegeByName(pMnode, RPC_MSG_USER(pReq), RPC_MSG_TOKEN(pReq), MND_OPER_USE_DB,
+                                     pCreate->notifyDb, false);
+    if (code) {
+      if (code == TSDB_CODE_MND_NO_RIGHTS) code = TSDB_CODE_PAR_DB_USE_PERMISSION_DENIED;
+      mstsError("user %s failed to create stream %s since no use privilege on notify db %s since %s", pUser,
+                pCreate->name, pCreate->notifyDb, tstrerror(code));
+      mndReleaseDb(pMnode, pNotifyDb);
+      TSDB_CHECK_CODE(code, lino, _OVER);
+    }
+    if (pNotifyDb->cfg.precision != TSDB_TIME_PRECISION_MICRO) {
+      code = TSDB_CODE_STREAM_NOTIFY_DB_INVALID;
+      mstsError("user %s failed to create stream %s since notify db %s precision must be us", pUser, pCreate->name,
+                pCreate->notifyDb);
+      mndReleaseDb(pMnode, pNotifyDb);
+      TSDB_CHECK_CODE(code, lino, _OVER);
+    }
+    mndReleaseDb(pMnode, pNotifyDb);
   }
 
   int32_t streamNum = sdbGetSize(pMnode->pSdb, SDB_STREAM);
@@ -1626,11 +2280,12 @@ static int32_t mndStreamNormalizeAuthoritativeMetadata(SCMCreateStreamReq *pCrea
   return code;
 }
 
-static int32_t mndStreamQueueContinuation(SMnode *pMnode, const SRpcHandleInfo *pClientInfo, const void *pCreateReq,
-                                          int32_t createReqLen, const void *pMetaRsp, int32_t metaRspLen) {
+static int32_t mndStreamQueueContinuation(SMnode *pMnode, const SRpcHandleInfo *pClientInfo, int16_t origMsgType,
+                                          const void *pCreateReq, int32_t createReqLen, const void *pMetaRsp,
+                                          int32_t metaRspLen) {
   SStreamPreflightEntry *pEntry = NULL;
-  int32_t                code =
-      mndStreamCreateQueuedPreflight(pMnode, pClientInfo, pCreateReq, createReqLen, pMetaRsp, metaRspLen, &pEntry);
+  int32_t                code = mndStreamCreateQueuedPreflight(pMnode, pClientInfo, origMsgType, pCreateReq, createReqLen,
+                                                              pMetaRsp, metaRspLen, &pEntry);
   if (code != TSDB_CODE_SUCCESS) return code;
 
   SRpcMsg continuation = {
@@ -1769,6 +2424,7 @@ static int32_t mndStreamStartVnodePreflight(SMnode *pMnode, SRpcMsg *pReq, const
   }
   pEntry->pMnode = pMnode;
   pEntry->clientInfo = pReq->info;
+  pEntry->origMsgType = pReq->msgType;
   pEntry->state = STREAM_PREFLIGHT_PENDING;
   pEntry->createReqLen = pReq->contLen;
   pEntry->pCreateReq = taosMemoryMalloc(pReq->contLen);
@@ -1878,6 +2534,7 @@ int32_t mndDropStreamByDb(SMnode *pMnode, STrans *pTrans, SDbObj *pDb) {
   SSdb   *pSdb = pMnode->pSdb;
   void   *pIter = NULL;
   int32_t code = 0;
+  SArray *pDeferredUndeploy = NULL;
 
   while (1) {
     SStreamObj *pStream = NULL;
@@ -1887,27 +2544,24 @@ int32_t mndDropStreamByDb(SMnode *pMnode, STrans *pTrans, SDbObj *pDb) {
     // [FIX-198] streamDB may be NULL for legacy/corrupt stream objects persisted in sdb
     // before the required-field check was added. Tolerate it instead of crashing the mnode.
     if (pStream->pCreate->streamDB != NULL && 0 == strcmp(pStream->pCreate->streamDB, pDb->name)) {
-      mInfo("start to drop stream %s in db %s", pStream->pCreate->name, pDb->name);
-      
-      pStream->updateTime = taosGetTimestampMs();
-      
-      atomic_store_8(&pStream->userDropped, 1);
-      
-      MND_STREAM_SET_LAST_TS(STM_EVENT_DROP_STREAM, pStream->updateTime);
-      
-      msmUndeployStream(pMnode, pStream->pCreate->streamId, pStream->pCreate->name);
-      
-      // drop stream
-      code = mndStreamTransAppend(pStream, pTrans, SDB_STATUS_DROPPED);
-      if (code) {
-        mError("drop db trans:%d failed to append drop stream trans since %s", pTrans->id, tstrerror(code));
-        sdbRelease(pSdb, pStream);
-        sdbCancelFetch(pSdb, pIter);
-        TAOS_RETURN(code);
-      }
+      mDebug("trans:%d prepare stream:%s for drop db:%s", pTrans->id, pStream->name, pDb->name);
+      code = mndStreamAppendDropUndeploy(pStream, &pDeferredUndeploy);
+      if (code == 0) code = mndStreamTransAppend(pStream, pTrans, SDB_STATUS_DROPPED);
     }
 
     sdbRelease(pSdb, pStream);
+    if (code != 0) {
+      mError("trans:%d failed to prepare streams for drop db:%s since %s", pTrans->id, pDb->name, tstrerror(code));
+      sdbCancelFetchByType(pSdb, pIter, SDB_STREAM);
+      taosArrayDestroy(pDeferredUndeploy);
+      TAOS_RETURN(code);
+    }
+  }
+
+  code = mndStreamFlushDropUndeploy(pTrans, &pDeferredUndeploy);
+  if (code) {
+    mError("drop db trans:%d failed to defer stream undeploy since %s", pTrans->id, tstrerror(code));
+    TAOS_RETURN(code);
   }
 
   return 0;
@@ -2606,6 +3260,7 @@ static int32_t mndProcessDropStreamReq(SRpcMsg *pReq) {
   int32_t     code = 0;
   int32_t     notExistNum = 0;
   int64_t     lifecycleUpdateTime = 0;
+  SArray     *pDeferredUndeploy = NULL;
 
   SMDropStreamReq dropReq = {0};
   int64_t         tss = taosGetTimestampMs();
@@ -2794,13 +3449,18 @@ static int32_t mndProcessDropStreamReq(SRpcMsg *pReq) {
       }
       lifecycleUpdateTime = taosGetTimestampMs();
     } else {
-      pStream->updateTime = taosGetTimestampMs();
-      atomic_store_8(&pStream->userDropped, 1);
-      MND_STREAM_SET_LAST_TS(STM_EVENT_DROP_STREAM, pStream->updateTime);
-      msmUndeployStream(pMnode, streamId, pStream->pCreate->name);
+      code = mndStreamAppendDropUndeploy(pStream, &pDeferredUndeploy);
+      if (code) {
+        mstsError("stream:%s failed to defer undeploy since %s", streamName, tstrerror(code));
+        sdbRelease(pMnode->pSdb, pStream);
+        pStream = NULL;
+        mndTransDrop(pTrans);
+        pTrans = NULL;
+        goto _OVER;
+      }
+      mstsDebug("stream:%s queued batch undeploy for transaction %d", streamName, pTrans->id);
     }
 
-    // Append drop stream operation to the transaction
     code = mndStreamTransAppend(pStream, pTrans, SDB_STATUS_DROPPED);
     if (code) {
       mstsError("trans:%d, failed to append drop stream %s trans since %s", pTrans->id, streamName, tstrerror(code));
@@ -2809,7 +3469,15 @@ static int32_t mndProcessDropStreamReq(SRpcMsg *pReq) {
       goto _OVER;
     }
 
-    if (dropReq.count == 1) {
+    if (dropReq.count == 1 && pStream->pCreate->notifyPersist) {
+      code = mndStreamDeferDropUndeploy(pMnode, pStream, &pDeferredUndeploy);
+      if (code != TSDB_CODE_SUCCESS) {
+        mstsError("stream:%s failed to defer notification stream undeploy since %s", streamName, tstrerror(code));
+        sdbRelease(pMnode->pSdb, pStream);
+        pStream = NULL;
+        goto _OVER;
+      }
+    } else if (dropReq.count == 1) {
       SStreamLifecycleTransParam *pParam = taosMemoryCalloc(1, sizeof(*pParam));
       if (pParam == NULL) {
         code = terrno;
@@ -2827,6 +3495,19 @@ static int32_t mndProcessDropStreamReq(SRpcMsg *pReq) {
     pStream = NULL;
 
     mstsDebug("drop stream %s added to transaction", streamName);
+  }
+
+  // Terminate the deferred task deployments only after the drop commits; a rollback has to leave
+  // these streams running.
+  if (pTrans != NULL && dropReq.txnId == 0) {
+    code = mndStreamFlushDropUndeploy(pTrans, &pDeferredUndeploy);
+    if (code) {
+      mError("failed to defer stream undeploy since %s", tstrerror(code));
+      goto _OVER;
+    }
+  } else {
+    taosArrayDestroy(pDeferredUndeploy);
+    pDeferredUndeploy = NULL;
   }
 
   // Prepare and execute the transaction for all streams.
@@ -2892,6 +3573,7 @@ static int32_t mndProcessDropStreamReq(SRpcMsg *pReq) {
   }
 
 _OVER:
+  taosArrayDestroy(pDeferredUndeploy);
   if (pStream) {
     sdbRelease(pMnode->pSdb, pStream);
   }
@@ -2965,6 +3647,41 @@ static int32_t mndStreamTagPendingMarker(STrans *pTrans, txn_id_t txnId, const c
   return TSDB_CODE_SUCCESS;
 }
 
+typedef struct {
+  txn_id_t txnId;
+  int64_t  streamId;
+  int64_t  outStbUid;
+  int64_t  notifyStbUid;
+  char     streamName[TSDB_STREAM_FNAME_LEN];
+  char     outStbName[TSDB_TABLE_FNAME_LEN];
+  char     notifyStbName[TSDB_TABLE_FNAME_LEN];
+} SStreamCreateMarkerParam;
+
+void mndStreamCreateMarkerStopped(SMnode *pMnode, void *param, int32_t paramLen) {
+  if (param == NULL || paramLen != sizeof(SStreamCreateMarkerParam)) return;
+
+  const SStreamCreateMarkerParam *pParam = param;
+  SStreamObj *pStream = NULL;
+  (void)mndAcquireStream(pMnode, (char *)pParam->streamName, &pStream);
+  if (pStream != NULL) {
+    taosRLockLatch(&pStream->lock);
+    bool published = pStream->txnId == pParam->txnId && pStream->pCreate->streamId == pParam->streamId;
+    taosRUnLockLatch(&pStream->lock);
+    mndReleaseStream(pMnode, pStream);
+    if (published) return;
+  }
+
+  mndTxnRemoveShadowOp(pMnode, pParam->txnId, MND_SHADOW_OP_CREATE_STREAM, pParam->streamName, pParam->streamId);
+  if (pParam->outStbName[0] != 0) {
+    mndTxnRemoveShadowOp(pMnode, pParam->txnId, MND_SHADOW_OP_CREATE_STB, pParam->outStbName, pParam->outStbUid);
+  }
+  if (pParam->notifyStbName[0] != 0) {
+    mndTxnRemoveShadowOp(pMnode, pParam->txnId, MND_SHADOW_OP_CREATE_STB, pParam->notifyStbName, pParam->notifyStbUid);
+  }
+  mDebug("stream:%s txn:%" PRId64 " released shadow reservations after create marker rollback", pParam->streamName,
+         pParam->txnId);
+}
+
 /* Batch meta txn (phase 2): persist PRE_CREATE marker for a stream being created
  * in a transaction. Conflict detection and shadow-op registration happen here.
  * Returns 0 on success, error code otherwise. Caller wraps 0 -> ACTION_IN_PROGRESS. */
@@ -2973,6 +3690,7 @@ static int32_t mndMarkStreamTxnCreate(SMnode *pMnode, SRpcMsg *pReq, const SCMCr
   int32_t code = 0, lino = 0;
   STrans *pTrans = NULL;
   bool    stbShadowAdded = false, streamShadowAdded = false, syncStarted = false;
+  bool    notifyStbShadowAdded = false;
   char    outStbFName[TSDB_TABLE_FNAME_LEN] = {0};
   // Stack-local marker stream: zeroed, so its latch is 0 and never shared. It exists
   // only to carry the PRE_CREATE fields into mndStreamTransAppend (which R-latches it
@@ -3076,10 +3794,24 @@ static int32_t mndMarkStreamTxnCreate(SMnode *pMnode, SRpcMsg *pReq, const SCMCr
 
   // Existing or lazily-created output tables only need the stream marker write.
   if (pTrans == NULL) {
+    ETrnPolicy policy = pCreate->notifyPersist ? TRN_POLICY_ROLLBACK : TRN_POLICY_RETRY;
     TSDB_CHECK_NULL(
-        (pTrans = mndTransCreate(pMnode, TRN_POLICY_RETRY, TRN_CONFLICT_NOTHING, pReq, "mark-stream-precreate")), code,
+        (pTrans = mndTransCreate(pMnode, policy, TRN_CONFLICT_NOTHING, pReq, "mark-stream-precreate")), code,
         lino, _exit, terrno);
     mndTransSetChangeless(pTrans);
+  }
+
+  // Notification persistence (DS Sec.6.5): the notify super table and this stream's child
+  // table join the same transaction as the stream object, so COMMIT/ROLLBACK covers all of
+  // them. Runs before the name reservation and prepare so the participant set is complete.
+  if (pCreate->notifyPersist) {
+    code = mndStreamNotifyPrepareObjects(pMnode, pTrans, (SCMCreateStreamReq *)pCreate, txnId, outStbFName[0] != 0,
+                                         &notifyStbShadowAdded);
+    if (code != 0) {
+      mError("stream:%s txn:%" PRId64 " failed to prepare notify objects, %s", pCreate->name, txnId,
+             tstrerror(code));
+      goto _exit;
+    }
   }
 
   // Append the stream commit log, including the commit action required by form B.
@@ -3106,6 +3838,22 @@ static int32_t mndMarkStreamTxnCreate(SMnode *pMnode, SRpcMsg *pReq, const SCMCr
                            pDb->name, NULL, 0);
   if (code != 0) goto _exit;
   streamShadowAdded = true;
+
+  if (pCreate->notifyPersist) {
+    SStreamCreateMarkerParam *pParam = taosMemoryCalloc(1, sizeof(*pParam));
+    TSDB_CHECK_NULL(pParam, code, lino, _exit, terrno);
+    pParam->txnId = txnId;
+    pParam->streamId = pCreate->streamId;
+    pParam->outStbUid = pCreate->outStbUid;
+    pParam->notifyStbUid = pCreate->notifyStbSuid;
+    tstrncpy(pParam->streamName, pCreate->name, sizeof(pParam->streamName));
+    if (stbShadowAdded) tstrncpy(pParam->outStbName, outStbFName, sizeof(pParam->outStbName));
+    if (notifyStbShadowAdded) {
+      (void)snprintf(pParam->notifyStbName, sizeof(pParam->notifyStbName), "%s%s%s", pCreate->notifyDb,
+                     TS_PATH_DELIMITER, STREAM_NOTIFY_STB_NAME);
+    }
+    mndTransSetCb(pTrans, 0, TRANS_STOP_FUNC_STREAM_CREATE_MARKER, pParam, sizeof(*pParam));
+  }
 
   TAOS_CHECK_EXIT(mndTransPrepareWithSyncStatus(pMnode, pTrans, &syncStarted));
   mInfo("stream:%s txn:%" PRId64 " PRE_CREATE transaction prepared, streamId:%" PRId64, pCreate->name, txnId,
@@ -3134,6 +3882,12 @@ _exit:
     }
     if (stbShadowAdded) {
       mndTxnRemoveShadowOp(pMnode, txnId, MND_SHADOW_OP_CREATE_STB, outStbFName, pCreate->outStbUid);
+    }
+    if (notifyStbShadowAdded) {
+      char notifyStbFName[TSDB_TABLE_FNAME_LEN] = {0};
+      (void)snprintf(notifyStbFName, sizeof(notifyStbFName), "%s%s%s", pCreate->notifyDb, TS_PATH_DELIMITER,
+                     STREAM_NOTIFY_STB_NAME);
+      mndTxnRemoveShadowOp(pMnode, txnId, MND_SHADOW_OP_CREATE_STB, notifyStbFName, pCreate->notifyStbSuid);
     }
   }
   mndReleaseDb(pMnode, pDb);
@@ -3186,6 +3940,11 @@ static int32_t mndMarkStreamTxnDrop(SMnode *pMnode, SRpcMsg *pReq, SStreamObj *p
   // PRE_CREATE_DROP, and silently lose the DROP shadow op.
   TAOS_CHECK_EXIT(mndStreamTagPendingMarker(pTrans, txnId, pStream->pCreate->name));
   pTrans->originRpcType = TDMT_MND_DROP_STREAM;
+
+  if (pStream->pCreate->notifyPersist) {
+    markerStream.txnNotifyDropVgId = 0;
+    mstDebug("stream:%s txn:%" PRId64 " retains notification history on drop", pStream->name, txnId);
+  }
 
   // Encode and append marker.
   code = mndStreamTransAppend(&markerStream, pTrans, SDB_STATUS_READY);
@@ -3246,7 +4005,7 @@ static int32_t mndStreamDispatchNestedCreate(SRpcMsg *pReq, const SCMCreateStrea
     } else if (tSerializeSTableMetaRsp(pMeta, metaLen, &meta) != metaLen) {
       code = TSDB_CODE_INVALID_MSG;
     } else {
-      code = mndStreamQueueContinuation(pMnode, &pReq->info, pReq->pCont, pReq->contLen, pMeta, metaLen);
+      code = mndStreamQueueContinuation(pMnode, &pReq->info, pReq->msgType, pReq->pCont, pReq->contLen, pMeta, metaLen);
     }
     taosMemoryFree(pMeta);
     tFreeSTableMetaRsp(&meta);
@@ -3285,6 +4044,15 @@ static int32_t mndProcessCreateStreamReq(SRpcMsg *pReq) {
 
   const bool nested = BIT_FLAG_TEST_MASK(pCreate->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN);
   const bool flushOnOuterClose = BIT_FLAG_TEST_MASK(pCreate->addOptions, STREAM_OPTION_FLUSH_ON_OUTER_CLOSE);
+  // Notification persistence has its own request type: a peer that does not implement the feature
+  // must never see the enabling fields on the legacy type, and the new type must never be sent
+  // without them. DS Sec.6.2.
+  if ((pCreate->notifyPersist != 0) != (pReq->msgType == TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST)) {
+    code = TSDB_CODE_INVALID_MSG;
+    tFreeSCMCreateStreamReq(pCreate);
+    taosMemoryFree(pCreate);
+    return code;
+  }
   // batch-meta-txn (stream phase 2): nested-window streams are not supported inside a
   // transaction. Their creation goes through the async preflight queue (and may even be
   // deferred via mndStreamQueueContinuation), while a txn statement must complete within
@@ -3379,7 +4147,7 @@ static int32_t mndProcessCreateStreamContinuation(SRpcMsg *pReq) {
   if (code != TSDB_CODE_SUCCESS) goto _exit;
 
   SRpcMsg createReq = {
-      .msgType = TDMT_MND_CREATE_STREAM,
+      .msgType = pEntry->origMsgType != 0 ? pEntry->origMsgType : TDMT_MND_CREATE_STREAM,
       .info = pEntry->clientInfo,
   };
   code = mndProcessCreateStreamFinal(&createReq, pCreate);
@@ -3412,6 +4180,7 @@ static int32_t mndProcessCreateStreamFinal(SRpcMsg *pReq, SCMCreateStreamReq *pC
   uint64_t            streamId = 0;
   int64_t             tss = taosGetTimestampMs();
 
+  // Both the direct and nested preflight paths transfer ownership here.
   if ((code = grantCheck(TSDB_GRANT_STREAMS)) < 0) {
     goto _OVER;
   }
@@ -3585,18 +4354,30 @@ static int32_t mndProcessCreateStreamFinal(SRpcMsg *pReq, SCMCreateStreamReq *pC
   if (pTrans == NULL || code) {
     goto _OVER;
   }
+  if (pStream->pCreate->notifyPersist) {
+    // Notification DDL conflicts are deterministic. Retrying the same child-table identity cannot
+    // make progress, while rollback still removes any output-table actions already applied.
+    pTrans->policy = TRN_POLICY_ROLLBACK;
+  }
 
+  txn_id_t notifyTxnId = 0;
+  if (pStream->pCreate->notifyPersist) {
+    code = mndGenTxnId(pMnode, &notifyTxnId);
+    TSDB_CHECK_CODE(code, lino, _OVER);
+  }
+  bool outputStbPending = false;
   // create output table for stream if it doesn't exist
-  if (!pStream->pCreate->outStbExists) {
+  if (!pStream->pCreate->outStbExists && !pStream->pCreate->outTblExists) {
     if (TSDB_SUPER_TABLE == pStream->pCreate->outTblType) {
       // Create super table in mnode
       pStream->pCreate->outStbUid = mndGenerateUid(pStream->pCreate->outTblName, strlen(pStream->pCreate->outTblName));
       code = mndStreamCreateOutStb(pMnode, pTrans, pStream->pCreate, RPC_MSG_USER(pReq), 0);
       TSDB_CHECK_CODE(code, lino, _OVER);
+      outputStbPending = true;
       mstsInfo("stream:%s created output super table:%s", pStream->pCreate->name, pStream->pCreate->outTblName);
     } else if (TSDB_NORMAL_TABLE == pStream->pCreate->outTblType && pStream->pCreate->nodelayCreateSubtable) {
       // Create normal table in vnode
-      code = mndStreamCreateOutTable(pMnode, pTrans, pStream->pCreate, 0);
+      code = mndStreamCreateOutTable(pMnode, pTrans, pStream->pCreate, notifyTxnId);
       TSDB_CHECK_CODE(code, lino, _OVER);
       mstsInfo("stream:%s created output normal table:%s", pStream->pCreate->name, pStream->pCreate->outTblName);
     }
@@ -3604,6 +4385,24 @@ static int32_t mndProcessCreateStreamFinal(SRpcMsg *pReq, SCMCreateStreamReq *pC
     // Table exists, schema validation should have been done in client side
     mstsInfo("stream:%s output table:%s already exists, using existing table",
              pStream->pCreate->name, pStream->pCreate->outTblName);
+  }
+
+  // Notification persistence: the shared super table and this stream's child table join the same
+  // transaction as the stream object, so the COMMIT publishes all three and a ROLLBACK removes
+  // all three. It has to run before the stream object is encoded, because the identity it
+  // resolves is persisted with the stream and every later writer (deploy, drop) reads it there.
+  if (pStream->pCreate->notifyPersist) {
+    code = mndStreamNotifyPrepareCreate(pMnode, pTrans, pStream->pCreate, notifyTxnId, true, outputStbPending, NULL);
+    if (code != TSDB_CODE_SUCCESS) {
+      mstsError("stream:%s failed to prepare notify objects, %s", pStream->pCreate->name, tstrerror(code));
+      goto _OVER;
+    }
+    SStreamLifecycleTransParam *pParam = taosMemoryCalloc(1, sizeof(*pParam));
+    TSDB_CHECK_NULL(pParam, code, lino, _OVER, terrno);
+    pParam->streamId = streamId;
+    pParam->action = MND_STREAM_LIFECYCLE_CREATE;
+    tstrncpy(pParam->streamName, pStream->name, sizeof(pParam->streamName));
+    mndTransSetCb(pTrans, 0, TRANS_STOP_FUNC_STREAM_LIFECYCLE, pParam, sizeof(*pParam));
   }
 
   // add stream to trans
@@ -3629,9 +4428,10 @@ static int32_t mndProcessCreateStreamFinal(SRpcMsg *pReq, SCMCreateStreamReq *pC
                 pStream->pCreate->sql, strlen(pStream->pCreate->sql), duration, 0);
   }
 
-  MND_STREAM_SET_LAST_TS(STM_EVENT_CREATE_STREAM, taosGetTimestampMs());
-
-  (void)mstPostStreamCreate(streamId, pStream->pCreate->name);
+  if (!pStream->pCreate->notifyPersist) {
+    MND_STREAM_SET_LAST_TS(STM_EVENT_CREATE_STREAM, taosGetTimestampMs());
+    (void)mstPostStreamCreate(streamId, pStream->pCreate->name);
+  }
 
 _OVER:
 
@@ -3847,6 +4647,7 @@ int32_t mndInitStream(SMnode *pMnode) {
     atomic_store_8(&mndStreamPreflightStopping, 0);
     (void)taosThreadMutexUnlock(&mndStreamPreflightAdmissionMutex);
     mndSetMsgHandle(pMnode, TDMT_MND_CREATE_STREAM, mndProcessCreateStreamReq);
+    mndSetMsgHandle(pMnode, TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST, mndProcessCreateStreamReq);
     mndSetMsgHandle(pMnode, TDMT_MND_UNUSED1, mndProcessCreateStreamContinuation);
     mndSetMsgHandle(pMnode, TDMT_MND_START_STREAM, mndProcessStartStreamReq);
     mndSetMsgHandle(pMnode, TDMT_MND_STREAM_HEARTBEAT, mndProcessStreamHb);  
@@ -3858,6 +4659,10 @@ int32_t mndInitStream(SMnode *pMnode) {
   mndSetMsgHandle(pMnode, TDMT_MND_STOP_STREAM, mndProcessStopStreamReq);
   mndSetMsgHandle(pMnode, TDMT_MND_DROP_STREAM, mndProcessDropStreamReq);
   mndSetMsgHandle(pMnode, TDMT_MND_GET_STREAM_CREATE_SQL, mndProcessGetStreamCreateSqlReq);
+  // The notify-object create/drop actions are ordinary transaction actions, so their responses
+  // must reach the transaction that issued them. Without this registration the mnode drops the
+  // response ("not processed since no handler") and the transaction never leaves redoAction.
+  mndSetMsgHandle(pMnode, TDMT_VND_STREAM_NOTIFY_OBJECT_RSP, mndTransProcessRsp);
   
   mndAddShowRetrieveHandle(pMnode, TSDB_MGMT_TABLE_STREAMS, mndRetrieveStream);
   mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_STREAMS, mndCancelGetNextStream);

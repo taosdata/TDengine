@@ -54,6 +54,16 @@ Before creating a stream, users should carefully review the following key checkp
 
 In the stream status display (query the table information_schema.ins_streams), several detailed status indicators are listed. Examples include whether real-time computations are keeping up with progress, how many recalculations (and what ratio) have occurred, and any error messages. Users and administrators should monitor this information to determine whether stream processing is functioning normally, and use it as a basis for analysis and optimization.
 
+### Notification Persistence
+
+`NOTIFY_PERSIST` persists event notifications to a notification database and distinguishes rows with the `(ts, messageId)` composite key. When consuming notifications continuously, follow these principles:
+
+- Paged scans: page through rows ordered by `(ts, messageId)`; see [Notification Persistence](./01-syntax.md#notification-persistence) for the schema and syntax. The page cursor advances on `(ts, messageId)` within a single scan; never treat the previous round's maximum `ts` or composite key as a permanent consumption watermark.
+- Rescan late-arriving rows: rows may commit after the cursor has passed them, so periodically rescan overlapping time ranges and reconcile historical ranges still within retention; each new round restarts paging from the range start.
+- Deduplicate by row identity: deduplicate reads by `(streamId, ts, messageId)` and add the array index when processing event-by-event. Do not deduplicate by `(windowStart, groupId)`: OPEN and CLOSE of the same window are distinct events, IDLE/RESUME may lack that field, and recalculation produces new events.
+- Retention and authorization: the notification database may be shared with business data, sharing that database's storage, permission scope, and commit resources. Plan retention and control access to the target database accordingly; do not rely on a permanent `ts` cursor and do not assume notifications are never lost.
+- Only by stopping new notifications, waiting for all commits to finish, and rescanning a stable range before the data expires can you verify completeness against that range's final visible set; during continuous operation, what you get is repeatable-query capability.
+
 ### Stream Creation Example
 
 #### Filter Notifications by Condition {#notify-where}

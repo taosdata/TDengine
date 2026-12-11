@@ -1527,6 +1527,251 @@ TEST(StreamMsgTest, ResumeStreamReqCarriesTxnId) {
   tFreeMResumeStreamReq(&dst);
 }
 
+TEST(StreamMsgTest, NotifyPersistJsonRoundTrip) {
+  SCMCreateStreamReq src = {0};
+  src.triggerType = WINDOW_TYPE_INTERVAL;
+  src.notifyPersist = 1;
+  src.notifyDb = taosStrdup("0.stream_notifydb");
+  ASSERT_NE(nullptr, src.notifyDb);
+  src.notifyDbUid = 0x0102030405060708LL;
+  src.notifyStbSuid = 0x1112131415161718ULL;
+  src.notifyStbSver = 7;
+  src.notifyStbColVer = 11;
+  src.notifyCtbUid = 0x2122232425262728ULL;
+  src.notifyVgId = 9;
+  std::unique_ptr<SCMCreateStreamReq, CreateStreamReqCleanup> srcGuard(&src);
+
+  int32_t encoded = tSerializeSCMCreateStreamReq(nullptr, 0, &src);
+  ASSERT_GT(encoded, 0);
+  std::vector<uint8_t> bytes(encoded, 0);
+  ASSERT_EQ(encoded, tSerializeSCMCreateStreamReq(bytes.data(), encoded, &src));
+
+  SCMCreateStreamReq dst = {0};
+  std::unique_ptr<SCMCreateStreamReq, CreateStreamReqCleanup> dstGuard(&dst);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSCMCreateStreamReq(bytes.data(), encoded, &dst));
+  EXPECT_EQ(1, dst.notifyPersist);
+  ASSERT_NE(nullptr, dst.notifyDb);
+  EXPECT_STREQ("0.stream_notifydb", dst.notifyDb);
+  EXPECT_EQ(src.notifyDbUid, dst.notifyDbUid);
+  EXPECT_EQ(src.notifyStbSuid, dst.notifyStbSuid);
+  EXPECT_EQ(src.notifyStbSver, dst.notifyStbSver);
+  EXPECT_EQ(src.notifyStbColVer, dst.notifyStbColVer);
+  EXPECT_EQ(src.notifyCtbUid, dst.notifyCtbUid);
+  EXPECT_EQ(src.notifyVgId, dst.notifyVgId);
+
+  // a request written before the feature existed carries none of the new keys and must stay disabled
+  char*   json = nullptr;
+  int32_t jsonLen = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, scmCreateStreamReqToJson(&src, false, &json, &jsonLen));
+  std::unique_ptr<char, TaosMemoryCleanup>       jsonGuard(json);
+  std::unique_ptr<SJson, decltype(&tjsonDelete)> rootGuard(tjsonParse(json), tjsonDelete);
+  SJson*                                         root = rootGuard.get();
+  ASSERT_NE(nullptr, root);
+  tjsonDeleteItemFromObject(root, "notifyPersist");
+  tjsonDeleteItemFromObject(root, "notifyDb");
+  tjsonDeleteItemFromObject(root, "notifyDbUid");
+  tjsonDeleteItemFromObject(root, "notifyStbSuid");
+  tjsonDeleteItemFromObject(root, "notifyStbSver");
+  tjsonDeleteItemFromObject(root, "notifyStbColVer");
+  tjsonDeleteItemFromObject(root, "notifyCtbUid");
+  tjsonDeleteItemFromObject(root, "notifyVgId");
+  SCMCreateStreamReq legacy = {0};
+  std::unique_ptr<SCMCreateStreamReq, CreateStreamReqCleanup> legacyGuard(&legacy);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, jsonToSCMCreateStreamReq(root, &legacy));
+  EXPECT_EQ(0, legacy.notifyPersist);
+  EXPECT_EQ(nullptr, legacy.notifyDb);
+  EXPECT_EQ(0, legacy.notifyDbUid);
+}
+
+TEST(StreamMsgTest, NotifyPersistIdentityStages) {
+  SStreamNotifyPersistTarget target = {0};
+  target.config.dbFName = taosStrdup("0.stream_notifydb");
+  ASSERT_NE(nullptr, target.config.dbFName);
+
+  // a disabled target must not carry a sink
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, streamNotifyPersistTargetValidate(&target, false));
+
+  target.config.enabled = 1;
+  EXPECT_EQ(TSDB_CODE_SUCCESS, streamNotifyPersistTargetValidate(&target, false));
+  // creation tolerates unassigned identities, save/deploy and recovery do not
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, streamNotifyPersistTargetValidate(&target, true));
+
+  SSchema         cols[2] = {};
+  SSchemaWrapper  wrapper = {0};
+  wrapper.nCols = 2;
+  wrapper.version = 3;
+  wrapper.pSchema = cols;
+  target.dbUid = 5;
+  target.stbUid = 6;
+  target.ctbUid = 7;
+  target.schemaVersion = 3;
+  target.pSchema = &wrapper;
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, streamNotifyPersistTargetValidate(&target, true));
+
+  // a target without a vgroup cannot be routed, so it is not a usable identity either
+  target.vgId = 2;
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, streamNotifyPersistTargetValidate(&target, true));
+  tstrncpy(target.ctbName, "stream_notifications_7", sizeof(target.ctbName));
+  EXPECT_EQ(TSDB_CODE_SUCCESS, streamNotifyPersistTargetValidate(&target, true));
+
+  target.pSchema = nullptr;
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, streamNotifyPersistTargetValidate(&target, true));
+  target.pSchema = &wrapper;
+  target.schemaVersion = 0;
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, streamNotifyPersistTargetValidate(&target, true));
+  target.schemaVersion = 3;
+
+  target.ctbName[0] = '\0';
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, streamNotifyPersistTargetValidate(&target, true));
+  tstrncpy(target.ctbName, "stream_notifications_7", sizeof(target.ctbName));
+
+  target.vgId = 0;
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, streamNotifyPersistTargetValidate(&target, true));
+  target.vgId = 2;
+
+  taosMemoryFree(target.config.dbFName);
+  target.config.dbFName = nullptr;
+  EXPECT_EQ(TSDB_CODE_STREAM_NOTIFY_DB_INVALID, streamNotifyPersistTargetValidate(&target, false));
+  target.config.dbFName = taosStrdup("0.stream_notifydb");
+  ASSERT_NE(nullptr, target.config.dbFName);
+
+  target.pSchema = nullptr;
+  streamNotifyPersistTargetClear(&target);
+}
+
+TEST(StreamMsgTest, NotifyPersistCloneFailure) {
+  SStreamNotifyPersistTarget src = {0};
+  src.config.enabled = 1;
+  src.config.dbFName = taosStrdup("0.stream_notifydb");
+  ASSERT_NE(nullptr, src.config.dbFName);
+  src.dbUid = 5;
+  src.stbUid = 6;
+  src.ctbUid = 7;
+  src.schemaVersion = 3;
+  src.vgId = 2;
+  tstrncpy(src.ctbName, "stream_notifications_7", sizeof(src.ctbName));
+
+  SSchemaWrapper wrapper = {0};
+  wrapper.nCols = 1;
+  wrapper.version = 3;
+  wrapper.pSchema = nullptr;  // not clonable
+  src.pSchema = &wrapper;
+
+  SStreamNotifyPersistTarget dst = {0};
+  dst.config.dbFName = taosStrdup("0.stale");
+  ASSERT_NE(nullptr, dst.config.dbFName);
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, streamNotifyPersistTargetClone(&src, &dst));
+  // a failed clone must leave an empty target behind, not a partially copied one
+  EXPECT_EQ(nullptr, dst.config.dbFName);
+  EXPECT_EQ(nullptr, dst.pSchema);
+  EXPECT_EQ(0, dst.dbUid);
+
+  SSchema cols[1] = {};
+  wrapper.pSchema = cols;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, streamNotifyPersistTargetClone(&src, &dst));
+  ASSERT_NE(nullptr, dst.config.dbFName);
+  EXPECT_STREQ("0.stream_notifydb", dst.config.dbFName);
+  EXPECT_NE(src.config.dbFName, dst.config.dbFName);
+  EXPECT_NE(src.pSchema, dst.pSchema);
+  ASSERT_NE(nullptr, dst.pSchema);
+  EXPECT_EQ(1, dst.pSchema->nCols);
+  EXPECT_EQ(6, dst.stbUid);
+  EXPECT_EQ(2, dst.vgId);
+  EXPECT_STREQ("stream_notifications_7", dst.ctbName);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, streamNotifyPersistTargetValidate(&dst, true));
+
+  streamNotifyPersistTargetClear(&dst);
+  EXPECT_EQ(nullptr, dst.config.dbFName);
+  EXPECT_EQ(nullptr, dst.pSchema);
+
+  taosMemoryFree(src.config.dbFName);
+}
+
+TEST(StreamMsgTest, NotifyPersistDeployTargetFromCreateRequest) {
+  SCMCreateStreamReq create = {0};
+  create.notifyPersist = 1;
+  create.notifyDb = taosStrdup("0.stream_notifydb");
+  ASSERT_NE(nullptr, create.notifyDb);
+  create.notifyDbUid = 11;
+  create.notifyStbSuid = 12;
+  create.notifyStbSver = 4;
+  create.notifyStbColVer = 8;
+  create.notifyCtbUid = 13;
+  create.notifyVgId = 17;
+
+  SSchema cols[3] = {};
+  cols[0].type = TSDB_DATA_TYPE_TIMESTAMP;
+  cols[0].bytes = (int32_t)sizeof(int64_t);
+  cols[0].colId = PRIMARYKEY_TIMESTAMP_COL_ID;
+  tstrncpy(cols[0].name, "ts", TSDB_COL_NAME_LEN);
+  cols[1].type = TSDB_DATA_TYPE_VARCHAR;
+  cols[1].bytes = 38;
+  cols[1].colId = 2;
+  cols[1].flags = COL_IS_KEY;
+  tstrncpy(cols[1].name, "messageId", TSDB_COL_NAME_LEN);
+  cols[2].type = TSDB_DATA_TYPE_BINARY;
+  cols[2].bytes = 32770;
+  cols[2].colId = 3;
+  tstrncpy(cols[2].name, "msg", TSDB_COL_NAME_LEN);
+
+  SStreamNotifyPersistTarget target = {0};
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            streamNotifyPersistTargetBuildDeploy(&create, "stream_notifications_d", cols, 3, &target));
+  EXPECT_EQ(1, target.config.enabled);
+  ASSERT_NE(nullptr, target.config.dbFName);
+  EXPECT_STREQ("0.stream_notifydb", target.config.dbFName);
+  EXPECT_NE(create.notifyDb, target.config.dbFName);
+  EXPECT_EQ(11, target.dbUid);
+  EXPECT_EQ(12, target.stbUid);
+  EXPECT_EQ(8, target.schemaVersion);
+  EXPECT_EQ(13, target.ctbUid);
+  EXPECT_EQ(17, target.vgId);
+  EXPECT_STREQ("stream_notifications_d", target.ctbName);
+  ASSERT_NE(nullptr, target.pSchema);
+  EXPECT_EQ(3, target.pSchema->nCols);
+  EXPECT_EQ(8, target.pSchema->version);
+  EXPECT_NE(cols, target.pSchema->pSchema);
+  EXPECT_EQ(COL_IS_KEY, target.pSchema->pSchema[1].flags);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, streamNotifyPersistTargetValidate(&target, true));
+  streamNotifyPersistTargetClear(&target);
+  create.notifyStbColVer = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            streamNotifyPersistTargetBuildDeploy(&create, "stream_notifications_d", cols, 3, &target));
+  EXPECT_EQ(4, target.schemaVersion);
+  streamNotifyPersistTargetClear(&target);
+
+  // the feature being off builds no sink at all
+  SCMCreateStreamReq                off = {0};
+  SStreamNotifyPersistTarget        none = {0};
+  EXPECT_EQ(TSDB_CODE_SUCCESS, streamNotifyPersistTargetBuildDeploy(&off, "stream_notifications_d", cols, 3, &none));
+  EXPECT_EQ(nullptr, none.config.dbFName);
+  EXPECT_EQ(nullptr, none.pSchema);
+  EXPECT_EQ(0, none.stbUid);
+
+  // enabled without the identity mnode assigns can never persist, so it must be refused
+  SCMCreateStreamReq         missing = {0};
+  missing.notifyPersist = 1;
+  missing.notifyDb = taosStrdup("0.stream_notifydb");
+  ASSERT_NE(nullptr, missing.notifyDb);
+  SStreamNotifyPersistTarget broken = {0};
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA,
+            streamNotifyPersistTargetBuildDeploy(&missing, "stream_notifications_d", cols, 3, &broken));
+  EXPECT_EQ(nullptr, broken.config.dbFName);
+  EXPECT_EQ(nullptr, broken.pSchema);
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, streamNotifyPersistTargetBuildDeploy(&create, nullptr, cols, 3, &broken));
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA,
+            streamNotifyPersistTargetBuildDeploy(&create, "stream_notifications_d", nullptr, 3, &broken));
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, streamNotifyPersistTargetBuildDeploy(&create, "stream_notifications_d", cols, 0,
+                                                                        &broken));
+  // an identity without a vgroup cannot be routed, so it is refused like any other half identity
+  create.notifyVgId = 0;
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA,
+            streamNotifyPersistTargetBuildDeploy(&create, "stream_notifications_d", cols, 3, &broken));
+  create.notifyVgId = 17;
+
+  taosMemoryFree(missing.notifyDb);
+  taosMemoryFree(create.notifyDb);
+}
 TEST(StreamMsgTest, CreateRequestRejectsExplicitInvalidCharset) {
   SCMCreateStreamReq src = {0};
   src.triggerType = WINDOW_TYPE_INTERVAL;

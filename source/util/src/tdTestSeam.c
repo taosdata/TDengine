@@ -58,6 +58,9 @@ void *gTdSeam_metaTagFilterCachesClearAll = NULL;
 void *gTdSeam_metaTagFilterCachesClearSuid = NULL;
 void *gTdSeam_metaRLock = NULL;
 void *gTdSeam_metaULock = NULL;
+void *gTdSeam_metaGetNameIdxUid = NULL;
+void *gTdSeam_metaCreateTable2 = NULL;
+void *gTdSeam_metaTxnIdxUpsert = NULL;
 
 void *gTdSeam_vnodeAsync = NULL;
 
@@ -83,6 +86,7 @@ void *gTdSeam_qNeedReset = NULL;
 void *gTdSeam_qResetTableScan = NULL;
 void *gTdSeam_qFinishReaderGroupRead = NULL;
 void *gTdSeam_qSetTaskId = NULL;
+void *gTdSeam_asyncSendMsgToServer = NULL;
 void *gTdSeam_qEnableReaderGroupOutput = NULL;
 void *gTdSeam_qUpdateOperatorParam = NULL;
 void *gTdSeam_qSetStreamGen = NULL;

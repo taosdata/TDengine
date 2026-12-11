@@ -40,6 +40,9 @@ int32_t streamHbBuildRequestMsg(SStreamHbMsg *pMsg, bool *skipHb);
 void    streamHbStart(void *param, void *tmrId);
 int32_t stmAddMgmtReq(int64_t streamId, SArray **ppReq, int32_t idx);
 int32_t smUndeployTask(SStreamTaskUndeploy *pUndeploy, bool rmFromVg);
+int32_t smOpenTaskNotifyPersist(SStreamTask *pTask, const SStreamNotifyPersistTarget *pTarget,
+                                const char *streamName);
+int32_t smCloseTaskNotifyPersist(SStreamTask *pTask, bool dropCommitted);
 int32_t stmHbAddStreamStatus(SStreamHbMsg *pMsg, SStreamInfo *pStream, int64_t streamId, bool reportPeriod,
                              int32_t *pollError = nullptr);
 }
@@ -50,9 +53,12 @@ constexpr int64_t kStreamId = 0x1234;
 constexpr int64_t kTaskId = 0x5678;
 constexpr int64_t kSeriousId = 7;
 constexpr int32_t kNodeId = 3;
+constexpr int32_t NOTIFY_TEST_NUM_COLS = 3;
 
 int32_t gDeployCalls = 0;
 int32_t gUndeployCalls = 0;
+int32_t gNotifyCloseCalls = 0;
+int32_t gUnpublishedCleanupFlag = -1;
 int32_t gDeployFailureCode = TSDB_CODE_STREAM_TIMEZONE_LOAD_FAILED;
 bool    gSecondDeploySucceeds = false;
 bool    gIncludeDiagnostic = true;
@@ -75,6 +81,12 @@ int32_t deployTriggerWithStatistics(SStreamTriggerTask *pTask, SStreamTriggerDep
   pTask->task.status = STREAM_STATUS_INIT;
   pTask->task.flags |= STREAM_FLAG_REF_EXT_SOURCE;
   return streamTaskStatsInit(&pTask->task, &pTask->pStats);
+}
+
+int32_t deployBareTrigger(SStreamTriggerTask *pTask, SStreamTriggerDeployMsg *) {
+  ++gDeployCalls;
+  pTask->task.status = STREAM_STATUS_INIT;
+  return TSDB_CODE_SUCCESS;
 }
 
 int32_t deferTriggerUndeploy(SStreamTriggerTask **ppTask, bool) {
@@ -104,6 +116,11 @@ int32_t undeployTriggerForLifecycleTest(SStreamTriggerTask **ppTask, bool) {
   if ((*ppTask)->task.undeployCb != nullptr) {
     (*ppTask)->task.undeployCb(ppTask);
   }
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t inspectUnpublishedTrigger(SStreamTriggerTask **ppTask, bool) {
+  gUnpublishedCleanupFlag = (*ppTask)->task.undeployMsg.doCleanup;
   return TSDB_CODE_SUCCESS;
 }
 
@@ -288,6 +305,146 @@ TEST_F(StreamMgmtLifecycleTest, OtherDeployFailureUsesExistingRemovalPath) {
   EXPECT_EQ(taosArrayGetSize(heartbeat.pStreamStatus), 0);
   tCleanupStreamHbMsg(&heartbeat, true);
   ReleaseStream(pStream);
+}
+
+TEST_F(StreamMgmtLifecycleTest, UnpublishedTaskRollbackDoesNotDeleteCheckpoint) {
+  gDeployFailureCode = TSDB_CODE_INTERNAL_ERROR;
+  gIncludeDiagnostic = false;
+  gUnpublishedCleanupFlag = -1;
+  stub_.set(stTriggerTaskUndeploy, inspectUnpublishedTrigger);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, TryDeployTrigger());
+  EXPECT_EQ(0, gUnpublishedCleanupFlag);
+  stub_.set(stTriggerTaskUndeploy, undeployTriggerForLifecycleTest);
+}
+
+TEST_F(StreamMgmtLifecycleTest, NotifySinkFailureRollsBackTheDeployedTask) {
+  stub_.set(stTriggerTaskDeploy, deployBareTrigger);
+
+  SStreamNotifyPersistTarget target = {};
+  target.config.enabled = 1;
+  target.config.dbFName = taosStrdup("0.notify_db");
+  ASSERT_NE(nullptr, target.config.dbFName);
+  target.dbUid = 800;
+  target.stbUid = 1;
+  target.schemaVersion = 1;
+  target.ctbUid = 2;
+  target.vgId = 0;
+
+  SStmTaskDeploy trigger = {};
+  trigger.task.type = STREAM_TRIGGER_TASK;
+  trigger.task.streamId = kStreamId;
+  trigger.task.taskId = kTaskId;
+  trigger.task.seriousId = kSeriousId;
+  trigger.task.nodeId = kNodeId;
+  trigger.pNotifyTarget = &target;
+
+  SStmStreamDeploy deploy = {};
+  deploy.streamId = kStreamId;
+  deploy.triggerTask = &trigger;
+  ASSERT_EQ(smDeployTasks(&deploy), TSDB_CODE_SUCCESS);
+
+  SStreamInfo *pStream = AcquireStream();
+  ASSERT_NE(nullptr, pStream);
+  EXPECT_EQ(TD_DLIST_NELES(pStream->triggerList), 0);
+  EXPECT_EQ(pStream->taskNum, 0);
+  EXPECT_EQ(taosHashGetSize(gStreamMgmt.taskMap), 0);
+  EXPECT_EQ(gUndeployCalls, 1);
+  ReleaseStream(pStream);
+
+  taosMemoryFree(target.config.dbFName);
+}
+
+TEST_F(StreamMgmtLifecycleTest, NotifyCloseTimeoutKeepsTheTaskReachableForRetry) {
+  stub_.set(stTriggerTaskDeploy, deployBareTrigger);
+  DeployTrigger();
+
+  void               *taskAddr = nullptr;
+  SStreamTriggerTask *pTrigger = AcquireTrigger(&taskAddr);
+  ASSERT_NE(nullptr, pTrigger);
+  SStreamTaskUndeploy undeploy = {};
+  undeploy.task = pTrigger->task;
+  undeploy.undeployMsg.doCleanup = true;
+  streamReleaseTask(taskAddr);
+
+  {
+    Stub timeout;
+    timeout.set(smCloseTaskNotifyPersist, +[](SStreamTask *, bool) -> int32_t {
+      return TSDB_CODE_TIMEOUT_ERROR;
+    });
+    EXPECT_EQ(TSDB_CODE_TIMEOUT_ERROR, smUndeployTask(&undeploy, false));
+  }
+
+  EXPECT_EQ(1, taosHashGetSize(gStreamMgmt.taskMap));
+  pTrigger = AcquireTrigger(&taskAddr);
+  ASSERT_NE(nullptr, pTrigger);
+  EXPECT_EQ(0, pTrigger->task.deployed);
+  streamReleaseTask(taskAddr);
+  EXPECT_EQ(0, gUndeployCalls);
+
+  EXPECT_EQ(TSDB_CODE_SUCCESS, smUndeployTask(&undeploy, false));
+  EXPECT_EQ(0, taosHashGetSize(gStreamMgmt.taskMap));
+  EXPECT_EQ(1, gUndeployCalls);
+}
+
+TEST_F(StreamMgmtLifecycleTest, UndeployDoesNotCloseNotifySinkBeforeEntryLock) {
+  stub_.set(stTriggerTaskDeploy, deployBareTrigger);
+  stub_.reset(stTriggerTaskUndeploy);
+  DeployTrigger();
+
+  void               *taskAddr = nullptr;
+  SStreamTriggerTask *pTrigger = AcquireTrigger(&taskAddr);
+  ASSERT_NE(nullptr, pTrigger);
+  SStreamTaskUndeploy undeploy = {};
+  undeploy.task = pTrigger->task;
+  undeploy.undeployMsg.doCleanup = true;
+  pTrigger->task.persistNotify = reinterpret_cast<SStreamNotifyPersistContext *>(static_cast<uintptr_t>(1));
+
+  {
+    Stub close;
+    gNotifyCloseCalls = 0;
+    close.set(streamNotifyPersistClose, +[](SStreamNotifyPersistContext **, bool) -> int32_t {
+      ++gNotifyCloseCalls;
+      return TSDB_CODE_TIMEOUT_ERROR;
+    });
+    EXPECT_EQ(TSDB_CODE_SUCCESS, smUndeployTask(&undeploy, false));
+    EXPECT_EQ(0, gNotifyCloseCalls);
+    EXPECT_NE(nullptr, pTrigger->task.undeployCb);
+    EXPECT_EQ(1, pTrigger->task.undeployMsg.doCleanup);
+  }
+
+  pTrigger->task.persistNotify = nullptr;
+  pTrigger->task.undeployMsg.doCleanup = false;
+  streamReleaseTask(taskAddr);
+  EXPECT_EQ(0, taosHashGetSize(gStreamMgmt.taskMap));
+
+  stub_.set(stTriggerTaskUndeploy, undeployTriggerForLifecycleTest);
+}
+
+TEST_F(StreamMgmtLifecycleTest, BusyRunnerUndeployDefersDestructionToReader) {
+  SStreamRunnerTask runner = {};
+  runner.task.type = STREAM_RUNNER_TASK;
+  runner.task.streamId = kStreamId;
+  runner.task.taskId = kTaskId;
+  const int64_t key[] = {kStreamId, kTaskId};
+  SStreamTask *task = &runner.task;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosHashPut(gStreamMgmt.taskMap, key, sizeof(key), &task, sizeof(task)));
+  void *reader = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, streamAcquireTask(kStreamId, kTaskId, &task, &reader));
+
+  SStreamTaskUndeploy undeploy = {};
+  undeploy.task = runner.task;
+  auto removed = std::async(std::launch::async, [&] { return smUndeployTask(&undeploy, false); });
+  const auto status = removed.wait_for(std::chrono::seconds(2));
+  EXPECT_EQ(std::future_status::ready, status);
+  if (status == std::future_status::ready) {
+    EXPECT_EQ(TSDB_CODE_SUCCESS, removed.get());
+    EXPECT_TRUE(taosHasRWWFlag(&runner.task.entryLock));
+    SStreamTask *newTask = nullptr;
+    void *newReader = nullptr;
+    EXPECT_EQ(TSDB_CODE_STREAM_TASK_NOT_EXIST, streamAcquireTask(kStreamId, kTaskId, &newTask, &newReader));
+  }
+  streamReleaseTask(reader);
+  EXPECT_EQ(0, taosHashGetSize(gStreamMgmt.taskMap));
 }
 
 TEST_F(StreamMgmtLifecycleTest, RedeployReplacesRetainedTimezoneFailure) {
@@ -1737,6 +1894,158 @@ TEST_F(StreamMgmtLifecycleTest, HeartbeatSkipsDeployingOwnerAndReportsOtherGroup
   tCleanupStreamHbMsg(&blockedHeartbeat, true);
   tCleanupStreamHbMsg(&readyHeartbeat, true);
   ReleaseStream(pReady);
+}
+
+
+// The deploy path only ever hands the task a sink when mnode assigned a complete identity. A task
+// without one must deploy unchanged: the feature is per stream, so an unrelated stream cannot be
+// made to depend on it.
+TEST(StreamMgmtNotifySinkTest, TaskWithoutPersistTargetStaysBare) {
+  SStreamTask task = {};
+  EXPECT_EQ(TSDB_CODE_SUCCESS, smOpenTaskNotifyPersist(&task, nullptr, "0.db.s1"));
+  EXPECT_EQ(nullptr, task.persistNotify);
+  EXPECT_EQ(nullptr, task.notifySubmit);
+
+  SStreamNotifyPersistTarget disabled = {};
+  disabled.config.enabled = 0;
+  EXPECT_EQ(TSDB_CODE_SUCCESS, smOpenTaskNotifyPersist(&task, &disabled, "0.db.s1"));
+  EXPECT_EQ(nullptr, task.persistNotify);
+  EXPECT_EQ(nullptr, task.notifySubmit);
+}
+
+// A half-assigned identity is a defect in the deploy record, not a reason to run without a sink:
+// running would silently drop every notification the stream promises to persist.
+TEST(StreamMgmtNotifySinkTest, IncompleteTargetRefusesTheOpen) {
+  SStreamNotifyPersistTarget target = {};
+  target.config.enabled = 1;
+  target.config.dbFName = taosStrdup("0.notify_db");
+  ASSERT_NE(nullptr, target.config.dbFName);
+  target.dbUid = 800;
+  target.stbUid = 1;
+  target.schemaVersion = 4;
+  target.ctbUid = 2;
+  target.vgId = 0;  // never assigned
+  tstrncpy(target.ctbName, "stream_notifications_2a", sizeof(target.ctbName));
+
+  SStreamTask task = {};
+  EXPECT_NE(TSDB_CODE_SUCCESS, smOpenTaskNotifyPersist(&task, &target, "0.db.s1"));
+  EXPECT_EQ(nullptr, task.persistNotify);
+  EXPECT_EQ(nullptr, task.notifySubmit);
+
+  taosMemoryFree(target.config.dbFName);
+}
+
+// Open wires the sink into the task and close takes both handles back. The pair is what keeps the
+// lifecycle honest: a task that keeps one after the other is gone writes through a freed schema.
+TEST(StreamMgmtNotifySinkTest, OpenWiresTheSinkAndCloseReleasesBothHandles) {
+  SSchema cols[NOTIFY_TEST_NUM_COLS] = {};
+  cols[0].type = TSDB_DATA_TYPE_TIMESTAMP;
+  cols[0].bytes = (int32_t)sizeof(int64_t);
+  cols[0].colId = PRIMARYKEY_TIMESTAMP_COL_ID;
+  tstrncpy(cols[0].name, "ts", sizeof(cols[0].name));
+  cols[1].type = TSDB_DATA_TYPE_VARCHAR;
+  cols[1].bytes = 38;
+  cols[1].colId = 2;
+  cols[1].flags = COL_IS_KEY;
+  tstrncpy(cols[1].name, "messageId", sizeof(cols[1].name));
+  cols[2].type = TSDB_DATA_TYPE_BINARY;
+  cols[2].bytes = 32770;
+  cols[2].colId = 3;
+  tstrncpy(cols[2].name, "msg", sizeof(cols[2].name));
+
+  SSchemaWrapper wrapper = {};
+  wrapper.nCols = NOTIFY_TEST_NUM_COLS;
+  wrapper.version = 4;
+  wrapper.pSchema = cols;
+
+  SStreamNotifyPersistTarget target = {};
+  target.config.enabled = 1;
+  target.config.dbFName = taosStrdup("0.notify_db");
+  ASSERT_NE(nullptr, target.config.dbFName);
+  target.dbUid = 800;
+  target.stbUid = 1;
+  target.schemaVersion = 4;
+  target.ctbUid = 2;
+  target.vgId = 3;
+  tstrncpy(target.ctbName, "stream_notifications_2a", sizeof(target.ctbName));
+  target.pSchema = &wrapper;
+
+  SStreamTask task = {};
+  task.streamId = kStreamId;
+  task.taskId = kTaskId;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, smOpenTaskNotifyPersist(&task, &target, "0.db.s1"));
+  EXPECT_NE(nullptr, task.persistNotify);
+  EXPECT_NE(nullptr, task.notifySubmit);
+
+  smCloseTaskNotifyPersist(&task, false);
+  EXPECT_EQ(nullptr, task.persistNotify);
+  EXPECT_EQ(nullptr, task.notifySubmit);
+
+  // Undeploy can run twice for one task (immediate, then the deferred callback), so the second
+  // close must be a no-op instead of touching freed memory.
+  smCloseTaskNotifyPersist(&task, true);
+  EXPECT_EQ(nullptr, task.persistNotify);
+  EXPECT_EQ(nullptr, task.notifySubmit);
+
+  taosMemoryFree(target.config.dbFName);
+}
+
+TEST(StreamMgmtNotifySinkTest, CloseTimeoutKeepsBothHandlesUntilProducersExit) {
+  SSchema cols[NOTIFY_TEST_NUM_COLS] = {};
+  cols[0].type = TSDB_DATA_TYPE_TIMESTAMP;
+  cols[0].bytes = (int32_t)sizeof(int64_t);
+  cols[0].colId = PRIMARYKEY_TIMESTAMP_COL_ID;
+  tstrncpy(cols[0].name, "ts", sizeof(cols[0].name));
+  cols[1].type = TSDB_DATA_TYPE_VARCHAR;
+  cols[1].bytes = 38;
+  cols[1].colId = 2;
+  cols[1].flags = COL_IS_KEY;
+  tstrncpy(cols[1].name, "messageId", sizeof(cols[1].name));
+  cols[2].type = TSDB_DATA_TYPE_BINARY;
+  cols[2].bytes = 32770;
+  cols[2].colId = 3;
+  tstrncpy(cols[2].name, "msg", sizeof(cols[2].name));
+
+  SSchemaWrapper wrapper = {};
+  wrapper.nCols = NOTIFY_TEST_NUM_COLS;
+  wrapper.version = 4;
+  wrapper.pSchema = cols;
+
+  SStreamNotifyPersistTarget target = {};
+  target.config.enabled = 1;
+  target.config.dbFName = taosStrdup("0.notify_db");
+  ASSERT_NE(nullptr, target.config.dbFName);
+  target.dbUid = 800;
+  target.stbUid = 1;
+  target.schemaVersion = 4;
+  target.ctbUid = 2;
+  target.vgId = 3;
+  tstrncpy(target.ctbName, "stream_notifications_2a", sizeof(target.ctbName));
+  target.pSchema = &wrapper;
+
+  SStreamTask task = {};
+  task.streamId = kStreamId;
+  task.taskId = kTaskId;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, smOpenTaskNotifyPersist(&task, &target, "0.db.s1"));
+  SStreamNotifyPersistContext *persist = task.persistNotify;
+  void                       *submit = task.notifySubmit;
+  ASSERT_NE(nullptr, persist);
+  ASSERT_NE(nullptr, submit);
+
+  {
+    Stub timeout;
+    timeout.set(streamNotifyPersistClose, +[](SStreamNotifyPersistContext **, bool) -> int32_t {
+      return TSDB_CODE_TIMEOUT_ERROR;
+    });
+    EXPECT_EQ(TSDB_CODE_TIMEOUT_ERROR, smCloseTaskNotifyPersist(&task, false));
+    EXPECT_EQ(persist, task.persistNotify);
+    EXPECT_EQ(submit, task.notifySubmit);
+  }
+
+  EXPECT_EQ(TSDB_CODE_SUCCESS, smCloseTaskNotifyPersist(&task, false));
+  EXPECT_EQ(nullptr, task.persistNotify);
+  EXPECT_EQ(nullptr, task.notifySubmit);
+  taosMemoryFree(target.config.dbFName);
 }
 
 }  // namespace

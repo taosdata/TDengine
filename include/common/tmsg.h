@@ -4074,6 +4074,8 @@ typedef struct {
   SEpSet      auditEpSet;
   int32_t     auditVgId;
   SArray*     pTxnActiveQueries;  // array of STxnActiveQuery, optional (NULL if no idle txns)
+  // Compatibility tail: notification-persistence capability of the reporting dnode. 0 means the
+  // feature is not supported (also what an older dnode leaves behind when it omits the tail).
 } SStatusReq;
 
 int32_t tSerializeSStatusReq(void* buf, int32_t bufLen, SStatusReq* pReq);
@@ -6483,6 +6485,7 @@ typedef struct SVCreateStbReq {
   // no suid index, and on a cross-cluster replay sees foreign suids) can emit a
   // replayable BASE ON clause without a suid lookup.
   char     parentStbFNames[TSDB_MAX_VST_PARENTS][TSDB_TABLE_FNAME_LEN];
+  bool     preserveTxnAcrossTerms;
 } SVCreateStbReq;
 
 int tEncodeSVCreateStbReq(SEncoder* pCoder, const SVCreateStbReq* pReq);
@@ -6528,6 +6531,8 @@ void    tFreeSVCheckStbAlterNameReq(SVCheckStbAlterNameReq* pReq);
 #define TD_CREATE_IF_NOT_EXISTS       0x1
 #define TD_CREATE_NORMAL_TB_IN_STREAM 0x2
 #define TD_CREATE_SUB_TB_IN_STREAM    0x4
+#define TD_CREATE_PRESERVE_TXN_TERM   0x8
+#define TD_CREATE_SINGLE_TABLE_STATUS 0x10
 
 // Own (extension) column of a virtual child table declared at CREATE VTABLE time
 // (see SVChildOwnSchema in storageapi.h). schema.colId is a placeholder on the wire;
@@ -6646,6 +6651,7 @@ typedef struct {
   int8_t   igNotExists;
   int8_t   isVirtual;
   int64_t  txnId;  // batch meta txn ID (0 = not in txn)
+  int8_t   requireUidMatch;
 } SVDropTbReq;
 
 typedef struct {
@@ -6673,6 +6679,54 @@ typedef struct {
 
 int32_t tEncodeSVDropTbBatchRsp(SEncoder* pCoder, const SVDropTbBatchRsp* pRsp);
 int32_t tDecodeSVDropTbBatchRsp(SDecoder* pCoder, SVDropTbBatchRsp* pRsp);
+
+// TDMT_VND_STREAM_NOTIFY_OBJECT ==============
+// Stream-notification object persistence: the mnode sends this to the vnode
+// (via the write queue) to create/drop the child table backing a stream result
+// object. The request carries the expected object identity so the vnode can
+// implement a strict, idempotent replay protocol (DS 6.4): create replay is
+// accepted only when the expected UID/parent/type/creator match; drop never
+// clobbers a same-name object with a different UID.
+#define STREAM_NOTIFY_OP_CREATE 1
+#define STREAM_NOTIFY_OP_DROP 2
+
+typedef struct SStreamNotifyObjectReq {
+  int8_t    op;         // STREAM_NOTIFY_OP_CREATE / STREAM_NOTIFY_OP_DROP
+  int64_t   txnId;      // stream transaction id (0 = not in a txn)
+  int64_t   dbUid;      // database uid
+  int8_t    type;       // TSDB_CHILD_TABLE
+  int64_t   ctbUid;     // expected child-table uid
+  int64_t   stbUid;     // super-table uid
+  int32_t   schemaVer;  // super-table schema version
+  char*     stbName;    // super-table name (owned)
+  char*     ctbName;    // child-table name (owned)
+  uint8_t   tagNum;     // number of tag values
+  uint8_t*  pTag;       // serialized STag values (owned)
+  int32_t   tagLen;     // byte length of pTag
+  bool      implicitTxn;
+  int64_t   btime;
+} SStreamNotifyObjectReq;
+
+// Action reported back to the mnode. Distinguishes idempotent "no-op skip"
+// (drop of a missing/replaced object) from a real create/drop and from a
+// communication error, so P4 can map TABLE_ALREADY_EXIST to replay success
+// ONLY when the identity matched.
+#define STREAM_NOTIFY_ACT_NONE 0      // error; consult code
+#define STREAM_NOTIFY_ACT_CREATED 1   // create proceeded
+#define STREAM_NOTIFY_ACT_REPLAYED 2  // create was an idempotent replay
+#define STREAM_NOTIFY_ACT_DROPPED 3   // drop proceeded
+#define STREAM_NOTIFY_ACT_SKIPPED 4   // drop skipped (missing/replaced)
+
+typedef struct SStreamNotifyObjectRsp {
+  int8_t  action;  // STREAM_NOTIFY_ACT_*
+  int32_t code;    // 0 = success; else terrno
+} SStreamNotifyObjectRsp;
+
+int32_t tEncodeSStreamNotifyObjectReq(SEncoder* pCoder, const SStreamNotifyObjectReq* pReq);
+int32_t tDecodeSStreamNotifyObjectReq(SDecoder* pCoder, SStreamNotifyObjectReq* pReq);
+void    tdDestroySStreamNotifyObjectReq(SStreamNotifyObjectReq* pReq);
+int32_t tEncodeSStreamNotifyObjectRsp(SEncoder* pCoder, const SStreamNotifyObjectRsp* pRsp);
+int32_t tDecodeSStreamNotifyObjectRsp(SDecoder* pCoder, SStreamNotifyObjectRsp* pRsp);
 
 // TDMT_VND_ALTER_TABLE =====================
 typedef struct SUpdatedTagVal {
@@ -8139,6 +8193,7 @@ void    tDestroySMqHbRsp(SMqHbRsp* pRsp);
 #define SUBMIT_REQ_WITH_BLOB          0x10
 #define SUBMIT_REQ_SCHEMA_RES         0x20
 #define SUBMIT_REQ_ONLY_CREATE_TABLE  0x40
+#define SUBMIT_REQ_STREAM_NOTIFY     0x80
 
 #define TD_REQ_FROM_TAOX_OLD 0x1  // for compatibility
 

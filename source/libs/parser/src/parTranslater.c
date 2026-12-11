@@ -29673,21 +29673,47 @@ static int32_t createStreamReqBuildNotifyOptions(STranslateContext* pCxt, SStrea
     return code;
   }
 
-  if (LIST_LENGTH(pNotifyOptions->pAddrUrls) < 1) {
+  bool hasPersist = pNotifyOptions->hasNotifyPersist;
+  if (hasPersist && !pNotifyOptions->hasNotifyDb) {
+    PAR_ERR_JRET(generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_NOTIFY_DB_INVALID,
+                                        "NOTIFY_PERSIST requires a database name"));
+  }
+
+  int32_t numOfUrls = LIST_LENGTH(pNotifyOptions->pAddrUrls);
+  if (numOfUrls < 1 && !hasPersist) {
     PAR_ERR_JRET(
         generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_NOTIFY, "NOTIFY URL must be specified"));
   }
 
-  pReq->pNotifyAddrUrls = taosArrayInit(pNotifyOptions->pAddrUrls->length, POINTER_BYTES);
-  if (pReq->pNotifyAddrUrls == NULL) {
-    PAR_ERR_JRET(terrno);
+  if (hasPersist) {
+    SName name = {0};
+    char  dbFName[TSDB_DB_FNAME_LEN] = {0};
+    code = tNameSetDbName(&name, pCxt->pParseCxt->acctId, pNotifyOptions->notifyDb,
+                          strlen(pNotifyOptions->notifyDb));
+    if (TSDB_CODE_SUCCESS != code) {
+      PAR_ERR_JRET(generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_NOTIFY_DB_INVALID,
+                                          "invalid NOTIFY_PERSIST database name"));
+    }
+    (void)tNameGetFullDbName(&name, dbFName);
+    pReq->notifyDb = taosStrdup(dbFName);
+    if (pReq->notifyDb == NULL) {
+      PAR_ERR_JRET(terrno);
+    }
+    pReq->notifyPersist = 1;
   }
 
-  FOREACH(pNode, pNotifyOptions->pAddrUrls) {
-    char* url = taosStrndup(((SValueNode*)pNode)->literal, TSDB_STREAM_NOTIFY_URL_LEN);
-    if (taosArrayPush(pReq->pNotifyAddrUrls, &url) == NULL) {
-      taosMemoryFreeClear(url);
+  if (numOfUrls > 0) {
+    pReq->pNotifyAddrUrls = taosArrayInit(numOfUrls, POINTER_BYTES);
+    if (pReq->pNotifyAddrUrls == NULL) {
       PAR_ERR_JRET(terrno);
+    }
+
+    FOREACH(pNode, pNotifyOptions->pAddrUrls) {
+      char* url = taosStrndup(((SValueNode*)pNode)->literal, TSDB_STREAM_NOTIFY_URL_LEN);
+      if (taosArrayPush(pReq->pNotifyAddrUrls, &url) == NULL) {
+        taosMemoryFreeClear(url);
+        PAR_ERR_JRET(terrno);
+      }
     }
   }
 
@@ -33350,7 +33376,7 @@ static int32_t createStreamReqBuildCalc(STranslateContext* pCxt, SCreateStreamSt
       .streamCxt.triggerWinType = nodeType(pTriggerWindow),
       .streamCxt.calcScanPlanArray = pScanPlanArray,
       .streamCxt.triggerScanList = NULL,
-      .streamCxt.hasNotify = taosArrayGetSize(pReq->pNotifyAddrUrls) > 0,
+      .streamCxt.hasNotify = taosArrayGetSize(pReq->pNotifyAddrUrls) > 0 || pReq->notifyPersist != 0,
       .streamCxt.hasForceOutput = taosArrayGetSize(pReq->forceOutCols) > 0,
       .charsetCxt = pCxt->pParseCxt->charsetCxt};
 
@@ -35293,7 +35319,11 @@ static int32_t translateCreateStream(STranslateContext* pCxt, SCreateStreamStmt*
   // batch-meta-txn (stream phase 2): tag the request with the active txn so the mnode
   // takes the PRE_CREATE marker path instead of creating and deploying immediately.
   createReq.txnId = pCxt->pParseCxt->txnId;
-  PAR_ERR_JRET(buildCmdMsg(pCxt, TDMT_MND_CREATE_STREAM, (FSerializeFunc)tSerializeSCMCreateStreamReq, &createReq));
+  // Persistence is negotiated with its own request type so a peer without the feature rejects the
+  // statement instead of silently creating a stream that never persists its notifications.
+  const int16_t createStreamMsgType =
+      createReq.notifyPersist != 0 ? TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST : TDMT_MND_CREATE_STREAM;
+  PAR_ERR_JRET(buildCmdMsg(pCxt, createStreamMsgType, (FSerializeFunc)tSerializeSCMCreateStreamReq, &createReq));
 
 _return:
   if (code) {
