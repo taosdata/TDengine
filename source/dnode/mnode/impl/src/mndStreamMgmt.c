@@ -2744,6 +2744,100 @@ _exit:
   return code;
 }
 
+// Only original database partitions can be added independently of creation time.
+// Split children retain their ancestor identity, including before the parent
+// database version update. Legacy rows without identity use the conservative
+// timestamp rule; never infer topology from the database configuration version.
+static int32_t msmCollectNewMetadataVgroups(SStmGrpCtx* ctx, SStreamObj* stream, SArray* ids) {
+  if (stream->createTime <= 0) return 0;
+  void* iter = NULL;
+  SVgObj* vg = NULL;
+  int32_t code = 0;
+  while ((iter = sdbFetch(ctx->pMnode->pSdb, SDB_VGROUP, iter, (void**)&vg))) {
+    bool missing = false;
+    void* group = NULL;
+    while ((group = taosHashIterate(ctx->draft->checkedMetadataGroups, group))) {
+      int32_t groupId = 0;
+      memcpy(&groupId, taosHashGetKey(group, NULL), sizeof(groupId));
+      int32_t key[2] = {groupId, vg->vgId};
+      if (!taosHashGet(ctx->draft->metadataCoverage, key, sizeof(key))) missing = true;
+    }
+    if (!vg->isTsma && missing) {
+      SDbObj* db = mndAcquireDb(ctx->pMnode, vg->dbName);
+      if (db) {
+        taosRLockLatch(&db->lock);
+        // A known split child cannot be classified by wall-clock ordering.
+        // Its root may have disappeared before the persisted plan was built.
+        // Without a durable database visibility identity, retain rejection of
+        // missing split coverage, including repeated splits after clock rollback.
+        bool newer = db->uid == vg->dbUid &&
+                     (vg->initialVgId == vg->vgId ||
+                      (vg->initialVgId == 0 && db->createdTime > stream->createTime));
+        taosRUnLockLatch(&db->lock);
+        mndReleaseDb(ctx->pMnode, db);
+        if (newer && !taosArrayPush(ids, &vg->vgId)) code = terrno;
+      } else {
+        code = terrno;
+      }
+    }
+    if (code) sdbCancelFetch(ctx->pMnode->pSdb, iter);
+    sdbRelease(ctx->pMnode->pSdb, vg);
+    if (code) break;
+  }
+  return code;
+}
+
+static int32_t msmAddNewMetadataReaders(SStmGrpCtx* ctx, SStmStatus* info, SStreamObj* stream) {
+  SStmDeployDraft* draft = ctx->draft;
+  if (!draft || !draft->checkedMetadataGroups) return 0;
+  SArray* ids = taosArrayInit(4, sizeof(int32_t));
+  if (!ids) return terrno;
+  int32_t code = msmCollectNewMetadataVgroups(ctx, stream, ids);
+  SHashObj* completed = NULL;
+  if (!code && taosArrayGetSize(ids) > 0) {
+    completed = taosHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT), false, HASH_NO_LOCK);
+    if (!completed) code = terrno;
+  }
+  SSubplan* plan = NULL;
+  for (size_t i = 0; !code && completed && i < taosArrayGetSize(info->pCreate->calcScanPlanList); ++i) {
+    SStreamCalcScan* scan = taosArrayGet(info->pCreate->calcScanPlanList, i);
+    if (!msmScanHasVgroupReaders(scan)) continue;
+    code = nodesStringToNode(scan->scanPlan, (SNode**)&plan);
+    if (!code && msmIsVirtualMetadataScan(plan) &&
+        taosHashGet(draft->checkedMetadataGroups, &plan->id.groupId, sizeof(plan->id.groupId)) &&
+        !taosHashGet(completed, &plan->id.groupId, sizeof(plan->id.groupId))) {
+      code = taosHashPut(completed, &plan->id.groupId, sizeof(plan->id.groupId), &plan->id.groupId,
+                         sizeof(plan->id.groupId));
+      if (code) break;
+      int64_t uid = 0;
+      code = mstGetScanUidFromSubplan(stream->pCreate->streamId, plan, &uid);
+      for (size_t n = 0; !code && n < taosArrayGetSize(ids); ++n) {
+        int32_t vgId = *(int32_t*)taosArrayGet(ids, n);
+        int32_t key[2] = {plan->id.groupId, vgId};
+        if (taosHashGet(draft->metadataCoverage, key, sizeof(key))) continue;
+        int64_t taskId = 0;
+        bool skipped = false;
+        code = msmBindScanTask(ctx, stream, plan, vgId, &taskId, true, false, &skipped);
+        if (code || skipped) continue;
+        SStmTaskStatus* reader = tdListReserve(info->calcReaders);
+        if (!reader) {
+          code = terrno;
+          break;
+        }
+        reader->id.taskId = taskId;
+        code = msmInitCalcReader(ctx, reader, i, vgId, uid, info, stream->pCreate->streamId, NULL, stream);
+        if (!code) code = taosHashPut(draft->metadataCoverage, key, sizeof(key), &vgId, sizeof(vgId));
+      }
+    }
+    nodesDestroyNode((SNode*)plan);
+    plan = NULL;
+  }
+  nodesDestroyNode((SNode*)plan);
+  taosArrayDestroy(ids);
+  taosHashCleanup(completed);
+  return code;
+}
+
 static int32_t msmTDAddCalcReaderTasks(SStmGrpCtx* pCtx, SStmStatus* pInfo, SStreamObj* pStream) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
@@ -2799,6 +2893,7 @@ static int32_t msmTDAddCalcReaderTasks(SStmGrpCtx* pCtx, SStmStatus* pInfo, SStr
     plan = NULL;
   }
 
+  TAOS_CHECK_EXIT(msmAddNewMetadataReaders(pCtx, pInfo, pStream));
   pInfo->calcReaderNum = MST_LIST_SIZE(pInfo->calcReaders);
 
 _exit:
@@ -2817,6 +2912,8 @@ static int32_t msmUPPrepareReaderTasks(SStmGrpCtx* pCtx, SArray* readerIds, SStr
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
   SHashObj* readers = NULL;
+  int8_t* scanKinds = NULL;
+  SHashObj* persistedPartitions = NULL;
   int64_t streamId = pStream->pCreate->streamId;
   int32_t calcTasksNum = taosArrayGetSize(pStream->pCreate->calcScanPlanList);
   if (calcTasksNum <= 0) {
@@ -2825,9 +2922,21 @@ static int32_t msmUPPrepareReaderTasks(SStmGrpCtx* pCtx, SArray* readerIds, SStr
   }
 
   if (taosArrayGetSize(readerIds) > 0) {
+    scanKinds = taosMemoryCalloc(calcTasksNum, sizeof(*scanKinds));
+    TSDB_CHECK_NULL(scanKinds, code, lino, _exit, terrno);
     readers = taosHashInit(TMAX(taosArrayGetSize(readerIds), 4),
                            taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false, HASH_NO_LOCK);
     TSDB_CHECK_NULL(readers, code, lino, _exit, terrno);
+    persistedPartitions = taosHashInit(16, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), true, HASH_NO_LOCK);
+    TSDB_CHECK_NULL(persistedPartitions, code, lino, _exit, terrno);
+    for (int32_t i = 0; i < calcTasksNum; ++i) {
+      SStreamCalcScan* scan = taosArrayGet(pStream->pCreate->calcScanPlanList, i);
+      for (size_t v = 0; v < taosArrayGetSize(scan->vgList); ++v) {
+        int32_t vgId = *(int32_t*)taosArrayGet(scan->vgList, v);
+        int32_t key[2] = {i, vgId <= MNODE_HANDLE ? MNODE_HANDLE : vgId};
+        TAOS_CHECK_EXIT(taosHashPut(persistedPartitions, key, sizeof(key), &vgId, sizeof(vgId)));
+      }
+    }
   }
   for (size_t n = 0; n < taosArrayGetSize(readerIds); ++n) {
     SStmReaderBinding* reader = taosArrayGet(readerIds, n);
@@ -2835,6 +2944,26 @@ static int32_t msmUPPrepareReaderTasks(SStmGrpCtx* pCtx, SArray* readerIds, SStr
       TAOS_CHECK_EXIT(TSDB_CODE_MND_STREAM_INTERNAL_ERROR);
     }
     SStreamCalcScan* scan = taosArrayGet(pStream->pCreate->calcScanPlanList, reader->taskIdx);
+    // Supplemental metadata Readers share a persisted scan index but have a
+    // new partition. Rebuild the complete address set before repairing Runners.
+    int32_t persistedKey[2] = {reader->taskIdx, reader->nodeId};
+    int32_t sentinelKey[2] = {reader->taskIdx, MNODE_HANDLE};
+    bool persisted = taosHashGet(persistedPartitions, persistedKey, sizeof(persistedKey)) ||
+                     taosHashGet(persistedPartitions, sentinelKey, sizeof(sentinelKey));
+    if (!persisted) {
+      if (scanKinds[reader->taskIdx] == 0) {
+        SSubplan* plan = NULL;
+        code = nodesStringToNode(scan->scanPlan, (SNode**)&plan);
+        bool metadata = !code && msmIsVirtualMetadataScan(plan);
+        nodesDestroyNode((SNode*)plan);
+        TAOS_CHECK_EXIT(code);
+        scanKinds[reader->taskIdx] = metadata ? 2 : 1;
+      }
+      if (scanKinds[reader->taskIdx] == 2) {
+        *rebuildStream = true;
+        goto _exit;
+      }
+    }
     int32_t nodeId = reader->nodeId;
     // External readers store the resolved snode ID; plans retain the sentinel.
     if (taosArrayGetSize(scan->vgList) == 1) {
@@ -2878,7 +3007,9 @@ static int32_t msmUPPrepareReaderTasks(SStmGrpCtx* pCtx, SArray* readerIds, SStr
 
 _exit:
 
+  taosMemoryFree(scanKinds);
   taosHashCleanup(readers);
+  taosHashCleanup(persistedPartitions);
 
   if (code) {
     mstsError("%s failed at line %d, error:%s", __FUNCTION__, lino, tstrerror(code));
@@ -3955,6 +4086,7 @@ static bool msmSameBuildEpoch(int64_t epoch) {
 static void msmSnapshotStreamRow(SStreamObj* stream, SStreamObj* snapshot) {
   taosRLockLatch(&stream->lock);
   snapshot->flags = stream->flags;
+  snapshot->createTime = stream->createTime;
   snapshot->mainSnodeId = stream->mainSnodeId;
   snapshot->pCreate = stream->pCreate;
   tstrncpy(snapshot->name, stream->name, sizeof(snapshot->name));

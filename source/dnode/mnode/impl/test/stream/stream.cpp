@@ -8444,12 +8444,31 @@ class MndStreamDeployOwnershipTest : public MndStreamRecalcRecoveryTest {
   }
 
 
-  void SetMetadataCatalog(std::vector<int32_t> ids, int32_t tsmaId = 0) {
+  void SetMetadataCatalog(std::vector<int32_t> ids, int32_t tsmaId = 0, bool initial = false, int32_t ancestor = 0, bool legacyFormat = false) {
     static std::vector<SVgObj> rows;
     rows.clear();
     for (int32_t id : ids) {
       SVgObj row = {};
       row.vgId = id;
+      row.initialVgId = initial ? id : ancestor;
+      if (legacyFormat) {
+        row.replica = 1;
+        SSdbRaw *raw = mndVgroupActionEncode(&row);
+        ASSERT_NE(nullptr, raw);
+        // The previous format ended with snapRestoring and 60 reserved bytes.
+        // Strip the new identity field, rather than just zeroing the in-memory row.
+        const int32_t reserve = 60;
+        memmove(raw->pData + raw->dataLen - reserve - sizeof(int32_t),
+                raw->pData + raw->dataLen - reserve, reserve);
+        raw->dataLen -= sizeof(int32_t);
+        SSdbRow *decoded = mndVgroupActionDecode(raw);
+        sdbFreeRaw(raw);
+        ASSERT_NE(nullptr, decoded);
+        row = *static_cast<SVgObj *>(sdbGetRowObj(decoded));
+        taosMemoryFree(decoded);
+        ASSERT_EQ(0, row.initialVgId);
+        ASSERT_EQ(id, row.vgId);
+      }
       rows.push_back(row);
     }
     if (tsmaId != 0) {
@@ -8471,6 +8490,20 @@ class MndStreamDeployOwnershipTest : public MndStreamRecalcRecoveryTest {
       for (auto &row : rows) {
         if (!callback(nullptr, &row, p1, p2, p3)) break;
       }
+    });
+  }
+
+  void SetRecoveryCatalogEndpoints() {
+    stub_.set(mndGetVgroupEpsetByIdWithStatus, +[](SMnode *, int32_t vg, int32_t *lookupCode) -> SEpSet {
+      SEpSet ep = {};
+      *lookupCode = TSDB_CODE_MND_VGROUP_NOT_EXIST;
+      if (vg == 20 || vg == 30 || vg == 31) {
+        *lookupCode = 0;
+        ep.numOfEps = 1;
+        ep.eps[0].port = 6000 + vg;
+        tstrncpy(ep.eps[0].fqdn, "node1", sizeof(ep.eps[0].fqdn));
+      }
+      return ep;
     });
   }
 
@@ -13879,13 +13912,481 @@ TEST_F(MndStreamDeployOwnershipTest, MetadataLookupErrorDoesNotPrunePartition) {
   EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY, status->fatalError);
 }
 
+
+TEST(MndStreamMetadataIdentityTest, VgroupCreationIdentitySurvivesPersistenceAndLegacyDecode) {
+  for (int32_t initial : {0, 20, 30}) {
+    SVgObj vg = {};
+    vg.vgId = 30;
+    vg.initialVgId = initial;
+    vg.replica = 1;
+    SSdbRaw *raw = mndVgroupActionEncode(&vg);
+    ASSERT_NE(nullptr, raw);
+    SSdbRow *row = mndVgroupActionDecode(raw);
+    ASSERT_NE(nullptr, row);
+    EXPECT_EQ(initial, static_cast<SVgObj *>(sdbGetRowObj(row))->initialVgId);
+    taosMemoryFree(row);
+    // Remove the appended identity to recreate the previous on-disk layout.
+    const int32_t reserve = 60;
+    memmove(raw->pData + raw->dataLen - reserve - sizeof(int32_t),
+            raw->pData + raw->dataLen - reserve, reserve);
+    raw->dataLen -= sizeof(int32_t);
+    row = mndVgroupActionDecode(raw);
+    ASSERT_NE(nullptr, row);
+    EXPECT_EQ(0, static_cast<SVgObj *>(sdbGetRowObj(row))->initialVgId);
+    taosMemoryFree(row);
+    sdbFreeRaw(raw);
+  }
+}
+
+TEST_F(MndStreamDeployOwnershipTest, CoveredMetadataDoesNotAcquireDroppingDatabase) {
+  ASSERT_NO_FATAL_FAILURE(SetLegacyMetadataPlan());
+  Stream(kStreamA)->createTime = 100;
+  stub_.set(mndAcquireDb, +[](SMnode *, const char *) -> SDbObj * {
+    ADD_FAILURE() << "Covered partitions must not acquire their parent database";
+    terrno = TSDB_CODE_MND_DB_IN_DROPPING;
+    return nullptr;
+  });
+  QueueDeploy(kStreamA);
+  HandleActions();
+  auto *status = static_cast<SStmStatus *>(taosHashGet(mStreamMgmt.streamMap, &kStreamA, sizeof(kStreamA)));
+  ASSERT_NE(nullptr, status);
+  ASSERT_NE(nullptr, status->triggerTask);
+  EXPECT_EQ(1, status->calcReaderNum);
+}
+
+TEST_F(MndStreamDeployOwnershipTest, MetadataCatalogErrorCancelsBeforeReleasingRow) {
+  ASSERT_NO_FATAL_FAILURE(SetLegacyMetadataPlan());
+  SetMetadataCatalog({20, 30});
+  Stream(kStreamA)->createTime = 100;
+  static bool cancelled;
+  cancelled = false;
+  stub_.set(mndAcquireDb, +[](SMnode *, const char *) -> SDbObj * {
+    terrno = TSDB_CODE_OUT_OF_MEMORY;
+    return nullptr;
+  });
+  stub_.set(sdbCancelFetch, +[](SSdb *, void *) { cancelled = true; });
+  stub_.set(sdbRelease, +[](SSdb *, void *row) {
+    auto *vg = static_cast<SVgObj *>(row);
+    if (vg && vg->vgId == 30) EXPECT_TRUE(cancelled);
+  });
+  QueueDeploy(kStreamA);
+  HandleActions();
+  EXPECT_TRUE(cancelled);
+  EXPECT_EQ(0, taosHashGetSize(mStreamMgmt.taskMap));
+}
+
+TEST_F(MndStreamDeployOwnershipTest, DynamicDataReaderDoesNotForceFullRunnerRedeploy) {
+  ASSERT_NO_FATAL_FAILURE(SetRunnerPlan(true));
+  // Keep the data scan but remove nested runners, which independently require
+  // a full redeploy when a runner moves.
+  SNode *raw = nullptr;
+  auto *create = Stream(kStreamA)->pCreate;
+  ASSERT_EQ(0, nodesStringToNode(static_cast<const char *>(create->calcPlan), &raw));
+  auto *plan = reinterpret_cast<SQueryPlan *>(raw);
+  nodesDestroyList(plan->pChildren);
+  plan->pChildren = nullptr;
+  taosMemoryFreeClear(create->calcPlan);
+  ASSERT_EQ(0, nodesNodeToString(raw, false, reinterpret_cast<char **>(&create->calcPlan), nullptr));
+  nodesDestroyNode(raw);
+  QueueDeploy(kStreamA);
+  HandleActions();
+  auto *status = static_cast<SStmStatus *>(taosHashGet(mStreamMgmt.streamMap, &kStreamA, sizeof(kStreamA)));
+  ASSERT_NE(nullptr, status);
+  ASSERT_NE(nullptr, status->triggerTask);
+  auto trigger = status->triggerTask->id.taskId;
+  auto verifyRunner = [&](bool repaired) {
+    int runners = 0;
+    SStreamHbMsg hb = {};
+    hb.dnodeId = hb.snodeId = 1;
+    ReadHeartbeatDeploys(hb, 0, [&](const SStmStreamDeploy &stream) {
+      for (size_t i = 0; i < taosArrayGetSize(stream.runnerTasks); ++i) {
+        auto *task = static_cast<SStmTaskDeploy *>(taosArrayGet(stream.runnerTasks, i));
+        EXPECT_EQ(kStreamA, task->task.streamId);
+        EXPECT_EQ(repaired, !!STREAM_IS_REDEPLOY_RUNNER(task->task.flags));
+        ++runners;
+      }
+    });
+    EXPECT_GT(runners, 0);
+  };
+  ASSERT_NO_FATAL_FAILURE(verifyRunner(false));
+  auto *first = reinterpret_cast<SStmTaskStatus *>(listHead(status->calcReaders)->data);
+  for (int32_t vg = 30; vg < 38; ++vg) {
+    auto *extra = static_cast<SStmTaskStatus *>(tdListReserve(status->calcReaders));
+    ASSERT_NE(nullptr, extra);
+    *extra = *first;
+    extra->id.nodeId = vg;
+    extra->id.taskId += 10000 + vg;
+  }
+  static Stub *activeStub;
+  static const char *scanText;
+  static int scanDecodes;
+  static int (*decode)(const char *, SNode **);
+  activeStub = &stub_;
+  scanText = static_cast<const char *>(
+      static_cast<SStreamCalcScan *>(taosArrayGet(create->calcScanPlanList, 0))->scanPlan);
+  scanDecodes = 0;
+  decode = +[](const char *text, SNode **out) -> int32_t {
+    if (strcmp(text, scanText) == 0) ++scanDecodes;
+    activeStub->reset(nodesStringToNode);
+    int32_t code = nodesStringToNode(text, out);
+    activeStub->set(nodesStringToNode, decode);
+    return code;
+  };
+  stub_.set(nodesStringToNode, decode);
+  SStmTaskAction repair = {};
+  repair.streamId = kStreamA;
+  repair.generation = trigger;
+  repair.type = STREAM_RUNNER_TASK;
+  repair.multiRunner = true;
+  repair.deployNum = 1;
+  ASSERT_EQ(0, mstPostTaskAction(&actionQueue_, &repair, STREAM_ACT_DEPLOY));
+  HandleActions();
+  status = static_cast<SStmStatus *>(taosHashGet(mStreamMgmt.streamMap, &kStreamA, sizeof(kStreamA)));
+  ASSERT_NE(nullptr, status);
+  ASSERT_NE(nullptr, status->triggerTask);
+  EXPECT_EQ(trigger, status->triggerTask->id.taskId);
+  EXPECT_EQ(0, status->fatalError);
+  ASSERT_NO_FATAL_FAILURE(verifyRunner(true));
+  EXPECT_GT(scanDecodes, 0);
+  EXPECT_LE(scanDecodes, 3);  // Classification and normal binding must not scale with the eight dynamic Readers.
+}
+
+TEST_F(MndStreamDeployOwnershipTest, NewDatabaseMetadataReadersPreservePlanAndRebuildRunner) {
+  ASSERT_NO_FATAL_FAILURE(SetLegacyMetadataPlan());
+  // Multiple scans may reference the same removed partition. The ancestry
+  // index is a set and must accept duplicates across persisted scans.
+  auto *duplicateScan = static_cast<SStreamCalcScan *>(
+      taosArrayGet(Stream(kStreamA)->pCreate->calcScanPlanList, 2));
+  *static_cast<int32_t *>(taosArrayGet(duplicateScan->vgList, 0)) = 21;
+  Stream(kStreamA)->createTime = 100;
+  SetMetadataCatalog({20, 30, 31}, 0, true);
+  stub_.set(mndAcquireDb, +[](SMnode *, const char *) -> SDbObj * {
+    static SDbObj db = {};
+    db.createdTime = 50;
+    db.vgVersion = 2;  // WAL-only configuration update after late database commit.
+    return &db;
+  });
+  stub_.set(mndReleaseDb, +[](SMnode *, SDbObj *) {});
+  stub_.set(mndGetVgroupEpsetByIdWithStatus, +[](SMnode *, int32_t vg, int32_t *lookupCode) -> SEpSet {
+    SEpSet ep = {};
+    *lookupCode = TSDB_CODE_MND_VGROUP_NOT_EXIST;
+    if (vg == 20 || vg == 30 || vg == 31) {
+      *lookupCode = 0;
+      ep.numOfEps = 1;
+      ep.eps[0].port = 6000 + vg;
+      tstrncpy(ep.eps[0].fqdn, "node1", sizeof(ep.eps[0].fqdn));
+    }
+    return ep;
+  });
+  QueueDeploy(kStreamA);
+  HandleActions();
+  auto *status = static_cast<SStmStatus *>(taosHashGet(mStreamMgmt.streamMap, &kStreamA, sizeof(kStreamA)));
+  ASSERT_NE(nullptr, status);
+  ASSERT_NE(nullptr, status->triggerTask);
+  ASSERT_EQ(3, listNEles(status->calcReaders));
+  std::vector<int32_t> partitions;
+  for (auto *n = listHead(status->calcReaders); n; n = TD_DLIST_NODE_NEXT(n)) {
+    auto *reader = reinterpret_cast<SStmTaskStatus *>(n->data);
+    partitions.push_back(reader->id.nodeId);
+  }
+  std::sort(partitions.begin(), partitions.end());
+  EXPECT_EQ((std::vector<int32_t>{20, 30, 31}), partitions);
+  auto *persisted = Stream(kStreamA)->pCreate->calcScanPlanList;
+  ASSERT_EQ(3, taosArrayGetSize(persisted));
+  for (size_t i = 0; i < taosArrayGetSize(persisted); ++i) {
+    auto *scan = static_cast<SStreamCalcScan *>(taosArrayGet(persisted, i));
+    ASSERT_EQ(1, taosArrayGetSize(scan->vgList));
+  }
+  auto verifyExchange = [&]() {
+    std::map<int32_t, int64_t> readers;
+    for (auto *n = listHead(status->calcReaders); n; n = TD_DLIST_NODE_NEXT(n)) {
+      auto *reader = reinterpret_cast<SStmTaskStatus *>(n->data);
+      readers.emplace(reader->id.nodeId, reader->id.taskId);
+    }
+    int runners = 0;
+    SStreamHbMsg hb = {};
+    hb.dnodeId = hb.snodeId = 1;
+    ReadHeartbeatDeploys(hb, 0, [&](const SStmStreamDeploy &stream) {
+      for (size_t i = 0; i < taosArrayGetSize(stream.runnerTasks); ++i) {
+        auto *task = static_cast<SStmTaskDeploy *>(taosArrayGet(stream.runnerTasks, i));
+        SNode *raw = nullptr;
+        ASSERT_EQ(0, nodesStringToNode(static_cast<const char *>(task->msg.runner.pPlan), &raw));
+        std::unique_ptr<SNode, decltype(&nodesDestroyNode)> owner(raw, nodesDestroyNode);
+        ASSERT_NE(nullptr, raw);
+        auto *plan = reinterpret_cast<SSubplan *>(raw);
+        ASSERT_EQ(QUERY_NODE_PHYSICAL_PLAN_EXCHANGE, nodeType(plan->pNode));
+        auto *exchange = reinterpret_cast<SExchangePhysiNode *>(plan->pNode);
+        ASSERT_EQ(3, LIST_LENGTH(exchange->pSrcEndPoints));
+        std::map<int32_t, int64_t> sources;
+        SNode *node = nullptr;
+        FOREACH(node, exchange->pSrcEndPoints) {
+          auto *source = reinterpret_cast<SDownstreamSourceNode *>(node);
+          sources.emplace(source->addr.nodeId, source->taskId);
+        }
+        EXPECT_EQ(readers, sources);
+        ++runners;
+      }
+    });
+    EXPECT_GT(runners, 0);
+  };
+  ASSERT_NO_FATAL_FAILURE(verifyExchange());
+  const auto oldTrigger = status->triggerTask->id.taskId;
+  SStmTaskAction repair = {};
+  repair.streamId = kStreamA;
+  repair.generation = oldTrigger;
+  repair.type = STREAM_RUNNER_TASK;
+  repair.multiRunner = true;
+  repair.deployNum = 1;
+  ASSERT_EQ(0, mstPostTaskAction(&actionQueue_, &repair, STREAM_ACT_DEPLOY));
+  HandleActions();
+  status = static_cast<SStmStatus *>(taosHashGet(mStreamMgmt.streamMap, &kStreamA, sizeof(kStreamA)));
+  ASSERT_NE(nullptr, status);
+  ASSERT_NE(nullptr, status->triggerTask);
+  EXPECT_NE(oldTrigger, status->triggerTask->id.taskId);
+  EXPECT_EQ(3, listNEles(status->calcReaders));
+  ASSERT_NO_FATAL_FAILURE(verifyExchange());
+}
+
+// Regression for MR !4517 #240080: the old format cannot distinguish an
+// initial partition from a split child. Missing coverage must not be published.
+TEST_F(MndStreamDeployOwnershipTest, LegacyLateDatabaseAfterConfigUpdateDoesNotPublishPartialCoverage) {
+  ASSERT_NO_FATAL_FAILURE(SetLegacyMetadataPlan());
+  SetRecoveryCatalogEndpoints();
+  // Plan contains 20/21/22; 21/22 were dropped. Database creation began at 50,
+  // the stream committed at 100, and partitions 30/31 became visible afterwards.
+  ASSERT_NO_FATAL_FAILURE(SetMetadataCatalog({20, 30, 31}, 0, true, 0, true));
+  Stream(kStreamA)->createTime = 100;
+  stub_.set(mndAcquireDb, +[](SMnode *, const char *) -> SDbObj * {
+    static SDbObj db = {};
+    db.createdTime = 50;
+    db.vgVersion = 2;  // WAL-only change after the database committed.
+    return &db;
+  });
+  stub_.set(mndReleaseDb, +[](SMnode *, SDbObj *) {});
+  QueueDeploy(kStreamA);
+  HandleActions();
+  auto *status = static_cast<SStmStatus *>(taosHashGet(mStreamMgmt.streamMap, &kStreamA, sizeof(kStreamA)));
+  ASSERT_NE(nullptr, status);
+  EXPECT_EQ(TSDB_CODE_MND_STREAM_NOT_AVAILABLE, status->fatalError);
+  EXPECT_EQ(nullptr, status->triggerTask);
+  EXPECT_EQ(0, taosHashGetSize(mStreamMgmt.taskMap));
+  EXPECT_EQ(0, mStreamMgmt.toDeploySnodeTaskNum);
+  EXPECT_EQ(0, mStreamMgmt.toDeployVgTaskNum);
+}
+
+TEST_F(MndStreamDeployOwnershipTest, LegacySplitBeforeDatabaseVersionUpdateDoesNotPublishPartialCoverage) {
+  ASSERT_NO_FATAL_FAILURE(SetLegacyMetadataPlan());
+  SetRecoveryCatalogEndpoints();
+  // Split children 30/31 are already READY, but the database version is still 1.
+  // Old-format rows have no ancestor identity, so missing coverage must be rejected.
+  ASSERT_NO_FATAL_FAILURE(SetMetadataCatalog({20, 30, 31}, 0, false, 21, true));
+  Stream(kStreamA)->createTime = 100;
+  stub_.set(mndAcquireDb, +[](SMnode *, const char *) -> SDbObj * {
+    static SDbObj db = {};
+    db.createdTime = 50;
+    db.vgVersion = 1;
+    return &db;
+  });
+  stub_.set(mndReleaseDb, +[](SMnode *, SDbObj *) {});
+  QueueDeploy(kStreamA);
+  HandleActions();
+  auto *status = static_cast<SStmStatus *>(taosHashGet(mStreamMgmt.streamMap, &kStreamA, sizeof(kStreamA)));
+  ASSERT_NE(nullptr, status);
+  EXPECT_EQ(TSDB_CODE_MND_STREAM_NOT_AVAILABLE, status->fatalError);
+  EXPECT_EQ(nullptr, status->triggerTask);
+  EXPECT_EQ(0, taosHashGetSize(mStreamMgmt.taskMap));
+  EXPECT_EQ(0, mStreamMgmt.toDeploySnodeTaskNum);
+  EXPECT_EQ(0, mStreamMgmt.toDeployVgTaskNum);
+}
+
 TEST_F(MndStreamDeployOwnershipTest, RemovedMetadataWithNewVgroupsRefusesIncompleteCoverage) {
   ASSERT_NO_FATAL_FAILURE(SetLegacyMetadataPlan());
+  SetRecoveryCatalogEndpoints();
   SetMetadataCatalog({20, 30, 31});
+  Stream(kStreamA)->createTime = 200;
+  stub_.set(mndAcquireDb, +[](SMnode *, const char *) -> SDbObj * {
+    static SDbObj db = {};
+    db.createdTime = 100;
+    db.vgVersion = 2;
+    return &db;
+  });
+  stub_.set(mndReleaseDb, +[](SMnode *, SDbObj *) {});
   QueueDeploy(kStreamA);
   HandleActions();
   EXPECT_EQ(0, taosHashGetSize(mStreamMgmt.taskMap));
   EXPECT_EQ(0, mStreamMgmt.toDeploySnodeTaskNum);
+}
+
+TEST_F(MndStreamDeployOwnershipTest, FirstSplitBeforeDatabaseVersionUpdateRefusesIncompleteCoverage) {
+  ASSERT_NO_FATAL_FAILURE(SetLegacyMetadataPlan());
+  SetRecoveryCatalogEndpoints();
+  SetMetadataCatalog({20, 30, 31}, 0, false, 21);
+  Stream(kStreamA)->createTime = 200;
+  stub_.set(mndAcquireDb, +[](SMnode *, const char *) -> SDbObj * {
+    static SDbObj db = {};
+    db.createdTime = 100;
+    db.vgVersion = 1;
+    return &db;
+  });
+  stub_.set(mndReleaseDb, +[](SMnode *, SDbObj *) {});
+  QueueDeploy(kStreamA);
+  HandleActions();
+  EXPECT_EQ(0, taosHashGetSize(mStreamMgmt.taskMap));
+  EXPECT_EQ(0, mStreamMgmt.toDeploySnodeTaskNum);
+}
+
+TEST_F(MndStreamDeployOwnershipTest, ClockRollbackDoesNotAllowKnownSplitPartitions) {
+  ASSERT_NO_FATAL_FAILURE(SetLegacyMetadataPlan());
+  SetRecoveryCatalogEndpoints();
+  SetMetadataCatalog({20, 30, 31}, 0, false, 21);
+  Stream(kStreamA)->createTime = 200;
+  stub_.set(mndAcquireDb, +[](SMnode *, const char *) -> SDbObj * {
+    static SDbObj db = {};
+    db.createdTime = 300;
+    db.vgVersion = 1;
+    return &db;
+  });
+  stub_.set(mndReleaseDb, +[](SMnode *, SDbObj *) {});
+  QueueDeploy(kStreamA);
+  HandleActions();
+  EXPECT_EQ(0, taosHashGetSize(mStreamMgmt.taskMap));
+  EXPECT_EQ(0, mStreamMgmt.toDeploySnodeTaskNum);
+}
+
+TEST_F(MndStreamDeployOwnershipTest, UpgradedLegacySplitPersistsIdentityAndRejectsClockRollback) {
+  static std::vector<SVgObj> children;
+  children.clear();
+  SVgObj parent = {};
+  parent.vgId = 21;
+  parent.replica = 2;
+  parent.hashEnd = UINT32_MAX;
+  SSdbRaw *oldRaw = mndVgroupActionEncode(&parent);
+  ASSERT_NE(nullptr, oldRaw);
+  const int32_t reserve = 60;
+  memmove(oldRaw->pData + oldRaw->dataLen - reserve - sizeof(int32_t),
+          oldRaw->pData + oldRaw->dataLen - reserve, reserve);
+  oldRaw->dataLen -= sizeof(int32_t);
+  SSdbRow *oldRow = mndVgroupActionDecode(oldRaw);
+  sdbFreeRaw(oldRaw);
+  ASSERT_NE(nullptr, oldRow);
+  parent = *static_cast<SVgObj *>(sdbGetRowObj(oldRow));
+  taosMemoryFree(oldRow);
+  ASSERT_EQ(0, parent.initialVgId);
+  {
+    Stub splitStub;
+    static STrans trans;
+    memset(&trans, 0, sizeof(trans));
+    static SSdbRaw *firstRaw;
+    firstRaw = nullptr;
+    splitStub.set(mndBuildDnodesArray, +[](SMnode *, int32_t, SArray *) -> SArray * { return nullptr; });
+    splitStub.set(mndTransCreate, +[](SMnode *, ETrnPolicy, ETrnConflct, const SRpcMsg *, const char *) -> STrans * {
+      return &trans;
+    });
+    splitStub.set(mndTransDrop, +[](STrans *) {});
+    splitStub.set(mndTransCheckConflictWithCompact, +[](SMnode *, STrans *) -> int32_t { return 0; });
+    splitStub.set(mndTransCheckConflictWithRetention, +[](SMnode *, STrans *) -> int32_t { return 0; });
+    splitStub.set(mndAcquireDnode, +[](SMnode *, int32_t) -> SDnodeObj * { static SDnodeObj node = {}; return &node; });
+    splitStub.set(mndReleaseDnode, +[](SMnode *, SDnodeObj *) {});
+    splitStub.set(mndGetVgroupEpset, +[](SMnode *, const SVgObj *) -> SEpSet { return SEpSet{}; });
+    splitStub.set(mndAddAlterVnodeConfirmAction, +[](SMnode *, STrans *, SDbObj *, SVgObj *) -> int32_t { return 0; });
+    splitStub.set(sdbGetMaxId, +[](SSdb *, ESdbType) -> int32_t { return 30; });
+    splitStub.set(mndTransAppendRedoAction, +[](STrans *, STransAction *action) -> int32_t {
+      taosMemoryFree(action->pCont);
+      return 0;
+    });
+    // Capture actual split prepare-log bytes. Stop before executing distributed
+    // actions; decode both children through the production persistence path.
+    splitStub.set(mndTransAppendPrepareLog, +[](STrans *, SSdbRaw *raw) -> int32_t {
+      SSdbRow *row = mndVgroupActionDecode(raw);
+      if (!row) return TSDB_CODE_OUT_OF_MEMORY;
+      children.push_back(*static_cast<SVgObj *>(sdbGetRowObj(row)));
+      taosMemoryFree(row);
+      if (children.size() == 1) {
+        firstRaw = raw;
+        return 0;
+      }
+      return TSDB_CODE_INVALID_PARA;
+    });
+    SDbObj db = {};
+    db.cfg.replications = 1;
+    EXPECT_EQ(TSDB_CODE_INVALID_PARA, mndSplitVgroup(&mnode_, nullptr, &db, &parent));
+    sdbFreeRaw(firstRaw);
+    EXPECT_EQ(0, parent.initialVgId);  // Splitting must not rewrite the legacy parent.
+    auto legacyChildren = children;
+    children.clear();
+    firstRaw = nullptr;
+    parent.initialVgId = 11;
+    EXPECT_EQ(TSDB_CODE_INVALID_PARA, mndSplitVgroup(&mnode_, nullptr, &db, &parent));
+    sdbFreeRaw(firstRaw);
+    ASSERT_EQ(2u, children.size());
+    for (const auto &child : children) EXPECT_EQ(11, child.initialVgId);
+    EXPECT_EQ(11, parent.initialVgId);
+    children = legacyChildren;
+  }
+  ASSERT_EQ(2u, children.size());
+  EXPECT_EQ(30, children[0].vgId);
+  EXPECT_EQ(31, children[1].vgId);
+  for (const auto &child : children) EXPECT_EQ(21, child.initialVgId);
+  ASSERT_NO_FATAL_FAILURE(SetLegacyMetadataPlan());
+  SetRecoveryCatalogEndpoints();
+  SetMetadataCatalog({20, 30, 31}, 0, false, children[0].initialVgId);
+  Stream(kStreamA)->createTime = 200;
+  stub_.set(mndAcquireDb, +[](SMnode *, const char *) -> SDbObj * {
+    static SDbObj db = {};
+    db.createdTime = 300;
+    return &db;
+  });
+  stub_.set(mndReleaseDb, +[](SMnode *, SDbObj *) {});
+  QueueDeploy(kStreamA);
+  HandleActions();
+  auto *status = static_cast<SStmStatus *>(taosHashGet(mStreamMgmt.streamMap, &kStreamA, sizeof(kStreamA)));
+  ASSERT_NE(nullptr, status);
+  EXPECT_EQ(TSDB_CODE_MND_STREAM_NOT_AVAILABLE, status->fatalError);
+  EXPECT_EQ(nullptr, status->triggerTask);
+  EXPECT_EQ(0, taosHashGetSize(mStreamMgmt.taskMap));
+  EXPECT_EQ(0, mStreamMgmt.toDeploySnodeTaskNum);
+  EXPECT_EQ(0, mStreamMgmt.toDeployVgTaskNum);
+}
+
+TEST_F(MndStreamDeployOwnershipTest, ClockRollbackDoesNotAllowRepeatedSplitPartitions) {
+  ASSERT_NO_FATAL_FAILURE(SetLegacyMetadataPlan());
+  // Root 21 split into 30/31 before stream creation; 30 split into 40/41 later.
+  auto *scans = Stream(kStreamA)->pCreate->calcScanPlanList;
+  for (size_t i = 0; i < taosArrayGetSize(scans); ++i) {
+    auto *scan = static_cast<SStreamCalcScan *>(taosArrayGet(scans, i));
+    auto *vg = static_cast<int32_t *>(taosArrayGet(scan->vgList, 0));
+    if (*vg == 21) *vg = 30;
+    if (*vg == 22) *vg = 31;
+  }
+  SetMetadataCatalog({20, 31, 40, 41}, 0, false, 21);
+  Stream(kStreamA)->createTime = 200;
+  stub_.set(mndAcquireDb, +[](SMnode *, const char *) -> SDbObj * {
+    static SDbObj db = {};
+    db.createdTime = 300;  // Clock moved backwards before stream creation.
+    db.vgVersion = 3;
+    return &db;
+  });
+  stub_.set(mndReleaseDb, +[](SMnode *, SDbObj *) {});
+  stub_.set(mndGetVgroupEpsetByIdWithStatus, +[](SMnode *, int32_t vg, int32_t *lookupCode) -> SEpSet {
+    SEpSet ep = {};
+    *lookupCode = TSDB_CODE_MND_VGROUP_NOT_EXIST;
+    if (vg == 20 || vg == 31 || vg == 40 || vg == 41) {
+      *lookupCode = 0;
+      ep.numOfEps = 1;
+      ep.eps[0].port = 6000 + vg;
+      tstrncpy(ep.eps[0].fqdn, "node1", sizeof(ep.eps[0].fqdn));
+    }
+    return ep;
+  });
+  QueueDeploy(kStreamA);
+  HandleActions();
+  auto *status = static_cast<SStmStatus *>(taosHashGet(mStreamMgmt.streamMap, &kStreamA, sizeof(kStreamA)));
+  ASSERT_NE(nullptr, status);
+  EXPECT_EQ(TSDB_CODE_MND_STREAM_NOT_AVAILABLE, status->fatalError);
+  EXPECT_EQ(nullptr, status->triggerTask);
+  EXPECT_EQ(0, taosHashGetSize(mStreamMgmt.taskMap));
+  EXPECT_EQ(0, mStreamMgmt.toDeploySnodeTaskNum);
+  EXPECT_EQ(0, mStreamMgmt.toDeployVgTaskNum);
 }
 
 TEST_F(MndStreamDeployOwnershipTest, MetadataRecoveryRejectsVisibleVgroupBeforeVersionIncrement) {
