@@ -19,7 +19,7 @@ Entry point: taosExplorer → Data Ingestion → AVEVA Historian.
 
 Do not use the same record-count criteria to verify current-value reads and archive reads.
 
-## 1. Prerequisites {#前置条件}
+## 1. Prerequisites {#prerequisites}
 
 Obtain the address, port, authentication, and test tags from the Historian administrator. Confirm that the taosX or taosX-Agent host actually performing the reads has the required access environment. Record times, values, and quality/status for a short historical range. Have an authorized TDengine TSDB administrator create an independent target database in the taosExplorer Data Browser or taos CLI.
 
@@ -31,7 +31,7 @@ Obtain the address, port, authentication, and test tags from the Historian admin
 | Data comparison criteria | For historical samples, record the query method, time, value, and quality/status. Do not treat interpolated results as original change points. Confirm that the actual reading host's time zone agrees with the interpretation of source times without offsets. Check historical data spanning daylight saving time separately; checking only the browser time zone is insufficient. |
 | Target | Prepare an independent database and write identity. Determine supertables and child tables from the actual tag types; do not force all values to floating point. |
 
-## 2. Minimal historical migration {#最小历史迁移}
+## 2. Minimal historical migration {#minimal-historical-migration}
 
 Under **Data Ingestion**, click **Create New Task**, select AVEVA Historian, enter a name identifying the source and window, and select an independent target database and the agent that will actually run the task. With a direct connection, taosX reads the source; when an agent is selected, that agent reads it. Check the address, identity, and file permissions on the actual reading host.
 
@@ -50,7 +50,7 @@ Actual samples and mapping determine the target table structure. Do not assume t
 
 ![AVEVA Historian historical migration tags, range, and window configuration](../../assets/historian-migrate-v34312.webp)
 
-## 3. Choose a continuous synchronization method {#持续同步方式选择}
+## 3. Choose a continuous synchronization method {#choose-a-continuous-synchronization-method}
 
 | Mode | Main configuration and meaning |
 | --- | --- |
@@ -68,7 +68,7 @@ After selecting `Runtime.dbo.Live`, the page retains only relevant items such as
 
 ![Live continuous synchronization tags and polling interval](../../assets/historian-live-sync-v34312.webp)
 
-### 3.1 Fields for each mode {#各模式分别填写哪些字段}
+### 3.1 Fields for each mode {#fields-for-each-mode}
 
 | Field | Historical migration | History continuous synchronization | Live continuous synchronization |
 | --- | --- | --- | --- |
@@ -88,13 +88,13 @@ The initial tag value in the UI is `*`, which broadens the read scope. For the f
 
 Enter start/end times in the time zone selected on the page. Do not treat displayed values without offsets as UTC. Interpretation of actual source queries and returned times is also affected by the time zone of the taosX or taosX-Agent reading host. For historical data spanning a daylight saving time transition, check target times using known records from before and after the transition, not only current new values. Recheck the displayed fields after changing modes. Do not merely change the table name while retaining the old task's verification scope.
 
-### 3.2 Connection and advanced options {#连接与高级选项}
+### 3.2 Connection and advanced options {#connection-and-advanced-options}
 
 The UI initial connection timeout is 120 seconds. It limits only TCP connection establishment, not subsequent login, SQL execution, or the entire sample request. The initial reconnect attempt count is 10. The first attempt is immediate, with a wait before subsequent attempts; the initial interval is 5 seconds. Initial connections, connectivity checks, and sampling do not use the production query reconnect loop. Increasing retries does not resolve identity errors or slow SQL. A recovered connection does not guarantee that business data is complete; check the interruption window after recovery.
 
 Encryption level distinguishes transport encryption from server identity verification. Even when set to `Required`, this entry point still trusts the server certificate and does not provide the SQL Server ingestion parameters `trust_cert` or `trust_cert_ca`. Until strict identity verification requirements are confirmed, do not treat successful connectivity as security verification. The direct DSN encryption default differs from the UI initial value. Case, aliases, unknown-value fallback, duration units, and conditions are documented centrally in [AVEVA Historian read parameters](../../09-reference/03-dsn-and-parameters.md#historian-read-options); no duplicate parameter table is maintained here.
 
-### 3.3 From sample to target mapping {#从样例到目标映射}
+### 3.3 From sample to target mapping {#from-sample-to-target-mapping}
 
 1. First have the source administrator confirm that the test tag exists. Then click **Retrieve from Server** in the data mapping area and check each returned tag identifier, test range, time, value, and quality column. If the specified tags match nothing, sampling may fall back to other non-system tags. A nonempty sample does not prove that the entered tags matched. Stop immediately if returned tags differ; do not build a model or start the task from them. If the sample is empty, check tags, time, and source read permissions before creating potentially mismatched target tables.
 2. Add a rule only if the sample actually contains a string to split. For example, if `vValue` contains two values separated by a comma by agreement, select `split`, delimiter `,`, and count `2`, then check `vValue_0` and `vValue_1`. Do not split source values that are already numeric.
@@ -110,7 +110,7 @@ The following figure shows mapping for a set of numeric tags: target `ts` maps t
 
 `my_tag_*`, supertable `stb`, dates, and values in the figure are independent examples, not substitutes for the single-tag exercise provided by the source administrator. Before creating actual objects, confirm that the `DateTime` time zone agrees with target time interpretation. String-valued tags also cannot directly use the figure's `DOUBLE` type. After a correct preview, record the actual expanded database, supertable, child tables, and columns for query verification in section 4.
 
-### 3.4 Advanced options and raw data {#高级选项与原始数据}
+### 3.4 Advanced options and raw data {#advanced-options-and-raw-data}
 
 ![AVEVA Historian read batches, raw data retention, and health monitoring](../../assets/historian-advanced-v34312.webp)
 
@@ -120,7 +120,7 @@ The new form initially sets read concurrency to `0`, batch size to `10000`, and 
 
 Read concurrency and batch size apply to historical migration and the historical backfill phase of History synchronization. They do not control subsequent continuous polling for History or Live. For direct DSN defaults, zero values, and retention directory rules, see [AVEVA advanced parameters](../../09-reference/03-dsn-and-parameters.md#shared-historian-options). Check the values actually submitted by the form separately.
 
-### 3.5 Write error policy {#写入异常策略}
+### 3.5 Write error policy {#write-error-policy}
 
 Before saving the task, confirm each **Error Handling Policy** item. Check tag types, quality columns, and business time first. Automatic column expansion and target cache cannot reconstruct changes never captured between Live polls. Archives also do not replace source History data or raw data retention.
 
@@ -128,9 +128,9 @@ Before saving the task, confirm each **Error Handling Policy** item. Check tag t
 <Link id="缓存与归档的保留设置" />
 <Link id="保存后怎样验收" />
 
-For error actions, defaults, and cache and archive settings, see [Write errors](../03-processing-and-modeling/05-write-errors.md#按错误选择写入异常策略).
+For error actions, defaults, and cache and archive settings, see [Write errors](../03-processing-and-modeling/05-write-errors.md#choose-write-error-policies-by-error).
 
-## 4. Verification {#验收}
+## 4. Verification {#verification}
 
 In the taosExplorer Data Browser or taos CLI, query the actual mapped child tables and compare times and values for the same tag and window. Use the same source query criteria as the migration. Do not directly compare interpolated or aggregated results with target row counts.
 
@@ -156,7 +156,7 @@ ORDER BY ts;
 3. For History continuous synchronization, save separate verification results for the pre-start historical window and post-start new values. Normal new values do not rule out failed historical backfill. To verify lateness limits, the source administrator must provide records with known write times and business times.
 4. For Live, first record a current source value, then generate a new value and check the target after polling and processing. Changes overwritten between polls are not subject to historical migration completeness requirements.
 
-## 5. Troubleshooting {#故障排查}
+## 5. Troubleshooting {#troubleshooting}
 
 | Symptom | Checks |
 | --- | --- |
@@ -169,6 +169,6 @@ ORDER BY ts;
 
 For other task, write, and runtime issues, see [Troubleshooting by symptom](../../08-operations/06-troubleshooting.md).
 
-## 6. Stopping, recovery, and limitations {#停止恢复与限制}
+## 6. Stopping, recovery, and limitations {#stopping-recovery-and-limitations}
 
 Retain the original task and mapping and record verified boundaries. After recovery, check the historical window and new values separately for gaps and duplicates. Successful reconnection or an existing checkpoint does not replace data checks. Do not add `taskId` to a DSN yourself to obtain a recovery identity; it is not a user-overridable position. For interruption-window checks and backfill methods, see [Restarts, checkpoints, and store-and-forward](../../08-operations/04-restart-and-recovery.md). Intermediate changes missed by Live polling cannot be expected to backfill automatically on this basis. Reassess source load and recovery scope before stopping, changing modes, or expanding the tag range.

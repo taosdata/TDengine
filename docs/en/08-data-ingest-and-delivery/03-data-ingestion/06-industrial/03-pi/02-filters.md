@@ -7,7 +7,7 @@ sidebar_label: Dataset filtering
 
 import Link from '@docusaurus/Link';
 
-# PI dataset filtering {#pi-数据集筛选}
+# PI dataset filtering {#pi-dataset-filtering}
 
 :::info
 
@@ -17,7 +17,7 @@ Dataset filtering finds source objects, generates models, and saves discovery ru
 
 Entry point: taosExplorer → PI or PI backfill → Data Model Configuration → Dataset Filter.
 
-## 1. Choose by connection mode {#按连接方式选择}
+## 1. Choose by connection mode {#choose-by-connection-mode}
 
 | System and model | Filter unit | Final target granularity |
 | --- | --- | --- |
@@ -29,7 +29,7 @@ AF single-column mode still requires element and attribute context and cannot us
 
 When configured through a DSN, direct AF filters are selected by the presence of `filter_element`, `filter_path`, and `filter_template`, in that order. They are not intersected. Generic values, filter types, and aliases with model prefixes each have their own precedence. An empty prefixed value may also hide a later, narrower value. Download and review the objects again after each change. For the complete key names, see [PI model and filter parameters](../../../09-reference/03-dsn-and-parameters.md#pi-model-options).
 
-## 2. Name and path rules {#名称与路径规则}
+## 2. Name and path rules {#name-and-path-rules}
 
 `*` matches zero or more characters, and `?` matches one character. Exact names do not have `*` appended automatically. These rules are not regular expressions; do not enter `^Meter.*$`.
 
@@ -43,7 +43,7 @@ When configured through a DSN, direct AF filters are selected by the presence of
 
 <!-- autocorrect-disable -->
 
-### 2.1 element: name or exact parent path {#element名称或精确父路径}
+### 2.1 element: name or exact parent path {#element-name-or-exact-parent-path}
 
 <!-- autocorrect-enable -->
 
@@ -61,7 +61,7 @@ Every node in the parent path must exist exactly as specified. `*` and `?` apply
 
 <!-- autocorrect-disable -->
 
-### 2.2 path: wildcard matching of complete relative paths {#path完整相对路径通配}
+### 2.2 path: wildcard matching of complete relative paths {#path-wildcard-matching-of-complete-relative-paths}
 
 <!-- autocorrect-enable -->
 
@@ -75,7 +75,7 @@ For an actual path of `California\San Diego\Meter_001`, use `California\*\Meter_
 
 :::
 
-## 3. Model downloads and automatic addition {#下载模型与自动新增}
+## 3. Model downloads and automatic addition {#model-downloads-and-automatic-addition}
 
 1. Enter the filter and download the default configuration. Check the actual Points, elements, templates, and mappings, and confirm that they remain within the authorized scope.
 2. For a fixed single-column task, further trim the Point mappings and disable automatic addition. For AF multi-column mode, also review the template scope in the next section.
@@ -87,7 +87,7 @@ Dataset filtering, model-block `Filter` expressions, and SQL query filtering aft
 
 <Link id="pi-multicolumn-scope" />
 
-## 4. Multi-column templates and collection scope {#多列模板与采集范围}
+## 4. Multi-column templates and collection scope {#multi-column-templates-and-collection-scope}
 
 Multi-column collection is organized by AF template by default, with `ignore_template` defaulting to `false`. After `element` or `path` matches a templated `Meter_001`, the downloaded model may generate a `MeterTemplate` definition. The production task searches for all instances of that template. Neither disabling automatic addition nor trimming the downloaded file limits the template instances included during initialization.
 
@@ -101,6 +101,6 @@ Multi-column collection is organized by AF template by default, with `ignore_tem
 
 Verify scope with a separate test target. Ask the AF administrator to prepare two elements using the same template: the approved `Meter_001` and the unapproved `Meter_002`. Confirm that new values or specified historical data for the first element are written correctly, and that no extra tables or writes are created for the second. Also check the complete target child-table list and source tags. If `Meter_002` has already been collected, correct the configuration first, then handle the out-of-scope data through the approved process. Do not expand the backfill further.
 
-## 5. Checking unexpected matches {#匹配异常检查}
+## 5. Checking unexpected matches {#checking-unexpected-matches}
 
 If no objects match, check the system and model, filter unit, parent path or complete relative path, trailing backslash, case, leaf-element scope, and read identity, in that order. After correcting the problem, download a small-scope model again. Do not expand directly to a database-wide `*` and start production collection.

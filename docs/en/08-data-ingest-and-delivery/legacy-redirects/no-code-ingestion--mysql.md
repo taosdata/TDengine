@@ -10,4 +10,4 @@ import LegacyRedirect from '../_partials/_legacy-redirect.jsx';
 
 ## Legacy link redirect
 
-<LegacyRedirect docId="data-ingest-and-delivery/data-ingestion/databases/mysql" fragments={{"异常处理策略": ["data-ingest-and-delivery/data-ingestion/databases/mysql", "#写入异常策略"], "configure-exception-handling": ["data-ingest-and-delivery/data-ingestion/databases/mysql", "#写入异常策略"]}}>Open the current documentation</LegacyRedirect>
+<LegacyRedirect docId="data-ingest-and-delivery/data-ingestion/databases/mysql" fragments={{"异常处理策略": ["data-ingest-and-delivery/data-ingestion/databases/mysql", "#write-error-policy"], "configure-exception-handling": ["data-ingest-and-delivery/data-ingestion/databases/mysql", "#write-error-policy"]}}>Open the current documentation</LegacyRedirect>

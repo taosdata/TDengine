@@ -1,12 +1,12 @@
 import Link from '@docusaurus/Link';
 
-## 15. KingHistorian read parameters {#kinghistorian-读取参数}
+## 15. KingHistorian read parameters {#kinghistorian-read-parameters}
 
 The following 16 names include connection aliases and keys used only for point browsing. They do not represent 16 independent collection features and are not same-named CLI arguments. Shared advanced options, point-list fields, and target write parameters are outside this table's scope. For operation, dependencies, and models, see [KingHistorian](../03-data-ingestion/06-industrial/05-kinghistorian.md).
 
 The source address is `kinghist://USER:PASSWORD@host:5678`. Only the first address is used; the default port is 5678. Host and credentials are required. Actual reads require Windows and a matching SDK. A Linux management service must read through a Windows agent that meets these requirements. Shell-quote the entire DSN. CSV content, paths, plus signs in date offsets, and other reserved characters still require URL encoding.
 
-### 15.1 Connection and retries {#连接与重试}
+### 15.1 Connection and retries {#connection-and-retries}
 
 | Parameter and type | When unset and units | Required and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -15,7 +15,7 @@ The source address is `kinghist://USER:PASSWORD@host:5678`. Only the first addre
 | <Link id="kinghistorian-source-max-retries" /> `max_retries`<br />Nonnegative integer | 10<br />Unit: retries beyond the initial historical query | No; reconnect-and-requery path after historical query failure | 0 means no retries, unlike AVEVA's promotion to 1. Each historical query executes once, then on failure waits, reconnects, and requeries within the budget. Reconnection failure itself may return immediately. Initial connection and real-time subscriptions do not use this historical retry mechanism. It does not guarantee automatic recovery from every disconnection. |
 | <Link id="kinghistorian-source-retry-interval" /> `retry_interval`<br />Nonnegative integer | 5<br />Unit: seconds | No; before retrying a failed historical query | 0 means no wait. This is not inter-window wait interval or real-time min_elapsed. Shortening it increases source connection pressure during failures. It is not a promise of real-time disconnection recovery or historical backfill. |
 
-### 15.2 Collection and point lists {#采集与点表}
+### 15.2 Collection and point lists {#collection-and-point-lists}
 
 | Parameter and type | When unset and units | Required and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -28,7 +28,7 @@ The source address is `kinghist://USER:PASSWORD@host:5678`. Only the first addre
 | <Link id="kinghistorian-source-interval" /> `interval`<br />Nonnegative integer | 1000<br />Unit: milliseconds | No; waits after processing each history window | 0 means no wait. It is not the unit of time_range and does not accept duration strings such as 1s. Actual intervals also include source query and processing time, so this is not a strictly fixed frequency. It does not control realtime subscription intervals. |
 | <Link id="kinghistorian-source-min-elapsed" /> `min_elapsed`<br />Nonnegative integer; use an SDK-supported value no greater than 4294967295 | 1000<br />Unit: milliseconds | No; minimum interval for realtime source subscriptions | Passed directly to the SDK subscription request. It does not actively generate evenly spaced samples or guarantee one row per interval. Excessively large integers may truncate when converted to 32 bits. Successful parsing alone does not establish a valid range. Confirm actual minimum values and the meaning of 0 with the vendor SDK; do not assume it disables rate limiting. Unused by history. |
 
-### 15.3 Point browsing {#点位浏览}
+### 15.3 Point browsing {#point-browsing}
 
 | Parameter and type | When unset and units | Required and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -37,7 +37,7 @@ The source address is `kinghist://USER:PASSWORD@host:5678`. Only the first addre
 | <Link id="kinghistorian-source-tag-name-mask" /> `tag_name_mask`<br />Source point name mask string | Unset<br />Unit: none | No; vendor filtering during point browsing/download | For example `OPC*`. Without a specific group, this path does not apply the mask. With a group containing points, it queries by mask but no longer guarantees restriction to that group. This is not a permission or collection-scope boundary. Check downloaded point names. It is not SQL, regex, or a production collection filter expression, and differs from the additional property options in tags. |
 | <Link id="kinghistorian-source-tags" /> `tags`<br />Comma-separated integer property IDs, or lowercase all | All default properties<br />Unit: property option ID, not point name | No; selects additional tag properties for browsing/download | Not the names of points to collect; do not copy AVEVA tags. Numeric but unknown property IDs are ignored. Nonnumeric entries or spaces may fail. Does not restrict production collection objects or guarantee every requested property appears in the actual template. |
 
-### 15.4 Entry points, time, and recovery {#入口时间与恢复}
+### 15.4 Entry points, time, and recovery {#entry-points-time-and-recovery}
 
 Browsing `tags` are property identifiers, not a source point-name list. Production collection objects come from the reviewed CSV. Every CSV point needs an explicit `type`. `enabled=0` may delete the corresponding target child table; disabling is not a safe pause. File existence or successful CSV parsing does not prove DLLs, source data, or target writes are available.
 

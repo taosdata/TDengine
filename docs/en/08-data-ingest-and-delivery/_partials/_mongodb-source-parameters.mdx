@@ -1,12 +1,12 @@
 import Link from '@docusaurus/Link';
 
-## 21. MongoDB Read Parameters {#mongodb-读取参数}
+## 21. MongoDB Read Parameters {#mongodb-read-parameters}
 
 The following named query parameters belong in the MongoDB source DSN for `taosx run --from`. There are 22 case-sensitive keys, not standalone CLI options. This table excludes shared read/write performance, health-monitoring, transformation, and target parameters. Distinguish initial UI values from direct DSN defaults. For the complete configuration process, see [MongoDB](../03-data-ingestion/05-databases/07-mongodb.md).
 
 The address format is `mongodb://USER:PASSWORD@host:port`. Explicitly provide host and port. Only the first address is used as the initial connection address; comma-separated addresses are not a complete initial node list. Username and password belong in the address authentication section, not same-named query keys. Shell-quote the complete DSN and URL-encode reserved characters in JSON, placeholders, time zone plus signs, passwords, and file paths. Shell quoting does not replace URL encoding or encrypt credentials.
 
-### 21.1 Connection and Authentication {#连接与认证}
+### 21.1 Connection and Authentication {#connection-and-authentication}
 
 | Parameter and type | When unset and units | Required and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -19,7 +19,7 @@ The address format is `mongodb://USER:PASSWORD@host:port`. Explicitly provide ho
 | <Link id="mongodb-source-app-name" /> `app_name`<br />String | Not explicitly set<br />Units: none | No; client connection establishment | Distinguishes application connections in MongoDB. Does not determine TDengine target database, supertable, or child table names. Use a traceable task name without credentials. |
 | <Link id="mongodb-source-compressors" /> `compressors`<br />Single compressor name | No compressor configured<br />Units: none | No; source/client connection compression negotiation | This entry point parses one string as one compressor, such as zstd, not an arbitrary comma-separated compressor list. Invalid values fall back to unconfigured. Absence of parsing errors does not prove compression is active. Check source support and dependencies before use. |
 
-### 21.2 TLS and Files {#tls-与文件}
+### 21.2 TLS and Files {#tls-and-files}
 
 | Parameter and type | When unset and units | Required and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -27,7 +27,7 @@ The address format is `mongodb://USER:PASSWORD@host:port`. Explicitly provide ho
 | <Link id="mongodb-source-ca-file-path" /> `ca_file_path`<br />File path on execution host | None; empty string counts as absent<br />Units: path | Required when TLS enabled; TLS connection | Enter a CA file path, not certificate contents. Paths starting with @ resolve relative to the taosX data directory; other paths follow the execution process environment. Prefer explicit absolute paths and check actual service-identity read permissions. Providing a CA does not establish strict identity verification. |
 | <Link id="mongodb-source-cert-key-file-path" /> `cert_key_file_path`<br />File path on execution host | None; empty string counts as absent<br />Units: path | Required when TLS enabled; TLS connection | Point to a file containing the client certificate and private key, supplied together with a CA. A public certificate alone is incomplete. @ prefixes resolve relative to the taosX data directory. This is not arbitrary secret-content interpolation syntax. The file must be readable on the host actually executing the task. |
 
-### 21.3 Queries and Windows {#查询与窗口}
+### 21.3 Queries and Windows {#queries-and-windows}
 
 | Parameter and type | When unset and units | Required and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -43,7 +43,7 @@ The address format is `mongodb://USER:PASSWORD@host:port`. Explicitly provide ho
 | <Link id="mongodb-source-delay" /> `delay`<br />Nonnegative duration with units | 5s; not the initial UI value of 0 seconds<br />Units: for example 0s, 5s, 1m | No; continuous reads near current time | The safe watermark is current time minus delay. After history reaches it, checks run about once per second and read when the pending range exceeds a fixed 10 seconds. interval only divides windows. Does not rescan all historical windows already passed or synchronize arbitrary updates/deletions of old documents. Confirm explicitly in both UI and direct DSN. |
 | <Link id="mongodb-source-sample-data-limit" /> `sample_data_limit`<br />Nonnegative 32-bit integer | 5<br />Units: sample documents | No; server sample retrieval | Limits sample count, not total production-task rows. The UI maximum of 100 is not a fixed direct DSN maximum. Start with a few representative samples. Do not use 0 for an effective preview or increase source load without bounds to cover structural differences. |
 
-### 21.4 TLS and Window Verification {#tls-与窗口验收}
+### 21.4 TLS and Window Verification {#tls-and-window-verification}
 
 TLS requires both `ca_file_path` and `cert_key_file_path`. Setting only `tls=true`, uploading only one file, or entering file contents instead of paths is incomplete. Both valid paths enable TLS; do not rely on `tls=false` to force it off. The connection does not strictly verify certificate validity and server host name. Confirm the delivery solution first if strict identity checking is required. A successful connection check does not verify identity checking or business collection reads.
 
@@ -51,6 +51,6 @@ The query field is named `sql`, but contains a MongoDB JSON condition template. 
 
 An explicit subtable field reference is `$field{"region}code"}`. Escape the name as a JSON string and place the placeholder at an object member position. Complete condition objects can be `{${site}}` or `{$field{"site"}}`; neither `{"site":${site}}` nor `{"site":{"$in":[${site}]}}` is valid, including in earlier versions. During upgrade validation, preview existing templates using **Retrieve from Server**. Unambiguous legacy references need no change. A position matching multiple configured fields, such as `region` and `region}`, fails even if only one expansion yields valid JSON. Replace it with `$field{"region"}` or `$field{"region}"}`, then preview again.
 
-Grouping distinct values come from all documents in all collections involved in the import, excluding `null` and `undefined`. If any configured subtable field still has no usable value after combining collections, a warning names the field and that import is skipped. For the task time zone's page source, edit-preservation rules, and expansion examples, see [MongoDB Key Configuration](../03-data-ingestion/05-databases/07-mongodb.md#关键配置).
+Grouping distinct values come from all documents in all collections involved in the import, excluding `null` and `undefined`. If any configured subtable field still has no usable value after combining collections, a warning names the field and that import is skipped. For the task time zone's page source, edit-preservation rules, and expansion examples, see [MongoDB Key Configuration](../03-data-ingestion/05-databases/07-mongodb.md#key-configuration).
 
 Check target records individually by source collection, window, business-time type, and device. Sorting does not guarantee target arrival order for concurrent windows. Delay only allows commit time for data not yet read; it is not Change Stream replication of historical updates/deletions. Resume the original task and state rather than changing the start to skip a backlog. See [Restart, Checkpoints, and Store-and-Forward](../08-operations/04-restart-and-recovery.md).

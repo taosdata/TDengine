@@ -8,7 +8,7 @@ sidebar_label: Diagnostics and tickets
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-# Diagnostic packages and support tickets {#诊断包与工单}
+# Diagnostic packages and support tickets {#diagnostic-packages-and-support-tickets}
 
 :::info
 
@@ -20,13 +20,13 @@ Where to operate: taosExplorer task information, logs and configuration on actua
 
 Distinguish confirmed impact from issues awaiting investigation and state each check's results.
 
-## 1. Describe the issue {#问题说明}
+## 1. Describe the issue {#describe-the-issue}
 
 Describe expected behavior, actual symptoms, first occurrence time and time zone, affected tasks, and data scope. State the last known normal time, whether reproduction is continuous, and any preceding upgrade, configuration, node, network, or permission changes.
 
 Distinguish confirmed missing data, lag, and duplicates from unverified impact. Instead of just “no data,” specify the target database, table, time range, and missing source record.
 
-## 2. Prepare the diagnostic directory in order {#按顺序整理诊断目录}
+## 2. Prepare the diagnostic directory in order {#prepare-the-diagnostic-directory-in-order}
 
 1. Follow the platform instructions below to choose a separate, access-controlled diagnostic directory outside task caches, checkpoints, and business backups. Replace paths and incident identifiers with actual values.
 2. Create an issue description recording failure time and time zone, task ID, current impact, and recent changes, then collect materials from the table below. Preserve logs and short-retention source evidence first rather than waiting for all materials to be ready.
@@ -36,7 +36,7 @@ Distinguish confirmed missing data, lag, and duplicates from unverified impact. 
 <Tabs groupId="operating-system">
 <TabItem value="linux" label="Linux">
 
-### 2.1 Prepare a diagnostic directory on Linux {#在-linux-主机准备诊断目录}
+### 2.1 Prepare a diagnostic directory on Linux {#prepare-a-diagnostic-directory-on-linux}
 
 Run these Bash commands on the Linux host organizing materials. The example uses the current operator's home directory and does not require changing permissions on taosX service directories:
 
@@ -61,7 +61,7 @@ Run in PowerShell on the Windows host organizing materials. This example uses th
 ```powershell
 $diagnosticRoot = Join-Path $env:USERPROFILE 'taosx-diagnostics'
 $caseDir = Join-Path $diagnosticRoot 'case-001'
-if (Test-Path -LiteralPath $caseDir) { throw '事件目录已存在 请使用新的事件编号' }
+if (Test-Path -LiteralPath $caseDir) { throw 'The incident directory already exists. Use a new incident identifier.' }
 New-Item -ItemType Directory -Path $caseDir -ErrorAction Stop | Out-Null
 Get-Acl -LiteralPath $caseDir | Format-List Owner,AccessToString
 ```
@@ -71,7 +71,7 @@ Check directory ownership and access lists. Only authorized personnel should rea
 </TabItem>
 </Tabs>
 
-## 3. Collect necessary materials {#收集必要材料}
+## 3. Collect necessary materials {#collect-necessary-materials}
 
 | Material | Required contents |
 | --- | --- |
@@ -105,11 +105,11 @@ case-001/
 
 This structure is a reference for manual organization. taosX does not automatically generate packages in this format. `manifest.txt` lists each file's source host, component, time range, time zone, and redaction status. For unattached large files, note their on-site location and size.
 
-### 3.1 Alternatives when monitoring or archives are missing {#缺少监控或归档时的替代材料}
+### 3.1 Alternatives when monitoring or archives are missing {#alternatives-when-monitoring-or-archives-are-missing}
 
 If monitoring was not enabled beforehand, do not fabricate historical failure charts. Provide existing logs, task states, source/target samples, and current host resources, noting that collection occurred after the failure. If error archives are absent, state the policy, directory check results, and whether rotation may have occurred. No archive does not mean no failure. If necessary, reproduce under control in isolation or a small-scope task and collect additional evidence using the same definitions.
 
-## 4. Redaction checks {#脱敏检查}
+## 4. Redaction checks {#redaction-checks}
 
 For backup/restore failures, add the mechanism, initial and target points, relative file inventory, layout-marker presence, copy verification, restore target, and a few data differences. Do not attach complete backup chains by default. For TLS or DSN protection failures, add certificate validity, errors, and configured paths, not private keys. If parameter origins are unclear, record effective startup entry points and overrides using [Configuration files](../09-reference/02-configuration.md). Do not send complete service environments externally.
 
@@ -125,21 +125,21 @@ Do not remove task IDs, time zones, error codes, time units, or field types need
 
 Before submission, open samples of each file category, search all text for password fields, `token`, `Authorization`, DSN usernames/passwords, and other sensitive content, then review manually. No search matches do not prove complete redaction. If the issue depends on specific business values, first agree on a secure channel and minimal sample with support. Do not upload entire archives, databases, or cache directories directly.
 
-## 5. Support ticket template {#工单内容模板}
+## 5. Support ticket template {#support-ticket-template}
 
 ```text
-问题：
-预期行为与实际行为：
-首次发生时间与时区／最近正常时间：
-受影响任务、Xnode、代理及源目标：
-各组件版本与操作系统：
-数据影响范围及确认依据：
-故障前的变更：
-已执行的检查、操作及结果：
-当前任务状态与完整错误：
-复现步骤或最小样本：
-附件清单及各自覆盖时段：
-当前恢复条件（源端保留期、缓存、备份）：
+Problem:
+Expected and actual behavior:
+First occurrence time and time zone / last known normal time:
+Affected tasks, Xnodes, agents, and source/target systems:
+Component versions and operating systems:
+Data impact scope and basis for confirmation:
+Changes before the failure:
+Checks, actions, and results already performed:
+Current task status and complete error:
+Reproduction steps or minimal sample:
+Attachment list and the period each covers:
+Current recovery conditions (source retention, cache, backup):
 ```
 
 Submit through the actual support channel and provide a reachable on-site contact. Explicitly note deleted tasks, cleaned files, and irrecoverable logs to avoid mistaking missing evidence for a component having reported no errors.
@@ -149,7 +149,7 @@ Final checks before sending: attachments open, the failure period is covered, ta
 <Tabs groupId="operating-system">
 <TabItem value="linux" label="Linux">
 
-### 5.1 Package redacted submission copies on Linux {#linux-下打包已脱敏的提交副本}
+### 5.1 Package redacted submission copies on Linux {#package-redacted-submission-copies-on-linux}
 
 Confirm that `case-001` above contains only inspected external submission copies, no symbolic links to original sensitive materials, and no private keys, keytabs, recovery originals, or active caches. Then package it with `tar`. The example output is outside the incident directory to avoid including the archive itself:
 
@@ -173,7 +173,7 @@ Run on the Windows host organizing materials. The incident directory from above 
 
 ```powershell
 $packageFile = Join-Path $diagnosticRoot 'case-001.zip'
-if (Test-Path -LiteralPath $packageFile) { throw '压缩包已存在 请使用新的文件名' }
+if (Test-Path -LiteralPath $packageFile) { throw 'The archive already exists. Use a new file name.' }
 Compress-Archive -LiteralPath $caseDir -DestinationPath $packageFile -ErrorAction Stop
 Get-Item -LiteralPath $packageFile | Select-Object FullName,Length,LastWriteTime
 ```
@@ -185,7 +185,7 @@ Open the generated ZIP in File Explorer, check its incident directory and `manif
 
 Compression is not encryption. Whether using ZIP or `.tar.gz`, transfer through authorized channels and control access as required. Submit only after the manifest, actual files, and redaction results match.
 
-## 6. Retain materials after submission {#提交后留存材料}
+## 6. Retain materials after submission {#retain-materials-after-submission}
 
 Retain on-site originals, diagnostic copies, submission times, subsequent operations, and every verification result. Add new changes to the timeline during handling to avoid mixing materials from different configurations and runs.
 

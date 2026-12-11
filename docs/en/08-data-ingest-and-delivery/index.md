@@ -5,7 +5,7 @@ description: "Data ingestion and publishing"
 sidebar_label: Data Ingestion and Delivery
 ---
 
-# Data ingestion and publishing {#数据接入与发布}
+# Data ingestion and publishing {#data-ingestion-and-publishing}
 
 taosX is the data integration component of TDengine TSDB Enterprise. It transfers data between external systems, TDengine TSDB clusters, and files in different formats. During ingestion, taosX performs parsing, transformation, and target table mapping. taosd stores and queries the data. taosX handles only data transfer, not database storage.
 

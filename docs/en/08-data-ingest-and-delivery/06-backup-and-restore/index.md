@@ -5,7 +5,7 @@ description: "Backup and Restore"
 sidebar_label: Backup and Restore
 ---
 
-# Backup and Restore {#备份与恢复}
+# Backup and Restore {#backup-and-restore}
 
 taosX provides logical backup and restore for databases and tables: subscription-based backups periodically save changes to a database or supertable, while query-based table backups save specified child tables or regular tables. Full cluster backups are performed by the TSDB engine. taosdump is a separate tool. Neither belongs to taosX.
 
@@ -15,13 +15,13 @@ For complete backup plans, S3 offloading, restoration to a backup point, off-sit
 
 :::
 
-## 1. Before Restoration {#恢复前确认}
+## 1. Before Restoration {#before-restoration}
 
 1. Identify the objects to restore, backup point, target cluster, and permitted write scope. Use an isolated environment or an approved empty target database.
 2. Verify the complete chain from the initial backup point to the target backup point, layout marker, file inventory, and version compatibility. Obtain missing files before proceeding; do not skip errors.
 3. After restoration, verify objects, schema, time range, values, and tags. Task completion or an exit code of `0` alone does not prove a successful restore.
 
-## 2. Further Reading {#进一步阅读}
+## 2. Further Reading {#further-reading}
 
 - [Data Backup and Restoration](../../12-operations-and-tooling/02-operations/10-backup.md): backup plans, backup files, S3 offloading, off-site restoration with `taosx`, table backups, restore drills and verification, and common errors.
 - [Backup and restore parameters](../09-reference/03-dsn-and-parameters.md#backup-restore-options): parameter definitions for sources, target tasks, and table backups.

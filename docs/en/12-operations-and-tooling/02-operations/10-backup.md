@@ -115,7 +115,7 @@ Column meanings:
 | `full` | Whether this is a full backup; `1` means full backup. |
 | `encrypted` | Whether the backup is encrypted; `1` means encrypted. |
 | `size` | Total backup file size in bytes. |
-| `vgroups` | Completed vgroups and total vgroups requiring backup, in the format `<已完成>/<总数>`. |
+| `vgroups` | Completed vgroups and total vgroups requiring backup, in the format `<completed>/<total>`. |
 | `start_time` | Backup start time. |
 | `update_time` | Last update time of the backup record. |
 
@@ -276,7 +276,7 @@ Enable S3 offloading to upload backup files to S3 storage. Provide:
 5. Bucket: bucket name.
 6. Region: bucket region.
 7. Object Prefix: backup object prefix, similar to an S3 directory.
-8. Local backup retention period: selects `.z` files older than `当前时间 - backup_retention_period`.
+8. Local backup retention period: selects `.z` files older than `current time - backup_retention_period`.
 9. Local backup retention count: selects older remaining `.z` files exceeding `backup_retention_size`.
 
 **Notes:**
@@ -359,7 +359,7 @@ Besides creating tasks in taosExplorer, copy backup files to another cluster and
 New task-level backups are saved directly under the task ID:
 
 ```text
-<备份根目录>/
+<backup root>/
 └── <task_id>/
     ├── .taosx-backup-layout
     ├── <topic>-<timestamp>-<vgroup>-<index>.z
@@ -391,7 +391,7 @@ For backups of actual jobs, copy the job directory containing `.z` and `.mz` and
    find /tmp/10 -type f \( -name '.taosx-backup-layout' -o -name '*.z' -o -name '*.mz' \) -print
    ```
 
-   Compare relative paths, file counts, sizes, and SHA-256 between source and copy. If source files are changing, first obtain a stable copy. On Linux, run `sha256sum -- '完整路径'` for the same stable file at each end, then compare inventories by relative path. On a Windows restore host, list and hash files in PowerShell:
+   Compare relative paths, file counts, sizes, and SHA-256 between source and copy. If source files are changing, first obtain a stable copy. On Linux, run `sha256sum -- '<full path>'` for the same stable file at each end, then compare inventories by relative path. On a Windows restore host, list and hash files in PowerShell:
 
    ```powershell
    Get-ChildItem -LiteralPath 'D:\taosx-restore\10' -Force -File -Recurse |
@@ -422,13 +422,13 @@ For backups of actual jobs, copy the job directory containing `.z` and `.mz` and
    For legacy task-level directories without markers, specify the layout explicitly to skip legacy detection:
 
    ```shell
-   # 备份文件直接位于 /tmp/10
+   # Backup files are directly under /tmp/10
    taosx run \
      -f 'local:/tmp/10?to=now&watch=false&layout=task_dir' \
      -t 'taos:///db01' \
      -vv
 
-   # 备份文件位于 /tmp/10/-1
+   # Backup files are under /tmp/10/-1
    taosx run \
      -f 'local:/tmp/10?to=now&watch=false&layout=legacy_job_dir' \
      -t 'taos:///db01' \
@@ -499,7 +499,7 @@ In PowerShell on Windows, use the actual `taosx.exe` path and Windows backup dir
 & 'C:\TDengine\taosx.exe' run -f 'taos://USER:PASSWORD@localhost:6030/db01?tables=d0,d1,table1' -t 'local:D:/taosx-backup/table-set' -v
 ```
 
-`tables` is a comma-separated list of **child tables** or **regular tables**, not supertables. For supertables, use `stables`. Alongside inline names, use `@文件路径` to read one name per line from a file; both forms can be mixed:
+`tables` is a comma-separated list of **child tables** or **regular tables**, not supertables. For supertables, use `stables`. Alongside inline names, use `@file_path` to read one name per line from a file; both forms can be mixed:
 
 ```shell
 taosx run \
@@ -513,7 +513,7 @@ taosx run \
 1. For child tables, the backup automatically includes parent supertable creation statements. Restoration creates supertables before child tables. Other child tables of those parents are not backed up.
 2. With `tables`, `stables`, and `select` together, precedence is `stables` > `tables` > `select`. Lower-priority parameters are ignored with a warning in `taosx` logs.
 3. Use one table name per file line. Blank and whitespace-only lines are ignored, and duplicate names retain only their first occurrence (`taosx` logs report `duplicate_or_trim_empty_table_names`). Nonempty lines are not trimmed; ` t1 ` is queried literally with whitespace and fails. Lines beginning with `#` are table names, not comments, and fail. Use UTF-8 and clean file contents.
-4. Relative paths in `@文件路径` are based on the working directory where `taosx` runs. Absolute paths are recommended.
+4. Relative paths in `@file_path` are based on the working directory where `taosx` runs. Absolute paths are recommended.
 5. Combine `tables` with `start`, `end` (data time range only), `schema_only` (schema only), or `workers` (task concurrency, also aliased as `concurrency`). For example, back up only September 2, 2025 for specified tables:
 
    ```shell
@@ -528,14 +528,14 @@ taosx run \
 6. Use plain table names for backup. `tables` exactly matches `information_schema.ins_tables.table_name` and does not support synchronization's `{stable}.{table}` syntax in [taosX Reference](../03-components/06-taosx.md). `meters.d0` is a literal name and produces a table-not-found error (`table 'meters.d0' not exists in database '<db>'`).
 
 7. For strict scope, use a checked `tables` list. Alongside selected supertables and their children, `stables` mode also obtains every regular table in the source database. It is not a strict supertable allowlist. All object selections empty or omitted falls back to the whole database; empty values do not mean “back up no tables.”
-8. Even if `stables` takes precedence, configuration may still read `tables=@文件`. Unreadable lower-priority files may prevent startup; remove unrelated selection parameters.
+8. Even if `stables` takes precedence, configuration may still read `tables=@file`. Unreadable lower-priority files may prevent startup; remove unrelated selection parameters.
 9. Establish a same-load baseline with default concurrency, then set positive `concurrency` in the source DSN. Do not use `0` for automatic or unlimited; pending data may wait until cancellation. More concurrency does not guarantee faster file writing. Change one item at a time and compare memory, queries, disk, and results for the same objects and window.
 10. Target file size is a rotation threshold checked at the end of one table's or query result's data segment. A large result may exceed it. Check free disk space; file count or compression ratio does not replace completeness verification.
 11. `select` executes during both checking and production reading without appended `start` or `end`; put time conditions in SQL. The checking query runs before waiting for `upcoming` or handling `schema_only`, so neither prevents query load. Schema may still include all database tables, and `select_name` does not automatically create result tables matching arbitrary projections. Confirm returned fields, schema, and replay compatibility first.
 12. `schema_only=true` skips subsequent data export, subject to the `select` preliminary-query exception above. A separate clean directory usually contains only `schema.meta`, without `.z`, and can still restore schema. Mixed `.z` files with a missing final schema file do not prove recognition or completeness.
 13. Query backup `max_retry` and `retry_interval` do not guarantee automatic retry and completion. Accepted S3 configuration does not upload automatically. Handle failures using summaries and logs below, then obtain a complete backup in a separate directory. “Parameter accepted” does not mean retries or uploads happened.
 
-Append source options inside the quoted `-f` DSN using `&` if `?` already exists. Append target options inside `-t local:...`. Do not use them as standalone `taosx --参数` options.
+Append source options inside the quoted `-f` DSN using `&` if `?` already exists. Append target options inside `-t local:...`. Do not use them as standalone `taosx --<option>` options.
 
 #### Check Table Backup Results
 
@@ -543,7 +543,7 @@ After backup, the directory contains `schema.meta` metadata and `.z` data files.
 
 1. Find `taos_to_local backup summary` in logs on the actual execution host. Confirm `input_tables`, `success_tables`, and `failed_tables` are intended input, successful, and failed table counts. Terminal output or exit code alone is insufficient.
 2. These counts and failure lists apply to `tables` selection. Whole-database, `stables`, and `select` modes need not produce the same summary. Early pipeline termination may omit complete summaries or failure lists. No list does not mean zero failures; some final schema retrieval issues may only warn. Check all errors, warnings, cancellations, and actual artifacts during backup.
-3. If `failed_tables-<毫秒时间戳>.txt` exists, preserve it and inspect failed names and errors. Some failed tables may coexist with `schema.meta.1`; two schema files plus some data do not prove completeness. Fix failures and obtain a checked backup in a separate directory; do not mix runs.
+3. If `failed_tables-<millisecond timestamp>.txt` exists, preserve it and inspect failed names and errors. Some failed tables may coexist with `schema.meta.1`; two schema files plus some data do not prove completeness. Fix failures and obtain a checked backup in a separate directory; do not mix runs.
 4. Preserve `schema.meta`, final `schema.meta.1` generated on normal completion, and all `.z` files. With `.z` but no `schema.meta.1`, restoration may not recognize a query backup. Do not copy, rename, or fabricate schema files yourself. Empty windows may produce no data files; compare source queries and logs to distinguish expected emptiness from failure.
 5. Direct CLI table backups have no task-level `.taosx-backup-layout` or `.mz` incremental files. Do not fabricate them or generalize this directory convention to all entry points.
 

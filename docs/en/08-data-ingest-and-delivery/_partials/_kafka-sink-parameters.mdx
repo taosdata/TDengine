@@ -1,6 +1,6 @@
 import Link from '@docusaurus/Link';
 
-## 27. Kafka Publishing Parameters {#kafka-发布参数}
+## 27. Kafka Publishing Parameters {#kafka-publishing-parameters}
 
 This section covers 22 named target `--to` keys. Eleven connection/authentication fields reuse [Kafka Connection and Authentication Definitions](../09-reference/03-dsn-and-parameters.md#kafka-read-options) on this page; their types, defaults, and file semantics are not repeated. Remaining fields are listed below. They are neither read parameters nor standalone CLI options. See [Publish to Kafka](../05-publishing-and-export/02-kafka-publishing.md) for operation, GUI initial values, and downstream verification.
 
@@ -8,7 +8,7 @@ Connection/authentication fields are `ca`, `ca_password`, `cert`, `cert_key`, `s
 
 Format: `kafka://host:port?data_topic=taosx.test.meters&auto_create_topic=false`. Quote the complete DSN for the shell and URL-encode reserved template, path, and credential characters. `group.id`, `with.data`, `with.meta`, and `recv_timeout` belong in the source TMQ DSN, not this target table.
 
-### 27.1 Routing and Events {#路由与事件}
+### 27.1 Routing and Events {#routing-and-events}
 
 | Parameter and type | When unset and unit | Required and applicability | Usage |
 | --- | --- | --- | --- |
@@ -17,7 +17,7 @@ Format: `kafka://host:port?data_topic=taosx.test.meters&auto_create_topic=false`
 | <Link id="kafka-sink-data-key" /> `data_key`<br />String or template | No message Key<br />Unit: none | No; data messages | Leading/trailing whitespace is trimmed; empty means unset. Event context variables can be used, but value, site, or stable are not automatically included. A stable Key helps partitioning but cannot guarantee global order across all source partitions, Topics, and events. |
 | <Link id="kafka-sink-meta-key" /> `meta_key`<br />String or template | Falls back to data_key with with.data=true; no fallback in metadata-only mode<br />Unit: none | No; metadata messages | An explicit nonempty value wins; whitespace means unset. Metadata-only mode does not use data_key even if supplied. Set meta_key directly if needed. Check actual event variables: supertable-create events have no table variable. |
 
-### 27.2 Publishing Batches {#发布批次}
+### 27.2 Publishing Batches {#publishing-batches}
 
 | Parameter and type | When unset and unit | Required and applicability | Usage |
 | --- | --- | --- | --- |
@@ -26,7 +26,7 @@ Format: `kafka://host:port?data_topic=taosx.test.meters&auto_create_topic=false`
 | <Link id="kafka-sink-batch-size" /> `batch_size`<br />Nonnegative integer; use positive values normally | 1000<br />Unit: message-count trigger threshold | No; send checks after accumulating source messages | Controls triggering with batch_timeout. Not bytes or a strict batch cap: one source block adding many messages can exceed it. 0 does not disable publishing or allow unlimited backlog. Omitted or whitespace uses the default. |
 | <Link id="kafka-sink-batch-timeout" /> `batch_timeout`<br />Nonnegative integer duration, ms or s suffix supported | 5s<br />Unit: explicit unit; bare integers are milliseconds | No; after initial pending messages enter the current batch | Expiry triggers sending even below the count threshold; 0 means no additional batching wait. Not an end-to-end delivery cap or idle-exit timeout. Kafka read-side counterparts use milliseconds and environment overrides; do not copy between directions. |
 
-### 27.3 Automatic Topic Creation {#自动建主题}
+### 27.3 Automatic Topic Creation {#automatic-topic-creation}
 
 | Parameter and type | When unset and unit | Required and applicability | Usage |
 | --- | --- | --- | --- |
@@ -34,15 +34,15 @@ Format: `kafka://host:port?data_topic=taosx.test.meters&auto_create_topic=false`
 | <Link id="kafka-sink-auto-create-topic-partitions" /> `auto_create_topic_partitions`<br />Signed 32-bit integer, at least 1 | Unset; Broker defaults apply<br />Unit: partitions | No; auto_create_topic=true and creation needed | GUI 1–1024 is a form constraint, not the same CLI cap or proof of cluster capacity. Explicit invalid values fail configuration validation even when automatic creation is off. This is not publishing concurrency. |
 | <Link id="kafka-sink-auto-create-topic-replication-factor" /> `auto_create_topic_replication_factor`<br />Signed 32-bit integer, at least 1 | Unset; Broker defaults apply<br />Unit: replicas | No; auto_create_topic=true and creation needed | Subject to available Brokers and cluster policy. GUI 1–128 is neither the same CLI cap nor a delivery guarantee. Invalid explicit values fail configuration; -1 does not mean omitted. Existing topics are not reconfigured. |
 
-### 27.4 Time Units and Native Extensions {#时间单位与原生扩展}
+### 27.4 Time Units and Native Extensions {#time-units-and-native-extensions}
 
 `queue_timeout` and `batch_timeout` accept `500ms`, `2s`, or bare integers. Bare integers are milliseconds; `1m` and `1.5s` are not equivalent syntax. Read-side `batch_timeout` has a different type and environment overrides; do not interchange them. Source `recv_timeout` controls a single TMQ receive wait, not task exit or end-to-end delay.
 
-Use `kafka.原生参数名=值` in target DSNs, such as `kafka.acks=all`. The prefix is removed before passing to the Producer; native values follow Kafka client's own units. GUI extension keys omit this prefix. Extensions apply last and can override connection, security, and client defaults. Not all native keys are product-verified. Review security-protocol, Broker, and retry/acknowledgment changes first. Read-side `KAFKA_CONSUMER_EXTRAS`, bare `compression.type`, and read-position keys are not publishing extension entry points.
+Use `kafka.<native parameter>=<value>` in target DSNs, such as `kafka.acks=all`. The prefix is removed before passing to the Producer; native values follow Kafka client's own units. GUI extension keys omit this prefix. Extensions apply last and can override connection, security, and client defaults. Not all native keys are product-verified. Review security-protocol, Broker, and retry/acknowledgment changes first. Read-side `KAFKA_CONSUMER_EXTRAS`, bare `compression.type`, and read-position keys are not publishing extension entry points.
 
 Default connection configuration does not verify TLS endpoint hostnames. A CA or enabled SSL does not establish strict identity verification. If required, confirm an approved delivery and configuration and actually verify Broker certificates and hostnames. Do not disable verification for acceptance. Check PLAIN/SCRAM/GSSAPI separately against Broker authentication, actual runtime environment, and Topic write authorization.
 
-### 27.5 Routing and Recovery Verification {#路由和恢复验收}
+### 27.5 Routing and Recovery Verification {#routing-and-recovery-verification}
 
 Data templates do not automatically include all business columns or supertable/tag variables. Metadata templates likewise have only actual event context. Preview real data and each metadata type separately; unknown variables fail templates. Publishing batches are trigger thresholds: one source block can take actual message count over the setting. batch_size is not a strict message-count cap.
 

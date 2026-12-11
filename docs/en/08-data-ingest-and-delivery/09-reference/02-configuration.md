@@ -7,7 +7,7 @@ sidebar_label: Configuration Reference
 
 import Link from '@docusaurus/Link';
 
-# Configuration Files {#配置文件}
+# Configuration Files {#configuration-files}
 
 taosX configuration is distributed across command-line arguments, environment variables, and TOML files for each process. A setting may be overridden at several layers. If a change does not take effect, first check which process actually started and which file it reads. Log and monitoring merges have their own exceptions.
 
@@ -15,7 +15,7 @@ Where to operate: configuration files, service startup arguments, and process en
 
 Determine which process a setting affects before changing its entry point. Task parameters are not TOML configuration shared by every process. Changing environment variables in a terminal does not affect system services already running.
 
-## 1. File Ownership {#文件归属}
+## 1. File Ownership {#file-ownership}
 
 | Process | Default Linux file | Default Windows file | Scope |
 | --- | --- | --- | --- |
@@ -27,7 +27,7 @@ Determine which process a setting affects before changing its entry point. Task 
 
 For custom installation paths, container mounts, or `-c/--config`, use the service's actual startup settings. In TOML, use single-quoted literals for Windows paths or escape backslashes in double-quoted strings. Do not copy `C:\TDengine` directly into an unescaped double-quoted string.
 
-## 2. taosX Override Order {#taosx-的覆盖顺序}
+## 2. taosX Override Order {#taosx-override-order}
 
 :::note
 
@@ -41,7 +41,7 @@ Monitoring configuration is another exception. The general order above does not 
 
 On Linux, an authorized account can run `systemctl cat taosx` and `systemctl show taosx -p ExecStart -p Environment` to inspect actual service startup arguments and environment. On Windows, inspect service properties and their actual configuration sources. Output may contain secrets; redact it before sharing. Do not assume the current PowerShell/Bash environment is the service environment.
 
-## 3. Common Configuration and Environment Mappings {#常用配置与环境映射}
+## 3. Common Configuration and Environment Mappings {#common-configuration-and-environment-mappings}
 
 :::note
 
@@ -49,7 +49,7 @@ The following tables identify the main operational entry points. For complete co
 
 :::
 
-### 3.1 Paths and Process {#路径与进程}
+### 3.1 Paths and Process {#paths-and-process}
 
 <Link id="global-config" />
 
@@ -65,7 +65,7 @@ The following tables identify the main operational entry points. For complete co
 
 `--no-log-to-files` is a command-line logging control, not a TOML setting of the same name. It redirects logs to standard error; configure service output collection separately. The program accepts `--debug` and `--no-async-log`, but these do not guarantee additional log locations, a changed log level, or disabled asynchronous writing. See the CLI reference for limits.
 
-### 3.2 Service Listeners and Threads {#服务监听与线程}
+### 3.2 Service Listeners and Threads {#service-listeners-and-threads}
 
 <Link id="serve-config" />
 
@@ -81,11 +81,11 @@ The following tables identify the main operational entry points. For complete co
 | `serve.grpc_threads` | TOML configuration | gRPC service thread count; calculated automatically if unset or 0 |
 | `serve.scheduler_threads` | TOML configuration | Task scheduling service thread count; calculated automatically if unset or 0 |
 
-Separate listening addresses with commas. Every address in a field must use the same nonzero port. Use `[地址]:端口` for IPv6. Default listeners may be dual-stack, so check IPv6 firewall rules as well. Explicitly configure allowed addresses to restrict exposed interfaces. A listening address is not the address other hosts should access; do not give proxies `0.0.0.0` or `[::]` as a destination.
+Separate listening addresses with commas. Every address in a field must use the same nonzero port. Use `[address]:port` for IPv6. Default listeners may be dual-stack, so check IPv6 firewall rules as well. Explicitly configure allowed addresses to restrict exposed interfaces. A listening address is not the address other hosts should access; do not give proxies `0.0.0.0` or `[::]` as a destination.
 
 The automatic values for `jobs` and all three service thread settings are twice the available parallelism, with a minimum of 8. Explicit values from 1–7 are also raised to 8 first. If resource budgets are enabled and `resource.maxCpuCores` is positive, that limit is then applied separately, so the final value can be below 8. These settings are not connector concurrency, a process-wide thread count limit, or a hard CPU quota. Restart the relevant taosX service in a maintenance window after changes, then check effective values in the startup configuration summary. For tuning steps, see [Tuning and Resource Control](../08-operations/05-tuning-and-resources.md).
 
-### 3.3 Monitoring and Logs {#监控与日志}
+### 3.3 Monitoring and Logs {#monitoring-and-logs}
 
 <Link id="monitor-log-config" />
 
@@ -100,7 +100,7 @@ The automatic values for `jobs` and all three service thread settings are twice 
 | `log.rotationSize`, `log.reservedDiskSize` | `LOG_ROTATION_SIZE`, `LOG_RESERVED_DISK_SIZE` | Both default to 1GB, for rotation and low-disk logging degradation respectively |
 | `log.watching`, `log.loggers` | `LOG_WATCHING` maps to the watch switch; module rules are set in the configuration file | Watching enabled by default; reloads only the global log level and module filters, not all TOML. See the CLI reference for auxiliary CLI entry points |
 
-### 3.4 Backup Directory {#备份目录}
+### 3.4 Backup Directory {#backup-directory}
 
 <Link id="backup-config" />
 
@@ -108,7 +108,7 @@ The automatic values for `jobs` and all three service thread settings are twice 
 | --- | --- | --- |
 | `backup.autoCreateDir` | `TAOSX_BACKUP_AUTO_CREATE_DIR`; `--backup.autoCreateDir` | Default false; controls only automatic creation of user-specified backup directories |
 
-### 3.5 Temporarily Adjust the Log Level {#临时调整日志级别}
+### 3.5 Temporarily Adjust the Log Level {#temporarily-adjust-the-log-level}
 
 <Link id="log-reload" />
 
@@ -119,7 +119,7 @@ The automatic values for `jobs` and all three service thread settings are twice 
 
 Reloading rereads `log.level` and `log.loggers` from the file. If the global level is omitted, info is used; startup adjustments from `--log.level`, `LOG_LEVEL`, or `-v/-q` are not merged again. Existing `RUST_LOG` filter directives in the process may still affect results, so mixing multiple filter entry points is not recommended. Paths, rotation, retention days, listeners, threads, and resource budgets are not updated by this reload. For complete log location and compressed log search procedures, see [Logs and Performance](../08-operations/03-logs-and-performance.md).
 
-### 3.6 Telemetry Destination {#遥测目的地址}
+### 3.6 Telemetry Destination {#telemetry-destination}
 
 <Link id="telemetry-config" />
 
@@ -130,7 +130,7 @@ Reloading rereads `log.level` and `log.loggers` from the file. If the global lev
 
 These settings do not control monitoring metric ingestion or change source and target connections. The deployment owner must confirm telemetry policy in restricted networks according to organizational requirements. Do not arbitrarily change destinations to solve missing business task data.
 
-### 3.7 Target Table Metadata Cache {#目标表元数据缓存}
+### 3.7 Target Table Metadata Cache {#target-table-metadata-cache}
 
 This setting applies to taosX distributions that support the capability. It is documented in the [v3.4.4.2 configuration changes](../../17-release-history/01-notes/3.4.4.2.md#63-configuration-changes). For older versions, confirm whether the delivered version includes this capability.
 
@@ -140,7 +140,7 @@ This setting applies to taosX distributions that support the capability. It is d
 
 The variable name is case-sensitive. Set it in the environment of the taosX process that actually writes to the target, not as a TOML key or task DSN parameter. Restart that process under the maintenance plan after changes. Restarting a task clears its cache; IPC reconnections within the same run retain it. Local table creation and missing-table write errors invalidate related entries. Schema changes or table creation by other clients may remain invisible to the task until the cache expires. Assess this delay before increasing the TTL, and check target schema, write errors, and data in the same window.
 
-## 4. Oracle Source Process Environment {#oracle-源进程环境}
+## 4. Oracle Source Process Environment {#oracle-source-process-environment}
 
 Oracle connection pool settings `min_connections`, `max_connections`, and `connection_timeout` use explicit source DSN values first, then the corresponding environment variables of the actual source process, then defaults. For variable names, defaults, and the actual idle-reclamation meaning of “connection timeout,” see [Oracle read parameters](03-dsn-and-parameters.md#oracle-read-options). These are not TOML settings for every connector.
 
@@ -152,7 +152,7 @@ For example, `60` allows at most 60 seconds per database round trip. `60s` and `
 
 Set the variable in the startup environment of the actual Oracle reader process. Preserve the old configuration and apply the new environment through the maintenance procedure. A temporary setting in another terminal does not change an existing service. After the change, check source read errors, window progress, and target data in the same window. A running process or absence of timeout logs is not verification. This variable is not counted among the 13 source DSN query keys.
 
-## 5. KingHistorian SDK Environment {#kinghistorian-sdk-环境}
+## 5. KingHistorian SDK Environment {#kinghistorian-sdk-environment}
 
 This applies only to the taosX or taosX-Agent process actually collecting data on Windows, not the taosExplorer browser, a Linux management process, or shared configuration for every node.
 
@@ -162,7 +162,7 @@ This applies only to the taosX or taosX-Agent process actually collecting data o
 
 An administrator must install the SDK and dependencies matching the package bitness and review the service startup environment. After changes, follow maintenance procedures so the corresponding collection process loads the new environment. Restarting the browser or running only `RESTART XNODE` does not replace that process environment change. File existence does not prove successful loading. For connection, point table download, and source/target data checks, see [KingHistorian](../03-data-ingestion/06-industrial/05-kinghistorian.md).
 
-## 6. Resource Configuration Mappings {#资源配置映射}
+## 6. Resource Configuration Mappings {#resource-configuration-mappings}
 
 <Link id="resource-config" />
 
@@ -182,7 +182,7 @@ taosX and taosX-Agent configure `[resource]` in their own TOML files. Budgets ar
 
 The table uses full key names. Inside `[resource]`, omit the `resource.` prefix, for example `maxMemoryMB = 512`. Corresponding taosX CLI options add `--` to the full name, for example `--resource.maxMemoryMB 512`. taosX-Agent resource options also explicitly accept the `TAOSX_RESOURCE_*` environment variables above, but they must be set in the proxy process's service environment. The processes do not share live configuration or budgets. For environment mappings of other proxy parameters, consult [Agent Configuration](../../12-operations-and-tooling/03-components/07-taosx-agent/01-configuration.md); do not infer them from variable prefixes. For actual trigger logs, metrics, and fallback checks after configuration, see [Tuning and Resource Control](../08-operations/05-tuning-and-resources.md).
 
-## 7. Agent-Specific Configuration {#agent-专用配置}
+## 7. Agent-Specific Configuration {#agent-specific-configuration}
 
 | Entry | Type, default, and conditions |
 | --- | --- |
@@ -199,9 +199,9 @@ The table uses full key names. Inside `[resource]`, omit the `resource.` prefix,
 
 With a client port range enabled, endpoints for HTTP management connections or management connections with a CA configured must use numeric IPv4 addresses and explicit ports. Do not copy the `taosx-host` placeholder directly. For HTTPS, also ensure the certificate is valid for that IP. Do not remove CA verification to use a hostname. Check this restriction during network planning and retain system-assigned client ports if necessary.
 
-All three `TAOSX_AGENT_DELIVERY_*` variables require positive integers. Zero, empty strings, or invalid integers cause delivery configuration to fail rather than falling back to defaults. For full windows, oversized batches, log verification, and Linux systemd environment configuration, see [Delivery Window and Timeout](../../12-operations-and-tooling/03-components/07-taosx-agent/01-configuration.md#delivery-window-and-timeout). Do not copy these variables into task configuration. Before and after service environment changes, also check affected tasks as described in [Agent Maintenance](../07-deployment-and-security/03-agent-deployment.md#缓存交付窗口与维护).
+All three `TAOSX_AGENT_DELIVERY_*` variables require positive integers. Zero, empty strings, or invalid integers cause delivery configuration to fail rather than falling back to defaults. For full windows, oversized batches, log verification, and Linux systemd environment configuration, see [Delivery Window and Timeout](../../12-operations-and-tooling/03-components/07-taosx-agent/01-configuration.md#delivery-window-and-timeout). Do not copy these variables into task configuration. Before and after service environment changes, also check affected tasks as described in [Agent Maintenance](../07-deployment-and-security/03-agent-deployment.md#cache-delivery-windows-and-maintenance).
 
-## 8. Safe Changes and Verification {#安全变更和验收}
+## 8. Safe Changes and Verification {#safe-changes-and-verification}
 
 Save the old configuration, startup arguments, and current state. Confirm the host and process affected, then check syntax with a TOML tool and schedule restarts per setting. Do not start a second service to validate production configuration. Except for the explicitly described log filter reload, saving a file does not mean the configuration has taken effect.
 

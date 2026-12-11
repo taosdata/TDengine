@@ -8,7 +8,7 @@ sidebar_label: Restart and recovery
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-# Restarts, checkpoints, and store-and-forward {#重启断点与存储转发}
+# Restarts, checkpoints, and store-and-forward {#restarts-checkpoints-and-store-and-forward}
 
 :::info
 
@@ -22,7 +22,7 @@ Connectors differ in reread capabilities and progress persistence. There is no u
 
 Use the following checks to resume tasks and replay interruption-period data. For replay from database backups, see [Backup and restore](../06-backup-and-restore/index.md). See [Multi-node takeover and maintenance](../07-deployment-and-security/04-multi-node-maintenance.md) for multi-node reassignment and agent endpoint maintenance. A change of execution node does not mean original state has been copied.
 
-## 1. Distinguish recovery materials {#区分几种恢复材料}
+## 1. Distinguish recovery materials {#distinguish-recovery-materials}
 
 | Material or mechanism | Purpose | Operational considerations |
 | --- | --- | --- |
@@ -45,7 +45,7 @@ Before recovery, answer three questions: can the source reread interruption-peri
 
 For example, record committed positions and retention ranges for each Kafka partition. For OPC polling tasks, record points, source timestamps, and agent cache status. Do not apply the same assumption of automatic post-restart backfill to both. Existing materials are not necessarily usable; confirm directory readability and unexpired source data before recovery.
 
-## 2. Planned restart order {#计划重启的顺序}
+## 2. Planned restart order {#planned-restart-order}
 
 1. Record task configuration, source progress, the last verified target position, agent cache directories, and free disk space.
 2. Confirm that source retention covers maintenance and catch-up. For real-time sources without replay, assess interruption impact first.
@@ -62,7 +62,7 @@ After restart, check in order: service started, Xnode/agent recovered, original 
 <Tabs groupId="operating-system">
 <TabItem value="linux" label="Linux">
 
-### 2.1 Check and restart Linux systemd services {#linux-systemd-服务的检查与重启}
+### 2.1 Check and restart Linux systemd services {#check-and-restart-linux-systemd-services}
 
 This section applies only to package-installed services managed by systemd. Run on the actual Linux service host. Perform read-only checks first; do not use the restart command below as a health probe:
 
@@ -103,7 +103,7 @@ After the service returns to Running, check the component logs, then complete no
 </TabItem>
 </Tabs>
 
-## 3. Check recovery starting points by source {#按数据源检查恢复起点}
+## 3. Check recovery starting points by source {#check-recovery-starting-points-by-source}
 
 | Task | Before recovery | After recovery |
 | --- | --- | --- |
@@ -118,21 +118,21 @@ After the service returns to Running, check the component logs, then complete no
 
 When a dual-active task stops, it commits positions for data successfully written to the target, and resumes from those positions on the next start. Source data must still be readable. See the [Dual-active solution](../../12-operations-and-tooling/02-operations/12-ha/03-dual.md) for complete conditions. Do not generalize this behavior to all ordinary tasks.
 
-### 3.1 Recovery entry points for other sources {#其他来源恢复入口}
+### 3.1 Recovery entry points for other sources {#recovery-entry-points-for-other-sources}
 
 The table below provides recovery navigation for service tasks. Preserve the original task, configuration, and execution-host state before following the relevant section. It adds no universal resumption guarantee for these sources. Standalone `taosx run` commands still require checks against the original command and corresponding page; using the same source does not inherit service-task progress.
 
 | Source | Dedicated entry | Preserve and check first |
 | --- | --- | --- |
-| MySQL, Oracle, PostgreSQL, SQL Server queries | [Relational database recovery and troubleshooting](../03-data-ingestion/05-databases/01-relational-rules.md#停止恢复与故障排查) | Original task, SQL template, verified windows, and actual read position; recheck late and downtime data; queries are not log-based CDC. |
-| MongoDB template queries | [MongoDB troubleshooting, recovery, and limitations](../03-data-ingestion/05-databases/07-mongodb.md#故障排查恢复与限制) | Original collection, time field, and state; review the interruption window; this is not Change Stream replication of all changes. |
-| InfluxDB | [InfluxDB stop, recovery, and limitations](../03-data-ingestion/05-databases/08-influxdb.md#停止恢复与限制) | Progress files, configuration, Measurement/tag set, and target mapping; separately protect late historical data and new writes during cutover. |
-| OpenTSDB | [OpenTSDB stop, recovery, and limitations](../03-data-ingestion/05-databases/09-opentsdb.md#停止恢复与限制) | Metrics, windows, naming, and original progress; do not manually edit `breakpoints` to skip backlog. |
-| CSV upload or directory watching | [CSV troubleshooting and recovery](../03-data-ingestion/07-files/01-csv.md#故障排查与恢复) | Input copies, processed-file inventory, and watch paths; interruption, replacing a same-name file, or recreating a task may cause rereads. |
-| AVEVA history and Live | [AVEVA stop, recovery, and limitations](../03-data-ingestion/06-industrial/04-aveva.md#停止恢复与限制) | Original task, mapping, and verified boundaries; check historical windows and Live new values separately; uncollected intermediate Live changes are not guaranteed to be recovered. |
-| Sparkplug B | [Sparkplug B stop, recovery, and limitations](../03-data-ingestion/04-messages/04-sparkplug-b.md#停止恢复与限制) | Original configuration, Birth/alias, and actual new values; MQTT reconnection does not replace metric mapping verification. |
+| MySQL, Oracle, PostgreSQL, SQL Server queries | [Relational database recovery and troubleshooting](../03-data-ingestion/05-databases/01-relational-rules.md#stop-resume-and-troubleshooting) | Original task, SQL template, verified windows, and actual read position; recheck late and downtime data; queries are not log-based CDC. |
+| MongoDB template queries | [MongoDB troubleshooting, recovery, and limitations](../03-data-ingestion/05-databases/07-mongodb.md#troubleshooting-recovery-and-limitations) | Original collection, time field, and state; review the interruption window; this is not Change Stream replication of all changes. |
+| InfluxDB | [InfluxDB stop, recovery, and limitations](../03-data-ingestion/05-databases/08-influxdb.md#stop-resume-and-limitations) | Progress files, configuration, Measurement/tag set, and target mapping; separately protect late historical data and new writes during cutover. |
+| OpenTSDB | [OpenTSDB stop, recovery, and limitations](../03-data-ingestion/05-databases/09-opentsdb.md#stop-resume-and-limitations) | Metrics, windows, naming, and original progress; do not manually edit `breakpoints` to skip backlog. |
+| CSV upload or directory watching | [CSV troubleshooting and recovery](../03-data-ingestion/07-files/01-csv.md#troubleshooting-and-recovery) | Input copies, processed-file inventory, and watch paths; interruption, replacing a same-name file, or recreating a task may cause rereads. |
+| AVEVA history and Live | [AVEVA stop, recovery, and limitations](../03-data-ingestion/06-industrial/04-aveva.md#stopping-recovery-and-limitations) | Original task, mapping, and verified boundaries; check historical windows and Live new values separately; uncollected intermediate Live changes are not guaranteed to be recovered. |
+| Sparkplug B | [Sparkplug B stop, recovery, and limitations](../03-data-ingestion/04-messages/04-sparkplug-b.md#stop-recover-and-limitations) | Original configuration, Birth/alias, and actual new values; MQTT reconnection does not replace metric mapping verification. |
 
-## 4. Enable taosX-Agent store-and-forward {#启用-taosx-agent-存储转发}
+## 4. Enable taosX-Agent store-and-forward {#enable-taosx-agent-store-and-forward}
 
 taosX-Agent provides agent store-and-forward for OPC UA, OPC DA, and MQTT real-time collection tasks. Enable it in the task's advanced options; installing the agent alone does not enable it.
 
@@ -141,14 +141,14 @@ taosX-Agent provides agent store-and-forward for OPC UA, OPC DA, and MQTT real-t
 | `persist_data_enable` | Default `false`; enable explicitly when real-time data caching is needed |
 | `persist_data_dir` | Use a writable disk on the collection agent with enough space; defaults to `persist_queue` under the task data directory |
 
-### 4.1 Configure and confirm activation {#配置并确认已经生效}
+### 4.1 Configure and confirm activation {#configure-and-confirm-activation}
 
 1. Find the OPC UA, OPC DA, or MQTT real-time task in taosExplorer and confirm that it actually selects taosX-Agent rather than direct collection.
 2. Save the original configuration and enable **Cache Real-Time Data** in advanced options. For a custom directory, set **Cached Data Storage Directory**. This path belongs to the actual agent host, not taosX or the browser host.
 3. Confirm that the service account has read/write access on the agent host, and record free disk space and existing directory contents. Do not mix the directory with diagnostic output or delete an existing queue to “initialize” it.
 4. Save and restart the original task under the configuration change procedure. Send an identifiable test message or point change and check the target. Also check agent logs for directory, permission, or cache initialization errors.
 
-### 4.2 Drill disconnection and replay in isolation {#在隔离环境演练断网与补发}
+### 4.2 Drill disconnection and replay in isolation {#drill-disconnection-and-replay-in-isolation}
 
 Use only dedicated test tasks and approved network scope. Do not arbitrarily disable network adapters or block all ports on production hosts.
 
@@ -167,7 +167,7 @@ If the target has written data but the acknowledgment does not return, the agent
 
 Authentication, configuration, or version problems may stop tasks. After fixing them, start the original task and preserve unacknowledged caches. Under excessive disk pressure, restore downstream systems, expand capacity, or reduce source load first. Do not delete queue files directly. See [taosX-Agent store-and-forward](../../12-operations-and-tooling/03-components/07-taosx-agent/02-store-and-forward.md) for configuration and recovery boundaries.
 
-## 5. Node changes and recovery verification {#换节点与恢复验收}
+## 5. Node changes and recovery verification {#node-changes-and-recovery-verification}
 
 Before taking over tasks on another Xnode, check its source/target networks, plugins, certificates, files, and directory permissions. Scheduling records alone do not establish that files and caches on the original execution node have moved. With only one available Xnode, draining cannot provide uninterrupted maintenance either.
 

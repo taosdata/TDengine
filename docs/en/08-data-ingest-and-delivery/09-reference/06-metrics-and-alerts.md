@@ -5,7 +5,7 @@ description: "Metric Dictionary and Alert Recommendations"
 sidebar_label: Metrics and Alerts
 ---
 
-# Metric Dictionary and Alert Recommendations {#指标字典与告警建议}
+# Metric Dictionary and Alert Recommendations {#metric-dictionary-and-alert-recommendations}
 
 Metrics are grouped into ingestion, delivery, TMQ, export, and process resources, with meanings, interpretation limits, and alert recommendations for checking monitoring definitions. An existing name does not mean the current task has samples. Differences are not exact backlog or loss counts.
 
@@ -13,11 +13,11 @@ Where to operate: taosExplorer **Data Browser** or the taos CLI on the monitorin
 
 :::tip
 
-First find the actual monitoring cluster, database, instance, and task as described in [Logs and Performance](../08-operations/03-logs-and-performance.md#查看向-taoskeeper-上报的指标). The names below explain metrics. Not every task produces all fields; a name in the description interface does not justify treating it as zero.
+First find the actual monitoring cluster, database, instance, and task as described in [Logs and Performance](../08-operations/03-logs-and-performance.md#view-metrics-reported-to-taoskeeper). The names below explain metrics. Not every task produces all fields; a name in the description interface does not justify treating it as zero.
 
 :::
 
-## 1. Select Objects and Statistics Windows {#选择对象和统计窗口}
+## 1. Select Objects and Statistics Windows {#select-objects-and-statistics-windows}
 
 | Item | Rule |
 | --- | --- |
@@ -30,9 +30,9 @@ First find the actual monitoring cluster, database, instance, and task as descri
 
 For SQL queries, Grafana filters, and missing-sample handling, see [Logs and Performance](../08-operations/03-logs-and-performance.md).
 
-To read a metric's Chinese description from the current service, see [Query a Metric's Chinese Description](05-rest-api.md#查询一项指标的中文解释). That interface returns descriptions, not metric samples. For names absent from the Chinese dictionary, also check the English dictionary and actual version.
+To read a metric's Chinese description from the current service, see [Query a Metric's Chinese Description](05-rest-api.md#query-a-metric-s-chinese-description). That interface returns descriptions, not metric samples. For names absent from the Chinese dictionary, also check the English dictionary and actual version.
 
-## 2. Common Ingestion Task Metrics {#接入任务常用指标}
+## 2. Common Ingestion Task Metrics {#common-ingestion-task-metrics}
 
 | Name | Unit and meaning | Operational use and limits |
 | --- | --- | --- |
@@ -48,7 +48,7 @@ To read a metric's Chinese description from the current service, see [Query a Me
 | `rows_per_second`, `total_rows_per_second` | Current-run or cumulative average row rates | Averages are not instantaneous rates for the latest sampling interval |
 | `written_points`, `total_written_points` | Points written | Depends on row count, column count, and write path; not directly the number of configured points |
 
-## 3. Connector and Delivery Metrics {#连接器和交付指标}
+## 3. Connector and Delivery Metrics {#connector-and-delivery-metrics}
 
 | Name | Meaning | What to check |
 | --- | --- | --- |
@@ -57,14 +57,14 @@ To read a metric's Chinese description from the current service, see [Query a Me
 | `kafka_ack_timeouts`, `kafka_downstream_send_failures` | Acknowledgment wait warnings or downstream send failures | Check target errors, processing congestion, and corresponding logs; do not clear offsets first |
 | `mqtt_fetched_messages`, `mqtt_unprocessed_messages` | Receive count and current queued messages | Interpret with QoS, source retention, and target processing |
 | `mqtt_discarded_messages` | Discarded messages | Check configuration and logs and verify the affected window; not normal load shedding |
-| `csv_files_completed`, `csv_files_completed_rows` | Files completed this run and rows processed in this round | Resumption may include only remaining rows for this round, not unique target rows. For per-file status and all CSV-specific counts, see [CSV verification](../03-data-ingestion/07-files/01-csv.md#解读-csv-指标) |
+| `csv_files_completed`, `csv_files_completed_rows` | Files completed this run and rows processed in this round | Resumption may include only remaining rows for this round, not unique target rows. For per-file status and all CSV-specific counts, see [CSV verification](../03-data-ingestion/07-files/01-csv.md#interpret-csv-metrics) |
 | `csv_files_failed`, `csv_ack_timeouts` | File failures and wait timeouts | Check format, file changes, capacity, and target acknowledgments, using the corresponding file path |
 | `write_raw_fails` | Raw TMQ message write failures in this run | Preserve complete errors and source/target versions first |
 | `persist_write_messages`, `persist_read_messages`, `persist_received_acks` | Write, read, and acknowledgment counts in the persistence path | Differences do not necessarily use the same units or equal remaining disk data; still inspect actual cache and data windows |
 
-## 4. TMQ Task Statistics {#tmq-任务统计}
+## 4. TMQ Task Statistics {#tmq-task-statistics}
 
-In the original task row in taosExplorer, click **View** for metrics and select **Current Run**. The fields below apply to TMQ synchronization tasks; do not combine them with same-named or prefixed Kafka publishing statistics. For entry points, activity, and source offset queries, see [View Subscription Progress](../04-migration-and-sync/02-tmq-sync.md#查看订阅进度).
+In the original task row in taosExplorer, click **View** for metrics and select **Current Run**. The fields below apply to TMQ synchronization tasks; do not combine them with same-named or prefixed Kafka publishing statistics. For entry points, activity, and source offset queries, see [View Subscription Progress](../04-migration-and-sync/02-tmq-sync.md#inspect-subscription-progress).
 
 ![Example of TMQ messages, consumers, topics, and runtime for the current run](../assets/tmq-08.webp)
 
@@ -86,7 +86,7 @@ Messages containing both data and metadata may involve both kinds of processing.
 
 :::
 
-## 5. Parquet Export Metrics {#parquet-导出指标}
+## 5. Parquet Export Metrics {#parquet-export-metrics}
 
 After configuring a service task to report to taosKeeper, first run these checks in taosExplorer **Data Browser** or the taos CLI on the actual monitoring cluster. This example uses monitoring database `log`; replace it for the deployment. If the table is absent, first confirm whether that task type has run, then check the reporting path and sampling time. Do not create an empty same-named table to make the query work:
 
@@ -124,9 +124,9 @@ Distinguish runs by `start_time`; do not sum rows as the current file size. This
 | `parquet_failed_batches` | Batch write failure count | Connection, query, result fetching, closing, or final placement failures may not increment it. Zero does not prove this round succeeded. |
 | `total_parquet_output_rows`, `total_parquet_output_batches`, `total_parquet_output_blocks`, `total_parquet_output_bytes`, `total_parquet_failed_batches` | Cumulative counts for the corresponding items | Regenerating a file from the beginning in another run can still increase totals. They do not replace row counts or completeness checks for this round's file. |
 
-There is no separate `parquet_query_elapsed_ms` metric. Do not calculate source query time by subtracting the most recent write time from total elapsed time. For identifying query startup, first result, writing, closing, and completion phases, see [Parquet Export](../05-publishing-and-export/03-parquet-export.md#查看导出进度和耗时). Use phase logs and file contents together for verification.
+There is no separate `parquet_query_elapsed_ms` metric. Do not calculate source query time by subtracting the most recent write time from total elapsed time. For identifying query startup, first result, writing, closing, and completion phases, see [Parquet Export](../05-publishing-and-export/03-parquet-export.md#inspect-export-progress-and-duration). Use phase logs and file contents together for verification.
 
-## 6. Process and Resource Control Metrics {#进程和资源控制指标}
+## 6. Process and Resource Control Metrics {#process-and-resource-control-metrics}
 
 Process data is usually in `taosx_sys`; query the respective monitoring tables for proxies, connectors, and resource control. Use actual `DESCRIBE` output for field names.
 
@@ -143,7 +143,7 @@ Process data is usually in `taosx_sys`; query the respective monitoring tables f
 
 These resource metrics are not direct cluster totals. taosX-Agent does not export the same set of `resource_*` metrics. For resource enablement, soft budgets, and maximum pause boundaries, see [Tuning and Resource Control](../08-operations/05-tuning-and-resources.md).
 
-## 7. Alert Recommendations {#告警建议}
+## 7. Alert Recommendations {#alert-recommendations}
 
 The table below recommends monitoring system configurations; these are not fixed alert rules built into taosX. Confirm thresholds and durations based on sampling intervals, normal load, source retention, and business freshness requirements.
 

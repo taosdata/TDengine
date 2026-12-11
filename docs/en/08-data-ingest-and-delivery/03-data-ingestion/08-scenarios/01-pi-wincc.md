@@ -7,7 +7,7 @@ sidebar_label: PI and WinCC
 
 import PiConversion from '../../_partials/_opc-da-pi-conversion.mdx';
 
-# PI Historical Backfill and WinCC Real-Time Ingestion {#pi-历史回填与-wincc-实时采集}
+# PI Historical Backfill and WinCC Real-Time Ingestion {#pi-historical-backfill-and-wincc-real-time-ingestion}
 
 :::note
 
@@ -17,12 +17,12 @@ Keep the WinCC front end, ingest PI historical archives and OPC DA real-time val
 
 Where to operate: PI backfill and OPC-DA tasks in taosExplorer. The corresponding administrators perform source-side operations. Run target queries in the taosExplorer **Data Browser** or taos CLI.
 
-## 1. Plan and Prerequisites {#方案与前置条件}
+## 1. Plan and Prerequisites {#plan-and-prerequisites}
 
 ```text
-原实时链路：WinCC → PI Interface → PI System
-历史回填：PI System → taosX PI backfill → TDengine 既有库表
-新实时链路：WinCC OPC DA Server → taosX OPC DA 任务 → 同一组既有库表
+Original real-time path: WinCC → PI Interface → PI System
+Historical backfill: PI System → taosX PI backfill → existing TDengine databases and tables
+New real-time path: WinCC OPC DA Server → taosX OPC DA task → the same existing databases and tables
 ```
 
 Point mapping determines the target child table and its time, value, and quality columns that each WinCC Item ID continues to populate. It is not simply a way to generate new tables with similar names. First inventory the points, historical model, time sources, quality dictionary, and conversion factors. Define the test scope, historical cutoff, real-time start, old-link retention period, and rollback owner.
@@ -39,13 +39,13 @@ Point mapping determines the target child table and its time, value, and quality
 
 See [PI](../06-industrial/03-pi/index.md) for historical backfill dependencies and [OPC DA](../06-industrial/opc-da/index.md) for OPC DA connection dependencies. Success on one link does not remove the need to check the other link's service identity and permissions.
 
-## 2. Backfill History and Save the Model Baseline {#回填历史并保存模型基线}
+## 2. Backfill History and Save the Model Baseline {#backfill-history-and-save-the-model-baseline}
 
 Follow [Backfill a PI Time Range](../../02-quick-start/03-pi-backfill.md) to migrate one point over a short window first. After confirmation, expand in batches as described in [PI Historical Backfill and Real-Time Continuity](../06-industrial/03-pi/04-history-and-realtime.md). Save each batch's time window, count, representative values, and actual table structure. Identify the last verified historical timestamp. Real-time mapping can be prepared in parallel, but confirm that the corresponding targets exist before uploading a real-time task.
 
 Historical backfill, mapping inventory, and real-time writes use different identities. Preparing mapping materials does not require modifying target tables. Do not delete historical databases or tables to accommodate automatic naming. If PI is offline, use only saved models and materials. “Mapping does not require online PI” does not mean “backfill is possible without archives.”
 
-## 3. Collect Mapping Materials {#采集映射资料}
+## 3. Collect Mapping Materials {#collect-mapping-materials}
 
 Organize the following inventory manually, or use the `taosx-opcda-map` tool delivered by official support. The tool workflow below applies only to sites that have obtained a matching tool package. Check the help in the package before running commands. Do not assume that every installation package includes the tool or its commands.
 
@@ -70,7 +70,7 @@ After obtaining the tool package, use commands in the following form. Replace fi
 
 If the two sides are in different network zones, collect the inventories separately and consolidate them under controlled procedures. A single host does not have to reach both sides. Retain the collection identity, scope, and failure list. A scan that reaches a count limit or fails on some branches is not a full scan. Recollect affected portions after source models or points change.
 
-## 4. Match and Review Manually {#匹配与人工评审}
+## 4. Match and Review Manually {#match-and-review-manually}
 
 Run the matching command supplied by the tool package from the common working directory:
 
@@ -93,7 +93,7 @@ When a manual decision is needed, maintain `decisions.csv` as required by the pa
 
 One OPC address may continue multiple historical child tables. Do not force the unique-address count and target-mapping count to match. The same source point cannot be configured twice in one task. Implement multiple targets in separate reviewed task batches and assess the duplicate-read load on WinCC. Do not remove valid targets merely to align counts.
 
-## 5. Export and Check Task Point Lists {#导出并检查任务点表}
+## 5. Export and Check Task Point Lists {#export-and-check-task-point-lists}
 
 At sites with the matching tool package, run the following after review approval:
 
@@ -101,7 +101,7 @@ At sites with the matching tool package, run the following after review approval
 .\taosx-opcda-map.exe export
 ```
 
-Follow the package instructions to check task CSV files, task guides, and manifests, such as `opcda-task-<服务名>-NNN.csv`, `task-guide.md`, and `task-manifest.json`. Each file should identify the source service and identity, agent, target instance/database, collection parameters, and point scope. Naming, batch limits, and validation behavior depend on the delivered tool version. A file's existence does not mean it has passed on-site checks.
+Follow the package instructions to check task CSV files, task guides, and manifests, such as `opcda-task-<service name>-NNN.csv`, `task-guide.md`, and `task-manifest.json`. Each file should identify the source service and identity, agent, target instance/database, collection parameters, and point scope. Naming, batch limits, and validation behavior depend on the delivered tool version. A file's existence does not mean it has passed on-site checks.
 
 Whether the files are generated by a tool or manually, complete these checks:
 
@@ -113,13 +113,13 @@ Whether the files are generated by a tool or manually, complete these checks:
 
 After generating a point list with the tool, do not bypass the original rules by editing a row directly and uploading it. To make changes, adjust the reviewed configuration or decisions, regenerate the file, and retain the differences. For manually maintained point lists, record the same provenance and approvals. See [OPC DA Point Mapping CSV](../06-industrial/opc-da/01-point-mapping.md) for the format.
 
-## 6. Handle Quality, Digital, and Numeric Values {#处理质量-digital-与数值}
+## 6. Handle Quality, Digital, and Numeric Values {#handle-quality-digital-and-numeric-values}
 
 <PiConversion sectionNumber={6} startNumber={0} />
 
-For CSV fields and a complete two-point example, see [Continue a PI Historical Model](../06-industrial/opc-da/01-point-mapping.md#pi-历史模型接续). If target history uses more detailed quality statuses, do not collapse all statuses to the same code just to make the task run. Obtain business confirmation of this semantic difference first.
+For CSV fields and a complete two-point example, see [Continue a PI Historical Model](../06-industrial/opc-da/01-point-mapping.md#continue-a-pi-historical-model). If target history uses more detailed quality statuses, do not collapse all statuses to the same code just to make the task run. Obtain business confirmation of this semantic difference first.
 
-## 7. Create a Real-Time Task and Run a Small Pilot {#创建实时任务并小批试运行}
+## 7. Create a Real-Time Task and Run a Small Pilot {#create-a-real-time-task-and-run-a-small-pilot}
 
 1. Create an **OPC-DA** task under **Data In** in the target cluster's taosExplorer.
 2. Select the verified Windows execution agent, actual WinCC host and ProgID, and the target database used for historical backfill.
@@ -137,7 +137,7 @@ ORDER BY ts DESC LIMIT 20;
 
 Check that new values enter the existing columns and that quality codes follow the agreement in section 6. For a Digital point, query its actual value column: the confirmed state name should appear, not the raw code. If actual tables or columns differ, replace them consistently. Do not create matching tables just to use the example.
 
-## 8. Verify the Handoff Window and Cut Over {#验收交接窗口与切换}
+## 8. Verify the Handoff Window and Cut Over {#verify-the-handoff-window-and-cut-over}
 
 :::warning
 
@@ -156,7 +156,7 @@ Save the last historical record, the real-time task start time, and the first ne
 
 For gaps, first check whether PI or another archive can fill them. Do not claim that extending OPC DA polling has filled historical gaps. Expand points in batches and retain each batch's verification results. Decommissioning the old system requires separate approval after the observation period and business verification.
 
-## 9. Troubleshooting and Rollback {#故障排查与回退}
+## 9. Troubleshooting and Rollback {#troubleshooting-and-rollback}
 
 | Symptom | Check order and next action |
 | --- | --- |

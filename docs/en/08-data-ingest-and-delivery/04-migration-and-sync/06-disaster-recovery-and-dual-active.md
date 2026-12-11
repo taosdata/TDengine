@@ -5,7 +5,7 @@ description: "Disaster Recovery and Dual-Active Replication"
 sidebar_label: Disaster Recovery and Dual-Active Replication
 ---
 
-# Disaster Recovery and Dual-Active Replication {#灾备与双活}
+# Disaster Recovery and Dual-Active Replication {#disaster-recovery-and-dual-active-replication}
 
 :::info
 
@@ -19,7 +19,7 @@ Where to operate: run Xnode task SQL in the management cluster's taosExplorer **
 
 Remote disaster recovery retains a replica in another cluster through continuous replication. Dual-active solutions also require failover in applicable clients and loop-prevention mechanisms. Each dual-active task replicates one direction and one database. Bidirectional configuration uses two dedicated `replica` tasks, not two ordinary TMQ tasks.
 
-## 1. Choose a Mechanism and Check Prerequisites {#选择机制并检查前提}
+## 1. Choose a Mechanism and Check Prerequisites {#choose-a-mechanism-and-check-prerequisites}
 
 | Need | Choice and boundaries |
 | --- | --- |
@@ -36,7 +36,7 @@ Before creation, have the administrator confirm:
 - Accounts have required permissions for creating and maintaining subscription resources, reading the source, and writing the target. Verify the selected deployment's least-privilege plan; do not copy default superuser passwords.
 - Application database names, accounts, permissions, and driver failover methods are aligned. Replication tasks do not automatically create newly added databases or replicate all application configuration.
 
-## 2. Create One Replication Direction {#创建一个复制方向}
+## 2. Create One Replication Direction {#create-one-replication-direction}
 
 Verify with isolated test databases on both sides first. The following assumes cluster A also acts as the management cluster, both sides have `aa_demo` prepared, and Xnode can reach the taosAdapters of A and B from its execution host.
 
@@ -46,8 +46,8 @@ Run in A's taosExplorer **Data Browser** or taos CLI, replacing placeholders:
 
 ```sql
 CREATE XNODE TASK 'aa_demo_a_b'
-FROM 'tmq+ws://<源用户>:<编码后的源密码>@<集群A>:6041/aa_demo?auto.offset.reset=earliest&experimental.snapshot.enable=true&msg.consume.start.ts=0'
-TO 'taos+ws://<目标用户>:<编码后的目标密码>@<集群B>:6041/aa_demo'
+FROM 'tmq+ws://<source user>:<URL-encoded source password>@<cluster A>:6041/aa_demo?auto.offset.reset=earliest&experimental.snapshot.enable=true&msg.consume.start.ts=0'
+TO 'taos+ws://<target user>:<URL-encoded target password>@<cluster B>:6041/aa_demo'
 WITH TYPE 'replica';
 SHOW XNODE TASKS WHERE type = 'replica';
 START XNODE TASK 'aa_demo_a_b';
@@ -71,7 +71,7 @@ The task is stopped after creation. Start it explicitly and confirm `type=replic
 | `msg.consume.start.ts=0` | A nonnegative Unix millisecond timestamp filtering by records' primary timestamps. 0 disables this time filter. |
 | Topics and consumer groups | The system generates exclusive identifiers per task. Do not manually specify `group.id`, `client.id`, or `use.topic.name`. |
 
-### 2.1 Bidirectional Dual-Active Configuration Example {#双向双活配置示例}
+### 2.1 Bidirectional Dual-Active Configuration Example {#bidirectional-dual-active-configuration-example}
 
 Bidirectional dual-active replication consists of two dedicated tasks in opposite directions. Create and verify A→B above first. Confirm both sides still have isolated test database `aa_demo`, then use B as management cluster and create B→A in its taosExplorer **Data Browser** or taos CLI. The task name must be unused:
 
@@ -79,8 +79,8 @@ Bidirectional dual-active replication consists of two dedicated tasks in opposit
 
 ```sql
 CREATE XNODE TASK 'aa_demo_b_a'
-FROM 'tmq+ws://<源用户>:<编码后的源密码>@<集群B>:6041/aa_demo?auto.offset.reset=earliest&experimental.snapshot.enable=true&msg.consume.start.ts=0'
-TO 'taos+ws://<目标用户>:<编码后的目标密码>@<集群A>:6041/aa_demo'
+FROM 'tmq+ws://<source user>:<URL-encoded source password>@<cluster B>:6041/aa_demo?auto.offset.reset=earliest&experimental.snapshot.enable=true&msg.consume.start.ts=0'
+TO 'taos+ws://<target user>:<URL-encoded target password>@<cluster A>:6041/aa_demo'
 WITH TYPE 'replica';
 SHOW XNODE TASKS WHERE type = 'replica';
 START XNODE TASK 'aa_demo_b_a';
@@ -90,7 +90,7 @@ START XNODE TASK 'aa_demo_b_a';
 
 Both tasks must explicitly use `WITH TYPE 'replica'`, each for one direction and one database. First confirm task status, subscription progress, and arrival of new-primary-key records at the opposite side separately, then drill client failover as described in section 4. Do not test conflict handling by concurrently writing different values with the same primary key on both sides. The old `taosx replica start` is not part of the current version and cannot replace this SQL.
 
-## 3. Inspect Status and Per-Partition Progress {#查看状态和每个分区进度}
+## 3. Inspect Status and Per-Partition Progress {#inspect-status-and-per-partition-progress}
 
 Run in the management cluster's taosExplorer **Data Browser** or taos CLI:
 
@@ -106,15 +106,15 @@ Record the actual task ID and management cluster ID. `ins_cluster` is privileged
 ```sql
 SELECT topic_name, vgroup_id, consumer_id, `offset`, `rows`
 FROM information_schema.ins_subscriptions
-WHERE topic_name = '__replica__<管理集群ID>_<任务ID>'
-  AND consumer_group = '__replica__<管理集群ID>_<任务ID>';
+WHERE topic_name = '__replica__<management cluster ID>_<task ID>'
+  AND consumer_group = '__replica__<management cluster ID>_<task ID>';
 ```
 
 <!-- autocorrect-enable -->
 
-`tsdb:` indicates the snapshot phase. `wal:<已消费版本>/<最新版本>` indicates the WAL phase; the difference helps observe backlog but is neither seconds nor an exact missing-row count. Positions are reported by the consumer and can be ahead of committed positions. `rows` is the current consumer process's cumulative consumed-row count, resetting on restart, not the target's successful write count. If `consumer_id` is empty, check whether the task stopped or failed.
+`tsdb:` indicates the snapshot phase. `wal:<consumed version>/<latest version>` indicates the WAL phase; the difference helps observe backlog but is neither seconds nor an exact missing-row count. Positions are reported by the consumer and can be ahead of committed positions. `rows` is the current consumer process's cumulative consumed-row count, resetting on restart, not the target's successful write count. If `consumer_id` is empty, check whether the task stopped or failed.
 
-## 4. Verify Data and Business Failover {#验收数据和业务切换}
+## 4. Verify Data and Business Failover {#verify-data-and-business-failover}
 
 1. Write a new-primary-key record in an isolated test table on A. Record timestamp, value, and tags and query the corresponding record on B.
 2. If reverse replication is configured, write another new-primary-key record on B and query it on A. Do not test undefined conflict handling with simultaneous differing values for one primary key.
@@ -127,7 +127,7 @@ Creating replication tasks does not mean applications support automatic failover
 
 :::
 
-## 5. Error Handling and Maintenance {#故障处理与维护}
+## 5. Error Handling and Maintenance {#error-handling-and-maintenance}
 
 | Symptom | Next action |
 | --- | --- |
@@ -141,12 +141,12 @@ In the management cluster, pause with `STOP XNODE TASK 'aa_demo_a_b';` and resum
 
 Subscription starting-position parameters and connection targets cannot be changed arbitrarily after creation. Adjust credentials and permitted runtime parameters according to [Xnode SQL Management](../../05-tdengine-sql/08-cluster-management/02-xnode.md); stop and restart for changes to take effect. Dedicated tasks do not accept `PARSER`, `VIA`, or object-renaming configuration.
 
-## 6. Rebuild and Legacy Migration Boundaries {#重建与旧版迁移边界}
+## 6. Rebuild and Legacy Migration Boundaries {#rebuild-and-legacy-migration-boundaries}
 
 Deletion asynchronously cleans topics, consumer groups, and positions. A successful return does not mean cleanup is complete. Recreate the same mapping only after the task fully disappears. A new task does not inherit old progress. When rebuilding because of a WAL gap, enable historical snapshots and set the start no later than the earliest missing record's primary timestamp, then verify data again.
 
-Legacy dual-active tasks upgraded from v3.3 do not migrate automatically. Record progress and stop old tasks before upgrading, then rebuild through [Dedicated Migration for Legacy Dual-Active Tasks](../08-operations/08-upgrade-and-rollback.md#旧双活任务的专用迁移). The [v3.4.4.2 release notes](../../17-release-history/01-notes/3.4.4.2.md#67-before-you-upgrade) document `migrate_active_active.py` for legacy v3.3.6 configurations. By default, it only generates files; stopping or deleting old tasks and creating or starting new tasks each require explicit options. `VIA`, custom parsers, parallel tasks, and `auto.offset.reset=latest` require manual handling. Do not infer that arbitrary legacy configurations can be migrated automatically. `taosx replica` has been removed. Downgrading to versions that do not recognize task types risks replication loops and type loss. Follow the formal downgrade plan rather than simply replacing binaries.
+Legacy dual-active tasks upgraded from v3.3 do not migrate automatically. Record progress and stop old tasks before upgrading, then rebuild through [Dedicated Migration for Legacy Dual-Active Tasks](../08-operations/08-upgrade-and-rollback.md#dedicated-migration-for-legacy-dual-active-tasks). The [v3.4.4.2 release notes](../../17-release-history/01-notes/3.4.4.2.md#67-before-you-upgrade) document `migrate_active_active.py` for legacy v3.3.6 configurations. By default, it only generates files; stopping or deleting old tasks and creating or starting new tasks each require explicit options. `VIA`, custom parsers, parallel tasks, and `auto.offset.reset=latest` require manual handling. Do not infer that arbitrary legacy configurations can be migrated automatically. `taosx replica` has been removed. Downgrading to versions that do not recognize task types risks replication loops and type loss. Follow the formal downgrade plan rather than simply replacing binaries.
 
-## 7. Limitations {#限制}
+## 7. Limitations {#limitations}
 
 This solution does not promise automatic resolution of arbitrary conflicts, zero loss under any failure, or rollback of accidental deletion. Downtime shorter than WAL retention still does not guarantee timely catch-up. Capacity planning must include both repair and replication duration. Drill production disaster recovery regularly and verify data replicas, client failover, and independent backups separately.

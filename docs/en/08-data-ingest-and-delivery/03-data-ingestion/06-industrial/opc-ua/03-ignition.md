@@ -5,7 +5,7 @@ description: "Connect to Ignition OPC UA Server"
 sidebar_label: Ignition
 ---
 
-# Connect to Ignition OPC UA Server {#接入-ignition-opc-ua-server}
+# Connect to Ignition OPC UA Server {#connect-to-ignition-opc-ua-server}
 
 :::info
 
@@ -17,7 +17,7 @@ Entry point: the Ignition Gateway administration interface; taosExplorer → Dat
 
 First confirm Ignition endpoint publication, certificate trust, and source authorization. Then follow [OPC UA](index.md) to prepare the target database, configure the Point model, and verify ingestion. For certificate preparation, see [OPC UA client certificates](01-certificates.md).
 
-## 1. Source preparation {#源端准备}
+## 1. Source preparation {#source-preparation}
 
 Have the Ignition administrator check the following settings under **Config → Connections → OPC → OPC UA Server Settings** in the Gateway. Before changing listeners, policies, or permissions, confirm the impact and maintenance window. Do not directly change production configuration for an ingestion test.
 
@@ -32,7 +32,7 @@ Have the Ignition administrator check the following settings under **Config → 
 
 Ask the administrator to provide an approved readable test Point with its type, value, and time. Restrict firewall access to the required collection hosts. After TCP connectivity is established, complete the certificate and user authorization checks below.
 
-### 1.1 Locate source settings {#对照源端配置位置}
+### 1.1 Locate source settings {#locate-source-settings}
 
 The following Ignition v8.3.4 interface example shows listener, published address, and security policy locations under **General Settings**. Hostnames, addresses, and the user source shown are examples; do not copy them directly to the site. For other Ignition versions, follow their administration menus.
 
@@ -50,9 +50,9 @@ A `LocalAddress` of `127.0.0.1` or `::1` permits access only from that host. Bin
 
 The image selects `Basic256Sha256`, `SignAndEncrypt`, and the `default` user source only to show where this combination is configured. If the actual account belongs to another configured user source, use that source. Under **Permissions** and **Default Tag Provider Permissions**, separately review permissions needed for browsing, reading, and subscribing. Do not unconditionally grant Write, Call, or permissions to all roles based on old examples.
 
-## 2. Secure connection and trust {#安全连接与信任}
+## 2. Secure connection and trust {#secure-connection-and-trust}
 
-1. Prepare a client certificate with the correct application URI and its private key. Enter Ignition's `主机:端口/路径` in taosExplorer, match the source mode and policy, and upload the secure channel certificate and private key.
+1. Prepare a client certificate with the correct application URI and its private key. Enter Ignition's `host:port/path` in taosExplorer, match the source mode and policy, and upload the secure channel certificate and private key.
 2. Under **Authentication**, separately select a method allowed by the source. Username/password credentials must come from the selected User Source. A certificate user identity also requires the corresponding source mapping; a channel certificate does not automatically grant user authorization.
 3. After the first connection check, have the administrator open **Config → Connections → OPC → Security → Server** and find the submitted certificate under **Quarantined Certificates**.
 4. After reviewing its fingerprint, subject, SAN, and validity period, the administrator selects **Trust** and confirms that it moves to **Trusted Certificates**. Do not trust every quarantined certificate in bulk.
@@ -64,7 +64,7 @@ If the site has approved an isolated anonymous test, use an anonymous identity a
 
 :::
 
-## 3. Check by symptom {#按症状检查}
+## 3. Check by symptom {#check-by-symptom}
 
 | Symptom | Next step |
 | --- | --- |

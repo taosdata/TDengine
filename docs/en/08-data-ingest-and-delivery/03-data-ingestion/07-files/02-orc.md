@@ -8,7 +8,7 @@ sidebar_label: ORC
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-# ORC command-line import {#orc-命令行导入}
+# ORC command-line import {#orc-command-line-import}
 
 :::note
 
@@ -20,7 +20,7 @@ Entry point: run `taosx run` on the host that holds the source files and has rea
 
 First verify the format and types with a small file that has finished writing.
 
-## 1. Prepare the file and mapping {#准备文件与映射}
+## 1. Prepare the file and mapping {#prepare-the-file-and-mapping}
 
 Follow [Shared preparation and mapping](index.md#cli-file-mapping) to prepare `sample.orc` and `mapping.json`. Check the `ts`, `device`, and `temperature` columns, millisecond time units, and source file records.
 
@@ -32,7 +32,7 @@ CREATE STABLE orc_demo.temperatures (ts TIMESTAMP, temperature DOUBLE)
 TAGS (device VARCHAR(32));
 ```
 
-## 2. Run the import {#执行}
+## 2. Run the import {#run-the-import}
 
 Run `taosx run --help` first to confirm the program. Replace all user, password, and host placeholders in the target DSN with authorized information.
 
@@ -42,7 +42,7 @@ Run `taosx run --help` first to confirm the program. Replace all user, password,
 Run in Linux Bash from the working directory above:
 
 ```bash
-taosx run -f 'orc:./sample.orc?batch_size=1000&projection=ts,device,temperature' -p '@./mapping.json' -t 'taos+ws://<用户>:<密码>@<目标主机>:6041/orc_demo'
+taosx run -f 'orc:./sample.orc?batch_size=1000&projection=ts,device,temperature' -p '@./mapping.json' -t 'taos+ws://<user>:<password>@<target host>:6041/orc_demo'
 ```
 
 </TabItem>
@@ -51,7 +51,7 @@ taosx run -f 'orc:./sample.orc?batch_size=1000&projection=ts,device,temperature'
 Run the corresponding command in Windows PowerShell. The current directory must also contain both files. If the program is not in PATH, use its actual installation path:
 
 ```powershell
-taosx.exe run -f 'orc:./sample.orc?batch_size=1000&projection=ts,device,temperature' -p '@./mapping.json' -t 'taos+ws://<用户>:<密码>@<目标主机>:6041/orc_demo'
+taosx.exe run -f 'orc:./sample.orc?batch_size=1000&projection=ts,device,temperature' -p '@./mapping.json' -t 'taos+ws://<user>:<password>@<target host>:6041/orc_demo'
 ```
 
 </TabItem>
@@ -59,7 +59,7 @@ taosx.exe run -f 'orc:./sample.orc?batch_size=1000&projection=ts,device,temperat
 
 For command argument direction and credential requirements, see [Shared preparation](index.md#cli-file-mapping).
 
-## 3. Parameters in this example {#本例参数}
+## 3. Parameters in this example {#parameters-in-this-example}
 
 `batch_size=1000` specifies rows read per batch and is also the direct DSN default. It does not limit the total import volume. When `unprocessed_batches` is unset, the runtime pipeline allows `64` pending batches. This is not a file count or disk cache; retain the default for the first run.
 
@@ -73,7 +73,7 @@ Numeric projection uses the ORC type IDs of root fields, not column positions st
 
 Multiple files can be listed in the source path, separated by commas, for example `orc:./part-001.orc,./part-002.orc?batch_size=1000`. First confirm that each file is readable and has a consistent structure. Do not use paths containing separators such as commas without testing them first. Multiple files are read concurrently with no guaranteed global order across files. `*.orc` in a path is not automatically expanded. For complete types, defaults, and conditions, see [ORC read parameters](../../09-reference/03-dsn-and-parameters.md#orc-read-options).
 
-## 4. Verification {#验收}
+## 4. Verification {#verification}
 
 Run the following in the taosExplorer Data Browser or taos CLI, then follow the [Shared verification method](index.md#cli-file-validation) to check this run's device and window:
 
@@ -82,7 +82,7 @@ SELECT ts, temperature, device FROM orc_demo.t_d001 ORDER BY ts LIMIT 20;
 SELECT COUNT(*), MIN(ts), MAX(ts) FROM orc_demo.temperatures;
 ```
 
-## 5. Troubleshooting {#故障排查}
+## 5. Troubleshooting {#troubleshooting}
 
 | Symptom or log keyword | Checks and next steps |
 | --- | --- |
@@ -95,6 +95,6 @@ Command exit or a file-read-completed message does not replace query verificatio
 
 For other task, write, and runtime issues, see [Troubleshooting by symptom](../../08-operations/06-troubleshooting.md).
 
-## 6. Stopping, recovery, and limitations {#停止恢复与限制}
+## 6. Stopping, recovery, and limitations {#stopping-recovery-and-limitations}
 
 For interruptions and reruns, follow [Rerun boundaries](index.md#cli-file-validation). Trial-import ORC nested types and special type conversions separately. A readable file does not mean that all its columns can be written.

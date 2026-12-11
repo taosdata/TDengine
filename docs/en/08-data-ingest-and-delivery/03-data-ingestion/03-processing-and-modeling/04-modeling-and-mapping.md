@@ -7,7 +7,7 @@ sidebar_label: Target mapping
 
 import Link from '@docusaurus/Link';
 
-# Target table modeling and field mapping {#目标表建模与字段映射}
+# Target table modeling and field mapping {#target-table-modeling-and-field-mapping}
 
 :::note
 
@@ -19,7 +19,7 @@ Where to operate: taosExplorer → Data Ingestion → Payload parsing → target
 
 Mapping determines the child table and time for each record and which fields become data columns or tags. Check both model previews and target data. This page does not replace dedicated modeling instructions for industrial point connectors.
 
-## 1. Define the target schema {#确定目标结构}
+## 1. Define the target schema {#define-the-target-schema}
 
 Have an authorized TDengine TSDB administrator create dedicated test objects in the taosExplorer Data Browser or taos CLI. If the database name exists, use a new name and update all queries. Do not overwrite existing business tables.
 
@@ -31,11 +31,11 @@ CREATE STABLE taosx_model_demo.temperatures
 
 This example describes similar devices with one supertable and uses one child table per device. `temperature` is a time-varying value column; `device` is a tag distinguishing devices. Do not put values that differ in every message into child table names, or the child table count will grow continuously.
 
-Before ingesting into existing tables, run `DESCRIBE <库名>.<超级表名>;` and record actual columns, types, and tags. Automatic table creation, column addition, or length extension are schema changes requiring management authorization first. Do not modify production tables merely to bypass write errors.
+Before ingesting into existing tables, run `DESCRIBE <database>.<supertable>;` and record actual columns, types, and tags. Automatic table creation, column addition, or length extension are schema changes requiring management authorization first. Do not modify production tables merely to bypass write errors.
 
 <Link id="create-target-in-ui" />
 
-### 1.1 Create the target database and supertable in the task form {#在任务表单中创建目标库和超级表}
+### 1.1 Create the target database and supertable in the task form {#create-the-target-database-and-supertable-in-the-task-form}
 
 With database and table creation permissions, the taosExplorer graphical interface is another option. The following still uses `taosx_model_demo`; the Kafka exercise uses `taosx_quickstart`. Choose one name for the current exercise and do not create it twice:
 
@@ -49,7 +49,7 @@ Use either SQL or graphical preparation. If graphical creation fails, preserve t
 
 <Link id="minimal-mapping" />
 
-## 2. Configure minimal mapping {#配置最小映射}
+## 2. Configure minimal mapping {#configure-minimal-mapping}
 
 Enter this sample and complete JSON parsing:
 
@@ -85,7 +85,7 @@ Back in the actual task, restore the `device`, `ts`, and `temperature` sample an
 
 <Link id="expression" />
 
-### 2.1 Choose mapping rules {#选择映射规则}
+### 2.1 Choose mapping rules {#choose-mapping-rules}
 
 After selecting a target supertable, check the rule for each column and tag. Automatic matching of identically named fields is only initial configuration, not a substitute for checking types, units, time sources, and nulls.
 
@@ -99,9 +99,9 @@ After selecting a target supertable, check the rule for each column and tag. Aut
 | `sum` | Add numeric fields with confirmed types | `a=1` and `b=2` produce `3`. Handle string concatenation and numeric addition separately. |
 | `expr` | Value calculations or more complex expressions | `temperature * 1.8 + 32` converts Celsius `23.5` to approximately Fahrenheit `74.3`. Floating-point results may differ in final digits; check within the business tolerance and update the target column's unit as well. |
 
-`format` inputs use `${字段}`. Kafka child table name templates accept both `t_{device}` and `t_${device}`; with `device=d001`, both generate `t_d001`. This example uses the first. This compatibility applies only to this name-template interface, not all `format` inputs, mathematical expressions, or complete expressions with backticks. Follow other connectors' interface instructions. Child table names are string results; do not use `generator=now` to produce a different table name per message.
+`format` inputs use `${field}`. Kafka child table name templates accept both `t_{device}` and `t_${device}`; with `device=d001`, both generate `t_d001`. This example uses the first. This compatibility applies only to this name-template interface, not all `format` inputs, mathematical expressions, or complete expressions with backticks. Follow other connectors' interface instructions. Child table names are string results; do not use `generator=now` to produce a different table name per message.
 
-### 2.2 Set mapping defaults {#设置映射缺省值}
+### 2.2 Set mapping defaults {#set-mapping-defaults}
 
 **Default Value** beside `mapping` fills business-approved missing values, unlike `value`, which always writes a constant. For example, if source string `site` may be missing and the business uses `unknown` for an unknown site, select `mapping`, source field `site`, and default `unknown`, with a sufficiently long target string type. Preview each case first:
 
@@ -115,7 +115,7 @@ Defaults must still meet target type and length requirements. They are not a gen
 
 For missing device identifiers or business times, check source samples and models first. Do not bulk-fill them with one device constant, zero, or the current time. After setting defaults, still verify target child tables, primary keys, and values to avoid merging devices or hiding source data issues.
 
-### 2.3 String formatting {#字符串格式化}
+### 2.3 String formatting {#string-formatting}
 
 Strings can be processed inside `${...}` in `format`, for example `${device.sub_string(0, 4)}`. Common forms follow. Preview them in separate samples first instead of combining many changes. `pad` and `trim` modify the string itself and do not directly return the modified string. Explicitly return the result at the end of the expression block. `${device.trim()}` alone does not produce the trimmed value.
 
@@ -130,7 +130,7 @@ Strings can be processed inside `${...}` in `format`, for example `${device.sub_
 
 Trimming, substring extraction, or replacement may give different devices identical names. Check uniqueness against the actual identifier set before production use. Formatting child table names does not automatically move data already written to old tables.
 
-### 2.4 Format time text and device identifiers {#时间文本与设备标识的格式化示例}
+### 2.4 Format time text and device identifiers {#format-time-text-and-device-identifiers}
 
 If source time text and device identifiers do not meet target conventions, verify expressions with separate samples before production mapping. For example, source time `2025/06/10 10:00:00` is confirmed by the business as UTC+8. Enter the following in a time mapping interface providing `format` expressions:
 
@@ -144,7 +144,7 @@ To normalize device field `device="Pump_A"` to lowercase, enter `${device.to_low
 
 Preview normal values, nulls, mixed-case values, and differently formatted times separately, then query target child tables and times. Case conversion and character replacement can cause name collisions. Do not compensate for conversion failures with the current time or a fixed device name.
 
-### 2.5 Mathematical expressions {#数学表达式}
+### 2.5 Mathematical expressions {#mathematical-expressions}
 
 `expr` supports `+`, `-`, `*`, `/`, and parentheses. Calculation fields must be numeric. Convert strings first as described in [Extraction, splitting, filtering, and transformation](03-extract-filter-transform.md). Distinguish integer and floating-point division in particular: `5 / 2` gives integer `2`, while `5.0 / 2.0` gives `2.5`. This is not merely changing displayed decimal places. Check positive, negative, zero, and null samples.
 
@@ -160,9 +160,9 @@ Message expressions and TDengine SQL are separate interfaces. Do not copy SQL fu
 
 <Link id="dynamic-model-template" />
 
-### 2.6 Dynamic column names and wide-table mapping {#动态列名与宽表映射}
+### 2.6 Dynamic column names and wide-table mapping {#dynamic-column-names-and-wide-table-mapping}
 
-With **Create Template**, supertable names, column names, and types can use the corresponding template variables. A column name using `${字段}` expands that field's value into a target column name, then maps the selected value field to it. Turning field names and values into actual columns is called pivoting into a wide table. It differs from splitting a message array into multiple rows.
+With **Create Template**, supertable names, column names, and types can use the corresponding template variables. A column name using `${field}` expands that field's value into a target column name, then maps the selected value field to it. Turning field names and values into actual columns is called pivoting into a wide table. It differs from splitting a message array into multiple rows.
 
 <details>
 <summary>View the dynamic column template creation interface</summary>
@@ -208,9 +208,9 @@ Before submission, check in order:
 
 If the supertable name itself also uses variables, check the complete columns, tags, and types for each actual supertable. In particular, test a message order where one metric appears for the first table, other metrics appear for a second table, then messages return to the first. If template previews omit columns or tags, stop submission, preserve redacted samples and the expected schema list, and confirm the software version and handling with the delivery provider. Do not treat a different sample batch that happens to be complete as a fix or assume automatic column addition covers every case.
 
-Dynamic templates define schemas and mapping for new writes; they do not automatically convert old table data into new wide tables. To split three-phase metrics into multiple rows, use [Split three-phase voltage into rows](02-parsing.md#三相电压拆行示例). Do not mix the two models.
+Dynamic templates define schemas and mapping for new writes; they do not automatically convert old table data into new wide tables. To split three-phase metrics into multiple rows, use [Split three-phase voltage into rows](02-parsing.md#split-three-phase-voltage-into-rows). Do not mix the two models.
 
-## 3. Check time and types {#核对时间和类型}
+## 3. Check time and types {#check-time-and-types}
 
 `1795132800000` is a millisecond Unix timestamp. Convert source seconds, microseconds, nanoseconds, or time-zone-qualified text according to the actual format, not merely display formatting. If database precision differs between source and target, confirm allowed precision changes and whether adjacent records may fall on the same timestamp.
 
@@ -220,13 +220,13 @@ String lengths, numeric ranges, nulls, and composite primary key requirements fo
 
 :::warning
 
-Type conversion failures do not always raise errors. For example, mapping strings `"23.5"` and `"bad"` to `DOUBLE` gives numeric `23.5` for the former, but the latter may become null while its row remains in the preview. Check original fields before conversion and values afterward, not just row counts. If nulls are not allowed, correct source values or mapping before submission. Do not replace this check with zero-filling, defaults, or “archiving is configured.” For actual archive boundaries, see [Write errors](05-write-errors.md#先区分四类数据).
+Type conversion failures do not always raise errors. For example, mapping strings `"23.5"` and `"bad"` to `DOUBLE` gives numeric `23.5` for the former, but the latter may become null while its row remains in the preview. Check original fields before conversion and values afterward, not just row counts. If nulls are not allowed, correct source values or mapping before submission. Do not replace this check with zero-filling, defaults, or “archiving is configured.” For actual archive boundaries, see [Write errors](05-write-errors.md#distinguish-four-data-categories-first).
 
 :::
 
-## 4. Verify tables and real data {#验收表和真实数据}
+## 4. Verify tables and real data {#verify-tables-and-real-data}
 
-### 4.1 Minimal temperature example {#最小温度示例}
+### 4.1 Minimal temperature example {#minimal-temperature-example}
 
 These queries apply only to the `temperatures` and `device` example in Section 2, not dynamic wide tables. Submit the corresponding configuration, start the task, and send the example message to the actual test topic. Run in the taosExplorer Data Browser or taos CLI:
 
@@ -240,7 +240,7 @@ WHERE ts = 1795132800000;
 
 Child table `t_d001` must exist. Expect one row with temperature `23.5` and tag `d001`. Send another message for device `d002` with time 1000 milliseconds later, and confirm it enters `t_d002`, not `t_d001`. Finally, send a new time for the same device and confirm that a new table is not created per message.
 
-### 4.2 Dynamic wide-table example {#动态宽表示例}
+### 4.2 Dynamic wide-table example {#dynamic-wide-table-example}
 
 These queries apply only to the three-row dynamic sample with fixed supertable `site` above. Keep target database `taosx_model_demo` and use a separate test task and template. If `site` or the child tables already exist, use an isolated database and update queries; do not overwrite existing objects. Check template and mapping previews before saving, then start the task, send the complete three-row sample, and run in the taosExplorer Data Browser or taos CLI:
 
@@ -260,7 +260,7 @@ For missing columns or rows or incorrect values or tags, preserve inputs and log
 
 With repeated writes to the same child table and primary key, do not infer final unique row counts from sent message counts. Verification must check time, values, tags, and actual primary keys together, especially when target records already exist.
 
-## 5. Troubleshooting {#故障排查}
+## 5. Troubleshooting {#troubleshooting}
 
 | Symptom | Check order |
 | --- | --- |
@@ -272,10 +272,10 @@ With repeated writes to the same child table and primary key, do not infer final
 
 For obtaining actual logs and error samples, see [Logs and performance](../../08-operations/03-logs-and-performance.md).
 
-## 6. Mapping changes and recovery {#修改映射与恢复}
+## 6. Mapping changes and recovery {#mapping-changes-and-recovery}
 
 Save the original configuration and affected object list first, stopping the task if needed. After changing a child table template or supertable, new data may enter new objects; old objects are not moved or deleted automatically. Even after restoring the original configuration, check the time range during the change and plan separate reingestion or cleanup if needed.
 
-## 7. Limitations {#限制}
+## 7. Limitations {#limitations}
 
 Message mapping on this page differs from object renaming during TDengine query migration. The latter must also maintain source table, supertable, and metadata relationships. See [Object selection and renaming](../../04-migration-and-sync/03-object-selection-and-renaming.md). Configuration previews do not establish automatic historical data reconstruction, permission synchronization, or lossless migration across precisions.

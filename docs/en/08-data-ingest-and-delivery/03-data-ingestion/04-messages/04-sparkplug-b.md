@@ -19,7 +19,7 @@ Navigation: taosExplorer → Data In → SparkplugB.
 
 Sparkplug B runs over MQTT, but encodes payloads in a protocol-defined format containing node, device, and metric information. It belongs to message-queue ingestion; industrial use cases can start here. An ordinary MQTT JSON tutorial does not replace this page's Birth and alias checks.
 
-## 1. Prepare one device {#准备一个设备}
+## 1. Prepare one device {#prepare-one-device}
 
 Obtain the Broker, authentication, Group ID, one node and device ID, message types, and an observable metric from the source administrator. Confirm that the taosX or taosX-Agent host can connect to the Broker and has the required subscription permissions. Have an authorized TDengine TSDB administrator prepare a separate test database and record its name.
 
@@ -31,10 +31,10 @@ Obtain the Broker, authentication, Group ID, one node and device ID, message typ
 | Model | Define time, metric names, data types, device granularity, and the target table-creation scope. Automatic template-based table creation requires target schema permissions. |
 | Verification | A test metric that can be changed safely. The source administrator can provide Birth and subsequent data messages for comparison. |
 
-## 2. Configure and start {#配置并启动}
+## 2. Configure and start {#configure-and-start}
 
 1. Add a SparkplugB data source and select the test target database and actual Agent. Enter Brokers, protocol, a unique client ID, Keep Alive, and authentication/TLS materials, then check connectivity.
-2. Enter the actual source group as Group ID. Enter node IDs directly for node entries and use `节点ID/设备ID` for device entries. Select only one object initially.
+2. Enter the actual source group as Group ID. Enter node IDs directly for node entries and use `node_id/device_id` for device entries. Select only one object initially.
 3. Select message types matching the test object, for example NBIRTH/NDATA for a node or DBIRTH/DDATA for a device. Do not subscribe only to data changes while ignoring initialization information.
 4. Retrieve a real sample from the server. Check metric names, types, and values. Use the preview to configure the target supertable, child table, time column, value column, and tags. Record the actual names, then submit and start.
 
@@ -52,7 +52,7 @@ After configuring the connection, expand **Subscription Configuration** and ente
 
 ![Sparkplug B group, nodes/devices, message types, and REBIRTH option](../../assets/sparkplug-subscription-v34312.webp)
 
-### 2.1 Connection and subscription fields {#连接与订阅字段}
+### 2.1 Connection and subscription fields {#connection-and-subscription-fields}
 
 | Field | Configuration |
 | --- | --- |
@@ -83,7 +83,7 @@ For full types, defaults, empty-value behavior, and file rules, see [Sparkplug B
 
 With **TLS Verification** set to **Disabled**, the client first tries TCP, then TLS without server-certificate verification if TCP fails. Explicitly configure a trusted CA for production connections; this option does not provide strict identity verification. Prepare server-only or mutual authentication materials as listed above.
 
-### 2.2 Retrieve and inspect samples {#检索并检查样例}
+### 2.2 Retrieve and inspect samples {#retrieve-and-inspect-samples}
 
 1. Expand **Payload Transformation**. With an authorized test node, click **Retrieve from Server**. Alternatively, paste an obtained decoded sample into the message body field, or click **Upload File** to supply a sample file. Manual samples are only for configuration; they do not publish to the Broker or prove a real subscription succeeded.
 2. **Maximum Sample Rows** initially shows `5` and allows up to `100`. This limits only configuration previews, not the production task's ingested rows. If new data has not arrived, have the source administrator send authorized Birth and test data. Do not repeatedly trigger REBIRTH on production nodes.
@@ -113,7 +113,7 @@ All three rows have `timestamp` `1795132800000` milliseconds, corresponding to `
 
 metadata and properties may contain JSON strings. Configure JSON extraction only when their properties are needed; otherwise, retain the original fields. For parsing parameters and adding/removing rules, see [Parsing (JSON, Regex, UDT)](../03-processing-and-modeling/02-parsing.md) and [Extraction, splitting, filtering, and transformation](../03-processing-and-modeling/03-extract-filter-transform.md).
 
-### 2.3 Metric types and target templates {#metric-类型与目标模板}
+### 2.3 Metric types and target templates {#metric-types-and-target-templates}
 
 For templates that create supertables by type, click **Add Extraction/Splitting** under **Extract or Split from Columns**. Select source column `datatype_str`, rule `convert`, and set output-field `name` to `td_datatype`. Enter this JSON as `rule`:
 
@@ -141,7 +141,7 @@ Click the rule's magnifying-glass icon. Expect the original `datatype_str` to re
 
 ![Values, source types, and target types after transforming the same three Sparkplug B sample rows](../../assets/sparkplug-convert-preview-v34312.webp)
 
-### 2.4 Optional filtering {#可选过滤}
+### 2.4 Optional filtering {#optional-filtering}
 
 Add a filter only if the business scope requires excluding a metric type. For example, click **Add Filter** and enter `datatype_str != "Int8"` to exclude `Int8` data. This does not convert it to another type. Click the magnifying glass and confirm that `Int8` no longer appears while other required types remain.
 
@@ -155,7 +155,7 @@ After filtering these samples, only `counter16` and `active` remain. `payload_se
 
 Leave the filter empty if not needed, or delete the rule and preview again. The mapping example below does not exclude `Int8`. Decide filtering for the production task from the business scope rather than excluding data merely to match screenshots.
 
-### 2.5 Configure dynamic table mapping {#配置动态表映射}
+### 2.5 Configure dynamic table mapping {#configure-dynamic-table-mapping}
 
 For an existing fixed model, select the actual object under **Target Supertable**. To create separate tables by metric type, select **Create Template** from the dropdown beside **Create Supertable**. Confirm target table-creation and column-addition permissions first, then configure:
 
@@ -179,7 +179,7 @@ Templates may automatically create missing tables or columns. Check generated sc
 
 After previewing, check advanced and error settings below, click **Submit**, return to the task list, find the new name and ID, and confirm startup and runtime status. For task lists, viewing, editing, copying, and stopping, see [Daily operations](../../08-operations/01-daily-operations.md). A successful preview cannot replace a target query.
 
-## 3. Birth and REBIRTH {#birth-与-rebirth}
+## 3. Birth and REBIRTH {#birth-and-rebirth}
 
 Devices may establish metric-name-to-alias mappings in Birth messages, then send only aliases in subsequent data messages. If only data messages are available without Birth, do not guess business names from aliases.
 
@@ -193,7 +193,7 @@ Even after Birth establishes an alias, subsequent `NDATA` or `DDATA` must still 
 
 **Send REBIRTH Command** can request that nodes report information again, but sends control messages to the source. Obtain source-administrator approval before enabling it and confirm publishing permissions and operational impact. Do not repeatedly trigger it on production nodes just to obtain samples. If devices do not use aliases, still confirm that actual messages contain the required names.
 
-## 4. Advanced options and write-error policies {#高级选项与写入异常策略}
+## 4. Advanced options and write-error policies {#advanced-options-and-write-error-policies}
 
 Check batches, write concurrency, and health settings under **Advanced Options**, then expand **Error Handling Policy**. Before allowing automatic table or column creation, check metric types in Birth, target templates, and permissions. Automatic column addition cannot hide type conflicts for metrics sharing a name. Target caching also cannot replace Birth/alias state or Broker-session recovery. After errors, still check whether subsequent data decodes correctly for each device.
 
@@ -206,7 +206,7 @@ Check batches, write concurrency, and health settings under **Advanced Options**
 | Batch delay | `500` milliseconds. |
 | Write concurrency and health monitoring | Record this task's form values. For existing tasks, use actual saved values. |
 
-For batch sending, concurrency, and tuning verification, see [Message batching](../../08-operations/05-tuning-and-resources.md#message-batch-settings). For health fields, see [Health monitoring configuration](../../08-operations/02-health-and-no-data.md#健康监测配置).
+For batch sending, concurrency, and tuning verification, see [Message batching](../../08-operations/05-tuning-and-resources.md#message-batch-settings). For health fields, see [Health monitoring configuration](../../08-operations/02-health-and-no-data.md#health-monitoring-configuration).
 
 This entry point's advanced options do not provide the MQTT task's **Message Waiting Queue Size**, **Cache Real-Time Data**, or **Save Raw Data** switches. Their shared MQTT protocol does not mean the same controls or retention capabilities apply. Configure optional target write-error caching separately using [Write errors and exception data](../03-processing-and-modeling/05-write-errors.md).
 
@@ -216,11 +216,11 @@ This entry point's advanced options do not provide the MQTT task's **Message Wai
 
 For archive operations, see [Logs and performance](../../08-operations/03-logs-and-performance.md).
 
-## 5. Verification {#验收}
+## 5. Verification {#verification}
 
 Have the administrator change a metric approved for testing and record the time, value, Group, node, and device. Query the latest records in the actual generated child table using taosExplorer's Data Browser or the taos CLI. Check these identifiers and values, not only the total message count.
 
-## 6. Troubleshooting {#故障排查}
+## 6. Troubleshooting {#troubleshooting}
 
 | Symptom | Checks |
 | --- | --- |
@@ -231,6 +231,6 @@ Have the administrator change a metric approved for testing and record the time,
 
 For other task, write, and runtime issues, see [Troubleshooting by symptom](../../08-operations/06-troubleshooting.md).
 
-## 7. Stop, recover, and limitations {#停止恢复与限制}
+## 7. Stop, recover, and limitations {#stop-recover-and-limitations}
 
 Preserve configuration after stopping the original task, and verify both Birth/alias and new values during recovery. MQTT reconnection does not prove complete metric mappings or recover all historical changes not retained at the source. Test multiple devices, multiple Brokers, state messages, and control messages separately before expanding scope. This page does not treat REBIRTH as a side-effect-free query.

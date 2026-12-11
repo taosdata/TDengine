@@ -5,7 +5,7 @@ description: "Deployment and security"
 sidebar_label: Deployment and security
 ---
 
-# Deployment and security {#部署与安全}
+# Deployment and security {#deployment-and-security}
 
 :::info
 

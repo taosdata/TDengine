@@ -5,7 +5,7 @@ description: "Publishing and Export"
 sidebar_label: Publishing and Export
 ---
 
-# Publishing and Export {#发布与导出}
+# Publishing and Export {#publishing-and-export}
 
 :::info
 

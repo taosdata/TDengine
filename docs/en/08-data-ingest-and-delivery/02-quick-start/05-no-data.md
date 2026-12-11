@@ -7,7 +7,7 @@ sidebar_label: No data on first ingestion
 
 import Link from '@docusaurus/Link';
 
-# No data on first ingestion {#首次接入无数据}
+# No data on first ingestion {#no-data-on-first-ingestion}
 
 If the target query does not return expected records after quick-start configuration, use one known record to locate the problem following this page. For managed tasks, start with the task list, task activities, and preview in taosExplorer. For independent CLI migration, start with the command exit code and execution output.
 
@@ -19,7 +19,7 @@ Do not recreate tasks or clean data directories before troubleshooting.
 
 :::
 
-## 1. Identify the expected data {#确定预期数据}
+## 1. Identify the expected data {#identify-the-expected-data}
 
 Narrow verification to one message, one point, or a known existing historical range. Record the source identifier, timestamp, expected value, target database, and child table name. Without these, “not received” cannot be distinguished from “query conditions do not match.”
 
@@ -35,7 +35,7 @@ An independently executed `taosx run` does not use these lists as evidence of op
 
 These outputs and task configuration may contain sensitive information. View them only in an authorized environment and redact them before sharing as described in [Diagnostic packages and support tickets](../08-operations/09-diagnostics.md).
 
-## 2. Perform a minimal recheck {#执行一次最小复查}
+## 2. Perform a minimal recheck {#perform-a-minimal-recheck}
 
 Check in order. Resolve the first stage that differs from expectations before continuing:
 
@@ -49,7 +49,7 @@ Check in order. Resolve the first stage that differs from expectations before co
 <Link id="4-判断问题是否已解决" />
 <Link id="5-五个常见症状的分流" />
 
-## 3. Verify again after the fix {#修复后再验收}
+## 3. Verify again after the fix {#verify-again-after-the-fix}
 
 :::tip
 
@@ -57,6 +57,6 @@ After the fix, send a Kafka message with a new timestamp, change the authorized 
 
 :::
 
-If the cause is still unknown, collect complete evidence for the same record following the [Stage-by-stage diagnostic steps](../08-operations/02-health-and-no-data.md#一次无数据检查的执行顺序). For tasks that cannot recover after a stop, see [Restarts, checkpoints, and store-and-forward](../08-operations/04-restart-and-recovery.md).
+If the cause is still unknown, collect complete evidence for the same record following the [Stage-by-stage diagnostic steps](../08-operations/02-health-and-no-data.md#procedure-for-one-missing-data-investigation). For tasks that cannot recover after a stop, see [Restarts, checkpoints, and store-and-forward](../08-operations/04-restart-and-recovery.md).
 
 For source-specific identities, reading start positions, and limitations, find the guide in the [Connector selection matrix](../03-data-ingestion/01-connector-matrix.md). For more troubleshooting, see [Troubleshooting by symptom](../08-operations/06-troubleshooting.md).

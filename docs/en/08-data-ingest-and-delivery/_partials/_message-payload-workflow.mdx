@@ -1,13 +1,13 @@
 Configure **Parsing → Extraction or splitting → Filtering → Mapping** in order. Check the preview at each step before continuing. Samples in input boxes define processing rules only; they are not published to the broker or written directly to the target database.
 
-### {props.sectionNumber}.{props.startNumber + 1} Obtain and parse samples {#propssectionnumberpropsstartnumber--1-取得并解析样例}
+### {props.sectionNumber}.{props.startNumber + 1} Obtain and parse samples {#obtain-and-parse-samples}
 
 1. Expand this page's **Payload Transformation** area. If the source already has authorized test messages, click **Retrieve from Server**. Alternatively, upload redacted samples or enter them directly where a **Message Body** input is available. File contents must match the selected parser. Do not upload a point model CSV as a JSON message.
 2. When using JSON on this page, select `json`. Input can be an object or an array of objects. Top-level array `null` elements are skipped; every other element must be an object, and scalars cause errors. When parsing all fields, `depth` controls recursive object flattening with underscore-joined names. Arrays inside objects remain field values, without flattening their nested objects. Check fields and row counts with actual messages; see [JSON depth and array boundaries](../03-data-ingestion/04-messages/03-mqtt.md#json-depth-and-arrays). Ordinary JSON parsing does not replace dedicated decoding for protocols such as Sparkplug B.
 3. Click the parsing preview icon and confirm output columns match the input. For this page's temperature exercise, expect `device`, `ts`, and `temperature`: a string device and numeric time and temperature. For array samples, also check expanded record counts, not just the first row.
 4. Where **Rule Blocks** are available, keep one block for a single message structure and leave matching expression `true`. For multiple structures, configure separate matching conditions and positive and negative samples. Do not let every block unconditionally process every message.
 
-### {props.sectionNumber}.{props.startNumber + 2} Extract, split, and filter as needed {#propssectionnumberpropsstartnumber--2-按需提取拆分和过滤}
+### {props.sectionNumber}.{props.startNumber + 2} Extract, split, and filter as needed {#extract-split-and-filter-as-needed}
 
 The minimal temperature exercise does not need these two rule categories; leave them empty. When actual messages require them, add one at a time as below. Do not change existing business fields merely to fit an example.
 
@@ -18,7 +18,7 @@ The minimal temperature exercise does not need these two rule categories; leave 
 | Filter records | If only positive temperatures are needed, use `temperature > 0`. | Preview `23.5` and `-1` separately: retain the former and exclude the latter. Do not use this condition if negative temperatures are valid business data. |
 | Add or remove filtering rules | Add conditions in **Filter** and remove unneeded ones. | Filtering excludes entire records, not hidden fields. Cover retained and excluded samples for combined conditions as well. |
 
-### {props.sectionNumber}.{props.startNumber + 3} Map to the target and check results {#propssectionnumberpropsstartnumber--3-映射到目标并检查结果}
+### {props.sectionNumber}.{props.startNumber + 3} Map to the target and check results {#map-to-the-target-and-check-results}
 
 1. Confirm that this page's target database is selected in basic information, then select the prepared table under **Target Supertable**. If the list is empty, check the database, objects, and permissions first. Do not repeatedly create identically named tables.
 2. For this page's temperature exercise, select `temperatures` and child table template `t_{device}`. Map source `ts` in milliseconds to the target primary timestamp, `temperature` to a `DOUBLE` data column, and `device` to the device tag. Configure other messages using their actual fields and approved models, not these column names unchanged.

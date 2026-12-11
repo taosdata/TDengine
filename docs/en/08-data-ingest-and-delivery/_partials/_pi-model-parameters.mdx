@@ -1,12 +1,12 @@
 import Link from '@docusaurus/Link';
 
-## 34. PI model and filter parameters {#pi-模型与筛选参数}
+## 34. PI model and filter parameters {#pi-model-and-filter-parameters}
 
 The following 19 names include the prefixes and aliases actually listed, not the complete PI parameters. [Connection and runtime parameters](../09-reference/03-dsn-and-parameters.md#pi-runtime-options) are listed separately. For CSV blocks, variables, and mapping procedures, see [PI model configuration files](../03-data-ingestion/06-industrial/03-pi/03-models.md).
 
 `single-column.` and `multi-column.` prefixes do not automatically isolate settings by the current model. Each group selects the first existing value in its defined order, without intersecting groups of conditions. Empty values may also hide later, narrower settings. Narrow the scope explicitly before the first download and inspect matched objects.
 
-### 34.1 Models and scans {#模型与扫描}
+### 34.1 Models and scans {#models-and-scans}
 
 | Parameter and type | When unset and units | Requirement and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -14,7 +14,7 @@ The following 19 names include the prefixes and aliases actually listed, not the
 | <Link id="pi-model-only-choose-one-dollar" /> `only-choose-one$`<br />String alias of model; single-column or multi-column, case-sensitive, without whitespace trimming | No independent default; scans use single-column when both keys are unset, but production collection and model-file validation still require a model<br />Unit: none | Required for production collection and model-file validation when model is unset; selects scan and production model modes when model is unset | The trailing $ is part of the key name. Do not omit it or treat it as a template variable to expand. Ignored when model exists; do not configure different models through both keys. Empty strings are invalid model values. Scan defaults do not establish production defaults. This is a DSN query key, not a standalone CLI flag. Quote the complete DSN correctly for the shell. |
 | <Link id="pi-model-system-configuration" /> `system_configuration`<br />System selection string, case-sensitive, without whitespace trimming | Unset, empty, or other nonmatching values are treated as non-AF scanning<br />Unit: none | AF single-column or multi-column scans require the exact AF system-selection value; selects Archive or AF scanning for default model downloads and automatic discovery | Only the exact value PI Data Archive and Asset Framework (AF) Server selects AF scanning. Spelling, case, or whitespace errors are not corrected automatically and are not guaranteed to be rejected as invalid enumeration values. Non-AF supports only single-column scanning; changing model to multi-column alone is insufficient. This key is not an AF system name and cannot replace PISystemName or the AF database path. Production model-file parsing is determined by model selection. Correct system selection does not prove an available actual AF connection. |
 
-### 34.2 Object filtering {#对象筛选}
+### 34.2 Object filtering {#object-filtering}
 
 | Parameter and type | When unset and units | Requirement and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -23,7 +23,7 @@ The following 19 names include the prefixes and aliases actually listed, not the
 | <Link id="pi-model-filter-path" /> `filter_path`<br />Wildcard pattern for the complete path relative to the AF database root, without whitespace trimming | Unset; if selected and empty, scans all leaf elements with *<br />Unit: none | Optional; explicitly limit initial ingestion to an approved small scope; AF scans select paths when no element condition exists; discovery replays corresponding rules | Paths exclude AF Server and database prefixes. * can span levels, ? matches one character, and only leaf elements are returned. Trailing backslashes remain part of the pattern rather than using element's omitted-name expansion. element takes precedence over this key, which takes precedence over template. A generic path value can override this key without removing an existing element condition. A dedicated path option controls case. Match counts cannot replace scope verification of multi-column template initialization and the actual production target list. |
 | <Link id="pi-model-filter-template" /> `filter_template`<br />AF template name pattern string, without whitespace trimming | Unset; AF defaults to template scanning with * when no other valid selection exists<br />Unit: none | Optional; explicitly limit initial ingestion to an approved small scope; AF default-model scanning and discovery without higher-priority element or path conditions | Selects template names, not an element list within a template. A generic value with kind template overrides this key. Templates may have multiple instances; review every approved instance and attribute. Fewer mapping rows in a download do not limit production initialization scope. Multi-column template filtering cannot be combined with ignore_template=true. Fixed production tasks use model templates and mappings; this key does not filter out other template instances again. |
 
-### 34.3 Filter aliases {#筛选别名}
+### 34.3 Filter aliases {#filter-aliases}
 
 | Parameter and type | When unset and units | Requirement and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -37,7 +37,7 @@ The following 19 names include the prefixes and aliases actually listed, not the
 | <Link id="pi-model-single-column-dot-filter-value-type" /> `single-column.filter_value_type`<br />Prefixed filter-kind alias; exact lowercase point, element, path, or template, without whitespace trimming | No independent default; follows filter_value_unit mode defaults and scope fallback<br />Unit: none; not data types | Optional; when all three unit names and filter_value_type are unset | Selected only by fixed precedence, not enabled or disabled automatically by the current model. The single-column prefix is not an isolation boundary for other-model configuration. It only specifies filter kind, not source values, column types, or model-file structure. Empty and unknown values do not guarantee an error or fallback to the multi-column prefix. Check effective rules to avoid full-scope scans. |
 | <Link id="pi-model-multi-column-dot-filter-value-type" /> `multi-column.filter_value_type`<br />Prefixed filter-kind alias; exact lowercase point, element, path, or template, without whitespace trimming | No independent default; follows filter_value_unit mode defaults and scope fallback<br />Unit: none; not data types | Optional; when all three unit names, filter_value_type, and single-column.filter_value_type are unset | Last of the six kind-name candidates; selecting multi-column does not raise its priority. It determines object filter kind only, not time-series data conversion. Values and kinds do not pair automatically by prefix. Earlier empty values can make it ineffective. Do not fill multiple alias sets or substitute filter keys for scope verification of production models and all template instances. |
 
-### 34.4 Model files {#模型文件}
+### 34.4 Model files {#model-files}
 
 | Parameter and type | When unset and units | Requirement and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -45,7 +45,7 @@ The following 19 names include the prefixes and aliases actually listed, not the
 | <Link id="pi-model-single-column-dot-transform-config-file" /> `single-column.transform_config_file`<br />Prefixed model-file path alias; optional leading @, not inline content | No independent default<br />Unit: none | Cannot independently replace transform_config_file required by production target-side processing; object-list reads and file validation use it when transform_config_file is unset | Takes precedence over multi-column.transform_config_file and is not isolated by current model. An existing but empty unprefixed key does not fall back to it. Acceptance by file validation and object-list reads does not mean production target-side acceptance. At least local production tasks and local automatic discovery initialization still require the unprefixed file key. Do not let two entry points read different files. Confirm matching actual paths, contents, and model modes before starting. |
 | <Link id="pi-model-multi-column-dot-transform-config-file" /> `multi-column.transform_config_file`<br />Prefixed model-file path alias; optional leading @, not inline content | No independent default<br />Unit: none | Cannot independently replace transform_config_file required by production target-side processing; object-list reads and file validation use it when both preceding file names are unset | Selecting multi-column does not prioritize it over unprefixed or single-column-prefixed keys; earlier empty strings also prevent fallback. It is a candidate only for some read/validation entry points. Successful file validation does not establish end-to-end production support for this alias. Production target-side processing requires the unprefixed file key. Also check model selection, element IDs, templates, and actual object scope. Do not rely on original filters to trim files or template instances again. |
 
-### 34.5 Model generation and production collection {#模型生成与正式采集}
+### 34.5 Model generation and production collection {#model-generation-and-production-collection}
 
 The single-column scan default cannot replace production task model configuration. The three model-file names are not equivalent end-to-end aliases. Production collection uses an explicit unprefixed `transform_config_file` and a model file visible to the actual execution host. Successful validation does not prove that the production process can read the same path. Model files are neither inline data nor remote download addresses.
 

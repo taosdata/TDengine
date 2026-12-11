@@ -8,7 +8,7 @@ sidebar_label: Agent management
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-# Agent deployment and maintenance {#agent-部署与维护}
+# Agent deployment and maintenance {#agent-deployment-and-maintenance}
 
 :::info
 
@@ -20,7 +20,7 @@ Where to operate: taosExplorer → Data In → Agents; `agent.toml` and service 
 
 taosX-Agent runs in an environment that can access the source system and delivers collected data to taosX. Confirm agent support, required plugins, and runtimes for each connector. Do not assume that every protocol can use an agent simply because the source network is isolated.
 
-## 1. Prerequisites {#前置条件}
+## 1. Prerequisites {#prerequisites}
 
 Install the agent on the source host or another host on the same network that can reach the source. The source host does not need a full TDengine installation for this purpose. If taosX can already access the source directly and has all dependencies, an additional agent is unnecessary.
 
@@ -35,7 +35,7 @@ Install the agent on the source host or another host on the same network that ca
 
 See [Installation and pre-deployment checks](01-preflight-and-installation.md) for port directions and custom values. The Token authenticates the agent to taosX. It is not a source database password and does not grant source read access.
 
-## 2. Create an agent identity {#创建代理身份}
+## 2. Create an agent identity {#create-an-agent-identity}
 
 1. Open taosExplorer in a browser, go to **Data In**, open the **Agents** tab, and click **+Create New Agent**.
 2. In the **Download/Install** step, click the Windows or Linux download link to obtain the taosX-Agent installation package matching the agent host. Transfer the downloaded package to the actual agent host and install it using the platform instructions below. A matching package is also available from the [TDengine Download Center](https://taosdata.com/downloads).
@@ -53,7 +53,7 @@ When creating several agents consecutively in the same browser session, check th
 
 The agent name identifies the agent when selecting it in a task. Use distinct names for different factories or collection hosts. Save the Token immediately after the wizard generates it. Do not show its actual value in screenshots, tickets, or public documents.
 
-### 2.1 Install and check the version {#安装并核对版本}
+### 2.1 Install and check the version {#install-and-check-the-version}
 
 <Tabs groupId="operating-system">
 <TabItem value="linux" label="Linux">
@@ -83,7 +83,7 @@ The output should match the actual distribution version of the taosX it connects
 
 After the version command succeeds, also confirm that the service uses this program, the Token is valid, and the source can be read. Then configure and verify each layer.
 
-## 3. Minimal configuration and startup {#最小配置与启动}
+## 3. Minimal configuration and startup {#minimal-configuration-and-startup}
 
 Record the original configuration first. Merge the following snippet into `agent.toml` on the agent host; do not overwrite the entire file with it. Replace the endpoint and Token with actual values. In a TLS environment, use `https://` and configure a trusted CA. See [TLS, DSNs, and sensitive files](06-tls-and-secrets.md).
 
@@ -94,7 +94,7 @@ instanceId = 1
 keep_online = true
 ```
 
-`instanceId` is unique among instances on the same host; it is not the SQL Agent ID. Keep `keep_online = true` in the minimal example. See [Agent-specific configuration](../09-reference/02-configuration.md#agent-专用配置) for other values and the conditions for CA and client port range settings to take effect. Limit both file permissions and service account permissions to the minimum required. Staying online does not guarantee that source data will not be lost.
+`instanceId` is unique among instances on the same host; it is not the SQL Agent ID. Keep `keep_online = true` in the minimal example. See [Agent-specific configuration](../09-reference/02-configuration.md#agent-specific-configuration) for other values and the conditions for CA and client port range settings to take effect. Limit both file permissions and service account permissions to the minimum required. Staying online does not guarantee that source data will not be lost.
 
 <Tabs groupId="operating-system">
 <TabItem value="linux" label="Linux">
@@ -143,7 +143,7 @@ The expected state is `Running`. If startup fails, check Windows service errors 
 
 If the service is already running and its endpoint or Token must change, record bound tasks and the interruption scope under the maintenance plan, then schedule a restart of the relevant service. Do not repeatedly click startup in the creation wizard.
 
-## 4. Layered verification {#分层验收}
+## 4. Layered verification {#layered-verification}
 
 1. Follow the previous section to confirm that the service runs on the intended host, reads the correct configuration file, and uses an identity authorized for the source.
 2. Return to the taosExplorer wizard, click **Next**, then **Check Agent Connection**. After **Normal** appears, click **Finish**. Run `SHOW XNODE AGENTS;` in the taosExplorer Data Browser or taos CLI to check the name and online status. An online agent proves only that the management connection is established.
@@ -151,15 +151,15 @@ If the service is already running and its endpoint or Token must change, record 
 4. Check target timestamps, values, tags, and actual table names against known source records, then observe several changes. If the task fails, collect agent and taosX logs for the same period.
 5. For store-and-forward scenarios, also verify the disconnection window according to [Restarts, checkpoints, and store-and-forward](../08-operations/04-restart-and-recovery.md). Until a drill has been performed, do not treat online status as proof that replay has passed verification.
 
-## 5. Cache, delivery windows, and maintenance {#缓存交付窗口与维护}
+## 5. Cache, delivery windows, and maintenance {#cache-delivery-windows-and-maintenance}
 
-The memory cache and the delivery window for sent but unacknowledged data limit different parts of the data flow. Neither is equivalent to persistent store-and-forward or a process memory limit. See [Agent-specific configuration](../09-reference/02-configuration.md#agent-专用配置) for capacity, byte-window, and timeout defaults and units.
+The memory cache and the delivery window for sent but unacknowledged data limit different parts of the data flow. Neither is equivalent to persistent store-and-forward or a process memory limit. See [Agent-specific configuration](../09-reference/02-configuration.md#agent-specific-configuration) for capacity, byte-window, and timeout defaults and units.
 
 Configure delivery variables in the agent service environment, not as TOML fields. Restart the relevant service under the maintenance plan for changes to take effect; settings in a terminal do not automatically affect an already running service. Reaching the window limit pauses sending, and an oversized batch is not automatically split. See [Delivery windows and timeouts](../../12-operations-and-tooling/03-components/07-taosx-agent/01-configuration.md#delivery-window-and-timeout) for log verification and systemd configuration steps. See [Tuning and resource control](../08-operations/05-tuning-and-resources.md) for process resource budgets.
 
 Before maintenance, record the agent's bound tasks, last data boundary, cache directories, and version. Preserve configuration and persistent directories. During upgrades or rollback, align taosX and every connected agent to the same version. Do not clear caches to resolve protocol incompatibility. After recovery, verify the agent, tasks, and data window in that order.
 
-## 6. Troubleshooting {#故障排查}
+## 6. Troubleshooting {#troubleshooting}
 
 | Symptom | Next step |
 | --- | --- |
@@ -170,7 +170,7 @@ Before maintenance, record the agent's bound tasks, last data boundary, cache di
 
 The agent has no `/metrics` browsing endpoint of its own and does not export the taosX `resource_*` dictionary. See [Logs and performance](../08-operations/03-logs-and-performance.md) for monitoring access.
 
-## 7. Change a task or maintain the agent {#修改任务还是维护代理}
+## 7. Change a task or maintain the agent {#change-a-task-or-maintain-the-agent}
 
 | Change | Where to operate and precautions |
 | --- | --- |

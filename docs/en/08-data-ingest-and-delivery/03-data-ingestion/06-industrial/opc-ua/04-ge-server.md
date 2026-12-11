@@ -5,7 +5,7 @@ description: "Connect to GE CSS OPC UA Server"
 sidebar_label: GE Server
 ---
 
-# Connect to GE CSS OPC UA Server {#接入-ge-css-opc-ua-server}
+# Connect to GE CSS OPC UA Server {#connect-to-ge-css-opc-ua-server}
 
 GE CSS OPC UA Server ingestion requires source-side preparation: the administrator supplies the endpoint, enabled mode and policy, read-only account, and test Point, then approves the client certificate and associates a user with read permissions. After the channel is established, user authentication and value reads still need separate verification. Algorithms from old examples are not a site security baseline.
 
@@ -17,9 +17,9 @@ When configuring GE ingestion, check the secure channel certificate, the source 
 
 :::
 
-## 1. Prepare materials {#准备材料}
+## 1. Prepare materials {#prepare-materials}
 
-Ask the GE administrator for the endpoint path, such as `源主机:端口/GeCssOpcUaServer`, allowed security mode and policy, user authentication method, read-only account, and one test Point. Generate a PEM certificate and private key using [OPC UA client certificates](01-certificates.md). Record the SHA1 fingerprint as the certificate identifier for the vendor configuration.
+Ask the GE administrator for the endpoint path, such as `source_host:port/GeCssOpcUaServer`, allowed security mode and policy, user authentication method, read-only account, and one test Point. Generate a PEM certificate and private key using [OPC UA client certificates](01-certificates.md). Record the SHA1 fingerprint as the certificate identifier for the vendor configuration.
 
 :::warning
 
@@ -27,16 +27,16 @@ An old deployment example uses `SignAndEncrypt + Basic128Rsa15`, but this is not
 
 :::
 
-## 2. Configure and approve the certificate {#配置并批准证书}
+## 2. Configure and approve the certificate {#configure-and-approve-the-certificate}
 
-1. Create an OPC UA task in taosExplorer. Enter the actual `主机:端口/路径`, and select the mode and policy actually enabled at the source.
+1. Create an OPC UA task in taosExplorer. Enter the actual `host:port/path`, and select the mode and policy actually enabled at the source.
 2. Upload the client PEM certificate and its matching private key to the security certificate and private key fields in **Connection Configuration**, respectively. Do not substitute a downloaded Server certificate.
 3. Under **Authentication**, select Anonymous, Username, or Certificates as allowed by the endpoint. Select Anonymous only if explicitly allowed by the source. Certificates requires a separately enabled source user-certificate identity and allowlist; do not select it by default merely because the channel is encrypted.
 4. Check the connection. If the certificate is not trusted, ask the administrator to add or select this client certificate under **Security Certificate / User Association** in the GE Server configuration.
 5. Set **Certificate Identifier** to the actual certificate SHA1 fingerprint, removing colons as required by the interface. Associate **Privileges User Name** with a GE user having the necessary read permissions. Do not copy an administrator account directly.
 6. After review and saving, check the connection again and browse an authorized Point. Complete modeling, startup, and new-value verification using [OPC UA](index.md).
 
-## 3. Troubleshooting {#故障排查}
+## 3. Troubleshooting {#troubleshooting}
 
 | Symptom | Check |
 | --- | --- |

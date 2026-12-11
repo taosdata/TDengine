@@ -10,4 +10,4 @@ import LegacyRedirect from '../_partials/_legacy-redirect.jsx';
 
 ## Legacy link redirect
 
-<LegacyRedirect docId="data-ingest-and-delivery/migration-and-sync/query-migration" fragments={{"转换参数": ["data-ingest-and-delivery/migration-and-sync/object-selection-and-renaming", "#选择转换规则"], "transform-actions": ["data-ingest-and-delivery/migration-and-sync/object-selection-and-renaming", "#选择转换规则"]}}>Open the current documentation</LegacyRedirect>
+<LegacyRedirect docId="data-ingest-and-delivery/migration-and-sync/query-migration" fragments={{"转换参数": ["data-ingest-and-delivery/migration-and-sync/object-selection-and-renaming", "#choose-transformation-rules"], "transform-actions": ["data-ingest-and-delivery/migration-and-sync/object-selection-and-renaming", "#choose-transformation-rules"]}}>Open the current documentation</LegacyRedirect>

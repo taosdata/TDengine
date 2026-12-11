@@ -1,12 +1,12 @@
 import Link from '@docusaurus/Link';
 
-## 16. pSpace read parameters {#pspace-读取参数}
+## 16. pSpace read parameters {#pspace-read-parameters}
 
 The following 31 names include eight common advanced keys and download controls. Accepted configuration does not mean every item affects source queries. They are not same-named CLI arguments and do not include all CSV fields or common task configuration. For existing procedures, screenshots, and source-specific point-list rules, see [pSpace](../03-data-ingestion/06-industrial/06-pspace.md).
 
 The source address is `pspace://USER:PASSWORD@host:PORT`. Host and credentials are required; only the first address is used. A direct DSN without a port uses 5678, unlike the UI hint of 8889. Explicitly enter the actual source service port. Shell-quote the complete DSN. Paths, LongName, templates, date offsets, and other reserved characters still require URL encoding. A matching Java plugin and vendor SDK are also required. Address accessibility or successful configuration parsing does not replace source data and write verification.
 
-### 16.1 Connection and enumeration {#连接与枚举}
+### 16.1 Connection and enumeration {#connection-and-enumeration}
 
 | Parameter and type | When unset and units | Required and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -16,7 +16,7 @@ The source address is `pspace://USER:PASSWORD@host:PORT`. Host and credentials a
 | <Link id="pspace-source-point-name-pattern" /> `point_name_pattern`<br />LongName name pattern accepted by the source SDK | No additional name filter<br />Unit: none | No; point enumeration and selection mode | For example, matches authorized points by source LongName paths, not Java/Rhai regex or SQL. Check point IDs and full paths after download. Production CSV collection resolves explicit IDs and does not use this pattern to filter CSV points again. URL-encode backslashes and reserved characters correctly. |
 | <Link id="pspace-source-include-data-type" /> `include_data_type`<br />true or false | Plugin uses false when unset in direct DSN<br />Unit: none | Explicitly set true when source type properties are needed; point property retrieval, including production read type resolution | true requests DATA_TYPE and requires source property permissions. Unknown types fall back to DOUBLE. CSV type controls only subsequent mapping, not plugin output retroactively, and cannot repair lost integer precision or string conversion. Verify types for downloaded lists and production reads separately. Do not infer whether the UI necessarily passes true. |
 
-### 16.2 Collection and windows {#采集与窗口}
+### 16.2 Collection and windows {#collection-and-windows}
 
 | Parameter and type | When unset and units | Required and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -27,7 +27,7 @@ The source address is `pspace://USER:PASSWORD@host:PORT`. Host and credentials a
 | <Link id="pspace-source-time-excursion" /> `time_excursion`<br />Nonnegative duration safely convertible to milliseconds | 0s<br />Unit: explicit duration; bare numbers are seconds, fractional seconds truncated | No; subsequent querysync polling only | Each round scans backward by this duration from the preceding boundary, then reads to current time. Initial history has no lookback. Not AVEVA's delayed upper bound, a durable position, or unlimited late-data handling. Nonzero values reread identical primary keys; assess overwrites and source load. Unused by query and subscribe. |
 | <Link id="pspace-source-query-interval" /> `query_interval`<br />Nonnegative duration; at least 1 whole second recommended | 10s<br />Unit: explicit duration; bare numbers are seconds, fractional seconds truncated | No; wait before subsequent querysync polls only | Actual round intervals include query processing time, so sampling is not strictly evenly spaced. Zero or less than 1 second means zero wait and may increase source pressure. Does not control the initial historical phase or subscription push frequency. |
 
-### 16.3 Point lists and mapping {#点表与映射}
+### 16.3 Point lists and mapping {#point-lists-and-mapping}
 
 | Parameter and type | When unset and units | Required and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -43,7 +43,7 @@ The source address is `pspace://USER:PASSWORD@host:PORT`. Host and credentials a
 | <Link id="pspace-source-custom-tags" /> `custom_tags`<br />Type::name::pattern, entries separated by semicolons | Name, LongName, Description, all VARCHAR(1024)<br />Unit: none | No; selection mode only | When set, generates tags using this rule without guaranteeing retention of the three default tags. Verify names, case, lengths, and path escaping individually. Templates may use source properties. Do not directly apply CSV tag column rules or other sources' tags syntax. |
 | <Link id="pspace-source-split-long-name" /> `split_long_name`<br />true or false | false<br />Unit: none | No; selection mode and full template downloads | Splits LongName paths into hierarchy tags such as c0 based on maximum depth among selected points. Same-named custom tags take precedence and are not automatically overwritten. CSV collection uses its own point-list tags, not regenerated by this key. Check new templates and target structures after point scope changes. |
 
-### 16.4 Common advanced options {#公共高级}
+### 16.4 Common advanced options {#common-advanced-options}
 
 | Parameter and type | When unset and units | Required and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -56,16 +56,16 @@ The source address is `pspace://USER:PASSWORD@host:PORT`. Host and credentials a
 | <Link id="pspace-source-keep-raw-data-days" /> `keep_raw_data_days`<br />Parsable nonnegative integer | Unset in configuration; plugin helper defaults to 30, but not used for file cleanup<br />Unit: named in days, not an actual retention guarantee | No; configuration accepted and forwarded, but not implemented in retention cleanup | Does not guarantee automatic age-based deletion. 0 does not disable retention or delete immediately. Manage through independent capacity alerts and approved cleanup procedures. Do not apply MQTT daily deletion or AVEVA file-count rotation behavior. |
 | <Link id="pspace-source-keep-raw-data-dir" /> `keep_raw_data_dir`<br />Directory path on the actual collection host | ./rawdata under the plugin working directory<br />Unit: none | No; explicitly specify when retaining data as recommended; when keep_raw_data=true | Does not isolate tasks automatically. Use an independent controlled absolute directory per task as recommended, granting necessary service permissions. Appends to rawdata-YYYY-MM-DD.tsv by plugin run date, not each business record's date. Changing paths does not automatically move old data or create backups/recovery positions. |
 
-### 16.5 Download controls {#下载控制}
+### 16.5 Download controls {#download-controls}
 
 | Parameter and type | When unset and units | Required and effective conditions | Usage |
 | --- | --- | --- | --- |
 | <Link id="pspace-source-csv-format" /> `csv_format`<br />full or preview, strictly case-sensitive | full<br />Unit: none | No; server-side point-list download entry point, not production collection mode | full generates the complete mapping CSV. preview generates only point metadata and cannot replace full for upload collection. After downloading, check headers and point IDs, then edit under this source's rules. Does not change uploaded point lists or running tasks. |
 
-### 16.6 Entry points, retention, and recovery {#入口留存与恢复}
+### 16.6 Entry points, retention, and recovery {#entry-points-retention-and-recovery}
 
 `pspace_mode` is the enumeration mode; `pspace_task_mode` selects production collection. `csv_format=preview` downloads only metadata, not a complete mapping replacement. CSV paths are not Base64 content. CSV `type` does not specify plugin output retroactively or recover precision lost in upstream conversion. Follow the guide to check source types, actual output, target values, and mapping primary keys separately.
 
 Historical and continuous query windows must be at least 1 second; fractional seconds are truncated. Continuous mode does not stop at `end_time`. Running window boundaries are not durable checkpoints, and saved configuration does not establish resumability from an interruption. Retain the original task, check gaps first, then backfill through independent short-window reads. Verify historical completeness and continuous new values separately.
 
-`keep_raw_data_days` does not guarantee automatic daily cleanup. Raw data retention is not an error archive, backup, or proof of ingestion. View files on the actual collection host, check the time zone, and configure capacity alerts. For operations, see [Viewing pSpace raw data retention](../08-operations/05-tuning-and-resources.md#查看-pspace-原始留存).
+`keep_raw_data_days` does not guarantee automatic daily cleanup. Raw data retention is not an error archive, backup, or proof of ingestion. View files on the actual collection host, check the time zone, and configure capacity alerts. For operations, see [Viewing pSpace raw data retention](../08-operations/05-tuning-and-resources.md#inspect-pspace-raw-data-retention).

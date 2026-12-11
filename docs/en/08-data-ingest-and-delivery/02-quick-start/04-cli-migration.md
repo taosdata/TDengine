@@ -9,7 +9,7 @@ import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 import QueryMigrationPreparation from '../_partials/_query-migration-preparation.mdx';
 
-# Migrate a time range with the CLI {#用-cli-迁移一个时间段}
+# Migrate a time range with the CLI {#migrate-a-time-range-with-the-cli}
 
 This example uses `taosx run` to migrate one minute of a supertable's historical data to a dedicated test database. The command exits when reading finishes. Prepare three known records, one at the end boundary. After migration, check the schema, the two records inside the interval, and the boundary record that was not migrated.
 
@@ -19,13 +19,13 @@ The command host must have taosX installed and be able to connect to source and 
 
 This example does not continuously track new records. For a first exercise, use two different databases in the same test cluster. Across clusters, connect preparation and query steps to the corresponding source and target.
 
-## 1. Prerequisites {#前置条件}
+## 1. Prerequisites {#prerequisites}
 
 First run `taosx --version` and `taosx run --help` to confirm that the executable matches the version stated on the manual's home page. The default Windows installation location is `C:\TDengine\taosx.exe`. Use the full path if it is not in PATH.
 
 <QueryMigrationPreparation />
 
-## 2. Minimal configuration and execution {#最小配置与执行}
+## 2. Minimal configuration and execution {#minimal-configuration-and-execution}
 
 The following commands are only for an isolated test: both databases are in the same test cluster, taosAdapter and the command-line tools run in the same environment, and the default `root` / `taosdata` credentials have not been changed. For production or cross-host use, substitute an authorized identity and actual addresses. URL-encode passwords containing DSN reserved characters first. Source and target identities may differ.
 
@@ -54,7 +54,7 @@ $LASTEXITCODE
 
 Wait for the command to end, confirm exit code 0, then check the data. `127.0.0.1` refers to the environment executing taosX. In a container or WSL, do not assume it refers to the Windows host or another database host.
 
-## 3. Configuration that must be explicit in this example {#本例必须明确的配置}
+## 3. Configuration that must be explicit in this example {#configuration-that-must-be-explicit-in-this-example}
 
 In the source DSN, `stables=meters` selects the supertable, `mode=history` explicitly selects historical migration, and `start` and `end` use times with a time zone. This example uses a left-closed, right-open range: it includes `00:00:00Z` and excludes `00:01:00Z`.
 
@@ -66,7 +66,7 @@ In the source DSN, `stables=meters` selects the supertable, `mode=history` expli
 
 These are the options used in this example. For other options, first check the actual program with `taosx run --help`. For migration method selection, see [Choose a data transfer method](../01-overview/03-choose-method.md).
 
-## 4. Verification {#验收}
+## 4. Verification {#verification}
 
 Confirm exit code `0` and check that execution output contains no unhandled read or write errors. Then connect to the source cluster to check this migration's input:
 

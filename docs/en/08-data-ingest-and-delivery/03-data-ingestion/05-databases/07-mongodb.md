@@ -19,7 +19,7 @@ Entry point: taosExplorer → Data In → MongoDB.
 
 MongoDB reads collections using JSON query templates, not relational SQL templates. The actual reading host is taosX or the selected taosX-Agent host and needs read permissions on the source database and collections.
 
-## 1. Prepare Data and Identity {#准备数据与身份}
+## 1. Prepare Data and Identity {#prepare-data-and-identity}
 
 Obtain the host, port, user, password, and authentication database. The authentication database is where authentication occurs, not necessarily where business collections are stored. Prepare a small collection, record whether its business-time field is BSON Date or BSON Timestamp, and retain a few known records.
 
@@ -33,7 +33,7 @@ Obtain the host, port, user, password, and authentication database. The authenti
 
 An authorized TDengine TSDB administrator creates a separate target database in taosExplorer's Data Browser or the taos CLI, for example `CREATE DATABASE mongodb_demo PRECISION 'ms';`. Determine the target supertable, child tables, and time/value types from samples first. Do not treat nested objects directly as regular numeric columns.
 
-### 1.1 Configure Connection and Authentication {#配置连接和认证}
+### 1.1 Configure Connection and Authentication {#configure-connection-and-authentication}
 
 Under **Data In**, click **Create New Task**, select **MongoDB**, and enter the task name, target database, and agent. Enter the actual source **Server Address** and **Server Port**. Gray `127.0.0.1` and `27017` are format hints, not evidence that remote MongoDB is deployed on the collection host.
 
@@ -45,7 +45,7 @@ Under **Authentication**, enter the source user, password, and authentication da
 
 ![MongoDB application name configuration](../../assets/mongodb-4-v34312.webp)
 
-### 1.2 TLS Material and Entry Point Checks {#tls-材料与入口检查}
+### 1.2 TLS Material and Entry Point Checks {#tls-material-and-entry-point-checks}
 
 For encrypted connections, prepare both a CA file and a certificate file containing the client certificate and private key. Both must be accessible to the service identity on the actual reading host. If the UI provides upload controls, expand **SSL Certificates**, upload both, and check connectivity. Do not upload only a public certificate without the required private key, or set only `tls=true` while omitting both file paths.
 
@@ -55,7 +55,7 @@ Some deployments may show only explanatory text in this panel, without upload co
 Enabling TLS in the MongoDB connector does not imply strict certificate validity and server host name verification. In environments requiring strict identity checking, have the security administrator confirm that the connection method meets requirements first. Uploading a CA or passing a connectivity check does not prove identity verification succeeded.
 :::
 
-## 2. Configure and Start {#配置与启动}
+## 2. Configure and Start {#configure-and-start}
 
 1. Add a MongoDB data source, select the target database and agent, and configure connection, identity, and authentication database. Upload SSL files as required by the server and check connectivity.
 2. Select the actual database and collection. Use fixed names initially, not dynamically date-expanded names.
@@ -78,7 +78,7 @@ The following configuration example uses source database `source_demo`, collecti
 
 ![MongoDB fixed database and collection, event_time condition, and bounded one-minute configuration](../../assets/mongodb-query-v34312.webp)
 
-### 2.1 Complete Mapping from Samples {#从样例完成映射}
+### 2.1 Complete Mapping from Samples {#complete-mapping-from-samples}
 
 1. Under **Payload Transformation**, click **Retrieve from Server** and confirm the samples belong to the selected database, collection, and test window. The initial sample row count is `5`, with a maximum of `100`; it is not the task's total read count.
 2. Under **Parsing**, select `json` and preview business time, devices, and values. Top-level BSON Date appears as a time string in samples. Do not use the query template's `$date` wrapper directly as a Payload path.
@@ -101,7 +101,7 @@ Use actual samples to decide whether to preserve entire structures, extract subf
 
 </details>
 
-## 3. Key Configuration {#关键配置}
+## 3. Key Configuration {#key-configuration}
 
 | Field | Usage |
 | --- | --- |
@@ -120,7 +120,7 @@ Pair subtable fields with corresponding template filter conditions. MongoDB cond
 
 The table's 0 seconds is the initial UI value. A direct source DSN without `delay` defaults to 5 seconds. Explicitly check delay and time ranges when switching entry points. For named parameters, TLS path conditions, duration units, and query template definitions, see [MongoDB Read Parameters](../../09-reference/03-dsn-and-parameters.md#mongodb-read-options). Do not apply arbitrary native MongoDB client URI parameters to this connector.
 
-### 3.1 Read Devices Separately {#按设备分开读取}
+### 3.1 Read Devices Separately {#read-devices-separately}
 
 For example, enter `device` in **Subtable Fields** and use this query template:
 
@@ -147,7 +147,7 @@ Date placeholders represent window bounds as BSON Date milliseconds. For Timesta
 
 Do not treat Timestamp seconds as a millisecond Date or manually supply the internal increment as a substitute for business time.
 
-### 3.2 Switch Source Databases and Collections by Date {#按日期切换源库集合}
+### 3.2 Switch Source Databases and Collections by Date {#switch-source-databases-and-collections-by-date}
 
 These variables expand using the current read window's start and task time zone. They are not for target child table naming. The examples below use `2024-01-02`:
 
@@ -167,7 +167,7 @@ Dynamic database/collection placeholders suit existing partition-named systems, 
 
 For example, `database_${Y}` and `collection_${md}` resolve to `database_2024.collection_0102` in that window. This does not automatically discover older collections with nonmatching names or create source collections. Confirm windows, the actual object inventory, and missing-object handling in advance.
 
-## 4. Advanced Options and Write Error Policies {#高级选项与写入异常策略}
+## 4. Advanced Options and Write Error Policies {#advanced-options-and-write-error-policies}
 
 Expand **Advanced Options**, distinguish read concurrency, batches, and query windows, then check **Error Handling Policy**. Nested-document parsing or array expansion can change the number of target rows per document. Before selecting archiving, discarding, or automatic column expansion, preview normal samples, missing fields, and type changes separately. Target connection caching cannot recover changes to old documents that were never queried.
 
@@ -181,11 +181,11 @@ This form initially sets read concurrency to `0` and batch size to `10000`. Neit
 
 For archive retrieval and assessing affected scope, see [Write Errors and Invalid Data](../03-processing-and-modeling/05-write-errors.md).
 
-## 5. Verification {#验收}
+## 5. Verification {#verification}
 
 Check source records in the MongoDB client using the same collection, time type, and window, then query actual child tables in taosExplorer's Data Browser or the taos CLI. Compare times, devices, numeric values, nulls, and nested-field extraction results. Source document counts can differ from mapped target row counts because of expansion, filtering, or same-primary-key overwrites. Start with a few identifiable documents.
 
-## 6. Troubleshooting, Recovery, and Limitations {#故障排查恢复与限制}
+## 6. Troubleshooting, Recovery, and Limitations {#troubleshooting-recovery-and-limitations}
 
 | Symptom | Checks |
 | --- | --- |

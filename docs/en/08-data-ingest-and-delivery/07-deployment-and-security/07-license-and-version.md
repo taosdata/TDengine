@@ -8,7 +8,7 @@ sidebar_label: Licensing and versions
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-# Licensing and versions {#许可与版本}
+# Licensing and versions {#licensing-and-versions}
 
 This page explains how to check component versions, Enterprise status, feature licensing, connector quotas, and plugin availability separately, and how to handle license errors and upgrades. Determine the licensed scope from actual authorization items.
 
@@ -20,7 +20,7 @@ Being able to open taosExplorer or find a plugin in a directory does not mean th
 
 :::
 
-## 1. Check running versions {#核对运行版本}
+## 1. Check running versions {#check-running-versions}
 
 <Tabs groupId="operating-system">
 <TabItem value="linux" label="Linux">
@@ -59,7 +59,7 @@ SHOW GRANTS FULL;
 
 `SERVER_VERSION()` returns the server version for that connection, not the client version. Save license item names, expiration dates, and quota information, and interpret the actual output fields. If permissions are insufficient, have an authorized TDengine TSDB administrator query them. Do not interpret a failed query as “no license.”
 
-## 2. Check license scope by task {#按任务检查许可范围}
+## 2. Check license scope by task {#check-license-scope-by-task}
 
 | Scenario | Key checks |
 | --- | --- |
@@ -70,7 +70,7 @@ SHOW GRANTS FULL;
 
 Expired or unsupported authorization may produce errors such as `License error`, `expired`, or a connector not supported by the license. Check the correct cluster, authorization items, and validity. Automatic retries cannot fix these errors. For quota overruns, the specific item, measured object, and restriction behavior are determined by license queries, full task errors, and the formal licensing agreement. Do not make a blanket promise that “all tasks stop immediately” or “existing tasks are never affected.”
 
-## 3. Environments using CLS {#使用-cls-的环境}
+## 3. Environments using CLS {#environments-using-cls}
 
 Check licenses, slots, and instance bindings according to [License Center](../../12-operations-and-tooling/03-components/09-license-center/index.md). The CLS management interface shows connected clusters and authorization usage. Total license quota and slot quota are different levels. Spare capacity in one slot does not mean any cluster can use it.
 
@@ -80,7 +80,7 @@ CLS has no built-in high availability or automatic failover. How long operation 
 
 :::
 
-## 4. Error handling and upgrades {#异常处置与升级}
+## 4. Error handling and upgrades {#error-handling-and-upgrades}
 
 Record component versions, cluster identity, authorization items, remaining quota or expiration information, full errors, and affected tasks. Contact the license administrator or technical support through controlled channels without including license secrets. Save the current state before updating, then recheck the same connection and task afterward.
 

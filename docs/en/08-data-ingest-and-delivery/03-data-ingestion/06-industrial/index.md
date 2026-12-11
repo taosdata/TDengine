@@ -5,7 +5,7 @@ description: "Industrial data ingestion"
 sidebar_label: Industrial ingestion
 ---
 
-# Industrial data ingestion {#工业数据采集}
+# Industrial data ingestion {#industrial-data-ingestion}
 
 Industrial ingestion is organized by source: OPC UA, OPC DA, PI, AVEVA Historian, KingHistorian, and pSpace each have a guide, with a separate page for industrial gateways. For a gateway, first determine whether the data path passes through taosX, then open the corresponding guide.
 

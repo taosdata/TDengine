@@ -1,12 +1,12 @@
 import Link from '@docusaurus/Link';
 
-## 11. Pulsar read parameters {#pulsar-读取参数}
+## 11. Pulsar read parameters {#pulsar-read-parameters}
 
 These parameters belong to the Apache Pulsar or Tuya Pulsar source DSN in `taosx run --from`. There are 21 named query parameters; select them by authentication method and source. Defaults refer to direct DSNs, not taosExplorer form initial values. For UI operations, message parsing, error handling, and verification, see [Pulsar](../03-data-ingestion/04-messages/02-pulsar.md).
 
 Apache Pulsar uses `pulsar://host:port?...`; Tuya uses case-sensitive `pulsarTuya://host:port?...`. Obtain addresses and ports from the source administrator rather than copying old screenshots. For example, `pulsar://broker.example.com:6650?topics=persistent://public/default/taosx_test&consumer_name=taosx_demo_reader&subscription=taosx_demo_sub&initial_position=Earliest&timeout=0ms&char_encoding=UTF_8` illustrates only an unauthenticated DSN format, not a production security configuration or complete write command.
 
-### 11.1 Connection and authentication {#连接与认证}
+### 11.1 Connection and authentication {#connection-and-authentication}
 
 | Parameter and type | When unset and unit | Required and conditions | Usage |
 | --- | --- | --- | --- |
@@ -19,7 +19,7 @@ Apache Pulsar uses `pulsar://host:port?...`; Tuya uses case-sensitive `pulsarTuy
 | <Link id="pulsar-source-custom-auth-data" /> `custom_auth_data`<br />String | No custom authentication data<br />Unit: none | Required for custom authentication; Apache Pulsar, together with custom_auth_name | Use the format specified by the source authentication mechanism. Not every mechanism requires JSON. No generic @file interpolation is provided. Encode reserved characters according to DSN rules. |
 | <Link id="pulsar-source-custom-is-ssl" /> `custom_is_ssl`<br />Boolean true / false | false<br />Unit: none | Set as required by the custom authentication endpoint; the port must match the actual TLS or plain Broker service | TLS switch for custom authentication. true uses TLS. Changing only the port or using only a pulsar+ssl prefix cannot replace this setting. It does not mean a client-certificate identity is configured. |
 
-### 11.2 Tuya identity {#涂鸦身份}
+### 11.2 Tuya identity {#tuya-identity}
 
 | Parameter and type | When unset and unit | Required and conditions | Usage |
 | --- | --- | --- | --- |
@@ -27,7 +27,7 @@ Apache Pulsar uses `pulsar://host:port?...`; Tuya uses case-sensitive `pulsarTuy
 | <Link id="pulsar-source-tuya-access-key" /> `tuya_access_key`<br />String | None<br />Unit: none | Required for Tuya; pulsarTuya driver, matching the Access Id and project | Platform Access Key for platform authentication and message decryption, not a TDengine password. After rotation, verify authentication and real device-event decryption separately. Do not expose it in screenshots or support tickets. |
 | <Link id="pulsar-source-tuya-env" /> `tuya_env`<br />Case-sensitive string prod / test | No direct-DSN default; must be specified<br />Unit: none | Required for Tuya; pulsarTuya driver | prod generates &#123;Access Id&#125;/out/event; test generates &#123;Access Id&#125;/out/event-test. These topics are not interchangeable. Confirm that event subscriptions are enabled for the corresponding platform environment. |
 
-### 11.3 Subscriptions and reading {#订阅与读取}
+### 11.3 Subscriptions and reading {#subscriptions-and-reading}
 
 | Parameter and type | When unset and unit | Required and conditions | Usage |
 | --- | --- | --- | --- |
@@ -39,7 +39,7 @@ Apache Pulsar uses `pulsar://host:port?...`; Tuya uses case-sensitive `pulsarTuy
 | <Link id="pulsar-source-timeout" /> `timeout`<br />Duration string, such as 5s or 1m; 0ms or never waits continuously | 0ms, no no-message wait limit<br />Unit: time with a unit; UI input defaults to milliseconds | No; Apache Pulsar and Tuya no-message reads | With a positive value, expiry without new messages can end this collection run. Not a target write timeout or a forced total migration time limit. Continuous collection can use 0ms, but this does not guarantee indefinite operation after network or source errors. |
 | <Link id="pulsar-source-char-encoding" /> `char_encoding`<br />Case-sensitive string UTF_8 / GBK / GB18030 / BIG5 | No extra transcoding in direct DSNs; UI initially selects UTF_8<br />Unit: none | Match producer encoding; Apache Pulsar and Tuya message-body processing | Decodes using the actual encoding, without automatic detection. Check real samples containing Chinese text and business fields. Tuya still requires platform message decryption; encoding cannot fix a mismatched Access Key. |
 
-### 11.4 Read batching {#读取批处理}
+### 11.4 Read batching {#read-batching}
 
 | Parameter and type | When unset and unit | Required and conditions | Usage |
 | --- | --- | --- | --- |
@@ -47,9 +47,9 @@ Apache Pulsar uses `pulsar://host:port?...`; Tuya uses case-sensitive `pulsarTuy
 | <Link id="pulsar-source-batch-size" /> `batch_size`<br />Nonnegative integer; normally use a positive value | 1000<br />Unit: message-count threshold | No; Apache Pulsar and Tuya read batching | Sends a read batch when the threshold is reached. A fetched message block may push the batch above this count; it is not a hard target-row limit. Payload splitting, filtering, and same-primary-key overwrites change target row counts. |
 | <Link id="pulsar-source-batch-timeout" /> `batch_timeout`<br />Nonnegative integer; normally use a positive value | 1000<br />Unit: milliseconds | No; Apache Pulsar and Tuya read batching, direct-DSN parameter | Wait threshold for sending an incomplete batch, checked by read polling. Does not guarantee end-to-end latency and is not no-message timeout. Do not copy MQTT's 500-millisecond default. |
 
-### 11.5 Authentication and recovery boundaries {#认证与恢复边界}
+### 11.5 Authentication and recovery boundaries {#authentication-and-recovery-boundaries}
 
-Configure only the authentication group actually used. Basic Auth, JWT, mTLS, and custom authentication are not independent switches that can be combined arbitrarily. Certificates and private keys must match. `@文件` applies only to `cert` and `cert_key` and is read by the actual collection process. Use absolute paths and check service-account permissions. Changing only the direct-DSN prefix to `pulsar+ssl://` cannot replace TLS conditions. Ordinary connections enable TLS through certificate configuration, custom authentication uses `custom_is_ssl`, and Tuya uses TLS.
+Configure only the authentication group actually used. Basic Auth, JWT, mTLS, and custom authentication are not independent switches that can be combined arbitrarily. Certificates and private keys must match. `@file` applies only to `cert` and `cert_key` and is read by the actual collection process. Use absolute paths and check service-account permissions. Changing only the direct-DSN prefix to `pulsar+ssl://` cannot replace TLS conditions. Ordinary connections enable TLS through certificate configuration, custom authentication uses `custom_is_ssl`, and Tuya uses TLS.
 
 **Tuya connections do not strictly verify server certificates and hostnames.** If production policies require strict verification, confirm a compliant delivery solution with technical support first. Correct Access credentials and encrypted connections cannot replace server-identity verification.
 

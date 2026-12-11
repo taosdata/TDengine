@@ -9,7 +9,7 @@ import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 import QueryMigrationPreparation from '../_partials/_query-migration-preparation.mdx';
 
-# TDengine Query Migration {#tdengine-查询迁移}
+# TDengine Query Migration {#tdengine-query-migration}
 
 :::info
 
@@ -23,7 +23,7 @@ Where to operate: taosExplorer → Data In → Create New Task → TDengine Quer
 
 Query migration reads source table structures and data within a specified time range, then writes them to the target. Historical mode exits on completion. Query-based real-time mode repeatedly queries time windows, unlike TMQ log subscription. For cross-version migration, first validate the exact version combination, data types, and schema statements. A successful connection does not prove database-wide compatibility.
 
-## 1. Prerequisites {#前置条件}
+## 1. Prerequisites {#prerequisites}
 
 - Record both server versions and the taosX, taosAdapter, and client versions. For cross-version migration, migrate one representative supertable into an isolated target database before expanding to all business databases.
 - Have the source administrator grant schema and data read permissions. An authorized TDengine TSDB administrator must prepare the target database and necessary schema-creation and write permissions.
@@ -32,7 +32,7 @@ Query migration reads source table structures and data within a specified time r
 
 Query migration does not include users, roles, permissions, or application connection configuration. If target structures already exist, compare definitions first. Do not rely on automatic rewriting to resolve every conflict.
 
-## 2. Minimal Historical Migration {#最小历史迁移}
+## 2. Minimal Historical Migration {#minimal-historical-migration}
 
 <QueryMigrationPreparation />
 
@@ -63,7 +63,7 @@ This example migrates a UTC half-open interval: the start is included and the en
 
 The command runs under the current account; it is not a browser task. Check the exit code with `$LASTEXITCODE` or `$?` after it ends. `127.0.0.1` refers only to the command's environment. Reconfirm actual endpoints across hosts, containers, or WSL.
 
-## 3. Configure an Equivalent Task in the GUI {#用图形界面配置同类任务}
+## 3. Configure an Equivalent Task in the GUI {#configure-an-equivalent-task-in-the-gui}
 
 1. Click **Create New Task**, select **TDengine Query**, enter `quickstart_query` as the name, and select target database `taosx_demo_dst`.
 2. Under **Connection Configuration**, select the protocol and enter the source server, port, and database. Under **Authentication**, enter the source username and password, then check connectivity. Fill individual GUI fields; do not paste a complete DSN into the server field.
@@ -71,7 +71,7 @@ The command runs under the current account; it is not a browser task. Check the 
 4. Under **Tables**, enter only `meters` in **Supertables**. Under **Time Range**, explicitly set the one-minute start and end and record the UI time zone. Initially keep other object, sparse-mode, and metadata-polling settings unchanged; do not add complex transformations at the same time.
 5. Add no renaming initially. Review advanced options, submit, and start. Record execution status and activity details in the list, then run the next section's queries on the target cluster. Saved configuration without task startup, or success shown in the task list, does not replace result checks.
 
-### 3.1 Fill Each GUI Field {#图形界面逐项填写}
+### 3.1 Fill Each GUI Field {#fill-each-gui-field}
 
 Create the task in the taosExplorer instance for the target cluster. With `WS`, the source server and port point to the source cluster's taosAdapter, not the browser or target taosAdapter. Use the source database and supertable above for the first exercise. **Target Database** is `taosx_demo_dst`, not the source database name.
 
@@ -92,7 +92,7 @@ After creation, record the task name, actual execution node, object scope, and m
 
 <!-- autocorrect-disable -->
 
-### 3.2 Check Mode, Objects, and Time Range {#核对模式-对象与时间范围}
+### 3.2 Check Mode, Objects, and Time Range {#check-mode-objects-and-time-range}
 
 <!-- autocorrect-enable -->
 
@@ -108,7 +108,7 @@ Enter `meters` from above in **Supertables**, leaving **Tables** empty initially
 
 **Start Time** and **End Time** constrain historical reads. The real-time phase keeps advancing and does not stop automatically at this end time. **Query Unit** splits read windows; it is neither total migration duration nor a scheduled execution period. Dates in the image are input hints only. For the first run, enter the one-minute sample above and check the UI time zone. With dense source data, reduce the query unit first and observe query duration and execution-host memory. Do not cover all history in one request.
 
-### 3.3 Record Advanced Settings and Error Files {#记录高级设置及错误文件}
+### 3.3 Record Advanced Settings and Error Files {#record-advanced-settings-and-error-files}
 
 ![Query migration read/write concurrency, error file, and compression](../assets/query-10-v34312.webp)
 
@@ -130,7 +130,7 @@ Query-based continuous reads do not automatically discover arbitrarily old late 
 
 For example, with real-time settings `interval=1s&excursion=500ms`, each successful cycle continues from the completed upper time bound. Even with `retro=5m`, it does not requery the past five minutes every second. Records written later with earlier business timestamps may fall outside completed windows; confirm backfill ranges separately. Before using parameters, check [Query Migration Window and Connection-Pool Parameters](../09-reference/03-dsn-and-parameters.md#query-window-options), which explains aliases, zero values, and the restriction against tuning source connection-pool parameters.
 
-### 3.4 Choose the Correct CLI Parameter Direction {#cli-参数的方向选择}
+### 3.4 Choose the Correct CLI Parameter Direction {#choose-the-correct-cli-parameter-direction}
 
 For source objects, times, modes, schema phases, and read work units, see [Query Source Parameters](../09-reference/03-dsn-and-parameters.md#query-source-options). For `write-concurrency`, `fails-to`, and other options written in `--from` but affecting target writes or migration compatibility, see [Query Source Compatibility Parameters](../09-reference/03-dsn-and-parameters.md#query-source-compat-options). For the target DSN's own database-creation, write, retry, and failure-file options, see [Query Target Parameters](../09-reference/03-dsn-and-parameters.md#query-target-options). Check same-named keys by direction. Do not apply underscore spellings from shared external-database advanced parameters; this entry point uses `write-concurrency`, not `write_concurrency`.
 
@@ -142,7 +142,7 @@ For a complete migration, do not control throughput with a finite `limit` or non
 
 Save the original configuration and confirm permissions before changing schema, mappings, or error handling. Target DSN `fails-to` takes precedence over the same-named source DSN key and uses a file on the execution host. Some schema errors may be logged while execution continues, but this does not mean all data errors are skipped or automatically backfilled. Check target schema and data against failed objects in the file before deciding on backfill. Normal exit does not replace verification.
 
-## 4. Verify Schema and Time Boundaries {#验收结构与时间边界}
+## 4. Verify Schema and Time Boundaries {#verify-schema-and-time-boundaries}
 
 Connect separately to source and target in the taosExplorer **Data Browser** or taos CLI and query the same objects and window:
 
@@ -156,7 +156,7 @@ DESCRIBE taosx_demo_dst.meters;
 
 Expect two target rows, both tagged `lab`, with a structure matching the source. Before expanding, also check other tables, empty tables, string lengths, and existing target data. See [Validation and Business Cutover](05-validation-and-cutover.md).
 
-## 5. Troubleshooting {#故障排查}
+## 5. Troubleshooting {#troubleshooting}
 
 | Symptom | Next action |
 | --- | --- |
@@ -167,10 +167,10 @@ Expect two target rows, both tagged `lab`, with a structure matching the source.
 
 For other task, write, and runtime issues, see [Troubleshooting by Symptom](../08-operations/06-troubleshooting.md).
 
-## 6. Stop and Resume {#停止与恢复}
+## 6. Stop and Resume {#stop-and-resume}
 
 Stop and restart the original service task in taosExplorer, retaining the progress directory and related files. Stop a standalone foreground `taosx run` with `Ctrl+C`. After interruption, check the range already written to the target before choosing a rerun interval. Do not assume standalone `taosx run` automatically inherits a GUI task's checkpoint, and do not force reruns by deleting local state.
 
-## 7. Limitations {#限制}
+## 7. Limitations {#limitations}
 
 Verify required client libraries, types, and schema compatibility for the exact cross-version combination. This example does not establish support for arbitrary older and newer versions. Query migration does not create a complete restorable backup or switch application connections. Production cutover requires separate validation and rollback plans.

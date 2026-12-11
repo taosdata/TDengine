@@ -5,7 +5,7 @@ description: "Map OPC UA Properties to tags"
 sidebar_label: Property tags
 ---
 
-# Map OPC UA Properties to tags {#将-opc-ua-property-映射为标签}
+# Map OPC UA Properties to tags {#map-opc-ua-properties-to-tags}
 
 :::info
 
@@ -15,14 +15,14 @@ A Property is metadata attached to a node, not another ordinary Point collected 
 
 Entry point: the OPC UA Server's address-space management tools; taosExplorer → Data Ingestion → OPC UA → Select Data Points; the taosExplorer Data Browser or taos CLI.
 
-## 1. Prerequisites {#前置条件}
+## 1. Prerequisites {#prerequisites}
 
 - The source actually exposes attributes as Properties of a Variable, for example through `HasProperty`. Creating an ordinary Variable with the same name is not equivalent.
 - The actual collection identity can browse Points and Properties, and the ordinary-Point secure connection check has passed.
 - Use a separate test database or a new target supertable name so existing structures do not hide added tags. Do not delete production tables to refresh their structure.
 - Do not give `custom_tags` the same names as Properties. Property names and types must be compatible with target modeling.
 
-## 2. Configuration example {#配置示例}
+## 2. Configuration example {#configuration-example}
 
 Ask the Server administrator for an equivalent address space and actual NodeIds. Do not assume that `ns=2;i=3` refers to the same location on every Server.
 
@@ -40,7 +40,7 @@ Objects
 3. Choose the time source according to business needs, such as ordinary source time `original_ts` with column name `ts`. Mapping Properties to tags does not require switching to receive time for ingestion.
 4. View the Point list and mappings. Confirm that the Properties have not been selected as two independent process values. Submit and start, then wait for the test Point to be written.
 
-## 3. Query and interpretation {#查询与判读}
+## 3. Query and interpretation {#query-and-interpretation}
 
 The example target database is `opcua_demo`, and the expected supertable for a Double Point is `opc_limit_double`. Use the actual expanded name. Run the following in the taosExplorer Data Browser or taos CLI:
 
@@ -53,7 +53,7 @@ LIMIT 5;
 
 `DESCRIBE` should show tag columns for both Properties. Query values must match the Server Properties. If the table exists but all tags are null, still investigate Property mapping and check that the queried child table corresponds to this example's Variable.
 
-## 4. Common problems and maintenance {#常见问题与维护}
+## 4. Common problems and maintenance {#common-problems-and-maintenance}
 
 | Symptom | Check and action |
 | --- | --- |

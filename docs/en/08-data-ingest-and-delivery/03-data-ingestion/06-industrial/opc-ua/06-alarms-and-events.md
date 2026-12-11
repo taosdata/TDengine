@@ -5,7 +5,7 @@ description: "OPC UA alarms and events"
 sidebar_label: Alarms and events
 ---
 
-# OPC UA alarms and events {#opc-ua-告警与事件}
+# OPC UA alarms and events {#opc-ua-alarms-and-events}
 
 :::info
 
@@ -17,13 +17,13 @@ Entry point: taosExplorer → Data Ingestion → OPC UA alarm and event configur
 
 An ordinary event is one notification. An alarm may undergo multiple state changes, such as activation, acknowledgment, return to normal, and confirmation. This page collects Server-pushed notifications. It does not acknowledge source alarms or guarantee retrieval of all source historical events.
 
-## 1. Prerequisites {#前置条件}
+## 1. Prerequisites {#prerequisites}
 
 Confirm that the OPC plugin and Server support event subscriptions, and obtain event-source browsing, subscription, and required method permissions. Prepare endpoints, certificates, and user authentication using [OPC UA](index.md). Have an authorized TDengine TSDB administrator create a separate test database. Do not reuse business alarm tables with different structures.
 
 Ask the source administrator for an event source and type approved for testing, and a test notification that can be triggered. Do not cause real equipment failures for verification.
 
-### 1.1 taosX accesses the Server directly during configuration {#配置阶段由-taosx-直接访问-server}
+### 1.1 taosX accesses the Server directly during configuration {#taosx-accesses-the-server-directly-during-configuration}
 
 Event capability detection, event-type browsing, event-source browsing, and configuration rule previews all access the OPC UA Server directly from the taosX host. These four configuration operations are not forwarded through taosX-Agent. A successful ordinary Point-value connection through an agent does not prove the same path is available for event configuration.
 
@@ -31,7 +31,7 @@ Before configuration, check endpoint address, routing, and ports on the taosX ho
 
 If only the agent host can access the source, first confirm the supported event configuration path with deployment staff. Do not temporarily open production networking to pass a preview, or copy ordinary-Point agent configuration directly to event browsing. If a request carrying an agent returns `A&E browse via agent is not supported yet`, first resolve the configuration execution location. This error only says that configuration-stage agent browsing is unsupported. Whether the production event task can run through an agent still requires separate verification in the actual deployment.
 
-## 2. Configure and preview {#配置并预览}
+## 2. Configure and preview {#configure-and-preview}
 
 1. Add an OPC UA task and select the test database. After confirming direct Server access from taosX as described above, configure connection and authentication and check connectivity. If production collection needs an agent, first confirm the deployment's event configuration path. After the ordinary connection check passes, separately complete capability detection, type and source browsing, and rule preview.
 2. Select alarm and event configuration, choose the required event types, then narrow the scope to one test event source. Omitting event sources may leave sources unrestricted; check scope explicitly.
@@ -39,7 +39,7 @@ If only the agent host can access the source, first confirm the supported event 
 4. Generate **Configuration Rule Preview** and record matched types, supertable/child-table naming, columns, primary keys, and filter conditions. This preview is derived from configuration, not real events already received.
 5. Submit and start, then ask the source administrator to trigger an approved test notification.
 
-### 2.1 Choose the correct tab and collection mode {#选择正确的页签和采集模式}
+### 2.1 Choose the correct tab and collection mode {#choose-the-correct-tab-and-collection-mode}
 
 The Point set has four mutually exclusive tabs: **Select Data Points**, **Upload CSV Configuration File**, **Select Points from Tree**, and **Alarms and Events**. Select the last tab for this page. Submission uses only the current tab and does not merge ordinary-Point configuration from other tabs into the event task. To collect both process values and events, create separate Point-value and event tasks and verify each independently.
 
@@ -49,7 +49,7 @@ After selection, **Collection Configuration** automatically locks the mode to `e
 
 ![OPC UA event collection mode automatically locked to event](../../../assets/opcua-event-mode-v34312.webp)
 
-### 2.2 Narrow by type and source {#按类型与来源收窄范围}
+### 2.2 Narrow by type and source {#narrow-by-type-and-source}
 
 1. Click **Event Types**, find the administrator-provided type by name or NodeId, check inheritance and fields, then select and confirm. Selecting a parent type includes its subtypes; one parent node does not mean only one concrete alarm type is received.
 2. Click **Event Source Filter** and find the actual source by name or NodeId. On Servers exposing an event-source tree, expand an area and select the required leaf sources. Selecting an area may include every source underneath it. Review each entry before submission.
@@ -66,7 +66,7 @@ The following image illustrates a source tree. Replace source names with actual 
 
 If type or source lists differ from the administrator's information, first confirm the connected endpoint, security identity, and browse permissions, then refresh using the interface. Refreshing accesses the Server; control its scope. Do not repeatedly refresh the entire tree instead of diagnosing permissions. Even ordinary events without alarm lifecycles can lose business notifications through severity filtering; confirm audit requirements as well.
 
-### 2.3 Read the configuration rule preview {#阅读配置规则预览}
+### 2.3 Read the configuration rule preview {#read-the-configuration-rule-preview}
 
 After selecting at least one event type, click **Generate Preview** and check each item:
 
@@ -84,27 +84,27 @@ The preview connects from the taosX host to the source and derives a model from 
 
 :::
 
-### 2.4 Event options in a direct DSN {#直接-dsn-的事件选项}
+### 2.4 Event options in a direct DSN {#event-options-in-a-direct-dsn}
 
 For a direct DSN, set `collect_mode` to lowercase `event`. `event_types` must contain at least one complete event-type NodeId, not merely an interface display name. `event_source_filter` uses complete SourceNodes; omitting it adds no source filter. An explicit `event_min_severity` must be `1` to `1000`; `0` does not disable filtering.
 
 Type and source lists use ASCII commas. Semicolons, equals signs, spaces, and other characters must still be encoded according to the complete DSN's URL rules. Shell quoting does not replace encoding, and NodeIds must not be split arbitrarily. If a NodeId identifier itself contains a comma, do not assume backslashes or URL-encoding the entire value preserves it as one list item. First confirm that the supported entry point can express it. Check the actual endpoint and approved scope, then verify real events. For exact types, defaults, and reporting parameters, see [OPC collection and runtime parameters](../../../09-reference/03-dsn-and-parameters.md#opc-runtime-options).
 
-## 3. Models and verification {#模型与验收}
+## 3. Models and verification {#models-and-verification}
 
 Different event types use separate models. Do not assume all alarms share a fixed table name. Event tables identify records using time and `event_id` together; distinct events at the same time cannot be deduplicated by time alone.
 
-Run `SHOW <测试库>.STABLES;` and `SHOW <测试库>.TABLES;` in the taosExplorer Data Browser or taos CLI, replacing placeholders with the actual database. Run `DESCRIBE <测试库>.<实际表>;` on tables recorded from the preview, confirm time, event identifier, and state columns, then query recent records in the test window.
+Run `SHOW <test_database>.STABLES;` and `SHOW <test_database>.TABLES;` in the taosExplorer Data Browser or taos CLI, replacing placeholders with the actual database. Run `DESCRIBE <test_database>.<actual_table>;` on tables recorded from the preview, confirm time, event identifier, and state columns, then query recent records in the test window.
 
 Compare event time, event ID, severity, source, and message with the source. For alarms, check notifications such as activation, acknowledgment, and return to normal using the actual Server-supported workflow, not only one activation record. Use actual generated state-column names rather than copying fields from another event type.
 
-### 3.1 Type and event-source selection {#类型与事件源选择}
+### 3.1 Type and event-source selection {#type-and-event-source-selection}
 
 The event-type tree discovers `BaseEventType` and its subtypes; selected types also include their subtypes. Type and event-source trees contain different objects: the former determines notification types, while the latter restricts sources by `SourceNode`. If the Server lacks a complete event-source tree, enter actual `SourceNode` values in the interface. Do not use an event-type NodeId as a source NodeId.
 
 The event Server must have corresponding event/alarm capabilities, and the `EventNotifier` of Server node `i=2253` must permit event subscriptions. OPC Classic AE (DCOM) cannot be ingested directly using this page; a supported UA Wrapper must expose it as UA. A Wrapper may not expose every semantic field from the original system. Alarm snapshots also require the corresponding `ConditionRefresh` call. Not needing alarm acknowledgment permissions does not mean every protocol method call must be prohibited.
 
-### 3.2 Automatic modeling rules {#自动建模规则}
+### 3.2 Automatic modeling rules {#automatic-modeling-rules}
 
 | Object | Ingestion rule |
 | --- | --- |
@@ -116,7 +116,7 @@ The event Server must have corresponding event/alarm capabilities, and the `Even
 | Primary key | `ts` is event time; `event_id` is the second primary key, `VARCHAR(64)`, storing the event ID as a hexadecimal string. |
 | Schema maintenance | Added fields can extend target columns; removed fields do not delete existing columns. Existing incompatible structures still need handling. Arbitrary changes are not guaranteed to be automatically compatible. |
 
-### 3.3 Field types and state columns {#字段类型与状态列}
+### 3.3 Field types and state columns {#field-types-and-state-columns}
 
 | OPC UA type | TDengine type |
 | --- | --- |
@@ -137,7 +137,7 @@ State fields such as `ActiveState`, `AckedState`, `ConfirmedState`, and `Enabled
 
 Common tags are `device_id`, `source_node`, `source_name`, `event_type`, and `server_endpoint`. Alarms also include `condition_id` and `condition_name`, with type `NCHAR(255)`. `device_id` comes from event information and does not guarantee an automatically shared device dimension with ordinary-Point tasks. Check tag values before joins.
 
-### 3.4 Lifecycle queries {#生命周期查询}
+### 3.4 Lifecycle queries {#lifecycle-queries}
 
 Assume the test database is `opcua_ae_demo`, and the source provides `ExclusiveLimitAlarmType` with the following state fields. Replace the database, type, and condition names with site values. Run the following in the taosExplorer Data Browser or taos CLI:
 
@@ -161,7 +161,7 @@ For example, activation, acknowledgment, return to normal, and confirmation of t
 
 Different events with the same source time are distinguished by `event_id`. Deduplication of resent snapshots depends on their actual event times and IDs. Even with a composite primary key, check the actual Wrapper for duplication or loss.
 
-## 4. Troubleshooting {#故障排查}
+## 4. Troubleshooting {#troubleshooting}
 
 | Symptom | Check |
 | --- | --- |
@@ -173,7 +173,7 @@ Different events with the same source time are distinguished by `event_id`. Dedu
 
 For other task, write, and runtime problems, see [Troubleshooting by symptom](../../../08-operations/06-troubleshooting.md).
 
-## 5. Stopping, recovery, and limitations {#停止恢复与限制}
+## 5. Stopping, recovery, and limitations {#stopping-recovery-and-limitations}
 
 After stopping and recovering the original task, check active alarm snapshots and new events after recovery. Snapshot behavior such as ConditionRefresh does not replay all offline event history. The source must guarantee historical audit completeness. Verify severity filtering, disconnection windows, and multiple event types separately.
 

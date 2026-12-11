@@ -1,6 +1,6 @@
 import Link from '@docusaurus/Link';
 
-## 6. Backup and Restore Parameters {#备份与恢复参数}
+## 6. Backup and Restore Parameters {#backup-and-restore-parameters}
 
 The following lists some DSN parameters for TMQ incremental backups, corresponding incremental restores, and query-based backups, not complete client parameters. For backup, put the database connection in `--from` and `local:` in `--to`; reverse them for restoration. Query-based table backups and their one-pass restore use a different path. Do not apply the scope, watching, retry, or post-processing actions here to that path.
 
@@ -10,7 +10,7 @@ The shared parsing rules below apply only to entries explicitly referencing them
 
 <Link id="backup-source-options" />
 
-### 6.1 Incremental Backup Source Parameters {#增量备份的源参数}
+### 6.1 Incremental Backup Source Parameters {#incremental-backup-source-parameters}
 
 | Parameter and aliases | Type and default | Unit and conditions | Behavior and limits |
 | --- | --- | --- | --- |
@@ -24,7 +24,7 @@ The shared parsing rules below apply only to entries explicitly referencing them
 
 <Link id="backup-target-options" />
 
-### 6.2 Incremental Backup Local Target {#增量备份的本地目标}
+### 6.2 Incremental Backup Local Target {#incremental-backup-local-target}
 
 | Parameter and aliases | Type and default | Unit and conditions | Behavior and limits |
 | --- | --- | --- | --- |
@@ -38,7 +38,7 @@ The shared parsing rules below apply only to entries explicitly referencing them
 
 <Link id="restore-source-options" />
 
-### 6.3 Incremental Restore Local Source {#增量恢复的本地源}
+### 6.3 Incremental Restore Local Source {#incremental-restore-local-source}
 
 | Parameter and aliases | Type and default | Unit and conditions | Behavior and limits |
 | --- | --- | --- | --- |
@@ -60,7 +60,7 @@ The shared parsing rules below apply only to entries explicitly referencing them
 
 <Link id="restore-target-options" />
 
-### 6.4 Incremental Restore Database Target {#增量恢复的数据库目标}
+### 6.4 Incremental Restore Database Target {#incremental-restore-database-target}
 
 | Parameter and aliases | Type and default | Unit and conditions | Behavior and limits |
 | --- | --- | --- | --- |
@@ -69,7 +69,7 @@ The shared parsing rules below apply only to entries explicitly referencing them
 
 <Link id="query-backup-source-options" />
 
-### 6.5 Query-Based Backup Source Parameters {#查询式备份的源参数}
+### 6.5 Query-Based Backup Source Parameters {#query-based-backup-source-parameters}
 
 | Parameter and aliases | Type and default | Unit and conditions | Behavior and limits |
 | --- | --- | --- | --- |
@@ -87,7 +87,7 @@ The shared parsing rules below apply only to entries explicitly referencing them
 
 <Link id="query-backup-target-options" />
 
-### 6.6 Query-Based Backup Local Target {#查询式备份的本地目标}
+### 6.6 Query-Based Backup Local Target {#query-based-backup-local-target}
 
 | Parameter and aliases | Type and default | Unit and conditions | Behavior and limits |
 | --- | --- | --- | --- |
@@ -99,7 +99,7 @@ The shared parsing rules below apply only to entries explicitly referencing them
 
 <Link id="backup-s3-options" />
 
-### 6.7 S3 Connections for Backup and Restore {#备份与恢复的-s3-连接}
+### 6.7 S3 Connections for Backup and Restore {#s3-connections-for-backup-and-restore}
 
 The connection, permission, and object-prefix behavior below applies to incremental backup or restore. Query-based backup only parses these connection fields. It does not perform the connections, uploads, or downloads described here; do not use this group to determine an actual upload location for it.
 

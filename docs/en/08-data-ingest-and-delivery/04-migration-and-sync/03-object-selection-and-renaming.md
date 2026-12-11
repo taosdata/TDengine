@@ -8,7 +8,7 @@ sidebar_label: Object Selection and Renaming
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-# Object Selection and Renaming {#对象选择与重命名}
+# Object Selection and Renaming {#object-selection-and-renaming}
 
 :::info
 
@@ -20,7 +20,7 @@ Where to operate: object and transformation settings in TDengine Query or Data S
 
 Neither object selection nor renaming replaces source permission controls. Before migration, list source databases, supertables, child tables, target databases, and target names. Avoid renaming only child tables while overlooking supertable references or name conflicts across sources.
 
-## 1. Fix the Object Set {#固定对象集合}
+## 1. Fix the Object Set {#fix-the-object-set}
 
 In query migration, source DSN `stables=meters` selects the supertable and its child tables; `tables=meter_1` selects a specific table. Nonempty `stables` takes precedence over `tables`; they do not form an intersection. With sparse mode enabled, providing both valid lists causes an error. Use one explicit selection for the first test. Do not fill both lists expecting a narrower scope. See [TDengine Query Migration](01-query-migration.md) for historical `start` and `end` settings.
 
@@ -30,13 +30,13 @@ Inline lists containing an empty string, only whitespace, or only commas, and ge
 
 :::
 
-For many objects, a direct source DSN can reference a line-by-line list on the execution host with `tables=@文件路径` or `stables=@文件路径`, optionally mixed with comma-separated inline names. This is not a two-column renaming CSV. Each file line is an object name; comments are not automatically recognized and leading/trailing whitespace is not trimmed. Check file content and the nonempty object list under actual permissions, then start a small task. A browser upload path is not necessarily readable by the service process.
+For many objects, a direct source DSN can reference a line-by-line list on the execution host with `tables=@file_path` or `stables=@file_path`, optionally mixed with comma-separated inline names. This is not a two-column renaming CSV. Each file line is an object name; comments are not automatically recognized and leading/trailing whitespace is not trimmed. Check file content and the nonempty object list under actual permissions, then start a small task. A browser upload path is not necessarily readable by the service process.
 
 TMQ scope comes first from topic definitions; see [TMQ Continuous Synchronization](02-tmq-sync.md). Do not add query migration's `stables` parameter directly to a subscription DSN expecting it to refilter an existing topic. Record the original topic and target objects before changing scope.
 
 Query actual table lists, structures, and tags in the taosExplorer **Data Browser** or taos CLI and save redacted results. For many objects, verify a small representative set first. Whether new source tables are included automatically depends on the selected method and topic scope; one successful migration does not establish this behavior.
 
-## 2. Minimal Renaming Example {#最小重命名示例}
+## 2. Minimal Renaming Example {#minimal-renaming-example}
 
 First prepare `taosx_demo_src.meters` and `meter_1` as described in [Migrate a Time Range with the CLI](../02-quick-start/04-cli-migration.md), keeping the target database separate. These commands add prefix `copy_` to the supertable and `src_` to the child table:
 
@@ -65,7 +65,7 @@ Run in PowerShell on a Windows command-line host that can reach both sides, adju
 
 Expect target supertable `copy_meters` and child table `src_meter_1`. The child table still uses the renamed supertable structure. Run only against an isolated test target, checking first that the new names are unused.
 
-## 3. Choose Transformation Rules {#选择转换规则}
+## 3. Choose Transformation Rules {#choose-transformation-rules}
 
 Query migration and TMQ service tasks share **Transformations**. Expand this area, click **Add Transformation Rule**, choose a rule, and enter required values. After each addition, check its combined effect with existing rules. To delete a rule, operate only on that rule's row and retain the task.
 
@@ -79,12 +79,12 @@ The image below illustrates inputs for rule types. Fill example paths, prefixes,
 | Rename tables by CSV mapping | Supply source-to-target table-name mappings. | List affected tables first. Do not use a supertable mapping file as a child-table list. |
 | Add table-name prefix | For example, `v1_`. | Check the full composed name, length, and uniqueness, not just whether the prefix appears. |
 | Add table-name suffix | For example, `_backup`. | Also check target objects and whether continuous data keeps using the name. |
-| Rename tables by regex | Format: `正则表达式::替换文本`, for example `^old(?<name>.*)$::new_$name`. | Test matching, nonmatching, boundary, and potentially colliding source names. Preserve capture-group syntax. |
+| Rename tables by regex | Format: `regex::replacement`, for example `^old(?<name>.*)$::new_$name`. | Test matching, nonmatching, boundary, and potentially colliding source names. Preserve capture-group syntax. |
 | Custom rule | A complete, confirmed `-T` action, such as `add-tag:location=beijing`. | The input is a transformation action, not SQL, a shell command, or a general parsing expression. |
 
 The fixed-tag example adds a `location` tag with value `beijing`. Check source object types, existing target tags, and permissions first to avoid conflicts with same-named tags. This action does not support dynamic tag templates; do not apply message-field-mapping expression syntax. Adding or removing transformation rules does not automatically move existing data between tables or repair tags. Initially operate only on isolated test objects.
 
-### 3.1 CLI Actions and Rules {#cli-动作与规则}
+### 3.1 CLI Actions and Rules {#cli-actions-and-rules}
 
 | Action | Purpose | Checks |
 | --- | --- | --- |
@@ -100,7 +100,7 @@ The table lists actions and rules required for renaming. See the reference for o
 
 Query migration target DSN `remap` is a separate column-name mapping mechanism, not a table-name transformation action. It takes three items: table name, source column, target column. The headerless two-column renaming file on this page cannot be used directly. See [Target Column-Name Mapping](../09-reference/03-dsn-and-parameters.md#query-target-remap) for syntax, grouping order, and applicable paths. Verify both column names and data after migration, not just table-name changes.
 
-## 4. Use a CSV Mapping File {#使用-csv-映射文件}
+## 4. Use a CSV Mapping File {#use-a-csv-mapping-file}
 
 For example, a child-table list without a header:
 
@@ -119,7 +119,7 @@ A Linux path example is `-T "rename-child-table:map:@/etc/taos/rename-tables.csv
 
 In the GUI, use the mapping-file upload control and check the selected file afterward. Do not enter a browser-host path as if the taosX service could read it directly. Maintain the file as normal configuration, without business credentials.
 
-## 5. Verify Structure, Values, and Incremental Data {#验收结构值和增量}
+## 5. Verify Structure, Values, and Incremental Data {#verify-structure-values-and-incremental-data}
 
 Run in the target cluster's taosExplorer **Data Browser** or taos CLI:
 
@@ -131,7 +131,7 @@ SELECT ts, value, site FROM taosx_demo_dst.src_meter_1 ORDER BY ts;
 
 Expect two historical rows with values `10.5` and `11.5`, tagged `lab`. Check the child table's supertable and all target names, not just row counts. For continuous synchronization, also send a new timestamp and confirm that incremental data follows the same renaming rules. Verify required schema changes on isolated objects.
 
-## 6. Troubleshooting and Recovery {#故障排查与恢复}
+## 6. Troubleshooting and Recovery {#troubleshooting-and-recovery}
 
 | Symptom | Next action |
 | --- | --- |
@@ -142,6 +142,6 @@ Expect two historical rows with values `10.5` and `11.5`, tagged `lab`. Check th
 
 Retain the same rules, mapping files, and state when stopping and resuming the original task. Renaming-rule changes do not move objects already written. After rolling back configuration, also handle objects and data produced during the change. Backfill, table deletion, or rebuilding requires separate approval.
 
-## 7. Limitations {#限制}
+## 7. Limitations {#limitations}
 
 This page applies to ordinary query migration and subscription transformations, not dedicated `replica` dual-active tasks. Dual-active tasks do not accept `PARSER` or these transformations. Migrate users and permissions through separate security-management procedures, not table-name mapping lists.

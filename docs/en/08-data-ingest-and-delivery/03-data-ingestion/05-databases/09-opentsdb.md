@@ -19,7 +19,7 @@ The actual reading host is taosX or the selected taosX-Agent and must access the
 
 This page primarily uses the graphical interface to complete tasks. For direct DSN configuration, see [OpenTSDB Read Parameters](../../09-reference/03-dsn-and-parameters.md#opentsdb-read-options) for exact read-range and target-naming keys, alias precedence, and default behavior. UI labels do not imply same-named DSN parameters.
 
-## 1. Prerequisites {#前置条件}
+## 1. Prerequisites {#prerequisites}
 
 Ask the source administrator for the query address, access conditions, one Metric, its tag set, and a short time window known to contain data. An authorized TDengine TSDB administrator creates the following in taosExplorer's Data Browser or the taos CLI:
 
@@ -34,14 +34,14 @@ CREATE DATABASE opentsdb_demo PRECISION 'ms';
 | Plugin and runtime dependencies | The actual reading host has an OpenTSDB plugin and runtime environment matching the taosX version. |
 | Verification samples | Supply one Metric, an explicit tag set, millisecond times, and values. Source verification cannot consist only of aggregated curves. |
 
-## 2. Configure and Start {#配置与启动}
+## 2. Configure and Start {#configure-and-start}
 
 1. Add an OpenTSDB data source, select `opentsdb_demo` and an agent, enter the actual service address, and check connectivity.
 2. Click **Get Metrics** and select only one confirmed test Metric. No selection can expand to all sources and is unsuitable for initial verification.
 3. Set explicit start/end times and the page time zone. Use a small per-read time window based on source data density, and set delay according to source lateness.
 4. Submit and start. Retain the task name and time range, and observe errors and progress.
 
-### 2.1 Check Connection and Confirm Scope {#连接检查与范围确认}
+### 2.1 Check Connection and Confirm Scope {#check-connection-and-confirm-scope}
 
 Under **Connection Configuration**, select HTTP or HTTPS first, then enter the server address and port separately. The displayed `127.0.0.1` and `4242` are format hints, not a correct configured address. `127.0.0.1` works only when the source query service and actual collection process share the same network environment.
 
@@ -57,7 +57,7 @@ Click **Check Connectivity** and wait for this result before proceeding to task 
 
 Then click **Get Metrics**, wait for the list to load, and select the administrator-confirmed test item. If the list is empty or retrieval fails, do not skip the check by leaving Metrics empty and submitting directly; that expands collection scope.
 
-### 2.2 Fields and Units {#字段与单位}
+### 2.2 Fields and Units {#fields-and-units}
 
 The following image shows only time and field settings: page time zone `Asia/Shanghai`, start/end range `2026-11-20 08:00:00` to `08:01:00`, `1` minute per read, and `10` seconds delay. Timestamp and value fields are not renamed. Metrics remain unselected, so do not submit in this state. After connecting to a real source and retrieving the list, select one confirmed Metric, then use a window known to contain source data.
 
@@ -75,7 +75,7 @@ The following image shows only time and field settings: page time zone `Asia/Sha
 
 If the list is empty, have the source administrator confirm Metric enumeration requests and object permissions. Do not clear selections to bypass the issue. For advanced concurrency and batches, see [Tuning and Resource Control](../../08-operations/05-tuning-and-resources.md). Confirm one window and one series before expanding scope.
 
-### 2.3 Advanced Options and Submission {#高级选项与提交}
+### 2.3 Advanced Options and Submission {#advanced-options-and-submission}
 
 ![OpenTSDB new-task concurrency, batch, log, and health options](../../assets/opentsdb-5-v34312.webp)
 
@@ -91,11 +91,11 @@ Click **Submit** to return to the task list and check whether the actual task st
 
 :::
 
-## 3. Verification {#验收}
+## 3. Verification {#verification}
 
 Run `SHOW opentsdb_demo.STABLES;` and `SHOW opentsdb_demo.TABLES;` in taosExplorer's Data Browser or the taos CLI, and record actual generated objects. Query the child table corresponding to the source Metric and tag set, comparing millisecond instants, values, and tags in the same window. Use the same raw-data basis for source queries as for migration. Do not directly treat downsampled or aggregated point counts as target row counts.
 
-## 4. Troubleshooting {#故障排查}
+## 4. Troubleshooting {#troubleshooting}
 
 | Symptom | Checks |
 | --- | --- |
@@ -106,7 +106,7 @@ Run `SHOW opentsdb_demo.STABLES;` and `SHOW opentsdb_demo.TABLES;` in taosExplor
 
 For other task, write, and runtime issues, see [Troubleshooting by Symptom](../../08-operations/06-troubleshooting.md).
 
-## 5. Stop, Resume, and Limitations {#停止恢复与限制}
+## 5. Stop, Resume, and Limitations {#stop-resume-and-limitations}
 
 Stop the original task and retain configuration and progress. After resuming, recheck the interrupted window. Query windows and delay cannot cover indefinitely late historical data. Verify Metric selection and continuous mode on a small scope before expanding. Stopping a task does not delete source data or authorize clearing execution state needed for recovery.
 
