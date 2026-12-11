@@ -34,7 +34,7 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
 
     <properties>
         <java.version>17</java.version>
-        <logback.version>1.5.38</logback.version>
+        <logback.version>1.5.25</logback.version>
         <netty.version>4.1.129.Final</netty.version>
         <tomcat.version>10.1.47</tomcat.version>
         <spring-framework.version>6.2.11</spring-framework.version>
