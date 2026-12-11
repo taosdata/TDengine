@@ -9,7 +9,7 @@ import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 import PublishingSourcePreparation from '../_partials/_publishing-source-preparation.mdx';
 
-# Publish to MQTT {#发布到-mqtt}
+# Publish to MQTT {#publish-to-mqtt}
 
 :::info
 
@@ -21,7 +21,7 @@ Where to operate: run `taosx run` on a command-line host that can reach source T
 
 Data flows TDengine TMQ → taosX → MQTT Broker. To ingest data from MQTT, follow [MQTT](../03-data-ingestion/04-messages/03-mqtt.md).
 
-## 1. Prepare Source Data and Downstream Subscription {#准备源数据与下游订阅}
+## 1. Prepare Source Data and Downstream Subscription {#prepare-source-data-and-downstream-subscription}
 
 <PublishingSourcePreparation />
 
@@ -43,12 +43,12 @@ Use an administrator-approved isolated TCP Broker for the first exercise. If the
 Start the subscription client first. For example, with Mosquitto clients installed, run on a verification host that can reach the Broker:
 
 ```shell
-mosquitto_sub -h <MQTT主机> -p 1883 -t taosx/test/meters -V mqttv5 -q 1 -v
+mosquitto_sub -h <MQTT host> -p 1883 -t taosx/test/meters -V mqttv5 -q 1 -v
 ```
 
 This command demonstrates only an isolated test Broker without TLS. In production, add authentication and TLS as required by the Broker, without disabling certificate verification. Do not leave passwords in shared command records. The subscription client can run on Windows or Linux, but the corresponding tool must actually be installed.
 
-## 2. Start Minimal Publishing {#启动最小发布}
+## 2. Start Minimal Publishing {#start-minimal-publishing}
 
 Run on the taosX command-line host, substituting actual identities and addresses:
 
@@ -90,13 +90,13 @@ Retain outer DSN quotes, URL-encode special password characters, and follow [TLS
 
 If target `read_concurrency` is omitted, the execution environment's available parallelism determines the connection count. With concurrency above `1`, each connection appends a random suffix to the configured Client ID. If the Broker authorizes full Client IDs, confirm permitted actual identifiers first. This is not ingestion-task read concurrency, and `0` must not be used. Before increasing it, check connection counts, downstream order, and business results under fixed load, not only send counts. See [MQTT Publishing Parameters](../09-reference/03-dsn-and-parameters.md#mqtt-publish-options) for defaults, units, sessions, and certificate conditions.
 
-### 2.1 Check Source Subscription Scope {#检查源订阅范围}
+### 2.1 Check Source Subscription Scope {#check-source-subscription-scope}
 
 To read persisted records, check source DSN `experimental.snapshot.enable` and source retention. `earliest` alone does not select all history. `client.id` is an optional TMQ client identifier, distinct from target MQTT `client_id`. See [TMQ Continuous Synchronization](../04-migration-and-sync/02-tmq-sync.md) for main snapshot, topic, start, and committed-position rules.
 
 Explicitly set MQTT target `version` and `client_id`; `topic` is required. Omitted `qos` defaults to `0`; this example explicitly uses `1`. Protocol versions are `3.1.1` or `5.0`. Do not use the Broker product version as the protocol version or treat MQTT 3.1 as a separate supported mode on this page.
 
-## 3. Send a Source Record and Verify the Message {#发送一条源记录并验收消息}
+## 3. Send a Source Record and Verify the Message {#send-a-source-record-and-verify-the-message}
 
 Run in the source cluster's taosExplorer **Data Browser** or taos CLI:
 
@@ -123,7 +123,7 @@ Write another timestamp and value to confirm continuous publishing. Broker conne
 
 Publishing does not set Retain. Late subscribers cannot rely on retained messages for earlier records. Subscribe first, then write new-timestamp data for verification. Broker persistent sessions and Retain are different mechanisms and do not replace one another.
 
-## 4. Metadata and Dynamic Topics {#元数据与动态-topic}
+## 4. Metadata and Dynamic Topics {#metadata-and-dynamic-topics}
 
 To publish metadata such as schema, the source topic must contain the required metadata and the source DSN must select corresponding publishing options. This example's query topic verifies data only. Target `meta_topic` can be separate; if omitted, it falls back to the data Topic. Metadata and data use different message formats, which downstream must distinguish.
 
@@ -137,7 +137,7 @@ Dynamic Topics support variables such as source database, source topic, vgroup, 
 
 Omitted `meta_topic` falls back to `topic`, but sharing a Topic does not unify message structures. Tasks needing source metadata require topics containing it and source options such as `with.meta`. `with.meta.delete` and `with.meta.drop` affect data-delete and table-drop events respectively. Define downstream handling first. Enabling switches alone does not provide complete recovery capability.
 
-## 5. Troubleshooting {#故障排查}
+## 5. Troubleshooting {#troubleshooting}
 
 | Symptom | Next action |
 | --- | --- |
@@ -150,7 +150,7 @@ Omitted `meta_topic` falls back to `topic`, but sharing a Topic does not unify m
 
 For other task, write, and runtime issues, see [Troubleshooting by Symptom](../08-operations/06-troubleshooting.md).
 
-## 6. Stop and Resume {#停止与恢复}
+## 6. Stop and Resume {#stop-and-resume}
 
 Stop in the foreground with `Ctrl+C`. Retain the same source topic and consumer group when continuing and verify the original readable range and new messages. Changing starting-position parameters alone does not guarantee rereading all history.
 
@@ -158,6 +158,6 @@ The TMQ source for MQTT publishing uses automatic commits. Source-position advan
 
 `clean_session=false` does not guarantee complete recovery either. Under MQTT 5.0 it requests a session expiry of `60` seconds, with actual behavior dependent on the Broker. With concurrency above `1`, Client IDs have random suffixes; identical configured values after restart do not prove reuse of the original session. Verify recovery against source scope and downstream data. Do not bypass verification by changing consumer groups or only switching session settings.
 
-## 7. Limitations {#限制}
+## 7. Limitations {#limitations}
 
 MQTT publishing does not replace complete database backups, and downstream is not guaranteed to reconstruct every schema change automatically. Consumer groups, source WAL, Broker sessions, and downstream persistence each have boundaries that require separate planning and drills.

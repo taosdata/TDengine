@@ -101,7 +101,7 @@ Support sharding by inputting multiple super tables or regular tables with the s
 {{#include docs/examples/flink/source/Main.java:table_split}}
 ```
 
-#### Use the Source connector {#使用-source-连接器}
+#### Use the Source connector {#use-the-source-connector}
 
 The query result is RowData data type example:
 
@@ -133,7 +133,7 @@ Example of custom data type query result:
 - `ResultBean.java` defines the query result type in the same seven-column order as the example model.
 - `ResultSourceDeserialization.java` implements `convert` and `getProducedType` from `TDengineRecordDeserialization`, preserving null values and UTF-8 strings. Compile and package both source files with `Main.java`.
 
-### CDC Data Subscription {#cdc-数据订阅}
+### CDC Data Subscription {#cdc-data-subscription}
 
 Flink CDC is mainly used to provide data subscription functionality, which can monitor real-time changes in TDengine database data and transmit these changes in the form of data streams to Flink for processing, while ensuring data consistency and integrity.
 
@@ -159,7 +159,7 @@ Parameter Description
 - TDengineCdcParams.TMQ_SESSION_TIMEOUT_MS: Timeout after consumer heartbeat is lost, after which rebalance logic is triggered, and upon success, that consumer will be removed (supported from version 3.3.3.0), Default is 12000, range [6000, 1800000].
 - TDengineCdcParams.TMQ_MAX_POLL_INTERVAL_MS: The longest time interval for consumer poll data fetching, exceeding this time will be considered as the consumer being offline, triggering rebalance logic, and upon success, that consumer will be removed (supported from version 3.3.3.0) Default is 300000, range [1000, INT32_MAX].
 
-#### Use the CDC connector {#使用-cdc-连接器}
+#### Use the CDC connector {#use-the-cdc-connector}
 
 The CDC connector will create consumers based on the parallelism set by the user, so the user should set the parallelism reasonably according to the resource situation.
 The subscription result is RowData data type example:
@@ -195,7 +195,7 @@ Example of custom data type query result:
 
 Extract data from multiple different data source databases (such as TDengine, MySQL, Oracle, etc.) using Table SQL, perform custom operator operations (such as data cleaning, format conversion, associating data from different tables, etc.), and then load the processed results into the target data source (such as TDengine, MySQL, etc.).
 
-#### Table Source Connector {#table-source-连接器}
+#### Table Source Connector {#table-source-connector}
 
 Parameter configuration instructions:
 
@@ -222,7 +222,7 @@ Write the sub table data of the meters table in the power database into the corr
 ```
 </details>
 
-#### Table CDC Connector {#table-cdc-连接器}
+#### Table CDC Connector {#table-cdc-connector}
 
 Parameter configuration instructions:
 

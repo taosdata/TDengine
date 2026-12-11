@@ -8,7 +8,7 @@ sidebar_label: Health and missing data
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-# Health assessment and missing-data investigation {#健康判断与无数据定位}
+# Health assessment and missing-data investigation {#health-assessment-and-missing-data-investigation}
 
 :::info
 
@@ -22,7 +22,7 @@ Health checks must cover services, tasks, and data, with business requirements f
 
 If node or agent connections have not been established in a new deployment, first confirm components and connection directions using [Installation and pre-deployment checks](../07-deployment-and-security/01-preflight-and-installation.md). See [Metrics dictionary and alert recommendations](../09-reference/06-metrics-and-alerts.md) for existing task metric definitions, to avoid treating cumulative values or old samples as current evidence of health.
 
-## 1. Confirm services and execution locations {#确认服务与执行位置}
+## 1. Confirm services and execution locations {#confirm-services-and-execution-locations}
 
 Confirm that taosExplorer is accessible, then query Xnodes and tasks in the taosExplorer Data Browser or taos CLI:
 
@@ -91,7 +91,7 @@ Test-NetConnection -ComputerName 'source-host' -Port 4840
 
 Port `4840` in both TCP examples only illustrates an OPC UA connection check; replace it with the actual source port. Windows `TcpTestSucceeded=True` or a successful Linux connection proves only TCP connectivity, not correct certificates, user authentication, or point permissions. Continue by checking source reads with the same identity used by the task.
 
-## 2. Task health states {#任务健康状态含义}
+## 2. Task health states {#task-health-states}
 
 The following values are health check states, not management states such as task started or stopped. Search for `Health state updated` in taosX logs on the actual execution host to see health state changes and the `last` and `state` fields. Correlate context using the task identifier and failure time. See [Logs and performance](03-logs-and-performance.md) for search methods. These logs record state changes, not necessarily one entry per sampling interval. No matching entry does not establish the current health state.
 
@@ -111,7 +111,7 @@ Assess several consecutive check intervals together with metrics, error logs, an
 
 A missing health state may mean checks are disabled, a check window has not formed, or the task is not running. It does not establish health. These states also do not promise automatic repair or takeover.
 
-## 3. Health monitoring configuration {#健康监测配置}
+## 3. Health monitoring configuration {#health-monitoring-configuration}
 
 Some connectors provide the following four settings under **Advanced Options**. They serve health monitoring, not task start/stop control, error handling policies, or host resource budgets. Use the relevant connector page for the exact entry and initial values. Values in old screenshots are not universal defaults for all tasks.
 
@@ -130,7 +130,7 @@ Do not set these four values to `0` to mean disabled checks, no restrictions, or
 
 Before a change, export the original configuration and record values, units, normal collection intervals, and target arrival lag. Adjust only one setting at a time within an approved small scope. Restart the original task and observe health changes, continuous metrics, error logs, and target records under the same load. If no state change occurs or results differ from expectations, restore the approved configuration first. Follow [Diagnostic packages and support tickets](09-diagnostics.md) to retain the task definition, screenshots of relevant options, and time window, and contact technical support to confirm the setting's effective scope. Do not repeatedly lower thresholds to conceal missing data. See [Logs and performance](03-logs-and-performance.md) for monitoring samples and interpretation, and [Tuning and resource control](05-tuning-and-resources.md) for resource budgets.
 
-## 4. Investigate each segment of the data flow {#按数据流逐段定位}
+## 4. Investigate each segment of the data flow {#investigate-each-segment-of-the-data-flow}
 
 | Check location | Required evidence | First checks when evidence is missing |
 | --- | --- | --- |
@@ -142,7 +142,7 @@ Before a change, export the original configuration and record values, units, nor
 
 For message sources, first send a test message with a unique business identifier. For industrial points, select a verifiable value change. For historical tasks, start with a short time range known to contain source records. Follow the same record through every segment to avoid mixing logs from different times and tasks.
 
-### 4.1 Procedure for one missing-data investigation {#一次无数据检查的执行顺序}
+### 4.1 Procedure for one missing-data investigation {#procedure-for-one-missing-data-investigation}
 
 1. Have the source administrator provide a real existing record, and record its object, value, time, and time zone. For Kafka, also record topic, partition, and offset. For industrial points, record the complete NodeId or point name.
 2. Check saved source objects and read scope on the task page. If the message predates the read starting point, the point does not match, or the historical interval excludes the record, correct the test scope first instead of immediately resetting progress.
@@ -151,7 +151,7 @@ For message sources, first send a test message with a unique business identifier
 5. Query the corresponding child table on the target cluster. Start with the time range around the record, remove extra conditions that might exclude it, then add business filters back individually.
 6. After fixing the issue, retest with a new identifiable record and retain before-and-after queries and logs. If the old record has already been consumed or handled by an error policy, configuration changes do not necessarily replay it automatically.
 
-## 5. Verify target data {#验收目标数据}
+## 5. Verify target data {#verify-target-data}
 
 Query the actual child table generated by task mapping, limit the query to the time range under review, and compare primary-key timestamps, values, and tags. Use field and table names from task configuration. See [Migrate a time range with the CLI](../02-quick-start/04-cli-migration.md) as a reference.
 
@@ -169,6 +169,6 @@ For real-time tasks, observe several consecutive source changes and compare targ
 
 Cumulative processing counts may include retries, and identical timestamps may not increase target row counts. Assess growing processing metrics together with target query results.
 
-## 6. When to proceed to troubleshooting {#转入排障的时机}
+## 6. When to proceed to troubleshooting {#when-to-proceed-to-troubleshooting}
 
 If the source should have data but reads do not increase, pending work keeps growing, failures persist, or target lag exceeds business limits, use [Troubleshooting by symptom](06-troubleshooting.md). For tasks just out of maintenance, also check [Restarts, checkpoints, and store-and-forward](04-restart-and-recovery.md) to determine whether data from the interruption can be backfilled.

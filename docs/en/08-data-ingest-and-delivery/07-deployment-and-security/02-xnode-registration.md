@@ -5,7 +5,7 @@ description: "Xnode registration and maintenance"
 sidebar_label: Node management
 ---
 
-# Xnode registration and maintenance {#xnode-注册与维护}
+# Xnode registration and maintenance {#xnode-registration-and-maintenance}
 
 :::info
 
@@ -17,7 +17,7 @@ Where to operate: node and task management and the Data Browser in taosExplorer;
 
 An Xnode is a cluster-managed execution node for data tasks. Its registered address points to the taosX gRPC port.
 
-## 1. Before registration {#注册前确认}
+## 1. Before registration {#before-registration}
 
 An authorized TDengine TSDB administrator must run management SQL. First confirm that taosX has started as planned, its version and listeners are correct, and the management cluster can reach its gRPC address. Use a reachable hostname for remote deployments; do not copy `localhost:6055` literally. Here, `localhost` refers only to the environment initiating the connection.
 
@@ -29,9 +29,9 @@ SHOW XNODES;
 
 If a node with the same address already exists, check its ownership and status before proceeding. Do not create a duplicate. A taosX instance normally belongs to one management cluster. Before moving it between clusters, drain and deregister it in the original cluster, then register it in the new cluster. This ownership check helps prevent mistakes; it does not replace network isolation and authentication.
 
-## 2. Create and verify {#创建并验收}
+## 2. Create and verify {#create-and-verify}
 
-Use an approved identity for the Xnode management connection. This TLS example requires gRPC TLS on taosX and a trusted CA configured through `--rpc-ca-cert` or `XNODED_RPC_CA_CERT` on the management daemon. See [TLS, DSNs, and sensitive files](06-tls-and-secrets.md#逐跳配置不只改浏览器地址) for configuration and verification. An address without a scheme uses HTTP; in the current implementation, `https://` without a management-side CA does not verify the server certificate. Once prepared, run the following in the management cluster's taosExplorer Data Browser or taos CLI. The Token below is a placeholder, not an agent Token:
+Use an approved identity for the Xnode management connection. This TLS example requires gRPC TLS on taosX and a trusted CA configured through `--rpc-ca-cert` or `XNODED_RPC_CA_CERT` on the management daemon. See [TLS, DSNs, and sensitive files](06-tls-and-secrets.md#configure-each-hop-not-just-the-browser-address) for configuration and verification. An address without a scheme uses HTTP; in the current implementation, `https://` without a management-side CA does not verify the server certificate. Once prepared, run the following in the management cluster's taosExplorer Data Browser or taos CLI. The Token below is a placeholder, not an agent Token:
 
 ```sql
 CREATE XNODE 'https://taosx-host:6055' TOKEN 'REPLACE_WITH_MANAGEMENT_TOKEN';
@@ -48,7 +48,7 @@ The Xnode management credential is shared cluster-wide by `xnoded`, rather than 
 
 Record the returned node ID, URL, and status. After confirming that the expected node is online, create a small-scope task. Use `SHOW XNODE TASKS;` and `SHOW XNODE JOBS;` to check the actual execution node, then query the target data. If the node is online but the task fails, investigate the source, plugins, and target based on the task error instead of repeatedly deregistering the node.
 
-## 3. Planned maintenance {#计划维护}
+## 3. Planned maintenance {#planned-maintenance}
 
 1. Record the node ID, task and job inventory, last business timestamp, and source recovery window.
 2. With multiple nodes, first check other nodes' capacity, networks, plugins, certificates, paths, and agent endpoints. Follow [Multi-node takeover and maintenance](04-multi-node-maintenance.md) to drain and verify takeover.
@@ -57,7 +57,7 @@ Record the returned node ID, URL, and status. After confirming that the expected
 
 `RESTART XNODE;` requires the `NODE ALTER` privilege. It restarts the current management daemon `xnoded`, not the remote taosX data process. It briefly interrupts management and is not a general-purpose command for fixing missing data.
 
-## 4. Change authentication and deregister {#改认证与注销}
+## 4. Change authentication and deregister {#change-authentication-and-deregister}
 
 `ALTER XNODE SET TOKEN '...'` or `ALTER XNODE SET USER ... PASS '...'` changes the cluster-wide management connection credential and restarts `xnoded`, briefly interrupting Xnode tasks. Do not run it repeatedly in a short period. Approve a maintenance window, save the original authentication materials, and confirm the new identity's permissions before running it. Do not mistake this for changing a connector's source password. After a database password change, follow [Password Change Impact and Remediation](../../05-tdengine-sql/07-user-and-privilege/03-password-change-impact.md#3-update-the-xnode-credential) to update the management credential, then update saved task connection strings separately.
 
@@ -69,7 +69,7 @@ Before deregistering, establish where tasks will run, preserve local state, and 
 
 :::
 
-## 5. Troubleshooting {#故障排查}
+## 5. Troubleshooting {#troubleshooting}
 
 | Symptom | Check order |
 | --- | --- |

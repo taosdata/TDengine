@@ -5,7 +5,7 @@ description: "Migration and Synchronization"
 sidebar_label: Migration and Synchronization
 ---
 
-# Migration and Synchronization {#迁移与同步}
+# Migration and Synchronization {#migration-and-synchronization}
 
 :::info
 

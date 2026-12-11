@@ -7,7 +7,7 @@ sidebar_label: Field processing
 
 import Link from '@docusaurus/Link';
 
-# Extraction, splitting, filtering, and transformation {#提取拆分过滤与转换}
+# Extraction, splitting, filtering, and transformation {#extraction-splitting-filtering-and-transformation}
 
 :::warning
 
@@ -19,7 +19,7 @@ Where to operate: taosExplorer → Data Ingestion → a connector supporting mes
 
 Extraction takes content from existing fields; splitting divides one field into multiple columns; filtering determines which records continue to writing; transformation adjusts field types or values. Preview each new rule first. Do not change the source connection, consumer position, and target model together.
 
-## 1. Prepare a baseline sample {#准备基线样例}
+## 1. Prepare a baseline sample {#prepare-a-baseline-sample}
 
 ```json
 {"id":2,"message":"zoneA-line1","ts":1795132800000,"temperature":"23.5"}
@@ -29,7 +29,7 @@ Select JSON parsing first and confirm that the preview produces `id`, `message`,
 
 <Link id="extract-split" />
 
-## 2. Extraction and splitting {#提取与拆分}
+## 2. Extraction and splitting {#extraction-and-splitting}
 
 In **Extract or Split from Column**, select `message`, choose extractor `split`, set `separator` to `-` and `number` to `2`. Preview this step. Expect `message_0=zoneA` and `message_1=line1`.
 
@@ -59,7 +59,7 @@ Check retained columns, generated columns, and record count together. `hello` an
 
 For nested JSON, select the corresponding field and JSON extraction rule. For formatted text, use [Parsing (JSON, Regex, UDT)](02-parsing.md). Whether extracted and original columns coexist depends on the rule's retention settings and preview. Avoid downstream references to fields that have been replaced.
 
-### 2.1 Extract a numeric value and unit from a voltage string {#从电压字符串提取数值和单位}
+### 2.1 Extract a numeric value and unit from a voltage string {#extract-a-numeric-value-and-unit-from-a-voltage-string}
 
 This is a separate smart meter sample. Do not layer it onto the `message` splitting rule above. Replace the sample and select JSON parsing first:
 
@@ -92,7 +92,7 @@ The image uses a historical date and time text without a time zone. It only show
 
 </details>
 
-### 2.2 Lookup value conversion {#按值对照转换}
+### 2.2 Lookup value conversion {#lookup-value-conversion}
 
 `convert` replaces strings using a lookup table. It is not Regex replacement or numeric calculation. Select this rule on original field `location` and enter this JSON lookup:
 
@@ -104,7 +104,7 @@ An input exactly equal to `beijing.chaoyang.datun` becomes `beijing.chaoyang.dat
 
 <Link id="filter" />
 
-## 3. Filter records {#过滤记录}
+## 3. Filter records {#filter-records}
 
 Start with a single condition in **Filter**:
 
@@ -131,7 +131,7 @@ If two rows remain or all disappear, check the actual `id` type, whether rules w
 
 </details>
 
-### 3.1 Write conditions for field types {#按字段类型编写条件}
+### 3.1 Write conditions for field types {#write-conditions-for-field-types}
 
 In JSON, `true` is Boolean, `220` an integer, `12.3` a float, and `"220"` a string. Regex and split extractions produce strings. Check preview types before writing filters. A displayed number does not establish a numeric field type.
 
@@ -151,7 +151,7 @@ Comparison operators include `==`, `!=`, `>`, `>=`, `<`, and `<=`. Check both op
 
 Expressions must produce Boolean results; empty results do not match. Evaluation failures such as numeric parsing may become empty results and be filtered out without preview errors or error archives. For invalid numbers, check both input and output counts. A successful preview with no data does not establish correct processing. Correct source values or rules first, then confirm handling of these write errors under [Write errors and abnormal data](05-write-errors.md). Do not hide issues with defaults.
 
-### 3.2 Filter by relative time {#按相对时间过滤}
+### 3.2 Filter by relative time {#filter-by-relative-time}
 
 If `ts` is an RFC 3339 date-time string with a time zone, use:
 
@@ -163,7 +163,7 @@ Both offsets are in seconds. This example retains only data within seven days be
 
 Preview time-zone-qualified text for one hour ago, eight days ago, and one hour in the future. Expect retained, excluded, and excluded, respectively. Correct invalid dates during parsing; this filter is not date validity checking.
 
-## 4. Convert types and field values {#转换类型与字段值}
+## 4. Convert types and field values {#convert-types-and-field-values}
 
 In mapping, convert string `temperature` to target `DOUBLE` and `ts` to a millisecond timestamp. Expect numeric `23.5`, not text. Do not substitute collection time for business time.
 
@@ -175,7 +175,7 @@ Test missing fields, nulls, and invalid numbers separately. Set defaults only wh
 
 :::
 
-### 4.1 Complete missing years, parse, then filter logs in order {#缺年份日志按顺序补齐解析再过滤}
+### 4.1 Complete missing years, parse, then filter logs in order {#complete-missing-years-parse-then-filter-logs-in-order}
 
 A batch of historical logs records only month, day, and time. For example, earlier Regex parsing produces `time_text="02/01 20:49:40.813763"`, `module="RPC"`, and `device="d001"`. The business confirms that these logs belong to 2026 and use `Asia/Shanghai`. The target needs millisecond timestamps and only RPC records. In parsing configuration passed through `taosx run -p`, the `mutate` fragment can be:
 
@@ -208,13 +208,13 @@ The first step generates `event_time_text="2026/02/01 20:49:40.813763"`. The sec
 
 Check normal RPC, non-RPC, invalid-date, and missing-field samples one at a time. The source text represents `2026-02-01T20:49:40.813763+08:00`. After millisecond conversion, target `ts` represents `2026-02-01T20:49:40.813+08:00`; the trailing microsecond part is not retained. Non-RPC samples must be filtered out and absent from the target. If logs span years or their year is unknown, do not prepend fixed `2026` or substitute the current year or collection time. If the time is outside target retention, choose another confirmed test window. Also check invalid values and nulls against the actual error policy. Preview output or a running task alone does not mean success.
 
-## 5. Verify the complete processing result {#验收完整处理结果}
+## 5. Verify the complete processing result {#verify-the-complete-processing-result}
 
 Prepare a test table following [Target table modeling and field mapping](04-modeling-and-mapping.md), mapping device or business object identifiers stably to child tables. Send one `id=2` message and one `id=1` message to the actual source using different recorded timestamps.
 
 Query the target for both timestamps in the taosExplorer Data Browser or taos CLI. The retained record must have correct split fields and numeric temperature; the excluded record must not exist for this test object and time. Use another new timestamp to confirm continuous writing. Comparing only whole-database row counts cannot establish correct filtering or overwriting.
 
-## 6. Troubleshooting and recovery {#故障排查与恢复}
+## 6. Troubleshooting and recovery {#troubleshooting-and-recovery}
 
 | Symptom | Next step |
 | --- | --- |
@@ -225,6 +225,6 @@ Query the target for both timestamps in the taosExplorer Data Browser or taos CL
 
 Before changing an existing task, save its original configuration and stop it if necessary. For recovery, start the original task and send new test messages. Whether downtime data can be reread depends on the connector. See [Restarts, checkpoints, and store-and-forward](../../08-operations/04-restart-and-recovery.md).
 
-## 7. Limitations {#限制}
+## 7. Limitations {#limitations}
 
 This page does not describe a general SQL computing engine. Not all functions supported by taos CLI are available in message expressions. Input columns and parsing interfaces differ by connector. Follow the respective guides for PI and OPC point models and TDengine migration renaming.

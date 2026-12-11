@@ -7,7 +7,7 @@ sidebar_label: Sample previews
 
 import Link from '@docusaurus/Link';
 
-# Samples and previews {#样例与预览}
+# Samples and previews {#samples-and-previews}
 
 :::tip
 
@@ -19,7 +19,7 @@ Where to operate: taosExplorer → Data Ingestion → Kafka or MQTT task configu
 
 A sample is a small input used to check parsing and mapping. A preview shows its results after parsing and mapping.
 
-## 1. Prepare inputs that can be checked {#准备可核对的输入}
+## 1. Prepare inputs that can be checked {#prepare-inputs-that-can-be-checked}
 
 First confirm the actual reading host, source permissions, target database, and test topic following the [Common ingestion workflow](../02-common-workflow.md). Prefer redacted real messages with the same structure as actual business data.
 
@@ -39,7 +39,7 @@ Prepare at least the following additional inputs. Preview each separately and re
 | Missing `ts` or wrong time unit | Whether it fails explicitly or follows the approved error policy. |
 | Temperature as a string or `null` | Whether type conversion and null behavior match the target model. |
 
-## 2. Obtain samples and preview {#获取样例并预览}
+## 2. Obtain samples and preview {#obtain-samples-and-preview}
 
 1. For production ingestion preparation or server retrieval, first finish source connection and collection object settings, then check connectivity. With an authorized redacted sample, enter or upload it directly to check parsing rules only. This does not establish a successful source connection.
 2. In the Payload parsing area, select **Retrieve from Server**, **File Upload**, or enter the **Message Body** directly. Retrieval requires source access from the actual reading host. An uploaded file is only preview input and does not create a file import task.
@@ -55,7 +55,7 @@ The **Maximum sample rows** in the image is `5`. It controls samples for this pr
 
 <Link id="kafka-sample-file" />
 
-### 2.1 File samples for Kafka JSON messages {#kafka-json-消息的文件样例}
+### 2.1 File samples for Kafka JSON messages {#file-samples-for-kafka-json-messages}
 
 Kafka's `json` parsing interface accepts UTF-8 text with one complete JSON object per line. Save the following as `kafka-temperature-samples.jsonl`, or use the supplied <Link href={'pathname://' + new URL('../../assets/kafka-temperature-samples.jsonl', import.meta.url).pathname} autoAddBaseUrl={false} download="kafka-temperature-samples.jsonl">sample file with the same content</Link>. The file has two lines. Do not add a `value` header, quote entire lines using CSV rules, or escape double quotes by doubling them:
 
@@ -72,7 +72,7 @@ Kafka's `json` parsing interface accepts UTF-8 text with one complete JSON objec
 
 For the `json` parser, organize file contents as line-delimited JSON above. A `.csv` extension does not mean tabular content with headers or CSV escaping is accepted. Configure other parsers and connectors according to their input conventions. Uploading and previewing do not produce Kafka messages. The production task must still read real messages from the topic.
 
-## 3. Interpret results one item at a time {#逐项判读结果}
+## 3. Interpret results one item at a time {#interpret-results-one-item-at-a-time}
 
 | Location | Expected in this example | Next step if different |
 | --- | --- | --- |
@@ -88,7 +88,7 @@ Field defaults can hide missing inputs. Confirm their business meaning before us
 
 :::
 
-## 4. Verify ingestion with real messages {#用真实消息验收入库}
+## 4. Verify ingestion with real messages {#verify-ingestion-with-real-messages}
 
 Create `taosx_quickstart.temperatures` following [Write your first record from Kafka](../../02-quick-start/01-kafka.md), mapping it to child table `t_d001`. Start the task and send the messages above to the actual test topic. Run in the taosExplorer Data Browser or taos CLI:
 
@@ -100,7 +100,7 @@ WHERE ts = 1795132800000;
 
 Expect one row with temperature `23.5` and tag `d001`. Send another message with time 1000 milliseconds later and temperature `24.5`, then query the new timestamp to confirm continuous writing. Client time zones affect displayed time text; compare the same timestamp.
 
-## 5. Troubleshooting {#故障排查}
+## 5. Troubleshooting {#troubleshooting}
 
 | Symptom | Check order |
 | --- | --- |
@@ -109,10 +109,10 @@ Expect one row with temperature `23.5` and tag `d001`. Send another message with
 | Parsing has rows but mapping does not | Check rule block matching, filters, time conversion, and table names. Do not repeatedly change connection addresses. |
 | All previews are correct but the target has no data | Confirm that real messages were sent and the task started, then check target permissions and write errors. See [No data on first ingestion](../../02-quick-start/05-no-data.md). |
 
-## 6. Save and verify again {#保存与再次验证}
+## 6. Save and verify again {#save-and-verify-again}
 
 Before changing an existing task, record the original configuration, samples, and verification queries. Stop the original task under the maintenance procedure if necessary. After saving, start the original task and verify with a new, recognizable message instead of merely reopening an old preview. Recovery positions depend on the connector and original task state. See [Restarts, checkpoints, and store-and-forward](../../08-operations/04-restart-and-recovery.md).
 
-## 7. Limitations {#限制}
+## 7. Limitations {#limitations}
 
 This page covers only ingestion interfaces with message parsing previews; not all connectors have the same controls. Previews do not check all production data, sustained throughput, or rereading after downtime. Verify these separately through small-scope real data paths and maintenance drills.

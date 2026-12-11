@@ -7,7 +7,7 @@ sidebar_label: Point mapping
 
 import Link from '@docusaurus/Link';
 
-# OPC UA Point mapping CSV {#opc-ua-点位映射-csv}
+# OPC UA Point mapping CSV {#opc-ua-point-mapping-csv}
 
 :::info
 
@@ -21,7 +21,7 @@ Entry point: taosExplorer → Data Ingestion → OPC UA → Point Set → Downlo
 
 <!-- autocorrect-disable -->
 
-## 1. Download, review, and upload {#下载-审核与上传}
+## 1. Download, review, and upload {#download-review-and-upload}
 
 <!-- autocorrect-enable -->
 
@@ -35,7 +35,7 @@ Entry point: taosExplorer → Data Ingestion → OPC UA → Point Set → Downlo
 `enabled=0` is not a safe temporary pause: the corresponding child table may be deleted when the model is applied, affecting historical data as well. To pause the entire task, use the task stop operation. Before disabling Points, synchronizing deletions, or replacing a model, assess existing target tables and backups. Do not try this directly on a production Point list.
 :::
 
-## 2. Columns and values {#列与取值}
+## 2. Columns and values {#columns-and-values}
 
 <Link id="point-csv-columns" />
 
@@ -67,11 +67,11 @@ To report Uncertain and Bad samples, also set `contains_bad=true`. `quality_mode
 
 Explicitly retain at least one nonempty time column. If none of the three time headers exists, the source-time column `ts` is used as a fallback. Do not expect the same fallback when a time header exists but the row value is empty. With multiple time headers, the leftmost determines the primary key, and every row must explicitly name that column. Do not unintentionally change the primary-key source by reordering headers.
 
-Before configuring target time columns, also confirm whether the Server supplies source timestamps. For fallback when UA source timestamps are missing, and differences in request and receive times between polling and subscriptions, see [Interpreting ordinary Point-value times](../../../08-operations/05-tuning-and-resources.md#查看-opc-普通点值留存). To verify source event time or freshness, first confirm that the source actually supplies timestamps, then compare target columns.
+Before configuring target time columns, also confirm whether the Server supplies source timestamps. For fallback when UA source timestamps are missing, and differences in request and receive times between polling and subscriptions, see [Interpreting ordinary Point-value times](../../../08-operations/05-tuning-and-resources.md#inspect-opc-regular-point-value-retention). To verify source event time or freshness, first confirm that the source actually supplies timestamps, then compare target columns.
 
 Exported templates typically include the tag columns `tag::VARCHAR(1024)::name`, `BrowseName`, `DisplayName`, `Description`, and `Path`. These are browse information saved at download time, not another set of subscription addresses. Retain them to query by readable names or paths. Add custom plant or production-line tags separately, without duplicating existing tag or Property names.
 
-### 2.1 Meaning of browse tags {#浏览标签的含义}
+### 2.1 Meaning of browse tags {#meaning-of-browse-tags}
 
 | Tag | Value in the downloaded Point list | Operations check |
 | --- | --- | --- |
@@ -90,7 +90,7 @@ WHERE Path LIKE 'Objects.Demo.%' LIMIT 10;
 
 This filters ingested data by actual tags; it does not change collection scope. If no rows are returned, first check the actual supertable, tag name, and path values rather than expanding source collection. Omitting all tag headers differs from retaining these five columns: ordinary Point models usually add two default tags, `point_id` and `point_name`, but do not guarantee automatic reuse of an arbitrary existing supertable's tag structure. Configure business tags explicitly and check the target structure.
 
-### 2.2 Value type names {#值类型名称}
+### 2.2 Value type names {#value-type-names}
 
 When reviewing a Point list, use the following names or aliases for `type`. These names configure the value-column type. A valid name does not mean any OPC value can be converted successfully. Empty values retain the source type. Before overriding a type, compare values, range, precision, and target structure before and after conversion using an approved test Point.
 
@@ -106,7 +106,7 @@ When reviewing a Point list, use the following names or aliases for `type`. Thes
 
 Type-name parsing is case-insensitive, but `{type}` table-name expansion does not guarantee normalization of aliases to the same name. For example, explicit `f64` and `double` may generate different supertable names. Use a consistent spelling and check actual target tables. Setting the value column to `TIMESTAMP(us)` does not automatically change the time primary key or database precision. `type` and time-column settings such as `ts_col` are different settings.
 
-## 3. A verifiable single-Point example {#可核对的单点样例}
+## 3. A verifiable single-Point example {#a-verifiable-single-point-example}
 
 This example assumes the administrator provides NodeId `ns=2;s=Demo/Temperature`. Replace it with a site Point for actual use. The target supertable expands using type `DOUBLE`. The complete file is:
 
@@ -126,7 +126,7 @@ ORDER BY ts DESC LIMIT 10;
 
 Expect source time `ts`, receive time `rts`, value `val`, quality code `quality`, and tag `site`, with `site` equal to `lab`. Compare `ts` with Server source time and `rts` with receive time. Interpret quality codes according to the Server specification; do not assume nonzero means good. Ask the administrator to change an approved test Point and verify the new value, rather than checking only old records.
 
-## 4. Manually add a few Points {#手动增加少量点位}
+## 4. Manually add a few Points {#manually-add-a-few-points}
 
 This procedure appends a mapping to an existing OPC UA or OPC DA task using a CSV Point list. It does not modify rule filters or subscribe to events. OPC DA uses `tag_name` for the source identifier. For other DA-specific requirements, see [OPC DA Point mapping CSV](../opc-da/01-point-mapping.md).
 
@@ -143,7 +143,7 @@ This procedure appends a mapping to an existing OPC UA or OPC DA task using a CS
 
 If the new Point appears in the list but no target value arrives, first check update mode, wait cycle, source read permissions, and the actual expanded target table. Then inspect Point-list update, agent transfer, and target write logs. Do not append the same Point repeatedly, clear caches, or delete the original task.
 
-## 5. Name templates and tags {#名称模板与标签}
+## 5. Name templates and tags {#name-templates-and-tags}
 
 | Template | Available fields | Purpose and example |
 | --- | --- | --- |
@@ -158,7 +158,7 @@ If the new Point appears in the list but no target value arrives, first check up
 | `{id#/.}`, `{id#-.}` | Identifier-generated tag values, not `tbname` | Replace `/` or `-` with `.`, and trim replacement characters at both ends. |
 | `{id/#/.}`, `{id_#_.}` | Identifier-generated tag values, not `tbname` | First remove the last `/` or `_` segment, then replace remaining separators with `.`. For example, `Device/Type/Tag` yields `Device.Type`. |
 
-Rule-based tasks use `数据类型::标签名::模式` for custom tags, separating entries with semicolons, for example `VARCHAR(1024)::name::{id#/.};VARCHAR(1024)::Path::{Path}.Value;INT::version::1`. CSV uses the header `tag::TYPE::name` with per-row tag values. Do not mix these two input formats.
+Rule-based tasks use `data_type::tag_name::pattern` for custom tags, separating entries with semicolons, for example `VARCHAR(1024)::name::{id#/.};VARCHAR(1024)::Path::{Path}.Value;INT::version::1`. CSV uses the header `tag::TYPE::name` with per-row tag values. Do not mix these two input formats.
 
 :::warning
 
@@ -166,7 +166,7 @@ Table-name transformations do not guarantee that distinct NodeIds remain unique.
 
 :::
 
-## 6. Write two Points to the same child table {#两个点写入同一子表}
+## 6. Write two Points to the same child table {#write-two-points-to-the-same-child-table}
 
 Assume the source administrator provides two actual readable Double Points, `ns=2;s=Demo/Temperature` and `ns=2;s=Demo/Pressure`, representing temperature and pressure for the same device. Upload this Point list only to a separate test database. Do not reuse the targets `device_readings` and `device_01` for existing business tables. Replace names and NodeIds with site values.
 
@@ -186,7 +186,7 @@ FROM opcua_demo.device_01 ORDER BY ts DESC LIMIT 10;
 
 First check that the structure contains both value/quality column pairs. Then ask the administrator to change the approved test Points separately and check their corresponding columns against each source time. The Points may have different source times. A row containing only one value pair does not mean the other Point was lost. This configuration does not automatically align values from different times into a complete device snapshot. Do not require a new pressure reading for every temperature change, or force different Points into one column by assigning them the same `value_col`.
 
-## 7. Commas and double quotes {#逗号与双引号}
+## 7. Commas and double quotes {#commas-and-double-quotes}
 
 Node `ns=2;s=Site,Plant,Tag-01` contains CSV separators. Enclose the whole field in double quotes, and double any double quotes inside a field. For example:
 

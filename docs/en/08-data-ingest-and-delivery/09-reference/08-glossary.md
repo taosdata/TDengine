@@ -5,7 +5,7 @@ description: "Glossary"
 sidebar_label: Terminology
 ---
 
-# Glossary {#术语表}
+# Glossary {#glossary}
 
 Terms such as taosX, taosd, Xnode, task, connector, DSN, TMQ, and backup chain are explained for operations, with common points of confusion. A healthy backup plan or existing files do not replace restore verification.
 

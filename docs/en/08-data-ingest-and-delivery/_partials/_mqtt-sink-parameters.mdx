@@ -1,12 +1,12 @@
 import Link from '@docusaurus/Link';
 
-## 23. MQTT Publishing Parameters {#mqtt-发布参数}
+## 23. MQTT Publishing Parameters {#mqtt-publishing-parameters}
 
 These are named MQTT target DSN keys for `taosx run --to`, totaling 11 parsing entry points. The three certificate keys have separate applicability limits and cannot enable TLS. This section does not include `--from` TMQ source parameters or reuse MQTT read parameters. See [Publish to MQTT](../05-publishing-and-export/01-mqtt-publishing.md) for complete preparation, sending, and downstream verification.
 
 Format: `mqtt://USER:PASSWORD@host:port?version=5.0&client_id=publisher&topic=taosx/test`. Explicit host and port are required; only the first address is used as the target. Username and password belong in the address, and publishing authentication is set only when both are supplied. Quote the complete DSN for the shell and URL-encode reserved template, credential, and path characters. Source `group.id`, `client.id`, `with.meta`, and similar keys remain in `--from`; they do not work in the target.
 
-### 23.1 Publishing and Sessions {#发布与会话}
+### 23.1 Publishing and Sessions {#publishing-and-sessions}
 
 | Parameter and type | When unset and unit | Required and applicability | Usage |
 | --- | --- | --- | --- |
@@ -19,7 +19,7 @@ Format: `mqtt://USER:PASSWORD@host:port?version=5.0&client_id=publisher&topic=ta
 | <Link id="mqtt-sink-clean-session" /> `clean_session`<br />Boolean | true<br />Unit: none | No; MQTT 3.1.1 session or MQTT 5.0 Clean Start | false requests session retention under 3.1.1 and also a 60-second session expiry under 5.0, subject to Broker configuration. With concurrency above 1, random Client ID suffixes mean this switch cannot guarantee session reuse after restart. It does not recover messages whose source positions advanced before delivery. |
 | <Link id="mqtt-sink-read-concurrency" /> `read_concurrency`<br />Integer, at least 1 when used | Available parallelism reported by the environment; 5 if lookup fails<br />Unit: publishing work units and independent connections | No; explicitly 1 recommended initially; publishing work-unit creation | Despite its name, this target parameter controls MQTT publishing connections, not source partitions. Each work unit creates one connection; above 1, IDs get random suffixes and global arrival order is not guaranteed. 0 parses but creates no publishing work units and is not a runnable configuration. |
 
-### 23.2 Certificate Parsing Boundaries {#证书解析边界}
+### 23.2 Certificate Parsing Boundaries {#certificate-parsing-boundaries}
 
 | Parameter and type | When unset and unit | Required and applicability | Usage |
 | --- | --- | --- | --- |
@@ -27,7 +27,7 @@ Format: `mqtt://USER:PASSWORD@host:port?version=5.0&client_id=publisher&topic=ta
 | <Link id="mqtt-sink-cert" /> `cert`<br />Client certificate body or @file path | Omitted<br />Unit: none | Cannot complete publishing mutual TLS configuration; parsed during configuration, but not applied to the publishing connection | The material definitions of cert and cert_key remain recognizable, but this does not establish that the publisher presents a certificate to the Broker. This key alone does not enable TLS. Supporting packages and public configuration require delivery confirmation; do not add production examples before verification. |
 | <Link id="mqtt-sink-cert-key" /> `cert_key`<br />Client private-key body or @file path | Omitted<br />Unit: none | Cannot complete publishing mutual TLS configuration; parsed during configuration, but not applied to the publishing connection | This only identifies existing materials, not a currently effective publishing TLS operation. Confirm the production delivery plan first. Private keys must not appear in shared command records, screenshots, or diagnostic packages. File references do not replace permission protection. |
 
-### 23.3 Connection Counts and Verification {#连接数与验收}
+### 23.3 Connection Counts and Verification {#connection-counts-and-verification}
 
 Here `read_concurrency` controls MQTT publishing work units, each with an independent connection. It is not ingestion read concurrency, source TMQ partitions, or downstream subscriber count. Above 1, actual Client IDs receive random suffixes. If the Broker authorizes complete IDs, confirm rules first. The minimal exercise can explicitly use 1 for a fixed identifier, still avoiding other clients' IDs. Do not claim that clean_session=false guarantees uninterrupted recovery of the same session after restart.
 

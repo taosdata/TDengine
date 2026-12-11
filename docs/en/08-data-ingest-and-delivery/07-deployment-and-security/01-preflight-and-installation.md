@@ -10,7 +10,7 @@ import Link from '@docusaurus/Link';
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-# Installation and pre-deployment checks {#安装与部署前检查}
+# Installation and pre-deployment checks {#installation-and-pre-deployment-checks}
 
 :::info
 
@@ -22,7 +22,7 @@ Where to operate: PowerShell or Bash and the service manager on the deployment h
 
 taosExplorer provides the graphical interface, taosX executes data tasks, taosd stores business data and task metadata, taosAdapter provides WebSocket/REST access, and taosKeeper collects monitoring data. When an agent is deployed, source reads, plugins, and source-side certificates are usually on the agent host, not the browser host.
 
-## 1. Check software, accounts, and paths {#核对软件账户和路径}
+## 1. Check software, accounts, and paths {#check-software-accounts-and-paths}
 
 | Check | Required before deployment |
 | --- | --- |
@@ -39,7 +39,7 @@ Follow [TDengine deployment](../../12-operations-and-tooling/02-operations/03-de
 
 :::
 
-## 2. Check ports by connection direction {#按连接方向检查端口}
+## 2. Check ports by connection direction {#check-ports-by-connection-direction}
 
 The following table lists common defaults, not a firewall checklist for exposing everything to the public network. Use the actual deployment values after changing listeners, proxies, or TLS. Confirm source ports in the relevant connector guide.
 
@@ -54,9 +54,9 @@ The following table lists common defaults, not a firewall checklist for exposing
 | Agent-initiated management connection | Configurable range limited to 49152–65535; assigned by the system when not configured | Client source ports, not agent listening ports or the range for all data connections; stateful firewalls allow return traffic for established connections; do not map the entire range for public inbound access |
 | Connector communication on the same collection host | Dynamic loopback ports | Some plugins use dynamic ports on `127.0.0.1` for IPC; do not expose these across hosts or replace them with fixed business ports |
 
-The agent source port range is configured with `[client_port_range]`. See [Agent-specific configuration](../09-reference/02-configuration.md#agent-专用配置) for activation conditions and endpoint address restrictions. This does not cover the port requirements of all source protocols. For example, OPC DA DCOM network and identity requirements still need separate planning. When listeners are not explicitly configured, taosX may listen on all IPv4 and IPv6 interfaces. See [Service listeners and threads](../09-reference/02-configuration.md#serve-config) for ways to restrict exposure.
+The agent source port range is configured with `[client_port_range]`. See [Agent-specific configuration](../09-reference/02-configuration.md#agent-specific-configuration) for activation conditions and endpoint address restrictions. This does not cover the port requirements of all source protocols. For example, OPC DA DCOM network and identity requirements still need separate planning. When listeners are not explicitly configured, taosX may listen on all IPv4 and IPv6 interfaces. See [Service listeners and threads](../09-reference/02-configuration.md#serve-config) for ways to restrict exposure.
 
-## 3. Test from the correct host {#从正确的主机测试}
+## 3. Test from the correct host {#test-from-the-correct-host}
 
 Test from the host that actually initiates the connection. Check a known target first, then repeat for every connection used in Section 2. The following examples test the taosX gRPC endpoint from the taosX-Agent host. Replace `taosx-host` and the port with the approved actual values.
 
@@ -87,7 +87,7 @@ Check `TcpTestSucceeded`. `True` means this TCP connection was established succe
 
 Test each required path separately from Explorer, the agent, the CLI, and the monitoring reporter. If TCP fails, check name resolution, service listeners, routing, and firewalls in that order. TCP success proves only connection establishment, not that TLS, the Token, source permissions, or data delivery are working.
 
-## 4. Post-installation verification {#安装后验收}
+## 4. Post-installation verification {#post-installation-verification}
 
 Check the service on the actual taosX host using the steps for its platform, then check the version and actual configuration path against [Configuration files](../09-reference/02-configuration.md). The examples below assume the installation package created a service named `taosx`. For a custom deployment, use the recorded actual service. Do not restart another service because its name looks similar.
 
@@ -121,13 +121,13 @@ First complete [Xnode registration and maintenance](02-xnode-registration.md) an
 
 <Link id="explorer-login" />
 
-### 4.1 Log in to taosExplorer and open Data In {#登录-taosexplorer-并进入数据写入}
+### 4.1 Log in to taosExplorer and open Data In {#log-in-to-taosexplorer-and-open-data-in}
 
 1. Obtain the actual taosExplorer browser address from the deployment administrator. The default HTTP port is `6060`, for example `http://taosexplorer-host:6060`. Use the actual address if HTTPS, a reverse proxy, or a custom port is enabled. `taosexplorer-host` is a placeholder hostname; do not copy it literally.
 2. Open the login page and log in with an authorized TDengine account in the target cluster. Only in an isolated test environment where the default password has not been changed is the username `root` and password `taosdata`. If the password has changed or this is a production environment, use the identity provided by the administrator. Do not change an account to fit the example.
-3. After logging in, open **Data In** and click **Create New Task**. If the entry or target database is missing, check the connected cluster, version, and account permissions first. Check Xnode online status as described in [Xnode registration and maintenance](02-xnode-registration.md#注册前确认).
+3. After logging in, open **Data In** and click **Create New Task**. If the entry or target database is missing, check the connected cluster, version, and account permissions first. Check Xnode online status as described in [Xnode registration and maintenance](02-xnode-registration.md#before-registration).
 
-### 4.2 Checklist before creating a business task {#创建业务任务前检查清单}
+### 4.2 Checklist before creating a business task {#checklist-before-creating-a-business-task}
 
 - [ ] Cluster, taosX, and taosExplorer versions and service instances have been checked, and the target Xnode is online.
 - [ ] Direct or agent mode has been selected; in direct mode, the actual taosX host has network access and a valid identity for the source.
