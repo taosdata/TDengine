@@ -446,6 +446,9 @@ int32_t vmProcessCreateVnodeReq(SVnodeMgmt *pMgmt, SRpcMsg *pMsg) {
   SWrapperCfg     wrapperCfg = {0};
   int32_t         code = -1;
   char            path[TSDB_FILENAME_LEN] = {0};
+  bool            ownsCreatingState = false;
+  bool            ownsRunningState = false;
+  bool            ownsVnodeDir = false;
 
   if (tDeserializeSCreateVnodeReq(pMsg->pCont, pMsg->contLen, &req) != 0) {
     return TSDB_CODE_INVALID_MSG;
@@ -531,19 +534,44 @@ int32_t vmProcessCreateVnodeReq(SVnodeMgmt *pMgmt, SRpcMsg *pMsg) {
     code = TSDB_CODE_VND_ALREADY_EXIST;
     return 0;
   }
+  if (pVnode != NULL) {
+    // A failed vnode may be replaced by the create below. Drop this temporary
+    // reference before vmOpenVnode replaces the entry in the running hash.
+    vmReleaseVnode(pMgmt, pVnode);
+    pVnode = NULL;
+  }
 
   int32_t diskPrimary = vmGetPrimaryDisk(pMgmt, vnodeCfg.vgId);
   if (diskPrimary < 0) {
-    diskPrimary = vmAllocPrimaryDisk(pMgmt, vnodeCfg.vgId);
+    diskPrimary = vmAllocAndReservePrimaryDisk(pMgmt, vnodeCfg.vgId, req.replica > 1);
+    if (diskPrimary < 0) {
+      code = diskPrimary;
+      dError("vgId:%d, failed to select primary disk or reserve vnode creation since %s", req.vgId, tstrerror(code));
+      (void)tFreeSCreateVnodeReq(&req);
+      return code;
+    }
+    ownsCreatingState = true;
+  } else {
+    code = vmReserveVnodeCreation(pMgmt, req.vgId, diskPrimary, req.replica > 1);
+    if (code != 0) {
+      dError("vgId:%d, failed to reserve vnode creation since %s", req.vgId, tstrerror(code));
+      (void)tFreeSCreateVnodeReq(&req);
+      return code;
+    }
+    ownsCreatingState = true;
   }
   wrapperCfg.diskPrimary = diskPrimary;
 
   snprintf(path, TSDB_FILENAME_LEN, "vnode%svnode%d", TD_DIRSEP, vnodeCfg.vgId);
+  char primaryDir[TSDB_PATH_LEN] = {0};
+  vnodeGetPrimaryDir(path, diskPrimary, pMgmt->pTfs, primaryDir, TSDB_PATH_LEN);
+  ownsVnodeDir = !taosIsDir(primaryDir);
 
   if ((code = vnodeCreate(path, &vnodeCfg, diskPrimary, pMgmt->pTfs)) < 0) {
     dError("vgId:%d, failed to create vnode since %s", req.vgId, tstrerror(code));
-    vmReleaseVnode(pMgmt, pVnode);
-    vmCleanPrimaryDisk(pMgmt, req.vgId);
+    if (ownsCreatingState) {
+      vmCleanPrimaryDisk(pMgmt, req.vgId);
+    }
     (void)tFreeSCreateVnodeReq(&req);
     return code;
   }
@@ -561,6 +589,7 @@ int32_t vmProcessCreateVnodeReq(SVnodeMgmt *pMgmt, SRpcMsg *pMsg) {
     code = terrno != 0 ? terrno : code;
     goto _OVER;
   }
+  ownsRunningState = true;
 
   code = vnodeStart(pImpl);
   if (code != 0) {
@@ -575,14 +604,22 @@ int32_t vmProcessCreateVnodeReq(SVnodeMgmt *pMgmt, SRpcMsg *pMsg) {
   }
 
 _OVER:
-  vmCleanPrimaryDisk(pMgmt, req.vgId);
-
   if (code != 0) {
-    vmCloseFailedVnode(pMgmt, req.vgId);
+    if (ownsRunningState) {
+      vmCloseFailedVnode(pMgmt, req.vgId, pImpl);
+    }
 
     vnodeClose(pImpl);
-    vnodeDestroy(0, path, pMgmt->pTfs, 0);
+    if (ownsVnodeDir) {
+      vnodeDestroy(0, path, pMgmt->pTfs, 0);
+    }
+    if (ownsCreatingState) {
+      vmCleanPrimaryDisk(pMgmt, req.vgId);
+    }
   } else {
+    if (ownsCreatingState) {
+      vmCleanPrimaryDisk(pMgmt, req.vgId);
+    }
     dInfo("vgId:%d, vnode management handle msgType:%s, end to create vnode, vnode is created", req.vgId,
           TMSG_INFO(pMsg->msgType));
   }
@@ -1231,7 +1268,7 @@ _exit:
 }
 
 static int32_t vmMountVnode(SVnodeMgmt *pMgmt, const char *path, SVnodeCfg *pCfg, int32_t diskPrimary,
-                            SMountVnodeReq *req, STfs *pMountTfs) {
+                            SMountVnodeReq *req, STfs *pMountTfs, bool *pOwnsVnodeDir) {
   int32_t    code = 0;
   SVnodeInfo info = {0};
   char       hostDir[TSDB_FILENAME_LEN] = {0};
@@ -1244,6 +1281,7 @@ static int32_t vmMountVnode(SVnodeMgmt *pMgmt, const char *path, SVnodeCfg *pCfg
   }
 
   vnodeGetPrimaryDir(path, 0, pMgmt->pTfs, hostDir, TSDB_FILENAME_LEN);
+  *pOwnsVnodeDir = !taosIsDir(hostDir);
   if ((code = taosMkDir(hostDir))) {
     vError("vgId:%d, mount:%s, failed to prepare vnode dir since %s, host path: %s", pCfg->vgId, req->mountName,
            tstrerror(code), hostDir);
@@ -1311,6 +1349,9 @@ int32_t vmProcessMountVnodeReq(SVnodeMgmt *pMgmt, SRpcMsg *pMsg) {
   STfs            *pMountTfs = NULL;
   char             path[TSDB_FILENAME_LEN] = {0};
   bool             releaseTfs = false;
+  bool             ownsCreatingState = false;
+  bool             ownsRunningState = false;
+  bool             ownsVnodeDir = false;
 
   if (tDeserializeSMountVnodeReq(pMsg->pCont, pMsg->contLen, &req) != 0) {
     dError("vgId:%d, failed to mount vnode since deserialize request error", pCreateReq->vgId);
@@ -1325,6 +1366,14 @@ int32_t vmProcessMountVnodeReq(SVnodeMgmt *pMgmt, SRpcMsg *pMsg) {
                            pCreateReq->learnerSelfIndex)) {
     (void)tFreeSMountVnodeReq(&req);
     return TSDB_CODE_INVALID_MSG;
+  }
+
+  if (!vmIsPrimaryDiskIdValid(req.diskPrimary, TFS_MAX_DISKS_PER_TIER)) {
+    (void)tFreeSMountVnodeReq(&req);
+    code = TSDB_CODE_INVALID_MSG;
+    dError("mount:%s, vgId:%d, invalid diskPrimary:%d, capacity:%d, reason:%s", req.mountName, pCreateReq->vgId,
+           req.diskPrimary, TFS_MAX_DISKS_PER_TIER, tstrerror(code));
+    return code;
   }
 
   for (int32_t i = 0; i < pCreateReq->replica; ++i) {
@@ -1372,33 +1421,65 @@ int32_t vmProcessMountVnodeReq(SVnodeMgmt *pMgmt, SRpcMsg *pMsg) {
     code = TSDB_CODE_VND_ALREADY_EXIST;
     return 0;
   }
-  vmReleaseVnode(pMgmt, pVnode);
+  if (pVnode != NULL) {
+    // A failed vnode may be replaced by the mount below. Drop this temporary
+    // reference before vmOpenVnode replaces the entry in the running hash.
+    vmReleaseVnode(pMgmt, pVnode);
+    pVnode = NULL;
+  }
 
   wrapperCfg.diskPrimary = req.diskPrimary;
+  code = vmReserveVnodeCreation(pMgmt, pCreateReq->vgId, wrapperCfg.diskPrimary, pCreateReq->replica > 1);
+  if (code != 0) {
+    dError("mount:%s, vgId:%d, failed to reserve vnode creation since %s", req.mountName, pCreateReq->vgId,
+           tstrerror(code));
+    (void)tFreeSMountVnodeReq(&req);
+    return code;
+  }
+  ownsCreatingState = true;
+
   (void)snprintf(path, TSDB_FILENAME_LEN, "vnode%svnode%d", TD_DIRSEP, vnodeCfg.vgId);
   TAOS_CHECK_EXIT(vmAcquireMountTfs(pMgmt, req.mountId, req.mountName, req.mountPath, &pMountTfs));
   releaseTfs = true;
 
-  TAOS_CHECK_EXIT(vmMountVnode(pMgmt, path, &vnodeCfg, wrapperCfg.diskPrimary, &req, pMountTfs));
+  int32_t numOfDisks = tfsGetDisksAtLevel(pMountTfs, 0);
+  if (!vmIsPrimaryDiskIdValid(req.diskPrimary, numOfDisks)) {
+    code = TSDB_CODE_INVALID_MSG;
+    dError("mount:%s, vgId:%d, invalid diskPrimary:%d, mountDisks:%d, reason:%s", req.mountName,
+           pCreateReq->vgId, req.diskPrimary, numOfDisks, tstrerror(code));
+    goto _exit;
+  }
+
+  TAOS_CHECK_EXIT(vmMountVnode(pMgmt, path, &vnodeCfg, wrapperCfg.diskPrimary, &req, pMountTfs, &ownsVnodeDir));
   if (!(pImpl = vnodeOpen(path, 0, pMgmt->pTfs, pMountTfs, pMgmt->msgCb, true))) {
     TAOS_CHECK_EXIT(terrno != 0 ? terrno : -1);
   }
   if ((code = vmOpenVnode(pMgmt, &wrapperCfg, pImpl)) != 0) {
     TAOS_CHECK_EXIT(terrno != 0 ? terrno : code);
   }
+  ownsRunningState = true;
   TAOS_CHECK_EXIT(vnodeStart(pImpl));
   TAOS_CHECK_EXIT(vmWriteVnodeListToFile(pMgmt));
   TAOS_CHECK_EXIT(vmWriteMountListToFile(pMgmt));
 _exit:
-  vmCleanPrimaryDisk(pMgmt, pCreateReq->vgId);
   if (code != 0) {
     dError("mount:%s, vgId:%d, msgType:%s, failed at line %d to mount vnode since %s", req.mountName, pCreateReq->vgId,
            TMSG_INFO(pMsg->msgType), lino, tstrerror(code));
-    vmCloseFailedVnode(pMgmt, pCreateReq->vgId);
+    if (ownsRunningState) {
+      vmCloseFailedVnode(pMgmt, pCreateReq->vgId, pImpl);
+    }
     vnodeClose(pImpl);
-    vnodeDestroy(0, path, pMgmt->pTfs, 0);
+    if (ownsVnodeDir) {
+      vnodeDestroy(0, path, pMgmt->pTfs, 0);
+    }
     if (releaseTfs) vmReleaseMountTfs(pMgmt, req.mountId, 1);
+    if (ownsCreatingState) {
+      vmCleanPrimaryDisk(pMgmt, pCreateReq->vgId);
+    }
   } else {
+    if (ownsCreatingState) {
+      vmCleanPrimaryDisk(pMgmt, pCreateReq->vgId);
+    }
     dInfo("mount:%s, vgId:%d, msgType:%s, success to mount vnode", req.mountName, pCreateReq->vgId,
           TMSG_INFO(pMsg->msgType));
   }
