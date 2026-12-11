@@ -589,8 +589,16 @@ void   setStreamConfigItem(SAstCreateContext* pCxt, const SToken* pKey, const ST
                            bool stringValue);
 void   setStreamOptionsSpan(SAstCreateContext* pCxt, const SToken* pFirst, const SToken* pLast);
 void   setStreamOptionsInsertPos(SAstCreateContext* pCxt);
+// Semantic value of the optional trailing NOTIFY_PERSIST clause. It is produced by the parser and
+// consumed by createStreamNotifyOptions; it never reaches the AST as a node of its own.
+typedef struct SStreamNotifyPersistClause {
+  bool   declared;  // clause present
+  bool   hasDb;     // clause present with a database name
+  SToken dbName;
+} SStreamNotifyPersistClause;
+
 SNode* createStreamNotifyOptions(SAstCreateContext* pCxt, SNodeList* pAddrUrls, int64_t eventType, SNode* pWhere,
-                                 int64_t notifyType);
+                                 int64_t notifyType, SStreamNotifyPersistClause* pPersist);
 SNode* createCreateStreamStmt(SAstCreateContext* pCxt, bool ignoreExists, SNode* pStream, SNode* pTrigger,
                               SNode* pOutTable, SNode* pQuery);
 SNode* createRecalcRange(SAstCreateContext* pCxt, SNode* pStart, SNode* pEnd);

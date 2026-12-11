@@ -452,6 +452,8 @@ TEST(td_msg_test, create_stb_req_codec_vst_base_on_roundtrip) {
   SVCreateStbReq req = {0};
   req.name = (char*)"1.test.vst_child";
   req.suid = 100;
+  req.txnId = 42;
+  req.preserveTxnAcrossTerms = true;
   req.schemaRow.version = 1;
   req.schemaTag.version = 1;
   req.numParents = 2;
@@ -486,6 +488,8 @@ TEST(td_msg_test, create_stb_req_codec_vst_base_on_roundtrip) {
   ASSERT_EQ(out.ownTagStart, req.ownTagStart);
   ASSERT_STREQ(out.parentStbFNames[0], req.parentStbFNames[0]);
   ASSERT_STREQ(out.parentStbFNames[1], req.parentStbFNames[1]);
+  ASSERT_EQ(out.txnId, req.txnId);
+  ASSERT_TRUE(out.preserveTxnAcrossTerms);
 
   tDecoderClear(&decoder);
 }
@@ -526,6 +530,7 @@ TEST(td_msg_test, create_stb_req_codec_backward_compat_without_parent_names) {
   // No names on the wire -> decoder leaves them empty (no garbage, no crash).
   ASSERT_EQ(out.parentStbFNames[0][0], '\0');
   ASSERT_EQ(out.parentStbFNames[1][0], '\0');
+  ASSERT_FALSE(out.preserveTxnAcrossTerms);
 
   tDecoderClear(&decoder);
 }
@@ -5012,6 +5017,290 @@ TEST(td_msg_test, stream_heartbeat_carries_ext_prefilter_ast_in_a_tail_frame) {
   tDeepFreeSMStreamHbRspMsg(&legacy);
 
   freeStreamHbDeployList(rsp.deploy.streamList);
+}
+
+namespace {
+
+// A resolved notification sink owned by the caller. schemaVersion doubles as the SSchemaWrapper
+// version; the three columns (ts/messageId/msg) keep the schema realistic without needing the
+// full table-meta plumbing.
+SStreamNotifyPersistTarget* makeNotifyPersistTarget(const char* dbFName, int64_t dbUid, uint64_t stbUid,
+                                                    int32_t schemaVersion, uint64_t ctbUid) {
+  SStreamNotifyPersistTarget* pT =
+      (SStreamNotifyPersistTarget*)taosMemoryCalloc(1, sizeof(SStreamNotifyPersistTarget));
+  if (pT == nullptr) return nullptr;
+  pT->config.enabled = 1;
+  pT->config.dbFName = taosStrdup(dbFName);
+  pT->dbUid = dbUid;
+  pT->stbUid = stbUid;
+  pT->schemaVersion = schemaVersion;
+  pT->ctbUid = ctbUid;
+  pT->vgId = 1;
+  tstrncpy(pT->ctbName, "stream_notifications_test", sizeof(pT->ctbName));
+  pT->pSchema = (SSchemaWrapper*)taosMemoryCalloc(1, sizeof(SSchemaWrapper));
+  if (pT->pSchema == nullptr) {
+    streamNotifyPersistTargetClear(pT);
+    taosMemoryFree(pT);
+    return nullptr;
+  }
+  pT->pSchema->nCols = 3;
+  pT->pSchema->version = schemaVersion;
+  pT->pSchema->pSchema = (SSchema*)taosMemoryCalloc(3, sizeof(SSchema));
+  if (pT->pSchema->pSchema == nullptr) {
+    streamNotifyPersistTargetClear(pT);
+    taosMemoryFree(pT);
+    return nullptr;
+  }
+  pT->pSchema->pSchema[0] = {TSDB_DATA_TYPE_TIMESTAMP, 0, 1, 8, "ts"};
+  pT->pSchema->pSchema[1] = {TSDB_DATA_TYPE_BINARY, 0, 2, 36, "messageId"};
+  pT->pSchema->pSchema[2] = {TSDB_DATA_TYPE_BINARY, 0, 3, 32768, "msg"};
+  return pT;
+}
+
+// One stream with a plain reader (no notification), an interval trigger (notifies) and a runner
+// (notifies). The two targets are owned by the returned list and freed with it.
+SArray* streamHbMixedDeployList(int64_t streamId, SStreamNotifyPersistTarget* pTriggerTarget,
+                                SStreamNotifyPersistTarget* pRunnerTarget) {
+  SArray* pStreams = taosArrayInit_s(sizeof(SStmStreamDeploy), 1);
+  if (pStreams == nullptr) return nullptr;
+  SStmStreamDeploy* pStream = (SStmStreamDeploy*)taosArrayGet(pStreams, 0);
+  pStream->streamId = streamId;
+
+  pStream->readerTasks = taosArrayInit_s(sizeof(SStmTaskDeploy), 1);
+  if (pStream->readerTasks == nullptr) {
+    taosArrayDestroy(pStreams);
+    return nullptr;
+  }
+  SStmTaskDeploy* pReader = (SStmTaskDeploy*)taosArrayGet(pStream->readerTasks, 0);
+  pReader->task.type = STREAM_READER_TASK;
+  pReader->task.streamId = streamId;
+  pReader->task.taskId = 200;
+  pReader->msg.reader.triggerReader = 1;
+  pReader->msg.reader.pExtSpec = (SStreamExtTriggerSpec*)taosMemoryCalloc(1, sizeof(SStreamExtTriggerSpec));
+  if (pReader->msg.reader.pExtSpec == nullptr) {
+    taosArrayDestroy(pStream->readerTasks);
+    taosArrayDestroy(pStreams);
+    return nullptr;
+  }
+  tstrncpy(pReader->msg.reader.pExtSpec->sourceName, "ext_src", sizeof(pReader->msg.reader.pExtSpec->sourceName));
+  pReader->msg.reader.pExtSpec->sourceType = 1;
+  tstrncpy(pReader->msg.reader.pExtSpec->extTable, "metrics", sizeof(pReader->msg.reader.pExtSpec->extTable));
+  tstrncpy(pReader->msg.reader.pExtSpec->tsColumn, "time", sizeof(pReader->msg.reader.pExtSpec->tsColumn));
+
+  pStream->triggerTask = (SStmTaskDeploy*)taosMemoryCalloc(1, sizeof(SStmTaskDeploy));
+  if (pStream->triggerTask == nullptr) {
+    taosArrayDestroy(pStream->readerTasks);
+    taosArrayDestroy(pStreams);
+    return nullptr;
+  }
+  SStmTaskDeploy* pTrigger = pStream->triggerTask;
+  pTrigger->task.type = STREAM_TRIGGER_TASK;
+  pTrigger->task.streamId = streamId;
+  pTrigger->task.taskId = 300;
+  pTrigger->task.seriousId = 1;
+  pTrigger->msg.trigger.triggerType = WINDOW_TYPE_INTERVAL;
+  pTrigger->msg.trigger.streamName = taosStrdup("st0");
+  pTrigger->msg.trigger.addOptions = STREAM_OPTION_NOTIFY_PERSIST;
+  pTrigger->pNotifyTarget = pTriggerTarget;
+
+  pStream->runnerTasks = taosArrayInit_s(sizeof(SStmTaskDeploy), 1);
+  if (pStream->runnerTasks == nullptr) {
+    taosArrayDestroy(pStream->readerTasks);
+    taosArrayDestroy(pStreams);
+    return nullptr;
+  }
+  SStmTaskDeploy* pRunner = (SStmTaskDeploy*)taosArrayGet(pStream->runnerTasks, 0);
+  pRunner->task.type = STREAM_RUNNER_TASK;
+  pRunner->task.streamId = streamId;
+  pRunner->task.taskId = 400;
+  pRunner->task.seriousId = 2;
+  pRunner->msg.runner.streamName = taosStrdup("st0");
+  pRunner->msg.runner.addOptions = STREAM_OPTION_NOTIFY_PERSIST;
+  pRunner->pNotifyTarget = pRunnerTarget;
+
+  return pStreams;
+}
+
+void freeStreamHbMixedDeployList(SArray* pStreams) {
+  if (pStreams == nullptr) return;
+  for (int32_t i = 0; i < taosArrayGetSize(pStreams); ++i) {
+    SStmStreamDeploy* pStream = (SStmStreamDeploy*)taosArrayGet(pStreams, i);
+    for (int32_t j = 0; j < taosArrayGetSize(pStream->readerTasks); ++j) {
+      SStmTaskDeploy* pTask = (SStmTaskDeploy*)taosArrayGet(pStream->readerTasks, j);
+      tFreeSStreamExtTriggerSpec(pTask->msg.reader.pExtSpec);
+    }
+    taosArrayDestroy(pStream->readerTasks);
+    if (pStream->triggerTask != nullptr) {
+      tFreeSStmTaskDeploy(pStream->triggerTask);
+      taosMemoryFree(pStream->triggerTask);
+    }
+    taosArrayDestroyEx(pStream->runnerTasks, tFreeSStmTaskDeploy);
+  }
+  taosArrayDestroy(pStreams);
+}
+
+}  // namespace
+
+// The notify-persist deploy extension rides in a tail frame and binds only to the tasks that
+// declared the requirement: a plain reader stays NULL while the trigger and runner each receive
+// the full sink identity back, schema included.
+TEST(td_msg_test, NotifyPersistDeployMixedTasks) {
+  SStreamNotifyPersistTarget* pTriggerTarget = makeNotifyPersistTarget("acct.notify_db", 11, 1001, 1, 2001);
+  SStreamNotifyPersistTarget* pRunnerTarget = makeNotifyPersistTarget("acct.notify_db", 12, 1002, 1, 2002);
+  ASSERT_NE(pTriggerTarget, nullptr);
+  ASSERT_NE(pRunnerTarget, nullptr);
+
+  SMStreamHbRspMsg rsp = {};
+  rsp.readerDeployEpoch = INT64_C(0x100000023);
+  rsp.deploy.streamList = streamHbMixedDeployList(100, pTriggerTarget, pRunnerTarget);
+  ASSERT_NE(rsp.deploy.streamList, nullptr);
+
+  std::vector<uint8_t> buf;
+  ASSERT_EQ(encodeStreamHbRsp(&rsp, &buf), 0);
+
+  SMStreamHbRspMsg decoded = {};
+  ASSERT_EQ(decodeStreamHbRsp(&buf, &decoded), 0);
+  ASSERT_EQ((int32_t)taosArrayGetSize(decoded.deploy.streamList), 1);
+  auto* pStream = (SStmStreamDeploy*)taosArrayGet(decoded.deploy.streamList, 0);
+  ASSERT_NE(pStream, nullptr);
+  EXPECT_EQ(pStream->streamId, 100);
+
+  ASSERT_EQ((int32_t)taosArrayGetSize(pStream->readerTasks), 1);
+  auto* pReader = (SStmTaskDeploy*)taosArrayGet(pStream->readerTasks, 0);
+  EXPECT_EQ(pReader->task.taskId, 200);
+  EXPECT_EQ(pReader->pNotifyTarget, nullptr);
+
+  ASSERT_NE(pStream->triggerTask, nullptr);
+  EXPECT_EQ(pStream->triggerTask->task.taskId, 300);
+  auto* pT = pStream->triggerTask->pNotifyTarget;
+  ASSERT_NE(pT, nullptr);
+  EXPECT_EQ(pT->config.enabled, 1);
+  EXPECT_STREQ(pT->config.dbFName, "acct.notify_db");
+  EXPECT_EQ(pT->dbUid, 11);
+  EXPECT_EQ(pT->stbUid, 1001u);
+  EXPECT_EQ(pT->schemaVersion, 1);
+  EXPECT_EQ(pT->ctbUid, 2001u);
+  ASSERT_NE(pT->pSchema, nullptr);
+  EXPECT_EQ(pT->pSchema->nCols, 3);
+  EXPECT_EQ(pT->pSchema->version, 1);
+  EXPECT_STREQ(pT->pSchema->pSchema[0].name, "ts");
+  EXPECT_EQ(pT->pSchema->pSchema[0].type, TSDB_DATA_TYPE_TIMESTAMP);
+  EXPECT_EQ(pT->pSchema->pSchema[1].colId, 2);
+  EXPECT_EQ(pT->pSchema->pSchema[1].type, TSDB_DATA_TYPE_BINARY);
+
+  ASSERT_EQ((int32_t)taosArrayGetSize(pStream->runnerTasks), 1);
+  auto* pRunner = (SStmTaskDeploy*)taosArrayGet(pStream->runnerTasks, 0);
+  EXPECT_EQ(pRunner->task.taskId, 400);
+  auto* pR = pRunner->pNotifyTarget;
+  ASSERT_NE(pR, nullptr);
+  EXPECT_EQ(pR->dbUid, 12);
+  EXPECT_EQ(pR->stbUid, 1002u);
+  EXPECT_EQ(pR->ctbUid, 2002u);
+
+  tDeepFreeSMStreamHbRspMsg(&decoded);
+  freeStreamHbMixedDeployList(rsp.deploy.streamList);
+}
+
+// A deploy list that omits a declared task, or that repeats a record, must be rejected before
+// anything is published, so a partially described sink can never start.
+TEST(td_msg_test, NotifyPersistDeployMissingOrDuplicate) {
+  // Missing: the trigger is described but the runner that also declared the requirement is not.
+  {
+    SStreamNotifyPersistTarget* pTriggerTarget = makeNotifyPersistTarget("acct.notify_db", 11, 1001, 1, 2001);
+    SStreamNotifyPersistTarget* pRunnerTarget = makeNotifyPersistTarget("acct.notify_db", 12, 1002, 1, 2002);
+    ASSERT_NE(pTriggerTarget, nullptr);
+    ASSERT_NE(pRunnerTarget, nullptr);
+    SArray* pStreams = streamHbMixedDeployList(100, pTriggerTarget, pRunnerTarget);
+    ASSERT_NE(pStreams, nullptr);
+
+    SArray* pDeploys = taosArrayInit(2, sizeof(SStreamNotifyPersistDeploy));
+    ASSERT_NE(pDeploys, nullptr);
+    SStreamNotifyPersistDeploy deploy = {0};
+    deploy.key.streamId = 100;
+    deploy.key.taskId = 300;
+    deploy.key.seriousId = 1;
+    deploy.key.taskType = STREAM_TRIGGER_TASK;
+    deploy.protocolVersion = STREAM_NOTIFY_PERSIST_VERSION;
+    ASSERT_NE(taosArrayPush(pDeploys, &deploy), nullptr);
+
+    EXPECT_EQ(tBindStreamNotifyPersistDeploys(pStreams, pDeploys), TSDB_CODE_INVALID_MSG);
+
+    taosArrayDestroyEx(pDeploys, tFreeSStreamNotifyPersistDeploy);
+    freeStreamHbMixedDeployList(pStreams);
+  }
+
+  // Duplicate: the same trigger key appears twice.
+  {
+    SStreamNotifyPersistTarget* pTriggerTarget = makeNotifyPersistTarget("acct.notify_db", 11, 1001, 1, 2001);
+    SStreamNotifyPersistTarget* pRunnerTarget = makeNotifyPersistTarget("acct.notify_db", 12, 1002, 1, 2002);
+    ASSERT_NE(pTriggerTarget, nullptr);
+    ASSERT_NE(pRunnerTarget, nullptr);
+    SArray* pStreams = streamHbMixedDeployList(100, pTriggerTarget, pRunnerTarget);
+    ASSERT_NE(pStreams, nullptr);
+
+    SArray* pDeploys = taosArrayInit(2, sizeof(SStreamNotifyPersistDeploy));
+    ASSERT_NE(pDeploys, nullptr);
+    SStreamNotifyPersistDeploy deploy = {0};
+    deploy.key.streamId = 100;
+    deploy.key.taskId = 300;
+    deploy.key.seriousId = 1;
+    deploy.key.taskType = STREAM_TRIGGER_TASK;
+    deploy.protocolVersion = STREAM_NOTIFY_PERSIST_VERSION;
+    ASSERT_NE(taosArrayPush(pDeploys, &deploy), nullptr);
+    ASSERT_NE(taosArrayPush(pDeploys, &deploy), nullptr);
+
+    EXPECT_EQ(tBindStreamNotifyPersistDeploys(pStreams, pDeploys), TSDB_CODE_INVALID_MSG);
+
+    taosArrayDestroyEx(pDeploys, tFreeSStreamNotifyPersistDeploy);
+    freeStreamHbMixedDeployList(pStreams);
+  }
+}
+
+TEST(td_msg_test, NotifyPersistDeployEmptyRejectsRequiredTask) {
+  SStreamNotifyPersistTarget* pTriggerTarget = makeNotifyPersistTarget("acct.notify_db", 11, 1001, 1, 2001);
+  SStreamNotifyPersistTarget* pRunnerTarget = makeNotifyPersistTarget("acct.notify_db", 12, 1002, 1, 2002);
+  ASSERT_NE(pTriggerTarget, nullptr);
+  ASSERT_NE(pRunnerTarget, nullptr);
+  SArray* pStreams = streamHbMixedDeployList(100, pTriggerTarget, pRunnerTarget);
+  ASSERT_NE(pStreams, nullptr);
+
+  SArray* pDeploys = taosArrayInit(1, sizeof(SStreamNotifyPersistDeploy));
+  ASSERT_NE(pDeploys, nullptr);
+  EXPECT_EQ(tBindStreamNotifyPersistDeploys(pStreams, pDeploys), TSDB_CODE_INVALID_MSG);
+
+  taosArrayDestroyEx(pDeploys, tFreeSStreamNotifyPersistDeploy);
+  freeStreamHbMixedDeployList(pStreams);
+}
+
+// A truncated notify-persist tail frame must reject the whole heartbeat: the frame header still
+// promises a payload longer than what remains.
+TEST(td_msg_test, NotifyPersistDeployTruncated) {
+  SStreamNotifyPersistTarget* pTriggerTarget = makeNotifyPersistTarget("acct.notify_db", 11, 1001, 1, 2001);
+  SStreamNotifyPersistTarget* pRunnerTarget = makeNotifyPersistTarget("acct.notify_db", 12, 1002, 1, 2002);
+  ASSERT_NE(pTriggerTarget, nullptr);
+  ASSERT_NE(pRunnerTarget, nullptr);
+
+  SMStreamHbRspMsg rsp = {};
+  rsp.deploy.streamList = streamHbMixedDeployList(100, pTriggerTarget, pRunnerTarget);
+  ASSERT_NE(rsp.deploy.streamList, nullptr);
+
+  std::vector<uint8_t> buf;
+  ASSERT_EQ(encodeStreamHbRsp(&rsp, &buf), 0);
+  ASSERT_FALSE(buf.empty());
+
+  // Trim one byte from the end and shorten the leading length header to match, so the notify
+  // frame header still promises a payload longer than what remains.
+  buf.pop_back();
+  int32_t payloadLen = 0;
+  memcpy(&payloadLen, buf.data(), sizeof(payloadLen));
+  payloadLen -= 1;
+  memcpy(buf.data(), &payloadLen, sizeof(payloadLen));
+
+  SMStreamHbRspMsg decoded = {};
+  EXPECT_EQ(decodeStreamHbRsp(&buf, &decoded), TSDB_CODE_INVALID_MSG);
+  tDeepFreeSMStreamHbRspMsg(&decoded);
+
+  freeStreamHbMixedDeployList(rsp.deploy.streamList);
 }
 
 TEST(td_msg_test, federated_scan_batch_op_param_codec) {

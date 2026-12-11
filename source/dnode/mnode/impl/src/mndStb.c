@@ -847,8 +847,9 @@ static FORCE_INLINE int32_t schemaExColIdCompare(const void *colId, const void *
   return 0;
 }
 
-void *mndBuildVCreateStbReq(SMnode *pMnode, SVgObj *pVgroup, SStbObj *pStb, int32_t *pContLen, void *alterOriData,
-                            int32_t alterOriDataLen, txn_id_t wireTxnId) {
+static void *mndBuildVCreateStbReqInternal(SMnode *pMnode, SVgObj *pVgroup, SStbObj *pStb, int32_t *pContLen,
+                                         void *alterOriData, int32_t alterOriDataLen, txn_id_t wireTxnId,
+                                         bool preserveTxnAcrossTerms) {
   SEncoder       encoder = {0};
   int32_t        contLen;
   SName          name = {0};
@@ -872,6 +873,7 @@ void *mndBuildVCreateStbReq(SMnode *pMnode, SVgObj *pVgroup, SStbObj *pStb, int3
   req.secureDelete = pStb->secureDelete;
   req.securityLevel = pStb->securityLevel;
   req.txnId = wireTxnId;  // batch-meta-txn: VNode marks STB as PRE_CREATE/PRE_ALTER
+  req.preserveTxnAcrossTerms = preserveTxnAcrossTerms;
 
   // todo
   req.schemaRow.nCols = pStb->numOfColumns;
@@ -945,6 +947,11 @@ _err:
   taosMemoryFreeClear(req.rsmaParam.funcIds);
   taosMemoryFreeClear(req.colCmpr.pColCmpr);
   return NULL;
+}
+
+void *mndBuildVCreateStbReq(SMnode *pMnode, SVgObj *pVgroup, SStbObj *pStb, int32_t *pContLen, void *alterOriData,
+                           int32_t alterOriDataLen, txn_id_t wireTxnId) {
+  return mndBuildVCreateStbReqInternal(pMnode, pVgroup, pStb, pContLen, alterOriData, alterOriDataLen, wireTxnId, false);
 }
 
 static void *mndBuildVDropStbReq(SMnode *pMnode, SVgObj *pVgroup, SStbObj *pStb, int32_t *pContLen) {
@@ -1413,6 +1420,7 @@ static int32_t mndSetCreateStbRedoActions(SMnode *pMnode, STrans *pTrans, SDbObj
   SVgObj *pVgroup = NULL;
   void   *pIter = NULL;
   int32_t contLen;
+  bool    preserveTxnAcrossTerms = pStb->txnId != 0 && pTrans->originRpcType == TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST;
   // CREATE_STB broadcasts the same schema to every vgroup in the DB, and the
   // trans treats those as one parallel group. A single non-zero groupId (2) is
   // enough to satisfy TRN_EXEC_GROUP_PARALLEL (which rejects groupId 0); the
@@ -1428,7 +1436,8 @@ static int32_t mndSetCreateStbRedoActions(SMnode *pMnode, STrans *pTrans, SDbObj
       continue;
     }
 
-    void *pReq = mndBuildVCreateStbReq(pMnode, pVgroup, pStb, &contLen, NULL, 0, pStb->txnId);
+    void *pReq =
+        mndBuildVCreateStbReqInternal(pMnode, pVgroup, pStb, &contLen, NULL, 0, pStb->txnId, preserveTxnAcrossTerms);
     if (pReq == NULL) {
       sdbCancelFetch(pSdb, pIter);
       sdbRelease(pSdb, pVgroup);
@@ -1446,6 +1455,10 @@ static int32_t mndSetCreateStbRedoActions(SMnode *pMnode, STrans *pTrans, SDbObj
     action.acceptableCode = TSDB_CODE_TDB_STB_ALREADY_EXIST;
     action.retryCode = TSDB_CODE_TDB_STB_NOT_EXIST;
     action.groupId = groupId;
+    if (preserveTxnAcrossTerms) {
+      mDebug("trans:%d preparing super table %s on vgId:%d across coordinator terms", pTrans->id, pStb->name,
+             pVgroup->vgId);
+    }
     mInfo("trans:%d, add create stb to redo action", pTrans->id);
     if ((code = mndTransAppendRedoAction(pTrans, &action)) != 0) {
       taosMemoryFree(pReq);
@@ -6206,12 +6219,21 @@ _exit:
  * Append DROP STB actions to an existing Trans (used for txn commit/rollback).
  * Adds SDB prepare+commit logs + VNode DROP STB redo actions to pTrans, without creating a new Trans.
  */
-int32_t mndAppendDropStbToTrans(SMnode *pMnode, STrans *pTrans, const char *stbName) {
+int32_t mndAppendDropStbToTrans(SMnode *pMnode, STrans *pTrans, const char *stbName, tb_uid_t uid, txn_id_t txnId) {
   int32_t  code = 0;
   SStbObj *pStb = mndAcquireStb(pMnode, (char *)stbName);
   if (pStb == NULL) {
     mWarn("stb:%s, not found in SDB, skip drop", stbName);
     return TSDB_CODE_SUCCESS;  // idempotent
+  }
+
+  taosRLockLatch(&pStb->lock);
+  bool matches = pStb->uid == uid && pStb->txnId == txnId;
+  taosRUnLockLatch(&pStb->lock);
+  if (!matches) {
+    mndReleaseStb(pMnode, pStb);
+    mDebug("stb:%s uid:%" PRId64 " txn:%" PRId64 " no longer matches the pending drop", stbName, uid, txnId);
+    return TSDB_CODE_SUCCESS;
   }
 
   SDbObj *pDb = mndAcquireDbByStb(pMnode, stbName);

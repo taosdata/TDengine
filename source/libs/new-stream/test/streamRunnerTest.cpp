@@ -614,7 +614,7 @@ int32_t mockStreamSendNotifyContent(SStreamTask *, const char *, const char *, c
   return gCalls.notifyCode;
 }
 
-int32_t mockStreamSendNotifyContentWithResult(SStreamTask *, const char *, const char *tbname,
+int32_t mockStreamSendNotifyContentInRound(SStreamTask *, SStreamNotifyPersistRound **, const char *, const char *tbname,
                                               const char *triggerTableName, int32_t, int64_t groupId, int8_t,
                                               const SArray *pNotifyAddrUrls, int32_t, const SSTriggerCalcParam *pParams,
                                               int32_t nParam, bool *pAttempted, bool *pAccepted) {
@@ -1289,7 +1289,7 @@ class StreamRunnerTest : public ::testing::Test {
     stub_.set(streamForceOutput, mockStreamForceOutput);
     stub_.set(dsPutDataBlock, mockDsPutDataBlock);
     stub_.set(streamSendNotifyContent, mockStreamSendNotifyContent);
-    stub_.set(streamSendNotifyContentWithResult, mockStreamSendNotifyContentWithResult);
+    stub_.set(streamSendNotifyContentInRound, mockStreamSendNotifyContentInRound);
     stub_.set(streamBuildBlockResultNotifyContent, mockStreamBuildBlockResultNotifyContent);
     stub_.set(streamTaskGetMonotonicUs, mockStreamTaskGetMonotonicUs);
     stub_.set(qTaskUsesMultiGroupJoinProtocol, mockQTaskUsesMultiGroupJoinProtocol);

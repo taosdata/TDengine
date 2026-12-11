@@ -2099,7 +2099,8 @@ end:
   return code;
 }
 
-static int32_t processAutoCreateTableNew(SStreamTriggerReaderInfo* sStreamReaderInfo, SVCreateTbReq* pCreateReq, int64_t ver) {
+static int32_t processAutoCreateTableNew(SStreamTriggerReaderInfo* sStreamReaderInfo, SVCreateTbReq* pCreateReq,
+                                         int64_t ver, bool* pFilteredOut) {
   int32_t  code = 0;
   int32_t  lino = 0;
   void*    pTask = sStreamReaderInfo->pTask;
@@ -2120,12 +2121,53 @@ static int32_t processAutoCreateTableNew(SStreamTriggerReaderInfo* sStreamReader
   ST_TASK_DLOG("stream reader scan auto create table %s", pCreateReq->name);
 
   STREAM_CHECK_RET_GOTO(processTableList(sStreamReaderInfo, uidList, ver, &tableList, &groupKeys, &partitionInputs));
+  if (pFilteredOut != NULL) {
+    *pFilteredOut = sStreamReaderInfo->pTagCond != NULL && !sStreamReaderInfo->isRollupReader &&
+                    taosArrayGetSize(tableList) == 0;
+  }
   STREAM_CHECK_RET_GOTO(qStreamModifyTableList(sStreamReaderInfo, tableList, uidList, ver, groupKeys, partitionInputs));
 end:
   taosArrayDestroy(uidList);
   taosArrayDestroy(tableList);
   taosHashCleanup(groupKeys);
   taosHashCleanup(partitionInputs);
+  return code;
+}
+
+static int32_t processNotifyTableNew(SStreamTriggerReaderInfo* pReader, SVCreateTbReq* pCreateReq, int64_t ver) {
+  if (!needReLoadTableList(pReader, pCreateReq->type, pCreateReq->ctb.suid, pCreateReq->uid, false)) {
+    return TSDB_CODE_SUCCESS;
+  }
+  SVnode* pVnode = pReader->pVnode;
+  int64_t generation = atomic_load_64(&pVnode->pMeta->tableEntryGen);
+  bool excluded = false;
+  taosRLockLatch(&pReader->lock);
+  for (size_t slot = 0; slot < ARRAY_SIZE(pReader->excludedNotifyTables); ++slot) {
+    if (pReader->excludedNotifyTables[slot].uid == pCreateReq->uid &&
+        pReader->excludedNotifyTables[slot].metaGeneration == generation &&
+        pReader->excludedNotifyTables[slot].checkedWalVersion <= ver) {
+      excluded = true;
+      break;
+    }
+  }
+  taosRUnLockLatch(&pReader->lock);
+  if (excluded && generation == atomic_load_64(&pVnode->pMeta->tableEntryGen)) return TSDB_CODE_SUCCESS;
+
+  bool filteredOut = false;
+  int32_t code = processAutoCreateTableNew(pReader, pCreateReq, ver, &filteredOut);
+  SMetaInfo current = {0};
+  if (code == TSDB_CODE_SUCCESS && filteredOut &&
+      metaGetInfo(pVnode->pMeta, pCreateReq->uid, &current, NULL) == TSDB_CODE_SUCCESS &&
+      current.version <= ver && generation == atomic_load_64(&pVnode->pMeta->tableEntryGen)) {
+    taosWLockLatch(&pReader->lock);
+    size_t slot = pReader->nextExcludedNotifyTable++ % ARRAY_SIZE(pReader->excludedNotifyTables);
+    pReader->excludedNotifyTables[slot].uid = pCreateReq->uid;
+    pReader->excludedNotifyTables[slot].metaGeneration = generation;
+    pReader->excludedNotifyTables[slot].checkedWalVersion = ver;
+    taosWUnLockLatch(&pReader->lock);
+    void* pTask = pReader->pTask;
+    ST_TASK_DLOG("cached notification tag exclusion, uid:%" PRId64 ", version:%" PRId64, pCreateReq->uid, ver);
+  }
   return code;
 }
 
@@ -2785,7 +2827,7 @@ static int32_t scanSubmitTbDataForMeta(SDecoder *pCoder, SStreamTriggerReaderInf
     submitTbData.pCreateTbReq = taosMemoryCalloc(1, sizeof(SVCreateTbReq));
     STREAM_CHECK_NULL_GOTO(submitTbData.pCreateTbReq, terrno);
     STREAM_CHECK_RET_GOTO(tDecodeSVCreateTbReq(pCoder, submitTbData.pCreateTbReq));
-    STREAM_CHECK_RET_GOTO(processAutoCreateTableNew(sStreamReaderInfo, submitTbData.pCreateTbReq, ver));
+    STREAM_CHECK_RET_GOTO(processAutoCreateTableNew(sStreamReaderInfo, submitTbData.pCreateTbReq, ver, NULL));
   }
 
   // submit data
@@ -2798,6 +2840,11 @@ static int32_t scanSubmitTbDataForMeta(SDecoder *pCoder, SStreamTriggerReaderInf
     TSDB_CHECK_CODE(code, lino, end);
   }
 
+  if (submitTbData.flags & SUBMIT_REQ_STREAM_NOTIFY) {
+    SVCreateTbReq child = {.type = TSDB_CHILD_TABLE, .uid = submitTbData.uid, .name = "notification"};
+    child.ctb.suid = submitTbData.suid;
+    STREAM_CHECK_RET_GOTO(processNotifyTableNew(sStreamReaderInfo, &child, ver));
+  }
   if (!uidInTableListSet(sStreamReaderInfo, submitTbData.suid, submitTbData.uid, &walMeta.id, false)) {
     goto end;
   }
@@ -4158,7 +4205,7 @@ static int32_t scanSubmitTbDataPre(SDecoder *pCoder, SStreamTriggerReaderInfo* s
     submitTbData.pCreateTbReq = taosMemoryCalloc(1, sizeof(SVCreateTbReq));
     STREAM_CHECK_NULL_GOTO(submitTbData.pCreateTbReq, terrno);
     STREAM_CHECK_RET_GOTO(tDecodeSVCreateTbReq(pCoder, submitTbData.pCreateTbReq));
-    STREAM_CHECK_RET_GOTO(processAutoCreateTableNew(sStreamReaderInfo, submitTbData.pCreateTbReq, ver));
+    STREAM_CHECK_RET_GOTO(processAutoCreateTableNew(sStreamReaderInfo, submitTbData.pCreateTbReq, ver, NULL));
   }
 
   // submit data
@@ -4169,6 +4216,11 @@ static int32_t scanSubmitTbDataPre(SDecoder *pCoder, SStreamTriggerReaderInfo* s
   if (tDecodeI64(pCoder, uid) < 0) {
     code = TSDB_CODE_INVALID_MSG;
     TSDB_CHECK_CODE(code, lino, end);
+  }
+  if (submitTbData.flags & SUBMIT_REQ_STREAM_NOTIFY) {
+    SVCreateTbReq child = {.type = TSDB_CHILD_TABLE, .uid = *uid, .name = "notification"};
+    child.ctb.suid = submitTbData.suid;
+    STREAM_CHECK_RET_GOTO(processNotifyTableNew(sStreamReaderInfo, &child, ver));
   }
   ST_TASK_DLOG("%s uid:%" PRId64 ", suid:%" PRId64, __func__, *uid, submitTbData.suid);
   STimeWindow window = {.skey = INT64_MIN, .ekey = INT64_MAX};

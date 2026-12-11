@@ -62,6 +62,9 @@ int32_t tEncodeSStreamObj(SEncoder *pEncoder, const SStreamObj *pObj) {
   // tDecodeIsEnd, i.e. not owned by any txn.
   TAOS_CHECK_RETURN(tEncodeI64(pEncoder, pObj->txnId));
   TAOS_CHECK_RETURN(tEncodeI8(pEncoder, pObj->txnStatus));
+  if (pObj->txnNotifyDropVgId != 0) {
+    TAOS_CHECK_RETURN(tEncodeI32(pEncoder, pObj->txnNotifyDropVgId));
+  }
 
   tEndEncode(pEncoder);
   return pEncoder->pos;
@@ -75,7 +78,7 @@ int32_t tDecodeSStreamObj(SDecoder *pDecoder, SStreamObj *pObj, int32_t sver) {
 
   TAOS_CHECK_RETURN(tDecodeCStrTo(pDecoder, pObj->name));
   pObj->pCreate = taosMemoryCalloc(1, sizeof(*pObj->pCreate));
-  if (NULL == pObj) {
+  if (NULL == pObj->pCreate) {
     TAOS_CHECK_EXIT(terrno);
   }
   
@@ -87,6 +90,14 @@ int32_t tDecodeSStreamObj(SDecoder *pDecoder, SStreamObj *pObj, int32_t sver) {
       tDeserializeSCMCreateStreamReqImplOld(pDecoder, pObj->pCreate, 21));
   }
 
+  if (pObj->pCreate->notifyPersist &&
+      (pObj->pCreate->notifyDbUid <= 0 || pObj->pCreate->notifyStbSuid == 0 ||
+       pObj->pCreate->notifyCtbUid == 0 || pObj->pCreate->notifyVgId <= 0 ||
+       pObj->pCreate->notifyDb == NULL || pObj->pCreate->notifyDb[0] == '\0' ||
+       (pObj->pCreate->notifyStbColVer <= 0 && pObj->pCreate->notifyStbSver <= 0))) {
+    mError("stream:%s has invalid persisted notification target", pObj->name);
+    TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  }
   if (aligned && !pObj->pCreate->pTimeAlign) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
 
   TAOS_CHECK_RETURN(tDecodeI32(pDecoder, &pObj->mainSnodeId));
@@ -141,6 +152,9 @@ int32_t tDecodeSStreamObj(SDecoder *pDecoder, SStreamObj *pObj, int32_t sver) {
   if (!tDecodeIsEnd(pDecoder)) {
     TAOS_CHECK_RETURN(tDecodeI64(pDecoder, &pObj->txnId));
     TAOS_CHECK_RETURN(tDecodeI8(pDecoder, &pObj->txnStatus));
+  }
+  if (!tDecodeIsEnd(pDecoder)) {
+    TAOS_CHECK_RETURN(tDecodeI32(pDecoder, &pObj->txnNotifyDropVgId));
   }
 
 _exit:
