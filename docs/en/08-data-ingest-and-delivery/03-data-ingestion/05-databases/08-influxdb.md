@@ -15,7 +15,7 @@ For InfluxDB ingestion, first distinguish 1.x from 2.x: authentication differs, 
 
 Entry point: taosExplorer → Data In → InfluxDB.
 
-## 1. Prerequisites {#前置条件}
+## 1. Prerequisites {#prerequisites}
 
 Confirm whether the source is 1.x or 2.x. Obtain the corresponding authentication details and a Measurement, time range, and tag set containing data. The actual reading host is taosX or the selected taosX-Agent. Confirm that the matching InfluxDB plugin and runtime environment are available.
 
@@ -33,7 +33,7 @@ An authorized TDengine TSDB administrator creates a nanosecond-precision test da
 CREATE DATABASE influx_demo PRECISION 'ns';
 ```
 
-## 2. Minimal Configuration {#最小配置}
+## 2. Minimal Configuration {#minimal-configuration}
 
 1. Add an InfluxDB data source, select target database `influx_demo`, select an agent if needed, and enter the actual address.
 2. For 1.x, use the corresponding username/password; for 2.x, use the organization ID and Token. The organization ID is not its display name. The Token needs read permissions on the selected scope.
@@ -43,7 +43,7 @@ CREATE DATABASE influx_demo PRECISION 'ns';
 
 ![InfluxDB HTTP/HTTPS protocol, address, and port settings](../../assets/influxdb-connection-v34312.webp)
 
-### 2.1 Configure Authentication by Source Version {#按源版本配置认证}
+### 2.1 Configure Authentication by Source Version {#configure-authentication-by-source-version}
 
 1. Under **Data In**, click **Create New Task**, select **InfluxDB**, and enter the task name, target database, and agent.
 2. Under **Connection Configuration**, select HTTP or HTTPS and enter the actual server address and port. Gray address and port values are format hints, not default connection details for a remote source.
@@ -68,7 +68,7 @@ The image shows version `1.8` and ordinary `tagset` read mode, with username and
 
 If the dropdown is empty after schema retrieval, confirm whether the request succeeded and whether the identity can see the intended Bucket. Select the Bucket before checking the Measurement list. Leaving it empty expands scope and is not a solution for a missing test object. Source version, connectivity, schema, window reads, and target writes are separate checks; record each separately.
 
-## 3. Windows and Model {#窗口与模型}
+## 3. Windows and Model {#windows-and-model}
 
 The following image shows time configuration: page time zone `Asia/Shanghai`, range `2026-11-20 08:00:00` to `08:01:00`, `1` minute per read, first timestamp probing `auto`, and `10` seconds delay. Bucket and Measurement remain unselected; do not submit in this state. After connecting to a real source and retrieving its schema, select one confirmed Bucket and one test Measurement, then use a window known to contain data.
 
@@ -93,7 +93,7 @@ Larger time ranges per read can increase resource pressure per query. Check sour
 
 Successful schema retrieval only shows that the corresponding structure is readable; successful connectivity only shows that the check request succeeded. Neither verifies all source time ranges or target writes. Start the test task, then confirm actual target structures in the next section. For advanced options, first check whether each takes effect using the table below, then adjust effective read concurrency and output batches separately from window length. See [Tuning and Resource Control](../../08-operations/05-tuning-and-resources.md).
 
-### 3.1 Advanced Options {#高级选项}
+### 3.1 Advanced Options {#advanced-options}
 
 ![InfluxDB concurrent reads, queue, batch, JVM, and child table checks](../../assets/influxdb-6-v34312.webp)
 
@@ -113,7 +113,7 @@ Confirm initial form values, actual submitted configuration, and final effective
 
 Gray examples under **JVM Parameters** do not reveal the current actual heap size. Before changing them, confirm the actual plugin runtime environment, available memory, and parameter meanings, then test under the organization's change process. Do not apply example `-Xms4g -Xmx4g` directly to a low-memory collection host. Adjust one item at a time, compare throughput, memory, delay, and errors using the same window, and retain rollback configuration.
 
-## 4. Verification {#验收}
+## 4. Verification {#verification}
 
 Record the source Measurement, tag set, fields, nanosecond instants, and values. After ingestion, run `SHOW influx_demo.STABLES;` and `SHOW influx_demo.TABLES;` in taosExplorer's Data Browser or the taos CLI to inspect actual generated objects, then query the same window in the corresponding child tables. Check field types, tags, nulls, and precision, not just totals.
 
@@ -123,7 +123,7 @@ Verification samples must include records at the start, before the end, and exac
 
 :::
 
-## 5. Troubleshooting {#故障排查}
+## 5. Troubleshooting {#troubleshooting}
 
 | Symptom | Checks |
 | --- | --- |
@@ -134,6 +134,6 @@ Verification samples must include records at the start, before the end, and exac
 
 For other task, write, and runtime issues, see [Troubleshooting by Symptom](../../08-operations/06-troubleshooting.md).
 
-## 6. Stop, Resume, and Limitations {#停止恢复与限制}
+## 6. Stop, Resume, and Limitations {#stop-resume-and-limitations}
 
 Stop the original task and retain progress files and configuration. After resuming, check the interrupted window and latest data. Existing progress does not mean it has been transferred to another host. Protect late historical data and new writes during business cutover separately. Do not immediately retire the source just because migration has ended.

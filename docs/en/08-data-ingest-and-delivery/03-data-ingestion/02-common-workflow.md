@@ -5,7 +5,7 @@ description: "Common ingestion workflow"
 sidebar_label: Common ingestion workflow
 ---
 
-# Common ingestion workflow {#通用接入流程}
+# Common ingestion workflow {#common-ingestion-workflow}
 
 :::info
 
@@ -17,7 +17,7 @@ Where to operate: taosExplorer → Data Ingestion. Prepare target databases and 
 
 For a first Kafka, OPC UA, or PI task, start with its quick start instead of reading all connector documentation first: [Write your first record from Kafka](../02-quick-start/01-kafka.md), [Collect your first OPC UA point](../02-quick-start/02-opc-ua.md), or [Backfill a historical range from PI](../02-quick-start/03-pi-backfill.md).
 
-## 1. Confirm objects and execution location {#确认对象与执行位置}
+## 1. Confirm objects and execution location {#confirm-objects-and-execution-location}
 
 Confirm the following before creating a task. Browser access to the source does not establish access from the collection host.
 
@@ -33,7 +33,7 @@ Run `SHOW XNODES;` in the taosExplorer Data Browser or taos CLI to check nodes a
 
 If components, ports, or identities are not ready, first check software, network directions, and the task inventory using [Installation and pre-deployment checks](../07-deployment-and-security/01-preflight-and-installation.md). With a proxy, first complete [Agent deployment and maintenance](../07-deployment-and-security/03-agent-deployment.md). After the common checks, check the connector SDK, source permissions, and other prerequisites.
 
-## 2. Prepare a verifiable sample {#准备一条能验收的样例}
+## 2. Prepare a verifiable sample {#prepare-a-verifiable-sample}
 
 For message ingestion, prepare a sample matching the real business format, with a device identifier, data time, and an easily checked value. For example:
 
@@ -47,7 +47,7 @@ Samples are only for designing and checking parsing and mapping configuration. P
 
 Point collection does not require this JSON. Ask the source administrator for a point safe to test and record its identifier, data type, current value, and timestamp semantics. For historical backfill, first select a small range queryable in the source system and record its start, end, and time zone.
 
-## 3. Configure the connection and check reachability {#配置连接并检查可达性}
+## 3. Configure the connection and check reachability {#configure-the-connection-and-check-reachability}
 
 Add a data source on the **Data Ingestion** page. Select the connector, target database, and proxy if needed. Enter connection addresses, authentication, and collection objects, then run a connectivity check.
 
@@ -59,7 +59,7 @@ If the check fails, follow the actual execution host's network path to check add
 
 Success means only that this connection check passed. A wrong topic or point, no new source data, an incorrect consumer position, parsing failure, or insufficient target permissions can still cause collection or writing to fail.
 
-## 4. Configure target tables from parsing results {#从解析结果配置目标表}
+## 4. Configure target tables from parsing results {#configure-target-tables-from-parsing-results}
 
 When message-body parsing is required, first retrieve or enter a sample, select its format, and inspect the parsing preview. Do not add multiple extraction, splitting, filtering, or transformation rules at once for the first test. Confirm that data can be read and written normally, then add rules one at a time and verify again.
 
@@ -75,7 +75,7 @@ This example uses supertable `temperatures`, columns `ts TIMESTAMP` and `tempera
 
 Connectors such as OPC UA and PI use their own point and target model settings and do not need the JSON Payload parsing in this example.
 
-## 5. Start the task and check actual writes {#启动任务并检查真实写入}
+## 5. Start the task and check actual writes {#start-the-task-and-check-actual-writes}
 
 After submitting configuration, confirm in the task list that the task has started. If not, start the original task manually. Then send real data to the test source, or trigger collection or historical reading as described in the connector guide. Preview results do not replace actual write checks.
 
@@ -93,11 +93,11 @@ Send another message with a timestamp 1000 milliseconds later and temperature `2
 
 For historical backfill, compare boundaries, counts, sampled values, and tags for the same source object and time window. Task completion does not mean data verification has passed.
 
-## 6. Troubleshooting {#故障排查}
+## 6. Troubleshooting {#troubleshooting}
 
-If no data appears on first ingestion, start with the minimal recheck in [No data on first ingestion](../02-quick-start/05-no-data.md). To locate issues across the full path, check the same source record following [Health checks and no-data diagnosis](../08-operations/02-health-and-no-data.md#按数据流逐段定位). For obtaining logs, metrics, and error samples, see [Logs and performance](../08-operations/03-logs-and-performance.md). Error samples are not complete failure records and cannot serve as backups or automatic recovery inputs.
+If no data appears on first ingestion, start with the minimal recheck in [No data on first ingestion](../02-quick-start/05-no-data.md). To locate issues across the full path, check the same source record following [Health checks and no-data diagnosis](../08-operations/02-health-and-no-data.md#investigate-each-segment-of-the-data-flow). For obtaining logs, metrics, and error samples, see [Logs and performance](../08-operations/03-logs-and-performance.md). Error samples are not complete failure records and cannot serve as backups or automatic recovery inputs.
 
-## 7. Save configuration and verify recovery boundaries {#保存配置并验证恢复边界}
+## 7. Save configuration and verify recovery boundaries {#save-configuration-and-verify-recovery-boundaries}
 
 After small-scope verification passes, record the task name, source objects, consumer group or collection range, target tables, and verification queries before gradually expanding the scope. To pause, stop the original task. To resume, restart the original task and check recovery with new data.
 

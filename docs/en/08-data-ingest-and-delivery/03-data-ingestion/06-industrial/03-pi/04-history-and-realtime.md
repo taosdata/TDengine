@@ -5,7 +5,7 @@ description: "PI historical backfill and real-time continuation"
 sidebar_label: Backfill and real-time data
 ---
 
-# PI historical backfill and real-time continuation {#pi-历史回填与实时接续}
+# PI historical backfill and real-time continuation {#pi-historical-backfill-and-real-time-continuation}
 
 :::info
 
@@ -15,7 +15,7 @@ Historical backfill reads a bounded archived range, while real-time tasks subscr
 
 Entry point: taosExplorer → Data Ingestion → PI backfill or PI. Check the target in the taosExplorer Data Browser or taos CLI.
 
-## 1. Historical backfill {#历史回填}
+## 1. Historical backfill {#historical-backfill}
 
 1. Create **PI backfill**, and select a separate test database and the actual Windows collection host or agent.
 2. Verify source archived data using the same identity. Limit the scope using [PI dataset filtering](02-filters.md), then review the `Meter_001_Voltage` mapping using [PI model configuration files](03-models.md). For AF multi-column mode, first verify the template scope as well.
@@ -40,7 +40,7 @@ ORDER BY ts;
 
 Differences between source and target precision, repeated updates to the same primary key, and quality filtering all affect row counts. Align the comparison criteria first. Before expanding to long periods such as a year, confirm that readable source archives exist and that target database retention covers the entire backfill period. Then split it into adjacent windows with explicit start and end times according to business workload, such as the start of one year to the start of the next. Do not substitute the date of the previous year's last day for the end time. Endpoint inclusion rules for each task must match data verification. Check adjacent boundaries first, then decide whether to retain controlled overlap.
 
-## 2. Real-time tasks and compensation {#实时任务与补偿}
+## 2. Real-time tasks and compensation {#real-time-tasks-and-compensation}
 
 Create a **PI** task using the reviewed model, initially disabling scope-expansion and deletion options. After starting, ask the administrator to produce an approved new value for `Meter_001_Voltage`. Check the source time, value, and status at the target. Only after verification should production maintenance switches be evaluated. Verify multi-column template scope separately as described in [Dataset filtering](02-filters.md#pi-multicolumn-scope).
 
@@ -54,7 +54,7 @@ The direct DSN compensation key is `MaxBackfillRangeDays`. `Days` in the name do
 
 Single-column mode writes Point changes to the corresponding child table. Multi-column mode writes element attribute changes to the corresponding data columns. An unchanged attribute in multi-column mode is not a source null value, and the latest row is not necessarily a complete snapshot of all attributes.
 
-## 3. Automatically synchronize new Points {#自动同步新增点位}
+## 3. Automatically synchronize new Points {#automatically-synchronize-new-points}
 
 Automatic addition applies only to real-time tasks with saved, replayable filter rules and is disabled by default. Fixed Point lists, CSV files without rules, and PI backfill do not have the same scope-expansion capability. Scanning, modeling, and subscribing all take time; the default scan interval is not an ingestion latency guarantee.
 
@@ -67,7 +67,7 @@ Automatic addition applies only to real-time tasks with saved, replayable filter
 
 When enabling automatic addition, disable the existing **Synchronize New Elements** and **Synchronize Deleted Elements** options; they cannot be enabled at the same time. Check actual values after saving. Do not assume that defaults for new tasks apply to copied or edited tasks. For conflicting objects, check logs, types, and mappings. Do not rewrite production tables simply to bypass a conflict.
 
-## 4. Existing multi-column maintenance options {#原有多列维护选项}
+## 4. Existing multi-column maintenance options {#existing-multi-column-maintenance-options}
 
 These options synchronize source changes for multi-column real-time models. Check each one during initial ingestion; page defaults do not replace approval.
 
@@ -83,7 +83,7 @@ These options synchronize source changes for multi-column real-time models. Chec
 Source-deletion synchronization is not a backup. Deleting an element may also delete its historical target table, and setting historical values to null changes original records. Historical deletion and modification switches are not master switches for all source historical changes. Disabling both does not guarantee that target history remains unchanged. For AF analysis recalculation or interval deletion, check the entire affected period in an isolated target. If retaining history is a business requirement, first prepare an independent backup or retention policy, then confirm how the accompanying plugin handles these events and which settings apply. Until confirmed, do not experiment on a target that must retain history.
 :::
 
-## 5. Historical and real-time continuation {#历史与实时接续}
+## 5. Historical and real-time continuation {#historical-and-real-time-continuation}
 
 | Order | Procedure | Boundaries to verify |
 | --- | --- | --- |
@@ -92,7 +92,7 @@ Source-deletion synchronization is not a backup. Deleting an element may also de
 
 Overwriting the same primary key can handle some replay, but different models, precision, and quality policies can still cause duplication or loss. After completion, compare counts, boundaries, and values/status by Point group. Include unresolved gaps in cutover verification. For cross-source continuation between PI and WinCC, see [PI historical backfill and WinCC real-time collection](../../08-scenarios/01-pi-wincc.md).
 
-## 6. Load and troubleshooting {#负载与故障排查}
+## 6. Load and troubleshooting {#load-and-troubleshooting}
 
 Batch size affects per-batch writes and memory; it is not a strict PI read-rate limiter. Measure PI CPU/I/O, network usage, taosX backlog, and target writes before adjusting concurrency, scope, and batches. See [Logs and performance](../../../08-operations/03-logs-and-performance.md) and [Tuning and resource control](../../../08-operations/05-tuning-and-resources.md).
 

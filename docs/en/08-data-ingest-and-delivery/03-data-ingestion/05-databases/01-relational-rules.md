@@ -9,7 +9,7 @@ import Link from '@docusaurus/Link';
 
 import RelationalSampleMapping from '../../_partials/_relational-sample-mapping.mdx';
 
-# Common Relational Database Rules {#关系库共同规则}
+# Common Relational Database Rules {#common-relational-database-rules}
 
 :::info
 
@@ -21,7 +21,7 @@ Entry point: taosExplorer → Data In → the corresponding relational database.
 
 This section describes the common rules for reading MySQL, Oracle, PostgreSQL, and SQL Server by time window. Tasks read records using an SQL template, then map them to TDengine. Continuous queries are not a general-purpose CDC subscription to source transaction logs. Do not assume they capture all historical updates, deletions, or new rows without time markers.
 
-## 1. Read Windows {#读取窗口}
+## 1. Read Windows {#read-windows}
 
 Select the time column used for filtering, confirm its type and time zone, and determine whether it represents business collection time or ingestion time. Use paired start/end placeholders in the template, with a start-inclusive, end-exclusive window:
 
@@ -36,7 +36,7 @@ This is an SQL template for the task configuration, not a statement to run in th
 
 For the first run, set a one-minute window or another small range known to contain data, and specify an end time. Select committed, queryable data within retention, and record the source count and representative records in the same window. The target primary-key time can differ from the filtering cursor, but preserve both meanings. Do not lose business time merely to track ingestion time.
 
-### 1.1 Time Placeholders {#时间占位符}
+### 1.1 Time Placeholders {#time-placeholders}
 
 Use the following placeholders in pairs. Their replacements already include the quotation marks or date functions required by the database. Do not write `'${start}'`, or mix `${start}` with `${end_no_tz}`.
 
@@ -83,7 +83,7 @@ Check query-placeholder behavior separately from time handling of values read fr
 
 Target time precision must be at least the source precision. Lower precision truncates fractional seconds, potentially merging distinct times into the same primary key and overwriting values. Compare timestamps and unique primary-key counts during verification.
 
-## 2. Query Interval and Delay {#查询间隔与延迟}
+## 2. Query Interval and Delay {#query-interval-and-delay}
 
 Query Interval defaults to 1 day and only divides the read range; it does not schedule continuous queries. Each window is at most one interval long and never crosses midnight in the task time zone. Intervals longer than 1 day behave as 1 day, and first or last windows can be shorter.
 
@@ -91,7 +91,7 @@ Delay sets the safe watermark: current time minus delay. In continuous synchroni
 
 Delay allows time for source commits and late arrivals, but cannot recover older-time records after the checkpoint has passed. Confirm maximum source lateness and a reliable cursor before assessing a lookback strategy. Oracle scheduled mode uses the same current-time-minus-delay watermark, while the schedule controls triggers. See [Oracle](03-oracle.md).
 
-## 3. Target Modeling and Table Partitioning {#目标建模与分表}
+## 3. Target Modeling and Table Partitioning {#target-modeling-and-table-partitioning}
 
 One source table can map to one TDengine supertable and multiple child tables. Define the device field, time column, value columns, and tags before checking the preview. To query devices separately, pair **Subtable Fields** with the corresponding conditions in the SQL template. Filling in subtable fields alone does not automatically rewrite arbitrary SQL.
 
@@ -109,13 +109,13 @@ WHERE ts >= ${start} AND ts < ${end} AND ${device}
 ORDER BY ts;
 ```
 
-`${device}` expands to a complete equality condition, such as `device='d001'`, not just `d001`. Do not write `device=${device}` or add quotation marks. For multiple device identifier fields, return them together in the DISTINCT query and reference each with `AND ${字段名}` in the template. Also map device fields to target child table names or tags. Source grouping queries and target table creation are separate steps.
+`${device}` expands to a complete equality condition, such as `device='d001'`, not just `d001`. Do not write `device=${device}` or add quotation marks. For multiple device identifier fields, return them together in the DISTINCT query and reference each with `AND ${field_name}` in the template. Also map device fields to target child table names or tags. Source grouping queries and target table creation are separate steps.
 
 Start by verifying simple, non-null string or integer identifiers. If identifiers contain quotation marks, special characters, nulls, or complex data types, check the expanded statements and samples before expanding to the whole database. DISTINCT queries also require permissions and can load the source. Ask the source administrator to confirm indexes and acceptable scope.
 
 Do not enable complex splitting, filtering, or high concurrency all at once in the first trial migration. Sorting helps process data by time, but does not replace checks for window completeness and source consistency.
 
-### 3.1 Wide and Narrow Table Mapping {#宽表与窄表映射}
+### 3.1 Wide and Narrow Table Mapping {#wide-and-narrow-table-mapping}
 
 | Source table shape | Typical columns | Target model |
 | --- | --- | --- |
@@ -125,7 +125,7 @@ Do not enable complex splitting, filtering, or high concurrency all at once in t
 
 After retrieving samples, check the recognized types, select the target supertable, child table template, column and tag mappings, then click **Preview**. Do not use SQL functions such as `CONCAT` directly as mapping expressions. For mapping, extraction, and transformation syntax, see [Target Table Modeling and Field Mapping](../03-processing-and-modeling/04-modeling-and-mapping.md) and [Extraction, Splitting, Filtering, and Transformation](../03-processing-and-modeling/03-extract-filter-transform.md).
 
-### 3.2 Type Checks {#类型核对}
+### 3.2 Type Checks {#type-checks}
 
 | Category | Required checks | Suggested verification samples |
 | --- | --- | --- |
@@ -137,7 +137,7 @@ After retrieving samples, check the recognized types, select the target supertab
 
 For type errors, see [Write Errors and Invalid Data](../03-processing-and-modeling/05-write-errors.md). Successful automatic table creation or a preview does not mean all values fit the target range. Check error archives and policies before expanding the time range. Relational queries also do not guarantee that all windows come from one cross-window transactional snapshot, and read tasks can increase source database load.
 
-### 3.3 Fixed-Point and Date Read Representations and Target Types {#定点数与日期的读出和目标类型}
+### 3.3 Fixed-Point and Date Read Representations and Target Types {#fixed-point-and-date-read-representations-and-target-types}
 
 Check the source database type, sample representation, and target column type separately. Exact decimals read as strings can still be explicitly mapped to a confirmed supported `DECIMAL(p,s)`. A string representation neither restricts storage to text nor guarantees that the correct target precision has already been selected automatically.
 
@@ -160,20 +160,20 @@ Before writing date fields or time fields without a time zone to the primary tim
 
 <Link id="sample-mapping-workflow" />
 
-### 3.4 Retrieve Samples and Complete Mapping {#检索样例并完成映射}
+### 3.4 Retrieve Samples and Complete Mapping {#retrieve-samples-and-complete-mapping}
 
 The minimal temperature examples on the database-specific pages above all use `ts`, `device`, and `temperature`. Configure them with the following steps, retaining the target database and SQL window from the current database-specific page.
 
 <RelationalSampleMapping />
 
-## 4. Verification {#验收}
+## 4. Verification {#verification}
 
 1. In the source database client, query the same object and time window, and retain the time zone, boundaries, and sampled values.
 2. Query the actual target child table in taosExplorer's Data Browser or the taos CLI. Filter by the same business time and check time, device tags, values, nulls, and precision.
 3. If the source can contain multiple rows for the same device and time, confirm the target primary-key strategy first. The source row count does not necessarily equal the number of unique target rows.
 4. After verifying one window, increase the device and time range. Verify tracking in continuous mode separately with newly committed data.
 
-## 5. Stop, Resume, and Troubleshooting {#停止恢复与故障排查}
+## 5. Stop, Resume, and Troubleshooting {#stop-resume-and-troubleshooting}
 
 Stop the original task, record verified windows and recent execution information, and retain task configuration and execution state. After resuming, check the interrupted window first. A checkpoint alone does not guarantee that there will be no rereads or gaps.
 

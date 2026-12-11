@@ -5,7 +5,7 @@ description: "Data processing and modeling"
 sidebar_label: Processing and modeling
 ---
 
-# Data processing and modeling {#数据处理与建模}
+# Data processing and modeling {#data-processing-and-modeling}
 
 :::info
 

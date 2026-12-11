@@ -17,7 +17,7 @@ Entry point: taosExplorer → Data Ingestion → KingHistorian.
 
 An accessible management UI does not mean that the reading environment is ready.
 
-## 1. Prerequisites {#前置条件}
+## 1. Prerequisites {#prerequisites}
 
 Ask the source administrator for the service address, port, account, and one point's type, value, and historical range. First confirm that the actual taosX or taosX-Agent reading host can load the required dependencies. Then have an authorized TDengine TSDB administrator create an independent test database.
 
@@ -28,9 +28,9 @@ Ask the source administrator for the service address, port, account, and one poi
 | Point list and model | Prepare one point and its source type, quality, and time semantics. Review target database/table names in the downloaded CSV. Do not reuse files from another site. |
 | Target and verification | A TDengine administrator provides an independent target and write permissions. The source administrator provides original values for the same test window. |
 
-### 1.1 Confirm Windows collection dependencies {#确认-windows-采集依赖}
+### 1.1 Confirm Windows collection dependencies {#confirm-windows-collection-dependencies}
 
-Check the SDK on the Windows taosX or taosX-Agent host actually running collection, not just the browser host. For DLL loading locations and service environment details, see [KingHistorian SDK environment](../../09-reference/02-configuration.md#kinghistorian-sdk-环境). For example, with the default installation location, run the following in Windows PowerShell:
+Check the SDK on the Windows taosX or taosX-Agent host actually running collection, not just the browser host. For DLL loading locations and service environment details, see [KingHistorian SDK environment](../../09-reference/02-configuration.md#kinghistorian-sdk-environment). For example, with the default installation location, run the following in Windows PowerShell:
 
 ```powershell
 $sdkDll = 'C:\Program Files\KingHistorian\SDK\C\KRTDBAPIx64.dll'
@@ -39,7 +39,7 @@ Get-Item -LiteralPath $sdkDll | Select-Object FullName, Length
 
 For a custom installation, replace `$sdkDll` with the actual path provided by the administrator. A nonempty file should be found, but this proves only that the file exists, not that its dependencies, architecture, service account loading permissions, or source access have passed. Complete the connectivity check, point list download, and data verification in the next section. If the file is missing, check the vendor installation first. Do not copy a same-named DLL from an untrusted directory or assume that changing variables in the current terminal has updated the background service.
 
-## 2. Configure the point list and start {#配置点表并启动}
+## 2. Configure the point list and start {#configure-the-point-list-and-start}
 
 Under **Data Ingestion**, click **Create New Task**, select KingHistorian, and enter the name, target database, and agent. Under **Connection Configuration**, enter the source service address and actual port. Under **Authentication**, enter the source username and password, then click **Check Connectivity**. The actual Windows reading host must access the address. Do not skip this check because the browser can access the server.
 
@@ -54,7 +54,7 @@ Under **Data Ingestion**, click **Create New Task**, select KingHistorian, and e
 
 Generate and review the CSV from the actual source. Do not replace it with another site's point list. Do not map all points to one numeric type before the target structure is known.
 
-### 2.1 Review the downloaded point list {#审核下载的点表}
+### 2.1 Review the downloaded point list {#review-the-downloaded-point-list}
 
 In **Download Data Points**, select the point group, points, and tags in order. After saving the CSV, check the following. This file defines point-to-table mapping; it is not a historical data file to import.
 
@@ -71,7 +71,7 @@ Point group and name filters do not guarantee the read scope. When no specific g
 | `quality_col` | Quality column. Check against the downloaded template and actual configuration. Do not treat source quality codes as scaled business values. |
 | `ts_col` / `request_ts_col` / `received_ts_col` | Columns for source time, request time, and receive time. If multiple time columns exist, the leftmost is the primary key. Explicitly identify the nonempty primary-key source. |
 | `ts_transform` / `request_ts_transform` / `received_ts_transform` | Corresponding time transformations. After changes, check units, time zones, and overwrites of identical primary keys. |
-| `tag::类型::名称` | Multiple tag columns are allowed. Types, names, and per-point values must match the target model. |
+| `tag::type::name` | Multiple tag columns are allowed. Types, names, and per-point values must match the target model. |
 
 The point list uses `enabled`, not `enable`. The figure's help still shows the old spelling; retain the actual downloaded template's column name. The figure also describes `type` as optional with the source type as default, but production startup requires a valid `type` for every point and reports `missing value_type` when it is absent. Successful CSV parsing does not mean startup validation passed. For time column order, CSV quoting, and tag column syntax, see [OPC UA point mapping CSV](opc-ua/02-point-mapping.md). However, point identifiers must use this source's `tag_name`; do not copy the UA point-name column.
 
@@ -81,7 +81,7 @@ The empty template puts `request_ts_col` before `ts_col`, while the downloaded p
 
 :::
 
-## 3. Parameters {#参数说明}
+## 3. Parameters {#parameters}
 
 The historical query window specifies a read range. The out-of-order setting specifies how far each window looks back. The query interval specifies the wait between windows. The real-time minimum interval is a subscription setting, not a historical window length. Increasing lookback may add repeated reads; reducing waits may increase source load. Adjust these only after establishing a baseline with a small-scope test.
 
@@ -107,7 +107,7 @@ Configure connection timeout, query failure retries, and inter-window waits sepa
 
 Before uploading a modified point list, retain a copy of the original configuration. Check for accidentally removed point rows, changed table names, or `enabled` set to 0. Verify in an independent target first, then apply to the original task through the maintenance process. Stopping a task does not itself delete target data.
 
-### 3.1 Check advanced options before submission {#提交前检查高级选项}
+### 3.1 Check advanced options before submission {#check-advanced-options-before-submission}
 
 ![KingHistorian logging, concurrency, batches, raw data, and health settings](../../assets/kinghistorian-advanced-v34312.webp)
 
@@ -115,7 +115,7 @@ The new form initially sets log level to `info`, concurrency to `0`, batch size 
 
 After clicking **Submit**, return to the list, find the original task, and confirm it has started. If source connection, point list, or target writes fail, use logs to locate the affected stage. Do not repeatedly create tasks instead of fixing the issue. Retain the saved CSV and actual table names together for verification in the next section and later maintenance.
 
-## 4. Verification {#验收}
+## 4. Verification {#verification}
 
 In the taosExplorer Data Browser or taos CLI, query the actual child tables and columns in the CSV. In historical mode, compare the same point, time window, and read criteria. In real-time mode, ask the administrator to generate a new test value and compare its time and value.
 
@@ -127,7 +127,7 @@ Retain at least three groups of evidence for verification:
 
 Historical source comparisons must use query criteria consistent with what the vendor SDK actually returns. Do not directly apply AVEVA `full` retrieval or assume that all client curve displays show original change points. Current historical requests set a limit of 86400000 records, with no guarantee of automatic pagination beyond that limit. For dense or large-range data, reduce the window first and compare source/target details. Task completion does not replace completeness verification.
 
-## 5. Troubleshooting {#故障排查}
+## 5. Troubleshooting {#troubleshooting}
 
 | Symptom | Checks |
 | --- | --- |
@@ -140,7 +140,7 @@ Historical source comparisons must use query criteria consistent with what the v
 
 For other task, write, and runtime issues, see [Troubleshooting by symptom](../../08-operations/06-troubleshooting.md).
 
-## 6. Stopping, recovery, and limitations {#停止恢复与限制}
+## 6. Stopping, recovery, and limitations {#stopping-recovery-and-limitations}
 
 1. Before stopping, save the original task, CSV, mode, start/end times, lookback configuration, and last verified source time. Pausing a task differs from setting point list `enabled` to 0. Do not disable points as a way to stop collection.
 2. After recovering the original task, check logs and actual data. The parameters on this page alone do not make historical reads resume automatically from the last successful window. Rerunning may reread the original range. If a smaller backfill range is needed, confirm the gap with the source administrator first, then verify it in an independent target.

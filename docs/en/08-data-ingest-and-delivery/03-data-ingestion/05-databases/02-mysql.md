@@ -19,7 +19,7 @@ Entry point: taosExplorer → Data In → Create New Task → MySQL. Prepare the
 
 The actual reading host is taosX or the selected taosX-Agent host and needs permission to read the source table. An authorized TDengine TSDB administrator prepares the target.
 
-## 1. Prerequisites and Test Objects {#前置条件与测试对象}
+## 1. Prerequisites and Test Objects {#prerequisites-and-test-objects}
 
 Ask the source administrator for the host, port, database, and read-only account. Confirm that test table `readings` has columns `ts`, `device`, and `temperature`, with queryable records in a one-minute window. Replace the names below if they differ. Also confirm the time type and time zone of `ts`, the character set, and server TLS requirements.
 
@@ -30,7 +30,7 @@ Ask the source administrator for the host, port, database, and read-only account
 | TLS material | Prepare a CA according to source policy, and a client certificate and private key if required. The identity running the actual reading service must be able to read these files. |
 | Target and window | Obtain target write permissions from the administrator. Record source column types, the committed test range, and representative values in the same window. |
 
-### 1.1 Optional Source Sample {#可选的源端样本}
+### 1.1 Optional Source Sample {#optional-source-sample}
 
 Skip this step if a test table with known data already exists. For a separate exercise, ask the MySQL administrator to run the following SQL in an approved test database. If a table with the same name exists, use another name; do not overwrite it.
 
@@ -51,7 +51,7 @@ ORDER BY ts;
 
 Expect two rows, with temperatures `23.5` and `24.5` in order. The `25.5` at the end boundary is outside the window. This example treats these dates without time zones as UTC; use the same convention for task time selection and mapping. If an existing source table uses another time zone, ask the source administrator to confirm the conversion first. If the dates fall outside target retention, adjust the source samples, task window, and verification conditions together. The source table below is `taosx_mysql_readings`; when using an existing table, replace its name consistently in configuration and queries.
 
-### 1.2 Prepare the Target Schema {#准备目标结构}
+### 1.2 Prepare the Target Schema {#prepare-the-target-schema}
 
 An authorized TDengine TSDB administrator creates separate target objects in taosExplorer's Data Browser or the taos CLI. Use different names if objects with these names already exist:
 
@@ -61,9 +61,9 @@ CREATE STABLE mysql_demo.temperatures (ts TIMESTAMP, temperature DOUBLE)
 TAGS (device VARCHAR(32));
 ```
 
-## 2. Configure and Start {#配置与启动}
+## 2. Configure and Start {#configure-and-start}
 
-### 2.1 Create a Task and Enter Basic Information {#创建任务并填写基本信息}
+### 2.1 Create a Task and Enter Basic Information {#create-a-task-and-enter-basic-information}
 
 Log in to taosExplorer for the target cluster, open **Data In**, and click **Create New Task**. Enter `quickstart_mysql` as the task name, select **MySQL** for **Data Source Type**, and select `mysql_demo` for **Target Database**.
 
@@ -71,7 +71,7 @@ Log in to taosExplorer for the target cluster, open **Data In**, and click **Cre
 
 For direct reads, leave the agent unselected. For proxy reads, select an online taosX-Agent that can access the source MySQL instance. If a new agent is needed, complete [Agent Deployment and Maintenance](../../07-deployment-and-security/03-agent-deployment.md) first. Do not assume an unconfigured agent can already read the source. If the target database is missing from the list, check the connected cluster, whether the database exists, and account permissions.
 
-### 2.2 Enter Connection and Authentication Details {#填写连接与认证}
+### 2.2 Enter Connection and Authentication Details {#enter-connection-and-authentication-details}
 
 Under **Connection Configuration**, enter the MySQL **Server Address**, **Server Port**, and **Database**. This database is the MySQL database containing the source table, not target `mysql_demo`, unless the source database actually has that name. The address must be accessible from the actual reading host. The displayed `127.0.0.1` applies only when source MySQL and the reading process are in the same runtime environment.
 
@@ -85,7 +85,7 @@ Under **Connection Options**, check the character set, SQL modes, and SSL mode, 
 
 ![MySQL character set, SQL mode switches, and SSL mode](../../assets/mysql-options-v34312.webp)
 
-### 2.3 Set SQL and the Time Window {#设置-sql-与时间窗口}
+### 2.3 Set SQL and the Time Window {#set-sql-and-the-time-window}
 
 Under **SQL Query**, leave **Subtable Fields** empty for the first exercise. Enter this **SQL Template**:
 
@@ -104,7 +104,7 @@ The SQL template is a single-line input. The following image shows the end of th
 
 When there are many devices and they need separate reads, set **Subtable Fields** to `SELECT DISTINCT device FROM taosx_mysql_readings;` and add `AND ${device}` after the SQL template's time conditions. This placeholder expands to a complete equality condition; do not write `device=${device}`. For multi-field grouping, date placeholders, and late data handling, see [Common Relational Database Rules](01-relational-rules.md).
 
-### 2.4 Retrieve Samples and Configure Mapping {#获取样例并配置映射}
+### 2.4 Retrieve Samples and Configure Mapping {#retrieve-samples-and-configure-mapping}
 
 1. Expand **Data Mapping** and click **Retrieve from Server**. The initial sample limit is `5` rows and the request timeout is `30` seconds. These control only the sample request; they do not mean the production task has run or the window is complete.
 2. Under **Recognized Columns**, confirm `ts`, `device`, and `temperature`, and check time values, numeric types, and nulls. If no sample is returned, query the same window in the MySQL client first. Do not use fabricated samples to hide a failed source query.
@@ -127,11 +127,11 @@ After clicking **Preview** in the actual task, compare the child table name, tim
 
 </details>
 
-### 2.5 Submit and Confirm Task Status {#提交并确认任务状态}
+### 2.5 Submit and Confirm Task Status {#submit-and-confirm-task-status}
 
 Check advanced options and error policies using section 3, then click **Submit** and find `quickstart_mysql` in the task list. Confirm that it has started. If not, start the original task rather than creating a duplicate. Check the status and activity description, retaining specific errors. Even when the list shows running or completed, verify target ingestion using section 4.
 
-## 3. Connection Options to Confirm {#必须确认的连接选项}
+## 3. Connection Options to Confirm {#connection-options-to-confirm}
 
 | UI item | How to configure |
 | --- | --- |
@@ -148,13 +148,13 @@ The direct source DSN's `ssl_mode` also supports `VERIFY_CA` and `VERIFY_IDENTIT
 
 For Doris, confirm the protocol and supported versions with the source administrator, disable both SQL mode options above, and verify a small scope. Disabling them only avoids actively requesting added modes; source-side checks are still required. Do not change the production service's global SQL modes for this purpose.
 
-Task `time_zone` also sets the MySQL session time zone: `TIMESTAMP` comparisons use absolute instants, while `DATETIME` comparisons use wall-clock time in the task time zone. Both datetime placeholder pairs generate the same `STR_TO_DATE` expression to second precision; do not add quotes. For the task time zone source, MySQL version-specific offset ranges, and read-value handling, see [Time and Time Zone](01-relational-rules.md#time-and-time-zone). Query Interval only divides windows. For approximately once-per-second checks, the delay watermark, and minimum real-time windows, see [Query Interval and Delay](01-relational-rules.md#查询间隔与延迟).
+Task `time_zone` also sets the MySQL session time zone: `TIMESTAMP` comparisons use absolute instants, while `DATETIME` comparisons use wall-clock time in the task time zone. Both datetime placeholder pairs generate the same `STR_TO_DATE` expression to second precision; do not add quotes. For the task time zone source, MySQL version-specific offset ranges, and read-value handling, see [Time and Time Zone](01-relational-rules.md#time-and-time-zone). Query Interval only divides windows. For approximately once-per-second checks, the delay watermark, and minimum real-time windows, see [Query Interval and Delay](01-relational-rules.md#query-interval-and-delay).
 
 For direct source DSN configuration, check types, defaults, units, and URL encoding in [MySQL Read Parameters](../../09-reference/03-dsn-and-parameters.md#mysql-read-options). Do not treat UI labels as parameter names.
 
 The MySQL UI initially sets **Query Interval** to 1 day and **Delay** to 0 seconds. This example changes the interval to 1 hour and uses explicit start and end times to limit the exercise to one minute. **Minimum Real-Time Sync Window** initially is 10 seconds. It controls windows in the continuous phase, not the sleep duration of each task; it is not Oracle scheduling. The initial sample limit is 5 rows and the request timeout is 30 seconds. Retrieving samples does not mean the entire query window is synchronized.
 
-### 3.1 Advanced Options {#高级选项}
+### 3.1 Advanced Options {#advanced-options}
 
 Expand **Advanced Options**. **Maximum Read Concurrency** controls simultaneous source reads, while **Batch Size** controls batches passed to the downstream write pipeline. Neither is the query time window. Establish a baseline using one device and one bounded window, then adjust one setting at a time based on source load, task duration, and target writes. Do not begin a whole-database migration at maximum settings.
 
@@ -162,7 +162,7 @@ Expand **Advanced Options**. **Maximum Read Concurrency** controls simultaneous 
 
 The new-task form initially sets maximum read concurrency to `0` and batch size to `10000`. Also record the health-check window, write queue, and error threshold. The threshold is not an allowable number of lost rows. For direct DSN defaults, zero values, and scope, see [Advanced Query Source Parameters](../../09-reference/03-dsn-and-parameters.md#shared-query-options); initial form values are not direct DSN defaults. See [Tuning and Resource Control](../../08-operations/05-tuning-and-resources.md) for tuning, and [Health Checks and No-Data Diagnosis](../../08-operations/02-health-and-no-data.md) for health fields.
 
-### 3.2 Write Error Policy {#写入异常策略}
+### 3.2 Write Error Policy {#write-error-policy}
 
 :::warning
 
@@ -176,7 +176,7 @@ After previewing mappings and before submitting the task, expand **Error Handlin
 
 For archive queries and file extraction, see [Logs and Performance](../../08-operations/03-logs-and-performance.md). For affected scope and backfill, see [Write Errors and Invalid Data](../03-processing-and-modeling/05-write-errors.md).
 
-## 4. Verification {#验收}
+## 4. Verification {#verification}
 
 Record one source device and time window, then query the actual child table in taosExplorer's Data Browser or the taos CLI. For example, device `d001` corresponds to:
 
@@ -189,7 +189,7 @@ The first exercise with a separate empty target should return two rows, with tem
 
 <Link id="exact-types-example" />
 
-### 4.1 Separate Exact Decimal and Date Example {#精确小数与日期的独立示例}
+### 4.1 Separate Exact Decimal and Date Example {#separate-exact-decimal-and-date-example}
 
 This example is separate from the temperature exercise and uses approved, dedicated MySQL and TDengine test databases. It verifies decimals, dates, microsecond times, and nulls without changing the temperature task.
 
@@ -263,9 +263,9 @@ FROM mysql_exact_demo.t_d001;
 
 Expect `3` total rows and `2` non-null amounts. Amounts in the first and second rows must exactly equal `12345678901234567890.1234567890` and `-0.0000000001`; the third remains null. Timestamp fractions are `.123456`, `.223456`, and `.323456` in order. If the client displays scientific notation or limits displayed digits, retain raw query results that have not been parsed as floating-point before comparing. Do not pass verification based on displayed approximations.
 
-In a separate isolated preview, also test inputs exceeding target precision, excessive fractional digits, and invalid characters. Check actual errors and the selected error actions; these inputs are not part of the three normal samples above. If existing target columns differ from the task's specified types, resolve the model mismatch first rather than relying on automatic column expansion or rerun overwrites. For read representations and date differences in other relational databases, see [Fixed-Point and Date Rules](01-relational-rules.md#定点数与日期的读出和目标类型).
+In a separate isolated preview, also test inputs exceeding target precision, excessive fractional digits, and invalid characters. Check actual errors and the selected error actions; these inputs are not part of the three normal samples above. If existing target columns differ from the task's specified types, resolve the model mismatch first rather than relying on automatic column expansion or rerun overwrites. For read representations and date differences in other relational databases, see [Fixed-Point and Date Rules](01-relational-rules.md#fixed-point-and-date-read-representations-and-target-types).
 
-## 5. Troubleshooting {#故障排查}
+## 5. Troubleshooting {#troubleshooting}
 
 | Symptom | Checks |
 | --- | --- |
@@ -276,6 +276,6 @@ In a separate isolated preview, also test inputs exceeding target precision, exc
 
 For other task, write, and runtime issues, see [Troubleshooting by Symptom](../../08-operations/06-troubleshooting.md).
 
-## 6. Stop, Resume, and Limitations {#停止恢复与限制}
+## 6. Stop, Resume, and Limitations {#stop-resume-and-limitations}
 
 Stop the original task and retain its state. After resuming, check unfinished windows. This query path does not guarantee capture of changes to old data that the cursor has already passed, and it does not automatically migrate MySQL indexes, triggers, or user permissions. Verify original business queries separately before switching data sources.

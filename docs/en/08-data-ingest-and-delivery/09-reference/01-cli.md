@@ -17,7 +17,7 @@ Options belong to the command parser; DSN query parameters belong to a particula
 
 The following command examples use Linux Bash syntax, with backslashes for multiline continuation. PowerShell does not support backslash continuation. Combine the command into one line or use backticks for continuation, and invoke `taosx` from its installation location.
 
-## 1. View the Version and Online Help {#查看版本与在线帮助信息}
+## 1. View the Version and Online Help {#view-the-version-and-online-help}
 
 These commands only read version and help information. They do not start tasks or services.
 
@@ -35,7 +35,7 @@ taosx help run
 
 `help` is the help entry point. `taosx help run` displays help for `run` without starting an ingestion task. The same form works for other subcommands. `<FILES>` in command help and `INPUT_FILE` below both represent archive input paths to replace; filenames do not have to use these words.
 
-For example, if a Parquet import omits the timestamp column required by the model, processing errors and downstream failure acknowledgments may occur while the command still returns 0. Automated verification must check both error logs and data in the target window, not just the exit code. For an example, see [Parquet troubleshooting](../03-data-ingestion/07-files/03-parquet.md#故障排查).
+For example, if a Parquet import omits the timestamp column required by the model, processing errors and downstream failure acknowledgments may occur while the command still returns 0. Automated verification must check both error logs and data in the target window, not just the exit code. For an example, see [Parquet troubleshooting](../03-data-ingestion/07-files/03-parquet.md#troubleshooting).
 
 <Link id="cli-run" />
 
@@ -44,14 +44,14 @@ For example, if a Parquet import omits the timestamp column required by the mode
 `run` executes a data task in command-line mode, reading, processing, and writing data according to the source and target DSNs. The task ends when the command exits.
 
 ```text
-taosx [全局选项] run --from FROM_DSN --to TO_DSN [--parser PARSER] [--transform ACTION ...]
+taosx [global options] run --from FROM_DSN --to TO_DSN [--parser PARSER] [--transform ACTION ...]
 ```
 
 | Option | Type and requirement | Purpose |
 | --- | --- | --- |
 | `-f`, `--from` | DSN, required | Source; query parameters are interpreted by source type |
 | `-t`, `--to` | DSN, required | Target; file targets are written on the execution host |
-| `-p`, `--parser` | Parsing definition, optional | Use JSON or `@文件` as described in [Parsing (JSON, Regex, UDT)](../03-data-ingestion/03-processing-and-modeling/02-parsing.md); not all structured migration paths use it |
+| `-p`, `--parser` | Parsing definition, optional | Use JSON or `@file` as described in [Parsing (JSON, Regex, UDT)](../03-data-ingestion/03-processing-and-modeling/02-parsing.md); not all structured migration paths use it |
 | `-T`, `--transform` | Transformation action, repeatable | For renaming, adding tags, and other actions, see [Object Selection and Renaming](../04-migration-and-sync/03-object-selection-and-renaming.md); arbitrary UI transformation JSON cannot be entered directly |
 
 The minimum parameter combination is `-f/-t`. For a runnable scoped migration example and time boundaries, see [Migrate a Time Range with the CLI](../02-quick-start/04-cli-migration.md). For backup and restore, see [Data Backup and Restoration](../../12-operations-and-tooling/02-operations/10-backup.md) in the operations guide. A `taosx run` task runs in the current process; starting the command does not automatically register it as a background task managed by Explorer.
@@ -120,7 +120,7 @@ taosx -v run \
 
 This changes only child table names; it does not append a suffix to supertable names. Check the transformed names for conflicts first, then verify the actual child tables and data in the target database. For other renaming methods, see [Object Selection and Renaming](../04-migration-and-sync/03-object-selection-and-renaming.md).
 
-### 2.1 Resume with `--task-id` (Unverified) {#--task-id-断点续传未验证}
+### 2.1 Resume with `--task-id` (Unverified) {#resume-with-task-id-unverified}
 
 Older material describes a resume method for standalone `taosx run` executions, based on reusing task state with the same `--task-id`. The current version retains this hidden parameter, but this path has not completed end-to-end verification and cannot be treated as a production resume guarantee. Test only against an isolated target:
 
@@ -144,15 +144,15 @@ taosx run \
 `serve` starts the taosX process in service mode, reads the configuration file, and uses the options in this section to set runtime parameters such as listening addresses, TLS, and request timeouts.
 
 ```text
-taosx [全局选项] serve [服务选项]
+taosx [global options] serve [service options]
 ```
 
 Start production services through the existing service manager. Do not run this example while an existing service is running. For an isolated foreground check, use `taosx -c /path/to/taosx.toml serve`, but first confirm approval for startup, addresses, and directories to avoid conflicts with existing instances.
 
 | Option | Value | Purpose and limits |
 | --- | --- | --- |
-| `-l`, `--listen` | `地址:端口` | HTTP API listener, default `0.0.0.0:6050`; restrict accessible sources |
-| `-g`, `--grpc` | `地址:端口` | gRPC listener, default `0.0.0.0:6055`; not an advertised URL |
+| `-l`, `--listen` | `address:port` | HTTP API listener, default `0.0.0.0:6050`; restrict accessible sources |
+| `-g`, `--grpc` | `address:port` | gRPC listener, default `0.0.0.0:6055`; not an advertised URL |
 | `--ssl-cert`, `--ssl-key`, `--ssl-ca` | File paths | HTTP TLS certificate, private key, and CA; prepare them as a set |
 | `--grpc-ssl-cert`, `--grpc-ssl-key`, `--grpc-ssl-ca` | File paths | Separate gRPC TLS configuration; the HTTP configuration can be reused if no separate certificates are specified |
 | `--request-timeout` | Integer seconds, default 30 | Applies to interfaces that use this timeout setting, not data processing for all tasks |
@@ -194,9 +194,9 @@ taosx serve \
 Only the following three input/output combinations are accepted:
 
 ```text
-taosx privileges -f SOURCE_DSN -t TARGET_DSN [范围选项]
-taosx privileges -f SOURCE_DSN -o EXPORT_FILE [范围选项]
-taosx privileges -i EXPORT_FILE -t TARGET_DSN [范围选项]
+taosx privileges -f SOURCE_DSN -t TARGET_DSN [scope options]
+taosx privileges -f SOURCE_DSN -o EXPORT_FILE [scope options]
+taosx privileges -i EXPORT_FILE -t TARGET_DSN [scope options]
 ```
 
 | Option | Meaning |
@@ -284,11 +284,11 @@ taosx archive \
   '/data/taosx-inspect/tasks-123-archive'
 ```
 
-Replace the example paths with controlled copies on the execution host. When multiple inputs are used with `-o`, each input is extracted to its own subdirectory. Do not pass two output directories to `-o`. Use a newly created empty output directory to avoid mixing in previous results. Check extracted files, warnings, and the exit result. This command does not restore data to a database, and readable fragments from damaged files do not guarantee completeness. For complete Windows/Linux procedures, see [Inspect Error Archives](../08-operations/03-logs-and-performance.md#查看异常归档).
+Replace the example paths with controlled copies on the execution host. When multiple inputs are used with `-o`, each input is extracted to its own subdirectory. Do not pass two output directories to `-o`. Use a newly created empty output directory to avoid mixing in previous results. Check extracted files, warnings, and the exit result. This command does not restore data to a database, and readable fragments from damaged files do not guarantee completeness. For complete Windows/Linux procedures, see [Inspect Error Archives](../08-operations/03-logs-and-performance.md#inspect-error-archives).
 
 <Link id="cli-global" />
 
-## 6. Global Options {#全局选项}
+## 6. Global Options {#global-options}
 
 Global options apply to this process and the tasks it starts, not to an already running service instance. Position affects parsing. Place all options in the following table before the subcommand, for example `taosx -c /etc/taos/taosx.toml --monitor-fqdn keeper-host run ...`. Not every option can follow a subcommand; consult help for the relevant position.
 
@@ -325,9 +325,9 @@ Global options apply to this process and the tasks it starts, not to an already 
 
 For configuration keys, environment variables, and precedence, see [Configuration Files](02-configuration.md). For resource units, platforms, and verification, see [Tuning and Resource Control](../08-operations/05-tuning-and-resources.md). Source DSN parameters such as `workers` and `batch_size` belong to the relevant connector and cannot be replaced with `--jobs` or arbitrary global options.
 
-### 6.1 Boolean Options and Values {#布尔选项与取值方式}
+### 6.1 Boolean Options and Values {#boolean-options-and-values}
 
-Boolean options cannot always be used alone. Check `<值>` or `[<值>]` in help to determine whether a value is required. `<值>` requires a value immediately after the option; `[<值>]` makes the value optional. When setting a value explicitly, prefer `--选项=值` to avoid interpreting the following subcommand as the option value.
+Boolean options cannot always be used alone. Check `<value>` or `[<value>]` in help to determine whether a value is required. `<value>` requires a value immediately after the option; `[<value>]` makes the value optional. When setting a value explicitly, prefer `--option=value` to avoid interpreting the following subcommand as the option value.
 
 | Type and example | Correct interpretation |
 | --- | --- |
@@ -341,7 +341,7 @@ These are syntax illustrations only. Do not use them to start another instance w
 
 <Link id="cli-positionals" />
 
-## 7. Positional Arguments in Help {#帮助中的位置参数}
+## 7. Positional Arguments in Help {#positional-arguments-in-help}
 
 Main-command help also shows the following three positional arguments. They have no `--` and are parsed in order. There are no corresponding `--telemetry.server` or `--max-activities-per-entity` options. Appending numbers or hostnames to routine ingestion commands to try to configure them is not recommended.
 
