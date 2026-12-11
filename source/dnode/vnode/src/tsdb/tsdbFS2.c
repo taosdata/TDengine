@@ -704,6 +704,17 @@ static int32_t edit_fs(STFileSystem *fs, const TFileOpArray *opArray, EFEditT et
 
     if (fid != op->fid) {
       fid = op->fid;
+
+      // Bump the fileset layout version unconditionally, regardless of etype.
+      // Unlike lastCommit/lastCompact/lastMigrate/lastRollup (which are only
+      // meaningful for specific edit types), lastEdit must advance on *every*
+      // edit that can change the fileset's file/level layout (including
+      // TSDB_FEDIT_MERGE), so that layout-keyed caches (e.g. the STT statis
+      // cache in tsdbMergeTree.c) can detect staleness without needing to
+      // special-case each EFEditT value. Guard against same-millisecond edits
+      // to keep the version strictly monotonic.
+      fset->lastEdit = TMAX(now, fset->lastEdit + 1);
+
       if (etype == TSDB_FEDIT_COMMIT) {
         fset->lastCommit = now;
       } else if (etype == TSDB_FEDIT_COMPACT) {

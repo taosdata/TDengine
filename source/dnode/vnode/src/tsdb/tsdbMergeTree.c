@@ -31,7 +31,9 @@ typedef struct SSttStatisCacheKey {
 } SSttStatisCacheKey;
 
 typedef struct SSttStatisCacheValue {
-  int64_t commitTs;
+  int64_t commitTs;          // snapshot of fset->lastEdit at write time (P0 version check)
+  int32_t numOfLevels;       // snapshot of the number of stt levels at write time (P1 layout check)
+  SArray *pFileCntPerLvl;    // SArray<int32_t>: file count per level at write time (P1 layout check)
   SArray *pLevel;  // SArray<SArray<SSttTableRowsInfo>>
 } SSttStatisCacheValue;
 
@@ -1135,15 +1137,47 @@ int32_t tMergeTreeOpen2(SMergeTree *pMTree, SMergeTreeConf *pConf, SSttDataInfoF
   if (pConf->cacheStatis && !statsRetained) {
     int32_t ret = getStatisInfoFromCache(statisCacheInfo.pStatisFileCache, &key, &pValue, &pHandle, pConf->idstr);
     if (ret == TSDB_CODE_SUCCESS) {  // use cached statis info
-      if (pValue->commitTs == pFset->lastCommit) {
+      // P0: the cached snapshot's version must match the fileset's current
+      // layout version. lastEdit advances on *every* edit that can change
+      // the fileset's level/file layout (commit/merge/compact/ssmigrate/
+      // rollup), unlike lastCommit which only reflects memtable flushes.
+      bool versionMatch = (pValue->commitTs == pFset->lastEdit);
+
+      // P1: even when the version matches, defensively re-validate the
+      // cached snapshot's shape (level count and per-level file count)
+      // against the fileset actually being read. This is a pure in-memory,
+      // O(numOfLevels) check -- it guards against any future edit path that
+      // forgets to bump lastEdit, so a layout mismatch is always treated as
+      // a cache miss (reload from disk) rather than silently indexing into
+      // a stale snapshot or aborting with an error.
+      bool layoutMatch = versionMatch && (pValue->numOfLevels == numOfLevels);
+      if (layoutMatch) {
+        for (int32_t j = 0; j < numOfLevels; ++j) {
+          SSttLvl *pSttLevel = ((STFileSet *)pConf->pCurrentFileset)->lvlArr->data[j];
+          int32_t  cachedCnt = *(int32_t *)taosArrayGet(pValue->pFileCntPerLvl, j);
+          if (cachedCnt != TARRAY2_SIZE(pSttLevel->fobjArr)) {
+            layoutMatch = false;
+            break;
+          }
+        }
+      }
+
+      if (layoutMatch) {
         loadStatisFromDisk = false;
       } else {  // release the handle ref, and then remove it from lru cache
         int64_t ts = pValue->commitTs;
         clearStatisInfoCache(statisCacheInfo.pStatisFileCache, &key, &pHandle);
-        tsdbInfo(
-            "cache expired since new commit occurs, remove the cache and load from disk, vgId:%d, fid:%d, suid:%" PRId64
-            ", commitTs:%" PRId64 ", new commitTs:%" PRId64,
-            key.vgId, key.fid, key.suid, ts, pFset->lastCommit);
+        if (!versionMatch) {
+          tsdbInfo(
+              "cache expired since new edit occurs, remove the cache and load from disk, vgId:%d, fid:%d, suid:%" PRId64
+              ", editTs:%" PRId64 ", new editTs:%" PRId64,
+              key.vgId, key.fid, key.suid, ts, pFset->lastEdit);
+        } else {
+          tsdbInfo(
+              "cache layout mismatch despite matching version, remove the cache and load from disk, vgId:%d, "
+              "fid:%d, suid:%" PRId64 ", editTs:%" PRId64,
+              key.vgId, key.fid, key.suid, ts);
+        }
       }
     }
   }
@@ -1184,10 +1218,30 @@ int32_t tMergeTreeOpen2(SMergeTree *pMTree, SMergeTreeConf *pConf, SSttDataInfoF
 
       pIter->pBlockLoadInfo = pLoadInfo;
 
+      // Per-file fallback flag: normally mirrors the outer loadStatisFromDisk
+      // decision, but can be forced to true below for this single file if
+      // the cached snapshot turns out not to cover this (level, file) index.
+      bool loadStatisForFile = loadStatisFromDisk;
+
       if (!loadStatisFromDisk && !pLoadInfo->statisLoaded) {
         code = getSttTableRowsInfo(pValue, pConf->pCurRowKey->numOfPKs, j, i, &pLoadInfo->info);
-        if (code != TSDB_CODE_SUCCESS) goto _end;
-        pLoadInfo->statisLoaded = true;
+        if (code == TSDB_CODE_NOT_FOUND) {
+          // Defense-in-depth bottom rung: even though the P0 (version) and P1
+          // (layout shape) checks above passed, this specific (level, file)
+          // index was not present in the cached snapshot -- e.g. a future
+          // edit path that changed the fileset layout without going through
+          // edit_fs()/bumping lastEdit. Do not treat this as a fatal error:
+          // fall back to loading just this file's statistics from disk, the
+          // same way an outright cache miss would.
+          tsdbDebug("stt statis cache miss for level:%d file:%d despite layout check, reload from disk, %s", j, i,
+                    pMTree->idStr);
+          code = TSDB_CODE_SUCCESS;
+          loadStatisForFile = true;
+        } else if (code != TSDB_CODE_SUCCESS) {
+          goto _end;
+        } else {
+          pLoadInfo->statisLoaded = true;
+        }
       }
 
       memset(pIter, 0, sizeof(SLDataIter));
@@ -1197,7 +1251,7 @@ int32_t tMergeTreeOpen2(SMergeTree *pMTree, SMergeTreeConf *pConf, SSttDataInfoF
       int64_t      cid = pSttLevel->fobjArr->data[i]->f->cid;
 
       code = tLDataIterOpen2(pIter, pSttFileReader, cid, pMTree->backward, pConf, pLoadInfo, &range, &numOfRows,
-                             pMTree->idStr, loadStatisFromDisk);
+                             pMTree->idStr, loadStatisForFile);
       if (code != TSDB_CODE_SUCCESS) {
         goto _end;
       }
@@ -1382,7 +1436,13 @@ int32_t buildSttTableRowsInfoKV(SMergeTreeConf *pConf, int32_t vgId, SSttStatisC
   pKey->suid = pConf->suid;
   pKey->vgId = vgId;
   pKey->fid = pFset->fid;
-  (*pValue)->commitTs = pFset->lastCommit;
+  (*pValue)->commitTs = pFset->lastEdit;
+  (*pValue)->numOfLevels = numOfLevels;
+  (*pValue)->pFileCntPerLvl = taosArrayInit(numOfLevels, sizeof(int32_t));
+  if ((*pValue)->pFileCntPerLvl == NULL) {
+    code = terrno;
+    goto _exit;
+  }
   (*pValue)->pLevel = taosArrayInit(numOfLevels, POINTER_BYTES);
   if ((*pValue)->pLevel == NULL) {
     code = terrno;
@@ -1391,7 +1451,12 @@ int32_t buildSttTableRowsInfoKV(SMergeTreeConf *pConf, int32_t vgId, SSttStatisC
   for (int32_t j = 0; j < numOfLevels; ++j) {
     SSttLvl *level = pFset->lvlArr->data[j];
     SArray  *list = taosArrayGetP(pConf->pSttFileBlockIterArray, j);
-    SArray  *infos = taosArrayInit(TARRAY2_SIZE(level->fobjArr), sizeof(SSttTableRowsInfo));
+    int32_t  fileCnt = TARRAY2_SIZE(level->fobjArr);
+    if (taosArrayPush((*pValue)->pFileCntPerLvl, &fileCnt) == NULL) {
+      code = terrno;
+      goto _exit;
+    }
+    SArray  *infos = taosArrayInit(fileCnt, sizeof(SSttTableRowsInfo));
     if (infos == NULL) {
       code = terrno;
       goto _exit;
@@ -1481,6 +1546,7 @@ void freeStatisFileItems(const void* key, size_t keyLen, void* value, void* ud) 
   }
 
   taosArrayDestroy(pVal->pLevel);
+  taosArrayDestroy(pVal->pFileCntPerLvl);
   taosMemoryFree(pVal);
 }
 
@@ -1582,31 +1648,40 @@ _exit:
   return code;
 }
 
+// Recoverable "not a fresh match for the current fileset layout" case: an
+// out-of-range level/file index means the cached statis snapshot was taken
+// for a different fileset layout than the one being queried now (e.g. a
+// concurrent STT merge changed the level/file count after this value was
+// cached). The caller must treat this as a cache miss and reload the
+// statistics from disk -- NOT as a fatal/programming error -- otherwise a
+// stream reader hitting a stale cache entry would abort with INVALID_PARA
+// and get its whole stream stopped by mnode.
 int32_t getSttTableRowsInfo(SSttStatisCacheValue *pValue, int32_t numOfPKs, int32_t levelIdx, int32_t fileIdx,
                             SSttTableRowsInfo *pRowInfo) {
   if (levelIdx >= taosArrayGetSize(pValue->pLevel)) {
-    return TSDB_CODE_INVALID_PARA;
+    return TSDB_CODE_NOT_FOUND;
   }
 
   SArray *pRowsInfoArr = *(SArray **)taosArrayGet(pValue->pLevel, levelIdx);
   if (pRowsInfoArr == NULL) {
-    return TSDB_CODE_INVALID_PARA;
+    return TSDB_CODE_NOT_FOUND;
   }
 
   if (fileIdx >= taosArrayGetSize(pRowsInfoArr)) {
-    return TSDB_CODE_INVALID_PARA;
+    return TSDB_CODE_NOT_FOUND;
   }
 
   void* p = (SSttTableRowsInfo *)taosArrayGet(pRowsInfoArr, fileIdx);
   if (p == NULL) {
-    return TSDB_CODE_INVALID_PARA;
+    return TSDB_CODE_NOT_FOUND;
   }
 
   return sttRowInfoDeepCopy(pRowInfo, p, numOfPKs);
 }
 
 int32_t getCacheValueSize(const SSttStatisCacheValue *pValue) {
-  int32_t size = sizeof(SSttStatisCacheValue) + sizeof(SArray);
+  int32_t size = sizeof(SSttStatisCacheValue) + sizeof(SArray) * 2;
+  size += sizeof(int32_t) * taosArrayGetSize(pValue->pFileCntPerLvl);
   for (int32_t i = 0; i < taosArrayGetSize(pValue->pLevel); ++i) {
     SArray *pRowsInfoArr = *(SArray **)taosArrayGet(pValue->pLevel, i);
     

@@ -297,6 +297,10 @@ int32_t tsdbTFileSetToJson(const STFileSet *fset, cJSON *json) {
     return TSDB_CODE_OUT_OF_MEMORY;
   }
 
+  if (cJSON_AddNumberToObject(json, "last edit", fset->lastEdit) == NULL) {
+    return TSDB_CODE_OUT_OF_MEMORY;
+  }
+
   return 0;
 }
 
@@ -382,6 +386,16 @@ int32_t tsdbJsonToTFileSet(STsdb *pTsdb, const cJSON *json, STFileSet **fset) {
     (*fset)->lastRollupLevel = item1->valuedouble;
   } else {
     (*fset)->lastRollupLevel = 0;
+  }
+
+  // may be absent in data persisted by an older version; 0 is treated as
+  // "version not yet established" and naturally triggers a one-time reload
+  // of any cache keyed by lastEdit (e.g. STT statis cache).
+  item1 = cJSON_GetObjectItem(json, "last edit");
+  if (cJSON_IsNumber(item1)) {
+    (*fset)->lastEdit = item1->valuedouble;
+  } else {
+    (*fset)->lastEdit = 0;
   }
 
   return 0;
@@ -531,6 +545,7 @@ int32_t tsdbTFileSetApplyEdit(STsdb *pTsdb, const STFileSet *fset1, STFileSet *f
   fset2->lastMigrate = fset1->lastMigrate;
   fset2->lastRollup = fset1->lastRollup;
   fset2->lastRollupLevel = fset1->lastRollupLevel;
+  fset2->lastEdit = fset1->lastEdit;
 
   return 0;
 }
@@ -595,6 +610,7 @@ int32_t tsdbTFileSetInitCopy(STsdb *pTsdb, const STFileSet *fset1, STFileSet **f
   (*fset)->lastMigrate = fset1->lastMigrate;
   (*fset)->lastRollup = fset1->lastRollup;
   (*fset)->lastRollupLevel = fset1->lastRollupLevel;
+  (*fset)->lastEdit = fset1->lastEdit;
 
   return 0;
 }
@@ -696,6 +712,7 @@ int32_t tsdbTFileSetInitRef(STsdb *pTsdb, const STFileSet *fset1, STFileSet **fs
   (*fset)->lastMigrate = fset1->lastMigrate;
   (*fset)->lastRollup = fset1->lastRollup;
   (*fset)->lastRollupLevel = fset1->lastRollupLevel;
+  (*fset)->lastEdit = fset1->lastEdit;
 
   return 0;
 }
