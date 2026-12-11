@@ -49,6 +49,7 @@ Entry point: taosExplorer → Data Ingestion → OPC UA → Point Set → Downlo
 | `value_transform` | Optional value expression before writing | For example, with value column `val`, use `val * 1.8 + 32` for temperature conversion. Check types and values before and after conversion first. |
 | `type` | Optional value-column type override; an empty value retains the source type | Affects expansion of `{type}`. A type override does not mean arbitrary data can be converted without loss. |
 | `quality_col` | Optional target column for quality codes | Without this header, no quality column is added. With the header but an empty row value, `quality` is used. An empty value does not mean Do not save. |
+| `quality_mode` | Optional; `opcua_quality_category_v1` converts status codes by quality category and requires `quality_col` | Without it, raw UA status codes are saved. The conversion mode preserves supported values returned by the server. |
 | `ts_col` | Target column name for the source timestamp | For example `ts`; corresponds to `original_ts`, not `origin_ts`. |
 | `request_ts_col` | Target column name for the request timestamp | For example `qts`; do not confuse it with source time. |
 | `received_ts_col` | Target column name for the receive timestamp | For example `rts`; reflects receive time, not device generation time. |
@@ -57,6 +58,12 @@ Entry point: taosExplorer → Data Ingestion → OPC UA → Point Set → Downlo
 | Other columns such as `No.` | Manual helper columns | Not used as target data columns; do not rely on them to determine the primary key or order. |
 
 Use the exact header spelling above. Do not change case arbitrarily or substitute synonyms. For example, `enable` is not `enabled`, and `Point_ID` is not `point_id`. Missing required headers cause failure, while misspelled optional headers may be treated only as helper columns. An upload without an error does not prove a setting took effect. After each template change, check every header again, then inspect actual structures and values.
+
+New OPC UA point tables use `BIGINT` for the quality column by default and store the complete 32-bit UA status code as a nonnegative integer. Existing tables are not altered automatically. An existing `INT` quality column can store Good and Uncertain codes but cannot store raw Bad codes above `2147483647`. Point the task to a `BIGINT` quality column, or set `quality_mode=opcua_quality_category_v1` to use category codes with an existing `INT` column. In raw mode, an incompatible existing type is reported when the write is attempted; task startup does not add an extra target-table scan for this check.
+
+`opcua_quality_category_v1` is specific to OPC UA: Good, including non-zero Good statuses, becomes `0`; Uncertain becomes `308`; Bad becomes `307`; and missing, invalid, or reserved statuses write both value and quality as `NULL`. A supported value returned with a valid quality category is preserved. The mode does not retain individual UA substatus codes or change historical data. It differs from the OPC DA `pi_compatible_v1` mode, which writes `NULL` for Bad and Uncertain values.
+
+To report Uncertain and Bad samples, also set `contains_bad=true`. `quality_mode` does not bypass quality filtering, read failures, or type checks. With the option disabled, only Good-severity Point values are retained. Even when a Bad value is stored, use its quality code when deciding whether it is suitable for calculations or alarms.
 
 Explicitly retain at least one nonempty time column. If none of the three time headers exists, the source-time column `ts` is used as a fallback. Do not expect the same fallback when a time header exists but the row value is empty. With multiple time headers, the leftmost determines the primary key, and every row must explicitly name that column. Do not unintentionally change the primary-key source by reordering headers.
 
