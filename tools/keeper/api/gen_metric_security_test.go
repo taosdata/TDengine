@@ -16,10 +16,13 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
@@ -181,4 +184,79 @@ func TestSlowSqlDetailBatch_SkipsInvalidRecords(t *testing.T) {
 	data, err = conn.Query(context.Background(), fmt.Sprintf("select request_id from %s.taos_slow_sql_detail where request_id=97541", gm.database), util.GetQidOwn(config.Conf.InstanceID))
 	assert.NoError(t, err)
 	assert.Equal(t, 0, len(data.Data))
+}
+
+// handleBatchMetrics turns the /general-metric body (and the extra_metrics part
+// of an /adapter_report body) into InfluxDB line protocol, and neither endpoint
+// takes credentials, so no request-controlled token may leave its own record: a
+// ts that is not a plain integer is dropped, and a stable name, tag name, tag
+// value or metric name carrying a record separator is escaped.
+func TestGeneralMetric_handleBatchMetrics_RecordsStaySingleLine(t *testing.T) {
+	var sent []string
+	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		body, err := io.ReadAll(req.Body)
+		assert.NoError(t, err)
+		sent = append(sent, string(body))
+		return &http.Response{
+			StatusCode: http.StatusNoContent,
+			Body:       io.NopCloser(bytes.NewBuffer(nil)),
+			Header:     make(http.Header),
+			Request:    req,
+		}, nil
+	})
+
+	gm := &GeneralMetric{
+		client:   &http.Client{Transport: rt},
+		username: "u",
+		password: "p",
+		url: &url.URL{
+			Scheme:   "http",
+			Host:     "example.com",
+			Path:     "/influxdb/v1/write",
+			RawQuery: "db=test&precision=ms&table_name_key=" + STABLE_NAME_KEY,
+		},
+	}
+
+	// one whole line protocol record of the sender's choosing
+	const evil = "evil,priv_stn=pwned f=1f64 1700000000000"
+
+	batch := func(ts, stbName, tagName, tagValue, metricName string) []StableArrayInfo {
+		return []StableArrayInfo{{
+			Ts: ts,
+			Tables: []StableInfo{{
+				Name: stbName,
+				MetricGroups: []MetricGroup{{
+					Tags:    []Tag{{Name: tagName, Value: tagValue}},
+					Metrics: []Metric{{Name: metricName, Value: 1}},
+				}},
+			}},
+		}}
+	}
+
+	oneRecord := func(what string, request []StableArrayInfo) {
+		sent = nil
+		assert.NoError(t, gm.handleBatchMetrics(request, 0), what)
+		if assert.Len(t, sent, 1, what) {
+			assert.Equal(t, 1, strings.Count(sent[0], "\n"), what)
+			assert.NotContains(t, sent[0], "\nevil", what)
+		}
+	}
+
+	// a ts that is not a plain integer is dropped, so nothing is written at all
+	sent = nil
+	evilTs := "1700000000000\n" + evil
+	assert.NoError(t, gm.handleBatchMetrics(batch(evilTs, "stb_inject_ts", "cluster_id", "c1", "up"), 0))
+	assert.Empty(t, sent)
+
+	evilStbName := "stb_inject_stb,injected=1 f=1f64 1700000000000\nevil"
+	oneRecord("stable name", batch("1700000000000", evilStbName, "cluster_id", "c1", "up"))
+
+	evilTagName := "cluster_id=x f=1f64 1700000000000\nevil"
+	oneRecord("tag name", batch("1700000000000", "stb_inject_tag_name", evilTagName, "c1", "up"))
+
+	evilTagValue := "c1\n" + evil
+	oneRecord("tag value", batch("1700000000000", "stb_inject_tag_value", "cluster_id", evilTagValue, "up"))
+
+	evilMetricName := "up=1f64 1700000000000\nevil"
+	oneRecord("metric name", batch("1700000000000", "stb_inject_metric_name", "cluster_id", "c1", evilMetricName))
 }
