@@ -5,7 +5,7 @@ description: "Upgrade, rollback, and verification"
 sidebar_label: Upgrade and rollback
 ---
 
-# Upgrade, rollback, and verification {#升级回退与验收}
+# Upgrade, rollback, and verification {#upgrade-rollback-and-verification}
 
 :::info
 
@@ -17,7 +17,7 @@ Where to operate: task export and import in taosExplorer; installation and servi
 
 Upgrade paths, plugins, and recovery state may differ by starting version. Confirm the corresponding release notes and compatibility requirements before execution. When upgrading to v3.4.4.2, check its [Behavior changes](../../17-release-history/01-notes/3.4.4.2.md#62-behavior-changes) and [Before you upgrade](../../17-release-history/01-notes/3.4.4.2.md#67-before-you-upgrade) sections. Confirm whether the delivered version includes these changes against its corresponding release notes.
 
-## 1. Prepare before upgrading {#升级前的准备}
+## 1. Prepare before upgrading {#prepare-before-upgrading}
 
 Record current taosd, taosAdapter, taosExplorer, taosX, taosX-Agent, and actual plugin versions. Save original installation packages, configuration, and deployment methods. Confirm component and server versions separately with `taosx --version` and SQL `SELECT SERVER_VERSION();`, not installation package names alone.
 
@@ -31,7 +31,7 @@ Prepare and check the following:
 
 Exports and configuration may contain credentials and must be protected as sensitive materials. Do not save only redacted copies as recovery originals; redact external diagnostic copies separately.
 
-### 1.1 Pre-upgrade go/no-go checks {#升级前的放行检查}
+### 1.1 Pre-upgrade go/no-go checks {#pre-upgrade-go-no-go-checks}
 
 1. Run `taosx --version` on the actual component host and `SELECT SERVER_VERSION();` in the taosExplorer Data Browser or taos CLI. Record actual output and old installation package locations. A target-version declaration does not replace the deployed version.
 2. Run `SHOW XNODES;`, `SHOW XNODE TASKS;`, and `SHOW XNODE JOBS;`, plus `SHOW XNODE AGENTS;` when agents are used. Save task inventories and states for item-by-item comparison after upgrade.
@@ -47,7 +47,7 @@ Do not replace programs if the starting version is unknown, key recovery materia
 
 For Linux systemd deployments, also save actual unit, `ExecStart`, service account, and PID information using [Restarts, checkpoints, and store-and-forward](04-restart-and-recovery.md). Check running programs and configuration paths. Default files are `/etc/taos/taosx.toml` and `/etc/taos/agent.toml` for the agent; use actual read locations if custom startup arguments exist. Recheck the same way after upgrade. `taosx --version` from PATH does not prove the service process uses that program. For containers, retain original image identifiers, mounts, and startup arguments, and maintain them using the original container deployment workflow, not host `systemctl` commands.
 
-## 2. Migrate tasks from versions earlier than v3.4 {#从-v34-以前版本迁移任务}
+## 2. Migrate tasks from versions earlier than v3.4 {#migrate-tasks-from-versions-earlier-than-v3-4}
 
 When upgrading from a version earlier than v3.4 to v3.4.x, old tasks do not automatically migrate to the new task management environment. Export while the old environment is still operational, then import and verify in the new one. Replacing programs and waiting for old tasks to appear is insufficient.
 
@@ -60,7 +60,7 @@ Importing tasks does not automatically inherit old consumer positions, agent cac
 
 Custom Linux `data_dir` settings in older versions also have a version-specific SQLite file location change. Do not generalize it to v3.4.x operations. If this path is involved, check the starting version using the [Legacy upgrade steps in the taosX component guide](../../12-operations-and-tooling/03-components/06-taosx.md) and retain original files.
 
-### 2.1 Dedicated Migration for Legacy Dual-Active Tasks {#旧双活任务的专用迁移}
+### 2.1 Dedicated Migration for Legacy Dual-Active Tasks {#dedicated-migration-for-legacy-dual-active-tasks}
 
 Legacy `taosx replica` dual-active tasks cannot use the ordinary task import procedure above. The [v3.4.4.2 Before you upgrade section](../../17-release-history/01-notes/3.4.4.2.md#67-before-you-upgrade) documents `migrate_active_active.py`. The script generates SQL-managed tasks from legacy v3.3.6 dual-active configurations. Obtain the script matching the target distribution and check its `--help` before use. For other starting versions, confirm script applicability separately.
 
@@ -68,9 +68,9 @@ By default, the script only generates migration files. It does not modify old ta
 
 While the old service remains accessible, old-task operations run only when explicitly requested with `--stop-old`, `--delete-old`, or `--stop-delete-old`. Deletion requires tasks to be stopped; associated automatic discovery settings for new databases are also disabled or removed. After completing the required old-task operations, stop the old taosX service before upgrading. Using `--sqlite` with a consistent backup only generates files offline; it cannot stop or delete old tasks. After upgrading, SQL is executed against the new management cluster only when `--execute create`, `--execute start`, or `--execute all` is explicitly specified. Automatic execution requires `xnodeDsnProtection` to be disabled. The script refuses writes if protection is enabled or its state cannot be confirmed; do not disable protection on your own to use the script.
 
-For configurations the script cannot handle, record progress and stop old tasks before upgrading. Afterward, rebuild dedicated `replica` tasks on both sides as described in [Disaster Recovery and Dual-Active Replication](../04-migration-and-sync/06-disaster-recovery-and-dual-active.md#创建一个复制方向), setting `msg.consume.start.ts` according to confirmed data boundaries. Generated statements or successful task startup do not establish that original positions were inherited. Verify the historical range, new data, and overlap window before releasing the system for business use.
+For configurations the script cannot handle, record progress and stop old tasks before upgrading. Afterward, rebuild dedicated `replica` tasks on both sides as described in [Disaster Recovery and Dual-Active Replication](../04-migration-and-sync/06-disaster-recovery-and-dual-active.md#create-one-replication-direction), setting `msg.consume.start.ts` according to confirmed data boundaries. Generated statements or successful task startup do not establish that original positions were inherited. Verify the historical range, new data, and overlap window before releasing the system for business use.
 
-## 3. Handle tasks during maintenance {#维护期间的任务处理}
+## 3. Handle tasks during maintenance {#handle-tasks-during-maintenance}
 
 First check target version combinations against the [Compatibility matrix](../09-reference/07-compatibility.md). taosX and every connected agent must use the same version. With Xnode DSN protection enabled, coordinate related management, Explorer, and execution components according to [TLS, DSNs, and sensitive files](../07-deployment-and-security/06-tls-and-secrets.md). Do not replace only one executable.
 
@@ -80,7 +80,7 @@ Plan task interruptions for single-node deployments and confirm that source rere
 
 Update components with packages and plugins matching the target version. Afterward, check actual versions, configuration read paths, service identities, Xnode and agent connections, then start or check original tasks. Do not assume every task recovers automatically or use `RESTART XNODE` instead of updating the service on the taosX host.
 
-## 4. Upgrade verification checklist {#升级验收清单}
+## 4. Upgrade verification checklist {#upgrade-verification-checklist}
 
 | Scope | Pass condition |
 | --- | --- |
@@ -94,7 +94,7 @@ Update components with packages and plugins matching the target version. Afterwa
 
 An accessible interface or started service is only part of the checks. End the maintenance window after data verification, and retain logs and version records from the observation period.
 
-### 4.1 Perform verification in order {#按顺序执行验收}
+### 4.1 Perform verification in order {#perform-verification-in-order}
 
 1. Check actual versions and startup logs on each component host. If versions are wrong or startup keeps failing, stop expanding the upgrade scope.
 2. Rerun pre-upgrade node and task queries and compare inventories for missing tasks, wrong agents, or unintended duplicate starts. Explicitly start imported tasks as needed.
@@ -104,7 +104,7 @@ An accessible interface or started service is only part of the checks. End the m
 
 If verification finds an issue, record the step, task, record, and difference, then decide whether to roll back using preapproved conditions. Do not end maintenance merely because the upgrade command exited successfully.
 
-## 5. Rollback conditions and steps {#回退条件与步骤}
+## 5. Rollback conditions and steps {#rollback-conditions-and-steps}
 
 Before rollback, confirm that the old version can read the metadata, configuration, and execution-host recovery state to restore, that old plugins and sources/targets remain compatible, and that a usable database recovery plan exists. In particular, metadata changes across v3.4 cannot be handled by merely replacing old binaries.
 

@@ -5,7 +5,7 @@ description: "Troubleshooting by symptom"
 sidebar_label: Troubleshooting by symptom
 ---
 
-# Troubleshooting by symptom {#按症状排障}
+# Troubleshooting by symptom {#troubleshooting-by-symptom}
 
 :::info
 
@@ -17,12 +17,12 @@ Where to operate: taosExplorer task status, logs and configuration on the actual
 
 Record the failure time, time zone, task ID, and failure reason first, then investigate by symptom. Test one hypothesis at a time and verify recovery with target data.
 
-## 1. Choose a troubleshooting entry {#选择排障入口}
+## 1. Choose a troubleshooting entry {#choose-a-troubleshooting-entry}
 
 | First symptom | Where to start | Do not do yet |
 | --- | --- | --- |
 | Task fails to start or keeps retrying | “Task fails to start or repeatedly fails” below; obtain status and complete errors first | Do not delete tasks, clear recovery state, or repeatedly start |
-| Authentication fails, all monitoring appears offline, or tasks stop after a password change | Use [Update credentials after a database password change](../07-deployment-and-security/05-identity-and-privileges.md#修改数据库密码后同步凭证) to distinguish clients, taosKeeper, the daemon, and task DSNs | Do not infer that every process is offline from missing metrics or delete and recreate Xnodes to update credentials |
+| Authentication fails, all monitoring appears offline, or tasks stop after a password change | Use [Update credentials after a database password change](../07-deployment-and-security/05-identity-and-privileges.md#update-credentials-after-a-database-password-change) to distinguish clients, taosKeeper, the daemon, and task DSNs | Do not infer that every process is offline from missing metrics or delete and recreate Xnodes to update credentials |
 | Task runs but a known record is missing | “Task runs but the target has no data” below; trace the same source record through each segment | Do not judge health from parsing previews or running status alone |
 | Data arrives but slows increasingly | Obtain task and resource metrics for the same window using [Logs and performance](03-logs-and-performance.md), then use the lag checks below | Do not immediately increase every concurrency and queue setting |
 | Agent offline or task fails after node change | Check connections, dependencies, and files on the actual agent or new execution host | Do not use browser-host network tests as collection-host results |
@@ -32,7 +32,7 @@ Record the failure time, time zone, task ID, and failure reason first, then inve
 
 In every scenario, first run `SHOW XNODES;`, `SHOW XNODE TASKS;`, and `SHOW XNODE JOBS;` in the taosExplorer Data Browser or taos CLI. If an agent is used, also run `SHOW XNODE AGENTS;`. Record output times and compare task IDs, actual states, desired states, and `reason`. Keep results containing credentials on site and redact them before submission.
 
-## 2. Task fails to start or repeatedly fails {#任务启动失败或反复失败}
+## 2. Task fails to start or repeatedly fails {#task-fails-to-start-or-repeatedly-fails}
 
 Compare `SHOW XNODES`, `SHOW XNODE TASKS`, and `SHOW XNODE JOBS` to distinguish unavailable nodes, tasks not running, and specific connection errors. If desired state is running but actual state is failed, inspect `reason` and logs for the same period.
 
@@ -52,7 +52,7 @@ Narrow the scope in this order:
 4. Target error: check the real target address, database, table structure, and create-table/write permissions in task configuration. Verify with a minimal sample before expanding source reads.
 5. Issue fixed and original task recovered: confirm that new failures no longer persist and known samples are ingested. Check recovery of old failed records separately.
 
-## 3. Task runs but the target has no data {#任务运行但目标没有数据}
+## 3. Task runs but the target has no data {#task-runs-but-the-target-has-no-data}
 
 Use [Health assessment and missing-data investigation](02-health-and-no-data.md) to collect evidence from source, reads, mapping, writes, and target queries segment by segment.
 
@@ -71,7 +71,7 @@ A successful parsing preview proves only that the sample can be parsed. It does 
 
 If the OPC UA source has no confirmed new values, no target row growth may be normal. Obtain source timestamps and values first, then trace the same record using the health investigation steps above.
 
-## 4. Data lag or backlog keeps increasing {#数据延迟或积压持续增加}
+## 4. Data lag or backlog keeps increasing {#data-lag-or-backlog-keeps-increasing}
 
 Record source input, target processing, failure counts, resources, and pending-work trends for the same period. Eliminate persistent retries before deciding whether capacity, batches, or concurrency need changes.
 
@@ -81,7 +81,7 @@ After recovery, confirm that historical backlog gradually subsides, new-data lag
 
 Record input, processing, and failure increments for a fixed window and compare them with source backlog. Fix growing failures first. If errors are resolved but processing is still insufficient, check resources and target capacity. For intentional throttling, compare budgets. See [Logs and performance](03-logs-and-performance.md) for metrics and counting definitions, and [Tuning and resource control](05-tuning-and-resources.md) for resource waits. Without data from the same window, collect evidence before declaring CPU, network, or database bottlenecks.
 
-## 5. taosX-Agent offline or intermittently disconnected {#taosx-agent-离线或间歇断连}
+## 5. taosX-Agent offline or intermittently disconnected {#taosx-agent-offline-or-intermittently-disconnected}
 
 On the agent host, check the relevant service, connection addresses, network, and authentication. Correlate connections with taosX logs for the same period. Check writable agent disks, required plugins, and configuration compatibility with the version in use.
 
@@ -89,19 +89,19 @@ After the agent returns online, continue checking task recovery, cache replay, a
 
 On the agent host, first confirm that the process has not exited and the taosX address in startup configuration is correct, then test that address and port. The default gRPC port is `6055`; substitute the actual custom port where applicable. Once reachable, check agent authentication and taosX logs for the same period. If only source collection fails while the agent connection is normal, investigate the source path instead of repeatedly changing agent authentication.
 
-## 6. Task fails after a node change {#换节点后任务失败}
+## 6. Task fails after a node change {#task-fails-after-a-node-change}
 
 Check whether the new node can access the original source and target and has same-version plugins, dependencies, certificates, files, and directory permissions. Even with identical paths, check that actual file contents exist. If original-node caches have not moved, preserve original state first and plan recovery.
 
 Once prerequisites are met, recover the original task or adjust execution location under the maintenance plan. Verify original time boundaries and new data. Successful scheduling does not mean recovery state from the original execution node migrated.
 
-## 7. Unexpected times, table names, or fields {#时间表名或字段与预期不同}
+## 7. Unexpected times, table names, or fields {#unexpected-times-table-names-or-fields}
 
 Compare raw samples with actual parsing, filtering, and mapping configuration. Focus on time units, time zones, primary-key selection, tag values, dynamic table-name templates, and existing target structures.
 
 Verify corrections with one sample or a short time range first. If structures or primary-key mapping have changed, plan backfill and old-data handling for the affected scope before expanding reruns. Writes with the same primary key may not increase row counts; compare values and tags, not only total rows.
 
-## 8. Disk full or continuously growing archives/caches {#磁盘满或归档缓存持续增长}
+## 8. Disk full or continuously growing archives/caches {#disk-full-or-continuously-growing-archives-caches}
 
 Identify the host, task, and directory type responsible for growth. Address downstream connection failures and persistent data errors first. Expand capacity and reduce input load if needed. Preserve failure-period materials before cleaning logs or diagnostic samples confirmed no longer needed.
 
@@ -109,7 +109,7 @@ Do not delete unverified persistent queues, checkpoints, or pending-write caches
 
 First save directory paths, task ownership, sizes, and growth periods, then gather read-only statistics using [Tuning and resource control](05-tuning-and-resources.md). For error archives, extract a few samples to investigate causes. For growing target-error caches, restore target connectivity and writes first. Even when space must be freed, prioritize only materials confirmed safe to remove; deleting pending-send caches is not disk repair. If space cannot support continued collection, have the responsible person approve load reduction or pause scope and record the potentially affected data window.
 
-## 9. Tasks missing or unable to recover after upgrade {#升级后找不到任务或不能恢复}
+## 9. Tasks missing or unable to recover after upgrade {#tasks-missing-or-unable-to-recover-after-upgrade}
 
 For upgrades from versions earlier than v3.4, check whether tasks were exported from the old environment and imported into the new one. Upgrades do not automatically move old tasks. Imported tasks also need startup. See [Upgrade, rollback, and verification](08-upgrade-and-rollback.md).
 
@@ -124,6 +124,6 @@ Continue in this order:
 3. If logs show no files processed, check the execution host, paths, and layout first. If files are processed but table creation fails, check target permissions. If tables exist without records, check backup objects, business windows, and target DSNs. Some restore errors may be logged and skipped; task completion and successful exit do not prove completeness or guarantee failed-data archiving. Check each item against [Data backup and restore](../../12-operations-and-tooling/02-operations/10-backup.md), not only whether the task failed.
 4. Query real target tables and windows according to verification requirements in [Backup and restore](../06-backup-and-restore/index.md). Retain first, last, and intermediate samples. Preserve unexplained differences before taking further action; do not repeatedly overwrite the target.
 
-## 10. When to submit a support ticket {#提交支持工单的时机}
+## 10. When to submit a support ticket {#when-to-submit-a-support-ticket}
 
 If the same issue keeps recurring, data is missing beyond the recoverable range, positions or execution-host recovery state are damaged, dual-active deletion keeps failing, or recovery materials require changes with uncertain consequences, stop expanding the operation scope. Submit symptoms, completed checks, and data impact. Prepare materials according to [Diagnostic packages and support tickets](09-diagnostics.md).

@@ -5,7 +5,7 @@ description: "Quick start"
 sidebar_label: Quick start
 ---
 
-# Quick start {#快速上手}
+# Quick start {#quick-start}
 
 This chapter uses small test data sets to complete an ingestion or migration and checks results with target queries. Choose one example for an available data source; there is no need to complete them all in order. After the first verification passes, expand the scope using the corresponding full guide.
 

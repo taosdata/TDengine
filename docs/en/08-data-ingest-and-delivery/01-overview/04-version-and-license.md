@@ -8,7 +8,7 @@ sidebar_label: Versions and licensing
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-# Versions, licensing, and support scope {#版本许可与支持范围}
+# Versions, licensing, and support scope {#versions-licensing-and-support-scope}
 
 :::info
 
@@ -20,7 +20,7 @@ Where to operate: check versions on each component's host. Check the server vers
 
 This manual describes the use of enterprise taosX.
 
-## 1. Record the version combination {#记录版本组合}
+## 1. Record the version combination {#record-the-version-combination}
 
 <Tabs groupId="operating-system">
 <TabItem value="linux" label="Linux">
@@ -54,7 +54,7 @@ SHOW XNODES;
 
 Record the server, taosX, taosExplorer, taosX-Agent, and required plugin versions separately. Tools found in PATH may not be the versions used by system services; check service startup paths as well. `taos -V` alone cannot identify the remote cluster version.
 
-## 2. Check the license {#检查许可证}
+## 2. Check the license {#check-the-license}
 
 The cluster administrator must confirm that the license covers the required components and connectors, along with its validity period and quotas. When using License Center, see the license and usage pages in [License Center](../../12-operations-and-tooling/03-components/09-license-center/index.md).
 
@@ -64,7 +64,7 @@ For license rejection, expiry, or quota-exceeded messages, record the complete m
 
 :::
 
-## 3. Check runtime dependencies {#检查运行依赖}
+## 3. Check runtime dependencies {#check-runtime-dependencies}
 
 | Situation | Checks before production use |
 | --- | --- |
@@ -74,7 +74,7 @@ For license rejection, expiry, or quota-exceeded messages, record the complete m
 | Source upgrade | Reverify connectivity, reading, types, and timestamps with a small representative data set. Do not merely repeat a port test. |
 | taosX or Agent upgrade | Confirm plugin and task state compatibility, and verify data after upgrading. See [Upgrade, rollback, and verification](../08-operations/08-upgrade-and-rollback.md). |
 
-## 4. Usage boundaries {#使用边界}
+## 4. Usage boundaries {#usage-boundaries}
 
 Find supported sources in the [Connector selection matrix](../03-data-ingestion/01-connector-matrix.md), and check that the actual source version and operating system meet the execution requirements. For migration across TDengine versions, alarm events, third-party SDKs, and special data types, follow the specific guides.
 

@@ -10,4 +10,4 @@ import LegacyRedirect from '../_partials/_legacy-redirect.jsx';
 
 ## Legacy link redirect
 
-<LegacyRedirect docId="data-ingest-and-delivery/data-ingestion/databases/oracle" fragments={{"定时窗口同步示例": ["data-ingest-and-delivery/data-ingestion/databases/oracle", "#配置一轮定时窗口"], "scheduled-window-example": ["data-ingest-and-delivery/data-ingestion/databases/oracle", "#配置一轮定时窗口"]}}>Open the current documentation</LegacyRedirect>
+<LegacyRedirect docId="data-ingest-and-delivery/data-ingestion/databases/oracle" fragments={{"定时窗口同步示例": ["data-ingest-and-delivery/data-ingestion/databases/oracle", "#configure-a-scheduled-window-round"], "scheduled-window-example": ["data-ingest-and-delivery/data-ingestion/databases/oracle", "#configure-a-scheduled-window-round"]}}>Open the current documentation</LegacyRedirect>

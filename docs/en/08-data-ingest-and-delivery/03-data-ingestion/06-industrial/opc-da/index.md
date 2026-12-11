@@ -15,22 +15,22 @@ OPC DA ingestion collects current Point values on a Windows host that can access
 
 Entry point: taosExplorer → Data Ingestion → OPC-DA.
 
-## 1. Prepare an identity and one Point {#准备身份与一个点}
+## 1. Prepare an identity and one Point {#prepare-an-identity-and-one-point}
 
 Ask the source administrator for the Server host, ProgID, one readable Point, its type, current value, quality, and timestamp. Confirm that the actual service account has COM/DCOM launch, activation, and access permissions. An interactive logon user being able to browse does not mean the taosX-Agent service account can do so.
 
 Have an authorized TDengine TSDB administrator create a separate target database in the taosExplorer Data Browser or taos CLI, for example `CREATE DATABASE opcda_demo PRECISION 'ms';`. Confirm that the OPC plugin matches. Configure remote DCOM permissions and firewalls according to source policy. Do not troubleshoot by granting access to all users or opening all ports.
 
-## 2. Minimal configuration {#最小配置}
+## 2. Minimal configuration {#minimal-configuration}
 
 1. Add an OPC-DA data source, select `opcda_demo`, and specify the actual Windows collection host.
-2. Enter the service address using the host/ProgID provided by the administrator, for example the form `源主机/Matrikon.OPC.Simulation.1`. Replace the example ProgID with the actual value. Confirm that the actual Windows collection process identity has the required COM/DCOM permissions, then check connectivity.
+2. Enter the service address using the host/ProgID provided by the administrator, for example the form `source_host/Matrikon.OPC.Simulation.1`. Replace the example ProgID with the actual value. Confirm that the actual Windows collection process identity has the required COM/DCOM permissions, then check connectivity.
 3. Start the Point set with a CSV template and retain only one test Point. After downloading the Point generation template, check mapping columns such as `tag_name`, `stable`, and `tbname`, then upload it. Use UTF-8.
 4. Confirm the time source, time columns, value column, and quality mapping. Check the preview or generated Point list to confirm the actual target table. Submit and start.
 
 The Point identifier and target table name are different CSV fields and are not interchangeable. Do not use an OPC UA `ns=...` NodeId directly for OPC DA, or copy UA time-source strings. Follow the current DA page and template column definitions.
 
-### 2.1 Connection and retries {#连接与重试}
+### 2.1 Connection and retries {#connection-and-retries}
 
 Under **Data Ingestion**, click **Create New Task**, select **OPC-DA**, and enter the task name, target database, and Windows agent. In **Connection Configuration**, use the actual host and registered ProgID for the service address. The address below only illustrates the format.
 
@@ -65,7 +65,7 @@ Older DA connectors ignored saved `connect_timeout` and `request_timeout` values
 
 Without standby addresses, the five reconnection and Point-recovery parameters in the earlier table, starting with **Reconnection Attempts**, apply. New forms use that table's initial values. If these retry parameters are omitted from a direct DSN or set to `0`, the accompanying connection library's defaults apply; this does not disable retries or mean zero wait. After startup, find `opcda connect with reconnect_times:` in the logs and check the reconnection count, interval, add-Point retries, and read-failure threshold reported together. If values differ from expectations, first inspect the saved task configuration. A successful UI save does not replace verification. For complete key names and conditions, see [OPC DA connection parameters](../../../09-reference/03-dsn-and-parameters.md#opcda-connection-options).
 
-### 2.2 Point list and collection configuration {#点表与采集配置}
+### 2.2 Point list and collection configuration {#point-list-and-collection-configuration}
 
 On the **Upload CSV Configuration File** tab, click **Download Data Points** and first check source Point identifiers and types. Alternatively, start with **Empty CSV Template**, fill it in, then click **Choose File** to upload. Follow [OPC DA Point mapping CSV](01-point-mapping.md) for each mapping field, enable flag, and quality conversion. Some interface help still shows `enable`; the CSV enable-column header must be `enabled`. Disabling can delete the corresponding child table. Do not test uploads by disabling production Points.
 
@@ -77,7 +77,7 @@ Expand **Collection Configuration** and check **Report Abnormal Values**, **Coll
 
 Before submission, check source Points, target database tables, time source, and actual Windows collection location. After submission, confirm the runtime state in the task list. Start it if it is not running, then query target records. A successful save or connectivity check does not replace the value and quality verification below.
 
-### 2.3 Sequential failover between redundant servers {#冗余服务器顺序切换}
+### 2.3 Sequential failover between redundant servers {#sequential-failover-between-redundant-servers}
 
 Confirm that all candidates provide equivalent ItemIDs, types, units, and timestamp meanings, and that the actual Windows execution host's service account can access each candidate. Before use, update matching versions of taosExplorer, xnoded, taosX, Windows taosX-Agent, and its OPC plugin. Update xnoded first, then taosX and taosX-Agent, and configure standbys only after all updates finish. Older taosX-Agent or plugin versions may not recognize the new configuration; a successful UI save does not prove execution-side support.
 
@@ -103,19 +103,19 @@ Configuring standbys disables lower-level automatic reconnection to the current 
 
 :::
 
-## 3. Verification {#验收}
+## 3. Verification {#verification}
 
 For a complete single-Point CSV, executable queries, and wide-table checks, see [OPC DA Point mapping CSV](01-point-mapping.md). Query the latest records from the CSV-specified child table in the taosExplorer Data Browser or taos CLI. Check Point values, time, and quality encoding. Ask the administrator to change a Point approved for testing and confirm that its source timestamp updates, then check whether the corresponding value appears at the target. Retain table-name case. Do not assume that a new row every second is a fixed requirement.
 
-### 3.1 String truncation at NUL {#字符串在-nul-处截断}
+### 3.1 String truncation at NUL {#string-truncation-at-nul}
 
 By default, strings are truncated at the first NUL character, retaining only the preceding portion. NUL means the actual `U+0000` character, not the two visible characters `\0` or an ordinary space. Numeric Points are not affected by this string option. If the actual source contains `ABC`, NUL, and `DEF`, the default written string is `ABC`. Do not first assume that the target field is too short.
 
 If the full string must be retained, first use an approved test Point to check the source value and type and whether the target can accept this character. Then set `truncate_at_nul=false` in the source DSN, save, and restart the original task. It is not a standalone command-line flag. Do not assume a form control of the same name exists. If the setting cannot be entered, confirm the accompanying configuration method first. Do not directly edit generated files that task planning or Point updates may overwrite.
 
-The startup log `opcda string normalization configured` includes the actual `truncate_at_nul` value. Check the log before comparing target values for the test Point. If raw retention is enabled, files contain values before truncation; do not expect them to match the default processed target strings exactly. For viewing instructions, see [OPC ordinary Point-value retention](../../../08-operations/05-tuning-and-resources.md#查看-opc-普通点值留存). For parameter conditions, see [OPC collection and runtime parameters](../../../09-reference/03-dsn-and-parameters.md#opc-runtime-options).
+The startup log `opcda string normalization configured` includes the actual `truncate_at_nul` value. Check the log before comparing target values for the test Point. If raw retention is enabled, files contain values before truncation; do not expect them to match the default processed target strings exactly. For viewing instructions, see [OPC ordinary Point-value retention](../../../08-operations/05-tuning-and-resources.md#inspect-opc-regular-point-value-retention). For parameter conditions, see [OPC collection and runtime parameters](../../../09-reference/03-dsn-and-parameters.md#opc-runtime-options).
 
-### 3.2 Batch Points and maintenance {#批量点与维护}
+### 3.2 Batch Points and maintenance {#batch-points-and-maintenance}
 
 Besides uploading CSV, browse on the page and filter Points by root node, node ID, or node name, then configure target supertable/child-table templates and the time primary key. Before batch ingestion, preview the expanded result and check types, name conflicts, and quality mappings. Rule-based target primary-key settings are `original_ts`, `request_ts`, or `received_ts`, meaning source, request, and receive time respectively. Do not reuse the old spelling `origin_ts`.
 
@@ -123,11 +123,11 @@ The collection interval controls polling for all Points within a task. Split tas
 
 Rule-based Point sets support `None`, `Append`, and `Update` Point update modes. `Append` only adds new Points to the running Point list. `Update` also removes running Points that no longer match, but removal from collection does not mean deletion of the target child table. CSV `enabled=0` has a separate path that may delete the target table and historical data; do not confuse the two. For exact definitions and pre-maintenance checks, see [Point updates and disabling](../../../09-reference/03-dsn-and-parameters.md#opc-runtime-options). UA's **Automatically Synchronize New Points** switch does not apply to DA. Do not copy it merely because both use the OPC plugin.
 
-To add a few Points to an existing CSV task, follow [Manually add a few Points](../opc-ua/02-point-mapping.md#手动增加少量点位): back up the original Point list, check update mode, and complete the **Add Data Points** dialog using DA's `tag_name` source field. `None` performs no periodic Point-list updates. A successful append does not mean the new Point has joined the running collection. Verify that existing Points continue collection and new Points write to the correct tables. Convert descriptions, engineering units, and ranges from vendor dumps to custom TAGs using [Metadata conversion and tag maintenance](01-point-mapping.md#将供应商元数据整理为标签). Use that section's IDMP or SQL workflow for existing tags. Do not delete existing data by disabling Points or rebuilding models. Changing the Point list or sampling interval does not require reinstalling taosX-Agent.
+To add a few Points to an existing CSV task, follow [Manually add a few Points](../opc-ua/02-point-mapping.md#manually-add-a-few-points): back up the original Point list, check update mode, and complete the **Add Data Points** dialog using DA's `tag_name` source field. `None` performs no periodic Point-list updates. A successful append does not mean the new Point has joined the running collection. Verify that existing Points continue collection and new Points write to the correct tables. Convert descriptions, engineering units, and ranges from vendor dumps to custom TAGs using [Metadata conversion and tag maintenance](01-point-mapping.md#convert-vendor-metadata-into-tags). Use that section's IDMP or SQL workflow for existing tags. Do not delete existing data by disabling Points or rebuilding models. Changing the Point list or sampling interval does not require reinstalling taosX-Agent.
 
 Caching only protects data already received. Before enabling it, assess disk space, service identity, and cache-path permissions on the actual Windows collection host. See [Restart, checkpoints, and store-and-forward](../../../08-operations/04-restart-and-recovery.md). For raw retention, batch, and concurrency configuration and checks, see [Tuning and resource control](../../../08-operations/05-tuning-and-resources.md). Do not enter a Linux taosX directory as a Windows taosX-Agent directory.
 
-## 4. Troubleshooting {#故障排查}
+## 4. Troubleshooting {#troubleshooting}
 
 | Symptom | Check |
 | --- | --- |
@@ -140,6 +140,6 @@ For comparison steps covering error codes, ProgID, plugin architecture, and serv
 
 For other task, write, and runtime problems, see [Troubleshooting by symptom](../../../08-operations/06-troubleshooting.md).
 
-## 5. Stopping, recovery, and limitations {#停止恢复与限制}
+## 5. Stopping, recovery, and limitations {#stopping-recovery-and-limitations}
 
 After stopping the original task, save the Point list and identity configuration. Check new values after recovery. DA current values do not recover every historical change missed while the service was stopped. Configure store-and-forward separately according to its own conditions. For continuation from PI history, use [PI historical backfill and WinCC real-time collection](../../08-scenarios/01-pi-wincc.md). Merely creating a set of new tables with the same names is insufficient.

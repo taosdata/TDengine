@@ -8,7 +8,7 @@ sidebar_label: InfluxDB Cutover
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-# InfluxDB 1.x Business Cutover {#influxdb-1x-业务切换}
+# InfluxDB 1.x Business Cutover {#influxdb-1-x-business-cutover}
 
 :::note
 
@@ -20,7 +20,7 @@ Where to operate: InfluxDB ingestion in taosExplorer, application write configur
 
 taosX does not automatically rewrite all InfluxQL queries as TDengine SQL.
 
-## 1. Choose the Migration Path and Prerequisites {#确定迁移路径与前提}
+## 1. Choose the Migration Path and Prerequisites {#choose-the-migration-path-and-prerequisites}
 
 The recommended sequence is: inventory and trial migration → protect incremental data from boundary `T0` → backfill history → catch up and verify → gradually switch queries → observe and decommission the old link. `T0` is the business timestamp dividing history from incremental data, not the time Create Task is clicked.
 
@@ -32,7 +32,7 @@ The recommended sequence is: inventory and trial migration → protect increment
 
 All three share the principles of inventory, model confirmation, and business verification, but differ in authentication, deployment, and reading methods. Do not use a Cloud Token as a self-hosted TDengine identity. Do not treat taosAdapter as a migration program that actively reads source InfluxDB data.
 
-### 1.1 Source Inventory {#源端盘点}
+### 1.1 Source Inventory {#source-inventory}
 
 Have the source administrator and application owner jointly complete the migration inventory. Save original results for critical reports and alarm queries.
 
@@ -48,7 +48,7 @@ Have the source administrator and application owner jointly complete the migrati
 
 Start with a short window for one Measurement. Include the tags, numeric and string fields, nulls, and high-precision timestamps actually used. Perform network checks on the taosX host or selected taosX-Agent host. Connectivity from the browser host does not replace this check.
 
-### 1.2 Target Preparation {#目标端准备}
+### 1.2 Target Preparation {#target-preparation}
 
 Have an authorized TDengine TSDB administrator create a separate nanosecond-precision database in the taosExplorer **Data Browser** or taos CLI. If that database name already exists, choose another rather than overwrite it:
 
@@ -58,7 +58,7 @@ CREATE DATABASE migration_db PRECISION 'ns';
 
 Authorize the migration identity and application identity separately. Confirm that retention covers the historical range. Reserve space for source files, failed batches, task state, and verification results. Complete a history, incremental-data, query, and rollback check in a separate test database before expanding to the business scope.
 
-## 2. Confirm Consistent Historical and Real-Time Models {#确认历史与实时模型一致}
+## 2. Confirm Consistent Historical and Real-Time Models {#confirm-consistent-historical-and-real-time-models}
 
 When using the taosAdapter Line Protocol endpoint, the default model is as follows. This table does not define universal defaults for all taosX import methods.
 
@@ -93,7 +93,7 @@ SHOW CREATE STABLE migration_db.cpu;
 
 If `cpu` was not generated, first check the actual Measurement and task scope. Do not create an extra same-named table with a different schema just to make the query succeed. Type conflicts between regular columns and tags require explicit conversion or separation; automatic column addition cannot resolve them. Schemaless writes can add columns but do not automatically delete existing ones. Omitted fields may produce `NULL`. Keep case and dot normalization consistent. For limits such as total row and tag length, see [Schemaless Writing](../../../10-developer-guide/04-schemaless.md).
 
-## 3. Protect Incremental Data from T0 {#从-t0-开始保护增量}
+## 3. Protect Incremental Data from T0 {#protect-incremental-data-from-t0}
 
 A historical export or a single bounded read does not protect new data generated during migration. Have the application owner choose an observable incremental path:
 
@@ -103,31 +103,31 @@ A historical export or a single bounded read does not protect new data generated
 
 Record the time zone and precision of `T0`, link startup state, and the first record verifiable on both sides. The business inventory divides history and incremental data at `T0`, but actual read end boundaries must be checked for the source mode. For overlaps, record deduplication and same-primary-key update policies. Adjacent values in time fields alone do not prove two tasks have mutually exclusive ranges. Do not start a lengthy full backfill until the protection link passes verification.
 
-## 4. Backfill History {#回灌历史}
+## 4. Backfill History {#backfill-history}
 
-### 4.1 Enterprise Main Path {#企业版主路径}
+### 4.1 Enterprise Main Path {#enterprise-main-path}
 
 Create a task and complete the prerequisites in [InfluxDB](../05-databases/08-influxdb.md): select the target database, source 1.x authentication, agent, and source objects; check connectivity and fetch the schema. Initially select only one Measurement. Specify start and end timestamps and the page's time zone. Read with a small per-read window in minutes. The end time must not exceed the agreed historical boundary.
 
 :::warning
 
-The ordinary 1.x tag set mode includes the end timestamp. A historical task with `end=T0` reads records exactly at `T0` again. Register these as boundary samples overlapping incremental data, and verify models, same-primary-key writes, and retries across the two entry points. Do not call the ranges completely exclusive. The 1.x scan mode has a different end boundary; see [InfluxDB Window Verification](../05-databases/08-influxdb.md#验收). Do not arbitrarily subtract one second from the endpoint to eliminate overlap; that can miss nanosecond-precision records.
+The ordinary 1.x tag set mode includes the end timestamp. A historical task with `end=T0` reads records exactly at `T0` again. Register these as boundary samples overlapping incremental data, and verify models, same-primary-key writes, and retries across the two entry points. Do not call the ranges completely exclusive. The 1.x scan mode has a different end boundary; see [InfluxDB Window Verification](../05-databases/08-influxdb.md#verification). Do not arbitrarily subtract one second from the endpoint to eliminate overlap; that can miss nanosecond-precision records.
 
 :::
 
 After submission, observe task activity, errors, read progress, and actual target data separately. If reads take too long or source load is excessive, reduce the window first, then assess concurrency. Do not simply duplicate more tasks. Maintain a Measurement/time-range inventory. For each window, record source and target counts, sampled values, failed batches, and the confirming person. After resuming the original task, recheck the interrupted window. A progress file does not prove all windows are complete.
 
-### 4.2 Open-Source Export Branch {#开源版导出分支}
+### 4.2 Open-Source Export Branch {#open-source-export-branch}
 
 If the source provides a local data directory, use an export tool matching its InfluxDB version and verify a small window first. If a managed service does not expose the data directory, use the provider's approved migration method, such as the backup, relay restoration, and Line Protocol export workflow in [Alibaba Cloud TSDB for InfluxDB Migration Instructions](https://help.aliyun.com/zh/document_detail/2972630.html). Provider ports, permissions, and resource requirements follow provider documentation; they are not taosX dependencies.
 
 Split files by Measurement and time window, retaining the originals and their ranges. Import batches through taosAdapter and record acknowledgments and failure reasons for each batch. A multiline request can partially succeed. Do not replay all acknowledged batches because one request fails. After fixing the issue, retry only confirmed failed ranges and keep incremental protection running. See [InfluxDB v1 Data Ingestion](../../../12-operations-and-tooling/03-components/03-taosadapter/01-data-ingestion.md#influxdb-v1-write-interface) for API parameters.
 
-### 4.3 Cloud Branch {#cloud-分支}
+### 4.3 Cloud Branch {#cloud-branch}
 
 Deploy the Cloud agent in a network that can reach the source InfluxDB. Select a nanosecond target database and a source read-only identity, then configure objects, times, read windows, and delay as described in [InfluxDB Data Source](https://docs.taosdata.com/cloud/data-in/ds/influx/). Cloud writes use a separate endpoint and Cloud Token; see [Cloud Line Protocol](https://docs.taosdata.com/cloud/data-in/dca/schemaless-influxdb/). Supply tokens through secret management or runtime injection, not in source code or logs. Self-hosted systems do not use these credentials.
 
-## 5. Verify the Application Write Endpoint {#验证应用写入入口}
+## 5. Verify the Application Write Endpoint {#verify-the-application-write-endpoint}
 
 The following exercise is only for an isolated test environment. taosAdapter and the command process must run in the same host environment: port `6041`, an existing target database `migration_db`, and the unchanged default demo account `root/taosdata`. In production, use the actual HTTPS address and least-privilege credentials. Do not copy `localhost` unchanged across Windows, WSL, and containers.
 
@@ -179,7 +179,7 @@ WHERE _ts = '2026-11-20T00:00:00.000000000Z'
 
 Expect the specified timestamp, `42.5`, `2`, `ok`, and corresponding tags. Then compare `tbname` with a historical trial-migration row. If data for the same device lands in different child tables, correct the naming plan before expanding dual writes. This step verifies only the application-to-target write endpoint; it does not prove that source InfluxDB history has been fully migrated.
 
-## 6. Adapt and Regression-Test Queries {#改造并回归查询}
+## 6. Adapt and Regression-Test Queries {#adapt-and-regression-test-queries}
 
 taosX does not rewrite application queries. Have the application owner save pairs of original InfluxQL and TDengine SQL and compare them item by item using data from the same window. These examples use a separate `migration_query_demo.cpu`, primary key `_ts`, and UTC. Run each in the corresponding product's query client; do not send InfluxQL directly to taos CLI.
 
@@ -192,7 +192,7 @@ taosX does not rewrite application queries. Have the application owner save pair
 | Latest value | `LAST(expr)` is the last non-null value; `LAST_ROW(*)` is the latest complete row |
 | Missing windows | `FILL(NULL/PREV/LINEAR)`; verify the meanings of gaps, previous values, and interpolation separately |
 
-### 6.1 Prepare the Same Small Dataset on Both Sides {#准备两端相同的小样本}
+### 6.1 Prepare the Same Small Dataset on Both Sides {#prepare-the-same-small-dataset-on-both-sides}
 
 This section uses a separate `migration_query_demo`; it does not append test data to the migration database above. First confirm that the same-named databases on both sides are not used for business, and have an authorized administrator create them. Run the following in the source InfluxDB 1.x `influx` shell. Numeric timestamps are in nanoseconds:
 
@@ -228,7 +228,7 @@ INSERT INTO migration_query_demo.cpu_server02 USING migration_query_demo.cpu
 
 Keep `USE migration_query_demo` active before each source query. First query the six raw records and tags on both sides. Confirm that `server01` has no record at 00:01 and only `usage` is missing at 00:03, then run the comparisons below. Target retention must cover the sample date. If changing the date, update nanosecond values, UTC literals, and all query boundaries together.
 
-### 6.2 Time Windows and Tags {#时间窗口与标签}
+### 6.2 Time Windows and Tags {#time-windows-and-tags}
 
 Source InfluxQL:
 
@@ -251,7 +251,7 @@ PARTITION BY host INTERVAL(1m);
 
 Compare window starts and averages. The `server01` average for the 00:00 window should be `50`; 00:01 has no valid samples. Default gap display may differ. Do not treat the number of empty-window rows as the raw sample count.
 
-### 6.3 Aggregate by Tag or Table {#按标签或逐表聚合}
+### 6.3 Aggregate by Tag or Table {#aggregate-by-tag-or-table}
 
 Source InfluxQL, grouped by `region`:
 
@@ -287,7 +287,7 @@ WHERE _ts >= '2026-11-20T00:00:00Z' AND _ts < '2026-11-20T01:00:00Z'
 PARTITION BY tbname INTERVAL(1h);
 ```
 
-### 6.4 Latest Value and Latest Complete Row {#最新值与最新完整行}
+### 6.4 Latest Value and Latest Complete Row {#latest-value-and-latest-complete-row}
 
 Source InfluxQL queries the latest record and last non-null value separately. In this example, `server01` has only one tag set:
 
@@ -305,7 +305,7 @@ SELECT LAST(usage) FROM migration_query_demo.cpu WHERE host = 'server01';
 
 Check with this example: the latest complete row is at 00:03 with null `usage`; `LAST(usage)` is `70` at 00:02. When a complete record from one timestamp is required, do not assemble a “latest row” from each column's last non-null value.
 
-### 6.5 Recent Raw Records {#最近原始记录}
+### 6.5 Recent Raw Records {#recent-raw-records}
 
 Source InfluxQL:
 
@@ -323,7 +323,7 @@ WHERE host = 'server01' ORDER BY _ts DESC LIMIT 10;
 
 Check sorting and tied timestamps. With `PARTITION BY`, `LIMIT` limits results per partition, not the “global first ten records.”
 
-### 6.6 Missing Values in Windows {#窗口缺失值}
+### 6.6 Missing Values in Windows {#missing-values-in-windows}
 
 Source InfluxQL:
 
@@ -346,7 +346,7 @@ INTERVAL(1m) FILL(PREV);
 
 Previous-value filling and linear interpolation change dashboards and downstream calculations. Identical names do not establish complete equivalence. See [Data Query](../../../05-tdengine-sql/04-data-query/01-query.md) and [Functions](../../../05-tdengine-sql/04-data-query/03-function.md) for full semantics.
 
-## 7. Catch Up and Cut Over the Workload {#追平与业务切换}
+## 7. Catch Up and Cut Over the Workload {#catch-up-and-cut-over-the-workload}
 
 | Verification item | Checks and pass criteria |
 | --- | --- |
@@ -366,7 +366,7 @@ Authorized personnel complete these steps in order:
 5. Compare trends, aggregates, time zones, and alarms. Expand only after stability, retaining an observation period and the old link.
 6. Obtain separate approval to decommission the source after business verification. Do not stop the database automatically because a migration task completes.
 
-## 8. Troubleshooting and Rollback {#故障排查与回退}
+## 8. Troubleshooting and Rollback {#troubleshooting-and-rollback}
 
 | Symptom | Check order and next action |
 | --- | --- |
@@ -379,7 +379,7 @@ Authorized personnel complete these steps in order:
 
 If critical differences appear or delay exceeds the agreed threshold, stop expanding cutover and have the responsible owner roll back reads and writes according to the approved plan. Retain both systems, original files, failed batches, logs, and verification results. Catch up and verify again before another round. Do not conceal problems by deleting the target database.
 
-## 9. Extensions After Stabilization {#稳定后的扩展}
+## 9. Extensions After Stabilization {#extensions-after-stabilization}
 
 After the original workload cutover is complete, separately assess precomputation, downstream consumption, and combined queries. Do not launch them with the base cutover. The three independent examples below retain the same CPU scenario; they are not migration steps automatically performed by taosX. Before an authorized TDengine TSDB administrator runs them in the taosExplorer **Data Browser** or taos CLI, confirm an isolated test database, actual table structures, and unused object names, and approve the resources and maintenance scope for new objects. Do not run all three SQL blocks against a business database without review.
 

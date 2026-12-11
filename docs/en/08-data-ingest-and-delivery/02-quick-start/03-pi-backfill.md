@@ -5,7 +5,7 @@ description: "Backfill a historical range from PI"
 sidebar_label: PI historical backfill
 ---
 
-# Backfill a historical range from PI {#从-pi-回填一段历史}
+# Backfill a historical range from PI {#backfill-a-historical-range-from-pi}
 
 This example backfills one minute of archived data for a numeric Point from PI Data Archive, using a **PI Data Archive Only** connection and a single-column model. First confirm that the service identity can read this history, then configure the mapping and time range, and finally check time, values, status, and record count in the target database.
 
@@ -13,7 +13,7 @@ Where to operate: taosExplorer → Data Ingestion → PI backfill. Run preparati
 
 The PI connector on the Windows collection host reads historical data and writes it to TDengine. This host requires PI AF Client (including AF SDK) and the corresponding runtime environment. The execution identity needs point attribute and historical data read permissions. Task management permissions and target table creation and write permissions are also required.
 
-## 1. Prerequisites {#前置条件}
+## 1. Prerequisites {#prerequisites}
 
 ### 1.1 Confirm the collection host and reading identity
 
@@ -21,7 +21,7 @@ Confirm the PI Data Archive hostname, test Point, and Windows identity actually 
 
 Install the PI connector plugin matching the taosX version and PI AF Client on the actual collection host, and prepare .NET Framework 4.8 or later. If taosX runs on Linux, deploy taosX-Agent on a Windows host that can reach PI and install these dependencies on the Agent host.
 
-Check connectivity from the collection host to the PI Data Archive service port, TCP `5450` by default. This section connects only to Data Archive and does not require AF Server. For installation and identity checks, see [PI prerequisites](../03-data-ingestion/06-industrial/03-pi/index.md#前置条件).
+Check connectivity from the collection host to the PI Data Archive service port, TCP `5450` by default. This section connects only to Data Archive and does not require AF Server. For installation and identity checks, see [PI prerequisites](../03-data-ingestion/06-industrial/03-pi/index.md#prerequisites).
 
 ### 1.2 Record the test window and source baseline
 
@@ -37,7 +37,7 @@ Have an authorized TDengine TSDB administrator create a dedicated test database.
 CREATE DATABASE taosx_pi_demo PRECISION 'ms';
 ```
 
-## 2. Minimal configuration and startup {#最小配置与启动}
+## 2. Minimal configuration and startup {#minimal-configuration-and-startup}
 
 1. In **Data Ingestion**, click **Create New Task**. Set the name to `quickstart_pi_backfill`, select **PI backfill** as the type, and select `taosx_pi_demo` as the target database.
 2. Select a Windows execution host with the PI dependencies and read permissions. When running through Agent, select the corresponding proxy.
@@ -54,11 +54,11 @@ CREATE DATABASE taosx_pi_demo PRECISION 'ms';
 
 Enter both complete times and check the time zone. The format hints in the screenshot are not configured times and do not indicate that backfill has completed.
 
-## 3. Configuration that must be explicit in this example {#本例必须明确的配置}
+## 3. Configuration that must be explicit in this example {#configuration-that-must-be-explicit-in-this-example}
 
 The Point mapping and start and end times together define the backfill scope. The restart compensation time for a real-time PI task cannot replace this bounded historical range.
 
-The default model is generated from the server's actual points. Table names may differ between systems. Download and inspect the model on first configuration, then use its actual names in subsequent queries. For model definitions, see [PI model configuration files](../03-data-ingestion/06-industrial/03-pi/03-models.md). For identity configuration, see [Configure Windows authentication and PI permissions](../03-data-ingestion/06-industrial/03-pi/index.md#配置-windows-认证和-pi-权限).
+The default model is generated from the server's actual points. Table names may differ between systems. Download and inspect the model on first configuration, then use its actual names in subsequent queries. For model definitions, see [PI model configuration files](../03-data-ingestion/06-industrial/03-pi/03-models.md). For identity configuration, see [Configure Windows authentication and PI permissions](../03-data-ingestion/06-industrial/03-pi/index.md#configure-windows-authentication-and-pi-permissions).
 
 ![Single-column model scope filter and default configuration download and upload controls](../assets/pi-4-v34312.webp)
 
@@ -68,7 +68,7 @@ Limit the scope to the test Point before downloading the model. Successful CSV u
 
 :::
 
-## 4. Verification {#验收}
+## 4. Verification {#verification}
 
 ### 4.1 Check the model and time range
 
@@ -89,7 +89,7 @@ WHERE ts >= '2026-11-20T00:00:00Z'
 ORDER BY ts LIMIT 100;
 ```
 
-This compares source and target records in a left-closed, right-open interval. It does not establish the inclusion rules for either endpoint of the backfill task. Check actual endpoint records and out-of-window data separately. For the full explanation, see [PI historical backfill and real-time continuation](../03-data-ingestion/06-industrial/03-pi/04-history-and-realtime.md#历史回填).
+This compares source and target records in a left-closed, right-open interval. It does not establish the inclusion rules for either endpoint of the backfill task. Check actual endpoint records and out-of-window data separately. For the full explanation, see [PI historical backfill and real-time continuation](../03-data-ingestion/06-industrial/03-pi/04-history-and-realtime.md#historical-backfill).
 
 ### 4.2 Compare with the source baseline
 

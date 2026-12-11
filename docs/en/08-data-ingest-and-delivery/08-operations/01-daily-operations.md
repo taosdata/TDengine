@@ -5,7 +5,7 @@ description: "Daily operations"
 sidebar_label: Daily operations
 ---
 
-# Daily operations {#日常操作}
+# Daily operations {#daily-operations}
 
 :::info
 
@@ -21,7 +21,7 @@ Daily maintenance must check both task status and target data. A running task, a
 
 Follow [Xnode registration and maintenance](../07-deployment-and-security/02-xnode-registration.md) and [Agent deployment and maintenance](../07-deployment-and-security/03-agent-deployment.md) for node registration and agent installation. See [SQL management](../09-reference/04-sql-management.md) for exact commands. Do not create, drain, or delete nodes as an incidental part of routine inspection.
 
-## 1. Record before operating {#操作前记录项}
+## 1. Record before operating {#record-before-operating}
 
 First record the task name and ID, source type, target cluster and database, actual execution Xnode, whether taosX-Agent is involved, and the operation time and time zone. Task configuration queries and exports may contain credentials.
 
@@ -47,18 +47,18 @@ When taking over a task for the first time, establish an inspection record in th
 
 Source and target addresses, agent information, and configuration in query results may be sensitive. Keep originals on site and create separate redacted copies for external submission.
 
-## 2. View task metrics {#查看任务指标}
+## 2. View task metrics {#view-task-metrics}
 
 Click **View** in the target task row's **Metrics** area and distinguish **Cumulative Metrics** from **Current Run**. Do not confuse this with **View** in the row action menu, which opens task configuration.
 
 1. Check the task name, ID, and current run start first to ensure this is not a same-name copy or another execution instance.
 2. Use **Current Run** to assess current activity. Record two samples at a fixed interval and compare changes in input, processing, and failures. **Cumulative Metrics** across multiple runs have a different statistical scope and cannot be mixed into current-window rates.
 3. Fields vary by task type. Messages, batches, rows, and points cannot be directly subtracted from one another. See [Metrics dictionary and alert recommendations](../09-reference/06-metrics-and-alerts.md) for field definitions and duplicate-write boundaries. Establish a new baseline after a task restart, run-start change, or node change.
-4. If a panel is empty or shows only old samples, first check whether the task is running, whether those metrics are generated, and whether monitoring continues to update. Do not interpret missing data as zero. To query history, filter instances, or check raw samples, follow [Logs and performance](03-logs-and-performance.md#查看向-taoskeeper-上报的指标) to inspect the monitoring database.
+4. If a panel is empty or shows only old samples, first check whether the task is running, whether those metrics are generated, and whether monitoring continues to update. Do not interpret missing data as zero. To query history, filter instances, or check raw samples, follow [Logs and performance](03-logs-and-performance.md#view-metrics-reported-to-taoskeeper) to inspect the monitoring database.
 
 Even when metrics change, query target data. Do not treat a panel's cumulative write count as the number of unique target rows.
 
-## 3. Start and stop {#启动与停止}
+## 3. Start and stop {#start-and-stop}
 
 Before starting, confirm that the Xnode is online, the source and target are reachable from the actual execution host, and all required plugins, certificates, and files are available. For taosX-Agent collection, check these conditions on the agent host too.
 
@@ -82,9 +82,9 @@ A successful command response is not the end of verification:
 
 Whether stopping and restarting resumes progress depends on the connector, source retention policy, and recovery state saved on the execution host. See [Restarts, checkpoints, and store-and-forward](04-restart-and-recovery.md) before operating.
 
-## 4. Change configuration {#修改配置}
+## 4. Change configuration {#change-configuration}
 
-Export or save the current configuration first, separately preserve recoverable real credentials as described in [Export and import tasks](01-daily-operations.md#导出与导入任务), and record pre-change target samples and source progress. For changes to connection addresses, identities, points, target tables, parsing, or field mapping, stop the task first, change and restart it within a maintenance window, then verify a small scope.
+Export or save the current configuration first, separately preserve recoverable real credentials as described in [Export and import tasks](01-daily-operations.md#export-and-import-tasks), and record pre-change target samples and source progress. For changes to connection addresses, identities, points, target tables, parsing, or field mapping, stop the task first, change and restart it within a maintenance window, then verify a small scope.
 
 :::warning
 
@@ -102,7 +102,7 @@ Use the following steps for each change to make rollback easier:
 4. Observe reads, writes, failures, and lag continuously. Expand the scope only if results meet expectations. Otherwise, do not expand it; retain errors and restore the old configuration.
 5. Reverify after rolling configuration back. Restoring old configuration does not automatically undo data already written. Separately assess backfill and cleanup for incorrect target tables or primary-key changes.
 
-## 5. Copy tasks {#复制任务}
+## 5. Copy tasks {#copy-tasks}
 
 Copying creates another task starting from existing configuration. It does not recover the original task's progress. To continue after maintenance, start the original task instead of copying it first.
 
@@ -111,19 +111,19 @@ Copying creates another task starting from existing configuration. It does not r
 3. Obtain the task owner's confirmation and prepare an isolated scope before submission. A created task may start immediately; do not assume a copy stays stopped. While the original task runs, do not directly submit a copy with the same collection scope and target, to avoid duplicate processing or changing the original task's consumption behavior.
 4. Record the new task ID after submission, check actual status and execution node, and verify with a small set of source records and target queries. Copying configuration does not guarantee inheritance of consumer positions, caches, or plugin recovery files. Do not treat the copy's first run as resumption of the original task.
 
-## 6. Export and import tasks {#导出与导入任务}
+## 6. Export and import tasks {#export-and-import-tasks}
 
 Task export saves task definitions. It is not a target database backup and does not replace protection of consumer positions, agent caches, or plugin recovery state on collection hosts.
 
 Select the tasks to save on the Data In task page and use task export to save a JSON file. Manage it as sensitive configuration and record export time and product version. Save a separate copy before changes to avoid overwriting a version needed for rollback.
 
-With Xnode DSN protection enabled, task export uses ordinary `SHOW XNODE TASKS` results, so sensitive source and target values may be `******`. Such an export preserves definitions but is not a complete backup with recoverable credentials. Importing and copying create new tasks; masks cannot inherit the original task's secrets, and sensitive fields containing that mask are rejected when protection is enabled. Separately preserve real passwords, Tokens, and required certificate materials through controlled secret management or encrypted backups, recording their task-field mappings. Before import, restore real credentials in a controlled copy and check DSN encoding. Do not disable protection to obtain or recover secrets. A redacted diagnostic copy cannot replace these recovery materials. See [TLS, DSNs, and sensitive files](../07-deployment-and-security/06-tls-and-secrets.md#xnode-dsn-保护的部署边界) for the boundaries.
+With Xnode DSN protection enabled, task export uses ordinary `SHOW XNODE TASKS` results, so sensitive source and target values may be `******`. Such an export preserves definitions but is not a complete backup with recoverable credentials. Importing and copying create new tasks; masks cannot inherit the original task's secrets, and sensitive fields containing that mask are rejected when protection is enabled. Separately preserve real passwords, Tokens, and required certificate materials through controlled secret management or encrypted backups, recording their task-field mappings. Before import, restore real credentials in a controlled copy and check DSN encoding. Do not disable protection to obtain or recover secrets. A redacted diagnostic copy cannot replace these recovery materials. See [TLS, DSNs, and sensitive files](../07-deployment-and-security/06-tls-and-secrets.md#deployment-boundaries-of-xnode-dsn-protection) for the boundaries.
 
 Before importing tasks, check Xnodes, taosX-Agent, plugins, certificates, and source/target addresses in the target environment. Do not directly import and start another identical configuration while the original task still runs; this may cause duplicate consumption or writes. Tasks imported from versions earlier than v3.4 require explicit startup. See [Upgrade, rollback, and verification](08-upgrade-and-rollback.md).
 
 After export, confirm that the file is readable, contains the expected tasks, and record the task count. After import, compare names, sources/targets, agents, mappings, and read scopes individually before deciding which tasks to start. If IDs or addresses differ in the target environment, use actual import results, not old records, to search logs. On import failure, retain the complete error and original export file. Do not repeatedly import and create multiple task copies.
 
-## 7. Checks before deleting tasks {#删除任务前的检查}
+## 7. Checks before deleting tasks {#checks-before-deleting-tasks}
 
 First confirm that the task and its original recovery progress are no longer needed. Save its configuration and record the last verified target data position. Deletion behavior differs for ordinary and dual-active tasks:
 
@@ -136,7 +136,7 @@ Deleting a dual-active task cleans up its dedicated subscription resources. Recr
 
 Use start and stop operations for daily task control; confirm deletion separately. Obtain the task owner's confirmation, stop relevant tasks, and save configuration before deleting. After deletion, query the list to check the result and check whether the original execution node is still writing to the target. Task deletion does not clean up target business data; do not infer that data has been removed.
 
-## 8. Daily verification and handover {#日常验收与交接}
+## 8. Daily verification and handover {#daily-verification-and-handover}
 
 At each inspection, confirm at least the following and record exceptions and the person handling them:
 

@@ -1,12 +1,12 @@
 import Link from '@docusaurus/Link';
 
-## 20. InfluxDB Read Parameters {#influxdb-读取参数}
+## 20. InfluxDB Read Parameters {#influxdb-read-parameters}
 
 The following named query parameters belong in the InfluxDB source DSN inside `taosx run --from`. There are 15 case-sensitive keys. This table excludes shared performance, read-mode, health-monitoring, JVM, and target-write parameters and is not a complete plugin parameter list. For form locations, window units, prerequisites, and data verification, see [InfluxDB](../03-data-ingestion/05-databases/08-influxdb.md).
 
 Use `influxdb://host:port` or `influxdb+https://host:port`; without a protocol suffix, HTTP is used. Explicitly provide host and port; 8086 is not supplied automatically. In production, follow source HTTPS and identity requirements. For 1.x, username/password can be in the address authentication section or the query keys below. A same-named query key takes precedence whenever present, even if empty, without fallback. For 2.x, use organization ID and Token, not 1.x username/password configuration.
 
-### 20.1 Connection and Authentication {#连接与认证}
+### 20.1 Connection and Authentication {#connection-and-authentication}
 
 | Parameter and type | When unset and units | Required and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -17,7 +17,7 @@ Use `influxdb://host:port` or `influxdb+https://host:port`; without a protocol s
 | <Link id="influxdb-source-token" /> `token`<br />Token string | None<br />Units: none | Required for 2.x; version 2.0–2.7 selected | Obtain read permissions on the selected Bucket from the source administrator. Confirm change permissions separately if creating DBRP. Do not switch directly to an administrator Token when schema or queries fail. Redact logs before submitting them. |
 | <Link id="influxdb-source-adddbrp" /> `addDbrp`<br />Boolean switch | false<br />Units: none | No; when InfluxQL DBRP mapping is needed | Only the string true enables it. Automatically adding database and retention-policy mappings changes source configuration. Confirm existing mappings and obtain source administrator authorization first. This is not mandatory for initial read-only ingestion and does not replace Bucket read permissions. |
 
-### 20.2 Read Range {#读取范围}
+### 20.2 Read Range {#read-range}
 
 | Parameter and type | When unset and units | Required and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -26,14 +26,14 @@ Use `influxdb://host:port` or `influxdb+https://host:port`; without a protocol s
 | <Link id="influxdb-source-begintime" /> `beginTime`<br />Time string with time zone | None<br />Units: second-precision time format | Yes; startup and read-window calculation | For example 2026-11-20T00:00:00Z or 2026-11-20T08:00:00+08:00. URL-encode plus signs in the DSN. Use a start known to contain data, not a date-only value, a time without a time zone, or a Unix integer. Do not rename the key to begin_time or start. |
 | <Link id="influxdb-source-endtime" /> `endTime`<br />Time string with time zone | No fixed end; continue reading<br />Units: second-precision time format | Recommended for bounded verification; read-window calculation | Same format as beginTime. If the end is later than currently readable source time, the task still waits; a bounded range does not mean immediate completion after submission. Ordinary 1.x tag set queries include the end, 1.x scan queries exclude it, and 2.x Flux queries use range. Verify boundary records separately for each version and mode; counts alone cannot detect duplicates or gaps. |
 
-### 20.3 Naming and Read Method {#命名与读取方式}
+### 20.3 Naming and Read Method {#naming-and-read-method}
 
 | Parameter and type | When unset and units | Required and effective conditions | Usage |
 | --- | --- | --- | --- |
 | <Link id="influxdb-source-tablenamepattern" /> `tableNamePattern`<br />Child table name template | Measurement combined with tag values sorted by tag key; dots become underscores<br />Units: none | No; target child table name generation | For example $&#123;measurement&#125;_$&#123;host&#125;. Variables represent the Measurement or corresponding tags. Missing variables become empty; an empty result or one containing only separators falls back to the default name. Dots become underscores. Check unique names for different tag sets. Partitioning only by Measurement can overwrite data at the same time. Changing the template can write to another set of tables. |
 | <Link id="influxdb-source-read-concurrency-type" /> `read_concurrency_type`<br />Enumeration string | sequence<br />Units: none | No; read-task assignment | Options are queue, average, and sequence. Retain the original task value, or compare source load using the default first. This controls read assignment, separately from maximum read concurrency, tagset/scan mode, and target write concurrency. It does not guarantee target arrival order. |
 
-### 20.4 Logs and Recovery State {#日志与恢复状态}
+### 20.4 Logs and Recovery State {#logs-and-recovery-state}
 
 | Parameter and type | When unset and units | Required and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -41,7 +41,7 @@ Use `influxdb://host:port` or `influxdb+https://host:port`; without a protocol s
 | <Link id="influxdb-source-mode" /> `mode`<br />String | normal<br />Units: none | No; source task configuration | Retain normal. Acceptance of a string does not prove other modes are implemented. Entering resume provides no additional recovery guarantee. Retain original task configuration and state for recovery and check the interrupted time range. |
 | <Link id="influxdb-source-breakpoints" /> `breakpoints`<br />Recovery state string | None<br />Units: Unix nanosecond timestamps per Measurement | Leave unset for initial tasks; source-window filtering based on recovery state | Format: measurement1:timestamp&amp;measurement2:timestamp. Encode separators correctly in the DSN. Units differ from OpenTSDB's millisecond state. Managed by original task state; do not manually advance to current time to skip backlogs. It is not confirmation of individual target writes. Save configuration and state and contact technical support before repairs. |
 
-### 20.5 Configuration and Verification {#配置与验收}
+### 20.5 Configuration and Verification {#configuration-and-verification}
 
 `addDbrp=true` changes source configuration. Have the source administrator confirm existing mappings and change permissions first. HTTP connectivity does not establish Bucket read or target write access. Verify schema retrieval, known-sample reads, and target queries separately. Entering a source version from the examples does not certify compatibility of that actual source or cloud service.
 

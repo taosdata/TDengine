@@ -1,12 +1,12 @@
 import Link from '@docusaurus/Link';
 
-## 22. CSV read parameters {#csv-读取参数}
+## 22. CSV read parameters {#csv-read-parameters}
 
 The following parameters belong inside the CSV source DSN for `taosx run --from`. There are 20 named keys including aliases. They are case-sensitive and are not CSV export options. This table does not cover all upload, sampling, health, transformation, or target write parameters. For the complete procedure, see [CSV](../03-data-ingestion/07-files/01-csv.md).
 
 The format is `csv:/absolute/path/file.csv?has_header=true&batch_size=1000`. Input paths are relative to the host actually running taosX. On Windows, use that host's paths; on Linux, use absolute paths. Paths may point to files or directories, with multiple entries separated by commas. Commas within paths cause ambiguity; first use isolated paths without commas. Shell-quote the complete DSN and URL-encode reserved characters in paths and other text. These options do not have the same effect in CSV export `--to`.
 
-### 22.1 Parsing and fields {#解析与字段}
+### 22.1 Parsing and fields {#parsing-and-fields}
 
 | Parameter and type | When unset and units | Required and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -20,14 +20,14 @@ The format is `csv:/absolute/path/file.csv?has_header=true&batch_size=1000`. Inp
 | <Link id="csv-source-skip-error" /> `skip_error`<br />Boolean | false; explicitly empty means true<br />Unit: none | No; CSV reads and column-count checks | true skips read errors and also permits inconsistent column counts. Missing columns may become nulls; extra columns do not automatically extend the model. This differs from target write archive/discard policies and may leave source content incompletely written. Fix production formatting first; do not enable merely to finish the task. |
 | <Link id="csv-source-null-pattern" /> `null_pattern`<br />Comma-separated text markers | No additional markers; whitespace-only content still becomes null<br />Unit: none | No; converts source fields into content for mapping | For example NULL,N/A. Matches original field bytes exactly regardless of field type; not a regular expression. The entire setting is trimmed before splitting by commas; individual markers are not trimmed again. Ordinary content is then trimmed and NUL characters removed, with empty content becoming null. Confirm the business meaning of text NULL versus actual null first. |
 
-### 22.2 Batches and concurrency {#批次与并发}
+### 22.2 Batches and concurrency {#batches-and-concurrency}
 
 | Parameter and type | When unset and units | Required and effective conditions | Usage |
 | --- | --- | --- | --- |
 | <Link id="csv-source-batch-size" /> `batch_size`<br />Positive integer | 1000<br />Unit: source records/batch | No; reading files | Must be greater than zero. Controls read batches, not total imported rows, file count, or upload concurrency. Observe write and acknowledgment overhead after reducing it, and memory and waits after increasing it. Still verify target results by primary keys and values. |
 | <Link id="csv-source-read-concurrency" /> `read_concurrency`<br />Nonnegative integer | 2 for direct DSN; 0 initially in a new UI form<br />Unit: concurrent file reads | No; scheduling file reads | Explicit 0 uses an automatic concurrency limit of 64, not disabled reading. Do not apply defaults from structures or other connectors. Sorting only orders pending reads; concurrency does not guarantee completion or write order. Establish a baseline with a few files first. |
 
-### 22.3 Files and monitoring {#文件与监听}
+### 22.3 Files and monitoring {#files-and-monitoring}
 
 | Parameter and type | When unset and units | Required and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -41,10 +41,10 @@ The format is `csv:/absolute/path/file.csv?has_header=true&batch_size=1000`. Inp
 | <Link id="csv-source-ack-timeout" /> `ack_timeout`<br />Positive duration with units | 300s<br />Unit: duration, for example 300s | No; waiting for downstream capacity, sending, or acknowledgment | Must be greater than zero. Not a total timeout for the entire file or task. Check logs and target writes first if triggered. Timeout does not prove that nothing was already written; retries may replay unacknowledged records. Do not merely raise the value and claim the issue is resolved. |
 | <Link id="csv-source-sort" /> `sort`<br />Integer enum 0, 1, 2 | 1; empty also means 1<br />Unit: none | No; orders pending files | 0 unsorted, 1 ascending, 2 descending. Paths separated by / sort by depth from shallow to deep, then by case-insensitive full path. Descending reverses paths only at the same depth. For Windows backslash paths, verify actual cross-depth order rather than assuming this depth guarantee. This does not sort file records by time or guarantee concurrent completion order. Do not rely on other undefined values. |
 
-### 22.4 Read verification and recovery boundaries {#读取验收与恢复边界}
+### 22.4 Read verification and recovery boundaries {#read-verification-and-recovery-boundaries}
 
 `skip` skips source records after header processing. It does not first remove physical lines at the beginning of the file before looking for a header. Newlines within fields do not mean new records either. Check the first actual imported record using a small sample. `skip_error=true` also permits inconsistent column counts: missing columns may become null, and extra columns do not automatically extend the target model. It may also skip read errors and cannot guarantee that every invalid original record enters the write error archive. Source records are trimmed, and empty content becomes null. If empty strings or whitespace must be preserved, verify the business model and transformation first.
 
 Direct DSN read concurrency defaults to `2`, and monitoring interval defaults to `60s`. The corresponding initial UI values are `0` and `30` seconds; they are not interchangeable. If monitoring discovers no files, check paths, filenames, and permissions first. Directory scanning filters lowercase `.csv` suffixes before applying `file_pattern` to filenames. Directly reading `.gz` files supports decompression, but that does not mean directory mode discovers `.csv.gz` or uppercase `.CSV` automatically.
 
-With file retention on, completed input is not deleted. With it off, deletion is attempted only after processing and downstream acknowledgment complete. If deletion fails, check each file's status first instead of reuploading completed data. Recovery requires retaining the original task and progress. A standalone CLI is not equivalent to a persistent task checkpoint. File replacement, interruptions, and recent unsaved acknowledgments may cause replay. Verify source primary keys and target values; see [CSV file status and recovery](../03-data-ingestion/07-files/01-csv.md#验收).
+With file retention on, completed input is not deleted. With it off, deletion is attempted only after processing and downstream acknowledgment complete. If deletion fails, check each file's status first instead of reuploading completed data. Recovery requires retaining the original task and progress. A standalone CLI is not equivalent to a persistent task checkpoint. File replacement, interruptions, and recent unsaved acknowledgments may cause replay. Verify source primary keys and target values; see [CSV file status and recovery](../03-data-ingestion/07-files/01-csv.md#verification).

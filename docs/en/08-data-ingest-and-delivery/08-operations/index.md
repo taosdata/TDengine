@@ -5,7 +5,7 @@ description: "Task operations and troubleshooting"
 sidebar_label: Operations and troubleshooting
 ---
 
-# Task operations and troubleshooting {#任务运维与排障}
+# Task operations and troubleshooting {#task-operations-and-troubleshooting}
 
 :::info
 

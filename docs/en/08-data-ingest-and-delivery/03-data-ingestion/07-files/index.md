@@ -7,7 +7,7 @@ sidebar_label: File import
 
 import Link from '@docusaurus/Link';
 
-# File import {#文件导入}
+# File import {#file-import}
 
 :::info
 
@@ -27,7 +27,7 @@ Error archives may need to be extracted into standard Parquet before general-pur
 
 <Link id="cli-file-mapping" />
 
-## 1. Shared preparation for ORC and Parquet {#orc-与-parquet-的共同准备}
+## 1. Shared preparation for ORC and Parquet {#shared-preparation-for-orc-and-parquet}
 
 On the host where taosX is installed and `taosx run` will execute, prepare a small file that has finished writing and `mapping.json`. The runtime identity must be able to read both and access the target taosAdapter. Do not modify input during import or read `.part` files that are still being generated. Use a reader for the corresponding format to record the schema, row count, time range, representative values, and nulls.
 
@@ -53,7 +53,7 @@ In the command, `-f` specifies the source DSN, `-p '@./mapping.json'` reads the 
 
 <Link id="cli-file-validation" />
 
-## 2. Query verification and reruns {#查询验收与重新执行}
+## 2. Query verification and reruns {#query-verification-and-reruns}
 
 Use the queries on the selected format page to check the actual child table, then calculate `COUNT(*)`, `MIN(ts)`, and `MAX(ts)` for the supertable. Use the same device and time window as the source file to compare unique record counts, times, values, types, nulls, and tags. If the target already contains data, restrict checks to this run's scope rather than comparing the entire table count with this run's input. If multiple files contain the same primary keys, do not simply add their row counts to determine the expected target count.
 

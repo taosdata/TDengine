@@ -22,7 +22,7 @@ Entry point: taosExplorer → Data Ingestion → CSV. Execute SQL in the taosExp
 
 Directory monitoring reads a directory on the taosX host and watches for new files. Before configuring it, upload a small file once to check parsing and writes.
 
-## 1. Prepare a test file {#准备测试文件}
+## 1. Prepare a test file {#prepare-a-test-file}
 
 | Item | Prerequisite |
 | --- | --- |
@@ -48,7 +48,7 @@ CREATE STABLE csv_demo.temperatures (ts TIMESTAMP, temperature DOUBLE)
 TAGS (device VARCHAR(32));
 ```
 
-## 2. Upload and import {#上传并导入}
+## 2. Upload and import {#upload-and-import}
 
 1. Add a CSV task and select `csv_demo` as the target database.
 2. Enable header inclusion, set the number of rows to skip to `0`, the field delimiter to a comma, and the quote character to a double quote. This example has no comment lines; do not add extra skips.
@@ -66,7 +66,7 @@ Expand **Payload Transformation**, select **Upload CSV File**, and click **Choos
 
 For this example, keep the original before uploading and manually enable **Keep Processed Files**. Confirm the filename and parsing settings, then click **Parse**. Check the recognized columns and two records, then complete mapping in the next section. Selecting a file alone does not submit a task.
 
-### 2.1 Complete parsing and mapping {#完成解析与映射}
+### 2.1 Complete parsing and mapping {#complete-parsing-and-mapping}
 
 1. Confirm the recognized columns are `ts`, `device`, and `temperature`, both device rows are `d001`, and temperature text is `23.5` and `24.5`. CSV content that looks numeric still needs conversion to the target type. Do not infer its type as if it were a JSON number.
 2. Leave **Extract or Split from Columns** and **Filter** empty for this example. If the actual file also contains a `desc="zoneA,line1"` column, on `desc`, add `split`, delimiter `,`, and column count `2`, then preview `desc_0` and `desc_1`. Outer field quoting and inner splitting are separate steps. Do not add this rule if that column does not exist.
@@ -76,7 +76,7 @@ For this example, keep the original before uploading and manually enable **Keep 
 
 After completing the two-row temperature exercise, see [Extraction, splitting, filtering, and transformation](../03-processing-and-modeling/03-extract-filter-transform.md) and [Target table modeling and field mapping](../03-processing-and-modeling/04-modeling-and-mapping.md) for syntax when adding processing rules.
 
-### 2.2 Example with splitting and filtering {#带拆分与过滤的示例}
+### 2.2 Example with splitting and filtering {#example-with-splitting-and-filtering}
 
 The following figures use a different electric meter file with columns `ts,current,voltage,phase,desc,id` to illustrate the order of checks after parsing. Do not add its fields directly to the preceding temperature task. Dates in the figures are sample data. For actual imports, replace them with times within target retention and retain an explicit time zone.
 
@@ -98,7 +98,7 @@ The following figures use a different electric meter file with columns `ts,curre
 
 These figures show the configuration process. They do not replace the two-row verification of the temperature exercise, and old sample dates or demonstration column types must not be copied directly into production models.
 
-## 3. Switch to directory monitoring {#改为目录监听时}
+## 3. Switch to directory monitoring {#switch-to-directory-monitoring}
 
 The monitored directory must be an absolute path readable by the process on the taosX host, not a same-named directory on the browser host or in another container. Configure the matching regular expression to include only files that have finished writing. Write files outside the input directory first, then deliver them according to the agreed process to avoid reading incomplete files.
 
@@ -110,7 +110,7 @@ With **Monitor New Files** off, the task completes after processing initial file
 
 ![Monitoring interval in seconds shown after enabling new file monitoring](../../assets/csv-watch-v34312.webp)
 
-### 3.1 Check each parsing setting {#解析配置逐项核对}
+### 3.1 Check each parsing setting {#check-each-parsing-setting}
 
 | Option | Purpose | How to check |
 | --- | --- | --- |
@@ -127,7 +127,7 @@ For example, with header inclusion enabled for the temperature file above, a ski
 
 Direct DSN parsing, read concurrency, null markers, and monitoring parameters are documented centrally in [CSV read parameters](../../09-reference/03-dsn-and-parameters.md#csv-read-options). These are read-side options, not CSV export options. Configure UI upload concurrency and parse rows according to their own meanings.
 
-### 3.2 Prepare the directory exercise {#准备目录练习}
+### 3.2 Prepare the directory exercise {#prepare-the-directory-exercise}
 
 The following creates a new isolated directory on the taosX host. Stop if it already exists to avoid mixing in existing input. Do not change service permissions. If the creator and taosX service identities differ, obtain administrator approval for access first. File contents still use the two records above, without expanding the business object scope.
 
@@ -144,7 +144,7 @@ printf '%s\n' 'ts,device,temperature' \
   '1795132800000,d001,23.5' '1795132801000,d001,24.5' \
   > "$input_directory/temperature-001.csv"
 ls -l "$input_directory"
-printf '页面填写绝对路径：%s\n' "$input_directory"
+printf 'Absolute path entered on the page: %s\n' "$input_directory"
 ```
 
 Enter the command's absolute path output on the page. Do not enter `$HOME` directly and expect the service to expand it to the interactive user's directory. For taosX in a container, use its visible mount path, not a same-named host path directly.
@@ -156,7 +156,7 @@ Run in PowerShell on the Windows taosX host:
 
 ```powershell
 $inputDirectory = 'C:\taosx-csv-demo'
-if (Test-Path -LiteralPath $inputDirectory) { throw '目录已存在，请使用新的测试目录。' }
+if (Test-Path -LiteralPath $inputDirectory) { throw 'The directory already exists. Use a new test directory.' }
 New-Item -ItemType Directory -Path $inputDirectory -ErrorAction Stop | Out-Null
 $csvContent = "ts,device,temperature`n1795132800000,d001,23.5`n1795132801000,d001,24.5`n"
 [System.IO.File]::WriteAllText((Join-Path $inputDirectory 'temperature-001.csv'), $csvContent, [System.Text.UTF8Encoding]::new($false))
@@ -172,13 +172,13 @@ Select the directory-read tab **Configure CSV Address**, enter the absolute path
 
 Directory scans first select lowercase `.csv` suffixes, then apply the matching pattern to filenames. If a file is named `temperature-001.CSV` or `temperature-001.csv.gz`, changing only the regular expression does not make directory scanning discover it. Deliver `.csv` files that follow the agreement first. Direct compressed-file reading and directory discovery are separate behaviors. One successful single-file read does not verify directory monitoring.
 
-### 3.3 Subdirectories and order {#子目录与顺序}
+### 3.3 Subdirectories and order {#subdirectories-and-order}
 
 Directory mode can include files in subdirectories. Paths separated by `/` are compared by depth first, with shallower files first; paths at the same depth are sorted case-insensitively. Ascending order sorts paths ascending, and descending order sorts paths descending, but descending order does not change the depth rule above. If Windows input paths or discovered paths use `\`, do not promise the same ordering across depths. Verify the actual directories first. For an exercise with strict ordering requirements, use a single-level directory initially. Unsorted mode uses discovery order, not a stable filename order.
 
 Sorting determines the order of files awaiting reads. It does not guarantee the same completion order under concurrent processing or sort records within a file by time. If multiple files contain the same table and primary key, confirm that final updates meet business expectations even if filenames have an order. If strict order is required, have the task maintainer check read concurrency and delivery procedures, then verify with a small sample. Do not only adjust filenames.
 
-## 4. Advanced options and write error policy {#高级选项与写入异常策略}
+## 4. Advanced options and write error policy {#advanced-options-and-write-error-policy}
 
 Before submitting, check batches and concurrency under **Advanced Options**. Establish a baseline with one file first. Concurrent completion order does not prove time order. Then check error actions, particularly null times, nulls in table name templates, column lengths, and automatic table creation. Archiving or discarding may leave fewer target rows than input rows. A file marked as processed does not replace target verification. Keep original input available; error archives are not complete file backups.
 
@@ -196,9 +196,9 @@ CSV read `skip_error` differs from target write error policies. Enabling `skip_e
 <Link id="缓存与归档的保留设置" />
 <Link id="保存后怎样验收" />
 
-For target error actions, defaults, and cache and archive settings, see [Write errors](../03-processing-and-modeling/05-write-errors.md#按错误选择写入异常策略). For viewing and extracting archives, see [Logs and performance](../../08-operations/03-logs-and-performance.md).
+For target error actions, defaults, and cache and archive settings, see [Write errors](../03-processing-and-modeling/05-write-errors.md#choose-write-error-policies-by-error). For viewing and extracting archives, see [Logs and performance](../../08-operations/03-logs-and-performance.md).
 
-## 5. Verification {#验收}
+## 5. Verification {#verification}
 
 Run in the taosExplorer Data Browser or taos CLI:
 
@@ -209,7 +209,7 @@ WHERE ts IN (1795132800000, 1795132801000) ORDER BY ts;
 
 Expect two rows with values `23.5` and `24.5`, both for device `d001`. To verify directory monitoring, deliver a separate new file and confirm its target records, not just that the task remains running.
 
-### 5.1 View task and per-file results {#查看任务和逐文件结果}
+### 5.1 View task and per-file results {#view-task-and-per-file-results}
 
 1. Return to the Data Ingestion task list and locate the original task by the name and ID recorded at creation. Use **Edit** on the original task when changing the read scope. Copying creates another task and does not recover the original progress. For checks before starting, stopping, or deleting, see [Daily operations](../../08-operations/01-daily-operations.md).
 2. Click **View** for the task to open the metrics window. **Cumulative Metrics** shows retained historical totals; **Current Run** shows this round's processing. Confirm the run start before and after restarting. Do not directly subtract data from different runs.
@@ -226,7 +226,7 @@ Expect two rows with values `23.5` and `24.5`, both for device `d001`. To verify
 
 The table also lists status identifiers to help compare wording across delivered UIs. The file list supports runtime Troubleshooting; it is not a permanent audit inventory for large imports. Retain a separate delivered-file inventory and verification records. With file retention enabled, completed files remain in the input directory as expected.
 
-### 5.2 Interpret CSV metrics {#解读-csv-指标}
+### 5.2 Interpret CSV metrics {#interpret-csv-metrics}
 
 | Metric | Purpose and interpretation |
 | --- | --- |
@@ -239,9 +239,9 @@ The table also lists status identifiers to help compare wording across delivered
 
 For example, if the electric meter example reads ten rows and filters out two rows for device `1`, eight target rows may be correct. Completed-file row counts need not equal target write counts in that case. Same-key overwrites, extraction and splitting, and error archiving also change this relationship. The earlier temperature exercise has no filter and still requires verification by its two specified primary keys and values. Do not substitute the other example's "eight rows".
 
-Whether these fields appear in the UI or monitoring tables depends on the actual task and reporting. Missing fields or samples do not mean zero. For accessing the taosKeeper monitoring database and choosing instances and run windows, see [Logs and performance](../../08-operations/03-logs-and-performance.md#查看向-taoskeeper-上报的指标). For cross-connector metrics, see [Metrics dictionary and alert recommendations](../../09-reference/06-metrics-and-alerts.md). If a file fails, do not reupload all files. First locate the failed path, acknowledged scope, and target results.
+Whether these fields appear in the UI or monitoring tables depends on the actual task and reporting. Missing fields or samples do not mean zero. For accessing the taosKeeper monitoring database and choosing instances and run windows, see [Logs and performance](../../08-operations/03-logs-and-performance.md#view-metrics-reported-to-taoskeeper). For cross-connector metrics, see [Metrics dictionary and alert recommendations](../../09-reference/06-metrics-and-alerts.md). If a file fails, do not reupload all files. First locate the failed path, acknowledged scope, and target results.
 
-## 6. Troubleshooting and recovery {#故障排查与恢复}
+## 6. Troubleshooting and recovery {#troubleshooting-and-recovery}
 
 For incorrect column counts, first check the delimiter, quote character, and header setting. For incorrect times, check millisecond units and retention. If monitoring finds no new files, check the actual host, path permissions, and matching rules first. If preview shows two rows but the target does not, check field mapping.
 

@@ -19,7 +19,7 @@ Entry point: taosExplorer → Data In → Microsoft SQL Server.
 
 The actual reading host is taosX or the selected taosX-Agent. It needs source-table read permissions and an encrypted connection that meets source policy.
 
-## 1. Prerequisites {#前置条件}
+## 1. Prerequisites {#prerequisites}
 
 Ask the DBA for the actual host, port, database, identity, and certificate configuration, and confirm the service supports the required TLS. This example assumes source test table `dbo.readings` with `ts`, `device`, and `temperature`. Confirm the `ts` type. SQL Server `timestamp` is a row-version value, not a business-time column.
 
@@ -38,7 +38,7 @@ CREATE STABLE mssql_demo.temperatures (ts TIMESTAMP, temperature DOUBLE)
 TAGS (device VARCHAR(32));
 ```
 
-## 2. Minimal Configuration {#最小配置}
+## 2. Minimal Configuration {#minimal-configuration}
 
 1. Add a Microsoft SQL Server data source, select `mssql_demo` and the agent to use, and enter connection and authentication details.
 2. Configure encryption and CA according to source requirements, then check connectivity. **Trust Certificate** changes certificate verification; enabling it is not a general troubleshooting solution.
@@ -68,7 +68,7 @@ Under **SQL Query**, enter the subtable query if needed, SQL template, start/end
 
 </details>
 
-### 2.1 Samples and Mapping {#样例与映射操作}
+### 2.1 Samples and Mapping {#samples-and-mapping}
 
 This example maps `ts`, `device`, and `temperature`. Time must come from a business date column, not `timestamp`/`rowversion`. Determine numeric types from source table definitions and recognition results.
 
@@ -87,7 +87,7 @@ The `test_mssql_001` name and various integer columns in the image are not part 
 
 </details>
 
-## 3. Key Differences {#关键差异}
+## 3. Key Differences {#key-differences}
 
 | Connection option | Meaning and considerations |
 | --- | --- |
@@ -106,7 +106,7 @@ The new-task UI initially sets **Encryption** to `Off`. Direct connection parame
 
 `${start}`/`${end}` expand to datetime strings with offsets; `${start_no_tz}`/`${end_no_tz}` have no offset, and `${start_date}`/`${end_date}` contain only dates. `datetime2` itself does not store a time zone, so confirm the source data's time convention. Its ability to participate in conversion does not make it time-zone-aware. The UI initially sets query interval to 1 day and delay to 0 seconds; explicitly reduce the window for the first test. Initial samples are 5 rows with a 30-second timeout, not validation of a complete window.
 
-Time placeholders use window bounds as wall-clock time in the task time zone. Datetime expands to second precision, with quotes already added by taosX. For the task time zone source, offset validation triggered by offset-aware placeholder pairs, and source-type read rules, see [Time and Time Zone](01-relational-rules.md#time-and-time-zone). Query Interval only divides windows; see [Query Interval and Delay](01-relational-rules.md#查询间隔与延迟) for the delay watermark and approximately once-per-second continuous checks. Incorrect time types or implicit conversion can produce empty windows or shifted times. Successful execution alone does not prove correct results.
+Time placeholders use window bounds as wall-clock time in the task time zone. Datetime expands to second precision, with quotes already added by taosX. For the task time zone source, offset validation triggered by offset-aware placeholder pairs, and source-type read rules, see [Time and Time Zone](01-relational-rules.md#time-and-time-zone). Query Interval only divides windows; see [Query Interval and Delay](01-relational-rules.md#query-interval-and-delay) for the delay watermark and approximately once-per-second continuous checks. Incorrect time types or implicit conversion can produce empty windows or shifted times. Successful execution alone does not prove correct results.
 
 :::warning
 
@@ -116,7 +116,7 @@ For direct configuration types, defaults, and conditions, see [SQL Server Read P
 
 SQL Server continuous queries use a fixed 10-second minimum window and have no `live_sync_min_window` query key. Do not copy the same-named MySQL or PostgreSQL parameter. The task time zone does not automatically set the source session time zone. Queries must return a single result set with unique, nonempty aliases for every column. Check result-set count and column names before saving, rather than discovering problems during sampling.
 
-## 4. Advanced Options and Write Error Policies {#高级选项与写入异常策略}
+## 4. Advanced Options and Write Error Policies {#advanced-options-and-write-error-policies}
 
 Before submission, expand **Advanced Options** and record initial read concurrency, batch, and health-monitoring values. Tune one setting at a time against a baseline under the same load. Before handling errors, distinguish source query failures from target write failures. These policies do not fix SQL Server authentication or query errors. Preview time columns, NULLs, and numeric boundaries using actual samples. Do not map `timestamp`/`rowversion` as datetime merely because of its name.
 
@@ -128,11 +128,11 @@ For direct DSN defaults, zero values, and scope of read concurrency and output b
 
 For querying error archives and backfill boundaries, see [Write Errors and Invalid Data](../03-processing-and-modeling/05-write-errors.md).
 
-## 5. Verification {#验收}
+## 5. Verification {#verification}
 
 Query the actual target child table in taosExplorer's Data Browser or the taos CLI, for example `SELECT ts, temperature, device FROM mssql_demo.t_d001 ORDER BY ts LIMIT 20;`, and compare it with the same source window. If the source time type has low precision, do not describe precision that never existed as target-side loss.
 
-## 6. Troubleshooting {#故障排查}
+## 6. Troubleshooting {#troubleshooting}
 
 | Symptom | Checks |
 | --- | --- |
@@ -142,6 +142,6 @@ Query the actual target child table in taosExplorer's Data Browser or the taos C
 
 For other task, write, and runtime issues, see [Troubleshooting by Symptom](../../08-operations/06-troubleshooting.md).
 
-## 7. Stop, Resume, and Limitations {#停止恢复与限制}
+## 7. Stop, Resume, and Limitations {#stop-resume-and-limitations}
 
 Stop the original task and record windows. After resuming, check unfinished ranges. Tasks do not automatically migrate stored procedures, SQL Server logins, or business indexes, and do not guarantee capture of all historical changes and deletions.

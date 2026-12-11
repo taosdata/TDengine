@@ -10,7 +10,7 @@ import Link from '@docusaurus/Link';
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-# Tuning and resource control {#调优与资源控制}
+# Tuning and resource control {#tuning-and-resource-control}
 
 :::tip
 
@@ -22,7 +22,7 @@ Where to operate: task advanced options in taosExplorer, `taosx.toml` or `agent.
 
 Tuning aims to keep taosX, collection agent, and target service resource use controlled while meeting data timeliness and completeness requirements.
 
-## 1. Common tuning: measure first, change one setting {#常用调优先测量再改一项}
+## 1. Common tuning: measure first, change one setting {#common-tuning-measure-first-change-one-setting}
 
 Record a baseline using [Logs and performance](03-logs-and-performance.md). Locate whether the limit comes from the source, network, parsing and transformation, target writes, or intentional resource restrictions. Change only one category of settings at a time, recording original values, expected improvement, and rollback conditions.
 
@@ -40,7 +40,7 @@ First check [Shared advanced field applicability](../09-reference/03-dsn-and-par
 
 Before changes, use [Configuration files](../09-reference/02-configuration.md) to distinguish process budgets from task DSN parameters. CLI `--jobs` sets runtime threads; it is not connector `workers` or total task count. Agent and taosX budgets are independent. Changing one end does not mean the entire path is rate-limited.
 
-### 1.1 Make a reversible adjustment {#执行一次可回退的调整}
+### 1.1 Make a reversible adjustment {#make-a-reversible-adjustment}
 
 1. Obtain a baseline for the same task using SQL or Grafana as described in [Logs and performance](03-logs-and-performance.md), such as 10 consecutive minutes of input, writes, failures, and target lag. Note run start and load.
 2. If failures keep increasing, fix their causes before performance tuning. If the target is saturated, arrange target capacity or reduce input first instead of increasing concurrency and worsening congestion.
@@ -51,7 +51,7 @@ Before changes, use [Configuration files](../09-reference/02-configuration.md) t
 <Tabs groupId="operating-system">
 <TabItem value="linux" label="Linux">
 
-### 1.2 Observe process resources on Linux {#在-linux-主机观察进程资源}
+### 1.2 Observe process resources on Linux {#observe-process-resources-on-linux}
 
 In Bash on the actual taosX or agent host, use procps `ps` to find relevant processes and `top` for continuous observation. Minimal containers may lack these tools. Use the original deployment method to inspect from an environment with process visibility; do not start another business process:
 
@@ -90,7 +90,7 @@ On Windows, use Task Manager to view CPU and memory for taosX, agent, and connec
 
 <Link id="message-batch-settings" />
 
-### 1.3 MQTT and Sparkplug B message batching {#mqtt-与-sparkplug-b-消息批处理}
+### 1.3 MQTT and Sparkplug B message batching {#mqtt-and-sparkplug-b-message-batching}
 
 Batch settings in these two entries have the same meanings. See each source page for initial form values; do not generalize them to Kafka or query sources.
 
@@ -103,7 +103,7 @@ Batch settings in these two entries have the same meanings. See each source page
 
 Use the baseline and rollback steps above, checking new-message lag and data that must be retained. Do not improve metrics by discarding backlog. Configure MQTT wait queues, real-time caches, and raw-data retention separately using its source page. Sparkplug B does not offer the same three switches.
 
-## 2. Set process resource budgets {#设置进程资源预算}
+## 2. Set process resource budgets {#set-process-resource-budgets}
 
 Use `taosx.toml` for service mode and `agent.toml` for collection agents. Configure each process independently. Default configuration directories are `/etc/taos` on Linux and `C:\TDengine\cfg` on Windows. Standalone `taosx run` uses its supported `--resource.*` options; check `taosx run --help` first.
 
@@ -128,7 +128,7 @@ Units use `1 MiB = 1024 × 1024` bytes and measure data payload handed to the wr
 
 Restart the relevant process in a maintenance window after changes. Confirm in startup logs that resource limits are enabled, then repeat baseline measurements. Restoring original configuration also requires a restart. To retain the section while disabling resource control, set `enabled = false`.
 
-### 2.1 Confirm budgets are active {#确认预算生效}
+### 2.1 Confirm budgets are active {#confirm-budgets-are-active}
 
 First search the relevant process logs for `resource memory brake armed`, `resource egress bucket armed`, or `resource cpu brake armed` and check actual budgets. See [Error codes and log keywords](07-errors-and-keywords.md) for search methods. These `armed` messages mean activation, not failure.
 
@@ -156,7 +156,7 @@ Compare increments in cumulative waits and counts within the same process run, a
 
 <!-- autocorrect-disable -->
 
-## 3. Advanced tuning: CPU and resource boundaries {#高级调优cpu-与资源边界}
+## 3. Advanced tuning: CPU and resource boundaries {#advanced-tuning-cpu-and-resource-boundaries}
 
 <!-- autocorrect-enable -->
 
@@ -171,9 +171,9 @@ Resource control has these boundaries:
 - Connector buffering still requires actual process monitoring. A budget on taosX does not automatically set the same budget on an agent on another host.
 - Observe taosX-Agent resource control through agent logs and system monitoring on its host. taosX-Agent does not provide an endpoint for reading `resource_*` metrics.
 
-See [Resource configuration mapping](../09-reference/02-configuration.md#资源配置映射) for detailed defaults, environment variables, and platform restrictions. Before first use on a platform, verify with the actual distribution and task.
+See [Resource configuration mapping](../09-reference/02-configuration.md#resource-configuration-mappings) for detailed defaults, environment variables, and platform restrictions. Before first use on a platform, verify with the actual distribution and task.
 
-## 4. Control disk growth {#控制磁盘增长}
+## 4. Control disk growth {#control-disk-growth}
 
 Distinguish logs, raw-data retention, error archives, pending-write caches, agent persistent queues, and database backups by directory purpose. Locate the growing directory and owning task before deciding how to handle it.
 
@@ -181,7 +181,7 @@ Error archives support diagnosis and backups support recovery; neither replaces 
 
 :::warning
 
-Pending-rewrite caches for target writes are not automatically evicted by retention days or file count. The interface's space setting is actually a single-file rotation threshold and does not limit total directory usage. Do not rely on default settings such as `30d`, `100` files, or `1GB` to prevent caches filling disks. See [Write error policies](../03-data-ingestion/03-processing-and-modeling/05-write-errors.md#按错误选择写入异常策略) for full parameters and archive cleanup rules. Distinguish archives from pending-rewrite caches when checking capacity and configuring alerts.
+Pending-rewrite caches for target writes are not automatically evicted by retention days or file count. The interface's space setting is actually a single-file rotation threshold and does not limit total directory usage. Do not rely on default settings such as `30d`, `100` files, or `1GB` to prevent caches filling disks. See [Write error policies](../03-data-ingestion/03-processing-and-modeling/05-write-errors.md#choose-write-error-policies-by-error) for full parameters and archive cleanup rules. Distinguish archives from pending-rewrite caches when checking capacity and configuring alerts.
 
 :::
 
@@ -222,7 +222,7 @@ Replace `$queueDir` with the real cache directory. `Sum` is the current total fi
 </TabItem>
 </Tabs>
 
-## 5. Configure, inspect, and clean up raw-data retention {#配置查看与清理原始数据留存}
+## 5. Configure, inspect, and clean up raw-data retention {#configure-inspect-and-clean-up-raw-data-retention}
 
 Enable raw-data retention only for connectors that support it. It adds disk and I/O load on the actual collection host and may retain sensitive business data.
 
@@ -234,7 +234,7 @@ List recently updated files first, then inspect a small file or stable copy. Do 
 
 Retention rules vary by connector. MQTT handles retention by daily files. AVEVA Historian `keep_raw_data_days` actually controls the count of rotated files and cannot promise a number of retained days. Do not generalize one connector's parameter meanings to others.
 
-### 5.1 Inspect OPC regular point-value retention {#查看-opc-普通点值留存}
+### 5.1 Inspect OPC regular point-value retention {#inspect-opc-regular-point-value-retention}
 
 OPC UA and OPC DA regular point-value retention files start with `opc_data.dump.` followed by rotation time. Contents are headerless CSV. These are not OPC point mapping CSV files or error archives; do not upload them as point lists or interpret them with `taosx archive`. Event subscriptions are not verified using this regular point-value format.
 
@@ -290,7 +290,7 @@ Get-Content -LiteralPath $raw_files[0].FullName -Encoding UTF8 -TotalCount 6
 
 This is only a text preview; six lines do not necessarily represent six complete CSV records. Use a CSV tool on a stable copy for strings containing newlines. A file still being written may not yet show the latest data. For missing lines, first check `dump channel is full`, `failed to write csv`, path permissions, and remaining disk space. File existence does not establish complete collection or writes. Retention adds queue and disk load; it is not an optimization to reduce collection pressure. Cleanup rules do not replace disk capacity alerts.
 
-### 5.2 Inspect pSpace raw-data retention {#查看-pspace-原始留存}
+### 5.2 Inspect pSpace raw-data retention {#inspect-pspace-raw-data-retention}
 
 When pSpace retention is enabled, data is appended to UTF-8 TSV files on the actual reading host, named `rawdata-YYYY-MM-DD.tsv`. The date is the day the plugin runs, not each record's business date. The default directory is `./rawdata` under the plugin working directory and is not automatically isolated by task. Use `keep_raw_data_dir` to specify separate controlled absolute directories for different tasks.
 
@@ -308,7 +308,7 @@ find "$raw_dir" -maxdepth 1 -type f -name 'rawdata-*.tsv' -printf '%f\n' |
 sample_name=$(find "$raw_dir" -maxdepth 1 -type f -name 'rawdata-*.tsv' -printf '%f\n' |
     LC_ALL=C sort | tail -n 1)
 if [ -z "$sample_name" ]; then
-    printf '%s\n' '未找到 pSpace 留存文件，请检查任务和目录' >&2
+    printf '%s\n' 'No pSpace retention files found. Check the task and directory.' >&2
     exit 1
 fi
 head -n 6 -- "$raw_dir/$sample_name"
@@ -324,7 +324,7 @@ $rawDir = 'C:\taosx-diagnostics\pspace-task'
 $rawFiles = @(Get-ChildItem -LiteralPath $rawDir -Filter 'rawdata-*.tsv' -File |
     Sort-Object Name -Descending)
 $rawFiles | Select-Object -First 5 Name, Length, LastWriteTime
-if ($rawFiles.Count -eq 0) { throw '未找到 pSpace 留存文件，请检查任务和目录' }
+if ($rawFiles.Count -eq 0) { throw 'No pSpace retention files found. Check the task and directory.' }
 Get-Content -LiteralPath $rawFiles[0].FullName -Encoding UTF8 -TotalCount 6
 ```
 
@@ -337,7 +337,7 @@ pSpace `keep_raw_data_days` does not guarantee corresponding automatic expiry cl
 
 After troubleshooting, disable retention and restart the task. Confirm that no new files of this type appear. Before cleanup, save samples still needed for analysis and check file ownership, time ranges, and retention requirements. Remove only raw data files confirmed no longer needed; do not recursively clean the entire task directory. Verify actual automatic-rotation retention against file inventories, not just configuration values.
 
-## 6. Change verification and rollback {#变更验收与回退}
+## 6. Change verification and rollback {#change-verification-and-rollback}
 
 Compare before and after under similar load and duration: target data completeness, lag, backlog, failure counts, and host resources. Meeting a budget while failing to catch up within source retention is not successful tuning.
 

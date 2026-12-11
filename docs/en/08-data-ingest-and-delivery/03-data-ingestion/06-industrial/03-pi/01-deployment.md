@@ -5,7 +5,7 @@ description: "PI collection options"
 sidebar_label: Deployment options
 ---
 
-# PI collection options {#pi-采集方案}
+# PI collection options {#pi-collection-options}
 
 :::info
 
@@ -13,9 +13,9 @@ Choose the Windows host that reads PI and the path that carries data to central 
 
 :::
 
-Entry point: deployment planning and agent selection in taosExplorer. Before creating a task, prepare the collection software, identity, and permissions described in [PI prerequisites](index.md#前置条件).
+Entry point: deployment planning and agent selection in taosExplorer. Before creating a task, prepare the collection software, identity, and permissions described in [PI prerequisites](index.md#prerequisites).
 
-## 1. Three topologies {#三种拓扑}
+## 1. Three topologies {#three-topologies}
 
 | Option | Data path | When to use it | Main checks |
 | --- | --- | --- | --- |
@@ -29,7 +29,7 @@ The default PI Data Archive port is TCP `5450`, and the default AF Server port i
 
 Arrows show business data flow. Use the port matrix to determine which side initiates each connection. For agent installation and registration, see [Agent deployment and maintenance](../../../07-deployment-and-security/03-agent-deployment.md). Agent mode is not equivalent to transmission through a physical unidirectional gateway.
 
-## 2. Preparing multiple sources and redundancy {#多源与冗余准备}
+## 2. Preparing multiple sources and redundancy {#preparing-multiple-sources-and-redundancy}
 
 :::warning
 
@@ -39,7 +39,7 @@ For example, two plants may both have a `Meter_001_Voltage` Point, but the Point
 
 For general registration and maintenance of multiple Xnodes, see [Multi-node takeover and maintenance](../../../07-deployment-and-security/04-multi-node-maintenance.md). PI takeover also requires Windows dependencies, the collection identity, and the model on the candidate path. A second Xnode does not automatically acquire the original node's discovery state. For recovery checks, see [PI task maintenance and recovery](05-maintenance.md).
 
-## 3. Deployment verification {#部署验收}
+## 3. Deployment verification {#deployment-verification}
 
 1. Identify the locations of the browser, taosX, Windows collection host, Data Archive, optional AF, and target cluster.
 2. Test source network connectivity from the actual collection host. Use the actual identity to read `Meter_001_Voltage` and a range of archived records.

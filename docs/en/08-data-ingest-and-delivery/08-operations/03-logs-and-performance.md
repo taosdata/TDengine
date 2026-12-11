@@ -10,7 +10,7 @@ import Link from '@docusaurus/Link';
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-# Logs and performance {#日志与性能}
+# Logs and performance {#logs-and-performance}
 
 :::info
 
@@ -22,14 +22,14 @@ Where to operate: logs on the actual execution host; the TDinsight for taosX das
 
 First record the failure time, time zone, task ID, and actual execution host, then follow these steps.
 
-## 1. Find the task's logs {#找到任务对应的日志}
+## 1. Find the task's logs {#find-the-task-s-logs}
 
-### 1.1 Confirm the host, directory, and files {#确认主机目录和文件}
+### 1.1 Confirm the host, directory, and files {#confirm-the-host-directory-and-files}
 
 1. Run `SHOW XNODE TASKS;` and `SHOW XNODE JOBS;` in the taosExplorer Data Browser or taos CLI. Record the target task's ID, execution node, and failure reason. Check node addresses with `SHOW XNODES;`.
 2. Log in to the taosX host actually executing the task and check `path` in the `[log]` section of the `taosx.toml` used at startup. Default directories are `/var/log/taos` on Linux and `C:\TDengine\log` on Windows. If startup arguments override configuration, use the actual value.
-3. Find `taosx_<实例 ID>_<日期>.log` and its rotated files covering the failure period. The instance ID in the filename is not the task ID. One process log may contain multiple tasks.
-4. For tasks using taosX-Agent, also check the log directory in `agent.toml` on the agent host and collect `taosx_agent_<实例 ID>_<日期>.log` and relevant connector logs. Do not check only the taosExplorer host.
+3. Find `taosx_<instance ID>_<date>.log` and its rotated files covering the failure period. The instance ID in the filename is not the task ID. One process log may contain multiple tasks.
+4. For tasks using taosX-Agent, also check the log directory in `agent.toml` on the agent host and collect `taosx_agent_<instance ID>_<date>.log` and relevant connector logs. Do not check only the taosExplorer host.
 
 <Tabs groupId="operating-system">
 <TabItem value="linux" label="Linux">
@@ -87,17 +87,17 @@ Replace the path, instance ID, date, and task ID. `-Context 3,5` displays 3 line
 </TabItem>
 </Tabs>
 
-### 1.2 What to retain from logs {#日志留存内容}
+### 1.2 What to retain from logs {#what-to-retain-from-logs}
 
 Record the first error, complete error code and message, surrounding connection or retry records, and last error time. Correlate the same period by task ID, job ID, and host. See [Error codes and log keywords](07-errors-and-keywords.md) for specific search strings.
 
 Before temporarily increasing log verbosity, save the original configuration and agree on an observation duration. Follow the [Log reload procedure](../09-reference/02-configuration.md#log-reload) to change settings, check evidence that they took effect, and restore them. Only the global log level and module filtering rules fall within this reload scope. Apply path and rotation changes under a maintenance plan. Restore the original level after diagnosis and check disk usage. Do not start a second `taosx serve` beside an existing service to obtain logs.
 
-## 2. View metrics reported to taosKeeper {#查看向-taoskeeper-上报的指标}
+## 2. View metrics reported to taosKeeper {#view-metrics-reported-to-taoskeeper}
 
 taosKeeper receives metrics and writes them to a TDengine monitoring database. It is not a graphical interface for viewing charts. After configuring reporting, use Grafana dashboards or SQL to view data.
 
-### 2.1 Confirm where monitoring data is stored {#确认监控数据存储位置}
+### 2.1 Confirm where monitoring data is stored {#confirm-where-monitoring-data-is-stored}
 
 Confirm the following with the monitoring administrator:
 
@@ -110,7 +110,7 @@ Confirm the following with the monitoring administrator:
 
 The SQL below uses database `log`. Replace it with the actual monitoring database name where different. Confirm tables and fields through queries instead of guessing.
 
-### 2.2 View charts in Grafana {#在-grafana-中查看曲线}
+### 2.2 View charts in Grafana {#view-charts-in-grafana}
 
 1. Open the deployed Grafana and go to the TDengine data source configuration. Confirm that the data source connects to the monitoring cluster's taosAdapter address identified above and passes the connection test.
 2. Import **TDinsight for taosX** on the data source's **Dashboards** tab, or open it if already imported. Do not use **TDinsight for 3.x**, which shows only taosd and taosAdapter.
@@ -120,7 +120,7 @@ The SQL below uses database `log`. Replace it with the actual monitoring databas
 
 If Grafana or the TDengine data source plugin is not deployed, or dashboard import fails, see [Operations monitoring](../../12-operations-and-tooling/02-operations/05-monitor.md). Until dashboard configuration is complete, use the SQL queries below directly. Follow that guide for Grafana data source plugin requirements and installation.
 
-### 2.3 Query the monitoring database {#在-taos-cli-中查询监控库}
+### 2.3 Query the monitoring database {#query-the-monitoring-database}
 
 Run in the monitoring cluster's taosExplorer Data Browser or taos CLI. First check which supertables have been created:
 
@@ -189,7 +189,7 @@ ORDER BY _ts DESC LIMIT 20;
 
 Use the same time range for task and resource queries. To check a connector or agent, first run `DESCRIBE` on its supertable and confirm tags, then filter for the same task or agent. Do not aggregate all instances directly.
 
-### 2.4 Checks when metrics are missing {#没有指标时按顺序检查}
+### 2.4 Checks when metrics are missing {#checks-when-metrics-are-missing}
 
 1. `SHOW log.STABLES` fails: confirm connection to the monitoring cluster, the correct database name, and query permissions.
 2. Table does not exist: check whether reporting is enabled, whether the task has run, and whether taosKeeper logs show receiving or ingestion errors.
@@ -199,7 +199,7 @@ Use the same time range for task and resource queries. To check a connector or a
 
 If no ingestion task has run, the monitoring database may contain `taosx_sys` process resource records but no corresponding `taosx_task_` table. If resource control is disabled, `taosx_resource` may also be absent. A missing table alone does not establish monitoring reporting failure. Distinguish process monitoring, task monitoring, and resource-control metrics first, then check the corresponding objects and switches. Treat `DB error` in SQL as an error, not as a successful query with no data.
 
-## 3. View instantaneous metrics without taosKeeper {#不经过-taoskeeper-查看即时指标}
+## 3. View instantaneous metrics without taosKeeper {#view-instantaneous-metrics-without-taoskeeper}
 
 Read `/metrics` directly from a host that can reach the taosX HTTP listener. The default HTTP port is `6050`. Use the actual deployment's HTTPS, custom ports, and access controls. Do not publicly expose the endpoint for troubleshooting.
 
@@ -229,7 +229,7 @@ Replace `taosx-host` with the actual taosX host. Linux requires `curl`. The argu
 
 This endpoint provides metrics exposed by the current process, not historical chart queries. After a task stops or a process restarts, its former instantaneous metrics may no longer be available. Use saved monitoring data for failure history. taosX-Agent has no `/metrics` endpoint and does not export `resource_*` metrics. Check agent resource limits using agent logs and host monitoring together.
 
-## 4. Use metrics to choose the next check {#用指标决定下一步检查哪里}
+## 4. Use metrics to choose the next check {#use-metrics-to-choose-the-next-check}
 
 First confirm that sample times still update, then compare the same task and time period. Narrow the scope with the table below and confirm causes with logs and data.
 
@@ -246,7 +246,7 @@ End-to-end lag requires comparing the source time and target queryable time of t
 
 <Link id="kafka-consumer-group" />
 
-### 4.1 Kafka consumer group positions and lag {#kafka-消费组位置与-lag}
+### 4.1 Kafka consumer group positions and lag {#kafka-consumer-group-positions-and-lag}
 
 For Kafka ingestion, also check each partition's consumer position at the source. First obtain the actual consumer group name from saved task configuration; it is a separate field from Client ID. The checking host must reach Kafka bootstrap addresses and broker advertised addresses and have permission to inspect the group and topics.
 
@@ -304,22 +304,22 @@ If the tool package lacks scripts for the platform, use a tools host confirmed b
 
 After consuming two messages and committing positions in an isolated single-partition exercise, `CURRENT-OFFSET=2`, `LOG-END-OFFSET=2`, and `LAG=0` may appear. These values do not apply if the topic has other messages. The default commit interval is `5000 ms`, which actual configuration may override. If new target records appear while group positions briefly lag, wait for the commit and recheck. Even at zero lag, verify target timestamps, values, and tags by primary key. Filtered, archived, or discarded messages are not automatically backfilled. Changing `Earliest`/`Latest` does not reset existing valid group positions. Confirm historical replay scope and duplicate-processing rules separately.
 
-## 5. Inspect error archives {#查看异常归档}
+## 5. Inspect error archives {#inspect-error-archives}
 
-### 5.1 Archive contents {#归档内容}
+### 5.1 Archive contents {#archive-contents}
 
 Error archives contain failed-data samples saved under a task's Archive policy for analyzing parsing, mapping, or write errors. For example, if the primary timestamp is null after mapping, inspect input values and failure reasons in a sample. An archive is not an ordinary text log, target database backup, or complete copy of all failed records.
 
 The Cache policy for target connection failures instead saves data awaiting rewrite. The task rewrites it when recovery conditions are met. Although `taosx archive` can inspect both kinds of files, archives and caches have different purposes and handling.
 
-### 5.2 Locate input files {#定位输入文件}
+### 5.2 Locate input files {#locate-input-files}
 
 1. Confirm the error handling policy and archive/cache locations in task configuration. Files may not exist if the policy is not used or the relevant error has not occurred.
-2. Look on the taosX host executing the task, not blindly on the browser host or in agent raw-data directories. The default archive path is `${data_dir}/tasks/<任务 ID>/<子任务 ID>/archived/`, with target-error caches in `cache/` at the same level. Use configuration and logs for custom locations. The job ID may be `-1`; do not replace it with the task ID yourself.
-3. Confirm that files belong to the failed task and period. Names may look like `archive.<日期>.<序号>`; do not search only for `.parquet` extensions. A file may be a container with multiple data frames.
+2. Look on the taosX host executing the task, not blindly on the browser host or in agent raw-data directories. The default archive path is `${data_dir}/tasks/<task ID>/<subtask ID>/archived/`, with target-error caches in `cache/` at the same level. Use configuration and logs for custom locations. The job ID may be `-1`; do not replace it with the task ID yourself.
+3. Confirm that files belong to the failed task and period. Names may look like `archive.<date>.<index>`; do not search only for `.parquet` extensions. A file may be a container with multiple data frames.
 4. For files still being written, preserve the current state and analyze a stable rotated file or copy first, to avoid mistaking changes during reading for corruption. Do not move or delete cache files the task still needs to rewrite.
 
-### 5.3 Start with a summary, then samples {#先摘要后样本}
+### 5.3 Start with a summary, then samples {#start-with-a-summary-then-samples}
 
 Command format:
 
@@ -372,7 +372,7 @@ The summary shows format, file size, frame count (`frames`), batch count (`batch
 
 `_taosx_error_` in samples is the failure reason. Samples with different schemas are printed in groups. Cache files may not have this column. `rows` and counts by reason describe only what is saved in the current file, not all failed rows during the incident.
 
-### 5.4 The `-o` option and output paths {#-o-参数与输出路径}
+### 5.4 The `-o` option and output paths {#the-o-option-and-output-paths}
 
 `-o` is unnecessary for summaries or samples alone. Extract files only when Parquet analysis tools are needed for further filtering or aggregation, or when standard-format data must be provided to support:
 
@@ -415,7 +415,7 @@ Choose a new diagnostic directory with sufficient space and controlled access. D
 
 :::
 
-### 5.5 Verify inspection results {#查看结果验收}
+### 5.5 Verify inspection results {#verify-inspection-results}
 
 - Summary and expected samples appear: use failure reasons, field types, and source records to locate configuration issues, then verify corrections with a small sample.
 - Extraction succeeds: check the printed paths and confirm output files exist; successful extraction does not mean business data recovery succeeded.
@@ -424,7 +424,7 @@ Choose a new diagnostic directory with sufficient space and controlled access. D
 
 Error archives retain the first batch for each failure reason per file, not every failed row. Full queues, file write failures, and rotation retention may cause further omissions. Assess failure scope using task metrics, logs, and source/target data, not archive sample counts. See [Restarts, checkpoints, and store-and-forward](04-restart-and-recovery.md) for the purposes of different recovery materials.
 
-## 6. Retain comparable performance records {#留下一份可比较的性能记录}
+## 6. Retain comparable performance records {#retain-comparable-performance-records}
 
 Choose a representative fixed observation window, such as 10 minutes. Record the task ID, run start, configuration, source load, and the following:
 

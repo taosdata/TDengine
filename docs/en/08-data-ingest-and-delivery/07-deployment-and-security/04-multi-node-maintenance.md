@@ -5,7 +5,7 @@ description: "Multi-node takeover and maintenance"
 sidebar_label: Multi-node maintenance
 ---
 
-# Multi-node takeover and maintenance {#多节点接管与维护}
+# Multi-node takeover and maintenance {#multi-node-takeover-and-maintenance}
 
 :::info
 
@@ -17,7 +17,7 @@ Where to operate: run Xnode management SQL in the taosExplorer Data Browser or t
 
 Multiple nodes allow eligible tasks to continue running on other execution nodes. Task reassignment, agent reconnection, cache replay, and database disaster recovery are separate capabilities. Together they do not provide a blanket guarantee of zero interruption, zero loss, or exactly-once delivery.
 
-## 1. Pre-takeover checks {#接管前检查}
+## 1. Pre-takeover checks {#pre-takeover-checks}
 
 | Object | Requirement |
 | --- | --- |
@@ -36,7 +36,7 @@ token = "REPLACE_WITH_AGENT_TOKEN"
 
 This connects one agent to multiple taosX instances; it is not automatic takeover between two agents. Using two independent agents for the same source task, each connected to one node, does not mean this high-availability arrangement is configured. An agent process failure or loss of all endpoints can still interrupt collection.
 
-## 2. Planned draining {#计划排空}
+## 2. Planned draining {#planned-draining}
 
 1. Run `SHOW XNODES;`, `SHOW XNODE TASKS;`, `SHOW XNODE JOBS;`, and `SHOW XNODE AGENTS;` in the taosExplorer Data Browser or taos CLI, and save the original node-to-task relationships.
 2. Record the last source position, last verifiable target record, and current lag and counts. Confirm that candidate nodes pass the checks in the previous section.
@@ -50,7 +50,7 @@ Draining reassigns existing tasks; it is not a file synchronization tool. If fil
 
 :::
 
-### 2.1 Confirm that draining is complete {#确认排空完成}
+### 2.1 Confirm that draining is complete {#confirm-that-draining-is-complete}
 
 Run the following read-only checks in the taosExplorer Data Browser or taos CLI. Save the results both before and after draining. Output may contain connection details or identity materials; redact it before sending it externally.
 
@@ -70,7 +70,7 @@ Compare the results with the node IDs, task IDs, and job IDs recorded earlier. M
 | Verifiable new samples appear in the original task's target | The new path can deliver those samples | Check the interruption window, backlog, and data differences before deciding whether to stop the original service. |
 | A task was already manually stopped or completed | It is not a running task that should automatically recover | Compare with the pre-maintenance inventory; do not start tasks individually just to make every status show running. |
 
-### 2.2 Failure or partial task migration {#失败或只迁移了部分任务}
+### 2.2 Failure or partial task migration {#failure-or-partial-task-migration}
 
 If SQL returns an error or times out, or some tasks have not migrated, do not stop the original service yet. Draining is not a transaction in which every task succeeds or rolls back together. Some tasks may already have started on candidate nodes, while the original node may remain in `drain` state.
 
@@ -84,13 +84,13 @@ If SQL returns an error or times out, or some tasks have not migrated, do not st
 
 See [Xnode management](../../05-tdengine-sql/08-cluster-management/02-xnode.md#drain-xnode) for drain SQL syntax. If SQL fails, do not bypass it with internal APIs or run unconfirmed commands to “restore scheduling.” For PI subscriptions, discovery state, and backfill, also follow [PI task maintenance and recovery](../03-data-ingestion/06-industrial/03-pi/05-maintenance.md).
 
-## 3. Handling unplanned failures {#非计划故障的处理}
+## 3. Handling unplanned failures {#handling-unplanned-failures}
 
 First check task ownership and reasons from surviving nodes, confirm from agent logs whether the agent has connected to other endpoints, and obtain actual new data. Offline detection and reconnection may take time. Establish takeover duration through actual drills. Do not assume a fixed number of seconds or promise a business recovery deadline on that basis.
 
 If tasks fail on the new node, check networks, plugins, authentication, certificates, and directories individually. Before the old node recovers, confirm which tasks are responsible for writing, to avoid unchecked manual recreation or duplicate collection. See [Restarts, checkpoints, and store-and-forward](../08-operations/04-restart-and-recovery.md) for source position and local state checks.
 
-## 4. Verification in an isolated environment {#在隔离环境验收}
+## 4. Verification in an isolated environment {#verification-in-an-isolated-environment}
 
 Approve the failure scope, rollback conditions, and source samples first; do not disconnect production networks directly. Record pre-failure samples and counts on a test path, perform one approved node maintenance operation or failure simulation, observe task execution locations, agent connections, and recovery time, then check every known sample and new record before and after the interruption.
 

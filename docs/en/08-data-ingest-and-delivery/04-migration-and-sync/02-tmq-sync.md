@@ -10,7 +10,7 @@ import Link from '@docusaurus/Link';
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-# TMQ Continuous Synchronization {#tmq-持续同步}
+# TMQ Continuous Synchronization {#tmq-continuous-synchronization}
 
 :::info
 
@@ -26,7 +26,7 @@ TMQ is TDengine's data subscription mechanism. It is neither external Kafka inge
 
 The first exercise uses only isolated test source and target databases, with no table or data deletion. Disabling deletion options alone does not guarantee that the target receives no deletions. If a production solution must block deletion propagation, first confirm [Deletion Propagation Limitations](#tmq-delete-boundary). Do not deploy the commands on this page directly in production.
 
-## 1. Prepare a Source Topic and Target Database {#准备源主题与目标库}
+## 1. Prepare a Source Topic and Target Database {#prepare-a-source-topic-and-target-database}
 
 Have an authorized TDengine TSDB administrator run these separately in the test environment. Use new names if any are taken. Keep database precision identical on both sides. Source WAL retention must cover planned downtime and catch-up time.
 
@@ -48,7 +48,7 @@ CREATE DATABASE taosx_sync_dst PRECISION 'ms';
 
 `WAL_RETENTION_PERIOD` is measured in seconds. The example's 86400 means one day, not a recommended value for every workload. Choose the actual value by recovery time, catch-up speed, and storage capacity. Topic `WITH META` includes schema changes. To replicate schema, do not substitute a data topic containing only query results. See [Topic Management](../../06-data-subscription/01-topic.md) for topic and subscription permissions.
 
-### 1.1 Prepare the Topic in the GUI {#在界面准备主题}
+### 1.1 Prepare the Topic in the GUI {#prepare-the-topic-in-the-gui}
 
 Do not create it again if the SQL topic above exists. For the GUI path, have an authorized source administrator perform these steps:
 
@@ -64,9 +64,9 @@ The image only shows where type and metadata options are located. **Database** m
 
 The source topic DSN lets the target task read the source cluster; it is not the target write address. Protect copied identity information as sensitive configuration. Across hosts, do not reuse the source browser address or `localhost` unchanged on another taosX host. Topic creation changes the source and requires an authorized administrator.
 
-## 2. Create a Continuous Synchronization Task {#创建持续同步任务}
+## 2. Create a Continuous Synchronization Task {#create-a-continuous-synchronization-task}
 
-### 2.1 Create in the GUI {#用图形界面创建}
+### 2.1 Create in the GUI {#create-in-the-gui}
 
 1. Log in to the **target cluster's** taosExplorer and open **Data In** → **Create New Task**. Enter `quickstart_tmq`, select **TDengine Data Subscription**, and select target database `taosx_sync_dst`.
 2. Paste the source topic connection into **Topic DSN** under **Connection Configuration**. An isolated same-environment exercise with unchanged default credentials can use `tmq+ws://root:taosdata@127.0.0.1:6041/taosx_sync_topic`. In production, use an approved source identity and source taosAdapter address. A database name is not an already-created topic name.
@@ -85,7 +85,7 @@ The input example's `localhost` is not the actual source address. After pasting,
 
 The image shows initial values for a new task. It does not mean every workload should retain deletion switches or prove that disabling them isolates all deletions. An empty subscription group can generate a name automatically. Record the actual group name to diagnose positions; this example sets it explicitly for querying. Determine templates, transformations, and deletion semantics before creation, not after data propagates.
 
-### 2.2 Create an Equivalent Link from the CLI {#用命令行创建同类链路}
+### 2.2 Create an Equivalent Link from the CLI {#create-an-equivalent-link-from-the-cli}
 
 For the first exercise, choose either a service task or a standalone `taosx run`, not both with the same consumer group. The following examples apply only where source and target share an isolated cluster, taosAdapter and `taosx run` share the same runtime environment, and default `root` / `taosdata` credentials are unchanged. Substitute both identities and addresses in actual deployment. The command waits continuously; stop it in the foreground with `Ctrl+C`.
 
@@ -131,7 +131,7 @@ Retain the default write method initially; do not tune by switching to `prefer=i
 
 Use an explicitly created topic initially to avoid entering a database or supertable name as a topic and triggering automatic topic preparation and additional permission requirements.
 
-### 2.3 Concurrency and upgrades {#并发与升级}
+### 2.3 Concurrency and upgrades {#concurrency-and-upgrades}
 
 **Number of Consumers** sets read concurrency per Topic through `read_concurrency` or `num.of.consumers` in the source `FROM` DSN. Omitted or `0` divides the source database's vGroup count by 4, rounds up, and starts at least 1 Consumer. Explicit positive values are capped at the source database's vGroup count.
 
@@ -141,7 +141,7 @@ Older automatic mode started one Consumer per vGroup. After upgrading, newly pla
 
 Existing tasks saved with `0` use `1` on their next start rather than selecting automatically by CPU count. After upgrading, these tasks may use fewer target write connections and have lower peak write throughput. Explicitly set a positive integer for multiple writers. Retain original configuration before tuning and verify source positions and target data afterward; connection counts alone are insufficient.
 
-## 3. Verify Initial and Continuous Writes {#验收首次与持续写入}
+## 3. Verify Initial and Continuous Writes {#verify-initial-and-continuous-writes}
 
 Write a test record before and after startup, recording actual write times and values. Run in the source cluster's taosExplorer **Data Browser** or taos CLI:
 
@@ -159,9 +159,9 @@ SELECT ts, value, site FROM taosx_sync_dst.meter_1 ORDER BY ts;
 
 Compare source timestamps, values, and tags record by record. Then write another timestamp to confirm continuous replication. Use distinct primary timestamps for test records to avoid overwrites being mistaken for missing rows. To verify deletions or schema changes, use separate test objects with authorization, not business tables.
 
-## 4. Inspect Subscription Progress {#查看订阅进度}
+## 4. Inspect Subscription Progress {#inspect-subscription-progress}
 
-### 4.1 Inspect Service Task Activity and Statistics {#查看服务任务的活动与统计}
+### 4.1 Inspect Service Task Activity and Statistics {#inspect-service-task-activity-and-statistics}
 
 After submitting a GUI task, find the original `quickstart_tmq` task in the target taosExplorer task list and inspect execution status. Expand its activity information and check errors in queuing, startup, source connections, and target writes. Use **View** to open dynamic statistics and record the task ID, run start, and latest window. Queued does not mean subscribed, and cumulative reads are not the target's unique row count.
 
@@ -175,11 +175,11 @@ After opening metrics, check in this order:
 2. Use `messages_of_meta` and `messages_of_data` to identify message categories, then check write errors and the target. Message counts are neither table counts nor business-row counts; subtraction cannot calculate lost records.
 3. Under **Sync Progress**, compare consumed and latest positions for every Topic and vgroup. Interpret snapshot and WAL phases separately. If progress is absent or stale, use the source query in the next section. Missing progress does not mean zero backlog.
 
-See [TMQ Task Statistics](../09-reference/06-metrics-and-alerts.md#tmq-任务统计) for field meanings and illustrations. Even if statistics keep growing, compare them with the target query results in section 3.
+See [TMQ Task Statistics](../09-reference/06-metrics-and-alerts.md#tmq-task-statistics) for field meanings and illustrations. Even if statistics keep growing, compare them with the target query results in section 3.
 
 If no task appears, first check the target-cluster login and filters. If the task exists but statistics do not update, check whether it started, the source has new data, and source partitions are actually assigned. Retain error times and messages first, query source subscription positions below, then query the target to verify. See [Logs and Performance](../08-operations/03-logs-and-performance.md) for actual log and metric retrieval steps.
 
-### 4.2 Inspect Source Positions {#查看源端位点}
+### 4.2 Inspect Source Positions {#inspect-source-positions}
 
 Run in the source cluster's taosExplorer **Data Browser** or taos CLI with an account allowed to query system information:
 
@@ -192,7 +192,7 @@ WHERE topic_name = 'taosx_sync_topic'
 
 Snapshot-phase positions may start with `tsdb:`; the WAL phase shows consumed and latest versions. Observe each vgroup, not just one row. `rows` is a consumption statistic, not the unique count successfully written to the target. Nearby positions do not replace target queries. If no results appear, first check the source cluster, topic, actual group name, and whether the task has subscribed, then check permissions and logs.
 
-## 5. Troubleshooting {#故障排查}
+## 5. Troubleshooting {#troubleshooting}
 
 | Symptom | Next action |
 | --- | --- |
@@ -207,7 +207,7 @@ Snapshot-phase positions may start with `tsdb:`; the WAL phase shows consumed an
 
 For other task, write, and runtime issues, see [Troubleshooting by Symptom](../08-operations/06-troubleshooting.md).
 
-## 6. Stop and Resume {#停止与恢复}
+## 6. Stop and Resume {#stop-and-resume}
 
 After stopping a service task, restart the original task. For foreground CLI, use `Ctrl+C` and retain the same topic and consumer group when rerunning. Before changing addresses, identities, or targets, save the actual group name. Do not assume a regenerated group name matches the original link. Recovery remains limited by available source positions, history, and WAL retention. Successful writes whose acknowledgments are incomplete can replay; verify target results.
 
@@ -219,9 +219,9 @@ Do not delete consumer groups, topics, or local state as routine recovery, or as
 
 :::
 
-## 7. Limitations {#限制}
+## 7. Limitations {#limitations}
 
-### 7.1 Multiple Topics and Object-Name Entry Points {#多主题与对象名入口}
+### 7.1 Multiple Topics and Object-Name Entry Points {#multiple-topics-and-object-name-entry-points}
 
 A DSN path can list multiple topics in the same source cluster, separated by ASCII commas, such as `topic1,topic2`. The identity must be able to subscribe to all of them. For recovery, record the same group's position for each topic and vgroup. Start with one explicit topic and expand only after confirming schema and data semantics.
 
@@ -231,14 +231,14 @@ Subscription synchronization also has an advanced path: use a database, supertab
 | --- | --- |
 | Single name | Match an existing topic first; if none matches, check for a database. A name matching an existing topic does not by itself mean the whole database is read. |
 | Database name with `use.topic.name` | Prepare a database-level `WITH META` topic using the specified name. This option does not support multiple objects. |
-| `数据库.表名` | If the preceding matches fail, check the source table. A supertable gets a derived metadata topic; a child or regular table gets a query topic, with different schema-propagation coverage. |
-| Multiple comma-separated names | Existing topics and databases can be combined; arbitrary combinations of multiple `数据库.表名` entries are unsupported. |
+| `database.table_name` | If the preceding matches fail, check the source table. A supertable gets a derived metadata topic; a child or regular table gets a query topic, with different schema-propagation coverage. |
+| Multiple comma-separated names | Existing topics and databases can be combined; arbitrary combinations of multiple `database.table_name` entries are unsupported. |
 
 Initially use the topic explicitly created above. Before expanding scope, have the source administrator record actual objects, topic definitions, and creation/cleanup ownership and confirm the required permissions. Validate the definition even for an existing same-named topic, not just its name. Connectivity checks do not create missing topics. Changing a failed check's input to a database name is not a general fix. See [TMQ Synchronization Parameters](../09-reference/03-dsn-and-parameters.md#tmq-sync-options) for source options and target-table naming applicability.
 
 <Link id="tmq-delete-boundary" />
 
-### 7.2 Deletion Propagation Limitations {#删除传播限制}
+### 7.2 Deletion Propagation Limitations {#deletion-propagation-limitations}
 
 **Sync Table Deletions**, **Sync Data Deletions**, and their DSN keys express replication intent, but disabling them is not a reliable target deletion-prevention boundary. v3.4.4.2 fixes the issue where task splitting changed an explicit `false` back to `true`. For older versions, confirm whether the exact delivered version includes this fix. Composite-metadata filtering and raw-message write paths still have independent limitations; blocking every deletion cannot be guaranteed. Changing write strategy or disabling concurrency alone does not establish that the issue is avoided.
 

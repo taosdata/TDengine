@@ -5,7 +5,7 @@ description: "Combined Scenarios"
 sidebar_label: Combined Scenarios
 ---
 
-# Combined Scenarios {#组合场景}
+# Combined Scenarios {#combined-scenarios}
 
 :::note
 

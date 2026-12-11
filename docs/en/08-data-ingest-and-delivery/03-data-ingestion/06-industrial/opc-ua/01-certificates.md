@@ -8,7 +8,7 @@ sidebar_label: Client certificates
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-# OPC UA client certificates {#opc-ua-客户端证书}
+# OPC UA client certificates {#opc-ua-client-certificates}
 
 An OPC UA `Sign` or `SignAndEncrypt` channel requires a client certificate and matching private key, with trust approved by the Server administrator. The certificate SAN must include `URI:urn:taosx-opc:client`. Check connectivity after uploading. A channel certificate does not replace user authorization.
 
@@ -20,14 +20,14 @@ Security modes `Sign` and `SignAndEncrypt` require a client certificate and matc
 
 :::
 
-## 1. Prerequisites {#前置条件}
+## 1. Prerequisites {#prerequisites}
 
 - Prepare the OpenSSL command-line tool and run `openssl version` to confirm availability. Windows can also use `C:\Program Files\Git\usr\bin\openssl.exe` bundled with Git for Windows.
 - Use PEM format for the certificate and private key. A server certificate downloaded from the Server, a DER file, or a PKCS#12 file cannot be entered directly in the client certificate field.
 - The client application URI is `urn:taosx-opc:client`. The certificate's Subject Alternative Name (SAN) must include `URI:urn:taosx-opc:client`.
 - Have the security administrator confirm the algorithm, validity period, issuer, and private-key custody method. The following self-signed, 365-day example is for isolated integration testing. In production, issue certificates according to organizational policy; this example validity period is not a product requirement.
 
-## 2. Generate the certificate and private key {#生成证书与私钥}
+## 2. Generate the certificate and private key {#generate-the-certificate-and-private-key}
 
 :::tip
 
@@ -75,7 +75,7 @@ Run in PowerShell. If OpenSSL is not on PATH, set `$opensslCommand` to the actua
 ```powershell
 $opensslCommand = 'C:\Program Files\Git\usr\bin\openssl.exe'
 $certificateDirectory = Join-Path $HOME 'taosx-opcua-certificate'
-if (Test-Path -LiteralPath $certificateDirectory) { throw '目录已存在，请选择新的证书目录。' }
+if (Test-Path -LiteralPath $certificateDirectory) { throw 'The directory already exists. Choose a new certificate directory.' }
 New-Item -ItemType Directory -Path $certificateDirectory -ErrorAction Stop | Out-Null
 $configuration = @'
 [req]
@@ -96,7 +96,7 @@ $certificateFile = Join-Path $certificateDirectory 'client_cert.pem'
 $privateKeyFile = Join-Path $certificateDirectory 'client_key.pem'
 Set-Content -LiteralPath $configurationFile -Value $configuration -Encoding ascii
 & $opensslCommand req -x509 -newkey rsa:2048 -nodes -days 365 -config $configurationFile -out $certificateFile -keyout $privateKeyFile
-if ($LASTEXITCODE -ne 0) { throw '证书生成失败，不要上传不完整文件。' }
+if ($LASTEXITCODE -ne 0) { throw 'Certificate generation failed. Do not upload incomplete files.' }
 & $opensslCommand x509 -in $certificateFile -noout -subject -dates -ext subjectAltName
 & $opensslCommand x509 -in $certificateFile -noout -fingerprint -sha1
 ```
@@ -113,7 +113,7 @@ Use OpenSSL with support for `x509 -ext`, and run the Bash commands on the Linux
 
 Check that the output includes `URI:urn:taosx-opc:client` and that the current time falls within the certificate validity period. The SHA1 fingerprint is only used by some vendor interfaces to identify and bind certificates; it is not a recommendation to use SHA1 as a signature algorithm.
 
-## 3. Upload and establish trust {#上传并完成信任}
+## 3. Upload and establish trust {#upload-and-establish-trust}
 
 1. In the OPC UA task's **Connection Configuration**, upload `client_cert.pem` to **Secure Channel Certificate** and `client_key.pem` to **Certificate's Private Key**. These are the corresponding labels in the English interface.
 2. Match security mode and security policy to the Server endpoint. Then separately select anonymous, username/password, or user-certificate authentication. Select anonymous only when the source explicitly allows it.
@@ -121,13 +121,13 @@ Check that the output includes `URI:urn:taosx-opc:client` and that the current t
 4. Ask the Server administrator to check the subject, SAN, fingerprint, and validity period. Approve the client certificate and complete any required user association using [Connect to Ignition OPC UA Server](03-ignition.md) or [Connect to GE CSS OPC UA Server](04-ge-server.md).
 5. Check connectivity again, browse an authorized test Point, and start small-scope collection. Check the target value and source time. Connectivity does not replace read and write verification.
 
-### 3.1 CLI certificate files and user identities {#cli-的证书文件与用户身份}
+### 3.1 CLI certificate files and user identities {#cli-certificate-files-and-user-identities}
 
 For ingestion through `taosx run`, use `certificate` and `private_key` for channel certificates and keys, and `auth_certificate` and `auth_private_key` for user certificates and keys. Specify each file with `@` followed by a controlled absolute path on the actual collection host. Encode paths according to DSN rules and quote the complete DSN for the shell. Beyond file existence, verify PEM loading, matching private keys, application URI, validity, and source trust. Do not treat a path on the browser host as a file on a remote taosX-Agent.
 
-For user-certificate authentication, do not also supply a DSN username/password. Provide both the user certificate and its private key. Putting raw PEM text directly in a user-certificate field does not guarantee selection of a user-certificate identity. For the CLI, prefer the `@文件路径` form above. Base64, a plain filename, or a server certificate is not the same file representation. After an anonymous endpoint connection succeeds, separately verify authorization for the user-certificate identity. For complete parameters and entry-point differences, see [OPC UA connection parameters](../../../09-reference/03-dsn-and-parameters.md#opcua-connection-options).
+For user-certificate authentication, do not also supply a DSN username/password. Provide both the user certificate and its private key. Putting raw PEM text directly in a user-certificate field does not guarantee selection of a user-certificate identity. For the CLI, prefer the `@file_path` form above. Base64, a plain filename, or a server certificate is not the same file representation. After an anonymous endpoint connection succeeds, separately verify authorization for the user-certificate identity. For complete parameters and entry-point differences, see [OPC UA connection parameters](../../../09-reference/03-dsn-and-parameters.md#opcua-connection-options).
 
-## 4. Troubleshooting and renewal {#故障排查与更新}
+## 4. Troubleshooting and renewal {#troubleshooting-and-renewal}
 
 | Symptom | Check and action |
 | --- | --- |

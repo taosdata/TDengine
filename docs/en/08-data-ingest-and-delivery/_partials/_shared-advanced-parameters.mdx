@@ -1,10 +1,10 @@
 import Link from '@docusaurus/Link';
 
-## 8. Shared Advanced Parameter Parsing and Scope {#共享高级参数的解析与生效范围}
+## 8. Shared Advanced Parameter Parsing and Scope {#shared-advanced-parameter-parsing-and-scope}
 
 The eight optional names below describe only parsing and runtime limits when a source DSN is passed directly through `taosx run --from`. They are not standalone CLI options and cover only the four entry-point groups below, not every connector, UI, or process configuration. Check initial values, whether values are passed, and conversions for same-named form controls separately. This table does not prove a control is effective or ineffective. When omitted, all shared parsed results are empty; no uniform runtime defaults are provided. Consult each group for actual defaults, zero-value handling, and conditions. Invalid values may fail configuration parsing even if the field does not participate in runtime control.
 
-### 8.1 Shared Names and Types {#共用名称与类型}
+### 8.1 Shared Names and Types {#shared-names-and-types}
 
 | Name | Type | Parsing rules |
 | --- | --- | --- |
@@ -19,7 +19,7 @@ The eight optional names below describe only parsing and runtime limits when a s
 
 <Link id="shared-query-options" />
 
-### 8.2 MySQL, PostgreSQL, Oracle, SQL Server, and MongoDB Query Sources {#mysqlpostgresqloraclesql-server-与-mongodb-查询源}
+### 8.2 MySQL, PostgreSQL, Oracle, SQL Server, and MongoDB Query Sources {#mysql-postgresql-oracle-sql-server-and-mongodb-query-sources}
 
 Read concurrency limits jobs expanded from filter combinations, using the same rules for historical and continuous queries. Increasing the value does not automatically add jobs when no combinations can be split. Batch size is not a uniform memory limit: SQL Server first collects an entire query window's results, then splits batches, so query windows still need limits. Batches are not an SQL total-row limit, a database network fetch batch, or a guarantee of final target row counts.
 

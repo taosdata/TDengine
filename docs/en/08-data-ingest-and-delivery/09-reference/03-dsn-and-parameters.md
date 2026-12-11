@@ -41,7 +41,7 @@ import MssqlSourceParameters from '../_partials/_mssql-source-parameters.mdx';
 import OracleSourceParameters from '../_partials/_oracle-source-parameters.mdx';
 import RelationalQueryParameters from '../_partials/_relational-query-parameters.mdx';
 
-# DSN and Connector Parameters {#dsn-与连接器参数}
+# DSN and Connector Parameters {#dsn-and-connector-parameters}
 
 DSN structures and parameters are organized by connector and direction. Source reads, target writes, query migration, and file reads/writes use different entry points. A parameter placed in the wrong direction is harder to detect than an incorrect value.
 
@@ -53,7 +53,7 @@ A DSN is a data source name describing the protocol, connection address, objects
 
 :::
 
-## 1. DSN Structure {#dsn-结构}
+## 1. DSN Structure {#dsn-structure}
 
 ```text
 driver[+protocol]://USER:PASSWORD@host:port/database?key=value&other=value
@@ -72,7 +72,7 @@ The structure depends on the connector. Do not infer that every driver has a dat
 
 Quote the entire DSN in PowerShell or Bash so the shell does not interpret `&`. Encode reserved characters in passwords, paths, and SQL according to DSN/URL rules. Shell quoting protects only shell parsing; it neither replaces URL encoding nor encrypts credentials.
 
-### 1.1 Passwords with Reserved Characters {#密码含保留字符时}
+### 1.1 Passwords with Reserved Characters {#passwords-with-reserved-characters}
 
 Suppose a test account's original password is `p@ss:word/1?`. The characters `@`, `:`, `/`, and `?` have structural meanings in a DSN, so do not insert the original password directly into the user information section. Encode them as `%40`, `%3A`, `%2F`, and `%3F` respectively:
 
@@ -84,7 +84,7 @@ In Bash or PowerShell, also enclose the entire DSN in single quotes. Quotes only
 
 The DSN above is already encoded. Do not encode it again, or `%40` becomes `%2540` and the password passed to the service changes. When using a separate password field in the UI, enter the original password, not the encoded string from the DSN. If a connection fails, first check encoding count and the actual entry point rather than repeatedly changing the password. Treat real DSNs, command history, and diagnostic screenshots as sensitive information.
 
-## 2. Find Parameters by Connector and Direction {#按连接器与方向查找}
+## 2. Find Parameters by Connector and Direction {#find-parameters-by-connector-and-direction}
 
 | Category | Read-direction guides | Other directions |
 | --- | --- | --- |
@@ -96,16 +96,16 @@ The DSN above is already encoded. Do not encode it again, or `%40` becomes `%254
 
 Industrial gateways are not an additional unified taosX driver. For the link boundaries of Kepware and Neuron, see [Industrial Gateways](../03-data-ingestion/06-industrial/07-gateways.md).
 
-## 3. Rules for Interpreting Important Parameters {#重要参数的判读规则}
+## 3. Rules for Interpreting Important Parameters {#rules-for-interpreting-important-parameters}
 
 1. Determine required fields by direction, authentication method, and entry point. Do not mark every conditional UI field as required.
 2. “Unset” does not mean zero. Times may be strings with units; byte counts and batch counts are not interchangeable. Do not arbitrarily describe an unconfigured underlying client value as a fixed taosX default.
 3. Kafka's DSN `fallback_offset` and existing consumer group offsets jointly determine the starting position. An example explicitly using Earliest does not mean the UI and direct DSN defaults match.
 4. For Kafka GSSAPI, check `sasl_kerberos_service_name`, `sasl_kerberos_principal`, `sasl_kerberos_kinit_cmd`, and `sasl_kerberos_keytab` individually. Specifying only “GSSAPI” does not complete configuration. See the Kafka guide for usage and file locations.
-5. `@文件` works only in fields that explicitly support it. Check path resolution per field; it is not global secret-file interpolation syntax.
+5. `@file` works only in fields that explicitly support it. Check path resolution per field; it is not global secret-file interpolation syntax.
 6. An accepted key does not necessarily apply to the current runtime path or affect behavior. Verify logs, tasks, and business results after changing parameters.
 
-## 4. Parameter Reference Coverage {#参数参考的覆盖边界}
+## 4. Parameter Reference Coverage {#parameter-reference-coverage}
 
 The backup and restore reference is grouped into incremental backup, incremental restore, and query-based backup. Retry, object-selection, and S3 parameters with the same names have different effects. Query-based backups also accept settings that do not perform automatic retries or uploads. Parameter acceptance is not a restore guarantee. First verify as described in [Data Backup and Restoration](../../12-operations-and-tooling/02-operations/10-backup.md) in the operations guide. For definitions, see [Backup and restore reference](#backup-restore-options).
 
@@ -123,7 +123,7 @@ Sparkplug B has 10 named read-direction keys. Six connection parameters reuse th
 
 MySQL, Oracle, PostgreSQL, and SQL Server list 16, 13, 14, and 13 named query keys respectively. Seven common query keys share one maintained definition. Consult source-specific connection, TLS, SQL, scheduling, and real-time options separately. Types and behavior of shared advanced fields are referenced below and are not included in those source-specific counts. UI initial values do not replace direct DSN defaults. Oracle and SQL Server do not have the configurable minimum real-time window query key available in the other two sources. Oracle single-round window mode does not mean a trigger schedule is configured, and its connection pool “connection timeout” is not an SQL timeout. Bare integers for query durations mean seconds, not the milliseconds used in other directions.
 
-Target parameters for relational database publishing are maintained in the [MySQL](../05-publishing-and-export/06-mysql-publishing.md#dsn-示例), [PostgreSQL](../05-publishing-and-export/07-postgresql-publishing.md#dsn-示例), and [SQL Server](../05-publishing-and-export/08-sql-server-publishing.md#dsn-示例) guides. Source `query` holds the subscription SQL; target `table`, `primary_key`, batch, and retry parameters apply to writing. Do not reuse relational database read parameters.
+Target parameters for relational database publishing are maintained in the [MySQL](../05-publishing-and-export/06-mysql-publishing.md#dsn-example), [PostgreSQL](../05-publishing-and-export/07-postgresql-publishing.md#dsn-example), and [SQL Server](../05-publishing-and-export/08-sql-server-publishing.md#dsn-example) guides. Source `query` holds the subscription SQL; target `table`, `primary_key`, batch, and retry parameters apply to writing. Do not reuse relational database read parameters.
 
 Kafka publishing separately lists target routing, batch, and automatic topic creation parameters and reuses the single Kafka connection authentication definition. Check read offsets, consumption batches, environment variables, and Producer extension entry points separately; do not copy between them. `batch_timeout` has different types and defaults for reading and publishing. Confirm the direction first.
 
@@ -143,9 +143,9 @@ Source and target task parameters list 24 and 17 names respectively, including o
 
 TMQ writes to TDengine separately list 25 names explicitly checked by topic preparation and synchronization entry points, including two aliases. Default idle waiting, concurrency and commits, delete requests, and their effective limits follow this entry point. Complete defaults and accepted sets for client pass-through options such as `client.id` are outside this page's scope; do not infer all TMQ, publishing, or backup parameters from it.
 
-### 4.1 Select Query Migration Parameters by Scenario {#按场景选择查询迁移参数}
+### 4.1 Select Query Migration Parameters by Scenario {#select-query-migration-parameters-by-scenario}
 
-Append the following source and target parameter fragments after `?` in the source and target database DSNs respectively. For complete connections, follow [DSN structure](#dsn-结构). Run first against a separate target with a small window, then compare source and target using the same objects, time, and time zone.
+Append the following source and target parameter fragments after `?` in the source and target database DSNs respectively. For complete connections, follow [DSN structure](#dsn-structure). Run first against a separate target with a small window, then compare source and target using the same objects, time, and time zone.
 
 1. **Migrate a fixed historical window from a list.** For many objects, write table names one per line to `/data/migration/tables.txt` on the execution host. Use on the source:
 

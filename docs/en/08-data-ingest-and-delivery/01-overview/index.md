@@ -5,7 +5,7 @@ description: "Product overview"
 sidebar_label: Product overview
 ---
 
-# Product overview {#产品概览}
+# Product overview {#product-overview}
 
 This chapter covers taosX positioning, architecture and execution location, transfer method selection, and versions, licensing, and support scope, in that order.
 

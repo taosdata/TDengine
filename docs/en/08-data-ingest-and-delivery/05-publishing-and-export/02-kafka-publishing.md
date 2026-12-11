@@ -9,7 +9,7 @@ import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 import PublishingSourcePreparation from '../_partials/_publishing-source-preparation.mdx';
 
-# Publish to Kafka {#发布到-kafka}
+# Publish to Kafka {#publish-to-kafka}
 
 :::info
 
@@ -21,7 +21,7 @@ Where to operate: taosExplorer → Data Publishing → Kafka, or `taosx run` on 
 
 Data flows TDengine TMQ → taosX → Kafka, opposite to [Kafka](../03-data-ingestion/04-messages/01-kafka.md) ingestion. Here taosX is a Kafka producer. The source consumer group is a TDengine TMQ group, not the downstream Kafka consumer group.
 
-## 1. Prepare a Minimal Link {#准备一条最小链路}
+## 1. Prepare a Minimal Link {#prepare-a-minimal-link}
 
 | Item | Materials and conditions |
 | --- | --- |
@@ -45,12 +45,12 @@ Have the Kafka administrator precreate a dedicated target Topic such as `taosx.t
 On the verification host, use an installed Kafka client to read the dedicated Topic, for example in Linux Bash:
 
 ```shell
-bin/kafka-console-consumer.sh --bootstrap-server <Kafka主机>:9092 --topic taosx.test.meters --from-beginning
+bin/kafka-console-consumer.sh --bootstrap-server <Kafka host>:9092 --topic taosx.test.meters --from-beginning
 ```
 
 On Windows, use the corresponding Kafka client command or run in a Docker/WSL client environment. Set container addresses according to the client's environment. Pass production authentication through the administrator-provided client configuration file; do not disable SASL or TLS for verification.
 
-## 2. Minimal GUI Publishing {#图形界面最小发布}
+## 2. Minimal GUI Publishing {#minimal-gui-publishing}
 
 Open **Data Publishing** in the left navigation and click **Create New Task**, then select Kafka. Enter a task name identifying source, purpose, and environment. Do not open **Data In → Kafka**, which is the opposite direction.
 
@@ -68,7 +68,7 @@ GSSAPI tools and keytab must be available in the actual task execution environme
 
 :::
 
-### 2.1 Enter Source Subscription and Switches {#填写源订阅与开关}
+### 2.1 Enter Source Subscription and Switches {#enter-source-subscription-and-switches}
 
 In **Topic DSN**, enter the reachable source taosAdapter address and `taosx_out_kafka` created above. This example explicitly selects `earliest`, a fixed consumer group, data subscription enabled, and metadata subscription disabled. Record the actual saved group name, not only the task name on the page.
 
@@ -86,7 +86,7 @@ In **Topic DSN**, enter the reachable source taosAdapter address and `taosx_out_
 
 If the same options appear in both form controls and a manual DSN, check final values before submission and remove conflicting settings. This page uses a query topic for the data exercise. For schema events, prepare a corresponding topic under source subscription rules rather than just switching options.
 
-### 2.2 Connection and Authentication {#连接与认证}
+### 2.2 Connection and Authentication {#connection-and-authentication}
 
 Use ASCII commas between `host:port` entries in **Bootstrap Servers**. For unauthenticated tests, leave SASL unselected and SSL off. In production, follow the Broker administrator's security configuration; do not disable authentication to match the exercise.
 
@@ -110,7 +110,7 @@ The default connection configuration disables TLS endpoint hostname verification
 
 ![Kafka publishing TLS file settings](../assets/kafka-publish-tls-v34312.webp)
 
-### 2.3 Configure Routing and Prepare Submission {#设置路由并准备提交}
+### 2.3 Configure Routing and Prepare Submission {#configure-routing-and-prepare-submission}
 
 A new form prefills **Data Topic** with `taosx.data.out`; explicitly change it to approved `taosx.test.meters` here. Gray examples in Metadata Topic, Data Key, and Metadata Key are not saved values. Leave Keys empty initially and verify fixed-Topic messages first.
 
@@ -118,7 +118,7 @@ A new form prefills **Data Topic** with `taosx.data.out`; explicitly change it t
 
 After setup, review advanced parameters and preview below, then submit and confirm startup. Creation-form screenshots do not replace downstream verification.
 
-## 3. Corresponding CLI Examples and Required Parameters {#对应-cli-示例与必要参数}
+## 3. Corresponding CLI Examples and Required Parameters {#corresponding-cli-examples-and-required-parameters}
 
 This isolated test assumes source taosAdapter and unauthenticated Kafka are reachable through the execution host's `127.0.0.1`, and the source retains unchanged default `root` / `taosdata` credentials. For changed credentials, remote hosts, or production, replace identities, addresses, and security configuration. Do not weaken authentication to copy the example.
 
@@ -152,9 +152,9 @@ Keep quotes on both DSNs. In containers or WSL, loopback belongs to that runtime
 
 Topic and Key templates can use source database, table, source topic, and other variables. Data and metadata events provide different variables and must be previewed separately. A stable Key helps choose partitions but does not guarantee global order across all source partitions, Topics, and event types.
 
-See [Kafka Publishing Parameters](../09-reference/03-dsn-and-parameters.md#kafka-publish-options) for full target parameters and connection/authentication definitions. Configure Kafka identity with query keys such as `sasl_username` and `sasl_password`. The user-info segment in `kafka://用户:密码@主机` is not SASL configuration for this entry point.
+See [Kafka Publishing Parameters](../09-reference/03-dsn-and-parameters.md#kafka-publish-options) for full target parameters and connection/authentication definitions. Configure Kafka identity with query keys such as `sasl_username` and `sasl_password`. The user-info segment in `kafka://<user>:<password>@<host>` is not SASL configuration for this entry point.
 
-### 3.1 Routing and Automatic Topic Creation {#路由与自动建-topic}
+### 3.1 Routing and Automatic Topic Creation {#routing-and-automatic-topic-creation}
 
 Templates can use event-provided variables such as `{database}`, `{tmq_topic}`, `{vgroup_id}`, `{table}`, and `{stable}`. Topics can use `{offset}` when the context provides it. `${...}` normalizes to `{...}`. Do not automatically treat business columns `value` or `site` as routing variables. Preview real events first.
 
@@ -166,7 +166,7 @@ The GUI shows **Topic Partitions** and **Replication Factor** only after **Autom
 
 ![Partition count and replication factor shown after enabling automatic Topic creation](../assets/kafka-publish-auto-topic-v34312.webp)
 
-### 3.2 Producer Parameters and Units {#producer-参数与单位}
+### 3.2 Producer Parameters and Units {#producer-parameters-and-units}
 
 The following defaults are for direct target DSNs, not taosExplorer form-prefilled values. When creating in the GUI, check the actual saved configuration.
 
@@ -181,7 +181,7 @@ A new GUI form starts with concurrency `1`, queue timeout `30000` milliseconds, 
 | `batch_size` | `1000` | Publishing-batch message count, not byte size. |
 | `batch_timeout` | `5s` | Publishing-batch wait setting, distinct from full-queue waiting. |
 | `auto_create_topic` | `false` | Whether to attempt target Topic creation. |
-| `kafka.原生参数名` | Unset | Native Producer extension configuration; `kafka.` is stripped before passing it to the Kafka client. |
+| `kafka.<native parameter>` | Unset | Native Producer extension configuration; `kafka.` is stripped before passing it to the Kafka client. |
 
 Durations support units such as `500ms` and `2s`. Bare integers are milliseconds. Always include units to avoid reading `5` as 5 seconds. Source DSN `recv_timeout` defaults to `5s`; it is TMQ receive waiting, not a target Producer timeout.
 
@@ -195,7 +195,7 @@ For example, add `&kafka.compression.type=zstd&kafka.acks=all&kafka.linger.ms=10
 
 Publishing collects native extensions only from target DSN keys prefixed with `kafka.`. It does not read ingestion-side `KAFKA_CONSUMER_EXTRAS` as the same entry point or accept bare `compression.type` as equivalent. Extensions apply after connection configuration and can override Brokers, security protocols, hostname verification, and other settings. Inspect final configuration and sensitive information first. Do not change security options arbitrarily to finish testing.
 
-### 3.3 Save and Preview Checks {#保存与预览检查}
+### 3.3 Save and Preview Checks {#save-and-preview-checks}
 
 Before submission, check source DSN and start, ensure data/metadata are not both disabled, and check target Topics required by enabled directions, authentication materials, and actual permissions. Connection checks do not establish downstream parsing. Preview count and wait control sampling only, not production batches or timeouts. Inspect returned `topic`, `key`, and `value` individually for routing and envelope. If no samples appear after waiting, first check readable source records and preview start, not a full scan.
 
@@ -209,7 +209,7 @@ Under **Preview**, set **Record Count** and **Wait Time**. A new form starts at 
 
 After connectivity and configuration checks pass, click **Submit**. In the list, find the task by name and confirm saved settings, actual group, and runtime status. Start the original task if needed. Then write new source data and verify the target Topic. A single preview does not prove continuous publishing.
 
-## 4. Verify Envelope and Business Values {#验收封装与业务值}
+## 4. Verify Envelope and Business Values {#verify-envelope-and-business-values}
 
 Run in the source cluster's taosExplorer **Data Browser** or taos CLI:
 
@@ -246,7 +246,7 @@ The data envelope for this example is as follows. Timestamps and positions are i
 
 Metadata messages have `type` set to `meta` and contain events and their contents, not this example's column-data message. Downstream must follow the actual message contract, not directly reuse MQTT's `data`/`offset` parser.
 
-## 5. Troubleshooting {#故障排查}
+## 5. Troubleshooting {#troubleshooting}
 
 | Symptom | Next action |
 | --- | --- |
@@ -263,12 +263,12 @@ Retrieve actual logs through [Logs and Performance](../08-operations/03-logs-and
 
 For other task, write, and runtime issues, see [Troubleshooting by Symptom](../08-operations/06-troubleshooting.md).
 
-## 6. Stop and Resume {#停止与恢复}
+## 6. Stop and Resume {#stop-and-resume}
 
 Stop and restart the original service task in the list; use `Ctrl+C` for foreground CLI. Retain the source topic and group name. After recovery, verify every source partition and downstream business records. Publishing commits corresponding TMQ positions after successful Kafka delivery, but these are not a cross-system transaction. Failure before commit can cause replay. Do not promise end-to-end exactly-once behavior.
 
 This publishing path forcibly disables TMQ source automatic commits, then commits corresponding positions after Kafka delivery completes. Do not try to change this agreement with `enable.auto.commit=true`, or apply ordinary synchronization commit-batch options. Downstream business processing still needs its own idempotency rules. Target publishing configuration cannot recover gaps caused by insufficient source retention.
 
-## 7. Limitations {#限制}
+## 7. Limitations {#limitations}
 
 Published envelopes do not replace original TDengine backups. Reconstructing a target from metadata messages depends on downstream implementation and supported events. Enabling publishing does not guarantee whole-database recovery. Before large-scale publishing, validate downstream throughput, Topic planning, and source retention.

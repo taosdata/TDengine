@@ -20,7 +20,7 @@ The taosX API provides auxiliary operations for data tasks. It is not the taosAd
 
 :::
 
-## 1. Obtain the Current Service's API Definition {#取得当前服务的接口定义}
+## 1. Obtain the Current Service's API Definition {#obtain-the-current-service-s-api-definition}
 
 <Tabs groupId="operating-system">
 <TabItem value="linux" label="Linux">
@@ -61,7 +61,7 @@ Inspect request methods, path parameters, query parameters, request bodies, and 
 
 Find the required interface in the path list before checking its method. The last item in the example only displays the GET definition for `/profile`; it does not make that business request. Some definitions list only success statuses and descriptions without complete response fields. Do not infer request bodies, response structures, or authentication methods from that absence. If a path is missing, do not construct internal routes yourself; use this manual's explicit entry points or contact support for confirmation.
 
-## 2. Common Read-Only Operational Entry Points {#运维常用的只读入口}
+## 2. Common Read-Only Operational Entry Points {#common-read-only-operational-entry-points}
 
 | Method and path | Purpose | Interpretation |
 | --- | --- | --- |
@@ -73,7 +73,7 @@ Find the required interface in the path list before checking its method. The las
 
 For the basis for using `/metrics` and `/health`, see [Logs and Performance](../08-operations/03-logs-and-performance.md) and [Health Checks and Missing Data](../08-operations/02-health-and-no-data.md). They are not required to all appear in OpenAPI `paths`.
 
-## 3. Check the Version and Plugin Issues {#核对版本并查看插件问题}
+## 3. Check the Version and Plugin Issues {#check-the-version-and-plugin-issues}
 
 Run on a management host that can access the target taosX HTTP service, replacing `taosx-host`. These checks target that service instance, not another `taosx` executable on the management host or a taosX-Agent instance. Neither request starts a collection task. Plugin checking may briefly call an OPC plugin's version command; do not use it as a high-frequency monitoring probe.
 
@@ -95,7 +95,7 @@ curl --fail --silent --show-error --connect-timeout 5 --max-time 20 \
   "$base/plugins" |
   python3 -c 'import json, sys
 rows = json.load(sys.stdin)["unavailable"]
-print("不可用驱动条目数：", len(rows))
+print("Unavailable driver entries:", len(rows))
 for row in rows:
     print(json.dumps(row, ensure_ascii=False))'
 ```
@@ -110,7 +110,7 @@ $base = 'http://taosx-host:6050'
 $profile = Invoke-RestMethod -Uri "$base/profile" -TimeoutSec 10
 $profile | Select-Object version, core, commit, build_target, build_os
 $plugins = Invoke-RestMethod -Uri "$base/plugins" -TimeoutSec 20
-"不可用驱动条目数：$(@($plugins.unavailable).Count)"
+"Unavailable driver entries: $(@($plugins.unavailable).Count)"
 $plugins.unavailable | Format-Table driver, package, installable, reason -Wrap
 ```
 
@@ -126,7 +126,7 @@ After HTTP 200, still check in this order:
 
 `/profile` may also return `grpc_tls_enabled`. This flag does not replace TLS handshake, server identity, or complete certificate-chain verification. Plugin reasons may contain service-host paths; redact them before external submission as described in [Diagnostic Packages and Support Tickets](../08-operations/09-diagnostics.md).
 
-## 4. Query a Metric's Chinese Description {#查询一项指标的中文解释}
+## 4. Query a Metric's Chinese Description {#query-a-metric-s-chinese-description}
 
 To confirm the meaning of the cumulative write count, query the current service's description dictionary directly. These requests read descriptions only, not historical samples or target data:
 
@@ -154,9 +154,9 @@ Explicit UTF-8 decoding here prevents garbled Chinese in Windows PowerShell when
 </TabItem>
 </Tabs>
 
-`lang` accepts `zh` or `en` and defaults to English. Invalid values such as `cn` return HTTP 400. If the metric description is missing, check the status code, query parameters, and actual service version first. The Chinese and English dictionaries may not contain identical entries. If the Chinese entry is absent, use `lang=en` to check; a missing description does not mean a metric value of zero. For counting windows, duplicate writes, and missing-sample handling, see [Metric Dictionary and Alert Recommendations](06-metrics-and-alerts.md). To view actual samples in the monitoring database, Grafana, or the current process, follow [Logs and Performance](../08-operations/03-logs-and-performance.md#查看向-taoskeeper-上报的指标).
+`lang` accepts `zh` or `en` and defaults to English. Invalid values such as `cn` return HTTP 400. If the metric description is missing, check the status code, query parameters, and actual service version first. The Chinese and English dictionaries may not contain identical entries. If the Chinese entry is absent, use `lang=en` to check; a missing description does not mean a metric value of zero. For counting windows, duplicate writes, and missing-sample handling, see [Metric Dictionary and Alert Recommendations](06-metrics-and-alerts.md). To view actual samples in the monitoring database, Grafana, or the current process, follow [Logs and Performance](../08-operations/03-logs-and-performance.md#view-metrics-reported-to-taoskeeper).
 
-## 5. Check Side Effects Before Other Operations {#其他操作先检查副作用}
+## 5. Check Side Effects Before Other Operations {#check-side-effects-before-other-operations}
 
 :::warning
 
@@ -166,7 +166,7 @@ OpenAPI may include definitions for backup point queries, point browsing or file
 
 Descriptions of internal helpers such as file cleanup in API definitions do not mean those interfaces are stable public contracts. Before automating, confirm the interface's public scope, version, authentication, and side effects. Do not infer a public API from arbitrary browser-captured requests. This page does not invent request bodies for interfaces not formally defined.
 
-## 6. Security and Troubleshooting {#安全与故障排查}
+## 6. Security and Troubleshooting {#security-and-troubleshooting}
 
 Allow API access only from necessary management sources, and enable TLS and access controls according to deployment. The absence of a security field in OpenAPI does not mean unauthenticated public Internet exposure is safe. Request bodies and responses may contain DSNs, identity information, or point data; redact logs and files.
 

@@ -1,6 +1,6 @@
 import Link from '@docusaurus/Link';
 
-## 7. Query Migration Source and Target Parameters {#查询迁移的源与目标参数}
+## 7. Query Migration Source and Target Parameters {#query-migration-source-and-target-parameters}
 
 The following optional DSN query keys apply when using `taosx run` directly for TDengine query migration. They are neither standalone CLI options nor complete client parameters. Put read parameters in `--from` and target parameters in `--to`. Since taosX 1.6.0, some advanced target-side options can also be written in `--from`; this page lists them separately in 7.2 rather than mixing them with source read parameters. Same-named keys do not imply identical effects or precedence. This table does not establish GUI initial values or submission-time conversions, and cannot be applied to TMQ, backup, file export, or other sources.
 
@@ -10,7 +10,7 @@ First complete the small-window exercise in [TDengine Query Migration](../04-mig
 
 <Link id="query-source-options" />
 
-### 7.1 Source Reading, Schema, and Scope {#源端读取结构与范围}
+### 7.1 Source Reading, Schema, and Scope {#source-reading-schema-and-scope}
 
 | Parameter and aliases | Type and default | Units and conditions | Behavior and limitations |
 | --- | --- | --- | --- |
@@ -36,7 +36,7 @@ First complete the small-window exercise in [TDengine Query Migration](../04-mig
 
 <!-- autocorrect-disable -->
 
-### 7.2 Target-Side and Compatibility Keys Written in the Source DSN {#写在源DSN的目标端与兼容键}
+### 7.2 Target-Side and Compatibility Keys Written in the Source DSN {#target-side-and-compatibility-keys-written-in-the-source-dsn}
 
 <!-- autocorrect-enable -->
 
@@ -53,7 +53,7 @@ These keys are parsed from `--from` DSNs but are not source read or scope parame
 
 <Link id="query-target-options" />
 
-### 7.3 Target Writes and Schema {#目标写入与结构}
+### 7.3 Target Writes and Schema {#target-writes-and-schema}
 
 | Parameter and aliases | Type and default | Units and conditions | Behavior and limitations |
 | --- | --- | --- | --- |
@@ -75,6 +75,6 @@ These keys are parsed from `--from` DSNs but are not source read or scope parame
 | <Link id="query-target-minimal" /> `minimal` | Boolean text switch: empty, true, 1, yes are true, others false<br />false; source or target true enables corresponding minimal-schema handling | None; direct target DSN query migration, minimal supertable-schema reconstruction only; not GUI behavior | Source and target combine with logical OR. If source is true, target false cannot disable it. The target option mainly affects supertable reconstruction, not uniform simplification of all metadata. Keeping only precision on automatic database creation and the newer-source-to-older-target version precheck still depend separately on source DSN minimal. Target-only configuration does not establish those conditions. Minimization retains fewer schema options and does not guarantee arbitrary downgrade compatibility. First check columns, tags, precision, and required properties on an isolated target. |
 | <Link id="query-target-check-table-exists" /> `check-table-exists` | Boolean text switch: empty, true, 1, yes are true, others false<br />If target omitted, inherit source compatibility key; true if both omitted | None; direct target DSN query migration, child-table schema synchronization for supertables only; not GUI behavior | Explicit target values precede source, including false. true queries existing target children and identifies creation candidates. false skips this precheck but still submits create-if-not-exists statements, not deletion, overwrite, or skipped schema sync. update-tags still queries the target when enabled. Source DSNs support alias check_table_exists, but this target entry point accepts only check-table-exists. Source aliases are not target aliases. Not a uniform existence check for all regular tables, supertables, and data writes. |
 
-### 7.4 Checks After Changes {#变更后的核对}
+### 7.4 Checks After Changes {#checks-after-changes}
 
 Retain source/target versions, original configuration, and written ranges. Adjust one option at a time. Check source results, target schema, values, and tags for the same objects, time zones, and start/end boundaries. Schema options, field mappings, and retries do not replace recovery drills. Task exit or absence of errors does not prove complete migration. Error-record files reside on the execution host, do not prove automatic backfill, and must not be interpreted with `taosx archive`.

@@ -5,7 +5,7 @@ description: "Databases"
 sidebar_label: Databases
 ---
 
-# Databases {#数据库}
+# Databases {#databases}
 
 This group contains connection guides for eight database sources. The table below lists what to confirm first for each.
 

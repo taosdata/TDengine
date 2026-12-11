@@ -1,12 +1,12 @@
 import Link from '@docusaurus/Link';
 
-## 19. OpenTSDB Read Parameters {#opentsdb-读取参数}
+## 19. OpenTSDB Read Parameters {#opentsdb-read-parameters}
 
 The following named query parameters belong in the OpenTSDB source DSN for `taosx run --from`. There are 13 keys, including individually listed aliases. Keys are case-sensitive; alias precedence follows the table below. This table excludes shared performance, health-monitoring, JVM, target-write, and internal plugin configuration and is not a complete plugin parameter list. For UI configuration, dependencies, data checks, and initial failure handling, see [OpenTSDB](../03-data-ingestion/05-databases/09-opentsdb.md).
 
 Use `opentsdb://host:port` or `opentsdb+https://host:port`; without a protocol suffix, HTTP is used. Explicitly provide host and port; 4242 is not supplied automatically. For example, `opentsdb://opentsdb.example.com:4242?metrics=temperature&beginTime=2026-11-20T00:00:00Z&endTime=2026-11-20T00:01:00Z` shows only the configuration format for an isolated HTTP source, not a complete write command or production security plan. Example times are UTC. Use a range confirmed by the source administrator to contain data.
 
-### 19.1 Read Range {#读取范围}
+### 19.1 Read Range {#read-range}
 
 | Parameter and type | When unset and units | Required and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -16,7 +16,7 @@ Use `opentsdb://host:port` or `opentsdb+https://host:port`; without a protocol s
 | <Link id="opentsdb-source-endtime" /> `endTime`<br />Time string with time zone | No fixed end; continue reading<br />Units: second-precision time format | Recommended for bounded verification; read-window calculation | Same format as beginTime, for example 2026-11-20T00:01:00Z. Takes precedence over end_time when present; empty values do not fall back. Use a small known-data window initially. Verify source query boundaries and actual records separately; start/end configuration alone does not prove no gaps. |
 | <Link id="opentsdb-source-end-time" /> `end_time`<br />Time string with time zone | No fixed end; continue reading<br />Units: second-precision time format | No; only when endTime key absent | Alternative to endTime with the same format and restrictions. Do not set both keys. |
 
-### 19.2 Target Naming {#目标命名}
+### 19.2 Target Naming {#target-naming}
 
 | Parameter and type | When unset and units | Required and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -26,7 +26,7 @@ Use `opentsdb://host:port` or `opentsdb+https://host:port`; without a protocol s
 | <Link id="opentsdb-source-value-field-name" /> `value_field_name`<br />Field name string | value<br />Units: none | No; only when valueFieldName absent | Alternative to valueFieldName with the same meaning and default. Do not configure together with the camelCase key. |
 | <Link id="opentsdb-source-tablenamepattern" /> `tableNamePattern`<br />String template | Metric combined with tag values sorted by tag key; dots become underscores<br />Units: none | No; target child table name generation | For example $&#123;metric&#125;_$&#123;host&#125; uses the Metric and host tag. Missing variables become empty strings. Empty results or results containing only underscores, hyphens, and dots fall back to default naming; dots ultimately become underscores. Confirm unique, valid names across all tag sets. Partitioning only by Metric can overwrite data at the same time. |
 
-### 19.3 Logs and Recovery State {#日志与恢复状态}
+### 19.3 Logs and Recovery State {#logs-and-recovery-state}
 
 | Parameter and type | When unset and units | Required and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -34,7 +34,7 @@ Use `opentsdb://host:port` or `opentsdb+https://host:port`; without a protocol s
 | <Link id="opentsdb-source-mode" /> `mode`<br />String | normal<br />Units: none | No; source task configuration | Retain normal. Accepting strings does not mean other modes are implemented. Setting resume gives no recovery guarantee. Retain original task state and check interrupted windows for continued reads. |
 | <Link id="opentsdb-source-breakpoints" /> `breakpoints`<br />Recovery state string | None<br />Units: Unix millisecond timestamps per Metric | Leave unset for initial tasks; read-window filtering based on recovery state | Format: metric1:timestamp&amp;metric2:timestamp. Correctly encode separators in a DSN so they are not split into other query parameters. Managed by original task state. Do not manually change values to current time to skip backlogs. Save configuration and progress and contact technical support before repair. Not evidence that every record was successfully written. |
 
-### 19.4 Change and Recovery Boundaries {#修改与恢复的边界}
+### 19.4 Change and Recovery Boundaries {#change-and-recovery-boundaries}
 
 Do not set both aliases for time or field names. A camelCase key takes precedence whenever present, even if empty, with no fallback to snake_case. Empty time values can still prevent startup. Do not treat other connectors' `start`, `end`, or `timestamp` as synonyms for this source.
 
