@@ -98,6 +98,28 @@ bool syncUtilSameIdStrict(const SRaftId* pId1, const SRaftId* pId2) {
   return (pId1->addr == pId2->addr) && (pId1->vgId == pId2->vgId);
 }
 
+bool syncUtilSameIdStrictWithLearnerFallback(const SRaftId* pConfiguredId, const SRaftId* pSrcId,
+                                             const SRaftId* pMyId, bool isLearner) {
+  if (syncUtilSameIdStrict(pConfiguredId, pSrcId)) {
+    return true;
+  }
+
+  // TD-SEC-2026-044 learner regression: raft configs created before a dnode has
+  // joined the cluster can leave clusterId==0 on the learner entry. The legacy
+  // CID==0 wildcard in syncUtilSameId used to let these learners through, so
+  // strict matching at ingress started dropping all of their replies.
+  // Keep the exception strictly one-sided: only the CONFIGURED id may have
+  // CID==0, only for a learner, and the source must prove it belongs to our
+  // cluster by carrying our real CID. A source CID==0 is never accepted, so
+  // the spoofing attack fixed by TD-SEC-2026-044 stays blocked.
+  if (isLearner && CID(pMyId) != 0 && CID(pConfiguredId) == 0 && CID(pSrcId) == CID(pMyId) &&
+      DID(pConfiguredId) == DID(pSrcId) && pConfiguredId->vgId == pSrcId->vgId) {
+    return true;
+  }
+
+  return false;
+}
+
 bool syncUtilEmptyId(const SRaftId* pId) { return (pId->addr == 0 && pId->vgId == 0); }
 
 static inline int32_t syncUtilRand(int32_t max) {
