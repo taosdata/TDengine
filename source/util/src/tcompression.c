@@ -188,7 +188,7 @@ int32_t l2DecompressImpl_lz4(const char *const input, const int32_t compressedSi
 
     memcpy(output, input + 1, compressedSize - 1);
     return compressedSize - 1;
-  } else if (input[1] == 2) {
+  } else if (input[0] == 2) {
     uError("Invalid decompress string indicator:%d", input[0]);
     return TSDB_CODE_THIRDPARTY_ERROR;
   }
@@ -267,11 +267,11 @@ int32_t l2DecompressImpl_zlib(const char *const input, const int32_t compressedS
 
     memcpy(output, input + 1, compressedSize - 1);
     return compressedSize - 1;
-  } else if (input[1] == 2) {
+  } else if (input[0] == 2) {
     uError("Invalid decompress string indicator:%d", input[0]);
     return TSDB_CODE_THIRDPARTY_ERROR;
   }
-  return 0;
+  return TSDB_CODE_THIRDPARTY_ERROR;
 }
 int32_t l2ComressInitImpl_zstd(char *lossyColumns, float fPrecision, double dPrecision, uint32_t maxIntervals,
                                uint32_t intervals, int32_t ifAdtFse, const char *compressor) {
@@ -407,12 +407,27 @@ int8_t tsGetCompressL2Level(uint8_t alg, uint8_t lvl) {
 // record their configured algorithm (zlib/zstd/xz) in the metadata. When such data is read on
 // another platform the recorded algorithm fails to decompress, so retry with LZ4 (the algorithm
 // Windows actually used) before reporting a real failure.
+//
+// Both the trigger and the acceptance are deliberately strict so a correct decode is never
+// re-decoded as LZ4: the retry only runs when the recorded decoder returned an explicit error AND
+// the payload itself claims to be compressed (indicator 1), and the LZ4 result is accepted only
+// when its length is sane (maxLen < 0: length unknown, validated by the caller; otherwise within
+// the L1 payload bound of originalSize + COMP_OVERFLOW_BYTES). Codecs such as fast-lzma2 (xz) can
+// return 0 or a wrong positive length
+// for a foreign payload, but those are ambiguous here without the expected size; they are recovered
+// in tDecompressData, which knows originalSize. On any doubt the original error is returned, so the
+// caller and the log point at the recorded algorithm.
 static int32_t l2DecompressWithLz4Fallback(const char *const input, int32_t compressedSize, char *const output,
-                                           int32_t outputSize, const char type, uint8_t l2) {
+                                           int32_t outputSize, const char type, uint8_t l2, int32_t maxLen) {
   int32_t ret = compressL2Dict[l2].decomprFn(input, compressedSize, output, outputSize, type);
-  if (ret < 0 && (l2 == L2_ZLIB || l2 == L2_ZSTD || l2 == L2_XZ)) {
-    uTrace("decompress with %s failed, retry with lz4", compressL2Dict[l2].name);
-    ret = compressL2Dict[L2_LZ4].decomprFn(input, compressedSize, output, outputSize, type);
+  if (ret < 0 && ((const uint8_t *)input)[0] == 1 && (l2 == L2_ZLIB || l2 == L2_ZSTD || l2 == L2_XZ)) {
+    int32_t lz4Ret = compressL2Dict[L2_LZ4].decomprFn(input, compressedSize, output, outputSize, type);
+    if (lz4Ret > 0 && (maxLen < 0 || lz4Ret <= maxLen)) {
+      uTrace("decompress with %s failed (%d), recovered with lz4", compressL2Dict[l2].name, ret);
+      return lz4Ret;
+    }
+    uWarn("decompress with recorded algorithm %s failed (%d), lz4 fallback rejected (%d)",
+          compressL2Dict[l2].name, ret, lz4Ret);
   }
   return ret;
 }
@@ -1918,7 +1933,7 @@ int32_t tsDecompressBigint(void *pIn, int32_t nIn, int32_t nEle, void *pOut, int
       } else {                                                                                                        \
         uTrace("dencode:%s, decompress:%s, level:%d, type:%s", compressL1Dict[l1].name, compressL2Dict[l2].name, lvl, \
                tDataTypes[type].name);                                                                                \
-        int32_t bufLen = l2DecompressWithLz4Fallback(pIn, nIn, pBuf, nBuf, type, l2);                                    \
+        int32_t bufLen = l2DecompressWithLz4Fallback(pIn, nIn, pBuf, nBuf, type, l2, (int32_t)((int64_t)nEle * tDataTypes[type].bytes + COMP_OVERFLOW_BYTES));                                    \
         if (bufLen < 0) return -1;                                                                                    \
         return compressL1Dict[l1].decomprFn(pBuf, bufLen, nEle, pOut, type);                                          \
       }                                                                                                               \
@@ -1930,7 +1945,7 @@ int32_t tsDecompressBigint(void *pIn, int32_t nIn, int32_t nEle, void *pOut, int
       } else {                                                                                                        \
         uTrace("dencode:%s, decompress:%s, level:%d, type:%s", "disabled", compressL2Dict[l2].name, lvl,              \
                tDataTypes[type].name);                                                                                \
-        return l2DecompressWithLz4Fallback(pIn, nIn, pOut, nOut, type, l2);                                              \
+        return l2DecompressWithLz4Fallback(pIn, nIn, pOut, nOut, type, l2, -1);                                              \
       }                                                                                                               \
     }                                                                                                                 \
     return TSDB_CODE_INVALID_PARA;                                                                                    \
@@ -2012,7 +2027,7 @@ int32_t tsDecompressString2(void *pIn, int32_t nIn, int32_t nEle, void *pOut, in
     uError("invalid l2 compression algorithm:%d", l2);
     return TSDB_CODE_INVALID_PARA;
   }
-  return l2DecompressWithLz4Fallback(pIn, nIn, pOut, nOut, TSDB_DATA_TYPE_BINARY, l2);
+  return l2DecompressWithLz4Fallback(pIn, nIn, pOut, nOut, TSDB_DATA_TYPE_BINARY, l2, -1);
 }
 
 // Bool =====================================================
