@@ -75,7 +75,7 @@ stream_option: {WATERMARK(duration_time) | EXPIRED_TIME(exp_time) | IGNORE_DISOR
 config_item: {timezone = timezone_name | firstDayOfWeek = first_day_of_week}
 
 notification_definition:
-    NOTIFY(url [, ...]) [ON (event_types)] [WHERE condition] [NOTIFY_OPTIONS(notify_option[|notify_option])]
+    NOTIFY(url [, ...]) [ON (event_types)] [WHERE condition] [NOTIFY_OPTIONS(notify_option[|notify_option])] [NOTIFY_PERSIST('db_name')]
 
 notify_option: NOTIFY_HISTORY
 
@@ -761,7 +761,7 @@ Event notifications are optional actions executed after a stream is triggered. N
 [notification_definition]
 
 notification_definition:
-  NOTIFY(url [, ...]) [ON (event_types)] [WHERE condition] [NOTIFY_OPTIONS(notify_option[|notify_option])]
+  NOTIFY(url [, ...]) [ON (event_types)] [WHERE condition] [NOTIFY_OPTIONS(notify_option[|notify_option])] [NOTIFY_PERSIST('db_name')]
 
 event_types:
   event_type [|event_type]
@@ -782,6 +782,7 @@ Details:
 - [NOTIFY_OPTIONS(notify_option[|notify_option])]: Optional. Specifies notification behavior. The currently supported option is:
   - NOTIFY_HISTORY: Send notifications during historical computation. Default: not sent. A recalculated event window can send another `WINDOW_CLOSE` with the same `triggerId` and a revised `windowEnd`. Consumers tracking the final bounds should update the stored end for that ID.
   - `ON_FAILURE_PAUSE` is not currently supported; see [Rules and Limitations](./02-instructions.md#rules-and-limitations).
+- [NOTIFY_PERSIST('db_name')]: Optional. Persists notifications that match the condition to the fixed notification table in database `db_name`, so notifications can be queried later. `db_name` is mandatory and must be an existing database with `us` precision. When persistence is enabled, an empty URL list is allowed (persist-only, no WebSocket connection). Without persistence, existing notification behavior is unchanged. See [Notification Persistence](#notification-persistence) for details.
 
 Notification URLs support both `ws://` and `wss://`. For `wss://`, the server certificate must be valid, trusted, and match the hostname in the URL. When connecting by IP address, the certificate must include that IP address in its Subject Alternative Name (SAN). Certificate validation does not affect plain `ws://` connections.
 
@@ -1018,6 +1019,19 @@ These fields apply only when eventType is IDLE or RESUME.
   - idleDurationMs: Long integer. The total duration from idle start to resume in milliseconds, calculated using the monotonic clock.
 
 The IDLE and RESUME events of the same idle cycle for a group share the same `triggerId`, allowing external systems to correlate the two events.
+
+#### Notification Persistence
+
+`NOTIFY_PERSIST('db_name')` persists event notifications to the notification database so they can be queried with SQL later, without requiring the receiver to be online.
+
+- The target database `db_name` must exist and use `us` precision when the stream is created. Creating a stream does not create or alter the database. If the database does not exist, its precision does not match, or the stream creator lacks `USE` permission on it, stream creation fails.
+- Persist-only: `NOTIFY()` with an empty URL list combined with `NOTIFY_PERSIST` only persists notifications and does not establish a WebSocket connection. `NOTIFY('')` (an empty-string URL) is invalid and is not the persist-only syntax. Without persistence, existing notification behavior is unchanged.
+- Each stream maps to one fixed-name child table in the notification database; the super table is always `stream_notifications`. You cannot customize the table name or alter the schema at runtime.
+- The notification table schema is fixed: columns are `ts` (`TIMESTAMP`), `messageId` (`VARCHAR(36)`, composite key), and `msg` (`BINARY(32768)`); tags are `stream_name` and `stream_id`. `msg` holds content equivalent to one `streams[]` element in the WebSocket payload, without repeating the outer `messageId`, `timestamp`, or `streams[]`.
+- `ts` is the microsecond wall-clock of the node just before the batch's first commit. It may repeat, move backward, or arrive late. Multiple rows in a batch may share the same `ts`, distinguished by different `messageId` values; there is no server-side commit watermark.
+- The complete UTF-8 encoding of one row's JSON must not exceed 32768 bytes (including `streamName`, key names, escapes, quotes, array brackets, and commas); larger payloads are split on event boundaries. If a single event with its minimal envelope still exceeds the limit, that event's persisted copy is dropped with `notify event too large to persist`; other events and the existing push continue.
+- Persistence does not require a result table: notification-only streams without `AS`, streams with `AS` and `CALC_NOTIFY_ONLY` that only persist notification results, and regular streams with `INTO` are all supported.
+- A persistence failure does not pause the stream. A successful WebSocket push does not mean the notification has been persisted; an empty query right after receiving a reminder does not prove loss. For querying and backfill, see [Best Practices](./03-best-practices.md#notification-persistence).
 
 ## Preview Stream Output Columns
 

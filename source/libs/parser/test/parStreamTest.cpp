@@ -2485,7 +2485,7 @@ TEST_F(ParserStreamTest, NonNativeTagThresholdsAreRejectedWithoutChangingLiteral
         "true_for(tag2 and count tag1, start(count tag1), end(tag2)) "
         "from stream_triggerdb." + string(table) +
         " partition by tbname stream_options(max_delay(tag2)) into stream_outdb.stream_out "
-        "as select _twstart, avg(c1) from stream_querydb.stream_t2");
+        "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
   }
 }
 
@@ -2531,7 +2531,7 @@ TEST_F(ParserStreamTest, EventStartEndThresholdsRespectQueryScope) {
   run("create stream stream_streamdb.s_trigger_child_tag "
       "event_window(start with c1 > 0 end with c1 = 0) true_for(start(count tag1), end(tag2)) "
       "from stream_triggerdb.st1 partition by tbname, tag1, tag2 into stream_outdb.stream_out "
-      "as select _twstart, avg(c1) from stream_querydb.stream_t2");
+      "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
 }
 
 TEST_F(ParserStreamTest, NestedWindowPreservesLiteralThresholds) {
@@ -6243,6 +6243,14 @@ void checkCreateStreamReq(SCMCreateStreamReq* expect, SCMCreateStreamReq* req, b
   ASSERT_EQ(req->addOptions, expect->addOptions);
   ASSERT_EQ(req->notifyHistory, expect->notifyHistory);
 
+  ASSERT_EQ(req->notifyPersist, expect->notifyPersist);
+  if (req->notifyDb == nullptr) {
+    ASSERT_EQ(expect->notifyDb, nullptr);
+  } else {
+    ASSERT_NE(expect->notifyDb, nullptr);
+    ASSERT_EQ(std::string(req->notifyDb), std::string(expect->notifyDb));
+  }
+
   if (req->triggerCols == nullptr) {
     ASSERT_TRUE(expect->triggerCols == nullptr);
   } else {
@@ -9526,6 +9534,219 @@ TEST_F(ParserStreamTest, TestNotifyWhereFilterFlag) {
       "notify('ws://localhost:8080/notify_where') on (window_close) where max_v >= 20 "
       "into stream_outdb.stream_out as "
       "select _twstart, c1, count(*) as cnt, max(c1) as max_v from %%trows partition by c1");
+}
+
+TEST_F(ParserStreamTest, NotifyPersistValidForms) {
+  useDb("root", "stream_streamdb");
+
+  struct ExpectNotify {
+    int8_t      notifyPersist;
+    const char* notifyDb;
+    int32_t     numOfUrls;
+    int32_t     notifyEventTypes;
+    bool        hasFilter;
+  } expect = {0, nullptr, 0, EVENT_WINDOW_CLOSE, false};
+
+  setCheckDdlFunc([&](const SQuery* pQuery, ParserStage stage) {
+    if (stage != PARSER_STAGE_TRANSLATE) {
+      return;
+    }
+    ASSERT_EQ(nodeType(pQuery->pRoot), QUERY_NODE_CREATE_STREAM_STMT);
+    ASSERT_NE(pQuery->pCmdMsg, nullptr);
+    SCMCreateStreamReq req = {0};
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSCMCreateStreamReq(pQuery->pCmdMsg->pMsg, pQuery->pCmdMsg->msgLen, &req));
+    ASSERT_EQ(req.notifyPersist, expect.notifyPersist);
+    if (expect.notifyDb == nullptr) {
+      ASSERT_EQ(req.notifyDb, nullptr);
+    } else {
+      ASSERT_NE(req.notifyDb, nullptr);
+      ASSERT_EQ(std::string(req.notifyDb), std::string(expect.notifyDb));
+    }
+    int32_t numOfUrls = (req.pNotifyAddrUrls == nullptr) ? 0 : (int32_t)taosArrayGetSize(req.pNotifyAddrUrls);
+    ASSERT_EQ(numOfUrls, expect.numOfUrls);
+    ASSERT_EQ(req.notifyEventTypes, expect.notifyEventTypes);
+    ASSERT_EQ((req.addOptions & NOTIFY_HAS_FILTER) != 0, expect.hasFilter);
+    tFreeSCMCreateStreamReq(&req);
+  });
+
+  // persist alongside a push URL
+  expect = {1, "0.stream_notifydb", 1, EVENT_WINDOW_CLOSE, false};
+  run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
+      "notify('ws://localhost:8080') on (window_close) notify_persist('stream_notifydb') "
+      "into stream_outdb.stream_out as select _twstart, avg(c1) from stream_querydb.stream_t2");
+
+  // persist with an empty URL list is the pure persist form
+  expect = {1, "0.stream_notifydb", 0, EVENT_WINDOW_CLOSE, false};
+  run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
+      "notify() on (window_close) notify_persist('stream_notifydb') "
+      "into stream_outdb.stream_out as select _twstart, avg(c1) from stream_querydb.stream_t2");
+
+  // a database name of the maximum accepted length is kept verbatim
+  const std::string maxDbName(TSDB_DB_NAME_LEN - 1, 'd');
+  const std::string maxDbFName = "0." + maxDbName;
+  expect = {1, maxDbFName.c_str(), 0, EVENT_WINDOW_CLOSE, false};
+  run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
+      "notify() on (window_close) notify_persist('" + maxDbName.substr(0, maxDbName.size() - 1) + "\\d') "
+      "into stream_outdb.stream_out as select _twstart, avg(c1) from stream_querydb.stream_t2");
+
+  // ON, notify_options and WHERE keep their meaning next to NOTIFY_PERSIST
+  expect = {1, "0.stream_notifydb", 2, EVENT_WINDOW_CLOSE, true};
+  run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
+      "notify('ws://localhost:8080', 'ws://localhost:8080/notify') on (window_close) where max_v >= 20 "
+      "notify_options(notify_history) notify_persist('stream_notifydb') into stream_outdb.stream_out as "
+      "select _twstart, c1, count(*) as cnt, max(c1) as max_v from %%trows partition by c1");
+
+  // a stream without the clause keeps the legacy request shape
+  expect = {0, nullptr, 1, EVENT_WINDOW_CLOSE, false};
+  run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
+      "notify('ws://localhost:8080') on (window_close) into stream_outdb.stream_out as "
+      "select _twstart, avg(c1) from stream_querydb.stream_t2");
+}
+
+TEST_F(ParserStreamTest, NotifyPersistNoResultTable) {
+  useDb("root", "stream_streamdb");
+
+  setCheckDdlFunc([&](const SQuery* pQuery, ParserStage stage) {
+    if (stage != PARSER_STAGE_TRANSLATE) {
+      return;
+    }
+    ASSERT_EQ(nodeType(pQuery->pRoot), QUERY_NODE_CREATE_STREAM_STMT);
+    ASSERT_NE(pQuery->pCmdMsg, nullptr);
+    SCMCreateStreamReq req = {0};
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSCMCreateStreamReq(pQuery->pCmdMsg->pMsg, pQuery->pCmdMsg->msgLen, &req));
+    ASSERT_EQ(req.notifyPersist, 1);
+    ASSERT_NE(req.notifyDb, nullptr);
+    ASSERT_EQ(std::string(req.notifyDb), std::string("0.stream_notifydb"));
+    ASSERT_EQ(req.pNotifyAddrUrls, nullptr);
+    tFreeSCMCreateStreamReq(&req);
+  });
+
+  run("create stream stream_streamdb.s1 period(1s) from stream_triggerdb.stream_t1 "
+      "stream_options(calc_notify_only) notify() notify_persist('stream_notifydb') "
+      "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+}
+
+TEST_F(ParserStreamTest, NotifyPersistRequestTypeGate) {
+  useDb("root", "stream_streamdb");
+
+  int16_t expectedMsgType = TDMT_MND_CREATE_STREAM;
+
+  setCheckDdlFunc([&](const SQuery* pQuery, ParserStage stage) {
+    if (stage != PARSER_STAGE_TRANSLATE) {
+      return;
+    }
+    ASSERT_EQ(nodeType(pQuery->pRoot), QUERY_NODE_CREATE_STREAM_STMT);
+    ASSERT_NE(pQuery->pCmdMsg, nullptr);
+    ASSERT_EQ(pQuery->pCmdMsg->msgType, expectedMsgType);
+  });
+
+  // Persistence is negotiated on its own request type so a peer without the feature rejects it.
+  expectedMsgType = TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST;
+  run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
+      "notify() on (window_close) notify_persist('stream_notifydb') "
+      "into stream_outdb.stream_out as select _twstart, avg(c1) from stream_querydb.stream_t2");
+
+  // A stream without the clause keeps the legacy request type.
+  expectedMsgType = TDMT_MND_CREATE_STREAM;
+  run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
+      "notify('ws://localhost:8080') on (window_close) into stream_outdb.stream_out as "
+      "select _twstart, avg(c1) from stream_querydb.stream_t2");
+}
+
+TEST_F(ParserStreamTest, NotifyPersistInvalidForms) {
+  setAsyncFlag("-1");
+
+  const std::string prefix =
+      "create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 ";
+  const std::string suffix =
+      " into stream_outdb.stream_out as select _twstart, avg(c1) from stream_querydb.stream_t2";
+
+  // bare clause: syntactically accepted, rejected in translation with a dedicated code
+  run(prefix + "notify('ws://localhost:8080') on (window_close) notify_persist" + suffix, TSDB_CODE_STREAM_NOTIFY_DB_INVALID);
+
+  // an empty database name
+  run(prefix + "notify() on (window_close) notify_persist('')" + suffix, TSDB_CODE_STREAM_NOTIFY_DB_INVALID, PARSER_STAGE_PARSE);
+
+  // an over-long database name must not be truncated into the fixed-size AST field
+  run(prefix + "notify() on (window_close) notify_persist('" + std::string(TSDB_DB_NAME_LEN, 'a') + "')" + suffix,
+      TSDB_CODE_STREAM_NOTIFY_DB_INVALID, PARSER_STAGE_PARSE);
+
+  // malformed argument lists
+  run(prefix + "notify() on (window_close) notify_persist()" + suffix, TSDB_CODE_PAR_SYNTAX_ERROR, PARSER_STAGE_PARSE);
+  run(prefix + "notify() on (window_close) notify_persist('stream_notifydb', 'stream_notifydb')" + suffix, TSDB_CODE_PAR_SYNTAX_ERROR,
+      PARSER_STAGE_PARSE);
+
+  // repeated clause
+  run(prefix + "notify() on (window_close) notify_persist('stream_notifydb') notify_persist('stream_notifydb')" + suffix,
+      TSDB_CODE_PAR_SYNTAX_ERROR, PARSER_STAGE_PARSE);
+
+  // clause before NOTIFY()
+  run(prefix + "notify_persist('stream_notifydb') notify('ws://localhost:8080') on (window_close)" + suffix,
+      TSDB_CODE_PAR_SYNTAX_ERROR, PARSER_STAGE_PARSE);
+
+  // an empty URL list stays invalid when persistence is off
+  run(prefix + "notify() on (window_close)" + suffix, TSDB_CODE_PAR_SYNTAX_ERROR, PARSER_STAGE_PARSE);
+}
+
+TEST_F(ParserStreamTest, NotifyPersistPlannerParity) {
+  setAsyncFlag("-1");
+  useDb("root", "stream_streamdb");
+
+  std::string urlPlan;
+  std::string persistPlan;
+
+  // Anonymous output slot names are hashes of the statement text, so they differ between the two
+  // runs; everything else in the plan must be identical.
+  auto normalizePlan = [](const std::string& plan) {
+    std::string out;
+    out.reserve(plan.size());
+    for (size_t i = 0; i < plan.size();) {
+      if (plan.compare(i, 8, "\"Name\":\"") == 0) {
+        size_t j = i + 8;
+        if (j < plan.size() && std::isdigit(static_cast<unsigned char>(plan[j]))) {
+          while (j < plan.size() && std::isdigit(static_cast<unsigned char>(plan[j]))) ++j;
+          if (j < plan.size() && plan[j] == '"') {
+            out.append("\"Name\":\"#\"");
+            i = j + 1;
+            continue;
+          }
+        }
+      }
+      out.push_back(plan[i]);
+      ++i;
+    }
+    return out;
+  };
+
+  auto capturePlan = [](const SQuery* pQuery, ParserStage stage, std::string& out) {
+    if (stage != PARSER_STAGE_TRANSLATE) {
+      return;
+    }
+    ASSERT_EQ(nodeType(pQuery->pRoot), QUERY_NODE_CREATE_STREAM_STMT);
+    ASSERT_NE(pQuery->pCmdMsg, nullptr);
+    SCMCreateStreamReq req = {0};
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSCMCreateStreamReq(pQuery->pCmdMsg->pMsg, pQuery->pCmdMsg->msgLen, &req));
+    if (req.calcPlan != nullptr) {
+      out.assign((const char*)req.calcPlan);
+    }
+    tFreeSCMCreateStreamReq(&req);
+  };
+
+  const std::string head =
+      "create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 ";
+  const std::string tail =
+      " into stream_outdb.stream_out as select _twstart, avg(c1) from stream_querydb.stream_t2";
+
+  setCheckDdlFunc([&](const SQuery* pQuery, ParserStage stage) { capturePlan(pQuery, stage, urlPlan); });
+  run(head + "notify('ws://localhost:8080') on (window_close)" + tail);
+
+  setCheckDdlFunc([&](const SQuery* pQuery, ParserStage stage) { capturePlan(pQuery, stage, persistPlan); });
+  run(head + "notify() on (window_close) notify_persist('stream_notifydb')" + tail);
+
+  // Pure persistence is a notification stream just like a push URL, so it must not change how the
+  // stream calculation is planned.
+  ASSERT_FALSE(urlPlan.empty());
+  ASSERT_EQ(normalizePlan(persistPlan), normalizePlan(urlPlan));
 }
 
 TEST_F(ParserStreamTest, UnionNotifyFilterProjection) {

@@ -1935,10 +1935,11 @@ stream_config_item(A) ::= NK_ID(B) NK_EQ NK_INTEGER(C).                         
 notification_opt(A) ::= .                                                         { A = NULL; }
 notification_opt(A) ::= NOTIFY NK_LP notify_url_list(B) NK_RP
                         notify_on_opt(C) where_clause_opt(D)
-                        notify_options_opt(E).                                    { A = createStreamNotifyOptions(pCxt, B, C, D, E); }
+                        notify_options_opt(E) notify_persist_opt(F).              { A = createStreamNotifyOptions(pCxt, B, C, D, E, &F); }
 
 %type notify_url_list                                                             { SNodeList* }
 %destructor notify_url_list                                                       { nodesDestroyList($$); }
+notify_url_list(A) ::= .                                                          { A = NULL; }
 notify_url_list(A) ::= NK_STRING(B).                                              { A = createNodeList(pCxt, createValueNode(pCxt, TSDB_DATA_TYPE_BINARY, &B)); }
 notify_url_list(A) ::= notify_url_list(B) NK_COMMA NK_STRING(C).                  { A = addNodeToList(pCxt, B, createValueNode(pCxt, TSDB_DATA_TYPE_BINARY, &C)); }
 
@@ -1960,6 +1961,12 @@ notify_options_list(A) ::= notify_options_list(B) NK_BITOR notify_option(C).    
 %type notify_option                                                               { int64_t }
 %destructor notify_option                                                         { }
 notify_option(A) ::= NOTIFY_HISTORY.                                              { A = NOTIFY_HISTORY; }
+
+%type notify_persist_opt                                                          { SStreamNotifyPersistClause }
+%destructor notify_persist_opt                                                    { }
+notify_persist_opt(A) ::= .                                                       { A.declared = false; A.hasDb = false; }
+notify_persist_opt(A) ::= NOTIFY_PERSIST.                                         { A.declared = true; A.hasDb = false; }
+notify_persist_opt(A) ::= NOTIFY_PERSIST NK_LP NK_STRING(C) NK_RP.                { A.declared = true; A.hasDb = true; A.dbName = C; }
 
 /***** common part *****/
 

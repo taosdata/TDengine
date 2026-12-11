@@ -26,6 +26,8 @@ extern "C" {
 
 int32_t    mndInitDnode(SMnode *pMnode);
 void       mndCleanupDnode(SMnode *pMnode);
+// Notification-persistence capability declared by a dnode's latest status. 0 means unsupported.
+// The runtime-only declaration expires after the dnode heartbeat timeout.
 SDnodeObj *mndAcquireDnode(SMnode *pMnode, int32_t dnodeId);
 void       mndReleaseDnode(SMnode *pMnode, SDnodeObj *pDnode);
 SEpSet     mndGetDnodeEpset(SDnodeObj *pDnode);

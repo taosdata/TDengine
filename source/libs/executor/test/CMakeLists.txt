@@ -233,6 +233,20 @@ TARGET_INCLUDE_DIRECTORIES(
 )
 add_test(NAME vtbScanRedeployTests COMMAND vtbScanRedeployTests)
 
+ADD_EXECUTABLE(streamNotifyInserterTest streamNotifyInserterTest.cpp)
+DEP_ext_gtest(streamNotifyInserterTest)
+TARGET_LINK_LIBRARIES(
+        streamNotifyInserterTest
+        PRIVATE os util common executor qcom function planner scalar nodes vnode
+)
+TARGET_INCLUDE_DIRECTORIES(
+        streamNotifyInserterTest
+        PUBLIC "${TD_SOURCE_DIR}/include/common"
+        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
+        PRIVATE "${TD_SOURCE_DIR}/include/libs/extconnector"
+)
+add_test(NAME streamNotifyInserterTest COMMAND streamNotifyInserterTest)
+
 ADD_EXECUTABLE(vtbRefCachePolicyTests vtbRefCachePolicyTests.cpp)
 DEP_ext_gtest(vtbRefCachePolicyTests)
 if(BUILD_TEST)

@@ -614,6 +614,97 @@ const char* qGetExtErrMsg(qTaskInfo_t tinfo);
 // Federated query: retrieve structured pushdown diagnostic stored in task info.
 // Returns NULL if no diagnostic occurred. The returned pointer is owned by pTaskInfo.
 const SExtPushdownDiagnostic* qGetExtPushdownDiagnostic(qTaskInfo_t tinfo);
+
+// ---------------------------------------------------------------------------
+// Stream notification persistence: fixed-target inserter (DS Sec.7.1).
+//
+// A stream that persists notifications writes to ONE child table whose identity was fixed when the
+// stream was created. Unlike the ordinary stream inserter this path never resolves a database,
+// never looks up a vgroup, never creates a table and never touches the stream insert schema cache:
+// the target cannot move, so a retry cannot land on a same-name replacement object, and a schema
+// difference is an error rather than an invitation to create something.
+// ---------------------------------------------------------------------------
+
+#define STREAM_NOTIFY_UNIT_MAX_BYTES     (64 * 1024)
+#define STREAM_NOTIFY_UNIT_MAX_ATTEMPTS  2
+#define STREAM_NOTIFY_UNIT_ATTEMPT_LIMIT 3
+
+typedef struct SStreamNotifyTarget {
+  char     notifyDbFName[TSDB_DB_FNAME_LEN];
+  int64_t  notifyDbUid;
+  uint64_t stbUid;  // the shared super table the child table was created from
+  uint64_t ctbUid;
+  char     ctbName[TSDB_TABLE_NAME_LEN];
+  int32_t  schemaVer;
+  int32_t  vgId;
+  int32_t  vgVersion;
+} SStreamNotifyTarget;
+
+#define STREAM_NOTIFY_MESSAGE_ID_LEN 36
+
+// One complete encoded row. `ts` and `messageId` form the composite primary key, so two rows may
+// share a timestamp as long as their message IDs differ; neither is ever dropped or merged.
+typedef struct SStreamNotifyRow {
+  int64_t     ts;
+  char        messageId[STREAM_NOTIFY_MESSAGE_ID_LEN + 1];
+  int32_t     len;   // encoded row bytes in `data`
+  const char* data;  // borrowed for the duration of the submit call
+  uint64_t    logicalRows;
+  uint64_t    deferredLogicalRows;
+} SStreamNotifyRow;
+
+// A submit unit: the rows that travel in one request. Rows are never split across units.
+typedef struct SStreamNotifyUnit {
+  const SStreamNotifyRow* pRows;  // borrowed; points into the caller's array
+  int32_t                 numOfRows;
+  int32_t                 dataLen;
+} SStreamNotifyUnit;
+
+#define STREAM_NOTIFY_SUBMIT_OK      0
+#define STREAM_NOTIFY_SUBMIT_UNACKED 1  // response lost: resend the same bytes, once more at most
+#define STREAM_NOTIFY_SUBMIT_SKIPPED 2  // nothing to write (already stored): not a failure
+
+// Sends one unit to the fixed target. Returns TSDB_CODE_SUCCESS and sets *pResult to a
+// STREAM_NOTIFY_SUBMIT_* value, or an error code. The unit is immutable across attempts.
+typedef int32_t (*FStreamNotifyUnitSubmit)(void* pParam, const SStreamNotifyUnit* pUnit, int8_t* pResult);
+typedef void (*FStreamNotifyConfirmRows)(void* pParam, uint64_t rows);
+
+typedef struct SStreamNotifyInsertConfig {
+  SStreamNotifyTarget target;
+  int64_t             streamId;
+  int64_t             taskId;
+  char                streamName[TSDB_STREAM_FNAME_LEN];
+  int32_t             maxUnitBytes;  // 0 = STREAM_NOTIFY_UNIT_MAX_BYTES
+  int32_t             maxAttempts;   // 0 = STREAM_NOTIFY_UNIT_MAX_ATTEMPTS
+  FStreamNotifyUnitSubmit submitFp;
+  void*                   submitParam;
+  FStreamNotifyConfirmRows confirmRowsFp;
+  void*                    confirmRowsParam;
+} SStreamNotifyInsertConfig;
+
+typedef struct SStreamNotifySubmitStat {
+  int32_t numOfUnits;
+  int32_t numOfSucceeded;
+  int32_t numOfSkipped;
+  int32_t numOfFailed;
+  int32_t numOfUnconfirmed;
+  int32_t numOfRetried;
+  bool    stoppedOnSchema;
+  uint64_t numOfConfirmedLogicalRows;
+  uint64_t numOfConfirmedDeferredRows;
+} SStreamNotifySubmitStat;
+
+typedef struct SStreamNotifyInserter SStreamNotifyInserter;
+
+int32_t createStreamNotifyInserter(const SStreamNotifyInsertConfig* pConfig, SStreamNotifyInserter** ppInserter);
+void    destroyStreamNotifyInserter(SStreamNotifyInserter* pInserter);
+// Submits every row to the fixed target. A failed unit does not stop the following ones; a schema
+// mismatch does, because every later unit would fail the same way.
+int32_t streamNotifyInserterSubmit(SStreamNotifyInserter* pInserter, const SStreamNotifyRow* pRows,
+                                   int32_t numOfRows, SStreamNotifySubmitStat* pStat);
+// The deploy-time identity this inserter writes through, including the task log context.
+int32_t streamNotifyInserterIdentity(const SStreamNotifyInserter* pInserter, SStreamNotifyTarget* pTarget,
+                                     int64_t* pStreamId, int64_t* pTaskId, char* streamName, int32_t nameLen);
 #ifdef __cplusplus
 }
 #endif

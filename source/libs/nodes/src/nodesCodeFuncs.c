@@ -11403,12 +11403,25 @@ static const char* jkStreamNotifyOptionsAddrUrls = "AddrUrls";
 static const char* jkStreamNotifyOptionsEventType = "EventType";
 static const char* jkStreamNotifyOptionsErrorHandle = "ErrorHandle";
 static const char* jkStreamNotifyOptionsNotifyHistory = "NotifyHistory";
+static const char* jkStreamNotifyOptionsNotifyPersist = "NotifyPersist";
+static const char* jkStreamNotifyOptionsNotifyDbPresent = "NotifyDbPresent";
+static const char* jkStreamNotifyOptionsNotifyDb = "NotifyDb";
 
 static int32_t streamNotifyOptionsToJson(const void* pObj, SJson* pJson) {
   const SStreamNotifyOptions* pNotifyOption = (const SStreamNotifyOptions*)pObj;
   int32_t                     code = nodeListToJson(pJson, jkStreamNotifyOptionsAddrUrls, pNotifyOption->pAddrUrls);
-
-  return code;
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  code = tjsonAddBoolToObject(pJson, jkStreamNotifyOptionsNotifyPersist, pNotifyOption->hasNotifyPersist);
+  if (code != TSDB_CODE_SUCCESS || !pNotifyOption->hasNotifyPersist) {
+    return code;
+  }
+  code = tjsonAddBoolToObject(pJson, jkStreamNotifyOptionsNotifyDbPresent, pNotifyOption->hasNotifyDb);
+  if (code != TSDB_CODE_SUCCESS || !pNotifyOption->hasNotifyDb) {
+    return code;
+  }
+  return tjsonAddStringToObject(pJson, jkStreamNotifyOptionsNotifyDb, pNotifyOption->notifyDb);
 }
 
 static int32_t jsonToStreamNotifyOptions(const SJson* pJson, void* pObj) {
@@ -11416,7 +11429,19 @@ static int32_t jsonToStreamNotifyOptions(const SJson* pJson, void* pObj) {
   int32_t               code = jsonToNodeList(pJson, jkStreamNotifyOptionsAddrUrls, &pNotifyOption->pAddrUrls);
   int32_t               val = 0;
 
-  return code;
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  code = tjsonGetBoolValue(pJson, jkStreamNotifyOptionsNotifyPersist, &pNotifyOption->hasNotifyPersist);
+  if (code != TSDB_CODE_SUCCESS || !pNotifyOption->hasNotifyPersist) {
+    return code;
+  }
+  code = tjsonGetBoolValue(pJson, jkStreamNotifyOptionsNotifyDbPresent, &pNotifyOption->hasNotifyDb);
+  if (code != TSDB_CODE_SUCCESS || !pNotifyOption->hasNotifyDb) {
+    return code;
+  }
+  return tjsonGetStringValue1(pJson, jkStreamNotifyOptionsNotifyDb, pNotifyOption->notifyDb,
+                              sizeof(pNotifyOption->notifyDb));
 }
 
 static const char* jkColumnReferenceColumnName = "ColumnName";
