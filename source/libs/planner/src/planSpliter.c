@@ -455,6 +455,162 @@ static bool stbSplIsSqlWindowSort(SLogicNode* pNode) {
   return QUERY_NODE_LOGIC_PLAN_SORT == nodeType(pNode) && NULL != pNode->pParent &&
          QUERY_NODE_LOGIC_PLAN_WINDOW_FUNC == nodeType(pNode->pParent);
 }
+
+static EDealRes splCheckRuntimeDependency(SNode* pNode, void* pContext) {
+  bool* pDependent = pContext;
+  *pDependent |= planExprIsRuntimeDependent(pNode);
+  switch (nodeType(pNode)) {
+    case QUERY_NODE_REMOTE_VALUE:
+    case QUERY_NODE_REMOTE_VALUE_LIST:
+    case QUERY_NODE_REMOTE_ROW:
+    case QUERY_NODE_REMOTE_ZERO_ROWS:
+      *pDependent = true;
+      break;
+    default:
+      break;
+  }
+  return *pDependent ? DEAL_RES_END : DEAL_RES_CONTINUE;
+}
+
+static EDealRes stbSplCheckLocalExpr(SNode* pNode, void* pContext) {
+  bool* pUnsafe = pContext;
+  if (QUERY_NODE_FUNCTION == nodeType(pNode)) {
+    const SFunctionNode* pFunc = (const SFunctionNode*)pNode;
+    int32_t id = pFunc->funcId;
+    SFuncExecFuncs funcs = {0};
+    // A different block boundary may publish rows before a later block
+    // resolves pending output. Only built-ins expose this contract.
+    *pUnsafe |= FUNCTION_TYPE_RAND == pFunc->funcType ||
+                fmIsVolatileFunc(id) || fmIsNoPushdownFunc(id) ||
+                TSDB_CODE_SUCCESS != fmGetFuncExecFuncs(id, &funcs) ||
+                NULL != funcs.hasPending;
+  }
+  return splCheckRuntimeDependency(pNode, pUnsafe);
+}
+
+static bool stbSplHasGatherBarrier(SLogicNode* pNode) {
+  if (pNode->dynamicOp || pNode->pLimit || pNode->pSlimit) {
+    return true;
+  }
+  bool unsafe = false;
+  planWalkLogicExprFields(pNode, stbSplCheckLocalExpr, &unsafe);
+  return unsafe;
+}
+
+// A table belongs to one vnode; the local scan must also deliver the
+// complete table in the order required by its consumer.
+static bool stbSplHasLocalTableInput(SLogicNode* pNode) {
+  if (!stbSplIsMultiTbScanChild(pNode)) {
+    return false;
+  }
+  SScanLogicNode* pScan = (SScanLogicNode*)nodesListGetNode(pNode->pChildren,
+                                                            0);
+  return TSDB_SUPER_TABLE == pScan->tableType &&
+         SCAN_TYPE_TABLE_MERGE == pScan->scanType &&
+         1 == LIST_LENGTH(pScan->pGroupTags) &&
+         keysHasTbname(pScan->pGroupTags) &&
+         pNode->requireDataOrder <= DATA_ORDER_LEVEL_IN_GROUP &&
+         pScan->node.resultDataOrder >= pNode->requireDataOrder &&
+         !pScan->paraTablesSort && !pScan->pAlignCols &&
+         !stbSplHasGatherBarrier(&pScan->node);
+}
+
+static bool stbSplAggAcceptsUnorderedInput(const SAggLogicNode* pAgg) {
+  if (pAgg->hasGroupKeyOptimized ||
+      pAgg->node.forceCreateNonBlockingOptr) {
+    return false;
+  }
+  bool hasAggregate = false;
+  SNode* pNode = NULL;
+  FOREACH(pNode, pAgg->pAggFuncs) {
+    if (NULL == pNode || QUERY_NODE_FUNCTION != nodeType(pNode)) {
+      return false;
+    }
+    const SFunctionNode* pFunc = (const SFunctionNode*)pNode;
+    switch (pFunc->funcType) {
+      case FUNCTION_TYPE_COUNT:
+        if (pFunc->isDistinct && !pAgg->pGroupKeys) {
+          return false;
+        }
+        hasAggregate = true;
+        break;
+      case FUNCTION_TYPE_MIN:
+      case FUNCTION_TYPE_MAX: {
+        int32_t type = pFunc->node.resType.type;
+        // Floating extrema can depend on the order of NaN or signed zeros.
+        if (pFunc->isDistinct || !IS_MATHABLE_TYPE(type) ||
+            IS_FLOAT_TYPE(type)) {
+          return false;
+        }
+        hasAggregate = true;
+        break;
+      }
+      case FUNCTION_TYPE_GROUP_KEY:
+        if (!pAgg->pGroupKeys) {
+          return false;
+        }
+        break;
+      default:
+        return false;
+    }
+  }
+  return hasAggregate;
+}
+
+static bool stbSplAcceptsUnorderedGroups(SLogicNode* pNode) {
+  bool groupsCleared = false;
+  for (SLogicNode* p = pNode->pParent; p; p = p->pParent) {
+    // These consumers stay above the exchange. A limit or a volatile
+    // expression can observe the changed arrival order of vnode blocks.
+    if (1 != LIST_LENGTH(p->pChildren) || p->preserveGroupId ||
+        GROUP_ACTION_KEEP == p->groupAction ||
+        DATA_ORDER_LEVEL_NONE != p->requireDataOrder ||
+        stbSplHasGatherBarrier(p)) {
+      return false;
+    }
+    switch (nodeType(p)) {
+      case QUERY_NODE_LOGIC_PLAN_PROJECT: {
+        SProjectLogicNode* pProject = (SProjectLogicNode*)p;
+        if (pProject->timeAlignProject || pProject->isSetOpProj) {
+          return false;
+        }
+        groupsCleared |= pProject->ignoreGroupId;
+        break;
+      }
+      case QUERY_NODE_LOGIC_PLAN_SORT: {
+        SSortLogicNode* pSort = (SSortLogicNode*)p;
+        if (pSort->groupSort || pSort->calcGroupId ||
+            GROUP_ACTION_CLEAR != p->groupAction) {
+          return false;
+        }
+        // Later consumers can still observe the order of tied sort keys.
+        groupsCleared = true;
+        break;
+      }
+      case QUERY_NODE_LOGIC_PLAN_AGG:
+        // A global aggregate also needs a single input group after projection.
+        if (!groupsCleared ||
+            !stbSplAggAcceptsUnorderedInput((SAggLogicNode*)p)) {
+          return false;
+        }
+        break;
+      default:
+        return false;
+    }
+  }
+  return groupsCleared;
+}
+
+static bool stbSplCanGatherTableGroups(const SPlanContext* pCxt,
+                                       SLogicNode* pNode) {
+  return !pCxt->topicQuery && !pCxt->streamCxt.isCalc &&
+         !pCxt->streamCxt.isTrigger && !pCxt->streamCxt.isVtableCalc &&
+         !pCxt->forceNoMergeDataBlock && !pNode->preserveGroupId &&
+         pNode->groupAction != GROUP_ACTION_KEEP &&
+         stbSplHasLocalTableInput(pNode) && !stbSplHasGatherBarrier(pNode) &&
+         stbSplAcceptsUnorderedGroups(pNode);
+}
+
 static bool stbSplNeedSplit(SFindSplitNodeCtx* pCtx, SLogicNode* pNode) {
   switch (nodeType(pNode)) {
     case QUERY_NODE_LOGIC_PLAN_SCAN:
@@ -471,6 +627,8 @@ static bool stbSplNeedSplit(SFindSplitNodeCtx* pCtx, SLogicNode* pNode) {
              (stbSplHasMultiTbScan(pNode) && !stbSplIsTableCountQuery(pNode));
     case QUERY_NODE_LOGIC_PLAN_WINDOW:
       return stbSplNeedSplitWindow(pNode);
+    case QUERY_NODE_LOGIC_PLAN_INDEF_ROWS_FUNC:
+      return stbSplCanGatherTableGroups(pCtx->pSplitCtx->pPlanCxt, pNode);
     case QUERY_NODE_LOGIC_PLAN_INTERP_FUNC:
       return isPartTableInterp((SInterpFuncLogicNode*)pNode) && stbSplHasMultiTbScan(pNode);
     case QUERY_NODE_LOGIC_PLAN_SORT:
@@ -1751,19 +1909,45 @@ static int32_t stbSplSplitAggNode(SSplitContext* pCxt, SStableSplitInfo* pInfo) 
   return stbSplSplitAggNodeForCrossTable(pCxt, pInfo);
 }
 
-static int32_t stbSplSplitInterpFuncNode(SSplitContext* pCxt, SStableSplitInfo* pInfo) {
-  // Push interp + its scan whole into a per-vnode scan subplan under a gathering
-  // exchange, so the per-vnode interp sits directly on its table scan and the
-  // prev/main step-done early-stop notify reaches the scan. Eligibility and
-  // rationale: isPartTableInterp().
-  int32_t code = splCreateExchangeNodeForSubplan(pCxt, pInfo->pSubplan, pInfo->pSplitNode, SUBPLAN_TYPE_MERGE, false,
-                                                 false);
-  if (TSDB_CODE_SUCCESS == code) {
-    code = nodesListMakeStrictAppend(&pInfo->pSubplan->pChildren,
-                                     (SNode*)splCreateScanSubplan(pCxt, pInfo->pSplitNode, SPLIT_FLAG_STABLE_SPLIT));
+static int32_t stbSplSplitTableFunc(SSplitContext* pCxt,
+                                    SStableSplitInfo* pInfo) {
+  SLogicNode* pNode = pInfo->pSplitNode;
+  SExchangeLogicNode* pExchange = NULL;
+  PLAN_ERR_RET(splCreateExchangeNode(pCxt, pNode, &pExchange));
+
+  if (QUERY_NODE_LOGIC_PLAN_INDEF_ROWS_FUNC == nodeType(pNode)) {
+    SScanLogicNode* pScan =
+        (SScanLogicNode*)nodesListGetNode(pNode->pChildren, 0);
+    pScan->groupSort = true;
+    pExchange->node.resultDataOrder = DATA_ORDER_LEVEL_NONE;
+    pExchange->node.outputTsOrder = TSDB_ORDER_NONE;
   }
-  ++(pCxt->groupId);
-  return code;
+
+  int32_t code = replaceLogicNode(pInfo->pSubplan, pNode, &pExchange->node);
+  if (TSDB_CODE_SUCCESS != code) {
+    nodesDestroyNode((SNode*)pExchange);
+    return code;
+  }
+  SLogicSubplan* pChild =
+      splCreateScanSubplan(pCxt, pNode, SPLIT_FLAG_STABLE_SPLIT);
+  if (!pChild) {
+    code = terrno;
+    nodesDestroyNode((SNode*)pNode);
+  } else {
+    code = nodesListMakeStrictAppend(&pInfo->pSubplan->pChildren,
+                                     (SNode*)pChild);
+  }
+  if (TSDB_CODE_SUCCESS != code) {
+    pInfo->pSplitNode = NULL;
+    return code;
+  }
+  if (QUERY_NODE_LOGIC_PLAN_INTERP_FUNC == nodeType(pNode)) {
+    pInfo->pSubplan->subplanType = SUBPLAN_TYPE_MERGE;
+  } else {
+    splSetSubplanType(pInfo->pSubplan);
+  }
+  ++pCxt->groupId;
+  return TSDB_CODE_SUCCESS;
 }
 
 static int32_t stbSplCreateColumnNode(SExprNode* pExpr, SNode** ppNode) {
@@ -2325,8 +2509,9 @@ static int32_t stableSplit(SSplitContext* pCxt, SLogicSubplan* pSubplan) {
     case QUERY_NODE_LOGIC_PLAN_WINDOW:
       code = stbSplSplitWindowNode(pCxt, &info);
       break;
+    case QUERY_NODE_LOGIC_PLAN_INDEF_ROWS_FUNC:
     case QUERY_NODE_LOGIC_PLAN_INTERP_FUNC:
-      code = stbSplSplitInterpFuncNode(pCxt, &info);
+      code = stbSplSplitTableFunc(pCxt, &info);
       break;
     case QUERY_NODE_LOGIC_PLAN_SORT:
       code = stbSplSplitSortNode(pCxt, &info);
@@ -2347,27 +2532,11 @@ typedef struct SJoinParallelSplitInfo {
   SJoinLogicNode* pJoin;
 } SJoinParallelSplitInfo;
 
-static EDealRes joinParSplCheckDependency(SNode* pNode, void* pContext) {
-  bool* pDependent = pContext;
-  *pDependent |= planExprIsRuntimeDependent(pNode);
-  switch (nodeType(pNode)) {
-    case QUERY_NODE_REMOTE_VALUE:
-    case QUERY_NODE_REMOTE_VALUE_LIST:
-    case QUERY_NODE_REMOTE_ROW:
-    case QUERY_NODE_REMOTE_ZERO_ROWS:
-      *pDependent = true;
-      break;
-    default:
-      break;
-  }
-  return *pDependent ? DEAL_RES_END : DEAL_RES_CONTINUE;
-}
-
 static bool joinParSplNodeDependent(const SLogicNode* pNode) {
   if (pNode->dynamicOp ||
       QUERY_NODE_LOGIC_PLAN_DYN_QUERY_CTRL == nodeType(pNode)) return true;
   bool dependent = false;
-  planWalkLogicExprFields((SLogicNode*)pNode, joinParSplCheckDependency,
+  planWalkLogicExprFields((SLogicNode*)pNode, splCheckRuntimeDependency,
                             &dependent);
   return dependent;
 }
