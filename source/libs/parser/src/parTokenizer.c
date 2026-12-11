@@ -737,12 +737,15 @@ uint32_t tGetToken(const char* z, uint32_t* tokenId, char* dupQuoteChar) {
       }
     }
     case '!': {
-      if (z[1] != '=') {
-        *tokenId = TK_NK_ILLEGAL;
-        return 1;
-      } else {
+      // Match the two-character `!=` operator first so that it is never
+      // split into a unary `!` followed by `=`. A lone `!` is the symbolic
+      // form of logical NOT (TK_NK_BANG).
+      if (z[1] == '=') {
         *tokenId = TK_NK_BANG_NE;
         return 2;
+      } else {
+        *tokenId = TK_NK_BANG;
+        return 1;
       }
     }
     case '|': {
