@@ -1260,6 +1260,7 @@ typedef struct SSTriggerCalcSlot {
   SSTriggerCalcRequest req;  // keep in the first place
   uint64_t             generation;
   int64_t              vtableRetryAtMs;  // monotonic deadline; zero when no retry is pending
+  int64_t              manualRedeployDeadlineMs;  // Monotonic deadline for a manual Calc request.
   int32_t              vtableRetryDelayMs;
   bool                 createTableOnly;
   TD_DLIST_NODE(SSTriggerCalcSlot);
