@@ -589,6 +589,15 @@ static const char* jkCreateStreamReqNotifyEventTypes     = "notifyEventTypes";
 static const char* jkCreateStreamReqAddOptions           = "addOptions";
 static const char* jkCreateStreamReqNotifyHistory        = "notifyHistory";
 
+static const char* jkCreateStreamReqNotifyPersist        = "notifyPersist";
+static const char* jkCreateStreamReqNotifyDb             = "notifyDb";
+static const char* jkCreateStreamReqNotifyDbUid          = "notifyDbUid";
+static const char* jkCreateStreamReqNotifyStbSuid        = "notifyStbSuid";
+static const char* jkCreateStreamReqNotifyStbSver        = "notifyStbSver";
+static const char* jkCreateStreamReqNotifyStbColVer      = "notifyStbColVer";
+static const char* jkCreateStreamReqNotifyCtbUid         = "notifyCtbUid";
+static const char* jkCreateStreamReqNotifyVgId           = "notifyVgId";
+
 static const char* jkCreateStreamReqTriggerFilterCols    = "triggerFilterCols";
 static const char* jkCreateStreamReqTriggerCols          = "triggerCols";
 static const char* jkCreateStreamReqPartitionCols        = "partitionCols";
@@ -1248,6 +1257,28 @@ static int32_t scmCreateStreamReqToJsonImpl(const void* pObj, void* pJson) {
   TAOS_CHECK_RETURN(tjsonAddIntegerToObject(
     pJson, jkCreateStreamReqNotifyHistory, pReq->notifyHistory));
 
+  // notification persistence: only emitted when enabled so that requests created without the
+  // clause keep the exact legacy JSON body.
+  if (pReq->notifyPersist) {
+    TAOS_CHECK_RETURN(tjsonAddIntegerToObject(
+      pJson, jkCreateStreamReqNotifyPersist, pReq->notifyPersist));
+    if (NULL != pReq->notifyDb) {
+      TAOS_CHECK_RETURN(tjsonAddStringToObject(
+        pJson, jkCreateStreamReqNotifyDb, pReq->notifyDb));
+    }
+    TAOS_CHECK_RETURN(tjsonAddIntegerToObject(
+      pJson, jkCreateStreamReqNotifyDbUid, pReq->notifyDbUid));
+    TAOS_CHECK_RETURN(tjsonAddIntegerToObject(
+      pJson, jkCreateStreamReqNotifyStbSuid, pReq->notifyStbSuid));
+    TAOS_CHECK_RETURN(tjsonAddIntegerToObject(
+      pJson, jkCreateStreamReqNotifyStbSver, pReq->notifyStbSver));
+    TAOS_CHECK_RETURN(tjsonAddIntegerToObject(pJson, jkCreateStreamReqNotifyStbColVer, pReq->notifyStbColVer));
+    TAOS_CHECK_RETURN(tjsonAddIntegerToObject(
+      pJson, jkCreateStreamReqNotifyCtbUid, pReq->notifyCtbUid));
+    TAOS_CHECK_RETURN(tjsonAddIntegerToObject(
+      pJson, jkCreateStreamReqNotifyVgId, pReq->notifyVgId));
+  }
+
   // out table part
   // trigger cols and partition cols
   if (NULL != pReq->triggerFilterCols) {
@@ -1570,6 +1601,30 @@ int32_t jsonToSCMCreateStreamReq(const void* pJson, void* pObj) {
     pJson, jkCreateStreamReqAddOptions, &pReq->addOptions));
   TAOS_CHECK_RETURN(tjsonGetTinyIntValue(
     pJson, jkCreateStreamReqNotifyHistory, &pReq->notifyHistory));
+
+  // notification persistence: absent in JSON written by older clients, which must keep the
+  // feature disabled rather than fail deserialization.
+  if (NULL != tjsonGetObjectItem(pJson, jkCreateStreamReqNotifyPersist)) {
+    TAOS_CHECK_RETURN(tjsonGetTinyIntValue(
+      pJson, jkCreateStreamReqNotifyPersist, &pReq->notifyPersist));
+  }
+  if (pReq->notifyPersist) {
+    TAOS_CHECK_RETURN(tjsonDupStringValue(
+      pJson, jkCreateStreamReqNotifyDb, &pReq->notifyDb));
+    TAOS_CHECK_RETURN(tjsonGetBigIntValue(
+      pJson, jkCreateStreamReqNotifyDbUid, &pReq->notifyDbUid));
+    TAOS_CHECK_RETURN(tjsonGetUBigIntValue(
+      pJson, jkCreateStreamReqNotifyStbSuid, &pReq->notifyStbSuid));
+    TAOS_CHECK_RETURN(tjsonGetIntValue(
+      pJson, jkCreateStreamReqNotifyStbSver, &pReq->notifyStbSver));
+    if (tjsonGetObjectItem(pJson, jkCreateStreamReqNotifyStbColVer) != NULL) {
+      TAOS_CHECK_RETURN(tjsonGetIntValue(pJson, jkCreateStreamReqNotifyStbColVer, &pReq->notifyStbColVer));
+    }
+    TAOS_CHECK_RETURN(tjsonGetUBigIntValue(
+      pJson, jkCreateStreamReqNotifyCtbUid, &pReq->notifyCtbUid));
+    TAOS_CHECK_RETURN(tjsonGetIntValue(
+      pJson, jkCreateStreamReqNotifyVgId, &pReq->notifyVgId));
+  }
 
   TAOS_CHECK_RETURN(tjsonDupStringValue(
     pJson, jkCreateStreamReqTriggerFilterCols,

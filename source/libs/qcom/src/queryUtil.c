@@ -19,6 +19,7 @@
 #include "query.h"
 #include "tglobal.h"
 #include "tmsg.h"
+#include "tdTestSeam.h"
 #include "trpc.h"
 #include "tsched.h"
 #include "tworker.h"
@@ -407,6 +408,9 @@ int32_t asyncSendMsgToServerExt(void* pTransporter, SEpSet* epSet, int64_t* pTra
 }
 
 int32_t asyncSendMsgToServer(void* pTransporter, SEpSet* epSet, int64_t* pTransporterId, SMsgSendInfo* pInfo) {
+  TD_SEAM_RET(asyncSendMsgToServer,
+              int32_t (*)(void*, SEpSet*, int64_t*, SMsgSendInfo*),
+              (pTransporter, epSet, pTransporterId, pInfo));
   return asyncSendMsgToServerExt(pTransporter, epSet, pTransporterId, pInfo, false, NULL);
 }
 

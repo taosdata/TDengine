@@ -1892,9 +1892,14 @@ static int32_t stTriggerTaskSetCalcReqRollupTbCount(SStreamTriggerTask *pTask, S
   return TSDB_CODE_SUCCESS;
 }
 
+static bool stTriggerTaskHasNotifySink(const SStreamTriggerTask *pTask) {
+  return BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NOTIFY_PERSIST) ||
+         taosArrayGetSize(pTask->pNotifyAddrUrls) > 0;
+}
+
 static bool stTriggerTaskNeedNotifyTableName(const SStreamTriggerTask *pTask) {
   return pTask->partitionByTbname && pTask->notifyEventType != STRIGGER_EVENT_WINDOW_NONE &&
-         taosArrayGetSize(pTask->pNotifyAddrUrls) > 0;
+         stTriggerTaskHasNotifySink(pTask);
 }
 
 static int32_t stTriggerTaskGetNotifyTableName(SStreamTriggerTask *pTask, SSHashObj *pGroupColVals, int64_t gid,
@@ -1920,7 +1925,7 @@ static void    stRealtimeGroupDestroy(void *ptr);
 // Add metadatas to the group, which are used to check trigger conditions later.
 static int32_t stRealtimeGroupAddMeta(SSTriggerRealtimeGroup *pGroup, int32_t vgId,
                                       const SSTriggerReaderDataKey *pReaderKey, SSTriggerMetaData *pMeta, int64_t nowNs,
-                                      int64_t virtualUid);
+                                      int64_t virtualUid, SStreamNotifyPersistRound **ppNotifyRound);
 // Use metadatas to check trigger conditions, and generate notification and calculation requests.
 static int32_t stRealtimeGroupCheck(SSTriggerRealtimeGroup *pGroup);
 static int32_t stRealtimeGroupCompareWindows(const void *pLeft, const void *pRight);
@@ -17853,8 +17858,10 @@ int32_t stTriggerTaskDeploy(SStreamTriggerTask *pTask, SStreamTriggerDeployMsg *
       (pTask->triggerType == STREAM_TRIGGER_SLIDING && pTask->interval.interval == 0)) {
     pTask->calcEventType &= ~(STRIGGER_EVENT_WINDOW_OPEN);
     pTask->notifyEventType &= ~(STRIGGER_EVENT_WINDOW_OPEN);
-    if (taosArrayGetSize(pTask->pNotifyAddrUrls) > 0 && pTask->notifyEventType == STRIGGER_EVENT_WINDOW_NONE) {
+    if (stTriggerTaskHasNotifySink(pTask) && pTask->notifyEventType == STRIGGER_EVENT_WINDOW_NONE) {
       pTask->notifyEventType = STRIGGER_EVENT_WINDOW_CLOSE;
+      ST_TASK_DLOG("defaulted time trigger notification event to window close, options:%" PRIx64,
+                   (uint64_t)pTask->addOptions);
     }
   }
   if (!(pTask->calcEventType & (STRIGGER_EVENT_IDLE | STRIGGER_EVENT_RESUME)) &&
@@ -17977,9 +17984,23 @@ _end:
   return code;
 }
 
+int32_t stTriggerTaskCloseNotifyPersist(SStreamTriggerTask *pTask, bool dropCommitted) {
+  if (pTask->pHistoryContext != NULL && TD_DLIST_NELES(&pTask->pHistoryContext->pendingNestedLeafEffects) > 0) {
+    ST_TASK_DLOG("abort %d pending nested effects before closing notify persistence",
+                 TD_DLIST_NELES(&pTask->pHistoryContext->pendingNestedLeafEffects));
+    stHistoryContextAbortNestedLeafEffects(pTask->pHistoryContext);
+  }
+  return smCloseTaskNotifyPersist(&pTask->task, dropCommitted);
+}
+
 int32_t stTriggerTaskUndeployImpl(SStreamTriggerTask **ppTask, const SStreamUndeployTaskMsg *pMsg,
                                   taskUndeplyCallback cb) {
   SStreamTriggerTask *pTask = *ppTask;
+  int32_t             code = stTriggerTaskCloseNotifyPersist(pTask, pMsg->doCleanup);
+  if (code != TSDB_CODE_SUCCESS) {
+    ST_TASK_ELOG("failed to close notify persistence before trigger task undeploy, error:%s", tstrerror(code));
+    return code;
+  }
 
   ST_TASK_DLOG("undeploy trigger task, doCheckpoint: %d, doCleanup: %d", pMsg->doCheckpoint, pMsg->doCleanup);
 
@@ -30312,6 +30333,7 @@ static int32_t stRealtimeContextAppendIdleList(SSTriggerRealtimeContext *pContex
 }
 
 static int32_t stRealtimeContextCheckIdleGroup(SSTriggerRealtimeContext *pContext, int64_t nowNs) {
+  SStreamNotifyPersistRound *pNotifyRound = NULL;
   int32_t                 code = TSDB_CODE_SUCCESS;
   int32_t                 lino = 0;
   SStreamTriggerTask     *pTask = pContext->pTask;
@@ -30380,8 +30402,9 @@ static int32_t stRealtimeContextCheckIdleGroup(SSTriggerRealtimeContext *pContex
       code = stTriggerTaskGetNotifyTableName(pTask, pContext->pGroupColVals, pGroup->gid, triggerTableName);
       QUERY_CHECK_CODE(code, lino, _end);
       code =
-          streamSendNotifyContent(&pTask->task, pTask->streamName, NULL, triggerTableName, pTask->triggerType,
-                                  pGroup->gid, pTask->precision, pTask->pNotifyAddrUrls, pTask->addOptions, &param, 1);
+          streamSendNotifyContentInRound(&pTask->task, &pNotifyRound, pTask->streamName, NULL, triggerTableName,
+                                         pTask->triggerType, pGroup->gid, pTask->precision, pTask->pNotifyAddrUrls,
+                                         pTask->addOptions, &param, 1, NULL, NULL);
       taosMemoryFreeClear(pExtraNotifyContent);
       QUERY_CHECK_CODE(code, lino, _end);
       stTaskStatsRecordTriggerEvent(pTask->pStats, STREAM_TRIGGER_EVENT_NOTIFY, 1, streamTaskGetMonotonicUs());
@@ -30397,6 +30420,7 @@ static int32_t stRealtimeContextCheckIdleGroup(SSTriggerRealtimeContext *pContex
   }
 
 _end:
+  streamFinishNotifyRound(&pTask->task, &pNotifyRound);
   return code;
 }
 
@@ -31987,6 +32011,7 @@ static void stRealtimeContextFinishWalCheckpoint(SSTriggerRealtimeContext *ctx, 
 }
 
 static int32_t stRealtimeContextCheckAt(SSTriggerRealtimeContext *pContext, int64_t now) {
+  SStreamNotifyPersistRound *pNotifyRound = NULL;
   int32_t             code = TSDB_CODE_SUCCESS;
   int32_t             lino = 0;
   int64_t             waitingGroups = 0;
@@ -32679,9 +32704,10 @@ _check:
           char triggerTableName[TSDB_TABLE_NAME_LEN] = {0};
           code = stTriggerTaskGetNotifyTableName(pTask, pContext->pGroupColVals, pGroup->gid, triggerTableName);
           QUERY_CHECK_CODE(code, lino, _end);
-          code = streamSendNotifyContent(&pTask->task, pTask->streamName, NULL, triggerTableName, pTask->triggerType,
-                                         pGroup->gid, pTask->precision, pTask->pNotifyAddrUrls, pTask->addOptions,
-                                         TARRAY_DATA(pContext->pNotifyParams), TARRAY_SIZE(pContext->pNotifyParams));
+          code = streamSendNotifyContentInRound(&pTask->task, &pNotifyRound, pTask->streamName, NULL, triggerTableName,
+                                                pTask->triggerType, pGroup->gid, pTask->precision, pTask->pNotifyAddrUrls,
+                                                pTask->addOptions, TARRAY_DATA(pContext->pNotifyParams),
+                                                TARRAY_SIZE(pContext->pNotifyParams), NULL, NULL);
           QUERY_CHECK_CODE(code, lino, _end);
           stTaskStatsRecordTriggerEvent(pTask->pStats, STREAM_TRIGGER_EVENT_NOTIFY, 1, streamTaskGetMonotonicUs());
           // A notify-only stream (no calc query) never completes a calc request, so the rolling
@@ -33276,6 +33302,7 @@ _calc_done:
   }
 
 _end:
+  streamFinishNotifyRound(&pTask->task, &pNotifyRound);
   if (code == TSDB_CODE_SUCCESS && pContext == pTask->pRealtimeContext && pContext->drainingWalCheckpoint) {
     code = stRealtimeContextCaptureWalCheckpoint(pContext);
     if (code == TSDB_CODE_SUCCESS) {
@@ -33329,6 +33356,7 @@ static int32_t stRealtimeContextProcWalMeta(SSTriggerRealtimeContext *pContext, 
   int32_t             code = TSDB_CODE_SUCCESS;
   int32_t             lino = 0;
   SStreamTriggerTask *pTask = pContext->pTask;
+  SStreamNotifyPersistRound *pNotifyRound = NULL;
 
   bool scannedFromZero = pProgress->startVer == 0 && pProgress->lastScanVer == 0;
   pProgress->lastScanVer = pContext->pMetaBlock->info.version;
@@ -33385,7 +33413,7 @@ static int32_t stRealtimeContextProcWalMeta(SSTriggerRealtimeContext *pContext, 
                 SSTriggerMetaData meta = {.skey = pSkeys[i], .ekey = pEkeys[i], .ver = pVers[i]};
                 SSTriggerReaderDataKey readerKey =
                     stTriggerTaskInternalReaderDataKey(0, pVirtTableInfo->tbUid, pVirtTableInfo->vgId);
-                code = stRealtimeGroupAddMeta(pGroup, vgId, &readerKey, &meta, nowNs, 0);
+                code = stRealtimeGroupAddMeta(pGroup, vgId, &readerKey, &meta, nowNs, 0, &pNotifyRound);
                 QUERY_CHECK_CODE(code, lino, _end);
                 if ((pContext->pPeriod == NULL || pContext->pPeriod->pReceiving == NULL) &&
                     stRealtimeGroupNeedCheck(pGroup) && !IS_TRIGGER_GROUP_TO_CHECK(pGroup)) {
@@ -33417,7 +33445,7 @@ static int32_t stRealtimeContextProcWalMeta(SSTriggerRealtimeContext *pContext, 
             SSTriggerMetaData meta = {.skey = pSkeys[i], .ekey = pEkeys[i], .ver = pVers[i]};
             SSTriggerReaderDataKey readerKey =
                 stTriggerTaskInternalReaderDataKey(pOrigTableInfo->tbSuid, pOrigTableInfo->tbUid, vgId);
-            code = stRealtimeGroupAddMeta(pGroup, vgId, &readerKey, &meta, nowNs, vtbUid);
+            code = stRealtimeGroupAddMeta(pGroup, vgId, &readerKey, &meta, nowNs, vtbUid, &pNotifyRound);
             QUERY_CHECK_CODE(code, lino, _end);
             if ((pContext->pPeriod == NULL || pContext->pPeriod->pReceiving == NULL) &&
                 stRealtimeGroupNeedCheck(pGroup) && !IS_TRIGGER_GROUP_TO_CHECK(pGroup)) {
@@ -33453,7 +33481,7 @@ static int32_t stRealtimeContextProcWalMeta(SSTriggerRealtimeContext *pContext, 
           pGroup = *(SSTriggerRealtimeGroup **)px;
         }
         SSTriggerMetaData meta = {.skey = pSkeys[i], .ekey = pEkeys[i], .ver = pVers[i]};
-        code = stRealtimeGroupAddMeta(pGroup, vgId, NULL, &meta, nowNs, 0);
+        code = stRealtimeGroupAddMeta(pGroup, vgId, NULL, &meta, nowNs, 0, &pNotifyRound);
         QUERY_CHECK_CODE(code, lino, _end);
         if ((pContext->pPeriod == NULL || pContext->pPeriod->pReceiving == NULL) && stRealtimeGroupNeedCheck(pGroup) &&
             !IS_TRIGGER_GROUP_TO_CHECK(pGroup)) {
@@ -33666,6 +33694,7 @@ static int32_t stRealtimeContextProcWalMeta(SSTriggerRealtimeContext *pContext, 
   }
 
 _end:
+  streamFinishNotifyRound(&pTask->task, &pNotifyRound);
   if (code == TSDB_CODE_SUCCESS && (pContext->pPeriod == NULL || pContext->pPeriod->pReceiving == NULL)) {
     // A reader missing from a restored checkpoint starts at zero and reads the retained WAL.
     if (scannedFromZero) pProgress->zeroStartConfirmed = true;
@@ -38206,6 +38235,7 @@ static int32_t stAdvanceAlignedPrefixProbe(SSTriggerHistoryContext *ctx) {
 }
 
 static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
+  SStreamNotifyPersistRound *pNotifyRound = NULL;
   int32_t             code = TSDB_CODE_SUCCESS;
   int32_t             lino = 0;
   int64_t             waitingGroups = 0;
@@ -38553,9 +38583,10 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
           char triggerTableName[TSDB_TABLE_NAME_LEN] = {0};
           code = stTriggerTaskGetNotifyTableName(pTask, pContext->pGroupColVals, pGroup->gid, triggerTableName);
           QUERY_CHECK_CODE(code, lino, _end);
-          code = streamSendNotifyContent(&pTask->task, pTask->streamName, NULL, triggerTableName, pTask->triggerType,
-                                         pGroup->gid, pTask->precision, pTask->pNotifyAddrUrls, pTask->addOptions,
-                                         TARRAY_DATA(pContext->pNotifyParams), TARRAY_SIZE(pContext->pNotifyParams));
+          code = streamSendNotifyContentInRound(&pTask->task, &pNotifyRound, pTask->streamName, NULL, triggerTableName,
+                                                pTask->triggerType, pGroup->gid, pTask->precision, pTask->pNotifyAddrUrls,
+                                                pTask->addOptions, TARRAY_DATA(pContext->pNotifyParams),
+                                                TARRAY_SIZE(pContext->pNotifyParams), NULL, NULL);
           QUERY_CHECK_CODE(code, lino, _end);
           stTaskStatsRecordTriggerEvent(pTask->pStats, STREAM_TRIGGER_EVENT_NOTIFY, 1, streamTaskGetMonotonicUs());
         }
@@ -38859,9 +38890,10 @@ _history_force_close:
           char triggerTableName[TSDB_TABLE_NAME_LEN] = {0};
           code = stTriggerTaskGetNotifyTableName(pTask, pContext->pGroupColVals, pGroup->gid, triggerTableName);
           QUERY_CHECK_CODE(code, lino, _end);
-          code = streamSendNotifyContent(&pTask->task, pTask->streamName, NULL, triggerTableName, pTask->triggerType,
-                                         pGroup->gid, pTask->precision, pTask->pNotifyAddrUrls, pTask->addOptions,
-                                         TARRAY_DATA(pContext->pNotifyParams), TARRAY_SIZE(pContext->pNotifyParams));
+          code = streamSendNotifyContentInRound(&pTask->task, &pNotifyRound, pTask->streamName, NULL, triggerTableName,
+                                                pTask->triggerType, pGroup->gid, pTask->precision, pTask->pNotifyAddrUrls,
+                                                pTask->addOptions, TARRAY_DATA(pContext->pNotifyParams),
+                                                TARRAY_SIZE(pContext->pNotifyParams), NULL, NULL);
           QUERY_CHECK_CODE(code, lino, _end);
           stTaskStatsRecordTriggerEvent(pTask->pStats, STREAM_TRIGGER_EVENT_NOTIFY, 1, streamTaskGetMonotonicUs());
         }
@@ -39131,6 +39163,7 @@ _history_force_close:
   }
 
 _end:
+  streamFinishNotifyRound(&pTask->task, &pNotifyRound);
   checkEndMonoUs = streamTaskGetMonotonicUs();
   stTaskStatsRecordTriggerCheck(pTask->pStats, true,
                                 checkEndMonoUs >= checkStartMonoUs ? (uint64_t)(checkEndMonoUs - checkStartMonoUs) : 0,
@@ -40592,7 +40625,8 @@ void stTestRealtimeGroupClearMetadatas(SSTriggerRealtimeGroup *pGroup) {
 }
 #endif
 
-static int32_t stRealtimeGroupRecordInput(SSTriggerRealtimeGroup *pGroup, int64_t nowNs) {
+static int32_t stRealtimeGroupRecordInput(SSTriggerRealtimeGroup *pGroup, int64_t nowNs,
+                                          SStreamNotifyPersistRound **ppNotifyRound) {
   int32_t                   code = TSDB_CODE_SUCCESS;
   int32_t                   lino = 0;
   SSTriggerRealtimeContext *pContext = pGroup->pContext;
@@ -40646,9 +40680,12 @@ static int32_t stRealtimeGroupRecordInput(SSTriggerRealtimeGroup *pGroup, int64_
         char triggerTableName[TSDB_TABLE_NAME_LEN] = {0};
         code = stTriggerTaskGetNotifyTableName(pTask, pContext->pGroupColVals, pGroup->gid, triggerTableName);
         QUERY_CHECK_CODE(code, lino, _end);
-        code = streamSendNotifyContent(&pTask->task, pTask->streamName, NULL, triggerTableName, pTask->triggerType,
-                                       pGroup->gid, pTask->precision, pTask->pNotifyAddrUrls, pTask->addOptions, &param,
-                                       1);
+        SStreamNotifyPersistRound *pLocalRound = NULL;
+        code = streamSendNotifyContentInRound(&pTask->task, ppNotifyRound ? ppNotifyRound : &pLocalRound,
+                                              pTask->streamName, NULL, triggerTableName, pTask->triggerType,
+                                              pGroup->gid, pTask->precision, pTask->pNotifyAddrUrls, pTask->addOptions,
+                                              &param, 1, NULL, NULL);
+        streamFinishNotifyRound(&pTask->task, &pLocalRound);
         taosMemoryFreeClear(pExtraNotifyContent);
         QUERY_CHECK_CODE(code, lino, _end);
         stTaskStatsRecordTriggerEvent(pTask->pStats, STREAM_TRIGGER_EVENT_NOTIFY, 1, streamTaskGetMonotonicUs());
@@ -40675,7 +40712,7 @@ _end:
 
 static int32_t stRealtimeGroupAddMeta(SSTriggerRealtimeGroup *pGroup, int32_t vgId,
                                       const SSTriggerReaderDataKey *pReaderKey, SSTriggerMetaData *pMeta, int64_t nowNs,
-                                      int64_t virtualUid) {
+                                      int64_t virtualUid, SStreamNotifyPersistRound **ppNotifyRound) {
   int32_t                   code = TSDB_CODE_SUCCESS;
   int32_t                   lino = 0;
   SSTriggerRealtimeContext *pContext = pGroup->pContext;
@@ -40700,7 +40737,7 @@ static int32_t stRealtimeGroupAddMeta(SSTriggerRealtimeGroup *pGroup, int32_t vg
     QUERY_CHECK_CODE(code, lino, _end);
   }
 
-  code = stRealtimeGroupRecordInput(pGroup, nowNs);
+  code = stRealtimeGroupRecordInput(pGroup, nowNs, ppNotifyRound);
   QUERY_CHECK_CODE(code, lino, _end);
 
   if (!pTask->isVirtualTable) {
@@ -40835,7 +40872,7 @@ _end:
 int32_t stTestRealtimeGroupAddMeta(SSTriggerRealtimeGroup *pGroup, int32_t vgId,
                                    const SSTriggerReaderDataKey *pReaderKey, SSTriggerMetaData *pMeta, int64_t nowNs,
                                    int64_t virtualUid) {
-  return stRealtimeGroupAddMeta(pGroup, vgId, pReaderKey, pMeta, nowNs, virtualUid);
+  return stRealtimeGroupAddMeta(pGroup, vgId, pReaderKey, pMeta, nowNs, virtualUid, NULL);
 }
 #endif
 
@@ -41420,6 +41457,7 @@ static int32_t stRealtimeContextAddExtDataSlices(SSTriggerRealtimeContext *pCont
   int32_t             code  = TSDB_CODE_SUCCESS;
   int32_t             lino  = 0;
   SStreamTriggerTask *pTask = pContext->pTask;
+  SStreamNotifyPersistRound *pNotifyRound = NULL;
   SSHashObj          *pSeenTriggerTargets = NULL;
   SSHashObj          *pSeenGroupMetas = NULL;
   SArray             *pSyntheticBindings = NULL;
@@ -41704,7 +41742,8 @@ static int32_t stRealtimeContextAddExtDataSlices(SSTriggerRealtimeContext *pCont
           }
         }
         if (!metaSuppressed && !metaAlreadySeen) {
-          code = stRealtimeGroupAddMeta(pGroup, 0, pTask->isVirtualTable ? &readerKey : NULL, &meta, nowNs, 0);
+          code = stRealtimeGroupAddMeta(pGroup, 0, pTask->isVirtualTable ? &readerKey : NULL, &meta, nowNs, 0,
+                                        &pNotifyRound);
           QUERY_CHECK_CODE(code, lino, _end);
         }
         if (pGroup->oldThreshold < pGroup->newThreshold && !IS_TRIGGER_GROUP_TO_CHECK(pGroup)) {
@@ -41742,6 +41781,7 @@ static int32_t stRealtimeContextAddExtDataSlices(SSTriggerRealtimeContext *pCont
   }
 
 _end:
+  streamFinishNotifyRound(&pTask->task, &pNotifyRound);
   if (pSeenGroupMetas != NULL) {
     tSimpleHashCleanup(pSeenGroupMetas);
     pSeenGroupMetas = NULL;
@@ -49801,6 +49841,7 @@ static int32_t stRealtimePeriodDispatch(SSTriggerRealtimeContext *pContext, int6
     stRealtimePeriodDestroy(&pState->pDispatch);
   }
   if (pState->pPending != NULL && stRealtimePeriodCanDispatch(pContext)) {
+    SStreamNotifyPersistRound *pNotifyRound = NULL;
     SSTriggerPeriodCycle *pCycle = pState->pPending;
     pState->pPending = NULL;
     pState->pDispatch = pCycle;
@@ -49814,16 +49855,18 @@ static int32_t stRealtimePeriodDispatch(SSTriggerRealtimeContext *pContext, int6
       int64_t                 gid = *(int64_t *)tSimpleHashGetKey(pInputGroup, NULL);
       SSTriggerRealtimeGroup *pGroup = NULL;
       code = stRealtimeContextGetOrCreateGroup(pContext, gid, pInputGroup->vgId, &pGroup);
-      if (code != TSDB_CODE_SUCCESS) return code;
+      if (code != TSDB_CODE_SUCCESS) break;
       if (pInputGroup->hasInput) {
-        code = stRealtimeGroupRecordInput(pGroup, now);
-        if (code != TSDB_CODE_SUCCESS) return code;
+        code = stRealtimeGroupRecordInput(pGroup, now, &pNotifyRound);
+        if (code != TSDB_CODE_SUCCESS) break;
       }
       pGroup->oldThreshold = INT64_MIN;
       pGroup->newThreshold = INT64_MAX;
       if (!IS_TRIGGER_GROUP_TO_CHECK(pGroup)) TD_DLIST_APPEND(&pContext->groupsToCheck, pGroup);
       pInputGroup = tSimpleHashIterate(pCycle->pGroups, pInputGroup, &iter);
     }
+    streamFinishNotifyRound(&pTask->task, &pNotifyRound);
+    if (code != TSDB_CODE_SUCCESS) return code;
     if (stRealtimeContextHasExtProgress(pContext)) {
       return stRealtimeContextCheckExtImpl(pContext, now, true);
     }

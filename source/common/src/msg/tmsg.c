@@ -21819,7 +21819,7 @@ int tEncodeSVCreateStbReq(SEncoder *pCoder, const SVCreateStbReq *pReq) {
   for (int32_t i = 0; i < pReq->numParents; ++i) {
     TAOS_CHECK_EXIT(tEncodeCStr(pCoder, pReq->parentStbFNames[i]));
   }
-
+  if (pReq->preserveTxnAcrossTerms) TAOS_CHECK_EXIT(tEncodeBool(pCoder, pReq->preserveTxnAcrossTerms));
 
   tEndEncode(pCoder);
 
@@ -21919,6 +21919,9 @@ int tDecodeSVCreateStbReq(SDecoder *pCoder, SVCreateStbReq *pReq) {
   } else {
     pReq->numParents = 0;
   }
+
+  pReq->preserveTxnAcrossTerms = false;
+  if (!tDecodeIsEnd(pCoder)) TAOS_CHECK_EXIT(tDecodeBool(pCoder, &pReq->preserveTxnAcrossTerms));
 
   tEndDecode(pCoder);
 
@@ -22454,6 +22457,9 @@ static int32_t tEncodeSVDropTbReq(SEncoder *pCoder, const SVDropTbReq *pReq) {
   TAOS_CHECK_RETURN(tEncodeI8(pCoder, pReq->isVirtual));
   // batch meta txn ID
   TAOS_CHECK_RETURN(tEncodeI64(pCoder, pReq->txnId));
+  if (pReq->requireUidMatch) {
+    TAOS_CHECK_RETURN(tEncodeI8(pCoder, pReq->requireUidMatch));
+  }
 
   tEndEncode(pCoder);
   return 0;
@@ -22478,6 +22484,10 @@ static int32_t tDecodeSVDropTbReq(SDecoder *pCoder, SVDropTbReq *pReq) {
   // batch meta txn ID
   if (!tDecodeIsEnd(pCoder)) {
     TAOS_CHECK_RETURN(tDecodeI64(pCoder, &pReq->txnId));
+  }
+  pReq->requireUidMatch = 0;
+  if (!tDecodeIsEnd(pCoder)) {
+    TAOS_CHECK_RETURN(tDecodeI8(pCoder, &pReq->requireUidMatch));
   }
 
   tEndDecode(pCoder);
@@ -22582,6 +22592,77 @@ int32_t tDecodeSVDropStbReq(SDecoder *pCoder, SVDropStbReq *pReq) {
   } else {
     pReq->txnId = 0;
   }
+  tEndDecode(pCoder);
+  return 0;
+}
+
+// TDMT_VND_STREAM_NOTIFY_OBJECT ==============
+// Strict stream-notification object persistence protocol (DS 6.4). Strings and
+// the tag blob are heap-allocated on decode so tdDestroySStreamNotifyObjectReq
+// can own them; this mirrors the SVCreateTbReq codec contract.
+int32_t tEncodeSStreamNotifyObjectReq(SEncoder *pCoder, const SStreamNotifyObjectReq *pReq) {
+  TAOS_CHECK_RETURN(tStartEncode(pCoder));
+  TAOS_CHECK_RETURN(tEncodeI8(pCoder, pReq->op));
+  TAOS_CHECK_RETURN(tEncodeI64(pCoder, pReq->txnId));
+  TAOS_CHECK_RETURN(tEncodeI64(pCoder, pReq->dbUid));
+  TAOS_CHECK_RETURN(tEncodeI8(pCoder, pReq->type));
+  TAOS_CHECK_RETURN(tEncodeI64(pCoder, pReq->ctbUid));
+  TAOS_CHECK_RETURN(tEncodeI64(pCoder, pReq->stbUid));
+  TAOS_CHECK_RETURN(tEncodeI32(pCoder, pReq->schemaVer));
+  TAOS_CHECK_RETURN(tEncodeCStr(pCoder, pReq->stbName));
+  TAOS_CHECK_RETURN(tEncodeCStr(pCoder, pReq->ctbName));
+  TAOS_CHECK_RETURN(tEncodeU8(pCoder, pReq->tagNum));
+  TAOS_CHECK_RETURN(tEncodeBinary(pCoder, (const uint8_t *)pReq->pTag, (uint32_t)pReq->tagLen));
+  if (pReq->implicitTxn || pReq->btime != 0) TAOS_CHECK_RETURN(tEncodeBool(pCoder, pReq->implicitTxn));
+  if (pReq->btime != 0) TAOS_CHECK_RETURN(tEncodeI64(pCoder, pReq->btime));
+  tEndEncode(pCoder);
+  return 0;
+}
+
+int32_t tDecodeSStreamNotifyObjectReq(SDecoder *pCoder, SStreamNotifyObjectReq *pReq) {
+  uint32_t tagLen = 0;
+  TAOS_CHECK_RETURN(tStartDecode(pCoder));
+  TAOS_CHECK_RETURN(tDecodeI8(pCoder, &pReq->op));
+  TAOS_CHECK_RETURN(tDecodeI64(pCoder, &pReq->txnId));
+  TAOS_CHECK_RETURN(tDecodeI64(pCoder, &pReq->dbUid));
+  TAOS_CHECK_RETURN(tDecodeI8(pCoder, &pReq->type));
+  TAOS_CHECK_RETURN(tDecodeI64(pCoder, &pReq->ctbUid));
+  TAOS_CHECK_RETURN(tDecodeI64(pCoder, &pReq->stbUid));
+  TAOS_CHECK_RETURN(tDecodeI32(pCoder, &pReq->schemaVer));
+  TAOS_CHECK_RETURN(tDecodeCStrAllocChecked(pCoder, (void **)&pReq->stbName, NULL));
+  TAOS_CHECK_RETURN(tDecodeCStrAllocChecked(pCoder, (void **)&pReq->ctbName, NULL));
+  TAOS_CHECK_RETURN(tDecodeU8(pCoder, &pReq->tagNum));
+  TAOS_CHECK_RETURN(tDecodeBinaryAlloc32(pCoder, (void **)&pReq->pTag, &tagLen));
+  pReq->tagLen = (int32_t)tagLen;
+  pReq->implicitTxn = false;
+  if (!tDecodeIsEnd(pCoder)) TAOS_CHECK_RETURN(tDecodeBool(pCoder, &pReq->implicitTxn));
+  pReq->btime = 0;
+  if (!tDecodeIsEnd(pCoder)) TAOS_CHECK_RETURN(tDecodeI64(pCoder, &pReq->btime));
+  tEndDecode(pCoder);
+  return 0;
+}
+
+void tdDestroySStreamNotifyObjectReq(SStreamNotifyObjectReq *pReq) {
+  if (pReq == NULL) {
+    return;
+  }
+  taosMemoryFreeClear(pReq->stbName);
+  taosMemoryFreeClear(pReq->ctbName);
+  taosMemoryFreeClear(pReq->pTag);
+}
+
+int32_t tEncodeSStreamNotifyObjectRsp(SEncoder *pCoder, const SStreamNotifyObjectRsp *pRsp) {
+  TAOS_CHECK_RETURN(tStartEncode(pCoder));
+  TAOS_CHECK_RETURN(tEncodeI8(pCoder, pRsp->action));
+  TAOS_CHECK_RETURN(tEncodeI32(pCoder, pRsp->code));
+  tEndEncode(pCoder);
+  return 0;
+}
+
+int32_t tDecodeSStreamNotifyObjectRsp(SDecoder *pCoder, SStreamNotifyObjectRsp *pRsp) {
+  TAOS_CHECK_RETURN(tStartDecode(pCoder));
+  TAOS_CHECK_RETURN(tDecodeI8(pCoder, &pRsp->action));
+  TAOS_CHECK_RETURN(tDecodeI32(pCoder, &pRsp->code));
   tEndDecode(pCoder);
   return 0;
 }

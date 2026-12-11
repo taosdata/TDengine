@@ -483,6 +483,7 @@ static SKeyword keywordTable[] = {
     {"BLOB",                 TK_BLOB},
     {"COLS",                 TK_COLS},
     {"NOTIFY",               TK_NOTIFY},
+    {"NOTIFY_PERSIST",       TK_NOTIFY_PERSIST},
     {"NOTIFY_HISTORY",       TK_NOTIFY_HISTORY},
     {"REGEXP",               TK_REGEXP},
     {"ASSIGN",               TK_ASSIGN},

@@ -30,6 +30,14 @@
 #include "ttime.h"
 #include "tworker.h"
 
+const char* streamNotifyNameWithoutAccount(const char* streamName) {
+  if (streamName == NULL) {
+    return NULL;
+  }
+  const char* first = strchr(streamName, TS_PATH_DELIMITER[0]);
+  return first == NULL ? streamName : first + 1;
+}
+
 int32_t streamGetThreadIdx(int32_t threadNum, int64_t streamGId) { return threadNum ? (streamGId % threadNum) : 0; }
 
 int64_t streamTaskGetMonotonicUs(void) {
@@ -947,6 +955,27 @@ _end:
   return code;
 }
 
+static size_t notifyJsonCharBytes(uint32_t ch) {
+  if (ch == '"' || ch == '\\' || ch == '\b' || ch == '\f' || ch == '\n' || ch == '\r' || ch == '\t') return 2;
+  if (ch < 32) return 6;
+  if (ch < 0x80) return 1;
+  if (ch < 0x800) return 2;
+  if (ch < 0x10000) return 3;
+  return 4;
+}
+
+static size_t notifyJsonStringBytes(const char* pValue, size_t len, bool nchar, size_t limit) {
+  size_t bytes = 2;
+  size_t stride = nchar ? sizeof(TdUcs4) : 1;
+  for (size_t offset = 0; offset + stride <= len && bytes <= limit; offset += stride) {
+    uint32_t ch = (uint8_t)pValue[offset];
+    if (nchar) memcpy(&ch, pValue + offset, sizeof(TdUcs4));
+    if (ch == 0) break;
+    bytes += !nchar && ch >= 0x80 ? 1 : notifyJsonCharBytes(ch);
+  }
+  return bytes;
+}
+
 int32_t streamBuildBlockResultNotifyContent(const SStreamRunnerTask* pTask, const SSDataBlock* pBlock, char** ppContent,
                                             const SArray* pFields, const int32_t startRow, const int32_t endRow,
                                             bool* pHasNotifyRows) {
@@ -957,6 +986,9 @@ int32_t streamBuildBlockResultNotifyContent(const SStreamRunnerTask* pTask, cons
   bool    hasNotifyFilter = (pTask->addOptions & NOTIFY_HAS_FILTER) != 0;
   int32_t filteredRows = 0;
   int32_t curSize = endRow - startRow + 1;
+  bool persistOnly = pTask->task.persistNotify != NULL &&
+                     !streamHasNotifyDestination(pTask->notification.pNotifyAddrUrls);
+  size_t resultBytes = 0;
 
   if (pHasNotifyRows != NULL) {
     *pHasNotifyRows = !hasNotifyFilter;
@@ -993,6 +1025,7 @@ int32_t streamBuildBlockResultNotifyContent(const SStreamRunnerTask* pTask, cons
       }
       pRow = cJSON_CreateObject();
       QUERY_CHECK_NULL(pRow, code, lino, _end, TSDB_CODE_OUT_OF_MEMORY);
+      resultBytes += 2 + (filteredRows > 0);
 
       for (int32_t colIdx = 0; colIdx < realCols; ++colIdx) {
         const SColumnInfoData*   pCol = taosArrayGet(pBlock->pDataBlock, colIdx);
@@ -1005,10 +1038,31 @@ int32_t streamBuildBlockResultNotifyContent(const SStreamRunnerTask* pTask, cons
         }
         colName = pField->name;
         bool isNull = colDataIsNull_s(pCol, rowIdx);
-        code = jsonAddColumnField(colName, &pCol->info, isNull, isNull ? NULL : colDataGetData(pCol, rowIdx), pRow);
+        const char* pValue = isNull ? NULL : colDataGetData(pCol, rowIdx);
+        bool nchar = pCol->info.type == TSDB_DATA_TYPE_NCHAR;
+        bool textColumn = !isNull && (nchar || pCol->info.type == TSDB_DATA_TYPE_VARCHAR);
+        if (persistOnly) {
+          resultBytes += notifyJsonStringBytes(colName, strlen(colName), false, STREAM_NOTIFY_PERSIST_ROW_MAX_BYTES) +
+                         1 + (pRow->child != NULL);
+          if (resultBytes > STREAM_NOTIFY_PERSIST_ROW_MAX_BYTES) goto _oversize;
+          if (textColumn) {
+            resultBytes += notifyJsonStringBytes(varDataVal(pValue), varDataLen(pValue), nchar,
+                                                 STREAM_NOTIFY_PERSIST_ROW_MAX_BYTES - resultBytes);
+            if (resultBytes > STREAM_NOTIFY_PERSIST_ROW_MAX_BYTES) goto _oversize;
+          }
+        }
+        code = jsonAddColumnField(colName, &pCol->info, isNull, pValue, pRow);
         QUERY_CHECK_CODE(code, lino, _end);
+        if (persistOnly && !textColumn) {
+          char* encoded = cJSON_PrintUnformatted(pRow->child->prev);
+          QUERY_CHECK_NULL(encoded, code, lino, _end, TSDB_CODE_OUT_OF_MEMORY);
+          resultBytes += strlen(encoded);
+          cJSON_free(encoded);
+          if (resultBytes > STREAM_NOTIFY_PERSIST_ROW_MAX_BYTES) goto _oversize;
+        }
       }
 
+      if (persistOnly && resultBytes > STREAM_NOTIFY_PERSIST_ROW_MAX_BYTES) goto _oversize;
       TSDB_CHECK_CONDITION(cJSON_AddItemToArray(pArr, pRow), code, lino, _end, TSDB_CODE_OUT_OF_MEMORY);
       filteredRows++;
       pRow = NULL;
@@ -1040,7 +1094,12 @@ int32_t streamBuildBlockResultNotifyContent(const SStreamRunnerTask* pTask, cons
   pResult = NULL;
   *ppContent = cJSON_PrintUnformatted(pContent);
   QUERY_CHECK_NULL(*ppContent, code, lino, _end, TSDB_CODE_OUT_OF_MEMORY);
+  goto _end;
 
+_oversize:
+  code = TSDB_CODE_STREAM_INVALID_NOTIFY;
+  stError("streamId:%" PRIx64 " notify event too large to persist, result bytes:%zu",
+          pTask->task.streamId, resultBytes);
 _end:
   if (pRow) cJSON_Delete(pRow);
   if (pResult) cJSON_Delete(pResult);
@@ -1206,8 +1265,11 @@ int32_t stBuildNestedTriggerId(int64_t gid, const SWindowLineage* pLineage, TSKE
 }
 
 typedef struct {
+  char*    pEventJson;
+  int32_t  eventJsonBytes;
   char*    pPayload;
   int32_t  payloadLen;
+  bool     persistEvent;
 } SStreamTriggerNoticeItem;
 
 typedef struct {
@@ -1223,15 +1285,36 @@ static SSingleWorker gStreamNoticeWorker = {0};
 static bool          gStreamNoticeWorkerReady = false;
 
 struct SStreamTriggerNoticeBatch {
-  const SArray* pNotifyAddrUrls;
-  SList         staged;
+  const SArray*                 pNotifyAddrUrls;
+  SList                         staged;
+  SStreamNotifyPersistContext*  pPersist;
+  const char*                   pStreamName;
+  size_t                        stagedPersistBytes;
+  int64_t                       streamId;
+  int64_t                       taskId;
 };
 
 static void stTriggerNoticeItemDestroy(SStreamTriggerNoticeItem* pItem) {
   if (pItem == NULL) {
     return;
   }
+  cJSON_free(pItem->pEventJson);
   taosMemoryFreeClear(pItem->pPayload);
+}
+
+static void streamLogNotifyPersistStats(int64_t streamId, int64_t taskId, int32_t code,
+                                        const SStreamNotifyPersistStats* pStats) {
+  if (code == TSDB_CODE_SUCCESS) code = pStats->code;
+  if (code != TSDB_CODE_SUCCESS || pStats->numOfRejected > 0 || pStats->numOfFailed > 0 ||
+      pStats->numOfUnconfirmed > 0) {
+    stError("streamId:%" PRIx64 " taskId:%" PRIx64 " notify persist failed, oversize:%d, rejected:%d, "
+           "failed:%d, unconfirmed:%d, code:%s", streamId, taskId, pStats->numOfOversize, pStats->numOfRejected,
+           pStats->numOfFailed, pStats->numOfUnconfirmed, tstrerror(code));
+  }
+  if (pStats->numOfOversize > 0) {
+    stError("streamId:%" PRIx64 " taskId:%" PRIx64 " notify event too large to persist, events:%d",
+            streamId, taskId, pStats->numOfOversize);
+  }
 }
 
 static void stTriggerNoticeListClear(SList* pList) {
@@ -1644,49 +1727,52 @@ _exit:
   return code;
 }
 
-int32_t streamBuildNestedTriggerWindowNotice(const SStreamTriggerTask* pTask, const char* pTableName,
-                                             const char* triggerTableName, int64_t gid, int32_t triggerType,
-                                             const SStreamNestedPendingCalcEvent* pEvent, char** ppPayload,
-                                             int32_t* pPayloadLen) {
-  if (pTask == NULL || pTask->streamName == NULL || pEvent == NULL || ppPayload == NULL || pPayloadLen == NULL) {
+// Serializes one nested leaf event into an event object, using the leaf identity to derive the trigger
+// id. On success *ppContent is heap owned (cJSON_free).
+static int32_t streamBuildNestedEventContent(const char* pTableName, const char* triggerTableName, int64_t gid,
+                                             int32_t triggerType, const SStreamNestedPendingCalcEvent* pEvent,
+                                             char** ppContent) {
+  if (pEvent == NULL || ppContent == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  *ppContent = NULL;
+  if (gid != pEvent->leafIdentity.gid) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  char    triggerId[STREAM_NESTED_TRIGGER_ID_LEN] = {0};
+  int32_t windowIndex = -1;
+  int32_t code = stResolveNestedLeafWindowIndex(triggerType, &pEvent->leafIdentity, pEvent->calcParam.notifyType,
+                                                pEvent->calcParam.extraNotifyContent, &windowIndex);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  code = stBuildNestedTriggerId(pEvent->leafIdentity.gid, &pEvent->leafIdentity.lineage, pEvent->leafIdentity.openingTs,
+                                windowIndex, triggerId);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  return streamBuildNestedNotifyContent(pTableName, triggerTableName, gid, triggerType, &pEvent->calcParam, triggerId,
+                                        ppContent);
+}
+
+static int32_t streamWrapNestedTriggerNotice(const char* streamName, const char* pContent,
+                                             char** ppPayload, int32_t* pPayloadLen) {
+  if (streamName == NULL || pContent == NULL || ppPayload == NULL || pPayloadLen == NULL) {
     return TSDB_CODE_INVALID_PARA;
   }
 
   *ppPayload = NULL;
   *pPayloadLen = 0;
   int32_t        code = TSDB_CODE_SUCCESS;
-  char           triggerId[STREAM_NESTED_TRIGGER_ID_LEN] = {0};
-  char*          pContent = NULL;
   SStringBuilder builder = {0};
   if (taosStringBuilderSetJmp(&builder) != 0) {
     code = TSDB_CODE_OUT_OF_MEMORY;
     goto _exit;
   }
 
-  if (gid != pEvent->leafIdentity.gid) {
-    code = TSDB_CODE_INVALID_PARA;
-    goto _exit;
-  }
-  int32_t windowIndex = -1;
-  code = stResolveNestedLeafWindowIndex(triggerType, &pEvent->leafIdentity, pEvent->calcParam.notifyType,
-                                        pEvent->calcParam.extraNotifyContent, &windowIndex);
-  if (code != TSDB_CODE_SUCCESS) goto _exit;
-  code = stBuildNestedTriggerId(pEvent->leafIdentity.gid, &pEvent->leafIdentity.lineage, pEvent->leafIdentity.openingTs,
-                                windowIndex, triggerId);
-  if (code != TSDB_CODE_SUCCESS) {
-    goto _exit;
-  }
-  code = streamBuildNestedNotifyContent(pTableName, triggerTableName, gid, triggerType, &pEvent->calcParam, triggerId,
-                                        &pContent);
-  if (code != TSDB_CODE_SUCCESS) {
-    goto _exit;
-  }
-
-  const char* pStreamName = pTask->streamName;
-  const char* pDelimiter = strstr(pStreamName, TS_PATH_DELIMITER);
-  if (pDelimiter != NULL) {
-    pStreamName = pDelimiter + 1;
-  }
+  const char* pStreamName = streamNotifyNameWithoutAccount(streamName);
   code = streamAppendNotifyHeader(pStreamName, &builder);
   if (code != TSDB_CODE_SUCCESS) {
     goto _exit;
@@ -1715,9 +1801,36 @@ int32_t streamBuildNestedTriggerWindowNotice(const SStreamTriggerTask* pTask, co
   builder.size = 0;
 
 _exit:
-  cJSON_free(pContent);
   taosStringBuilderDestroy(&builder);
   return code;
+}
+
+int32_t streamBuildNestedTriggerWindowNotice(const SStreamTriggerTask* pTask, const char* pTableName,
+                                             const char* triggerTableName, int64_t gid, int32_t triggerType,
+                                             const SStreamNestedPendingCalcEvent* pEvent, char** ppPayload,
+                                             int32_t* pPayloadLen) {
+  if (pTask == NULL || pTask->streamName == NULL || pEvent == NULL || ppPayload == NULL || pPayloadLen == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *ppPayload = NULL;
+  *pPayloadLen = 0;
+  char* pContent = NULL;
+  int32_t code = streamBuildNestedEventContent(pTableName, triggerTableName, gid, triggerType, pEvent, &pContent);
+  if (code == TSDB_CODE_SUCCESS) {
+    code = streamWrapNestedTriggerNotice(pTask->streamName, pContent, ppPayload, pPayloadLen);
+  }
+  cJSON_free(pContent);
+  return code;
+}
+
+bool streamHasNotifyDestination(const SArray* pNotifyAddrUrls) {
+  for (int32_t i = 0; i < taosArrayGetSize(pNotifyAddrUrls); ++i) {
+    const char* const* ppUrl = taosArrayGet(pNotifyAddrUrls, i);
+    if (ppUrl != NULL && *ppUrl != NULL && (*ppUrl)[0] != '\0') {
+      return true;
+    }
+  }
+  return false;
 }
 
 int32_t stTriggerNoticeBatchStageWindow(SStreamTriggerNoticeBatch* pBatch, const SStreamTriggerTask* pTask,
@@ -1727,45 +1840,75 @@ int32_t stTriggerNoticeBatchStageWindow(SStreamTriggerNoticeBatch* pBatch, const
     return TSDB_CODE_INVALID_PARA;
   }
   if (pEvent->calcParam.notifyType == STRIGGER_EVENT_WINDOW_NONE ||
-      (pTask->notifyEventType & pEvent->calcParam.notifyType) == 0 || pTask->pNotifyAddrUrls == NULL ||
-      taosArrayGetSize(pTask->pNotifyAddrUrls) == 0) {
+      (pTask->notifyEventType & pEvent->calcParam.notifyType) == 0) {
     return TSDB_CODE_SUCCESS;
   }
-
-  bool hasValidDestination = false;
-  for (int32_t i = 0; i < taosArrayGetSize(pTask->pNotifyAddrUrls); ++i) {
-    char** ppUrl = taosArrayGet(pTask->pNotifyAddrUrls, i);
-    if (ppUrl != NULL && *ppUrl != NULL && (*ppUrl)[0] != '\0') {
-      hasValidDestination = true;
-      break;
-    }
-  }
-  if (!hasValidDestination) {
+  const bool hasValidDestination = streamHasNotifyDestination(pTask->pNotifyAddrUrls);
+  // Without a destination there is nothing to build, unless the task persists its notifications:
+  // persistence has a target of its own and must not depend on a websocket being configured.
+  if (!hasValidDestination && pTask->task.persistNotify == NULL) {
     return TSDB_CODE_SUCCESS;
   }
   if (pBatch->pNotifyAddrUrls != NULL && pBatch->pNotifyAddrUrls != pTask->pNotifyAddrUrls) {
     return TSDB_CODE_INVALID_PARA;
   }
   pBatch->pNotifyAddrUrls = pTask->pNotifyAddrUrls;
+  pBatch->pPersist = pTask->task.persistNotify;
+  pBatch->streamId = pTask->task.streamId;
+  pBatch->taskId = pTask->task.taskId;
 
-  int32_t code = TSDB_CODE_SUCCESS;
-  char*   pPayload = NULL;
+  pBatch->pStreamName = pTask->streamName;
+  char* pEventJson = NULL;
+  char* pPayload = NULL;
   int32_t payloadLen = 0;
-  code = streamBuildNestedTriggerWindowNotice(pTask, pTableName, triggerTableName, gid, triggerType, pEvent, &pPayload,
-                                              &payloadLen);
+  int32_t code = pBatch->pPersist == NULL
+                     ? streamBuildNestedTriggerWindowNotice(pTask, pTableName, triggerTableName, gid, triggerType,
+                                                            pEvent, &pPayload, &payloadLen)
+                     : streamBuildNestedEventContent(pTableName, triggerTableName, gid, triggerType, pEvent,
+                                                     &pEventJson);
   if (code != TSDB_CODE_SUCCESS) {
-    return code;
+    stError("streamId:%" PRIx64 " taskId:%" PRIx64 " cannot serialize nested notification: %s",
+            pBatch->streamId, pBatch->taskId, tstrerror(code));
+    return hasValidDestination ? code : TSDB_CODE_SUCCESS;
+  }
+  size_t eventBytes = pEventJson == NULL ? 0 : strlen(pEventJson);
+  if (eventBytes > INT32_MAX) {
+    stError("streamId:%" PRIx64 " taskId:%" PRIx64 " nested notification is too large, bytes:%zu",
+            pBatch->streamId, pBatch->taskId, eventBytes);
+    cJSON_free(pEventJson);
+    return TSDB_CODE_SUCCESS;
+  }
+  size_t persistBytes = eventBytes + 1 + sizeof(SListNode) + sizeof(SStreamTriggerNoticeItem);
+  bool persistEvent = pBatch->pPersist != NULL;
+  if (persistEvent && persistBytes > STREAM_NOTIFY_PERSIST_BUDGET_BYTES - pBatch->stagedPersistBytes) {
+    stError("streamId:%" PRIx64 " taskId:%" PRIx64 " notify persist failed, nested staging limit exceeded, "
+            "event bytes:%zu, staged bytes:%zu, push:%d",
+            pBatch->streamId, pBatch->taskId, eventBytes, pBatch->stagedPersistBytes, hasValidDestination);
+    if (!hasValidDestination) {
+      cJSON_free(pEventJson);
+      return TSDB_CODE_SUCCESS;
+    }
+    persistEvent = false;
   }
 
   SListNode* pNode = taosMemoryCalloc(1, sizeof(SListNode) + sizeof(SStreamTriggerNoticeItem));
   if (pNode == NULL) {
+    code = terrno;
+    cJSON_free(pEventJson);
     taosMemoryFree(pPayload);
-    return terrno;
+    stError("streamId:%" PRIx64 " taskId:%" PRIx64 " cannot stage nested notification: %s",
+            pBatch->streamId, pBatch->taskId, tstrerror(code));
+    return hasValidDestination ? code : TSDB_CODE_SUCCESS;
   }
   SStreamTriggerNoticeItem* pItem = (SStreamTriggerNoticeItem*)pNode->data;
+  pItem->pEventJson = pEventJson;
+  pItem->eventJsonBytes = (int32_t)eventBytes;
   pItem->pPayload = pPayload;
   pItem->payloadLen = payloadLen;
+  pItem->persistEvent = persistEvent;
+  if (persistEvent) pBatch->stagedPersistBytes += persistBytes;
   tdListAppendNode(&pBatch->staged, pNode);
+
   return TSDB_CODE_SUCCESS;
 }
 
@@ -1870,19 +2013,48 @@ void stTriggerNoticeBatchSend(SStreamTriggerNoticeBatch** ppBatch) {
   }
 
   SStreamTriggerNoticeBatch* pBatch = *ppBatch;
-  SListNode*                 pNode = NULL;
+  SStreamNotifyPersistRound* pRound = NULL;
+  if (pBatch->stagedPersistBytes > 0) {
+    int32_t code = streamNotifyPersistBeginRound(pBatch->pPersist, &pRound);
+    if (code != TSDB_CODE_SUCCESS) {
+      stWarn("streamId:%" PRIx64 " taskId:%" PRIx64 " cannot start nested notification round: %s",
+             pBatch->streamId, pBatch->taskId, tstrerror(code));
+    }
+  }
+
+  int32_t persistCode = TSDB_CODE_SUCCESS;
+  SListNode* pNode = NULL;
   while ((pNode = tdListPopHead(&pBatch->staged)) != NULL) {
     SStreamTriggerNoticeItem* pItem = (SStreamTriggerNoticeItem*)pNode->data;
-    for (int32_t i = 0; i < taosArrayGetSize(pBatch->pNotifyAddrUrls); ++i) {
+    if (pRound != NULL && pItem->persistEvent) {
+      int32_t appendCode = streamNotifyPersistAppend(pRound, pItem->pEventJson, pItem->eventJsonBytes);
+      if (persistCode == TSDB_CODE_SUCCESS) persistCode = appendCode;
+    }
+    char* pPayload = pItem->pPayload;
+    int32_t payloadLen = pItem->payloadLen;
+    if (pPayload == NULL && streamHasNotifyDestination(pBatch->pNotifyAddrUrls)) {
+      int32_t code = streamWrapNestedTriggerNotice(pBatch->pStreamName, pItem->pEventJson, &pPayload, &payloadLen);
+      if (code != TSDB_CODE_SUCCESS) {
+        stError("failed to encode staged nested notification: %s", tstrerror(code));
+      }
+    }
+    for (int32_t i = 0; pPayload != NULL && i < taosArrayGetSize(pBatch->pNotifyAddrUrls); ++i) {
       char** ppUrl = taosArrayGet(pBatch->pNotifyAddrUrls, i);
       if (ppUrl == NULL || *ppUrl == NULL || (*ppUrl)[0] == '\0') continue;
-      int32_t code = streamEnqueueNotifyPayload(*ppUrl, pItem->pPayload, pItem->payloadLen);
+      int32_t code = streamEnqueueNotifyPayload(*ppUrl, pPayload, payloadLen);
       if (code != TSDB_CODE_SUCCESS) {
         stWarn("failed to enqueue nested window notice to %s since %s", *ppUrl, tstrerror(code));
       }
     }
+    if (pPayload != pItem->pPayload) taosMemoryFree(pPayload);
     stTriggerNoticeItemDestroy(pItem);
     taosMemoryFree(pNode);
+  }
+  if (pRound != NULL) {
+    SStreamNotifyPersistStats stats = {0};
+    int32_t code = streamNotifyPersistEndRound(&pRound, &stats);
+    streamLogNotifyPersistStats(pBatch->streamId, pBatch->taskId, persistCode != TSDB_CODE_SUCCESS ? persistCode : code,
+                                &stats);
   }
   taosMemoryFree(pBatch);
   *ppBatch = NULL;
@@ -1939,14 +2111,86 @@ _exit:
 
 #define STREAM_EVENT_NOTIFY_RETRY_MS 50  // 50 ms
 
-int32_t streamSendNestedResultNotifyContent(SStreamTask* pTask, const char* pStreamName, const char* pTableName,
+static bool streamPersistNestedResultNotices(SStreamTask* pTask, SStreamNotifyPersistRound** ppSharedRound,
+                                             const char* pTableName, const char* triggerTableName,
+                                             int32_t triggerType, int64_t gid, const SSTriggerCalcParam* pParams,
+                                             const char* const* pTriggerIds, int32_t nParam, bool* pAttempted) {
+  if (pTask->persistNotify == NULL || nParam <= 0) {
+    return false;
+  }
+
+  SStreamNotifyPersistRound* pRound = ppSharedRound == NULL ? NULL : *ppSharedRound;
+  int32_t                    firstError = TSDB_CODE_SUCCESS;
+  int32_t                    numOfNotices = 0;
+  for (int32_t i = 0; i < nParam; ++i) {
+    if (pParams[i].notifyType == STRIGGER_EVENT_WINDOW_NONE) {
+      continue;
+    }
+    if (pAttempted != NULL) *pAttempted = true;
+    if (pRound == NULL) {
+      int32_t code = streamNotifyPersistBeginRound(pTask->persistNotify, &pRound);
+      if (code != TSDB_CODE_SUCCESS) {
+        ST_TASK_WLOG("failed to begin nested notification round, error:%s", tstrerror(code));
+        return false;
+      }
+    }
+
+    ++numOfNotices;
+    char*    pContent = NULL;
+    int32_t code = streamBuildNestedNotifyContent(pTableName, triggerTableName, gid, triggerType, &pParams[i],
+                                                 pTriggerIds[i], &pContent);
+    if (code == TSDB_CODE_SUCCESS) {
+      size_t contentLen = strlen(pContent);
+      if (contentLen > INT32_MAX) {
+        code = TSDB_CODE_STREAM_INVALID_NOTIFY;
+        streamNotifyPersistRejectEvent(pRound, code, true);
+      } else {
+        code = streamNotifyPersistAppendResult(pRound, pContent, (int32_t)contentLen, pParams[i].notifyResultRows);
+      }
+    } else {
+      streamNotifyPersistRejectEvent(pRound, code, false);
+    }
+    cJSON_free(pContent);
+    if (code != TSDB_CODE_SUCCESS && firstError == TSDB_CODE_SUCCESS) {
+      firstError = code;
+    }
+  }
+
+  if (pRound == NULL) {
+    return false;
+  }
+  if (ppSharedRound != NULL) {
+    *ppSharedRound = pRound;
+    return firstError == TSDB_CODE_SUCCESS;
+  }
+  SStreamNotifyPersistStats stats = {0};
+  int32_t                   code = streamNotifyPersistEndRound(&pRound, &stats);
+  if (code == TSDB_CODE_SUCCESS) code = firstError != TSDB_CODE_SUCCESS ? firstError : stats.code;
+  streamLogNotifyPersistStats(pTask->streamId, pTask->taskId, code, &stats);
+  bool confirmed = code == TSDB_CODE_SUCCESS && stats.numOfEvents == numOfNotices &&
+                   stats.numOfRows == stats.numOfSubmitted + stats.numOfSkipped && stats.numOfRows > 0;
+  if (confirmed) {
+    ST_TASK_DLOG("persisted %d nested notifications in %d rows", stats.numOfEvents, stats.numOfSubmitted);
+  }
+  return confirmed;
+}
+
+int32_t streamSendNestedResultNotifyInRound(SStreamTask* pTask, SStreamNotifyPersistRound** ppSharedRound,
+                                            const char* pStreamName, const char* pTableName,
                                             const char* triggerTableName, int32_t triggerType, int64_t gid,
                                             const SArray* pNotifyAddrUrls, int32_t addOptions,
                                             const SSTriggerCalcParam* pParams, const char* const* pTriggerIds,
-                                            int32_t nParam) {
-  if (pTask == NULL || pStreamName == NULL || pNotifyAddrUrls == NULL ||
-      (nParam > 0 && (pParams == NULL || pTriggerIds == NULL))) {
+                                            int32_t nParam, bool* pAttempted, bool* pAccepted) {
+  if (pAttempted != NULL) *pAttempted = false;
+  if (pAccepted != NULL) *pAccepted = false;
+  if (pTask == NULL || pStreamName == NULL || (nParam > 0 && (pParams == NULL || pTriggerIds == NULL))) {
     return TSDB_CODE_INVALID_PARA;
+  }
+  if (!streamHasNotifyDestination(pNotifyAddrUrls)) {
+    bool accepted = streamPersistNestedResultNotices(pTask, ppSharedRound, pTableName, triggerTableName, triggerType, gid,
+                                                     pParams, pTriggerIds, nParam, pAttempted);
+    if (pAccepted != NULL) *pAccepted = accepted;
+    return TSDB_CODE_SUCCESS;
   }
 
   int32_t        code = TSDB_CODE_SUCCESS;
@@ -1958,8 +2202,13 @@ int32_t streamSendNestedResultNotifyContent(SStreamTask* pTask, const char* pStr
   char*          pContent = NULL;
   SCURL          conn = {0};
   bool           shouldNotify = false;
+  bool           delivered = false;
+  uint64_t       pushedRows = 0;
+  SStreamNotifyPersistRound* pPersistRound = ppSharedRound == NULL ? NULL : *ppSharedRound;
+  bool trackOutput = ppSharedRound != NULL && pTask->type == STREAM_RUNNER_TASK && pTask->persistNotify != NULL &&
+                     ((SStreamRunnerTask*)pTask)->notification.calcNotifyOnly;
 
-  if (nParam <= 0 || taosArrayGetSize(pNotifyAddrUrls) <= 0) {
+  if (nParam <= 0) {
     goto _end;
   }
 
@@ -1982,15 +2231,19 @@ int32_t streamSendNestedResultNotifyContent(SStreamTask* pTask, const char* pStr
   if (!shouldNotify) {
     goto _end;
   }
+  if (pAttempted != NULL) *pAttempted = true;
+  if (pTask->persistNotify != NULL && pPersistRound == NULL) {
+    int32_t openCode = streamNotifyPersistBeginRound(pTask->persistNotify, &pPersistRound);
+    if (openCode != TSDB_CODE_SUCCESS) {
+      stWarn("failed to open nested persistence round since %s; push continues", tstrerror(openCode));
+    }
+  }
   if (taosStringBuilderSetJmp(&sb) != 0) {
     code = TSDB_CODE_OUT_OF_MEMORY;
     goto _end;
   }
 
-  const char* pDelimiter = strstr(pStreamName, TS_PATH_DELIMITER);
-  if (pDelimiter != NULL) {
-    pStreamName = pDelimiter + 1;
-  }
+  pStreamName = streamNotifyNameWithoutAccount(pStreamName);
 
   taosStringBuilderEnsureCapacity(&sb, 1024);
   size_t msgTailLen = strlen(pMsgTail);
@@ -2005,18 +2258,45 @@ int32_t streamSendNestedResultNotifyContent(SStreamTask* pTask, const char* pStr
                                           &pContent);
     QUERY_CHECK_CODE(code, lino, _end);
     taosStringBuilderAppendString(&sb, pContent);
+    if (pPersistRound != NULL) {
+      size_t contentLen = strlen(pContent);
+      if (contentLen > INT32_MAX) {
+        code = TSDB_CODE_INVALID_PARA;
+        goto _end;
+      }
+      int32_t persistCode = trackOutput
+                                ? streamNotifyPersistAppendDeferred(pPersistRound, pContent, (int32_t)contentLen,
+                                                                    pParams[i].notifyResultRows)
+                                : streamNotifyPersistAppendResult(pPersistRound, pContent, (int32_t)contentLen,
+                                                                  pParams[i].notifyResultRows);
+      if (persistCode != TSDB_CODE_SUCCESS) {
+        stWarn("failed to append nested notification for persistence since %s; push continues",
+               tstrerror(persistCode));
+      }
+    }
     cJSON_free(pContent);
     pContent = NULL;
     taosStringBuilderAppendChar(&sb, ',');
     ++nSentParams;
+    if (trackOutput) {
+      uint64_t rows = pParams[i].notifyResultRows;
+      pushedRows = UINT64_MAX - pushedRows < rows ? UINT64_MAX : pushedRows + rows;
+    }
   }
   sb.pos -= 1;
   taosStringBuilderAppendStringLen(&sb, pMsgTail, msgTailLen);
   pMsg = taosStringBuilderGetResult(&sb, NULL);
 
-  for (int32_t i = 0; i < TARRAY_SIZE(pNotifyAddrUrls); ++i) {
+  if (pPersistRound != NULL && ppSharedRound == NULL) {
+    SStreamNotifyPersistStats st = {0};
+    int32_t persistCode = streamNotifyPersistEndRound(&pPersistRound, &st);
+    streamLogNotifyPersistStats(pTask->streamId, pTask->taskId, persistCode, &st);
+  }
+
+  const int32_t numOfUrls = pNotifyAddrUrls == NULL ? 0 : TARRAY_SIZE(pNotifyAddrUrls);
+  for (int32_t i = 0; i < numOfUrls; ++i) {
     char** pUrl = TARRAY_GET_ELEM(pNotifyAddrUrls, i);
-    if (*pUrl == NULL) {
+    if (*pUrl == NULL || (*pUrl)[0] == '\0') {
       continue;
     }
 
@@ -2065,11 +2345,22 @@ int32_t streamSendNestedResultNotifyContent(SStreamTask* pTask, const char* pStr
         code = TSDB_CODE_SUCCESS;
       }
     } else {
+      delivered = true;
       ST_TASK_DLOG("notify %d events to %s successfully", nSentParams, *pUrl);
     }
   }
 
 _end:
+  if (trackOutput) {
+    uint64_t confirmedRows = streamNotifyPersistResolveDeferred(pPersistRound, delivered);
+    streamRecordNotifyRunnerOutput(pTask, delivered ? pushedRows : confirmedRows);
+  }
+  if (pAccepted != NULL) *pAccepted = trackOutput ? delivered : shouldNotify && code == TSDB_CODE_SUCCESS;
+  if (ppSharedRound != NULL) {
+    *ppSharedRound = pPersistRound;
+  } else if (pPersistRound != NULL) {
+    (void)streamNotifyPersistAbortRound(&pPersistRound);
+  }
   cJSON_free(pContent);
   tcurlClose(&conn);
   taosStringBuilderDestroy(&sb);
@@ -2079,9 +2370,19 @@ _end:
   return code;
 }
 
+int32_t streamSendNestedResultNotifyContent(SStreamTask* pTask, const char* pStreamName, const char* pTableName,
+                                            const char* triggerTableName, int32_t triggerType, int64_t gid,
+                                            const SArray* pNotifyAddrUrls, int32_t addOptions,
+                                            const SSTriggerCalcParam* pParams, const char* const* pTriggerIds,
+                                            int32_t nParam, bool* pAttempted, bool* pAccepted) {
+  return streamSendNestedResultNotifyInRound(pTask, NULL, pStreamName, pTableName, triggerTableName, triggerType, gid,
+                                              pNotifyAddrUrls, addOptions, pParams, pTriggerIds, nParam,
+                                              pAttempted, pAccepted);
+}
+
 static int32_t streamAppendNotifyContent(int32_t triggerType, int64_t groupId, const SSTriggerCalcParam* pParam,
                                          SStringBuilder* pBuilder, const char* tableName, const char* triggerTableName,
-                                         int8_t precision) {
+                                         int8_t precision, size_t maxBytes) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
   cJSON*  obj = NULL;
@@ -2189,19 +2490,27 @@ static int32_t streamAppendNotifyContent(int32_t triggerType, int64_t groupId, c
 
   temp = cJSON_PrintUnformatted(obj);
   QUERY_CHECK_NULL(temp, code, lino, _end, TSDB_CODE_OUT_OF_MEMORY);
-  taosStringBuilderAppendString(pBuilder, temp);
-
-  if (pParam->extraNotifyContent != NULL) {
-    pBuilder->pos -= 1;
-    taosStringBuilderAppendChar(pBuilder, ',');
-    taosStringBuilderAppendStringLen(pBuilder, pParam->extraNotifyContent + 1, strlen(pParam->extraNotifyContent) - 1);
+  size_t headerBytes = strlen(temp);
+  if (headerBytes > maxBytes) {
+    code = TSDB_CODE_STREAM_INVALID_NOTIFY;
+    goto _end;
   }
+  taosStringBuilderAppendStringLen(pBuilder, temp, headerBytes);
 
-  if (pParam->resultNotifyContent != NULL) {
+  const char* fragments[] = {pParam->extraNotifyContent, pParam->resultNotifyContent};
+  size_t remaining = maxBytes - headerBytes;
+  for (size_t index = 0; index < sizeof(fragments) / sizeof(fragments[0]); ++index) {
+    const char* fragment = fragments[index];
+    if (fragment == NULL) continue;
+    size_t fragmentBytes = maxBytes == SIZE_MAX ? strlen(fragment) : strnlen(fragment, remaining + 2);
+    if (fragmentBytes == 0 || fragmentBytes - 1 > remaining) {
+      code = TSDB_CODE_STREAM_INVALID_NOTIFY;
+      goto _end;
+    }
     pBuilder->pos -= 1;
     taosStringBuilderAppendChar(pBuilder, ',');
-    taosStringBuilderAppendStringLen(pBuilder, pParam->resultNotifyContent + 1,
-                                     strlen(pParam->resultNotifyContent) - 1);
+    taosStringBuilderAppendStringLen(pBuilder, fragment + 1, fragmentBytes - 1);
+    remaining -= fragmentBytes - 1;
   }
 
 _end:
@@ -2251,7 +2560,7 @@ static int32_t streamBuildNotifyMsgFromItems(const char* streamName, int32_t tri
       continue;
     }
     code = streamAppendNotifyContent(triggerType, groupId, &ppItems[i]->param, &sb, ppItems[i]->tableName,
-                                     ppItems[i]->triggerTableName, precision);
+                                     ppItems[i]->triggerTableName, precision, SIZE_MAX);
     QUERY_CHECK_CODE(code, lino, _end);
     taosStringBuilderAppendChar(&sb, ',');
   }
@@ -2305,7 +2614,8 @@ static int32_t streamBuildNotifyMsgFromPtrs(const char* streamName, const char* 
     if (ppParams[i]->notifyType == STRIGGER_EVENT_WINDOW_NONE) {
       continue;
     }
-    code = streamAppendNotifyContent(triggerType, groupId, ppParams[i], &sb, tableName, triggerTableName, precision);
+    code = streamAppendNotifyContent(triggerType, groupId, ppParams[i], &sb, tableName, triggerTableName, precision,
+                                     SIZE_MAX);
     QUERY_CHECK_CODE(code, lino, _end);
     taosStringBuilderAppendChar(&sb, ',');
   }
@@ -2361,7 +2671,8 @@ static int32_t streamBuildNotifyMsgInternal(const char* streamName, const char* 
     if (pParams[i].notifyType == STRIGGER_EVENT_WINDOW_NONE) {
       continue;
     }
-    code = streamAppendNotifyContent(triggerType, groupId, &pParams[i], &sb, tableName, triggerTableName, precision);
+    code = streamAppendNotifyContent(triggerType, groupId, &pParams[i], &sb, tableName, triggerTableName, precision,
+                                     SIZE_MAX);
     QUERY_CHECK_CODE(code, lino, _end);
     taosStringBuilderAppendChar(&sb, ',');
   }
@@ -2385,7 +2696,8 @@ _end:
 static int32_t streamNotifyEnqueueParams(int64_t streamId, const char* streamName, const char* tableName,
                                          const char* triggerTableName, int8_t precision, int32_t triggerType,
                                          int64_t groupId, int32_t addOptions, const SArray* pNotifyAddrUrls,
-                                         const SSTriggerCalcParam* pParams, int32_t nParam, bool* pAccepted);
+                                         const SSTriggerCalcParam* pParams, int32_t nParam, bool* pAccepted,
+                                         bool* pAcceptedEvents);
 
 // Send a pre-built JSON message to all URLs synchronously.
 // When NOTIFY_ON_FAILURE_PAUSE is set in addOptions, retries on failure.
@@ -2485,11 +2797,105 @@ _end:
 }
 
 // DROP mode reports queue acceptance without waiting for network delivery.
-int32_t streamSendNotifyContentWithResult(SStreamTask* pTask, const char* streamName, const char* tableName,
+int32_t streamBuildNotifyEventJson(int32_t triggerType, int64_t groupId, const SSTriggerCalcParam* pParam,
+                                         const char* tableName, const char* triggerTableName, int8_t precision,
+                                         int32_t maxBytes, char** ppEventJson, int32_t* pEventBytes) {
+  if (pParam == NULL || ppEventJson == NULL || pEventBytes == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  *ppEventJson = NULL;
+  *pEventBytes = 0;
+  if (maxBytes <= 0) return TSDB_CODE_STREAM_INVALID_NOTIFY;
+  int32_t        code = TSDB_CODE_SUCCESS;
+  int32_t        lino = 0;
+  size_t         len = 0;
+  char*          pJson = NULL;
+  SStringBuilder sb = {0};
+  if (taosStringBuilderSetJmp(&sb) != 0) {
+    code = TSDB_CODE_OUT_OF_MEMORY;
+    lino = __LINE__;
+    goto _end;
+  }
+
+  taosStringBuilderEnsureCapacity(&sb, 512);
+  code = streamAppendNotifyContent(triggerType, groupId, pParam, &sb, tableName, triggerTableName, precision,
+                                   (size_t)maxBytes);
+  QUERY_CHECK_CODE(code, lino, _end);
+
+  pJson = taosStringBuilderGetResult(&sb, &len);
+  if (pJson == NULL || len == 0 || len > INT32_MAX) {
+    code = TSDB_CODE_INTERNAL_ERROR;
+    goto _end;
+  }
+  *ppEventJson = pJson;
+  *pEventBytes = (int32_t)len;
+  sb.buf = NULL;
+  sb.pos = 0;
+  sb.size = 0;
+
+_end:
+  taosStringBuilderDestroy(&sb);
+  if (code != TSDB_CODE_SUCCESS) {
+    stError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
+  }
+  return code;
+}
+
+static int32_t streamCollectNotifyParams(SStreamNotifyPersistRound* pRound, const char* tableName,
+                                         const char* triggerTableName, int32_t triggerType, int64_t groupId,
+                                         int8_t precision, const SSTriggerCalcParam* pParams, int32_t nParam) {
+  int32_t firstError = TSDB_CODE_SUCCESS;
+  for (int32_t i = 0; i < nParam; ++i) {
+    // The same filter the push payload applies: a param that is not a notification is not an event.
+    if (pParams[i].notifyType == STRIGGER_EVENT_WINDOW_NONE) {
+      continue;
+    }
+    uint64_t rows = pParams[i].notifyResultRows;
+    char*   pJson = NULL;
+    int32_t bytes = 0;
+    int32_t eventCode = streamBuildNotifyEventJson(triggerType, groupId, &pParams[i], tableName, triggerTableName,
+                                                   precision, streamNotifyPersistEventMaxBytes(pRound), &pJson, &bytes);
+    if (eventCode != TSDB_CODE_SUCCESS) {
+      // Serialization failure costs this one event, not the execution and not the rest of the round.
+      stWarn("skipped notify param %d for persistence since %s", i, tstrerror(eventCode));
+      streamNotifyPersistRejectEvent(pRound, eventCode, eventCode == TSDB_CODE_STREAM_INVALID_NOTIFY);
+      if (firstError == TSDB_CODE_SUCCESS) firstError = eventCode;
+      continue;
+    }
+    eventCode = streamNotifyPersistAppendResult(pRound, pJson, bytes, rows);
+    taosMemoryFree(pJson);
+    if (eventCode != TSDB_CODE_SUCCESS && firstError == TSDB_CODE_SUCCESS) {
+      firstError = eventCode;
+    }
+  }
+
+  return firstError;
+}
+
+int32_t streamNotifyPersistCollectRound(SStreamTask* pTask, const char* tableName, const char* triggerTableName,
+                                        int32_t triggerType, int64_t groupId, int8_t precision,
+                                        const SSTriggerCalcParam* pParams, int32_t nParam,
+                                        SStreamNotifyPersistStats* pStats) {
+  if (pStats != NULL) memset(pStats, 0, sizeof(*pStats));
+  if (pTask == NULL || pTask->persistNotify == NULL || pParams == NULL || nParam <= 0) return TSDB_CODE_SUCCESS;
+
+  SStreamNotifyPersistRound* pRound = NULL;
+  int32_t code = streamNotifyPersistBeginRound(pTask->persistNotify, &pRound);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  int32_t collectCode = streamCollectNotifyParams(pRound, tableName, triggerTableName, triggerType, groupId, precision,
+                                                  pParams, nParam);
+  code = streamNotifyPersistEndRound(&pRound, pStats);
+  return code != TSDB_CODE_SUCCESS ? code : collectCode;
+}
+
+static int32_t streamPushNotifyContent(SStreamTask* pTask, const char* streamName, const char* tableName,
                                           const char* triggerTableName, int32_t triggerType, int64_t groupId,
                                           int8_t precision, const SArray* pNotifyAddrUrls, int32_t addOptions,
                                           const SSTriggerCalcParam* pParams, int32_t nParam, bool* pAttempted,
-                                          bool* pAccepted) {
+                                          bool* pAccepted, bool* pAcceptedEvents) {
   int64_t t0 = taosGetTimestampNs();
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
@@ -2503,21 +2909,23 @@ int32_t streamSendNotifyContentWithResult(SStreamTask* pTask, const char* stream
   }
 
   if (addOptions & NOTIFY_ON_FAILURE_PAUSE) {
-    char* pos = strstr(streamName, TS_PATH_DELIMITER);
-    if (pos != NULL) {
-      streamName = ++pos;
-    }
+    streamName = streamNotifyNameWithoutAccount(streamName);
     code = streamBuildNotifyMsgInternal(streamName, tableName, triggerTableName, triggerType, groupId, precision,
                                         pParams, nParam, &msg, &msgLen);
     QUERY_CHECK_CODE(code, lino, _end);
     if (msg != NULL) {
       code =
           streamSendNotifyMsgToUrls(msg, msgLen, pNotifyAddrUrls, addOptions, pTask->streamId, &attempted, &accepted);
+      if (accepted && pAcceptedEvents != NULL) {
+        for (int32_t i = 0; i < nParam; ++i) {
+          pAcceptedEvents[i] = pParams[i].notifyType != STRIGGER_EVENT_WINDOW_NONE;
+        }
+      }
       QUERY_CHECK_CODE(code, lino, _end);
     }
   } else {
     code = streamNotifyEnqueueParams(pTask->streamId, streamName, tableName, triggerTableName, precision, triggerType,
-                                     groupId, addOptions, pNotifyAddrUrls, pParams, nParam, &accepted);
+                                     groupId, addOptions, pNotifyAddrUrls, pParams, nParam, &accepted, pAcceptedEvents);
     QUERY_CHECK_CODE(code, lino, _end);
     attempted = accepted;
   }
@@ -2534,6 +2942,109 @@ _end:
             !(addOptions & NOTIFY_ON_FAILURE_PAUSE));
   }
   return code;
+}
+
+int32_t streamSendNotifyContentWithResult(SStreamTask* pTask, const char* streamName, const char* tableName,
+                                          const char* triggerTableName, int32_t triggerType, int64_t groupId,
+                                          int8_t precision, const SArray* pNotifyAddrUrls, int32_t addOptions,
+                                          const SSTriggerCalcParam* pParams, int32_t nParam, bool* pAttempted,
+                                          bool* pAccepted) {
+  SStreamNotifyPersistStats stats = {0};
+  int32_t code = streamNotifyPersistCollectRound(pTask, tableName, triggerTableName, triggerType, groupId,
+                                                  precision, pParams, nParam, &stats);
+  streamLogNotifyPersistStats(pTask->streamId, pTask->taskId, code, &stats);
+  return streamPushNotifyContent(pTask, streamName, tableName, triggerTableName, triggerType, groupId, precision,
+                                  pNotifyAddrUrls, addOptions, pParams, nParam, pAttempted, pAccepted, NULL);
+}
+
+int32_t streamSendNotifyContentInRound(SStreamTask* pTask, SStreamNotifyPersistRound** ppRound,
+                                       const char* streamName, const char* tableName, const char* triggerTableName,
+                                       int32_t triggerType, int64_t groupId, int8_t precision,
+                                       const SArray* pNotifyAddrUrls, int32_t addOptions,
+                                       const SSTriggerCalcParam* pParams, int32_t nParam, bool* pAttempted,
+                                       bool* pAccepted) {
+  if (*ppRound == NULL && pTask->persistNotify != NULL && nParam > 0) {
+    int32_t code = streamNotifyPersistBeginRound(pTask->persistNotify, ppRound);
+    if (code != TSDB_CODE_SUCCESS) {
+      ST_TASK_WLOG("failed to begin notification round, error:%s", tstrerror(code));
+    }
+  }
+
+  bool trackPush = nParam > 0 && pTask->type == STREAM_RUNNER_TASK && pTask->persistNotify != NULL &&
+                   ((SStreamRunnerTask*)pTask)->notification.calcNotifyOnly &&
+                   streamHasNotifyDestination(pNotifyAddrUrls);
+  if (!trackPush) {
+    if (*ppRound != NULL) {
+      (void)streamCollectNotifyParams(*ppRound, tableName, triggerTableName, triggerType, groupId, precision,
+                                      pParams, nParam);
+    }
+    return streamPushNotifyContent(pTask, streamName, tableName, triggerTableName, triggerType, groupId, precision,
+                                    pNotifyAddrUrls, addOptions, pParams, nParam, pAttempted, pAccepted, NULL);
+  }
+
+  // Each slice owns its persistence payloads before queue admission. Only after admission
+  // can we assign the logical rows to one sink, including when appending triggers a flush.
+  enum { MAX_EVENTS_PER_SLICE = STREAM_NOTIFY_PERSIST_BUDGET_BYTES / STREAM_NOTIFY_PERSIST_ROW_MAX_BYTES };
+  int32_t pushCode = TSDB_CODE_SUCCESS;
+  bool attempted = false;
+  bool accepted = false;
+  for (int32_t start = 0; start < nParam;) {
+    int32_t count = TMIN(nParam - start, MAX_EVENTS_PER_SLICE);
+    char* pJson[MAX_EVENTS_PER_SLICE] = {0};
+    int32_t bytes[MAX_EVENTS_PER_SLICE] = {0};
+    bool acceptedEvents[MAX_EVENTS_PER_SLICE] = {0};
+    if (*ppRound != NULL) {
+      for (int32_t i = 0; i < count; ++i) {
+        const SSTriggerCalcParam* pParam = &pParams[start + i];
+        if (pParam->notifyType == STRIGGER_EVENT_WINDOW_NONE) continue;
+        int32_t code = streamBuildNotifyEventJson(triggerType, groupId, pParam, tableName, triggerTableName, precision,
+                                                  streamNotifyPersistEventMaxBytes(*ppRound), &pJson[i], &bytes[i]);
+        if (code != TSDB_CODE_SUCCESS) {
+          streamNotifyPersistRejectEvent(*ppRound, code, code == TSDB_CODE_STREAM_INVALID_NOTIFY);
+          stWarn("streamId:%" PRIx64 " could not collect notification event:%d, code:%s",
+                 pTask->streamId, start + i, tstrerror(code));
+        }
+      }
+    }
+
+    if (pushCode == TSDB_CODE_SUCCESS) {
+      bool sliceAttempted = false;
+      bool sliceAccepted = false;
+      pushCode = streamPushNotifyContent(pTask, streamName, tableName, triggerTableName, triggerType, groupId,
+                                         precision, pNotifyAddrUrls, addOptions, pParams + start, count,
+                                         &sliceAttempted, &sliceAccepted, acceptedEvents);
+      attempted |= sliceAttempted;
+      accepted |= sliceAccepted;
+    }
+
+    uint64_t pushedRows = 0;
+    for (int32_t i = 0; i < count; ++i) {
+      uint64_t rows = pParams[start + i].notifyResultRows;
+      if (acceptedEvents[i]) {
+        pushedRows = UINT64_MAX - pushedRows < rows ? UINT64_MAX : pushedRows + rows;
+        rows = 0;
+      }
+      if (pJson[i] != NULL) {
+        (void)streamNotifyPersistAppendResult(*ppRound, pJson[i], bytes[i], rows);
+        taosMemoryFree(pJson[i]);
+      }
+    }
+    streamRecordNotifyRunnerOutput(pTask, pushedRows);
+    start += count;
+  }
+  if (pAttempted != NULL) *pAttempted = attempted;
+  if (pAccepted != NULL) *pAccepted = accepted && pushCode == TSDB_CODE_SUCCESS;
+  return pushCode;
+}
+
+uint64_t streamFinishNotifyRound(const SStreamTask* pTask, SStreamNotifyPersistRound** ppRound) {
+  if (*ppRound == NULL) return 0;
+  SStreamNotifyPersistStats stats = {0};
+  int32_t code = streamNotifyPersistEndRound(ppRound, &stats);
+  streamLogNotifyPersistStats(pTask->streamId, pTask->taskId, code, &stats);
+  stTrace("streamId:%" PRIx64 " taskId:%" PRIx64 " closed notification round with %d events and %d submitted rows",
+          pTask->streamId, pTask->taskId, stats.numOfEvents, stats.numOfSubmitted);
+  return stats.confirmedLogicalRows;
 }
 
 // ---------------------------------------------------------------------------
@@ -2896,7 +3407,8 @@ static int32_t streamNotifyListAppendParam(SObjList* pList, const void* pData) {
 
 static int32_t streamNotifyListPushParam(SStreamNotifyWorkerPool* pPool, SStreamNotifyQueue* pQueue, int64_t groupId,
                                          const char* tableName, const char* triggerTableName,
-                                         const SSTriggerCalcParam* src) {
+                                         const SSTriggerCalcParam* src, bool* pEnqueued) {
+  *pEnqueued = false;
   SStreamNotifyPendingItem item = {0};
   item.groupId = groupId;
   int32_t code = streamNotifyCopyCalcParam(src, &item.param);
@@ -2922,6 +3434,7 @@ static int32_t streamNotifyListPushParam(SStreamNotifyWorkerPool* pPool, SStream
   code = streamNotifyListAppendParam(&pQueue->paramList, &item);
   if (code == TSDB_CODE_SUCCESS) {
     pQueue->pendingBytes += streamNotifyEstimateParamBytes(&item);
+    *pEnqueued = true;
     return code;
   }
 
@@ -2937,12 +3450,14 @@ static int32_t streamNotifyListPushParam(SStreamNotifyWorkerPool* pPool, SStream
     code = streamNotifyListAppendParam(&pQueue->paramList, &item);
     if (code == TSDB_CODE_SUCCESS) {
       pQueue->pendingBytes += streamNotifyEstimateParamBytes(&item);
+      *pEnqueued = true;
       return code;
     }
   }
 
   if (streamNotifyListReplaceHeadParam(pPool, pQueue, &pQueue->paramList, &item) == TSDB_CODE_SUCCESS) {
     streamNotifyPendingItemDestroy(&item);
+    *pEnqueued = true;
     return TSDB_CODE_SUCCESS;
   }
 
@@ -3086,11 +3601,7 @@ static int32_t streamNotifyQueueCreateLocked(SStreamNotifyWorkerPool* pPool, int
   }
 
   if (streamName != NULL) {
-    const char* name = streamName;
-    char*       pos = strstr(streamName, TS_PATH_DELIMITER);
-    if (pos != NULL) {
-      name = pos + 1;
-    }
+    const char* name = streamNotifyNameWithoutAccount(streamName);
     pQueue->streamName = taosStrdup(name);
     if (pQueue->streamName == NULL) {
       taosThreadMutexDestroy(&pQueue->lock);
@@ -3221,7 +3732,8 @@ void streamNotifyQueueUnregister(int64_t streamId) {
 static int32_t streamNotifyEnqueueParams(int64_t streamId, const char* streamName, const char* tableName,
                                          const char* triggerTableName, int8_t precision, int32_t triggerType,
                                          int64_t groupId, int32_t addOptions, const SArray* pNotifyAddrUrls,
-                                         const SSTriggerCalcParam* pParams, int32_t nParam, bool* pAccepted) {
+                                         const SSTriggerCalcParam* pParams, int32_t nParam, bool* pAccepted,
+                                         bool* pAcceptedEvents) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
   bool    shouldNotify = false;
@@ -3259,26 +3771,28 @@ static int32_t streamNotifyEnqueueParams(int64_t streamId, const char* streamNam
       continue;
     }
 
-    code = streamNotifyListPushParam(pPool, pQueue, groupId, tableName, triggerTableName, &pParams[i]);
+    bool eventEnqueued = false;
+    code = streamNotifyListPushParam(pPool, pQueue, groupId, tableName, triggerTableName, &pParams[i], &eventEnqueued);
     if (code != TSDB_CODE_SUCCESS) {
       lino = __LINE__;
-      goto _end;
+      break;
     }
-    enqueued++;
+    enqueued += eventEnqueued;
+    if (pAcceptedEvents != NULL) pAcceptedEvents[i] = eventEnqueued;
   }
 
   if (enqueued > 0) {
     stDebug("[notify] streamId:%" PRIx64 " groupId:%" PRId64
             " enqueue processed, params:%d notifyParams:%d pending:%" PRId64 " estimatedBytes:%zu",
             streamId, groupId, nParam, enqueued, pQueue->paramList.neles, pQueue->pendingBytes);
-    code = streamNotifyQueueEnsureScheduled(pPool, pQueue);
-    if (code != TSDB_CODE_SUCCESS) {
+    int32_t scheduleCode = streamNotifyQueueEnsureScheduled(pPool, pQueue);
+    if (scheduleCode != TSDB_CODE_SUCCESS || pQueue->pendingDestroy) {
+      if (pAcceptedEvents != NULL) memset(pAcceptedEvents, 0, nParam * sizeof(*pAcceptedEvents));
+      if (code == TSDB_CODE_SUCCESS) code = scheduleCode;
       lino = __LINE__;
       goto _end;
     }
-    if (pAccepted != NULL) {
-      *pAccepted = true;
-    }
+    if (pAccepted != NULL) *pAccepted = code == TSDB_CODE_SUCCESS;
     streamNotifyWakeWorkers(pPool);
   }
 

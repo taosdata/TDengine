@@ -806,6 +806,9 @@ static int32_t streamNotifyOptionsCopy(const SStreamNotifyOptions* pSrc, SStream
   CLONE_NODE_FIELD(pWhere);
   COPY_SCALAR_FIELD(eventType);
   COPY_SCALAR_FIELD(notifyType);
+  COPY_SCALAR_FIELD(hasNotifyPersist);
+  COPY_SCALAR_FIELD(hasNotifyDb);
+  COPY_CHAR_ARRAY_FIELD(notifyDb);
   return TSDB_CODE_SUCCESS;
 }
 

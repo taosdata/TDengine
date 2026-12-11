@@ -258,9 +258,9 @@ static int32_t metaCheckDropTableReq(SMeta *pMeta, int64_t version, SVDropTbReq 
   // Vacuum internal (version < 0): verify pNameIdx[name] still maps to the caller's uid.
   // A new CREATE may have already reclaimed the name after ROLLBACK. In that case, the
   // old uid's entry is orphaned  -  we must NOT proceed or we would corrupt the new table.
-  if (version < 0 && pReq->uid != 0 && uidFromName != pReq->uid) {
+  if ((pReq->requireUidMatch || (version < 0 && pReq->uid != 0)) && uidFromName != pReq->uid) {
     metaULock(pMeta);
-    metaInfo("vgId:%d, %s: vacuum uid %" PRId64 " but pNameIdx[%s]=%" PRId64 " (name reclaimed), skip",
+    metaInfo("vgId:%d, %s: expected uid %" PRId64 " but pNameIdx[%s]=%" PRId64 ", skip drop",
              TD_VID(pMeta->pVnode), __func__, pReq->uid, pReq->name, uidFromName);
     return TSDB_CODE_TDB_TABLE_NOT_EXIST;
   }
@@ -299,6 +299,116 @@ static int32_t metaCheckDropTableReq(SMeta *pMeta, int64_t version, SVDropTbReq 
   pReq->suid = info.suid;
 
   return code;
+}
+
+// Strict stream-notification object protocol (DS 6.4). These checks verify the
+// name -> uid mapping and the entry identity WITHOUT the name-based back-fill
+// that metaCheckDropTableReq performs; a name reclaimed by a different uid must
+// never be clobbered, and a create may only replay when the expected identity
+// matches exactly.
+int32_t metaGetNameIdxUid(SMeta *pMeta, const char *name, tb_uid_t *pUid) {
+  TD_SEAM_RET(metaGetNameIdxUid, int32_t (*)(SMeta *, const char *, tb_uid_t *), (pMeta, name, pUid));
+  if (name == NULL || strlen(name) == 0 || pUid == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  void   *value = NULL;
+  int32_t valueSize = 0;
+
+  metaRLock(pMeta);
+  int32_t code = tdbTbGet(pMeta->pNameIdx, name, strlen(name) + 1, &value, &valueSize);
+  metaULock(pMeta);
+  if (code != 0) {
+    return code;
+  }
+  *pUid = *(tb_uid_t *)value;
+  tdbFree(value);
+  return TSDB_CODE_SUCCESS;
+}
+
+static bool metaStreamNotifyTagsMatch(const STag *pStored, const SStreamNotifyObjectReq *pReq) {
+  const STag *pExpected = (const STag *)pReq->pTag;
+  if (pStored == NULL || pStored->nTag != 2 || tTagIsJson(pStored) || pReq->tagNum != 2 || pReq->tagLen <= 0 ||
+      tTagValidate(pExpected, pReq->tagLen) != TSDB_CODE_SUCCESS || pExpected->nTag != 2 ||
+      tTagIsJson(pExpected)) {
+    return false;
+  }
+
+  STagVal storedName = {.cid = 4}, expectedName = {.cid = 4};
+  STagVal storedId = {.cid = 5}, expectedId = {.cid = 5};
+  return tTagGet(pStored, &storedName) && tTagGet(pExpected, &expectedName) &&
+         storedName.type == TSDB_DATA_TYPE_VARCHAR && expectedName.type == TSDB_DATA_TYPE_VARCHAR &&
+         storedName.nData == expectedName.nData && memcmp(storedName.pData, expectedName.pData, storedName.nData) == 0 &&
+         tTagGet(pStored, &storedId) && tTagGet(pExpected, &expectedId) &&
+         storedId.type == TSDB_DATA_TYPE_BIGINT && expectedId.type == TSDB_DATA_TYPE_BIGINT &&
+         storedId.i64 == expectedId.i64;
+}
+
+int32_t metaCheckStreamNotifyCreateReq(SMeta *pMeta, SStreamNotifyObjectReq *pReq) {
+  tb_uid_t uidFromName = 0;
+  int32_t  code = metaGetNameIdxUid(pMeta, pReq->ctbName, &uidFromName);
+  if (code != TSDB_CODE_SUCCESS) {
+    if (code == TSDB_CODE_TDB_TABLE_NOT_EXIST || code == TSDB_CODE_NOT_FOUND) {
+      return META_NOTIFY_CREATE_PROCEED;  // name free -> create
+    }
+    return code;  // internal error
+  }
+
+  SMetaEntry *pExist = NULL;
+  metaRLock(pMeta);
+  int32_t fetchCode = metaFetchEntryByUid(pMeta, uidFromName, &pExist);
+  metaULock(pMeta);
+
+  // Another active txn's PRE_CREATE shadow holds this name: retryable conflict,
+  // regardless of whether the shadow uid matches ours (a commit/rollback will
+  // settle the name).
+  if (fetchCode == 0 && pExist != NULL && pExist->txnId != 0 && pExist->txnStatus == META_TXN_PRE_CREATE &&
+      pExist->txnId != pReq->txnId) {
+    metaFetchEntryFree(&pExist);
+    return META_NOTIFY_CREATE_CONFLICT;
+  }
+
+  if (uidFromName != pReq->ctbUid) {
+    metaFetchEntryFree(&pExist);
+    return META_NOTIFY_CREATE_REJECT;
+  }
+
+  if (pExist == NULL) {
+    // name -> uid matches our expected uid but the entry is gone: internal
+    // inconsistency. Let the create path surface the real result.
+    return META_NOTIFY_CREATE_PROCEED;
+  }
+
+  bool replay = pExist->type == TSDB_CHILD_TABLE && pExist->type == pReq->type &&
+                pExist->ctbEntry.suid == pReq->stbUid &&
+                metaStreamNotifyTagsMatch((const STag *)pExist->ctbEntry.pTags, pReq);
+  bool preparedReplay = replay && pReq->txnId != 0 && pExist->txnId == pReq->txnId &&
+                        pExist->txnStatus == META_TXN_PRE_CREATE;
+  metaFetchEntryFree(&pExist);
+
+  if (replay) {
+    if (preparedReplay) return META_NOTIFY_CREATE_PREPARED_REPLAY;
+    return META_NOTIFY_CREATE_REPLAY;  // identical identity -> idempotent success
+  }
+  metaDebug("notify child table:%s uid:%" PRId64 " has a different parent, type or ownership tags",
+            pReq->ctbName, pReq->ctbUid);
+  return META_NOTIFY_CREATE_REJECT;
+}
+
+int32_t metaCheckStreamNotifyDropReq(SMeta *pMeta, SStreamNotifyObjectReq *pReq) {
+  tb_uid_t uidFromName = 0;
+  int32_t  code = metaGetNameIdxUid(pMeta, pReq->ctbName, &uidFromName);
+  if (code != TSDB_CODE_SUCCESS) {
+    if (code == TSDB_CODE_TDB_TABLE_NOT_EXIST || code == TSDB_CODE_NOT_FOUND) {
+      return META_NOTIFY_DROP_SKIP_MISSING;  // already gone -> cleanup complete
+    }
+    return code;  // internal error (never map comm error to "missing")
+  }
+
+  if (uidFromName != pReq->ctbUid) {
+    return META_NOTIFY_DROP_SKIP_REPLACED;  // name reclaimed by a different object: do not clobber it
+  }
+  return META_NOTIFY_DROP_DELETE;
 }
 
 static int32_t metaCheckDropSuperTableReq(SMeta *pMeta, int64_t version, SVDropStbReq *pReq) {
@@ -1612,6 +1722,8 @@ _exit:
 // Alter Normal Table
 
 int32_t metaCreateTable2(SMeta *pMeta, int64_t version, SVCreateTbReq *pReq, STableMetaRsp **ppRsp) {
+  TD_SEAM_RET(metaCreateTable2, int32_t (*)(SMeta *, int64_t, SVCreateTbReq *, STableMetaRsp **),
+              (pMeta, version, pReq, ppRsp));
   int32_t code = TSDB_CODE_SUCCESS;
   if (TSDB_CHILD_TABLE == pReq->type) {
     code = metaCreateChildTable(pMeta, version, pReq, ppRsp);

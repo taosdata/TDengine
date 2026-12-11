@@ -410,6 +410,8 @@
   TD_DEF_MSG_TYPE(TDMT_VND_BACKUP_SNAP, "vnode-backup-snap", SBackupVnodeSnapReq, SBackupVnodeSnapRsp)
   // vnode leader write queue: establish a committed boundary
   TD_DEF_MSG_TYPE(TDMT_VND_SYNC_COMMIT, "vnode-sync-commit", SVnodeSyncCommitReq, NULL)
+  // stream-notification object persistence (strict create/drop of result child table)
+  TD_DEF_MSG_TYPE(TDMT_VND_STREAM_NOTIFY_OBJECT, "vnode-stream-notify-object", SStreamNotifyObjectReq, SStreamNotifyObjectRsp)
   TD_CLOSE_MSG_SEG(TDMT_VND_MSG)
 
   TD_NEW_MSG_SEG(TDMT_SCH_MSG)  // 3<<8
@@ -577,6 +579,10 @@
   // client parser -> mnode: check whether a column/tag is referenced by user/role privilege
   // (RENAME COLUMN / RENAME TAG on normal / virtual-normal tables, which go to the vnode directly)
   TD_DEF_MSG_TYPE(TDMT_MND_CHECK_COL_REF_BY_PRIV, "check-col-ref-by-priv", SMndCheckColRefReq, SMndCheckColRefRsp)
+  // Notification persistence needs its own create-stream type so that a peer which does not know
+  // the feature can never interpret a persistence request as a plain stream creation.
+  TD_DEF_MSG_TYPE(TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST, "create-stream-notify-persist", SCMCreateStreamReq,
+                  SCMCreateStreamRsp)
   TD_CLOSE_MSG_SEG(TDMT_MND_EXT_MSG)
 
   TD_NEW_MSG_SEG(TDMT_MND_XNODE_MSG)  //10 << 8

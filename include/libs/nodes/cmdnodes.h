@@ -1269,6 +1269,11 @@ typedef struct SStreamNotifyOptions {
   SNode*     pWhere;
   int64_t    eventType;
   int64_t    notifyType;
+  // NOTIFY_PERSIST clause. hasNotifyPersist is set whenever the clause is written, hasNotifyDb
+  // distinguishes a bare clause (rejected when translating) from one carrying a database name.
+  bool       hasNotifyPersist;
+  bool       hasNotifyDb;
+  char       notifyDb[TSDB_DB_NAME_LEN];
 } SStreamNotifyOptions;
 
 typedef struct SStreamSqlSpan {

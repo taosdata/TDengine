@@ -19,6 +19,7 @@
 #define TDENGINE_STREAM_INT_H
 
 #include "executor.h"
+#include "streamNotifyPersist.h"
 #include "query.h"
 #include "stream.h"
 #include "streamRunner.h"
@@ -226,20 +227,59 @@ int32_t streamSendNotifyContentWithResult(SStreamTask* pTask, const char* stream
                                           int8_t precision, const SArray* pNotifyAddrUrls, int32_t addOptions,
                                           const SSTriggerCalcParam* pParams, int32_t nParam, bool* pAttempted,
                                           bool* pAccepted);
+int32_t streamSendNotifyContentInRound(SStreamTask* pTask, SStreamNotifyPersistRound** ppRound,
+                                       const char* streamName, const char* tableName, const char* triggerTableName,
+                                       int32_t triggerType, int64_t groupId, int8_t precision,
+                                       const SArray* pNotifyAddrUrls, int32_t addOptions,
+                                       const SSTriggerCalcParam* pParams, int32_t nParam, bool* pAttempted,
+                                       bool* pAccepted);
+uint64_t streamFinishNotifyRound(const SStreamTask* pTask, SStreamNotifyPersistRound** ppRound);
+// Opens the fixed-target notification sink of a deployed task from the identity mnode assigned to
+// its deploy record. A NULL or disabled target leaves the task without a sink and succeeds; a target
+// that cannot be opened fails the deploy, because a stream that promises persistence must not run
+// without it. Close with smCloseTaskNotifyPersist.
+void    streamRecordNotifyRunnerOutput(void* pParam, uint64_t rows);
+int32_t smOpenTaskNotifyPersist(SStreamTask* pTask, const SStreamNotifyPersistTarget* pTarget,
+                                const char* streamName);
+// Stops the sink before the task goes. dropCommitted discards still buffered rows; otherwise they
+// are drained to the sink first. Safe to call twice and on a task that never opened a sink.
+int32_t smCloseTaskNotifyPersist(SStreamTask* pTask, bool dropCommitted);
+int32_t stTriggerTaskCloseNotifyPersist(SStreamTriggerTask* pTask, bool dropCommitted);
+
 int32_t streamNotifyWorkerPoolInit(SStreamNotifyWorkerPool* pPool, int32_t numWorkers);
 void    streamNotifyWorkerPoolDestroy(SStreamNotifyWorkerPool* pPool);
 void    streamNotifyQueueUnregister(int64_t streamId);
+bool    streamHasNotifyDestination(const SArray* pNotifyAddrUrls);
 
+int32_t streamBuildNotifyEventJson(int32_t triggerType, int64_t groupId, const SSTriggerCalcParam* pParam,
+                                   const char* tableName, const char* triggerTableName, int8_t precision,
+                                   int32_t maxBytes, char** ppEventJson, int32_t* pEventBytes);
+
+int32_t streamSendNestedResultNotifyInRound(SStreamTask* pTask, SStreamNotifyPersistRound** ppSharedRound,
+                                            const char* pStreamName, const char* pTableName,
+                                            const char* triggerTableName, int32_t triggerType, int64_t gid,
+                                            const SArray* pNotifyAddrUrls, int32_t addOptions,
+                                            const SSTriggerCalcParam* pParams, const char* const* pTriggerIds,
+                                            int32_t nParam, bool* pAttempted, bool* pAccepted);
 int32_t streamSendNestedResultNotifyContent(SStreamTask* pTask, const char* pStreamName, const char* pTableName,
                                             const char* triggerTableName, int32_t triggerType, int64_t gid,
                                             const SArray* pNotifyAddrUrls, int32_t addOptions,
                                             const SSTriggerCalcParam* pParams, const char* const* pTriggerIds,
-                                            int32_t nParam);
+                                            int32_t nParam, bool* pAttempted, bool* pAccepted);
+const char* streamNotifyNameWithoutAccount(const char* streamName);
 
 int32_t stBuildNestedTriggerId(int64_t gid, const SWindowLineage* pLineage, TSKEY leafStart, int32_t windowIndex,
                                char triggerId[STREAM_NESTED_TRIGGER_ID_LEN]);
 int32_t stResolveNestedLeafWindowIndex(int32_t runtimeTriggerType, const SLeafInstanceId* pLeafIdentity,
                                        int32_t notifyType, const char* pExtraNotifyContent, int32_t* pWindowIndex);
+
+// Collects one execution's notifications into the task's persist context as a single round, before any
+// destination is contacted. A no-op when the task has no persist context, and never fatal to the
+// execution that produced the notifications.
+int32_t streamNotifyPersistCollectRound(SStreamTask* pTask, const char* tableName, const char* triggerTableName,
+                                        int32_t triggerType, int64_t groupId, int8_t precision,
+                                        const SSTriggerCalcParam* pParams, int32_t nParam,
+                                        SStreamNotifyPersistStats* pStats);
 
 int32_t stTriggerNoticeBatchCreate(SStreamTriggerNoticeBatch** ppBatch);
 int32_t stTriggerNoticeBatchStageWindow(SStreamTriggerNoticeBatch* pBatch, const SStreamTriggerTask* pTask,

@@ -75,7 +75,7 @@ stream_option: {WATERMARK(duration_time) | EXPIRED_TIME(exp_time) | IGNORE_DISOR
 config_item: {timezone = timezone_name | firstDayOfWeek = first_day_of_week}
 
 notification_definition:
-    NOTIFY(url [, ...]) [ON (event_types)] [WHERE condition] [NOTIFY_OPTIONS(notify_option[|notify_option])]
+    NOTIFY(url [, ...]) [ON (event_types)] [WHERE condition] [NOTIFY_OPTIONS(notify_option[|notify_option])] [NOTIFY_PERSIST('db_name')]
 
 notify_option: NOTIFY_HISTORY
 
@@ -761,7 +761,7 @@ STREAM_OPTIONS(CONFIG(timezone = 'Asia/Shanghai', firstDayOfWeek = 1))
 [notification_definition]
 
 notification_definition:
-  NOTIFY(url [, ...]) [ON (event_types)] [WHERE condition] [NOTIFY_OPTIONS(notify_option[|notify_option])]
+  NOTIFY(url [, ...]) [ON (event_types)] [WHERE condition] [NOTIFY_OPTIONS(notify_option[|notify_option])] [NOTIFY_PERSIST('db_name')]
 
 event_types:
   event_type [|event_type]
@@ -782,6 +782,7 @@ event_type: {WINDOW_OPEN | WINDOW_CLOSE | IDLE | RESUME}
 - [NOTIFY_OPTIONS(notify_option[|notify_option])]：可选，指定通知选项用于控制通知行为。当前语法仅支持：
   - NOTIFY_HISTORY：指定计算历史数据时是否发送通知，未指定时默认不发送。历史事件窗口重算后可能再次发送 `WINDOW_CLOSE`，沿用同一 `triggerId` 并更新 `windowEnd`。订阅者如需窗口的最终边界，应按该 ID 更新已保存的结束时间。
   - 说明：`ON_FAILURE_PAUSE` 暂不支持，参见 [运维与限制](./02-instructions.md#规则和限制)。
+- [NOTIFY_PERSIST('db_name')]：可选，将符合条件的通知事件持久化到数据库 `db_name` 的固定通知表中，使通知可事后查询。`db_name` 必填，须为已存在且精度为 `us` 的数据库；开启持久化时允许空 URL 列表（纯落库，不建立 WebSocket 连接）。未开启持久化时既有通知行为不变。详见 [通知持久化](#通知持久化)。
 
 通知地址支持 `ws://` 和 `wss://`。使用 `wss://` 时，服务端证书必须有效、受信任，且与 URL 中的主机名匹配。使用 IP 地址连接时，证书的主题备用名称（SAN）必须包含该 IP 地址。证书校验不影响普通 `ws://` 连接。
 
@@ -1020,6 +1021,19 @@ event_type: {WINDOW_OPEN | WINDOW_CLOSE | IDLE | RESUME}
   - idleDurationMs：长整型，从空闲开始到恢复的持续时长（毫秒），使用单调时钟计算。
 
 同一分组的一次空闲周期内，IDLE 与对应的 RESUME 事件具有相同的 `triggerId`，便于外部系统关联两个事件。
+
+#### 通知持久化
+
+`NOTIFY_PERSIST('db_name')` 将事件通知持久化到通知库，使通知可以事后用 SQL 查询，不依赖接收端在线。
+
+- 目标库 `db_name` 在创建流时必须存在且精度为 `us`；建流不会自动建库或修改库参数。目标库不存在、精度不符或建流用户无目标库 `USE` 权限时建流失败。
+- 纯落库：`NOTIFY()` 空 URL 列表配合 `NOTIFY_PERSIST` 只保存通知、不建立 WebSocket 连接。仅 `NOTIFY('')`（空字符串 URL）非法，不是纯落库写法。未开启持久化时既有通知行为不变。
+- 每个流在通知库中对应一张固定命名的子表，超级表固定为 `stream_notifications`；不能自定义表名或运行期修改表结构。
+- 通知表结构固定：列为 `ts`（`TIMESTAMP`）、`messageId`（`VARCHAR(36)`，复合主键）、`msg`（`BINARY(32768)`）；tag 为 `stream_name`、`stream_id`。`msg` 保存与 WebSocket 推送 `streams[]` 元素等价的内容，外层不重复 `messageId`、`timestamp`、`streams[]`。
+- `ts` 为落库批次第一次提交前的节点微秒墙钟，允许重复、回退与迟到；同一批多行可用相同 `ts`，由不同 `messageId` 区分，不存在服务端提交水位。
+- 单行完整 JSON 的 UTF-8 编码不超过 32768 字节（含 `streamName`、键名、转义、引号、数组括号与逗号）；超过时按事件边界拆行。单个事件连同最小封装仍超限时丢弃该事件的落库副本，记 `notify event too large to persist`，其他事件与既有推送继续。
+- 持久化不要求存在结果表：无 `AS` 的只通知流、带 `AS` 与 `CALC_NOTIFY_ONLY` 的只保存通知结果的流，以及带 `INTO` 的常规流均支持。
+- 落库失败不暂停流；WebSocket 推送成功不代表通知已落库，接收方收到提醒后立即查询为空不能判定丢失。查询与补读见 [最佳实践](./03-best-practices.md#通知持久化)。
 
 ## 预览流的输出列
 

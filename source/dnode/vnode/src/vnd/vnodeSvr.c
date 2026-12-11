@@ -770,9 +770,24 @@ int32_t vnodePreProcessDropTbMsg(SVnode *pVnode, SRpcMsg *pMsg) {
 
   for (int32_t i = 0; i < receivedBatchReqs.nReqs; ++i) {
     SVDropTbReq *pReq = receivedBatchReqs.pReqs + i;
-    tb_uid_t     uid = metaGetTableEntryUidByName(pVnode->pMeta, pReq->name);
+    tb_uid_t     uid = 0;
+    if (pReq->requireUidMatch) {
+      code = metaGetNameIdxUid(pVnode->pMeta, pReq->name, &uid);
+      if (code == TSDB_CODE_TDB_TABLE_NOT_EXIST || code == TSDB_CODE_NOT_FOUND) {
+        code = TSDB_CODE_SUCCESS;
+      } else {
+        TSDB_CHECK_CODE(code, lino, _exit);
+      }
+    } else {
+      uid = metaGetTableEntryUidByName(pVnode->pMeta, pReq->name);
+    }
     if (uid == 0) {
       vWarn("vgId:%d, preprocess drop ctb: %s not found", TD_VID(pVnode), pReq->name);
+      continue;
+    }
+    if (pReq->requireUidMatch && pReq->uid != uid) {
+      vDebug("vgId:%d, drop table:%s skipped, expected uid:%" PRId64 " actual uid:%" PRId64, TD_VID(pVnode),
+             pReq->name, pReq->uid, uid);
       continue;
     }
     pReq->uid = uid;
@@ -902,6 +917,16 @@ static txn_id_t vnodeExtractTxnId(SRpcMsg *pMsg) {
         txnId = req.pReqs[0].txnId;
       }
       tDecoderClear(&coder);  // pReqs freed here via tDecoderMalloc pool
+      return txnId;
+    }
+    case TDMT_VND_STREAM_NOTIFY_OBJECT: {
+      SStreamNotifyObjectReq req  = {0};
+      SDecoder               coder = {0};
+      tDecoderInit(&coder, body, bodyLen);
+      txn_id_t txnId = 0;
+      if (tDecodeSStreamNotifyObjectReq(&coder, &req) >= 0) txnId = req.txnId;
+      tdDestroySStreamNotifyObjectReq(&req);  // strings + tag blob are heap-allocated
+      tDecoderClear(&coder);
       return txnId;
     }
     default:
@@ -1214,6 +1239,10 @@ static int32_t vnodeProcessWriteMsgImpl(SVnode *pVnode, SRpcMsg *pMsg, int64_t v
     case TDMT_VND_DROP_TABLE:
     case TDMT_VND_SNODE_DROP_TABLE:
       code = vnodeProcessDropTbReq(pVnode, ver, pReq, len, pRsp, pMsg);
+      TSDB_CHECK_CODE(code, lino, _err);
+      break;
+    case TDMT_VND_STREAM_NOTIFY_OBJECT:
+      code = vnodeProcessStreamNotifyObjectReq(pVnode, ver, pReq, len, pRsp, pMsg);
       TSDB_CHECK_CODE(code, lino, _err);
       break;
     case TDMT_VND_CREATE_RSMA:
@@ -1909,7 +1938,8 @@ static int32_t vnodeProcessCreateStbReq(SVnode *pVnode, int64_t ver, void *pReq,
 
   // batch-meta-txn: lock/conflict check BEFORE meta operation
   if (req.txnId != 0) {
-    int32_t ensureCode = vnodeTxnEnsureEntry(pVnode, req.txnId, ver);
+    int32_t ensureCode = req.preserveTxnAcrossTerms ? vnodeTxnEnsureNotifyEntry(pVnode, req.txnId, ver)
+                                                   : vnodeTxnEnsureEntry(pVnode, req.txnId, ver);
     if (ensureCode != 0) {
       pRsp->code = ensureCode;
       goto _err;
@@ -1961,6 +1991,286 @@ static int32_t vnodeProcessCreateStbReq(SVnode *pVnode, int64_t ver, void *pReq,
 _err:
   tDecoderClear(&coder);
   return code;
+}
+
+static int32_t vnodeProcessStreamNotifyObjectCreate(SVnode *pVnode, int64_t ver, SStreamNotifyObjectReq *pReq,
+                                                    SStreamNotifyObjectRsp *pRsp) {
+  int32_t decision = metaCheckStreamNotifyCreateReq(pVnode->pMeta, pReq);
+  if (decision == META_NOTIFY_CREATE_PREPARED_REPLAY) {
+    int32_t code = vnodeTxnEnsureNotifyEntry(pVnode, pReq->txnId, ver);
+    if (code == TSDB_CODE_SUCCESS) code = vnodeTxnTrackTable(pVnode, pReq->txnId, pReq->ctbUid);
+    if (code == TSDB_CODE_SUCCESS) {
+      char fullName[TSDB_TABLE_FNAME_LEN];
+      (void)snprintf(fullName, sizeof(fullName), "%s.%s", pVnode->config.dbname, pReq->ctbName);
+      code = vnodeTxnLockTable(pVnode, fullName, pReq->txnId);
+    }
+    if (code == TSDB_CODE_SUCCESS) {
+      code = metaTxnIdxUpsert(pVnode->pMeta, pReq->ctbUid, pReq->txnId, META_TXN_PRE_CREATE, -1);
+    }
+    if (code == TSDB_CODE_SUCCESS) code = vnodeTxnTrackCreate(pVnode, pReq->txnId, pReq->ctbUid);
+    pRsp->action = code == TSDB_CODE_SUCCESS ? STREAM_NOTIFY_ACT_REPLAYED : STREAM_NOTIFY_ACT_NONE;
+    pRsp->code = code;
+    vDebug("vgId:%d, repair notification prepare replay, txn:%" PRId64 " uid:%" PRId64 ", code:%s",
+           TD_VID(pVnode), pReq->txnId, pReq->ctbUid, tstrerror(code));
+    return code == TSDB_CODE_SUCCESS ? 0 : -1;
+  }
+  if (decision != META_NOTIFY_CREATE_PROCEED) {
+    if (decision == META_NOTIFY_CREATE_REPLAY) {
+      pRsp->action = STREAM_NOTIFY_ACT_REPLAYED;
+      pRsp->code = TSDB_CODE_SUCCESS;
+    } else if (decision == META_NOTIFY_CREATE_CONFLICT) {
+      pRsp->action = STREAM_NOTIFY_ACT_NONE;
+      pRsp->code = TSDB_CODE_TXN_RESOURCE_BUSY;
+    } else if (decision == META_NOTIFY_CREATE_REJECT) {
+      pRsp->action = STREAM_NOTIFY_ACT_NONE;
+      pRsp->code = TSDB_CODE_TDB_TABLE_ALREADY_EXIST;
+    } else {
+      // internal error surfaced by metaGetNameIdxUid
+      pRsp->action = STREAM_NOTIFY_ACT_NONE;
+      pRsp->code = decision;
+    }
+    return pRsp->code == TSDB_CODE_SUCCESS ? 0 : -1;
+  }
+
+  SVCreateTbReq createReq = {0};
+  createReq.name = pReq->ctbName;
+  createReq.uid = pReq->ctbUid;
+  createReq.btime = pReq->btime;
+  createReq.type = pReq->type;
+  createReq.ctb.stbName = pReq->stbName;
+  createReq.ctb.suid = pReq->stbUid;
+  createReq.ctb.tagNum = pReq->tagNum;
+  createReq.ctb.pTag = pReq->pTag;
+  createReq.txnId = pReq->txnId;
+
+  int32_t        code = TSDB_CODE_SUCCESS;
+  STableMetaRsp *pMetaRsp = NULL;
+
+  if (pReq->txnId != 0) {
+    code = vnodeTxnEnsureNotifyEntry(pVnode, pReq->txnId, ver);
+    if (code != TSDB_CODE_SUCCESS) {
+      pRsp->action = STREAM_NOTIFY_ACT_NONE;
+      pRsp->code = code;
+      return -1;
+    }
+    code = vnodeTxnTrackTable(pVnode, pReq->txnId, pReq->ctbUid);
+    if (code != TSDB_CODE_SUCCESS) {
+      pRsp->action = STREAM_NOTIFY_ACT_NONE;
+      pRsp->code = code;
+      return -1;
+    }
+    char fullName[TSDB_TABLE_FNAME_LEN];
+    (void)snprintf(fullName, TSDB_TABLE_FNAME_LEN, "%s.%s", pVnode->config.dbname, pReq->ctbName);
+    code = vnodeTxnLockTable(pVnode, fullName, pReq->txnId);
+    if (code != TSDB_CODE_SUCCESS) {
+      pRsp->action = STREAM_NOTIFY_ACT_NONE;
+      pRsp->code = code;
+      return -1;
+    }
+  } else {
+    code = vnodeTxnCheckConflict(pVnode, pReq->ctbName, TXN_CONFLICT_OP_CREATE);
+    if (code != TSDB_CODE_SUCCESS) {
+      pRsp->action = STREAM_NOTIFY_ACT_NONE;
+      pRsp->code = code;
+      return -1;
+    }
+  }
+
+  code = metaCreateTable2(pVnode->pMeta, ver, &createReq, &pMetaRsp);
+  if (code != TSDB_CODE_SUCCESS) {
+    if (pMetaRsp != NULL) {
+      tFreeSTableMetaRsp(pMetaRsp);
+      taosMemoryFree(pMetaRsp);
+      pMetaRsp = NULL;
+    }
+    pRsp->action = STREAM_NOTIFY_ACT_NONE;
+    pRsp->code = terrno != 0 ? terrno : code;
+    return -1;
+  }
+
+  if (pMetaRsp != NULL) {
+    vnodeUpdateMetaRsp(pVnode, pMetaRsp);
+    tFreeSTableMetaRsp(pMetaRsp);
+    taosMemoryFree(pMetaRsp);
+    pMetaRsp = NULL;
+  }
+
+  if (pReq->txnId != 0) {
+    code = metaTxnIdxUpsert(pVnode->pMeta, pReq->ctbUid, pReq->txnId, META_TXN_PRE_CREATE, -1);
+    if (code != TSDB_CODE_SUCCESS) {
+      pRsp->action = STREAM_NOTIFY_ACT_NONE;
+      pRsp->code = code;
+      return -1;
+    }
+    code = vnodeTxnTrackCreate(pVnode, pReq->txnId, pReq->ctbUid);
+    if (code != TSDB_CODE_SUCCESS) {
+      pRsp->action = STREAM_NOTIFY_ACT_NONE;
+      pRsp->code = code;
+      return -1;
+    }
+  }
+
+  SArray *tbUids = taosArrayInit(1, sizeof(int64_t));
+  if (tbUids == NULL) {
+    pRsp->action = STREAM_NOTIFY_ACT_NONE;
+    pRsp->code = TSDB_CODE_OUT_OF_MEMORY;
+    return -1;
+  }
+  if (taosArrayPush(tbUids, &pReq->ctbUid) == NULL) {
+    taosArrayDestroy(tbUids);
+    pRsp->action = STREAM_NOTIFY_ACT_NONE;
+    pRsp->code = TSDB_CODE_OUT_OF_MEMORY;
+    return -1;
+  }
+  tqAddTbUidListForQuerySub(pVnode->pTq, tbUids);
+  taosArrayDestroy(tbUids);
+
+  pRsp->action = STREAM_NOTIFY_ACT_CREATED;
+  pRsp->code = TSDB_CODE_SUCCESS;
+  return 0;
+}
+
+static int32_t vnodeProcessStreamNotifyObjectDrop(SVnode *pVnode, int64_t ver, SStreamNotifyObjectReq *pReq,
+                                                  SStreamNotifyObjectRsp *pRsp) {
+  int32_t decision = metaCheckStreamNotifyDropReq(pVnode->pMeta, pReq);
+  if (decision == META_NOTIFY_DROP_SKIP_MISSING || decision == META_NOTIFY_DROP_SKIP_REPLACED) {
+    pRsp->action = STREAM_NOTIFY_ACT_SKIPPED;
+    pRsp->code = TSDB_CODE_SUCCESS;
+    return 0;
+  }
+  if (decision != META_NOTIFY_DROP_DELETE) {
+    // internal error from metaGetNameIdxUid: surface, never map to "skipped"
+    pRsp->action = STREAM_NOTIFY_ACT_NONE;
+    pRsp->code = decision;
+    return -1;
+  }
+
+  SVDropTbReq dropReq = {0};
+  dropReq.name = pReq->ctbName;
+  dropReq.uid = pReq->ctbUid;
+  dropReq.txnId = pReq->txnId;
+  dropReq.suid = pReq->stbUid;
+  dropReq.requireUidMatch = 1;
+
+  int32_t code = TSDB_CODE_SUCCESS;
+
+  if (pReq->txnId != 0) {
+    code = vnodeTxnEnsureNotifyEntry(pVnode, pReq->txnId, ver);
+    if (code != TSDB_CODE_SUCCESS) {
+      pRsp->action = STREAM_NOTIFY_ACT_NONE;
+      pRsp->code = code;
+      return -1;
+    }
+    code = vnodeTxnTrackTable(pVnode, pReq->txnId, pReq->ctbUid);
+    if (code != TSDB_CODE_SUCCESS) {
+      pRsp->action = STREAM_NOTIFY_ACT_NONE;
+      pRsp->code = code;
+      return -1;
+    }
+    char fullName[TSDB_TABLE_FNAME_LEN];
+    (void)snprintf(fullName, TSDB_TABLE_FNAME_LEN, "%s.%s", pVnode->config.dbname, pReq->ctbName);
+    code = vnodeTxnLockTable(pVnode, fullName, pReq->txnId);
+    if (code != TSDB_CODE_SUCCESS) {
+      pRsp->action = STREAM_NOTIFY_ACT_NONE;
+      pRsp->code = code;
+      return -1;
+    }
+  } else {
+    code = vnodeTxnCheckConflict(pVnode, pReq->ctbName, TXN_CONFLICT_OP_DROP);
+    if (code != TSDB_CODE_SUCCESS) {
+      vDebug("vgId:%d, notification table:%s uid:%" PRId64 " drop conflicts with a transaction since %s",
+             TD_VID(pVnode), pReq->ctbName, pReq->ctbUid, tstrerror(code));
+      pRsp->action = STREAM_NOTIFY_ACT_NONE;
+      pRsp->code = code;
+      return -1;
+    }
+  }
+
+  code = metaDropTable2(pVnode->pMeta, ver, &dropReq);
+  if (code == TSDB_CODE_TDB_TABLE_NOT_EXIST) {
+    pRsp->action = STREAM_NOTIFY_ACT_SKIPPED;
+    pRsp->code = TSDB_CODE_SUCCESS;
+    return 0;
+  }
+  if (code != TSDB_CODE_SUCCESS) {
+    pRsp->action = STREAM_NOTIFY_ACT_NONE;
+    pRsp->code = terrno != 0 ? terrno : code;
+    return -1;
+  }
+
+  if (pReq->txnId != 0) {
+    code = vnodeTxnTrackDrop(pVnode, pReq->txnId, pReq->ctbUid);
+    if (code != TSDB_CODE_SUCCESS) {
+      pRsp->action = STREAM_NOTIFY_ACT_NONE;
+      pRsp->code = code;
+      return -1;
+    }
+  }
+
+  pRsp->action = STREAM_NOTIFY_ACT_DROPPED;
+  pRsp->code = TSDB_CODE_SUCCESS;
+  return 0;
+}
+
+int32_t vnodeProcessStreamNotifyObjectReq(SVnode *pVnode, int64_t ver, void *pReq, int32_t len, SRpcMsg *pRsp,
+                                          SRpcMsg *pOriginRpc) {
+  SDecoder                decoder = {0};
+  SEncoder                encoder = {0};
+  SStreamNotifyObjectReq  req = {0};
+  SStreamNotifyObjectRsp  rsp = {0};
+  int32_t                 rcode = 0;
+  int32_t                 ret = 0;
+
+  pRsp->msgType = TDMT_VND_STREAM_NOTIFY_OBJECT_RSP;
+  pRsp->code = TSDB_CODE_SUCCESS;
+  pRsp->pCont = NULL;
+  pRsp->contLen = 0;
+
+  tDecoderInit(&decoder, pReq, len);
+  if (tDecodeSStreamNotifyObjectReq(&decoder, &req) < 0) {
+    rcode = -1;
+    terrno = TSDB_CODE_INVALID_MSG;
+    rsp.action = STREAM_NOTIFY_ACT_NONE;
+    rsp.code = terrno;
+    goto _encode;
+  }
+
+  if (req.op == STREAM_NOTIFY_OP_CREATE) {
+    rcode = vnodeProcessStreamNotifyObjectCreate(pVnode, ver, &req, &rsp);
+  } else if (req.op == STREAM_NOTIFY_OP_DROP) {
+    rcode = vnodeProcessStreamNotifyObjectDrop(pVnode, ver, &req, &rsp);
+  } else {
+    rcode = -1;
+    rsp.action = STREAM_NOTIFY_ACT_NONE;
+    rsp.code = TSDB_CODE_INVALID_MSG;
+  }
+
+_encode:
+  tEncodeSize(tEncodeSStreamNotifyObjectRsp, &rsp, pRsp->contLen, ret);
+  pRsp->pCont = rpcMallocCont(pRsp->contLen);
+  if (pRsp->pCont == NULL) {
+    rcode = -1;
+    terrno = TSDB_CODE_OUT_OF_MEMORY;
+    pRsp->code = terrno;
+    pRsp->contLen = 0;
+    pRsp->pCont = NULL;
+    goto _exit;
+  }
+  tEncoderInit(&encoder, pRsp->pCont, pRsp->contLen);
+  if (tEncodeSStreamNotifyObjectRsp(&encoder, &rsp) != 0) {
+    vError("vgId:%d, failed to encode stream notify object response", TD_VID(pVnode));
+  }
+  if (rcode != 0) {
+    pRsp->code = rsp.code;
+    vError("vgId:%d, stream notify object op:%d failed, code:%s", TD_VID(pVnode), (int32_t)req.op,
+           tstrerror(rsp.code));
+  }
+
+_exit:
+  tdDestroySStreamNotifyObjectReq(&req);
+  tDecoderClear(&decoder);
+  tEncoderClear(&encoder);
+  TAOS_RETURN(pRsp->code);
 }
 
 static int32_t vnodeProcessCreateTbReq(SVnode *pVnode, int64_t ver, void *pReq, int32_t len, SRpcMsg *pRsp,
@@ -2037,7 +2347,9 @@ static int32_t vnodeProcessCreateTbReq(SVnode *pVnode, int64_t ver, void *pReq, 
     // COMMIT clears txnId/txnStatus  ->  visible. ROLLBACK deletes entry.
     if (pCreateReq->txnId != 0) {
       // Register txn entry in VNode (for tracking, table locking, etc.)
-      int32_t ensureCode = vnodeTxnEnsureEntry(pVnode, pCreateReq->txnId, ver);
+      int32_t ensureCode = (pCreateReq->flags & TD_CREATE_PRESERVE_TXN_TERM)
+                               ? vnodeTxnEnsureNotifyEntry(pVnode, pCreateReq->txnId, ver)
+                               : vnodeTxnEnsureEntry(pVnode, pCreateReq->txnId, ver);
       if (ensureCode != 0) {
         cRsp.code = ensureCode;
         if (taosArrayPush(rsp.pArray, &cRsp) == NULL) {
@@ -2175,6 +2487,11 @@ static int32_t vnodeProcessCreateTbReq(SVnode *pVnode, int64_t ver, void *pReq, 
   tEncoderInit(&encoder, pRsp->pCont, pRsp->contLen);
   if (tEncodeSVCreateTbBatchRsp(&encoder, &rsp) != 0) {
     vError("vgId:%d, failed to encode create table batch response", TD_VID(pVnode));
+  }
+  if (req.nReqs == 1 && (req.pReqs[0].flags & TD_CREATE_SINGLE_TABLE_STATUS) != 0) {
+    const SVCreateTbRsp *pTableRsp = taosArrayGet(rsp.pArray, 0);
+    pRsp->code = pTableRsp == NULL ? TSDB_CODE_INVALID_MSG : pTableRsp->code;
+    vDebug("vgId:%d, stream result table prepare response, code:%s", TD_VID(pVnode), tstrerror(pRsp->code));
   }
 
   if (tsEnableAudit && tsEnableAuditCreateTable && tsAuditLevel >= AUDIT_LEVEL_CHILDTABLE) {

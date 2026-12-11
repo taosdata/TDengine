@@ -333,6 +333,11 @@ static bool streamNotifyOptionsEqual(const SStreamNotifyOptions* a, const SStrea
   COMPARE_NODE_FIELD(pWhere);
   COMPARE_SCALAR_FIELD(eventType);
   COMPARE_SCALAR_FIELD(notifyType);
+  COMPARE_SCALAR_FIELD(hasNotifyPersist);
+  COMPARE_SCALAR_FIELD(hasNotifyDb);
+  if (strcmp(a->notifyDb, b->notifyDb) != 0) {
+    return false;
+  }
   return true;
 }
 
