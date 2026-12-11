@@ -252,3 +252,69 @@ def test_migrate_legacy_windows_config_uses_data_resource(install_module, tmp_pa
     updated = config_path.read_text(encoding="utf-8")
     assert "resource_dir = _os.path.join(data_dir, 'resource', '')" in updated
     assert "resource_base_url = 'https://example.invalid'" in updated
+
+
+def make_venv_installer(install_module, tmp_path):
+    installer = make_installer(install_module, tmp_path)
+    installer.venvs_dir = tmp_path / "venvs"
+    installer.model_dir = tmp_path / "model"
+    installer.model_source = "none"
+    installer.reused_venvs = {}
+    installer.repair_pyvenv_cfg = mock.Mock(return_value=True)
+    installer.validate_venv_integrity = mock.Mock(return_value=True)
+    installer.validate_venv_imports = mock.Mock(return_value=True)
+    installer.write_venv_completion_marker = mock.Mock(return_value=True)
+    installer.has_matching_venv_package_marker = mock.Mock(return_value=False)
+    if sys.platform != "win32":
+        def payload(private, parent):
+            result = private / "payload"
+            result.mkdir()
+            return result
+        installer.create_staged_payload = payload
+    return installer
+
+
+def make_direct_venv_package(tmp_path):
+    package = tmp_path / "venv.zip"
+    with zipfile.ZipFile(package, "w") as archive:
+        archive.writestr("venvs/venv/pyvenv.cfg", "new-config")
+        archive.writestr("venvs/venv/Scripts/python.exe", "new-python")
+    return package
+
+
+def test_staged_validation_failure_restores_previous_venv(install_module, tmp_path):
+    installer = make_venv_installer(install_module, tmp_path)
+    package = make_direct_venv_package(tmp_path)
+    target = installer.get_venv_path("venv")
+    target.mkdir(parents=True)
+    (target / "previous.txt").write_text("working")
+    with mock.patch.object(install_module.shutil, "which", return_value=None), mock.patch.object(
+        installer, "finalize_imported_venv", return_value=False
+    ):
+        assert installer.try_prepare_direct_offline_import(package) is False
+    assert (target / "previous.txt").read_text() == "working"
+    assert not target.with_name("venv.tdgpt-backup").exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires native Windows ACLs")
+def test_staged_venv_keeps_destination_acl_after_move(install_module, tmp_path):
+    installer = make_venv_installer(install_module, tmp_path)
+    package = make_direct_venv_package(tmp_path)
+    installer.venvs_dir.mkdir()
+    install_module.subprocess.run([
+        "icacls.exe", str(installer.venvs_dir), "/grant", "*S-1-1-0:(OI)(CI)M"
+    ], check=True, capture_output=True)
+    with mock.patch.object(install_module.shutil, "which", return_value=None):
+        assert installer.try_prepare_direct_offline_import(package)
+    target = installer.get_venv_path("venv") / "Scripts/python.exe"
+    escaped = str(target).replace("'", "''")
+    install_module.subprocess.run([
+        "powershell.exe", "-NoProfile", "-Command",
+        f"$acl = Get-Acl -LiteralPath '{escaped}'; "
+        "$rules = @($acl.Access | Where-Object { "
+        "$_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value "
+        "-eq 'S-1-1-0' -and $_.IsInherited -and $_.AccessControlType -eq 'Allow' -and "
+        "($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::Modify) "
+        "-eq [Security.AccessControl.FileSystemRights]::Modify }); "
+        "if ($rules.Count -eq 0 -or $acl.AreAccessRulesProtected) { exit 1 }",
+    ], check=True)

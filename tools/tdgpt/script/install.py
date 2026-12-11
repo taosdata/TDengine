@@ -883,6 +883,25 @@ class WindowsInstaller:
         self._offline_package_cached_path = ""
         self._archive_member_cache = {}
 
+    def create_staged_payload(self, private_root: Path, final_parent: Path) -> Path:
+        """Seed one new, empty payload directory; never change the private wrapper."""
+        final_parent.mkdir(parents=True, exist_ok=True)
+        payload = private_root / "payload"
+        payload.mkdir()
+        quoted_payload = str(payload).replace("'", "''")
+        quoted_parent = str(final_parent).replace("'", "''")
+        command = (
+            "$ErrorActionPreference = 'Stop'; "
+            f"$acl = Get-Acl -LiteralPath '{quoted_parent}'; "
+            "$acl.SetAccessRuleProtection($true, $true); "
+            f"Set-Acl -LiteralPath '{quoted_payload}' -AclObject $acl"
+        )
+        subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+            check=True, stdout=subprocess.DEVNULL,
+        )
+        return payload
+
     def get_offline_package_root(self, package_path: Path) -> Optional[Path]:
         resolved = str(package_path.resolve())
         if (
@@ -1652,7 +1671,7 @@ class WindowsInstaller:
             with tempfile.TemporaryDirectory(
                 prefix="tdgpt-venv-stage-", dir=str(self.install_dir)
             ) as stage_name:
-                stage_root = Path(stage_name)
+                stage_root = self.create_staged_payload(Path(stage_name), self.venvs_dir)
                 if not self.extract_selected_prefixes_to_dir(
                     package_path, stage_root, list(venvs_to_import.values())
                 ):
