@@ -287,6 +287,8 @@ typedef struct SMJoinWindowCtx {
   bool                       greaterRowsAcq;
   bool                       forwardRowsAcq;
 
+  // WINDOW bounds belong to lastTs until the window cache is reset.
+  bool                       hasWindow;
   int64_t                    winBeginTs;
   int64_t                    winEndTs;
   joinMoveWin                moveWinBeginFp;
@@ -350,6 +352,9 @@ typedef struct SMJoinOperatorInfo {
   joinResetFp       grpResetFp;
   SMJoinCtx         ctx;
   SMJoinExecInfo    execInfo;
+#if defined(BUILD_TEST)
+  bool              testMatchSelected;
+#endif
 } SMJoinOperatorInfo;
 
 #define MJOIN_DS_REQ_INIT(_pOp) ((_pOp)->pOperatorGetParam && ((SSortMergeJoinOperatorParam*)(_pOp)->pOperatorGetParam->value)->initDownstream)

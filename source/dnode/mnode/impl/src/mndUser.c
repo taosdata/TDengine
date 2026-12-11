@@ -1676,6 +1676,11 @@ static int32_t tDeserializeUserObjExt(void *buf, int32_t bufLen, SUserObj *pObj)
       TAOS_CHECK_EXIT(tDecodeCStrAndLen(&decoder, &key, &keyLen));
       uint8_t flag = 0;
       TAOS_CHECK_EXIT(tDecodeU8(&decoder, &flag));
+      // An empty encoding (len == 0) yields an empty string; taosHashPut would then copy
+      // keyLen + 1 bytes and silently register a nameless role, so reject it like the RPC path.
+      if (keyLen == 0) {
+        TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      }
       TAOS_CHECK_EXIT(taosHashPut(pObj->roles, key, keyLen + 1, &flag, sizeof(flag)));
     }
   }
@@ -1692,6 +1697,10 @@ static int32_t tDeserializeUserObjExt(void *buf, int32_t bufLen, SUserObj *pObj)
         int32_t keyLen = 0;
         char   *key = NULL;
         TAOS_CHECK_EXIT(tDecodeCStrAndLen(&decoder, &key, &keyLen));
+        // Same as the roles loop above: a nameless owned-db entry is never valid.
+        if (keyLen == 0) {
+          TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+        }
         TAOS_CHECK_EXIT(taosHashPut(pObj->ownedDbs, key, keyLen + 1, NULL, 0));
       }
     }
@@ -3005,14 +3014,20 @@ void mndReleaseUser(SMnode *pMnode, SUserObj *pUser) {
 
 int32_t mndAcquireUserById(SMnode *pMnode, int64_t userId, SUserObj **ppUser) {
   void     *pIter = NULL;
-  SUserObj *pObj;
+  SUserObj *pObj = NULL;
   SSdb     *pSdb = pMnode->pSdb;
+  *ppUser = NULL;
   while ((pIter = sdbFetch(pSdb, SDB_USER, pIter, (void **)&pObj))) {
     if (pObj->uid == userId) {
-      return mndAcquireUser(pMnode, pObj->user, ppUser);
+      char user[TSDB_USER_LEN] = {0};
+      tstrncpy(user, pObj->user, sizeof(user));
+      sdbRelease(pSdb, pObj);
+      sdbCancelFetch(pSdb, pIter);
+      return mndAcquireUser(pMnode, user, ppUser);
     }
+    sdbRelease(pSdb, pObj);
   }
-  return 0;
+  return TSDB_CODE_MND_USER_NOT_EXIST;
 }
 
 int32_t mndBuildUidNamesHash(SMnode *pMnode, SSHashObj **ppHash) {

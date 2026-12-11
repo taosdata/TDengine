@@ -13,6 +13,16 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 
+# The embedded coverage build includes this file directly and skips the
+# community CMakeLists bootstrap, which is where these helpers are normally
+# loaded. Include them here so that path defines the same commands.
+if(NOT COMMAND td_test_link_shared_engine AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/test-shared-engine.cmake")
+    include(${CMAKE_CURRENT_LIST_DIR}/test-shared-engine.cmake)
+endif()
+if(NOT COMMAND td_check_test_cxx_compatibility AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/test-cxx-compatibility.cmake")
+    include(${CMAKE_CURRENT_LIST_DIR}/test-cxx-compatibility.cmake)
+endif()
+
 option(TD_EXTERNALS_USE_ONLY "external dependencies use only, otherwise download-build-install" OFF)
 option(TD_ALIGN_EXTERNAL "keep externals' CMAKE_BUILD_TYPE align with the main project" ON)
 option(EXTERNALS_USE_CCACHE "Use ccache for ExternalProject builds (set OFF if ccache corrupts .o files)" ON)
@@ -210,6 +220,9 @@ macro(INIT_EXT name)               # {
             if("z${name}" STREQUAL "zext_gtest")
                 target_compile_features(${tgt} PUBLIC cxx_std_11)
                 target_link_libraries(${tgt} PRIVATE Threads::Threads)
+                # Optional: resolve the engine from libtaosd_shared.so instead of
+                # statically embedding it into every test binary.
+                td_test_link_shared_engine(${tgt})
             endif()
         else()
             if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
@@ -562,7 +575,7 @@ if(BUILD_WCWIDTH)        # {
 endif()                     # }
 
 # wingetopt
-if(BUILD_WINGETOPT)      # {
+if(BUILD_WINGETOPT OR TD_WINDOWS)      # {
     if(TD_WINDOWS)
         set(ext_wingetopt_static wingetopt.lib)
     endif()
@@ -954,7 +967,7 @@ endif()     # }
 if(NOT TD_WINDOWS)       # {
     if(TD_LINUX)
         set(ext_tz_static libtz.a)
-        set(_c_flags_list -fPIC -DTHREAD_SAFE=1)
+        set(_c_flags_list -fPIC -DTHREAD_SAFE=1 -pthread)
     elseif(TD_DARWIN)
         set(ext_tz_static libtz.a)
         set(_c_flags_list -fPIC -DHAVE_GETTEXT=0 -DTHREAD_SAFE=1) # TODO: brew install gettext?
@@ -987,12 +1000,13 @@ if(NOT TD_WINDOWS)       # {
     )
     string(JOIN " " _c_flags ${_c_flags_list})
     get_from_local_if_exists(
-        "https://github.com/eggert/tz/archive/refs/tags/2025a.tar.gz"
-        "tz-2025a.tar.gz"
+        "https://github.com/eggert/tz/archive/refs/tags/2026f.tar.gz"
+        "tz-2026f.tar.gz"
     )
     ExternalProject_Add(ext_tz
         URL ${_url}
-        URL_HASH SHA256=d0f35d0a3b5ca1bb25539b159c1338135a4f59b0d423381ecafa31d0449caea5
+        URL_HASH
+        SHA256=2fe4b4f27f75beea17970dfdd242ffb7f099fad9447950a39d0fe8eae522d8e2
         PREFIX "${_base}"
         BUILD_IN_SOURCE TRUE
         CMAKE_ARGS -DCMAKE_BUILD_TYPE:STRING=${TD_CONFIG_NAME}
@@ -1010,6 +1024,37 @@ if(NOT TD_WINDOWS)       # {
         VERBATIM
     )
     add_dependencies(build_externals ext_tz)     # this is for github workflow in cache-miss step.
+else()
+    INIT_EXT(ext_tz INC_DIR include LIB lib/tz.lib)
+    get_from_local_if_exists(
+        "https://github.com/eggert/tz/archive/refs/tags/2026f.tar.gz"
+        "tz-2026f.tar.gz"
+    )
+    set(_tz_adapter "${TD_SUPPORT_DIR}/in/tz-windows")
+    ExternalProject_Add(ext_tz
+        URL ${_url}
+        URL_HASH
+        SHA256=2fe4b4f27f75beea17970dfdd242ffb7f099fad9447950a39d0fe8eae522d8e2
+        PREFIX "${_base}"
+        SOURCE_SUBDIR "td-windows"
+        PATCH_COMMAND
+            COMMAND "${CMAKE_COMMAND}" -E copy_directory
+                "${_tz_adapter}" "<SOURCE_DIR>/td-windows"
+        CMAKE_ARGS
+            -DTZ_SOURCE:PATH=<SOURCE_DIR>
+            -DWINGETOPT_ROOT:PATH=${ext_wingetopt_install}
+            -DCMAKE_BUILD_TYPE:STRING=${TD_CONFIG_NAME}
+            -DCMAKE_INSTALL_PREFIX:PATH=${_ins}
+            -DCMAKE_INSTALL_LIBDIR:PATH=lib
+        BUILD_COMMAND
+            "${CMAKE_COMMAND}" --build . --config "${TD_CONFIG_NAME}"
+        INSTALL_COMMAND
+            "${CMAKE_COMMAND}" --install . --config "${TD_CONFIG_NAME}"
+        DEPENDS ext_wingetopt
+        EXCLUDE_FROM_ALL TRUE
+        VERBATIM
+    )
+    add_dependencies(build_externals ext_tz)
 endif()    # }
 
 # jemalloc
@@ -1120,16 +1165,23 @@ if(BUILD_CRASHDUMP)      # {
 endif()   # }
 
 # ssl
-if(NOT TD_WINDOWS)       # {
-    # TODO: why at this moment???
-    # file(MAKE_DIRECTORY $ENV{HOME}/.cos-local.2/)
-    if(TD_LINUX)
-        set(ext_ssl_static libssl.a)
-        set(ext_crypto_static libcrypto.a)
-    elseif(TD_DARWIN)
-        set(ext_ssl_static libssl.a)
-        set(ext_crypto_static libcrypto.a)
-    endif()
+if(TD_WINDOWS)
+    # OpenSSL ships its static libraries as libssl.lib / libcrypto.lib on MSVC
+    # (the build sets no-shared, so there are no import libraries).
+    set(ext_ssl_static libssl.lib)
+    set(ext_crypto_static libcrypto.lib)
+elseif(TD_LINUX)
+    set(ext_ssl_static libssl.a)
+    set(ext_crypto_static libcrypto.a)
+elseif(TD_DARWIN)
+    set(ext_ssl_static libssl.a)
+    set(ext_crypto_static libcrypto.a)
+endif()
+# Only enterprise builds consume OpenSSL (transport TLS).  Community Windows
+# builds keep the stub TLS implementation and never build this external, so
+# ext_ssl_* must stay unset there: consumers would otherwise reference
+# libssl/libcrypto paths that are never produced.
+if(NOT TD_WINDOWS OR TD_ENTERPRISE)
     INIT_EXT(ext_ssl
         INC_DIR          include
         LIB              lib/${ext_ssl_static}
@@ -1145,6 +1197,115 @@ if(NOT TD_WINDOWS)       # {
         "https://github.com/openssl/openssl/releases/download/openssl-3.1.3/openssl-3.1.3.tar.gz"
         "openssl-3.1.3.tar.gz"
     )
+endif()
+if(TD_WINDOWS)
+    # Reached on Windows only for enterprise builds, see the guard above.
+    if(TD_ENTERPRISE)
+        # OpenSSL has no CMake build; it is configured by its own perl script
+        # and built with the NMake-compatible makefile.  Configure drives that
+        # makefile with the perl that ran it (PERL is taken from $^X), so only
+        # a native Windows perl works.  The perl bundled with Git for Windows
+        # is an MSYS/Cygwin perl: it reports a POSIX $^X and lacks modules
+        # Configure needs, which is why its usr/bin is not searched here.
+        if(NOT OPENSSL_PERL_EXECUTABLE)
+            # perl.exe goes first: find_program searches every location for one
+            # name before trying the next, so a perl later on PATH must not win
+            # over the perl.exe in the Strawberry hints.
+            find_program(OPENSSL_PERL_EXECUTABLE NAMES perl.exe perl
+                HINTS "C:/Strawberry/perl/bin" "$ENV{ProgramFiles}/Strawberry/perl/bin")
+        endif()
+        if(NOT OPENSSL_PERL_EXECUTABLE)
+            message(FATAL_ERROR
+                "OpenSSL on Windows requires a native Windows perl (Strawberry Perl) to run Configure; "
+                "set OPENSSL_PERL_EXECUTABLE to its perl.exe")
+        endif()
+        execute_process(
+            COMMAND "${OPENSSL_PERL_EXECUTABLE}" -e "print \$^O"
+            OUTPUT_VARIABLE _ext_ssl_perl_osname
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+            RESULT_VARIABLE _ext_ssl_perl_rc
+        )
+        if(NOT _ext_ssl_perl_rc EQUAL 0 OR NOT _ext_ssl_perl_osname STREQUAL "MSWin32")
+            message(FATAL_ERROR
+                "OpenSSL on Windows requires a native Windows perl (Strawberry Perl): "
+                "'${OPENSSL_PERL_EXECUTABLE}' reports osname '${_ext_ssl_perl_osname}'. "
+                "An MSYS/Cygwin perl such as Git's usr/bin/perl.exe cannot run Configure for the "
+                "NMake build; set OPENSSL_PERL_EXECUTABLE to a native perl.exe.")
+        endif()
+        unset(_ext_ssl_perl_osname)
+        unset(_ext_ssl_perl_rc)
+        if(TD_WINDOWS_64)
+            set(_ext_ssl_configure_target VC-WIN64A)
+        else()
+            set(_ext_ssl_configure_target VC-WIN32)
+        endif()
+        # OpenSSL's static VC targets compile the library objects with
+        # /MT /Zl (Configurations/10-main.conf: lib_cflags adds them when the
+        # build is not shared), while this engine is built with /MDd in Debug
+        # and /MD in Release.  Objects from a different CRT trip
+        # LNK2038 RuntimeLibrary at link time, so pin the engine's CRT
+        # explicitly.  Configure appends trailing flags to %useradd{CFLAGS}
+        # after the target flags, which makes the last /M option win; mirror
+        # define.cmake, which uses /MDd for every non-Release configuration.
+        if(TD_CONFIG_NAME_RESOLVED MATCHES "Release")
+            set(_ext_ssl_crt_flag /MD)
+        else()
+            set(_ext_ssl_crt_flag /MDd)
+        endif()
+        # OpenSSL's VC targets generate a NMake makefile.  Only a
+        # NMake-compatible tool can drive it: reuse the parent build tool when
+        # that is nmake or jom (the NMake and JOM generators), but not when it
+        # is MSBuild (the Visual Studio generator) or Ninja, which cannot read
+        # the makefile at all -- the Visual Studio entry point documented in
+        # tools/deps/windows/install_deps_windows.ps1 must work too.  In that
+        # case a separate nmake/jom is looked up; it is on PATH in the
+        # Developer PowerShell for VS that the VS generator is configured
+        # from.  The parent CMAKE_MAKE_PROGRAM itself is left untouched.
+        get_filename_component(_ext_ssl_make_tool "${CMAKE_MAKE_PROGRAM}" NAME_WE)
+        string(TOLOWER "${_ext_ssl_make_tool}" _ext_ssl_make_tool)
+        if(_ext_ssl_make_tool MATCHES "^(nmake|jom)$")
+            set(OPENSSL_NMAKE_EXECUTABLE "${CMAKE_MAKE_PROGRAM}")
+        elseif(NOT OPENSSL_NMAKE_EXECUTABLE)
+            find_program(OPENSSL_NMAKE_EXECUTABLE NAMES nmake.exe nmake jom.exe jom)
+        endif()
+        if(NOT OPENSSL_NMAKE_EXECUTABLE)
+            message(FATAL_ERROR
+                "Building OpenSSL on Windows needs nmake or jom for its NMake makefile, but the "
+                "parent generator's build tool '${CMAKE_MAKE_PROGRAM}' cannot drive one and no "
+                "nmake/jom was found. Run CMake from a Developer PowerShell for VS, or set "
+                "OPENSSL_NMAKE_EXECUTABLE to the nmake.exe/jom.exe to use.")
+        endif()
+        ExternalProject_Add(ext_ssl
+            URL ${_url}
+            URL_HASH SHA256=f0316a2ebd89e7f2352976445458689f80302093788c466692fb2a188b2eacf6
+            PREFIX "${_base}"
+            BUILD_IN_SOURCE TRUE
+            # no-asm: Configure probes for NASM for the VC-WIN64A/VC-WIN32
+            # targets and aborts when it is missing, which the Windows build
+            # image does not guarantee.  The C implementations are used
+            # instead.
+            #
+            # /FS: the static VC targets keep the debug info of the whole
+            # library in one PDB (10-main.conf, lib_cflags /Zi /Fdossl_static.pdb)
+            # and OpenSSL only documents the serial nmake build.  When the
+            # parallel jom is used (the Windows CI generator), concurrent
+            # cl.exe instances fail with C1041 on that PDB unless /FS
+            # serializes the access; nmake ignores the flag.
+            CONFIGURE_COMMAND
+                COMMAND "${OPENSSL_PERL_EXECUTABLE}" Configure ${_ext_ssl_configure_target}
+                        --prefix=${_ins} no-shared no-tests no-asm --libdir=lib
+                        ${_ext_ssl_crt_flag} /FS
+            BUILD_COMMAND
+                COMMAND "${OPENSSL_NMAKE_EXECUTABLE}" build_libs
+            INSTALL_COMMAND
+                COMMAND "${OPENSSL_NMAKE_EXECUTABLE}" install_dev
+            EXCLUDE_FROM_ALL TRUE
+            VERBATIM
+        )
+        add_dependencies(build_externals ext_ssl)     # this is for github workflow in cache-miss step.
+    endif()
+else()
     # Docker Desktop for Mac uses VirtioFS for bind-mount volumes.  Under heavy
     # ccache corrupts certain OpenSSL .o files (cipher_aria.o becomes "data"
     # instead of ELF) when gcc-toolset-14 is used via ccache symlinks.
@@ -1177,7 +1338,7 @@ if(NOT TD_WINDOWS)       # {
         EXCLUDE_FROM_ALL TRUE
     )
     add_dependencies(build_externals ext_ssl)     # this is for github workflow in cache-miss step.
-endif()    # }
+endif()
 
 # libcurl
 if(NOT TD_WINDOWS)       # {
@@ -1202,15 +1363,15 @@ INIT_EXT(ext_curl
 )
 
 if(${TD_WINDOWS})
-    # URL https://github.com/curl/curl/releases/download/curl-8_11_1/curl-8.11.1.tar.gz
-    # URL_HASH SHA256=a889ac9dbba3644271bd9d1302b5c22a088893719b72be3487bc3d401e5c4e80
+    # URL https://github.com/curl/curl/releases/download/curl-8_23_0/curl-8.23.0.tar.gz
+    # URL_HASH SHA256=e3de77cfa6367083c776a26647fc9f633b538c06c3baa73d931a252ac8f72b49
     get_from_local_if_exists(
-        "https://github.com/curl/curl/releases/download/curl-8_11_1/curl-8.11.1.tar.gz"
-        "curl-8.11.1.tar.gz"
+        "https://github.com/curl/curl/releases/download/curl-8_23_0/curl-8.23.0.tar.gz"
+        "curl-8.23.0.tar.gz"
     )
     ExternalProject_Add(ext_curl
         URL ${_url}
-        URL_HASH SHA256=a889ac9dbba3644271bd9d1302b5c22a088893719b72be3487bc3d401e5c4e80
+        URL_HASH SHA256=e3de77cfa6367083c776a26647fc9f633b538c06c3baa73d931a252ac8f72b49
         PREFIX "${_base}"
         CMAKE_ARGS -DCMAKE_BUILD_TYPE:STRING=${TD_CONFIG_NAME}
         CMAKE_ARGS -DCMAKE_INSTALL_PREFIX:STRING=${_ins}
@@ -1218,12 +1379,26 @@ if(${TD_WINDOWS})
         CMAKE_ARGS -DBUILD_SHARED_LIBS:BOOL=OFF
         CMAKE_ARGS -DBUILD_TESTING:BOOL=OFF
         CMAKE_ARGS -DBUILD_CURL_EXE:BOOL=OFF
-        CMAKE_ARGS -DENABLE_WEBSOCKETS:BOOL=ON
+        # curl 8.23.0 no longer has ENABLE_WEBSOCKETS (it was a no-op and made CMake
+        # warn about an unused variable); websockets are on unless
+        # CURL_DISABLE_WEBSOCKETS is set. The engine calls curl_ws_send, so state the
+        # requirement explicitly instead of relying on the default.
+        CMAKE_ARGS -DCURL_DISABLE_WEBSOCKETS:BOOL=OFF
         CMAKE_ARGS -DCURL_USE_SCHANNEL:BOOL=ON
         CMAKE_ARGS -DCURL_USE_OPENSSL:BOOL=OFF
         CMAKE_ARGS -DCURL_ZLIB:BOOL=OFF
         CMAKE_ARGS -DCURL_DISABLE_LDAP:BOOL=ON
         CMAKE_ARGS -DCURL_DISABLE_LDAPS:BOOL=ON
+        # Keep in sync with the Linux/macOS autotools configure below
+        # (--without-libpsl --without-libidn2 --without-nghttp2).
+        # curl 8.23.0 turned CURL_USE_LIBPSL into `find_package(Libpsl MODULE REQUIRED)`
+        # (8.11.1 only warned when libpsl was missing), so without this flag the
+        # Windows ExternalProject configure step fails on runners that have no libpsl.
+        CMAKE_ARGS -DCURL_USE_LIBPSL:BOOL=OFF
+        # Do not import a host MinGW Zstd package into the MSVC build.
+        CMAKE_ARGS -DCURL_ZSTD:STRING=OFF
+        CMAKE_ARGS -DUSE_LIBIDN2:BOOL=OFF
+        CMAKE_ARGS -DUSE_NGHTTP2:BOOL=OFF
         BUILD_COMMAND
             COMMAND "${CMAKE_COMMAND}" --build . --config "${TD_CONFIG_NAME}"
         INSTALL_COMMAND
@@ -1232,10 +1407,6 @@ if(${TD_WINDOWS})
         VERBATIM
     )
 else()
-    find_program(_EXT_CURL_PATCH_EXECUTABLE NAMES patch)
-    if(NOT _EXT_CURL_PATCH_EXECUTABLE)
-        message(FATAL_ERROR "The patch utility is required to build ext_curl")
-    endif()
     string(JOIN " " _c_flags ${_c_flags_list})
     set(_ext_curl_configure_env
         "CFLAGS=${_c_flags}"
@@ -1259,21 +1430,19 @@ else()
     else()
         set(_ext_curl_prepare_ssl_include "")
     endif()
-    # URL https://github.com/curl/curl/releases/download/curl-8_11_1/curl-8.11.1.tar.gz
-    # URL_HASH SHA256=a889ac9dbba3644271bd9d1302b5c22a088893719b72be3487bc3d401e5c4e80
+    # URL https://github.com/curl/curl/releases/download/curl-8_23_0/curl-8.23.0.tar.gz
+    # URL_HASH SHA256=e3de77cfa6367083c776a26647fc9f633b538c06c3baa73d931a252ac8f72b49
     get_from_local_if_exists(
-        "https://github.com/curl/curl/releases/download/curl-8_11_1/curl-8.11.1.tar.gz"
-        "curl-8.11.1.tar.gz"
+        "https://github.com/curl/curl/releases/download/curl-8_23_0/curl-8.23.0.tar.gz"
+        "curl-8.23.0.tar.gz"
     )
     ExternalProject_Add(ext_curl
         URL ${_url}
-        URL_HASH SHA256=a889ac9dbba3644271bd9d1302b5c22a088893719b72be3487bc3d401e5c4e80
+        URL_HASH SHA256=e3de77cfa6367083c776a26647fc9f633b538c06c3baa73d931a252ac8f72b49
         # GIT_SHALLOW TRUE
         DEPENDS ext_ssl
         PREFIX "${_base}"
         BUILD_IN_SOURCE TRUE
-        PATCH_COMMAND
-            COMMAND sh -c "grep -q sendbuf_payload lib/ws.h && grep -q 'buffer + ws->sendbuf_payload' lib/ws.c || '${_EXT_CURL_PATCH_EXECUTABLE}' -p1 -i '${TD_SOURCE_DIR}/cmake/curl-8.11.1-websocket-send.patch'"
         CMAKE_ARGS -DCMAKE_BUILD_TYPE:STRING=${TD_CONFIG_NAME}
         CMAKE_ARGS -DCMAKE_INSTALL_PREFIX:STRING=${_ins}
         CONFIGURE_COMMAND
@@ -1283,7 +1452,7 @@ else()
                     --enable-websockets --enable-shared=no --disable-ldap
                     --disable-ldaps --without-brotli --without-zstd
                     --without-libidn2 --without-nghttp2 --without-libpsl
-                    --without-librtmp --without-libgsasl #--enable-debug
+                    --without-libgsasl #--enable-debug
                     # --without-libgsasl: prevent curl's configure from auto-detecting a
                     # system libgsasl-dev and baking an undeclared dependency into
                     # libcurl.a (would break final link with undefined gsasl_* refs).
@@ -1824,6 +1993,16 @@ INIT_EXT(ext_libs3
 string(JOIN " " _ssl_libs ${ext_ssl_libs})
 set(_libs3_extra_args "")
 set(_libs3_depends ext_libxml2 ext_curl ext_zlib)
+if(NOT TD_WINDOWS)
+    # libs3 only links OpenSSL on its Linux branch.  Its Windows build uses the
+    # bundled crypto (src/mingw_functions.c) and reads none of the OPENSSL_*
+    # variables, so do not hand it ext_ssl_* there: on community Windows those
+    # are unset on purpose.
+    list(APPEND _libs3_extra_args
+        "-DOPENSSL_INCLUDE:STRING=${ext_ssl_inc_dir}"
+        "-DOPENSSL_LIBS:STRING=${ext_ssl_lib_ssl}"
+        "-DCRYPTO_LIBS:STRING=${ext_ssl_lib_crypto}")
+endif()
 if(TD_WINDOWS)
     list(APPEND _libs3_extra_args "-DCMAKE_C_FLAGS:STRING=/DWIN32_LEAN_AND_MEAN /DLIBXML_STATIC /DCURL_STATICLIB")
     list(APPEND _libs3_extra_args "-DPTHREAD_INCLUDE:STRING=${ext_pthread_inc_dir}")
@@ -1853,9 +2032,6 @@ ExternalProject_Add(ext_libs3
     CMAKE_ARGS ${_libs3_extra_args}
     CMAKE_ARGS -DCURL_INCLUDE:STRING=${ext_curl_inc_dir}
     CMAKE_ARGS -DCURL_LIBS:STRING=${ext_curl_libs}
-    CMAKE_ARGS -DOPENSSL_INCLUDE:STRING=${ext_ssl_inc_dir}
-    CMAKE_ARGS -DOPENSSL_LIBS:STRING=${ext_ssl_lib_ssl}
-    CMAKE_ARGS -DCRYPTO_LIBS:STRING=${ext_ssl_lib_crypto}
     CMAKE_ARGS -DLIBXML2_INCLUDE:STRING=${ext_libxml2_inc_dir}
     CMAKE_ARGS -DLIBXML2_LIBS:STRING=${ext_libxml2_libs}
     CMAKE_ARGS -DZLIB_INCLUDE:STRING=${ext_zlib_inc_dir}
@@ -2855,6 +3031,12 @@ if(TD_ENTERPRISE)   # { ext connector client libraries
         set(_oracle_windows_basic_hash "")
         set(_oracle_windows_odbc_url "")
         set(_oracle_windows_odbc_hash "")
+        # SQL*Plus travels with the client only for the FQ test harness: the
+        # 11g server runs in a Linux container (no Windows 11.2.0.4 media
+        # exists) and the harness executes its admin SQL locally.  Small public
+        # package, fetched even when the client itself comes from the mirror.
+        set(_oracle_windows_sqlplus_url "")
+        set(_oracle_windows_sqlplus_hash "")
         if(TD_WINDOWS)
             if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$")
                 set(_oracle_artifact "oracle-instantclient-23.26.4.0.0-windows-amd64.zip")
@@ -2871,6 +3053,10 @@ if(TD_ENTERPRISE)   # { ext connector client libraries
                     "https://download.oracle.com/otn_software/nt/instantclient/2326400/instantclient-odbc-windows.x64-23.26.4.0.0.zip")
                 set(_oracle_windows_odbc_hash
                     "621ed172606c2c1e6af9b5d13f0567e536d0960ea47aadbef8208a0e86d81548")
+                set(_oracle_windows_sqlplus_url
+                    "https://download.oracle.com/otn_software/nt/instantclient/2326400/instantclient-sqlplus-windows.x64-23.26.4.0.0.zip")
+                set(_oracle_windows_sqlplus_hash
+                    "e3600a5a56cf174232731f0874cf9f9cb4a6b0334a68fae9b585dc40ab244b05")
             elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
                 # Oracle publishes no ARM64 Windows Instant Client; leaving the
                 # artifact empty makes the resolution below skip the driver
@@ -2890,6 +3076,9 @@ if(TD_ENTERPRISE)   # { ext connector client libraries
                     "b3ed09bb03fb423857bd1a91a3a87d0a012c40025dba7d1c5ab060d7a57cc864")
             elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
                 set(_oracle_artifact "oracle-instantclient-23.26.0.0.0-arm64.tar.gz")
+                # Published from the ARM64 client validated in the 1101 release.
+                set(_oracle_artifact_hash
+                    "c50d3db1894870038d598b1e7e62e708e6ac2e4cdb0a9e7e4cf88f88d2b16b09")
             endif()
         endif()
 
@@ -2974,10 +3163,13 @@ if(TD_ENTERPRISE)   # { ext connector client libraries
                         -Dwork_dir=${_oracle_src_dir}
                         -Dmirror_url=${_oracle_mirror_url}
                         -Dmirror_sha256=${_oracle_sha256}
+                        -Dartifact_name=${_oracle_artifact}
                         -Dbasic_url=${_oracle_windows_basic_url}
                         -Dbasic_sha256=${_oracle_windows_basic_hash}
                         -Dodbc_url=${_oracle_windows_odbc_url}
                         -Dodbc_sha256=${_oracle_windows_odbc_hash}
+                        -Dsqlplus_url=${_oracle_windows_sqlplus_url}
+                        -Dsqlplus_sha256=${_oracle_windows_sqlplus_hash}
                         -P "${CMAKE_CURRENT_LIST_DIR}/download_oracle_instantclient_windows.cmake"
                     CONFIGURE_COMMAND ""
                     BUILD_COMMAND ""
@@ -3024,37 +3216,84 @@ if(TD_ENTERPRISE)   # { ext connector client libraries
         # the 23ai bundle, so the mirror URL is the default and the pinned hash
         # is the only thing a build trusts.  EXT_ORACLE_19C_ARTIFACT /
         # _SHA256 override both for a different mirror.
-        set(_oracle19c_artifact "oracle-instantclient-19.28.0.0.0-amd64.tar.gz")
-        set(_oracle19c_artifact_hash
-            "18101d308ca33aeeedd0c40d9b0ff6fb2f887ea5d12b273f23ead51629c61a8a")
+        set(_oracle19c_artifact "")
+        set(_oracle19c_artifact_hash "")
+        if(TD_WINDOWS)
+            # Windows publishes the same Basic + ODBC packages; the merged
+            # mirror artifact keeps the Linux naming with -windows-amd64.
+            # Oracle offers no anonymous direct URL for 19c, so the artifact
+            # comes from the dependency mirror; EXT_ORACLE_19C_ARTIFACT_SHA256
+            # pins a hash when the publisher provides one.
+            set(_oracle19c_artifact "oracle-instantclient-19.28.0.0.0-windows-amd64.zip")
+            set(_oracle19c_artifact_hash "")
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+            set(_oracle19c_artifact "oracle-instantclient-19.28.0.0.0-amd64.tar.gz")
+            set(_oracle19c_artifact_hash
+                "18101d308ca33aeeedd0c40d9b0ff6fb2f887ea5d12b273f23ead51629c61a8a")
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+            set(_oracle19c_artifact "oracle-instantclient-19.28.0.0.0-arm64.tar.gz")
+            set(_oracle19c_artifact_hash
+                "6bc83967b00622ec82662c5000ceccfc43343526c0190be975c984aed6edb9a6")
+        endif()
         set(EXT_ORACLE_19C_ARTIFACT "" CACHE STRING
             "URL of the 19c Instant Client bundle (Basic + ODBC)")
         set(EXT_ORACLE_19C_ARTIFACT_SHA256 "" CACHE STRING
             "SHA256 of the 19c Instant Client bundle")
         set(_oracle19c_url "${EXT_ORACLE_19C_ARTIFACT}")
         set(_oracle19c_sha "${EXT_ORACLE_19C_ARTIFACT_SHA256}")
-        if("z${_oracle19c_url}" STREQUAL "z" AND NOT ("z${LOCAL_URL}" STREQUAL "z"))
+        if("z${_oracle19c_url}" STREQUAL "z" AND NOT "z${LOCAL_URL}" STREQUAL ""
+           AND NOT "z${_oracle19c_artifact}" STREQUAL "z")
             set(_oracle19c_url "${LOCAL_URL}/${_oracle19c_artifact}")
             set(_oracle19c_sha "${_oracle19c_artifact_hash}")
         endif()
-        if(NOT TD_WINDOWS AND NOT TD_DARWIN
+        if(NOT TD_DARWIN
            AND NOT "z${_oracle19c_url}" STREQUAL "z"
-           AND NOT "z${_oracle19c_sha}" STREQUAL "z")
+           AND (NOT "z${_oracle19c_sha}" STREQUAL "z" OR TD_WINDOWS))
             INIT_DIRS(ext_oracle_19c ${TD_EXTERNALS_BASE_DIR})
-            ExternalProject_Add(ext_oracle_19c
-                URL "${_oracle19c_url}"
-                URL_HASH SHA256=${_oracle19c_sha}
-                PREFIX "${_base}"
-                CONFIGURE_COMMAND ""
-                BUILD_COMMAND ""
-                INSTALL_COMMAND
-                    COMMAND ${CMAKE_COMMAND}
-                        -Dsrc=<SOURCE_DIR>
-                        -Ddst=${_ins}/lib
-                        -P "${CMAKE_CURRENT_LIST_DIR}/install_oracle_instantclient.cmake"
-                EXCLUDE_FROM_ALL TRUE
-                VERBATIM
-            )
+            if(TD_WINDOWS)
+                set(_oracle19c_src_dir "${_base}/src/ext_oracle_19c")
+                ExternalProject_Add(ext_oracle_19c
+                    PREFIX "${_base}"
+                    SOURCE_DIR "${_oracle19c_src_dir}"
+                    DOWNLOAD_COMMAND ${CMAKE_COMMAND}
+                        -Dwork_dir=${_oracle19c_src_dir}
+                        -Dmirror_url=${_oracle19c_url}
+                        -Dmirror_sha256=${_oracle19c_sha}
+                        -Dartifact_name=${_oracle19c_artifact}
+                        -Dbasic_url=
+                        -Dbasic_sha256=
+                        -Dodbc_url=
+                        -Dodbc_sha256=
+                        -Dsqlplus_url=https://download.oracle.com/otn_software/nt/instantclient/1928000/instantclient-sqlplus-windows.x64-19.28.0.0.0dbru.zip
+                        -Dsqlplus_sha256=db93e57711219f6eeffa66a4c9267879a741f3005f97a9eb8ababdaa2ba6b295
+                        -P "${CMAKE_CURRENT_LIST_DIR}/download_oracle_instantclient_windows.cmake"
+                    CONFIGURE_COMMAND ""
+                    BUILD_COMMAND ""
+                    INSTALL_COMMAND
+                        COMMAND ${CMAKE_COMMAND}
+                            -Dsrc=${_oracle19c_src_dir}
+                            -Ddst=${_ins}/lib
+                            -Dallow_missing=ON
+                            -P "${CMAKE_CURRENT_LIST_DIR}/install_oracle_instantclient.cmake"
+                    EXCLUDE_FROM_ALL TRUE
+                    VERBATIM
+                )
+            else()
+                ExternalProject_Add(ext_oracle_19c
+                    URL "${_oracle19c_url}"
+                    URL_HASH SHA256=${_oracle19c_sha}
+                    PREFIX "${_base}"
+                    CONFIGURE_COMMAND ""
+                    BUILD_COMMAND ""
+                    INSTALL_COMMAND
+                        COMMAND ${CMAKE_COMMAND}
+                            -Dsrc=<SOURCE_DIR>
+                            -Ddst=${_ins}/lib
+                            -P "${CMAKE_CURRENT_LIST_DIR}/install_oracle_instantclient.cmake"
+                    EXCLUDE_FROM_ALL TRUE
+                    VERBATIM
+                )
+            endif()
             add_dependencies(build_externals ext_oracle_19c)
             set(EXT_ORACLE_19C_SO_SRCPATH "${_ins}/lib" CACHE INTERNAL "")
         elseif(INSTALL_FQ_RUNTIME_LIBS)

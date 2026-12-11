@@ -89,7 +89,11 @@ typedef struct STsdbReaderInfo {
   SVersionRange verRange;
   int16_t       order;
   bool          cacheSttStatis;
-  bool          lastOnlyScan;
+  ELastScanType lastScanType;
+  bool          allowLastScanTail;
+  // Reader-owned copies, replaced on policy reset and destroyed on close.
+  SArray*       pFilterInputColIds;
+  SArray*       pLastInputColIds;
   int32_t       blockRowLimit;
 } STsdbReaderInfo;
 
@@ -165,6 +169,8 @@ typedef struct SResultBlockInfo {
 typedef struct SReadCostSummary {
   int64_t               numOfBlocks;
   double                blockLoadTime;
+  // Successful full-block, key or new-column load phases, excluding no-ops.
+  // A phase can issue multiple file reads.
   int64_t               fileLoadCalls;
   double                fileLoadElapsed;
   int64_t               nextCalls;
@@ -219,13 +225,15 @@ typedef struct SBlockLoadSuppInfo {
   SColumnDataAgg      tsColAgg;
   int16_t*            colId;
   int16_t*            slotId;
-  char**              buildBuf;  // build string tmp buffer, todo remove it later after all string format being updated.
+  bool*               colHasSma;  // block SMA enabled per requested column, parallel to colId
+  char**              buildBuf;   // build string tmp buffer, todo remove it later after all string format being updated.
   int32_t             numOfCols;
   int32_t             numOfPks;
   SColumnInfo         pk;
   int32_t             pkSrcSlot;
   int32_t             pkDstSlot;
-  bool                smaValid;  // the sma on all queried columns are activated
+  bool                smaValid;      // the sma on all queried columns are activated
+  bool                smaOnAnyCol;   // block SMA is activated on at least one queried column
   ETsdReaderBlockSmaMode blockSmaMode;
 
   void* args;
@@ -241,6 +249,7 @@ typedef struct SSttBlockReader {
   SMergeTree    mergeTree;
   SRowKey       currentKey;
   int32_t       numOfPks;
+  int32_t       pkBytes;  // schema bytes of the pk column, capacity of the pk buffers in currentKey
 } SSttBlockReader;
 
 typedef struct SFilesetIter {
@@ -332,9 +341,23 @@ typedef struct SBrinTimeSummary {
   int32_t                numEntries;
 } SBrinTimeSummary;
 
+// Valid only for the current reader/file/block; clear invalidates all views.
+typedef struct SLastScanBlock {
+  bool             active;
+  bool             columnsLoaded;
+  SDataFileReader*  pFileReader;
+  SBrinRecord      record;
+  SDiskDataHdr     header;
+  int32_t          lo;
+  int32_t          hi;
+  SSDataBlock*     pFilterBlock;
+  int32_t*         pRowMap;
+} SLastScanBlock;
+
 struct STsdbReader {
   STsdb*              pTsdb;
   STsdbReaderInfo     info;
+  SLastScanBlock      lastScan;
   TdThreadMutex       readerMutex;
   EReaderStatus       flag;
   int32_t             code;
@@ -442,6 +465,16 @@ bool    isCleanSttBlock(SArray* pTimewindowList, const STimeWindow* pQueryWindow
 bool overlapWithDelSkyline(STableBlockScanInfo* pBlockScanInfo, const SBrinRecord* pRecord, int32_t order);
 int32_t pkCompEx(SRowKey* p1, SRowKey* p2);
 int32_t initRowKey(SRowKey* pKey, int64_t ts, int32_t numOfPks, int32_t type, int32_t len, bool asc);
+
+// validators / helpers exposed for security hardening and unit tests
+int32_t tsdbCheckPkDataLen(int32_t nData, int32_t pkBytes);
+int32_t tsdbCacheCalcCopyBytes(int8_t type, int32_t dstBytes, int32_t nData, int32_t* pCopyBytes);
+int32_t tsdbGetBucketIndex(int32_t startRow, int32_t bucketRange, int32_t numOfRows, int32_t numOfBucket);
+int32_t tsdbCopyNumericCols(const SColData* pData, SFileBlockDumpInfo* pDumpInfo, SColumnInfoData* pColData,
+                            int32_t dumpedRows, bool asc);
+int32_t tsdbRowGetPrimaryKeyDeepCopy(SRow* pRow, SRowKey* pKey, int32_t pkBytes);
+int32_t tsdbBlockDataGetPrimaryKeyDeepCopy(SBlockData* pBlock, int32_t irow, int32_t slotId, SRowKey* pKey,
+                                           int32_t pkBytes);
 void    clearRowKey(SRowKey* pKey);
 
 bool    shouldFreePkBuf(SBlockLoadSuppInfo* pSupp);

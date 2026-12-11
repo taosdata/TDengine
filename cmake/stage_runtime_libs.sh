@@ -235,6 +235,7 @@ copy_ldd() {
   if [ -n "${STAGE_RUNTIME_EXTRA_LIB_DIR:-}" ] && [ -d "${STAGE_RUNTIME_EXTRA_LIB_DIR}" ]; then
     ldd_search_path="${ldd_search_path}:$(cd "${STAGE_RUNTIME_EXTRA_LIB_DIR}" && pwd)"
   fi
+  ldd_search_path="${ldd_search_path}${FQ_RUNTIME_SEARCH_PATH:+:${FQ_RUNTIME_SEARCH_PATH}}"
   ldd_search_path="${ldd_search_path}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
   while [ ${#queue[@]} -gt 0 ]; do
     cur="${queue[0]}"

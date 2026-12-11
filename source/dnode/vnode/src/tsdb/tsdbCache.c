@@ -131,10 +131,10 @@ typedef struct {
 
 static void tsdbGetRocksPath(STsdb *pTsdb, char *path) {
   SVnode *pVnode = pTsdb->pVnode;
-  vnodeGetPrimaryPath(pVnode, false, path, TSDB_FILENAME_LEN);
+  vnodeGetPrimaryPath(pVnode, false, path, TSDB_PATH_LEN);
 
   int32_t offset = strlen(path);
-  snprintf(path + offset, TSDB_FILENAME_LEN - offset - 1, "%s%s%scache.rdb", TD_DIRSEP, pTsdb->name, TD_DIRSEP);
+  snprintf(path + offset, TSDB_PATH_LEN - offset - 1, "%s%s%scache.rdb", TD_DIRSEP, pTsdb->name, TD_DIRSEP);
 }
 
 static const char *myCmpName(void *state) {
@@ -295,7 +295,7 @@ static int32_t tsdbOpenRocksCache(STsdb *pTsdb) {
   }
 
   char *err = NULL;
-  char  cachePath[TSDB_FILENAME_LEN] = {0};
+  char  cachePath[TSDB_PATH_LEN] = {0};
   tsdbGetRocksPath(pTsdb, cachePath);
 
   rocksdb_t *db = rocksdb_open(options, cachePath, &err);
@@ -479,7 +479,12 @@ typedef struct {
   } colVal;
 } SLastColV0;
 
-static int32_t tsdbCacheDeserializeV0(char const *value, SLastCol *pLastCol) {
+// Returns the number of bytes consumed, or -1 when the value is malformed (too short for the
+// fixed header or the declared variable-length payload).
+static int64_t tsdbCacheDeserializeV0(char const *value, size_t size, SLastCol *pLastCol) {
+  if (size < sizeof(SLastColV0)) {
+    return -1;
+  }
   SLastColV0 *pLastColV0 = (SLastColV0 *)value;
 
   pLastCol->rowKey.ts = pLastColV0->ts;
@@ -497,11 +502,13 @@ static int32_t tsdbCacheDeserializeV0(char const *value, SLastCol *pLastCol) {
     if (pLastCol->colVal.value.nData > 0) {
       pLastCol->colVal.value.pData = (uint8_t *)(&pLastColV0[1]);
     }
-    return sizeof(SLastColV0) + pLastColV0->colVal.value.nData;
+    if ((uint64_t)pLastColV0->colVal.value.nData > size - sizeof(SLastColV0)) return -1;
+    return (int64_t)sizeof(SLastColV0) + (int64_t)pLastColV0->colVal.value.nData;
   } else if (pLastCol->colVal.value.type == TSDB_DATA_TYPE_DECIMAL) {
     pLastCol->colVal.value.nData = pLastColV0->colVal.value.nData;
+    if ((uint64_t)pLastColV0->colVal.value.nData > size - sizeof(SLastColV0)) return -1;
     pLastCol->colVal.value.pData = (uint8_t *)(&pLastColV0[1]);
-    return sizeof(SLastColV0) + pLastColV0->colVal.value.nData;
+    return (int64_t)sizeof(SLastColV0) + (int64_t)pLastColV0->colVal.value.nData;
   } else {
     pLastCol->colVal.value.val = pLastColV0->colVal.value.val;
     return sizeof(SLastColV0);
@@ -518,13 +525,17 @@ int32_t tsdbCacheDeserialize(char const *value, size_t size, SLastCol **ppLastCo
     return terrno;
   }
 
-  int32_t offset = tsdbCacheDeserializeV0(value, pLastCol);
-  if (offset == size) {
+  int64_t offset = tsdbCacheDeserializeV0(value, size, pLastCol);
+  if (offset < 0) {
+    taosMemoryFreeClear(pLastCol);
+    TAOS_RETURN(TSDB_CODE_INVALID_DATA_FMT);
+  }
+  if ((uint64_t)offset == size) {
     // version 0
     *ppLastCol = pLastCol;
 
     TAOS_RETURN(TSDB_CODE_SUCCESS);
-  } else if (offset > size) {
+  } else if ((uint64_t)offset > size) {
     taosMemoryFreeClear(pLastCol);
 
     TAOS_RETURN(TSDB_CODE_INVALID_DATA_FMT);
@@ -743,7 +754,7 @@ static bool tsdbKeyDeleted(TSDBKEY *key, SArray *pSkyline, int64_t *iSkyline) {
 static TSDBROW *tsdbImemGetNextRow(STbDataIter *pTbIter, SArray *pSkyline, int64_t *piSkyline) {
   int32_t code = 0;
 
-  if (tsdbTbDataIterNext(pTbIter)) {
+  while (tsdbTbDataIterNext(pTbIter)) {
     TSDBROW *pMemRow = tsdbTbDataIterGet(pTbIter);
     TSDBKEY  rowKey = TSDBROW_KEY(pMemRow);
     bool     deleted = tsdbKeyDeleted(&rowKey, pSkyline, piSkyline);
@@ -809,9 +820,54 @@ static int32_t tsdbUpdateSkm(STsdb *pTsdb, tb_uid_t suid, tb_uid_t uid, int32_t 
   return metaGetTbTSchemaEx(pTsdb->pVnode->pMeta, suid, uid, sver, &pRCache->pTSchema);
 }
 
+static int32_t tsdbCacheUpdateNoLock(STsdb *pTsdb, tb_uid_t suid, tb_uid_t uid, SArray *updCtxArray);
 static int32_t tsdbCacheUpdate(STsdb *pTsdb, tb_uid_t suid, tb_uid_t uid, SArray *updCtxArray);
 
-int32_t tsdbLoadFromImem(SMemTable *imem, int64_t suid, int64_t uid) {
+// Snapshot of the current mem table's tombstone state for one table.
+typedef struct {
+  SMemTable *mem;
+  STbData   *pTbData;
+  SDelData  *pTail;
+} SMemDelSnap;
+
+static void tsdbSnapMemDel(STsdb *pTsdb, int64_t suid, int64_t uid, SMemDelSnap *pSnap) {
+  pSnap->mem = NULL;
+  pSnap->pTbData = NULL;
+  pSnap->pTail = NULL;
+
+  (void)taosThreadMutexLock(&pTsdb->mutex);
+  pSnap->mem = pTsdb->mem;
+  // Pin the mem table while still under pTsdb->mutex so the commit thread cannot free it (and its tbdata/tombstones)
+  // once the mutex is released.  Released by tsdbSnapMemDelRelease().
+  if (pSnap->mem) {
+    (void)atomic_add_fetch_32(&pSnap->mem->nRef, 1);
+  }
+  (void)taosThreadMutexUnlock(&pTsdb->mutex);
+
+  if (pSnap->mem) {
+    pSnap->pTbData = tsdbGetTbDataFromMemTable(pSnap->mem, suid, uid);
+  }
+  if (pSnap->pTbData) {
+    taosRLockLatch(&pSnap->pTbData->lock);
+    pSnap->pTail = pSnap->pTbData->pTail;
+    taosRUnLockLatch(&pSnap->pTbData->lock);
+  }
+}
+
+static void tsdbSnapMemDelRelease(SMemDelSnap *pSnap) {
+  if (pSnap->mem) {
+    tsdbUnrefMemTable(pSnap->mem, NULL, true);
+    pSnap->mem = NULL;
+  }
+}
+
+static bool tsdbMemDelSnapEqual(const SMemDelSnap *a, const SMemDelSnap *b) {
+  return a->mem == b->mem && a->pTbData == b->pTbData && a->pTail == b->pTail;
+}
+
+// *pRetry is set when the current mem's tombstones changed while the cache rows were being computed; the caller must
+// recompute.
+static int32_t tsdbLoadFromImemOnce(SMemTable *imem, int64_t suid, int64_t uid, bool *pRetry) {
   int32_t      code = 0;
   int32_t      lino = 0;
   STsdb       *pTsdb = imem->pTsdb;
@@ -830,8 +886,22 @@ int32_t tsdbLoadFromImem(SMemTable *imem, int64_t suid, int64_t uid) {
 
   STbData *pIMem = tsdbGetTbDataFromMemTable(imem, suid, uid);
 
-  // load imem tomb data and build skyline
-  TAOS_CHECK_GOTO(loadMemTombData(&pMemDelData, NULL, pIMem, INT64_MAX), &lino, _exit);
+  // The imem rows are immutable, but a delete may race ahead of this async
+  // commit: the delete marker is appended to the current mem table while the
+  // last cache is populated here.  Load the current mem's tombstones as well,
+  // otherwise a deleted row could be cached back and returned by last_row.
+  //
+  // lruMutex must NOT be held while computing the rows: tsdbUpdateSkm() may take
+  // the meta read lock, while the drop-table path holds the meta write lock and
+  // then takes lruMutex (tsdbCacheDropTable), which would be an AB-BA deadlock.
+  // Instead snapshot the mem tombstone state here, and re-validate it under
+  // lruMutex right before publishing (see below).
+  SMemDelSnap snap = {0};
+  tsdbSnapMemDel(pTsdb, suid, uid, &snap);
+  STbData *pMem = snap.pTbData;
+
+  // load mem + imem tomb data and build skyline
+  TAOS_CHECK_GOTO(loadMemTombData(&pMemDelData, pMem, pIMem, INT64_MAX), &lino, _exit);
 
   // tsdbBuildDeleteSkyline
   size_t delSize = TARRAY_SIZE(pMemDelData);
@@ -919,7 +989,23 @@ int32_t tsdbLoadFromImem(SMemTable *imem, int64_t suid, int64_t uid) {
     pMemRow = tsdbImemGetNextRow(&tbIter, pSkyline, &iSkyline);
   }
 
-  TAOS_CHECK_GOTO(tsdbCacheUpdate(pTsdb, suid, uid, ctxArray), &lino, _exit);
+  // Publish under lruMutex.  A concurrent delete appends its tombstone to the
+  // current mem and only then calls tsdbCacheDel(), which needs lruMutex.  So if
+  // the tombstone state is unchanged here, any later delete's tsdbCacheDel() runs
+  // after this publish and marks the cached row NO_CACHE; if it changed, the
+  // delete is already visible and the rows are recomputed with it.
+  (void)taosThreadMutexLock(&pTsdb->lruMutex);
+  SMemDelSnap cur = {0};
+  tsdbSnapMemDel(pTsdb, suid, uid, &cur);
+  if (tsdbMemDelSnapEqual(&snap, &cur)) {
+    code = tsdbCacheUpdateNoLock(pTsdb, suid, uid, ctxArray);
+    lino = __LINE__;
+  } else {
+    *pRetry = true;
+  }
+  (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
+  tsdbSnapMemDelRelease(&cur);
+  TAOS_CHECK_GOTO(code, &lino, _exit);
 
 _exit:
   if (code) {
@@ -927,6 +1013,9 @@ _exit:
 
     tsdbRowClose(&iter);
   }
+
+  // snap.mem stays pinned until here since pMem/pMemDelData reference it
+  tsdbSnapMemDelRelease(&snap);
 
   taosArrayClear(ctxArray);
   // destroy any allocated resource
@@ -939,6 +1028,18 @@ _exit:
   }
 
   TAOS_RETURN(code);
+}
+
+int32_t tsdbLoadFromImem(SMemTable *imem, int64_t suid, int64_t uid) {
+  int32_t code = 0;
+  bool    retry = false;
+
+  do {
+    retry = false;
+    code = tsdbLoadFromImemOnce(imem, suid, uid, &retry);
+  } while (code == 0 && retry);
+
+  return code;
 }
 
 static int32_t tsdbCacheUpdateFromIMem(STsdb *pTsdb) {
@@ -1665,7 +1766,7 @@ _exit:
   TAOS_RETURN(code);
 }
 
-static int32_t tsdbCacheUpdate(STsdb *pTsdb, tb_uid_t suid, tb_uid_t uid, SArray *updCtxArray) {
+static int32_t tsdbCacheUpdateNoLock(STsdb *pTsdb, tb_uid_t suid, tb_uid_t uid, SArray *updCtxArray) {
   if (!updCtxArray || TARRAY_SIZE(updCtxArray) == 0) {
     TAOS_RETURN(TSDB_CODE_SUCCESS);
   }
@@ -1676,7 +1777,6 @@ static int32_t tsdbCacheUpdate(STsdb *pTsdb, tb_uid_t suid, tb_uid_t uid, SArray
   SArray    *remainCols = NULL;
   SLRUCache *pCache = pTsdb->lruCache;
 
-  (void)taosThreadMutexLock(&pTsdb->lruMutex);
   for (int i = 0; i < num_keys; ++i) {
     SLastUpdateCtx *updCtx = &((SLastUpdateCtx *)TARRAY_DATA(updCtxArray))[i];
     int8_t          lflag = updCtx->lflag;
@@ -1726,13 +1826,11 @@ static int32_t tsdbCacheUpdate(STsdb *pTsdb, tb_uid_t suid, tb_uid_t uid, SArray
     char  **errs = NULL;
     keys_list = taosMemoryCalloc(num_keys, sizeof(char *));
     if (!keys_list) {
-      (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
       return terrno;
     }
     keys_list_sizes = taosMemoryCalloc(num_keys, sizeof(size_t));
     if (!keys_list_sizes) {
       taosMemoryFree(keys_list);
-      (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
       return terrno;
     }
     for (int i = 0; i < num_keys; ++i) {
@@ -1834,13 +1932,22 @@ static int32_t tsdbCacheUpdate(STsdb *pTsdb, tb_uid_t suid, tb_uid_t uid, SArray
   }
 
 _exit:
-  (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
   taosArrayDestroy(remainCols);
 
   if (code) {
     tsdbError("tsdb/cache: vgId:%d, update failed at line %d since %s.", TD_VID(pTsdb->pVnode), __LINE__,
               tstrerror(code));
   }
+
+  TAOS_RETURN(code);
+}
+
+static int32_t tsdbCacheUpdate(STsdb *pTsdb, tb_uid_t suid, tb_uid_t uid, SArray *updCtxArray) {
+  int32_t code = 0;
+
+  (void)taosThreadMutexLock(&pTsdb->lruMutex);
+  code = tsdbCacheUpdateNoLock(pTsdb, suid, uid, updCtxArray);
+  (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
 
   TAOS_RETURN(code);
 }
@@ -3535,9 +3642,16 @@ static int32_t getNextRowFromFS(void *iter, TSDBROW **ppRow, bool *pIgnoreEarlie
           conf.files[1].exist = true;
           filesName[1] = pFileObj[1]->fname;
 
-          conf.files[2].file = *pFileObj[2]->f;
-          conf.files[2].exist = true;
-          filesName[2] = pFileObj[2]->fname;
+          // The sma file is optional: a head-only repair drops it when unreadable.
+          // This iterator only reads block data; every block-SMA read goes through
+          // tsdbDataFileReadBlockSma(), which answers "unknown" when the record
+          // references a file that is not open, so an aggregate is never silently
+          // taken from a missing file.
+          if (pFileObj[2] != NULL) {
+            conf.files[2].file = *pFileObj[2]->f;
+            conf.files[2].exist = true;
+            filesName[2] = pFileObj[2]->fname;
+          }
         }
 
         if (pFileObj[3] != NULL) {

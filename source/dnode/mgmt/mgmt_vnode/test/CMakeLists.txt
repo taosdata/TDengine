@@ -24,11 +24,8 @@ target_include_directories(
     PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
 )
-# link the whole dnode library: mgmt_vnode alone leaves dmNotifyHdl (referenced from vnode) and the
-# dnode-module symbols mgmt_dnode pulls in unresolved.
-# The test translation unit stubs dmNotifyHdl, mmReadFile and mmWriteFile. GNU ld
-# scans the defining archives before vnode/mnode, and this image's CMake has no
-# LINK_GROUP rescan.
+# The test provides its own dmNotifyHdl. Linking the management archives pulls
+# in the real definition and fails with a multiple-definition error.
 target_link_libraries(vmReplicaCfgTest PRIVATE os util common dnode)
 
 add_test(NAME vmReplicaCfgTest COMMAND vmReplicaCfgTest)

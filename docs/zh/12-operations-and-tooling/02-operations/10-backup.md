@@ -4,11 +4,11 @@ title: 数据备份和恢复
 toc_max_heading_level: 4
 ---
 
-为了防止数据丢失、误删操作，TDengine 提供全面的数据备份、恢复、容错、异地数据实时同步等功能，以保证数据存储的安全。本节简要说明备份和恢复功能。企业版增量备份基于 [数据订阅](../../06-data-subscription/index.md)；逻辑备份工具见 [taosdump](../04-tools/03-taosdump.md)。
+为了防止数据丢失、误删操作，TDengine 提供全面的数据备份、恢复、容错、异地数据实时同步等功能，以保证数据存储的安全。本节介绍备份和恢复功能。企业版增量备份基于 [数据订阅](../../06-data-subscription/index.md)；逻辑备份工具见 [taosdump](../04-tools/03-taosdump.md)。
 
-## 集群全量备份和恢复
+## 集群全量和增量备份恢复
 
-TDengine TSDB Enterprise 支持通过集群级别的全量备份和恢复，备份采用在线模式，恢复为离线模式，适用于将整个集群恢复到原集群或另一套拓扑一致的集群。
+TDengine TSDB Enterprise 支持集群级全量和增量备份恢复。备份采用在线模式，恢复为离线模式，可以将整个集群恢复到原集群或另一套 dnode 数量相同的集群。
 
 ### 创建全量备份
 
@@ -43,6 +43,24 @@ CREATE FULL BACKUP ON DNODE 1 TO '/backup' PARALLEL 4;
 
 备份成功后，会根据备份时间在备份目录下创建一个子目录作为备份链目录，例如 `/backup/20260824094003`，数据恢复时，通过备份链目录指定要恢复的数据的保存位置。
 
+### 创建增量备份
+
+每条备份链从一次全量备份开始，增量备份以同一备份链中上一轮成功的全量或增量备份为基线，备份自基线以来的数据变化。
+
+```sql
+CREATE INCREMENTAL BACKUP ON DNODE <dnode_id> TO <backup_path> [<backup_chain_id>] [WITH PASSWORD <password>] [PARALLEL <n>];
+```
+
+`backup_path` 是备份链所在目录的父目录，一般与创建全量备份时使用的 `backup_path` 相同。`backup_chain_id` 用于指定目标备份链，省略时，使用 `backup_path` 目录下 ID 最大的备份链。如果全量备份使用了密码，后续增量备份必须使用相同的密码，如果全量备份未加密，后续增量备份也不能加密。
+
+例如，向链 `20260824094003` 添加一次加密增量备份：
+
+```sql
+CREATE INCREMENTAL BACKUP ON DNODE 1 TO '/backup' 20260824094003 WITH PASSWORD 'Abcd1234' PARALLEL 4;
+```
+
+创建增量备份前，系统会对上一轮备份的集群 ID、dnode 集合、vgroup 及其副本所在 dnode 集合等进行检查，如有变化，则无法进行增量备份。此时，可重新创建全量备份。
+
 ### 查看备份状态
 
 使用 `SHOW BACKUPS` 查看备份任务和历史备份记录：
@@ -53,15 +71,14 @@ SHOW BACKUPS;
 
 例如：
 
-```shell
-taos> show backups;
+```sql
+taos> SHOW backups;
        id       |  status   |     chain      | database | full | encrypted |    size    | vgroups |       start_time        |       update_time       |
 =======================================================================================================================================================
  20260824094003 | succeeded | 20260824094003 | *        |    1 |         1 |  136760311 |   4/4   | 2026-08-24 09:40:03.324 | 2026-08-24 09:42:50.061 |
  20260819153410 | succeeded | 20260819153410 | *        |    1 |         0 |      11592 |   0/0   | 2026-08-19 15:34:10.340 | 2026-08-19 15:34:20.007 |
  20260819153420 | cancelled | 20260819153420 | *        |    1 |         0 |          0 |   0/0   | 2026-08-19 15:34:20.498 | 2026-08-19 15:34:20.498 |
-Query OK, 3 row(s) in set (0.007715s)
-
+Query OK, 3 row(s) in set
 ```
 
 各列含义为：
@@ -102,14 +119,15 @@ KILL BACKUP 20260824094003
 数据恢复在操作系统的终端命令行中执行，命令语法为：
 
 ```shell
-taosd --restore <backup_chain_path> [--password <password>] [--verify=0|1|2] [--parallel <n>] [--verbose]
+taosd --restore <backup_chain_path> [--last-backup <backup_id>] [--password <password>] [--verify=0|1|2] [--parallel <n>] [--verbose]
 ```
 
 其中：
 
 - `backup_chain_path` 是指备份时创建的备份链目录（由于存储设备挂载路径不同，备份和恢复时的备份链路径可能不完全相同）。
+- `last-backup` 指定恢复到的备份 ID；省略时恢复到链中最后一次备份。指定的备份必须存在，恢复会按顺序应用全量备份及截至该 ID 的所有增量备份。
 - `password` 是用于备份数据的密码，仅在备份数据被加密时才需要提供。
-- `verify` 参数指定数据恢复前是否校验备份数据的完整性，默认为 `1` 表示校验；如确定备份数据完整，则可使用 `0` 跳过校验以节约恢复时间；指定为 `2` 则只校验数据的完整性，不执行恢复。
+- `verify` 参数指定数据恢复前是否校验备份数据的完整性，默认为 `1` 表示进行校验；如确定备份数据完整，则可使用 `0` 跳过校验以节约恢复时间；指定为 `2` 则只校验数据的完整性，不执行恢复。
 - `parallel` 参数指定恢复时并发处理的 vnode 数量，默认值为 `1`（即串行恢复），取值必须大于等于 `1`。当 vnode 数量较多时，适当增大该值可显著缩短校验和恢复时间。
 - 因恢复过程中涉及到用户交互操作，故默认情况下，恢复时仅输出与恢复密切相关的日志，如出现错误，可使用 `verbose` 参数重新执行恢复操作以输出更多诊断信息。
 
@@ -127,23 +145,29 @@ taosd --restore <backup_chain_path> [--password <password>] [--verify=0|1|2] [--
 taosd --restore /backup/20260824094003 --password Abcd1234
 ```
 
+使用下面的命令，可恢复到指定的增量备份点：
+
+```shell
+taosd --restore /backup/20260824094003 --last-backup 20260825120000 --password Abcd1234
+```
+
 下面是数据恢复的具体步骤：
 
-**第 1 步：** 准备好目标集群所有 dnode 的软硬件环境，目标集群的 dnode 数量必须与原集群相同。
-**第 2 步：** 启动所有 dnode，并使用 `create dnode` 命令将所有 dnode 加入集群。
-**第 3 步：** 停止所有 dnode。
-**第 4 步：** 在所有 dnode 上分别执行数据恢复（本步操作可在多个 dnode 上并行以减少总体恢复时间）。
+- **第 1 步：** 准备好目标集群所有 dnode 的软硬件环境，目标集群的 dnode 数量必须与原集群相同。
+- **第 2 步：** 启动所有 dnode，并使用 `create dnode` 命令将所有 dnode 加入集群。
+- **第 3 步：** 停止所有 dnode。
+- **第 4 步：** 在所有 dnode 上分别执行数据恢复（本步操作可在多个 dnode 上并行以减少总体恢复时间）。
 
-- **第 4.1 步：** 根据实际情况，使用合适的参数执行前面介绍的数据恢复命令启动数据恢复。
-- **第 4.2 步：** taosd 校验备份数据的完整性，校验失败则跳过后续步骤直接失败。
-- **第 4.3 步：** taosd 检查版本兼容性。建议使用与备份时相同的 taosd 版本执行数据恢复，如果版本号不一致，会询问用户是否继续恢复，用户必须输入**全部大写**的 `YES` 才能继续，其它任何输入都会退出恢复。
-- **第 4.4 步：** taosd 提示用户 dnode 上现有数据将被删除且无法回滚。用户必须输入**全部大写**的 `YES` 才能继续，其它任何输入都会退出恢复。
-- **第 4.5 步：** taosd 执行数据恢复，过程中会输出进度信息，取决于数据量，此步骤花费的时间可能较长，请耐心等待。
-- **第 4.6 步：** 数据恢复完成，taosd 输出“restore completed successfully”。
+  - **第 4.1 步：** 根据实际情况，使用合适的参数执行前面介绍的数据恢复命令启动数据恢复。
+  - **第 4.2 步：** taosd 根据 `verify` 选项校验备份数据的完整性，校验失败则跳过后续步骤直接失败。
+  - **第 4.3 步：** taosd 检查版本兼容性。建议使用与备份时相同的 taosd 版本执行数据恢复，如果版本号不一致，会询问用户是否继续恢复，用户必须输入**全部大写**的 `YES` 才能继续，其它任何输入都会退出恢复。
+  - **第 4.4 步：** taosd 提示用户 dnode 上现有数据将被删除且无法回滚。用户必须输入**全部大写**的 `YES` 才能继续，其它任何输入都会退出恢复。
+  - **第 4.5 步：** taosd 执行数据恢复，过程中会输出进度信息，取决于数据量，此步骤花费的时间可能较长，请耐心等待。
+  - **第 4.6 步：** 数据恢复完成，taosd 输出“restore completed successfully”。
 
-**第 5 步：** 启动所有 dnode，检查集群状态和数据是否正常。
-**第 6 步：** 根据实际情况，手工恢复 anode、bnode、qnode、xnode。
-**第 7 步：** 集群恢复完成，接入其它应用，正常使用。
+- **第 5 步：** 启动所有 dnode，检查集群状态和数据是否正常。
+- **第 6 步：** 根据实际情况，手工恢复 anode、bnode、qnode、xnode。
+- **第 7 步：** 集群恢复完成，接入其它应用，正常使用。
 
 ## 基于 taosdump 进行数据备份恢复
 
@@ -313,6 +337,62 @@ taosExplorer 服务页面中，进入“系统管理 - 备份”页面，在“�
 
 如果布局标记和显式 `layout` 都不存在，`taosx` 会执行历史兼容探测，并记录 `backup layout marker is missing; using legacy layout detection` warning。仅在这种情况下，如果任务目录直属位置和历史 `-1` 子目录中同时存在备份文件，恢复程序才会报告目录布局冲突。请先核对两处文件并将完整备份链整理到独立的恢复目录；同名文件内容不一致时不要直接覆盖。
 
+## 使用 taosX 备份和恢复指定表
+
+除了整库、超级表粒度的备份外，还可以使用 taosX 命令行按 **表名清单** 备份数据库中的部分子表或普通表，并将生成的备份文件恢复到其他集群。taosX 命令行及 DSN 的通用说明见 [taosX 参考手册](../03-components/06-taosx.md)。
+
+### 备份指定表
+
+使用 `taosx run` 命令，在源 DSN 中通过 `tables` 参数指定要备份的表：
+
+```shell
+taosx run \
+  -f 'taos://root:taosdata@localhost:6030/db01?tables=d0,d1,table1' \
+  -t 'local:/tmp/dump/' \
+  -v
+```
+
+`tables` 参数取值为逗号分隔的表名清单，清单中的表可以是 **子表** 或 **普通表**，但不能包含超级表（按超级表备份请使用 `stables` 参数）。除直接内联表名外，还可以使用 `@文件路径` 的形式从清单文件读取表名（文件内每行一个表名），二者可以混用：
+
+```shell
+taosx run \
+  -f 'taos://root:taosdata@localhost:6030/db01?tables=@/home/taos/tblist.txt,d0' \
+  -t 'local:/tmp/dump/' \
+  -v
+```
+
+**说明**
+
+1. 若清单中包含子表，备份会自动包含其父超级表的建表语句，恢复时会先创建超级表，再创建子表；父超级表下的其它子表不会被备份。
+2. `tables` 与 `stables`、`select` 参数同时指定时，按 `stables` > `tables` > `select` 的优先级生效，低优先级参数被忽略，`taosx` 日志中会输出相应警告。
+3. 清单文件每行一个表名。空行（含纯空白行）会被忽略，重复表名只保留第一次出现（`taosx` 日志会输出 `duplicate_or_trim_empty_table_names` 计数）。非空行的首尾空白不会被去除，` t1 ` 这类行会作为带空白的表名查询并报错；以 `#` 开头的行不是注释，会作为表名处理并报错。文件必须为 UTF-8 编码，请确保清单文件内容干净。
+4. `@文件路径` 中的相对路径以执行 `taosx` 命令时的目录（进程工作目录）为基准，建议使用绝对路径。
+5. `tables` 参数可与 `start`、`end`（仅备份时间范围内的数据）、`schema_only`（仅备份表结构）、`workers`（任务并发数，也可写作别名 `concurrency`）等参数组合使用。例如，仅备份指定表中 2025-09-02 一天的数据：
+
+   ```shell
+   taosx run \
+     -f 'taos://root:taosdata@localhost:6030/db01?tables=d0,d1&start=2025-09-02T00:00:00Z&end=2025-09-03T00:00:00Z' \
+     -t 'local:/tmp/dump/' \
+     -v
+   ```
+
+6. 备份场景请使用纯表名：`tables` 参数按 `information_schema.ins_tables.table_name` 精确匹配，不支持 [taosX 参考手册](../03-components/06-taosx.md) 中同步任务的 `{stable}.{table}` 写法；若写成 `meters.d0`，会被当作字面表名并报表不存在错误（`table 'meters.d0' not exists in database '<db>'`）。
+
+备份完成后，备份目录下会生成 `schema.meta` 元数据文件和 `.z` 数据文件。
+
+### 恢复指定表的备份
+
+恢复命令与 [使用 taosx 命令行进行异地恢复](#使用-taosx-命令行进行异地恢复) 中的恢复命令相同，但指定表备份目录只包含 `schema.meta` 元数据文件和 `.z` 数据文件，不涉及 `.taosx-backup-layout` 布局标记和 `.mz` 增量文件，无需执行上文恢复流程中处理这两类文件的步骤。将备份目录复制到目标集群后直接执行恢复即可：
+
+```shell
+taosx run \
+  -f 'local:/tmp/dump?to=now&watch=false' \
+  -t 'taos:///db01' \
+  -v
+```
+
+恢复完成后，检查 `taosx` 日志中的实际处理文件数和数据行数，并在目标集群执行查询核对恢复结果。
+
 ## 常见错误排查
 
 ### 端口访问异常
@@ -366,6 +446,5 @@ Caused by:
 修改数据 WAL 配置：
 
 ```sql
-alter
-database test wal_retention_period 3600;
+ALTER DATABASE test wal_retention_period 3600;
 ```

@@ -4,9 +4,9 @@ title: Data Backup and Restoration
 
 You can back up the data in your TDengine cluster and restore it in the event that data is lost or damaged.
 
-## Full Cluster Backup and Restoration
+## Full and Incremental Cluster Backup and Restoration
 
-TDengine TSDB Enterprise supports full backup and restoration at the cluster level. Backups are performed online, while restoration is performed offline. This feature is suitable for restoring an entire cluster to the original cluster or to another cluster with the same topology.
+TDengine TSDB Enterprise supports full and incremental backup and restoration at the cluster level. Backups are performed online, while restoration is performed offline. You can restore the entire cluster to the original cluster or to another cluster with the same number of dnodes.
 
 ### Create a Full Backup
 
@@ -41,6 +41,24 @@ CREATE FULL BACKUP ON DNODE 1 TO '/backup' PARALLEL 4;
 
 After the backup succeeds, a subdirectory is created under the backup directory based on the backup time. This subdirectory is the backup chain directory, such as `/backup/20260824094003`. Specify this backup chain directory when restoring data.
 
+### Create an Incremental Backup
+
+Each backup chain starts with a full backup. An incremental backup uses the previous successful full or incremental backup in the same chain as its baseline and backs up data changes since that baseline.
+
+```sql
+CREATE INCREMENTAL BACKUP ON DNODE <dnode_id> TO <backup_path> [<backup_chain_id>] [WITH PASSWORD <password>] [PARALLEL <n>];
+```
+
+`backup_path` is the parent directory of the backup chain directory and is usually the same as the `backup_path` used for the full backup. `backup_chain_id` specifies the target backup chain. If omitted, the chain with the largest ID in `backup_path` is used. If the full backup is encrypted, subsequent incremental backups must use the same password. If the full backup is not encrypted, subsequent incremental backups cannot be encrypted either.
+
+For example, the following command adds an encrypted incremental backup to chain `20260824094003`:
+
+```sql
+CREATE INCREMENTAL BACKUP ON DNODE 1 TO '/backup' 20260824094003 WITH PASSWORD 'Abcd1234' PARALLEL 4;
+```
+
+Before creating an incremental backup, the system checks the cluster ID, dnode membership, vgroups, and the dnode membership of their replicas against the previous backup. If any of these have changed, the incremental backup cannot proceed. In this case, you can create a new full backup.
+
 ### View Backup Status
 
 Use `SHOW BACKUPS` to view backup tasks and historical backup records:
@@ -51,14 +69,14 @@ SHOW BACKUPS;
 
 For example:
 
-```shell
-taos> show backups;
+```sql
+taos> SHOW backups;
        id       |  status   |     chain      | database | full | encrypted |    size    | vgroups |       start_time        |      update_time        |
 =======================================================================================================================================================
  20260824094003 | succeeded | 20260824094003 | *        |    1 |         1 |  136760311 |   4/4   | 2026-08-24 09:40:03.324 | 2026-08-24 09:42:50.061 |
  20260819153410 | succeeded | 20260819153410 | *        |    1 |         0 |      11592 |   0/0   | 2026-08-19 15:34:10.340 | 2026-08-19 15:34:20.007 |
  20260819153420 | cancelled | 20260819153420 | *        |    1 |         0 |          0 |   0/0   | 2026-08-19 15:34:20.498 | 2026-08-19 15:34:20.498 |
-Query OK, 3 row(s) in set (0.007715s)
+Query OK, 3 row(s) in set
 ```
 
 The columns are described below:
@@ -99,14 +117,15 @@ KILL BACKUP 20260824094003
 Perform data restoration from an operating system terminal. The command syntax is as follows:
 
 ```shell
-taosd --restore <backup_chain_path> [--password <password>] [--verify=0|1|2] [--parallel <n>] [--verbose]
+taosd --restore <backup_chain_path> [--last-backup <backup_id>] [--password <password>] [--verify=0|1|2] [--parallel <n>] [--verbose]
 ```
 
 Here:
 
 - `backup_chain_path` is the backup chain directory created during the backup. The backup chain path may differ between backup and restoration if the storage device is mounted at a different path.
+- `last-backup` specifies the backup ID to restore through. If omitted, the last backup in the chain is used. The specified backup must exist; restoration applies the full backup and every increment through that ID in order.
 - `password` is the password used to encrypt the backup data. It is required only for encrypted backups.
-- `verify` specifies whether to verify backup data integrity before restoration. The default value is `1`, which enables verification. If you are certain that the backup data is complete, you can use `0` to skip verification and reduce restoration time. Specify `2` to verify data integrity without performing restoration.
+- `verify` specifies whether to check backup data integrity before restoration. The default value is `1`, which enables verification. If you are certain that the backup data is complete, you can use `0` to skip verification and reduce restoration time. Specify `2` to verify data integrity without performing restoration.
 - `parallel` specifies the number of vnodes to restore in parallel. The default value is `1` (serial restoration), and the value must be greater than or equal to `1`. When there are many vnodes, increasing this value can significantly shorten the verification and restoration time.
 - Because restoration involves interactive prompts, only logs closely related to restoration are printed by default. If an error occurs, rerun the restoration with `verbose` to print more diagnostic information.
 
@@ -124,28 +143,29 @@ For example, the following command decrypts and restores the backup chain at `/b
 taosd --restore /backup/20260824094003 --password Abcd1234
 ```
 
+To restore through a specific incremental backup:
+
+```shell
+taosd --restore /backup/20260824094003 --last-backup 20260825120000 --password Abcd1234
+```
+
 Follow these steps to restore data:
 
-**Step 1:** Prepare the software and hardware environment for all dnodes in the target cluster. The number of target dnodes must be the same as in the source cluster.
+- **Step 1:** Prepare the software and hardware environment for all dnodes in the target cluster. The number of target dnodes must be the same as in the source cluster.
+- **Step 2:** Start all dnodes and use the `CREATE DNODE` command to add all dnodes to the cluster.
+- **Step 3:** Stop all dnodes.
+- **Step 4:** Run the restoration command separately on each dnode (this step can be executed parallelly on all dnodes to reduce overall restoration time).
 
-**Step 2:** Start all dnodes and use the `CREATE DNODE` command to add all dnodes to the cluster.
+  - **Step 4.1:** Start restoration with the appropriate options described above.
+  - **Step 4.2:** `taosd` verifies backup data integrity according to the `verify` option. If verification fails, restoration fails immediately and the remaining steps are skipped.
+  - **Step 4.3:** `taosd` checks version compatibility. Using the same `taosd` version as the one used for the backup is recommended. If the version numbers differ, `taosd` asks whether to continue. You must enter `YES` in uppercase to continue; any other input exits the restoration.
+  - **Step 4.4:** `taosd` informs you that the existing data on the dnode will be deleted and cannot be rolled back. You must enter `YES` in uppercase to continue; any other input exits the restoration.
+  - **Step 4.5:** `taosd` restores the data and prints progress information. This step may take a long time depending on the amount of data. Wait for it to complete.
+  - **Step 4.6:** After restoration completes, `taosd` prints `restore completed successfully`.
 
-**Step 3:** Stop all dnodes.
-
-**Step 4:** Run the restoration command separately on each dnode (this step can be executed parallelly on all dnodes to reduce overall restoration time).
-
-- **Step 4.1:** Start restoration with the appropriate options described above.
-- **Step 4.2:** `taosd` verifies the integrity of the backup data. If verification fails, restoration fails immediately and the remaining steps are skipped.
-- **Step 4.3:** `taosd` checks version compatibility. Using the same `taosd` version as the one used for the backup is recommended. If the version numbers differ, `taosd` asks whether to continue. You must enter `YES` in uppercase to continue; any other input exits the restoration.
-- **Step 4.4:** `taosd` informs you that the existing data on the dnode will be deleted and cannot be rolled back. You must enter `YES` in uppercase to continue; any other input exits the restoration.
-- **Step 4.5:** `taosd` restores the data and prints progress information. This step may take a long time depending on the amount of data. Wait for it to complete.
-- **Step 4.6:** After restoration completes, `taosd` prints `restore completed successfully`.
-
-**Step 5:** Start all dnodes and check that the cluster and its data are functioning correctly.
-
-**Step 6:** Manually restore anode, bnode, qnode, and xnode as needed.
-
-**Step 7:** After the cluster is restored, reconnect other applications and resume normal use.
+- **Step 5:** Start all dnodes and check that the cluster and its data are functioning correctly.
+- **Step 6:** Manually restore anode, bnode, qnode, and xnode as needed.
+- **Step 7:** After the cluster is restored, reconnect other applications and resume normal use.
 
 ## Data Backup and Restoration Using taosdump
 
@@ -297,6 +317,62 @@ To restore a backup from an actual job, copy the job directory that contains the
 5. Check the `taosx` logs for the number of files and rows processed, and query the target cluster to verify the restored data. A zero exit code alone does not prove that data was restored.
 
 If neither a layout marker nor an explicit `layout` is present, `taosx` performs legacy compatibility detection and logs the warning `backup layout marker is missing; using legacy layout detection`. Only in this case, if backup files exist both directly in the task directory and in its historical `-1` subdirectory, does the restore report a directory-layout conflict. Verify both locations and consolidate the complete chain in a separate restore directory before retrying. Do not overwrite files with the same name when their contents differ.
+
+## Back Up and Restore Specified Tables With taosX
+
+In addition to full-database and supertable-level backups, you can use the taosX CLI to back up selected child tables or normal tables by **table name list**, and restore the generated backup files to another cluster. For general information about the taosX CLI and DSN, see [taosX Reference](../03-components/06-taosx.md).
+
+### Back Up Specified Tables
+
+Use the `taosx run` command and specify the tables in the source DSN with the `tables` parameter:
+
+```shell
+taosx run \
+  -f 'taos://root:taosdata@localhost:6030/db01?tables=d0,d1,table1' \
+  -t 'local:/tmp/dump/' \
+  -v
+```
+
+The `tables` parameter takes a comma-separated list of table names. Each table can be a **child table** or a **normal table**; supertables are not supported in the list (use the `stables` parameter to back up supertables). In addition to inline table names, you can use `@<file_path>` to read table names from a list file (one table name per line). Both forms can be mixed:
+
+```shell
+taosx run \
+  -f 'taos://root:taosdata@localhost:6030/db01?tables=@/home/taos/tblist.txt,d0' \
+  -t 'local:/tmp/dump/' \
+  -v
+```
+
+**Notes**
+
+1. If the list contains child tables, the backup automatically includes the table creation statements of their parent supertables, so that supertables are created before child tables during restoration. Other child tables under those supertables are not backed up.
+2. When `tables` is specified together with `stables` or `select`, the parameters take effect in the precedence order `stables` > `tables` > `select`. Lower-precedence parameters are ignored, and a warning is printed in the `taosx` logs.
+3. The list file must contain one table name per line. Blank (whitespace-only) lines are ignored, and duplicate names are deduplicated with only the first occurrence kept (see the `duplicate_or_trim_empty_table_names` count in the `taosx` logs). Leading/trailing whitespace of a non-empty line is not trimmed, so a line like ` t1 ` is treated as a table name and fails the lookup. Comment lines starting with `#` are not supported; a `#` line is treated as a table name and causes an error. The file must be encoded in UTF-8. Make sure the list file is clean.
+4. A relative `@<file_path>` is resolved against the working directory where the `taosx` command runs. Using an absolute path is recommended.
+5. The `tables` parameter can be combined with `start`, `end` (back up data within a time range only), `schema_only` (back up table schema only), and `workers` (task concurrency; the alias `concurrency` is also accepted). For example, to back up data of the specified tables within September 2, 2025 only:
+
+   ```shell
+   taosx run \
+     -f 'taos://root:taosdata@localhost:6030/db01?tables=d0,d1&start=2025-09-02T00:00:00Z&end=2025-09-03T00:00:00Z' \
+     -t 'local:/tmp/dump/' \
+     -v
+   ```
+
+6. In backup scenarios, use plain table names only: the `tables` parameter matches `information_schema.ins_tables.table_name` exactly and does not support the `{stable}.{table}` syntax used by synchronization tasks in the [taosX Reference](../03-components/06-taosx.md). Writing `meters.d0` is treated as a literal table name and fails with a table-not-exists error (`table 'meters.d0' not exists in database '<db>'`).
+
+After the backup completes, the backup directory contains a `schema.meta` metadata file and `.z` data files.
+
+### Restore a Specified-Table Backup
+
+The restore command is the same as in [Restore to Another Cluster with the taosx CLI](#restore-to-another-cluster-with-the-taosx-cli) above, but a specified-table backup directory contains only the `schema.meta` metadata file and `.z` data files. No `.taosx-backup-layout` marker or `.mz` incremental files are involved, so you can skip the steps above that copy and verify those files. Copy the backup directory to the target cluster and run the restoration directly:
+
+```shell
+taosx run \
+  -f 'local:/tmp/dump?to=now&watch=false' \
+  -t 'taos:///db01' \
+  -v
+```
+
+After the restoration completes, check the `taosx` logs for the actual number of files and rows processed, and run queries against the target cluster to verify the restored data.
 
 ## Troubleshooting
 

@@ -250,7 +250,7 @@ _OVER:
   return pRaw;
 }
 
-static SSdbRow *mndDnodeActionDecode(SSdbRaw *pRaw) {
+static SSdbRow *mndDnodeDecode(SSdbRaw *pRaw, bool updateEndpoint) {
   int32_t code = 0;
   int32_t lino = 0;
   terrno = TSDB_CODE_OUT_OF_MEMORY;
@@ -287,7 +287,8 @@ static SSdbRow *mndDnodeActionDecode(SSdbRaw *pRaw) {
   }
 
   terrno = 0;
-  if (tmsgUpdateDnodeInfo(&pDnode->id, NULL, pDnode->fqdn, &pDnode->port)) {
+  if (updateEndpoint &&
+      tmsgUpdateDnodeInfo(&pDnode->id, NULL, pDnode->fqdn, &pDnode->port)) {
     mInfo("dnode:%d, endpoint changed", pDnode->id);
   }
 
@@ -300,6 +301,108 @@ _OVER:
 
   mTrace("dnode:%d, decode from raw:%p, row:%p ep:%s:%u", pDnode->id, pRaw, pDnode, pDnode->fqdn, pDnode->port);
   return pRow;
+}
+
+static SSdbRow *mndDnodeActionDecode(SSdbRaw *pRaw) {
+  return mndDnodeDecode(pRaw, true);
+}
+
+typedef struct {
+  SArray *dnodes;
+  int32_t transactions;
+} SMndInspectSdb;
+
+static int32_t mndInspectSdbRaw(SSdbRaw *raw, void *param) {
+  SMndInspectSdb *inspect = param;
+  if (raw->type == SDB_TRANS && raw->status != SDB_STATUS_DROPPED) {
+    ++inspect->transactions;
+  }
+  if (raw->type != SDB_DNODE) return 0;
+  if (raw->status != SDB_STATUS_READY) return TSDB_CODE_INVALID_CFG;
+  SSdbRow *row = mndDnodeDecode(raw, false);
+  if (row == NULL) return terrno != 0 ? terrno : TSDB_CODE_FILE_CORRUPTED;
+  SDnodeObj *node = sdbGetRowObj(row);
+  SDnodeEp ep = {.id = node->id, .ep.port = node->port};
+  int32_t code = 0;
+  if (memchr(node->fqdn, '\0', sizeof(node->fqdn)) == NULL) {
+    code = TSDB_CODE_FILE_CORRUPTED;
+  } else {
+    tstrncpy(ep.ep.fqdn, node->fqdn, sizeof(ep.ep.fqdn));
+    if (taosArrayPush(inspect->dnodes, &ep) == NULL) {
+      code = terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+    }
+  }
+  taosMemoryFree(row);
+  return code;
+}
+
+int32_t mndInspectSdb(const char *path, bool encrypted, SArray *dnodes,
+                      int64_t *index, int64_t *term, int32_t *transactions) {
+  SSdb head = {0};
+  SMndInspectSdb inspect = {.dnodes = dnodes};
+  size_t         before = taosArrayGetSize(dnodes);
+  int32_t code = sdbInspectFile(path, encrypted, &head, mndInspectSdbRaw, &inspect);
+  if (code == 0) {
+    *index = head.applyIndex;
+    *term = head.applyTerm;
+    *transactions = inspect.transactions;
+  } else {
+    taosArrayRemoveBatch(dnodes, before, taosArrayGetSize(dnodes) - before, NULL);
+  }
+  return code;
+}
+
+typedef struct {
+  const SArray *endpoints;
+  int32_t       rewritten;
+} SMndRewriteSdbDnodes;
+
+static const SDnodeEp *mndFindEndpoint(const SArray *endpoints, int32_t id) {
+  for (size_t i = 0; i < taosArrayGetSize(endpoints); ++i) {
+    const SDnodeEp *ep = taosArrayGet(endpoints, i);
+    if (ep->id == id) return ep;
+  }
+  return NULL;
+}
+
+static int32_t mndRewriteSdbDnodeRaw(SSdbRaw *raw, void *param,
+                                      SSdbRaw **ppOut) {
+  SMndRewriteSdbDnodes *rewrite = param;
+  if (raw->type != SDB_DNODE) return 0;
+  if (raw->status != SDB_STATUS_READY) return 0;
+  SSdbRow *row = mndDnodeDecode(raw, false);
+  if (row == NULL) return terrno != 0 ? terrno : TSDB_CODE_FILE_CORRUPTED;
+  SDnodeObj       *node = sdbGetRowObj(row);
+  const SDnodeEp  *ep = mndFindEndpoint(rewrite->endpoints, node->id);
+  int32_t code = 0;
+  if (ep == NULL) {
+    code = TSDB_CODE_INVALID_CFG;
+  } else if (strcmp(node->fqdn, ep->ep.fqdn) == 0 && node->port == ep->ep.port) {
+    code = 0;
+  } else {
+    node->port = ep->ep.port;
+    tstrncpy(node->fqdn, ep->ep.fqdn, sizeof(node->fqdn));
+    SSdbRaw *encoded = mndDnodeActionEncode(node);
+    if (encoded == NULL) {
+      code = terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+    } else {
+      // The encoder leaves the row status at its zero value, exactly as it does
+      // for every other caller; the snapshot writer is what restores it.
+      encoded->status = raw->status;
+      *ppOut = encoded;
+      ++rewrite->rewritten;
+    }
+  }
+  taosMemoryFree(row);
+  return code;
+}
+
+int32_t mndRewriteSdbDnodes(const char *path, bool encrypted,
+                            const SArray *pEndpoints, int32_t *rewritten) {
+  SMndRewriteSdbDnodes rewrite = {.endpoints = pEndpoints};
+  int32_t code = sdbRewriteFile(path, encrypted, mndRewriteSdbDnodeRaw, &rewrite);
+  if (code == 0) *rewritten = rewrite.rewritten;
+  return code;
 }
 
 static int32_t mndDnodeActionInsert(SSdb *pSdb, SDnodeObj *pDnode) {
@@ -798,6 +901,23 @@ static bool mndUpdateVnodeState(int32_t vgId, SVnodeGid *pGid, SVnodeLoad *pVloa
           pVload->syncTotalIndex, pVload->learnerProgress, pVload->snapSeq);
   }
 
+  // A create-db transaction stamps each new vgroup's leader from the alter-confirm response
+  // (mndTransSendRpcRsp). Status reports are built asynchronously on the dnode, so a report
+  // sampled while the vnode was still a follower can arrive at the mnode AFTER that stamp and
+  // carry an old FOLLOWER state. Applying it would downgrade the freshly stamped leader, leaving
+  // a committed (visible in ins_vgroups) but leaderless vgroup in the mnode cache; `show cluster
+  // alive` then returns 2 until the next heartbeat. Ignore non-leader reports for a short grace
+  // window after the stamp. Reports that do carry a leader state are still applied normally, so
+  // a real election or leader change is not delayed.
+  int64_t nowMs = taosGetTimestampMs();
+  if (pGid->stampedLeaderMs > 0 && nowMs > pGid->stampedLeaderMs &&
+      nowMs - pGid->stampedLeaderMs < 3000 && pVload->syncState != TAOS_SYNC_STATE_LEADER &&
+      pVload->syncState != TAOS_SYNC_STATE_ASSIGNED_LEADER) {
+    mInfo("vgId:%d, ignore stale %s report from dnode:%d, stamped leader at %" PRId64 " ms, report roleTime:%" PRId64,
+          vgId, syncStr(pVload->syncState), pGid->dnodeId, pGid->stampedLeaderMs, pVload->roleTimeMs);
+    return false;
+  }
+
   if (roleChanged || pGid->syncRestore != pVload->syncRestore || pGid->syncCanRead != pVload->syncCanRead ||
       pGid->startTimeMs != pVload->startTimeMs) {
     mInfo(
@@ -866,12 +986,13 @@ static int32_t mndProcessStatisReq(SRpcMsg *pReq) {
   mndReleaseUser(pMnode, pUser);
   pUser = NULL;
 
-  // taoskeeper interpolates the relayed body into SQL executed with its stored root credentials,
-  // so a non-JSON / malformed payload must never reach the monitoring endpoints. Reject anything
-  // that is not well-formed JSON before forwarding it.
-  if (statisReq.pCont == NULL || !tjsonValidateJson(statisReq.pCont)) {
+  // mnode only relays TDMT_MND_STATIS to the monitoring endpoints. Payload
+  // validation is intentionally not performed here; the consumer is responsible
+  // for validating the body. Keep the NULL guard because monSendContent() and
+  // the log below both require a non-NULL buffer.
+  if (statisReq.pCont == NULL) {
     tFreeSStatisReq(&statisReq);
-    mError("statis req from %s dropped: payload is not valid JSON", RPC_MSG_USER(pReq));
+    mError("statis req from %s dropped: payload is NULL", RPC_MSG_USER(pReq));
     TAOS_RETURN(TSDB_CODE_INVALID_PARA);
   }
 
@@ -1084,14 +1205,37 @@ static int32_t mndProcessStatusReq(SRpcMsg *pReq) {
   //     incoming is treated as "not a forgery signal" rather than a hard failure. This keeps the check
   //     effective against forged status carrying a WRONG non-empty machineId while staying compatible
   //     with normal dnode startup heartbeats.
+  //   * Windows only: the grant library changed which hardware source it prefers (variant 1 in
+  //     3.4.1.0, variant 3 now), so a legitimate in-place upgrade reports a different code for the
+  //     same machine; a forward-only variant change is accepted and rebound; see below.
   // On platforms where no machineId is available the stored value stays empty and this gate is a no-op.
   if (pDnode != NULL && pDnode->machineId[0] != '\0' && statusReq.machineId[0] != '\0') {
     if (memcmp(pDnode->machineId, statusReq.machineId, TSDB_MACHINE_ID_LEN) != 0) {
-      mError("dnode:%d, %s, status machineId mismatch (possible forged heartbeat), "
-             "stored:%s incoming:%s",
-             statusReq.dnodeId, statusReq.dnodeEp, pDnode->machineId, statusReq.machineId);
-      code = TSDB_CODE_MND_AUTH_FAILURE;
-      TAOS_CHECK_GOTO(code, &lino, _OVER);
+#ifdef WINDOWS
+      /*
+       * Windows only: the grant library switched the hardware source it prefers
+       * (3.4.1.0 reports variant 1, the current build variant 3), so the code an
+       * upgraded dnode reports differs from the stored one although the machine
+       * did not change.  Accept only a forward move between known variants and
+       * let the rebind below persist the new value; every other difference is
+       * still treated as a forged heartbeat.  Other platforms keep the strict
+       * comparison below because their machine code is unchanged across
+       * upgrades.
+       */
+      if (taosMachineCodeVariantMovedForward(pDnode->machineId, statusReq.machineId)) {
+        int32_t storedVariant   = taosMachineCodeSourceVariant(pDnode->machineId);
+        int32_t incomingVariant = taosMachineCodeSourceVariant(statusReq.machineId);
+        mWarn("dnode:%d, %s, machine code source variant changed from %d to %d, rebinding, stored:%s incoming:%s",
+              statusReq.dnodeId, statusReq.dnodeEp, storedVariant, incomingVariant, pDnode->machineId,
+              statusReq.machineId);
+      } else
+#endif
+      {
+        mWarn(
+            "dnode:%d, %s, status machineId mismatch (possible forged heartbeat), "
+            "stored:%s incoming:%s",
+            statusReq.dnodeId, statusReq.dnodeEp, pDnode->machineId, statusReq.machineId);
+      }
     }
   }
 

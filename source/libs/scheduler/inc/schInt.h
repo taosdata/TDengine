@@ -26,6 +26,7 @@ extern "C" {
 #include "os.h"
 #include "planner.h"
 #include "scheduler.h"
+#include "schPhase.h"
 #include "tarray.h"
 #include "thash.h"
 #include "trpc.h"
@@ -185,12 +186,21 @@ typedef struct SSchFlowControl {
   bool     sorted;
   int64_t  tableNumSum;
   uint32_t execTaskNum;
-  SArray  *taskList;  // Element is SSchTask*
+  SArray  *taskList;  // Element is SSchFlowTask.
 } SSchFlowControl;
+
+typedef struct SSchFlowTask {
+  int32_t subJobId;  // -1 denotes the main job.
+  struct SSchTask* pTask;
+  uint64_t seriesId;
+  int32_t execId;
+  uint64_t launchSequence;
+} SSchFlowTask;
 
 typedef struct SSchNodeInfo {
   SQueryNodeAddr addr;
   void          *handle;
+  bool           dropSent;
 } SSchNodeInfo;
 
 typedef struct SSchLevel {
@@ -226,6 +236,11 @@ typedef struct SSchTimerParam {
   int32_t  subJobId;
 } SSchTimerParam;
 
+typedef struct SSchPlanBodyCache {
+  char    *body;
+  int32_t  len;
+} SSchPlanBodyCache;
+
 typedef struct SSchTask {
   uint64_t        clientId;        // current client id
   uint64_t        taskId;          // task id
@@ -239,10 +254,21 @@ typedef struct SSchTask {
   tmr_h           delayTimer;      // task delay execution timer
   SSchRedirectCtx redirectCtx;     // task redirect context
   bool            waitRetry;       // wait for retry
+  int8_t          outputPublished;  // This attempt's output is visible to a parent task or to FETCH.
+  bool            waitingSubquery;  // Protected by the parent subJobLock.
+  int32_t         nextSubqueryDep;   // Next input to check when the current producer finishes.
+  int8_t          flowQueued;
+  int8_t          flowQuotaHeld;
+  SEp             flowEp;
+  int32_t         flowTableNum;
+  uint64_t        launchSequence;
   int32_t         execId;          // task current execute index
   int32_t         failedExecId;    // last failed task execute index
   SSchLevel      *level;           // level
   SRWLatch        planLock;        // task update plan lock
+  const SSubplanTarget *target;   // Borrowed from plan for the lifetime of the job.
+  SSchPlanBodyCache *cachedBody;  // Stable job-owned slot shared by sibling tasks.
+  SSubplan       *localPlan;
   SSubplan       *plan;            // subplan
   char           *msg;             // operator tree
   int32_t         msgLen;          // msg length
@@ -261,6 +287,19 @@ typedef struct SSchTask {
   bool            registerdHb;     // registered in hb
   SSchTimerParam  delayLaunchPar; 
 } SSchTask;
+
+static inline int32_t schTaskGetSubplanId(const SSchTask *task) {
+  return task->target ? task->target->subplanId : task->plan->id.subplanId;
+}
+
+static inline const SQueryNodeAddr *schTaskGetExecNode(const SSchTask *task) {
+  return task->target ? &task->target->execNode : &task->plan->execNode;
+}
+
+static inline int32_t schTaskGetTableNum(const SSchTask *task) {
+  return task->target ? task->target->execNodeStat.tableNum : task->plan->execNodeStat.tableNum;
+}
+
 
 typedef enum {
   JOB_TYPE_INSERT = 0x01,
@@ -283,7 +322,15 @@ typedef struct {
   bool     syncReq;
 } SSchOpStatus;
 
+typedef struct SSchMainResult {
+  SSchTask* task;
+  uint64_t  seriesId;
+  int32_t   execId;
+} SSchMainResult;
+
 typedef struct SSchJob {
+  SHashObj        *planBodyCache;
+  SRWLatch         planBodyCacheLock;
   int64_t          refId;
   uint64_t         queryId;
   uint64_t         seriesId;
@@ -293,6 +340,20 @@ typedef struct SSchJob {
   int32_t          subJobId;
   int32_t          subJobExecIdx;
   int32_t          subJobDoneNum;
+  bool             concurrentSubJobs;
+  bool             earlyMainTasks;
+  SSchMainResult   pendingMainResult;
+  uint64_t         invalidatedMainSeries;  // Protected by subJobLock.
+  SArray*          waitingMainTasks;  // SSchFlowTask snapshots awaiting this producer.
+  SRWLatch         subJobLock;
+  int32_t          pendingDependencies;
+  SArray*          dependentJobs;  // Owned int32_t child job indices.
+  bool             subJobStarted;
+  bool             resultReady;
+  bool             subJobRestarting;
+  uint64_t         launchedSeriesId;
+  int8_t           stopScheduled;
+  SRWLatch         flowLock;
   int32_t          levelNum;
   int32_t          taskNum;
   SRequestConnInfo conn;
@@ -307,6 +368,7 @@ typedef struct SSchJob {
   SEpSet    dataSrcEps;
   SHashObj *taskList;
   SHashObj *execTasks;  // executing and executed tasks, key:taskid, value:SQueryTask*
+  struct SSchTaskCtx *inlineFlowTasks;  // Protected by flowLock.
   SHashObj *flowCtrl;   // key is ep, element is SSchFlowControl
 
   SExplainCtx         *explainCtx;
@@ -336,8 +398,23 @@ typedef struct SSchJob {
   int8_t               source;
   int8_t               secureDelete;
   void                *pWorkerCb;
+  // Query phase pair and its seqlock guard. These four fields describe one
+  // logical snapshot: (execPhase, phaseStartTime) is published under
+  // phaseWriteLock, while phaseSeq is odd when a writer updates the pair and
+  // even when it is stable. Readers use schReadJobPhase() so show queries
+  // never pair a new phase with the previous stage's start time.
+  //
+  // Do NOT write execPhase/phaseStartTime directly. Every update must go
+  // through schPublishJobPhase(), schPublishJobPhaseIfChanged() or
+  // schCasJobPhase() in schJob.c, otherwise the seqlock snapshot is broken.
+  // Plain int32_t is intentional (same as the other atomic lock words in this
+  // codebase, e.g. gConvLock): the atomic API takes int32_t volatile *, and
+  // qualifier addition on the way in is a valid conversion, so no cast or
+  // volatile field is needed.
   int32_t              execPhase;      // Add phase tracking for query execution
   int64_t              phaseStartTime; // When current phase started (ms)
+  int32_t              phaseWriteLock;
+  int32_t              phaseSeq;       // odd while a phase writer updates the pair
   int64_t              txnId;          // batch meta txn ID for same-txn visibility
   int8_t               firstDayOfWeek; /* 0-6, resolved by client before dispatch */
   SCorrelationExecution correlation;
@@ -354,27 +431,41 @@ typedef struct SSchTaskCtx {
   int64_t   jobRid;
   int32_t   subJobId;
   SSchTask *pTask;
-  bool      asyncLaunch;
+  bool      lockTask;
+  struct SSchTaskCtx *nextInline;
+  SSchJob*  pParent;  // Owns a job reference until launch returns.
+  uint64_t  seriesId;
+  int32_t   execId;
+  uint64_t  launchSequence;
 } SSchTaskCtx;
 
 extern SSchedulerMgmt schMgmt;
 
 #define SCH_GET_TASK_CAPACITY(_n) ((_n) > SCH_DEFAULT_TASK_CAPACITY_NUM ? SCH_DEFAULT_TASK_CAPACITY_NUM : (_n))
 
-// Job phase tracking macros
-#define SCH_SET_JOB_PHASE(_job, _phase)                 \
-  do {                                                  \
-    atomic_store_32(&(_job)->execPhase, (_phase));      \
-    atomic_store_64(&(_job)->phaseStartTime, taosGetTimestampMs()); \
-  } while (0)
+// Job phase tracking. All writers publish the (phase, startTime) pair through
+// these helpers, which serialize on phaseWriteLock and use a seqlock sequence
+// so readers never observe a torn pair. A phase transition is a few atomics,
+// so the bounded read retry is normally not consumed.
+#define SCH_PHASE_READ_RETRY_TIMES 16
+// Writer-lock waits beyond this many attempts are reported and back off from
+// 1ms to 10ms sleeps: the critical section only performs atomics, so a longer
+// wait means the holder was preempted rather than blocked.
+#define SCH_PHASE_LOCK_SPIN_TIMES 1000
+// Resampled CAS attempts when promoting a parent out of its subjob execution
+// phase. The sample and the CAS are not atomic, so a concurrent move inside
+// the execute main phase is retried instead of leaving the parent stuck on an
+// intermediate execute sub-phase.
+#define SCH_PHASE_PROMOTE_RETRY_TIMES 4
 
+void schPublishJobPhase(SSchJob *pJob, int32_t phase);
+void schPublishJobPhaseIfChanged(SSchJob *pJob, int32_t newPhase, bool keepTime);
+bool schCasJobPhase(SSchJob *pJob, int32_t expected, int32_t newPhase, bool keepTime);
+void schReadJobPhase(SSchJob *pJob, int32_t *pPhase, int64_t *pStartTime);
+
+#define SCH_SET_JOB_PHASE(_job, _phase) schPublishJobPhase((_job), (_phase))
 #define SCH_UPDATE_JOB_PHASE_IF_CHANGED(_job, _newPhase) \
-  do {                                                   \
-    if (atomic_load_32(&(_job)->execPhase) != (_newPhase)) { \
-      atomic_store_32(&(_job)->execPhase, (_newPhase));  \
-      atomic_store_64(&(_job)->phaseStartTime, taosGetTimestampMs()); \
-    }                                                    \
-  } while (0)
+  schPublishJobPhaseIfChanged((_job), (_newPhase), false)
 
 #define SCH_GET_JOB_PHASE(_job) atomic_load_32(&(_job)->execPhase)
 #define SCH_GET_JOB_PHASE_START_TIME(_job) atomic_load_64(&(_job)->phaseStartTime)
@@ -648,6 +739,7 @@ void schSetJobType(SSchJob* pJob, ESubplanType type);
 void     schDeregisterTaskHb(SSchJob *pJob, SSchTask *pTask);
 void     schCleanClusterHb(void *pTrans);
 int32_t  schLaunchTask(SSchJob *job, SSchTask *task);
+int32_t  schPrepareLocalTaskPlan(SSchJob *pJob, SSchTask *pTask);
 int32_t  schDelayLaunchTask(SSchJob *pJob, SSchTask *pTask);
 int32_t  schBuildAndSendMsg(SSchJob *job, SSchTask *task, SQueryNodeAddr *addr, int32_t msgType, void *param);
 int32_t  schBuildSubJobEndpoints(SSchTask *task, SArray** ppRes, SSchJob* target);
@@ -656,10 +748,20 @@ int32_t  schReleaseJob(int64_t refId);
 int32_t  schReleaseJobEx(int64_t refId, int32_t *released);
 void     schFreeFlowCtrl(SSchJob *pJob);
 int32_t  schChkJobNeedFlowCtrl(SSchJob *pJob, SSchLevel *pLevel);
+int32_t  schInitJobFlowCtrl(SSchJob *pJob);
+int32_t  schInitJobDependencies(SSchJob *pJob);
+int32_t  schLaunchReadySubJobs(SSchJob *pJob);
+void     schStopQueryTasks(SSchJob *pJob);
+void     schDropJobAllTasks(SSchJob *pJob);
 int32_t  schDecTaskFlowQuota(SSchJob *pJob, SSchTask *pTask);
 int32_t  schCheckIncTaskFlowQuota(SSchJob *pJob, SSchTask *pTask, bool *enough);
 int32_t  schLaunchTasksInFlowCtrlList(SSchJob *pJob, SSchTask *pTask);
 int32_t  schAsyncLaunchTaskImpl(SSchJob *pJob, SSchTask *pTask);
+void     schPromoteParentForSubJobs(SSchJob *pParent);
+void     schEnterFetchPhase(SSchJob *pJob);
+void     schDrainInlineFlowTasks(SSchJob *pJob);
+int32_t  schSetTaskCandidateAddrs(SSchJob *pJob, SSchTask *pTask);
+int32_t  schAsyncLaunchFlowTask(SSchJob *pJob, const SSchFlowTask *pEntry);
 int32_t  schLaunchFetchTask(SSchJob *pJob);
 int32_t  schProcessOnTaskFailure(SSchJob *pJob, SSchTask *pTask, int32_t errCode);
 int32_t  schBuildAndSendHbMsg(SQueryNodeEpId *nodeEpId, SArray *taskAction);
@@ -680,7 +782,7 @@ void     schProcessOnDataFetched(SSchJob *job);
 int32_t  schGetTaskInJob(SSchJob *pJob, uint64_t taskId, SSchTask **pTask);
 void     schFreeRpcCtxVal(const void *arg);
 int32_t  schMakeBrokenLinkVal(SSchJob *pJob, SSchTask *pTask, SRpcBrokenlinkVal *brokenVal, bool isHb);
-int32_t  schAppendTaskExecNode(SSchJob *pJob, SSchTask *pTask, SQueryNodeAddr *addr, int32_t execId);
+int32_t  schAllocTaskExecNode(SSchJob *pJob, SSchTask *pTask, SQueryNodeAddr *addr);
 int32_t  schExecStaticExplainJob(SSchedulerReq *pReq, int64_t *job, bool sync);
 int32_t  schUpdateJobStatus(SSchJob *pJob, int8_t newStatus);
 int32_t  schCancelJob(SSchJob *pJob);
@@ -741,6 +843,8 @@ int32_t  schGetTaskCurrentNodeAddr(SSchTask *pTask, SSchJob *pJob, SQueryNodeAdd
 // Returns true only for a pure VNode scan that may run on a follower replica.
 bool     schTaskAllowFollowerRead(const SSchJob *pJob, const SSchTask *pTask);
 int32_t  schLaunchJobImpl(SSchJob *pJob);
+int32_t  schLaunchJob(SSchJob *pJob);
+int32_t  schProcessOnSubJobSuccess(SSchJob *pJob);
 
 extern SSchDebug gSCHDebug;
 

@@ -16,6 +16,7 @@
 if(TD_COMMUNITY_STANDALONE)
   option(BUILD_ENTERPRISE    "If build enterprise edition (requires sibling taos-internal repo)" OFF)
   option(BUILD_TEST          "If build unit tests using googletest"  OFF)
+  option(BUILD_TEST_SHARED_ENGINE "Link unit tests against a shared server engine (CI only)" OFF)
   option(BUILD_TOOLS         "Build tools component"                 OFF)
   option(BUILD_SANITIZER     "Enable sanitizers"                     OFF)
   option(BUILD_COVERAGE      "Enable code coverage"                  OFF)
@@ -27,8 +28,43 @@ if(TD_COMMUNITY_STANDALONE)
   set(BUILD_VER_COMPATIBLE  "" CACHE STRING "Compatible version number override")
   set(BUILD_VER_TYPE        "" CACHE STRING "Version type override (e.g. stable)")
   set(BUILD_VER_DATE        "" CACHE STRING "Version date override (e.g. %Y-%m-%d %H:%M:%S %z)")
-  set(BUILD_VER_CPUTYPE     "" CACHE STRING "CPU type override")
-  set(BUILD_VER_OSTYPE      "" CACHE STRING "OS type override")
+  # BUILD_VER_CPUTYPE / BUILD_VER_OSTYPE are detected by platform.cmake, which
+  # runs before this file, and the same names are the documented -D overrides.
+  #
+  # Never register them here with `set(<var> "" CACHE STRING ...)`: with
+  # cmake_minimum_required(3.16) (CMP0126 OLD) that also drops the normal
+  # variable of the same name, so the detected value is lost and version.cmake
+  # falls back to "Linux".  It would also rewrite the help string of an
+  # existing entry -- keeping the value -- which is what
+  # TD_MIGRATE_BUILD_VER_CACHE() keys on, so a user override would start to look
+  # like a leftover of an older tree.
+  #
+  # A cache entry that survives TD_MIGRATE_BUILD_VER_CACHE() (see
+  # build-ver-overrides.cmake) is a user override, so it has to win over the
+  # value platform.cmake just detected.  An entry that the migration dropped was
+  # a leftover of an older tree; platform.cmake has re-detected the platform in
+  # the meantime, and this is where the leftover is reported -- only when it
+  # would have changed the label, so that re-configuring an upgraded directory
+  # stays quiet when nothing was wrong with it.
+  foreach(_td_ver_var BUILD_VER_OSTYPE BUILD_VER_CPUTYPE)
+    if(DEFINED CACHE{${_td_ver_var}})
+      set(${_td_ver_var} "$CACHE{${_td_ver_var}}")
+    endif()
+
+    if(DEFINED _TD_VER_STALE_${_td_ver_var})
+      if(NOT "${_TD_VER_STALE_${_td_ver_var}}" STREQUAL "${${_td_ver_var}}")
+        message(WARNING
+          "Ignoring the CMake cache entry ${_td_ver_var}="
+          "'${_TD_VER_STALE_${_td_ver_var}}' written by an older build tree (it "
+          "used to store the auto-detected value there). This "
+          "${CMAKE_SYSTEM_NAME} build is detected as '${${_td_ver_var}}' and "
+          "the stale entry has been removed. To override it on purpose, "
+          "configure again with -D${_td_ver_var}=<value>.")
+      endif()
+      unset(_TD_VER_STALE_${_td_ver_var})
+    endif()
+  endforeach()
+  unset(_td_ver_var)
   set(BUILD_GITINFO         "" CACHE STRING "Git commit ID override")
   set(BUILD_GITINFOI        "" CACHE STRING "Internal git commit ID override")
 endif()
@@ -141,6 +177,14 @@ if(NOT BUILD_ASTRA)
 endif()
 
 option(BUILD_TAOSD_INTEGRATED "Build taosd as integrated library"    OFF)
+
+set(TD_MIMALLOC_SUPPORTED OFF)
+if(TD_WINDOWS AND MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8
+   AND CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "x64"
+   AND NOT BUILD_SANITIZER AND NOT BUILD_TAOSD_INTEGRATED)
+  set(TD_MIMALLOC_SUPPORTED ON)
+endif()
+option(BUILD_MIMALLOC "Build and package optional mimalloc DLLs and minject for Windows taosd" ${TD_MIMALLOC_SUPPORTED})
 option(BUILD_AS_LIB           "Build TDengine as library"            OFF)
 option(BUILD_RELEASE          "If build release version"             OFF)
 # Offline diagnostic tools for storage corruption (tools/cache-rdb-verify,

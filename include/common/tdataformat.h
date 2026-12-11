@@ -65,10 +65,9 @@ typedef struct SColumnDataAgg *SColumnDataAggPtr;
 #define HAS_BLOB  ((uint8_t)0x8)
 
 // bitmap ================================
-const static uint8_t BIT1_MAP[8] = {0b11111110, 0b11111101, 0b11111011, 0b11110111,
-                                    0b11101111, 0b11011111, 0b10111111, 0b01111111};
+const static uint8_t BIT1_MAP[8] = {0xfe, 0xfd, 0xfb, 0xf7, 0xef, 0xdf, 0xbf, 0x7f};
 
-const static uint8_t BIT2_MAP[4] = {0b11111100, 0b11110011, 0b11001111, 0b00111111};
+const static uint8_t BIT2_MAP[4] = {0xfc, 0xf3, 0xcf, 0x3f};
 
 #define ONE               ((uint8_t)1)
 #define THREE             ((uint8_t)3)
@@ -158,6 +157,9 @@ int32_t tRowBuild(SArray *aColVal, const STSchema *pTSchema, SRow **ppRow, SRowB
 int32_t tRowBuildWithBlob(SArray *aColVal, const STSchema *pTSchema, SRow **ppRow, SBlobSet *pBlobSet,
                           SRowBuildScanInfo *sinfo);
 int32_t tRowGet(SRow *pRow, STSchema *pTSchema, int32_t iCol, SColVal *pColVal);
+// blobSeq: the rows were built with a blob set (the submit carries one), so a non-empty BLOB cell holds its 8 byte
+// seq; otherwise it holds the blob inline.
+int32_t tRowValidate(SRow *pRow, STSchema *pTSchema, bool blobSeq);
 
 typedef struct {
   uint64_t offset;
@@ -275,6 +277,7 @@ int32_t tColDataAddValueByDataBlockWithBlob(SColData *pColData, int8_t type, int
 // for encode/decode
 int32_t tEncodeColData(uint8_t version, SEncoder *pEncoder, SColData *pColData);
 int32_t tDecodeColData(uint8_t version, SDecoder *pDecoder, SColData *pColData, bool jump);
+int32_t tDecodeColDataByCid(uint8_t version, SDecoder *pDecoder, col_id_t cid, SColData *pColData);
 int32_t tEncodeRow(SEncoder *pEncoder, SRow *pRow);
 int32_t tDecodeRow(SDecoder *pDecoder, SRow **ppRow);
 

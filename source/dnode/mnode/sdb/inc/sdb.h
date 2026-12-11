@@ -124,6 +124,11 @@ typedef int32_t (*SdbDropFp)(SSdb *pSdb, void *pObj);
 typedef int32_t (*SdbDeleteFp)(SSdb *pSdb, void *pObj, bool callFunc);
 typedef int32_t (*SdbDeployFp)(SMnode *pMnode);
 typedef int32_t (*SdbAfterRestoredFp)(SMnode *pMnode);
+// Load filter, called while sdb.data is read. phase 1: once per record before it is loaded, return 1 to skip (not
+// load) the record; phase 2: once after the whole file is loaded (pRaw is NULL), the hook may drop more records from
+// memory and returns how many it dropped (must be >= 0, a negative value is ignored). Skipped and dropped records are
+// counted in pSdb->loadSkipped, and when it is > 0 sdbReadFile rewrites sdb.data.
+typedef int32_t (*SdbLoadFilterFp)(SSdb *pSdb, SSdbRaw *pRaw, int32_t phase);
 typedef int32_t (*SdbValidateFp)(SMnode *pMnode, void *pTrans, SSdbRaw *pRaw);
 typedef SSdbRow *(*SdbDecodeFp)(SSdbRaw *pRaw);
 typedef SSdbRaw *(*SdbEncodeFp)(void *pObj);
@@ -227,7 +232,11 @@ typedef struct SSdb {
   char              *currDir;
   char              *tmpDir;
   char               mnodePath[PATH_MAX];  // Path to mnode directory for persisting mnode.json
-  int32_t          (*persistEncryptedFlagFp)(void *pMnode);  // Callback to persist encrypted flag
+  // Callback to persist the encrypted flag to mnode.json. The `encrypted` argument carries the
+  // ACTUAL on-disk format of the just-written sdb.data so the callee can keep mnode.json consistent
+  // with the disk (true => encrypted, false => plaintext). Persisting the real value (instead of a
+  // hardcoded true) prevents a stale mnode.json from disagreeing with a plaintext snapshot.
+  int32_t          (*persistEncryptedFlagFp)(void *pMnode, bool encrypted);  // Callback to persist encrypted flag
   void              *pMnodeForCallback;  // Pointer to SMnode for callback
   int64_t            commitIndex;
   int64_t            commitTerm;
@@ -246,6 +255,7 @@ typedef struct SSdb {
   SdbDeleteFp        deleteFps[SDB_MAX];
   SdbDeployFp        deployFps[SDB_MAX];
   SdbAfterRestoredFp afterRestoredFps[SDB_MAX];
+  SdbLoadFilterFp    loadFilterFps[SDB_MAX];
   SdbEncodeFp        encodeFps[SDB_MAX];
   SdbDecodeFp        decodeFps[SDB_MAX];
   SdbValidateFp      validateFps[SDB_MAX];
@@ -253,6 +263,7 @@ typedef struct SSdb {
   SdbIsUpgradedFp    isUpgradedFps[SDB_MAX];
   TdThreadMutex      filelock;
   bool               encrypted;
+  int64_t            loadSkipped;  // per sdbReadFile call: records skipped in phase 1 + dropped in phase 2 of load filters
 } SSdb;
 
 typedef struct SSdbIter {
@@ -266,6 +277,7 @@ typedef struct {
   EKeyType           keyType;
   SdbDeployFp        deployFp;
   SdbAfterRestoredFp afterRestoredFp;
+  SdbLoadFilterFp    loadFilterFp;
   SdbEncodeFp        encodeFp;
   SdbDecodeFp        decodeFp;
   SdbInsertFp        insertFp;
@@ -344,6 +356,15 @@ int32_t sdbEnsureDefaultData(SSdb *pSdb);
  * @return int32_t 0 for success, -1 for failure.
  */
 int32_t sdbReadFile(SSdb *pSdb);
+// Visits a persisted snapshot without opening an SDB or migrating its files.
+int32_t sdbInspectFile(const char *path, bool encrypted, SSdb *pHead,
+                       int32_t (*visit)(SSdbRaw *, void *), void *param);
+typedef int32_t (*SdbRewriteFp)(SSdbRaw *pRaw, void *param, SSdbRaw **ppOut);
+// Rewrites a persisted snapshot in place. The callback receives each decrypted
+// row and may modify its payload in place, or decode its object, modify it and
+// re-encode it into *ppOut (owned by the callee). The header is copied as read.
+int32_t sdbRewriteFile(const char *path, bool encrypted, SdbRewriteFp rewrite,
+                       void *param);
 
 /**
  * @brief Reset sdb, clearing all in-memory rows and header state.

@@ -32,6 +32,8 @@
 #include "ttime.h"
 #include "ttypes.h"
 
+static const uint16_t HJOIN_INVALID_PAGE_ID = UINT16_MAX;
+
 #if defined(BUILD_TEST)
 typedef struct SHJoinTestFailureHooks {
   bool failHashInitOnce;
@@ -73,7 +75,8 @@ bool hJoinBlkReachThreshold(SHJoinOperatorInfo* pInfo, int64_t blkRows) {
     return blkRows >= pInfo->blkThreshold;
   }
 
-  return (pInfo->execInfo.resRows + blkRows) >= pInfo->ctx.limit;
+  return blkRows >= pInfo->finBlk->info.capacity ||
+         (pInfo->execInfo.resRows + blkRows) >= pInfo->ctx.limit;
 }
 
 int32_t hJoinHandleMidRemains(SHJoinOperatorInfo* pJoin, SHJoinCtx* pCtx) {
@@ -374,16 +377,32 @@ static int32_t hJoinInitKeyColsInfo(SHJoinTableCtx* pTable, SNodeList* pList, SN
     if (pPeer != NULL) {
       SExprNode* pPeerExpr = QUERY_NODE_TARGET == nodeType(pPeer) ?
           (SExprNode*)((STargetNode*)pPeer)->pExpr : (SExprNode*)pPeer;
+      if (pExpr->resType.type != pPeerExpr->resType.type) {
+        if (!IS_NUMERIC_TYPE(pExpr->resType.type) ||
+            !IS_NUMERIC_TYPE(pPeerExpr->resType.type)) {
+          return TSDB_CODE_PLAN_NOT_SUPPORT_JOIN_COND;
+        }
+        int32_t commonType = vectorGetConvertType(pExpr->resType.type,
+                                                 pPeerExpr->resType.type);
+        if (commonType < TSDB_DATA_TYPE_NULL ||
+            commonType >= TSDB_DATA_TYPE_MAX) {
+          return TSDB_CODE_PLAN_NOT_SUPPORT_JOIN_COND;
+        }
+        pTable->keyCols[i].type = commonType;
+      }
       if (pExpr->resType.type == TSDB_DATA_TYPE_TIMESTAMP &&
           pPeerExpr->resType.type == TSDB_DATA_TYPE_TIMESTAMP &&
           pPeerExpr->resType.precision > pTable->keyCols[i].precision) {
         pTable->keyCols[i].precision = pPeerExpr->resType.precision;
       }
     }
-    pTable->keyCols[i].vardata = IS_VAR_DATA_TYPE(pExpr->resType.type);
-    pTable->keyCols[i].bytes = pExpr->resType.bytes;
+    int8_t keyType = pTable->keyCols[i].type;
+    pTable->keyCols[i].vardata = IS_VAR_DATA_TYPE(keyType);
+    pTable->keyCols[i].bytes = keyType == pExpr->resType.type
+                                 ? pExpr->resType.bytes
+                                 : tDataTypes[keyType].bytes;
     pTable->keyCols[i].bufOffset = bufSize;
-    bufSize += pExpr->resType.bytes;
+    bufSize += pTable->keyCols[i].bytes;
     if (pExpr->resType.type == TSDB_DATA_TYPE_TIMESTAMP) {
       needKeyBuf = true;
     }
@@ -465,6 +484,8 @@ static int32_t hJoinInitValColsInfo(SHJoinTableCtx* pTable, SNodeList* pList) {
       if (!hJoinIsValColInKeyCols(pColNode->slotId, pTable->keyNum, pTable->keyCols, &pTable->valCols[i].keyColIdx)) {
         pTable->valColExist = true;
         colNum++;
+      } else {
+        pTable->keyCols[pTable->valCols[i].keyColIdx].isProjected = true;
       }
       pTable->valCols[i].srcSlot = pColNode->slotId;
       pTable->valCols[i].dstSlot = pTarget->slotId;
@@ -590,13 +611,11 @@ static int32_t hJoinInitTableInfo(SHJoinOperatorInfo* pJoin, SHashJoinPhysiNode*
   pTable->multiGroupJoin = pJoin->multiGroupJoin;
   const SPhysiNode* pInputNode = (const SPhysiNode*)nodesListGetNode(pJoinNode->node.pChildren, idx);
   pTable->pInputDesc = pInputNode != NULL ? pInputNode->pOutputDataBlockDesc : NULL;
-  if (0 == idx) {
-    pKeyList = pJoinNode->pOnLeft;
-    pTable->hasTimeRange = pJoinNode->timeRangeTarget & 0x1;
-  } else {
-    pKeyList = pJoinNode->pOnRight;
-    pTable->hasTimeRange = pJoinNode->timeRangeTarget & 0x2;
-  }
+  pKeyList = idx == 0 ? pJoinNode->pOnLeft : pJoinNode->pOnRight;
+  int32_t side = idx == 0 ? HASH_JOIN_TIME_RANGE_LEFT :
+                            HASH_JOIN_TIME_RANGE_RIGHT;
+  pTable->hasTimeRange = pJoin->matchRangeOnly ||
+                         (pJoinNode->timeRangeTarget & side);
 
   HJ_ERR_RET(hJoinInitPrimKeyInfo(pTable, (0 == idx) ? pJoinNode->leftPrimSlotId : pJoinNode->rightPrimSlotId));
   
@@ -761,6 +780,12 @@ static FORCE_INLINE void* hJoinArrayPush(SArray* pArray, const void* pData) {
 
 static FORCE_INLINE int32_t hJoinAddPageToBufs(SHJoinOperatorInfo* pJoin) {
   SArray*      pRowBufs = pJoin->pRowBufs;
+  if (taosArrayGetSize(pRowBufs) >= HJOIN_INVALID_PAGE_ID) {
+    qError("hash join row page limit reached: %u",
+           (unsigned)HJOIN_INVALID_PAGE_ID);
+    return TSDB_CODE_QRY_NOT_ENOUGH_BUFFER;
+  }
+
   SBufPageInfo page;
   page.pageSize = HASH_JOIN_DEFAULT_PAGE_SIZE;
   page.offset = 0;
@@ -839,19 +864,17 @@ static void hJoinDestroyKeyHash(SSHashObj** ppHash) {
   *ppHash = NULL;
 }
 
-static void hJoinFreeRowList(SBufRowInfo** ppRows) {
-  if (ppRows == NULL) {
-    return;
-  }
-
-  SBufRowInfo* pRow = *ppRows;
+static void hJoinFreeUnmatchedBuildRows(SHJoinOperatorInfo* pJoin) {
+  SBufRowInfo* pRow = pJoin->ctx.pBuildNullRows;
   while (pRow != NULL) {
     SBufRowInfo* pNext = pRow->next;
     taosMemoryFree(pRow);
     pRow = pNext;
   }
 
-  *ppRows = NULL;
+  pJoin->ctx.pBuildNullRows = NULL;
+  tSimpleHashCleanup(pJoin->pUnmatchedVarKeys);
+  pJoin->pUnmatchedVarKeys = NULL;
 }
 
 static int32_t hJoinEnsureLineageArray(SArray** ppLineage) {
@@ -957,7 +980,7 @@ static int32_t hJoinGetProbeWinOutIdx(const SHJoinOperatorInfo* pJoin, int32_t p
 static FORCE_INLINE int32_t hJoinRetrieveColDataFromRowBufs(SArray* pRowBufs, SBufRowInfo* pRow, char** ppData) {
   *ppData = NULL;
   
-  if ((uint16_t)-1 == pRow->pageId) {
+  if (HJOIN_INVALID_PAGE_ID == pRow->pageId) {
     return TSDB_CODE_SUCCESS;
   }
   SBufPageInfo *pPage = taosArrayGet(pRowBufs, pRow->pageId);
@@ -974,7 +997,7 @@ static FORCE_INLINE int32_t hJoinRetrieveColDataFromRowBufs(SArray* pRowBufs, SB
 static FORCE_INLINE int32_t hJoinRetrieveKeyDataFromRowBufs(SArray* pRowBufs, SBufRowInfo* pRow, char** ppData) {
   *ppData = NULL;
 
-  if ((uint16_t)-1 == pRow->keyPageId) {
+  if (HJOIN_INVALID_PAGE_ID == pRow->keyPageId) {
     return TSDB_CODE_SUCCESS;
   }
   SBufPageInfo* pPage = taosArrayGet(pRowBufs, pRow->keyPageId);
@@ -998,21 +1021,25 @@ static int32_t hJoinCopyTimestampCell(SColumnInfoData* pDst, uint32_t rowIdx, co
   }
 
   if (TSDB_DATA_TYPE_TIMESTAMP == pDst->info.type && srcPrecision != pDst->info.precision) {
-    int64_t ts = convertTimePrecision(*(const int64_t*)pData, srcPrecision, pDst->info.precision);
+    int64_t ts = 0;
+    TAOS_MEMCPY(&ts, pData, sizeof(ts));
+    ts = convertTimePrecision(ts, srcPrecision, pDst->info.precision);
     return colDataSetVal(pDst, rowIdx, (const char*)&ts, false);
   }
 
   return colDataSetVal(pDst, rowIdx, pData, false);
 }
 
-static int32_t hJoinCopyTimestampRows(SColumnInfoData* pDst, int32_t dstIdx, const SColumnInfoData* pSrc,
-                                      int32_t srcIdx, int32_t rows) {
+static int32_t hJoinCopyProbeRows(SColumnInfoData* pDst, int32_t dstIdx,
+                                 const SColumnInfoData* pSrc, int32_t srcIdx,
+                                 int32_t rows, bool allowShared) {
   if (NULL == pDst || NULL == pSrc) {
     return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
   }
-  if (TSDB_DATA_TYPE_TIMESTAMP != pDst->info.type || TSDB_DATA_TYPE_TIMESTAMP != pSrc->info.type ||
+  if (pDst->info.type != TSDB_DATA_TYPE_TIMESTAMP ||
+      pSrc->info.type != TSDB_DATA_TYPE_TIMESTAMP ||
       pDst->info.precision == pSrc->info.precision) {
-    return colDataAssignNRows(pDst, dstIdx, pSrc, srcIdx, rows);
+    return colDataAssignNRowsExt(pDst, dstIdx, pSrc, srcIdx, rows, allowShared);
   }
 
   for (int32_t i = 0; i < rows; ++i) {
@@ -1025,14 +1052,29 @@ static int32_t hJoinCopyTimestampRows(SColumnInfoData* pDst, int32_t dstIdx, con
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t hJoinGetStoredKeyOffset(const SHJoinTableCtx* pBuild, const char* pKeyData, int32_t keyColIdx) {
+// Variable data can start at any byte offset in the input or the row page.
+static FORCE_INLINE int32_t hJoinVarDataSize(const char* pData) {
+  VarDataLenT len = 0;
+  TAOS_MEMCPY(&len, pData, sizeof(len));
+  return VARSTR_HEADER_SIZE + len;
+}
+
+static void hJoinSetStoredKeyOffsets(SHJoinTableCtx* pBuild,
+                                     const char* pKeyData) {
+  // Probe keys use a separate table context. Reuse the build key offsets here.
   int32_t offset = BitmapLen(pBuild->keyNum);
-  for (int32_t i = 0; i < keyColIdx; ++i) {
-    if (!BMIsNull(pKeyData, i)) {
-      offset += pBuild->keyCols[i].vardata ? varDataTLen(pKeyData + offset) : pBuild->keyCols[i].bytes;
+  for (int32_t i = 0; i < pBuild->keyNum; ++i) {
+    SHJoinColInfo* pKey = &pBuild->keyCols[i];
+    if (!pKey->isProjected) {
+      continue;
     }
+    if (BMIsNull(pKeyData, i)) {
+      pKey->bufOffset = -1;
+      continue;
+    }
+    pKey->bufOffset = offset;
+    offset += pKey->vardata ? sizeof(const char*) : pKey->bytes;
   }
-  return offset;
 }
 
 static int32_t hJoinCopyResRowsToBlock(SHJoinOperatorInfo* pJoin, int32_t rowNum, SBufRowInfo* pStart, SSDataBlock* pRes) {
@@ -1130,6 +1172,14 @@ int32_t hJoinCopyNMatchRowsToBlock(SHJoinOperatorInfo* pJoin, SSDataBlock* pRes,
     return TSDB_CODE_SUCCESS;
   }
 
+  if (startIdx < 0 || startIdx > pJoin->ctx.pProbeData->info.rows - rows ||
+      pRes->info.rows > (int64_t)pRes->info.capacity - rows) {
+    return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+  // Only a complete output batch can retain a broadcast across emitters.
+  bool allowShared = pRes->info.rows == 0 && pJoin->pFinFilter == NULL &&
+                     hJoinBlkReachThreshold(pJoin, rows);
+
   for (int32_t i = 0; i < pJoin->pResColNum; ++i) {
     if (pJoin->pResColMap[i]) {
       SColumnInfoData* pDst = taosArrayGet(pRes->pDataBlock, pBuild->valCols[buildIdx].dstSlot);
@@ -1140,7 +1190,9 @@ int32_t hJoinCopyNMatchRowsToBlock(SHJoinOperatorInfo* pJoin, SSDataBlock* pRes,
       SColumnInfoData* pSrc = taosArrayGet(pJoin->ctx.pProbeData->pDataBlock, pProbe->valCols[probeIdx].srcSlot);
       SColumnInfoData* pDst = taosArrayGet(pRes->pDataBlock, pProbe->valCols[probeIdx].dstSlot);
 
-      QRY_ERR_RET(hJoinCopyTimestampRows(pDst, pRes->info.rows, pSrc, startIdx, rows));
+      code = hJoinCopyProbeRows(pDst, pRes->info.rows, pSrc, startIdx, rows,
+                                allowShared);
+      QRY_ERR_RET(code);
 
       probeIdx++;
     }
@@ -1233,6 +1285,9 @@ static int32_t hJoinCopyBuildNMatchRowsToBlock(SHJoinOperatorInfo* pJoin, SSData
     char* pStoredKeyData = NULL;
     if (pKeyData == NULL) {
       HJ_ERR_RET(hJoinRetrieveKeyDataFromRowBufs(pJoin->pRowBufs, pRows[r], &pStoredKeyData));
+      if (pStoredKeyData != NULL) {
+        hJoinSetStoredKeyOffsets(pBuild, pStoredKeyData);
+      }
     }
 
     int32_t buildValIdx = 0;
@@ -1245,13 +1300,19 @@ static int32_t hJoinCopyBuildNMatchRowsToBlock(SHJoinOperatorInfo* pJoin, SSData
       SColumnInfoData* pDst = taosArrayGet(pRes->pDataBlock, pBuild->valCols[buildIdx].dstSlot);
       if (IS_HASH_JOIN_KEY_COL(pBuild->valCols[buildIdx].keyColIdx)) {
         if (pKeyData == NULL && pStoredKeyData != NULL) {
-          int32_t keyColIdx = pBuild->valCols[buildIdx].keyColIdx;
-          if (BMIsNull(pStoredKeyData, keyColIdx)) {
+          const SHJoinColInfo* pKey =
+              &pBuild->keyCols[pBuild->valCols[buildIdx].keyColIdx];
+          if (pKey->bufOffset < 0) {
             HJ_ERR_RET(colDataSetVal(pDst, startRow + r, NULL, true));
           } else {
-            HJ_ERR_RET(hJoinCopyTimestampCell(
-                pDst, startRow + r, pStoredKeyData + hJoinGetStoredKeyOffset(pBuild, pStoredKeyData, keyColIdx),
-                pBuild->keyCols[keyColIdx].precision, false));
+            const char* pKeyValue = pStoredKeyData + pKey->bufOffset;
+            if (pKey->vardata) {
+              const char* pShared = NULL;
+              TAOS_MEMCPY(&pShared, pKeyValue, sizeof(pShared));
+              pKeyValue = pShared;
+            }
+            HJ_ERR_RET(hJoinCopyTimestampCell(pDst, startRow + r, pKeyValue,
+                                              pKey->precision, false));
           }
         }
       } else {
@@ -1259,7 +1320,8 @@ static int32_t hJoinCopyBuildNMatchRowsToBlock(SHJoinOperatorInfo* pJoin, SSData
           HJ_ERR_RET(colDataSetVal(pDst, startRow + r, NULL, true));
         } else {
           HJ_ERR_RET(colDataSetVal(pDst, startRow + r, pValData, false));
-          pValData += pBuild->valCols[buildIdx].vardata ? varDataTLen(pValData) : pBuild->valCols[buildIdx].bytes;
+          const SHJoinColInfo* pVal = &pBuild->valCols[buildIdx];
+          pValData += pVal->vardata ? hJoinVarDataSize(pValData) : pVal->bytes;
         }
         buildValIdx++;
       }
@@ -1695,54 +1757,75 @@ static FORCE_INLINE void hJoinCopyValColsDataToBuf(SHJoinTableCtx* pTable, int32
 static FORCE_INLINE int32_t hJoinGetValBufFromPages(SHJoinOperatorInfo* pJoin, int32_t bufSize, char** pBuf,
                                                     SBufRowInfo* pRow);
 
-static int32_t hJoinStoreKeyColsDataToBuf(SHJoinOperatorInfo* pJoin, SHJoinTableCtx* pTable, int32_t rowIdx,
-                                          SBufRowInfo* pRow) {
-  size_t bufLen = BitmapLen(pTable->keyNum);
-  for (int32_t i = 0; i < pTable->keyNum; ++i) {
-    if (colDataIsNull_s(pTable->keyCols[i].colData, rowIdx)) {
-      continue;
-    }
-
-    if (pTable->keyCols[i].vardata) {
-      char* pData = pTable->keyCols[i].data + pTable->keyCols[i].offset[rowIdx];
-      bufLen += varDataTLen(pData);
-    } else {
-      bufLen += pTable->keyCols[i].bytes;
+static int32_t hJoinShareUnmatchedVarKey(SHJoinOperatorInfo* pJoin,
+                                         const char* pData, char* pDest) {
+  if (pJoin->pUnmatchedVarKeys == NULL) {
+    pJoin->pUnmatchedVarKeys = tSimpleHashInit(0, MurmurHash3_32);
+    if (pJoin->pUnmatchedVarKeys == NULL) {
+      return terrno;
     }
   }
 
-  SBufRowInfo keyRow = {.pageId = (uint16_t)-1};
-  char*       pKeyData = NULL;
-  HJ_ERR_RET(hJoinGetValBufFromPages(pJoin, bufLen, &pKeyData, &keyRow));
+  size_t len = hJoinVarDataSize(pData);
+  const void* pShared = NULL;
+  bool inserted = false;
+  HJ_ERR_RET(tSimpleHashGetOrPutKey(pJoin->pUnmatchedVarKeys, pData, len,
+                                    &pShared, &inserted));
+  if (inserted) pJoin->hashOwnedBytes += len;
+  TAOS_MEMCPY(pDest, &pShared, sizeof(pShared));
+  return TSDB_CODE_SUCCESS;
+}
 
-  TAOS_MEMSET(pKeyData, 0, BitmapLen(pTable->keyNum));
-  size_t offset = BitmapLen(pTable->keyNum);
+static int32_t hJoinStoreOutputKeys(SHJoinOperatorInfo* pJoin, int32_t rowIdx,
+                                   SBufRowInfo* pRow) {
+  SHJoinTableCtx* pTable = pJoin->pBuild;
+  size_t dataLen = 0;
   for (int32_t i = 0; i < pTable->keyNum; ++i) {
-    if (colDataIsNull_s(pTable->keyCols[i].colData, rowIdx)) {
+    const SHJoinColInfo* pKey = &pTable->keyCols[i];
+    if (pKey->isProjected && !colDataIsNull_s(pKey->colData, rowIdx)) {
+      dataLen += pKey->vardata ? sizeof(const char*) : pKey->bytes;
+    }
+  }
+  if (dataLen == 0) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  size_t bitmapSize = BitmapLen(pTable->keyNum);
+  SBufRowInfo keyRow = {.pageId = HJOIN_INVALID_PAGE_ID};
+  char*       pKeyData = NULL;
+  HJ_ERR_RET(hJoinGetValBufFromPages(pJoin, bitmapSize + dataLen, &pKeyData,
+                                    &keyRow));
+
+  TAOS_MEMSET(pKeyData, 0, bitmapSize);
+  size_t offset = bitmapSize;
+  for (int32_t i = 0; i < pTable->keyNum; ++i) {
+    const SHJoinColInfo* pKey = &pTable->keyCols[i];
+    if (!pKey->isProjected) {
+      continue;
+    }
+    if (colDataIsNull_s(pKey->colData, rowIdx)) {
       colDataSetNull_f(pKeyData, i);
       continue;
     }
 
-    char* pData = NULL;
-    int32_t bytes = 0;
-    if (pTable->keyCols[i].vardata) {
-      pData = pTable->keyCols[i].data + pTable->keyCols[i].offset[rowIdx];
-      bytes = varDataTLen(pData);
-    } else {
-      pData = pTable->keyCols[i].data + pTable->keyCols[i].bytes * rowIdx;
-      bytes = pTable->keyCols[i].bytes;
+    if (pKey->vardata) {
+      const char* pData = pKey->data + pKey->offset[rowIdx];
+      HJ_ERR_RET(hJoinShareUnmatchedVarKey(pJoin, pData, pKeyData + offset));
+      offset += sizeof(const char*);
+      continue;
     }
-    if (TSDB_DATA_TYPE_TIMESTAMP == pTable->keyCols[i].type &&
-        pTable->keyCols[i].sourcePrecision != pTable->keyCols[i].precision) {
+    const char* pData = pKey->data + pKey->bytes * rowIdx;
+    if (TSDB_DATA_TYPE_TIMESTAMP == pKey->type &&
+        pKey->sourcePrecision != pKey->precision) {
       int64_t timestampKey = 0;
       TAOS_MEMCPY(&timestampKey, pData, sizeof(timestampKey));
-      timestampKey = convertTimePrecision(timestampKey, pTable->keyCols[i].sourcePrecision,
-                                          pTable->keyCols[i].precision);
+      timestampKey = convertTimePrecision(timestampKey, pKey->sourcePrecision,
+                                          pKey->precision);
       TAOS_MEMCPY(pKeyData + offset, &timestampKey, sizeof(timestampKey));
     } else {
-      TAOS_MEMCPY(pKeyData + offset, pData, bytes);
+      TAOS_MEMCPY(pKeyData + offset, pData, pKey->bytes);
     }
-    offset += bytes;
+    offset += pKey->bytes;
   }
 
   pRow->keyPageId = keyRow.pageId;
@@ -1756,7 +1839,7 @@ static FORCE_INLINE int32_t hJoinGetValBufFromPages(SHJoinOperatorInfo* pJoin, i
                                                     SBufRowInfo* pRow) {
   SArray* pPages = pJoin->pRowBufs;
   if (0 == bufSize) {
-    pRow->pageId = -1;
+    pRow->pageId = HJOIN_INVALID_PAGE_ID;
     return TSDB_CODE_SUCCESS;
   }
 
@@ -1810,7 +1893,9 @@ static FORCE_INLINE int32_t hJoinGetValBufSize(SHJoinTableCtx* pTable, int32_t r
 static void hJoinUpdateHashMemPeak(SHJoinOperatorInfo* pJoin) {
   uint64_t pages =
       pJoin->pRowBufs == NULL ? 0 : (uint64_t)taosArrayGetSize(pJoin->pRowBufs) * HASH_JOIN_DEFAULT_PAGE_SIZE;
-  uint64_t bytes = pages + pJoin->hashOwnedBytes + tSimpleHashGetMemSize(pJoin->pKeyHash);
+  uint64_t bytes = pages + pJoin->hashOwnedBytes +
+      tSimpleHashGetMemSize(pJoin->pKeyHash) +
+      tSimpleHashGetMemSize(pJoin->pUnmatchedVarKeys);
   if (bytes > pJoin->execInfo.hashMemPeakBytes) {
     pJoin->execInfo.hashMemPeakBytes = bytes;
   }
@@ -1843,7 +1928,7 @@ static int32_t hJoinAddRowToHashImpl(SHJoinOperatorInfo* pJoin, SGroupData* pGro
   if (NULL == pGroup) {
     pRow->grpRowIdx = 0;
     pRow->next = NULL;
-    pRow->keyPageId = (uint16_t)-1;
+    pRow->keyPageId = HJOIN_INVALID_PAGE_ID;
     pRow->keyOffset = 0;
     group.rowsNum = 1;
     code = tSimpleHashPut(pJoin->pKeyHash, pTable->keyData, keyLen, &group, sizeof(group));
@@ -1856,7 +1941,7 @@ static int32_t hJoinAddRowToHashImpl(SHJoinOperatorInfo* pJoin, SGroupData* pGro
   } else {
     pRow->grpRowIdx = pGroup->rowsNum;
     pRow->next = pGroup->rows;
-    pRow->keyPageId = (uint16_t)-1;
+    pRow->keyPageId = HJOIN_INVALID_PAGE_ID;
     pRow->keyOffset = 0;
     pGroup->rows = pRow;
     ++pGroup->rowsNum;
@@ -1865,22 +1950,19 @@ static int32_t hJoinAddRowToHashImpl(SHJoinOperatorInfo* pJoin, SGroupData* pGro
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t hJoinAddBuildNullRowToList(SHJoinOperatorInfo* pJoin, SSDataBlock* pBlock, int32_t rowIdx) {
+static int32_t hJoinAddUnmatchedBuildRow(SHJoinOperatorInfo* pJoin,
+                                         int32_t rowIdx) {
   SHJoinTableCtx* pBuild = pJoin->pBuild;
-  int32_t code = hJoinSetValColsData(pBlock, pBuild);
-  if (code) {
-    return code;
-  }
 
   SBufRowInfo* pRow = NULL;
   pRow = taosMemoryMalloc(sizeof(SBufRowInfo));
   if (NULL == pRow) {
     return terrno;
   }
-  pRow->keyPageId = (uint16_t)-1;
+  pRow->keyPageId = HJOIN_INVALID_PAGE_ID;
   pRow->keyOffset = 0;
 
-  code = hJoinStoreKeyColsDataToBuf(pJoin, pBuild, rowIdx, pRow);
+  int32_t code = hJoinStoreOutputKeys(pJoin, rowIdx, pRow);
   if (code) {
     taosMemoryFree(pRow);
     return code;
@@ -1902,15 +1984,12 @@ static int32_t hJoinAddBuildNullRowToList(SHJoinOperatorInfo* pJoin, SSDataBlock
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t hJoinAddRowToHash(SHJoinOperatorInfo* pJoin, SSDataBlock* pBlock, size_t keyLen, int32_t rowIdx) {
+static int32_t hJoinAddRowToHash(SHJoinOperatorInfo* pJoin, size_t keyLen,
+                                int32_t rowIdx) {
   SHJoinTableCtx* pBuild = pJoin->pBuild;
-  int32_t code = hJoinSetValColsData(pBlock, pBuild);
-  if (code) {
-    return code;
-  }
 
   SGroupData* pGroup = tSimpleHashGet(pJoin->pKeyHash, pBuild->keyData, keyLen);
-  code = hJoinAddRowToHashImpl(pJoin, pGroup, pBuild, keyLen, rowIdx);
+  int32_t code = hJoinAddRowToHashImpl(pJoin, pGroup, pBuild, keyLen, rowIdx);
   if (code) {
     return code;
   }
@@ -1983,6 +2062,48 @@ static bool hJoinCanFilterTimeRange(const SHJoinTableCtx* pTable, const SSDataBl
     }
   }
   return true;
+}
+
+static bool hJoinTimestampCanMatch(const SColumnInfoData* pCol, int32_t row,
+                                  const STimeWindow* pRange) {
+  if (colDataIsNull_s(pCol, row)) {
+    return false;
+  }
+  TSKEY ts = taosGetInt64Aligned((TSKEY*)colDataGetData(pCol, row));
+  return ts >= pRange->skey && ts <= pRange->ekey;
+}
+
+static bool hJoinGetMatchRows(SHJoinOperatorInfo* pJoin, SHJoinTableCtx* pTable,
+                              SSDataBlock* pBlock, int32_t* startIdx,
+                              int32_t* endIdx) {
+  if (!hJoinCanFilterTimeRange(pTable, pBlock)) {
+    return true;
+  }
+  if (!pJoin->matchRangeOnly) {
+    return hJoinFilterTimeRange(pBlock, &pJoin->tblTimeRange,
+                                pTable->primCol->srcSlot, startIdx, endIdx);
+  }
+  if (HJ_PRIM_NONE != pTable->primCtx.type) {
+    return true;
+  }
+
+  // Hash inputs need not be ordered. Trim only a prefix and suffix that
+  // cannot match, leaving the residual ON filter to check the middle.
+  const STimeWindow* pRange = &pJoin->tblTimeRange;
+  if (pRange->skey > pRange->ekey) {
+    return false;
+  }
+  const SColumnInfoData* pCol =
+      taosArrayGet(pBlock->pDataBlock, pTable->primCol->srcSlot);
+  while (*startIdx <= *endIdx &&
+         !hJoinTimestampCanMatch(pCol, *startIdx, pRange)) {
+    ++*startIdx;
+  }
+  while (*endIdx > *startIdx &&
+         !hJoinTimestampCanMatch(pCol, *endIdx, pRange)) {
+    --*endIdx;
+  }
+  return *startIdx <= *endIdx;
 }
 
 static int32_t hJoinBindLegacyMultiGroupBlock(SHJoinOperatorInfo* pJoin, SHJoinTableCtx* pTable,
@@ -2149,17 +2270,26 @@ static int32_t hJoinAddBlockRowsToHash(SSDataBlock* pBlock, SHJoinOperatorInfo* 
 
   SHJoinTableCtx* pBuild = pJoin->pBuild;
   int32_t startIdx = 0, endIdx = pBlock->info.rows - 1;
-  if (hJoinCanFilterTimeRange(pBuild, pBlock) &&
-      !hJoinFilterTimeRange(pBlock, &pJoin->tblTimeRange, pBuild->primCol->srcSlot, &startIdx, &endIdx)) {
-    return TSDB_CODE_SUCCESS;
+  if (!hJoinGetMatchRows(pJoin, pBuild, pBlock, &startIdx, &endIdx)) {
+    if (!pJoin->matchRangeOnly || pJoin->joinType != JOIN_TYPE_FULL) {
+      return TSDB_CODE_SUCCESS;
+    }
+    startIdx = 0;
+    endIdx = -1;
   }
 
   HJ_ERR_RET(hJoinLaunchPrimExpr(pBlock, pBuild, startIdx, endIdx));
   HJ_ERR_RET(hJoinLaunchKeyExprs(pBlock, pBuild));
+  HJ_ERR_RET(hJoinSetKeyColsData(pBlock, pBuild));
+  HJ_ERR_RET(hJoinSetValColsData(pBlock, pBuild));
 
-  int32_t code = hJoinSetKeyColsData(pBlock, pBuild);
-  if (code) {
-    return code;
+  if (pJoin->matchRangeOnly && pJoin->joinType == JOIN_TYPE_FULL) {
+    for (int32_t i = 0; i < startIdx; ++i) {
+      HJ_ERR_RET(hJoinAddUnmatchedBuildRow(pJoin, i));
+    }
+    for (int32_t i = endIdx + 1; i < pBlock->info.rows; ++i) {
+      HJ_ERR_RET(hJoinAddUnmatchedBuildRow(pJoin, i));
+    }
   }
 
   size_t bufLen = 0;
@@ -2168,18 +2298,15 @@ static int32_t hJoinAddBlockRowsToHash(SSDataBlock* pBlock, SHJoinOperatorInfo* 
     HJ_ERR_RET(hJoinCopyKeyColsDataToBuf(pBuild, i, &bufLen, &nullKey));
     if (nullKey) {
       if (JOIN_TYPE_FULL == pJoin->joinType) {
-        HJ_ERR_RET(hJoinAddBuildNullRowToList(pJoin, pBlock, i));
+        HJ_ERR_RET(hJoinAddUnmatchedBuildRow(pJoin, i));
       }
       continue;
     }
     HJ_ERR_RET(hJoinCollectStreamFilterRow(pJoin, pBlock, i));
-    code = hJoinAddRowToHash(pJoin, pBlock, bufLen, i);
-    if (code) {
-      return code;
-    }
+    HJ_ERR_RET(hJoinAddRowToHash(pJoin, bufLen, i));
   }
 
-  return code;
+  return TSDB_CODE_SUCCESS;
 }
 
 int32_t hJoinBuildHash(struct SOperatorInfo* pOperator, bool* queryDone) {
@@ -2287,8 +2414,7 @@ static int32_t hJoinPrepareStart(struct SOperatorInfo* pOperator, SSDataBlock* p
   SHJoinOperatorInfo* pJoin = pOperator->info;
   SHJoinTableCtx* pProbe = pJoin->pProbe;
   int32_t startIdx = 0, endIdx = pBlock->info.rows - 1;
-  if (hJoinCanFilterTimeRange(pProbe, pBlock) &&
-      !hJoinFilterTimeRange(pBlock, &pJoin->tblTimeRange, pProbe->primCol->srcSlot, &startIdx, &endIdx)) {
+  if (!hJoinGetMatchRows(pJoin, pProbe, pBlock, &startIdx, &endIdx)) {
     if (!IS_INNER_NONE_JOIN(pJoin->joinType, pJoin->subType)) {
       pJoin->ctx.probeEndIdx = -1;
       pJoin->ctx.probePostIdx = 0;
@@ -2338,7 +2464,7 @@ void hJoinSetDone(struct SOperatorInfo* pOperator) {
 
   SHJoinOperatorInfo* pInfo = pOperator->info;
   hJoinDestroyKeyHash(&pInfo->pKeyHash);
-  hJoinFreeRowList(&pInfo->ctx.pBuildNullRows);
+  hJoinFreeUnmatchedBuildRows(pInfo);
 
   qDebug("hash Join done");
 }
@@ -2501,7 +2627,7 @@ static void hJoinReleaseCurrentGroup(SHJoinOperatorInfo* pJoin) {
   streamJoinFilterDestroy(&pJoin->pStreamFilter);
   pJoin->streamFilterFallback = STREAM_JOIN_FILTER_NO_FALLBACK;
   hJoinReleaseHashMemory(pJoin);
-  hJoinFreeRowList(&pJoin->ctx.pBuildNullRows);
+  hJoinFreeUnmatchedBuildRows(pJoin);
   blockDataDestroy(pJoin->pPendingProbe);
   pJoin->pPendingProbe = NULL;
   pJoin->ctx = (SHJoinCtx){0};
@@ -2727,7 +2853,6 @@ static int32_t hJoinSingleGroupMainProcess(struct SOperatorInfo* pOperator, SSDa
   int32_t             code = TSDB_CODE_SUCCESS;
   int32_t             lino = 0;
   SSDataBlock*        pRes = pJoin->finBlk;
-  bool                finFilterApplied = false;
 
   QRY_PARAM_CHECK(pResBlock);
   *pResBlock = NULL;
@@ -2754,28 +2879,10 @@ static int32_t hJoinSingleGroupMainProcess(struct SOperatorInfo* pOperator, SSDa
   }
 
   blockDataCleanup(pRes);
-
-  if (pJoin->ctx.rowRemains) {
-    code = (*pJoin->joinFp)(pOperator);
-    QUERY_CHECK_CODE(code, lino, _end);
-
-    if (pRes->info.rows > 0 && pJoin->pFinFilter != NULL) {
-      code = doFilterWithTaskCorrelation(pRes, pJoin->pFinFilter, NULL, NULL, pOperator->pTaskInfo);
-      QUERY_CHECK_CODE(code, lino, _end);
-      finFilterApplied = true;
-    }
-
-    if (pRes->info.rows > 0) {
-      code = hJoinUpdateResTsWindow(pJoin, pRes);
-      QUERY_CHECK_CODE(code, lino, _end);
-      *pResBlock = pRes;
-      return code;
-    }
-
-    if (pJoin->ctx.limit != INT64_MAX && pJoin->pFinFilter == NULL && pJoin->execInfo.resRows >= pJoin->ctx.limit) {
-      hJoinSetDone(pOperator);
-      goto _end;
-    }
+  if (pJoin->pFinFilter == NULL &&
+      pJoin->execInfo.resRows >= pJoin->ctx.limit) {
+    hJoinSetDone(pOperator);
+    goto _end;
   }
 
   while (true) {
@@ -2784,53 +2891,50 @@ static int32_t hJoinSingleGroupMainProcess(struct SOperatorInfo* pOperator, SSDa
       QUERY_CHECK_CODE(code, lino, _end);
     }
 
-    SSDataBlock* pBlock = NULL;
-    code = hJoinGetNextDownstreamBlock(pOperator, pJoin->pProbe->downStreamIdx, &pBlock);
-    QUERY_CHECK_CODE(code, lino, _end);
-    if (NULL == pBlock) {
-      if (pJoin->probeEndFp != NULL) {
+    if (pJoin->ctx.rowRemains) {
+      code = (*pJoin->joinFp)(pOperator);
+      QUERY_CHECK_CODE(code, lino, _end);
+    } else {
+      SSDataBlock* pBlock = NULL;
+      code = hJoinGetNextDownstreamBlock(pOperator,
+                                         pJoin->pProbe->downStreamIdx, &pBlock);
+      QUERY_CHECK_CODE(code, lino, _end);
+      if (pBlock != NULL) {
+        pJoin->execInfo.probeBlkNum++;
+        pJoin->execInfo.probeBlkRows += pBlock->info.rows;
+        code = hJoinPrepareStart(pOperator, pBlock);
+        QUERY_CHECK_CODE(code, lino, _end);
+        if (!hJoinBlkReachThreshold(pJoin, pRes->info.rows)) {
+          continue;
+        }
+      } else {
         bool needBreak = false;
         bool needContinue = false;
-        code = pJoin->probeEndFp(pJoin, &needBreak, &needContinue);
-        QUERY_CHECK_CODE(code, lino, _end);
-
-        if (needBreak) {
-          break;
+        if (pJoin->probeEndFp != NULL) {
+          code = pJoin->probeEndFp(pJoin, &needBreak, &needContinue);
+          QUERY_CHECK_CODE(code, lino, _end);
         }
-
         if (needContinue) {
           continue;
         }
+        if (!needBreak) {
+          hJoinSetDone(pOperator);
+        }
       }
-      hJoinSetDone(pOperator);
-      break;
-    }
-
-    pJoin->execInfo.probeBlkNum++;
-    pJoin->execInfo.probeBlkRows += pBlock->info.rows;
-
-    code = hJoinPrepareStart(pOperator, pBlock);
-    QUERY_CHECK_CODE(code, lino, _end);
-
-    if (!hJoinBlkReachThreshold(pJoin, pRes->info.rows)) {
-      continue;
     }
 
     if (pRes->info.rows > 0 && pJoin->pFinFilter != NULL) {
-      code = doFilterWithTaskCorrelation(pRes, pJoin->pFinFilter, NULL, NULL, pOperator->pTaskInfo);
+      code = doFilterWithTaskCorrelation(pRes, pJoin->pFinFilter, NULL, NULL,
+                                         pTaskInfo);
       QUERY_CHECK_CODE(code, lino, _end);
-      finFilterApplied = true;
     }
 
-    if (pRes->info.rows > 0) {
+    if (pRes->info.rows > 0 || pOperator->status == OP_EXEC_DONE) {
       break;
     }
   }
 
 _end:
-  if (code == TSDB_CODE_SUCCESS && pRes->info.rows > 0 && pJoin->pFinFilter != NULL && !finFilterApplied) {
-    code = doFilterWithTaskCorrelation(pRes, pJoin->pFinFilter, NULL, NULL, pOperator->pTaskInfo);
-  }
   if (code == TSDB_CODE_SUCCESS && pRes->info.rows > 0) {
     code = hJoinUpdateResTsWindow(pJoin, pRes);
   }
@@ -2872,6 +2976,7 @@ static void destroyHashJoinOperator(void* param) {
   streamJoinFilterDestroy(&pJoinOperator->pStreamFilter);
   streamJoinFilterSpecClear(&pJoinOperator->streamFilterSpec);
   hJoinReleaseHashMemory(pJoinOperator);
+  hJoinFreeUnmatchedBuildRows(pJoinOperator);
 
   hJoinFreeTableInfo(&pJoinOperator->tbs[0]);
   hJoinFreeTableInfo(&pJoinOperator->tbs[1]);
@@ -2981,7 +3086,7 @@ static int32_t resetHashJoinOperState(SOperatorInfo* pOper) {
   pHjOper->streamFilterResolved = false;
   pHjOper->streamFilterEligible = false;
   pHjOper->streamFilterFallback = STREAM_JOIN_FILTER_NO_FALLBACK;
-  hJoinFreeRowList(&pHjOper->ctx.pBuildNullRows);
+  hJoinFreeUnmatchedBuildRows(pHjOper);
   pHjOper->ctx = (SHJoinCtx){0};
   pHjOper->ctx.limit = limit;
   pHjOper->keyHashBuilt = false;
@@ -3055,6 +3160,8 @@ int32_t createHashJoinOperatorInfo(SOperatorInfo** pDownstream, int32_t numOfDow
 
   pInfo->tblTimeRange.skey = pJoinNode->timeRange.skey;
   pInfo->tblTimeRange.ekey = pJoinNode->timeRange.ekey;
+  pInfo->matchRangeOnly =
+      pJoinNode->timeRangeTarget == HASH_JOIN_TIME_RANGE_MATCH_ONLY;
   pInfo->multiGroupJoin = pJoinNode->multiGroupJoin;
   pInfo->multiGroupPhase = HJOIN_MULTI_GROUP_BUILD;
 

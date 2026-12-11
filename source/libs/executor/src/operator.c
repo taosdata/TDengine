@@ -18,6 +18,7 @@
 #include "executorInt.h"
 #include "executor.h"
 #include "function.h"
+#include "filter.h"
 #include "operator.h"
 #include "osTime.h"
 #include "query.h"
@@ -104,14 +105,34 @@ void setOperatorRowStateCleanupFn(SOperatorInfo* pOperator, __optr_close_fn_t cl
   pOperator->fpSet.rowStateCleanupFn = cleanupFn;
 }
 
+// A stream Runner task runs on a snode, which has no vnode attached: stRunnerBuildTask()
+// builds the task from a zeroed SReadHandle, so the task's storage API carries no meta reader.
+// TagRefSource must then resolve the referenced tags over RPC instead of scanning local meta.
+// createOperator() uses this predicate to choose the execution path; buildTagRefSourceScanNode()
+// keeps its own full three-pointer check as defence in depth on the local path only.
+static bool tagRefSourceNeedsRemoteResolve(SExecTaskInfo* pTaskInfo) {
+  return pTaskInfo != NULL && pTaskInfo->storageAPI.metaReaderFn.initReader == NULL;
+}
+
 static int32_t buildTagRefSourceScanNode(SReadHandle* pHandle, STagRefSourcePhysiNode* pTagRefSourceNode,
                                          SExecTaskInfo* pTaskInfo, SScanPhysiNode* pScanNode) {
   if (pHandle == NULL || pTagRefSourceNode == NULL || pTaskInfo == NULL || pScanNode == NULL) {
     return TSDB_CODE_INVALID_PARA;
   }
 
-  SMetaReader mr = {0};
+  SMetaReader  mr = {0};
   SStorageAPI* pAPI = &pTaskInfo->storageAPI;
+
+  // Defence in depth: this builder reaches every meta reader entry point below, so verify the
+  // whole set instead of only the one used to make the remote/local decision. getTableEntryByUid
+  // and metaFn.extractTagVal are checked as well because tagRefSourceScanOneTable() needs them
+  // once the table list has been built.
+  if (pAPI->metaReaderFn.initReader == NULL || pAPI->metaReaderFn.clearReader == NULL ||
+      pAPI->metaReaderFn.getTableEntryByName == NULL || pAPI->metaReaderFn.getTableEntryByUid == NULL ||
+      pAPI->metaFn.extractTagVal == NULL) {
+    qError("%s: storage API not initialized, a TagRefSource plan cannot be executed here", __func__);
+    return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
 
   pAPI->metaReaderFn.initReader(&mr, pHandle->vnode, META_READER_LOCK, &pAPI->metaFn, pHandle->txnId);
   int32_t code = pAPI->metaReaderFn.getTableEntryByName(&mr, pTagRefSourceNode->sourceTableName.tname);
@@ -322,6 +343,75 @@ int32_t stopTableScanOperator(SOperatorInfo* pOperator, const char* pIdStr, SSto
   return p.code;
 }
 
+// The child is the completed LEFT JOIN. A missing group already has a
+// typed NULL candidate. Only rows reaching this scalar call are checked.
+typedef struct {
+  int16_t countSlotId;
+  int16_t valueSlotId;
+} SScalarCheckOperatorInfo;
+
+static void destroyScalarCheckInfo(void* info) { taosMemoryFree(info); }
+
+static int32_t nextScalarCheck(SOperatorInfo* op, SSDataBlock** result) {
+  const SScalarCheckOperatorInfo* info = op->info;
+  *result = NULL;
+  for (;;) {
+    SSDataBlock* block = NULL;
+    int32_t code = getNextBlockFromDownstreamChecked(op, 0, true, &block);
+    if (code) T_LONG_JMP(op->pTaskInfo->env, code);
+    if (block == NULL) {
+      setOperatorCompleted(op);
+      return TSDB_CODE_SUCCESS;
+    }
+    SColumnInfoData* col = taosArrayGet(block->pDataBlock, info->countSlotId);
+    SColumnInfoData* candidate = taosArrayGet(block->pDataBlock, info->valueSlotId);
+    if (!candidate || !col || col->info.type != TSDB_DATA_TYPE_BIGINT)
+      T_LONG_JMP(op->pTaskInfo->env, TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
+    for (int32_t row = 0; row < block->info.rows; ++row) {
+      int64_t rows = colDataIsNull_s(col, row) ? 0 : GET_INT64_VAL(colDataGetData(col, row));
+      if (rows > 1) T_LONG_JMP(op->pTaskInfo->env, TSDB_CODE_PAR_INVALID_SCALAR_SUBQ_RES_ROWS);
+      if (rows == 0) colDataSetNULL(candidate, row);
+    }
+    code = doFilter(block, op->exprSupp.pFilterInfo, NULL, NULL);
+    if (code) T_LONG_JMP(op->pTaskInfo->env, code);
+    if (block->info.rows) {
+      *result = block;
+      return TSDB_CODE_SUCCESS;
+    }
+  }
+}
+
+static int32_t createScalarCheck(SScalarCheckPhysiNode* check, SOperatorInfo* child,
+                                 SExecTaskInfo* task, SOperatorInfo** result) {
+  SNode* count = nodesListGetNode(check->pProjections, 0);
+  SNode* value = nodesListGetNode(check->pProjections, 1);
+  if (LIST_LENGTH(check->pProjections) != 2 || !value || nodeType(value) != QUERY_NODE_COLUMN ||
+      ((SColumnNode*)value)->slotId < 0 || !count || nodeType(count) != QUERY_NODE_COLUMN ||
+      ((SColumnNode*)count)->slotId < 0 || ((SColumnNode*)count)->node.resType.type != TSDB_DATA_TYPE_BIGINT)
+    return TSDB_CODE_QRY_INVALID_MSG;
+  SScalarCheckOperatorInfo slots = {.countSlotId = ((SColumnNode*)count)->slotId,
+                                    .valueSlotId = ((SColumnNode*)value)->slotId};
+  SOperatorInfo* op = taosMemoryCalloc(1, sizeof(SOperatorInfo));
+  if (!op) return terrno;
+  SScalarCheckOperatorInfo* info = taosMemoryMalloc(sizeof(*info));
+  if (info == NULL) {
+    int32_t code = terrno;
+    taosMemoryFree(op);
+    return code;
+  }
+  *info = slots;
+  op->pPhyNode = check;
+  setOperatorInfo(op, "Scalar Row Check", QUERY_NODE_PHYSICAL_PLAN_SCALAR_CHECK, false, OP_NOT_OPENED, info, task);
+  initOperatorCostInfo(op);
+  op->fpSet = createOperatorFpSet(optrDummyOpenFn, nextScalarCheck, NULL, destroyScalarCheckInfo, optrDefaultBufFn, NULL,
+                                  optrDefaultGetNextExtFn, NULL);
+  int32_t code = filterInitFromNode(check->node.pConditions, &op->exprSupp.pFilterInfo, 0, NULL);
+  if (!code) code = appendDownstream(op, &child, 1);
+  if (code) destroyOperator(op);
+  else *result = op;
+  return code;
+}
+
 int32_t createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHandle* pHandle, SNode* pTagCond,
                        SNode* pTagIndexCond, const char* pUser, const char* dbname, SOperatorInfo** pOptrInfo,
                        EOPTR_EXEC_MODEL model) {
@@ -502,6 +592,14 @@ int32_t createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHand
       code = createTableCountScanOperatorInfo(pHandle, pTblCountScanNode, pTaskInfo, &pOperator);
     } else if (QUERY_NODE_PHYSICAL_PLAN_TAG_SCAN == type) {
       STagScanPhysiNode* pTagScanPhyNode = (STagScanPhysiNode*)pPhyNode;
+      if (pHandle->vnode != NULL && pTaskInfo->execModel == OPTR_EXEC_MODEL_BATCH &&
+          pTaskInfo->pStreamRuntimeInfo == NULL &&
+          pTaskInfo->storageAPI.metaFn.isVirtualSuperTable != NULL &&
+          pTaskInfo->storageAPI.metaFn.isVirtualSuperTable(pHandle->vnode, pTagScanPhyNode->scan.suid,
+                                                        pHandle->txnId)) {
+        // The ctb index only contains stored tags, not resolved tag-ref values.
+        pTagScanPhyNode->onlyMetaCtbIdx = false;
+      }
       STableListInfo*    pTableListInfo = tableListCreate();
       if (!pTableListInfo) {
         pTaskInfo->code = terrno;
@@ -546,43 +644,54 @@ int32_t createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHand
       }
     } else if (QUERY_NODE_PHYSICAL_PLAN_TAG_REF_SOURCE == type) {
       STagRefSourcePhysiNode* pTagRefSourceNode = (STagRefSourcePhysiNode*)pPhyNode;
-      STableListInfo*         pTableListInfo = tableListCreate();
       SScanPhysiNode          sourceScan = {0};
-      if (!pTableListInfo) {
+
+      // A stream Runner task executes on a snode, which has no vnode attached: the read
+      // handle carries a zeroed storage API, so the local meta scans below are unavailable.
+      // The operator then resolves the referenced tags over RPC from the source table's
+      // config (tagRefSourceResolveRemote), which needs neither a table list nor vg mapping.
+      bool            remoteTagRef = tagRefSourceNeedsRemoteResolve(pTaskInfo);
+      STableListInfo* pTableListInfo = remoteTagRef ? NULL : tableListCreate();
+      if (!remoteTagRef && !pTableListInfo) {
         pTaskInfo->code = terrno;
         qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(terrno));
         return terrno;
       }
 
-      code = buildTagRefSourceScanNode(pHandle, pTagRefSourceNode, pTaskInfo, &sourceScan);
-      if (code != TSDB_CODE_SUCCESS) {
-        pTaskInfo->code = code;
-        tableListDestroy(pTableListInfo);
-        return code;
-      }
-
-      code = initQueriedTableSchemaInfo(pHandle, &sourceScan, dbname, pTaskInfo);
-      if (code != TSDB_CODE_SUCCESS) {
-        pTaskInfo->code = code;
-        tableListDestroy(pTableListInfo);
-        return code;
-      }
-
-      if (pHandle) {
-        code = createScanTableListInfo(&sourceScan, NULL, false, pHandle, pTableListInfo, pTagCond, pTagIndexCond,
-                                       pTaskInfo, NULL);
+      if (!remoteTagRef) {
+        code = buildTagRefSourceScanNode(pHandle, pTagRefSourceNode, pTaskInfo, &sourceScan);
         if (code != TSDB_CODE_SUCCESS) {
           pTaskInfo->code = code;
-          qError("failed to getTableList for TagRefSource, code:%s", tstrerror(code));
           tableListDestroy(pTableListInfo);
           return code;
         }
+
+        code = initQueriedTableSchemaInfo(pHandle, &sourceScan, dbname, pTaskInfo);
+        if (code != TSDB_CODE_SUCCESS) {
+          pTaskInfo->code = code;
+          tableListDestroy(pTableListInfo);
+          return code;
+        }
+
+        if (pHandle) {
+          code = createScanTableListInfo(&sourceScan, NULL, false, pHandle, pTableListInfo, pTagCond, pTagIndexCond,
+                                         pTaskInfo, NULL);
+          if (code != TSDB_CODE_SUCCESS) {
+            pTaskInfo->code = code;
+            qError("failed to getTableList for TagRefSource, code:%s", tstrerror(code));
+            tableListDestroy(pTableListInfo);
+            return code;
+          }
+        }
       }
 
-      code = createTagRefSourceOperatorInfo(pTagRefSourceNode, pHandle, pTableListInfo, pTaskInfo, &pOperator);
+      code = createTagRefSourceOperatorInfo(pTagRefSourceNode, pHandle, pTableListInfo, remoteTagRef,
+                                            pTaskInfo, &pOperator);
       if (code) {
         pTaskInfo->code = code;
-        tableListDestroy(pTableListInfo);
+        if (pTableListInfo != NULL) {
+          tableListDestroy(pTableListInfo);
+        }
         return code;
       }
     } else if (QUERY_NODE_PHYSICAL_PLAN_BLOCK_DIST_SCAN == type) {
@@ -724,7 +833,13 @@ int32_t createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHand
   }
 
   SOperatorInfo* pOptr = NULL;
-  if (QUERY_NODE_PHYSICAL_PLAN_PROJECT == type) {
+  if (QUERY_NODE_PHYSICAL_PLAN_SCALAR_CHECK == type) {
+    code = size == 1 ? createScalarCheck((SScalarCheckPhysiNode*)pPhyNode, ops[0], pTaskInfo, &pOptr)
+                     : TSDB_CODE_QRY_INVALID_MSG;
+    if (code) {
+      for (size_t i = 0; i < size; ++i) destroyOperator(ops[i]);
+    }
+  } else if (QUERY_NODE_PHYSICAL_PLAN_PROJECT == type) {
     code = createProjectOperatorInfo(ops[0], (SProjectPhysiNode*)pPhyNode, pTaskInfo, &pOptr);
   } else if (QUERY_NODE_PHYSICAL_PLAN_HASH_AGG == type) {
     SAggPhysiNode* pAggNode = (SAggPhysiNode*)pPhyNode;
@@ -1305,7 +1420,9 @@ int32_t resetAggSup(SExprSupp* pExprSupp, SAggSupporter* pSup, SExecTaskInfo* pT
                     SFunctionStateStore* pStore) {
   int32_t    code = 0, lino = 0, num = 0;
   SExprInfo* pExprInfo = NULL;
+  bool       hasWindowOrGroup = pExprSupp->hasWindowOrGroup;
   cleanupExprSuppWithoutFilter(pExprSupp);
+  pExprSupp->hasWindowOrGroup = hasWindowOrGroup;
   cleanupAggSup(pSup);
   code = createExprInfo(pNodeList, pGroupKeys, &pExprInfo, &num);
   QUERY_CHECK_CODE(code, lino, _error);
