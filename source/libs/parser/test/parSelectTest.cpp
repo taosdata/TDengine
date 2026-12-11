@@ -1368,6 +1368,119 @@ TEST_F(ParserSelectDdlTest, isBooleanTestUnknownRemainsNonReserved) {
   run("SELECT true, false FROM t1");
 }
 
+TEST_F(ParserSelectDdlTest, unaryBangNotSyntaxAndPrecedence) {
+  useDb("root", "test");
+
+  // `!c1` builds the same LOGIC_COND_TYPE_NOT node as keyword NOT.
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) return;
+    const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+    ASSERT_EQ(1, LIST_LENGTH(pSelect->pProjectionList));
+    const SNode* pExpr = nodesListGetNode(pSelect->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pExpr));
+    const auto* pNot = (const SLogicConditionNode*)pExpr;
+    ASSERT_EQ(LOGIC_COND_TYPE_NOT, pNot->condType);
+    ASSERT_EQ(1, LIST_LENGTH(pNot->pParameterList));
+    EXPECT_EQ(QUERY_NODE_COLUMN, nodeType(nodesListGetNode(pNot->pParameterList, 0)));
+  });
+  run("SELECT !c1 FROM t1");
+
+  // NULL operand is accepted and still produces a NOT node.
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) return;
+    const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+    const SNode* pExpr = nodesListGetNode(pSelect->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pExpr));
+    EXPECT_EQ(LOGIC_COND_TYPE_NOT, ((const SLogicConditionNode*)pExpr)->condType);
+  });
+  run("SELECT !NULL FROM t1");
+
+  // `!!c1` nests two NOT nodes.
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) return;
+    const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+    const SNode* pExpr = nodesListGetNode(pSelect->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pExpr));
+    const auto* pOuter = (const SLogicConditionNode*)pExpr;
+    ASSERT_EQ(LOGIC_COND_TYPE_NOT, pOuter->condType);
+    const SNode* pInnerNode = nodesListGetNode(pOuter->pParameterList, 0);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pInnerNode));
+    EXPECT_EQ(LOGIC_COND_TYPE_NOT, ((const SLogicConditionNode*)pInnerNode)->condType);
+  });
+  run("SELECT !!c1 FROM t1");
+
+  // `!=` stays one token: `!c1 != c2` is NOT_EQUAL with a NOT left operand.
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) return;
+    const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+    const SNode* pExpr = nodesListGetNode(pSelect->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(pExpr));
+    const auto* pOp = (const SOperatorNode*)pExpr;
+    EXPECT_EQ(OP_TYPE_NOT_EQUAL, pOp->opType);
+    EXPECT_NE(0, pOp->flag & OPERATOR_FLAG_BANG_NE);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pOp->pLeft));
+    EXPECT_EQ(LOGIC_COND_TYPE_NOT, ((const SLogicConditionNode*)pOp->pLeft)->condType);
+  });
+  run("SELECT !c1 != c2 FROM t1");
+
+  // Parenthesized comparisons are boolean primaries, so `!` must accept them
+  // as operands without changing the `!c1 != c2` binding above.
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) return;
+    const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+    const SNode* pExpr = nodesListGetNode(pSelect->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pExpr));
+    const auto* pNot = (const SLogicConditionNode*)pExpr;
+    ASSERT_EQ(LOGIC_COND_TYPE_NOT, pNot->condType);
+    ASSERT_EQ(1, LIST_LENGTH(pNot->pParameterList));
+    const SNode* pInnerNode = nodesListGetNode(pNot->pParameterList, 0);
+    ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(pInnerNode));
+    const auto* pOp = (const SOperatorNode*)pInnerNode;
+    EXPECT_EQ(OP_TYPE_NOT_EQUAL, pOp->opType);
+    EXPECT_NE(0, pOp->flag & OPERATOR_FLAG_BANG_NE);
+  });
+  run("SELECT !(c1 != c2) FROM t1");
+
+  // `!` binds tighter than `=`; keyword NOT binds looser.
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) return;
+    const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+    const SNode* pExpr = nodesListGetNode(pSelect->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(pExpr));
+    const auto* pOp = (const SOperatorNode*)pExpr;
+    EXPECT_EQ(OP_TYPE_EQUAL, pOp->opType);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pOp->pLeft));
+    EXPECT_EQ(LOGIC_COND_TYPE_NOT, ((const SLogicConditionNode*)pOp->pLeft)->condType);
+  });
+  run("SELECT !2 = 1 FROM t1");
+
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) return;
+    const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+    const SNode* pExpr = nodesListGetNode(pSelect->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pExpr));
+    const auto* pNot = (const SLogicConditionNode*)pExpr;
+    ASSERT_EQ(LOGIC_COND_TYPE_NOT, pNot->condType);
+    const SNode* pInnerNode = nodesListGetNode(pNot->pParameterList, 0);
+    ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(pInnerNode));
+    EXPECT_EQ(OP_TYPE_EQUAL, ((const SOperatorNode*)pInnerNode)->opType);
+  });
+  run("SELECT NOT 2 = 1 FROM t1");
+
+  // `!1+1` is `(!1)+1`.
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) return;
+    const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+    const SNode* pExpr = nodesListGetNode(pSelect->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(pExpr));
+    const auto* pOp = (const SOperatorNode*)pExpr;
+    EXPECT_EQ(OP_TYPE_ADD, pOp->opType);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pOp->pLeft));
+    EXPECT_EQ(LOGIC_COND_TYPE_NOT, ((const SLogicConditionNode*)pOp->pLeft)->condType);
+  });
+  run("SELECT !1+1 FROM t1");
+}
+
 TEST_F(ParserSelectTest, pseudoColumn) {
   useDb("root", "test");
 
