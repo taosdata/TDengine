@@ -2467,6 +2467,19 @@ expression(A) ::= NK_BITNOT(B) expr_or_subquery(C). [NK_BITNOT]                 
                                                                                     SToken t = getTokenFromRawExprNode(pCxt, C);
                                                                                     A = createRawExprNodeExt(pCxt, &B, &t, createOperatorNode(pCxt, OP_TYPE_BIT_NOT, releaseRawExprNode(pCxt, C), NULL));
                                                                                   }
+// Unary `!` is the symbolic form of NOT. [NK_BITNOT] gives it the same
+// precedence as unary minus, tighter than comparisons and keyword NOT;
+// recursing through expr_or_subquery allows `!!expr`.
+expression(A) ::= NK_BANG(B) expr_or_subquery(C). [NK_BITNOT]                     {
+                                                                                    SToken e = getTokenFromRawExprNode(pCxt, C);
+                                                                                    A = createRawExprNodeExt(pCxt, &B, &e, createLogicConditionNode(pCxt, LOGIC_COND_TYPE_NOT, releaseRawExprNode(pCxt, C), NULL));
+                                                                                  }
+// A parenthesized comparison is a boolean_value_expression rather than an
+// expression, so `!(a != b)` needs this dedicated operand form. [NK_BITNOT]
+// keeps the same precedence as the unary `!` rule above.
+expression(A) ::= NK_BANG(B) NK_LP boolean_value_expression(C) NK_RP(D). [NK_BITNOT] {
+                                                                                    A = createRawExprNodeExt(pCxt, &B, &D, createLogicConditionNode(pCxt, LOGIC_COND_TYPE_NOT, releaseRawExprNode(pCxt, C), NULL));
+                                                                                  }
 expression(A) ::= expr_or_subquery(B) NK_PLUS expr_or_subquery(C).                {
                                                                                     SToken s = getTokenFromRawExprNode(pCxt, B);
                                                                                     SToken e = getTokenFromRawExprNode(pCxt, C);
