@@ -22,6 +22,7 @@
 #include <chrono>
 #include <random>
 #include "ttypes.h"
+#include "tdataformat.h"
 
 TEST(utilTest, DISABLED_decompress_ts_test) {
   {
@@ -755,7 +756,10 @@ TEST(utilTest, decompressStringLz4FallbackForWindowsData) {
   // fails and the LZ4 fallback path is exercised.
   ASSERT_EQ(compressed[0], 1);
 
-  const uint8_t l2Algs[] = {L2_ZLIB, L2_ZSTD, L2_XZ};
+  // xz is covered separately via tDecompressData (decompressDataXzFallbackOverLz4Payload): FL2 can
+  // return 0 / a wrong positive length for an LZ4 payload, which only the caller that knows
+  // originalSize can robustly reject.
+  const uint8_t l2Algs[] = {L2_ZLIB, L2_ZSTD};
   for (uint8_t l2 : l2Algs) {
     uint32_t cmprAlgMeta = 0;
     SET_COMPRESS(L1_DISABLED, l2, L2_LVL_MEDIUM, cmprAlgMeta);
@@ -770,9 +774,11 @@ TEST(utilTest, decompressStringLz4FallbackForWindowsData) {
 }
 
 TEST(utilTest, decompressIntTwoStageLz4FallbackForWindowsData) {
-  const int32_t       num = 4096;
+  const int32_t        num = 4096;
   std::vector<int32_t> input(num);
-  for (int32_t i = 0; i < num; ++i) input[i] = i % 16;
+  // Constant values give simple8b a highly compressible L1 payload, so the L2 payload is actually
+  // LZ4-compressed (indicator 1) and the fallback branch is truly exercised.
+  for (int32_t i = 0; i < num; ++i) input[i] = 12345;
 
   const int32_t     nBytes = num * static_cast<int32_t>(sizeof(int32_t));
   std::vector<char> compressed(nBytes + 64);
@@ -785,8 +791,10 @@ TEST(utilTest, decompressIntTwoStageLz4FallbackForWindowsData) {
                                 static_cast<int32_t>(compressed.size()), cmprAlgLz4, compBuf.data(),
                                 static_cast<int32_t>(compBuf.size()));
   ASSERT_GT(clen, 0);
+  // Must be genuinely LZ4-compressed; otherwise the raw branch would succeed and mask the fallback.
+  ASSERT_EQ(compressed[0], 1);
 
-  const uint8_t l2Algs[] = {L2_ZLIB, L2_ZSTD, L2_XZ};
+  const uint8_t l2Algs[] = {L2_ZLIB, L2_ZSTD};
   for (uint8_t l2 : l2Algs) {
     uint32_t cmprAlgMeta = 0;
     SET_COMPRESS(L1_SIMPLE_8B, l2, L2_LVL_MEDIUM, cmprAlgMeta);
@@ -827,7 +835,144 @@ TEST(utilTest, decompressLz4FallbackStillFailsOnCorruptData) {
   std::vector<char> decBuf(nBytes + 64);
   int32_t dlen = tsDecompressString2(corrupt.data(), clen, nBytes, output.data(), nBytes, cmprAlgMeta, decBuf.data(),
                                      static_cast<int32_t>(decBuf.size()));
-  // A successful decompress returns exactly nBytes; anything less (an error or a partial decode) means
-  // the corruption was correctly detected even after the LZ4 fallback.
-  EXPECT_LT(dlen, nBytes) << "corrupt data must not be reported as successfully decompressed";
+  // A failed decompress must not be reported as success. After the LZ4 fallback also fails, the
+  // original (possibly 0) result is returned, so require a non-positive length: a 0 from both
+  // decoders must not be mistaken for a valid empty result.
+  EXPECT_LE(dlen, 0) << "corrupt data must not be reported as successfully decompressed";
+}
+
+// fast-lzma2 (xz) can return 0 or a wrong positive length instead of an error for an LZ4 payload.
+// tDecompressData knows originalSize, so it must reject such a result and recover via LZ4.
+TEST(utilTest, decompressDataXzFallbackOverLz4Payload) {
+  const int32_t sizes[] = {64, 100, 128, 256, 512, 1024, 2048, 4096, 8000};
+  for (int32_t nBytes : sizes) {
+    // Highly compressible payload so the LZ4 codec definitely compresses it (indicator 1); otherwise
+    // the xz raw branch would succeed directly and the fallback branch would never run.
+    std::vector<char> input(nBytes, 'A');
+
+    std::vector<char> compressed(nBytes + 64);
+    std::vector<char> compBuf(nBytes + 64);
+    uint32_t          lz4Alg = 0;
+    SET_COMPRESS(L1_DISABLED, L2_LZ4, L2_LVL_MEDIUM, lz4Alg);
+    int32_t clen = tsCompressString2(input.data(), nBytes, nBytes, compressed.data(),
+                                     static_cast<int32_t>(compressed.size()), lz4Alg, compBuf.data(),
+                                     static_cast<int32_t>(compBuf.size()));
+    ASSERT_GT(clen, 0) << "nBytes=" << nBytes;
+    // Must be a real LZ4-compressed payload, otherwise the fallback branch is never exercised.
+    ASSERT_EQ(compressed[0], 1) << "nBytes=" << nBytes;
+
+    uint32_t xzAlg = 0;
+    SET_COMPRESS(L1_DISABLED, L2_XZ, L2_LVL_MEDIUM, xzAlg);
+
+    SCompressInfo info = {};
+    info.dataType      = TSDB_DATA_TYPE_VARCHAR;
+    info.cmprAlg       = xzAlg;
+    info.originalSize  = nBytes;
+    info.compressedSize = clen;
+
+    std::vector<char> output(nBytes + 64, 0);
+    int32_t rc = tDecompressData(compressed.data(), &info, output.data(), static_cast<int32_t>(output.size()), nullptr);
+    ASSERT_EQ(rc, 0) << "nBytes=" << nBytes;
+    EXPECT_EQ(0, memcmp(input.data(), output.data(), nBytes)) << "nBytes=" << nBytes;
+  }
+}
+
+// Negative path: xz metadata over genuinely corrupt (non-LZ4) data must fail, not be recovered.
+TEST(utilTest, decompressDataXzRejectsCorruptPayload) {
+  const int32_t nBytes = 1024;
+
+  // A payload whose indicator byte claims "compressed" but whose body is neither valid LZ4 nor xz.
+  std::vector<char> corrupt(64);
+  corrupt[0] = 1;
+  for (size_t i = 1; i < corrupt.size(); ++i) corrupt[i] = static_cast<char>(0xFF);
+
+  uint32_t xzAlg = 0;
+  SET_COMPRESS(L1_DISABLED, L2_XZ, L2_LVL_MEDIUM, xzAlg);
+
+  SCompressInfo info = {};
+  info.dataType      = TSDB_DATA_TYPE_VARCHAR;
+  info.cmprAlg       = xzAlg;
+  info.originalSize  = nBytes;
+  info.compressedSize = static_cast<int32_t>(corrupt.size());
+
+  std::vector<char> output(nBytes + 64, 0);
+  int32_t rc = tDecompressData(corrupt.data(), &info, output.data(), static_cast<int32_t>(output.size()), nullptr);
+  EXPECT_NE(rc, 0) << "corrupt xz payload must not be reported as successfully decompressed";
+}
+
+// Deterministically exercise the tDecompressData guard for decompressedSize == 0: a valid zlib
+// stream that decodes to 0 bytes must not be mistaken for a 1024-byte block. The guard retries with
+// LZ4, which fails here, so tDecompressData must return an error instead of accepting the 0.
+TEST(utilTest, decompressDataRejectsZeroLengthResult) {
+  const int32_t nBytes = 1024;
+  // indicator 1 + the canonical empty zlib stream (compress2 of 0 bytes).
+  unsigned char emptyZlib[] = {0x01, 0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01};
+
+  uint32_t zlibAlg = 0;
+  SET_COMPRESS(L1_DISABLED, L2_ZLIB, L2_LVL_MEDIUM, zlibAlg);
+
+  SCompressInfo info = {};
+  info.dataType       = TSDB_DATA_TYPE_VARCHAR;
+  info.cmprAlg        = zlibAlg;
+  info.originalSize   = nBytes;
+  info.compressedSize = static_cast<int32_t>(sizeof(emptyZlib));
+
+  std::vector<char> output(nBytes + 64, 0);
+  int32_t rc = tDecompressData(emptyZlib, &info, output.data(), static_cast<int32_t>(output.size()), nullptr);
+  EXPECT_NE(rc, 0) << "a 0-byte zlib result must not be accepted as a valid block";
+}
+
+// An indicator other than 0/1 must be rejected without entering the LZ4 fallback.
+TEST(utilTest, decompressDataRejectsInvalidIndicator) {
+  const int32_t nBytes = 1024;
+  std::vector<char> bad(16, 0);
+  bad[0] = 2;  // invalid indicator
+
+  uint32_t xzAlg = 0;
+  SET_COMPRESS(L1_DISABLED, L2_XZ, L2_LVL_MEDIUM, xzAlg);
+
+  SCompressInfo info = {};
+  info.dataType       = TSDB_DATA_TYPE_VARCHAR;
+  info.cmprAlg        = xzAlg;
+  info.originalSize   = nBytes;
+  info.compressedSize = static_cast<int32_t>(bad.size());
+
+  std::vector<char> output(nBytes + 64, 0);
+  int32_t rc = tDecompressData(bad.data(), &info, output.data(), static_cast<int32_t>(output.size()), nullptr);
+  EXPECT_NE(rc, 0) << "an invalid indicator must be rejected without entering the LZ4 fallback";
+}
+
+// Two-stage (L1 simple8b + L2) through tDecompressData with a fixed-width type (bytes > 1), so the
+// element-count derivation (originalSize / bytes) matches real block data.
+TEST(utilTest, decompressDataIntTwoStageLz4Fallback) {
+  const int32_t        num = 4096;
+  std::vector<int32_t> input(num);
+  for (int32_t i = 0; i < num; ++i) input[i] = 12345;
+
+  const int32_t     nBytes = num * static_cast<int32_t>(sizeof(int32_t));
+  std::vector<char> compressed(nBytes + 64);
+  std::vector<char> compBuf(nBytes + 64);
+
+  uint32_t lz4Alg = 0;
+  SET_COMPRESS(L1_SIMPLE_8B, L2_LZ4, L2_LVL_MEDIUM, lz4Alg);
+  int32_t clen = tsCompressInt2(input.data(), nBytes, num, compressed.data(),
+                                static_cast<int32_t>(compressed.size()), lz4Alg, compBuf.data(),
+                                static_cast<int32_t>(compBuf.size()));
+  ASSERT_GT(clen, 0);
+  ASSERT_EQ(compressed[0], 1);  // must be a real LZ4 payload, otherwise the fallback is not exercised
+
+  // Record zstd (deterministically errors on the LZ4 payload) to exercise the two-stage fallback.
+  uint32_t zstdAlg = 0;
+  SET_COMPRESS(L1_SIMPLE_8B, L2_ZSTD, L2_LVL_MEDIUM, zstdAlg);
+
+  SCompressInfo info = {};
+  info.dataType       = TSDB_DATA_TYPE_INT;
+  info.cmprAlg        = zstdAlg;
+  info.originalSize   = nBytes;
+  info.compressedSize = clen;
+
+  std::vector<int32_t> output(num, 0);
+  int32_t rc = tDecompressData(compressed.data(), &info, output.data(), nBytes, nullptr);
+  ASSERT_EQ(rc, 0);
+  EXPECT_EQ(input, output);
 }
