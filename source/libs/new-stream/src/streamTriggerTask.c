@@ -69,6 +69,7 @@ void stTriggerTestSetClock(const int64_t *wallNs, const int64_t *monoNs) {
 
 #define STREAM_TRIGGER_CHECK_INTERVAL_MS  1000                    // 1s
 #define STREAM_TRIGGER_CHECK_INTERVAL_US  (STREAM_TRIGGER_CHECK_INTERVAL_MS * 1000LL)
+#define STREAM_TRIGGER_MANUAL_VTABLE_REDEPLOY_TIMEOUT_MS (60 * MILLISECOND_PER_SECOND)
 #define STREAM_TRIGGER_IDLE_TIME_NS       1 * NANOSECOND_PER_SEC  // 1s, todo(kjq): increase the wait time to 10s
 #define STREAM_TRIGGER_NOTICE_RETRY_NS    (50 * NANOSECOND_PER_MSEC)
 #define STREAM_TRIGGER_MAX_METAS          1 * 1024 * 1024         // 1M
@@ -2488,7 +2489,8 @@ static void    stHistoryContextDestroy(void *ptr);
 static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext);
 static int32_t stHistoryContextSendPullReq(SSTriggerHistoryContext *pContext, ESTriggerPullType type);
 static int32_t stTriggerTaskResumeVtableCalcRequests(SStreamTriggerTask *pTask, int64_t sessionId);
-static int32_t stTriggerTaskScheduleCalcRetry(SStreamTriggerTask *pTask, int64_t sessionId, SSTriggerCalcRequest *pReq);
+static int32_t stTriggerTaskScheduleCalcRetry(SStreamTriggerTask *pTask, int64_t sessionId, SSTriggerCalcRequest *pReq,
+                                              bool manualRedeploy);
 static int32_t stTriggerTaskHandleManualAttemptOutcome(SStreamTriggerTask *pTask, SSTriggerRecalcRequest *pReq,
                                                        const SStreamRecalcAttemptOutcome *pOutcome);
 static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SRpcMsg *pRsp,
@@ -12867,6 +12869,7 @@ static int32_t stTriggerTaskAcquireRequests(SStreamTriggerTask *pTask, int64_t s
   QUERY_CHECK_NULL(pSlot, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
   if (++pSlot->generation == 0) ++pSlot->generation;
   pSlot->vtableRetryAtMs = 0;
+  pSlot->manualRedeployDeadlineMs = 0;
   pSlot->vtableRetryDelayMs = 0;
   pSlot->createTableOnly = false;
 
@@ -13271,6 +13274,7 @@ static int32_t stTriggerTaskReleaseRequests(SStreamTriggerTask *pTask, SSTrigger
     pReq->resultAdmission = (SStreamResultAdmission){0};
   }
   pSlot->vtableRetryAtMs = 0;
+  pSlot->manualRedeployDeadlineMs = 0;
   pSlot->vtableRetryDelayMs = 0;
   pSlot->createTableOnly = false;
   if (++pSlot->generation == 0) ++pSlot->generation;
@@ -22692,9 +22696,18 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
     bool manual = pAhandle->manualAttempt.chainId != 0;
     bool current = manual && stTriggerTaskIsCurrentManualResponse(pTask, pAhandle);
     bool draining = current && pTask->pHistoryContext->pManualRecalcRequest->retryScheduled;
-    if (writerBusy && (!manual || (current && !draining))) {
-      pRsp->code = stTriggerTaskScheduleCalcRetry(pTask, pReq->sessionId, pReq);
-      if (!pRsp->code) goto _end;
+    // A Calc using partition rows may have consumed its cached input before the error.
+    bool manualRedeploy = current && pRsp->code == TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY &&
+                          (pTask->placeHolderBitmap & PLACE_HOLDER_PARTITION_ROWS) == 0;
+    if ((writerBusy || manualRedeploy) && (!manual || (current && !draining))) {
+      pRsp->code = stTriggerTaskScheduleCalcRetry(pTask, pReq->sessionId, pReq, manualRedeploy);
+      if (!pRsp->code) {
+        if (manualRedeploy) {
+          ST_TASK_DLOG("defer manual calc after NEED_REDEPLOY, runnerTaskId:%" PRIx64 ", requestToken:%" PRIu64,
+                       pReq->runnerTaskId, pAhandle->progressRequestToken);
+        }
+        goto _end;
+      }
     }
     if (manual) {
       if (!current || pRsp->code != TSDB_CODE_SUCCESS || draining) {
@@ -28149,7 +28162,7 @@ static int32_t stTriggerTaskSendVtableCalcRequest(SStreamTriggerTask *pTask, int
 }
 
 static int32_t stTriggerTaskScheduleCalcRetry(SStreamTriggerTask *pTask, int64_t sessionId,
-                                              SSTriggerCalcRequest *pReq) {
+                                              SSTriggerCalcRequest *pReq, bool manualRedeploy) {
   uint64_t generation = 0;
   if (!stTriggerTaskFindCalcRequestGeneration(pTask, pReq, &generation) || generation == 0) {
     return TSDB_CODE_INVALID_PARA;
@@ -28157,13 +28170,24 @@ static int32_t stTriggerTaskScheduleCalcRetry(SStreamTriggerTask *pTask, int64_t
   SSTriggerCalcSlot *pSlot = (SSTriggerCalcSlot *)pReq;
   if (pSlot->vtableRetryAtMs != 0) return TSDB_CODE_SUCCESS;
 
-  // A delayed dispatch keeps its logical request, execId and progress accounting.
+  int64_t nowMs = taosGetMonoTimestampMs();
+  // Cache invalidation can return NEED_REDEPLOY without starting a Reader deployment timer.
+  if (manualRedeploy && pSlot->manualRedeployDeadlineMs != 0 && nowMs >= pSlot->manualRedeployDeadlineMs) {
+    ST_TASK_WLOG("manual calc redeploy wait expired, runnerTaskId:%" PRIx64 ", requestToken:%" PRIu64,
+                 pReq->runnerTaskId, pReq->progressRequestToken);
+    return TSDB_CODE_STREAM_VTABLE_REDEPLOY_TIMEOUT;
+  }
+
+  // A delayed dispatch keeps its logical request and progress accounting.
   int32_t delayMs =
       pSlot->vtableRetryDelayMs == 0 ? STREAM_TRIGGER_CHECK_INTERVAL_MS : TMIN(pSlot->vtableRetryDelayMs * 2, 5000);
-  int64_t retryAtMs = taosGetMonoTimestampMs() + delayMs;
+  int64_t retryAtMs = nowMs + delayMs;
   int32_t code = stTriggerTaskAddWaitSessionForReason(pTask, sessionId, retryAtMs * NANOSECOND_PER_MSEC,
                                                       STREAM_TRIGGER_WAIT_CALC_RETRY);
   if (code == TSDB_CODE_SUCCESS) {
+    if (manualRedeploy && pSlot->manualRedeployDeadlineMs == 0) {
+      pSlot->manualRedeployDeadlineMs = nowMs + STREAM_TRIGGER_MANUAL_VTABLE_REDEPLOY_TIMEOUT_MS;
+    }
     pSlot->vtableRetryDelayMs = delayMs;
     pSlot->vtableRetryAtMs = retryAtMs;
   }
@@ -28192,7 +28216,7 @@ static int32_t stTriggerTaskResumeVtableCalcRequests(SStreamTriggerTask *pTask, 
                                 pTask->pHistoryContext->pManualRecalcRequest->retryScheduled);
       int32_t code = drain ? TSDB_CODE_SUCCESS : stTriggerTaskSendVtableCalcRequest(pTask, sessionId, pReq);
       if (isManual && (drain || code)) {
-        // Capacity was refused before execution. Settle the original attempt token when it can no longer be dispatched.
+        // Settle the original attempt token when the deferred request can no longer be dispatched.
         code = stTriggerTaskDrainManualResponse(pTask, &manual, false, code);
         int32_t releaseCode = stTriggerTaskReleaseRequest(pTask, &pReq, false);
         TAOS_CHECK_RETURN(code ? code : releaseCode);
@@ -35921,7 +35945,7 @@ static int32_t stRealtimeContextProcCalcRsp(SSTriggerRealtimeContext *pContext, 
       }
     }
   } else if (pRsp->code == TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY) {
-    code = stTriggerTaskScheduleCalcRetry(pTask, pContext->sessionId, pReq);
+    code = stTriggerTaskScheduleCalcRetry(pTask, pContext->sessionId, pReq, false);
     if (code != TSDB_CODE_SUCCESS) {
       int32_t releaseCode = stTriggerTaskReleaseRequest(pTask, &pReq, false);
       if (releaseCode != TSDB_CODE_SUCCESS) code = releaseCode;
@@ -39870,7 +39894,7 @@ static int32_t stHistoryContextProcCalcRsp(SSTriggerHistoryContext *pContext, SR
   ST_TASK_DLOG("receive calc response from task:%" PRIx64 ", code:%d", pReq->runnerTaskId, pRsp->code);
 
   if (pRsp->code == TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY) {
-    int32_t code = stTriggerTaskScheduleCalcRetry(pTask, pContext->sessionId, pReq);
+    int32_t code = stTriggerTaskScheduleCalcRetry(pTask, pContext->sessionId, pReq, false);
     if (code == TSDB_CODE_SUCCESS) return code;
     if (pContext->alignedFuture) pContext->alignedFutureCalcError = code;
     int32_t releaseCode = stTriggerTaskReleaseRequest(pTask, &pReq, false);

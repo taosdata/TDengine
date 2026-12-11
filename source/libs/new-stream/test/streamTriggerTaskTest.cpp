@@ -46613,19 +46613,21 @@ class StreamTriggerTaskManualRetryTest : public StreamTriggerRecalcBarrierTest {
   }
 
   int32_t ProcessManualRunnerResponse(SSTriggerRecalcRequest* request, uint64_t stepId, uint64_t token,
-                                      int32_t responseCode) {
-    calcRequest_.progressStepId = stepId;
-    calcRequest_.progressRequestToken = token;
-    calcRequest_.manualAttempt = {request->attempt.chainId, request->attempt.executionOrdinal};
+                                      int32_t responseCode, SSTriggerCalcSlot* slot = nullptr) {
+    SSTriggerCalcRequest* calc = slot == nullptr ? &calcRequest_ : &slot->req;
+    calc->progressStepId = stepId;
+    calc->progressRequestToken = token;
+    calc->manualAttempt = {request->attempt.chainId, request->attempt.executionOrdinal};
     SSTriggerAHandle ahandle = {.streamId = task_.task.streamId,
                                 .taskId = task_.task.taskId,
                                 .sessionId = kHistorySessionId,
-                                .param = &calcRequest_,
+                                .param = calc,
                                 .progressStepId = stepId,
                                 .progressRequestToken = token,
-                                .manualAttempt = calcRequest_.manualAttempt};
+                                .manualAttempt = calc->manualAttempt};
     SMsgSendInfo     sendInfo = {};
     sendInfo.param = &ahandle;
+    if (slot != nullptr) sendInfo.requestObjRefId = slot->generation;
     SRpcMsg response = {.msgType = TDMT_STREAM_TRIGGER_CALC_RSP, .code = responseCode};
     response.info.ahandle = &sendInfo;
     int64_t errorTaskId = 0;
@@ -48168,6 +48170,180 @@ TEST_F(StreamTriggerTaskManualRetryTest, RunnerTimeoutBypassesRpcRetryQueueAndTa
   EXPECT_EQ(TD_DLIST_HEAD(&task_.backoffRecalcRequests), nullptr);
   ASSERT_EQ(ProcessManualReaderResponse(request, stepId, 8, TSDB_CODE_SUCCESS), TSDB_CODE_SUCCESS);
   EXPECT_EQ(TD_DLIST_HEAD(&task_.backoffRecalcRequests), request);
+  EXPECT_EQ(gManualStreamErrorCalls, 0);
+}
+
+class StreamTriggerTaskManualVtableRetryTest : public StreamTriggerTaskManualRetryTest {
+ protected:
+  void TearDown() override {
+    if (context_.pCalcDataCache != nullptr) {
+      destroyStreamDataCache(context_.pCalcDataCache);
+      context_.pCalcDataCache = nullptr;
+    }
+    StreamTriggerTaskManualRetryTest::TearDown();
+    if (dataSinkInitialized_) destroyDataSinkMgr();
+  }
+
+  void PrepareCalc(uint64_t readerToken) {
+    gManualWallNs = 10 * NANOSECOND_PER_SEC;
+    gManualMonoNs = 10 * NANOSECOND_PER_SEC;
+    stub_.set(taosClockGetTime, readManualClock);
+    stub_.reset(stTriggerTaskReleaseRequest);
+
+    ASSERT_EQ(QueueManualRecalc(kRecalcId), TSDB_CODE_SUCCESS);
+    request_ = FetchReadyRecalc();
+    ASSERT_NE(request_, nullptr);
+    stepId_ = AttachManualRequest(request_, readerToken, kRunnerToken);
+    calc_ = AcquireHistoryCalcRequest(request_->gid);
+    ASSERT_NE(calc_, nullptr);
+    SSTriggerCalcParam param{};
+    param.wstart = 100;
+    param.wend = 199;
+    ASSERT_NE(taosArrayPush(calc_->params, &param), nullptr);
+    generation_ = reinterpret_cast<SSTriggerCalcSlot*>(calc_)->generation;
+  }
+
+  int32_t RespondNeedRedeploy() {
+    return ProcessManualRunnerResponse(request_, stepId_, kRunnerToken, TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY,
+                                       reinterpret_cast<SSTriggerCalcSlot*>(calc_));
+  }
+
+  void StartCalcRetry(uint64_t readerToken = 0) {
+    ASSERT_NO_FATAL_FAILURE(PrepareCalc(readerToken));
+    ASSERT_EQ(RespondNeedRedeploy(), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(context_.pManualRecalcRequest, request_);
+    ASSERT_FALSE(request_->retryScheduled);
+    EXPECT_EQ(TD_DLIST_HEAD(&task_.backoffRecalcRequests), nullptr);
+  }
+
+  static constexpr int64_t  kRecalcId = 215;
+  static constexpr uint64_t kRunnerToken = 2;
+  bool                     dataSinkInitialized_ = false;
+  SSTriggerRecalcRequest*   request_ = nullptr;
+  SSTriggerCalcRequest*     calc_ = nullptr;
+  uint64_t                 stepId_ = 0;
+  uint64_t                 generation_ = 0;
+};
+
+TEST_F(StreamTriggerTaskManualVtableRetryTest, RedeployResendsSameCalcAndCompletesRunnerStep) {
+  ASSERT_NO_FATAL_FAILURE(StartCalcRetry());
+  EXPECT_FALSE(DriveWaitTimer());
+  advanceManualClock(NANOSECOND_PER_SEC);
+  ASSERT_TRUE(DriveWaitTimer());
+
+  SMsgSendInfo* retry = gRecalcBarrierSendState.retryAhandle;
+  ASSERT_NE(retry, nullptr);
+  auto* retryHandle = static_cast<SSTriggerAHandle*>(retry->param);
+  ASSERT_EQ(retryHandle->param, calc_);
+  EXPECT_EQ(retry->requestObjRefId, generation_);
+  EXPECT_EQ(retryHandle->manualAttempt.chainId, request_->attempt.chainId);
+  EXPECT_EQ(retryHandle->manualAttempt.executionOrdinal, 0U);
+  EXPECT_EQ(retryHandle->progressStepId, stepId_);
+  EXPECT_EQ(retryHandle->progressRequestToken, uint64_t{kRunnerToken});
+  ASSERT_EQ(ProcessCapturedCalcResponse(TSDB_CODE_SUCCESS), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(CopyRecalcSnapshot(task_.pRecalcTracker, kRecalcId).progressPct, 100);
+  EXPECT_EQ(TD_DLIST_HEAD(&task_.backoffRecalcRequests), nullptr);
+  EXPECT_EQ(gManualStreamErrorCalls, 0);
+}
+
+TEST_F(StreamTriggerTaskManualVtableRetryTest, RedeployTimeoutWaitsForReaderBeforeWholeAttemptRetry) {
+  const uint64_t readerToken = 1;
+  ASSERT_NO_FATAL_FAILURE(StartCalcRetry(readerToken));
+  advanceManualClock(NANOSECOND_PER_SEC);
+  ASSERT_TRUE(DriveWaitTimer());
+  ASSERT_EQ(ProcessCapturedCalcResponse(TSDB_CODE_STREAM_VTABLE_REDEPLOY_TIMEOUT), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(context_.pManualRecalcRequest, request_);
+  EXPECT_TRUE(request_->retryScheduled);
+  EXPECT_EQ(TD_DLIST_HEAD(&task_.backoffRecalcRequests), nullptr);
+  EXPECT_EQ(calc_->progressRequestToken, 0U);
+
+  ASSERT_EQ(ProcessManualReaderResponse(request_, stepId_, readerToken, TSDB_CODE_SUCCESS), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(context_.pManualRecalcRequest, nullptr);
+  EXPECT_EQ(TD_DLIST_HEAD(&task_.backoffRecalcRequests), request_);
+  EXPECT_EQ(gManualStreamErrorCalls, 0);
+}
+
+TEST_F(StreamTriggerTaskManualVtableRetryTest, ReaderFailureSettlesDeferredCalcWithoutResending) {
+  const uint64_t readerToken = 1;
+  ASSERT_NO_FATAL_FAILURE(StartCalcRetry(readerToken));
+  ASSERT_EQ(ProcessManualReaderResponse(request_, stepId_, readerToken, TSDB_CODE_RPC_TIMEOUT), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(context_.pManualRecalcRequest, request_);
+  EXPECT_TRUE(request_->retryScheduled);
+  EXPECT_EQ(TD_DLIST_HEAD(&task_.backoffRecalcRequests), nullptr);
+
+  advanceManualClock(NANOSECOND_PER_SEC);
+  ASSERT_TRUE(DriveWaitTimer());
+  EXPECT_EQ(gRecalcBarrierSendState.retryAhandle, nullptr);
+  EXPECT_EQ(calc_->progressRequestToken, 0U);
+  EXPECT_EQ(context_.pManualRecalcRequest, nullptr);
+  EXPECT_EQ(TD_DLIST_HEAD(&task_.backoffRecalcRequests), request_);
+  EXPECT_EQ(gManualStreamErrorCalls, 0);
+}
+
+TEST_F(StreamTriggerTaskManualVtableRetryTest, ConsumedWindowRowsRequireWholeAttemptRetry) {
+  ASSERT_NO_FATAL_FAILURE(PrepareCalc(0));
+  task_.placeHolderBitmap |= PLACE_HOLDER_PARTITION_ROWS;
+  ASSERT_EQ(initStreamDataSink(), TSDB_CODE_SUCCESS);
+  dataSinkInitialized_ = true;
+  ASSERT_EQ(initStreamDataCache(task_.task.streamId, task_.task.taskId, kHistorySessionId, DATA_CLEAN_IMMEDIATE, 0,
+                                &context_.pCalcDataCache),
+            TSDB_CODE_SUCCESS);
+
+  SSDataBlock* input = nullptr;
+  ASSERT_EQ(createDataBlock(&input), TSDB_CODE_SUCCESS);
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> inputOwner(input, blockDataDestroy);
+  auto column = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(TSKEY), 0);
+  ASSERT_EQ(blockDataAppendColInfo(input, &column), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataEnsureCapacity(input, 1), TSDB_CODE_SUCCESS);
+  const TSKEY ts = 100;
+  ASSERT_EQ(colDataSetVal(static_cast<SColumnInfoData*>(taosArrayGet(input->pDataBlock, 0)), 0,
+                          reinterpret_cast<const char*>(&ts), false),
+            TSDB_CODE_SUCCESS);
+  input->info.rows = 1;
+  ASSERT_EQ(putStreamDataCache(context_.pCalcDataCache, request_->gid, 100, 199, input, 0, 0), TSDB_CODE_SUCCESS);
+
+  for (int32_t read = 0; read < 2; ++read) {
+    void* iter = nullptr;
+    ASSERT_EQ(getStreamDataCache(context_.pCalcDataCache, request_->gid, 100, 199, &iter), TSDB_CODE_SUCCESS);
+    SSDataBlock* output = nullptr;
+    const int32_t code = getNextStreamDataCache(&iter, &output);
+    cancelStreamDataCacheIterate(&iter);
+    std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> outputOwner(output, blockDataDestroy);
+    ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+    if (read == 0) {
+      ASSERT_NE(output, nullptr);
+      EXPECT_EQ(output->info.rows, 1);
+    } else {
+      EXPECT_EQ(output, nullptr);
+    }
+  }
+
+  ASSERT_EQ(RespondNeedRedeploy(), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(TD_DLIST_HEAD(&task_.backoffRecalcRequests), request_);
+  EXPECT_EQ(context_.pManualRecalcRequest, nullptr);
+  EXPECT_EQ(calc_->progressRequestToken, 0U);
+  EXPECT_EQ(CopyRecalcSnapshot(task_.pRecalcTracker, kRecalcId).progressPct, 0);
+  advanceManualClock(NANOSECOND_PER_SEC);
+  ASSERT_EQ(ProcessHistoryStart(STRIGGER_CTRL_CALC_RETRY), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(gRecalcBarrierSendState.retryAhandle, nullptr);
+}
+
+TEST_F(StreamTriggerTaskManualVtableRetryTest, RepeatedNeedRedeployExhaustsCalcWaitBudget) {
+  ASSERT_NO_FATAL_FAILURE(StartCalcRetry());
+  for (int32_t elapsed = 5; elapsed < 60; elapsed += 5) {
+    advanceManualClock(5 * NANOSECOND_PER_SEC);
+    ASSERT_TRUE(DriveWaitTimer());
+    ASSERT_EQ(ProcessCapturedCalcResponse(TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(context_.pManualRecalcRequest, request_);
+    EXPECT_FALSE(request_->retryScheduled);
+  }
+
+  advanceManualClock(5 * NANOSECOND_PER_SEC);
+  ASSERT_TRUE(DriveWaitTimer());
+  ASSERT_EQ(ProcessCapturedCalcResponse(TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(TD_DLIST_HEAD(&task_.backoffRecalcRequests), request_);
+  EXPECT_EQ(context_.pManualRecalcRequest, nullptr);
+  EXPECT_EQ(calc_->progressRequestToken, 0U);
   EXPECT_EQ(gManualStreamErrorCalls, 0);
 }
 
