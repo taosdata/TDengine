@@ -157,6 +157,7 @@ SSdbRaw *mndVgroupActionEncode(SVgObj *pVgroup) {
   SDB_SET_INT64(pRaw, dataPos, pVgroup->keepVersion, _OVER)
   SDB_SET_INT64(pRaw, dataPos, pVgroup->keepVersionTime, _OVER)
   SDB_SET_INT8(pRaw, dataPos, pVgroup->snapRestoring, _OVER)
+  SDB_SET_INT32(pRaw, dataPos, pVgroup->initialVgId, _OVER)
   SDB_SET_RESERVE(pRaw, dataPos, VGROUP_RESERVE_SIZE, _OVER)
   SDB_SET_DATALEN(pRaw, dataPos, _OVER)
 
@@ -245,6 +246,9 @@ SSdbRow *mndVgroupActionDecode(SSdbRaw *pRaw) {
     SDB_GET_INT8(pRaw, dataPos, &pVgroup->snapRestoring, _OVER)
   } else {
     pVgroup->snapRestoring = 0;
+  }
+  if (dataPos + sizeof(int32_t) + VGROUP_RESERVE_SIZE <= pRaw->dataLen) {
+    SDB_GET_INT32(pRaw, dataPos, &pVgroup->initialVgId, _OVER)
   }
   if (dataPos + VGROUP_RESERVE_SIZE <= pRaw->dataLen) {
     SDB_GET_RESERVE(pRaw, dataPos, VGROUP_RESERVE_SIZE, _OVER)
@@ -1167,6 +1171,7 @@ int32_t mndAllocVgroup(SMnode *pMnode, SDbObj *pDb, SVgObj **ppVgroups, SArray *
   for (uint32_t v = 0; v < pDb->cfg.numOfVgroups; v++) {
     SVgObj *pVgroup = &pVgroups[v];
     pVgroup->vgId = maxVgId++;
+    pVgroup->initialVgId = pVgroup->vgId;
     pVgroup->createdTime = taosGetTimestampMs();
     pVgroup->updateTime = pVgroups->createdTime;
     pVgroup->version = 1;
@@ -3813,6 +3818,8 @@ int32_t mndSplitVgroup(SMnode *pMnode, SRpcMsg *pReq, SDbObj *pDb, SVgObj *pVgro
 
   SVgObj newVg1 = {0};
   memcpy(&newVg1, pVgroup, sizeof(SVgObj));
+  // Preserve known ancestry; for a legacy parent record the split relation now.
+  if (newVg1.initialVgId == 0) newVg1.initialVgId = pVgroup->vgId;
   mInfo(KEYOP("split-vgroup", "STEP") "vgId:%d, vgroup info before split, replica:%d hashBegin:%u hashEnd:%u",
         newVg1.vgId, newVg1.replica, newVg1.hashBegin, newVg1.hashEnd);
   for (int32_t i = 0; i < newVg1.replica; ++i) {
