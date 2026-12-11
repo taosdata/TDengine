@@ -7780,12 +7780,38 @@ int32_t tDecompressData(void                *input,       // input
         buffer->data,                                           // helper buffer
         buffer->capacity                                        // extra buffer size
     );
+    // Windows/macOS only write LZ4 as the L2 compressor but still record zlib/zstd/xz in the block
+    // header. Some codecs (fast-lzma2 for xz in particular) can return 0 or a wrong positive length
+    // instead of an error for such a payload. A negative result is retried inside the decompressor;
+    // here recover any non-exact length (0 or wrong positive): originalSize is known and a correct
+    // decode always returns exactly originalSize, so this cannot misfire on correct data.
+    if (info->originalSize > 0 && decompressedSize >= 0 && decompressedSize != info->originalSize &&
+        (l2 == L2_ZLIB || l2 == L2_ZSTD || l2 == L2_XZ)) {
+      uint32_t lz4CmprAlg = 0;
+      // Decompression ignores the L2 level, but keep it in a legal LZ4 range instead of the recorded
+      // algorithm's level (e.g. xz's 6/9), which would be out of range for LZ4 (1/2/3).
+      SET_COMPRESS(l1, L2_LZ4, L2_LVL_MEDIUM, lz4CmprAlg);
+      // The first attempt may have left partial garbage in `output`; clear it so a successful LZ4
+      // retry is accepted only on its own complete write, never mixed with stale bytes.
+      // Safe because tDecompressData guarantees outputSize >= info->originalSize on entry.
+      memset(output, 0, info->originalSize);
+      int32_t lz4Size = tDataCompress[info->dataType].decompFunc(
+          input, info->compressedSize, info->originalSize / tDataTypes[info->dataType].bytes, output, outputSize,
+          lz4CmprAlg, buffer->data, buffer->capacity);
+      if (lz4Size == info->originalSize) {
+        uTrace("decompress with recorded algorithm returned %d != %d, recovered with lz4", decompressedSize,
+               info->originalSize);
+        decompressedSize = lz4Size;
+      }
+    }
+
     if (decompressedSize < 0) {
       tBufferDestroy(&local);
       return TSDB_CODE_COMPRESS_ERROR;
     }
 
     if (!(decompressedSize == info->originalSize)) {
+      tBufferDestroy(&local);
       return TSDB_CODE_COMPRESS_ERROR;
     }
     tBufferDestroy(&local);
