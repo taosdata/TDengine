@@ -113,6 +113,9 @@ MATCH/REGEXP and NMATCH/NOT REGEXP conditions use regular expressions for matchi
 | --- | :----------: | ------------------- | ------------------------------------------------------------------------------- |
 | 1   |     AND      | BOOL                | Logical AND, returns TRUE if both conditions are TRUE. Returns FALSE if any is FALSE |
 | 2   |      OR      | BOOL                | Logical OR, returns TRUE if any condition is TRUE. Returns FALSE if both are FALSE |
+| 3   |      !       | BOOL                | Symbolic form of `NOT`; `!expr` is `NOT expr` |
+
+`!` has the same precedence as unary `-` and is tighter than keyword `NOT`, so `!2 = 1` is evaluated as `(!2) = 1` while `NOT 2 = 1` is `NOT (2 = 1)`. `!!expr` applies `!` twice, and `!NULL` returns `NULL`. `!=` is a single "not equal" comparison operator and is not affected by `!`.
 
 TDengine optimizes logical condition evaluation with short-circuiting, i.e., for AND, if the first condition is FALSE, it does not evaluate the second condition and directly returns FALSE; for OR, if the first condition is TRUE, it does not evaluate the second condition and directly returns TRUE.
 
@@ -122,7 +125,7 @@ The following table lists operators from the highest to the lowest precedence. B
 
 | Precedence | Operator | Associativity |
 | --- | --- | --- |
-| 1 (highest) | `~`, unary `-`, unary `+` | Right-associative |
+| 1 (highest) | `!`, `~`, unary `-`, unary `+` | Right-associative |
 | 2 | `^` | Left-associative |
 | 3 | `*`, `/`, `%` | Left-associative |
 | 4 | `+`, `-` | Left-associative |
