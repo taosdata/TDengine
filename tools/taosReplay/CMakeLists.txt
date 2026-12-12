@@ -49,4 +49,15 @@ if(BUILD_TEST)
     target_link_libraries(replayShiftTest PRIVATE ${TAOS_LIB} ${TAOS_NATIVE_LIB} wlr os util)
     add_test(NAME replay_shift_test COMMAND replayShiftTest)
     set_tests_properties(replay_shift_test PROPERTIES TIMEOUT 30)
+
+    add_executable(replayDedupTest test/replayDedupTest.cpp src/replayDedup.c)
+    DEP_ext_gtest(replayDedupTest)
+    target_include_directories(replayDedupTest PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/inc"
+        "${TD_SOURCE_DIR}/include/client"
+        "${TD_SOURCE_DIR}/source/libs/wlr/inc"
+    )
+    target_link_libraries(replayDedupTest PRIVATE ${TAOS_LIB} ${TAOS_NATIVE_LIB} wlr os util)
+    add_test(NAME replay_dedup_test COMMAND replayDedupTest)
+    set_tests_properties(replay_dedup_test PROPERTIES TIMEOUT 30)
 endif()

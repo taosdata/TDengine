@@ -57,6 +57,7 @@ static void replayPrintUsage(void) {
       "                     [--report-dir <path>] [--time-scale <factor>]\n"
       "                     [--allow-async-overlap]\n"
       "                     [--start-time <iso|epoch|now>] [--repeat <n>]\n"
+      "                     [--drop-unchanged] [--drop-tolerance <abs>]\n"
       "\n"
       "Notes:\n"
       "  --input accepts a session directory or a single .wlr segment.\n"
@@ -80,6 +81,13 @@ static void replayPrintUsage(void) {
       "  and line-protocol payloads); recorded queries keep their own time window and\n"
       "  therefore match nothing once the data has been rebased. Keep the shifted\n"
       "  range inside the database KEEP window.\n"
+      "  --drop-unchanged turns periodic polling into report by exception: a row of\n"
+      "  INSERT ... VALUES whose fields other than the leading timestamp equal the\n"
+      "  last row written to the same table is dropped, and a statement left with no\n"
+      "  rows is not sent. --drop-tolerance <abs> (implies --drop-unchanged, default 0)\n"
+      "  treats float values within that absolute distance of the last written value\n"
+      "  as unchanged. Integers, strings, NULL and booleans compare exactly. Other\n"
+      "  writes (STMT, schemaless, INSERT ... SELECT) pass through unfiltered.\n"
       "  --allow-async-overlap replays calls whose async completion overlapped a later\n"
       "  call on the recorded thread, in recorded begin order. The overlap itself is\n"
       "  NOT reproduced: async APIs are reissued synchronously, so each call finishes\n"
@@ -109,6 +117,8 @@ typedef enum {
   REPLAY_OPT_ALLOW_ASYNC_OVERLAP,
   REPLAY_OPT_REPEAT,
   REPLAY_OPT_START_TIME,
+  REPLAY_OPT_DROP_UNCHANGED,
+  REPLAY_OPT_DROP_TOLERANCE,
 } EReplayOptionId;
 
 typedef struct {
@@ -134,6 +144,8 @@ static const SReplayOptionSpec kReplayOptionSpecs[] = {
     {"--time-scale", REPLAY_OPT_TIME_SCALE, true, true},
     {"--repeat", REPLAY_OPT_REPEAT, true, true},
     {"--start-time", REPLAY_OPT_START_TIME, true, true},
+    {"--drop-unchanged", REPLAY_OPT_DROP_UNCHANGED, false, true},
+    {"--drop-tolerance", REPLAY_OPT_DROP_TOLERANCE, true, true},
 };
 
 static const SReplayOptionSpec *replayFindOptionSpec(const char *name) {
@@ -460,6 +472,22 @@ static int32_t replayParseArgs(int argc, char **argv, SReplayOpts *opts) {
         opts->startTimeUs = startUs;
         break;
       }
+      case REPLAY_OPT_DROP_UNCHANGED:
+        opts->dropUnchanged = true;
+        break;
+      case REPLAY_OPT_DROP_TOLERANCE: {
+        char  *end = NULL;
+        double tol = taosStr2Double(value, &end);
+        /* tol == tol rejects NaN; the upper bound keeps an exponent typo from turning
+         * the filter into "drop every float". */
+        if (end == value || *end != '\0' || !(tol == tol) || tol < 0.0 || tol > 1e12) {
+          (void)fprintf(stderr, "invalid --drop-tolerance '%s': expected a non-negative number\n", value);
+          return REPLAY_EXIT_INPUT;
+        }
+        opts->dropUnchanged = true;
+        opts->dropTolerance = tol;
+        break;
+      }
     }
   }
 
@@ -628,6 +656,15 @@ int main(int argc, char **argv) {
                    spanUs > 0 ? " (recorded span)" : " (no span)", cycleUs / 1000000);
     }
 
+    if (opts.dropUnchanged) {
+      opts.dedup = replayDedupCreate(opts.dropTolerance);
+      if (opts.dedup == NULL) {
+        replayFreeSession(&session);
+        return REPLAY_EXIT_INTERNAL;
+      }
+      (void)printf("replay: dropping unchanged INSERT rows (float tolerance %g)\n", opts.dropTolerance);
+    }
+
     /* Worst round outcome; returned once every round has had its turn. */
     code = REPLAY_EXIT_OK;
 
@@ -691,6 +728,8 @@ int main(int argc, char **argv) {
       code = roundCode;
       break;
     }
+    replayDedupDestroy(opts.dedup);
+    opts.dedup = NULL;
   }
   replayFreeSession(&session);
   return code;

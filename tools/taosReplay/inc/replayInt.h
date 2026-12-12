@@ -83,6 +83,8 @@ static inline bool replayPhaseTerminatesCall(uint16_t apiType, bool stmt2Async, 
 #define REPLAY_EXIT_PARTIAL  4
 #define REPLAY_EXIT_INTERNAL 5
 
+typedef struct SReplayDedup SReplayDedup;
+
 typedef enum {
   REPLAY_MODE_NONE = 0,
   REPLAY_MODE_INSPECT,
@@ -142,6 +144,15 @@ typedef struct {
   int32_t repeat;
   /* Offset of the round currently executing; set by replayMain. 0 = as recorded. */
   int64_t timeShiftUs;
+  /*
+   * Report by exception (--drop-unchanged): a row of `INSERT ... VALUES` whose fields
+   * other than the timestamp match the last row written to the same table is dropped.
+   * dropTolerance is the absolute deadband for float literals. The filter state lives
+   * in main and spans all rounds, so a repetition continues the same exception stream.
+   */
+  bool          dropUnchanged;
+  double        dropTolerance;
+  SReplayDedup *dedup;
 } SReplayOpts;
 
 /*
@@ -370,6 +381,39 @@ void replayProbeSmlLine(const char *line, int32_t len, int32_t precision, int64_
  */
 uint8_t *replayShiftBindTimestamps(const uint8_t *blob, uint32_t blobLen, int64_t shiftUs,
                                    uint32_t *outLen);
+
+/* replayDedup.c */
+typedef struct {
+  int64_t rowsKept;
+  int64_t rowsDropped;
+  int64_t stmtsRewritten; /* some rows dropped, the rest sent */
+  int64_t stmtsDropped;   /* every row dropped, nothing sent */
+  int64_t tables;
+} SReplayDedupStats;
+
+SReplayDedup *replayDedupCreate(double tolerance);
+void          replayDedupDestroy(SReplayDedup *d);
+/*
+ * Filter one statement. Returns a freshly allocated NUL-terminated rewrite holding only
+ * the changed rows (outLen receives its length), or NULL when the statement is sent as
+ * is: not a plain INSERT ... VALUES, nothing unchanged, or every row unchanged. The last
+ * case sets *allDropped and the caller must not send anything. Thread safe.
+ */
+char *replayDedupSql(SReplayDedup *d, int32_t sessionIdx, uint64_t connId, const char *sql, int32_t len,
+                     int32_t *outLen, bool *allDropped);
+/*
+ * Current database of a recorded connection, used to resolve bare table names. Set at
+ * connect (empty when there is none), on a successful taos_select_db, and on a
+ * successful USE statement through replayDedupNoteUse.
+ */
+void  replayDedupSetDb(SReplayDedup *d, int32_t sessionIdx, uint64_t connId, const char *db, int32_t dbLen);
+void  replayDedupNoteUse(SReplayDedup *d, int32_t sessionIdx, uint64_t connId, const char *sql, int32_t len);
+/* A statement dropped whole still has recorded fetch/free calls on its result. */
+void  replayDedupNoteDroppedResult(SReplayDedup *d, int32_t sessionIdx, uint64_t resultId);
+bool  replayDedupResultDropped(SReplayDedup *d, int32_t sessionIdx, uint64_t resultId, bool consume);
+void  replayDedupGetStats(SReplayDedup *d, SReplayDedupStats *out);
+/* Field comparison used by the filter, exposed for tests. */
+bool  replayDedupFieldEqual(const char *a, int32_t aLen, const char *b, int32_t bLen, double tolerance);
 
 #ifdef __cplusplus
 }

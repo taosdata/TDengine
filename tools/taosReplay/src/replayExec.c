@@ -548,6 +548,12 @@ static int64_t replayFetchCalls(const SReplayShared *sh, int32_t selfIdx) {
   return (terminal->fetchCallsSet && terminal->fetchCalls > 1) ? terminal->fetchCalls : 1;
 }
 
+/* The result belongs to a statement --drop-unchanged never sent. */
+static bool replayResultDropped(const SReplayShared *sh, const SReplayEvent *e, bool consume) {
+  if (sh->opts == NULL || sh->opts->dedup == NULL) return false;
+  return replayDedupResultDropped(sh->opts->dedup, e->sessionIdx, e->resultId, consume);
+}
+
 static void replayDropStmt2(SReplayShared *sh, const SReplayEvent *e, TAOS_STMT2 *stmt2) {
   replayLaneDropStmt(sh, e->sessionIdx, e->stmtId);
   (void)taos_stmt2_close(stmt2);
@@ -651,6 +657,7 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
         const char *pass = (e->user != NULL) ? replayFindPassword(sh->opts, e->user, e->userLen) : NULL;
         TAOS *taos = taos_connect(host[0] ? host : NULL, user[0] ? user : "root", pass != NULL ? pass : "",
                                   db[0] ? db : NULL, port);
+        bool connectedWithDb = (taos != NULL && db[0] != 0);
         if (taos == NULL && db[0] != 0) {
           /*
            * A recording can open with a connection that names a database the target does
@@ -739,8 +746,15 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
           if (terminalIdx >= 0) recId = sh->session->events[terminalIdx].connId;
         }
         if (recId == 0) { taos_close(taos); ++nSkip; break; }
-        if (replayLaneAddConn(sh, e->sessionIdx, recId, taos)) ++nExec;
-        else ++nSkip;
+        if (replayLaneAddConn(sh, e->sessionIdx, recId, taos)) {
+          ++nExec;
+          if (sh->opts != NULL && sh->opts->dedup != NULL) {
+            replayDedupSetDb(sh->opts->dedup, e->sessionIdx, recId, connectedWithDb ? db : NULL,
+                             connectedWithDb ? (int32_t)strlen(db) : 0);
+          }
+        } else {
+          ++nSkip;
+        }
         break;
       }
 
@@ -843,7 +857,7 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
          * never created cannot be reproduced, so it is a skip rather than a no-op. */
         TAOS_RES *res = replayLaneAcquireResult(sh, e->sessionIdx, e->resultId);
         if (res == NULL) {
-          ++nSkip;
+          if (!replayResultDropped(sh, e, false)) ++nSkip;
           break;
         }
         taos_stop_query(res);
@@ -867,6 +881,9 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
         db[e->dbLen] = 0;
         terrno = 0;
         int32_t code = taos_select_db(taos, db);
+        if (code == 0 && sh->opts != NULL && sh->opts->dedup != NULL) {
+          replayDedupSetDb(sh->opts->dedup, e->sessionIdx, e->connId, db, (int32_t)e->dbLen);
+        }
         taosMemoryFree(db);
         replayCompareOutcome(sh, selfIdx, e->apiType, code, &nErr, &nMis);
         int32_t terminalIdx = sh->terminalByBegin[selfIdx];
@@ -901,6 +918,35 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
         if (sql == NULL) return replayFatalEvent(sh, REPLAY_EXIT_INTERNAL, nExec, nSkip, nErr, nMis);
         memcpy(sql, e->sql, e->sqlLen);
         sql[e->sqlLen] = 0;
+        int32_t sqlLen = (int32_t)e->sqlLen;
+
+        /*
+         * Report by exception: unchanged rows are removed before the shift, so the
+         * comparison sees recorded values. A statement left with no rows is not sent;
+         * its result ID is remembered so the recorded fetch/free on it is not counted
+         * as a skipped call.
+         */
+        bool rowsFiltered = false;
+        if (sh->opts != NULL && sh->opts->dedup != NULL) {
+          bool    allDropped = false;
+          int32_t filteredLen = 0;
+          char   *filtered =
+              replayDedupSql(sh->opts->dedup, e->sessionIdx, e->connId, sql, sqlLen, &filteredLen, &allDropped);
+          if (allDropped) {
+            uint64_t rid = e->resultId;
+            int32_t  terminalIdx = sh->terminalByBegin[selfIdx];
+            if (rid == 0 && terminalIdx >= 0) rid = sh->session->events[terminalIdx].resultId;
+            replayDedupNoteDroppedResult(sh->opts->dedup, e->sessionIdx, rid);
+            taosMemoryFree(sql);
+            break;
+          }
+          if (filtered != NULL) {
+            taosMemoryFree(sql);
+            sql = filtered;
+            sqlLen = filteredLen;
+            rowsFiltered = true;
+          }
+        }
 
         /*
          * Repetition shift (DS 6.23): a recorded write is re-issued at
@@ -910,10 +956,11 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
          */
         if (sh->opts != NULL && sh->opts->timeShiftUs != 0) {
           int32_t shiftedLen = 0;
-          char   *shifted = replayShiftSqlTimestamps(sql, e->sqlLen, sh->opts->timeShiftUs, &shiftedLen);
+          char   *shifted = replayShiftSqlTimestamps(sql, sqlLen, sh->opts->timeShiftUs, &shiftedLen);
           if (shifted != NULL) {
             taosMemoryFree(sql);
             sql = shifted;
+            sqlLen = shiftedLen;
           }
         }
 
@@ -943,7 +990,13 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
           break;
         }
         int32_t   code = taos_errno(res);
-        replayCompareCount(sh, selfIdx, e->apiType, taos_affected_rows64(res), true, &nCountMis);
+        if (code == 0 && sh->opts != NULL && sh->opts->dedup != NULL) {
+          replayDedupNoteUse(sh->opts->dedup, e->sessionIdx, e->connId, sql, sqlLen);
+        }
+        /* A filtered statement writes fewer rows than recorded by construction. */
+        if (!rowsFiltered) {
+          replayCompareCount(sh, selfIdx, e->apiType, taos_affected_rows64(res), true, &nCountMis);
+        }
 
         /* Compare against the recorded outcome. Row values are not compared because
          * they were never recorded -- only codes and counts are (DS 6.23). */
@@ -1033,7 +1086,7 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
          * free_result. */
         TAOS_RES *res = replayLaneAcquireResult(sh, e->sessionIdx, e->resultId);
         if (res == NULL) {
-          ++nSkip;
+          if (!replayResultDropped(sh, e, false)) ++nSkip;
           break;
         }
         /* A folded pair stands for the whole fetch loop, including the call that
@@ -1064,7 +1117,7 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
       case WLR_API_FETCH_RAW_BLOCK: {
         TAOS_RES *res = replayLaneAcquireResult(sh, e->sessionIdx, e->resultId);
         if (res == NULL) {
-          ++nSkip;
+          if (!replayResultDropped(sh, e, false)) ++nSkip;
           break;
         }
         int64_t calls = replayFetchCalls(sh, selfIdx);
@@ -1095,7 +1148,7 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
       case WLR_API_FETCH_RAW_BLOCK_A: {
         TAOS_RES *res = replayLaneAcquireResult(sh, e->sessionIdx, e->resultId);
         if (res == NULL) {
-          ++nSkip;
+          if (!replayResultDropped(sh, e, false)) ++nSkip;
           break;
         }
         int32_t rows = 0;
@@ -1110,7 +1163,7 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
       case WLR_API_FREE_RESULT: {
         if (replayLaneRetireResult(sh, e->sessionIdx, e->resultId)) {
           ++nExec;
-        } else {
+        } else if (!replayResultDropped(sh, e, true)) {
           /* Unknown or already retired result. */
           ++nSkip;
         }
@@ -2107,7 +2160,9 @@ int32_t replayExecute(const SReplayOpts *opts, SReplaySession *session) {
   int32_t        exitCode = REPLAY_EXIT_OK;
   TdThread       timeoutThread;
   bool           timeoutStarted = false;
+  SReplayDedupStats dedupBefore;
 
+  replayDedupGetStats(opts->dedup, &dedupBefore);
   for (int32_t index = 0; index < session->eventCount; ++index) {
     const SReplayEvent *event = &session->events[index];
     if (event->phase != WLR_PHASE_BEGIN) continue;
@@ -2405,6 +2460,20 @@ _done:
   (void)printf("code mismatches      : %d\n", sh->codeMismatches);
   (void)printf("count mismatches     : %d\n", sh->countMismatches);
   (void)printf("max schedule lateness: %.3f ms\n", (double)sh->maxLatenessNs / 1e6);
+  SReplayDedupStats dedup;
+  memset(&dedup, 0, sizeof(dedup));
+  if (opts->dedup != NULL) {
+    replayDedupGetStats(opts->dedup, &dedup);
+    dedup.rowsKept -= dedupBefore.rowsKept;
+    dedup.rowsDropped -= dedupBefore.rowsDropped;
+    dedup.stmtsRewritten -= dedupBefore.stmtsRewritten;
+    dedup.stmtsDropped -= dedupBefore.stmtsDropped;
+    (void)printf("unchanged rows       : %" PRId64 " dropped, %" PRId64 " written (tolerance %g, %" PRId64
+                 " tables)\n",
+                 dedup.rowsDropped, dedup.rowsKept, opts->dropTolerance, dedup.tables);
+    (void)printf("filtered inserts     : %" PRId64 " not sent, %" PRId64 " rewritten\n", dedup.stmtsDropped,
+                 dedup.stmtsRewritten);
+  }
   if (session->unfinishedCountKnown) {
     (void)printf("unfinished in input  : %d\n", session->unfinishedCalls);
   } else {
@@ -2459,7 +2528,13 @@ _done:
                            "  \"maxScheduleLatenessMs\": %.3f,\n"
                            "  \"unfinishedCallsInInput\": %s,\n"
                            "  \"unfinishedCallCountKnown\": %s,\n"
-                           "  \"concurrencyReproduced\": %s\n"
+                           "  \"concurrencyReproduced\": %s,\n"
+                           "  \"dropUnchanged\": %s,\n"
+                           "  \"dropTolerance\": %g,\n"
+                           "  \"unchangedRowsDropped\": %" PRId64 ",\n"
+                           "  \"rowsWrittenAfterFilter\": %" PRId64 ",\n"
+                           "  \"insertsNotSent\": %" PRId64 ",\n"
+                           "  \"insertsRewritten\": %" PRId64 "\n"
                            "}\n",
                            session->bufferCount, session->sawSessionStop ? "true" : "false",
                            session->structurallyComplete ? "true" : "false",
@@ -2468,7 +2543,9 @@ _done:
                            sh->countMismatches,
                            (double)sh->maxLatenessNs / 1e6, unfinishedCalls,
                            session->unfinishedCountKnown ? "true" : "false",
-                           laneCount > 1 ? "true" : "false");
+                           laneCount > 1 ? "true" : "false", opts->dedup != NULL ? "true" : "false",
+                           opts->dropTolerance, dedup.rowsDropped, dedup.rowsKept, dedup.stmtsDropped,
+                           dedup.stmtsRewritten);
       if (n < 0) {
         (void)fprintf(stderr, "failed to format replay report JSON\n");
       } else if (n > 0 && (size_t)n < sizeof(buf)) {
