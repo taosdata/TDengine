@@ -1667,6 +1667,62 @@ TEST(td_msg_test, empty_cstr_encoding_decodes_as_empty_string) {
   }
 }
 
+TEST(td_msg_test, cstr_alloc_requires_terminator_in_payload) {
+  // tDecodeCStrAlloc hands the buffer to strlen/%s consumers, so a payload whose last byte is not
+  // '\0' must be rejected instead of decoded into an unterminated allocation (CWE-125).
+  std::vector<uint8_t> buf(64, 0);
+  SEncoder             encoder = {0};
+  tEncoderInit(&encoder, buf.data(), (int32_t)buf.size());
+  EncoderScope guard(&encoder);
+  ASSERT_EQ(tStartEncode(&encoder), 0);
+
+  const char unterminated[] = {'a', 'b', 'c'};  // wire length 3, no trailing '\0'
+  ASSERT_EQ(tEncodeBinary(&encoder, (const uint8_t*)unterminated, 3), 0);
+  int32_t rcTerminated = tEncodeCStr(&encoder, "ok");
+
+  ASSERT_EQ(rcTerminated, 0);
+  tEndEncode(&encoder);
+  const int32_t msgLen = encoder.pos;
+
+  {
+    SDecoder decoder = {0};
+    tDecoderInit(&decoder, buf.data(), msgLen);
+    ASSERT_EQ(tStartDecode(&decoder), 0);
+    char* out = (char*)0x1;
+    ASSERT_EQ(tDecodeCStrAlloc(&decoder, &out), TSDB_CODE_INVALID_MSG);
+    ASSERT_EQ(out, nullptr);  // nothing usable may escape on the rejection path
+
+    // The field itself was consumed; the following, properly terminated blob still decodes.
+    char* ok = NULL;
+    ASSERT_EQ(tDecodeCStrAlloc(&decoder, &ok), 0);
+    ASSERT_NE(ok, nullptr);
+    ASSERT_STREQ(ok, "ok");
+    taosMemoryFree(ok);
+    tDecoderClear(&decoder);
+  }
+}
+
+TEST(td_msg_test, cstr_alloc_accepts_terminated_payload) {
+  std::vector<uint8_t> buf(64, 0);
+  SEncoder             encoder = {0};
+  tEncoderInit(&encoder, buf.data(), (int32_t)buf.size());
+  EncoderScope guard(&encoder);
+  ASSERT_EQ(tStartEncode(&encoder), 0);
+  ASSERT_EQ(tEncodeCStr(&encoder, "hello"), 0);
+  tEndEncode(&encoder);
+  const int32_t msgLen = encoder.pos;
+
+  SDecoder decoder = {0};
+  tDecoderInit(&decoder, buf.data(), msgLen);
+  ASSERT_EQ(tStartDecode(&decoder), 0);
+  char* out = NULL;
+  ASSERT_EQ(tDecodeCStrAlloc(&decoder, &out), 0);
+  ASSERT_NE(out, nullptr);
+  ASSERT_STREQ(out, "hello");
+  taosMemoryFree(out);
+  tDecoderClear(&decoder);
+}
+
 TEST(td_msg_test, get_user_whitelist_req_rejects_empty_user) {
   // mndProcessGetUserWhiteListReq logs wlReq.user and looks the user up with it, so the payload has
   // to carry its NUL terminator; the empty encoding (no payload at all) is rejected outright.
