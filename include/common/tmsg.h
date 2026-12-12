@@ -1230,6 +1230,9 @@ typedef enum ENodeType {
   QUERY_NODE_CORRELATED_SUBQUERY,
   QUERY_NODE_CORRELATION_TEMPLATE,
   QUERY_NODE_CORRELATION_TIME_RANGE_INIT,
+
+  // xnode undrain (appended to preserve existing enum numeric values)
+  QUERY_NODE_UNDRAIN_XNODE_STMT,
 } ENodeType;
 
 typedef struct {

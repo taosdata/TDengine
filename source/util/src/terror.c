@@ -1365,6 +1365,7 @@ TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_INVALID_TASK_TYPE,       "Invalid xnode ta
 TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_REPLICA_TASK_OPTION,     "Option not supported by replica xnode task")
 TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_REPLICA_PARAM_RESERVED,  "DSN parameter is reserved for replica xnode task")
 TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_RDB_TARGET_CONFLICT,      "A relational target table can be written by one task only.")
+TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_BUSY,                     "Xnode is busy, please retry later")
 TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR,          "Xnode request action response not success code")
 TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_NEED_USER_PASS,           "Xnode first-time setup requires username and password")
 TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_USER_PASS_NOT_EXIST,      "Xnode username or password error when setup")

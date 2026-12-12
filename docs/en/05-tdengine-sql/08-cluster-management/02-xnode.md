@@ -150,6 +150,27 @@ taos> DRAIN XNODE 4;
 Query OK, 0 row(s) affected
 ```
 
+### Undrain Xnode
+
+Clear the drain state so the node can be scheduled again. The command succeeds only when no jobs remain on the node; if jobs remain, move or drop them first. If the Xnode is not draining, the command has no effect.
+
+**Syntax**
+
+```sql
+UNDRAIN XNODE id
+```
+
+**Parameter Description**
+
+- **id**: The ID of the Xnode
+
+**Example**
+
+```sql
+taos> UNDRAIN XNODE 4;
+Query OK, 0 row(s) affected
+```
+
 ### Delete Xnode
 
 **Syntax**

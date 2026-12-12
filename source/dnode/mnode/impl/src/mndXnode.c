@@ -114,6 +114,7 @@ static int32_t mndProcessCreateXnodeReq(SRpcMsg *pReq);
 static int32_t mndProcessUpdateXnodeReq(SRpcMsg *pReq);
 static int32_t mndProcessDropXnodeReq(SRpcMsg *pReq);
 static int32_t mndProcessDrainXnodeReq(SRpcMsg *pReq);
+static int32_t mndProcessUndrainXnodeReq(SRpcMsg *pReq);
 static int32_t mndDropXnode(SMnode *pMnode, SRpcMsg *pReq, SXnodeObj *pObj);
 static int32_t mndDropXnodeUserPass(SMnode *pMnode, SRpcMsg *pReq);
 static int32_t mndCheckXnodedResponse(SRpcMsg *pReq, SJson *pJson);
@@ -291,6 +292,7 @@ int32_t mndInitXnode(SMnode *pMnode) {
   mndSetMsgHandle(pMnode, TDMT_MND_UPDATE_XNODE, mndProcessUpdateXnodeReq);
   mndSetMsgHandle(pMnode, TDMT_MND_DROP_XNODE, mndProcessDropXnodeReq);
   mndSetMsgHandle(pMnode, TDMT_MND_DRAIN_XNODE, mndProcessDrainXnodeReq);
+  mndSetMsgHandle(pMnode, TDMT_MND_UNDRAIN_XNODE, mndProcessUndrainXnodeReq);
   mndSetMsgHandle(pMnode, TDMT_MND_RESTART_XNODE, mndProcessRestartXnodeReq);
   mndAddShowRetrieveHandle(pMnode, TSDB_MGMT_TABLE_XNODES, mndRetrieveXnodes);
   mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_XNODES, mndCancelGetNextXnode);
@@ -1487,17 +1489,21 @@ static int32_t mndCheckXnodedResponse(SRpcMsg *pReq, SJson *pJson) {
     int32_t code = TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
     if (strstr(error, "owned by another cluster") != NULL) {
       code = TSDB_CODE_MND_XNODE_OWNED_BY_OTHER_CLUSTER;
+    } else if (strstr(error, "is busy; retry later") != NULL) {
+      // Keep this marker in sync with xnoded Error::XnodeBusy.
+      code = TSDB_CODE_MND_XNODE_BUSY;
     }
     if (pReq != NULL) {
-      bool     isOwnerConflict = (code == TSDB_CODE_MND_XNODE_OWNED_BY_OTHER_CLUSTER);
-      int32_t  contLen = isOwnerConflict ? strlen(error) + 1 : strlen(error) + strlen(tstrerror(code)) + 32;
+      bool isPassThrough = (code == TSDB_CODE_MND_XNODE_OWNED_BY_OTHER_CLUSTER ||
+                            code == TSDB_CODE_MND_XNODE_BUSY);
+      int32_t  contLen = isPassThrough ? strlen(error) + 1 : strlen(error) + strlen(tstrerror(code)) + 32;
       void   *pRsp = rpcMallocCont(contLen);
       if (pRsp == NULL) {
         return terrno;
       }
       pReq->info.rspLen = contLen;
       pReq->info.rsp = pRsp;
-      if (isOwnerConflict) {
+      if (isPassThrough) {
         snprintf(pReq->info.rsp, contLen, "%s", error);
       } else {
         snprintf(pReq->info.rsp, contLen, "%s, since: %s", tstrerror(code), error);
@@ -1609,6 +1615,52 @@ _OVER:
   TAOS_RETURN(code);
 }
 
+static int32_t mndUndrainXnode(SMnode *pMnode, SRpcMsg *pReq, SXnodeObj *pObj, bool *pAsync) {
+  int32_t code = 0;
+  int32_t lino = 0;
+  bool    wasDrain = false;
+
+  *pAsync = false;
+
+  taosRLockLatch(&pObj->lock);
+  wasDrain = pObj->status != NULL && strcmp(pObj->status, xnodeDrainStatus) == 0;
+  taosRUnLockLatch(&pObj->lock);
+  if (!wasDrain) {
+    return 0;
+  }
+
+  SXnodeObj xnodeObj = {0};
+  xnodeObj.id = pObj->id;
+  // SDB treats statusLen == 0 as "keep the previous value", so persist a
+  // one-byte empty string to explicitly clear the drain status override.
+  xnodeObj.status = taosMemoryCalloc(1, 1);
+  if (xnodeObj.status == NULL) {
+    TAOS_RETURN(terrno);
+  }
+  xnodeObj.statusLen = 1;
+  xnodeObj.updateTime = taosGetTimestampMs();
+
+  STrans *pTrans = mndTransCreate(pMnode, TRN_POLICY_RETRY, TRN_CONFLICT_NOTHING, pReq, "undrain-xnode");
+  TSDB_CHECK_NULL(pTrans, code, lino, _OVER, terrno);
+
+  mndTransSetSerial(pTrans);
+  mDebug("trans:%d, to undrain xnode:%d", pTrans->id, xnodeObj.id);
+
+  TAOS_CHECK_GOTO(mndSetCreateXnodeCommitLogs(pTrans, &xnodeObj), NULL, _OVER);
+  code = mndTransPrepare(pMnode, pTrans);
+  if (code == 0 || code == TSDB_CODE_ACTION_IN_PROGRESS) {
+    *pAsync = true;
+  }
+
+_OVER:
+  if (code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS) {
+    mError("xnode:%d, failed to clear drain status since %s", xnodeObj.id, tstrerror(code));
+  }
+  mndTransDrop(pTrans);
+  taosMemoryFreeClear(xnodeObj.status);
+  TAOS_RETURN(code);
+}
+
 static int32_t mndProcessDropXnodeReq(SRpcMsg *pReq) {
   SMnode        *pMnode = pReq->info.node;
   int32_t        code = -1;
@@ -1686,6 +1738,7 @@ static int32_t mndProcessDrainXnodeReq(SRpcMsg *pReq) {
   SJson          *postContent = NULL;
   char           *pContStr = NULL;
   bool            isSuperUser = false;
+  int64_t         startMs = taosGetTimestampMs();
 
   code = mndValidateXnodePermissions(pMnode, pReq, MND_OPER_DRAIN_XNODE);
   if (code != TSDB_CODE_SUCCESS) {
@@ -1725,6 +1778,8 @@ static int32_t mndProcessDrainXnodeReq(SRpcMsg *pReq) {
 
   code = mndDrainXnode(pMnode, pReq, pObj);
   if (code == 0) {
+    double duration = (double)(taosGetTimestampMs() - startMs) / 1000.0;
+    auditRecord(pReq, pMnode->clusterId, "drainXnode", "", "", drainReq.sql, drainReq.sqlLen, duration, 0);
     code = TSDB_CODE_ACTION_IN_PROGRESS;
     goto _OVER;
   }
@@ -1745,6 +1800,81 @@ _OVER:
   }
   mndReleaseXnode(pMnode, pObj);
   tFreeSMDrainXnodeReq(&drainReq);
+  TAOS_RETURN(code);
+}
+
+static int32_t mndProcessUndrainXnodeReq(SRpcMsg *pReq) {
+  SMnode         *pMnode = pReq->info.node;
+  int32_t         code = 0;
+  SXnodeObj      *pObj = NULL;
+  SMDrainXnodeReq undrainReq = {0};
+  SJson          *pJson = NULL;
+  SJson          *postContent = NULL;
+  char           *pContStr = NULL;
+  bool            async = false;
+  int64_t         startMs = taosGetTimestampMs();
+
+  code = mndValidateXnodePermissions(pMnode, pReq, MND_OPER_UNDRAIN_XNODE);
+  if (code != TSDB_CODE_SUCCESS) {
+    mError("failed check permission for undrain xnode, code:%s", tstrerror(code));
+    goto _OVER;
+  }
+  TAOS_CHECK_GOTO(tDeserializeSMDrainXnodeReq(pReq->pCont, pReq->contLen, &undrainReq), NULL, _OVER);
+  mDebug("xnode:%d, start to undrain", undrainReq.xnodeId);
+
+  if (undrainReq.xnodeId <= 0) {
+    code = TSDB_CODE_MND_XNODE_INVALID_MSG;
+    goto _OVER;
+  }
+
+  pObj = mndAcquireXnode(pMnode, undrainReq.xnodeId);
+  if (pObj == NULL) {
+    code = TSDB_CODE_MND_XNODE_NOT_EXIST;
+    goto _OVER;
+  }
+
+  // Send request
+  char xnodeUrl[TSDB_XNODE_URL_LEN + 1] = {0};
+  snprintf(xnodeUrl, TSDB_XNODE_URL_LEN + 1, "%s/xnode/undrain/%d", XNODED_PIPE_SOCKET_URL, pObj->id);
+  postContent = tjsonCreateObject();
+  if (postContent == NULL) {
+    code = terrno;
+    goto _OVER;
+  }
+  TAOS_CHECK_GOTO(tjsonAddStringToObject(postContent, "xnode", pObj->url), NULL, _OVER);
+  pContStr = tjsonToString(postContent);
+  if (pContStr == NULL) {
+    code = terrno;
+    goto _OVER;
+  }
+  pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_POST, migrationTimeout, pContStr, strlen(pContStr));
+  TAOS_CHECK_GOTO(mndCheckXnodedResponse(pReq, pJson), NULL, _OVER);
+
+  code = mndUndrainXnode(pMnode, pReq, pObj, &async);
+  if (code == 0) {
+    double duration = (double)(taosGetTimestampMs() - startMs) / 1000.0;
+    auditRecord(pReq, pMnode->clusterId, "undrainXnode", "", "", undrainReq.sql, undrainReq.sqlLen, duration, 0);
+    if (async) {
+      code = TSDB_CODE_ACTION_IN_PROGRESS;
+    }
+  }
+
+_OVER:
+  if (code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS) {
+    mError("xnode:%d, failed to undrain since %s", undrainReq.xnodeId, tstrerror(code));
+  }
+
+  if (postContent != NULL) {
+    tjsonDelete(postContent);
+  }
+  if (pContStr != NULL) {
+    taosMemoryFree(pContStr);
+  }
+  if (pJson != NULL) {
+    tjsonDelete(pJson);
+  }
+  mndReleaseXnode(pMnode, pObj);
+  tFreeSMDrainXnodeReq(&undrainReq);
   TAOS_RETURN(code);
 }
 
@@ -8406,6 +8536,7 @@ static int32_t mndValidateXnodePermissions(SMnode *pMnode, SRpcMsg *pReq, EOperT
     case MND_OPER_CREATE_XNODE:        privType = PRIV_NODE_CREATE; break;
     case MND_OPER_UPDATE_XNODE:        privType = PRIV_NODE_ALTER; break;
     case MND_OPER_DRAIN_XNODE:         privType = PRIV_NODE_ALTER; break;
+    case MND_OPER_UNDRAIN_XNODE:       privType = PRIV_NODE_ALTER; break;
     case MND_OPER_RESTART_XNODE:       privType = PRIV_NODE_ALTER; break;
     case MND_OPER_DROP_XNODE:          privType = PRIV_NODE_DROP; break;
     case MND_OPER_CREATE_XNODE_AGENT:  privType = PRIV_NODE_CREATE; break;

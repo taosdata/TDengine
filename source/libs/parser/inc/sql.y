@@ -770,6 +770,7 @@ cmd ::= DROP XNODE xnode_endpoint(A) force_opt(B).                              
 cmd ::= DROP XNODE FORCE xnode_endpoint(A).                                       { pCxt->pRootNode = createDropXnodeStmt(pCxt, &A, true); }
 
 cmd ::= DRAIN XNODE NK_INTEGER(A).                                                { pCxt->pRootNode = createDrainXnodeStmt(pCxt, &A); }
+cmd ::= UNDRAIN XNODE NK_INTEGER(A).                                              { pCxt->pRootNode = createUndrainXnodeStmt(pCxt, &A); }
 
 %type xnode_resource_type                                                         { EXnodeResourceType }
 %destructor xnode_resource_type                                                   { }
