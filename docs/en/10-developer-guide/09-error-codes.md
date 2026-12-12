@@ -906,6 +906,7 @@ Below are the business error codes for each module.
 | 0x8000802B | DSN parameter %s is reserved for replica xnode task   | When creating or modifying a normal task, the source DSN contains the reserved parameter `replica` or `msg.consume.excluded` | Remove reserved parameters from the normal task's source DSN; use `WITH TYPE 'replica'` when creating an active-active task |
 | 0x8000802C | Xnode credential does not match the existing credential; use ALTER XNODE SET USER ... PASS ... or ALTER XNODE SET TOKEN ... to update it | `CREATE XNODE` supplies a username/password or token that differs from the existing XNode credential | Update the credential with `ALTER XNODE SET USER ... PASS ...` or `ALTER XNODE SET TOKEN ...`; see [Password Change Impact and Remediation](../05-tdengine-sql/07-user-and-privilege/03-password-change-impact.md) |
 | 0x8000802D | A relational target table can be written by one task only. | Another task already uses the same relational target table | Choose a different target table or drop the task that uses it |
+| 0x8000802E | Xnode is busy, please retry later | Another lifecycle operation such as start, DRAIN, or UNDRAIN is in progress on the same Xnode | Wait for the current operation to finish and retry |
 
 #### backup/restore
 

@@ -108,7 +108,7 @@ static int read_request(int client, char *method, char *path, int *owner_conflic
   return 0;
 }
 
-static void serve_client(int client, int syntax_mode) {
+static void serve_client(int client, int syntax_mode, int busy_mode) {
   char method[16];
   char path[256];
   int owner_conflict = 0;
@@ -135,14 +135,24 @@ static void serve_client(int client, int syntax_mode) {
   }
 
   if (syntax_mode && ((strcmp(method, "POST") == 0 &&
-                       (strncmp(path, "/xnode/drain/", 13) == 0 || strcmp(path, "/task/check") == 0)) ||
+                       (strncmp(path, "/xnode/drain/", 13) == 0 ||
+                        strncmp(path, "/xnode/undrain/", 15) == 0 || strcmp(path, "/task/check") == 0)) ||
                       (strcmp(method, "DELETE") == 0 && strncmp(path, "/xnode/", 7) == 0 &&
                        strstr(path, "force=true") == NULL))) {
     return;
   }
 
+  int  busy = 0;
+  int  undrain_id = -1;
+  char busy_body[128] = {0};
+  if (busy_mode && strcmp(method, "POST") == 0 && sscanf(path, "/xnode/undrain/%d", &undrain_id) == 1) {
+    busy = 1;
+    snprintf(busy_body, sizeof(busy_body), "Xnode %d is busy; retry later", undrain_id);
+  }
+
   const char *body = owner_conflict == 2 ? "xnoded is still using the previous credential"
                     : owner_conflict    ? "Xnode is already owned by another cluster"
+                    : busy              ? busy_body
                                         : "{}";
   if (strcmp(method, "POST") == 0 && strncmp(path, "/task/drop/", 11) == 0) {
     body = "{\"cleanup_required\":true}";
@@ -161,7 +171,7 @@ static void serve_client(int client, int syntax_mode) {
   int response_length = snprintf(response, sizeof(response),
                                  "HTTP/1.1 %s\r\nContent-Type: application/json\r\n"
                                  "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
-                                 owner_conflict ? "409 Conflict" : "200 OK", strlen(body), body);
+                                 (owner_conflict || busy) ? "409 Conflict" : "200 OK", strlen(body), body);
   if (response_length > 0 && (size_t)response_length < sizeof(response)) {
     size_t sent = 0;
     while (sent < (size_t)response_length) {
@@ -175,7 +185,8 @@ static void serve_client(int client, int syntax_mode) {
 int main(void) {
   const char *socket_path = getenv("XNODED_LISTEN");
   const char *mode = getenv("XNODED_TEST_MOCK_MODE");
-  if (socket_path == NULL || mode == NULL || (strcmp(mode, "syntax") != 0 && strcmp(mode, "priv") != 0)) {
+  if (socket_path == NULL || mode == NULL ||
+      (strcmp(mode, "syntax") != 0 && strcmp(mode, "priv") != 0 && strcmp(mode, "busy") != 0)) {
     fprintf(stderr, "mock xnoded requires XNODED_LISTEN and XNODED_TEST_MOCK_MODE\n");
     return 1;
   }
@@ -236,7 +247,7 @@ int main(void) {
     if (descriptor.revents & POLLIN) {
       int client = accept(listener, NULL, NULL);
       if (client >= 0) {
-        serve_client(client, strcmp(mode, "syntax") == 0);
+        serve_client(client, strcmp(mode, "syntax") == 0, strcmp(mode, "busy") == 0);
         close(client);
       }
     }

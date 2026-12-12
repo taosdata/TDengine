@@ -27,7 +27,7 @@ class TestXnode:
     Robust xnode syntax coverage with dynamic identifiers.
 
     Goals:
-    - Cover parser rules for CREATE/DROP/DRAIN XNODE
+    - Cover parser rules for CREATE/DROP/DRAIN/UNDRAIN XNODE
     - Cover TASK/AGENT/JOB create/alter/start/stop/rebalance/drop/show
     - Allow runtime/semantic failures while failing on syntax errors only
     """
@@ -229,6 +229,10 @@ class TestXnode:
 
             tdSql.error(
                 f"DRAIN XNODE {xnode_id}",
+                expectedErrno=0x8009,
+            )
+            tdSql.error(
+                f"UNDRAIN XNODE {xnode_id}",
                 expectedErrno=0x8009,
             )
             assert (

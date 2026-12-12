@@ -629,6 +629,7 @@ The reserved keywords are listed below:
 | **Keyword**     | **Description**           |
 | --------------- | ------------------------- |
 | `UNBOUNDED`     | `v3.4.2.0`+               |
+| `UNDRAIN`       | `v3.4.4.6`+               |
 | `UNION`         |                           |
 | `UNLIMITED`     |                           |
 | `UNLOCK`        |                           |

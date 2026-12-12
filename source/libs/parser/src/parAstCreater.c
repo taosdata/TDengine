@@ -7263,7 +7263,7 @@ _err:
   return NULL;
 }
 
-SNode* createDrainXnodeStmt(SAstCreateContext* pCxt, const SToken* pXnode) {
+static SNode* createXnodeIdStmt(SAstCreateContext* pCxt, const SToken* pXnode, ENodeType nodeType) {
   CHECK_PARSER_STATUS(pCxt);
   if (NULL == pXnode) {
     pCxt->errCode =
@@ -7276,7 +7276,7 @@ SNode* createDrainXnodeStmt(SAstCreateContext* pCxt, const SToken* pXnode) {
   }
 
   SDrainXnodeStmt* pStmt = NULL;
-  pCxt->errCode = nodesMakeNode(QUERY_NODE_DRAIN_XNODE_STMT, (SNode**)&pStmt);
+  pCxt->errCode = nodesMakeNode(nodeType, (SNode**)&pStmt);
   CHECK_MAKE_NODE(pStmt);
   pStmt->xnodeId = taosStr2Int32(pXnode->z, NULL, 10);
   if (pStmt->xnodeId <= 0) {
@@ -7288,6 +7288,14 @@ SNode* createDrainXnodeStmt(SAstCreateContext* pCxt, const SToken* pXnode) {
   return (SNode*)pStmt;
 _err:
   return NULL;
+}
+
+SNode* createDrainXnodeStmt(SAstCreateContext* pCxt, const SToken* pXnode) {
+  return createXnodeIdStmt(pCxt, pXnode, QUERY_NODE_DRAIN_XNODE_STMT);
+}
+
+SNode* createUndrainXnodeStmt(SAstCreateContext* pCxt, const SToken* pXnode) {
+  return createXnodeIdStmt(pCxt, pXnode, QUERY_NODE_UNDRAIN_XNODE_STMT);
 }
 
 SNode* createRestartXnodeStmt(SAstCreateContext* pCxt) {

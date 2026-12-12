@@ -1806,6 +1806,7 @@ int32_t nodesMakeNode(ENodeType type, SNode** ppNodeOut) {
       code = makeNode(type, sizeof(SDropXnodeStmt), &pNode);
       break;
     case QUERY_NODE_DRAIN_XNODE_STMT:
+    case QUERY_NODE_UNDRAIN_XNODE_STMT:
       code = makeNode(type, sizeof(SDrainXnodeStmt), &pNode);
       break;
     case QUERY_NODE_RESTART_XNODE_STMT:
