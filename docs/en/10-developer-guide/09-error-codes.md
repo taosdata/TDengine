@@ -907,6 +907,8 @@ Below are the business error codes for each module.
 | 0x8000802C | Xnode credential does not match the existing credential; use ALTER XNODE SET USER ... PASS ... or ALTER XNODE SET TOKEN ... to update it | `CREATE XNODE` supplies a username/password or token that differs from the existing XNode credential | Update the credential with `ALTER XNODE SET USER ... PASS ...` or `ALTER XNODE SET TOKEN ...`; see [Password Change Impact and Remediation](../05-tdengine-sql/07-user-and-privilege/03-password-change-impact.md) |
 | 0x8000802D | A relational target table can be written by one task only. | Another task already uses the same relational target table | Choose a different target table or drop the task that uses it |
 | 0x8000802E | Xnode is busy, please retry later | Another lifecycle operation such as start, DRAIN, or UNDRAIN is in progress on the same Xnode | Wait for the current operation to finish and retry |
+| 0x8000802F | No xnode job matches the condition | The `REBALANCE XNODE JOBS` filter matched no job, or no job exists yet | Check the filter; create the task or job first when none exists |
+| 0x80008030 | Xnode still has jobs | The node still has jobs when `UNDRAIN XNODE` is requested | Drop or move the jobs, then retry `UNDRAIN XNODE` |
 
 #### backup/restore
 

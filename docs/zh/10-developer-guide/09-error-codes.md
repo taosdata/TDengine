@@ -908,6 +908,8 @@ TSDB 错误码包括 taosc 客户端和服务端，所有语言的连接器无�
 | 0x8000802C | Xnode credential does not match the existing credential; use ALTER XNODE SET USER ... PASS ... or ALTER XNODE SET TOKEN ... to update it | `CREATE XNODE` 传入的用户名/密码或 token 与集群已有的 XNode 凭证不一致 | 使用 `ALTER XNODE SET USER ... PASS ...` 或 `ALTER XNODE SET TOKEN ...` 更新凭证；详见[修改密码的影响与操作](../05-tdengine-sql/07-user-and-privilege/03-password-change-impact.md) |
 | 0x8000802D | A relational target table can be written by one task only. | 另一个任务已使用同一张关系数据库目标表 | 选择其他目标表，或删除占用该目标表的任务 |
 | 0x8000802E | Xnode is busy, please retry later | 同一 Xnode 上正在执行启动、DRAIN 或 UNDRAIN 等生命周期操作 | 等待当前操作完成后重试 |
+| 0x8000802F | No xnode job matches the condition | `REBALANCE XNODE JOBS` 的过滤条件没有匹配到任何 Job，或系统中还没有 Job | 检查过滤条件；Job 尚未创建时先创建任务或 Job |
+| 0x80008030 | Xnode still has jobs | 执行 `UNDRAIN XNODE` 时节点仍有 Job | 删除或迁移这些 Job 后重试 `UNDRAIN XNODE` |
 
 #### 备份/恢复
 

@@ -247,6 +247,18 @@ TEST_F(XnodeDeletionTransactionTest, CleanupNotificationUsesConfiguredTokenBefor
   EXPECT_TRUE(mndXnodeTaskControllerRequest(&node_, &request));
 }
 
+TEST(XnodeResponseTest, UndrainWithRemainingJobsReturnsCodeAndDetail) {
+  SRpcMsg request = {};
+  const char detail[] = "Xnode 17 still has 3 job(s); drop or move them before undraining";
+  SJson *response = tjsonCreateObject();
+  ASSERT_NE(response, nullptr);
+  EXPECT_EQ(tjsonAddStringToObject(response, "__inner_error", detail), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(mndCheckXnodedResponse(&request, response), TSDB_CODE_MND_XNODE_HAS_JOBS);
+  EXPECT_STREQ(static_cast<const char *>(request.info.rsp), detail);
+  tjsonDelete(response);
+  rpcFreeCont(request.info.rsp);
+}
+
 class XnodeProductionTest : public ::testing::Test {
  protected:
   void SetUp() override {}
