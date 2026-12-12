@@ -644,9 +644,22 @@ static FORCE_INLINE int32_t tDecodeCStrAndLenAlloc(SDecoder* pCoder, char** val,
   return 0;
 }
 
+// Decode a length-prefixed blob that the caller consumes as a C string, requiring the terminator
+// to be part of the payload. tEncodeCStr() always emits it (wireLen == strlen + 1); a payload
+// whose last byte is not '\0' would otherwise hand callers an unterminated buffer that strlen/%s
+// reads past its allocation (CWE-125). Callers that need raw binary data must use
+// tDecodeBinaryAlloc() instead.
 static FORCE_INLINE int32_t tDecodeCStrAlloc(SDecoder* pCoder, char** val) {
-  uint64_t len = 0;
-  return tDecodeCStrAndLenAlloc(pCoder, val, &len);
+  uint64_t len = 0;  // wire length, including the terminating '\0'
+  TAOS_CHECK_RETURN(tDecodeBinaryAlloc(pCoder, (void**)val, &len));
+  if (len == 0) {
+    return 0;  // tEncodeCStr(NULL): *val stays NULL
+  }
+  if (((const char*)(*val))[len - 1] != '\0') {
+    taosMemoryFreeClear(*val);
+    return TSDB_CODE_INVALID_MSG;
+  }
+  return 0;
 }
 
 // Decode a length-prefixed blob that the caller will use as a C string. *pLen receives the
