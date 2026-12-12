@@ -285,11 +285,22 @@ class TestRBACUpgrade:
             raise RuntimeError(f"CLI failed ({proc.returncode}): {sql}\n{output}")
         return proc
 
-    def wait_dnodes_ready(self, old_taos_cli, expected_count, timeout=60):
-        """Wait for all dnodes to be ready with active polling."""
+    def wait_dnodes_ready(self, old_taos_cli, expected_count, timeout=180):
+        """Wait for all dnodes to be ready with active polling.
+
+        A SHOW DNODES attempt can itself hang on the old 3.3.6.0 mnode while
+        metadata is being retrieved (the same stall that hits SHOW MNODES), so
+        each attempt gets a bounded 30s deadline and a hung attempt is treated
+        as "not ready yet" instead of failing the case.
+        """
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            proc = self.runCli(old_taos_cli, "SHOW DNODES", check=False)
+            try:
+                proc = self.runCli(old_taos_cli, "SHOW DNODES", check=False, timeout=30)
+            except subprocess.TimeoutExpired:
+                tdLog.info("  SHOW DNODES did not return within 30s; retrying")
+                time.sleep(2)
+                continue
             if proc.returncode == 0 and proc.stdout.count("ready") >= expected_count:
                 return True
             time.sleep(2)
@@ -297,16 +308,22 @@ class TestRBACUpgrade:
         return False
 
     def createMnode(self, old_taos_cli, dnode_id, attempts=30):
-        """Create an mnode, retrying the documented transaction-conflict error.
+        """Create an mnode, retrying transaction conflicts and hung reads.
 
         Creating one mnode can race the previous global transaction's commit
-        (0x03D3), which conftest's own _create_mnodes retries as well.
+        (0x03D3), which conftest's own _create_mnodes retries as well, and the
+        old mnode can stall a CREATE MNODE past the CLI deadline like any other
+        metadata write.
         """
         for attempt in range(attempts):
             try:
-                proc = self.runCli(old_taos_cli, f"CREATE MNODE ON DNODE {dnode_id}", check=False)
+                proc = self.runCli(old_taos_cli, f"CREATE MNODE ON DNODE {dnode_id}",
+                                   check=False, timeout=60)
             except subprocess.TimeoutExpired:
-                tdLog.exit(f"CREATE MNODE ON DNODE {dnode_id} did not return within 30s")
+                tdLog.info(f"  CREATE MNODE {dnode_id} timed out, "
+                           f"retrying ({attempt + 1}/{attempts})")
+                time.sleep(1)
+                continue
             output = proc.stdout + proc.stderr
             if "Create OK" in proc.stdout:
                 return
@@ -317,7 +334,7 @@ class TestRBACUpgrade:
                 continue
             tdLog.exit(f"Failed to create mnode on dnode {dnode_id}: {output}")
         tdLog.exit(f"Failed to create mnode on dnode {dnode_id}: "
-                   f"transaction conflict persisted for {attempts}s")
+                   f"did not complete within {attempts} attempts")
 
     def waitMnodesReady(self, old_taos_cli, expected_count):
         """Wait until every expected mnode is ready, tolerating hung CLI reads.
@@ -382,6 +399,10 @@ class TestRBACUpgrade:
             - 2026-12-09 AlexDuan Poll mnode readiness over bounded CLI attempts so an
               old 3-replica mnode snapshot stall yields a locatable diagnostic instead
               of a raw 30s subprocess timeout.
+            - 2026-12-11 AlexDuan Retry every old-version CLI operation (SHOW DNODES,
+              SHOW MNODES, GRANT, CREATE DNODE/MNODE, DROP USER, information_schema
+              SELECT) with a relaxed deadline so a stalled old-mnode metadata
+              operation is retried instead of surfacing as a raw TimeoutExpired.
 
         Note:
             Run without -N/-M parameters, this case manages the cluster itself.
@@ -418,7 +439,7 @@ class TestRBACUpgrade:
             for i in range(2, dnode_count + 1):
                 port = 6030 + (i - 1) * 100
                 tdLog.info(f"  Creating dnode {i} on port {port}...")
-                proc = self.runCli(_old_taos, f"CREATE DNODE 'localhost:{port}'")
+                proc = self.runOldCli(_old_taos, f"CREATE DNODE 'localhost:{port}'")
                 if "Create OK" not in proc.stdout:
                     tdLog.exit(f"Failed to create dnode {i}")
 
@@ -528,6 +549,25 @@ class TestRBACUpgrade:
         tdLog.printNoPrefix(f"PASSED: {dnode_count}D-{mnode_replica}M")
         tdLog.printNoPrefix(f"{'='*80}\n")
 
+    def runOldCli(self, old_taos_cli, sql, check=True, attempts=3, timeout=60):
+        """Run one old-version CLI statement with a relaxed deadline and retries.
+
+        The old 3.3.6.0 mnode can stall a metadata read or write (SHOW DNODES,
+        SHOW MNODES, GRANT, CREATE DNODE/MNODE, DROP USER, information_schema
+        SELECT) past the 30s default on a freshly started cluster (jobs 1136595,
+        1144799). Give each attempt a relaxed deadline and retry a hung attempt
+        instead of surfacing it as an opaque subprocess.TimeoutExpired.
+        """
+        for attempt in range(1, attempts + 1):
+            try:
+                return self.runCli(old_taos_cli, sql, check=check, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                if attempt == attempts:
+                    raise
+                tdLog.info(f"  old-version CLI timed out after {timeout}s "
+                           f"({attempt}/{attempts}), retrying: {sql}")
+                time.sleep(1)
+
     def prepareUserAndPrivileges(self, baseVersion, old_taos_cli, replica):
         """Create test users and grant privileges, checking every CLI result."""
         # 3.3.6 does not parse DROP USER IF EXISTS. Accept only the documented
@@ -545,11 +585,11 @@ class TestRBACUpgrade:
             "CREATE USER user_no_perms PASS 'Test@5678'",
             "FLUSH DATABASE test_rbac",
         ]:
-            self.runCli(old_taos_cli, sql)
+            self.runOldCli(old_taos_cli, sql)
         tdLog.info("  Users and database ready")
 
     def dropOldUser(self, old_taos_cli, user):
-        proc = self.runCli(old_taos_cli, f"DROP USER {user}", check=False)
+        proc = self.runOldCli(old_taos_cli, f"DROP USER {user}", check=False)
         output = proc.stdout + proc.stderr
         if proc.returncode == 0 and "DB error:" not in output:
             return
@@ -560,9 +600,9 @@ class TestRBACUpgrade:
 
     def captureBaselineState(self, old_taos_cli):
         """Capture state before upgrade."""
-        roles = self.runCli(old_taos_cli,
+        roles = self.runOldCli(old_taos_cli,
             'SELECT COUNT(*) FROM information_schema.ins_roles WHERE name LIKE "SYS%"', check=False)
-        root = self.runCli(old_taos_cli,
+        root = self.runOldCli(old_taos_cli,
             'SELECT `roles` FROM information_schema.ins_users WHERE name="root"', check=False)
         return {'old_roles_queryable': roles.returncode == 0 and "DB error:" not in roles.stdout + roles.stderr,
                 'root_roles_queryable': root.returncode == 0 and "DB error:" not in root.stdout + root.stderr}
