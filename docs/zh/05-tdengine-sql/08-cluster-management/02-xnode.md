@@ -9,6 +9,96 @@ Xnode 是 TDengine 数据接入服务的分布式执行节点，负责运行数�
 
 任务自动恢复由守护进程 `xnoded` 控制，可通过命令行参数 `--auto-resume` 或环境变量 `XNODED_AUTO_RESUME` 配置，默认开启。
 
+## 命令作用范围
+
+Xnode 相关命令作用在三类对象上：**Xnode 节点**、**任务（Task）**、**分片（Job）**。使用前先区分两个维度：
+
+- **位置**：任务或分片在哪个 Xnode 上执行，由 `REBALANCE`、`DRAIN` 改变；
+- **运行状态**：任务要不要跑，由 `START`、`STOP` 以及 `ALTER XNODE TASK ... WITH desired_state` 改变。
+
+`REBALANCE` 和 `DRAIN` **只改变位置，不改变运行状态**：已停止的任务不会被它们启动。需要任务运行时，请使用 `START XNODE TASK`。
+
+### Xnode 节点状态流转
+
+`SHOW XNODES` 的 `status` 列有三种取值：`online`、`offline`、`drain`。
+
+```mermaid
+stateDiagram-v2
+    classDef stateOn    fill:#1a6ea8,color:#fff,stroke:#0d4f7d
+    classDef stateDrain fill:#f39c12,color:#000,stroke:#d68910
+    classDef stateOff   fill:#7f8c8d,color:#fff,stroke:#566573
+
+    [*] --> offline: CREATE XNODE 后等待 taosX 连接
+    offline --> online: taosX 连接成功
+    online --> offline: 连接断开
+    online --> drain: DRAIN XNODE
+    drain --> online: UNDRAIN XNODE（节点上已无 Job）
+    online --> [*]: DROP XNODE
+    drain --> [*]: DROP XNODE
+
+    class online stateOn
+    class drain stateDrain
+    class offline stateOff
+```
+
+- 节点进入 `drain` 后状态会一直保留：即使 taosX 断开，或重启 taosd、执行 `RESTART XNODE`，`SHOW XNODES` 仍显示 `drain`；只有 `UNDRAIN XNODE` 能清除。
+- 只有 `online` 的节点能接收新任务；`drain` 和 `offline` 的节点不会被选为调度或迁移目标。
+- `UNDRAIN XNODE` 要求节点上不再有任何 Job，否则报错并给出 Job 数量。
+
+### 任务与 Job 状态流转
+
+`SHOW XNODE TASKS` 与 `SHOW XNODE JOBS` 的 `status` 列取值：`-`（未知）、`created`、`queued`、`running`、`tick`、`stopping`、`stopped`、`completed`、`failed`、`deleting`、`delete_failed`。
+
+```mermaid
+stateDiagram-v2
+    classDef stActive   fill:#1a6ea8,color:#fff,stroke:#0d4f7d
+    classDef stStopping fill:#f39c12,color:#000,stroke:#d68910
+    classDef stSettled  fill:#16a085,color:#fff,stroke:#0e6655
+    classDef stFailed   fill:#c0392b,color:#fff,stroke:#8e2620
+    classDef stRemoving fill:#7f8c8d,color:#fff,stroke:#566573
+
+    [*] --> queued: CREATE / START XNODE TASK
+    queued --> running: taosX 开始执行
+    running --> stopping: STOP XNODE TASK
+    stopping --> stopped: 执行退出
+    stopped --> queued: START XNODE TASK
+    running --> failed: 执行失败
+    failed --> queued: 自动重试 / START
+    running --> completed: 一次性任务完成
+    running --> deleting: DROP XNODE TASK
+    deleting --> [*]: 清理完成
+
+    class queued,running stActive
+    class stopping stStopping
+    class stopped,completed stSettled
+    class failed stFailed
+    class deleting stRemoving
+
+    note right of deleting
+        DROP XNODE TASK 可作用于任意状态；
+        清理遇到永久错误时停在 delete_failed，
+        修复原因后再次执行即可
+    end note
+```
+
+状态取值较多，含义与去向见下表（`running` 与 `tick` 都表示正在执行，`tick` 是等待下一批的周期性阶段）：
+
+| 状态 | 含义 | 常见去向 |
+| --- | --- | --- |
+| `queued` | 已接受，等待 taosX 开始执行 | `running` |
+| `running` / `tick` | 正在执行 / 等待下一批数据 | `stopping`、`failed`、`completed` |
+| `stopping` | 已发出停止信号，等待执行退出 | `stopped` |
+| `stopped` | 已停止（用户停止，或 drain 造成） | `queued`（`START XNODE TASK`） |
+| `failed` | 执行失败；`desired_state=running` 时会自动重试 | `queued` |
+| `completed` | 一次性任务执行完成 | 删除 |
+| `deleting` | 正在清理订阅资源等 | 记录消失 |
+| `delete_failed` | 清理遇到永久错误，需按 `reason` 修复后再次 `DROP` | `deleting` |
+
+- **期望状态与执行状态是两件事**：`desired_state`（`running` / `stopped`）表示"要不要跑"，`status` 表示实际执行结果。`START` / `STOP` 修改 `desired_state`；`REBALANCE` / `DRAIN` 只改变位置，不改变 `desired_state`。
+- **自动重试**：`desired_state=running` 的任务执行失败后会自动重试，重试间隔逐次加长，状态在 `failed` 与 `queued`/`running` 之间往复；要彻底停下来请执行 `STOP XNODE TASK`。
+- **任务状态由分片汇总**：任务被拆成多个 Job 时，任务级 `status` 取决于全部 Job——全部停止为 `stopped`，正在停止过程中为 `stopping`，否则为 `running`；单个 Job 的状态以 `SHOW XNODE JOBS` 为准。
+- `DRAIN XNODE` 会让该节点上的 Job 经历一次 `stopping`：运行中的 Job 在目标节点重新启动，已停止或已完成的 Job 只改变 `xnode_id`，状态不变。
+
 ## Xnode 节点管理
 
 Xnode 节点是数据同步服务的基本执行单元，负责具体的数据传输工作。
@@ -117,7 +207,7 @@ id | url             | status | create_time             | update_time           
 
 ### 排空节点
 
-将某节点上已有任务重新分配到其他节点执行。
+将某节点上正在运行的任务迁移到其他节点执行。
 
 **语法**
 
@@ -134,6 +224,15 @@ DRAIN XNODE id
 ```sql
 DRAIN XNODE 4;
 ```
+
+:::note
+
+- 命令返回成功表示该节点上的任务已停止、迁移已开始，并不代表迁移已经完成。迁移在后台执行，使用 `SHOW XNODES` 观察节点状态，使用 `SHOW XNODE JOBS` 观察各分片所在节点和状态。
+- 运行中的任务会在目标节点重新启动；已停止或已完成的任务只改变所属节点、不会被启动，因此排空后该节点上不再保留任务，可以正常执行 `UNDRAIN XNODE`。
+- 迁移期间该节点保持 `drain` 状态，不会接收新任务；在迁移结束前对同一节点重复执行 `DRAIN XNODE` 或执行 `UNDRAIN XNODE`，会返回节点繁忙错误。
+- 编写自动化脚本时，请轮询 `SHOW XNODE JOBS`，不要以命令返回作为迁移完成的判据。
+
+:::
 
 ### 恢复节点
 
@@ -530,6 +629,8 @@ create_time: 2025-12-14 02:52:31.281
 update_time: 2025-12-14 02:52:31.281
 ```
 
+`status` 为 Job 的执行状态，`reason` 记录最近一次失败或迁移失败的原因（见"命令作用范围"一节）。任务状态发生变化时（例如 taosX 重连后任务重新启动）`update_time` 也会更新，因此它不代表配置发生变更。
+
 ### 手动负载均衡
 
 **语法**
@@ -541,6 +642,12 @@ REBALANCE XNODE JOB jid WITH XNODE_ID xnodeId;
 **说明**
 
 手动负载均衡当前仅支持 `XNODE_ID` 参数，必须指定目标 Xnode ID。
+
+- 该命令只改变 Job 所在的 Xnode，**不改变运行状态**：运行中的 Job 会先停止再在目标 Xnode 上启动；已停止的 Job 只改变归属，不会被启动，需要运行时请执行 `START XNODE TASK` 或 `START XNODE JOB`。
+- 迁移在后台执行，命令返回成功只表示请求已被接受。请使用 `SHOW XNODE JOBS` 观察 Job 所在节点和状态的变化；失败原因也会写入该视图的 `reason` 列。确认结果的完整方式见附录"命令结果确认"。
+- 目标 Xnode 必须处于 `online` 状态（不能是 `drain`）且 Agent 路由可用。若目标不可用，迁移不会执行，源节点上的 Job 保持运行，失败信息记录在 xnoded 日志中。
+- Job 处于 `queued` 或 `stopping` 等中间状态时不会被迁移，可稍后重试。
+- 迁移启动失败时，Job 保留在原 Xnode 上，状态记为 `failed` 并写入 `reason`；请修复问题后重新执行命令或执行 `START`。
 
 **示例**
 
@@ -559,6 +666,12 @@ REBALANCE XNODE JOBS [WHERE job_conditions]
 **说明**
 
 `WHERE job_conditions` 可选，用于过滤待均衡的 Job。不支持函数；支持 `SHOW XNODE JOBS` 中出现的所有字段。未指定 `WHERE` 时，对全部 Job 做自动负载均衡。
+
+自动负载均衡不保证把 Job 均匀分散到各节点；需要固定位置时请使用 `REBALANCE XNODE JOB ... WITH XNODE_ID`。
+
+与手动负载均衡一致，该命令只改变 Job 所在的 Xnode，不改变运行状态：运行中的 Job 会被停止并在新节点启动，已停止的 Job 只改变归属。迁移失败的处理方式也相同（保留在原节点、状态 `failed`、写入 `reason`）。
+
+该命令同样在后台执行；过滤条件没有匹配到任何 Job 时返回错误 `0x8000802F`，不会静默成功。
 
 **示例**
 
@@ -639,7 +752,8 @@ alter_options:
 
 **参数说明**
 
-- **name**：Agent 名称，1—64 字节
+- **agent_id** / **name**：要更新的 Agent 的 ID 或名称
+- **name**（`WITH`）：新的 Agent 名称，1—64 字节
 - **status**：更新后的状态
 
 **示例**
@@ -667,3 +781,52 @@ DROP XNODE AGENT {agent_id | 'name'}
 ```sql
 DROP XNODE AGENT 1;
 ```
+
+## 附录
+
+### 命令一览
+
+| 命令 | 作用对象 | 对运行状态的影响 | 备注 |
+| --- | --- | --- | --- |
+| `CREATE XNODE` | Xnode 节点 | 无 | 注册 taosX，需提供 `host:port` |
+| `ALTER XNODE SET USER/TOKEN` | Xnode 节点（数据接入守护进程） | 无，任务继续在 taosX 上运行 | 会重启数据接入守护进程 |
+| `RESTART XNODE` | Xnode 节点（数据接入守护进程） | 无 | 不清除 `drain` 状态 |
+| `SHOW XNODES` | Xnode 节点 | 无 | 显示节点当前状态（连接状态或排空状态） |
+| `DRAIN XNODE` | 该节点上的 Job | 停止全部；运行中的在目标节点重启，已停止或已完成的只改变所属节点 | 节点进入 `drain` |
+| `UNDRAIN XNODE` | Xnode 节点 | 无 | 要求节点上没有任何 Job |
+| `DROP XNODE` | Xnode 节点 | 内部先执行 drain |  |
+| `CREATE XNODE TASK` | 任务 | 创建、规划分片并启动 | 关系库目标校验在返回前完成 |
+| `START XNODE TASK` | 任务 | 任务开始运行（`desired_state=running`） | 目标节点必须 `online` |
+| `STOP XNODE TASK` | 任务 | 任务停止（`desired_state=stopped`） |  |
+| `ALTER XNODE TASK` | 任务 / Job 配置 | 可修改 `desired_state`、`xnode_id` |  |
+| `DROP XNODE TASK` | 任务 | 停止并清理（含订阅资源） | 清理失败会停在 `delete_failed` |
+| `REBALANCE XNODE JOB ... WITH XNODE_ID` | 单个 Job | 运行中：停止并在目标启动；已停止或失败：只改变所属节点 | 目标必须 `online` 且非 `drain` |
+| `REBALANCE XNODE JOBS [WHERE ...]` | 批量 Job | 同上 | 过滤结果为空时报错 `0x8000802F` |
+| `SHOW XNODE JOBS` | Job | 无 | 显示执行状态与最近失败原因 |
+
+### 命令结果确认
+
+后台执行的命令，返回成功只表示请求已被接受；`DROP XNODE` 是同步命令，但节点上任务较多时可能较慢。下表给出确认实际结果的查询语句。未列出的命令（`CREATE XNODE`、`SHOW`、`UNDRAIN XNODE` 等）返回即表示完成。
+
+| 命令 | 用于确认结果的 SQL | 完成判据 |
+| --- | --- | --- |
+| `DRAIN XNODE n` | `SHOW XNODES WHERE id = n`；`SHOW XNODE JOBS WHERE xnode_id = n` | 节点为 `drain`，且 Job 查询返回 0 行 |
+| `REBALANCE XNODE JOB j WITH XNODE_ID n` | `SHOW XNODE JOBS WHERE id = j` | `xnode_id = n` 且 `status` 稳定；失败时查看 `reason` |
+| `REBALANCE XNODE JOBS [WHERE ...]` | `SHOW XNODE JOBS WHERE xnode_id = 原节点` | 逐行确认 `xnode_id` 与 `status` |
+| `CREATE XNODE TASK` | `SHOW XNODE TASKS WHERE name = '任务名'`；`SHOW XNODE JOBS WHERE task_id = 任务ID` | 任务出现，Job 进入 `running` |
+| `START XNODE TASK t` | `SHOW XNODE TASKS WHERE id = t` | `status` 由 `queued` 变为 `running`；失败时查看 `reason` |
+| `STOP XNODE TASK t` | `SHOW XNODE TASKS WHERE id = t` | `status = stopped` |
+| `DROP XNODE TASK t` | `SHOW XNODE TASKS WHERE id = t` | 记录消失；若为 `delete_failed`，按 `reason` 处理后再执行一次 |
+| `DROP XNODE n` | `SHOW XNODES WHERE id = n` | 记录消失 |
+| `RESTART XNODE` / `ALTER XNODE SET` | `SHOW XNODES` | 节点恢复为 `online` |
+
+### 常见操作速查
+
+| 使用场景 | 使用命令 |
+| --- | --- |
+| 让任务开始或继续写数据 | `START XNODE TASK` |
+| 暂停任务 | `STOP XNODE TASK` |
+| 把分片挪到别的节点，但不启动它 | `REBALANCE XNODE JOB ... WITH XNODE_ID` |
+| 让节点下线维护 | `DRAIN XNODE`，确认节点上无 Job 后执行 `UNDRAIN XNODE`（或直接 `DROP XNODE`） |
+| 更换 taosX 的用户名/密码或 token | `ALTER XNODE SET USER ... PASS ...` 或 `ALTER XNODE SET TOKEN ...` |
+| 重启数据接入守护进程（不影响 taosX 上的任务） | `RESTART XNODE` |

@@ -2453,8 +2453,11 @@ class TestXnodePriv:
         try:
             self._assert_xnode_job_denied(job_id, xnode_id)
             tdSql.execute(f"DROP XNODE JOB WHERE id = {job_id}", queryTimes=1)
-            tdSql.execute(
-                f"REBALANCE XNODE JOB WHERE id = {job_id}", queryTimes=1
+            # The job is gone, so the filter matches nothing and rebalance must
+            # report it instead of succeeding silently.
+            tdSql.error(
+                f"REBALANCE XNODE JOB WHERE id = {job_id}",
+                expectErrInfo="No xnode job matches the condition",
             )
         finally:
             tdSql.connect(
@@ -3183,8 +3186,11 @@ class TestXnodePriv:
         try:
             self._assert_xnode_job_denied(job_id, xnode_id)
             tdSql.execute(f"DROP XNODE JOB WHERE id = {job_id}", queryTimes=1)
-            tdSql.execute(
-                f"REBALANCE XNODE JOB WHERE id = {job_id}", queryTimes=1
+            # The task and its job are gone; the filter matches nothing, so the
+            # command must report it instead of succeeding silently.
+            tdSql.error(
+                f"REBALANCE XNODE JOB WHERE id = {job_id}",
+                expectErrInfo="No xnode job matches the condition",
             )
         finally:
             tdSql.connect(user=self.super_user, password=self.super_pass)

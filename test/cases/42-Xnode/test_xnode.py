@@ -516,6 +516,12 @@ class TestXnode:
             tdLog.debug(f"exec: {sql}")
             self.no_syntax_fail_execute(sql)
 
+        # A filter that matches no job is an explicit error, not a silent success.
+        tdSql.error(
+            "REBALANCE XNODE JOBS WHERE id = -1",
+            expectErrInfo="No xnode job matches the condition",
+        )
+
         rs = tdSql.query(f"show xnode jobs", row_tag=True)
         # assert len(rs) == 2
         assert len(rs) == 0

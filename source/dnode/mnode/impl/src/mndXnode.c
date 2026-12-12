@@ -117,7 +117,6 @@ static int32_t mndProcessDrainXnodeReq(SRpcMsg *pReq);
 static int32_t mndProcessUndrainXnodeReq(SRpcMsg *pReq);
 static int32_t mndDropXnode(SMnode *pMnode, SRpcMsg *pReq, SXnodeObj *pObj);
 static int32_t mndDropXnodeUserPass(SMnode *pMnode, SRpcMsg *pReq);
-static int32_t mndCheckXnodedResponse(SRpcMsg *pReq, SJson *pJson);
 static int32_t mndProcessRestartXnodeReq(SRpcMsg *pReq);
 static int32_t mndRetrieveXnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows);
 static void    mndCancelGetNextXnode(SMnode *pMnode, void *pIter);
@@ -1473,7 +1472,7 @@ static int32_t mndSetDropXnodeInfoToTrans(SMnode *pMnode, STrans *pTrans, SXnode
   return 0;
 }
 
-static int32_t mndCheckXnodedResponse(SRpcMsg *pReq, SJson *pJson) {
+int32_t mndCheckXnodedResponse(SRpcMsg *pReq, SJson *pJson) {
   if (pJson == NULL) {
     return terrno == TSDB_CODE_SUCCESS ? TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR : terrno;
   }
@@ -1489,12 +1488,16 @@ static int32_t mndCheckXnodedResponse(SRpcMsg *pReq, SJson *pJson) {
     int32_t code = TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
     if (strstr(error, "owned by another cluster") != NULL) {
       code = TSDB_CODE_MND_XNODE_OWNED_BY_OTHER_CLUSTER;
+    } else if (strstr(error, "job(s); drop or move them before undraining") != NULL) {
+      // Keep this marker in sync with xnoded Error::XnodeHasJobs.
+      code = TSDB_CODE_MND_XNODE_HAS_JOBS;
     } else if (strstr(error, "is busy; retry later") != NULL) {
       // Keep this marker in sync with xnoded Error::XnodeBusy.
       code = TSDB_CODE_MND_XNODE_BUSY;
     }
     if (pReq != NULL) {
       bool isPassThrough = (code == TSDB_CODE_MND_XNODE_OWNED_BY_OTHER_CLUSTER ||
+                            code == TSDB_CODE_MND_XNODE_HAS_JOBS ||
                             code == TSDB_CODE_MND_XNODE_BUSY);
       int32_t  contLen = isPassThrough ? strlen(error) + 1 : strlen(error) + strlen(tstrerror(code)) + 32;
       void   *pRsp = rpcMallocCont(contLen);
@@ -7633,6 +7636,7 @@ static int32_t mndProcessRebalanceXnodeJobsWhereReq(SRpcMsg *pReq) {
   TAOS_CHECK_GOTO(tDeserializeSMRebalanceXnodeJobsWhereReq(pReq->pCont, pReq->contLen, &rebalanceReq), NULL, _OVER);
 
   TAOS_CHECK_GOTO(mndAcquireXnodeJobsAll(pMnode, &pArray), NULL, _OVER);
+  SArray *pTargets = pArray;
   for (int32_t i = 0; i < pArray->size; i++) {
     SXnodeJobObj *pJob = taosArrayGet(pArray, i);
     code = mndXnodeCheckJobObjPrivilege(pMnode, pReq->info.conn.user, pJob, PRIV_CM_ALTER);
@@ -7658,10 +7662,16 @@ static int32_t mndProcessRebalanceXnodeJobsWhereReq(SRpcMsg *pReq) {
     // relies on (missing operands / NULL literal) before evaluating it over any xnode job.
     TAOS_CHECK_GOTO(mndXnodeValidateWhereAst(pWhere, 0), NULL, _OVER);
     TAOS_CHECK_GOTO(filterJobsByWhereCond(pWhere, pArray, &pResult), NULL, _OVER);
-    httpRebalanceAuto(pResult);
-  } else {
-    httpRebalanceAuto(pArray);
+    pTargets = pResult;
   }
+  // The command is asynchronous, so an empty selection would otherwise report
+  // success while doing nothing at all.
+  if (pTargets == NULL || pTargets->size == 0) {
+    mError("rebalance xnode jobs: no job matches the condition");
+    code = TSDB_CODE_MND_XNODE_NO_MATCHED_JOB;
+    goto _OVER;
+  }
+  httpRebalanceAuto(pTargets);
 
 _OVER:
   if (pWhere != NULL) {
