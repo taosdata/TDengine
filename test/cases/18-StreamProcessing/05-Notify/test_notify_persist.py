@@ -52,10 +52,10 @@ class TestNotifyPersist:
     def teardown_method(self):
         tdStream.dropAllStreamsAndDbs()
 
-    def _prepare(self, src_db="np_src", notify_db="np_db"):
+    def _prepare(self, src_db="np_src", notify_db="np_db", notify_precision="us"):
         tdSql.execute(f"create database {src_db} vgroups 1")
         tdSql.execute(f"create table {src_db}.src (ts timestamp, v int)")
-        tdSql.execute(f"create database {notify_db} vgroups 1 precision 'us'")
+        tdSql.execute(f"create database {notify_db} vgroups 1 precision '{notify_precision}'")
 
     def _notify_rows(self, notify_db="np_db"):
         tdSql.query(f"select `messageId`, msg, stream_name from {notify_db}.{PERSIST_TABLE} order by ts")
@@ -136,10 +136,11 @@ class TestNotifyPersist:
             last_ts_us, last_id = rows[-1]
         return keys
 
-    def test_persist_only_stream_stores_notifications(self):
+    @pytest.mark.parametrize("notify_precision", ["ms", "us", "ns"])
+    def test_persist_only_stream_stores_notifications(self, notify_precision):
         """A stream with no URL still writes every notification to its notify database.
 
-        Validate persist only stream stores notifications behavior.
+        Verify notification timestamps in a millisecond, microsecond or nanosecond target database.
 
         Catalog:
             - Streams:05-Notify:Persist
@@ -153,7 +154,7 @@ class TestNotifyPersist:
         History:
             - 2026-12-01 Copilot Added notification persistence coverage
         """
-        self._prepare()
+        self._prepare(notify_precision=notify_precision)
         tdSql.execute(
             "create stream np_src.s_persist count_window(2) from np_src.src "
             "stream_options(low_latency_calc) "
@@ -184,6 +185,12 @@ class TestNotifyPersist:
         # One notification per window; batching may pack them into one row, so the
         # identity is per-row and cannot be assumed to repeat per window.
         assert len(window_starts) == 2, window_starts
+
+        tdSql.query(f"select min(cast(ts as bigint)), max(cast(ts as bigint)) from np_db.{PERSIST_TABLE}")
+        ticks_per_second = {"ms": 1_000, "us": 1_000_000, "ns": 1_000_000_000}[notify_precision]
+        now = int(time.time()) * ticks_per_second
+        assert now - 300 * ticks_per_second <= tdSql.getData(0, 0)
+        assert tdSql.getData(0, 1) <= now + 60 * ticks_per_second
 
         # The result table keeps being written independently of the notification.
         tdSql.checkResultsByFunc(
@@ -238,6 +245,49 @@ class TestNotifyPersist:
             sql=f"select count(*) from np_db.res_downstream where source_table = '{child}'",
             func=lambda: tdSql.getData(0, 0) > 0,
         )
+
+    def do_reuse_notification_stable_with_recv_time(self):
+        self._prepare()
+        tdLog.debug("Precreating the notification super table with RECORD_RECV_TIME enabled")
+        tdSql.execute(
+            f"create stable np_db.{PERSIST_TABLE} "
+            "(ts timestamp, `messageId` varchar(36) primary key, msg binary(32768)) "
+            "tags (stream_name varchar(257), stream_id bigint) record_recv_time 1"
+        )
+        tdSql.query(f"describe np_db.{PERSIST_TABLE}")
+        tdSql.checkRows(5)
+        tdSql.execute(
+            "create stream np_src.s_recv_time count_window(2) from np_src.src "
+            "notify () on(window_close) notify_persist('np_db') "
+            "into np_src.res as select _twstart as ts, count(*) as cnt from np_src.src "
+            "where ts >= _twstart and ts <= _twend"
+        )
+        tdStream.checkStreamStatus("s_recv_time")
+        self._insert([("2025-12-01 00:00:00", 1), ("2025-12-01 00:00:01", 2)])
+        events = self._wait_notify_events(1)
+        assert len(events) == 1, events
+        assert events[0][1].endswith("s_recv_time"), events
+        assert events[0][2].get("eventType") == "WINDOW_CLOSE", events
+        message_id = events[0][0]
+        tdSql.query(f"select _recv_time from np_db.{PERSIST_TABLE} where `messageId` = '{message_id}'")
+        tdSql.checkRows(1)
+        assert tdSql.getData(0, 0) is not None, f"Missing receive time for notification {message_id}"
+        tdLog.info("Verified the receive time of the persisted stream notification")
+
+    def test_reuses_notification_stable_with_recv_time(self):
+        """Reuse a notification super table created with RECORD_RECV_TIME enabled.
+
+        The hidden receive-time column is absent from DESCRIBE and the stream
+        persists notifications with a non-null receive time.
+
+        Catalog:
+            - Streams:05-Notify:Persist
+
+        Since: v3.5.0.0
+
+        Labels: common,ci,integration,functional
+        """
+        self.do_reuse_notification_stable_with_recv_time()
 
     def test_push_and_persist_store_the_same_message(self):
         """With a URL configured both sinks carry the same notification events.

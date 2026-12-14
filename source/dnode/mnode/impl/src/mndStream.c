@@ -750,7 +750,14 @@ bool mndStreamNotifySchemaCompatible(const SSchema *pCols, int32_t numOfCols, co
   SSchema tags[STREAM_NOTIFY_NUM_TAGS];
   mndStreamNotifyBuildStbSchema(cols, tags);
 
-  if (!mndStreamNotifySchemaArrayEqual(cols, STREAM_NOTIFY_NUM_COLS, pCols, numOfCols)) return false;
+  int32_t numOfVisibleCols = numOfCols;
+  if (pCols != NULL && HAS_RECV_TIME_COL(pCols, numOfVisibleCols)) {
+    numOfVisibleCols--;
+    mstDebug("comparing notification super table schema without hidden receive-time column, visible columns:%d",
+             numOfVisibleCols);
+  }
+
+  if (!mndStreamNotifySchemaArrayEqual(cols, STREAM_NOTIFY_NUM_COLS, pCols, numOfVisibleCols)) return false;
   if (!mndStreamNotifySchemaArrayEqual(tags, STREAM_NOTIFY_NUM_TAGS, pTags, numOfTags)) return false;
 
   return true;
@@ -1042,13 +1049,6 @@ static int32_t mndStreamNotifyPrepareCreate(SMnode *pMnode, STrans *pTrans, SCMC
     mstError("stream:%s failed to acquire notify db:%s", pCreate->name, pCreate->notifyDb);
     goto _OVER;
   }
-  if (pDb->cfg.precision != TSDB_TIME_PRECISION_MICRO) {
-    code = TSDB_CODE_STREAM_NOTIFY_DB_INVALID;
-    mstError("stream:%s notify db:%s has precision:%d, expected microsecond", pCreate->name, pDb->name,
-             pDb->cfg.precision);
-    goto _OVER;
-  }
-
   if (pCreate->streamDB != NULL) {
     tstrncpy(pTrans->streamDb, pCreate->streamDB, sizeof(pTrans->streamDb));
     tstrncpy(pTrans->notifyDb, pDb->name, sizeof(pTrans->notifyDb));
@@ -1937,13 +1937,6 @@ static int32_t mndStreamValidateCreate(SMnode *pMnode, SRpcMsg *pReq, SCMCreateS
       if (code == TSDB_CODE_MND_NO_RIGHTS) code = TSDB_CODE_PAR_DB_USE_PERMISSION_DENIED;
       mstsError("user %s failed to create stream %s since no use privilege on notify db %s since %s", pUser,
                 pCreate->name, pCreate->notifyDb, tstrerror(code));
-      mndReleaseDb(pMnode, pNotifyDb);
-      TSDB_CHECK_CODE(code, lino, _OVER);
-    }
-    if (pNotifyDb->cfg.precision != TSDB_TIME_PRECISION_MICRO) {
-      code = TSDB_CODE_STREAM_NOTIFY_DB_INVALID;
-      mstsError("user %s failed to create stream %s since notify db %s precision must be us", pUser, pCreate->name,
-                pCreate->notifyDb);
       mndReleaseDb(pMnode, pNotifyDb);
       TSDB_CHECK_CODE(code, lino, _OVER);
     }

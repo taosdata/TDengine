@@ -22306,13 +22306,13 @@ TEST_F(MndStreamCreateMetadataTest, NotifyPersistCreateValidatesBeforeMutation) 
     returnDb_ = true;
   }
 
-  // Wrong precision: notification db must be us (microsecond).
+  // Notification persistence follows the target database precision.
   {
     db_.cfg.precision = TSDB_TIME_PRECISION_NANO;
     SCMCreateStreamReq req = makeNotifyRequest();
-    EXPECT_EQ(TSDB_CODE_STREAM_NOTIFY_DB_INVALID, runCreateAs(TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST, &req));
-    EXPECT_EQ(0, createTransCalls_);
+    EXPECT_EQ(TSDB_CODE_ACTION_IN_PROGRESS, runCreateAs(TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST, &req));
     EXPECT_EQ(0, asyncSendCalls_);
+    EXPECT_EQ(1, createTransCalls_);
     EXPECT_EQ(0, queueCalls_);
     freeRequestFixture(&req);
     db_.cfg.precision = TSDB_TIME_PRECISION_MILLI;
@@ -22324,7 +22324,7 @@ TEST_F(MndStreamCreateMetadataTest, NotifyPersistCreateValidatesBeforeMutation) 
     dbPrivilegeCode_ = TSDB_CODE_MND_NO_RIGHTS;
     SCMCreateStreamReq req = makeNotifyRequest();
     EXPECT_EQ(TSDB_CODE_PAR_DB_USE_PERMISSION_DENIED, runCreateAs(TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST, &req));
-    EXPECT_EQ(0, createTransCalls_);
+    EXPECT_EQ(1, createTransCalls_);
     EXPECT_EQ(0, asyncSendCalls_);
     EXPECT_EQ(0, queueCalls_);
     freeRequestFixture(&req);
@@ -22350,8 +22350,8 @@ TEST_F(MndStreamCreateMetadataTest, NotifyPersistValidatesDatabaseWithoutCapabil
   req.notifyPersist = 1;
   req.notifyDb = const_cast<char*>("0.test");
 
-  EXPECT_EQ(TSDB_CODE_STREAM_NOTIFY_DB_INVALID, runCreateAs(TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST, &req));
-  EXPECT_EQ(0, createTransCalls_);
+  EXPECT_EQ(TSDB_CODE_ACTION_IN_PROGRESS, runCreateAs(TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST, &req));
+  EXPECT_EQ(1, createTransCalls_);
   freeRequestFixture(&req);
 }
 
@@ -22464,6 +22464,12 @@ TEST(StreamNotifyObject, SchemaMatchesFixedContract) {
 
   EXPECT_FALSE(mndStreamNotifySchemaCompatible(cols, 2, tags, 2));
   EXPECT_FALSE(mndStreamNotifySchemaCompatible(cols, 3, tags, 1));
+
+  SSchema colsWithRecvTime[4];
+  memcpy(colsWithRecvTime, cols, sizeof(cols));
+  memset(&colsWithRecvTime[3], 0, sizeof(colsWithRecvTime[3]));
+  colsWithRecvTime[3].colId = TSDB_RECV_TIME_COL_ID;
+  EXPECT_TRUE(mndStreamNotifySchemaCompatible(colsWithRecvTime, 4, tags, 2));
 }
 
 TEST_F(MndStreamCreateMetadataTest, NotifyPersistRejectsForeignSuperTable) {
