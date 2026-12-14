@@ -122,9 +122,7 @@ typedef struct SQWPhaseInput {
 } SQWPhaseInput;
 
 typedef struct SQWPhaseOutput {
-#ifdef WINDOWS
-  size_t avoidCompilationErrors;
-#endif
+  bool queryStopped;  // PRE_CQUERY rejected a continuation for an ended task.
 } SQWPhaseOutput;
 
 typedef struct SQWTaskStatus {
