@@ -122,6 +122,7 @@ class TestKillCompactForce:
         Since: v3.3.6.0
 
         Labels: ci,cluster,integration,functional
+
         Jira: None
 
         History:

@@ -416,6 +416,7 @@ class Test4dnode1mnodeBasicReplica3QuerydatasStopFollower:
         Since: xxx
 
         Labels: common,ci,integration,functional
+
         Jira: xxx
 
         Catalog:

@@ -184,6 +184,7 @@ class Test6dnode3mnodeStopDnodeInsertDatatb:
         Since: xxx
 
         Labels: common,ci,integration,functional
+
         Jira: xxx
 
         Catalog:

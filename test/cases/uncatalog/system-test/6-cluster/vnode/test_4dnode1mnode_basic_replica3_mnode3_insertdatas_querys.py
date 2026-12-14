@@ -186,6 +186,7 @@ class Test4dnode1mnodeBasicReplica3Mnode3InsertdatasQuerys:
         Since: xxx
 
         Labels: common,ci,integration,functional
+
         Jira: xxx
 
         Catalog:
