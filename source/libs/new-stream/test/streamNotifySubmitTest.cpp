@@ -118,6 +118,7 @@ struct FakeTransport {
   int32_t                            submitCode = TSDB_CODE_SUCCESS;
   int32_t                            sendCode = TSDB_CODE_SUCCESS;
   int64_t                            dbUid = 4;
+  int8_t                             dbPrecision = TSDB_TIME_PRECISION_MICRO;
   bool                               dbHasTheVgroup = true;
   bool                               answerSubmit = true;
   bool                               deferSubmit = false;
@@ -156,6 +157,7 @@ int32_t fakeAsyncSendMsgToServer(void *pTransporter, SEpSet *epSet, int64_t *pTr
   if (pInfo->msgType == TDMT_MND_GET_DB_INFO) {
     SUseDbRsp rsp = {};
     rsp.uid = gFake->dbUid;
+    rsp.precision = gFake->dbPrecision;
     rsp.pVgroupInfos = taosArrayInit(1, sizeof(SVgroupInfo));
     rsp.vgNum = 1;
     SVgroupInfo vg = {};
@@ -445,6 +447,93 @@ TEST(StreamNotifySubmitTest, UnitResolvesTheVgroupOnceThenSubmits) {
   EXPECT_EQ(TDMT_VND_SUBMIT, hooks.fake.msgTypes[2]);
 
   streamNotifySubmitClose(&ctx);
+}
+
+TEST(StreamNotifySubmitTest, UnitEncodesTimestampInTargetDatabasePrecision) {
+  const struct {
+    int8_t precision;
+    int64_t timestamp;
+  } cases[] = {
+      {TSDB_TIME_PRECISION_MILLI, INT64_C(1700000000123)},
+      {TSDB_TIME_PRECISION_MICRO, INT64_C(1700000000123456)},
+      {TSDB_TIME_PRECISION_NANO, INT64_C(1700000000123456000)},
+  };
+  for (const auto &test : cases) {
+    SCOPED_TRACE(test.precision);
+    SubmitHooks hooks;
+    hooks.fake.dbPrecision = test.precision;
+    SinkSchema schema;
+    SStreamNotifyTarget target = makeTarget();
+    SStreamNotifyRow row = {};
+    row.ts = INT64_C(1700000000123456);
+    setMessageId(&row, kMessageIdA);
+    row.data = "{}";
+    row.len = 2;
+    SStreamNotifyUnit unit = makeUnit(&row, 1);
+
+    void *ctx = nullptr;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, streamNotifySubmitOpen(&target, &schema.wrap, &ctx));
+    int8_t result = STREAM_NOTIFY_SUBMIT_UNACKED;
+    const int32_t code = streamNotifySubmitUnit(ctx, &unit, &result);
+    streamNotifySubmitClose(&ctx);
+
+    ASSERT_EQ(TSDB_CODE_SUCCESS, code);
+    ASSERT_EQ(STREAM_NOTIFY_SUBMIT_OK, result);
+    ASSERT_EQ(2u, hooks.fake.bodies.size());
+    auto &body = hooks.fake.bodies[1];
+    Decoded decoded;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, decoded.decode(body.data(), static_cast<int32_t>(body.size())));
+    auto *table = static_cast<SSubmitTbData *>(taosArrayGet(decoded.req.aSubmitTbData, 0));
+    ASSERT_NE(nullptr, table);
+    auto *encoded = static_cast<SRow *>(taosArrayGetP(table->aRowP, 0));
+    ASSERT_NE(nullptr, encoded);
+    EXPECT_EQ(test.timestamp, encoded->ts);
+  }
+}
+
+TEST(StreamNotifySubmitTest, UnitOrdersRowsThatShareAMillisecond) {
+  SubmitHooks hooks;
+  hooks.fake.dbPrecision = TSDB_TIME_PRECISION_MILLI;
+  SinkSchema schema;
+  SStreamNotifyTarget target = makeTarget();
+  SStreamNotifyRow rows[2] = {};
+  rows[0].ts = INT64_C(1700000000123001);
+  rows[1].ts = INT64_C(1700000000123999);
+  setMessageId(&rows[0], kMessageIdB);
+  setMessageId(&rows[1], kMessageIdA);
+  rows[0].data = "{\"b\":2}";
+  rows[1].data = "{\"a\":1}";
+  rows[0].len = 7;
+  rows[1].len = 7;
+  const SStreamNotifyUnit unit = makeUnit(rows, 2);
+
+  void *ctx = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, streamNotifySubmitOpen(&target, &schema.wrap, &ctx));
+  int8_t result = STREAM_NOTIFY_SUBMIT_UNACKED;
+  const int32_t code = streamNotifySubmitUnit(ctx, &unit, &result);
+  streamNotifySubmitClose(&ctx);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, code);
+  ASSERT_EQ(STREAM_NOTIFY_SUBMIT_OK, result);
+  ASSERT_EQ(2u, hooks.fake.bodies.size());
+  auto &body = hooks.fake.bodies[1];
+  Decoded decoded;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, decoded.decode(body.data(), static_cast<int32_t>(body.size())));
+  auto *table = static_cast<SSubmitTbData *>(taosArrayGet(decoded.req.aSubmitTbData, 0));
+  ASSERT_NE(nullptr, table);
+  ASSERT_EQ(2u, taosArrayGetSize(table->aRowP));
+
+  SRowKey keys[2] = {};
+  for (int32_t i = 0; i < 2; ++i) {
+    auto *row = static_cast<SRow *>(taosArrayGetP(table->aRowP, i));
+    ASSERT_NE(nullptr, row);
+    tRowGetKey(row, &keys[i]);
+    EXPECT_EQ(INT64_C(1700000000123), keys[i].ts);
+    ASSERT_EQ(1, keys[i].numOfPKs);
+    EXPECT_EQ(i == 0 ? kMessageIdA : kMessageIdB,
+              std::string(reinterpret_cast<const char *>(keys[i].pks[0].pData), keys[i].pks[0].nData));
+  }
+  EXPECT_LT(tRowKeyCompare(&keys[0], &keys[1]), 0);
 }
 
 TEST(StreamNotifySubmitTest, UnitReportsUnackedWhenTheResponseNeverComes) {

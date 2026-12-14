@@ -35,6 +35,7 @@
 #include "taoserror.h"
 #include "tdataformat.h"
 #include "tmsg.h"
+#include "ttime.h"
 #include "trpc.h"
 
 #define NOTIFY_SUBMIT_RPC_TIMEOUT_MS 10000
@@ -43,8 +44,9 @@ typedef struct SStreamNotifySubmitCtx {
   SStreamNotifyTarget target;
   STSchema*           pTSchema;   // owned, built from the sink column schema
   SEpSet              epSet;      // endpoint of target.vgId, valid once resolved
-  bool                epSetValid;
+  bool                epSetValid;  // guards both epSet and dbPrecision
   bool                databaseInvalid;
+  int8_t              dbPrecision;
   TdThreadMutex       lock;       // one submit in flight per task, serializing the endpoint refresh
 } SStreamNotifySubmitCtx;
 
@@ -116,14 +118,16 @@ static int32_t notifySubmitBuildSTSchema(const SSchemaWrapper* pCols, int32_t ve
 
 // One row of the sink schema: the timestamp, the final message id carried by the sealed row, and
 // the sealed JSON as the message body.
-static int32_t notifySubmitBuildRow(const STSchema* pTSchema, const SStreamNotifyRow* pRow, SRow** ppRow) {
+static int32_t notifySubmitBuildRow(const STSchema* pTSchema, int8_t dbPrecision, const SStreamNotifyRow* pRow,
+                                    SRow** ppRow) {
   SArray* aColVal = taosArrayInit(3, sizeof(SColVal));
   if (aColVal == NULL) {
     return terrno;
   }
 
+  const int64_t timestamp = convertTimePrecision(pRow->ts, TSDB_TIME_PRECISION_MICRO, dbPrecision);
   SColVal colVal = COL_VAL_VALUE(PRIMARYKEY_TIMESTAMP_COL_ID,
-                                 ((SValue){.type = TSDB_DATA_TYPE_TIMESTAMP, .val = pRow->ts}));
+                                 ((SValue){.type = TSDB_DATA_TYPE_TIMESTAMP, .val = timestamp}));
   if (taosArrayPush(aColVal, &colVal) == NULL) {
     taosArrayDestroy(aColVal);
     return terrno;
@@ -169,7 +173,8 @@ static void notifySubmitFreeReq(SSubmitReq2* pReq) {
 }
 
 static int32_t notifySubmitEncodeReq(const SStreamNotifyTarget* pTarget, const STSchema* pTSchema,
-                                     const SStreamNotifyUnit* pUnit, void** ppBuf, int32_t* pLen) {
+                                     int8_t dbPrecision, const SStreamNotifyUnit* pUnit, void** ppBuf,
+                                     int32_t* pLen) {
   int32_t       code = TSDB_CODE_SUCCESS;
   int32_t       lino = 0;
   SSubmitReq2   req = {0};
@@ -185,13 +190,20 @@ static int32_t notifySubmitEncodeReq(const SStreamNotifyTarget* pTarget, const S
 
   for (int32_t i = 0; i < pUnit->numOfRows; ++i) {
     SRow* pRow = NULL;
-    code = notifySubmitBuildRow(pTSchema, &pUnit->pRows[i], &pRow);
+    code = notifySubmitBuildRow(pTSchema, dbPrecision, &pUnit->pRows[i], &pRow);
     TSDB_CHECK_CODE(code, lino, _exit);
     if (taosArrayPush(tbData.aRowP, &pRow) == NULL) {
       taosMemoryFree(pRow);
       code = terrno;
       TSDB_CHECK_CODE(code, lino, _exit);
     }
+  }
+
+  // Distinct microsecond timestamps can share a millisecond and change the composite key order.
+  if (dbPrecision == TSDB_TIME_PRECISION_MILLI && pUnit->numOfRows > 1) {
+    code = tRowSort(tbData.aRowP);
+    TSDB_CHECK_CODE(code, lino, _exit);
+    stTrace("sorted %d notification rows by millisecond composite key, vgId:%d", pUnit->numOfRows, pTarget->vgId);
   }
 
   // A fixed target: the child table exists, so the request must never carry an auto-create frame.
@@ -266,7 +278,7 @@ int32_t streamNotifySubmitBuildReq(const SStreamNotifyTarget* pTarget, const SSc
     return code;
   }
 
-  code = notifySubmitEncodeReq(pTarget, pTSchema, pUnit, ppBuf, pLen);
+  code = notifySubmitEncodeReq(pTarget, pTSchema, TSDB_TIME_PRECISION_MICRO, pUnit, ppBuf, pLen);
   tDestroyTSchema(pTSchema);
   return code;
 }
@@ -409,7 +421,10 @@ static int32_t notifySubmitResolveVgEpSet(SStreamNotifySubmitCtx* pCtx) {
       pCtx->target.vgId = pVg->vgId;
     }
     pCtx->epSet = pVg->epSet;
+    pCtx->dbPrecision = pWaiter->rsp.precision;
     pCtx->epSetValid = true;
+    stDebug("resolved notification route for db:%s, vgId:%d, precision:%d", pCtx->target.notifyDbFName,
+            pVg->vgId, pCtx->dbPrecision);
     code = TSDB_CODE_SUCCESS;
     break;
   }
@@ -523,7 +538,7 @@ int32_t streamNotifySubmitUnit(void* pParam, const SStreamNotifyUnit* pUnit, int
 
   void*   pBuf = NULL;
   int32_t len = 0;
-  code = notifySubmitEncodeReq(&pCtx->target, pCtx->pTSchema, pUnit, &pBuf, &len);
+  code = notifySubmitEncodeReq(&pCtx->target, pCtx->pTSchema, pCtx->dbPrecision, pUnit, &pBuf, &len);
   if (code != TSDB_CODE_SUCCESS) {
     (void)taosThreadMutexUnlock(&pCtx->lock);
     return code;
