@@ -36,6 +36,7 @@ class TestHavingBugs:
         Since: v3.3.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: TS-4806
 
         History:
@@ -107,6 +108,7 @@ class TestHavingBugs:
         Since: v3.3.0.0
 
         Labels: last_row,integration,functional
+
         Jira: TD-31880
 
         History:
@@ -142,6 +144,7 @@ class TestHavingBugs:
         Since: v3.3.0.0
 
         Labels: percentile,windows,integration,functional
+
         Jira: TD-31966
 
         History:
@@ -213,6 +216,7 @@ class TestHavingBugs:
         Since: v3.3.0.0
 
         Labels: having,integration,functional
+
         Jira: TD-32059
 
         History:

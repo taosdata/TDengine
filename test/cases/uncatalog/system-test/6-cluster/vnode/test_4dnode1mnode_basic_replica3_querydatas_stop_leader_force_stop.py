@@ -471,6 +471,7 @@ class Test4dnode1mnodeBasicReplica3QuerydatasStopLeaderForceStop:
         Since: xxx
 
         Labels: common,ci,integration,functional
+
         Jira: xxx
 
         Catalog:
