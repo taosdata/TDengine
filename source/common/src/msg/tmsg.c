@@ -26110,6 +26110,15 @@ _exit:
 int32_t tDeserializeSMountStbInfo(void *buf, int32_t bufLen, int32_t flen, SMountStbInfo *pInfo) {
   SDecoder decoder = {0};
   int32_t  code = 0, lino = 0;
+
+  // flen is an attacker-controlled field inside the enclosing blob, and bufLen is the number of bytes
+  // actually available after the 8-byte blob header. tSerializeSMountStbInfo() always produces
+  // 0 < flen <= flen + qlen == bufLen, so reject anything outside that invariant before flen is used
+  // as the inner decode window and as the offset of the colIds/tagIds part.
+  if (flen <= 0 || flen > bufLen) {
+    TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  }
+
   void    *qBuf = POINTER_SHIFT(buf, flen);
 
   TAOS_CHECK_EXIT(tDeserializeSMCreateStbReq(buf, flen, &pInfo->req));
