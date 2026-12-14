@@ -20,23 +20,13 @@
 #include "tlog.h"
 #include "tdef.h"
 
-#define DEFAULT_BUF_PAGE_SIZE     1024
 #define SHASH_DEFAULT_LOAD_FACTOR 0.75
 #define HASH_MAX_CAPACITY         (1024 * 1024 * 16L)
 #define SHASH_NEED_RESIZE(_h)     ((_h)->size >= (_h)->capacity * SHASH_DEFAULT_LOAD_FACTOR)
 
 #define GET_SHASH_NODE_DATA(_n)     (((SHNode*)_n)->data)
-#define GET_SHASH_NODE_KEY(_n, _dl) ((char*)GET_SHASH_NODE_DATA(_n) + (_dl))
 
 #define HASH_INDEX(v, c) ((v) & ((c)-1))
-
-#define FREE_HASH_NODE(_n, fp) \
-  do {                         \
-    if (fp) {                  \
-      fp((_n)->data);          \
-    }                          \
-    taosMemoryFreeClear(_n);   \
-  } while (0);
 
 struct SSHashObj {
   SHNode        **hashList;
@@ -45,8 +35,7 @@ struct SSHashObj {
   _hash_fn_t      hashFp;    // hash function
   _equal_fn_t     equalFp;   // equal function
   _hash_free_fn_t freeFp;    // free function
-  SArray         *pHashNodeBuf;  // hash node allocation buffer, 1k size of each page by default
-  int32_t         offset;        // allocation offset in current page
+  size_t          extendedNodes;
 };
 
 static FORCE_INLINE int32_t taosHashCapacity(int32_t length) {
@@ -78,7 +67,7 @@ SSHashObj *tSimpleHashInit(size_t capacity, _hash_fn_t fn) {
   pHashObj->equalFp = memcmp;
 
   pHashObj->freeFp = NULL;
-  pHashObj->offset = 0;
+  pHashObj->extendedNodes = 0;
   pHashObj->size = 0;
   
   pHashObj->hashList = (SHNode **)taosMemoryCalloc(pHashObj->capacity, sizeof(void *));
@@ -101,51 +90,58 @@ void tSimpleHashSetFreeFp(SSHashObj* pHashObj, _hash_free_fn_t freeFp) {
   pHashObj->freeFp = freeFp;
 }
 
-static void* doInternalAlloc(SSHashObj* pHashObj, int32_t size) {
-#if 0
-  void** p = taosArrayGetLast(pHashObj->pHashNodeBuf);
-  if (p == NULL || (pHashObj->offset + size) > DEFAULT_BUF_PAGE_SIZE) {
-    // let's allocate one new page
-    int32_t allocSize = TMAX(size, DEFAULT_BUF_PAGE_SIZE);
-    void* pNewPage = taosMemoryMalloc(allocSize);
-    if (pNewPage == NULL) {
-      return NULL;
-    }
-
-    // if the allocate the buffer page is greater than the DFFAULT_BUF_PAGE_SIZE,
-    // pHashObj->offset will always be greater than DEFAULT_BUF_PAGE_SIZE, which means that
-    // current buffer page is full. And a new buffer page needs to be allocated.
-    pHashObj->offset = size;
-    taosArrayPush(pHashObj->pHashNodeBuf, &pNewPage);
-    return pNewPage;
-  } else {
-    void* pPos = (char*)(*p) + pHashObj->offset;
-    pHashObj->offset += size;
-    return pPos;
-  }
-#else
-  return taosMemoryMalloc(size);
-#endif
+static size_t nodePrefixSize(size_t keyLen, size_t dataLen) {
+  if (tSimpleHashHasLengthPrefix(keyLen, dataLen)) return sizeof(SHNodeLengths);
+  return 0;
 }
 
-static SHNode *doCreateHashNode(SSHashObj *pHashObj, const void *key, size_t keyLen, const void *data, size_t dataLen,
+static bool nodeFits(size_t keyLen, size_t dataLen) {
+  size_t overhead = sizeof(SHNode) + nodePrefixSize(keyLen, dataLen);
+  size_t available = INT32_MAX - overhead;
+  return keyLen <= available && dataLen <= available - keyLen;
+}
+
+static SHNode *doCreateHashNode(SSHashObj *pHashObj, const void *key,
+                                size_t keyLen, const void *data, size_t dataLen,
                                 uint32_t hashVal) {
-  SHNode *pNewNode = doInternalAlloc(pHashObj, sizeof(SHNode) + keyLen + dataLen);
-  if (!pNewNode) {
+  size_t prefix = nodePrefixSize(keyLen, dataLen);
+  size_t size = prefix + sizeof(SHNode) + keyLen + dataLen;
+  char  *allocation = taosMemoryMalloc((int32_t)size);
+  if (!allocation) {
     return NULL;
   }
 
-  pNewNode->keyLen = keyLen;
-  pNewNode->dataLen = dataLen;
+  SHNode *pNewNode = (SHNode *)(allocation + prefix);
+  if (prefix) {
+    SHNodeLengths lengths = {keyLen, dataLen};
+    memcpy(allocation, &lengths, sizeof(lengths));
+    pNewNode->keyLen = SHASH_INLINE_KEY_MAX;
+    pNewNode->dataLen = SHASH_INLINE_DATA_MAX;
+    ++pHashObj->extendedNodes;
+  } else {
+    pNewNode->keyLen = (uint32_t)keyLen;
+    pNewNode->dataLen = (uint32_t)dataLen;
+  }
   pNewNode->next = NULL;
   pNewNode->hashVal = hashVal;
 
   if (data) {
-    memcpy(GET_SHASH_NODE_DATA(pNewNode), data, dataLen);
+    memcpy(pNewNode->data, data, dataLen);
   }
-
-  memcpy(GET_SHASH_NODE_KEY(pNewNode, dataLen), key, keyLen);
+  memcpy(pNewNode->data + dataLen, key, keyLen);
   return pNewNode;
+}
+
+static void freeHashNode(SSHashObj *pHashObj, SHNode *pNode) {
+  char *allocation = (char *)pNode;
+  if (tSimpleHashHasLengthPrefix(pNode->keyLen, pNode->dataLen)) {
+    allocation -= sizeof(SHNodeLengths);
+    --pHashObj->extendedNodes;
+  }
+  if (pHashObj->freeFp) {
+    pHashObj->freeFp(pNode->data);
+  }
+  taosMemoryFree(allocation);
 }
 
 static int32_t tSimpleHashTableResize(SSHashObj *pHashObj) {
@@ -210,14 +206,19 @@ static int32_t tSimpleHashTableResize(SSHashObj *pHashObj) {
   return code;
 }
 
+static FORCE_INLINE bool nodeKeyMatches(SSHashObj *pHashObj, SHNode *pNode,
+                                        const void *key, size_t keyLen) {
+  size_t storedLen;
+  void  *stored = tSimpleHashGetKey(pNode->data, &storedLen);
+  return storedLen == keyLen && pHashObj->equalFp(stored, key, keyLen) == 0;
+}
+
 static FORCE_INLINE SHNode *doSearchInEntryList(SSHashObj *pHashObj,
                                                const void *key, size_t keyLen,
                                                int32_t index) {
   SHNode *pNode = pHashObj->hashList[index];
   while (pNode) {
-    const char *p = GET_SHASH_NODE_KEY(pNode, pNode->dataLen);
-
-    if (pNode->keyLen == keyLen && pHashObj->equalFp(p, key, keyLen) == 0) {
+    if (nodeKeyMatches(pHashObj, pNode, key, keyLen)) {
       break;
     }
     pNode = pNode->next;
@@ -229,7 +230,7 @@ static FORCE_INLINE SHNode *doSearchInEntryList(SSHashObj *pHashObj,
 static int32_t doPut(SSHashObj *pHashObj, const void *key, size_t keyLen,
                      const void *data, size_t dataLen, SHNode **result,
                      bool *inserted) {
-  if (!pHashObj || !key) {
+  if (!pHashObj || !key || !nodeFits(keyLen, dataLen)) {
     return TSDB_CODE_INVALID_PARA;
   }
 
@@ -250,6 +251,9 @@ static int32_t doPut(SSHashObj *pHashObj, const void *key, size_t keyLen,
     pHashObj->size++;
     if (inserted) *inserted = true;
   } else if (data) {
+    if (dataLen > tSimpleHashNodeLengths(pNode).dataLen) {
+      return TSDB_CODE_INVALID_PARA;
+    }
     memcpy(GET_SHASH_NODE_DATA(pNode), data, dataLen);
   }
   if (result) *result = pNode;
@@ -268,7 +272,7 @@ int32_t tSimpleHashGetOrPutKey(SSHashObj *pHashObj, const void *key,
   SHNode *pNode = NULL;
   int32_t code = doPut(pHashObj, key, keyLen, NULL, 0, &pNode, inserted);
   if (code == TSDB_CODE_SUCCESS) {
-    *storedKey = GET_SHASH_NODE_KEY(pNode, pNode->dataLen);
+    *storedKey = tSimpleHashGetKey(pNode->data, NULL);
   }
   return code;
 }
@@ -276,7 +280,8 @@ int32_t tSimpleHashGetOrPutKey(SSHashObj *pHashObj, const void *key,
 static FORCE_INLINE bool taosHashTableEmpty(const SSHashObj *pHashObj) { return tSimpleHashGetSize(pHashObj) == 0; }
 
 void *tSimpleHashGet(SSHashObj *pHashObj, const void *key, size_t keyLen) {
-  if (!pHashObj || taosHashTableEmpty(pHashObj) || !key) {
+  if (!pHashObj || taosHashTableEmpty(pHashObj) || !key ||
+      !nodeFits(keyLen, 0)) {
     return NULL;
   }
 
@@ -299,7 +304,7 @@ void *tSimpleHashGet(SSHashObj *pHashObj, const void *key, size_t keyLen) {
 
 int32_t tSimpleHashRemove(SSHashObj *pHashObj, const void *key, size_t keyLen) {
   int32_t code = TSDB_CODE_INVALID_PARA;
-  if (!pHashObj || !key) {
+  if (!pHashObj || !key || !nodeFits(keyLen, 0)) {
     return code;
   }
 
@@ -310,14 +315,14 @@ int32_t tSimpleHashRemove(SSHashObj *pHashObj, const void *key, size_t keyLen) {
   SHNode *pNode = pHashObj->hashList[slot];
   SHNode *pPrev = NULL;
   while (pNode) {
-    if ((keyLen == pNode->keyLen) && (*(pHashObj->equalFp))(GET_SHASH_NODE_KEY(pNode, pNode->dataLen), key, keyLen) == 0) {
+    if (nodeKeyMatches(pHashObj, pNode, key, keyLen)) {
       if (!pPrev) {
         pHashObj->hashList[slot] = pNode->next;
       } else {
         pPrev->next = pNode->next;
       }
 
-      FREE_HASH_NODE(pNode, pHashObj->freeFp);
+      freeHashNode(pHashObj, pNode);
       pHashObj->size -= 1;
       code = TSDB_CODE_SUCCESS;
       break;
@@ -330,7 +335,7 @@ int32_t tSimpleHashRemove(SSHashObj *pHashObj, const void *key, size_t keyLen) {
 }
 
 int32_t tSimpleHashIterateRemove(SSHashObj *pHashObj, const void *key, size_t keyLen, void **pIter, int32_t *iter) {
-  if (!pHashObj || !key) {
+  if (!pHashObj || !key || !nodeFits(keyLen, 0)) {
     return TSDB_CODE_FAILED;
   }
 
@@ -341,7 +346,7 @@ int32_t tSimpleHashIterateRemove(SSHashObj *pHashObj, const void *key, size_t ke
   SHNode *pNode = pHashObj->hashList[slot];
   SHNode *pPrev = NULL;
   while (pNode) {
-    if ((*(pHashObj->equalFp))(GET_SHASH_NODE_KEY(pNode, pNode->dataLen), key, keyLen) == 0) {
+    if (nodeKeyMatches(pHashObj, pNode, key, keyLen)) {
       if (!pPrev) {
         pHashObj->hashList[slot] = pNode->next;
       } else {
@@ -352,7 +357,7 @@ int32_t tSimpleHashIterateRemove(SSHashObj *pHashObj, const void *key, size_t ke
         *pIter = pPrev ? GET_SHASH_NODE_DATA(pPrev) : NULL;
       }
 
-      FREE_HASH_NODE(pNode, pHashObj->freeFp);
+      freeHashNode(pHashObj, pNode);
       pHashObj->size -= 1;
       break;
     }
@@ -377,14 +382,13 @@ void tSimpleHashClear(SSHashObj *pHashObj) {
 
     while (pNode) {
       pNext = pNode->next;
-      FREE_HASH_NODE(pNode, pHashObj->freeFp);
+      freeHashNode(pHashObj, pNode);
       pNode = pNext;
     }
 
     pHashObj->hashList[i] = NULL;
   }
 
-  pHashObj->offset = 0;
   pHashObj->size = 0;
 }
 
@@ -403,7 +407,9 @@ size_t tSimpleHashGetMemSize(const SSHashObj *pHashObj) {
     return 0;
   }
 
-  return (pHashObj->capacity * sizeof(void *)) + sizeof(SHNode) * tSimpleHashGetSize(pHashObj) + sizeof(SSHashObj);
+  return sizeof(SSHashObj) + pHashObj->capacity * sizeof(void *) +
+         sizeof(SHNode) * pHashObj->size +
+         sizeof(SHNodeLengths) * pHashObj->extendedNodes;
 }
 
 void *tSimpleHashIterate(const SSHashObj *pHashObj, void *data, int32_t *iter) {
