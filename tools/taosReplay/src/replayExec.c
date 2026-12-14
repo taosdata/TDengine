@@ -71,6 +71,56 @@ static bool replayCallAwaitedSynchronously(const SReplayEvent *event) {
   return event->apiType == WLR_API_STMT2_EXEC && event->stmt2Async;
 }
 
+/*
+ * Diagnostic recordings can contain management statements that change the state of
+ * objects outside the workload under test. TAOSREPLAY_EXCLUDE_SQL_PREFIXES accepts a
+ * comma-separated, case-insensitive list of SQL prefixes to skip. This filters the
+ * execution only; the recording and its checksums remain untouched.
+ */
+static bool replaySqlMatchesPrefix(const char *sql, uint32_t sqlLen, const char *prefix,
+                                   size_t prefixLen) {
+  while (sqlLen > 0 && (*sql == ' ' || *sql == '\t' || *sql == '\r' || *sql == '\n')) {
+    ++sql;
+    --sqlLen;
+  }
+  if ((size_t)sqlLen < prefixLen) return false;
+  for (size_t i = 0; i < prefixLen; ++i) {
+    unsigned char left = (unsigned char)sql[i];
+    unsigned char right = (unsigned char)prefix[i];
+    if (left >= 'a' && left <= 'z') left = (unsigned char)(left - 'a' + 'A');
+    if (right >= 'a' && right <= 'z') right = (unsigned char)(right - 'a' + 'A');
+    if (left != right) return false;
+  }
+  return true;
+}
+
+static bool replaySqlIsExcluded(const char *sql, uint32_t sqlLen) {
+  const char *list = getenv("TAOSREPLAY_EXCLUDE_SQL_PREFIXES");
+  if (list == NULL) return false;
+  while (*list != '\0') {
+    const char *end = strchr(list, ',');
+    size_t      len = end == NULL ? strlen(list) : (size_t)(end - list);
+    while (len > 0 && (*list == ' ' || *list == '\t')) {
+      ++list;
+      --len;
+    }
+    while (len > 0 && (list[len - 1] == ' ' || list[len - 1] == '\t')) --len;
+    if (len > 0 && replaySqlMatchesPrefix(sql, sqlLen, list, len)) return true;
+    if (end == NULL) break;
+    list = end + 1;
+  }
+  return false;
+}
+
+static void replayReportExcludedSql(const SReplayShared *sh, const SReplayEvent *event,
+                                    const char *sql) {
+  if (sh->opts != NULL && sh->opts->verbose) {
+    (void)fprintf(stderr, "replay: excluded SQL at eventSeq %" PRIu64 ": %s\n", event->eventSeq, sql);
+  } else {
+    (void)fprintf(stderr, "replay: excluded SQL at eventSeq %" PRIu64 "\n", event->eventSeq);
+  }
+}
+
 /* --------------------------------------------------------------- credentials */
 
 static const char *replayFindPassword(const SReplayOpts *opts, const char *user, uint32_t userLen) {
@@ -918,6 +968,13 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
         if (sql == NULL) return replayFatalEvent(sh, REPLAY_EXIT_INTERNAL, nExec, nSkip, nErr, nMis);
         memcpy(sql, e->sql, e->sqlLen);
         sql[e->sqlLen] = 0;
+        if (replaySqlIsExcluded(sql, e->sqlLen)) {
+          replayReportExcludedSql(sh, e, sql);
+          ++nSkip;
+          taosMemoryFree(sql);
+          break;
+        }
+
         int32_t sqlLen = (int32_t)e->sqlLen;
 
         /*
@@ -1387,8 +1444,15 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
         if (sql == NULL) return replayFatalEvent(sh, REPLAY_EXIT_INTERNAL, nExec, nSkip, nErr, nMis);
         memcpy(sql, e->sql, e->sqlLen);
         sql[e->sqlLen] = 0;
+        bool filterExcluded = replaySqlIsExcluded(sql, e->sqlLen);
         replayLaneDropStmtResults(sh, e->sessionIdx, e->stmtId);
-        replayLaneSetStmtShape(sh, e->sessionIdx, e->stmtId, 0, false);
+        replayLaneResetStmtPrepare(sh, e->sessionIdx, e->stmtId, filterExcluded);
+        if (filterExcluded) {
+          replayReportExcludedSql(sh, e, sql);
+          taosMemoryFree(sql);
+          ++nSkip;
+          break;
+        }
         int32_t code = taos_stmt_prepare(stmt, sql, e->sqlLen);
         taosMemoryFree(sql);
         replayCompareOutcome(sh, selfIdx, e->apiType, code, &nErr, &nMis);
@@ -1398,8 +1462,10 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
 
       case WLR_API_STMT_SET_TBNAME:
       case WLR_API_STMT_SET_SUB_TBNAME: {
-        TAOS_STMT *stmt = replayLaneFindStmt(sh, e->sessionIdx, e->stmtId);
-        if (stmt == NULL || e->tbname == NULL || e->tbnameLen == 0) {
+        bool       filterExcluded = false;
+        TAOS_STMT *stmt =
+            replayLaneFindStmtWithState(sh, e->sessionIdx, e->stmtId, NULL, &filterExcluded);
+        if (stmt == NULL || filterExcluded || e->tbname == NULL || e->tbnameLen == 0) {
           ++nSkip;
           break;
         }
@@ -1422,8 +1488,14 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
 
       case WLR_API_STMT_SET_TAGS:
       case WLR_API_STMT_SET_TBNAME_TAGS: {
+        bool       filterExcluded = false;
+        TAOS_STMT *stmt =
+            replayLaneFindStmtWithState(sh, e->sessionIdx, e->stmtId, NULL, &filterExcluded);
+        if (stmt != NULL && filterExcluded) {
+          ++nSkip;
+          break;
+        }
         (void)fprintf(stderr, "replay: legacy STMT tag bind shape cannot be verified; skipping\n");
-        TAOS_STMT *stmt = replayLaneFindStmt(sh, e->sessionIdx, e->stmtId);
         if (stmt != NULL) {
           replayLaneDropStmt(sh, e->sessionIdx, e->stmtId);
           (void)taos_stmt_close(stmt);
@@ -1434,11 +1506,13 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
 
       case WLR_API_STMT_BIND_PARAM:
       case WLR_API_STMT_BIND_PARAM_BATCH: {
-        TAOS_STMT      *stmt = replayLaneFindStmt(sh, e->sessionIdx, e->stmtId);
+        bool            filterExcluded = false;
+        TAOS_STMT      *stmt =
+            replayLaneFindStmtWithState(sh, e->sessionIdx, e->stmtId, NULL, &filterExcluded);
         TAOS_MULTI_BIND binds[REPLAY_MAX_BIND_COLUMNS];
         int32_t        *ownedLengths[REPLAY_MAX_BIND_COLUMNS];
         int32_t         n;
-        if (stmt == NULL) {
+        if (stmt == NULL || filterExcluded) {
           ++nSkip;
           break;
         }
@@ -1470,11 +1544,13 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
       }
 
       case WLR_API_STMT_BIND_SINGLE_PARAM_BATCH: {
-        TAOS_STMT      *stmt = replayLaneFindStmt(sh, e->sessionIdx, e->stmtId);
+        bool            filterExcluded = false;
+        TAOS_STMT      *stmt =
+            replayLaneFindStmtWithState(sh, e->sessionIdx, e->stmtId, NULL, &filterExcluded);
         TAOS_MULTI_BIND binds[REPLAY_MAX_BIND_COLUMNS];
         int32_t        *ownedLengths[REPLAY_MAX_BIND_COLUMNS];
         int32_t         n;
-        if (stmt == NULL || !e->bindColIdxSet || e->bindColIdx < 0) {
+        if (stmt == NULL || filterExcluded || !e->bindColIdxSet || e->bindColIdx < 0) {
           ++nSkip;
           break;
         }
@@ -1508,8 +1584,10 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
       }
 
       case WLR_API_STMT_ADD_BATCH: {
-        TAOS_STMT *stmt = replayLaneFindStmt(sh, e->sessionIdx, e->stmtId);
-        if (stmt == NULL) {
+        bool       filterExcluded = false;
+        TAOS_STMT *stmt =
+            replayLaneFindStmtWithState(sh, e->sessionIdx, e->stmtId, NULL, &filterExcluded);
+        if (stmt == NULL || filterExcluded) {
           ++nSkip;
           break;
         }
@@ -1520,8 +1598,10 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
       }
 
       case WLR_API_STMT_EXECUTE: {
-        TAOS_STMT *stmt = replayLaneFindStmt(sh, e->sessionIdx, e->stmtId);
-        if (stmt == NULL) {
+        bool       filterExcluded = false;
+        TAOS_STMT *stmt =
+            replayLaneFindStmtWithState(sh, e->sessionIdx, e->stmtId, NULL, &filterExcluded);
+        if (stmt == NULL || filterExcluded) {
           ++nSkip;
           break;
         }
@@ -1551,18 +1631,21 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
       case WLR_API_STMT_USE_RESULT:
       case WLR_API_STMT2_RESULT: {
         TAOS_RES *res = NULL;
-        uint64_t connId = 0;
+        uint64_t  connId = 0;
+        bool      filterExcluded = false;
         if (e->apiType == WLR_API_STMT_USE_RESULT) {
-          TAOS_STMT *stmt = replayLaneFindStmtWithConn(sh, e->sessionIdx, e->stmtId, &connId);
-          if (stmt == NULL) {
+          TAOS_STMT *stmt =
+              replayLaneFindStmtWithState(sh, e->sessionIdx, e->stmtId, &connId, &filterExcluded);
+          if (stmt == NULL || filterExcluded) {
             ++nSkip;
             break;
           }
           terrno = 0;
           res = taos_stmt_use_result(stmt);
         } else {
-          TAOS_STMT2 *stmt2 = replayLaneFindStmt2WithConn(sh, e->sessionIdx, e->stmtId, &connId);
-          if (stmt2 == NULL) {
+          TAOS_STMT2 *stmt2 =
+              replayLaneFindStmt2WithState(sh, e->sessionIdx, e->stmtId, &connId, &filterExcluded);
+          if (stmt2 == NULL || filterExcluded) {
             ++nSkip;
             break;
           }
@@ -1634,8 +1717,15 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
         if (sql == NULL) return replayFatalEvent(sh, REPLAY_EXIT_INTERNAL, nExec, nSkip, nErr, nMis);
         memcpy(sql, e->sql, e->sqlLen);
         sql[e->sqlLen] = 0;
+        bool filterExcluded = replaySqlIsExcluded(sql, e->sqlLen);
         replayLaneDropStmtResults(sh, e->sessionIdx, e->stmtId);
-        replayLaneSetStmt2Shape(sh, e->sessionIdx, e->stmtId, 0, 0, false);
+        replayLaneResetStmt2Prepare(sh, e->sessionIdx, e->stmtId, filterExcluded);
+        if (filterExcluded) {
+          replayReportExcludedSql(sh, e, sql);
+          taosMemoryFree(sql);
+          ++nSkip;
+          break;
+        }
         int32_t code = taos_stmt2_prepare(stmt2, sql, e->sqlLen);
         taosMemoryFree(sql);
         if (code == TSDB_CODE_SUCCESS) {
@@ -1651,11 +1741,13 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
 
       case WLR_API_STMT2_BIND_PARAM:
       case WLR_API_STMT2_BIND_PARAM_A: {
-        TAOS_STMT2     *stmt2 = replayLaneFindStmt2(sh, e->sessionIdx, e->stmtId);
+        bool            filterExcluded = false;
+        TAOS_STMT2     *stmt2 =
+            replayLaneFindStmt2WithState(sh, e->sessionIdx, e->stmtId, NULL, &filterExcluded);
         TAOS_MULTI_BIND flat[REPLAY_MAX_BIND_COLUMNS];
         int32_t        *ownedLengths[REPLAY_MAX_BIND_COLUMNS];
         int32_t         n;
-        if (stmt2 == NULL) {
+        if (stmt2 == NULL || filterExcluded) {
           ++nSkip;
           break;
         }
@@ -1848,11 +1940,13 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
 
       case WLR_API_STMT2_BIND_PARAM_COLUMN:
       case WLR_API_STMT2_BIND_PARAM_COLUMN_A: {
-        TAOS_STMT2     *stmt2 = replayLaneFindStmt2(sh, e->sessionIdx, e->stmtId);
+        bool            filterExcluded = false;
+        TAOS_STMT2     *stmt2 =
+            replayLaneFindStmt2WithState(sh, e->sessionIdx, e->stmtId, NULL, &filterExcluded);
         TAOS_MULTI_BIND flat[REPLAY_MAX_BIND_COLUMNS];
         int32_t        *ownedLengths[REPLAY_MAX_BIND_COLUMNS];
         int32_t         n;
-        if (stmt2 == NULL) {
+        if (stmt2 == NULL || filterExcluded) {
           ++nSkip;
           break;
         }
@@ -1904,10 +1998,11 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
       }
 
       case WLR_API_STMT2_EXEC: {
-        uint64_t connId = 0;
+        uint64_t   connId = 0;
+        bool       filterExcluded = false;
         TAOS_STMT2 *stmt2 =
-            replayLaneFindStmt2WithConn(sh, e->sessionIdx, e->stmtId, &connId);
-        if (stmt2 == NULL) {
+            replayLaneFindStmt2WithState(sh, e->sessionIdx, e->stmtId, &connId, &filterExcluded);
+        if (stmt2 == NULL || filterExcluded) {
           ++nSkip;
           break;
         }

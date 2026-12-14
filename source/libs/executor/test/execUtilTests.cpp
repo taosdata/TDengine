@@ -29986,7 +29986,31 @@ int                  fetchReceiveDestroyCalls = 0;
 int                  fetchReceiveStatsCalls = 0;
 int32_t              fetchReceiveStatsCode = 0;
 int                  fetchReceiveParamDestroyCalls = 0;
+int                  fetchReceiveEnsureCalcAstCalls = 0;
 std::array<int, 4>   fetchReceiveSlotExecCalls = {};
+
+int32_t countFetchReceiveEnsureCalcAst(SStreamTriggerReaderCalcInfo *) {
+  ++fetchReceiveEnsureCalcAstCalls;
+  return TSDB_CODE_INVALID_PARA;
+}
+
+char *makeFetchReceiveCalcPlanJson() {
+  SSubplan *plan = nullptr;
+  if (nodesMakeNode(QUERY_NODE_PHYSICAL_SUBPLAN, reinterpret_cast<SNode **>(&plan)) != TSDB_CODE_SUCCESS) {
+    return nullptr;
+  }
+  if (nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN, reinterpret_cast<SNode **>(&plan->pNode)) !=
+      TSDB_CODE_SUCCESS) {
+    nodesDestroyNode(reinterpret_cast<SNode *>(plan));
+    return nullptr;
+  }
+  char *json = nullptr;
+  if (nodesNodeToString(reinterpret_cast<SNode *>(plan), false, &json, nullptr) != TSDB_CODE_SUCCESS) {
+    json = nullptr;
+  }
+  nodesDestroyNode(reinterpret_cast<SNode *>(plan));
+  return json;
+}
 
 struct FetchReceiveLifetimeProbe {
   int                                     viewCreated = 0;
@@ -30069,6 +30093,10 @@ void fetchReceiveDestroyParam(SOperatorParam *param) {
   forwardingProbe->reset(qDestroyOperatorParam);
   qDestroyOperatorParam(param);
   forwardingProbe->set(qDestroyOperatorParam, fetchReceiveDestroyParam);
+}
+int32_t failDynamicFetchPlanParse(const char *, SNode **) {
+  terrno = TSDB_CODE_OUT_OF_MEMORY;
+  return TSDB_CODE_OUT_OF_MEMORY;
 }
 int32_t fetchReceiveSend(SRpcMsg *response) {
   fetchReceiveResponseCode = response->code;
@@ -30612,6 +30640,7 @@ class StreamReaderFetchReceiveTest : public StreamRunnerContextSendTest {
     fetchReceiveStatsCalls = 0;
     fetchReceiveStatsCode = 0;
     fetchReceiveParamDestroyCalls = 0;
+    fetchReceiveEnsureCalcAstCalls = 0;
     fetchReceiveSlotExecCalls.fill(0);
     fetchReceiveLifetime = {};
     probe.set(qStreamGetReaderInfo, fetchReceiveLookup);
@@ -31229,6 +31258,22 @@ TEST_F(StreamReaderFetchReceiveTest, DimensionBatchRejectsUnsupportedPlanWithout
   }
 }
 
+TEST_F(StreamReaderFetchReceiveTest, MissingDimensionContextPolicyDoesNotMaterializeCalcAst) {
+  DimensionSetup();
+  calc.requiresContextPolicy = true;
+  calc.calcAst = nullptr;
+  calc.calcScanPlan = makeFetchReceiveCalcPlanJson();
+  ASSERT_NE(nullptr, calc.calcScanPlan);
+  probe.set(stReaderEnsureCalcAst, countFetchReceiveEnsureCalcAst);
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, Send(&request, 7, true));
+  EXPECT_EQ(0, fetchReceiveEnsureCalcAstCalls);
+  EXPECT_EQ(nullptr, calc.calcAst);
+  probe.reset(stReaderEnsureCalcAst);
+  taosMemoryFree(calc.calcScanPlan);
+  calc.calcScanPlan = nullptr;
+  calc.calcAst = &ast;
+}
+
 TEST_F(StreamReaderFetchReceiveTest, DimensionBatchRejectsOrdinaryZeroRowBlock) {
   DimensionSetup();
   dimensionScript.rows[101] = {0};
@@ -31802,6 +31847,15 @@ TEST_F(StreamReaderFetchReceiveTest, PreparedResetWirePassesReaderAdmissionAndBi
   EXPECT_EQ(0, fetchReceiveLifetime.messageLive);
   ASSERT_NE(nullptr, calc.rtInfo.funcInfo.pContextPolicy);
   EXPECT_EQ(2, taosArrayGetSize(calc.rtInfo.funcInfo.pContextPolicy->pEntries));
+}
+
+TEST_F(StreamReaderFetchReceiveTest, InvalidColdContinuationDoesNotMaterializeCalcAst) {
+  calc.calcAst = nullptr;
+  request.reset = false;
+  request.readerFetchId = 100;
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, Send(&request, 7, true));
+  EXPECT_EQ(nullptr, calc.calcAst);
+  calc.calcAst = &ast;
 }
 
 TEST_F(StreamReaderFetchReceiveTest, RejectsMissingInitialIdAndMismatchesWithoutAdvancing) {
@@ -32469,6 +32523,29 @@ class StreamReaderDynamicFetchTest : public StreamReaderFetchReceiveTest {
   SExecTaskInfo scanTask = {};
 };
 
+TEST_F(StreamReaderDynamicFetchTest, PlanParseFailureReleasesDecodedDynamicParameter) {
+  ASSERT_EQ(exchangeTestSendReaderFetch(owner, 0), 0);
+  ASSERT_EQ(forwardingMessages.size(), 1);
+  CheckWire(0, true);
+  probe.set(qDestroyOperatorParam, fetchReceiveDestroyParam);
+  calc.calcAst = nullptr;
+  calc.calcScanPlan = const_cast<char *>("{}");
+  {
+    Stub stub;
+    stub.set(nodesStringToNode, failDynamicFetchPlanParse);
+    EXPECT_EQ(Receive(0), TSDB_CODE_OUT_OF_MEMORY);
+  }
+  EXPECT_EQ(fetchReceiveParamDestroyCalls, 1);
+  EXPECT_EQ(fetchReceiveStatsCalls, 1);
+  EXPECT_EQ(fetchReceiveStatsCode, TSDB_CODE_OUT_OF_MEMORY);
+  EXPECT_EQ(fetchReceiveExecCalls, 0);
+  EXPECT_EQ(scanTask.pOpParam, nullptr);
+  EXPECT_EQ(atomic_load_8(&calc.fetchInProgress), 0);
+  calc.calcAst = &ast;
+  calc.calcScanPlan = nullptr;
+  probe.reset(qDestroyOperatorParam);
+}
+
 TEST_F(StreamReaderDynamicFetchTest, BusySlotReleasesDecodedDynamicParameterAndRecordsFailure) {
   ASSERT_EQ(exchangeTestSendReaderFetch(owner, 0), 0);
   ASSERT_EQ(forwardingMessages.size(), 1);
@@ -32485,6 +32562,58 @@ TEST_F(StreamReaderDynamicFetchTest, BusySlotReleasesDecodedDynamicParameterAndR
   EXPECT_EQ(atomic_load_8(&calc.fetchInProgress), 1);
   atomic_store_8(&calc.fetchInProgress, 0);
   probe.reset(qDestroyOperatorParam);
+}
+
+namespace {
+Stub* gFailTableScanValueCalloc = nullptr;
+bool  gTableScanValueCallocFailed = false;
+
+void* failTableScanValueCalloc(int64_t count, int64_t size) {
+  gFailTableScanValueCalloc->reset(taosMemCalloc);
+  void* memory = nullptr;
+  if (!gTableScanValueCallocFailed && size == sizeof(STableScanOperatorParam)) {
+    gTableScanValueCallocFailed = true;
+    terrno = TSDB_CODE_OUT_OF_MEMORY;
+  } else {
+    memory = taosMemCalloc(count, size);
+  }
+  gFailTableScanValueCalloc->set(taosMemCalloc, failTableScanValueCalloc);
+  return memory;
+}
+}  // namespace
+
+TEST(execUtilTest, PartialTableScanParamDecodeCanBeDestroyed) {
+  STableScanOperatorParam scan = {};
+  scan.paramType = DYN_TYPE_SCAN_PARAM;
+  SOperatorParam sourceParam = {};
+  sourceParam.opType = QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN;
+  sourceParam.value = &scan;
+  SResFetchReq source = {};
+  source.pOpParam = &sourceParam;
+
+  int32_t len = tSerializeSResFetchReq(nullptr, 0, &source, false, false);
+  ASSERT_GT(len, 0);
+  std::vector<uint8_t> wire(len);
+  ASSERT_EQ(len, tSerializeSResFetchReq(wire.data(), wire.size(), &source, false, false));
+
+  SResFetchReq decoded = {};
+  int32_t      code = TSDB_CODE_SUCCESS;
+  {
+    Stub stub;
+    gTableScanValueCallocFailed = false;
+    gFailTableScanValueCalloc = &stub;
+    stub.set(taosMemCalloc, failTableScanValueCalloc);
+    code = tDeserializeSResFetchReq(wire.data(), wire.size(), &decoded);
+    stub.reset(taosMemCalloc);
+    gFailTableScanValueCalloc = nullptr;
+  }
+  EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY, code);
+  EXPECT_TRUE(gTableScanValueCallocFailed);
+  ASSERT_NE(nullptr, decoded.pOpParam);
+  EXPECT_EQ(nullptr, decoded.pOpParam->value);
+  qDestroyOperatorParam(decoded.pOpParam);
+  decoded.pOpParam = nullptr;
+  tDestroySResFetchReq(&decoded);
 }
 
 TEST_F(StreamReaderDynamicFetchTest, ConsumedDynamicParameterContinuesWithFullContextAndNoId) {
