@@ -1138,3 +1138,56 @@ TEST(StreamMsgTest, CreateRequestRejectsExplicitInvalidCharset) {
   EXPECT_EQ(TSDB_CODE_SUCCESS, jsonToSCMCreateStreamReq(root.get(), &dst));
   EXPECT_STREQ("", dst.charset);
 }
+
+TEST(StreamMsgTest, CreateRequestRejectsOversizedExtSpecStrings) {
+  SCMCreateStreamReq src = {0};
+  src.triggerType = WINDOW_TYPE_INTERVAL;
+  char   *json = nullptr;
+  int32_t length = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, scmCreateStreamReqToJson(&src, false, &json, &length));
+  std::unique_ptr<char, TaosMemoryCleanup> jsonGuard(json);
+  // the unformatted object starts with `{"`, so an extSpecs member splices in at index 1
+  ASSERT_EQ('{', json[0]);
+  ASSERT_EQ('"', json[1]);
+
+  const std::string oversized(9000, 'a');
+  const char       *scalarKeys[] = {"sourceName", "extDb",   "extSchema",         "extTable",  "tsColumn", "host",
+                                    "user",       "options", "encryptedPassword", "prefilter", "triggerPrefilter"};
+  for (size_t i = 0; i < sizeof(scalarKeys) / sizeof(scalarKeys[0]); ++i) {
+    std::string mutated(json);
+    mutated.insert(1, std::string("\"extSpecs\":[{\"") + scalarKeys[i] + "\":\"" + oversized + "\"}],");
+    std::unique_ptr<SJson, decltype(&tjsonDelete)> root(tjsonParse(mutated.c_str()), tjsonDelete);
+    ASSERT_NE(nullptr, root.get()) << scalarKeys[i];
+    SCMCreateStreamReq                                          dst = {0};
+    std::unique_ptr<SCMCreateStreamReq, CreateStreamReqCleanup> dstGuard(&dst);
+    EXPECT_NE(TSDB_CODE_SUCCESS, jsonToSCMCreateStreamReq(root.get(), &dst)) << scalarKeys[i];
+  }
+
+  const char *listKeys[] = {"triggerColumns", "partitionTagCols"};
+  for (size_t i = 0; i < sizeof(listKeys) / sizeof(listKeys[0]); ++i) {
+    std::string mutated(json);
+    mutated.insert(1, std::string("\"extSpecs\":[{\"") + listKeys[i] + "\":[{\"value\":\"" + oversized + "\"}]}],");
+    std::unique_ptr<SJson, decltype(&tjsonDelete)> root(tjsonParse(mutated.c_str()), tjsonDelete);
+    ASSERT_NE(nullptr, root.get()) << listKeys[i];
+    SCMCreateStreamReq                                          dst = {0};
+    std::unique_ptr<SCMCreateStreamReq, CreateStreamReqCleanup> dstGuard(&dst);
+    EXPECT_NE(TSDB_CODE_SUCCESS, jsonToSCMCreateStreamReq(root.get(), &dst)) << listKeys[i];
+  }
+
+  std::string accepted(json);
+  accepted.insert(1,
+                  "\"extSpecs\":[{\"sourceName\":\"src1\",\"extTable\":\"t1\",\"host\":\"127.0.0.1\","
+                  "\"partitionTagCols\":[{\"value\":\"tag1\"}]}],");
+  std::unique_ptr<SJson, decltype(&tjsonDelete)> root(tjsonParse(accepted.c_str()), tjsonDelete);
+  ASSERT_NE(nullptr, root.get());
+  SCMCreateStreamReq                                          dst = {0};
+  std::unique_ptr<SCMCreateStreamReq, CreateStreamReqCleanup> dstGuard(&dst);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, jsonToSCMCreateStreamReq(root.get(), &dst));
+  ASSERT_EQ(1, dst.numOfExtSpecs);
+  SStreamExtTriggerSpec *spec = *static_cast<SStreamExtTriggerSpec **>(taosArrayGet(dst.extSpecs, 0));
+  EXPECT_STREQ("src1", spec->sourceName);
+  EXPECT_STREQ("t1", spec->extTable);
+  EXPECT_STREQ("127.0.0.1", spec->host);
+  ASSERT_EQ(1, (int32_t)taosArrayGetSize(spec->partitionTagCols));
+  EXPECT_STREQ("tag1", static_cast<char *>(taosArrayGet(spec->partitionTagCols, 0)));
+}
