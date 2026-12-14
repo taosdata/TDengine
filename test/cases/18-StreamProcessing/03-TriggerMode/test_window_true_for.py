@@ -50,6 +50,7 @@ class TestWindowTrueFor:
             - Streams:TestTrueFor
 
         Labels: common,ci,event_window,state_window,stream,true_for,integration,functional
+
         JIRA: FEAT-589462593
 
         History:

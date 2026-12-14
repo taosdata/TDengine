@@ -138,6 +138,7 @@ class TestWalCorruptionSingleReplica:
         Since: v3.3.6.x
 
         Labels: ci,cluster,integration,functional
+
         Jira: None
 
         History:
