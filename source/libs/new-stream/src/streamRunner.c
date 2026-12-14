@@ -1013,6 +1013,8 @@ static int32_t stRunnerOutputBlock(SStreamRunnerTask* pTask, SStreamRunnerTaskEx
   }
   *insert =
       (SStreamDataInserterInfo){.tbName = pExec->tbname,
+                                .triggerPrecision = pExec->runtimeInfo.funcInfo.precision + 1,
+                                .affectedRows = -1,
                                 .resultAdmission = pExec->resultAdmission.roundId ? &pExec->resultAdmission : NULL,
                                 .resultWait = state ? state->wait : NULL,
                                 .streamId = pTask->task.streamId,
@@ -1043,7 +1045,8 @@ put: {
   printDataBlock(pBlock, "output block to sink", "runner", pTask->task.streamId, pTask->task.charsetCxt);
   if (code == TSDB_CODE_SUCCESS) {
     *createTb = false;
-    if (pBlock && pBlock->info.rows > 0) stRunnerRecordOutput(pTask, pBlock->info.rows, 1);
+    int64_t rows = insert->affectedRows >= 0 ? insert->affectedRows : (pBlock ? pBlock->info.rows : 0);
+    if (rows > 0) stRunnerRecordOutput(pTask, rows, 1);
   } else {
     stRunnerRecordFailure(pTask, STREAM_RUNNER_FAILURE_SINK, pFailureClassified);
   }
