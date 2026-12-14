@@ -8171,6 +8171,11 @@ typedef struct {
 // Accepted only by the admission worker, never by ordinary submit preprocessing or apply.
 #define STREAM_CONDITIONAL_SUBMIT_VERSION INT64_C(0x54415201)
 
+// Stream submissions to an already bound child table. Add the result timestamp
+// precision (ms/us/ns). Admission normalizes this to version 1 before WAL.
+#define STREAM_BOUND_OUTPUT_SUBMIT_VERSION INT64_C(0x53424f00)
+
+
 int32_t transformRawSSubmitTbData(void* data, int64_t suid, int64_t uid, int32_t sver);
 int32_t tEncodeSubmitReq(SEncoder* pCoder, const SSubmitReq2* pReq);
 int32_t tDecodeSubmitReq(SDecoder* pCoder, SSubmitReq2* pReq, SArray* rawList);

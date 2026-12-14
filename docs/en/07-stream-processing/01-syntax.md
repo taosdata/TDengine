@@ -1051,6 +1051,14 @@ The result contains one row per visible output column in `SELECT` list order. In
 
 You can preview a definition using an existing stream name. Even with `IF NOT EXISTS`, the preview fully validates the submitted definition.
 
+## Expired results for bound output subtables
+
+Stream writes to an output subtable that is bound in the current Runner can skip result rows older than the output database's `KEEP` boundary while retaining valid rows in the same submission. A submission containing only expired rows can complete without writing data. The first data batch is also eligible after `NODELAY_CREATE_SUBTABLE` creates and binds the subtable. Rows exactly at the boundary are retained. Server logs record the skipped and retained row counts, table UID, and cutoff.
+
+This behavior is limited to output vgroups with one replica and no learners, matching trigger-window, result-column, and database timestamp precision, row-format data, and full-column writes after the stream creates its output supertable. Filtering requires a verified child UID, parent supertable, and current schema version, with no pending metadata transactions in the vgroup. Explicit column mappings to existing output tables, normal output tables, initial automatic creation, the first binding after a Runner restart, conditional result admission, and tables with a hidden receive-time column retain their existing write behavior. Expired rows can still fail an entire submission in those cases.
+
+Filtering does not trim history, automatic recalculation, or manual recalculation scans. It does not suppress schema errors, malformed rows, duplicate keys, or timestamps above the supported maximum. It uses the output vgroup's applied configuration at admission; errors caused by subsequent clock advancement, configuration changes, or concurrent DDL still follow the existing write path. Mixed-version deployment is not supported; upgrade the participating nodes together before using this behavior.
+
 ## Delete a Stream
 
 This operation deletes only the stream processing task. Data written by the stream processing task will not be deleted.
