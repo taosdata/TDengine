@@ -1403,7 +1403,6 @@ int32_t createDataBlockForTs(SSDataBlock** pBlockRet) {
   STREAM_CHECK_RET_GOTO(createDataBlock(&pBlock));
   SColumnInfoData idata = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, LONG_BYTES, PRIMARYKEY_TIMESTAMP_COL_ID);
   STREAM_CHECK_RET_GOTO(blockDataAppendColInfo(pBlock, &idata));
-  STREAM_CHECK_RET_GOTO(blockDataEnsureCapacity(pBlock, STREAM_RETURN_ROWS_NUM));
 
 end:
   STREAM_PRINT_LOG_END(code, lino)
@@ -2149,13 +2148,43 @@ static void releaseStreamReaderInfo(void* p) {
   taosMemoryFree(pInfo);
 }
 
+typedef struct SStreamReaderCalcPlan {
+  int32_t refs;
+  char*   text;
+} SStreamReaderCalcPlan;
+
+static void releaseReaderCalcPlan(SStreamReaderCalcPlan* pPlan) {
+  if (pPlan != NULL && atomic_sub_fetch_32(&pPlan->refs, 1) == 0) {
+    taosMemoryFree(pPlan->text);
+    taosMemoryFree(pPlan);
+  }
+}
+
+static SStreamReaderCalcPlan* createReaderCalcPlan(const char* text) {
+  if (text == NULL) {
+    terrno = TSDB_CODE_INVALID_PARA;
+    return NULL;
+  }
+  SStreamReaderCalcPlan* pPlan = taosMemoryCalloc(1, sizeof(SStreamReaderCalcPlan));
+  if (pPlan == NULL) return NULL;
+  pPlan->refs = 1;
+  pPlan->text = taosStrdup(text);
+  if (pPlan->text == NULL) {
+    releaseReaderCalcPlan(pPlan);
+    return NULL;
+  }
+  return pPlan;
+}
+
 static void releaseStreamReaderCalcInfo(void* p) {
   if (p == NULL) return;
   SStreamTriggerReaderCalcInfo* pInfo = (SStreamTriggerReaderCalcInfo*)p;
   if (pInfo == NULL) return;
   nodesDestroyNode((SNode*)(pInfo->calcAst));
-  taosMemoryFreeClear(pInfo->calcScanPlan);
   qDestroyTask(pInfo->pTaskInfo);
+  releaseReaderCalcPlan(pInfo->pCalcPlanOwner);
+  pInfo->pCalcPlanOwner = NULL;
+  pInfo->calcScanPlan = NULL;
   pInfo->pTaskInfo = NULL;
   nodesDestroyNode((SNode*)pInfo->tsConditions);
   filterFreeInfo(pInfo->pFilterInfo);
@@ -2399,59 +2428,61 @@ static EDealRes checkPlaceHolderColumn(SNode* pNode, void* pContext) {
   return DEAL_RES_CONTINUE;
 }
 
-static SStreamTriggerReaderCalcInfo* createStreamReaderCalcInfo(void* pTask, const SStreamReaderDeployMsg* pMsg, SNode* pPlan,
-                                                               bool keepPlan, bool* pPlanTaken) {
-  int32_t    code = 0;
-  int32_t    lino = 0;
-  SNodeList* triggerCols = NULL;
-  if (pPlanTaken != NULL) {
-    *pPlanTaken = false;
+int32_t stReaderEnsureCalcAst(SStreamTriggerReaderCalcInfo* pInfo) {
+  if (pInfo == NULL) return TSDB_CODE_INVALID_PARA;
+  if (pInfo->calcAst != NULL) return TSDB_CODE_SUCCESS;
+  if (pInfo->calcScanPlan == NULL) return TSDB_CODE_INVALID_PARA;
+
+  SNode* pPlan = NULL;
+  int32_t code = nodesStringToNode(pInfo->calcScanPlan, &pPlan);
+  if (code == TSDB_CODE_SUCCESS &&
+      (pPlan == NULL || nodeType(pPlan) != QUERY_NODE_PHYSICAL_SUBPLAN || ((SSubplan*)pPlan)->pNode == NULL)) {
+    code = TSDB_CODE_STREAM_NOT_TABLE_SCAN_PLAN;
+  }
+  if (code != TSDB_CODE_SUCCESS) {
+    nodesDestroyNode(pPlan);
+    return code;
   }
 
-  SStreamTriggerReaderCalcInfo* sStreamReaderCalcInfo = taosMemoryCalloc(1, sizeof(SStreamTriggerReaderCalcInfo));
-  STREAM_CHECK_NULL_GOTO(sStreamReaderCalcInfo, terrno);
-
-  sStreamReaderCalcInfo->pTask = pTask;
-  if (keepPlan) {
-    sStreamReaderCalcInfo->calcAst = (SSubplan*)pPlan;
-    if (pPlanTaken != NULL) {
-      *pPlanTaken = true;
-    }
-  } else {
-    STREAM_CHECK_RET_GOTO(nodesCloneNode(pPlan, (SNode**)&sStreamReaderCalcInfo->calcAst));
-  }
-  STREAM_CHECK_NULL_GOTO(sStreamReaderCalcInfo->calcAst, TSDB_CODE_STREAM_NOT_TABLE_SCAN_PLAN);
-  sStreamReaderCalcInfo->requiresContextPolicy = sStreamReaderCalcInfo->calcAst->requiresAncestorContext;
-  if (QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN == nodeType(sStreamReaderCalcInfo->calcAst->pNode) ||
-      QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN == nodeType(sStreamReaderCalcInfo->calcAst->pNode)){
-    SNodeList* pScanCols = ((STableScanPhysiNode*)(sStreamReaderCalcInfo->calcAst->pNode))->scan.pScanCols;
-    SNode*     nodeItem = NULL;
-    FOREACH(nodeItem, pScanCols) {
-      SColumnNode* valueNode = (SColumnNode*)((STargetNode*)nodeItem)->pExpr;
-      if (valueNode->colId == PRIMARYKEY_TIMESTAMP_COL_ID) {
-        sStreamReaderCalcInfo->pTargetNodeTs = (STargetNode*)nodeItem;
-      }
+  // Publish only a complete slot-private AST. The caller owns fetchInProgress.
+  pInfo->calcAst = (SSubplan*)pPlan;
+  if (QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN == nodeType(pInfo->calcAst->pNode) ||
+      QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN == nodeType(pInfo->calcAst->pNode)) {
+    SNode* pNode = NULL;
+    FOREACH(pNode, ((STableScanPhysiNode*)pInfo->calcAst->pNode)->scan.pScanCols) {
+      SColumnNode* pCol = (SColumnNode*)((STargetNode*)pNode)->pExpr;
+      if (pCol->colId == PRIMARYKEY_TIMESTAMP_COL_ID) pInfo->pTargetNodeTs = (STargetNode*)pNode;
     }
   }
-  
-  bool hasPlaceHolderColumn = false;
-  nodesWalkExpr(sStreamReaderCalcInfo->calcAst->pTagCond, checkPlaceHolderColumn, (void*)&hasPlaceHolderColumn);
-  sStreamReaderCalcInfo->hasPlaceHolder = hasPlaceHolderColumn;
-  sStreamReaderCalcInfo->calcScanPlan = taosStrdup(pMsg->msg.calc.calcScanPlan);
-  STREAM_CHECK_NULL_GOTO(sStreamReaderCalcInfo->calcScanPlan, terrno);
-  sStreamReaderCalcInfo->pTaskInfo = NULL;
+  return TSDB_CODE_SUCCESS;
+}
 
-  sStreamReaderCalcInfo->tmpRtFuncInfo.pStreamPesudoFuncVals = taosArrayInit_s(sizeof(SSTriggerCalcParam), 1);
-  STREAM_CHECK_NULL_GOTO(sStreamReaderCalcInfo->tmpRtFuncInfo.pStreamPesudoFuncVals, terrno);
+static SStreamTriggerReaderCalcInfo* createStreamReaderCalcInfo(void* pTask, SStreamReaderCalcPlan* pSharedPlan,
+                                                               SNode* pPlan) {
+  int32_t code = 0;
+  int32_t lino = 0;
+  SStreamTriggerReaderCalcInfo* pInfo = taosMemoryCalloc(1, sizeof(SStreamTriggerReaderCalcInfo));
+  STREAM_CHECK_NULL_GOTO(pInfo, terrno);
+  STREAM_CHECK_CONDITION_GOTO(pPlan == NULL || nodeType(pPlan) != QUERY_NODE_PHYSICAL_SUBPLAN ||
+                                 ((SSubplan*)pPlan)->pNode == NULL,
+                             TSDB_CODE_STREAM_NOT_TABLE_SCAN_PLAN);
+  pInfo->pTask = pTask;
+  pInfo->requiresContextPolicy = ((SSubplan*)pPlan)->requiresAncestorContext;
+  nodesWalkExpr(((SSubplan*)pPlan)->pTagCond, checkPlaceHolderColumn, &pInfo->hasPlaceHolder);
+  atomic_add_fetch_32(&pSharedPlan->refs, 1);
+  pInfo->pCalcPlanOwner = pSharedPlan;
+  pInfo->calcScanPlan = pSharedPlan->text;
+  pInfo->tmpRtFuncInfo.pStreamPesudoFuncVals = taosArrayInit_s(sizeof(SSTriggerCalcParam), 1);
+  STREAM_CHECK_NULL_GOTO(pInfo->tmpRtFuncInfo.pStreamPesudoFuncVals, terrno);
 
 end:
   STREAM_PRINT_LOG_END(code, lino);
-
   if (code != 0) {
-    releaseStreamReaderCalcInfo(sStreamReaderCalcInfo);
-    sStreamReaderCalcInfo = NULL;
+    terrno = code;
+    releaseStreamReaderCalcInfo(pInfo);
+    pInfo = NULL;
   }
-  return sStreamReaderCalcInfo;
+  return pInfo;
 }
 
 /* Forward declarations to bridge ext-source reader lifecycle without
@@ -3282,7 +3313,7 @@ int32_t stReaderTaskDeploy(SStreamReaderTask* pTask, const SStreamReaderDeployMs
   int32_t lino = 0;
   SNode*  pPlan = NULL;
   SNode*  pCalcPlan = NULL;
-  bool    pPlanMoved = false;
+  SStreamReaderCalcPlan* pSharedPlan = NULL;
   STREAM_CHECK_NULL_GOTO(pTask, TSDB_CODE_INVALID_PARA);
   STREAM_CHECK_NULL_GOTO(pMsg, TSDB_CODE_INVALID_PARA);
   TAOS_CHECK_GOTO(streamTaskStatsInit(&pTask->task, &pTask->pStats), &lino, end);
@@ -3374,18 +3405,18 @@ int32_t stReaderTaskDeploy(SStreamReaderTask* pTask, const SStreamReaderDeployMs
       nodesDestroyNode(pCalcPlan);
       pCalcPlan = NULL;
     } else {
-      SNode* pPlan = NULL;
       ST_TASK_DLOGL("calcScanPlan:%s", (char*)(pMsg->msg.calc.calcScanPlan));
       pTask->info = taosArrayInit(pMsg->msg.calc.execReplica, POINTER_BYTES);
       STREAM_CHECK_NULL_GOTO(pTask->info, terrno);
-      STREAM_CHECK_RET_GOTO(nodesStringToNode(pMsg->msg.calc.calcScanPlan, &pPlan));
-      
+      pSharedPlan = createReaderCalcPlan(pMsg->msg.calc.calcScanPlan);
+      STREAM_CHECK_NULL_GOTO(pSharedPlan, terrno);
+      STREAM_CHECK_RET_GOTO(nodesStringToNode(pSharedPlan->text, &pPlan));
+      STREAM_CHECK_CONDITION_GOTO(pPlan == NULL || nodeType(pPlan) != QUERY_NODE_PHYSICAL_SUBPLAN ||
+                                     ((SSubplan*)pPlan)->pNode == NULL,
+                                 TSDB_CODE_STREAM_NOT_TABLE_SCAN_PLAN);
+
       for (int32_t i = 0; i < pMsg->msg.calc.execReplica; ++i) {
-        bool pPlanTaken = false;
-        SStreamTriggerReaderCalcInfo* pCalcInfo = createStreamReaderCalcInfo(pTask, pMsg, pPlan, 0 == i, &pPlanTaken);
-        if (pPlanTaken) {
-          pPlanMoved = true;
-        }
+        SStreamTriggerReaderCalcInfo* pCalcInfo = createStreamReaderCalcInfo(pTask, pSharedPlan, pPlan);
         STREAM_CHECK_NULL_GOTO(pCalcInfo, terrno);
         if (NULL == taosArrayPush(pTask->info, &pCalcInfo)) {
           releaseStreamReaderCalcInfo(pCalcInfo);
@@ -3393,9 +3424,7 @@ int32_t stReaderTaskDeploy(SStreamReaderTask* pTask, const SStreamReaderDeployMs
         }
       }
     }
-    if (!pPlanMoved) {
-      nodesDestroyNode(pPlan);
-    }
+    nodesDestroyNode(pPlan);
     pPlan = NULL;
   }
   ST_TASK_DLOG("stReaderTaskDeploy: stream %" PRIx64 " task %" PRIx64 " vgId:%d pTask:%p, info:%p", pTask->task.streamId,
@@ -3408,13 +3437,12 @@ end:
   STREAM_PRINT_LOG_END(code, lino);
 
   if (code) {
-    if (!pPlanMoved) {
-      nodesDestroyNode(pPlan);
-    }
+    nodesDestroyNode(pPlan);
     nodesDestroyNode(pCalcPlan);
     stReaderTaskDiscardInstall(pTask);
     pTask->task.status = STREAM_STATUS_FAILED;
   }
+  releaseReaderCalcPlan(pSharedPlan);
 
   return code;
 }

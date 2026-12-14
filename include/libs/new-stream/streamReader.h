@@ -370,6 +370,7 @@ typedef struct SStreamTriggerReaderCalcInfo {
   SSubplan*    calcAst;
   STargetNode* pTargetNodeTs;
   char*       calcScanPlan;
+  struct SStreamReaderCalcPlan* pCalcPlanOwner;
   bool        hasPlaceHolder;
   bool                   readerGroupRequested;
   bool                   readerGroupAccepted;
@@ -383,6 +384,8 @@ typedef struct SStreamTriggerReaderCalcInfo {
   SStreamRuntimeFuncInfo tmpRtFuncInfo;
 } SStreamTriggerReaderCalcInfo;
 
+// Requires exclusive ownership of the calculation slot (fetchInProgress).
+int32_t stReaderEnsureCalcAst(SStreamTriggerReaderCalcInfo* pInfo);
 void    stReaderCaptureFetchState(SStreamReaderFetchState* pState, const SResFetchReq* pReq, int32_t actualNodeId);
 int32_t stReaderCheckFetchContinuation(const SStreamTriggerReaderCalcInfo* pCalc, const SResFetchReq* pReq,
                                        int32_t actualNodeId);

@@ -2367,6 +2367,15 @@ void freeOperatorParam(SOperatorParam* pParam, SOperatorParamType type) {
     return;
   }
 
+  // Decoding publishes the outer parameter before its operator-specific value
+  // is allocated. A nested OOM can therefore hand us a zero-initialized object
+  // with value == NULL. No operator-specific resources exist in that state, but
+  // already-decoded children still need to be released.
+  if (pParam->value == NULL) {
+    freeOperatorParamImpl(pParam, type);
+    return;
+  }
+
   switch (pParam->opType) {
     case QUERY_NODE_PHYSICAL_PLAN_EXCHANGE:
       type == OP_GET_PARAM ? freeExchangeGetOperatorParam(pParam) : freeExchangeNotifyOperatorParam(pParam);

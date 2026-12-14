@@ -50,6 +50,47 @@ using reader_fetch_benchmark::ReaderFetchLayout;
 extern "C" int32_t stExtReaderOpen(void *pSpec, const SStreamTask *pTask, SNode *pCalcTimeRange,
                                    const char *timezone, int8_t tsTzClass, void **ppInfo);
 extern "C" void stExtReaderClose(void *pInfo);
+extern "C" int32_t createDataBlockForTs(SSDataBlock **pBlockRet);
+
+TEST(StreamReaderTest, TimestampTemplateClonesGrowWithoutAllocatingTemplate) {
+  SSDataBlock *raw = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, createDataBlockForTs(&raw));
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> tmpl(raw, blockDataDestroy);
+  ASSERT_NE(nullptr, tmpl.get());
+  EXPECT_EQ(0, tmpl->info.capacity);
+  const size_t templateBytes = blockDataGetMemorySize(tmpl.get());
+
+  SSDataBlock *oldRaw = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, createOneDataBlock(tmpl.get(), false, &oldRaw));
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> oldTemplate(oldRaw, blockDataDestroy);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataEnsureCapacity(oldTemplate.get(), 4096));
+  EXPECT_EQ(4096U * sizeof(int64_t) + 512U, blockDataGetMemorySize(oldTemplate.get()) - templateBytes);
+
+  SSDataBlock *dstRaw = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, createOneDataBlock(tmpl.get(), false, &dstRaw));
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> dst(dstRaw, blockDataDestroy);
+  for (int32_t rows : {1, 4096, 4097}) {
+    SSDataBlock *srcRaw = nullptr;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, createOneDataBlock(tmpl.get(), false, &srcRaw));
+    std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> src(srcRaw, blockDataDestroy);
+    ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataEnsureCapacity(src.get(), rows));
+    auto *column = static_cast<SColumnInfoData *>(taosArrayGet(src->pDataBlock, 0));
+    const int64_t start = dst->info.rows;
+    for (int32_t row = 0; row < rows; ++row) {
+      int64_t ts = start + row;
+      ASSERT_EQ(TSDB_CODE_SUCCESS, colDataSetVal(column, row, reinterpret_cast<const char *>(&ts), false));
+    }
+    src->info.rows = rows;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataMerge(dst.get(), src.get()));
+    EXPECT_EQ(start + rows, dst->info.rows);
+    auto *result = static_cast<SColumnInfoData *>(taosArrayGet(dst->pDataBlock, 0));
+    for (int64_t row = 0; row < dst->info.rows; ++row) {
+      EXPECT_EQ(row, reinterpret_cast<const int64_t *>(result->pData)[row]);
+    }
+    EXPECT_EQ(0, tmpl->info.capacity);
+    EXPECT_EQ(templateBytes, blockDataGetMemorySize(tmpl.get()));
+  }
+}
 
 namespace {
 
@@ -2166,6 +2207,153 @@ TEST(StreamReaderTest, DeployCopiesRequiresContextPolicyCapability) {
   SStreamReaderTask *taskPtr = &task;
   ASSERT_EQ(stReaderTaskUndeploy(&taskPtr, true), TSDB_CODE_SUCCESS);
   EXPECT_EQ(taskPtr, nullptr);
+  taosMemoryFree(msg.msg.calc.calcScanPlan);
+}
+
+TEST(StreamReaderTest, CalcSlotsShareTextButKeepIndependentAstAcrossRedeploy) {
+  SStreamReaderTask task = {};
+  task.task.undeployCb = releaseStackReaderTask;
+  for (int round = 0; round < 2; ++round) {
+    SStreamReaderDeployMsg msg = {};
+    msg.msg.calc.execReplica = 15;
+    msg.msg.calc.calcScanPlan = makeCalcSubplanJson(true);
+    ASSERT_NE(msg.msg.calc.calcScanPlan, nullptr);
+    const std::string original(static_cast<char *>(msg.msg.calc.calcScanPlan));
+    ASSERT_EQ(stReaderTaskDeploy(&task, &msg), TSDB_CODE_SUCCESS);
+    taosMemoryFreeClear(msg.msg.calc.calcScanPlan);
+    auto *slots = static_cast<SArray *>(task.info);
+    ASSERT_EQ(taosArrayGetSize(slots), 15);
+    auto *first = static_cast<SStreamTriggerReaderCalcInfo *>(taosArrayGetP(slots, 0));
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(first->pCalcPlanOwner, nullptr);
+    for (int i = 0; i < 15; ++i) {
+      auto *info = static_cast<SStreamTriggerReaderCalcInfo *>(taosArrayGetP(slots, i));
+      ASSERT_NE(info, nullptr);
+      EXPECT_EQ(first->calcScanPlan, info->calcScanPlan);
+      EXPECT_EQ(first->pCalcPlanOwner, info->pCalcPlanOwner);
+      EXPECT_STREQ(original.c_str(), info->calcScanPlan);
+      EXPECT_EQ(info->calcAst, nullptr);
+      SNode *parsed = nullptr;
+      ASSERT_EQ(nodesStringToNode(info->calcScanPlan, &parsed), TSDB_CODE_SUCCESS);
+      ASSERT_NE(parsed, nullptr);
+      nodesDestroyNode(parsed);
+    }
+    auto *second = static_cast<SStreamTriggerReaderCalcInfo *>(taosArrayGetP(slots, 1));
+    ASSERT_EQ(stReaderEnsureCalcAst(first), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(stReaderEnsureCalcAst(second), TSDB_CODE_SUCCESS);
+    ASSERT_NE(first->calcAst, nullptr);
+    ASSERT_NE(second->calcAst, nullptr);
+    EXPECT_NE(first->calcAst, second->calcAst);
+    auto *sameAst = first->calcAst;
+    EXPECT_EQ(stReaderEnsureCalcAst(first), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(first->calcAst, sameAst);
+    first->calcAst->requiresAncestorContext = false;
+    EXPECT_TRUE(second->calcAst->requiresAncestorContext);
+    for (int i = 2; i < 15; ++i) {
+      auto *unused = static_cast<SStreamTriggerReaderCalcInfo *>(taosArrayGetP(slots, i));
+      EXPECT_EQ(unused->calcAst, nullptr);
+    }
+    void *last = taosArrayGetP(slots, 14);
+    taosArraySet(slots, 0, &last);
+    taosArraySet(slots, 14, &first);
+    SStreamReaderTask *taskPtr = &task;
+    ASSERT_EQ(stReaderTaskUndeploy(&taskPtr, true), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(task.info, nullptr);
+  }
+}
+
+namespace {
+int32_t gCalcParamInitCalls = 0;
+SArray *failSecondCalcParamInit(size_t elemSize, size_t initialSize) {
+  if (elemSize == sizeof(SSTriggerCalcParam) && ++gCalcParamInitCalls == 2) {
+    terrno = TSDB_CODE_OUT_OF_MEMORY;
+    return nullptr;
+  }
+  SArray *result = taosArrayInit(initialSize, elemSize);
+  return result;
+}
+
+int32_t failLazyCalcParse(const char *, SNode **result) {
+  int32_t code = nodesMakeNode(QUERY_NODE_PHYSICAL_SUBPLAN, result);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  // A failed decoder may have produced a partial tree: ensure it is discarded.
+  terrno = TSDB_CODE_OUT_OF_MEMORY;
+  return TSDB_CODE_OUT_OF_MEMORY;
+}
+
+int32_t returnNonSubplan(const char *, SNode **result) {
+  terrno = TSDB_CODE_SUCCESS;
+  return nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN, result);
+}
+}
+
+TEST(StreamReaderTest, CalcPlanSharedOwnerRollsBackAfterPartialDeploy) {
+  SStreamReaderTask task = {};
+  task.task.undeployCb = releaseStackReaderTask;
+  SStreamReaderDeployMsg msg = {};
+  msg.msg.calc.execReplica = 15;
+  msg.msg.calc.calcScanPlan = makeCalcSubplanJson(true);
+  ASSERT_NE(msg.msg.calc.calcScanPlan, nullptr);
+  {
+    Stub stub;
+    gCalcParamInitCalls = 0;
+    stub.set(taosArrayInit_s, failSecondCalcParamInit);
+    EXPECT_EQ(stReaderTaskDeploy(&task, &msg), TSDB_CODE_OUT_OF_MEMORY);
+    EXPECT_EQ(task.info, nullptr);
+  }
+  ASSERT_EQ(stReaderTaskDeploy(&task, &msg), TSDB_CODE_SUCCESS);
+  SStreamReaderTask *taskPtr = &task;
+  ASSERT_EQ(stReaderTaskUndeploy(&taskPtr, true), TSDB_CODE_SUCCESS);
+  taosMemoryFree(msg.msg.calc.calcScanPlan);
+}
+
+TEST(StreamReaderTest, LazyCalcAstFailureIsRetryableAndUnusedSlotsStayEmpty) {
+  SStreamReaderTask task = {};
+  task.task.undeployCb = releaseStackReaderTask;
+  SStreamReaderDeployMsg msg = {};
+  msg.msg.calc.execReplica = 15;
+  msg.msg.calc.calcScanPlan = makeCalcSubplanJson(true);
+  ASSERT_NE(msg.msg.calc.calcScanPlan, nullptr);
+  ASSERT_EQ(stReaderTaskDeploy(&task, &msg), TSDB_CODE_SUCCESS);
+  taosMemoryFreeClear(msg.msg.calc.calcScanPlan);
+  auto *slots = static_cast<SArray *>(task.info);
+  auto *info = static_cast<SStreamTriggerReaderCalcInfo *>(taosArrayGetP(slots, 7));
+  ASSERT_NE(info, nullptr);
+  EXPECT_TRUE(info->requiresContextPolicy);
+  {
+    Stub stub;
+    stub.set(nodesStringToNode, failLazyCalcParse);
+    EXPECT_EQ(stReaderEnsureCalcAst(info), TSDB_CODE_OUT_OF_MEMORY);
+    EXPECT_EQ(info->calcAst, nullptr);
+    EXPECT_EQ(info->pTargetNodeTs, nullptr);
+  }
+  ASSERT_EQ(stReaderEnsureCalcAst(info), TSDB_CODE_SUCCESS);
+  ASSERT_NE(info->calcAst, nullptr);
+  EXPECT_TRUE(info->calcAst->requiresAncestorContext);
+  for (int i = 0; i < 15; ++i) {
+    auto *other = static_cast<SStreamTriggerReaderCalcInfo *>(taosArrayGetP(slots, i));
+    if (i != 7) EXPECT_EQ(other->calcAst, nullptr);
+  }
+  SStreamReaderTask *taskPtr = &task;
+  ASSERT_EQ(stReaderTaskUndeploy(&taskPtr, true), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(stReaderEnsureCalcAst(nullptr), TSDB_CODE_INVALID_PARA);
+  SStreamTriggerReaderCalcInfo empty = {};
+  EXPECT_EQ(stReaderEnsureCalcAst(&empty), TSDB_CODE_INVALID_PARA);
+}
+
+TEST(StreamReaderTest, DeployRejectsNonSubplanWithSpecificError) {
+  SStreamReaderTask task = {};
+  task.task.undeployCb = releaseStackReaderTask;
+  SStreamReaderDeployMsg msg = {};
+  msg.msg.calc.execReplica = 1;
+  msg.msg.calc.calcScanPlan = makeCalcSubplanJson(true);
+  ASSERT_NE(msg.msg.calc.calcScanPlan, nullptr);
+  {
+    Stub stub;
+    stub.set(nodesStringToNode, returnNonSubplan);
+    EXPECT_EQ(stReaderTaskDeploy(&task, &msg), TSDB_CODE_STREAM_NOT_TABLE_SCAN_PLAN);
+    EXPECT_EQ(task.info, nullptr);
+  }
   taosMemoryFree(msg.msg.calc.calcScanPlan);
 }
 

@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -13,8 +14,19 @@ class ReplayLaneTest : public testing::Test {
   std::unique_ptr<SReplayShared> shared{new SReplayShared{}};
   SReplaySession session{};
   std::vector<SReplayEvent> events;
+  bool mapLockInitialized{false};
 
-  void TearDown() override { replayLaneFreeDeps(shared.get()); }
+  void SetUp() override {
+    ASSERT_EQ(0, taosThreadMutexInit(&shared->mapLock, nullptr));
+    mapLockInitialized = true;
+  }
+
+  void TearDown() override {
+    replayLaneFreeDeps(shared.get());
+    if (mapLockInitialized) {
+      EXPECT_EQ(0, taosThreadMutexDestroy(&shared->mapLock));
+    }
+  }
 
   void append(uint64_t callId, uint16_t apiType, uint16_t phase,
               uint64_t parentCallId = 0, uint64_t stmtId = 0) {
@@ -36,6 +48,66 @@ class ReplayLaneTest : public testing::Test {
     return replayLaneInitDeps(shared.get());
   }
 };
+
+TEST_F(ReplayLaneTest, StatementFilterStateIsReturnedWithHandleAndCanBeCleared) {
+  auto *stmt = reinterpret_cast<TAOS_STMT *>(static_cast<uintptr_t>(1));
+  auto *stmt2 = reinterpret_cast<TAOS_STMT2 *>(static_cast<uintptr_t>(2));
+  ASSERT_TRUE(replayLaneAddStmt(shared.get(), 0, 7, 1, stmt, nullptr));
+  ASSERT_TRUE(replayLaneAddStmt(shared.get(), 0, 8, 1, nullptr, stmt2));
+
+  replayLaneSetStmtFilterExcluded(shared.get(), 0, 7, true);
+  replayLaneSetStmt2FilterExcluded(shared.get(), 0, 8, true);
+  bool excluded = false;
+  EXPECT_EQ(stmt, replayLaneFindStmtWithState(shared.get(), 0, 7, nullptr, &excluded));
+  EXPECT_TRUE(excluded);
+  EXPECT_EQ(stmt2, replayLaneFindStmt2WithState(shared.get(), 0, 8, nullptr, &excluded));
+  EXPECT_TRUE(excluded);
+
+  replayLaneSetStmtFilterExcluded(shared.get(), 0, 7, false);
+  replayLaneSetStmt2FilterExcluded(shared.get(), 0, 8, false);
+  EXPECT_EQ(stmt, replayLaneFindStmtWithState(shared.get(), 0, 7, nullptr, &excluded));
+  EXPECT_FALSE(excluded);
+  EXPECT_EQ(stmt2, replayLaneFindStmt2WithState(shared.get(), 0, 8, nullptr, &excluded));
+  EXPECT_FALSE(excluded);
+
+  excluded = true;
+  EXPECT_EQ(nullptr, replayLaneFindStmtWithState(shared.get(), 0, 9, nullptr, &excluded));
+  EXPECT_FALSE(excluded);
+  excluded = true;
+  EXPECT_EQ(nullptr, replayLaneFindStmt2WithState(shared.get(), 0, 9, nullptr, &excluded));
+  EXPECT_FALSE(excluded);
+}
+
+TEST_F(ReplayLaneTest, PrepareResetInvalidatesShapeAndUpdatesFilter) {
+  auto *stmt = reinterpret_cast<TAOS_STMT *>(static_cast<uintptr_t>(1));
+  auto *stmt2 = reinterpret_cast<TAOS_STMT2 *>(static_cast<uintptr_t>(2));
+  ASSERT_TRUE(replayLaneAddStmt(shared.get(), 0, 7, 1, stmt, nullptr));
+  ASSERT_TRUE(replayLaneAddStmt(shared.get(), 0, 8, 1, nullptr, stmt2));
+  replayLaneSetStmtShape(shared.get(), 0, 7, 3, true);
+  replayLaneSetStmt2Shape(shared.get(), 0, 8, 4, 2, true);
+
+  int32_t cols = 0;
+  int32_t tags = 0;
+  EXPECT_TRUE(replayLaneGetStmtShape(shared.get(), 0, 7, &cols));
+  EXPECT_TRUE(replayLaneGetStmt2Shape(shared.get(), 0, 8, &cols, &tags));
+  bool excluded = false;
+
+  replayLaneResetStmtPrepare(shared.get(), 0, 7, true);
+  replayLaneResetStmt2Prepare(shared.get(), 0, 8, true);
+  EXPECT_FALSE(replayLaneGetStmtShape(shared.get(), 0, 7, &cols));
+  EXPECT_FALSE(replayLaneGetStmt2Shape(shared.get(), 0, 8, &cols, &tags));
+  EXPECT_EQ(stmt, replayLaneFindStmtWithState(shared.get(), 0, 7, nullptr, &excluded));
+  EXPECT_TRUE(excluded);
+  EXPECT_EQ(stmt2, replayLaneFindStmt2WithState(shared.get(), 0, 8, nullptr, &excluded));
+  EXPECT_TRUE(excluded);
+
+  replayLaneResetStmtPrepare(shared.get(), 0, 7, false);
+  replayLaneResetStmt2Prepare(shared.get(), 0, 8, false);
+  EXPECT_EQ(stmt, replayLaneFindStmtWithState(shared.get(), 0, 7, nullptr, &excluded));
+  EXPECT_FALSE(excluded);
+  EXPECT_EQ(stmt2, replayLaneFindStmt2WithState(shared.get(), 0, 8, nullptr, &excluded));
+  EXPECT_FALSE(excluded);
+}
 
 TEST_F(ReplayLaneTest, LongQueryCallbackChain) {
   const int32_t queryCount = 40000;
