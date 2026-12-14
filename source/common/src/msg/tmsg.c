@@ -19786,7 +19786,10 @@ static int32_t tDeserializeSResFetchReqImpl(void *buf, int32_t bufLen, SResFetch
   int32_t paramNum = 0;
   TAOS_CHECK_EXIT(tDecodeI32(&decoder, &paramNum));
   if (paramNum > 0) {
-    pReq->pOpParam = taosMemoryMalloc(sizeof(*pReq->pOpParam));
+    // A later decode failure leaves this object on the request for the common
+    // cleanup path. Zero-initialize it so every nullable-owned field is safe to
+    // inspect even when a nested allocation fails before it is decoded.
+    pReq->pOpParam = taosMemoryCalloc(1, sizeof(*pReq->pOpParam));
     if (NULL == pReq->pOpParam) {
       TAOS_CHECK_EXIT(terrno);
     }

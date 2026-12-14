@@ -8538,8 +8538,8 @@ static int32_t vnodeExecDimensionReaderBatch(SStreamTriggerReaderCalcInfo* pCalc
       if (pCalc->pTaskInfo == NULL || !qNeedReset(pCalc->pTaskInfo)) {
         qDestroyTask(pCalc->pTaskInfo);
         pCalc->pTaskInfo = NULL;
-        code = qCreateStreamExecTaskInfo(&pCalc->pTaskInfo, pCalc->calcScanPlan, handle, NULL, pCalc->fetchState.nodeId,
-                                         pReq->taskId);
+        code = qCreateStreamExecTaskInfo(&pCalc->pTaskInfo, pCalc->calcScanPlan, handle, NULL,
+                                         pCalc->fetchState.nodeId, pReq->taskId);
       } else {
         qSetStreamGen(pCalc->pTaskInfo, pCalc->rtInfo.funcInfo.streamGen);
         setTaskScalarExtraInfo(pCalc->pTaskInfo);
@@ -8603,6 +8603,7 @@ static int32_t vnodeProcessStreamFetchMsg(SVnode* pVnode, SRpcMsg* pMsg, SQueueI
   void*                         pTask = NULL;
   SArray*                       pResList = NULL;
   bool                          hasNext = false;
+  bool                          opParamTransferred = false;
   bool                          fetchStateTouched = false;
   bool                          dimensionResults = false;
   bool                          preparationClearOwnerRejected = false;
@@ -8633,6 +8634,8 @@ static int32_t vnodeProcessStreamFetchMsg(SVnode* pVnode, SRpcMsg* pMsg, SQueueI
     STREAM_CHECK_RET_GOTO(TSDB_CODE_QRY_IN_EXEC);
   }
   pFetchOwner = sStreamReaderCalcInfo;
+  pReaderTask = (SStreamReaderTask*)sStreamReaderCalcInfo->pTask;
+  pTask = pReaderTask;
   bool readerFetch = req.pStRtFuncInfo->isMultiGroupCalc && req.pOpParam == NULL &&
                      (req.readerDimensionBatch || req.pStRtFuncInfo->curGrpRead != NULL);
   bool continuation =
@@ -8648,11 +8651,13 @@ static int32_t vnodeProcessStreamFetchMsg(SVnode* pVnode, SRpcMsg* pMsg, SQueueI
         req.pStRtFuncInfo->isMultiGroupCalc && req.pOpParam == NULL && req.pStRtFuncInfo->pGroupCalcInfos == NULL,
         TSDB_CODE_INVALID_MSG);
     if (req.readerDimensionBatch) {
-      STREAM_CHECK_CONDITION_GOTO(!req.readerGroupMode || req.dynTbname || req.pOpParam != NULL ||
-                                      !vnodeDimensionReaderPlanSupported(sStreamReaderCalcInfo->calcAst),
+      STREAM_CHECK_CONDITION_GOTO(!req.readerGroupMode || req.dynTbname || req.pOpParam != NULL,
                                   TSDB_CODE_INVALID_MSG);
       STREAM_CHECK_RET_GOTO(
           tValidateStreamDimensionReaderContext(req.pStRtFuncInfo, sStreamReaderCalcInfo->requiresContextPolicy));
+      STREAM_CHECK_RET_GOTO(stReaderEnsureCalcAst(sStreamReaderCalcInfo));
+      STREAM_CHECK_CONDITION_GOTO(!vnodeDimensionReaderPlanSupported(sStreamReaderCalcInfo->calcAst),
+                                  TSDB_CODE_INVALID_MSG);
     }
     if (req.pStRtFuncInfo->isMultiGroupCalc && req.pStRtFuncInfo->curGrpRead != NULL) {
       STREAM_CHECK_RET_GOTO(stValidateNodeGroupReadBindings(req.pStRtFuncInfo, TD_VID(pVnode)));
@@ -8661,6 +8666,9 @@ static int32_t vnodeProcessStreamFetchMsg(SVnode* pVnode, SRpcMsg* pMsg, SQueueI
                                               sStreamReaderCalcInfo->requiresContextPolicy));
   }
 
+  // Invalid or stale FETCH requests must not pay for parsing and retaining a
+  // slot-private AST that no physical read will use.
+  STREAM_CHECK_RET_GOTO(stReaderEnsureCalcAst(sStreamReaderCalcInfo));
   pReaderTask = (SStreamReaderTask*)sStreamReaderCalcInfo->pTask;
   pTask = pReaderTask;
   ENodeType scanType = nodeType(sStreamReaderCalcInfo->calcAst->pNode);
@@ -8791,9 +8799,9 @@ static int32_t vnodeProcessStreamFetchMsg(SVnode* pVnode, SRpcMsg* pMsg, SQueueI
 
     if (sStreamReaderCalcInfo->pTaskInfo == NULL || !qNeedReset(sStreamReaderCalcInfo->pTaskInfo)) {
       qDestroyTask(sStreamReaderCalcInfo->pTaskInfo);
-      STREAM_CHECK_RET_GOTO(qCreateStreamExecTaskInfo(&sStreamReaderCalcInfo->pTaskInfo,
-                                                    sStreamReaderCalcInfo->calcScanPlan, &handle, NULL, TD_VID(pVnode),
-                                                    req.taskId));
+      STREAM_CHECK_RET_GOTO(qCreateStreamExecTaskInfo(
+          &sStreamReaderCalcInfo->pTaskInfo, sStreamReaderCalcInfo->calcScanPlan, &handle, NULL,
+          TD_VID(pVnode), req.taskId));
     } else {
       // Must set scalar extra BEFORE reset: qResetTableScan rebuilds the table
       // list which evaluates TagCond (RemoteValueList scalar subquery).  The
@@ -8822,6 +8830,7 @@ static int32_t vnodeProcessStreamFetchMsg(SVnode* pVnode, SRpcMsg* pMsg, SQueueI
   sStreamReaderCalcInfo->rtInfo.execId = req.execId;
   if (req.pOpParam != NULL) {
     qUpdateOperatorParam(sStreamReaderCalcInfo->pTaskInfo, (void*)req.pOpParam);
+    opParamTransferred = true;
   }
 
   qSetStreamGen(sStreamReaderCalcInfo->pTaskInfo, sStreamReaderCalcInfo->rtInfo.funcInfo.streamGen);
@@ -8907,6 +8916,10 @@ end: {
 
   STREAM_PRINT_LOG_END(code, lino);
   SRpcMsg rsp = {.msgType = TDMT_STREAM_FETCH_RSP, .info = pMsg->info, .pCont = buf, .contLen = size, .code = code};
+  if (!opParamTransferred && req.pOpParam != NULL) {
+    qDestroyOperatorParam(req.pOpParam);
+    req.pOpParam = NULL;
+  }
   tDestroySResFetchReq(&req);
   if (TDB_CODE_SUCCESS != code) {
     if (pTask != NULL) {
