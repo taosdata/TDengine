@@ -225,6 +225,7 @@ class TestVtableQueryAfterAlter:
         Since: v3.3.6.0
 
         Labels: virtual,integration,functional
+
         Jira: None
 
         History:
@@ -290,6 +291,7 @@ class TestVtableQueryAfterAlter:
         Since: v3.3.6.0
 
         Labels: virtual,integration,functional
+
         Jira: None
 
         History:

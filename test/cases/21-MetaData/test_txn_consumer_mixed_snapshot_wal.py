@@ -297,6 +297,7 @@ class TestTxnConsumerMixedSnapshotWal:
 
         Since: v3.3.6.0
         Labels: common,ci
+
         Jira: TD-XXXXX
         """
         self.mA1_backlog_catchup_races_live_commits()

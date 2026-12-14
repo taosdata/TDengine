@@ -36,6 +36,7 @@ class TestStreamSubqueryCountScalar:
         Since: v3.4.1.13
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
