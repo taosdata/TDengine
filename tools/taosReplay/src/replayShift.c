@@ -425,6 +425,16 @@ int64_t replayRoundShiftUs(int64_t startTimeUs, int64_t dataMinUs, int64_t spanU
   return startTimeUs - dataMinUs + (int64_t)round * replayRoundCycleUs(spanUs);
 }
 
+int64_t replayWallClockWaitUs(int64_t startTimeUs, int64_t cycleUs, int32_t round, int64_t nowUs) {
+  /* Round r starts at startTimeUs + r * cycleUs. A round paced by --time-scale
+   * can finish well before that instant, so the caller waits out the difference
+   * before starting the round; that keeps the replay timeline from drifting
+   * further ahead from one round to the next. Timestamps within the round still
+   * follow --time-scale and may lead the local clock by up to the recorded span. */
+  int64_t plannedUs = startTimeUs + (int64_t)round * cycleUs;
+  return plannedUs > nowUs ? plannedUs - nowUs : 0;
+}
+
 bool replayFormatLocalTime(int64_t us, char *out, size_t outCap) {
   if (out == NULL || outCap == 0) return false;
   int64_t sec = us / SHIFT_US_PER_SEC;
