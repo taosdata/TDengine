@@ -325,6 +325,23 @@ def copy_python_files():
             f.write(content)
         logging.info(f"Updated version to {tdgpt_version.version} in __init__.py")
 
+    source_commit = "unknown"
+    try:
+        result = subprocess.run(
+            ["git", "-C", source_dir, "rev-parse", "--verify", "HEAD"],
+            capture_output=True, text=True, check=True,
+        )
+        candidate = result.stdout.strip()
+        if re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", candidate):
+            source_commit = candidate.lower()
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    if source_commit == "unknown":
+        logging.warning("Source Git commit unavailable; version output will show unknown")
+    with open(os.path.join(dst_analytics, "build-info.json"), "w", encoding="utf-8") as file_obj:
+        json.dump({"commit": source_commit}, file_obj)
+        file_obj.write("\n")
+
     logging.info("Python files copied")
 
 

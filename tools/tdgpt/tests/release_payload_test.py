@@ -18,6 +18,7 @@ import json
 import platform
 import shutil
 import subprocess
+import sys
 import tarfile
 from pathlib import Path
 
@@ -26,7 +27,8 @@ import pytest
 
 @pytest.mark.parametrize("lite", [False, True])
 @pytest.mark.parametrize("legacy_resources", [False, True])
-def test_release_payload_preserves_lifecycle_and_full_models(tmp_path, lite, legacy_resources):
+@pytest.mark.parametrize("git_source", [False, True])
+def test_release_payload_preserves_lifecycle_and_full_models(tmp_path, lite, legacy_resources, git_source):
     source = Path(__file__).resolve().parents[1]
     root = tmp_path / "tdgpt"
     shutil.copytree(source / "script", root / "script", ignore=shutil.ignore_patterns("__pycache__"))
@@ -42,6 +44,19 @@ def test_release_payload_preserves_lifecycle_and_full_models(tmp_path, lite, leg
     analytics = root / "lib" / "taosanalytics"
     analytics.mkdir(parents=True)
     (analytics / "__init__.py").write_text("__version__ = 'dev'\n")
+    (analytics / "build-info.json").write_text('{"commit":"' + "f" * 40 + '"}')
+    expected_commit = "unknown"
+    if git_source:
+        subprocess.run(["git", "init", str(root)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+        subprocess.run([
+            "git", "-C", str(root), "-c", "user.name=Test",
+            "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+            "commit", "-m", "fixture",
+        ], check=True, capture_output=True)
+        expected_commit = subprocess.check_output(
+            ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
+        ).strip()
     model_service = root / "lib" / "tsfm" / "service"
     model_service.mkdir(parents=True)
     (model_service / "tdtsfm-server.py").write_text("# model server\n")
@@ -67,6 +82,14 @@ def test_release_payload_preserves_lifecycle_and_full_models(tmp_path, lite, leg
     variant = "-lite" if lite else ""
     assert archives[0].name.startswith(f"tdengine-tdgpt-oss{variant}-3.4.2.0-{platform.system().lower()}-")
     with tarfile.open(archives[0]) as package:
+        metadata_file = next(member for member in package.getmembers() if member.name.endswith("/taosanalytics/build-info.json"))
+        assert json.load(package.extractfile(metadata_file)) == {"commit": expected_commit}
+        installed = tmp_path / "installed"
+        for relative in ("bin/taosanodectl.py", "lib/taosanalytics/__init__.py", "lib/taosanalytics/build-info.json"):
+            member = next(entry for entry in package.getmembers() if entry.name.endswith("/" + relative))
+            destination = installed / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(package.extractfile(member).read())
         members = {member.name.split("/", 1)[1] for member in package.getmembers() if "/" in member.name}
         for script in (
             "start-model.sh",
@@ -121,6 +144,12 @@ def test_release_payload_preserves_lifecycle_and_full_models(tmp_path, lite, leg
                 assert "./lib/tsfm/service/tdtsfm-server.py" in code.getnames()
         else:
             assert "lib/tsfm/service/tdtsfm-server.py" in members
+    version = subprocess.run(
+        [sys.executable, "-S", str(installed / "bin" / "taosanodectl.py"), "-V"],
+        cwd=tmp_path, capture_output=True, text=True,
+    )
+    assert version.returncode == 0, version.stderr
+    assert version.stdout.strip().endswith(f"(ver 3.4.2.0)\nCommit: {expected_commit}")
 
 
 def test_windows_payload_replaces_bundled_manifest_without_touching_user_resources(tmp_path, monkeypatch):

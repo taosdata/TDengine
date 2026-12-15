@@ -16,6 +16,7 @@
 
 import ast
 import io
+import json
 import shutil
 import subprocess
 import sys
@@ -35,8 +36,31 @@ def test_version_banner_uses_packaged_tdgpt_version(tmp_path):
 
     script_path = tmp_path / "bin" / "taosanodectl.py"
     assert get_version_banner(script_path) == (
-        "TDgpt - TDengine TSDB(c) Time-Series Data Analytics Platform (ver 9.8.7)"
+        "TDgpt - TDengine TSDB(c) Time-Series Data Analytics Platform (ver 9.8.7)\nCommit: unknown"
     )
+
+
+@pytest.mark.parametrize("metadata,expected", [
+    ({"commit": "a" * 40}, "a" * 40),
+    ({"commit": "B" * 64}, "b" * 64),
+    ({"commit": "wrong-sha"}, "unknown"),
+    ({"commit": None}, "unknown"),
+    ([], "unknown"),
+])
+def test_version_banner_reads_packaged_commit(tmp_path, metadata, expected):
+    analytics = tmp_path / "lib" / "taosanalytics"
+    analytics.mkdir(parents=True)
+    (analytics / "__init__.py").write_text('__version__ = "9.8.7"\n')
+    (analytics / "build-info.json").write_text(json.dumps(metadata))
+    assert get_version_banner(tmp_path / "bin" / "taosanodectl.py").endswith(f"Commit: {expected}")
+
+
+def test_version_banner_tolerates_corrupt_metadata(tmp_path):
+    analytics = tmp_path / "lib" / "taosanalytics"
+    analytics.mkdir(parents=True)
+    (analytics / "__init__.py").write_text('__version__ = "9.8.7"\n')
+    (analytics / "build-info.json").write_text("broken json")
+    assert get_version_banner(tmp_path / "bin" / "taosanodectl.py").endswith("Commit: unknown")
 
 
 @pytest.mark.parametrize("flag", ["-V", "--version"])

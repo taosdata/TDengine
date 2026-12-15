@@ -20,6 +20,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 MODULE_PATH = Path(__file__).with_name("win_release.py")
 SPEC = importlib.util.spec_from_file_location("tdgpt_win_release", MODULE_PATH)
 win_release = importlib.util.module_from_spec(SPEC)
@@ -27,7 +29,8 @@ assert SPEC.loader is not None
 SPEC.loader.exec_module(win_release)
 
 
-def test_windows_package_version_with_copyright_header(tmp_path, monkeypatch):
+@pytest.mark.parametrize("git_source", [False, True])
+def test_windows_package_version_with_copyright_header(tmp_path, monkeypatch, git_source):
     source_dir = tmp_path / "source"
     analytics = source_dir / "lib" / "taosanalytics"
     analytics.mkdir(parents=True)
@@ -37,6 +40,19 @@ def test_windows_package_version_with_copyright_header(tmp_path, monkeypatch):
         "raise RuntimeError('version lookup must not import analytics')\n",
         encoding="utf-8",
     )
+    (analytics / "build-info.json").write_text('{"commit":"' + "f" * 40 + '"}')
+    expected_commit = "unknown"
+    if git_source:
+        subprocess.run(["git", "init", str(source_dir)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(source_dir), "add", "."], check=True)
+        subprocess.run([
+            "git", "-C", str(source_dir), "-c", "user.name=Test",
+            "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+            "commit", "-m", "fixture",
+        ], check=True, capture_output=True)
+        expected_commit = subprocess.check_output(
+            ["git", "-C", str(source_dir), "rev-parse", "HEAD"], text=True
+        ).strip()
     install_dir = tmp_path / "Windows package"
     monkeypatch.setattr(win_release.install_info, "source_dir", str(source_dir))
     monkeypatch.setattr(win_release.install_info, "install_dir", str(install_dir))
@@ -57,6 +73,7 @@ def test_windows_package_version_with_copyright_header(tmp_path, monkeypatch):
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == (
             "TDgpt - TDengine TSDB(c) Time-Series Data Analytics Platform (ver 9.8.7)"
+            f"\nCommit: {expected_commit}"
         )
 
 
