@@ -343,7 +343,12 @@ static void *dmMonitorThreadFp(void *param) {
   setThreadName("dnode-monitor");
   taosSetCpuAffinity(THREAD_CAT_MANAGEMENT);
 
-  static int32_t TRIM_FREQ = 20;
+  /* Trim free heap back to the OS on every monitor tick (default 30s). Stream
+   * deployment and WAL catch-up create large transient allocations; trimming
+   * every 20 ticks (the old value) let the allocator hold peak RSS for up to
+   * 10 minutes. Trimming every tick is a deliberate CPU-for-RSS tradeoff; keep
+   * TRIM_FREQ=1 unless measurements show the trim itself is too expensive. */
+  static int32_t TRIM_FREQ = 1;
   int32_t        trimCount = 0;
 
   while (1) {

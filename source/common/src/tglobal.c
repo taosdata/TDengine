@@ -206,6 +206,9 @@ int32_t tsNumOfStreamTriggerThreads = 4;
 int32_t tsNumOfStreamRunnerThreads = 4;
 int32_t tsNumOfStreamRunnerDeploys = 3;
 int32_t tsNumOfStreamRunnerReplicas = 5;
+// Destroy executors of idle runner execution slots after this many seconds and rebuild them on
+// demand. 0 disables idle recycling. Set to 0 to keep every built executor until undeploy.
+int32_t tsStreamRunnerExecIdleTtlSec = 60;
 
 int32_t tsNumOfCompactThreads = 2;
 int32_t tsNumOfRetentionThreads = 1;
@@ -575,6 +578,8 @@ char    tsUdfdLdLibPath[512] = "";
 bool    tsDisableStream = false;
 int32_t tsStreamBufferSize = 0;       // MB
 int32_t tsStreamTriggerMaxPendingParams = 1 * 1024 * 1024;
+int32_t tsStreamTriggerMaxMetas = 32768;              // per realtime context; 0 = unlimited
+int32_t tsStreamTriggerMetaPoolIdleTtlMs = 10000;     // empty meta pool idle TTL before shrinking to min
 int64_t tsStreamBufferSizeBytes = 0;  // bytes
 bool    tsStreamPerfLogEnabled = false;
 bool    tsFilterScalarMode = false;
@@ -1241,6 +1246,7 @@ static int32_t taosAddServerCfg(SConfig *pCfg) {
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "numOfStreamRunnerThreads", tsNumOfStreamRunnerThreads, 4, INT32_MAX, CFG_SCOPE_SERVER, CFG_DYN_SERVER_LAZY, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "numOfStreamRunnerDeploys", tsNumOfStreamRunnerDeploys, 1, 64, CFG_SCOPE_SERVER, CFG_DYN_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "numOfStreamRunnerReplicas", tsNumOfStreamRunnerReplicas, 1, 1024, CFG_SCOPE_SERVER, CFG_DYN_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
+  TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamRunnerExecIdleTtlSec", tsStreamRunnerExecIdleTtlSec, 0, 86400, CFG_SCOPE_SERVER, CFG_DYN_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt64(pCfg, "rpcQueueMemoryAllowed", tsQueueMemoryAllowed, TSDB_MSG_MEMORY_BASELINE * RPC_MEMORY_USAGE_RATIO * 10L, INT64_MAX, CFG_SCOPE_SERVER, CFG_DYN_SERVER,CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "syncElectInterval", tsElectInterval, 10, 1000 * 60 * 24 * 2, CFG_SCOPE_SERVER, CFG_DYN_SERVER,CFG_CATEGORY_GLOBAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "syncHeartbeatInterval", tsHeartbeatInterval, 10, 1000 * 60 * 24 * 2, CFG_SCOPE_SERVER, CFG_DYN_SERVER,CFG_CATEGORY_GLOBAL, CFG_PRIV_SYSTEM));
@@ -1349,6 +1355,10 @@ static int32_t taosAddServerCfg(SConfig *pCfg) {
   TAOS_CHECK_RETURN(cfgAddBool(pCfg, "disableStream", tsDisableStream, CFG_SCOPE_SERVER, CFG_DYN_SERVER_LAZY,CFG_CATEGORY_LOCAL,CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamBufferSize", tsStreamBufferSize, 128, INT32_MAX, CFG_SCOPE_SERVER, CFG_DYN_SERVER, CFG_CATEGORY_LOCAL,CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamTriggerMaxPendingParams", tsStreamTriggerMaxPendingParams, 1, INT32_MAX,
+                               CFG_SCOPE_SERVER, CFG_DYN_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
+  TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamTriggerMaxMetas", tsStreamTriggerMaxMetas, 0, INT32_MAX, CFG_SCOPE_SERVER,
+                               CFG_DYN_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
+  TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamTriggerMetaPoolIdleTtlMs", tsStreamTriggerMetaPoolIdleTtlMs, 0, 3600000,
                                CFG_SCOPE_SERVER, CFG_DYN_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "ssEnabled", tsSsEnabled, 0, 2, CFG_SCOPE_SERVER, CFG_DYN_ENT_SERVER_LAZY,CFG_CATEGORY_GLOBAL, CFG_PRIV_SYSTEM));
   // [Security-Fix item264] ssAccessString carries S3 accessKeyId/secretAccessKey credentials for
@@ -2692,6 +2702,12 @@ static int32_t taosSetServerCfg(SConfig *pCfg) {
   uDebug("stream trigger pending parameter high watermark configured, streamTriggerMaxPendingParams:%d",
          tsStreamTriggerMaxPendingParams);
 
+  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "streamTriggerMaxMetas");
+  atomic_store_32(&tsStreamTriggerMaxMetas, pItem->i32);
+
+  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "streamTriggerMetaPoolIdleTtlMs");
+  atomic_store_32(&tsStreamTriggerMetaPoolIdleTtlMs, pItem->i32);
+
   TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "numOfMnodeStreamMgmtThreads");
   tsNumOfMnodeStreamMgmtThreads = pItem->i32;
 
@@ -2712,6 +2728,9 @@ static int32_t taosSetServerCfg(SConfig *pCfg) {
 
   TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "numOfStreamRunnerReplicas");
   atomic_store_32(&tsNumOfStreamRunnerReplicas, pItem->i32);
+
+  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "streamRunnerExecIdleTtlSec");
+  atomic_store_32(&tsStreamRunnerExecIdleTtlSec, pItem->i32);
 
   TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "filterScalarMode");
   tsFilterScalarMode = pItem->bval;
@@ -3578,6 +3597,8 @@ static int32_t taosCfgDynamicOptionsForServer(SConfig *pCfg, const char *name) {
     pAtomicVar = &tsNumOfStreamRunnerDeploys;
   } else if (strcasecmp(name, "numOfStreamRunnerReplicas") == 0) {
     pAtomicVar = &tsNumOfStreamRunnerReplicas;
+  } else if (strcasecmp(name, "streamRunnerExecIdleTtlSec") == 0) {
+    pAtomicVar = &tsStreamRunnerExecIdleTtlSec;
   } else if (strcasecmp(name, "charsetCacheSize") == 0) {
     pAtomicVar = &tsCharsetCacheSize;
   }
@@ -3720,6 +3741,20 @@ static int32_t taosCfgDynamicOptionsForServer(SConfig *pCfg, const char *name) {
     int32_t oldValue = tsStreamTriggerMaxPendingParams;
     tsStreamTriggerMaxPendingParams = pItem->i32;
     uInfo("%s set from %d to %d", name, oldValue, tsStreamTriggerMaxPendingParams);
+    goto _exit;
+  }
+
+  if (strcasecmp(name, "streamTriggerMaxMetas") == 0) {
+    int32_t oldValue = tsStreamTriggerMaxMetas;
+    atomic_store_32(&tsStreamTriggerMaxMetas, pItem->i32);
+    uInfo("%s set from %d to %d", name, oldValue, tsStreamTriggerMaxMetas);
+    goto _exit;
+  }
+
+  if (strcasecmp(name, "streamTriggerMetaPoolIdleTtlMs") == 0) {
+    int32_t oldValue = tsStreamTriggerMetaPoolIdleTtlMs;
+    atomic_store_32(&tsStreamTriggerMetaPoolIdleTtlMs, pItem->i32);
+    uInfo("%s set from %d to %d", name, oldValue, tsStreamTriggerMetaPoolIdleTtlMs);
     goto _exit;
   }
 

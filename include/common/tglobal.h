@@ -161,6 +161,7 @@ extern int32_t tsNumOfStreamTriggerThreads;
 extern int32_t tsNumOfStreamRunnerThreads;
 extern int32_t tsNumOfStreamRunnerDeploys;
 extern int32_t tsNumOfStreamRunnerReplicas;
+extern int32_t tsStreamRunnerExecIdleTtlSec;
 
 extern int32_t tsNumOfCompactThreads;
 extern int32_t tsNumOfRetentionThreads;
@@ -429,6 +430,12 @@ extern bool    tsUpdateCacheBatch;
 extern bool    tsDisableStream;
 extern int32_t tsStreamBufferSize;
 extern int32_t tsStreamTriggerMaxPendingParams;
+// Per realtime-context high watermark for pending WAL metas; 0 = unlimited. Lowering it bounds
+// the meta object pool capacity (read-ahead backpressure).
+extern int32_t tsStreamTriggerMaxMetas;
+// Idle TTL for an empty trigger meta pool: after this long with no pending metas, the pool is
+// shrunk directly to its minimum capacity. 0 disables the idle shrink.
+extern int32_t tsStreamTriggerMetaPoolIdleTtlMs;
 extern int64_t tsStreamBufferSizeBytes;
 extern bool    tsStreamPerfLogEnabled;
 extern bool    tsFilterScalarMode;
