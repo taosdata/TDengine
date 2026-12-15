@@ -19,6 +19,10 @@
 #include "streamSharedPlan.h"
 #include "tdTestSeam.h"
 #include <stdint.h>
+#ifdef LINUX
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include <tdef.h>
 #include "osMemPool.h"
 #include "osMemory.h"
@@ -2083,6 +2087,53 @@ void streamVTableInfoCacheDestroy(SStreamVTableInfoCache *pCache) {
   pCache->uidSlice    = NULL;
   pCache->sliceCursor = 0;
   pCache->valid       = false;
+}
+
+bool stDiscardUnusedBufferPagesEx(void *ptr, size_t size, size_t *pResidentBytes) {
+  if (pResidentBytes != NULL) *pResidentBytes = 0;
+#if defined(LINUX) && defined(MADV_DONTNEED)
+  long pageSize = sysconf(_SC_PAGESIZE);
+  if (ptr == NULL || pageSize <= 0 || size < (size_t)pageSize) return true;
+  size_t page = (size_t)pageSize;
+  size_t leading = (page - (uintptr_t)ptr % page) % page;
+  if (leading >= size) return true;
+  unsigned char *start = (unsigned char *)ptr + leading;
+  size_t pages = (size - leading) / page;
+  if (pages == 0) return true;
+  if (pResidentBytes == NULL) {
+    return madvise(start, pages * page, MADV_DONTNEED) == 0;
+  }
+  size_t resident = 0;
+  bool allOk = true;
+  unsigned char states[128];
+  // Exclude partial pages shared with the allocator or other allocations.
+  while (pages > 0) {
+    size_t count = pages < sizeof(states) ? pages : sizeof(states);
+    size_t length = count * page;
+    bool haveMincore = (mincore(start, length, states) == 0);
+    if (madvise(start, length, MADV_DONTNEED) == 0) {
+      if (haveMincore) {
+        for (size_t i = 0; i < count; ++i) resident += (states[i] & 1) != 0;
+      }
+    } else {
+      allOk = false;
+    }
+    start += length;
+    pages -= count;
+  }
+  *pResidentBytes = resident * page;
+  return allOk;
+#else
+  (void)ptr;
+  (void)size;
+  return true;
+#endif
+}
+
+size_t stDiscardUnusedBufferPages(void *ptr, size_t size) {
+  size_t resident = 0;
+  (void)stDiscardUnusedBufferPagesEx(ptr, size, &resident);
+  return resident;
 }
 
 static void releaseStreamReaderInfo(void* p) {

@@ -1850,3 +1850,86 @@ TEST(StreamResultAdmission, RechecksEveryReceivedPayloadAndPreservesTheSubmitter
   EXPECT_EQ(4, transport.calls);
   EXPECT_EQ(2, transport.queued);
 }
+
+#ifdef LINUX
+#include <sys/mman.h>
+#endif
+
+extern "C" size_t vnodeStreamTestDiscardIdleWalMeta(SStreamTriggerReaderInfo* reader, const SSDataBlock* block,
+                                                    int32_t code, int64_t nowUs);
+
+TEST(VnodeStreamIdleWalMetaTest, DiscardsAfterIdleAndHandlesRecoveryPaginationRetry) {
+  SStreamTask task = {};
+  SStreamTriggerReaderInfo reader = {};
+  reader.pTask = &task;
+  SSDataBlock* block = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, createDataBlock(&block));
+  SColumnInfoData col = {};
+  col.info.type = TSDB_DATA_TYPE_BIGINT;
+  col.info.bytes = sizeof(int64_t);
+  col.info.colId = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataAppendColInfo(block, &col));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataEnsureCapacity(block, 32768));
+  auto* colData = static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 0));
+  ASSERT_NE(nullptr, colData);
+  memset(colData->pData, 0x5a, 32768 * sizeof(int64_t));
+  block->info.rows = 0;
+
+  // Before 60s idle: armed but not discarded
+  EXPECT_EQ(0U, vnodeStreamTestDiscardIdleWalMeta(&reader, block, TSDB_CODE_STREAM_NO_DATA, 1000000));
+  EXPECT_EQ(1000000, reader.idleWalMetaSinceUs);
+  EXPECT_EQ(0U, vnodeStreamTestDiscardIdleWalMeta(&reader, block, TSDB_CODE_STREAM_NO_DATA, 60000000));
+
+  // Retry / non-NO_DATA error resets timer and prevents discard
+  EXPECT_EQ(0U, vnodeStreamTestDiscardIdleWalMeta(&reader, block, TSDB_CODE_RPC_NETWORK_UNAVAIL, 65000000));
+  EXPECT_EQ(0, reader.idleWalMetaSinceUs);
+
+  // Pagination / refresh cursor blocks discard
+  int dummyCursor = 0;
+  reader.groupColRefreshCursor = reinterpret_cast<SMCtbCursor*>(&dummyCursor);
+  EXPECT_EQ(0U, vnodeStreamTestDiscardIdleWalMeta(&reader, block, TSDB_CODE_STREAM_NO_DATA, 70000000));
+  EXPECT_EQ(0, reader.idleWalMetaSinceUs);
+  reader.groupColRefreshCursor = nullptr;
+
+  reader.groupColRefreshRestart = true;
+  EXPECT_EQ(0U, vnodeStreamTestDiscardIdleWalMeta(&reader, block, TSDB_CODE_STREAM_NO_DATA, 75000000));
+  EXPECT_EQ(0, reader.idleWalMetaSinceUs);
+  reader.groupColRefreshRestart = false;
+
+  reader.pendingGroupColRefresh = taosArrayInit(1, sizeof(int64_t));
+  ASSERT_NE(nullptr, reader.pendingGroupColRefresh);
+  int64_t gid = 7;
+  ASSERT_NE(nullptr, taosArrayPush(reader.pendingGroupColRefresh, &gid));
+  EXPECT_EQ(0U, vnodeStreamTestDiscardIdleWalMeta(&reader, block, TSDB_CODE_STREAM_NO_DATA, 80000000));
+  EXPECT_EQ(0, reader.idleWalMetaSinceUs);
+  taosArrayDestroy(reader.pendingGroupColRefresh);
+  reader.pendingGroupColRefresh = nullptr;
+
+  // 60s continuous empty NO_DATA -> discards resident pages once and sets sentinel -1
+  EXPECT_EQ(0U, vnodeStreamTestDiscardIdleWalMeta(&reader, block, TSDB_CODE_STREAM_NO_DATA, 100000000));
+  size_t discarded1 = vnodeStreamTestDiscardIdleWalMeta(&reader, block, TSDB_CODE_STREAM_NO_DATA, 161000000);
+#if defined(LINUX) && defined(MADV_DONTNEED)
+  EXPECT_GT(discarded1, 0U);
+#else
+  EXPECT_EQ(0U, discarded1);
+#endif
+  EXPECT_EQ(-1, reader.idleWalMetaSinceUs);
+  EXPECT_EQ(0U, vnodeStreamTestDiscardIdleWalMeta(&reader, block, TSDB_CODE_STREAM_NO_DATA, 230000000));
+
+  // Data recovery: non-empty batch repopulates buffer and resets timer so a later idle cycle discards again
+  memset(colData->pData, 0x3c, 32768 * sizeof(int64_t));
+  block->info.rows = 12;
+  EXPECT_EQ(0U, vnodeStreamTestDiscardIdleWalMeta(&reader, block, TSDB_CODE_SUCCESS, 240000000));
+  EXPECT_EQ(0, reader.idleWalMetaSinceUs);
+  block->info.rows = 0;
+  EXPECT_EQ(0U, vnodeStreamTestDiscardIdleWalMeta(&reader, block, TSDB_CODE_STREAM_NO_DATA, 250000000));
+  size_t discarded2 = vnodeStreamTestDiscardIdleWalMeta(&reader, block, TSDB_CODE_STREAM_NO_DATA, 311000000);
+#if defined(LINUX) && defined(MADV_DONTNEED)
+  EXPECT_GT(discarded2, 0U);
+#else
+  EXPECT_EQ(0U, discarded2);
+#endif
+  EXPECT_EQ(-1, reader.idleWalMetaSinceUs);
+
+  blockDataDestroy(block);
+}

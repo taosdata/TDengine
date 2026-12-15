@@ -429,6 +429,8 @@ static void clearWalMetaRspCache(SStreamTriggerReaderInfo* pReader) {
 static int32_t sendTimeAlignWalRsp(SRpcMsg* msg, SStreamTriggerReaderInfo* reader, const SSTriggerPullRequest* req,
                                    void* buf, size_t size, int32_t code, SStreamReaderResponseStats* stats);
 
+static void discardIdleReaderWalMeta(SStreamTriggerReaderInfo* reader, const SSDataBlock* block, int32_t code);
+
 static int32_t replayWalMetaRspCache(SRpcMsg* pMsg, SStreamTriggerReaderInfo* pReader,
                                      const SSTriggerPullRequest* pReq, uint64_t requestId,
                                      SStreamReaderResponseStats* pRspStats, bool* pReplayed) {
@@ -444,12 +446,14 @@ static int32_t replayWalMetaRspCache(SRpcMsg* pMsg, SStreamTriggerReaderInfo* pR
   if (buf == NULL) {
     int32_t code = terrno;
     sendTriggerPullRsp(pMsg, pReader, NULL, 0, code, pRspStats);
+    discardIdleReaderWalMeta(pReader, pReader->metaBlock, code);
     *pReplayed = true;
     return code;
   }
   memcpy(buf, pReader->walMetaRspCache, pReader->walMetaRspCacheLen);
   int32_t code = sendTimeAlignWalRsp(pMsg, pReader, pReq, buf, pReader->walMetaRspCacheLen,
                                      pReader->walMetaRspCacheCode, pRspStats);
+  discardIdleReaderWalMeta(pReader, pReader->metaBlock, code);
   *pReplayed = true;
   return code == TSDB_CODE_STREAM_NO_DATA ? TSDB_CODE_SUCCESS : code;
 }
@@ -7524,6 +7528,55 @@ end:
   return code;
 }
 
+static size_t discardIdleReaderWalMetaAt(SStreamTriggerReaderInfo* reader,
+                                         const SSDataBlock* block, int32_t code,
+                                         int64_t now) {
+  if (reader == NULL || block == NULL || block->info.rows != 0 ||
+      code != TSDB_CODE_STREAM_NO_DATA || reader->groupColRefreshCursor != NULL ||
+      reader->groupColRefreshRestart ||
+      taosArrayGetSize(reader->pendingGroupColRefresh) != 0) {
+    if (reader != NULL) reader->idleWalMetaSinceUs = 0;
+    return 0;
+  }
+  int64_t* since = &reader->idleWalMetaSinceUs;
+  if (*since < 0) return 0;
+  if (*since == 0 || now < *since) *since = now;
+  if (now - *since < 60 * MICROSECOND_PER_SECOND) return 0;
+
+  size_t bytes = 0;
+  bool   allOk = true;
+  size_t columns = taosArrayGetSize(block->pDataBlock);
+  for (size_t i = 0; i < columns; ++i) {
+    const SColumnInfoData* col = taosArrayGet(block->pDataBlock, i);
+    if (col == NULL || col->reassigned || IS_VAR_DATA_TYPE(col->info.type)) continue;
+    size_t size = (size_t)block->info.capacity * col->info.bytes;
+    size_t discarded = 0;
+    if (!stDiscardUnusedBufferPagesEx(col->pData, size, &discarded)) {
+      allOk = false;
+    }
+    bytes += discarded;
+  }
+  *since = allOk ? -1 : now;
+  if (bytes > 0) {
+    void* pTask = reader->pTask;
+    ST_TASK_ILOG("discarded Reader WAL meta resident bytes, bytes:%zu", bytes);
+  }
+  return bytes;
+}
+
+static void discardIdleReaderWalMeta(SStreamTriggerReaderInfo* reader,
+                                     const SSDataBlock* block, int32_t code) {
+  (void)discardIdleReaderWalMetaAt(reader, block, code, streamTaskGetMonotonicUs());
+}
+
+#ifdef BUILD_TEST
+size_t vnodeStreamTestDiscardIdleWalMeta(SStreamTriggerReaderInfo* reader,
+                                         const SSDataBlock* block, int32_t code,
+                                         int64_t nowUs) {
+  return discardIdleReaderWalMetaAt(reader, block, code, nowUs);
+}
+#endif
+
 static int32_t vnodeProcessStreamWalMetaNewReq(SVnode* pVnode, SRpcMsg* pMsg, SSTriggerPullRequestUnion* req,
                                                SStreamTriggerReaderInfo*   sStreamReaderInfo,
                                                SStreamReaderResponseStats* pRspStats) {
@@ -7651,6 +7704,7 @@ end:
     sStreamReaderInfo->groupColRefreshRestart = true;
   }
   code = sendTimeAlignWalRsp(pMsg, sStreamReaderInfo, &req->base, buf, size, code, pRspStats);
+  discardIdleReaderWalMeta(sStreamReaderInfo, resultRsp.metaBlock, code);
   if (code == TSDB_CODE_STREAM_NO_DATA){
     code = 0;
   }
@@ -7810,6 +7864,7 @@ end:
     sStreamReaderInfo->groupColRefreshRestart = true;
   }
   code = sendTimeAlignWalRsp(pMsg, sStreamReaderInfo, &req->base, buf, size, code, pRspStats);
+  discardIdleReaderWalMeta(sStreamReaderInfo, resultRsp.metaBlock, code);
   if (code == TSDB_CODE_STREAM_NO_DATA){
     code = 0;
   }
@@ -9235,8 +9290,21 @@ int32_t vnodeProcessStreamReaderMsg(SVnode* pVnode, SRpcMsg* pMsg, SQueueInfo *p
         STREAM_CHECK_RET_GOTO(vnodeProcessStreamOTableInfoReq(pVnode, pMsg, &req, sStreamReaderInfo, &rspStats));
         break;
       case STRIGGER_PULL_WAL_META_NEW:
-        STREAM_CHECK_RET_GOTO(vnodeProcessStreamWalMetaNewReq(pVnode, pMsg, &req, sStreamReaderInfo, &rspStats));
+      case STRIGGER_PULL_WAL_META_DATA_NEW: {
+        // The response buffer and retry cache own their serialized bytes.
+        taosWWaitLockLatch(&sStreamReaderInfo->walMetaBlockLock);
+        if (req.base.type == STRIGGER_PULL_WAL_META_NEW) {
+          code = vnodeProcessStreamWalMetaNewReq(pVnode, pMsg, &req,
+                                                 sStreamReaderInfo, &rspStats);
+        } else {
+          code = vnodeProcessStreamWalMetaDataNewReq(pVnode, pMsg, &req,
+                                                     sStreamReaderInfo,
+                                                     &rspStats);
+        }
+        taosWUnLockLatch(&sStreamReaderInfo->walMetaBlockLock);
+        STREAM_CHECK_RET_GOTO(code);
         break;
+      }
       case STRIGGER_PULL_TIME_ALIGN_WAL_CHECK:
         STREAM_CHECK_RET_GOTO(vnodeCheckTimeAlignWal(pVnode, sStreamReaderInfo, pMsg, &req.walCheckReq, &rspStats));
         break;
@@ -9246,9 +9314,6 @@ int32_t vnodeProcessStreamReaderMsg(SVnode* pVnode, SRpcMsg* pMsg, SQueueInfo *p
         break;
       case STRIGGER_PULL_WAL_DATA_NEW:
         STREAM_CHECK_RET_GOTO(vnodeProcessStreamWalDataNewReq(pVnode, pMsg, &req, sStreamReaderInfo, &rspStats));
-        break;
-      case STRIGGER_PULL_WAL_META_DATA_NEW:
-        STREAM_CHECK_RET_GOTO(vnodeProcessStreamWalMetaDataNewReq(pVnode, pMsg, &req, sStreamReaderInfo, &rspStats));
         break;
       case STRIGGER_PULL_WAL_CALC_DATA_NEW:
         STREAM_CHECK_RET_GOTO(vnodeProcessStreamWalCalcDataNewReq(pVnode, pMsg, &req, sStreamReaderInfo, &rspStats));
@@ -9263,6 +9328,12 @@ int32_t vnodeProcessStreamReaderMsg(SVnode* pVnode, SRpcMsg* pMsg, SQueueInfo *p
     STREAM_CHECK_RET_GOTO(TSDB_CODE_APP_ERROR);
   }
 end:
+  if (!sendRsp && code != 0 && sStreamReaderInfo != NULL &&
+      (req.base.type == STRIGGER_PULL_WAL_META_NEW || req.base.type == STRIGGER_PULL_WAL_META_DATA_NEW)) {
+    taosWWaitLockLatch(&sStreamReaderInfo->walMetaBlockLock);
+    discardIdleReaderWalMeta(sStreamReaderInfo, sStreamReaderInfo->metaBlock, code);
+    taosWUnLockLatch(&sStreamReaderInfo->walMetaBlockLock);
+  }
   tDestroySTriggerPullRequest(&req);
   STREAM_PRINT_LOG_END(code, lino);
   if (!sendRsp) {

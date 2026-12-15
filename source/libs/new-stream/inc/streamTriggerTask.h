@@ -588,6 +588,7 @@ typedef struct SSTriggerWalProgress {
   SSDataBlock              *pCalcBlock;
   int32_t                   pendingPulls;    // in-flight pull counter for this WAL reader
   ESTriggerPullType         pullType;         // in-flight pull type for diagnostics
+  int64_t                   versionsIdleSinceMonoUs;
 } SSTriggerWalProgress;
 
 typedef enum ESTriggerReaderWatermarkState {
@@ -1088,6 +1089,9 @@ struct SSTriggerRealtimeContext {
   TD_DLIST(SSTriggerRealtimeGroup) groupsWithAlignedWork;  // groups following a corrected window chain
   int32_t calcGroupValueMisses;   // While nonzero, the current calculation still needs its partition values.
   int64_t calcGroupValueWakeId;   // Identifies the delayed retry of the original Reader.
+  int64_t lastVersionsCheckMonoUs;
+  int64_t lastWalBlockCheckMonoUs;
+  int64_t walBlockIdleSinceMonoUs;
 };
 
 typedef struct SSTriggerTsdbProgress {
@@ -1643,6 +1647,8 @@ int32_t     stTriggerTaskGetExtRefBindingsForGid(SSTriggerExtOrigTableRef *pRef,
 
 #if defined(BUILD_TEST)
 void stTriggerTestSetClock(const int64_t *wallNs, const int64_t *monoNs);
+void stTriggerTestShrinkWalVersions(SSTriggerRealtimeContext *ctx,
+                                    int64_t nowMonoUs);
 void stTriggerTestSetShadowCalloc(void *(*allocate)(int64_t, int64_t));
 void stTriggerTestPeriodPendingStats(SSTriggerRealtimeContext *pContext, int32_t *pCycles, int64_t *pGroups);
 const SArray *stTriggerTestStateOrigins(const SSTriggerStateTrueForRuntime *pRuntime);
@@ -1668,6 +1674,9 @@ bool stTriggerTestExtRegistryBindingsEqual(const SSTriggerExtOrigTableRef *pLeft
 int32_t stTriggerTestProcWalMeta(SSTriggerRealtimeContext *pContext, SSTriggerWalProgress *pProgress,
                                  int64_t nowNs);
 int32_t stTriggerTestTryPublishDirtyBindings(SSTriggerRealtimeContext *ctx);
+void stTriggerTestShrinkWalBlocks(SSTriggerRealtimeContext *ctx, int64_t nowMonoUs);
+bool stTriggerTestShouldResetWalBlockBeforePull(const SSDataBlock *pBlock, int64_t *pAllocBytes);
+int32_t stTriggerTestResetWalBlock(SSDataBlock **ppBlock, size_t *pDiscardedBytes);
 #endif
 
 #ifdef __cplusplus
