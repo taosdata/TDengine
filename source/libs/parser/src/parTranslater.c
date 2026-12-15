@@ -36366,8 +36366,8 @@ static int32_t buildTriggerWindowForCreateStream(SNode* pInt, SNode** pOutput) {
   int32_t              code = TSDB_CODE_SUCCESS;
 
   PAR_ERR_JRET(nodesMakeNode(QUERY_NODE_INTERVAL_WINDOW, (SNode**)&pInterval));
+  // TSMA uses the interval as its implicit slide, including calendar windows.
   PAR_ERR_JRET(nodesCloneNode(pInt, &pInterval->pInterval));
-  PAR_ERR_JRET(nodesCloneNode(pInt, &pInterval->pSliding));
   PAR_ERR_JRET(nodesMakeNode(QUERY_NODE_COLUMN, (SNode**)&pInterval->pCol));
 
   ((SColumnNode*)pInterval->pCol)->colId = PRIMARYKEY_TIMESTAMP_COL_ID;
