@@ -32,6 +32,7 @@ class TestPrimaryTsBase2:
         Since: xxx
 
         Labels: common,ci,integration,functional
+
         Jira: xxx
 
         Catalog:

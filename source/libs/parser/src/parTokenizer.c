@@ -392,6 +392,7 @@ static SKeyword keywordTable[] = {
     {"TTL",                  TK_TTL},
     {"UNION",                TK_UNION},
     {"UNBOUNDED",            TK_UNBOUNDED},
+    {"UNDRAIN",              TK_UNDRAIN},
     {"UNKNOWN",              TK_UNKNOWN},
     {"UNLIMITED",            TK_UNLIMITED},
     {"UNLOCK",               TK_UNLOCK},

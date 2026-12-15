@@ -5,7 +5,7 @@ description: "Technical Reference"
 sidebar_label: Technical Reference
 ---
 
-# Technical Reference {#技术参考}
+# Technical Reference {#technical-reference}
 
 :::info
 

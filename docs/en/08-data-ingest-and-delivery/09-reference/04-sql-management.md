@@ -5,7 +5,7 @@ description: "SQL Management"
 sidebar_label: Management Statements
 ---
 
-# SQL Management {#sql-管理}
+# SQL Management {#sql-management}
 
 Common Xnode query statements, change statements, and starting points for read-only inspections are listed by task. Successful SQL execution means only that the management request was processed, not that data has caught up.
 
@@ -13,7 +13,7 @@ Where to operate: taosExplorer **Data Browser** or the taos CLI. The management 
 
 For complete syntax, output, and permission requirements, the authoritative reference is [Data Ingestion Xnode SQL](../../05-tdengine-sql/08-cluster-management/02-xnode.md).
 
-## 1. Find Statements by Task {#按任务查语句}
+## 1. Find Statements by Task {#find-statements-by-task}
 
 | Task | Statement family or query | Read first |
 | --- | --- | --- |
@@ -26,7 +26,7 @@ For complete syntax, output, and permission requirements, the authoritative refe
 | Restart the management daemon | `RESTART XNODE` | Requires `NODE ALTER`; does not restart remote taosX |
 | View licenses | `SHOW GRANTS`, `SHOW GRANTS FULL` | [Licensing and Versions](../07-deployment-and-security/07-license-and-version.md) |
 
-## 2. Starting Point for Read-Only Inspections {#只读巡检起点}
+## 2. Starting Point for Read-Only Inspections {#starting-point-for-read-only-inspections}
 
 Run in taosExplorer **Data Browser** or the taos CLI:
 
@@ -40,7 +40,7 @@ SHOW XNODE AGENTS;
 
 Record object IDs, status, execution nodes, and complete reasons, not just row counts. If no rows are returned, check the cluster and permissions before concluding that tasks are missing. While a task is running, still check data using the target database, actual table names, and a fixed time window.
 
-## 3. Permissions and Change Boundaries {#权限与变更边界}
+## 3. Permissions and Change Boundaries {#permissions-and-change-boundaries}
 
 Viewing, node management, task management, and business database writes require different privileges. For authorization requirements, see [Full-Chain Authentication](../../11-security-guide/01-full-trace-auth.md). Verify with the actual service identity; do not elevate every identity to administrator just to run a read-only statement.
 

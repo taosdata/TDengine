@@ -837,6 +837,7 @@ class TestTxnConsumerDataCorrectness:
 
         Since: v3.3.6.0
         Labels: common,ci
+
         Jira: TD-XXXXX
         """
         # Part A: TMQ

@@ -628,9 +628,10 @@ description: 保留关键字列表
 | **关键字**   | **说明** |
 | ----------- | --- |
 | `UNBOUNDED` | `v3.4.2.0`+ |
+| `UNDRAIN`   | `v3.4.4.6`+ |
 | `UNION`     | |
-| `UNLIMITED` | |
 | `UNKNOWN`   | `v3.5.0.0`+ |
+| `UNLIMITED` | |
 | `UNLOCK`    | |
 | `UNSAFE`    | |
 | `UNSIGNED`  | |

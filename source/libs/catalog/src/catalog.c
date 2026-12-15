@@ -2591,8 +2591,12 @@ int32_t catalogSyncGetExtSourceInfo(SCatalog* pCtg, SRequestConnInfo* pConn, con
   SGetExtSourceRsp rsp = {0};
   code = ctgGetExtSourceFromMnode(pCtg, pConn, sourceName, &rsp, NULL);
   if (TSDB_CODE_SUCCESS != code) {
-    ctgError("catalogSyncGetExtSourceInfo: sync fetch from mnode failed for source '%s', error:%s",
-             sourceName, tstrerror(code));
+    if (TSDB_CODE_EXT_SOURCE_NOT_FOUND == code) {
+      ctgDebug("catalogSyncGetExtSourceInfo: source '%s' not found", sourceName);
+    } else {
+      ctgError("catalogSyncGetExtSourceInfo: sync fetch from mnode failed for source '%s', error:%s",
+               sourceName, tstrerror(code));
+    }
     CTG_API_LEAVE(code);
   }
 

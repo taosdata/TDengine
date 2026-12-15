@@ -3781,6 +3781,50 @@ _return:
   return code;
 }
 
+/*
+ * Wait for a virtual-table scan response with a bounded, cancellable wait.
+ *
+ * The async response callback (mnode use-db / vnode tag-cond) posts
+ * vtbScan.ready on every path, but when the node is busy with a deployment or
+ * undeploy burst the response may never arrive. A plain tsem_wait() then pins
+ * this executor worker forever; on the snode runner queue, sixteen such waits
+ * occupy every running slot, park the remaining workers in the query worker
+ * pool, and stop the queue from serving any stream calc request at all.
+ *
+ * Poll in short slices so a killed task aborts promptly (stream stop/reset must
+ * not be held hostage by a missing metadata response), and fail after a hard
+ * bound so a lost response cannot leak a worker for the process lifetime.
+ */
+static int32_t vtbScanWaitReady(SOperatorInfo* pOperator, SVtbScanDynCtrlInfo* pVtbScan) {
+  SExecTaskInfo* pTaskInfo = pOperator->pTaskInfo;
+  const int64_t  sliceMs = 100;
+  const int64_t  maxWaitMs = 120000;
+  int64_t        waitedMs = 0;
+
+  while (1) {
+    if (isTaskKilled(pTaskInfo)) {
+      return pTaskInfo->code;
+    }
+
+    int32_t code = tsem_timewait(&pVtbScan->ready, sliceMs);
+    if (code == TSDB_CODE_SUCCESS) {
+      return TSDB_CODE_SUCCESS;
+    }
+    if (code != TSDB_CODE_TIMEOUT_ERROR) {
+      return code;
+    }
+
+    waitedMs += sliceMs;
+    if (waitedMs >= maxWaitMs) {
+      qError("%s wait for vtb scan response timed out after %" PRId64 "ms", __func__, waitedMs);
+      if (pTaskInfo->code == TSDB_CODE_SUCCESS) {
+        pTaskInfo->code = TSDB_CODE_TIMEOUT_ERROR;
+      }
+      return TSDB_CODE_TIMEOUT_ERROR;
+    }
+  }
+}
+
 static int32_t buildDbVgInfoMap(SOperatorInfo* pOperator, SMsgCb* pMsgCb, SName* name, SExecTaskInfo* pTaskInfo, SUseDbOutput* output) {
   int32_t                    code = TSDB_CODE_SUCCESS;
   int32_t                    lino = 0;
@@ -3818,10 +3862,22 @@ static int32_t buildDbVgInfoMap(SOperatorInfo* pOperator, SMsgCb* pMsgCb, SName*
   // fetchVtbCondGroup.
   buf1 = NULL;
 
-  code = asyncSendMsgToServer(pMsgCb->clientRpc, &pScanResInfo->vtbScan.epSet, NULL, pMsgSendInfo);
+  // TDMT_MND_GET_DB_INFO is a management-plane request and must follow the
+  // current mnode. The endpoint stored in the physical plan is a snapshot from
+  // plan creation and can be stale after the mnode moves (or when a plan is
+  // imported from another deployment); the same accessor is already used by
+  // dataInserter/virtualtag for this request. Fall back to the plan endpoint
+  // only when the executor context is unavailable.
+  SEpSet mnodeEpSet = pScanResInfo->vtbScan.epSet;
+  SEpSet currentEpSet = {0};
+  if (getCurrentMnodeEpset(&currentEpSet) == TSDB_CODE_SUCCESS && currentEpSet.numOfEps > 0) {
+    mnodeEpSet = currentEpSet;
+  }
+
+  code = asyncSendMsgToServer(pMsgCb->clientRpc, &mnodeEpSet, NULL, pMsgSendInfo);
   QUERY_CHECK_CODE(code, lino, _return);
 
-  code = tsem_wait(&pScanResInfo->vtbScan.ready);
+  code = vtbScanWaitReady(pOperator, &pScanResInfo->vtbScan);
   QUERY_CHECK_CODE(code, lino, _return);
 
   // dynProcessUseDbRsp posts on failure as well: an error rsp (mnode busy,
@@ -5482,7 +5538,7 @@ static int32_t fetchVtbCondGroup(SOperatorInfo* pOperator, const SDynLeafVtbKey*
 
   code = asyncSendMsgToServer(pVtbScan->pMsgCb->clientRpc, &epSet, NULL, pMsgSendInfo);
   QUERY_CHECK_CODE(code, line, _return);
-  code = tsem_wait(&pVtbScan->ready);
+  code = vtbScanWaitReady(pOperator, pVtbScan);
   QUERY_CHECK_CODE(code, line, _return);
   if (pTaskInfo->code != TSDB_CODE_SUCCESS) {
     QUERY_CHECK_CODE(code = pTaskInfo->code, line, _return);

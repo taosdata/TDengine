@@ -19,7 +19,7 @@ PI backfill reads archived events in a specified range. PI real-time tasks recei
 
 :::
 
-## 1. Prerequisites {#前置条件}
+## 1. Prerequisites {#prerequisites}
 
 PI reads must run on a Windows host. Deploy taosX directly on that host, or connect a Windows taosX-Agent to taosX on Linux or Windows. Installing AF SDK locally on Linux cannot replace the Windows collection path.
 
@@ -46,7 +46,7 @@ Test-NetConnection -ComputerName $afHost -Port 5457
 
 Expect `TcpTestSucceeded` to be `True`. If it fails, check DNS, routing, and firewalls. Even after it succeeds, verify Windows authentication and PI permissions.
 
-### 1.1 Configure Windows authentication and PI permissions {#配置-windows-认证和-pi-权限}
+### 1.1 Configure Windows authentication and PI permissions {#configure-windows-authentication-and-pi-permissions}
 
 | Connection fields | Identity used | Required action |
 | --- | --- | --- |
@@ -76,11 +76,11 @@ Have a TDengine TSDB administrator with the required permissions create a separa
 CREATE DATABASE pi_demo PRECISION 'ms';
 ```
 
-## 2. Complete single-Point ingestion {#完成单点接入闭环}
+## 2. Complete single-Point ingestion {#complete-single-point-ingestion}
 
 The model CSV describes the mapping from source objects to target database tables. Data Archive Only uses a single-column model, with one child table per Point. AF multi-column models organize attribute columns by element. See [PI model configuration files](03-models.md).
 
-### 2.1 Filter and download the model {#筛选并下载模型}
+### 2.1 Filter and download the model {#filter-and-download-the-model}
 
 1. Select the single-column model, limit **Dataset Filter** to the approved test Point, and click **Download Default Configuration**. Do not download the entire Point list directly.
 2. Check the CSV with a UTF-8 text editor. Retain the supertable definition and corresponding Point mapping, and prevent spreadsheet software from converting Point names, dates, or long IDs.
@@ -90,7 +90,7 @@ The image selects single-column mode and shows a single-Point filter using `poin
 
 ![PI single-column mode with a point filter for one Point and model download/upload](../../../assets/pi-4-v34312.webp)
 
-### 2.2 Review the single-Point model {#审核单点模型}
+### 2.2 Review the single-Point model {#review-the-single-point-model}
 
 This example requires an actual, readable numeric Point named `pi_test_point`. If the name differs, replace the last row. Adjust the data type to match the source Point:
 
@@ -112,7 +112,7 @@ pi_test_point,POINT,pi_numeric
 
 For AF multi-column mode, also check attribute value columns, status columns, and actual element IDs. A model with `Template` may initialize all instances of the template. Filter match counts do not represent the production collection scope. Before submission, verify the scope as described in [Multi-column templates and collection scope](02-filters.md#pi-multicolumn-scope).
 
-### 2.3 Backfill one minute of archived data {#回填一分钟存档}
+### 2.3 Backfill one minute of archived data {#backfill-one-minute-of-archived-data}
 
 1. In the **PI backfill** task already created, select `pi_demo`, the collection host, and the reviewed single-Point model.
 2. Enter the full start and end times of a one-minute window. Confirm that source archived events exist in this period, and record the page's time zone.
@@ -133,7 +133,7 @@ ORDER BY ts;
 
 Compare source archived event times, values, and status individually. Do not treat interpolated samples as original archived events. For the complete single-Point procedure, see [Backfill a historical range from PI](../../../02-quick-start/03-pi-backfill.md).
 
-### 2.4 Verify new real-time values {#验证实时新值}
+### 2.4 Verify new real-time values {#verify-new-real-time-values}
 
 1. Create a **PI** task with the same connection and model, keeping the target within the separate test scope.
 2. Set **Restart Compensation Time** explicitly. Its initial value on a new form is `0` minutes. Set it explicitly if compensation is required; it is not unlimited historical backfill.
@@ -148,11 +148,11 @@ Compare source archived event times, values, and status individually. Do not tre
 
 Some maintenance switches shown on the page may initially be enabled. Check their actual values individually. The form values of `info` for log level, `1000` for batch size, and `1` second for batch delay can be used for initial small-scope verification. For direct DSN defaults, units, and precedence, see [PI connection and runtime parameters](../../../09-reference/03-dsn-and-parameters.md#pi-runtime-options). For the conditions and deletion risks of maintenance options, see [PI historical backfill and real-time continuation](04-history-and-realtime.md).
 
-## 3. Verification {#验收}
+## 3. Verification {#verification}
 
 Compare source and target using the same source object, time zone, and window, and check quality status as well. For multi-column models, also compare by element, attribute, and event time. An unchanged attribute is not equivalent to a source null value.
 
-## 4. Troubleshooting {#故障排查}
+## 4. Troubleshooting {#troubleshooting}
 
 | Symptom | Check |
 | --- | --- |
@@ -163,11 +163,11 @@ Compare source and target using the same source object, time zone, and window, a
 
 For other task, write, and runtime problems, see [Troubleshooting by symptom](../../../08-operations/06-troubleshooting.md).
 
-## 5. Stopping, recovery, and limitations {#停止恢复与限制}
+## 5. Stopping, recovery, and limitations {#stopping-recovery-and-limitations}
 
 After stopping the original task, retain the CSV, identity configuration, progress, and files on the execution host. Check the failure window after recovery. Use bounded backfill for history outside the finite compensation range. Changing Xnodes does not automatically transfer the original task state. When historical and real-time ranges overlap, also check the boundaries and update results. See [PI task maintenance and recovery](05-maintenance.md) for procedures, and [PI historical backfill and WinCC real-time collection](../../08-scenarios/01-pi-wincc.md) for PI and WinCC continuation.
 
-## 6. Topic navigation {#专题导航}
+## 6. Topic navigation {#topic-navigation}
 
 Complete production ingestion in this order:
 

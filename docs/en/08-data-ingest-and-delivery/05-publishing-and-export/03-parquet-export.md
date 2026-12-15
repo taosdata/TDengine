@@ -8,7 +8,7 @@ sidebar_label: Parquet Export
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-# Export Parquet {#导出-parquet}
+# Export Parquet {#export-parquet}
 
 :::info
 
@@ -20,7 +20,7 @@ Where to operate: taosExplorer → Data Publishing → Parquet, or `taosx run` o
 
 A service task's file is on the taosX service host that actually executes the export. A CLI file is on the command execution host, not in the browser download directory. Execution through taosX-Agent or `VIA` is currently unsupported.
 
-## 1. Prepare the Query and Output Directory {#准备查询与输出目录}
+## 1. Prepare the Query and Output Directory {#prepare-the-query-and-output-directory}
 
 | Item | Prerequisite |
 | --- | --- |
@@ -33,7 +33,7 @@ First have an authorized TDengine TSDB administrator confirm the query account c
 
 Initially use `SELECT 1 AS sample_value`, which reads no business table, to check the entry point and path. Then replace it with a verified small business query. The output directory must exist, be writable, and have enough space. Filenames must end in `.parquet`. Do not choose a filename still in use.
 
-## 2. Minimal GUI Export {#最小图形界面导出}
+## 2. Minimal GUI Export {#minimal-gui-export}
 
 1. Add a Parquet publishing task and enter the source TDengine DSN. Its host is source taosAdapter; the example port is `6041`.
 2. Set SQL to `SELECT 1 AS sample_value`.
@@ -41,7 +41,7 @@ Initially use `SELECT 1 AS sample_value`, which reads no business table, to chec
 4. Keep overwrite off, explicitly select compression `zstd`, and retain Row Group size 131072 or use an allowed value below.
 5. Submit, start, and wait for completion. Have personnel with file-read permissions retrieve and verify the file on the service host.
 
-## 3. CLI Examples and Parameters {#cli-示例与参数}
+## 3. CLI Examples and Parameters {#cli-examples-and-parameters}
 
 This isolated exercise requires taosX on the command host, a test taosAdapter at `127.0.0.1:6041`, and unchanged initial account `root` with password `taosdata`. For changed passwords or remote instances, use the actual read-only identity and address. Never use example credentials in production. Both platform examples create a new temporary output directory without overwriting previous results.
 
@@ -69,7 +69,7 @@ $outputDir = Join-Path $env:TEMP ('taosx-parquet-' + [guid]::NewGuid().ToString(
 New-Item -ItemType Directory -Path $outputDir | Out-Null
 $outputDsn = 'parquet:' + ($outputDir.Replace('\', '/')) + '/sample.parquet?overwrite=false&compression=zstd&row_group_size=1024'
 & 'C:\TDengine\taosx.exe' run -f 'taos+ws://root:taosdata@127.0.0.1:6041?query=SELECT%201%20AS%20sample_value' -t $outputDsn
-if ($LASTEXITCODE -ne 0) { throw 'Parquet 导出失败 请保留错误信息' }
+if ($LASTEXITCODE -ne 0) { throw 'Parquet export failed. Preserve the error details.' }
 Get-Item -LiteralPath (Join-Path $outputDir 'sample.parquet')
 ```
 
@@ -87,13 +87,13 @@ Check exit code 0 first, then content. The example directory is temporary storag
 
 See [Parquet Export Parameters](../09-reference/03-dsn-and-parameters.md#parquet-export-options) for types, nulls, and applicability. These are target `--to` parameters. Read-side `projection` and `batch_size` are not equivalent settings. Omit unneeded parameters; empty strings such as `overwrite=` or `compression=` do not mean defaults.
 
-For service tasks, relative paths resolve against task data directory `${data_dir}/tasks/<任务 ID>/<子任务 ID>/`. Use absolute paths initially to avoid confusing service working directories with browser or terminal directories.
+For service tasks, relative paths resolve against task data directory `${data_dir}/tasks/<task ID>/<subtask ID>/`. Use absolute paths initially to avoid confusing service working directories with browser or terminal directories.
 
 For example, after confirming downstream `zstd` support, change the output DSN parameter portion to `compression=zstd&compression_level=3&row_group_size=131072&overwrite=false`. Parameter names and values are case-sensitive. Do not substitute `lz4` for `lz4_raw`. Higher compression levels can increase CPU use and export time. Choose based on actual data and downstream reads, not the highest level as a production default.
 
-## 4. Confirm Completion and Read Content {#确认文件完成并读取内容}
+## 4. Confirm Completion and Read Content {#confirm-completion-and-read-content}
 
-Export first writes `<文件名>.part` in the same directory, then creates the final file after successfully closing it and reading metadata. A `.part` file existing or growing does not make it deliverable. Size can also temporarily stop growing while a Row Group remains buffered. Do not restart based only on this.
+Export first writes `<file name>.part` in the same directory, then creates the final file after successfully closing it and reading metadata. A `.part` file existing or growing does not make it deliverable. Size can also temporarily stop growing while a Row Group remains buffered. Do not restart based only on this.
 
 :::warning
 
@@ -132,7 +132,7 @@ Verify business timestamps separately using the same known instant:
 2. Inspect the final file's schema with a standard reader. Arrow timestamps should have `tz=UTC`; the Parquet logical type should have `isAdjustedToUTC=true`, with a time unit matching the source precision.
 3. Compare file and source values in the same unit. The instant above remains `1795132800000` at millisecond precision. Then display it in UTC and verify the same instant. Do not manually add or subtract 8 hours merely because a reader displays local time.
 
-## 5. Troubleshooting {#故障排查}
+## 5. Troubleshooting {#troubleshooting}
 
 | Symptom | Next action |
 | --- | --- |
@@ -145,7 +145,7 @@ Verify business timestamps separately using the same known instant:
 
 Retrieve service logs and metrics through [Logs and Performance](../08-operations/03-logs-and-performance.md), then locate the query, write, close, and completion phases in task logs.
 
-### 5.1 Inspect Export Progress and Duration {#查看导出进度和耗时}
+### 5.1 Inspect Export Progress and Duration {#inspect-export-progress-and-duration}
 
 For service tasks, find the original Parquet task in taosExplorer **Data Publishing** and inspect its activities. Correlate these phases within the same task and run. Short tasks may lack intermediate progress records; not every message is required to appear:
 
@@ -161,14 +161,14 @@ For service tasks, find the original Parquet task in taosExplorer **Data Publish
 
 Standalone `taosx run` has no service activity list. Retain this command's output, exit code, and final-file checks; do not look for same-named activities in other tasks. Historical monitoring can miss intermediate states for short tasks.
 
-To compare processed rows, file size, and write/close durations, query actual monitoring tables as described in [Inspect and Interpret Parquet Metrics](../09-reference/06-metrics-and-alerts.md#parquet-导出指标). Check metric meanings, objects, and sample times first. The latest write duration is not total query duration, and cumulative output rows do not prove this run's file is complete.
+To compare processed rows, file size, and write/close durations, query actual monitoring tables as described in [Inspect and Interpret Parquet Metrics](../09-reference/06-metrics-and-alerts.md#parquet-export-metrics). Check metric meanings, objects, and sample times first. The latest write duration is not total query duration, and cumulative output rows do not prove this run's file is complete.
 
 For other task, write, and runtime issues, see [Troubleshooting by Symptom](../08-operations/06-troubleshooting.md).
 
-## 6. Stop and Rerun {#停止与重跑}
+## 6. Stop and Rerun {#stop-and-rerun}
 
 Stop service tasks in the list or foreground CLI with `Ctrl+C`. After failure or stopping, reruns query from the beginning rather than append to existing `.part`. Retain logs and old files first and retry with a new output name. Source data may change between queries, so record the comparison window again.
 
-## 7. Limitations {#限制}
+## 7. Limitations {#limitations}
 
 Directory output, multifile splitting, and appending are unsupported. The current task page provides no file download or estimate of total rows, size, or remaining time. The file contains query results only, not all schema, permissions, and state needed for complete database restoration. It is not a database backup.

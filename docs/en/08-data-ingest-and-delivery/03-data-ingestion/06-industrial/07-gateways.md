@@ -5,7 +5,7 @@ description: "Industrial gateways"
 sidebar_label: Industrial gateways
 ---
 
-# Industrial gateways {#工业网关}
+# Industrial gateways {#industrial-gateways}
 
 :::info
 
@@ -35,7 +35,7 @@ For an existing Kepware deployment, ask the gateway administrator for the endpoi
 The existing Neuron integration uses this data path:
 
 ```text
-设备 → Neuron → eKuiper → taosAdapter → taosd
+Devices → Neuron → eKuiper → taosAdapter → taosd
 ```
 
 Neuron collects data through device protocols. eKuiper processes collection reports and uses an InfluxDB v1 write action to send Influx line protocol data to the taosAdapter HTTP endpoint. taosAdapter then writes the data to TDengine. NeuronEX integrates Neuron and eKuiper, allowing collection and processing to be configured in its UI.
@@ -48,7 +48,7 @@ This path connects directly to taosAdapter without passing through taosX. It doe
 
 Consult [MQTT](../04-messages/03-mqtt.md) or [Sparkplug B](../04-messages/04-sparkplug-b.md) only if a separate path has been designed to forward data through a messaging service for taosX to consume. The Neuron direct connection described above does not require this step.
 
-## 3. Verification and Troubleshooting boundaries {#验收与故障排查边界}
+## 3. Verification and Troubleshooting boundaries {#verification-and-troubleshooting-boundaries}
 
 - For Kepware, check device readings, the OPC UA service, taosX collection, and target writes in order. View task logs and metrics as described in the taosX operations guide.
 - For the Neuron direct connection, check device readings, Neuron collection reports, eKuiper rules and write actions, taosAdapter responses, and target records in order. An online Xnode does not prove that this path is working.

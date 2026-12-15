@@ -4,7 +4,7 @@ title: "Data ingestion"
 description: "Data ingestion"
 sidebar_label: Data ingestion
 ---
-# Data ingestion {#数据接入}
+# Data ingestion {#data-ingestion}
 
 This chapter describes ingesting external system data into TDengine TSDB through taosX: the common ingestion workflow, data processing and modeling, and operating guides for message queues, databases, industrial systems, and file import.
 

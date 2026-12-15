@@ -5,7 +5,7 @@ description: "Connector selection matrix"
 sidebar_label: Connector selection
 ---
 
-# Connector selection matrix {#连接器选择矩阵}
+# Connector selection matrix {#connector-selection-matrix}
 
 :::info
 
@@ -21,17 +21,17 @@ All tables describe ingestion in the source → TDengine direction. OPC DA, PI, 
 
 :::
 
-## 1. Message queues {#消息队列}
+## 1. Message queues {#message-queues}
 
 | Connector | Reading method | Execution location and dependencies | Proxy selection | Guide |
 | --- | --- | --- | --- | --- |
 | Kafka | Topic consumption | taosX/Agent host; SASL/TLS as configured at the source; GSSAPI also requires a Kerberos environment. | Required when the taosX host cannot connect directly to the source. | [Kafka](04-messages/01-kafka.md) |
 | Apache Pulsar | Topic subscription | taosX/Agent host; corresponding authentication and certificates. | Based on the network. | [Pulsar](04-messages/02-pulsar.md) |
-| Tuya Pulsar | Platform message subscription | taosX/Agent host; Access Id, Access Key, and execution environment. | Based on the network. | [Tuya ingestion](04-messages/02-pulsar.md#涂鸦接入) |
+| Tuya Pulsar | Platform message subscription | taosX/Agent host; Access Id, Access Key, and execution environment. | Based on the network. | [Tuya ingestion](04-messages/02-pulsar.md#tuya-ingestion) |
 | MQTT | Topic subscription | taosX/Agent host; protocol, session, and TLS. | Based on the network. | [MQTT](04-messages/03-mqtt.md) |
 | Sparkplug B | Industrial messages over MQTT | taosX/Agent host; Group, node/device, Birth, and alias. | Based on the network. | [Sparkplug B](04-messages/04-sparkplug-b.md) |
 
-## 2. Databases {#数据库}
+## 2. Databases {#databases}
 
 | Connector | Reading method | Execution location and dependencies | Proxy selection | Guide |
 | --- | --- | --- | --- | --- |
@@ -45,7 +45,7 @@ All tables describe ingestion in the source → TDengine direction. OPC DA, PI, 
 
 Before using DM8, confirm the accompanying delivery, then configure it. See [DM8](05-databases/04-dm8.md).
 
-## 3. Industrial collection {#工业采集}
+## 3. Industrial collection {#industrial-collection}
 
 | Connector | Reading method | Execution location and dependencies | Proxy selection | Guide |
 | --- | --- | --- | --- | --- |
@@ -56,7 +56,7 @@ Before using DM8, confirm the accompanying delivery, then configure it. See [DM8
 | KingHistorian | Historical reading/real-time collection | Windows; accompanying client/SDK. | Linux taosX requires a Windows Agent. | [KingHistorian](06-industrial/05-kinghistorian.md) |
 | pSpace | Historical, subscription, and query synchronization | taosX/Agent host; pSpace plugin and Java environment. | Based on network and plugin deployment. | [pSpace](06-industrial/06-pspace.md) |
 
-## 4. File import {#文件导入}
+## 4. File import {#file-import}
 
 | Object | Reading method and interface | Execution location/dependencies | Guide |
 | --- | --- | --- | --- |
@@ -64,7 +64,7 @@ Before using DM8, confirm the accompanying delivery, then configure it. See [DM8
 | ORC | Explicit file path with `taosx run` | Host running `taosx run`; complete files and mapping. | [ORC command-line import](07-files/02-orc.md) |
 | Parquet | Explicit file path with `taosx run` | Host running `taosx run`; standard Parquet and mapping. | [Parquet command-line import](07-files/03-parquet.md) |
 
-## 5. Gateway integrations {#网关集成入口}
+## 5. Gateway integrations {#gateway-integrations}
 
 The following are ecosystem integrations, not native taosX connectors. Gateway installation and device configuration are outside taosX's scope.
 
@@ -73,7 +73,7 @@ The following are ecosystem integrations, not native taosX connectors. Gateway i
 | Kepware | Kepware OPC UA → taosX → TDengine. | Performs OPC UA collection; check gateway and collection host separately. | [Kepware](06-industrial/07-gateways.md#kepware) |
 | Neuron | Neuron → eKuiper → taosAdapter → TDengine. | Not involved in this direct integration; no taosX collection task is needed. | [Neuron](06-industrial/07-gateways.md#neuron) |
 
-## 6. How to choose {#选择方法}
+## 6. How to choose {#how-to-choose}
 
 Find the connector for the data source, check the collection host, dependencies, and account, then try one small object following its guide.
 

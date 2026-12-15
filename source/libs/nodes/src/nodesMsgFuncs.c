@@ -3109,7 +3109,10 @@ enum {
   PHY_SCAN_CODE_BASE_GROUP_ORDER_SCAN,
   PHY_SCAN_CODE_BASE_VIRTUAL_STABLE_SCAN,
   PHY_SCAN_CODE_BASE_OUTPUT_TS_PRECISION,
-  PHY_SCAN_CODE_BASE_USE_TRIGGER_TABLE_LIST
+  PHY_SCAN_CODE_BASE_USE_TRIGGER_TABLE_LIST,
+  PHY_SCAN_CODE_BASE_TAG_COND,
+  PHY_SCAN_CODE_BASE_TAG_INDEX_COND,
+  PHY_SCAN_CODE_BASE_TAG_COND_ON_SCANS
 };
 
 static int32_t physiScanNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
@@ -3145,6 +3148,15 @@ static int32_t physiScanNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
   }
   if (TSDB_CODE_SUCCESS == code && pNode->useTriggerTableList) {
     code = tlvEncodeBool(pEncoder, PHY_SCAN_CODE_BASE_USE_TRIGGER_TABLE_LIST, pNode->useTriggerTableList);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->tagCondOnScans) {
+    code = tlvEncodeBool(pEncoder, PHY_SCAN_CODE_BASE_TAG_COND_ON_SCANS, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->tagCondOnScans && NULL != pNode->pTagCond) {
+    code = tlvEncodeObj(pEncoder, PHY_SCAN_CODE_BASE_TAG_COND, nodeToMsg, pNode->pTagCond);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->tagCondOnScans && NULL != pNode->pTagIndexCond) {
+    code = tlvEncodeObj(pEncoder, PHY_SCAN_CODE_BASE_TAG_INDEX_COND, nodeToMsg, pNode->pTagIndexCond);
   }
 
   return code;
@@ -3191,13 +3203,24 @@ static int32_t msgToPhysiScanNode(STlvDecoder* pDecoder, void* pObj) {
       case PHY_SCAN_CODE_BASE_USE_TRIGGER_TABLE_LIST:
         code = tlvDecodeBool(pTlv, &pNode->useTriggerTableList);
         break;
+      case PHY_SCAN_CODE_BASE_TAG_COND:
+        code = msgToNodeFromTlv(pTlv, (void**)&pNode->pTagCond);
+        break;
+      case PHY_SCAN_CODE_BASE_TAG_INDEX_COND:
+        code = msgToNodeFromTlv(pTlv, (void**)&pNode->pTagIndexCond);
+        break;
+      case PHY_SCAN_CODE_BASE_TAG_COND_ON_SCANS:
+        code = tlvDecodeBool(pTlv, &pNode->tagCondOnScans);
+        break;
       default:
         break;
     }
   }
 
   if (TSDB_CODE_SUCCESS == code &&
-      (!isValidScanTargets(pNode->pScanCols, true) || !isValidScanTargets(pNode->pScanPseudoCols, false))) {
+      (!isValidScanTargets(pNode->pScanCols, true) || !isValidScanTargets(pNode->pScanPseudoCols, false) ||
+       (pNode->pTagCond && !isPhysiExpr(pNode->pTagCond)) ||
+       (pNode->pTagIndexCond && !isPhysiExpr(pNode->pTagIndexCond)))) {
     return TSDB_CODE_INVALID_MSG;
   }
   return code;

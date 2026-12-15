@@ -23772,6 +23772,10 @@ static int32_t fillCmdSql(STranslateContext* pCxt, int16_t msgType, void* pReq) 
       FILL_CMD_SQL(sql, sqlLen, pCmdReq, SMDrainXnodeReq, pReq);
       break;
     }
+    case TDMT_MND_UNDRAIN_XNODE: {
+      FILL_CMD_SQL(sql, sqlLen, pCmdReq, SMDrainXnodeReq, pReq);
+      break;
+    }
     case TDMT_MND_RESTART_XNODE: {
       FILL_CMD_SQL(sql, sqlLen, pCmdReq, SMRestartXnodeReq, pReq);
       break;
@@ -26541,6 +26545,14 @@ static int32_t translateDrainXnode(STranslateContext* pCxt, SDrainXnodeStmt* pSt
   drainReq.xnodeId = pStmt->xnodeId;
   int32_t code = buildCmdMsg(pCxt, TDMT_MND_DRAIN_XNODE, (FSerializeFunc)tSerializeSMDrainXnodeReq, &drainReq);
   tFreeSMDrainXnodeReq(&drainReq);
+  return code;
+}
+
+static int32_t translateUndrainXnode(STranslateContext* pCxt, SDrainXnodeStmt* pStmt) {
+  SMDrainXnodeReq undrainReq = {0};
+  undrainReq.xnodeId = pStmt->xnodeId;
+  int32_t code = buildCmdMsg(pCxt, TDMT_MND_UNDRAIN_XNODE, (FSerializeFunc)tSerializeSMDrainXnodeReq, &undrainReq);
+  tFreeSMDrainXnodeReq(&undrainReq);
   return code;
 }
 
@@ -38668,6 +38680,9 @@ static int32_t translateQuery(STranslateContext* pCxt, SNode* pNode) {
       break;
     case QUERY_NODE_DRAIN_XNODE_STMT:
       code = translateDrainXnode(pCxt, (SDrainXnodeStmt*)pNode);
+      break;
+    case QUERY_NODE_UNDRAIN_XNODE_STMT:
+      code = translateUndrainXnode(pCxt, (SDrainXnodeStmt*)pNode);
       break;
     case QUERY_NODE_RESTART_XNODE_STMT:
       code = translateRestartXnode(pCxt, (SRestartXnodeStmt*)pNode);

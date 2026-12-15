@@ -39,6 +39,60 @@ extern "C" {
 
 extern "C" int32_t mmDispatchStreamHbMsg(SDispatchWorkerPool* pPool, void* pParam, int32_t* pWorkerIdx);
 
+// Regression guard for the xnode dispatch split.
+//
+// Every mnode handler that blocks on an HTTP call into xnoded must run on the
+// dedicated `mnode-xnode-call` worker. xnoded writes job/task state back to
+// mnode from inside those requests (for example, the drain handler persists
+// ALTER XNODE JOB while mnode waits for the drain response), so running them on
+// the single mnode-write worker deadlocks both sides until the request times
+// out. Only the xnoded-facing status writes, which never call xnoded, may stay
+// on mnode-write.
+TEST(MgmtMnodeXnodeDispatchTest, ControlCallsNeverShareTheWriteWorker) {
+  SArray *pHandles = mmGetMsgHandles();
+  ASSERT_NE(pHandles, nullptr);
+
+  auto findHandle = [pHandles](tmsg_t msgType) -> SMgmtHandle * {
+    for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pHandles); ++i) {
+      auto *pHandle = static_cast<SMgmtHandle *>(taosArrayGet(pHandles, i));
+      if (pHandle != nullptr && pHandle->msgType == msgType) return pHandle;
+    }
+    return nullptr;
+  };
+
+  // SQL commands whose handler issues a blocking xnoded HTTP request.
+  const tmsg_t controlCalls[] = {
+      TDMT_MND_CREATE_XNODE,          TDMT_MND_UPDATE_XNODE,       TDMT_MND_DROP_XNODE,
+      TDMT_MND_DRAIN_XNODE,           TDMT_MND_UNDRAIN_XNODE,      TDMT_MND_RESTART_XNODE,
+      TDMT_MND_CREATE_XNODE_TASK,     TDMT_MND_START_XNODE_TASK,   TDMT_MND_STOP_XNODE_TASK,
+      TDMT_MND_DROP_XNODE_TASK,       TDMT_MND_REBALANCE_XNODE_JOB,
+      TDMT_MND_REBALANCE_XNODE_JOBS_WHERE,
+      TDMT_MND_CREATE_XNODE_AGENT,    TDMT_MND_DROP_XNODE_AGENT,
+  };
+  for (tmsg_t msgType : controlCalls) {
+    SMgmtHandle *pHandle = findHandle(msgType);
+    ASSERT_NE(pHandle, nullptr) << "missing dispatch entry for message type " << msgType;
+    EXPECT_EQ(pHandle->msgFp, (NodeMsgFp)mmPutMsgToXnodeCallQueue)
+        << "xnode control call " << msgType << " must not run on mnode-write";
+  }
+
+  // Messages xnoded itself sends as SQL to persist job/task state. They only
+  // touch SDB and must stay ordered on mnode-write.
+  const tmsg_t statusWrites[] = {
+      TDMT_MND_UPDATE_XNODE_TASK, TDMT_MND_UPDATE_XNODE_JOB,
+      TDMT_MND_CREATE_XNODE_JOB,  TDMT_MND_DROP_XNODE_JOB,
+      TDMT_MND_UPDATE_XNODE_AGENT,
+  };
+  for (tmsg_t msgType : statusWrites) {
+    SMgmtHandle *pHandle = findHandle(msgType);
+    ASSERT_NE(pHandle, nullptr) << "missing dispatch entry for message type " << msgType;
+    EXPECT_EQ(pHandle->msgFp, (NodeMsgFp)mmPutMsgToWriteQueue)
+        << "status write " << msgType << " must stay on mnode-write";
+  }
+
+  taosArrayDestroy(pHandles);
+}
+
 TEST(MgmtMnodeStreamHbDispatchTest, RejectsMissingOrShortHeader) {
   SRpcMsg             msg = {};
   int32_t             workerIdx = -1;
