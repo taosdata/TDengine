@@ -1578,6 +1578,360 @@ TEST(testCase, colDataAssignNRows_preserves_rows_after_middle_overwrite) {
   EXPECT_TRUE(colDataIsNull_s(dst, 3));
 }
 
+// TD-7207665826 (stream SIGSEGV in __memcpy_ssse3): the external sort spills
+// blockDataToBuf images into fixed-size pages and decodes them back with no
+// length recorded in the page. A page whose var-length column length field had
+// been overwritten with heap garbage (0x7F8F0408) drove a 2GB memcpy out of a
+// 4KB mapping. blockDataFromBufPage() must validate every length against the
+// page size and fail the query instead of trusting the page.
+TEST(testCase, blockDataFromBufPage_validates_page_image) {
+  const int32_t rows = 8;
+
+  DataBlockGuard block;
+  ASSERT_EQ(createDataBlock(block.put()), TSDB_CODE_SUCCESS);
+  auto varInfo = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 32, 1);
+  auto tsInfo = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 2);
+  ASSERT_EQ(blockDataAppendColInfo(block.get(), &varInfo), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataAppendColInfo(block.get(), &tsInfo), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataEnsureCapacity(block.get(), rows), TSDB_CODE_SUCCESS);
+  block->info.rows = rows;
+
+  auto* varCol = static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 0));
+  auto* tsCol = static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 1));
+  ASSERT_NE(varCol, nullptr);
+  ASSERT_NE(tsCol, nullptr);
+  for (int32_t i = 0; i < rows; ++i) {
+    setVarRow(varCol, i, (i % 3 == 0) ? nullptr : "AF3261210105");
+    int64_t ts = 1000 + i;
+    ASSERT_EQ(colDataSetVal(tsCol, i, reinterpret_cast<char*>(&ts), false), TSDB_CODE_SUCCESS);
+  }
+
+  // A spill page is larger than the image: the writer fills the head of the page
+  // and the rest of the page keeps whatever the buffer held before.
+  const size_t           pageSize = blockDataGetBufSize(block.get()) + 256;
+  std::vector<char>      page(pageSize, 0);
+  ASSERT_EQ(blockDataToBuf(page.data(), block.get()), TSDB_CODE_SUCCESS);
+
+  DataBlockGuard decoded;
+  ASSERT_EQ(createOneDataBlock(block.get(), false, decoded.put()), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataFromBufPage(decoded.get(), page.data(), pageSize), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(decoded->info.rows, rows);
+  auto* decodedVar = static_cast<SColumnInfoData*>(taosArrayGet(decoded->pDataBlock, 0));
+  auto* decodedTs = static_cast<SColumnInfoData*>(taosArrayGet(decoded->pDataBlock, 1));
+  EXPECT_EQ(getVarRow(decodedVar, 0), "<null>");
+  EXPECT_EQ(getVarRow(decodedVar, 1), "AF3261210105");
+  EXPECT_EQ(*reinterpret_cast<int64_t*>(decodedTs->pData), static_cast<int64_t>(1000));
+
+  // An exactly sized buffer still has to be consumed completely (unchanged
+  // contract of blockDataFromBufBounded), so a page with trailing slack is
+  // rejected there and only accepted by blockDataFromBufPage.
+  std::vector<char> exact(blockDataGetBufSize(block.get()));
+  ASSERT_EQ(blockDataToBuf(exact.data(), block.get()), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(blockDataFromBufBounded(decoded.get(), exact.data(), static_cast<int32_t>(exact.size())),
+            TSDB_CODE_SUCCESS);
+  EXPECT_EQ(blockDataFromBufBounded(decoded.get(), page.data(), static_cast<int32_t>(pageSize)),
+            TSDB_CODE_FILE_CORRUPTED);
+
+  // Leading var-length column: rows header (4) + precision/scale (2) + one
+  // 4-byte offset per row, then the 4-byte column payload length.
+  const size_t lenOffset = sizeof(uint32_t) + 2 * sizeof(uint8_t) + rows * sizeof(int32_t);
+
+  // The value found in the crash core: the low half of a heap pointer that had
+  // been written over the column length.
+  std::vector<char> corrupt = page;
+  int32_t           bogusLen = 0x7F8F0408;
+  memcpy(corrupt.data() + lenOffset, &bogusLen, sizeof(bogusLen));
+  EXPECT_EQ(blockDataFromBufPage(decoded.get(), corrupt.data(), pageSize), TSDB_CODE_FILE_CORRUPTED);
+  EXPECT_EQ(decoded->info.rows, 0);
+
+  // A length that overruns the page by a single byte is rejected as well.
+  std::vector<char> overrun = page;
+  int32_t           tooLong = static_cast<int32_t>(pageSize - lenOffset - sizeof(int32_t) + 1);
+  memcpy(overrun.data() + lenOffset, &tooLong, sizeof(tooLong));
+  EXPECT_EQ(blockDataFromBufPage(decoded.get(), overrun.data(), pageSize), TSDB_CODE_FILE_CORRUPTED);
+
+  // A negative length must never reach the copy either.
+  std::vector<char> negative = page;
+  int32_t           negLen = -8;
+  memcpy(negative.data() + lenOffset, &negLen, sizeof(negLen));
+  EXPECT_EQ(blockDataFromBufPage(decoded.get(), negative.data(), pageSize), TSDB_CODE_FILE_CORRUPTED);
+
+  // A page truncated below the image cannot be decoded.
+  EXPECT_EQ(blockDataFromBufPage(decoded.get(), page.data(), lenOffset + sizeof(int32_t)),
+            TSDB_CODE_FILE_CORRUPTED);
+
+  // A damaged offset array (record outside the column payload) is caught too.
+  std::vector<char> badOffset = page;
+  int32_t           wildOffset = static_cast<int32_t>(pageSize);
+  memcpy(badOffset.data() + sizeof(uint32_t) + 2 * sizeof(uint8_t) + sizeof(int32_t), &wildOffset,
+         sizeof(wildOffset));
+  EXPECT_EQ(blockDataFromBufPage(decoded.get(), badOffset.data(), pageSize), TSDB_CODE_FILE_CORRUPTED);
+  EXPECT_EQ(decoded->info.rows, 0);
+
+  // A rejected page leaves the block empty (rows == 0, the failure contract),
+  // and the next good image decodes normally again.
+  ASSERT_EQ(blockDataFromBufPage(decoded.get(), page.data(), pageSize), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(decoded->info.rows, rows);
+  EXPECT_EQ(getVarRow(decodedVar, 0), "<null>");
+  EXPECT_EQ(getVarRow(decodedVar, 1), "AF3261210105");
+  EXPECT_EQ(*reinterpret_cast<int64_t*>(decodedTs->pData), static_cast<int64_t>(1000));
+}
+
+// Parameter validation and row-count boundaries: a block image decoded from a
+// page must never be sized by a row count that a valid image could not carry,
+// and every failure has to leave the block empty rather than half-decoded.
+TEST(testCase, blockDataFromBufPage_rejects_bad_params_and_row_counts) {
+  const int32_t rows = 4;
+
+  DataBlockGuard block;
+  ASSERT_EQ(createDataBlock(block.put()), TSDB_CODE_SUCCESS);
+  auto varInfo = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 16, 1);
+  auto tsInfo = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 2);
+  ASSERT_EQ(blockDataAppendColInfo(block.get(), &varInfo), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataAppendColInfo(block.get(), &tsInfo), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataEnsureCapacity(block.get(), rows), TSDB_CODE_SUCCESS);
+  block->info.rows = rows;
+
+  auto* varCol = static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 0));
+  auto* tsCol = static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 1));
+  ASSERT_NE(varCol, nullptr);
+  ASSERT_NE(tsCol, nullptr);
+  for (int32_t i = 0; i < rows; ++i) {
+    setVarRow(varCol, i, "AAAA");
+    int64_t ts = 1 + i;
+    ASSERT_EQ(colDataSetVal(tsCol, i, reinterpret_cast<char*>(&ts), false), TSDB_CODE_SUCCESS);
+  }
+
+  const size_t      pageSize = blockDataGetBufSize(block.get());
+  std::vector<char> page(pageSize, 0);
+  ASSERT_EQ(blockDataToBuf(page.data(), block.get()), TSDB_CODE_SUCCESS);
+
+  DataBlockGuard decoded;
+  ASSERT_EQ(createOneDataBlock(block.get(), false, decoded.put()), TSDB_CODE_SUCCESS);
+
+  // Parameter validation.
+  EXPECT_EQ(blockDataFromBufPage(nullptr, page.data(), pageSize), TSDB_CODE_INVALID_PARA);
+  EXPECT_EQ(blockDataFromBufPage(decoded.get(), nullptr, pageSize), TSDB_CODE_INVALID_PARA);
+  EXPECT_EQ(blockDataFromBufPage(decoded.get(), page.data(), sizeof(uint32_t) - 1), TSDB_CODE_INVALID_PARA);
+  EXPECT_EQ(blockDataFromBufPage(decoded.get(), page.data(), static_cast<size_t>(INT32_MAX) + 1),
+            TSDB_CODE_INVALID_PARA);
+
+  // A valid image still decodes.
+  ASSERT_EQ(blockDataFromBufPage(decoded.get(), page.data(), pageSize), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(decoded->info.rows, rows);
+
+  // A zero row count is corrupt, same as the unbounded decoder.
+  std::vector<char> zeroRows = page;
+  int32_t           zero = 0;
+  memcpy(zeroRows.data(), &zero, sizeof(zero));
+  EXPECT_EQ(blockDataFromBufPage(decoded.get(), zeroRows.data(), pageSize), TSDB_CODE_FILE_CORRUPTED);
+  EXPECT_EQ(decoded->info.rows, 0);
+
+  // A row count above the page size must not size the template.
+  std::vector<char> tooMany = page;
+  int32_t           huge = static_cast<int32_t>(pageSize) + 1;
+  memcpy(tooMany.data(), &huge, sizeof(huge));
+  EXPECT_EQ(blockDataFromBufPage(decoded.get(), tooMany.data(), pageSize), TSDB_CODE_FILE_CORRUPTED);
+  EXPECT_EQ(decoded->info.rows, 0);
+}
+
+// A corrupt second var-length column is caught even when the first decodes
+// cleanly: the per-column walk must keep validating past the first column.
+TEST(testCase, blockDataFromBufPage_rejects_corrupt_second_var_column) {
+  const int32_t rows = 4;
+
+  DataBlockGuard block;
+  ASSERT_EQ(createDataBlock(block.put()), TSDB_CODE_SUCCESS);
+  auto col0 = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 16, 1);
+  auto col1 = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 16, 2);
+  ASSERT_EQ(blockDataAppendColInfo(block.get(), &col0), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataAppendColInfo(block.get(), &col1), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataEnsureCapacity(block.get(), rows), TSDB_CODE_SUCCESS);
+  block->info.rows = rows;
+
+  auto* c0 = static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 0));
+  auto* c1 = static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 1));
+  ASSERT_NE(c0, nullptr);
+  ASSERT_NE(c1, nullptr);
+  for (int32_t i = 0; i < rows; ++i) {
+    setVarRow(c0, i, "AAAAAAAA");
+    setVarRow(c1, i, "BBBBBBBB");
+  }
+
+  const size_t      pageSize = blockDataGetBufSize(block.get()) + 256;
+  std::vector<char> page(pageSize, 0);
+  ASSERT_EQ(blockDataToBuf(page.data(), block.get()), TSDB_CODE_SUCCESS);
+
+  DataBlockGuard decoded;
+  ASSERT_EQ(createOneDataBlock(block.get(), false, decoded.put()), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataFromBufPage(decoded.get(), page.data(), pageSize), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(decoded->info.rows, rows);
+
+  // rows header, then column 0 (precision/scale + offsets + length + payload),
+  // then column 1 (precision/scale + offsets) -- the next 4 bytes are its
+  // payload length.
+  const int32_t col0Len = c0->varmeta.length;
+  const size_t  secondLenOffset = sizeof(uint32_t) +
+                                  (2 * sizeof(uint8_t) + rows * sizeof(int32_t) + sizeof(int32_t) + col0Len) +
+                                  (2 * sizeof(uint8_t) + rows * sizeof(int32_t));
+  ASSERT_LT(secondLenOffset + sizeof(int32_t), pageSize);
+
+  std::vector<char> corrupt = page;
+  int32_t           bogusLen = static_cast<int32_t>(pageSize - secondLenOffset + 128);
+  memcpy(corrupt.data() + secondLenOffset, &bogusLen, sizeof(bogusLen));
+  EXPECT_EQ(blockDataFromBufPage(decoded.get(), corrupt.data(), pageSize), TSDB_CODE_FILE_CORRUPTED);
+  EXPECT_EQ(decoded->info.rows, 0);
+}
+
+// blockDataToBuf() writes every column, so a column the decode template asked
+// to skip (noData) still occupies its bytes in the page image. The decoder has
+// to walk over them: skipping the rest of the image instead desynchronises every
+// column after it. The skipped column here is the leading var-length one, so the
+// timestamp column only decodes correctly if the cursor advanced over the
+// offset array and the payload.
+TEST(testCase, blockDataFromBufPage_skipsNoDataColumnWithoutLosingAlignment) {
+  const int32_t rows = 8;
+
+  DataBlockGuard block;
+  ASSERT_EQ(createDataBlock(block.put()), TSDB_CODE_SUCCESS);
+  auto varInfo = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 32, 1);
+  auto tsInfo = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 2);
+  ASSERT_EQ(blockDataAppendColInfo(block.get(), &varInfo), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataAppendColInfo(block.get(), &tsInfo), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataEnsureCapacity(block.get(), rows), TSDB_CODE_SUCCESS);
+  block->info.rows = rows;
+
+  auto* varCol = static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 0));
+  auto* tsCol = static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 1));
+  ASSERT_NE(varCol, nullptr);
+  ASSERT_NE(tsCol, nullptr);
+  for (int32_t i = 0; i < rows; ++i) {
+    setVarRow(varCol, i, (i % 2 == 0) ? nullptr : "AF3261210105");
+    int64_t ts = 5000 + i;
+    ASSERT_EQ(colDataSetVal(tsCol, i, reinterpret_cast<char*>(&ts), false), TSDB_CODE_SUCCESS);
+  }
+
+  const size_t      pageSize = blockDataGetBufSize(block.get()) + 512;
+  std::vector<char> page(pageSize, 0);
+  ASSERT_EQ(blockDataToBuf(page.data(), block.get()), TSDB_CODE_SUCCESS);
+
+  DataBlockGuard decoded;
+  ASSERT_EQ(createOneDataBlock(block.get(), false, decoded.put()), TSDB_CODE_SUCCESS);
+  auto* skipped = static_cast<SColumnInfoData*>(taosArrayGet(decoded->pDataBlock, 0));
+  ASSERT_NE(skipped, nullptr);
+  skipped->info.noData = true;
+
+  ASSERT_EQ(blockDataFromBufPage(decoded.get(), page.data(), pageSize), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(decoded->info.rows, rows);
+  auto* decodedTs = static_cast<SColumnInfoData*>(taosArrayGet(decoded->pDataBlock, 1));
+  ASSERT_NE(decodedTs, nullptr);
+  EXPECT_EQ(*reinterpret_cast<int64_t*>(decodedTs->pData), static_cast<int64_t>(5000));
+  EXPECT_EQ(*(reinterpret_cast<int64_t*>(decodedTs->pData) + rows - 1), static_cast<int64_t>(5000 + rows - 1));
+}
+
+// A NULL-type column carries no payload: blockDataToBuf writes only the bitmap
+// and a zero length, so a valid image has more rows than bytes. The decoder
+// must not reject such a page on the row-count bound and must read the rows back.
+TEST(testCase, blockDataFromBufPage_roundtrips_null_only_column) {
+  const int32_t rows = 64;
+
+  DataBlockGuard block;
+  ASSERT_EQ(createDataBlock(block.put()), TSDB_CODE_SUCCESS);
+  auto nullInfo = createColumnInfoData(TSDB_DATA_TYPE_NULL, CHAR_BYTES, 1);
+  ASSERT_EQ(blockDataAppendColInfo(block.get(), &nullInfo), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataEnsureCapacity(block.get(), rows), TSDB_CODE_SUCCESS);
+  block->info.rows = rows;
+
+  // 4-byte row count + 2-byte precision/scale + 8-byte bitmap + 4-byte length:
+  // a 64-row NULL-only image is 18 bytes, smaller than the row count it carries.
+  const size_t pageSize = blockDataGetBufSize(block.get());
+  ASSERT_LT(pageSize, static_cast<size_t>(rows));
+
+  std::vector<char> page(pageSize, 0);
+  ASSERT_EQ(blockDataToBuf(page.data(), block.get()), TSDB_CODE_SUCCESS);
+
+  DataBlockGuard decoded;
+  ASSERT_EQ(createOneDataBlock(block.get(), false, decoded.put()), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataFromBufPage(decoded.get(), page.data(), pageSize), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(decoded->info.rows, rows);
+}
+
+// A page that claims more rows than the combined bitmaps of its NULL columns
+// could fit must be rejected BEFORE the template is sized, not after. One NULL
+// column at 512 rows fits the 128-byte page (4 + 6 + 64 = 74 bytes); eight need
+// 4 + 8 * 70 = 564, so the size check must fire during the template sizing.
+// The capacity assertion separates the two: the fixed decoder never calls
+// blockDataEnsureCapacity, so capacity stays 0; the old per-row check sized the
+// template to 512 rows before the first bitmap overflowed.
+TEST(testCase, blockDataFromBufPage_rejects_rows_whose_bitmaps_do_not_fit) {
+  const int32_t numOfRows = 512;
+  const int32_t numOfNullCols = 8;
+
+  DataBlockGuard block;
+  ASSERT_EQ(createDataBlock(block.put()), TSDB_CODE_SUCCESS);
+  for (int32_t i = 0; i < numOfNullCols; ++i) {
+    auto info = createColumnInfoData(TSDB_DATA_TYPE_NULL, CHAR_BYTES, i + 1);
+    ASSERT_EQ(blockDataAppendColInfo(block.get(), &info), TSDB_CODE_SUCCESS);
+  }
+
+  const size_t      pageSize = 128;
+  std::vector<char> page(pageSize, 0);
+  int32_t           rows = numOfRows;  // within the 8x page-size bound
+  memcpy(page.data(), &rows, sizeof(rows));
+
+  DataBlockGuard decoded;
+  ASSERT_EQ(createOneDataBlock(block.get(), false, decoded.put()), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(decoded->info.capacity, 0);
+  EXPECT_EQ(blockDataFromBufPage(decoded.get(), page.data(), pageSize), TSDB_CODE_FILE_CORRUPTED);
+  EXPECT_EQ(decoded->info.rows, 0);
+  // Rejected before sizing: the template was never expanded.
+  EXPECT_EQ(decoded->info.capacity, 0);
+}
+
+// The length of a SKIPPED (noData) fixed column must still be validated: the
+// image carries its payload regardless of the flag, so a corrupt zero length
+// must fail the decode instead of being walked over (which would accept the
+// last column's corruption or misalign the next column's header).
+TEST(testCase, blockDataFromBufPage_validates_length_of_skipped_fixed_column) {
+  const int32_t rows = 4;
+
+  DataBlockGuard block;
+  ASSERT_EQ(createDataBlock(block.put()), TSDB_CODE_SUCCESS);
+  auto intInfo = createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(int32_t), 1);
+  ASSERT_EQ(blockDataAppendColInfo(block.get(), &intInfo), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataEnsureCapacity(block.get(), rows), TSDB_CODE_SUCCESS);
+  block->info.rows = rows;
+  auto* intCol = static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 0));
+  ASSERT_NE(intCol, nullptr);
+  for (int32_t i = 0; i < rows; ++i) {
+    int32_t v = i;
+    ASSERT_EQ(colDataSetVal(intCol, i, reinterpret_cast<char*>(&v), false), TSDB_CODE_SUCCESS);
+  }
+
+  const size_t      pageSize = blockDataGetBufSize(block.get());
+  std::vector<char> page(pageSize, 0);
+  ASSERT_EQ(blockDataToBuf(page.data(), block.get()), TSDB_CODE_SUCCESS);
+
+  DataBlockGuard decoded;
+  ASSERT_EQ(createOneDataBlock(block.get(), false, decoded.put()), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataFromBufPage(decoded.get(), page.data(), pageSize), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(decoded->info.rows, rows);
+
+  // Corrupt the fixed column's length to 0. The column is also marked noData in
+  // the template, so the decoder must validate its length anyway.
+  const size_t lenOffset = sizeof(uint32_t) + 2 * sizeof(uint8_t) + 1;  // bitmap is 1 byte for 4 rows
+  std::vector<char> corrupt = page;
+  int32_t           zero = 0;
+  memcpy(corrupt.data() + lenOffset, &zero, sizeof(zero));
+
+  auto* skipped = static_cast<SColumnInfoData*>(taosArrayGet(decoded->pDataBlock, 0));
+  ASSERT_NE(skipped, nullptr);
+  skipped->info.noData = true;
+
+  EXPECT_EQ(blockDataFromBufPage(decoded.get(), corrupt.data(), pageSize), TSDB_CODE_FILE_CORRUPTED);
+  EXPECT_EQ(decoded->info.rows, 0);
+}
+
 TEST(testCase, DatablockReassignedVarColumn_test) {
   SSDataBlock* src = NULL;
   SSDataBlock* dst = NULL;

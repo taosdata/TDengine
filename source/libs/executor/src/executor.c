@@ -1575,15 +1575,16 @@ int32_t qExecTask(qTaskInfo_t tinfo, SSDataBlock** pRes, uint64_t* useconds) {
     return pTaskInfo->code;
   }
 
-  if (pTaskInfo->owner != 0) {
+  // Same atomic claim as streamExecuteTask: keep one executor from being driven
+  // by two threads at once. A loser reports the busy code only to its caller:
+  // writing it into the shared task state would make the owner's successful
+  // execution return QRY_IN_EXEC (its final `return pTaskInfo->code`).
+  if ((curOwner = atomic_val_compare_exchange_64(&pTaskInfo->owner, 0, threadId)) != 0) {
     qError("%s-%p execTask is now executed by thread:%p", GET_TASKID(pTaskInfo), pTaskInfo, (void*)curOwner);
-    pTaskInfo->code = TSDB_CODE_QRY_IN_EXEC;
 
     taosRUnLockLatch(&pTaskInfo->lock);
-    return pTaskInfo->code;
+    return TSDB_CODE_QRY_IN_EXEC;
   }
-
-  pTaskInfo->owner = threadId;
   taosRUnLockLatch(&pTaskInfo->lock);
 
   if (pTaskInfo->cost.start == 0) {
@@ -2570,8 +2571,45 @@ int32_t clearStatesForOperator(SOperatorInfo* pOper) {
 int32_t streamClearStatesForOperators(qTaskInfo_t tInfo) {
   int32_t        code = 0;
   SExecTaskInfo* pTaskInfo = (SExecTaskInfo*)tInfo;
+
+  // Operator state belongs to the thread that claimed the task: a sort's whole
+  // paged spill buffer, an aggregate's hash table, filled window buffers. Reset
+  // frees that state (resetSortOperState -> tsortDestroySortHandle ->
+  // destroyDiskbasedBuf), so running it while streamExecuteTask() owns the task
+  // hands the running operators freed memory: the spill page blocks get reused
+  // and the next decode trusts a length that now belongs to another allocation
+  // (TD-7207665826, SIGSEGV in __memcpy_ssse3).
+  //
+  // Claim the task for the reset exactly like qResetStreamDimensionScan() and
+  // qClearStreamDimensionPreparation() do: the claim and streamExecuteTask()'s
+  // claim are both compare-exchange under this latch, so they cannot interleave,
+  // and an execution that arrives during the reset reports TSDB_CODE_QRY_IN_EXEC
+  // instead of driving operators whose state is being torn down. The latch is
+  // released before the reset walk, so it is never held across operator teardown
+  // (that would put this path in a lock order with the TMQ table list updates
+  // that take the same latch).
+  int64_t self = taosGetSelfPthreadId();
+  taosWLockLatch(&pTaskInfo->lock);
+  int64_t previousOwner = atomic_val_compare_exchange_64(&pTaskInfo->owner, 0, self);
+  if (previousOwner == 0) {
+    // Clear a previous error while still under the latch. streamExecuteTask() /
+    // qExecTask() read pTaskInfo->code through isTaskKilled() under the shared
+    // latch *before* their CAS: clearing the code after the unlock would let an
+    // execution that arrives in that window see the stale error and return it
+    // without ever reaching the CAS. Clearing it under the write latch makes
+    // such an execution observe success and fall through to the CAS, which then
+    // reports QRY_IN_EXEC as documented. The operator teardown below still runs
+    // outside the latch.
+    pTaskInfo->code = TSDB_CODE_SUCCESS;
+  }
+  taosWUnLockLatch(&pTaskInfo->lock);
+  if (previousOwner != 0) {
+    qError("%s execTask is executed by thread:%" PRId64 ", refuse to reset operator state", GET_TASKID(pTaskInfo),
+           previousOwner);
+    return TSDB_CODE_QRY_IN_EXEC;
+  }
+
   SOperatorInfo* pOper = pTaskInfo->pRoot;
-  pTaskInfo->code = TSDB_CODE_SUCCESS;
   if (pTaskInfo->pStreamRuntimeInfo != NULL) {
     pTaskInfo->pStreamRuntimeInfo->funcInfo.statementTimeNs = 0;
   }
@@ -2586,6 +2624,7 @@ int32_t streamClearStatesForOperators(qTaskInfo_t tInfo) {
     }
   }
   code = clearStatesForOperator(pOper);
+  atomic_store_64(&pTaskInfo->owner, 0);
   return code;
 }
 
@@ -2607,15 +2646,20 @@ int32_t streamExecuteTask(qTaskInfo_t tInfo, SSDataBlock** ppRes, bool* finished
     return pTaskInfo->code;
   }
 
-  if (pTaskInfo->owner != 0) {
+  // Claim ownership atomically. A plain check-then-store under the shared
+  // latch let two callers run the same operator tree, and let
+  // streamClearStatesForOperators() free operator state (a sort's paged spill
+  // buffer, an aggregate's hash table) under a running execution
+  // (TD-7207665826). The reset path claims this field the same way, under the
+  // same latch, so the two can no longer interleave. A loser reports the busy
+  // code only to its caller: writing it into the shared task state would make
+  // the owner's successful execution return QRY_IN_EXEC.
+  if ((curOwner = atomic_val_compare_exchange_64(&pTaskInfo->owner, 0, threadId)) != 0) {
     qError("%s-%p execTask is now executed by thread:%p", GET_TASKID(pTaskInfo), pTaskInfo, (void*)curOwner);
-    pTaskInfo->code = TSDB_CODE_QRY_IN_EXEC;
 
     taosRUnLockLatch(&pTaskInfo->lock);
-    return pTaskInfo->code;
+    return TSDB_CODE_QRY_IN_EXEC;
   }
-
-  pTaskInfo->owner = threadId;
   taosRUnLockLatch(&pTaskInfo->lock);
 
   // Stream compute tasks in the community build run via streamRunner ->

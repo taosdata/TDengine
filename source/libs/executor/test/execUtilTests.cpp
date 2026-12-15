@@ -11503,6 +11503,12 @@ struct ExternalWindowInput {
   int32_t                             broadcastFetchCode = TSDB_CODE_SUCCESS;
   bool                                observedPreparedSelection = false;
   bool                                requirePreparedSelection = true;
+  // Barrier hook: when non-zero, park inside the matching getNext call until
+  // releaseBlock is set. Used to hold a real execution in flight while a
+  // concurrent reset is attempted. Zero keeps every other test unaffected.
+  int32_t           blockAtGetNextCall = 0;
+  std::atomic<bool> enteredBlock{false};
+  std::atomic<bool> releaseBlock{false};
 };
 
 struct ExternalWindowInputBlockSpec {
@@ -11523,6 +11529,12 @@ struct ExternalWindowInputBlockSpec {
 int32_t externalWindowInputNext(SOperatorInfo *pOperator, SSDataBlock **ppBlock) {
   auto *pInput = static_cast<ExternalWindowInput *>(pOperator->info);
   ++pInput->getNextCalls;
+  if (pInput->blockAtGetNextCall != 0 && pInput->blockAtGetNextCall == pInput->getNextCalls) {
+    pInput->enteredBlock.store(true);
+    while (!pInput->releaseBlock.load()) {
+      std::this_thread::yield();
+    }
+  }
   if (pInput->collectReaderObservations && pOperator->pTaskInfo != nullptr &&
       pOperator->pTaskInfo->pStreamRuntimeInfo != nullptr) {
     pInput->getNextReuseModes.push_back(qStreamFetchReuseReader(pOperator->pTaskInfo->pStreamRuntimeInfo));
@@ -14016,6 +14028,70 @@ TEST_F(ExternalWindowOperatorTest, ReaderAggregateRejectsMalformedOrderAndMissin
     EXPECT_EQ(code, TSDB_CODE_STREAM_INTERNAL_ERROR);
     EXPECT_EQ(pBlock, nullptr);
   }
+}
+
+TEST_F(ExternalWindowOperatorTest, StreamResetIsRejectedWhileExecutionIsInFlight) {
+  // Pins the execute-vs-reset mutual exclusion that TD-7207665826 relies on: a
+  // real execution parks inside an operator callback (still holding the task
+  // owner), a concurrent reset must be refused with QRY_IN_EXEC and must not
+  // touch the operator state; once the execution finishes, reset and a further
+  // execution both succeed.
+  stub.set(qExchangeRequestReaderGroupOutput, externalWindowRequestReaderGroups);
+  stub.set(qExchangeReaderGroupOutputMode, externalWindowReaderGroupMode);
+  ExternalWindowFactoryOwner owner;
+  ASSERT_EQ(owner.initReaderAggregate(
+                {makeExternalWindowBlockSpec({11, 12}, {701, 801, 202, 202}, 1000, {1000, 1000}, 1, 1, MAIN_SCAN),
+                 makeExternalWindowEogSpec(202)},
+                {202}),
+            TSDB_CODE_SUCCESS);
+
+  owner.input()->blockAtGetNextCall = 1;
+  int32_t      execCode = TSDB_CODE_SUCCESS;
+  std::thread  exec([&] {
+    bool         finished = false;
+    SSDataBlock *pBlock = nullptr;
+    execCode = streamExecuteTask(owner.pTaskInfo, &pBlock, &finished);
+  });
+
+  // Bounded wait so a broken hook fails the test instead of hanging the run.
+  bool parked = false;
+  for (int32_t i = 0; i < 1000000 && !parked; ++i) {
+    if (owner.input()->enteredBlock.load()) {
+      parked = true;
+      break;
+    }
+    std::this_thread::yield();
+  }
+  if (!parked) {
+    // Release and join before failing: the std::thread destructor would run
+    // std::terminate() on a still-joinable thread (and a late callback would
+    // spin forever), skipping every later test in the binary.
+    owner.input()->releaseBlock.store(true);
+    exec.join();
+    FAIL() << "execution never reached the operator callback";
+  }
+
+  // The executing thread owns the task: reset must be refused and must not run
+  // the operator teardown. Check resetCalls, not getNextCalls -- the parked
+  // thread cannot advance getNextCalls anyway, whereas the reset callback bumps
+  // resetCalls, so only that counter proves the teardown did not run.
+  const int32_t getNextBefore = owner.input()->getNextCalls;
+  const int32_t resetBefore = owner.input()->resetCalls;
+  EXPECT_EQ(streamClearStatesForOperators(owner.pTaskInfo), TSDB_CODE_QRY_IN_EXEC);
+  EXPECT_EQ(owner.input()->getNextCalls, getNextBefore);
+  EXPECT_EQ(owner.input()->resetCalls, resetBefore);
+
+  owner.input()->releaseBlock.store(true);
+  exec.join();
+  EXPECT_EQ(execCode, TSDB_CODE_SUCCESS);
+
+  // Owner released: reset now succeeds and actually runs the reset callback,
+  // then a further execution succeeds too.
+  EXPECT_EQ(streamClearStatesForOperators(owner.pTaskInfo), TSDB_CODE_SUCCESS);
+  EXPECT_GT(owner.input()->resetCalls, resetBefore);
+  bool         finished = false;
+  SSDataBlock *pBlock = nullptr;
+  EXPECT_EQ(streamExecuteTask(owner.pTaskInfo, &pBlock, &finished), TSDB_CODE_SUCCESS);
 }
 
 TEST_F(ExternalWindowOperatorTest, ReaderAggregateLegacyRetainsFirstFetchedData) {
