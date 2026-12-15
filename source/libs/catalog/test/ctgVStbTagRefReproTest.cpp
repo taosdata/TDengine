@@ -39,6 +39,8 @@
 
 #include <gtest/gtest.h>
 
+#include <vector>
+
 #include "catalog.h"
 #include "catalogInt.h"
 #include "taoserror.h"
@@ -217,4 +219,48 @@ TEST(ctgVStbTagRefMerge, colRefMergeKeepsHasFilterCond_plainFirst) {
   bool merged = false;
   runFilterCondMerge(/*filteredChildFirst=*/false, &merged);
   EXPECT_TRUE(merged);
+}
+
+// Maximum-width responses must retain first-seen order and OR filter flags
+// even when another vgroup reports the same column IDs in reverse order.
+TEST(ctgVStbTagRefMerge, maximumWidthKeepsOrderAndFilterFlags) {
+  const int32_t numRefs = 30716;
+  std::vector<SRefColInfo> refs(numRefs);
+  for (int32_t i = 0; i < numRefs; ++i) {
+    refs[i] = makeRef(numRefs - i, "d0", "src_0", "val");
+  }
+  SVSubTablesRsp plainRsp = makeColRefVgRsp(1, 3001, refs.data(), numRefs);
+  for (int32_t i = 0; i < numRefs; ++i) {
+    refs[i].colId = i + 1;
+    refs[i].hasFilterCond = true;
+  }
+  SVSubTablesRsp filteredRsp = makeColRefVgRsp(2, 3002, refs.data(), numRefs);
+  SArray* pSubTablesList = taosArrayInit(2, sizeof(SVSubTablesRsp));
+  taosArrayPush(pSubTablesList, &plainRsp);
+  taosArrayPush(pSubTablesList, &filteredRsp);
+
+  SArray* pLayerRefs = NULL;
+  SHashObj* pRefDbs = NULL;
+  SHashObj* pRefExtSources = NULL;
+  int32_t numOfColRefs = 0;
+  SRefColInfo* pColRefCols = NULL;
+  int32_t numOfTagRefs = 0;
+  SRefColInfo* pTagRefCols = NULL;
+  int32_t code = ctgdTestBuildVStbFirstLayerRefs(pSubTablesList, &pLayerRefs, &pRefDbs, &pRefExtSources,
+                                              &numOfColRefs, &pColRefCols, &numOfTagRefs, &pTagRefCols);
+  EXPECT_EQ(code, TSDB_CODE_SUCCESS);
+  EXPECT_EQ(numOfColRefs, numRefs);
+  if (code == TSDB_CODE_SUCCESS && numOfColRefs == numRefs) {
+    for (int32_t i = 0; i < numRefs; ++i) {
+      EXPECT_EQ(pColRefCols[i].colId, numRefs - i);
+      EXPECT_TRUE(pColRefCols[i].hasFilterCond);
+      EXPECT_STREQ(pColRefCols[i].refTableName, "src_0");
+    }
+  }
+  taosArrayDestroy(pLayerRefs);
+  taosHashCleanup(pRefDbs);
+  taosHashCleanup(pRefExtSources);
+  taosMemoryFree(pColRefCols);
+  taosMemoryFree(pTagRefCols);
+  taosArrayDestroyEx(pSubTablesList, tDestroySVSubTablesRsp);
 }
