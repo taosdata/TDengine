@@ -975,6 +975,7 @@ Java 连接器可能报错的错误码包括 4 种：
 | 0x2310 | can't register JDBC-JNI driver                                  | 不能注册 JNI 驱动                              | 请检查 url 是否填写正确                                                                  |
 | 0x2314 | numeric value out of range                                      | 数字类型超出范围                               | 请检查获取结果集中数值类型是否使用了正确的接口                                           |
 | 0x2315 | unknown taos type in tdengine                                   | 参数传递错误                                   | 在 TDengine 数据类型与 JDBC 数据类型转换时，是否指定了正确的 TDengine 数据类型 |
+| 0x2318 | client I/O error                                                | JDBC 客户端发送 WebSocket 请求或执行 REST 请求时发生 I/O 错误 | 检查 JDBC 客户端与 taosAdapter 之间的网络连接以及 taosAdapter 的运行状态；查看异常原因链和 taosAdapter 日志。如果旧版驱动仅显示 `ERROR (0x2318): null`，这表示驱动未提供异常详情，可查看故障时段的客户端和 taosAdapter 日志。 |
 | 0x2319 | user is required                                                | 参数缺少用户名                                 | 创建连接时缺少用户名信息                                                                 |
 | 0x231A | password is required                                            | 参数缺少密码                                   | 创建连接时缺少密码信息                                                                   |
 | 0x231D | can't create connection with server within                      | 连接失败                                       | 请检查与 taosAdapter 之间的连接情况                                                      |
