@@ -713,6 +713,8 @@ taosanodectl model status [<model_name|all>]
 
 模型启动的默认 readiness 期限由 `taosanode.config.py` 中的 `timeouts["model_startup"]` 控制，默认值为 300 秒。该值是模型进程创建后到端口就绪的总期限，不是单次 TCP 连接超时；单次 TCP 探测仍为 1 秒。模型进程若在期限内提前退出，启动立即失败并输出模型日志路径及日志尾部。`model start --timeout` 仅覆盖本次命令，不修改配置文件。
 
+`taosanodectl -V` / `--version` 保留软件版本 banner，并在下一行输出 `Commit: <完整源码 SHA>`。Linux 和 Windows 的 Full/Lite 产品打包脚本从实际源码目录读取 Git HEAD，将其写入程序目录 `lib/taosanalytics/build-info.json`；Docker 安装同一代码包时沿用该记录。命令只读取包内版本声明和构建元数据，不导入算法依赖，也不在安装机器上运行 Git。使用不含 Git 信息的源码归档构建时，打包器告警并记录 `unknown`；元数据缺失、损坏或 SHA 不合法时，命令仍显示软件版本，commit 显示 `unknown`。SHA 标识打包源码的 HEAD，不包含未提交修改；正式发版应使用可追溯的干净源码提交。该元数据随程序升级替换，不存入保留用户配置的 `cfg` 目录，也不代表主 venv、TSFM runtime 或模型权重的版本。
+
 `resource check` 只比较发布清单和本地状态，不下载或修改资源，并输出模型标识、模型版本、digest、归档大小、状态和备注；它用于展示可下载模型列表。`resource apply` 按发布清单同步下载并显式安装或升级资源。`resource import` 导入本地包。`resource list` 不访问远端，输出本机已安装模型的上述元数据、部署时间、安装状态、服务状态、PID 和端口，并合并当前下载/导入任务的状态和进度。资源不存在或校验失败时返回非零，并保留当前可用版本。
 
 对外展示时，`resource check` 的资源状态使用 `missing`、`installed`、`outdated`、`downloading` 和 `failed`；`resource list` 的服务状态使用 `running`、`stopped`，任务进行中可显示 `downloading`、`verifying` 或 `importing`。`check` 表示“发布清单中有什么以及本机是否满足”，`list` 表示“本机现在有什么以及正在做什么”，二者都不会隐式下载资源。

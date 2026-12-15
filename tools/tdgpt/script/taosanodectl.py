@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import subprocess
 import sys
@@ -46,7 +47,7 @@ COMMANDS = {
     ("resource", "upgrade-recover"): "runtime-upgrade-recover",
 }
 
-VERSION_BANNER = "TDgpt - TDengine TSDB(c) Time-Series Data Analytics Platform (ver {version})"
+VERSION_BANNER = "TDgpt - TDengine TSDB(c) Time-Series Data Analytics Platform (ver {version})\nCommit: {commit}"
 
 
 def get_version_banner(script_path: Path | None = None) -> str:
@@ -66,7 +67,15 @@ def get_version_banner(script_path: Path | None = None) -> str:
             re.MULTILINE,
         )
         if match:
-            return VERSION_BANNER.format(version=match.group(1))
+            commit = "unknown"
+            try:
+                metadata = json.loads(version_file.with_name("build-info.json").read_text(encoding="utf-8"))
+                recorded = metadata.get("commit") if isinstance(metadata, dict) else None
+                if isinstance(recorded, str) and re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", recorded):
+                    commit = recorded.lower()
+            except (OSError, ValueError):
+                pass
+            return VERSION_BANNER.format(version=match.group(1), commit=commit)
     raise RuntimeError("unable to locate the TDgpt version information")
 
 
