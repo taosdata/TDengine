@@ -616,6 +616,7 @@ typedef struct SVirtualTableNode {
   SNodeList*         refTables;
   SArray*            pExtSourceNames;  // SArray<char*> external source names (super table path)
   bool               hasReferenceBinding;
+  bool               sameRefPrecision;  // all source DB precisions verified during stream translation
   bool               hasFilterCond;  // any child column or referenced leaf has a saved external filter
   // TIME_ALIGN: when pAlignCols != NULL the table is the output of TABLE(TIME_ALIGN(...)).
   SArray*            pAlignCols;     // SArray<SAlignOutCol>; method is PREV or NEXT

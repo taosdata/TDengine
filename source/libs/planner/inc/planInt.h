@@ -254,6 +254,7 @@ SNode* planGetTemporalJoinTimeCond(const SJoinLogicNode* pJoin);
 int32_t planCreateIsNotNullCond(const SNode* pExpr, SNode** ppCond);
 int32_t planCreateJoinInputSort(SLogicNode* pChild, SNode* pKey, EOrder order,
                                 SLogicNode** ppSort);
+SColumnNode* planSingleDataColumn(SNode* pExpr);
 void planSetParentOrder(SLogicNode* pNode, EOrder order,
                         SLogicNode* pNodeForcePropagate);
 // Defined in planSpliter.c; shared so planReplaceMergeWithSort builds the same

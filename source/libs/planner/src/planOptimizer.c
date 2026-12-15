@@ -51,6 +51,8 @@
 #define OPTIMIZE_FLAG_LAST_SMA_NOTNULL OPTIMIZE_FLAG_MASK(8)
 #define OPTIMIZE_FLAG_FQ_UNIQUE_LOCAL OPTIMIZE_FLAG_MASK(10)
 
+#define OPTIMIZE_FLAG_PDA_MISS         OPTIMIZE_FLAG_MASK(11)
+
 #define OPTIMIZE_FLAG_SET_MASK(val, mask)   (val) |= (mask)
 #define OPTIMIZE_FLAG_CLEAR_MASK(val, mask) (val) &= (~(mask))
 #define OPTIMIZE_FLAG_TEST_MASK(val, mask)  (((val) & (mask)) != 0)
@@ -962,6 +964,54 @@ static int32_t optVisitNodes(SOptimizeContext* pCxt, SLogicNode* pNode, FOptimiz
   return TSDB_CODE_SUCCESS;
 }
 
+static EDealRes checkOrderDependentFunc(SNode* pNode, void* pContext) {
+  if (QUERY_NODE_FUNCTION == nodeType(pNode)) {
+    SFunctionNode* pFunc = (SFunctionNode*)pNode;
+    if (FUNCTION_TYPE_RAND == pFunc->funcType || fmIsUserDefinedFunc(pFunc->funcId) ||
+        fmIsVolatileFunc(pFunc->funcId)) {
+      *(bool*)pContext = true;
+      return DEAL_RES_END;
+    }
+  }
+  return DEAL_RES_CONTINUE;
+}
+
+static bool streamCanScanDesc(SScanLogicNode* pScan) {
+  SLogicNode* pParent = pScan->node.pParent;
+  if (SP_PARTITION_ROWS == pScan->placeholderType || NULL == pParent ||
+      (QUERY_NODE_LOGIC_PLAN_AGG != nodeType(pParent) && QUERY_NODE_LOGIC_PLAN_WINDOW != nodeType(pParent))) {
+    return false;
+  }
+
+  EScanOrder order = SCAN_ORDER_ASC;
+  if (TSDB_CODE_SUCCESS != scanPathOptGetScanOrder(pScan, &order) || SCAN_ORDER_DESC != order) {
+    return false;
+  }
+
+  // ScanPath precedes PushDownCondition. A filter still on the parent may
+  // evaluate once per input row after it moves onto this scan.
+  bool dependent = false;
+  nodesWalkExpr(pParent->pConditions, checkOrderDependentFunc, &dependent);
+  nodesWalkExpr(pScan->node.pConditions, checkOrderDependentFunc, &dependent);
+  SNode* pNode = NULL;
+  FOREACH(pNode, scanPathOptGetAllFuncs(pParent)) {
+    SFunctionNode* pFunc = (SFunctionNode*)pNode;
+    switch (pFunc->funcType) {
+      case FUNCTION_TYPE_LAST:
+      case FUNCTION_TYPE_LAST_PARTIAL:
+      case FUNCTION_TYPE_LAST_ROW:
+      case FUNCTION_TYPE_COUNT:
+      case FUNCTION_TYPE_MIN:
+      case FUNCTION_TYPE_MAX:
+        nodesWalkExprs(pFunc->pParameterList, checkOrderDependentFunc, &dependent);
+        break;
+      default:
+        return false;
+    }
+  }
+  return !dependent;
+}
+
 static int32_t scanPathOptimizeNode(SOptimizeContext* pCxt, SLogicNode* pNode) {
   if (nodeType(pNode) == QUERY_NODE_LOGIC_PLAN_VIRTUAL_TABLE_SCAN) {
     SVirtualScanLogicNode* scan = (SVirtualScanLogicNode*)pNode;
@@ -973,11 +1023,14 @@ static int32_t scanPathOptimizeNode(SOptimizeContext* pCxt, SLogicNode* pNode) {
   }
   if (!scanPathOptMayBeOptimized(pNode, NULL)) return TSDB_CODE_SUCCESS;
   if (inStreamCalcClause(pCxt->pPlanCxt)) {
-    // Stream calc skips scan-path rewrites, but consumers still need the native scan's
-    // timestamp direction before the tree is split into reader and runner subplans.
+    // Change direction only. Stream readers do not use the batch SMA/cache rewrites.
     SScanLogicNode* pScan = (SScanLogicNode*)pNode;
     if (pScan != NULL) {
       if (pScan->scanType == SCAN_TYPE_TABLE || pScan->scanType == SCAN_TYPE_TABLE_MERGE) {
+        if (streamCanScanDesc(pScan)) {
+          scanPathOptSetScanOrder(SCAN_ORDER_DESC, pScan);
+        }
+        // A pinned or repeated scan may have kept its original sequence.
         pScan->node.outputTsOrder = pScan->scanSeq[0] > 0 ? ORDER_ASC : ORDER_DESC;
         planSetParentOrder(pScan->node.pParent, pScan->node.outputTsOrder, NULL);
       }
@@ -5283,6 +5336,8 @@ static int32_t pdcDealSetOpProject(SOptimizeContext* pCxt, SProjectLogicNode* pS
   return code;
 }
 
+static bool vstableAggShouldBeOptimized(SLogicNode* pNode, void* pCtx);
+
 static int32_t pdcDealProject(SOptimizeContext* pCxt, SProjectLogicNode* pProject) {
   if (NULL == pProject->node.pConditions ||
       OPTIMIZE_FLAG_TEST_MASK(pProject->node.optimizedFlag, OPTIMIZE_FLAG_PUSH_DOWN_CONDE)) {
@@ -5322,6 +5377,13 @@ static int32_t pdcDealProject(SOptimizeContext* pCxt, SProjectLogicNode* pProjec
   }
 
   if (NULL != pChild->pLimit || NULL != pChild->pSlimit) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  // A condition on the result belongs after the stream's source partials
+  // have merged. Pushing it into Aggregate would prevent that rewrite.
+  if (inStreamCalcClause(pCxt->pPlanCxt) && vstableAggShouldBeOptimized(pChild, pCxt)) {
+    OPTIMIZE_FLAG_SET_MASK(pProject->node.optimizedFlag, OPTIMIZE_FLAG_PUSH_DOWN_CONDE);
     return TSDB_CODE_SUCCESS;
   }
 
@@ -15413,6 +15475,77 @@ _return:
   return code;
 }
 
+static bool isStrictUnaryMath(const SFunctionNode* pFunc) {
+  if (1 != LIST_LENGTH(pFunc->pParameterList)) return false;
+  switch (pFunc->funcType) {
+    case FUNCTION_TYPE_ABS:
+    case FUNCTION_TYPE_SQRT:
+    case FUNCTION_TYPE_CEIL:
+    case FUNCTION_TYPE_FLOOR:
+    case FUNCTION_TYPE_ROUND:
+    case FUNCTION_TYPE_LOG:
+    case FUNCTION_TYPE_LN:
+    case FUNCTION_TYPE_EXP:
+    case FUNCTION_TYPE_SIN:
+    case FUNCTION_TYPE_COS:
+    case FUNCTION_TYPE_TAN:
+    case FUNCTION_TYPE_ASIN:
+    case FUNCTION_TYPE_ACOS:
+    case FUNCTION_TYPE_ATAN:
+    case FUNCTION_TYPE_DEGREES:
+    case FUNCTION_TYPE_RADIANS:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// WHEN predicates may depend on the current window but must not inspect
+// virtual-table identity, tags or values from another runtime binding.
+static EDealRes checkSelectorFunction(SNode* node, void* context) {
+  if (nodeType(node) != QUERY_NODE_FUNCTION) return DEAL_RES_CONTINUE;
+  SFunctionNode* func = (SFunctionNode*)node;
+  if (isStrictUnaryMath(func) || func->funcType == FUNCTION_TYPE_TWSTART || func->funcType == FUNCTION_TYPE_TWEND ||
+      func->funcType == FUNCTION_TYPE_TWDURATION || func->funcType == FUNCTION_TYPE_TWROWNUM) {
+    return DEAL_RES_CONTINUE;
+  }
+  *(bool*)context = true;
+  return DEAL_RES_END;
+}
+
+// At timestamps supplied only by another source the virtual row still has
+// a timestamp. A pushed selector must ignore that row for every CASE arm.
+static bool selectorNullOnMissingSource(SNode* pExpr) {
+  if (!pExpr) return false;
+  switch (nodeType(pExpr)) {
+    case QUERY_NODE_COLUMN: {
+      SColumnNode* col = (SColumnNode*)pExpr;
+      return COLUMN_TYPE_COLUMN == col->colType && !col->isPrimTs && col->colId > PRIMARYKEY_TIMESTAMP_COL_ID;
+    }
+    case QUERY_NODE_VALUE:
+      return ((SValueNode*)pExpr)->isNull;
+    case QUERY_NODE_CASE_WHEN: {
+      SCaseWhenNode* expr = (SCaseWhenNode*)pExpr;
+      SNode* arm = NULL;
+      FOREACH(arm, expr->pWhenThenList) {
+        if (!selectorNullOnMissingSource(((SWhenThenNode*)arm)->pThen)) return false;
+      }
+      return !expr->pElse || selectorNullOnMissingSource(expr->pElse);
+    }
+    case QUERY_NODE_OPERATOR: {
+      SOperatorNode* op = (SOperatorNode*)pExpr;
+      if (op->opType != OP_TYPE_MINUS && (op->opType < OP_TYPE_ADD || op->opType > OP_TYPE_REM)) return false;
+      return selectorNullOnMissingSource(op->pLeft) || selectorNullOnMissingSource(op->pRight);
+    }
+    case QUERY_NODE_FUNCTION: {
+      SFunctionNode* func = (SFunctionNode*)pExpr;
+      return isStrictUnaryMath(func) && selectorNullOnMissingSource(nodesListGetNode(func->pParameterList, 0));
+    }
+    default:
+      return false;
+  }
+}
+
 static bool pdaSelectInputsAreIndependent(SAggLogicNode* pAgg, SVirtualScanLogicNode* pVScan) {
   if (virtualScanContainsAlign(pVScan) || pVScan->hasFilterCond || NULL != pVScan->node.pConditions ||
       NULL != pVScan->node.pLimit || NULL != pVScan->node.pSlimit) {
@@ -15423,8 +15556,9 @@ static bool pdaSelectInputsAreIndependent(SAggLogicNode* pAgg, SVirtualScanLogic
   FOREACH(pAggFunc, pAgg->pAggFuncs) {
     SFunctionNode* pFunc = (SFunctionNode*)pAggFunc;
     int32_t numParams = (FUNCTION_TYPE_FIRST == pFunc->funcType || FUNCTION_TYPE_LAST == pFunc->funcType) ? 2 : 1;
-    if (pFunc->isDistinct || LIST_LENGTH(pFunc->pParameterList) != numParams ||
-        QUERY_NODE_COLUMN != nodeType(nodesListGetNode(pFunc->pParameterList, 0))) {
+    if (pFunc->isDistinct || LIST_LENGTH(pFunc->pParameterList) != numParams) return false;
+    SNode* value = nodesListGetNode(pFunc->pParameterList, 0);
+    if (QUERY_NODE_COLUMN != nodeType(value) && (numParams != 2 || !selectorNullOnMissingSource(value))) {
       return false;
     }
   }
@@ -15451,6 +15585,8 @@ static bool pdaMayBeOptimized(SLogicNode* pNode, void* pCtx) {
     return false;
   }
 
+  if (OPTIMIZE_FLAG_TEST_MASK(pNode->optimizedFlag, OPTIMIZE_FLAG_PDA_MISS)) return false;
+
   SVirtualScanLogicNode* pVScan = (SVirtualScanLogicNode*)nodesListGetNode(pNode->pChildren, 0);
   SNodeList* sources = pVScan->pDeferredSourceScans ? pVScan->pDeferredSourceScans : pVScan->node.pChildren;
   if (LIST_LENGTH(sources) < 2) return false;
@@ -15476,6 +15612,10 @@ static bool pdaMayBeOptimized(SLogicNode* pNode, void* pCtx) {
   bool            hasSelectFunc = false;
   FOREACH(pAggFunc, pAgg->pAggFuncs) {
     SFunctionNode *pFunc = (SFunctionNode *)pAggFunc;
+    if (inStreamCalcClause(((SOptimizeContext*)pCtx)->pPlanCxt) &&
+        FUNCTION_TYPE_LAST != pFunc->funcType && FUNCTION_TYPE_FIRST != pFunc->funcType) {
+      return false;
+    }
     // REPEAT_SCAN_FUNC (exact PERCENTILE) is single-table two-pass only: it has no
     // partial/merge func pair, so PushDownAgg must not distribute it per origin scan.
     // Leave the AGG -> VirtualScan shape to the VtableTwoPass rule instead.
@@ -15616,11 +15756,16 @@ typedef struct SPdaRewriteCxt {
   int32_t         code;
 } SPdaRewriteCxt;
 
-static EDealRes pdaRewriteExternalColumn(SNode** ppNode, void* pContext) {
+static EDealRes pdaRewriteSourceColumn(SNode** ppNode, void* pContext) {
   if (QUERY_NODE_COLUMN != nodeType(*ppNode)) return DEAL_RES_CONTINUE;
 
   SPdaRewriteCxt* pCxt = (SPdaRewriteCxt*)pContext;
-  SNode*          pScanCol = findDepScanCol(pCxt->pScan, (SColumnNode*)*ppNode);
+  SColumnNode*    col = (SColumnNode*)*ppNode;
+  if (col->colType == COLUMN_TYPE_PLACE_HOLDER) return DEAL_RES_CONTINUE;
+  bool primary = col->isPrimTs || col->colId == PRIMARYKEY_TIMESTAMP_COL_ID;
+  SNode* pScanCol = primary && SCAN_TYPE_EXTERNAL != pCxt->pScan->scanType
+                        ? findPrimaryTsScanCol(pCxt->pScan)
+                        : findDepScanCol(pCxt->pScan, col);
   if (NULL == pScanCol) return DEAL_RES_CONTINUE;
 
   SNode* pNew = NULL;
@@ -15631,39 +15776,33 @@ static EDealRes pdaRewriteExternalColumn(SNode** ppNode, void* pContext) {
   return DEAL_RES_IGNORE_CHILD;
 }
 
-static int32_t mergeAggFuncToAggNode(SAggLogicNode* pAgg, SFunctionNode* pFunc, SScanLogicNode* pScan) {
-  int32_t code = TSDB_CODE_SUCCESS;
-  SNode  *ppFuncNode = NULL;
-  PLAN_ERR_JRET(nodesCloneNode((SNode *)pFunc, &ppFuncNode));
-  if (FUNCTION_TYPE_FIRST == pFunc->funcType || FUNCTION_TYPE_LAST == pFunc->funcType) {
-    SFunctionNode* pNewFunc = (SFunctionNode*)ppFuncNode;
-    SListCell* pTsCell = nodesListGetCell(pNewFunc->pParameterList, 1);
+static int32_t mergeAggFuncToAggNode(SAggLogicNode* pAgg, SFunctionNode** ppFunc, SScanLogicNode* pScan) {
+  SFunctionNode* pFunc = *ppFunc;
+  bool selector = FUNCTION_TYPE_FIRST == pFunc->funcType || FUNCTION_TYPE_LAST == pFunc->funcType;
+  if (selector) {
+    SListCell* pTsCell = nodesListGetCell(pFunc->pParameterList, 1);
     SNode* pTs = NULL;
-    PLAN_ERR_JRET(nodesCloneNode(findPrimaryTsScanCol(pScan), &pTs));
+    PLAN_ERR_RET(nodesCloneNode(findPrimaryTsScanCol(pScan), &pTs));
     nodesDestroyNode(pTsCell->pNode);
     pTsCell->pNode = pTs;
   }
-  if (SCAN_TYPE_EXTERNAL == pScan->scanType) {
+  if (SCAN_TYPE_EXTERNAL == pScan->scanType ||
+      (selector && QUERY_NODE_COLUMN != nodeType(nodesListGetNode(pFunc->pParameterList, 0)))) {
     SPdaRewriteCxt cxt = {.pScan = pScan, .code = TSDB_CODE_SUCCESS};
-    nodesRewriteExpr(&ppFuncNode, pdaRewriteExternalColumn, &cxt);
-    PLAN_ERR_JRET(cxt.code);
+    nodesRewriteExprs(pFunc->pParameterList, pdaRewriteSourceColumn, &cxt);
+    PLAN_ERR_RET(cxt.code);
   }
-  PLAN_ERR_JRET(nodesListMakeAppend(&pAgg->pAggFuncs, (SNode *)ppFuncNode));
-  pAgg->hasLast |= fmIsLastFunc(((SFunctionNode *)ppFuncNode)->funcId);
-  pAgg->hasLastRow |= fmIsLastRowFunc(((SFunctionNode *)ppFuncNode)->funcId);
-  pAgg->hasTimeLineFunc |= fmIsTimelineFunc(((SFunctionNode *)ppFuncNode)->funcId);
-  pAgg->onlyHasKeepOrderFunc &= fmIsKeepOrderFunc((SFunctionNode *)ppFuncNode);
+  PLAN_ERR_RET(nodesListMakeAppend(&pAgg->pAggFuncs, (SNode*)pFunc));
+  *ppFunc = NULL;
+  pAgg->hasLast |= fmIsLastFunc(pFunc->funcId);
+  pAgg->hasLastRow |= fmIsLastRowFunc(pFunc->funcId);
+  pAgg->hasTimeLineFunc |= fmIsTimelineFunc(pFunc->funcId);
+  pAgg->onlyHasKeepOrderFunc &= fmIsKeepOrderFunc(pFunc);
   pAgg->hasGroupKeyOptimized = false;
   pAgg->hasGroup = false;
   pAgg->isGroupTb = false;
   pAgg->isPartTb = false;
-  return code;
-_return:
-  nodesDestroyNode(ppFuncNode);
-  if (TSDB_CODE_SUCCESS != code) {
-    planError("%s failed since %s", __func__, tstrerror(code));
-  }
-  return code;
+  return TSDB_CODE_SUCCESS;
 }
 
 static void pdaRemoveSyntheticRemotePkSort(SScanLogicNode* pScan) {
@@ -15728,28 +15867,58 @@ static int32_t indexPdaSources(SVirtualScanLogicNode* pVScan, SHashObj* origins,
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t rebuildPlanForPdaOptimize(SColumnNode* col, SFunctionNode* func, SHashObj* origins,
-                                         SHashObj* groups, bool* skipped) {
+typedef struct {
+  SVirtualScanLogicNode* vscan;
+  SHashObj*              columns;
+  SHashObj*              origins;
+  SScanLogicNode*        source;
+  bool                   rejected;
+} SPdaInput;
+
+// Resolve the value and its WHEN predicates together. The implicit timestamp
+// is bound separately, once we know which source owns the value.
+static EDealRes pdaResolveInput(SNode* node, void* context) {
+  SPdaInput* input = context;
+  if (nodeType(node) != QUERY_NODE_COLUMN) return checkSelectorFunction(node, &input->rejected);
+  SColumnNode* col = (SColumnNode*)node;
+  if (col->colType == COLUMN_TYPE_PLACE_HOLDER) return DEAL_RES_CONTINUE;
+  if (col->colType != COLUMN_TYPE_COLUMN) {
+    input->rejected = true;
+    return DEAL_RES_END;
+  }
+  if (col->isPrimTs || col->colId == PRIMARYKEY_TIMESTAMP_COL_ID) return DEAL_RES_CONTINUE;
+
+  SColumnNode** vcol = taosHashGet(input->columns, &col->colId, sizeof(col->colId));
+  if (vcol && strcmp((*vcol)->colName, col->colName) == 0) {
+    copyPdaColumnRef(col, *vcol);
+  } else {
+    syncPdaColumnRef(input->vscan, col);
+  }
   SPdaColumnKey key;
   size_t len = pdaColumnKey(&key, col->refSourceName, col->refDbName, col->refTableName, col->refColName);
-  SScanLogicNode** origin = col->hasRef ? taosHashGet(origins, key.bytes, len) : NULL;
-  if (!origin) {
-    *skipped = true;
-    return TSDB_CODE_SUCCESS;
+  SScanLogicNode** source = col->hasRef ? taosHashGet(input->origins, key.bytes, len) : NULL;
+  if (!source || (input->source && input->source != *source)) {
+    input->rejected = true;
+    return DEAL_RES_END;
   }
-  SAggLogicNode** group = taosHashGet(groups, origin, POINTER_BYTES);
-  if (group) return mergeAggFuncToAggNode(*group, func, *origin);
+  input->source = *source;
+  return DEAL_RES_CONTINUE;
+}
+
+static int32_t rebuildPlanForPdaOptimize(SScanLogicNode* source, SFunctionNode** ppFunc, SHashObj* groups) {
+  SAggLogicNode** group = taosHashGet(groups, &source, POINTER_BYTES);
+  if (group) return mergeAggFuncToAggNode(*group, ppFunc, source);
 
   int32_t code = TSDB_CODE_SUCCESS;
   SAggLogicNode* agg = NULL;
   SScanLogicNode* scan = NULL;
-  PLAN_ERR_JRET(nodesCloneNode((SNode*)*origin, (SNode**)&scan));
+  PLAN_ERR_JRET(nodesCloneNode((SNode*)source, (SNode**)&scan));
   pdaRemoveSyntheticRemotePkSort(scan);
   PLAN_ERR_JRET(nodesMakeNode(QUERY_NODE_LOGIC_PLAN_AGG, (SNode**)&agg));
-  PLAN_ERR_JRET(mergeAggFuncToAggNode(agg, func, scan));
+  PLAN_ERR_JRET(mergeAggFuncToAggNode(agg, ppFunc, scan));
   PLAN_ERR_JRET(nodesListMakeAppend(&agg->node.pChildren, (SNode*)scan));
   scan = NULL;
-  PLAN_ERR_JRET(taosHashPut(groups, origin, POINTER_BYTES, &agg, POINTER_BYTES));
+  PLAN_ERR_JRET(taosHashPut(groups, &source, POINTER_BYTES, &agg, POINTER_BYTES));
   return TSDB_CODE_SUCCESS;
 _return:
   nodesDestroyNode((SNode*)scan);
@@ -15774,18 +15943,14 @@ static void destroyAggLogicNode(void* data) {
 //       \> Agg -> TableScan
 //       \> Agg -> TableScan
 
-static int32_t pdaOptimize(SOptimizeContext* pCxt, SLogicSubplan* pLogicSubplan) {
+static int32_t pdaTryAggregate(SOptimizeContext* pCxt, SLogicSubplan* pLogicSubplan, SAggLogicNode* pAgg) {
   int32_t          code = TSDB_CODE_SUCCESS;
   SMergeLogicNode* pMerge = NULL;
-  SAggLogicNode*   pAgg = (SAggLogicNode*)optFindPossibleNode(pLogicSubplan->pNode, pdaMayBeOptimized, &code);
-  if (NULL == pAgg) {
-    return code;
-  }
+  SFunctionNode*   copy = NULL;
 
   SVirtualScanLogicNode *pVScan = (SVirtualScanLogicNode*)nodesListGetNode(pAgg->node.pChildren, 0);
   PLAN_ERR_RET(planMaterializeVirtualScanSources(pVScan));
   SNode                 *pAggFunc = NULL;
-  bool                   skipped = false;
   SHashObj              *pAggNodeMap = taosHashInit(LIST_LENGTH(pAgg->pAggFuncs), taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), true, HASH_ENTRY_LOCK);
   int32_t sourceCount = LIST_LENGTH(pVScan->node.pChildren);
   SHashObj* origins = taosHashInit(sourceCount, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false, HASH_NO_LOCK);
@@ -15796,35 +15961,22 @@ static int32_t pdaOptimize(SOptimizeContext* pCxt, SLogicSubplan* pLogicSubplan)
 
   PLAN_ERR_JRET(indexPdaSources(pVScan, origins, columns));
   FOREACH(pAggFunc, pAgg->pAggFuncs) {
-    SFunctionNode *pFunc = (SFunctionNode *)pAggFunc;
-    SNode         *pParam = NULL;
-    FOREACH(pParam, pFunc->pParameterList) {
-      if ((FUNCTION_TYPE_FIRST == pFunc->funcType || FUNCTION_TYPE_LAST == pFunc->funcType) &&
-          pParam != nodesListGetNode(pFunc->pParameterList, 0)) {
-        // The remaining parameters identify the source row, not another source.
-        continue;
-      }
-      if (QUERY_NODE_COLUMN == nodeType(pParam)) {
-        SColumnNode *pCol = (SColumnNode *)pParam;
-        SColumnNode** vcol = taosHashGet(columns, &pCol->colId, sizeof(pCol->colId));
-        if (vcol && strcmp((*vcol)->colName, pCol->colName) == 0) {
-          copyPdaColumnRef(pCol, *vcol);
-        } else {
-          syncPdaColumnRef(pVScan, pCol);
-        }
-        if (pCol->colType == COLUMN_TYPE_TAG) {
-          // If the column is a tag column, we should not optimize the aggregation. Since tag will be read from the
-          // virtual tablescan operator.
-          goto _return;
-        }
-        PLAN_ERR_JRET(rebuildPlanForPdaOptimize(pCol, pFunc, origins, pAggNodeMap, &skipped));
-        if (skipped) {
-          // An agg func has no source-table scan (e.g. COUNT(*) -> COUNT(ts)); rewriting without it
-          // would produce a plan with fewer outputs than the original agg. Bail out entirely.
-          goto _return;
-        }
+    // Resolve bindings on a private copy. A later miss must leave the
+    // original aggregate usable above VirtualScan.
+    PLAN_ERR_JRET(nodesCloneNode(pAggFunc, (SNode**)&copy));
+    SPdaInput input = {.vscan = pVScan, .columns = columns, .origins = origins};
+    if (FUNCTION_TYPE_FIRST == copy->funcType || FUNCTION_TYPE_LAST == copy->funcType) {
+      nodesWalkExpr(nodesListGetNode(copy->pParameterList, 0), pdaResolveInput, &input);
+    } else {
+      SNode* param = NULL;
+      FOREACH(param, copy->pParameterList) {
+        if (QUERY_NODE_VALUE == nodeType(param)) continue;
+        if (QUERY_NODE_COLUMN != nodeType(param) || input.source) goto _return;
+        pdaResolveInput(param, &input);
       }
     }
+    if (input.rejected || !input.source) goto _return;
+    PLAN_ERR_JRET(rebuildPlanForPdaOptimize(input.source, &copy, pAggNodeMap));
   }
 
   if (taosHashGetSize(pAggNodeMap) != LIST_LENGTH(pVScan->node.pChildren)) {
@@ -15873,11 +16025,23 @@ static int32_t pdaOptimize(SOptimizeContext* pCxt, SLogicSubplan* pLogicSubplan)
   return code;
 _return:
   nodesDestroyNode((SNode*)pMerge);
-  taosHashSetFreeFp(pAggNodeMap, destroyAggLogicNode);
+  nodesDestroyNode((SNode*)copy);
+  if (pAggNodeMap) taosHashSetFreeFp(pAggNodeMap, destroyAggLogicNode);
   taosHashCleanup(origins);
   taosHashCleanup(columns);
   taosHashCleanup(pAggNodeMap);
   return code;
+}
+
+static int32_t pdaOptimize(SOptimizeContext* pCxt, SLogicSubplan* pLogicSubplan) {
+  SAggLogicNode* agg = NULL;
+  while ((agg = (SAggLogicNode*)optFindPossibleNode(pLogicSubplan->pNode, pdaMayBeOptimized, pCxt)) != NULL) {
+    PLAN_ERR_RET(pdaTryAggregate(pCxt, pLogicSubplan, agg));
+    if (pCxt->optimized) break;
+    // A missing binding is local to this candidate, e.g. one arm of UNION ALL.
+    OPTIMIZE_FLAG_SET_MASK(agg->node.optimizedFlag, OPTIMIZE_FLAG_PDA_MISS);
+  }
+  return TSDB_CODE_SUCCESS;
 }
 
 static bool functionHasTagOrPkParam(SFunctionNode* pFunc) {
@@ -18084,7 +18248,7 @@ static int32_t vstableRewritePartialFuncForScan(SFunctionNode* pFunc, SScanLogic
     // the final LAST_ROW merge.
     SPdaRewriteCxt cxt = {.pScan = pScan, .code = TSDB_CODE_SUCCESS};
     SNode* pNode = (SNode*)pFunc;
-    nodesRewriteExpr(&pNode, pdaRewriteExternalColumn, &cxt);
+    nodesRewriteExpr(&pNode, pdaRewriteSourceColumn, &cxt);
     PLAN_ERR_JRET(cxt.code);
   } else {
     SVstbNullRewriteCxt cxt = {.code = TSDB_CODE_SUCCESS};
@@ -18962,6 +19126,29 @@ static bool vscanRefsInterleaveSourceTables(SVirtualScanLogicNode* pVscan) {
   return interleaved;
 }
 
+static bool streamSelectorsCanPushDown(SAggLogicNode* agg, SVirtualScanLogicNode* scan) {
+  SNode* node = NULL;
+  FOREACH(node, agg->pAggFuncs) {
+    SFunctionNode* func = (SFunctionNode*)node;
+    if (func->isDistinct || LIST_LENGTH(func->pParameterList) != 2) return false;
+    SNode* value = nodesListGetNode(func->pParameterList, 0);
+    // FIRST needs a one-to-one timestamp mapping. Counts, extrema and
+    // row selectors cannot run on samples before virtual row assembly.
+    if (func->funcType == FUNCTION_TYPE_FIRST) {
+      if (!scan->sameRefPrecision || nodeType(value) != QUERY_NODE_COLUMN) return false;
+    } else if (func->funcType != FUNCTION_TYPE_LAST) {
+      return false;
+    }
+    if (!selectorNullOnMissingSource(value) || !planSingleDataColumn(value)) return false;
+    if (nodeType(value) != QUERY_NODE_COLUMN) {
+      bool rejected = false;
+      nodesWalkExpr(value, checkSelectorFunction, &rejected);
+      if (rejected) return false;
+    }
+  }
+  return true;
+}
+
 static bool vstableAggShouldBeOptimized(SLogicNode* pNode, void* pCtx) {
   SOptimizeContext* pCxt = (SOptimizeContext*)pCtx;
   if (QUERY_NODE_LOGIC_PLAN_AGG != nodeType(pNode)) {
@@ -19098,7 +19285,7 @@ static bool vstableAggShouldBeOptimized(SLogicNode* pNode, void* pCtx) {
         // In stream calc, the VTB_AGG pushdown reader cannot scatter results correctly when
         // the virtual table interleaves column refs across multiple physical source tables
         // (see vscanRefsInterleaveSourceTables). Fall back to the unoptimized VTB_SCAN path.
-        if (isStreamCalc && vscanRefsInterleaveSourceTables(pVscan)) {
+        if (isStreamCalc && (!streamSelectorsCanPushDown(pAgg, pVscan) || vscanRefsInterleaveSourceTables(pVscan))) {
           return false;
         }
         if (vstableHasExternalExecutionUnit(pVscan) &&

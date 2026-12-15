@@ -964,6 +964,7 @@ static int32_t virtualTableNodeCopy(const SVirtualTableNode * pSrc, SVirtualTabl
   COPY_SCALAR_FIELD(placeholderType);
   COPY_SCALAR_FIELD(hasFilterCond);
   COPY_SCALAR_FIELD(hasReferenceBinding);
+  COPY_SCALAR_FIELD(sameRefPrecision);
   CLONE_OBJECT_FIELD(pMeta, tableMetaClone);
   CLONE_OBJECT_FIELD(pVgroupList, vgroupsInfoClone);
   CLONE_NODE_LIST_FIELD(refTables);
@@ -1246,6 +1247,7 @@ static int32_t logicVirtualScanCopy(const SVirtualScanLogicNode * pSrc, SVirtual
   COPY_SCALAR_FIELD(deferredScanPathDone);
   COPY_SCALAR_FIELD(canDeferSources);
   COPY_SCALAR_FIELD(hasReferenceBinding);
+  COPY_SCALAR_FIELD(sameRefPrecision);
   COPY_SCALAR_FIELD(scanAllCols);
   CLONE_NODE_LIST_FIELD(pScanCols);
   CLONE_NODE_LIST_FIELD(pScanPseudoCols);
