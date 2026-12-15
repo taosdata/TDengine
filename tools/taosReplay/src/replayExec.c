@@ -2247,6 +2247,80 @@ static void *replayUnfinishedWatchdog(void *param) {
   return NULL;
 }
 
+/* Progress output. A replay of a large recording runs for tens of minutes, so
+ * silence is indistinguishable from a hang: report every 100k executed calls,
+ * and say something when the counters stop moving. */
+#define REPLAY_PROGRESS_STEP 100000
+#define REPLAY_PROGRESS_TICK_MS 1000
+#define REPLAY_PROGRESS_STALL_MS 30000
+
+typedef struct {
+  SReplayShared *shared;
+  int32_t        totalCalls;
+  int64_t        startMonoMs;
+} SReplayProgress;
+
+static void replayProgressSay(const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  (void)vprintf(fmt, ap);
+  va_end(ap);
+  (void)fflush(stdout);
+}
+
+static void *replayProgressMain(void *param) {
+  SReplayProgress *progress = (SReplayProgress *)param;
+  SReplayShared   *sh = progress->shared;
+  int32_t          nextMark = REPLAY_PROGRESS_STEP;
+  int32_t          lastExecuted = -1;
+  int64_t          lastMoveMs = taosGetMonoTimestampMs();
+
+  for (;;) {
+    (void)taosThreadMutexLock(&sh->depLock);
+    bool done = sh->replayDone;
+    (void)taosThreadMutexUnlock(&sh->depLock);
+    if (done) break;
+
+    taosMsleep(REPLAY_PROGRESS_TICK_MS);
+
+    int32_t executed;
+    int32_t skipped;
+    int32_t errors;
+    (void)taosThreadMutexLock(&sh->statLock);
+    executed = sh->executed;
+    skipped = sh->skipped;
+    errors = sh->errors;
+    (void)taosThreadMutexUnlock(&sh->statLock);
+
+    int64_t nowMs = taosGetMonoTimestampMs();
+    if (executed != lastExecuted) {
+      lastExecuted = executed;
+      lastMoveMs = nowMs;
+    }
+
+    if (executed >= nextMark) {
+      int64_t elapsedMs = nowMs - progress->startMonoMs;
+      double  percent =
+          (progress->totalCalls > 0) ? 100.0 * (double)executed / (double)progress->totalCalls : 0.0;
+      replayProgressSay("replay: progress %d/%d calls (%.1f%%), %d skipped, %d api errors, "
+                        "elapsed %" PRId64 "m%02" PRId64 "s\n",
+                        executed, progress->totalCalls, percent, skipped, errors,
+                        elapsedMs / 60000, (elapsedMs % 60000) / 1000);
+      while (nextMark <= executed) nextMark += REPLAY_PROGRESS_STEP;
+      continue;
+    }
+    if (nowMs - lastMoveMs >= REPLAY_PROGRESS_STALL_MS) {
+      /* Not a failure: a lane can block on a recorded dependency or an
+       * unfinished call. Saying so is what keeps the operator from killing a
+       * healthy run. */
+      replayProgressSay("replay: still running: %d/%d calls executed, no progress for %d s\n",
+                        executed, progress->totalCalls, (int32_t)((nowMs - lastMoveMs) / 1000));
+      lastMoveMs = nowMs;
+    }
+  }
+  return NULL;
+}
+
 int32_t replayExecute(const SReplayOpts *opts, SReplaySession *session) {
   SReplayShared *sh = NULL;
   SReplayLane   *lanes = NULL;
@@ -2255,6 +2329,10 @@ int32_t replayExecute(const SReplayOpts *opts, SReplaySession *session) {
   int32_t        exitCode = REPLAY_EXIT_OK;
   TdThread       timeoutThread;
   bool           timeoutStarted = false;
+  TdThread       progressThread;
+  bool           progressStarted = false;
+  SReplayProgress progress;
+  int32_t        totalCalls = 0;
   SReplayDedupStats dedupBefore;
 
   replayDedupGetStats(opts->dedup, &dedupBefore);
@@ -2424,6 +2502,7 @@ int32_t replayExecute(const SReplayOpts *opts, SReplaySession *session) {
     /* Appended in ascending event order, which is what keeps a lane's calls causally
      * ordered (a fetch after its query). */
     lanes[li].eventIdx[lanes[li].eventCount++] = i;
+    ++totalCalls;
   }
 
   /* Async calls are awaited by their replay lane. That is safe only when the original
@@ -2491,6 +2570,26 @@ int32_t replayExecute(const SReplayOpts *opts, SReplaySession *session) {
   }
   timeoutStarted = true;
 
+  (void)printf("replay: replaying %d call(s) on %d worker lane(s), %d event(s); "
+               "progress every %d calls\n",
+               totalCalls, laneCount, session->eventCount, REPLAY_PROGRESS_STEP);
+  (void)fflush(stdout);
+  if (opts->verbose) {
+    /* Quiet by default: a recording can carry thousands of threads, and the
+     * per-lane detail is only worth printing when diagnosing pacing. */
+    for (i = 0; i < laneCount; ++i) {
+      (void)printf("replay: lane %d: thread %" PRIu64 " session %d, %d event(s)\n", i + 1,
+                   lanes[i].originTid, lanes[i].sessionIdx, lanes[i].eventCount);
+    }
+    (void)fflush(stdout);
+  }
+  progress.shared = sh;
+  progress.totalCalls = totalCalls;
+  progress.startMonoMs = taosGetMonoTimestampMs();
+  if (taosThreadCreate(&progressThread, NULL, replayProgressMain, &progress) == 0) {
+    progressStarted = true;
+  }
+
   for (i = 0; i < laneCount; ++i) {
     lanes[i].watchdogSlot = i;
     if (taosThreadCreate(&lanes[i].thread, NULL, replayLaneMain, &lanes[i]) == 0) {
@@ -2515,11 +2614,17 @@ int32_t replayExecute(const SReplayOpts *opts, SReplaySession *session) {
   }
 
 _done:
-  if (timeoutStarted) {
+  if (timeoutStarted || progressStarted) {
     (void)taosThreadMutexLock(&sh->depLock);
     sh->replayDone = true;
     (void)taosThreadCondBroadcast(&sh->depCond);
     (void)taosThreadMutexUnlock(&sh->depLock);
+  }
+  if (progressStarted) {
+    (void)taosThreadJoin(progressThread, NULL);
+    progressStarted = false;
+  }
+  if (timeoutStarted) {
     (void)taosThreadJoin(timeoutThread, NULL);
     timeoutStarted = false;
   }
@@ -2549,6 +2654,9 @@ _done:
   (void)printf("worker lanes         : %d  (one per recorded thread)\n", laneCount);
   (void)printf("connections replayed : %d\n", sh->connCount);
   (void)printf("events in input      : %d\n", session->eventCount);
+  if (session->truncatedByCap) {
+    (void)printf("                       : truncated at the event cap; later events were not replayed\n");
+  }
   (void)printf("calls executed       : %d\n", sh->executed);
   (void)printf("calls skipped        : %d\n", sh->skipped);
   (void)printf("api errors           : %d\n", sh->errors);
@@ -2614,6 +2722,10 @@ _done:
                            "  \"recorderFailedOpen\": %s,\n"
                            "  \"workerLanes\": %d,\n"
                            "  \"eventsInInput\": %d,\n"
+                           "  \"truncatedAtCap\": %s,\n"
+                           "  \"inputEventCap\": %d,\n"
+                           "  \"skippedDbCalls\": %d,\n"
+                           "  \"skippedDbEvents\": %d,\n"
                            "  \"connectionsReplayed\": %d,\n"
                            "  \"callsExecuted\": %d,\n"
                            "  \"callsSkipped\": %d,\n"
@@ -2634,7 +2746,9 @@ _done:
                            session->bufferCount, session->sawSessionStop ? "true" : "false",
                            session->structurallyComplete ? "true" : "false",
                            session->sawFatal ? "true" : "false", laneCount, session->eventCount,
-                           sh->connCount, sh->executed, sh->skipped, sh->errors, sh->codeMismatches,
+                           session->truncatedByCap ? "true" : "false", replayEventLimit(session),
+                           session->skippedDbCalls, session->skippedDbEvents, sh->connCount,
+                           sh->executed, sh->skipped, sh->errors, sh->codeMismatches,
                            sh->countMismatches,
                            (double)sh->maxLatenessNs / 1e6, unfinishedCalls,
                            session->unfinishedCountKnown ? "true" : "false",

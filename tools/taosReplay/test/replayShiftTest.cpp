@@ -484,3 +484,17 @@ TEST(ReplayShift, SmlUnknownPrecisionIsRefused) {
   const char *payload = "m,t=v f=1 1796458520411";
   EXPECT_TRUE(shiftSml(payload, TSDB_SML_TIMESTAMP_NOT_CONFIGURED, kOneDayUs).empty());
 }
+
+TEST(ReplayRounds, WallClockWaitOnlyAppliesWhenARoundWouldRunAhead) {
+  const int64_t startUs = 1800000000000000LL;
+  const int64_t cycleUs = 60000000LL; /* one minute per round */
+
+  /* Round 0 never waits: it is the anchor itself. */
+  EXPECT_EQ(replayWallClockWaitUs(startUs, cycleUs, 0, startUs), 0);
+  /* Round 2 is due at start+2min; if the wall clock is still at start+30s the
+   * loop has to wait the remaining 90 s. */
+  EXPECT_EQ(replayWallClockWaitUs(startUs, cycleUs, 2, startUs + 30000000LL), 90000000LL);
+  /* Once the clock has caught up (or passed) the round starts immediately. */
+  EXPECT_EQ(replayWallClockWaitUs(startUs, cycleUs, 2, startUs + 120000000LL), 0);
+  EXPECT_EQ(replayWallClockWaitUs(startUs, cycleUs, 2, startUs + 900000000LL), 0);
+}
