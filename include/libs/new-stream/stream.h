@@ -183,6 +183,11 @@ typedef struct SStreamRunnerTaskExecution {
   SStreamRunnerResultState         *pResultState;
   int64_t            outputMemoryBytes;
   int64_t            executorMemoryBytes;
+  // Guarded by execMgr.lock (the recycle path also holds stateLock). Both
+  // fields must be zero/false in the slot template: a newly appended slot must
+  // not be mistaken for an idle, previously built executor.
+  int64_t            idleSinceMonoUs;  // 0 while running/never built; set when returned to the free list
+  bool               everBuilt;        // executor was built before, so the next build is a post-recycle rebuild
   int64_t            memorySnapshotAtMonoUs;
   bool               outputMemoryValid;
   bool               executorMemoryValid;

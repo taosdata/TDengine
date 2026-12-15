@@ -325,6 +325,27 @@ _end:
   return code;
 }
 
+// The heartbeat walks stream-owned task lists under pStream->lock, which keeps the list nodes
+// alive, but an undeploy runs on another thread without that lock and may free the task internals
+// (recalc tracker, stats, mgmt requests) before the next heartbeat removes the node. Pin the task
+// through the task map: an undeploy that removes the map entry first makes this fail (the caller
+// skips the task), while an undeploy that already force-locked entryLock waits for the last reader,
+// so streamReleaseTask() completes it only after the snapshot is no longer using the task.
+static void* stmHbPinTask(SStreamTask* pTask) {
+  if (gStreamMgmt.taskMap == NULL) return NULL;
+
+  SStreamTask* pOwner = NULL;
+  void*        taskAddr = NULL;
+  if (streamAcquireTask(pTask->streamId, pTask->taskId, &pOwner, &taskAddr) != TSDB_CODE_SUCCESS) {
+    return NULL;
+  }
+  if (pOwner != pTask) {
+    streamReleaseTask(taskAddr);
+    return NULL;
+  }
+  return taskAddr;
+}
+
 int32_t stmHbAddStreamStatus(SStreamHbMsg* pMsg, SStreamInfo* pStream, int64_t streamId, bool reportPeriod,
                              int32_t* pollError) {
   int32_t      code = TSDB_CODE_SUCCESS;
@@ -364,11 +385,19 @@ int32_t stmHbAddStreamStatus(SStreamHbMsg* pMsg, SStreamInfo* pStream, int64_t s
       SStreamReaderTask* pReader = (SStreamReaderTask*)listNode->data;
       pTask = (SStreamTask*)pReader;
       if (pReader->snodeOwned && atomic_load_8(&pTask->deployed)) continue;
-      TAOS_CHECK_EXIT(stmPushTaskStatus(pMsg, &pReader->task, pReader->pStats));
+
+      void* taskAddr = stmHbPinTask(pTask);
+      if (taskAddr == NULL) {
+        stsDebug("skip reader task status since the task is undeploying, tidx:%d", pTask->taskIdx);
+        continue;
+      }
+      code = stmPushTaskStatus(pMsg, &pReader->task, pReader->pStats);
       //if (pReader->task.pMgmtReq) {
       //  TAOS_CHECK_EXIT(stmAddMgmtReq(streamId, &pMsg->pStreamReq, taosArrayGetSize(pMsg->pStreamStatus) - 1));
       //}
       ST_TASK_DLOG("task status added to hb %s mgmtReq", pReader->task.pMgmtReq ? "with" : "without");
+      streamReleaseTask(taskAddr);
+      TAOS_CHECK_EXIT(code);
     }
 
     stsDebug("%d reader tasks status added to hb", TD_DLIST_NELES(pStream->readerList));
@@ -377,23 +406,35 @@ int32_t stmHbAddStreamStatus(SStreamHbMsg* pMsg, SStreamInfo* pStream, int64_t s
   if (pStream->triggerList && (TD_DLIST_NELES(pStream->triggerList) > 0)) {
     listNode = TD_DLIST_HEAD(pStream->triggerList);
     pTask = (SStreamTask*)listNode->data;
-    if (reportPeriod) {
-      TAOS_CHECK_EXIT(stmAddPeriodReport(streamId, &pMsg->pTriggerStatus, (SStreamTriggerTask*)pTask));
-      pTask->detailStatus = taosArrayGetSize(pMsg->pTriggerStatus) - 1;
-    } else {
+
+    void* taskAddr = stmHbPinTask(pTask);
+    if (taskAddr == NULL) {
       pTask->detailStatus = -1;
-    }
+      stsDebug("skip trigger task status since the task is undeploying, tidx:%d", pTask->taskIdx);
+    } else {
+      if (reportPeriod) {
+        code = stmAddPeriodReport(streamId, &pMsg->pTriggerStatus, (SStreamTriggerTask*)pTask);
+        if (code != TSDB_CODE_SUCCESS) {
+          streamReleaseTask(taskAddr);
+          TAOS_CHECK_EXIT(code);
+        }
+        pTask->detailStatus = taosArrayGetSize(pMsg->pTriggerStatus) - 1;
+      } else {
+        pTask->detailStatus = -1;
+      }
 
-    SStreamTriggerTask* pTrigger = (SStreamTriggerTask*)pTask;
-    code = stmHbAddTaskStatus(streamId, pMsg, pTask, pTrigger->pStats);
-    if (code && reportPeriod) {
-      SSTriggerRuntimeStatus* status = taosArrayPop(pMsg->pTriggerStatus);
-      taosArrayDestroy(status->userRecalcs);
-    }
-    TAOS_CHECK_EXIT(code);
+      SStreamTriggerTask* pTrigger = (SStreamTriggerTask*)pTask;
+      code = stmHbAddTaskStatus(streamId, pMsg, pTask, pTrigger->pStats);
+      if (code && reportPeriod) {
+        SSTriggerRuntimeStatus* status = taosArrayPop(pMsg->pTriggerStatus);
+        taosArrayDestroy(status->userRecalcs);
+      }
+      ST_TASK_DLOG("task status added to hb %s mgmtReq", pTask->pMgmtReq ? "with" : "without");
+      streamReleaseTask(taskAddr);
+      TAOS_CHECK_EXIT(code);
 
-    ST_TASK_DLOG("task status added to hb %s mgmtReq", pTask->pMgmtReq ? "with" : "without");
-    stsDebug("%d trigger tasks status added to hb", 1);
+      stsDebug("%d trigger tasks status added to hb", 1);
+    }
   }
 
   if (pStream->runnerList) {
@@ -403,13 +444,24 @@ int32_t stmHbAddStreamStatus(SStreamHbMsg* pMsg, SStreamInfo* pStream, int64_t s
     while ((listNode = tdListNext(&iter)) != NULL) {
       SStreamRunnerTask* pRunner = (SStreamRunnerTask*)listNode->data;
       pTask = (SStreamTask*)pRunner;
+
+      void* taskAddr = stmHbPinTask(pTask);
+      if (taskAddr == NULL) {
+        stsDebug("skip runner task status since the task is undeploying, tidx:%d", pTask->taskIdx);
+        continue;
+      }
+      code = TSDB_CODE_SUCCESS;
       if (atomic_val_compare_exchange_8(&pRunner->vtableDeployGot, 1, 0)) {
-        TAOS_CHECK_EXIT(stRunnerBuildTaskMgmtReq(pRunner));
-        TAOS_CHECK_EXIT(stmHbAddTaskStatus(streamId, pMsg, pTask, pRunner->pStats));
+        code = stRunnerBuildTaskMgmtReq(pRunner);
+        if (code == TSDB_CODE_SUCCESS) {
+          code = stmHbAddTaskStatus(streamId, pMsg, pTask, pRunner->pStats);
+        }
       } else {
-        TAOS_CHECK_EXIT(stmPushTaskStatus(pMsg, &pRunner->task, pRunner->pStats));
+        code = stmPushTaskStatus(pMsg, &pRunner->task, pRunner->pStats);
       }
       ST_TASK_DLOG("task status added to hb %s mgmtReq", pRunner->task.pMgmtReq ? "with" : "without");
+      streamReleaseTask(taskAddr);
+      TAOS_CHECK_EXIT(code);
     }
 
     stsDebug("%d runner tasks status added to hb", TD_DLIST_NELES(pStream->runnerList));

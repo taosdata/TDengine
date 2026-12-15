@@ -72,9 +72,7 @@ void stTriggerTestSetClock(const int64_t *wallNs, const int64_t *monoNs) {
 #define STREAM_TRIGGER_MANUAL_VTABLE_REDEPLOY_TIMEOUT_MS (60 * MILLISECOND_PER_SECOND)
 #define STREAM_TRIGGER_IDLE_TIME_NS       1 * NANOSECOND_PER_SEC  // 1s, todo(kjq): increase the wait time to 10s
 #define STREAM_TRIGGER_NOTICE_RETRY_NS    (50 * NANOSECOND_PER_MSEC)
-#define STREAM_TRIGGER_MAX_METAS          1 * 1024 * 1024         // 1M
 #define STREAM_TRIGGER_META_POOL_MIN_CAP 1024
-#define STREAM_TRIGGER_META_POOL_SHRINK_INTERVAL_US (60 * 1000000LL)
 #define STREAM_TRIGGER_CALC_PARAM_POOL_MIN_CAP 1024
 #define STREAM_TRIGGER_CALC_PARAM_POOL_SHRINK_INTERVAL_US (60 * 1000000LL)
 
@@ -30898,6 +30896,13 @@ static void stTriggerTaskShrinkMetaPool(SSTriggerRealtimeContext *pContext, int6
     return;
   }
 
+  int32_t idleTtlMs = atomic_load_32(&tsStreamTriggerMetaPoolIdleTtlMs);
+  if (idleTtlMs <= 0) {
+    // Idle recycling disabled: keep the high-water capacity for reuse.
+    pContext->lastMetaPoolShrinkMonoUs = 0;
+    return;
+  }
+
   int64_t *pLastShrinkMonoUs = &pContext->lastMetaPoolShrinkMonoUs;
   if (pPool->size != 0) {
     *pLastShrinkMonoUs = 0;
@@ -30907,21 +30912,24 @@ static void stTriggerTaskShrinkMetaPool(SSTriggerRealtimeContext *pContext, int6
     *pLastShrinkMonoUs = nowMonoUs;
     return;
   }
-  if (nowMonoUs - *pLastShrinkMonoUs < STREAM_TRIGGER_META_POOL_SHRINK_INTERVAL_US) {
+  if (nowMonoUs - *pLastShrinkMonoUs < (int64_t)idleTtlMs * 1000LL) {
     return;
   }
 
   *pLastShrinkMonoUs = nowMonoUs;
   int64_t oldCap = pPool->capacity;
-  int64_t newCap = TMAX(STREAM_TRIGGER_META_POOL_MIN_CAP, oldCap / 2);
+  // Deliberately one step (unlike calcParam's gradual halving): the pool has
+  // been empty for the whole TTL, so the high-water capacity is pure overhead.
+  // A later burst regrows the pool from the minimum; no data is lost.
+  int64_t newCap = STREAM_TRIGGER_META_POOL_MIN_CAP;
   int32_t code = taosObjPoolShrinkEmpty(pPool, newCap);
   if (code != TSDB_CODE_SUCCESS) {
-    ST_TASK_WLOG("failed to shrink meta pool, context session:%" PRId64
+    ST_TASK_WLOG("failed to shrink idle meta pool, context session:%" PRId64
                  ", capacity:%" PRId64 ", target:%" PRId64 ", code:%d (%s)",
                  pContext->sessionId, oldCap, newCap, code, tstrerror(code));
     return;
   }
-  ST_TASK_DLOG("shrunk meta pool, context session:%" PRId64
+  ST_TASK_DLOG("shrunk idle meta pool, context session:%" PRId64
                ", capacity:%" PRId64 " -> %" PRId64 ", released bytes:%" PRId64,
                pContext->sessionId, oldCap, pPool->capacity, (oldCap - pPool->capacity) * pPool->nodeSize);
 }
@@ -34410,8 +34418,10 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
         ST_TASK_DLOG("stop fetch wal metas since recovery is done, pool size: %" PRId64, pContext->metaPool.size);
         pContext->continueToFetch = false;
       }
-      if (pContext->metaPool.size >= STREAM_TRIGGER_MAX_METAS) {
-        ST_TASK_DLOG("stop fetch wal metas since meta pool is full, size: %" PRId64, pContext->metaPool.size);
+      int64_t maxPendingMetas = atomic_load_32(&tsStreamTriggerMaxMetas);
+      if (maxPendingMetas > 0 && pContext->metaPool.size >= maxPendingMetas) {
+        ST_TASK_DLOG("stop fetch wal metas since meta pool reached high watermark, size:%" PRId64 " max:%" PRId64,
+                     pContext->metaPool.size, maxPendingMetas);
         pContext->continueToFetch = false;
       }
 

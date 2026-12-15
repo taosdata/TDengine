@@ -16,6 +16,7 @@
  */
 
 #include "streamReader.h"
+#include "streamSharedPlan.h"
 #include "tdTestSeam.h"
 #include <stdint.h>
 #include <tdef.h>
@@ -2103,11 +2104,12 @@ static void releaseStreamReaderInfo(void* p) {
   pInfo->walMetaRspCacheLen = 0;
   pInfo->streamTaskMap = NULL;
 
-  nodesDestroyNode((SNode*)(pInfo->triggerAst));
-  nodesDestroyNode((SNode*)(pInfo->calcAst));
-  
-  nodesDestroyList(pInfo->partitionCols);
-  nodesDestroyList(pInfo->pRollupTagCols);
+  if (pInfo->pSharedPlan == NULL) {
+    nodesDestroyNode((SNode*)(pInfo->triggerAst));
+    nodesDestroyNode((SNode*)(pInfo->calcAst));
+    nodesDestroyList(pInfo->partitionCols);
+    nodesDestroyList(pInfo->pRollupTagCols);
+  }
   blockDataDestroy(pInfo->triggerResBlock);
   blockDataDestroy(pInfo->calcResBlock);
   blockDataDestroy(pInfo->tsBlock);
@@ -2122,6 +2124,10 @@ static void releaseStreamReaderInfo(void* p) {
   qStreamDestroyTableInfo(&pInfo->vSetTableList);
   filterFreeInfo(pInfo->pFilterInfo);
   pInfo->pFilterInfo = NULL;
+  if (pInfo->pFilterConditions != NULL) {
+    nodesDestroyNode(pInfo->pFilterConditions);
+    pInfo->pFilterConditions = NULL;
+  }
   blockDataDestroy(pInfo->extendedWalBlock[0]);
   blockDataDestroy(pInfo->extendedWalBlock[1]);
   blockDataDestroy(pInfo->triggerBlock);
@@ -2145,6 +2151,10 @@ static void releaseStreamReaderInfo(void* p) {
     taosMemoryFreeClear(pInfo->vtbCache);
   }
   taosMemoryFreeClear(pInfo->extraErrMsg);
+  if (pInfo->pSharedPlan != NULL) {
+    stSharedTriggerPlanRelease(pInfo->pSharedPlan);
+    pInfo->pSharedPlan = NULL;
+  }
   taosMemoryFree(pInfo);
 }
 
@@ -2273,7 +2283,199 @@ bool qStreamPartitionByTbname(SNodeList* pGroupList) {
   return false;
 }
 
+static SStreamTriggerReaderInfo* createStreamReaderInfoShared(void* pTask, const SStreamReaderDeployMsg* pMsg) {
+  int32_t code = 0;
+  int32_t lino = 0;
+
+  SStreamTriggerReaderInfo* info = taosMemoryCalloc(1, sizeof(*info));
+  STREAM_CHECK_NULL_GOTO(info, terrno);
+
+  info->lock = 0;
+  info->pTask = pTask;
+  info->timeAlignConsumer = pMsg->msg.trigger.timeAlignConsumer;
+  info->requireLocalVtableRefs = pMsg->msg.trigger.requireLocalVtableRefs;
+  info->tableType = pMsg->msg.trigger.triggerTblType;
+  info->isVtableStream = pMsg->msg.trigger.isTriggerTblVirt;
+  info->suid = pMsg->msg.trigger.triggerTblSuid;
+  info->uid = pMsg->msg.trigger.triggerTblUid;
+  info->deleteReCalc = pMsg->msg.trigger.deleteReCalc;
+  info->deleteOutTbl = pMsg->msg.trigger.deleteOutTbl;
+
+  SStreamReaderTask* pReaderTask = (SStreamReaderTask*)pTask;
+  code = stSharedTriggerPlanAcquire(pReaderTask->task.streamId, pMsg, &info->pSharedPlan);
+  if (code != TSDB_CODE_SUCCESS) {
+    /* The caller checks the NULL return against terrno; publish the real code
+     * so a shared-plan build failure is not reported as success. */
+    terrno = code;
+    lino = __LINE__;
+    goto end;
+  }
+
+  info->triggerAst = info->pSharedPlan->triggerAst;
+  info->calcAst = info->pSharedPlan->calcCacheAst;
+  info->partitionCols = info->pSharedPlan->partitionCols;
+  info->pRollupTagCols = info->pSharedPlan->rollupTagCols;
+  info->groupByTbname = info->pSharedPlan->groupByTbname;
+  info->isRollupReader = info->pSharedPlan->isRollupReader;
+  info->twindows = info->pSharedPlan->twindows;
+  if (info->isRollupReader) {
+    info->tableList.uIdMapMode = UIDMAP_MULTI;
+  }
+
+  info->pTagCond = info->triggerAst->pTagCond;
+  info->pTagIndexCond = info->triggerAst->pTagIndexCond;
+
+  /* filterInitFromNode rewrites its input tree in place; the shared AST is
+   * immutable, so initialise the filter from a private clone. pConditions must
+   * reference the same (rewritten) tree as in the non-shared path because later
+   * scans walk it as the effective filter condition. */
+  if (info->triggerAst->pNode->pConditions != NULL) {
+    code = nodesCloneNode((SNode*)info->triggerAst->pNode->pConditions, &info->pFilterConditions);
+    if (code != TSDB_CODE_SUCCESS) {
+      lino = __LINE__;
+      goto end;
+    }
+    info->pConditions = info->pFilterConditions;
+  }
+  code = filterInitFromNode(info->pFilterConditions, &info->pFilterInfo, 0, NULL);
+  if (code != TSDB_CODE_SUCCESS) {
+    lino = __LINE__;
+    goto end;
+  }
+
+  info->triggerCols = ((STableScanPhysiNode*)(info->triggerAst->pNode))->scan.pScanCols;
+  STREAM_CHECK_NULL_GOTO(info->triggerCols, TSDB_CODE_STREAM_NOT_TABLE_SCAN_PLAN);
+  SDataBlockDescNode* pDescNode =
+      ((STableScanPhysiNode*)(info->triggerAst->pNode))->scan.node.pOutputDataBlockDesc;
+  info->triggerResBlock = createDataBlockFromDescNode(pDescNode);
+  STREAM_CHECK_NULL_GOTO(info->triggerResBlock, TSDB_CODE_STREAM_NOT_TABLE_SCAN_PLAN);
+
+  info->triggerPseudoCols = ((STableScanPhysiNode*)(info->triggerAst->pNode))->scan.pScanPseudoCols;
+  if (info->triggerPseudoCols != NULL) {
+    code = createExprInfo(info->triggerPseudoCols, NULL, &info->pExprInfoTriggerTag,
+                          &info->numOfExprTriggerTag);
+    if (code != TSDB_CODE_SUCCESS) {
+      lino = __LINE__;
+      goto end;
+    }
+  }
+  code = setColIdForCalcResBlock(info->triggerPseudoCols, info->triggerResBlock->pDataBlock);
+  if (code != TSDB_CODE_SUCCESS) {
+    lino = __LINE__;
+    goto end;
+  }
+  code = setColIdForCalcResBlock(info->triggerCols, info->triggerResBlock->pDataBlock);
+  if (code != TSDB_CODE_SUCCESS) {
+    lino = __LINE__;
+    goto end;
+  }
+
+  if (info->calcAst != NULL) {
+    SDataBlockDescNode* pCalcDesc =
+        ((STableScanPhysiNode*)(info->calcAst->pNode))->scan.node.pOutputDataBlockDesc;
+    info->calcResBlock = createDataBlockFromDescNode(pCalcDesc);
+    STREAM_CHECK_NULL_GOTO(info->calcResBlock, TSDB_CODE_STREAM_NOT_TABLE_SCAN_PLAN);
+
+    SNodeList* pseudoCols = ((STableScanPhysiNode*)(info->calcAst->pNode))->scan.pScanPseudoCols;
+    if (pseudoCols != NULL) {
+      code = createExprInfo(pseudoCols, NULL, &info->pExprInfoCalcTag, &info->numOfExprCalcTag);
+      if (code != TSDB_CODE_SUCCESS) {
+        lino = __LINE__;
+        goto end;
+      }
+    }
+    SNodeList* pScanCols = ((STableScanPhysiNode*)(info->calcAst->pNode))->scan.pScanCols;
+    code = setColIdForCalcResBlock(pseudoCols, info->calcResBlock->pDataBlock);
+    if (code != TSDB_CODE_SUCCESS) {
+      lino = __LINE__;
+      goto end;
+    }
+    code = setColIdForCalcResBlock(pScanCols, info->calcResBlock->pDataBlock);
+    if (code != TSDB_CODE_SUCCESS) {
+      lino = __LINE__;
+      goto end;
+    }
+    code = createOneDataBlock(info->calcResBlock, false, &info->calcBlock);
+    if (code != TSDB_CODE_SUCCESS) {
+      lino = __LINE__;
+      goto end;
+    }
+    SColumnInfoData idata = createColumnInfoData(TSDB_DATA_TYPE_BIGINT, LONG_BYTES, INT16_MIN);
+    code = blockDataAppendColInfo(info->calcBlock, &idata);
+    if (code != TSDB_CODE_SUCCESS) {
+      lino = __LINE__;
+      goto end;
+    }
+    info->pTableMetaCacheCalc =
+        taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_ENTRY_LOCK);
+    STREAM_CHECK_NULL_GOTO(info->pTableMetaCacheCalc, terrno);
+    taosHashSetFreeFp(info->pTableMetaCacheCalc, freeTagCache);
+  }
+
+  info->tsSchemas = taosArrayInit(4, sizeof(SSchema));
+  STREAM_CHECK_NULL_GOTO(info->tsSchemas, terrno);
+  code = qStreamBuildSchema(info->tsSchemas, TSDB_DATA_TYPE_TIMESTAMP, LONG_BYTES,
+                            PRIMARYKEY_TIMESTAMP_COL_ID);
+  if (code != TSDB_CODE_SUCCESS) {
+    lino = __LINE__;
+    goto end;
+  }
+  code = createDataBlockForTs(&info->tsBlock);
+  if (code != TSDB_CODE_SUCCESS) {
+    lino = __LINE__;
+    goto end;
+  }
+  info->groupIdMap = qStreamCreateGroupValueMap(HASH_ENTRY_LOCK);
+  STREAM_CHECK_NULL_GOTO(info->groupIdMap, terrno);
+  info->streamTaskMap =
+      taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);
+  STREAM_CHECK_NULL_GOTO(info->streamTaskMap, terrno);
+  taosHashSetFreeFp(info->streamTaskMap, releaseStreamTask);
+  info->pTableMetaCacheTrigger =
+      taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_ENTRY_LOCK);
+  STREAM_CHECK_NULL_GOTO(info->pTableMetaCacheTrigger, terrno);
+  taosHashSetFreeFp(info->pTableMetaCacheTrigger, freeTagCache);
+  info->triggerTableSchemaMapVTable =
+      taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_ENTRY_LOCK);
+  STREAM_CHECK_NULL_GOTO(info->triggerTableSchemaMapVTable, terrno);
+  taosHashSetFreeFp(info->triggerTableSchemaMapVTable, freeSchema);
+
+  code = createOneDataBlock(info->triggerResBlock, false, &info->triggerBlock);
+  if (code != TSDB_CODE_SUCCESS) {
+    lino = __LINE__;
+    goto end;
+  }
+  SColumnInfoData idata = createColumnInfoData(TSDB_DATA_TYPE_BIGINT, LONG_BYTES, INT16_MIN);
+  code = blockDataAppendColInfo(info->triggerBlock, &idata);
+  if (code != TSDB_CODE_SUCCESS) {
+    lino = __LINE__;
+    goto end;
+  }
+
+  info->vtbCache = taosMemoryCalloc(1, sizeof(SStreamVTableInfoCache));
+  STREAM_CHECK_NULL_GOTO(info->vtbCache, terrno);
+  code = streamVTableInfoCacheInit(info->vtbCache);
+  if (code != TSDB_CODE_SUCCESS) {
+    lino = __LINE__;
+    goto end;
+  }
+
+  return info;
+
+end:
+  STREAM_PRINT_LOG_END(code, lino);
+  if (code != 0) {
+    releaseStreamReaderInfo(info);
+    info = NULL;
+  }
+  return info;
+}
+
 static SStreamTriggerReaderInfo* createStreamReaderInfo(void* pTask, const SStreamReaderDeployMsg* pMsg) {
+  if (stSharedPlanEnabled()) {
+    return createStreamReaderInfoShared(pTask, pMsg);
+  }
+
   int32_t    code = 0;
   int32_t    lino = 0;
 
