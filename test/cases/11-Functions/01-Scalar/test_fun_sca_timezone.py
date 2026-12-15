@@ -62,10 +62,11 @@ class TestFunTimezone:
 
     def get_system_timezone(self):
         if platform.system().lower() == 'windows':
-            time_zone_1 = tzlocal.get_localzone_name()
+            local_timezone = tzlocal.get_localzone()
+            time_zone_1 = str(local_timezone)
             # Use IANA rules for both the abbreviation and offset. Windows CRT
             # names differ from the timezone database used by TDengine.
-            time_zone_2 = datetime.now(tzlocal.get_localzone()).strftime('(%Z, %z)')
+            time_zone_2 = datetime.now(local_timezone).strftime('(%Z, %z)')
             time_zone = time_zone_1 + " " + time_zone_2
         else:
             time_zone_arr = os.popen('timedatectl | grep zone').read().strip().split(':')

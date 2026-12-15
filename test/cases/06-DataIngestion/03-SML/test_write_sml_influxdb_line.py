@@ -19,6 +19,7 @@ from new_test_framework.utils import tdLog, tdSql
 from new_test_framework.utils.common import tdCom
 from new_test_framework.utils.types import TDSmlProtocolType, TDSmlTimestampType
 from taos.error import SchemalessError
+from taos.schemaless import SmlPrecision
 import traceback
 import random
 import time
@@ -318,10 +319,9 @@ class TestInfluxdbLineTaoscInsert:
 
     def resCmp(self, input_sql, stb_name, query_sql="select * from", condition="", ts=None, id=True, none_check_tag=None, ts_type=None, precision=None):
         expect_list = self.inputHandle(input_sql, ts_type)
-        if precision == None:
-            self._conn.schemaless_insert([input_sql], TDSmlProtocolType.LINE.value, ts_type)
-        else:
-            self._conn.schemaless_insert([input_sql], TDSmlProtocolType.LINE.value, precision)
+        if precision is None:
+            precision = SmlPrecision.NOT_CONFIGURED if ts_type is None else ts_type
+        self._conn.schemaless_insert([input_sql], TDSmlProtocolType.LINE.value, precision)
         query_sql = f"{query_sql} {stb_name} {condition}"
         res_row_list, res_field_list_without_ts, res_type_list = self.resHandle(query_sql, True)
         if ts == 0:

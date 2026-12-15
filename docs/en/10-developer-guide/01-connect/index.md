@@ -118,7 +118,7 @@ If you are using Maven to manage your project, simply add the following dependen
     - Install a specific version
 
     ```shell
-    pip3 install taospy==2.8.9
+    pip3 install taospy==2.9.0
     ```
 
     - Install from GitHub
