@@ -1330,8 +1330,14 @@ int32_t mndProcessRpcMsg(SRpcMsg *pMsg, SQueueInfo *pQueueInfo) {
     if (code == -1) {
       code = terrno;
     }
-    mGError("msg:%p, failed to process since %s, app:%p type:%s", pMsg, tstrerror(code), pMsg->info.ahandle,
-            TMSG_INFO(pMsg->msgType));
+    // NOT_FOUND is a normal outcome while probing whether a name is an external source.
+    if (pMsg->msgType == TDMT_MND_GET_EXT_SOURCE && code == TSDB_CODE_EXT_SOURCE_NOT_FOUND) {
+      mGDebug("msg:%p, failed to process since %s, app:%p type:%s", pMsg, tstrerror(code), pMsg->info.ahandle,
+              TMSG_INFO(pMsg->msgType));
+    } else {
+      mGError("msg:%p, failed to process since %s, app:%p type:%s", pMsg, tstrerror(code), pMsg->info.ahandle,
+              TMSG_INFO(pMsg->msgType));
+    }
   }
 
   TAOS_RETURN(code);
