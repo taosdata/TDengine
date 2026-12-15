@@ -22,10 +22,6 @@ import re
 import shutil
 from pathlib import Path
 
-import numpy as np
-from statsmodels.stats.diagnostic import acorr_ljungbox
-from statsmodels.tsa.stattools import adfuller
-
 from lib.errors import white_noise_error_msg
 from lib.log import AppLogger
 
@@ -176,6 +172,8 @@ def is_white_noise(input_list):
     if len(input_list) <= 16:  # the number of items in the list is insufficient
         return False
 
+    from statsmodels.stats.diagnostic import acorr_ljungbox
+
     res = acorr_ljungbox(input_list, lags=[6, 12, 16], boxpierce=True, return_df=True)
     q_lb = res.lb_pvalue.array[2]
     return q_lb >= 0.05
@@ -183,6 +181,8 @@ def is_white_noise(input_list):
 
 def is_stationary(input_list):
     """determine whether the input list is weak stationary or not"""
+    from statsmodels.tsa.stattools import adfuller
+
     adf, pvalue, usedlag, nobs, critical_values, _ = adfuller(input_list, autolag="AIC")
     AppLogger.info("adf is:%f critical value is:%s", adf, critical_values)
     return pvalue < 0.05
@@ -272,6 +272,8 @@ def get_ts_index(schema):
 
 def create_sequences(values, time_steps):
     """create sequences for training model"""
+    import numpy as np
+
     output = []
     for i in range(len(values) - time_steps + 1):
         output.append(values[i : (i + time_steps)])
