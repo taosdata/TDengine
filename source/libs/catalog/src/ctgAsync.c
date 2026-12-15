@@ -6694,7 +6694,11 @@ int32_t ctgHandleGetExtSourceRsp(SCtgTaskReq* tReq, int32_t reqType, const SData
 
   code = ctgProcessRspMsg(pTask->msgCtx.out, reqType, pMsg->pData, pMsg->len, rspCode, pTask->msgCtx.target);
   if (code) {
-    ctgError("ctgHandleGetExtSourceRsp: ctgProcessRspMsg failed, error:%s", tstrerror(code));
+    if (TSDB_CODE_EXT_SOURCE_NOT_FOUND == code) {
+      ctgDebug("ctgHandleGetExtSourceRsp: source '%s' not found", pCtx->sourceName);
+    } else {
+      ctgError("ctgHandleGetExtSourceRsp: ctgProcessRspMsg failed, error:%s", tstrerror(code));
+    }
     goto _return;
   }
 
