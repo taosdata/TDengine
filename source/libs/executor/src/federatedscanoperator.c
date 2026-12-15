@@ -164,11 +164,23 @@ _return:
   return code;
 }
 
+// Return -1 if the connector block is passed through without projecting it into scan slots.
+int32_t fedScanVstbTsIndex(const SFederatedScanOperatorInfo* pInfo) {
+  const SForeignScanOperatorParam* pParam = pInfo->pActiveVStbParam;
+  const SFederatedScanPhysiNode*  pScan = pInfo->pFedScanNode;
+  if (pParam == NULL || pParam->colMap == NULL || pScan == NULL || pScan->pScanCols == NULL ||
+      pScan->node.pOutputDataBlockDesc == NULL) {
+    return -1;
+  }
+  int32_t index = fedScanFindVstbOutputIndex(pScan, PRIMARYKEY_TIMESTAMP_COL_ID, true);
+  return index < 0 ? 0 : index;
+}
+
 static int32_t fedScanNormalizeVstbBlock(SFederatedScanOperatorInfo* pInfo, SSDataBlock* pInput,
                                          SSDataBlock** ppOutput) {
   SForeignScanOperatorParam* pParam = pInfo->pActiveVStbParam;
-  if (NULL == pParam || NULL == pParam->colMap || NULL == pInfo->pFedScanNode->pScanCols ||
-      NULL == pInfo->pFedScanNode->node.pOutputDataBlockDesc) {
+  int32_t                    tsOutput = fedScanVstbTsIndex(pInfo);
+  if (tsOutput < 0) {
     *ppOutput = pInput;
     return TSDB_CODE_SUCCESS;
   }
@@ -188,11 +200,7 @@ static int32_t fedScanNormalizeVstbBlock(SFederatedScanOperatorInfo* pInfo, SSDa
     colDataSetNItemsNull(pCol, 0, rows);
   }
 
-  int32_t tsOutput = fedScanFindVstbOutputIndex(pInfo->pFedScanNode, PRIMARYKEY_TIMESTAMP_COL_ID, true);
-  if (tsOutput < 0 && outputCols > 0) {
-    tsOutput = 0;
-  }
-  if (tsOutput >= 0 && taosArrayGetSize(pInput->pDataBlock) > 0) {
+  if (outputCols > 0 && taosArrayGetSize(pInput->pDataBlock) > 0) {
     SColumnInfoData* pSrc = taosArrayGet(pInput->pDataBlock, 0);
     SColumnInfoData* pDst = taosArrayGet(pOutput->pDataBlock, tsOutput);
     QUERY_CHECK_NULL(pSrc, code, lino, _return, terrno);

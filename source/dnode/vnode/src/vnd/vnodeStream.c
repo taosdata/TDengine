@@ -254,10 +254,18 @@ typedef struct WalMetaResult {
   int64_t     ekey;
 } WalMetaResult;
 
+// Most WAL records match zero or one group. Promote to a hash on the second distinct group.
+typedef struct SWalMetaGroups {
+  WalMetaResult first;
+  bool          hasFirst;
+  bool          dataScan;
+  SSHashObj*    byId;  // Borrowed from the thread cache only for multi-group records.
+} SWalMetaGroups;
+
 /*
  * Reusable per-thread hashes for the WAL submit-data group ids.
  *
- * The meta/data scan helpers build such a hash for every pull request. When
+ * Only records with multiple groups need a hash. When
  * thousands of readers catch up at the same time, allocating the bucket array
  * for each request dominates allocation churn and inflates the glibc arenas.
  * Keeping one hash per worker thread lets tSimpleHashClear() reuse the bucket
@@ -323,7 +331,7 @@ static SSHashObj* stAcquireGidHash(SSHashObj** ppHash) {
     *ppHash = tSimpleHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
     return *ppHash;
   }
-  tSimpleHashClear(*ppHash);
+  // Both scan paths clear entries on exit, even if the next record never needs a hash.
   return *ppHash;
 }
 
@@ -591,19 +599,32 @@ static SStreamWalDataSlice* getWalDataSlice(SStreamTriggerReaderInfo* sStreamRea
   return (SStreamWalDataSlice*)tSimpleHashGet(rsp->indexHash, pKey, keyLen);
 }
 
-static int32_t putWalMetaResult(SSHashObj* gidHash, uint64_t id, int64_t skey, int64_t ekey) {
-  WalMetaResult  walMeta = {.id = id, .skey = skey, .ekey = ekey};
-  WalMetaResult* data = (WalMetaResult*)tSimpleHashGet(gidHash, &walMeta.id, LONG_BYTES);
-  if (data != NULL) {
-    if (walMeta.skey < data->skey) data->skey = walMeta.skey;
-    if (walMeta.ekey > data->ekey) data->ekey = walMeta.ekey;
+static int32_t putWalMetaResult(SWalMetaGroups* groups, uint64_t id, int64_t skey, int64_t ekey) {
+  WalMetaResult meta = {.id = id, .skey = skey, .ekey = ekey};
+  if (!groups->hasFirst) {
+    groups->first = meta;
+    groups->hasFirst = true;
     return TSDB_CODE_SUCCESS;
   }
 
-  return tSimpleHashPut(gidHash, &walMeta.id, LONG_BYTES, &walMeta, sizeof(WalMetaResult));
+  if (groups->byId == NULL && id != groups->first.id) {
+    SWalGidHashCache* cache = stGetWalGidHashCache();
+    if (cache == NULL) return terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+    groups->byId = stAcquireGidHash(groups->dataScan ? &cache->data : &cache->meta);
+    if (groups->byId == NULL) return terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+    TAOS_CHECK_RETURN(tSimpleHashPut(groups->byId, &groups->first.id, sizeof(id), &groups->first, sizeof(meta)));
+  }
+
+  WalMetaResult* range = groups->byId ? tSimpleHashGet(groups->byId, &id, sizeof(id)) : &groups->first;
+  if (range == NULL) {
+    return tSimpleHashPut(groups->byId, &id, sizeof(id), &meta, sizeof(meta));
+  }
+  range->skey = TMIN(range->skey, skey);
+  range->ekey = TMAX(range->ekey, ekey);
+  return TSDB_CODE_SUCCESS;
 }
 
-static int32_t putWalMetaResultForRollupUid(SStreamTriggerReaderInfo* sStreamReaderInfo, SSHashObj* gidHash,
+static int32_t putWalMetaResultForRollupUid(SStreamTriggerReaderInfo* sStreamReaderInfo, SWalMetaGroups* groups,
                                             int64_t suid, int64_t uid, int64_t skey, int64_t ekey) {
   int32_t code = TSDB_CODE_SUCCESS;
 
@@ -624,7 +645,7 @@ static int32_t putWalMetaResultForRollupUid(SStreamTriggerReaderInfo* sStreamRea
     if (element == NULL || element->table == NULL || element->table->markedDeleted) {
       continue;
     }
-    code = putWalMetaResult(gidHash, element->table->groupId, skey, ekey);
+    code = putWalMetaResult(groups, element->table->groupId, skey, ekey);
     if (code != TSDB_CODE_SUCCESS) {
       break;
     }
@@ -2833,20 +2854,40 @@ static TSKEY walColumnTimestamp(const SColData* times, int32_t row) {
   return ts;
 }
 
-static int32_t scanSubmitTbDataForMeta(SDecoder *pCoder, SStreamTriggerReaderInfo* sStreamReaderInfo, SSHashObj* gidHash, int64_t ver, STimeWindow win) {
-  int32_t code = 0;
-  int32_t lino = 0;
-  void* pTask = sStreamReaderInfo->pTask;
+// Even a count-only pass must reject an impossible size before reserving response rows.
+static int32_t decodeWalRowCount(SDecoder* decoder, uint64_t* rows) {
+  if (tDecodeU64v(decoder, rows) != 0 || decoder->pos > decoder->size ||
+      *rows > (decoder->size - decoder->pos) / sizeof(SRow)) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+// WAL metadata is read once, in order. Use a bounded view of each length-prefixed
+// submit or table instead of allocating a decoder stack node for every frame.
+static int32_t openWalMetaFrame(SDecoder* parent, SDecoder* frame) {
+  int32_t  len = 0;
+  uint8_t* data = NULL;
+  if (tDecodeI32(parent, &len) != 0 || len < 0 || tDecodeBinaryWithSize(parent, (uint32_t)len, &data) != 0) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+  tDecoderInit(frame, data, (uint32_t)len);
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t scanSubmitTbDataForMeta(SDecoder* parent, SStreamTriggerReaderInfo* sStreamReaderInfo,
+                                       SWalMetaGroups* groups, int64_t ver, STimeWindow win) {
+  int32_t       code = 0;
+  int32_t       lino = 0;
+  void*         pTask = sStreamReaderInfo->pTask;
   WalMetaResult walMeta = {0};
   SSubmitTbData submitTbData = {0};
   bool          expandRollupGids = isRollupMultiReader(sStreamReaderInfo);
+  SDecoder      table;
+  SDecoder*     pCoder = &table;
+  TAOS_CHECK_RETURN(openWalMetaFrame(parent, pCoder));
 
-  if (tStartDecode(pCoder) < 0) {
-    code = TSDB_CODE_INVALID_MSG;
-    TSDB_CHECK_CODE(code, lino, end);
-  }
-
-  uint8_t       version = 0;
+  uint8_t version = 0;
   if (tDecodeI32v(pCoder, &submitTbData.flags) < 0) {
     code = TSDB_CODE_INVALID_MSG;
     TSDB_CHECK_CODE(code, lino, end);
@@ -2918,18 +2959,15 @@ static int32_t scanSubmitTbDataForMeta(SDecoder *pCoder, SStreamTriggerReaderInf
     }
   } else {
     uint64_t nRow = 0;
-    if (tDecodeU64v(pCoder, &nRow) < 0) {
-      code = TSDB_CODE_INVALID_MSG;
-      TSDB_CHECK_CODE(code, lino, end);
-    }
+    STREAM_CHECK_RET_GOTO(decodeWalRowCount(pCoder, &nRow));
     if (nRow == 0) {
       ST_TASK_WLOG("%s stream reader scan submit data without rows", __func__);
       goto end;
     }
 
-    for (int32_t iRow = 0; iRow < nRow; ++iRow) {
-      SRow *pRow = (SRow *)(pCoder->data + pCoder->pos);
-      pCoder->pos += pRow->len;
+    for (uint64_t iRow = 0; iRow < nRow; ++iRow) {
+      SRow* pRow = NULL;
+      STREAM_CHECK_CONDITION_GOTO(tDecodeRow(pCoder, &pRow) != 0, TSDB_CODE_INVALID_MSG);
       if (iRow == 0){
 #ifndef NO_UNALIGNED_ACCESS
         walMeta.skey = pRow->ts;
@@ -2954,31 +2992,52 @@ static int32_t scanSubmitTbDataForMeta(SDecoder *pCoder, SStreamTriggerReaderInf
   }
 
   if (expandRollupGids) {
-    STREAM_CHECK_RET_GOTO(putWalMetaResultForRollupUid(sStreamReaderInfo, gidHash, submitTbData.suid, submitTbData.uid,
+    STREAM_CHECK_RET_GOTO(putWalMetaResultForRollupUid(sStreamReaderInfo, groups, submitTbData.suid, submitTbData.uid,
                                                        walMeta.skey, walMeta.ekey));
   } else {
-    STREAM_CHECK_RET_GOTO(putWalMetaResult(gidHash, walMeta.id, walMeta.skey, walMeta.ekey));
+    STREAM_CHECK_RET_GOTO(putWalMetaResult(groups, walMeta.id, walMeta.skey, walMeta.ekey));
   }
 
 end:
   tdDestroySVCreateTbReq(submitTbData.pCreateTbReq);
   taosMemoryFreeClear(submitTbData.pCreateTbReq);
-  tEndDecode(pCoder);
+  tDecoderClear(pCoder);
   return code;
 }
 
-static int32_t scanSubmitDataForMeta(SStreamTriggerReaderInfo* sStreamReaderInfo, SSTriggerWalNewRsp* rsp, void* data, int32_t len, int64_t ver, STimeWindow win) {
-  int32_t  code = 0;
-  int32_t  lino = 0;
-  SDecoder decoder = {0};
-  SSHashObj* gidHash = NULL;
-  void* pTask = sStreamReaderInfo->pTask;
+static int32_t appendWalMetaResults(SStreamTriggerReaderInfo* reader, SSTriggerWalNewRsp* rsp,
+                                    SWalMetaGroups* groups, int64_t ver, const char* logPrefix) {
+  if (!groups->hasFirst) return TSDB_CODE_SUCCESS;
 
-  tDecoderInit(&decoder, data, len);
-  if (tStartDecode(&decoder) < 0) {
-    code = TSDB_CODE_INVALID_MSG;
-    TSDB_CHECK_CODE(code, lino, end);
+  void*        pTask = reader->pTask;
+  SSDataBlock* block = rsp->metaBlock;
+  int32_t      count = groups->byId ? tSimpleHashGetSize(groups->byId) : 1;
+  TAOS_CHECK_RETURN(blockDataEnsureCapacity(block, block->info.rows + count));
+  int32_t        iter = 0;
+  WalMetaResult* meta = groups->byId ? tSimpleHashIterate(groups->byId, NULL, &iter) : &groups->first;
+  while (meta != NULL) {
+    int32_t tableCount = qStreamGetGroupTableCount(reader, meta->id);
+    TAOS_CHECK_RETURN(buildWalMetaBlockNew(block, meta->id, meta->skey, meta->ekey, ver, tableCount));
+    block->info.rows++;
+    rsp->totalRows++;
+    ST_TASK_DLOG("%s:skey %" PRId64 ", ekey %" PRId64 ", id %" PRIu64 ", ver:%" PRId64, logPrefix, meta->skey,
+                 meta->ekey, meta->id, ver);
+    meta = groups->byId ? tSimpleHashIterate(groups->byId, meta, &iter) : NULL;
   }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t scanSubmitDataForMeta(SStreamTriggerReaderInfo* sStreamReaderInfo, SSTriggerWalNewRsp* rsp,
+                                     void* data, int32_t len, int64_t ver, STimeWindow win) {
+  int32_t        code = 0;
+  int32_t        lino = 0;
+  SDecoder       input;
+  SDecoder       decoder;
+  SWalMetaGroups groups = {0};
+
+  if (len < 0) return TSDB_CODE_INVALID_MSG;
+  tDecoderInit(&input, data, (uint32_t)len);
+  TAOS_CHECK_RETURN(openWalMetaFrame(&input, &decoder));
 
   uint64_t nSubmitTbData = 0;
   if (tDecodeU64v(&decoder, &nSubmitTbData) < 0) {
@@ -2986,37 +3045,14 @@ static int32_t scanSubmitDataForMeta(SStreamTriggerReaderInfo* sStreamReaderInfo
     TSDB_CHECK_CODE(code, lino, end);
   }
 
-  SWalGidHashCache* pGidHashCache = stGetWalGidHashCache();
-  if (pGidHashCache == NULL) {
-    code = terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_OUT_OF_MEMORY;
-    lino = __LINE__;
-    goto end;
-  }
-  gidHash = stAcquireGidHash(&pGidHashCache->meta);
-  STREAM_CHECK_NULL_GOTO(gidHash, terrno);
-
   for (uint64_t i = 0; i < nSubmitTbData; i++) {
-    STREAM_CHECK_RET_GOTO(scanSubmitTbDataForMeta(&decoder, sStreamReaderInfo, gidHash, ver, win));
+    STREAM_CHECK_RET_GOTO(scanSubmitTbDataForMeta(&decoder, sStreamReaderInfo, &groups, ver, win));
   }
-  tEndDecode(&decoder);
+  code = appendWalMetaResults(sStreamReaderInfo, rsp, &groups, ver, "stream reader scan submit data");
 
-  STREAM_CHECK_RET_GOTO(blockDataEnsureCapacity(rsp->metaBlock, ((SSDataBlock*)rsp->metaBlock)->info.rows + tSimpleHashGetSize(gidHash)));
-  int32_t iter = 0;
-  void*   px = tSimpleHashIterate(gidHash, NULL, &iter);
-  while (px != NULL) {
-    WalMetaResult* pMeta = (WalMetaResult*)px;
-    int32_t        rollupTbCount = qStreamGetGroupTableCount(sStreamReaderInfo, pMeta->id);
-    STREAM_CHECK_RET_GOTO(
-        buildWalMetaBlockNew(rsp->metaBlock, pMeta->id, pMeta->skey, pMeta->ekey, ver, rollupTbCount));
-    ((SSDataBlock*)rsp->metaBlock)->info.rows++;
-    rsp->totalRows++;
-    ST_TASK_DLOG("stream reader scan submit data:skey %" PRId64 ", ekey %" PRId64 ", id %" PRIu64
-          ", ver:%"PRId64, pMeta->skey, pMeta->ekey, pMeta->id, ver);
-    px = tSimpleHashIterate(gidHash, px, &iter);
-  }
 end:
+  if (groups.byId != NULL) tSimpleHashClear(groups.byId);
   tDecoderClear(&decoder);
-  /* gidHash stays in the thread-local cache and is cleared on next use. */
   return code;
 }
 
@@ -3728,7 +3764,7 @@ end:
 }
 
 static int32_t finishWalDataTarget(SStreamTriggerReaderInfo* sStreamReaderInfo, SSTriggerWalNewRsp* rsp,
-                                   SSHashObj* gidHash, SSDataBlock* pBlock, int64_t uid, int64_t ver,
+                                   SWalMetaGroups* groups, SSDataBlock* pBlock, int64_t uid, int64_t ver,
                                    SWalDataTarget* target, WalMetaResult* walMeta, SStreamWalDataSlice* pSlice,
                                    int32_t blockStart, int32_t numOfRows, bool snapshotTags) {
   int32_t code = 0;
@@ -3827,8 +3863,8 @@ static int32_t finishWalDataTarget(SStreamTriggerReaderInfo* sStreamReaderInfo, 
   pSlice->currentRowIdx += numOfRows;
   pBlock->info.rows += numOfRows;
 
-  if (gidHash != NULL) {
-    STREAM_CHECK_RET_GOTO(putWalMetaResult(gidHash, target->gid, walMeta->skey, walMeta->ekey));
+  if (groups != NULL) {
+    STREAM_CHECK_RET_GOTO(putWalMetaResult(groups, target->gid, walMeta->skey, walMeta->ekey));
   }
 
 end:
@@ -3837,7 +3873,7 @@ end:
 }
 
 static int32_t scanSubmitTbData(SVnode* pVnode, SDecoder* pCoder, SStreamTriggerReaderInfo* sStreamReaderInfo,
-                                SSHashObj* ranges, SSHashObj* gidHash, SSTriggerWalNewRsp* rsp, int64_t ver,
+                                SSHashObj* ranges, SWalMetaGroups* groups, SSTriggerWalNewRsp* rsp, int64_t ver,
                                 bool snapshotTags) {
   int32_t       code = 0;
   int32_t       lino = 0;
@@ -3850,8 +3886,7 @@ static int32_t scanSubmitTbData(SVnode* pVnode, SDecoder* pCoder, SStreamTrigger
 
   if (tStartDecode(pCoder) < 0) {
     ST_TASK_ELOG("vgId:%d %s invalid submit data", TD_VID(pVnode), __func__);
-    code = TSDB_CODE_INVALID_MSG;
-    TSDB_CHECK_CODE(code, lino, end);
+    return TSDB_CODE_INVALID_MSG;
   }
 
   SSubmitTbData submitTbData = {0};
@@ -4038,15 +4073,12 @@ static int32_t scanSubmitTbData(SVnode* pVnode, SDecoder* pCoder, SStreamTrigger
         }
       }
 
-      STREAM_CHECK_RET_GOTO(finishWalDataTarget(sStreamReaderInfo, rsp, gidHash, pBlock, submitTbData.uid, ver, target,
+      STREAM_CHECK_RET_GOTO(finishWalDataTarget(sStreamReaderInfo, rsp, groups, pBlock, submitTbData.uid, ver, target,
                                                 &walMeta, pSlice, blockStart, numOfRows, snapshotTags));
     }
   } else {
     uint64_t nRow = 0;
-    if (tDecodeU64v(pCoder, &nRow) < 0) {
-      code = TSDB_CODE_INVALID_MSG;
-      TSDB_CHECK_CODE(code, lino, end);
-    }
+    STREAM_CHECK_RET_GOTO(decodeWalRowCount(pCoder, &nRow));
     int32_t rowsPos = pCoder->pos;
 
     for (int32_t t = 0; t < numOfTargets; ++t) {
@@ -4070,8 +4102,8 @@ static int32_t scanSubmitTbData(SVnode* pVnode, SDecoder* pCoder, SStreamTrigger
       int32_t numOfRows = 0;
       pCoder->pos = rowsPos;
       for (uint64_t iRow = 0; iRow < nRow; ++iRow) {
-        SRow* pRow = (SRow*)(pCoder->data + pCoder->pos);
-        pCoder->pos += pRow->len;
+        SRow* pRow = NULL;
+        STREAM_CHECK_CONDITION_GOTO(tDecodeRow(pCoder, &pRow) != 0, TSDB_CODE_INVALID_MSG);
 
 #ifndef NO_UNALIGNED_ACCESS
         TSKEY rowTs = pRow->ts;
@@ -4142,7 +4174,7 @@ static int32_t scanSubmitTbData(SVnode* pVnode, SDecoder* pCoder, SStreamTrigger
         numOfRows++;
       }
 
-      STREAM_CHECK_RET_GOTO(finishWalDataTarget(sStreamReaderInfo, rsp, gidHash, pBlock, submitTbData.uid, ver, target,
+      STREAM_CHECK_RET_GOTO(finishWalDataTarget(sStreamReaderInfo, rsp, groups, pBlock, submitTbData.uid, ver, target,
                                                 &walMeta, pSlice, blockStart, numOfRows, snapshotTags));
     }
   }
@@ -4155,14 +4187,14 @@ end:
   tEndDecode(pCoder);
   return code;
 }
-static int32_t scanSubmitData(SVnode* pVnode, SStreamTriggerReaderInfo* sStreamReaderInfo,
-  void* data, int32_t len, SSHashObj* ranges, SSTriggerWalNewRsp* rsp, int64_t ver, bool snapshotTags) {
-  int32_t  code = 0;
-  int32_t  lino = 0;
-  SDecoder decoder = {0};
-  SSHashObj* gidHash = NULL;
-  void* pTask = sStreamReaderInfo->pTask;
+static int32_t scanSubmitData(SVnode* pVnode, SStreamTriggerReaderInfo* sStreamReaderInfo, void* data, int32_t len,
+                               SSHashObj* ranges, SSTriggerWalNewRsp* rsp, int64_t ver, bool snapshotTags) {
+  int32_t        code = 0;
+  int32_t        lino = 0;
+  SDecoder       decoder = {0};
+  SWalMetaGroups groups = {.dataScan = true};
 
+  if (len < 0) return TSDB_CODE_INVALID_MSG;
   tDecoderInit(&decoder, data, len);
   if (tStartDecode(&decoder) < 0) {
     code = TSDB_CODE_INVALID_MSG;
@@ -4175,44 +4207,18 @@ static int32_t scanSubmitData(SVnode* pVnode, SStreamTriggerReaderInfo* sStreamR
     TSDB_CHECK_CODE(code, lino, end);
   }
 
-  if (rsp->metaBlock != NULL){
-    SWalGidHashCache* pGidHashCache = stGetWalGidHashCache();
-    if (pGidHashCache == NULL) {
-      code = terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_OUT_OF_MEMORY;
-      lino = __LINE__;
-      goto end;
-    }
-    gidHash = stAcquireGidHash(&pGidHashCache->data);
-    STREAM_CHECK_NULL_GOTO(gidHash, terrno);
-  }
-
+  SWalMetaGroups* metaGroups = rsp->metaBlock != NULL ? &groups : NULL;
   for (uint64_t i = 0; i < nSubmitTbData; i++) {
-    STREAM_CHECK_RET_GOTO(scanSubmitTbData(pVnode, &decoder, sStreamReaderInfo, ranges, gidHash, rsp, ver,
+    STREAM_CHECK_RET_GOTO(scanSubmitTbData(pVnode, &decoder, sStreamReaderInfo, ranges, metaGroups, rsp, ver,
                                            snapshotTags));
   }
 
   tEndDecode(&decoder);
-
-  if (rsp->metaBlock != NULL){
-    STREAM_CHECK_RET_GOTO(blockDataEnsureCapacity(rsp->metaBlock, ((SSDataBlock*)rsp->metaBlock)->info.rows + tSimpleHashGetSize(gidHash)));
-    int32_t iter = 0;
-    void*   px = tSimpleHashIterate(gidHash, NULL, &iter);
-    while (px != NULL) {
-      WalMetaResult* pMeta = (WalMetaResult*)px;
-      int32_t        rollupTbCount = qStreamGetGroupTableCount(sStreamReaderInfo, pMeta->id);
-      STREAM_CHECK_RET_GOTO(
-          buildWalMetaBlockNew(rsp->metaBlock, pMeta->id, pMeta->skey, pMeta->ekey, ver, rollupTbCount));
-      ((SSDataBlock*)rsp->metaBlock)->info.rows++;
-      rsp->totalRows++;
-      ST_TASK_DLOG("%s process meta data:skey %" PRId64 ", ekey %" PRId64 ", id %" PRIu64
-            ", ver:%"PRId64, __func__, pMeta->skey, pMeta->ekey, pMeta->id, ver);
-      px = tSimpleHashIterate(gidHash, px, &iter);
-    }
-  }
-  
+  // Keep the combined data/metadata marker distinct so consumers can track the admitted WAL version.
+  code = appendWalMetaResults(sStreamReaderInfo, rsp, &groups, ver, "scanSubmitData process meta data");
 
 end:
-  /* gidHash stays in the thread-local cache and is cleared on next use. */
+  if (groups.byId != NULL) tSimpleHashClear(groups.byId);
   tDecoderClear(&decoder);
   return code;
 }
@@ -4225,10 +4231,7 @@ static int32_t scanSubmitTbDataPre(SDecoder *pCoder, SStreamTriggerReaderInfo* s
   SArray* targets = NULL;
   bool    expandRollupGids = isRollupMultiReader(sStreamReaderInfo);
 
-  if (tStartDecode(pCoder) < 0) {
-    code = TSDB_CODE_INVALID_MSG;
-    TSDB_CHECK_CODE(code, lino, end);
-  }
+  if (tStartDecode(pCoder) < 0) return TSDB_CODE_INVALID_MSG;
 
   SSubmitTbData submitTbData = {0};
   uint8_t       version = 0;
@@ -4284,7 +4287,7 @@ static int32_t scanSubmitTbDataPre(SDecoder *pCoder, SStreamTriggerReaderInfo* s
 
   if (submitTbData.flags & SUBMIT_REQ_COLUMN_DATA_FORMAT) {
     uint64_t nColData = 0;
-    if (tDecodeU64v(pCoder, &nColData) < 0) {
+    if (tDecodeU64v(pCoder, &nColData) < 0 || nColData == 0) {
       code = TSDB_CODE_INVALID_MSG;
       TSDB_CHECK_CODE(code, lino, end);
     }
@@ -4296,7 +4299,7 @@ static int32_t scanSubmitTbDataPre(SDecoder *pCoder, SStreamTriggerReaderInfo* s
       TSDB_CHECK_CODE(code, lino, end);
     }
 
-    if (colData.flag != HAS_VALUE) {
+    if (colData.type != TSDB_DATA_TYPE_TIMESTAMP || colData.flag != HAS_VALUE) {
       code = TSDB_CODE_INVALID_MSG;
       TSDB_CHECK_CODE(code, lino, end);
     }
@@ -4324,10 +4327,7 @@ static int32_t scanSubmitTbDataPre(SDecoder *pCoder, SStreamTriggerReaderInfo* s
     }
   } else {
     uint64_t nRow = 0;
-    if (tDecodeU64v(pCoder, &nRow) < 0) {
-      code = TSDB_CODE_INVALID_MSG;
-      TSDB_CHECK_CODE(code, lino, end);
-    }
+    STREAM_CHECK_RET_GOTO(decodeWalRowCount(pCoder, &nRow));
 
     if (expandRollupGids) {
       int32_t rowsPos = pCoder->pos;
@@ -4338,8 +4338,8 @@ static int32_t scanSubmitTbDataPre(SDecoder *pCoder, SStreamTriggerReaderInfo* s
         int32_t targetRows = 0;
         pCoder->pos = rowsPos;
         for (uint64_t iRow = 0; iRow < nRow; ++iRow) {
-          SRow* pRow = (SRow*)(pCoder->data + pCoder->pos);
-          pCoder->pos += pRow->len;
+          SRow* pRow = NULL;
+          STREAM_CHECK_CONDITION_GOTO(tDecodeRow(pCoder, &pRow) != 0, TSDB_CODE_INVALID_MSG);
           if ((target->window.skey != INT64_MIN || target->window.ekey != INT64_MAX) &&
               (pRow->ts < target->window.skey || pRow->ts > target->window.ekey)) {
             continue;
@@ -4352,8 +4352,8 @@ static int32_t scanSubmitTbDataPre(SDecoder *pCoder, SStreamTriggerReaderInfo* s
       }
     } else if (window.skey != INT64_MIN || window.ekey != INT64_MAX) {
       for (uint64_t iRow = 0; iRow < nRow; ++iRow) {
-        SRow *pRow = (SRow *)(pCoder->data + pCoder->pos);
-        pCoder->pos += pRow->len;
+        SRow* pRow = NULL;
+        STREAM_CHECK_CONDITION_GOTO(tDecodeRow(pCoder, &pRow) != 0, TSDB_CODE_INVALID_MSG);
         if (pRow->ts < window.skey || pRow->ts > window.ekey) {
           continue;
         }
@@ -4378,6 +4378,7 @@ static int32_t scanSubmitDataPre(SStreamTriggerReaderInfo* sStreamReaderInfo, vo
   SDecoder decoder = {0};
   void* pTask = sStreamReaderInfo->pTask;
 
+  if (len < 0) return TSDB_CODE_INVALID_MSG;
   tDecoderInit(&decoder, data, len);
   if (tStartDecode(&decoder) < 0) {
     code = TSDB_CODE_INVALID_MSG;
@@ -6318,6 +6319,8 @@ static int32_t openRawTableScan(SVnode* pVnode, SStreamTriggerReaderInfo* reader
   STREAM_CHECK_RET_GOTO(createDataBlockForStream(requested, &pBlockRes));
   STimeWindow physical = physicalTimeAlignWindow((STimeWindow){req->skey, req->ekey}, clock);
   BUILD_OPTION(options, req->suid, req->ver, req->order, physical.skey, physical.ekey, sorted, true, &slotIdList);
+  // Sibling sources share STT file statistics even when each scan has a different window or version.
+  options.cacheSttStatis = !aligned && req->suid != 0 && nCids == 1 && cids[0] == PRIMARYKEY_TIMESTAMP_COL_ID;
   STableKeyInfo keyInfo = {.uid = req->uid, .groupId = 0};
   STREAM_CHECK_RET_GOTO(createStreamTask(pVnode, &options, &pTaskInner, pBlockRes, &keyInfo, 1, &reader->storageApi));
 
@@ -8413,10 +8416,12 @@ static int32_t vnodeProcessStreamVTableTagInfoReq(SVnode* pVnode, SRpcMsg* pMsg,
 
   STREAM_CHECK_RET_GOTO(createDataBlock(&pBlock));
 
-  if (vtableType == TD_VIRTUAL_NORMAL_TABLE) {
-    // Normal vtable: caller only requests the table-name pseudo column. The binary column
-    // must reserve the string header in addition to the NUL-terminated name buffer size.
-    STREAM_CHECK_CONDITION_GOTO (taosArrayGetSize(cols) < 1 || *(col_id_t*)taosArrayGet(cols, 0) != -1, TSDB_CODE_INVALID_PARA);
+  // A negative version already read the current root. For a single tbname there are no tags to resolve.
+  // Versioned child requests still need the resolver's live-root check even when the old name is present.
+  bool firstIsName = taosArrayGetSize(cols) > 0 && *(col_id_t*)taosArrayGet(cols, 0) == -1;
+  bool latestNameOnly = req->virTablePseudoColReq.ver < 0 && taosArrayGetSize(cols) == 1 && firstIsName;
+  if (vtableType == TD_VIRTUAL_NORMAL_TABLE || latestNameOnly) {
+    STREAM_CHECK_CONDITION_GOTO(!firstIsName, TSDB_CODE_INVALID_PARA);
     SColumnInfoData idata =
         createColumnInfoData(TSDB_DATA_TYPE_BINARY, TSDB_TABLE_NAME_LEN + VARSTR_HEADER_SIZE, -1);
     STREAM_CHECK_RET_GOTO(blockDataAppendColInfo(pBlock, &idata));

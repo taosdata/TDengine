@@ -135,7 +135,7 @@ int32_t stTestDrainAlignedPrefix(SSTriggerRealtimeGroup* group, SSTriggerHistory
 bool    stTestAlignedHandoffHasFrozenInput(const SSTriggerRealtimeGroup* group);
 int32_t stTestCheckAlignedHandoffPage(SSTriggerHistoryContext* ctx, int64_t first);
 int32_t stTestRealtimeGroupAddMeta(SSTriggerRealtimeGroup* pGroup, int32_t vgId,
-                                   const SSTriggerReaderDataKey* pReaderKey, SSTriggerMetaData* pMeta, int64_t nowNs,
+                                   const SSTriggerReaderDataKey* pReaderKey, SSTriggerWalMeta* pMeta, int64_t nowNs,
                                    int64_t virtualUid = 0);
 void stTestRealtimeGroupClearMetadatas(SSTriggerRealtimeGroup* pGroup);
 }
@@ -27968,7 +27968,9 @@ TEST_F(StreamNestedRealtimeTest, StateTrueForSnapshotPreservesWatermarkOnlyGroup
   auto* metas = static_cast<SObjList*>(tSimpleHashGet(restored.group()->pWalMetas, &vgId, sizeof(vgId)));
   ASSERT_NE(nullptr, metas);
   ASSERT_EQ(1, metas->neles);
-  const auto* meta = static_cast<const SSTriggerMetaData*>(taosObjListGetHead(metas));
+  ASSERT_EQ(sizeof(SObjPoolNode) + 3 * sizeof(int64_t), metas->pPool->nodeSize);
+  const auto* meta = static_cast<const SSTriggerWalMeta*>(taosObjListGetHead(metas));
+  ASSERT_NE(nullptr, meta);
   EXPECT_EQ(100, meta->skey);
   EXPECT_EQ(2, meta->ver);
 }
@@ -33610,8 +33612,8 @@ TEST_F(StreamNestedRealtimeTest, CountContinuesAfterWalDataWasReclaimed) {
   while ((entry = tSimpleHashIterate(group->pWalMetas, entry, &iter)) != nullptr) {
     SObjListIter metas = {};
     taosObjListInitIter(static_cast<SObjList*>(entry), &metas, TOBJLIST_ITER_FORWARD);
-    SSTriggerMetaData* meta = nullptr;
-    while ((meta = static_cast<SSTriggerMetaData*>(taosObjListIterNext(&metas))) != nullptr) {
+    SSTriggerWalMeta* meta = nullptr;
+    while ((meta = static_cast<SSTriggerWalMeta*>(taosObjListIterNext(&metas))) != nullptr) {
       EXPECT_GT(meta->ver, 2);
     }
   }
@@ -34486,7 +34488,7 @@ TEST_F(StreamNestedRealtimeTest, OpenNestedTrowsLeafRetainsWalMetadataUntilCalc)
   SObjList* pMetas = static_cast<SObjList*>(tSimpleHashGet(pGroup->pWalMetas, &pGroup->vgId, sizeof(pGroup->vgId)));
   ASSERT_NE(nullptr, pMetas);
   ASSERT_EQ(1, pMetas->neles);
-  const auto* pFirstMeta = static_cast<const SSTriggerMetaData*>(taosObjListGetHead(pMetas));
+  const auto* pFirstMeta = static_cast<const SSTriggerWalMeta*>(taosObjListGetHead(pMetas));
   ASSERT_NE(nullptr, pFirstMeta);
   EXPECT_EQ(2, pFirstMeta->ver);
 }
@@ -34508,7 +34510,7 @@ TEST_F(StreamNestedRealtimeTest, StateForwardNullPrefixRetainsBothWalVersionsFor
   SObjList* pMetas = static_cast<SObjList*>(tSimpleHashGet(pGroup->pWalMetas, &pGroup->vgId, sizeof(pGroup->vgId)));
   ASSERT_NE(nullptr, pMetas);
   ASSERT_EQ(1, pMetas->neles);
-  const auto* pFirstMeta = static_cast<const SSTriggerMetaData*>(taosObjListGetHead(pMetas));
+  const auto* pFirstMeta = static_cast<const SSTriggerWalMeta*>(taosObjListGetHead(pMetas));
   ASSERT_NE(nullptr, pFirstMeta);
   EXPECT_EQ(2, pFirstMeta->ver);
 
@@ -38276,7 +38278,7 @@ TEST_F(StreamTriggerRetryObservabilityTest, MetaPoolShrinksOnlyWhenEmptyAndCanGr
   stub_.set(stTriggerTaskReleaseRequest, releaseTriggerRetryRequestForCheck);
   stub_.set(streamReadCheckPoint, failTriggerCheckpointRead);
   stub_.set(streamTaskGetMonotonicUs, calcParamPoolShrinkTestMonotonicUs);
-  ASSERT_EQ(taosObjPoolInit(&context_.metaPool, 4096, sizeof(SSTriggerMetaData)), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjPoolInit(&context_.metaPool, 4096, sizeof(SSTriggerWalMeta)), TSDB_CODE_SUCCESS);
   ASSERT_EQ(taosObjPoolInit(&context_.calcParamPool, 1024, sizeof(SSTriggerCalcParam)), TSDB_CODE_SUCCESS);
   context_.lastMetaPoolShrinkMonoUs = 60000001;
   context_.status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
@@ -38296,7 +38298,7 @@ TEST_F(StreamTriggerRetryObservabilityTest, MetaPoolShrinksOnlyWhenEmptyAndCanGr
   };
 
   SObjList metas = {};
-  SSTriggerMetaData meta = {};
+  SSTriggerWalMeta meta = {};
   ASSERT_EQ(taosObjListInit(&metas, &context_.metaPool), TSDB_CODE_SUCCESS);
   ASSERT_EQ(taosObjListAppend(&metas, &meta), TSDB_CODE_SUCCESS);
   check();
@@ -38344,7 +38346,7 @@ TEST_F(StreamTriggerRetryObservabilityTest, MetaPoolIdleStartsAfterProductionCle
   stub_.set(stTriggerTaskReleaseRequest, releaseTriggerRetryRequestForCheck);
   stub_.set(streamReadCheckPoint, failTriggerCheckpointRead);
   stub_.set(streamTaskGetMonotonicUs, calcParamPoolShrinkTestMonotonicUs);
-  ASSERT_EQ(taosObjPoolInit(&context_.metaPool, 4096, sizeof(SSTriggerMetaData)), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjPoolInit(&context_.metaPool, 4096, sizeof(SSTriggerWalMeta)), TSDB_CODE_SUCCESS);
   ASSERT_EQ(taosObjPoolInit(&context_.calcParamPool, 1024, sizeof(SSTriggerCalcParam)), TSDB_CODE_SUCCESS);
   context_.lastMetaPoolShrinkMonoUs = gCalcParamPoolShrinkTestMonoUs;
   context_.status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
@@ -38359,7 +38361,7 @@ TEST_F(StreamTriggerRetryObservabilityTest, MetaPoolIdleStartsAfterProductionCle
   tSimpleHashSetFreeFp(group.pWalMetas, reinterpret_cast<FDelete>(taosObjListClear));
 
   gCalcParamPoolShrinkTestMonoUs += 60000000;
-  SSTriggerMetaData meta = {};
+  SSTriggerWalMeta meta = {};
   meta.skey = 1;
   meta.ekey = 1;
   ASSERT_EQ(stTestRealtimeGroupAddMeta(&group, 1, nullptr, &meta, 0), TSDB_CODE_SUCCESS);
@@ -41663,7 +41665,7 @@ class StreamTriggerRowObservabilityTest : public ::testing::Test {
     TD_DLIST_INIT(&context_.groupsToCheckIdle);
     tdListInit(&context_.retryPullReqs, POINTER_BYTES);
     tdListInit(&context_.dropTableReqs, POINTER_BYTES);
-    ASSERT_EQ(taosObjPoolInit(&context_.metaPool, 1, sizeof(SSTriggerMetaData)), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(taosObjPoolInit(&context_.metaPool, 1, sizeof(SSTriggerWalMeta)), TSDB_CODE_SUCCESS);
     ASSERT_EQ(taosObjPoolInit(&context_.tableUidPool, 1, sizeof(int64_t) * 2), TSDB_CODE_SUCCESS);
     ASSERT_EQ(taosObjPoolInit(&context_.windowPool, 1, sizeof(SSTriggerWindow)), TSDB_CODE_SUCCESS);
     ASSERT_EQ(taosObjPoolInit(&context_.calcParamPool, 1, sizeof(SSTriggerCalcParam)), TSDB_CODE_SUCCESS);
@@ -41715,7 +41717,7 @@ class StreamTriggerRowObservabilityTest : public ::testing::Test {
     metas_ = static_cast<SObjList*>(tSimpleHashGet(group_.pWalMetas, &reader_->nodeId, sizeof(reader_->nodeId)));
     ASSERT_NE(metas_, nullptr);
     ASSERT_EQ(taosObjListInit(metas_, &context_.metaPool), TSDB_CODE_SUCCESS);
-    SSTriggerMetaData meta = {.skey = 1, .ekey = 6, .ver = 1};
+    SSTriggerWalMeta meta = {.skey = 1, .ekey = 6, .ver = 1};
     ASSERT_EQ(taosObjListAppend(metas_, &meta), TSDB_CODE_SUCCESS);
     SSTriggerDataSlice slice = {.pDataBlock = block_, .startIdx = 0, .endIdx = 6};
     int64_t            uid = 100;
@@ -41765,7 +41767,7 @@ class StreamTriggerRowObservabilityTest : public ::testing::Test {
       ASSERT_EQ(colDataSetVal(pTsCol, i, reinterpret_cast<const char*>(&ts), false), TSDB_CODE_SUCCESS);
     }
 
-    auto* pMeta = static_cast<SSTriggerMetaData*>(taosObjListGetHead(metas_));
+    auto* pMeta = static_cast<SSTriggerWalMeta*>(taosObjListGetHead(metas_));
     ASSERT_NE(pMeta, nullptr);
     pMeta->skey = kFirstTs;
     pMeta->ekey = kFirstTs + 5;
@@ -41880,7 +41882,7 @@ TEST_F(StreamTriggerRowObservabilityTest, CollapsedEventOpenRewindsParentPredece
     ASSERT_EQ(colDataSetVal(static_cast<SColumnInfoData*>(taosArrayGet(block_->pDataBlock, 3)), i,
                             reinterpret_cast<const char*>(&end), false), TSDB_CODE_SUCCESS);
   }
-  auto* meta = static_cast<SSTriggerMetaData*>(taosObjListGetHead(metas_));
+  auto* meta = static_cast<SSTriggerWalMeta*>(taosObjListGetHead(metas_));
   ASSERT_NE(meta, nullptr);
   meta->skey = 400;
   meta->ekey = 900;
@@ -42004,7 +42006,7 @@ TEST_F(StreamTriggerRowObservabilityTest, OverlappingCountOpenKeepsOriginalPrede
   context_.pMinGroup = nullptr;
   context_.status = STRIGGER_CONTEXT_CHECK_CONDITION;
   TD_DLIST_APPEND(&context_.groupsToCheck, &group_);
-  SSTriggerMetaData meta = {};
+  SSTriggerWalMeta meta = {};
   meta.skey = 4;
   meta.ekey = 7;
   meta.ver = 1;
@@ -42052,7 +42054,7 @@ TEST_F(StreamTriggerRowObservabilityTest, OverlappingIntervalOpenKeepsOriginalPr
     const TSKEY ts = base + offsets[i];
     ASSERT_EQ(colDataSetVal(tsCol, i, reinterpret_cast<const char*>(&ts), false), TSDB_CODE_SUCCESS);
   }
-  auto* meta = static_cast<SSTriggerMetaData*>(taosObjListGetHead(metas_));
+  auto* meta = static_cast<SSTriggerWalMeta*>(taosObjListGetHead(metas_));
   ASSERT_NE(meta, nullptr);
   meta->ekey = group_.newThreshold = base + 9500;
   ASSERT_EQ(StartCheck(), TSDB_CODE_SUCCESS);
@@ -42117,7 +42119,7 @@ TEST_F(StreamTriggerRowObservabilityTest, OverlappingIntervalOpenKeepsOriginalPr
   context_.pMinGroup = nullptr;
   context_.status = STRIGGER_CONTEXT_CHECK_CONDITION;
   TD_DLIST_APPEND(&context_.groupsToCheck, &group_);
-  SSTriggerMetaData replay = {};
+  SSTriggerWalMeta replay = {};
   replay.skey = base + 9600;
   replay.ekey = base + 9605;
   replay.ver = 1;
@@ -42207,7 +42209,7 @@ TEST_F(StreamTriggerIntervalMergeTest, IgnoredLateWalWakesOnlyPendingPredecessor
   ConfigureInterval(3000, 'a', 1000, 'a');
   task_.fillHistory = true;
   task_.ignoreDisorder = true;
-  SSTriggerMetaData live = *static_cast<SSTriggerMetaData*>(taosObjListGetHead(metas_));
+  SSTriggerWalMeta live = *static_cast<SSTriggerWalMeta*>(taosObjListGetHead(metas_));
   taosObjListClear(metas_);
   ASSERT_EQ(stTestRealtimeGroupAddMeta(&group_, reader_->nodeId, nullptr, &live, 0), TSDB_CODE_SUCCESS);
   ASSERT_EQ(StartCheck(), TSDB_CODE_SUCCESS);
@@ -42282,7 +42284,7 @@ class StreamTriggerIntervalGapTest : public StreamTriggerRowObservabilityTest {
       const TSKEY ts = last + i;
       ASSERT_EQ(colDataSetVal(tsCol, i, reinterpret_cast<const char*>(&ts), false), TSDB_CODE_SUCCESS);
     }
-    auto* meta = static_cast<SSTriggerMetaData*>(taosObjListGetHead(metas_));
+    auto* meta = static_cast<SSTriggerWalMeta*>(taosObjListGetHead(metas_));
     meta->ekey = last + 5;
     group_.newThreshold = last + 10000;
 
@@ -42423,7 +42425,7 @@ class StreamTriggerSparseSlidingTest : public StreamTriggerRowObservabilityTest 
     }
     block_->info.rows = timestamps.size();
     taosObjListClear(metas_);
-    SSTriggerMetaData meta = {};
+    SSTriggerWalMeta meta = {};
     meta.skey = *std::min_element(timestamps.begin(), timestamps.end());
     meta.ekey = *std::max_element(timestamps.begin(), timestamps.end());
     meta.ver = 1;
@@ -42757,7 +42759,7 @@ class StreamTriggerSparseVirtualSlidingTest : public StreamTriggerSparseSlidingT
     ASSERT_EQ(taosObjListAppend(&group_.tableUids, &target), TSDB_CODE_SUCCESS);
     SObjList tableMetas = {};
     ASSERT_EQ(taosObjListInit(&tableMetas, &context_.metaPool), TSDB_CODE_SUCCESS);
-    const auto meta = *static_cast<SSTriggerMetaData*>(taosObjListGetHead(metas_));
+    const auto meta = *static_cast<SSTriggerWalMeta*>(taosObjListGetHead(metas_));
     ASSERT_EQ(taosObjListAppend(&tableMetas, &meta), TSDB_CODE_SUCCESS);
     ASSERT_EQ(
         tSimpleHashPut(group_.pWalMetas, &target.readerKey, sizeof(target.readerKey), &tableMetas, sizeof(tableMetas)),
@@ -44507,7 +44509,7 @@ class StreamTriggerVirtualMergerSourceTest : public ::testing::Test {
   static constexpr int64_t kSecondVirtualUid = 0x7302;
 
   void SetUp() override {
-    ASSERT_EQ(taosObjPoolInit(&metaPool_, 4, sizeof(SSTriggerMetaData)), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(taosObjPoolInit(&metaPool_, 4, sizeof(SSTriggerWalMeta)), TSDB_CODE_SUCCESS);
     ASSERT_EQ(taosObjPoolInit(&targetPool_, 4, sizeof(SSTriggerVirtualTableSliceRef)), TSDB_CODE_SUCCESS);
     ASSERT_EQ(taosObjListInit(&internalMetas_, &metaPool_), TSDB_CODE_SUCCESS);
     ASSERT_EQ(taosObjListInit(&externalMetas_, &metaPool_), TSDB_CODE_SUCCESS);
@@ -44532,7 +44534,7 @@ class StreamTriggerVirtualMergerSourceTest : public ::testing::Test {
     ASSERT_NE(merger_, nullptr);
     ASSERT_EQ(stNewVtableMergerInit(merger_, &task_, outputSchema_, pseudoCols_, nullptr), TSDB_CODE_SUCCESS);
 
-    SSTriggerMetaData meta = {.skey = kTimestamp, .ekey = kTimestamp, .ver = 0, .nrows = 1};
+    SSTriggerWalMeta meta = {.skey = kTimestamp, .ekey = kTimestamp, .ver = 0};
     ASSERT_EQ(taosObjListAppend(&internalMetas_, &meta), TSDB_CODE_SUCCESS);
     ASSERT_EQ(taosObjListAppend(&externalMetas_, &meta), TSDB_CODE_SUCCESS);
     constexpr int32_t kInternalVgId = 31;
@@ -54861,7 +54863,7 @@ class StreamTriggerManualRecalcTransactionTest : public ::testing::Test {
     context_.pGroups = tSimpleHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
     ASSERT_NE(context_.pGroups, nullptr);
     tSimpleHashSetFreeFp(context_.pGroups, destroyCollectedRecalcGroup);
-    ASSERT_EQ(taosObjPoolInit(&context_.metaPool, 1, sizeof(SSTriggerMetaData)), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(taosObjPoolInit(&context_.metaPool, 1, sizeof(SSTriggerWalMeta)), TSDB_CODE_SUCCESS);
     ASSERT_EQ(taosObjPoolInit(&context_.tableUidPool, 1, sizeof(SSTriggerVirtualTableSliceRef)), TSDB_CODE_SUCCESS);
     ASSERT_EQ(taosObjPoolInit(&context_.windowPool, 1, sizeof(SSTriggerWindow)), TSDB_CODE_SUCCESS);
     ASSERT_EQ(taosObjPoolInit(&context_.calcParamPool, 1, sizeof(SSTriggerCalcParam)), TSDB_CODE_SUCCESS);
@@ -54979,7 +54981,7 @@ TEST(StreamTimeAlignHistoryRound, HandoffReusesFrozenReaderVersionsAndOrderedSou
     ASSERT_EQ(0, tSimpleHashPut(task->pOrigTableInfos, &uid, sizeof(uid), &orig, sizeof(orig)));
     SObjList records = {};
     ASSERT_EQ(0, taosObjListInit(&records, &group.pContext->metaPool));
-    SSTriggerMetaData meta = {};
+    SSTriggerWalMeta meta = {};
     meta.ver = reader.version;
     meta.ekey = 20;
     ASSERT_EQ(0, taosObjListAppend(&records, &meta));
@@ -55161,7 +55163,7 @@ TEST_F(StreamTriggerManualRecalcTransactionTest, EmptyManualScanAcceptsEarlierRe
   readerKey.readerKind = STRIGGER_READER_KIND_INTERNAL;
   readerKey.stableReaderId = 11;
   readerKey.logicalUid = uid_;
-  SSTriggerMetaData meta = {};
+  SSTriggerWalMeta meta = {};
   meta.skey = 50;
   meta.ekey = 50;
   meta.ver = 1;
@@ -55169,7 +55171,7 @@ TEST_F(StreamTriggerManualRecalcTransactionTest, EmptyManualScanAcceptsEarlierRe
 
   auto* pMetas = static_cast<SObjList*>(tSimpleHashGet((*ppGroup)->pWalMetas, &readerKey, sizeof(readerKey)));
   ASSERT_NE(pMetas, nullptr);
-  const auto* stored = static_cast<const SSTriggerMetaData*>(taosObjListGetHead(pMetas));
+  const auto* stored = static_cast<const SSTriggerWalMeta*>(taosObjListGetHead(pMetas));
   ASSERT_NE(stored, nullptr);
   EXPECT_EQ(stored->skey, 50);
   EXPECT_EQ(stored->ekey, 50);

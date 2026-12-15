@@ -94,6 +94,38 @@ SStreamVcColsCache* sysTableScanAcquireVcColsCache(const SStoreMeta* pMeta, void
 
 namespace {
 
+TEST(VcColsCache, StreamScanCanBeCreatedWithoutReservingResultRows) {
+  SSlotDescNode slot{};
+  slot.type = QUERY_NODE_SLOT_DESC;
+  slot.dataType.type = TSDB_DATA_TYPE_BIGINT;
+  slot.dataType.bytes = sizeof(int64_t);
+  slot.output = true;
+  SListCell cell{nullptr, nullptr, reinterpret_cast<SNode*>(&slot)};
+  SNodeList slots{1, &cell, &cell};
+  SDataBlockDescNode desc{};
+  desc.pSlots = &slots;
+  SSystemTableScanPhysiNode scan{};
+  scan.scan.node.pOutputDataBlockDesc = &desc;
+  const char table[] = "ins_virtual_child_columns";
+  ASSERT_EQ(0, tNameAddTbName(&scan.scan.tableName, table, sizeof(table) - 1));
+
+  SExecTaskInfo task{};
+  SStreamRuntimeInfo runtime{};
+  SReadHandle handle{};
+  handle.streamRtInfo = &runtime;
+  SOperatorInfo* op = nullptr;
+  {
+    Stub stub;
+    stub.set(blockDataEnsureCapacity, +[](SSDataBlock*, uint32_t rows) -> int32_t {
+      return rows > 0 ? TSDB_CODE_OUT_OF_MEMORY : TSDB_CODE_SUCCESS;
+    });
+    ASSERT_EQ(0, createSysTableScanOperatorInfo(&handle, &scan, nullptr, "", &task, &op));
+  }
+  ASSERT_NE(nullptr, op);
+  EXPECT_EQ(32768, op->resultInfo.capacity);
+  destroyOperator(op);
+}
+
 TEST(VcColsCache, LegacyVnodeGenerationReclaimsOtherSuperTableEmptyResults) {
   constexpr int32_t vgId = 311;
   constexpr uint64_t fingerprint[2] = {1, 2};

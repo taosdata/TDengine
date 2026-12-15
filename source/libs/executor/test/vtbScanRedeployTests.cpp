@@ -25,9 +25,11 @@
 #include "alignstage.h"
 #include "functionMgt.h"
 #include "ttime.h"
+#include "tsort.h"
 
 #include "dynqueryctrl.h"
 #include "executor.h"
+#include "executorInt.h"
 #include "operator.h"
 #include "os.h"
 #include "query.h"
@@ -49,10 +51,30 @@ extern "C" int32_t virtualScanTestClassifySources(SOperatorInfo **ppOperators, i
 extern "C" int32_t virtualScanTestLoadNextBlock(SOperatorInfo *pOperator, bool canBorrow, SSDataBlock **ppBlock);
 extern "C" int32_t virtualScanTestLoadNextParamBlock(SOperatorInfo *pOperator, bool canBorrow, int32_t *pOutputSlotIds,
                                                      int32_t numOutputSlotIds, SSDataBlock **ppBlock);
+extern "C" int32_t virtualScanTestMergeStableRows(SSortHandle *sort, int32_t outputTsSlot, SSDataBlock *output,
+                                                  SArray *refGroups, bool switchChild);
 extern "C" int32_t virtualScanTestReleaseSourceAtLimit(SOperatorInfo *pSource, SSDataBlock *pOutput,
                                                        bool *pReachedEof);
 
 namespace {
+
+class VirtualScanSortTempDir : public ScopedTestTempDir {
+ public:
+  VirtualScanSortTempDir() {
+    if (code == TSDB_CODE_SUCCESS) {
+      tsTempSpace.size.avail = 1024 * 1024 * 1024;
+      tstrncpy(tsTempDir, path, PATH_MAX);
+    }
+  }
+  ~VirtualScanSortTempDir() {
+    tsTempSpace.size.avail = savedSpace;
+    tstrncpy(tsTempDir, savedPath.c_str(), PATH_MAX);
+  }
+
+ private:
+  const int64_t savedSpace = tsTempSpace.size.avail;
+  const std::string savedPath = tsTempDir;
+};
 
 int32_t returnVirtualSourceBlock(SOperatorInfo *pOperator, SSDataBlock **ppBlock) {
   *ppBlock = static_cast<SSDataBlock *>(pOperator->info);
@@ -313,18 +335,8 @@ TEST(VtbSourceBorrowTest, BorrowsExclusiveSourceAndCopiesSharedSource) {
 }
 
 TEST(VtbSourceBorrowTest, ParamScanPreservesMappedSourceAndLimitOwnership) {
-  ScopedTestTempDir directory;
+  VirtualScanSortTempDir directory;
   ASSERT_EQ(TSDB_CODE_SUCCESS, directory.code);
-  struct RestoreTempSpace {
-    int64_t space;
-    std::string path;
-    ~RestoreTempSpace() {
-      tsTempSpace.size.avail = space;
-      tstrncpy(tsTempDir, path.c_str(), PATH_MAX);
-    }
-  } restore{tsTempSpace.size.avail, tsTempDir};
-  tsTempSpace.size.avail = 1024 * 1024 * 1024;
-  tstrncpy(tsTempDir, directory.path, PATH_MAX);
 
   std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> source(makeVirtualSourceBlock(40), blockDataDestroy);
   std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> output(makeVirtualSourceBlock(99), blockDataDestroy);
@@ -374,6 +386,153 @@ TEST(VtbSourceBorrowTest, ParamScanPreservesMappedSourceAndLimitOwnership) {
   ASSERT_FALSE(colDataIsNull(outputTimestamp, output->info.rows, 0, nullptr));
   ASSERT_EQ(*reinterpret_cast<int64_t *>(colDataGetData(outputTimestamp, 0)), 40);
   EXPECT_EQ(*reinterpret_cast<int64_t *>(colDataGetData(sourceValue, 0)), 500);
+}
+
+enum class StableInput { Local, Projected, Raw, SharedColumn, NextChild };
+
+static void checkStableTimestampMerge(StableInput layout) {
+  VirtualScanSortTempDir directory;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, directory.code);
+  // Both inputs are timestamps. The projection requests the secondary timestamp first.
+  SSDataBlock *raw = nullptr;
+  ASSERT_EQ(0, createDataBlock(&raw));
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> input(raw, blockDataDestroy);
+  for (int16_t i = 0; i < 2; ++i) {
+    SColumnInfoData column = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), i + 1);
+    column.info.slotId = 1 - i;
+    ASSERT_EQ(0, blockDataAppendColInfo(input.get(), &column));
+  }
+  ASSERT_EQ(0, blockDataEnsureCapacity(input.get(), 2));
+  const int64_t primary[] = {1000, 2000};
+  const int64_t secondary = 700;
+  auto *primaryCol = static_cast<SColumnInfoData *>(taosArrayGet(input->pDataBlock, 0));
+  auto *secondaryCol = static_cast<SColumnInfoData *>(taosArrayGet(input->pDataBlock, 1));
+  for (int row = 0; row < 2; ++row) {
+    ASSERT_EQ(0, colDataSetVal(primaryCol, row, reinterpret_cast<const char *>(&primary[row]), false));
+    ASSERT_EQ(0, colDataSetVal(secondaryCol, row, reinterpret_cast<const char *>(&secondary), false));
+  }
+  input->info.rows = 2;
+  if (layout == StableInput::SharedColumn) secondaryCol->info.precision = TSDB_TIME_PRECISION_MICRO;
+  if (layout == StableInput::Projected || layout == StableInput::Raw) {
+    // Only normalized federated blocks follow the scan projection.
+    bool projected = layout == StableInput::Projected;
+    if (projected) std::swap(*primaryCol, *secondaryCol);
+    SColumnNode value{};
+    value.node.type = QUERY_NODE_COLUMN;
+    value.colId = 2;
+    SColumnNode key{};
+    key.node.type = QUERY_NODE_COLUMN;
+    key.colId = PRIMARYKEY_TIMESTAMP_COL_ID;
+    key.isPrimTs = true;
+    SListCell first{nullptr, nullptr, reinterpret_cast<SNode *>(&value)};
+    SListCell last{&first, nullptr, reinterpret_cast<SNode *>(&key)};
+    first.pNext = &last;
+    SNodeList columns{2, &first, &last};
+    SDataBlockDescNode desc{};
+    SFederatedScanPhysiNode scan{};
+    scan.pScanCols = &columns;
+    scan.node.pOutputDataBlockDesc = &desc;
+    SArray colMap{};
+    SForeignScanOperatorParam active{};
+    active.colMap = projected ? &colMap : nullptr;
+    SFederatedScanOperatorInfo fed{};
+    fed.pActiveVStbParam = &active;
+    fed.pFedScanNode = &scan;
+    fed.pFetchedBlock = input.get();
+    SOperatorInfo sourceOp{};
+    sourceOp.operatorType = QUERY_NODE_PHYSICAL_PLAN_FEDERATED_SCAN;
+    sourceOp.info = &fed;
+    sourceOp.fpSet.getNextExtFn = [](SOperatorInfo *op, SOperatorParam *, SSDataBlock **result) -> int32_t {
+      *result = static_cast<SFederatedScanOperatorInfo *>(op->info)->pFetchedBlock;
+      return TSDB_CODE_SUCCESS;
+    };
+    int32_t slots[] = {projected ? 0 : 1, projected ? 1 : 0};
+    SSDataBlock *loaded = nullptr;
+    ASSERT_EQ(0, virtualScanTestLoadNextParamBlock(&sourceOp, true, slots, 2, &loaded));
+    ASSERT_NE(nullptr, loaded);
+    ASSERT_NE(input.get(), loaded);
+    input.reset(loaded);
+  }
+  ASSERT_EQ(0, createOneDataBlock(input.get(), false, &raw));
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> output(raw, blockDataDestroy);
+  using ArrayPtr = std::unique_ptr<SArray, decltype(&taosArrayDestroy)>;
+  ArrayPtr slotList(nullptr, taosArrayDestroy);
+  ArrayPtr groups(nullptr, taosArrayDestroy);
+  if (layout == StableInput::SharedColumn || layout == StableInput::NextChild) {
+    // The first child maps one source column to two slots. The next child has no such mapping.
+    SColumnInfoData duplicate = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 3);
+    ASSERT_EQ(0, blockDataAppendColInfo(output.get(), &duplicate));
+    slotList.reset(taosArrayInit(2, sizeof(int32_t)));
+    groups.reset(taosArrayInit(1, sizeof(SRefColIdGroup)));
+    ASSERT_NE(nullptr, slotList.get());
+    ASSERT_NE(nullptr, groups.get());
+    for (int32_t slot : {0, 2}) ASSERT_NE(nullptr, taosArrayPush(slotList.get(), &slot));
+    SRefColIdGroup group{slotList.get()};
+    ASSERT_NE(nullptr, taosArrayPush(groups.get(), &group));
+  }
+  ASSERT_EQ(0, blockDataEnsureCapacity(output.get(), 2));
+  auto *extra = groups ? static_cast<SColumnInfoData *>(taosArrayGet(output->pDataBlock, 2)) : nullptr;
+  if (extra) colDataSetNItemsNull(extra, 0, 2);
+
+  ArrayPtr keys(taosArrayInit(1, sizeof(SBlockOrderInfo)), taosArrayDestroy);
+  ASSERT_NE(nullptr, keys.get());
+  SBlockOrderInfo order{};
+  order.order = TSDB_ORDER_ASC;
+  order.slotId = 0;
+  ASSERT_NE(nullptr, taosArrayPush(keys.get(), &order));
+  SSortHandle *handle = nullptr;
+  ASSERT_EQ(0, tsortCreateSortHandle(keys.get(), SORT_MULTISOURCE_TS_MERGE, 1024, 2, input.get(), "vtb-merge",
+                                     0, 0, 0, &handle));
+  std::unique_ptr<SSortHandle, decltype(&tsortDestroySortHandle)> sort(handle, tsortDestroySortHandle);
+  SSDataBlock *next = input.get();
+  auto *source = static_cast<SSortSource *>(taosMemoryCalloc(1, sizeof(SSortSource)));
+  ASSERT_NE(nullptr, source);
+  source->param = &next;
+  source->onlyRef = true;
+  ASSERT_EQ(0, tsortAddSource(handle, source));
+  tsortSetFetchRawDataFp(handle, [](void *param, SSDataBlock **block) -> int32_t {
+    auto **pending = static_cast<SSDataBlock **>(param);
+    *block = *pending;
+    *pending = nullptr;
+    return TSDB_CODE_SUCCESS;
+  }, nullptr, nullptr);
+  ASSERT_EQ(0, tsortOpen(handle));
+  ASSERT_EQ(0, virtualScanTestMergeStableRows(handle, 1, output.get(), groups.get(), layout == StableInput::NextChild));
+  ASSERT_EQ(2, output->info.rows);
+  auto *outSecondary = static_cast<SColumnInfoData *>(taosArrayGet(output->pDataBlock, 0));
+  auto *outPrimary = static_cast<SColumnInfoData *>(taosArrayGet(output->pDataBlock, 1));
+  for (int row = 0; row < 2; ++row) {
+    ASSERT_FALSE(colDataIsNull_s(outSecondary, row));
+    ASSERT_FALSE(colDataIsNull_s(outPrimary, row));
+    EXPECT_EQ(secondary, *reinterpret_cast<int64_t *>(colDataGetData(outSecondary, row)));
+    EXPECT_EQ(primary[row], *reinterpret_cast<int64_t *>(colDataGetData(outPrimary, row)));
+    if (layout == StableInput::SharedColumn) {
+      ASSERT_FALSE(colDataIsNull_s(extra, row));
+      EXPECT_EQ(secondary, *reinterpret_cast<int64_t *>(colDataGetData(extra, row)));
+    } else if (layout == StableInput::NextChild) {
+      EXPECT_TRUE(colDataIsNull_s(extra, row));
+    }
+  }
+}
+
+TEST(VtbStableMergeTest, RepeatedSecondaryTimestampPreservesDistinctPrimaryRows) {
+  checkStableTimestampMerge(StableInput::Local);
+}
+
+TEST(VtbStableMergeTest, FederatedSecondaryBeforePrimaryPreservesDistinctRows) {
+  checkStableTimestampMerge(StableInput::Projected);
+}
+
+TEST(VtbStableMergeTest, RawFederatedBlockKeepsPrimaryFirst) {
+  checkStableTimestampMerge(StableInput::Raw);
+}
+
+TEST(VtbStableMergeTest, SharedTimestampIgnoresPrecisionInSlotLookup) {
+  checkStableTimestampMerge(StableInput::SharedColumn);
+}
+
+TEST(VtbStableMergeTest, NextChildDoesNotInheritSharedSlots) {
+  checkStableTimestampMerge(StableInput::NextChild);
 }
 
 class VtbTimeAlignLifetimeTest : public testing::TestWithParam<bool> {

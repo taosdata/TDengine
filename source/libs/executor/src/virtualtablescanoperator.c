@@ -105,6 +105,7 @@ typedef struct SLoadNextCtx {
   SSDataBlock*    pIntermediateBlock;
   int32_t*        pOutputSlotIds;
   int32_t         numOutputSlotIds;
+  int32_t         fedTsIndex;  // Original descriptor index before moving the merge key to slot zero.
   bool            isFederated;
   bool            canBorrowBlock;
 } SLoadNextCtx;
@@ -154,7 +155,8 @@ static const SSlotDescNode* findSlotDesc(const SDataBlockDescNode* pDesc, int32_
 }
 
 static const SDataBlockDescNode* getFederatedDataBlockDesc(const SLoadNextCtx* pCtx) {
-  if (pCtx == NULL || !pCtx->isFederated || pCtx->pOperator == NULL) {
+  if (pCtx == NULL || !pCtx->isFederated || pCtx->pOperator == NULL ||
+      pCtx->pOperator->operatorType != QUERY_NODE_PHYSICAL_PLAN_FEDERATED_SCAN) {
     return NULL;
   }
 
@@ -1016,21 +1018,29 @@ _return:
   return code;
 }
 
-static int32_t moveTimestampColumnToFront(SSDataBlock* pBlock) {
+static int32_t moveTimestampColumnToFront(SSDataBlock* pBlock, int32_t* pKeyIndex) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
 
   QUERY_CHECK_NULL(pBlock, code, lino, _return, TSDB_CODE_INVALID_PARA);
   QUERY_CHECK_NULL(pBlock->pDataBlock, code, lino, _return, TSDB_CODE_INVALID_PARA);
 
-  int32_t tsIndex = -1;
+  int32_t tsIndex = pKeyIndex != NULL ? *pKeyIndex : -1;
   int32_t numOfCols = taosArrayGetSize(pBlock->pDataBlock);
-  for (int32_t i = 0; i < numOfCols; ++i) {
-    SColumnInfoData* pCol = taosArrayGet(pBlock->pDataBlock, i);
-    if (NULL != pCol && TSDB_DATA_TYPE_TIMESTAMP == pCol->info.type) {
-      tsIndex = i;
-      break;
+  if (tsIndex >= 0) {
+    QUERY_CHECK_CONDITION(tsIndex < numOfCols, code, lino, _return, TSDB_CODE_VTABLE_SCAN_INTERNAL_ERROR);
+    const SColumnInfoData* key = taosArrayGet(pBlock->pDataBlock, tsIndex);
+    QUERY_CHECK_CONDITION(key != NULL && key->info.type == TSDB_DATA_TYPE_TIMESTAMP, code, lino, _return,
+                          TSDB_CODE_VTABLE_SCAN_INTERNAL_ERROR);
+  } else {
+    for (int32_t i = 0; i < numOfCols; ++i) {
+      SColumnInfoData* pCol = taosArrayGet(pBlock->pDataBlock, i);
+      if (NULL != pCol && TSDB_DATA_TYPE_TIMESTAMP == pCol->info.type) {
+        tsIndex = i;
+        break;
+      }
     }
+    if (pKeyIndex != NULL) *pKeyIndex = tsIndex;
   }
   if (tsIndex <= 0) {
     return TSDB_CODE_SUCCESS;
@@ -1081,8 +1091,15 @@ static int32_t virtualScanLoadRawNextDataBlockFromParam(void* param, SSDataBlock
     (pRes)->info.id.blockId = pCtx->blockId;
 
     SColumnInfoData* pFirstCol = taosArrayGet(pRes->pDataBlock, 0);
-    bool borrowBlock = pCtx->canBorrowBlock && pCtx->pOutputSlotIds == NULL && pFirstCol != NULL &&
-                       pFirstCol->info.type == TSDB_DATA_TYPE_TIMESTAMP && !pFirstCol->hasNull;
+    // A normalized federated projection may have another TIMESTAMP before its primary key.
+    // Use the producer's index and never reorder a borrowed block.
+    pCtx->fedTsIndex = -1;
+    if (getFederatedDataBlockDesc(pCtx) != NULL) {
+      const SFederatedScanOperatorInfo* fed = pOperator->info;
+      pCtx->fedTsIndex = pRes == fed->pBatchMergeOutput ? fed->batchMergeTsSlot : fedScanVstbTsIndex(fed);
+    }
+    bool borrowBlock = pCtx->canBorrowBlock && pCtx->fedTsIndex <= 0 && pCtx->pOutputSlotIds == NULL &&
+                       pFirstCol != NULL && pFirstCol->info.type == TSDB_DATA_TYPE_TIMESTAMP && !pFirstCol->hasNull;
     if (!borrowBlock) {
       code = createOneDataBlock(pRes, true, &pCtx->pIntermediateBlock);
       QUERY_CHECK_CODE(code, lino, _return);
@@ -1093,7 +1110,7 @@ static int32_t virtualScanLoadRawNextDataBlockFromParam(void* param, SSDataBlock
     // columns. Its runtime mapping is defined against the canonical
     // [timestamp, colMap...] layout, so normalize the column order first.
     if (!isFederated) {
-      code = moveTimestampColumnToFront(pMergeBlock);
+      code = moveTimestampColumnToFront(pMergeBlock, NULL);
       QUERY_CHECK_CODE(code, lino, _return);
     }
 
@@ -1116,7 +1133,7 @@ static int32_t virtualScanLoadRawNextDataBlockFromParam(void* param, SSDataBlock
     // slot: timestamp is position 0 in every source block, and slotId still
     // tells VirtualScan where to write the value in the reconstructed row.
     if (isFederated) {
-      code = moveTimestampColumnToFront(pMergeBlock);
+      code = moveTimestampColumnToFront(pMergeBlock, &pCtx->fedTsIndex);
       QUERY_CHECK_CODE(code, lino, _return);
     }
 
@@ -1252,6 +1269,7 @@ int32_t virtualScanTestLoadNextParamBlock(SOperatorInfo* pOperator, bool canBorr
                           .pOperatorGetParam = &operatorParam,
                           .pOutputSlotIds = pOutputSlotIds,
                           .numOutputSlotIds = numOutputSlotIds,
+                          .isFederated = pOperator->operatorType == QUERY_NODE_PHYSICAL_PLAN_FEDERATED_SCAN,
                           .canBorrowBlock = canBorrow};
   int32_t code = virtualScanLoadRawNextDataBlockFromParam(&context, ppBlock);
   if (code == TSDB_CODE_SUCCESS) {
@@ -1414,11 +1432,11 @@ static int32_t buildRefSlotGroupsFromParam(SVirtualTableScanInfo* pInfo, SArray*
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
 
+  // Each child has its own reference mapping, including children with no shared columns.
+  cleanupRefSlotGroups(pInfo);
   if (pRefColGroups == NULL || taosArrayGetSize(pRefColGroups) == 0) {
     return code;
   }
-
-  cleanupRefSlotGroups(pInfo);
 
   pInfo->refSlotGroups = taosArrayInit(taosArrayGetSize(pRefColGroups), POINTER_BYTES);
   QUERY_CHECK_NULL(pInfo->refSlotGroups, code, lino, _return, terrno)
@@ -1617,7 +1635,8 @@ int32_t createSortHandleFromParam(SOperatorInfo* pOperator) {
 
       pCtx = taosMemoryCalloc(1, sizeof(SLoadNextCtx));
       QUERY_CHECK_NULL(pCtx, code, lino, _return, terrno)
-      pCtx->blockId = pFedDownstream->resultDataBlockId;
+      // Dynamic local and federated inputs share the same lookup by block ID.
+      pCtx->blockId = blockIdCounter++;
       pCtx->pOperator = pFedDownstream;
       pCtx->pOperatorGetParam = pForeignOp;
       pCtx->window = pParam->window;
@@ -1986,23 +2005,14 @@ static int32_t doGetVStableMergedBlockData(SVirtualScanMergeOperatorInfo* pInfo,
     }
 
     size_t  colNum = tsortGetColNum(pTupleHandle);
-    int32_t tsIndex = -1;
-    if (pInfo->virtualScanInfo.tsSlotId >= 0 && pInfo->virtualScanInfo.tsSlotId < colNum) {
-      SColumnInfoData* pTsCol = NULL;
-      tsortGetColumnInfo(pTupleHandle, pInfo->virtualScanInfo.tsSlotId, &pTsCol);
-      if (pTsCol != NULL && TSDB_DATA_TYPE_TIMESTAMP == pTsCol->info.type) {
-        tsIndex = pInfo->virtualScanInfo.tsSlotId;
-      }
+    // The merge sort uses input slot zero. tsSlotId refers to the output block.
+    const int32_t    tsIndex = 0;
+    SColumnInfoData* pTsCol = NULL;
+    if (colNum > 0) {
+      tsortGetColumnInfo(pTupleHandle, tsIndex, &pTsCol);
     }
-    for (int32_t i = 0; tsIndex < 0 && i < colNum; ++i) {
-      SColumnInfoData* pCandidate = NULL;
-      tsortGetColumnInfo(pTupleHandle, i, &pCandidate);
-      if (pCandidate != NULL && TSDB_DATA_TYPE_TIMESTAMP == pCandidate->info.type) {
-        tsIndex = i;
-      }
-    }
-    if (tsIndex < 0) {
-      qError("failed to find timestamp column in virtual stable input tuple");
+    if (pTsCol == NULL || pTsCol->info.type != TSDB_DATA_TYPE_TIMESTAMP || tsortIsNullVal(pTupleHandle, tsIndex)) {
+      qError("invalid primary timestamp column in virtual stable input tuple");
       VTS_ERR_JRET(TSDB_CODE_VTABLE_SCAN_INTERNAL_ERROR);
     }
     int32_t blockId = (int32_t)tsortGetBlockId(pTupleHandle);
@@ -2017,7 +2027,7 @@ static int32_t doGetVStableMergedBlockData(SVirtualScanMergeOperatorInfo* pInfo,
 
     if (pData != NULL) {
       int64_t curTs = *(int64_t*)pData;
-      if (lastTs != curTs) {
+      if (rowNums < 0 || lastTs != curTs) {
         if (rowNums >= capacity - 1) {
           pInfo->pSavedTuple = pTupleHandle;
           goto _return;
@@ -2035,10 +2045,11 @@ static int32_t doGetVStableMergedBlockData(SVirtualScanMergeOperatorInfo* pInfo,
     }
 
     SListCell* pSlotCell = NULL != pFedDesc && NULL != pFedDesc->pSlots ? pFedDesc->pSlots->pHead : NULL;
-    for (int32_t i = 0; i < colNum;
+    for (int32_t i = 1; i < colNum;
          i++, pSlotCell = (NULL != pSlotCell ? pSlotCell->pNext : NULL)) {
-      if (i == tsIndex) {
-        continue;
+      // Values keep their relative order. Skip the key in the original slot list.
+      if (pSlotCell != NULL && i - 1 == pSourceCtx->fedTsIndex) {
+        pSlotCell = pSlotCell->pNext;
       }
       if (tsortIsNullVal(pTupleHandle, i)) {
         continue;
@@ -2063,8 +2074,8 @@ static int32_t doGetVStableMergedBlockData(SVirtualScanMergeOperatorInfo* pInfo,
 
       if (pData != NULL) {
         if (pInfo->virtualScanInfo.refSlotMap) {
-          SArray** ppSlots =
-              tSimpleHashGet(pInfo->virtualScanInfo.refSlotMap, (int32_t*)&pColInfo->info.slotId, sizeof(int32_t));
+          int32_t  srcSlotId = pColInfo->info.slotId;
+          SArray** ppSlots = tSimpleHashGet(pInfo->virtualScanInfo.refSlotMap, &srcSlotId, sizeof(srcSlotId));
           if (ppSlots && taosArrayGetSize(*ppSlots) > 1) {
             for (int32_t k = 0; k < taosArrayGetSize(*ppSlots); k++) {
               int32_t slotId = *(int32_t*)taosArrayGet(*ppSlots, k);
@@ -2085,6 +2096,23 @@ _return:
   p->info.scanFlag = (pInfo->twoPassMode && !pInfo->phase1Done) ? PRE_SCAN : MAIN_SCAN;
   return code;
 }
+
+#ifdef BUILD_TEST_SEAM
+int32_t virtualScanTestMergeStableRows(SSortHandle* pSort, int32_t outputTsSlot, SSDataBlock* pOutput,
+                                       SArray* refGroups, bool switchChild) {
+  SVirtualScanMergeOperatorInfo merge = {0};
+  merge.virtualScanInfo.tsSlotId = outputTsSlot;
+  int32_t code = buildRefSlotGroupsFromParam(&merge.virtualScanInfo, refGroups);
+  if (code == TSDB_CODE_SUCCESS && switchChild) {
+    code = buildRefSlotGroupsFromParam(&merge.virtualScanInfo, NULL);
+  }
+  if (code == TSDB_CODE_SUCCESS) {
+    code = doGetVStableMergedBlockData(&merge, pSort, pOutput->info.capacity, pOutput);
+  }
+  cleanupRefSlotGroups(&merge.virtualScanInfo);
+  return code;
+}
+#endif
 
 // Tear down the current sort state (pSortInfo is kept for rebuild). Used by
 // vtableTwoPassRestart both before rebuilding and to drop a partially-built phase-2

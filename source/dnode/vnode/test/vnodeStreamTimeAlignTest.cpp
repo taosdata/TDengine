@@ -69,7 +69,7 @@ void capture(SRpcMsg* rsp) {
       blockDataFreeRes(&block);
     } else if (pullType != STRIGGER_PULL_TSDB_META && pullType != STRIGGER_PULL_TSDB_META_NEXT &&
                pullType != STRIGGER_PULL_TIME_ALIGN_WAL_RANGE && pullType != STRIGGER_PULL_TSDB_DATA &&
-               pullType != STRIGGER_PULL_WAL_CALC_DATA_NEW) {
+               pullType != STRIGGER_PULL_WAL_CALC_DATA_NEW && pullType != STRIGGER_PULL_VTABLE_PSEUDO_COL) {
       responseCode = tDeserializeSTriggerTimeAlignDataRsp(rsp->pCont, rsp->contLen, &response);
     }
   }
@@ -193,6 +193,76 @@ class TimeAlignDataDispatchTest : public ::testing::Test {
     return code;
   }
 };
+
+TEST_F(TimeAlignDataDispatchTest, VirtualChildNameOnlySkipsRedundantReferenceLookup) {
+  static int rootReads;
+  static int versionReads;
+  rootReads = versionReads = 0;
+  info.storageApi.metaReaderFn.initReader = +[](SMetaReader*, void*, int32_t, SStoreMeta*, int64_t) {};
+  info.storageApi.metaReaderFn.clearReader = +[](SMetaReader*) {};
+  info.storageApi.metaReaderFn.getTableEntryByVersionUid = +[](SMetaReader* r, int64_t ver, tb_uid_t uid) -> int32_t {
+    ++versionReads;
+    EXPECT_EQ(7, uid);
+    r->me.type = TD_VIRTUAL_CHILD_TABLE;
+    r->me.name = const_cast<char*>(ver < 0 ? "current" : "historical");
+    return 0;
+  };
+  stub.set(metaReaderGetTableEntryByUid, +[](SMetaReader* r, tb_uid_t uid) -> int32_t {
+    if (uid == 7) {
+      ++rootReads;
+      r->me.type = TD_VIRTUAL_CHILD_TABLE;
+      r->me.ctbEntry.suid = 9;
+    } else {
+      EXPECT_EQ(9, uid);
+      static SSchema tag = {};
+      tag.colId = 3;
+      tag.type = TSDB_DATA_TYPE_INT;
+      r->me.type = TD_SUPER_TABLE;
+      r->me.stbEntry.schemaTag.nCols = 1;
+      r->me.stbEntry.schemaTag.pSchema = &tag;
+    }
+    return 0;
+  });
+
+  SSTriggerPullRequestUnion raw{};
+  raw.virTablePseudoColReq = {};
+  raw.base = req.base;
+  raw.base.type = STRIGGER_PULL_VTABLE_PSEUDO_COL;
+  auto& pseudo = raw.virTablePseudoColReq;
+  pseudo.uid = 7;
+  pseudo.cids = req.timeAlignDataReq.cids;
+  taosArrayClear(pseudo.cids);
+  col_id_t cid = -1;
+  ASSERT_NE(nullptr, taosArrayPush(pseudo.cids, &cid));
+  auto check = [&](int64_t ver, const char* expectedName, bool withTag) {
+    pseudo.ver = ver;
+    ASSERT_EQ(0, historyPull(raw));
+    SSDataBlock block{};
+    const char* end = nullptr;
+    ASSERT_EQ(0, blockDecodeBounded(&block, responseWire.data(), responseWire.size(), &end));
+    ASSERT_EQ(1, block.info.rows);
+    ASSERT_EQ(withTag ? 2 : 1, blockDataGetNumOfCols(&block));
+    auto* name = static_cast<SColumnInfoData*>(taosArrayGet(block.pDataBlock, 0));
+    auto* value = colDataGetData(name, 0);
+    EXPECT_EQ(expectedName, std::string(varDataVal(value), varDataLen(value)));
+    if (withTag) {
+      auto* tag = static_cast<SColumnInfoData*>(taosArrayGet(block.pDataBlock, 1));
+      EXPECT_EQ(TSDB_DATA_TYPE_INT, tag->info.type);
+      EXPECT_TRUE(colDataIsNull_s(tag, 0));
+    }
+    blockDataFreeRes(&block);
+  };
+  check(-1, "current", false);
+  EXPECT_EQ(1, versionReads);
+  EXPECT_EQ(0, rootReads);
+  check(10, "historical", false);
+  EXPECT_EQ(1, rootReads);
+  cid = 3;
+  ASSERT_NE(nullptr, taosArrayPush(pseudo.cids, &cid));
+  check(-1, "current", true);
+  EXPECT_EQ(2, rootReads);
+  EXPECT_EQ(3, versionReads);
+}
 
 struct Row {
   int64_t ts;
@@ -906,6 +976,58 @@ TEST_F(TimeAlignDataReaderTest, TimestampPayloadPreservesNullAndSentinelsWhenRes
   EXPECT_EQ(-4, *reinterpret_cast<const int64_t*>(colDataGetData(sampled, 3)));
 }
 
+int32_t getRawChildMeta(SMetaReader* reader, tb_uid_t uid) {
+  if (uid == 7) {
+    reader->me.type = TD_CHILD_TABLE;
+    reader->me.ctbEntry.suid = 9;
+  } else {
+    EXPECT_EQ(9, uid);
+    reader->me.type = TD_SUPER_TABLE;
+    reader->me.stbEntry.schemaRow.nCols = columns.size();
+    reader->me.stbEntry.schemaRow.pSchema = columns.data();
+  }
+  return 0;
+}
+
+TEST_F(TimeAlignDataReaderTest, RawTimestampScanReusesStatisticsAcrossWindows) {
+  info.storageApi.metaReaderFn.getTableEntryByUid = getRawChildMeta;
+  info.storageApi.tsdReader.tsdReaderOpen =
+      +[](void* vnode, SQueryTableDataCond* cond, void* tables, int32_t count, SSDataBlock* block, void** result,
+          const char* id, SHashObj** ignored) -> int32_t {
+    EXPECT_EQ(9, cond->suid);
+    EXPECT_EQ(cond->numOfCols == 1, cond->cacheSttStatis);
+    return openCursor(vnode, cond, tables, count, block, result, id, ignored);
+  };
+  SSTriggerPullRequestUnion raw{};
+  raw.tsdbDataReq = {};
+  raw.base = req.base;
+  raw.base.type = STRIGGER_PULL_TSDB_DATA;
+  raw.tsdbDataReq.uid = 7;
+  raw.tsdbDataReq.suid = 9;
+  raw.tsdbDataReq.order = TSDB_ORDER_ASC;
+  raw.tsdbDataReq.cids = req.timeAlignDataReq.cids;
+  taosArrayClear(raw.tsdbDataReq.cids);
+  col_id_t cid = PRIMARYKEY_TIMESTAMP_COL_ID;
+  ASSERT_NE(nullptr, taosArrayPush(raw.tsdbDataReq.cids, &cid));
+  for (int64_t ts : {10, 20}) {
+    raw.tsdbDataReq.skey = raw.tsdbDataReq.ekey = ts;
+    raw.tsdbDataReq.ver = ts / 10;
+    ASSERT_EQ(0, historyPull(raw));
+    EXPECT_EQ(raw.tsdbDataReq.ver, capturedVersion);
+    SSDataBlock block{};
+    const char* end = nullptr;
+    ASSERT_FALSE(responseWire.empty());
+    ASSERT_EQ(0, blockDecode(&block, responseWire.data(), &end));
+    ASSERT_EQ(1, block.info.rows);
+    auto* col = static_cast<SColumnInfoData*>(taosArrayGet(block.pDataBlock, 0));
+    EXPECT_EQ(ts, *reinterpret_cast<int64_t*>(colDataGetData(col, 0)));
+    blockDataFreeRes(&block);
+  }
+  cid = 2;
+  ASSERT_NE(nullptr, taosArrayPush(raw.tsdbDataReq.cids, &cid));
+  ASSERT_EQ(0, historyPull(raw));
+}
+
 TEST_F(TimeAlignDataReaderTest, RawProjectionPreservesAliasOrderForBothReaders) {
   col_id_t alias = 3;
   ASSERT_NE(nullptr, taosArrayPush(req.timeAlignDataReq.cids, &alias));
@@ -931,18 +1053,7 @@ TEST_F(TimeAlignDataReaderTest, RawProjectionPreservesAliasOrderForBothReaders) 
 
   // A replicated supertable can retain cids in a different order. Its child inherits that schema.
   std::swap(columns[1], columns[2]);
-  info.storageApi.metaReaderFn.getTableEntryByUid = +[](SMetaReader* reader, tb_uid_t uid) -> int32_t {
-    if (uid == 7) {
-      reader->me.type = TD_CHILD_TABLE;
-      reader->me.ctbEntry.suid = 9;
-    } else {
-      EXPECT_EQ(9, uid);
-      reader->me.type = TD_SUPER_TABLE;
-      reader->me.stbEntry.schemaRow.nCols = columns.size();
-      reader->me.stbEntry.schemaRow.pSchema = columns.data();
-    }
-    return 0;
-  };
+  info.storageApi.metaReaderFn.getTableEntryByUid = getRawChildMeta;
   info.storageApi.tsdReader.tsdReaderOpen = openCursor;
   SSTriggerPullRequestUnion legacy{};
   legacy.base = req.base;

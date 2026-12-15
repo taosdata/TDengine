@@ -413,6 +413,7 @@ typedef struct SFederatedScanOperatorInfo {
 
 struct SOperatorInfo;
 
+int32_t fedScanVstbTsIndex(const SFederatedScanOperatorInfo* pInfo);
 int32_t fedScanValidateReferenceTimestamp(SFederatedScanOperatorInfo* pInfo,
                                           const SColumnInfoData* pTs, int32_t row);
 int32_t fedScanAppendTimestampOrder(char* sql, int32_t capacity, int32_t* pOffset,

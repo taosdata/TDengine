@@ -1500,6 +1500,7 @@ int32_t createStreamTask(void* pVnode, SStreamOptions* options, SStreamReaderTas
   cleanupQueryTableDataCond(&pTaskInner->cond);
   STREAM_CHECK_RET_GOTO(qStreamInitQueryTableDataCond(&pTaskInner->cond, options->order, options->schemas, options->isSchema,
                                                     options->twindows, options->suid, options->ver, options->pSlotList));
+  pTaskInner->cond.cacheSttStatis = options->cacheSttStatis;
   STREAM_CHECK_RET_GOTO(pTaskInner->storageApi->tsdReader.tsdReaderOpen(pVnode, &pTaskInner->cond, pList, pNum, pTaskInner->pResBlock,
                                                           (void**)&pTaskInner->pReader, pTaskInner->idStr, NULL));
   *ppTask = pTaskInner;
