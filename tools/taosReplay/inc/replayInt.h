@@ -41,19 +41,32 @@ extern "C" {
 #define REPLAY_MAX_SEGMENTS (REPLAY_MAX_INPUTS * 8)
 #define REPLAY_MAX_MAPS   32
 #define REPLAY_MAX_CREDS  32
-/* Hard cap: reaching it aborts input loading with REPLAY_EXIT_INPUT rather than
- * silently truncating the event stream.
+/* Databases a run can skip (--skip-db). The list is tiny by construction: it
+ * names system/monitoring databases, not user databases. */
+#define REPLAY_MAX_SKIP_DBS 8
+/* Default cap on loaded events. Reaching it no longer aborts the run: loading
+ * stops, a WARNING is printed, and the accepted prefix is replayed, so an
+ * oversized recording degrades into a shorter replay instead of a hard failure.
  *
- * This is a MEMORY BUDGET, not a coverage guarantee. The array costs sizeof(SReplayEvent)
- * per event, so 5M events is ~1.8 GB of resident memory (plus the segment buffers).
+ * This is still a MEMORY BUDGET, not a coverage guarantee. The array costs
+ * sizeof(SReplayEvent) per event, so 20M events is ~7 GB of resident memory
+ * (plus the segment buffers).
  *
  * Do not derive it from WLR_SEGMENT_ROTATE_SIZE: the recorder rotates on bytes, so a
  * segment of small frames holds far more events than the measured ~250 bytes/event
  * average -- a 1 GiB segment of minimum-size frames is ~32M events, and a session that
  * rotates into several segments accumulates in a single session, so the cap can be
- * reached long before the recording is large. Long sessions therefore have to be split,
- * or loaded in pieces; bounding the recorder by event count as well is the real fix. */
-#define REPLAY_MAX_EVENTS 5000000
+ * reached long before the recording is large. Bounding the recorder by event count
+ * as well is the real fix. */
+#define REPLAY_MAX_EVENTS 20000000
+
+/* Upper bound accepted by --max-events.
+ *
+ * Raising the cap trades resident memory for coverage, and the event array is
+ * not the only cost: every segment file is held in memory whole as well. Beyond
+ * this ceiling the run needs tens of GB just for the array, so a clean
+ * REPLAY_CAP_NOMEM diagnosis would degrade into an OOM kill. */
+#define REPLAY_MAX_EVENTS_CEILING 50000000
 
 
 /* The raw schemaless family carries newline-separated text directly; the line family
@@ -118,6 +131,9 @@ typedef struct {
   bool        allowAsyncOverlap;
   bool        verbose;
   int32_t     unfinishedTimeoutSec;
+  /* Input event cap; 0 means REPLAY_MAX_EVENTS. --max-events raises it for a
+   * recording that legitimately carries more events than the default budget. */
+  int32_t     maxEvents;
   /*
    * Replay start time and repetition (DS 6.23).
    *
@@ -153,6 +169,24 @@ typedef struct {
   bool          dropUnchanged;
   double        dropTolerance;
   SReplayDedup *dedup;
+  /*
+   * Databases whose calls are dropped at load time (--skip-db, repeatable).
+   * The skipped list always contains the default {"log"} and each --skip-db value
+   * is added to it: recording a workload also records the monitoring clients
+   * writing into the log database, and replaying those only muddies the target's
+   * own log data. A single "none" entry disables skipping entirely, so nothing is
+   * filtered.
+   */
+  const char *skipDbs[REPLAY_MAX_SKIP_DBS];
+  int32_t     skipDbCount;
+  /*
+   * --no-follow-clock. With --start-time now the round loop waits for the local
+   * clock before a round whose planned start is still in the future, so the replay
+   * timeline does not drift further ahead from one round to the next. Set this to
+   * keep rounds back-to-back (the old behaviour, useful when loading data as fast
+   * as possible).
+   */
+  bool noFollowClock;
 } SReplayOpts;
 
 /*
@@ -251,7 +285,7 @@ typedef struct {
  * Deriving it from sizeof instead of a per-event byte count keeps the two numbers from
  * drifting apart silently, and keeps a field addition from breaking the build. */
 typedef char replay_max_events_memory_check[
-    (REPLAY_MAX_EVENTS * sizeof(SReplayEvent) <= (2ull << 30)) ? 1 : -1];
+    (REPLAY_MAX_EVENTS * sizeof(SReplayEvent) <= (8ull << 30)) ? 1 : -1];
 
 typedef struct {
   uint8_t *buf; /* whole segment contents; events alias into this */
@@ -271,9 +305,19 @@ typedef struct {
   SReplayEvent *events;
   int32_t       eventCount;
   int32_t       eventCap;
+  /* Event cap for this run: --max-events, or REPLAY_MAX_EVENTS by default. */
+  int32_t       eventMax;
 
   /* Completeness, as observed while loading (DS 6.15.1). */
   bool structurallyComplete;
+  /* Calls removed at load time because they target a skipped database
+   * (--skip-db). They never reach the round loop, so they are counted here
+   * rather than in the per-round report. */
+  int32_t skippedDbCalls;
+  int32_t skippedDbEvents;
+  /* The event cap was reached, so the loaded events are only a prefix of the
+   * input. This is NOT a defect: the prefix is replayed on purpose. */
+  bool truncatedByCap;
   bool sawSessionStop;
   bool sawFatal;
   bool tornTail;
@@ -298,10 +342,30 @@ static_assert(sizeof(SReplaySession) <= 16 * 1024, "SReplaySession exceeds stack
 _Static_assert(sizeof(SReplaySession) <= 16 * 1024, "SReplaySession exceeds stack-safety budget");
 #endif
 
+/* Effective event cap of a run. One definition so the loading loop and its
+ * diagnostics can never disagree about which limit was hit. */
+static inline int32_t replayEventLimit(const SReplaySession *session) {
+  return session->eventMax > 0 ? session->eventMax : REPLAY_MAX_EVENTS;
+}
+
 /* replayInput.c */
 /* Returns one of the REPLAY_EXIT_* codes defined above. */
 int32_t replayLoadInputs(const SReplayOpts *opts, SReplaySession *session);
 void    replayFreeSession(SReplaySession *session);
+/*
+ * Does `sql` name `db` as a qualifier ("db.tbl", "`db`.`tbl`") or in a leading
+ * USE statement? Single-quoted literals are skipped, so a value such as
+ * 'log.1' is not mistaken for a database reference. Exposed for the unit tests.
+ */
+bool replaySqlReferencesDb(const char *sql, uint32_t len, const char *db);
+/*
+ * Drop load-time calls that target a skipped database (--skip-db) and compact the
+ * event array in place, following each connection's default database through
+ * connect / select_db / USE and dropping the fetch/free/STMT calls that belong to a
+ * dropped call. Returns 0, or -1 when bookkeeping memory cannot be allocated.
+ * Exposed for the unit tests.
+ */
+int32_t replayDropSkippedDbCalls(SReplaySession *session, const SReplayOpts *opts);
 void    replayPrintInspect(const SReplayOpts *opts, const SReplaySession *session);
 /* Writes one JSONL/CSV record per event. Returns one of the REPLAY_EXIT_* codes. */
 int32_t replayPrintExport(const SReplayOpts *opts, const SReplaySession *session);
@@ -360,6 +424,11 @@ bool replayResolveRepeat(bool haveStartTime, int32_t requested, int32_t *out);
  */
 int64_t replayRoundCycleUs(int64_t spanUs);
 int64_t replayRoundShiftUs(int64_t startTimeUs, int64_t dataMinUs, int64_t spanUs, int32_t round);
+/* Microseconds the round loop still has to wait before round `round` may start,
+ * so that the round does not begin ahead of the local clock and the offset does
+ * not accumulate across rounds. 0 means "start now". Only used when the anchor
+ * came from --start-time now. */
+int64_t replayWallClockWaitUs(int64_t startTimeUs, int64_t cycleUs, int32_t round, int64_t nowUs);
 
 /* Probe only: lowest/highest rewritten timestamp of one write, in microseconds since
  * the epoch, following exactly the same rules as the rewrite helpers above. */
