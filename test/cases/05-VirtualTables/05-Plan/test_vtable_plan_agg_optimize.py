@@ -14,7 +14,7 @@
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 
 # -*- coding: utf-8 -*-
-from new_test_framework.utils import tdLog, tdSql, etool, tdCom
+from new_test_framework.utils import tdLog, tdSql, etool, tdCom, tdStream
 import os
 import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
@@ -150,6 +150,214 @@ class TestVTablePlanAggOptimize:
         )
         tdSql.checkRows(0)
         print("partitioned aggregate iteration [ passed ]")
+
+    def do_last_source_selectors(self):
+        db = VtableQueryUtil.VTABLE_DB_NAME
+        end = 1750046400003
+        tdSql.execute(f"use {db}")
+        # Use two independent sources from the standard fixture. Include a
+        # trailing NULL and a future sample which must not satisfy either LAST.
+        try:
+            tdSql.execute(
+                f"insert into vtb_org_tb_0 (ts,int_col,double_col) values "
+                f"({end-3},-12,1) ({end-1},null,1) ({end},7,0) ({end+1},81,1) "
+                f"vtb_org_tb_1 (ts,bigint_col) values ({end-2},41) ({end},null)"
+            )
+            for table in ("vtb_virtual_ntb_full", "vtb_virtual_ctb_full_0"):
+                source = f"from {table} where _c0 <= {end}"
+                for value, expected in (
+                    ("int_col", 7),
+                    (f"case when _c0 < {end} then int_col end", -12),
+                    (f"case when _c0 < {end} then abs(int_col) + 1 end", 13),
+                    ("case when double_col > 0 then int_col end", -12),
+                ):
+                    sql = f"select last({value}), last(bigint_col) {source}"
+                    tdSql.query(f"explain verbose true {sql}")
+                    plan = [row[0].strip() for row in tdSql.queryResult]
+                    ops = [line[3:].split(" (")[0].split(" on ")[0] for line in plan if line.startswith("-> ")]
+                    branch = ["Data Exchange 1:1", "Aggregate", "Table Scan"]
+                    assert ops == ["Merge"] + branch * 2, plan
+                    assert sum("order=[asc|0 desc|1]" in line for line in plan) == 2, plan
+                    tdSql.query(sql)
+                    tdSql.checkRows(1)
+                    tdSql.checkData(0, 0, expected)
+                    tdSql.checkData(0, 1, 41)
+
+                for value in (
+                    "case when int_col > 0 then 1 else 0 end",
+                    "case when bigint_col > 0 then int_col end",
+                    "case when rand() > 0 then int_col end",
+                    "case when tbname is not null then int_col end",
+                    "int_col + bigint_col",
+                ):
+                    tdSql.query(f"explain select last({value}), last(bigint_col) {source}")
+                    assert any("Virtual Table Scan" in row[0] for row in tdSql.queryResult), value
+
+                # A non-pushable timestamp on the first arm must not hide the second candidate.
+                tdSql.query(f"explain select last(int_col), last(bigint_col), last(ts) {source} union all "
+                            f"select last(int_col), last(bigint_col), last(int_col) {source}")
+                assert any("mode=column" in row[0] for row in tdSql.queryResult), tdSql.queryResult
+        finally:
+            for table in ("vtb_org_tb_0", "vtb_org_tb_1"):
+                tdSql.execute(f"delete from {table} where ts >= {end-3} and ts <= {end+1}")
+        print("LAST source selectors [ passed ]")
+
+    def test_last_source_selectors(self):
+        """Plan: keep independent LAST selectors with their descending source scans.
+
+        1. Check the exchange position, inclusive upper bound and previous non-null values.
+        2. Preserve merged virtual rows for volatile, cross-source and non-strict expressions.
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.5.0.0
+
+        Labels: common,ci,virtual
+
+        History:
+            - 2026-12-14 Joey Sima Cover stream LAST source selection and fallback.
+        """
+        self.do_last_source_selectors()
+
+    def wait_selector_stream(self, stream):
+        # Trigger and reader deployment finish independently.
+        tdStream.checkStreamStatus(stream)
+        tdSql.checkRowsLoop(
+            1,
+            "select 1 from information_schema.ins_stream_tasks "
+            f"where stream_name = '{stream}' and `type` = 'Reader' and status = 'Running' limit 1",
+            60,
+            1,
+        )
+
+    def do_stream_last_cross_precision(self):
+        db = VtableQueryUtil.VTABLE_DB_NAME
+        src = "stream_last_us"
+        base = 1750046400000
+        cols = (("a", "int"), ("a_hist", "int"), ("b", "int"))
+        tdCom.create_snode_if_not_exists()
+        tdSql.execute(f"use {db}")
+        tdSql.execute(f"create database {src} precision 'us' vgroups 1")
+        try:
+            tdSql.execute(f"create table {src}.samples(ts timestamp, a int)")
+            tdSql.execute(build_vstable_sql(cols, stb="last_inputs"))
+            tdSql.execute(build_vtable_child_sql(
+                "last_child", {"a": f"{src}.samples.a", "a_hist": f"{src}.samples.a",
+                               "b": f"{db}.vtb_org_tb_0.int_col"},
+                "0, false, 0, 0, 'last', 'last'", cols, stb="last_inputs"))
+            # Both aliases read samples.a. LAST(a) finishes in the newest
+            # block, but the CASE over a_hist must continue to the oldest.
+            tdSql.execute(f"insert into {src}.samples values ({(base-12000)*1000},10)")
+            for start in range(base - 11999, base + 1, 1000):
+                rows = "".join(f"({ts*1000},-1)" for ts in range(start, start + 1000))
+                tdSql.execute(f"insert into {src}.samples values {rows}")
+            tdSql.execute(f"flush database {src}")
+            # The three samples in millisecond 1 produce a single value of -5.
+            # Its older positive sample must stay invisible to CASE.
+            tdSql.execute(
+                f"insert into {src}.samples values "
+                f"({base*1000+1100},30) ({base*1000+1500},-5) ({base*1000+1600},null)"
+            )
+            tdSql.execute(
+                "create stream last_edges count_window(1) from last_inputs partition by tbname "
+                "stream_options(ignore_disorder) into last_output as "
+                "select wts, current_a, current_b, prev_b, positive_a from ("
+                "select _twstart as wts, last(a) as current_a, last(b) as current_b, "
+                "last(case when _c0 < _twstart then b end) as prev_b, "
+                "last(case when a_hist > 0 then a_hist end) as positive_a "
+                "from %%tbname where _c0 <= _twstart) where prev_b = 91"
+            )
+            self.wait_selector_stream("last_edges")
+            tdSql.execute(f"insert into vtb_org_tb_0 (ts,int_col) values ({base+2},91) ({base+3},92) ({base+4},93)")
+            tdSql.checkRowsLoop(1, "select wts, current_a, current_b, prev_b, positive_a from last_output", 60, 1)
+            for col, expected in enumerate((base+3, -5, 92, 91, 10)):
+                tdSql.checkData(0, col, expected)
+        finally:
+            tdSql.execute("drop stream if exists last_edges")
+            tdSql.execute("drop stable if exists last_output")
+            tdSql.execute("drop stable if exists last_inputs")
+            tdSql.execute(f"delete from vtb_org_tb_0 where ts >= {base+2} and ts <= {base+4}")
+            tdSql.execute(f"drop database {src}")
+        print("Stream LAST with overlapping source timestamps [ passed ]")
+
+    def test_stream_last_cross_precision(self):
+        """Stream: retain the previous value and filter after LAST across source precisions.
+
+        1. Merge microsecond samples at the same millisecond before evaluating CASE.
+        2. Check the strict and inclusive window boundaries and filter the final result.
+        3. Keep scanning for an alias whose last qualifying sample lies in an older block.
+
+        Catalog:
+            - Streams:VirtualTable
+
+        Since: v3.5.0.0
+
+        Labels: common,ci,stream,virtual
+
+        History:
+            - 2026-12-14 Joey Sima Cover multi-source LAST in a stream calculation.
+        """
+        self.do_stream_last_cross_precision()
+
+    def do_stream_selector_rebind(self):
+        db = VtableQueryUtil.VTABLE_DB_NAME
+        src = "selector_rebind_us"
+        base = 1750046400000
+        cols = (("a", "int"), ("b", "int"))
+        tdCom.create_snode_if_not_exists()
+        tdSql.execute(f"use {db}")
+        tdSql.execute(f"create database {src} precision 'us' vgroups 1")
+        try:
+            tdSql.execute("create table sel_tick(ts timestamp, v int)")
+            tdSql.execute("create table sel_raw(ts timestamp, v int)")
+            tdSql.execute(f"create table {src}.fine(ts timestamp, v int)")
+            tdSql.execute(build_vstable_sql(cols, stb="sel_stb"))
+            tdSql.execute(build_vtable_child_sql(
+                "sel_child", {"a": f"{db}.sel_raw.v", "b": f"{db}.sel_tick.v"},
+                "0, false, 0, 0, 'sel', 'sel'", cols, stb="sel_stb"))
+            tdSql.execute(f"insert into sel_raw values ({base},99) ({base+1},100)")
+            tdSql.execute(
+                f"insert into {src}.fine values ({base*1000+100},80) ({base*1000+500},8) "
+                f"({base*1000+1200},20) ({base*1000+1500},-3)"
+            )
+            tdSql.execute(
+                "create stream sel_rebind count_window(1) from sel_tick stream_options(ignore_disorder) "
+                "into sel_out as select _twstart as wts, first(a) as fa, last(a) as la, last(b) as lb "
+                "from sel_child where _c0 <= _twstart"
+            )
+            self.wait_selector_stream("sel_rebind")
+            result = "select fa, la, lb from sel_out order by wts desc limit 1"
+            tdSql.execute(f"insert into sel_tick values ({base+2},51) ({base+3},52)")
+            tdSql.checkResultsByArray(result, [(99, 100, 52)], retry=60)
+            tdSql.execute(f"alter vtable sel_child alter column a set {src}.fine.v")
+            tdSql.execute(f"insert into sel_tick values ({base+4},53) ({base+5},54)")
+            tdSql.checkResultsByArray(result, [(8, -3, 54)], retry=60)
+        finally:
+            tdSql.execute("drop stream if exists sel_rebind")
+            tdSql.execute("drop table if exists sel_out")
+            tdSql.execute("drop stable if exists sel_stb")
+            tdSql.execute("drop table if exists sel_raw")
+            tdSql.execute("drop table if exists sel_tick")
+            tdSql.execute(f"drop database {src}")
+
+    def test_stream_selector_rebind(self):
+        """Stream: FIRST and LAST after changing source precision at runtime.
+
+        1. Create a stream over sources with the same precision as the virtual table.
+        2. Rebind a column to a finer source and check both collapsed timestamps.
+
+        Catalog:
+            - Streams:VirtualTable
+
+        Since: v3.5.0.0
+
+        Labels: common,ci,stream,virtual
+
+        History:
+            - 2026-12-14 Joey Sima Cover runtime virtual column rebind.
+        """
+        self.do_stream_selector_rebind()
 
     def do_last_dynamic_prune_precision(self):
         source_db = VtableQueryUtil.VTABLE_DB_NAME

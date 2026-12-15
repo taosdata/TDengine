@@ -5572,6 +5572,7 @@ static int32_t makeVirtualScanLogicNode(SLogicPlanContext* pCxt, SVirtualTableNo
   pScan->tableType = pVirtualTable->pMeta->tableType;
   pScan->hasFilterCond = pVirtualTable->hasFilterCond;
   pScan->hasReferenceBinding = pVirtualTable->hasReferenceBinding;
+  pScan->sameRefPrecision = pVirtualTable->sameRefPrecision;
   pScan->node.precision = pVirtualTable->pMeta->tableInfo.precision;
   pScan->tableName.type = TSDB_TABLE_NAME_T;
   pScan->tableName.acctId = pCxt->pPlanCxt->acctId;
