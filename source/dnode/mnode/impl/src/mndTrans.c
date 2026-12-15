@@ -1056,6 +1056,15 @@ void mndReleaseTrans(SMnode *pMnode, STrans *pTrans) {
   sdbRelease(pSdb, pTrans);
 }
 
+// NOTE: mndTransCreate, and everything that follows it (mndTransPrepare, mndTransCheckConflict, ...), MUST be
+// called on the mnode write thread only.
+// The trans id is derived from sdbMaxId/tsMaxTransId without any serialization, and sync allows only one
+// proposal waiting for confirm at a time. Creating or preparing a trans from any other thread (a private
+// thread, a read/query thread, a timer thread, ...) can allocate a duplicated trans id and race with the write
+// thread, resulting in errors such as "cannot be proposed since trans:xxx already waiting for confirm",
+// "Last Transaction not finished" and "Sync timeout While execute transaction".
+// If you are not on the write thread, post a message (e.g. TDMT_MND_CLS_APPLY) to the mnode write queue and
+// create the trans in its handler.
 STrans *mndTransCreate(SMnode *pMnode, ETrnPolicy policy, ETrnConflct conflict, const SRpcMsg *pReq,
                        const char *opername) {
   STrans *pTrans = taosMemoryCalloc(1, sizeof(STrans));
