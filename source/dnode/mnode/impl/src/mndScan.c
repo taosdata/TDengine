@@ -740,6 +740,7 @@ static int32_t mndSaveScanProgress(SMnode *pMnode, int32_t scanId) {
 
   mndTransSetDbName(pTrans, dbname, NULL);
 
+  bool allFinished = true;
   pIter = NULL;
   while (1) {
     SScanDetailObj *pDetail = NULL;
@@ -753,10 +754,14 @@ static int32_t mndSaveScanProgress(SMnode *pMnode, int32_t scanId) {
           pDetail->scanId, pTrans->id, pDetail->vgId, pDetail->dnodeId, pDetail->numberFileset, pDetail->finished,
           pDetail->newNumberFileset, pDetail->newFinished);
 
-      pDetail->numberFileset = pDetail->newNumberFileset;
-      pDetail->finished = pDetail->newFinished;
+      // Keep the SDB row unchanged until the transaction commits. If the prepare
+      // fails (e.g. a DB conflict), the next retry must still see the old progress
+      // and detect that these details need to be saved again.
+      SScanDetailObj detail = *pDetail;
+      detail.numberFileset = detail.newNumberFileset;
+      detail.finished = detail.newFinished;
 
-      SSdbRaw *pCommitRaw = mndScanDetailActionEncode(pDetail);
+      SSdbRaw *pCommitRaw = mndScanDetailActionEncode(&detail);
       if (pCommitRaw == NULL) {
         sdbCancelFetch(pMnode->pSdb, pIter);
         sdbRelease(pMnode->pSdb, pDetail);
@@ -778,33 +783,14 @@ static int32_t mndSaveScanProgress(SMnode *pMnode, int32_t scanId) {
         mndTransDrop(pTrans);
         TAOS_RETURN(code);
       }
-    }
 
-    sdbRelease(pMnode->pSdb, pDetail);
-  }
-
-  bool allFinished = true;
-  pIter = NULL;
-  while (1) {
-    SScanDetailObj *pDetail = NULL;
-    pIter = sdbFetch(pMnode->pSdb, SDB_SCAN_DETAIL, pIter, (void **)&pDetail);
-    if (pIter == NULL) break;
-
-    if (pDetail->scanId == scanId) {
-      mInfo("scan:%d, trans:%d, check scan finished, vgId:%d, dnodeId:%d, numberFileset:%d, finished:%d",
-            pDetail->scanId, pTrans->id, pDetail->vgId, pDetail->dnodeId, pDetail->numberFileset, pDetail->finished);
-
-      if (pDetail->numberFileset == -1 && pDetail->finished == -1) {
+      // Check completion against the temporary copy, since the SDB object still
+      // holds the old values until the transaction is committed.
+      mInfo("scan:%d, trans:%d, check scan finished, vgId:%d, dnodeId:%d, numberFileset:%d, finished:%d", detail.scanId,
+            pTrans->id, detail.vgId, detail.dnodeId, detail.numberFileset, detail.finished);
+      if ((detail.numberFileset == -1 && detail.finished == -1) ||
+          (detail.numberFileset != -1 && detail.finished != -1 && detail.numberFileset != detail.finished)) {
         allFinished = false;
-        sdbCancelFetch(pMnode->pSdb, pIter);
-        sdbRelease(pMnode->pSdb, pDetail);
-        break;
-      }
-      if (pDetail->numberFileset != -1 && pDetail->finished != -1 && pDetail->numberFileset != pDetail->finished) {
-        allFinished = false;
-        sdbCancelFetch(pMnode->pSdb, pIter);
-        sdbRelease(pMnode->pSdb, pDetail);
-        break;
       }
     }
 
