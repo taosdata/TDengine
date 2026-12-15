@@ -28,10 +28,16 @@
 #include "tanalytics.h"
 #include "tchecksum.h"
 #include "tencrypt.h"
+#include "tmisce.h"
 #include "tutil.h"
 #include "vnode.h"
 
 #if defined(TD_ENTERPRISE) && defined(TD_HAS_TAOSK)
+#if defined(WINDOWS)
+#include <WS2tcpip.h>
+#else
+#include <netdb.h>
+#endif
 #include "taoskInt.h"
 #endif
 
@@ -567,6 +573,231 @@ _exit:
   return code;
 }
 
+#if defined(TD_ENTERPRISE) && defined(TD_HAS_TAOSK)
+#define DM_KEY_SYNC_ADDR_MAX     8
+#define DM_KEY_SYNC_DNS_TTL_MS   60000
+#define DM_KEY_SYNC_DNS_RETRY_MS 5000
+
+// Resolve a host to *all* of its addresses (A + AAAA). taosGetIpFromFqdn() keeps only the first
+// getaddrinfo result, which would authorize one address per host and misjudge dual-stack, multi-A
+// record and multi-NIC peers. IPv4-mapped IPv6 results are normalized to IPv4 exactly like
+// uvGetSockInfo() normalizes the connection source (transSvr.c).
+static int32_t dmKeySyncResolveFqdnAddrs(const char *fqdn, SIpAddr *pAddrs, int32_t maxAddrs, int32_t *pNum) {
+  *pNum = 0;
+  if (fqdn == NULL || fqdn[0] == '\0' || pAddrs == NULL || maxAddrs <= 0) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+#if defined(WINDOWS)
+  WSADATA wsaData;
+  if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
+    return TSDB_CODE_RPC_FQDN_ERROR;
+  }
+#endif
+
+  struct addrinfo hints = {0};
+  hints.ai_family = AF_UNSPEC;  // A + AAAA: the peer may connect from either family
+  hints.ai_socktype = SOCK_STREAM;
+
+  struct addrinfo *pRes = NULL;
+  int32_t          rc = getaddrinfo(fqdn, NULL, &hints, &pRes);
+  if (rc != 0 || pRes == NULL) {
+#if defined(WINDOWS)
+    WSACleanup();
+#endif
+    return TSDB_CODE_RPC_FQDN_ERROR;
+  }
+
+  int32_t num = 0;
+  for (struct addrinfo *p = pRes; p != NULL && num < maxAddrs; p = p->ai_next) {
+    SIpAddr addr = {0};
+    if (p->ai_addr == NULL) continue;
+    if (p->ai_family == AF_INET) {
+      struct sockaddr_in *p4 = (struct sockaddr_in *)p->ai_addr;
+      if (inet_ntop(AF_INET, &p4->sin_addr, addr.ipv4, sizeof(addr.ipv4)) == NULL) continue;
+      addr.type = 0;
+    } else if (p->ai_family == AF_INET6) {
+      struct sockaddr_in6 *p6 = (struct sockaddr_in6 *)p->ai_addr;
+      if (IN6_IS_ADDR_V4MAPPED(&p6->sin6_addr)) {
+        struct in_addr v4 = {0};
+        memcpy(&v4, ((const uint8_t *)&p6->sin6_addr) + 12, sizeof(v4));
+        if (inet_ntop(AF_INET, &v4, addr.ipv4, sizeof(addr.ipv4)) == NULL) continue;
+        addr.type = 0;
+      } else {
+        if (inet_ntop(AF_INET6, &p6->sin6_addr, addr.ipv6, sizeof(addr.ipv6)) == NULL) continue;
+        addr.type = 1;
+      }
+    } else {
+      continue;
+    }
+
+    bool dup = false;
+    for (int32_t i = 0; i < num; ++i) {
+      if (taosIpAddrIsEqual(&pAddrs[i], &addr)) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) pAddrs[num++] = addr;
+  }
+
+  freeaddrinfo(pRes);
+#if defined(WINDOWS)
+  WSACleanup();
+#endif
+
+  *pNum = num;
+  return (num > 0) ? 0 : TSDB_CODE_RPC_FQDN_ERROR;
+}
+
+// FNV-1a over one trusted endpoint. The endpoint list comes from the mnode (dnodeEps) and the local
+// config (firstEp), never from the requester, so a signature change means the trusted set really
+// changed and the cached address set must be rebuilt.
+static uint64_t dmKeySyncHashEp(uint64_t h, const SEp *pEp) {
+  const unsigned char *p = (const unsigned char *)pEp->fqdn;
+  while (*p != 0) {
+    h ^= (uint64_t)(*p++);
+    h *= 1099511628211ULL;
+  }
+  h ^= 0xffULL;
+  h *= 1099511628211ULL;
+  h ^= (uint64_t)pEp->port;
+  h *= 1099511628211ULL;
+  return h;
+}
+
+// Union of the addresses of firstEp and of every known dnode endpoint (dnodeEps). dmProcessKeySyncReq
+// runs only on the single dnode mgmt worker (dmWorker.c), so this cache needs no lock. Only the mnode
+// can change dnodeEps and firstEp is local config, so a forged-frame flood compares against memory and
+// cannot amplify into DNS lookups. A failed refresh of an unchanged list keeps the previous addresses
+// and retries soon; a changed list is replaced with what resolves now (fail closed for the peers that
+// do not resolve).
+static SArray  *gDmKeySyncPeerAddrs = NULL;
+static uint64_t gDmKeySyncPeerSig = 0;
+static int64_t  gDmKeySyncPeerExpireAtMs = 0;
+static bool     gDmKeySyncPeerCacheValid = false;
+
+// Append all resolved addresses of one trusted endpoint. A host that does not resolve is skipped so
+// the remaining endpoints are still checked (fail closed for that host), while an allocation failure
+// is reported to the caller, which discards the cache instead of publishing a partial address set.
+static int32_t dmKeySyncPushFqdnAddrs(SArray *pOut, const char *fqdn) {
+  SIpAddr addrs[DM_KEY_SYNC_ADDR_MAX] = {0};
+  int32_t num = 0;
+  if (dmKeySyncResolveFqdnAddrs(fqdn, addrs, DM_KEY_SYNC_ADDR_MAX, &num) != 0) return TSDB_CODE_SUCCESS;
+  for (int32_t i = 0; i < num; ++i) {
+    if (taosArrayPush(pOut, &addrs[i]) == NULL) {
+      return (terrno != 0) ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static void dmKeySyncRefreshPeerAddrs(const SEp *pFirst, const SEp *pPeers, int32_t numPeers, bool keepOnFailure) {
+  int64_t now = taosGetTimestampMs();
+  SArray *pFresh = taosArrayInit(8, sizeof(SIpAddr));
+  if (pFresh == NULL) {
+    // Cannot build a fresh set: drop the cache so the check fails closed instead of trusting a stale
+    // set for a changed endpoint list, and retry soon.
+    taosArrayDestroy(gDmKeySyncPeerAddrs);
+    gDmKeySyncPeerAddrs = NULL;
+    gDmKeySyncPeerExpireAtMs = now + DM_KEY_SYNC_DNS_RETRY_MS;
+    return;
+  }
+
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (pFirst != NULL) code = dmKeySyncPushFqdnAddrs(pFresh, pFirst->fqdn);
+  for (int32_t i = 0; code == 0 && i < numPeers; ++i) {
+    code = dmKeySyncPushFqdnAddrs(pFresh, pPeers[i].fqdn);
+  }
+
+  if (code != 0) {
+    // A partially built address set must not become the trust anchor: drop the cache so the source
+    // check fails closed and retry soon, exactly like the allocation failure above.
+    taosArrayDestroy(pFresh);
+    taosArrayDestroy(gDmKeySyncPeerAddrs);
+    gDmKeySyncPeerAddrs = NULL;
+    gDmKeySyncPeerExpireAtMs = now + DM_KEY_SYNC_DNS_RETRY_MS;
+    return;
+  }
+
+  if (taosArrayGetSize(pFresh) == 0 && keepOnFailure) {
+    // DNS outage with an unchanged endpoint list: keep the last known addresses instead of turning the
+    // anchor into a black hole, and retry soon.
+    taosArrayDestroy(pFresh);
+    gDmKeySyncPeerExpireAtMs = now + DM_KEY_SYNC_DNS_RETRY_MS;
+    return;
+  }
+
+  taosArrayDestroy(gDmKeySyncPeerAddrs);
+  gDmKeySyncPeerAddrs = pFresh;
+  gDmKeySyncPeerExpireAtMs = now + DM_KEY_SYNC_DNS_TTL_MS;
+}
+
+// [SECURITY] SKeySyncReq only carries a *claimed* dnodeId, and the transport does not authenticate
+// non-CONNECT traffic (dmTransport only checks tmsgIsValid, the client version and a white list based
+// on the claimed user), so any peer that can reach port 6030 could ask this dnode for the cluster
+// master keys and taosBuildKeySyncRsp() would hand them out. Anchor the request to a verifiable source
+// instead of trusting the claim: the configured firstEp or a dnode endpoint this node has learned from
+// the mnode (dnodeEps). No address class is trusted on its own sight: loopback is NOT special-cased,
+// because any local process could otherwise ask for the master keys without authentication; a
+// co-located dnode is accepted only through the same fqdn-address match as a remote one.
+static bool dmKeySyncSourceIsKnown(SDnodeMgmt *pMgmt, const SIpAddr *pCli) {
+  SEp  first = {0};
+  SEp *pFirst = NULL;
+  if (tsFirst[0] != '\0' && taosGetFqdnPortFromEp(tsFirst, &first) == 0) {
+    pFirst = &first;
+  }
+
+  // Copy firstEp and the whole dnodeEps list under the read lock, then resolve outside it: DNS may
+  // block and must not stall the dnode data path that takes the same lock. The list is NOT truncated:
+  // every known dnode is a legitimate key-sync source regardless of its position in the list.
+  SDnodeData *pData = pMgmt->pData;
+  SEp        *pPeers = NULL;
+  int32_t     numPeers = 0;
+  (void)taosThreadRwlockRdlock(&pData->lock);
+  int32_t total = (int32_t)taosArrayGetSize(pData->dnodeEps);
+  if (total > 0) {
+    pPeers = taosMemoryMalloc(sizeof(SEp) * total);
+    if (pPeers != NULL) {
+      for (int32_t i = 0; i < total; ++i) {
+        SDnodeEp *pEp = taosArrayGet(pData->dnodeEps, i);
+        if (pEp != NULL) pPeers[numPeers++] = pEp->ep;
+      }
+    }
+  }
+  (void)taosThreadRwlockUnlock(&pData->lock);
+
+  uint64_t sig = 1469598103934665603ULL;
+  if (pFirst != NULL) sig = dmKeySyncHashEp(sig, pFirst);
+  for (int32_t i = 0; i < numPeers; ++i) sig = dmKeySyncHashEp(sig, &pPeers[i]);
+  sig ^= (uint64_t)numPeers;
+  sig *= 1099511628211ULL;
+
+  int64_t now = taosGetTimestampMs();
+  if (!gDmKeySyncPeerCacheValid || sig != gDmKeySyncPeerSig || gDmKeySyncPeerExpireAtMs <= now) {
+    bool keepOnFailure = gDmKeySyncPeerCacheValid && (sig == gDmKeySyncPeerSig);
+    dmKeySyncRefreshPeerAddrs(pFirst, pPeers, numPeers, keepOnFailure);
+    gDmKeySyncPeerSig = sig;
+    gDmKeySyncPeerCacheValid = true;
+  }
+
+  bool known = false;
+  if (gDmKeySyncPeerAddrs != NULL) {
+    int32_t num = (int32_t)taosArrayGetSize(gDmKeySyncPeerAddrs);
+    for (int32_t i = 0; i < num; ++i) {
+      SIpAddr *pAddr = taosArrayGet(gDmKeySyncPeerAddrs, i);
+      if (pAddr != NULL && taosIpAddrIsEqual(pAddr, (SIpAddr *)pCli)) {
+        known = true;
+        break;
+      }
+    }
+  }
+
+  taosMemoryFree(pPeers);
+  return known;
+}
+#endif
+
 // Key sync request served by this dnode with its own keys. Only a node whose keys are confirmed (see
 // taosBuildKeySyncRsp) answers; which dnode currently leads the mnode plays no role.
 int32_t dmProcessKeySyncReq(SDnodeMgmt *pMgmt, SRpcMsg *pMsg) {
@@ -579,6 +810,17 @@ int32_t dmProcessKeySyncReq(SDnodeMgmt *pMgmt, SRpcMsg *pMsg) {
   }
 
 #if defined(TD_ENTERPRISE) && defined(TD_HAS_TAOSK)
+  if (!dmKeySyncSourceIsKnown(pMgmt, &pMsg->info.conn.cliAddr)) {
+    code = TSDB_CODE_MND_AUTH_FAILURE;
+    dError("key sync req from %s:%u rejected, source is not a known cluster dnode (claimed dnode:%d), code:%s",
+           IP_ADDR_STR(&pMsg->info.conn.cliAddr), pMsg->info.conn.cliAddr.port, req.dnodeId, tstrerror(code));
+    // dmProcessMgmtQueue() replaces a non-zero handler code with a non-zero terrno before sending the
+    // response. Resolution/allocation can leave an unrelated or stale terrno behind, so pin it to the
+    // rejection code and keep the wire response deterministic.
+    terrno = code;
+    return code;
+  }
+
   code = taosBuildKeySyncRsp(&req, &rsp);
   if (code != 0) {
     dWarn("key sync req from dnode:%d rejected since %s", req.dnodeId, tstrerror(code));
