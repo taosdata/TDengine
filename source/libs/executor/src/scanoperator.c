@@ -5499,6 +5499,10 @@ static int32_t resetTableScanOperatorState(SOperatorInfo* pOper) {
     return code;
   }
   STableScanPhysiNode* pTableScanNode = (STableScanPhysiNode*)pTaskInfo->pSubplan->pNode;
+  SNode* pScanTagCond = pTableScanNode->scan.tagCondOnScans ? pTableScanNode->scan.pTagCond
+                                                            : pTaskInfo->pSubplan->pTagCond;
+  SNode* pScanTagIndexCond = pTableScanNode->scan.tagCondOnScans ? pTableScanNode->scan.pTagIndexCond
+                                                                 : pTaskInfo->pSubplan->pTagIndexCond;
   bool preparedReset = pTaskInfo->dimensionScanReset && pInfo->base.cond.type == TIMEWINDOW_RANGE_CONTAINED &&
                        !pTableScanNode->scan.node.dynamicOp && !pTableScanNode->scan.virtualStableScan &&
                        pTableScanNode->pExtScanRange == NULL && pTableScanNode->pPrimaryCond == NULL &&
@@ -5506,7 +5510,7 @@ static int32_t resetTableScanOperatorState(SOperatorInfo* pOper) {
                        !GET_STM_RTINFO(pTaskInfo)->isMultiGroupCalc;
   if (preparedReset && !pInfo->tagLookupPreparationAttempted) {
     if (tsStableTagFilterCache) {
-      code = streamTagLookupPrepare(pTaskInfo->pSubplan->pTagCond, &pInfo->pTagLookupPlan);
+      code = streamTagLookupPrepare(pScanTagCond, &pInfo->pTagLookupPlan);
       if (code != TSDB_CODE_SUCCESS) return code;
     }
     pInfo->tagLookupPreparationAttempted = true;
@@ -5528,7 +5532,7 @@ static int32_t resetTableScanOperatorState(SOperatorInfo* pOper) {
   if (!pTableScanNode->scan.node.dynamicOp) {
     code = createPreparedScanTableListInfo(&pTableScanNode->scan, pTableScanNode->pGroupTags, pTableScanNode->groupSort,
                                            &pInfo->base.readHandle, pInfo->base.pTableListInfo,
-                                           pTaskInfo->pSubplan->pTagCond, pTaskInfo->pSubplan->pTagIndexCond, pTaskInfo,
+                                           pScanTagCond, pScanTagIndexCond, pTaskInfo,
                                            NULL, preparedReset ? pInfo->pTagLookupPlan : NULL);
     if (code) {
       qError("%s failed to createScanTableListInfo, code:%s", __func__, tstrerror(code));
@@ -9276,9 +9280,13 @@ static int32_t resetTableMergeScanOperatorState(SOperatorInfo* pOper) {
     return terrno;
   }
   STableScanPhysiNode* pTableScanNode = (STableScanPhysiNode*)pTaskInfo->pSubplan->pNode;
+  SNode* pScanTagCond = pTableScanNode->scan.tagCondOnScans ? pTableScanNode->scan.pTagCond
+                                                            : pTaskInfo->pSubplan->pTagCond;
+  SNode* pScanTagIndexCond = pTableScanNode->scan.tagCondOnScans ? pTableScanNode->scan.pTagIndexCond
+                                                                 : pTaskInfo->pSubplan->pTagIndexCond;
   code = createScanTableListInfo(&pTableScanNode->scan, pTableScanNode->pGroupTags, pTableScanNode->groupSort,
-                                  &pInfo->base.readHandle, pInfo->base.pTableListInfo, 
-                                  pTaskInfo->pSubplan->pTagCond, pTaskInfo->pSubplan->pTagIndexCond, pTaskInfo, NULL);
+                                  &pInfo->base.readHandle, pInfo->base.pTableListInfo,
+                                  pScanTagCond, pScanTagIndexCond, pTaskInfo, NULL);
   if (code) {
     qError("%s failed to createScanTableListInfo, code:%s", __func__, tstrerror(code));
     return code;

@@ -946,6 +946,7 @@
 # ,,n,.,python3 -m pytest --noconftest cases/14-JoinQueries/test_join_parallel.py::TestJoinParallel::test_join_parallel_runtime || exit 1
 # ,,n,.,python3 -m pytest --noconftest cases/14-JoinQueries/test_join_parallel.py::TestJoinParallel::test_join_parallel_migration || exit 1
 ,,y,.,./ci/pytest.sh pytest cases/14-JoinQueries/test_groupcache_stable_join_regression.py
+,,y,.,./ci/pytest.sh pytest cases/14-JoinQueries/test_asof_join_single_vgroup_tag_filter.py
 ,,y,.,./ci/pytest.sh pytest cases/14-JoinQueries/test_join_full.py
 ,,y,.,./ci/pytest.sh pytest cases/14-JoinQueries/test_join_json_tag_conditions.py
 ,,y,.,./ci/pytest.sh pytest cases/14-JoinQueries/test_join_full2.py

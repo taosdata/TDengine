@@ -4853,3 +4853,195 @@ TEST_F(PlanJoinTest, StreamSingleGroupFloatJoinSkipsThetaSortWindow) {
                   });
   EXPECT_EQ(1, thetaJoins);
 }
+
+TEST_F(PlanJoinTest, SingleVgroupMultiScanKeepsPerScanTagCond) {
+  useDb("root", "test");
+  auto isScanType = [](ENodeType type) {
+    switch (type) {
+      case QUERY_NODE_PHYSICAL_PLAN_TAG_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_TABLE_SEQ_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_STREAM_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_SYSTABLE_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_BLOCK_DIST_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_LAST_ROW_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_TABLE_COUNT_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_TABLE_COUNT_SCAN_BY_TYPE:
+      case QUERY_NODE_PHYSICAL_PLAN_VIRTUAL_TABLE_SCAN:
+        return true;
+      default:
+        return false;
+    }
+  };
+  auto condText = [](const SNode* pCond) {
+    if (pCond == nullptr) return string();
+    char    buf[2048] = {};
+    int32_t len = 0;
+    if (nodesNodeToSQL(const_cast<SNode*>(pCond), buf, sizeof(buf), &len) != TSDB_CODE_SUCCESS) return string();
+    return string(buf, len);
+  };
+  int32_t multiScanSubplans = 0;
+  int32_t leftFilteredScans = 0;
+  auto    checkPlan = [&](const SQueryPlan* pPlan) {
+    function<void(const SQueryPlan*)> walkPlan = [&](const SQueryPlan* pCurPlan) {
+      SNode* pLevel = nullptr;
+      FOREACH(pLevel, pCurPlan->pSubplans) {
+        SNode* pSub = nullptr;
+        FOREACH(pSub, reinterpret_cast<const SNodeListNode*>(pLevel)->pNodeList) {
+          const auto* pSubplan = reinterpret_cast<const SSubplan*>(pSub);
+          vector<const SScanPhysiNode*> scans;
+          function<void(const SPhysiNode*)> collect = [&](const SPhysiNode* pNode) {
+            if (pNode == nullptr) return;
+            if (isScanType(nodeType(pNode))) {
+              scans.push_back(reinterpret_cast<const SScanPhysiNode*>(pNode));
+            }
+            SNode* pChild = nullptr;
+            FOREACH(pChild, pNode->pChildren) { collect(reinterpret_cast<const SPhysiNode*>(pChild)); }
+          };
+          collect(pSubplan->pNode);
+          if (scans.size() <= 1) continue;
+          ++multiScanSubplans;
+          int32_t filtered = 0;
+          for (const auto* pScan : scans) {
+            EXPECT_TRUE(pScan->tagCondOnScans);
+            string cond = condText(pScan->pTagCond) + condText(pScan->pTagIndexCond);
+            if (cond.find("tag1") != string::npos && cond.find("= 1") != string::npos) {
+              ++filtered;
+              ++leftFilteredScans;
+            }
+          }
+          EXPECT_EQ(1, filtered) << "the left scan's tag filter must not be shared with other scans";
+        }
+      }
+      SNode* pChildPlan = nullptr;
+      FOREACH(pChildPlan, pCurPlan->pChildren) { walkPlan(reinterpret_cast<const SQueryPlan*>(pChildPlan)); }
+    };
+    walkPlan(pPlan);
+  };
+
+  const string sql =
+      "SELECT a.c1, b.c1 FROM interp_single_vg.interp_st_single a "
+      "LEFT ASOF JOIN interp_single_vg.interp_st_single b "
+      "ON a.ts > b.ts AND a.tag1 = b.tag1 WHERE a.tag1 = 1";
+  runFullPlan(sql, [&](const SQueryPlan* pPlan) {
+    checkPlan(pPlan);
+    EXPECT_EQ(1, multiScanSubplans);
+    EXPECT_EQ(1, leftFilteredScans);
+    for (bool json : {false, true}) {
+      SCOPED_TRACE(json ? "JSON" : "TLV");
+      char*   wire = nullptr;
+      int32_t len = 0;
+      ASSERT_EQ(TSDB_CODE_SUCCESS, json ? nodesNodeToString(reinterpret_cast<const SNode*>(pPlan), false, &wire, &len)
+                                        : nodesNodeToMsg(reinterpret_cast<const SNode*>(pPlan), &wire, &len));
+      SNode* decoded = nullptr;
+      int32_t code = json ? nodesStringToNode(wire, &decoded) : nodesMsgToNode(wire, len, &decoded);
+      taosMemoryFree(wire);
+      ASSERT_EQ(TSDB_CODE_SUCCESS, code);
+      unique_ptr<SNode, decltype(&nodesDestroyNode)> guard(decoded, nodesDestroyNode);
+      multiScanSubplans = 0;
+      leftFilteredScans = 0;
+      checkPlan(reinterpret_cast<const SQueryPlan*>(decoded));
+      EXPECT_EQ(1, multiScanSubplans);
+      EXPECT_EQ(1, leftFilteredScans);
+    }
+  });
+}
+
+TEST_F(PlanJoinTest, SingleVgroupStableHashJoinKeepsPerScanTagCond) {
+  useDb("root", "test");
+  auto isScanType = [](ENodeType type) {
+    switch (type) {
+      case QUERY_NODE_PHYSICAL_PLAN_TAG_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_TABLE_SEQ_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_STREAM_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_SYSTABLE_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_BLOCK_DIST_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_LAST_ROW_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_TABLE_COUNT_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_TABLE_COUNT_SCAN_BY_TYPE:
+      case QUERY_NODE_PHYSICAL_PLAN_VIRTUAL_TABLE_SCAN:
+        return true;
+      default:
+        return false;
+    }
+  };
+  auto condText = [](const SNode* pCond) {
+    if (pCond == nullptr) return string();
+    char    buf[2048] = {};
+    int32_t len = 0;
+    if (nodesNodeToSQL(const_cast<SNode*>(pCond), buf, sizeof(buf), &len) != TSDB_CODE_SUCCESS) return string();
+    return string(buf, len);
+  };
+  int32_t multiScanSubplans = 0;
+  int32_t leftFilteredScans = 0;
+  int32_t rightFilteredScans = 0;
+  auto    checkPlan = [&](const SQueryPlan* pPlan) {
+    function<void(const SQueryPlan*)> walkPlan = [&](const SQueryPlan* pCurPlan) {
+      SNode* pLevel = nullptr;
+      FOREACH(pLevel, pCurPlan->pSubplans) {
+        SNode* pSub = nullptr;
+        FOREACH(pSub, reinterpret_cast<const SNodeListNode*>(pLevel)->pNodeList) {
+          const auto* pSubplan = reinterpret_cast<const SSubplan*>(pSub);
+          vector<const SScanPhysiNode*> scans;
+          function<void(const SPhysiNode*)> collect = [&](const SPhysiNode* pNode) {
+            if (pNode == nullptr) return;
+            if (isScanType(nodeType(pNode))) {
+              scans.push_back(reinterpret_cast<const SScanPhysiNode*>(pNode));
+            }
+            SNode* pChild = nullptr;
+            FOREACH(pChild, pNode->pChildren) { collect(reinterpret_cast<const SPhysiNode*>(pChild)); }
+          };
+          collect(pSubplan->pNode);
+          if (scans.size() <= 1) continue;
+          ++multiScanSubplans;
+          for (const auto* pScan : scans) {
+            EXPECT_TRUE(pScan->tagCondOnScans);
+            string cond = condText(pScan->pTagCond) + condText(pScan->pTagIndexCond);
+            if (cond.find("`a`.`tag1`") != string::npos && cond.find("= 1") != string::npos) {
+              ++leftFilteredScans;
+            }
+            if (cond.find("`b`.`tag1`") != string::npos && cond.find("= 2") != string::npos) {
+              ++rightFilteredScans;
+            }
+          }
+        }
+      }
+      SNode* pChildPlan = nullptr;
+      FOREACH(pChildPlan, pCurPlan->pChildren) { walkPlan(reinterpret_cast<const SQueryPlan*>(pChildPlan)); }
+    };
+    walkPlan(pPlan);
+  };
+
+  const string sql =
+      "SELECT a.c1, b.c1 FROM interp_single_vg.interp_st_single a "
+      "JOIN interp_single_vg.interp_st_single b "
+      "ON a.ts = b.ts AND a.tag1 = b.tag1 WHERE a.tag1 = 1 AND b.tag1 = 2";
+  runFullPlan(sql, [&](const SQueryPlan* pPlan) {
+    checkPlan(pPlan);
+    EXPECT_EQ(1, multiScanSubplans);
+    EXPECT_EQ(2, leftFilteredScans);
+    EXPECT_EQ(2, rightFilteredScans);
+    for (bool json : {false, true}) {
+      SCOPED_TRACE(json ? "JSON" : "TLV");
+      char*   wire = nullptr;
+      int32_t len = 0;
+      ASSERT_EQ(TSDB_CODE_SUCCESS, json ? nodesNodeToString(reinterpret_cast<const SNode*>(pPlan), false, &wire, &len)
+                                        : nodesNodeToMsg(reinterpret_cast<const SNode*>(pPlan), &wire, &len));
+      SNode* decoded = nullptr;
+      int32_t code = json ? nodesStringToNode(wire, &decoded) : nodesMsgToNode(wire, len, &decoded);
+      taosMemoryFree(wire);
+      ASSERT_EQ(TSDB_CODE_SUCCESS, code);
+      unique_ptr<SNode, decltype(&nodesDestroyNode)> guard(decoded, nodesDestroyNode);
+      multiScanSubplans = 0;
+      leftFilteredScans = 0;
+      rightFilteredScans = 0;
+      checkPlan(reinterpret_cast<const SQueryPlan*>(decoded));
+      EXPECT_EQ(1, multiScanSubplans);
+      EXPECT_EQ(2, leftFilteredScans);
+      EXPECT_EQ(2, rightFilteredScans);
+    }
+  });
+}
