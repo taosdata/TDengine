@@ -44,6 +44,8 @@ COMMANDS = {
     ("resource", "upgrade"): "runtime-upgrade",
     ("resource", "upgrade-status"): "runtime-upgrade-status",
     ("resource", "upgrade-recover"): "runtime-upgrade-recover",
+    ("resource", "snapshots"): "runtime-snapshots",
+    ("resource", "snapshots-cleanup"): "runtime-snapshots-cleanup",
 }
 
 VERSION_BANNER = "TDgpt - TDengine TSDB(c) Time-Series Data Analytics Platform (ver {version})"
@@ -94,6 +96,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--package", action="append", default=[])
     parser.add_argument("--expected-sha256", default="")
     parser.add_argument("--replace", action="store_true")
+    parser.add_argument("--apply", action="store_true", help="delete eligible historical runtime snapshots")
     parser.add_argument("--timeout", type=int)
     parser.add_argument("--config", default="")
     parser.add_argument("--log-level", default="")
@@ -137,6 +140,8 @@ def translate_args(args: argparse.Namespace) -> list[str]:
         _add_optional_arg(translated, "--python-runtime-dir", args.python_runtime_dir)
     if args.scope == "resource" and args.action == "upgrade":
         _add_optional_arg(translated, "--expected-sha256", args.expected_sha256)
+    if args.scope == "resource" and args.action == "snapshots-cleanup":
+        _add_optional_arg(translated, "--apply", args.apply)
     if args.scope == "resource" and args.action in {"list", "check", "apply", "import", "verify"} and args.format == "json":
         translated.extend(["--format", "json"])
     # `model status` is the machine-readable liveness source the RESTful service
