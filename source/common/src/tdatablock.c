@@ -1968,6 +1968,234 @@ int32_t blockDataFromBufBounded(SSDataBlock* pBlock, const char* buf,
   return blockDataFromBuf(pBlock, buf);
 }
 
+// Validate the var-length columns of an already decoded block: every non-NULL
+// offset must address a record that fits inside the decoded payload. This runs
+// on the template's own buffers, so it stays meaningful even when the page the
+// image came from is being rewritten.
+//
+// blockDataVarRecordLen() returns -1 when it cannot determine a record length
+// (truncated header, invalid JSON tag, ...). A valid image is always
+// self-consistent, so an undeterminable record here is treated as corruption and
+// the query is failed: the only way such a record appears is a torn page, which
+// is exactly what must not be decoded.
+static int32_t blockDataValidateDecodedVarCols(const SSDataBlock* pBlock, int32_t numOfRows) {
+  size_t numOfCols = taosArrayGetSize(pBlock->pDataBlock);
+
+  for (int32_t i = 0; i < numOfCols; ++i) {
+    const SColumnInfoData* pCol = taosArrayGet(pBlock->pDataBlock, i);
+    if (pCol == NULL || pCol->info.noData || !IS_VAR_DATA_TYPE(pCol->info.type)) {
+      continue;
+    }
+
+    int64_t payloadLen = pCol->varmeta.length;
+    for (int32_t r = 0; r < numOfRows; ++r) {
+      int32_t offset = pCol->varmeta.offset[r];
+      if (offset == -1) {
+        continue;  // NULL row
+      }
+      if (offset < 0 || (int64_t)offset >= payloadLen || pCol->pData == NULL) {
+        return TSDB_CODE_FILE_CORRUPTED;
+      }
+      int64_t recLen =
+          blockDataVarRecordLen(pCol->info.type, pCol->pData + offset, payloadLen - offset);
+      if (recLen <= 0 || (int64_t)offset + recLen > payloadLen) {
+        return TSDB_CODE_FILE_CORRUPTED;
+      }
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+// Smallest size the image of numOfRows rows can serialize to, computed from the
+// template alone (no page read): the 4-byte row count, a 6-byte header per
+// column, a null bitmap (fixed columns) or offset table (var columns) sized by
+// numOfRows, and the fixed-column payload. blockDataToBuf() writes all of these
+// for every column -- including a skipped (noData) column, whose bytes are still
+// in the image -- and a NULL-type column still carries a bitmap even though it
+// has no payload. Var payload is not counted (a valid empty record is 0 bytes),
+// so this is an exact lower bound and never rejects a valid image. Returns
+// FILE_CORRUPTED as soon as the running size exceeds cap.
+static int32_t blockDataPageMinImageSize(const SSDataBlock* pBlock, int32_t numOfRows, int64_t cap) {
+  int64_t minImageSize = (int64_t)sizeof(uint32_t);
+  size_t  numOfCols = taosArrayGetSize(pBlock->pDataBlock);
+  for (int32_t i = 0; i < numOfCols; ++i) {
+    SColumnInfoData* pCol = taosArrayGet(pBlock->pDataBlock, i);
+    if (pCol == NULL) {
+      continue;
+    }
+    minImageSize += (int64_t)(2 * sizeof(uint8_t) + sizeof(int32_t));
+    if (IS_VAR_DATA_TYPE(pCol->info.type)) {
+      minImageSize += (int64_t)numOfRows * (int64_t)sizeof(int32_t);
+    } else {
+      minImageSize += ((int64_t)numOfRows + 7) >> 3;  // per-column null bitmap
+      if (pCol->info.type != TSDB_DATA_TYPE_NULL) {
+        minImageSize += (int64_t)numOfRows * (int64_t)pCol->info.bytes;
+      }
+    }
+    if (minImageSize > cap) {
+      return TSDB_CODE_FILE_CORRUPTED;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+// Decode one column of a page image, advancing *pCursor past it. Every length is
+// range checked against cap and only then used, so the checked length is the
+// copied length. A skipped (noData) column still occupies its header, bitmap or
+// offset table and payload in the image, so all of them are consumed; only the
+// data copy is skipped. Var offsets are validated later by
+// blockDataValidateDecodedVarCols().
+static int32_t blockDataPageReadColumn(SColumnInfoData* pCol, int32_t colIdx, const char* buf, int64_t* pCursor,
+                                       int64_t cap, int32_t numOfRows) {
+  int64_t cursor = *pCursor;
+  if (cursor + 2 * (int64_t)sizeof(uint8_t) > cap) {
+    return TSDB_CODE_FILE_CORRUPTED;
+  }
+  pCol->info.precision = (uint8_t)buf[cursor];
+  pCol->info.scale = (uint8_t)buf[cursor + 1];
+  cursor += 2 * (int64_t)sizeof(uint8_t);
+
+  bool    isVarType = IS_VAR_DATA_TYPE(pCol->info.type);
+  int64_t metaSize = isVarType ? (int64_t)numOfRows * sizeof(int32_t) : (((int64_t)numOfRows + 7) >> 3);
+  if (cursor + metaSize > cap) {
+    return TSDB_CODE_FILE_CORRUPTED;
+  }
+  // blockDataToBuf() writes every column, so a column the caller asked to skip
+  // still occupies its bytes; the cursor has to walk over them or the next
+  // column is read from the wrong place.
+  if (!pCol->info.noData) {
+    if (isVarType) {
+      memcpy(pCol->varmeta.offset, buf + cursor, metaSize);
+    } else {
+      memcpy(pCol->nullbitmap, buf + cursor, metaSize);
+    }
+  }
+  cursor += metaSize;
+  if (!pCol->info.noData) {
+    colDataUpdateHasNull(pCol, numOfRows);
+  }
+
+  if (cursor + (int64_t)sizeof(int32_t) > cap) {
+    return TSDB_CODE_FILE_CORRUPTED;
+  }
+  int32_t colLength = 0;
+  memcpy(&colLength, buf + cursor, sizeof(colLength));
+  cursor += sizeof(int32_t);
+  if (colLength < 0 || cursor + colLength > cap) {
+    return TSDB_CODE_FILE_CORRUPTED;
+  }
+
+  if (isVarType) {
+    // The offset table was consumed above and the payload by the cursor bump
+    // below; var offsets are validated after decode. A noData var column is not
+    // materialised, so only its bytes are consumed.
+    if (!pCol->info.noData) {
+      if (pCol->varmeta.allocLen < colLength) {
+        char* tmp = taosMemoryRealloc(pCol->pData, colLength);
+        if (tmp == NULL) {
+          return terrno;
+        }
+        pCol->pData = tmp;
+        pCol->varmeta.allocLen = colLength;
+      }
+      pCol->varmeta.length = colLength;
+    }
+  } else {
+    // A zero length only belongs to a NULL-type column; every other fixed column
+    // must be exactly numOfRows * info.bytes, and a non-NULL column with a zero
+    // width cannot be materialised at all. Validate even for a skipped column: a
+    // corrupt zero length would otherwise be accepted on the last column or
+    // shift the next column's header.
+    if (pCol->info.type != TSDB_DATA_TYPE_NULL && pCol->info.bytes <= 0) {
+      uError("blockDataFromBufPage: fixed col %d type %d has invalid width %d", colIdx, pCol->info.type,
+             pCol->info.bytes);
+      return TSDB_CODE_FILE_CORRUPTED;
+    }
+    int64_t expected = pCol->info.type == TSDB_DATA_TYPE_NULL ? 0 : (int64_t)numOfRows * pCol->info.bytes;
+    if (colLength != expected) {
+      uError("blockDataFromBufPage: fixed col %d type %d length mismatch, colLen=%d expected=%" PRId64
+             " (rows=%d bytes=%d)",
+             colIdx, pCol->info.type, colLength, expected, numOfRows, pCol->info.bytes);
+      return TSDB_CODE_FILE_CORRUPTED;
+    }
+  }
+
+  if (colLength != 0 && !pCol->info.noData) {
+    memcpy(pCol->pData, buf + cursor, colLength);
+  }
+  cursor += colLength;
+  *pCursor = cursor;
+  return TSDB_CODE_SUCCESS;
+}
+
+// Decode the block image stored at the start of a fixed-size page (external
+// sort / window-function spill pages). The image carries no length of its own
+// and usually ends before the page, so trailing slack is accepted.
+//
+// The image is consumed in a single pass: every field is range checked against
+// pageSize and only then used, so the length that was checked is the length that
+// is allocated and copied. One pass (rather than a validate-then-decode pair)
+// guarantees a length cannot change between the check and its use; it assumes
+// the page is content-stable for the call (the caller must serialise page
+// lifetime against decoding, e.g. via the task owner claim -- see tdatablock.h).
+int32_t blockDataFromBufPage(SSDataBlock* pBlock, const char* buf, size_t pageSize) {
+  if (pBlock == NULL || buf == NULL || pageSize < sizeof(uint32_t) || pageSize > (size_t)INT32_MAX) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  const int64_t cap = (int64_t)pageSize;
+  pBlock->info.lastScanCandidate = false;
+  // Rows are marked decoded only once the whole image has been consumed, so
+  // every failure path below (including the early row-count checks) returns with
+  // rows == 0 -- never a half-decoded block a caller could mistake for valid.
+  pBlock->info.rows = 0;
+  int32_t numOfRows = 0;
+  memcpy(&numOfRows, buf, sizeof(numOfRows));
+  // A row occupies at least one null bit or one var offset in the image (at most
+  // 8 rows per byte), so a count above 8x the page size is corrupt and must not
+  // size the template. A NULL-type column stores only a bitmap bit per row and
+  // no payload, so a one-byte-per-row bound would wrongly reject it.
+  if (numOfRows <= 0 || (int64_t)numOfRows > cap * 8) {
+    return TSDB_CODE_FILE_CORRUPTED;
+  }
+
+  // Reject before sizing the template: the minimum serialized size is computed
+  // from the template alone. A per-row minimum would miss the NULL-column
+  // bitmaps and the fixed per-column headers, letting a page inflate the
+  // template before the per-column checks reject it.
+  int32_t code = blockDataPageMinImageSize(pBlock, numOfRows, cap);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+
+  code = blockDataEnsureCapacity(pBlock, numOfRows);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+
+  int64_t cursor = (int64_t)sizeof(uint32_t);
+  size_t  numOfCols = taosArrayGetSize(pBlock->pDataBlock);
+  for (int32_t i = 0; i < numOfCols; ++i) {
+    SColumnInfoData* pCol = taosArrayGet(pBlock->pDataBlock, i);
+    if (pCol == NULL) {
+      continue;
+    }
+    code = blockDataPageReadColumn(pCol, i, buf, &cursor, cap, numOfRows);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+  }
+
+  // Validate before publishing the row count: a corrupt var record must leave
+  // the block empty (rows == 0), matching the documented failure contract.
+  code = blockDataValidateDecodedVarCols(pBlock, numOfRows);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  pBlock->info.rows = numOfRows;
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t blockDataFromBuf(SSDataBlock* pBlock, const char* buf) {
   pBlock->info.lastScanCandidate = false;
   int32_t numOfRows = 0;
