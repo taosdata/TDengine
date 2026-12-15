@@ -16,6 +16,7 @@
 """Tests for TaosanodeService Windows startup behavior."""
 
 import errno
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -37,6 +38,13 @@ class TestTaosanodeService:
         monkeypatch.setenv("TDGPT_CONF", "C:/another-install/cfg/taosanode.config.py")
         env = taosanode_service._build_runtime_env()
         assert env["TDGPT_CONF"] == str(Path(taosanode_service.config.cfg_dir) / "taosanode.config.py")
+
+    def test_runtime_preserves_inherited_pythonpath(self, taosanode_service, monkeypatch):
+        monkeypatch.setenv("PYTHONPATH", "/existing/pythonpath ")
+        env = taosanode_service._build_runtime_env()
+        assert env["PYTHONPATH"] == os.pathsep.join([
+            taosanode_service.config.install_dir, "/existing/pythonpath ",
+        ])
 
     def test_explicit_config_is_used_by_controller_app_and_gunicorn(self, tmp_path, monkeypatch, mock_config):
         config_path = tmp_path / "external config" / "custom.py"
