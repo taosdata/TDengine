@@ -567,25 +567,32 @@ static int32_t ctgSetResolvedVStbLeafColRef(int32_t numOfColRefs, SRefColInfo* p
   return TSDB_CODE_CTG_INTERNAL_ERROR;
 }
 
-static int32_t ctgAppendUniqueRefColInfo(int32_t* pNumOfRefs, SRefColInfo** ppRefs, const SRefColInfo* pNewRef) {
+static int32_t ctgAppendUniqueRefColInfo(int32_t* pNumOfRefs, SRefColInfo** ppRefs, const SRefColInfo* pNewRef,
+                                         SHashObj* pRefIndex, int32_t* pCapacity) {
   if (NULL == pNumOfRefs || NULL == ppRefs || NULL == pNewRef) {
     CTG_ERR_RET(TSDB_CODE_CTG_INTERNAL_ERROR);
   }
 
-  for (int32_t i = 0; i < *pNumOfRefs; ++i) {
-    if ((*ppRefs)[i].colId == pNewRef->colId) {
-      (*ppRefs)[i].hasFilterCond |= pNewRef->hasFilterCond;
-      return TSDB_CODE_SUCCESS;
+  int32_t* pExistingIndex = taosHashGet(pRefIndex, &pNewRef->colId, sizeof(pNewRef->colId));
+  if (NULL != pExistingIndex) {
+    (*ppRefs)[*pExistingIndex].hasFilterCond |= pNewRef->hasFilterCond;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  // Grow geometrically: ASan realloc copies the entire old block, so growing
+  // one wide ref at a time otherwise copies hundreds of GB at 30K columns.
+  if (*pNumOfRefs == *pCapacity) {
+    int32_t capacity = *pCapacity > 0 ? *pCapacity * 2 : 8;
+    SRefColInfo* pRefs = taosMemoryRealloc(*ppRefs, (size_t)capacity * sizeof(SRefColInfo));
+    if (NULL == pRefs) {
+      CTG_ERR_RET(terrno);
     }
+    *ppRefs = pRefs;
+    *pCapacity = capacity;
   }
-
-  SRefColInfo* pRefs = taosMemoryRealloc(*ppRefs, (*pNumOfRefs + 1) * sizeof(SRefColInfo));
-  if (NULL == pRefs) {
-    CTG_ERR_RET(terrno);
-  }
-
-  *ppRefs = pRefs;
   memcpy(&(*ppRefs)[*pNumOfRefs], pNewRef, sizeof(SRefColInfo));
+  int32_t newIndex = *pNumOfRefs;
+  CTG_ERR_RET(taosHashPut(pRefIndex, &pNewRef->colId, sizeof(pNewRef->colId), &newIndex, sizeof(newIndex)));
   ++(*pNumOfRefs);
 
   return TSDB_CODE_SUCCESS;
@@ -604,6 +611,11 @@ static int32_t ctgBuildVStbFirstLayerRefs(SArray* pSubTablesList, SArray** ppLay
   int32_t   code = TSDB_CODE_SUCCESS;
   SHashObj* pDedup = NULL;
   SHashObj* pMergedContent = NULL;
+  SHashObj* pColRefIndex = NULL;
+  SHashObj* pTagRefIndex = NULL;
+  // The task builds its first layer once, starting with empty result arrays.
+  int32_t   colRefCapacity = 0;
+  int32_t   tagRefCapacity = 0;
 
   if (NULL == pSubTablesList || taosArrayGetSize(pSubTablesList) <= 0) {
     return TSDB_CODE_SUCCESS;
@@ -618,6 +630,11 @@ static int32_t ctgBuildVStbFirstLayerRefs(SArray* pSubTablesList, SArray** ppLay
   // shared content block is enough. NULL (hash failure) just disables the
   // skip; merging the same pattern twice is idempotent.
   pMergedContent = taosHashInit(32, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_NO_LOCK);
+  pColRefIndex = taosHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_SMALLINT), false, HASH_NO_LOCK);
+  pTagRefIndex = taosHashInit(16, taosGetDefaultHashFunction(TSDB_DATA_TYPE_SMALLINT), false, HASH_NO_LOCK);
+  if (NULL == pColRefIndex || NULL == pTagRefIndex) {
+    CTG_ERR_JRET(terrno);
+  }
 
   int32_t rspNum = taosArrayGetSize(pSubTablesList);
   for (int32_t i = 0; i < rspNum; ++i) {
@@ -656,7 +673,8 @@ static int32_t ctgBuildVStbFirstLayerRefs(SArray* pSubTablesList, SArray** ppLay
           // also OR-merges hasFilterCond on a colId hit, which must happen
           // even when the column already has a representative entry
           vctRefColToInfo(pTb, pEntry, &refInfo);
-          CTG_ERR_JRET(ctgAppendUniqueRefColInfo(pNumOfColRefs, ppColRefCols, &refInfo));
+          CTG_ERR_JRET(ctgAppendUniqueRefColInfo(pNumOfColRefs, ppColRefCols, &refInfo, pColRefIndex,
+                                                 &colRefCapacity));
         }
       }
 
@@ -690,7 +708,8 @@ static int32_t ctgBuildVStbFirstLayerRefs(SArray* pSubTablesList, SArray** ppLay
 
           if (existIdx < 0) {
             vctRefColToInfo(pTb, pEntry, &refInfo);
-            CTG_ERR_JRET(ctgAppendUniqueRefColInfo(pNumOfTagRefs, ppTagRefCols, &refInfo));
+            CTG_ERR_JRET(ctgAppendUniqueRefColInfo(pNumOfTagRefs, ppTagRefCols, &refInfo, pTagRefIndex,
+                                                   &tagRefCapacity));
             continue;
           }
 
@@ -730,6 +749,8 @@ _return:
 
   taosHashCleanup(pDedup);
   taosHashCleanup(pMergedContent);
+  taosHashCleanup(pColRefIndex);
+  taosHashCleanup(pTagRefIndex);
   CTG_RET(code);
 }
 
