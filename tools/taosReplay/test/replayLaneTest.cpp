@@ -347,6 +347,16 @@ class ReplayInputTest : public testing::Test {
     for (size_t index = 0; index < paths.size(); ++index) options.inputs[index] = paths[index].c_str();
     return replayLoadInputs(&options, &session);
   }
+
+  int32_t loadWithCap(int32_t maxEvents) {
+    replayFreeSession(&session);
+    SReplayOpts options{};
+    options.mode = REPLAY_MODE_REPLAY;
+    options.maxEvents = maxEvents;
+    options.inputCount = static_cast<int32_t>(paths.size());
+    for (size_t index = 0; index < paths.size(); ++index) options.inputs[index] = paths[index].c_str();
+    return replayLoadInputs(&options, &session);
+  }
 };
 
 TEST_F(ReplayInputTest, RejectsDifferentBootsWithSimilarWallOffsets) {
@@ -393,6 +403,27 @@ TEST_F(ReplayInputTest, RejectsClockIdentityChangesWithinSession) {
   EXPECT_EQ(load(), REPLAY_EXIT_INPUT);
 }
 
+TEST_F(ReplayInputTest, EventCapTruncatesTheInputAndKeepsThePrefix) {
+  writeInput(1, "linux:boot-a:0:0", 1000, 100, 200);
+  writeInput(2, "linux:boot-a:0:0", 1000, 100, 201);
+  writeInput(3, "linux:boot-a:0:0", 1000, 100, 202);
+
+  /* Reaching the cap is no longer an input error: the accepted prefix is
+   * replayed and the rest is dropped with a WARNING on stderr. */
+  ASSERT_EQ(loadWithCap(2), REPLAY_EXIT_OK);
+  EXPECT_TRUE(session.truncatedByCap);
+  EXPECT_EQ(session.eventCount, 2);
+
+  ASSERT_EQ(loadWithCap(3), REPLAY_EXIT_OK);
+  EXPECT_FALSE(session.truncatedByCap);
+  EXPECT_EQ(session.eventCount, 3);
+
+  /* 0 keeps the default cap, which this input is far inside. */
+  ASSERT_EQ(loadWithCap(0), REPLAY_EXIT_OK);
+  EXPECT_FALSE(session.truncatedByCap);
+  EXPECT_EQ(session.eventCount, 3);
+}
+
 TEST_F(ReplayInputTest, RetainsSchemalessKeyPresenceForLineAndRawCalls) {
   const char *keys[] = {nullptr, "", "id"};
   const uint16_t apis[] = {WLR_API_SML_INSERT_TTL_WITH_REQID_TBNAME_KEY,
@@ -418,4 +449,247 @@ TEST_F(ReplayInputTest, RetainsSchemalessKeyPresenceForLineAndRawCalls) {
 int main(int argc, char **argv) {
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
+}
+
+TEST(ReplaySkipDb, DetectsQualifiedAndUseStatements) {
+  const char *qualified[] = {
+      "insert into log.adapter_requests values(1,2)",
+      "insert into `log`.`taosd_cluster_basic` values(1)",
+      "select now(), count(*) from LOG.taos_sql_req",
+      "select * from `log` . `adapter_requests`",
+      "select * from business.t join log.u on t.ts = u.ts",
+      "insert into business.t using log.s tags(1) values(1)",
+      "delete from log.t where ts > 0",
+  };
+  for (const char *sql : qualified) {
+    EXPECT_TRUE(replaySqlReferencesDb(sql, (uint32_t)strlen(sql), "log")) << sql;
+  }
+
+  const char *useStatements[] = {
+      "use log", "USE `log`", "  use LOG  ", "/* probe */ use log", "-- x\nuse log",
+  };
+  for (const char *sql : useStatements) {
+    EXPECT_TRUE(replaySqlReferencesDb(sql, (uint32_t)strlen(sql), "log")) << sql;
+  }
+
+  const char *unrelated[] = {
+      "insert into `KUN:CAST-PIT1:BatchActive` values(1)",
+      "select * from kun_mi_tsdb.log_value",     /* a column, not the database */
+      "select * from logbook.entries",           /* longer identifier */
+      "insert into t values('log.1', 'use log')", /* literal values */
+      "select server_version()",
+      /* "log" is a table name in business, or an alias, not the database. */
+      "select log.ts from business.log",
+      "select log.ts from business.t as log",
+      "select * from business.t log where log.ts = 1",
+  };
+  for (const char *sql : unrelated) {
+    EXPECT_FALSE(replaySqlReferencesDb(sql, (uint32_t)strlen(sql), "log")) << sql;
+  }
+}
+
+class ReplaySkipDbFilterTest : public testing::Test {
+ protected:
+  std::vector<SReplayEvent> events;
+  SReplaySession            session{};
+  SReplayOpts               opts{};
+
+  void add(uint16_t api, uint16_t phase, uint64_t callId, uint64_t connId = 1,
+           const char *sql = nullptr, const char *db = nullptr, uint64_t resultId = 0,
+           uint64_t stmtId = 0, uint64_t parentCallId = 0, int32_t retCode = 0) {
+    SReplayEvent event{};
+    event.apiType = api;
+    event.phase = phase;
+    event.callId = callId;
+    event.parentCallId = parentCallId;
+    event.connId = connId;
+    event.resultId = resultId;
+    event.stmtId = stmtId;
+    event.retCode = retCode;
+    event.sql = sql;
+    event.sqlLen = sql != nullptr ? (uint32_t)strlen(sql) : 0;
+    event.db = db;
+    event.dbLen = db != nullptr ? (uint32_t)strlen(db) : 0;
+    events.push_back(event);
+  }
+
+  int32_t run() {
+    session.events = events.data();
+    session.eventCount = static_cast<int32_t>(events.size());
+    return replayDropSkippedDbCalls(&session, &opts);
+  }
+
+  void expectKept(const std::vector<uint64_t> &callIds) {
+    ASSERT_EQ(session.eventCount, static_cast<int32_t>(callIds.size()));
+    for (size_t i = 0; i < callIds.size(); ++i) EXPECT_EQ(session.events[i].callId, callIds[i]);
+  }
+};
+
+TEST_F(ReplaySkipDbFilterTest, DropsResultAndStatementChildrenOfDroppedCalls) {
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_BEGIN, 1, 1,
+      "insert into log.adapter_requests values(1)");
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_DONE, 1, 0, nullptr, nullptr, 7);
+  add(WLR_API_FREE_RESULT, WLR_PHASE_BEGIN, 2, 0, nullptr, nullptr, 7);
+  add(WLR_API_FREE_RESULT, WLR_PHASE_RETURN, 2, 0, nullptr, nullptr, 7);
+  add(WLR_API_STMT_PREPARE, WLR_PHASE_BEGIN, 3, 1, "insert into log.t values(?)", nullptr, 0, 11);
+  add(WLR_API_STMT_EXECUTE, WLR_PHASE_BEGIN, 4, 1, nullptr, nullptr, 0, 11);
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_BEGIN, 5, 1, "insert into idmp.t values(1)");
+
+  ASSERT_EQ(run(), 0);
+  expectKept({5});
+  EXPECT_EQ(session.skippedDbCalls, 4);
+  EXPECT_EQ(session.skippedDbEvents, 6);
+}
+
+TEST_F(ReplaySkipDbFilterTest, DefaultListIsAdditiveAndNoneDisablesFilter) {
+  add(WLR_API_QUERY, WLR_PHASE_BEGIN, 1, 1, "insert into log.t values(1)");
+  add(WLR_API_QUERY, WLR_PHASE_BEGIN, 2, 1, "insert into idmp.t values(1)");
+  add(WLR_API_QUERY, WLR_PHASE_BEGIN, 3, 1, "insert into other.t values(1)");
+  opts.skipDbCount = 1;
+  opts.skipDbs[0] = "idmp";
+
+  ASSERT_EQ(run(), 0);
+  expectKept({3});
+  EXPECT_EQ(session.skippedDbCalls, 2);
+  EXPECT_EQ(session.skippedDbEvents, 2);
+
+  events.clear();
+  session = SReplaySession{};
+  add(WLR_API_QUERY, WLR_PHASE_BEGIN, 1, 1, "insert into log.t values(1)");
+  add(WLR_API_QUERY, WLR_PHASE_BEGIN, 2, 1, "insert into idmp.t values(1)");
+  opts.skipDbs[0] = "none";
+
+  ASSERT_EQ(run(), 0);
+  expectKept({1, 2});
+  EXPECT_EQ(session.skippedDbCalls, 0);
+  EXPECT_EQ(session.skippedDbEvents, 0);
+}
+
+TEST_F(ReplaySkipDbFilterTest, DropsUseAndFollowingUnqualifiedStatements) {
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_BEGIN, 1, 1, "use `log`");
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_DONE, 1, 0);
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_BEGIN, 2, 1, "insert into t values(1)");
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_BEGIN, 3, 1, "use idmp");
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_DONE, 3, 0);
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_BEGIN, 4, 1, "insert into t values(2)");
+
+  ASSERT_EQ(run(), 0);
+  expectKept({3, 3, 4});
+  EXPECT_EQ(session.skippedDbCalls, 2);
+  EXPECT_EQ(session.skippedDbEvents, 3);
+}
+
+TEST_F(ReplaySkipDbFilterTest, TracksDefaultDatabaseFromConnectSelectDbAndReset) {
+  add(WLR_API_CONNECT, WLR_PHASE_BEGIN, 1, 0, nullptr, "log");
+  add(WLR_API_CONNECT, WLR_PHASE_RETURN, 1, 5);
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_BEGIN, 2, 5,
+      "create stable if not exists s (ts timestamp)");
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_BEGIN, 3, 5, "use idmp");
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_DONE, 3, 0);
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_BEGIN, 4, 5, "insert into t values(1)");
+  add(WLR_API_SELECT_DB, WLR_PHASE_BEGIN, 5, 5, nullptr, "log");
+  add(WLR_API_SELECT_DB, WLR_PHASE_RETURN, 5, 5);
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_BEGIN, 6, 5, "insert into t values(2)");
+  add(WLR_API_RESET_CURRENT_DB, WLR_PHASE_BEGIN, 7, 5);
+  add(WLR_API_RESET_CURRENT_DB, WLR_PHASE_RETURN, 7, 5);
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_BEGIN, 8, 5, "select 1");
+
+  ASSERT_EQ(run(), 0);
+  /* Connect stays in full; call 5's RETURN is handled for state before being dropped. */
+  expectKept({1, 1, 3, 3, 4, 7, 7, 8});
+  EXPECT_EQ(session.skippedDbCalls, 3);
+  EXPECT_EQ(session.skippedDbEvents, 4);
+}
+
+TEST_F(ReplaySkipDbFilterTest, KeepsQualifiedStatementWhenDefaultDbIsSkipped) {
+  add(WLR_API_CONNECT, WLR_PHASE_BEGIN, 1, 0, nullptr, "log");
+  add(WLR_API_CONNECT, WLR_PHASE_RETURN, 1, 5);
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_BEGIN, 2, 5, "insert into business.t values(1)");
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_BEGIN, 3, 5, "select * from `business`.`t`");
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_BEGIN, 4, 5, "select t.ts from t");
+
+  ASSERT_EQ(run(), 0);
+  /* Call 4 only has a column qualifier, so it still targets the skipped default db. */
+  expectKept({1, 1, 2, 3});
+  EXPECT_EQ(session.skippedDbCalls, 1);
+  EXPECT_EQ(session.skippedDbEvents, 1);
+}
+
+TEST_F(ReplaySkipDbFilterTest, FailedUseDoesNotChangeDefaultDatabase) {
+  add(WLR_API_CONNECT, WLR_PHASE_BEGIN, 1, 0, nullptr, "business");
+  add(WLR_API_CONNECT, WLR_PHASE_RETURN, 1, 5);
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_BEGIN, 2, 5, "use log");
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_DONE, 2, 0, nullptr, nullptr, 0, 0, 0,
+      -2147482744);
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_BEGIN, 3, 5, "insert into t values(1)");
+
+  ASSERT_EQ(run(), 0);
+  /* The failed USE is dropped, but conn 5 stays on business so call 3 is kept. */
+  expectKept({1, 1, 3});
+  EXPECT_EQ(session.skippedDbCalls, 1);
+  EXPECT_EQ(session.skippedDbEvents, 2);
+}
+
+TEST_F(ReplaySkipDbFilterTest, FailedSelectDbKeepsFollowingUnqualifiedStatement) {
+  add(WLR_API_CONNECT, WLR_PHASE_BEGIN, 1, 0, nullptr, "business");
+  add(WLR_API_CONNECT, WLR_PHASE_RETURN, 1, 5);
+  add(WLR_API_SELECT_DB, WLR_PHASE_BEGIN, 2, 5, nullptr, "log");
+  add(WLR_API_SELECT_DB, WLR_PHASE_RETURN, 2, 5, nullptr, nullptr, 0, 0, 0, -2147482744);
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_BEGIN, 3, 5, "insert into t values(1)");
+
+  ASSERT_EQ(run(), 0);
+  expectKept({1, 1, 3});
+  EXPECT_EQ(session.skippedDbCalls, 1);
+  EXPECT_EQ(session.skippedDbEvents, 2);
+}
+
+TEST_F(ReplaySkipDbFilterTest, MixedQualifiedAndUnqualifiedTablesAreDropped) {
+  add(WLR_API_CONNECT, WLR_PHASE_BEGIN, 1, 0, nullptr, "log");
+  add(WLR_API_CONNECT, WLR_PHASE_RETURN, 1, 5);
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_BEGIN, 2, 5,
+      "insert into t select * from business.u");
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_BEGIN, 3, 5,
+      "insert into business.t select * from business.u");
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_BEGIN, 4, 5,
+      "select * from business.t where x in (select ts from u)");
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_BEGIN, 5, 5,
+      "select * from business.t t1 join business.u t2 on t1.ts = t2.ts");
+
+  ASSERT_EQ(run(), 0);
+  /* Calls 2 and 4 still read/write an unqualified table on the skipped default db. */
+  expectKept({1, 1, 3, 5});
+  EXPECT_EQ(session.skippedDbCalls, 2);
+  EXPECT_EQ(session.skippedDbEvents, 2);
+}
+
+TEST_F(ReplaySkipDbFilterTest, ValidatedUseDoesNotChangeDefaultDatabase) {
+  add(WLR_API_CONNECT, WLR_PHASE_BEGIN, 1, 0, nullptr, "business");
+  add(WLR_API_CONNECT, WLR_PHASE_RETURN, 1, 5);
+  add(WLR_API_VALIDATE_SQL, WLR_PHASE_BEGIN, 2, 5, "use log");
+  add(WLR_API_VALIDATE_SQL, WLR_PHASE_RETURN, 2, 5);
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_BEGIN, 3, 5, "insert into t values(1)");
+
+  ASSERT_EQ(run(), 0);
+  /* validate_sql("use log") does not execute the USE; conn 5 stays on business. */
+  expectKept({1, 1, 3});
+  EXPECT_EQ(session.skippedDbCalls, 1);
+  EXPECT_EQ(session.skippedDbEvents, 2);
+}
+
+TEST_F(ReplaySkipDbFilterTest, KeepsQualifierNamedLikeSkippedDb) {
+  add(WLR_API_CONNECT, WLR_PHASE_BEGIN, 1, 0, nullptr, "log");
+  add(WLR_API_CONNECT, WLR_PHASE_RETURN, 1, 5);
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_BEGIN, 2, 5,
+      "select log.ts from business.t as log");
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_BEGIN, 3, 5,
+      "select log.ts from business.log as log");
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_BEGIN, 4, 5, "select * from log.t");
+  add(WLR_API_QUERY_A_WITH_REQID, WLR_PHASE_BEGIN, 5, 5,
+      "insert into business.t using log.s tags(1) values(1)");
+
+  ASSERT_EQ(run(), 0);
+  /* Calls 2/3 only use "log" as a table/column qualifier; 4/5 really target log. */
+  expectKept({1, 1, 2, 3});
+  EXPECT_EQ(session.skippedDbCalls, 2);
+  EXPECT_EQ(session.skippedDbEvents, 2);
 }

@@ -58,6 +58,8 @@ static void replayPrintUsage(void) {
       "                     [--allow-async-overlap]\n"
       "                     [--start-time <iso|epoch|now>] [--repeat <n>]\n"
       "                     [--drop-unchanged] [--drop-tolerance <abs>]\n"
+      "                     [--skip-db <db>]... [--no-follow-clock]\n"
+      "                     [--max-events <n>]\n"
       "\n"
       "Notes:\n"
       "  --input accepts a session directory or a single .wlr segment.\n"
@@ -92,6 +94,26 @@ static void replayPrintUsage(void) {
       "  call on the recorded thread, in recorded begin order. The overlap itself is\n"
       "  NOT reproduced: async APIs are reissued synchronously, so each call finishes\n"
       "  before the next begins. Without the flag such a session is refused.\n"
+      "  --skip-db <db> drops every call that targets <db>: a table reference naming\n"
+      "  it as db.table or `db`.`table`, a USE db / select_db call, the fetch, free_result\n"
+      "  and STMT calls that belong to a dropped call, and SQL statements that rely\n"
+      "  on a connection whose recorded default database is skipped (statements\n"
+      "  whose tables are all qualified with another database are kept; a failed\n"
+      "  USE/select_db leaves the default database unchanged). The skipped\n"
+      "  list always contains log: a recording carries the monitoring clients' own\n"
+      "  writes, and replaying them only mixes another instance's log rows into the\n"
+      "  target. Repeat the option to add more databases; --skip-db none replays\n"
+      "  everything. Calls dropped this way are counted at load and never reach the\n"
+      "  round loop.\n"
+      "  --no-follow-clock keeps rounds back-to-back. By default, with --start-time\n"
+      "  now, a round that would start ahead of the local clock waits for it first,\n"
+      "  so the timeline does not drift further ahead from one round to the next.\n"
+      "  Within a round --time-scale still releases timestamps ahead of the clock.\n"
+      "  --max-events N loads up to N events instead of the default 20000000. The\n"
+      "  cap is a memory budget, not a coverage guarantee: the event array costs a\n"
+      "  few hundred bytes per event and every segment file is also held in memory\n"
+      "  whole, so raise it only as far as the host can hold. Exceeding the cap\n"
+      "  prints a WARNING, stops loading, and replays the prefix that was loaded.\n"
       "  A session with a real event gap is refused unless --allow-incomplete is\n"
       "  given. A session that merely has unfinished calls is NOT such a case: a\n"
       "  BEGIN without an END is how a hung call is recorded, and it replays normally.\n"
@@ -119,6 +141,9 @@ typedef enum {
   REPLAY_OPT_START_TIME,
   REPLAY_OPT_DROP_UNCHANGED,
   REPLAY_OPT_DROP_TOLERANCE,
+  REPLAY_OPT_SKIP_DB,
+  REPLAY_OPT_NO_FOLLOW_CLOCK,
+  REPLAY_OPT_MAX_EVENTS,
 } EReplayOptionId;
 
 typedef struct {
@@ -146,6 +171,9 @@ static const SReplayOptionSpec kReplayOptionSpecs[] = {
     {"--start-time", REPLAY_OPT_START_TIME, true, true},
     {"--drop-unchanged", REPLAY_OPT_DROP_UNCHANGED, false, true},
     {"--drop-tolerance", REPLAY_OPT_DROP_TOLERANCE, true, true},
+    {"--skip-db", REPLAY_OPT_SKIP_DB, true, false},
+    {"--no-follow-clock", REPLAY_OPT_NO_FOLLOW_CLOCK, false, true},
+    {"--max-events", REPLAY_OPT_MAX_EVENTS, true, false},
 };
 
 static const SReplayOptionSpec *replayFindOptionSpec(const char *name) {
@@ -488,6 +516,36 @@ static int32_t replayParseArgs(int argc, char **argv, SReplayOpts *opts) {
         opts->dropTolerance = tol;
         break;
       }
+      case REPLAY_OPT_SKIP_DB: {
+        if (value == NULL || value[0] == '\0') {
+          (void)fprintf(stderr, "--skip-db needs a database name (use 'none' to skip nothing)\n");
+          return REPLAY_EXIT_INPUT;
+        }
+        if (opts->skipDbCount >= REPLAY_MAX_SKIP_DBS) {
+          (void)fprintf(stderr, "too many --skip-db values (at most %d)\n", REPLAY_MAX_SKIP_DBS);
+          return REPLAY_EXIT_INPUT;
+        }
+        opts->skipDbs[opts->skipDbCount++] = value;
+        break;
+      }
+      case REPLAY_OPT_NO_FOLLOW_CLOCK:
+        opts->noFollowClock = true;
+        break;
+      case REPLAY_OPT_MAX_EVENTS: {
+        /* A raised cap only buys coverage with memory, so the value is a
+         * positive count bounded by the ceiling rather than an open-ended int. */
+        int32_t maxEvents = 0;
+        if (!replayIsUnsignedDecimalSyntax(value) ||
+            taosStr2int32(value, &maxEvents) != 0 || maxEvents <= 0 ||
+            maxEvents > REPLAY_MAX_EVENTS_CEILING) {
+          (void)fprintf(stderr,
+                        "invalid --max-events '%s': expected 1..%d events (default %d)\n",
+                        value, REPLAY_MAX_EVENTS_CEILING, REPLAY_MAX_EVENTS);
+          return REPLAY_EXIT_INPUT;
+        }
+        opts->maxEvents = maxEvents;
+        break;
+      }
     }
   }
 
@@ -564,6 +622,48 @@ static int32_t replayParseArgs(int argc, char **argv, SReplayOpts *opts) {
   return REPLAY_EXIT_OK;
 }
 
+
+/* Startup banner. A replay that runs for a long time should say up front what it
+ * loaded and where it is about to write. It is also the only place the input
+ * paths appear, which matters when an operator passes several directories or
+ * re-runs a script days later. */
+static void replayPrintStartup(const SReplayOpts *opts, const SReplaySession *session) {
+  int32_t i;
+  for (i = 0; i < opts->inputCount; ++i) {
+    (void)printf("replay: input %d/%d: %s\n", i + 1, opts->inputCount, opts->inputs[i]);
+  }
+
+  int32_t calls = 0;
+  for (i = 0; i < session->eventCount; ++i) {
+    if (session->events[i].phase == WLR_PHASE_BEGIN) ++calls;
+  }
+  /* monoNs is nanoseconds; events with an unknown clock carry INT64_MAX and
+   * sort to the end, so trim them the same way the inspect summary does. */
+  int64_t spanNs = 0;
+  int32_t first = 0;
+  int32_t last = session->eventCount - 1;
+  while (first <= last && session->events[first].monoNs == INT64_MAX) ++first;
+  while (last >= first && session->events[last].monoNs == INT64_MAX) --last;
+  if (first < last) spanNs = session->events[last].monoNs - session->events[first].monoNs;
+  int64_t spanSec = spanNs / 1000000000;
+  (void)printf("replay: loaded %d event(s) from %d segment(s): %d call(s), span %" PRId64
+               "m%02" PRId64 "s\n",
+               session->eventCount, session->bufferCount, calls, spanSec / 60, spanSec % 60);
+
+  if (opts->targetHost != NULL) {
+    (void)printf("replay: target %s:%u", opts->targetHost,
+                 opts->targetPort != 0 ? opts->targetPort : 6030);
+  } else if (opts->endpointMapCount > 0) {
+    (void)printf("replay: target via %d endpoint map(s)", opts->endpointMapCount);
+  } else {
+    (void)printf("replay: target as recorded");
+  }
+  (void)printf(", %d credential(s), time scale %g, unfinished timeout %d s\n",
+               opts->credCount, opts->timeScale > 0 ? opts->timeScale : 1.0,
+               opts->unfinishedTimeoutSec);
+  (void)fflush(stdout);
+}
+
 int main(int argc, char **argv) {
   SReplayOpts   opts;
   SReplaySession session;
@@ -586,6 +686,9 @@ int main(int argc, char **argv) {
   taosResolveCRC();
 
   memset(&session, 0, sizeof(session));
+  (void)printf("replay: loading %d input path(s)...\n", opts.inputCount);
+  (void)fflush(stdout);
+  int64_t loadStartNs = taosGetMonoTimestampNs();
   code = replayLoadInputs(&opts, &session);
   if (code != REPLAY_EXIT_OK) {
     replayFreeSession(&session);
@@ -605,6 +708,13 @@ int main(int argc, char **argv) {
     replayFreeSession(&session);
     if (code != REPLAY_EXIT_OK) return code;
     return complete ? REPLAY_EXIT_OK : REPLAY_EXIT_PARTIAL;
+  }
+
+  {
+    int64_t loadMs = (taosGetMonoTimestampNs() - loadStartNs) / 1000000;
+    (void)printf("replay: load finished in %" PRId64 ".%03" PRId64 " s\n", loadMs / 1000,
+                 loadMs % 1000);
+    replayPrintStartup(&opts, &session);
   }
 
   /*
@@ -669,12 +779,72 @@ int main(int argc, char **argv) {
     code = REPLAY_EXIT_OK;
 
     for (int32_t round = 0; round < rounds; ++round) {
+      /*
+       * Keep repeated rounds from drifting ahead of the local clock.
+       *
+       * Every round advances the write timeline by the recorded span, which is
+       * shorter than the wall time a round takes once --time-scale > 1. Left
+       * unchecked, a run that repeats for a few days ends up an hour ahead of
+       * real time. Waiting until the clock reaches each round's planned start
+       * stops that drift from accumulating; the in-round timeline still follows
+       * --time-scale, so a compressed round can run ahead by up to its recorded
+       * span. When the start anchor is "now" the anchor is ours to interpret,
+       * so waiting is allowed. An explicit --start-time is left alone: the
+       * operator asked for that instant, and waiting would turn
+       * `--start-time 2030-01-01` into a hang.
+       */
+      if (round > 0 && opts.startTimeIsNow && !opts.noFollowClock) {
+        int64_t waitUs =
+            replayWallClockWaitUs(opts.startTimeUs, cycleUs, round, taosGetTimestampUs());
+        if (waitUs > 0) {
+          if (waitUs >= 1000000) {
+            (void)printf("replay: round %d/%d would start %" PRId64
+                         " s ahead of the local clock; waiting (Ctrl+C stops the run)\n",
+                         round + 1, rounds, waitUs / 1000000);
+            (void)fflush(stdout);
+          }
+          /*
+           * Sleep one second at a time rather than in one long taosUsleep: the
+           * process stays responsive to Ctrl+C, and a long alignment wait keeps
+           * telling the operator it is still alive.
+           */
+          int64_t remainingUs = waitUs;
+          int64_t nextReportUs = 30 * INT64_C(1000000);
+          while (remainingUs > 0) {
+            int64_t sliceUs = remainingUs > INT64_C(1000000) ? INT64_C(1000000) : remainingUs;
+            taosUsleep((int32_t)sliceUs);
+            remainingUs -= sliceUs;
+            if (waitUs >= INT64_C(2000000) && remainingUs > 0 &&
+                waitUs - remainingUs >= nextReportUs) {
+              (void)printf("replay: waiting for the local clock: %" PRId64 " s remaining\n",
+                           (remainingUs + 999999) / 1000000);
+              (void)fflush(stdout);
+              nextReportUs += 30 * INT64_C(1000000);
+            }
+          }
+        }
+      }
       SReplayOpts roundOpts = opts;
       roundOpts.timeShiftUs = opts.haveStartTime
                                   ? replayRoundShiftUs(opts.startTimeUs, dataMinUs, spanUs, round)
                                   : 0;
 
       char *roundDir = NULL;
+      {
+        char    first[40];
+        char    last[40];
+        int64_t roundFirst = opts.haveStartTime ? opts.startTimeUs + (int64_t)round * cycleUs : 0;
+        bool    haveFirst = opts.haveStartTime && replayFormatLocalTime(roundFirst, first, sizeof(first));
+        bool    haveLast =
+            opts.haveStartTime && replayFormatLocalTime(roundFirst + spanUs, last, sizeof(last));
+        if (haveFirst) {
+          (void)printf("replay: round %d/%d starting: writes %s%s%s\n", round + 1, rounds, first,
+                       haveLast ? " .. " : "", haveLast ? last : "");
+        } else {
+          (void)printf("replay: round %d/%d starting: recorded timestamps\n", round + 1, rounds);
+        }
+        (void)fflush(stdout);
+      }
       if (rounds > 1) {
         const char *base = (opts.reportDir != NULL) ? opts.reportDir : "replay-report";
         size_t      need = strlen(base) + 32;
@@ -691,29 +861,15 @@ int main(int argc, char **argv) {
          * report" and the numbers are lost. An existing directory is fine.
          */
         (void)taosMulMkDir(roundDir);
-        if (opts.haveStartTime) {
-          char first[40];
-          char last[40];
-          int64_t roundFirst = opts.startTimeUs + (int64_t)round * cycleUs;
-          bool haveFirst = replayFormatLocalTime(roundFirst, first, sizeof(first));
-          bool haveLast = replayFormatLocalTime(roundFirst + spanUs, last, sizeof(last));
-          (void)printf("replay: round %d/%d, writes %s%s%s\n", round + 1, rounds, haveFirst ? first : "?",
-                       haveLast ? " .. " : "", haveLast ? last : "");
-        } else {
-          (void)printf("replay: round %d/%d, recorded timestamps\n", round + 1, rounds);
-        }
-      } else if (roundOpts.timeShiftUs != 0) {
-        /* A single rebased round is worth announcing: where the data lands is the whole
-         * point of --start-time. */
-        char first[40];
-        char last[40];
-        bool haveFirst = replayFormatLocalTime(opts.startTimeUs, first, sizeof(first));
-        bool haveLast = replayFormatLocalTime(opts.startTimeUs + spanUs, last, sizeof(last));
-        (void)printf("replay: writes %s%s%s\n", haveFirst ? first : "?", haveLast ? " .. " : "",
-                     haveLast ? last : "");
       }
+      int64_t roundStartNs = taosGetMonoTimestampNs();
       int32_t roundCode = replayExecute(&roundOpts, &session);
+      int64_t roundMs = (taosGetMonoTimestampNs() - roundStartNs) / 1000000;
       taosMemoryFree(roundDir);
+      (void)printf("replay: round %d/%d finished in %" PRId64 ".%01" PRId64
+                   " s (exit code %d)\n",
+                   round + 1, rounds, roundMs / 1000, (roundMs % 1000) / 100, roundCode);
+      (void)fflush(stdout);
       if (roundCode == REPLAY_EXIT_OK) continue;
       /*
        * A round that finished with API errors or skipped calls (PARTIAL) is still a
