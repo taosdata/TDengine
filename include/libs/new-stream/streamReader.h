@@ -236,6 +236,9 @@ typedef struct StreamTableListInfo {
   int64_t          version;
 } StreamTableListInfo;
 
+struct SStreamSharedTriggerPlan;
+struct SStreamSharedCalcPlan;
+
 typedef struct SStreamTriggerReaderInfo {
   void*        pTask;
   int32_t      order;
@@ -253,6 +256,7 @@ typedef struct SStreamTriggerReaderInfo {
   SNode*       pTagCond;
   SNode*       pTagIndexCond;
   SNode*       pConditions;
+  SNode*       pFilterConditions;  // owned clone used by filterInit when pSharedPlan != NULL
   SNodeList*   partitionCols;
   SNodeList*   pRollupTagCols;  // SNodeList<SColumnNode>; NULL = not rollup
   uint64_t     rollupRegistrationGeneration;      // reader lock protects path publication and recheck retirement
@@ -281,6 +285,7 @@ typedef struct SStreamTriggerReaderInfo {
   uint64_t     walMetaRspCacheRound;
   SSubplan*    triggerAst;
   SSubplan*    calcAst;
+  struct SStreamSharedTriggerPlan* pSharedPlan;  // dnode-level immutable plan bundle; ASTs above are borrowed when set
   int8_t       physicalWalCells;
   int8_t       timeAlignPrecision;   // virtual table precision + 1, zero for a legacy binding
   SSDataBlock* extendedWalBlock[2];  // immutable layouts with physical aliases before the version column
@@ -331,8 +336,19 @@ typedef struct SStreamTriggerReaderInfo {
   StreamTableListInfo        vSetTableList;
 
   SStreamVTableInfoCache *vtbCache;
+  int64_t      idleWalMetaSinceUs;
+  SRWLatch     walMetaBlockLock;
 
 } SStreamTriggerReaderInfo;
+
+// The caller owns the buffer and no longer needs its current contents.
+size_t  stDiscardUnusedBufferPages(void* ptr, size_t size);
+// Discards full pages in [ptr, ptr + size) via madvise(MADV_DONTNEED) on Linux.
+// Returns true iff every madvise call succeeded (or no full page exists / unsupported platform).
+// Optional pResidentBytes, when non-NULL, is always overwritten with the best-effort count of
+// resident bytes successfully discarded (mincore failure yields 0 while still returning true;
+// partial madvise failure may return false with a positive count). Passing NULL skips mincore.
+bool    stDiscardUnusedBufferPagesEx(void* ptr, size_t size, size_t* pResidentBytes);
 
 bool    stReaderTaskGetShallowMemoryEstimate(const SStreamReaderTask *pTask, int64_t *pBytes);
 
@@ -367,9 +383,10 @@ typedef struct SStreamTriggerReaderCalcInfo {
   void*       pTask;
   void*       pFilterInfo;
   void*       tsConditions;
-  SSubplan*    calcAst;
+  SSubplan*    calcAst;                       // owned; lazily created from calcScanPlan
   STargetNode* pTargetNodeTs;
-  char*       calcScanPlan;
+  char*       calcScanPlan;                   // refcounted serialized plan text (pCalcPlanOwner)
+  struct SStreamReaderCalcPlan* pCalcPlanOwner;
   bool        hasPlaceHolder;
   bool                   readerGroupRequested;
   bool                   readerGroupAccepted;
@@ -383,6 +400,8 @@ typedef struct SStreamTriggerReaderCalcInfo {
   SStreamRuntimeFuncInfo tmpRtFuncInfo;
 } SStreamTriggerReaderCalcInfo;
 
+// Requires exclusive ownership of the calculation slot (fetchInProgress).
+int32_t stReaderEnsureCalcAst(SStreamTriggerReaderCalcInfo* pInfo);
 void    stReaderCaptureFetchState(SStreamReaderFetchState* pState, const SResFetchReq* pReq, int32_t actualNodeId);
 int32_t stReaderCheckFetchContinuation(const SStreamTriggerReaderCalcInfo* pCalc, const SResFetchReq* pReq,
                                        int32_t actualNodeId);
@@ -414,6 +433,7 @@ typedef struct {
   int32_t     order;
   void*       schemas;
   bool        isSchema;
+  bool        cacheSttStatis;
   STimeWindow twindows;
   int64_t     suid;
   int64_t     ver;

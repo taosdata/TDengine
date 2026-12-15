@@ -1,12 +1,12 @@
 import Link from '@docusaurus/Link';
 
-## 14. AVEVA Historian read parameters {#aveva-historian-读取参数}
+## 14. AVEVA Historian read parameters {#aveva-historian-read-parameters}
 
 The following 16 named query keys include an encryption alias and an internally reserved task identifier. They do not represent 16 independent features and are not standalone CLI options. Shared advanced, mapping, and target write parameters are outside this table's scope. For the complete procedure and UI initial values, see [AVEVA Historian](../03-data-ingestion/06-industrial/04-aveva.md).
 
 The address structure is `historian://USER:PASSWORD@host:1433`, with driver alias `avevaHistorian`. Host, username, and password are required. Only the first address is used, the default port is `1433`, and the source database is fixed to `Runtime`. Shell-quote the complete DSN. Reserved characters, such as those in passwords and plus signs in date offsets, still require URL encoding. This table is not a CLI tutorial for independent migration or recovery outside a task context.
 
-### 14.1 Connection and security {#连接与安全}
+### 14.1 Connection and security {#connection-and-security}
 
 | Parameter and type | When unset and units | Required and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -16,7 +16,7 @@ The address structure is `historian://USER:PASSWORD@host:1433`, with driver alia
 | <Link id="historian-source-reconnect-times" /> `reconnect_times`<br />Nonnegative integer | 10; explicit 0 is raised to 1<br />Unit: attempts per reconnect sequence | No; production query failure triggers reconnection | The first attempt is immediate; subsequent attempts wait reconnect_interval beforehand. Initial connections, connectivity checks, and sampling do not use this reconnect loop. This is not a task-wide failure budget and does not guarantee automatic recovery from data conversion errors. |
 | <Link id="historian-source-reconnect-interval" /> `reconnect_interval`<br />64-bit unsigned integer | 5; explicit 0 is raised to 1<br />Unit: seconds | No; before the second and subsequent attempts in one reconnect sequence | Not a wait before the initial connection or a source query polling interval. Check the interrupted range after successful reconnection. A recovered connection does not establish historical backfill or absence of duplicates. |
 
-### 14.2 Collection and windows {#采集与窗口}
+### 14.2 Collection and windows {#collection-and-windows}
 
 | Parameter and type | When unset and units | Required and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -31,13 +31,13 @@ The address structure is `historian://USER:PASSWORD@host:1433`, with driver alia
 | <Link id="historian-source-tolerance" /> `tolerance`<br />Nonnegative duration | 0ms<br />Unit: explicit duration; bare numbers are seconds, not UI milliseconds | Set according to source lateness; delays the read upper bound during continuous History | Each round's upper bound is current time minus this value. The next round continues from the preceding upper bound without rescanning completed windows. Records stored after the tolerance duration may be missed; whether they are read also depends on actual query timing. Records stored later within completed windows are not automatically rescanned. Live and pre-start historical backfill do not receive the same lateness compensation. Prefer 500ms or 5s; tolerance=500 is not 500 milliseconds. |
 | <Link id="historian-source-sample-data-limit" /> `sample_data_limit`<br />Integer greater than 0 | 3<br />Unit: sampling TOP N limit | No; retrieves samples from the server | First selects at most N tags, then at most N data records. It does not guarantee N rows for each tag or define result ordering. If no tags match, sampling falls back to other non-Sys tags. A nonempty sample does not prove the original tag condition matched; production collection still fails on zero matches. Confirm tag existence first and stop immediately if sample identifiers differ. Do not build a model or start from them. This value does not cap production total reads, query cost, or speed. Do not directly apply same-named relational database parameters. |
 
-### 14.3 Internally reserved {#内部保留}
+### 14.3 Internally reserved {#internally-reserved}
 
 | Parameter and type | When unset and units | Required and effective conditions | Usage |
 | --- | --- | --- | --- |
 | <Link id="historian-source-taskid" /> `taskId`<br />Optional 64-bit signed integer | Unset; invalid values warn and are treated as unset<br />Unit: none | Users must not set it themselves; configuration parses, but production execution overrides it from service task context | Listed for identifying configurations, not a public checkpoint override interface. Setting it manually does not give standalone CLI commands a service task's recovery identity or guarantee durable migration/real-time progress. Recover with the original service task and verify the interruption window. |
 
-### 14.4 Security and verification {#安全与验收}
+### 14.4 Security and verification {#security-and-verification}
 
 Even with `encryption=Required`, this entry point does not verify server certificate identity. There are no `trust_cert` or `trust_cert_ca` query keys that can be copied directly from the SQL Server entry point. Unknown encryption names fall back to Off. Successful connection does not establish identity verification or security-policy compliance. If strict identity verification is required, confirm a delivery solution with technical support first; do not add same-named settings yourself.
 

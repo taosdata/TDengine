@@ -28,7 +28,7 @@ Navigation: taosExplorer → Data In → Create New Task → Kafka. Create datab
 
 Data flows from Kafka → taosX → TDengine. When an Agent is used, the selected taosX-Agent reads Kafka. Browser access to the Broker does not mean the collection host can access it. Publishing TDengine data to Kafka is a separate task; see [Publish to Kafka](../../05-publishing-and-export/02-kafka-publishing.md).
 
-## 1. Prerequisites {#前置条件}
+## 1. Prerequisites {#prerequisites}
 
 | Check | Preparation | Passing condition |
 | --- | --- | --- |
@@ -50,13 +50,13 @@ For common port directions and checks, see [Installation and pre-deployment chec
 
 <!-- autocorrect-disable -->
 
-### 1.1 Prepare a test Kafka environment with Docker (optional) {#用-docker-准备测试-kafka可选}
+### 1.1 Prepare a test Kafka environment with Docker (optional) {#prepare-a-test-kafka-environment-with-docker-optional}
 
 <!-- autocorrect-enable -->
 
 <KafkaTestEnvironment />
 
-### 1.2 Prepare the target database and supertable {#准备目标库和超级表}
+### 1.2 Prepare the target database and supertable {#prepare-the-target-database-and-supertable}
 
 <KafkaTargetPreparation />
 
@@ -66,9 +66,9 @@ The following steps use `taosx_quickstart` for both the topic and database. If u
 
 :::
 
-## 2. Create a task and complete minimal ingestion {#创建任务并完成最小接入}
+## 2. Create a task and complete minimal ingestion {#create-a-task-and-complete-minimal-ingestion}
 
-### 2.1 Add a data source {#新增数据源}
+### 2.1 Add a data source {#add-a-data-source}
 
 On the **Data In** page, click **Create New Task**.
 
@@ -78,15 +78,15 @@ Enter `quickstart_kafka` as the name, select **Kafka** as the type, and select `
 
 ![Completed Kafka task configuration for quickstart_kafka and target database taosx_quickstart](../../assets/kafka-basic-v34312.webp)
 
-### 2.2 Connect to Kafka {#连接-kafka}
+### 2.2 Connect to Kafka {#connect-to-kafka}
 
-Enter the host and port in the **bootstrap-server** field as `主机:端口`. If taosX and the Docker environment above run on the same host, enter `localhost:19092`. Separate multiple Brokers with commas, for example `broker1:9092,broker2:9092`; they must belong to the same cluster. Do not enter a full DSN in this field.
+Enter the host and port in the **bootstrap-server** field as `host:port`. If taosX and the Docker environment above run on the same host, enter `localhost:19092`. Separate multiple Brokers with commas, for example `broker1:9092,broker2:9092`; they must belong to the same cluster. Do not enter a full DSN in this field.
 
 ![bootstrap-server configuration and connectivity result for Kafka task quickstart_kafka](../../assets/kafka-connection-verified-v34312.webp)
 
-The isolated Docker environment does not enable SASL/SSL. For an existing Kafka deployment, follow [Authentication and certificates](#认证与证书). Do not disable production authentication to copy this exercise.
+The isolated Docker environment does not enable SASL/SSL. For an existing Kafka deployment, follow [Authentication and certificates](#authentication-and-certificates). Do not disable production authentication to copy this exercise.
 
-### 2.3 Configure collection {#配置采集}
+### 2.3 Configure collection {#configure-collection}
 
 1. Enter `taosx_quickstart` as the topic and a recognizable client ID, such as `quickstart_client_01`.
 2. Enter a new dedicated consumer group ID, such as `quickstart_kafka_01`. Explicitly entered Client IDs and group names are saved unchanged. Automatically generated initial client suggestions can be edited; this entry point has no switch to append the task ID. During troubleshooting, still check saved values rather than deriving the consumer group from the client ID.
@@ -97,7 +97,7 @@ The isolated Docker environment does not enable SASL/SSL. For an existing Kafka 
 
 <Link id="kafka-parse-map" />
 
-### 2.4 Parse and map the test message {#解析和映射测试消息}
+### 2.4 Parse and map the test message {#parse-and-map-the-test-message}
 
 Expand **Payload Transformation** and enter the following JSON in the message body field. Alternatively, upload a line-delimited JSON file as described in [Kafka file samples](../03-processing-and-modeling/01-samples-and-preview.md#kafka-sample-file), or click **Retrieve from Server** if the topic already contains an approved sample. Start with one sample to avoid mistaking the preview scope for the production consumption scope.
 
@@ -127,9 +127,9 @@ Check advanced options and error policies in section 3, then click **Submit**. R
 
 <KafkaFirstMessage />
 
-## 3. Check each setting before production use {#上线前逐项确认配置}
+## 3. Check each setting before production use {#check-each-setting-before-production-use}
 
-### 3.1 Authentication and certificates {#认证与证书}
+### 3.1 Authentication and certificates {#authentication-and-certificates}
 
 Obtain the mechanism, identity, and authorization scope from the Kafka administrator. SASL provides authentication, while TLS provides transport encryption. Using SASL does not mean the connection is encrypted.
 
@@ -163,7 +163,7 @@ First have the Kafka administrator verify that the same identity can consume the
 
 <Link id="gssapi-check" />
 
-#### 3.1.1 Check GSSAPI with an independent client {#用独立客户端核对-gssapi}
+#### 3.1.1 Check GSSAPI with an independent client {#check-gssapi-with-an-independent-client}
 
 This step separates Kafka/Kerberos environment issues from taosX configuration issues. Have the administrator prepare [kcat](https://github.com/edenhill/kcat) with GSSAPI support, a Kerberos client, a restricted-permission keytab, and a dedicated test topic and consumer group. Standard kcat packages may not have the same authentication capabilities. These commands are only for authorized testing, not experiments in production consumer groups. A successful kcat check does not prove ingestion by taosX.
 
@@ -232,7 +232,7 @@ The upload input, file paths in `taosx run`, and directories on remote hosts are
 
 <!-- autocorrect-disable -->
 
-### 3.2 Topics, clients, and consumer positions {#主题-客户端与消费位置}
+### 3.2 Topics, clients, and consumer positions {#topics-clients-and-consumer-positions}
 
 <!-- autocorrect-enable -->
 
@@ -251,7 +251,7 @@ The UI provides `Earliest` and `Latest` for Offset, not a time-based starting po
 
 The UI's initial Offset differs from the behavior of a direct DSN without `fallback_offset`. Explicitly specify the required position in a direct DSN too. Changing Offset does not reset Kafka's committed offsets. Do not delete production groups or rename groups for unapproved historical replay.
 
-### 3.2.1 Verification example for partition sharing across instances {#多实例分摊分区的验收示例}
+### 3.2.1 Verification example for partition sharing across instances {#verification-example-for-partition-sharing-across-instances}
 
 Assume a dedicated test topic has **12 partitions**, and the deployment plan requires three collection instances in the same dedicated consumer group, each with `read_concurrency=4`. The three instances create at most 12 reading consumers, and Kafka assigns partitions within the group. Client IDs can use different recognizable names; they do not participate in this sharing. Do not create three different consumer groups for “high availability”: each group may read the entire topic and produce duplicate writes to the target.
 
@@ -263,7 +263,7 @@ Assume a dedicated test topic has **12 partitions**, and the deployment plan req
 
 If the topic has only 2 partitions, setting read concurrency to 4 on each instance does not create 12 assignable partitions. `read_concurrency` only limits the reading instances created by this task; other consumers in the group still participate in assignment. Consumers in excess of the partition count may have no partitions. Record the actual topic partition count, full group name, assignment results, and stop time. Matching Client IDs, an increasing target row count, or normal task status do not replace this evidence.
 
-### 3.3 Multiple message structures {#多种消息结构}
+### 3.3 Multiple message structures {#multiple-message-structures}
 
 When a topic contains multiple structures, parse the message body first, then add a rule block for each structure:
 
@@ -278,7 +278,7 @@ The following image shows shared parsing and a single rule block in a new form, 
 
 For file input, see [Kafka file samples](../03-processing-and-modeling/01-samples-and-preview.md#kafka-sample-file); for JSON objects and arrays, see [Message parsing](../03-processing-and-modeling/02-parsing.md#parse); for splitting, see [Extraction and splitting](../03-processing-and-modeling/03-extract-filter-transform.md#extract-split); for filter conditions, see [Filter records](../03-processing-and-modeling/03-extract-filter-transform.md#filter); and for models and expressions, see [Target mapping](../03-processing-and-modeling/04-modeling-and-mapping.md#minimal-mapping).
 
-### 3.4 Advanced options and write-error policies {#高级选项与写入异常策略}
+### 3.4 Advanced options and write-error policies {#advanced-options-and-write-error-policies}
 
 Do not increase concurrency or batch size before the minimal path passes verification. Adjust read concurrency, batches, and write queues one setting at a time under the same load, following [Tuning and resource control](../../08-operations/05-tuning-and-resources.md). Do not apply other connectors' defaults to Kafka.
 
@@ -296,7 +296,7 @@ Check Kafka consumer positions separately from target error policies. Do not ass
 <Link id="缓存与归档的保留设置" />
 <Link id="保存后怎样验收" />
 
-## 4. Verification {#验收}
+## 4. Verification {#verification}
 
 Run in taosExplorer's Data Browser or the taos CLI:
 
@@ -321,7 +321,7 @@ Expect two rows with temperatures `23.5` and `24.5` in order, both with device t
 
 Small-scope production verification must also cover actual multiple partitions, every message structure, late data, and required authentication. Use the read-only commands in [Kafka consumer-group positions and Lag](../../08-operations/03-logs-and-performance.md#kafka-consumer-group) to view committed positions, log-end positions, and group members for each partition. If Lag keeps increasing, use logs and metrics to locate read, processing, or write backlogs. Lag reaching zero is insufficient; also confirm that all data is correctly stored.
 
-## 5. Troubleshooting {#故障排查}
+## 5. Troubleshooting {#troubleshooting}
 
 | Symptom | Check order and next step |
 | --- | --- |
@@ -334,7 +334,7 @@ Small-scope production verification must also cover actual multiple partitions, 
 
 For other task, write, and runtime issues, see [Troubleshooting by symptom](../../08-operations/06-troubleshooting.md).
 
-## 6. Stop and recover {#停止与恢复}
+## 6. Stop and recover {#stop-and-recover}
 
 Stop the original task in the list and record the actual consumer group, topics, target tables, last verification time, and partition positions. Preserve the original task configuration during maintenance, and ensure messages remain within Kafka retention. Do not substitute copying tasks, changing groups, or deleting caches for recovery.
 
@@ -346,7 +346,7 @@ The following image shows query results after collection resumes and reads the t
 
 <Link id="kafka-boundaries" />
 
-## 7. Limitations {#限制}
+## 7. Limitations {#limitations}
 
 Confirm the following constraints before configuring and maintaining tasks. Accepted configuration, successful previews, or a running task cannot replace target-data verification.
 
@@ -357,7 +357,7 @@ Confirm the following constraints before configuring and maintaining tasks. Acce
 | Retrieve and preview samples | The UI's initial sample row limit is `5`, with a maximum of `100`. This is not a limit on production task consumption. Server retrieval, manual input, and file upload are for configuration and preview only. Preview does not write to the target database or replace production consumption verification. |
 | Add rules or samples | Limits apply to serialized configuration bytes, not a fixed number of rules. Task parsing configuration is limited to `960 KiB` (`983040` bytes), including samples and preview settings saved by the UI. Derived job configuration has a separate total limit of `1 MiB` (`1048576` bytes). At the limit, reduce unnecessary samples and duplicate configuration. If splitting tasks, recheck consumer groups and read scopes to avoid unintended message sharing or duplicate writes. |
 | Increase read concurrency | Positive `read_concurrency` does not exceed the total partition count of subscribed topics. With `0` or omission, the collector determines it from the total partition count. Increasing it cannot give one partition multiple parallel reading instances. Write concurrency is separate. |
-| Use Offset and consumer groups | The current UI offers only `Earliest` and `Latest`, with no `ByTime` control. Changing the fallback position does not reset existing group offsets. Consumers in the same group participate in partition assignment. See [Topics, clients, and consumer positions](#主题-客户端与消费位置). |
+| Use Offset and consumer groups | The current UI offers only `Earliest` and `Latest`, with no `ByTime` control. Changing the fallback position does not reset existing group offsets. Consumers in the same group participate in partition assignment. See [Topics, clients, and consumer positions](#topics-clients-and-consumer-positions). |
 | Determine whether consumption has caught up | Positions are automatically committed every `5000 ms` by default; actual configuration can override the interval. If the target briefly contains records while committed positions have not advanced, wait for commit and recheck. Even at zero Lag, verify target tables, timestamps, and values. Do not assume archived or discarded messages are automatically replayed. |
 | Configure authentication | The current UI lists `PLAIN`, `SCRAM-SHA-256`, and `GSSAPI`. Acceptance of a mechanism string in a direct DSN does not mean the UI offers it. GSSAPI initialization executes commands through `bash -c` in the actual reading environment. Confirm that the running identity can use the required bash, Kerberos client, and files. For TLS endpoint-verification and private-key-passphrase implementation limits, see [Connector parameters](../../09-reference/03-dsn-and-parameters.md#kafka-read-options). An unauthenticated exercise does not replace authentication verification. |
 

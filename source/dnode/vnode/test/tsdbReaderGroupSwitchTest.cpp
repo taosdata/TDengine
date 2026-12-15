@@ -2422,6 +2422,68 @@ TEST_F(TsdbSttStatsTest, SttStatsRetainedAcrossCacheMissAndHit) {
   EXPECT_EQ(2, taosArrayGetSize(sttIter()->pBlockLoadInfo->info.pUid));
 }
 
+// ---------------------------------------------------------------------------
+// Regression test for the STT statis-cache fileset-layout invalidation fix
+// (defect: stream fill_history reader hit a stale cache after a concurrent
+// STT merge rewrote the fileset's level/file layout; initSttBlockReader
+// returned TSDB_CODE_INVALID_PARA and mnode stopped the whole stream).
+//
+// This drives the P1 defense-in-depth path specifically: it simulates a
+// layout change that is *not* accompanied by a version bump (i.e. the
+// scenario where the P0 lastEdit-based invalidation is somehow bypassed or
+// forgotten by some future edit path), to prove the cache falls back to
+// disk instead of indexing a stale snapshot out of bounds.
+// ---------------------------------------------------------------------------
+TEST_F(TsdbSttStatsTest, SttStatsCacheRejectsLayoutChangeDespiteUnchangedVersion) {
+  prepare(false);
+  observe();
+
+  // First open: populates the global statis cache for this (suid, vgId, fid)
+  // with a one-level layout snapshot.
+  ASSERT_EQ(0, openMerge(7, {9, 20}, false, true));
+  EXPECT_EQ(25, rows());
+  EXPECT_EQ(2, taosArrayGetSize(sttIter()->pBlockLoadInfo->info.pUid));
+  const int loadsAfterFirstOpen = sttStatistics;
+  ASSERT_GT(loadsAfterFirstOpen, 0);
+
+  auto* fset = static_cast<STFileSet*>(files_.data[0]);
+  ASSERT_EQ(1, TARRAY2_SIZE(fset->lvlArr));
+  const int64_t lastEditBeforeTamper = fset->lastEdit;
+
+  // Simulate a fileset layout change that bypasses edit_fs() entirely -- the
+  // real bug this test guards against is any such path (today, or a future
+  // one) failing to bump lastEdit. Reuse the same on-disk STT file object
+  // (ref-counted, no new file needed) but place it in a second level, which
+  // changes the layout shape the cache snapshot recorded (1 level -> 2
+  // levels) while leaving lastEdit untouched.
+  SSttLvl* extraLvl = static_cast<SSttLvl*>(taosMemoryCalloc(1, sizeof(SSttLvl)));
+  ASSERT_NE(nullptr, extraLvl);
+  extraLvl->level = 1;
+  TARRAY2_INIT(extraLvl->fobjArr);
+  STFileObj* sharedFobj = fset->lvlArr->data[0]->fobjArr->data[0];
+  ASSERT_EQ(0, tsdbTFileObjRef(sharedFobj));
+  ASSERT_EQ(0, TARRAY2_APPEND(extraLvl->fobjArr, sharedFobj));
+  ASSERT_EQ(0, TARRAY2_APPEND(fset->lvlArr, extraLvl));
+
+  ASSERT_EQ(2, TARRAY2_SIZE(fset->lvlArr));
+  EXPECT_EQ(lastEditBeforeTamper, fset->lastEdit)
+      << "sanity check: the tamper above must not go through edit_fs(), "
+         "otherwise this test is not exercising the P1 defense-in-depth path";
+
+  // Re-reading the same table must NOT reuse the stale one-level cache entry
+  // by indexing it with the new two-level layout (which is exactly the bug:
+  // level 1 doesn't exist in the cached snapshot, so an unguarded lookup
+  // would go out of bounds). It must fall back to loading from disk instead
+  // of returning an error.
+  releaseIters();
+  int32_t code = openMerge(7, {9, 20}, false, true);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, code);
+  EXPECT_EQ(25, rows());
+  EXPECT_GT(sttStatistics, loadsAfterFirstOpen)
+      << "a layout mismatch must be treated as a cache miss (reload from disk), "
+         "not as a hit on the stale snapshot";
+}
+
 TEST_F(TsdbSttStatsTest, SttUnknownStatsFallBackToData) {
   prepare(false);
   observe();

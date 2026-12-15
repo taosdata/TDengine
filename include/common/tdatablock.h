@@ -343,6 +343,30 @@ int32_t blockDataFromBufWithCapacity(SSDataBlock* pBlock, const char* buf, size_
 // consistent bounded parse exists).
 int32_t blockDataFromBufBounded(SSDataBlock* pBlock, const char* buf,
                                 int32_t bufSize);
+// Bounded variant for a block image that occupies the leading bytes of a
+// fixed-size page (external sort/group spill pages). blockDataToBuf only fills
+// the head of a page and the image length is not stored in the page, so the
+// image normally ends before pageSize; trailing slack is therefore accepted.
+// Every field is read once, range checked against pageSize and only then used,
+// so a corrupt or torn image is rejected with TSDB_CODE_FILE_CORRUPTED instead
+// of driving an out-of-bounds memcpy. This is a format check on a content-stable
+// page; it does not make reading a page while another thread rewrites it safe
+// (see below).
+//
+// The caller must keep [buf, buf+pageSize) alive and its contents stable for the
+// whole call: the decoder reads the image once and does not tolerate a
+// concurrent writer. Freeing or recycling a spill page under a running decode is
+// a use-after-free (TD-7207665826); callers must serialize page lifetime against
+// decoding (e.g. by holding the task owner claim across the decode).
+//
+// Return codes: TSDB_CODE_INVALID_PARA for NULL pBlock/buf, pageSize <
+// sizeof(uint32_t) or pageSize > INT32_MAX; TSDB_CODE_FILE_CORRUPTED for a
+// corrupt/torn image; terrno on allocation failure. On a corrupt-image or
+// allocation failure pBlock->info.rows is 0 and the column buffers are
+// unspecified, so callers must not use the block and should propagate the
+// error.
+int32_t blockDataFromBufPage(SSDataBlock* pBlock, const char* buf,
+                             size_t pageSize);
 int32_t blockDataExtractBlock(SSDataBlock* pBlock, int32_t startIndex, int32_t rowCount, SSDataBlock** pResBlock);
 
 size_t blockDataGetSize(const SSDataBlock* pBlock);

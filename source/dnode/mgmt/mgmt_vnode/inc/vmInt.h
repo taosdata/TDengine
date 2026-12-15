@@ -111,14 +111,17 @@ typedef struct {
 
 // vmInt.c
 int32_t    vmGetPrimaryDisk(SVnodeMgmt *pMgmt, int32_t vgId);
-int32_t    vmAllocPrimaryDisk(SVnodeMgmt *pMgmt, int32_t vgId);
+bool       vmIsPrimaryDiskIdValid(int32_t diskPrimary, int32_t numOfDisks);
+int32_t    vmAllocAndReservePrimaryDisk(SVnodeMgmt *pMgmt, int32_t vgId, bool replaceFailed);
+// The caller that receives 0 owns the reservation and must clear it after creation finishes.
+int32_t    vmReserveVnodeCreation(SVnodeMgmt *pMgmt, int32_t vgId, int32_t diskId, bool replaceFailed);
 SVnodeObj *vmAcquireVnode(SVnodeMgmt *pMgmt, int32_t vgId);
 SVnodeObj *vmAcquireVnodeImpl(SVnodeMgmt *pMgmt, int32_t vgId, bool strict);
 void       vmReleaseVnode(SVnodeMgmt *pMgmt, SVnodeObj *pVnode);
 int32_t    vmOpenVnode(SVnodeMgmt *pMgmt, SWrapperCfg *pCfg, SVnode *pImpl);
 void       vmCloseVnode(SVnodeMgmt *pMgmt, SVnodeObj *pVnode, bool commitAndRemoveWal, bool keepClosed);
 void       vmCleanPrimaryDisk(SVnodeMgmt *pMgmt, int32_t vgId);
-void       vmCloseFailedVnode(SVnodeMgmt *pMgmt, int32_t vgId);
+void       vmCloseFailedVnode(SVnodeMgmt *pMgmt, int32_t vgId, SVnode *pImpl);
 int32_t    vmAcquireMountTfs(SVnodeMgmt *pMgmt, int64_t mountId, const char *mountName, const char *mountPath,
                              STfs **ppTfs);
 bool       vmReleaseMountTfs(SVnodeMgmt *pMgmt, int64_t mountId, int32_t minRef);

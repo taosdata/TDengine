@@ -30,6 +30,10 @@
 
 #pragma GCC diagnostic pop
 
+#include <sys/stat.h>
+#include <unistd.h>
+#include <string>
+
 // Required stub for builds that reference this symbol via dmRepair linkage.
 extern "C" SDmNotifyHandle dmNotifyHdl = {};
 
@@ -144,6 +148,194 @@ TEST_F(TsdbFSEditBeginTest, SubsequentEditBeginIsNotBlockedAfterFailure) {
   // Semaphore must still be available after both failures.
   ASSERT_EQ(0, tsem_timewait(&fs_.canEdit, 200));
   (void)tsem_post(&fs_.canEdit);
+}
+
+// ---------------------------------------------------------------------------
+// Regression test for the STT statis-cache fileset-layout invalidation fix.
+//
+// Root cause: the STT statis cache (tsdbMergeTree.c, cacheSttStatis=true,
+// stream fill_history backfill reader) was keyed only by fset->lastCommit.
+// A concurrent STT merge rewrites the same fid's level/file layout in place
+// (TSDB_FEDIT_MERGE) without bumping lastCommit, so a reader opened after the
+// merge could reuse a cache entry describing the *old* layout and index it
+// with the *new* (levelIdx, fileIdx), going out of bounds and returning
+// TSDB_CODE_INVALID_PARA -- which caused mnode to stop the whole stream.
+//
+// Fix: STFileSet.lastEdit is a version bumped by edit_fs() for *every*
+// EFEditT (not just COMMIT), so the statis cache's validity check (now keyed
+// on lastEdit) correctly detects the post-merge layout change.
+//
+// This fixture drives the real tsdbFSEditBegin()/edit_fs() path (unlike
+// TsdbFSEditBeginTest above, which deliberately fails save_fs) by pointing
+// the tsdb at a real, writable temporary directory.
+// ---------------------------------------------------------------------------
+class TsdbFSEditLastEditTest : public ::testing::Test {
+ protected:
+  SVnode       vnode_{};
+  STsdb        tsdb_{};
+  STFileSystem fs_{};
+  std::string  path_;
+
+  void SetUp() override {
+    char tmpl[] = "/tmp/tsdb-fs-edit-lastedit-XXXXXX";
+    ASSERT_NE(nullptr, mkdtemp(tmpl));
+    path_ = tmpl;
+
+    vnode_.path    = const_cast<char *>(path_.c_str());
+    vnode_.pTfs    = nullptr;
+    vnode_.mounted = false;
+
+    tsdb_.pVnode = &vnode_;
+    snprintf(tsdb_.name, sizeof(tsdb_.name), "tsdb");
+
+    // save_fs() writes "<vnode_.path>/<tsdb_.name>/current.{c,m}.json" -- the
+    // subdirectory must exist for this to be the *successful* edit path,
+    // unlike TsdbFSEditBeginTest's deliberately-missing-directory setup.
+    std::string tsdbDir = path_ + "/tsdb";
+    ASSERT_EQ(0, mkdir(tsdbDir.c_str(), 0755));
+
+    fs_.tsdb = &tsdb_;
+    ASSERT_EQ(tsem_init(&fs_.canEdit, 0, 1), 0);
+    TARRAY2_INIT(fs_.fSetArr);
+    TARRAY2_INIT(fs_.fSetArrTmp);
+  }
+
+  void TearDown() override {
+    TARRAY2_DESTROY(fs_.fSetArr, tsdbTFileSetClear);
+    TARRAY2_DESTROY(fs_.fSetArrTmp, tsdbTFileSetClear);
+    (void)tsem_destroy(&fs_.canEdit);
+    taosRemoveDir(path_.c_str());
+  }
+
+  // One CREATE op for an STT file at (fid, level, cid) -- enough for
+  // tsdbTFileSetEdit() to grow fset->lvlArr without needing a real file on
+  // disk (edit_fs only mutates in-memory STFileSet state).
+  STFileOp sttCreateOp(int32_t fid, int32_t level, int64_t cid) {
+    STFileOp op{};
+    op.optype       = TSDB_FOP_CREATE;
+    op.fid          = fid;
+    op.nf.type      = TSDB_FTYPE_STT;
+    op.nf.fid       = fid;
+    op.nf.cid       = cid;
+    op.nf.stt[0].level = level;
+    return op;
+  }
+};
+
+TEST_F(TsdbFSEditLastEditTest, MergeBumpsLastEditEvenThoughLastCommitIsUnchanged) {
+  // First edit: TSDB_FEDIT_COMMIT creates one STT file at level 0.
+  TFileOpArray commitOps;
+  TARRAY2_INIT(&commitOps);
+  STFileOp commitOp = sttCreateOp(1, 0, 11);
+  ASSERT_EQ(0, TARRAY2_APPEND(&commitOps, commitOp));
+  ASSERT_EQ(0, tsdbFSEditBegin(&fs_, &commitOps, TSDB_FEDIT_COMMIT));
+  ASSERT_EQ(0, tsdbFSEditCommit(&fs_));
+  TARRAY2_DESTROY(&commitOps, nullptr);
+
+  ASSERT_EQ(1, TARRAY2_SIZE(fs_.fSetArr));
+  STFileSet *fset = TARRAY2_FIRST(fs_.fSetArr);
+  const int64_t lastCommitAfterCommit = fset->lastCommit;
+  const int64_t lastEditAfterCommit   = fset->lastEdit;
+  const int32_t numOfLevelsAfterCommit = TARRAY2_SIZE(fset->lvlArr);
+  ASSERT_GT(lastEditAfterCommit, 0);
+  ASSERT_GT(lastCommitAfterCommit, 0);
+
+  // Second edit: TSDB_FEDIT_MERGE rewrites the same fid's layout in place --
+  // remove the level-0 file, add a level-1 file. This is the exact shape of
+  // a real STT merge: same fid, different (level, file-count) layout.
+  TFileOpArray mergeOps;
+  TARRAY2_INIT(&mergeOps);
+  STFileOp removeOp{};
+  removeOp.optype = TSDB_FOP_REMOVE;
+  removeOp.fid    = 1;
+  removeOp.of     = fset->lvlArr->data[0]->fobjArr->data[0]->f[0];
+  ASSERT_EQ(0, TARRAY2_APPEND(&mergeOps, removeOp));
+  STFileOp addOp = sttCreateOp(1, 1, 21);
+  ASSERT_EQ(0, TARRAY2_APPEND(&mergeOps, addOp));
+  ASSERT_EQ(0, tsdbFSEditBegin(&fs_, &mergeOps, TSDB_FEDIT_MERGE));
+  ASSERT_EQ(0, tsdbFSEditCommit(&fs_));
+  TARRAY2_DESTROY(&mergeOps, nullptr);
+
+  ASSERT_EQ(1, TARRAY2_SIZE(fs_.fSetArr));
+  fset = TARRAY2_FIRST(fs_.fSetArr);
+
+  // The layout did change (merge moved the file from level 0 to level 1).
+  EXPECT_EQ(1, TARRAY2_SIZE(fset->lvlArr));
+  EXPECT_EQ(1, fset->lvlArr->data[0]->level);
+
+  // This is the regression this fix closes: TSDB_FEDIT_MERGE must NOT leave
+  // lastCommit as the only indicator of fileset staleness. Before the fix,
+  // lastCommit was untouched by MERGE, so a cache keyed on lastCommit would
+  // have wrongly looked valid here.
+  EXPECT_EQ(lastCommitAfterCommit, fset->lastCommit)
+      << "sanity check: TSDB_FEDIT_MERGE must not touch lastCommit, "
+         "otherwise this test is not exercising the bug this fix closes";
+
+  // lastEdit, by contrast, must have advanced -- this is what the STT statis
+  // cache now keys its validity check on.
+  EXPECT_GT(fset->lastEdit, lastEditAfterCommit);
+}
+
+TEST_F(TsdbFSEditLastEditTest, EveryEditTypeBumpsLastEditStrictlyMonotonically) {
+  const EFEditT etypes[] = {TSDB_FEDIT_COMMIT, TSDB_FEDIT_MERGE, TSDB_FEDIT_COMPACT, TSDB_FEDIT_SSMIGRATE};
+  int64_t       previousLastEdit = 0;
+  const int32_t fid = 1;  // same fileset across edit types; each edit just adds another STT file
+
+  for (size_t i = 0; i < sizeof(etypes) / sizeof(etypes[0]); ++i) {
+    TFileOpArray ops;
+    TARRAY2_INIT(&ops);
+    STFileOp op = sttCreateOp(fid, 0, 10 + static_cast<int64_t>(i));
+    ASSERT_EQ(0, TARRAY2_APPEND(&ops, op));
+    ASSERT_EQ(0, tsdbFSEditBegin(&fs_, &ops, etypes[i]));
+    ASSERT_EQ(0, tsdbFSEditCommit(&fs_));
+    TARRAY2_DESTROY(&ops, nullptr);
+
+    ASSERT_EQ(1, TARRAY2_SIZE(fs_.fSetArr));
+    STFileSet *fset = TARRAY2_FIRST(fs_.fSetArr);
+    EXPECT_EQ(fid, fset->fid);
+    EXPECT_GT(fset->lastEdit, previousLastEdit)
+        << "edit type " << static_cast<int>(etypes[i]) << " did not strictly advance lastEdit";
+    previousLastEdit = fset->lastEdit;
+  }
+}
+
+TEST_F(TsdbFSEditLastEditTest, LastEditSurvivesJsonRoundTrip) {
+  TFileOpArray ops;
+  TARRAY2_INIT(&ops);
+  STFileOp op = sttCreateOp(1, 0, 11);
+  ASSERT_EQ(0, TARRAY2_APPEND(&ops, op));
+  ASSERT_EQ(0, tsdbFSEditBegin(&fs_, &ops, TSDB_FEDIT_MERGE));
+  ASSERT_EQ(0, tsdbFSEditCommit(&fs_));
+  TARRAY2_DESTROY(&ops, nullptr);
+
+  ASSERT_EQ(1, TARRAY2_SIZE(fs_.fSetArr));
+  STFileSet *fset = TARRAY2_FIRST(fs_.fSetArr);
+  ASSERT_GT(fset->lastEdit, 0);
+
+  cJSON *json = cJSON_CreateObject();
+  ASSERT_NE(nullptr, json);
+  ASSERT_EQ(0, tsdbTFileSetToJson(fset, json));
+
+  STFileSet *restored = nullptr;
+  ASSERT_EQ(0, tsdbJsonToTFileSet(&tsdb_, json, &restored));
+  EXPECT_EQ(fset->lastEdit, restored->lastEdit);
+  tsdbTFileSetClear(&restored);
+  cJSON_Delete(json);
+}
+
+TEST_F(TsdbFSEditLastEditTest, MissingLastEditFieldDefaultsToZero) {
+  // Simulates loading a fileset persisted by a version of taosd that
+  // predates this field: the JSON simply does not have "last edit".
+  cJSON *json = cJSON_CreateObject();
+  ASSERT_NE(nullptr, json);
+  ASSERT_NE(nullptr, cJSON_AddNumberToObject(json, "fid", 1));
+  ASSERT_NE(nullptr, cJSON_AddArrayToObject(json, "stt lvl"));
+
+  STFileSet *restored = nullptr;
+  ASSERT_EQ(0, tsdbJsonToTFileSet(&tsdb_, json, &restored));
+  EXPECT_EQ(0, restored->lastEdit);
+  tsdbTFileSetClear(&restored);
+  cJSON_Delete(json);
 }
 
 TEST(TsdbSsMigrateHardening, KeyBasename) {

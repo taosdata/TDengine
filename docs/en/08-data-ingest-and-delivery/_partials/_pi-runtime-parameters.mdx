@@ -1,6 +1,6 @@
 import Link from '@docusaurus/Link';
 
-## 33. PI connection and runtime parameters {#pi-连接与运行参数}
+## 33. PI connection and runtime parameters {#pi-connection-and-runtime-parameters}
 
 The following 26 names cover only connection and runtime controls, including aliases differing in case. They are not the complete PI parameters or CLI flags of the same names. Check model files, model selection, filter prefixes, and all discovery settings separately. For connections, dependencies, procedures, and screenshots, see [PI](../03-data-ingestion/06-industrial/03-pi/index.md).
 
@@ -8,7 +8,7 @@ The first hostname in the source address specifies Data Archive, the path specif
 
 Data Pipe instance counts are not backfill concurrency. Batches and waits are neither end-to-end latency nor strict source read-rate limits. Check form initial values, direct DSN defaults, and plugin defaults separately. In particular, do not interpret compensation parameters containing Days as integer days.
 
-### 33.1 Connection and identity {#连接与身份}
+### 33.1 Connection and identity {#connection-and-identity}
 
 | Parameter and type | When unset and units | Requirement and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -17,7 +17,7 @@ Data Pipe instance counts are not backfill concurrency. Batches and waits are ne
 | <Link id="pi-runtime-piserverpassword" /> `PIServerPassword`<br />Password string; an empty string is treated as unset, without trimming leading/trailing whitespace | Unset; together with username, determines whether integrated authentication is used<br />Unit: none | Supply with PIServerUser for explicit Windows credentials; PI Data Archive and AF system connections | Used with PIServerUser for explicit Windows authentication. A password alone or username alone falls back to process identity. Encode reserved DSN characters correctly; do not substitute the DSN userinfo password for this key. Plugin configuration and commands may contain credentials, so restrict visibility. Log redaction does not replace access control for command lines, configuration files, and collection hosts. |
 | <Link id="pi-runtime-piserverdomain" /> `PIServerDomain`<br />String; an empty string is treated as unset, without trimming leading/trailing whitespace | Unset; no explicit domain<br />Unit: none | Set according to explicit Windows account authentication requirements; credential construction when PIServerUser and PIServerPassword are both nonempty | Passed with the explicit username and password to the Archive and AF Windows credential paths. Without complete credentials, it cannot change the process identity. This is not a server address and does not grant source permissions. Verify actual domain authentication using the corresponding distribution, runtime identity, and source authorization. Successful parsing or connection checks do not establish completed cross-domain authentication. |
 
-### 33.2 Batches and waits {#批次与等待}
+### 33.2 Batches and waits {#batches-and-waits}
 
 | Parameter and type | When unset and units | Requirement and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -28,7 +28,7 @@ Data Pipe instance counts are not backfill concurrency. Batches and waits are ne
 | <Link id="pi-runtime-updateinterval" /> `UpdateInterval`<br />Integer, 100..60000 inclusive; leading/trailing whitespace is not trimmed | 10 milliseconds when both this and batch_timeout are unset; the plugin default differs from the minimum explicit value<br />Unit: milliseconds | Optional; real-time event retrieval, waits, and send scheduling | Takes precedence over batch_timeout. Empty or invalid values error without fallback. Used for waits in the event-processing loop, not PI archive sampling periods or maximum whole-batch retention, and does not guarantee target write latency. Explicit values start at 100 milliseconds, while the plugin uses 10 milliseconds when unset. Do not describe UI initial values or explicit limits as one universal default. Verify both low traffic and continuing new values. |
 | <Link id="pi-runtime-batch-timeout" /> `batch_timeout`<br />Integer-second alias; normal valid range 1..60 inclusive | No independent default; follows UpdateInterval's 10-millisecond default when both keys are unset<br />Unit: seconds, multiplied by 1000 when selected to convert to milliseconds | Optional; only when UpdateInterval is unset | Does not accept duration forms such as 1s, 1.5, or whitespace. Units are seconds, so do not copy UpdateInterval's millisecond values directly. Despite its name, it is an event scheduling wait, not maximum batching time. Use only integers 1..60. Do not configure long-period scheduling with huge values or rely on invalid large values always being safely rejected. |
 
-### 33.3 Backfill and compensation {#回填与补偿}
+### 33.3 Backfill and compensation {#backfill-and-compensation}
 
 | Parameter and type | When unset and units | Requirement and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -38,7 +38,7 @@ Data Pipe instance counts are not backfill concurrency. Batches and waits are ne
 | <Link id="pi-runtime-fromtdenginelasttime" /> `FromTDengineLastTime`<br />Lowercase true or false, without whitespace trimming; only a parsed and forwarded automatic-start flag | false; forced to true by BackfillStartTime=auto<br />Unit: none | Optional; not a reliable automatic production task position; configuration parsing; the production collection entry point does not query the last target time using this flag | Production collection tasks do not automatically query the last target record time from this flag. Acceptance does not establish automatic resumption. pibackfill still requires complete explicit start/end times. Its final value and ToTDengineFirstTime cannot both be true. BackfillStartTime=auto takes precedence, but does not remove the explicit-start requirement. Check actual backfill range and target results. |
 | <Link id="pi-runtime-totdenginefirsttime" /> `ToTDengineFirstTime`<br />Lowercase true or false, without whitespace trimming; only a parsed and forwarded automatic-end flag | false; forced to true by BackfillEndTime=auto<br />Unit: none | Optional; not a reliable automatic production task position; configuration parsing; the production collection entry point does not query the earliest target time using this flag | Production collection tasks do not automatically query the earliest target record time from this flag. Acceptance does not establish an automatic end, and cannot remove the BackfillEndTime requirement. Its final value and FromTDengineLastTime cannot both be true. BackfillEndTime=auto takes precedence, but does not remove the explicit-end requirement. Verify production backfill separately using complete explicit start/end times. |
 
-### 33.4 Scope and model maintenance {#范围与模型维护}
+### 33.4 Scope and model maintenance {#scope-and-model-maintenance}
 
 | Parameter and type | When unset and units | Requirement and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ Data Pipe instance counts are not backfill concurrency. Batches and waits are ne
 | <Link id="pi-runtime-ignore-template" /> `ignore_template`<br />Lowercase true or false, without whitespace trimming | false<br />Unit: none | Optional; AF multi-column element/path scan generation and the matching production independent-element collection path | true models matching elements independently without expanding through associated templates. Template filtering disallows this setting. Parameter existence does not prove a dedicated UI control exists. Scan generation and production collection must agree. Downloaded template-free rows alone do not prove correct production operation. The default template path enumerates every template instance; initial element/path matches or disabled automatic addition cannot cap initial scope. Verify at least one matching object and one object that must be excluded. |
 | <Link id="pi-runtime-path-filter-case-sensitive" /> `path_filter_case_sensitive`<br />Lowercase true or false, without whitespace trimming | false<br />Unit: none | Optional; AF path-filter scan and automatic discovery matching | Controls only case sensitivity of path-mode matching, not point, element-name, or template matching rules, or target column naming. Scans match complete relative paths; check leaf objects. Production configuration does not use this key to trim generated objects or template instances again. Successful case filtering during scanning does not establish a restricted template scope. |
 
-### 33.5 Logs and persistence {#日志与持久化}
+### 33.5 Logs and persistence {#logs-and-persistence}
 
 | Parameter and type | When unset and units | Requirement and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -59,7 +59,7 @@ Data Pipe instance counts are not backfill concurrency. Batches and waits are ne
 | <Link id="pi-runtime-log-level" /> `log_level`<br />String alias of LogLevel; lowercase trace, debug, info, warn, or error | No independent default; when both keys are unset, uses plugin log configuration INFO<br />Unit: none | Optional; only when LogLevel is unset | Uses PI plugin log-level semantics and validates after trimming whitespace. Ignored when LogLevel exists. Do not apply other sources' log file locations, raw retention, or batch-output semantics, or configure different levels through both aliases. |
 | <Link id="pi-runtime-persist-data-enable" /> `persist_data_enable`<br />Lowercase true or false, without whitespace trimming | false<br />Unit: none | Optional; stable task identity must be supplied by the runtime entry point when enabled; Lush IPC durable queue and strict acknowledgment path for production pi or pibackfill | true enables local durable buffering and receive acknowledgments for PI collected data, with buffers belonging to task identities. The runtime entry point must supply a stable task identity; missing identity errors. Manually adding identity or checkpoint query parameters is not a substitute. Parameter acceptance does not establish durable recovery for arbitrary standalone CLI commands. A receive acknowledgment does not mean every target record was written successfully or guarantee permanent source event retention, cross-node recovery, or exactly-once operation. Check failure scope, replay, and target results separately. |
 
-### 33.6 Scope and recovery verification {#范围与恢复验收}
+### 33.6 Scope and recovery verification {#scope-and-recovery-verification}
 
 Matching one element with `element` or `path` does not guarantee that a production multi-column task collects only that element. If templates are accepted, review all instances. If only specified elements are permitted, first confirm that model generation and production configuration use identical independent-element settings. For procedures and comparison-object verification, see [Multi-column templates and collection scope](../03-data-ingestion/06-industrial/03-pi/02-filters.md#pi-multicolumn-scope).
 

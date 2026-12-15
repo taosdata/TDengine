@@ -31,6 +31,7 @@
 #include "plannodes.h"
 #include "scalar.h"
 #include "streamInt.h"
+#include "streamReader.h"
 #include "streamReaderExt.h"
 #include "streamTimeAlign.h"
 #include "taos.h"
@@ -69,13 +70,22 @@ void stTriggerTestSetClock(const int64_t *wallNs, const int64_t *monoNs) {
 
 #define STREAM_TRIGGER_CHECK_INTERVAL_MS  1000                    // 1s
 #define STREAM_TRIGGER_CHECK_INTERVAL_US  (STREAM_TRIGGER_CHECK_INTERVAL_MS * 1000LL)
+#define STREAM_TRIGGER_MANUAL_VTABLE_REDEPLOY_TIMEOUT_MS (60 * MILLISECOND_PER_SECOND)
 #define STREAM_TRIGGER_IDLE_TIME_NS       1 * NANOSECOND_PER_SEC  // 1s, todo(kjq): increase the wait time to 10s
 #define STREAM_TRIGGER_NOTICE_RETRY_NS    (50 * NANOSECOND_PER_MSEC)
-#define STREAM_TRIGGER_MAX_METAS          1 * 1024 * 1024         // 1M
 #define STREAM_TRIGGER_META_POOL_MIN_CAP 1024
-#define STREAM_TRIGGER_META_POOL_SHRINK_INTERVAL_US (60 * 1000000LL)
 #define STREAM_TRIGGER_CALC_PARAM_POOL_MIN_CAP 1024
 #define STREAM_TRIGGER_CALC_PARAM_POOL_SHRINK_INTERVAL_US (60 * 1000000LL)
+#define STREAM_WAL_VERSIONS_MIN_PERIOD_MS (30 * MILLISECOND_PER_MINUTE)
+#define STREAM_WAL_VERSIONS_CHECK_US (5 * 1000000LL)
+#define STREAM_WAL_VERSIONS_IDLE_US (60 * 1000000LL)
+#define STREAM_WAL_VERSIONS_LARGE_CAP 8192
+#define STREAM_WAL_VERSIONS_RETAIN_CAP 256
+#define STREAM_WAL_BLOCK_CHECK_US (5 * 1000000LL)
+#define STREAM_WAL_BLOCK_IDLE_US (60 * 1000000LL)
+#define STREAM_WAL_BLOCK_IDLE_MIN_BYTES (64 * 1024)
+#define STREAM_WAL_BLOCK_SHRINK_MIN_BYTES (256 * 1024)
+#define STREAM_WAL_BLOCK_RETAIN_MIN_ROWS 4096
 
 #define STREAM_TRIGGER_RECALC_MERGE_MS    (30 * MILLISECOND_PER_MINUTE)  // 30min
 #define STREAM_TRIGGER_BLOCK_SIZE_LIMIT   (8 * 1024 * 1024)              // 8MB
@@ -1919,7 +1929,7 @@ static int32_t stRealtimeGroupRestoreCheckpointPredecessor(SSTriggerRealtimeGrou
 static void    stRealtimeGroupDestroy(void *ptr);
 // Add metadatas to the group, which are used to check trigger conditions later.
 static int32_t stRealtimeGroupAddMeta(SSTriggerRealtimeGroup *pGroup, int32_t vgId,
-                                      const SSTriggerReaderDataKey *pReaderKey, SSTriggerMetaData *pMeta, int64_t nowNs,
+                                      const SSTriggerReaderDataKey *pReaderKey, SSTriggerWalMeta *pMeta, int64_t nowNs,
                                       int64_t virtualUid);
 // Use metadatas to check trigger conditions, and generate notification and calculation requests.
 static int32_t stRealtimeGroupCheck(SSTriggerRealtimeGroup *pGroup);
@@ -2488,7 +2498,8 @@ static void    stHistoryContextDestroy(void *ptr);
 static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext);
 static int32_t stHistoryContextSendPullReq(SSTriggerHistoryContext *pContext, ESTriggerPullType type);
 static int32_t stTriggerTaskResumeVtableCalcRequests(SStreamTriggerTask *pTask, int64_t sessionId);
-static int32_t stTriggerTaskScheduleCalcRetry(SStreamTriggerTask *pTask, int64_t sessionId, SSTriggerCalcRequest *pReq);
+static int32_t stTriggerTaskScheduleCalcRetry(SStreamTriggerTask *pTask, int64_t sessionId, SSTriggerCalcRequest *pReq,
+                                              bool manualRedeploy);
 static int32_t stTriggerTaskHandleManualAttemptOutcome(SStreamTriggerTask *pTask, SSTriggerRecalcRequest *pReq,
                                                        const SStreamRecalcAttemptOutcome *pOutcome);
 static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SRpcMsg *pRsp,
@@ -7170,7 +7181,7 @@ static int32_t stFreezeNestedReaderVersions(SSHashObj *pWalMetas, const STimeWin
     const int32_t vgId = *(int32_t *)tSimpleHashGetKey(pMetas, NULL);
     SObjListIter  metaIter = {0};
     taosObjListInitIter(pMetas, &metaIter, TOBJLIST_ITER_FORWARD);
-    SSTriggerMetaData *pMeta = NULL;
+    SSTriggerWalMeta *pMeta = NULL;
     while ((pMeta = taosObjListIterNext(&metaIter)) != NULL) {
       if (pMeta->skey > pRange->ekey || pMeta->ekey < pRange->skey) continue;
       SStreamNestedReaderVersion version = {.vgId = vgId, .version = pMeta->ver};
@@ -9813,9 +9824,10 @@ static int32_t stTriggerTaskCaptureCheckpointPredecessor(const SStreamTriggerTas
       }
       SObjListIter records = {0};
       taosObjListInitIter(metas, &records, TOBJLIST_ITER_FORWARD);
-      const SSTriggerMetaData *meta = NULL;
+      const SSTriggerWalMeta *meta = NULL;
       while ((meta = taosObjListIterNext(&records)) != NULL) {
-        saved.meta = *meta;
+        // Keep the existing four-field checkpoint layout. WAL entries have no history row count.
+        saved.meta = (SSTriggerMetaData){.skey = meta->skey, .ekey = meta->ekey, .ver = meta->ver};
         if (taosArrayPush(pState->pStateWalMetas, &saved) == NULL) {
           stTriggerTaskDestroyCheckpointPrevWindow(pState);
           return terrno;
@@ -12867,6 +12879,7 @@ static int32_t stTriggerTaskAcquireRequests(SStreamTriggerTask *pTask, int64_t s
   QUERY_CHECK_NULL(pSlot, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
   if (++pSlot->generation == 0) ++pSlot->generation;
   pSlot->vtableRetryAtMs = 0;
+  pSlot->manualRedeployDeadlineMs = 0;
   pSlot->vtableRetryDelayMs = 0;
   pSlot->createTableOnly = false;
 
@@ -13271,6 +13284,7 @@ static int32_t stTriggerTaskReleaseRequests(SStreamTriggerTask *pTask, SSTrigger
     pReq->resultAdmission = (SStreamResultAdmission){0};
   }
   pSlot->vtableRetryAtMs = 0;
+  pSlot->manualRedeployDeadlineMs = 0;
   pSlot->vtableRetryDelayMs = 0;
   pSlot->createTableOnly = false;
   if (++pSlot->generation == 0) ++pSlot->generation;
@@ -22692,9 +22706,18 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
     bool manual = pAhandle->manualAttempt.chainId != 0;
     bool current = manual && stTriggerTaskIsCurrentManualResponse(pTask, pAhandle);
     bool draining = current && pTask->pHistoryContext->pManualRecalcRequest->retryScheduled;
-    if (writerBusy && (!manual || (current && !draining))) {
-      pRsp->code = stTriggerTaskScheduleCalcRetry(pTask, pReq->sessionId, pReq);
-      if (!pRsp->code) goto _end;
+    // A Calc using partition rows may have consumed its cached input before the error.
+    bool manualRedeploy = current && pRsp->code == TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY &&
+                          (pTask->placeHolderBitmap & PLACE_HOLDER_PARTITION_ROWS) == 0;
+    if ((writerBusy || manualRedeploy) && (!manual || (current && !draining))) {
+      pRsp->code = stTriggerTaskScheduleCalcRetry(pTask, pReq->sessionId, pReq, manualRedeploy);
+      if (!pRsp->code) {
+        if (manualRedeploy) {
+          ST_TASK_DLOG("defer manual calc after NEED_REDEPLOY, runnerTaskId:%" PRIx64 ", requestToken:%" PRIu64,
+                       pReq->runnerTaskId, pAhandle->progressRequestToken);
+        }
+        goto _end;
+      }
     }
     if (manual) {
       if (!current || pRsp->code != TSDB_CODE_SUCCESS || draining) {
@@ -26084,7 +26107,7 @@ static int32_t stRealtimeContextInit(SSTriggerRealtimeContext *pContext, SStream
 
   pContext->periodWindow = (STimeWindow){.skey = INT64_MIN, .ekey = INT64_MIN};
   pContext->calcRange = (STimeWindow){.skey = INT64_MIN, .ekey = INT64_MIN};
-  code = taosObjPoolInit(&pContext->metaPool, STREAM_TRIGGER_META_POOL_MIN_CAP, sizeof(SSTriggerMetaData));
+  code = taosObjPoolInit(&pContext->metaPool, STREAM_TRIGGER_META_POOL_MIN_CAP, sizeof(SSTriggerWalMeta));
   QUERY_CHECK_CODE(code, lino, _end);
   int32_t tableRefSize =
       pTask->isVirtualTable ? sizeof(SSTriggerVirtualTableSliceRef) : sizeof(int64_t) * 2;
@@ -26534,7 +26557,7 @@ static int32_t stRealtimeContextCollectWalVersions(SSTriggerRealtimeContext *pCo
         SSTriggerOrigTableInfo *pOrigTableInfo =
             tSimpleHashGet(pTask->pOrigTableInfos, &pReaderKey->logicalUid, sizeof(pReaderKey->logicalUid));
         if (pOrigTableInfo != NULL && pOrigTableInfo->vgId == pProgress->pTaskAddr->nodeId) {
-          SSTriggerMetaData *pMeta = NULL;
+          SSTriggerWalMeta *pMeta = NULL;
           SObjListIter       metaIter = {0};
           taosObjListInitIter(pMetas, &metaIter, TOBJLIST_ITER_FORWARD);
           while ((pMeta = taosObjListIterNext(&metaIter)) != NULL) {
@@ -26552,7 +26575,7 @@ static int32_t stRealtimeContextCollectWalVersions(SSTriggerRealtimeContext *pCo
   } else {
     SObjList *pMetas = tSimpleHashGet(pGroup->pWalMetas, &pProgress->pTaskAddr->nodeId, sizeof(int32_t));
     if (pMetas != NULL) {
-      SSTriggerMetaData *pMeta = NULL;
+      SSTriggerWalMeta *pMeta = NULL;
       SObjListIter       iter = {0};
       taosObjListInitIter(pMetas, &iter, TOBJLIST_ITER_FORWARD);
       while ((pMeta = taosObjListIterNext(&iter)) != NULL) {
@@ -26703,6 +26726,97 @@ static int32_t stStateHistoryRecoveryGroups(SSTriggerRealtimeContext *pContext, 
   return TSDB_CODE_SUCCESS;
 }
 
+static int64_t stWalBlockAllocBytes(const SSDataBlock *pBlock) {
+  if (pBlock == NULL || pBlock->pDataBlock == NULL || pBlock->info.capacity <= 0) {
+    return 0;
+  }
+  int64_t cap = pBlock->info.capacity;
+  size_t  total = 0;
+  size_t  nCols = taosArrayGetSize(pBlock->pDataBlock);
+  for (size_t i = 0; i < nCols; ++i) {
+    const SColumnInfoData *col = taosArrayGet(pBlock->pDataBlock, i);
+    if (col == NULL || col->reassigned) continue;
+    if (IS_VAR_DATA_TYPE(col->info.type)) {
+      if (col->pData != NULL) total += (size_t)col->varmeta.allocLen;
+      if (col->varmeta.offset != NULL) total += (size_t)cap * sizeof(int32_t);
+    } else {
+      if (col->pData != NULL && col->info.bytes > 0) {
+        total += (size_t)cap * (size_t)col->info.bytes;
+      }
+      if (col->nullbitmap != NULL) {
+        total += ((size_t)cap + 7) / 8;
+      }
+    }
+  }
+  return (int64_t)total;
+}
+
+static void stDiscardWalBlockPages(const SSDataBlock *pBlock, size_t *pDiscardedBytes) {
+  if (pBlock == NULL || pBlock->pDataBlock == NULL || pBlock->info.capacity <= 0) {
+    return;
+  }
+  int64_t cap = pBlock->info.capacity;
+  size_t  nCols = taosArrayGetSize(pBlock->pDataBlock);
+  for (size_t i = 0; i < nCols; ++i) {
+    const SColumnInfoData *col = taosArrayGet(pBlock->pDataBlock, i);
+    if (col == NULL || col->reassigned) continue;
+    size_t bytes = 0;
+    size_t *pOut = pDiscardedBytes != NULL ? &bytes : NULL;
+    if (IS_VAR_DATA_TYPE(col->info.type)) {
+      if (col->pData != NULL && col->varmeta.allocLen > 0) {
+        (void)stDiscardUnusedBufferPagesEx(col->pData, (size_t)col->varmeta.allocLen, pOut);
+        if (pDiscardedBytes != NULL) *pDiscardedBytes += bytes;
+      }
+      if (col->varmeta.offset != NULL) {
+        (void)stDiscardUnusedBufferPagesEx(col->varmeta.offset, (size_t)cap * sizeof(int32_t), pOut);
+        if (pDiscardedBytes != NULL) *pDiscardedBytes += bytes;
+      }
+    } else {
+      if (col->pData != NULL && col->info.bytes > 0) {
+        (void)stDiscardUnusedBufferPagesEx(col->pData, (size_t)cap * (size_t)col->info.bytes, pOut);
+        if (pDiscardedBytes != NULL) *pDiscardedBytes += bytes;
+      }
+      if (col->nullbitmap != NULL) {
+        (void)stDiscardUnusedBufferPagesEx(col->nullbitmap, ((size_t)cap + 7) / 8, pOut);
+        if (pDiscardedBytes != NULL) *pDiscardedBytes += bytes;
+      }
+    }
+  }
+}
+
+static int32_t stResetWalBlock(SSDataBlock **ppBlock, size_t *pDiscardedBytes) {
+  if (ppBlock == NULL || *ppBlock == NULL) return TSDB_CODE_SUCCESS;
+  SSDataBlock *fresh = taosMemoryCalloc(1, sizeof(SSDataBlock));
+  if (fresh == NULL) return terrno;
+  stDiscardWalBlockPages(*ppBlock, pDiscardedBytes);
+  blockDataDestroy(*ppBlock);
+  *ppBlock = fresh;
+  return TSDB_CODE_SUCCESS;
+}
+
+static bool stShouldResetWalBlockBeforePull(const SSDataBlock *pBlock, int64_t *pAllocBytes) {
+  int64_t allocBytes = stWalBlockAllocBytes(pBlock);
+  if (pAllocBytes != NULL) *pAllocBytes = allocBytes;
+  if (allocBytes > STREAM_TRIGGER_BLOCK_SIZE_LIMIT) {
+    return true;
+  }
+  if (pBlock != NULL && allocBytes > STREAM_WAL_BLOCK_SHRINK_MIN_BYTES) {
+    int64_t retainRows = TMAX((int64_t)STREAM_WAL_BLOCK_RETAIN_MIN_ROWS, pBlock->info.rows * 2);
+    if (pBlock->info.capacity > retainRows) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void stClearWalVersions(SSTriggerWalProgress *progress) {
+  // A short nonempty pull between idle checks also restarts the cooldown.
+  if (taosArrayGetSize(progress->pVersions) != 0) {
+    progress->versionsIdleSinceMonoUs = 0;
+  }
+  taosArrayClear(progress->pVersions);
+}
+
 static int32_t stRealtimeContextSendPullReq(SSTriggerRealtimeContext *pContext, ESTriggerPullType type) {
   int32_t               code = TSDB_CODE_SUCCESS;
   int32_t               lino = 0;
@@ -26776,12 +26890,16 @@ static int32_t stRealtimeContextSendPullReq(SSTriggerRealtimeContext *pContext, 
       pProgress = tSimpleHashGet(pContext->pReaderWalProgress, &pReader->nodeId, sizeof(int32_t));
       QUERY_CHECK_NULL(pProgress, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
       QUERY_CHECK_CONDITION(pProgress->pendingPulls == 0, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
-      int64_t dataSize = blockDataGetSize(pProgress->pTrigBlock);
-      if (dataSize > STREAM_TRIGGER_BLOCK_SIZE_LIMIT) {
-        ST_TASK_ILOG("trigger data block is cleared since its size %" PRId64 " exceeds limit", dataSize);
-        blockDataDestroy(pProgress->pTrigBlock);
-        pProgress->pTrigBlock = taosMemoryCalloc(1, sizeof(SSDataBlock));
-        QUERY_CHECK_NULL(pProgress->pTrigBlock, code, lino, _end, terrno);
+      int64_t allocBytes = 0;
+      if (stShouldResetWalBlockBeforePull(pProgress->pTrigBlock, &allocBytes)) {
+        ST_TASK_DLOG("reset trigger WAL data block before pull, allocBytes:%" PRId64 ", rows:%" PRId64
+                     ", cap:%" PRIu32,
+                     allocBytes, pProgress->pTrigBlock->info.rows, pProgress->pTrigBlock->info.capacity);
+        int32_t resetCode = stResetWalBlock(&pProgress->pTrigBlock, NULL);
+        if (resetCode != TSDB_CODE_SUCCESS) {
+          ST_TASK_WLOG("failed to reset trigger WAL data block before pull, keep existing block, code:%d (%s)",
+                       resetCode, tstrerror(resetCode));
+        }
       }
       SSTriggerWalDataNewRequest *pReq = &pProgress->pullReq.walDataNewReq;
       pReq->versions = pProgress->pVersions;
@@ -26794,7 +26912,7 @@ static int32_t stRealtimeContextSendPullReq(SSTriggerRealtimeContext *pContext, 
         pReq->ranges = pContext->pRanges;
       }
       // fill versions according to groupsToCheck
-      taosArrayClear(pReq->versions);
+      stClearWalVersions(pProgress);
       SSTriggerRealtimeGroup *pGroup = TD_DLIST_HEAD(&pContext->groupsToCheck);
       while (pGroup != NULL) {
         if (pGroup->oldThreshold < pGroup->newThreshold || pGroup->repairCountDisorder) {
@@ -26827,12 +26945,16 @@ static int32_t stRealtimeContextSendPullReq(SSTriggerRealtimeContext *pContext, 
       pProgress = tSimpleHashGet(pContext->pReaderWalProgress, &pReader->nodeId, sizeof(int32_t));
       QUERY_CHECK_NULL(pProgress, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
       QUERY_CHECK_CONDITION(pProgress->pendingPulls == 0, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
-      int64_t dataSize = blockDataGetSize(pProgress->pTrigBlock);
-      if (dataSize > STREAM_TRIGGER_BLOCK_SIZE_LIMIT) {
-        ST_TASK_ILOG("trigger data block is cleared since its size %" PRId64 " exceeds limit", dataSize);
-        blockDataDestroy(pProgress->pTrigBlock);
-        pProgress->pTrigBlock = taosMemoryCalloc(1, sizeof(SSDataBlock));
-        QUERY_CHECK_NULL(pProgress->pTrigBlock, code, lino, _end, terrno);
+      int64_t allocBytes = 0;
+      if (stShouldResetWalBlockBeforePull(pProgress->pTrigBlock, &allocBytes)) {
+        ST_TASK_DLOG("reset trigger WAL data block before pull, allocBytes:%" PRId64 ", rows:%" PRId64
+                     ", cap:%" PRIu32,
+                     allocBytes, pProgress->pTrigBlock->info.rows, pProgress->pTrigBlock->info.capacity);
+        int32_t resetCode = stResetWalBlock(&pProgress->pTrigBlock, NULL);
+        if (resetCode != TSDB_CODE_SUCCESS) {
+          ST_TASK_WLOG("failed to reset trigger WAL data block before pull, keep existing block, code:%d (%s)",
+                       resetCode, tstrerror(resetCode));
+        }
       }
       SSTriggerWalMetaDataNewRequest *pReq = &pProgress->pullReq.walMetaDataNewReq;
       code = stStateHistoryRecoveryGroups(pContext, pProgress, &pReq->historyVersion, &pReq->historyGroups);
@@ -26864,12 +26986,15 @@ static int32_t stRealtimeContextSendPullReq(SSTriggerRealtimeContext *pContext, 
       pProgress = tSimpleHashGet(pContext->pReaderWalProgress, &pReader->nodeId, sizeof(int32_t));
       QUERY_CHECK_NULL(pProgress, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
       QUERY_CHECK_CONDITION(pProgress->pendingPulls == 0, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
-      int64_t dataSize = blockDataGetSize(pProgress->pCalcBlock);
-      if (dataSize > STREAM_TRIGGER_BLOCK_SIZE_LIMIT) {
-        ST_TASK_ILOG("trigger data block is cleared since its size %" PRId64 " exceeds limit", dataSize);
-        blockDataDestroy(pProgress->pCalcBlock);
-        pProgress->pCalcBlock = taosMemoryCalloc(1, sizeof(SSDataBlock));
-        QUERY_CHECK_NULL(pProgress->pCalcBlock, code, lino, _end, terrno);
+      int64_t allocBytes = 0;
+      if (stShouldResetWalBlockBeforePull(pProgress->pCalcBlock, &allocBytes)) {
+        ST_TASK_DLOG("reset calc WAL data block before pull, allocBytes:%" PRId64 ", rows:%" PRId64 ", cap:%" PRIu32,
+                     allocBytes, pProgress->pCalcBlock->info.rows, pProgress->pCalcBlock->info.capacity);
+        int32_t resetCode = stResetWalBlock(&pProgress->pCalcBlock, NULL);
+        if (resetCode != TSDB_CODE_SUCCESS) {
+          ST_TASK_WLOG("failed to reset calc WAL data block before pull, keep existing block, code:%d (%s)",
+                       resetCode, tstrerror(resetCode));
+        }
       }
       SSTriggerWalDataNewRequest *pReq = &pProgress->pullReq.walDataNewReq;
       pReq->versions = pProgress->pVersions;
@@ -26881,7 +27006,7 @@ static int32_t stRealtimeContextSendPullReq(SSTriggerRealtimeContext *pContext, 
       } else {
         pReq->ranges = pContext->pRanges;
       }
-      taosArrayClear(pReq->versions);
+      stClearWalVersions(pProgress);
       bool handledNestedPull = false;
       code = stFillNestedCalcPullVersions(pContext, pProgress, pReq->versions, &handledNestedPull);
       QUERY_CHECK_CODE(code, lino, _end);
@@ -28149,7 +28274,7 @@ static int32_t stTriggerTaskSendVtableCalcRequest(SStreamTriggerTask *pTask, int
 }
 
 static int32_t stTriggerTaskScheduleCalcRetry(SStreamTriggerTask *pTask, int64_t sessionId,
-                                              SSTriggerCalcRequest *pReq) {
+                                              SSTriggerCalcRequest *pReq, bool manualRedeploy) {
   uint64_t generation = 0;
   if (!stTriggerTaskFindCalcRequestGeneration(pTask, pReq, &generation) || generation == 0) {
     return TSDB_CODE_INVALID_PARA;
@@ -28157,13 +28282,24 @@ static int32_t stTriggerTaskScheduleCalcRetry(SStreamTriggerTask *pTask, int64_t
   SSTriggerCalcSlot *pSlot = (SSTriggerCalcSlot *)pReq;
   if (pSlot->vtableRetryAtMs != 0) return TSDB_CODE_SUCCESS;
 
-  // A delayed dispatch keeps its logical request, execId and progress accounting.
+  int64_t nowMs = taosGetMonoTimestampMs();
+  // Cache invalidation can return NEED_REDEPLOY without starting a Reader deployment timer.
+  if (manualRedeploy && pSlot->manualRedeployDeadlineMs != 0 && nowMs >= pSlot->manualRedeployDeadlineMs) {
+    ST_TASK_WLOG("manual calc redeploy wait expired, runnerTaskId:%" PRIx64 ", requestToken:%" PRIu64,
+                 pReq->runnerTaskId, pReq->progressRequestToken);
+    return TSDB_CODE_STREAM_VTABLE_REDEPLOY_TIMEOUT;
+  }
+
+  // A delayed dispatch keeps its logical request and progress accounting.
   int32_t delayMs =
       pSlot->vtableRetryDelayMs == 0 ? STREAM_TRIGGER_CHECK_INTERVAL_MS : TMIN(pSlot->vtableRetryDelayMs * 2, 5000);
-  int64_t retryAtMs = taosGetMonoTimestampMs() + delayMs;
+  int64_t retryAtMs = nowMs + delayMs;
   int32_t code = stTriggerTaskAddWaitSessionForReason(pTask, sessionId, retryAtMs * NANOSECOND_PER_MSEC,
                                                       STREAM_TRIGGER_WAIT_CALC_RETRY);
   if (code == TSDB_CODE_SUCCESS) {
+    if (manualRedeploy && pSlot->manualRedeployDeadlineMs == 0) {
+      pSlot->manualRedeployDeadlineMs = nowMs + STREAM_TRIGGER_MANUAL_VTABLE_REDEPLOY_TIMEOUT_MS;
+    }
     pSlot->vtableRetryDelayMs = delayMs;
     pSlot->vtableRetryAtMs = retryAtMs;
   }
@@ -28192,7 +28328,7 @@ static int32_t stTriggerTaskResumeVtableCalcRequests(SStreamTriggerTask *pTask, 
                                 pTask->pHistoryContext->pManualRecalcRequest->retryScheduled);
       int32_t code = drain ? TSDB_CODE_SUCCESS : stTriggerTaskSendVtableCalcRequest(pTask, sessionId, pReq);
       if (isManual && (drain || code)) {
-        // Capacity was refused before execution. Settle the original attempt token when it can no longer be dispatched.
+        // Settle the original attempt token when the deferred request can no longer be dispatched.
         code = stTriggerTaskDrainManualResponse(pTask, &manual, false, code);
         int32_t releaseCode = stTriggerTaskReleaseRequest(pTask, &pReq, false);
         TAOS_CHECK_RETURN(code ? code : releaseCode);
@@ -28725,6 +28861,7 @@ static int32_t stCompleteRealtimeNestedCalcDataPull(SSTriggerRealtimeContext *pC
 _finish:
   tSimpleHashCleanup(pRanges);
   stDestroyRealtimeNestedCalcMaterialization(&pContext->pNestedCalcMaterialization);
+  taosObjListClear(&pContext->pAllCalcTableUids);
   if (code != TSDB_CODE_SUCCESS) {
     TAOS_UNUSED(stTriggerTaskReleaseRequest(pContext->pTask, &pContext->pCalcReq, false));
     return code;
@@ -29325,7 +29462,7 @@ static int32_t stRealtimeContextSendCalcReq(SSTriggerRealtimeContext *pContext, 
       int32_t     iter1 = 0;
       SObjList   *pMetas = tSimpleHashIterate(pGroup->pWalMetas, NULL, &iter1);
       while (pMetas != NULL) {
-        SSTriggerMetaData *pMeta = NULL;
+        SSTriggerWalMeta *pMeta = NULL;
         SObjListIter       iter2 = {0};
         taosObjListInitIter(pMetas, &iter2, TOBJLIST_ITER_FORWARD);
         while ((pMeta = taosObjListIterNext(&iter2)) != NULL) {
@@ -30866,11 +31003,192 @@ static void stTriggerTaskShrinkCalcParamPool(SStreamTriggerTask *pTask, SObjPool
                sessionId, oldCap, pPool->capacity, (oldCap - pPool->capacity) * pPool->nodeSize);
 }
 
+static bool stLongWalVersionsPeriod(const SStreamTriggerTask *task) {
+  if (task->triggerType != STREAM_TRIGGER_SLIDING &&
+      task->triggerType != STREAM_TRIGGER_PERIOD) {
+    return false;
+  }
+  const SInterval *interval = &task->interval;
+  if (IS_CALENDAR_TIME_DURATION(interval->slidingUnit)) {
+    return interval->sliding > 0;
+  }
+  return interval->sliding >=
+         convertTimePrecision(STREAM_WAL_VERSIONS_MIN_PERIOD_MS,
+                              TSDB_TIME_PRECISION_MILLI, interval->precision);
+}
+
+static void stShrinkWalVersions(SSTriggerRealtimeContext *ctx,
+                                int64_t nowMonoUs) {
+  SStreamTriggerTask *pTask = ctx->pTask;
+  if (ctx != pTask->pRealtimeContext || ctx->recovering ||
+      ctx->suppressOutput || listNEles(&ctx->retryPullReqs) != 0 ||
+      !stLongWalVersionsPeriod(pTask)) {
+    return;
+  }
+  if (ctx->lastVersionsCheckMonoUs > 0 &&
+      nowMonoUs >= ctx->lastVersionsCheckMonoUs &&
+      nowMonoUs - ctx->lastVersionsCheckMonoUs < STREAM_WAL_VERSIONS_CHECK_US) {
+    return;
+  }
+  ctx->lastVersionsCheckMonoUs = nowMonoUs;
+
+  int32_t iter = 0;
+  SSTriggerWalProgress *progress = NULL;
+  while ((progress = tSimpleHashIterate(ctx->pReaderWalProgress, progress,
+                                        &iter)) != NULL) {
+    SArray *versions = progress->pVersions;
+    if (versions == NULL ||
+        versions->capacity < STREAM_WAL_VERSIONS_LARGE_CAP ||
+        versions->size != 0) {
+      progress->versionsIdleSinceMonoUs = 0;
+      continue;
+    }
+    if (progress->pendingPulls != 0) continue;
+    if (progress->versionsIdleSinceMonoUs == 0 ||
+        nowMonoUs < progress->versionsIdleSinceMonoUs) {
+      progress->versionsIdleSinceMonoUs = nowMonoUs;
+      continue;
+    }
+    if (nowMonoUs - progress->versionsIdleSinceMonoUs <
+        STREAM_WAL_VERSIONS_IDLE_US) {
+      continue;
+    }
+
+    // Keep the array header referenced by pullReq. Allocate its new backing
+    // first so a failed best-effort shrink leaves the next pull usable.
+    progress->versionsIdleSinceMonoUs = nowMonoUs;
+    void *data = taosMemoryMalloc(STREAM_WAL_VERSIONS_RETAIN_CAP *
+                                  sizeof(int64_t));
+    if (data == NULL) continue;
+    uint32_t oldCap = versions->capacity;
+    size_t resident = stDiscardUnusedBufferPages(versions->pData,
+                                                oldCap * sizeof(int64_t));
+    taosMemoryFree(versions->pData);
+    versions->pData = data;
+    versions->capacity = STREAM_WAL_VERSIONS_RETAIN_CAP;
+    int32_t vgId = *(const int32_t *)tSimpleHashGetKey(progress, NULL);
+    ST_TASK_ILOG("shrunk WAL versions, vgId:%d, capacity:%u -> %u",
+                 vgId, oldCap, versions->capacity);
+    ST_TASK_ILOG("discarded WAL version resident bytes, vgId:%d, bytes:%zu",
+                 vgId, resident);
+  }
+}
+
+static bool stRealtimeContextWalBlocksQuiescent(const SSTriggerRealtimeContext *ctx) {
+  if (ctx == NULL || ctx->pReaderWalProgress == NULL) return false;
+  if (TD_DLIST_NELES(&ctx->groupsToCheck) > 0 || ctx->pMinGroup != NULL || ctx->pCalcReq != NULL ||
+      ctx->pCurParam != NULL || ctx->calcParamPool.size > 0 || ctx->nestedPendingParamCount > 0 ||
+      ctx->pNestedCalcMaterialization != NULL || ctx->dumpTableUids.neles > 0 || ctx->pAllCalcTableUids.neles > 0 ||
+      ctx->pCalcTableUids.neles > 0 || ctx->needCheckAgain || listNEles(&ctx->retryPullReqs) > 0 ||
+      stRealtimeContextHasPendingWalCalcPulls(ctx) || stRealtimeContextHasPendingExtCalcPulls(ctx)) {
+    return false;
+  }
+  int32_t               iter = 0;
+  SSTriggerWalProgress *progress = NULL;
+  while ((progress = tSimpleHashIterate(ctx->pReaderWalProgress, progress, &iter)) != NULL) {
+    if (progress->pendingPulls != 0) return false;
+  }
+  return true;
+}
+
+static void stShrinkIdleWalBlocks(SSTriggerRealtimeContext *ctx, int64_t nowMonoUs) {
+  SStreamTriggerTask *pTask = ctx->pTask;
+  if (ctx != pTask->pRealtimeContext || ctx->recovering || ctx->suppressOutput) {
+    ctx->walBlockIdleSinceMonoUs = 0;
+    return;
+  }
+  if (ctx->lastWalBlockCheckMonoUs > 0 && nowMonoUs >= ctx->lastWalBlockCheckMonoUs &&
+      nowMonoUs - ctx->lastWalBlockCheckMonoUs < STREAM_WAL_BLOCK_CHECK_US) {
+    return;
+  }
+  ctx->lastWalBlockCheckMonoUs = nowMonoUs;
+
+  if (!stRealtimeContextWalBlocksQuiescent(ctx)) {
+    ctx->walBlockIdleSinceMonoUs = 0;
+    return;
+  }
+  if (ctx->walBlockIdleSinceMonoUs == 0 || nowMonoUs < ctx->walBlockIdleSinceMonoUs) {
+    ctx->walBlockIdleSinceMonoUs = nowMonoUs;
+    return;
+  }
+  if (nowMonoUs - ctx->walBlockIdleSinceMonoUs < STREAM_WAL_BLOCK_IDLE_US) {
+    return;
+  }
+
+  bool                  hasLargeBlock = false;
+  int32_t               iter = 0;
+  SSTriggerWalProgress *progress = NULL;
+  while ((progress = tSimpleHashIterate(ctx->pReaderWalProgress, progress, &iter)) != NULL) {
+    if (stWalBlockAllocBytes(progress->pTrigBlock) >= STREAM_WAL_BLOCK_IDLE_MIN_BYTES ||
+        stWalBlockAllocBytes(progress->pCalcBlock) >= STREAM_WAL_BLOCK_IDLE_MIN_BYTES) {
+      hasLargeBlock = true;
+      break;
+    }
+  }
+  ctx->walBlockIdleSinceMonoUs = nowMonoUs;
+  if (!hasLargeBlock) return;
+
+  stNewTimestampSorterReset(ctx->pSorter);
+  stNewVtableMergerReset(ctx->pMerger);
+  stNewTimestampSorterReset(ctx->pCalcSorter);
+  stNewVtableMergerReset(ctx->pCalcMerger);
+  if (ctx->pSlices != NULL) {
+    tSimpleHashClear(ctx->pSlices);
+  }
+
+  int64_t reclaimedBytes = 0;
+  size_t  discardedBytes = 0;
+  int32_t reclaimedBlocks = 0;
+  iter = 0;
+  progress = NULL;
+  while ((progress = tSimpleHashIterate(ctx->pReaderWalProgress, progress, &iter)) != NULL) {
+    int64_t trigBytes = stWalBlockAllocBytes(progress->pTrigBlock);
+    if (trigBytes >= STREAM_WAL_BLOCK_IDLE_MIN_BYTES &&
+        stResetWalBlock(&progress->pTrigBlock, &discardedBytes) == TSDB_CODE_SUCCESS) {
+      reclaimedBytes += trigBytes;
+      reclaimedBlocks++;
+    }
+    int64_t calcBytes = stWalBlockAllocBytes(progress->pCalcBlock);
+    if (calcBytes >= STREAM_WAL_BLOCK_IDLE_MIN_BYTES &&
+        stResetWalBlock(&progress->pCalcBlock, &discardedBytes) == TSDB_CODE_SUCCESS) {
+      reclaimedBytes += calcBytes;
+      reclaimedBlocks++;
+    }
+  }
+  if (reclaimedBlocks > 0) {
+    ST_TASK_ILOG("reclaimed idle WAL data blocks, blocks:%d, allocBytes:%" PRId64 ", discardedBytes:%zu",
+                 reclaimedBlocks, reclaimedBytes, discardedBytes);
+  }
+}
+
+#ifdef BUILD_TEST_SEAM
+void stTriggerTestShrinkWalVersions(SSTriggerRealtimeContext *ctx,
+                                    int64_t nowMonoUs) {
+  stShrinkWalVersions(ctx, nowMonoUs);
+}
+void stTriggerTestShrinkWalBlocks(SSTriggerRealtimeContext *ctx, int64_t nowMonoUs) {
+  stShrinkIdleWalBlocks(ctx, nowMonoUs);
+}
+bool stTriggerTestShouldResetWalBlockBeforePull(const SSDataBlock *pBlock, int64_t *pAllocBytes) {
+  return stShouldResetWalBlockBeforePull(pBlock, pAllocBytes);
+}
+int32_t stTriggerTestResetWalBlock(SSDataBlock **ppBlock, size_t *pDiscardedBytes) {
+  return stResetWalBlock(ppBlock, pDiscardedBytes);
+}
+#endif
+
 static void stTriggerTaskShrinkMetaPool(SSTriggerRealtimeContext *pContext, int64_t nowMonoUs) {
   SStreamTriggerTask *pTask = pContext->pTask;
   SObjPool *pPool = &pContext->metaPool;
   if (pContext != pTask->pRealtimeContext || pPool->pData == NULL ||
       pPool->capacity <= STREAM_TRIGGER_META_POOL_MIN_CAP) {
+    return;
+  }
+
+  int32_t idleTtlMs = atomic_load_32(&tsStreamTriggerMetaPoolIdleTtlMs);
+  if (idleTtlMs <= 0) {
+    // Idle recycling disabled: keep the high-water capacity for reuse.
+    pContext->lastMetaPoolShrinkMonoUs = 0;
     return;
   }
 
@@ -30883,21 +31201,24 @@ static void stTriggerTaskShrinkMetaPool(SSTriggerRealtimeContext *pContext, int6
     *pLastShrinkMonoUs = nowMonoUs;
     return;
   }
-  if (nowMonoUs - *pLastShrinkMonoUs < STREAM_TRIGGER_META_POOL_SHRINK_INTERVAL_US) {
+  if (nowMonoUs - *pLastShrinkMonoUs < (int64_t)idleTtlMs * 1000LL) {
     return;
   }
 
   *pLastShrinkMonoUs = nowMonoUs;
   int64_t oldCap = pPool->capacity;
-  int64_t newCap = TMAX(STREAM_TRIGGER_META_POOL_MIN_CAP, oldCap / 2);
+  // Deliberately one step (unlike calcParam's gradual halving): the pool has
+  // been empty for the whole TTL, so the high-water capacity is pure overhead.
+  // A later burst regrows the pool from the minimum; no data is lost.
+  int64_t newCap = STREAM_TRIGGER_META_POOL_MIN_CAP;
   int32_t code = taosObjPoolShrinkEmpty(pPool, newCap);
   if (code != TSDB_CODE_SUCCESS) {
-    ST_TASK_WLOG("failed to shrink meta pool, context session:%" PRId64
+    ST_TASK_WLOG("failed to shrink idle meta pool, context session:%" PRId64
                  ", capacity:%" PRId64 ", target:%" PRId64 ", code:%d (%s)",
                  pContext->sessionId, oldCap, newCap, code, tstrerror(code));
     return;
   }
-  ST_TASK_DLOG("shrunk meta pool, context session:%" PRId64
+  ST_TASK_DLOG("shrunk idle meta pool, context session:%" PRId64
                ", capacity:%" PRId64 " -> %" PRId64 ", released bytes:%" PRId64,
                pContext->sessionId, oldCap, pPool->capacity, (oldCap - pPool->capacity) * pPool->nodeSize);
 }
@@ -31065,7 +31386,7 @@ static int32_t stMoveAlignedRepairs(SSTriggerRealtimeContext *old, SSTriggerReal
         if (reader == NULL) return TSDB_CODE_INTERNAL_ERROR;
         SObjListIter metaCursor = {0};
         taosObjListInitIter(records, &metaCursor, TOBJLIST_ITER_FORWARD);
-        const SSTriggerMetaData *meta = NULL;
+        const SSTriggerWalMeta *meta = NULL;
         while ((meta = taosObjListIterNext(&metaCursor)) != NULL) {
           if (meta->ver >= reader->startVer) continue;
           SObjList *saved = tSimpleHashGet(dest->pWalMetas, key, keyLen);
@@ -31680,7 +32001,7 @@ static bool stAlignedPageHasFrozenInput(const SSTriggerRealtimeGroup *group, con
     if (!bound) continue;
     SObjListIter cursor = {0};
     taosObjListInitIter(records, &cursor, TOBJLIST_ITER_FORWARD);
-    const SSTriggerMetaData *meta;
+    const SSTriggerWalMeta *meta;
     while ((meta = taosObjListIterNext(&cursor)))
       if (meta->ver <= bound->version && meta->ekey > group->oldThreshold) return true;
   }
@@ -32065,6 +32386,8 @@ static int32_t stRealtimeContextCheckAt(SSTriggerRealtimeContext *pContext, int6
   stTriggerTaskApplyPrevWindowUpdates(pTask, false);
 
   stTriggerTaskShrinkMetaPool(pContext, checkStartMonoUs);
+  stShrinkWalVersions(pContext, checkStartMonoUs);
+  stShrinkIdleWalBlocks(pContext, checkStartMonoUs);
   stTriggerTaskShrinkCalcParamPool(pTask, &pContext->calcParamPool, &pContext->lastCalcParamPoolShrinkMonoUs,
                                    checkStartMonoUs, pContext->sessionId);
 
@@ -33382,7 +33705,7 @@ static int32_t stRealtimeContextProcWalMeta(SSTriggerRealtimeContext *pContext, 
                 SSTriggerRealtimeGroup *pGroup = NULL;
                 code = stRealtimeContextGetOrCreateGroup(pContext, otbUid, pVirtTableInfo->vgId, &pGroup);
                 QUERY_CHECK_CODE(code, lino, _end);
-                SSTriggerMetaData meta = {.skey = pSkeys[i], .ekey = pEkeys[i], .ver = pVers[i]};
+                SSTriggerWalMeta meta = {.skey = pSkeys[i], .ekey = pEkeys[i], .ver = pVers[i]};
                 SSTriggerReaderDataKey readerKey =
                     stTriggerTaskInternalReaderDataKey(0, pVirtTableInfo->tbUid, pVirtTableInfo->vgId);
                 code = stRealtimeGroupAddMeta(pGroup, vgId, &readerKey, &meta, nowNs, 0);
@@ -33414,7 +33737,7 @@ static int32_t stRealtimeContextProcWalMeta(SSTriggerRealtimeContext *pContext, 
             SSTriggerRealtimeGroup *pGroup = NULL;
             code = stRealtimeContextGetOrCreateGroup(pContext, gid, pVirtTableInfo->vgId, &pGroup);
             QUERY_CHECK_CODE(code, lino, _end);
-            SSTriggerMetaData meta = {.skey = pSkeys[i], .ekey = pEkeys[i], .ver = pVers[i]};
+            SSTriggerWalMeta meta = {.skey = pSkeys[i], .ekey = pEkeys[i], .ver = pVers[i]};
             SSTriggerReaderDataKey readerKey =
                 stTriggerTaskInternalReaderDataKey(pOrigTableInfo->tbSuid, pOrigTableInfo->tbUid, vgId);
             code = stRealtimeGroupAddMeta(pGroup, vgId, &readerKey, &meta, nowNs, vtbUid);
@@ -33452,7 +33775,7 @@ static int32_t stRealtimeContextProcWalMeta(SSTriggerRealtimeContext *pContext, 
         } else {
           pGroup = *(SSTriggerRealtimeGroup **)px;
         }
-        SSTriggerMetaData meta = {.skey = pSkeys[i], .ekey = pEkeys[i], .ver = pVers[i]};
+        SSTriggerWalMeta meta = {.skey = pSkeys[i], .ekey = pEkeys[i], .ver = pVers[i]};
         code = stRealtimeGroupAddMeta(pGroup, vgId, NULL, &meta, nowNs, 0);
         QUERY_CHECK_CODE(code, lino, _end);
         if ((pContext->pPeriod == NULL || pContext->pPeriod->pReceiving == NULL) && stRealtimeGroupNeedCheck(pGroup) &&
@@ -34386,8 +34709,10 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
         ST_TASK_DLOG("stop fetch wal metas since recovery is done, pool size: %" PRId64, pContext->metaPool.size);
         pContext->continueToFetch = false;
       }
-      if (pContext->metaPool.size >= STREAM_TRIGGER_MAX_METAS) {
-        ST_TASK_DLOG("stop fetch wal metas since meta pool is full, size: %" PRId64, pContext->metaPool.size);
+      int64_t maxPendingMetas = atomic_load_32(&tsStreamTriggerMaxMetas);
+      if (maxPendingMetas > 0 && pContext->metaPool.size >= maxPendingMetas) {
+        ST_TASK_DLOG("stop fetch wal metas since meta pool reached high watermark, size:%" PRId64 " max:%" PRId64,
+                     pContext->metaPool.size, maxPendingMetas);
         pContext->continueToFetch = false;
       }
 
@@ -34517,6 +34842,7 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
         taosArrayClear(pContext->pTempSlices);
       } else {
         QUERY_CHECK_CONDITION(pRsp->contLen > 0, code, lino, _end, TSDB_CODE_INVALID_PARA);
+        pContext->walBlockIdleSinceMonoUs = 0;
         SSTriggerWalNewRsp rsp = {.dataBlock = pProgress->pTrigBlock};
         if (pContext->walMode == STRIGGER_WAL_META_WITH_DATA) {
           rsp.metaBlock = pContext->pMetaBlock;
@@ -34749,6 +35075,7 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
         taosArrayClear(pContext->pTempSlices);
       } else {
         QUERY_CHECK_CONDITION(pRsp->contLen > 0, code, lino, _end, TSDB_CODE_INVALID_PARA);
+        pContext->walBlockIdleSinceMonoUs = 0;
         stPreparePhysicalWalBlock(pTask, &pProgress->walLayoutGeneration[1], pProgress->pCalcBlock);
         SSTriggerWalNewRsp rsp = {.dataBlock = pProgress->pCalcBlock};
         code = tDeserializeSStreamWalDataResponse(pRsp->pCont, pRsp->contLen, &rsp, pContext->pTempSlices);
@@ -35921,7 +36248,7 @@ static int32_t stRealtimeContextProcCalcRsp(SSTriggerRealtimeContext *pContext, 
       }
     }
   } else if (pRsp->code == TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY) {
-    code = stTriggerTaskScheduleCalcRetry(pTask, pContext->sessionId, pReq);
+    code = stTriggerTaskScheduleCalcRetry(pTask, pContext->sessionId, pReq, false);
     if (code != TSDB_CODE_SUCCESS) {
       int32_t releaseCode = stTriggerTaskReleaseRequest(pTask, &pReq, false);
       if (releaseCode != TSDB_CODE_SUCCESS) code = releaseCode;
@@ -39870,7 +40197,7 @@ static int32_t stHistoryContextProcCalcRsp(SSTriggerHistoryContext *pContext, SR
   ST_TASK_DLOG("receive calc response from task:%" PRIx64 ", code:%d", pReq->runnerTaskId, pRsp->code);
 
   if (pRsp->code == TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY) {
-    int32_t code = stTriggerTaskScheduleCalcRetry(pTask, pContext->sessionId, pReq);
+    int32_t code = stTriggerTaskScheduleCalcRetry(pTask, pContext->sessionId, pReq, false);
     if (code == TSDB_CODE_SUCCESS) return code;
     if (pContext->alignedFuture) pContext->alignedFutureCalcError = code;
     int32_t releaseCode = stTriggerTaskReleaseRequest(pTask, &pReq, false);
@@ -39981,7 +40308,8 @@ static int32_t stRealtimeGroupRestoreCheckpointPredecessor(SSTriggerRealtimeGrou
         metas = tSimpleHashGet(pGroup->pWalMetas, key, keyLen);
         if (metas == NULL) return TSDB_CODE_INTERNAL_ERROR;
       }
-      TAOS_CHECK_RETURN(taosObjListAppend(metas, &saved->meta));
+      SSTriggerWalMeta meta = {.skey = saved->meta.skey, .ekey = saved->meta.ekey, .ver = saved->meta.ver};
+      TAOS_CHECK_RETURN(taosObjListAppend(metas, &meta));
     }
     pGroup->oldThreshold = pState->stateOldThreshold;
     pGroup->newThreshold = pState->stateNewThreshold;
@@ -40377,7 +40705,7 @@ static bool stRealtimeGroupGetMaxInternalWalMetaEkey(SSTriggerRealtimeGroup *pGr
   while (pMetas != NULL) {
     SSTriggerReaderDataKey *pReaderKey = tSimpleHashGetKey(pMetas, NULL);
     if (pReaderKey != NULL && pReaderKey->readerKind == STRIGGER_READER_KIND_INTERNAL) {
-      SSTriggerMetaData *pMeta = NULL;
+      SSTriggerWalMeta *pMeta = NULL;
       SObjListIter       metaIter = {0};
       taosObjListInitIter(pMetas, &metaIter, TOBJLIST_ITER_FORWARD);
       while ((pMeta = taosObjListIterNext(&metaIter)) != NULL) {
@@ -40518,7 +40846,7 @@ static void stRealtimeGroupClearMetadatas(SSTriggerRealtimeGroup *pGroup) {
     bool    trackConsumed = pGroup->pReaderConsumedEkeys != NULL && pTask->isVirtualTable;
     if (threshold == INT64_MAX) {
       if (trackConsumed) {
-        SSTriggerMetaData *pMeta = NULL;
+        SSTriggerWalMeta *pMeta = NULL;
         SObjListIter       miter = {0};
         taosObjListInitIter(pMetas, &miter, TOBJLIST_ITER_FORWARD);
         while ((pMeta = taosObjListIterNext(&miter)) != NULL) {
@@ -40527,7 +40855,7 @@ static void stRealtimeGroupClearMetadatas(SSTriggerRealtimeGroup *pGroup) {
       }
       taosObjListClear(pMetas);
     } else if (threshold != INT64_MIN) {
-      SSTriggerMetaData *pMeta = NULL;
+      SSTriggerWalMeta *pMeta = NULL;
       SObjListIter       miter = {0};
       taosObjListInitIter(pMetas, &miter, TOBJLIST_ITER_FORWARD);
       while ((pMeta = taosObjListIterNext(&miter)) != NULL) {
@@ -40674,7 +41002,7 @@ _end:
 }
 
 static int32_t stRealtimeGroupAddMeta(SSTriggerRealtimeGroup *pGroup, int32_t vgId,
-                                      const SSTriggerReaderDataKey *pReaderKey, SSTriggerMetaData *pMeta, int64_t nowNs,
+                                      const SSTriggerReaderDataKey *pReaderKey, SSTriggerWalMeta *pMeta, int64_t nowNs,
                                       int64_t virtualUid) {
   int32_t                   code = TSDB_CODE_SUCCESS;
   int32_t                   lino = 0;
@@ -40833,7 +41161,7 @@ _end:
 
 #ifdef BUILD_TEST_SEAM
 int32_t stTestRealtimeGroupAddMeta(SSTriggerRealtimeGroup *pGroup, int32_t vgId,
-                                   const SSTriggerReaderDataKey *pReaderKey, SSTriggerMetaData *pMeta, int64_t nowNs,
+                                   const SSTriggerReaderDataKey *pReaderKey, SSTriggerWalMeta *pMeta, int64_t nowNs,
                                    int64_t virtualUid) {
   return stRealtimeGroupAddMeta(pGroup, vgId, pReaderKey, pMeta, nowNs, virtualUid);
 }
@@ -40864,7 +41192,7 @@ static int32_t stRealtimeGroupAddVirtualExtCalcMeta(SSTriggerRealtimeGroup *pGro
     QUERY_CHECK_NULL(pMetas, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
   }
 
-  SSTriggerMetaData meta = {.skey = pRange->skey, .ekey = pRange->ekey, .ver = 0};
+  SSTriggerWalMeta meta = {.skey = pRange->skey, .ekey = pRange->ekey, .ver = 0};
   code = taosObjListAppend(pMetas, &meta);
   QUERY_CHECK_CODE(code, lino, _end);
   pContext->lastMetaPoolShrinkMonoUs = 0;
@@ -41664,7 +41992,7 @@ static int32_t stRealtimeContextAddExtDataSlices(SSTriggerRealtimeContext *pCont
         // stRealtimeGroupAddMeta raises skey in place against the target
         // group's own oldThreshold, so every target group must receive an
         // untouched copy of the source range.
-        SSTriggerMetaData meta = {.skey = metaSkey, .ekey = metaEkey + pTask->watermark, .ver = 0};
+        SSTriggerWalMeta meta = {.skey = metaSkey, .ekey = metaEkey + pTask->watermark, .ver = 0};
         bool              metaSuppressed = false;
         if (pTask->isVirtualTable && pBinding != NULL && !stStateTrueForRequiresWalReplay(pTask)) {
           // The shared reader may have been rewound below what this group already committed: trim the
@@ -42580,7 +42908,7 @@ static int32_t stRealtimeGroupDoSlidingCheck(SSTriggerRealtimeGroup *pGroup) {
     int32_t   iter = 0;
     SObjList *pMetas = tSimpleHashIterate(pGroup->pWalMetas, NULL, &iter);
     while (pMetas != NULL) {
-      SSTriggerMetaData *pMeta = NULL;
+      SSTriggerWalMeta *pMeta = NULL;
       SObjListIter       iter2 = {0};
       taosObjListInitIter(pMetas, &iter2, TOBJLIST_ITER_FORWARD);
       if (pTask->ignoreDisorder) {

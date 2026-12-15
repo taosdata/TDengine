@@ -5,7 +5,7 @@ description: "Architecture and execution location"
 sidebar_label: Architecture and location
 ---
 
-# Architecture and execution location {#架构与运行位置}
+# Architecture and execution location {#architecture-and-execution-location}
 
 :::info
 
@@ -19,7 +19,7 @@ Check source connectivity on the collection host. After adding an Xnode, also pr
 
 ![taosX management and data paths](../assets/taosx-architecture.svg)
 
-## 1. Component responsibilities {#组件职责}
+## 1. Component responsibilities {#component-responsibilities}
 
 | Component | Responsibilities operators need to understand |
 | --- | --- |
@@ -34,7 +34,7 @@ Check source connectivity on the collection host. After adding an Xnode, also pr
 
 Dashed lines in the diagram show management relationships; solid lines show data direction. Components can run on different hosts, and a transfer does not necessarily pass through all components. An independent `taosx run` executes on the host where the command is run, outside service task scheduling.
 
-## 2. Choose the collection host {#选择实际采集主机}
+## 2. Choose the collection host {#choose-the-collection-host}
 
 Direct ingestion is possible when the taosX host can reach the source and its platform and dependencies meet the connector requirements. If the source is in an isolated network segment, or the connector requires Windows, use taosX-Agent on a host in that segment with the required dependencies. For example, taosX on Linux requires a Windows collection host running taosX-Agent to ingest OPC DA or PI data.
 
@@ -42,7 +42,7 @@ When using a taosX-Agent proxy, check the networks from Agent to source, Agent t
 
 A TDengine DSN with `+ws` uses WebSocket through taosAdapter. A native connection goes directly to `taosd` and requires the corresponding client dependencies. Do not confuse the taosAdapter port (default 6041) with the taosX gRPC port (default 6055).
 
-## 3. Port mapping {#端口对应关系}
+## 3. Port mapping {#port-mapping}
 
 The following are common defaults and can be changed in a deployment. Confirm the connection direction and host first, then open only the ports needed for the features in use. Do not expose all ports to the public network.
 
@@ -55,11 +55,11 @@ The following are common defaults and can be changed in a deployment. Confirm th
 | `6030` | `taosd` | Native database connections. |
 | `6043` | taosKeeper | Metrics reporting. |
 
-If `client_port_range` is not set for taosX-Agent, the operating system allocates the client source port for management connections. A configured range applies only when enabled; omitted lower and upper bounds default to `49152` and `65535`, respectively. This range applies to client source ports for management connections, not Agent inbound listening ports or all source data connections. See [Agent configuration](../09-reference/02-configuration.md#agent-专用配置) for the exact conditions.
+If `client_port_range` is not set for taosX-Agent, the operating system allocates the client source port for management connections. A configured range applies only when enabled; omitted lower and upper bounds default to `49152` and `65535`, respectively. This range applies to client source ports for management connections, not Agent inbound listening ports or all source data connections. See [Agent configuration](../09-reference/02-configuration.md#agent-specific-configuration) for the exact conditions.
 
 Confirm source database, messaging service, and industrial protocol ports separately from the source configuration.
 
-## 4. Multi-node operation and high availability boundaries {#多节点与高可用边界}
+## 4. Multi-node operation and high availability boundaries {#multi-node-operation-and-high-availability-boundaries}
 
 With multiple available Xnodes, tasks can be rescheduled. For planned maintenance, drain a node to move tasks to other nodes. Before operating, run the following in the taosExplorer Data Browser or taos CLI:
 

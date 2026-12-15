@@ -492,7 +492,11 @@ int32_t ctgProcessRspMsg(void* out, int32_t reqType, char* msg, int32_t msgSize,
     }
     case TDMT_MND_GET_EXT_SOURCE: {
       if (TSDB_CODE_SUCCESS != rspCode) {
-        qError("source:%s, error rsp for get ext source, error:%s", target, tstrerror(rspCode));
+        if (TSDB_CODE_EXT_SOURCE_NOT_FOUND == rspCode) {
+          qDebug("source:%s, ext source not found", target);
+        } else {
+          qError("source:%s, error rsp for get ext source, error:%s", target, tstrerror(rspCode));
+        }
         CTG_ERR_RET(rspCode);
       }
       code = queryProcessMsgRsp[TMSG_INDEX(reqType)](out, msg, msgSize);

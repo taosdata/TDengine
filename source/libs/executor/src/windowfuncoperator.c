@@ -601,11 +601,30 @@ static int32_t winInputStoreGetBlockSlot(SWindowInputStore *pStore, int32_t page
       return terrno;
     }
 
+    // Invalidate the slot before overwriting its cached block: the decode below
+    // replaces this slot's content with the new page, so if the decode or the
+    // row-count check fails, currentPageIndexes[slot] must not keep pointing at
+    // the old page -- a later read of that page would falsely hit the cache and
+    // receive this page's bytes. The new index is registered only after both
+    // checks pass.
+    pStore->currentPageIndexes[slot] = -1;
     blockDataCleanup(pStore->pPageBlocks[slot]);
-    int32_t code = blockDataFromBuf(pStore->pPageBlocks[slot], pPage);
+    // Validate the page image against the page size before trusting any length
+    // stored in it: a damaged page must fail the query instead of driving an
+    // out-of-bounds memcpy (TD-7207665826).
+    int32_t code = blockDataFromBufPage(pStore->pPageBlocks[slot], pPage,
+                                        (size_t)getBufPageSize(pStore->pPool->pBuf));
     releaseBufPage(pStore->pPool->pBuf, pPage);
     if (code != TSDB_CODE_SUCCESS) {
       return code;
+    }
+
+    // The directory records the row count written into this page; the row
+    // locator indexes the block with that count. A torn-but-consistent page can
+    // decode to a different row count, so reject the mismatch instead of reading
+    // past the decoded block.
+    if (pStore->pPageBlocks[slot]->info.rows != pPageInfo->rows) {
+      return TSDB_CODE_FILE_CORRUPTED;
     }
 
     pStore->currentPageIndexes[slot] = pageIndex;

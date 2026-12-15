@@ -6,7 +6,7 @@ description: Publish TDengine subscription results to PostgreSQL
 toc_max_heading_level: 4
 ---
 
-# Publish to PostgreSQL {#发布到-postgresql}
+# Publish to PostgreSQL {#publish-to-postgresql}
 
 :::info
 
@@ -18,14 +18,14 @@ Where to operate: taosExplorer → Data Out → PostgreSQL. Prepare the source i
 
 Data flows TDengine TMQ → taosX → PostgreSQL. To ingest data from PostgreSQL, follow [PostgreSQL](../03-data-ingestion/05-databases/05-postgresql.md).
 
-## 1. Prepare the Environment {#准备环境}
+## 1. Prepare the Environment {#prepare-the-environment}
 
 - Verify that `taosd` and `taosAdapter` are running and that taosX is installed with data publishing support.
 - Use PostgreSQL 12 and later. The target database and schema must already exist. taosX does not create either.
 - Set `WAL_RETENTION_PERIOD` on the source database to a value greater than 0. The source user needs permission to create topics and subscribe. The target user needs permission to write to the table and, if automatic table creation is enabled, to create it.
 - Execution through taosX-Agent or `VIA` is not supported.
 
-## 2. Prepare Data {#准备数据}
+## 2. Prepare Data {#prepare-data}
 
 Run the following SQL in the `taos` CLI or taosExplorer to create an example supertable and insert a row. You do not need to create a topic manually.
 
@@ -42,11 +42,11 @@ INSERT INTO dataout_demo.meter01 USING dataout_demo.meters TAGS (1)
 VALUES (NOW, 10.5, 220);
 ```
 
-## 3. Create a PostgreSQL Data Out Task {#创建发布任务}
+## 3. Create a PostgreSQL Data Out Task {#create-a-postgresql-data-out-task}
 
 In taosExplorer, open **Data Out**, click **Create New Task**, enter a task name, and select **PostgreSQL** as the data target type.
 
-### 3.1 TDengine Subscription {#订阅配置}
+### 3.1 TDengine Subscription {#tdengine-subscription}
 
 ![TDengine subscription settings](../../assets/no-code-delivery-rdb-subscription.webp)
 
@@ -64,7 +64,7 @@ In taosExplorer, open **Data Out**, click **Create New Task**, enter a task name
 
 For this example, use `SELECT ts, tbname, current, voltage FROM dataout_demo.meters`. For more about query topics and consumer positions, see [Data Subscription](../../06-data-subscription/index.md).
 
-### 3.2 Connection and Authentication {#连接与认证}
+### 3.2 Connection and Authentication {#connection-and-authentication}
 
 Under **Connection**, enter the host, port (default `5432`), and the name of an existing database such as `rdb_out`. Under **Authentication**, enter the database user and password.
 
@@ -73,7 +73,7 @@ Under **Connection**, enter the host, port (default `5432`), and the name of an 
 - **Application Name**: Optional name for identifying the connection in PostgreSQL.
 - **SSL Mode**: Choose `DISABLE`, `ALLOW`, `PREFER`, or `REQUIRE` to match the PostgreSQL server’s TLS configuration.
 
-### 3.3 Target Table {#目标表配置}
+### 3.3 Target Table {#target-table}
 
 ![PostgreSQL target table with a composite primary key](../../assets/no-code-delivery-pg-target.webp)
 
@@ -83,13 +83,13 @@ Under **Connection**, enter the host, port (default `5432`), and the name of an 
 - **Primary Key**: Fetch the result columns and select up to 16 columns. The form initially selects the first eligible column. Select `ts` and `tbname` as the composite key in this example. If you select only `ts`, rows from different child tables at the same timestamp can overwrite one another.
 - **Timestamp Storage**: With **Auto**, millisecond and microsecond timestamps use a date-time type and nanosecond timestamps use `BIGINT`. With `BIGINT`, all timestamps are stored as raw integers.
 
-### 3.4 Advanced {#高级选项}
+### 3.4 Advanced {#advanced}
 
 - **Batch Size**: maximum rows written per batch, default 1000.
 - **Batch Timeout (ms)**: maximum wait before a batch is written, default 1000.
 - **Write Timeout** and **Max Retry Time**: configurable through DSN parameters, default to 60 and 180 seconds.
 
-### 3.5 Connectivity Check and Preview {#连通性检查与预览}
+### 3.5 Connectivity Check and Preview {#connectivity-check-and-preview}
 
 1. Click **Check Connection** to check that the query returns a compatible result schema and that the target is reachable. This check does not create a topic. For query-topic restrictions, use the full preview or start the task.
 2. Set **Row Count** and **Wait Time (s)** and click **Preview Data**. The preview returns when it reaches either limit. Review the sample rows, the table creation statement (if a table needs to be created), and the write statement template. Preview does not write to the target database or alter the task’s consumer position.
@@ -97,7 +97,7 @@ Under **Connection**, enter the host, port (default `5432`), and the name of an 
 
 ![PostgreSQL Data Out preview](../../assets/no-code-delivery-pg-preview.webp)
 
-## 4. Verify the Target Table {#验收目标表}
+## 4. Verify the Target Table {#verify-the-target-table}
 
 Confirm the target database and table in a PostgreSQL client. Then run the following in the source cluster's taosExplorer **Data Browser** or taos CLI:
 
@@ -124,7 +124,7 @@ Connectivity checks and previews do not replace verification of actual writes. P
 
 :::
 
-## 5. DSN Example {#dsn-示例}
+## 5. DSN Example {#dsn-example}
 
 The following source and target DSN fragments belong in a task definition; they are not standalone SQL statements. For complete task syntax, see [SQL Management](../09-reference/04-sql-management.md).
 
@@ -147,7 +147,7 @@ Data publishing parameters for the target DSN:
 | `write_timeout`  | Timeout of one batch write                                         | `60s`    |
 | `max_retry_time` | Total retry time for a recoverable error, at most 240 seconds      | `180s`   |
 
-## 6. Type Mapping {#类型映射}
+## 6. Type Mapping {#type-mapping}
 
 When taosX creates the table, it maps result columns as follows:
 
@@ -169,7 +169,7 @@ When taosX creates the table, it maps result columns as follows:
 | `JSON` (tags only)            | `JSONB`                             |
 | `DECIMAL` / `DECIMAL64`       | not supported                       |
 
-## 7. Write Semantics {#写入语义}
+## 7. Write Semantics {#write-semantics}
 
 taosX creates a TMQ query topic from the subscription SQL, writes batches to the target table by primary key, and commits the consumer position only after each write succeeds.
 
@@ -179,7 +179,7 @@ taosX creates a TMQ query topic from the subscription SQL, writes batches to the
 - **Deletes are not propagated**: data deleted in TDengine is kept in the target table.
 - **Tag values**: tag values are read as they are in TDengine at consumption time.
 
-## 8. Troubleshooting {#故障排查}
+## 8. Troubleshooting {#troubleshooting}
 
 | Symptom | Next check |
 | --- | --- |
@@ -191,13 +191,13 @@ taosX creates a TMQ query topic from the subscription SQL, writes batches to the
 
 For other task, write, or runtime issues, see [Troubleshoot by Symptom](../08-operations/06-troubleshooting.md).
 
-## 9. Stop and Resume {#停止与恢复}
+## 9. Stop and Resume {#stop-and-resume}
 
 Stop and start the original task in the Data Out task list, keeping its subscription SQL, target table, and consumer group ID. After resuming, use section 4 to check primary keys, timestamps, and business values around the interruption. Also check task activity and write errors.
 
 Changing the consumer group ID uses a new consumer group. Do not change it merely to resume a task. If historical data needs resynchronization, first check the retained source range as described in section 10, then decide whether to use a new group. Restarting cannot recover source data that has been deleted or expired.
 
-## 10. Limitations {#限制}
+## 10. Limitations {#limitations}
 
 - One subscription SQL and one target table per task. Changing the SQL, the table, the primary key, or the timestamp storage requires a new task.
 - A target table can be written by only one task and should have no other writers.
@@ -206,7 +206,7 @@ Changing the consumer group ID uses a new consumer group. Do not change it merel
 - Data subject to a task stop or backlog longer than the WAL retention period of the source is skipped. taosX reports a warning in the task activity when it detects this; change the consumer group ID and restart with `earliest` and TSDB Data enabled to resynchronize historical data still retained at the source. This cannot recover data deleted or expired at the source.
 - Topic columns are fixed at creation, so columns added to the source table later are not synchronized.
 
-## 11. Performance and Observability {#性能与可观测性}
+## 11. Performance and Observability {#performance-and-observability}
 
 Task metrics include messages read, rows written, batches written, retries, write errors, elapsed time of the last write, WAL data gaps, and the consumer progress per vgroup.
 

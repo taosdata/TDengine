@@ -102,6 +102,10 @@ struct STFileSet {
   TSKEY        lastCommit;
   TSKEY        lastMigrate;
   TSKEY        lastRollup;  // rollup only if lastRollup > lastCommit or expLevel increased
+  int64_t      lastEdit;    // monotonically increasing version bumped by *every* fileset layout
+                            // edit (commit/merge/compact/ssmigrate/rollup); used to invalidate
+                            // caches that are keyed by fileset layout (e.g. STT statis cache)
+                            // without relying on edit-type-specific timestamps.
 
   SVATaskID mergeTask;
   SVATaskID compactTask;

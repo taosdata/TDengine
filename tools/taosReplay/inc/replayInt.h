@@ -28,6 +28,11 @@
 extern "C" {
 #endif
 
+/* Rounds a bare --start-time implies; see replayResolveRepeat. */
+#define REPLAY_REPEAT_DEFAULT 24
+/* Gap between the last write of one round and the first write of the next. */
+#define REPLAY_ROUND_GAP_US INT64_C(1000)
+
 #define REPLAY_MAX_INPUTS 32
 
 /* Total segment files a run can load, shared across ALL --input paths (not per input).
@@ -36,20 +41,42 @@ extern "C" {
 #define REPLAY_MAX_SEGMENTS (REPLAY_MAX_INPUTS * 8)
 #define REPLAY_MAX_MAPS   32
 #define REPLAY_MAX_CREDS  32
-/* Hard cap: reaching it aborts input loading with REPLAY_EXIT_INPUT rather than
- * silently truncating the event stream.
+/* Databases a run can skip (--skip-db). The list is tiny by construction: it
+ * names system/monitoring databases, not user databases. */
+#define REPLAY_MAX_SKIP_DBS 8
+/* Default cap on loaded events. Reaching it no longer aborts the run: loading
+ * stops, a WARNING is printed, and the accepted prefix is replayed, so an
+ * oversized recording degrades into a shorter replay instead of a hard failure.
  *
- * This is a MEMORY BUDGET, not a coverage guarantee. The array costs sizeof(SReplayEvent)
- * per event, so 5M events is ~1.8 GB of resident memory (plus the segment buffers).
+ * This is still a MEMORY BUDGET, not a coverage guarantee. The array costs
+ * sizeof(SReplayEvent) per event, so 20M events is ~7 GB of resident memory
+ * (plus the segment buffers).
  *
  * Do not derive it from WLR_SEGMENT_ROTATE_SIZE: the recorder rotates on bytes, so a
  * segment of small frames holds far more events than the measured ~250 bytes/event
  * average -- a 1 GiB segment of minimum-size frames is ~32M events, and a session that
  * rotates into several segments accumulates in a single session, so the cap can be
- * reached long before the recording is large. Long sessions therefore have to be split,
- * or loaded in pieces; bounding the recorder by event count as well is the real fix. */
-#define REPLAY_MAX_EVENTS 5000000
+ * reached long before the recording is large. Bounding the recorder by event count
+ * as well is the real fix. */
+#define REPLAY_MAX_EVENTS 20000000
 
+/* Upper bound accepted by --max-events.
+ *
+ * Raising the cap trades resident memory for coverage, and the event array is
+ * not the only cost: every segment file is held in memory whole as well. Beyond
+ * this ceiling the run needs tens of GB just for the array, so a clean
+ * REPLAY_CAP_NOMEM diagnosis would degrade into an OOM kill. */
+#define REPLAY_MAX_EVENTS_CEILING 50000000
+
+
+/* The raw schemaless family carries newline-separated text directly; the line family
+ * wraps the same lines in a length-prefixed payload. One predicate so the replay path and
+ * the --start-time probe can never disagree about which shape they hold. */
+static inline bool replaySmlEventIsRaw(uint16_t apiType) {
+  return apiType == WLR_API_SML_INSERT_RAW || apiType == WLR_API_SML_INSERT_RAW_WITH_REQID ||
+         apiType == WLR_API_SML_INSERT_RAW_TTL || apiType == WLR_API_SML_INSERT_RAW_TTL_WITH_REQID ||
+         apiType == WLR_API_SML_INSERT_RAW_TTL_WITH_REQID_TBNAME_KEY;
+}
 
 static inline bool replayPhaseTerminatesCall(uint16_t apiType, bool stmt2Async, uint16_t phase) {
   if (phase == WLR_PHASE_DONE) return true;
@@ -68,6 +95,8 @@ static inline bool replayPhaseTerminatesCall(uint16_t apiType, bool stmt2Async, 
 #define REPLAY_EXIT_CONN     3
 #define REPLAY_EXIT_PARTIAL  4
 #define REPLAY_EXIT_INTERNAL 5
+
+typedef struct SReplayDedup SReplayDedup;
 
 typedef enum {
   REPLAY_MODE_NONE = 0,
@@ -102,6 +131,62 @@ typedef struct {
   bool        allowAsyncOverlap;
   bool        verbose;
   int32_t     unfinishedTimeoutSec;
+  /* Input event cap; 0 means REPLAY_MAX_EVENTS. --max-events raises it for a
+   * recording that legitimately carries more events than the default budget. */
+  int32_t     maxEvents;
+  /*
+   * Replay start time and repetition (DS 6.23).
+   *
+   * A recorded write carries the instant it happened, so replaying the same session
+   * twice writes the same primary keys and the second pass overwrites the first.
+   * --start-time rebases the recording instead of merely nudging it: the recorded
+   * absolute times are dropped and only the deltas between them survive.
+   *
+   * Round r (zero based) writes at
+   *   startTimeUs + (recorded_ts - dataMinUs) + r * (dataMaxUs - dataMinUs + 1ms)
+   * which is the single constant offset replayMain computes below. Because every
+   * recorded thread shares one timeline, that one offset also gives each thread its
+   * own anchor: the earliest write lands exactly on startTimeUs, and a thread whose
+   * first write is later by d starts at startTimeUs + d.
+   */
+  bool    haveStartTime;
+  /* "now" is kept symbolic until the input is loaded, so the replay starts at the
+   * instant the round actually begins rather than at argument parsing. */
+  bool    startTimeIsNow;
+  /* Resolved start instant, microseconds since the epoch; meaningful only with
+   * haveStartTime. */
+  int64_t startTimeUs;
+  /* Rounds (>= 1): 24 by default with --start-time, otherwise 1. */
+  int32_t repeat;
+  /* Offset of the round currently executing; set by replayMain. 0 = as recorded. */
+  int64_t timeShiftUs;
+  /*
+   * Report by exception (--drop-unchanged): a row of `INSERT ... VALUES` whose fields
+   * other than the timestamp match the last row written to the same table is dropped.
+   * dropTolerance is the absolute deadband for float literals. The filter state lives
+   * in main and spans all rounds, so a repetition continues the same exception stream.
+   */
+  bool          dropUnchanged;
+  double        dropTolerance;
+  SReplayDedup *dedup;
+  /*
+   * Databases whose calls are dropped at load time (--skip-db, repeatable).
+   * The skipped list always contains the default {"log"} and each --skip-db value
+   * is added to it: recording a workload also records the monitoring clients
+   * writing into the log database, and replaying those only muddies the target's
+   * own log data. A single "none" entry disables skipping entirely, so nothing is
+   * filtered.
+   */
+  const char *skipDbs[REPLAY_MAX_SKIP_DBS];
+  int32_t     skipDbCount;
+  /*
+   * --no-follow-clock. With --start-time now the round loop waits for the local
+   * clock before a round whose planned start is still in the future, so the replay
+   * timeline does not drift further ahead from one round to the next. Set this to
+   * keep rounds back-to-back (the old behaviour, useful when loading data as fast
+   * as possible).
+   */
+  bool noFollowClock;
 } SReplayOpts;
 
 /*
@@ -200,7 +285,7 @@ typedef struct {
  * Deriving it from sizeof instead of a per-event byte count keeps the two numbers from
  * drifting apart silently, and keeps a field addition from breaking the build. */
 typedef char replay_max_events_memory_check[
-    (REPLAY_MAX_EVENTS * sizeof(SReplayEvent) <= (2ull << 30)) ? 1 : -1];
+    (REPLAY_MAX_EVENTS * sizeof(SReplayEvent) <= (8ull << 30)) ? 1 : -1];
 
 typedef struct {
   uint8_t *buf; /* whole segment contents; events alias into this */
@@ -220,9 +305,19 @@ typedef struct {
   SReplayEvent *events;
   int32_t       eventCount;
   int32_t       eventCap;
+  /* Event cap for this run: --max-events, or REPLAY_MAX_EVENTS by default. */
+  int32_t       eventMax;
 
   /* Completeness, as observed while loading (DS 6.15.1). */
   bool structurallyComplete;
+  /* Calls removed at load time because they target a skipped database
+   * (--skip-db). They never reach the round loop, so they are counted here
+   * rather than in the per-round report. */
+  int32_t skippedDbCalls;
+  int32_t skippedDbEvents;
+  /* The event cap was reached, so the loaded events are only a prefix of the
+   * input. This is NOT a defect: the prefix is replayed on purpose. */
+  bool truncatedByCap;
   bool sawSessionStop;
   bool sawFatal;
   bool tornTail;
@@ -247,16 +342,147 @@ static_assert(sizeof(SReplaySession) <= 16 * 1024, "SReplaySession exceeds stack
 _Static_assert(sizeof(SReplaySession) <= 16 * 1024, "SReplaySession exceeds stack-safety budget");
 #endif
 
+/* Effective event cap of a run. One definition so the loading loop and its
+ * diagnostics can never disagree about which limit was hit. */
+static inline int32_t replayEventLimit(const SReplaySession *session) {
+  return session->eventMax > 0 ? session->eventMax : REPLAY_MAX_EVENTS;
+}
+
 /* replayInput.c */
 /* Returns one of the REPLAY_EXIT_* codes defined above. */
 int32_t replayLoadInputs(const SReplayOpts *opts, SReplaySession *session);
 void    replayFreeSession(SReplaySession *session);
+/*
+ * Does `sql` name `db` as a qualifier ("db.tbl", "`db`.`tbl`") or in a leading
+ * USE statement? Single-quoted literals are skipped, so a value such as
+ * 'log.1' is not mistaken for a database reference. Exposed for the unit tests.
+ */
+bool replaySqlReferencesDb(const char *sql, uint32_t len, const char *db);
+/*
+ * Drop load-time calls that target a skipped database (--skip-db) and compact the
+ * event array in place, following each connection's default database through
+ * connect / select_db / USE and dropping the fetch/free/STMT calls that belong to a
+ * dropped call. Returns 0, or -1 when bookkeeping memory cannot be allocated.
+ * Exposed for the unit tests.
+ */
+int32_t replayDropSkippedDbCalls(SReplaySession *session, const SReplayOpts *opts);
 void    replayPrintInspect(const SReplayOpts *opts, const SReplaySession *session);
 /* Writes one JSONL/CSV record per event. Returns one of the REPLAY_EXIT_* codes. */
 int32_t replayPrintExport(const SReplayOpts *opts, const SReplaySession *session);
 
 /* replayExec.c */
 int32_t replayExecute(const SReplayOpts *opts, SReplaySession *session);
+/*
+ * Measure the write timestamps this session would produce, in microseconds since the
+ * epoch, and lower/raise *minUs/*maxUs accordingly (callers seed them with INT64_MAX
+ * and INT64_MIN). Callers pass the true data range rather than the event wall-clock
+ * range because --start-time anchors on the former: a client that backfills history
+ * writes timestamps far away from the instant it called, and only those matter.
+ */
+void replayProbeWriteTimestamps(const SReplaySession *session, int64_t *minUs, int64_t *maxUs);
+
+/* replayShift.c */
+/*
+ * Rewrite the timestamps of one replayed write so a repetition lands on new primary
+ * keys instead of overwriting the previous round.
+ *
+ * Both helpers return a freshly allocated NUL-terminated buffer (outLen receives the
+ * byte length excluding the NUL), or NULL when the payload needs no rewrite -- a
+ * non-write statement, a payload with no shiftable timestamp, or shiftUs == 0. The
+ * caller then keeps using the original buffer. Returning NULL for "unchanged" keeps
+ * the common path free of extra copies.
+ */
+char *replayShiftSqlTimestamps(const char *sql, int32_t len, int64_t shiftUs, int32_t *outLen);
+char *replayShiftSmlTimestamps(const char *payload, int32_t len, int32_t precision, int64_t shiftUs,
+                               int32_t *outLen);
+/* Single line of the SML char*[] form; same contract as above. */
+char *replayShiftSmlLine(const char *line, int32_t len, int32_t precision, int64_t shiftUs,
+                         int32_t *outLen);
+
+/*
+ * --start-time value: an ISO 8601 date-time ('YYYY-MM-DD[ T]HH:MM:SS[.frac][Z|+hh:mm]',
+ * a bare date, timezone suffix optional and absent meaning local time), an epoch integer
+ * of 10/13/16/19 digits (s/ms/us/ns), or the word "now" in any case, which is reported
+ * through *isNow instead of being resolved here.
+ */
+bool replayParseStartTime(const char *text, int64_t *outUs, bool *isNow);
+/* Format an instant as 'YYYY-MM-DD HH:MM:SS.mmm' in local time (banner output). */
+bool replayFormatLocalTime(int64_t us, char *out, size_t outCap);
+
+/*
+ * Resolve --repeat against --start-time. Zero means "not given" and resolves to 24 when
+ * an origin exists and to 1 otherwise; more than one round without an origin is
+ * rejected, because every round would rewrite the recorded timestamps.
+ */
+bool replayResolveRepeat(bool haveStartTime, int32_t requested, int32_t *out);
+
+/*
+ * Round stepping. cycle = recorded span + 1 ms, so the next round starts strictly after
+ * the previous round's last write; a zero span still advances by 1 ms. shift(r) rebases
+ * the recording onto startTimeUs and then advances r whole cycles, which is the single
+ * constant offset the rewrite helpers apply.
+ */
+int64_t replayRoundCycleUs(int64_t spanUs);
+int64_t replayRoundShiftUs(int64_t startTimeUs, int64_t dataMinUs, int64_t spanUs, int32_t round);
+/* Microseconds the round loop still has to wait before round `round` may start,
+ * so that the round does not begin ahead of the local clock and the offset does
+ * not accumulate across rounds. 0 means "start now". Only used when the anchor
+ * came from --start-time now. */
+int64_t replayWallClockWaitUs(int64_t startTimeUs, int64_t cycleUs, int32_t round, int64_t nowUs);
+
+/* Probe only: lowest/highest rewritten timestamp of one write, in microseconds since
+ * the epoch, following exactly the same rules as the rewrite helpers above. */
+void replayProbeSqlTimestamps(const char *sql, int32_t len, int64_t *minUs, int64_t *maxUs);
+void replayProbeSmlTimestamps(const char *payload, int32_t len, int32_t precision, int64_t *minUs,
+                              int64_t *maxUs);
+void replayProbeSmlLine(const char *line, int32_t len, int32_t precision, int64_t *minUs, int64_t *maxUs);
+
+/*
+ * Shift the TIMESTAMP columns of one recorded STMT/STMT2 bind payload and return a
+ * freshly encoded blob (outLen receives its length), or NULL when the payload has no
+ * shiftable timestamp column and the caller should bind the recorded bytes unchanged.
+ *
+ * The recording stores bound values as raw integers in the database precision, which is
+ * not part of the bind call, so the unit is inferred from the magnitude of the column's
+ * first non-null value (10/13/16/19 digits = s/ms/us/ns). A column whose values fit none
+ * of those is left alone rather than shifted by a guessed factor. Only column values are
+ * touched: tag payloads and table-name lists are not time series data.
+ */
+uint8_t *replayShiftBindTimestamps(const uint8_t *blob, uint32_t blobLen, int64_t shiftUs,
+                                   uint32_t *outLen);
+
+/* replayDedup.c */
+typedef struct {
+  int64_t rowsKept;
+  int64_t rowsDropped;
+  int64_t stmtsRewritten; /* some rows dropped, the rest sent */
+  int64_t stmtsDropped;   /* every row dropped, nothing sent */
+  int64_t tables;
+} SReplayDedupStats;
+
+SReplayDedup *replayDedupCreate(double tolerance);
+void          replayDedupDestroy(SReplayDedup *d);
+/*
+ * Filter one statement. Returns a freshly allocated NUL-terminated rewrite holding only
+ * the changed rows (outLen receives its length), or NULL when the statement is sent as
+ * is: not a plain INSERT ... VALUES, nothing unchanged, or every row unchanged. The last
+ * case sets *allDropped and the caller must not send anything. Thread safe.
+ */
+char *replayDedupSql(SReplayDedup *d, int32_t sessionIdx, uint64_t connId, const char *sql, int32_t len,
+                     int32_t *outLen, bool *allDropped);
+/*
+ * Current database of a recorded connection, used to resolve bare table names. Set at
+ * connect (empty when there is none), on a successful taos_select_db, and on a
+ * successful USE statement through replayDedupNoteUse.
+ */
+void  replayDedupSetDb(SReplayDedup *d, int32_t sessionIdx, uint64_t connId, const char *db, int32_t dbLen);
+void  replayDedupNoteUse(SReplayDedup *d, int32_t sessionIdx, uint64_t connId, const char *sql, int32_t len);
+/* A statement dropped whole still has recorded fetch/free calls on its result. */
+void  replayDedupNoteDroppedResult(SReplayDedup *d, int32_t sessionIdx, uint64_t resultId);
+bool  replayDedupResultDropped(SReplayDedup *d, int32_t sessionIdx, uint64_t resultId, bool consume);
+void  replayDedupGetStats(SReplayDedup *d, SReplayDedupStats *out);
+/* Field comparison used by the filter, exposed for tests. */
+bool  replayDedupFieldEqual(const char *a, int32_t aLen, const char *b, int32_t bLen, double tolerance);
 
 #ifdef __cplusplus
 }

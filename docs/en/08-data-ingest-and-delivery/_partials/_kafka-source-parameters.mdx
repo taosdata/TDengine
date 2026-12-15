@@ -1,6 +1,6 @@
 import Link from '@docusaurus/Link';
 
-## 10. Kafka read parameters {#kafka-读取参数}
+## 10. Kafka read parameters {#kafka-read-parameters}
 
 The following parameters belong to the Kafka source DSN in `taosx run --from`. Consumption and read-specific parameters do not apply to `--to` publishing; connection authentication definitions are also reused for Kafka publishing. None of these query keys are standalone CLI options with the same names.
 
@@ -8,7 +8,7 @@ This table lists 28 named parameters covering connection authentication, consump
 
 Specify `host:port` for each address in the DSN, separating multiple Brokers with commas. Use source-administrator-provided addresses and ports; do not assume an omitted port becomes 9092. The actual collection process must also be able to access advertised Broker addresses. Required conditions below refer to normal collection and the selected authentication method. Parser acceptance of an empty value does not make the configuration usable.
 
-### 10.1 Consumption and positions {#消费与位置}
+### 10.1 Consumption and positions {#consumption-and-positions}
 
 | Parameter and type | When unset and unit | Required and conditions | Usage |
 | --- | --- | --- | --- |
@@ -21,7 +21,7 @@ Specify `host:port` for each address in the DSN, separating multiple Brokers wit
 | <Link id="kafka-source-enable-group-instance-id" /> `enable_group_instance_id`<br />Boolean | false<br />Unit: none | No; true sets instance identifiers for created consumers | The collector generates the identifiers; they are not user-defined fixed names. The same identifier is not guaranteed across process restarts, nor is rebalancing avoidance. Invalid boolean values also fall back to false; use only true or false. |
 | <Link id="kafka-source-char-encoding" /> `char_encoding`<br />Enum string | No character transcoding<br />Unit: none | No; before message-body parsing | Case-sensitive UTF_8, GBK, GB18030, or BIG5. UTF_8 and omission perform no transcoding; other encodings convert to UTF-8. Still verify subsequent parsing with real messages. |
 
-### 10.2 Reading and commits {#读取与提交}
+### 10.2 Reading and commits {#reading-and-commits}
 
 | Parameter and type | When unset and unit | Required and conditions | Usage |
 | --- | --- | --- | --- |
@@ -35,7 +35,7 @@ Specify `host:port` for each address in the DSN, separating multiple Brokers wit
 | <Link id="kafka-source-fetch-crc-validation" /> `fetch_crc_validation`<br />Boolean | Not explicitly set; left to the Kafka client<br />Unit: none | No; controls CRC validation of consumed messages when explicit | Use true or false. Do not describe omission as always disabled. This check does not replace comparison of source and target business records. |
 | <Link id="kafka-source-connection-idle-timeout" /> `connection_idle_timeout`<br />Duration string | Not explicitly set; left to the Kafka client<br />Unit: explicit, such as 5m | No; Broker idle-connection closure | Controls idle connections, not task idle exit. Coordinate with source connection policies; this value cannot fix authentication or advertised-address errors. |
 
-### 10.3 Connection and authentication {#连接与认证}
+### 10.3 Connection and authentication {#connection-and-authentication}
 
 | Parameter and type | When unset and unit | Required and conditions | Usage |
 | --- | --- | --- | --- |
@@ -53,11 +53,11 @@ Specify `host:port` for each address in the DSN, separating multiple Brokers wit
 
 These connection authentication fields apply to both Kafka ingestion and Kafka publishing and are maintained here together. Consumption positions, read batches, and extension entry points remain direction-specific; do not copy the entire configuration into publishing settings.
 
-### 10.4 Authentication and extension considerations {#认证与扩展设置注意事项}
+### 10.4 Authentication and extension considerations {#authentication-and-extension-considerations}
 
 **TLS boundary: Kafka's default connection configuration disables TLS endpoint hostname verification. Configuring a CA and enabling TLS does not mean Broker hostnames are strictly verified.** If security policies require this identity check, confirm a compliant delivery solution with the security administrator and technical support first. Connectivity success does not constitute successful security verification.
 
-For `ca`, `cert`, and `cert_key`, the actual collection process reads the text specified by `@文件`. Prefer absolute paths and restrict access. A Kerberos keytab's `@相对路径` instead resolves relative to `data_dir`; these meanings are not interchangeable. When using an Agent, confirm actual file locations according to Agent deployment and file delivery. Opening a file in the browser does not prove the collection process has permission.
+For `ca`, `cert`, and `cert_key`, the actual collection process reads the text specified by `@file`. Prefer absolute paths and restrict access. A Kerberos keytab's `@relative_path` instead resolves relative to `data_dir`; these meanings are not interchangeable. When using an Agent, confirm actual file locations according to Agent deployment and file delivery. Opening a file in the browser does not prove the collection process has permission.
 
 If no explicit GSSAPI initialization command is configured, this template is used. This describes a command template, not a standalone example to paste directly into PowerShell or Bash:
 

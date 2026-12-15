@@ -1833,6 +1833,14 @@ class VnodeStreamWalRecoveryTest : public VnodeStreamSetTableTest {
 
   void append(int64_t ver, int64_t uid = 101, std::initializer_list<int64_t> offsets = {0},
               int8_t dataFlag = CV_FLAG_VALUE, int64_t suid = 0) {
+    SSubmitReq2 submit{};
+    submit.aSubmitTbData = taosArrayInit(1, sizeof(SSubmitTbData));
+    addSubmitTable(submit, ver, uid, offsets, dataFlag, suid);
+    appendSubmitRequest(ver, submit);
+  }
+
+  void addSubmitTable(SSubmitReq2 &submit, int64_t ver, int64_t uid, std::initializer_list<int64_t> offsets,
+                      int8_t dataFlag = CV_FLAG_VALUE, int64_t suid = 0) {
     SSubmitTbData table = {};
     table.uid = uid;
     table.suid = suid;
@@ -1852,7 +1860,7 @@ class VnodeStreamWalRecoveryTest : public VnodeStreamSetTableTest {
       }
       ASSERT_NE(nullptr, taosArrayPush(table.aCol, &column));
     }
-    appendSubmit(ver, table);
+    ASSERT_NE(nullptr, taosArrayPush(submit.aSubmitTbData, &table));
   }
 
   void appendRows(int64_t ver, int64_t uid, std::initializer_list<int64_t> timestamps,
@@ -1902,6 +1910,10 @@ class VnodeStreamWalRecoveryTest : public VnodeStreamSetTableTest {
     ASSERT_EQ(0, tEncodeSubmitReq(&encoder, &submit));
     tEncoderClear(&encoder);
     tDestroySubmitReq(&submit, TSDB_MSG_FLG_ENCODE);
+    appendSubmitBody(ver, body);
+  }
+
+  void appendSubmitBody(int64_t ver, std::vector<char> &body) {
     SWalSyncInfo sync = {};
     ASSERT_EQ(0, walAppendLog(vnode_.pWal, ver, TDMT_VND_SUBMIT, sync, body.data(), body.size(), 0, nullptr));
     ASSERT_EQ(0, walCommit(vnode_.pWal, ver));
@@ -3293,6 +3305,140 @@ TEST_F(VnodeStreamWalRecoveryTest, MetaCutoffKeepsFirstLaterRecordForNextRequest
   requestMeta(0, 1000002000LL, 0, 2, {0, 1});
   requestMeta(2, 1000003000LL, 0, 3, {2});
   requestMeta(3, INT64_MAX, TSDB_CODE_STREAM_NO_DATA, 3, {});
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, MetaKeepsRollupGroupsAcrossNestedAutoCreate) {
+  reader_.isVtableStream = false;
+  reader_.isRollupReader = true;
+  reader_.tableType = TSDB_SUPER_TABLE;
+  reader_.suid = 123;
+  qStreamDestroyTableInfo(&reader_.tableList);
+  ASSERT_EQ(0, initStreamTableListInfo(&reader_.tableList, UIDMAP_MULTI));
+  ASSERT_EQ(0, qStreamSetTableList(&reader_.tableList, 101, 0));
+  ASSERT_EQ(0, qStreamSetTableList(&reader_.tableList, 101, 42));
+  ASSERT_EQ(0, qStreamSetTableList(&reader_.tableList, 102, 0));
+
+  SSubmitReq2 submit{};
+  submit.aSubmitTbData = taosArrayInit(2, sizeof(SSubmitTbData));
+  addSubmitTable(submit, 0, 101, {2, 4}, CV_FLAG_VALUE, reader_.suid);
+  addSubmitTable(submit, 0, 102, {8}, CV_FLAG_VALUE, reader_.suid);
+  auto *table = static_cast<SSubmitTbData *>(taosArrayGet(submit.aSubmitTbData, 0));
+  table->flags |= SUBMIT_REQ_AUTO_CREATE_TABLE;
+  auto *child = static_cast<SVCreateTbReq *>(taosMemoryCalloc(1, sizeof(SVCreateTbReq)));
+  ASSERT_NE(nullptr, child);
+  table->pCreateTbReq = child;
+  child->type = TSDB_CHILD_TABLE;
+  child->uid = table->uid;
+  child->name = taosStrdup("child");
+  child->ctb.suid = reader_.suid;
+  child->ctb.stbName = taosStrdup("stable");
+  STagVal slot{};
+  SArray empty{0, 1, sizeof(slot), &slot};
+  STag *tag = nullptr;
+  ASSERT_EQ(0, tTagNew(&empty, 1, false, &tag));
+  child->ctb.pTag = reinterpret_cast<uint8_t *>(tag);
+  appendSubmitRequest(0, submit);
+  requestMeta(0, INT64_MAX, 0, 1, {0, 0});
+
+  auto *block = static_cast<SSDataBlock *>(reader_.metaBlock);
+  ASSERT_NE(nullptr, block);
+  ASSERT_EQ(2, block->info.rows);
+  auto *groups = static_cast<SColumnInfoData *>(taosArrayGet(block->pDataBlock, STREAM_WAL_META_GID_COL));
+  auto *ends = static_cast<SColumnInfoData *>(taosArrayGet(block->pDataBlock, STREAM_WAL_META_EKEY_COL));
+  auto *counts = static_cast<SColumnInfoData *>(taosArrayGet(block->pDataBlock, STREAM_WAL_META_ROLLUP_TBCOUNT_COL));
+  ASSERT_NE(nullptr, counts);
+  int parent = *reinterpret_cast<int64_t *>(colDataGetData(groups, 0)) == 0 ? 0 : 1;
+  EXPECT_EQ(0, *reinterpret_cast<int64_t *>(colDataGetData(groups, parent)));
+  EXPECT_EQ(42, *reinterpret_cast<int64_t *>(colDataGetData(groups, 1 - parent)));
+  EXPECT_EQ(1008, *reinterpret_cast<int64_t *>(colDataGetData(ends, parent)));
+  EXPECT_EQ(1004, *reinterpret_cast<int64_t *>(colDataGetData(ends, 1 - parent)));
+  EXPECT_EQ(2, *reinterpret_cast<int32_t *>(colDataGetData(counts, parent)));
+  EXPECT_EQ(1, *reinterpret_cast<int32_t *>(colDataGetData(counts, 1 - parent)));
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, MetaRejectsTableFrameBeyondSubmitBoundary) {
+  std::vector<char> body(sizeof(SSubmitReq2Msg) + 32);
+  SEncoder encoder{};
+  tEncoderInit(&encoder, reinterpret_cast<uint8_t *>(body.data()) + sizeof(SSubmitReq2Msg), 32);
+  ASSERT_EQ(0, tStartEncode(&encoder));
+  ASSERT_EQ(0, tEncodeU64v(&encoder, 1));
+  ASSERT_EQ(0, tEncodeI32(&encoder, 8));  // Table bytes are outside the declared submit frame.
+  tEndEncode(&encoder);
+  tEncoderClear(&encoder);
+  appendSubmitBody(0, body);
+  requestMeta(0, INT64_MAX, TSDB_CODE_INVALID_MSG, 0, {});
+  request(STRIGGER_PULL_WAL_DATA_NEW, {0}, TSDB_CODE_INVALID_MSG, {});
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, RejectsRowExtendingPastItsTableFrame) {
+  std::vector<char> body(sizeof(SSubmitReq2Msg) + 128);
+  SEncoder encoder{};
+  tEncoderInit(&encoder, reinterpret_cast<uint8_t *>(body.data()) + sizeof(SSubmitReq2Msg), 128);
+  ASSERT_EQ(0, tStartEncode(&encoder));
+  ASSERT_EQ(0, tEncodeU64v(&encoder, 1));
+  ASSERT_EQ(0, tStartEncode(&encoder));
+  ASSERT_EQ(0, tEncodeI32v(&encoder, 0));  // Row format.
+  ASSERT_EQ(0, tEncodeI64(&encoder, 0));
+  ASSERT_EQ(0, tEncodeI64(&encoder, 101));
+  ASSERT_EQ(0, tEncodeI32v(&encoder, 1));
+  ASSERT_EQ(0, tEncodeU64v(&encoder, 1));
+  SRow row{};
+  row.ts = 1000;
+  row.len = sizeof(row) + 1;
+  ASSERT_EQ(0, tEncodeFixed(&encoder, &row, sizeof(row)));
+  tEndEncode(&encoder);
+  tEndEncode(&encoder);
+  tEncoderClear(&encoder);
+  appendSubmitBody(0, body);
+  requestMeta(0, INT64_MAX, TSDB_CODE_INVALID_MSG, 0, {});
+  request(STRIGGER_PULL_WAL_DATA_NEW, {0}, TSDB_CODE_INVALID_MSG, {});
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, MetaMergesRangesPerGroupAndResetsAtEachWalVersion) {
+  append(0, 999);  // Filtered out by this Reader.
+  SSubmitReq2 single{};
+  single.aSubmitTbData = taosArrayInit(2, sizeof(SSubmitTbData));
+  addSubmitTable(single, 1, 101, {10, 15});
+  addSubmitTable(single, 1, 101, {2, 4});
+  appendSubmitRequest(1, single);
+
+  SSubmitReq2 multi{};
+  multi.aSubmitTbData = taosArrayInit(4, sizeof(SSubmitTbData));
+  addSubmitTable(multi, 2, 101, {20, 21});
+  addSubmitTable(multi, 2, 101, {10, 11});
+  addSubmitTable(multi, 2, 102, {5, 7});
+  addSubmitTable(multi, 2, 101, {30});
+  appendSubmitRequest(2, multi);
+  appendRows(3, 102, {2001, 2002});
+
+  // Reuse the same thread's hash after a single-group record. Neither old range may survive.
+  SSubmitReq2 next{};
+  next.aSubmitTbData = taosArrayInit(2, sizeof(SSubmitTbData));
+  addSubmitTable(next, 4, 102, {40, 41});
+  addSubmitTable(next, 4, 101, {50, 51});
+  appendSubmitRequest(4, next);
+  requestMeta(0, INT64_MAX, 0, 5, {1, 2, 2, 3, 4, 4});
+
+  auto *block = static_cast<SSDataBlock *>(reader_.metaBlock);
+  ASSERT_NE(nullptr, block);
+  ASSERT_EQ(6, block->info.rows);
+  auto value = [block](int32_t column, int32_t row) {
+    auto *col = static_cast<SColumnInfoData *>(taosArrayGet(block->pDataBlock, column));
+    return *reinterpret_cast<const int64_t *>(colDataGetData(col, row));
+  };
+  auto check = [&](int row, int64_t gid, int64_t first, int64_t last) {
+    EXPECT_EQ(gid, value(STREAM_WAL_META_GID_COL, row));
+    EXPECT_EQ(first, value(STREAM_WAL_META_SKEY_COL, row));
+    EXPECT_EQ(last, value(STREAM_WAL_META_EKEY_COL, row));
+  };
+  check(0, 101, 1003, 1016);
+  int firstGroup = value(STREAM_WAL_META_GID_COL, 1) == 101 ? 1 : 2;
+  check(firstGroup, 101, 1012, 1032);
+  check(3 - firstGroup, 102, 1007, 1009);
+  check(3, 102, 2001, 2002);
+  int nextGroup = value(STREAM_WAL_META_GID_COL, 4) == 101 ? 4 : 5;
+  check(nextGroup, 101, 1054, 1055);
+  check(9 - nextGroup, 102, 1044, 1045);
 }
 
 TEST_F(VnodeStreamWalRecoveryTest, MetaCutoffBeforeFirstRecordDoesNotAdvanceCursor) {

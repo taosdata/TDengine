@@ -22,7 +22,7 @@ MQTT ingestion reads messages from a Broker and writes them to TDengine. This pa
 
 Navigation: taosExplorer → Data In → MQTT. Run SQL in taosExplorer's Data Browser or the taos CLI.
 
-## 1. Prerequisites {#前置条件}
+## 1. Prerequisites {#prerequisites}
 
 | Item | Prerequisite | Where to verify |
 | --- | --- | --- |
@@ -42,7 +42,7 @@ CREATE STABLE mqtt_demo.temperatures (ts TIMESTAMP, temperature DOUBLE)
 TAGS (device VARCHAR(32));
 ```
 
-## 2. Minimal configuration {#最小配置}
+## 2. Minimal configuration {#minimal-configuration}
 
 1. On the Data In page, click **Add Data Source**. Enter `mqtt_temperature_demo` as the name, select **MQTT** as the type and `mqtt_demo` as the target database, choose an Agent according to the deployment, and enter the Broker host and port. If a task with that name exists, choose another recognizable name and use it to find the task later.
 2. Select protocol `3.1.1` or `5.0` to match the server. Enter a separate client ID and configure the username, password, and TLS verification according to production requirements. Server-only authentication needs a CA; mutual authentication also needs a client certificate and private key.
@@ -52,7 +52,7 @@ TAGS (device VARCHAR(32));
 
 `1795132800000` is `2026-11-20T00:00:00Z`. If replacing it with a time within retention, update both the actual messages and the queries below.
 
-### 2.1 Configure connection and subscription fields {#逐项配置连接与订阅}
+### 2.1 Configure connection and subscription fields {#configure-connection-and-subscription-fields}
 
 Enter the MQTT address and port separately under **Broker Address**. Click **Add Broker** if multiple entry points are needed. Use an address reachable by the actual reading host, not a browser-only address or full DSN.
 
@@ -87,7 +87,7 @@ Expand **Collection Configuration**. Enter one exact topic and its QoS first, th
 
 ![MQTT subscription topics, QoS, topic parsing, compression, and character encoding](../../assets/mqtt-collection-v34312.webp)
 
-### 2.2 Complete message parsing and target mapping {#完成消息解析与目标映射}
+### 2.2 Complete message parsing and target mapping {#complete-message-parsing-and-target-mapping}
 
 Continue with `mqtt_demo.temperatures` and the temperature JSON above.
 
@@ -129,7 +129,7 @@ An array containing a scalar fails to parse. For example, the following input re
 [{"id":1},5]
 ```
 
-## 3. Session and topic configuration {#会话与主题配置}
+## 3. Session and topic configuration {#session-and-topic-configuration}
 
 | Setting | Meaning to confirm |
 | --- | --- |
@@ -141,7 +141,7 @@ An array containing a scalar fails to parse. For example, the following input re
 
 With MQTT 5.0 and Clean Session disabled, the client requests a session expiry of 60 seconds. Check the actual value accepted by the Broker and its persistence policy. This is not a backfill guarantee for arbitrary downtime. During recovery drills, record disconnect and reconnect times, Client ID, and server-side session state, then use identifiable messages to check gaps and duplicates.
 
-### 3.1 MQTT 5 properties and shared subscriptions {#mqtt-5-属性与共享订阅}
+### 3.1 MQTT 5 properties and shared subscriptions {#mqtt-5-properties-and-shared-subscriptions}
 
 With protocol `5.0`, **Connection User Properties** are sent with the connection, and **Subscription User Properties** with the subscription. Both are Broker-interpreted key-value properties, not ingested columns; generic Brokers are not guaranteed to support the same business meanings. DSNs use `connect_user_properties` and `subscribe_user_properties`, respectively, in a format such as `key1=value1,key2=value2`. Redact credential properties and do not expose them in screenshots.
 
@@ -149,17 +149,17 @@ With protocol `5.0`, **Connection User Properties** are sent with the connection
 
 ![MQTT 5 subscription properties and Broker-specific initial position](../../assets/mqtt-v5-collection-v34312.webp)
 
-The subscription format is `主题::QoS`, with QoS `0`, `1`, or `2`. Final behavior depends on Broker capabilities and authorization. A shared-subscription example is `$share/taosx_demo/taosx/test/temperature::0`: `$share` is the fixed prefix, `taosx_demo` is the group name, and the remainder is the actual topic. Shared subscriptions distribute messages among clients in the same group rather than giving every task all data. Confirm the Broker, protocol, and business intent first. Do not use them directly for tests that require complete copies.
+The subscription format is `topic::QoS`, with QoS `0`, `1`, or `2`. Final behavior depends on Broker capabilities and authorization. A shared-subscription example is `$share/taosx_demo/taosx/test/temperature::0`: `$share` is the fixed prefix, `taosx_demo` is the group name, and the remainder is the actual topic. Shared subscriptions distribute messages among clients in the same group rather than giving every task all data. Confirm the Broker, protocol, and business intent first. Do not use them directly for tests that require complete copies.
 
 The subscription initial position is a feature of specific Brokers, such as Bnode, not a Kafka-style consumer offset in ordinary MQTT Brokers. Setting it cannot promise replay on every server.
 
-### 3.2 Parse topic levels {#主题层级解析}
+### 3.2 Parse topic levels {#parse-topic-levels}
 
 For subscription `plant/+/temperature::0` and topic parsing rule `_/device/_`, an actual topic `plant/d001/temperature` extracts `device=d001`. `_` ignores a level; it is not a wildcard. The subscription's `+` matches a single topic level. If body fields and topic variables share a name, inspect a real preview before relying on either to overwrite the other.
 
 Select compression `none`, `gzip`, `snappy`, `lz4`, or `zstd` to match the producer. Supported encodings are `UTF_8`, `GBK`, `GB18030`, and `BIG5`. Check decompression, decoding, and JSON structure with one real message first, then configure shared [Parsing (JSON, Regex, UDT)](../03-processing-and-modeling/02-parsing.md), [Extraction, splitting, filtering, and transformation](../03-processing-and-modeling/03-extract-filter-transform.md), and [Target table modeling and field mapping](../03-processing-and-modeling/04-modeling-and-mapping.md).
 
-To generate wide-table columns from metric names in messages, configure and verify using [Dynamic column names and wide-table mapping](../03-processing-and-modeling/04-modeling-and-mapping.md#动态列名与宽表映射). Keep the fixed `temperature` column for this page's minimal exercise rather than enabling a dynamic model at the same time.
+To generate wide-table columns from metric names in messages, configure and verify using [Dynamic column names and wide-table mapping](../03-processing-and-modeling/04-modeling-and-mapping.md#dynamic-column-names-and-wide-table-mapping). Keep the fixed `temperature` column for this page's minimal exercise rather than enabling a dynamic model at the same time.
 
 ### 3.3 Message-level collection time {#mqtt-message-timestamp}
 
@@ -167,7 +167,7 @@ According to the [v3.4.4.2 release notes](../../../17-release-history/01-notes/3
 
 This property belongs to each publish message; **Connection User Properties** or **Subscription User Properties** cannot replace it. If it is missing, invalid, outside the nanosecond timestamp range, or appears more than once as `Timestamp` in the same message, the timestamp falls back to message reception time. MQTT 3.1.1 continues to use reception time. For older versions, confirm whether the delivered version includes this change.
 
-## 4. Publish the test messages {#发布本例测试消息}
+## 4. Publish the test messages {#publish-the-test-messages}
 
 Confirm the task has established its subscription before sending. These commands require the Mosquitto command-line client installed and `mosquitto_pub` available on the publishing host. Use them only with an administrator-approved isolated Broker allowing unauthenticated plaintext access. Example host `127.0.0.1` refers to the host running the publishing process. Replace it with the real address if the Broker is elsewhere. Configure TLS and identity for production Brokers as the administrator requires. Do not disable authentication to run the example.
 
@@ -197,9 +197,9 @@ $brokerHost = '127.0.0.1'
 $firstMessage = '{"device":"d001","ts":1795132800000,"temperature":23.5}'
 $secondMessage = '{"device":"d001","ts":1795132801000,"temperature":24.5}'
 $firstMessage | mosquitto_pub -h $brokerHost -p 1883 -V mqttv311 -t 'taosx/test/temperature' -q 0 -s
-if ($LASTEXITCODE -ne 0) { throw '第一条消息发布失败。' }
+if ($LASTEXITCODE -ne 0) { throw 'Failed to publish the first message.' }
 $secondMessage | mosquitto_pub -h $brokerHost -p 1883 -V mqttv311 -t 'taosx/test/temperature' -q 0 -s
-if ($LASTEXITCODE -ne 0) { throw '第二条消息发布失败。' }
+if ($LASTEXITCODE -ne 0) { throw 'Failed to publish the second message.' }
 ```
 
 `-s` reads the message from standard input to avoid differences in PowerShell's native-command handling of quotes inside JSON arguments. All content in this example is ASCII.
@@ -209,7 +209,7 @@ if ($LASTEXITCODE -ne 0) { throw '第二条消息发布失败。' }
 
 In both Windows and Linux commands, `-p` is the Broker port, `-V mqttv311` is the test publishing client's protocol, `-t` is the topic, and `-q 0` is the publishing QoS. A task using MQTT 5 does not require every publishing client to use that version too; the Broker decides what is allowed. If the port or topic differs, update both the task and publishing commands.
 
-## 5. Advanced options and write-error policies {#高级选项与写入异常策略}
+## 5. Advanced options and write-error policies {#advanced-options-and-write-error-policies}
 
 Before submitting, expand **Advanced Options** and record batches, write concurrency, and health-monitoring settings separately. Batch size is not MQTT QoS or a Broker message-retention setting.
 
@@ -222,9 +222,9 @@ Before submitting, expand **Advanced Options** and record batches, write concurr
 | Batch delay | `500` milliseconds. |
 | Write concurrency and health monitoring | Record this task's form values. For existing tasks, use actual saved values. |
 
-For batch sending, concurrency, and tuning verification, see [Message batching](../../08-operations/05-tuning-and-resources.md#message-batch-settings). For health fields, see [Health monitoring configuration](../../08-operations/02-health-and-no-data.md#健康监测配置).
+For batch sending, concurrency, and tuning verification, see [Message batching](../../08-operations/05-tuning-and-resources.md#message-batch-settings). For health fields, see [Health monitoring configuration](../../08-operations/02-health-and-no-data.md#health-monitoring-configuration).
 
-### 5.1 Waiting queue and file purposes {#等待队列与文件用途}
+### 5.1 Waiting queue and file purposes {#waiting-queue-and-file-purposes}
 
 | MQTT-specific setting | Configuration and conditions | Operations checks |
 | --- | --- | --- |
@@ -232,7 +232,7 @@ For batch sending, concurrency, and tuning verification, see [Message batching](
 | Cache real-time data | Disabled by default. Only when enabled is **Cached Data Storage Directory** used to save pending data. | First confirm the directory, service-account permissions, space, and interruption budget on the actual collection host. Recovery requires readable cache files and a writable target. Do not move live files manually. |
 | Save raw data | Disabled by default. When enabled, configure **Maximum Retention Days** and **Raw Data Storage Directory**. | Use an approved message to confirm files keep updating. Disable it and restart the task, then check that no new data is added. Retained files may contain business data; handle them according to authorization. |
 
-Source sessions, collection-side real-time cache, taosX-Agent store-and-forward, and target write caching below are different mechanisms. Raw message retention is for reviewing input, not an automatic backfill queue. Waiting queues and raw retention can each drop data. Even with caching selected, recovery is not guaranteed for QoS 0 messages, data never received, or files already removed. For directory queries, capacity estimates, and MQTT retention parameters, see [Raw data retention](../../08-operations/05-tuning-and-resources.md#配置查看与清理原始数据留存).
+Source sessions, collection-side real-time cache, taosX-Agent store-and-forward, and target write caching below are different mechanisms. Raw message retention is for reviewing input, not an automatic backfill queue. Waiting queues and raw retention can each drop data. Even with caching selected, recovery is not guaranteed for QoS 0 messages, data never received, or files already removed. For directory queries, capacity estimates, and MQTT retention parameters, see [Raw data retention](../../08-operations/05-tuning-and-resources.md#configure-inspect-and-clean-up-raw-data-retention).
 
 The defaults above describe the new-task UI. Command-line parameters such as Keep Alive and read-batch wait have their own defaults and units; configure them using [MQTT read parameters](../../09-reference/03-dsn-and-parameters.md#mqtt-read-options). Real-time disk caching for service tasks depends on task context. In standalone `taosx run`, the same DSN switch does not establish disk-recovery capability.
 
@@ -240,9 +240,9 @@ The defaults above describe the new-task UI. Command-line parameters such as Kee
 <Link id="缓存与归档的保留设置" />
 <Link id="保存后怎样验收" />
 
-For target error actions, defaults, and cache/archive settings, see [Write errors](../03-processing-and-modeling/05-write-errors.md#按错误选择写入异常策略). For archive retrieval, see [Logs and performance](../../08-operations/03-logs-and-performance.md). For sessions and interruption recovery, see [Restart, checkpoints, and store-and-forward](../../08-operations/04-restart-and-recovery.md).
+For target error actions, defaults, and cache/archive settings, see [Write errors](../03-processing-and-modeling/05-write-errors.md#choose-write-error-policies-by-error). For archive retrieval, see [Logs and performance](../../08-operations/03-logs-and-performance.md). For sessions and interruption recovery, see [Restart, checkpoints, and store-and-forward](../../08-operations/04-restart-and-recovery.md).
 
-## 6. Verification {#验收}
+## 6. Verification {#verification}
 
 Run in taosExplorer's Data Browser or the taos CLI:
 
@@ -255,7 +255,7 @@ The result should contain `23.5` and `d001`. Send data with a new timestamp to c
 
 For the two messages above, continue with `WHERE ts IN (1795132800000, 1795132801000) ORDER BY ts`; expected values are `23.5` and `24.5`, respectively. If timestamps were replaced to fit retention, update the sample, actual messages, and query conditions together.
 
-## 7. Troubleshooting {#故障排查}
+## 7. Troubleshooting {#troubleshooting}
 
 | Symptom | Checks and action |
 | --- | --- |
@@ -265,12 +265,12 @@ For the two messages above, continue with `WHERE ts IN (1795132800000, 179513280
 
 For other task, write, and runtime issues, see [Troubleshooting by symptom](../../08-operations/06-troubleshooting.md).
 
-## 8. Stop and recover {#停止与恢复}
+## 8. Stop and recover {#stop-and-recover}
 
 Stop the original task and preserve its actual Client ID, session settings, and mapping. After restarting, check results with new messages. Historical backfill depends on Broker sessions and retention, not Kafka consumer-group behavior. For Agent-link caching, see [Restart, checkpoints, and store-and-forward](../../08-operations/04-restart-and-recovery.md). It does not protect data not yet collected.
 
-## 9. Limitations {#限制}
+## 9. Limitations {#limitations}
 
 The legacy MQTT 3.1 protocol is not supported. Test retained messages, persistent sessions, shared subscriptions, and QoS separately rather than inferring them from one ordinary publication test. Do not disable production TLS verification to make a connection succeed.
 
-The session and retention settings here are not a complete Broker or target-database backup. For their protection scope, see [Waiting queue and file purposes](#等待队列与文件用途).
+The session and retention settings here are not a complete Broker or target-database backup. For their protection scope, see [Waiting queue and file purposes](#waiting-queue-and-file-purposes).

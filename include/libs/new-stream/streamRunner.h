@@ -44,6 +44,13 @@ int32_t stRemoveStreamCacheReadScope(const SStreamCacheReadInfo* pInfo);
 int32_t stRunnerTaskDropTable(SStreamRunnerTask* pTask, SSTriggerDropRequest* pReq);
 int32_t stRunnerBuildTaskMgmtReq(SStreamRunnerTask* pTask);
 int32_t stRunnerSetMgmtRsp(SStreamRunnerTask* pTask, SArray* pRspList, int32_t rspCode);
+/**
+ * Destroys the executors of execution slots that have been idle longer than
+ * streamRunnerExecIdleTtlSec.  The slots, the serialized plan, the output
+ * parameters and the runtime identity stay on the task, so the next run
+ * rebuilds the executor locally without talking to mnode.
+ */
+void stRunnerTaskRecycleIdleExecs(SStreamRunnerTask* pTask);
 
 #ifdef __cplusplus
 }
