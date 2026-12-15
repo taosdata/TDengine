@@ -38320,18 +38320,18 @@ TEST_F(StreamTriggerRetryObservabilityTest, MetaPoolShrinksOnlyWhenEmptyAndCanGr
 
   gCalcParamPoolShrinkTestMonoUs += 60000000;
   check();
-  EXPECT_EQ(context_.metaPool.capacity, 2048);
-  EXPECT_EQ(task_.realtimeDebugGauges.metaPoolCapacity, 2048);
-  EXPECT_EQ(task_.realtimeDebugGauges.metaPoolBytes, 2048 * context_.metaPool.nodeSize);
+  EXPECT_EQ(context_.metaPool.capacity, 1024);
+  EXPECT_EQ(task_.realtimeDebugGauges.metaPoolCapacity, 1024);
+  EXPECT_EQ(task_.realtimeDebugGauges.metaPoolBytes, 1024 * context_.metaPool.nodeSize);
   ASSERT_EQ(taosObjListAppend(&metas, &meta), TSDB_CODE_SUCCESS);
   EXPECT_EQ(metas.neles, 1);
   check();
-  EXPECT_EQ(context_.metaPool.capacity, 2048);
+  EXPECT_EQ(context_.metaPool.capacity, 1024);
   taosObjListClear(&metas);
 
   gCalcParamPoolShrinkTestMonoUs += 60000000;
   check();
-  EXPECT_EQ(context_.metaPool.capacity, 2048);
+  EXPECT_EQ(context_.metaPool.capacity, 1024);
   gCalcParamPoolShrinkTestMonoUs += 60000000;
   check();
   EXPECT_EQ(context_.metaPool.capacity, 1024);
@@ -38383,12 +38383,12 @@ TEST_F(StreamTriggerRetryObservabilityTest, MetaPoolIdleStartsAfterProductionCle
     EXPECT_EQ(stTriggerTaskProcessRsp(&task_.task, &response, &errorTaskId), TSDB_CODE_FAILED);
   };
 
-  gCalcParamPoolShrinkTestMonoUs += 59000000;
+  gCalcParamPoolShrinkTestMonoUs += 9000000; /* below the 10s idle TTL */
   check();
   EXPECT_EQ(context_.metaPool.capacity, 4096);
-  gCalcParamPoolShrinkTestMonoUs += 1000000;
+  gCalcParamPoolShrinkTestMonoUs += 1000000; /* TTL reached: one-step shrink to the floor */
   check();
-  EXPECT_EQ(context_.metaPool.capacity, 2048);
+  EXPECT_EQ(context_.metaPool.capacity, 1024);
 
   tSimpleHashCleanup(group.pWalMetas);
   taosObjPoolDestroy(&context_.calcParamPool);

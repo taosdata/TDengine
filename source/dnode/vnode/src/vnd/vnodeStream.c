@@ -26,6 +26,7 @@
 #include "osMemory.h"
 #include "osSemaphore.h"
 #include "osString.h"
+#include "osThread.h"
 #include "query.h"
 #include "scalar.h"
 #include "stream.h"
@@ -252,6 +253,79 @@ typedef struct WalMetaResult {
   int64_t     skey;
   int64_t     ekey;
 } WalMetaResult;
+
+/*
+ * Reusable per-thread hashes for the WAL submit-data group ids.
+ *
+ * The meta/data scan helpers build such a hash for every pull request. When
+ * thousands of readers catch up at the same time, allocating the bucket array
+ * for each request dominates allocation churn and inflates the glibc arenas.
+ * Keeping one hash per worker thread lets tSimpleHashClear() reuse the bucket
+ * array. The hashes are released by a thread-local destructor so a clean
+ * shutdown does not report them as leaks.
+ */
+typedef struct SWalGidHashCache {
+  SSHashObj* meta;
+  SSHashObj* data;
+} SWalGidHashCache;
+
+static TdThreadKey tsWalGidHashKey = 0;
+static int8_t      tsWalGidHashKeyInited = 0;
+
+static void stDestroyWalGidHashCache(void* p) {
+  SWalGidHashCache* pCache = (SWalGidHashCache*)p;
+  if (pCache == NULL) return;
+  tSimpleHashCleanup(pCache->meta);
+  tSimpleHashCleanup(pCache->data);
+  pCache->meta = NULL;
+  pCache->data = NULL;
+  taosMemoryFree(pCache);
+}
+
+static SWalGidHashCache* stGetWalGidHashCache(void) {
+  int8_t  old;
+  int32_t nLoops = 0;
+  while (1) {
+    old = atomic_val_compare_exchange_8(&tsWalGidHashKeyInited, 0, 2);
+    if (old != 2) break;
+    if (++nLoops > 1000) {
+      (void)sched_yield();
+      nLoops = 0;
+    }
+  }
+  if (old == 0) {
+    if (taosThreadKeyCreate(&tsWalGidHashKey, stDestroyWalGidHashCache) != 0) {
+      atomic_store_8(&tsWalGidHashKeyInited, 0);
+      vError("failed to create WAL gid hash thread key since %s", tstrerror(TAOS_SYSTEM_ERROR(ERRNO)));
+      return NULL;
+    }
+    atomic_store_8(&tsWalGidHashKeyInited, 1);
+  }
+
+  SWalGidHashCache* pCache = taosThreadGetSpecific(tsWalGidHashKey);
+  if (pCache != NULL) return pCache;
+
+  pCache = taosMemoryCalloc(1, sizeof(*pCache));
+  if (pCache == NULL) return NULL;
+  if (taosThreadSetSpecific(tsWalGidHashKey, pCache) != 0) {
+    taosMemoryFree(pCache);
+    vError("failed to set WAL gid hash thread value since %s", tstrerror(TAOS_SYSTEM_ERROR(ERRNO)));
+    return NULL;
+  }
+  return pCache;
+}
+
+static SSHashObj* stAcquireGidHash(SSHashObj** ppHash) {
+  if (NULL == ppHash) {
+    return NULL;
+  }
+  if (NULL == *ppHash) {
+    *ppHash = tSimpleHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+    return *ppHash;
+  }
+  tSimpleHashClear(*ppHash);
+  return *ppHash;
+}
 
 typedef struct SWalDataTarget {
   uint64_t    gid;
@@ -2912,7 +2986,13 @@ static int32_t scanSubmitDataForMeta(SStreamTriggerReaderInfo* sStreamReaderInfo
     TSDB_CHECK_CODE(code, lino, end);
   }
 
-  gidHash = tSimpleHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  SWalGidHashCache* pGidHashCache = stGetWalGidHashCache();
+  if (pGidHashCache == NULL) {
+    code = terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+    lino = __LINE__;
+    goto end;
+  }
+  gidHash = stAcquireGidHash(&pGidHashCache->meta);
   STREAM_CHECK_NULL_GOTO(gidHash, terrno);
 
   for (uint64_t i = 0; i < nSubmitTbData; i++) {
@@ -2936,7 +3016,7 @@ static int32_t scanSubmitDataForMeta(SStreamTriggerReaderInfo* sStreamReaderInfo
   }
 end:
   tDecoderClear(&decoder);
-  tSimpleHashCleanup( gidHash);
+  /* gidHash stays in the thread-local cache and is cleared on next use. */
   return code;
 }
 
@@ -4096,7 +4176,13 @@ static int32_t scanSubmitData(SVnode* pVnode, SStreamTriggerReaderInfo* sStreamR
   }
 
   if (rsp->metaBlock != NULL){
-    gidHash = tSimpleHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+    SWalGidHashCache* pGidHashCache = stGetWalGidHashCache();
+    if (pGidHashCache == NULL) {
+      code = terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+      lino = __LINE__;
+      goto end;
+    }
+    gidHash = stAcquireGidHash(&pGidHashCache->data);
     STREAM_CHECK_NULL_GOTO(gidHash, terrno);
   }
 
@@ -4126,7 +4212,7 @@ static int32_t scanSubmitData(SVnode* pVnode, SStreamTriggerReaderInfo* sStreamR
   
 
 end:
-  tSimpleHashCleanup(gidHash);
+  /* gidHash stays in the thread-local cache and is cleared on next use. */
   tDecoderClear(&decoder);
   return code;
 }
