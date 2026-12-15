@@ -47,6 +47,7 @@ from lib.taosanalytics.handlers.regression import handle_regression
 from lib.taosanalytics.handlers.series_diagnosis import handle_series_diagnosis
 from lib.taosanalytics.model_cache import ModelFileManager
 from lib.tsfm.mgmt.foundation_model import (
+    cleanup_runtime_snapshots,
     delete_foundation_model,
     delete_foundation_runtime,
     download_and_start_foundation_model,
@@ -55,6 +56,7 @@ from lib.tsfm.mgmt.foundation_model import (
     ensure_pending_deletes_resumed,
     get_foundation_runtime,
     get_model_info,
+    get_runtime_snapshots,
     get_runtime_upgrade,
     init_models_db,
     list_all_tsfm,
@@ -321,6 +323,16 @@ def handle_get_runtime_upgrade_req(task_id):
 @app.route("/api/v1/foundation-models/runtime/upgrades/<task_id>/recover", methods=["POST"])
 def handle_recover_runtime_upgrade_req(task_id):
     return recover_runtime_upgrade(request, task_id)
+
+
+@app.route("/api/v1/foundation-models/runtime/snapshots", methods=["GET"])
+def handle_get_runtime_snapshots_req():
+    return get_runtime_snapshots(request)
+
+
+@app.route("/api/v1/foundation-models/runtime/snapshots/cleanup", methods=["POST"])
+def handle_cleanup_runtime_snapshots_req():
+    return cleanup_runtime_snapshots(request)
 
 
 @app.route("/api/v1/foundation-models/<task_id>/status", methods=["GET"])

@@ -15,6 +15,7 @@
 
 """Persistent maintenance operations for the shared TSFM environment."""
 
+import os
 import re
 import shutil
 import time
@@ -59,6 +60,10 @@ class RuntimeUpgrade:
             raise ResourceImportError("invalid runtime upgrade task")
         if not isinstance(task.get("running_models"), list):
             raise ResourceImportError("invalid runtime upgrade task")
+        if "recovery_running_models" in task and (
+                not isinstance(task["recovery_running_models"], list) or
+                any(not isinstance(name, str) or not name for name in task["recovery_running_models"])):
+            raise ResourceImportError("invalid runtime recovery model set")
         return task
 
     def latest(self):
@@ -196,6 +201,8 @@ class RuntimeUpgrade:
                 expected = {"kind": "runtime", "sha256": digest}
             if not self.manager._installed_matches(expected):
                 raise ResourceImportError("runtime changed after this task; refusing stale recovery")
+        if task["phase"] == "rolled_back" and task.get("rollback_status") == "completed":
+            return task
         if not task.get("workers_touched"):
             if task["status"] == "completed":
                 return task
@@ -203,6 +210,8 @@ class RuntimeUpgrade:
             return self.save(task, status="failed", phase="aborted", action="rollback", error=None)
         if task.get("runtime_touched"):
             validate_tsfm_runtime(Path(task["backup"]))
+        if task["status"] == "completed" and "recovery_running_models" not in task:
+            self.save(task, recovery_running_models=[item["model"] for item in self.models.status() if item["running"]])
         return self.save(task, status="queued", phase="queued", action="rollback", error=None,
                          previous_error=task.get("error"), rollback_error=None, rollback_status=None)
 
@@ -237,8 +246,61 @@ class RuntimeUpgrade:
                 shutil.rmtree(restored, ignore_errors=True)
         if not self.manager.verify_resources(SHARED_RUNTIME_NAME)["valid"]:
             raise ResourceImportError("restored runtime failed integrity verification")
-        self._restore_workers(task["running_models"])
+        self._restore_workers(task.get("recovery_running_models", task["running_models"]))
         self.save(task, status="failed", phase="rolled_back", rollback_status="completed", progress=100)
+
+    def snapshots(self, apply=False):
+        self.guard()
+        latest = self.latest()
+        task_files = sorted(self.root.glob("upgrade-*.json"))
+        if task_files and latest is None:
+            raise ResourceImportError("current runtime upgrade pointer is missing; refusing snapshot cleanup")
+        records = []
+        for task_file in task_files:
+            task = self.read(task_file.stem)
+            backup = self.manager.runtime_root.parent / f".tsfm-rollback-{task['task_id']}"
+            if Path(task["backup"]) != backup or backup.is_symlink():
+                raise ResourceImportError(f"invalid runtime snapshot path: {task['task_id']}")
+            present = backup.exists()
+            if present and not backup.is_dir():
+                raise ResourceImportError(f"invalid runtime snapshot directory: {task['task_id']}")
+            size = 0
+            if present:
+                def fail_walk(error):
+                    raise error
+                for directory, _, files in os.walk(backup, followlinks=False, onerror=fail_walk):
+                    size += sum((Path(directory) / name).lstat().st_size for name in files)
+            if not present:
+                reason = "deleted" if task.get("snapshot_deleted_at") else "missing"
+            elif latest and latest["task_id"] == task["task_id"]:
+                reason = "latest_task"
+            elif task["status"] != "completed" or not task.get("backup_complete"):
+                reason = "recovery_material"
+            else:
+                reason = "superseded"
+            recoverable = False
+            if reason == "latest_task" and task.get("backup_complete") and task.get("workers_touched"):
+                try:
+                    validate_tsfm_runtime(backup)
+                    expected = task["target"] if task["status"] == "completed" else {
+                        "kind": "runtime", "sha256": task["previous"].get("archive_sha256", "")}
+                    recoverable = task["phase"] != "rolled_back" and (
+                        task["status"] == "interrupted" or self.manager._installed_matches(expected))
+                except (OSError, ValueError):
+                    pass
+            records.append({"task_id": task["task_id"], "path": str(backup), "created_at": task.get("created_at"),
+                            "size_bytes": size, "exists": present, "status": task["status"], "phase": task["phase"],
+                            "recoverable": recoverable,
+                            "cleanup_eligible": reason == "superseded", "reason": reason})
+        removed = []
+        if apply:
+            for record in records:
+                if record["cleanup_eligible"]:
+                    shutil.rmtree(record["path"])
+                    self.save(self.read(record["task_id"]), snapshot_deleted_at=time.time())
+                    removed.append(record["task_id"])
+        return {"dry_run": not apply, "snapshots": records, "removed": removed,
+                "reclaimable_bytes": sum(item["size_bytes"] for item in records if item["cleanup_eligible"])}
 
     def _staging_path(self, task):
         return self.manager.runtime_root.parent / f".tsfm-upgrade-{task['task_id']}"

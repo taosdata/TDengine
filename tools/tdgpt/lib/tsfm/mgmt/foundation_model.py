@@ -1966,6 +1966,17 @@ def get_runtime_upgrade(request, task_id):
     return _runtime_upgrade_cli("upgrade-status", task_id)
 
 
+def get_runtime_snapshots(request):
+    return _runtime_upgrade_cli("snapshots")
+
+
+def cleanup_runtime_snapshots(request):
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or not isinstance(payload.get("apply", False), bool):
+        return {"status": "error", "message": "Expected a JSON object with a boolean apply field"}, 400
+    return _runtime_upgrade_cli("snapshots-cleanup", options=["--apply"] if payload.get("apply") else [])
+
+
 def recover_runtime_upgrade(request, task_id):
     if not re.fullmatch(r"upgrade-[0-9a-f]{32}", task_id):
         return {"status": "error", "message": "Invalid runtime upgrade task ID"}, 400
