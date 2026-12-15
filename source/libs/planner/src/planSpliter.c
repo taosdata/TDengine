@@ -3048,15 +3048,15 @@ static int32_t mergeAggColsSplit(SSplitContext* pCxt, SLogicSubplan* pSubplan) {
     return TSDB_CODE_SUCCESS;
   }
 
-  // Federated merges can already contain a remote aggregate or exchange.
-  // Preserve the existing split for those mixed execution units.
+  // Cache splits also use a column merge, with a Last Row Scan alongside
+  // a Table Scan. Keep the existing split for cache and federated branches.
   SNodeList* branches = info.pAgg->node.pParent->pChildren;
   SNode*     branch = NULL;
-  bool       local = true;
+  bool       allTableScans = true;
   FOREACH(branch, branches) {
     if (!mergeAggColsNeedSplit((SLogicNode*)branch) ||
-        SCAN_TYPE_EXTERNAL == ((SScanLogicNode*)nodesListGetNode(((SLogicNode*)branch)->pChildren, 0))->scanType) {
-      local = false;
+        SCAN_TYPE_TABLE != ((SScanLogicNode*)nodesListGetNode(((SLogicNode*)branch)->pChildren, 0))->scanType) {
+      allTableScans = false;
       break;
     }
   }
@@ -3068,8 +3068,7 @@ static int32_t mergeAggColsSplit(SSplitContext* pCxt, SLogicSubplan* pSubplan) {
     int32_t         flags = 0;
     // A single-table branch produces one final row. Multiple child tables
     // still need a common aggregate above the exchange.
-    if (local && SCAN_TYPE_TABLE == scan->scanType && !scan->virtualStableScan &&
-        SP_PARTITION_ROWS != scan->placeholderType &&
+    if (allTableScans && !scan->virtualStableScan && SP_PARTITION_ROWS != scan->placeholderType &&
         (TSDB_NORMAL_TABLE == scan->tableType || TSDB_CHILD_TABLE == scan->tableType)) {
       root = &agg->node;
       root->dynamicOp |= scan->node.dynamicOp;
