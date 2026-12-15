@@ -10095,7 +10095,12 @@ int32_t createSysTableScanOperatorInfo(void* readHandle, SSystemTableScanPhysiNo
 
   initLimitInfo(pScanPhyNode->scan.node.pLimit, pScanPhyNode->scan.node.pSlimit, &pInfo->limitInfo);
   // Keep the logical batch size large enough for wide local column scans.
-  initResultSizeInfo(&pOperator->resultInfo, 32768);
+  // Stream executors, however, keep one sys-table scan operator per execution slot for a long
+  // time (thousands of them across a node), and their vc_cols results are served from the shared
+  // stream cache in stream-sized batches. A 32768-row buffer per operator is mostly preallocation,
+  // so stream tasks use the stream batch size instead.
+  int32_t resultRows = pTaskInfo->pStreamRuntimeInfo != NULL ? STREAM_RETURN_ROWS_NUM : 32768;
+  initResultSizeInfo(&pOperator->resultInfo, resultRows);
   bool localScan = strncasecmp(name, TSDB_INS_TABLE_TABLES, TSDB_TABLE_FNAME_LEN) == 0 ||
                    strncasecmp(name, TSDB_INS_TABLE_TAGS, TSDB_TABLE_FNAME_LEN) == 0 ||
                    (strncasecmp(name, TSDB_INS_TABLE_COLS, TSDB_TABLE_FNAME_LEN) == 0 &&

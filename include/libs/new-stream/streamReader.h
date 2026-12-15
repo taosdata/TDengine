@@ -236,6 +236,9 @@ typedef struct StreamTableListInfo {
   int64_t          version;
 } StreamTableListInfo;
 
+struct SStreamSharedTriggerPlan;
+struct SStreamSharedCalcPlan;
+
 typedef struct SStreamTriggerReaderInfo {
   void*        pTask;
   int32_t      order;
@@ -253,6 +256,7 @@ typedef struct SStreamTriggerReaderInfo {
   SNode*       pTagCond;
   SNode*       pTagIndexCond;
   SNode*       pConditions;
+  SNode*       pFilterConditions;  // owned clone used by filterInit when pSharedPlan != NULL
   SNodeList*   partitionCols;
   SNodeList*   pRollupTagCols;  // SNodeList<SColumnNode>; NULL = not rollup
   uint64_t     rollupRegistrationGeneration;      // reader lock protects path publication and recheck retirement
@@ -281,6 +285,7 @@ typedef struct SStreamTriggerReaderInfo {
   uint64_t     walMetaRspCacheRound;
   SSubplan*    triggerAst;
   SSubplan*    calcAst;
+  struct SStreamSharedTriggerPlan* pSharedPlan;  // dnode-level immutable plan bundle; ASTs above are borrowed when set
   int8_t       physicalWalCells;
   int8_t       timeAlignPrecision;   // virtual table precision + 1, zero for a legacy binding
   SSDataBlock* extendedWalBlock[2];  // immutable layouts with physical aliases before the version column
@@ -367,9 +372,9 @@ typedef struct SStreamTriggerReaderCalcInfo {
   void*       pTask;
   void*       pFilterInfo;
   void*       tsConditions;
-  SSubplan*    calcAst;
+  SSubplan*    calcAst;                       // owned; lazily created from calcScanPlan
   STargetNode* pTargetNodeTs;
-  char*       calcScanPlan;
+  char*       calcScanPlan;                   // refcounted serialized plan text (pCalcPlanOwner)
   struct SStreamReaderCalcPlan* pCalcPlanOwner;
   bool        hasPlaceHolder;
   bool                   readerGroupRequested;

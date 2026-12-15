@@ -29,6 +29,7 @@
 #include "tarray.h"
 #include "tcommon.h"
 #include "tdatablock.h"
+#include "tglobal.h"
 #include "ttime.h"
 
 #define STREAM_RUNNER_MEMORY_SAMPLE_INTERVAL_US 1000000LL
@@ -512,6 +513,7 @@ static int32_t stRunnerTaskAcquireExec(SStreamRunnerTask* pTask, int32_t execId,
         pNode = tdListPopNode(pMgr->pFreeExecs, pNode);
         tdListAppendNode(pMgr->pRunningExecs, pNode);
         *ppExec = (SStreamRunnerTaskExecution*)pNode->data;
+        (*ppExec)->idleSinceMonoUs = 0;
         goto _exit;
       }
       pNode = pNode->dl_next_;
@@ -573,10 +575,157 @@ static void stRunnerTaskReleaseExec(SStreamRunnerTask* pTask, SStreamRunnerTaskE
     return;
   }
   stRunnerRefreshMemorySnapshot(pTask, pExec);
+  pExec->idleSinceMonoUs = pExec->pExecutor != NULL ? streamTaskGetMonotonicUs() : 0;
   SListNode* pNode = listNode(pExec);
   pNode = tdListPopNode(pMgr->pRunningExecs, pNode);
   tdListPrependNode(pMgr->pFreeExecs, pNode);
   TAOS_UNUSED(taosThreadMutexUnlock(&pMgr->lock));
+}
+
+/*
+ * Idle executor recycling.
+ *
+ * A built executor keeps its operator state and buffers (most notably the sys-table scan result
+ * buffers) until undeploy. On a node with hundreds of streams and several execution slots per
+ * runner task, that is several GB of idle memory. Once a slot has been idle for
+ * streamRunnerExecIdleTtlSec, destroy only the heavyweight executor-side objects; the slot, the
+ * serialized plan (pTask->pPlan), the output parameters and the runtime identity stay local, so
+ * the next request rebuilds the executor in stRunnerBuildTask() without contacting mnode.
+ *
+ * A slot is skipped while it still owns pending vtable deploy requests/responses: those arrays are
+ * consumed asynchronously by heartbeat and must survive.
+ */
+static bool stRunnerExecRecycleAllowed(SStreamRunnerTaskExecution* pExec) {
+  if (pExec->pExecutor == NULL || pExec->pGroupedContinuation != NULL) return false;
+  if (atomic_load_ptr(&pExec->runtimeInfo.vtableDeployInfo.addVgIds) != NULL) return false;
+  if (atomic_load_ptr(&pExec->runtimeInfo.vtableDeployInfo.addedVgInfo) != NULL) return false;
+  return true;
+}
+
+static void stRunnerTaskDestroyIdleExecutor(SStreamRunnerTask* pTask, SStreamRunnerTaskExecution* pExec) {
+  if (pExec->pExecutor != NULL) {
+    streamDestroyExecTask(pExec->pExecutor);
+    pExec->pExecutor = NULL;
+  }
+  if (pExec->pSinkHandle != NULL) {
+    dsDestroyDataSinker(pExec->pSinkHandle);
+    pExec->pSinkHandle = NULL;
+  }
+  if (pExec->pOutBlock != NULL) {
+    blockDataDestroy(pExec->pOutBlock);
+    pExec->pOutBlock = NULL;
+  }
+  stRunnerCleanupCalcRequestRuntime(&pExec->runtimeInfo);
+  tDestroyStRtFuncInfo(&pExec->runtimeInfo.funcInfo);
+  // Mirror stRunnerResetTaskExec(): a reused super-table slot must derive its output table from
+  // the next group instead of inheriting the previous group's tbname.
+  if (pTask->output.outTblType != TSDB_NORMAL_TABLE) pExec->tbname[0] = '\0';
+  stRunnerInvalidateExecutorMemorySnapshot(pExec);
+  pExec->idleSinceMonoUs = 0;
+}
+
+#define STREAM_RUNNER_EXEC_RECYCLE_INTERVAL_MS 5000
+#define STREAM_RUNNER_EXEC_RECYCLE_BUDGET_US   5000
+
+void stRunnerTaskRecycleIdleExecs(SStreamRunnerTask* pTask) {
+  if (pTask == NULL) return;
+
+  int32_t ttlSec = atomic_load_32(&tsStreamRunnerExecIdleTtlSec);
+  if (ttlSec <= 0) return;
+
+  SStreamRunnerTaskExecMgr* pMgr = &pTask->execMgr;
+  if (!pMgr->lockInited || pMgr->pFreeExecs == NULL) return;
+
+  // stateLock serializes access to the exec lists with undeploy, which frees the lists without
+  // taking execMgr.lock (see stRunnerExecuteRequest). Take it in the same order as the request path.
+  bool stateLockHeld = false;
+  if (pMgr->stateLockInited) {
+    if (taosThreadMutexLock(&pMgr->stateLock) != TSDB_CODE_SUCCESS) return;
+    stateLockHeld = true;
+  }
+  if (taosThreadMutexLock(&pMgr->lock) != 0) {
+    if (stateLockHeld) TAOS_UNUSED(taosThreadMutexUnlock(&pMgr->stateLock));
+    return;
+  }
+
+  int64_t now = streamTaskGetMonotonicUs();
+  int64_t ttlUs = (int64_t)ttlSec * 1000000LL;
+  // Bounded work per tick: destroying an executor may release a large operator tree, so spread
+  // several idle slots over several timer ticks instead of stalling one sweep.
+  const int32_t budget = 2;
+  int32_t       recycled = 0;
+  int64_t       recycleStartMonoUs = streamTaskGetMonotonicUs();
+
+  SListNode* pNode = tdListGetHead(pMgr->pFreeExecs);
+  while (pNode != NULL && recycled < budget) {
+    if (streamTaskGetMonotonicUs() - recycleStartMonoUs >= STREAM_RUNNER_EXEC_RECYCLE_BUDGET_US) break;
+    SListNode*                    next = pNode->dl_next_;
+    SStreamRunnerTaskExecution*   pExec = (SStreamRunnerTaskExecution*)pNode->data;
+    if (pExec->idleSinceMonoUs > 0 && now >= pExec->idleSinceMonoUs &&
+        now - pExec->idleSinceMonoUs >= ttlUs && stRunnerExecRecycleAllowed(pExec)) {
+      stRunnerTaskDestroyIdleExecutor(pTask, pExec);
+      ++recycled;
+    }
+    pNode = next;
+  }
+  TAOS_UNUSED(taosThreadMutexUnlock(&pMgr->lock));
+  if (stateLockHeld) TAOS_UNUSED(taosThreadMutexUnlock(&pMgr->stateLock));
+
+  if (recycled > 0) {
+    ST_TASK_ILOG("recycled %d idle runner executor(s), ttl:%ds", recycled, ttlSec);
+  }
+}
+
+/*
+ * Periodic sweeper for idle executors. Runs on the stream timer thread (not the heartbeat status
+ * builder, which holds every stream lock) and spends at most ~5 ms per tick destroying executors,
+ * so a large backlog of newly-idle slots is drained over several ticks without stalling heartbeats.
+ */
+static tmr_h        gRunnerExecRecycleTmr = NULL;
+static TdThreadOnce gRunnerExecRecycleTmrOnce = PTHREAD_ONCE_INIT;
+
+static void stRunnerRecycleIdleExecTmr(void* param, void* tmrId) {
+  STREAM_TMR_CB_ENTER("runner-exec-recycle");
+
+  if (atomic_load_32(&tsStreamRunnerExecIdleTtlSec) > 0) {
+    int64_t startMonoUs = streamTaskGetMonotonicUs();
+    for (int32_t gid = 0; gid < STREAM_MAX_GROUP_NUM; ++gid) {
+      if (streamTaskGetMonotonicUs() - startMonoUs >= STREAM_RUNNER_EXEC_RECYCLE_BUDGET_US) break;
+
+      SHashObj* pHash = atomic_load_ptr(&gStreamMgmt.stmGrp[gid]);
+      if (pHash == NULL) continue;
+
+      void*        pIter = NULL;
+      SStreamInfo* pStream = NULL;
+      while ((pIter = taosHashIterate(pHash, pIter)) != NULL) {
+        if (streamTaskGetMonotonicUs() - startMonoUs >= STREAM_RUNNER_EXEC_RECYCLE_BUDGET_US) break;
+        pStream = (SStreamInfo*)pIter;
+        if (pStream->runnerList == NULL) continue;
+        // Best effort: deployment/undeploy owns the stream lock; try again next tick.
+        if (taosWTryLockLatch(&pStream->lock) != 0) continue;
+
+        SListIter  iter = {0};
+        SListNode* listNode = NULL;
+        tdListInitIter(pStream->runnerList, &iter, TD_LIST_FORWARD);
+        while ((listNode = tdListNext(&iter)) != NULL) {
+          stRunnerTaskRecycleIdleExecs((SStreamRunnerTask*)listNode->data);
+          if (streamTaskGetMonotonicUs() - startMonoUs >= STREAM_RUNNER_EXEC_RECYCLE_BUDGET_US) break;
+        }
+        taosWUnLockLatch(&pStream->lock);
+      }
+    }
+  }
+
+  // Self re-arm before LEAVE: the timer protocol requires STREAM_TMR_CB_LEAVE
+  // to be the last statement. streamTmrStart refuses after cleanup was signalled.
+  streamTmrStart(stRunnerRecycleIdleExecTmr, STREAM_RUNNER_EXEC_RECYCLE_INTERVAL_MS, NULL, gStreamMgmt.timer,
+                 &gRunnerExecRecycleTmr, "runner-exec-recycle");
+  STREAM_TMR_CB_LEAVE();
+}
+
+static void stRunnerRecycleIdleExecTmrInit(void) {
+  streamTmrStart(stRunnerRecycleIdleExecTmr, STREAM_RUNNER_EXEC_RECYCLE_INTERVAL_MS, NULL, gStreamMgmt.timer,
+                 &gRunnerExecRecycleTmr, "runner-exec-recycle");
 }
 
 static int32_t stRunnerCreateGroupedContinuation(SStreamRunnerTaskExecution* pExec) {
@@ -701,6 +850,10 @@ int32_t stRunnerTaskDeploy(SStreamRunnerTask* pTask, SStreamRunnerDeployMsg* pMs
   }
 
   pTask->task.status = STREAM_STATUS_INIT;
+  int32_t tmrCode = taosThreadOnce(&gRunnerExecRecycleTmrOnce, stRunnerRecycleIdleExecTmrInit);
+  if (tmrCode != TSDB_CODE_SUCCESS) {
+    ST_TASK_WLOG("failed to start the idle executor recycler, code:%d", tmrCode);
+  }
   return 0;
 }
 
@@ -1835,8 +1988,17 @@ static int32_t stRunnerBuildTask(SStreamRunnerTask* pTask, SStreamRunnerTaskExec
     return code;
   }
 
-  double el = (taosGetTimestampMs() - st) / 1000.0;
-  ST_TASK_DLOG("expand stream task completed, elapsed time:%.2fsec", el);
+  int64_t elapsedMs = taosGetTimestampMs() - st;
+  double  el = elapsedMs / 1000.0;
+  if (pExec->everBuilt) {
+    // The slot was idle long enough for the recycler to destroy the executor; the plan and
+    // output parameters stayed on the task, so this rebuild is local (no mnode round-trip).
+    ST_TASK_ILOG("[runner exec]rebuilt recycled executor, execId:%d, elapsed:%" PRId64 "ms",
+                 pExec->runtimeInfo.execId, elapsedMs);
+  } else {
+    pExec->everBuilt = true;
+    ST_TASK_DLOG("expand stream task completed, elapsed time:%.2fsec", el);
+  }
 
   stRunnerInvalidateExecutorMemorySnapshot(pExec);
   return code;
