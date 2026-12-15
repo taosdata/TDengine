@@ -814,7 +814,7 @@ TSFM manifest 中的 `python_version` 保留构建时的完整版本用于追溯
 
 已有实例需要显式更新 TSFM 时，沿用 `resource check/apply/import` 与 10.4 的托管升级入口。离线可在停止模型 worker 后执行 `taosanodectl resource import --package <对应平台归档> --expected-sha256 <清单摘要> --replace`，再执行 `resource verify tsfm_runtime` 并验收模型。在线下载仅由管理员明确执行相关下载/升级命令触发；Docker 启动和普通安装不会因本次补丁版本兼容修复自动下载、迁移或替换 TSFM。跨 minor 或基础 Python 变化的回滚需要保留匹配的旧 Python、主程序、主 venv 和资源状态，单独保留旧 TSFM 包不足以恢复整套环境。
 
-完整依赖兼容性、各受支持模型的推理、Linux x64/arm64 与 Windows x64 安装，以及 Docker 卷持久化行为，属于正式发布前的测试验收；还应覆盖相同摘要重复请求、并发启停、错误摘要、Python 版本不匹配、停止超时、升级和回滚中断、服务重启及旧版本恢复。PyArrow/glibc 等依赖兼容性是独立发布门禁，升级接口通过回归不代表新制品已通过发布验收，也不代表基础 Python 已支持在线升级。
+完整依赖兼容性、各受支持模型的推理、Linux x64/arm64 与 Windows x64 安装，以及 Docker 卷持久化行为，属于正式发布前的测试验收；正式发布前必须使用交付的共享 TSFM runtime 对六个官方模型（`chronos`、`moirai`、`moment`、`tdtsfm`、`timemoe`、`timesfm`）逐个执行真实 `model start`，确认进程和端口就绪并完成实际推理，不得只验证函数注册、mock `Popen` 或 Flask 测试客户端。还应覆盖相同摘要重复请求、并发启停、错误摘要、Python 版本不匹配、停止超时、升级和回滚中断、服务重启及旧版本恢复。PyArrow/glibc 等依赖兼容性是独立发布门禁，升级接口通过回归不代表新制品已通过发布验收，也不代表基础 Python 已支持在线升级。
 
 ## 11. 实施阶段
 
