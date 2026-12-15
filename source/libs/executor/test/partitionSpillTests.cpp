@@ -17,12 +17,16 @@
 
 #include "gtest/gtest.h"
 
+#include <atomic>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #include "groupoperatorTest.h"
 #include "taoserror.h"
 #include "tdatablock.h"
+#include "tglobal.h"
+#include "tpagedbuf.h"
 
 namespace {
 
@@ -1524,5 +1528,140 @@ TEST(blockDataFromBufBoundedTest, allNullVarColumnIsNotDereferenced) {
   EXPECT_TRUE(colDataIsNull_s(pDecCol, 1));
 
   blockDataDestroy(pDecode);
+  blockDataDestroy(pBlock);
+}
+
+/*
+ * TD-7207665826: a spilled sort page is a page-sized buffer that outlives the
+ * source that produced it. Operator state inside a stream exec belongs to the
+ * thread that claimed it, but two paths used to reach it from other threads
+ * (streamExecuteTask() released its latch after a racy owner check, and
+ * streamClearStatesForOperators() reset the operator tree without looking at
+ * the owner at all). A reset while a calc thread runs frees the sort's whole
+ * paged buffer (resetSortOperState -> tsortDestroySortHandle ->
+ * destroyDiskbasedBuf); the page blocks are then reused by another allocation
+ * and the running calc decodes a page whose var-column payload length slot now
+ * holds foreign heap bytes. In core_snode-stream-ru-3616670 those 8 bytes were
+ * the pointer 0x00007f8f04085310, i.e. the length read back as 0x7F8F0408, and
+ * blockDataFromBuf() realloc'ed 2GB and copied 2GB out of a page-sized mapping
+ * (SIGSEGV in __memcpy_ssse3).
+ *
+ * The torn image is reproduced deterministically: a real SDiskbasedBuf page is
+ * written exactly like doAddToBuf writes one, the 8 foreign bytes are copied
+ * over the payload-length slot (as the reused page block left them in the core),
+ * and the page is decoded. A content-stable page with a corrupt length must
+ * report TSDB_CODE_FILE_CORRUPTED instead of trusting it; restoring the image
+ * decodes again. No writer thread races the reader, so the test has no data
+ * race. Execute-vs-reset mutual exclusion is covered separately by
+ * StreamResetIsRejectedWhileExecutionIsInFlight in execUtilTests, which parks a
+ * real execution in an operator callback behind a barrier.
+ */
+namespace {
+
+// The 8 bytes found over the payload length in core_snode-stream-ru-3616670.
+constexpr unsigned char kForeignPageBytes[8] = {0x10, 0x53, 0x08, 0x04,
+                                                0x8f, 0x7f, 0x00, 0x00};
+
+constexpr int32_t kTornPageRounds = 5;
+
+struct SSpillPageFixture {
+  char*              pPage = nullptr;
+  size_t             pageSize = 0;
+  size_t             stompOffset = 0;
+  const SSDataBlock* pTemplate = nullptr;
+};
+
+// This is the call tsort uses for a spilled page. The page image is shorter
+// than the page, so trailing slack has to be accepted.
+int32_t decodeSpillPage(const SSpillPageFixture* pF, SSDataBlock* pBlock) {
+  return blockDataFromBufPage(pBlock, pF->pPage, pF->pageSize);
+}
+
+}  // namespace
+
+TEST(blockDataFromBufBoundedTest, spillPageLengthOverwrittenWhileDecoding) {
+  const int32_t rows = 8;
+
+  SSDataBlock* pBlock = nullptr;
+  ASSERT_EQ(createDataBlock(&pBlock), TSDB_CODE_SUCCESS);
+  SColumnInfoData varCol = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 32, 1);
+  SColumnInfoData tsCol =
+      createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 2);
+  ASSERT_EQ(blockDataAppendColInfo(pBlock, &varCol), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataAppendColInfo(pBlock, &tsCol), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataEnsureCapacity(pBlock, rows), TSDB_CODE_SUCCESS);
+  pBlock->info.rows = rows;
+
+  auto* pVarCol = (SColumnInfoData*)taosArrayGet(pBlock->pDataBlock, 0);
+  auto* pTsCol = (SColumnInfoData*)taosArrayGet(pBlock->pDataBlock, 1);
+  ASSERT_NE(pVarCol, nullptr);
+  ASSERT_NE(pTsCol, nullptr);
+  for (int32_t i = 0; i < rows; ++i) {
+    if (i % 3 == 0) {
+      colDataSetNULL(pVarCol, i);
+    } else {
+      char record[16] = {0};
+      varDataSetLen(record, 10);
+      memcpy(varDataVal(record), "AF32612101", 10);
+      ASSERT_EQ(colDataSetVal(pVarCol, i, record, false), TSDB_CODE_SUCCESS);
+    }
+    int64_t ts = 1000 + i;
+    ASSERT_EQ(colDataSetVal(pTsCol, i, (char*)&ts, false), TSDB_CODE_SUCCESS);
+  }
+
+  SSpillPageFixture fx;
+  fx.pageSize = 4096;  // a real sort page is also larger than its image
+  fx.pTemplate = pBlock;
+  // rows header + per-column precision/scale, then one offset per row. The
+  // production core had the overwrite start two bytes before the length.
+  fx.stompOffset =
+      sizeof(uint32_t) + 2 * sizeof(uint8_t) + (size_t)rows * sizeof(int32_t) - 2;
+  ASSERT_LT(fx.stompOffset + sizeof(kForeignPageBytes), fx.pageSize);
+
+  SDiskbasedBuf* pBuf = nullptr;
+  ASSERT_EQ(createDiskbasedBuf(&pBuf, (int32_t)fx.pageSize,
+                               2 * (int32_t)fx.pageSize, "spillPageRace",
+                               tsTempDir),
+            TSDB_CODE_SUCCESS);
+  ASSERT_NE(pBuf, nullptr);
+
+  int32_t pageId = -1;
+  void*   pPage = getNewBufPage(pBuf, &pageId);
+  ASSERT_NE(pPage, nullptr);
+  ASSERT_EQ(blockDataToBuf((char*)pPage, pBlock), TSDB_CODE_SUCCESS);
+  setBufPageDirty(pPage, true);
+  fx.pPage = (char*)pPage;
+
+  SSDataBlock* pProbe = nullptr;
+  ASSERT_EQ(createOneDataBlock(pBlock, false, &pProbe), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(decodeSpillPage(&fx, pProbe), TSDB_CODE_SUCCESS);
+
+  // The torn image is reproduced deterministically: write the foreign length
+  // bytes into the page (exactly as the reused page block in the core left
+  // them), decode -- the decoder must report FILE_CORRUPTED and leave the block
+  // empty -- then restore the image and decode again. No writer thread races
+  // the reader, so there is no data race; the bytes that make the decode fail
+  // are written before it runs. Execute-vs-reset mutual exclusion is covered
+  // separately by the barrier test in execUtilTests.
+  for (int32_t round = 0; round < kTornPageRounds; ++round) {
+    SCOPED_TRACE(testing::Message() << "round=" << round);
+
+    ASSERT_EQ(blockDataToBuf(fx.pPage, pBlock), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(decodeSpillPage(&fx, pProbe), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(pProbe->info.rows, rows);
+
+    memcpy(fx.pPage + fx.stompOffset, kForeignPageBytes,
+           sizeof(kForeignPageBytes));
+    EXPECT_EQ(decodeSpillPage(&fx, pProbe), TSDB_CODE_FILE_CORRUPTED);
+    EXPECT_EQ(pProbe->info.rows, 0);
+  }
+
+  // A clean rewrite still decodes: the test did not corrupt the pool itself.
+  ASSERT_EQ(blockDataToBuf(fx.pPage, pBlock), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(decodeSpillPage(&fx, pProbe), TSDB_CODE_SUCCESS);
+  blockDataDestroy(pProbe);
+
+  releaseBufPage(pBuf, fx.pPage);
+  destroyDiskbasedBuf(pBuf);
   blockDataDestroy(pBlock);
 }
