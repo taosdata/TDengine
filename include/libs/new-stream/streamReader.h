@@ -422,6 +422,7 @@ typedef struct {
   int32_t     order;
   void*       schemas;
   bool        isSchema;
+  bool        cacheSttStatis;
   STimeWindow twindows;
   int64_t     suid;
   int64_t     ver;

@@ -1918,7 +1918,7 @@ static int32_t stRealtimeGroupRestoreCheckpointPredecessor(SSTriggerRealtimeGrou
 static void    stRealtimeGroupDestroy(void *ptr);
 // Add metadatas to the group, which are used to check trigger conditions later.
 static int32_t stRealtimeGroupAddMeta(SSTriggerRealtimeGroup *pGroup, int32_t vgId,
-                                      const SSTriggerReaderDataKey *pReaderKey, SSTriggerMetaData *pMeta, int64_t nowNs,
+                                      const SSTriggerReaderDataKey *pReaderKey, SSTriggerWalMeta *pMeta, int64_t nowNs,
                                       int64_t virtualUid);
 // Use metadatas to check trigger conditions, and generate notification and calculation requests.
 static int32_t stRealtimeGroupCheck(SSTriggerRealtimeGroup *pGroup);
@@ -7170,7 +7170,7 @@ static int32_t stFreezeNestedReaderVersions(SSHashObj *pWalMetas, const STimeWin
     const int32_t vgId = *(int32_t *)tSimpleHashGetKey(pMetas, NULL);
     SObjListIter  metaIter = {0};
     taosObjListInitIter(pMetas, &metaIter, TOBJLIST_ITER_FORWARD);
-    SSTriggerMetaData *pMeta = NULL;
+    SSTriggerWalMeta *pMeta = NULL;
     while ((pMeta = taosObjListIterNext(&metaIter)) != NULL) {
       if (pMeta->skey > pRange->ekey || pMeta->ekey < pRange->skey) continue;
       SStreamNestedReaderVersion version = {.vgId = vgId, .version = pMeta->ver};
@@ -9813,9 +9813,10 @@ static int32_t stTriggerTaskCaptureCheckpointPredecessor(const SStreamTriggerTas
       }
       SObjListIter records = {0};
       taosObjListInitIter(metas, &records, TOBJLIST_ITER_FORWARD);
-      const SSTriggerMetaData *meta = NULL;
+      const SSTriggerWalMeta *meta = NULL;
       while ((meta = taosObjListIterNext(&records)) != NULL) {
-        saved.meta = *meta;
+        // Keep the existing four-field checkpoint layout. WAL entries have no history row count.
+        saved.meta = (SSTriggerMetaData){.skey = meta->skey, .ekey = meta->ekey, .ver = meta->ver};
         if (taosArrayPush(pState->pStateWalMetas, &saved) == NULL) {
           stTriggerTaskDestroyCheckpointPrevWindow(pState);
           return terrno;
@@ -26095,7 +26096,7 @@ static int32_t stRealtimeContextInit(SSTriggerRealtimeContext *pContext, SStream
 
   pContext->periodWindow = (STimeWindow){.skey = INT64_MIN, .ekey = INT64_MIN};
   pContext->calcRange = (STimeWindow){.skey = INT64_MIN, .ekey = INT64_MIN};
-  code = taosObjPoolInit(&pContext->metaPool, STREAM_TRIGGER_META_POOL_MIN_CAP, sizeof(SSTriggerMetaData));
+  code = taosObjPoolInit(&pContext->metaPool, STREAM_TRIGGER_META_POOL_MIN_CAP, sizeof(SSTriggerWalMeta));
   QUERY_CHECK_CODE(code, lino, _end);
   int32_t tableRefSize =
       pTask->isVirtualTable ? sizeof(SSTriggerVirtualTableSliceRef) : sizeof(int64_t) * 2;
@@ -26545,7 +26546,7 @@ static int32_t stRealtimeContextCollectWalVersions(SSTriggerRealtimeContext *pCo
         SSTriggerOrigTableInfo *pOrigTableInfo =
             tSimpleHashGet(pTask->pOrigTableInfos, &pReaderKey->logicalUid, sizeof(pReaderKey->logicalUid));
         if (pOrigTableInfo != NULL && pOrigTableInfo->vgId == pProgress->pTaskAddr->nodeId) {
-          SSTriggerMetaData *pMeta = NULL;
+          SSTriggerWalMeta *pMeta = NULL;
           SObjListIter       metaIter = {0};
           taosObjListInitIter(pMetas, &metaIter, TOBJLIST_ITER_FORWARD);
           while ((pMeta = taosObjListIterNext(&metaIter)) != NULL) {
@@ -26563,7 +26564,7 @@ static int32_t stRealtimeContextCollectWalVersions(SSTriggerRealtimeContext *pCo
   } else {
     SObjList *pMetas = tSimpleHashGet(pGroup->pWalMetas, &pProgress->pTaskAddr->nodeId, sizeof(int32_t));
     if (pMetas != NULL) {
-      SSTriggerMetaData *pMeta = NULL;
+      SSTriggerWalMeta *pMeta = NULL;
       SObjListIter       iter = {0};
       taosObjListInitIter(pMetas, &iter, TOBJLIST_ITER_FORWARD);
       while ((pMeta = taosObjListIterNext(&iter)) != NULL) {
@@ -29347,7 +29348,7 @@ static int32_t stRealtimeContextSendCalcReq(SSTriggerRealtimeContext *pContext, 
       int32_t     iter1 = 0;
       SObjList   *pMetas = tSimpleHashIterate(pGroup->pWalMetas, NULL, &iter1);
       while (pMetas != NULL) {
-        SSTriggerMetaData *pMeta = NULL;
+        SSTriggerWalMeta *pMeta = NULL;
         SObjListIter       iter2 = {0};
         taosObjListInitIter(pMetas, &iter2, TOBJLIST_ITER_FORWARD);
         while ((pMeta = taosObjListIterNext(&iter2)) != NULL) {
@@ -31097,7 +31098,7 @@ static int32_t stMoveAlignedRepairs(SSTriggerRealtimeContext *old, SSTriggerReal
         if (reader == NULL) return TSDB_CODE_INTERNAL_ERROR;
         SObjListIter metaCursor = {0};
         taosObjListInitIter(records, &metaCursor, TOBJLIST_ITER_FORWARD);
-        const SSTriggerMetaData *meta = NULL;
+        const SSTriggerWalMeta *meta = NULL;
         while ((meta = taosObjListIterNext(&metaCursor)) != NULL) {
           if (meta->ver >= reader->startVer) continue;
           SObjList *saved = tSimpleHashGet(dest->pWalMetas, key, keyLen);
@@ -31712,7 +31713,7 @@ static bool stAlignedPageHasFrozenInput(const SSTriggerRealtimeGroup *group, con
     if (!bound) continue;
     SObjListIter cursor = {0};
     taosObjListInitIter(records, &cursor, TOBJLIST_ITER_FORWARD);
-    const SSTriggerMetaData *meta;
+    const SSTriggerWalMeta *meta;
     while ((meta = taosObjListIterNext(&cursor)))
       if (meta->ver <= bound->version && meta->ekey > group->oldThreshold) return true;
   }
@@ -33414,7 +33415,7 @@ static int32_t stRealtimeContextProcWalMeta(SSTriggerRealtimeContext *pContext, 
                 SSTriggerRealtimeGroup *pGroup = NULL;
                 code = stRealtimeContextGetOrCreateGroup(pContext, otbUid, pVirtTableInfo->vgId, &pGroup);
                 QUERY_CHECK_CODE(code, lino, _end);
-                SSTriggerMetaData meta = {.skey = pSkeys[i], .ekey = pEkeys[i], .ver = pVers[i]};
+                SSTriggerWalMeta meta = {.skey = pSkeys[i], .ekey = pEkeys[i], .ver = pVers[i]};
                 SSTriggerReaderDataKey readerKey =
                     stTriggerTaskInternalReaderDataKey(0, pVirtTableInfo->tbUid, pVirtTableInfo->vgId);
                 code = stRealtimeGroupAddMeta(pGroup, vgId, &readerKey, &meta, nowNs, 0);
@@ -33446,7 +33447,7 @@ static int32_t stRealtimeContextProcWalMeta(SSTriggerRealtimeContext *pContext, 
             SSTriggerRealtimeGroup *pGroup = NULL;
             code = stRealtimeContextGetOrCreateGroup(pContext, gid, pVirtTableInfo->vgId, &pGroup);
             QUERY_CHECK_CODE(code, lino, _end);
-            SSTriggerMetaData meta = {.skey = pSkeys[i], .ekey = pEkeys[i], .ver = pVers[i]};
+            SSTriggerWalMeta meta = {.skey = pSkeys[i], .ekey = pEkeys[i], .ver = pVers[i]};
             SSTriggerReaderDataKey readerKey =
                 stTriggerTaskInternalReaderDataKey(pOrigTableInfo->tbSuid, pOrigTableInfo->tbUid, vgId);
             code = stRealtimeGroupAddMeta(pGroup, vgId, &readerKey, &meta, nowNs, vtbUid);
@@ -33484,7 +33485,7 @@ static int32_t stRealtimeContextProcWalMeta(SSTriggerRealtimeContext *pContext, 
         } else {
           pGroup = *(SSTriggerRealtimeGroup **)px;
         }
-        SSTriggerMetaData meta = {.skey = pSkeys[i], .ekey = pEkeys[i], .ver = pVers[i]};
+        SSTriggerWalMeta meta = {.skey = pSkeys[i], .ekey = pEkeys[i], .ver = pVers[i]};
         code = stRealtimeGroupAddMeta(pGroup, vgId, NULL, &meta, nowNs, 0);
         QUERY_CHECK_CODE(code, lino, _end);
         if ((pContext->pPeriod == NULL || pContext->pPeriod->pReceiving == NULL) && stRealtimeGroupNeedCheck(pGroup) &&
@@ -40015,7 +40016,8 @@ static int32_t stRealtimeGroupRestoreCheckpointPredecessor(SSTriggerRealtimeGrou
         metas = tSimpleHashGet(pGroup->pWalMetas, key, keyLen);
         if (metas == NULL) return TSDB_CODE_INTERNAL_ERROR;
       }
-      TAOS_CHECK_RETURN(taosObjListAppend(metas, &saved->meta));
+      SSTriggerWalMeta meta = {.skey = saved->meta.skey, .ekey = saved->meta.ekey, .ver = saved->meta.ver};
+      TAOS_CHECK_RETURN(taosObjListAppend(metas, &meta));
     }
     pGroup->oldThreshold = pState->stateOldThreshold;
     pGroup->newThreshold = pState->stateNewThreshold;
@@ -40411,7 +40413,7 @@ static bool stRealtimeGroupGetMaxInternalWalMetaEkey(SSTriggerRealtimeGroup *pGr
   while (pMetas != NULL) {
     SSTriggerReaderDataKey *pReaderKey = tSimpleHashGetKey(pMetas, NULL);
     if (pReaderKey != NULL && pReaderKey->readerKind == STRIGGER_READER_KIND_INTERNAL) {
-      SSTriggerMetaData *pMeta = NULL;
+      SSTriggerWalMeta *pMeta = NULL;
       SObjListIter       metaIter = {0};
       taosObjListInitIter(pMetas, &metaIter, TOBJLIST_ITER_FORWARD);
       while ((pMeta = taosObjListIterNext(&metaIter)) != NULL) {
@@ -40552,7 +40554,7 @@ static void stRealtimeGroupClearMetadatas(SSTriggerRealtimeGroup *pGroup) {
     bool    trackConsumed = pGroup->pReaderConsumedEkeys != NULL && pTask->isVirtualTable;
     if (threshold == INT64_MAX) {
       if (trackConsumed) {
-        SSTriggerMetaData *pMeta = NULL;
+        SSTriggerWalMeta *pMeta = NULL;
         SObjListIter       miter = {0};
         taosObjListInitIter(pMetas, &miter, TOBJLIST_ITER_FORWARD);
         while ((pMeta = taosObjListIterNext(&miter)) != NULL) {
@@ -40561,7 +40563,7 @@ static void stRealtimeGroupClearMetadatas(SSTriggerRealtimeGroup *pGroup) {
       }
       taosObjListClear(pMetas);
     } else if (threshold != INT64_MIN) {
-      SSTriggerMetaData *pMeta = NULL;
+      SSTriggerWalMeta *pMeta = NULL;
       SObjListIter       miter = {0};
       taosObjListInitIter(pMetas, &miter, TOBJLIST_ITER_FORWARD);
       while ((pMeta = taosObjListIterNext(&miter)) != NULL) {
@@ -40708,7 +40710,7 @@ _end:
 }
 
 static int32_t stRealtimeGroupAddMeta(SSTriggerRealtimeGroup *pGroup, int32_t vgId,
-                                      const SSTriggerReaderDataKey *pReaderKey, SSTriggerMetaData *pMeta, int64_t nowNs,
+                                      const SSTriggerReaderDataKey *pReaderKey, SSTriggerWalMeta *pMeta, int64_t nowNs,
                                       int64_t virtualUid) {
   int32_t                   code = TSDB_CODE_SUCCESS;
   int32_t                   lino = 0;
@@ -40867,7 +40869,7 @@ _end:
 
 #ifdef BUILD_TEST_SEAM
 int32_t stTestRealtimeGroupAddMeta(SSTriggerRealtimeGroup *pGroup, int32_t vgId,
-                                   const SSTriggerReaderDataKey *pReaderKey, SSTriggerMetaData *pMeta, int64_t nowNs,
+                                   const SSTriggerReaderDataKey *pReaderKey, SSTriggerWalMeta *pMeta, int64_t nowNs,
                                    int64_t virtualUid) {
   return stRealtimeGroupAddMeta(pGroup, vgId, pReaderKey, pMeta, nowNs, virtualUid);
 }
@@ -40898,7 +40900,7 @@ static int32_t stRealtimeGroupAddVirtualExtCalcMeta(SSTriggerRealtimeGroup *pGro
     QUERY_CHECK_NULL(pMetas, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
   }
 
-  SSTriggerMetaData meta = {.skey = pRange->skey, .ekey = pRange->ekey, .ver = 0};
+  SSTriggerWalMeta meta = {.skey = pRange->skey, .ekey = pRange->ekey, .ver = 0};
   code = taosObjListAppend(pMetas, &meta);
   QUERY_CHECK_CODE(code, lino, _end);
   pContext->lastMetaPoolShrinkMonoUs = 0;
@@ -41698,7 +41700,7 @@ static int32_t stRealtimeContextAddExtDataSlices(SSTriggerRealtimeContext *pCont
         // stRealtimeGroupAddMeta raises skey in place against the target
         // group's own oldThreshold, so every target group must receive an
         // untouched copy of the source range.
-        SSTriggerMetaData meta = {.skey = metaSkey, .ekey = metaEkey + pTask->watermark, .ver = 0};
+        SSTriggerWalMeta meta = {.skey = metaSkey, .ekey = metaEkey + pTask->watermark, .ver = 0};
         bool              metaSuppressed = false;
         if (pTask->isVirtualTable && pBinding != NULL && !stStateTrueForRequiresWalReplay(pTask)) {
           // The shared reader may have been rewound below what this group already committed: trim the
@@ -42614,7 +42616,7 @@ static int32_t stRealtimeGroupDoSlidingCheck(SSTriggerRealtimeGroup *pGroup) {
     int32_t   iter = 0;
     SObjList *pMetas = tSimpleHashIterate(pGroup->pWalMetas, NULL, &iter);
     while (pMetas != NULL) {
-      SSTriggerMetaData *pMeta = NULL;
+      SSTriggerWalMeta *pMeta = NULL;
       SObjListIter       iter2 = {0};
       taosObjListInitIter(pMetas, &iter2, TOBJLIST_ITER_FORWARD);
       if (pTask->ignoreDisorder) {

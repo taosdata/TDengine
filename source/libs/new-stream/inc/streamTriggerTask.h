@@ -1044,7 +1044,7 @@ struct SSTriggerRealtimeContext {
   SColumnInfoData       stateCol;       // for state window trigger with expr
   SColumnInfoData       eventStartCol;  // for event window trigger
   SColumnInfoData       eventEndCol;    // for event window trigger
-  SObjPool              metaPool;       // SObjPool<SSTriggerMetaData>
+  SObjPool              metaPool;       // SObjPool<SSTriggerWalMeta>
   SObjPool              tableUidPool;   // SObjPool<{uid, vgId}>
   SObjPool              windowPool;     // SObjPool<SSTriggerWindow>
   SObjPool              calcParamPool;  // SObjPool<SSTriggerCalcParam>

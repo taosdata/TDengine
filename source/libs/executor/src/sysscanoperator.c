@@ -2066,6 +2066,10 @@ static SSDataBlock* sysTableScanUserVcCols(SOperatorInfo* pOperator) {
     return NULL;
   }
 
+  if (pInfo->pVtbRefReqs != NULL) {
+    return sysTableScanUserVcColsByReqs(pOperator);
+  }
+
   blockDataCleanup(pInfo->pRes);
 
   {
@@ -2088,11 +2092,6 @@ static SSDataBlock* sysTableScanUserVcCols(SOperatorInfo* pOperator) {
 
   code = blockDataEnsureCapacity(pDataBlock, pOperator->resultInfo.capacity);
   QUERY_CHECK_CODE(code, lino, _end);
-
-  if (pInfo->pVtbRefReqs != NULL) {
-    blockDataDestroy(pDataBlock);
-    return sysTableScanUserVcColsByReqs(pOperator);
-  }
 
   SSystemTableScanPhysiNode* pScanNode = (SSystemTableScanPhysiNode*)pOperator->pPhyNode;
   // An empty child list only proves emptiness for a batch virtual-stable scan.
@@ -3244,6 +3243,13 @@ void relocateAndFilterSysTagsScanResult(SSysTableScanInfo* pInfo, int32_t numOfR
                                         SFilterInfo* pFilterInfo, SExecTaskInfo* pTaskInfo) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
+  // Stream virtual-column scans size the projected block only when rows are ready.
+  code = blockDataEnsureCapacity(pInfo->pRes, numOfRows);
+  if (code != TSDB_CODE_SUCCESS) {
+    blockDataDestroy(dataBlock);
+    lino = __LINE__;
+    goto _end;
+  }
   dataBlock->info.rows = numOfRows;
   pInfo->pRes->info.rows = numOfRows;
 
@@ -5190,7 +5196,9 @@ static SSDataBlock* sysTableScanUserVcColsByReqs(SOperatorInfo* pOperator) {
 
   pDataBlock = buildInfoSchemaTableMetaBlock(TSDB_INS_TABLE_VC_COLS);
   QUERY_CHECK_NULL(pDataBlock, code, lino, _end, terrno);
-  code = blockDataEnsureCapacity(pDataBlock, pOperator->resultInfo.capacity);
+  // A requested column contributes at most one row to this batch.
+  int32_t remaining = (int32_t)taosArrayGetSize(pInfo->pVtbRefReqs) - pInfo->vtbRefReqIdx;
+  code = blockDataEnsureCapacity(pDataBlock, TMIN(remaining, pOperator->resultInfo.capacity));
   QUERY_CHECK_CODE(code, lino, _end);
 
   while (pInfo->vtbRefReqIdx < taosArrayGetSize(pInfo->pVtbRefReqs)) {
@@ -10106,7 +10114,7 @@ int32_t createSysTableScanOperatorInfo(void* readHandle, SSystemTableScanPhysiNo
                    (strncasecmp(name, TSDB_INS_TABLE_COLS, TSDB_TABLE_FNAME_LEN) == 0 &&
                     ((SReadHandle*)readHandle)->mnd == NULL) ||
                    (strncasecmp(name, TSDB_INS_TABLE_VC_COLS, TSDB_TABLE_FNAME_LEN) == 0 &&
-                    ((SReadHandle*)readHandle)->mnd == NULL) ||
+                    ((SReadHandle*)readHandle)->mnd == NULL && ((SReadHandle*)readHandle)->streamRtInfo == NULL) ||
                    strncasecmp(name, TSDB_INS_DISK_USAGE, TSDB_TABLE_FNAME_LEN) == 0 ||
                    strncasecmp(name, TSDB_INS_TABLE_LAST_CACHE_STATS, TSDB_TABLE_FNAME_LEN) == 0 ||
                    strncasecmp(name, TSDB_INS_TABLE_FILESETS, TSDB_TABLE_FNAME_LEN) == 0 ||

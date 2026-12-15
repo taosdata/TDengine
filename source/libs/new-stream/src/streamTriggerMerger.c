@@ -1123,6 +1123,31 @@ static int32_t stVtableMergerCopySourceTimes(SSTriggerAlignBuffers *buffers, con
   return 0;
 }
 
+// In a timestamp-only union the other cursor can supply a shared prefix. Only
+// advance the winner, so at least one copy stays in the merge tree. Stop before
+// any repeated timestamp: physical rows from the same cursor must stay distinct.
+static int32_t stVtableMergerCoveredRows(const SVtableMergerReaderInfo *reader, const SVtableMergerReaderInfo *peer) {
+  if (peer->pDataBlock == NULL || reader->bounded || peer->bounded ||
+      taosArrayGetSize(reader->pColRef->pColMatches) != 0) {
+    return 0;
+  }
+
+  const SColumnInfoData *left = TARRAY_GET_ELEM(reader->pDataBlock->pDataBlock, 0);
+  const SColumnInfoData *right = TARRAY_GET_ELEM(peer->pDataBlock->pDataBlock, 0);
+  if (left->reassigned || right->reassigned) return 0;
+
+  const int64_t *times = (const int64_t *)left->pData;
+  const int64_t *peerTimes = (const int64_t *)right->pData;
+  int32_t        count = 0;
+  for (int32_t i = reader->startIdx, j = peer->startIdx; i < reader->endIdx && j < peer->endIdx; ++i, ++j) {
+    if (colDataIsNull_s(left, i) || colDataIsNull_s(right, j) || times[i] != peerTimes[j]) break;
+    if (i + 1 < reader->endIdx && times[i + 1] == times[i]) break;
+    if (j + 1 < peer->endIdx && peerTimes[j + 1] == peerTimes[j]) break;
+    ++count;
+  }
+  return count;
+}
+
 static int32_t stVtableMergerCopyDataBlock(SSTriggerVtableMerger *pMerger, SVtableMergerReaderInfo *pReaderInfo,
                                            int64_t endTime, bool *pIsFull) {
   int32_t             code = TSDB_CODE_SUCCESS;
@@ -1147,9 +1172,16 @@ static int32_t stVtableMergerCopyDataBlock(SSTriggerVtableMerger *pMerger, SVtab
     --virStartIdx;
   }
 
-  void   *px = taosbsearch(&endTime, pOrigTsData + pReaderInfo->startIdx, pReaderInfo->endIdx - pReaderInfo->startIdx,
-                           sizeof(int64_t), compareInt64Val, TD_GT);
-  int32_t origEndIdx = (px != NULL) ? (POINTER_DISTANCE(px, pOrigTsData) / sizeof(int64_t)) : pReaderInfo->endIdx;
+  // Interleaved readers often contribute just one row before the next reader wins.
+  int32_t origEndIdx = pReaderInfo->endIdx;
+  int32_t next = pReaderInfo->startIdx + 1;
+  if (next < origEndIdx && pOrigTsData[next] > endTime) {
+    origEndIdx = next;
+  } else if (pOrigTsData[origEndIdx - 1] > endTime) {
+    const int64_t *after = taosbsearch(&endTime, pOrigTsData + pReaderInfo->startIdx,
+                                       origEndIdx - pReaderInfo->startIdx, sizeof(int64_t), compareInt64Val, TD_GT);
+    if (after != NULL) origEndIdx = (int32_t)(after - pOrigTsData);
+  }
 
   // copy data from original data block to virtual data block
   int32_t nRowsToCopy = TMIN(pVirDataBlock->info.capacity - virStartIdx, origEndIdx - pReaderInfo->startIdx);
@@ -1271,19 +1303,28 @@ _retrieve:
       QUERY_CHECK_CODE(code, lino, _end);
     } else {
       int64_t endTime = pMerger->readRange.ekey;
+      int32_t covered = 0;
       if (TARRAY_SIZE(pMerger->pReaderInfos) > 1) {
         int32_t idx2 = 0;
         code = stMergeTreeGetSecondIndex(pMerger->pDataMerger, &idx2);
+        QUERY_CHECK_CODE(code, lino, _end);
         SVtableMergerReaderInfo *pReaderInfo2 = TARRAY_GET_ELEM(pMerger->pReaderInfos, idx2);
         if (pReaderInfo->nextTs == pReaderInfo2->nextTs) {
           endTime = TMIN(pReaderInfo->nextTs, endTime);
+          if (pTask->virScanTsOnly && pTask->pTimeAlign == NULL) {
+            covered = stVtableMergerCoveredRows(pReaderInfo, pReaderInfo2);
+          }
         } else {
           endTime = TMIN(pReaderInfo2->nextTs - 1, endTime);
         }
       }
       bool isFull = false;
-      code = stVtableMergerCopyDataBlock(pMerger, pReaderInfo, endTime, &isFull);
-      QUERY_CHECK_CODE(code, lino, _end);
+      if (covered > 0) {
+        pReaderInfo->startIdx += covered;
+      } else {
+        code = stVtableMergerCopyDataBlock(pMerger, pReaderInfo, endTime, &isFull);
+        QUERY_CHECK_CODE(code, lino, _end);
+      }
       SColumnInfoData *pOrigTsCol = taosArrayGet(pReaderInfo->pDataBlock->pDataBlock, 0);
       QUERY_CHECK_NULL(pOrigTsCol, code, lino, _end, terrno);
       int64_t *pOrigTsData = (int64_t *)pOrigTsCol->pData;
@@ -1731,8 +1772,8 @@ typedef struct SNewTimestampSorterSlice {
 typedef TD_DLIST(SNewTimestampSorterSlice) SNewTimestampSorterSliceList;
 
 static int32_t stNewTimestampSorterMetaCompare(const void *pLeft, const void *pRight) {
-  const SSTriggerMetaData *pLeftMeta = *(const SSTriggerMetaData *const *)pLeft;
-  const SSTriggerMetaData *pRightMeta = *(const SSTriggerMetaData *const *)pRight;
+  const SSTriggerWalMeta *pLeftMeta = *(const SSTriggerWalMeta *const *)pLeft;
+  const SSTriggerWalMeta *pRightMeta = *(const SSTriggerWalMeta *const *)pRight;
 
   if (pLeftMeta->skey < pRightMeta->skey) {
     return -1;
@@ -2096,13 +2137,13 @@ int32_t stNewTimestampSorterSetData(SSTriggerNewTimestampSorter *pSorter,
     pVerData = (int64_t *)pVerCol->pData;
   }
 
-  SSTriggerMetaData *pMeta = NULL;
+  SSTriggerWalMeta *pMeta = NULL;
   SObjListIter       iter;
   taosObjListInitIter(pMetas, &iter, TOBJLIST_ITER_FORWARD);
   if (isExtSource) {
-    pSortedMetas = taosArrayInit(0, sizeof(SSTriggerMetaData *));
+    pSortedMetas = taosArrayInit(0, sizeof(SSTriggerWalMeta *));
     QUERY_CHECK_NULL(pSortedMetas, code, lino, _end, terrno);
-    while ((pMeta = (SSTriggerMetaData *)taosObjListIterNext(&iter)) != NULL) {
+    while ((pMeta = (SSTriggerWalMeta *)taosObjListIterNext(&iter)) != NULL) {
       void *px = taosArrayPush(pSortedMetas, &pMeta);
       QUERY_CHECK_NULL(px, code, lino, _end, terrno);
     }
@@ -2122,9 +2163,9 @@ int32_t stNewTimestampSorterSetData(SSTriggerNewTimestampSorter *pSorter,
       if (metaIdx >= TARRAY_SIZE(pSortedMetas)) {
         break;
       }
-      pMeta = *(SSTriggerMetaData **)TARRAY_GET_ELEM(pSortedMetas, metaIdx++);
+      pMeta = *(SSTriggerWalMeta **)TARRAY_GET_ELEM(pSortedMetas, metaIdx++);
     } else {
-      pMeta = (SSTriggerMetaData *)taosObjListIterNext(&iter);
+      pMeta = (SSTriggerWalMeta *)taosObjListIterNext(&iter);
       if (pMeta == NULL) {
         break;
       }
