@@ -969,40 +969,55 @@ Java 连接器可能报错的错误码包括 4 种：
 | 0x2306 | Batch is empty!                                                 | prepareStatement 没有绑定参数                  | prepareStatement 添加参数后再执行 executeBatch                                           |
 | 0x2307 | Can not issue data manipulation statements with executeQuery()  | api 调用错误                                   | 更新操作应该使用 executeUpdate()，而不是 executeQuery()                                  |
 | 0x2308 | Can not issue SELECT via executeUpdate()                        | api 调用错误                                   | 查询操作应该使用 executeQuery()，而不是 executeUpdate()                                  |
+| 0x2309 | invalid sql for executeQuery: (?)                               | 用 executeQuery() 执行了非查询 SQL              | 改用 executeUpdate() 或 execute()（历史兼容错误码，当前驱动不再主动抛出）                  |
+| 0x230A | Database not specified or available                             | 未指定数据库或数据库不可用                            | 在 URL 中指定数据库名，或先执行 USE 切换到可用数据库（历史兼容错误码，当前驱动不再主动抛出）                 |
+| 0x230B | invalid sql for executeUpdate: (?)                              | 用 executeUpdate() 执行了查询 SQL              | 改用 executeQuery() 或 execute()（历史兼容错误码，当前驱动不再主动抛出）                   |
+| 0x230C | invalid sql for execute: (?)                                    | 传入 execute() 的 SQL 不合法                   | 检查 SQL 语法与当前连接上下文（历史兼容错误码，当前驱动不再主动抛出）                               |
 | 0x230D | parameter index out of range                                    | 参数越界                                       | 请检查参数的合理范围                                                                     |
 | 0x230E | connection already closed                                       | 连接已经关闭                                   | 请检查 Connection 是否关闭后再次使用，或是连接是否正常                                   |
 | 0x230F | unknown sql type in tdengine                                    | 不支持的数据类型                               | 请检查 TDengine 支持的 Data Type 类型                                               |
 | 0x2310 | can't register JDBC-JNI driver                                  | 不能注册 JNI 驱动                              | 请检查 url 是否填写正确                                                                  |
+| 0x2311 | can't register JDBC-RESTful driver                              | RESTful 驱动注册失败                           | 检查驱动 jar 是否完整、是否被同名驱动覆盖；RESTful 连接已废弃，建议迁移到 WebSocket（历史兼容错误码，当前驱动不再主动抛出） |
+| 0x2312 | url is not set                                                  | JDBC URL 为空或前缀不正确                        | 检查 URL 是否以 jdbc:TAOS://、jdbc:TAOS-WS:// 或 jdbc:TAOS-RS:// 开头        |
+| 0x2313 | invalid sql                                                     | SQL 为空或不合法                               | 检查传入的 SQL 是否为空字符串（历史兼容错误码，当前驱动不再主动抛出）                               |
 | 0x2314 | numeric value out of range                                      | 数字类型超出范围                               | 请检查获取结果集中数值类型是否使用了正确的接口                                           |
 | 0x2315 | unknown taos type in tdengine                                   | 参数传递错误                                   | 在 TDengine 数据类型与 JDBC 数据类型转换时，是否指定了正确的 TDengine 数据类型 |
+| 0x2316 | unknown timestamp precision                                     | 时间戳精度取值非法                                | 检查数据库精度与连接的时间戳精度参数，应为 ms、us 或 ns（历史兼容错误码，当前驱动不再主动抛出）                |
+| 0x2317 | restful client protocol exception                               | REST 请求的 HTTP 协议异常                       | 检查 taosAdapter 地址与端口，以及中间代理是否改写了 HTTP 协议                            |
 | 0x2318 | client I/O error                                                | JDBC 客户端发送 WebSocket 请求或执行 REST 请求时发生 I/O 错误 | 检查 JDBC 客户端与 taosAdapter 之间的网络连接以及 taosAdapter 的运行状态；查看异常原因链和 taosAdapter 日志。如果旧版驱动仅显示 `ERROR (0x2318): null`，这表示驱动未提供异常详情，可查看故障时段的客户端和 taosAdapter 日志。 |
 | 0x2319 | user is required                                                | 参数缺少用户名                                 | 创建连接时缺少用户名信息                                                                 |
 | 0x231A | password is required                                            | 参数缺少密码                                   | 创建连接时缺少密码信息                                                                   |
+| 0x231B | invalid json format                                             | JSON 格式不合法                               | 检查 schemaless/JSON 写入的数据结构（历史兼容错误码，当前驱动不再主动抛出）                      |
+| 0x231C | http entity is null                                             | HTTP 响应体为空                               | 检查 taosAdapter 日志与运行状态，确认请求未在代理层被丢弃                                 |
 | 0x231D | can't create connection with server within                      | 连接失败                                       | 请检查与 taosAdapter 之间的连接情况                                                      |
 | 0x231E | failed to complete the task within the specified time           | 请求处理超时                                   | 通过增加参数 messageWaitTimeout 增加执行耗时，或是请检查与 taosAdapter 之间的连接情况    |
+| 0x231F | restful client query exception                                  | REST 查询执行失败                              | 结合异常消息中的错误描述与 taosAdapter 日志定位                                      |
 | 0x2320 | type convert exception                                          | 类型转换错误                                   | 检查是否没有使用正确的类型                                                               |
 | 0x2321 | TDengine version incompatible                              | 使用了原生连接，且客户端驱动版本与服务端不一致 | TDengine 版本不匹配，请升级至对应版本。或者采用 WebSocket 连接方式                 |
 | 0x2322 | resource has been freed                                         | 资源已经释放                                   | 资源已经释放，请确认操作正确                                                             |
 | 0x2323 | BLOB is unsupported on the server                               | 服务端版本低                                   | 服务端不支持 BLOB 类型，需要升级                                                         |
-| 0x2324 | line bind mode is unsupported on the server                     | 服务端版本低                                   | 服务端不支持行绑定模式，需要升级                                                         |
 | 0x2350 | unknown error                                                   | 未知异常                                       | 未知异常，请在 github 反馈给开发人员                                                     |
+| 0x2351 | failed to create subscription                                   | 创建订阅失败                                   | 检查 topic 是否存在、消费者参数与权限（历史兼容错误码，当前驱动不再主动抛出）                          |
 | 0x2352 | Unsupported encoding                                            | 不支持的字符集                                 | 本地连接下指定了不支持的字符编码集                                                       |
 | 0x2353 | internal error of database, please see taoslog for more details | 本地连接执行 prepareStatement 时出现错误       | 请检查 taos log 进行问题定位                   |
 | 0x2354 | JNI connection is NULL                                          | 连接已经关闭                                   | 本地连接执行命令时，Connection 已经关闭。请检查与 TDengine 的连接情况               |
 | 0x2355 | JNI result set is NULL                                          | 结果集已经关闭                                 | 本地连接获取结果集，结果集异常，请检查连接情况，并重试                                   |
 | 0x2356 | invalid num of fields                                           | 结果集列不匹配                                 | 本地连接获取结果集的 meta 信息不匹配                                                     |
 | 0x2357 | empty sql string                                                | sql 为空                                       | 填写正确的 SQL 进行执行                                                                  |
+| 0x2358 | fetch to the end of resultSet                                   | 结果集已读到末尾                                 | 按 JDBC 语义判断 isAfterLast()/next()，避免越界读取（历史兼容错误码，当前驱动不再主动抛出）         |
 | 0x2359 | JNI alloc memory failed, please see taoslog for more details    | 内存不足                                       | 本地连接分配内存错误，请检查 taos log 进行问题定位                                       |
 | 0x2371 | consumer properties must not be null!                           | 订阅参数为空                                   | 创建订阅时参数为空，请填写正确的参数                                                     |
 | 0x2372 | configs contain empty key, failed to set consumer property      | 订阅参数 key 中包含空值                        | 参数 key 中包含空值，请填写正确的参数                                                    |
 | 0x2373 | failed to set consumer property,                                | 订阅参数 value 中包含空值                      | 参数 value 中包含空值，请填写正确的参数                                                  |
+| 0x2374 | consumer config error                                           | 消费者配置错误                                  | 按异常消息修正配置，例如 consumer 参数中不支持 slaveClusterHost                       |
 | 0x2375 | topic reference has been destroyed                              | topic 引用失效                                 | 创建数据订阅过程中，topic 引用被释放，请检查与 TDengine 的连接情况                  |
 | 0x2376 | failed to set consumer topic, topic name is empty               | topic 为空                                     | 创建数据订阅过程中，订阅 topic 名称为空，请检查指定的 topic 名称是否填写正确             |
 | 0x2377 | consumer reference has been destroyed                           | 消费者引用已失效                               | 订阅数据传输通道已经关闭，请检查与 TDengine 的连接情况                              |
 | 0x2378 | consumer create error                                           | 创建数据订阅失败                               | 请根据错误信息检查 taos log 进行问题定位                                                 |
 | 0x2379 | seek offset must not be a negative number                       | 参数错误                                       | seek 接口参数不能为负值，请使用正确的参数                                                |
 | 0x237A | vGroup not found in result set                                  | vGroup 没有分配给当前 consumer                 | 由于 Rebalance 机制导致 consumer 与 vGroup 不是绑定的关系                                |
-| 0x2390 | background thread write error in Efficient Writing              | 高效写入后台线程写入错误                       | 可以停止写入，重建连接                                                                   |
+| 0x2390 | fast writer write error                                         | 高效写入后台线程写入错误                             | 可以停止写入，重建连接                                                         |
+| 0x2391 | the msg need resend after reconnect                             | 重连后请求需要重发（驱动内部处理）                        | 一般无需处理；若持续出现，检查网络稳定性与 taosAdapter 状态                                |
 
 - [TDengine Java Connector Error Code](https://github.com/taosdata/taos-connector-jdbc/blob/main/src/main/java/com/taosdata/jdbc/TSDBErrorNumbers.java)
 
