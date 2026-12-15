@@ -125,10 +125,13 @@ taosX 的配置按进程分散在命令行、环境变量和 TOML 文件中，�
 
 | TOML 键 | 类型与默认值 | 使用边界 |
 | --- | --- | --- |
+| `telemetry.enabled` | 布尔值，`false` | 设为 `true` 才启用服务启动时的实例遥测 |
 | `telemetry.server` | 字符串，`telemetry.taosdata.com` | 服务模式遥测报告的目的主机，不是 taosKeeper 或 Grafana 地址 |
 | `telemetry.port` | 16 位无符号整数，80 | 遥测 HTTP 目的端口，TOML 中使用整数，不照抄带引号的端口字符串 |
 
-这两项不用于控制监控指标入库或修改源、目标连接。受限网络中的遥测策略由部署负责人按组织要求确认，不要靠随意修改目的地址解决业务任务无数据的问题。
+安装包默认关闭实例遥测。省略 `[telemetry]` 段或 `enabled` 时也关闭，包括升级时保留的旧配置。关闭时，taosX 不读写遥测用的 `instance.*` 文件，也不发送遥测请求。已获授权且需要继续上报的部署，应在正在使用的 `taosx.toml` 的 `[telemetry]` 段中设置 `enabled = true`，并重启 taosX。
+
+如果回退到仅凭 `[telemetry]` 段是否存在来决定上报的旧版本，需要移除整个段才能关闭遥测。实例遥测独立于 taosKeeper 监控和 OpenTelemetry，也不改变源、目标连接。
 
 ### 3.7 目标表元数据缓存 {#目标表元数据缓存}
 
