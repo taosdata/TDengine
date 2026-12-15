@@ -20,9 +20,11 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "taosanalytics", "misc"))
 
 import numpy as np
+import torch
 from flask import Flask, jsonify, request
 from hf_download import snapshot_download_with_fallback
 from timesfm import ForecastConfig, TimesFM_2p5_200M_torch
+from timesfm.torch.transformer import _torch_dot_product_attention
 from tqdm import tqdm
 
 app = Flask(__name__)
@@ -98,11 +100,26 @@ def _validate_forecast_parameters(data):
     return horizon_length, interval
 
 
+def _masked_dot_product_attention(query, key, value, mask=None):
+    if mask is None:
+        return _torch_dot_product_attention(query, key, value)
+
+    # Left padding can leave a query with no visible key. PyTorch 2.4 returns
+    # NaNs for those rows. Temporarily unmask them, then zero their outputs.
+    has_key = mask.any(dim=-1, keepdim=True)
+    output = _torch_dot_product_attention(query, key, value, mask | ~has_key)
+    # TimesFM returns attention output in (batch, query, head, channel) order.
+    return torch.where(has_key.transpose(1, 2), output, 0.0)
+
+
 def _load_model(model_path_or_repo):
     model = TimesFM_2p5_200M_torch.from_pretrained(
         model_path_or_repo,
         torch_compile=False,
     )
+    for layer in model.model.stacked_xf:
+        layer.attn.attention_fn = _masked_dot_product_attention
+
     model.compile(
         ForecastConfig(
             max_context=CONTEXT_LEN,
@@ -148,18 +165,24 @@ def do_predict():
         )
 
         pred_y = _restore_scale(point_forecast[0][:horizon_length], mean, std)
+        quantiles = experimental_quantile_forecast[0][:horizon_length]
+        if not np.isfinite(pred_y).all() or not np.isfinite(quantiles).all():
+            raise ValueError("TimesFM returned non-finite forecast values")
+
         lower = np.percentile(
-            experimental_quantile_forecast[0][:horizon_length],
+            quantiles,
             (0.5 - interval / 2) * 100,
             axis=1,
         )
         upper = np.percentile(
-            experimental_quantile_forecast[0][:horizon_length],
+            quantiles,
             (0.5 + interval / 2) * 100,
             axis=1,
         )
         lower = _restore_scale(lower, mean, std)
         upper = _restore_scale(upper, mean, std)
+        if not np.isfinite(lower).all() or not np.isfinite(upper).all():
+            raise ValueError("TimesFM returned non-finite forecast intervals")
 
         response = {
             "status": "success",
