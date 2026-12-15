@@ -4555,8 +4555,45 @@ _return:
 }
 
 /** Conversion functions **/
+// Decode a JSON cell into the scalar type stored inside it so CAST can reuse the
+// regular type conversion paths. Values produced by the JSON `->` operator carry
+// a one-byte inner type followed by the encoded payload; a JSON tag/object keeps
+// the STag blob layout. JSON null maps to SQL NULL; non-empty JSON objects have
+// no scalar representation and are rejected.
+static int32_t castDecodeJsonInput(const char *data, int16_t *pType, const char **ppData, bool *pIsNull) {
+  if (NULL == data) {
+    return TSDB_CODE_SCALAR_CONVERT_ERROR;
+  }
+
+  switch ((uint8_t)*data) {
+    case TSDB_DATA_TYPE_NULL:
+      *pIsNull = true;
+      return TSDB_CODE_SUCCESS;
+    case TSDB_DATA_TYPE_BOOL:
+    case TSDB_DATA_TYPE_DOUBLE:
+    case TSDB_DATA_TYPE_NCHAR:
+      *pType = (int16_t)(uint8_t)*data;
+      *ppData = data + CHAR_BYTES;
+      return TSDB_CODE_SUCCESS;
+    default:
+      break;
+  }
+
+  if (tTagIsJson(data)) {
+    if (tTagIsJsonNull((void *)data)) {
+      *pIsNull = true;
+      return TSDB_CODE_SUCCESS;
+    }
+    sclError("cast failed: JSON object cannot be cast to a scalar type");
+    return TSDB_CODE_QRY_JSON_NOT_SUPPORT_ERROR;
+  }
+
+  sclError("cast failed: invalid JSON inner type:%d", (int32_t)(uint8_t)*data);
+  return TSDB_CODE_QRY_JSON_NOT_SUPPORT_ERROR;
+}
+
 int32_t castFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
-  int16_t inputType = GET_PARAM_TYPE(&pInput[0]);
+  int16_t colInputType = GET_PARAM_TYPE(&pInput[0]);
   int32_t inputLen = GET_PARAM_BYTES(&pInput[0]);
   int16_t outputType = GET_PARAM_TYPE(&pOutput[0]);
   int64_t outputLen = GET_PARAM_BYTES(&pOutput[0]);
@@ -4583,7 +4620,23 @@ int32_t castFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutp
       continue;
     }
 
-    char *input = colDataGetData(pInput[0].columnData, i);
+    char   *input = colDataGetData(pInput[0].columnData, i);
+    int16_t inputType = colInputType;
+    if (TSDB_DATA_TYPE_JSON == inputType) {
+      bool        isNull = false;
+      int16_t     innerType = TSDB_DATA_TYPE_NULL;
+      const char *innerData = NULL;
+      code = castDecodeJsonInput(input, &innerType, &innerData, &isNull);
+      if (TSDB_CODE_SUCCESS != code) {
+        goto _end;
+      }
+      if (isNull) {
+        colDataSetNULL(pOutput->columnData, i);
+        continue;
+      }
+      inputType = innerType;
+      input = (char *)innerData;
+    }
 
     // The conversion buffer is sized by the declared column width; a virtual table column
     // may carry a value wider than declared (full source value by design) -- grow it per

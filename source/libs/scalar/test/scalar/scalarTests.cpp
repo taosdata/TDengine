@@ -4352,6 +4352,217 @@ TEST(ScalarFunctionTest, castToJsonShouldReturnConvertError) {
   taosMemoryFree(output.columnData);
 }
 
+static char *scltMakeJsonStringCell(const char *text, int32_t *pLen) {
+  char *nchar = (char *)prepareNchar((char *)text);
+  EXPECT_NE(nchar, nullptr);
+  VarDataLenT payloadLen = varDataLen(nchar);
+  int32_t     len = CHAR_BYTES + VARSTR_HEADER_SIZE + payloadLen;
+  char       *cell = (char *)taosMemoryCalloc(1, len);
+  EXPECT_NE(cell, nullptr);
+  *cell = TSDB_DATA_TYPE_NCHAR;
+  varDataSetLen(cell + CHAR_BYTES, payloadLen);
+  (void)memcpy(varDataVal(cell + CHAR_BYTES), varDataVal(nchar), payloadLen);
+  taosMemoryFree(nchar);
+  *pLen = len;
+  return cell;
+}
+
+static char *scltMakeJsonDoubleCell(double value, int32_t *pLen) {
+  int32_t len = CHAR_BYTES + (int32_t)sizeof(double);
+  char   *cell = (char *)taosMemoryCalloc(1, len);
+  EXPECT_NE(cell, nullptr);
+  *cell = TSDB_DATA_TYPE_DOUBLE;
+  (void)memcpy(cell + CHAR_BYTES, &value, sizeof(value));
+  *pLen = len;
+  return cell;
+}
+
+static char *scltMakeJsonBoolCell(bool value, int32_t *pLen) {
+  int32_t len = CHAR_BYTES + CHAR_BYTES;
+  char   *cell = (char *)taosMemoryCalloc(1, len);
+  EXPECT_NE(cell, nullptr);
+  *cell = TSDB_DATA_TYPE_BOOL;
+  cell[CHAR_BYTES] = value ? 1 : 0;
+  *pLen = len;
+  return cell;
+}
+
+static char *scltMakeJsonNullCell(int32_t *pLen) {
+  char *cell = (char *)taosMemoryCalloc(1, CHAR_BYTES);
+  EXPECT_NE(cell, nullptr);
+  *cell = TSDB_DATA_TYPE_NULL;
+  *pLen = CHAR_BYTES;
+  return cell;
+}
+
+static void scltMakeJsonParam(SScalarParam *pParam, char *const *cells, int32_t rows) {
+  pParam->columnData =
+      (SColumnInfoData *)taosMemoryCalloc(1, sizeof(SColumnInfoData));
+  ASSERT_NE(pParam->columnData, nullptr);
+  pParam->columnData->info =
+      createColumnInfo(0, TSDB_DATA_TYPE_JSON, TSDB_MAX_JSON_TAG_LEN);
+  ASSERT_EQ(colInfoDataEnsureCapacity(pParam->columnData, rows, true),
+            TSDB_CODE_SUCCESS);
+  for (int32_t i = 0; i < rows; ++i) {
+    ASSERT_EQ(colDataSetVal(pParam->columnData, i, cells[i], false),
+              TSDB_CODE_SUCCESS);
+  }
+  pParam->numOfRows = rows;
+}
+
+static void scltMakeCastOutput(SScalarParam *pParam, int16_t type, int32_t bytes,
+                               int32_t rows) {
+  pParam->columnData =
+      (SColumnInfoData *)taosMemoryCalloc(1, sizeof(SColumnInfoData));
+  ASSERT_NE(pParam->columnData, nullptr);
+  pParam->columnData->info = createColumnInfo(0, type, bytes);
+  ASSERT_EQ(colInfoDataEnsureCapacity(pParam->columnData, rows, true),
+            TSDB_CODE_SUCCESS);
+  pParam->numOfRows = rows;
+}
+
+static void scltDestroyScalarParam(SScalarParam *pParam) {
+  colDataDestroy(pParam->columnData);
+  taosMemoryFree(pParam->columnData);
+  pParam->columnData = nullptr;
+}
+
+static void scltCheckVarcharCell(const SScalarParam *pParam, int32_t row,
+                                 const char *expected) {
+  ASSERT_FALSE(colDataIsNull_s(pParam->columnData, row));
+  const char *data = colDataGetData(pParam->columnData, row);
+  ASSERT_EQ((int32_t)varDataLen(data), (int32_t)strlen(expected));
+  EXPECT_EQ(0, memcmp(varDataVal(data), expected, varDataLen(data)));
+}
+
+TEST(ScalarFunctionTest, castJsonScalarToVarcharAndNchar) {
+  int32_t lens[5] = {0};
+  char   *cells[5] = {
+      scltMakeJsonStringCell("BJ", &lens[0]),
+      scltMakeJsonDoubleCell(5.5, &lens[1]),
+      scltMakeJsonBoolCell(true, &lens[2]),
+      scltMakeJsonNullCell(&lens[3]),
+      scltMakeJsonStringCell("你好", &lens[4]),
+  };
+
+  SScalarParam input = {0};
+  scltMakeJsonParam(&input, cells, 5);
+  input.charsetCxt = taosConvInit("UTF-8");
+  ASSERT_NE(input.charsetCxt, nullptr);
+
+  SScalarParam varcharOut = {0};
+  scltMakeCastOutput(&varcharOut, TSDB_DATA_TYPE_VARCHAR,
+                     VARSTR_HEADER_SIZE + 20, 5);
+  ASSERT_EQ(castFunction(&input, 1, &varcharOut), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(varcharOut.numOfRows, 5);
+  scltCheckVarcharCell(&varcharOut, 0, "BJ");
+  scltCheckVarcharCell(&varcharOut, 1, "5.5");
+  scltCheckVarcharCell(&varcharOut, 2, "true");
+  EXPECT_TRUE(colDataIsNull_s(varcharOut.columnData, 3));
+  scltCheckVarcharCell(&varcharOut, 4, "你好");
+  scltDestroyScalarParam(&varcharOut);
+
+  SScalarParam ncharOut = {0};
+  scltMakeCastOutput(&ncharOut, TSDB_DATA_TYPE_NCHAR,
+                     VARSTR_HEADER_SIZE + 20 * TSDB_NCHAR_SIZE, 5);
+  ASSERT_EQ(castFunction(&input, 1, &ncharOut), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(ncharOut.numOfRows, 5);
+  const char *ncharData = colDataGetData(ncharOut.columnData, 0);
+  char       *expectedBj = (char *)prepareNchar((char *)"BJ");
+  ASSERT_EQ((int32_t)varDataLen(ncharData), (int32_t)varDataLen(expectedBj));
+  EXPECT_EQ(0, memcmp(varDataVal(ncharData), varDataVal(expectedBj),
+                      varDataLen(ncharData)));
+  taosMemoryFree(expectedBj);
+  EXPECT_TRUE(colDataIsNull_s(ncharOut.columnData, 3));
+  scltDestroyScalarParam(&ncharOut);
+
+  scltDestroyScalarParam(&input);
+  for (int32_t i = 0; i < 5; ++i) {
+    taosMemoryFree(cells[i]);
+  }
+}
+
+TEST(ScalarFunctionTest, castJsonScalarToBigint) {
+  int32_t lens[3] = {0};
+  char   *cells[3] = {
+      scltMakeJsonStringCell("42", &lens[0]),
+      scltMakeJsonDoubleCell(7.9, &lens[1]),
+      scltMakeJsonBoolCell(true, &lens[2]),
+  };
+
+  SScalarParam input = {0};
+  scltMakeJsonParam(&input, cells, 3);
+  SScalarParam output = {0};
+  scltMakeCastOutput(&output, TSDB_DATA_TYPE_BIGINT, sizeof(int64_t), 3);
+  ASSERT_EQ(castFunction(&input, 1, &output), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(*(int64_t *)colDataGetData(output.columnData, 0), 42);
+  EXPECT_EQ(*(int64_t *)colDataGetData(output.columnData, 1), 7);
+  EXPECT_EQ(*(int64_t *)colDataGetData(output.columnData, 2), 1);
+
+  scltDestroyScalarParam(&output);
+  scltDestroyScalarParam(&input);
+  for (int32_t i = 0; i < 3; ++i) {
+    taosMemoryFree(cells[i]);
+  }
+}
+
+TEST(ScalarFunctionTest, castJsonObjectAndInvalidJsonRejected) {
+  SArray *tags = taosArrayInit(1, sizeof(STagVal));
+  ASSERT_NE(tags, nullptr);
+  STag  *tag = nullptr;
+  char   json[] = "{\"site\":\"BJ\"}";
+  ASSERT_EQ(parseJsontoTagData(json, tags, &tag, nullptr, nullptr),
+            TSDB_CODE_SUCCESS);
+  ASSERT_NE(tag, nullptr);
+
+  SScalarParam input = {0};
+  char        *tagCell = (char *)tag;
+  scltMakeJsonParam(&input, &tagCell, 1);
+  SScalarParam output = {0};
+  scltMakeCastOutput(&output, TSDB_DATA_TYPE_VARCHAR,
+                     VARSTR_HEADER_SIZE + 20, 1);
+  EXPECT_EQ(castFunction(&input, 1, &output),
+            TSDB_CODE_QRY_JSON_NOT_SUPPORT_ERROR);
+  scltDestroyScalarParam(&output);
+  scltDestroyScalarParam(&input);
+  taosMemoryFree(tag);
+  taosArrayDestroy(tags);
+
+  int32_t len = 0;
+  char   *invalidCell = scltMakeJsonStringCell("BJ", &len);
+  SScalarParam invalidInput = {0};
+  scltMakeJsonParam(&invalidInput, &invalidCell, 1);
+  invalidInput.columnData->pData[invalidInput.columnData->varmeta.offset[0]] =
+      TSDB_DATA_TYPE_INT;
+  SScalarParam invalidOutput = {0};
+  scltMakeCastOutput(&invalidOutput, TSDB_DATA_TYPE_VARCHAR,
+                     VARSTR_HEADER_SIZE + 20, 1);
+  EXPECT_EQ(castFunction(&invalidInput, 1, &invalidOutput),
+            TSDB_CODE_QRY_JSON_NOT_SUPPORT_ERROR);
+  scltDestroyScalarParam(&invalidOutput);
+  scltDestroyScalarParam(&invalidInput);
+  taosMemoryFree(invalidCell);
+
+  SArray *nullTags = taosArrayInit(1, sizeof(STagVal));
+  ASSERT_NE(nullTags, nullptr);
+  STag *nullTag = nullptr;
+  ASSERT_EQ(parseJsontoTagData("null", nullTags, &nullTag, nullptr, nullptr),
+            TSDB_CODE_SUCCESS);
+  ASSERT_NE(nullTag, nullptr);
+  SScalarParam nullInput = {0};
+  char        *nullCell = (char *)nullTag;
+  scltMakeJsonParam(&nullInput, &nullCell, 1);
+  SScalarParam nullOutput = {0};
+  scltMakeCastOutput(&nullOutput, TSDB_DATA_TYPE_VARCHAR,
+                     VARSTR_HEADER_SIZE + 20, 1);
+  ASSERT_EQ(castFunction(&nullInput, 1, &nullOutput), TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(colDataIsNull_s(nullOutput.columnData, 0));
+  scltDestroyScalarParam(&nullOutput);
+  scltDestroyScalarParam(&nullInput);
+  taosMemoryFree(nullTag);
+  taosArrayDestroy(nullTags);
+}
+
 TEST(ScalarFunctionTest,
      castNcharUnencodableInQueryCharsetReturnsNcharConvertError) {
   const TdUcs4 emoji = 0x1F600;
