@@ -746,15 +746,22 @@ static EDealRes qExplainVerifyIndex(SNode* pNode, void* pContext) {
   return DEAL_RES_CONTINUE;
 }
 
-static bool qExplainCouldApplyTagIndex(SSubplan* pPlan) {
-  if (NULL == pPlan->pTagIndexCond) {
+static bool qExplainCouldApplyTagIndex(SNode* pTagIndexCond) {
+  if (NULL == pTagIndexCond) {
     return false;
   }
 
   bool couldApply = true;
-  nodesWalkExpr(pPlan->pTagIndexCond, qExplainVerifyIndex, &couldApply);
+  nodesWalkExpr(pTagIndexCond, qExplainVerifyIndex, &couldApply);
 
   return couldApply;
+}
+
+static SNode* qExplainScanTagIndexCond(const SScanPhysiNode* pScan, SSubplan* pPlan) {
+  if (NULL != pScan && pScan->tagCondOnScans) {
+    return pScan->pTagIndexCond;
+  }
+  return NULL != pPlan ? pPlan->pTagIndexCond : NULL;
 }
 
 /**
@@ -1108,10 +1115,11 @@ static int32_t qExplainResNodeToRowsImpl(SExplainResNode *pResNode, SExplainCtx 
         QRY_ERR_RET(qExplainAppendFilterRow(ctx, level, pTagScanNode->scan.node.pConditions,
                                             &tlen, hasEfficiency ? &filterEfficiency : NULL));
 
-        if (qExplainCouldApplyTagIndex(pResNode->pPlan)) {
+        SNode* pTagIndexCond = qExplainScanTagIndexCond(&pTagScanNode->scan, pResNode->pPlan);
+        if (qExplainCouldApplyTagIndex(pTagIndexCond)) {
           EXPLAIN_ROW_NEW(level + 1, EXPLAIN_TAG_INDEX_FORMAT);
           EXPLAIN_ROW_APPEND(EXPLAIN_FILTER_CONDITIONS_FORMAT);
-          QRY_ERR_RET(nodesNodeToSQL(pResNode->pPlan->pTagIndexCond, tbuf + VARSTR_HEADER_SIZE,
+          QRY_ERR_RET(nodesNodeToSQL(pTagIndexCond, tbuf + VARSTR_HEADER_SIZE,
                                      TSDB_EXPLAIN_RESULT_ROW_SIZE, &tlen));
           EXPLAIN_ROW_END();
           QRY_ERR_RET(qExplainResAppendRow(ctx, tbuf, tlen, level + 1));
@@ -1415,10 +1423,11 @@ static int32_t qExplainResNodeToRowsImpl(SExplainResNode *pResNode, SExplainCtx 
           QRY_ERR_RET(qExplainResAppendRow(ctx, tbuf, tlen, level + 1));
         }
 
-        if (qExplainCouldApplyTagIndex(pResNode->pPlan)) {
+        SNode* pTagIndexCond = qExplainScanTagIndexCond(&pTblScanNode->scan, pResNode->pPlan);
+        if (qExplainCouldApplyTagIndex(pTagIndexCond)) {
           EXPLAIN_ROW_NEW(level + 1, EXPLAIN_TAG_INDEX_FORMAT);
           EXPLAIN_ROW_APPEND(EXPLAIN_FILTER_CONDITIONS_FORMAT);
-          QRY_ERR_RET(nodesNodeToSQL(pResNode->pPlan->pTagIndexCond, tbuf + VARSTR_HEADER_SIZE,
+          QRY_ERR_RET(nodesNodeToSQL(pTagIndexCond, tbuf + VARSTR_HEADER_SIZE,
                                      TSDB_EXPLAIN_RESULT_ROW_SIZE, &tlen));
           EXPLAIN_ROW_END();
           QRY_ERR_RET(qExplainResAppendRow(ctx, tbuf, tlen, level + 1));
@@ -2382,10 +2391,11 @@ static int32_t qExplainResNodeToRowsImpl(SExplainResNode *pResNode, SExplainCtx 
         QRY_ERR_RET(qExplainAppendFilterRow(ctx, level, pLastRowNode->scan.node.pConditions,
                                             &tlen, hasEfficiency ? &filterEfficiency : NULL));
 
-        if (qExplainCouldApplyTagIndex(pResNode->pPlan)) {
+        SNode* pTagIndexCond = qExplainScanTagIndexCond(&pLastRowNode->scan, pResNode->pPlan);
+        if (qExplainCouldApplyTagIndex(pTagIndexCond)) {
           EXPLAIN_ROW_NEW(level + 1, EXPLAIN_TAG_INDEX_FORMAT);
           EXPLAIN_ROW_APPEND(EXPLAIN_FILTER_CONDITIONS_FORMAT);
-          QRY_ERR_RET(nodesNodeToSQL(pResNode->pPlan->pTagIndexCond, tbuf + VARSTR_HEADER_SIZE,
+          QRY_ERR_RET(nodesNodeToSQL(pTagIndexCond, tbuf + VARSTR_HEADER_SIZE,
                                      TSDB_EXPLAIN_RESULT_ROW_SIZE, &tlen));
           EXPLAIN_ROW_END();
           QRY_ERR_RET(qExplainResAppendRow(ctx, tbuf, tlen, level + 1));

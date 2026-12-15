@@ -1692,6 +1692,25 @@ static int32_t createScanPhysiNodeFinalize(SPhysiPlanContext* pCxt, SSubplan* pS
     pScanPhysiNode->outputTsPrecision = pScanLogicNode->outputTsPrecision;
     pScanPhysiNode->useTriggerTableList = pScanLogicNode->phTbnameScan;
     memcpy(&pScanPhysiNode->tableName, &pScanLogicNode->tableName, sizeof(SName));
+    // Keep the subplan-level copy for compatibility with pre-scan-level plans
+    // and single-scan subplans. Scans in a multi-scan subplan use their own
+    // copies (tagCondOnScans is set once the whole subplan tree is built).
+    nodesDestroyNode(pScanPhysiNode->pTagCond);
+    pScanPhysiNode->pTagCond = NULL;
+    if (NULL != pScanLogicNode->pTagCond) {
+      code = nodesCloneNode(pScanLogicNode->pTagCond, &pScanPhysiNode->pTagCond);
+    }
+  }
+
+  if (TSDB_CODE_SUCCESS == code) {
+    nodesDestroyNode(pScanPhysiNode->pTagIndexCond);
+    pScanPhysiNode->pTagIndexCond = NULL;
+    if (NULL != pScanLogicNode->pTagIndexCond) {
+      code = nodesCloneNode(pScanLogicNode->pTagIndexCond, &pScanPhysiNode->pTagIndexCond);
+    }
+  }
+
+  if (TSDB_CODE_SUCCESS == code) {
     nodesDestroyNode(pSubplan->pTagCond);
     pSubplan->pTagCond = NULL;
     if (NULL != pScanLogicNode->pTagCond) {
@@ -8626,6 +8645,72 @@ static bool physiTreeScansOnlySysTables(const SPhysiNode* pNode, bool* pHasSysSc
   return true;
 }
 
+static bool physiNodeIsScan(const SPhysiNode* pNode) {
+  if (NULL == pNode) {
+    return false;
+  }
+  switch (nodeType(pNode)) {
+    case QUERY_NODE_PHYSICAL_PLAN_TAG_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_SEQ_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_STREAM_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_SYSTABLE_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_BLOCK_DIST_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_LAST_ROW_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_COUNT_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_COUNT_SCAN_BY_TYPE:
+    case QUERY_NODE_PHYSICAL_PLAN_VIRTUAL_TABLE_SCAN:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static int32_t physiTreeCountScans(const SPhysiNode* pNode) {
+  if (NULL == pNode) {
+    return 0;
+  }
+  int32_t count = physiNodeIsScan(pNode) ? 1 : 0;
+  SNode*  pChild = NULL;
+  FOREACH(pChild, pNode->pChildren) {
+    count += physiTreeCountScans((const SPhysiNode*)pChild);
+  }
+  return count;
+}
+
+static bool physiTreeHasScanTagCond(const SPhysiNode* pNode) {
+  if (NULL == pNode) {
+    return false;
+  }
+  if (physiNodeIsScan(pNode)) {
+    const SScanPhysiNode* pScan = (const SScanPhysiNode*)pNode;
+    if (NULL != pScan->pTagCond || NULL != pScan->pTagIndexCond) {
+      return true;
+    }
+  }
+  SNode* pChild = NULL;
+  FOREACH(pChild, pNode->pChildren) {
+    if (physiTreeHasScanTagCond((const SPhysiNode*)pChild)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void physiTreeMarkScanTagConds(SPhysiNode* pNode) {
+  if (NULL == pNode) {
+    return;
+  }
+  if (physiNodeIsScan(pNode)) {
+    ((SScanPhysiNode*)pNode)->tagCondOnScans = true;
+  }
+  SNode* pChild = NULL;
+  FOREACH(pChild, pNode->pChildren) {
+    physiTreeMarkScanTagConds((SPhysiNode*)pChild);
+  }
+}
+
 static int32_t createPhysiSubplan(SPhysiPlanContext* pCxt, SLogicSubplan* pLogicSubplan, SSubplan** pPhysiSubplan) {
   SSubplan* pSubplan = NULL;
   int32_t   code = makeSubplan(pCxt, pLogicSubplan, &pSubplan);
@@ -8696,6 +8781,18 @@ static int32_t createPhysiSubplan(SPhysiPlanContext* pCxt, SLogicSubplan* pLogic
     if (TSDB_CODE_SUCCESS == code && !pCxt->pPlanCxt->topicQuery) {
       code = createDataDispatcher(pCxt, pSubplan->pNode, pSubplan->processOneBlock, pSubplan->localBlockExchange,
                                   &pSubplan->pDataSink);
+    }
+  }
+
+  if (TSDB_CODE_SUCCESS == code && NULL != pSubplan->pNode) {
+    int32_t scanCount = physiTreeCountScans(pSubplan->pNode);
+    if (scanCount > 1 && physiTreeHasScanTagCond(pSubplan->pNode)) {
+      // Multiple scans share this subplan: bind each scan's tag filter to the
+      // scan itself instead of letting the last built scan overwrite the
+      // subplan-level condition used by all scans in the task.
+      planDebug("PLAN-TAGCOND: subplanId=%d scans=%d bind tag filters per scan", pSubplan->id.subplanId,
+                scanCount);
+      physiTreeMarkScanTagConds(pSubplan->pNode);
     }
   }
 
