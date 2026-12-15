@@ -360,6 +360,14 @@ def get_logger(name: str = "taosanode_service") -> logging.Logger:
     return _logger
 
 
+def _prepend_pythonpath(env: Dict[str, str], install_dir: str) -> None:
+    pythonpath = env.get("PYTHONPATH", "")
+    if not pythonpath:
+        env["PYTHONPATH"] = install_dir
+    elif pythonpath.partition(os.pathsep)[0] != install_dir:
+        env["PYTHONPATH"] = install_dir + os.pathsep + pythonpath
+
+
 class Config:
     """Configuration manager"""
 
@@ -905,11 +913,7 @@ class TaosanodeService:
         """Build a consistent runtime environment for import checks and service start."""
         env = os.environ.copy()
         env["TDGPT_CONF"] = self.config.config_path
-        lib_root = self.config.install_dir
-        existing_pythonpath = env.get("PYTHONPATH", "").strip()
-        env["PYTHONPATH"] = (
-            lib_root if not existing_pythonpath else lib_root + os.pathsep + existing_pythonpath
-        )
+        _prepend_pythonpath(env, self.config.install_dir)
         env["PYTHONIOENCODING"] = "utf-8"
         env.setdefault("PYTHONUTF8", "1")
         return env
@@ -1988,6 +1992,7 @@ class ModelService:
         cmd = [python_exe, script_path] + args
         worker_env = os.environ.copy()
         worker_env["TDGPT_MODEL_DIR"] = os.path.dirname(model_dir)
+        _prepend_pythonpath(worker_env, self.config.install_dir)
 
         # Log file with rotation
         log_file = os.path.join(
