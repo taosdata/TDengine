@@ -1968,6 +1968,8 @@ static void destroyScanPhysiNode(SScanPhysiNode* pNode) {
   destroyPhysiNode((SPhysiNode*)pNode);
   nodesDestroyList(pNode->pScanCols);
   nodesDestroyList(pNode->pScanPseudoCols);
+  nodesDestroyNode(pNode->pTagCond);
+  nodesDestroyNode(pNode->pTagIndexCond);
 }
 
 static void destroyDataSinkNode(SDataSinkNode* pNode) { nodesDestroyNode((SNode*)pNode->pInputDataBlockDesc); }

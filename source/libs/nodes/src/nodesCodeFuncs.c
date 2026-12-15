@@ -3252,6 +3252,9 @@ static const char* jkScanPhysiPlanGroupOrderScan = "GroupOrderScan";
 static const char* jkScanPhysiPlanVirtualStableScan = "VirtualStableScan";
 static const char* jkScanPhysiPlanOutputTsPrecision = "OutputTsPrecision";
 static const char* jkScanPhysiPlanUseTriggerTableList = "UseTriggerTableList";
+static const char* jkScanPhysiPlanTagCond = "TagCond";
+static const char* jkScanPhysiPlanTagIndexCond = "TagIndexCond";
+static const char* jkScanPhysiPlanTagCondOnScans = "TagCondOnScans";
 
 static int32_t physiScanNodeToJson(const void* pObj, SJson* pJson) {
   const SScanPhysiNode* pNode = (const SScanPhysiNode*)pObj;
@@ -3286,6 +3289,15 @@ static int32_t physiScanNodeToJson(const void* pObj, SJson* pJson) {
   }
   if (TSDB_CODE_SUCCESS == code && pNode->useTriggerTableList) {
     code = tjsonAddBoolToObject(pJson, jkScanPhysiPlanUseTriggerTableList, pNode->useTriggerTableList);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->tagCondOnScans) {
+    code = tjsonAddBoolToObject(pJson, jkScanPhysiPlanTagCondOnScans, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->tagCondOnScans && NULL != pNode->pTagCond) {
+    code = tjsonAddObject(pJson, jkScanPhysiPlanTagCond, nodeToJson, pNode->pTagCond);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->tagCondOnScans && NULL != pNode->pTagIndexCond) {
+    code = tjsonAddObject(pJson, jkScanPhysiPlanTagIndexCond, nodeToJson, pNode->pTagIndexCond);
   }
 
   return code;
@@ -3330,6 +3342,15 @@ static int32_t jsonToPhysiScanNode(const SJson* pJson, void* pObj) {
   if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkScanPhysiPlanUseTriggerTableList)) {
     code = tjsonGetBoolValue(pJson, jkScanPhysiPlanUseTriggerTableList, &pNode->useTriggerTableList);
   }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkScanPhysiPlanTagCondOnScans)) {
+    code = tjsonGetBoolValue(pJson, jkScanPhysiPlanTagCondOnScans, &pNode->tagCondOnScans);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkScanPhysiPlanTagCond)) {
+    code = jsonToNodeObject(pJson, jkScanPhysiPlanTagCond, (SNode**)&pNode->pTagCond);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkScanPhysiPlanTagIndexCond)) {
+    code = jsonToNodeObject(pJson, jkScanPhysiPlanTagIndexCond, (SNode**)&pNode->pTagIndexCond);
+  }
   if (TSDB_CODE_SUCCESS == code) {
     SNode* pCol = NULL;
     FOREACH(pCol, pNode->pScanCols) {
@@ -3349,8 +3370,10 @@ static int32_t jsonToPhysiScanNode(const SJson* pJson, void* pObj) {
   }
 
   if (TSDB_CODE_SUCCESS == code &&
-      (!isValidScanTargets(pNode->pScanCols, true) || !isValidScanTargets(pNode->pScanPseudoCols, false))) {
-    nodesError("invalid scan column or pseudo-column target node");
+      (!isValidScanTargets(pNode->pScanCols, true) || !isValidScanTargets(pNode->pScanPseudoCols, false) ||
+       (pNode->pTagCond && !isPhysiExpr(pNode->pTagCond)) ||
+       (pNode->pTagIndexCond && !isPhysiExpr(pNode->pTagIndexCond)))) {
+    nodesError("invalid scan column, pseudo-column, or tag condition node");
     return TSDB_CODE_INVALID_JSON_FORMAT;
   }
   return code;

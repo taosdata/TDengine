@@ -1675,6 +1675,9 @@ static int32_t physiScanCopy(const SScanPhysiNode* pSrc, SScanPhysiNode* pDst) {
   COPY_SCALAR_FIELD(groupOrderScan);
   COPY_SCALAR_FIELD(outputTsPrecision);
   COPY_SCALAR_FIELD(useTriggerTableList);
+  CLONE_NODE_FIELD(pTagCond);
+  CLONE_NODE_FIELD(pTagIndexCond);
+  COPY_SCALAR_FIELD(tagCondOnScans);
   return TSDB_CODE_SUCCESS;
 }
 
