@@ -66,6 +66,15 @@ def test_model_start_translation():
     assert translate_args(args) == ["model-start", "moirai"]
 
 
+@pytest.mark.parametrize("action,options,expected", [
+    ("snapshots", [], ["runtime-snapshots"]),
+    ("snapshots-cleanup", [], ["runtime-snapshots-cleanup"]),
+    ("snapshots-cleanup", ["--apply"], ["runtime-snapshots-cleanup", "--apply"]),
+])
+def test_snapshot_maintenance_translation(action, options, expected):
+    assert translate_args(build_parser().parse_args(["resource", action, *options])) == expected
+
+
 def test_model_start_timeout_translation():
     args = build_parser().parse_args(["model", "start", "moment", "--timeout", "300"])
     assert translate_args(args) == ["model-start", "moment", "--timeout", "300"]

@@ -2382,7 +2382,7 @@ Examples:
                  "resource-list", "resource-verify", "resource-delete", "install-service",
                  "uninstall-service", "start-service", "stop-service", "runtime-status",
                  "runtime-upgrade", "runtime-upgrade-status", "runtime-upgrade-recover", "runtime-upgrade-run",
-                 "runtime-maintenance-status"],
+                 "runtime-maintenance-status", "runtime-snapshots", "runtime-snapshots-cleanup"],
         help="Command to execute"
     )
     parser.add_argument(
@@ -2430,6 +2430,7 @@ Examples:
         "--python-runtime-dir",
         help="Host Python runtime directory used to relocate imported TSFM venvs",
     )
+    parser.add_argument("--apply", action="store_true", help="Delete eligible historical runtime snapshots")
     parser.add_argument("--release", default=None, help="Resource release version or manifest URL")
     parser.add_argument(
         "--resource-base-url",
@@ -2472,7 +2473,7 @@ Examples:
             result = run_upgrade_task(config, args.target, model_service)
             print(json.dumps(result, indent=2))
         elif args.command in {"model-start", "model-stop", "resource-import", "resource-apply", "resource-delete",
-                              "runtime-upgrade", "runtime-upgrade-recover"}:
+                              "runtime-upgrade", "runtime-upgrade-recover", "runtime-snapshots", "runtime-snapshots-cleanup"}:
             with lifecycle_lock(config.resource_dir):
                 if args.command not in {"runtime-upgrade", "runtime-upgrade-recover"}:
                     from runtime_upgrade import RuntimeUpgrade
@@ -2526,6 +2527,8 @@ def execute_command(args, config):
             result = upgrade.inventory(args.release or "", args.resource_base_url or config.resource_base_url)
         elif args.command == "runtime-upgrade-status":
             result = upgrade.status(args.target)
+        elif args.command in {"runtime-snapshots", "runtime-snapshots-cleanup"}:
+            result = upgrade.snapshots(apply=args.command == "runtime-snapshots-cleanup" and args.apply)
         else:
             if args.command == "runtime-upgrade-recover":
                 result = upgrade.queue_recovery(args.target)
