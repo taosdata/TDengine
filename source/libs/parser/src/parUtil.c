@@ -208,6 +208,8 @@ static char* getSyntaxErrFormat(int32_t errCode) {
       return "%s function is not supported in time window query";
     case TSDB_CODE_PAR_INVALID_WINDOW_FUNC:
       return "Window function is not allowed in this clause";
+    case TSDB_CODE_PAR_WINDOW_NOT_DEFINED:
+      return "Referenced window name is not defined";
     case TSDB_CODE_PAR_STREAM_NOT_ALLOWED_FUNC:
       return "%s function is not supported in stream query";
     case TSDB_CODE_PAR_GROUP_BY_NOT_ALLOWED_FUNC:
@@ -337,6 +339,8 @@ static char* getSyntaxErrFormat(int32_t errCode) {
       return "Operation not supported in community edition: %s";
     case TSDB_CODE_PAR_INVALID_TIMEZONE:
       return "Invalid or unsupported timezone: '%s'";
+    case TSDB_CODE_VTABLE_PRIMTS_HAS_REF:
+      return "Virtual table primary timestamp column should not have a ref column";
     default:
       return "Unknown error";
   }
