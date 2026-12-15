@@ -17,10 +17,33 @@
 
 #include "tobjpool.h"
 
+#ifdef LINUX
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #define TOBJPOOL_MIN_SIZE     4
 #define BOUNDARY_SIZE         1024 * 1024 * 1024  // 1G
 #define BOUNDARY_SMALL_FACTOR 1.2
 #define BOUNDARY_BIG_FACTOR   2
+
+static void taosObjPoolDiscardPages(void *ptr, size_t size) {
+#if defined(LINUX) && defined(MADV_DONTNEED)
+  long pageSize = sysconf(_SC_PAGESIZE);
+  if (ptr == NULL || pageSize <= 0 || size < (size_t)pageSize) return;
+  size_t page = (size_t)pageSize;
+  size_t leading = (page - (uintptr_t)ptr % page) % page;
+  if (leading >= size) return;
+  unsigned char *start = (unsigned char *)ptr + leading;
+  size_t length = ((size - leading) / page) * page;
+  if (length > 0) {
+    (void)madvise(start, length, MADV_DONTNEED);
+  }
+#else
+  (void)ptr;
+  (void)size;
+#endif
+}
 
 int32_t taosObjPoolInit(SObjPool *pPool, int64_t cap, size_t objSize) {
   if (pPool == NULL || objSize == 0) {
@@ -100,13 +123,19 @@ int32_t taosObjPoolShrinkEmpty(SObjPool *pPool, int64_t newCap) {
     return TSDB_CODE_SUCCESS;
   }
 
-  void *pData = taosMemoryRealloc(pPool->pData, newCap * pPool->nodeSize);
+  size_t newBytes = (size_t)newCap * pPool->nodeSize;
+  void *pData = taosMemoryMalloc(newBytes);
   if (pData == NULL) {
     int32_t code = terrno;
     uWarn("failed to shrink empty obj pool from %" PRId64 " to %" PRId64
           ", code:%d (%s)", pPool->capacity, newCap, code, tstrerror(code));
     return code;
   }
+
+  void *oldData = pPool->pData;
+  size_t oldBytes = (size_t)pPool->capacity * pPool->nodeSize;
+  taosObjPoolDiscardPages(oldData, oldBytes);
+  taosMemoryFree(oldData);
 
   pPool->pData = pData;
   for (int64_t idx = 0; idx < newCap; ++idx) {

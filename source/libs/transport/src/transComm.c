@@ -23,6 +23,32 @@
 #include "transLog.h"
 #include "transSasl.h"
 
+#ifdef LINUX
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+static void transDiscardUnusedPages(void* ptr, size_t size) {
+#if defined(LINUX) && defined(MADV_DONTNEED)
+  long pageSize = sysconf(_SC_PAGESIZE);
+  if (ptr == NULL || pageSize <= 0 || size < (size_t)pageSize) return;
+  size_t page = (size_t)pageSize;
+  size_t leading = (page - (uintptr_t)ptr % page) % page;
+  if (leading >= size) return;
+  unsigned char* start = (unsigned char*)ptr + leading;
+  size_t         length = ((size - leading) / page) * page;
+  if (length > 0) {
+    (void)madvise(start, length, MADV_DONTNEED);
+  }
+#else
+  (void)ptr;
+  (void)size;
+#endif
+}
+
+#define BUFFER_SHRINK_THRESHOLD    (256 * 1024)
+#define BUFFER_SHRINK_SMALL_STREAK 16
+
 #ifndef TD_ASTRA_RPC
 #define BUFFER_CAP 8 * 1024
 
@@ -363,6 +389,7 @@ int32_t transInitBuffer(SConnBuffer* buf) {
   buf->len = 0;
   buf->total = 0;
   buf->invalid = 0;
+  buf->smallMsgStreak = 0;
   return 0;
 }
 void transDestroyBuffer(SConnBuffer* p) {
@@ -373,16 +400,18 @@ void transDestroyBuffer(SConnBuffer* p) {
 int32_t transClearBuffer(SConnBuffer* buf) {
   SConnBuffer* p = buf;
   if (p->cap > BUFFER_CAP) {
-    p->cap = BUFFER_CAP;
-    p->buf = taosMemoryRealloc(p->buf, BUFFER_CAP);
-    if (p->buf == NULL) {
+    char* newBuf = taosMemoryRealloc(p->buf, BUFFER_CAP);
+    if (newBuf == NULL) {
       return terrno;
     }
+    p->buf = newBuf;
+    p->cap = BUFFER_CAP;
   }
   p->left = -1;
   p->len = 0;
   p->total = 0;
   p->invalid = 0;
+  p->smallMsgStreak = 0;
   return 0;
 }
 
@@ -423,6 +452,12 @@ int32_t transDumpFromBuffer(SConnBuffer* connBuf, char** buf, int8_t resetBuf, i
 
 int32_t transResetBuffer(SConnBuffer* connBuf, int8_t resetBuf) {
   SConnBuffer* p = connBuf;
+  int          msgLen = p->total;
+  if (msgLen > BUFFER_SHRINK_THRESHOLD) {
+    p->smallMsgStreak = 0;
+  } else if (p->cap > BUFFER_SHRINK_THRESHOLD && p->smallMsgStreak < BUFFER_SHRINK_SMALL_STREAK) {
+    p->smallMsgStreak++;
+  }
   if (p->total < p->len) {
     int left = p->len - p->total;
     memmove(p->buf, p->buf + p->total, left);
@@ -434,10 +469,15 @@ int32_t transResetBuffer(SConnBuffer* connBuf, int8_t resetBuf) {
     p->total = 0;
     p->len = 0;
     if (p->cap > BUFFER_CAP) {
-      if (resetBuf) {
-        p->cap = BUFFER_CAP;
-        p->buf = taosMemoryRealloc(p->buf, p->cap);
-        if (p->buf == NULL) {
+      if (resetBuf || (p->cap > BUFFER_SHRINK_THRESHOLD && p->smallMsgStreak >= BUFFER_SHRINK_SMALL_STREAK)) {
+        char* newBuf = taosMemoryMalloc(BUFFER_CAP);
+        if (newBuf != NULL) {
+          transDiscardUnusedPages(p->buf, (size_t)p->cap);
+          taosMemoryFree(p->buf);
+          p->buf = newBuf;
+          p->cap = BUFFER_CAP;
+          p->smallMsgStreak = 0;
+        } else if (resetBuf) {
           return terrno;
         }
       }
@@ -463,13 +503,15 @@ int32_t transAllocBuffer(SConnBuffer* connBuf, uv_buf_t* uvBuf) {
     if (p->left < p->cap - p->len) {
       uvBuf->len = p->left;
     } else {
-      p->cap = p->left + p->len;
-      p->buf = taosMemoryRealloc(p->buf, p->cap);
-      if (p->buf == NULL) {
+      int   newCap = p->left + p->len;
+      char* newBuf = taosMemoryRealloc(p->buf, newCap);
+      if (newBuf == NULL) {
         uvBuf->base = NULL;
         uvBuf->len = 0;
         return terrno;
       }
+      p->buf = newBuf;
+      p->cap = newCap;
       uvBuf->base = p->buf + p->len;
       uvBuf->len = p->left;
     }
@@ -1899,6 +1941,7 @@ int32_t transInitBuffer(SConnBuffer* buf) {
   buf->len = 0;
   buf->total = 0;
   buf->invalid = 0;
+  buf->smallMsgStreak = 0;
   return 0;
 }
 void transDestroyBuffer(SConnBuffer* p) {
@@ -1909,16 +1952,18 @@ void transDestroyBuffer(SConnBuffer* p) {
 int32_t transClearBuffer(SConnBuffer* buf) {
   SConnBuffer* p = buf;
   if (p->cap > BUFFER_CAP) {
-    p->cap = BUFFER_CAP;
-    p->buf = taosMemoryRealloc(p->buf, BUFFER_CAP);
-    if (p->buf == NULL) {
+    char* newBuf = taosMemoryRealloc(p->buf, BUFFER_CAP);
+    if (newBuf == NULL) {
       return terrno;
     }
+    p->buf = newBuf;
+    p->cap = BUFFER_CAP;
   }
   p->left = -1;
   p->len = 0;
   p->total = 0;
   p->invalid = 0;
+  p->smallMsgStreak = 0;
   return 0;
 }
 
@@ -1949,6 +1994,12 @@ int32_t transDumpFromBuffer(SConnBuffer* connBuf, char** buf, int8_t resetBuf, i
 
 int32_t transResetBuffer(SConnBuffer* connBuf, int8_t resetBuf) {
   SConnBuffer* p = connBuf;
+  int          msgLen = p->total;
+  if (msgLen > BUFFER_SHRINK_THRESHOLD) {
+    p->smallMsgStreak = 0;
+  } else if (p->cap > BUFFER_SHRINK_THRESHOLD && p->smallMsgStreak < BUFFER_SHRINK_SMALL_STREAK) {
+    p->smallMsgStreak++;
+  }
   if (p->total < p->len) {
     int left = p->len - p->total;
     memmove(p->buf, p->buf + p->total, left);
@@ -1960,10 +2011,15 @@ int32_t transResetBuffer(SConnBuffer* connBuf, int8_t resetBuf) {
     p->total = 0;
     p->len = 0;
     if (p->cap > BUFFER_CAP) {
-      if (resetBuf) {
-        p->cap = BUFFER_CAP;
-        p->buf = taosMemoryRealloc(p->buf, p->cap);
-        if (p->buf == NULL) {
+      if (resetBuf || (p->cap > BUFFER_SHRINK_THRESHOLD && p->smallMsgStreak >= BUFFER_SHRINK_SMALL_STREAK)) {
+        char* newBuf = taosMemoryMalloc(BUFFER_CAP);
+        if (newBuf != NULL) {
+          transDiscardUnusedPages(p->buf, (size_t)p->cap);
+          taosMemoryFree(p->buf);
+          p->buf = newBuf;
+          p->cap = BUFFER_CAP;
+          p->smallMsgStreak = 0;
+        } else if (resetBuf) {
           return terrno;
         }
       }

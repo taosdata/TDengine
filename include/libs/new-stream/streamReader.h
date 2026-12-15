@@ -336,8 +336,19 @@ typedef struct SStreamTriggerReaderInfo {
   StreamTableListInfo        vSetTableList;
 
   SStreamVTableInfoCache *vtbCache;
+  int64_t      idleWalMetaSinceUs;
+  SRWLatch     walMetaBlockLock;
 
 } SStreamTriggerReaderInfo;
+
+// The caller owns the buffer and no longer needs its current contents.
+size_t  stDiscardUnusedBufferPages(void* ptr, size_t size);
+// Discards full pages in [ptr, ptr + size) via madvise(MADV_DONTNEED) on Linux.
+// Returns true iff every madvise call succeeded (or no full page exists / unsupported platform).
+// Optional pResidentBytes, when non-NULL, is always overwritten with the best-effort count of
+// resident bytes successfully discarded (mincore failure yields 0 while still returning true;
+// partial madvise failure may return false with a positive count). Passing NULL skips mincore.
+bool    stDiscardUnusedBufferPagesEx(void* ptr, size_t size, size_t* pResidentBytes);
 
 bool    stReaderTaskGetShallowMemoryEstimate(const SStreamReaderTask *pTask, int64_t *pBytes);
 
