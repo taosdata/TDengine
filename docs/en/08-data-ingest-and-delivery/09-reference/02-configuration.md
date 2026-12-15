@@ -125,10 +125,13 @@ Reloading rereads `log.level` and `log.loggers` from the file. If the global lev
 
 | TOML key | Type and default | Scope |
 | --- | --- | --- |
+| `telemetry.enabled` | Boolean, `false` | Set to `true` to enable instance telemetry at service startup |
 | `telemetry.server` | String, `telemetry.taosdata.com` | Destination host for service-mode telemetry reports, not a taosKeeper or Grafana address |
 | `telemetry.port` | Unsigned 16-bit integer, 80 | Destination HTTP port for telemetry; use an integer in TOML, not a quoted port string |
 
-These settings do not control monitoring metric ingestion or change source and target connections. The deployment owner must confirm telemetry policy in restricted networks according to organizational requirements. Do not arbitrarily change destinations to solve missing business task data.
+Installation packages disable instance telemetry by default. Omitting the `[telemetry]` section or the `enabled` key also disables it, including in configuration files retained during an upgrade. When disabled, taosX does not read or write the telemetry `instance.*` file or send telemetry requests. To continue reporting in an authorized deployment, set `enabled = true` under `[telemetry]` in the active `taosx.toml` and restart taosX.
+
+When rolling back to an older version that reports based on the presence of the `[telemetry]` section, remove the entire section to disable telemetry. Instance telemetry operates independently of taosKeeper monitoring and OpenTelemetry and does not change source or target connections.
 
 ### 3.7 Target Table Metadata Cache {#target-table-metadata-cache}
 
