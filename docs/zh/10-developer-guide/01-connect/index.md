@@ -106,7 +106,7 @@ import ConnectorType from "../08-connectors-reference/resources/_connector_type.
     - 指定某个特定版本安装
 
       ```bash
-      pip3 install taospy==2.8.9
+      pip3 install taospy==2.9.0
       ```
 
     - 从 GitHub 安装
