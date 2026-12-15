@@ -412,6 +412,14 @@ static int32_t createScalarCheck(SScalarCheckPhysiNode* check, SOperatorInfo* ch
   return code;
 }
 
+static SNode* operatorScanTagCond(const SScanPhysiNode* pScan, SNode* pFallback) {
+  return (NULL != pScan && pScan->tagCondOnScans) ? pScan->pTagCond : pFallback;
+}
+
+static SNode* operatorScanTagIndexCond(const SScanPhysiNode* pScan, SNode* pFallback) {
+  return (NULL != pScan && pScan->tagCondOnScans) ? pScan->pTagIndexCond : pFallback;
+}
+
 int32_t createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHandle* pHandle, SNode* pTagCond,
                        SNode* pTagIndexCond, const char* pUser, const char* dbname, SOperatorInfo** pOptrInfo,
                        EOPTR_EXEC_MODEL model) {
@@ -466,7 +474,9 @@ int32_t createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHand
         pTableListInfo->idInfo.tableType = pTableScanNode->scan.tableType;
       } else {
         code = createScanTableListInfo(&pTableScanNode->scan, pTableScanNode->pGroupTags, pTableScanNode->groupSort,
-                                       pHandle, pTableListInfo, pTagCond, pTagIndexCond, pTaskInfo, NULL);
+                                       pHandle, pTableListInfo,
+                                       operatorScanTagCond(&pTableScanNode->scan, pTagCond),
+                                       operatorScanTagIndexCond(&pTableScanNode->scan, pTagIndexCond), pTaskInfo, NULL);
         if (code) {
           pTaskInfo->code = code;
           tableListDestroy(pTableListInfo);
@@ -499,7 +509,8 @@ int32_t createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHand
         pTableListInfo->idInfo.tableType = pTableScanNode->scan.tableType;
       } else {
         code = createScanTableListInfo(&pTableScanNode->scan, pTableScanNode->pGroupTags, true, pHandle, pTableListInfo,
-                                       pTagCond, pTagIndexCond, pTaskInfo, NULL);
+                                       operatorScanTagCond(&pTableScanNode->scan, pTagCond),
+                                       operatorScanTagIndexCond(&pTableScanNode->scan, pTagIndexCond), pTaskInfo, NULL);
         if (code) {
           pTaskInfo->code = code;
           tableListDestroy(pTableListInfo);
@@ -538,9 +549,11 @@ int32_t createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHand
         return terrno;
       }
 
+      SNode* pScanTagCond = operatorScanTagCond(&pTableScanNode->scan, pTagCond);
+      SNode* pScanTagIndexCond = operatorScanTagIndexCond(&pTableScanNode->scan, pTagIndexCond);
       if (pHandle->vnode && (pTaskInfo->pSubplan->pVTables == NULL)) {
         code = createScanTableListInfo(&pTableScanNode->scan, pTableScanNode->pGroupTags, pTableScanNode->groupSort,
-                                       pHandle, pTableListInfo, pTagCond, pTagIndexCond, pTaskInfo, NULL);
+                                       pHandle, pTableListInfo, pScanTagCond, pScanTagIndexCond, pTaskInfo, NULL);
         if (code) {
           pTaskInfo->code = code;
           tableListDestroy(pTableListInfo);
@@ -549,7 +562,7 @@ int32_t createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHand
         }
       }
 
-      code = createTmqScanOperatorInfo(pHandle, pTableScanNode, pTagCond, pTableListInfo, pTaskInfo, &pOperator);
+      code = createTmqScanOperatorInfo(pHandle, pTableScanNode, pScanTagCond, pTableListInfo, pTaskInfo, &pOperator);
       if (code) {
         pTaskInfo->code = code;
         tableListDestroy(pTableListInfo);
@@ -573,8 +586,9 @@ int32_t createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHand
         // operator itself is dynamic (virtualChildTableNeedCollect depends on it).
         bool savedDynamicOp = pSysScanPhyNode->scan.node.dynamicOp;
         pSysScanPhyNode->scan.node.dynamicOp = false;
-        code = createScanTableListInfo((SScanPhysiNode*)pSysScanPhyNode, NULL, false, pHandle, pTableListInfo, pTagCond,
-                                       pTagIndexCond, pTaskInfo, NULL);
+        code = createScanTableListInfo((SScanPhysiNode*)pSysScanPhyNode, NULL, false, pHandle, pTableListInfo,
+                                       operatorScanTagCond(&pSysScanPhyNode->scan, pTagCond),
+                                       operatorScanTagIndexCond(&pSysScanPhyNode->scan, pTagIndexCond), pTaskInfo, NULL);
         pSysScanPhyNode->scan.node.dynamicOp = savedDynamicOp;
         if (code != TSDB_CODE_SUCCESS) {
           pTaskInfo->code = code;
@@ -618,9 +632,11 @@ int32_t createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHand
         }
       }
 
+      SNode* pScanTagCond = operatorScanTagCond(&pTagScanPhyNode->scan, pTagCond);
+      SNode* pScanTagIndexCond = operatorScanTagIndexCond(&pTagScanPhyNode->scan, pTagIndexCond);
       if (!pTagScanPhyNode->onlyMetaCtbIdx) {
-        code = createScanTableListInfo((SScanPhysiNode*)pTagScanPhyNode, NULL, false, pHandle, pTableListInfo, pTagCond,
-                                       pTagIndexCond, pTaskInfo, NULL);
+        code = createScanTableListInfo((SScanPhysiNode*)pTagScanPhyNode, NULL, false, pHandle, pTableListInfo,
+                                       pScanTagCond, pScanTagIndexCond, pTaskInfo, NULL);
         if (code != TSDB_CODE_SUCCESS) {
           pTaskInfo->code = code;
           qError("failed to getTableList, code:%s", tstrerror(code));
@@ -635,8 +651,8 @@ int32_t createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHand
         pTableListInfo->idInfo.tableType = pTagScanPhyNode->scan.tableType;
       }
 
-      code = createTagScanOperatorInfo(pHandle, pTagScanPhyNode, pTableListInfo, pTagCond, pTagIndexCond, pTaskInfo,
-                                       &pOperator);
+      code = createTagScanOperatorInfo(pHandle, pTagScanPhyNode, pTableListInfo, pScanTagCond, pScanTagIndexCond,
+                                       pTaskInfo, &pOperator);
       if (code) {
         pTaskInfo->code = code;
         tableListDestroy(pTableListInfo);
@@ -754,8 +770,9 @@ int32_t createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHand
         return terrno;
       }
 
-      code = createScanTableListInfo(&pScanNode->scan, pScanNode->pGroupTags, true, pHandle, pTableListInfo, pTagCond,
-                                     pTagIndexCond, pTaskInfo, NULL);
+      code = createScanTableListInfo(&pScanNode->scan, pScanNode->pGroupTags, true, pHandle, pTableListInfo,
+                                     operatorScanTagCond(&pScanNode->scan, pTagCond),
+                                     operatorScanTagIndexCond(&pScanNode->scan, pTagIndexCond), pTaskInfo, NULL);
       if (code != TSDB_CODE_SUCCESS) {
         pTaskInfo->code = code;
         tableListDestroy(pTableListInfo);

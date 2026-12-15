@@ -4880,6 +4880,8 @@ static void qVisitPhysicalCorrelationExprs(SPhysiNode* pNode, SCorrelationBindCo
       SScanPhysiNode* pScan = (SScanPhysiNode*)pNode;
       VISIT_EXPRS(pScan->pScanCols);
       VISIT_EXPRS(pScan->pScanPseudoCols);
+      VISIT_EXPR(pScan->pTagCond);
+      VISIT_EXPR(pScan->pTagIndexCond);
       if (QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN == nodeType(pNode) ||
           QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN == nodeType(pNode) ||
           QUERY_NODE_PHYSICAL_PLAN_TABLE_SEQ_SCAN == nodeType(pNode) ||

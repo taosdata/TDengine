@@ -816,6 +816,12 @@ typedef struct SScanPhysiNode {
   bool       virtualStableScan;
   uint8_t    outputTsPrecision;  // cross-precision: convert TIMESTAMP cols to this precision at scan output (UINT8_MAX = no conversion)
   bool       useTriggerTableList;
+  // Per-scan tag filters. When tagCondOnScans is true these are authoritative
+  // for this scan; a subplan containing multiple scans can otherwise no longer
+  // share the single subplan-level tag condition without overwriting each other.
+  SNode*     pTagCond;
+  SNode*     pTagIndexCond;
+  bool       tagCondOnScans;
 } SScanPhysiNode;
 
 typedef struct STagScanPhysiNode {
