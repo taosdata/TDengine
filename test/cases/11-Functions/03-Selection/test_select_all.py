@@ -584,7 +584,13 @@ class TestSelectFunction:
         tdSql.error("SELECT tail(voltage, 5), tail(current, 3) FROM ts_4893.fc_d")
         tdSql.error("SELECT tail(voltage, 5), top(current, 3) FROM ts_4893.fc_d")
         tdSql.error("SELECT tail(voltage, 3), bottom(current, 5) FROM ts_4893.fc_d")
-        tdSql.error("SELECT sample(voltage, 5), sample(current, 3) FROM ts_4893.fc_d")
+        tdSql.error(
+            "SELECT ts, sample(voltage, 2), sample(voltage, 3) "
+            "FROM ts_4893.fc_d ORDER BY ts",
+            expectedErrno=0x8000264F,
+            expectErrInfo="Multi-row functions in the same SELECT "
+                          "must have matching K values",
+        )
 
         # --- 差异 II error: MAVG returns N-K+1 rows (not N), cannot coexist with N-row funcs ---
         tdSql.error("SELECT lag(voltage, 1, 0), mavg(current, 2) FROM ts_4893.fc_d")

@@ -327,6 +327,12 @@ bool    getMavgFuncEnv(struct SFunctionNode* pFunc, SFuncExecEnv* pEnv);
 int32_t mavgFunctionSetup(SqlFunctionCtx* pCtx, SResultRowEntryInfo* pResultInfo);
 int32_t mavgFunction(SqlFunctionCtx* pCtx);
 
+bool    getSampleM4FuncEnv(struct SFunctionNode* pFunc, SFuncExecEnv* pEnv);
+int32_t sampleM4FunctionSetup(SqlFunctionCtx* pCtx,
+                              SResultRowEntryInfo* pResultInfo);
+int32_t sampleM4Function(SqlFunctionCtx* pCtx);
+int32_t sampleM4Finalize(SqlFunctionCtx* pCtx, SSDataBlock* pBlock);
+
 bool    getSampleFuncEnv(struct SFunctionNode* pFunc, SFuncExecEnv* pEnv);
 int32_t sampleFunctionSetup(SqlFunctionCtx* pCtx, SResultRowEntryInfo* pResultInfo);
 int32_t sampleFunction(SqlFunctionCtx* pCtx);

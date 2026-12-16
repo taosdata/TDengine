@@ -3419,3 +3419,222 @@ TEST(FunctionMgtTest, toUnixtimestampPreservesTimestampPrecision) {
     nodesDestroyNode((SNode*)pFunc);
   }
 }
+
+TEST(FunctionMgtTest, selectedSampleUsesPlannedExtraMetricWidth) {
+  SColumnNode primary = {};
+  primary.node.type = QUERY_NODE_COLUMN;
+  primary.node.resType.type = TSDB_DATA_TYPE_INT;
+  primary.node.resType.bytes = sizeof(int32_t);
+  primary.tableType = TSDB_NORMAL_TABLE;
+  primary.colType = COLUMN_TYPE_COLUMN;
+  SColumnNode extra = primary;
+  extra.node.resType.type = TSDB_DATA_TYPE_VARCHAR;
+  extra.node.resType.bytes = 8;
+  extra.colId = 3;
+  SColumnNode ts = primary;
+  ts.node.resType.type = TSDB_DATA_TYPE_TIMESTAMP;
+  ts.node.resType.bytes = sizeof(TSKEY);
+  SValueNode pred = {};
+  pred.node.type = QUERY_NODE_VALUE;
+  pred.node.resType.type = TSDB_DATA_TYPE_BOOL;
+  pred.isNull = true;
+  std::unique_ptr<SNode, decltype(&nodesDestroyNode)> selector(
+      makeVarcharValue("min", 3), nodesDestroyNode);
+  ASSERT_NE(selector.get(), nullptr);
+  SNode* args[] = {(SNode*)&primary, selector.get(), (SNode*)&pred,
+                   (SNode*)&extra, selector.get(), (SNode*)&pred, (SNode*)&ts};
+  SFunctionNode function = {};
+  function.funcType = FUNCTION_TYPE_SAMPLE_M4;
+  ASSERT_EQ(0, nodesMakeList(&function.pParameterList));
+  std::unique_ptr<SNodeList, decltype(&nodesClearList)> listGuard(
+      function.pParameterList, nodesClearList);
+  for (auto* arg : args) ASSERT_EQ(0, nodesListAppend(listGuard.get(), arg));
+  SFuncExecEnv env = {};
+  ASSERT_TRUE(getSampleM4FuncEnv(&function, &env));
+  SFunctParam params[7] = {};
+  params[1].type = FUNC_PARAM_TYPE_VALUE;
+  params[1].param.nType = TSDB_DATA_TYPE_VARCHAR;
+  params[1].param.pz = ((SValueNode*)selector.get())->datum.p;
+  params[4] = params[1];
+  tExprNode expr = {};
+  expr.nodeType = QUERY_NODE_FUNCTION;
+  expr._function.pFunctNode = &function;
+  SExprInfo expression = {};
+  expression.pExpr = &expr;
+  int32_t value = 1;
+  TSKEY timestamp = 1;
+  char text[12] = {};
+  varDataSetLen(text, sizeof(text) - VARSTR_HEADER_SIZE);
+  int32_t offset = 0;
+  auto first = createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(value), 2);
+  auto second = createColumnInfoData(extra.node.resType.type, sizeof(text), 3);
+  auto time = createColumnInfoData(ts.node.resType.type, sizeof(timestamp), 1);
+  first.pData = (char*)&value;
+  second.pData = text;
+  second.varmeta.offset = &offset;
+  time.pData = (char*)&timestamp;
+  SColumnInfoData* inputs[] = {&first, nullptr, nullptr,
+                               &second, nullptr, nullptr, &time};
+  for (bool virtualSource : {false, true}) {
+    extra.isVirtualTable = virtualSource;
+    SqlFunctionCtx ctx = {};
+    ctx.definesResultRowCount = true;
+    ctx.param = params;
+    ctx.numOfParams = 7;
+    ctx.resDataInfo.type = primary.node.resType.type;
+    ctx.resDataInfo.bytes = primary.node.resType.bytes;
+    ctx.resDataInfo.interBufSize = env.calcMemSize;
+    ctx.input.pData = inputs;
+    ctx.input.numOfInputCols = 7;
+    ctx.input.numOfRows = 1;
+    ctx.input.totalRows = 1;
+    size_t bytes = sizeof(SResultRowEntryInfo) + env.calcMemSize;
+    std::vector<uint64_t> state((bytes + 7) / 8);
+    ctx.resultInfo = (SResultRowEntryInfo*)state.data();
+    EXPECT_EQ(sampleM4FunctionSetup(&ctx, ctx.resultInfo),
+              TSDB_CODE_FUNC_FUNTION_PARA_VALUE);
+    EXPECT_FALSE(ctx.resultInfo->initialized);
+    ctx.pExpr = &expression;
+    ASSERT_EQ(sampleM4FunctionSetup(&ctx, ctx.resultInfo), TSDB_CODE_SUCCESS);
+    inputs[3] = nullptr;
+    EXPECT_EQ(sampleM4Function(&ctx), TSDB_CODE_QRY_INVALID_INPUT);
+    inputs[3] = &second;
+    EXPECT_EQ(sampleM4Function(&ctx), virtualSource
+                  ? TSDB_CODE_QRY_NOT_ENOUGH_BUFFER
+                  : TSDB_CODE_TDB_INVALID_TABLE_SCHEMA_VER);
+    taosMemoryFree(ctx.sampleRuntime);
+  }
+}
+
+TEST(FunctionMgtTest, selectedSampleReusesBlockWinnerTupleAcrossWindows) {
+  SFunctionNode* func = createFunctionNode("sample_m4", nullptr, 0);
+  ASSERT_NE(nullptr, func);
+  std::unique_ptr<SNode, decltype(&nodesDestroyNode)> plan((SNode*)func,
+                                                          nodesDestroyNode);
+  func->funcType = FUNCTION_TYPE_SAMPLE_M4;
+  auto** args = &func->pParameterList;
+  ASSERT_EQ(0, nodesListMakeAppend(args, (SNode*)makeColumnNode(
+                                             TSDB_DATA_TYPE_INT, 4)));
+  SNode* selector = makeVarcharValue("last", 4);
+  ASSERT_NE(nullptr, selector);
+  ASSERT_EQ(0, nodesListMakeAppend(args, selector));
+  auto* pred = makeColumnNode(TSDB_DATA_TYPE_BOOL, 1);
+  ASSERT_EQ(0, nodesListMakeAppend(args, (SNode*)pred));
+  ASSERT_EQ(0, nodesListMakeAppend(args, (SNode*)makeColumnNode(
+                                             TSDB_DATA_TYPE_TIMESTAMP, 8)));
+  SFuncExecEnv env = {};
+  ASSERT_TRUE(getSampleM4FuncEnv(func, &env));
+
+  SFunctParam params[4] = {};
+  params[1].type = FUNC_PARAM_TYPE_VALUE;
+  params[1].param.nType = TSDB_DATA_TYPE_VARCHAR;
+  params[1].param.pz = ((SValueNode*)selector)->datum.p;
+  tExprNode expr = {};
+  expr.nodeType = QUERY_NODE_FUNCTION;
+  expr._function.pFunctNode = func;
+  SExprInfo expression = {};
+  expression.pExpr = &expr;
+
+  SColumn projected = {};
+  SFunctParam param = {};
+  param.pCol = &projected;
+  SExprInfo projection = {};
+  projection.base.pParam = &param;
+  projection.base.resSchema.bytes = sizeof(int32_t);
+  projection.base.resSchema.slotId = 1;
+  SqlFunctionCtx subsidiary = {};
+  subsidiary.pExpr = &projection;
+  subsidiary.functionId = fmGetFuncId("_select_value");
+  ASSERT_GE(subsidiary.functionId, 0);
+  SqlFunctionCtx* subsidiaries[] = {&subsidiary};
+
+  SqlFunctionCtx ctx = {};
+  ctx.definesResultRowCount = true;
+  ctx.param = params;
+  ctx.numOfParams = LIST_LENGTH(*args);
+  ctx.pExpr = &expression;
+  ctx.resDataInfo.type = TSDB_DATA_TYPE_INT;
+  ctx.resDataInfo.bytes = sizeof(int32_t);
+  ctx.resDataInfo.interBufSize = env.calcMemSize;
+  std::vector<uint64_t> state((sizeof(SResultRowEntryInfo) +
+                               env.calcMemSize + 7) / 8);
+  ctx.resultInfo = (SResultRowEntryInfo*)state.data();
+  ctx.subsidiaries.num = 1;
+  ctx.subsidiaries.pCtx = subsidiaries;
+  char tuple[sizeof(bool) + sizeof(int32_t)] = {};
+  ctx.subsidiaries.buf = tuple;
+  ctx.subsidiaries.rowLen = sizeof(tuple);
+  ASSERT_EQ(0, createDiskbasedBuf(&ctx.saveHandle.pBuf, 4096, 8192,
+                                  "sample-windows", tsTempDir));
+  std::unique_ptr<SDiskbasedBuf, decltype(&destroyDiskbasedBuf)> buf(
+      ctx.saveHandle.pBuf, destroyDiskbasedBuf);
+  ctx.saveHandle.currentPage = -1;
+  ASSERT_EQ(0, sampleM4FunctionSetup(&ctx, ctx.resultInfo));
+  auto freeRuntime = [](void* ptr) { taosMemoryFree(ptr); };
+  std::unique_ptr<void, decltype(freeRuntime)> runtime(ctx.sampleRuntime,
+                                                       freeRuntime);
+
+  SSDataBlock* raw = nullptr;
+  ASSERT_EQ(0, createDataBlock(&raw));
+  ScopedDataBlock source(raw, blockDataDestroy);
+  ASSERT_EQ(0, createDataBlock(&raw));
+  ScopedDataBlock output(raw, blockDataDestroy);
+  auto integer = createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(int32_t), 1);
+  ASSERT_EQ(0, blockDataAppendColInfo(source.get(), &integer));
+  ASSERT_EQ(0, blockDataAppendColInfo(output.get(), &integer));
+  ASSERT_EQ(0, blockDataAppendColInfo(output.get(), &integer));
+  ASSERT_EQ(0, blockDataEnsureCapacity(source.get(), 3));
+  ASSERT_EQ(0, blockDataEnsureCapacity(output.get(), 1));
+  auto* tags = (SColumnInfoData*)taosArrayGet(source->pDataBlock, 0);
+  auto* result = (SColumnInfoData*)taosArrayGet(output->pDataBlock, 0);
+  auto* tag = (SColumnInfoData*)taosArrayGet(output->pDataBlock, 1);
+  int32_t values[] = {3, 4, 5};
+  TSKEY times[] = {10, 11, 12};
+  auto timestamps = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, 8, 2);
+  integer.pData = (char*)values;
+  timestamps.pData = (char*)times;
+  bool flags[3] = {};
+  auto predicate = createColumnInfoData(TSDB_DATA_TYPE_BOOL, 1, 3);
+  predicate.pData = (char*)flags;
+  SColumnInfoData* inputs[] = {&integer, nullptr, &predicate, &timestamps};
+  ctx.input.pData = inputs;
+  ctx.input.numOfInputCols = ctx.numOfParams;
+  ctx.input.numOfRows = 3;
+  ctx.input.totalRows = 3;
+  ctx.pSrcBlock = source.get();
+  source->info.rows = 3;
+
+  int32_t otherLabel = 99;
+  STuplePos other = {};
+  ASSERT_EQ(0, colDataSetVal(tags, 0, (char*)&otherLabel, false));
+  ASSERT_EQ(0, saveTupleData(&ctx, 0, source.get(), &other));
+
+  for (int32_t window = 0; window < 2; ++window) {
+    if (window) {
+      sampleReuseWindowTuples(ctx.resultInfo);
+      ctx.resultInfo->initialized = false;
+      ASSERT_EQ(0, sampleM4FunctionSetup(&ctx, ctx.resultInfo));
+    }
+    for (int32_t i = 0; i < 3; ++i) {
+      times[i] -= window * 5;
+      values[i] += window * 4;
+      int32_t label = values[i] * 10;
+      ASSERT_EQ(0, colDataSetVal(tags, i, (char*)&label, false));
+    }
+    auto reads = getDBufStatis(buf.get()).getPages;
+    ASSERT_EQ(0, sampleM4Function(&ctx));
+    EXPECT_EQ(reads + 1, getDBufStatis(buf.get()).getPages);
+    auto* page = (SFilePage*)getBufPage(buf.get(), ctx.saveHandle.currentPage);
+    ASSERT_NE(nullptr, page);
+    EXPECT_EQ(sizeof(SFilePage) + 2 * sizeof(tuple), (size_t)page->num);
+    releaseBufPage(buf.get(), page);
+    char* saved = nullptr;
+    ASSERT_EQ(0, loadTupleData(&ctx, &other, &saved));
+    ASSERT_NE(nullptr, saved);
+    EXPECT_EQ(0, memcmp(saved + sizeof(bool), &otherLabel, sizeof(otherLabel)));
+    ASSERT_EQ(1u, ctx.resultInfo->numOfRes);
+    ASSERT_EQ(0, sampleM4Finalize(&ctx, output.get()));
+    EXPECT_EQ(values[2], *(int32_t*)colDataGetData(result, 0));
+    EXPECT_EQ(values[2] * 10, *(int32_t*)colDataGetData(tag, 0));
+  }
+}

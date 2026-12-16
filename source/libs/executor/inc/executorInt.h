@@ -1176,6 +1176,7 @@ int32_t resolveQueryVirtualTags(SRefChainCtx* pCtx, SArray* pTags, const SArray*
 int32_t setResultRowInitCtx(SResultRow* pResult, SqlFunctionCtx* pCtx, int32_t numOfOutput,
                             int32_t* rowEntryInfoOffset);
 void    clearResultRowInitFlag(SqlFunctionCtx* pCtx, int32_t numOfOutput);
+void    resetReusableWindowRow(SExprSupp* sup, SResultRow* row);
 void    cleanupResultRowFunctionState(SExprSupp* pSup, SResultRow* pRow);
 int32_t cleanupResultRowByPosition(SExprSupp* pSup, SDiskbasedBuf* pBuf, SResultRowPosition* pPos);
 

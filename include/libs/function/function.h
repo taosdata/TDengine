@@ -278,6 +278,8 @@ typedef struct SqlFunctionCtx {
   uint8_t              isPseudoFunc;   // denote current function is pseudo function or not [added for perf reason]
   uint8_t              isNotNullFunc;  // not return null value.
   bool                 ignoreResultRowCount;
+  bool                 definesResultRowCount;
+  struct SSampleRuntime *sampleRuntime;
   bool                 isDistinctFunc;  // DISTINCT variant; cached at ctx creation because the
                                         // cleanup path runs after the plan node may be freed
   uint8_t              scanFlag;       // record current running step, default: 0
@@ -315,6 +317,8 @@ typedef struct SqlFunctionCtx {
   int32_t              inputType; // save the fuction input type funcs like finalize
   bool                 skipDynDataCheck;
 } SqlFunctionCtx;
+
+void sampleReuseWindowTuples(SResultRowEntryInfo *entry);
 
 typedef struct tExprNode {
   int32_t nodeType;

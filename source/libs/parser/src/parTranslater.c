@@ -2349,7 +2349,9 @@ static bool isTimelineFunc(const SNode* pNode) {
 #endif
 
 static bool isImplicitTsFunc(const SNode* pNode) {
-  return (QUERY_NODE_FUNCTION == nodeType(pNode) && fmIsImplicitTsFunc(((SFunctionNode*)pNode)->funcId));
+  if (nodeType(pNode) != QUERY_NODE_FUNCTION) return false;
+  const SFunctionNode* func = (const SFunctionNode*)pNode;
+  return fmIsImplicitTsFunc(func->funcId) || fmIsSampleM4(func);
 }
 
 static bool isPkFunc(const SNode* pNode) {
@@ -2473,19 +2475,30 @@ static bool isGlobalTimeLineQuery(SNode* pStmt) {
   }
 }
 
-// Only the raw primary timestamp, possibly exposed through a select-value or
-// group-key wrapper, provides primary-timestamp ordering. Time expressions
-// such as TIMETRUNCATE may use different buckets/timezones and are not enough.
+static bool isSamePrecisionTimestampCast(const SFunctionNode* pFunc) {
+  if (pFunc->funcType != FUNCTION_TYPE_CAST ||
+      pFunc->node.resType.type != TSDB_DATA_TYPE_TIMESTAMP) return false;
+
+  const SExprNode* pArg =
+      (SExprNode*)nodesListGetNode(pFunc->pParameterList, 0);
+  return pArg && pArg->resType.type == TSDB_DATA_TYPE_TIMESTAMP &&
+         pArg->resType.precision == pFunc->node.resType.precision;
+}
+
+// Wrappers can preserve the raw timestamp, but bucketing can collapse ties.
 static bool isRawPrimaryKeyOrderExpr(SNode* pExpr) {
   if (NULL == pExpr) {
     return false;
   }
   if (QUERY_NODE_COLUMN == nodeType(pExpr)) {
-    return ((SColumnNode*)pExpr)->isPrimTs;
+    const SColumnNode* pCol = (const SColumnNode*)pExpr;
+    return pCol->isPrimTs && !pCol->isDerivedPrimaryTs;
   }
   if (QUERY_NODE_FUNCTION == nodeType(pExpr)) {
     SFunctionNode* pFunc = (SFunctionNode*)pExpr;
-    if (FUNCTION_TYPE_SELECT_VALUE == pFunc->funcType || FUNCTION_TYPE_GROUP_KEY == pFunc->funcType) {
+    if (pFunc->funcType == FUNCTION_TYPE_SELECT_VALUE ||
+        pFunc->funcType == FUNCTION_TYPE_GROUP_KEY ||
+        isSamePrecisionTimestampCast(pFunc)) {
       return isRawPrimaryKeyOrderExpr(nodesListGetNode(pFunc->pParameterList, 0));
     }
   }
@@ -2676,6 +2689,9 @@ bool isPrimaryKeyImpl(SNode* pExpr) {
     return ((SColumnNode*)pExpr)->isPrimTs;
   } else if (QUERY_NODE_FUNCTION == nodeType(pExpr)) {
     SFunctionNode* pFunc = (SFunctionNode*)pExpr;
+    if (isSamePrecisionTimestampCast(pFunc)) {
+      return isPrimaryKeyImpl(nodesListGetNode(pFunc->pParameterList, 0));
+    }
     if (FUNCTION_TYPE_SELECT_VALUE == pFunc->funcType || FUNCTION_TYPE_GROUP_KEY == pFunc->funcType ||
         FUNCTION_TYPE_FIRST == pFunc->funcType || FUNCTION_TYPE_LAST == pFunc->funcType ||
         FUNCTION_TYPE_LAST_ROW == pFunc->funcType || FUNCTION_TYPE_TIMETRUNCATE == pFunc->funcType) {
@@ -2862,6 +2878,8 @@ static int32_t setColumnInfoByExpr(STempTableNode* pTable, SExprNode* pExpr, SCo
 
   tstrncpy(pCol->tableAlias, pTable->table.tableAlias, TSDB_TABLE_NAME_LEN);
   pCol->isPrimTs = isPrimaryKeyImpl((SNode*)pExpr);
+  pCol->isDerivedPrimaryTs =
+      pCol->isPrimTs && !isRawPrimaryKeyOrderExpr((SNode*)pExpr);
   pCol->colId = pCol->isPrimTs ? PRIMARYKEY_TIMESTAMP_COL_ID : 0;
   if (QUERY_NODE_COLUMN == nodeType(pExpr)) {
     pCol->colType = ((SColumnNode*)pExpr)->colType;
@@ -2880,27 +2898,21 @@ static int32_t setColumnInfoByExpr(STempTableNode* pTable, SExprNode* pExpr, SCo
   return TSDB_CODE_SUCCESS;
 }
 
+static bool joinKeepsInputTs(const SJoinTableNode* join, bool left) {
+  return IS_SEMI_JOIN(join->subType) || join->joinType == JOIN_TYPE_INNER ||
+         join->joinType == (left ? JOIN_TYPE_LEFT : JOIN_TYPE_RIGHT);
+}
+
 static bool joinPreservesTablePrimaryTs(const SNode* pNode,
                                         const char* pTableAlias) {
   if (QUERY_NODE_JOIN_TABLE != nodeType(pNode)) {
     return 0 == strcmp(((const STableNode*)pNode)->tableAlias, pTableAlias);
   }
-  const SJoinTableNode* pJoin = (const SJoinTableNode*)pNode;
-  if (IS_SEMI_JOIN(pJoin->subType)) {
-    return joinPreservesTablePrimaryTs(pJoin->pLeft, pTableAlias) ||
-           joinPreservesTablePrimaryTs(pJoin->pRight, pTableAlias);
-  }
-  switch (pJoin->joinType) {
-    case JOIN_TYPE_INNER:
-      return joinPreservesTablePrimaryTs(pJoin->pLeft, pTableAlias) ||
-             joinPreservesTablePrimaryTs(pJoin->pRight, pTableAlias);
-    case JOIN_TYPE_LEFT:
-      return joinPreservesTablePrimaryTs(pJoin->pLeft, pTableAlias);
-    case JOIN_TYPE_RIGHT:
-      return joinPreservesTablePrimaryTs(pJoin->pRight, pTableAlias);
-    default:
-      return false;
-  }
+  const SJoinTableNode* join = (const SJoinTableNode*)pNode;
+  return (joinKeepsInputTs(join, true) &&
+          joinPreservesTablePrimaryTs(join->pLeft, pTableAlias)) ||
+         (joinKeepsInputTs(join, false) &&
+          joinPreservesTablePrimaryTs(join->pRight, pTableAlias));
 }
 
 static void setColumnPrimTs(STranslateContext* pCxt, SColumnNode* pCol,
@@ -3715,8 +3727,10 @@ static int8_t tempTableSubqueryExternalSourceType(const SNode* pSubquery) {
   return tableNodeExternalSourceType(((const SSelectStmt*)pSubquery)->pFromTable);
 }
 
-static int32_t findAndSetTempTableColumn(STranslateContext* pCxt, SColumnNode** pColRef, STableNode* pTable,
-                                         bool* pFound) {
+static int32_t findAndSetTempTableColumn(STranslateContext* pCxt,
+                                        SColumnNode** pColRef,
+                                        STableNode* pTable, bool* pFound,
+                                        bool requirePrimaryTs) {
   int32_t         code = TSDB_CODE_SUCCESS;
   SColumnNode*    pCol = *pColRef;
   STempTableNode* pTempTable = (STempTableNode*)pTable;
@@ -3742,6 +3756,11 @@ static int32_t findAndSetTempTableColumn(STranslateContext* pCxt, SColumnNode** 
       if (pSrcExpr == NULL) {
         return TSDB_CODE_PAR_INVALID_COLUMN;
       }
+      if (requirePrimaryTs &&
+          (pSrcExpr->resType.type != TSDB_DATA_TYPE_TIMESTAMP ||
+           !isPrimaryKeyImpl((SNode*)pSrcExpr))) {
+        continue;
+      }
       code = setColumnInfoByExpr(pTempTable, pSrcExpr, pColRef, SQL_CLAUSE_FROM != pCxt->currClause);
       if (TSDB_CODE_SUCCESS != code) return code;
       tstrncpy(pCol->colName, pOut->outName, sizeof(pCol->colName));
@@ -3757,6 +3776,15 @@ static int32_t findAndSetTempTableColumn(STranslateContext* pCxt, SColumnNode** 
 
   FOREACH(pNode, pProjectList) {
     SExprNode* pExpr = (SExprNode*)pNode;
+    if (requirePrimaryTs) {
+      if (pExpr->resType.type != TSDB_DATA_TYPE_TIMESTAMP) continue;
+      if (isRawPrimaryKeyOrderExpr(pNode)) {
+        pFoundExpr = pExpr;
+        break;
+      }
+      if (!pFoundExpr && isPrimaryKeyImpl(pNode)) pFoundExpr = pExpr;
+      continue;
+    }
     if (0 == strcmp(pCol->colName, pExpr->aliasName)) {
       if (*pFound) {
         if (pFoundExpr && preferExplicitAliasOverImplicitFunction(&pFoundExpr, pExpr)) {
@@ -3786,7 +3814,7 @@ static int32_t findAndSetTempTableColumn(STranslateContext* pCxt, SColumnNode** 
   // case; PostgreSQL, InfluxDB and Oracle are byte-exact); a mixed-source
   // derived table falls back to exact comparison instead of guessing.
   int8_t extSourceType = tempTableSubqueryExternalSourceType(pTempTable->pSubquery);
-  if (!*pFound && extSourceType != -1) {
+  if (!requirePrimaryTs && !*pFound && extSourceType != -1) {
     SExprNode* pCiMatch = NULL;
     int32_t    ciMatches = 0;
     SNode*     pCiNode = NULL;
@@ -3810,13 +3838,14 @@ static int32_t findAndSetTempTableColumn(STranslateContext* pCxt, SColumnNode** 
     }
   }
   // Fallback: when _rowts not found but internal primary key col requested, use first TIMESTAMP col
-  if (!*pFound && isInternalPrimaryKey(pCol) && pFirstTsExpr != NULL) {
+  if (!requirePrimaryTs && !*pFound && isInternalPrimaryKey(pCol) &&
+      pFirstTsExpr != NULL) {
     pFoundExpr = pFirstTsExpr;
     *pFound = true;
   }
   // Degraded timeline: primary key found but subquery is ordered by a different TIMESTAMP column.
   // Use the first TIMESTAMP column in projection as the effective timeline.
-  if (*pFound && foundPrimTs && pFirstTsExpr != NULL) {
+  if (!requirePrimaryTs && *pFound && foundPrimTs && pFirstTsExpr != NULL) {
     SNode* pSubquery = pTempTable->pSubquery;
     SNodeList* pOrderByList = NULL;
     if (QUERY_NODE_SELECT_STMT == nodeType(pSubquery)) {
@@ -3848,6 +3877,7 @@ static int32_t findAndSetTempTableColumn(STranslateContext* pCxt, SColumnNode** 
     if (TSDB_CODE_SUCCESS != code) {
       return code;
     }
+    *pFound = true;
   }
   return code;
 }
@@ -3914,38 +3944,33 @@ static int32_t findAndSetVirtualTableColumn(STranslateContext* pCxt, SColumnNode
   return code;
 }
 
-static int32_t findAndSetColumn(STranslateContext* pCxt, SColumnNode** pColRef, STableNode* pTable, bool* pFound,
-                                bool keepOriginTable) {
-  SColumnNode* pCol = *pColRef;
+static STableNode* implicitColumnTable(STranslateContext* pCxt,
+                                       SColumnNode* pCol, STableNode* pTable,
+                                       bool keepOriginTable) {
+  if (nodeType(pCxt->pCurrStmt) != QUERY_NODE_SELECT_STMT ||
+      !isInternalPrimaryKey(pCol)) return pTable;
+  SNode* from = ((SSelectStmt*)pCxt->pCurrStmt)->pFromTable;
+  if (!from || nodeType(from) != QUERY_NODE_JOIN_TABLE) return pTable;
+  SJoinTableNode* join = (SJoinTableNode*)from;
+  if (keepOriginTable && IS_WINDOW_JOIN(join->subType)) return pTable;
+  if (join->joinType == JOIN_TYPE_LEFT) return (STableNode*)join->pLeft;
+  if (join->joinType == JOIN_TYPE_RIGHT) return (STableNode*)join->pRight;
+  return pTable;
+}
+
+static int32_t findAndSetColumnByTable(STranslateContext* pCxt,
+                                       SColumnNode** pColRef,
+                                       STableNode* pTable, bool* pFound,
+                                       bool requirePrimaryTs) {
   *pFound = false;
-  bool            joinQuery = false;
-  SJoinTableNode* pJoinTable = NULL;
-
-  if (QUERY_NODE_SELECT_STMT == nodeType(pCxt->pCurrStmt) && NULL != ((SSelectStmt*)pCxt->pCurrStmt)->pFromTable &&
-      QUERY_NODE_JOIN_TABLE == nodeType(((SSelectStmt*)pCxt->pCurrStmt)->pFromTable)) {
-    joinQuery = true;
-    pJoinTable = (SJoinTableNode*)((SSelectStmt*)pCxt->pCurrStmt)->pFromTable;
-    if (isInternalPrimaryKey(pCol) && (!IS_WINDOW_JOIN(pJoinTable->subType) || !keepOriginTable)) {
-      switch (pJoinTable->joinType) {
-        case JOIN_TYPE_LEFT:
-          pTable = (STableNode*)pJoinTable->pLeft;
-          break;
-        case JOIN_TYPE_RIGHT:
-          pTable = (STableNode*)pJoinTable->pRight;
-          break;
-        default:
-          break;
-      }
-    }
-  }
-
   int32_t code = 0;
   switch (nodeType(pTable)) {
     case QUERY_NODE_REAL_TABLE:
       code = findAndSetRealTableColumn(pCxt, pColRef, pTable, pFound);
       break;
     case QUERY_NODE_TEMP_TABLE:
-      code = findAndSetTempTableColumn(pCxt, pColRef, pTable, pFound);
+      code = findAndSetTempTableColumn(pCxt, pColRef, pTable, pFound,
+                                       requirePrimaryTs);
       break;
     case QUERY_NODE_TEXT_TABLE:
       code = findAndSetTextTableColumn((STextTableNode*)pTable, pColRef, pFound);
@@ -3965,6 +3990,13 @@ static int32_t findAndSetColumn(STranslateContext* pCxt, SColumnNode** pColRef, 
     parserError("%s failed to find and set column info, code:%d", __func__, code);
   }
   return code;
+}
+
+static int32_t findAndSetColumn(STranslateContext* pCxt, SColumnNode** pColRef,
+                                STableNode* pTable, bool* pFound,
+                                bool keepOriginTable) {
+  pTable = implicitColumnTable(pCxt, *pColRef, pTable, keepOriginTable);
+  return findAndSetColumnByTable(pCxt, pColRef, pTable, pFound, false);
 }
 
 static int64_t getCorrelationTableRefId(STranslateContext* pCxt, int32_t scopeId, const char* pTableAlias) {
@@ -6674,7 +6706,8 @@ static int32_t translateIndefiniteRowsFunc(STranslateContext* pCxt, SFunctionNod
     int32_t tailK = getKParamForKRowFunc(pFunc);
     if (pSelect->hasMultiRowsFunc) {
       // TOP/BOTTOM already present: K must match
-      if (tailK <= 0 || pSelect->multiRowsFuncKParam <= 0 || tailK != pSelect->multiRowsFuncKParam) {
+      if (pSelect->hasSampleSelectors || tailK <= 0 ||
+          tailK != pSelect->multiRowsFuncKParam) {
         return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_NOT_ALLOWED_FUNC,
                                        "Indefinite rows function '%s' mixed with other multi-row functions",
                                        pFunc->functionName);
@@ -6786,8 +6819,6 @@ static int32_t translateMultiRowsFunc(STranslateContext* pCxt, SFunctionNode* pF
   }
   SSelectStmt* pSelect = (SSelectStmt*)pCxt->pCurrStmt;
 
-  int32_t k = getKParamForKRowFunc(pFunc);
-
   // Reject if any 1-row aggregate is present without a co-present multi-rows func.
   // Pure agg (SUM/AVG) and selectivity agg (MAX/FIRST) both set hasAggFuncs.
   // Another multi-rows func (TOP/BOTTOM) sets both hasAggFuncs AND hasMultiRowsFunc  -  allowed.
@@ -6804,24 +6835,25 @@ static int32_t translateMultiRowsFunc(STranslateContext* pCxt, SFunctionNode* pF
                                    pFunc->functionName);
   }
 
-  // When TAIL is already present, K must match
-  if (pSelect->hasTailFunc) {
-    if (pSelect->multiRowsFuncKParam > 0 && (k <= 0 || k != pSelect->multiRowsFuncKParam)) {
-      return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_NOT_ALLOWED_FUNC,
-                                     "Multi-rows function '%s' only allowed in select clause", pFunc->functionName);
-    }
+  bool m4 = fmIsSampleM4(pFunc);
+  if ((pSelect->hasMultiRowsFunc || pSelect->hasTailFunc) &&
+      m4 != pSelect->hasSampleSelectors) {
+    return generateSyntaxErrMsgExt(&pCxt->msgBuf,
+                                   TSDB_CODE_PAR_NOT_ALLOWED_FUNC,
+                                   "SAMPLE_M4 cannot coexist with other "
+                                   "multi-row functions");
   }
-
-  // Check K match when another K-row set function is already present
-  if (pSelect->hasMultiRowsFunc) {
-    if (k <= 0 || pSelect->multiRowsFuncKParam <= 0 || k != pSelect->multiRowsFuncKParam) {
-      return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_NOT_ALLOWED_FUNC,
-                                     "Multi-rows function '%s' only allowed in select clause", pFunc->functionName);
+  if (m4) {
+    pSelect->hasSampleSelectors = true;
+  } else {
+    int32_t k = getKParamForKRowFunc(pFunc);
+    if ((pSelect->hasMultiRowsFunc || pSelect->hasTailFunc) &&
+        (k <= 0 || k != pSelect->multiRowsFuncKParam)) {
+      return generateSyntaxErrMsgExt(&pCxt->msgBuf,
+                                     TSDB_CODE_PAR_NOT_ALLOWED_FUNC,
+                                     "Multi-row functions in the same SELECT "
+                                     "must have matching K values");
     }
-  }
-
-  // Record K for the first K-row function
-  if (pSelect->multiRowsFuncKParam == 0) {
     pSelect->multiRowsFuncKParam = k;
   }
 
@@ -8756,6 +8788,12 @@ static int32_t translateCorrelationAggregate(STranslateContext* pCxt, SFunctionN
   if (ownerScopeId == pCxt->currCorrelationScopeId) {
     return TSDB_CODE_SUCCESS;
   }
+  if (fmIsSampleM4(*pFunc)) {
+    const char* msg = "SAMPLE_M4 cannot be lifted "
+                      "from a correlated subquery";
+    return generateSyntaxErrMsgExt(&pCxt->msgBuf,
+                                   TSDB_CODE_PAR_NOT_ALLOWED_FUNC, "%s", msg);
+  }
 
   ESqlClause ownerClause = getAggregateOwnerClause(pCxt, pCxt->currCorrelationScopeId, ownerScopeId);
   if (0 == ownerClause) {
@@ -10404,6 +10442,57 @@ static int32_t checkIsEmptyResult(STranslateContext* pCxt, SSelectStmt* pSelect)
   return TSDB_CODE_SUCCESS;
 }
 
+typedef struct {
+  STranslateContext* translate;
+  SFunctionNode* master;
+  int32_t combined;
+} SSampleRewrite;
+
+static void moveSampleArgument(SNodeList* src, SNodeList* dst) {
+  // A derived projection can retain the address of this cell's pNode.
+  SListCell* cell = src->pHead->pNext;
+  src->pHead->pNext = cell->pNext;
+  if (cell->pNext) {
+    cell->pNext->pPrev = src->pHead;
+  } else {
+    src->pTail = src->pHead;
+  }
+  --src->length;
+  cell->pPrev = dst->pTail;
+  cell->pNext = NULL;
+  dst->pTail->pNext = cell;
+  dst->pTail = cell;
+  ++dst->length;
+}
+
+static EDealRes combineSampleSelectors(SNode** node, void* context) {
+  SSampleRewrite* rewrite = context;
+  if (nodeType(*node) != QUERY_NODE_FUNCTION) return DEAL_RES_CONTINUE;
+  SFunctionNode* func = (SFunctionNode*)*node;
+  if (!fmIsSampleM4(func)) return DEAL_RES_CONTINUE;
+  if (!rewrite->master) {
+    rewrite->master = func;
+    return DEAL_RES_IGNORE_CHILD;
+  }
+
+  SNodeList* args = rewrite->master->pParameterList;
+  SNode* value = NULL;
+  int32_t code = nodesCloneNode(nodesListGetNode(func->pParameterList, 0),
+                                &value);
+  func->sampleParamIdx = LIST_LENGTH(args);
+  if (!code) code = nodesListStrictAppend(args, value);
+  SNodeList* src = func->pParameterList;
+  if (!code) {
+    moveSampleArgument(src, args);
+    moveSampleArgument(src, args);
+    tstrncpy(func->functionName, "_select_value", TSDB_FUNC_NAME_LEN);
+    code = getFuncInfo(rewrite->translate, func);
+    ++rewrite->combined;
+  }
+  rewrite->translate->errCode = code;
+  return code ? DEAL_RES_ERROR : DEAL_RES_IGNORE_CHILD;
+}
+
 static int32_t resetSelectFuncNumWithoutDup(SSelectStmt* pSelect) {
   if (pSelect->selectFuncNum <= 1) return TSDB_CODE_SUCCESS;
   pSelect->selectFuncNum = 0;
@@ -10418,7 +10507,11 @@ static int32_t resetSelectFuncNumWithoutDup(SSelectStmt* pSelect) {
   }
   SNode* pNode = NULL;
   FOREACH(pNode, pNodeList) {
-    pSelect->selectFuncNum = calcSelectFuncNum((SFunctionNode*)pNode, pSelect->selectFuncNum);
+    SFunctionNode* func = (SFunctionNode*)pNode;
+    if (!pSelect->hasSampleSelectors ||
+        func->funcType != FUNCTION_TYPE_SELECT_VALUE) {
+      pSelect->selectFuncNum = calcSelectFuncNum(func, pSelect->selectFuncNum);
+    }
   }
   nodesDestroyList(pNodeList);
   return TSDB_CODE_SUCCESS;
@@ -17104,6 +17197,20 @@ static void setMaskFlagOnProjCol(SSelectStmt* pSelect, uint64_t tableId, col_id_
   FOREACH(pNode, pSelect->pProjectionList) { nodesWalkExpr(pNode, setMaskFlagWalker, &cxt); }
 }
 
+static int32_t getTableSelectAuth(SParseContext* ctx, const SName* table,
+                                  SUserAuthRes* auth) {
+  SRequestConnInfo conn = {.pTrans = ctx->pTransporter,
+                           .requestId = ctx->requestId,
+                           .requestObjRefId = ctx->requestRid,
+                           .mgmtEps = ctx->mgmtEpSet};
+  SUserAuthInfo info = {.userId = ctx->userId,
+                        .privType = PRIV_TBL_SELECT,
+                        .objType = PRIV_OBJ_TBL,
+                        .tbName = *table};
+  tstrncpy(info.user, ctx->pUser, sizeof(info.user));
+  return catalogChkAuth(ctx->pCatalog, &conn, &info, auth);
+}
+
 int32_t translateCheckPrivCols(STranslateContext* pCxt, SSelectStmt* pSelect) {
   if (pCxt->pParseCxt->hasPrivCols == 0) {
     return TSDB_CODE_SUCCESS;
@@ -17112,7 +17219,6 @@ int32_t translateCheckPrivCols(STranslateContext* pCxt, SSelectStmt* pSelect) {
   int32_t        code = 0, lino = 0;
   SParseContext* pParseCxt = pCxt->pParseCxt;
   SSHashObj*     pTblColHash = NULL;
-  SCatalog*      pCatalog = pParseCxt->pCatalog;
   SNodeList*     pRetrievedCols = NULL;
   STableCols*    tblCol = NULL;
   int32_t        nProjCols = LIST_LENGTH(pSelect->pProjectionList);
@@ -17177,22 +17283,14 @@ int32_t translateCheckPrivCols(STranslateContext* pCxt, SSelectStmt* pSelect) {
     }
   }
 
-  SRequestConnInfo conn = {.pTrans = pParseCxt->pTransporter,
-                           .requestId = pParseCxt->requestId,
-                           .requestObjRefId = pParseCxt->requestRid,
-                           .mgmtEps = pParseCxt->mgmtEpSet};
-
   int32_t iter = 0;
   tblCol = NULL;
-  SUserAuthInfo authInfo = {.userId = pParseCxt->userId, .privType = PRIV_TBL_SELECT, .objType = PRIV_OBJ_TBL};
-  (void)snprintf(authInfo.user, TSDB_USER_LEN, "%s", pParseCxt->pUser);
   while ((tblCol = tSimpleHashIterate(pTblColHash, tblCol, &iter))) {
     taosArraySort(tblCol->cols, colIdNameKVComp);
     taosArrayRemoveDuplicate(tblCol->cols, colIdNameKVComp, NULL);
 
     SUserAuthRes authRes = {0};
-    memcpy(&authInfo.tbName, &tblCol->tbName, sizeof(SName));
-    TAOS_CHECK_EXIT(catalogChkAuth(pCatalog, &conn, &authInfo, &authRes));
+    TAOS_CHECK_EXIT(getTableSelectAuth(pParseCxt, &tblCol->tbName, &authRes));
     if (authRes.pCols) {
       int32_t j = 0;
       int32_t nPrivCols = taosArrayGetSize(authRes.pCols), nCols = taosArrayGetSize(tblCol->cols);
@@ -17705,6 +17803,16 @@ static int32_t translateSelectList(STranslateContext* pCxt, SSelectStmt* pSelect
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = translateProjectionList(pCxt, pSelect);
+  }
+  if (!code && pSelect->hasSampleSelectors && pSelect->selectFuncNum > 1) {
+    SSampleRewrite rewrite = {.translate = pCxt};
+    nodesRewriteExprs(pSelect->pProjectionList, combineSampleSelectors,
+                      &rewrite);
+    code = pCxt->errCode;
+    if (!code && rewrite.combined) {
+      pSelect->hasSelectValFunc = true;
+      pSelect->selectFuncNum -= rewrite.combined;
+    }
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = checkExternalWindowFillQueryType(pCxt, pSelect);
@@ -20893,49 +21001,87 @@ static int32_t checkLimit(STranslateContext* pCxt, SSelectStmt* pSelect) {
   return code;
 }
 
-static int32_t createPrimaryKeyColByTable(STranslateContext* pCxt, STableNode* pTable, SNode** pPrimaryKey) {
-  SColumnNode* pCol = NULL;
-  int32_t      code = nodesMakeNode(QUERY_NODE_COLUMN, (SNode**)&pCol);
-  if (TSDB_CODE_SUCCESS != code) {
+static int32_t bindPrimaryTs(STranslateContext* ctx, STableNode* table,
+                             bool requirePrimaryTs, SFunctionNode* func,
+                             bool* bound) {
+  SColumnNode* col = NULL;
+  PAR_ERR_RET(nodesMakeNode(QUERY_NODE_COLUMN, (SNode**)&col));
+  col->colId = PRIMARYKEY_TIMESTAMP_COL_ID;
+  tstrncpy(col->colName, ROWTS_PSEUDO_COLUMN_NAME, sizeof(col->colName));
+  if (!requirePrimaryTs) {
+    table = implicitColumnTable(ctx, col, table, true);
+  } else {
+    // Rowset sources expose the timestamp under its declared name.
+    SNodeList* defs = NULL;
+    int32_t slot = 0;
+    if (nodeType(table) == QUERY_NODE_TEXT_TABLE) {
+      STextTableNode* text = (STextTableNode*)table;
+      if (text->hasPrimaryTs) defs = text->pColDefs;
+      slot = text->primaryTsSlot;
+    } else if (nodeType(table) == QUERY_NODE_FILE_TABLE) {
+      SFileTableNode* file = (SFileTableNode*)table;
+      if (file->hasPrimaryTs) defs = file->pColDefs;
+      slot = file->primaryTsSlot;
+    }
+    if (defs) {
+      SColumnDefNode* def = (SColumnDefNode*)nodesListGetNode(defs, slot);
+      if (def) tstrncpy(col->colName, def->colName, sizeof(col->colName));
+    }
+  }
+  // A subquery projection retains this slot for later expression rewrites.
+  PAR_ERR_RET(nodesListMakeStrictAppend(&func->pParameterList, (SNode*)col));
+  SListCell* cell = func->pParameterList->pTail;
+  bool found = false;
+  int32_t code = findAndSetColumnByTable(ctx, (SColumnNode**)&cell->pNode,
+                                         table, &found, requirePrimaryTs);
+  col = (SColumnNode*)cell->pNode;
+  bool valid = !requirePrimaryTs ||
+               (nodeType(col) == QUERY_NODE_COLUMN && col->isPrimTs &&
+                col->node.resType.type == TSDB_DATA_TYPE_TIMESTAMP);
+  if (code || !found || !valid) {
+    (void)nodesListErase(func->pParameterList, cell);
+    if (!requirePrimaryTs || code == TSDB_CODE_PAR_INVALID_COLUMN) {
+      return TSDB_CODE_SUCCESS;
+    }
     return code;
   }
-  pCol->colId = PRIMARYKEY_TIMESTAMP_COL_ID;
-  tstrncpy(pCol->colName, ROWTS_PSEUDO_COLUMN_NAME, TSDB_COL_NAME_LEN);
-  bool found = false;
-  code = findAndSetColumn(pCxt, &pCol, pTable, &found, true);
-  if (TSDB_CODE_SUCCESS != code || !found) {
-    return generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_VALID_PRIM_TS_REQUIRED);
-  }
-  *pPrimaryKey = (SNode*)pCol;
+  *bound = true;
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t tranCreatePrimaryKeyCol(STranslateContext* pCxt, const char* tableAlias, SNode** pPrimaryKey) {
-  STableNode* pTable = NULL;
-  int32_t     code = findTable(pCxt, tableAlias, &pTable);
-  if (TSDB_CODE_SUCCESS == code) {
-    code = createPrimaryKeyColByTable(pCxt, pTable, pPrimaryKey);
+static int32_t bindJoinSampleTs(STranslateContext* ctx, SNode* input,
+                                SFunctionNode* func, bool* bound) {
+  if (nodeType(input) != QUERY_NODE_JOIN_TABLE) {
+    return bindPrimaryTs(ctx, (STableNode*)input, true, func, bound);
   }
-  return code;
+  SJoinTableNode* join = (SJoinTableNode*)input;
+  if (joinKeepsInputTs(join, true)) {
+    PAR_ERR_RET(bindJoinSampleTs(ctx, join->pLeft, func, bound));
+    if (*bound) return TSDB_CODE_SUCCESS;
+  }
+  if (joinKeepsInputTs(join, false)) {
+    return bindJoinSampleTs(ctx, join->pRight, func, bound);
+  }
+  return TSDB_CODE_SUCCESS;
 }
 
-static EDealRes collectTableAlias(SNode* pNode, void* pContext) {
+typedef struct {
+  const char* alias;
+  bool multipleTables;
+} SImplicitTsSource;
+
+static EDealRes collectImplicitTsSource(SNode* pNode, void* pContext) {
   if (QUERY_NODE_COLUMN != nodeType(pNode)) {
     return DEAL_RES_CONTINUE;
   }
 
-  SColumnNode* pCol = (SColumnNode*)pNode;
-  if (NULL == *(void**)pContext) {
-    SSHashObj* pHash = tSimpleHashInit(3, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY));
-    if (NULL == pHash) {
-      return DEAL_RES_ERROR;
-    }
-    *(SSHashObj**)pContext = pHash;
-  }
-
-  if (TSDB_CODE_SUCCESS != tSimpleHashPut(*(SSHashObj**)pContext, pCol->tableAlias, strlen(pCol->tableAlias),
-                                          pCol->tableAlias, sizeof(pCol->tableAlias))) {
-    return DEAL_RES_ERROR;
+  SImplicitTsSource* pSource = pContext;
+  const char* alias = ((const SColumnNode*)pNode)->tableAlias;
+  if (!pSource->alias) {
+    pSource->alias = alias;
+  } else if (strcmp(pSource->alias, alias) != 0) {
+    pSource->multipleTables = true;
+    return DEAL_RES_END;
   }
 
   return DEAL_RES_CONTINUE;
@@ -20943,6 +21089,8 @@ static EDealRes collectTableAlias(SNode* pNode, void* pContext) {
 
 static EDealRes appendTsForImplicitTsFuncImpl(SNode* pNode, void* pContext) {
   STranslateContext* pCxt = pContext;
+  if (pCxt->errCode != TSDB_CODE_SUCCESS) return DEAL_RES_ERROR;
+
   if (isImplicitTsFunc(pNode)) {
     SFunctionNode* pFunc = (SFunctionNode*)pNode;
     if (!isSelectStmt(pCxt->pCurrStmt)) {
@@ -20964,20 +21112,33 @@ static EDealRes appendTsForImplicitTsFuncImpl(SNode* pNode, void* pContext) {
         }
     */
 
-    SNode*     pPrimaryKey = NULL;
-    SSHashObj* pTableAlias = NULL;
-    nodesWalkExprs(pFunc->pParameterList, collectTableAlias, &pTableAlias);
-    if (NULL == pTableAlias) {
-      pCxt->errCode = tranCreatePrimaryKeyCol(pCxt, NULL, &pPrimaryKey);
+    SImplicitTsSource source = {0};
+    bool requirePrimaryTs = fmIsSampleM4(pFunc);
+    nodesWalkExprs(pFunc->pParameterList, collectImplicitTsSource, &source);
+    SNode* from = ((SSelectStmt*)pCxt->pCurrStmt)->pFromTable;
+    bool sampleJoin = requirePrimaryTs && from &&
+                      nodeType(from) == QUERY_NODE_JOIN_TABLE;
+    if (source.multipleTables && !sampleJoin) {
+      pCxt->errCode = generateSyntaxErrMsg(&pCxt->msgBuf,
+                                          TSDB_CODE_PAR_INVALID_TIMELINE_FUNC);
+      return DEAL_RES_ERROR;
+    }
+    bool bound = false;
+    if (sampleJoin && (source.multipleTables || !source.alias ||
+                       !joinPreservesTablePrimaryTs(from, source.alias))) {
+      pCxt->errCode = bindJoinSampleTs(pCxt, from, pFunc, &bound);
     } else {
-      if (tSimpleHashGetSize(pTableAlias) > 1) {
-        return generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_TIMELINE_FUNC);
+      STableNode* table = NULL;
+      pCxt->errCode = findTable(pCxt, source.alias, &table);
+      if (!pCxt->errCode) {
+        pCxt->errCode = bindPrimaryTs(pCxt, table, requirePrimaryTs, pFunc,
+                                      &bound);
       }
-      char*   tableAlias = NULL;
-      int32_t iter = 0;
-      tableAlias = tSimpleHashIterate(pTableAlias, tableAlias, &iter);
-      pCxt->errCode = tranCreatePrimaryKeyCol(pCxt, tableAlias, &pPrimaryKey);
-      tSimpleHashCleanup(pTableAlias);
+    }
+    if (pCxt->errCode == TSDB_CODE_SUCCESS && !bound) {
+      pCxt->errCode =
+          generateSyntaxErrMsg(&pCxt->msgBuf,
+                               TSDB_CODE_PAR_VALID_PRIM_TS_REQUIRED);
     }
     // When no primary timestamp is available, supported functions fall back to
     // processing rows in the upstream input order without timestamp comparison.
@@ -20988,10 +21149,7 @@ static EDealRes appendTsForImplicitTsFuncImpl(SNode* pNode, void* pContext) {
       }
       return DEAL_RES_ERROR;
     }
-    if (TSDB_CODE_SUCCESS == pCxt->errCode) {
-      pCxt->errCode = nodesListMakeStrictAppend(&pFunc->pParameterList, pPrimaryKey);
-    }
-    return TSDB_CODE_SUCCESS == pCxt->errCode ? DEAL_RES_IGNORE_CHILD : DEAL_RES_ERROR;
+    return DEAL_RES_IGNORE_CHILD;
   }
   return DEAL_RES_CONTINUE;
 }
@@ -21018,6 +21176,7 @@ static int32_t createPkColByTable(STranslateContext* pCxt, SRealTableNode* pTabl
   return code;
 
 _return:
+  nodesDestroyNode((SNode*)pCol);
   parserError("%s failed to create PK column for table %s", __func__, pTable->table.tableName);
   return code;
 }
@@ -21036,8 +21195,110 @@ static bool hasPkCol(SNode* pNode) {
   return hasPk;
 }
 
+#ifdef TD_ENTERPRISE
+static int32_t samplePkReadable(SParseContext* ctx, SRealTableNode* table,
+                                bool* readable) {
+  SName name = {0};
+  toName(ctx->acctId, table->table.dbName, table->table.tableName, &name);
+  SUserAuthRes auth = {0};
+  int32_t code = getTableSelectAuth(ctx, &name, &auth);
+  *readable = auth.pass[AUTH_RES_BASIC] && auth.pCols == NULL;
+  if (!code && auth.pass[AUTH_RES_BASIC] && auth.pCols) {
+    for (int32_t i = 0; i < taosArrayGetSize(auth.pCols); ++i) {
+      const SColNameFlag* grant = taosArrayGet(auth.pCols, i);
+      if (grant->colId == table->pMeta->schema[1].colId) {
+        *readable = !IS_MASK_ON(grant);
+        break;
+      }
+    }
+  }
+  taosArrayDestroy(auth.pCols);
+  for (int32_t i = 0; i < AUTH_RES_MAX_VALUE; ++i) {
+    nodesDestroyNode(auth.pCond[i]);
+  }
+  return code;
+}
+#endif
+
+static int32_t appendSamplePk(STranslateContext* ctx, SFunctionNode* func) {
+  SNodeList* args = func->pParameterList;
+  const SNode* tail = args && args->pTail ? args->pTail->pNode : NULL;
+  const SColumnNode* ts = tail && nodeType(tail) == QUERY_NODE_COLUMN
+                             ? (const SColumnNode*)tail
+                             : NULL;
+  if (!ts || !ts->isPrimTs ||
+      ts->node.resType.type != TSDB_DATA_TYPE_TIMESTAMP) {
+    return generateSyntaxErrMsg(&ctx->msgBuf,
+                                TSDB_CODE_PAR_VALID_PRIM_TS_REQUIRED);
+  }
+  STableNode* table = NULL;
+  const char* alias = ts->tableAlias[0] ? ts->tableAlias : NULL;
+  int32_t code = findTable(ctx, alias, &table);
+  if (code != TSDB_CODE_SUCCESS) return code;
+
+  SNode* key = NULL;
+  if (nodeType(table) == QUERY_NODE_REAL_TABLE) {
+    SRealTableNode* real = (SRealTableNode*)table;
+    if (!hasPkInTable(real->pMeta) || (real->pAlignCols && !real->outputRaw)) {
+      return TSDB_CODE_SUCCESS;
+    }
+#ifdef TD_ENTERPRISE
+    if (ctx->pParseCxt->hasPrivCols) {
+      bool readable = false;
+      PAR_ERR_RET(samplePkReadable(ctx->pParseCxt, real, &readable));
+      if (!readable) return TSDB_CODE_SUCCESS;
+    }
+#endif
+    code = createPkColByTable(ctx, real, &key);
+  } else if (nodeType(table) == QUERY_NODE_TEMP_TABLE) {
+    STempTableNode* temp = (STempTableNode*)table;
+    if (nodeType(temp->pSubquery) != QUERY_NODE_SELECT_STMT) {
+      return TSDB_CODE_SUCCESS;
+    }
+    SSelectStmt* query = (SSelectStmt*)temp->pSubquery;
+    if (query->pFromTable == NULL ||
+        nodeType(query->pFromTable) != QUERY_NODE_REAL_TABLE) {
+      return TSDB_CODE_SUCCESS;
+    }
+    SNode* node = NULL;
+    FOREACH(node, query->pProjectionList) {
+      if (nodeType(node) != QUERY_NODE_COLUMN ||
+          !((SColumnNode*)node)->isPk) continue;
+      SColumnNode* col = NULL;
+      code = nodesMakeNode(QUERY_NODE_COLUMN, (SNode**)&col);
+      if (code != TSDB_CODE_SUCCESS) return code;
+      code = nodesListStrictAppend(func->pParameterList, (SNode*)col);
+      if (code != TSDB_CODE_SUCCESS) return code;
+      SListCell* tail = func->pParameterList->pTail;
+      code = setColumnInfoByExpr(temp, (SExprNode*)node,
+                                 (SColumnNode**)&tail->pNode, false);
+      if (code != TSDB_CODE_SUCCESS) return code;
+      key = (SNode*)col;
+      break;
+    }
+  }
+  if (code != TSDB_CODE_SUCCESS || !key) return code;
+
+  int32_t bytes = ((SColumnNode*)key)->node.resType.bytes;
+  if (func->pParameterList->pTail->pNode != key) {
+    code = nodesListStrictAppend(func->pParameterList, key);
+  }
+  if (code == TSDB_CODE_SUCCESS) {
+    func->hasPk = true;
+    func->pkBytes = bytes;
+  }
+  return code;
+}
+
 static EDealRes appendPkForPkFuncImpl(SNode* pNode, void* pContext) {
   STranslateContext* pCxt = pContext;
+  if (pCxt->errCode != TSDB_CODE_SUCCESS) return DEAL_RES_ERROR;
+
+  if (nodeType(pNode) == QUERY_NODE_FUNCTION &&
+      fmIsSampleM4((SFunctionNode*)pNode)) {
+    pCxt->errCode = appendSamplePk(pCxt, (SFunctionNode*)pNode);
+    return pCxt->errCode ? DEAL_RES_ERROR : DEAL_RES_IGNORE_CHILD;
+  }
   STableNode*        pTable = NULL;
   int32_t            code = findTable(pCxt, NULL, &pTable);
   if (TSDB_CODE_SUCCESS == code && QUERY_NODE_REAL_TABLE == nodeType(pTable) && isPkFunc(pNode) && hasPkCol(pNode)) {
@@ -21170,6 +21431,16 @@ static bool isDegradedTimelineOrder(SNodeList* pProjectionList, SNode* pOrder) {
 
 static void resetResultTimeline(STranslateContext* pCxt, SSelectStmt* pSelect) {
   if (NULL == pSelect->pOrderByList) {
+    if (pSelect->pWindow && pSelect->hasSampleSelectors) {
+      SNode* pExpr = NULL;
+      FOREACH(pExpr, pSelect->pProjectionList) {
+        // Only window boundaries retain their order across selected rows.
+        if (isPrimaryKeyImpl(pExpr) && nodesExprHasColumn(pExpr)) {
+          pSelect->timeLineResMode = TIME_LINE_NONE;
+          return;
+        }
+      }
+    }
     if (inStreamCalcClause(pCxt)) {
       SNode* pNode = nodesListGetNode(pSelect->pProjectionList, 0);
       if (pNode && QUERY_NODE_FUNCTION == nodeType(pNode) && fmIsPlaceHolderFunc(((SFunctionNode*)pNode)->funcId) &&
@@ -21228,6 +21499,10 @@ static int32_t translateSelectWithoutFrom(STranslateContext* pCxt, SSelectStmt* 
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = translateSelectList(pCxt, pSelect);
+  }
+  if (code == TSDB_CODE_SUCCESS && pSelect->hasSampleSelectors) {
+    return generateSyntaxErrMsg(&pCxt->msgBuf,
+                                TSDB_CODE_PAR_VALID_PRIM_TS_REQUIRED);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = checkHavingGroupBy(pCxt, pSelect);
@@ -22516,10 +22791,13 @@ static int32_t translateSetOperProject(STranslateContext* pCxt,
     pBaseExpr = (SExprNode*)nodesListGetNode(pBaseProjections, index);
     pBaseExpr->resType = targetType;
     bool allPrimaryTs = isPrimaryKeyImpl((SNode*)pBaseExpr);
+    bool allRawPrimaryTs = isRawPrimaryKeyOrderExpr((SNode*)pBaseExpr);
     for (int32_t operand = 1; operand < setOperatorChildCount(pSetOperator); ++operand) {
       SNodeList* pProjections = getProjectList(setOperatorChildAt(pSetOperator, operand));
       SExprNode* pExpr = (SExprNode*)nodesListGetNode(pProjections, index);
       allPrimaryTs = allPrimaryTs && isPrimaryKeyImpl((SNode*)pExpr);
+      allRawPrimaryTs =
+          allRawPrimaryTs && isRawPrimaryKeyOrderExpr((SNode*)pExpr);
       tstrncpy(pExpr->aliasName, pBaseExpr->aliasName, TSDB_COL_NAME_LEN);
       if (!isPrimaryKeyImpl((SNode*)pExpr)) {
         if ('\0' != pBaseExpr->userAlias[0]) {
@@ -22540,6 +22818,7 @@ static int32_t translateSetOperProject(STranslateContext* pCxt,
       SColumnNode* pCol = (SColumnNode*)pProj;
       pCol->colId = PRIMARYKEY_TIMESTAMP_COL_ID;
       pCol->isPrimTs = true;
+      pCol->isDerivedPrimaryTs = !allRawPrimaryTs;
     }
   }
   if (precision >= 0) pSetOperator->precision = precision;

@@ -2624,9 +2624,59 @@ pseudo_column(A) ::= TIDLESTART(B).                                             
 pseudo_column(A) ::= TIDLEEND(B).                                                 { A = createRawExprNode(pCxt, &B, createFunctionNode(pCxt, &B, NULL)); }
 
 function_expression(A) ::= function_name(B) NK_LP expression_list(C) NK_RP(D).                        { A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C)); }
-function_expression(A) ::= function_name(B) NK_LP NK_RP(C).                                           { A = createRawExprNodeExt(pCxt, &B, &C, createFunctionNode(pCxt, &B, NULL)); }
-function_expression(A) ::= function_name(B) NK_LP NK_ID(C) FROM expr_or_subquery(D) NK_RP(E).      { A = createRawExprNodeExt(pCxt, &B, &E, createFunctionNode(pCxt, &B, addNodeToList(pCxt, createNodeList(pCxt, createIdentifierValueNode(pCxt, &C)), releaseRawExprNode(pCxt, D)))); }
-function_expression(A) ::= function_name(B) NK_LP DISTINCT expression_list(C) NK_RP(D).              { A = createRawExprNodeExt(pCxt, &B, &D, createDistinctFunctionNode(pCxt, &B, C)); }
+function_expression(A) ::=
+  function_name(B) SAMPLE_M4_LP sample_args(C) NK_RP(D). {
+  A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C));
+}
+%type sample_pair { SNodeList* }
+%destructor sample_pair { nodesDestroyList($$); }
+sample_pair(A) ::= expr_or_subquery(B) NK_COMMA expr_or_subquery(C). {
+  A = createNodeList(pCxt, releaseRawExprNode(pCxt, B));
+  A = addNodeToList(pCxt, A, releaseRawExprNode(pCxt, C));
+}
+%type sample_args { SNodeList* }
+%destructor sample_args { nodesDestroyList($$); }
+sample_args(A) ::= expr_or_subquery(B). {
+  A = createNodeList(pCxt, releaseRawExprNode(pCxt, B));
+}
+sample_args(A) ::= sample_pair(B). { A = B; }
+sample_args(A) ::= sample_pair(B) NK_COMMA boolean_value_expression(C). {
+  A = addNodeToList(pCxt, B, releaseRawExprNode(pCxt, C));
+}
+sample_args(A) ::= sample_scalar_tail(B). { A = B; }
+%type sample_scalar_tail { SNodeList* }
+%destructor sample_scalar_tail { nodesDestroyList($$); }
+sample_scalar_tail(A) ::= sample_pair(B) NK_COMMA expr_or_subquery(C). {
+  A = addNodeToList(pCxt, B, releaseRawExprNode(pCxt, C));
+}
+sample_scalar_tail(A) ::= sample_scalar_tail(B) NK_COMMA expr_or_subquery(C). {
+  A = addNodeToList(pCxt, B, releaseRawExprNode(pCxt, C));
+}
+
+%type function_open { SToken }
+%destructor function_open { }
+function_open(A) ::= function_name(B) NK_LP. { A = B; }
+function_open(A) ::= function_name(B) SAMPLE_M4_LP. { A = B; }
+function_expression(A) ::= function_open(B) NK_RP(C). {
+  A = createRawExprNodeExt(pCxt, &B, &C, createFunctionNode(pCxt, &B, NULL));
+}
+function_expression(A) ::= function_open(B) DISTINCT expression_list(C)
+                           NK_RP(D). {
+  A = createRawExprNodeExt(pCxt, &B, &D,
+                           createDistinctFunctionNode(pCxt, &B, C));
+}
+
+%type function_from_args { SNodeList* }
+%destructor function_from_args { nodesDestroyList($$); }
+function_from_args(A) ::= NK_ID(B) FROM expr_or_subquery(C). {
+  A = createNodeList(pCxt, createIdentifierValueNode(pCxt, &B));
+  A = addNodeToList(pCxt, A, releaseRawExprNode(pCxt, C));
+}
+function_expression(A) ::= function_name(B) NK_LP function_from_args(C)
+                           NK_RP(D). {
+  A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C));
+}
+sample_args(A) ::= function_from_args(B). { A = B; }
 function_expression(A) ::= star_func(B) NK_LP star_func_para_list(C) NK_RP(D).                        { A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C)); }
 function_expression(A) ::= star_func(B) NK_LP DISTINCT star_func_para_list(C) NK_RP(D).               { A = createRawExprNodeExt(pCxt, &B, &D, createDistinctFunctionNode(pCxt, &B, C)); }
 function_expression(A) ::= cols_func(B) NK_LP cols_func_para_list(C) NK_RP(D).                        { A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C)); }
@@ -3683,3 +3733,5 @@ series_tag_list(A) ::= series_tag_list(B) NK_COMMA series_tag_assign(C).        
 %type series_tag_assign                                                              { SNode* }
 %destructor series_tag_assign                                                        { nodesDestroyNode($$); }
 series_tag_assign(A) ::= NK_ID(B) NK_EQ NK_STRING(C).                                { A = createSeriesTagOperatorNode(pCxt, &B, &C); }
+
+%fallback NK_LP SAMPLE_M4_LP.

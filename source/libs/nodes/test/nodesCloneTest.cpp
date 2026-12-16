@@ -1544,6 +1544,18 @@ TEST_F(NodesCloneTest, selectStmtKeepsParseTimeDefaults) {
   run(srcNode.get());
 }
 
+TEST_F(NodesCloneTest, selectStmtKeepsSampleSelectors) {
+  registerCheckFunc([](const SNode* pSrc, const SNode* pDst) {
+    EXPECT_TRUE(((const SSelectStmt*)pDst)->hasSampleSelectors);
+  });
+
+  SNode* pSelect = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_SELECT_STMT, &pSelect));
+  std::unique_ptr<SNode, void (*)(SNode*)> source(pSelect, nodesDestroyNode);
+  ((SSelectStmt*)pSelect)->hasSampleSelectors = true;
+  run(source.get());
+}
+
 TEST_F(NodesCloneTest, logicSubplan) {
   registerCheckFunc([](const SNode* pSrc, const SNode* pDst) {
     ASSERT_EQ(nodeType(pSrc), nodeType(pDst));

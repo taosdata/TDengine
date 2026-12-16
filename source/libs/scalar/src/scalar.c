@@ -1938,7 +1938,9 @@ int32_t sclExecFunction(SFunctionNode *node, SScalarCtx *ctx, SScalarParam *outp
       pInputTypes[paramIndex] = (int8_t)inputType;
     }
     if (code == TSDB_CODE_SUCCESS) {
-      code = fmValidateFuncInputTypes(node->funcId, pInputTypes, paramNum);
+      int32_t typeCount = paramNum;
+      if (fmIsSampleM4(node) && node->hasPk) --typeCount;
+      code = fmValidateFuncInputTypes(node->funcId, pInputTypes, typeCount);
     }
     taosMemoryFree(pInputTypes);
     if (code != TSDB_CODE_SUCCESS) {

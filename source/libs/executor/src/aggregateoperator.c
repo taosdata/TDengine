@@ -895,6 +895,10 @@ int32_t addNewResultRowBuf(SResultRow* pWindowRes, SDiskbasedBuf* pResultBuf, ui
     return 0;
   }
 
+  int32_t pageSize = getBufPageSize(pResultBuf);
+  if (!resultRowFitsPage(sizeof(SFilePage), size, pageSize)) {
+    return TSDB_CODE_QRY_NOT_ENOUGH_BUFFER;
+  }
   SFilePage* pData = NULL;
 
   // in the first scan, new space needed for results
@@ -918,7 +922,7 @@ int32_t addNewResultRowBuf(SResultRow* pWindowRes, SDiskbasedBuf* pResultBuf, ui
 
     pageId = getPageId(pi);
 
-    if (pData->num + size > getBufPageSize(pResultBuf)) {
+    if (!resultRowFitsPage(pData->num, size, pageSize)) {
       // release current page first, and prepare the next one
       releaseBufPageInfo(pResultBuf, pi);
 
@@ -952,7 +956,8 @@ int32_t doInitAggInfoSup(SAggSupporter* pAggSup, SqlFunctionCtx* pCtx, int32_t n
   //  _hash_fn_t hashFn = taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY);
 
   pAggSup->currentPageId = -1;
-  pAggSup->resultRowSize = getResultRowSize(pCtx, numOfOutput);
+  code = getResultRowLayout(pCtx, numOfOutput, NULL, &pAggSup->resultRowSize);
+  if (code != TSDB_CODE_SUCCESS) return code;
   pAggSup->keyBuf = taosMemoryCalloc(1, keyBufSize + POINTER_BYTES + sizeof(int64_t));
   pAggSup->pResultRowHashTable = tSimpleHashInit(100, taosFastHash);
 

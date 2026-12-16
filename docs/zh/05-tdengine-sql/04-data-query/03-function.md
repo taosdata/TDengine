@@ -42,7 +42,7 @@ toc_max_heading_level: 4
 管道属性可出现在聚合和集合两类函数中：
 
 - **管道聚合函数**（N→1）：`FIRST`、`LAST`、`LAST_ROW`、`MAX`、`MIN`、`MODE`
-- **管道集合函数**（N→M）：`LAG`、`LEAD`、`FILL_FORWARD`、`CSUM`、`MAVG`、`STATECOUNT`、`STATEDURATION`、`DIFF`、`DERIVATIVE`、`TOP`、`BOTTOM`、`SAMPLE`、`TAIL`、`UNIQUE`、`COLS`
+- **管道集合函数**（N→M）：`LAG`、`LEAD`、`FILL_FORWARD`、`CSUM`、`MAVG`、`STATECOUNT`、`STATEDURATION`、`DIFF`、`DERIVATIVE`、`TOP`、`BOTTOM`、`SAMPLE`、`SAMPLE_M4`、`TAIL`、`UNIQUE`、`COLS`
 
 #### 核心特点
 
@@ -53,7 +53,7 @@ toc_max_heading_level: 4
 | 模式 | 描述 | 代表函数 |
 |------|------|---------|
 | **逐行变换型** | 按顺序逐行扫描输入，每行经函数计算后产生对应输出行；计算可依赖上下文（相邻行、累积状态、滑动窗口等），但输出行与输入行保持位置对应 | `LAG`、`LEAD`、`FILL_FORWARD`、`CSUM`、`MAVG`、`STATECOUNT`、`STATEDURATION`、`DIFF`、`DERIVATIVE` |
-| **子集选取型** | 从全量输入中按排序、随机、位置等条件挑选若干原始行输出；选出的每行仍是完整原始行，时间戳和列值均未改变 | `FIRST`、`LAST`、`LAST_ROW`、`MAX`、`MIN`、`MODE`、`TOP`、`BOTTOM`、`SAMPLE`、`TAIL`、`UNIQUE` |
+| **子集选取型** | 从全量输入中按排序、随机、位置等条件挑选若干原始行输出；选出的每行仍是完整原始行，时间戳和列值均未改变 | `FIRST`、`LAST`、`LAST_ROW`、`MAX`、`MIN`、`MODE`、`TOP`、`BOTTOM`、`SAMPLE`、`SAMPLE_M4`、`TAIL`、`UNIQUE` |
 
 #### 与其他函数共存时的运算顺序
 
@@ -130,7 +130,7 @@ FROM meters;
 
 ### 标量与管道函数共存时的唯一性约束
 
-存在管道函数的同时，如果 SELECT 子句中同时存在标量表达式时，从输入中 **选取特定子集** 的管道函数（FIRST、LAST、LAST_ROW、MAX、MIN、MODE、TOP、BOTTOM、SAMPLE、TAIL、UNIQUE）至多只能有 **一个**；对输入行进行 **逐行变换** 的管道集合函数（LAG、LEAD、FILL_FORWARD、CSUM、MAVG、STATECOUNT、STATEDURATION、DIFF、DERIVATIVE）不受此约束，但多个集合函数共存仍需满足输出行数相等要求。
+存在管道函数的同时，如果 SELECT 子句中同时存在标量表达式时，从输入中 **选取特定子集** 的管道函数（FIRST、LAST、LAST_ROW、MAX、MIN、MODE、TOP、BOTTOM、SAMPLE、SAMPLE_M4、TAIL、UNIQUE）至多只能有 **一个**（例外：多个 `SAMPLE_M4` 调用共享同一组原始行，可以与这些行的标量表达式并列）；对输入行进行 **逐行变换** 的管道集合函数（LAG、LEAD、FILL_FORWARD、CSUM、MAVG、STATECOUNT、STATEDURATION、DIFF、DERIVATIVE）不受此约束，但多个集合函数共存仍需满足输出行数相等要求。
 
 > - 合法：`SELECT abs(voltage), MAX(voltage) FROM meters` — 仅一个子集选取型管道函数，行上下文明确
 > - 非法：`SELECT abs(voltage), MAX(voltage), MIN(current) FROM meters` — 两个子集选取型管道函数，各自锚定不同行，标量行上下文不明确
@@ -4924,7 +4924,8 @@ taos> SELECT yearweek('2021-01-01', 1);
 | 函数 | 类型 | 说明 |
 |------|------|------|
 | FIRST, LAST, LAST_ROW, MAX, MIN, MODE | **聚合函数**（N→1） | 选取并返回特定原始行（含时间戳） |
-| TOP, BOTTOM, SAMPLE, TAIL | **集合函数**（N→K） | 选取并返回 K 条原始行，K 由参数决定 |
+| TOP, BOTTOM, SAMPLE, TAIL | **集合函数**（N→K） | 按目标行数 K 选取原始行 |
+| SAMPLE_M4 | **集合函数**（N→M，不定） | 返回首末值、极值或指定条件选中的原始行 |
 | UNIQUE | **集合函数**（N→M，不定） | 返回所有唯一值行，行数取决于数据 |
 | COLS | **集合函数** | 第一参数必须为选择函数，输出选中行的附加列 |
 
@@ -5234,27 +5235,145 @@ SAMPLE(expr, k)
 
 **函数分类**：管道集合函数。
 
-**功能说明**：获取数据的 k 个采样值。参数 k 的合法输入范围是 1≤ k ≤ 1000。
+**功能说明**：`SAMPLE` 使用蓄水池采样，从每个分组或窗口中随机抽取最多 `k` 个非 NULL 值。要保留首末值和极值，请使用 [SAMPLE_M4](#sample_m4)。
+
+**参数说明**
+
+- `expr`：要采样的列或表达式。
+- `k`：采样数量，取 1 到 1000 之间的整数。非 NULL 值不足 `k` 个时，返回所有非 NULL 值。有输入但所有值均为 NULL 时，返回一行 NULL。
 
 **返回结果类型**：同原始数据类型。
 
-**适用数据类型**：全部类型字段。
+**适用数据类型**：除 BLOB 以外的类型。
 
 **嵌套子查询支持**：适用于内层查询和外层查询。
 
-**适用于**：表和超级表。
+**适用于**：普通表、子表、超级表、虚拟表、视图和联邦查询中的外部表。
 
 **示例**
 
+从电机测温表 `motor_temperature` 中随机抽取 3 条温度非 NULL 的记录，并按采集时间显示。如果只有 1 条或 2 条有效记录，就返回这些记录。
+
 ```sql
-taos> SELECT SAMPLE(current, 3) FROM power.d001;
-           ts            |   sample(current, 3)   |
-====================================================
- 2018-10-03 14:38:05.000 |                 10.200 |
- 2018-10-03 14:38:15.000 |                 10.300 |
- 2018-10-03 14:38:25.000 |                 10.400 |
+taos> SELECT
+        ts,
+        SAMPLE(temperature, 3) AS temp
+      FROM motor_temperature
+      ORDER BY ts;
+           ts            |    temp     |
+========================================
+ 2026-12-01 10:02:00.000 |          24 |
+ 2026-12-01 10:03:00.000 |          15 |
+ 2026-12-01 10:04:00.000 |          22 |
 Query OK, 3 row(s) in set
 ```
+
+每次随机采样的结果可能不同。
+
+### SAMPLE_M4
+
+```sql
+SAMPLE_M4(expr [, selectors [, preserve_when]])
+```
+
+**函数分类**：管道集合函数。
+
+**功能说明**：`SAMPLE_M4` 用于时间序列降采样。默认在每个分组或窗口中选出首个、末个、最小和最大非 NULL 值所在的原始行。例如，`SAMPLE_M4(temperature)` 可以保留首末温度、最低温和最高温。**同一原始行满足多项时只输出一次。**
+
+**参数说明**
+
+- `expr`：要采样的列或表达式。
+- `selectors`：可选，默认为 `'m4'`，等价于 `'first,last,min,max'`。也可从 `first`（时间最早）、`last`（时间最晚）、`min`（值最小）、`max`（值最大）中任选一项或多项，用英文逗号分隔并写在同一对单引号内。`'m4'` 不能与单项指标混写。选择器名称不区分大小写，忽略各项前后的空格、顺序和重复项。空项或未知名称会报错。例如，`SAMPLE_M4(temperature, 'min,max')` 只保留最低温和最高温所在行。并列极值取时间最早的一行。
+- `preserve_when`：接受一个布尔表达式，用于在降采样时额外保留一条满足指定条件的记录，例如一条异常记录。每个分组或窗口中，如果按 `selectors` 选出的行中已有满足条件的记录，就不再补选。否则，从表达式结果为 `TRUE` 的记录中补选主时间戳（`ts`）最小的一条，即使该行的 `expr` 为 NULL 也会保留。此参数可选，使用时必须显式指定 `selectors`，采用默认指标时填 `'m4'`。
+
+**返回结果类型**：同原始数据类型。
+
+**适用数据类型**：支持除 BLOB 类型以外的字段。使用默认选点方式、`min` 或 `max` 时，数据类型必须支持大小比较（不支持 GEOMETRY 和 JSON 类型）。
+
+**适用于**：普通表、子表、超级表、虚拟表、视图和联邦查询中的外部表。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+#### 使用说明
+
+下表列出一台电机的五条测温记录。温度单位为 °C，`quality = 0` 表示读数异常。
+
+| ts    | temperature | quality |
+| ----- | ----------- | ------- |
+| 10:00 | 20          | 1       |
+| 10:01 | 35          | 1       |
+| 10:02 | 24          | 0       |
+| 10:03 | 15          | 1       |
+| 10:04 | 22          | 1       |
+
+未指定 `ORDER BY` 时，`SAMPLE_M4` 不保证结果顺序。以下示例使用 `ORDER BY ts` 按采集时间升序显示结果。
+
+##### 用 M4 保留首末值和极值
+
+```sql
+taos> SELECT
+        ts,
+        SAMPLE_M4(temperature) AS temp
+      FROM motor_temperature
+      ORDER BY ts;
+           ts            |    temp     |
+========================================
+ 2026-12-01 10:00:00.000 |          20 |
+ 2026-12-01 10:01:00.000 |          35 |
+ 2026-12-01 10:03:00.000 |          15 |
+ 2026-12-01 10:04:00.000 |          22 |
+Query OK, 4 row(s) in set
+```
+
+10:00 和 10:04 分别是首点和末点，10:01 的温度最高（35 °C），10:03 的温度最低（15 °C）。仅凭这四行无法判断窗口中是否有异常记录。
+
+##### 降采样时保留异常记录
+
+```sql
+taos> SELECT
+        ts,
+        SAMPLE_M4(temperature, 'm4', quality = 0) AS temp,
+        quality
+      FROM motor_temperature
+      ORDER BY ts;
+           ts            |    temp     |   quality   |
+======================================================
+ 2026-12-01 10:00:00.000 |          20 |           1 |
+ 2026-12-01 10:01:00.000 |          35 |           1 |
+ 2026-12-01 10:02:00.000 |          24 |           0 |
+ 2026-12-01 10:03:00.000 |          15 |           1 |
+ 2026-12-01 10:04:00.000 |          22 |           1 |
+Query OK, 5 row(s) in set
+```
+
+M4 选出的四条记录中没有异常记录。10:02 的记录满足 `quality = 0`，因此 `SAMPLE_M4` 额外保留了这条记录（24 °C），结果从四行增加到五行。
+
+##### 每小时分别降采样
+
+```sql
+taos> SELECT
+        _wstart,
+        ts,
+        SAMPLE_M4(temperature) AS temp
+      FROM motor_temperature
+      INTERVAL(1h)
+      ORDER BY ts;
+         _wstart         |           ts            |    temp     |
+==================================================================
+ 2026-12-01 10:00:00.000 | 2026-12-01 10:00:00.000 |          20 |
+ 2026-12-01 10:00:00.000 | 2026-12-01 10:01:00.000 |          35 |
+ 2026-12-01 10:00:00.000 | 2026-12-01 10:03:00.000 |          15 |
+ 2026-12-01 10:00:00.000 | 2026-12-01 10:04:00.000 |          22 |
+Query OK, 4 row(s) in set
+```
+
+这五条记录都在 10:00 至 11:00 的窗口内，因此四个入选点的 `_wstart` 都是 10:00，`ts` 显示各自的采集时间。下一个小时会重新选点。
+
+##### 主时间戳
+
+`SAMPLE_M4` 需要按时间选点或处理并列值，因此输入须提供有效的主时间戳。如果缺少有效的主时间戳，查询在执行前就会报错（`Valid primary timestamp required`）。此规则同样适用于视图、[外部表](06-federated-query.md#时间戳主键要求)、子查询和连接结果。窗口子查询可用 `_wstart` 作为时间线。
+
+主时间戳相同时，按复合主键的另一列确定先后。`last` 取键值较大的行，`first`、并列极值和按 `preserve_when` 补选的记录取键值较小的行。无法区分时，结果可能随输入顺序变化。
 
 ### TAIL
 

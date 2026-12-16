@@ -236,6 +236,7 @@ static int32_t columnNodeCopy(const SColumnNode* pSrc, SColumnNode* pDst) {
   COPY_SCALAR_FIELD(resIdx);
   COPY_SCALAR_FIELD(hasDep);
   COPY_SCALAR_FIELD(hasRef);
+  COPY_SCALAR_FIELD(isDerivedPrimaryTs);
   COPY_SCALAR_FIELD(flags);
   COPY_SCALAR_FIELD(alignSpanValue);
   COPY_SCALAR_FIELD(alignSpanUnit);
@@ -467,6 +468,7 @@ static int32_t functionNodeCopy(const SFunctionNode* pSrc, SFunctionNode* pDst) 
   COPY_SCALAR_FIELD(hasPk);
   COPY_SCALAR_FIELD(pkBytes);
   COPY_SCALAR_FIELD(hasOriginalFunc);
+  COPY_SCALAR_FIELD(sampleParamIdx);
   COPY_SCALAR_FIELD(ignoreResultRowCount);
   COPY_SCALAR_FIELD(originalFuncId);
   COPY_SCALAR_FIELD(trimType);
@@ -2270,6 +2272,7 @@ static int32_t selectStmtCopy(const SSelectStmt* pSrc, SSelectStmt* pDst) {
   COPY_SCALAR_FIELD(selectFuncNum);
   COPY_SCALAR_FIELD(returnRows);
   COPY_SCALAR_FIELD(multiRowsFuncKParam);
+  COPY_SCALAR_FIELD(hasSampleSelectors);
   COPY_SCALAR_FIELD(hasNonLocalSubQ);
   COPY_SCALAR_FIELD(hasGenericAnalysisFunc);
   COPY_SCALAR_FIELD(isEmptyResult);

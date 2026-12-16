@@ -40,7 +40,7 @@ Beyond the three primary categories, some functions also have an **orthogonal at
 The pipeline attribute can appear in both aggregate and set function categories:
 
 - **Pipeline Aggregate Functions** (N→1): FIRST, LAST, LAST_ROW, MAX, MIN, MODE
-- **Pipeline Set Functions** (N→M): LAG, LEAD, FILL_FORWARD, CSUM, MAVG, STATECOUNT, STATEDURATION, DIFF, DERIVATIVE, TOP, BOTTOM, SAMPLE, TAIL, UNIQUE, COLS
+- **Pipeline Set Functions** (N→M): LAG, LEAD, FILL_FORWARD, CSUM, MAVG, STATECOUNT, STATEDURATION, DIFF, DERIVATIVE, TOP, BOTTOM, SAMPLE, SAMPLE_M4, TAIL, UNIQUE, COLS
 
 #### Core Characteristics
 
@@ -51,7 +51,7 @@ Pipeline functions are divided into two types based on their computation mode:
 | Mode | Description | Representative Functions |
 |------|-------------|--------------------------|
 | **Row-by-Row Transformation** | Scans input row by row in order; each row is processed by the function to produce a corresponding output row; computation may depend on context (neighboring rows, cumulative state, sliding window, etc.), but output rows maintain positional correspondence with input rows | LAG, LEAD, FILL_FORWARD, CSUM, MAVG, STATECOUNT, STATEDURATION, DIFF, DERIVATIVE |
-| **Subset Selection** | Selects a subset of original rows from the full input based on sorting, random sampling, or positional criteria; each selected row is still a complete original row with unchanged timestamp and column values | FIRST, LAST, LAST_ROW, MAX, MIN, MODE, TOP, BOTTOM, SAMPLE, TAIL, UNIQUE |
+| **Subset Selection** | Selects a subset of original rows from the full input based on sorting, random sampling, or positional criteria; each selected row is still a complete original row with unchanged timestamp and column values | FIRST, LAST, LAST_ROW, MAX, MIN, MODE, TOP, BOTTOM, SAMPLE, SAMPLE_M4, TAIL, UNIQUE |
 
 #### Execution Order When Coexisting with Other Functions
 
@@ -128,7 +128,7 @@ The nesting and co-location rules below apply to scalar, aggregate, and set func
 
 ### Uniqueness Constraint When Scalar and Pipeline Functions Coexist
 
-When pipeline functions are present and the SELECT clause also contains scalar expressions, pipeline functions that **select a specific subset** from the input (FIRST, LAST, LAST_ROW, MAX, MIN, MODE, TOP, BOTTOM, SAMPLE, TAIL, UNIQUE) may have at most **one** such function; pipeline set functions that perform **row-by-row transformation** on input rows (LAG, LEAD, FILL_FORWARD, CSUM, MAVG, STATECOUNT, STATEDURATION, DIFF, DERIVATIVE) are not subject to this constraint, but multiple set functions coexisting must still satisfy the equal output row count requirement.
+When pipeline functions are present and the SELECT clause also contains scalar expressions, pipeline functions that **select a specific subset** from the input (FIRST, LAST, LAST_ROW, MAX, MIN, MODE, TOP, BOTTOM, SAMPLE, SAMPLE_M4, TAIL, UNIQUE) may have at most **one** such function; as an exception, multiple `SAMPLE_M4` calls share a single selected row set and can coexist with scalar expressions from those rows. Pipeline set functions that perform **row-by-row transformation** on input rows (LAG, LEAD, FILL_FORWARD, CSUM, MAVG, STATECOUNT, STATEDURATION, DIFF, DERIVATIVE) are not subject to this constraint, but multiple set functions coexisting must still satisfy the equal output row count requirement.
 
 > - Valid: `SELECT abs(voltage), MAX(voltage) FROM meters` — only one subset-selection pipeline function, row context is unambiguous
 > - Invalid: `SELECT abs(voltage), MAX(voltage), MIN(current) FROM meters` — two subset-selection pipeline functions, each anchoring a different row, scalar row context is ambiguous
@@ -5161,6 +5161,14 @@ Query OK, 1 row(s) in set
 
 Selection functions choose one or more rows from the query result set based on semantics. Users can specify the output of the ts column or other columns (including tbname and tag columns), making it easy to know which data row the selected values originate from.
 
+| Function | Classification | Rows returned |
+|----------|----------------|---------------|
+| FIRST, LAST, LAST_ROW, MAX, MIN, MODE | Aggregate function | One selected row |
+| TOP, BOTTOM, SAMPLE, TAIL | Set function | The target is K rows. |
+| SAMPLE_M4 | Set function | Returns the rows selected by the specified criteria and retention condition. |
+| UNIQUE | Set function | One row per distinct value |
+| COLS | Set function | Additional columns from the rows selected by its first argument |
+
 ### BOTTOM
 
 ```sql
@@ -5363,15 +5371,145 @@ SAMPLE(expr, k)
 
 **Function Classification**: Pipeline set function.
 
-**Function Description**: Gets k sample values of the data. The valid input range for parameter k is 1 ≤ k ≤ 1000.
+**Function Description**: `SAMPLE` uses reservoir sampling to randomly select up to `k` non-NULL values per group or window. To keep the first, last, minimum, and maximum values, use [SAMPLE_M4](#sample_m4).
+
+**Parameters**
+
+- `expr` is the column or expression to sample.
+- `k` is an integer from 1 to 1000. If fewer than `k` non-NULL values are available, the function returns all of them. If the input contains rows but all values are NULL, it returns one NULL row.
 
 **Return Result Type**: Same as the original data type.
 
-**Applicable Data Types**: All field types.
+**Applicable Data Types**: All types except BLOB.
 
 **Nested Subquery Support**: Applicable to both inner and outer queries.
 
-**Applicable to**: Tables and supertables.
+**Applicable to**: Regular tables, child tables, supertables, virtual tables, views, and external tables in federated queries.
+
+**Example**
+
+To draw three random non-NULL readings from the `motor_temperature` table and display them in time order, use the query below. If only one or two such readings exist, it returns those readings.
+
+```sql
+taos> SELECT
+        ts,
+        SAMPLE(temperature, 3) AS temp
+      FROM motor_temperature
+      ORDER BY ts;
+           ts            |    temp     |
+========================================
+ 2026-12-01 10:02:00.000 |          24 |
+ 2026-12-01 10:03:00.000 |          15 |
+ 2026-12-01 10:04:00.000 |          22 |
+Query OK, 3 row(s) in set
+```
+
+The sampled rows may differ each time you run the query.
+
+### SAMPLE_M4
+
+```sql
+SAMPLE_M4(expr [, selectors [, preserve_when]])
+```
+
+**Function Classification**: Pipeline set function.
+
+**Function Description**: `SAMPLE_M4` downsamples a time series. By default, it selects the original rows with the first, last, minimum, and maximum non-NULL values in each group or window. For example, `SAMPLE_M4(temperature)` keeps the first, last, lowest, and highest temperatures. **A row that matches several selectors appears only once.**
+
+**Parameters**
+
+- `expr` is the column or expression to sample.
+- `selectors` is optional and defaults to `'m4'`, which is equivalent to `'first,last,min,max'`. You can also choose one or more of `first` (earliest), `last` (latest), `min` (lowest), and `max` (highest). Separate the names with commas inside a single quoted string. You cannot combine `'m4'` with individual selectors. Names are case-insensitive. The function ignores surrounding spaces, order, and duplicates. Empty or unknown names cause an error. For example, `SAMPLE_M4(temperature, 'min,max')` keeps only the rows with the lowest and highest temperatures. For tied extrema, the earliest reading wins.
+- `preserve_when` accepts a single Boolean expression to retain one additional row that meets a condition, such as an abnormal reading. A row matches when the expression evaluates to `TRUE`. In each group or window, if any row chosen by `selectors` matches, no extra row is added. Otherwise, `SAMPLE_M4` adds the matching row with the smallest primary timestamp (`ts`), even if its `expr` is NULL. This parameter is optional. If you use it, you must specify `selectors`. Use `'m4'` for the default selectors.
+
+**Return Result Type**: Same as the original data type.
+
+**Applicable Data Types**: All field types except BLOB types. With the default selectors, `min`, or `max`, the data type must be orderable (GEOMETRY and JSON are not supported).
+
+**Applicable to**: Regular tables, child tables, supertables, virtual tables, views, and external tables in federated queries.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+#### Usage Instructions
+
+The table shows five temperature readings from one motor. Temperature is in °C, and `quality = 0` marks a bad reading.
+
+| ts    | temperature | quality |
+| ----- | ----------- | ------- |
+| 10:00 | 20          | 1       |
+| 10:01 | 35          | 1       |
+| 10:02 | 24          | 0       |
+| 10:03 | 15          | 1       |
+| 10:04 | 22          | 1       |
+
+Without `ORDER BY`, `SAMPLE_M4` does not guarantee the order of the results. The following examples use `ORDER BY ts` to list readings in chronological order.
+
+##### Use M4 to keep the first, last, minimum, and maximum values
+
+```sql
+taos> SELECT
+        ts,
+        SAMPLE_M4(temperature) AS temp
+      FROM motor_temperature
+      ORDER BY ts;
+           ts            |    temp     |
+========================================
+ 2026-12-01 10:00:00.000 |          20 |
+ 2026-12-01 10:01:00.000 |          35 |
+ 2026-12-01 10:03:00.000 |          15 |
+ 2026-12-01 10:04:00.000 |          22 |
+Query OK, 4 row(s) in set
+```
+
+The first and last readings are at 10:00 and 10:04. The temperature peaks at 35 °C at 10:01 and reaches its minimum of 15 °C at 10:03. The result alone cannot tell you whether the time window contains any bad readings.
+
+##### Keep a bad reading when downsampling
+
+```sql
+taos> SELECT
+        ts,
+        SAMPLE_M4(temperature, 'm4', quality = 0) AS temp,
+        quality
+      FROM motor_temperature
+      ORDER BY ts;
+           ts            |    temp     |   quality   |
+======================================================
+ 2026-12-01 10:00:00.000 |          20 |           1 |
+ 2026-12-01 10:01:00.000 |          35 |           1 |
+ 2026-12-01 10:02:00.000 |          24 |           0 |
+ 2026-12-01 10:03:00.000 |          15 |           1 |
+ 2026-12-01 10:04:00.000 |          22 |           1 |
+Query OK, 5 row(s) in set
+```
+
+None of the four rows selected by M4 contains a bad reading. The expression `quality = 0` evaluates to `TRUE` for the 10:02 reading (24 °C), so `SAMPLE_M4` adds that row, bringing the total to five.
+
+##### Downsample each hour separately
+
+```sql
+taos> SELECT
+        _wstart,
+        ts,
+        SAMPLE_M4(temperature) AS temp
+      FROM motor_temperature
+      INTERVAL(1h)
+      ORDER BY ts;
+         _wstart         |           ts            |    temp     |
+==================================================================
+ 2026-12-01 10:00:00.000 | 2026-12-01 10:00:00.000 |          20 |
+ 2026-12-01 10:00:00.000 | 2026-12-01 10:01:00.000 |          35 |
+ 2026-12-01 10:00:00.000 | 2026-12-01 10:03:00.000 |          15 |
+ 2026-12-01 10:00:00.000 | 2026-12-01 10:04:00.000 |          22 |
+Query OK, 4 row(s) in set
+```
+
+All five readings fall in the hour starting at 10:00. The four selected rows share the same window start (`_wstart`), while `ts` shows when each reading was taken. `SAMPLE_M4` selects a new set of points for the next hour.
+
+##### Primary timestamp
+
+`SAMPLE_M4` requires a valid primary timestamp to select rows by time or resolve ties. If the input lacks a valid primary timestamp, the query fails before execution with `Valid primary timestamp required`. This requirement also applies to views, [external tables](06-federated-query.md#timestamp-primary-key-requirements), subqueries, and join results. A windowed subquery can use `_wstart` as its timeline.
+
+When timestamps tie, the other column of the composite primary key determines the order. `last` takes the larger key. `first`, tied extrema, and rows added by `preserve_when` use the smaller key. If the key cannot break the tie, the result may depend on input order.
 
 ### TAIL
 

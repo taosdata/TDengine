@@ -444,7 +444,7 @@ char* functions[] = {
     "lower(",         "ltrim(",
     "mavg(",          "mode(",
     "tan(",           "round(",
-    "rtrim(",         "sample(",
+    "rtrim(",         "sample(",        "sample_m4(",
     "sin(",           "spread(",
     "substr(",        "statecount(",
     "stateduration(", "stddev(",

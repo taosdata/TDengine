@@ -98,6 +98,7 @@ int32_t parse(SParseContext* pParseCxt, SQuery** pQuery) {
   void* pParser = ParseAlloc((FMalloc)taosMemMalloc);
   if (!pParser) return terrno;
   int32_t i = 0;
+  bool afterSampleM4 = false;
   while (1) {
     SToken t0 = {0};
     if (cxt.pQueryCxt->pSql[i] == 0) {
@@ -142,7 +143,12 @@ int32_t parse(SParseContext* pParseCxt, SQuery** pQuery) {
         // ParseTrace(stdout, "");
         cxt.lookaheadPos = i - (int32_t)t0.n;
         cxt.trailingTriviaPos = -1;
-        Parse(pParser, t0.type, t0, &cxt);
+        // Keep SAMPLE_M4 usable as an identifier outside a function call.
+        int token = afterSampleM4 && t0.type == TK_NK_LP
+                        ? TK_SAMPLE_M4_LP : t0.type;
+        afterSampleM4 = t0.type == TK_NK_ID && t0.n == 9 &&
+                        strncasecmp(t0.z, "sample_m4", 9) == 0;
+        Parse(pParser, token, t0, &cxt);
         if (TSDB_CODE_SUCCESS != cxt.errCode) {
           goto abort_parse;
         }

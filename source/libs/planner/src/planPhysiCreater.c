@@ -6450,10 +6450,7 @@ static EDealRes collectAndRewrite(SRewritePrecalcExprsCxt* pCxt, SNode** pNode) 
   }
   SColumnNode* pCol = NULL;
   pCxt->errCode = nodesMakeNode(QUERY_NODE_COLUMN, (SNode**)&pCol);
-  if (NULL == pCol) {
-    nodesDestroyNode(pExpr);
-    return DEAL_RES_ERROR;
-  }
+  if (NULL == pCol) return DEAL_RES_ERROR;
   SExprNode* pRewrittenExpr = (SExprNode*)pExpr;
   pCol->node.resType = pRewrittenExpr->resType;
   if ('\0' == pRewrittenExpr->aliasName[0]) {
@@ -6543,6 +6540,86 @@ static EDealRes doRewritePrecalcExprs(SNode** pNode, void* pContext) {
   return DEAL_RES_CONTINUE;
 }
 
+typedef struct {
+  bool isVolatile;
+  bool forbidden;
+} SSampleInputProperties;
+
+static EDealRes checkSampleInput(SNode* node, void* context) {
+  SSampleInputProperties* props = context;
+  if (nodeType(node) == QUERY_NODE_FUNCTION) {
+    SFunctionNode* func = (SFunctionNode*)node;
+    // SYSDATE needs the sampling operator's own input rows.
+    if (fmIsNoPushdownFunc(func->funcId) &&
+        func->funcType != FUNCTION_TYPE_SYSDATE) {
+      props->forbidden = true;
+      return DEAL_RES_END;
+    }
+    if (fmIsVolatileFunc(func->funcId)) props->isVolatile = true;
+  }
+  return DEAL_RES_CONTINUE;
+}
+
+static int32_t materializeSampleInput(SRewritePrecalcExprsCxt* ctx,
+                                      SNode** input) {
+  if (nodeType(*input) == QUERY_NODE_COLUMN) return TSDB_CODE_SUCCESS;
+  if (nodeType(*input) == QUERY_NODE_VALUE) {
+    PLAN_ERR_RET(rewriteValueToOperator(ctx, input));
+  }
+  SExprNode* expr = (SExprNode*)*input;
+  // Identify an evaluation of this argument independently of its SQL text.
+  snprintf(expr->aliasName, sizeof(expr->aliasName), "#sample_%d_%d",
+           ctx->planNodeId, ctx->rewriteId++);
+  (void)collectAndRewrite(ctx, input);
+  return ctx->errCode;
+}
+
+static int32_t bindSampleInputs(SRewritePrecalcExprsCxt* ctx, SNodeList* list) {
+  SFunctionNode* master = NULL;
+  SNode* node = NULL;
+  FOREACH(node, list) {
+    if (nodeType(node) != QUERY_NODE_FUNCTION) continue;
+    SFunctionNode* func = (SFunctionNode*)node;
+    if (fmIsSampleM4(func)) {
+      master = func;
+    } else if (func->funcType != FUNCTION_TYPE_SAMPLE) {
+      continue;
+    }
+    int32_t index = 0;
+    for (SListCell* cell = func->pParameterList->pHead; cell;
+         cell = cell->pNext, ++index) {
+      SSampleInputProperties props = {0};
+      nodesWalkExpr(cell->pNode, checkSampleInput, &props);
+      if (props.forbidden) return TSDB_CODE_PAR_NOT_ALLOWED_FUNC;
+      // Paired metrics are evaluated from the folded subsidiary below.
+      if (index >= 3 && index % 3 == 0) continue;
+      if (props.isVolatile) {
+        PLAN_ERR_RET(materializeSampleInput(ctx, &cell->pNode));
+      }
+    }
+  }
+  if (!master) return TSDB_CODE_SUCCESS;
+  FOREACH(node, list) {
+    if (nodeType(node) != QUERY_NODE_FUNCTION) continue;
+    SFunctionNode* sub = (SFunctionNode*)node;
+    if (!sub->sampleParamIdx || sub->funcType != FUNCTION_TYPE_SELECT_VALUE) {
+      continue;
+    }
+    SListCell* metric =
+        nodesListGetCell(master->pParameterList, sub->sampleParamIdx);
+    if (!metric || !LIST_LENGTH(sub->pParameterList)) {
+      return TSDB_CODE_PLAN_INTERNAL_ERROR;
+    }
+    SNode** value = &sub->pParameterList->pHead->pNode;
+    PLAN_ERR_RET(materializeSampleInput(ctx, value));
+    SNode* slot = NULL;
+    PLAN_ERR_RET(nodesCloneNode(*value, &slot));
+    nodesDestroyNode(metric->pNode);
+    metric->pNode = slot;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static bool isKeptConstAggParam(const SNode* pNode) {
   if (QUERY_NODE_VALUE != nodeType(pNode)) {
     return false;
@@ -6590,6 +6667,12 @@ static int32_t rewritePrecalcExprsImpl(SPhysiPlanContext* pCxt, SNodeList* pList
       taosHashInit(LIST_LENGTH(pList), taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false, HASH_NO_LOCK);
   SRewritePrecalcExprsCxt cxt = {.errCode = TSDB_CODE_SUCCESS, .pPrecalcExprs = *pPrecalcExprs,
                                  .pSeenNames = pSeenNames};
+  cxt.errCode = bindSampleInputs(&cxt, *pRewrittenList);
+  if (cxt.errCode) {
+    taosHashCleanup(pSeenNames);
+    NODES_DESTORY_LIST(*pPrecalcExprs);
+    return cxt.errCode;
+  }
   if (keepAggConstParams) {
     // A direct constant data argument of an aggregate function is not a data column. Leave
     // it as a VALUE parameter so the executor derives its block statistics (sum over
@@ -6601,9 +6684,13 @@ static int32_t rewritePrecalcExprsImpl(SPhysiPlanContext* pCxt, SNodeList* pList
         continue;
       }
       SFunctionNode* pFunc = (SFunctionNode*)pFuncNode;
+      // _select_value subsidiaries copy from a source column slot in
+      // serializeTupleData, so constant arguments must be materialized into a
+      // precalc column.
+      bool keepConst = pFunc->funcType != FUNCTION_TYPE_SELECT_VALUE;
       SListCell*     pCell = pFunc->pParameterList != NULL ? pFunc->pParameterList->pHead : NULL;
       for (; pCell != NULL; pCell = pCell->pNext) {
-        if (isKeptConstAggParam(pCell->pNode)) {
+        if (keepConst && isKeptConstAggParam(pCell->pNode)) {
           continue;
         }
         nodesRewriteExpr(&pCell->pNode, doRewritePrecalcExprs, &cxt);

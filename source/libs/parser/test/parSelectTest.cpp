@@ -419,8 +419,23 @@ TEST_F(ParserSelectDdlTest, correlatedAggregateOwnershipErrors) {
       TSDB_CODE_PAR_ILLEGAL_USE_AGG_FUNCTION);
   run("SELECT SUM((SELECT COUNT(r.c1) FROM st1s1 h LIMIT 1)) FROM t1 r",
       TSDB_CODE_PAR_AGG_FUNC_NESTING);
+  run("SELECT (SELECT SAMPLE_M4(r.c1, 'first') FROM st1s1 h LIMIT 1) "
+      "FROM t1 r", TSDB_CODE_PAR_NOT_ALLOWED_FUNC);
+  run("SELECT (SELECT SAMPLE_M4(r.c1, 'first', r.c2 > 0) "
+      "FROM st1s1 h LIMIT 1) FROM t1 r", TSDB_CODE_PAR_NOT_ALLOWED_FUNC);
   run("SELECT r.c2, (SELECT r.c1 FROM st1s1 h LIMIT 1) FROM t1 r GROUP BY r.c2",
       TSDB_CODE_PAR_GROUPBY_LACK_EXPRESSION);
+}
+
+TEST_F(ParserSelectDdlTest, sampleFoldedPredicate) {
+  useDb("root", "test");
+  run("SELECT SAMPLE_M4(c1, 'last'), SAMPLE_M4(c, 'last', keep_row) "
+      "FROM (SELECT ts, c1, 1 + 1 AS c, CAST(1 AS BOOL) AS keep_row "
+      "FROM t1) q");
+  run("SELECT SAMPLE_M4(c1, 'last'), "
+      "SAMPLE_M4(c, 'last', keep_row = TRUE AND c1 > 0) "
+      "FROM (SELECT ts, c1, 1 + 1 AS c, CAST(1 AS BOOL) AS keep_row "
+      "FROM t1) q");
 }
 
 TEST_F(ParserSelectDdlTest, mixedAggregateRemainsInInnerScope) {
