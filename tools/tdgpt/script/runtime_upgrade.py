@@ -210,8 +210,8 @@ class RuntimeUpgrade:
             return self.save(task, status="failed", phase="aborted", action="rollback", error=None)
         if task.get("runtime_touched"):
             validate_tsfm_runtime(Path(task["backup"]))
-        if task["status"] == "completed" and "recovery_running_models" not in task:
-            self.save(task, recovery_running_models=[item["model"] for item in self.models.status() if item["running"]])
+        if task["status"] == "completed":
+            task["recovery_running_models"] = [item["model"] for item in self.models.status() if item["running"]]
         return self.save(task, status="queued", phase="queued", action="rollback", error=None,
                          previous_error=task.get("error"), rollback_error=None, rollback_status=None)
 

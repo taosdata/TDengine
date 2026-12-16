@@ -10,7 +10,7 @@ toc_max_heading_level: 3
 
 ## 功能范围
 
-联邦查询仅可用于独立的 `SELECT` 查询，支持 MySQL、PostgreSQL、InfluxDB 1.8.x（OSS）和 3.x、SQL Server（2019 / 2022）和 Oracle（11g Release 2 及以上）作为外部数据源。除没有对应概念或无法映射类型的场景外，外部表可使用 TDengine 的全部查询功能，并可与本地表或其他外部源表组合查询。
+联邦查询可用于 `SELECT` 查询、`INSERT INTO ... SELECT` 的查询部分和流式计算，支持 MySQL、PostgreSQL、InfluxDB 1.8.x（OSS）和 3.x、SQL Server（2019 / 2022）和 Oracle（11g Release 2 及以上）作为外部数据源。除没有对应概念或无法映射类型的场景外，外部表可使用 TDengine 的全部查询功能，并可与本地表或其他外部源表组合查询。
 
 ### 支持能力
 
@@ -18,16 +18,16 @@ toc_max_heading_level: 3
 
 - 外部数据源的创建、查看、修改、删除和刷新。
 - 跨数据源查询，以及本地表与外部表联合查询。
+- 从外部表读取数据并写入本地表，支持全部外部数据源类型，例如 `INSERT INTO 本地表 SELECT ... FROM 外部表`。
 - 虚拟表引用外部数据源的表列。
 - 查询执行过程的权限、审计和可观测性。
 
 ### 不支持场景
 
-以下场景不能引用外部表：
+以下场景不支持：
 
 - 数据订阅，例如 `CREATE TOPIC ... AS SELECT ... FROM 外部表`，或涉及外部表的 `CREATE TOPIC ... AS DATABASE/STABLE`。
-- 写入子查询，例如 `INSERT INTO 本地表 SELECT ... FROM 外部表`。
-- 外部系统写入、外部对象的 DDL 操作，以及跨数据源强一致性事务。
+- 向外部表写入（例如 `INSERT INTO 外部表 ...`）、外部对象的 DDL 操作，以及跨数据源强一致性事务。
 - 外部源具备但 TDengine 不具备的功能。
 
 ### 运行平台

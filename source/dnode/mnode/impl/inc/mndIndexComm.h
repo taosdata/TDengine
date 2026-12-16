@@ -34,6 +34,7 @@ typedef struct SSIdx {
 typedef struct {
   void *pSmaIter;
   void *pIdxIter;
+  bool  smaDone;  // true once the SDB_SMA segment has been fully consumed
 } SSmaAndTagIter;
 
 int32_t mndAcquireGlobalIdx(SMnode *pMnode, char *name, int type, SSIdx *idx);

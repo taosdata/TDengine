@@ -32,9 +32,11 @@
 #define MND_COMPACT_ID_LEN     11
 
 static int32_t mndProcessCompactTimer(SRpcMsg *pReq);
+static void    mndCancelGetNextCompact(SMnode *pMnode, void *pIter);
 
 int32_t mndInitCompact(SMnode *pMnode) {
   mndAddShowRetrieveHandle(pMnode, TSDB_MGMT_TABLE_COMPACT, mndRetrieveCompact);
+  mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_COMPACT, mndCancelGetNextCompact);
   mndSetMsgHandle(pMnode, TDMT_MND_KILL_COMPACT, mndProcessKillCompactReq);
   mndSetMsgHandle(pMnode, TDMT_VND_QUERY_COMPACT_PROGRESS_RSP, mndProcessQueryCompactRsp);
   mndSetMsgHandle(pMnode, TDMT_DND_QUERY_COMPACT_PROGRESS_RSP, mndProcessDnodeCompactProgressRsp);
@@ -373,6 +375,11 @@ _OVER:
   }
   pShow->numOfRows += numOfRows;
   return numOfRows;
+}
+
+static void mndCancelGetNextCompact(SMnode *pMnode, void *pIter) {
+  SSdb *pSdb = pMnode->pSdb;
+  sdbCancelFetchByType(pSdb, pIter, SDB_COMPACT);
 }
 
 // kill compact
