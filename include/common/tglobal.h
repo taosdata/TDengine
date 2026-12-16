@@ -118,6 +118,8 @@ extern int64_t tsMetaEntryCacheSize;
 extern char    tsMetaEntryCache;
 extern int64_t tsStreamVcColsCacheSize;  // bytes; 0 disables the vc_cols result cache
 extern bool    tsStreamVcColsCache;      // master switch; false disables the vc_cols result cache
+extern bool    tsStreamVtResolveShare;      // master switch (default true); false disables vtable resolve sharing
+extern int64_t tsStreamVtResolveShareSize;  // bytes; 0 disables vtable resolve sharing
 
 // queue & threads
 extern int32_t tsQueryMinConcurrentTaskNum;

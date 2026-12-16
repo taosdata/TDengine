@@ -71,6 +71,16 @@ bool streamCacheEvictInactiveGroup(SStreamTriggerReaderInfo *reader, int64_t uid
 int32_t streamCacheCommitResolved(SStreamTriggerReaderInfo *reader, int32_t fullScanTableCount, SArray *cids,
                                   SArray *tagCids, SSHashObj **ppUid2Result);
 
+// Sample the current vtable generation (and vnode floor / revalidation callback)
+// before resolving, then intern resolved colMap/tagMap payloads into the vnode
+// sharing registry when tsStreamVtResolveShare is enabled. Must be called without
+// holding metadata lock, reader->vtbCache->lock, or reader->lock.
+void streamVtResolveSampleGen(SVnode *pVnode, const SStreamTriggerReaderInfo *pReader, int64_t *pSuid,
+                              int64_t *pVtableGen, int64_t *pGenFloor, int64_t (**ppGetRegGen)(void *, int64_t));
+void streamVtResolveShareUidMap(SVnode *pVnode, const SStreamTriggerReaderInfo *pReader, int64_t suid,
+                                int64_t vtableGen, int64_t genFloor, int64_t (*getRegGen)(void *, int64_t),
+                                const SArray *reqColCids, const SArray *reqTagCids, SSHashObj *uid2Result);
+
 // Drive multi-hop resolution of vtable column/tag refs on the triggering vnode.
 // Each batch is grouped by target vgId and dispatched via one RPC per vg group.
 // Resolution is seeded in bounded batches: a batch closes at

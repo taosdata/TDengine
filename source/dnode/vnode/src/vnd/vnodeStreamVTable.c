@@ -57,6 +57,7 @@
 #include "vnd.h"
 #include "vnode.h"
 #include "vnodeInt.h"
+#include "meta.h"
 #include "vnodeStreamVTable.h"
 
 #include "functionMgt.h"
@@ -1038,9 +1039,13 @@ static int32_t streamRecheckDiffAndApplyOneUid(SVnode *pVnode, SStreamTriggerRea
     return 0;
   }
 
+  // Fast path: both old and new resolve results point to the exact same
+  // immutable shared colMap/tagMap payload, so neither columns nor tags changed.
+  bool sameSharedPayload = (oldRes != NULL && oldRes->pShared != NULL && oldRes->pShared == newRes->pShared);
+
   // Only a partition-tag value change invalidates the stream's group assignment.
   // TIME_ALIGN also resolves tags in filters and projections to validate their source locality.
-  if (!pInfo->requireLocalVtableRefs && oldRes && oldRes->tagMap) {
+  if (!sameSharedPayload && !pInfo->requireLocalVtableRefs && oldRes && oldRes->tagMap) {
     SNode *key = NULL;
     FOREACH(key, pInfo->partitionCols) {
       if (nodeType(key) != QUERY_NODE_COLUMN || ((SColumnNode *)key)->colType != COLUMN_TYPE_TAG) continue;
@@ -1053,9 +1058,9 @@ static int32_t streamRecheckDiffAndApplyOneUid(SVnode *pVnode, SStreamTriggerRea
 
   // Col diff -- collect uids that need re-publication.
   // A timestamp-only scan also depends on newly added visible columns.
-  bool colChanged = pInfo->requireLocalVtableRefs && pCache->reqColCids == NULL && oldRes != NULL &&
-                    tSimpleHashGetSize(oldRes->colMap) != tSimpleHashGetSize(newRes->colMap);
-  if (!colChanged && oldRes != NULL && oldRes->colMap != NULL) {
+  bool colChanged = !sameSharedPayload && pInfo->requireLocalVtableRefs && pCache->reqColCids == NULL &&
+                    oldRes != NULL && tSimpleHashGetSize(oldRes->colMap) != tSimpleHashGetSize(newRes->colMap);
+  if (!sameSharedPayload && !colChanged && oldRes != NULL && oldRes->colMap != NULL) {
     void *it2 = NULL; int32_t i2 = 0;
     while ((it2 = tSimpleHashIterate(oldRes->colMap, it2, &i2)) != NULL) {
       col_id_t          cid  = *(col_id_t *)tSimpleHashGetKey(it2, NULL);
@@ -1091,6 +1096,124 @@ static int32_t streamResolveVTableRefs(SVnode *pVnode, SStreamVTableInfoCache *p
                                        int32_t *pItemErr, int64_t txnId, bool requireLocal, bool groupScan,
                                        SSHashObj **missingCandidates);
 
+void streamVtResolveSampleGen(SVnode *pVnode, const SStreamTriggerReaderInfo *pReader, int64_t *pSuid,
+                              int64_t *pVtableGen, int64_t *pGenFloor, int64_t (**ppGetRegGen)(void *, int64_t)) {
+  if (pSuid) *pSuid = 0;
+  if (pVtableGen) *pVtableGen = 0;
+  if (pGenFloor) *pGenFloor = 0;
+  if (ppGetRegGen) *ppGetRegGen = NULL;
+  if (!tsStreamVtResolveShare || tsStreamVtResolveShareSize <= 0) {
+    // Dynamic disable must not leave registry references behind even when the
+    // caller has no suid/generation to sample.
+    stStreamVtResolveCacheReleaseWhenDisabled();
+    return;
+  }
+  if (pVnode == NULL || pReader == NULL || pVnode->pMeta == NULL) {
+    return;
+  }
+
+  const SStoreMeta *pMetaFn = &pReader->storageApi.metaFn;
+  if (pReader->suid != 0) {
+    int64_t suid = (int64_t)pReader->suid;
+    if (pSuid) *pSuid = suid;
+    if (pMetaFn->getVtableSuidGen != NULL) {
+      int64_t gen = pMetaFn->getVtableSuidGen(pVnode, suid);
+      if (pVtableGen) *pVtableGen = gen;
+      if (pGenFloor) {
+        *pGenFloor = pMetaFn->getVtableGenForAll != NULL
+                         ? pMetaFn->getVtableGenForAll(pVnode)
+                         : (pVnode->pMeta != NULL ? metaGetVtableGenForAllFromVnode(pVnode) : 0);
+      }
+      if (ppGetRegGen) *ppGetRegGen = pMetaFn->getRegisteredVtableSuidGen;
+    } else if (pMetaFn->getVtableGen != NULL) {
+      int64_t gen = pMetaFn->getVtableGen(pVnode);
+      if (pVtableGen) *pVtableGen = gen;
+      if (pGenFloor) {
+        *pGenFloor = pMetaFn->getVtableGenForAll != NULL
+                         ? pMetaFn->getVtableGenForAll(pVnode)
+                         : (pVnode->pMeta != NULL ? metaGetVtableGenForAllFromVnode(pVnode) : 0);
+      }
+    } else if (pVnode->pMeta != NULL) {
+      int64_t gen = metaGetVtableSuidGen(pVnode->pMeta, suid);
+      if (pVtableGen) *pVtableGen = gen;
+      if (pGenFloor) *pGenFloor = metaGetVtableGenForAllFromVnode(pVnode);
+      if (ppGetRegGen) *ppGetRegGen = metaGetRegisteredVtableSuidGenFromVnode;
+    }
+  } else if (pReader->uid != 0) {
+    if (pSuid) *pSuid = (int64_t)pReader->uid;
+    int64_t gen = 0;
+    if (pMetaFn->getVtableGen != NULL) {
+      gen = pMetaFn->getVtableGen(pVnode);
+    } else if (pVnode->pMeta != NULL) {
+      gen = metaGetVtableGen(pVnode->pMeta);
+    }
+    if (pVtableGen) *pVtableGen = gen;
+    if (pGenFloor) {
+      // Keep the per-vgId floor in the same dimension as the virtual super
+      // table path (vtableGenForAll), never the raw vtableGen high-water mark:
+      // a single-table reader must not raise the floor above another reader's
+      // registered generation and evict that reader's groups.
+      int64_t floor = 0;
+      if (pMetaFn->getVtableGenForAll != NULL) {
+        floor = pMetaFn->getVtableGenForAll(pVnode);
+      } else if (pVnode->pMeta != NULL) {
+        floor = metaGetVtableGenForAllFromVnode(pVnode);
+      }
+      *pGenFloor = floor;
+    }
+  }
+}
+
+void streamVtResolveShareUidMap(SVnode *pVnode, const SStreamTriggerReaderInfo *pReader, int64_t suid,
+                                int64_t vtableGen, int64_t genFloor, int64_t (*getRegGen)(void *, int64_t),
+                                const SArray *reqColCids, const SArray *reqTagCids, SSHashObj *uid2Result) {
+  if (!tsStreamVtResolveShare || tsStreamVtResolveShareSize <= 0) {
+    stStreamVtResolveCacheReleaseWhenDisabled();
+    return;
+  }
+  if (pVnode == NULL || pReader == NULL || suid == 0 || vtableGen <= 0 || uid2Result == NULL) {
+    return;
+  }
+
+  uint64_t tagFp[2] = {0, 0};
+  if (pReader->tagFilterFingerprintValid) {
+    tagFp[0] = pReader->tagFilterFingerprint[0];
+    tagFp[1] = pReader->tagFilterFingerprint[1];
+  } else {
+    stStreamVtResolveComputeTagFilterFingerprint(pReader->pTagCond, pReader->pTagIndexCond, tagFp);
+  }
+
+  bool     includeOwn = pReader->tableType != TSDB_SUPER_TABLE;
+  uint64_t reqFp[2] = {0, 0};
+  stStreamVtResolveComputeRequestFingerprint(tagFp, reqColCids, reqTagCids, includeOwn, pReader->requireLocalVtableRefs,
+                                             reqFp);
+
+  int32_t vgId = TD_VID(pVnode);
+  int32_t sharedCnt = 0;
+  int32_t totalCnt = 0;
+  void   *iter = NULL;
+  int32_t slot = 0;
+  while ((iter = tSimpleHashIterate(uid2Result, iter, &slot)) != NULL) {
+    int64_t               uid = *(int64_t *)tSimpleHashGetKey(iter, NULL);
+    SVTableResolveResult *pRes = *(SVTableResolveResult **)iter;
+    if (pRes == NULL || pRes->skipGroupMapping) continue;
+    ++totalCnt;
+    if (stStreamVtResolveCacheInternChecked(vgId, suid, reqFp, vtableGen, genFloor, uid, pRes, pVnode, getRegGen)) {
+      ++sharedCnt;
+    }
+  }
+
+  if (totalCnt > 0) {
+    SStreamVtResolveShareStats stats = {0};
+    stStreamVtResolveCacheGetStats(&stats);
+    stDebug("vgId:%d vt_resolve_share suid:%" PRId64 " gen:%" PRId64 " uids:%d/%d sharedBytes:%" PRId64
+            " budget:%" PRId64 " entries:%" PRId64 " hits_incl_recheck:%" PRId64 " misses:%" PRId64
+            " evictions:%" PRId64,
+            vgId, suid, vtableGen, sharedCnt, totalCnt, stats.totalBytes, stats.budgetBytes, stats.entryCount,
+            stats.hits, stats.misses, stats.evictions);
+  }
+}
+
 int32_t streamMaybeRecheckVTableCache(SVnode *pVnode, SStreamTriggerReaderInfo *pInfo,
                                              int64_t walVer, SSTriggerWalNewRsp *pRsp) {
   if (pInfo == NULL || pInfo->vtbCache == NULL || !pInfo->vtbCache->valid) {
@@ -1107,6 +1230,8 @@ int32_t streamMaybeRecheckVTableCache(SVnode *pVnode, SStreamTriggerReaderInfo *
   SSHashObj *missingCandidates = NULL;
   SSHashObj *uid2Result   = NULL;
   int32_t    begin = 0, end = 0, total = 0;
+  int64_t    shareSuid = 0, shareGen = 0, shareFloor = 0;
+  int64_t  (*shareGetRegGen)(void *, int64_t) = NULL;
 
   // ---- Phase 1: snapshot under lock ----
   code = streamRecheckTakeSlice(pVnode, pCache, pInfo, &sliceUids, &reqColCids, &reqTagCids,
@@ -1116,6 +1241,10 @@ int32_t streamMaybeRecheckVTableCache(SVnode *pVnode, SStreamTriggerReaderInfo *
 
   stDebug("vgId:%d %s walVer=%" PRId64 " total=%d slice=[%d,%d)",
           TD_VID(pVnode), __func__, walVer, total, begin, end);
+
+  // Sample vtable generation before resolving so any concurrent DDL invalidates
+  // the in-flight intern instead of publishing stale mappings.
+  streamVtResolveSampleGen(pVnode, pInfo, &shareSuid, &shareGen, &shareFloor, &shareGetRegGen);
 
   // ---- Phase 2: resolver round-trip, no lock held ----
   code = streamResolveVTableRefs(pVnode, pCache, pInfo, walVer, sliceUids, reqColCids, reqTagCids, &uid2Result, NULL, 0,
@@ -1133,6 +1262,10 @@ int32_t streamMaybeRecheckVTableCache(SVnode *pVnode, SStreamTriggerReaderInfo *
     }
     goto _cleanup;
   }
+
+  // Intern resolved colMap/tagMap payloads outside pCache->lock and pInfo->lock.
+  streamVtResolveShareUidMap(pVnode, pInfo, shareSuid, shareGen, shareFloor, shareGetRegGen, reqColCids, reqTagCids,
+                             uid2Result);
 
   changedUids = taosArrayInit(0, sizeof(int64_t));
   if (changedUids == NULL) { code = terrno; goto _cleanup; }
