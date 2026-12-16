@@ -216,6 +216,27 @@ bool vnodeIsVirtualSuperTable(void *pVnode, int64_t suid, int64_t txnId);
 // vnodeStreamVTable.c (search for the same names there).
 // ---------------------------------------------------------------------------
 
+typedef struct SStreamResolveFailureTargetTestStats {
+  int32_t failureCount;
+  int32_t targetCount;
+  int32_t failureTargetIdx[3];
+  int32_t targetNextHash[3];
+  int32_t dbLen[3];
+  int32_t tableLen[3];
+  int32_t colLen[3];
+  bool    failureMatchesWork[3];
+  bool    packedCompact[3];
+  char    refDb[3][TSDB_DB_NAME_LEN];
+  char    refTable[3][TSDB_TABLE_NAME_LEN];
+  char    refCol[3][TSDB_COL_NAME_LEN];
+} SStreamResolveFailureTargetTestStats;
+
+// Exercise the real failure-target dedup path with three source items ("same",
+// "uniq", "same"). When forceSameHash is true all names use the same hash key
+// so the collision chain and exact name matching are exercised as well.
+int32_t streamTestResolveFailureTargets(int32_t code, bool forceSameHash,
+                                        SStreamResolveFailureTargetTestStats *pStats);
+
 // Work item used by the Phase-1 batch resolve path.
 typedef struct SResolveWorkItem {
   int64_t  originVtbUid;

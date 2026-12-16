@@ -7933,3 +7933,119 @@ TEST(td_msg_test, federated_reference_batch_preserves_per_leaf_time_axis_and_ver
   taosArrayDestroy(output.pChildren);
   taosArrayDestroy(foreign.pBatchTables);
 }
+
+TEST(StreamResolvePhysicalIdentity, ResponseRoundTrip) {
+  SVTableRefResolveRsp source{};
+  source.items = taosArrayInit(2, sizeof(SVTableRefResolveRspItem));
+  ASSERT_NE(source.items, nullptr);
+  for (int64_t uid : {INT64_C(0), INT64_C(8297642818056307102)}) {
+    SVTableRefResolveRspItem item{};
+    item.terminated = true;
+    item.nextRef.kind = STREAM_VREF_KIND_COL;
+    item.nextRef.hasRef = true;
+    item.physicalUid = uid;
+    if (uid != 0) {
+      item.nextRef.kind = STREAM_VREF_KIND_TAG;
+      item.nextRef.hasRef = false;
+      item.tagType = TSDB_DATA_TYPE_VARCHAR;
+      item.tagData = static_cast<char*>(taosMemoryCalloc(1, 1));
+      ASSERT_NE(nullptr, item.tagData);
+      item.nextRef.tagCondJson = taosStrdup("{\"device\":\"one\"}");
+      ASSERT_NE(nullptr, item.nextRef.tagCondJson);
+      item.nextRef.tagCondLen = strlen(item.nextRef.tagCondJson);
+    }
+    ASSERT_NE(taosArrayPush(source.items, &item), nullptr);
+  }
+  int32_t size = tSerializeSVTableRefResolveRsp(nullptr, 0, &source);
+  ASSERT_GT(size, 0);
+  vector<uint8_t> bytes(size);
+  ASSERT_EQ(tSerializeSVTableRefResolveRsp(bytes.data(), size, &source), size);
+  SVTableRefResolveRsp decoded{};
+  ASSERT_EQ(tDeserializeSVTableRefResolveRsp(bytes.data(), size, &decoded), 0);
+  ASSERT_EQ(taosArrayGetSize(decoded.items), 2);
+  for (int32_t i = 0; i < 2; ++i) {
+    auto* expected = static_cast<SVTableRefResolveRspItem*>(taosArrayGet(source.items, i));
+    auto* actual = static_cast<SVTableRefResolveRspItem*>(taosArrayGet(decoded.items, i));
+    EXPECT_EQ(actual->physicalUid, expected->physicalUid);
+    EXPECT_EQ(actual->terminated, expected->terminated);
+    EXPECT_EQ(actual->nextRef.kind, expected->nextRef.kind);
+    EXPECT_EQ(actual->nextRef.hasRef, expected->nextRef.hasRef);
+    EXPECT_EQ(actual->tagLen, expected->tagLen);
+    EXPECT_EQ(actual->tagType, expected->tagType);
+    EXPECT_EQ(actual->tagData == nullptr, expected->tagData == nullptr);
+    EXPECT_EQ(actual->nextRef.tagCondLen, expected->nextRef.tagCondLen);
+    if (expected->nextRef.tagCondJson) EXPECT_STREQ(actual->nextRef.tagCondJson, expected->nextRef.tagCondJson);
+    else EXPECT_EQ(nullptr, actual->nextRef.tagCondJson);
+  }
+  tFreeSVTableRefResolveRsp(&decoded);
+  tFreeSVTableRefResolveRsp(&source);
+}
+
+TEST(StreamResolvePhysicalIdentity, AbsentTailLeavesPhysicalIdentityUnknown) {
+  SVTableRefResolveRsp source{};
+  source.items = taosArrayInit(1, sizeof(SVTableRefResolveRspItem));
+  ASSERT_NE(source.items, nullptr);
+  SVTableRefResolveRspItem item{};
+  item.terminated = true;
+  item.nextRef.kind = STREAM_VREF_KIND_COL;
+  item.nextRef.hasRef = true;
+  ASSERT_NE(taosArrayPush(source.items, &item), nullptr);
+
+  int32_t size = tSerializeSVTableRefResolveRsp(nullptr, 0, &source);
+  ASSERT_GT(size, 0);
+  vector<uint8_t> bytes(size);
+  ASSERT_EQ(tSerializeSVTableRefResolveRsp(bytes.data(), size, &source), size);
+  SVTableRefResolveRsp decoded{};
+  ASSERT_EQ(tDeserializeSVTableRefResolveRsp(bytes.data(), size, &decoded), 0);
+  ASSERT_EQ(taosArrayGetSize(decoded.items), 1);
+  auto* actual = static_cast<SVTableRefResolveRspItem*>(taosArrayGet(decoded.items, 0));
+  EXPECT_EQ(actual->physicalUid, 0);
+  tFreeSVTableRefResolveRsp(&decoded);
+  tFreeSVTableRefResolveRsp(&source);
+}
+
+TEST(StreamResolvePhysicalIdentity, RejectsUnknownVersionAndTruncatedIdentity) {
+  SVTableRefResolveRsp source{};
+  source.items = taosArrayInit(1, sizeof(SVTableRefResolveRspItem));
+  ASSERT_NE(source.items, nullptr);
+  SVTableRefResolveRspItem item{};
+  item.terminated = true;
+  item.nextRef.kind = STREAM_VREF_KIND_COL;
+  item.nextRef.hasRef = true;
+  item.physicalUid = 123;
+  ASSERT_NE(taosArrayPush(source.items, &item), nullptr);
+  const int32_t size = tSerializeSVTableRefResolveRsp(nullptr, 0, &source);
+  ASSERT_GT(size, 9);
+  vector<uint8_t> bytes(size);
+  ASSERT_EQ(size, tSerializeSVTableRefResolveRsp(bytes.data(), size, &source));
+  // The final extension is one version byte followed by one fixed-width UID.
+  const int32_t tail = size - sizeof(int64_t) - sizeof(int8_t);
+  ASSERT_EQ(1, bytes[tail]);
+  bytes[tail] = 2;
+  SVTableRefResolveRsp decoded{};
+  EXPECT_NE(0, tDeserializeSVTableRefResolveRsp(bytes.data(), size, &decoded));
+  EXPECT_EQ(nullptr, decoded.items);
+  bytes[tail] = 1;
+  for (int32_t length = tail + 1; length < size; ++length) {
+    vector<uint8_t> truncated(bytes.begin(), bytes.begin() + length);
+    int32_t frameLength = length - sizeof(int32_t);
+    memcpy(truncated.data(), &frameLength, sizeof(frameLength));
+    EXPECT_NE(0, tDeserializeSVTableRefResolveRsp(truncated.data(), length, &decoded));
+    EXPECT_EQ(nullptr, decoded.items);
+  }
+  // Remove the entire identity extension, preserving both preceding extensions.
+  bytes.resize(tail);
+  int32_t frameLength = tail - sizeof(int32_t);
+  memcpy(bytes.data(), &frameLength, sizeof(frameLength));
+  static_cast<SVTableRefResolveRspItem*>(taosArrayGet(source.items, 0))->physicalUid = 0;
+  const int32_t absentSize = tSerializeSVTableRefResolveRsp(nullptr, 0, &source);
+  ASSERT_EQ(tail, absentSize);
+  vector<uint8_t> absent(absentSize);
+  ASSERT_EQ(absentSize, tSerializeSVTableRefResolveRsp(absent.data(), absentSize, &source));
+  EXPECT_EQ(bytes, absent);
+  ASSERT_EQ(0, tDeserializeSVTableRefResolveRsp(bytes.data(), tail, &decoded));
+  ASSERT_EQ(1, taosArrayGetSize(decoded.items));
+  EXPECT_EQ(0, static_cast<SVTableRefResolveRspItem*>(taosArrayGet(decoded.items, 0))->physicalUid);
+  tFreeSVTableRefResolveRsp(&decoded);
+  tFreeSVTableRefResolveRsp(&source);
+}
