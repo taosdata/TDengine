@@ -39,11 +39,13 @@ static int32_t  mndScanActionInsert(SSdb *pSdb, SScanObj *pScan);
 static int32_t  mndScanActionUpdate(SSdb *pSdb, SScanObj *pOldScan, SScanObj *pNewScan);
 static int32_t  mndScanActionDelete(SSdb *pSdb, SScanObj *pScan);
 static int32_t  mndRetrieveScan(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows);
+static void     mndCancelGetNextScan(SMnode *pMnode, void *pIter);
 static int32_t  mndProcessKillScanReq(SRpcMsg *pReq);
 static int32_t  mndProcessQueryScanRsp(SRpcMsg *pReq);
 
 int32_t mndInitScan(SMnode *pMnode) {
   mndAddShowRetrieveHandle(pMnode, TSDB_MGMT_TABLE_SCAN, mndRetrieveScan);
+  mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_SCAN, mndCancelGetNextScan);
   mndSetMsgHandle(pMnode, TDMT_MND_KILL_SCAN, mndProcessKillScanReq);
   mndSetMsgHandle(pMnode, TDMT_VND_QUERY_SCAN_PROGRESS_RSP, mndProcessQueryScanRsp);
   mndSetMsgHandle(pMnode, TDMT_MND_SCAN_TIMER, mndProcessScanTimer);
@@ -371,6 +373,11 @@ _OVER:
   }
   pShow->numOfRows += numOfRows;
   return numOfRows;
+}
+
+static void mndCancelGetNextScan(SMnode *pMnode, void *pIter) {
+  SSdb *pSdb = pMnode->pSdb;
+  sdbCancelFetchByType(pSdb, pIter, SDB_SCAN);
 }
 
 // kill scan

@@ -355,7 +355,22 @@ static bool showVarPrivAllowed(uint8_t showPrivMask, int8_t cfgPrivType) {
 }
 #endif
 
+static bool dumpConfColRequested(int32_t col, bool colMaskSet, const uint8_t* colMask) {
+  if (!colMaskSet || colMask == NULL) {
+    return true;
+  }
+  if (col < 0 || col >= TSDB_RETRIEVE_COL_MASK_BYTES * 8) {
+    return true;
+  }
+  return (colMask[col / 8] & (1u << (col % 8))) != 0;
+}
+
 int32_t dumpConfToDataBlock(SSDataBlock* pBlock, int32_t startCol, char* likePattern, uint8_t showPrivMask) {
+  return dumpConfToDataBlockEx(pBlock, startCol, likePattern, showPrivMask, false, NULL);
+}
+
+int32_t dumpConfToDataBlockEx(SSDataBlock* pBlock, int32_t startCol, char* likePattern, uint8_t showPrivMask,
+                              bool colMaskSet, const uint8_t* colMask) {
   int32_t  code = 0;
   SConfig* pConf = taosGetCfg();
   if (pConf == NULL) {
@@ -407,19 +422,28 @@ int32_t dumpConfToDataBlock(SSDataBlock* pBlock, int32_t startCol, char* likePat
 
     TAOS_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, name, false), NULL, _exit);
 
-    char      value[TSDB_CONFIG_PATH_LEN + VARSTR_HEADER_SIZE] = {0};
+    bool      needValue = dumpConfColRequested(col, colMaskSet, colMask);
+    char      value[TSDB_CONFIG_PATH_LEN + VARSTR_HEADER_SIZE];
     int32_t   valueLen = 0;
     SDiskCfg* pDiskCfg = NULL;
+    if (needValue) {
+      (void)memset(value, 0, sizeof(value));
+    }
     if (strcasecmp(pItem->name, "dataDir") == 0 && exSize > 0) {
-      char* buf = &value[VARSTR_HEADER_SIZE];
+      // Keep advancing the dataDir index even when the value column is not
+      // requested: every disk produces one row and the row count must not change.
       pDiskCfg = taosArrayGet(pItem->array, index);
-      valueLen = snprintf(buf, TSDB_CONFIG_PATH_LEN, "%s", pDiskCfg->dir);
+      if (needValue) {
+        char* buf = &value[VARSTR_HEADER_SIZE];
+        valueLen = snprintf(buf, TSDB_CONFIG_PATH_LEN, "%s", pDiskCfg->dir);
+        varDataSetLen(value, valueLen);
+      }
       index++;
-    } else {
+    } else if (needValue) {
       TAOS_CHECK_GOTO(cfgDumpItemValue(pItem, &value[VARSTR_HEADER_SIZE], TSDB_CONFIG_PATH_LEN, &valueLen), NULL,
                       _exit);
+      varDataSetLen(value, valueLen);
     }
-    varDataSetLen(value, valueLen);
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, col++);
     if (pColInfo == NULL) {
@@ -427,7 +451,7 @@ int32_t dumpConfToDataBlock(SSDataBlock* pBlock, int32_t startCol, char* likePat
       TAOS_CHECK_GOTO(code, NULL, _exit);
     }
 
-    TAOS_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, value, false), NULL, _exit);
+    TAOS_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, needValue ? value : NULL, !needValue), NULL, _exit);
 
     char scope[TSDB_CONFIG_SCOPE_LEN + VARSTR_HEADER_SIZE] = {0};
     TAOS_CHECK_GOTO(cfgDumpItemScope(pItem, &scope[VARSTR_HEADER_SIZE], TSDB_CONFIG_SCOPE_LEN, &valueLen), NULL, _exit);

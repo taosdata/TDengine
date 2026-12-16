@@ -54,6 +54,127 @@
 
 #define TSDB_XNODE_RESERVE_SIZE 64
 
+// Per-node status cache. A page can render the same node more than once, and several pages
+// within one second would otherwise each issue a synchronous HTTP probe from an mnode read
+// thread. Both success and failure are cached for one second; the first requester after
+// expiry refreshes (design 5.12.2).
+#define MND_XNODE_STATUS_CACHE_TTL_MS 1000
+
+typedef struct {
+  int32_t id;
+  int32_t code;
+  int64_t fetchedMs;
+  char    status[TSDB_XNODE_STATUS_LEN];
+} SXnodeStatusCacheEntry;
+
+typedef struct {
+  SHashObj     *pHash;
+  TdThreadMutex mutex;
+  bool          inited;
+  uint64_t      generation;  // bumped on every invalidation; guards in-flight probe write-back
+} SXnodeStatusCache;
+
+static SXnodeStatusCache gXnodeStatusCache = {0};
+
+static int32_t mndXnodeStatusCacheInit(void) {
+  if (gXnodeStatusCache.inited) return 0;
+
+  SHashObj *pHash = taosHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT), true, HASH_NO_LOCK);
+  if (pHash == NULL) return terrno;
+
+  if (taosThreadMutexInit(&gXnodeStatusCache.mutex, NULL) != 0) {
+    taosHashCleanup(pHash);
+    return TSDB_CODE_FAILED;
+  }
+
+  gXnodeStatusCache.pHash = pHash;
+  gXnodeStatusCache.inited = true;
+  return 0;
+}
+
+static void mndXnodeStatusCacheCleanup(void) {
+  if (!gXnodeStatusCache.inited) return;
+
+  (void)taosThreadMutexLock(&gXnodeStatusCache.mutex);
+  if (gXnodeStatusCache.pHash != NULL) {
+    taosHashCleanup(gXnodeStatusCache.pHash);
+    gXnodeStatusCache.pHash = NULL;
+  }
+  (void)taosThreadMutexUnlock(&gXnodeStatusCache.mutex);
+
+  (void)taosThreadMutexDestroy(&gXnodeStatusCache.mutex);
+  gXnodeStatusCache.inited = false;
+}
+
+// Drop the cached probe result after a DRAIN/UNDRAIN changes the persisted
+// status: the previous entry would otherwise keep SHOW XNODES reporting the
+// old state for up to one TTL.
+static void mndXnodeStatusCacheInvalidate(int32_t id) {
+  if (!gXnodeStatusCache.inited || gXnodeStatusCache.pHash == NULL) return;
+  (void)taosThreadMutexLock(&gXnodeStatusCache.mutex);
+  // Bump the generation even when the key is absent: a probe that started
+  // before this invalidation must not write its stale result back.
+  gXnodeStatusCache.generation++;
+  int32_t code = taosHashRemove(gXnodeStatusCache.pHash, &id, sizeof(id));
+  (void)taosThreadMutexUnlock(&gXnodeStatusCache.mutex);
+  if (code != 0) {
+    // Best effort: a failed removal only keeps the stale entry for one TTL.
+    mDebug("xnode:%d, failed to drop the cached show status since %s", id, tstrerror(code));
+  }
+}
+
+static int32_t mndGetXnodeShowStatusCached(SXnodeObj *pObj, char *status, int32_t statusLen) {
+  if (!gXnodeStatusCache.inited || gXnodeStatusCache.pHash == NULL) {
+    return mndGetXnodeShowStatus(pObj, status, statusLen);
+  }
+
+  int32_t  id = pObj->id;
+  int64_t  now = taosGetTimestampMs();
+  int32_t  code = 0;
+  uint64_t generation = 0;
+
+  (void)taosThreadMutexLock(&gXnodeStatusCache.mutex);
+  SXnodeStatusCacheEntry *p = taosHashGet(gXnodeStatusCache.pHash, &id, sizeof(id));
+  if (p != NULL && now >= p->fetchedMs && now - p->fetchedMs < MND_XNODE_STATUS_CACHE_TTL_MS) {
+    code = p->code;
+    if (code == 0) {
+      tstrncpy(status, p->status, statusLen);
+    } else {
+      terrno = code;  // keep the caller's error log meaningful on a cached failure
+    }
+    (void)taosThreadMutexUnlock(&gXnodeStatusCache.mutex);
+    return code;
+  }
+  generation = gXnodeStatusCache.generation;
+  (void)taosThreadMutexUnlock(&gXnodeStatusCache.mutex);
+
+  SXnodeStatusCacheEntry entry = {0};
+  entry.id = id;
+  entry.code = mndGetXnodeShowStatus(pObj, entry.status, sizeof(entry.status));
+  entry.fetchedMs = taosGetTimestampMs();
+
+  (void)taosThreadMutexLock(&gXnodeStatusCache.mutex);
+  int32_t cacheCode = 0;
+  if (gXnodeStatusCache.generation != generation) {
+    // A DRAIN/UNDRAIN apply invalidated the cache while this probe was running;
+    // do not write back the pre-invalidation result. Return it for this caller
+    // (the SHOW started before the state change) and let the next SHOW re-probe.
+    cacheCode = 0;
+  } else {
+    cacheCode = taosHashPut(gXnodeStatusCache.pHash, &id, sizeof(id), &entry, sizeof(entry));
+  }
+  (void)taosThreadMutexUnlock(&gXnodeStatusCache.mutex);
+  if (cacheCode != 0) {
+    // The status itself was probed successfully; a failed cache insert only
+    // costs the next caller another probe.
+    mDebug("xnode:%d, failed to cache show status since %s", id, tstrerror(cacheCode));
+  }
+
+  code = entry.code;
+  if (code == 0) tstrncpy(status, entry.status, statusLen);
+  return code;
+}
+
 static int8_t mndXnodeDesiredStateFromStatus(const char *status) {
   if (status != NULL &&
       (strcasecmp(status, "queued") == 0 || strcasecmp(status, "running") == 0 ||
@@ -318,6 +439,10 @@ int32_t mndInitXnode(SMnode *pMnode) {
   mndAddShowRetrieveHandle(pMnode, TSDB_MGMT_TABLE_XNODE_AGENTS, mndRetrieveXnodeAgents);
   mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_XNODE_AGENTS, mndCancelGetNextXnodeAgent);
 
+  // A failure here only disables status caching; the probe still runs per row.
+  (void)mndXnodeStatusCacheInit();
+  terrno = 0;
+
   return 0;
 }
 
@@ -367,7 +492,7 @@ static void swapFields(int32_t *newLen, char **ppNewStr, int32_t *oldLen, char *
 
 /** xnode section **/
 
-void mndCleanupXnode(SMnode *pMnode) {}
+void mndCleanupXnode(SMnode *pMnode) { mndXnodeStatusCacheCleanup(); }
 
 SXnodeObj *mndAcquireXnode(SMnode *pMnode, int32_t xnodeId) {
   SXnodeObj *pObj = sdbAcquire(pMnode->pSdb, SDB_XNODE, &xnodeId);
@@ -516,6 +641,12 @@ int32_t mndXnodeActionUpdate(SSdb *pSdb, SXnodeObj *pOld, SXnodeObj *pNew) {
     pOld->updateTime = pNew->updateTime;
   }
   taosWUnLockLatch(&pOld->lock);
+
+  // The persisted status changed. Drop the cached probe result here, in the sdb
+  // apply callback, rather than at transaction-prepare time: an asynchronous
+  // UNDRAIN returns ACTION_IN_PROGRESS before the commit lands, and a SHOW in
+  // between could re-cache the old state with no later invalidation.
+  mndXnodeStatusCacheInvalidate(pOld->id);
   return 0;
 }
 
@@ -1881,6 +2012,13 @@ _OVER:
   TAOS_RETURN(code);
 }
 
+// Positions of the expensive columns in the xnode schemas.
+#define MND_XNODES_STATUS_COL_IDX      2
+#define MND_XNODE_TASKS_FROM_COL_IDX   2
+#define MND_XNODE_TASKS_TO_COL_IDX     3
+#define MND_XNODE_TASKS_PARSER_COL_IDX 4
+#define MND_XNODE_JOBS_CONFIG_COL_IDX  2
+
 static int32_t mndRetrieveXnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows) {
   SMnode    *pMnode = pReq->info.node;
   SSdb      *pSdb = pMnode->pSdb;
@@ -1906,15 +2044,20 @@ static int32_t mndRetrieveXnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
     code = colDataSetVal(pColInfo, numOfRows, (const char *)buf, false);
     if (code != 0) goto _end;
 
-    if (mndGetXnodeShowStatus(pObj, status, TSDB_XNODE_STATUS_LEN) == 0) {
-      STR_TO_VARSTR(buf, status);
-    } else {
-      mDebug("xnode:%d, status request err: %s", pObj->id, tstrerror(terrno));
-      STR_TO_VARSTR(buf, "offline");
-    }
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    code = colDataSetVal(pColInfo, numOfRows, buf, false);
-    if (code != 0) goto _end;
+    if (!mndShowColRequested(pShow, MND_XNODES_STATUS_COL_IDX)) {
+      // Avoid the synchronous HTTP status probe when the column is not projected.
+      colDataSetNULL(pColInfo, numOfRows);
+    } else {
+      if (mndGetXnodeShowStatusCached(pObj, status, TSDB_XNODE_STATUS_LEN) == 0) {
+        STR_TO_VARSTR(buf, status);
+      } else {
+        mDebug("xnode:%d, status request err: %s", pObj->id, tstrerror(terrno));
+        STR_TO_VARSTR(buf, "offline");
+      }
+      code = colDataSetVal(pColInfo, numOfRows, buf, false);
+      if (code != 0) goto _end;
+    }
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
     code = colDataSetVal(pColInfo, numOfRows, (const char *)&pObj->createTime, false);
@@ -5869,6 +6012,19 @@ static int32_t mndXnodeMergeUpdateJobSixStar(const SXnodeJobObj *pOld, const SMU
   return code;
 }
 
+// Parse the bare `id = N` value pushed into filterTb. Only a complete, positive int32 is
+// accepted; anything else falls back to the linear scan.
+static bool mndXnodeParseTaskIdFilter(const char *value, int32_t *pId) {
+  if (value == NULL || value[0] == '\0') return false;
+
+  char     *end = NULL;
+  int64_t v = taosStr2Int64(value, &end, 10);
+  if (end == value || *end != '\0' || v <= 0 || v > INT32_MAX) return false;
+
+  *pId = (int32_t)v;
+  return true;
+}
+
 static int32_t mndRetrieveXnodeTasks(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows) {
   SMnode        *pMnode = pReq->info.node;
   SSdb          *pSdb = pMnode->pSdb;
@@ -5878,13 +6034,42 @@ static int32_t mndRetrieveXnodeTasks(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock
   char           buf[VARSTR_HEADER_SIZE + TSDB_XNODE_TASK_SOURCE_LEN];
   int32_t        code = 0;
   SUserObj      *pOperUser = NULL;
+  int32_t        pointId = 0;
+  bool           pointLookup = mndXnodeParseTaskIdFilter(pShow->filterTb, &pointId);
+  if (!pointLookup && pShow->xnodeRetrieveFilterType == XNODE_RETRIEVE_FILTER_ID_EQ &&
+      pShow->xnodeRetrieveFilterValue > 0 && pShow->xnodeRetrieveFilterValue <= INT32_MAX) {
+    // SHOW XNODE TASKS already pushes the id equality into the show object.
+    pointId = (int32_t)pShow->xnodeRetrieveFilterValue;
+    pointLookup = true;
+  }
+  bool           pointFetched = false;
   mDebug("show.type:%d, %s:%d: retrieve xnode tasks with rows: %d", pShow->type, __FILE__, __LINE__, rows);
 
   TAOS_CHECK_GOTO(mndAcquireUser(pMnode, pReq->info.conn.user, &pOperUser), NULL, _end);
 
   while (numOfRows < rows) {
-    pShow->pIter = sdbFetch(pSdb, SDB_XNODE_TASK, pShow->pIter, (void **)&pObj);
-    if (pShow->pIter == NULL) break;
+    if (pointLookup) {
+      if (pointFetched || pShow->pointConsumed) break;
+      pointFetched = true;
+      pObj = sdbAcquire(pSdb, SDB_XNODE_TASK, &pointId);
+      if (pObj == NULL) {
+        // Missing task means an empty result, not an error (design 5.12.2).
+        terrno = 0;
+        pShow->pointConsumed = true;
+        break;
+      }
+      pShow->pointConsumed = true;
+    } else {
+      pShow->pIter = sdbFetch(pSdb, SDB_XNODE_TASK, pShow->pIter, (void **)&pObj);
+      if (pShow->pIter == NULL) break;
+    }
+
+    // Apply the task_id filter before the per-row permission probe. A row that matches the
+    // filter still runs the unchanged permission check below.
+    if (!mndXnodeShowFilterMatches(pShow->xnodeRetrieveFilterType, pShow->xnodeRetrieveFilterValue, pObj->id, 0)) {
+      sdbRelease(pSdb, pObj);
+      continue;
+    }
 
     if (!pOperUser->superUser) {
       bool isOwner = pObj->ownerId != 0 && pObj->ownerId == pOperUser->uid;
@@ -5904,11 +6089,6 @@ static int32_t mndRetrieveXnodeTasks(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock
       }
     }
 
-    if (!mndXnodeShowFilterMatches(pShow->xnodeRetrieveFilterType, pShow->xnodeRetrieveFilterValue, pObj->id, 0)) {
-      sdbRelease(pSdb, pObj);
-      continue;
-    }
-
     cols = 0;
     // id
     SColumnInfoData *pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
@@ -5924,7 +6104,9 @@ static int32_t mndRetrieveXnodeTasks(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock
 
     // from
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    if (pObj->sourceDsnLen > 0 && pObj->sourceDsn != NULL) {
+    if (!mndShowColRequested(pShow, MND_XNODE_TASKS_FROM_COL_IDX)) {
+      colDataSetNULL(pColInfo, numOfRows);
+    } else if (pObj->sourceDsnLen > 0 && pObj->sourceDsn != NULL) {
       if (pShow->xnodeOutputMode == XNODE_SHOW_OUTPUT_PLAINTEXT) {
         // PLAINTEXT keeps the zero-allocation stack path. buf holds at most the
         // stored DSN limit; the show schema is wider (2x) to fit protected output.
@@ -5942,7 +6124,9 @@ static int32_t mndRetrieveXnodeTasks(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock
 
     // to
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    if (pObj->sinkDsnLen > 0 && pObj->sinkDsn != NULL) {
+    if (!mndShowColRequested(pShow, MND_XNODE_TASKS_TO_COL_IDX)) {
+      colDataSetNULL(pColInfo, numOfRows);
+    } else if (pObj->sinkDsnLen > 0 && pObj->sinkDsn != NULL) {
       if (pShow->xnodeOutputMode == XNODE_SHOW_OUTPUT_PLAINTEXT) {
         buf[0] = 0;
         STR_WITH_MAXSIZE_TO_VARSTR(buf, pObj->sinkDsn, VARSTR_HEADER_SIZE + TSDB_XNODE_TASK_SINK_LEN);
@@ -5957,12 +6141,13 @@ static int32_t mndRetrieveXnodeTasks(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock
     }
 
     // parser
-    if (pObj->parserLen > 0 && pObj->parser != NULL) {
-      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+    pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+    if (!mndShowColRequested(pShow, MND_XNODE_TASKS_PARSER_COL_IDX)) {
+      colDataSetNULL(pColInfo, numOfRows);
+    } else if (pObj->parserLen > 0 && pObj->parser != NULL) {
       code = mndSetXnodeBlobColumn(pColInfo, numOfRows, pObj->parser, pObj->parserLen);
       if (code != 0) goto _end;
     } else {
-      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
       colDataSetNULL(pColInfo, numOfRows);
     }
 
@@ -6060,6 +6245,7 @@ static int32_t mndRetrieveXnodeTasks(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock
 
     numOfRows++;
     sdbRelease(pSdb, pObj);
+    if (pointLookup) break;  // a single pushed-down id yields at most one row
   }
 
 _end:
@@ -7869,7 +8055,9 @@ static int32_t mndRetrieveXnodeJobs(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock 
 
     // config
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    if (pShow->xnodeOutputMode == XNODE_SHOW_OUTPUT_PLAINTEXT) {
+    if (!mndShowColRequested(pShow, MND_XNODE_JOBS_CONFIG_COL_IDX)) {
+      colDataSetNULL(pColInfo, numOfRows);
+    } else if (pShow->xnodeOutputMode == XNODE_SHOW_OUTPUT_PLAINTEXT) {
       // PLAINTEXT keeps the zero-allocation direct write into the column buffer.
       code = mndSetXnodeBlobColumn(pColInfo, numOfRows, pObj->config, pObj->configLen);
       if (code != 0) goto _end;

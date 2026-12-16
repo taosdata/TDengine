@@ -113,6 +113,11 @@ void    sclFreeParam(SScalarParam* param);
 int32_t scalarAssignPlaceHolderRes(SColumnInfoData* pResColData, int64_t offset, int64_t rows, int16_t funcId, const void* pExtraParams, SNode* pParamNode);
 int32_t scalarGetOperatorParamNum(EOperatorType type);
 int32_t scalarGenerateSetFromList(void **data, void *pNode, uint32_t type, STypeMod typeMod, int8_t processType);
+// Convert a literal to colType and return a malloc'd buffer in block representation
+// (var-length values keep their length prefix). The caller frees *ppBuf. NULL,
+// placeholder and overflow values are rejected.
+int32_t scalarConvertValueToColumn(SValueNode *pValue, int32_t colType, STypeMod typeMod,
+                                   void **ppBuf, int32_t *pLen);
 
 int32_t  vectorGetConvertType(int32_t type1, int32_t type2);
 int32_t  vectorConvertSingleColImpl(const SScalarParam *pIn, SScalarParam *pOut, int8_t *overflow, int32_t startIndex,

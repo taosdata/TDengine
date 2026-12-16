@@ -1074,7 +1074,12 @@ END:
   taosMemoryFree(string);
 }
 
-static int32_t buildResult(SMqTopicObj *pTopic, int32_t *numOfRows, SMnode *pMnode, SSDataBlock *pBlock) {
+// Positions of the expensive columns in topicSchema.
+#define MND_TOPIC_SQL_COL_IDX    3
+#define MND_TOPIC_SCHEMA_COL_IDX 4
+
+static int32_t buildResult(SMqTopicObj *pTopic, int32_t *numOfRows, SMnode *pMnode, SSDataBlock *pBlock,
+                           const SShowObj *pShow) {
   SColumnInfoData *pColInfo = NULL;
   SName            n = {0};
   int32_t          cols = 0;
@@ -1082,6 +1087,8 @@ static int32_t buildResult(SMqTopicObj *pTopic, int32_t *numOfRows, SMnode *pMno
   char *           sql = NULL;
   int32_t          code = 0;
   int32_t          lino = 0;
+  bool             needSql = mndShowColRequested(pShow, MND_TOPIC_SQL_COL_IDX);
+  bool             needSchema = mndShowColRequested(pShow, MND_TOPIC_SCHEMA_COL_IDX);
 
   taosRLockLatch(&pTopic->lock);
 
@@ -1106,37 +1113,42 @@ static int32_t buildResult(SMqTopicObj *pTopic, int32_t *numOfRows, SMnode *pMno
   MND_TMQ_NULL_CHECK(pColInfo);
   MND_TMQ_RETURN_CHECK(colDataSetVal(pColInfo, *numOfRows, (const char *)&pTopic->createTime, false));
 
-  sql = taosMemoryMalloc(strlen(pTopic->sql) + VARSTR_HEADER_SIZE);
-  MND_TMQ_NULL_CHECK(sql);
-  STR_TO_VARSTR(sql, pTopic->sql);
-
   pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
   MND_TMQ_NULL_CHECK(pColInfo);
-  MND_TMQ_RETURN_CHECK(colDataSetVal(pColInfo, *numOfRows, (const char *)sql, false));
-
-  taosMemoryFreeClear(sql);
-
-  schemaJson = taosMemoryMalloc(TSDB_SHOW_SCHEMA_JSON_LEN + VARSTR_HEADER_SIZE);
-  MND_TMQ_NULL_CHECK(schemaJson);
-  if (pTopic->subType == TOPIC_SUB_TYPE__COLUMN) {
-    schemaToJson(pTopic->schema.pSchema, pTopic->schema.nCols, schemaJson);
-  } else if (pTopic->subType == TOPIC_SUB_TYPE__TABLE) {
-    SStbObj *pStb = mndAcquireStb(pMnode, pTopic->stbName);
-    if (pStb == NULL) {
-      STR_TO_VARSTR(schemaJson, "NULL");
-      mError("mndRetrieveTopic mndAcquireStb null stbName:%s", pTopic->stbName);
-    } else {
-      schemaToJson(pStb->pColumns, pStb->numOfColumns, schemaJson);
-      mndReleaseStb(pMnode, pStb);
-    }
+  if (needSql) {
+    sql = taosMemoryMalloc(strlen(pTopic->sql) + VARSTR_HEADER_SIZE);
+    MND_TMQ_NULL_CHECK(sql);
+    STR_TO_VARSTR(sql, pTopic->sql);
+    MND_TMQ_RETURN_CHECK(colDataSetVal(pColInfo, *numOfRows, (const char *)sql, false));
+    taosMemoryFreeClear(sql);
   } else {
-    STR_TO_VARSTR(schemaJson, "NULL");
+    colDataSetNULL(pColInfo, *numOfRows);
   }
 
   pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
   MND_TMQ_NULL_CHECK(pColInfo);
-  MND_TMQ_RETURN_CHECK(colDataSetVal(pColInfo, *numOfRows, (const char *)schemaJson, false));
-  taosMemoryFreeClear(schemaJson);
+  if (needSchema) {
+    schemaJson = taosMemoryMalloc(TSDB_SHOW_SCHEMA_JSON_LEN + VARSTR_HEADER_SIZE);
+    MND_TMQ_NULL_CHECK(schemaJson);
+    if (pTopic->subType == TOPIC_SUB_TYPE__COLUMN) {
+      schemaToJson(pTopic->schema.pSchema, pTopic->schema.nCols, schemaJson);
+    } else if (pTopic->subType == TOPIC_SUB_TYPE__TABLE) {
+      SStbObj *pStb = mndAcquireStb(pMnode, pTopic->stbName);
+      if (pStb == NULL) {
+        STR_TO_VARSTR(schemaJson, "NULL");
+        mError("mndRetrieveTopic mndAcquireStb null stbName:%s", pTopic->stbName);
+      } else {
+        schemaToJson(pStb->pColumns, pStb->numOfColumns, schemaJson);
+        mndReleaseStb(pMnode, pStb);
+      }
+    } else {
+      STR_TO_VARSTR(schemaJson, "NULL");
+    }
+    MND_TMQ_RETURN_CHECK(colDataSetVal(pColInfo, *numOfRows, (const char *)schemaJson, false));
+    taosMemoryFreeClear(schemaJson);
+  } else {
+    colDataSetNULL(pColInfo, *numOfRows);
+  }
 
   (*numOfRows)++;
 
@@ -1184,14 +1196,19 @@ static int32_t mndRetrieveTopic(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBl
       }
     }
 
-    MND_TMQ_RETURN_CHECK(buildResult(pTopic, &numOfRows, pMnode, pBlock));
+    MND_TMQ_RETURN_CHECK(buildResult(pTopic, &numOfRows, pMnode, pBlock, pShow));
     sdbRelease(pSdb, pTopic);
     pTopic = NULL;
   }
   pShow->numOfRows += numOfRows;
 
 END:
-  sdbCancelFetch(pSdb, pShow->pIter);
+  if (code != TSDB_CODE_SUCCESS) {
+    if (pShow->pIter != NULL) {
+      sdbCancelFetch(pSdb, pShow->pIter);
+      pShow->pIter = NULL;
+    }
+  }
   sdbRelease(pSdb, pTopic);
   mndReleaseUser(pMnode, pOperUser);
   if (code != TSDB_CODE_SUCCESS) {

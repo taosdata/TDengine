@@ -1634,6 +1634,18 @@ static int32_t mndRetrieveArbGroups(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock 
   int32_t    code = 0;
   int32_t    lino = 0;
 
+// On a column error the generic RETRIEVE_CHECK_GOTO cannot be used: this
+// retrieve holds pGroup->mutex, so the error path must unlock before it
+// releases the group and cancels the iterator.
+#define ARB_RETRIEVE_CHECK_GOTO(CMD)       \
+  do {                                     \
+    code = (CMD);                          \
+    if (code != TSDB_CODE_SUCCESS) {       \
+      lino = __LINE__;                     \
+      goto _UNLOCK;                        \
+    }                                      \
+  } while (0)
+
   while (numOfRows < rows) {
     pShow->pIter = sdbFetch(pSdb, SDB_ARBGROUP, pShow->pIter, (void **)&pGroup);
     if (pShow->pIter == NULL) break;
@@ -1654,23 +1666,22 @@ static int32_t mndRetrieveArbGroups(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock 
 
     char dbname[TSDB_DB_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
     STR_WITH_MAXSIZE_TO_VARSTR(dbname, mndGetDbStr(dbNameInGroup), TSDB_ARB_TOKEN_SIZE + VARSTR_HEADER_SIZE);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)dbname, false), pGroup, &lino, _OVER);
+    ARB_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)dbname, false));
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&pGroup->vgId, false), pGroup, &lino, _OVER);
+    ARB_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&pGroup->vgId, false));
 
     for (int i = 0; i < TSDB_ARB_GROUP_MEMBER_NUM; i++) {
       SArbGroupMember *pMember = &pGroup->members[i];
       pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-      RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&pMember->info.dnodeId, false), pGroup,
-                          &lino, _OVER);
+      ARB_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&pMember->info.dnodeId, false));
     }
 
     mInfo("arbgroup:%d, arb group sync:%d, code:%s, update time:%" PRId64, pGroup->vgId, pGroup->isSync,
           tstrerror(pGroup->code), pGroup->updateTimeMs);
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&pGroup->isSync, false), pGroup, &lino, _OVER);
+    ARB_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&pGroup->isSync, false));
 
     char strCheckSyncCode[100] = {0};
     char bufUpdateTime[40] = {0};
@@ -1680,22 +1691,21 @@ static int32_t mndRetrieveArbGroups(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock 
     char checkSyncCode[100 + VARSTR_HEADER_SIZE] = {0};
     STR_WITH_MAXSIZE_TO_VARSTR(checkSyncCode, strCheckSyncCode, 100 + VARSTR_HEADER_SIZE);
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)checkSyncCode, false), pGroup, &lino, _OVER);
+    ARB_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)checkSyncCode, false));
 
     if (pGroup->assignedLeader.assignedDnodeId != 0) {
       pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-      RETRIEVE_CHECK_GOTO(
-          colDataSetVal(pColInfo, numOfRows, (const char *)&pGroup->assignedLeader.assignedDnodeId, false), pGroup,
-          &lino, _OVER);
+      ARB_RETRIEVE_CHECK_GOTO(
+          colDataSetVal(pColInfo, numOfRows, (const char *)&pGroup->assignedLeader.assignedDnodeId, false));
 
       char token[TSDB_ARB_TOKEN_SIZE + VARSTR_HEADER_SIZE] = {0};
       STR_WITH_MAXSIZE_TO_VARSTR(token, pGroup->assignedLeader.token, TSDB_ARB_TOKEN_SIZE + VARSTR_HEADER_SIZE);
       pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-      RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)token, false), pGroup, &lino, _OVER);
+      ARB_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)token, false));
 
       pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-      RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&pGroup->assignedLeader.assignAcked, false),
-                          pGroup, &lino, _OVER);
+      ARB_RETRIEVE_CHECK_GOTO(
+          colDataSetVal(pColInfo, numOfRows, (const char *)&pGroup->assignedLeader.assignAcked, false));
     } else {
       pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
       colDataSetNULL(pColInfo, numOfRows);
@@ -1713,12 +1723,32 @@ static int32_t mndRetrieveArbGroups(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock 
     sdbRelease(pSdb, pGroup);
   }
 
+  // Normal completion (page full or iteration end): keep the iterator for the
+  // next page and skip the error-only unlock/cancel path.
+  goto _OVER;
+
+_UNLOCK:
+  if (pGroup != NULL) {
+    (void)taosThreadMutexUnlock(&pGroup->mutex);
+    sdbRelease(pSdb, pGroup);
+    pGroup = NULL;
+  }
+  if (pShow->pIter != NULL) {
+    sdbCancelFetch(pSdb, pShow->pIter);
+    pShow->pIter = NULL;
+  }
+
 _OVER:
-  if (code != 0) mError("arbgroup:0, failed to restrieve arb group at line:%d, since %s", lino, tstrerror(code));
+  if (code != 0) {
+    mError("arbgroup:0, failed to restrieve arb group at line:%d, since %s", lino, tstrerror(code));
+    return code;
+  }
   pShow->numOfRows += numOfRows;
 
   return numOfRows;
 }
+
+#undef ARB_RETRIEVE_CHECK_GOTO
 
 static void mndCancelGetNextArbGroup(SMnode *pMnode, void *pIter) {
   SSdb *pSdb = pMnode->pSdb;

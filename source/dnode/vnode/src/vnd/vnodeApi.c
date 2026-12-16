@@ -149,6 +149,7 @@ void initMetadataAPI(SStoreMeta* pMeta) {
   pMeta->ctbCursorNext = metaCtbCursorNext;
   pMeta->getDBSize = vnodeGetDBSize;
   pMeta->getLastCacheStats = vnodeGetLastCacheStats;
+  pMeta->getLastCacheStatsBasic = vnodeGetLastCacheStatsBasic;
 
   pMeta->metaGetCachedRefDbs = metaGetCachedRefDbs;
   pMeta->metaPutRefDbsToCache = metaPutRefDbsToCache;

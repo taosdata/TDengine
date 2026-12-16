@@ -30,6 +30,7 @@ static int32_t  mndInstanceInsert(SSdb *pSdb, SInstanceObj *pInstance);
 static int32_t  mndInstanceUpdate(SSdb *pSdb, SInstanceObj *pOld, SInstanceObj *pNew);
 static int32_t  mndInstanceDelete(SSdb *pSdb, SInstanceObj *pInstance);
 static int32_t  mndRetrieveInstance(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows);
+static void     mndCancelGetNextInstance(SMnode *pMnode, void *pIter);
 static int32_t  mndProcessInstanceRegister(SRpcMsg *pReq);
 static int32_t  mndProcessInstanceList(SRpcMsg *pReq);
 static int32_t  mndProcessInstanceTimer(SRpcMsg *pReq);
@@ -52,6 +53,7 @@ int32_t mndInitInstance(SMnode *pMnode) {
   TAOS_CHECK_RETURN(sdbSetTable(pMnode->pSdb, table));
 
   mndAddShowRetrieveHandle(pMnode, TSDB_MGMT_TABLE_INSTANCE, mndRetrieveInstance);
+  mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_INSTANCE, mndCancelGetNextInstance);
   mndSetMsgHandle(pMnode, TDMT_MND_REGISTER_INSTANCE, mndProcessInstanceRegister);
   mndSetMsgHandle(pMnode, TDMT_MND_LIST_INSTANCES, mndProcessInstanceList);
   mndSetMsgHandle(pMnode, TDMT_MND_INSTANCE_TIMER, mndProcessInstanceTimer);
@@ -499,5 +501,10 @@ _OVER:
   }
 
   return numOfRows;
+}
+
+static void mndCancelGetNextInstance(SMnode *pMnode, void *pIter) {
+  SSdb *pSdb = pMnode->pSdb;
+  sdbCancelFetchByType(pSdb, pIter, SDB_INSTANCE);
 }
 

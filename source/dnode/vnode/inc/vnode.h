@@ -91,6 +91,7 @@ ESyncRole vnodeGetRole(SVnode *pVnode);
 int32_t   vnodeGetArbToken(SVnode *pVnode, char *outToken);
 int32_t   vnodeGetDBSize(void *pVnode, SDbSizeStatisInfo *pInfo);
 int32_t   vnodeGetLastCacheStats(void *pVnode, SLastCacheStats *pStats);
+int32_t   vnodeGetLastCacheStatsBasic(void *pVnode, int32_t *pDnodeId);
 void      vnodeSetDnodeId(int32_t dnodeId);
 int32_t   vnodeGetDnodeId(void);
 
