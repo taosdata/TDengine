@@ -1010,8 +1010,12 @@ int32_t queryCreateTableMetaFromMsg(STableMetaRsp *msg, bool isStb, STableMeta *
   pTableMeta->tversion = msg->tversion;
   pTableMeta->rversion = msg->rversion;
   pTableMeta->ownerId = msg->ownerId;
-  pTableMeta->flag = msg->flag;
-  pTableMeta->secLvl = msg->secLvl;  // explicit copy: bit-field positions differ between STableMetaRsp and STableMeta
+  // STableMetaRsp.flag and STableMeta.flag use different bit-field layouts:
+  // STableMetaRsp secLvl sits at bits 5-7, while STableMeta uses bit 6 for
+  // extSrcSynthetic. Copy only the fields with matching semantics so secLvl
+  // never pollutes extSrcSynthetic/reserved on local tables.
+  pTableMeta->isAudit = msg->isAudit;
+  pTableMeta->secLvl = msg->secLvl;
   pTableMeta->secureDelete = msg->secureDelete;
   if (msg->virtualStb) {
     pTableMeta->virtualStb = 1;
