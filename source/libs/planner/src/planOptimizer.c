@@ -4412,7 +4412,13 @@ static EDealRes pdcCheckTableResType(SNode* pNode, void* pContext) {
     case QUERY_NODE_GROUPING_SET:
       break;
     case QUERY_NODE_FUNCTION: {
-      SFunctionNode*         pFunc = (SFunctionNode*)pNode;
+      SFunctionNode* pFunc = (SFunctionNode*)pNode;
+      // A selector or an IS NULL predicate can retain an unmatched row.
+      if (fmIsSampleM4(pFunc)) {
+        pCxt->leftColNonNull = false;
+        pCxt->rightColNonNull = false;
+        return DEAL_RES_END;
+      }
       SCpdIsMultiTableResCxt cxt = {.pLeftTbls = pCxt->pLeftTbls,
                                     .pRightTbls = pCxt->pRightTbls,
                                     .haveLeftCol = false,
@@ -6230,19 +6236,43 @@ static EOrder sortPriKeyOptGetPriKeyOrder(SSortLogicNode* pSort) {
   return ((SOrderByExprNode*)nodesListGetNode(pSort->pSortKeys, 0))->order;
 }
 
-static bool sortPriKeyOptHasUnsupportedPkFunc(SLogicNode* pLogicNode, EOrder sortOrder) {
-  if (sortOrder == ORDER_ASC) {
-    return false;
+static bool sampleWindowReordersKey(SLogicNode* pNode, SNode* pKey) {
+  SWindowLogicNode* pWindow = (SWindowLogicNode*)pNode;
+  bool selectsRows = false;
+  SNode* pExpr = NULL;
+  FOREACH(pExpr, pWindow->pFuncs) {
+    if (nodeType(pExpr) != QUERY_NODE_FUNCTION) continue;
+    SFunctionNode* pFunc = (SFunctionNode*)pExpr;
+    if (fmIsSampleM4(pFunc)) selectsRows = true;
+    // The interval boundary stays constant across all selected rows.
+    if (pWindow->winType == WINDOW_TYPE_INTERVAL && !pWindow->partType &&
+        !pNode->pLimit && !pNode->pSlimit && pKey &&
+        nodeType(pKey) == QUERY_NODE_COLUMN &&
+        (pFunc->funcType == FUNCTION_TYPE_WSTART ||
+         pFunc->funcType == FUNCTION_TYPE_WEND) &&
+        isColRefExpr((SColumnNode*)pKey, (SExprNode*)pFunc)) {
+      return false;
+    }
   }
+  return selectsRows;
+}
 
+static bool sortPriKeyOptHasUnsupportedPkFunc(SLogicNode* pLogicNode,
+                                              SSortLogicNode* pSort) {
+  SOrderByExprNode* pOrder =
+      (SOrderByExprNode*)nodesListGetNode(pSort->pSortKeys, 0);
   SNodeList* pFuncList = NULL;
   switch (nodeType(pLogicNode)) {
     case QUERY_NODE_LOGIC_PLAN_AGG:
       pFuncList = ((SAggLogicNode*)pLogicNode)->pAggFuncs;
       break;
-    case QUERY_NODE_LOGIC_PLAN_WINDOW:
+    case QUERY_NODE_LOGIC_PLAN_WINDOW: {
+      SNode* pKey = pLogicNode->pParent == (SLogicNode*)pSort ?
+                    pOrder->pExpr : NULL;
+      if (sampleWindowReordersKey(pLogicNode, pKey)) return true;
       pFuncList = ((SWindowLogicNode*)pLogicNode)->pFuncs;
       break;
+    }
     case QUERY_NODE_LOGIC_PLAN_PARTITION:
       pFuncList = ((SPartitionLogicNode*)pLogicNode)->pAggFuncs;
       break;
@@ -6265,7 +6295,9 @@ static bool sortPriKeyOptHasUnsupportedPkFunc(SLogicNode* pLogicNode, EOrder sor
       continue;
     }
     SFunctionNode* pFuncNode = (SFunctionNode*)pNode;
-    if (pFuncNode->hasPk &&
+    if (nodeType(pLogicNode) != QUERY_NODE_LOGIC_PLAN_WINDOW &&
+        fmIsSampleM4(pFuncNode)) return true;
+    if (pOrder->order != ORDER_ASC && pFuncNode->hasPk &&
         (pFuncNode->funcType == FUNCTION_TYPE_DIFF || pFuncNode->funcType == FUNCTION_TYPE_DERIVATIVE ||
          pFuncNode->funcType == FUNCTION_TYPE_IRATE || pFuncNode->funcType == FUNCTION_TYPE_TWA ||
          pFuncNode->funcType == FUNCTION_TYPE_TWAVG_LINEAR || pFuncNode->funcType == FUNCTION_TYPE_TWAVG_LOCF ||
@@ -6322,7 +6354,7 @@ static int32_t sortPriKeyOptCollectVirtualScan(SVirtualScanLogicNode* pScan,
 int32_t sortPriKeyOptGetSequencingNodesImpl(SLogicNode* pNode, bool groupSort, SSortLogicNode* pSort,
                                             bool* pNotOptimize, SNodeList** pSequencingNodes, bool* keepSort) {
   EOrder sortOrder = sortPriKeyOptGetPriKeyOrder(pSort);
-  if (sortPriKeyOptHasUnsupportedPkFunc(pNode, sortOrder)) {
+  if (sortPriKeyOptHasUnsupportedPkFunc(pNode, pSort)) {
     *pNotOptimize = true;
     return TSDB_CODE_SUCCESS;
   }
@@ -6999,8 +7031,10 @@ static EOrder joinInputExplicitPKOrder(SLogicNode* pNode, SNode* pKey,
     return TSDB_ORDER_NONE;
   }
 
-  // Partition and unordered JOIN output cannot inherit a descendant Sort.
+  // These outputs cannot inherit a descendant Sort on the join key.
   if (QUERY_NODE_LOGIC_PLAN_PARTITION == nodeType(pNode) ||
+      (QUERY_NODE_LOGIC_PLAN_WINDOW == nodeType(pNode) &&
+       sampleWindowReordersKey(pNode, NULL)) ||
       (QUERY_NODE_LOGIC_PLAN_JOIN == nodeType(pNode) &&
        (JOIN_ALGO_HASH == ((SJoinLogicNode*)pNode)->joinAlgo ||
         JOIN_ALGO_THETA == ((SJoinLogicNode*)pNode)->joinAlgo))) {

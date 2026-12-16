@@ -173,14 +173,17 @@ SResultRowEntryInfo* getResultEntryInfo(const SResultRow* pRow, int32_t index, c
   return (SResultRowEntryInfo*)((char*)pRow->pEntryInfo + offset[index]);
 }
 
-size_t getResultRowSize(SqlFunctionCtx* pCtx, int32_t numOfOutput) {
-  int32_t rowSize = (numOfOutput * sizeof(SResultRowEntryInfo)) + sizeof(SResultRow);
-
-  for (int32_t i = 0; i < numOfOutput; ++i) {
-    rowSize += pCtx[i].resDataInfo.interBufSize;
+int32_t getResultRowLayout(const SqlFunctionCtx* ctx, int32_t count,
+                           int32_t* offsets, int32_t* rowSize) {
+  int64_t size = sizeof(SResultRow);
+  for (int32_t i = 0; i < count; ++i) {
+    if (offsets) offsets[i] = (int32_t)(size - sizeof(SResultRow));
+    int32_t bytes = ctx[i].resDataInfo.interBufSize;
+    size += (int64_t)sizeof(SResultRowEntryInfo) + bytes;
+    if (bytes < 0 || size > INT32_MAX) return TSDB_CODE_OUT_OF_RANGE;
   }
-
-  return rowSize;
+  if (rowSize) *rowSize = (int32_t)size;
+  return TSDB_CODE_SUCCESS;
 }
 
 // Convert buf read from rocksdb to result row
@@ -196,7 +199,10 @@ int32_t getResultRowFromBuf(SExprSupp* pSup, const char* inBuf, size_t inBufSize
   int32_t         code = TSDB_CODE_SUCCESS;
 
   // calculate the size of output buffer
-  *outBufSize = getResultRowSize(pCtx, pSup->numOfExprs);
+  int32_t rowSize = 0;
+  code = getResultRowLayout(pCtx, pSup->numOfExprs, NULL, &rowSize);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  *outBufSize = rowSize;
   *outBuf = taosMemoryMalloc(*outBufSize);
   if (*outBuf == NULL) {
     qError("failed to allocate memory for output buffer, size:%zu", *outBufSize);
@@ -252,7 +258,10 @@ int32_t putResultRowToBuf(SExprSupp* pSup, const char* inBuf, size_t inBufSize, 
   SqlFunctionCtx* pCtx = pSup->pCtx;
   int32_t*        offset = pSup->rowEntryInfoOffset;
   SResultRow*     pResultRow = (SResultRow*)inBuf;
-  size_t          rowSize = getResultRowSize(pCtx, pSup->numOfExprs);
+  int32_t         layoutSize = 0;
+  int32_t code = getResultRowLayout(pCtx, pSup->numOfExprs, NULL, &layoutSize);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  size_t rowSize = (size_t)layoutSize;
 
   if (rowSize > inBufSize) {
     qError("invalid input buffer size, rowSize:%zu, inBufSize:%zu", rowSize, inBufSize);
@@ -4134,6 +4143,10 @@ int32_t createExprFromOneNode(SExprInfo* pExp, SNode* pNode, int16_t slotId) {
         pExp->base.pParam[j].precision = pvn->node.resType.precision;
         code = nodesValueNodeToVariant(pvn, &pExp->base.pParam[j].param);
         QUERY_CHECK_CODE(code, lino, _end);
+      } else if (fmIsSampleM4(pFuncNode) ||
+                 pFuncNode->sampleParamIdx) {
+        code = TSDB_CODE_QRY_INVALID_INPUT;
+        QUERY_CHECK_CODE(code, lino, _end);
       }
     }
     pExp->pExpr->_function.bindExprID = ((SExprNode*)pNode)->bindExprID;
@@ -4370,6 +4383,7 @@ SqlFunctionCtx* createSqlFunctionCtx(SExprInfo* pExprInfo, int32_t numOfOutput, 
     return NULL;
   }
 
+  bool hasRowCount = false;
   for (int32_t i = 0; i < numOfOutput; ++i) {
     SExprInfo* pExpr = &pExprInfo[i];
 
@@ -4384,7 +4398,14 @@ SqlFunctionCtx* createSqlFunctionCtx(SExprInfo* pExprInfo, int32_t numOfOutput, 
       pCtx->functionId = pExpr->pExpr->_function.pFunctNode->funcId;
       pCtx->isPseudoFunc = fmIsWindowPseudoColumnFunc(pCtx->functionId) || fmIsPlaceHolderFunc(pCtx->functionId);
       pCtx->isNotNullFunc = fmIsNotNullOutputFunc(pCtx->functionId);
-      pCtx->ignoreResultRowCount = pExpr->pExpr->_function.pFunctNode->ignoreResultRowCount;
+      SFunctionNode* func = pExpr->pExpr->_function.pFunctNode;
+      pCtx->ignoreResultRowCount = func->ignoreResultRowCount;
+      pCtx->definesResultRowCount = fmIsSampleM4(func);
+      if (pCtx->definesResultRowCount) {
+        QUERY_CHECK_CONDITION(!hasRowCount, code, lino, _end,
+                              TSDB_CODE_QRY_INVALID_INPUT);
+        hasRowCount = true;
+      }
       // Cache the DISTINCT flag now, while the plan node is still alive. The cleanup path must not
       // reach back into pFunctNode: some operators (e.g. tdRollupCtxCleanup) destroy the target
       // node list before calling cleanupExprSupp, so reading it there is a use-after-free.
@@ -4458,10 +4479,8 @@ SqlFunctionCtx* createSqlFunctionCtx(SExprInfo* pExprInfo, int32_t numOfOutput, 
     pCtx->skipDynDataCheck = false;
   }
 
-  for (int32_t i = 1; i < numOfOutput; ++i) {
-    (*rowEntryInfoOffset)[i] = (int32_t)((*rowEntryInfoOffset)[i - 1] + sizeof(SResultRowEntryInfo) +
-                                         pFuncCtx[i - 1].resDataInfo.interBufSize);
-  }
+  code = getResultRowLayout(pFuncCtx, numOfOutput, *rowEntryInfoOffset, NULL);
+  QUERY_CHECK_CODE(code, lino, _end);
 
   code = setSelectValueColumnInfo(pFuncCtx, numOfOutput);
   QUERY_CHECK_CODE(code, lino, _end);

@@ -94,6 +94,61 @@ SStreamVcColsCache* sysTableScanAcquireVcColsCache(const SStoreMeta* pMeta, void
 
 namespace {
 
+TEST(AggregateResultLayout, EntryOffsetsAndRowSize) {
+  SqlFunctionCtx ctx[2] = {};
+  ctx[0].resDataInfo.interBufSize = 16;
+  ctx[1].resDataInfo.interBufSize = 32;
+  int32_t offsets[2] = {};
+  int32_t bytes = 0;
+  ASSERT_EQ(getResultRowLayout(ctx, 2, offsets, &bytes), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(offsets[0], 0);
+  EXPECT_EQ(offsets[1], (int32_t)sizeof(SResultRowEntryInfo) + 16);
+  EXPECT_EQ(bytes, (int32_t)(sizeof(SResultRow) +
+                             2 * sizeof(SResultRowEntryInfo)) + 48);
+  ctx[1].resDataInfo.interBufSize = INT32_MAX;
+  EXPECT_EQ(getResultRowLayout(ctx, 2, offsets, &bytes),
+            TSDB_CODE_OUT_OF_RANGE);
+}
+
+TEST(AggregateResultLayout, RepresentablePageStart) {
+  const int32_t limit = (1 << 28) - 1;
+  EXPECT_TRUE(resultRowFitsPage(limit, 2, limit + 2));
+  EXPECT_FALSE(resultRowFitsPage(limit + 1, 1, limit + 2));
+  EXPECT_FALSE(resultRowFitsPage(limit, 3, limit + 2));
+  EXPECT_FALSE(resultRowFitsPage(sizeof(SFilePage), UINT32_MAX, 4096));
+}
+
+TEST(AggregateResultLayout, ReopenRowAfterPageRotation) {
+  SDiskbasedBuf* buf = nullptr;
+  ASSERT_EQ(createDiskbasedBuf(&buf, 256, 512, "sample-page", tsTempDir), 0);
+  int32_t page = -1;
+  SResultRow* first = getNewResultRow(buf, &page, 192);
+  ASSERT_NE(first, nullptr);
+  first->numOfRows = 7;
+  SResultRowPosition pos = {first->pageId, first->offset};
+  releaseBufPage(buf, (char*)first - pos.offset);
+  SResultRow* second = getNewResultRow(buf, &page, 192);
+  ASSERT_NE(second, nullptr);
+  EXPECT_NE(second->pageId, pos.pageId);
+  releaseBufPage(buf, (char*)second - second->offset);
+  first = getResultRowByPos(buf, &pos, false);
+  ASSERT_NE(first, nullptr);
+  EXPECT_EQ(first->numOfRows, 7u);
+  releaseBufPage(buf, (char*)first - pos.offset);
+  destroyDiskbasedBuf(buf);
+}
+
+TEST(AggregateResultLayout, PageSizeRoundingAndBounds) {
+  uint32_t page = 0;
+  int64_t budget = 0;
+  ASSERT_EQ(getBufferPgSize(1024, &page, &budget), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(page, 4096u);
+  ASSERT_EQ(getBufferPgSize(1025, &page, &budget), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(page, 8192u);
+  EXPECT_EQ(budget, 24 * 1024 * 1024);
+  EXPECT_EQ(getBufferPgSize(INT32_MAX, &page, &budget), TSDB_CODE_INVALID_PARA);
+}
+
 TEST(VcColsCache, StreamScanCanBeCreatedWithoutReservingResultRows) {
   SSlotDescNode slot{};
   slot.type = QUERY_NODE_SLOT_DESC;

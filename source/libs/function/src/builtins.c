@@ -2192,11 +2192,41 @@ static int32_t translateSampleTail(SFunctionNode* pFunc, char* pErrBuf, int32_t 
     return invaildFuncParaTypeErrMsg(pErrBuf, len, pFunc->functionName);
   }
 
-  // set result type
-  pFunc->node.resType = (SDataType){.bytes = IS_STR_DATA_TYPE(colType) ? pSDataType->bytes : tDataTypes[colType].bytes,
-                                    .type = colType,
-                                    .precision = pSDataType->precision,
-                                    .scale = pSDataType->scale};
+  bool variable = fmIsSampleM4(pFunc) ? IS_VAR_DATA_TYPE(colType)
+                                      : IS_STR_DATA_TYPE(colType);
+  pFunc->node.resType = (SDataType){
+      .bytes = variable ? pSDataType->bytes : tDataTypes[colType].bytes,
+      .type = colType,
+      .precision = pSDataType->precision,
+      .scale = pSDataType->scale};
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t translateSampleM4(SFunctionNode* pFunc, char* pErrBuf,
+                                  int32_t len) {
+  FUNC_ERR_RET(translateSampleTail(pFunc, pErrBuf, len));
+  SNodeList* args = pFunc->pParameterList;
+  if (LIST_LENGTH(args) == 1) {
+    SValueNode* selector = NULL;
+    FUNC_ERR_RET(nodesMakeValueNodeFromString("m4", &selector));
+    selector->notReserved = true;
+    FUNC_ERR_RET(nodesListStrictAppend(args, (SNode*)selector));
+  }
+  SValueNode* val = (SValueNode*)nodesListGetNode(args, 1);
+  int32_t selectors = fmSampleSelectors(val->isNull ? NULL : val->datum.p);
+  if (selectors == SAMPLE_SELECT_INVALID) {
+    return invaildFuncParaValueErrMsg(pErrBuf, len, pFunc->functionName);
+  }
+  if ((selectors & (SAMPLE_SELECT_MIN | SAMPLE_SELECT_MAX)) &&
+      (pFunc->node.resType.type == TSDB_DATA_TYPE_JSON ||
+       pFunc->node.resType.type == TSDB_DATA_TYPE_GEOMETRY)) {
+    return invaildFuncParaTypeErrMsg(pErrBuf, len, pFunc->functionName);
+  }
+  if (LIST_LENGTH(args) == 2) {
+    SValueNode* pred = NULL;
+    FUNC_ERR_RET(nodesMakeValueNodeFromBool(false, &pred));
+    FUNC_ERR_RET(nodesListStrictAppend(args, (SNode*)pred));
+  }
   return TSDB_CODE_SUCCESS;
 }
 
@@ -5242,14 +5272,13 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
                                            .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
                                            .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
                                            .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
-                   .inputParaInfo[0][1] = {.isLastParam = true,
-                                           .startParam = 2,
-                                           .endParam = 2,
-                                           .validDataType = FUNC_PARAM_SUPPORT_INTEGER_TYPE,
-                                           .validNodeType = FUNC_PARAM_SUPPORT_VALUE_NODE,
-                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
-                                           .valueRangeFlag = FUNC_PARAM_HAS_RANGE,
-                                           .range = {.iMinVal = 1, .iMaxVal = SAMPLE_QUERY_LIMIT}},
+                   .inputParaInfo[0][1] = {
+                       .isLastParam = true, .startParam = 2, .endParam = 2,
+                       .validDataType = FUNC_PARAM_SUPPORT_INTEGER_TYPE,
+                       .validNodeType = FUNC_PARAM_SUPPORT_VALUE_NODE,
+                       .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                       .valueRangeFlag = FUNC_PARAM_HAS_RANGE,
+                       .range = {.iMinVal = 1, .iMaxVal = SAMPLE_QUERY_LIMIT}},
                    .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_ALL_TYPE}},
     .translateFunc = translateSampleTail,
     .getEnvFunc   = getSampleFuncEnv,
@@ -10679,6 +10708,41 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
       .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARB_TYPE}},
     .translateFunc = translateTimestampJoinKey,
     .sprocessFunc = timestampJoinKeyFunction,
+  },
+  {
+    .name = "sample_m4",
+    .type = FUNCTION_TYPE_SAMPLE_M4,
+    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_SELECT_FUNC |
+                      FUNC_MGT_MULTI_ROWS_FUNC | FUNC_MGT_FORBID_FILL_FUNC,
+    .fqPushCap = FQ_CAP_NONE,
+    .parameters = {
+      .minParamNum = 1,
+      .maxParamNum = 3,
+      .paramInfoPattern = 1,
+      .inputParaInfo[0][0] = {
+        .startParam = 1, .endParam = 1,
+        .validDataType = FUNC_PARAM_SUPPORT_ALL_TYPE,
+        .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+      },
+      .inputParaInfo[0][1] = {
+        .startParam = 2, .endParam = 2,
+        .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE,
+        .validNodeType = FUNC_PARAM_SUPPORT_VALUE_NODE,
+      },
+      .inputParaInfo[0][2] = {
+        .isLastParam = true, .startParam = 3, .endParam = 3,
+        .validDataType = FUNC_PARAM_SUPPORT_BOOL_TYPE |
+                         FUNC_PARAM_SUPPORT_NULL_TYPE,
+        .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+      },
+      .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_ALL_TYPE},
+    },
+    .translateFunc = translateSampleM4,
+    .getEnvFunc = getSampleM4FuncEnv,
+    .initFunc = sampleM4FunctionSetup,
+    .processFunc = sampleM4Function,
+    .sprocessFunc = sampleScalarFunction,
+    .finalizeFunc = sampleM4Finalize,
   },
 };
 

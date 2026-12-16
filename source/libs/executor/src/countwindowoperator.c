@@ -267,7 +267,7 @@ void doCountWindowAggImpl(SOperatorInfo* pOperator, SSDataBlock* pBlock) {
       pInfo->preStateIndex = pInfo->countSup.curStateIndex;
       if (!pInfo->indefRowsMode) {
         clearResultRowInitFlag(pExprSup->pCtx, pExprSup->numOfExprs);
-        cleanupResultRowFunctionState(pExprSup, pInfo->pRow);
+        resetReusableWindowRow(pExprSup, pInfo->pRow);
       }
     }
     i += step;
@@ -330,7 +330,7 @@ static void buildCountResult(SOperatorInfo* pOperator, SCountWindowOperatorInfo*
     clearWinStateBuff(pBuff);
     if (!pInfo->indefRowsMode) {
       clearResultRowInitFlag(pExprSup->pCtx, pExprSup->numOfExprs);
-      cleanupResultRowFunctionState(pExprSup, pResultRow);
+      resetReusableWindowRow(pExprSup, pResultRow);
     }
   }
   if (!pInfo->indefRowsMode) {

@@ -265,6 +265,7 @@ static bool subqueryFunctionEqual(const SFunctionNode* a, const SFunctionNode* b
       fmIsVolatileFunc(b->funcId) || fmIsBlockDistFunc(a->funcId) || fmIsBlockDistFunc(b->funcId) ||
       fmIsDBUsageFunc(a->funcId) || fmIsDBUsageFunc(b->funcId) || fmIsPlaceHolderFunc(a->funcId) ||
       fmIsPlaceHolderFunc(b->funcId) || a->funcType == FUNCTION_TYPE_RAND || b->funcType == FUNCTION_TYPE_RAND ||
+      fmIsSampleM4(a) || fmIsSampleM4(b) ||
       a->funcType == FUNCTION_TYPE_SAMPLE || b->funcType == FUNCTION_TYPE_SAMPLE ||
       a->funcType == FUNCTION_TYPE_UDF || b->funcType == FUNCTION_TYPE_UDF ||
       a->pSrcFuncRef != NULL || b->pSrcFuncRef != NULL) {

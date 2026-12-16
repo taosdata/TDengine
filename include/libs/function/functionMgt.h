@@ -104,6 +104,7 @@ typedef enum EFunctionType {
   FUNCTION_TYPE_FIRST_VALUE,
   FUNCTION_TYPE_LAST_VALUE,
   FUNCTION_TYPE_NTH_VALUE,
+  FUNCTION_TYPE_SAMPLE_M4,
 
   // math function
   FUNCTION_TYPE_ABS = 1000,
@@ -460,6 +461,17 @@ bool fmIsSystemInfoFunc(int32_t funcId);
 bool fmIsImplicitTsFunc(int32_t funcId);
 bool fmIsClientPseudoColumnFunc(int32_t funcId);
 bool fmIsMultiRowsFunc(int32_t funcId);
+enum {
+  SAMPLE_SELECT_INVALID = -1,
+  SAMPLE_SELECT_FIRST = 1,
+  SAMPLE_SELECT_LAST = 2,
+  SAMPLE_SELECT_MIN = 4,
+  SAMPLE_SELECT_MAX = 8,
+  SAMPLE_SELECT_M4 = 15
+};
+
+int32_t fmSampleSelectors(const char* value);
+bool fmIsSampleM4(const SFunctionNode* pFunc);
 bool fmIsKeepOrderFunc(SFunctionNode* pFunc);
 bool fmIsCumulativeFunc(int32_t funcId);
 bool fmIsCumulativeSqlWindowFunc(int32_t funcId);

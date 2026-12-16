@@ -86,6 +86,12 @@ static int32_t doSetInputDataBlock(SExprSupp* pExprSup, SSDataBlock* pBlock, int
 
 SResultRow* getNewResultRow(SDiskbasedBuf* pResultBuf, int32_t* currentPageId, int32_t interBufSize) {
   SFilePage* pData = NULL;
+  int32_t pageSize = getBufPageSize(pResultBuf);
+  if (interBufSize < (int32_t)sizeof(SResultRow) ||
+      !resultRowFitsPage(sizeof(SFilePage), interBufSize, pageSize)) {
+    terrno = TSDB_CODE_QRY_NOT_ENOUGH_BUFFER;
+    return NULL;
+  }
 
   // in the first scan, new space needed for results
   int32_t pageId = -1;
@@ -105,7 +111,7 @@ SResultRow* getNewResultRow(SDiskbasedBuf* pResultBuf, int32_t* currentPageId, i
 
     pageId = *currentPageId;
 
-    if (pData->num + interBufSize > getBufPageSize(pResultBuf)) {
+    if (!resultRowFitsPage(pData->num, interBufSize, pageSize)) {
       // release current page first, and prepare the next one
       releaseBufPage(pResultBuf, pData);
 
@@ -769,7 +775,8 @@ void clearResultRowInitFlag(SqlFunctionCtx* pCtx, int32_t numOfOutput) {
   }
 }
 
-void cleanupResultRowFunctionState(SExprSupp* pSup, SResultRow* pRow) {
+static void resetResultRowFunctions(SExprSupp* pSup, SResultRow* pRow,
+                                    bool reuseWindow) {
   if (pSup == NULL || pRow == NULL) {
     return;
   }
@@ -788,12 +795,26 @@ void cleanupResultRowFunctionState(SExprSupp* pSup, SResultRow* pRow) {
     // The result-row storage is reused by reset paths. Mark the entry uninitialized after
     // releasing any heap-backed state so a later cleanup cannot revisit a stale handle.
     SResultRowEntryInfo* pEntry = pCtx->resultInfo;
+    if (reuseWindow && pCtx->sampleRuntime && pCtx->saveHandle.pBuf) {
+      sampleReuseWindowTuples(pEntry);
+    }
     pEntry->initialized = false;
     pEntry->numOfRes = 0;
     pEntry->isNullRes = 0;
     pEntry->complete = false;
     pCtx->resultInfo = pSaved;
   }
+}
+
+void cleanupResultRowFunctionState(SExprSupp* sup, SResultRow* row) {
+  resetResultRowFunctions(sup, row, false);
+}
+
+void resetReusableWindowRow(SExprSupp* sup, SResultRow* row) {
+  if (!sup || !row) return;
+  resetResultRowFunctions(sup, row, true);
+  row->numOfRows = 0;
+  row->nOrigRows = 0;
 }
 
 int32_t cleanupResultRowByPosition(SExprSupp* pSup, SDiskbasedBuf* pBuf, SResultRowPosition* pPos) {
@@ -1002,6 +1023,12 @@ void doUpdateNumOfRows(SqlFunctionCtx* pCtx, SResultRow* pRow, int32_t numOfExpr
     }
 
     SResultRowEntryInfo* pResInfo = getResultEntryInfo(pRow, j, rowEntryOffset);
+    // Window keys can have a value even when SAMPLE_M4 selected no source rows.
+    if (pCtx[j].definesResultRowCount) {
+      pRow->numOfRows =
+          isRowEntryInitialized(pResInfo) ? pResInfo->numOfRes : 0;
+      return;
+    }
     if (!isRowEntryInitialized(pResInfo)) {
       continue;
     }
@@ -1022,11 +1049,30 @@ int32_t copyResultrowToDataBlock(SExprInfo* pExprInfo, int32_t numOfExprs, SResu
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
   int32_t groupKeyIdx = 0;
+  // A window can emit multiple samples into the same output block.
+  int64_t rows = (int64_t)pBlock->info.rows + pRow->numOfRows;
+  if (rows > pBlock->info.capacity) {
+    if (rows > INT32_MAX) return TSDB_CODE_OUT_OF_RANGE;
+    int64_t capacity = TMAX(rows, (int64_t)pBlock->info.capacity * 2);
+    code = blockDataEnsureCapacity(pBlock, TMIN(capacity, INT32_MAX));
+    QUERY_CHECK_CODE(code, lino, _end);
+  }
   for (int32_t j = 0; j < numOfExprs; ++j) {
     int32_t slotId = pExprInfo[j].base.resSchema.slotId;
 
     pCtx[j].resultInfo = getResultEntryInfo(pRow, j, rowEntryOffset);
     if (pCtx[j].fpSet.finalize) {
+      if (pRow->numOfRows > 1 &&
+          pCtx[j].resultInfo->numOfRes < pRow->numOfRows &&
+          !pCtx[j].definesResultRowCount &&
+          fmGetFuncTypeFromId(pCtx[j].functionId) == FUNCTION_TYPE_SAMPLE) {
+        SColumnInfoData* col = taosArrayGet(pBlock->pDataBlock, slotId);
+        QUERY_CHECK_NULL(col, code, lino, _end, terrno);
+        // The reservoir finalizer writes its first NULL for an empty sample.
+        int32_t written = TMAX(1, (int32_t)pCtx[j].resultInfo->numOfRes);
+        colDataSetNNULL(col, pBlock->info.rows + written,
+                        pRow->numOfRows - written);
+      }
       if (strcmp(pCtx[j].pExpr->pExpr->_function.functionName, "_group_key") == 0 ||
           strcmp(pCtx[j].pExpr->pExpr->_function.functionName, "_group_const_value") == 0) {
         // for groupkey along with functions that output multiple lines(e.g. Histogram)
@@ -1404,26 +1450,23 @@ void destroyExprInfo(SExprInfo* pExpr, int32_t numOfExprs) {
   }
 }
 
-int32_t getBufferPgSize(int32_t rowSize, uint32_t* defaultPgsz, int64_t* defaultBufsz) {
-  *defaultPgsz = 4096;
-  uint32_t last = *defaultPgsz;
-  while (*defaultPgsz < rowSize * 4) {
-    *defaultPgsz <<= 1u;
-    if (*defaultPgsz < last) {
-      return TSDB_CODE_INVALID_PARA;
-    }
-    last = *defaultPgsz;
+int32_t getBufferPgSize(int32_t rowSize, uint32_t* defaultPgsz,
+                        int64_t* defaultBufsz) {
+  if (rowSize < 0) return TSDB_CODE_INVALID_PARA;
+  int64_t pageSize = 4096;
+  while (pageSize < (int64_t)rowSize * 4) {
+    pageSize *= 2;
   }
+  // The disk buffer computes its two-page minimum with a signed page size.
+  if (pageSize * 2 > INT32_MAX) return TSDB_CODE_INVALID_PARA;
+  *defaultPgsz = (uint32_t)pageSize;
 
   // The default buffer for each operator in query is 24MB.
   // at least four pages need to be in buffer
   // TODO: make this variable to be configurable.
   *defaultBufsz = 4096 * 6144;
-  if ((*defaultBufsz) <= (*defaultPgsz)) {
-    (*defaultBufsz) = (*defaultPgsz) * 4;
-    if (*defaultBufsz < ((int64_t)(*defaultPgsz)) * 4) {
-      return TSDB_CODE_INVALID_PARA;
-    }
+  if (*defaultBufsz <= pageSize) {
+    *defaultBufsz = pageSize * 4;
   }
 
   return 0;
@@ -1481,6 +1524,7 @@ void destroySqlFunctionCtx(SqlFunctionCtx* pCtx, SExprInfo* pExpr, int32_t numOf
 
     taosMemoryFreeClear(pCtx[i].subsidiaries.pCtx);
     taosMemoryFreeClear(pCtx[i].subsidiaries.buf);
+    taosMemoryFreeClear(pCtx[i].sampleRuntime);
     taosMemoryFree(pCtx[i].input.pData);
     taosMemoryFree(pCtx[i].input.pColumnDataAgg);
 

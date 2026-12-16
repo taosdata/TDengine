@@ -151,6 +151,13 @@ struct SResultRow {
   struct SResultRowEntryInfo pEntryInfo[];  // For each result column, there is a resultInfo
 };
 
+static inline bool resultRowFitsPage(int32_t offset, uint32_t size,
+                                     int32_t pageSize) {
+  // SResultRow stores its byte offset in a signed 29-bit field.
+  return offset >= (int32_t)sizeof(SFilePage) && offset < (1 << 28) &&
+         offset <= pageSize && size <= (uint32_t)(pageSize - offset);
+}
+
 typedef struct SResultRowPosition {
   int32_t pageId;
   int32_t offset;
@@ -274,7 +281,8 @@ int32_t buildGroupIdMapForAllTables(STableListInfo* pTableListInfo, SReadHandle*
 int32_t doFilterByTagCond(int64_t suid, SArray* pUidList, int64_t version, SNode* pTagCond, void* pVnode,
                           SIdxFltStatus status, SStorageAPI* pAPI, void* pStreamInfo, int64_t txnId,
                           STableListInfo* pTableListInfo);
-size_t getResultRowSize(struct SqlFunctionCtx* pCtx, int32_t numOfOutput);
+int32_t getResultRowLayout(const struct SqlFunctionCtx* ctx, int32_t count,
+                           int32_t* offsets, int32_t* rowSize);
 void   initResultRowInfo(SResultRowInfo* pResultRowInfo);
 void   closeResultRow(SResultRow* pResultRow);
 void   resetResultRow(SResultRow* pResultRow, size_t entrySize);

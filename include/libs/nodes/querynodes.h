@@ -103,6 +103,7 @@ typedef struct SColumnNode {
   int32_t     resIdx;
   bool        hasDep;
   bool        hasRef;
+  bool        isDerivedPrimaryTs;  // Set for a derived parser timeline.
   union {
     uint8_t flags;
     struct {
@@ -473,6 +474,7 @@ typedef struct SFunctionNode {
   int32_t    udfBufSize;
   bool       hasPk;
   int32_t    pkBytes;
+  int32_t    sampleParamIdx;  // Shared SAMPLE input for this subsidiary.
   bool       hasOriginalFunc;
   bool                        ignoreResultRowCount;  // Synthesized keys carry values without producing aggregate rows.
   int32_t    originalFuncId;
@@ -1101,6 +1103,7 @@ typedef struct SSelectStmt {
   int32_t         multiRowsFuncKParam;
   int32_t         mavgFuncKParam;          // K param for MAVG coexistence check (0 = no MAVG seen)
   bool            hasNonLocalSubQ;
+  bool            hasSampleSelectors;
   int32_t         timeLineFromOrderBy;
   bool            isEmptyResult;
   // TIME_ALIGN over a view: keep the view's whole projection list so the

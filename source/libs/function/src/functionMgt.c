@@ -320,6 +320,20 @@ int32_t fmValidateFuncInputTypes(int32_t funcId, const int8_t* pTypes, int32_t n
   }
 
   switch (funcType) {
+    case FUNCTION_TYPE_SAMPLE_M4:
+      // The planner packs one triple per metric before the timestamp.
+      if (numOfParams <= 3) {
+        return validateBuiltinFuncInputTypes(funcId, pTypes, numOfParams);
+      }
+      if ((numOfParams - 1) % 3) return TSDB_CODE_FUNC_FUNTION_PARA_NUM;
+      if (pTypes[numOfParams - 1] != TSDB_DATA_TYPE_TIMESTAMP) {
+        return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+      }
+      for (int32_t i = 0; i < numOfParams - 1; i += 3) {
+        int32_t code = validateBuiltinFuncInputTypes(funcId, pTypes + i, 3);
+        if (code) return code;
+      }
+      return TSDB_CODE_SUCCESS;
     case FUNCTION_TYPE_CAST:
     case FUNCTION_TYPE_IRATE:
     case FUNCTION_TYPE_IRATE_MERGE:
@@ -449,6 +463,49 @@ bool fmIsClientPseudoColumnFunc(int32_t funcId) { return isSpecificClassifyFunc(
 bool fmIsMultiRowsFunc(int32_t funcId) { return isSpecificClassifyFunc(funcId, FUNC_MGT_MULTI_ROWS_FUNC); }
 
 static bool fmIsKeepOrderFuncId(int32_t funcId) { return isSpecificClassifyFunc(funcId, FUNC_MGT_KEEP_ORDER_FUNC); }
+
+int32_t fmSampleSelectors(const char* value) {
+  static const struct {
+    const char* name;
+    int32_t flag;
+  } selectors[] = {
+    {"first", SAMPLE_SELECT_FIRST}, {"last", SAMPLE_SELECT_LAST},
+    {"min", SAMPLE_SELECT_MIN}, {"max", SAMPLE_SELECT_MAX},
+    {"m4", SAMPLE_SELECT_M4}
+  };
+  if (!value) return SAMPLE_SELECT_INVALID;
+  const char* start = varDataVal(value);
+  const char* end = start + varDataLen(value);
+  int32_t mask = 0;
+  bool m4 = false;
+  while (true) {
+    const char* comma = memchr(start, ',', end - start);
+    const char* stop = comma ? comma : end;
+    while (start < stop && *start == ' ') ++start;
+    while (stop > start && stop[-1] == ' ') --stop;
+    size_t len = (size_t)(stop - start);
+    int32_t flag = SAMPLE_SELECT_INVALID;
+    for (size_t i = 0; i < tListLen(selectors); ++i) {
+      if (len == strlen(selectors[i].name) &&
+          strncasecmp(start, selectors[i].name, len) == 0) {
+        flag = selectors[i].flag;
+        break;
+      }
+    }
+    if (flag == SAMPLE_SELECT_INVALID) return flag;
+    if (mask && m4 != (flag == SAMPLE_SELECT_M4)) {
+      return SAMPLE_SELECT_INVALID;
+    }
+    m4 = flag == SAMPLE_SELECT_M4;
+    mask |= flag;
+    if (!comma) return mask;
+    start = comma + 1;
+  }
+}
+
+bool fmIsSampleM4(const SFunctionNode* pFunc) {
+  return pFunc->funcType == FUNCTION_TYPE_SAMPLE_M4;
+}
 
 bool fmIsKeepOrderFunc(SFunctionNode* pFunc) {
   if (pFunc->funcType == FUNCTION_TYPE_TOP || pFunc->funcType == FUNCTION_TYPE_BOTTOM ||
@@ -669,6 +726,7 @@ bool fmIsSameInOutType(int32_t funcId) {
     case FUNCTION_TYPE_FIRST:
     case FUNCTION_TYPE_LAST:
     case FUNCTION_TYPE_SAMPLE:
+    case FUNCTION_TYPE_SAMPLE_M4:
     case FUNCTION_TYPE_TAIL:
     case FUNCTION_TYPE_UNIQUE:
       res = true;

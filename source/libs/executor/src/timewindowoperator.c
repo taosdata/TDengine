@@ -974,7 +974,9 @@ static int32_t initFastIntervalAggSup(SExprSupp* pSup, SAggSupporter* pAggSup, S
   }
 
   pAggSup->currentPageId = -1;
-  pAggSup->resultRowSize = getResultRowSize(pSup->pCtx, numOfExprs);
+  code = getResultRowLayout(pSup->pCtx, numOfExprs, NULL,
+                            &pAggSup->resultRowSize);
+  if (code != TSDB_CODE_SUCCESS) return code;
   for (int32_t i = 0; i < numOfExprs; ++i) {
     pSup->pCtx[i].hasWindowOrGroup = true;
     pSup->pCtx[i].hasWindow = true;
