@@ -110,6 +110,8 @@ typedef struct STokenBucket       STokenBucket;
 #define STREAM_RESULT_ADMISSION_FRAME_MAGIC         UINT32_C(0x4e575241)
 #define STREAM_RESULT_ADMISSION_VERSION             1
 #define STREAM_RESULT_ADMISSION_TIMEOUT_MS          5000
+#define STREAM_VTABLE_RETRY_PROGRESS_FRAME_MAGIC    UINT32_C(0x4e575652)
+#define STREAM_VTABLE_RETRY_PROGRESS_FRAME_VERSION  1
 
 typedef enum EStreamRunnerFetchType {
   STREAM_RUNNER_FETCH_LEGACY = 0,
@@ -2073,6 +2075,9 @@ typedef struct SSTriggerCalcRequest {
   SStreamAncestorContext* pAncestorContext;
   SStreamContextFrames*   pContextFrames;  // optional owned validated frame copy
   int64_t derivativeLogEpoch;  // frozen single-point configuration or history-round identity
+  // Already-notified prefix of a notify-only vtable batch, carried by the Trigger
+  // across NEED_REDEPLOY retries. Zero during the first attempt.
+  int32_t vtableCompletedWins;
 
   SStreamResultAdmission resultAdmission;
 
@@ -2083,6 +2088,10 @@ typedef struct SSTriggerCalcRequest {
   bool    brandNew;   // no serialize
   int32_t execId;     // no serialize
   int32_t curWinIdx;  // no serialize
+  int32_t vtableRetryStartWins;   // no serialize, inbound completed-window count
+  void*   pVtableRetryRsp;        // no serialize, preallocated response buffer
+  int32_t vtableRetryRspLen;      // no serialize, preallocated capacity or encoded length
+  bool    vtableRetryRspRetain;   // no serialize, caller owns the encoded progress buffer
   void*   pOutBlock;  // no serialize
   SStreamRunnerFetchFrame      outFrame;   // no serialize, owned runner output
   bool                         runnerEogBatch;        // no serialize, negotiated fetch capability
@@ -2104,6 +2113,13 @@ void    tDestroySSTriggerGroupCalcInfo(void* ptr);
 void    tDestroySSTriggerGroupReadInfo(void* ptr);
 void    tDestroySSTriggerGroupReadInfoArray(void* ptr);
 void    tDestroySTriggerCalcRequest(SSTriggerCalcRequest* pReq);
+
+typedef struct SSTriggerCalcResponse {
+  int32_t vtableCompletedWins;
+} SSTriggerCalcResponse;
+
+int32_t tSerializeSTriggerCalcResponse(void* buf, int32_t bufLen, const SSTriggerCalcResponse* pRsp);
+int32_t tDeserializeSTriggerCalcResponse(const void* buf, int32_t bufLen, SSTriggerCalcResponse* pRsp);
 
 typedef struct SSTriggerDropRequest {
   int64_t streamId;

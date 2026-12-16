@@ -1545,3 +1545,68 @@ TEST(StreamMsgTest, CreateRequestRejectsExplicitInvalidCharset) {
   EXPECT_EQ(TSDB_CODE_SUCCESS, jsonToSCMCreateStreamReq(root.get(), &dst));
   EXPECT_STREQ("", dst.charset);
 }
+
+TEST(StreamMsgTest, TriggerCalcRequestCarriesVtableRetryProgress) {
+  SArray* params = taosArrayInit(0, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(params, nullptr);
+  for (int32_t i = 0; i < 2; ++i) {
+    SSTriggerCalcParam param = {};
+    param.wstart = i * 1000;
+    param.wend = (i + 1) * 1000;
+    param.notifyType = 1;
+    ASSERT_NE(taosArrayPush(params, &param), nullptr);
+  }
+
+  SSTriggerCalcRequest src = {};
+  src.streamId = 1;
+  src.runnerTaskId = 2;
+  src.sessionId = 3;
+  src.triggerType = STREAM_TRIGGER_SLIDING;
+  src.gid = 4;
+  src.params = params;
+
+  const int32_t initialLen = tSerializeSTriggerCalcRequest(nullptr, 0, &src);
+  ASSERT_GT(initialLen, 0);
+  src.vtableCompletedWins = 1;
+  const int32_t progressLen = tSerializeSTriggerCalcRequest(nullptr, 0, &src);
+  ASSERT_GT(progressLen, initialLen);
+
+  std::vector<uint8_t> bytes(progressLen);
+  ASSERT_EQ(progressLen, tSerializeSTriggerCalcRequest(bytes.data(), progressLen, &src));
+  SSTriggerCalcRequest decoded = {};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSTriggerCalcRequest(bytes.data(), progressLen, &decoded));
+  EXPECT_EQ(1, decoded.vtableCompletedWins);
+
+  src.vtableCompletedWins = 3;
+  EXPECT_LT(tSerializeSTriggerCalcRequest(nullptr, 0, &src), 0);
+  src.vtableCompletedWins = -1;
+  EXPECT_LT(tSerializeSTriggerCalcRequest(nullptr, 0, &src), 0);
+
+  tDestroySTriggerCalcRequest(&decoded);
+  tDestroySTriggerCalcRequest(&src);
+}
+
+TEST(StreamMsgTest, TriggerCalcResponseCarriesVtableRetryProgress) {
+  SSTriggerCalcResponse empty = {};
+  EXPECT_EQ(0, tSerializeSTriggerCalcResponse(nullptr, 0, &empty));
+  SSTriggerCalcResponse decoded = {};
+  decoded.vtableCompletedWins = 9;
+  EXPECT_EQ(TSDB_CODE_SUCCESS, tDeserializeSTriggerCalcResponse(nullptr, 0, &decoded));
+  EXPECT_EQ(0, decoded.vtableCompletedWins);
+
+  SSTriggerCalcResponse src = {};
+  src.vtableCompletedWins = 7;
+  const int32_t         len = tSerializeSTriggerCalcResponse(nullptr, 0, &src);
+  ASSERT_GT(len, 0);
+  std::vector<uint8_t> bytes(len);
+  ASSERT_EQ(len, tSerializeSTriggerCalcResponse(bytes.data(), len, &src));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSTriggerCalcResponse(bytes.data(), len, &decoded));
+  EXPECT_EQ(7, decoded.vtableCompletedWins);
+
+  EXPECT_NE(TSDB_CODE_SUCCESS, tDeserializeSTriggerCalcResponse(bytes.data(), len - 1, &decoded));
+  EXPECT_EQ(0, decoded.vtableCompletedWins);
+  src.vtableCompletedWins = -1;
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, tSerializeSTriggerCalcResponse(nullptr, 0, &src));
+  src.vtableCompletedWins = STREAM_CALC_REQ_MAX_WIN_NUM + 1;
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, tSerializeSTriggerCalcResponse(nullptr, 0, &src));
+}

@@ -1175,6 +1175,57 @@ class TestVtableWideSourceCol:
         tdSql.checkRows(1)
         tdSql.checkData(0, 0, ROWS + ROWS_B)
 
+    def test_distributed_last_all_null_wide_column(self):
+        """LAST over an all-NULL wide VARCHAR must return NULL, not an error.
+
+        Two vgroups each contribute a row. LAST(n) makes the partial aggregate
+        emit a result, while LAST(v) has no non-NULL sample. Finalizing the NULL
+        state must not reject the declared VARCHAR(65500) state width.
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.4.4.0
+
+        Labels: virtual, query, aggregate, wide, ci
+        """
+        stable = "null_wide_st"
+        tdSql.execute(f"drop stable if exists {DB}.{stable};")
+        tdSql.execute(
+            f"create stable {DB}.{stable} "
+            "(ts timestamp, v varchar(65500), n int) tags (g int);"
+        )
+        for i in range(4):
+            tdSql.execute(
+                f"create table {DB}.nw{i} using {DB}.{stable} tags ({i});"
+            )
+        tdSql.query(
+            "select table_name, vgroup_id from information_schema.ins_tables "
+            f"where db_name='{DB}' and stable_name='{stable}' "
+            "order by vgroup_id, table_name;"
+        )
+        by_vgroup = {}
+        for row in range(tdSql.getRows()):
+            by_vgroup.setdefault(tdSql.getData(row, 1), []).append(
+                tdSql.getData(row, 0)
+            )
+        assert len(by_vgroup) >= 2, by_vgroup
+        gids = sorted(by_vgroup)
+        first = by_vgroup[gids[0]][0]
+        second = by_vgroup[gids[1]][0]
+        tdSql.execute(f"insert into {DB}.{first} values ({TS0}, NULL, 1);")
+        tdSql.execute(
+            f"insert into {DB}.{second} values ({TS0 + 1000}, NULL, 7);"
+        )
+
+        tdSql.query(
+            f"select last(v), last(n) from {DB}.{stable} where n > 0;"
+        )
+        tdSql.checkRows(1)
+        assert tdSql.getData(0, 0) is None
+        tdSql.checkData(0, 1, 7)
+        tdSql.execute(f"drop stable if exists {DB}.{stable};")
+
     @classmethod
     def teardown_class(cls):
         tdSql.execute(f"DROP DATABASE IF EXISTS {DB};")

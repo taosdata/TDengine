@@ -291,6 +291,7 @@ int32_t qGetTableListByApi(int64_t suid, void* pVnode, void* node, SArray** tabl
 int32_t qSetTaskId(qTaskInfo_t tinfo, uint64_t taskId, uint64_t queryId);
 bool    qTaskIsDone(qTaskInfo_t tinfo);
 bool    qTaskUsesMultiGroupJoinProtocol(qTaskInfo_t tinfo);
+bool    qTaskMayNeedVtableRedeploy(qTaskInfo_t tinfo);
 
 /**
  * Update the worker pool callback for a task to match the current executing
@@ -486,6 +487,7 @@ int32_t setVgVerColData(const SSDataBlock* pBlock, SColumnInfoData* pColInfoData
 
 
 int32_t streamCalcOutputTbName(SNode *pExpr, char *tbname, SStreamRuntimeFuncInfo *pStreamRuntimeFuncInfo);
+int32_t streamGetInsertTableName(int64_t streamId, int64_t groupId, int8_t tbType, char* tbname, int32_t tbnameLen);
 
 typedef void (*getMnodeEpset_f)(void *pDnode, SEpSet *pEpset);
 typedef int32_t (*getDnodeId_f)(void *pData);

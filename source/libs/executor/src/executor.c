@@ -777,6 +777,31 @@ bool qTaskUsesMultiGroupJoinProtocol(qTaskInfo_t tinfo) {
   return pTaskInfo != NULL && isStaticMultiGroupJoinQualified(pTaskInfo->pRoot);
 }
 
+static bool physiNodeMayNeedVtableRedeploy(const SPhysiNode* pNode) {
+  if (NULL == pNode) {
+    return false;
+  }
+  if (QUERY_NODE_PHYSICAL_PLAN_DYN_QUERY_CTRL == nodeType(pNode)) {
+    EDynQueryType qType = ((const SDynQueryCtrlPhysiNode*)pNode)->qType;
+    if (DYN_QTYPE_VTB_SCAN == qType || DYN_QTYPE_VTB_AGG == qType) {
+      return true;
+    }
+  }
+  SNode* pChild = NULL;
+  FOREACH(pChild, pNode->pChildren) {
+    if (physiNodeMayNeedVtableRedeploy((const SPhysiNode*)pChild)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool qTaskMayNeedVtableRedeploy(qTaskInfo_t tinfo) {
+  SExecTaskInfo* pTaskInfo = tinfo;
+  return pTaskInfo != NULL && pTaskInfo->pRoot != NULL &&
+         physiNodeMayNeedVtableRedeploy((const SPhysiNode*)pTaskInfo->pRoot->pPhyNode);
+}
+
 typedef struct {
   tb_uid_t tableUid;
   tb_uid_t childUid;

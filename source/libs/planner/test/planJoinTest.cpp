@@ -26,6 +26,7 @@
 #include "mockCatalogService.h"
 #include "planner.h"
 #include "streamMsg.h"
+#include "systable.h"
 #include "taosdef.h"
 #include "tglobal.h"
 #include "stub.h"
@@ -3508,6 +3509,276 @@ TEST_F(PlanJoinTest, StreamLocalWindowJoinKeepsDynamicSource) {
         }
         EXPECT_EQ(2, filteredReaders);
       });
+}
+
+TEST_F(PlanJoinTest, StreamPureLastVirtualStableUsesVtbAggWithoutExternalWindow) {
+  useDb("root", "stream_streamdb");
+  const auto* vcolsMeta = getSysTableMeta(TSDB_INFORMATION_SCHEMA_DB, TSDB_INS_TABLE_VC_COLS);
+  ASSERT_NE(nullptr, vcolsMeta);
+  auto& vcolsBuilder = g_mockCatalogService->createTableBuilder(
+      TSDB_INFORMATION_SCHEMA_DB, TSDB_INS_TABLE_VC_COLS, TSDB_SYSTEM_TABLE, vcolsMeta->colNum);
+  for (int32_t i = 0; i < vcolsMeta->colNum; ++i) {
+    vcolsBuilder.addColumn(vcolsMeta->schema[i].name, vcolsMeta->schema[i].type, vcolsMeta->schema[i].bytes);
+  }
+  vcolsBuilder.done();
+  g_mockCatalogService
+      ->createTableBuilder("stream_triggerdb", "vst_h3002_last", TSDB_SUPER_TABLE, 4, 0)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .setVirtualSuperTable(true, false)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("c1", TSDB_DATA_TYPE_INT)
+      .addColumn("c2", TSDB_DATA_TYPE_INT)
+      .addColumn("c3", TSDB_DATA_TYPE_INT)
+      .done();
+
+  const string prefix =
+      "create stream stream_streamdb.s_h3002_last interval(1s) sliding(1s) "
+      "from stream_triggerdb.vst_h3002_last partition by tbname into stream_outdb.stream_out as ";
+  const string lookback2d = " from %%tbname where ts > _twend - 2d and ts <= _twend";
+  const string lookbackStart = " from %%tbname where ts > _twstart - 1h and ts <= _twend";
+  const string windowRange = " from %%tbname where ts >= _twstart and ts < _twend";
+
+  auto checkStream = [&](const string& query, const string& range, bool expectVtbAgg,
+                         bool expectExternalWindow) {
+    SCOPED_TRACE(query);
+    runCreateStream(prefix + query + range);
+    EXPECT_EQ(expectVtbAgg, planContains("\"QueryType\":\"4\""));
+    EXPECT_EQ(expectExternalWindow, findPlanNode("ExternalWindow"));
+  };
+
+  checkStream(
+      "select _twend+0s as output_timestamp, last(c1) as c1, last(c2) as c2",
+      lookback2d, true, false);
+  checkStream(
+      "select _twend+0s as output_timestamp, last(c1) as c1, last(c1) as c1_dup, 1 as marker",
+      lookback2d, true, false);
+  checkStream(
+      "select _twstart+0s as output_timestamp, last(c1) as c1, last(c3) as c3",
+      lookbackStart, true, false);
+  checkStream(
+      "select _twend+0s as output_timestamp, last(c1) as c1, last(c2) as c2",
+      windowRange, true, false);
+  checkStream(
+      "select _twend+0s as output_timestamp, last(c1)+0 as c1",
+      lookback2d, false, true);
+  checkStream(
+      "select _twend+0s as output_timestamp, last(c1) as c1, avg(c2) as c2",
+      lookback2d, false, true);
+  checkStream(
+      "select _twend+0s as output_timestamp, first(c1) as c1",
+      lookback2d, false, true);
+  checkStream(
+      "select _twend+0s as output_timestamp, last(c1) as c1",
+      lookback2d, true, false);
+  checkStream(
+      "select cast(_tlocaltime/1000000 as timestamp)+0s as output_timestamp, last(c1) as c1",
+      windowRange, false, true);
+  runCreateStream(
+      prefix + "select _twend+0s as output_timestamp, last(c1) as c1 from %%tbname "
+               "where ts > _twend - 2d and ts <= _twend and c1 > 0");
+  EXPECT_FALSE(planContains("\"QueryType\":\"4\""));
+  EXPECT_TRUE(findPlanNode("ExternalWindow"));
+  runCreateStream(
+      "create stream stream_streamdb.s_h3002_real interval(1s) sliding(1s) "
+      "from stream_triggerdb.stream_t1 into stream_outdb.stream_out as "
+      "select _twend+0s as output_timestamp, last(c1) as c1 "
+      "from stream_querydb.stream_t1 where ts > _twend - 2d and ts <= _twend");
+  EXPECT_FALSE(planContains("\"QueryType\":\"4\""));
+  EXPECT_TRUE(findPlanNode("ExternalWindow"));
+  runCreateStream(
+      "create stream stream_streamdb.s_h3002_state state_window(c1) extend(1) "
+      "from stream_triggerdb.vst_h3002_last partition by tbname into stream_outdb.stream_out as "
+      "select _twend+0s as output_timestamp, last(c1) as c1 from %%tbname "
+      "where ts > _twend - 2d and ts <= _twend");
+  EXPECT_FALSE(planContains("\"QueryType\":\"4\""));
+  EXPECT_TRUE(findPlanNode("ExternalWindow"));
+  runCreateStream(
+      "create stream stream_streamdb.s_h3002_nested window("
+      "state_window(c1) extend(1) as w_outer, count_window(2,1)) "
+      "from stream_triggerdb.vst_h3002_last partition by tbname into stream_outdb.stream_out as "
+      "select w_outer._twstart as output_timestamp, last(c1) as c1 from %%tbname "
+      "where ts > _twend - 2d and ts <= _twend");
+  EXPECT_FALSE(planContains("\"QueryType\":\"4\""));
+  EXPECT_TRUE(findPlanNode("ExternalWindow"));
+
+  g_mockCatalogService
+      ->createTableBuilder("stream_triggerdb", "vst_h3002_last_us", TSDB_SUPER_TABLE, 2, 0)
+      .setPrecision(TSDB_TIME_PRECISION_MICRO)
+      .setVgid(1)
+      .setVirtualSuperTable(true, false)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("c1", TSDB_DATA_TYPE_INT)
+      .done();
+  runCreateStream(
+      "create stream stream_streamdb.s_h3002_micro interval(1s) sliding(1s) "
+      "from stream_triggerdb.vst_h3002_last_us partition by tbname into stream_outdb.stream_out as "
+      "select _twend+0s as output_timestamp, last(c1) as c1 from %%tbname "
+      "where ts > _twend - 2d and ts <= _twend");
+  EXPECT_FALSE(planContains("\"QueryType\":\"4\""));
+  EXPECT_TRUE(findPlanNode("ExternalWindow"));
+
+  runCreateStream(
+      "create stream stream_streamdb.s_h3002_low_latency interval(1s) sliding(1s) "
+      "from stream_triggerdb.vst_h3002_last partition by tbname "
+      "stream_options(low_latency_calc) notify('ws://localhost:6042/eventReceive') on(window_close) "
+      "into stream_outdb.stream_out as "
+      "select _twend+0s as output_timestamp, last(c1) as c1 from %%tbname "
+      "where ts > _twend - 2d and ts <= _twend");
+  EXPECT_FALSE(planContains("\"QueryType\":\"4\""));
+  EXPECT_TRUE(findPlanNode("ExternalWindow"));
+
+  runCreateStream(
+      "create stream stream_streamdb.s_h3002_notify_only interval(1s) sliding(1s) "
+      "from stream_triggerdb.vst_h3002_last partition by tbname "
+      "stream_options(calc_notify_only) notify('ws://localhost:6042/eventReceive') on(window_close) "
+      "as select _twend+0s as output_timestamp, last(c1) as c1 from %%tbname "
+      "where ts > _twend - 2d and ts <= _twend");
+  EXPECT_TRUE(planContains("\"QueryType\":\"4\""));
+  EXPECT_FALSE(findPlanNode("ExternalWindow"));
+
+  runCreateStream(
+      "create stream stream_streamdb.s_h3002_nested_interval window("
+      "count_window(2,2) as w_outer, interval(1m) sliding(1m)) "
+      "from stream_triggerdb.vst_h3002_last partition by tbname into stream_outdb.stream_out as "
+      "select _twend+0s as output_timestamp, last(c1) as c1 from %%tbname "
+      "where ts >= _twstart and ts < _twend");
+  EXPECT_FALSE(planContains("\"QueryType\":\"4\""));
+  EXPECT_TRUE(findPlanNode("ExternalWindow"));
+
+  g_mockCatalogService
+      ->createTableBuilder("stream_triggerdb", "vst_h3002_last_varchar_max", TSDB_SUPER_TABLE, 2, 0)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .setVirtualSuperTable(true, false)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      // Even a declaration small enough for SFirstLastRes must fall back:
+      // a virtual child can bind a wider VARCHAR source than the stable
+      // declaration, so the planner cannot bound each per-source partial state.
+      .addColumn("c1", TSDB_DATA_TYPE_VARCHAR, 65447)
+      .done();
+  runCreateStream(
+      "create stream stream_streamdb.s_h3002_varchar_max interval(1s) sliding(1s) "
+      "from stream_triggerdb.vst_h3002_last_varchar_max partition by tbname into stream_outdb.stream_out as "
+      "select _twend+0s as output_timestamp, last(c1) as c1 from %%tbname "
+      "where ts > _twend - 2d and ts <= _twend");
+  // A child vtable can bind a wider varlen source than the stable declaration,
+  // so no varlen LAST projection can guarantee its per-source partial state fits.
+  EXPECT_FALSE(planContains("\"QueryType\":\"4\""));
+  EXPECT_TRUE(findPlanNode("ExternalWindow"));
+
+  g_mockCatalogService
+      ->createTableBuilder("stream_triggerdb", "vst_h3002_last_varchar_over", TSDB_SUPER_TABLE, 2, 0)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .setVirtualSuperTable(true, false)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("c1", TSDB_DATA_TYPE_VARCHAR, 65448)
+      .done();
+  runCreateStream(
+      "create stream stream_streamdb.s_h3002_varchar_over interval(1s) sliding(1s) "
+      "from stream_triggerdb.vst_h3002_last_varchar_over partition by tbname into stream_outdb.stream_out as "
+      "select _twend+0s as output_timestamp, last(c1) as c1 from %%tbname "
+      "where ts > _twend - 2d and ts <= _twend");
+  EXPECT_FALSE(planContains("\"QueryType\":\"4\""));
+  EXPECT_TRUE(findPlanNode("ExternalWindow"));
+
+  // VARCHAR(65517) is stored as 65519 column bytes, matching the review case.
+  g_mockCatalogService
+      ->createTableBuilder("stream_triggerdb", "vst_h3002_last_varchar_wide", TSDB_SUPER_TABLE, 2, 0)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .setVirtualSuperTable(true, false)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("c1", TSDB_DATA_TYPE_VARCHAR, 65519)
+      .done();
+  runCreateStream(
+      "create stream stream_streamdb.s_h3002_varchar_wide interval(1s) sliding(1s) "
+      "from stream_triggerdb.vst_h3002_last_varchar_wide partition by tbname into stream_outdb.stream_out as "
+      "select _twend+0s as output_timestamp, last(c1) as c1 from %%tbname "
+      "where ts > _twend - 2d and ts <= _twend");
+  EXPECT_FALSE(planContains("\"QueryType\":\"4\""));
+  EXPECT_TRUE(findPlanNode("ExternalWindow"));
+}
+
+TEST_F(PlanJoinTest, crossPrecisionStateWindowKeepsVirtualScan) {
+  useDb("root", "test");
+  g_mockCatalogService
+      ->createTableBuilder("test", "state_src_us", TSDB_NORMAL_TABLE, 2)
+      .setPrecision(TSDB_TIME_PRECISION_MICRO)
+      .setVgid(1)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("status", TSDB_DATA_TYPE_INT)
+      .done();
+  g_mockCatalogService
+      ->createTableBuilder("test", "state_src_ms_a", TSDB_NORMAL_TABLE, 2)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("status", TSDB_DATA_TYPE_INT)
+      .done();
+  g_mockCatalogService
+      ->createTableBuilder("test", "state_src_ms_b", TSDB_NORMAL_TABLE, 2)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("v", TSDB_DATA_TYPE_INT)
+      .done();
+  g_mockCatalogService
+      ->createTableBuilder("test", "state_vt_us_single", TSDB_VIRTUAL_NORMAL_TABLE, 2)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("status", TSDB_DATA_TYPE_INT)
+      .done();
+  g_mockCatalogService
+      ->createTableBuilder("test", "state_vt_ms_multi", TSDB_VIRTUAL_NORMAL_TABLE, 3)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("s", TSDB_DATA_TYPE_INT)
+      .addColumn("v", TSDB_DATA_TYPE_INT)
+      .done();
+  g_mockCatalogService
+      ->createTableBuilder("test", "state_vt_ms_same", TSDB_VIRTUAL_NORMAL_TABLE, 3)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("s", TSDB_DATA_TYPE_INT)
+      .addColumn("v", TSDB_DATA_TYPE_INT)
+      .done();
+
+  auto makeRef = [](int32_t id, const char* refTable, const char* refCol) {
+    SColRef ref = {};
+    ref.id = id;
+    ref.hasRef = true;
+    tstrncpy(ref.refDbName, "test", sizeof(ref.refDbName));
+    tstrncpy(ref.refTableName, refTable, sizeof(ref.refTableName));
+    tstrncpy(ref.refColName, refCol, sizeof(ref.refColName));
+    return ref;
+  };
+  g_mockCatalogService->setTableRefs("test", "state_vt_us_single",
+                                     {makeRef(2, "state_src_us", "status")}, {});
+  g_mockCatalogService->setTableRefs("test", "state_vt_ms_multi",
+                                     {makeRef(2, "state_src_us", "status"),
+                                      makeRef(3, "state_src_ms_b", "v")},
+                                     {});
+  g_mockCatalogService->setTableRefs("test", "state_vt_ms_same",
+                                     {makeRef(2, "state_src_ms_a", "status"),
+                                      makeRef(3, "state_src_ms_b", "v")},
+                                     {});
+
+  run("SELECT _wstart, _wend, SUM(status) FROM state_vt_us_single "
+      "WHERE ts = 1704067201000 AND status = 8 STATE_WINDOW(status)");
+  EXPECT_TRUE(findPlanNode("VirtualTableScan"));
+
+  run("SELECT _wstart, _wend, SUM(v) FROM state_vt_ms_multi "
+      "WHERE ts = 1704067201000 AND s = 8 STATE_WINDOW(s)");
+  EXPECT_TRUE(findPlanNode("VirtualTableScan"));
+
+  run("SELECT _wstart, _wend, SUM(v) FROM state_vt_ms_same "
+      "WHERE ts = 1704067201000 AND s = 8 STATE_WINDOW(s)");
+  EXPECT_FALSE(findPlanNode("VirtualTableScan"));
 }
 
 namespace {

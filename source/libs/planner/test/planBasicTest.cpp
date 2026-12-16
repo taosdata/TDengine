@@ -1591,6 +1591,24 @@ TEST(TimeAlignBounds, ConservativeClosedInterval) {
   }
 }
 
+TEST(VtableScanBounds, FinerSourceCoversFullVirtualTick) {
+  constexpr int64_t T = INT64_C(1704067200000);
+  EXPECT_EQ(T * 1000, convertVtableScanBound(T, TSDB_TIME_PRECISION_MILLI, TSDB_TIME_PRECISION_MICRO, false));
+  EXPECT_EQ((T + 9999) * 1000 + 999,
+            convertVtableScanBound(T + 9999, TSDB_TIME_PRECISION_MILLI, TSDB_TIME_PRECISION_MICRO, true));
+  EXPECT_EQ((T + 9999) * 1000000 + 999999,
+            convertVtableScanBound(T + 9999, TSDB_TIME_PRECISION_MILLI, TSDB_TIME_PRECISION_NANO, true));
+
+  EXPECT_EQ(-999, convertVtableScanBound(0, TSDB_TIME_PRECISION_MILLI, TSDB_TIME_PRECISION_MICRO, false));
+  EXPECT_EQ(999, convertVtableScanBound(0, TSDB_TIME_PRECISION_MILLI, TSDB_TIME_PRECISION_MICRO, true));
+  EXPECT_EQ(-2999, convertVtableScanBound(-2, TSDB_TIME_PRECISION_MILLI, TSDB_TIME_PRECISION_MICRO, false));
+  EXPECT_EQ(-2000, convertVtableScanBound(-2, TSDB_TIME_PRECISION_MILLI, TSDB_TIME_PRECISION_MICRO, true));
+
+  EXPECT_EQ(T, convertVtableScanBound(T, TSDB_TIME_PRECISION_MILLI, TSDB_TIME_PRECISION_MILLI, true));
+  EXPECT_EQ(TSKEY_MIN, convertVtableScanBound(TSKEY_MIN, TSDB_TIME_PRECISION_MILLI, TSDB_TIME_PRECISION_MICRO, true));
+  EXPECT_EQ(TSKEY_MAX, convertVtableScanBound(TSKEY_MAX, TSDB_TIME_PRECISION_MILLI, TSDB_TIME_PRECISION_MICRO, true));
+}
+
 static void rejectPostSplitMultiGroupProducer(SLogicSubplan* pSubplan) {
   SLogicNode* pNode = findPostSplitNode(
       pSubplan, QUERY_NODE_LOGIC_PLAN_SCAN);

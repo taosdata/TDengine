@@ -97,8 +97,24 @@ void sndClose(SSnode* node) {
 }
 
 static int32_t finishTriggerCalc(SSTriggerCalcRequest* req, void* taskAddr, const SRpcHandleInfo* info, int32_t code) {
+  void*   pCont = NULL;
+  int32_t contLen = 0;
+  if (req != NULL) {
+    if (code == TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY && req->pVtableRetryRsp != NULL &&
+        req->vtableRetryRspLen > 0) {
+      pCont = req->pVtableRetryRsp;
+      contLen = req->vtableRetryRspLen;
+      req->pVtableRetryRsp = NULL;
+      req->vtableRetryRspLen = 0;
+    } else if (req->pVtableRetryRsp != NULL) {
+      rpcFreeCont(req->pVtableRetryRsp);
+      req->pVtableRetryRsp = NULL;
+      req->vtableRetryRspLen = 0;
+    }
+  }
   tDestroySTriggerCalcRequest(req);
-  SRpcMsg rsp = {.code = code, .msgType = TDMT_STREAM_TRIGGER_CALC_RSP, .info = *info};
+  SRpcMsg rsp = {
+      .code = code, .msgType = TDMT_STREAM_TRIGGER_CALC_RSP, .contLen = contLen, .pCont = pCont, .info = *info};
   if (rpcSendResponse(&rsp) != 0) sndError("failed to send calculation response");
   streamReleaseTask(taskAddr);
   return code == TSDB_CODE_MND_STREAM_TABLE_NOT_CREATE || code == TSDB_CODE_STREAM_INPUTQ_FULL ? 0 : code;
@@ -185,6 +201,7 @@ static int32_t handleTriggerCalcReq(SSnode* node, void* worker, SRpcMsg* msg) {
   req.brandNew = true;
   req.execId = -1;
   req.curWinIdx = 0;
+  req.vtableRetryRspRetain = true;
 
   if (task->topTask && !task->notification.calcNotifyOnly && req.resultAdmission.roundId &&
       BIT_FLAG_TEST_MASK(task->addOptions, STREAM_OPTION_TIME_ALIGN)) {

@@ -50,6 +50,7 @@
 #include "streamTaskStats.h"
 #include "stub.h"
 #include "tdatablock.h"
+#include "tdTestSeam.h"
 #include "tglobal.h"
 
 extern "C" {
@@ -124,7 +125,9 @@ struct RunnerCallState {
   bool                                     autoCreateTable = false;
   int64_t                                  groupId = 0;
   int64_t                                  monotonicUs = 1000;
+  int32_t                                  getInsertTableNameCode = TSDB_CODE_STREAM_INSERT_TBINFO_NOT_FOUND;
   char                                     tableName[TSDB_TABLE_NAME_LEN] = {0};
+  std::string                              cachedTableName;
   std::vector<int32_t>                     executeCodes;
   std::vector<int64_t>                     executeReadyTimes;
   std::vector<bool>                        executeFinished;
@@ -140,6 +143,7 @@ struct RunnerCallState {
   std::vector<std::vector<TagIdentity>>    sinkTags;
   std::vector<int64_t>                     calculatedTagGids;
   std::vector<int64_t>                     calculatedTableNameGids;
+  std::vector<int64_t>                     cachedTableNameGids;
   std::vector<int64_t>                     forceOutputGroupIds;
   std::vector<int32_t>                     forceOutputWinIndexes;
   std::vector<int64_t>                     forceOutputRuntimeWinIndexes;
@@ -196,6 +200,7 @@ bool                     gRunnerDestroySawOwners = false;
 bool                     gRunnerDestroySawFrames = false;
 bool                     gRunnerDestroySawPrepared = false;
 bool                     gRunnerMultiGroupJoinProtocol = true;
+bool                     gRunnerMayNeedVtableRedeploy = false;
 constexpr int64_t        kMockExecutorMemoryBytes = 4096;
 
 struct RunnerRotationInterleave {
@@ -584,6 +589,8 @@ int32_t mockQSetTaskId(qTaskInfo_t, uint64_t, uint64_t) {
 
 bool mockQTaskUsesMultiGroupJoinProtocol(qTaskInfo_t) { return gRunnerMultiGroupJoinProtocol; }
 
+bool mockQTaskMayNeedVtableRedeploy(qTaskInfo_t) { return gRunnerMayNeedVtableRedeploy; }
+
 /* Mimics the failure semantics of qCreateStreamExecTaskInfo(): it destroys the task it created and
  * then reports the failure, so a caller can still be handed the handle of a destroyed task. */
 int32_t mockQCreateStreamExecTaskInfoFailedBuild(qTaskInfo_t *ppInfo, void *, SReadHandle *,
@@ -597,6 +604,18 @@ int32_t mockStreamCalcOutputTbName(SNode *, char *tbname, SStreamRuntimeFuncInfo
   if (pRuntime == nullptr) return TSDB_CODE_INVALID_PARA;
   gCalls.calculatedTableNameGids.push_back(pRuntime->groupId);
   snprintf(tbname, TSDB_TABLE_NAME_LEN, "group_%" PRId64, pRuntime->groupId);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t mockStreamGetInsertTableName(int64_t, int64_t groupId, int8_t, char* tbname, int32_t tbnameLen) {
+  gCalls.cachedTableNameGids.push_back(groupId);
+  if (gCalls.getInsertTableNameCode != TSDB_CODE_SUCCESS) {
+    return gCalls.getInsertTableNameCode;
+  }
+  if (tbname == nullptr || tbnameLen <= 0) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  tstrncpy(tbname, gCalls.cachedTableName.c_str(), (size_t)tbnameLen);
   return TSDB_CODE_SUCCESS;
 }
 
@@ -1253,6 +1272,7 @@ class StreamRunnerTest : public ::testing::Test {
   void SetUp() override {
     gCalls = {};
     gRunnerMultiGroupJoinProtocol = true;
+    gRunnerMayNeedVtableRedeploy = false;
     gCalls.pDefaultWindowIndexes = NewWindowIndexes({packRunnerLineage(0, 0)});
     ASSERT_NE(gCalls.pDefaultWindowIndexes, nullptr);
     gBlockRunnerPeriodLog.store(false);
@@ -1293,6 +1313,7 @@ class StreamRunnerTest : public ::testing::Test {
     stub_.set(streamBuildBlockResultNotifyContent, mockStreamBuildBlockResultNotifyContent);
     stub_.set(streamTaskGetMonotonicUs, mockStreamTaskGetMonotonicUs);
     stub_.set(qTaskUsesMultiGroupJoinProtocol, mockQTaskUsesMultiGroupJoinProtocol);
+    stub_.set(qTaskMayNeedVtableRedeploy, mockQTaskMayNeedVtableRedeploy);
     stub_.set(qGetTaskMemorySize, mockQGetTaskMemorySize);
 
     ASSERT_EQ(taosThreadMutexInit(&task_.execMgr.lock, nullptr), TSDB_CODE_SUCCESS);
@@ -3520,6 +3541,7 @@ TEST_F(StreamRunnerTest, FirstPublishedGroupFailureStopsTheBatch) {
 
 TEST_F(StreamRunnerTest, ResumedEmptyWriteKeepsSmallResultsBatchedAcrossWindows) {
   SetWindows(3);
+  request_.createTable = 1;
   task_.addOptions = STREAM_OPTION_TIME_ALIGN;
   request_.runnerTaskId = task_.task.taskId;
   request_.streamId = task_.task.streamId;
@@ -5702,6 +5724,367 @@ TEST_F(StreamRunnerTest, NotificationTargetsDoNotMultiplyCalcNotifyOnlyOutput) {
   EXPECT_EQ(stats.outputBlocks, 1);
 }
 
+TEST_F(StreamRunnerTest, OrdinarySingleWindowNotifyIgnoresCarriedRetryProgress) {
+  SetWindows(1);
+  task_.notification.calcNotifyOnly = true;
+  gRunnerMayNeedVtableRedeploy = true;
+  request_.vtableCompletedWins = 1;
+  auto *pExec = Exec();
+  ASSERT_NE(pExec, nullptr);
+  pExec->runtimeInfo.funcInfo.withExternalWindow = false;
+  gCalls.pRuntimeInfo = &pExec->runtimeInfo;
+  gCalls.executeBlocks = {NewBlock(7)};
+
+  const int32_t code = stRunnerTaskExecute(&task_, &request_, 1000);
+
+  EXPECT_EQ(TSDB_CODE_SUCCESS, code);
+  EXPECT_EQ(1, gCalls.executeCalls);
+  EXPECT_EQ(1, gCalls.notifyCalls);
+}
+
+TEST_F(StreamRunnerTest, RealTableMultiWindowNotifyIgnoresCarriedRetryProgress) {
+  SetWindows(2);
+  task_.notification.calcNotifyOnly = true;
+  gRunnerMayNeedVtableRedeploy = false;
+  request_.vtableCompletedWins = 1;
+  auto *pExec = Exec();
+  ASSERT_NE(pExec, nullptr);
+  pExec->runtimeInfo.funcInfo.withExternalWindow = false;
+  gCalls.pRuntimeInfo = &pExec->runtimeInfo;
+  gCalls.executeBlocks = {NewBlock(7), NewBlock(8)};
+
+  const int32_t code = stRunnerTaskExecute(&task_, &request_, 1000);
+
+  EXPECT_EQ(TSDB_CODE_SUCCESS, code);
+  EXPECT_EQ(2, gCalls.executeCalls);
+  EXPECT_EQ(2, gCalls.notifyCalls);
+  ASSERT_EQ(2U, gCalls.notificationIdentities.size());
+  EXPECT_EQ(0, gCalls.notificationIdentities[0].wstart);
+  EXPECT_EQ(1000, gCalls.notificationIdentities[1].wstart);
+}
+
+TEST_F(StreamRunnerTest, NotifyOnlyRetryProgressStaysOnTheRequest) {
+  SetWindows(2);
+  task_.notification.calcNotifyOnly = true;
+  gRunnerMayNeedVtableRedeploy = true;
+  auto *pExec = Exec();
+  ASSERT_NE(pExec, nullptr);
+  pExec->runtimeInfo.funcInfo.withExternalWindow = false;
+  gCalls.pRuntimeInfo = &pExec->runtimeInfo;
+  gCalls.executeBlocks = {NewBlock(7), nullptr};
+  gCalls.executeCodes = {TSDB_CODE_SUCCESS, TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY};
+  gCalls.executeFinished = {true, true};
+
+  EXPECT_EQ(stRunnerTaskExecute(&task_, &request_, 1000), TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY);
+  EXPECT_EQ(1, gCalls.notifyCalls);
+  ASSERT_EQ(1U, gCalls.notificationIdentities.size());
+  EXPECT_EQ(0, gCalls.notificationIdentities[0].wstart);
+  EXPECT_EQ(1000, gCalls.notificationIdentities[0].wend);
+  EXPECT_EQ(1, request_.vtableCompletedWins);
+
+  OwnedTriggerCalcRequest retry;
+  retry.value.brandNew = true;
+  retry.value.execId = -1;
+  retry.value.streamId = task_.task.streamId;
+  retry.value.runnerTaskId = task_.task.taskId;
+  retry.value.gid = request_.gid;
+  retry.value.sessionId = request_.sessionId;
+  retry.value.triggerType = request_.triggerType;
+  retry.value.precision = request_.precision;
+  retry.value.createTable = request_.createTable;
+  retry.value.vtableCompletedWins = request_.vtableCompletedWins;
+  retry.value.params = taosArrayInit(2, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(retry.value.params, nullptr);
+  for (int32_t i = 0; i < 2; ++i) {
+    SSTriggerCalcParam param = {};
+    param.wstart = i * 1000;
+    param.wend = (i + 1) * 1000;
+    param.notifyType = STRIGGER_EVENT_WINDOW_OPEN;
+    ASSERT_NE(taosArrayPush(retry.value.params, &param), nullptr);
+  }
+
+  gCalls.executeCalls = 0;
+  gCalls.executeBlocks = {NewBlock(9)};
+  gCalls.executeCodes = {TSDB_CODE_SUCCESS};
+  gCalls.executeFinished = {true};
+  gCalls.notifyCalls = 0;
+  gCalls.notificationIdentities.clear();
+
+  EXPECT_EQ(stRunnerTaskExecute(&task_, &retry.value, 2000), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(1, gCalls.executeCalls);
+  EXPECT_EQ(1, gCalls.notifyCalls);
+  ASSERT_EQ(1U, gCalls.notificationIdentities.size());
+  EXPECT_EQ(1000, gCalls.notificationIdentities[0].wstart);
+  EXPECT_EQ(2000, gCalls.notificationIdentities[0].wend);
+}
+
+TEST_F(StreamRunnerTest, VtableRetryResponseBufferIsPreparedBeforeNotification) {
+  SetWindows(2);
+  task_.notification.calcNotifyOnly = true;
+  gRunnerMayNeedVtableRedeploy = true;
+  request_.vtableRetryRspRetain = true;
+  auto *pExec = Exec();
+  ASSERT_NE(pExec, nullptr);
+  pExec->runtimeInfo.funcInfo.withExternalWindow = false;
+  gCalls.pRuntimeInfo = &pExec->runtimeInfo;
+  gCalls.executeBlocks = {NewBlock(7), nullptr};
+  gCalls.executeCodes = {TSDB_CODE_SUCCESS, TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY};
+  gCalls.executeFinished = {true, true};
+
+  EXPECT_EQ(TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY, stRunnerTaskExecute(&task_, &request_, 1000));
+  EXPECT_EQ(1, gCalls.notifyCalls);
+  EXPECT_EQ(1, request_.vtableCompletedWins);
+  ASSERT_NE(nullptr, request_.pVtableRetryRsp);
+  EXPECT_GT(request_.vtableRetryRspLen, 0);
+
+  SSTriggerCalcResponse calcRsp = {};
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tDeserializeSTriggerCalcResponse(request_.pVtableRetryRsp, request_.vtableRetryRspLen, &calcRsp));
+  EXPECT_EQ(1, calcRsp.vtableCompletedWins);
+
+  rpcFreeCont(request_.pVtableRetryRsp);
+  request_.pVtableRetryRsp = nullptr;
+  request_.vtableRetryRspLen = 0;
+}
+
+TEST_F(StreamRunnerTest, VtableRetryResponseAllocationFailureSkipsNotification) {
+  SetWindows(2);
+  task_.notification.calcNotifyOnly = true;
+  gRunnerMayNeedVtableRedeploy = true;
+  request_.vtableRetryRspRetain = true;
+  auto *pExec = Exec();
+  ASSERT_NE(pExec, nullptr);
+  pExec->runtimeInfo.funcInfo.withExternalWindow = false;
+  gCalls.pRuntimeInfo = &pExec->runtimeInfo;
+  gCalls.executeBlocks = {NewBlock(7), nullptr};
+  gCalls.executeCodes = {TSDB_CODE_SUCCESS, TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY};
+  gCalls.executeFinished = {true, true};
+
+  Stub responseAllocationFailure;
+  responseAllocationFailure.set(rpcMallocCont, failRpcMallocCont);
+  EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY, stRunnerTaskExecute(&task_, &request_, 1000));
+  EXPECT_EQ(0, gCalls.executeCalls);
+  EXPECT_EQ(0, gCalls.notifyCalls);
+  EXPECT_EQ(nullptr, request_.pVtableRetryRsp);
+  EXPECT_EQ(0, request_.vtableRetryRspLen);
+}
+
+TEST_F(StreamRunnerTest, VtableRetryWithoutNewProgressKeepsInboundCount) {
+  SetWindows(2);
+  task_.notification.calcNotifyOnly = true;
+  gRunnerMayNeedVtableRedeploy = true;
+  request_.vtableCompletedWins = 1;
+  request_.vtableRetryRspRetain = true;
+  auto *pExec = Exec();
+  ASSERT_NE(pExec, nullptr);
+  pExec->runtimeInfo.funcInfo.withExternalWindow = false;
+  gCalls.pRuntimeInfo = &pExec->runtimeInfo;
+  gCalls.executeBlocks = {nullptr};
+  gCalls.executeCodes = {TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY};
+  gCalls.executeFinished = {true};
+
+  EXPECT_EQ(TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY, stRunnerTaskExecute(&task_, &request_, 1000));
+  EXPECT_EQ(1, gCalls.executeCalls);
+  EXPECT_EQ(0, gCalls.notifyCalls);
+  EXPECT_EQ(1, request_.vtableCompletedWins);
+  EXPECT_EQ(nullptr, request_.pVtableRetryRsp);
+  EXPECT_EQ(0, request_.vtableRetryRspLen);
+
+  OwnedTriggerCalcRequest retry;
+  retry.value.brandNew = true;
+  retry.value.execId = -1;
+  retry.value.streamId = task_.task.streamId;
+  retry.value.runnerTaskId = task_.task.taskId;
+  retry.value.gid = request_.gid;
+  retry.value.sessionId = request_.sessionId;
+  retry.value.triggerType = request_.triggerType;
+  retry.value.precision = request_.precision;
+  retry.value.createTable = request_.createTable;
+  retry.value.vtableCompletedWins = request_.vtableCompletedWins;
+  retry.value.vtableRetryRspRetain = true;
+  retry.value.params = taosArrayInit(2, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(retry.value.params, nullptr);
+  for (int32_t i = 0; i < 2; ++i) {
+    SSTriggerCalcParam param = {};
+    param.wstart = i * 1000;
+    param.wend = (i + 1) * 1000;
+    param.notifyType = STRIGGER_EVENT_WINDOW_OPEN;
+    ASSERT_NE(taosArrayPush(retry.value.params, &param), nullptr);
+  }
+
+  gCalls.executeCalls = 0;
+  gCalls.executeBlocks = {NewBlock(9)};
+  gCalls.executeCodes = {TSDB_CODE_SUCCESS};
+  gCalls.executeFinished = {true};
+  gCalls.notifyCalls = 0;
+  gCalls.notificationIdentities.clear();
+  EXPECT_EQ(TSDB_CODE_SUCCESS, stRunnerTaskExecute(&task_, &retry.value, 2000));
+  EXPECT_EQ(1, gCalls.executeCalls);
+  EXPECT_EQ(1, gCalls.notifyCalls);
+  ASSERT_EQ(1U, gCalls.notificationIdentities.size());
+  EXPECT_EQ(1000, gCalls.notificationIdentities[0].wstart);
+  EXPECT_EQ(2000, gCalls.notificationIdentities[0].wend);
+  EXPECT_EQ(nullptr, retry.value.pVtableRetryRsp);
+}
+
+TEST_F(StreamRunnerTest, SameGroupBatchesKeepIndependentVtableRetryProgress) {
+  constexpr int32_t kWinNum = 2;
+  task_.notification.calcNotifyOnly = true;
+  gRunnerMayNeedVtableRedeploy = true;
+  auto *pExec = Exec();
+  ASSERT_NE(pExec, nullptr);
+  pExec->runtimeInfo.funcInfo.withExternalWindow = false;
+  gCalls.pRuntimeInfo = &pExec->runtimeInfo;
+
+  auto makeBatchRequest = [&](int64_t gid, int32_t base) -> std::unique_ptr<OwnedTriggerCalcRequest> {
+    std::unique_ptr<OwnedTriggerCalcRequest> request(new OwnedTriggerCalcRequest());
+    request->value.brandNew = true;
+    request->value.execId = -1;
+    request->value.createTable = 0;
+    request->value.streamId = task_.task.streamId;
+    request->value.runnerTaskId = task_.task.taskId;
+    request->value.gid = gid;
+    request->value.sessionId = 1;
+    request->value.params = taosArrayInit(kWinNum, sizeof(SSTriggerCalcParam));
+    EXPECT_NE(nullptr, request->value.params);
+    if (request->value.params == nullptr) {
+      return request;
+    }
+    for (int32_t win = 0; win < kWinNum; ++win) {
+      SSTriggerCalcParam param = {};
+      param.wstart = (base + win) * 1000;
+      param.wend = param.wstart + 1000;
+      param.notifyType = STRIGGER_EVENT_WINDOW_OPEN;
+      EXPECT_NE(nullptr, taosArrayPush(request->value.params, &param));
+    }
+    return request;
+  };
+
+  auto batchA = makeBatchRequest(42, 0);
+  auto batchB = makeBatchRequest(42, 10);
+  ASSERT_NE(nullptr, batchA->value.params);
+  ASSERT_NE(nullptr, batchB->value.params);
+
+  gCalls.executeCalls = 0;
+  gCalls.executeBlocks = {NewBlock(7), nullptr};
+  gCalls.executeCodes = {TSDB_CODE_SUCCESS, TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY};
+  gCalls.executeFinished = {true, true};
+  gCalls.notifyCalls = 0;
+  gCalls.notificationIdentities.clear();
+  EXPECT_EQ(TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY,
+            stRunnerTaskExecute(&task_, &batchA->value, 1000));
+  EXPECT_EQ(1, batchA->value.vtableCompletedWins);
+  EXPECT_EQ(0, batchB->value.vtableCompletedWins);
+
+  gCalls.executeCalls = 0;
+  gCalls.executeBlocks = {NewBlock(8), NewBlock(9)};
+  gCalls.executeCodes = {TSDB_CODE_SUCCESS, TSDB_CODE_SUCCESS};
+  gCalls.executeFinished = {true, true};
+  gCalls.notifyCalls = 0;
+  gCalls.notificationIdentities.clear();
+  EXPECT_EQ(TSDB_CODE_SUCCESS, stRunnerTaskExecute(&task_, &batchB->value, 2000));
+  EXPECT_EQ(2, gCalls.executeCalls);
+  EXPECT_EQ(2, gCalls.notifyCalls);
+  EXPECT_EQ(0, batchB->value.vtableCompletedWins);
+
+  auto retryA = makeBatchRequest(42, 0);
+  retryA->value.vtableCompletedWins = batchA->value.vtableCompletedWins;
+  gCalls.executeCalls = 0;
+  gCalls.executeBlocks = {NewBlock(9)};
+  gCalls.executeCodes = {TSDB_CODE_SUCCESS};
+  gCalls.executeFinished = {true};
+  gCalls.notifyCalls = 0;
+  gCalls.notificationIdentities.clear();
+  EXPECT_EQ(TSDB_CODE_SUCCESS, stRunnerTaskExecute(&task_, &retryA->value, 3000));
+  EXPECT_EQ(1, gCalls.executeCalls);
+  EXPECT_EQ(1, gCalls.notifyCalls);
+  ASSERT_EQ(1U, gCalls.notificationIdentities.size());
+  EXPECT_EQ(1000, gCalls.notificationIdentities[0].wstart);
+  EXPECT_EQ(2000, gCalls.notificationIdentities[0].wend);
+}
+
+TEST_F(StreamRunnerTest, AbandonedBatchesLeaveNoRunnerRetryState) {
+  task_.notification.calcNotifyOnly = true;
+  gRunnerMayNeedVtableRedeploy = true;
+  auto *pExec = Exec();
+  ASSERT_NE(pExec, nullptr);
+  pExec->runtimeInfo.funcInfo.withExternalWindow = false;
+  gCalls.pRuntimeInfo = &pExec->runtimeInfo;
+
+  auto makeRequest = [&](int64_t gid) -> std::unique_ptr<OwnedTriggerCalcRequest> {
+    std::unique_ptr<OwnedTriggerCalcRequest> req(new OwnedTriggerCalcRequest());
+    req->value.brandNew = true;
+    req->value.execId = -1;
+    req->value.streamId = task_.task.streamId;
+    req->value.runnerTaskId = task_.task.taskId;
+    req->value.gid = gid;
+    req->value.sessionId = 1;
+    req->value.params = taosArrayInit(2, sizeof(SSTriggerCalcParam));
+    EXPECT_NE(nullptr, req->value.params);
+    for (int32_t i = 0; i < 2 && req->value.params != nullptr; ++i) {
+      SSTriggerCalcParam param = {};
+      param.wstart = i * 1000;
+      param.wend = (i + 1) * 1000;
+      param.notifyType = STRIGGER_EVENT_WINDOW_OPEN;
+      EXPECT_NE(nullptr, taosArrayPush(req->value.params, &param));
+    }
+    return req;
+  };
+
+  auto abandoned = makeRequest(1000);
+  auto pending = makeRequest(1001);
+  ASSERT_NE(nullptr, abandoned->value.params);
+  ASSERT_NE(nullptr, pending->value.params);
+  gCalls.executeCalls = 0;
+  gCalls.executeBlocks = {NewBlock(7), nullptr};
+  gCalls.executeCodes = {TSDB_CODE_SUCCESS, TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY};
+  gCalls.executeFinished = {true, true};
+  gCalls.notifyCalls = 0;
+  gCalls.notificationIdentities.clear();
+  EXPECT_EQ(TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY,
+            stRunnerTaskExecute(&task_, &abandoned->value, 1000));
+  EXPECT_EQ(1, abandoned->value.vtableCompletedWins);
+  abandoned.reset();
+
+  gCalls.executeCalls = 0;
+  gCalls.executeBlocks = {NewBlock(7), nullptr};
+  gCalls.executeCodes = {TSDB_CODE_SUCCESS, TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY};
+  gCalls.executeFinished = {true, true};
+  gCalls.notifyCalls = 0;
+  gCalls.notificationIdentities.clear();
+  EXPECT_EQ(TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY,
+            stRunnerTaskExecute(&task_, &pending->value, 1000));
+  EXPECT_EQ(1, pending->value.vtableCompletedWins);
+
+  auto fresh = makeRequest(1000);
+  gCalls.executeCalls = 0;
+  gCalls.executeBlocks = {NewBlock(8), NewBlock(9)};
+  gCalls.executeCodes = {TSDB_CODE_SUCCESS, TSDB_CODE_SUCCESS};
+  gCalls.executeFinished = {true, true};
+  gCalls.notifyCalls = 0;
+  gCalls.notificationIdentities.clear();
+  EXPECT_EQ(TSDB_CODE_SUCCESS, stRunnerTaskExecute(&task_, &fresh->value, 2000));
+  EXPECT_EQ(2, gCalls.executeCalls);
+  EXPECT_EQ(2, gCalls.notifyCalls);
+  ASSERT_EQ(2U, gCalls.notificationIdentities.size());
+  EXPECT_EQ(0, gCalls.notificationIdentities[0].wstart);
+  EXPECT_EQ(1000, gCalls.notificationIdentities[1].wstart);
+
+  auto retry = makeRequest(1001);
+  retry->value.vtableCompletedWins = pending->value.vtableCompletedWins;
+  gCalls.executeCalls = 0;
+  gCalls.executeBlocks = {NewBlock(9)};
+  gCalls.executeCodes = {TSDB_CODE_SUCCESS};
+  gCalls.executeFinished = {true};
+  gCalls.notifyCalls = 0;
+  gCalls.notificationIdentities.clear();
+  EXPECT_EQ(TSDB_CODE_SUCCESS, stRunnerTaskExecute(&task_, &retry->value, 3000));
+  EXPECT_EQ(1, gCalls.executeCalls);
+  ASSERT_EQ(1, gCalls.notifyCalls);
+  ASSERT_EQ(1U, gCalls.notificationIdentities.size());
+  EXPECT_EQ(1000, gCalls.notificationIdentities[0].wstart);
+}
+
 TEST_F(StreamRunnerTest, SuccessfulTopSinkAndNotificationCountLogicalOutputOnce) {
   SetWindows(1);
   gCalls.executeBlocks = {NewBlock(7)};
@@ -5758,6 +6141,84 @@ TEST_F(StreamRunnerTest, OrdinaryCalculationExecutesEachWindowInABatch) {
   ASSERT_EQ(TSDB_CODE_SUCCESS, stRunnerTaskExecute(&task_, &request_, 1000));
   EXPECT_EQ(2, gCalls.executeCalls);
   EXPECT_EQ(2, RotateRunnerStats().resultLatency.samples);
+}
+
+TEST_F(StreamRunnerTest, EmptySingleWindowSkipsSinkWhenTableExists) {
+  SetWindows(3);
+  SStreamRunnerTaskExecution *pExec = Exec();
+  ASSERT_NE(pExec, nullptr);
+  pExec->runtimeInfo.funcInfo.withExternalWindow = false;
+  gCalls.executeBlocks = {nullptr, nullptr, nullptr};
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stRunnerTaskExecute(&task_, &request_, 1000));
+  EXPECT_EQ(3, gCalls.executeCalls);
+  EXPECT_EQ(0, gCalls.sinkCalls);
+  EXPECT_EQ(3, gCalls.notifyCalls);
+  const SStreamRunnerPeriodStats stats = RotateRunnerStats();
+  EXPECT_EQ(3, stats.logicalWindowCount);
+  EXPECT_EQ(3, stats.noResultWindowCount);
+}
+
+TEST_F(StreamRunnerTest, EmptySingleWindowStillCreatesTableOnce) {
+  SetWindows(3);
+  request_.createTable = 1;
+  SStreamRunnerTaskExecution *pExec = Exec();
+  ASSERT_NE(pExec, nullptr);
+  pExec->runtimeInfo.funcInfo.withExternalWindow = false;
+  gCalls.executeBlocks = {nullptr, nullptr, nullptr};
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stRunnerTaskExecute(&task_, &request_, 1000));
+  EXPECT_EQ(3, gCalls.executeCalls);
+  ASSERT_EQ(1, gCalls.sinkCalls);
+  ASSERT_EQ(1U, gCalls.autoCreateTableCalls.size());
+  EXPECT_TRUE(gCalls.autoCreateTableCalls[0]);
+  EXPECT_TRUE(gCalls.sinkBlockIsNull);
+}
+
+TEST_F(StreamRunnerTest, EmptySubtableWindowNotifyUsesStreamInsertCache) {
+  SetWindows(1);
+  request_.createTable = 1;
+  task_.output.outTblType = TSDB_SUPER_TABLE;
+  task_.notification.calcNotifyOnly = false;
+  SStreamRunnerTaskExecution *pExec = Exec();
+  ASSERT_NE(pExec, nullptr);
+  pExec->tbname[0] = '\0';
+  pExec->runtimeInfo.funcInfo.withExternalWindow = false;
+  gCalls.executeBlocks = {nullptr};
+  stub_.set(streamGetInsertTableName, mockStreamGetInsertTableName);
+  stub_.set(streamCalcOutputTbName,
+            +[](SNode *, char *tbname, SStreamRuntimeFuncInfo *) {
+              if (tbname == nullptr) return TSDB_CODE_INVALID_PARA;
+              tstrncpy(tbname, "out_cached", TSDB_TABLE_NAME_LEN);
+              return TSDB_CODE_SUCCESS;
+            });
+
+  // First request creates the output subtable and leaves its name in the cache.
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stRunnerTaskExecute(&task_, &request_, 1000));
+  EXPECT_EQ(1, gCalls.sinkCalls);
+
+  gCalls.sinkCalls = 0;
+  gCalls.notifyCalls = 0;
+  gCalls.notificationIdentities.clear();
+  gCalls.cachedTableNameGids.clear();
+  gCalls.getInsertTableNameCode = TSDB_CODE_SUCCESS;
+  gCalls.cachedTableName = "out_cached";
+  gCalls.executeBlocks = {nullptr};
+  request_.brandNew = true;
+  request_.createTable = 0;
+  stub_.set(streamCalcOutputTbName,
+            +[](SNode *, char *, SStreamRuntimeFuncInfo *) { return TSDB_CODE_INVALID_PARA; });
+
+  // The second independent empty request clears pExec->tbname, cannot evaluate
+  // OUTPUT_SUBTABLE without the group value, and must recover the cached name.
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stRunnerTaskExecute(&task_, &request_, 1000));
+  EXPECT_EQ(0, gCalls.sinkCalls);
+  EXPECT_EQ(1, gCalls.notifyCalls);
+  EXPECT_EQ(gCalls.cachedTableNameGids, (std::vector<int64_t>{42}));
+  ASSERT_EQ(1u, gCalls.notificationIdentities.size());
+  for (const auto &identity : gCalls.notificationIdentities) {
+    EXPECT_EQ(identity.tbname, "out_cached");
+  }
 }
 
 TEST_F(StreamRunnerTest, ExternalWindowIndexesRecordDataAndGapWindowsExactlyOnce) {
@@ -6358,6 +6819,28 @@ TEST_F(StreamRunnerTest, AlignedOutputIncludesTheRoundOnTableCreationRetry) {
   gRunnerSinkCodes = {TSDB_CODE_STREAM_INSERT_TBINFO_NOT_FOUND, TSDB_CODE_STREAM_EXEC_CANCELLED};
   EXPECT_EQ(TSDB_CODE_STREAM_EXEC_CANCELLED, stRunnerTaskExecute(&task_, &request_, 2000));
   EXPECT_EQ((std::vector<uint64_t>{92, 92}), gCalls.outputRounds);
+}
+
+TEST_F(StreamRunnerTest, TimeAlignEmptyNotificationKeepsRoundValidation) {
+  SetWindows(1);
+  request_.streamId = task_.task.streamId;
+  request_.runnerTaskId = task_.task.taskId;
+  task_.addOptions |= STREAM_OPTION_TIME_ALIGN;
+  request_.resultAdmission = {request_.streamId, 123, request_.runnerTaskId, request_.sessionId, 92, 0, 1, 3};
+  auto *pExec = Exec();
+  ASSERT_NE(pExec, nullptr);
+  pExec->runtimeInfo.funcInfo.withExternalWindow = false;
+  gCalls.pRuntimeInfo = &pExec->runtimeInfo;
+  gCalls.executeBlocks = {nullptr};
+  gCalls.executeFinished = {true};
+  gRunnerSinkCodes = {TSDB_CODE_STREAM_EXEC_CANCELLED};
+
+  EXPECT_EQ(TSDB_CODE_STREAM_EXEC_CANCELLED, stRunnerTaskExecute(&task_, &request_, 1000));
+  EXPECT_EQ(1, gCalls.sinkCalls);
+  EXPECT_TRUE(gCalls.sinkBlockIsNull);
+  ASSERT_EQ(1U, gCalls.outputRounds.size());
+  EXPECT_EQ(uint64_t{92}, gCalls.outputRounds[0]);
+  EXPECT_EQ(0, gCalls.notifyCalls);
 }
 
 // Use the public calc RPC and real row encoder. The fixture supplies local table metadata and destination replies.

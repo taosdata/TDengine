@@ -5455,17 +5455,10 @@ static int32_t pdcApplyVirtualSourceRange(SVirtualScanLogicNode* pVScan, SScanLo
     pPushCond = NULL;
   }
   if (pVScan->node.precision != pOrgScan->node.precision) {
-    // Skip sentinel values (TSKEY_MIN/TSKEY_MAX = unbounded) - convertTimePrecision
-    // only guards positive overflow, so TSKEY_MIN * 1000 would be signed-overflow UB.
-    // scanoperator.c applies the same guard for its time-window conversion.
     pOrgScan->scanRange.skey =
-        (timeRange.skey == TSKEY_MIN || timeRange.skey == TSKEY_MAX)
-            ? timeRange.skey
-            : convertTimePrecision(timeRange.skey, pVScan->node.precision, pOrgScan->node.precision);
+        convertVtableScanBound(timeRange.skey, pVScan->node.precision, pOrgScan->node.precision, false);
     pOrgScan->scanRange.ekey =
-        (timeRange.ekey == TSKEY_MIN || timeRange.ekey == TSKEY_MAX)
-            ? timeRange.ekey
-            : convertTimePrecision(timeRange.ekey, pVScan->node.precision, pOrgScan->node.precision);
+        convertVtableScanBound(timeRange.ekey, pVScan->node.precision, pOrgScan->node.precision, true);
   } else {
     pOrgScan->scanRange = timeRange;
   }
@@ -16449,10 +16442,12 @@ static bool vtableWindowMayBeOptimized(SLogicNode* pNode, void* pCtx) {
     return false;
   }
 
+  // Plain multi-source virtual scans may have moved their origins to the
+  // deferred list before this optimization runs. Inspect the same list that
+  // planMaterializeVirtualScanSources() restores after admission.
+  SNodeList*      pSources = pVScan->pDeferredSourceScans ? pVScan->pDeferredSourceScans : pVScan->node.pChildren;
   SScanLogicNode* pOnlyOrigin =
-      1 == LIST_LENGTH(pVScan->node.pChildren)
-          ? (SScanLogicNode*)nodesListGetNode(pVScan->node.pChildren, 0)
-          : NULL;
+      1 == LIST_LENGTH(pSources) ? (SScanLogicNode*)nodesListGetNode(pSources, 0) : NULL;
   if (NULL != pOnlyOrigin && QUERY_NODE_LOGIC_PLAN_SCAN == nodeType(pOnlyOrigin) &&
       SCAN_TYPE_EXTERNAL == pOnlyOrigin->scanType) {
     // Splitting a single external input into a boundary scan and a
@@ -16463,10 +16458,19 @@ static bool vtableWindowMayBeOptimized(SLogicNode* pNode, void* pCtx) {
   }
 
   SNode* pOrigin = NULL;
-  FOREACH(pOrigin, pVScan->node.pChildren) {
-    if (QUERY_NODE_LOGIC_PLAN_SCAN == nodeType(pOrigin) &&
-        !externalScanSafeForVtableWindow((SScanLogicNode*)pOrigin)) {
-      return false;
+  FOREACH(pOrigin, pSources) {
+    if (QUERY_NODE_LOGIC_PLAN_SCAN == nodeType(pOrigin)) {
+      SScanLogicNode* pOriginScan = (SScanLogicNode*)pOrigin;
+      if (SCAN_TYPE_EXTERNAL != pOriginScan->scanType &&
+          pOriginScan->node.precision > pVScan->node.precision) {
+        // A finer source can emit several physical rows for one virtual tick.
+        // State-window pushdown would filter and open windows on those raw rows
+        // before VirtualScan merges them, so keep the merged path.
+        return false;
+      }
+      if (!externalScanSafeForVtableWindow(pOriginScan)) {
+        return false;
+      }
     }
   }
 
@@ -16797,7 +16801,9 @@ static int32_t generateMergeNodeForExtWindows(SHashObj* pExtWinMap, SArray* pExt
     PLAN_ERR_JRET(createColumnByRewriteExprs((*pExtWindow)->pFuncs, &(*pExtWindow)->node.pTargets));
     PLAN_ERR_JRET(nodesListMakeAppend(&pMerge->node.pChildren, (SNode*)*pExtWindow));
     FOREACH(pNode, (*pExtWindow)->node.pTargets) {
-      PLAN_ERR_JRET(nodesListMakeStrictAppend(&pMerge->node.pTargets, pNode));
+      SNode* pTarget = NULL;
+      PLAN_ERR_JRET(nodesCloneNode(pNode, &pTarget));
+      PLAN_ERR_JRET(nodesListMakeStrictAppend(&pMerge->node.pTargets, pTarget));
     }
   }
   *ppMerge = pMerge;
@@ -16902,7 +16908,7 @@ static int32_t vtableWindowOptimize(SOptimizeContext* pCxt, SLogicSubplan* pLogi
 
   PLAN_ERR_JRET(nodesCloneList(pNewWindow->node.pTargets, &pDynWindowNode->node.pTargets));
 
-  nodesDestroyList(pNewWindow->node.pTargets);
+  NODES_DESTORY_LIST(pNewWindow->node.pTargets);
 
   // re-generate target columns for new window node
   PLAN_ERR_JRET(createColumnByRewriteExprs(pNewWindow->pFuncs, &pNewWindow->node.pTargets));

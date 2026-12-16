@@ -140,6 +140,8 @@ int64_t taosTimeTruncateIANA(int64_t ts, int64_t truncateUnit, int8_t fdow,
 
 // Conservative preimage of a closed timestamp bound under precision conversion.
 int64_t convertTimeAlignBound(int64_t ts, int8_t from, int8_t to, bool upper);
+// Convert an inclusive virtual-table scan bound to the physical source precision.
+int64_t convertVtableScanBound(int64_t ts, uint8_t vtablePrecision, uint8_t sourcePrecision, bool upper);
 int64_t convertTimePrecision(int64_t ts, int32_t fromPrecision, int32_t toPrecision);
 int32_t convertTimePrecisionChecked(int64_t ts, int32_t fromPrecision, int32_t toPrecision, int64_t* result);
 typedef struct STimestampKey {

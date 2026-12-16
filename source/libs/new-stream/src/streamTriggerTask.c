@@ -12899,6 +12899,7 @@ static int32_t stTriggerTaskAcquireRequests(SStreamTriggerTask *pTask, int64_t s
   pReq->assembledParamCount = 0;
   pReq->progressStepId = 0;
   pReq->progressRequestToken = 0;
+  pReq->vtableCompletedWins = 0;
   QUERY_CHECK_CONDITION(pReq->pContextPolicy == NULL && pReq->pAncestorContext == NULL, code, lino, _end,
                         TSDB_CODE_INTERNAL_ERROR);
   pReq->manualAttempt = (SStreamManualRecalcAttemptId){0};
@@ -13206,6 +13207,7 @@ static int32_t stTriggerTaskReleaseRequests(SStreamTriggerTask *pTask, SSTrigger
   pReq->assembledParamCount = 0;
   pReq->progressStepId = 0;
   pReq->progressRequestToken = 0;
+  pReq->vtableCompletedWins = 0;
   firstCode = stCleanupCalcDataCacheItersForRequest(pTask, pReq);
   if (firstCode != TSDB_CODE_SUCCESS) {
     firstLino = __LINE__;
@@ -22700,6 +22702,17 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
       QUERY_CHECK_CONDITION(pReq->sessionId == pAhandle->sessionId, code, lino, _end, TSDB_CODE_INVALID_MSG);
     }
     debugSessionId = pReq->sessionId;
+    if (pRsp->code == TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY && pRsp->pCont != NULL && pRsp->contLen > 0) {
+      SSTriggerCalcResponse calcRsp = {0};
+      int32_t decodeCode = tDeserializeSTriggerCalcResponse(pRsp->pCont, pRsp->contLen, &calcRsp);
+      if (decodeCode == TSDB_CODE_SUCCESS) {
+        pReq->vtableCompletedWins = calcRsp.vtableCompletedWins;
+      } else {
+        ST_TASK_ELOG("failed to decode vtable retry progress from response, code:%s, contLen:%d",
+                     tstrerror(decodeCode), pRsp->contLen);
+        pRsp->code = decodeCode;
+      }
+    }
     if (pAhandle->timeAlignRound && ((pAhandle->sessionId == STREAM_TRIGGER_HISTORY_SESSIONID &&
                                       pTask->pHistoryContext && pTask->pHistoryContext->timeAlignRestart) ||
                                      (pAhandle->sessionId == STREAM_TRIGGER_REALTIME_SESSIONID &&

@@ -33185,8 +33185,8 @@ static int32_t checkStreamDerivativeWindow(STranslateContext* pCxt, const SCreat
 
 // Build calculate part in create stream request
 static int32_t createStreamReqBuildCalc(STranslateContext* pCxt, SCreateStreamStmt* pStmt, SNodeList* pTriggerPartition,
-                                        SSelectStmt* pTriggerSelect, SNode* pTriggerWindow, SNode** ppNotifyCond,
-                                        SCMCreateStreamReq* pReq, SNodeList** ppResultCols) {
+                                        SSelectStmt* pTriggerSelect, SNode* pTriggerWindow, bool isNestedWindow,
+                                        SNode** ppNotifyCond, SCMCreateStreamReq* pReq, SNodeList** ppResultCols) {
   int32_t     code = TSDB_CODE_SUCCESS;
   SQueryPlan* calcPlan = NULL;
   SArray*     pScanPlanArray = NULL;
@@ -33254,9 +33254,11 @@ static int32_t createStreamReqBuildCalc(STranslateContext* pCxt, SCreateStreamSt
       .streamCxt.pTriggerTable = getStreamTriggerBaseNode(((SStreamTriggerNode*)pStmt->pTrigger)->pTrigerTable),
       .streamCxt.pTriggerPartitionList = pTriggerPartition,
       .streamCxt.triggerWinType = nodeType(pTriggerWindow),
+      .streamCxt.isNestedWindow = isNestedWindow,
       .streamCxt.calcScanPlanArray = pScanPlanArray,
       .streamCxt.triggerScanList = NULL,
       .streamCxt.hasNotify = taosArrayGetSize(pReq->pNotifyAddrUrls) > 0,
+      .streamCxt.hasOutputTable = pStmt->targetDbName[0] != '\0' || pStmt->targetTabName[0] != '\0',
       .streamCxt.hasForceOutput = taosArrayGetSize(pReq->forceOutCols) > 0,
       .charsetCxt = pCxt->pParseCxt->charsetCxt};
 
@@ -35099,8 +35101,8 @@ static int32_t buildCreateStreamReq(STranslateContext* pCxt, SCreateStreamStmt* 
   PAR_ERR_JRET(createStreamReqBuildTriggerOptions(pCxt, pStmt, pTriggerOptions, pReq, pTriggerSelect));
   parserDebug("buildCreateStreamReq step: TriggerOptions done");
   PAR_ERR_JRET(createStreamReqBuildCalc(pCxt, pStmt, pTrigger->pPartitionList, pTriggerSelect,
-                                        pNested == NULL ? pTriggerWindow : pNested->pLeafWindow, &pNotifyCond, pReq,
-                                        ppResultCols));
+                                        pNested == NULL ? pTriggerWindow : pNested->pLeafWindow, pNested != NULL,
+                                        &pNotifyCond, pReq, ppResultCols));
   parserDebug("buildCreateStreamReq step: Calc done");
   // Collect external source refs after both trigger and calculation translation.
   {

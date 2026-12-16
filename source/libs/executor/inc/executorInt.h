@@ -497,6 +497,13 @@ int32_t closeTableScanReader(STableScanBase* pBase);
 
 typedef struct SAlignStage SAlignStage;
 
+typedef struct SVtableReaderState {
+  STimeWindow window;
+  int32_t     scanTimes;
+  int8_t      scanFlag;
+  int8_t      order;
+} SVtableReaderState;
+
 typedef struct STableScanInfo {
   STableScanBase  base;
   SScanInfo       scanInfo;
@@ -538,9 +545,15 @@ typedef struct STableScanInfo {
   uint8_t         srcPrecision;        // source DB precision for virtual table scan; UINT8_MAX = unknown
   uint8_t         outputTsPrecision;  // cross-precision: convert TIMESTAMP cols to this precision at scan output; UINT8_MAX = no conversion
   SHashObj*       readerCache;
+  SHashObj*       pVtableReaderStates;  // source uid -> physical window and scan progress of the cached reader
+  uint64_t        activeVtableReaderUid;  // source uid whose progress is currently reflected in this operator
   bool            newReader;
   SArray*         pBlockColMap;
   SSHashObj*      pVstbSchemaSlots;
+  // Cross-precision VTB_AGG source scans merge physical rows that map to the
+  // same virtual timestamp before partial aggregation. Keep the final merged
+  // group until the next block or reader EOF.
+  SSDataBlock*    pVtickCarry;
   // for virtual super table batch scan
   int32_t         lastBatchIdx;
   int32_t         currentBatchIdx;
