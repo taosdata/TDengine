@@ -68,6 +68,24 @@ For normal background services, prefer a least-privilege account configured thro
 
 :::
 
-## 4. Verification after recovery {#verification-after-recovery}
+## 4. Q&A: DCOM identity error 0x8000401A {#resolve-8000401a-dcom-identity-error}
+
+**Why does the connection fail with `0x8000401A` or “The server process could not be started because the configured identity is incorrect”?**
+
+This COM error indicates that Windows could not start the configured COM Server under its selected identity. In an OPC DA connection, the OPC client calls the OPC Automation interface, which activates the registered OPC Server through COM/DCOM. The HRESULT may be returned through the OPC Automation Wrapper and then logged by the taosX OPC plugin; the wording is a Windows COM system message, not proof that the Wrapper itself has an identity configuration problem. Check the OPC Server's DCOM identity, the account credentials and permissions, and whether the Server depends on an interactive session. The error code alone does not identify which of these conditions is responsible.
+
+**Can changing the OPC Server identity resolve the error?**
+
+If the WinCC OPC DA Server uses **The interactive user** as its DCOM identity, consider changing it to **The launching user** or **This user** under the guidance of the Windows administrator and OPC Server vendor. These options change the Server's runtime identity and may reduce its dependency on the current interactive session; suitability depends on the WinCC version, account permissions, and runtime requirements. Record the original setting, make the change during a maintenance window, verify connection and collection using the taosX-Agent service identity, and prepare a rollback path.
+
+In `dcomcnfg`, open **Component Services > Computers > My Computer > DCOM Config**, right-click the registered WinCC OPC Server (for example, `OPCServer.WinCC.1`), select **Properties**, then open **Identity**:
+
+- **The interactive user** runs the Server as the currently logged-on interactive user. This can make activation depend on an interactive session being available.
+- **The launching user** runs the Server using the identity of the client process that launches it. Make sure that account has the required launch, activation, access, file, and WinCC permissions.
+- **This user** runs the Server using a fixed account and password configured in DCOM. Use an approved dedicated account, grant only the permissions required by the vendor, and update the stored credentials if the password changes.
+
+Before changing the setting, record the original value and schedule a maintenance window. Change one setting at a time, verify connection and data collection using the taosX-Agent service identity, and retain a rollback path. A successful interactive-user check alone does not verify the service context.
+
+## 5. Verification after recovery {#verification-after-recovery}
 
 After the connectivity check passes, read a test Item ID with the same actual service identity, then start the original task. Check the latest source time, Point value, and quality in the target database. Verify both existing and newly added Points. If the problem persists, submit the full error, redacted configuration, runtime identity, plugin architecture, and corresponding Windows events. For diagnostic materials, see [Diagnostic packages and support tickets](../../../08-operations/09-diagnostics.md).
