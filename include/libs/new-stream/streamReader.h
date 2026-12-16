@@ -38,7 +38,9 @@ extern "C" {
 // kind=COL: chain ends at a physical table column.
 // kind=TAG: chain ends at a child table tag value (carried by STagValue elsewhere).
 typedef struct SColResolveItem {
+  int64_t physicalUid;  // Zero when the peer does not supply a physical identity.
   bool    hasRef;
+  bool    preserveOnly;  // Copied prior binding kept only as a physical-UID baseline; do not publish it.
   int8_t  refType;
   char    refSourceName[TSDB_EXT_SOURCE_NAME_LEN];
   char    refSchemaName[TSDB_EXT_SOURCE_SCHEMA_LEN];
@@ -104,6 +106,7 @@ typedef struct SStreamVTableInfoCache {
   // ROLLUP candidates, including children with no cached column mapping.
   SArray     *uidSlice;       // SArray<int64_t>: snapshot of uids to scan
   int32_t     sliceCursor;
+  int32_t     terminalError;  // sticky physical-identity/missing-source error until the reader cache is rebuilt
   bool        valid;
   // Throttled deep byte estimate of the resolved payloads, refreshed at most
   // once per sampling interval so reader pulls do not rescan wide caches.

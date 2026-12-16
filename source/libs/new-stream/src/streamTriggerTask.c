@@ -6940,6 +6940,21 @@ static bool stTriggerTaskConsumeMissingTaskRetry(SSTriggerPullRequest *pReq) {
   return true;
 }
 
+static bool stTriggerTaskIsPreSendCongestion(int32_t code) {
+  return code == TSDB_CODE_OUT_OF_RPC_MEMORY_QUEUE || code == TSDB_CODE_UTIL_QUEUE_OUT_OF_MEMORY ||
+         code == TSDB_CODE_RPC_MAX_SESSIONS;
+}
+
+// These failures occur in the transport before a Reader answers, so they must
+// keep the original requeue path instead of consuming the metadata read budget.
+static bool stTriggerTaskIsTransportFailure(int32_t code) {
+  // Reader-internal TSDB_CODE_TIMEOUT_ERROR is intentionally not included.
+  return code == TSDB_CODE_RPC_NETWORK_UNAVAIL || code == TSDB_CODE_RPC_BROKEN_LINK ||
+         code == TSDB_CODE_RPC_NETWORK_ERROR || code == TSDB_CODE_RPC_NETWORK_BUSY ||
+         code == TSDB_CODE_RPC_TIMEOUT || code == TSDB_CODE_APP_IS_STARTING ||
+         code == TSDB_CODE_RPC_SOMENODE_NOT_CONNECTED || code == TSDB_CODE_RPC_SOMENODE_BROKEN_LINK;
+}
+
 // Only requests that can be rebuilt from their own payload may be re-sent after a missing-reader reply.
 // The continuation pulls consume a cursor that lives in the reader that answered the previous page, and
 // the WAL data pulls release their per-table ranges right after the first send, so re-sending those
@@ -22563,7 +22578,8 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
       case TSDB_CODE_STREAM_VTB_TAG_CHANGED:
       case TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST:
       case TSDB_CODE_STREAM_VTB_REF_COL_NOT_EXIST:
-      case TSDB_CODE_STREAM_VTB_REF_TOO_DEEP: {
+      case TSDB_CODE_STREAM_VTB_REF_TOO_DEEP:
+      case TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY: {
         // Fatal vtable chain-resolve errors: propagate as the task error so the
         // trigger can fail-fast and request a redeploy. The code values above
         // are guaranteed non-zero, so QUERY_CHECK_CODE always jumps to _end;
@@ -22645,6 +22661,36 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
           // The retry wait is a relative delay, so it has to stay on the monotonic clock.
           pReq->retryDueNs = taosGetMonoTimestampNs() + STREAM_ACT_MIN_DELAY_MSEC * NANOSECOND_PER_MSEC;
         } else {
+          // TIME_ALIGN binding and realtime WAL pulls must not retry a persistent metadata read
+          // error forever. Reuse the per-request retry budget and report the original error on
+          // the trigger task once exhausted so the existing recovery path can rebuild it. PERIOD
+          // and nested strict recovery keep their existing paths.
+          bool ordinaryVtableMetadataPull =
+              pTask->isVirtualTable && pReq->type == STRIGGER_PULL_VTABLE_INFO &&
+              pTask->triggerType != STREAM_TRIGGER_PERIOD &&
+              !BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN);
+          bool timeAlignBindingMetadataPull =
+              pTask->isVirtualTable && pTask->pTimeAlign != NULL &&
+              (pReq->type == STRIGGER_PULL_VTABLE_INFO ||
+               (pReq->sessionId == STREAM_TRIGGER_REALTIME_SESSIONID &&
+                pTask->triggerType != STREAM_TRIGGER_PERIOD &&
+                !BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN) &&
+                (pReq->type == STRIGGER_PULL_WAL_META_NEW ||
+                 pReq->type == STRIGGER_PULL_WAL_META_DATA_NEW)));
+          bool boundedMetadataPull =
+              !stTriggerTaskIsPreSendCongestion(pRsp->code) &&
+              !stTriggerTaskIsTransportFailure(pRsp->code) &&
+              (ordinaryVtableMetadataPull || timeAlignBindingMetadataPull);
+          if (boundedMetadataPull && !stTriggerTaskConsumeMissingTaskRetry(pReq)) {
+            *pErrTaskId = pStreamTask->taskId;
+            code = pRsp->code;
+            ST_TASK_WLOG("vtable metadata pull failed after %u retries (%u attempts), "
+                         "report failure for recovery, readerTaskId:%" PRIx64 ", triggerTaskId:%" PRIx64
+                         ", type:%d, code:%s",
+                         pReq->retryCount, pReq->retryCount + 1, pReq->readerTaskId, pStreamTask->taskId,
+                         (int32_t)pReq->type, tstrerror(code));
+            QUERY_CHECK_CODE(code, lino, _end);
+          }
           // A generic retry is sent on the next wake, so it must not inherit an old missing-reader deadline.
           pReq->retryDueNs = 0;
         }
@@ -50125,6 +50171,7 @@ static int32_t stRealtimePeriodProcRsp(SSTriggerRealtimeContext *pContext, SSTri
       case TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST:
       case TSDB_CODE_STREAM_VTB_REF_COL_NOT_EXIST:
       case TSDB_CODE_STREAM_VTB_REF_TOO_DEEP:
+      case TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY:
         return pRsp->code;
       case TSDB_CODE_STREAM_TASK_NOT_EXIST:
       case TSDB_CODE_STREAM_TASK_NOT_READY:
