@@ -564,6 +564,32 @@ def test_explicit_rollback_retains_backup_and_never_restarts_idle_models(upgrade
     assert service.models.running == {"moirai"}
 
 
+def test_failed_recovery_queue_does_not_freeze_model_selection(upgrade, monkeypatch):
+    service, _, _ = upgrade
+    task = run(service, queue(upgrade))
+    write_json = service.manager._write_json
+
+    def fail_queue_write(path, value):
+        if value.get("status") == "queued":
+            raise OSError("queue write failed")
+        write_json(path, value)
+
+    with monkeypatch.context() as patch, lifecycle_lock(service.manager.resource_root):
+        patch.setattr(service.manager, "_write_json", fail_queue_write)
+        with pytest.raises(OSError, match="queue write failed"):
+            service.queue_recovery(task["task_id"])
+    assert service.read(task["task_id"]) == task
+
+    # Older releases could leave a selection on a completed task before queueing.
+    service.save(task, recovery_running_models=["moirai"])
+    service.models.stop("moirai")
+    service.models.start("moment")
+    with lifecycle_lock(service.manager.resource_root):
+        task = service.queue_recovery(task["task_id"])
+    assert run(service, task)["phase"] == "rolled_back"
+    assert service.models.running == {"moment"}
+
+
 def test_explicit_rollback_preserves_current_model_selection_and_retry(upgrade):
     service, _, _ = upgrade
     task = queue(upgrade)
