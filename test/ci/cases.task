@@ -972,6 +972,7 @@
 ,,y,.,./ci/pytest.sh pytest cases/14-JoinQueries/test_join_condition_relaxation.py::TestJoinConditionRelaxation::test_join_condition_relaxation_three_dnodes -N 3
 # 15-TagIndices
 ,,y,.,./ci/pytest.sh pytest cases/15-TagIndices/test_index_create_drop.py
+,,y,.,./ci/pytest.sh pytest cases/15-TagIndices/test_index_name_unique.py
 ,,y,.,CASE_TIMEOUT=3600 ./ci/pytest.sh pytest cases/15-TagIndices/test_index_overflow.py --timeout=3600
 ,,y,.,./ci/pytest.sh pytest cases/15-TagIndices/test_index_perf.py
 ,,y,.,./ci/pytest.sh pytest cases/15-TagIndices/test_index_tag_basic.py

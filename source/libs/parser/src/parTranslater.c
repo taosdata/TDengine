@@ -27413,6 +27413,7 @@ static int32_t buildCreateTagIndexReq(STranslateContext* pCxt, SCreateIndexStmt*
     SColumnNode* p = (SColumnNode*)pNode;
     memcpy(pReq->colName, p->colName, sizeof(p->colName));
   }
+  pReq->igExists = pStmt->ignoreExists ? 1 : 0;
 
   // impl later
   return TSDB_CODE_SUCCESS;

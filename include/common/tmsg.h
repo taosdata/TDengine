@@ -7597,6 +7597,7 @@ typedef struct {
   char   colName[TSDB_COL_NAME_LEN];
   char   idxName[TSDB_INDEX_FNAME_LEN];
   int8_t idxType;
+  int8_t igExists;
 } SCreateTagIndexReq;
 
 int32_t tSerializeSCreateTagIdxReq(void* buf, int32_t bufLen, SCreateTagIndexReq* pReq);
