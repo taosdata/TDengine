@@ -18,8 +18,10 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <chrono>
+#include <thread>
 #include <condition_variable>
 #include <cstring>
 #include <functional>
@@ -4028,3 +4030,513 @@ TEST(StreamReaderTest, HistoryTableMultiMembershipSurvivesRemovalAndClear) {
   EXPECT_EQ(nullptr, tables);
   qStreamDestroyTableInfo(&reader.tableList);
 }
+
+namespace {
+
+void vtResolveTestFreeColItem(void *ptr) {
+  SColResolveItem *pItem = *(SColResolveItem **)ptr;
+  if (pItem != nullptr) {
+    taosMemoryFreeClear(pItem->tagCondJson);
+    taosMemoryFree(pItem);
+  }
+}
+
+void vtResolveTestFreeTagItem(void *ptr) {
+  STagValue **pp = (STagValue **)ptr;
+  if (pp && *pp) {
+    taosMemoryFreeClear((*pp)->pData);
+    taosMemoryFreeClear(*pp);
+  }
+}
+
+SVTableResolveResult *makeTestResolveResult(const char *refTable, const char *refCol, const char *tagCond,
+                                            const char *tagStr, bool tagFromRef, bool addUnrefCol = false) {
+  auto *pRes = (SVTableResolveResult *)taosMemoryCalloc(1, sizeof(SVTableResolveResult));
+  EXPECT_NE(nullptr, pRes);
+  pRes->colMap = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_SMALLINT));
+  pRes->tagMap = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_SMALLINT));
+  EXPECT_NE(nullptr, pRes->colMap);
+  EXPECT_NE(nullptr, pRes->tagMap);
+  tSimpleHashSetFreeFp(pRes->colMap, vtResolveTestFreeColItem);
+  tSimpleHashSetFreeFp(pRes->tagMap, vtResolveTestFreeTagItem);
+
+  col_id_t cid1 = 1;
+  auto *item = (SColResolveItem *)taosMemoryCalloc(1, sizeof(SColResolveItem));
+  EXPECT_NE(nullptr, item);
+  item->hasRef = true;
+  item->refType = 0;
+  tstrncpy(item->refDbName, "db1", sizeof(item->refDbName));
+  tstrncpy(item->refTableName, refTable, sizeof(item->refTableName));
+  tstrncpy(item->refColName, refCol, sizeof(item->refColName));
+  if (tagCond != nullptr) {
+    int32_t len = (int32_t)strlen(tagCond);
+    item->tagCondJson = (char *)taosMemoryMalloc((size_t)len + 1);
+    EXPECT_NE(nullptr, item->tagCondJson);
+    memcpy(item->tagCondJson, tagCond, (size_t)len + 1);
+    item->tagCondLen = len;
+  }
+  EXPECT_EQ(0, tSimpleHashPut(pRes->colMap, &cid1, sizeof(cid1), &item, sizeof(item)));
+
+  if (addUnrefCol) {
+    col_id_t cid2 = 2;
+    auto *item2 = (SColResolveItem *)taosMemoryCalloc(1, sizeof(SColResolveItem));
+    EXPECT_NE(nullptr, item2);
+    item2->hasRef = false;
+    EXPECT_EQ(0, tSimpleHashPut(pRes->colMap, &cid2, sizeof(cid2), &item2, sizeof(item2)));
+  }
+
+  col_id_t tcid1 = 100;
+  auto *tv = (STagValue *)taosMemoryCalloc(1, sizeof(STagValue));
+  EXPECT_NE(nullptr, tv);
+  tv->type = TSDB_DATA_TYPE_BINARY;
+  tv->fromRef = tagFromRef;
+  if (tagStr != nullptr) {
+    int32_t len = (int32_t)strlen(tagStr);
+    tv->nLen = len;
+    tv->pData = (char *)taosMemoryMalloc((size_t)len + 1);
+    EXPECT_NE(nullptr, tv->pData);
+    memcpy(tv->pData, tagStr, (size_t)len + 1);
+  }
+  EXPECT_EQ(0, tSimpleHashPut(pRes->tagMap, &tcid1, sizeof(tcid1), &tv, sizeof(tv)));
+
+  return pRes;
+}
+
+class StreamVtResolveShareTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    savedShare_ = tsStreamVtResolveShare;
+    savedSize_ = tsStreamVtResolveShareSize;
+    stStreamVtResolveCacheClearAll();
+  }
+  void TearDown() override {
+    stStreamVtResolveCacheClearAll();
+    tsStreamVtResolveShare = savedShare_;
+    tsStreamVtResolveShareSize = savedSize_;
+  }
+  bool    savedShare_ = false;
+  int64_t savedSize_ = 0;
+};
+
+}  // namespace
+
+TEST_F(StreamVtResolveShareTest, DisabledSwitchFollowsLegacyPrivatePath) {
+  tsStreamVtResolveShare = false;
+  tsStreamVtResolveShareSize = 512LL * 1024 * 1024;
+
+  const uint64_t fp[2] = {11, 22};
+  SVTableResolveResult *r1 = makeTestResolveResult("src_t1", "c1", nullptr, "areaA", false);
+  SVTableResolveResult *r2 = makeTestResolveResult("src_t1", "c1", nullptr, "areaA", false);
+
+  EXPECT_FALSE(stStreamVtResolveCacheIntern(1, 1000, fp, 1, 2001, r1));
+  EXPECT_FALSE(stStreamVtResolveCacheIntern(1, 1000, fp, 1, 2001, r2));
+  EXPECT_EQ(nullptr, r1->pShared);
+  EXPECT_EQ(nullptr, r2->pShared);
+  EXPECT_NE(r1->colMap, r2->colMap);
+  EXPECT_NE(r1->tagMap, r2->tagMap);
+
+  SStreamVtResolveShareStats stats = {};
+  stStreamVtResolveCacheGetStats(&stats);
+  EXPECT_EQ(0, stats.totalBytes);
+  EXPECT_EQ(0, stats.entryCount);
+  EXPECT_EQ(0, stats.hits);
+  EXPECT_EQ(0, stats.misses);
+
+  // Size == 0 also disables sharing even when bool switch is true.
+  tsStreamVtResolveShare = true;
+  tsStreamVtResolveShareSize = 0;
+  EXPECT_FALSE(stStreamVtResolveCacheIntern(1, 1000, fp, 1, 2001, r1));
+  EXPECT_EQ(nullptr, r1->pShared);
+
+  streamVTableResolveResultDestroy(&r1);
+  streamVTableResolveResultDestroy(&r2);
+}
+
+TEST_F(StreamVtResolveShareTest, SharedPayloadHitRefcountAndRelease) {
+  tsStreamVtResolveShare = true;
+  tsStreamVtResolveShareSize = 64LL * 1024 * 1024;
+
+  const uint64_t fp[2] = {101, 202};
+  SVTableResolveResult *r1 = makeTestResolveResult("src_t1", "c1", "{\"k\":\"v\"}", "zone1", true, true);
+  SVTableResolveResult *r2 = makeTestResolveResult("src_t1", "c1", "{\"k\":\"v\"}", "zone1", true, true);
+  r1->validatedPartitionSlot = 7;
+  r2->validatedPartitionSlot = 99;
+  r1->groupTableName = taosStrdup("grp_reader1");
+  r2->groupTableName = taosStrdup("grp_reader2");
+
+  ASSERT_TRUE(stStreamVtResolveCacheIntern(10, 5000, fp, 1, 9001, r1));
+  ASSERT_NE(nullptr, r1->pShared);
+  EXPECT_EQ(2, atomic_load_32(&r1->pShared->refCount));
+
+  ASSERT_TRUE(stStreamVtResolveCacheIntern(10, 5000, fp, 1, 9001, r2));
+  EXPECT_EQ(r1->pShared, r2->pShared);
+  EXPECT_EQ(r1->colMap, r2->colMap);
+  EXPECT_EQ(r1->tagMap, r2->tagMap);
+  EXPECT_EQ(3, atomic_load_32(&r1->pShared->refCount));
+
+  // Reader-private fields remain independent.
+  EXPECT_EQ(7u, r1->validatedPartitionSlot);
+  EXPECT_EQ(99u, r2->validatedPartitionSlot);
+  EXPECT_STREQ("grp_reader1", r1->groupTableName);
+  EXPECT_STREQ("grp_reader2", r2->groupTableName);
+
+  SStreamVtResolveShareStats stats = {};
+  stStreamVtResolveCacheGetStats(&stats);
+  EXPECT_EQ(1, stats.entryCount);
+  EXPECT_EQ(1, stats.misses);
+  EXPECT_EQ(1, stats.hits);
+  EXPECT_GT(stats.totalBytes, 0);
+
+  // Release r1: refCount drops 3 -> 2; r2 still valid.
+  SStreamVtResolvePayload *sharedPtr = r1->pShared;
+  streamVTableResolveResultDestroy(&r1);
+  EXPECT_EQ(2, atomic_load_32(&sharedPtr->refCount));
+
+  col_id_t cid1 = 1;
+  auto **ppCol = (SColResolveItem **)tSimpleHashGet(r2->colMap, &cid1, sizeof(cid1));
+  ASSERT_NE(nullptr, ppCol);
+  ASSERT_NE(nullptr, *ppCol);
+  EXPECT_STREQ("src_t1", (*ppCol)->refTableName);
+  EXPECT_STREQ("c1", (*ppCol)->refColName);
+  EXPECT_STREQ("{\"k\":\"v\"}", (*ppCol)->tagCondJson);
+
+  // CleanupVg removes registry ref: refCount drops 2 -> 1; r2 still alive and safe!
+  stStreamVtResolveCacheCleanupVg(10);
+  EXPECT_EQ(1, atomic_load_32(&sharedPtr->refCount));
+  ppCol = (SColResolveItem **)tSimpleHashGet(r2->colMap, &cid1, sizeof(cid1));
+  ASSERT_NE(nullptr, ppCol);
+  EXPECT_STREQ("src_t1", (*ppCol)->refTableName);
+
+  // Release last reader ref: payload freed and totalBytes returns to 0.
+  streamVTableResolveResultDestroy(&r2);
+  EXPECT_EQ(0, stStreamVtResolveCacheGetTotalBytes());
+}
+
+TEST_F(StreamVtResolveShareTest, IsolationByTagFilterGenerationAndReqCids) {
+  tsStreamVtResolveShare = true;
+  tsStreamVtResolveShareSize = 64LL * 1024 * 1024;
+
+  // Canonical request fingerprint: reordered reqColCids share; NULL vs empty vs subset do not.
+  const uint64_t tfA[2] = {1, 2};
+  const uint64_t tfB[2] = {3, 4};
+  SArray *cols12 = taosArrayInit(2, sizeof(col_id_t));
+  SArray *cols21 = taosArrayInit(2, sizeof(col_id_t));
+  SArray *colsEmpty = taosArrayInit(0, sizeof(col_id_t));
+  col_id_t c1 = 1, c2 = 2;
+  ASSERT_NE(nullptr, taosArrayPush(cols12, &c1));
+  ASSERT_NE(nullptr, taosArrayPush(cols12, &c2));
+  ASSERT_NE(nullptr, taosArrayPush(cols21, &c2));
+  ASSERT_NE(nullptr, taosArrayPush(cols21, &c1));
+
+  uint64_t fp12[2] = {}, fp21[2] = {}, fpNull[2] = {}, fpEmpty[2] = {}, fpOtherTagFilter[2] = {};
+  stStreamVtResolveComputeRequestFingerprint(tfA, cols12, nullptr, false, false, fp12);
+  stStreamVtResolveComputeRequestFingerprint(tfA, cols21, nullptr, false, false, fp21);
+  stStreamVtResolveComputeRequestFingerprint(tfA, nullptr, nullptr, false, false, fpNull);
+  stStreamVtResolveComputeRequestFingerprint(tfA, colsEmpty, nullptr, false, false, fpEmpty);
+  stStreamVtResolveComputeRequestFingerprint(tfB, cols12, nullptr, false, false, fpOtherTagFilter);
+
+  EXPECT_EQ(fp12[0], fp21[0]);
+  EXPECT_EQ(fp12[1], fp21[1]);
+  EXPECT_FALSE(fpNull[0] == fpEmpty[0] && fpNull[1] == fpEmpty[1]);
+  EXPECT_FALSE(fp12[0] == fpOtherTagFilter[0] && fp12[1] == fpOtherTagFilter[1]);
+
+  // Different tag filters do NOT share.
+  SVTableResolveResult *rA = makeTestResolveResult("src_t1", "c1", nullptr, "z1", false);
+  SVTableResolveResult *rB = makeTestResolveResult("src_t1", "c1", nullptr, "z1", false);
+  ASSERT_TRUE(stStreamVtResolveCacheIntern(1, 100, fp12, 1, 500, rA));
+  ASSERT_TRUE(stStreamVtResolveCacheIntern(1, 100, fpOtherTagFilter, 1, 500, rB));
+  EXPECT_NE(rA->pShared, rB->pShared);
+
+  // Higher generation invalidates old generation and does NOT share with old payload.
+  SVTableResolveResult *rGen2 = makeTestResolveResult("src_t1", "c1", nullptr, "z1", false);
+  ASSERT_TRUE(stStreamVtResolveCacheIntern(1, 100, fp12, 2, 500, rGen2));
+  EXPECT_NE(rA->pShared, rGen2->pShared);
+  EXPECT_EQ(1, atomic_load_32(&rA->pShared->refCount));    // registry dropped gen=1
+  EXPECT_EQ(2, atomic_load_32(&rGen2->pShared->refCount)); // registry + rGen2
+
+  // Stale (lower) generation is rejected and stays private.
+  SVTableResolveResult *rStale = makeTestResolveResult("src_t1", "c1", nullptr, "z1", false);
+  EXPECT_FALSE(stStreamVtResolveCacheIntern(1, 100, fp12, 1, 500, rStale));
+  EXPECT_EQ(nullptr, rStale->pShared);
+
+  streamVTableResolveResultDestroy(&rA);
+  streamVTableResolveResultDestroy(&rB);
+  streamVTableResolveResultDestroy(&rGen2);
+  streamVTableResolveResultDestroy(&rStale);
+  taosArrayDestroy(cols12);
+  taosArrayDestroy(cols21);
+  taosArrayDestroy(colsEmpty);
+}
+
+TEST_F(StreamVtResolveShareTest, FingerprintTagCidsNullEqualsEmptyAndFlagsIsolate) {
+  const uint64_t tf[2] = {1, 2};
+  SArray *tagsEmpty = taosArrayInit(0, sizeof(col_id_t));
+  ASSERT_NE(nullptr, tagsEmpty);
+  uint64_t fpNull[2] = {}, fpEmpty[2] = {}, fpOwn[2] = {}, fpLocal[2] = {}, fpTags[2] = {};
+  stStreamVtResolveComputeRequestFingerprint(tf, nullptr, nullptr, false, false, fpNull);
+  stStreamVtResolveComputeRequestFingerprint(tf, nullptr, tagsEmpty, false, false, fpEmpty);
+  // reqTagCids NULL and empty both mean "no tags" and must share one entry.
+  EXPECT_EQ(fpNull[0], fpEmpty[0]);
+  EXPECT_EQ(fpNull[1], fpEmpty[1]);
+
+  stStreamVtResolveComputeRequestFingerprint(tf, nullptr, nullptr, true, false, fpOwn);
+  EXPECT_FALSE(fpNull[0] == fpOwn[0] && fpNull[1] == fpOwn[1]);
+  stStreamVtResolveComputeRequestFingerprint(tf, nullptr, nullptr, false, true, fpLocal);
+  EXPECT_FALSE(fpNull[0] == fpLocal[0] && fpNull[1] == fpLocal[1]);
+
+  col_id_t tag9 = 9;
+  SArray *tags9 = taosArrayInit(1, sizeof(col_id_t));
+  ASSERT_NE(nullptr, tags9);
+  ASSERT_NE(nullptr, taosArrayPush(tags9, &tag9));
+  stStreamVtResolveComputeRequestFingerprint(tf, nullptr, tags9, false, false, fpTags);
+  EXPECT_FALSE(fpNull[0] == fpTags[0] && fpNull[1] == fpTags[1]);
+
+  taosArrayDestroy(tagsEmpty);
+  taosArrayDestroy(tags9);
+}
+
+TEST_F(StreamVtResolveShareTest, InFlightSafetyUnderCleanupVgSuidAndGenAdvance) {
+  tsStreamVtResolveShare = true;
+  tsStreamVtResolveShareSize = 64LL * 1024 * 1024;
+
+  struct FakeGenCtx {
+    int64_t regGen;
+  } ctx = {.regGen = 5};
+
+  auto getRegGen = [](void *p, int64_t) -> int64_t { return static_cast<FakeGenCtx *>(p)->regGen; };
+  const uint64_t fp[2] = {7, 8};
+
+  // In-flight resolve captured gen=5, then metadata bumped to gen=6 before intern: rejected!
+  ctx.regGen = 6;
+  SVTableResolveResult *inFlightStale = makeTestResolveResult("src_t1", "c1", nullptr, "z1", false);
+  EXPECT_FALSE(stStreamVtResolveCacheInternChecked(2, 200, fp, 5, 0, 801, inFlightStale, &ctx, getRegGen));
+  EXPECT_EQ(nullptr, inFlightStale->pShared);
+  streamVTableResolveResultDestroy(&inFlightStale);
+
+  // Normal intern at gen=6 for suid=200 and suid=201.
+  SVTableResolveResult *r200 = makeTestResolveResult("src_t1", "c1", nullptr, "z1", false);
+  SVTableResolveResult *r201 = makeTestResolveResult("src_t2", "c2", nullptr, "z2", false);
+  ASSERT_TRUE(stStreamVtResolveCacheInternChecked(2, 200, fp, 6, 0, 801, r200, &ctx, getRegGen));
+  ASSERT_TRUE(stStreamVtResolveCacheInternChecked(2, 201, fp, 6, 0, 802, r201, &ctx, getRegGen));
+
+  // CleanupSuid with dropGen=7 drops suid=200 (gen 6 < 7) while keeping suid=201 untouched.
+  stStreamVtResolveCacheCleanupSuid(2, 200, 7);
+  EXPECT_EQ(1, atomic_load_32(&r200->pShared->refCount));
+  EXPECT_EQ(2, atomic_load_32(&r201->pShared->refCount));
+
+  // CleanupSuid with dropGen <= current gen does NOT drop a newer incarnation.
+  stStreamVtResolveCacheCleanupSuid(2, 201, 6);
+  EXPECT_EQ(2, atomic_load_32(&r201->pShared->refCount));
+
+  // CleanupVg on vgId=2 drops vgId=2 while leaving vgId=3 untouched.
+  SVTableResolveResult *rVg3 = makeTestResolveResult("src_t3", "c3", nullptr, "z3", false);
+  ASSERT_TRUE(stStreamVtResolveCacheIntern(3, 300, fp, 6, 803, rVg3));
+  stStreamVtResolveCacheCleanupVg(2);
+  EXPECT_EQ(1, atomic_load_32(&r201->pShared->refCount));
+  EXPECT_EQ(2, atomic_load_32(&rVg3->pShared->refCount));
+
+  streamVTableResolveResultDestroy(&r200);
+  streamVTableResolveResultDestroy(&r201);
+  streamVTableResolveResultDestroy(&rVg3);
+  stStreamVtResolveCacheCleanupVg(3);
+  EXPECT_EQ(0, stStreamVtResolveCacheGetTotalBytes());
+}
+
+TEST_F(StreamVtResolveShareTest, RemoteMultiHopChangeKeepsOtherReaderBaselineIntact) {
+  tsStreamVtResolveShare = true;
+  tsStreamVtResolveShareSize = 64LL * 1024 * 1024;
+
+  const uint64_t fp[2] = {55, 66};
+  SVTableResolveResult *r1Old = makeTestResolveResult("src_old", "c1", nullptr, "v1", true);
+  SVTableResolveResult *r2Old = makeTestResolveResult("src_old", "c1", nullptr, "v1", true);
+  ASSERT_TRUE(stStreamVtResolveCacheIntern(1, 100, fp, 1, 900, r1Old));
+  ASSERT_TRUE(stStreamVtResolveCacheIntern(1, 100, fp, 1, 900, r2Old));
+  ASSERT_EQ(r1Old->pShared, r2Old->pShared);
+  SStreamVtResolvePayload *pOld = r1Old->pShared;
+  EXPECT_EQ(3, atomic_load_32(&pOld->refCount));
+
+  // Remote source changes to src_new under the SAME local vtableGen=1.
+  SVTableResolveResult *r1New = makeTestResolveResult("src_new", "c1", nullptr, "v1", true);
+  ASSERT_TRUE(stStreamVtResolveCacheIntern(1, 100, fp, 1, 900, r1New));
+  EXPECT_NE(pOld, r1New->pShared);
+  EXPECT_EQ(2, atomic_load_32(&pOld->refCount));        // registry dropped pOld; r1Old + r2Old remain
+  EXPECT_EQ(2, atomic_load_32(&r1New->pShared->refCount));
+
+  // Reader 1 swaps its cache entry to r1New and frees r1Old.
+  streamVTableResolveResultDestroy(&r1Old);
+  EXPECT_EQ(1, atomic_load_32(&pOld->refCount));  // Reader 2 still pins pOld untouched!
+
+  // Verify Reader 2 still observes "src_old" so its recheck detects the change.
+  col_id_t cid1 = 1;
+  auto **ppOldCol = (SColResolveItem **)tSimpleHashGet(r2Old->colMap, &cid1, sizeof(cid1));
+  ASSERT_NE(nullptr, ppOldCol);
+  EXPECT_STREQ("src_old", (*ppOldCol)->refTableName);
+
+  // Reader 2 rechecks and interns r2New -> hits r1New's shared payload, then drops r2Old (pOld freed).
+  SVTableResolveResult *r2New = makeTestResolveResult("src_new", "c1", nullptr, "v1", true);
+  ASSERT_TRUE(stStreamVtResolveCacheIntern(1, 100, fp, 1, 900, r2New));
+  EXPECT_EQ(r1New->pShared, r2New->pShared);
+  EXPECT_EQ(3, atomic_load_32(&r1New->pShared->refCount));
+  streamVTableResolveResultDestroy(&r2Old);
+
+  streamVTableResolveResultDestroy(&r1New);
+  streamVTableResolveResultDestroy(&r2New);
+  stStreamVtResolveCacheCleanupVg(1);
+  EXPECT_EQ(0, stStreamVtResolveCacheGetTotalBytes());
+}
+
+TEST_F(StreamVtResolveShareTest, SharedMatchesPrivateValueEquality) {
+  const uint64_t fp[2] = {77, 88};
+  SVTableResolveResult *privRes = makeTestResolveResult("src_eq", "val_col", "{\"a\":1}", "tag_val", true, true);
+  SVTableResolveResult *shrRes1 = makeTestResolveResult("src_eq", "val_col", "{\"a\":1}", "tag_val", true, true);
+  SVTableResolveResult *shrRes2 = makeTestResolveResult("src_eq", "val_col", "{\"a\":1}", "tag_val", true, true);
+
+  tsStreamVtResolveShare = true;
+  tsStreamVtResolveShareSize = 64LL * 1024 * 1024;
+  ASSERT_TRUE(stStreamVtResolveCacheIntern(4, 400, fp, 1, 901, shrRes1));
+  ASSERT_TRUE(stStreamVtResolveCacheIntern(4, 400, fp, 1, 901, shrRes2));
+  ASSERT_EQ(shrRes1->pShared, shrRes2->pShared);
+
+  // Entry-by-entry comparison between private result and shared hit result.
+  ASSERT_EQ(tSimpleHashGetSize(privRes->colMap), tSimpleHashGetSize(shrRes2->colMap));
+  void   *iter = nullptr;
+  int32_t slot = 0;
+  while ((iter = tSimpleHashIterate(privRes->colMap, iter, &slot)) != nullptr) {
+    col_id_t         cid = *(col_id_t *)tSimpleHashGetKey(iter, nullptr);
+    SColResolveItem *pA = *(SColResolveItem **)iter;
+    auto           **ppB = (SColResolveItem **)tSimpleHashGet(shrRes2->colMap, &cid, sizeof(cid));
+    ASSERT_NE(nullptr, ppB);
+    SColResolveItem *pB = *ppB;
+    ASSERT_NE(nullptr, pB);
+    EXPECT_EQ(pA->hasRef, pB->hasRef);
+    EXPECT_EQ(pA->refType, pB->refType);
+    EXPECT_STREQ(pA->refSourceName, pB->refSourceName);
+    EXPECT_STREQ(pA->refSchemaName, pB->refSchemaName);
+    EXPECT_STREQ(pA->refDbName, pB->refDbName);
+    EXPECT_STREQ(pA->refTableName, pB->refTableName);
+    EXPECT_STREQ(pA->refColName, pB->refColName);
+    EXPECT_EQ(pA->tagCondLen, pB->tagCondLen);
+    if (pA->tagCondLen > 0) {
+      EXPECT_EQ(0, memcmp(pA->tagCondJson, pB->tagCondJson, (size_t)pA->tagCondLen));
+    }
+  }
+
+  ASSERT_EQ(tSimpleHashGetSize(privRes->tagMap), tSimpleHashGetSize(shrRes2->tagMap));
+  iter = nullptr;
+  slot = 0;
+  while ((iter = tSimpleHashIterate(privRes->tagMap, iter, &slot)) != nullptr) {
+    col_id_t   cid = *(col_id_t *)tSimpleHashGetKey(iter, nullptr);
+    STagValue *tA = *(STagValue **)iter;
+    auto     **ppB = (STagValue **)tSimpleHashGet(shrRes2->tagMap, &cid, sizeof(cid));
+    ASSERT_NE(nullptr, ppB);
+    STagValue *tB = *ppB;
+    ASSERT_NE(nullptr, tB);
+    EXPECT_EQ(tA->type, tB->type);
+    EXPECT_EQ(tA->fromRef, tB->fromRef);
+    EXPECT_EQ(tA->nLen, tB->nLen);
+    if (tA->pData != nullptr) {
+      ASSERT_NE(nullptr, tB->pData);
+      EXPECT_EQ(0, memcmp(tA->pData, tB->pData, (size_t)tA->nLen));
+    }
+  }
+
+  streamVTableResolveResultDestroy(&privRes);
+  streamVTableResolveResultDestroy(&shrRes1);
+  streamVTableResolveResultDestroy(&shrRes2);
+}
+
+TEST_F(StreamVtResolveShareTest, BudgetCapAndIdleEviction) {
+  tsStreamVtResolveShare = true;
+  const uint64_t fp[2] = {33, 44};
+
+  SVTableResolveResult *rA = makeTestResolveResult("src_a", "c1", nullptr, "ta", false);
+  int64_t oneBytes = stStreamVtResolveEstimatePayloadBytes(rA->colMap, rA->tagMap);
+  ASSERT_GT(oneBytes, 0);
+  // Budget fits exactly 1 entry, not 2.
+  tsStreamVtResolveShareSize = oneBytes + 64;
+
+  ASSERT_TRUE(stStreamVtResolveCacheIntern(5, 500, fp, 1, 1001, rA));
+  EXPECT_EQ(oneBytes, stStreamVtResolveCacheGetTotalBytes());
+
+  // Make entry A idle (only registry holds refCount==1).
+  streamVTableResolveResultDestroy(&rA);
+  EXPECT_EQ(oneBytes, stStreamVtResolveCacheGetTotalBytes());
+
+  // Inserting entry B triggers idle eviction of A and succeeds.
+  SVTableResolveResult *rB = makeTestResolveResult("src_b", "c1", nullptr, "tb", false);
+  ASSERT_TRUE(stStreamVtResolveCacheIntern(5, 500, fp, 1, 1002, rB));
+  SStreamVtResolveShareStats stats = {};
+  stStreamVtResolveCacheGetStats(&stats);
+  EXPECT_GE(stats.evictions, 1);
+  EXPECT_EQ(1, stats.entryCount);
+
+  // Entry B is actively pinned (refCount==2): inserting C cannot evict B, degrades to private.
+  SVTableResolveResult *rC = makeTestResolveResult("src_c", "c1", nullptr, "tc", false);
+  EXPECT_FALSE(stStreamVtResolveCacheIntern(5, 500, fp, 1, 1003, rC));
+  EXPECT_EQ(nullptr, rC->pShared);
+  EXPECT_NE(nullptr, rB->pShared);
+
+  streamVTableResolveResultDestroy(&rB);
+  // Destroying rB drops refCount 2->1 (idle): the sequence advances, so the
+  // next saturated intern must scan again and evict B instead of staying in
+  // the skip state forever.
+  SVTableResolveResult *rD = makeTestResolveResult("src_d", "c1", nullptr, "td", false);
+  ASSERT_TRUE(stStreamVtResolveCacheIntern(5, 500, fp, 1, 1004, rD));
+  EXPECT_NE(nullptr, rD->pShared);
+  stStreamVtResolveCacheGetStats(&stats);
+  EXPECT_GE(stats.evictions, 2);
+  streamVTableResolveResultDestroy(&rD);
+  streamVTableResolveResultDestroy(&rC);
+  stStreamVtResolveCacheCleanupVg(5);
+  EXPECT_EQ(0, stStreamVtResolveCacheGetTotalBytes());
+}
+
+TEST_F(StreamVtResolveShareTest, ConcurrentInternUnrefWithCleanup) {
+  tsStreamVtResolveShare = true;
+  tsStreamVtResolveShareSize = 64LL * 1024 * 1024;
+  const uint64_t fp[2] = {77, 88};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 4; ++t) {
+    threads.emplace_back([&, t]() {
+      for (int i = 0; i < 200; ++i) {
+        SVTableResolveResult *r = makeTestResolveResult("src_t", "c1", nullptr, "z", false);
+        stStreamVtResolveCacheIntern(7, 700, fp, 1, 2000 + (i % 8), r);
+        streamVTableResolveResultDestroy(&r);
+      }
+    });
+  }
+  threads.emplace_back([&]() {
+    for (int i = 0; i < 100; ++i) {
+      stStreamVtResolveCacheCleanupVg(7);
+      std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+  });
+  for (auto &th : threads) th.join();
+  stStreamVtResolveCacheCleanupVg(7);
+  EXPECT_EQ(0, stStreamVtResolveCacheGetTotalBytes());
+}
+
+TEST_F(StreamVtResolveShareTest, ConcurrentEvictionAndUnref) {
+  tsStreamVtResolveShare = true;
+  const uint64_t fp[2] = {91, 92};
+  SVTableResolveResult *probe = makeTestResolveResult("src_x", "c1", nullptr, "tx", false);
+  int64_t oneBytes = stStreamVtResolveEstimatePayloadBytes(probe->colMap, probe->tagMap);
+  streamVTableResolveResultDestroy(&probe);
+  ASSERT_GT(oneBytes, 0);
+  // Budget fits exactly one entry so every intern goes through idle eviction.
+  tsStreamVtResolveShareSize = oneBytes + 64;
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 4; ++t) {
+    threads.emplace_back([&, t]() {
+      for (int i = 0; i < 200; ++i) {
+        SVTableResolveResult *r = makeTestResolveResult("src_t", "c1", nullptr, "z", false);
+        stStreamVtResolveCacheIntern(9, 900, fp, 1, 3000 + (i % 4), r);
+        streamVTableResolveResultDestroy(&r);
+      }
+    });
+  }
+  for (auto &th : threads) th.join();
+  stStreamVtResolveCacheCleanupVg(9);
+  EXPECT_EQ(0, stStreamVtResolveCacheGetTotalBytes());
+}
+

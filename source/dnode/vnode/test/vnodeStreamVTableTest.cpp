@@ -5191,4 +5191,332 @@ TEST_F(VnodeSparseRefResolveTest, TagChainKeepsRebuildingAfterEarlierUidFails) {
   memcpy(&rebuilt, &value.i64, sizeof(rebuilt));
   EXPECT_EQ(42, rebuilt);
 }
+
+void vtShareFreeColMap(void *ptr) {
+  auto *pItem = *(SColResolveItem **)ptr;
+  if (pItem != nullptr) {
+    taosMemoryFreeClear(pItem->tagCondJson);
+    taosMemoryFree(pItem);
+  }
+}
+
+void vtShareFreeTagMap(void *ptr) {
+  auto **pp = (STagValue **)ptr;
+  if (pp && *pp) {
+    taosMemoryFreeClear((*pp)->pData);
+    taosMemoryFreeClear(*pp);
+  }
+}
+
+SSHashObj *buildSyntheticUid2Result(int32_t nUids, int32_t nCols, const char *tablePrefix) {
+  SSHashObj *uid2Result = tSimpleHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  EXPECT_NE(nullptr, uid2Result);
+  tSimpleHashSetFreeFp(uid2Result, streamVTableResolveResultDestroy);
+  for (int32_t u = 0; u < nUids; ++u) {
+    int64_t uid = 10000 + u;
+    auto *pRes = (SVTableResolveResult *)taosMemoryCalloc(1, sizeof(SVTableResolveResult));
+    EXPECT_NE(nullptr, pRes);
+    pRes->colMap = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_SMALLINT));
+    pRes->tagMap = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_SMALLINT));
+    tSimpleHashSetFreeFp(pRes->colMap, vtShareFreeColMap);
+    tSimpleHashSetFreeFp(pRes->tagMap, vtShareFreeTagMap);
+    for (int32_t c = 1; c <= nCols; ++c) {
+      col_id_t cid = (col_id_t)c;
+      auto *item = (SColResolveItem *)taosMemoryCalloc(1, sizeof(SColResolveItem));
+      item->hasRef = true;
+      tstrncpy(item->refDbName, "db_src", sizeof(item->refDbName));
+      snprintf(item->refTableName, sizeof(item->refTableName), "%s_%d", tablePrefix, u);
+      snprintf(item->refColName, sizeof(item->refColName), "c%d", c);
+      EXPECT_EQ(0, tSimpleHashPut(pRes->colMap, &cid, sizeof(cid), &item, sizeof(item)));
+    }
+    col_id_t tcid = 1000;
+    auto *tv = (STagValue *)taosMemoryCalloc(1, sizeof(STagValue));
+    tv->type = TSDB_DATA_TYPE_INT;
+    tv->nLen = sizeof(int32_t);
+    tv->pData = (char *)taosMemoryMalloc(sizeof(int32_t));
+    memcpy(tv->pData, &u, sizeof(int32_t));
+    EXPECT_EQ(0, tSimpleHashPut(pRes->tagMap, &tcid, sizeof(tcid), &tv, sizeof(tv)));
+    EXPECT_EQ(0, tSimpleHashPut(uid2Result, &uid, sizeof(uid), &pRes, sizeof(pRes)));
+  }
+  return uid2Result;
+}
+
+class VnodeStreamVtResolveShareTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    savedShare_ = tsStreamVtResolveShare;
+    savedSize_ = tsStreamVtResolveShareSize;
+    stStreamVtResolveCacheClearAll();
+    memset(&vnode_, 0, sizeof(vnode_));
+    vnode_.config.vgId = 34;
+    curGen_ = 11;
+    floorGen_ = 1;
+  }
+  void TearDown() override {
+    stStreamVtResolveCacheClearAll();
+    tsStreamVtResolveShare = savedShare_;
+    tsStreamVtResolveShareSize = savedSize_;
+  }
+  static int64_t mockGetSuidGen(void *pVnode, int64_t) {
+    return *reinterpret_cast<int64_t *>(static_cast<SVnode *>(pVnode)->pMeta);
+  }
+  static int64_t mockGetGen(void *pVnode) {
+    return *reinterpret_cast<int64_t *>(static_cast<SVnode *>(pVnode)->pMeta);
+  }
+  static int64_t mockGetFloor(void *, void *) { return 1; }
+  static int64_t mockGetGenForAll(void *) { return 1; }
+
+  SVnode  vnode_ = {};
+  int64_t curGen_ = 11;
+  int64_t floorGen_ = 1;
+  bool    savedShare_ = false;
+  int64_t savedSize_ = 0;
+};
+
+TEST_F(VnodeStreamVtResolveShareTest, MultiReaderSameVstShares513ColPayloadsAndIsolatesTagFilter) {
+  tsStreamVtResolveShare = true;
+  tsStreamVtResolveShareSize = 512LL * 1024 * 1024;
+  vnode_.pMeta = reinterpret_cast<SMeta *>(&curGen_);
+
+  auto initReader = [&](SStreamTriggerReaderInfo &r, uint64_t fp0, uint64_t fp1) {
+    memset(&r, 0, sizeof(r));
+    taosInitRWLatch(&r.lock);
+    r.suid = 88888;
+    r.tableType = TSDB_SUPER_TABLE;
+    r.isVtableStream = 1;
+    r.tagFilterFingerprint[0] = fp0;
+    r.tagFilterFingerprint[1] = fp1;
+    r.tagFilterFingerprintValid = true;
+    r.storageApi.metaFn.getVtableSuidGen = mockGetSuidGen;
+    r.storageApi.metaFn.getRegisteredVtableSuidGen = mockGetSuidGen;
+    r.storageApi.metaFn.getVtableGenForAll = mockGetGenForAll;
+    r.vtbCache = (SStreamVTableInfoCache *)taosMemoryCalloc(1, sizeof(SStreamVTableInfoCache));
+    ASSERT_NE(nullptr, r.vtbCache);
+    ASSERT_EQ(0, streamVTableInfoCacheInit(r.vtbCache));
+  };
+
+  SStreamTriggerReaderInfo r1, r2, rDiffFilter;
+  initReader(r1, 0, 0);
+  initReader(r2, 0, 0);
+  initReader(rDiffFilter, 0x1234, 0x5678);
+
+  constexpr int32_t kUids = 4;
+  constexpr int32_t kCols = 513;
+
+  auto populateReader = [&](SStreamTriggerReaderInfo &r) {
+    int64_t suid = 0, gen = 0, floor = 0;
+    int64_t (*getReg)(void *, int64_t) = nullptr;
+    streamVtResolveSampleGen(&vnode_, &r, &suid, &gen, &floor, &getReg);
+    ASSERT_EQ(88888, suid);
+    ASSERT_EQ(11, gen);
+    SSHashObj *uid2Res = buildSyntheticUid2Result(kUids, kCols, "src_mill");
+    streamVtResolveShareUidMap(&vnode_, &r, suid, gen, floor, getReg, nullptr, nullptr, uid2Res);
+    ASSERT_EQ(0, streamCacheCommitResolved(&r, 0, nullptr, nullptr, &uid2Res));
+    tSimpleHashCleanup(uid2Res);
+  };
+
+  populateReader(r1);
+  populateReader(r2);
+  populateReader(rDiffFilter);
+
+  // r1 and r2 share every uid's payload pointer; rDiffFilter does NOT share with r1/r2.
+  for (int32_t u = 0; u < kUids; ++u) {
+    int64_t uid = 10000 + u;
+    auto **pp1 = (SVTableResolveResult **)tSimpleHashGet(r1.vtbCache->uid2Result, &uid, sizeof(uid));
+    auto **pp2 = (SVTableResolveResult **)tSimpleHashGet(r2.vtbCache->uid2Result, &uid, sizeof(uid));
+    auto **pp3 = (SVTableResolveResult **)tSimpleHashGet(rDiffFilter.vtbCache->uid2Result, &uid, sizeof(uid));
+    ASSERT_NE(nullptr, pp1);
+    ASSERT_NE(nullptr, pp2);
+    ASSERT_NE(nullptr, pp3);
+    ASSERT_NE(nullptr, (*pp1)->pShared);
+    EXPECT_EQ((*pp1)->pShared, (*pp2)->pShared);
+    EXPECT_EQ((*pp1)->colMap, (*pp2)->colMap);
+    EXPECT_EQ((*pp1)->tagMap, (*pp2)->tagMap);
+    EXPECT_EQ(3, atomic_load_32(&(*pp1)->pShared->refCount));
+    EXPECT_NE((*pp1)->pShared, (*pp3)->pShared);
+    EXPECT_EQ(2, atomic_load_32(&(*pp3)->pShared->refCount));
+  }
+
+  int64_t r1Shared = 0, r1Private = 0;
+  stStreamVtResolveEstimateCacheDeepBytes(r1.vtbCache, &r1Shared, &r1Private);
+  EXPECT_GT(r1Shared, 4 * 250 * 1024);   // > 1 MiB for 4 uids x 513 cols
+  EXPECT_LT(r1Private, 8 * 1024);        // tiny private shell per reader
+
+  SStreamVtResolveShareStats stats = {};
+  stStreamVtResolveCacheGetStats(&stats);
+  EXPECT_EQ(kUids, stats.hits);          // r2 hit all kUids
+  EXPECT_EQ(2 * kUids, stats.misses);    // r1 + rDiffFilter
+
+  // Generation advance invalidates in-flight sampling.
+  int64_t suid = 0, sampledGen = 0, floor = 0;
+  int64_t (*getReg)(void *, int64_t) = nullptr;
+  streamVtResolveSampleGen(&vnode_, &r1, &suid, &sampledGen, &floor, &getReg);
+  curGen_ = 12;  // simulated concurrent DDL before intern
+  SSHashObj *staleMap = buildSyntheticUid2Result(1, 10, "src_stale");
+  streamVtResolveShareUidMap(&vnode_, &r1, suid, sampledGen, floor, getReg, nullptr, nullptr, staleMap);
+  int64_t uid0 = 10000;
+  auto **ppStale = (SVTableResolveResult **)tSimpleHashGet(staleMap, &uid0, sizeof(uid0));
+  ASSERT_NE(nullptr, ppStale);
+  EXPECT_EQ(nullptr, (*ppStale)->pShared);  // in-flight stale gen rejected!
+  tSimpleHashCleanup(staleMap);
+
+  streamVTableInfoCacheDestroy(r1.vtbCache);
+  taosMemoryFree(r1.vtbCache);
+  streamVTableInfoCacheDestroy(r2.vtbCache);
+  taosMemoryFree(r2.vtbCache);
+  streamVTableInfoCacheDestroy(rDiffFilter.vtbCache);
+  taosMemoryFree(rDiffFilter.vtbCache);
+  stStreamVtResolveCacheCleanupVg(34);
+  EXPECT_EQ(0, stStreamVtResolveCacheGetTotalBytes());
+}
+
+TEST_F(VnodeStreamVtResolveShareTest, DynamicDisableReleasesRegistryKeepsPinnedPayloadValid) {
+  tsStreamVtResolveShare = true;
+  tsStreamVtResolveShareSize = 512LL * 1024 * 1024;
+  vnode_.pMeta = reinterpret_cast<SMeta *>(&curGen_);
+
+  auto fillReader = [&](SStreamTriggerReaderInfo &r, const char *prefix) {
+    memset(&r, 0, sizeof(r));
+    taosInitRWLatch(&r.lock);
+    r.suid = 88888;
+    r.tableType = TSDB_SUPER_TABLE;
+    r.isVtableStream = 1;
+    r.storageApi.metaFn.getVtableSuidGen = mockGetSuidGen;
+    r.storageApi.metaFn.getRegisteredVtableSuidGen = mockGetSuidGen;
+    r.storageApi.metaFn.getVtableGenForAll = mockGetGenForAll;
+    r.vtbCache = (SStreamVTableInfoCache *)taosMemoryCalloc(1, sizeof(SStreamVTableInfoCache));
+    ASSERT_NE(nullptr, r.vtbCache);
+    ASSERT_EQ(0, streamVTableInfoCacheInit(r.vtbCache));
+
+    int64_t suid = 0, gen = 0, floor = 0;
+    int64_t (*getReg)(void *, int64_t) = nullptr;
+    streamVtResolveSampleGen(&vnode_, &r, &suid, &gen, &floor, &getReg);
+    ASSERT_EQ(88888, suid);
+    ASSERT_EQ(11, gen);
+    SSHashObj *uid2Res = buildSyntheticUid2Result(2, 16, prefix);
+    streamVtResolveShareUidMap(&vnode_, &r, suid, gen, floor, getReg, nullptr, nullptr, uid2Res);
+    ASSERT_EQ(0, streamCacheCommitResolved(&r, 0, nullptr, nullptr, &uid2Res));
+    tSimpleHashCleanup(uid2Res);
+  };
+
+  auto destroyReader = [](SStreamTriggerReaderInfo &r) {
+    streamVTableInfoCacheDestroy(r.vtbCache);
+    taosMemoryFree(r.vtbCache);
+  };
+
+  // Phase 1: ON fill, then dynamic disable via the bool switch.
+  SStreamTriggerReaderInfo r1;
+  fillReader(r1, "src_dyn_bool");
+  int64_t uid0 = 10000;
+  auto **pp1 = (SVTableResolveResult **)tSimpleHashGet(r1.vtbCache->uid2Result, &uid0, sizeof(uid0));
+  ASSERT_NE(nullptr, pp1);
+  ASSERT_NE(nullptr, *pp1);
+  SStreamVtResolvePayload *pPinned = (*pp1)->pShared;
+  ASSERT_NE(nullptr, pPinned);
+  ASSERT_EQ(2, atomic_load_32(&pPinned->refCount));
+
+  SStreamVtResolveShareStats stats = {};
+  stStreamVtResolveCacheGetStats(&stats);
+  EXPECT_EQ(2, stats.entryCount);
+  EXPECT_GT(stats.totalBytes, 0);
+  int64_t pinnedBytes = stats.totalBytes;
+
+  tsStreamVtResolveShare = false;
+  int64_t suid = 123, gen = 456, floor = 789;
+  int64_t (*getReg)(void *, int64_t) = nullptr;
+  streamVtResolveSampleGen(&vnode_, &r1, &suid, &gen, &floor, &getReg);
+  EXPECT_EQ(0, suid);
+  EXPECT_EQ(0, gen);
+  EXPECT_EQ(0, floor);
+  // Production entry must clear even when called with no suid/gen/reader map.
+  streamVtResolveShareUidMap(&vnode_, &r1, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
+
+  stStreamVtResolveCacheGetStats(&stats);
+  EXPECT_EQ(0, stats.entryCount);
+  EXPECT_EQ(pinnedBytes, stats.totalBytes);
+  EXPECT_EQ(1, atomic_load_32(&pPinned->refCount));
+  // The reader still pins the shared payload: its maps remain valid until released.
+  col_id_t cid = 1;
+  EXPECT_EQ(16, (int32_t)tSimpleHashGetSize((*pp1)->colMap));
+  EXPECT_NE(nullptr, tSimpleHashGet((*pp1)->colMap, &cid, sizeof(cid)));
+  destroyReader(r1);
+  stStreamVtResolveCacheGetStats(&stats);
+  EXPECT_EQ(0, stats.entryCount);
+  EXPECT_EQ(0, stats.totalBytes);
+
+  // Phase 2: ON fill again, then dynamic disable via size == 0.
+  tsStreamVtResolveShare = true;
+  tsStreamVtResolveShareSize = 512LL * 1024 * 1024;
+  SStreamTriggerReaderInfo r2;
+  fillReader(r2, "src_dyn_size");
+  auto **pp2 = (SVTableResolveResult **)tSimpleHashGet(r2.vtbCache->uid2Result, &uid0, sizeof(uid0));
+  ASSERT_NE(nullptr, pp2);
+  ASSERT_NE(nullptr, *pp2);
+  SStreamVtResolvePayload *pPinned2 = (*pp2)->pShared;
+  ASSERT_NE(nullptr, pPinned2);
+
+  stStreamVtResolveCacheGetStats(&stats);
+  EXPECT_EQ(2, stats.entryCount);
+  EXPECT_GT(stats.totalBytes, 0);
+
+  tsStreamVtResolveShareSize = 0;
+  // Calling the intern entry with an unrelated uid also clears the registry.
+  SVTableResolveResult dummy = {};
+  EXPECT_FALSE(stStreamVtResolveCacheIntern(99, 9900, nullptr, 1, 9901, &dummy));
+  stStreamVtResolveCacheGetStats(&stats);
+  EXPECT_EQ(0, stats.entryCount);
+  EXPECT_GT(stats.totalBytes, 0);
+  EXPECT_EQ(1, atomic_load_32(&pPinned2->refCount));
+  EXPECT_GT(tSimpleHashGetSize((*pp2)->colMap), 0);
+  EXPECT_NE(nullptr, tSimpleHashGet((*pp2)->colMap, &cid, sizeof(cid)));
+  destroyReader(r2);
+  stStreamVtResolveCacheGetStats(&stats);
+  EXPECT_EQ(0, stats.entryCount);
+  EXPECT_EQ(0, stats.totalBytes);
+}
+
+TEST_F(VnodeStreamVtResolveShareTest, SingleVtableReaderKeepsFloorInForAllDimension) {
+  tsStreamVtResolveShare = true;
+  tsStreamVtResolveShareSize = 512LL * 1024 * 1024;
+  vnode_.pMeta = reinterpret_cast<SMeta *>(&curGen_);
+  SStreamTriggerReaderInfo r;
+  memset(&r, 0, sizeof(r));
+  taosInitRWLatch(&r.lock);
+  r.suid = 0;
+  r.uid = 4242;
+  r.tableType = TSDB_NORMAL_TABLE;
+  r.isVtableStream = 1;
+  r.storageApi.metaFn.getVtableGen = mockGetGen;              // raw vtableGen (11)
+  r.storageApi.metaFn.getVtableGenForAll = mockGetGenForAll;  // vtableGenForAll (1)
+  int64_t suid = 0, gen = 0, floor = 0;
+  int64_t (*getReg)(void *, int64_t) = nullptr;
+  streamVtResolveSampleGen(&vnode_, &r, &suid, &gen, &floor, &getReg);
+  EXPECT_EQ(4242, suid);
+  EXPECT_EQ(curGen_, gen);
+  // The per-vgId floor must stay in the vtableGenForAll dimension; using the
+  // raw vtableGen here would reject other readers' registered generations.
+  EXPECT_EQ(1, floor);
+}
+
+TEST_F(VnodeStreamVtResolveShareTest, SuperTableReaderFallbackFloorUsesForAll) {
+  tsStreamVtResolveShare = true;
+  tsStreamVtResolveShareSize = 512LL * 1024 * 1024;
+  vnode_.pMeta = reinterpret_cast<SMeta *>(&curGen_);
+  SStreamTriggerReaderInfo r;
+  memset(&r, 0, sizeof(r));
+  taosInitRWLatch(&r.lock);
+  r.suid = 88888;
+  r.tableType = TSDB_SUPER_TABLE;
+  r.isVtableStream = 1;
+  // getVtableSuidGen absent -> fallback getVtableGen path.
+  r.storageApi.metaFn.getVtableGen = mockGetGen;
+  r.storageApi.metaFn.getVtableGenForAll = mockGetGenForAll;
+  int64_t suid = 0, gen = 0, floor = 0;
+  int64_t (*getReg)(void *, int64_t) = nullptr;
+  streamVtResolveSampleGen(&vnode_, &r, &suid, &gen, &floor, &getReg);
+  EXPECT_EQ(88888, suid);
+  EXPECT_EQ(curGen_, gen);
+  // The fallback floor must also stay in the vtableGenForAll dimension.
+  EXPECT_EQ(1, floor);
+}
 }  // namespace
