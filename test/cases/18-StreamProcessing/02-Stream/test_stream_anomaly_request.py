@@ -247,6 +247,15 @@ class TestStreamAnomalyRequest:
                         f"anomaly_window({keys},'algo=ksigma,wncheck=0')",
                         expectErrInfo="not enough", fullMatched=False)
         assert len(self.requests) == start, "insufficient primary input reached the anode"
+
+        # Non-aggregate SELECT expressions are rejected before reaching the anode.
+        tdSql.error(f"select abs(c1) from {self.db}.single_tb "
+                    "anomaly_window(c1,'algo=ksigma,wncheck=0')",
+                    expectErrInfo="not supported in ANOMALY_WINDOW select list", fullMatched=False)
+        tdSql.error(f"select c1 from {self.db}.single_tb "
+                    "anomaly_window(c1,'algo=ksigma,wncheck=0')",
+                    expectErrInfo="not supported in ANOMALY_WINDOW select list", fullMatched=False)
+        assert len(self.requests) == start
         print("single-column models ignore NULL and non-finite extra keys [ passed ]")
 
     def do_placeholder_qualified_keys(self):

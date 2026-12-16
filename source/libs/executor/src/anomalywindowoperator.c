@@ -162,6 +162,11 @@ int32_t createAnomalywindowOperatorInfo(SOperatorInfo* downstream, SPhysiNode* p
     code = terrno;
     goto _error;
   }
+  if (pAnomalyNode->window.pProjs != NULL) {
+    qError("%s anomaly_window does not support window projection mode", id);
+    code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    goto _error;
+  }
   initOperatorCostInfo(pOperator);
 
   pOperator->pPhyNode = physiNode;

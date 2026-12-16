@@ -17536,6 +17536,8 @@ static int32_t translateExternalWindowSelectList(STranslateContext* pCxt, SSelec
   return pCxt->errCode = extCxt.code;
 }
 
+static int32_t checkAnomalyWindowSelectList(STranslateContext* pCxt, SSelectStmt* pSelect);
+
 static int32_t translateSelectList(STranslateContext* pCxt, SSelectStmt* pSelect) {
   int32_t code = TSDB_CODE_SUCCESS;
   pCxt->currClause = SQL_CLAUSE_SELECT;
@@ -17560,6 +17562,11 @@ static int32_t translateSelectList(STranslateContext* pCxt, SSelectStmt* pSelect
   }
   if (TSDB_CODE_SUCCESS == code) {
     pSelect->windowScalarMode = checkWindowProjectionMode(pSelect);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = checkAnomalyWindowSelectList(pCxt, pSelect);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
     code = checkExprListForGroupBy(pCxt, pSelect, pSelect->pProjectionList);
   }
   if (NULL == pSelect->pProjectionList || 0 >= pSelect->pProjectionList->length) {
@@ -19719,6 +19726,122 @@ static int32_t translateAnomalyWindow(STranslateContext* pCxt, SSelectStmt* pSel
   }
 
   return code;
+}
+
+typedef struct {
+  STranslateContext* pCxt;
+  SSelectStmt*       pSelect;
+  int32_t            errCode;
+  bool               hasWindowFunc;
+} SAnomalyWindowSelectCxt;
+
+static bool isAnomalyWindowSelectFuncAllowed(const SFunctionNode* pFunc) {
+  int32_t funcId = pFunc->funcId;
+  return fmIsWindowPseudoColumnFunc(funcId) || fmIsAnalysisPseudoColumnFunc(funcId) ||
+         fmIsPlaceHolderFunc(funcId) || fmIsGroupKeyFunc(funcId) ||
+         fmisSelectGroupConstValueFunc(funcId) || fmIsSelectValueFunc(funcId) ||
+         fmIsScanPseudoColumnFunc(funcId);
+}
+
+static bool isAnomalyWindowTagColumnRewritten(SSelectStmt* pSelect, SColumnNode* pCol) {
+  if (fromSingleTable(pSelect->pFromTable)) {
+    return true;
+  }
+  SNode* pGroupNode = NULL;
+  FOREACH(pGroupNode, pSelect->pGroupByList) {
+    if (isTbnameFuction(getGroupByNode(pGroupNode))) {
+      return true;
+    }
+  }
+  if (NULL != pSelect->pPartitionByList) {
+    if (hasTbnameFunction(pSelect->pPartitionByList)) {
+      return true;
+    }
+    SNode* pKey = NULL;
+    FOREACH(pKey, pSelect->pPartitionByList) {
+      if (nodesEqualNode(pKey, (SNode*)pCol)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static EDealRes checkAnomalyWindowSelectNode(SNode* pNode, void* pContext) {
+  SAnomalyWindowSelectCxt* pCtx = (SAnomalyWindowSelectCxt*)pContext;
+
+  if (QUERY_NODE_FUNCTION == nodeType(pNode)) {
+    SFunctionNode* pFunc = (SFunctionNode*)pNode;
+    if (fmIsAggFunc(pFunc->funcId)) {
+      pCtx->hasWindowFunc = true;
+      return DEAL_RES_IGNORE_CHILD;
+    }
+    if (fmIsWindowPseudoColumnFunc(pFunc->funcId)) {
+      pCtx->hasWindowFunc = true;
+      return DEAL_RES_IGNORE_CHILD;
+    }
+    if (isAnomalyWindowSelectFuncAllowed(pFunc)) {
+      return DEAL_RES_IGNORE_CHILD;
+    }
+    if (fmIsScalarFunc(pFunc->funcId)) {
+      // Scalar functions over aggregate results are evaluated by the upper projection;
+      // keep walking their arguments to reject any raw column reference.
+      return DEAL_RES_CONTINUE;
+    }
+    pCtx->errCode = generateSyntaxErrMsgExt(&pCtx->pCxt->msgBuf, TSDB_CODE_PAR_NOT_ALLOWED_FUNC,
+                                            "Function '%s' is not supported in ANOMALY_WINDOW select list",
+                                            pFunc->functionName);
+    return DEAL_RES_END;
+  }
+
+  if (QUERY_NODE_COLUMN == nodeType(pNode)) {
+    SColumnNode* pCol = (SColumnNode*)pNode;
+    // These tag columns are rewritten to _group_const_value/_group_key by checkExprListForGroupBy().
+    if (COLUMN_TYPE_TAG == pCol->colType && isAnomalyWindowTagColumnRewritten(pCtx->pSelect, pCol)) {
+      return DEAL_RES_CONTINUE;
+    }
+    if (COLUMN_TYPE_COLUMN == pCol->colType || COLUMN_TYPE_TAG == pCol->colType) {
+      pCtx->errCode = generateSyntaxErrMsgExt(
+          &pCtx->pCxt->msgBuf, TSDB_CODE_PAR_NOT_ALLOWED_FUNC,
+          "Non-aggregate column '%s' is not supported in ANOMALY_WINDOW select list", pCol->colName);
+      return DEAL_RES_END;
+    }
+  }
+
+  return DEAL_RES_CONTINUE;
+}
+
+static int32_t checkAnomalyWindowSelectList(STranslateContext* pCxt, SSelectStmt* pSelect) {
+  if (NULL == pSelect->pWindow || QUERY_NODE_ANOMALY_WINDOW != nodeType(pSelect->pWindow)) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (WINDOW_MODE_SCALAR == pSelect->windowMode) {
+    return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_OPTR_USAGE,
+                                   "ANOMALY_WINDOW does not support SCALAR mode");
+  }
+
+  SAnomalyWindowSelectCxt cxt = {.pCxt = pCxt,
+                                 .pSelect = pSelect,
+                                 .errCode = TSDB_CODE_SUCCESS,
+                                 .hasWindowFunc = false};
+  nodesWalkExprs(pSelect->pProjectionList, checkAnomalyWindowSelectNode, &cxt);
+  if (TSDB_CODE_SUCCESS != cxt.errCode) {
+    return cxt.errCode;
+  }
+
+  if (pSelect->hasScalarExpr || pSelect->windowScalarMode) {
+    return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_NOT_ALLOWED_FUNC,
+                                   "ANOMALY_WINDOW does not support window projection mode");
+  }
+
+  if (!cxt.hasWindowFunc) {
+    return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_NOT_ALLOWED_FUNC,
+                                   "Select list without aggregate function or window pseudo column "
+                                   "is not supported in ANOMALY_WINDOW select list");
+  }
+
+  return TSDB_CODE_SUCCESS;
 }
 
 static int32_t translatePeriodWindow(STranslateContext* pCxt, SSelectStmt* pSelect) {
