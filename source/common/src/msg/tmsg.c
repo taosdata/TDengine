@@ -2183,6 +2183,7 @@ int32_t tSerializeSCreateTagIdxReq(void *buf, int32_t bufLen, SCreateTagIndexReq
   TAOS_CHECK_EXIT(tEncodeCStr(&encoder, pReq->colName));
   TAOS_CHECK_EXIT(tEncodeCStr(&encoder, pReq->idxName));
   TAOS_CHECK_EXIT(tEncodeI8(&encoder, pReq->idxType));
+  TAOS_CHECK_EXIT(tEncodeI8(&encoder, pReq->igExists));
 
   tEndEncode(&encoder);
 
@@ -2233,6 +2234,11 @@ int32_t tDeserializeSCreateTagIdxReq(void *buf, int32_t bufLen, SCreateTagIndexR
   }
   TAOS_MEMCPY(pReq->idxName, pStr, wireLen);
   TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->idxType));
+  if (!tDecodeIsEnd(&decoder)) {
+    TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->igExists));
+  } else {
+    pReq->igExists = 0;
+  }
 
   tEndDecode(&decoder);
 _exit:
