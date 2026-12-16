@@ -68,6 +68,24 @@ Get-CimInstance Win32_Service -Filter "Name='taosx-agent'" |
 
 :::
 
-## 4. 恢复后验收 {#恢复后验收}
+## 4. 问答：DCOM 标识错误 0x8000401A {#dcom-identity-error-8000401a}
+
+**为什么连接时报错 `0x8000401A` 或“The server process could not be started because the configured identity is incorrect”？**
+
+这个 COM 错误表示 Windows 无法按当前配置的身份启动 COM Server。OPC DA 连接时，OPC 客户端会调用 OPC Automation 接口，再由 COM/DCOM 激活已注册的 OPC Server。HRESULT 可能经 OPC Automation Wrapper 返回，随后由 taosX OPC 插件记录；这句错误描述是 Windows COM 的系统消息，不代表 Wrapper 自身配置了错误的运行身份。请检查 OPC Server 的 DCOM 标识、账号凭据和权限，以及 Server 是否依赖交互会话。仅凭错误码无法确定具体是哪一种条件导致启动失败。
+
+**修改 OPC Server 的标识能否解决此错误？**
+
+如果 WinCC OPC DA Server 的 DCOM 标识设为 **The interactive user**，建议在 Windows 管理员和 OPC Server 厂商的指导下，评估改为 **The launching user** 或 **This user**。这些选项会改变 Server 的运行身份，可能减少对当前交互会话的依赖；是否适用取决于 WinCC 版本、账号权限和运行要求。修改前记录原设置并安排维护窗口，修改后使用 taosX-Agent 服务身份验证连接与采集，并准备回退方案。
+
+运行 `dcomcnfg`，依次打开 **Component Services > Computers > My Computer > DCOM Config**，右键单击已注册的 WinCC OPC Server（例如 `OPCServer.WinCC.1`），选择 **Properties**，再打开 **Identity**：
+
+- **The interactive user**：Server 以当前已登录的交互用户身份运行，激活可能依赖可用的交互会话。
+- **The launching user**：Server 以发起激活的客户端进程身份运行。请确认该账号具有所需的启动、激活、访问、文件和 WinCC 权限。
+- **This user**：Server 固定以 DCOM 中配置的账号和密码运行。请使用获批的专用账号，只授予厂商要求的权限；账号密码变更时也要更新 DCOM 中保存的凭据。
+
+修改前记录原设置并安排维护窗口。每次只修改一个选项；修改后使用 taosX-Agent 服务身份验证连接和数据采集，并保留回退方式。仅用交互用户验证成功，不能代表服务上下文也正常。
+
+## 5. 恢复后验收 {#恢复后验收}
 
 连通性检查通过后，用同一个实际服务身份读取一个测试 Item ID，再启动原任务。在目标库检查最新的源时间、点值和质量；原点和新增点都要验证。如果仍然失败，提交错误全文、脱敏配置、运行身份、插件架构和对应的 Windows 事件，诊断材料的整理见 [诊断包与工单](../../../08-operations/09-diagnostics.md)。

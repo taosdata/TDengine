@@ -12,6 +12,6 @@ import LegacyRedirect from '../_partials/_legacy-redirect.jsx';
 
 <!-- autocorrect-disable -->
 
-<LegacyRedirect docId="data-ingest-and-delivery/data-ingestion/industrial/opc-da/troubleshooting" fragments={{"错误三通过-agent-服务连接失败0x80070057": ["data-ingest-and-delivery/data-ingestion/industrial/opc-da/troubleshooting", "#判断故障层"], "error-3-connection-failure-through-the-agent-service-0x80070057": ["data-ingest-and-delivery/data-ingestion/industrial/opc-da/troubleshooting", "#判断故障层"]}}>查看新版文档</LegacyRedirect>
+<LegacyRedirect docId="data-ingest-and-delivery/data-ingestion/industrial/opc-da/troubleshooting" fragments={{"错误三通过-agent-服务连接失败0x80070057": ["data-ingest-and-delivery/data-ingestion/industrial/opc-da/troubleshooting", "#判断故障层"], "error-3-connection-failure-through-the-agent-service-0x80070057": ["data-ingest-and-delivery/data-ingestion/industrial/opc-da/troubleshooting", "#判断故障层"], "0x8000401a-dcom-标识错误": ["data-ingest-and-delivery/data-ingestion/industrial/opc-da/troubleshooting", "#dcom-identity-error-8000401a"]}}>查看新版文档</LegacyRedirect>
 
 <!-- autocorrect-enable -->
