@@ -1323,10 +1323,12 @@ static int32_t vnodeProcessWriteMsgImpl(SVnode *pVnode, SRpcMsg *pMsg, int64_t v
       break;
 #endif
     case TDMT_VND_CREATE_INDEX:
-      vnodeProcessCreateIndexReq(pVnode, ver, pReq, len, pRsp);
+      code = vnodeProcessCreateIndexReq(pVnode, ver, pReq, len, pRsp);
+      TSDB_CHECK_CODE(code, lino, _err);
       break;
     case TDMT_VND_DROP_INDEX:
-      vnodeProcessDropIndexReq(pVnode, ver, pReq, len, pRsp);
+      code = vnodeProcessDropIndexReq(pVnode, ver, pReq, len, pRsp);
+      TSDB_CHECK_CODE(code, lino, _err);
       break;
     case TDMT_VND_COMPACT:
       vnodeProcessCompactVnodeReq(pVnode, ver, pReq, len, pRsp);
@@ -5085,8 +5087,10 @@ static int32_t vnodeProcessCreateIndexReq(SVnode *pVnode, int64_t ver, void *pRe
   tDecoderInit(&dc, pReq, len);
   // decode req
   if (tDecodeSVCreateStbReq(&dc, &req) < 0) {
+    code = terrno != 0 ? terrno : TSDB_CODE_INVALID_MSG;
+    pRsp->code = code;
     tDecoderClear(&dc);
-    return terrno = TSDB_CODE_INVALID_MSG;
+    return code;
   }
 
   code = metaAddIndexToSuperTable(pVnode->pMeta, ver, &req);

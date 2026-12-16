@@ -495,12 +495,19 @@ static int32_t mndProcessCreateIdxReq(SRpcMsg *pReq) {
     goto _OVER;
   }
   SSIdx idx = {0};
-  if ((code = mndAcquireGlobalIdx(pMnode, createReq.idxName, SDB_IDX, &idx)) == 0) {
-    pIdx = idx.pIdx;
-  } else {
+  code = mndAcquireGlobalIdx(pMnode, createReq.idxName, SDB_IDX, &idx);
+  if (code != 0) {
+    if (createReq.igExists && code == TSDB_CODE_MND_SMA_ALREADY_EXIST) {
+      code = 0;
+    }
     goto _OVER;
   }
+  pIdx = idx.pIdx;
   if (pIdx != NULL) {
+    if (createReq.igExists) {
+      code = 0;
+      goto _OVER;
+    }
     code = TSDB_CODE_MND_TAG_INDEX_ALREADY_EXIST;
     goto _OVER;
   }
@@ -512,10 +519,10 @@ static int32_t mndProcessCreateIdxReq(SRpcMsg *pReq) {
 
   code = mndAddIndex(pMnode, pReq, &createReq, pDb, pStb, pOperUser);
   if (terrno == TSDB_CODE_MND_TAG_INDEX_ALREADY_EXIST || terrno == TSDB_CODE_MND_TAG_NOT_EXIST) {
-    return terrno;
-  } else {
-    if (code == 0) code = TSDB_CODE_ACTION_IN_PROGRESS;
+    code = terrno;
+    goto _OVER;
   }
+  if (code == 0) code = TSDB_CODE_ACTION_IN_PROGRESS;
 
 _OVER:
   if (code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS) {
@@ -725,7 +732,6 @@ static int32_t mndSetUpdateIdxStbCommitLogs(SMnode *pMnode, STrans *pTrans, SStb
   pNew->pTags = NULL;
   pNew->pColumns = NULL;
   pNew->pCmpr = NULL;
-  pNew->pTags = NULL;
   pNew->pExtSchemas = NULL;
   pNew->updateTime = taosGetTimestampMs();
   pNew->lock = 0;
@@ -743,16 +749,14 @@ static int32_t mndSetUpdateIdxStbCommitLogs(SMnode *pMnode, STrans *pTrans, SStb
     if (hasIdx && tag != 0) {
       code = TSDB_CODE_MND_TAG_INDEX_ALREADY_EXIST;
       TAOS_RETURN(code);
-    } else {
-      SSCHMEA_SET_IDX_ON(pTag);
     }
+    SSCHMEA_SET_IDX_ON(pTag);
   } else {
     if (hasIdx == 0) {
       code = TSDB_CODE_MND_SMA_NOT_EXIST;
-    } else {
-      SSCHMEA_SET_IDX_OFF(pTag);
-      pTag->flags = 0;
+      TAOS_RETURN(code);
     }
+    SSCHMEA_SET_IDX_OFF(pTag);
   }
   pNew->tagVer++;
 
