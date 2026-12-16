@@ -3333,3 +3333,38 @@ TEST(FunctionMgtTest, absentFunctionNodeKeepsResultWidthFallback) {
   test.functionNodePresent = false;
   EXPECT_EQ(runAggregateWidthCase(test), TSDB_CODE_QRY_NOT_ENOUGH_BUFFER);
 }
+
+TEST(FunctionMgtTest, partialFinalizeEmitsNullBeforeWideStateValidation) {
+  SSDataBlock* rawBlock = nullptr;
+  ASSERT_EQ(createDataBlock(&rawBlock), TSDB_CODE_SUCCESS);
+  ScopedDataBlock block(rawBlock, blockDataDestroy);
+  SColumnInfoData output = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 65502, 0);
+  ASSERT_EQ(blockDataAppendColInfo(block.get(), &output), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataEnsureCapacity(block.get(), 1), TSDB_CODE_SUCCESS);
+
+  tExprNode expr = {};
+  SExprInfo exprInfo = {};
+  exprInfo.base.resSchema.slotId = 0;
+  exprInfo.pExpr = &expr;
+  SqlFunctionCtx ctx = {};
+  ctx.pExpr = &exprInfo;
+  ctx.resDataInfo.interBufSize = (int32_t)sizeof(SFirstLastRes);
+
+  struct PartialFinalizeState {
+    SResultRowEntryInfo entry;
+    alignas(SFirstLastRes) unsigned char interbuf[sizeof(SFirstLastRes)];
+  };
+  static_assert(offsetof(PartialFinalizeState, interbuf) == sizeof(SResultRowEntryInfo),
+                "partial finalize state must match GET_ROWCELL_INTERBUF layout");
+  PartialFinalizeState state = {};
+  state.entry.numOfRes = 0;
+  ctx.resultInfo = &state.entry;
+  auto* pRes = reinterpret_cast<SFirstLastRes*>(state.interbuf);
+  pRes->bytes = 65502;
+
+  EXPECT_EQ(firstLastPartialFinalize(&ctx, block.get()), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(block->info.rows, 0);
+  SColumnInfoData* resultCol = static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 0));
+  ASSERT_NE(resultCol, nullptr);
+  EXPECT_TRUE(colDataIsNull_s(resultCol, 0));
+}

@@ -1083,7 +1083,22 @@ static int32_t stRunnerGetNotifyTbName(SStreamRunnerTask* pTask, SStreamRunnerTa
       *ppTbName = NULL;
       return TSDB_CODE_SUCCESS;
     } else {
-      int32_t code = streamCalcOutputTbName(pTask->pSubTableExpr, pExec->tbname, &pExec->runtimeInfo.funcInfo);
+      int32_t code = TSDB_CODE_SUCCESS;
+      if (pTask->output.outTblType != TSDB_NORMAL_TABLE) {
+        // An empty window no longer enters the sink, so it cannot repopulate
+        // pExec->tbname from the stream-insert cache. Recover the already
+        // created output subtable name for this stream group before falling
+        // back to evaluating the OUTPUT_SUBTABLE expression.
+        code = streamGetInsertTableName(pTask->task.streamId, pExec->runtimeInfo.funcInfo.groupId,
+                                        pTask->output.outTblType, pExec->tbname, sizeof(pExec->tbname));
+        if (code == TSDB_CODE_SUCCESS) {
+          ST_TASK_ILOG("%s table name is blank, recovered %s from stream insert cache.", __FUNCTION__,
+                       pExec->tbname);
+          *ppTbName = pExec->tbname;
+          return TSDB_CODE_SUCCESS;
+        }
+      }
+      code = streamCalcOutputTbName(pTask->pSubTableExpr, pExec->tbname, &pExec->runtimeInfo.funcInfo);
       if (code != 0) {
         ST_TASK_ELOG("%s failed to calc output tbname for notification: %s", __FUNCTION__, tstrerror(code));
         return code;
@@ -1206,6 +1221,34 @@ done:
   return code;
 }
 
+static bool stRunnerEmptyOutputNeedsRoundValidation(const SStreamRunnerTask* pTask,
+                                                    const SStreamRunnerTaskExecution* pExec) {
+  if (pExec->resultAdmission.roundId == 0 || pTask->notification.pNotifyAddrUrls == NULL ||
+      pTask->notification.pNotifyAddrUrls->size == 0) {
+    return false;
+  }
+  const SArray* pParams = pExec->runtimeInfo.funcInfo.pStreamPesudoFuncVals;
+  int32_t       nParams = pParams != NULL ? (int32_t)taosArrayGetSize(pParams) : 0;
+  if (nParams <= 0) {
+    return false;
+  }
+  if (!pExec->runtimeInfo.funcInfo.withExternalWindow) {
+    int32_t idx = pExec->runtimeInfo.funcInfo.curOutIdx;
+    if (idx < 0 || idx >= nParams) {
+      return false;
+    }
+    const SSTriggerCalcParam* pParam = taosArrayGet(pParams, idx);
+    return pParam != NULL && pParam->notifyType != STRIGGER_EVENT_WINDOW_NONE;
+  }
+  for (int32_t i = 0; i < nParams; ++i) {
+    const SSTriggerCalcParam* pParam = taosArrayGet(pParams, i);
+    if (pParam != NULL && pParam->notifyType != STRIGGER_EVENT_WINDOW_NONE) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static int32_t stRunnerMergeOutputBlock(SStreamRunnerTask* pTask, SStreamRunnerTaskExecution* pExec,
                                         SSDataBlock* pBlock, bool finished, bool* createTb, bool* pFailureClassified) {
   int32_t code = 0, lino = 0;
@@ -1239,9 +1282,13 @@ static int32_t stRunnerMergeOutputBlock(SStreamRunnerTask* pTask, SStreamRunnerT
       state->mergeBlock = pOutput;
     }
   writeEmpty:
-    code = stRunnerOutputBlock(pTask, pExec, NULL, createTb, pFailureClassified);
-    if (state && code == TSDB_CODE_ACTION_IN_PROGRESS) return code;
-    TAOS_CHECK_EXIT(code);
+    // A TIME_ALIGN sink submit also validates the calculation round. Keep it
+    // when the empty window still needs to emit a notification.
+    if ((createTb && *createTb) || stRunnerEmptyOutputNeedsRoundValidation(pTask, pExec)) {
+      code = stRunnerOutputBlock(pTask, pExec, NULL, createTb, pFailureClassified);
+      if (state && code == TSDB_CODE_ACTION_IN_PROGRESS) return code;
+      TAOS_CHECK_EXIT(code);
+    }
   }
 
   if (pOutput && pOutput->info.rows > 0) {
@@ -2382,6 +2429,17 @@ _exit:
   return code;
 }
 
+static bool stRunnerVtableRetryRequest(const SStreamRunnerTask* pTask, const SSTriggerCalcRequest* pReq) {
+  return pTask != NULL && pReq != NULL && pReq->brandNew && pTask->topTask &&
+         pTask->notification.calcNotifyOnly && !pReq->isMultiGroupCalc;
+}
+
+static bool stRunnerVtableRetryActive(const SStreamRunnerTask* pTask, const SStreamRunnerTaskExecution* pExec,
+                                      const SSTriggerCalcRequest* pReq, int32_t winNum) {
+  return pExec != NULL && winNum > 1 && stRunnerVtableRetryRequest(pTask, pReq) &&
+         !pExec->runtimeInfo.funcInfo.withExternalWindow && qTaskMayNeedVtableRedeploy(pExec->pExecutor);
+}
+
 static int32_t stRunnerExecuteRequest(SStreamRunnerTask* pTask, SSTriggerCalcRequest* pReq, int64_t requestStartMonoUs,
                                       SStreamRunnerResultState* frame) {
   int32_t                     code = 0;
@@ -2425,6 +2483,7 @@ static int32_t stRunnerExecuteRequest(SStreamRunnerTask* pTask, SSTriggerCalcReq
   tDestroySStreamRunnerFetchFrame(&pReq->outFrame);
   tDestroySStreamRunnerFetchBatch(&pReq->outBatch);
   pReq->outFinished = true;
+  pReq->vtableRetryStartWins = pReq->vtableCompletedWins;
   const bool legacyCreateOnly = stRunnerIsLegacyCreateOnlyRequest(pReq);
   const bool canonicalCreateOnly = stRunnerIsCanonicalCreateOnlyRequest(pReq);
   ST_TASK_DLOG("[runner calc]start, gid:%" PRId64 ", topTask: %d, brandNew:%d", pReq->gid, pTask->topTask, pReq->brandNew);
@@ -2542,8 +2601,30 @@ static int32_t stRunnerExecuteRequest(SStreamRunnerTask* pTask, SSTriggerCalcReq
   strictMultiGroupProtocol = pReq->isMultiGroupCalc && qTaskUsesMultiGroupJoinProtocol(pExec->pExecutor);
 
   if (pReq->brandNew || !pReq->isMultiGroupCalc) {
-    pExec->runtimeInfo.funcInfo.curIdx = pReq->curWinIdx;
-    pExec->runtimeInfo.funcInfo.curOutIdx = pReq->curWinIdx;
+    const bool vtableRetryActive = stRunnerVtableRetryActive(pTask, pExec, pReq, frame->winNum);
+    if (vtableRetryActive && pReq->vtableRetryRspRetain && pReq->pVtableRetryRsp == NULL) {
+      SSTriggerCalcResponse probe = {};
+      probe.vtableCompletedWins = 1;
+      int32_t rspLen = tSerializeSTriggerCalcResponse(NULL, 0, &probe);
+      if (rspLen <= 0) {
+        code = rspLen < 0 ? rspLen : TSDB_CODE_INTERNAL_ERROR;
+        lino = __LINE__;
+        goto _cleanup;
+      }
+      pReq->pVtableRetryRsp = rpcMallocCont(rspLen);
+      if (pReq->pVtableRetryRsp == NULL) {
+        code = terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+        lino = __LINE__;
+        goto _cleanup;
+      }
+      pReq->vtableRetryRspLen = rspLen;
+    }
+    int32_t startWinIdx = pReq->curWinIdx;
+    if (vtableRetryActive && pReq->vtableCompletedWins > startWinIdx) {
+      startWinIdx = TMIN(pReq->vtableCompletedWins, frame->winNum);
+    }
+    pExec->runtimeInfo.funcInfo.curIdx = startWinIdx;
+    pExec->runtimeInfo.funcInfo.curOutIdx = startWinIdx;
   }
   frame->createTable = !pReq->isMultiGroupCalc && (pReq->createTable != 0);
   frame->nextOutIdx = pExec->runtimeInfo.funcInfo.curOutIdx;
@@ -3188,6 +3269,36 @@ _cleanup:
   }
 
   ST_TASK_DLOG("execId %d stop to run, gid:%" PRId64, pExec->runtimeInfo.execId, pReq->gid);
+
+  bool keepVtableRetryRsp = false;
+  if (stRunnerVtableRetryActive(pTask, pExec, pReq, frame->winNum)) {
+    if (code == TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY) {
+      int32_t completedWins = TMAX(0, TMIN(pExec->runtimeInfo.funcInfo.curOutIdx, frame->winNum));
+      if (completedWins > pReq->vtableCompletedWins) {
+        pReq->vtableCompletedWins = completedWins;
+      }
+      if (pReq->vtableRetryRspRetain && pReq->vtableCompletedWins > pReq->vtableRetryStartWins &&
+          pReq->pVtableRetryRsp != NULL) {
+        SSTriggerCalcResponse calcRsp = {};
+        calcRsp.vtableCompletedWins = pReq->vtableCompletedWins;
+        int32_t rspLen =
+            tSerializeSTriggerCalcResponse(pReq->pVtableRetryRsp, pReq->vtableRetryRspLen, &calcRsp);
+        if (rspLen > 0) {
+          pReq->vtableRetryRspLen = rspLen;
+          keepVtableRetryRsp = true;
+        } else {
+          ST_TASK_ELOG("failed to encode vtable retry progress response, code:%s", tstrerror(rspLen));
+        }
+      }
+    }
+  }
+  if (!keepVtableRetryRsp) {
+    if (pReq->pVtableRetryRsp != NULL) {
+      rpcFreeCont(pReq->pVtableRetryRsp);
+      pReq->pVtableRetryRsp = NULL;
+    }
+    pReq->vtableRetryRspLen = 0;
+  }
 
   pExec->pResultState = NULL;
   if (!retainMultiGroupRuntime) stRunnerTaskReleaseExec(pTask, pExec);

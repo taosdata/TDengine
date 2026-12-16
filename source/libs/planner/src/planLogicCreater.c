@@ -11633,6 +11633,160 @@ static bool streamSelectHasWindowFunc(SSelectStmt* pSelect) {
   return hasWindowFunc;
 }
 
+static bool streamExprOnlyUsesWindowConstants(SNode* pNode) {
+  if (NULL == pNode) {
+    return false;
+  }
+
+  switch (nodeType(pNode)) {
+    case QUERY_NODE_VALUE:
+      return true;
+    case QUERY_NODE_COLUMN: {
+      SColumnNode* pCol = (SColumnNode*)pNode;
+      if (pCol->colType == COLUMN_TYPE_WINDOW_START || pCol->colType == COLUMN_TYPE_WINDOW_END) {
+        return pCol->colId == PRIMARYKEY_TIMESTAMP_COL_ID;
+      }
+      return pCol->colType == COLUMN_TYPE_WINDOW_DURATION;
+    }
+    case QUERY_NODE_FUNCTION: {
+      SFunctionNode* pFunc = (SFunctionNode*)pNode;
+      if (NULL != pFunc->pOver || fmIsAggFunc(pFunc->funcId)) {
+        return false;
+      }
+      if (pFunc->funcType == FUNCTION_TYPE_TWSTART || pFunc->funcType == FUNCTION_TYPE_TWEND ||
+          pFunc->funcType == FUNCTION_TYPE_TWDURATION) {
+        return streamWindowPlaceholderIsCurrent(pFunc);
+      }
+      if (pFunc->funcType != FUNCTION_TYPE_CAST || NULL == pFunc->pParameterList) {
+        return false;
+      }
+      SNode* pParam = NULL;
+      FOREACH(pParam, pFunc->pParameterList) {
+        if (!streamExprOnlyUsesWindowConstants(pParam)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    case QUERY_NODE_OPERATOR: {
+      SOperatorNode* pOp = (SOperatorNode*)pNode;
+      switch (pOp->opType) {
+        case OP_TYPE_ADD:
+        case OP_TYPE_SUB:
+        case OP_TYPE_MULTI:
+        case OP_TYPE_DIV:
+        case OP_TYPE_REM:
+        case OP_TYPE_MINUS:
+          break;
+        default:
+          return false;
+      }
+      return streamExprOnlyUsesWindowConstants(pOp->pLeft) &&
+             (NULL == pOp->pRight || streamExprOnlyUsesWindowConstants(pOp->pRight));
+    }
+    default:
+      return false;
+  }
+}
+
+static bool streamLastPartialStateFits(const SFunctionNode* pFunc, const SColumnNode* pValueCol) {
+  SDataType stateType = pValueCol->node.resType;
+  getLastCacheDataType(&stateType, pFunc->hasPk ? pFunc->pkBytes : 0);
+  // firstLastPartialFinalize() stores the serialized state payload length in
+  // VarDataLenT (uint16_t). getLastCacheDataType() adds the result cell's own
+  // VARCHAR header, so only the payload bytes count toward UINT16_MAX.
+  const int64_t maxStateCellBytes = (int64_t)UINT16_MAX + (int64_t)VARSTR_HEADER_SIZE;
+  return stateType.bytes >= (int32_t)VARSTR_HEADER_SIZE && (int64_t)stateType.bytes <= maxStateCellBytes;
+}
+
+static bool streamProjectionIsPureLast(SNode* pNode, int32_t* pLastCount) {
+  if (NULL == pNode) {
+    return false;
+  }
+  if (nodeType(pNode) == QUERY_NODE_FUNCTION) {
+    SFunctionNode* pFunc = (SFunctionNode*)pNode;
+    if (pFunc->funcType == FUNCTION_TYPE_LAST) {
+      if (NULL != pFunc->pOver || pFunc->isDistinct || LIST_LENGTH(pFunc->pParameterList) != 2) {
+        return false;
+      }
+      SNode* pValue = nodesListGetNode(pFunc->pParameterList, 0);
+      SNode* pTs = nodesListGetNode(pFunc->pParameterList, 1);
+      if (NULL == pValue || nodeType(pValue) != QUERY_NODE_COLUMN || NULL == pTs ||
+          nodeType(pTs) != QUERY_NODE_COLUMN) {
+        return false;
+      }
+
+      SColumnNode* pValueCol = (SColumnNode*)pValue;
+      SColumnNode* pTsCol = (SColumnNode*)pTs;
+      if (pValueCol->colType != COLUMN_TYPE_COLUMN || pValueCol->isPrimTs ||
+          pValueCol->colId == PRIMARYKEY_TIMESTAMP_COL_ID || pValueCol->tableHasPk || pValueCol->isPk ||
+          pTsCol->colType != COLUMN_TYPE_COLUMN || !pTsCol->isPrimTs || pTsCol->tableHasPk || pTsCol->isPk) {
+        return false;
+      }
+      // A virtual child can override the stable-level reference with a wider
+      // source column. The declared virtual width therefore does not bound a
+      // per-source partial LAST state; keep varlen projections on the
+      // ExternalWindow path where sorting precedes the final value selection.
+      if (IS_VAR_DATA_TYPE(pValueCol->node.resType.type) ||
+          !streamLastPartialStateFits(pFunc, pValueCol)) {
+        return false;
+      }
+      (*pLastCount)++;
+      return true;
+    }
+  }
+  return streamExprOnlyUsesWindowConstants(pNode);
+}
+
+// A direct pure-LAST aggregate over a virtual supertable can use the existing
+// VTB_AGG pushdown, which aggregates LAST on each source vnode before merging.
+// Keeping the external-window shape instead materializes every source row,
+// merges it into wide virtual rows, sorts, and only then evaluates LAST.
+static bool streamSelectCanUseVtbAggLast(const SSelectStmt* pSelect, const SPlanStreamContext* pStreamCxt) {
+  if (NULL == pSelect || NULL == pStreamCxt || !pSelect->hasAggFuncs || NULL == pSelect->pFromTable ||
+      nodeType(pSelect->pFromTable) != QUERY_NODE_VIRTUAL_TABLE) {
+    return false;
+  }
+  // Fixed interval/period snapshots can execute independently per window.
+  // Nested, event and state triggers still rely on the external-window lineage.
+  if (pStreamCxt->isNestedWindow ||
+      (pStreamCxt->triggerWinType != QUERY_NODE_INTERVAL_WINDOW &&
+       pStreamCxt->triggerWinType != QUERY_NODE_PERIOD_WINDOW)) {
+    return false;
+  }
+  // Low-latency notify calls that also write a table can clear the shared
+  // output block before notification serialization. Keep the external-window
+  // path, which prepares notification content before writing.
+  if (pStreamCxt->hasNotify && pStreamCxt->hasOutputTable) {
+    return false;
+  }
+
+  const SVirtualTableNode* pTable = (const SVirtualTableNode*)pSelect->pFromTable;
+  if (NULL == pTable->pMeta || !pTable->pMeta->virtualStb || pTable->pMeta->tableType != TSDB_SUPER_TABLE ||
+      pTable->pMeta->tableInfo.precision != TSDB_TIME_PRECISION_MILLI ||
+      NULL != pTable->pAlignCols || pTable->hasFilterCond || pTable->hasReferenceBinding) {
+    return false;
+  }
+  if (pTable->pExtSourceNames != NULL && taosArrayGetSize(pTable->pExtSourceNames) > 0) {
+    return false;
+  }
+  if (NULL != pSelect->pWhere || NULL != pSelect->pHaving || NULL != pSelect->pGroupByList ||
+      NULL != pSelect->pOrderByList || NULL != pSelect->pWindow || pSelect->isDistinct ||
+      NULL != pSelect->pLimit || NULL != pSelect->pSlimit || NULL != pSelect->pFill ||
+      hasEffectivePartition(pSelect) || !timeRangeSatisfyExternalWindow((STimeRangeNode*)pSelect->pTimeRange)) {
+    return false;
+  }
+
+  int32_t lastCount = 0;
+  SNode*  pProjection = NULL;
+  FOREACH(pProjection, pSelect->pProjectionList) {
+    if (!streamProjectionIsPureLast(pProjection, &lastCount)) {
+      return false;
+    }
+  }
+  return lastCount > 0;
+}
+
 static int32_t streamCurrentSelectSatisfyExternalWindow(SLogicPlanContext* pCxt, SSelectStmt* pSelect,
                                                         bool allowGroupStaticDimensionFilter, bool* pSatisfy) {
   *pSatisfy = false;
@@ -11700,6 +11854,12 @@ static int32_t streamCurrentSelectSatisfyExternalWindow(SLogicPlanContext* pCxt,
         pSelect->pOrderByList) {
       return TSDB_CODE_SUCCESS;
     }
+  }
+
+  if (pCxt->pPlanCxt->pAstRoot == (SNode*)pSelect &&
+      streamSelectCanUseVtbAggLast(pSelect, &pCxt->pPlanCxt->streamCxt)) {
+    planDebug("%s", "stream external window disabled: pure LAST virtual supertable aggregate uses VTB_AGG pushdown");
+    return TSDB_CODE_SUCCESS;
   }
 
   *pSatisfy = true;

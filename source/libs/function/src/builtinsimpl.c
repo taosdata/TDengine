@@ -4198,13 +4198,26 @@ int32_t firstLastPartialFinalize(SqlFunctionCtx* pCtx, SSDataBlock* pBlock) {
   SResultRowEntryInfo* pEntryInfo = GET_RES_INFO(pCtx);
   SFirstLastRes*       pRes = GET_ROWCELL_INTERBUF(pEntryInfo);
 
+  int32_t          slotId = pCtx->pExpr->base.resSchema.slotId;
+  SColumnInfoData* pCol = taosArrayGet(pBlock->pDataBlock, slotId);
+  if (NULL == pCol) {
+    return TSDB_CODE_OUT_OF_RANGE;
+  }
+
+  if (pEntryInfo->numOfRes == 0) {
+    colDataSetNULL(pCol, pBlock->info.rows);
+    return setNullSelectivityValue(pCtx, pBlock, pBlock->info.rows);
+  }
+
   int32_t stateCap = pCtx->resDataInfo.interBufSize - (int32_t)sizeof(SFirstLastRes);
   if (pRes->bytes < 0 || pRes->pkBytes < 0 || stateCap < 0 ||
       (int64_t)pRes->bytes + pRes->pkBytes > stateCap) {
     return TSDB_CODE_QRY_INVALID_INPUT;
   }
   int64_t resultBytes64 = (int64_t)sizeof(SFirstLastRes) + pRes->bytes + pRes->pkBytes;
-  if (resultBytes64 <= 0 || resultBytes64 > pCtx->resDataInfo.interBufSize || resultBytes64 > INT32_MAX) {
+  // VarDataLenT is 16-bit; reject states that would be truncated on serialize.
+  if (resultBytes64 <= 0 || resultBytes64 > pCtx->resDataInfo.interBufSize || resultBytes64 > INT32_MAX ||
+      resultBytes64 > UINT16_MAX) {
     return TSDB_CODE_QRY_INVALID_INPUT;
   }
   int32_t resultBytes = (int32_t)resultBytes64;
@@ -4218,24 +4231,12 @@ int32_t firstLastPartialFinalize(SqlFunctionCtx* pCtx, SSDataBlock* pBlock) {
 
   varDataSetLen(res, resultBytes);
 
-  int32_t          slotId = pCtx->pExpr->base.resSchema.slotId;
-  SColumnInfoData* pCol = taosArrayGet(pBlock->pDataBlock, slotId);
-  if (NULL == pCol) {
+  code = colDataSetVal(pCol, pBlock->info.rows, res, false);
+  if (TSDB_CODE_SUCCESS != code) {
     taosMemoryFree(res);
-    return TSDB_CODE_OUT_OF_RANGE;
+    return code;
   }
-
-  if (pEntryInfo->numOfRes == 0) {
-    colDataSetNULL(pCol, pBlock->info.rows);
-    code = setNullSelectivityValue(pCtx, pBlock, pBlock->info.rows);
-  } else {
-    code = colDataSetVal(pCol, pBlock->info.rows, res, false);
-    if (TSDB_CODE_SUCCESS != code) {
-      taosMemoryFree(res);
-      return code;
-    }
-    code = setSelectivityValue(pCtx, pBlock, &pRes->pos, pBlock->info.rows);
-  }
+  code = setSelectivityValue(pCtx, pBlock, &pRes->pos, pBlock->info.rows);
   taosMemoryFree(res);
   return code;
 }

@@ -5470,13 +5470,26 @@ class RealtimePipelineHarness {
     return index < 0 || index >= static_cast<int32_t>(calcAttempts_.size()) ? nullptr : &calcAttempts_[index];
   }
 
-  int32_t dispatchCalcAttempt(int32_t index, int32_t responseCode) {
+  int32_t dispatchCalcAttempt(int32_t index, int32_t responseCode, int32_t vtableCompletedWins = 0) {
     PipelineCalcAttempt* pAttempt = calcAttempt(index);
     if (pAttempt == nullptr || pAttempt->responseDispatched || pAttempt->pSendInfo == nullptr) {
       return TSDB_CODE_INVALID_PARA;
     }
     SRpcMsg response = {.msgType = TDMT_STREAM_TRIGGER_CALC_RSP, .code = responseCode};
     response.info.ahandle = pAttempt->pSendInfo;
+    std::vector<uint8_t> payload;
+    if (vtableCompletedWins > 0) {
+      SSTriggerCalcResponse calcRsp = {};
+      calcRsp.vtableCompletedWins = vtableCompletedWins;
+      int32_t              len = tSerializeSTriggerCalcResponse(nullptr, 0, &calcRsp);
+      if (len <= 0) return len < 0 ? len : TSDB_CODE_INVALID_MSG;
+      payload.resize(len);
+      if (tSerializeSTriggerCalcResponse(payload.data(), len, &calcRsp) != len) {
+        return TSDB_CODE_INVALID_MSG;
+      }
+      response.pCont = payload.data();
+      response.contLen = len;
+    }
     int64_t errorTaskId = 0;
     int32_t code = stTriggerTaskProcessRsp(&task_.task, &response, &errorTaskId);
     pAttempt->responseDispatched = true;
@@ -31612,6 +31625,92 @@ TEST_F(StreamTriggerTaskTest, VtableRetryBackoffIsCappedAndPreservesLogicalReque
   EXPECT_EQ(attempt + 1, harness.calcAttemptCount());
 }
 
+TEST_F(StreamTriggerTaskTest, SameGroupVtableRetryKeepsConcurrentBatchProgress) {
+  ScopedStreamBatchRequestWait batchWait(10);
+  gRealtimePipelineClockNs = 100 * NANOSECOND_PER_MSEC;
+  Stub clockStub;
+  clockStub.set(taosClockGetTime, captureRealtimePipelineClock);
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacySession, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 0, 3, false, 0, false));
+  harness.retainCalcAttempts();
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000));
+  ASSERT_TRUE(harness.feedGroups({{42, 1001, {1000, 2000}, {1, 2}, 2}}));
+  ASSERT_TRUE(harness.appendPendingCalcParams(42, STREAM_CALC_REQ_MAX_WIN_NUM, 3000));
+
+  gRealtimePipelineClockNs = harness.group(42)->nextExecTime + 1;
+  if (harness.calcAttemptCount() == 0) ASSERT_TRUE(harness.dispatchSerializedRealtimeStart());
+  ASSERT_EQ(1, harness.calcAttemptCount());
+  gRealtimePipelineClockNs = harness.group(42)->nextExecTime + 1;
+  ASSERT_TRUE(harness.dispatchSerializedRealtimeStart());
+  ASSERT_EQ(2, harness.calcAttemptCount());
+
+  PipelineCalcAttempt* batchA = harness.calcAttempt(0);
+  PipelineCalcAttempt* batchB = harness.calcAttempt(1);
+  ASSERT_NE(nullptr, batchA);
+  ASSERT_NE(nullptr, batchB);
+  EXPECT_EQ(42, batchA->decoded.gid);
+  EXPECT_EQ(42, batchB->decoded.gid);
+  EXPECT_EQ(STREAM_CALC_REQ_MAX_WIN_NUM, pipelineCalcRequestParamCount(&batchA->decoded));
+  EXPECT_EQ(1, pipelineCalcRequestParamCount(&batchB->decoded));
+  EXPECT_NE(batchA->pooledRequestAddress, batchB->pooledRequestAddress);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.dispatchCalcAttempt(0, TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY, 1));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.dispatchCalcAttempt(1, TSDB_CODE_SUCCESS));
+
+  gRealtimePipelineClockNs += (1000 - 1) * NANOSECOND_PER_MSEC;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.dispatchSerializedRealtimeRetryCode());
+  EXPECT_EQ(2, harness.calcAttemptCount());
+  gRealtimePipelineClockNs += NANOSECOND_PER_MSEC;
+  ASSERT_TRUE(harness.dispatchSerializedRealtimeStart());
+  EXPECT_EQ(2, harness.calcAttemptCount());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.dispatchSerializedRealtimeRetryCode());
+  ASSERT_EQ(3, harness.calcAttemptCount());
+
+  PipelineCalcAttempt* retryA = harness.calcAttempt(2);
+  ASSERT_NE(nullptr, retryA);
+  EXPECT_EQ(batchA->pooledRequestAddress, retryA->pooledRequestAddress);
+  EXPECT_EQ(42, retryA->decoded.gid);
+  EXPECT_EQ(1, retryA->decoded.vtableCompletedWins);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, harness.dispatchCalcAttempt(2, TSDB_CODE_SUCCESS));
+  harness.cleanupCalcAttemptTransport(0);
+  harness.cleanupCalcAttemptTransport(1);
+  harness.cleanupCalcAttemptTransport(2);
+}
+
+TEST_F(StreamTriggerTaskTest, VtableRetryWithoutProgressPreservesInboundCount) {
+  gRealtimePipelineClockNs = 100 * NANOSECOND_PER_MSEC;
+  Stub clockStub;
+  clockStub.set(taosClockGetTime, captureRealtimePipelineClock);
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacySession, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 0, 1, true, 0, false));
+  harness.retainCalcAttempts();
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000));
+  ASSERT_TRUE(harness.feedGroups({{42, 1001, {1000, 2000}, {1, 2}, 2}}));
+  if (harness.calcAttemptCount() == 0) ASSERT_TRUE(harness.dispatchSerializedRealtimeStart());
+  ASSERT_EQ(1, harness.calcAttemptCount());
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.dispatchCalcAttempt(0, TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY, 1));
+  gRealtimePipelineClockNs += 1000 * NANOSECOND_PER_MSEC;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.dispatchSerializedRealtimeRetryCode());
+  ASSERT_EQ(2, harness.calcAttemptCount());
+  EXPECT_EQ(1, harness.calcAttempt(1)->decoded.vtableCompletedWins);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.dispatchCalcAttempt(1, TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY));
+  gRealtimePipelineClockNs += 2000 * NANOSECOND_PER_MSEC;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.dispatchSerializedRealtimeRetryCode());
+  ASSERT_EQ(3, harness.calcAttemptCount());
+  EXPECT_EQ(1, harness.calcAttempt(2)->decoded.vtableCompletedWins);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.dispatchCalcAttempt(2, TSDB_CODE_SUCCESS));
+  harness.cleanupCalcAttemptTransport(0);
+  harness.cleanupCalcAttemptTransport(1);
+  harness.cleanupCalcAttemptTransport(2);
+}
+
 TEST_F(StreamTriggerTaskTest, VtableRetryKeepsPeriodPollingAndDedicatedWake) {
   gRealtimePipelineClockNs = 100 * NANOSECOND_PER_MSEC;
   Stub clockStub;
@@ -46893,7 +46992,8 @@ class StreamTriggerTaskManualRetryTest : public StreamTriggerRecalcBarrierTest {
   }
 
   int32_t ProcessManualRunnerResponse(SSTriggerRecalcRequest* request, uint64_t stepId, uint64_t token,
-                                      int32_t responseCode, SSTriggerCalcSlot* slot = nullptr) {
+                                      int32_t responseCode, SSTriggerCalcSlot* slot = nullptr, void* pCont = nullptr,
+                                      int32_t contLen = 0) {
     SSTriggerCalcRequest* calc = slot == nullptr ? &calcRequest_ : &slot->req;
     calc->progressStepId = stepId;
     calc->progressRequestToken = token;
@@ -46909,6 +47009,8 @@ class StreamTriggerTaskManualRetryTest : public StreamTriggerRecalcBarrierTest {
     sendInfo.param = &ahandle;
     if (slot != nullptr) sendInfo.requestObjRefId = slot->generation;
     SRpcMsg response = {.msgType = TDMT_STREAM_TRIGGER_CALC_RSP, .code = responseCode};
+    response.pCont = pCont;
+    response.contLen = contLen;
     response.info.ahandle = &sendInfo;
     int64_t errorTaskId = 0;
     return stTriggerTaskProcessRsp(&task_.task, &response, &errorTaskId);
@@ -48524,6 +48626,23 @@ TEST_F(StreamTriggerTaskManualVtableRetryTest, RedeployResendsSameCalcAndComplet
   EXPECT_EQ(CopyRecalcSnapshot(task_.pRecalcTracker, kRecalcId).progressPct, 100);
   EXPECT_EQ(TD_DLIST_HEAD(&task_.backoffRecalcRequests), nullptr);
   EXPECT_EQ(gManualStreamErrorCalls, 0);
+}
+
+TEST_F(StreamTriggerTaskManualVtableRetryTest, TruncatedProgressPayloadSettlesManualAttempt) {
+  ASSERT_NO_FATAL_FAILURE(PrepareCalc(0));
+  uint8_t truncated[3] = {0};
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            ProcessManualRunnerResponse(request_, stepId_, kRunnerToken, TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY,
+                                        reinterpret_cast<SSTriggerCalcSlot*>(calc_), truncated, sizeof(truncated)));
+  EXPECT_EQ(nullptr, context_.pManualRecalcRequest);
+  EXPECT_TRUE(request_->retryScheduled);
+  EXPECT_EQ(request_, TD_DLIST_HEAD(&task_.backoffRecalcRequests));
+  EXPECT_EQ(0, calc_->progressRequestToken);
+  EXPECT_EQ(0, calc_->vtableCompletedWins);
+  int64_t running = -1;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskGetRunningReq(&task_, context_.sessionId, &running));
+  EXPECT_EQ(0, running);
+  EXPECT_EQ(0, gManualStreamErrorCalls);
 }
 
 TEST_F(StreamTriggerTaskManualVtableRetryTest, RedeployTimeoutWaitsForReaderBeforeWholeAttemptRetry) {
@@ -50806,6 +50925,42 @@ TEST_F(StreamTriggerTaskTest, SameGroupReleaseKeepsDropBlockedUntilLastRequest) 
             stTriggerTaskAcquireDropTableRequest(&harness.task_, kRealtimeSessionId, 101, &dropRequest));
   ASSERT_NE(nullptr, dropRequest);
   destroyPoolDropRequest(&dropRequest);
+}
+
+TEST_F(StreamTriggerTaskTest, ReleasedVtableRetryProgressIsClearedBeforeSlotReuse) {
+  CalcPoolHarness harness;
+  ASSERT_TRUE(harness.init(4));
+
+  SSTriggerCalcRequest* pending = nullptr;
+  SSTriggerCalcRequest* abandonedA = nullptr;
+  SSTriggerCalcRequest* abandonedB = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskAcquireRequest(&harness.task_, kRealtimeSessionId, 101, &pending));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskAcquireRequest(&harness.task_, kRealtimeSessionId, 102, &abandonedA));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskAcquireRequest(&harness.task_, kRealtimeSessionId, 103, &abandonedB));
+  ASSERT_NE(nullptr, pending);
+  ASSERT_NE(nullptr, abandonedA);
+  ASSERT_NE(nullptr, abandonedB);
+
+  pending->vtableCompletedWins = 1;
+  abandonedA->vtableCompletedWins = 1;
+  abandonedB->vtableCompletedWins = 1;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskReleaseRequest(&harness.task_, &abandonedA, false));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskReleaseRequest(&harness.task_, &abandonedB, false));
+  EXPECT_EQ(1, pending->vtableCompletedWins);
+
+  SSTriggerCalcRequest* reusedA = nullptr;
+  SSTriggerCalcRequest* reusedB = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskAcquireRequest(&harness.task_, kRealtimeSessionId, 102, &reusedA));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskAcquireRequest(&harness.task_, kRealtimeSessionId, 103, &reusedB));
+  ASSERT_NE(nullptr, reusedA);
+  ASSERT_NE(nullptr, reusedB);
+  EXPECT_EQ(0, reusedA->vtableCompletedWins);
+  EXPECT_EQ(0, reusedB->vtableCompletedWins);
+  EXPECT_EQ(1, pending->vtableCompletedWins);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskReleaseRequest(&harness.task_, &pending, false));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskReleaseRequest(&harness.task_, &reusedA, false));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskReleaseRequest(&harness.task_, &reusedB, false));
 }
 
 TEST_F(StreamTriggerTaskTest, SameGroupPartitionRowsKeepsSecondRequestExclusive) {

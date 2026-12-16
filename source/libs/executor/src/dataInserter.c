@@ -1848,6 +1848,28 @@ static int32_t releaseStreamInsertTableInfo(SInsertTableInfo** ppTbInfo) {
   return TSDB_CODE_SUCCESS;
 }
 
+int32_t streamGetInsertTableName(int64_t streamId, int64_t groupId, int8_t tbType, char* tbname, int32_t tbnameLen) {
+  if (NULL == tbname || tbnameLen <= 0) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  SInsertTableInfo** ppTbInfo = NULL;
+  int32_t            code = getStreamInsertTableInfo(streamId, groupId, tbType, &ppTbInfo);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+
+  if (NULL == ppTbInfo || NULL == *ppTbInfo || NULL == (*ppTbInfo)->tbname) {
+    if (ppTbInfo != NULL) {
+      releaseStreamInsertTableInfo(ppTbInfo);
+    }
+    return TSDB_CODE_STREAM_INSERT_TBINFO_NOT_FOUND;
+  }
+
+  tstrncpy(tbname, (*ppTbInfo)->tbname, (size_t)tbnameLen);
+  return releaseStreamInsertTableInfo(ppTbInfo);
+}
+
 int32_t buildNormalTableCreateReq(SDataInserterHandle* pInserter, SStreamInserterParam* pInsertParam,
                                   SSubmitTbData* tbData) {
   int32_t code = TSDB_CODE_SUCCESS;

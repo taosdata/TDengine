@@ -11129,6 +11129,10 @@ int32_t tValidateSTriggerCalcRequest(const SSTriggerCalcRequest* pReq) {
   if (code != TSDB_CODE_SUCCESS || total == 0 || total > STREAM_CALC_REQ_MAX_WIN_NUM) {
     return code == TSDB_CODE_SUCCESS ? TSDB_CODE_INVALID_PARA : code;
   }
+  if (pReq->vtableCompletedWins < 0 || pReq->vtableCompletedWins > STREAM_CALC_REQ_MAX_WIN_NUM ||
+      (pReq->isMultiGroupCalc ? pReq->vtableCompletedWins != 0 : (uint64_t)pReq->vtableCompletedWins > total)) {
+    return TSDB_CODE_INVALID_PARA;
+  }
   return tValidateCalcRequestContextTail(pReq);
 }
 
@@ -11257,6 +11261,12 @@ int32_t tSerializeSTriggerCalcRequest(void* buf, int32_t bufLen, const SSTrigger
     TAOS_CHECK_EXIT(
         tStartEncodeStreamTailFrame(&encoder, STREAM_RESULT_ADMISSION_FRAME_MAGIC, STREAM_RESULT_ADMISSION_VERSION, 0));
     TAOS_CHECK_EXIT(tEncodeFixed(&encoder, wire, len));
+    tEndEncodeStreamTailFrame(&encoder);
+  }
+  if (pCodecReq->vtableCompletedWins > 0) {
+    TAOS_CHECK_EXIT(tStartEncodeStreamTailFrame(&encoder, STREAM_VTABLE_RETRY_PROGRESS_FRAME_MAGIC,
+                                                STREAM_VTABLE_RETRY_PROGRESS_FRAME_VERSION, 0));
+    TAOS_CHECK_EXIT(tEncodeI32(&encoder, pCodecReq->vtableCompletedWins));
     tEndEncodeStreamTailFrame(&encoder);
   }
 
@@ -11423,9 +11433,11 @@ static int32_t tDeserializeSTriggerCalcRequestImpl(void* buf, int32_t bufLen, SS
   bool policySeen = false;
   bool ancestorSeen = false;
   bool prevWindowSeen = false;
+  bool vtableRetrySeen = false;
   pReq->resultAdmission = (SStreamResultAdmission){0};
   bool derivativeLogSeen = false;
   pReq->derivativeLogEpoch = 0;
+  pReq->vtableCompletedWins = 0;
   while (!tDecodeIsEnd(&decoder)) {
     SStreamTailFrameDecoder frame = {0};
     const int32_t           frameStart = decoder.pos;
@@ -11492,6 +11504,21 @@ static int32_t tDeserializeSTriggerCalcRequestImpl(void* buf, int32_t bufLen, SS
       TAOS_CHECK_EXIT(code);
       continue;
     }
+    if (frame.magic == STREAM_VTABLE_RETRY_PROGRESS_FRAME_MAGIC) {
+      if (vtableRetrySeen || frame.version != STREAM_VTABLE_RETRY_PROGRESS_FRAME_VERSION || frame.flags != 0) {
+        code = TSDB_CODE_INVALID_MSG;
+        tFinishDecodeStreamTailFrame(&frame, false);
+        goto _exit;
+      }
+      vtableRetrySeen = true;
+      code = tDecodeI32(&frame.payloadDecoder, &pReq->vtableCompletedWins);
+      if (code == TSDB_CODE_SUCCESS)
+        code = tFinishDecodeStreamTailFrame(&frame, true);
+      else
+        tFinishDecodeStreamTailFrame(&frame, false);
+      TAOS_CHECK_EXIT(code);
+      continue;
+    }
     if (frame.magic != STREAM_ANCESTOR_FRAME_MAGIC) {
       code = TSDB_CODE_INVALID_MSG;
       tFinishDecodeStreamTailFrame(&frame, false);
@@ -11547,6 +11574,97 @@ int32_t tDeserializeSTriggerCalcRequest(void* buf, int32_t bufLen, SSTriggerCalc
 
 int32_t tDeserializeSTriggerCalcRequestWithContextFrames(void* buf, int32_t bufLen, SSTriggerCalcRequest* pReq) {
   return tDeserializeSTriggerCalcRequestImpl(buf, bufLen, pReq, true);
+}
+
+int32_t tSerializeSTriggerCalcResponse(void* buf, int32_t bufLen, const SSTriggerCalcResponse* pRsp) {
+  if (pRsp == NULL || pRsp->vtableCompletedWins < 0 ||
+      pRsp->vtableCompletedWins > STREAM_CALC_REQ_MAX_WIN_NUM) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (pRsp->vtableCompletedWins == 0) {
+    return 0;
+  }
+
+  // Fixed layout: outer frame length, tail frame header, inner payload length,
+  // and the completed-window count. Encode directly so this path allocates
+  // nothing after the first window has been executed.
+  const int32_t framePayloadLen = 16;
+  const int32_t valuePayloadLen = (int32_t)sizeof(int32_t);
+  const int32_t totalLen = (int32_t)(sizeof(int32_t) + sizeof(uint32_t) + 2 * sizeof(uint16_t) +
+                                     2 * sizeof(int32_t));
+  if (buf == NULL) {
+    return totalLen;
+  }
+  if (bufLen < totalLen) {
+    return TSDB_CODE_OUT_OF_RANGE;
+  }
+
+  SEncoder encoder = {0};
+  int32_t  code = TSDB_CODE_SUCCESS;
+  int32_t  lino = 0;
+  tEncoderInit(&encoder, buf, bufLen);
+  TAOS_CHECK_EXIT(tEncodeI32(&encoder, framePayloadLen));
+  TAOS_CHECK_EXIT(tEncodeU32(&encoder, STREAM_VTABLE_RETRY_PROGRESS_FRAME_MAGIC));
+  TAOS_CHECK_EXIT(tEncodeU16(&encoder, STREAM_VTABLE_RETRY_PROGRESS_FRAME_VERSION));
+  TAOS_CHECK_EXIT(tEncodeU16(&encoder, 0));
+  TAOS_CHECK_EXIT(tEncodeI32(&encoder, valuePayloadLen));
+  TAOS_CHECK_EXIT(tEncodeI32(&encoder, pRsp->vtableCompletedWins));
+  code = encoder.pos;
+
+_exit:
+  tEncoderClear(&encoder);
+  return code;
+}
+
+int32_t tDeserializeSTriggerCalcResponse(const void* buf, int32_t bufLen, SSTriggerCalcResponse* pRsp) {
+  if (pRsp == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *pRsp = (SSTriggerCalcResponse){0};
+  if (buf == NULL || bufLen == 0) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (bufLen < 0) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+
+  SDecoder decoder = {0};
+  int32_t  code = TSDB_CODE_SUCCESS;
+  int32_t  lino = 0;
+  bool     progressSeen = false;
+  tDecoderInit(&decoder, (uint8_t*)buf, bufLen);
+  TAOS_CHECK_EXIT(tStartDecode(&decoder));
+  while (!tDecodeIsEnd(&decoder)) {
+    SStreamTailFrameDecoder frame = {0};
+    TAOS_CHECK_EXIT(tDecodeNextStreamTailFrame(&decoder, &frame));
+    if (frame.magic != STREAM_VTABLE_RETRY_PROGRESS_FRAME_MAGIC) {
+      tFinishDecodeStreamTailFrame(&frame, false);
+      continue;
+    }
+    if (progressSeen || frame.version != STREAM_VTABLE_RETRY_PROGRESS_FRAME_VERSION || frame.flags != 0) {
+      tFinishDecodeStreamTailFrame(&frame, false);
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
+    progressSeen = true;
+    code = tDecodeI32(&frame.payloadDecoder, &pRsp->vtableCompletedWins);
+    if (code == TSDB_CODE_SUCCESS) {
+      code = tFinishDecodeStreamTailFrame(&frame, true);
+    } else {
+      tFinishDecodeStreamTailFrame(&frame, false);
+    }
+    TAOS_CHECK_EXIT(code);
+  }
+  tEndDecode(&decoder);
+  if (pRsp->vtableCompletedWins < 0 || pRsp->vtableCompletedWins > STREAM_CALC_REQ_MAX_WIN_NUM) {
+    TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  }
+
+_exit:
+  if (code != TSDB_CODE_SUCCESS) {
+    *pRsp = (SSTriggerCalcResponse){0};
+  }
+  tDecoderClear(&decoder);
+  return code;
 }
 
 void tDestroySTriggerCalcRequest(SSTriggerCalcRequest* pReq) {

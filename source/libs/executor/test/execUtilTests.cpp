@@ -4429,6 +4429,227 @@ TEST(VirtualAlignScanTest, UnknownPrecisionPreservesBothEndpoints) {
   }
 }
 
+extern "C" void scanTestConvertVtableScanWindowBounds(STableScanInfo *info, bool aligned);
+extern "C" int32_t scanTestMergeVtickBlock(STableScanInfo *info, const SSDataBlock *pBlock, SSDataBlock **ppOut);
+extern "C" SSDataBlock *scanTestTakeVtickCarry(STableScanInfo *info);
+extern "C" int32_t virtualScanTestSetMergedSlotValue(int32_t outputTsOrder, SSDataBlock *pBlock, int64_t rowNum,
+                                                    int32_t slotId, const char *pData);
+
+TEST(VirtualAlignScanTest, CoarserVtableCoversFinerSourceWindowTick) {
+  constexpr int64_t T = INT64_C(1704067200000);
+  STableScanInfo    scan{};
+  scan.vtablePrecision = TSDB_TIME_PRECISION_MILLI;
+  scan.srcPrecision = TSDB_TIME_PRECISION_MICRO;
+  scan.base.cond.twindows = {T, T + 9999};
+  scanTestConvertVtableScanWindowBounds(&scan, false);
+  EXPECT_EQ(T * 1000, scan.base.cond.twindows.skey);
+  EXPECT_EQ((T + 9999) * 1000 + 999, scan.base.cond.twindows.ekey);
+
+  scan.srcPrecision = TSDB_TIME_PRECISION_NANO;
+  scan.base.cond.twindows = {0, 0};
+  scanTestConvertVtableScanWindowBounds(&scan, false);
+  EXPECT_EQ(-999999, scan.base.cond.twindows.skey);
+  EXPECT_EQ(999999, scan.base.cond.twindows.ekey);
+}
+
+TEST(VirtualAlignScanTest, MergeVtickBlockFoldsSameVirtualTimestampAcrossBlocks) {
+  auto makeBlock = [](const std::vector<int64_t>& timestamps, const std::vector<int32_t>& values,
+                      const std::vector<bool>& valueNulls, const std::vector<int32_t>& secondValues,
+                      const std::vector<bool>& secondNulls) {
+    SSDataBlock* raw = nullptr;
+    EXPECT_EQ(createDataBlock(&raw), TSDB_CODE_SUCCESS);
+    std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> block(raw, blockDataDestroy);
+    SColumnInfoData ts = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 0);
+    SColumnInfoData value = createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(int32_t), 1);
+    SColumnInfoData second = createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(int32_t), 2);
+    EXPECT_EQ(blockDataAppendColInfo(raw, &ts), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(blockDataAppendColInfo(raw, &value), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(blockDataAppendColInfo(raw, &second), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(blockDataEnsureCapacity(raw, (int32_t)timestamps.size()), TSDB_CODE_SUCCESS);
+    auto* pTs = static_cast<SColumnInfoData*>(taosArrayGet(raw->pDataBlock, 0));
+    auto* pValue = static_cast<SColumnInfoData*>(taosArrayGet(raw->pDataBlock, 1));
+    auto* pSecond = static_cast<SColumnInfoData*>(taosArrayGet(raw->pDataBlock, 2));
+    for (int32_t i = 0; i < (int32_t)timestamps.size(); ++i) {
+      EXPECT_EQ(colDataSetVal(pTs, i, reinterpret_cast<const char*>(&timestamps[i]), false), TSDB_CODE_SUCCESS);
+      EXPECT_EQ(colDataSetVal(pValue, i, valueNulls[i] ? nullptr : reinterpret_cast<const char*>(&values[i]),
+                              valueNulls[i]),
+                TSDB_CODE_SUCCESS);
+      EXPECT_EQ(colDataSetVal(pSecond, i, secondNulls[i] ? nullptr : reinterpret_cast<const char*>(&secondValues[i]),
+                              secondNulls[i]),
+                TSDB_CODE_SUCCESS);
+    }
+    raw->info.rows = (int64_t)timestamps.size();
+    return block;
+  };
+  auto intRow = [](const SSDataBlock* block, int32_t row, int32_t slot) {
+    auto* col = static_cast<const SColumnInfoData*>(taosArrayGet(block->pDataBlock, slot));
+    return *(const int32_t*)colDataGetData(col, row);
+  };
+  auto tsRow = [](const SSDataBlock* block, int32_t row) {
+    auto* col = static_cast<const SColumnInfoData*>(taosArrayGet(block->pDataBlock, 0));
+    return *(const int64_t*)colDataGetData(col, row);
+  };
+
+  STableScanInfo scan{};
+  SAggSupporter  aggSup{};
+  scan.virtualStableScan = true;
+  scan.srcPrecision = TSDB_TIME_PRECISION_MICRO;
+  scan.outputTsPrecision = TSDB_TIME_PRECISION_MILLI;
+  scan.base.pdInfo.pAggSup = &aggSup;
+  scan.base.cond.order = TSDB_ORDER_ASC;
+
+  auto first = makeBlock({1, 1, 2}, {1, 2, 3}, {false, false, false}, {0, 0, 9}, {true, true, false});
+  auto second = makeBlock({2, 2, 3}, {0, 4, 5}, {true, false, false}, {10, 0, 11}, {false, true, false});
+
+  SSDataBlock* out = nullptr;
+  ASSERT_EQ(scanTestMergeVtickBlock(&scan, first.get(), &out), TSDB_CODE_SUCCESS);
+  ASSERT_NE(out, nullptr);
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> outGuard(out, blockDataDestroy);
+  ASSERT_EQ(out->info.rows, 1);
+  EXPECT_EQ(tsRow(out, 0), 1);
+  EXPECT_EQ(intRow(out, 0, 1), 2);
+  EXPECT_TRUE(colDataIsNull_s(static_cast<SColumnInfoData*>(taosArrayGet(out->pDataBlock, 2)), 0));
+  ASSERT_NE(scan.pVtickCarry, nullptr);
+  EXPECT_EQ(tsRow(scan.pVtickCarry, 0), 2);
+  EXPECT_EQ(intRow(scan.pVtickCarry, 0, 1), 3);
+  EXPECT_EQ(intRow(scan.pVtickCarry, 0, 2), 9);
+
+  outGuard.reset();
+  ASSERT_EQ(scanTestMergeVtickBlock(&scan, second.get(), &out), TSDB_CODE_SUCCESS);
+  ASSERT_NE(out, nullptr);
+  outGuard.reset(out);
+  ASSERT_EQ(out->info.rows, 1);
+  EXPECT_EQ(tsRow(out, 0), 2);
+  EXPECT_EQ(intRow(out, 0, 1), 4);
+  EXPECT_EQ(intRow(out, 0, 2), 10);
+  ASSERT_NE(scan.pVtickCarry, nullptr);
+  EXPECT_EQ(tsRow(scan.pVtickCarry, 0), 3);
+  EXPECT_EQ(intRow(scan.pVtickCarry, 0, 1), 5);
+  EXPECT_EQ(intRow(scan.pVtickCarry, 0, 2), 11);
+
+  outGuard.reset();
+  SSDataBlock* carry = scanTestTakeVtickCarry(&scan);
+  ASSERT_NE(carry, nullptr);
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> carryGuard(carry, blockDataDestroy);
+  EXPECT_EQ(carry->info.rows, 1);
+  EXPECT_EQ(tsRow(carry, 0), 3);
+  EXPECT_EQ(intRow(carry, 0, 1), 5);
+  EXPECT_EQ(intRow(carry, 0, 2), 11);
+
+  scan.base.cond.order = TSDB_ORDER_DESC;
+  scan.pVtickCarry = nullptr;
+  auto desc = makeBlock({1, 1}, {5, 3}, {false, false}, {0, 0}, {true, true});
+  ASSERT_EQ(scanTestMergeVtickBlock(&scan, desc.get(), &out), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(out, nullptr);
+  carry = scanTestTakeVtickCarry(&scan);
+  ASSERT_NE(carry, nullptr);
+  carryGuard.reset(carry);
+  EXPECT_EQ(intRow(carry, 0, 1), 5);
+}
+
+TEST(VirtualAlignScanTest, DescendingVtableMergeKeepsNewestPhysicalValue) {
+  SSDataBlock* raw = nullptr;
+  ASSERT_EQ(createDataBlock(&raw), TSDB_CODE_SUCCESS);
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> block(raw, blockDataDestroy);
+  SColumnInfoData value = createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(int32_t), 0);
+  ASSERT_EQ(blockDataAppendColInfo(raw, &value), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataEnsureCapacity(raw, 1), TSDB_CODE_SUCCESS);
+  auto* pValue = static_cast<SColumnInfoData*>(taosArrayGet(raw->pDataBlock, 0));
+  colDataSetNULL(pValue, 0);
+
+  int32_t first = 2;
+  int32_t older = 1;
+  int32_t ascending = 7;
+  EXPECT_EQ(virtualScanTestSetMergedSlotValue(ORDER_DESC, raw, 0, 0, reinterpret_cast<const char*>(&first)),
+            TSDB_CODE_SUCCESS);
+  EXPECT_EQ(virtualScanTestSetMergedSlotValue(ORDER_DESC, raw, 0, 0, reinterpret_cast<const char*>(&older)),
+            TSDB_CODE_SUCCESS);
+  ASSERT_FALSE(colDataIsNull_s(pValue, 0));
+  EXPECT_EQ(*(int32_t*)colDataGetData(pValue, 0), 2);
+
+  EXPECT_EQ(virtualScanTestSetMergedSlotValue(ORDER_ASC, raw, 0, 0, reinterpret_cast<const char*>(&ascending)),
+            TSDB_CODE_SUCCESS);
+  EXPECT_EQ(*(int32_t*)colDataGetData(pValue, 0), 7);
+}
+
+TEST(VirtualAlignScanTest, AscendingVtableMergeReclaimsOverwrittenVarPayload) {
+  SSDataBlock* raw = nullptr;
+  ASSERT_EQ(createDataBlock(&raw), TSDB_CODE_SUCCESS);
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> block(raw, blockDataDestroy);
+  constexpr int32_t kPayloadLen = 8192;
+  SColumnInfoData value =
+      createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, VARSTR_HEADER_SIZE + kPayloadLen, 0);
+  ASSERT_EQ(blockDataAppendColInfo(raw, &value), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataEnsureCapacity(raw, 1), TSDB_CODE_SUCCESS);
+  auto* pValue = static_cast<SColumnInfoData*>(taosArrayGet(raw->pDataBlock, 0));
+  colDataSetNULL(pValue, 0);
+
+  std::vector<char> wide(VARSTR_HEADER_SIZE + kPayloadLen, 'A');
+  varDataSetLen(wide.data(), kPayloadLen);
+  for (int32_t i = 0; i < 64; ++i) {
+    memset(varDataVal(wide.data()), 'A' + i % 26, kPayloadLen);
+    ASSERT_EQ(virtualScanTestSetMergedSlotValue(ORDER_ASC, raw, 0, 0, wide.data()), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(pValue->varmeta.length, (uint32_t)wide.size());
+  }
+  const char* stored = colDataGetData(pValue, 0);
+  ASSERT_NE(nullptr, stored);
+  EXPECT_EQ('A' + 63 % 26, varDataVal(stored)[0]);
+}
+
+TEST(VirtualAlignScanTest, MergeVtickBlockStoresEachVariableValueOnce) {
+  constexpr int32_t kTicks = 3;
+  constexpr int32_t kRowsPerTick = 4;
+  constexpr int32_t kPayloadLen = 8192;
+  constexpr int32_t kRows = kTicks * kRowsPerTick;
+  constexpr uint32_t kValueBytes = VARSTR_HEADER_SIZE + kPayloadLen;
+
+  SSDataBlock* raw = nullptr;
+  ASSERT_EQ(createDataBlock(&raw), TSDB_CODE_SUCCESS);
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> block(raw, blockDataDestroy);
+  SColumnInfoData ts = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 0);
+  SColumnInfoData value = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, kValueBytes, 1);
+  ASSERT_EQ(blockDataAppendColInfo(raw, &ts), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataAppendColInfo(raw, &value), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataEnsureCapacity(raw, kRows), TSDB_CODE_SUCCESS);
+  auto* pTs = static_cast<SColumnInfoData*>(taosArrayGet(raw->pDataBlock, 0));
+  auto* pValue = static_cast<SColumnInfoData*>(taosArrayGet(raw->pDataBlock, 1));
+  std::vector<char> wide(kValueBytes, 'A');
+  varDataSetLen(wide.data(), kPayloadLen);
+  for (int32_t row = 0; row < kRows; ++row) {
+    int64_t time = 100 + row / kRowsPerTick;
+    memset(varDataVal(wide.data()), 'A' + row, kPayloadLen);
+    ASSERT_EQ(colDataSetVal(pTs, row, reinterpret_cast<const char*>(&time), false), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(colDataSetVal(pValue, row, wide.data(), false), TSDB_CODE_SUCCESS);
+  }
+  raw->info.rows = kRows;
+
+  STableScanInfo scan{};
+  scan.virtualStableScan = true;
+  scan.srcPrecision = TSDB_TIME_PRECISION_NANO;
+  scan.outputTsPrecision = TSDB_TIME_PRECISION_MILLI;
+  scan.base.cond.order = TSDB_ORDER_ASC;
+  EXPECT_EQ(nullptr, scan.base.pdInfo.pAggSup);
+
+  SSDataBlock* out = nullptr;
+  ASSERT_EQ(scanTestMergeVtickBlock(&scan, raw, &out), TSDB_CODE_SUCCESS);
+  ASSERT_NE(nullptr, out);
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> outGuard(out, blockDataDestroy);
+  ASSERT_EQ(2, out->info.rows);
+  auto* outValue = static_cast<SColumnInfoData*>(taosArrayGet(out->pDataBlock, 1));
+  ASSERT_NE(nullptr, outValue);
+  EXPECT_EQ(2U * kValueBytes, outValue->varmeta.length);
+  EXPECT_EQ('A' + 3, varDataVal(colDataGetData(outValue, 0))[0]);
+  EXPECT_EQ('A' + 7, varDataVal(colDataGetData(outValue, 1))[0]);
+
+  SSDataBlock* carry = scanTestTakeVtickCarry(&scan);
+  ASSERT_NE(nullptr, carry);
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> carryGuard(carry, blockDataDestroy);
+  auto* carryValue = static_cast<SColumnInfoData*>(taosArrayGet(carry->pDataBlock, 1));
+  ASSERT_NE(nullptr, carryValue);
+  EXPECT_EQ(kValueBytes, carryValue->varmeta.length);
+  EXPECT_EQ('A' + 11, varDataVal(colDataGetData(carryValue, 0))[0]);
+}
+
 TEST(VirtualAlignScanTest, IntersectsOutputBoundsBeforeExpandingPrev) {
   STableScanPhysiNode scan{};
   scan.alignSourceRange = true;
@@ -6898,6 +7119,32 @@ TEST(MultiGroupJoinQualificationTest, LocalJoinQualifiesItsAncestorButNotAnUnrel
   join.multiGroupJoin = false;
   EXPECT_FALSE(isStaticMultiGroupJoinQualified(&projectOperator));
   EXPECT_FALSE(isStaticMultiGroupJoinQualified(&siblingOperator));
+
+  nodesClearList(project.node.pChildren);
+}
+
+TEST(TaskVtableRedeployTest, DetectsVtableRedeployableOperators) {
+  SProjectPhysiNode project = {};
+  project.node.type = QUERY_NODE_PHYSICAL_PLAN_PROJECT;
+  SDynQueryCtrlPhysiNode dynCtrl = {};
+  dynCtrl.node.type = QUERY_NODE_PHYSICAL_PLAN_DYN_QUERY_CTRL;
+  dynCtrl.node.pParent = &project.node;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            nodesListMakeAppend(&project.node.pChildren, reinterpret_cast<SNode *>(&dynCtrl)));
+
+  SOperatorInfo rootOperator = {};
+  rootOperator.pPhyNode = &project.node;
+  SExecTaskInfo task = {};
+  task.pRoot = &rootOperator;
+
+  dynCtrl.qType = DYN_QTYPE_VTB_AGG;
+  EXPECT_TRUE(qTaskMayNeedVtableRedeploy(&task));
+  dynCtrl.qType = DYN_QTYPE_VTB_SCAN;
+  EXPECT_TRUE(qTaskMayNeedVtableRedeploy(&task));
+  dynCtrl.qType = DYN_QTYPE_VTB_WINDOW;
+  EXPECT_FALSE(qTaskMayNeedVtableRedeploy(&task));
+  dynCtrl.qType = DYN_QTYPE_VTB_INTERVAL;
+  EXPECT_FALSE(qTaskMayNeedVtableRedeploy(&task));
 
   nodesClearList(project.node.pChildren);
 }
@@ -36010,6 +36257,63 @@ TEST(VtbColArrayCondTest, RejectsEmptyColArray) {
   taosArrayDestroy(colArray);
 }
 
+extern "C" void scanTestFinalizeVtableColArray(SExprSupp *pSup, SArray *pColArray);
+
+// Two ordinary virtual TIMESTAMP columns may reference source primary
+// timestamps on different physical tables. Each source's mapping contains an
+// implicit primary timestamp pair plus the explicit alias pair, both with the
+// same orgColId. Expression needScan must be evaluated before deduplicating
+// those physical columns, otherwise the alias vtbColId disappears and its
+// aggregate context is marked skippable.
+TEST(VtbColArrayCondTest, ComputesNeedScanBeforeDeduplicatingTimestampAliases) {
+  SColumn taCol{};
+  taCol.colId = 201;
+  SColumn tbCol{};
+  tbCol.colId = 202;
+
+  SFunctParam taParam[1] = {};
+  taParam[0].pCol = &taCol;
+  SFunctParam tbParam[1] = {};
+  tbParam[0].pCol = &tbCol;
+
+  SqlFunctionCtx ctx[2] = {};
+  ctx[0].functionId = -1;
+  ctx[0].numOfParams = 1;
+  ctx[0].param = taParam;
+  ctx[1].functionId = -1;
+  ctx[1].numOfParams = 1;
+  ctx[1].param = tbParam;
+
+  SExprSupp sup{};
+  sup.numOfExprs = 2;
+  sup.pCtx = ctx;
+
+  auto finalizeSource = [&](col_id_t sourcePrimaryColId, col_id_t aliasColId) {
+    SArray *colArray = taosArrayInit(2, sizeof(SColIdPair));
+    ASSERT_NE(nullptr, colArray);
+    SColIdPair tsPair = makeVtbColPair(PRIMARYKEY_TIMESTAMP_COL_ID, sourcePrimaryColId, TSDB_DATA_TYPE_TIMESTAMP,
+                                       static_cast<int32_t>(sizeof(int64_t)));
+    SColIdPair aliasPair = makeVtbColPair(aliasColId, sourcePrimaryColId, TSDB_DATA_TYPE_TIMESTAMP,
+                                          static_cast<int32_t>(sizeof(int64_t)));
+    ASSERT_NE(nullptr, taosArrayPush(colArray, &tsPair));
+    ASSERT_NE(nullptr, taosArrayPush(colArray, &aliasPair));
+
+    scanTestFinalizeVtableColArray(&sup, colArray);
+    ASSERT_EQ(1, taosArrayGetSize(colArray));
+    const auto *remaining = static_cast<const SColIdPair *>(taosArrayGet(colArray, 0));
+    EXPECT_EQ(sourcePrimaryColId, remaining->orgColId);
+    taosArrayDestroy(colArray);
+  };
+
+  finalizeSource(1, 201);
+  EXPECT_FALSE(ctx[0].skipDynDataCheck);
+  EXPECT_TRUE(ctx[1].skipDynDataCheck);
+
+  finalizeSource(2, 202);
+  EXPECT_TRUE(ctx[0].skipDynDataCheck);
+  EXPECT_FALSE(ctx[1].skipDynDataCheck);
+}
+
 namespace {
 
 void appendFingerprintUid(SArray* pTableList, tb_uid_t uid) {
@@ -36765,6 +37069,108 @@ TEST_F(LastScanFilterTest, NoFilterPrunedCandidateDoesNotCountRows) {
   EXPECT_EQ((std::vector<int32_t>{4}), calls_);
   EXPECT_EQ(FUNC_DATA_REQUIRED_ALL_FILTEROUT, status_);
   EXPECT_EQ(0, info_.base.readRecorder.checkRows);
+}
+
+TEST_F(LastScanFilterTest, AscendingPruneOnlySkipsCurrentBlock) {
+  useOrdinaryRetrieve(3);
+  ASSERT_NO_FATAL_FAILURE(bindAggregates(false));
+  output_->info.id.uid = 1;
+  info_.base.cond.order = TSDB_ORDER_ASC;
+  Stub result;
+  result.set(fmFuncDynDataRequired, +[](int32_t, void*, SDataBlockInfo*) {
+    return FUNC_DATA_REQUIRED_NOT_LOAD;
+  });
+  ASSERT_EQ(0, load());
+  EXPECT_EQ(nullptr, info_.pIgnoreTables);
+  EXPECT_EQ(FUNC_DATA_REQUIRED_FILTEROUT, status_);
+  EXPECT_EQ(0, info_.base.readRecorder.checkRows);
+}
+
+TEST_F(LastScanFilterTest, AscendingFirstPruneCanIgnoreRemainingTableBlocks) {
+  useOrdinaryRetrieve(3);
+  ASSERT_NO_FATAL_FAILURE(bindAggregates(false));
+  output_->info.id.uid = 1;
+  info_.base.cond.order = TSDB_ORDER_ASC;
+  Stub result;
+  result.set(fmFuncDynDataRequired, +[](int32_t, void*, SDataBlockInfo*) {
+    return FUNC_DATA_REQUIRED_NOT_LOAD;
+  });
+
+  for (const char* name : {"first", "_first_partial"}) {
+    SCOPED_TRACE(name);
+    taosHashCleanup(info_.pIgnoreTables);
+    info_.pIgnoreTables = nullptr;
+    info_.base.readRecorder.checkRows = 0;
+    status_ = 0;
+    contexts_[0].functionId = fmGetFuncId(name);
+    ASSERT_EQ(0, load());
+    ASSERT_NE(nullptr, info_.pIgnoreTables);
+    EXPECT_EQ(1, taosHashGetSize(info_.pIgnoreTables));
+    EXPECT_EQ(FUNC_DATA_REQUIRED_ALL_FILTEROUT, status_);
+    EXPECT_EQ(0, info_.base.readRecorder.checkRows);
+  }
+}
+
+TEST_F(LastScanFilterTest, AscendingFirstWithLastDoesNotIgnoreTable) {
+  useOrdinaryRetrieve(3);
+  ASSERT_NO_FATAL_FAILURE(bindAggregates(true));
+  contexts_[0].functionId = fmGetFuncId("first");
+  contexts_[1].functionId = fmGetFuncId("last");
+  output_->info.id.uid = 1;
+  info_.base.cond.order = TSDB_ORDER_ASC;
+  Stub result;
+  result.set(fmFuncDynDataRequired, +[](int32_t, void*, SDataBlockInfo*) {
+    return FUNC_DATA_REQUIRED_NOT_LOAD;
+  });
+  ASSERT_EQ(0, load());
+  EXPECT_EQ(nullptr, info_.pIgnoreTables);
+  EXPECT_EQ(FUNC_DATA_REQUIRED_FILTEROUT, status_);
+  EXPECT_EQ(0, info_.base.readRecorder.checkRows);
+}
+
+TEST_F(LastScanFilterTest, DescendingPruneCanIgnoreRemainingTableBlocks) {
+  useOrdinaryRetrieve(3);
+  ASSERT_NO_FATAL_FAILURE(bindAggregates(false));
+  output_->info.id.uid = 1;
+  info_.base.cond.order = TSDB_ORDER_DESC;
+  Stub result;
+  result.set(fmFuncDynDataRequired, +[](int32_t, void*, SDataBlockInfo*) {
+    return FUNC_DATA_REQUIRED_NOT_LOAD;
+  });
+  ASSERT_EQ(0, load());
+  ASSERT_NE(nullptr, info_.pIgnoreTables);
+  EXPECT_EQ(1, taosHashGetSize(info_.pIgnoreTables));
+  EXPECT_EQ(FUNC_DATA_REQUIRED_ALL_FILTEROUT, status_);
+  EXPECT_EQ(0, info_.base.readRecorder.checkRows);
+}
+
+TEST_F(LastScanFilterTest, DescendingFirstWithLastDoesNotIgnoreRemainingTableBlocks) {
+  useOrdinaryRetrieve(3);
+  ASSERT_NO_FATAL_FAILURE(bindAggregates(true));
+  output_->info.id.uid = 1;
+  info_.base.cond.order = TSDB_ORDER_DESC;
+  Stub result;
+  result.set(fmFuncDynDataRequired, +[](int32_t, void*, SDataBlockInfo*) {
+    return FUNC_DATA_REQUIRED_NOT_LOAD;
+  });
+
+  for (bool skipLast : {false, true}) {
+    for (const char* name : {"first", "_first_partial"}) {
+      SCOPED_TRACE(name);
+      SCOPED_TRACE(skipLast);
+      taosHashCleanup(info_.pIgnoreTables);
+      info_.pIgnoreTables = nullptr;
+      info_.base.readRecorder.checkRows = 0;
+      status_ = 0;
+      contexts_[0].functionId = fmGetFuncId(name);
+      contexts_[1].functionId = fmGetFuncId("last");
+      contexts_[1].skipDynDataCheck = skipLast;
+      ASSERT_EQ(0, load());
+      EXPECT_EQ(nullptr, info_.pIgnoreTables);
+      EXPECT_EQ(FUNC_DATA_REQUIRED_FILTEROUT, status_);
+      EXPECT_EQ(0, info_.base.readRecorder.checkRows);
+    }
+  }
 }
 
 TEST_F(LastScanFilterTest, NoFilterRetrieveErrorDoesNotCountCandidate) {
