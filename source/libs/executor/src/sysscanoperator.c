@@ -169,6 +169,7 @@ typedef struct SSysTableScanInfo {
   STableListInfo* pSubTableListInfo;
   SArray*         pVtbRefReqs;   // SArray<SSysTableScanVtbRefReq> used by layered vc-cols lookup
   int32_t         vtbRefReqIdx;  // next request index in pVtbRefReqs
+  bool            lazyVcColsBuffers;
 
   // vc_cols full-scan result cache (stream virtual-table readers): the produced
   // blocks are deep-copied into pVcColsAccum and committed to the shared reader
@@ -1639,6 +1640,7 @@ static SSDataBlock* doOptimizeTableNameFilter(SOperatorInfo* pOperator, SSDataBl
   (void)needReturn;  // the block starts empty on the single-name path
 
   if (code != TSDB_CODE_SUCCESS) {
+    sysReleaseAccumBlock(pInfo, dataBlock);
     pInfo->loadInfo.totalRows = 0;
     qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(code));
     pTaskInfo->code = code;
@@ -2109,6 +2111,16 @@ static void sysTableScanDiscardVcColsAccum(SSysTableScanInfo* pInfo) {
   pInfo->vcColsAccumBytes = 0;
 }
 
+static void sysTableScanAbortVcCols(SSysTableScanInfo* pInfo) {
+  // A stream Reader can retain the failed executor task. Release the meta lock before returning.
+  if (pInfo->pCur != NULL) {
+    pInfo->pAPI->metaFn.closeTableMetaCursor(pInfo->pCur);
+    pInfo->pCur = NULL;
+  }
+  pInfo->vcColsAccumFailed = true;
+  sysTableScanDiscardVcColsAccum(pInfo);
+}
+
 // Generation used to validate a cached vc_cols scan. Prefer the per virtual
 // super table generation: a change to another super table living in the same
 // vnode must not invalidate this super table's cached blocks. Storage layers
@@ -2385,6 +2397,19 @@ static void sysTableScanUserVcColsCommitCache(SSysTableScanInfo* pInfo, SExecTas
   stStreamVcColsCacheUnref(pVcColsCache);
 }
 
+static int32_t ensureVcColsInputCapacity(SOperatorInfo* pOperator, SSDataBlock* pBlock, uint32_t usedRows,
+                                       uint32_t additionalRows) {
+  const SSysTableScanInfo* pInfo = pOperator->info;
+  uint32_t rows = usedRows + additionalRows;
+  if (pInfo->lazyVcColsBuffers && rows > pBlock->info.capacity) {
+    // The fill helpers count rows separately. Preserve their payload and offsets on growth.
+    pBlock->info.rows = usedRows;
+    uint32_t grown = TMIN(pOperator->resultInfo.capacity, TMAX(16, 2 * (int64_t)pBlock->info.capacity));
+    rows = TMAX(rows, grown);
+  }
+  return blockDataEnsureCapacity(pBlock, rows);
+}
+
 static SSDataBlock* sysTableScanUserVcCols(SOperatorInfo* pOperator) {
   int32_t            code = TSDB_CODE_SUCCESS;
   int32_t            lino = 0;
@@ -2424,8 +2449,10 @@ static SSDataBlock* sysTableScanUserVcCols(SOperatorInfo* pOperator) {
   pDataBlock = buildInfoSchemaTableMetaBlock(TSDB_INS_TABLE_VC_COLS);
   QUERY_CHECK_NULL(pDataBlock, code, lino, _end, terrno);
 
-  code = blockDataEnsureCapacity(pDataBlock, pOperator->resultInfo.capacity);
-  QUERY_CHECK_CODE(code, lino, _end);
+  if (!pInfo->lazyVcColsBuffers) {
+    code = blockDataEnsureCapacity(pDataBlock, pOperator->resultInfo.capacity);
+    QUERY_CHECK_CODE(code, lino, _end);
+  }
 
   SSystemTableScanPhysiNode* pScanNode = (SSystemTableScanPhysiNode*)pOperator->pPhyNode;
   // An empty child list only proves emptiness for a batch virtual-stable scan.
@@ -2458,6 +2485,9 @@ static SSDataBlock* sysTableScanUserVcCols(SOperatorInfo* pOperator) {
 
   if (pInfo->pCur == NULL) {
     pInfo->pCur = pAPI->metaFn.openTableMetaCursor(pInfo->readHandle.vnode);
+    if (pInfo->lazyVcColsBuffers) {
+      QUERY_CHECK_NULL(pInfo->pCur, code, lino, _end, terrno);
+    }
     if (pInfo->pCur) {
       pInfo->pCur->txnId = pInfo->readHandle.txnId;
       // Only virtual tables are materialized into ins_virtual_child_columns;
@@ -2549,7 +2579,7 @@ static SSDataBlock* sysTableScanUserVcCols(SOperatorInfo* pOperator) {
         break;
       }
     }
-    code = blockDataEnsureCapacity(pDataBlock, numOfRows + nCols);
+    code = ensureVcColsInputCapacity(pOperator, pDataBlock, numOfRows, nCols);
     QUERY_CHECK_CODE(code, lino, _end);
     // if pInfo->pRes->info.rows == 0, also need to add the meta to pDataBlock
     code = sysTableUserColsFillOneVirtualTableCols(pInfo, dbname, &numOfRows, pDataBlock, tableName, stableName,
@@ -2573,15 +2603,9 @@ static SSDataBlock* sysTableScanUserVcCols(SOperatorInfo* pOperator) {
       pInfo->pCur = NULL;
       setOperatorCompleted(pOperator);
     } else {
-      // Real cursor error (meta lookup/decode/alloc failure): the scan is
-      // truncated, so discard the partial accumulator and never cache it. Close
-      // the cursor and unwind through the error path below.
-      pInfo->vcColsAccumFailed = true;
-      sysTableScanDiscardVcColsAccum(pInfo);
-      pAPI->metaFn.closeTableMetaCursor(pInfo->pCur);
-      pInfo->pCur = NULL;
       code = ret;
       lino = __LINE__;
+      goto _end;
     }
   }
 
@@ -2595,10 +2619,7 @@ static SSDataBlock* sysTableScanUserVcCols(SOperatorInfo* pOperator) {
 
 _end:
   if (code != TSDB_CODE_SUCCESS) {
-    if (pInfo->pCur != NULL) {
-      pAPI->metaFn.closeTableMetaCursor(pInfo->pCur);
-      pInfo->pCur = NULL;
-    }
+    sysTableScanAbortVcCols(pInfo);
     blockDataDestroy(pDataBlock);
     qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
     pTaskInfo->code = code;
@@ -3812,11 +3833,7 @@ static int32_t relocateAndFilterSysTagsScanResultRet(SSysTableScanInfo* pInfo, i
   int32_t lino = 0;
   // Stream virtual-column scans size the projected block only when rows are ready.
   code = blockDataEnsureCapacity(pInfo->pRes, numOfRows);
-  if (code != TSDB_CODE_SUCCESS) {
-    blockDataDestroy(dataBlock);
-    lino = __LINE__;
-    goto _end;
-  }
+  QUERY_CHECK_CODE(code, lino, _end);
   dataBlock->info.rows = numOfRows;
   pInfo->pRes->info.rows = numOfRows;
 
@@ -3839,6 +3856,10 @@ void relocateAndFilterSysTagsScanResult(SSysTableScanInfo* pInfo, int32_t numOfR
                                         SFilterInfo* pFilterInfo, SExecTaskInfo* pTaskInfo) {
   int32_t code = relocateAndFilterSysTagsScanResultRet(pInfo, numOfRows, dataBlock, pFilterInfo);
   if (code != TSDB_CODE_SUCCESS) {
+    if (pInfo->lazyVcColsBuffers) {
+      sysTableScanAbortVcCols(pInfo);
+    }
+    sysReleaseAccumBlock(pInfo, dataBlock);
     pTaskInfo->code = code;
     T_LONG_JMP(pTaskInfo->env, code);
   }
@@ -11409,6 +11430,10 @@ int32_t createSysTableScanOperatorInfo(void* readHandle, SSystemTableScanPhysiNo
                    strncasecmp(name, TSDB_INS_TABLE_FILESETS, TSDB_TABLE_FNAME_LEN) == 0 ||
                    strncasecmp(name, TSDB_INS_TABLE_TABLE_FIXED_DISTRIBUTED, TSDB_TABLE_FNAME_LEN) == 0 ||
                    strncasecmp(name, TSDB_INS_TABLE_VIRTUAL_TABLES_REFERENCING, TSDB_TABLE_FNAME_LEN) == 0;
+  const SReadHandle* reader = readHandle;
+  pInfo->lazyVcColsBuffers = pTaskInfo->execModel == OPTR_EXEC_MODEL_STREAM && reader->streamRtInfo != NULL &&
+                            reader->vnode != NULL && reader->mnd == NULL &&
+                            strncasecmp(name, TSDB_INS_TABLE_VC_COLS, TSDB_TABLE_FNAME_LEN) == 0;
   if (localScan) {
     code = blockDataEnsureCapacity(pInfo->pRes, pOperator->resultInfo.capacity);
     QUERY_CHECK_CODE(code, lino, _error);

@@ -18892,9 +18892,58 @@ static bool vstableWindowSortMayBeOptimized(SLogicNode* pNode, void* pCtx) {
   return true;
 }
 
+static bool vstableStreamWindowUseMergeOrder(const SPlanStreamContext* pStream, SWindowLogicNode* pWindow) {
+  if (!pStream->isCalc || pStream->enableMultiGroupCalc || pStream->triggerWinType != QUERY_NODE_STATE_WINDOW ||
+      LIST_LENGTH(pStream->pTriggerPartitionList) != 1 || pWindow->winType != WINDOW_TYPE_EXTERNAL ||
+      pWindow->extWinInputMode != EXT_WIN_INPUT_WINDOW_BOUND || pWindow->pSubquery != NULL ||
+      pWindow->calcWithPartition || pWindow->needGroupSort || pWindow->pTspk == NULL ||
+      nodeType(pWindow->pTspk) != QUERY_NODE_COLUMN ||
+      ((const SColumnNode*)pWindow->pTspk)->colId != PRIMARYKEY_TIMESTAMP_COL_ID) {
+    return false;
+  }
+
+  const SNode* pPartition = nodesListGetNode(pStream->pTriggerPartitionList, 0);
+  if (pPartition == NULL ||
+      !((nodeType(pPartition) == QUERY_NODE_FUNCTION &&
+         ((const SFunctionNode*)pPartition)->funcType == FUNCTION_TYPE_TBNAME) ||
+        (nodeType(pPartition) == QUERY_NODE_COLUMN &&
+         ((const SColumnNode*)pPartition)->colType == COLUMN_TYPE_TBNAME))) {
+    return false;
+  }
+
+  // The caller matched a window on top of a virtual-table dynamic scan.
+  SDynQueryCtrlLogicNode* pDyn = (SDynQueryCtrlLogicNode*)nodesListGetNode(pWindow->node.pChildren, 0);
+  SNode* pChild = nodesListGetNode(pDyn->node.pChildren, 0);
+  if (!pDyn->dynTbname || pDyn->vtbScan.batchProcessChild || pDyn->vtbScan.hasPartition || pChild == NULL ||
+      nodeType(pChild) != QUERY_NODE_LOGIC_PLAN_VIRTUAL_TABLE_SCAN) {
+    return false;
+  }
+
+  SVirtualScanLogicNode* pScan = (SVirtualScanLogicNode*)pChild;
+  if (pScan->pAlignCols != NULL || pScan->pDeferredSourceScans != NULL || !sortPriKeyOptCanOrderVirtualScan(pScan) ||
+      !setVirtualScanOrder(pScan, ORDER_ASC)) {
+    return false;
+  }
+
+  // %%tbname binds one virtual child per calculation. VirtualScan merges its
+  // per-source sorted streams across vgroups before returning that child's rows.
+  pScan->node.resultDataOrder = DATA_ORDER_LEVEL_GLOBAL;
+  pDyn->node.inputTsOrder = ORDER_ASC;
+  pDyn->node.outputTsOrder = ORDER_ASC;
+  pDyn->node.resultDataOrder = DATA_ORDER_LEVEL_GLOBAL;
+  pWindow->node.inputTsOrder = ORDER_ASC;
+  return true;
+}
+
 static int32_t vstableWindowSortOptimize(SOptimizeContext* pCxt, SLogicSubplan* pLogicSubplan) {
   SWindowLogicNode* pWindow = (SWindowLogicNode*)optFindPossibleNode(pLogicSubplan->pNode, vstableWindowSortMayBeOptimized, NULL);
   if (NULL == pWindow) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (vstableStreamWindowUseMergeOrder(&pCxt->pPlanCxt->streamCxt, pWindow)) {
+    OPTIMIZE_FLAG_SET_MASK(pWindow->node.optimizedFlag, OPTIMIZE_FLAG_VTB_WINDOW);
+    pCxt->optimized = true;
     return TSDB_CODE_SUCCESS;
   }
 
