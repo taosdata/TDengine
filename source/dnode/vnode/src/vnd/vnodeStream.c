@@ -8310,6 +8310,10 @@ static int32_t vnodeProcessStreamVTableInfoReq(SVnode* pVnode, SRpcMsg* pMsg, SS
     registrationCount = taosArrayGetSize(sStreamReaderInfo->tableList.pTableList);
     taosRUnLockLatch(&sStreamReaderInfo->lock);
   }
+  int64_t shareSuid = 0, shareGen = 0, shareFloor = 0;
+  int64_t (*shareGetRegGen)(void *, int64_t) = NULL;
+  streamVtResolveSampleGen(pVnode, sStreamReaderInfo, &shareSuid, &shareGen, &shareFloor, &shareGetRegGen);
+
   SArray *uidList = fullScan ? NULL : req->virTableInfoReq.uids;
   STREAM_CHECK_RET_GOTO(streamResolveVTableGroupRefs(pVnode, sStreamReaderInfo, req->virTableInfoReq.ver, uidList, cids,
                                                      tagCids, &uid2Result));
@@ -8331,6 +8335,11 @@ static int32_t vnodeProcessStreamVTableInfoReq(SVnode* pVnode, SRpcMsg* pMsg, SS
 
   ST_TASK_DLOG("vgId:%d %s end, size:%"PRIzu, TD_VID(pVnode), __func__, taosArrayGetSize(vTableInfo.infos));
   STREAM_CHECK_RET_GOTO(buildVTableInfoRsp(&vTableInfo, &buf, &size));
+
+  // Intern resolved colMap/tagMap payloads into the vnode sharing registry
+  // after releasing META_READER_LOCK and before acquiring vtbCache->lock.
+  streamVtResolveShareUidMap(pVnode, sStreamReaderInfo, shareSuid, shareGen, shareFloor, shareGetRegGen, cids, tagCids,
+                             uid2Result);
 
   STREAM_CHECK_RET_GOTO(streamCacheCommitResolved(sStreamReaderInfo, registrationCount, cids, tagCids, &uid2Result));
 

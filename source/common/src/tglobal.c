@@ -502,6 +502,13 @@ int64_t tsStreamVcColsCacheSize = 2LL * 1024 * 1024 * 1024;
 // entirely (serve and commit both fall back to a full scan).
 bool    tsStreamVcColsCache = true;
 
+// Master switch of vnode-level sharing for resolved vtable colMap/tagMap entries
+// across stream trigger readers. Default false keeps per-reader private copies.
+bool    tsStreamVtResolveShare = true;
+// Upper bound (bytes) of the shared vtable resolve payload cache across the whole
+// dnode. 0 disables sharing.
+int64_t tsStreamVtResolveShareSize = 512LL * 1024 * 1024;
+
 int32_t tsBypassFlag = 0;
 
 
@@ -1057,6 +1064,10 @@ static int32_t taosAddSystemCfg(SConfig *pCfg) {
   TAOS_CHECK_RETURN(cfgAddBool(pCfg, "streamVcColsCache", tsStreamVcColsCache, CFG_SCOPE_SERVER,
                                CFG_DYN_ENT_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt64(pCfg, "streamVcColsCacheSize", tsStreamVcColsCacheSize, 0, INT64_MAX,
+                                CFG_SCOPE_SERVER, CFG_DYN_ENT_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
+  TAOS_CHECK_RETURN(cfgAddBool(pCfg, "streamVtResolveShare", tsStreamVtResolveShare, CFG_SCOPE_SERVER,
+                               CFG_DYN_ENT_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
+  TAOS_CHECK_RETURN(cfgAddInt64(pCfg, "streamVtResolveShareSize", tsStreamVtResolveShareSize, 0, INT64_MAX,
                                 CFG_SCOPE_SERVER, CFG_DYN_ENT_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
 
   TAOS_CHECK_RETURN(cfgAddInt64(pCfg, "openMax", tsOpenMax, 0, INT64_MAX, CFG_SCOPE_BOTH, CFG_DYN_NONE,
@@ -2394,6 +2405,12 @@ static int32_t taosSetServerCfg(SConfig *pCfg) {
 
   TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "streamVcColsCacheSize");
   tsStreamVcColsCacheSize = pItem->i64;
+
+  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "streamVtResolveShare");
+  tsStreamVtResolveShare = pItem->bval;
+
+  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "streamVtResolveShareSize");
+  tsStreamVtResolveShareSize = pItem->i64;
 
   TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "slowLogExceptDb");
   TAOS_CHECK_RETURN(taosCheckCfgStrValueLen(pItem->name, pItem->str, TSDB_DB_NAME_LEN));
@@ -3851,6 +3868,8 @@ static int32_t taosCfgDynamicOptionsForServer(SConfig *pCfg, const char *name) {
                                          {"metaEntryCacheSize", &tsMetaEntryCacheSize},
                                          {"streamVcColsCache", &tsStreamVcColsCache},
                                          {"streamVcColsCacheSize", &tsStreamVcColsCacheSize},
+                                         {"streamVtResolveShare", &tsStreamVtResolveShare},
+                                         {"streamVtResolveShareSize", &tsStreamVtResolveShareSize},
                                          {"mqRebalanceInterval", &tsMqRebalanceInterval},
                                          {"numOfLogLines", &tsNumOfLogLines},
                                          {"queryRspPolicy", &tsQueryRspPolicy},
