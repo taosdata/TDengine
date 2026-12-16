@@ -23661,6 +23661,13 @@ static bool fqExprIsPushable(SNode* pExpr, SScanLogicNode* pScan, const SExtSour
     case QUERY_NODE_FUNCTION: {
       SFunctionNode* pFunc = (SFunctionNode*)pExpr;
       int32_t dialect = pCap ? pCap->dialect : -1;
+      // The capability bitmap cannot distinguish argument counts. Preserve
+      // unary ATAN pushdown while keeping its binary form local, since remote
+      // dialects differ in support for two-argument ATAN.
+      if (pFunc->funcType == FUNCTION_TYPE_ATAN && LIST_LENGTH(pFunc->pParameterList) == 2) {
+        planDebug("FQ-push: two-argument atan remains local for dialect %d", dialect);
+        return false;
+      }
       if (fqShouldKeepAnalyzeInfluxScalarAggLocal(pFunc, dialect, pPlanCxt)) {
         planDebug("FQ-push: func=%s funcId=%d dialect=%d keep local - explain analyze keeps aggregate with scalar subquery local",
                   pFunc->functionName, pFunc->funcId, dialect);
