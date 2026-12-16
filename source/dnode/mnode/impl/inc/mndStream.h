@@ -647,9 +647,14 @@ void    mndStreamLifecycleTransStopped(SMnode* pMnode, void* param, int32_t para
 // pending_drop to the owning txn only; other connections see the real runtime status.
 int32_t mstSetStreamAttrResBlock(SMnode *pMnode, SStreamObj *pStream, SSDataBlock *pBlock, int32_t numOfRows,
                                  int64_t viewerTxnId);
+int32_t mstSetStreamAttrResBlockEx(SMnode *pMnode, SStreamObj *pStream, SSDataBlock *pBlock, int32_t numOfRows,
+                                   int64_t viewerTxnId, SShowObj *pShow);
 int32_t mstGetNumOfStreamTasks(SStmStatus* pStatus);
 int32_t mstSetStreamTasksResBlock(SStreamObj* pStream, SSDataBlock* pBlock, int32_t* numOfRows, int32_t rowsCapacity);
-int32_t mstSetStreamRecalculatesResBlock(SStreamObj* pStream, SSDataBlock* pBlock, int32_t* numOfRows, int32_t rowsCapacity);
+int32_t mstSetStreamTasksResBlockEx(SStreamObj* pStream, SSDataBlock* pBlock, int32_t* numOfRows,
+                                    int32_t rowsCapacity, const SShowObj* pShow);
+int32_t mstSetStreamRecalculatesResBlock(SStreamObj* pStream, SSDataBlock* pBlock, int32_t* numOfRows,
+                                         int32_t rowsCapacity, const SShowObj* pShow);
 /**
  * Build a stream metrics view from the current task topology.
  *

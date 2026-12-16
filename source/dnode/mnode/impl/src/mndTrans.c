@@ -156,6 +156,7 @@ static int32_t mndProcessKillTransReq(SRpcMsg *pReq);
 static int32_t mndRetrieveTrans(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows);
 static void    mndCancelGetNextTrans(SMnode *pMnode, void *pIter);
 static int32_t mndRetrieveTransDetail(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows);
+static void    mndCancelGetNextTransDetail(SMnode *pMnode, void *pIter);
 static int32_t tsMaxTransId = 0;
 
 int32_t mndInitTrans(SMnode *pMnode) {
@@ -175,6 +176,7 @@ int32_t mndInitTrans(SMnode *pMnode) {
   mndAddShowRetrieveHandle(pMnode, TSDB_MGMT_TABLE_TRANS, mndRetrieveTrans);
   mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_TRANS, mndCancelGetNextTrans);
   mndAddShowRetrieveHandle(pMnode, TSDB_MGMT_TABLE_TRANSACTION_DETAIL, mndRetrieveTransDetail);
+  mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_TRANSACTION_DETAIL, mndCancelGetNextTransDetail);
   return sdbSetTable(pMnode->pSdb, table);
 }
 
@@ -3384,7 +3386,15 @@ static void mndTransLogAction(STrans *pTrans) {
   }
 }
 
-static int32_t mndRetrieveTxns(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows, int32_t startRow) {
+typedef struct {
+  void *pTransIter;  // SDB_TRANS cursor, occupied by the trans segment
+  void *pTxnIter;    // SDB_TXN cursor, occupied by the user-transaction tail
+  bool  transDone;   // true once the SDB_TRANS segment has been fully consumed
+  bool  txnDone;     // true once the SDB_TXN tail has been fully consumed
+} STransShowIter;
+
+static int32_t mndRetrieveTxns(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows, int32_t startRow,
+                               STransShowIter *pIter) {
   SMnode  *pMnode = pReq->info.node;
   SSdb    *pSdb = pMnode->pSdb;
   int32_t  numOfRows = startRow;
@@ -3395,14 +3405,16 @@ static int32_t mndRetrieveTxns(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlo
   char     buf[128] = {0};
   char    *pBuf = &buf[0];
 
-  // Use a local iterator instead of pShow->pIter to avoid cross-SDB-type
-  // contamination  -  mndRetrieveTrans() already occupies pShow->pIter for SDB_TRANS.
-  // TXN entries are typically few, so full iteration without paging is acceptable.
-  void *pTxnIter = NULL;
-
+  // The user-transaction tail keeps its own cursor in the show iterator so it
+  // resumes across pages instead of restarting from NULL on every page.
   while (numOfRows < startRow + rows) {
-    pTxnIter = sdbFetch(pSdb, SDB_TXN, pTxnIter, (void **)&pObj);
-    if (pTxnIter == NULL) break;
+    if (pIter->txnDone) break;
+
+    pIter->pTxnIter = sdbFetch(pSdb, SDB_TXN, pIter->pTxnIter, (void **)&pObj);
+    if (pIter->pTxnIter == NULL) {
+      pIter->txnDone = true;
+      break;
+    }
 
     cols = 0;
 
@@ -3439,16 +3451,32 @@ static int32_t mndRetrieveTxns(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlo
   }
 
 _exit:
-  if(pTxnIter) {
-    sdbCancelFetch(pSdb, pTxnIter);
-    pTxnIter = NULL;
-  }
   if (code != 0) {
+    if (pIter->pTxnIter != NULL) {
+      sdbCancelFetch(pSdb, pIter->pTxnIter);
+      pIter->pTxnIter = NULL;
+    }
     mError("failed to retrieve txns at line:%d, since %s", lino, tstrerror(code));
     return code;
   }
   return numOfRows - startRow;
 }
+
+/* Error path helper for mndRetrieveTrans: pShow->pIter is the STransShowIter
+ * cursor, not a plain sdb iterator, so the shared RETRIEVE_CHECK_GOTO macro
+ * cannot be used here. The free handle cleans up the cursor when the show is
+ * destroyed after an error return. */
+#define TRANS_RETRIEVE_CHECK_GOTO(CMD, pObj, LINO, LABEL) \
+  do {                                                    \
+    code = (CMD);                                         \
+    if (code != TSDB_CODE_SUCCESS) {                      \
+      if (LINO) {                                         \
+        *((int32_t *)(LINO)) = __LINE__;                  \
+      }                                                   \
+      if (pObj) sdbRelease(pSdb, (pObj));                 \
+      goto LABEL;                                         \
+    }                                                     \
+  } while (0)
 
 static int32_t mndRetrieveTrans(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows) {
   SMnode *pMnode = pReq->info.node;
@@ -3459,85 +3487,104 @@ static int32_t mndRetrieveTrans(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBl
   int32_t code = 0;
   int32_t lino = 0;
   char     buf[128] = {0};
+  // last_action_info: transSchema position of the expensive formatted column.
+  bool     needLastActionInfo = mndShowColRequested(pShow, 9);
+
+  STransShowIter *pIter = (STransShowIter *)pShow->pIter;
+  if (pIter == NULL) {
+    pIter = taosMemoryCalloc(1, sizeof(STransShowIter));
+    if (pIter == NULL) return TSDB_CODE_OUT_OF_MEMORY;
+    pShow->pIter = pIter;
+  }
 
   while (numOfRows < rows) {
-    pShow->pIter = sdbFetch(pSdb, SDB_TRANS, pShow->pIter, (void **)&pTrans);
-    if (pShow->pIter == NULL) break;
+    if (pIter->transDone) break;
+
+    pIter->pTransIter = sdbFetch(pSdb, SDB_TRANS, pIter->pTransIter, (void **)&pTrans);
+    if (pIter->pTransIter == NULL) {
+      pIter->transDone = true;
+      break;
+    }
 
     cols = 0;
 
     SColumnInfoData *pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
     int64_t          transId = (int64_t)pTrans->id;
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&transId, false), pTrans, &lino, _OVER);
+    TRANS_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&transId, false), pTrans, &lino, _OVER);
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&pTrans->createdTime, false), pTrans, &lino,
+    TRANS_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&pTrans->createdTime, false), pTrans, &lino,
                         _OVER);
 
     char stage[TSDB_TRANS_STAGE_LEN + VARSTR_HEADER_SIZE] = {0};
     STR_WITH_MAXSIZE_TO_VARSTR(stage, mndTransStr(pTrans->stage), pShow->pMeta->pSchemas[cols].bytes);
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)stage, false), pTrans, &lino, _OVER);
+    TRANS_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)stage, false), pTrans, &lino, _OVER);
 
     char opername[TSDB_USER_LEN + VARSTR_HEADER_SIZE] = {0};
     STR_WITH_MAXSIZE_TO_VARSTR(opername, pTrans->opername, pShow->pMeta->pSchemas[cols].bytes);
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)opername, false), pTrans, &lino, _OVER);
+    TRANS_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)opername, false), pTrans, &lino, _OVER);
 
     char dbname[TSDB_DB_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
     STR_WITH_MAXSIZE_TO_VARSTR(dbname, mndGetDbStr(pTrans->dbname), pShow->pMeta->pSchemas[cols].bytes);
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)dbname, false), pTrans, &lino, _OVER);
+    TRANS_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)dbname, false), pTrans, &lino, _OVER);
 
     char stbname[TSDB_TABLE_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
     STR_WITH_MAXSIZE_TO_VARSTR(stbname, mndGetDbStr(pTrans->stbname), pShow->pMeta->pSchemas[cols].bytes);
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)stbname, false), pTrans, &lino, _OVER);
+    TRANS_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)stbname, false), pTrans, &lino, _OVER);
 
     const char *killableStr = pTrans->ableToBeKilled ? "yes" : "no";
     char        killableVstr[10 + VARSTR_HEADER_SIZE] = {0};
     STR_WITH_MAXSIZE_TO_VARSTR(killableVstr, killableStr, 10 + VARSTR_HEADER_SIZE);
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)killableVstr, false), pTrans, &lino, _OVER);
+    TRANS_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)killableVstr, false), pTrans, &lino, _OVER);
 
     /*
     const char *killModeStr = pTrans->killMode == TRN_KILL_MODE_SKIP ? "skip" : "interrupt";
     char        killModeVstr[10 + VARSTR_HEADER_SIZE] = {0};
     STR_WITH_MAXSIZE_TO_VARSTR(killModeVstr, killModeStr, 24);
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)killModeVstr, false), pTrans, &lino, _OVER);
+    TRANS_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)killModeVstr, false), pTrans, &lino, _OVER);
     */
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&pTrans->failedTimes, false), pTrans, &lino,
+    TRANS_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&pTrans->failedTimes, false), pTrans, &lino,
                         _OVER);
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&pTrans->lastExecTime, false), pTrans, &lino,
+    TRANS_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&pTrans->lastExecTime, false), pTrans, &lino,
                         _OVER);
 
-    char    lastInfo[TSDB_TRANS_ERROR_LEN + VARSTR_HEADER_SIZE] = {0};
-    char    detail[TSDB_TRANS_ERROR_LEN + 1] = {0};
-    int32_t len = snprintf(detail, sizeof(detail), "action:%d code:0x%x(%s) ", pTrans->lastAction,
-                           pTrans->lastErrorNo & 0xFFFF, tstrerror(pTrans->lastErrorNo));
-    SEpSet  epset = pTrans->lastEpset;
-    if (epset.numOfEps > 0) {
-      len += snprintf(detail + len, sizeof(detail) - len, "msgType:%s numOfEps:%d inUse:%d ",
-                      TMSG_INFO(pTrans->lastMsgType), epset.numOfEps, epset.inUse);
-      for (int32_t i = 0; i < pTrans->lastEpset.numOfEps; ++i) {
-        len += snprintf(detail + len, sizeof(detail) - len, "ep:%d-%s:%u ", i, epset.eps[i].fqdn, epset.eps[i].port);
+    int32_t lastInfoIdx = cols;
+    pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+    if (needLastActionInfo) {
+      char    lastInfo[TSDB_TRANS_ERROR_LEN + VARSTR_HEADER_SIZE] = {0};
+      char    detail[TSDB_TRANS_ERROR_LEN + 1] = {0};
+      int32_t len = snprintf(detail, sizeof(detail), "action:%d code:0x%x(%s) ", pTrans->lastAction,
+                             pTrans->lastErrorNo & 0xFFFF, tstrerror(pTrans->lastErrorNo));
+      SEpSet  epset = pTrans->lastEpset;
+      if (epset.numOfEps > 0) {
+        len += snprintf(detail + len, sizeof(detail) - len, "msgType:%s numOfEps:%d inUse:%d ",
+                        TMSG_INFO(pTrans->lastMsgType), epset.numOfEps, epset.inUse);
+        for (int32_t i = 0; i < pTrans->lastEpset.numOfEps; ++i) {
+          len += snprintf(detail + len, sizeof(detail) - len, "ep:%d-%s:%u ", i, epset.eps[i].fqdn, epset.eps[i].port);
+        }
       }
+      STR_WITH_MAXSIZE_TO_VARSTR(lastInfo, detail, pShow->pMeta->pSchemas[lastInfoIdx].bytes);
+      TRANS_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)lastInfo, false), pTrans, &lino, _OVER);
+    } else {
+      colDataSetNULL(pColInfo, numOfRows);
     }
-    STR_WITH_MAXSIZE_TO_VARSTR(lastInfo, detail, pShow->pMeta->pSchemas[cols].bytes);
-    pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)lastInfo, false), pTrans, &lino, _OVER);
 
     mndTransLogAction(pTrans);
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols);
     if (pColInfo) {
       STR_WITH_MAXSIZE_TO_VARSTR(buf, "sys", pShow->pMeta->pSchemas[cols].bytes);
-      RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)buf, false), pTrans, &lino, _OVER);
+      TRANS_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)buf, false), pTrans, &lino, _OVER);
     }
     cols++;
 
@@ -3545,12 +3592,20 @@ static int32_t mndRetrieveTrans(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBl
     sdbRelease(pSdb, pTrans);
   }
 
-  int32_t ret = mndRetrieveTxns(pReq, pShow, pBlock, rows - numOfRows, numOfRows);
-  if(ret < 0) {
+  int32_t ret = mndRetrieveTxns(pReq, pShow, pBlock, rows - numOfRows, numOfRows, pIter);
+  if (ret < 0) {
     code = ret;
     goto _OVER;
   }
   numOfRows += ret;
+
+  // Both segments are drained: release the cross-page cursor so the show is
+  // marked complete. If one segment is exhausted but the other has not been
+  // attempted yet, keep the cursor for the next page.
+  if (pIter->transDone && pIter->txnDone) {
+    taosMemoryFree(pIter);
+    pShow->pIter = NULL;
+  }
 
 _OVER:
   if (code != 0) {
@@ -3560,6 +3615,8 @@ _OVER:
   pShow->numOfRows += numOfRows;
   return numOfRows;
 }
+
+#undef TRANS_RETRIEVE_CHECK_GOTO
 
 static int32_t mndShowTransCommonColumns(SShowObj *pShow, SSDataBlock *pBlock, STransAction *pAction,
                                          int32_t transactionId, int32_t curActionId, int32_t numOfRows, int32_t *cols) {
@@ -3715,36 +3772,41 @@ typedef struct STransDetailIter {
 } STransDetailIter;
 
 static void mndTransShowActions(SSdb *pSdb, STransDetailIter *pShowIter, SShowObj *pShow, SSDataBlock *pBlock,
-                                int32_t rows, int32_t *numOfRows, SArray *pActions, int32_t end, int32_t start) {
+                                int32_t rows, int32_t *numOfRows, SArray *pActions, int32_t start) {
   int32_t actionNum = taosArrayGetSize(pActions);
   mDebug("stage:%s, Actions num:%d", mndTransStr(pShowIter->stage), actionNum);
 
-  for (int32_t i = start; i < actionNum; ++i) {
+  // Track the next action index explicitly so completion does not depend on the
+  // page-global row count: several transactions may share one page now.
+  int32_t next = start;
+  for (; next < actionNum; ++next) {
     // FIX (entry 191): fetch the action from the same stage-selected array `pActions`
     // that bounds this loop, NOT from `pTrans->redoActions`. Indexing `redoActions`
     // here was a NULL-pointer-dereference (CWE-476): when the current stage array
     // (prepareActions / commitActions / undoActions) was longer than redoActions,
     // taosArrayGet(redoActions, i) returned NULL for i >= redoActions->size, and that
     // NULL was dereferenced without a check in mndShowTransCommonColumns.
-    STransAction *pAction = taosArrayGet(pActions, i);
+    STransAction *pAction = taosArrayGet(pActions, next);
     if (pAction == NULL) {
-      mError("failed to retrieve transaction action, action is NULL at index:%d, transactionId:%d, stage:%s", i,
+      mError("failed to retrieve transaction action, action is NULL at index:%d, transactionId:%d, stage:%s", next,
              pShowIter->pTrans->id, mndTransStr(pShowIter->stage));
       continue;
     }
     mndShowTransAction(pShow, pBlock, pAction, pShowIter->pTrans->id, pShowIter->pTrans->lastAction, rows, *numOfRows);
     (*numOfRows)++;
-    if (*numOfRows >= rows) break;
+    if (*numOfRows >= rows) {
+      ++next;  // resume from the next action on the following page
+      break;
+    }
   }
 
-  if (*numOfRows == end) {
+  if (next >= actionNum) {
     sdbRelease(pSdb, pShowIter->pTrans);
     pShowIter->pTrans = NULL;
     pShowIter->num = 0;
   } else {
-    pShowIter->pTrans = pShowIter->pTrans;
     pShowIter->stage = pShowIter->pTrans->stage;
-    pShowIter->num += (*numOfRows);
+    pShowIter->num = next;
   }
 }
 
@@ -3775,22 +3837,33 @@ static int32_t mndRetrieveTransDetail(SRpcMsg *pReq, SShowObj *pShow, SSDataBloc
       pShowIter->pIter = sdbFetch(pSdb, SDB_TRANS, pShowIter->pIter, (void **)&(pShowIter->pTrans));
       mDebug("retrieve trans detail from fetch, pShow->pIter:%p, pTrans:%p", pShowIter->pIter, pShowIter->pTrans);
       if (pShowIter->pIter == NULL) break;
-      mDebug("retrieve trans detail from fetch, id:%d, trans stage:%d, IterNum:%d", pShowIter->pTrans->id,
+      pShowIter->stage = pShowIter->pTrans->stage;
+      pShowIter->num = 0;
+      mInfo("retrieve trans detail from fetch, id:%d, trans stage:%d, IterNum:%d", pShowIter->pTrans->id,
             pShowIter->pTrans->stage, pShowIter->num);
 
       SArray *pActions = mndTransGetAction(pShowIter->pTrans, pShowIter->pTrans->stage);
 
-      mndTransShowActions(pSdb, pShowIter, pShow, pBlock, rows, &numOfRows, pActions, taosArrayGetSize(pActions), 0);
-      break;
+      mndTransShowActions(pSdb, pShowIter, pShow, pBlock, rows, &numOfRows, pActions, 0);
     } else {
       mDebug("retrieve trans detail from iter, id:%d, iterStage:%d, IterNum:%d", pShowIter->pTrans->id, pShowIter->stage,
             pShowIter->num);
       SArray *pActions = mndTransGetAction(pShowIter->pTrans, pShowIter->stage);
 
-      mndTransShowActions(pSdb, pShowIter, pShow, pBlock, rows, &numOfRows, pActions,
-                          taosArrayGetSize(pActions) - pShowIter->num, pShowIter->num);
+      mndTransShowActions(pSdb, pShowIter, pShow, pBlock, rows, &numOfRows, pActions, pShowIter->num);
+    }
+
+    // If the transaction was completed and the page still has room, keep fetching
+    // the next transaction so a page is filled instead of ending after one
+    // transaction. Only stop when no row was produced for an unfinished
+    // transaction (the next page resumes it) or the transaction list is drained.
+    if (numOfRows == 0 && pShowIter->pTrans != NULL) {
       break;
     }
+
+    // A transaction with an empty action set produces a zero-row page and is
+    // released by mndTransShowActions(). Continue with the next transaction
+    // instead of treating the empty page as the end of the retrieve.
   }
 
 _OVER:
@@ -3801,14 +3874,37 @@ _OVER:
   } else {
     mDebug("retrieve trans detail, numOfRows:%d, pShow->numOfRows:%d", numOfRows, pShow->numOfRows)
   }
-  if (numOfRows == 0) {
+  if (pShowIter->pIter == NULL) {
+    // Iteration exhausted: release the cursor and mark the show complete.
+    if (pShowIter->pTrans != NULL) {
+      sdbRelease(pSdb, pShowIter->pTrans);
+      pShowIter->pTrans = NULL;
+    }
     taosMemoryFree(pShow->pIter);
     pShow->pIter = NULL;
   }
   return numOfRows;
 }
 
-static void mndCancelGetNextTrans(SMnode *pMnode, void *pIter) {
+static void mndCancelGetNextTransDetail(SMnode *pMnode, void *pIter) {
+  STransDetailIter *pShowIter = (STransDetailIter *)pIter;
+  if (pShowIter == NULL) return;
+
   SSdb *pSdb = pMnode->pSdb;
-  sdbCancelFetchByType(pSdb, pIter, SDB_TRANS);
+  if (pShowIter->pTrans != NULL) {
+    sdbRelease(pSdb, pShowIter->pTrans);
+    pShowIter->pTrans = NULL;
+  }
+  if (pShowIter->pIter != NULL) sdbCancelFetchByType(pSdb, pShowIter->pIter, SDB_TRANS);
+  taosMemoryFree(pShowIter);
+}
+
+static void mndCancelGetNextTrans(SMnode *pMnode, void *pIter) {
+  STransShowIter *pCursor = (STransShowIter *)pIter;
+  if (pCursor == NULL) return;
+
+  SSdb *pSdb = pMnode->pSdb;
+  if (pCursor->pTransIter != NULL) sdbCancelFetchByType(pSdb, pCursor->pTransIter, SDB_TRANS);
+  if (pCursor->pTxnIter != NULL) sdbCancelFetchByType(pSdb, pCursor->pTxnIter, SDB_TXN);
+  taosMemoryFree(pCursor);
 }

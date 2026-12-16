@@ -168,7 +168,20 @@ typedef struct SMTbCursor {
   int64_t     txnId;  // batch meta txn: same-txn visibility bypass
   int32_t     typeMask;  // 0 = no pre-filter; bit(ETableType) keeps wanted types, others are
                          // skipped via a cheap header-only decode in metaTbCursorNext
+  bool        hasSuidFilter;  // 1 = return only child tables of suidFilter; classified from
+                              // uid.idx before reading table.db
+  tb_uid_t    suidFilter;
+  // Optional caller veto for child entries, evaluated from uid.idx (uid + parent
+  // suid) BEFORE the child's table.db record is read. Return true to skip the
+  // child without any metadata lookup. arg is owned by the caller.
+  bool (*entryFilter)(void* arg, tb_uid_t uid, tb_uid_t suid);
+  void* entryFilterArg;
 } SMTbCursor;
+
+// SMetaEntry.flags bit marking a virtual table entry (the same bit as
+// TABLE_VIRTUAL in the vnode layer, duplicated here so executor-side consumers
+// do not depend on vnode headers).
+#define META_ENTRY_FLAG_VIRTUAL ((int8_t)0x4)
 
 typedef struct SMCtbCursor {
   struct SMeta* pMeta;
@@ -483,6 +496,11 @@ typedef struct SStoreMeta {
   int8_t (*getSecurityLevel)(void* pVnode);
   int32_t (*getDBSize)(void* pVnode, SDbSizeStatisInfo* pInfo);
   int32_t (*getLastCacheStats)(void* pVnode, SLastCacheStats* pStats);
+  // Lightweight probe used when only the identity columns (dnode_id, vgroup_id,
+  // db_name) are projected: reports whether this vnode has a last cache and, if
+  // so, the owning dnode id. Skips the RocksDB property reads of
+  // getLastCacheStats. Returns TSDB_CODE_INVALID_PARA when there is no cache.
+  int32_t (*getLastCacheStatsBasic)(void* pVnode, int32_t* pDnodeId);
 
   SMCtbCursor* (*openCtbCursor)(void* pVnode, tb_uid_t uid, int lock, int64_t txnId);
   int32_t (*resumeCtbCursor)(SMCtbCursor* pCtbCur, int8_t first);

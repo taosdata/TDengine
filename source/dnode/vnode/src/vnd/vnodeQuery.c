@@ -153,11 +153,78 @@ int32_t fillTableTagRef(SMetaReader *reader, SColRef *pRef, int32_t numOfTagRefs
   return 0;
 }
 
-int32_t vnodeGetTableMeta(SVnode *pVnode, SRpcMsg *pMsg, bool direct) {
+// Per-batch cache of decoded super table entries used by vnodeGetBatchMeta.
+// A batch typically carries many children of the same super table and every
+// child response needs the parent entry (name, suid, owner, security level,
+// row/tag schema and column compression). The entry is decoded once under the
+// caller's meta read lock and reused for the rest of the batch.
+typedef struct SVnodeStbMetaCacheEntry {
+  SMetaReader mr;
+  int64_t     tableEntryGen;  // vnode metadata generation at decode time
+  bool        valid;          // set only after a successful decode
+} SVnodeStbMetaCacheEntry;
+
+static void vnodeStbMetaCacheFree(void *p) {
+  SVnodeStbMetaCacheEntry **ppEntry = (SVnodeStbMetaCacheEntry **)p;
+  if (ppEntry != NULL && *ppEntry != NULL) {
+    metaReaderClear(&(*ppEntry)->mr);
+    taosMemoryFree(*ppEntry);
+    *ppEntry = NULL;
+  }
+}
+
+// Return the cached reader for suid, creating a NOLOCK reader on first use (or
+// resetting one whose txn does not match). The caller holds the meta read lock
+// through mer1, so a NOLOCK reader is safe to decode with here. *pNeedRead is
+// true when the caller must issue metaReaderGetTableEntryByUid and then mark
+// the entry valid.
+static int32_t vnodeStbMetaCacheAcquire(SVnode *pVnode, SHashObj *pCache, tb_uid_t suid, int64_t txnId,
+                                        SMetaReader **ppReader, SVnodeStbMetaCacheEntry **ppEntry,
+                                        bool *pNeedRead) {
+  // The caller holds the meta read lock through mer1. tableEntryGen is bumped by
+  // every metadata entry update, so comparing it keeps a cached parent from going
+  // stale after a concurrent ALTER/DROP between messages of the same batch while
+  // staying an O(1), lock-free check.
+  int64_t tableEntryGen = atomic_load_64(&pVnode->pMeta->tableEntryGen);
+
+  SVnodeStbMetaCacheEntry **pSlot = (SVnodeStbMetaCacheEntry **)taosHashGet(pCache, &suid, sizeof(suid));
+  SVnodeStbMetaCacheEntry  *pEntry = (pSlot != NULL) ? *pSlot : NULL;
+  if (pEntry != NULL && pEntry->valid && pEntry->mr.txnId == txnId && pEntry->tableEntryGen == tableEntryGen) {
+    *ppReader = &pEntry->mr;
+    *ppEntry = pEntry;
+    *pNeedRead = false;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (pEntry == NULL) {
+    pEntry = (SVnodeStbMetaCacheEntry *)taosMemoryCalloc(1, sizeof(*pEntry));
+    if (pEntry == NULL) {
+      return terrno;
+    }
+    int32_t code = taosHashPut(pCache, &suid, sizeof(suid), &pEntry, sizeof(pEntry));
+    if (code != 0) {
+      taosMemoryFree(pEntry);
+      return code;
+    }
+  } else {
+    metaReaderClear(&pEntry->mr);
+  }
+
+  metaReaderDoInit(&pEntry->mr, pVnode->pMeta, META_READER_NOLOCK, txnId);
+  pEntry->tableEntryGen = tableEntryGen;
+  pEntry->valid = false;
+  *ppReader = &pEntry->mr;
+  *ppEntry = pEntry;
+  *pNeedRead = true;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t vnodeGetTableMetaImpl(SVnode *pVnode, SRpcMsg *pMsg, bool direct, SHashObj *pStbMetaCache) {
   STableInfoReq  infoReq = {0};
   STableMetaRsp  metaRsp = {0};
   SMetaReader    mer1 = {0};
   SMetaReader    mer2 = {0};
+  SMetaReader   *pStbReader = NULL;
   char           tableFName[TSDB_TABLE_FNAME_LEN];
   bool           reqTbUid = false;
   SRpcMsg        rpcMsg = {0};
@@ -203,15 +270,13 @@ int32_t vnodeGetTableMeta(SVnode *pVnode, SRpcMsg *pMsg, bool direct) {
       code = TSDB_CODE_TDB_TABLE_NOT_EXIST;
       goto _exit3;
     }
-    SMetaReader mr3 = {0};
-    metaReaderDoInit(&mr3, ((SVnode *)pVnode)->pMeta, META_READER_NOLOCK, infoReq.txnId);
-    if ((code = metaReaderGetTableEntryByUid(&mr3, tbUid)) < 0) {
-      metaReaderClear(&mr3);
+    // Read the entry by uid once. The by-name lookup that used to follow only
+    // re-resolved the same record; both readers apply metaApplyTxnVisibility
+    // with the request txn id, so the visibility rules are unchanged.
+    if ((code = metaReaderGetTableEntryByUid(&mer1, tbUid)) < 0) {
       TAOS_CHECK_GOTO(code, NULL, _exit3);
     }
-    tstrncpy(metaRsp.tbName, mr3.me.name, TSDB_TABLE_NAME_LEN);
-    metaReaderClear(&mr3);
-    TAOS_CHECK_GOTO(metaGetTableEntryByName(&mer1, metaRsp.tbName), NULL, _exit3);
+    tstrncpy(metaRsp.tbName, mer1.me.name, TSDB_TABLE_NAME_LEN);
   } else if (metaGetTableEntryByName(&mer1, infoReq.tbName) < 0) {
     code = terrno;
     goto _exit3;
@@ -235,15 +300,32 @@ int32_t vnodeGetTableMeta(SVnode *pVnode, SRpcMsg *pMsg, bool direct) {
     }
     case TSDB_CHILD_TABLE:
     case TSDB_VIRTUAL_CHILD_TABLE:{
-      metaReaderDoInit(&mer2, pVnode->pMeta, META_READER_NOLOCK, infoReq.txnId);
-      if ((code = metaReaderGetTableEntryByUid(&mer2, mer1.me.ctbEntry.suid)) < 0) goto _exit2;
+      pStbReader = &mer2;
+      bool needRead = true;
+      // Reuse the cached parent only for plain children. A virtual child
+      // validates its persisted colRef/tag refs against the parent's row/tag
+      // schema, so sharing a parent snapshot across the batch could turn a
+      // concurrent ALTER STB into a spurious mismatch error; read it fresh.
+      if (pStbMetaCache != NULL && mer1.me.type == TSDB_CHILD_TABLE) {
+        SVnodeStbMetaCacheEntry *pStbEntry = NULL;
+        code = vnodeStbMetaCacheAcquire(pVnode, pStbMetaCache, mer1.me.ctbEntry.suid, infoReq.txnId, &pStbReader,
+                                        &pStbEntry, &needRead);
+        if (code != TSDB_CODE_SUCCESS) goto _exit2;
+        if (needRead) {
+          if ((code = metaReaderGetTableEntryByUid(pStbReader, mer1.me.ctbEntry.suid)) < 0) goto _exit2;
+          pStbEntry->valid = true;
+        }
+      } else {
+        metaReaderDoInit(&mer2, pVnode->pMeta, META_READER_NOLOCK, infoReq.txnId);
+        if ((code = metaReaderGetTableEntryByUid(&mer2, mer1.me.ctbEntry.suid)) < 0) goto _exit2;
+      }
 
-      tstrncpy(metaRsp.stbName, mer2.me.name, sizeof(metaRsp.stbName));
-      metaRsp.suid = mer2.me.uid;
-      metaRsp.ownerId = mer2.me.stbEntry.ownerId;  // child table inherits ownerId from stb
-      metaRsp.secLvl = mer2.me.stbEntry.securityLevel;  // child table inherits secLvl from stb
-      schema = mer2.me.stbEntry.schemaRow;
-      schemaTag = mer2.me.stbEntry.schemaTag;
+      tstrncpy(metaRsp.stbName, pStbReader->me.name, sizeof(metaRsp.stbName));
+      metaRsp.suid = pStbReader->me.uid;
+      metaRsp.ownerId = pStbReader->me.stbEntry.ownerId;  // child table inherits ownerId from stb
+      metaRsp.secLvl = pStbReader->me.stbEntry.securityLevel;  // child table inherits secLvl from stb
+      schema = pStbReader->me.stbEntry.schemaRow;
+      schemaTag = pStbReader->me.stbEntry.schemaTag;
       break;
     }
     case TSDB_NORMAL_TABLE:
@@ -303,7 +385,7 @@ int32_t vnodeGetTableMeta(SVnode *pVnode, SRpcMsg *pMsg, bool direct) {
   }
   if (metaRsp.pSchemaExt) {
     SMetaReader *pReader =
-        (mer1.me.type == TSDB_CHILD_TABLE || mer1.me.type == TSDB_VIRTUAL_CHILD_TABLE) ? &mer2 : &mer1;
+        (mer1.me.type == TSDB_CHILD_TABLE || mer1.me.type == TSDB_VIRTUAL_CHILD_TABLE) ? pStbReader : &mer1;
     // col compress/ext schema of the vstb part only; own columns keep zeroed ext schema
     code = fillTableColCmpr(pReader, metaRsp.pSchemaExt, schema.nCols);
     if (code < 0) {
@@ -798,6 +880,10 @@ _exit:
   return code;
 }
 
+int32_t vnodeGetTableMeta(SVnode *pVnode, SRpcMsg *pMsg, bool direct) {
+  return vnodeGetTableMetaImpl(pVnode, pMsg, direct, NULL);
+}
+
 static FORCE_INLINE void vnodeFreeSBatchRspMsg(void *p) {
   if (NULL == p) {
     return;
@@ -817,6 +903,7 @@ int32_t vnodeGetBatchMeta(SVnode *pVnode, SRpcMsg *pMsg) {
   SRpcMsg      reqMsg = *pMsg;
   SRpcMsg      rspMsg = {0};
   void        *pRsp = NULL;
+  SHashObj    *stbMetaCache = NULL;
 
   if (tDeserializeSBatchReq(pMsg->pCont, pMsg->contLen, &batchReq)) {
     code = terrno;
@@ -838,6 +925,16 @@ int32_t vnodeGetBatchMeta(SVnode *pVnode, SRpcMsg *pMsg) {
     goto _exit;
   }
 
+  // Many messages in one batch are children of the same super table; share the
+  // decoded parent entry across them instead of decoding it once per child.
+  stbMetaCache = taosHashInit(16, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);
+  if (NULL == stbMetaCache) {
+    code = terrno;
+    qError("taosHashInit for batch stb meta cache failed");
+    goto _exit;
+  }
+  taosHashSetFreeFp(stbMetaCache, vnodeStbMetaCacheFree);
+
   for (int32_t i = 0; i < msgNum; ++i) {
     req = taosArrayGet(batchReq.pMsgs, i);
     if (req == NULL) {
@@ -852,13 +949,13 @@ int32_t vnodeGetBatchMeta(SVnode *pVnode, SRpcMsg *pMsg) {
     switch (req->msgType) {
       case TDMT_VND_TABLE_META:
         // error code has been set into reqMsg, no need to handle it here.
-        if (TSDB_CODE_SUCCESS != vnodeGetTableMeta(pVnode, &reqMsg, false)) {
+        if (TSDB_CODE_SUCCESS != vnodeGetTableMetaImpl(pVnode, &reqMsg, false, stbMetaCache)) {
           qWarn("vnodeGetBatchMeta failed, msgType:%d", req->msgType);
         }
         break;
       case TDMT_VND_TABLE_NAME:
         // error code has been set into reqMsg, no need to handle it here.
-        if (TSDB_CODE_SUCCESS != vnodeGetTableMeta(pVnode, &reqMsg, false)) {
+        if (TSDB_CODE_SUCCESS != vnodeGetTableMetaImpl(pVnode, &reqMsg, false, stbMetaCache)) {
           qWarn("vnodeGetBatchName failed, msgType:%d", req->msgType);
         }
         break;
@@ -939,6 +1036,7 @@ _exit:
 
   taosArrayDestroyEx(batchReq.pMsgs, tFreeSBatchReqMsg);
   taosArrayDestroyEx(batchRsp.pRsps, tFreeSBatchRspMsg);
+  taosHashCleanup(stbMetaCache);
 
   tmsgSendRsp(&rspMsg);
 
@@ -2085,6 +2183,21 @@ int32_t vnodeGetLastCacheStats(void *pVnode, SLastCacheStats *pStats) {
     pStats->dnodeId = vnodeGetDnodeId();
   }
   return code;
+}
+
+// Identity-only variant of vnodeGetLastCacheStats: reports whether this vnode has
+// a last cache and its dnode id, without reading the RocksDB properties. Used by
+// information_schema.ins_last_cache_stats when only dnode_id/vgroup_id/db_name
+// are projected.
+int32_t vnodeGetLastCacheStatsBasic(void *pVnode, int32_t *pDnodeId) {
+  SVnode *pVnodeObj = pVnode;
+  if (pVnodeObj == NULL || pVnodeObj->pTsdb == NULL || !tsdbHasLastCache(pVnodeObj->pTsdb)) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (pDnodeId != NULL) {
+    *pDnodeId = vnodeGetDnodeId();
+  }
+  return 0;
 }
 
 /*

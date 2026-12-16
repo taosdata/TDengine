@@ -2088,8 +2088,8 @@ _exit:
   return code;
 }
 
-int32_t dmAppendVariablesToBlock(SSDataBlock *pBlock, int32_t dnodeId) {
-  int32_t code = dumpConfToDataBlock(pBlock, 1, NULL, SHOW_VAR_PRIV_ALL);
+int32_t dmAppendVariablesToBlock(SSDataBlock *pBlock, int32_t dnodeId, bool colMaskSet, const uint8_t *colMask) {
+  int32_t code = dumpConfToDataBlockEx(pBlock, 1, NULL, SHOW_VAR_PRIV_ALL, colMaskSet, colMask);
   if (code != 0) {
     return code;
   }
@@ -2261,7 +2261,8 @@ int32_t dmProcessRetrieve(SDnodeMgmt *pMgmt, SRpcMsg *pMsg) {
       return code;
     }
 
-    code = dmAppendVariablesToBlock(pBlock, pMgmt->pData->dnodeId);
+    code = dmAppendVariablesToBlock(pBlock, pMgmt->pData->dnodeId, retrieveReq.colMaskSet != 0,
+                                    retrieveReq.colMask);
     if (code != 0) {
       blockDataDestroy(pBlock);
       return code;
