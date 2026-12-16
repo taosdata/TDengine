@@ -518,8 +518,7 @@ static int32_t mndProcessCreateIdxReq(SRpcMsg *pReq) {
   // TAOS_CHECK_GOTO(mndCheckDbPrivilege(pMnode, RPC_MSG_USER(pReq), MND_OPER_WRITE_DB, pDb), NULL, _OVER);
 
   code = mndAddIndex(pMnode, pReq, &createReq, pDb, pStb, pOperUser);
-  if (terrno == TSDB_CODE_MND_TAG_INDEX_ALREADY_EXIST || terrno == TSDB_CODE_MND_TAG_NOT_EXIST) {
-    code = terrno;
+  if (code == TSDB_CODE_MND_TAG_INDEX_ALREADY_EXIST || code == TSDB_CODE_MND_TAG_NOT_EXIST) {
     goto _OVER;
   }
   if (code == 0) code = TSDB_CODE_ACTION_IN_PROGRESS;
