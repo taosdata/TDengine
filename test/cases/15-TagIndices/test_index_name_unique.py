@@ -165,6 +165,7 @@ class TestIndexNameUnique:
         1. Verify CREATE INDEX IF NOT EXISTS succeeds when the same index name already exists
         2. Verify CREATE INDEX IF NOT EXISTS creates a new index when the name is free and stays idempotent
         3. Verify CREATE INDEX IF NOT EXISTS still fails when the target tag is indexed under another name
+        4. Verify CREATE INDEX IF NOT EXISTS succeeds as a no-op when an SMA with the same name exists
 
         Catalog:
             - Index
@@ -214,5 +215,19 @@ class TestIndexNameUnique:
             f"where db_name = '{db}' and index_name = 'ine_idx3'"
         )
         tdSql.checkRows(0)
+
+        # 4. Same name as an existing SMA + IF NOT EXISTS is an idempotent no-op
+        tdSql.execute("create stable src_tsma (ts timestamp, c1 int) tags (t9 int)")
+        tdSql.execute(f"create tsma ine_sma on {db}.src_tsma function(avg(c1)) interval(1m)")
+        tdSql.execute("create stable st2 (ts timestamp, c1 int) tags (a1 int, a2 int)")
+        tdSql.execute("create index if not exists ine_sma on st2 (a2)")
+        self.check_sma_entry_count(db, "ine_sma", 1)
+        tdSql.query(
+            f"select index_name, index_type from information_schema.ins_indexes "
+            f"where db_name = '{db}' and index_name = 'ine_sma'"
+        )
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 1, "sma_index")
+        tdSql.execute(f"drop tsma {db}.ine_sma")
 
         tdSql.execute(f"drop database {db}")
