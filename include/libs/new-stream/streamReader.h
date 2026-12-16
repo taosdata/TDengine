@@ -56,9 +56,28 @@ typedef struct STagValue {
   char*    pData;  // owned; NULL means SQL NULL, non-NULL with nLen=0 means empty string
 } STagValue;
 
+typedef struct SStreamVtResolvePayload {
+  SSHashObj *colMap;       // IMMUTABLE after publish: key col_id_t -> SColResolveItem*
+  SSHashObj *tagMap;       // IMMUTABLE after publish: key col_id_t -> STagValue*
+  int32_t    refCount;     // atomic: registry ref + reader SVTableResolveResult refs
+  int64_t    bytes;        // accounted deep byte footprint against tsStreamVtResolveShareSize
+  int64_t    vtableGen;    // metadata generation at capture
+  uint64_t   contentHash;  // order-independent hash over (colMap, tagMap)
+} SStreamVtResolvePayload;
+
+typedef struct SStreamVtResolveShareStats {
+  int64_t totalBytes;
+  int64_t budgetBytes;
+  int64_t entryCount;
+  int64_t hits;
+  int64_t misses;
+  int64_t evictions;
+} SStreamVtResolveShareStats;
+
 typedef struct SVTableResolveResult {
-  SSHashObj *colMap;    // key: virtual col cid (col_id_t), value: SColResolveItem*
-  SSHashObj *tagMap;    // key: virtual tag cid (col_id_t), value: STagValue*
+  SSHashObj               *colMap;   // key: virtual col cid (col_id_t), value: SColResolveItem* (borrowed if pShared != NULL)
+  SSHashObj               *tagMap;   // key: virtual tag cid (col_id_t), value: STagValue* (borrowed if pShared != NULL)
+  SStreamVtResolvePayload *pShared;  // non-NULL when colMap/tagMap are shared via the vnode resolve registry
   uint32_t   validatedPartitionSlot;  // one-based index of the validated reader table-list entry
   bool       skipGroupMapping;        // no registered ROLLUP prefix, or retired while resolving
   char*      groupTableName;  // owned root name for a grouping expression combining tbname and tags
@@ -94,6 +113,37 @@ void    streamVTableResolveResultDestroy(void *pRes);
 // Release one tblRefCache entry (tagData + nextRef.tagCondJson). Single
 // definition shared by the reader cache and the call-private resolver cache.
 void    streamTblRefCacheItemFree(void *param);
+
+// Vnode-level sharing registry for immutable resolved vtable colMap/tagMap
+// payloads (controlled by tsStreamVtResolveShare / tsStreamVtResolveShareSize).
+// Keyed by (vgId, suid, vtableGen, fingerprint, uid). Callers must NOT hold
+// metadata lock, reader->vtbCache->lock, or reader->lock when calling Intern*,
+// CleanupVg, or CleanupSuid. Unref is lock-free.
+int64_t stStreamVtResolveEstimatePayloadBytes(const SSHashObj *colMap, const SSHashObj *tagMap);
+// Test-only helper: takes pCache->lock internally, so callers must not hold it.
+int64_t stStreamVtResolveEstimateCacheDeepBytes(const SStreamVTableInfoCache *pCache, int64_t *pSharedBytes,
+                                                int64_t *pPrivateBytes);
+void    stStreamVtResolveComputeTagFilterFingerprint(const SNode *pTagCond, const SNode *pTagIndexCond,
+                                                     uint64_t out[2]);
+void    stStreamVtResolveComputeRequestFingerprint(const uint64_t tagFilterFp[2], const SArray *reqColCids,
+                                                   const SArray *reqTagCids, bool includeOwn, bool requireLocal,
+                                                   uint64_t out[2]);
+bool    stStreamVtResolveCacheInternChecked(int32_t vgId, int64_t suid, const uint64_t fingerprint[2],
+                                            int64_t vtableGen, int64_t generationFloor, int64_t uid,
+                                            SVTableResolveResult *pRes, void *pVnode,
+                                            int64_t (*getRegisteredGeneration)(void *, int64_t));
+// Test-only helper; production callers use stStreamVtResolveCacheInternChecked.
+bool    stStreamVtResolveCacheIntern(int32_t vgId, int64_t suid, const uint64_t fingerprint[2], int64_t vtableGen,
+                                     int64_t uid, SVTableResolveResult *pRes);
+void    stStreamVtResolvePayloadUnref(SStreamVtResolvePayload *pPayload);
+void    stStreamVtResolveCacheCleanupVg(int32_t vgId);
+void    stStreamVtResolveCacheCleanupSuid(int32_t vgId, int64_t suid, int64_t dropGen);
+// Drop registry-held references when sharing is disabled. Payloads still
+// pinned by readers stay valid through their own reference counts.
+void    stStreamVtResolveCacheReleaseWhenDisabled(void);
+void    stStreamVtResolveCacheClearAll(void);
+int64_t stStreamVtResolveCacheGetTotalBytes(void);
+void    stStreamVtResolveCacheGetStats(SStreamVtResolveShareStats *pStats);
 
 // Cached full result of the ins_virtual_child_columns (vc_cols) sys scan for a
 // virtual-table stream reader. The scan walks the whole vnode meta B-tree, so
@@ -336,8 +386,10 @@ typedef struct SStreamTriggerReaderInfo {
   StreamTableListInfo        vSetTableList;
 
   SStreamVTableInfoCache *vtbCache;
-  int64_t      idleWalMetaSinceUs;
-  SRWLatch     walMetaBlockLock;
+  int64_t                 idleWalMetaSinceUs;
+  SRWLatch                walMetaBlockLock;
+  uint64_t                tagFilterFingerprint[2];
+  bool                    tagFilterFingerprintValid;
 
 } SStreamTriggerReaderInfo;
 

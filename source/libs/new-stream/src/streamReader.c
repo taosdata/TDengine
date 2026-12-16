@@ -2027,6 +2027,813 @@ void stStreamVcColsCacheCommit(SStreamVcColsCache *pCache, SArray *pBlocks, uint
   taosThreadMutexUnlock(&pCache->lock);
 }
 
+// ---------------------------------------------------------------------------
+// Vnode-level sharing registry for resolved vtable colMap/tagMap payloads
+// ---------------------------------------------------------------------------
+// Mirrors SStreamVcColsCache: grouped by (vgId, suid) with generation tracking
+// and vnode-wide generation floors, inner entries keyed by (uid, fingerprint[2]).
+// Published payloads are strictly immutable and reference-counted. Readers keep
+// their own SVTableResolveResult shell (private fields) and borrow colMap/tagMap
+// pointers from pShared. On remote multi-hop changes that do not bump local
+// vtableGen, the registry slot is replaced with a new payload while other
+// Readers keep their pinned old payload until their own recheck diffs and swaps.
+
+typedef struct {
+  int64_t suid;
+  int32_t vgId;
+} SVtResolveGroupKey;
+
+typedef struct {
+  int64_t   vtableGen;
+  SHashObj *pEntries;  // key: SVtResolveEntryKey, value: SStreamVtResolvePayload*
+} SVtResolveGroup;
+
+typedef struct {
+  int64_t  uid;
+  uint64_t fingerprint[2];
+} SVtResolveEntryKey;
+
+static int64_t       gVtResolveShareTotalBytes = 0;
+// Monotonic idle-transition counter and the sequence last observed by a
+// complete idle scan (protected by the registry lock). A saturated budget
+// skips the full scan while the two are equal. Unref only touches this
+// counter after releasing its reference, never the payload fields.
+static int64_t       gVtResolveShareIdleSeq = 0;
+static int64_t       gVtResolveShareNoIdleAtSeq = 0;
+static int64_t       gVtResolveShareEntryCount = 0;
+static int64_t       gVtResolveShareHits = 0;
+static int64_t       gVtResolveShareMisses = 0;
+static int64_t       gVtResolveShareEvictions = 0;
+static SHashObj     *gVtResolveShareMap = NULL;
+static SHashObj     *gVtResolveShareVgFloors = NULL;
+static TdThreadMutex gVtResolveShareMapLock;
+static TdThreadOnce  gVtResolveShareMapLockOnce = PTHREAD_ONCE_INIT;
+static bool          gVtResolveShareMapLockReady = false;
+
+static void stStreamVtResolveMapLockInit(void) {
+  gVtResolveShareMapLockReady = taosThreadMutexInit(&gVtResolveShareMapLock, NULL) == TSDB_CODE_SUCCESS;
+}
+
+static bool stStreamVtResolveMapLockAcquire(void) {
+  if (taosThreadOnce(&gVtResolveShareMapLockOnce, stStreamVtResolveMapLockInit) != TSDB_CODE_SUCCESS ||
+      !gVtResolveShareMapLockReady) {
+    return false;
+  }
+  return taosThreadMutexLock(&gVtResolveShareMapLock) == TSDB_CODE_SUCCESS;
+}
+
+static uint64_t vtResolveMix64(uint64_t x) {
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+
+static uint64_t vtResolveHashBytes(uint64_t h, const void *data, size_t len) {
+  const uint8_t *p = (const uint8_t *)data;
+  for (size_t i = 0; i < len; ++i) {
+    h ^= (uint64_t)p[i];
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+static uint64_t vtResolveHashU64(uint64_t h, uint64_t v) {
+  return vtResolveHashBytes(h, &v, sizeof(v));
+}
+
+static uint64_t vtResolveHashCStr(uint64_t h, const char *s) {
+  if (s == NULL) {
+    uint8_t zero = 0;
+    return vtResolveHashBytes(h, &zero, 1);
+  }
+  return vtResolveHashBytes(h, s, strlen(s) + 1);
+}
+
+static int vtResolveCompareColId(const void *a, const void *b) {
+  col_id_t ca = *(const col_id_t *)a;
+  col_id_t cb = *(const col_id_t *)b;
+  return (ca > cb) - (ca < cb);
+}
+
+static bool vtResolveColItemEqual(const SColResolveItem *pLeft, const SColResolveItem *pRight) {
+  if (pLeft == NULL && pRight == NULL) return true;
+  if (pLeft == NULL || pRight == NULL) return false;
+  if (pLeft->hasRef != pRight->hasRef) return false;
+  if (!pLeft->hasRef) return true;
+  if (pLeft->tagCondLen != pRight->tagCondLen || pLeft->tagCondLen < 0) return false;
+  if (pLeft->tagCondLen > 0 &&
+      (pLeft->tagCondJson == NULL || pRight->tagCondJson == NULL ||
+       memcmp(pLeft->tagCondJson, pRight->tagCondJson, (size_t)pLeft->tagCondLen) != 0)) {
+    return false;
+  }
+  return pLeft->refType == pRight->refType &&
+         strcmp(pLeft->refSourceName, pRight->refSourceName) == 0 &&
+         strcmp(pLeft->refSchemaName, pRight->refSchemaName) == 0 &&
+         strcmp(pLeft->refDbName, pRight->refDbName) == 0 &&
+         strcmp(pLeft->refTableName, pRight->refTableName) == 0 &&
+         strcmp(pLeft->refColName, pRight->refColName) == 0;
+}
+
+static bool vtResolveTagValueEqual(const STagValue *a, const STagValue *b) {
+  if (a == NULL && b == NULL) return true;
+  if (a == NULL || b == NULL) return false;
+  if (a->type != b->type || a->fromRef != b->fromRef || a->nLen != b->nLen) return false;
+  if (a->pData == NULL || b->pData == NULL) return a->pData == b->pData;
+  if (a->nLen <= 0) return true;
+  return memcmp(a->pData, b->pData, (size_t)a->nLen) == 0;
+}
+
+static uint64_t vtResolveComputeContentHash(const SSHashObj *colMap, const SSHashObj *tagMap) {
+  uint64_t colXor = 0;
+  uint64_t colSum = 0;
+  int32_t  nCols = colMap ? tSimpleHashGetSize(colMap) : 0;
+  if (colMap != NULL) {
+    void   *iter = NULL;
+    int32_t slot = 0;
+    while ((iter = tSimpleHashIterate(colMap, iter, &slot)) != NULL) {
+      col_id_t               cid = *(col_id_t *)tSimpleHashGetKey(iter, NULL);
+      const SColResolveItem *item = *(const SColResolveItem **)iter;
+      uint64_t               h = 14695981039346656037ULL;
+      h = vtResolveHashU64(h, (uint64_t)(uint16_t)cid);
+      if (item != NULL) {
+        h = vtResolveHashU64(h, item->hasRef ? 1ULL : 0ULL);
+        if (item->hasRef) {
+          h = vtResolveHashU64(h, (uint64_t)(uint8_t)item->refType);
+          h = vtResolveHashCStr(h, item->refSourceName);
+          h = vtResolveHashCStr(h, item->refSchemaName);
+          h = vtResolveHashCStr(h, item->refDbName);
+          h = vtResolveHashCStr(h, item->refTableName);
+          h = vtResolveHashCStr(h, item->refColName);
+          h = vtResolveHashU64(h, (uint64_t)(uint32_t)item->tagCondLen);
+          if (item->tagCondLen > 0 && item->tagCondJson != NULL) {
+            h = vtResolveHashBytes(h, item->tagCondJson, (size_t)item->tagCondLen);
+          }
+        }
+      }
+      uint64_t mixed = vtResolveMix64(h);
+      colXor ^= mixed;
+      colSum += mixed;
+    }
+  }
+
+  uint64_t tagXor = 0;
+  uint64_t tagSum = 0;
+  int32_t  nTags = tagMap ? tSimpleHashGetSize(tagMap) : 0;
+  if (tagMap != NULL) {
+    void   *iter = NULL;
+    int32_t slot = 0;
+    while ((iter = tSimpleHashIterate(tagMap, iter, &slot)) != NULL) {
+      col_id_t         cid = *(col_id_t *)tSimpleHashGetKey(iter, NULL);
+      const STagValue *tv = *(const STagValue **)iter;
+      uint64_t         h = 0xcbf29ce484222325ULL ^ 0x5555555555555555ULL;
+      h = vtResolveHashU64(h, (uint64_t)(uint16_t)cid);
+      if (tv != NULL) {
+        h = vtResolveHashU64(h, (uint64_t)(uint8_t)tv->type);
+        h = vtResolveHashU64(h, tv->fromRef ? 1ULL : 0ULL);
+        h = vtResolveHashU64(h, (uint64_t)(uint32_t)tv->nLen);
+        h = vtResolveHashU64(h, tv->pData != NULL ? 1ULL : 0ULL);
+        if (tv->pData != NULL && tv->nLen > 0) {
+          h = vtResolveHashBytes(h, tv->pData, (size_t)tv->nLen);
+        }
+      }
+      uint64_t mixed = vtResolveMix64(h);
+      tagXor ^= mixed;
+      tagSum += mixed;
+    }
+  }
+
+  uint64_t combined = vtResolveMix64(colXor ^ vtResolveMix64(colSum));
+  combined ^= vtResolveMix64(tagXor ^ vtResolveMix64(tagSum) ^ 0x9e3779b97f4a7c15ULL);
+  combined ^= vtResolveMix64(((uint64_t)(uint32_t)nCols << 32) | (uint64_t)(uint32_t)nTags);
+  return combined;
+}
+
+static bool vtResolvePayloadEquals(const SStreamVtResolvePayload *pExisting, SSHashObj *colMap, SSHashObj *tagMap) {
+  int32_t aCols = pExisting->colMap ? tSimpleHashGetSize(pExisting->colMap) : 0;
+  int32_t bCols = colMap ? tSimpleHashGetSize(colMap) : 0;
+  if (aCols != bCols) return false;
+
+  int32_t aTags = pExisting->tagMap ? tSimpleHashGetSize(pExisting->tagMap) : 0;
+  int32_t bTags = tagMap ? tSimpleHashGetSize(tagMap) : 0;
+  if (aTags != bTags) return false;
+
+  if (aCols > 0) {
+    void   *iter = NULL;
+    int32_t slot = 0;
+    while ((iter = tSimpleHashIterate(pExisting->colMap, iter, &slot)) != NULL) {
+      col_id_t                cid = *(col_id_t *)tSimpleHashGetKey(iter, NULL);
+      const SColResolveItem  *itemA = *(const SColResolveItem **)iter;
+      SColResolveItem       **ppB = (SColResolveItem **)tSimpleHashGet(colMap, &cid, sizeof(cid));
+      if (ppB == NULL || !vtResolveColItemEqual(itemA, *ppB)) {
+        return false;
+      }
+    }
+  }
+
+  if (aTags > 0) {
+    void   *iter = NULL;
+    int32_t slot = 0;
+    while ((iter = tSimpleHashIterate(pExisting->tagMap, iter, &slot)) != NULL) {
+      col_id_t          cid = *(col_id_t *)tSimpleHashGetKey(iter, NULL);
+      const STagValue  *tvA = *(const STagValue **)iter;
+      STagValue       **ppB = (STagValue **)tSimpleHashGet(tagMap, &cid, sizeof(cid));
+      if (ppB == NULL || !vtResolveTagValueEqual(tvA, *ppB)) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+int64_t stStreamVtResolveEstimatePayloadBytes(const SSHashObj *colMap, const SSHashObj *tagMap) {
+  int64_t total = (int64_t)sizeof(SStreamVtResolvePayload);
+  if (colMap != NULL) {
+    total += (int64_t)tSimpleHashGetMemSize(colMap);
+    void   *iter = NULL;
+    int32_t slot = 0;
+    while ((iter = tSimpleHashIterate(colMap, iter, &slot)) != NULL) {
+      const SColResolveItem *item = *(const SColResolveItem **)iter;
+      total += (int64_t)(sizeof(col_id_t) + POINTER_BYTES);
+      if (item != NULL) {
+        total += (int64_t)sizeof(SColResolveItem);
+        if (item->tagCondJson != NULL && item->tagCondLen > 0) {
+          total += (int64_t)item->tagCondLen + 1;
+        }
+      }
+    }
+  }
+  if (tagMap != NULL) {
+    total += (int64_t)tSimpleHashGetMemSize(tagMap);
+    void   *iter = NULL;
+    int32_t slot = 0;
+    while ((iter = tSimpleHashIterate(tagMap, iter, &slot)) != NULL) {
+      const STagValue *tv = *(const STagValue **)iter;
+      total += (int64_t)(sizeof(col_id_t) + POINTER_BYTES);
+      if (tv != NULL) {
+        total += (int64_t)sizeof(STagValue);
+        if (tv->pData != NULL && tv->nLen > 0) {
+          total += (int64_t)tv->nLen;
+        }
+      }
+    }
+  }
+  return total;
+}
+
+int64_t stStreamVtResolveEstimateCacheDeepBytes(const SStreamVTableInfoCache *pCache, int64_t *pSharedBytes,
+                                                int64_t *pPrivateBytes) {
+  if (pSharedBytes != NULL) *pSharedBytes = 0;
+  if (pPrivateBytes != NULL) *pPrivateBytes = 0;
+  if (pCache == NULL) return 0;
+
+  int64_t sharedBytes = 0;
+  int64_t privateBytes = (int64_t)sizeof(*pCache);
+  taosRLockLatch((SRWLatch *)&pCache->lock);
+  if (pCache->reqColCids != NULL) {
+    privateBytes += (int64_t)sizeof(SArray) + (int64_t)pCache->reqColCids->capacity * (int64_t)pCache->reqColCids->elemSize;
+  }
+  if (pCache->reqTagCids != NULL) {
+    privateBytes += (int64_t)sizeof(SArray) + (int64_t)pCache->reqTagCids->capacity * (int64_t)pCache->reqTagCids->elemSize;
+  }
+  if (pCache->uidSlice != NULL) {
+    privateBytes += (int64_t)sizeof(SArray) + (int64_t)pCache->uidSlice->capacity * (int64_t)pCache->uidSlice->elemSize;
+  }
+  privateBytes += (int64_t)taosHashGetMemSize(pCache->dbVgInfo);
+  if (pCache->uid2Result != NULL) {
+    privateBytes += (int64_t)tSimpleHashGetMemSize(pCache->uid2Result);
+    void   *iter = NULL;
+    int32_t slot = 0;
+    while ((iter = tSimpleHashIterate(pCache->uid2Result, iter, &slot)) != NULL) {
+      const SVTableResolveResult *pRes = *(const SVTableResolveResult **)iter;
+      privateBytes += (int64_t)(sizeof(int64_t) + POINTER_BYTES);
+      if (pRes == NULL) continue;
+      privateBytes += (int64_t)sizeof(SVTableResolveResult);
+      if (pRes->groupTableName != NULL) {
+        privateBytes += (int64_t)strlen(pRes->groupTableName) + 1;
+      }
+      if (pRes->pShared != NULL) {
+        sharedBytes += pRes->pShared->bytes;
+      } else {
+        privateBytes += stStreamVtResolveEstimatePayloadBytes(pRes->colMap, pRes->tagMap) -
+                        (int64_t)sizeof(SStreamVtResolvePayload);
+      }
+    }
+  }
+  taosRUnLockLatch((SRWLatch *)&pCache->lock);
+  if (pSharedBytes != NULL) *pSharedBytes = sharedBytes;
+  if (pPrivateBytes != NULL) *pPrivateBytes = privateBytes;
+  return sharedBytes + privateBytes;
+}
+
+void stStreamVtResolveComputeTagFilterFingerprint(const SNode *pTagCond, const SNode *pTagIndexCond, uint64_t out[2]) {
+  if (out == NULL) return;
+  if (pTagCond == NULL && pTagIndexCond == NULL) {
+    out[0] = 0;
+    out[1] = 0;
+    return;
+  }
+
+  uint64_t h1 = 14695981039346656037ULL;
+  uint64_t h2 = 0x84222325cbf29ce4ULL;
+
+  const SNode *nodes[2] = {pTagCond, pTagIndexCond};
+  for (int32_t i = 0; i < 2; ++i) {
+    uint64_t tag = (uint64_t)(i + 1) * 0x10001ULL;
+    h1 = vtResolveHashU64(h1, tag);
+    h2 = vtResolveHashU64(h2, tag ^ 0x9e3779b97f4a7c15ULL);
+    if (nodes[i] == NULL) {
+      h1 = vtResolveHashU64(h1, 0);
+      h2 = vtResolveHashU64(h2, 0);
+      continue;
+    }
+    char   *str = NULL;
+    int32_t len = 0;
+    if (nodesNodeToString(nodes[i], false, &str, &len) == TSDB_CODE_SUCCESS && str != NULL && len > 0) {
+      size_t n = strnlen(str, (size_t)len);
+      h1 = vtResolveHashBytes(h1, str, n);
+      h2 = vtResolveHashBytes(h2, str, n);
+      taosMemoryFree(str);
+    } else {
+      taosMemoryFree(str);
+      stWarn("vt_resolve_share: failed to serialize tag filter node, sharing disabled for this reader");
+      uintptr_t addr = (uintptr_t)nodes[i];
+      h1 = vtResolveHashU64(h1, (uint64_t)addr ^ 0xdeadbeefULL);
+      h2 = vtResolveHashU64(h2, (uint64_t)addr ^ 0xcafebabeULL);
+    }
+  }
+  out[0] = vtResolveMix64(h1);
+  out[1] = vtResolveMix64(h2);
+  if (out[0] == 0 && out[1] == 0) {
+    out[0] = 1;
+  }
+}
+
+static void vtResolveHashSortedCids(const SArray *pCids, bool distinguishNull, uint64_t *pH1, uint64_t *pH2) {
+  if (pCids == NULL) {
+    if (distinguishNull) {
+      uint64_t tag = 1ULL;
+      *pH1 = vtResolveHashU64(*pH1, tag);
+      *pH2 = vtResolveHashU64(*pH2, tag ^ 0x5a5a5a5a5a5a5a5aULL);
+      return;
+    }
+    // NULL and an empty array both mean "no items"; hash the empty sequence so
+    // the two requests share one entry.
+    *pH1 = vtResolveHashU64(*pH1, 2ULL);
+    *pH2 = vtResolveHashU64(*pH2, 2ULL ^ 0x5a5a5a5a5a5a5a5aULL);
+    *pH1 = vtResolveHashU64(*pH1, 0ULL);
+    *pH2 = vtResolveHashU64(*pH2, 0ULL);
+    return;
+  }
+  int32_t n = (int32_t)taosArrayGetSize(pCids);
+  *pH1 = vtResolveHashU64(*pH1, 2ULL);
+  *pH2 = vtResolveHashU64(*pH2, 2ULL ^ 0x5a5a5a5a5a5a5a5aULL);
+  if (n <= 0) {
+    *pH1 = vtResolveHashU64(*pH1, 0ULL);
+    *pH2 = vtResolveHashU64(*pH2, 0ULL);
+    return;
+  }
+
+  col_id_t  stackBuf[64];
+  col_id_t *sorted = (n <= 64) ? stackBuf : (col_id_t *)taosMemoryMalloc((size_t)n * sizeof(col_id_t));
+  if (sorted == NULL) {
+    // OOM fallback: hash raw order so we never crash.
+    for (int32_t i = 0; i < n; ++i) {
+      col_id_t cid = *(col_id_t *)taosArrayGet(pCids, i);
+      *pH1 = vtResolveHashU64(*pH1, (uint64_t)(uint16_t)cid);
+      *pH2 = vtResolveHashU64(*pH2, (uint64_t)(uint16_t)cid ^ 0x3c3c3c3cULL);
+    }
+    return;
+  }
+  for (int32_t i = 0; i < n; ++i) {
+    sorted[i] = *(col_id_t *)taosArrayGet(pCids, i);
+  }
+  taosSort(sorted, n, sizeof(col_id_t), vtResolveCompareColId);
+
+  int32_t uniqueCount = 0;
+  for (int32_t i = 0; i < n; ++i) {
+    if (i > 0 && sorted[i] == sorted[i - 1]) continue;
+    ++uniqueCount;
+    *pH1 = vtResolveHashU64(*pH1, (uint64_t)(uint16_t)sorted[i]);
+    *pH2 = vtResolveHashU64(*pH2, (uint64_t)(uint16_t)sorted[i] ^ 0x3c3c3c3cULL);
+  }
+  *pH1 = vtResolveHashU64(*pH1, (uint64_t)(uint32_t)uniqueCount);
+  *pH2 = vtResolveHashU64(*pH2, (uint64_t)(uint32_t)uniqueCount);
+  if (sorted != stackBuf) {
+    taosMemoryFree(sorted);
+  }
+}
+
+void stStreamVtResolveComputeRequestFingerprint(const uint64_t tagFilterFp[2], const SArray *reqColCids,
+                                                const SArray *reqTagCids, bool includeOwn, bool requireLocal,
+                                                uint64_t out[2]) {
+  if (out == NULL) return;
+  uint64_t h1 = 14695981039346656037ULL;
+  uint64_t h2 = 0x84222325cbf29ce4ULL;
+  uint64_t tf0 = tagFilterFp ? tagFilterFp[0] : 0;
+  uint64_t tf1 = tagFilterFp ? tagFilterFp[1] : 0;
+  h1 = vtResolveHashU64(h1, tf0);
+  h1 = vtResolveHashU64(h1, tf1);
+  h2 = vtResolveHashU64(h2, tf1);
+  h2 = vtResolveHashU64(h2, tf0 ^ 0x9e3779b97f4a7c15ULL);
+
+  uint64_t flags = (includeOwn ? 1ULL : 0ULL) | (requireLocal ? 2ULL : 0ULL);
+  h1 = vtResolveHashU64(h1, flags);
+  h2 = vtResolveHashU64(h2, flags ^ 0xf0f0f0f0ULL);
+
+  // reqColCids: NULL means "all columns" while empty means "no columns"; must distinguish.
+  vtResolveHashSortedCids(reqColCids, true, &h1, &h2);
+  // reqTagCids: NULL and empty both mean "no tags".
+  vtResolveHashSortedCids(reqTagCids, false, &h1, &h2);
+
+  out[0] = vtResolveMix64(h1);
+  out[1] = vtResolveMix64(h2);
+}
+
+static void stStreamVtResolvePayloadReleaseLast(SStreamVtResolvePayload *pPayload) {
+  if (pPayload == NULL) return;
+  int64_t bytes = pPayload->bytes;
+  tSimpleHashCleanup(pPayload->colMap);
+  tSimpleHashCleanup(pPayload->tagMap);
+  taosMemoryFree(pPayload);
+  if (bytes > 0) {
+    atomic_sub_fetch_64(&gVtResolveShareTotalBytes, bytes);
+  }
+}
+
+void stStreamVtResolvePayloadUnref(SStreamVtResolvePayload *pPayload) {
+  if (pPayload == NULL) return;
+  int32_t newRef = atomic_sub_fetch_32(&pPayload->refCount, 1);
+  if (newRef == 0) {
+    stStreamVtResolvePayloadReleaseLast(pPayload);
+  } else if (newRef == 1) {
+    // The registry or the last reader dropped its reference; the payload may
+    // now be idle. Do not touch pPayload fields here: once this reference is
+    // released another thread may drop the final reference and free it.
+    atomic_add_fetch_64(&gVtResolveShareIdleSeq, 1);
+  }
+}
+
+static void stStreamVtResolveDeleteEntry(void *pValue) {
+  SStreamVtResolvePayload *pPayload = *(SStreamVtResolvePayload **)pValue;
+  atomic_sub_fetch_64(&gVtResolveShareEntryCount, 1);
+  stStreamVtResolvePayloadUnref(pPayload);
+}
+
+static void stStreamVtResolveDeleteGroup(void *pValue) {
+  SVtResolveGroup *pGroup = pValue;
+  taosHashCleanup(pGroup->pEntries);
+}
+
+static SVtResolveGroup *stStreamVtResolveGetGroupLocked(const SVtResolveGroupKey *pKey, int64_t vtableGen) {
+  if (gVtResolveShareMap == NULL) {
+    gVtResolveShareMap = taosHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false, HASH_NO_LOCK);
+    if (gVtResolveShareMap == NULL) {
+      return NULL;
+    }
+    taosHashSetFreeFp(gVtResolveShareMap, stStreamVtResolveDeleteGroup);
+  }
+
+  SVtResolveGroup *pGroup = taosHashGet(gVtResolveShareMap, pKey, sizeof(*pKey));
+  if (pGroup == NULL) {
+    SVtResolveGroup group = {.vtableGen = vtableGen};
+    group.pEntries = taosHashInit(16, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false, HASH_NO_LOCK);
+    if (group.pEntries == NULL) {
+      return NULL;
+    }
+    taosHashSetFreeFp(group.pEntries, stStreamVtResolveDeleteEntry);
+    int32_t code = taosHashPut(gVtResolveShareMap, pKey, sizeof(*pKey), &group, sizeof(group));
+    if (code != TSDB_CODE_SUCCESS) {
+      taosHashCleanup(group.pEntries);
+      qError("failed to register vt_resolve share group vgId:%d suid:%" PRId64 ", code:%d", pKey->vgId, pKey->suid,
+             code);
+      return NULL;
+    }
+    return taosHashGet(gVtResolveShareMap, pKey, sizeof(*pKey));
+  }
+  if (vtableGen < pGroup->vtableGen) {
+    return NULL;
+  }
+  if (vtableGen > pGroup->vtableGen) {
+    qDebug("invalidating vt_resolve share cache vgId:%d suid:%" PRId64 ", entries:%d, generation:%" PRId64 " -> %" PRId64,
+           pKey->vgId, pKey->suid, taosHashGetSize(pGroup->pEntries), pGroup->vtableGen, vtableGen);
+    taosHashClear(pGroup->pEntries);
+    pGroup->vtableGen = vtableGen;
+  }
+  return pGroup;
+}
+
+static bool stStreamVtResolveCleanupVgLocked(int32_t vgId, int64_t generationFloor) {
+  if (gVtResolveShareMap == NULL) return true;
+  SVtResolveGroup *pGroup = NULL;
+  bool             success = true;
+  while ((pGroup = taosHashIterate(gVtResolveShareMap, pGroup)) != NULL) {
+    const SVtResolveGroupKey *pKey = taosHashGetKey(pGroup, NULL);
+    if (pKey->vgId == vgId && (generationFloor == 0 || pGroup->vtableGen < generationFloor)) {
+      int32_t code = taosHashRemove(gVtResolveShareMap, pKey, sizeof(*pKey));
+      if (code != TSDB_CODE_SUCCESS) {
+        qError("failed to remove vt_resolve share group vgId:%d suid:%" PRId64 ", code:%d", vgId, pKey->suid, code);
+        success = false;
+      }
+    }
+  }
+  return success;
+}
+
+static bool stStreamVtResolveApplyFloorLocked(int32_t vgId, int64_t vtableGen, int64_t generationFloor) {
+  if (gVtResolveShareVgFloors == NULL) {
+    gVtResolveShareVgFloors = taosHashInit(16, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT), true, HASH_NO_LOCK);
+    if (gVtResolveShareVgFloors == NULL) {
+      qError("failed to allocate vt_resolve share generation floors, vgId:%d, code:%d", vgId, terrno);
+      return false;
+    }
+  }
+
+  int64_t *pAppliedFloor = taosHashGet(gVtResolveShareVgFloors, &vgId, sizeof(vgId));
+  if (pAppliedFloor == NULL) {
+    int32_t code = taosHashPut(gVtResolveShareVgFloors, &vgId, sizeof(vgId), &generationFloor, sizeof(generationFloor));
+    if (code != TSDB_CODE_SUCCESS) {
+      qError("failed to record vt_resolve share generation floor, vgId:%d, code:%d", vgId, code);
+      return false;
+    }
+    return true;
+  }
+  if (*pAppliedFloor >= generationFloor) {
+    return vtableGen >= *pAppliedFloor;
+  }
+  if (!stStreamVtResolveCleanupVgLocked(vgId, generationFloor)) return false;
+  *pAppliedFloor = generationFloor;
+  return true;
+}
+
+static int64_t stStreamVtResolveEvictIdleLocked(void) {
+  if (gVtResolveShareMap == NULL) return 0;
+  int64_t seqBefore = atomic_load_64(&gVtResolveShareIdleSeq);
+  if (seqBefore == gVtResolveShareNoIdleAtSeq) return 0;
+  int64_t          released = 0;
+  bool             allRemoved = true;
+  SVtResolveGroup *pGroup = NULL;
+  while ((pGroup = taosHashIterate(gVtResolveShareMap, pGroup)) != NULL) {
+    SStreamVtResolvePayload **ppPayload = NULL;
+    while ((ppPayload = taosHashIterate(pGroup->pEntries, ppPayload)) != NULL) {
+      SStreamVtResolvePayload *pPayload = *ppPayload;
+      if (atomic_load_32(&pPayload->refCount) != 1) {
+        continue;
+      }
+      int64_t     entryBytes = pPayload->bytes;
+      size_t      keyLen = 0;
+      const void *pKey = taosHashGetKey(ppPayload, &keyLen);
+      int32_t     code = taosHashRemove(pGroup->pEntries, pKey, keyLen);
+      if (code == TSDB_CODE_SUCCESS) {
+        released += entryBytes;
+        atomic_add_fetch_64(&gVtResolveShareEvictions, 1);
+      } else {
+        allRemoved = false;
+        qError("failed to evict idle vt_resolve share entry, code:%d", code);
+      }
+    }
+    if (taosHashGetSize(pGroup->pEntries) == 0) {
+      const void *pKey = taosHashGetKey(pGroup, NULL);
+      int32_t     code = taosHashRemove(gVtResolveShareMap, pKey, sizeof(SVtResolveGroupKey));
+      if (code != TSDB_CODE_SUCCESS) {
+        allRemoved = false;
+        qError("failed to evict empty vt_resolve share group, code:%d", code);
+      }
+    }
+  }
+  if (allRemoved) {
+    // Any idle transition that happened during the scan bumped IdleSeq past
+    // seqBefore, so the next miss will scan again instead of skipping it.
+    gVtResolveShareNoIdleAtSeq = seqBefore;
+  }
+  return released;
+}
+
+static void stStreamVtResolveClearLocked(void) {
+  if (gVtResolveShareMap != NULL && taosHashGetSize(gVtResolveShareMap) > 0) {
+    taosHashClear(gVtResolveShareMap);
+    gVtResolveShareNoIdleAtSeq = atomic_load_64(&gVtResolveShareIdleSeq);
+  }
+  if (gVtResolveShareVgFloors != NULL && taosHashGetSize(gVtResolveShareVgFloors) > 0) {
+    taosHashClear(gVtResolveShareVgFloors);
+  }
+}
+
+void stStreamVtResolveCacheReleaseWhenDisabled(void) {
+  if (tsStreamVtResolveShare && tsStreamVtResolveShareSize > 0) {
+    return;
+  }
+  if (atomic_load_64(&gVtResolveShareEntryCount) <= 0) {
+    return;
+  }
+  if (!stStreamVtResolveMapLockAcquire()) {
+    return;
+  }
+  if (!tsStreamVtResolveShare || tsStreamVtResolveShareSize <= 0) {
+    stStreamVtResolveClearLocked();
+  }
+  taosThreadMutexUnlock(&gVtResolveShareMapLock);
+}
+
+bool stStreamVtResolveCacheInternChecked(int32_t vgId, int64_t suid, const uint64_t fingerprint[2], int64_t vtableGen,
+                                         int64_t generationFloor, int64_t uid, SVTableResolveResult *pRes,
+                                         void *pVnode, int64_t (*getRegisteredGeneration)(void *, int64_t)) {
+  if (pRes == NULL || pRes->pShared != NULL) {
+    return false;
+  }
+
+  if (!tsStreamVtResolveShare || tsStreamVtResolveShareSize <= 0) {
+    stStreamVtResolveCacheReleaseWhenDisabled();
+    return false;
+  }
+
+  if (vtableGen < generationFloor) {
+    // Stale generation: reject before paying the full payload estimate/hash.
+    return false;
+  }
+
+  int64_t payloadBytes = stStreamVtResolveEstimatePayloadBytes(pRes->colMap, pRes->tagMap);
+  if (payloadBytes <= 0 || payloadBytes > tsStreamVtResolveShareSize) {
+    return false;
+  }
+  uint64_t contentHash = vtResolveComputeContentHash(pRes->colMap, pRes->tagMap);
+
+  if (!stStreamVtResolveMapLockAcquire()) {
+    return false;
+  }
+
+  if (!tsStreamVtResolveShare || tsStreamVtResolveShareSize <= 0) {
+    stStreamVtResolveClearLocked();
+    taosThreadMutexUnlock(&gVtResolveShareMapLock);
+    return false;
+  }
+
+  if (getRegisteredGeneration != NULL && (vtableGen == 0 || getRegisteredGeneration(pVnode, suid) != vtableGen)) {
+    taosThreadMutexUnlock(&gVtResolveShareMapLock);
+    return false;
+  }
+
+  if (!stStreamVtResolveApplyFloorLocked(vgId, vtableGen, generationFloor)) {
+    taosThreadMutexUnlock(&gVtResolveShareMapLock);
+    return false;
+  }
+
+  SVtResolveGroupKey groupKey;
+  memset(&groupKey, 0, sizeof(groupKey));
+  groupKey.vgId = vgId;
+  groupKey.suid = suid;
+
+  SVtResolveGroup *pGroup = stStreamVtResolveGetGroupLocked(&groupKey, vtableGen);
+  if (pGroup == NULL) {
+    taosThreadMutexUnlock(&gVtResolveShareMapLock);
+    return false;
+  }
+
+  SVtResolveEntryKey entryKey;
+  memset(&entryKey, 0, sizeof(entryKey));
+  entryKey.uid = uid;
+  if (fingerprint != NULL) {
+    entryKey.fingerprint[0] = fingerprint[0];
+    entryKey.fingerprint[1] = fingerprint[1];
+  }
+
+  SStreamVtResolvePayload **ppExisting = taosHashGet(pGroup->pEntries, &entryKey, sizeof(entryKey));
+  if (ppExisting != NULL && *ppExisting != NULL) {
+    SStreamVtResolvePayload *pExisting = *ppExisting;
+    if (pExisting->contentHash == contentHash && vtResolvePayloadEquals(pExisting, pRes->colMap, pRes->tagMap)) {
+      atomic_add_fetch_32(&pExisting->refCount, 1);
+      atomic_add_fetch_64(&gVtResolveShareHits, 1);
+      taosThreadMutexUnlock(&gVtResolveShareMapLock);
+
+      SSHashObj *oldColMap = pRes->colMap;
+      SSHashObj *oldTagMap = pRes->tagMap;
+      pRes->pShared = pExisting;
+      pRes->colMap = pExisting->colMap;
+      pRes->tagMap = pExisting->tagMap;
+      tSimpleHashCleanup(oldColMap);
+      tSimpleHashCleanup(oldTagMap);
+      return true;
+    }
+    // Remote multi-hop change under the same local vtableGen: evict the stale
+    // registry slot first (readers still pinning pExisting stay untouched).
+    int32_t removeCode = taosHashRemove(pGroup->pEntries, &entryKey, sizeof(entryKey));
+    if (removeCode != TSDB_CODE_SUCCESS) {
+      qError("failed to remove stale vt_resolve share entry vgId:%d uid:%" PRId64 ", code:%d", vgId, uid,
+             removeCode);
+    }
+  }
+
+  int64_t budget = tsStreamVtResolveShareSize;
+  if (payloadBytes > budget - atomic_load_64(&gVtResolveShareTotalBytes)) {
+    (void)stStreamVtResolveEvictIdleLocked();
+    if (payloadBytes > budget - atomic_load_64(&gVtResolveShareTotalBytes)) {
+      taosThreadMutexUnlock(&gVtResolveShareMapLock);
+      return false;
+    }
+    // Idle eviction may have removed an empty group; re-acquire cleanly.
+    pGroup = stStreamVtResolveGetGroupLocked(&groupKey, vtableGen);
+    if (pGroup == NULL) {
+      taosThreadMutexUnlock(&gVtResolveShareMapLock);
+      return false;
+    }
+  }
+
+  SStreamVtResolvePayload *pNew = taosMemoryCalloc(1, sizeof(*pNew));
+  if (pNew == NULL) {
+    taosThreadMutexUnlock(&gVtResolveShareMapLock);
+    return false;
+  }
+  pNew->colMap = pRes->colMap;
+  pNew->tagMap = pRes->tagMap;
+  pNew->refCount = 2;  // 1 registry + 1 caller SVTableResolveResult
+  pNew->bytes = payloadBytes;
+  pNew->vtableGen = vtableGen;
+  pNew->contentHash = contentHash;
+
+  int32_t code = taosHashPut(pGroup->pEntries, &entryKey, sizeof(entryKey), &pNew, POINTER_BYTES);
+  if (code != TSDB_CODE_SUCCESS) {
+    // Caller keeps ownership of pRes->colMap/tagMap; free only the shell.
+    taosMemoryFree(pNew);
+    taosThreadMutexUnlock(&gVtResolveShareMapLock);
+    return false;
+  }
+
+  atomic_add_fetch_64(&gVtResolveShareTotalBytes, payloadBytes);
+  atomic_add_fetch_64(&gVtResolveShareEntryCount, 1);
+  atomic_add_fetch_64(&gVtResolveShareMisses, 1);
+  pRes->pShared = pNew;
+  taosThreadMutexUnlock(&gVtResolveShareMapLock);
+  return true;
+}
+
+bool stStreamVtResolveCacheIntern(int32_t vgId, int64_t suid, const uint64_t fingerprint[2], int64_t vtableGen,
+                                  int64_t uid, SVTableResolveResult *pRes) {
+  return stStreamVtResolveCacheInternChecked(vgId, suid, fingerprint, vtableGen, 0, uid, pRes, NULL, NULL);
+}
+
+void stStreamVtResolveCacheCleanupVg(int32_t vgId) {
+  if (!stStreamVtResolveMapLockAcquire()) {
+    return;
+  }
+  if (stStreamVtResolveCleanupVgLocked(vgId, 0) && gVtResolveShareVgFloors != NULL &&
+      taosHashGet(gVtResolveShareVgFloors, &vgId, sizeof(vgId)) != NULL) {
+    int32_t code = taosHashRemove(gVtResolveShareVgFloors, &vgId, sizeof(vgId));
+    if (code != TSDB_CODE_SUCCESS) {
+      qError("failed to remove vt_resolve share generation floor, vgId:%d, code:%d", vgId, code);
+    }
+  }
+  taosThreadMutexUnlock(&gVtResolveShareMapLock);
+}
+
+void stStreamVtResolveCacheCleanupSuid(int32_t vgId, int64_t suid, int64_t dropGen) {
+  if (!stStreamVtResolveMapLockAcquire()) {
+    return;
+  }
+  if (gVtResolveShareMap != NULL) {
+    SVtResolveGroupKey key;
+    memset(&key, 0, sizeof(key));
+    key.vgId = vgId;
+    key.suid = suid;
+    SVtResolveGroup *pGroup = taosHashGet(gVtResolveShareMap, &key, sizeof(key));
+    if (pGroup != NULL && pGroup->vtableGen < dropGen) {
+      int32_t code = taosHashRemove(gVtResolveShareMap, &key, sizeof(key));
+      qDebug("drop vt_resolve share group vgId:%d suid:%" PRId64 ", generation:%" PRId64 ", code:%d", vgId, suid,
+             dropGen, code);
+    }
+  }
+  taosThreadMutexUnlock(&gVtResolveShareMapLock);
+}
+
+void stStreamVtResolveCacheClearAll(void) {
+  if (!stStreamVtResolveMapLockAcquire()) {
+    return;
+  }
+  if (gVtResolveShareMap != NULL) {
+    taosHashClear(gVtResolveShareMap);
+    gVtResolveShareNoIdleAtSeq = atomic_load_64(&gVtResolveShareIdleSeq);
+  }
+  if (gVtResolveShareVgFloors != NULL) {
+    taosHashClear(gVtResolveShareVgFloors);
+  }
+  atomic_store_64(&gVtResolveShareHits, 0);
+  atomic_store_64(&gVtResolveShareMisses, 0);
+  atomic_store_64(&gVtResolveShareEvictions, 0);
+  taosThreadMutexUnlock(&gVtResolveShareMapLock);
+}
+
+int64_t stStreamVtResolveCacheGetTotalBytes(void) { return atomic_load_64(&gVtResolveShareTotalBytes); }
+
+void stStreamVtResolveCacheGetStats(SStreamVtResolveShareStats *pStats) {
+  if (pStats == NULL) return;
+  pStats->totalBytes = atomic_load_64(&gVtResolveShareTotalBytes);
+  pStats->budgetBytes = tsStreamVtResolveShareSize;
+  pStats->entryCount = atomic_load_64(&gVtResolveShareEntryCount);
+  pStats->hits = atomic_load_64(&gVtResolveShareHits);
+  pStats->misses = atomic_load_64(&gVtResolveShareMisses);
+  pStats->evictions = atomic_load_64(&gVtResolveShareEvictions);
+}
+
 int32_t streamVTableInfoCacheInit(SStreamVTableInfoCache *pCache) {
   if (pCache == NULL) return TSDB_CODE_INVALID_PARA;
   taosInitRWLatch(&pCache->lock);
@@ -2058,8 +2865,15 @@ void streamVTableResolveResultDestroy(void *ptr) {
   if (!ptr) return;
   SVTableResolveResult *pRes = *(SVTableResolveResult **)ptr;
   if (pRes == NULL) return;
-  tSimpleHashCleanup(pRes->colMap);
-  tSimpleHashCleanup(pRes->tagMap);
+  if (pRes->pShared != NULL) {
+    stStreamVtResolvePayloadUnref(pRes->pShared);
+    pRes->pShared = NULL;
+    pRes->colMap = NULL;
+    pRes->tagMap = NULL;
+  } else {
+    tSimpleHashCleanup(pRes->colMap);
+    tSimpleHashCleanup(pRes->tagMap);
+  }
   taosMemoryFree(pRes->groupTableName);
   taosMemoryFree(pRes);
 }
@@ -2557,6 +3371,11 @@ static SStreamTriggerReaderInfo* createStreamReaderInfo(void* pTask, const SStre
         TSDB_CODE_STREAM_NOT_TABLE_SCAN_PLAN);
     sStreamReaderInfo->pTagCond = sStreamReaderInfo->triggerAst->pTagCond;
     sStreamReaderInfo->pTagIndexCond = sStreamReaderInfo->triggerAst->pTagIndexCond;
+    if (tsStreamVtResolveShare && tsStreamVtResolveShareSize > 0 && sStreamReaderInfo->isVtableStream) {
+      stStreamVtResolveComputeTagFilterFingerprint(sStreamReaderInfo->pTagCond, sStreamReaderInfo->pTagIndexCond,
+                                                   sStreamReaderInfo->tagFilterFingerprint);
+      sStreamReaderInfo->tagFilterFingerprintValid = true;
+    }
     sStreamReaderInfo->pConditions = sStreamReaderInfo->triggerAst->pNode->pConditions;
     STREAM_CHECK_RET_GOTO(filterInitFromNode(sStreamReaderInfo->pConditions, &sStreamReaderInfo->pFilterInfo, 0, NULL));
     STREAM_CHECK_RET_GOTO(nodesStringToList(pMsg->msg.trigger.partitionCols, &sStreamReaderInfo->partitionCols));
