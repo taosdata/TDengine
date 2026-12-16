@@ -583,6 +583,8 @@
   // the feature can never interpret a persistence request as a plain stream creation.
   TD_DEF_MSG_TYPE(TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST, "create-stream-notify-persist", SCMCreateStreamReq,
                   SCMCreateStreamRsp)
+  // cls heartbeat thread -> mnode write thread: apply/save a CLS response (everything of cls that creates a transaction)
+  TD_DEF_MSG_TYPE(TDMT_MND_CLS_APPLY, "cls-apply", NULL, NULL)
   TD_CLOSE_MSG_SEG(TDMT_MND_EXT_MSG)
 
   TD_NEW_MSG_SEG(TDMT_MND_XNODE_MSG)  //10 << 8
@@ -604,6 +606,7 @@
   TD_DEF_MSG_TYPE(TDMT_MND_DROP_XNODE_JOB, "drop-xnode-job", NULL, NULL)
   TD_DEF_MSG_TYPE(TDMT_MND_UPDATE_XNODE_AGENT, "update-xnode-agent", NULL, NULL)
   TD_DEF_MSG_TYPE(TDMT_MND_RESTART_XNODE, "restart-xnode", NULL, NULL)
+  TD_DEF_MSG_TYPE(TDMT_MND_UNDRAIN_XNODE, "undrain-xnode", NULL, NULL)
   TD_CLOSE_MSG_SEG(TDMT_MND_XNODE_MSG)
 
   TD_NEW_MSG_SEG(TDMT_MAX_MSG)  // msg end mark

@@ -1,6 +1,6 @@
 import Link from '@docusaurus/Link';
 
-## 24. ORC read parameters {#orc-读取参数}
+## 24. ORC read parameters {#orc-read-parameters}
 
 The following 3 named keys belong inside the ORC DSN for `taosx run --from`; they are not standalone CLI options. Direct DSN defaults do not replace graphical UI initial values. This table does not cover all transformation, target database write, source query, resource, or health settings. For operation, verification, and Troubleshooting, see [ORC command-line import](../03-data-ingestion/07-files/02-orc.md).
 
@@ -12,7 +12,7 @@ The format is `orc:/absolute/path/sample.orc?batch_size=1000&projection=ts,devic
 | <Link id="orc-source-projection" /> `projection`<br />Comma-separated root field names or ORC type IDs | All columns<br />Unit: none | No; selects columns from each input file's root schema | First attempts the entire list as nonnegative integers, then, on failure, matches the entire list by name. Do not mix them. Names are case-sensitive; unknown entries may be ignored. Numbers are ORC root field type IDs, not zero-based positions. Entry order does not change file field order. Retain all fields required for mapping after selection. |
 | <Link id="orc-source-unprocessed-batches" /> `unprocessed_batches`<br />Nonnegative integer; retain the default initially | Unset during parsing; runtime uses 64<br />Unit: batches | No; creates the batch channel between reading and processing/writing | Limits pending batches in this pipeline, not file count, total rows, disk cache volume, or checkpoints. Blank means unset. Increasing it may consume more memory without improving throughput or adding durable cache. |
 
-### 24.1 File selection and column projection {#文件选择与列投影}
+### 24.1 File selection and column projection {#file-selection-and-column-projection}
 
 Separate multiple files with commas in the DSN path. Leading/trailing whitespace is removed from each path and empty segments are ignored. This is not directory scanning or shell wildcard expansion. Multiple files are read concurrently without a promised global order. First check each file's completeness, schema, and permissions. If paths contain commas, first use unambiguous isolated paths.
 

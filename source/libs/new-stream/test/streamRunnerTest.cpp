@@ -6364,6 +6364,7 @@ TEST_F(StreamRunnerTest, AlignedOutputIncludesTheRoundOnTableCreationRetry) {
 struct AdmissionBatchTransport {
   std::vector<std::vector<char>> arrivals;
   std::vector<int32_t>           replies;
+  std::vector<int32_t>           affectedRows;
   int32_t                        routed = 0;
   int32_t                        released = 0;
   int32_t                        resumed = 0;
@@ -6386,6 +6387,7 @@ struct AdmissionBatchTransport {
     SDataBuf rsp = {};
     if (reply == 0) {
       SSubmitRsp2 result = {};
+      result.affectedRows = i < state->affectedRows.size() ? state->affectedRows[i] : 0;
       SEncoder    enc = {};
       tEncoderInit(&enc, nullptr, 0);
       EXPECT_EQ(0, tEncodeSSubmitRsp2(&enc, &result));
@@ -6466,6 +6468,7 @@ class StreamRunnerAdmissionBatchTest : public StreamRunnerTest {
     int64_t key[2] = {task_.task.streamId, 0};
     ASSERT_EQ(0, taosHashPut(gStreamGrpTableHash, key, sizeof(key), &table, sizeof(table)));
     auto *inserter = params->streamInserterParam;
+    inserterParam_ = inserter;
     inserter->tbType = TSDB_NORMAL_TABLE;
     inserter->pFields = taosArrayInit(2, sizeof(SFieldWithOptions));
     for (auto &col : columns) {
@@ -6515,7 +6518,79 @@ class StreamRunnerAdmissionBatchTest : public StreamRunnerTest {
   SQueryAutoQWorkerPoolCB worker_ = {};
   SMsgCb                  msgCb_ = {};
   DataSinkHandle          sink_ = nullptr;
+  SStreamInserterParam   *inserterParam_ = nullptr;
 };
+
+// Exercise Runner -> real inserter -> encoded submit -> reply -> Runner stats.
+class BoundStreamRunnerOutputTest : public StreamRunnerAdmissionBatchTest,
+                                    public ::testing::WithParamInterface<int8_t> {
+ protected:
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(StreamRunnerAdmissionBatchTest::SetUp());
+    task_.addOptions &= ~STREAM_OPTION_TIME_ALIGN;
+    request_.resultAdmission = {};
+    request_.precision = GetParam();
+    request_.gid = 0;
+    task_.output.outTblType = TSDB_SUPER_TABLE;
+    inserterParam_->tbType = TSDB_SUPER_TABLE;
+    inserterParam_->suid = 88;
+    inserterParam_->sver = 1;
+    for (auto *block : gCalls.executeBlocks) {
+      auto *ts = static_cast<SColumnInfoData *>(taosArrayGet(block->pDataBlock, 0));
+      ts->info.precision = GetParam();
+    }
+  }
+  void expectVersions(int64_t expected) {
+    for (const auto &bytes : transport_.arrivals) {
+      const auto *msg = reinterpret_cast<const SSubmitReq2Msg *>(bytes.data());
+      EXPECT_EQ(expected, be64toh(msg->version));
+    }
+  }
+};
+
+TEST_P(BoundStreamRunnerOutputTest, CrossPrecisionPreservesOrdinaryWriteError) {
+  request_.precision = (GetParam() + 2) % 3;
+  transport_.replies = {TSDB_CODE_TDB_TIMESTAMP_OUT_OF_RANGE};
+  EXPECT_EQ(TSDB_CODE_TDB_TIMESTAMP_OUT_OF_RANGE, stRunnerTaskExecute(&task_, &request_, 1000));
+  ASSERT_EQ(1u, transport_.arrivals.size());
+  expectVersions(1);
+  EXPECT_EQ(0u, RotateRunnerSnapshot().period.runner.outputRows);
+}
+
+TEST_P(BoundStreamRunnerOutputTest, CountsOnlyRowsAcknowledgedByFilteredSubmits) {
+  auto *mixed = makeCacheBlock({100, 101, 102}, {7, 8, 9});
+  ASSERT_NE(nullptr, mixed);
+  ownedBlocks_.push_back(mixed);
+  static_cast<SColumnInfoData *>(taosArrayGet(mixed->pDataBlock, 0))->info.precision = GetParam();
+  gCalls.executeBlocks = {mixed};
+  gCalls.executeFinished = {true};
+  transport_.replies = {0};
+  transport_.affectedRows = {1};
+  ASSERT_EQ(0, stRunnerTaskExecute(&task_, &request_, 1000));
+  ASSERT_EQ(1u, transport_.arrivals.size());
+  expectVersions(STREAM_BOUND_OUTPUT_SUBMIT_VERSION + GetParam());
+  const auto snapshot = RotateRunnerSnapshot();
+  EXPECT_EQ(1u, snapshot.period.runner.outputRows);
+  EXPECT_EQ(1u, snapshot.period.runner.outputBlocks);
+  EXPECT_GT(snapshot.runnerGauges.lastOutputAtMs, 0);
+}
+
+TEST_P(BoundStreamRunnerOutputTest, EmptyRepliesDoNotAdvanceOutputGauge) {
+  transport_.replies = {0, 0};
+  transport_.affectedRows = {0, 0};
+  ASSERT_EQ(0, stRunnerTaskExecute(&task_, &request_, 1000));
+  ASSERT_EQ(2u, transport_.arrivals.size());
+  expectVersions(STREAM_BOUND_OUTPUT_SUBMIT_VERSION + GetParam());
+  const auto snapshot = RotateRunnerSnapshot();
+  EXPECT_EQ(0u, snapshot.period.runner.outputRows);
+  EXPECT_EQ(0u, snapshot.period.runner.outputBlocks);
+  EXPECT_EQ(0, snapshot.runnerGauges.lastOutputAtMs);
+}
+
+INSTANTIATE_TEST_SUITE_P(AllPrecisions, BoundStreamRunnerOutputTest,
+                        ::testing::Values(TSDB_TIME_PRECISION_MILLI,
+                                          TSDB_TIME_PRECISION_MICRO,
+                                          TSDB_TIME_PRECISION_NANO));
 
 TEST_F(StreamRunnerAdmissionBatchTest, ResumesOnlyTheDeferredBatchBeforeAnsweringCalc) {
   duplicateWake_ = true;

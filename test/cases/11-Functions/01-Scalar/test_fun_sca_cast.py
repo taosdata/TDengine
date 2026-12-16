@@ -1697,3 +1697,75 @@ class TestFunCast:
         self.do_army_cast()
         self.do_system_test_cast()
         self.do_cast_to_json_invalid()
+
+
+    def test_cast_json_scalar(self):
+        """CAST JSON scalar values produced by the -> operator
+
+        1. Create a super table with a JSON tag and two child tables
+        2. CAST info->'site' to VARCHAR and NCHAR preserves the string content
+        3. CAST JSON string/number/bool/null values to VARCHAR, BIGINT and BOOL
+        4. Reject CAST of a non-empty JSON object with an explicit error
+
+        Catalog:
+            - Scalar Functions
+
+        Since: v3.5.0.0
+
+        Labels: common,ci
+
+        Jira: 7211126266
+
+        History:
+            - 2026-12-15 wpan Add JSON scalar CAST regression coverage
+        """
+        db = "repro_json_cast_test"
+        tdSql.execute(f"drop database if exists {db}")
+        tdSql.execute(f"create database {db}")
+        tdSql.execute(f"use {db}")
+        tdSql.execute("create stable devices (ts timestamp, val double) tags (info json)")
+        tdSql.execute(
+            """create table dev_a using devices tags ('{"site":"BJ","model":"A1","level":12.5,"enabled":true,"empty":null}')"""
+        )
+        tdSql.execute(
+            """create table dev_b using devices tags ('{"site":"SZ","model":"B2","level":7,"enabled":false}')"""
+        )
+        tdSql.execute("insert into dev_a values (now, 1)")
+        tdSql.execute("insert into dev_b values (now, 2)")
+
+        tdSql.query(
+            "select info->'site', cast(info->'site' as varchar(20)), "
+            "cast(info->'site' as nchar(20)) from devices order by val"
+        )
+        tdSql.checkRows(2)
+        tdSql.checkData(0, 0, '"BJ"')
+        tdSql.checkData(0, 1, "BJ")
+        tdSql.checkData(0, 2, "BJ")
+        tdSql.checkData(1, 0, '"SZ"')
+        tdSql.checkData(1, 1, "SZ")
+        tdSql.checkData(1, 2, "SZ")
+
+        tdSql.query(
+            "select cast(info->'level' as varchar(20)), cast(info->'level' as bigint), "
+            "cast(info->'enabled' as varchar(10)), cast(info->'enabled' as bool), "
+            "cast(info->'empty' as varchar(10)) from devices order by val"
+        )
+        tdSql.checkRows(2)
+        tdSql.checkData(0, 0, "12.5")
+        tdSql.checkData(0, 1, 12)
+        tdSql.checkData(0, 2, "true")
+        tdSql.checkData(0, 3, True)
+        tdSql.checkData(0, 4, None)
+        tdSql.checkData(1, 0, "7")
+        tdSql.checkData(1, 1, 7)
+        tdSql.checkData(1, 2, "false")
+        tdSql.checkData(1, 3, False)
+        tdSql.checkData(1, 4, None)
+
+        tdSql.query("select cast(info->'site' as varchar(1)) from devices order by val")
+        tdSql.checkRows(2)
+        tdSql.checkData(0, 0, "B")
+        tdSql.checkData(1, 0, "S")
+
+        tdSql.error("select cast(info as varchar(20)) from devices")
+        tdSql.execute(f"drop database if exists {db}")

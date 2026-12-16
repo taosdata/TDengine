@@ -19,7 +19,7 @@ Entry point: taosExplorer → Data In → PostgreSQL.
 
 The reading host is taosX or the selected taosX-Agent, and needs access to the database and selected schema/tables. The PostgreSQL administrator provides the authentication account and source objects.
 
-## 1. Prepare a Small Data Range {#准备小范围数据}
+## 1. Prepare a Small Data Range {#prepare-a-small-data-range}
 
 This example uses source table `public.readings`, with fields `ts`, `device`, and `temperature`. Confirm whether `ts` is a time column with or without a time zone, and record a one-minute window known to contain data. An authorized TDengine TSDB administrator creates the following in taosExplorer's Data Browser or the taos CLI:
 
@@ -36,7 +36,7 @@ TAGS (device VARCHAR(32));
 | TLS | Prepare a CA according to service policy, and client certificate and private key if necessary. Place files on the reading host, accessible to the service identity. |
 | Time and target | Confirm source column types, session time zone, and target precision. Obtain target write permissions and record a committed test window. |
 
-## 2. Configure and Start {#配置与启动}
+## 2. Configure and Start {#configure-and-start}
 
 1. Add a PostgreSQL data source and select target database `postgres_demo`. Enter the actual host, port, database, user, and password, and select an agent if needed.
 2. Configure SSL mode according to source requirements. The application name identifies connections at the source; use a traceable name. Check connectivity.
@@ -62,7 +62,7 @@ Under **Authentication**, enter the source read-only account and password. Confi
 
 </details>
 
-### 2.1 Samples and Mapping {#样例与映射操作}
+### 2.1 Samples and Mapping {#samples-and-mapping}
 
 This example maps `ts`, `device`, and `temperature`. Check time according to whether the source column has a time zone; do not apply millisecond-integer settings from message sources. For multi-column models, also check fixed-point precision and every result column.
 
@@ -79,7 +79,7 @@ In the actual task, compare types, nulls, and representative values column by co
 
 </details>
 
-## 3. Time and Query Range {#时间与查询范围}
+## 3. Time and Query Range {#time-and-query-range}
 
 | Connection item | Configuration |
 | --- | --- |
@@ -106,7 +106,7 @@ The SQL template is a single-line input. The following image shows the end of th
 
 ![PostgreSQL time boundaries and ordering at the end of the same SQL template](../../assets/postgres-query-sql-end-v34312.webp)
 
-For a column without a time zone that stores wall-clock time in the task time zone, change the example condition to `ts >= ${start_no_tz} AND ts < ${end_no_tz}`. Literals with and without offsets both expand to seconds, with quotes already added by taosX. See [Time Placeholders](01-relational-rules.md#时间占位符) for expansion and [Time and Time Zone](01-relational-rules.md#time-and-time-zone) for the task time zone source and template-dependent offset limits. The page's time settings do not mean the source connection session has been adjusted automatically. Ask the source administrator to confirm, especially when source SQL includes implicit type conversions.
+For a column without a time zone that stores wall-clock time in the task time zone, change the example condition to `ts >= ${start_no_tz} AND ts < ${end_no_tz}`. Literals with and without offsets both expand to seconds, with quotes already added by taosX. See [Time Placeholders](01-relational-rules.md#time-placeholders) for expansion and [Time and Time Zone](01-relational-rules.md#time-and-time-zone) for the task time zone source and template-dependent offset limits. The page's time settings do not mean the source connection session has been adjusted automatically. Ask the source administrator to confirm, especially when source SQL includes implicit type conversions.
 
 For query interval, delay, and device partitioning, see [Common Relational Database Rules](01-relational-rules.md). Start with a bounded window before configuring continuous queries. Assess late-arriving historical source data separately.
 
@@ -114,7 +114,7 @@ For direct source DSN types, defaults, conditions for TLS files to take effect, 
 
 The UI initially sets the query interval to 1 day and delay to 0 seconds; explicitly set a small exercise window. The initial sample limit is 5 rows and request timeout is 30 seconds. Available samples only show that this trial read succeeded. After samples, mapping, and target preview are complete, start the task and verify the complete window's results.
 
-### 3.1 Querying a BIGINT Millisecond Time Source {#查询源为-bigint-毫秒时间时}
+### 3.1 Querying a BIGINT Millisecond Time Source {#querying-a-bigint-millisecond-time-source}
 
 Some source tables store Unix milliseconds in `epoch_ms BIGINT` rather than a date type. Do not compare the source column directly with date placeholders. First convert the task window to integers in the same units in SQL. With the task configured in UTC, the source session time zone confirmed by the administrator, and whole-day read windows, use:
 
@@ -129,7 +129,7 @@ Use `${start_date}` and `${end_date}` as a pair. They expand to dates in the tas
 
 `EXTRACT(EPOCH ...)` returns seconds; multiply by `1000` to compare with a millisecond column. Do not use that multiplier for seconds or microseconds. First record the expected millisecond integers for the window boundaries in the PostgreSQL client, then recheck row counts with the same SQL. Finally map `epoch_ms` to the target timestamp in milliseconds, and compare target row counts and time boundaries.
 
-## 4. Advanced Options and Write Error Policies {#高级选项与写入异常策略}
+## 4. Advanced Options and Write Error Policies {#advanced-options-and-write-error-policies}
 
 Expand **Advanced Options** first and record read concurrency, batch, health monitoring, and queue settings. Establish a small-window baseline before adjusting settings individually. Then check **Error Handling Policy**, especially null times, numeric conversion, and string length. Allowing automatic schema changes does not migrate PostgreSQL constraints, indexes, or transactional semantics. Archiving or discarding can also leave fewer target rows than the source query results.
 
@@ -141,11 +141,11 @@ For direct DSN defaults, zero values, and actually supported options, see [Advan
 
 For viewing actual archives and backfilling, see [Write Errors and Invalid Data](../03-processing-and-modeling/05-write-errors.md). For tuning, see [Tuning and Resource Control](../../08-operations/05-tuning-and-resources.md).
 
-## 5. Verification {#验收}
+## 5. Verification {#verification}
 
 Run `SELECT ts, temperature, device FROM postgres_demo.t_d001 ORDER BY ts LIMIT 20;` in taosExplorer's Data Browser or the taos CLI, replacing example `d001` with the child table for the actual device. Compare times, numeric values, nulls, and devices against the same source window.
 
-## 6. Troubleshooting {#故障排查}
+## 6. Troubleshooting {#troubleshooting}
 
 | Symptom | Checks |
 | --- | --- |
@@ -155,6 +155,6 @@ Run `SELECT ts, temperature, device FROM postgres_demo.t_d001 ORDER BY ts LIMIT 
 
 For other task, write, and runtime issues, see [Troubleshooting by Symptom](../../08-operations/06-troubleshooting.md).
 
-## 7. Stop, Resume, and Limitations {#停止恢复与限制}
+## 7. Stop, Resume, and Limitations {#stop-resume-and-limitations}
 
 Retain the original task and verified windows. After starting the original task, check the interrupted range. Window queries do not automatically migrate PostgreSQL constraints, indexes, functions, or all historical changes. Test special types and precision separately before expanding the migration scope.

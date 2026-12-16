@@ -121,8 +121,7 @@ class TestWalCorruptionThreeReplica:
         tdLog.debug(f"start to execute {__file__}")
 
     def test_wal_corruption_three_replica(self):
-        """taosd starts normally and queries succeed after WAL corruption
-           on a follower dnode in a 3-replica database
+        """taosd starts and queries succeed after follower WAL corruption in a 3-replica database
 
         1. Check 3 dnodes are ready
         2. ALTER ALL DNODES 'walDeleteOnCorruption' '1'
@@ -137,6 +136,7 @@ class TestWalCorruptionThreeReplica:
         Since: v3.3.6.x
 
         Labels: ci,cluster,integration,functional
+
         Jira: None
 
         History:

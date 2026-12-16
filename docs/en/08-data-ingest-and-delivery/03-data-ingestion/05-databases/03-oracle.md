@@ -19,7 +19,7 @@ Entry point: taosExplorer → Data In → Oracle.
 
 The actual reading host is taosX or the selected taosX-Agent host. It needs matching Oracle client runtime dependencies and permission to read source tables.
 
-## 1. Prerequisites {#前置条件}
+## 1. Prerequisites {#prerequisites}
 
 Ask the DBA for the host, port, service identifier, authentication details, and read-only test objects. Confirm that the actual service process can load the client libraries. Working Oracle tools in an interactive terminal do not prove that service dependencies are complete.
 
@@ -38,7 +38,7 @@ CREATE STABLE oracle_demo.temperatures (ts TIMESTAMP, temperature DOUBLE)
 TAGS (device VARCHAR(32));
 ```
 
-## 2. Minimal Configuration {#最小配置}
+## 2. Minimal Configuration {#minimal-configuration}
 
 1. Add an Oracle data source, select the target database and agent, enter the DBA-provided connection details, and check connectivity.
 2. Enter the following SQL template, set the confirmed window's start and end times, and specify the time zone. This template is not a statement to execute directly in the taos CLI.
@@ -64,7 +64,7 @@ Under **SQL Query**, configure this page's template and start/end times known to
 
 </details>
 
-### 2.1 Samples and Mapping {#样例与映射操作}
+### 2.1 Samples and Mapping {#samples-and-mapping}
 
 The SQL in this example uses quoted lowercase aliases. Select the recognized `ts`, `device`, and `temperature` rather than copying the uppercase column names in the image below.
 
@@ -81,9 +81,9 @@ This page's temperature SQL uses quoted lowercase aliases. Map the recognized `t
 
 </details>
 
-## 3. Dates and Scheduling {#日期与定时计划}
+## 3. Dates and Scheduling {#dates-and-scheduling}
 
-### 3.1 Connection and Query Fields {#连接与查询字段}
+### 3.1 Connection and Query Fields {#connection-and-query-fields}
 
 | Setting | Purpose and configuration |
 | --- | --- |
@@ -91,7 +91,7 @@ This page's temperature SQL uses quoted lowercase aliases. Map the recognized `t
 | User and password | Use an Oracle identity that can read the test objects, not TDengine credentials. |
 | Minimum/maximum connections | Limit the source connection pool. The minimum cannot exceed the maximum. Set these according to source connection quotas; do not raise the maximum merely to speed up reads. |
 | Connection timeout | Although labeled Connection Timeout, this controls recycling of idle pool connections, in seconds. It is not a timeout for connection establishment, pool acquisition, SQL execution, or sample requests. It cannot stop slow queries; see the parameter reference below. |
-| Subtable fields | Pair with the SQL template and enter a DISTINCT query. See [Table Partitioning Configuration](01-relational-rules.md#目标建模与分表). |
+| Subtable fields | Pair with the SQL template and enter a DISTINCT query. See [Table Partitioning Configuration](01-relational-rules.md#target-modeling-and-table-partitioning). |
 | Query interval, delay | Initial UI values are 1 day and 0 seconds respectively. Reduce the range explicitly for the exercise; set production delay according to lag before committed data becomes visible. |
 | Sample rows/request timeout | Initial UI values are 5 rows/30 seconds. These apply only to trial reads, not verification of a complete window. |
 
@@ -101,7 +101,7 @@ This page's temperature SQL uses quoted lowercase aliases. Map the recognized `t
 
 For pool defaults, environment variable precedence, and the full set of named parameters, see [Oracle Read Parameters](../../09-reference/03-dsn-and-parameters.md#oracle-read-options). Pool parameters not explicitly set in the source DSN may also be affected by environment variables of the actual reading process. Confirm final values and source quotas before adjusting read concurrency. taosX runs `ALTER SESSION SET TIME_ZONE` to set the source session. For fixed-offset limits and source-type read rules, see [Time and Time Zone](01-relational-rules.md#time-and-time-zone). taosExplorer writes the start using the page offset in effect when it is set and explicitly writes that offset to `time_zone`. Editing without changing the start preserves the original start/end times and task time zone.
 
-To set a timeout for an individual database round trip during production reads, see [Oracle Source Process Environment](../../09-reference/02-configuration.md#oracle-源进程环境). This call timeout requires the corresponding Oracle client. It does not cover the total duration of complete SQL execution or sample retrieval and is not interchangeable with the UI's Connection Timeout.
+To set a timeout for an individual database round trip during production reads, see [Oracle Source Process Environment](../../09-reference/02-configuration.md#oracle-source-process-environment). This call timeout requires the corresponding Oracle client. It does not cover the total duration of complete SQL execution or sample retrieval and is not interchangeable with the UI's Connection Timeout.
 
 For query interval and delay in continuous queries, see [Common Relational Database Rules](01-relational-rules.md). For batch ingestion, consider fixed-interval or Cron scheduled window synchronization. The trigger schedule determines when to query, the query interval determines window length, and the maximum windows per round limits processing per round. Keep these separate.
 
@@ -111,7 +111,7 @@ For scheduled tasks, confirm both the trigger time zone and source SQL time inte
 
 :::
 
-### 3.2 Configure a Scheduled Window Round {#配置一轮定时窗口}
+### 3.2 Configure a Scheduled Window Round {#configure-a-scheduled-window-round}
 
 **Schedule** is a separate area near the bottom of the task creation form, not inside the **SQL Query** collapsible panel. Schedule settings appear only after selecting **Scheduled Window Synchronization**. If the area is absent, confirm the delivered taosX and taosExplorer combination first. An externally scheduled script is not the same feature.
 
@@ -135,7 +135,7 @@ Scheduled SQL must use a complete pair from `${start}`/`${end}`, `${start_no_tz}
 
 In a direct source DSN, `run_mode=scheduled_window` selects only a single round of window reads; it configures neither Cron nor a period. A single `taosx run` invocation does not become an automatic scheduled loop. Configure graphical task schedules in the **Schedule** area described above. Repeating the same `taosx run` command periodically does not provide the persistent checkpoints and recovery semantics of a service task. Continuous mode uses a fixed 10-second minimum real-time window; there is no separately configurable `live_sync_min_window` query key.
 
-### 3.3 Schedule Triggers Around Business Batches {#按业务批次安排触发}
+### 3.3 Schedule Triggers Around Business Batches {#schedule-triggers-around-business-batches}
 
 For example, suppose ingestion begins daily at 00:00, 04:00, 08:00, 12:00, 16:00, and 20:00, and each batch takes at most 2.5 hours. After DBA confirmation, set the first trigger to the next 03:00 in `Asia/Shanghai`, with a 240-minute period, or use `0 3,7,11,15,19,23 * * *`. Both trigger six times daily. This is a business example, not a recommendation for all Oracle systems.
 
@@ -150,7 +150,7 @@ ORDER BY INGEST_TS, ID;
 
 Map `READING_TS` to target business time and `METER_ID` to the child table identifier/tag. Do not put this example directly into the earlier test database containing only `READINGS`. Start the assessment with a 1-hour query interval and at most 4 windows per round. Processing up to four windows per round does not guarantee catching up with all data within four hours. Downtime backlogs can span multiple rounds; catching up requires sustained processing capacity greater than the incoming rate. Delay must cover the maximum lag from `INGEST_TS` until data is queryable after commit. Records added later with times before the confirmed boundary need a separate lookback.
 
-## 4. Advanced Options and Write Error Policies {#高级选项与写入异常策略}
+## 4. Advanced Options and Write Error Policies {#advanced-options-and-write-error-policies}
 
 Before submission, expand **Advanced Options** and check read concurrency, batches, write queues, and source connection pool quotas separately. Higher concurrency does not replace scheduling rounds or window budgets. Error policies affect only target writes; they do not fix OCI loading, source queries, or uncommitted Oracle data. Check NULLs, numeric boundaries, long strings, and times in the same window, and decide whether truncation, column expansion, or discarding is allowed before saving the task.
 
@@ -162,11 +162,11 @@ Read concurrency and output batches do not increase the window budget per round.
 
 For archive retrieval and assessing affected scope, see [Write Errors and Invalid Data](../03-processing-and-modeling/05-write-errors.md) and [Logs and Performance](../../08-operations/03-logs-and-performance.md).
 
-## 5. Verification {#验收}
+## 5. Verification {#verification}
 
 Query the actual device child table in taosExplorer's Data Browser or the taos CLI, for example `SELECT ts, temperature, device FROM oracle_demo.t_d001 ORDER BY ts LIMIT 20;`. Compare times, values, nulls, and devices against the same Oracle window. Use the column case shown by the mapping preview.
 
-## 6. Troubleshooting {#故障排查}
+## 6. Troubleshooting {#troubleshooting}
 
 | Symptom | Checks |
 | --- | --- |
@@ -177,6 +177,6 @@ Query the actual device child table in taosExplorer's Data Browser or the taos C
 
 For other task, write, and runtime issues, see [Troubleshooting by Symptom](../../08-operations/06-troubleshooting.md).
 
-## 7. Stop, Resume, and Limitations {#停止恢复与限制}
+## 7. Stop, Resume, and Limitations {#stop-resume-and-limitations}
 
 Stop the original task and save queries, schedules, mappings, and verified boundaries. After resuming, check interrupted windows. Failure retries can reread unconfirmed windows. Do not manufacture an appearance of catching up by skipping backlogs or changing the start time. Historical changes, deletions, and Oracle business objects are outside this task's general replication scope.

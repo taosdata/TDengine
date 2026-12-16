@@ -94,6 +94,38 @@ SStreamVcColsCache* sysTableScanAcquireVcColsCache(const SStoreMeta* pMeta, void
 
 namespace {
 
+TEST(VcColsCache, StreamScanCanBeCreatedWithoutReservingResultRows) {
+  SSlotDescNode slot{};
+  slot.type = QUERY_NODE_SLOT_DESC;
+  slot.dataType.type = TSDB_DATA_TYPE_BIGINT;
+  slot.dataType.bytes = sizeof(int64_t);
+  slot.output = true;
+  SListCell cell{nullptr, nullptr, reinterpret_cast<SNode*>(&slot)};
+  SNodeList slots{1, &cell, &cell};
+  SDataBlockDescNode desc{};
+  desc.pSlots = &slots;
+  SSystemTableScanPhysiNode scan{};
+  scan.scan.node.pOutputDataBlockDesc = &desc;
+  const char table[] = "ins_virtual_child_columns";
+  ASSERT_EQ(0, tNameAddTbName(&scan.scan.tableName, table, sizeof(table) - 1));
+
+  SExecTaskInfo task{};
+  SStreamRuntimeInfo runtime{};
+  SReadHandle handle{};
+  handle.streamRtInfo = &runtime;
+  SOperatorInfo* op = nullptr;
+  {
+    Stub stub;
+    stub.set(blockDataEnsureCapacity, +[](SSDataBlock*, uint32_t rows) -> int32_t {
+      return rows > 0 ? TSDB_CODE_OUT_OF_MEMORY : TSDB_CODE_SUCCESS;
+    });
+    ASSERT_EQ(0, createSysTableScanOperatorInfo(&handle, &scan, nullptr, "", &task, &op));
+  }
+  ASSERT_NE(nullptr, op);
+  EXPECT_EQ(32768, op->resultInfo.capacity);
+  destroyOperator(op);
+}
+
 TEST(VcColsCache, LegacyVnodeGenerationReclaimsOtherSuperTableEmptyResults) {
   constexpr int32_t vgId = 311;
   constexpr uint64_t fingerprint[2] = {1, 2};
@@ -11608,6 +11640,12 @@ struct ExternalWindowInput {
   int32_t                             broadcastFetchCode = TSDB_CODE_SUCCESS;
   bool                                observedPreparedSelection = false;
   bool                                requirePreparedSelection = true;
+  // Barrier hook: when non-zero, park inside the matching getNext call until
+  // releaseBlock is set. Used to hold a real execution in flight while a
+  // concurrent reset is attempted. Zero keeps every other test unaffected.
+  int32_t           blockAtGetNextCall = 0;
+  std::atomic<bool> enteredBlock{false};
+  std::atomic<bool> releaseBlock{false};
 };
 
 struct ExternalWindowInputBlockSpec {
@@ -11628,6 +11666,12 @@ struct ExternalWindowInputBlockSpec {
 int32_t externalWindowInputNext(SOperatorInfo *pOperator, SSDataBlock **ppBlock) {
   auto *pInput = static_cast<ExternalWindowInput *>(pOperator->info);
   ++pInput->getNextCalls;
+  if (pInput->blockAtGetNextCall != 0 && pInput->blockAtGetNextCall == pInput->getNextCalls) {
+    pInput->enteredBlock.store(true);
+    while (!pInput->releaseBlock.load()) {
+      std::this_thread::yield();
+    }
+  }
   if (pInput->collectReaderObservations && pOperator->pTaskInfo != nullptr &&
       pOperator->pTaskInfo->pStreamRuntimeInfo != nullptr) {
     pInput->getNextReuseModes.push_back(qStreamFetchReuseReader(pOperator->pTaskInfo->pStreamRuntimeInfo));
@@ -14121,6 +14165,70 @@ TEST_F(ExternalWindowOperatorTest, ReaderAggregateRejectsMalformedOrderAndMissin
     EXPECT_EQ(code, TSDB_CODE_STREAM_INTERNAL_ERROR);
     EXPECT_EQ(pBlock, nullptr);
   }
+}
+
+TEST_F(ExternalWindowOperatorTest, StreamResetIsRejectedWhileExecutionIsInFlight) {
+  // Pins the execute-vs-reset mutual exclusion that TD-7207665826 relies on: a
+  // real execution parks inside an operator callback (still holding the task
+  // owner), a concurrent reset must be refused with QRY_IN_EXEC and must not
+  // touch the operator state; once the execution finishes, reset and a further
+  // execution both succeed.
+  stub.set(qExchangeRequestReaderGroupOutput, externalWindowRequestReaderGroups);
+  stub.set(qExchangeReaderGroupOutputMode, externalWindowReaderGroupMode);
+  ExternalWindowFactoryOwner owner;
+  ASSERT_EQ(owner.initReaderAggregate(
+                {makeExternalWindowBlockSpec({11, 12}, {701, 801, 202, 202}, 1000, {1000, 1000}, 1, 1, MAIN_SCAN),
+                 makeExternalWindowEogSpec(202)},
+                {202}),
+            TSDB_CODE_SUCCESS);
+
+  owner.input()->blockAtGetNextCall = 1;
+  int32_t      execCode = TSDB_CODE_SUCCESS;
+  std::thread  exec([&] {
+    bool         finished = false;
+    SSDataBlock *pBlock = nullptr;
+    execCode = streamExecuteTask(owner.pTaskInfo, &pBlock, &finished);
+  });
+
+  // Bounded wait so a broken hook fails the test instead of hanging the run.
+  bool parked = false;
+  for (int32_t i = 0; i < 1000000 && !parked; ++i) {
+    if (owner.input()->enteredBlock.load()) {
+      parked = true;
+      break;
+    }
+    std::this_thread::yield();
+  }
+  if (!parked) {
+    // Release and join before failing: the std::thread destructor would run
+    // std::terminate() on a still-joinable thread (and a late callback would
+    // spin forever), skipping every later test in the binary.
+    owner.input()->releaseBlock.store(true);
+    exec.join();
+    FAIL() << "execution never reached the operator callback";
+  }
+
+  // The executing thread owns the task: reset must be refused and must not run
+  // the operator teardown. Check resetCalls, not getNextCalls -- the parked
+  // thread cannot advance getNextCalls anyway, whereas the reset callback bumps
+  // resetCalls, so only that counter proves the teardown did not run.
+  const int32_t getNextBefore = owner.input()->getNextCalls;
+  const int32_t resetBefore = owner.input()->resetCalls;
+  EXPECT_EQ(streamClearStatesForOperators(owner.pTaskInfo), TSDB_CODE_QRY_IN_EXEC);
+  EXPECT_EQ(owner.input()->getNextCalls, getNextBefore);
+  EXPECT_EQ(owner.input()->resetCalls, resetBefore);
+
+  owner.input()->releaseBlock.store(true);
+  exec.join();
+  EXPECT_EQ(execCode, TSDB_CODE_SUCCESS);
+
+  // Owner released: reset now succeeds and actually runs the reset callback,
+  // then a further execution succeeds too.
+  EXPECT_EQ(streamClearStatesForOperators(owner.pTaskInfo), TSDB_CODE_SUCCESS);
+  EXPECT_GT(owner.input()->resetCalls, resetBefore);
+  bool         finished = false;
+  SSDataBlock *pBlock = nullptr;
+  EXPECT_EQ(streamExecuteTask(owner.pTaskInfo, &pBlock, &finished), TSDB_CODE_SUCCESS);
 }
 
 TEST_F(ExternalWindowOperatorTest, ReaderAggregateLegacyRetainsFirstFetchedData) {
@@ -30332,7 +30440,31 @@ int                  fetchReceiveDestroyCalls = 0;
 int                  fetchReceiveStatsCalls = 0;
 int32_t              fetchReceiveStatsCode = 0;
 int                  fetchReceiveParamDestroyCalls = 0;
+int                  fetchReceiveEnsureCalcAstCalls = 0;
 std::array<int, 4>   fetchReceiveSlotExecCalls = {};
+
+int32_t countFetchReceiveEnsureCalcAst(SStreamTriggerReaderCalcInfo *) {
+  ++fetchReceiveEnsureCalcAstCalls;
+  return TSDB_CODE_INVALID_PARA;
+}
+
+char *makeFetchReceiveCalcPlanJson() {
+  SSubplan *plan = nullptr;
+  if (nodesMakeNode(QUERY_NODE_PHYSICAL_SUBPLAN, reinterpret_cast<SNode **>(&plan)) != TSDB_CODE_SUCCESS) {
+    return nullptr;
+  }
+  if (nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN, reinterpret_cast<SNode **>(&plan->pNode)) !=
+      TSDB_CODE_SUCCESS) {
+    nodesDestroyNode(reinterpret_cast<SNode *>(plan));
+    return nullptr;
+  }
+  char *json = nullptr;
+  if (nodesNodeToString(reinterpret_cast<SNode *>(plan), false, &json, nullptr) != TSDB_CODE_SUCCESS) {
+    json = nullptr;
+  }
+  nodesDestroyNode(reinterpret_cast<SNode *>(plan));
+  return json;
+}
 
 struct FetchReceiveLifetimeProbe {
   int                                     viewCreated = 0;
@@ -30415,6 +30547,10 @@ void fetchReceiveDestroyParam(SOperatorParam *param) {
   forwardingProbe->reset(qDestroyOperatorParam);
   qDestroyOperatorParam(param);
   forwardingProbe->set(qDestroyOperatorParam, fetchReceiveDestroyParam);
+}
+int32_t failDynamicFetchPlanParse(const char *, SNode **) {
+  terrno = TSDB_CODE_OUT_OF_MEMORY;
+  return TSDB_CODE_OUT_OF_MEMORY;
 }
 int32_t fetchReceiveSend(SRpcMsg *response) {
   fetchReceiveResponseCode = response->code;
@@ -30958,6 +31094,7 @@ class StreamReaderFetchReceiveTest : public StreamRunnerContextSendTest {
     fetchReceiveStatsCalls = 0;
     fetchReceiveStatsCode = 0;
     fetchReceiveParamDestroyCalls = 0;
+    fetchReceiveEnsureCalcAstCalls = 0;
     fetchReceiveSlotExecCalls.fill(0);
     fetchReceiveLifetime = {};
     probe.set(qStreamGetReaderInfo, fetchReceiveLookup);
@@ -31575,6 +31712,22 @@ TEST_F(StreamReaderFetchReceiveTest, DimensionBatchRejectsUnsupportedPlanWithout
   }
 }
 
+TEST_F(StreamReaderFetchReceiveTest, MissingDimensionContextPolicyDoesNotMaterializeCalcAst) {
+  DimensionSetup();
+  calc.requiresContextPolicy = true;
+  calc.calcAst = nullptr;
+  calc.calcScanPlan = makeFetchReceiveCalcPlanJson();
+  ASSERT_NE(nullptr, calc.calcScanPlan);
+  probe.set(stReaderEnsureCalcAst, countFetchReceiveEnsureCalcAst);
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, Send(&request, 7, true));
+  EXPECT_EQ(0, fetchReceiveEnsureCalcAstCalls);
+  EXPECT_EQ(nullptr, calc.calcAst);
+  probe.reset(stReaderEnsureCalcAst);
+  taosMemoryFree(calc.calcScanPlan);
+  calc.calcScanPlan = nullptr;
+  calc.calcAst = &ast;
+}
+
 TEST_F(StreamReaderFetchReceiveTest, DimensionBatchRejectsOrdinaryZeroRowBlock) {
   DimensionSetup();
   dimensionScript.rows[101] = {0};
@@ -32148,6 +32301,15 @@ TEST_F(StreamReaderFetchReceiveTest, PreparedResetWirePassesReaderAdmissionAndBi
   EXPECT_EQ(0, fetchReceiveLifetime.messageLive);
   ASSERT_NE(nullptr, calc.rtInfo.funcInfo.pContextPolicy);
   EXPECT_EQ(2, taosArrayGetSize(calc.rtInfo.funcInfo.pContextPolicy->pEntries));
+}
+
+TEST_F(StreamReaderFetchReceiveTest, InvalidColdContinuationDoesNotMaterializeCalcAst) {
+  calc.calcAst = nullptr;
+  request.reset = false;
+  request.readerFetchId = 100;
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, Send(&request, 7, true));
+  EXPECT_EQ(nullptr, calc.calcAst);
+  calc.calcAst = &ast;
 }
 
 TEST_F(StreamReaderFetchReceiveTest, RejectsMissingInitialIdAndMismatchesWithoutAdvancing) {
@@ -32815,6 +32977,29 @@ class StreamReaderDynamicFetchTest : public StreamReaderFetchReceiveTest {
   SExecTaskInfo scanTask = {};
 };
 
+TEST_F(StreamReaderDynamicFetchTest, PlanParseFailureReleasesDecodedDynamicParameter) {
+  ASSERT_EQ(exchangeTestSendReaderFetch(owner, 0), 0);
+  ASSERT_EQ(forwardingMessages.size(), 1);
+  CheckWire(0, true);
+  probe.set(qDestroyOperatorParam, fetchReceiveDestroyParam);
+  calc.calcAst = nullptr;
+  calc.calcScanPlan = const_cast<char *>("{}");
+  {
+    Stub stub;
+    stub.set(nodesStringToNode, failDynamicFetchPlanParse);
+    EXPECT_EQ(Receive(0), TSDB_CODE_OUT_OF_MEMORY);
+  }
+  EXPECT_EQ(fetchReceiveParamDestroyCalls, 1);
+  EXPECT_EQ(fetchReceiveStatsCalls, 1);
+  EXPECT_EQ(fetchReceiveStatsCode, TSDB_CODE_OUT_OF_MEMORY);
+  EXPECT_EQ(fetchReceiveExecCalls, 0);
+  EXPECT_EQ(scanTask.pOpParam, nullptr);
+  EXPECT_EQ(atomic_load_8(&calc.fetchInProgress), 0);
+  calc.calcAst = &ast;
+  calc.calcScanPlan = nullptr;
+  probe.reset(qDestroyOperatorParam);
+}
+
 TEST_F(StreamReaderDynamicFetchTest, BusySlotReleasesDecodedDynamicParameterAndRecordsFailure) {
   ASSERT_EQ(exchangeTestSendReaderFetch(owner, 0), 0);
   ASSERT_EQ(forwardingMessages.size(), 1);
@@ -32831,6 +33016,58 @@ TEST_F(StreamReaderDynamicFetchTest, BusySlotReleasesDecodedDynamicParameterAndR
   EXPECT_EQ(atomic_load_8(&calc.fetchInProgress), 1);
   atomic_store_8(&calc.fetchInProgress, 0);
   probe.reset(qDestroyOperatorParam);
+}
+
+namespace {
+Stub* gFailTableScanValueCalloc = nullptr;
+bool  gTableScanValueCallocFailed = false;
+
+void* failTableScanValueCalloc(int64_t count, int64_t size) {
+  gFailTableScanValueCalloc->reset(taosMemCalloc);
+  void* memory = nullptr;
+  if (!gTableScanValueCallocFailed && size == sizeof(STableScanOperatorParam)) {
+    gTableScanValueCallocFailed = true;
+    terrno = TSDB_CODE_OUT_OF_MEMORY;
+  } else {
+    memory = taosMemCalloc(count, size);
+  }
+  gFailTableScanValueCalloc->set(taosMemCalloc, failTableScanValueCalloc);
+  return memory;
+}
+}  // namespace
+
+TEST(execUtilTest, PartialTableScanParamDecodeCanBeDestroyed) {
+  STableScanOperatorParam scan = {};
+  scan.paramType = DYN_TYPE_SCAN_PARAM;
+  SOperatorParam sourceParam = {};
+  sourceParam.opType = QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN;
+  sourceParam.value = &scan;
+  SResFetchReq source = {};
+  source.pOpParam = &sourceParam;
+
+  int32_t len = tSerializeSResFetchReq(nullptr, 0, &source, false, false);
+  ASSERT_GT(len, 0);
+  std::vector<uint8_t> wire(len);
+  ASSERT_EQ(len, tSerializeSResFetchReq(wire.data(), wire.size(), &source, false, false));
+
+  SResFetchReq decoded = {};
+  int32_t      code = TSDB_CODE_SUCCESS;
+  {
+    Stub stub;
+    gTableScanValueCallocFailed = false;
+    gFailTableScanValueCalloc = &stub;
+    stub.set(taosMemCalloc, failTableScanValueCalloc);
+    code = tDeserializeSResFetchReq(wire.data(), wire.size(), &decoded);
+    stub.reset(taosMemCalloc);
+    gFailTableScanValueCalloc = nullptr;
+  }
+  EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY, code);
+  EXPECT_TRUE(gTableScanValueCallocFailed);
+  ASSERT_NE(nullptr, decoded.pOpParam);
+  EXPECT_EQ(nullptr, decoded.pOpParam->value);
+  qDestroyOperatorParam(decoded.pOpParam);
+  decoded.pOpParam = nullptr;
+  tDestroySResFetchReq(&decoded);
 }
 
 TEST_F(StreamReaderDynamicFetchTest, ConsumedDynamicParameterContinuesWithFullContextAndNoId) {

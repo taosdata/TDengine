@@ -303,7 +303,8 @@ _exit:
 }
 
 extern int64_t tsMaxKeyByPrecision[];
-static int32_t vnodePreProcessSubmitTbData(SVnode *pVnode, SDecoder *pCoder, int64_t btimeMs, int64_t ctimeMs) {
+static int32_t vnodePreProcessSubmitTbData(SVnode *pVnode, SDecoder *pCoder, int64_t btimeMs, int64_t ctimeMs,
+                                          int64_t filterCutoff, bool *pExpiredPrefix) {
   int32_t code = 0;
   int32_t lino = 0;
 
@@ -427,6 +428,15 @@ static int32_t vnodePreProcessSubmitTbData(SVnode *pVnode, SDecoder *pCoder, int
         TSDB_CHECK_CODE(code, lino, _exit);
       }
       pCoder->pos += pRow->len;
+      // Only an existing single-table stream submit may request filtering.
+      // The ordinary scan handles valid batches without allocating row arrays.
+      if (pExpiredPrefix != NULL && iRow == 0 &&
+          submitTbData.flags == SUBMIT_REQ_SCHEMA_RES &&
+          submitTbData.uid != 0 && submitTbData.suid != 0 &&
+          taosGetInt64Aligned(&pRow->ts) < filterCutoff) {
+        *pExpiredPrefix = true;
+        goto _exit;
+      }
 #ifndef NO_UNALIGNED_ACCESS
       if (pRow->ts < minKey || pRow->ts > maxKey) {
         iTsKey = pRow->ts;
@@ -465,6 +475,9 @@ _exit:
   }
   return code;
 }
+static int32_t vnodeFilterBoundStreamOutput(SVnode *vnode, SRpcMsg *msg,
+                                            int64_t cutoff, int8_t precision);
+
 static int32_t vnodePreProcessSubmitMsg(SVnode *pVnode, SRpcMsg *pMsg) {
   int32_t code = 0;
   int32_t lino = 0;
@@ -480,11 +493,33 @@ static int32_t vnodePreProcessSubmitMsg(SVnode *pVnode, SRpcMsg *pMsg) {
     TSDB_CHECK_CODE(code, lino, _exit);
   }
 
+  int64_t btimeMs = taosGetTimestampMs();
+  int64_t submitVersion = taosHton64(((SSubmitReq2Msg *)pMsg->pCont)->version);
+  bool boundOutput = submitVersion >= STREAM_BOUND_OUTPUT_SUBMIT_VERSION &&
+                     submitVersion <= STREAM_BOUND_OUTPUT_SUBMIT_VERSION + TSDB_MAX_PRECISION;
+  int64_t filterCutoff = 0;
+  if (boundOutput) {
+    ((SSubmitReq2Msg *)pMsg->pCont)->version = htobe64(1);
+    int8_t precision = submitVersion - STREAM_BOUND_OUTPUT_SUBMIT_VERSION;
+    boundOutput = pVnode->config.syncCfg.replicaNum == 1 &&
+                  pVnode->config.syncCfg.totalReplicaNum == 1 &&
+                  precision == pVnode->config.tsdbCfg.precision &&
+                  pVnode->config.tsdbCfg.keep2 > 0 &&
+                  pVnode->config.tsdbCfg.keep2 <= INT64_MAX / tsTickPerMin[precision];
+    if (boundOutput) {
+      // Match apply's timestamp units without truncating sub-millisecond time.
+      // Candidate detection and filtering must use this same admission boundary.
+      int64_t now = taosGetTimestamp(precision);
+      boundOutput = now >= 0;
+      if (boundOutput) filterCutoff = now - tsTickPerMin[precision] * pVnode->config.tsdbCfg.keep2;
+    }
+  }
   if (taosHton64(((SSubmitReq2Msg *)pMsg->pCont)->version) != 1) {
     code = TSDB_CODE_INVALID_MSG;
     TSDB_CHECK_CODE(code, lino, _exit);
   }
 
+_scan:
   tDecoderInit(pCoder, (uint8_t *)pMsg->pCont + sizeof(SSubmitReq2Msg), pMsg->contLen - sizeof(SSubmitReq2Msg));
 
   if (tStartDecode(pCoder) < 0) {
@@ -498,11 +533,21 @@ static int32_t vnodePreProcessSubmitMsg(SVnode *pVnode, SRpcMsg *pMsg) {
     TSDB_CHECK_CODE(code, lino, _exit);
   }
 
-  int64_t btimeMs = taosGetTimestampMs();
   int64_t ctimeMs = btimeMs;
   for (uint64_t i = 0; i < nSubmitTbData; i++) {
-    code = vnodePreProcessSubmitTbData(pVnode, pCoder, btimeMs, ctimeMs);
+    bool expiredPrefix = false;
+    code = vnodePreProcessSubmitTbData(pVnode, pCoder, btimeMs, ctimeMs, filterCutoff,
+                                      boundOutput && nSubmitTbData == 1 ? &expiredPrefix : NULL);
     TSDB_CHECK_CODE(code, lino, _exit);
+    if (expiredPrefix) {
+      // Release the decoder before filtering can replace its backing message.
+      tDecoderClear(pCoder);
+      code = vnodeFilterBoundStreamOutput(pVnode, pMsg, filterCutoff,
+                                         submitVersion - STREAM_BOUND_OUTPUT_SUBMIT_VERSION);
+      TSDB_CHECK_CODE(code, lino, _exit);
+      boundOutput = false;
+      goto _scan;
+    }
   }
 
   tEndDecode(pCoder);
@@ -4570,6 +4615,121 @@ static int32_t vnodeGetSubmitSchema(SVnode *pVnode, SSubmitTbData *pTbData, SSub
     if (*ppTSchema == NULL) return terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY;
   }
   return 0;
+}
+
+// A missing, changing or unsupported binding disables filtering. In particular,
+// never create a table or accept a different UID/schema just to discard its rows.
+static STSchema *vnodeBoundOutputSchema(SVnode *vnode, const SSubmitTbData *data) {
+  SMetaReader reader = {0};
+  STSchema *schema = NULL;
+  metaRLock(vnode->pMeta);
+  metaReaderDoInit(&reader, vnode->pMeta, META_READER_NOLOCK, 0);
+  if (metaHasPendingTxnEntries(vnode->pMeta)) goto _end;
+  if (metaReaderGetTableEntryByUid(&reader, data->uid) != 0 ||
+      reader.me.type != TSDB_CHILD_TABLE || reader.me.txnId != 0 ||
+      reader.me.ctbEntry.suid != data->suid) goto _end;
+  metaReaderClear(&reader);
+  metaReaderDoInit(&reader, vnode->pMeta, META_READER_NOLOCK, 0);
+  if (metaReaderGetTableEntryByUid(&reader, data->suid) != 0 ||
+      reader.me.type != TSDB_SUPER_TABLE || reader.me.txnId != 0) goto _end;
+  const SSchemaWrapper *row = &reader.me.stbEntry.schemaRow;
+  if (row->version != data->sver || row->nCols <= 0 ||
+      HAS_RECV_TIME_COL(row->pSchema, row->nCols)) goto _end;
+  schema = tBuildTSchema(row->pSchema, row->nCols, row->version);
+_end:
+  metaReaderClear(&reader);
+  metaULock(vnode->pMeta);
+  return schema;
+}
+
+// Only the leader's admitted payload is changed. WAL, replay and subscriptions
+// see an ordinary submit containing exactly the retained rows, with no new flags.
+static int32_t vnodeEncodeBoundStreamOutput(SRpcMsg *msg, SSubmitReq2 *req) {
+  int32_t len = 0;
+  int32_t code = 0;
+  tEncodeSize(tEncodeSubmitReq, req, len, code);
+  if (code != 0) return code;
+  if (len > INT32_MAX - (int32_t)sizeof(SSubmitReq2Msg)) return TSDB_CODE_INVALID_MSG;
+  int32_t total = len + sizeof(SSubmitReq2Msg);
+  SSubmitReq2Msg *wire = rpcMallocCont(total);
+  if (wire == NULL) return terrno;
+  wire->header = ((SSubmitReq2Msg *)msg->pCont)->header;
+  wire->header.contLen = total;
+  wire->version = htobe64(1);
+  SEncoder encoder = {0};
+  tEncoderInit(&encoder, wire->data, len);
+  code = tEncodeSubmitReq(&encoder, req);
+  tEncoderClear(&encoder);
+  if (code != 0) {
+    rpcFreeCont(wire);
+    return code;
+  }
+  rpcFreeCont(msg->pCont);
+  msg->pCont = wire;
+  msg->contLen = total;
+  return 0;
+}
+
+static int32_t vnodeFilterBoundStreamOutput(SVnode *vnode, SRpcMsg *msg,
+                                            int64_t cutoff, int8_t precision) {
+  SDecoder decoder = {0};
+  SSubmitReq2 req = {0};
+  STSchema *schema = NULL;
+  tDecoderInit(&decoder, POINTER_SHIFT(msg->pCont, sizeof(SSubmitReq2Msg)),
+               msg->contLen - sizeof(SSubmitReq2Msg));
+  int32_t code = tDecodeSubmitReq(&decoder, &req, NULL);
+  if (code != 0) goto _end;
+  if (taosArrayGetSize(req.aSubmitTbData) != 1) goto _normal;
+  SSubmitTbData *data = taosArrayGet(req.aSubmitTbData, 0);
+  if (data->flags != SUBMIT_REQ_SCHEMA_RES || data->pCreateTbReq != NULL ||
+      data->pBlobSet != NULL || data->uid == 0 || data->suid == 0 ||
+      taosArrayGetSize(data->aRowP) == 0) goto _normal;
+  SRow *first = taosArrayGetP(data->aRowP, 0);
+  // No expired prefix: ordinary preprocessing/apply owns validation. Do not
+  // acquire metadata or validate the entire row structure a second time.
+  if (taosGetInt64Aligned(&first->ts) >= cutoff) goto _normal;
+  schema = vnodeBoundOutputSchema(vnode, data);
+  if (schema == NULL) goto _normal;
+  // Validate every row, including rows about to be discarded. Never turn a
+  // malformed row, future timestamp or duplicate key into a successful no-op.
+  code = vnodeScanSubmitRowDataImpl(vnode, data, schema, INT64_MIN, INT64_MAX);
+  if (code != 0) goto _end;
+  SRow *last = taosArrayGetP(data->aRowP, taosArrayGetSize(data->aRowP) - 1);
+  if (taosGetInt64Aligned(&last->ts) > tsMaxKeyByPrecision[precision]) {
+    code = TSDB_CODE_TDB_TIMESTAMP_OUT_OF_RANGE;
+    goto _end;
+  }
+  int32_t count = taosArrayGetSize(data->aRowP);
+  int32_t expired = 0;
+  while (expired < count) {
+    SRow *row = taosArrayGetP(data->aRowP, expired);
+    if (taosGetInt64Aligned(&row->ts) >= cutoff) break;
+    ++expired;
+  }
+  if (expired == 0) goto _normal;
+  int64_t uid = data->uid;
+  if (expired == count) {
+    tDestroySubmitTbData(data, TSDB_MSG_FLG_DECODE);
+    taosArrayClear(req.aSubmitTbData);
+  } else {
+    memmove(data->aRowP->pData, (SRow **)data->aRowP->pData + expired,
+            (count - expired) * sizeof(SRow *));
+    data->aRowP->size = count - expired;
+  }
+  code = vnodeEncodeBoundStreamOutput(msg, &req);
+  if (code == 0) {
+    vWarn("vgId:%d, stream output expired rows:%d retained:%d uid:%" PRId64
+          " cutoff:%" PRId64 " precision:%d", TD_VID(vnode), expired,
+          count - expired, uid, cutoff, precision);
+  }
+  goto _end;
+_normal:
+  ((SSubmitReq2Msg *)msg->pCont)->version = htobe64(1);
+_end:
+  taosMemoryFree(schema);
+  tDestroySubmitReq(&req, TSDB_MSG_FLG_DECODE);
+  tDecoderClear(&decoder);
+  return code;
 }
 
 static int32_t vnodeScanSubmitRowData(SVnode *pVnode, SSubmitTbData *pTbData, SSubmitSchemaCache *pCache, TSKEY minKey,

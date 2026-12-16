@@ -130,6 +130,8 @@ int32_t dsDataSinkMgtInit(SDataSinkMgtCfg* cfg, SStorageAPI* pAPI, void** ppSink
 
 typedef struct SStreamDataInserterInfo {
   bool    isAutoCreateTable;
+  int8_t  triggerPrecision;  // trigger precision + 1; zero disables expired-row filtering
+  int64_t affectedRows;      // -1 uses the original block count; otherwise the filtered submit reply
   int64_t streamId;
   int64_t groupId;
   char*   tbName;

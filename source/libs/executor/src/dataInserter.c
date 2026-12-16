@@ -654,6 +654,9 @@ static void applySubmitReply(SDataInserterHandle* pInserter, SStreamDataInserter
       code2 = updateInsertGrpTableInfo(putParam, &pInserter->submitRes, pInserter->pParam->streamInserterParam->tbType);
     }
 
+    if (putParam != NULL && putParam->affectedRows >= 0) {
+      putParam->affectedRows = pInserter->submitRes.pRsp->affectedRows;
+    }
     pInserter->submitRes.affectedRows += pInserter->submitRes.pRsp->affectedRows;
     qDebug("submit rsp received, affectedRows:%d, total:%" PRId64, pInserter->submitRes.pRsp->affectedRows,
            pInserter->submitRes.affectedRows);
@@ -2385,12 +2388,44 @@ _end:
   return code;
 }
 
+// Only established child-table writes opt in. Creation, cold-cache recovery,
+// partial column mappings and conditional result admission retain their write path.
+static int8_t streamBoundOutputPrecision(const SDataInserterHandle* inserter,
+                                        const SStreamDataInserterInfo* info,
+                                        const SSubmitTbData* data) {
+  const SStreamInserterParam* param = inserter->pParam->streamInserterParam;
+  if (param->tbType != TSDB_SUPER_TABLE || info->isAutoCreateTable ||
+      info->resultAdmission != NULL || param->colCids != NULL ||
+      data->uid == 0 || data->suid == 0 || data->pCreateTbReq != NULL ||
+      data->flags != SUBMIT_REQ_SCHEMA_RES) {
+    return -1;
+  }
+  // Window pseudo-values retain trigger units even if the query declares a
+  // different precision. Leave cross-precision results on ordinary validation.
+  int8_t precision = -1;
+  for (int32_t i = 0; i < taosArrayGetSize(inserter->pDataBlocks); ++i) {
+    const SSDataBlock* block = taosArrayGetP(inserter->pDataBlocks, i);
+    if (block == NULL || block->info.rows == 0) continue;
+    const SColumnInfoData* ts = taosArrayGet(block->pDataBlock, 0);
+    if (ts == NULL || ts->info.type != TSDB_DATA_TYPE_TIMESTAMP ||
+        ts->info.precision < TSDB_MIN_PRECISION ||
+        ts->info.precision > TSDB_MAX_PRECISION ||
+        info->triggerPrecision != ts->info.precision + 1 ||
+        (precision >= 0 && precision != ts->info.precision)) {
+      return -1;
+    }
+    precision = ts->info.precision;
+  }
+  return precision;
+}
+
 int32_t streamDataBlocksToSubmitReq(SStreamRunnerTask* pTask, SDataInserterHandle* pInserter,
                                     SStreamDataInserterInfo* pInserterInfo, void** pMsg, int32_t* msgLen,
                                     SVgroupInfo* vgInfo) {
   int32_t code = 0;
   int32_t lino = 0;
 
+  pInserterInfo->affectedRows = -1;
   const SArray*        pBlocks = pInserter->pDataBlocks;
   int32_t              sz = taosArrayGetSize(pBlocks);
   SSubmitReq2*         pReq = NULL;
@@ -2432,6 +2467,15 @@ int32_t streamDataBlocksToSubmitReq(SStreamRunnerTask* pTask, SDataInserterHandl
 
   // The request now owns tbDataInfo.pTbData's row array; only destroy the request on this path.
   code = submitReqToMsg(vgInfo->vgId, pReq, pMsg, msgLen);
+  if (code == TSDB_CODE_SUCCESS) {
+    int8_t precision = streamBoundOutputPrecision(pInserter, pInserterInfo,
+                                                 &tbDataInfo.pTbData);
+    if (precision >= 0) {
+      pInserterInfo->affectedRows = 0;
+      ((SSubmitReq2Msg*)*pMsg)->version =
+          htobe64(STREAM_BOUND_OUTPUT_SUBMIT_VERSION + precision);
+    }
+  }
   tDestroySubmitReq(pReq, TSDB_MSG_FLG_ENCODE);
   taosMemoryFree(pReq);
   pReq = NULL;

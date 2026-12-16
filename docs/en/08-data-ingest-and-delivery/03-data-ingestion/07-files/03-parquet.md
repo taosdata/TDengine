@@ -8,7 +8,7 @@ sidebar_label: Parquet
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-# Parquet command-line import {#parquet-命令行导入}
+# Parquet command-line import {#parquet-command-line-import}
 
 :::note
 
@@ -20,7 +20,7 @@ Entry point: run `taosx run` on the host holding the Parquet files. Execute SQL 
 
 This page reads standard Parquet data files. Error archive extraction, Parquet query export, and database backup and recovery are different operations. They are not interchangeable merely because they use the same file extension.
 
-## 1. Prerequisites {#前置条件}
+## 1. Prerequisites {#prerequisites}
 
 Follow [Shared preparation and mapping](index.md#cli-file-mapping) to prepare `sample.parquet` and `mapping.json`. Check the `ts`, `device`, and `temperature` columns, millisecond time units, and source file records.
 
@@ -32,7 +32,7 @@ CREATE STABLE parquet_demo.temperatures (ts TIMESTAMP, temperature DOUBLE)
 TAGS (device VARCHAR(32));
 ```
 
-## 2. Run the import {#执行}
+## 2. Run the import {#run-the-import}
 
 Run `taosx run --help` first to confirm the program. Replace target placeholders with an authorized identity and actual address. Use the actual port of the target taosAdapter:
 
@@ -42,7 +42,7 @@ Run `taosx run --help` first to confirm the program. Replace target placeholders
 Run in Linux Bash:
 
 ```bash
-taosx run -f 'parquet:./sample.parquet?batch_size=1000&projection=ts,device,temperature' -p '@./mapping.json' -t 'taos+ws://<用户>:<密码>@<目标主机>:6041/parquet_demo'
+taosx run -f 'parquet:./sample.parquet?batch_size=1000&projection=ts,device,temperature' -p '@./mapping.json' -t 'taos+ws://<user>:<password>@<target host>:6041/parquet_demo'
 ```
 
 </TabItem>
@@ -51,7 +51,7 @@ taosx run -f 'parquet:./sample.parquet?batch_size=1000&projection=ts,device,temp
 The corresponding Windows PowerShell command follows. The files must be on the Windows host running this command:
 
 ```powershell
-taosx.exe run -f 'parquet:./sample.parquet?batch_size=1000&projection=ts,device,temperature' -p '@./mapping.json' -t 'taos+ws://<用户>:<密码>@<目标主机>:6041/parquet_demo'
+taosx.exe run -f 'parquet:./sample.parquet?batch_size=1000&projection=ts,device,temperature' -p '@./mapping.json' -t 'taos+ws://<user>:<password>@<target host>:6041/parquet_demo'
 ```
 
 </TabItem>
@@ -59,7 +59,7 @@ taosx.exe run -f 'parquet:./sample.parquet?batch_size=1000&projection=ts,device,
 
 For command argument direction and credential requirements, see [Shared preparation](index.md#cli-file-mapping).
 
-### 2.1 Convert numeric strings to integers before writing {#字符串数值转整数后入库}
+### 2.1 Convert numeric strings to integers before writing {#convert-numeric-strings-to-integers-before-writing}
 
 Some Parquet files store electric meter current as strings, while the target requires integers. The independent practice file `meters-string.parquet` contains `ts`, `tbname`, `current`, `voltage`, `phase`, `groupid`, and `location`, with `current="12"`. Prepare the other fields according to their target types. First have an administrator create an independent target:
 
@@ -119,7 +119,7 @@ FROM parquet_cast_demo.meters ORDER BY ts LIMIT 20;
 
 The results should retain the source times, devices, and numeric values, with `current=12` as an integer. Displaying one row or command exit 0 does not replace this check. Also check rows with failed conversions against logs and the error handling policy.
 
-## 3. Read options {#读取选项}
+## 3. Read options {#read-options}
 
 `batch_size` specifies rows read per batch, default `1000`. It is not a total volume limit or the export-side Row Group size. `projection` can select root fields by case-sensitive column names. Numeric projection starts at `0` and indicates root field positions, not ORC type IDs or nested leaf column IDs. Use column names for the first run to avoid selecting incorrect columns after a schema change. Retain all columns needed for time, tags, and the model.
 
@@ -127,7 +127,7 @@ Misspelled names are ignored. Do not assume that columns were selected correctly
 
 For multiple files, list explicit paths separated by commas, for example `parquet:./part-001.parquet,./part-002.parquet?batch_size=1000`. Do not assume that quoted `*.parquet` expands automatically. If paths contain commas, first use unambiguous isolated paths. `unprocessed_batches` controls pending batch counts in the processing pipeline; when unset, the runtime pipeline uses `64`. It is not a maximum file count or resumable progress. Retain the default for the first run and obtain a load baseline before tuning. For complete definitions, see [Parquet read parameters](../../09-reference/03-dsn-and-parameters.md#parquet-read-options), not the export parameter table.
 
-## 4. Verification {#验收}
+## 4. Verification {#verification}
 
 Run the following in the taosExplorer Data Browser or taos CLI, then follow the [Shared verification method](index.md#cli-file-validation) to check this run's device and window:
 
@@ -136,18 +136,18 @@ SELECT ts, temperature, device FROM parquet_demo.t_d001 ORDER BY ts LIMIT 20;
 SELECT COUNT(*), MIN(ts), MAX(ts) FROM parquet_demo.temperatures;
 ```
 
-## 5. Troubleshooting {#故障排查}
+## 5. Troubleshooting {#troubleshooting}
 
 | Symptom | Checks |
 | --- | --- |
 | `open parquet file error` | Check the host running `taosx run`, the current directory, every full path, and runtime identity permissions, not the browser download directory. |
-| `build parquet reader error` or `read parquet batch` | Use a standard reader to confirm the file is complete and has not been modified by another program. For archive containers, first follow [Viewing and extracting error archives](../../08-operations/03-logs-and-performance.md#查看异常归档). Do not simply change the extension. |
+| `build parquet reader error` or `read parquet batch` | Use a standard reader to confirm the file is complete and has not been modified by another program. For archive containers, first follow [Viewing and extracting error archives](../../08-operations/03-logs-and-performance.md#inspect-error-archives). Do not simply change the extension. |
 | Missing column or incorrect target type | Compare the file schema, column name case, column projection, and mapping. Confirm the actual selected columns first, rather than checking only the extension. |
 
 For example, if the projection omits `ts`, the same run may report `selected column ts not found in stream message`, `receive failed ack`, and a completed read, while `taosx run` may also return 0. First restore the time column required by the mapping, then check actual target data. Do not let the final success log or exit code hide earlier errors. To view logs for that run in the terminal, add `--no-log-to-files` after the executable and before `run`, keeping the original source, mapping, and target arguments. This changes only this `taosx run` log output, not service task log settings. For limitations of other logging switches, see the [CLI reference](../../09-reference/01-cli.md#cli-global).
 
 For other task, write, and runtime issues, see [Troubleshooting by symptom](../../08-operations/06-troubleshooting.md).
 
-## 6. Stopping, recovery, and limitations {#停止恢复与限制}
+## 6. Stopping, recovery, and limitations {#stopping-recovery-and-limitations}
 
 For interruptions and reruns, follow [Rerun boundaries](index.md#cli-file-validation). Perform representative trial imports for complex or nested types; one simple file import does not establish compatibility for all types.

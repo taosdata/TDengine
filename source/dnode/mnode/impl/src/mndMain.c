@@ -1239,7 +1239,7 @@ _OVER:
       pMsg->msgType == TDMT_MND_ARB_CHECK_SYNC_TIMER || pMsg->msgType == TDMT_MND_CHECK_STREAM_TIMER ||
       pMsg->msgType == TDMT_MND_UPDATE_SSMIGRATE_PROGRESS_TIMER || pMsg->msgType == TDMT_MND_SCAN_TIMER ||
       pMsg->msgType == TDMT_MND_QUERY_TRIM_TIMER || pMsg->msgType == TDMT_MND_AUTH_HB_TIMER ||
-      pMsg->msgType == TDMT_MND_CLS_HB_TIMER) {
+      pMsg->msgType == TDMT_MND_CLS_HB_TIMER || pMsg->msgType == TDMT_MND_CLS_APPLY) {
     mTrace("timer not process since mnode restored:%d stopped:%d, sync restored:%d role:%s ", pMnode->restored,
            pMnode->stopped, state.restored, syncStr(state.state));
     TAOS_RETURN(code);
@@ -1330,8 +1330,14 @@ int32_t mndProcessRpcMsg(SRpcMsg *pMsg, SQueueInfo *pQueueInfo) {
     if (code == -1) {
       code = terrno;
     }
-    mGError("msg:%p, failed to process since %s, app:%p type:%s", pMsg, tstrerror(code), pMsg->info.ahandle,
-            TMSG_INFO(pMsg->msgType));
+    // NOT_FOUND is a normal outcome while probing whether a name is an external source.
+    if (pMsg->msgType == TDMT_MND_GET_EXT_SOURCE && code == TSDB_CODE_EXT_SOURCE_NOT_FOUND) {
+      mGDebug("msg:%p, failed to process since %s, app:%p type:%s", pMsg, tstrerror(code), pMsg->info.ahandle,
+              TMSG_INFO(pMsg->msgType));
+    } else {
+      mGError("msg:%p, failed to process since %s, app:%p type:%s", pMsg, tstrerror(code), pMsg->info.ahandle,
+              TMSG_INFO(pMsg->msgType));
+    }
   }
 
   TAOS_RETURN(code);

@@ -129,6 +129,7 @@ class TestScalarSubQuery1:
         Since: v3.4.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:

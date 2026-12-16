@@ -1,6 +1,6 @@
 allure-pytest==2.13.5
 allure-python-commons==2.13.5
-APScheduler==3.11.0
+APScheduler==3.10.4
 asyncssh==2.24.1
 
 decorator==5.2.1
@@ -27,10 +27,10 @@ pywinrm==0.5.0
 PyYAML==6.0.2
 requests==2.34.2
 taos-ws-py==0.7.1
-taospy==2.8.10
+taospy==2.9.0
 threadpool==1.3.2
 toml==0.10.2
-tzlocal==5.3.1
+tzlocal==2.1
 websockets
 wexpect
 setuptools; sys_platform != "win32"

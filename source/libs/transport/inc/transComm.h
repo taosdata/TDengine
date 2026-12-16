@@ -260,6 +260,7 @@ typedef struct SConnBuffer {
   int   left;
   int   total;
   int   invalid;
+  int   smallMsgStreak;
 } SConnBuffer;
 
 int32_t transInitBuffer(SConnBuffer* buf);
@@ -277,6 +278,7 @@ typedef struct SConnBuffer {
   int   left;
   int   total;
   int   invalid;
+  int   smallMsgStreak;
 } SConnBuffer;
 
 typedef void (*AsyncCB)(uv_async_t* handle);

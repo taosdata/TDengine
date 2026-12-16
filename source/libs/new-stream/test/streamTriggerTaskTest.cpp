@@ -135,7 +135,7 @@ int32_t stTestDrainAlignedPrefix(SSTriggerRealtimeGroup* group, SSTriggerHistory
 bool    stTestAlignedHandoffHasFrozenInput(const SSTriggerRealtimeGroup* group);
 int32_t stTestCheckAlignedHandoffPage(SSTriggerHistoryContext* ctx, int64_t first);
 int32_t stTestRealtimeGroupAddMeta(SSTriggerRealtimeGroup* pGroup, int32_t vgId,
-                                   const SSTriggerReaderDataKey* pReaderKey, SSTriggerMetaData* pMeta, int64_t nowNs,
+                                   const SSTriggerReaderDataKey* pReaderKey, SSTriggerWalMeta* pMeta, int64_t nowNs,
                                    int64_t virtualUid = 0);
 void stTestRealtimeGroupClearMetadatas(SSTriggerRealtimeGroup* pGroup);
 }
@@ -28168,7 +28168,9 @@ TEST_F(StreamNestedRealtimeTest, StateTrueForSnapshotPreservesWatermarkOnlyGroup
   auto* metas = static_cast<SObjList*>(tSimpleHashGet(restored.group()->pWalMetas, &vgId, sizeof(vgId)));
   ASSERT_NE(nullptr, metas);
   ASSERT_EQ(1, metas->neles);
-  const auto* meta = static_cast<const SSTriggerMetaData*>(taosObjListGetHead(metas));
+  ASSERT_EQ(sizeof(SObjPoolNode) + 3 * sizeof(int64_t), metas->pPool->nodeSize);
+  const auto* meta = static_cast<const SSTriggerWalMeta*>(taosObjListGetHead(metas));
+  ASSERT_NE(nullptr, meta);
   EXPECT_EQ(100, meta->skey);
   EXPECT_EQ(2, meta->ver);
 }
@@ -33810,8 +33812,8 @@ TEST_F(StreamNestedRealtimeTest, CountContinuesAfterWalDataWasReclaimed) {
   while ((entry = tSimpleHashIterate(group->pWalMetas, entry, &iter)) != nullptr) {
     SObjListIter metas = {};
     taosObjListInitIter(static_cast<SObjList*>(entry), &metas, TOBJLIST_ITER_FORWARD);
-    SSTriggerMetaData* meta = nullptr;
-    while ((meta = static_cast<SSTriggerMetaData*>(taosObjListIterNext(&metas))) != nullptr) {
+    SSTriggerWalMeta* meta = nullptr;
+    while ((meta = static_cast<SSTriggerWalMeta*>(taosObjListIterNext(&metas))) != nullptr) {
       EXPECT_GT(meta->ver, 2);
     }
   }
@@ -34686,7 +34688,7 @@ TEST_F(StreamNestedRealtimeTest, OpenNestedTrowsLeafRetainsWalMetadataUntilCalc)
   SObjList* pMetas = static_cast<SObjList*>(tSimpleHashGet(pGroup->pWalMetas, &pGroup->vgId, sizeof(pGroup->vgId)));
   ASSERT_NE(nullptr, pMetas);
   ASSERT_EQ(1, pMetas->neles);
-  const auto* pFirstMeta = static_cast<const SSTriggerMetaData*>(taosObjListGetHead(pMetas));
+  const auto* pFirstMeta = static_cast<const SSTriggerWalMeta*>(taosObjListGetHead(pMetas));
   ASSERT_NE(nullptr, pFirstMeta);
   EXPECT_EQ(2, pFirstMeta->ver);
 }
@@ -34708,7 +34710,7 @@ TEST_F(StreamNestedRealtimeTest, StateForwardNullPrefixRetainsBothWalVersionsFor
   SObjList* pMetas = static_cast<SObjList*>(tSimpleHashGet(pGroup->pWalMetas, &pGroup->vgId, sizeof(pGroup->vgId)));
   ASSERT_NE(nullptr, pMetas);
   ASSERT_EQ(1, pMetas->neles);
-  const auto* pFirstMeta = static_cast<const SSTriggerMetaData*>(taosObjListGetHead(pMetas));
+  const auto* pFirstMeta = static_cast<const SSTriggerWalMeta*>(taosObjListGetHead(pMetas));
   ASSERT_NE(nullptr, pFirstMeta);
   EXPECT_EQ(2, pFirstMeta->ver);
 
@@ -38406,6 +38408,11 @@ static void* failCalcParamPoolShrinkRealloc(void*, int64_t) {
   return nullptr;
 }
 
+static void* failCalcParamPoolShrinkMalloc(int64_t) {
+  terrno = TSDB_CODE_OUT_OF_MEMORY;
+  return nullptr;
+}
+
 TEST_F(StreamTriggerRetryObservabilityTest, CalcParamPoolShrinksOnlyWhenEmptyAndThrottlesRetries) {
   gCalcParamPoolShrinkTestMonoUs = 120000001;
   stub_.set(stTriggerTaskReleaseRequest, releaseTriggerRetryRequestForCheck);
@@ -38445,6 +38452,7 @@ TEST_F(StreamTriggerRetryObservabilityTest, CalcParamPoolShrinksOnlyWhenEmptyAnd
   {
     Stub allocationStub;
     allocationStub.set(taosMemRealloc, failCalcParamPoolShrinkRealloc);
+    allocationStub.set(taosMemMalloc, failCalcParamPoolShrinkMalloc);
     check();
   }
   EXPECT_EQ(context_.calcParamPool.pData, originalData);
@@ -38476,7 +38484,7 @@ TEST_F(StreamTriggerRetryObservabilityTest, MetaPoolShrinksOnlyWhenEmptyAndCanGr
   stub_.set(stTriggerTaskReleaseRequest, releaseTriggerRetryRequestForCheck);
   stub_.set(streamReadCheckPoint, failTriggerCheckpointRead);
   stub_.set(streamTaskGetMonotonicUs, calcParamPoolShrinkTestMonotonicUs);
-  ASSERT_EQ(taosObjPoolInit(&context_.metaPool, 4096, sizeof(SSTriggerMetaData)), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjPoolInit(&context_.metaPool, 4096, sizeof(SSTriggerWalMeta)), TSDB_CODE_SUCCESS);
   ASSERT_EQ(taosObjPoolInit(&context_.calcParamPool, 1024, sizeof(SSTriggerCalcParam)), TSDB_CODE_SUCCESS);
   context_.lastMetaPoolShrinkMonoUs = 60000001;
   context_.status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
@@ -38496,7 +38504,7 @@ TEST_F(StreamTriggerRetryObservabilityTest, MetaPoolShrinksOnlyWhenEmptyAndCanGr
   };
 
   SObjList metas = {};
-  SSTriggerMetaData meta = {};
+  SSTriggerWalMeta meta = {};
   ASSERT_EQ(taosObjListInit(&metas, &context_.metaPool), TSDB_CODE_SUCCESS);
   ASSERT_EQ(taosObjListAppend(&metas, &meta), TSDB_CODE_SUCCESS);
   check();
@@ -38511,6 +38519,7 @@ TEST_F(StreamTriggerRetryObservabilityTest, MetaPoolShrinksOnlyWhenEmptyAndCanGr
   {
     Stub allocationStub;
     allocationStub.set(taosMemRealloc, failCalcParamPoolShrinkRealloc);
+    allocationStub.set(taosMemMalloc, failCalcParamPoolShrinkMalloc);
     check();
   }
   EXPECT_EQ(context_.metaPool.pData, originalData);
@@ -38520,18 +38529,18 @@ TEST_F(StreamTriggerRetryObservabilityTest, MetaPoolShrinksOnlyWhenEmptyAndCanGr
 
   gCalcParamPoolShrinkTestMonoUs += 60000000;
   check();
-  EXPECT_EQ(context_.metaPool.capacity, 2048);
-  EXPECT_EQ(task_.realtimeDebugGauges.metaPoolCapacity, 2048);
-  EXPECT_EQ(task_.realtimeDebugGauges.metaPoolBytes, 2048 * context_.metaPool.nodeSize);
+  EXPECT_EQ(context_.metaPool.capacity, 1024);
+  EXPECT_EQ(task_.realtimeDebugGauges.metaPoolCapacity, 1024);
+  EXPECT_EQ(task_.realtimeDebugGauges.metaPoolBytes, 1024 * context_.metaPool.nodeSize);
   ASSERT_EQ(taosObjListAppend(&metas, &meta), TSDB_CODE_SUCCESS);
   EXPECT_EQ(metas.neles, 1);
   check();
-  EXPECT_EQ(context_.metaPool.capacity, 2048);
+  EXPECT_EQ(context_.metaPool.capacity, 1024);
   taosObjListClear(&metas);
 
   gCalcParamPoolShrinkTestMonoUs += 60000000;
   check();
-  EXPECT_EQ(context_.metaPool.capacity, 2048);
+  EXPECT_EQ(context_.metaPool.capacity, 1024);
   gCalcParamPoolShrinkTestMonoUs += 60000000;
   check();
   EXPECT_EQ(context_.metaPool.capacity, 1024);
@@ -38544,7 +38553,7 @@ TEST_F(StreamTriggerRetryObservabilityTest, MetaPoolIdleStartsAfterProductionCle
   stub_.set(stTriggerTaskReleaseRequest, releaseTriggerRetryRequestForCheck);
   stub_.set(streamReadCheckPoint, failTriggerCheckpointRead);
   stub_.set(streamTaskGetMonotonicUs, calcParamPoolShrinkTestMonotonicUs);
-  ASSERT_EQ(taosObjPoolInit(&context_.metaPool, 4096, sizeof(SSTriggerMetaData)), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjPoolInit(&context_.metaPool, 4096, sizeof(SSTriggerWalMeta)), TSDB_CODE_SUCCESS);
   ASSERT_EQ(taosObjPoolInit(&context_.calcParamPool, 1024, sizeof(SSTriggerCalcParam)), TSDB_CODE_SUCCESS);
   context_.lastMetaPoolShrinkMonoUs = gCalcParamPoolShrinkTestMonoUs;
   context_.status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
@@ -38559,7 +38568,7 @@ TEST_F(StreamTriggerRetryObservabilityTest, MetaPoolIdleStartsAfterProductionCle
   tSimpleHashSetFreeFp(group.pWalMetas, reinterpret_cast<FDelete>(taosObjListClear));
 
   gCalcParamPoolShrinkTestMonoUs += 60000000;
-  SSTriggerMetaData meta = {};
+  SSTriggerWalMeta meta = {};
   meta.skey = 1;
   meta.ekey = 1;
   ASSERT_EQ(stTestRealtimeGroupAddMeta(&group, 1, nullptr, &meta, 0), TSDB_CODE_SUCCESS);
@@ -38583,16 +38592,287 @@ TEST_F(StreamTriggerRetryObservabilityTest, MetaPoolIdleStartsAfterProductionCle
     EXPECT_EQ(stTriggerTaskProcessRsp(&task_.task, &response, &errorTaskId), TSDB_CODE_FAILED);
   };
 
-  gCalcParamPoolShrinkTestMonoUs += 59000000;
+  gCalcParamPoolShrinkTestMonoUs += 9000000; /* below the 10s idle TTL */
   check();
   EXPECT_EQ(context_.metaPool.capacity, 4096);
-  gCalcParamPoolShrinkTestMonoUs += 1000000;
+  gCalcParamPoolShrinkTestMonoUs += 1000000; /* TTL reached: one-step shrink to the floor */
   check();
-  EXPECT_EQ(context_.metaPool.capacity, 2048);
+  EXPECT_EQ(context_.metaPool.capacity, 1024);
 
   tSimpleHashCleanup(group.pWalMetas);
   taosObjPoolDestroy(&context_.calcParamPool);
   taosObjPoolDestroy(&context_.metaPool);
+}
+
+class StreamTriggerWalVersionTrimTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    task_.triggerType = STREAM_TRIGGER_SLIDING;
+    task_.interval.sliding = 30 * 60 * 1000;
+    task_.interval.interval = 24 * 60 * 60 * 1000;
+    task_.interval.slidingUnit = TIME_UNIT_MILLISECOND;
+    task_.interval.precision = TSDB_TIME_PRECISION_MILLI;
+    task_.pRealtimeContext = &ctx_;
+    ctx_.pTask = &task_;
+    ctx_.status = STRIGGER_CONTEXT_IDLE;
+    tdListInit(&ctx_.retryPullReqs, sizeof(SSTriggerPullRequest*));
+
+    ctx_.pReaderWalProgress =
+        tSimpleHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT));
+    ASSERT_NE(nullptr, ctx_.pReaderWalProgress);
+    const int32_t vgId = 1;
+    SSTriggerWalProgress empty = {};
+    ASSERT_EQ(0, tSimpleHashPut(ctx_.pReaderWalProgress, &vgId, sizeof(vgId),
+                                &empty, sizeof(empty)));
+    progress_ = static_cast<SSTriggerWalProgress*>(
+        tSimpleHashGet(ctx_.pReaderWalProgress, &vgId, sizeof(vgId)));
+    ASSERT_NE(nullptr, progress_);
+    progress_->pVersions = taosArrayInit(16384, sizeof(int64_t));
+    ASSERT_NE(nullptr, progress_->pVersions);
+    originalCapacity_ = progress_->pVersions->capacity;
+  }
+
+  void TearDown() override {
+    tdListEmpty(&ctx_.retryPullReqs);
+    if (progress_ != nullptr) taosArrayDestroy(progress_->pVersions);
+    tSimpleHashCleanup(ctx_.pReaderWalProgress);
+  }
+
+  void checkAt(int64_t nowUs) {
+    stTriggerTestShrinkWalVersions(&ctx_, nowUs);
+  }
+
+  SStreamTriggerTask task_ = {};
+  SSTriggerRealtimeContext ctx_ = {};
+  SSTriggerWalProgress* progress_ = nullptr;
+  size_t originalCapacity_ = 0;
+};
+
+TEST_F(StreamTriggerWalVersionTrimTest, EligibleArrayCanGrowAfterTrim) {
+  SArray* const versions = progress_->pVersions;
+  checkAt(1000000);
+  checkAt(51000000);
+  EXPECT_EQ(originalCapacity_, versions->capacity);
+  checkAt(61000000);
+  ASSERT_EQ(versions, progress_->pVersions);
+  ASSERT_LT(versions->capacity, originalCapacity_);
+  const size_t smallCapacity = versions->capacity;
+  for (size_t i = 0; i <= smallCapacity; ++i) {
+    const int64_t version = static_cast<int64_t>(i) + 1;
+    ASSERT_NE(nullptr, taosArrayPush(versions, &version));
+  }
+  EXPECT_GT(versions->capacity, smallCapacity);
+  EXPECT_EQ(1, *static_cast<int64_t*>(taosArrayGet(versions, 0)));
+  EXPECT_EQ(static_cast<int64_t>(smallCapacity) + 1,
+            *static_cast<int64_t*>(taosArrayGetLast(versions)));
+}
+
+TEST_F(StreamTriggerWalVersionTrimTest, SkipsShortStepInLongInterval) {
+  --task_.interval.sliding;
+  checkAt(1000000);
+  checkAt(61000000);
+  EXPECT_EQ(originalCapacity_, progress_->pVersions->capacity);
+}
+
+TEST_F(StreamTriggerWalVersionTrimTest, PeriodUsesItsNormalizedPrecision) {
+  task_.triggerType = STREAM_TRIGGER_PERIOD;
+  task_.interval.precision = TSDB_TIME_PRECISION_NANO;
+  task_.interval.slidingUnit = TIME_UNIT_NANOSECOND;
+  task_.interval.sliding = 30LL * 60 * 1000000000 - 1;
+  checkAt(1000000);
+  checkAt(61000000);
+  ASSERT_EQ(originalCapacity_, progress_->pVersions->capacity);
+  ++task_.interval.sliding;
+  checkAt(62000000);
+  checkAt(122000000);
+  EXPECT_LT(progress_->pVersions->capacity, originalCapacity_);
+}
+
+TEST_F(StreamTriggerWalVersionTrimTest, CalendarMonthIsEligible) {
+  task_.interval.sliding = 1;
+  task_.interval.slidingUnit = TIME_UNIT_MONTH;
+  checkAt(1000000);
+  checkAt(61000000);
+  EXPECT_LT(progress_->pVersions->capacity, originalCapacity_);
+}
+
+TEST_F(StreamTriggerWalVersionTrimTest, KeepsOutstandingOrRetriedPull) {
+  auto& dataRequest = progress_->pullReq.walDataNewReq;
+  dataRequest.versions = progress_->pVersions;
+  SSTriggerPullRequest* request = &progress_->pullReq.base;
+  request->type = STRIGGER_PULL_WAL_DATA_NEW;
+  void* const data = progress_->pVersions->pData;
+  checkAt(1000000);
+  progress_->pendingPulls = 1;
+  checkAt(61000000);
+  EXPECT_EQ(originalCapacity_, dataRequest.versions->capacity);
+  EXPECT_EQ(data, dataRequest.versions->pData);
+  progress_->pendingPulls = 0;
+  ASSERT_EQ(0, tdListAppend(&ctx_.retryPullReqs, &request));
+  checkAt(122000000);
+  EXPECT_EQ(originalCapacity_, dataRequest.versions->capacity);
+  EXPECT_EQ(data, dataRequest.versions->pData);
+}
+
+TEST_F(StreamTriggerWalVersionTrimTest, FreshWorkRestartsIdlePeriod) {
+  const int64_t version = 95;
+  checkAt(1000000);
+  ASSERT_NE(nullptr, taosArrayPush(progress_->pVersions, &version));
+  checkAt(61000000);
+  EXPECT_EQ(originalCapacity_, progress_->pVersions->capacity);
+  ASSERT_EQ(1U, taosArrayGetSize(progress_->pVersions));
+  auto* last = static_cast<int64_t*>(taosArrayGetLast(progress_->pVersions));
+  ASSERT_NE(nullptr, last);
+  EXPECT_EQ(version, *last);
+  taosArrayClear(progress_->pVersions);
+  checkAt(71000000);
+  checkAt(121000000);
+  EXPECT_EQ(originalCapacity_, progress_->pVersions->capacity);
+  checkAt(131000000);
+  EXPECT_LT(progress_->pVersions->capacity, originalCapacity_);
+}
+
+TEST_F(StreamTriggerWalVersionTrimTest, SkipsRecoveryWork) {
+  checkAt(1000000);
+  ctx_.recovering = true;
+  checkAt(61000000);
+  EXPECT_EQ(originalCapacity_, progress_->pVersions->capacity);
+}
+
+TEST_F(StreamTriggerWalVersionTrimTest, FailedTrimLeavesOriginalArrayUsable) {
+  checkAt(1000000);
+  void* const data = progress_->pVersions->pData;
+  {
+    Stub allocationStub;
+    allocationStub.set(taosMemMalloc, +[](int64_t) -> void* {
+      return nullptr;
+    });
+    checkAt(61000000);
+  }
+  EXPECT_EQ(originalCapacity_, progress_->pVersions->capacity);
+  EXPECT_EQ(data, progress_->pVersions->pData);
+  const int64_t version = 17;
+  ASSERT_NE(nullptr, taosArrayPush(progress_->pVersions, &version));
+  EXPECT_EQ(1U, taosArrayGetSize(progress_->pVersions));
+}
+
+class StreamTriggerWalBlockReclaimTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    task_.pRealtimeContext = &ctx_;
+    ctx_.pTask = &task_;
+    ctx_.pReaderWalProgress = tSimpleHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT));
+    ASSERT_NE(nullptr, ctx_.pReaderWalProgress);
+    ctx_.pSlices = tSimpleHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+    ASSERT_NE(nullptr, ctx_.pSlices);
+    tdListInit(&ctx_.retryPullReqs, sizeof(SSTriggerPullRequest *));
+    TD_DLIST_INIT(&ctx_.groupsToCheck);
+
+    SSTriggerWalProgress entry = {};
+    entry.pTrigBlock = makeSizedBlock(65536, 128);
+    entry.pCalcBlock = makeSizedBlock(32768, 64);
+    ASSERT_NE(nullptr, entry.pTrigBlock);
+    ASSERT_NE(nullptr, entry.pCalcBlock);
+    int32_t vgId = 11;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tSimpleHashPut(ctx_.pReaderWalProgress, &vgId, sizeof(vgId), &entry, sizeof(entry)));
+    progress_ = static_cast<SSTriggerWalProgress *>(tSimpleHashGet(ctx_.pReaderWalProgress, &vgId, sizeof(vgId)));
+    ASSERT_NE(nullptr, progress_);
+  }
+
+  void TearDown() override {
+    if (progress_ != nullptr) {
+      blockDataDestroy(progress_->pTrigBlock);
+      blockDataDestroy(progress_->pCalcBlock);
+    }
+    tdListEmpty(&ctx_.retryPullReqs);
+    tSimpleHashCleanup(ctx_.pSlices);
+    tSimpleHashCleanup(ctx_.pReaderWalProgress);
+  }
+
+  static SSDataBlock *makeSizedBlock(int64_t cap, int64_t rows) {
+    SSDataBlock *block = nullptr;
+    if (createDataBlock(&block) != TSDB_CODE_SUCCESS || block == nullptr) return nullptr;
+    SColumnInfoData col = {};
+    col.info.type = TSDB_DATA_TYPE_BIGINT;
+    col.info.bytes = sizeof(int64_t);
+    col.info.colId = 0;
+    if (blockDataAppendColInfo(block, &col) != TSDB_CODE_SUCCESS ||
+        blockDataEnsureCapacity(block, cap) != TSDB_CODE_SUCCESS) {
+      blockDataDestroy(block);
+      return nullptr;
+    }
+    block->info.rows = rows;
+    return block;
+  }
+
+  SStreamTriggerTask       task_ = {};
+  SSTriggerRealtimeContext ctx_ = {};
+  SSTriggerWalProgress    *progress_ = nullptr;
+};
+
+TEST_F(StreamTriggerWalBlockReclaimTest, BeforePullResetsOversizedOrSparseBlocksOnly) {
+  int64_t allocBytes = 0;
+  // 65536 * 8 = 512 KiB > 256 KiB and cap(65536) > max(4096, 128*2) -> reset
+  EXPECT_TRUE(stTriggerTestShouldResetWalBlockBeforePull(progress_->pTrigBlock, &allocBytes));
+  EXPECT_GE(allocBytes, 512 * 1024);
+
+  // Busy stream with 40000 rows in 65536 cap: cap <= 2*rows -> do NOT churn
+  progress_->pTrigBlock->info.rows = 40000;
+  EXPECT_FALSE(stTriggerTestShouldResetWalBlockBeforePull(progress_->pTrigBlock, &allocBytes));
+
+  // Small block (< 256 KiB) -> do NOT reset even with 0 rows
+  SSDataBlock *small = makeSizedBlock(8192, 0);
+  ASSERT_NE(nullptr, small);
+  EXPECT_FALSE(stTriggerTestShouldResetWalBlockBeforePull(small, &allocBytes));
+  blockDataDestroy(small);
+}
+
+TEST_F(StreamTriggerWalBlockReclaimTest, IdleReclaimRequiresFullCooldownAndQuiescence) {
+  int64_t key = 42;
+  SSTriggerDataSlice slice = {};
+  slice.pDataBlock = progress_->pTrigBlock;
+  slice.endIdx = 10;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tSimpleHashPut(ctx_.pSlices, &key, sizeof(key), &slice, sizeof(slice)));
+
+  // Active pull blocks quiescence
+  progress_->pendingPulls = 1;
+  stTriggerTestShrinkWalBlocks(&ctx_, 1000000);
+  stTriggerTestShrinkWalBlocks(&ctx_, 70000000);
+  EXPECT_EQ(65536, progress_->pTrigBlock->info.capacity);
+  EXPECT_EQ(1, tSimpleHashGetSize(ctx_.pSlices));
+
+  // Clear pendingPulls: first check arms timer, < 60s does not reclaim
+  progress_->pendingPulls = 0;
+  stTriggerTestShrinkWalBlocks(&ctx_, 80000000);
+  stTriggerTestShrinkWalBlocks(&ctx_, 130000000);
+  EXPECT_EQ(65536, progress_->pTrigBlock->info.capacity);
+
+  // >= 60s quiescent -> reclaims both pTrigBlock and pCalcBlock and clears pSlices
+  stTriggerTestShrinkWalBlocks(&ctx_, 141000000);
+  ASSERT_NE(nullptr, progress_->pTrigBlock);
+  ASSERT_NE(nullptr, progress_->pCalcBlock);
+  EXPECT_EQ(0, progress_->pTrigBlock->info.capacity);
+  EXPECT_EQ(0, progress_->pCalcBlock->info.capacity);
+  EXPECT_EQ(0, tSimpleHashGetSize(ctx_.pSlices));
+}
+
+TEST_F(StreamTriggerWalBlockReclaimTest, FailedResetLeavesOriginalBlockIntactAndUsable) {
+  SSDataBlock *original = progress_->pTrigBlock;
+  size_t discarded = 0;
+  int32_t resetCode = TSDB_CODE_SUCCESS;
+  {
+    Stub allocationStub;
+    allocationStub.set(taosMemCalloc, +[](int64_t, int64_t) -> void * {
+      terrno = TSDB_CODE_OUT_OF_MEMORY;
+      return nullptr;
+    });
+    resetCode = stTriggerTestResetWalBlock(&progress_->pTrigBlock, &discarded);
+  }
+  EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY, resetCode);
+  EXPECT_EQ(original, progress_->pTrigBlock);
+  EXPECT_EQ(65536, progress_->pTrigBlock->info.capacity);
+  EXPECT_EQ(128, progress_->pTrigBlock->info.rows);
+  EXPECT_EQ(0U, discarded);
 }
 
 TEST_F(StreamTriggerRetryObservabilityTest, FailedResponseRefreshesMutatedOwnerGauges) {
@@ -41863,7 +42143,7 @@ class StreamTriggerRowObservabilityTest : public ::testing::Test {
     TD_DLIST_INIT(&context_.groupsToCheckIdle);
     tdListInit(&context_.retryPullReqs, POINTER_BYTES);
     tdListInit(&context_.dropTableReqs, POINTER_BYTES);
-    ASSERT_EQ(taosObjPoolInit(&context_.metaPool, 1, sizeof(SSTriggerMetaData)), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(taosObjPoolInit(&context_.metaPool, 1, sizeof(SSTriggerWalMeta)), TSDB_CODE_SUCCESS);
     ASSERT_EQ(taosObjPoolInit(&context_.tableUidPool, 1, sizeof(int64_t) * 2), TSDB_CODE_SUCCESS);
     ASSERT_EQ(taosObjPoolInit(&context_.windowPool, 1, sizeof(SSTriggerWindow)), TSDB_CODE_SUCCESS);
     ASSERT_EQ(taosObjPoolInit(&context_.calcParamPool, 1, sizeof(SSTriggerCalcParam)), TSDB_CODE_SUCCESS);
@@ -41915,7 +42195,7 @@ class StreamTriggerRowObservabilityTest : public ::testing::Test {
     metas_ = static_cast<SObjList*>(tSimpleHashGet(group_.pWalMetas, &reader_->nodeId, sizeof(reader_->nodeId)));
     ASSERT_NE(metas_, nullptr);
     ASSERT_EQ(taosObjListInit(metas_, &context_.metaPool), TSDB_CODE_SUCCESS);
-    SSTriggerMetaData meta = {.skey = 1, .ekey = 6, .ver = 1};
+    SSTriggerWalMeta meta = {.skey = 1, .ekey = 6, .ver = 1};
     ASSERT_EQ(taosObjListAppend(metas_, &meta), TSDB_CODE_SUCCESS);
     SSTriggerDataSlice slice = {.pDataBlock = block_, .startIdx = 0, .endIdx = 6};
     int64_t            uid = 100;
@@ -41965,7 +42245,7 @@ class StreamTriggerRowObservabilityTest : public ::testing::Test {
       ASSERT_EQ(colDataSetVal(pTsCol, i, reinterpret_cast<const char*>(&ts), false), TSDB_CODE_SUCCESS);
     }
 
-    auto* pMeta = static_cast<SSTriggerMetaData*>(taosObjListGetHead(metas_));
+    auto* pMeta = static_cast<SSTriggerWalMeta*>(taosObjListGetHead(metas_));
     ASSERT_NE(pMeta, nullptr);
     pMeta->skey = kFirstTs;
     pMeta->ekey = kFirstTs + 5;
@@ -42080,7 +42360,7 @@ TEST_F(StreamTriggerRowObservabilityTest, CollapsedEventOpenRewindsParentPredece
     ASSERT_EQ(colDataSetVal(static_cast<SColumnInfoData*>(taosArrayGet(block_->pDataBlock, 3)), i,
                             reinterpret_cast<const char*>(&end), false), TSDB_CODE_SUCCESS);
   }
-  auto* meta = static_cast<SSTriggerMetaData*>(taosObjListGetHead(metas_));
+  auto* meta = static_cast<SSTriggerWalMeta*>(taosObjListGetHead(metas_));
   ASSERT_NE(meta, nullptr);
   meta->skey = 400;
   meta->ekey = 900;
@@ -42204,7 +42484,7 @@ TEST_F(StreamTriggerRowObservabilityTest, OverlappingCountOpenKeepsOriginalPrede
   context_.pMinGroup = nullptr;
   context_.status = STRIGGER_CONTEXT_CHECK_CONDITION;
   TD_DLIST_APPEND(&context_.groupsToCheck, &group_);
-  SSTriggerMetaData meta = {};
+  SSTriggerWalMeta meta = {};
   meta.skey = 4;
   meta.ekey = 7;
   meta.ver = 1;
@@ -42252,7 +42532,7 @@ TEST_F(StreamTriggerRowObservabilityTest, OverlappingIntervalOpenKeepsOriginalPr
     const TSKEY ts = base + offsets[i];
     ASSERT_EQ(colDataSetVal(tsCol, i, reinterpret_cast<const char*>(&ts), false), TSDB_CODE_SUCCESS);
   }
-  auto* meta = static_cast<SSTriggerMetaData*>(taosObjListGetHead(metas_));
+  auto* meta = static_cast<SSTriggerWalMeta*>(taosObjListGetHead(metas_));
   ASSERT_NE(meta, nullptr);
   meta->ekey = group_.newThreshold = base + 9500;
   ASSERT_EQ(StartCheck(), TSDB_CODE_SUCCESS);
@@ -42317,7 +42597,7 @@ TEST_F(StreamTriggerRowObservabilityTest, OverlappingIntervalOpenKeepsOriginalPr
   context_.pMinGroup = nullptr;
   context_.status = STRIGGER_CONTEXT_CHECK_CONDITION;
   TD_DLIST_APPEND(&context_.groupsToCheck, &group_);
-  SSTriggerMetaData replay = {};
+  SSTriggerWalMeta replay = {};
   replay.skey = base + 9600;
   replay.ekey = base + 9605;
   replay.ver = 1;
@@ -42407,7 +42687,7 @@ TEST_F(StreamTriggerIntervalMergeTest, IgnoredLateWalWakesOnlyPendingPredecessor
   ConfigureInterval(3000, 'a', 1000, 'a');
   task_.fillHistory = true;
   task_.ignoreDisorder = true;
-  SSTriggerMetaData live = *static_cast<SSTriggerMetaData*>(taosObjListGetHead(metas_));
+  SSTriggerWalMeta live = *static_cast<SSTriggerWalMeta*>(taosObjListGetHead(metas_));
   taosObjListClear(metas_);
   ASSERT_EQ(stTestRealtimeGroupAddMeta(&group_, reader_->nodeId, nullptr, &live, 0), TSDB_CODE_SUCCESS);
   ASSERT_EQ(StartCheck(), TSDB_CODE_SUCCESS);
@@ -42482,7 +42762,7 @@ class StreamTriggerIntervalGapTest : public StreamTriggerRowObservabilityTest {
       const TSKEY ts = last + i;
       ASSERT_EQ(colDataSetVal(tsCol, i, reinterpret_cast<const char*>(&ts), false), TSDB_CODE_SUCCESS);
     }
-    auto* meta = static_cast<SSTriggerMetaData*>(taosObjListGetHead(metas_));
+    auto* meta = static_cast<SSTriggerWalMeta*>(taosObjListGetHead(metas_));
     meta->ekey = last + 5;
     group_.newThreshold = last + 10000;
 
@@ -42623,7 +42903,7 @@ class StreamTriggerSparseSlidingTest : public StreamTriggerRowObservabilityTest 
     }
     block_->info.rows = timestamps.size();
     taosObjListClear(metas_);
-    SSTriggerMetaData meta = {};
+    SSTriggerWalMeta meta = {};
     meta.skey = *std::min_element(timestamps.begin(), timestamps.end());
     meta.ekey = *std::max_element(timestamps.begin(), timestamps.end());
     meta.ver = 1;
@@ -42957,7 +43237,7 @@ class StreamTriggerSparseVirtualSlidingTest : public StreamTriggerSparseSlidingT
     ASSERT_EQ(taosObjListAppend(&group_.tableUids, &target), TSDB_CODE_SUCCESS);
     SObjList tableMetas = {};
     ASSERT_EQ(taosObjListInit(&tableMetas, &context_.metaPool), TSDB_CODE_SUCCESS);
-    const auto meta = *static_cast<SSTriggerMetaData*>(taosObjListGetHead(metas_));
+    const auto meta = *static_cast<SSTriggerWalMeta*>(taosObjListGetHead(metas_));
     ASSERT_EQ(taosObjListAppend(&tableMetas, &meta), TSDB_CODE_SUCCESS);
     ASSERT_EQ(
         tSimpleHashPut(group_.pWalMetas, &target.readerKey, sizeof(target.readerKey), &tableMetas, sizeof(tableMetas)),
@@ -44707,7 +44987,7 @@ class StreamTriggerVirtualMergerSourceTest : public ::testing::Test {
   static constexpr int64_t kSecondVirtualUid = 0x7302;
 
   void SetUp() override {
-    ASSERT_EQ(taosObjPoolInit(&metaPool_, 4, sizeof(SSTriggerMetaData)), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(taosObjPoolInit(&metaPool_, 4, sizeof(SSTriggerWalMeta)), TSDB_CODE_SUCCESS);
     ASSERT_EQ(taosObjPoolInit(&targetPool_, 4, sizeof(SSTriggerVirtualTableSliceRef)), TSDB_CODE_SUCCESS);
     ASSERT_EQ(taosObjListInit(&internalMetas_, &metaPool_), TSDB_CODE_SUCCESS);
     ASSERT_EQ(taosObjListInit(&externalMetas_, &metaPool_), TSDB_CODE_SUCCESS);
@@ -44732,7 +45012,7 @@ class StreamTriggerVirtualMergerSourceTest : public ::testing::Test {
     ASSERT_NE(merger_, nullptr);
     ASSERT_EQ(stNewVtableMergerInit(merger_, &task_, outputSchema_, pseudoCols_, nullptr), TSDB_CODE_SUCCESS);
 
-    SSTriggerMetaData meta = {.skey = kTimestamp, .ekey = kTimestamp, .ver = 0, .nrows = 1};
+    SSTriggerWalMeta meta = {.skey = kTimestamp, .ekey = kTimestamp, .ver = 0};
     ASSERT_EQ(taosObjListAppend(&internalMetas_, &meta), TSDB_CODE_SUCCESS);
     ASSERT_EQ(taosObjListAppend(&externalMetas_, &meta), TSDB_CODE_SUCCESS);
     constexpr int32_t kInternalVgId = 31;
@@ -46813,19 +47093,21 @@ class StreamTriggerTaskManualRetryTest : public StreamTriggerRecalcBarrierTest {
   }
 
   int32_t ProcessManualRunnerResponse(SSTriggerRecalcRequest* request, uint64_t stepId, uint64_t token,
-                                      int32_t responseCode) {
-    calcRequest_.progressStepId = stepId;
-    calcRequest_.progressRequestToken = token;
-    calcRequest_.manualAttempt = {request->attempt.chainId, request->attempt.executionOrdinal};
+                                      int32_t responseCode, SSTriggerCalcSlot* slot = nullptr) {
+    SSTriggerCalcRequest* calc = slot == nullptr ? &calcRequest_ : &slot->req;
+    calc->progressStepId = stepId;
+    calc->progressRequestToken = token;
+    calc->manualAttempt = {request->attempt.chainId, request->attempt.executionOrdinal};
     SSTriggerAHandle ahandle = {.streamId = task_.task.streamId,
                                 .taskId = task_.task.taskId,
                                 .sessionId = kHistorySessionId,
-                                .param = &calcRequest_,
+                                .param = calc,
                                 .progressStepId = stepId,
                                 .progressRequestToken = token,
-                                .manualAttempt = calcRequest_.manualAttempt};
+                                .manualAttempt = calc->manualAttempt};
     SMsgSendInfo     sendInfo = {};
     sendInfo.param = &ahandle;
+    if (slot != nullptr) sendInfo.requestObjRefId = slot->generation;
     SRpcMsg response = {.msgType = TDMT_STREAM_TRIGGER_CALC_RSP, .code = responseCode};
     response.info.ahandle = &sendInfo;
     int64_t errorTaskId = 0;
@@ -48368,6 +48650,180 @@ TEST_F(StreamTriggerTaskManualRetryTest, RunnerTimeoutBypassesRpcRetryQueueAndTa
   EXPECT_EQ(TD_DLIST_HEAD(&task_.backoffRecalcRequests), nullptr);
   ASSERT_EQ(ProcessManualReaderResponse(request, stepId, 8, TSDB_CODE_SUCCESS), TSDB_CODE_SUCCESS);
   EXPECT_EQ(TD_DLIST_HEAD(&task_.backoffRecalcRequests), request);
+  EXPECT_EQ(gManualStreamErrorCalls, 0);
+}
+
+class StreamTriggerTaskManualVtableRetryTest : public StreamTriggerTaskManualRetryTest {
+ protected:
+  void TearDown() override {
+    if (context_.pCalcDataCache != nullptr) {
+      destroyStreamDataCache(context_.pCalcDataCache);
+      context_.pCalcDataCache = nullptr;
+    }
+    StreamTriggerTaskManualRetryTest::TearDown();
+    if (dataSinkInitialized_) destroyDataSinkMgr();
+  }
+
+  void PrepareCalc(uint64_t readerToken) {
+    gManualWallNs = 10 * NANOSECOND_PER_SEC;
+    gManualMonoNs = 10 * NANOSECOND_PER_SEC;
+    stub_.set(taosClockGetTime, readManualClock);
+    stub_.reset(stTriggerTaskReleaseRequest);
+
+    ASSERT_EQ(QueueManualRecalc(kRecalcId), TSDB_CODE_SUCCESS);
+    request_ = FetchReadyRecalc();
+    ASSERT_NE(request_, nullptr);
+    stepId_ = AttachManualRequest(request_, readerToken, kRunnerToken);
+    calc_ = AcquireHistoryCalcRequest(request_->gid);
+    ASSERT_NE(calc_, nullptr);
+    SSTriggerCalcParam param{};
+    param.wstart = 100;
+    param.wend = 199;
+    ASSERT_NE(taosArrayPush(calc_->params, &param), nullptr);
+    generation_ = reinterpret_cast<SSTriggerCalcSlot*>(calc_)->generation;
+  }
+
+  int32_t RespondNeedRedeploy() {
+    return ProcessManualRunnerResponse(request_, stepId_, kRunnerToken, TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY,
+                                       reinterpret_cast<SSTriggerCalcSlot*>(calc_));
+  }
+
+  void StartCalcRetry(uint64_t readerToken = 0) {
+    ASSERT_NO_FATAL_FAILURE(PrepareCalc(readerToken));
+    ASSERT_EQ(RespondNeedRedeploy(), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(context_.pManualRecalcRequest, request_);
+    ASSERT_FALSE(request_->retryScheduled);
+    EXPECT_EQ(TD_DLIST_HEAD(&task_.backoffRecalcRequests), nullptr);
+  }
+
+  static constexpr int64_t  kRecalcId = 215;
+  static constexpr uint64_t kRunnerToken = 2;
+  bool                     dataSinkInitialized_ = false;
+  SSTriggerRecalcRequest*   request_ = nullptr;
+  SSTriggerCalcRequest*     calc_ = nullptr;
+  uint64_t                 stepId_ = 0;
+  uint64_t                 generation_ = 0;
+};
+
+TEST_F(StreamTriggerTaskManualVtableRetryTest, RedeployResendsSameCalcAndCompletesRunnerStep) {
+  ASSERT_NO_FATAL_FAILURE(StartCalcRetry());
+  EXPECT_FALSE(DriveWaitTimer());
+  advanceManualClock(NANOSECOND_PER_SEC);
+  ASSERT_TRUE(DriveWaitTimer());
+
+  SMsgSendInfo* retry = gRecalcBarrierSendState.retryAhandle;
+  ASSERT_NE(retry, nullptr);
+  auto* retryHandle = static_cast<SSTriggerAHandle*>(retry->param);
+  ASSERT_EQ(retryHandle->param, calc_);
+  EXPECT_EQ(retry->requestObjRefId, generation_);
+  EXPECT_EQ(retryHandle->manualAttempt.chainId, request_->attempt.chainId);
+  EXPECT_EQ(retryHandle->manualAttempt.executionOrdinal, 0U);
+  EXPECT_EQ(retryHandle->progressStepId, stepId_);
+  EXPECT_EQ(retryHandle->progressRequestToken, uint64_t{kRunnerToken});
+  ASSERT_EQ(ProcessCapturedCalcResponse(TSDB_CODE_SUCCESS), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(CopyRecalcSnapshot(task_.pRecalcTracker, kRecalcId).progressPct, 100);
+  EXPECT_EQ(TD_DLIST_HEAD(&task_.backoffRecalcRequests), nullptr);
+  EXPECT_EQ(gManualStreamErrorCalls, 0);
+}
+
+TEST_F(StreamTriggerTaskManualVtableRetryTest, RedeployTimeoutWaitsForReaderBeforeWholeAttemptRetry) {
+  const uint64_t readerToken = 1;
+  ASSERT_NO_FATAL_FAILURE(StartCalcRetry(readerToken));
+  advanceManualClock(NANOSECOND_PER_SEC);
+  ASSERT_TRUE(DriveWaitTimer());
+  ASSERT_EQ(ProcessCapturedCalcResponse(TSDB_CODE_STREAM_VTABLE_REDEPLOY_TIMEOUT), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(context_.pManualRecalcRequest, request_);
+  EXPECT_TRUE(request_->retryScheduled);
+  EXPECT_EQ(TD_DLIST_HEAD(&task_.backoffRecalcRequests), nullptr);
+  EXPECT_EQ(calc_->progressRequestToken, 0U);
+
+  ASSERT_EQ(ProcessManualReaderResponse(request_, stepId_, readerToken, TSDB_CODE_SUCCESS), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(context_.pManualRecalcRequest, nullptr);
+  EXPECT_EQ(TD_DLIST_HEAD(&task_.backoffRecalcRequests), request_);
+  EXPECT_EQ(gManualStreamErrorCalls, 0);
+}
+
+TEST_F(StreamTriggerTaskManualVtableRetryTest, ReaderFailureSettlesDeferredCalcWithoutResending) {
+  const uint64_t readerToken = 1;
+  ASSERT_NO_FATAL_FAILURE(StartCalcRetry(readerToken));
+  ASSERT_EQ(ProcessManualReaderResponse(request_, stepId_, readerToken, TSDB_CODE_RPC_TIMEOUT), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(context_.pManualRecalcRequest, request_);
+  EXPECT_TRUE(request_->retryScheduled);
+  EXPECT_EQ(TD_DLIST_HEAD(&task_.backoffRecalcRequests), nullptr);
+
+  advanceManualClock(NANOSECOND_PER_SEC);
+  ASSERT_TRUE(DriveWaitTimer());
+  EXPECT_EQ(gRecalcBarrierSendState.retryAhandle, nullptr);
+  EXPECT_EQ(calc_->progressRequestToken, 0U);
+  EXPECT_EQ(context_.pManualRecalcRequest, nullptr);
+  EXPECT_EQ(TD_DLIST_HEAD(&task_.backoffRecalcRequests), request_);
+  EXPECT_EQ(gManualStreamErrorCalls, 0);
+}
+
+TEST_F(StreamTriggerTaskManualVtableRetryTest, ConsumedWindowRowsRequireWholeAttemptRetry) {
+  ASSERT_NO_FATAL_FAILURE(PrepareCalc(0));
+  task_.placeHolderBitmap |= PLACE_HOLDER_PARTITION_ROWS;
+  ASSERT_EQ(initStreamDataSink(), TSDB_CODE_SUCCESS);
+  dataSinkInitialized_ = true;
+  ASSERT_EQ(initStreamDataCache(task_.task.streamId, task_.task.taskId, kHistorySessionId, DATA_CLEAN_IMMEDIATE, 0,
+                                &context_.pCalcDataCache),
+            TSDB_CODE_SUCCESS);
+
+  SSDataBlock* input = nullptr;
+  ASSERT_EQ(createDataBlock(&input), TSDB_CODE_SUCCESS);
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> inputOwner(input, blockDataDestroy);
+  auto column = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(TSKEY), 0);
+  ASSERT_EQ(blockDataAppendColInfo(input, &column), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataEnsureCapacity(input, 1), TSDB_CODE_SUCCESS);
+  const TSKEY ts = 100;
+  ASSERT_EQ(colDataSetVal(static_cast<SColumnInfoData*>(taosArrayGet(input->pDataBlock, 0)), 0,
+                          reinterpret_cast<const char*>(&ts), false),
+            TSDB_CODE_SUCCESS);
+  input->info.rows = 1;
+  ASSERT_EQ(putStreamDataCache(context_.pCalcDataCache, request_->gid, 100, 199, input, 0, 0), TSDB_CODE_SUCCESS);
+
+  for (int32_t read = 0; read < 2; ++read) {
+    void* iter = nullptr;
+    ASSERT_EQ(getStreamDataCache(context_.pCalcDataCache, request_->gid, 100, 199, &iter), TSDB_CODE_SUCCESS);
+    SSDataBlock* output = nullptr;
+    const int32_t code = getNextStreamDataCache(&iter, &output);
+    cancelStreamDataCacheIterate(&iter);
+    std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> outputOwner(output, blockDataDestroy);
+    ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+    if (read == 0) {
+      ASSERT_NE(output, nullptr);
+      EXPECT_EQ(output->info.rows, 1);
+    } else {
+      EXPECT_EQ(output, nullptr);
+    }
+  }
+
+  ASSERT_EQ(RespondNeedRedeploy(), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(TD_DLIST_HEAD(&task_.backoffRecalcRequests), request_);
+  EXPECT_EQ(context_.pManualRecalcRequest, nullptr);
+  EXPECT_EQ(calc_->progressRequestToken, 0U);
+  EXPECT_EQ(CopyRecalcSnapshot(task_.pRecalcTracker, kRecalcId).progressPct, 0);
+  advanceManualClock(NANOSECOND_PER_SEC);
+  ASSERT_EQ(ProcessHistoryStart(STRIGGER_CTRL_CALC_RETRY), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(gRecalcBarrierSendState.retryAhandle, nullptr);
+}
+
+TEST_F(StreamTriggerTaskManualVtableRetryTest, RepeatedNeedRedeployExhaustsCalcWaitBudget) {
+  ASSERT_NO_FATAL_FAILURE(StartCalcRetry());
+  for (int32_t elapsed = 5; elapsed < 60; elapsed += 5) {
+    advanceManualClock(5 * NANOSECOND_PER_SEC);
+    ASSERT_TRUE(DriveWaitTimer());
+    ASSERT_EQ(ProcessCapturedCalcResponse(TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(context_.pManualRecalcRequest, request_);
+    EXPECT_FALSE(request_->retryScheduled);
+  }
+
+  advanceManualClock(5 * NANOSECOND_PER_SEC);
+  ASSERT_TRUE(DriveWaitTimer());
+  ASSERT_EQ(ProcessCapturedCalcResponse(TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(TD_DLIST_HEAD(&task_.backoffRecalcRequests), request_);
+  EXPECT_EQ(context_.pManualRecalcRequest, nullptr);
+  EXPECT_EQ(calc_->progressRequestToken, 0U);
   EXPECT_EQ(gManualStreamErrorCalls, 0);
 }
 
@@ -54885,7 +55341,7 @@ class StreamTriggerManualRecalcTransactionTest : public ::testing::Test {
     context_.pGroups = tSimpleHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
     ASSERT_NE(context_.pGroups, nullptr);
     tSimpleHashSetFreeFp(context_.pGroups, destroyCollectedRecalcGroup);
-    ASSERT_EQ(taosObjPoolInit(&context_.metaPool, 1, sizeof(SSTriggerMetaData)), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(taosObjPoolInit(&context_.metaPool, 1, sizeof(SSTriggerWalMeta)), TSDB_CODE_SUCCESS);
     ASSERT_EQ(taosObjPoolInit(&context_.tableUidPool, 1, sizeof(SSTriggerVirtualTableSliceRef)), TSDB_CODE_SUCCESS);
     ASSERT_EQ(taosObjPoolInit(&context_.windowPool, 1, sizeof(SSTriggerWindow)), TSDB_CODE_SUCCESS);
     ASSERT_EQ(taosObjPoolInit(&context_.calcParamPool, 1, sizeof(SSTriggerCalcParam)), TSDB_CODE_SUCCESS);
@@ -55003,7 +55459,7 @@ TEST(StreamTimeAlignHistoryRound, HandoffReusesFrozenReaderVersionsAndOrderedSou
     ASSERT_EQ(0, tSimpleHashPut(task->pOrigTableInfos, &uid, sizeof(uid), &orig, sizeof(orig)));
     SObjList records = {};
     ASSERT_EQ(0, taosObjListInit(&records, &group.pContext->metaPool));
-    SSTriggerMetaData meta = {};
+    SSTriggerWalMeta meta = {};
     meta.ver = reader.version;
     meta.ekey = 20;
     ASSERT_EQ(0, taosObjListAppend(&records, &meta));
@@ -55185,7 +55641,7 @@ TEST_F(StreamTriggerManualRecalcTransactionTest, EmptyManualScanAcceptsEarlierRe
   readerKey.readerKind = STRIGGER_READER_KIND_INTERNAL;
   readerKey.stableReaderId = 11;
   readerKey.logicalUid = uid_;
-  SSTriggerMetaData meta = {};
+  SSTriggerWalMeta meta = {};
   meta.skey = 50;
   meta.ekey = 50;
   meta.ver = 1;
@@ -55193,7 +55649,7 @@ TEST_F(StreamTriggerManualRecalcTransactionTest, EmptyManualScanAcceptsEarlierRe
 
   auto* pMetas = static_cast<SObjList*>(tSimpleHashGet((*ppGroup)->pWalMetas, &readerKey, sizeof(readerKey)));
   ASSERT_NE(pMetas, nullptr);
-  const auto* stored = static_cast<const SSTriggerMetaData*>(taosObjListGetHead(pMetas));
+  const auto* stored = static_cast<const SSTriggerWalMeta*>(taosObjListGetHead(pMetas));
   ASSERT_NE(stored, nullptr);
   EXPECT_EQ(stored->skey, 50);
   EXPECT_EQ(stored->ekey, 50);

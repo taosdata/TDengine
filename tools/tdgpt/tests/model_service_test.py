@@ -18,8 +18,13 @@ Tests for ModelService class
 """
 
 import copy
+import importlib.util
 import os
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from taosanode_service import EXIT_CONFLICT, execute_command
@@ -193,6 +198,127 @@ class TestModelService:
 
         assert model_service.start("tdtsfm") is True
         assert popen.call_args.kwargs["env"]["TDGPT_MODEL_DIR"] == mock_config.tsfm_model_dir
+
+    @pytest.mark.parametrize("model_name", [
+        "tdtsfm", "timemoe", "moirai", "chronos", "timesfm", "moment",
+    ])
+    @pytest.mark.parametrize("existing_pythonpath", [None, "/existing/pythonpath", "/existing/pythonpath "])
+    @pytest.mark.parametrize("root_already_first", [False, True])
+    def test_model_worker_env_prepends_install_dir(
+        self, model_service, mock_config, mocker, monkeypatch, model_name, existing_pythonpath, root_already_first
+    ):
+        model_dir = os.path.join(mock_config.tsfm_model_dir, model_name)
+        os.makedirs(model_dir, exist_ok=True)
+        service_dir = os.path.join(mock_config.install_dir, "lib", "tsfm", "service")
+        os.makedirs(service_dir, exist_ok=True)
+        open(os.path.join(service_dir, f"{model_name}_server.py"), "w", encoding="utf-8").close()
+        if root_already_first:
+            existing_pythonpath = (
+                os.pathsep.join([mock_config.install_dir, existing_pythonpath])
+                if existing_pythonpath is not None else mock_config.install_dir
+            )
+            monkeypatch.setenv("PYTHONPATH", existing_pythonpath)
+            expected_pythonpath = existing_pythonpath
+        elif existing_pythonpath is None:
+            monkeypatch.delenv("PYTHONPATH", raising=False)
+            expected_pythonpath = mock_config.install_dir
+        else:
+            monkeypatch.setenv("PYTHONPATH", existing_pythonpath)
+            expected_pythonpath = os.pathsep.join([mock_config.install_dir, existing_pythonpath])
+        mocker.patch.object(model_service.process_mgr, "is_running", return_value=False)
+        mocker.patch.object(model_service.process_mgr, "wait_for_tcp_port", return_value=True)
+        mocker.patch.object(model_service.process_mgr, "read_pid", return_value=5678)
+        mocker.patch.object(model_service.process_mgr, "write_pid")
+        mocker.patch.object(
+            model_service,
+            "_resolve_dynamic_model",
+            return_value=(model_dir, "/shared/venv/bin/python3"),
+        )
+        popen = mocker.patch("subprocess.Popen")
+
+        assert model_service.start(model_name) is True
+        worker_env = popen.call_args.kwargs["env"]
+        assert worker_env["PYTHONPATH"] == expected_pythonpath
+        assert worker_env["TDGPT_MODEL_DIR"] == os.path.dirname(model_dir)
+
+    def test_tdtsfm_conf_imports_with_worker_env_without_statsmodels(
+        self, model_service, mock_config, mocker, monkeypatch, tmp_path
+    ):
+        tdgpt_root = Path(__file__).resolve().parents[1]
+        mock_config.install_dir = str(tdgpt_root)
+        model_dir = os.path.join(mock_config.tsfm_model_dir, "tdtsfm")
+        os.makedirs(model_dir, exist_ok=True)
+        monkeypatch.delenv("PYTHONPATH", raising=False)
+        mocker.patch.object(model_service.process_mgr, "is_running", return_value=False)
+        mocker.patch.object(model_service.process_mgr, "wait_for_tcp_port", return_value=True)
+        mocker.patch.object(model_service.process_mgr, "read_pid", return_value=5678)
+        mocker.patch.object(model_service.process_mgr, "write_pid")
+        mocker.patch.object(
+            model_service,
+            "_resolve_dynamic_model",
+            return_value=(model_dir, sys.executable),
+        )
+        with patch("subprocess.Popen") as popen:
+            assert model_service.start("tdtsfm") is True
+        worker_env = popen.call_args.kwargs["env"]
+        code = (
+            "import builtins, os, sys\n"
+            "real_import = builtins.__import__\n"
+            "def blocked(name, *args, **kwargs):\n"
+            "    if name == 'statsmodels' or name.startswith('statsmodels.'):\n"
+            "        raise ModuleNotFoundError(\"No module named 'statsmodels'\")\n"
+            "    return real_import(name, *args, **kwargs)\n"
+            "builtins.__import__ = blocked\n"
+            "root = os.environ['PYTHONPATH'].split(os.pathsep)[0]\n"
+            "sys.path.insert(0, os.path.join(root, 'lib'))\n"
+            "sys.path.insert(0, os.path.join(root, 'lib', 'tsfm', 'service'))\n"
+            "from conf import Configure\n"
+            "from lib.util import to_float, to_int\n"
+            "assert to_float('2.5', 'x') == 2.5\n"
+            "assert to_int('8', 'x') == 8\n"
+            "print(Configure.__name__)\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=tmp_path,
+            env=worker_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "Configure"
+
+    def test_tdtsfm_server_imports_without_statsmodels_or_pythonpath(self, tmp_path):
+        if any(importlib.util.find_spec(name) is None for name in ("torch", "transformers", "flask")):
+            pytest.skip("TSFM runtime dependencies are not installed")
+        script = Path(__file__).resolve().parents[1] / "lib" / "tsfm" / "service" / "tdtsfm_server.py"
+        env = os.environ.copy()
+        env.pop("PYTHONPATH", None)
+        env.pop("PYTHONHOME", None)
+        code = (
+            "import builtins, os, runpy, sys\n"
+            "real_import = builtins.__import__\n"
+            "def blocked(name, *args, **kwargs):\n"
+            "    if name == 'statsmodels' or name.startswith('statsmodels.'):\n"
+            "        raise ModuleNotFoundError(\"No module named 'statsmodels'\")\n"
+            "    return real_import(name, *args, **kwargs)\n"
+            "builtins.__import__ = blocked\n"
+            f"script = {str(script)!r}\n"
+            "sys.path.insert(0, os.path.dirname(script))\n"
+            "runpy.run_path(script, run_name='tdtsfm_import_test')\n"
+            "print('ok')\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "ok"
 
     @pytest.mark.parametrize("model_name", [
         "tdtsfm", "timemoe", "moirai", "chronos", "timesfm", "moment",

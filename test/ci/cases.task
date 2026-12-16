@@ -962,6 +962,7 @@
 # ,,n,.,python3 -m pytest --noconftest cases/14-JoinQueries/test_join_parallel.py::TestJoinParallel::test_join_parallel_runtime || exit 1
 # ,,n,.,python3 -m pytest --noconftest cases/14-JoinQueries/test_join_parallel.py::TestJoinParallel::test_join_parallel_migration || exit 1
 ,,y,.,./ci/pytest.sh pytest cases/14-JoinQueries/test_groupcache_stable_join_regression.py
+,,y,.,./ci/pytest.sh pytest cases/14-JoinQueries/test_asof_join_single_vgroup_tag_filter.py
 ,,y,.,./ci/pytest.sh pytest cases/14-JoinQueries/test_join_full.py
 ,,y,.,./ci/pytest.sh pytest cases/14-JoinQueries/test_join_json_tag_conditions.py
 ,,y,.,./ci/pytest.sh pytest cases/14-JoinQueries/test_join_full2.py
@@ -1538,6 +1539,7 @@
 ,,y,.,./ci/pytest.sh pytest cases/34-CpuAffinity/test_cpu_affinity_edge_cases.py
 # 42-xnode
 ,,y,.,./ci/pytest.sh pytest cases/42-Xnode/test_xnode.py
+,,y,.,./ci/pytest.sh pytest cases/42-Xnode/test_xnode_undrain_busy.py
 ,,y,.,./ci/pytest.sh pytest cases/42-Xnode/test_xnode_credential.py
 ,,y,.,./ci/pytest.sh pytest cases/42-Xnode/test_xnode_systables.py
 ,,y,.,./ci/pytest.sh pytest cases/42-Xnode/test_xnode_lifecycle.py

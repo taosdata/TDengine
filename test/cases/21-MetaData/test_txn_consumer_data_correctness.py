@@ -836,7 +836,9 @@ class TestTxnConsumerDataCorrectness:
           sB3: Stream aggregates all 10 CTBs from large batch txn; no partial delivery.
 
         Since: v3.3.6.0
+
         Labels: common,ci
+
         Jira: TD-XXXXX
         """
         # Part A: TMQ

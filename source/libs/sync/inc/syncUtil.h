@@ -89,6 +89,13 @@ bool syncUtilSameId(const SRaftId* pId1, const SRaftId* pId2);
 // Unlike syncUtilSameId it never falls back to the CID==0 wildcard, so a message
 // whose cluster id is forged/missing can never be mistaken for a configured replica.
 bool syncUtilSameIdStrict(const SRaftId* pId1, const SRaftId* pId2);
+// Membership identity check for SYNC ingress authorization. In addition to the
+// strict comparison, it accepts one legacy case: a configured learner whose
+// cluster id is still 0 (see commit c2323db00d1), provided the source carries
+// this node's real cluster id and the same node id and vgId. A source with
+// CID==0 is always rejected. All pointers must be non-NULL.
+bool syncUtilSameIdStrictWithLearnerFallback(const SRaftId* pConfiguredId, const SRaftId* pSrcId,
+                                             const SRaftId* pMyId, bool isLearner);
 bool syncUtilEmptyId(const SRaftId* pId);
 
 int32_t     syncUtilElectRandomMS(int32_t min, int32_t max);

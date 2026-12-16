@@ -686,7 +686,9 @@ class TestBatchMetaTxnClusterBasic:
         51. cross_vnode_fencing_commit
 
         Since: v3.3.6.0
+
         Labels: common,ci
+
         Jira: TD-XXXXX
         """
         # Wait for MNode leader election before starting tests.

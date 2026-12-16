@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12.16"
 
 [[package]]
@@ -30,14 +30,16 @@ wheels = [
 
 [[package]]
 name = "apscheduler"
-version = "3.11.0"
+version = "3.10.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
+    { name = "pytz" },
+    { name = "six" },
     { name = "tzlocal" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/4e/00/6d6814ddc19be2df62c8c898c4df6b5b1914f3bd024b780028caa392d186/apscheduler-3.11.0.tar.gz", hash = "sha256:4c622d250b0955a65d5d0eb91c33e6d43fd879834bf541e0a18661ae60460133", size = 107347, upload-time = "2024-11-24T19:39:26.463Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/5e/34/5dcb368cf89f93132d9a31bd3747962a9dc874480e54333b0c09fa7d56ac/APScheduler-3.10.4.tar.gz", hash = "sha256:e6df071b27d9be898e486bc7940a7be50b4af2e9da7c08f0744a96d4bd4cef4a", size = 100832, upload-time = "2023-08-19T16:44:58.293Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d0/ae/9a053dd9229c0fde6b1f1f33f609ccff1ee79ddda364c756a924c6d8563b/APScheduler-3.11.0-py3-none-any.whl", hash = "sha256:fc134ca32e50f5eadcc4938e3a4545ab19131435e851abb40b34d63d5141c6da", size = 64004, upload-time = "2024-11-24T19:39:24.442Z" },
+    { url = "https://files.pythonhosted.org/packages/13/b5/7af0cb920a476dccd612fbc9a21a3745fb29b1fcd74636078db8f7ba294c/APScheduler-3.10.4-py3-none-any.whl", hash = "sha256:fb91e8a768632a4756a585f79ec834e0e27aad5860bac7eaa523d9ccefd87661", size = 59303, upload-time = "2023-08-19T16:44:56.814Z" },
 ]
 
 [[package]]
@@ -1174,17 +1176,18 @@ wheels = [
 
 [[package]]
 name = "taospy"
-version = "2.8.10"
+version = "2.9.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "iso8601" },
     { name = "pytz" },
     { name = "requests", marker = "python_full_version < '4'" },
     { name = "typing-extensions" },
+    { name = "tzlocal" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/91/e7/a13b7bd879f9c81afc733591d7abbfe3e8a35c31f3d45ff9c6aad747f3fc/taospy-2.8.10.tar.gz", hash = "sha256:1ebbefeb99058ef36aa8a406c99927a55daae3268018ce9a99f4db2e4df998ec", size = 51980, upload-time = "2026-07-28T06:03:30.534Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/83/8b/9abf9670db39c0a6f9d701484cd695520449748ce580f9a70036d1760307/taospy-2.9.0.tar.gz", hash = "sha256:c480d56e2c6c1dcb0a4a7a9edbbe978e099bf4f364b1938134c683a5458914d9", size = 55469, upload-time = "2026-12-14T06:46:16.528Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0a/28/97392ef6857c42a35f5b42d44dd1b035f92f840e4865b8aabec9210549b6/taospy-2.8.10-py3-none-any.whl", hash = "sha256:4d1434867eed295394ade35fdb5c02940a1f017ba7cd5d7e9e1a828d73e577c5", size = 58524, upload-time = "2026-07-28T06:03:29.279Z" },
+    { url = "https://files.pythonhosted.org/packages/d3/e7/cbfdbeb98903238b34b608d614b98a79151489a9fe1190970a1fd7b98655/taospy-2.9.0-py3-none-any.whl", hash = "sha256:3306684916d367a8dcd17e967943d34cd083a3b5cdbc753bd48ed2fc550a6a86", size = 79286, upload-time = "2026-12-14T06:46:15.21Z" },
 ]
 
 [[package]]
@@ -1236,7 +1239,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "allure-pytest", specifier = ">=2.13.5" },
-    { name = "apscheduler", specifier = ">=3.11.0" },
+    { name = "apscheduler", specifier = ">=3.10.4,<3.11.0" },
     { name = "asyncssh", specifier = ">=2.23.1" },
     { name = "certifi", specifier = "==2026.10.19" },
     { name = "charset-normalizer", specifier = "==2.0.12" },
@@ -1270,7 +1273,7 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0.2" },
     { name = "requests", specifier = "==2.34.2" },
     { name = "taos-ws-py", specifier = ">=0.7.1" },
-    { name = "taospy", specifier = ">=2.8.10" },
+    { name = "taospy", specifier = ">=2.9.0" },
     { name = "threadpool", specifier = ">=1.3.2" },
     { name = "toml", specifier = ">=0.10.2" },
     { name = "urllib3", specifier = "==2.8.0" },
@@ -1314,14 +1317,14 @@ wheels = [
 
 [[package]]
 name = "tzlocal"
-version = "5.3.1"
+version = "2.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "tzdata", marker = "sys_platform == 'win32'" },
+    { name = "pytz" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/8b/2e/c14812d3d4d9cd1773c6be938f89e5735a1f11a9f184ac3639b93cef35d5/tzlocal-5.3.1.tar.gz", hash = "sha256:cceffc7edecefea1f595541dbd6e990cb1ea3d19bf01b2809f362a03dd7921fd", size = 30761, upload-time = "2025-03-05T21:17:41.549Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ce/73/99e4cc30db6b21cba6c3b3b80cffc472cc5a0feaf79c290f01f1ac460710/tzlocal-2.1.tar.gz", hash = "sha256:643c97c5294aedc737780a49d9df30889321cbe1204eac2c2ec6134035a92e44", size = 22462, upload-time = "2020-05-08T06:03:01.924Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c2/14/e2a54fabd4f08cd7af1c07030603c3356b74da07f7cc056e600436edfa17/tzlocal-5.3.1-py3-none-any.whl", hash = "sha256:eb1a66c3ef5847adf7a834f1be0800581b683b5608e74f86ecbcef8ab91bb85d", size = 18026, upload-time = "2025-03-05T21:17:39.857Z" },
+    { url = "https://files.pythonhosted.org/packages/5d/94/d47b0fd5988e6b7059de05720a646a2930920fff247a826f61674d436ba4/tzlocal-2.1-py2.py3-none-any.whl", hash = "sha256:e2cb6c6b5b604af38597403e9852872d7f534962ae2954c7f35efcb1ccacf4a4", size = 16201, upload-time = "2020-05-08T06:03:00.099Z" },
 ]
 
 [[package]]

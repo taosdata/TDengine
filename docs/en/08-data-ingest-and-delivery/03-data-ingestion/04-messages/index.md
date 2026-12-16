@@ -5,7 +5,7 @@ description: "Message Queues"
 sidebar_label: Message Queues
 ---
 
-# Message Queues {#消息队列}
+# Message Queues {#message-queues}
 
 :::info
 
@@ -21,7 +21,7 @@ Message ingestion reads messages from a Broker, parses them according to their f
 | --- | --- | --- |
 | Kafka | [Kafka](01-kafka.md) | Brokers, topics, a dedicated consumer group, existing consumer positions, and authentication. |
 | Apache Pulsar | [Pulsar](02-pulsar.md) | Fully qualified topic names, subscription, initial position, and authentication. |
-| Tuya Pulsar | [Tuya ingestion](02-pulsar.md#涂鸦接入) | Platform address, Access Id, Access Key, and environment. Do not reuse Apache Pulsar credentials. |
+| Tuya Pulsar | [Tuya ingestion](02-pulsar.md#tuya-ingestion) | Platform address, Access Id, Access Key, and environment. Do not reuse Apache Pulsar credentials. |
 | MQTT | [MQTT](03-mqtt.md) | Unique client ID, topics, QoS, session, and certificates. |
 | Sparkplug B | [Sparkplug B](04-sparkplug-b.md) | Group, nodes/devices, message types, and Birth/alias mappings. |
 

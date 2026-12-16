@@ -1,6 +1,6 @@
 import Link from '@docusaurus/Link';
 
-## 32. Shared Relational Query Parameters {#关系库查询共用参数}
+## 32. Shared Relational Query Parameters {#shared-relational-query-parameters}
 
 This table applies to the MySQL, Oracle, PostgreSQL, and SQL Server read directions on this page. Shared definitions of the following seven parameters are maintained only here. For source-specific connection, TLS, SQL expansion, and real-time options, see each source's reference. Do not assume same-named settings in other databases take effect identically.
 
@@ -14,7 +14,7 @@ This table applies to the MySQL, Oracle, PostgreSQL, and SQL Server read directi
 | <Link id="relational-source-delay" /><Link id="mysql-source-delay" /> `delay`<br />Nonnegative duration | 5s for direct DSN; see each source for initial UI value<br />Units: duration with units; bare integers mean seconds | No; visible boundary at historical-to-real-time transition and during continuous reads | The safe watermark is current time minus delay. In continuous synchronization mode, if the end is absent or in the future, taosX checks about once per second after history reaches that watermark and reads when the pending range exceeds the minimum real-time window. Scheduled mode follows its schedule rather than this polling frequency. MySQL/PostgreSQL default to 10 seconds; Oracle/SQL Server use a fixed 10 seconds. 0 adds no delay. Not a query-request timeout, and does not guarantee lookback for late commits, changes, or deletions in windows already passed. |
 | <Link id="relational-source-sample-data-limit" /><Link id="mysql-source-sample-data-limit" /> `sample_data_limit`<br />32-bit unsigned integer | 5<br />Units: sample rows | No; source sample retrieval | Limits only returned samples, not total production migration rows. Not equivalent to server SQL LIMIT or a query-cost cap. 0 is not a full read. Use a small positive value initially. If no samples are returned, check windows, SQL, permissions, and committed data. |
 
-### 32.1 Units, Time, and Verification {#单位时间和验收}
+### 32.1 Units, Time, and Verification {#units-time-and-verification}
 
 Bare integer durations in these read paths are parsed as seconds. Explicit units such as `1m` and `5s` are recommended. Do not apply Kafka publishing's millisecond rule for bare integers. SQL templates do not automatically add time conditions. Use a complete paired start/end set with correct comparison operators. Datetime templates expand to seconds; RFC 3339 accepting fractional seconds does not establish precise subsecond boundary reads. For full placeholder definitions, source time types, and start-inclusive/end-exclusive examples, see [Common Relational Database Rules](../03-data-ingestion/05-databases/01-relational-rules.md). For the task time zone source, edit-preservation rules, and database-specific offset limits, see [Time and Time Zone](../03-data-ingestion/05-databases/01-relational-rules.md#time-and-time-zone).
 

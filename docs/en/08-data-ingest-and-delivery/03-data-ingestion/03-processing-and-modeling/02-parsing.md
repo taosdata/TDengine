@@ -9,7 +9,7 @@ import Link from '@docusaurus/Link';
 
 <!-- autocorrect-disable -->
 
-# Parsing (JSON, Regex, UDT) {#解析jsonregexudt}
+# Parsing (JSON, Regex, UDT) {#parsing-json-regex-udt}
 
 <!-- autocorrect-enable -->
 
@@ -25,7 +25,7 @@ Parsing converts message bodies to fields and records, which are then filtered, 
 
 <Link id="parse" />
 
-## 1. Choose a parser {#选择解析方式}
+## 1. Choose a parser {#choose-a-parser}
 
 | Input | Selection | Operator checks |
 | --- | --- | --- |
@@ -35,7 +35,7 @@ Parsing converts message bodies to fields and records, which are then filtered, 
 
 Braces in text do not make it JSON. Obtain the complete original and confirm encoding and compression first. Current UDT inputs must also be parseable as JSON; UDT is not a general decoder for arbitrary binary protocols.
 
-## 2. Minimal JSON parsing {#json-最小解析}
+## 2. Minimal JSON parsing {#minimal-json-parsing}
 
 Enter the following message-body sample in a Kafka or MQTT task:
 
@@ -45,7 +45,7 @@ Enter the following message-body sample in a Kafka or MQTT task:
 
 Select JSON parsing and inspect the parsing preview. Expect one row with three business fields. Selecting the entire object and selecting a nested path are different configurations. To extract a nested object, specify the actual field and path at the extraction stage, then recheck output.
 
-For clicking, viewing, and expanding preview tables, see [Obtain samples and preview](01-samples-and-preview.md#获取样例并预览). The following shows parsing results for the temperature message above, before time type mapping or target writes:
+For clicking, viewing, and expanding preview tables, see [Obtain samples and preview](01-samples-and-preview.md#obtain-samples-and-preview). The following shows parsing results for the temperature message above, before time type mapping or target writes:
 
 ![Temperature message parsed into one row with device identifier, millisecond time integer, and temperature](../../assets/processing-json-result-v34312.webp)
 
@@ -59,7 +59,7 @@ Expect two device records. Check field name and type consistency, then configure
 
 Also test invalid JSON, such as a missing closing bracket. The parser logs and skips some JSON syntax errors. A preview may be empty or retain only valid inputs from the same batch without displaying an error. If rows are missing, follow [Logs and performance](../../08-operations/03-logs-and-performance.md) and search for `Deserialize json from` and `Parse json row` on the actual parsing host. Compare the original and input/output counts. A successful preview request does not establish that all messages are valid. Do not assume missing records were automatically archived.
 
-### 2.1 Nested fields and aliases {#嵌套字段与别名}
+### 2.1 Nested fields and aliases {#nested-fields-and-aliases}
 
 Do not map nested objects and arrays based only on outermost column names. In this message, temperature is inside the `data` object and site is in the first object of the `locations` array:
 
@@ -98,7 +98,7 @@ After locating the buttons, restore the task's actual sample before continuing. 
 
 <Link id="regex" />
 
-## 3. Minimal Regex extraction {#regex-最小提取}
+## 3. Minimal Regex extraction {#minimal-regex-extraction}
 
 The following message body has a fixed format. In parsing or field extraction, select Regex for the actual message-body field and enter the named capture expression:
 
@@ -135,7 +135,7 @@ The image illustrates field positions for the same log format. Enter the complet
 
 </details>
 
-## 4. Use existing UDT configuration {#使用已有-udt-配置}
+## 4. Use existing UDT configuration {#use-existing-udt-configuration}
 
 Before using UDT, obtain the rule text, input samples, expected output columns and types, version, and error behavior from the rule provider. Use only trusted rules. If extra parsing modules are required, deployment personnel must confirm installation on the taosX host that actually parses data. Browser file upload does not establish runtime readiness.
 
@@ -150,7 +150,7 @@ Here, `value` is the Kafka message-body field, the value of `udt` is rule text, 
 <!-- autocorrect-disable -->
 
 ```shell
-taosx run -f "<源DSN>" -t "<目标DSN>" -p "@<完整配置JSON路径>"
+taosx run -f "<source DSN>" -t "<target DSN>" -p "@<complete config JSON path>"
 ```
 
 <!-- autocorrect-enable -->
@@ -159,7 +159,7 @@ taosx run -f "<源DSN>" -t "<目标DSN>" -p "@<完整配置JSON路径>"
 
 Use the preview provided by the configuration interface to check normal inputs, nulls, missing fields, and abnormal formats. For array output, check expanded row counts. If output field types are unstable, correct the rule instead of changing every field to a string to hide the problem. If the interface has no corresponding configuration control, do not force task changes through internal APIs. First confirm which interfaces the distribution provides.
 
-### 4.1 Split three-phase voltage into rows {#三相电压拆行示例}
+### 4.1 Split three-phase voltage into rows {#split-three-phase-voltage-into-rows}
 
 The following splits three-phase voltage in one device message into three rows. This is only a parsing rule example and does not collect from the source. Preview it successfully in an isolated task first, then enable it with a business-approved target model.
 
@@ -199,14 +199,14 @@ UDT evaluation failures are logged and the input skipped by default. A preview m
 
 After sending one valid message to the test source, query the same timestamp in each of the three child tables in the taosExplorer Data Browser or taos CLI. Check phases and values. Three preview rows do not guarantee three retained target rows.
 
-## 5. From parsing verification to actual writes {#从解析验收到真实写入}
+## 5. From parsing verification to actual writes {#from-parsing-verification-to-actual-writes}
 
 1. For each message format, record input count, parsed output count, fields, and values.
 2. Configure time, child tables, columns, and tags, and check model previews following [Target table modeling and field mapping](04-modeling-and-mapping.md).
 3. Send the same inputs to the actual test source, start the task, and query the target to check every valid record.
 4. Confirm that deliberately invalid inputs follow [Write errors and abnormal data](05-write-errors.md). Do not assume data was not discarded because the task did not exit.
 
-## 6. Troubleshooting, changes, and recovery {#故障排查修改与恢复}
+## 6. Troubleshooting, changes, and recovery {#troubleshooting-changes-and-recovery}
 
 | Symptom | Next step |
 | --- | --- |

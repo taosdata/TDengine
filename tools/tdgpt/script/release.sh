@@ -150,6 +150,12 @@ else
   echo "Version updated to ${version} in ${version_file}"
 fi
 
+source_commit=$(git -C "${top_dir}" rev-parse --verify HEAD 2>/dev/null) || source_commit=unknown
+if [ "${source_commit}" = unknown ]; then
+  echo "Warning: source Git commit unavailable; version output will show unknown" >&2
+fi
+printf '{"commit":"%s"}\n' "${source_commit}" > "${lib_install_dir}/taosanalytics/build-info.json"
+
 # copy model files
 model_dir=${model_dir:-""}
 model_install_dir="${install_dir}/model"
