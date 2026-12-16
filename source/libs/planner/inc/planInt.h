@@ -285,6 +285,9 @@ void rewriteTargetsWithResId(SNodeList* pTargets);
 bool checkScanLogicNode(SLogicNode* pNode);
 bool inStreamCalcClause(SPlanContext* pCxt);
 bool inStreamTriggerClause(SPlanContext* pCxt);
+// streamVtableScanPrune decision for a stream vtable scan.
+bool planStreamVtableScanPruneEnabled(bool isCalc, bool isTrigger, bool topicQuery, bool hasAlignCols,
+                                      bool hasExternalRef);
 
 #ifdef __cplusplus
 }
