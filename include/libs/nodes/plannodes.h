@@ -317,6 +317,7 @@ typedef struct SVirtualScanLogicNode {
   bool          hasLocalTag;      // true if has local tags
   bool          twoPassMode;      // PERCENTILE/repeat-scan: drive two passes (PRE_SCAN then MAIN_SCAN)
   bool          hasReferenceBinding;
+  bool          sameRefPrecision;  // all source DB precisions verified during stream translation
   bool          hasFilterCond;    // saved external filters require virtual-row merging before agg/window
   // Owned source scans are detached only during rule optimization.
   SNodeList*    pDeferredSourceScans;

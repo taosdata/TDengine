@@ -6,14 +6,14 @@ explain verbose true select first(u_tinyint_col), first(u_smallint_col), first(u
 explain verbose true select last(u_tinyint_col), last(u_smallint_col), last(u_int_col) from vtb_virtual_ntb_full;
 explain verbose true select mode(u_tinyint_col), mode(u_smallint_col), mode(u_int_col) from vtb_virtual_ntb_full;
 explain verbose true select min(u_tinyint_col), max(u_smallint_col), min(u_int_col), first(u_tinyint_col), last(u_smallint_col), mode(u_tinyint_col), sum(u_tinyint_col), count(u_smallint_col) from vtb_virtual_ntb_full;
-explain verbose true select first(u_tinyint_col), last(u_smallint_col), first(u_int_col) from vtb_virtual_ntb_full where ts >= '2020-10-01 00:00:00.002' and ts < '2020-10-01 00:00:00.006';
+explain verbose true select first(u_tinyint_col), last(u_smallint_col), first(u_int_col) from vtb_virtual_ntb_full where ts >= '2020-10-01T00:00:00.002+08:00' and ts < '2020-10-01T00:00:00.006+08:00';
 explain verbose true select min(u_tinyint_col), min(u_smallint_col), min(u_int_col) from vtb_virtual_ctb_full_0;
 explain verbose true select max(u_tinyint_col), max(u_smallint_col), max(u_int_col) from vtb_virtual_ctb_full_0;
 explain verbose true select first(u_tinyint_col), first(u_smallint_col), first(u_int_col) from vtb_virtual_ctb_full_0;
 explain verbose true select last(u_tinyint_col), last(u_smallint_col), last(u_int_col) from vtb_virtual_ctb_full_0;
 explain verbose true select mode(u_tinyint_col), mode(u_smallint_col), mode(u_int_col) from vtb_virtual_ctb_full_0;
 explain verbose true select min(u_tinyint_col), max(u_smallint_col), min(u_int_col), first(u_tinyint_col), last(u_smallint_col), mode(u_tinyint_col), sum(u_tinyint_col), count(u_smallint_col) from vtb_virtual_ctb_full_0;
-explain verbose true select first(u_tinyint_col), last(u_smallint_col), first(u_int_col) from vtb_virtual_ctb_full_0 where ts >= '2020-10-01 00:00:00.002' and ts < '2020-10-01 00:00:00.006';
+explain verbose true select first(u_tinyint_col), last(u_smallint_col), first(u_int_col) from vtb_virtual_ctb_full_0 where ts >= '2020-10-01T00:00:00.002+08:00' and ts < '2020-10-01T00:00:00.006+08:00';
 explain verbose true select min(u_tinyint_col), u_smallint_col from vtb_virtual_ntb_full;
 explain verbose true select max(u_tinyint_col), u_smallint_col from vtb_virtual_ntb_full;
 explain verbose true select first(u_tinyint_col), u_smallint_col from vtb_virtual_ntb_full;

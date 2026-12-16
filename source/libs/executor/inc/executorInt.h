@@ -545,6 +545,7 @@ typedef struct STableScanInfo {
   int32_t         lastBatchIdx;
   int32_t         currentBatchIdx;
   STimeWindow     lastTimeWindow;
+  TSKEY*          lastSampleTs;  // last non-NULL per source column after stream timestamp conversion
   SArray*         lastColArray;
   SArray*         lastBlockColArray;
   SArray*         pBatchColMap;  // SArray<SOrgTbInfo>

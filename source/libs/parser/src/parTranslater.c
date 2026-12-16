@@ -10556,7 +10556,16 @@ static bool isMissingLocalVtableSource(int32_t code) {
   return code == TSDB_CODE_PAR_TABLE_NOT_EXIST || code == TSDB_CODE_MND_DB_NOT_EXIST;
 }
 
-static int32_t setVSuperTableRefScanVgroupList(STranslateContext* pCxt, SName* pName, SRealTableNode* pRefScanTable) {
+static bool streamSourceSamePrecision(STranslateContext* pCxt, const SVirtualTableNode* table, const char* db) {
+  if (strcmp(table->table.dbName, db) == 0) return true;
+  SDbCfgInfo cfg = {0};
+  bool same = getDBCfg(pCxt, db, &cfg) == TSDB_CODE_SUCCESS && cfg.precision == table->table.precision;
+  tFreeSDbCfgRsp(&cfg);
+  return same;
+}
+
+static int32_t setVSuperTableRefScanVgroupList(STranslateContext* pCxt, SName* pName, SRealTableNode* pRefScanTable,
+                                              SVirtualTableNode* pVTable) {
   int32_t    code = TSDB_CODE_SUCCESS;
   int32_t    lino = 0;
   SArray*    vgroupList = NULL;
@@ -10582,6 +10591,7 @@ static int32_t setVSuperTableRefScanVgroupList(STranslateContext* pCxt, SName* p
 
   // set async to false since other db's info won't be collect during collectMetaKey
   pCxt->pParseCxt->async = false;
+  bool samePrecision = inStreamCalcClause(pCxt);
   // travel all vnodes' response
   for (int32_t i = 0; i < taosArrayGetSize(pVStbRefs); i++) {
     SVStbRefDbsRsp* pRsp = taosArrayGet(pVStbRefs, i);
@@ -10596,6 +10606,7 @@ static int32_t setVSuperTableRefScanVgroupList(STranslateContext* pCxt, SName* p
       if (!tSimpleHashGet(dbNameHash, pDb, strlen(pDb))) {
         PAR_ERR_JRET(tSimpleHashPut(dbNameHash, pDb, strlen(pDb), NULL, 0));
         PAR_ERR_JRET(tNameSetDbName(&dbName, pName->acctId, pDb, strlen(pDb)));
+        samePrecision = samePrecision && streamSourceSamePrecision(pCxt, pVTable, pDb);
         code = getDBVgInfoImpl(pCxt, &dbName, &tmpVgroupList);
         if (pCxt->streamTimeAlignInput && code == TSDB_CODE_MND_DB_NOT_EXIST) {
           code = TSDB_CODE_SUCCESS;
@@ -10609,6 +10620,7 @@ static int32_t setVSuperTableRefScanVgroupList(STranslateContext* pCxt, SName* p
     }
   }
 
+  pVTable->sameRefPrecision = samePrecision && tSimpleHashGetSize(dbNameHash) > 0;
   taosMemoryFreeClear(pRefScanTable->pVgroupList);
   PAR_ERR_JRET(toVgroupsInfo(vgroupList, &pRefScanTable->pVgroupList));
 
@@ -12172,7 +12184,7 @@ static int32_t translateVirtualSuperTable(STranslateContext* pCxt, SNode** pTabl
 
   PAR_ERR_JRET(getTargetMeta(pCxt, pName, &(pVTable->pMeta), true));
   PAR_ERR_JRET(setVSuperTableVgroupList(pCxt, pName, pVTable));
-  PAR_ERR_JRET(setVSuperTableRefScanVgroupList(pCxt, pName, pRealTable));
+  PAR_ERR_JRET(setVSuperTableRefScanVgroupList(pCxt, pName, pRealTable, pVTable));
 
   // Synthesize tagRef for super table from catalog-collected tag ref info
   if (pVTable->pMeta->tagRef == NULL || pVTable->pMeta->numOfTagRefs == 0) {
@@ -12563,10 +12575,12 @@ static int32_t translateVirtualNormalChildTableInStream(STranslateContext* pCxt,
   tmpVgroupList = taosArrayInit(1, sizeof(SVgroupInfo));
   QUERY_CHECK_NULL(tmpVgroupList, code, lino, _return, terrno);
 
+  pVTable->sameRefPrecision = pMeta->numOfColRefs > 0;
   pCxt->pParseCxt->async = false;
   for (int32_t i = 0; i < pMeta->numOfColRefs; i++) {
     if (pMeta->colRef[i].hasRef) {
       if (pMeta->colRef[i].refSourceName[0] != '\0') {
+        pVTable->sameRefPrecision = false;
         continue;  // external ref: stream path does not support external references
       }
       SVgroupInfo refVgInfo = {0};
@@ -12588,6 +12602,8 @@ static int32_t translateVirtualNormalChildTableInStream(STranslateContext* pCxt,
       }
       PAR_ERR_JRET(code);
       if (taosHashGet(pTableVgHash, &refVgInfo.vgId, sizeof(refVgInfo.vgId)) == NULL) {
+        pVTable->sameRefPrecision =
+            pVTable->sameRefPrecision && streamSourceSamePrecision(pCxt, pVTable, refName.dbname);
         PAR_ERR_JRET(taosHashPut(pTableVgHash, &refVgInfo.vgId, sizeof(refVgInfo.vgId), NULL, 0));
         void* px = taosArrayPush(tmpVgroupList, &refVgInfo);
         QUERY_CHECK_NULL(px, code, lino, _return, terrno);
