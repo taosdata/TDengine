@@ -48,7 +48,7 @@ class Test_IDMP_Meters:
         Since: v3.3.7.0
 
         Labels: common,ci,integration,functional
-        
+
         Jira: None
 
         Feishu: https://project.feishu.cn/taosdata_td/defect/detail/7164773472
@@ -56,6 +56,7 @@ class Test_IDMP_Meters:
         History:
             - 2025-7-10 Alex Duan Created
             - 2026-11-11 Kane Kuang Check merged PERIOD boundaries
+            - 2026-12-16 xsren Verify vtable source-loss recovery after redeploy
         """
 
         #
@@ -97,7 +98,10 @@ class Test_IDMP_Meters:
         # C
         self.triggerC_all()
         self.verifyC_all()
-        
+
+        # vtable source loss and recovery
+        self.verifyVtableSourceLossAndRecovery()
+
 
         """
         # restart dnode
@@ -352,8 +356,6 @@ class Test_IDMP_Meters:
         self.trigger_stream6_again()
         # stream7
         self.trigger_stream7_again()
-        # stream10
-        self.trigger_stream10_again()
 
     #
     # 7. verify results again
@@ -412,6 +414,69 @@ class Test_IDMP_Meters:
         self.verifyC_stream7_sub3()
         self.verifyC_stream7_sub4()
         self.verifyC_stream7_sub5()
+
+    def verifyVtableSourceLossAndRecovery(self):
+        print("verify vtable source loss and recovery ...")
+
+        tdSql.execute("use asset01")
+        tdSql.query("show create table `em-11`")
+        tdSql.checkRows(1)
+        source_ddl = str(tdSql.getData(0, 1))
+        tdLog.info(f"saved em-11 ddl: {source_ddl}")
+
+        # Losing a bound physical source stops affected streams with
+        # NEED_REDEPLOY. Recreate the source and restart the stream to verify
+        # that processing resumes; pre-restart windows are not required.
+        tdSql.execute("drop table `em-11`")
+        self.verify_stream10_again()
+
+        tdSql.checkResultsByFunc(
+            sql=(
+                "select status, message from information_schema.ins_streams "
+                "where db_name='tdasset' and stream_name='ana_stream6_sub4'"
+            ),
+            func=lambda: tdSql.getRows() == 1
+            and tdSql.getData(0, 0) == "Failed"
+            and "need redeploy" in str(tdSql.getData(0, 1)).lower(),
+            retry=90,
+        )
+
+        tdSql.execute("use asset01")
+        tdSql.execute(source_ddl)
+        tdStream.stopStream("tdasset", "ana_stream6_sub4")
+        tdStream.startStream("tdasset", "ana_stream6_sub4")
+        tdStream.checkStreamStatus("ana_stream6_sub4")
+        time.sleep(2)
+
+        # A restarted stream starts its WAL cursor near the current clock, so
+        # recovery input cannot reuse the fixed historical test timestamps.
+        recovery_ts = int(time.time() * 1000) + 60 * 1000
+        rows = " ".join(
+            f"({recovery_ts + i * 1000},77,777,3)" for i in range(20)
+        )
+        tdSql.execute(
+            "insert into asset01.`em-6`(ts,current,voltage,power) "
+            f"values {rows}"
+        )
+        tdSql.checkResultsByFunc(
+            sql=(
+                "select * from tdasset.`result_stream6_sub4` "
+                f"where tag_tbname='vt_em-6' and ts >= {recovery_ts}"
+            ),
+            func=lambda: tdSql.getRows() >= 2
+            and all(
+                tdSql.compareData(row, 1, 5)
+                and tdSql.compareData(row, 2, 5)
+                and tdSql.compareData(row, 3, 5)
+                and tdSql.compareData(row, 4, 5)
+                and tdSql.compareData(row, 5, 777)
+                and tdSql.compareData(row, 6, 777)
+                and tdSql.compareData(row, 7, 15)
+                for row in range(tdSql.getRows())
+            ),
+            retry=90,
+        )
+        print("verify vtable source loss recovery ............ successfully.")
 
     #
     # 9. write trigger after restart
@@ -947,15 +1012,6 @@ class Test_IDMP_Meters:
         count = 10
         vals = "200,200"
         ts = tdSql.insertFixedVal(table, ts, step, count, cols, vals)
-
-    #
-    #  stream10 trigger again
-    #
-    def trigger_stream10_again(self):
-        # drop em-11
-        sql = "drop table asset01.`em-11`;"
-        tdSql.execute(sql)
-        print(sql)
 
     #
     #  stream11 trigger

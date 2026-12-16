@@ -3038,6 +3038,7 @@ int32_t streamVTableInfoCacheInit(SStreamVTableInfoCache *pCache) {
   pCache->tblRefCache = NULL;
   pCache->uidSlice    = taosArrayInit(64, sizeof(int64_t));
   pCache->sliceCursor = 0;
+  pCache->terminalError = TSDB_CODE_SUCCESS;
   pCache->lastCheckMs = 0;
   pCache->valid       = false;
   pCache->bytesEstimate = 0;

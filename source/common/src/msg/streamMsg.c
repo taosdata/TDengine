@@ -12762,6 +12762,22 @@ int32_t tSerializeSVTableRefResolveRsp(void *buf, int32_t bufLen, const SVTableR
     TAOS_CHECK_EXIT(tEncodeBool(&encoder, emptyTag));
   }
 
+  // Optional physical identity tail; old peers skip it. Keep the legacy frame
+  // byte-for-byte compatible when no identity is available. This is the final
+  // extension: if omitted, no later extension may follow without a format change.
+  bool hasPhysicalIdentity = false;
+  for (int32_t i = 0; i < n; ++i) {
+    SVTableRefResolveRspItem* p = taosArrayGet(pRsp->items, i);
+    hasPhysicalIdentity = hasPhysicalIdentity || p->physicalUid != 0;
+  }
+  if (hasPhysicalIdentity) {
+    TAOS_CHECK_EXIT(tEncodeI8(&encoder, 1));
+    for (int32_t i = 0; i < n; ++i) {
+      SVTableRefResolveRspItem* p = taosArrayGet(pRsp->items, i);
+      TAOS_CHECK_EXIT(tEncodeI64(&encoder, p->physicalUid));
+    }
+  }
+
   tEndEncode(&encoder);
 
 _exit:
@@ -12879,6 +12895,16 @@ int32_t tDeserializeSVTableRefResolveRsp(void *buf, int32_t bufLen, SVTableRefRe
         p->tagData = taosMemoryCalloc(1, 1);
         QUERY_CHECK_NULL(p->tagData, code, lino, _exit, terrno);
       }
+    }
+  }
+
+  if (!tDecodeIsEnd(&decoder)) {
+    int8_t extensionVersion = 0;
+    TAOS_CHECK_EXIT(tDecodeI8(&decoder, &extensionVersion));
+    QUERY_CHECK_CONDITION(extensionVersion == 1, code, lino, _exit, TSDB_CODE_INVALID_MSG);
+    for (int32_t i = 0; i < n; ++i) {
+      SVTableRefResolveRspItem* p = taosArrayGet(pRsp->items, i);
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &p->physicalUid));
     }
   }
 

@@ -1792,6 +1792,7 @@ typedef struct SVTableRefResolveReq {
 } SVTableRefResolveReq;
 
 typedef struct SVTableRefResolveRspItem {
+  int64_t physicalUid;  // Zero when the peer does not supply a physical identity.
   int32_t  code;
   bool     terminated;
   SVTableRefResolveItem nextRef;                 // doubly-purpose: next-hop ref OR terminal physical (kind=COL)

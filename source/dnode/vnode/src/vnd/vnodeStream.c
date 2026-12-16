@@ -416,6 +416,7 @@ static void sendTriggerPullRsp(SRpcMsg* pMsg, SStreamTriggerReaderInfo* sStreamR
   tmsgSendRsp(&rsp);
 }
 
+// Caller must hold pReader->walMetaBlockLock.
 static void clearWalMetaRspCache(SStreamTriggerReaderInfo* pReader) {
   taosMemoryFreeClear(pReader->walMetaRspCache);
   pReader->walMetaRspCacheLen = 0;
@@ -442,17 +443,37 @@ static int32_t replayWalMetaRspCache(SRpcMsg* pMsg, SStreamTriggerReaderInfo* pR
     return TSDB_CODE_SUCCESS;
   }
 
-  void* buf = rpcMallocCont(pReader->walMetaRspCacheLen);
+  // Keep the vtable cache read lock across the terminal-error check and
+  // response snapshot so concurrent commits cannot publish NEED_REDEPLOY
+  // between those steps. Cache misses return above while only walMetaBlockLock
+  // protects the response-cache fields.
+  SStreamVTableInfoCache* pCache = pReader->vtbCache;
+  if (pCache != NULL) taosRLockLatch(&pCache->lock);
+  int32_t terminalError = (pCache != NULL && pCache->valid) ? pCache->terminalError : TSDB_CODE_SUCCESS;
+  if (terminalError != TSDB_CODE_SUCCESS) {
+    // discardIdleReaderWalMeta only reclaims on NO_DATA; terminal errors are
+    // ineligible and Reader teardown frees metaBlock after task failure.
+    clearWalMetaRspCache(pReader);
+    if (pCache != NULL) taosRUnLockLatch(&pCache->lock);
+    int32_t code = sendTimeAlignWalRsp(pMsg, pReader, pReq, NULL, 0, terminalError, pRspStats);
+    *pReplayed = true;
+    return code == TSDB_CODE_STREAM_NO_DATA ? TSDB_CODE_SUCCESS : code;
+  }
+
+  int32_t cacheLen = pReader->walMetaRspCacheLen;
+  int32_t cacheCode = pReader->walMetaRspCacheCode;
+  void* buf = rpcMallocCont(cacheLen);
   if (buf == NULL) {
     int32_t code = terrno;
+    if (pCache != NULL) taosRUnLockLatch(&pCache->lock);
     sendTriggerPullRsp(pMsg, pReader, NULL, 0, code, pRspStats);
     discardIdleReaderWalMeta(pReader, pReader->metaBlock, code);
     *pReplayed = true;
     return code;
   }
-  memcpy(buf, pReader->walMetaRspCache, pReader->walMetaRspCacheLen);
-  int32_t code = sendTimeAlignWalRsp(pMsg, pReader, pReq, buf, pReader->walMetaRspCacheLen,
-                                     pReader->walMetaRspCacheCode, pRspStats);
+  memcpy(buf, pReader->walMetaRspCache, cacheLen);
+  if (pCache != NULL) taosRUnLockLatch(&pCache->lock);
+  int32_t code = sendTimeAlignWalRsp(pMsg, pReader, pReq, buf, cacheLen, cacheCode, pRspStats);
   discardIdleReaderWalMeta(pReader, pReader->metaBlock, code);
   *pReplayed = true;
   return code == TSDB_CODE_STREAM_NO_DATA ? TSDB_CODE_SUCCESS : code;
@@ -469,11 +490,12 @@ static int32_t cacheWalMetaRspAndClone(SStreamTriggerReaderInfo* pReader, const 
   pReader->walMetaRspCacheRequestId = requestId;
   pReader->walMetaRspCacheRound = pReq->timeAlignWalRound;
 
-  *ppBuf = rpcMallocCont(len);
-  if (*ppBuf == NULL) {
+  void* sendBuf = rpcMallocCont(len);
+  *ppBuf = sendBuf;
+  if (sendBuf == NULL) {
     return terrno;
   }
-  memcpy(*ppBuf, pReader->walMetaRspCache, len);
+  memcpy(sendBuf, pReader->walMetaRspCache, len);
   return TSDB_CODE_SUCCESS;
 }
 
@@ -2082,7 +2104,8 @@ end:
   // SET TAG can exclude a previously active UID. Recheck its live registration after releasing the
   // reader latch so cacheTagAtVersion and other metadata reads above never hold the cache latch.
   if (taosArrayGetSize(tableListDel) && sStreamReaderInfo->vtbCache &&
-      (sStreamReaderInfo->tableList.partitionInputs || sStreamReaderInfo->tableList.rollupPaths)) {
+      (sStreamReaderInfo->isVtableStream || sStreamReaderInfo->tableList.partitionInputs ||
+       sStreamReaderInfo->tableList.rollupPaths)) {
     taosWLockLatch(&sStreamReaderInfo->vtbCache->lock);
     taosRLockLatch(&sStreamReaderInfo->lock);
     for (int32_t i = 0; i < taosArrayGetSize(tableListDel); ++i) {
@@ -2095,6 +2118,20 @@ end:
   tSimpleHashCleanup(removedUidMap);
   return code;
 }
+
+#if defined(BUILD_TEST)
+int32_t vnodeStreamTestRemoveVtableMember(SStreamTriggerReaderInfo *reader, int64_t uid, int64_t version) {
+  if (reader == NULL) return TSDB_CODE_INVALID_PARA;
+  SArray *tableListDel = taosArrayInit(1, sizeof(int64_t));
+  if (tableListDel == NULL) return terrno;
+  int32_t code = taosArrayPush(tableListDel, &uid) == NULL ? terrno : TSDB_CODE_SUCCESS;
+  if (code == TSDB_CODE_SUCCESS) {
+    code = qStreamModifyTableList(reader, NULL, tableListDel, version, NULL, NULL);
+  }
+  taosArrayDestroy(tableListDel);
+  return code;
+}
+#endif
 
 static int32_t processTableList(SStreamTriggerReaderInfo* sStreamReaderInfo, SArray* uidList, int64_t version,
                                 SArray** tableList, SHashObj** groupKeys, SHashObj** partitionInputs) {
@@ -8305,7 +8342,8 @@ static int32_t vnodeProcessStreamVTableInfoReq(SVnode* pVnode, SRpcMsg* pMsg, SS
   }
 
   int32_t registrationCount = fullScan ? 0 : -1;
-  if (fullScan && (sStreamReaderInfo->tableList.rollupPaths || sStreamReaderInfo->tableList.partitionInputs)) {
+  if (fullScan && (sStreamReaderInfo->tableList.rollupPaths || sStreamReaderInfo->tableList.partitionInputs ||
+                   (!sStreamReaderInfo->isRollupReader && sStreamReaderInfo->tableList.uIdMap != NULL))) {
     taosRLockLatch(&sStreamReaderInfo->lock);
     registrationCount = taosArrayGetSize(sStreamReaderInfo->tableList.pTableList);
     taosRUnLockLatch(&sStreamReaderInfo->lock);
