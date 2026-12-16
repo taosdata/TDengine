@@ -205,10 +205,13 @@ class TestVtableStreamAggOptimizePerf:
 
         Catalog:
             - Streams:Performance
+
         Since: v3.4.0.0
+
         Labels: performance
 
         Jira: TS-7591
+
         History:
             - 2026-06-11 Created
         """
