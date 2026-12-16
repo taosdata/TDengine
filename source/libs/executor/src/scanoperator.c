@@ -581,6 +581,12 @@ static int32_t doDynamicPruneDataBlock(SOperatorInfo* pOperator,
     return TSDB_CODE_SUCCESS;
   }
 
+  // A FIRST reader reversed for a finer runtime binding must visit the
+  // entire source. Equal converted keys cannot prove older blocks irrelevant.
+  if (pTableScanInfo->lastSampleTs && pTableScanInfo->base.orgCond.order == TSDB_ORDER_ASC) {
+    return TSDB_CODE_SUCCESS;
+  }
+
   SExprSupp* pSup1 = pTableScanInfo->base.pdInfo.pExprSup;
 
   // See needsAggSmaForDynamicPrune: windowed results are keyed per window and
@@ -2887,6 +2893,19 @@ static void convertVtableScanWindow(STableScanInfo* info, bool aligned) {
   }
 }
 
+static bool streamSelectorsNeedCollapse(const STableScanInfo* info) {
+  const SExprSupp* exprs = info->base.pdInfo.pExprSup;
+  if (!exprs || !exprs->pCtx || exprs->numOfExprs == 0 || info->srcPrecision > TSDB_TIME_PRECISION_NANO ||
+      info->srcPrecision <= info->outputTsPrecision) {
+    return false;
+  }
+  for (int32_t i = 0; i < exprs->numOfExprs; ++i) {
+    const SqlFunctionCtx* ctx = &exprs->pCtx[i];
+    if (!isLastColumnExpr(ctx) && ctx->functionId != fmGetFuncId("_first_partial")) return false;
+  }
+  return true;
+}
+
 static int32_t createVTableScanInfoFromBatchParam(SOperatorInfo* pOperator) {
   int32_t                  code = 0;
   int32_t                  lino = 0;
@@ -2927,8 +2946,7 @@ static int32_t createVTableScanInfoFromBatchParam(SOperatorInfo* pOperator) {
     if (pInfo->base.pdInfo.pExprSup) {
       SExprSupp* pSup = pInfo->base.pdInfo.pExprSup;
       for (int32_t i = 0; i < pSup->numOfExprs; i++) {
-        SqlFunctionCtx ctx = pSup->pCtx[i];
-        ctx.skipDynDataCheck = false;
+        pSup->pCtx[i].skipDynDataCheck = false;
       }
     }
   }
@@ -2944,6 +2962,7 @@ static int32_t createVTableScanInfoFromBatchParam(SOperatorInfo* pOperator) {
   }
 
   if (isNewTable) {
+    taosMemoryFreeClear(pInfo->lastSampleTs);
     pAPI->metaReaderFn.initReader(&orgTable, pInfo->base.readHandle.vnode, META_READER_LOCK, &pAPI->metaFn, pInfo->base.readHandle.txnId);
     code = pAPI->metaReaderFn.getTableEntryByName(&orgTable, strstr(pOrgTbInfo->tbName, ".") + 1);
     pAPI->metaReaderFn.readerReleaseLock(&orgTable);
@@ -3051,7 +3070,6 @@ static int32_t createVTableScanInfoFromBatchParam(SOperatorInfo* pOperator) {
 
     taosArraySort(pColArray, compareColIdPair);
     taosArraySort(pBlockColArray, compareColIdSlotIdPairByOrgColIdAndSlotId);
-    taosArrayRemoveDuplicate(pColArray, compareColIdPair, NULL);
     if (pInfo->pBlockColMap) {
       taosArrayDestroy(pInfo->pBlockColMap);
       pInfo->pBlockColMap = NULL;
@@ -3076,15 +3094,13 @@ static int32_t createVTableScanInfoFromBatchParam(SOperatorInfo* pOperator) {
           }
         }
         qDebug("dynamic vtable scan expr funcId:%d, needScan:%d, %s", ctx->functionId, needScan, GET_TASKID(pTaskInfo));
-        if (!needScan) {
-          ctx->skipDynDataCheck = true;
-        } else {
-          ctx->skipDynDataCheck = false;
-        }
+        ctx->skipDynDataCheck = !needScan;
       }
     }
 
-
+    // Pruning checks every virtual input, including aliases of the same
+    // source column. Only the storage reader needs unique physical IDs.
+    taosArrayRemoveDuplicate(pColArray, compareColIdPair, NULL);
   } else {
     pColArray = pInfo->lastColArray;
     pBlockColArray = pInfo->lastBlockColArray;
@@ -3108,6 +3124,22 @@ static int32_t createVTableScanInfoFromBatchParam(SOperatorInfo* pOperator) {
 
   const STableScanPhysiNode* scan = pOperator->pPhyNode;
   bool                       streamAlign = scan->alignSourceRange && pTaskInfo->pStreamRuntimeInfo;
+  setVtableScanPrecisions(pInfo, pOrgTbInfo);
+  if (pTaskInfo->pStreamRuntimeInfo && !streamAlign && scan->scanSeq[0] + scan->scanSeq[1] == 1) {
+    if (isNewTable) {
+      // A live rebind can invalidate the precision checked when FIRST was
+      // planned. Read newest first within each virtual tick, just as for LAST.
+      pInfo->scanInfo = (SScanInfo){.numOfAsc = scan->scanSeq[0], .numOfDesc = scan->scanSeq[1]};
+      if (streamSelectorsNeedCollapse(pInfo)) {
+        size_t count = taosArrayGetSize(pBlockColArray);
+        pInfo->lastSampleTs = taosMemoryMalloc(count * sizeof(TSKEY));
+        QUERY_CHECK_NULL(pInfo->lastSampleTs, code, lino, _return, terrno);
+        for (size_t i = 0; i < count; ++i) pInfo->lastSampleTs[i] = TSKEY_MIN;
+        pInfo->scanInfo = (SScanInfo){.numOfDesc = 1};
+      }
+    }
+    if (pInfo->lastSampleTs) pInfo->base.cond.order = TSDB_ORDER_DESC;
+  }
   if (isNewTable) {
     if (streamAlign || (pInfo->cachedTimeWindow.skey == INT64_MAX && pInfo->cachedTimeWindow.ekey == INT64_MIN)) {
       pInfo->base.cond.twindows.skey = pInfo->base.orgCond.twindows.skey;
@@ -3117,7 +3149,7 @@ static int32_t createVTableScanInfoFromBatchParam(SOperatorInfo* pOperator) {
       pInfo->base.cond.twindows.ekey = pInfo->cachedTimeWindow.ekey;
     }
   } else {
-    if (pInfo->base.orgCond.order == TSDB_ORDER_DESC)
+    if (pInfo->base.cond.order == TSDB_ORDER_DESC)
       pInfo->base.cond.twindows.ekey = pInfo->lastTimeWindow.skey - 1;
     else {
       pInfo->base.cond.twindows.skey = pInfo->lastTimeWindow.ekey + 1;
@@ -3128,7 +3160,6 @@ static int32_t createVTableScanInfoFromBatchParam(SOperatorInfo* pOperator) {
   pInfo->currentGroupId = 0;
   pInfo->ignoreTag = true;
 
-  setVtableScanPrecisions(pInfo, pOrgTbInfo);
   convertVtableScanWindow(pInfo, streamAlign);
 
   code = createOneDataBlockWithColArray(pInfo->pOrgBlock, pBlockColArray, &pInfo->pResBlock);
@@ -4703,6 +4734,7 @@ static void clearCachedTagList(STableScanInfo* pInfo) {
 }
 
 static void clearVstbBatchDynamicTableScanInfo(STableScanInfo* pInfo) {
+  taosMemoryFreeClear(pInfo->lastSampleTs);
   if (pInfo->pBatchColMap) {
     for (int32_t i = 0; i < taosArrayGetSize(pInfo->pBatchColMap); i++) {
       SOrgTbInfo* pOrgTbInfo = (SOrgTbInfo*)taosArrayGet(pInfo->pBatchColMap, i);
@@ -4723,6 +4755,31 @@ static void clearVstbBatchDynamicTableScanInfo(STableScanInfo* pInfo) {
 
   blockDataDestroy(pInfo->pResBlock);
   pInfo->pResBlock = NULL;
+}
+
+// Multiple samples can map to one virtual timestamp. In a descending
+// stream selector scan only the newest non-NULL sample per column is visible,
+// even if CASE or a scalar function subsequently turns it into NULL.
+static int32_t maskOlderStreamSamples(STableScanInfo* info, SSDataBlock* block) {
+  if (!info->lastSampleTs) return TSDB_CODE_SUCCESS;
+  int32_t count = taosArrayGetSize(block->pDataBlock);
+  if (count != taosArrayGetSize(info->lastBlockColArray)) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  SColumnInfoData* ts = taosArrayGet(block->pDataBlock, 0);
+  if (!ts || !ts->pData || ts->info.colId != PRIMARYKEY_TIMESTAMP_COL_ID) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+
+  const TSKEY* keys = (const TSKEY*)ts->pData;
+  for (int32_t i = 1; i < count; ++i) {
+    SColumnInfoData* col = taosArrayGet(block->pDataBlock, i);
+    for (int32_t row = 0; row < block->info.rows; ++row) {
+      if (colDataIsNull_s(col, row)) continue;
+      if (info->lastSampleTs[i] == keys[row]) {
+        colDataSetNULL(col, row);
+      } else {
+        info->lastSampleTs[i] = keys[row];
+      }
+    }
+  }
+  return TSDB_CODE_SUCCESS;
 }
 
 static int32_t doVstbBatchDynamicTableScanNext(SOperatorInfo* pOperator, SSDataBlock** ppRes) {
@@ -4772,6 +4829,8 @@ static int32_t doVstbBatchDynamicTableScanNext(SOperatorInfo* pOperator, SSDataB
     pInfo->lastTimeWindow.skey = result->info.window.skey;
     pInfo->lastTimeWindow.ekey = result->info.window.ekey;
 
+    code = maskOlderStreamSamples(pInfo, result);
+    QUERY_CHECK_CODE(code, lino, _end);
     code = blockSetVstbSlotId(result, pInfo->pBlockColMap);
     QUERY_CHECK_CODE(code, lino, _end);
 

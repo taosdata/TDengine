@@ -6731,6 +6731,22 @@ static bool forceNoMergeDataBlock(const SPhysiPlanContext* pCxt) {
   return (pCxt != NULL && pCxt->pPlanCxt != NULL && pCxt->pPlanCxt->forceNoMergeDataBlock);
 }
 
+// The reader prunes per source using the aggregate input's virtual colId.
+// A precalculated slot has no colId of its own, so preserve its dependency.
+static void setStreamSelectorInputIds(SNodeList* funcs, SNodeList* rewritten) {
+  SNode* orig = NULL;
+  SNode* dest = NULL;
+  FORBOTH(orig, funcs, dest, rewritten) {
+    SFunctionNode* func = (SFunctionNode*)orig;
+    if (func->funcType != FUNCTION_TYPE_LAST && func->funcType != FUNCTION_TYPE_LAST_PARTIAL) continue;
+    SNode* value = nodesListGetNode(func->pParameterList, 0);
+    SNode* slot = nodesListGetNode(((SFunctionNode*)dest)->pParameterList, 0);
+    if (nodeType(value) == QUERY_NODE_COLUMN || nodeType(slot) != QUERY_NODE_COLUMN) continue;
+    SColumnNode* col = planSingleDataColumn(value);
+    if (col) ((SColumnNode*)slot)->colId = col->colId;
+  }
+}
+
 static int32_t createAggPhysiNode(SPhysiPlanContext* pCxt, SNodeList* pChildren, SAggLogicNode* pAggLogicNode,
                                   SPhysiNode** pPhyNode, SSubplan* pSubPlan) {
   if (fqDiagEnabled()) {
@@ -6768,6 +6784,10 @@ static int32_t createAggPhysiNode(SPhysiPlanContext* pCxt, SNodeList* pChildren,
   int32_t    code = rewritePrecalcExprs(pCxt, pAggLogicNode->pGroupKeys, &pPrecalcExprs, &pGroupKeys);
   if (TSDB_CODE_SUCCESS == code) {
     code = rewritePrecalcExprsKeepAggConsts(pCxt, pAggLogicNode->pAggFuncs, &pPrecalcExprs, &pAggFuncs);
+  }
+  if (TSDB_CODE_SUCCESS == code && pPrecalcExprs && pAggLogicNode->node.dynamicOp &&
+      inStreamCalcClause(pCxt->pPlanCxt)) {
+    setStreamSelectorInputIds(pAggLogicNode->pAggFuncs, pAggFuncs);
   }
   nodesWalkExprs(pAggFuncs, hasCountLikeFunc, &pAgg->hasCountLikeFunc);
 
