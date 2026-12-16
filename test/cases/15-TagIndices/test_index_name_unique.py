@@ -24,12 +24,12 @@ class TestIndexNameUnique:
         tdLog.debug(f"start to execute {__file__}")
         tdStream.ensureSnode(1)
 
-    def check_no_sma_entry(self, db, index_name):
+    def check_sma_entry_count(self, db, index_name, expected_rows):
         tdSql.query(
             f"select index_name, index_type from information_schema.ins_indexes "
-            f"where db_name = '{db}' and index_name = '{index_name}' and index_type = 'SMA'"
+            f"where db_name = '{db}' and index_name = '{index_name}' and index_type = 'sma_index'"
         )
-        tdSql.checkRows(0)
+        tdSql.checkRows(expected_rows)
 
     def test_index_name_unique(self):
         """Tag index name uniqueness within a database
@@ -68,7 +68,7 @@ class TestIndexNameUnique:
             f"create tsma if not exists idx_foo on {db_b}.b_src function(avg(c1)) interval(1m)",
             expectedErrno=TSDB_CODE_MND_TAG_INDEX_ALREADY_EXIST,
         )
-        self.check_no_sma_entry(db_b, "idx_foo")
+        self.check_sma_entry_count(db_b, "idx_foo", 0)
         tdSql.query(
             f"select index_name, index_type from information_schema.ins_indexes "
             f"where db_name = '{db_b}' and index_name = 'idx_foo'"
@@ -84,6 +84,7 @@ class TestIndexNameUnique:
         tdSql.execute(f"use {db_a1}")
         tdSql.execute("create stable src (ts timestamp, c1 int) tags (t0 int)")
         tdSql.execute(f"create tsma t1_st on {db_a1}.src function(avg(c1)) interval(1m)")
+        self.check_sma_entry_count(db_a1, "t1_st", 1)
         # Existing SMA IF NOT EXISTS semantics are preserved when no tag index has the name
         tdSql.execute(f"create tsma if not exists t1_st on {db_a1}.src function(avg(c1)) interval(1m)")
         tdSql.error(
@@ -95,6 +96,13 @@ class TestIndexNameUnique:
             f"where db_name = '{db_a1}' and stable_name = 'st'"
         )
         tdSql.checkRows(0)
+        # The failed CREATE STABLE must not leave an auto tag index behind
+        tdSql.query(
+            f"select index_name, index_type from information_schema.ins_indexes "
+            f"where db_name = '{db_a1}' and index_name = 't1_st'"
+        )
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 1, "sma_index")
         tdSql.execute(f"drop tsma {db_a1}.t1_st")
         tdSql.execute(f"drop database {db_a1}")
 
@@ -108,7 +116,7 @@ class TestIndexNameUnique:
             f"create tsma t1_st on {db_a2}.st function(avg(c1)) interval(1m)",
             expectedErrno=TSDB_CODE_MND_TAG_INDEX_ALREADY_EXIST,
         )
-        self.check_no_sma_entry(db_a2, "t1_st")
+        self.check_sma_entry_count(db_a2, "t1_st", 0)
         tdSql.execute(f"drop database {db_a2}")
 
         # Document contract: same tag index name is allowed across different databases
@@ -122,9 +130,10 @@ class TestIndexNameUnique:
             tdSql.execute("create stable meters (ts timestamp, val double) tags (id int, city binary(32))")
             tdSql.execute("create index idx_city on meters (city)")
 
-        tdSql.query(
-            "select index_name, db_name from information_schema.ins_indexes where index_name = 'idx_city'"
+        idx_city_filter = (
+            f"where index_name = 'idx_city' and db_name in ('{db_a}', '{db_b2}')"
         )
+        tdSql.query(f"select index_name, db_name from information_schema.ins_indexes {idx_city_filter}")
         tdSql.checkRows(2)
 
         # Same database, another supertable reusing the name must fail
@@ -137,18 +146,14 @@ class TestIndexNameUnique:
 
         # Drop the index in db_a with a qualified name; db_b's index must remain
         tdSql.execute(f"drop index {db_a}.idx_city")
-        tdSql.query(
-            "select index_name, db_name from information_schema.ins_indexes where index_name = 'idx_city'"
-        )
+        tdSql.query(f"select index_name, db_name from information_schema.ins_indexes {idx_city_filter}")
         tdSql.checkRows(1)
         tdSql.checkData(0, 1, db_b2)
 
         # Drop the index in db_b using the current database and short name
         tdSql.execute(f"use {db_b2}")
         tdSql.execute("drop index idx_city")
-        tdSql.query(
-            "select index_name, db_name from information_schema.ins_indexes where index_name = 'idx_city'"
-        )
+        tdSql.query(f"select index_name, db_name from information_schema.ins_indexes {idx_city_filter}")
         tdSql.checkRows(0)
 
         tdSql.execute(f"drop database {db_a}")
