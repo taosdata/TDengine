@@ -55969,6 +55969,288 @@ TEST(StreamDurationTagTest, NcharDurationIndependentOfCreatorCharset) {
   }
 }
 
+static void initRetainedBufferContext(SSTriggerRealtimeContext* pContext) {
+  if (pContext->pWindows == nullptr) {
+    pContext->pWindows = taosArrayInit(0, sizeof(SSTriggerNotifyWindow));
+  }
+  if (pContext->pParentWindows == nullptr) {
+    pContext->pParentWindows = taosArrayInit(0, sizeof(SSTriggerNotifyWindow));
+  }
+  if (pContext->pNotifyParams == nullptr) {
+    pContext->pNotifyParams = taosArrayInit(0, sizeof(SSTriggerCalcParam));
+  }
+}
+
+static void fillRetainedBufferContext(SSTriggerRealtimeContext* pContext) {
+  SSTriggerNotifyWindow window = {};
+  SSTriggerCalcParam    param = {};
+  for (int i = 0; i < 300; ++i) {
+    ASSERT_NE(taosArrayPush(pContext->pWindows, &window), nullptr);
+    ASSERT_NE(taosArrayPush(pContext->pParentWindows, &window), nullptr);
+    ASSERT_NE(taosArrayPush(pContext->pNotifyParams, &param), nullptr);
+  }
+}
+
+static void clearRetainedBufferContext(SSTriggerRealtimeContext* pContext) {
+  stTriggerTestClearRealtimeContextBuffers(pContext);
+}
+
+static void destroyRetainedBufferContext(SSTriggerRealtimeContext* pContext) {
+  taosArrayDestroy(pContext->pWindows);
+  taosArrayDestroy(pContext->pParentWindows);
+  taosArrayDestroy(pContext->pNotifyParams);
+}
+
+class ScopedTriggerMonoClock {
+ public:
+  ScopedTriggerMonoClock() : monoNs_(10 * NANOSECOND_PER_SEC) {
+    stTriggerTestSetClock(nullptr, &monoNs_);
+  }
+  ~ScopedTriggerMonoClock() { stTriggerTestSetClock(nullptr, nullptr); }
+  ScopedTriggerMonoClock(const ScopedTriggerMonoClock&) = delete;
+  ScopedTriggerMonoClock& operator=(const ScopedTriggerMonoClock&) = delete;
+
+  void Advance(int64_t deltaNs) { monoNs_ += deltaNs; }
+
+ private:
+  int64_t monoNs_;
+};
+
+class ScopedTriggerClock {
+ public:
+  explicit ScopedTriggerClock(int64_t nowNs) : wallNs_(nowNs), monoNs_(nowNs) {
+    stTriggerTestSetClock(&wallNs_, &monoNs_);
+  }
+  ~ScopedTriggerClock() { stTriggerTestSetClock(nullptr, nullptr); }
+  ScopedTriggerClock(const ScopedTriggerClock&) = delete;
+  ScopedTriggerClock& operator=(const ScopedTriggerClock&) = delete;
+
+  void Set(int64_t nowNs) {
+    wallNs_ = nowNs;
+    monoNs_ = nowNs;
+  }
+
+ private:
+  int64_t wallNs_;
+  int64_t monoNs_;
+};
+
+TEST(StreamTriggerRetainedBufferTest, TrimsLargeBuffersAfterQuietPeriod) {
+  ScopedTriggerMonoClock clock;
+  SSTriggerRealtimeContext context = {};
+  SStreamTriggerTask       task = {};
+  task.triggerType = STREAM_TRIGGER_EVENT;
+  context.pTask = &task;
+  initRetainedBufferContext(&context);
+  ASSERT_NE(context.pWindows, nullptr);
+  ASSERT_NE(context.pParentWindows, nullptr);
+  ASSERT_NE(context.pNotifyParams, nullptr);
+
+  fillRetainedBufferContext(&context);
+  ASSERT_GT(context.pWindows->capacity, 256);
+  ASSERT_GT(context.pParentWindows->capacity, 256);
+  ASSERT_GT(context.pNotifyParams->capacity, 256);
+
+  clearRetainedBufferContext(&context);
+  stTriggerTestTrimRealtimeContextBuffers(&context);
+  EXPECT_GT(context.pWindows->capacity, 256);
+  EXPECT_GT(context.pParentWindows->capacity, 256);
+  EXPECT_GT(context.pNotifyParams->capacity, 256);
+
+  clock.Advance(4 * NANOSECOND_PER_SEC);
+  stTriggerTestTrimRealtimeContextBuffers(&context);
+  EXPECT_GT(context.pWindows->capacity, 256);
+  EXPECT_GT(context.pParentWindows->capacity, 256);
+  EXPECT_GT(context.pNotifyParams->capacity, 256);
+
+  clock.Advance(1 * NANOSECOND_PER_SEC);
+  stTriggerTestTrimRealtimeContextBuffers(&context);
+  EXPECT_LE(context.pWindows->capacity, 256);
+  EXPECT_LE(context.pParentWindows->capacity, 256);
+  EXPECT_LE(context.pNotifyParams->capacity, 256);
+  EXPECT_EQ(taosArrayGetSize(context.pWindows), 0);
+  EXPECT_EQ(taosArrayGetSize(context.pParentWindows), 0);
+  EXPECT_EQ(taosArrayGetSize(context.pNotifyParams), 0);
+
+  destroyRetainedBufferContext(&context);
+}
+
+TEST(StreamTriggerRetainedBufferTest, RepeatedLargeBatchesRefreshTrimDelay) {
+  ScopedTriggerMonoClock clock;
+  SSTriggerRealtimeContext context = {};
+  SStreamTriggerTask       task = {};
+  task.triggerType = STREAM_TRIGGER_EVENT;
+  context.pTask = &task;
+  initRetainedBufferContext(&context);
+  ASSERT_NE(context.pWindows, nullptr);
+  ASSERT_NE(context.pParentWindows, nullptr);
+  ASSERT_NE(context.pNotifyParams, nullptr);
+
+  fillRetainedBufferContext(&context);
+  clearRetainedBufferContext(&context);
+  stTriggerTestTrimRealtimeContextBuffers(&context);
+  EXPECT_GT(context.pWindows->capacity, 256);
+
+  clock.Advance(4 * NANOSECOND_PER_SEC);
+  fillRetainedBufferContext(&context);
+  clearRetainedBufferContext(&context);
+  stTriggerTestTrimRealtimeContextBuffers(&context);
+  EXPECT_GT(context.pWindows->capacity, 256);
+
+  clock.Advance(4 * NANOSECOND_PER_SEC);
+  stTriggerTestTrimRealtimeContextBuffers(&context);
+  EXPECT_GT(context.pWindows->capacity, 256);
+  EXPECT_GT(context.pParentWindows->capacity, 256);
+  EXPECT_GT(context.pNotifyParams->capacity, 256);
+
+  clock.Advance(1 * NANOSECOND_PER_SEC);
+  stTriggerTestTrimRealtimeContextBuffers(&context);
+  EXPECT_LE(context.pWindows->capacity, 256);
+  EXPECT_LE(context.pParentWindows->capacity, 256);
+  EXPECT_LE(context.pNotifyParams->capacity, 256);
+
+  destroyRetainedBufferContext(&context);
+}
+
+static void expectRetainedBuffersNotTrimmed(EStreamTriggerType triggerType,
+                                            bool withRunner) {
+  ScopedTriggerMonoClock   clock;
+  SSTriggerRealtimeContext context = {};
+  SStreamTriggerTask       task = {};
+  task.triggerType = triggerType;
+  if (withRunner) {
+    task.runnerList = taosArrayInit(1, sizeof(void*));
+    ASSERT_NE(task.runnerList, nullptr);
+    void* runner = nullptr;
+    ASSERT_NE(taosArrayPush(task.runnerList, &runner), nullptr);
+  }
+  context.pTask = &task;
+  initRetainedBufferContext(&context);
+  ASSERT_NE(context.pWindows, nullptr);
+  ASSERT_NE(context.pParentWindows, nullptr);
+  ASSERT_NE(context.pNotifyParams, nullptr);
+
+  fillRetainedBufferContext(&context);
+  clearRetainedBufferContext(&context);
+  stTriggerTestTrimRealtimeContextBuffers(&context);
+  EXPECT_GT(context.pWindows->capacity, 256);
+  EXPECT_GT(context.pParentWindows->capacity, 256);
+  EXPECT_GT(context.pNotifyParams->capacity, 256);
+
+  clock.Advance(10 * NANOSECOND_PER_SEC);
+  stTriggerTestTrimRealtimeContextBuffers(&context);
+
+  EXPECT_GT(context.pWindows->capacity, 256);
+  EXPECT_GT(context.pParentWindows->capacity, 256);
+  EXPECT_GT(context.pNotifyParams->capacity, 256);
+
+  destroyRetainedBufferContext(&context);
+  if (task.runnerList != NULL) {
+    taosArrayDestroy(task.runnerList);
+  }
+}
+
+TEST(StreamTriggerRetainedBufferTest,
+     DoesNotTrimCountOrRunnerEventStreams) {
+  expectRetainedBuffersNotTrimmed(STREAM_TRIGGER_COUNT, false);
+  expectRetainedBuffersNotTrimmed(STREAM_TRIGGER_EVENT, true);
+}
+
+TEST(StreamTriggerRetainedBufferTest,
+     PureExternalIdlePollsTrimClearedBuffersAfterQuietPeriod) {
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacyParityEvent, false,
+                           STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 0, 0));
+  ASSERT_TRUE(harness.start());
+  auto* task = harness.task();
+  auto* context = harness.context();
+  ASSERT_NE(task, nullptr);
+  ASSERT_NE(context, nullptr);
+  ASSERT_EQ(task->triggerType, STREAM_TRIGGER_EVENT);
+  ASSERT_EQ(taosArrayGetSize(task->runnerList), 0);
+
+  SStreamTaskAddr* extReader = harness.reader(0);
+  ASSERT_NE(extReader, nullptr);
+  ASSERT_TRUE(harness.detachReaderRoster());
+  ASSERT_NE(context->pReaderWalProgress, nullptr);
+  tSimpleHashClear(context->pReaderWalProgress);
+
+  ASSERT_EQ(context->pReaderExtProgress, nullptr);
+  context->pReaderExtProgress =
+      tSimpleHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  ASSERT_NE(context->pReaderExtProgress, nullptr);
+  tSimpleHashSetFreeFp(context->pReaderExtProgress,
+                       destroyRecoveryTestExtProgress);
+  auto* extProgress = static_cast<SSTriggerExtProgress*>(
+      taosMemoryCalloc(1, sizeof(SSTriggerExtProgress)));
+  ASSERT_NE(extProgress, nullptr);
+  extProgress->pTaskAddr = extReader;
+  extProgress->pOwnerTask = task;
+  extProgress->sessionId = context->sessionId;
+  extProgress->watermarkState = STRIGGER_READER_WATERMARK_ACTIVE;
+  extProgress->triggerSideUidMaxTs =
+      tSimpleHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  ASSERT_NE(extProgress->triggerSideUidMaxTs, nullptr);
+  ASSERT_EQ(tSimpleHashPut(context->pReaderExtProgress, &extReader->taskId,
+                           sizeof(extReader->taskId), &extProgress, POINTER_BYTES),
+            TSDB_CODE_SUCCESS);
+
+  context->haveReadCheckpoint = true;
+  context->boundDetermined = true;
+  context->status = STRIGGER_CONTEXT_FETCH_META;
+  initRetainedBufferContext(context);
+  ASSERT_NE(context->pWindows, nullptr);
+  ASSERT_NE(context->pParentWindows, nullptr);
+  ASSERT_NE(context->pNotifyParams, nullptr);
+
+  Stub timerStub;
+  timerStub.set(streamAcquireTask, captureRealtimePipelineTimerAcquire);
+  timerStub.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
+  timerStub.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
+
+  constexpr int64_t startNs = 10 * NANOSECOND_PER_SEC;
+  ScopedTriggerClock clock(startNs);
+  fillRetainedBufferContext(context);
+  clearRetainedBufferContext(context);
+  ASSERT_GT(context->pWindows->capacity, 256);
+  ASSERT_GT(context->pParentWindows->capacity, 256);
+  ASSERT_GT(context->pNotifyParams->capacity, 256);
+
+  ASSERT_EQ(harness.dispatchSerializedRealtimeStartCode(), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(harness.pendingPullCount(STRIGGER_PULL_META_DATA_EXT), 1);
+  ASSERT_EQ(harness.respondPullCode(STRIGGER_PULL_META_DATA_EXT,
+                                    TSDB_CODE_STREAM_NO_DATA, true),
+            TSDB_CODE_SUCCESS);
+  EXPECT_GT(context->pWindows->capacity, 256);
+  EXPECT_GT(context->pParentWindows->capacity, 256);
+  EXPECT_GT(context->pNotifyParams->capacity, 256);
+
+  ASSERT_NE(gRealtimePipelineWaitTimerCallback, nullptr);
+  for (int64_t elapsed = 1; elapsed <= 5; ++elapsed) {
+    clock.Set(startNs + elapsed * NANOSECOND_PER_SEC);
+    invokeRealtimePipelineWaitTimer(gRealtimePipelineWaitTimerCallback);
+    EXPECT_EQ(harness.queuedRealtimeStartCount(), 1);
+    EXPECT_EQ(harness.queuedControlCount(), 1);
+    bool processed = false;
+    ASSERT_TRUE(harness.processNextControl(&processed));
+    ASSERT_TRUE(processed);
+    ASSERT_EQ(harness.pendingPullCount(STRIGGER_PULL_META_DATA_EXT), 1);
+    ASSERT_EQ(harness.respondPullCode(STRIGGER_PULL_META_DATA_EXT,
+                                      TSDB_CODE_STREAM_NO_DATA, true),
+              TSDB_CODE_SUCCESS);
+    if (elapsed < 5) {
+      EXPECT_GT(context->pWindows->capacity, 256);
+      EXPECT_GT(context->pParentWindows->capacity, 256);
+      EXPECT_GT(context->pNotifyParams->capacity, 256);
+    } else {
+      EXPECT_LE(context->pWindows->capacity, 256);
+      EXPECT_LE(context->pParentWindows->capacity, 256);
+      EXPECT_LE(context->pNotifyParams->capacity, 256);
+    }
+  }
+}
+
 // A vtable reader that MNode rebuilt in place answers the first realtime LAST_TS with not-ready. The binding
 // must be republished and the pull retried within the missing-reader budget instead of stopping the stream.
 TEST_F(StreamNestedHistoryVirtualTest, NotReadyRealtimeLastTsKeepsStreamRunning) {
