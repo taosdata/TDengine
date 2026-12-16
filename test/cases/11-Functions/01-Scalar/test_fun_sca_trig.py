@@ -2737,8 +2737,6 @@ class TestFunScaTrig:
             # f"select atan(tbname+1) from {dbname}.t1 ",
             f"select atan(123--123)==1 from {dbname}.t1",
             f"select atan(c1) as 'd1' from {dbname}.t1",
-            f"select atan(c1 ,c2) from {dbname}.t1",
-            f"select atan(c1 ,NULL ) from {dbname}.t1",
             f"select atan(,) from {dbname}.t1;",
             f"select atan(atan(c1) ab from {dbname}.t1)",
             f"select atan(c1 ) as int from {dbname}.t1",
@@ -2751,8 +2749,6 @@ class TestFunScaTrig:
             # f"select atan(tbname+1) from {dbname}.stb1 ",
             f"select atan(123--123)==1 from {dbname}.stb1",
             f"select atan(c1) as 'd1' from {dbname}.stb1",
-            f"select atan(c1 ,c2 ) from {dbname}.stb1",
-            f"select atan(c1 ,NULL) from {dbname}.stb1",
             f"select atan(,) from {dbname}.stb1;",
             f"select atan(atan(c1) ab from {dbname}.stb1)",
             f"select atan(c1) as int from {dbname}.stb1"
@@ -3145,6 +3141,26 @@ class TestFunScaTrig:
         tdLog.printNoPrefix("==========step1:create table ==============")
 
         self.prepare_datas_atan()
+
+        for function in ("atan", "atan2"):
+            for y, x in ((1, 1), (1, -1), (-1, -1), (-1, 1), (1, 0), (-1, 0), (0, 0)):
+                tdSql.query(f"select {function}({y}, {x}) from db.t1 limit 1")
+                assert math.isclose(tdSql.getData(0, 0), math.atan2(y, x), abs_tol=1e-12)
+            for y, x in (("NULL", "1"), ("1", "NULL"), ("NULL", "NULL")):
+                tdSql.query(f"select {function}({y}, {x}) from db.t1 limit 1")
+                tdSql.checkData(0, 0, None)
+            tdSql.query(f"select c1, c2, {function}(c1, c2), {function}(c1, 1), {function}(1, c2) from db.t1 order by ts")
+            for row in range(tdSql.queryRows):
+                y, x = tdSql.getData(row, 0), tdSql.getData(row, 1)
+                for column, expected in ((2, None if y is None or x is None else math.atan2(y, x)),
+                                         (3, None if y is None else math.atan2(y, 1)),
+                                         (4, None if x is None else math.atan2(1, x))):
+                    result = tdSql.getData(row, column)
+                    assert result is None if expected is None else math.isclose(result, expected, abs_tol=1e-12)
+            tdSql.error(f"select {function}(c1, c8) from db.t1")
+            tdSql.error(f"select {function}(c1, c2, c3) from db.t1")
+
+        tdSql.error("select atan2(c1) from db.t1")
 
         tdLog.printNoPrefix("==========step2:test errors ==============")
 
