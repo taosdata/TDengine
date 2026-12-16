@@ -328,6 +328,62 @@ class TestTDgptBasic:
         tdSql.error("select forecast(c5, 'conf=0.5 ,algo = arima, rows=1') from ct1")
         tdSql.error("select count(*) from ct1 anomaly_window(c1, 'algo=iqr')")
 
+    def test_anomaly_window_select_list_negative(self):
+        """ANOMALY_WINDOW SELECT list rejects non-aggregate expressions
+
+        1. Raw column and tag projections
+        2. Scalar functions on raw columns and mixed aggregate/raw column projections
+        3. Scalar functions over aggregates whose argument subtree contains a raw column
+        4. Non-scalar non-aggregate functions (diff)
+        5. SELECT lists without aggregate functions or window pseudo columns
+        6. Explicit SCALAR window projection mode
+
+        Catalog:
+            - Functions:Scalar
+
+        Since: v3.5.0.0
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-12-15  Haojun Liao  Added negative cases for ANOMALY_WINDOW SELECT list validation
+
+        """
+        db = "anomaly_select_neg"
+        tdSql.execute(f"drop database if exists {db}")
+        tdSql.execute(f"create database {db} vgroups 1")
+        try:
+            tdSql.execute(f"create stable {db}.stb_neg (ts timestamp, c1 int, c2 int) tags (t1 int)")
+            tdSql.execute(f"create table {db}.ct_neg using {db}.stb_neg tags(1)")
+
+            err = "not supported in ANOMALY_WINDOW select list"
+            tdSql.error(f"select c1 from {db}.ct_neg anomaly_window(c1, 'algo=iqr')",
+                        expectErrInfo=err, fullMatched=False)
+            tdSql.error(f"select t1 from {db}.stb_neg anomaly_window(c1, 'algo=iqr')",
+                        expectErrInfo=err, fullMatched=False)
+            tdSql.error(f"select abs(c1) from {db}.ct_neg anomaly_window(c1, 'algo=iqr')",
+                        expectErrInfo=err, fullMatched=False)
+            tdSql.error(f"select cast(c1 as bigint) from {db}.ct_neg anomaly_window(c1, 'algo=iqr')",
+                        expectErrInfo=err, fullMatched=False)
+            tdSql.error(f"select abs(c1), count(*) from {db}.ct_neg anomaly_window(c1, 'algo=iqr')",
+                        expectErrInfo=err, fullMatched=False)
+            tdSql.error(f"select sum(c1), abs(c2) from {db}.ct_neg anomaly_window(c1, 'algo=iqr')",
+                        expectErrInfo=err, fullMatched=False)
+            tdSql.error(f"select abs(sum(c1) + c2) from {db}.ct_neg anomaly_window(c1, 'algo=iqr')",
+                        expectErrInfo=err, fullMatched=False)
+            tdSql.error(f"select diff(c1) from {db}.ct_neg anomaly_window(c1, 'algo=iqr')",
+                        expectErrInfo=err, fullMatched=False)
+            tdSql.error(f"select 1 from {db}.ct_neg anomaly_window(c1, 'algo=iqr')",
+                        expectErrInfo=err, fullMatched=False)
+            tdSql.error(f"select abs(1) from {db}.ct_neg anomaly_window(c1, 'algo=iqr')",
+                        expectErrInfo=err, fullMatched=False)
+            tdSql.error(f"select scalar _wstart from {db}.ct_neg anomaly_window(c1, 'algo=iqr')",
+                        expectErrInfo="ANOMALY_WINDOW does not support SCALAR mode", fullMatched=False)
+        finally:
+            tdSql.execute(f"drop database if exists {db}")
+
     def test_corr_table(self):
         """TDgpt corr() on tables
         
