@@ -160,6 +160,8 @@ def start_taosd(debug_dir, artifact_dir):
     taos = bin_dir / "taos"
     config_dir = artifact_dir / "taos-config"
     # Keep dataDir short: paths beneath it are limited to 128 bytes, and the
+    # configured dataDir limit is 66 bytes. Both the deep CI workspace path and
+    # macOS $TMPDIR (/var/folders/...) exceed it, so pin the dir to /tmp.
     # deep CI workspace and macOS default /var/folders temp paths can exceed
     # the 66-byte dataDir limit. Use a short parent independent of TMPDIR.
     data_dir = Path(tempfile.mkdtemp(prefix="tsdb-data-", dir="/tmp"))
