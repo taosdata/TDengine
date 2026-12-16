@@ -217,6 +217,9 @@ int32_t tqProcessVgCommittedInfoReq(STQ* pTq, SRpcMsg* pMsg) {
   tDecoderInit(&decoder, (uint8_t*)data, len);
   if (tDecodeMqVgOffset(&decoder, &vgOffset) < 0) {
     tDecoderClear(&decoder);
+    // the offset decoder may have allocated the variable-length primary key before failing on a
+    // later field (e.g. subKey), release it like the success paths do
+    tOffsetDestroy(&vgOffset.offset.val);
     terrno = TSDB_CODE_OUT_OF_MEMORY;
     return terrno;
   }
