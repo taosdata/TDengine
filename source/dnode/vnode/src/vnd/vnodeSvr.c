@@ -5086,8 +5086,9 @@ static int32_t vnodeProcessCreateIndexReq(SVnode *pVnode, int64_t ver, void *pRe
 
   tDecoderInit(&dc, pReq, len);
   // decode req
-  if (tDecodeSVCreateStbReq(&dc, &req) < 0) {
-    code = terrno != 0 ? terrno : TSDB_CODE_INVALID_MSG;
+  code = tDecodeSVCreateStbReq(&dc, &req);
+  if (code < 0) {
+    terrno = code;
     pRsp->code = code;
     tDecoderClear(&dc);
     return code;
@@ -5114,6 +5115,7 @@ static int32_t vnodeProcessDropIndexReq(SVnode *pVnode, int64_t ver, void *pReq,
   pRsp->contLen = 0;
 
   if ((code = tDeserializeSDropIdxReq(pReq, len, &req))) {
+    terrno = code;
     pRsp->code = code;
     return code;
   }
