@@ -38,10 +38,12 @@ int mndAcquireGlobalIdx(SMnode *pMnode, char *name, int type, SSIdx *idx) {
 
   if (pSma != NULL) {
     if (type == SDB_SMA) {
+      if (pIdx != NULL) mndReleaseIdx(pMnode, pIdx);
       idx->type = SDB_SMA;
       idx->pIdx = pSma;
     } else {
       mndReleaseSma(pMnode, pSma);
+      if (pIdx != NULL) mndReleaseIdx(pMnode, pIdx);
       code = TSDB_CODE_MND_SMA_ALREADY_EXIST;
       TAOS_RETURN(code);
     }

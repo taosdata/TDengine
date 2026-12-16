@@ -1237,6 +1237,7 @@ static int32_t mndProcessCreateTSMAReq(SRpcMsg *pReq) {
   SDbObj        *pDb = NULL;
   SStbObj       *pStb = NULL;
   SSmaObj       *pSma = NULL;
+  SIdxObj       *pIdx = NULL;
   SSmaObj       *pBaseTsma = NULL;
   SStreamObj    *pStream = NULL;
   SUserObj      *pOperUser = NULL;
@@ -1271,6 +1272,13 @@ static int32_t mndProcessCreateTSMAReq(SRpcMsg *pReq) {
   code = mndTSMAGenerateOutputName(createReq.name, streamName, streamTargetStbFullName);
   if (TSDB_CODE_SUCCESS != code) {
     mInfo("tsma:%s, failed to generate name", createReq.name);
+    goto _OVER;
+  }
+
+  pIdx = sdbAcquire(pMnode->pSdb, SDB_IDX, createReq.name);
+  if (pIdx) {
+    mError("tsma:%s, failed to create since tag index with the same name already exists", createReq.name);
+    code = TSDB_CODE_MND_TAG_INDEX_ALREADY_EXIST;
     goto _OVER;
   }
 
@@ -1359,6 +1367,7 @@ _OVER:
 
   if (pStb) mndReleaseStb(pMnode, pStb);
   if (pBaseTsma) mndReleaseSma(pMnode, pBaseTsma);
+  if (pIdx) mndReleaseIdx(pMnode, pIdx);
   mndReleaseSma(pMnode, pSma);
   mndReleaseStream(pMnode, pStream);
   mndReleaseDb(pMnode, pDb);

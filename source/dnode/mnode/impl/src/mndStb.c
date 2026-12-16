@@ -1964,7 +1964,11 @@ static int32_t mndCreateStb(SMnode *pMnode, SRpcMsg *pReq, SMCreateStbReq *pCrea
     goto _OVER;
   }
   SSIdx idx = {0};
-  if (mndAcquireGlobalIdx(pMnode, fullIdxName, SDB_IDX, &idx) == 0 && idx.pIdx != NULL) {
+  if (mndAcquireGlobalIdx(pMnode, fullIdxName, SDB_IDX, &idx) != 0) {
+    code = TSDB_CODE_MND_TAG_INDEX_ALREADY_EXIST;
+    goto _OVER;
+  }
+  if (idx.pIdx != NULL) {
     code = TSDB_CODE_MND_TAG_INDEX_ALREADY_EXIST;
     mndReleaseIdx(pMnode, idx.pIdx);
     goto _OVER;
@@ -2164,7 +2168,11 @@ int32_t mndCreateAuditStb(SMnode *pMnode, SDbObj *pDb, SUserObj *pOperUser, STra
   }
 
   SSIdx idx = {0};
-  if (mndAcquireGlobalIdx(pMnode, fullIdxName, SDB_IDX, &idx) == 0 && idx.pIdx != NULL) {
+  if (mndAcquireGlobalIdx(pMnode, fullIdxName, SDB_IDX, &idx) != 0) {
+    code = TSDB_CODE_MND_TAG_INDEX_ALREADY_EXIST;
+    goto _OVER;
+  }
+  if (idx.pIdx != NULL) {
     code = TSDB_CODE_MND_TAG_INDEX_ALREADY_EXIST;
     mndReleaseIdx(pMnode, idx.pIdx);
     goto _OVER;
