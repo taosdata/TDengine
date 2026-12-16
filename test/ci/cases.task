@@ -757,6 +757,7 @@
 100,,y,.,env FQ_REQUIRED_SERVICES=sqlserver ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_09_sqlserver_auth_detail
 100,,y,.,env FQ_REQUIRED_SERVICES=oracle ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_10_oracle_auth_detail
 100,,y,.,env FQ_REQUIRED_SERVICES=influx ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_11_influx_auth_detail
+100,,y,.,env FQ_REQUIRED_SERVICES=mysql ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_26_no_timeline_external.py
 100,,y,.,env FQ_REQUIRED_SERVICES=mysql ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_mysql_window_order.py
 100,,y,.,env FQ_REQUIRED_SERVICES=pg ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_pg_window_order.py
 100,,y,.,env FQ_REQUIRED_SERVICES=oracle ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_oracle_window_order.py
