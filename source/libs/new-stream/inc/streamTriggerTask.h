@@ -1051,6 +1051,7 @@ struct SSTriggerRealtimeContext {
   SObjPool              calcParamPool;  // SObjPool<SSTriggerCalcParam>
   int64_t               lastMetaPoolShrinkMonoUs;
   int64_t               lastCalcParamPoolShrinkMonoUs;
+  int64_t               lastRetainedBufferLargeUseMonoUs;
 
   void     *pCalcDataCache;
   SHashObj *pCalcDataCacheIters;
@@ -1651,6 +1652,8 @@ void stTriggerTestShrinkWalVersions(SSTriggerRealtimeContext *ctx,
                                     int64_t nowMonoUs);
 void stTriggerTestSetShadowCalloc(void *(*allocate)(int64_t, int64_t));
 void stTriggerTestPeriodPendingStats(SSTriggerRealtimeContext *pContext, int32_t *pCycles, int64_t *pGroups);
+void stTriggerTestTrimRealtimeContextBuffers(SSTriggerRealtimeContext *pContext);
+void stTriggerTestClearRealtimeContextBuffers(SSTriggerRealtimeContext *pContext);
 const SArray *stTriggerTestStateOrigins(const SSTriggerStateTrueForRuntime *pRuntime);
 size_t stTriggerTestStatePendingBytes(const SSTriggerStateTrueForRuntime *pRuntime);
 size_t stTriggerTestStateSettledCount(const SSTriggerStateTrueForRuntime *pRuntime);
