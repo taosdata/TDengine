@@ -3251,7 +3251,7 @@ class MndStreamRecalcTest : public ::testing::Test {
     SSDataBlock *pBlock = createSystemTableBlock(TSDB_INS_TABLE_STREAM_RECALCULATES, capacity);
     if (pBlock == nullptr) return nullptr;
     int32_t rows = 0;
-    if (mstSetStreamRecalculatesResBlock(&stream_, pBlock, &rows, capacity) != TSDB_CODE_SUCCESS) {
+    if (mstSetStreamRecalculatesResBlock(&stream_, pBlock, &rows, capacity, NULL) != TSDB_CODE_SUCCESS) {
       blockDataDestroy(pBlock);
       return nullptr;
     }
@@ -7720,7 +7720,7 @@ class MndStreamRecalcDispatchTest : public ::testing::Test {
     SSDataBlock *pBlock = createSystemTableBlock(TSDB_INS_TABLE_STREAM_RECALCULATES, capacity);
     if (pBlock == nullptr) return nullptr;
     int32_t rows = 0;
-    if (mstSetStreamRecalculatesResBlock(&stream_, pBlock, &rows, capacity) != TSDB_CODE_SUCCESS) {
+    if (mstSetStreamRecalculatesResBlock(&stream_, pBlock, &rows, capacity, NULL) != TSDB_CODE_SUCCESS) {
       blockDataDestroy(pBlock);
       return nullptr;
     }
@@ -7968,7 +7968,7 @@ class MndStreamRecalcDispatchTest : public ::testing::Test {
       return;
     }
     int32_t rows = 0;
-    gObservedViewCode = mstSetStreamRecalculatesResBlock(gObservedViewStream, pBlock, &rows, 128);
+    gObservedViewCode = mstSetStreamRecalculatesResBlock(gObservedViewStream, pBlock, &rows, 128, NULL);
     if (gObservedViewCode == TSDB_CODE_SUCCESS) {
       gObservedViewRows = pBlock->info.rows;
       gObservedRecalcRow = FindRecalcRow(pBlock, gObservedRecalcId);
@@ -24753,5 +24753,30 @@ TEST_F(MndStreamNotifyDropDbTest, NotifyPersistExplicitRollback) {
   op.phase = 0;
   EXPECT_EQ(mndStreamNotifyOpDecide(&op, &db, &step), TSDB_CODE_INVALID_PARA);
   EXPECT_EQ(mndStreamNotifyOpDecide(nullptr, &db, &step), TSDB_CODE_INVALID_PARA);
+}
 
+// Regression guard for the stream page snapshot: streamMap stores SStmStatus
+// inline, so taosHashIterate returns the value data pointer. The snapshot must
+// cast it to SStmStatus*; dereferencing it as a pointer-to-pointer reads the
+// first field (streamName) instead and corrupts memory.
+TEST(StreamPageSnapIteration, HashIteratorReturnsInlineValue) {
+  SHashObj* map = taosHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_NO_LOCK);
+  ASSERT_NE(map, nullptr);
+
+  int64_t    key = 42;
+  SStmStatus st = {};
+  st.streamName = (char*)"s1";
+  st.fatalError = 123;
+  ASSERT_EQ(taosHashPut(map, &key, sizeof(key), &st, sizeof(st)), 0);
+
+  void* it = taosHashIterate(map, nullptr);
+  ASSERT_NE(it, nullptr);
+
+  SStmStatus* p = (SStmStatus*)it;
+  EXPECT_STREQ(p->streamName, "s1");
+  EXPECT_EQ(p->fatalError, 123);
+  EXPECT_EQ(*(void**)it, (void*)st.streamName);
+
+  taosHashCancelIterate(map, it);
+  taosHashCleanup(map);
 }

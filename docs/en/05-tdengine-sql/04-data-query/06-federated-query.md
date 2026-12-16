@@ -10,7 +10,7 @@ External access is defined through External Source objects. These objects store 
 
 ## Feature Scope
 
-Federated Query is available only for standalone `SELECT` queries and supports MySQL, PostgreSQL, InfluxDB 1.8.x (OSS) and 3.x, SQL Server (2019 / 2022), and Oracle (11g Release 2 and later) as external data sources. Except where there is no corresponding concept or types cannot be mapped, external tables support the full range of TDengine query capabilities and can be combined with local tables or tables from other external sources.
+Federated Query can be used in `SELECT` queries, the query part of `INSERT INTO ... SELECT`, and stream processing. It supports MySQL, PostgreSQL, InfluxDB 1.8.x (OSS) and 3.x, SQL Server (2019 / 2022), and Oracle (11g Release 2 and later) as external data sources. Except where there is no corresponding concept or types cannot be mapped, external tables support the full range of TDengine query capabilities and can be combined with local tables or tables from other external sources.
 
 ### Supported Capabilities
 
@@ -18,16 +18,16 @@ Federated Query supports the following capabilities:
 
 - Creating, viewing, modifying, deleting, and refreshing external data sources.
 - Cross-source queries and combined queries of local tables with external tables.
+- Reading from external tables and writing to local tables for all supported external source types, such as `INSERT INTO local_table SELECT ... FROM external_table`.
 - Virtual tables that reference columns from external data sources.
 - Permissions, auditing, and observability throughout query execution.
 
 ### Unsupported Scenarios
 
-The following scenarios cannot reference external tables:
+The following scenarios are not supported:
 
 - Data subscriptions, such as `CREATE TOPIC ... AS SELECT ... FROM external_table`, or `CREATE TOPIC ... AS DATABASE/STABLE` involving external tables.
-- Write subqueries, such as `INSERT INTO local_table SELECT ... FROM external_table`.
-- Writes to external systems, DDL operations on external objects, and cross-source strongly consistent transactions.
+- Writes to external tables (such as `INSERT INTO external_table ...`), DDL operations on external objects, and cross-source strongly consistent transactions.
 - Features available in external systems but not in TDengine.
 
 ### Supported Platforms
