@@ -467,6 +467,7 @@ _NON_ANALYSIS_POST_ENDPOINTS = {
     "handle_stop_foundation_model_req",
     "handle_upgrade_foundation_runtime_req",
     "handle_recover_runtime_upgrade_req",
+    "handle_cleanup_runtime_snapshots_req",
 }
 
 
@@ -489,6 +490,18 @@ def test_every_analysis_route_is_limited():
         )
 
     assert analysis_endpoints == app_module._limited_endpoints
+
+
+@pytest.mark.parametrize(("payload", "options"), [({}, []), ({"apply": True}, ["--apply"])])
+def test_runtime_snapshot_cleanup_route(payload, options):
+    with mock.patch(
+        "lib.tsfm.mgmt.foundation_model._runtime_upgrade_cli",
+        return_value=({"status": "success"}, 200),
+    ) as command:
+        response = app.test_client().post("/api/v1/foundation-models/runtime/snapshots/cleanup", json=payload)
+
+    assert response.status_code == 200
+    command.assert_called_once_with("snapshots-cleanup", options=options)
 
 
 def test_all_maintenance_routes_are_decorated():
