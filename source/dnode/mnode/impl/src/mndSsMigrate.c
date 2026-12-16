@@ -34,9 +34,11 @@ static int32_t mndProcessSsMigrateListFileSetsRsp(SRpcMsg *pMsg);
 static int32_t mndProcessSsMigrateFileSetRsp(SRpcMsg *pMsg);
 static int32_t mndProcessQuerySsMigrateProgressRsp(SRpcMsg *pReq);
 static int32_t mndProcessFollowerSsMigrateRsp(SRpcMsg *pMsg);
+static void    mndCancelGetNextSsMigrate(SMnode *pMnode, void *pIter);
 
 int32_t mndInitSsMigrate(SMnode *pMnode) {
   mndAddShowRetrieveHandle(pMnode, TSDB_MGMT_TABLE_SSMIGRATE, mndRetrieveSsMigrate);
+  mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_SSMIGRATE, mndCancelGetNextSsMigrate);
   mndSetMsgHandle(pMnode, TDMT_MND_SSMIGRATE_DB_TIMER, mndProcessSsMigrateDbTimer);
   mndSetMsgHandle(pMnode, TDMT_MND_KILL_SSMIGRATE, mndProcessKillSsMigrateReq);
   mndSetMsgHandle(pMnode, TDMT_VND_KILL_SSMIGRATE_RSP, mndTransProcessRsp);
@@ -541,6 +543,10 @@ _OVER:
   return numOfRows;
 }
 
+static void mndCancelGetNextSsMigrate(SMnode *pMnode, void *pIter) {
+  SSdb *pSdb = pMnode->pSdb;
+  sdbCancelFetchByType(pSdb, pIter, SDB_SSMIGRATE);
+}
 
 int32_t mndSsMigrateDb(SMnode *pMnode, SRpcMsg *pReq, SDbObj *pDb);
 

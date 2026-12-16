@@ -2809,15 +2809,104 @@ static void setVtbColumnInfoBySchema(const SVirtualTableNode* pTable, const SSch
 }
 
 // For normal TDengine tables schema[0] is always the primary ts.
-// For external tables (after colId swap), the primary ts may be at a different index.
+// External tables are resolved from SExtTableMeta by findRealTablePrimaryTsSchema().
+// Returns NULL when no primary timestamp column exists; callers that do not
+// require a timeline must not fall back to an arbitrary schema column.
 static const SSchema* findPrimaryTsSchema(const STableMeta* pMeta) {
+  if (NULL == pMeta || NULL == pMeta->schema) {
+    return NULL;
+  }
   int32_t numCols = pMeta->tableInfo.numOfColumns;
   for (int32_t i = 0; i < numCols; ++i) {
     if (pMeta->schema[i].colId == PRIMARYKEY_TIMESTAMP_COL_ID) {
       return &pMeta->schema[i];
     }
   }
-  return pMeta->schema;  // fallback: should not happen for valid tables
+  return NULL;
+}
+
+// For an external table, a column is the primary timestamp only when SExtTableMeta
+// marks it as the primary key and its external type maps to TDengine TIMESTAMP.
+// Exactly one such column is allowed; *ppCol is set only when the count is one.
+static int32_t countExtPrimaryTsColumns(const SExtTableNode* pExt, const SExtColumnDef** ppCol) {
+  if (NULL != ppCol) {
+    *ppCol = NULL;
+  }
+  if (NULL == pExt || NULL == pExt->pExtMeta || NULL == pExt->pExtMeta->pCols) {
+    return 0;
+  }
+  const SExtTableMeta* pExtMeta = pExt->pExtMeta;
+  int32_t              matchCount = 0;
+  for (int32_t i = 0; i < pExtMeta->numOfCols; ++i) {
+    const SExtColumnDef* pCol = &pExtMeta->pCols[i];
+    if (pCol->isTag || (!pCol->isPrimaryKey && !pCol->isRemotePrimaryKey)) {
+      continue;
+    }
+    SDataType tdType = {0};
+    if (TSDB_CODE_SUCCESS != extTypeNameToTDengineType((EExtSourceType)pExt->sourceType, pCol->extTypeName,
+                                                       pCol->extCharsetName, &tdType) ||
+        TSDB_DATA_TYPE_TIMESTAMP != tdType.type) {
+      continue;
+    }
+    ++matchCount;
+    if (1 == matchCount && NULL != ppCol) {
+      *ppCol = pCol;
+    }
+  }
+  if (1 != matchCount && NULL != ppCol) {
+    *ppCol = NULL;
+  }
+  return matchCount;
+}
+
+static const SSchema* findExtTablePrimaryTsSchema(const SRealTableNode* pTable, int32_t* pMatchCount) {
+  if (NULL != pMatchCount) {
+    *pMatchCount = 0;
+  }
+  if (NULL == pTable || NULL == pTable->pMeta || NULL == pTable->pExtTableNode) {
+    return NULL;
+  }
+  const SExtTableNode* pExt = (const SExtTableNode*)pTable->pExtTableNode;
+  const SExtColumnDef* pPrimCol = NULL;
+  int32_t              matchCount = countExtPrimaryTsColumns(pExt, &pPrimCol);
+  if (NULL != pMatchCount) {
+    *pMatchCount = matchCount;
+  }
+  if (1 != matchCount || NULL == pPrimCol) {
+    return NULL;
+  }
+  const STableMeta* pMeta = pTable->pMeta;
+  for (int32_t i = 0; i < pMeta->tableInfo.numOfColumns; ++i) {
+    if (0 == strcmp(pMeta->schema[i].name, pPrimCol->colName) &&
+        TSDB_DATA_TYPE_TIMESTAMP == pMeta->schema[i].type) {
+      return &pMeta->schema[i];
+    }
+  }
+  return NULL;
+}
+
+// Resolve the parser-facing primary timestamp schema of a real table.
+static const SSchema* findRealTablePrimaryTsSchema(const SRealTableNode* pTable, int32_t* pExtMatchCount) {
+  if (NULL != pExtMatchCount) {
+    *pExtMatchCount = 0;
+  }
+  if (NULL == pTable || NULL == pTable->pMeta) {
+    return NULL;
+  }
+  if (NULL != pTable->pExtTableNode) {
+    return findExtTablePrimaryTsSchema(pTable, pExtMatchCount);
+  }
+  return findPrimaryTsSchema(pTable->pMeta);
+}
+
+static int32_t checkExtPrimaryTsColumnCount(STranslateContext* pCxt, const SRealTableNode* pTable,
+                                             int32_t matchCount) {
+  if (matchCount <= 1) {
+    return TSDB_CODE_SUCCESS;
+  }
+  return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_EXT_NO_TS_PRIMARY_KEY,
+                                 "External table '%s' primary key must contain exactly one timestamp column",
+                                 pTable->table.tableName);
 }
 
 static void setColumnInfoBySchema(const SRealTableNode* pTable, const SSchema* pColSchema, int32_t tagFlag,
@@ -3504,11 +3593,28 @@ static int32_t findAndSetRealTableColumn(STranslateContext* pCxt, SColumnNode** 
       return generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_COLUMN, pCol->colName);
     }
 
-    // For normal TDengine tables schema[0] is always the primary timestamp.
-    // For external tables (e.g. InfluxDB), the colId swap in buildTableMetaFromExtMeta
-    // may have placed the primary timestamp at a non-zero array index.
-    // Search for the schema entry with colId == PRIMARYKEY_TIMESTAMP_COL_ID.
-    setColumnInfoBySchema((SRealTableNode*)pTable, findPrimaryTsSchema(pMeta), -1, pCol, NULL);
+    // For local tables schema[] carries the primary timestamp at colId=1; for
+    // external tables resolve it from SExtTableMeta's primary-key timestamp type
+    // instead of relying on the synthetic colId assignment.
+    int32_t        extTsMatchCount = 0;
+    const SSchema* pPrimTs = findRealTablePrimaryTsSchema(pRealTable, &extTsMatchCount);
+    if (NULL == pPrimTs) {
+      if (extTsMatchCount > 1) {
+        return checkExtPrimaryTsColumnCount(pCxt, pRealTable, extTsMatchCount);
+      }
+      // No time axis: reject window queries and any direct reference to the primary
+      // timestamp pseudo-columns instead of substituting an unrelated column.
+      if (isSelectStmt(pCxt->pCurrStmt) && NULL != ((SSelectStmt*)pCxt->pCurrStmt)->pWindow) {
+        return generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_NOT_ALLOWED_WIN_QUERY);
+      }
+      if (NULL != pRealTable->pExtTableNode) {
+        return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_EXT_NO_TS_PRIMARY_KEY,
+                                       "External table '%s' has no timestamp primary key column",
+                                       pRealTable->table.tableName);
+      }
+      return generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_INTERNAL_PK);
+    }
+    setColumnInfoBySchema((SRealTableNode*)pTable, pPrimTs, -1, pCol, NULL);
     pCol->isPrimTs = true;
     *pFound = true;
     return TSDB_CODE_SUCCESS;
@@ -6339,7 +6445,15 @@ static int32_t rewriteCountStar(STranslateContext* pCxt, SFunctionNode* pCount) 
   }
 
   if (NULL != pTable && QUERY_NODE_REAL_TABLE == nodeType(pTable)) {
-    setColumnInfoBySchema((SRealTableNode*)pTable, findPrimaryTsSchema(((SRealTableNode*)pTable)->pMeta), -1, pCol, NULL);
+    // COUNT(*) counts rows, not non-NULL values of an arbitrary column.
+    // Only use the primary timestamp optimization when one unambiguous
+    // primary timestamp column exists; otherwise keep COUNT(*) as COUNT(1).
+    const SSchema* pPrimTs = findRealTablePrimaryTsSchema((SRealTableNode*)pTable, NULL);
+    if (NULL == pPrimTs) {
+      PAR_ERR_JRET(rewriteCountStarAsCount1(pCxt, pCount));
+      return code;
+    }
+    setColumnInfoBySchema((SRealTableNode*)pTable, pPrimTs, -1, pCol, NULL);
   } else if (NULL != pTable && QUERY_NODE_VIRTUAL_TABLE == nodeType(pTable)) {
     setVtbColumnInfoBySchema((SVirtualTableNode*)pTable, ((SVirtualTableNode*)pTable)->pMeta->schema, -1, NULL, pCol);
     pCol->isPrimTs = true;
@@ -6406,10 +6520,18 @@ static int32_t rewriteCountNotNullValue(STranslateContext* pCxt, SFunctionNode* 
   int32_t      code = TSDB_CODE_SUCCESS;
 
   PAR_ERR_JRET(findTable(pCxt, NULL, &pTable));
+  const SSchema* pPrimTs = NULL;
+  if (QUERY_NODE_REAL_TABLE == nodeType(pTable)) {
+    pPrimTs = findRealTablePrimaryTsSchema((SRealTableNode*)pTable, NULL);
+    if (NULL == pPrimTs) {
+      // No unambiguous primary timestamp column: keep COUNT(1) as a row count.
+      return TSDB_CODE_SUCCESS;
+    }
+  }
   PAR_ERR_JRET(nodesMakeNode(QUERY_NODE_COLUMN, (SNode**)&pCol));
   freeCol = true;
   if (QUERY_NODE_REAL_TABLE == nodeType(pTable)) {
-    setColumnInfoBySchema((SRealTableNode*)pTable, findPrimaryTsSchema(((SRealTableNode*)pTable)->pMeta), -1, pCol, NULL);
+    setColumnInfoBySchema((SRealTableNode*)pTable, pPrimTs, -1, pCol, NULL);
   } else if (QUERY_NODE_VIRTUAL_TABLE == nodeType(pTable)) {
     setVtbColumnInfoBySchema((SVirtualTableNode*)pTable, ((SVirtualTableNode*)pTable)->pMeta->schema, -1, NULL, pCol);
     pCol->isPrimTs = true;
@@ -6452,6 +6574,15 @@ static int32_t rewriteCountTbname(STranslateContext* pCxt, SFunctionNode* pCount
 
   PAR_ERR_JRET(findTable(pCxt, pTableAlias, &pTable));
 
+  const SSchema* pPrimTs = NULL;
+  if (QUERY_NODE_REAL_TABLE == nodeType(pTable)) {
+    pPrimTs = findRealTablePrimaryTsSchema((SRealTableNode*)pTable, NULL);
+    if (NULL == pPrimTs) {
+      // No unambiguous primary timestamp column: leave count(tbname) unchanged.
+      return TSDB_CODE_SUCCESS;
+    }
+  }
+
   PAR_ERR_JRET(nodesMakeNode(QUERY_NODE_COLUMN, (SNode**)&pCol));
   freeCol = true;
 
@@ -6459,7 +6590,7 @@ static int32_t rewriteCountTbname(STranslateContext* pCxt, SFunctionNode* pCount
     setVtbColumnInfoBySchema((SVirtualTableNode*)pTable, ((SVirtualTableNode*)pTable)->pMeta->schema, -1, NULL, pCol);
     pCol->isPrimTs = true;
   } else {
-    setColumnInfoBySchema((SRealTableNode*)pTable, findPrimaryTsSchema(((SRealTableNode*)pTable)->pMeta), -1, pCol, NULL);
+    setColumnInfoBySchema((SRealTableNode*)pTable, pPrimTs, -1, pCol, NULL);
   }
 
   NODES_DESTORY_LIST(pCount->pParameterList);
@@ -10928,7 +11059,16 @@ static bool isMissingLocalVtableSource(int32_t code) {
   return code == TSDB_CODE_PAR_TABLE_NOT_EXIST || code == TSDB_CODE_MND_DB_NOT_EXIST;
 }
 
-static int32_t setVSuperTableRefScanVgroupList(STranslateContext* pCxt, SName* pName, SRealTableNode* pRefScanTable) {
+static bool streamSourceSamePrecision(STranslateContext* pCxt, const SVirtualTableNode* table, const char* db) {
+  if (strcmp(table->table.dbName, db) == 0) return true;
+  SDbCfgInfo cfg = {0};
+  bool same = getDBCfg(pCxt, db, &cfg) == TSDB_CODE_SUCCESS && cfg.precision == table->table.precision;
+  tFreeSDbCfgRsp(&cfg);
+  return same;
+}
+
+static int32_t setVSuperTableRefScanVgroupList(STranslateContext* pCxt, SName* pName, SRealTableNode* pRefScanTable,
+                                              SVirtualTableNode* pVTable) {
   int32_t    code = TSDB_CODE_SUCCESS;
   int32_t    lino = 0;
   SArray*    vgroupList = NULL;
@@ -10954,6 +11094,7 @@ static int32_t setVSuperTableRefScanVgroupList(STranslateContext* pCxt, SName* p
 
   // set async to false since other db's info won't be collect during collectMetaKey
   pCxt->pParseCxt->async = false;
+  bool samePrecision = inStreamCalcClause(pCxt);
   // travel all vnodes' response
   for (int32_t i = 0; i < taosArrayGetSize(pVStbRefs); i++) {
     SVStbRefDbsRsp* pRsp = taosArrayGet(pVStbRefs, i);
@@ -10968,6 +11109,7 @@ static int32_t setVSuperTableRefScanVgroupList(STranslateContext* pCxt, SName* p
       if (!tSimpleHashGet(dbNameHash, pDb, strlen(pDb))) {
         PAR_ERR_JRET(tSimpleHashPut(dbNameHash, pDb, strlen(pDb), NULL, 0));
         PAR_ERR_JRET(tNameSetDbName(&dbName, pName->acctId, pDb, strlen(pDb)));
+        samePrecision = samePrecision && streamSourceSamePrecision(pCxt, pVTable, pDb);
         code = getDBVgInfoImpl(pCxt, &dbName, &tmpVgroupList);
         if (pCxt->streamTimeAlignInput && code == TSDB_CODE_MND_DB_NOT_EXIST) {
           code = TSDB_CODE_SUCCESS;
@@ -10981,6 +11123,7 @@ static int32_t setVSuperTableRefScanVgroupList(STranslateContext* pCxt, SName* p
     }
   }
 
+  pVTable->sameRefPrecision = samePrecision && tSimpleHashGetSize(dbNameHash) > 0;
   taosMemoryFreeClear(pRefScanTable->pVgroupList);
   PAR_ERR_JRET(toVgroupsInfo(vgroupList, &pRefScanTable->pVgroupList));
 
@@ -11347,8 +11490,9 @@ typedef struct SJoinTimeInput {
 } SJoinTimeInput;
 
 static void setJoinInputFromMeta(SJoinTimeInput* pInput,
-                                 struct STableMeta* pMeta) {
-  pInput->pSchema = findPrimaryTsSchema(pMeta);
+                                 const SSchema* pPrimaryTs,
+                                 const STableMeta* pMeta) {
+  pInput->pSchema = pPrimaryTs;
   pInput->precision = pMeta->tableInfo.precision;
 }
 
@@ -11518,19 +11662,38 @@ static int32_t resolveJoinTimeInput(STranslateContext* pCxt, SNode* pTable,
           &pCxt->msgBuf, TSDB_CODE_PAR_NOT_SUPPORT_JOIN,
           "Unsupported ASOF/WINDOW join table type");
     }
-    setJoinInputFromMeta(pInput, pReal->pMeta);
+    int32_t        extTsMatchCount = 0;
+    const SSchema* pPrimaryTs = findRealTablePrimaryTsSchema(pReal, &extTsMatchCount);
+    setJoinInputFromMeta(pInput, pPrimaryTs, pReal->pMeta);
     if (NULL != pInput->pExplicitExpr) {
       pInput->precision =
           ((SExprNode*)pInput->pExplicitExpr)->resType.precision;
+      return TSDB_CODE_SUCCESS;
+    }
+    int32_t extErr = checkExtPrimaryTsColumnCount(pCxt, pReal, extTsMatchCount);
+    if (TSDB_CODE_SUCCESS != extErr) {
+      return extErr;
+    }
+    if (NULL == pInput->pSchema) {
+      return generateSyntaxErrMsgExt(
+          &pCxt->msgBuf, TSDB_CODE_PAR_INVALID_TIMELINE_QUERY,
+          "Join requires a TIMESTAMP input");
     }
     return TSDB_CODE_SUCCESS;
   }
 
   if (QUERY_NODE_VIRTUAL_TABLE == nodeType(pTable)) {
-    setJoinInputFromMeta(pInput, ((SVirtualTableNode*)pTable)->pMeta);
+    SVirtualTableNode* pVirtual = (SVirtualTableNode*)pTable;
+    setJoinInputFromMeta(pInput, findPrimaryTsSchema(pVirtual->pMeta), pVirtual->pMeta);
     if (NULL != pInput->pExplicitExpr) {
       pInput->precision =
           ((SExprNode*)pInput->pExplicitExpr)->resType.precision;
+      return TSDB_CODE_SUCCESS;
+    }
+    if (NULL == pInput->pSchema) {
+      return generateSyntaxErrMsgExt(
+          &pCxt->msgBuf, TSDB_CODE_PAR_INVALID_TIMELINE_QUERY,
+          "Join requires a TIMESTAMP input");
     }
     return TSDB_CODE_SUCCESS;
   }
@@ -11592,6 +11755,11 @@ static int32_t setJoinTimeColumn(const SJoinTimeInput* pInput,
 
   SColumnNode* pCol = (SColumnNode*)*ppColumn;
   if (QUERY_NODE_REAL_TABLE == nodeType(pInput->pTable)) {
+    if (NULL == pInput->pSchema) {
+      nodesDestroyNode((SNode*)*ppColumn);
+      *ppColumn = NULL;
+      return TSDB_CODE_PAR_INVALID_TIMELINE_QUERY;
+    }
     SRealTableNode* pReal = (SRealTableNode*)pInput->pTable;
     setColumnInfoBySchema(pReal, pInput->pSchema, -1, pCol, NULL);
     pCol->isPrimTs = true;
@@ -11599,6 +11767,11 @@ static int32_t setJoinTimeColumn(const SJoinTimeInput* pInput,
   }
 
   if (QUERY_NODE_VIRTUAL_TABLE == nodeType(pInput->pTable)) {
+    if (NULL == pInput->pSchema) {
+      nodesDestroyNode((SNode*)*ppColumn);
+      *ppColumn = NULL;
+      return TSDB_CODE_PAR_INVALID_TIMELINE_QUERY;
+    }
     SVirtualTableNode* pVirtual = (SVirtualTableNode*)pInput->pTable;
     setVtbColumnInfoBySchema(pVirtual, pInput->pSchema, -1, NULL, pCol);
     pCol->isPrimTs = true;
@@ -12433,7 +12606,7 @@ static int32_t translateVirtualSuperTable(STranslateContext* pCxt, SNode** pTabl
 
   PAR_ERR_JRET(getTargetMeta(pCxt, pName, &(pVTable->pMeta), true));
   PAR_ERR_JRET(setVSuperTableVgroupList(pCxt, pName, pVTable));
-  PAR_ERR_JRET(setVSuperTableRefScanVgroupList(pCxt, pName, pRealTable));
+  PAR_ERR_JRET(setVSuperTableRefScanVgroupList(pCxt, pName, pRealTable, pVTable));
 
   // Synthesize tagRef for super table from catalog-collected tag ref info
   if (pVTable->pMeta->tagRef == NULL || pVTable->pMeta->numOfTagRefs == 0) {
@@ -12824,10 +12997,12 @@ static int32_t translateVirtualNormalChildTableInStream(STranslateContext* pCxt,
   tmpVgroupList = taosArrayInit(1, sizeof(SVgroupInfo));
   QUERY_CHECK_NULL(tmpVgroupList, code, lino, _return, terrno);
 
+  pVTable->sameRefPrecision = pMeta->numOfColRefs > 0;
   pCxt->pParseCxt->async = false;
   for (int32_t i = 0; i < pMeta->numOfColRefs; i++) {
     if (pMeta->colRef[i].hasRef) {
       if (pMeta->colRef[i].refSourceName[0] != '\0') {
+        pVTable->sameRefPrecision = false;
         continue;  // external ref: stream path does not support external references
       }
       SVgroupInfo refVgInfo = {0};
@@ -12849,6 +13024,8 @@ static int32_t translateVirtualNormalChildTableInStream(STranslateContext* pCxt,
       }
       PAR_ERR_JRET(code);
       if (taosHashGet(pTableVgHash, &refVgInfo.vgId, sizeof(refVgInfo.vgId)) == NULL) {
+        pVTable->sameRefPrecision =
+            pVTable->sameRefPrecision && streamSourceSamePrecision(pCxt, pVTable, refName.dbname);
         PAR_ERR_JRET(taosHashPut(pTableVgHash, &refVgInfo.vgId, sizeof(refVgInfo.vgId), NULL, 0));
         void* px = taosArrayPush(tmpVgroupList, &refVgInfo);
         QUERY_CHECK_NULL(px, code, lino, _return, terrno);
@@ -31937,7 +32114,18 @@ static int32_t createStreamReqBuildTriggerSelect(STranslateContext* pCxt, SRealT
     // select only exists to build the trigger scan plan. Fall back to the primary timestamp
     // column: it always exists and, unlike tbname, is a real column so it does not trip
     // checkExtTableTbnameUsage.
-    const SSchema* pPrimTs = findPrimaryTsSchema(pTriggerTableMeta);
+    int32_t        extTsMatchCount = 0;
+    const SSchema* pPrimTs = (NULL != pTriggerTable->pExtTableNode)
+                                 ? findRealTablePrimaryTsSchema(pTriggerTable, &extTsMatchCount)
+                                 : findPrimaryTsSchema(pTriggerTableMeta);
+    if (NULL != pTriggerTable->pExtTableNode && extTsMatchCount > 1) {
+      PAR_ERR_JRET(checkExtPrimaryTsColumnCount(pCxt, pTriggerTable, extTsMatchCount));
+    }
+    if (NULL == pPrimTs) {
+      PAR_ERR_JRET(generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_EXT_TS_COLUMN_MISSING,
+                                           "External trigger table '%s' has no primary timestamp column",
+                                           pTriggerTable->table.tableName));
+    }
     PAR_ERR_JRET(createProjectCol(pPrimTs->name, &pTsCol));
     code = nodesListMakeStrictAppend(&((SSelectStmt*)*pTriggerSelect)->pProjectionList, pTsCol);
     pTsCol = NULL;
@@ -37110,8 +37298,8 @@ static int32_t buildTriggerWindowForCreateStream(SNode* pInt, SNode** pOutput) {
   int32_t              code = TSDB_CODE_SUCCESS;
 
   PAR_ERR_JRET(nodesMakeNode(QUERY_NODE_INTERVAL_WINDOW, (SNode**)&pInterval));
+  // TSMA uses the interval as its implicit slide, including calendar windows.
   PAR_ERR_JRET(nodesCloneNode(pInt, &pInterval->pInterval));
-  PAR_ERR_JRET(nodesCloneNode(pInt, &pInterval->pSliding));
   PAR_ERR_JRET(nodesMakeNode(QUERY_NODE_COLUMN, (SNode**)&pInterval->pCol));
 
   ((SColumnNode*)pInterval->pCol)->colId = PRIMARYKEY_TIMESTAMP_COL_ID;

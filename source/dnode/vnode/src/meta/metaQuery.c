@@ -991,16 +991,53 @@ int32_t metaTbCursorNext(SMTbCursor *pTbCur, ETableType jumpTableType) {
 
     tDecoderClear(&pTbCur->mr.coder);
 
-    // Cheap header-only pre-filter: skip tables whose type the caller does not
-    // want before paying the full decode. Only the vc_cols scan
-    // (sysTableScanUserVcCols) sets typeMask; it stays 0 elsewhere. The peek
-    // loads the record into the reusable reader buffer, so a wanted type is
-    // then full-decoded in place without a second B-tree lookup.
+    // Classify the entry from uid.idx alone, before touching table.db. The rule
+    // matches the startup accounting in metaOpen.c: a nonzero suid equal to the
+    // uid is a super table, suid == 0 is a normal table, and any other suid is a
+    // child (TSMA entries store uid == suid == indexUid, so they land in the
+    // super class and are excluded there or by the exact typeMask after the peek).
+    // A whole excluded class can be skipped without paying the table.db read.
+    SUidIdxVal *pUidIdx = (SUidIdxVal *)pTbCur->pVal;
+    tb_uid_t    uid = *(tb_uid_t *)pTbCur->pKey;
+    if (pTbCur->hasSuidFilter) {
+      bool isChild = (pUidIdx->suid != 0 && pUidIdx->suid != uid);
+      if (!isChild || pUidIdx->suid != pTbCur->suidFilter) {
+        continue;
+      }
+    } else if (pTbCur->typeMask != 0) {
+      int32_t classMask;
+      if (pUidIdx->suid != 0 && pUidIdx->suid == uid) {
+        classMask = (1 << TSDB_SUPER_TABLE);
+      } else if (pUidIdx->suid == 0) {
+        // Types without an explicit suid rule in metaBuildEntryInfo default to
+        // suid == 0, so they share the normal class and must stay in this mask
+        // or an early skip could drop a wanted type.
+        classMask = (1 << TSDB_NORMAL_TABLE) | (1 << TSDB_VIRTUAL_NORMAL_TABLE) | (1 << TSDB_TEMP_TABLE) |
+                    (1 << TSDB_SYSTEM_TABLE) | (1 << TSDB_VIEW_TABLE);
+      } else {
+        classMask = (1 << TSDB_CHILD_TABLE) | (1 << TSDB_VIRTUAL_CHILD_TABLE) | (1 << TSDB_TSMA_TABLE);
+      }
+      if ((pTbCur->typeMask & classMask) == 0) {
+        continue;
+      }
+    }
+
+    // Caller veto for child tables, decided from uid.idx alone. Avoids reading
+    // table.db for children whose parent schema cannot satisfy the query (e.g.
+    // a column/tag name that the super table does not define).
+    if (pTbCur->entryFilter != NULL && pUidIdx->suid != 0 && pUidIdx->suid != uid &&
+        pTbCur->entryFilter(pTbCur->entryFilterArg, uid, pUidIdx->suid)) {
+      continue;
+    }
+
+    // Cheap header-only pre-filter: reject unwanted exact types and
+    // jumpTableType before paying the full decode. The peek loads the record
+    // into the reusable reader buffer, so a wanted type is then full-decoded in
+    // place without a second B-tree lookup.
+    ETableType peekType = TSDB_TABLE_MAX;
+    ret = metaPeekTableEntryType(&pTbCur->mr, pUidIdx->version, uid, &peekType);
+    if (ret) return ret;
     if (pTbCur->typeMask != 0) {
-      ETableType peekType = TSDB_TABLE_MAX;
-      ret = metaPeekTableEntryType(&pTbCur->mr, ((SUidIdxVal *)pTbCur->pVal)[0].version, *(tb_uid_t *)pTbCur->pKey,
-                                   &peekType);
-      if (ret) return ret;
       if (peekType <= 0 || peekType >= TSDB_TABLE_MAX) {
         metaError("vgId:%d, invalid table type:%d while applying cursor type mask", TD_VID(pMeta->pVnode),
                   peekType);
@@ -1013,17 +1050,17 @@ int32_t metaTbCursorNext(SMTbCursor *pTbCur, ETableType jumpTableType) {
         pTbCur->mr.szBuf = 0;
         continue;
       }
-      // Wanted type: full-decode the record already loaded by the peek.
-      ret = metaDecodeLoadedTableEntry(&pTbCur->mr);
-      if (ret) return ret;
-    } else {
-      ret = metaGetTableEntryByVersion(&pTbCur->mr, ((SUidIdxVal *)pTbCur->pVal)[0].version, *(tb_uid_t *)pTbCur->pKey);
-      if (ret) return ret;
     }
-
-    if (pTbCur->mr.me.type == jumpTableType) {
+    if (jumpTableType != TSDB_TABLE_MAX && peekType == jumpTableType) {
+      tdbFree(pTbCur->mr.pBuf);
+      pTbCur->mr.pBuf = NULL;
+      pTbCur->mr.szBuf = 0;
       continue;
     }
+
+    // Wanted type: full-decode the record already loaded by the peek.
+    ret = metaDecodeLoadedTableEntry(&pTbCur->mr);
+    if (ret) return ret;
 
     // batch meta txn: all visibility filtering is gated on a single fast-path check.
     // metaHasPendingTxnEntries() returns false in the common case (no active txns),
@@ -3131,13 +3168,20 @@ int32_t metaGetInfo(SMeta *pMeta, int64_t uid, SMetaInfo *pInfo, SMetaReader *pR
     metaULock(pReader->pMeta);
     // metaReaderReleaseLock(pReader);
   }
-  // upsert the cache
-  metaWLock(pMeta);
-  int32_t ret = metaCacheUpsert(pMeta, pInfo);
-  if (ret != 0) {
-    metaError("vgId:%d, failed to upsert cache, uid:%" PRId64, TD_VID(pMeta->pVnode), uid);
+  // Refill the cache opportunistically: never block the read path on the write
+  // lock. If another writer holds it, skip this refill; the write path or a
+  // later reader that misses the cache will fill it in.
+  int32_t savedTerrno = terrno;
+  if (taosThreadRwlockTryWrlock(&pMeta->lock) == 0) {
+    int32_t ret = metaCacheUpsert(pMeta, pInfo);
+    if (ret != 0) {
+      metaError("vgId:%d, failed to upsert cache, uid:%" PRId64, TD_VID(pMeta->pVnode), uid);
+    }
+    metaULock(pMeta);
+  } else {
+    // A contended try-lock is a normal skip, not an error for this read.
+    terrno = savedTerrno;
   }
-  metaULock(pMeta);
 
   if (lock) {
     metaRLock(pReader->pMeta);
@@ -3184,16 +3228,22 @@ int32_t metaGetStbStats(void *pVnode, int64_t uid, int64_t *numOfTables, int32_t
   }
 
   int64_t ctbNum = 0;
-  int32_t colNum = 0;
+  int32_t colNum = 2;
   int64_t keep = 0;
   int8_t  flag = 0;
 
   code = vnodeGetCtbNum(pVnode, uid, &ctbNum);
   if (TSDB_CODE_SUCCESS == code) {
-    code = vnodeGetStbColumnNum(pVnode, uid, &colNum);
-  }
-  if (TSDB_CODE_SUCCESS == code) {
-    code = vnodeGetStbInfo(pVnode, uid, &keep, &flag);
+    // One decode of the super table entry covers column count, keep and flags.
+    // Defaults on a failed read match the old per-helper fallbacks.
+    SMetaReader mr = {0};
+    metaReaderDoInit(&mr, pVnodeObj->pMeta, META_READER_NOLOCK, 0);
+    if (metaReaderGetTableEntryByUid(&mr, uid) == TSDB_CODE_SUCCESS) {
+      colNum = mr.me.stbEntry.schemaRow.nCols;
+      keep = mr.me.stbEntry.keep;
+      flag = mr.me.flags;
+    }
+    metaReaderClear(&mr);
   }
   if (TSDB_CODE_SUCCESS != code) {
     metaULock(pVnodeObj->pMeta);

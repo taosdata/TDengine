@@ -2303,6 +2303,10 @@ void filterFreeInfo(SFilterInfo *info) {
   }
 }
 
+bool filterIsScalarMode(const SFilterInfo *info) {
+  return info != NULL && info->scalarMode;
+}
+
 int32_t filterHandleValueExtInfo(SFilterUnit *unit, char extInfo) {
   if (extInfo == 0) {
     fltError("filterHandleValueExtInfo get invalid extInfo : %d", extInfo);

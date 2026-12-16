@@ -1549,10 +1549,16 @@ static int32_t mndRetrieveConns(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBl
  * @param rowsToPack at most rows to pack
  * @return rows packed
  */
+// Positions of the expensive columns in querySchema.
+#define MND_PERF_QUERIES_SUB_STATUS_COL_IDX 12
+#define MND_PERF_QUERIES_SQL_COL_IDX        13
+
 static int32_t packQueriesIntoBlock(SShowObj *pShow, SConnObj *pConn, SSDataBlock *pBlock, uint32_t offset,
                                     uint32_t rowsToPack) {
   int32_t cols = 0;
   int32_t code = 0;
+  bool    needSubStatus = mndShowColRequested(pShow, MND_PERF_QUERIES_SUB_STATUS_COL_IDX);
+  bool    needSql = mndShowColRequested(pShow, MND_PERF_QUERIES_SQL_COL_IDX);
   taosRLockLatch(&pConn->queryLock);
   int32_t numOfQueries = taosArrayGetSize(pConn->pQueries);
   if (NULL == pConn->pQueries || numOfQueries <= offset) {
@@ -1680,44 +1686,52 @@ static int32_t packQueriesIntoBlock(SShowObj *pShow, SConnObj *pConn, SSDataBloc
     // header. The formatter encodes every task whose actual encoded size fits
     // and never splits an entry; a task list that cannot fit is reported
     // instead of being silently truncated.
-    const int32_t maxPayload = TSDB_MAX_FIELD_LEN - (int32_t)VARSTR_HEADER_SIZE;
-    char         *subStatus = taosMemoryCalloc(1, TSDB_MAX_FIELD_LEN);
-    if (NULL == subStatus) {
-      mError("failed to alloc sub status buffer since %s", tstrerror(terrno));
-      taosRUnLockLatch(&pConn->queryLock);
-      return terrno;
-    }
+    pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+    if (needSubStatus) {
+      const int32_t maxPayload = TSDB_MAX_FIELD_LEN - (int32_t)VARSTR_HEADER_SIZE;
+      char         *subStatus = taosMemoryCalloc(1, TSDB_MAX_FIELD_LEN);
+      if (NULL == subStatus) {
+        mError("failed to alloc sub status buffer since %s", tstrerror(terrno));
+        taosRUnLockLatch(&pConn->queryLock);
+        return terrno;
+      }
 
-    int32_t built = 0;
-    int32_t len = tFormatQuerySubStatus(pQuery->subDesc, pQuery->subPlanNum, pQuery->stime,
-                                        subStatus + VARSTR_HEADER_SIZE, maxPayload, &built);
-    if (len < 0) {
-      mError("failed to format sub status for query %" PRIu64 " since %s", pQuery->queryId, tstrerror(len));
+      int32_t built = 0;
+      int32_t len = tFormatQuerySubStatus(pQuery->subDesc, pQuery->subPlanNum, pQuery->stime,
+                                          subStatus + VARSTR_HEADER_SIZE, maxPayload, &built);
+      if (len < 0) {
+        mError("failed to format sub status for query %" PRIu64 " since %s", pQuery->queryId, tstrerror(len));
+        taosMemoryFree(subStatus);
+        taosRUnLockLatch(&pConn->queryLock);
+        return len;
+      }
+      if (built < pQuery->subPlanNum) {
+        mError("sub status omitted %d of %d sub tasks", pQuery->subPlanNum - built, pQuery->subPlanNum);
+      }
+      varDataLen(subStatus) = (VarDataLenT)len;
+      code = colDataSetVal(pColInfo, curRowIndex, subStatus, (varDataLen(subStatus) == 0) ? true : false);
       taosMemoryFree(subStatus);
-      taosRUnLockLatch(&pConn->queryLock);
-      return len;
-    }
-    if (built < pQuery->subPlanNum) {
-      mError("sub status omitted %d of %d sub tasks", pQuery->subPlanNum - built, pQuery->subPlanNum);
-    }
-    varDataLen(subStatus) = (VarDataLenT)len;
-    pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    code = colDataSetVal(pColInfo, curRowIndex, subStatus, (varDataLen(subStatus) == 0) ? true : false);
-    taosMemoryFree(subStatus);
-    if (code != 0) {
-      mError("failed to set sub status since %s", tstrerror(code));
-      taosRUnLockLatch(&pConn->queryLock);
-      return code;
+      if (code != 0) {
+        mError("failed to set sub status since %s", tstrerror(code));
+        taosRUnLockLatch(&pConn->queryLock);
+        return code;
+      }
+    } else {
+      colDataSetNULL(pColInfo, curRowIndex);
     }
 
-    char sql[TSDB_SHOW_SQL_LEN + VARSTR_HEADER_SIZE] = {0};
-    STR_TO_VARSTR(sql, pQuery->sql);
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    code = colDataSetVal(pColInfo, curRowIndex, (const char *)sql, false);
-    if (code != 0) {
-      mError("failed to set sql since %s", tstrerror(code));
-      taosRUnLockLatch(&pConn->queryLock);
-      return code;
+    if (needSql) {
+      char sql[TSDB_SHOW_SQL_LEN + VARSTR_HEADER_SIZE] = {0};
+      STR_TO_VARSTR(sql, pQuery->sql);
+      code = colDataSetVal(pColInfo, curRowIndex, (const char *)sql, false);
+      if (code != 0) {
+        mError("failed to set sql since %s", tstrerror(code));
+        taosRUnLockLatch(&pConn->queryLock);
+        return code;
+      }
+    } else {
+      colDataSetNULL(pColInfo, curRowIndex);
     }
 
     char userApp[TSDB_APP_NAME_LEN + VARSTR_HEADER_SIZE];
