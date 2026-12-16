@@ -17,10 +17,12 @@
 
 #include "gtest/gtest.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <initializer_list>
 #include <memory>
+#include <vector>
 
 #include "alignstage.h"
 #include "functionMgt.h"
@@ -55,6 +57,15 @@ extern "C" int32_t virtualScanTestMergeStableRows(SSortHandle *sort, int32_t out
                                                   SArray *refGroups, bool switchChild);
 extern "C" int32_t virtualScanTestReleaseSourceAtLimit(SOperatorInfo *pSource, SSDataBlock *pOutput,
                                                        bool *pReachedEof);
+extern "C" int32_t virtualScanTestResolveSourceSlot(bool pruned, int32_t index, int32_t carriedSlot);
+extern "C" bool virtualScanTestColumnCompatible(int8_t dstType, int32_t dstBytes, int32_t dstPrecision,
+                                                int32_t dstScale, int8_t srcType, int32_t srcBytes,
+                                                int32_t srcPrecision, int32_t srcScale);
+extern "C" int32_t virtualScanTestMergeColumn(int32_t blockId, int32_t columnIndex, int32_t carriedSlot,
+                                              int8_t sourceType, int32_t sourceBytes, int32_t value, int32_t destCount,
+                                              const int8_t *destTypes, int32_t mapCount, const int32_t *mapKeys,
+                                              const int32_t *mapTargetOffsets, const int32_t *mapTargetCounts,
+                                              const int32_t *mapTargets, int32_t *outValues, int32_t *outMismatches);
 
 namespace {
 
@@ -814,4 +825,155 @@ TEST(TimeAlignBoundaryStage, SeedsCarryValuesWithoutPublishingBoundaryRows) {
       EXPECT_EQ(nullptr, ready);
     }
   }
+}
+
+TEST(VtbScanSourceSlotTest, PrunedScanUsesCarriedSlotRegardlessOfOutputWidth) {
+  // Full-layout schedules keep position == vtable slot id whatever the column
+  // metadata says (the carried slot is not consulted at all).
+  EXPECT_EQ(3, virtualScanTestResolveSourceSlot(false, 3, 42));
+  EXPECT_EQ(3, virtualScanTestResolveSourceSlot(false, 3, -1));
+  // A pruned scan trusts any positive carried slot. It is a vtable slot id
+  // (a dataSlotMap key), so it may be larger than the number of output
+  // columns when the projection is sparse.
+  EXPECT_EQ(3, virtualScanTestResolveSourceSlot(true, 1, 3));
+  EXPECT_EQ(500, virtualScanTestResolveSourceSlot(true, 1, 500));
+  EXPECT_EQ(0, virtualScanTestResolveSourceSlot(true, 0, 9));
+  // Non-positive carriers mean "no slot information": use the source
+  // position. Type/identity are decided by the dataSlotMap target.
+  EXPECT_EQ(1, virtualScanTestResolveSourceSlot(true, 1, 0));
+  EXPECT_EQ(1, virtualScanTestResolveSourceSlot(true, 1, -2));
+}
+
+TEST(VtbScanSourceSlotTest, CompatibleCheckUsesTypeAwareWidthRules) {
+  // Variable-length source columns carry the source table's defined width
+  // while the destination uses the vtable width; a mismatch must not drop the
+  // whole column.
+  EXPECT_TRUE(virtualScanTestColumnCompatible(TSDB_DATA_TYPE_VARCHAR, 1024, 0, 0, TSDB_DATA_TYPE_VARCHAR, 64, 0, 0));
+  EXPECT_TRUE(virtualScanTestColumnCompatible(TSDB_DATA_TYPE_VARCHAR, 64, 0, 0, TSDB_DATA_TYPE_VARCHAR, 1024, 0, 0));
+  EXPECT_TRUE(virtualScanTestColumnCompatible(TSDB_DATA_TYPE_NCHAR, 1024, 0, 0, TSDB_DATA_TYPE_NCHAR, 64, 0, 0));
+
+  // Fixed-length widths still have to match.
+  EXPECT_FALSE(virtualScanTestColumnCompatible(TSDB_DATA_TYPE_INT, 8, 0, 0, TSDB_DATA_TYPE_INT, 4, 0, 0));
+
+  // Decimals compare precision/scale even when type and bytes agree.
+  EXPECT_TRUE(virtualScanTestColumnCompatible(TSDB_DATA_TYPE_DECIMAL64, 8, 18, 2, TSDB_DATA_TYPE_DECIMAL64, 8, 18, 2));
+  EXPECT_FALSE(virtualScanTestColumnCompatible(TSDB_DATA_TYPE_DECIMAL64, 8, 18, 2, TSDB_DATA_TYPE_DECIMAL64, 8, 18, 3));
+  EXPECT_FALSE(virtualScanTestColumnCompatible(TSDB_DATA_TYPE_DECIMAL64, 8, 18, 2, TSDB_DATA_TYPE_DECIMAL64, 8, 10, 2));
+
+  // The 128-bit DECIMAL variant follows the same precision/scale rule.
+  EXPECT_TRUE(virtualScanTestColumnCompatible(TSDB_DATA_TYPE_DECIMAL, 16, 38, 4, TSDB_DATA_TYPE_DECIMAL, 16, 38, 4));
+  EXPECT_FALSE(virtualScanTestColumnCompatible(TSDB_DATA_TYPE_DECIMAL, 16, 38, 4, TSDB_DATA_TYPE_DECIMAL, 16, 38, 5));
+  EXPECT_FALSE(virtualScanTestColumnCompatible(TSDB_DATA_TYPE_DECIMAL, 16, 38, 4, TSDB_DATA_TYPE_DECIMAL, 16, 20, 4));
+
+  // Different element types are never compatible.
+  EXPECT_FALSE(virtualScanTestColumnCompatible(TSDB_DATA_TYPE_INT, 4, 0, 0, TSDB_DATA_TYPE_DOUBLE, 8, 0, 0));
+}
+
+namespace {
+// Runs one source column through the real dataSlotMap path with a single map
+// entry spec (key -> target offsets) and reports destination values.
+int32_t mergeOneColumn(int32_t blockId, int32_t columnIndex, int32_t carriedSlot, int8_t sourceType,
+                       int32_t sourceBytes, int32_t value, int32_t destCount, const int8_t *destTypes,
+                       std::initializer_list<int32_t> keys, std::initializer_list<int32_t> counts,
+                       std::initializer_list<int32_t> targets, int32_t *out, int32_t *mismatches) {
+  std::vector<int32_t> keyVec(keys);
+  std::vector<int32_t> countVec(counts);
+  std::vector<int32_t> targetVec(targets);
+  std::vector<int32_t> offsets(keyVec.size(), 0);
+  for (size_t i = 1; i < offsets.size(); ++i) offsets[i] = offsets[i - 1] + countVec[i - 1];
+  return virtualScanTestMergeColumn(blockId, columnIndex, carriedSlot, sourceType, sourceBytes, value, destCount,
+                                    destTypes, (int32_t)keyVec.size(), keyVec.data(), offsets.data(),
+                                    countVec.data(), targetVec.data(), out, mismatches);
+}
+}  // namespace
+
+TEST(VtbScanSourceSlotTest, PrunedMergeUsesRealDataSlotMapTargets) {
+  const int8_t types[6] = {TSDB_DATA_TYPE_TIMESTAMP, TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_INT,
+                           TSDB_DATA_TYPE_INT,       TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_INT};
+  int32_t      out[6] = {0};
+  int32_t      mismatches = 0;
+
+  // The carried slot is a dataSlotMap key (3) whose real destination is index
+  // 1, not index 3: the value must land in the mapped target only.
+  ASSERT_EQ(0, mergeOneColumn(7, 1, 3, TSDB_DATA_TYPE_INT, 4, 42, 6, types, {3}, {1}, {1}, out, &mismatches));
+  EXPECT_EQ(42, out[1]);
+  EXPECT_EQ(0, out[0]);
+  EXPECT_EQ(0, out[2]);
+  EXPECT_EQ(0, out[3]);
+  EXPECT_EQ(0, mismatches);
+
+  // Same-type column whose key maps to a farther target still follows the map.
+  std::fill(out, out + 6, 0);
+  ASSERT_EQ(0, mergeOneColumn(7, 1, 5, TSDB_DATA_TYPE_INT, 4, 7, 6, types, {5}, {1}, {2}, out, &mismatches));
+  EXPECT_EQ(7, out[2]);
+  EXPECT_EQ(0, out[1]);
+
+  // One key with several compatible targets dispatches the value to each.
+  std::fill(out, out + 6, 0);
+  ASSERT_EQ(0, mergeOneColumn(7, 1, 2, TSDB_DATA_TYPE_INT, 4, 9, 6, types, {2}, {2}, {1, 3}, out, &mismatches));
+  EXPECT_EQ(0, out[0]);
+  EXPECT_EQ(9, out[1]);
+  EXPECT_EQ(0, out[2]);
+  EXPECT_EQ(9, out[3]);
+}
+
+TEST(VtbScanSourceSlotTest, PrunedMergeDropsMismatchedTargetsAndFallsBack) {
+  const int8_t types[6] = {TSDB_DATA_TYPE_TIMESTAMP, TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_DOUBLE,
+                           TSDB_DATA_TYPE_INT,       TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_INT};
+  int32_t      out[6] = {0};
+  int32_t      mismatches = 0;
+
+  // Type mismatch: the map target is DOUBLE while the source is INT. The value
+  // is dropped and counted instead of being written into the wrong column.
+  ASSERT_EQ(0, mergeOneColumn(7, 1, 2, TSDB_DATA_TYPE_INT, 4, 42, 6, types, {2}, {1}, {2}, out, &mismatches));
+  for (int32_t i = 0; i < 6; ++i) EXPECT_EQ(0, out[i]) << i;
+  EXPECT_EQ(1, mismatches);
+
+  // Carried key 3 maps to target 2 (DOUBLE) while the source is INT; the
+  // carried slot's own destination 3 (INT) must stay untouched as well. This
+  // is the case that distinguishes "validate the real target" from the old
+  // "validate pOut[lookupSlot]" defect.
+  std::fill(out, out + 6, 0);
+  mismatches = 0;
+  ASSERT_EQ(0, mergeOneColumn(7, 1, 3, TSDB_DATA_TYPE_INT, 4, 42, 6, types, {3}, {1}, {2}, out, &mismatches));
+  for (int32_t i = 0; i < 6; ++i) EXPECT_EQ(0, out[i]) << i;
+  EXPECT_EQ(1, mismatches);
+
+  // Width mismatch for the same type is also refused.
+  mismatches = 0;
+  const int8_t intOnly[6] = {TSDB_DATA_TYPE_TIMESTAMP, TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_INT,
+                             TSDB_DATA_TYPE_INT,       TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_INT};
+  ASSERT_EQ(0, mergeOneColumn(7, 1, 2, TSDB_DATA_TYPE_INT, 8, 42, 6, intOnly, {2}, {1}, {1}, out, &mismatches));
+  for (int32_t i = 0; i < 6; ++i) EXPECT_EQ(0, out[i]) << i;
+  EXPECT_EQ(1, mismatches);
+
+  // Map miss for a valid carried slot is authoritative: there is no
+  // positional fallback (that could overwrite a same-type column), so the
+  // value is dropped and the caller sees NOT_FOUND.
+  mismatches = 0;
+  std::fill(out, out + 6, 0);
+  ASSERT_EQ(TSDB_CODE_NOT_FOUND,
+            mergeOneColumn(7, 1, 4, TSDB_DATA_TYPE_INT, 4, 42, 6, intOnly, {1}, {1}, {3}, out, &mismatches));
+  for (int32_t i = 0; i < 6; ++i) EXPECT_EQ(0, out[i]) << i;
+  EXPECT_EQ(0, mismatches);
+
+  // Sparse projection: the carried vtable slot id (500) is larger than the
+  // number of output columns (3); the map lookup must still use it.
+  const int8_t sparse[3] = {TSDB_DATA_TYPE_TIMESTAMP, TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_INT};
+  int32_t      sparseOut[3] = {0};
+  mismatches = 0;
+  ASSERT_EQ(0, mergeOneColumn(7, 1, 500, TSDB_DATA_TYPE_INT, 4, 42, 3, sparse, {500}, {1}, {2}, sparseOut,
+                              &mismatches));
+  EXPECT_EQ(0, sparseOut[0]);
+  EXPECT_EQ(0, sparseOut[1]);
+  EXPECT_EQ(42, sparseOut[2]);
+  EXPECT_EQ(0, mismatches);
+
+  // No mapping for either the carried slot or the position: the caller is
+  // told, nothing is written.
+  std::fill(out, out + 6, 0);
+  mismatches = 0;
+  ASSERT_EQ(TSDB_CODE_NOT_FOUND,
+            mergeOneColumn(7, 1, 4, TSDB_DATA_TYPE_INT, 4, 42, 6, intOnly, {5}, {1}, {0}, out, &mismatches));
+  for (int32_t i = 0; i < 6; ++i) EXPECT_EQ(0, out[i]) << i;
 }

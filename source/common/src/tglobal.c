@@ -621,6 +621,13 @@ int32_t tsStreamBatchRequestWaitMs = 5000;     // ms, default 5s
 int32_t tsStreamNotifyWorkerNum = 4;           // async notify worker threads per snode
 int32_t tsStreamNotifyBatchIntervalMs = 5;       // ms, coalesce window before worker drains a queue
 int32_t tsStreamNotifyParamPoolSize = 10 * 1024;  // KB, default 10MB async notify pending-item obj pool
+// 0: stream calc/trigger vtable scans keep the full virtual-table column layout;
+// 1 (default): scan only the columns the plan references plus ts.
+// This is a CREATE STREAM-time switch evaluated by the client library that
+// builds and persists the plan: an already-created stream keeps its layout and
+// must be recreated to change it. Registered as CFG_DYN_NONE: ALTER DNODE/LOCAL
+// are rejected; only the startup config or TAOS_STREAM_VTABLE_SCAN_PRUNE works.
+int32_t tsStreamVtableScanPrune = 1;
 
 bool    tsShowFullCreateTableColumn = 0;  // 0: show full create table, 1: show only table name and db name
 
@@ -1038,6 +1045,8 @@ static int32_t taosAddSystemCfg(SConfig *pCfg) {
                   CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddBool(pCfg, "enableCoreFile", tsEnableCoreFile, CFG_SCOPE_BOTH, CFG_DYN_BOTH_LAZY,
                                CFG_CATEGORY_GLOBAL, CFG_PRIV_SYSTEM));
+  TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamVtableScanPrune", tsStreamVtableScanPrune, 0, 1, CFG_SCOPE_BOTH,
+                                CFG_DYN_NONE, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddFloat(pCfg, "numOfCores", tsNumOfCores, 1, 100000, CFG_SCOPE_BOTH, CFG_DYN_BOTH_LAZY,
                                 CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
 
@@ -2104,6 +2113,12 @@ static int32_t taosSetSystemCfg(SConfig *pCfg) {
   TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "enableCoreFile");
   tsEnableCoreFile = pItem->bval;
   taosSetCoreDump(tsEnableCoreFile);
+
+  // Read by both the client (CREATE STREAM plans are built in the client
+  // library) and the server. This is a startup configuration / environment
+  // switch (CFG_DYN_NONE); ALTER does not change it at runtime.
+  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "streamVtableScanPrune");
+  tsStreamVtableScanPrune = pItem->i32;
 
   // todo
   tsVersion = 30000000;

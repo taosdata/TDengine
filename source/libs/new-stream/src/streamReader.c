@@ -153,9 +153,11 @@ void stReaderRecordFetchResult(SStreamTriggerReaderCalcInfo* pCalc, bool hasNext
   pCalc->readerHasPendingOutput = hasNext;
 }
 
-#define STREAM_READER_PERIOD_LOG_BUFFER_SIZE 2048
-// Six int64 values, one int32, the longest status, eight uint64 values, two rates, ten optional values, and a bool.
-#define STREAM_READER_PERIOD_LOG_VALUE_BYTES (6 * 21 + 11 + 10 + 8 * 20 + 2 * 32 + 10 * 32 + 5)
+#define STREAM_READER_PERIOD_LOG_BUFFER_SIZE 2560
+// Six int64 values, one int32, the longest status, eight uint64 values, two rates, fifteen optional values, and a bool.
+// Note: reader_vtb_cache_bytes_estimate includes the vtable hash-table memory
+// already reported by reader_shallow_memory_bytes_estimate; the two must not be added.
+#define STREAM_READER_PERIOD_LOG_VALUE_BYTES (6 * 21 + 11 + 10 + 8 * 20 + 2 * 32 + 15 * 32 + 5)
 #define STREAM_READER_PERIOD_LOG_FORMAT                                                                              \
   "record=task_period stream_id=%" PRId64 " task_id=%" PRId64 " serious_id=%" PRId64                                 \
   " node_id=%d task_type=reader status=%s stats_start_at=%" PRId64 " uptime_ms=%" PRId64 " stats_window_ms=%" PRId64 \
@@ -165,7 +167,9 @@ void stReaderRecordFetchResult(SStreamTriggerReaderCalcInfo* pCalc, bool hasNext
   " scan_duration_samples=%" PRIu64                                                                                  \
   " scan_duration_avg_ms=%s scan_duration_max_ms=%s scan_duration_lifetime_max_ms=%s"                                \
   " scan_duration_lifetime_max_at=%s last_returned_wal_ver=%s last_success_at=%s"                                    \
-  " active_scan_contexts=%s table_count=%s cache_entries=%s reader_shallow_memory_bytes_estimate=%s stats_overflow=%s"
+  " active_scan_contexts=%s table_count=%s cache_entries=%s reader_shallow_memory_bytes_estimate=%s"                \
+  " reader_plan_string_bytes=%s reader_plan_bytes_estimate=%s reader_ast_node_count=%s reader_scan_cols=%s"         \
+  " reader_vtb_cache_bytes_estimate=%s stats_overflow=%s"
 
 enum {
   STREAM_READER_PERIOD_LOG_BUFFER_CHECK =
@@ -254,17 +258,180 @@ bool stReaderTaskGetShallowMemoryEstimate(const SStreamReaderTask *pTask, int64_
     if (!stReaderAddBlockMemory(&total, blocks[i])) return false;
   }
   if (pInfo->vtbCache != NULL) {
-    if (!stReaderAddMemoryBytes(&total, sizeof(*pInfo->vtbCache)) ||
-        !stReaderAddArrayMemory(&total, pInfo->vtbCache->reqColCids) ||
-        !stReaderAddArrayMemory(&total, pInfo->vtbCache->reqTagCids) ||
-        !stReaderAddArrayMemory(&total, pInfo->vtbCache->uidSlice) ||
-        !stReaderAddMemoryBytes(&total, tSimpleHashGetMemSize(pInfo->vtbCache->uid2Result)) ||
-        !stReaderAddMemoryBytes(&total, taosHashGetMemSize(pInfo->vtbCache->dbVgInfo))) {
-      return false;
-    }
+    // The cache commit path replaces/frees these arrays and hashes under the
+    // cache write latch, so the accounting must hold the shared latch too.
+    // dbVgInfo is a borrowed hash written by the fetch path without the cache
+    // latch; it is excluded here (the deep estimate does the same) instead of
+    // reading its size concurrently.
+    SStreamVTableInfoCache *pCache = pInfo->vtbCache;
+    bool                    cacheCounted = stReaderAddMemoryBytes(&total, sizeof(*pCache));
+    taosRLockLatch(&pCache->lock);
+    cacheCounted = cacheCounted && stReaderAddArrayMemory(&total, pCache->reqColCids) &&
+                   stReaderAddArrayMemory(&total, pCache->reqTagCids) &&
+                   stReaderAddArrayMemory(&total, pCache->uidSlice) &&
+                   stReaderAddMemoryBytes(&total, tSimpleHashGetMemSize(pCache->uid2Result));
+    taosRUnLockLatch(&pCache->lock);
+    if (!cacheCounted) return false;
   }
   *pBytes = total;
   return true;
+}
+
+// Refresh the deep vtable-cache estimate at most this often. Reader pulls can
+// happen per input row for COUNT_WINDOW(1) streams, so rescanning a wide cache
+// on every pull would defeat the low-overhead goal.
+#define STREAM_READER_VTB_BYTES_SAMPLE_INTERVAL_US (60 * 1000000LL)
+
+bool stReaderTaskGetVtbCacheMemoryEstimate(const SStreamReaderTask *pTask, int64_t *pBytes) {
+  if (pTask == NULL || pTask->info == NULL || pBytes == NULL || pTask->triggerReader != 1 ||
+      (pTask->task.flags & STREAM_FLAG_REF_EXT_SOURCE) != 0) {
+    return false;
+  }
+
+  SStreamTriggerReaderInfo *pInfo = (SStreamTriggerReaderInfo *)pTask->info;
+  SStreamVTableInfoCache   *pCache = pInfo->vtbCache;
+  if (pCache == NULL) return false;
+
+  int64_t nowUs = streamTaskGetMonotonicUs();
+  // Hot path: the pull response calls this on every fetch. The sampler stores
+  // the estimate before the timestamp, so a timestamp from the current window
+  // means a complete estimate is visible. No lock is taken here.
+  int64_t sampledAtUs = atomic_load_64(&pCache->bytesSampledAtUs);
+  if (sampledAtUs != 0 && nowUs >= sampledAtUs &&
+      nowUs - sampledAtUs < STREAM_READER_VTB_BYTES_SAMPLE_INTERVAL_US) {
+    *pBytes = atomic_load_64(&pCache->bytesEstimate);
+    return true;
+  }
+
+  // The shallow estimate adds only hash-table level memory (bucket arrays and
+  // node headers). The resolved column/tag maps inside uid2Result dominate for
+  // wide (500+ column) vstables. Results are owned by the hash without a
+  // refcount, so they cannot be snapshotted and walked after dropping the
+  // latch (a writer frees them); walk them under the shared latch instead,
+  // which only conflicts with cache commits and runs at most once per
+  // interval. dbVgInfo is a borrowed hash written by the fetch path without
+  // this latch, so it is deliberately excluded from the estimate.
+  int64_t total = 0;
+  bool    ok = true;
+  taosRLockLatch(&pCache->lock);
+  ok = stReaderAddArrayMemory(&total, pCache->reqColCids) &&
+       stReaderAddArrayMemory(&total, pCache->reqTagCids) &&
+       stReaderAddArrayMemory(&total, pCache->uidSlice) &&
+       stReaderAddMemoryBytes(&total, tSimpleHashGetMemSize(pCache->uid2Result));
+  void   *iter = NULL;
+  int32_t slot = 0;
+  while (ok && (iter = tSimpleHashIterate(pCache->uid2Result, iter, &slot)) != NULL) {
+    SVTableResolveResult **ppRes = (SVTableResolveResult **)iter;
+    SVTableResolveResult  *pRes = ppRes != NULL ? *ppRes : NULL;
+    if (pRes == NULL) continue;
+    ok = stReaderAddMemoryBytes(&total, sizeof(*pRes)) &&
+         stReaderAddMemoryBytes(&total, pRes->groupTableName != NULL ? (int64_t)strlen(pRes->groupTableName) + 1 : 0);
+    if (!ok) break;
+    if (pRes->colMap != NULL) {
+      ok = stReaderAddMemoryBytes(&total, tSimpleHashGetMemSize(pRes->colMap));
+      void   *colIter = NULL;
+      int32_t colSlot = 0;
+      while (ok && (colIter = tSimpleHashIterate(pRes->colMap, colIter, &colSlot)) != NULL) {
+        SColResolveItem **ppItem = (SColResolveItem **)colIter;
+        SColResolveItem  *pItem = ppItem != NULL ? *ppItem : NULL;
+        if (pItem == NULL) continue;
+        ok = stReaderAddMemoryBytes(&total, sizeof(*pItem)) &&
+             stReaderAddMemoryBytes(&total, pItem->tagCondLen > 0 ? (int64_t)pItem->tagCondLen : 0);
+      }
+      if (!ok) break;
+    }
+    if (pRes->tagMap != NULL) {
+      ok = stReaderAddMemoryBytes(&total, tSimpleHashGetMemSize(pRes->tagMap));
+      void   *tagIter = NULL;
+      int32_t tagSlot = 0;
+      while (ok && (tagIter = tSimpleHashIterate(pRes->tagMap, tagIter, &tagSlot)) != NULL) {
+        STagValue **ppTag = (STagValue **)tagIter;
+        STagValue  *pTag = ppTag != NULL ? *ppTag : NULL;
+        if (pTag == NULL) continue;
+        ok = stReaderAddMemoryBytes(&total, sizeof(*pTag)) &&
+             stReaderAddMemoryBytes(&total, pTag->nLen > 0 ? (int64_t)pTag->nLen : 0);
+      }
+      if (!ok) break;
+    }
+  }
+  taosRUnLockLatch(&pCache->lock);
+  if (!ok) return false;
+
+  // Publish the estimate before the sample timestamp so the unlocked reader
+  // above never observes a new timestamp with a stale value. atomic_load/store_64
+  // are sequentially consistent on Linux (__ATOMIC_SEQ_CST in osAtomic.c); on
+  // Windows they are plain aligned 64-bit accesses, where a reordered pair can
+  // only yield a stale diagnostic byte count, never an unsafe read.
+  atomic_store_64(&pCache->bytesEstimate, total);
+  atomic_store_64(&pCache->bytesSampledAtUs, nowUs);
+
+  *pBytes = total;
+  return true;
+}
+
+// Average in-memory bytes attributed to one serialized SNode when estimating a
+// cloned AST. SPhysiNode headers are ~80 bytes; column/target/function nodes add
+// name and value payloads, so 192 is a deliberately conservative per-node figure.
+#define STREAM_READER_AST_NODE_BYTES_EST 192
+
+int64_t stReaderCountPlanJsonNodes(const char *pPlanJson) {
+  if (pPlanJson == NULL) return 0;
+
+  // nodeToJson() writes the node type under the "NodeType" key for every SNode,
+  // including expression nodes and list elements, so counting that key counts
+  // the nodes a decoded plan allocates. A string value that merely spells
+  // NodeType is not followed by ':', so it is not miscounted.
+  static const char kNodeTypeKey[] = "\"NodeType\"";
+  int64_t           count = 0;
+  const char       *p = pPlanJson;
+  while ((p = strstr(p, kNodeTypeKey)) != NULL) {
+    const char *q = p + sizeof(kNodeTypeKey) - 1;
+    while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') ++q;
+    if (*q == ':') ++count;
+    p = q;
+  }
+  return count;
+}
+
+int64_t stReaderEstimateAstBytes(int64_t jsonBytes, int64_t nodeCount) {
+  if (nodeCount <= 0 || jsonBytes < 0) return 0;
+  if (nodeCount > INT64_MAX / STREAM_READER_AST_NODE_BYTES_EST) return INT64_MAX;
+  int64_t nodeBytes = nodeCount * (int64_t)STREAM_READER_AST_NODE_BYTES_EST;
+  // In-memory nodes add struct/list overhead on top of the string payload that
+  // the serialized JSON already accounts for. This is an attribution estimate,
+  // not an allocator reading.
+  if (jsonBytes > INT64_MAX - nodeBytes) return INT64_MAX;
+  return nodeBytes + jsonBytes;
+}
+
+int64_t stReaderPlanScanCols(const SSubplan *pAst) {
+  if (pAst == NULL || pAst->pNode == NULL) return 0;
+  ENodeType type = nodeType((SNode *)pAst->pNode);
+  if (type != QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN && type != QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN) return 0;
+  const STableScanPhysiNode *pScan = (const STableScanPhysiNode *)pAst->pNode;
+  return (int64_t)LIST_LENGTH(pScan->scan.pScanCols);
+}
+
+static void stReaderPlanFootprintAddEx(SStreamReaderPlanFootprint *pTotal, const SSubplan *pAst,
+                                       const char *pPlanJson, bool retainPlanString) {
+  if (pTotal == NULL) return;
+
+  int64_t jsonBytes = pPlanJson != NULL ? (int64_t)strlen(pPlanJson) + 1 : 0;
+  if (retainPlanString && jsonBytes > 0 &&
+      !stReaderAddMemoryBytes(&pTotal->planStringBytes, (size_t)jsonBytes)) {
+    pTotal->planStringBytes = INT64_MAX;
+  }
+  int64_t nodes = stReaderCountPlanJsonNodes(pPlanJson);
+  // The AST estimate covers the parsed node clones; the JSON string is only
+  // part of the reader's memory when the reader actually retains it.
+  int64_t bytes = stReaderEstimateAstBytes(retainPlanString ? jsonBytes : 0, nodes);
+  if (!stReaderAddMemoryBytes(&pTotal->astNodeCount, (size_t)nodes)) pTotal->astNodeCount = INT64_MAX;
+  if (!stReaderAddMemoryBytes(&pTotal->astBytesEstimate, (size_t)bytes)) pTotal->astBytesEstimate = INT64_MAX;
+  if (!stReaderAddMemoryBytes(&pTotal->scanCols, (size_t)stReaderPlanScanCols(pAst))) pTotal->scanCols = INT64_MAX;
+}
+
+void stReaderPlanFootprintAdd(SStreamReaderPlanFootprint *pTotal, const SSubplan *pAst, const char *pPlanJson) {
+  stReaderPlanFootprintAddEx(pTotal, pAst, pPlanJson, true);
 }
 
 static int32_t stReaderFormatOptionalI64(char* pBuffer, int32_t bufferSize, bool valid, int64_t value) {
@@ -296,6 +463,13 @@ int32_t stReaderTaskLogStats(SStreamTask* pTask, const SStreamTaskPeriodSnapshot
   char                              tableCount[32] = {0};
   char                              cacheEntries[32] = {0};
   char                              shallowMemoryBytesEstimate[32] = {0};
+  char                              planStringBytes[32] = {0};
+  char                              planBytesEstimate[32] = {0};
+  char                              astNodeCount[32] = {0};
+  char                              scanCols[32] = {0};
+  char                              vtbCacheBytesEstimate[32] = {0};
+  const bool                        planValid = (pGauges->validMask & STREAM_READER_GAUGE_PLAN_FOOTPRINT) != 0;
+  const bool                        vtbValid = (pGauges->validMask & STREAM_READER_GAUGE_VTB_CACHE) != 0;
 
   int32_t code = stReaderFormatOptionalMs(
       scanAvgMs, sizeof(scanAvgMs), pPeriod->scanDuration.samples > 0,
@@ -335,6 +509,18 @@ int32_t stReaderTaskLogStats(SStreamTask* pTask, const SStreamTaskPeriodSnapshot
       stReaderFormatOptionalI64(cacheEntries, sizeof(cacheEntries),
                                 (pGauges->validMask & STREAM_READER_GAUGE_CACHE_ENTRIES) != 0, pGauges->cacheEntries);
   if (code != TSDB_CODE_SUCCESS) return code;
+  code = stReaderFormatOptionalI64(planStringBytes, sizeof(planStringBytes), planValid, pGauges->planStringBytes);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  code = stReaderFormatOptionalI64(planBytesEstimate, sizeof(planBytesEstimate), planValid,
+                                   pGauges->planBytesEstimate);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  code = stReaderFormatOptionalI64(astNodeCount, sizeof(astNodeCount), planValid, pGauges->astNodeCount);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  code = stReaderFormatOptionalI64(scanCols, sizeof(scanCols), planValid, pGauges->scanCols);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  code = stReaderFormatOptionalI64(vtbCacheBytesEstimate, sizeof(vtbCacheBytesEstimate), vtbValid,
+                                   pGauges->vtbCacheBytesEstimate);
+  if (code != TSDB_CODE_SUCCESS) return code;
 
   const double rowsPerSec = (double)pPeriod->dataRows * 1000.0 / (double)pSnapshot->statsWindowMs;
   const double blocksPerSec = (double)pPeriod->dataBlocks * 1000.0 / (double)pSnapshot->statsWindowMs;
@@ -348,7 +534,8 @@ int32_t stReaderTaskLogStats(SStreamTask* pTask, const SStreamTaskPeriodSnapshot
                               pPeriod->noContextCount, pPeriod->failureCount, pPeriod->dataRows, pPeriod->dataBlocks,
                               rowsPerSec, blocksPerSec, pPeriod->scanDuration.samples, scanAvgMs, scanMaxMs,
                               scanLifetimeMaxMs, scanLifetimeMaxAt, lastReturnedWalVer, lastSuccessAt, activeScanContexts,
-                              tableCount, cacheEntries, shallowMemoryBytesEstimate, pSnapshot->statsOverflow ? "true" : "false");
+                              tableCount, cacheEntries, shallowMemoryBytesEstimate, planStringBytes, planBytesEstimate,
+                              astNodeCount, scanCols, vtbCacheBytesEstimate, pSnapshot->statsOverflow ? "true" : "false");
   if (len < 0 || len >= sizeof(line)) return TSDB_CODE_OUT_OF_BUFFER;
 
   ST_TASK_DLOG("%s", line);
@@ -2046,6 +2233,8 @@ int32_t streamVTableInfoCacheInit(SStreamVTableInfoCache *pCache) {
   pCache->sliceCursor = 0;
   pCache->lastCheckMs = 0;
   pCache->valid       = false;
+  pCache->bytesEstimate = 0;
+  pCache->bytesSampledAtUs = 0;
   if (!pCache->uid2Result || !pCache->dbVgInfo || !pCache->uidSlice) {
     streamVTableInfoCacheDestroy(pCache);
     return terrno;
@@ -3681,6 +3870,42 @@ int32_t stReaderTaskDeploy(SStreamReaderTask* pTask, const SStreamReaderDeployMs
     nodesDestroyNode(pPlan);
     pPlan = NULL;
   }
+
+  // Static plan footprint: one sample per deploy, never on the fetch path.
+  // External readers keep their own plan representation, so skip them.
+  if (code == 0 && pMsg->pExtSpec == NULL && pTask->pStats != NULL) {
+    SStreamReaderPlanFootprint footprint = {0};
+    int64_t                    scanCols = 0;
+    if (pTask->triggerReader == 1) {
+      SStreamTriggerReaderInfo *pInfo = (SStreamTriggerReaderInfo *)pTask->info;
+      // The trigger reader parses these strings and does not retain them, so
+      // the plan-string gauge (and the AST JSON component) covers only calc readers.
+      stReaderPlanFootprintAddEx(&footprint, pInfo->triggerAst,
+                                 (const char *)pMsg->msg.trigger.triggerScanPlan, false);
+      stReaderPlanFootprintAddEx(&footprint, pInfo->calcAst,
+                                 (const char *)pMsg->msg.trigger.calcCacheScanPlan, false);
+      int64_t triggerCols = stReaderPlanScanCols(pInfo->triggerAst);
+      int64_t calcCols = stReaderPlanScanCols(pInfo->calcAst);
+      scanCols = triggerCols > calcCols ? triggerCols : calcCols;
+    } else {
+      const SArray *pCalcInfos = (const SArray *)pTask->info;
+      for (size_t i = 0; pCalcInfos != NULL && i < pCalcInfos->size; ++i) {
+        const SStreamTriggerReaderCalcInfo *pCalcInfo =
+            *(SStreamTriggerReaderCalcInfo **)TARRAY_GET_ELEM(pCalcInfos, i);
+        if (pCalcInfo != NULL) {
+          stReaderPlanFootprintAdd(&footprint, pCalcInfo->calcAst, pCalcInfo->calcScanPlan);
+          int64_t cols = stReaderPlanScanCols(pCalcInfo->calcAst);
+          if (cols > scanCols) scanCols = cols;
+        }
+      }
+    }
+    // scanCols reports the representative plan width, not the sum over
+    // replicas/tasks; byte and node counts stay cumulative.
+    footprint.scanCols = scanCols;
+    stTaskStatsSetReaderPlanFootprint(pTask->pStats, footprint.planStringBytes, footprint.astBytesEstimate,
+                                      footprint.astNodeCount, footprint.scanCols);
+  }
+
   ST_TASK_DLOG("stReaderTaskDeploy: stream %" PRIx64 " task %" PRIx64 " vgId:%d pTask:%p, info:%p", pTask->task.streamId,
          pTask->task.taskId, pTask->task.nodeId, pTask, pTask->info);
 

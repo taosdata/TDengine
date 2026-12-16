@@ -7500,6 +7500,82 @@ static int32_t pushVirtualTagHaving(SSelectStmt* pSelect) {
   return code;
 }
 
+// Whether a stream calc/trigger scan over a virtual table may be narrowed to
+// the referenced data columns (plus ts). TIME_ALIGN rows are built in schema
+// order, topics and external-source refs stay on the full-layout path, and the
+// switch keeps the old behavior unless explicitly enabled.
+//
+// The switch is evaluated here, i.e. in the client library that builds and
+// persists the CREATE STREAM plan. It is a startup configuration / environment
+// switch (CFG_DYN_NONE), so ALTER does not change it at runtime; an existing
+// stream's persisted plan is not rewritten and must be recreated.
+bool planStreamVtableScanPruneEnabled(bool isCalc, bool isTrigger, bool topicQuery, bool hasAlignCols,
+                                      bool hasExternalRef) {
+  if (tsStreamVtableScanPrune == 0) return false;
+  if (!isCalc && !isTrigger) return false;
+  if (topicQuery || hasAlignCols || hasExternalRef) return false;
+  return true;
+}
+
+static bool virtualTableHasExternalRef(const SVirtualTableNode* pVirtualTable) {
+  SNode* pRef = NULL;
+  FOREACH(pRef, pVirtualTable->refTables) {
+    if (nodeType(pRef) == QUERY_NODE_EXTERNAL_TABLE) return true;
+  }
+  return false;
+}
+
+// Replace the full virtual-table column layout on the dynamic root scan with
+// the columns the virtual scan actually references, keeping the primary
+// timestamp (and therefore scan position 0) intact. Every source still scans
+// its timestamp column, so the cross-source timestamp union is preserved.
+static int32_t pruneStreamVtableRealScanCols(SLogicPlanContext* pCxt, SVirtualTableNode* pVirtualTable,
+                                             SVirtualScanLogicNode* pVtableScan, SLogicNode* pRealTableScan) {
+  PLAN_ERR_RET(addVtbPrimaryTsCol(pCxt, pVirtualTable, &pVtableScan->pScanCols));
+  PLAN_ERR_RET(eliminateDupScanCols(pVtableScan->pScanCols));
+  nodesSortList(&pVtableScan->pScanCols, compareScanColsByColId);
+
+  SNode* pNode = NULL;
+  // Every referenced column must exist in the virtual schema before touching
+  // the real scan list, so a failure leaves the plan unchanged.
+  FOREACH(pNode, pVtableScan->pScanCols) {
+    col_id_t id = ((SColumnNode*)pNode)->colId;
+    if (id == PRIMARYKEY_TIMESTAMP_COL_ID) continue;
+    if (findRealAlignSrcSchema(pVirtualTable->pMeta, id) == NULL) {
+      return TSDB_CODE_PAR_INVALID_COLUMN;
+    }
+  }
+
+  FOREACH(pNode, ((SScanLogicNode*)pRealTableScan)->pScanCols) {
+    if (((SColumnNode*)pNode)->colId != PRIMARYKEY_TIMESTAMP_COL_ID) {
+      ERASE_NODE(((SScanLogicNode*)pRealTableScan)->pScanCols);
+    }
+  }
+
+  FOREACH(pNode, pVtableScan->pScanCols) {
+    col_id_t id = ((SColumnNode*)pNode)->colId;
+    if (id == PRIMARYKEY_TIMESTAMP_COL_ID) continue;
+    const SSchema*    schema = findRealAlignSrcSchema(pVirtualTable->pMeta, id);
+    const SSchemaExt* pExt = pVirtualTable->pMeta->schemaExt != NULL
+                                 ? pVirtualTable->pMeta->schemaExt + (schema - pVirtualTable->pMeta->schema)
+                                 : NULL;
+    PLAN_ERR_RET(scanAddCol(pRealTableScan, NULL, &pVirtualTable->table, schema, pExt, id, NULL, false));
+  }
+
+  // Timestamp first, then schema (colId) order: the static merge identifies
+  // the timestamp by position 0 and maps the rest by column slotId.
+  nodesSortList(&((SScanLogicNode*)pRealTableScan)->pScanCols, compareScanColsByColId);
+  return TSDB_CODE_SUCCESS;
+}
+
+#ifdef BUILD_TEST_SEAM
+int32_t planTestPruneStreamVtableRealScanCols(SPlanContext* plan, SVirtualTableNode* pVirtualTable,
+                                              SVirtualScanLogicNode* pVtableScan, SLogicNode* pRealTableScan) {
+  SLogicPlanContext ctx = {.pPlanCxt = plan};
+  return pruneStreamVtableRealScanCols(&ctx, pVirtualTable, pVtableScan, pRealTableScan);
+}
+#endif
+
 static int32_t createVirtualSuperTableLogicNode(SLogicPlanContext* pCxt, SSelectStmt* pSelect,
                                                 SVirtualTableNode* pVirtualTable, SVirtualScanLogicNode* pVtableScan,
                                                 SLogicNode** pLogicNode) {
@@ -7575,6 +7651,14 @@ static int32_t createVirtualSuperTableLogicNode(SLogicPlanContext* pCxt, SSelect
   bool streamLayout = inStreamTriggerClause(pCxt->pPlanCxt) || pCxt->pPlanCxt->topicQuery;
   bool alignedCalc = pVirtualTable->pAlignCols && inStreamCalcClause(pCxt->pPlanCxt);
   bool alignAllCols = pVirtualTable->pAlignCols && streamLayout;
+  bool pruneStreamDataScan =
+      planStreamVtableScanPruneEnabled(inStreamCalcClause(pCxt->pPlanCxt), inStreamTriggerClause(pCxt->pPlanCxt),
+                                       pCxt->pPlanCxt->topicQuery, pVirtualTable->pAlignCols != NULL,
+                                       virtualTableHasExternalRef(pVirtualTable));
+  planDebug("vtb stream scan decision: cfg=%d calc=%d trigger=%d topic=%d align=%d extRef=%d prune=%d",
+            tsStreamVtableScanPrune, inStreamCalcClause(pCxt->pPlanCxt), inStreamTriggerClause(pCxt->pPlanCxt),
+            pCxt->pPlanCxt->topicQuery, pVirtualTable->pAlignCols != NULL,
+            virtualTableHasExternalRef(pVirtualTable), (int)pruneStreamDataScan);
   if ((pVirtualTable->pAlignCols && !streamLayout) || pCxt->pInheritedPrunedCols) {
     // Dynamic column maps address slots in this same compact, sorted prefix.
     SScanLogicNode* real = (SScanLogicNode*)pRealTableScan;
@@ -7641,17 +7725,33 @@ static int32_t createVirtualSuperTableLogicNode(SLogicPlanContext* pCxt, SSelect
     ((SScanLogicNode*)pRealTableScan)->node.pTargets = NULL;
     // Keep scanAllCols unchanged for the align case: the merge must materialize the
     // source columns into the block (alignAllCols only widens the scan column lists).
+    // For a pruned stream scan it stays as computed too: a column-less calc
+    // (e.g. count(*)) carries only ts, and DynQueryCtrl relies on scanAllCols
+    // to enumerate every vcol ref so each source still contributes its
+    // timestamp rowset. The reader plan itself is already ts-only, so no data
+    // columns are read. Clearing the flag here was measured to drop the source
+    // rows (count(*) windows returned 0 instead of the virtual row count), so
+    // it must stay set.
     pVtableScan->scanAllCols = scanAllCols;
+    pVtableScan->prunedDataScan = pruneStreamDataScan;
     // Enumerate every referenced source to preserve the union of timestamps,
     // while ordinary tag-only queries read just the primary timestamp.
     // Time alignment, streams and topics retain their full column layout.
-    if (alignAllCols || inStreamCalcClause(pCxt->pPlanCxt) || inStreamTriggerClause(pCxt->pPlanCxt) ||
-        pCxt->pPlanCxt->topicQuery) {
+    // Streams still need it because the static vtable merge maps source block
+    // positions to vtable slots positionally (doGetVtableMergedBlockData), and
+    // TIME_ALIGN rows are built in schema order. When streamVtableScanPrune is
+    // enabled the child scan keeps only the referenced columns plus ts and the
+    // executor switches to slotId-based mapping; see the stream vtable scan
+    // pruning design note.
+    if (alignAllCols || pCxt->pPlanCxt->topicQuery ||
+        ((inStreamCalcClause(pCxt->pPlanCxt) || inStreamTriggerClause(pCxt->pPlanCxt)) && !pruneStreamDataScan)) {
       for (int32_t i = 1; i < pVirtualTable->pMeta->tableInfo.numOfColumns; ++i) {
         const SSchemaExt* pExt = pVirtualTable->pMeta->schemaExt != NULL ? pVirtualTable->pMeta->schemaExt + i : NULL;
         PLAN_ERR_JRET(scanAddCol(pRealTableScan, NULL, &pVirtualTable->table, &pVirtualTable->pMeta->schema[i],
                                  pExt, pVirtualTable->pMeta->schema[i].colId, NULL, false));
       }
+    } else if (pruneStreamDataScan) {
+      PLAN_ERR_JRET(pruneStreamVtableRealScanCols(pCxt, pVirtualTable, pVtableScan, pRealTableScan));
     }
     if (alignAllCols) {
       // scanAddCol appends the missing data columns after the referenced ones; restore

@@ -86,6 +86,12 @@ typedef struct SStreamVTableInfoCache {
   SArray     *uidSlice;       // SArray<int64_t>: snapshot of uids to scan
   int32_t     sliceCursor;
   bool        valid;
+  // Throttled deep byte estimate of the resolved payloads, refreshed at most
+  // once per sampling interval so reader pulls do not rescan wide caches.
+  // Published atomically (estimate before timestamp); the hot read path takes
+  // no lock. See stReaderTaskGetVtbCacheMemoryEstimate.
+  int64_t     bytesEstimate;
+  int64_t     bytesSampledAtUs;
 } SStreamVTableInfoCache;
 
 int32_t streamVTableInfoCacheInit   (SStreamVTableInfoCache *pCache);
@@ -351,6 +357,32 @@ size_t  stDiscardUnusedBufferPages(void* ptr, size_t size);
 bool    stDiscardUnusedBufferPagesEx(void* ptr, size_t size, size_t* pResidentBytes);
 
 bool    stReaderTaskGetShallowMemoryEstimate(const SStreamReaderTask *pTask, int64_t *pBytes);
+// Deep byte estimate of the per-reader vtable column-ref cache (uid2Result
+// colMap/tagMap payloads plus the hash-table level memory already reported by
+// the shallow estimate). Do NOT add this gauge to the shallow estimate: the
+// vtable hash-table memory is counted in both. Returns false when the task has
+// no vtable cache.
+bool    stReaderTaskGetVtbCacheMemoryEstimate(const SStreamReaderTask *pTask, int64_t *pBytes);
+
+// Static plan footprint of a stream reader, sampled once at deploy time so the
+// period log can attribute the duplicated calcScanPlan string, the cloned AST
+// and the scanned column count that the shallow estimate deliberately omits.
+typedef struct SStreamReaderPlanFootprint {
+  int64_t planStringBytes;    // exact: strlen(calcScanPlan) + 1
+  int64_t astNodeCount;       // number of serialized SNode objects in the plan
+  int64_t astBytesEstimate;   // estimated in-memory bytes of the cloned AST
+  int64_t scanCols;           // data columns in the plan's table scan
+} SStreamReaderPlanFootprint;
+
+// Count serialized SNode objects in a plan JSON string (keys named "NodeType").
+int64_t stReaderCountPlanJsonNodes(const char *pPlanJson);
+// Estimate the in-memory bytes of a cloned AST from its JSON payload size plus
+// a per-node struct overhead.
+int64_t stReaderEstimateAstBytes(int64_t jsonBytes, int64_t nodeCount);
+// Data columns enumerated by the table scan at the root of a decoded calc plan.
+int64_t stReaderPlanScanCols(const SSubplan *pAst);
+// Accumulate one plan's footprint into pTotal (both inputs may be NULL/empty).
+void    stReaderPlanFootprintAdd(SStreamReaderPlanFootprint *pTotal, const SSubplan *pAst, const char *pPlanJson);
 
 typedef struct SStreamReaderFetchState {
   bool     enabled;

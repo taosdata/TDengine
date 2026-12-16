@@ -292,6 +292,9 @@ typedef struct SJoinLogicNode {
 typedef struct SVirtualScanLogicNode {
   SLogicNode    node;
   bool          scanAllCols;
+  // Stream calc/trigger scan narrowed to the referenced data columns (plus ts).
+  // The physical merge must map source columns by their slotId, not position.
+  bool          prunedDataScan;
   SNodeList*    pScanCols;
   SNodeList*    pScanPseudoCols;
   // TIME_ALIGN output columns: SColumnNode entries with colId = source column id,
@@ -855,6 +858,9 @@ typedef struct SVirtualScanPhysiNode {
   SNodeList*     pGroupTags;
   bool           groupSort;
   bool           scanAllCols;
+  // The child scan materializes only referenced columns (plus ts), so source
+  // block column positions no longer equal vtable slot ids.
+  bool           prunedDataScan;
   SNodeList*     pTargets;
   SNodeList*     pTags;
   SNode*         pSubtable;
