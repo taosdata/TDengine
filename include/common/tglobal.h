@@ -446,6 +446,11 @@ extern int32_t tsStreamBatchRequestWaitMs;
 extern int32_t tsStreamNotifyWorkerNum;        // number of async notify worker threads per snode
 extern int32_t tsStreamNotifyBatchIntervalMs;  // max wait before flushing a notify batch (ms)
 extern int32_t tsStreamNotifyParamPoolSize;   // KB, total SStreamNotifyPendingItem obj pool size (all streams)
+// 1 (default): prune stream vtable scans to referenced columns + ts; 0: full layout. Read at
+// CREATE STREAM plan time by the client library; existing streams keep their
+// persisted plan until recreated. Startup config / environment switch only
+// (CFG_DYN_NONE); ALTER does not change it at runtime.
+extern int32_t tsStreamVtableScanPrune;
 extern bool    tsCompareAsStrInGreatest;
 extern bool    tsIgnoreNullInGreatest;
 extern bool    tsShowFullCreateTableColumn;  // 0: show create table, and not include column compress info

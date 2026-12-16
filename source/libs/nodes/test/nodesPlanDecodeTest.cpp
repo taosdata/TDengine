@@ -567,3 +567,100 @@ TEST(PlanDecodeTest, ThetaJoinSortKeysSurviveJsonTlvAndClone) {
   NodePtr tlvOwner(pFromTlv, nodesDestroyNode);
   verify(pFromTlv, false);
 }
+
+TEST(NodesVirtualScanPlanTest, PrunedDataScanFlagRoundTripsAndDefaultsOff) {
+  SNode* raw = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_VIRTUAL_TABLE_SCAN, &raw));
+  ASSERT_NE(nullptr, raw);
+  NodePtr source(raw, nodesDestroyNode);
+  reinterpret_cast<SVirtualScanPhysiNode*>(raw)->prunedDataScan = true;
+
+  const std::string json = saveJson(raw);
+  EXPECT_NE(std::string::npos, json.find("\"prunedDataScan\":true"));
+  size_t pos = json.find("\"prunedDataScan\":");
+  ASSERT_NE(std::string::npos, pos);
+
+  SNode* decodedRaw = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesStringToNode(json.c_str(), &decodedRaw));
+  ASSERT_NE(nullptr, decodedRaw);
+  NodePtr decoded(decodedRaw, nodesDestroyNode);
+  EXPECT_TRUE(reinterpret_cast<SVirtualScanPhysiNode*>(decodedRaw)->prunedDataScan);
+
+  SNode* clonedRaw = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesCloneNode(raw, &clonedRaw));
+  ASSERT_NE(nullptr, clonedRaw);
+  NodePtr cloned(clonedRaw, nodesDestroyNode);
+  EXPECT_TRUE(reinterpret_cast<SVirtualScanPhysiNode*>(clonedRaw)->prunedDataScan);
+
+  // TLV (sub-query templates / scheduler plans) must carry the flag too.
+  char*   pMsg = nullptr;
+  int32_t len = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesNodeToMsg(raw, &pMsg, &len));
+  SNode*  pFromTlv = nullptr;
+  int32_t tlvCode = nodesMsgToNode(pMsg, len, &pFromTlv);
+  taosMemoryFree(pMsg);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tlvCode);
+  NodePtr tlvOwner(pFromTlv, nodesDestroyNode);
+  EXPECT_TRUE(reinterpret_cast<SVirtualScanPhysiNode*>(pFromTlv)->prunedDataScan);
+
+  // A plan serialized before the flag existed keeps the full-layout behavior.
+  SNode* legacyRaw = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_VIRTUAL_TABLE_SCAN, &legacyRaw));
+  ASSERT_NE(nullptr, legacyRaw);
+  NodePtr legacy(legacyRaw, nodesDestroyNode);
+  const std::string legacyJson = saveJson(legacyRaw);
+  EXPECT_EQ(std::string::npos, legacyJson.find("prunedDataScan"));
+
+  SNode* legacyDecodedRaw = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesStringToNode(legacyJson.c_str(), &legacyDecodedRaw));
+  ASSERT_NE(nullptr, legacyDecodedRaw);
+  NodePtr legacyDecoded(legacyDecodedRaw, nodesDestroyNode);
+  EXPECT_FALSE(reinterpret_cast<SVirtualScanPhysiNode*>(legacyDecodedRaw)->prunedDataScan);
+
+  // TLV from an encoder that never writes the field keeps the default too.
+  char*   pLegacyMsg = nullptr;
+  int32_t legacyLen = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesNodeToMsg(legacyRaw, &pLegacyMsg, &legacyLen));
+  SNode*  pLegacyFromTlv = nullptr;
+  int32_t legacyTlvCode = nodesMsgToNode(pLegacyMsg, legacyLen, &pLegacyFromTlv);
+  taosMemoryFree(pLegacyMsg);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, legacyTlvCode);
+  NodePtr legacyTlvOwner(pLegacyFromTlv, nodesDestroyNode);
+  EXPECT_FALSE(reinterpret_cast<SVirtualScanPhysiNode*>(pLegacyFromTlv)->prunedDataScan);
+}
+
+TEST(NodesVirtualScanPlanTest, LogicPrunedDataScanFlagRoundTripsAndDefaultsOff) {
+  SNode* raw = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_LOGIC_PLAN_VIRTUAL_TABLE_SCAN, &raw));
+  ASSERT_NE(nullptr, raw);
+  NodePtr source(raw, nodesDestroyNode);
+  reinterpret_cast<SVirtualScanLogicNode*>(raw)->prunedDataScan = true;
+
+  const std::string json = saveJson(raw);
+  ASSERT_NE(std::string::npos, json.find("\"prunedDataScan\":true"));
+
+  SNode* decodedRaw = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesStringToNode(json.c_str(), &decodedRaw));
+  ASSERT_NE(nullptr, decodedRaw);
+  NodePtr decoded(decodedRaw, nodesDestroyNode);
+  EXPECT_TRUE(reinterpret_cast<SVirtualScanLogicNode*>(decodedRaw)->prunedDataScan);
+
+  SNode* clonedRaw = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesCloneNode(raw, &clonedRaw));
+  ASSERT_NE(nullptr, clonedRaw);
+  NodePtr cloned(clonedRaw, nodesDestroyNode);
+  EXPECT_TRUE(reinterpret_cast<SVirtualScanLogicNode*>(clonedRaw)->prunedDataScan);
+
+  SNode* legacyRaw = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_LOGIC_PLAN_VIRTUAL_TABLE_SCAN, &legacyRaw));
+  ASSERT_NE(nullptr, legacyRaw);
+  NodePtr legacy(legacyRaw, nodesDestroyNode);
+  const std::string legacyJson = saveJson(legacyRaw);
+  EXPECT_EQ(std::string::npos, legacyJson.find("prunedDataScan"));
+
+  SNode* legacyDecodedRaw = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesStringToNode(legacyJson.c_str(), &legacyDecodedRaw));
+  ASSERT_NE(nullptr, legacyDecodedRaw);
+  NodePtr legacyDecoded(legacyDecodedRaw, nodesDestroyNode);
+  EXPECT_FALSE(reinterpret_cast<SVirtualScanLogicNode*>(legacyDecodedRaw)->prunedDataScan);
+}

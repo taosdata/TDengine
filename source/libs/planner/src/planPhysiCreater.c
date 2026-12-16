@@ -5966,6 +5966,7 @@ static int32_t createVirtualTableScanPhysiNodeFinalize(SPhysiPlanContext* pCxt,
   pScanPhysiNode->scan.tableType = pScanLogicNode->tableType;
   memcpy(&pScanPhysiNode->scan.tableName, &pScanLogicNode->tableName, sizeof(SName));
   pScanPhysiNode->scanAllCols = pScanLogicNode->scanAllCols;
+  pScanPhysiNode->prunedDataScan = pScanLogicNode->prunedDataScan;
   // clone the const-ref tag list right after the scalar fields and BEFORE the sibling
   // list clones (pTagRefSources/pLocalTags) that follow -- not before the slot
   // machinery above (createVirtualScanCols/addDataBlockSlots/setConditionsSlotId may

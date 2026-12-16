@@ -42,6 +42,13 @@ typedef enum EStreamReaderGauge {
   STREAM_READER_GAUGE_TABLE_COUNT = 1ULL << 3,
   STREAM_READER_GAUGE_CACHE_ENTRIES = 1ULL << 4,
   STREAM_READER_GAUGE_SHALLOW_MEMORY = 1ULL << 5,
+  // Static per-reader plan footprint, sampled once at deploy: the duplicated
+  // calcScanPlan strings, the estimated cloned AST bytes, serialized node count
+  // and the number of scanned data columns. See createStreamReaderCalcInfo.
+  STREAM_READER_GAUGE_PLAN_FOOTPRINT = 1ULL << 6,
+  // Deep (recursive) byte estimate of the per-reader vtable column-ref cache,
+  // which the shallow estimate only accounts for at hash-table level.
+  STREAM_READER_GAUGE_VTB_CACHE = 1ULL << 7,
 } EStreamReaderGauge;
 
 typedef enum EStreamTriggerEvent {
@@ -93,6 +100,13 @@ typedef struct SStreamReaderGaugeSnapshot {
   int64_t  tableCount;
   int64_t  cacheEntries;
   int64_t  shallowMemoryBytesEstimate;
+  // Plan footprint, valid when STREAM_READER_GAUGE_PLAN_FOOTPRINT is set.
+  int64_t  planStringBytes;     // exact bytes of all calcScanPlan strings owned by the reader
+  int64_t  planBytesEstimate;   // estimated in-memory bytes of the cloned calc ASTs
+  int64_t  astNodeCount;        // serialized node count across those ASTs
+  int64_t  scanCols;            // data columns enumerated by the calc scan plans
+  // Deep vtable column-ref cache bytes, valid when STREAM_READER_GAUGE_VTB_CACHE is set.
+  int64_t  vtbCacheBytesEstimate;
   uint64_t validMask;
 } SStreamReaderGaugeSnapshot;
 
@@ -167,6 +181,9 @@ void    stTaskStatsSetReaderGauges(SStreamTaskStats *pStats, int64_t lastReturne
                                    int64_t activeScanContexts, int64_t tableCount, int64_t cacheEntries,
                                    uint64_t validGaugeMask);
 void    stTaskStatsSetReaderShallowMemoryEstimate(SStreamTaskStats *pStats, int64_t bytes, bool valid);
+void    stTaskStatsSetReaderPlanFootprint(SStreamTaskStats *pStats, int64_t planStringBytes,
+                                          int64_t planBytesEstimate, int64_t astNodeCount, int64_t scanCols);
+void    stTaskStatsSetReaderVtbCacheEstimate(SStreamTaskStats *pStats, int64_t bytes, bool valid);
 void    stTaskStatsRecordTriggerInput(SStreamTaskStats *pStats, uint64_t rows, int64_t nowMonoUs);
 void    stTaskStatsRecordTriggerCheck(SStreamTaskStats *pStats, bool history, uint64_t durationUs, int64_t nowMonoUs,
                                       int64_t nowWallMs);
