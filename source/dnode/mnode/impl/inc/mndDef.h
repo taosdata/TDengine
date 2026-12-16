@@ -1172,6 +1172,9 @@ typedef struct {
   void*          pXnodeBatch;
   bool           colMaskSet;
   uint8_t        colMask[TSDB_RETRIEVE_COL_MASK_BYTES];
+  void*          pShowCache;      // opaque per-show cache owned by a retrieve function
+  void (*freeShowCache)(void*);   // optional destructor for pShowCache
+  bool           pointConsumed;   // a name/id point lookup already returned its object
 } SShowObj;
 
 typedef struct {

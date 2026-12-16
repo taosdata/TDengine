@@ -1988,14 +1988,35 @@ END:
   TAOS_RETURN(code);
 }
 
+// Positions of the expensive columns in subscriptionSchema.
+#define MND_SUB_OFFSET_COL_IDX 6
+#define MND_SUB_ROWS_COL_IDX   7
+
 static int32_t buildResult(SSDataBlock *pBlock, int32_t *numOfRows, int64_t consumerId, const char *user,
-                           const char *fqdn, const char *topic, const char *cgroup, SArray *vgs, SArray *offsetRows) {
+                           const char *fqdn, const char *topic, const char *cgroup, SArray *vgs, SArray *offsetRows,
+                           const SShowObj *pShow) {
   if (pBlock == NULL || numOfRows == NULL || topic == NULL || cgroup == NULL) {
     return TSDB_CODE_INVALID_PARA;
   }
   int32_t code = 0;
   int32_t lino = 0;
   PRINT_LOG_START
+  bool needOffset = mndShowColRequested(pShow, MND_SUB_OFFSET_COL_IDX);
+  bool needRows = mndShowColRequested(pShow, MND_SUB_ROWS_COL_IDX);
+  // Build vgId -> OffsetRows lookup once per subscription instead of scanning
+  // the offsetRows array for every emitted row. Skip it entirely when neither
+  // offset nor rows is projected.
+  SHashObj *offsetHash = NULL;
+  int32_t   offsetNum = offsetRows != NULL ? taosArrayGetSize(offsetRows) : 0;
+  if (offsetNum > 0 && (needOffset || needRows)) {
+    offsetHash = taosHashInit(offsetNum, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT), true, HASH_NO_LOCK);
+    MND_TMQ_NULL_CHECK(offsetHash);
+    for (int32_t i = 0; i < offsetNum; i++) {
+      OffsetRows *tmp = taosArrayGet(offsetRows, i);
+      if (tmp == NULL) continue;
+      MND_TMQ_RETURN_CHECK(taosHashPut(offsetHash, &tmp->vgId, sizeof(tmp->vgId), &tmp, sizeof(tmp)));
+    }
+  }
   int32_t sz = taosArrayGetSize(vgs);
   for (int32_t j = 0; j < sz; j++) {
     int32_t *pVgId = taosArrayGet(vgs, j);
@@ -2043,47 +2064,47 @@ static int32_t buildResult(SSDataBlock *pBlock, int32_t *numOfRows, int64_t cons
 
     // offset
     OffsetRows *data = NULL;
-    for (int i = 0; i < taosArrayGetSize(offsetRows); i++) {
-      OffsetRows *tmp = taosArrayGet(offsetRows, i);
-      MND_TMQ_NULL_CHECK(tmp);
-      if (tmp->vgId != *pVgId) {
-        // mInfo("mnd show subscriptions: do not find vgId:%d, %d in offsetRows", tmp->vgId, *pVgId);
-        continue;
-      }
-      data = tmp;
+    if (offsetHash != NULL) {
+      OffsetRows **pp = taosHashGet(offsetHash, pVgId, sizeof(*pVgId));
+      if (pp != NULL) data = *pp;
     }
-    if (data) {
-      // vg id
+    // offset: formatted per row; skip the formatting when the column is not
+    // projected (the row itself and all other columns stay unchanged).
+    pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+    MND_TMQ_NULL_CHECK(pColInfo);
+    if (data != NULL && needOffset) {
       char buf[TSDB_OFFSET_LEN * 2 + VARSTR_HEADER_SIZE] = {0};
       (void)tFormatOffset(varDataVal(buf), TSDB_OFFSET_LEN, &data->offset);
       (void)snprintf(varDataVal(buf) + strlen(varDataVal(buf)),
                      sizeof(buf) - VARSTR_HEADER_SIZE - strlen(varDataVal(buf)), "/%" PRId64, data->ever);
       varDataSetLen(buf, strlen(varDataVal(buf)));
-      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-      MND_TMQ_NULL_CHECK(pColInfo);
       MND_TMQ_RETURN_CHECK(colDataSetVal(pColInfo, *numOfRows, (const char *)buf, false));
-      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-      MND_TMQ_NULL_CHECK(pColInfo);
+    } else {
+      colDataSetNULL(pColInfo, *numOfRows);
+    }
+
+    // rows
+    pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+    MND_TMQ_NULL_CHECK(pColInfo);
+    if (data != NULL && needRows) {
       MND_TMQ_RETURN_CHECK(colDataSetVal(pColInfo, *numOfRows, (const char *)&data->rows, false));
     } else {
-      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-      MND_TMQ_NULL_CHECK(pColInfo);
       colDataSetNULL(pColInfo, *numOfRows);
-      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-      MND_TMQ_NULL_CHECK(pColInfo);
-      colDataSetNULL(pColInfo, *numOfRows);
+    }
+    if (data == NULL) {
       mDebug("mnd show subscriptions: do not find vgId:%d in offsetRows", *pVgId);
     }
     (*numOfRows)++;
   }
 
 END:
+  if (offsetHash != NULL) taosHashCleanup(offsetHash);
   PRINT_LOG_END
   return code;
 }
 
-static int32_t retrieveSub(SRpcMsg *pReq, SMqSubscribeObj *pSub, SUserObj *pOperUser, bool showAll, SSDataBlock *pBlock,
-                           int32_t *numOfRows, int32_t rowsCapacity) {
+static int32_t retrieveSub(SRpcMsg *pReq, SShowObj *pShow, SMqSubscribeObj *pSub, SUserObj *pOperUser, bool showAll,
+                           SSDataBlock *pBlock, int32_t *numOfRows, int32_t rowsCapacity) {
   int32_t        code = 0;
   int32_t        lino = 0;
   SMnode        *pMnode = pReq->info.node;
@@ -2141,13 +2162,13 @@ static int32_t retrieveSub(SRpcMsg *pReq, SMqSubscribeObj *pSub, SUserObj *pOper
     int32_t vgNum = taosArrayGetSize(pConsumerEp->vgs);
     MND_TMQ_RETURN_CHECK(blockDataEnsureCapacity(pBlock, *numOfRows + vgNum));
     MND_TMQ_RETURN_CHECK(buildResult(pBlock, numOfRows, pConsumerEp->consumerId, user, fqdn, topic, cgroup,
-                                     pConsumerEp->vgs, pConsumerEp->offsetRows));
+                                     pConsumerEp->vgs, pConsumerEp->offsetRows, pShow));
   }
 
   int32_t unassignedVgNum = taosArrayGetSize(pSub->unassignedVgs);
   MND_TMQ_RETURN_CHECK(blockDataEnsureCapacity(pBlock, *numOfRows + unassignedVgNum));
-  MND_TMQ_RETURN_CHECK(
-      buildResult(pBlock, numOfRows, -1, NULL, NULL, topic, cgroup, pSub->unassignedVgs, pSub->offsetRows));
+  MND_TMQ_RETURN_CHECK(buildResult(pBlock, numOfRows, -1, NULL, NULL, topic, cgroup, pSub->unassignedVgs,
+                                   pSub->offsetRows, pShow));
 
   pBlock->info.rows = *numOfRows;
 
@@ -2185,7 +2206,7 @@ int32_t mndRetrieveSubscribe(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock
       break;
     }
 
-    MND_TMQ_RETURN_CHECK(retrieveSub(pReq, pSub, pOperUser, showAll, pBlock, &numOfRows, rowsCapacity));
+    MND_TMQ_RETURN_CHECK(retrieveSub(pReq, pShow, pSub, pOperUser, showAll, pBlock, &numOfRows, rowsCapacity));
 
     sdbRelease(pSdb, pSub);
     pSub = NULL;

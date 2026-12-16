@@ -405,6 +405,79 @@ _return:
   SCL_RET(code);
 }
 
+int32_t scalarConvertValueToColumn(SValueNode *pValue, int32_t colType, STypeMod typeMod,
+                                   void **ppBuf, int32_t *pLen) {
+  if (pValue == NULL || ppBuf == NULL || pLen == NULL) {
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
+  *ppBuf = NULL;
+  *pLen = 0;
+  if (pValue->isNull || pValue->placeholderNo >= 1 || IS_VAL_UNSET(pValue->flag)) {
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
+
+  const void *src = nodesGetValueFromNode(pValue);
+  if (src == NULL) {
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
+  uint8_t precision = (uint8_t)pValue->node.resType.precision;
+  uint8_t scale = (uint8_t)pValue->node.resType.scale;
+  if (typeMod != 0) {
+    extractTypeFromTypeMod(colType, typeMod, &precision, &scale, NULL);
+  }
+  bool decimalConvert = IS_DECIMAL_TYPE(colType) &&
+                        (precision != pValue->node.resType.precision || scale != pValue->node.resType.scale);
+  if (pValue->node.resType.type == colType && !decimalConvert) {
+    int32_t bytes = IS_VAR_DATA_TYPE(colType) ? (int32_t)varDataTLen((const char *)src) : tDataTypes[colType].bytes;
+    void   *buf = taosMemoryMalloc(bytes);
+    if (buf == NULL) {
+      return terrno;
+    }
+    memcpy(buf, src, bytes);
+    *ppBuf = buf;
+    *pLen = bytes;
+    return TSDB_CODE_SUCCESS;
+  }
+  if (decimalConvert && colType == TSDB_DATA_TYPE_DECIMAL64) {
+    // vectorConvertSingleColImpl has no DECIMAL64 output case.
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
+
+  SScalarParam out = {.numOfRows = 1};
+  out.columnData = taosMemoryCalloc(1, sizeof(SColumnInfoData));
+  if (out.columnData == NULL) {
+    return terrno;
+  }
+
+  out.columnData->info.type = colType;
+  out.columnData->info.precision = precision;
+  out.columnData->info.scale = scale;
+  if (!IS_VAR_DATA_TYPE(colType)) {
+    out.columnData->info.bytes = tDataTypes[colType].bytes;
+  }
+
+  int8_t  overflow = 0;
+  int32_t code = sclConvertValueToSclParam(pValue, &out, &overflow);
+  if (code == TSDB_CODE_SUCCESS && !overflow && out.columnData->pData != NULL) {
+    int32_t bytes = IS_VAR_DATA_TYPE(colType) ? (int32_t)varDataTLen((const char *)out.columnData->pData)
+                                              : tDataTypes[colType].bytes;
+    void *buf = taosMemoryMalloc(bytes);
+    if (buf == NULL) {
+      code = terrno;
+    } else {
+      memcpy(buf, out.columnData->pData, bytes);
+      *ppBuf = buf;
+      *pLen = bytes;
+    }
+  } else if (code == TSDB_CODE_SUCCESS) {
+    code = TSDB_CODE_QRY_INVALID_INPUT;
+  }
+
+  colDataDestroy(out.columnData);
+  taosMemoryFreeClear(out.columnData);
+  return code;
+}
+
 void sclFreeRes(SHashObj *res) {
   SScalarParam *p = NULL;
   void         *pIter = taosHashIterate(res, NULL);

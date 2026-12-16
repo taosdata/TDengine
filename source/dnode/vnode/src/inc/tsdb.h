@@ -1112,6 +1112,16 @@ int32_t tsdbCacheDelete(SLRUCache *pCache, tb_uid_t uid, TSKEY eKey);
 int32_t tsdbCacheDeserialize(char const *value, size_t size, SLastCol **pLastCol);
 int32_t tsdbGetFsSize(STsdb *tsdb, SDbSizeStatisInfo *pInfo);
 int32_t tsdbGetLastCacheStats(STsdb *tsdb, SLastCacheStats *pStats);
+// True when this tsdb has an open last cache. Mirrors the early-out condition of
+// tsdbGetLastCacheStats without reading any RocksDB property.
+static FORCE_INLINE bool tsdbHasLastCache(STsdb *pTsdb) {
+#ifdef USE_ROCKSDB
+  return pTsdb != NULL && pTsdb->rCache.db != NULL;
+#else
+  (void)pTsdb;
+  return false;
+#endif
+}
 
 // ========== inline functions ==========
 static FORCE_INLINE int32_t tsdbKeyCmprFn(const void *p1, const void *p2) {

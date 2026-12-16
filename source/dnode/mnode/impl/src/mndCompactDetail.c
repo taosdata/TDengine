@@ -23,6 +23,8 @@
 
 #define MND_COMPACT_DETAIL_VER_NUMBER 1
 
+static void mndCancelGetNextCompactDetail(SMnode *pMnode, void *pIter);
+
 // A detail whose startTime (unit: ms) is older than this is not loaded from sdb.data: a compact or retention never
 // runs that long, so such rows are leftovers written by mistake by older versions.
 #define MND_COMPACT_DETAIL_KEEP_MS (10LL * 24 * 3600 * 1000)
@@ -83,6 +85,7 @@ int32_t mndCompactDetailLoadFilter(SSdb *pSdb, SSdbRaw *pRaw, int32_t phase) {
 
 int32_t mndInitCompactDetail(SMnode *pMnode) {
   mndAddShowRetrieveHandle(pMnode, TSDB_MGMT_TABLE_COMPACT_DETAIL, mndRetrieveCompactDetail);
+  mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_COMPACT_DETAIL, mndCancelGetNextCompactDetail);
 
   SSdbTable table = {
       .sdbType = SDB_COMPACT_DETAIL,
@@ -170,6 +173,11 @@ int32_t mndRetrieveCompactDetail(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
   pShow->numOfRows += numOfRows;
   mndReleaseDb(pMnode, pDb);
   return numOfRows;
+}
+
+static void mndCancelGetNextCompactDetail(SMnode *pMnode, void *pIter) {
+  SSdb *pSdb = pMnode->pSdb;
+  sdbCancelFetchByType(pSdb, pIter, SDB_COMPACT_DETAIL);
 }
 
 void tFreeCompactDetailObj(SCompactDetailObj *pCompact) {}

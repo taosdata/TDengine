@@ -75,6 +75,7 @@ static int32_t  mndRetrieveStb(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlo
 static int32_t  mndRetrieveStbCol(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows);
 static int32_t  mndRetrieveVstableInherits(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows);
 static void     mndCancelGetNextStb(SMnode *pMnode, void *pIter);
+static void     mndCancelGetNextVstableInherits(SMnode *pMnode, void *pIter);
 static int32_t  mndProcessTableCfgReq(SRpcMsg *pReq);
 static int32_t  mndAlterStbImp(SMnode *pMnode, SRpcMsg *pReq, SDbObj *pDb, SStbObj *pStb, bool needRsp,
                                void *alterOriData, int32_t alterOriDataLen, SArray *pCheckNames, SStbObj *pOldStb);
@@ -145,7 +146,7 @@ int32_t mndInitStb(SMnode *pMnode) {
   mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_COL, mndCancelGetNextStb);
 
   mndAddShowRetrieveHandle(pMnode, TSDB_MGMT_TABLE_VSTABLE_INHERITS, mndRetrieveVstableInherits);
-  mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_VSTABLE_INHERITS, mndCancelGetNextStb);
+  mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_VSTABLE_INHERITS, mndCancelGetNextVstableInherits);
 
   return sdbSetTable(pMnode->pSdb, table);
 }
@@ -6994,24 +6995,82 @@ void mndExtractTbNameFromStbFullName(const char *stbFullName, char *dst, int32_t
   }
 }
 
+// Positions of the expensive columns in userStbsSchema.
+#define MND_STB_COMMENT_COL_IDX   6
+#define MND_STB_WATERMARK_COL_IDX 7
+#define MND_STB_MAX_DELAY_COL_IDX 8
+#define MND_STB_ROLLUP_COL_IDX    9
+#define MND_STB_OWNER_COL_IDX     13
+
+// Build the SDB_STB key "<acct>.<db>.<stb>" for a point lookup. pShow->db carries the full
+// database name "<acct>.<db>" and pShow->filterTb carries a bare super table name. Reject
+// empty or over-long components and any embedded path delimiter so the constructed key can
+// only address the table named in the request.
+static bool mndBuildStbPointLookupKey(const char *dbFName, const char *tbName, char *key, int32_t keyLen) {
+  if (dbFName == NULL || tbName == NULL || key == NULL) return false;
+
+  int32_t dbLen = (int32_t)strlen(dbFName);
+  int32_t tbLen = (int32_t)strlen(tbName);
+  if (dbLen <= 0 || dbLen >= TSDB_DB_FNAME_LEN) return false;
+  if (tbLen <= 0 || tbLen >= TSDB_TABLE_NAME_LEN) return false;
+
+  // Exactly one delimiter separating a non-empty account name/id from a non-empty db name.
+  const char *dot = strchr(dbFName, TS_PATH_DELIMITER[0]);
+  if (dot == NULL || dot == dbFName || dot[1] == '\0') return false;
+  if (strchr(dot + 1, TS_PATH_DELIMITER[0]) != NULL) return false;
+
+  // filterTb is a bare table name: no embedded delimiter.
+  if (strchr(tbName, TS_PATH_DELIMITER[0]) != NULL) return false;
+
+  int32_t n = snprintf(key, keyLen, "%s.%s", dbFName, tbName);
+  return n > 0 && n < keyLen;
+}
+
+// The user uid -> name map used by ins_stables lives in pShow->pShowCache so it is built
+// once and reused across pages instead of being rebuilt for every page.
+static void mndFreeStbShowCache(void *p) {
+  tSimpleHashCleanup((SSHashObj *)p);
+}
+
 static int32_t mndRetrieveStb(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows) {
   SMnode    *pMnode = pReq->info.node;
   SSdb      *pSdb = pMnode->pSdb;
   int32_t    numOfRows = 0;
   SStbObj   *pStb = NULL;
   SUserObj  *pOperUser = NULL;
-  SSHashObj *pUidNames = NULL;
+  SSHashObj *pUidNames = (SSHashObj *)pShow->pShowCache;
+  bool       uidNamesCached = (pUidNames != NULL);
   int32_t    cols = 0;
   int32_t    lino = 0;
   int32_t    code = 0;
   char       objFName[TSDB_OBJ_FNAME_LEN + 1] = {0};
   bool       showAll = false;
   SStbObj    txnView = {0};  // txn view of the current row, see mndBuildStbTxnView
+  bool       needComment = mndShowColRequested(pShow, MND_STB_COMMENT_COL_IDX);
+  bool       needWatermark = mndShowColRequested(pShow, MND_STB_WATERMARK_COL_IDX);
+  bool       needMaxDelay = mndShowColRequested(pShow, MND_STB_MAX_DELAY_COL_IDX);
+  bool       needRollup = mndShowColRequested(pShow, MND_STB_ROLLUP_COL_IDX);
+  bool       needOwner = mndShowColRequested(pShow, MND_STB_OWNER_COL_IDX);
+  // The executor pushes a single `stable_name = 'x'` equality into filterTb; db_name may be
+  // pushed into pShow->db on the SELECT path. When both are present, acquire the one super
+  // table directly instead of scanning every stb in the cluster.
+  char       pointKey[TSDB_TABLE_FNAME_LEN] = {0};
+  bool       pointLookup = mndBuildStbPointLookupKey(pShow->db, pShow->filterTb, pointKey, sizeof(pointKey));
+  bool       pointFetched = false;
 
   SDbObj *pDb = NULL;
   if (strlen(pShow->db) > 0) {
     pDb = mndAcquireDb(pMnode, pShow->db);
-    if (pDb == NULL) return terrno;
+    if (pDb == NULL) {
+      // A database name pushed down from a WHERE equality must behave like the traversal
+      // path did before db_name was pushed: a missing or not-ready database yields no rows
+      // and no error. SHOW STABLES FROM <db> keeps returning its original error.
+      if (pShow->filterTb[0] != '\0') {
+        terrno = 0;
+        return 0;
+      }
+      return terrno;
+    }
   }
 
   if ((code = mndAcquireUser(pMnode, RPC_MSG_USER(pReq), &pOperUser)) != 0) {
@@ -7025,8 +7084,30 @@ static int32_t mndRetrieveStb(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBloc
                                                        pDb ? pDb->name : objFName, false));
 
   while (numOfRows < rows) {
-    pShow->pIter = sdbFetch(pSdb, SDB_STB, pShow->pIter, (void **)&pStb);
-    if (pShow->pIter == NULL) break;
+    if (pointLookup) {
+      if (pointFetched || pShow->pointConsumed) break;
+      pointFetched = true;
+      pStb = sdbAcquire(pSdb, SDB_STB, pointKey);
+      if (pStb == NULL) {
+        // Missing or not-ready means an empty result, not an error (design 5.12.2).
+        terrno = 0;
+        pShow->pointConsumed = true;
+        break;
+      }
+      pShow->pointConsumed = true;
+    } else {
+      pShow->pIter = sdbFetch(pSdb, SDB_STB, pShow->pIter, (void **)&pStb);
+      if (pShow->pIter == NULL) break;
+    }
+
+    // Compare the bare stable name before any row is built. filterTb only holds a single
+    // equality value, so a mismatch can be skipped without copying the row into the block.
+    char stbName[TSDB_TABLE_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
+    mndExtractTbNameFromStbFullName(pStb->name, &stbName[VARSTR_HEADER_SIZE], TSDB_TABLE_NAME_LEN);
+    if (pShow->filterTb[0] && strcmp(pShow->filterTb, &stbName[VARSTR_HEADER_SIZE]) != 0) {
+      sdbRelease(pSdb, pStb);
+      continue;
+    }
 
     if (pDb != NULL && pStb->dbUid != pDb->uid) {
       sdbRelease(pSdb, pStb);
@@ -7076,9 +7157,6 @@ static int32_t mndRetrieveStb(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBloc
 
     SName name = {0};
 
-    char stbName[TSDB_TABLE_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
-    mndExtractTbNameFromStbFullName(pCur->name, &stbName[VARSTR_HEADER_SIZE], TSDB_TABLE_NAME_LEN);
-
     if (!showAll && (mndCheckObjPrivilegeRecF(pMnode, pOperUser, PRIV_CM_SHOW, PRIV_OBJ_TBL, pCur->ownerId, pCur->db,
                                               &stbName[VARSTR_HEADER_SIZE]) ||
                      mndCheckDbPrivilegeByName(pMnode, RPC_MSG_USER(pReq), RPC_MSG_TOKEN(pReq), MND_OPER_USE_DB,
@@ -7116,7 +7194,9 @@ static int32_t mndRetrieveStb(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBloc
                         _ERROR);  // number of tables
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    if (pCur->commentLen > 0) {
+    if (!needComment) {
+      colDataSetNULL(pColInfo, numOfRows);
+    } else if (pCur->commentLen > 0) {
       // A row written before the mnode started validating commentLen can hold a longer comment:
       // cap the copy at the payload capacity so that such a row is rendered (and can therefore be
       // listed, found and dropped) instead of overflowing this stack buffer.
@@ -7137,21 +7217,27 @@ static int32_t mndRetrieveStb(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBloc
       colDataSetNULL(pColInfo, numOfRows);
     }
 
-    char watermark[64 + VARSTR_HEADER_SIZE] = {0};
-    (void)snprintf(varDataVal(watermark), sizeof(watermark) - VARSTR_HEADER_SIZE, "%" PRId64 "a,%" PRId64 "a",
-                   pCur->watermark[0], pCur->watermark[1]);
-    varDataSetLen(watermark, strlen(varDataVal(watermark)));
+    pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+    if (needWatermark) {
+      char watermark[64 + VARSTR_HEADER_SIZE] = {0};
+      (void)snprintf(varDataVal(watermark), sizeof(watermark) - VARSTR_HEADER_SIZE, "%" PRId64 "a,%" PRId64 "a",
+                     pCur->watermark[0], pCur->watermark[1]);
+      varDataSetLen(watermark, strlen(varDataVal(watermark)));
+      RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)watermark, false), pStb, &lino, _ERROR);
+    } else {
+      colDataSetNULL(pColInfo, numOfRows);
+    }
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)watermark, false), pStb, &lino, _ERROR);
-
-    char maxDelay[64 + VARSTR_HEADER_SIZE] = {0};
-    (void)snprintf(varDataVal(maxDelay), sizeof(maxDelay) - VARSTR_HEADER_SIZE, "%" PRId64 "a,%" PRId64 "a",
-                   pCur->maxdelay[0], pCur->maxdelay[1]);
-    varDataSetLen(maxDelay, strlen(varDataVal(maxDelay)));
-
-    pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)maxDelay, false), pStb, &lino, _ERROR);
+    if (needMaxDelay) {
+      char maxDelay[64 + VARSTR_HEADER_SIZE] = {0};
+      (void)snprintf(varDataVal(maxDelay), sizeof(maxDelay) - VARSTR_HEADER_SIZE, "%" PRId64 "a,%" PRId64 "a",
+                     pCur->maxdelay[0], pCur->maxdelay[1]);
+      varDataSetLen(maxDelay, strlen(varDataVal(maxDelay)));
+      RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)maxDelay, false), pStb, &lino, _ERROR);
+    } else {
+      colDataSetNULL(pColInfo, numOfRows);
+    }
 
     // Build the comma-separated list of rollup function names. The list is stored in sdb and was
     // historically accepted from the wire unvalidated, so it may hold more/longer names than the
@@ -7159,31 +7245,34 @@ static int32_t mndRetrieveStb(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBloc
     // the old counter was decremented by strlen(funcName) even when strncat copied fewer bytes,
     // so once the buffer filled up it went negative and, converted to the size_t bound of strncat,
     // turned every following append into an unbounded write past the end of this stack buffer.
-    char    rollup[160 + VARSTR_HEADER_SIZE] = {0};
-    int32_t rollupNum = (int32_t)taosArrayGetSize(pCur->pFuncs);
-    char   *rollupVal = varDataVal(rollup);
-    // One byte of the content area is reserved for the terminating '\0'.
-    int32_t rollupCap = (int32_t)sizeof(rollup) - VARSTR_HEADER_SIZE - 1;
-    int32_t rollupLen = 0;
-    for (int32_t i = 0; i < rollupNum; ++i) {
-      char *funcName = taosArrayGet(pCur->pFuncs, i);
-      // Bound the scan to the element size so a name that lost its terminator cannot overrun.
-      int32_t nameLen = (int32_t)strnlen(funcName, TSDB_FUNC_NAME_LEN - 1);
-      int32_t sepLen = (i == 0) ? 0 : 2;  // ", " precedes every name but the first
-      // Stop at the first name that no longer fits; never write a partial one.
-      if (rollupLen + sepLen + nameLen > rollupCap) break;
-      if (sepLen > 0) {
-        memcpy(rollupVal + rollupLen, ", ", sepLen);
-        rollupLen += sepLen;
-      }
-      memcpy(rollupVal + rollupLen, funcName, nameLen);
-      rollupLen += nameLen;
-    }
-    rollupVal[rollupLen] = '\0';
-    varDataSetLen(rollup, rollupLen);
-
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)rollup, false), pStb, &lino, _ERROR);
+    if (needRollup) {
+      char    rollup[160 + VARSTR_HEADER_SIZE] = {0};
+      int32_t rollupNum = (int32_t)taosArrayGetSize(pCur->pFuncs);
+      char   *rollupVal = varDataVal(rollup);
+      // One byte of the content area is reserved for the terminating '\0'.
+      int32_t rollupCap = (int32_t)sizeof(rollup) - VARSTR_HEADER_SIZE - 1;
+      int32_t rollupLen = 0;
+      for (int32_t i = 0; i < rollupNum; ++i) {
+        char *funcName = taosArrayGet(pCur->pFuncs, i);
+        // Bound the scan to the element size so a name that lost its terminator cannot overrun.
+        int32_t nameLen = (int32_t)strnlen(funcName, TSDB_FUNC_NAME_LEN - 1);
+        int32_t sepLen = (i == 0) ? 0 : 2;  // ", " precedes every name but the first
+        // Stop at the first name that no longer fits; never write a partial one.
+        if (rollupLen + sepLen + nameLen > rollupCap) break;
+        if (sepLen > 0) {
+          memcpy(rollupVal + rollupLen, ", ", sepLen);
+          rollupLen += sepLen;
+        }
+        memcpy(rollupVal + rollupLen, funcName, nameLen);
+        rollupLen += nameLen;
+      }
+      rollupVal[rollupLen] = '\0';
+      varDataSetLen(rollup, rollupLen);
+      RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)rollup, false), pStb, &lino, _ERROR);
+    } else {
+      colDataSetNULL(pColInfo, numOfRows);
+    }
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
     if (pColInfo) {
@@ -7202,13 +7291,20 @@ static int32_t mndRetrieveStb(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBloc
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
     if (pColInfo) {
-      if (!pUidNames) {
-        TAOS_CHECK_GOTO(mndBuildUidNamesHash(pMnode, &pUidNames), &lino, _OVER);
+      if (needOwner) {
+        if (!pUidNames) {
+          RETRIEVE_CHECK_GOTO(mndBuildUidNamesHash(pMnode, &pUidNames), pStb, &lino, _ERROR);
+          pShow->pShowCache = pUidNames;
+          pShow->freeShowCache = mndFreeStbShowCache;
+          uidNamesCached = true;
+        }
+        const char *ownerName = tSimpleHashGet(pUidNames, (const char *)&pCur->ownerId, sizeof(pCur->ownerId));
+        char        owner[TSDB_USER_LEN + VARSTR_HEADER_SIZE] = {0};
+        STR_WITH_MAXSIZE_TO_VARSTR(owner, ownerName ? ownerName : "[unknown]", sizeof(owner));
+        RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)owner, false), pStb, &lino, _ERROR);
+      } else {
+        colDataSetNULL(pColInfo, numOfRows);
       }
-      const char *ownerName = tSimpleHashGet(pUidNames, (const char *)&pCur->ownerId, sizeof(pCur->ownerId));
-      char        owner[TSDB_USER_LEN + VARSTR_HEADER_SIZE] = {0};
-      STR_WITH_MAXSIZE_TO_VARSTR(owner, ownerName ? ownerName : "[unknown]", sizeof(owner));
-      RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)owner, false), pStb, &lino, _ERROR);
     }
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
@@ -7245,7 +7341,8 @@ _ERROR:
 _OVER:
   mndClearStbTxnView(&txnView);
   pShow->numOfRows += numOfRows;
-  tSimpleHashCleanup(pUidNames);
+  // Anything stored in pShowCache is owned by the show object and freed by its destructor.
+  if (!uidNamesCached) tSimpleHashCleanup(pUidNames);
   return numOfRows;
 }
 
@@ -7370,12 +7467,20 @@ static int32_t mndRetrieveStbCol(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
   SMnode  *pMnode = pReq->info.node;
   SSdb    *pSdb = pMnode->pSdb;
   SStbObj *pStb = NULL;
+  SDbObj  *pDb = NULL;
   SStbObj  txnView = {0};  // txn view of the current super table, see mndBuildStbTxnView
   int32_t  numOfRows = 0;
   int32_t  lino = 0;
   int32_t  code = 0;
 
   buildWhichDBs = determineBuildColForWhichDBs(pShow->db);
+
+  // When the executor pushed both the database name and a single table_name equality, the
+  // mnode part of ins_columns only needs that one super table's columns (MR-3b).
+  char pointKey[TSDB_TABLE_FNAME_LEN] = {0};
+  bool pointLookup = (buildWhichDBs & BUILD_COL_FOR_USER_DB) &&
+                     mndBuildStbPointLookupKey(pShow->db, pShow->filterTb, pointKey, sizeof(pointKey));
+  bool pointFetched = false;
 
   if (!pShow->sysDbRsp) {
     numOfRows = buildSysDbColsInfo(pBlock, buildWhichDBs, pShow->filterTb);
@@ -7384,7 +7489,6 @@ static int32_t mndRetrieveStbCol(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
   }
 
   if (buildWhichDBs & BUILD_COL_FOR_USER_DB) {
-    SDbObj *pDb = NULL;
     if (strlen(pShow->db) > 0) {
       pDb = mndAcquireDb(pMnode, pShow->db);
       if (pDb == NULL && TSDB_CODE_MND_DB_NOT_EXIST != terrno && pBlock->info.rows == 0) return terrno;
@@ -7395,7 +7499,17 @@ static int32_t mndRetrieveStbCol(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
     bool fetch = pShow->restore ? false : true;
     pShow->restore = false;
     while (numOfRows < rows) {
-      if (fetch) {
+      if (pointLookup) {
+        if (pointFetched || pShow->pointConsumed) break;
+        pointFetched = true;
+        pStb = sdbAcquire(pSdb, SDB_STB, pointKey);
+        if (pStb == NULL) {
+          // Not a super table or not present: emit no rows and no error (design 5.12.2).
+          terrno = 0;
+          pShow->pointConsumed = true;
+          break;
+        }
+      } else if (fetch) {
         pShow->pIter = sdbFetch(pSdb, SDB_STB, pShow->pIter, (void **)&pStb);
         if (pShow->pIter == NULL) break;
       } else {
@@ -7434,14 +7548,27 @@ static int32_t mndRetrieveStbCol(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
       SStbObj *pCur = applied ? &txnView : pStb;  // pStb stays the sdb object to release
 
       if ((numOfRows + pCur->numOfColumns) > rows) {
-        pShow->restore = true;
         if (numOfRows == 0) {
-          mError("mndRetrieveStbCol failed to get stable cols since buf:%d less than result:%d, stable name:%s, db:%s",
-                 rows, pCur->numOfColumns, pCur->name, pCur->db);
+          // A single super table with more columns than the page capacity must
+          // not produce a zero-row page: the executor treats a zero-row page as
+          // the end of the retrieve and silently drops the remaining columns.
+          // Grow the block so all columns of this super table fit in one page.
+          int32_t grownRows = pCur->numOfColumns;
+          int32_t growCode = blockDataEnsureCapacity(pBlock, grownRows);
+          if (growCode != TSDB_CODE_SUCCESS) {
+            code = growCode;
+            lino = __LINE__;
+            if (applied) mndClearStbTxnView(&txnView);
+            sdbRelease(pSdb, pStb);
+            goto _OVER;
+          }
+          rows = grownRows;
+        } else {
+          pShow->restore = true;
+          if (applied) mndClearStbTxnView(&txnView);
+          sdbRelease(pSdb, pStb);
+          break;
         }
-        if (applied) mndClearStbTxnView(&txnView);
-        sdbRelease(pSdb, pStb);
-        break;
       }
 
       varDataSetLen(stbName, strlen(&stbName[VARSTR_HEADER_SIZE]));
@@ -7516,13 +7643,14 @@ static int32_t mndRetrieveStbCol(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
                             &lino, _OVER);
         numOfRows++;
       }
+      // The capacity check above either fits every column of this stable into
+      // this page (growing it when the page is otherwise empty) or defers the
+      // stable with pShow->restore before the column loop. Reaching here means
+      // the whole stable was emitted, so the point object is consumed.
+      if (pointLookup) pShow->pointConsumed = true;
 
       if (applied) mndClearStbTxnView(&txnView);
       sdbRelease(pSdb, pStb);
-    }
-
-    if (pDb != NULL) {
-      mndReleaseDb(pMnode, pDb);
     }
   }
 
@@ -7534,18 +7662,41 @@ _ERROR:
          __FUNCTION__, lino, tstrerror(code));
 
 _OVER:
+  if (pDb != NULL) {
+    mndReleaseDb(pMnode, pDb);
+    pDb = NULL;
+  }
   mndClearStbTxnView(&txnView);
   pShow->numOfRows += numOfRows;
+  if (code != TSDB_CODE_SUCCESS) {
+    mError("failed to mndRetrieveStbCol at line:%d, rows:%d since %s", lino, numOfRows, tstrerror(code));
+    return code;
+  }
   return numOfRows;
 }
 
 // Retrieve inheritance relationships for ins_vstable_inherits system table
+// Cross-page cursor for ins_vstable_inherits. A single virtual super table can
+// expand to many parent rows (1:N); keep the acquired child and the index of
+// the next un-emitted parent so a page boundary does not drop rows.
+typedef struct {
+  void    *pStbIter;    // SDB_STB iterator of the current child super table
+  SStbObj *pCurStb;     // acquired current child super table, or NULL
+  int8_t   nextParent;  // next parent index to emit for pCurStb
+} SVstableInheritIter;
+
 static int32_t mndRetrieveVstableInherits(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows) {
   SMnode  *pMnode = pReq->info.node;
   SSdb    *pSdb = pMnode->pSdb;
   int32_t  numOfRows = 0;
-  SStbObj *pStb = NULL;
   int32_t  code = 0;
+
+  SVstableInheritIter *pCursor = (SVstableInheritIter *)pShow->pIter;
+  if (pCursor == NULL) {
+    pCursor = taosMemoryCalloc(1, sizeof(SVstableInheritIter));
+    if (pCursor == NULL) return TSDB_CODE_OUT_OF_MEMORY;
+    pShow->pIter = pCursor;
+  }
 
   // Build uid -> shortName hash map once, avoiding O(C*P*N) inner sdbFetch loops.
   SHashObj *pNameMap = taosHashInit(256, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_NO_LOCK);
@@ -7561,13 +7712,19 @@ static int32_t mndRetrieveVstableInherits(SRpcMsg *pReq, SShowObj *pShow, SSData
   }
 
   while (numOfRows < rows) {
-    pShow->pIter = sdbFetch(pSdb, SDB_STB, pShow->pIter, (void **)&pStb);
-    if (pShow->pIter == NULL) break;
+    if (pCursor->pCurStb == NULL) {
+      pCursor->pStbIter = sdbFetch(pSdb, SDB_STB, pCursor->pStbIter, (void **)&pCursor->pCurStb);
+      if (pCursor->pStbIter == NULL) break;
+      pCursor->nextParent = 0;
 
-    if (pStb->numParents <= 0) {
-      sdbRelease(pSdb, pStb);
-      continue;
+      if (pCursor->pCurStb->numParents <= 0) {
+        sdbRelease(pSdb, pCursor->pCurStb);
+        pCursor->pCurStb = NULL;
+        continue;
+      }
     }
+
+    SStbObj *pStb = pCursor->pCurStb;
 
     // Extract child db name and table name
     char childDbName[TSDB_DB_FNAME_LEN] = {0};
@@ -7575,7 +7732,8 @@ static int32_t mndRetrieveVstableInherits(SRpcMsg *pReq, SShowObj *pShow, SSData
     mndExtractShortDbNameFromStbFullName(pStb->name, childDbName);
     mndExtractTbNameFromStbFullName(pStb->name, childStbName, TSDB_TABLE_NAME_LEN);
 
-    for (int8_t i = 0; i < pStb->numParents && numOfRows < rows; ++i) {
+    int8_t i = pCursor->nextParent;
+    for (; i < pStb->numParents && numOfRows < rows; ++i) {
       // Look up parent name from hash map: O(1) instead of O(N) sdbFetch scan
       char parentName[TSDB_TABLE_NAME_LEN] = {0};
       char *pName = pNameMap ? (char *)taosHashGet(pNameMap, &pStb->parentSuids[i], sizeof(int64_t)) : NULL;
@@ -7632,12 +7790,38 @@ static int32_t mndRetrieveVstableInherits(SRpcMsg *pReq, SShowObj *pShow, SSData
 
       numOfRows++;
     }
+    pCursor->nextParent = i;
+
+    if (i < pStb->numParents) {
+      // Page is full in the middle of this child's parents: keep the acquired
+      // child and resume from nextParent on the next page.
+      break;
+    }
+
     sdbRelease(pSdb, pStb);
+    pCursor->pCurStb = NULL;
+    pCursor->nextParent = 0;
   }
 
   taosHashCleanup(pNameMap);
+
+  if (pCursor->pStbIter == NULL && pCursor->pCurStb == NULL) {
+    taosMemoryFree(pCursor);
+    pShow->pIter = NULL;
+  }
+
   pShow->numOfRows += numOfRows;
   return numOfRows;
+}
+
+static void mndCancelGetNextVstableInherits(SMnode *pMnode, void *pIter) {
+  SVstableInheritIter *pCursor = (SVstableInheritIter *)pIter;
+  if (pCursor == NULL) return;
+
+  SSdb *pSdb = pMnode->pSdb;
+  if (pCursor->pCurStb != NULL) sdbRelease(pSdb, pCursor->pCurStb);
+  if (pCursor->pStbIter != NULL) sdbCancelFetchByType(pSdb, pCursor->pStbIter, SDB_STB);
+  taosMemoryFree(pCursor);
 }
 
 static void mndCancelGetNextStb(SMnode *pMnode, void *pIter) {
