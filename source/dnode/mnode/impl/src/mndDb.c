@@ -3299,11 +3299,17 @@ bool mndIsDbReady(SMnode *pMnode, SDbObj *pDb) {
   return isReady;
 }
 
-#define MND_DB_NTABLES_COL_IDX 3  // position of `ntables` in userDBSchema
+// Positions of the expensive columns in userDBSchema. Callers pass a column index to
+// mndShowColRequested(), which maps it through pSchemas[].colId (== index + 1).
+#define MND_DB_NTABLES_COL_IDX      3
+#define MND_DB_STATUS_COL_IDX       15
+#define MND_DB_RETENTIONS_COL_IDX   16
+#define MND_DB_ENCRYPT_COL_IDX      34
+#define MND_DB_OWNER_COL_IDX        39
 
 static void mndDumpDbInfoData(SMnode *pMnode, SSDataBlock *pBlock, SDbObj *pDb, SShowObj *pShow, int32_t rows,
                               int64_t numOfTables, bool sysDb, ESdbStatus objStatus, bool sysinfo,
-                              SSHashObj **ppUidNames) {
+                              SSHashObj **ppUidNames, bool dbReady) {
   int32_t cols = 0;
   int32_t bytes = pShow->pMeta->pSchemas[cols].bytes;
   char   *buf = taosMemoryMalloc(bytes);
@@ -3339,18 +3345,26 @@ static void mndDumpDbInfoData(SMnode *pMnode, SSDataBlock *pBlock, SDbObj *pDb, 
   char precVstr[10] = {0};
   STR_WITH_MAXSIZE_TO_VARSTR(precVstr, precStr, 10);
 
-  char *statusStr = "ready";
-  if (objStatus == SDB_STATUS_CREATING) {
-    statusStr = "creating";
-  } else if (objStatus == SDB_STATUS_DROPPING) {
-    statusStr = "dropping";
-  } else {
-    if (!sysDb && !mndIsDbReady(pMnode, pDb)) {
+  // `status` is only built when the request projects it. The per-db readiness probe
+  // walks the whole SDB_VGROUP table, so skipping it matters for narrow projections.
+  bool needStatus = mndShowColRequested(pShow, MND_DB_STATUS_COL_IDX);
+  bool needRetentions = mndShowColRequested(pShow, MND_DB_RETENTIONS_COL_IDX);
+  bool needEncrypt = mndShowColRequested(pShow, MND_DB_ENCRYPT_COL_IDX);
+  bool needOwner = mndShowColRequested(pShow, MND_DB_OWNER_COL_IDX);
+  char statusVstr[24] = {0};
+  if (needStatus) {
+    const char *statusStr = "ready";
+    if (objStatus == SDB_STATUS_CREATING) {
+      statusStr = "creating";
+    } else if (objStatus == SDB_STATUS_DROPPING) {
+      statusStr = "dropping";
+    } else if (!sysDb && pDb->cfg.replications != 1 && !dbReady) {
+      // dbReady comes from the per-page SDB_VGROUP aggregate. Single-replica
+      // databases are ready regardless, matching mndIsDbReady().
       statusStr = "unsynced";
     }
+    STR_WITH_MAXSIZE_TO_VARSTR(statusVstr, statusStr, 24);
   }
-  char statusVstr[24] = {0};
-  STR_WITH_MAXSIZE_TO_VARSTR(statusVstr, statusStr, 24);
 
   if (sysDb || !sysinfo) {
     for (int32_t i = 0; i < pShow->numOfColumns; ++i) {
@@ -3364,7 +3378,11 @@ static void mndDumpDbInfoData(SMnode *pMnode, SSDataBlock *pBlock, SDbObj *pDb, 
       } else if (i == 14) {
         TAOS_CHECK_GOTO(colDataSetVal(pColInfo, rows, precVstr, false), &lino, _OVER);
       } else if (i == 15) {
-        TAOS_CHECK_GOTO(colDataSetVal(pColInfo, rows, statusVstr, false), &lino, _OVER);
+        if (needStatus) {
+          TAOS_CHECK_GOTO(colDataSetVal(pColInfo, rows, statusVstr, false), &lino, _OVER);
+        } else {
+          colDataSetNULL(pColInfo, rows);
+        }
       } else if (i == 28) {
         TAOS_CHECK_GOTO(colDataSetVal(pColInfo, rows, (const char *)&pDb->cfg.keepTimeOffset, false), &lino, _OVER);
       } else {
@@ -3444,15 +3462,28 @@ static void mndDumpDbInfoData(SMnode *pMnode, SSDataBlock *pBlock, SDbObj *pDb, 
     TAOS_CHECK_GOTO(colDataSetVal(pColInfo, rows, (const char *)precVstr, false), &lino, _OVER);
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    TAOS_CHECK_GOTO(colDataSetVal(pColInfo, rows, (const char *)statusVstr, false), &lino, _OVER);
+    if (needStatus) {
+      TAOS_CHECK_GOTO(colDataSetVal(pColInfo, rows, (const char *)statusVstr, false), &lino, _OVER);
+    } else {
+      colDataSetNULL(pColInfo, rows);
+    }
 
-    char *rentensionVstr = buildRetension(pDb->cfg.pRetensions);
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    if (rentensionVstr == NULL) {
+    if (!needRetentions) {
       colDataSetNULL(pColInfo, rows);
     } else {
-      TAOS_CHECK_GOTO(colDataSetVal(pColInfo, rows, (const char *)rentensionVstr, false), &lino, _OVER);
-      taosMemoryFree(rentensionVstr);
+      char *rentensionVstr = buildRetension(pDb->cfg.pRetensions);
+      if (rentensionVstr == NULL) {
+        colDataSetNULL(pColInfo, rows);
+      } else {
+        int32_t ret = colDataSetVal(pColInfo, rows, (const char *)rentensionVstr, false);
+        taosMemoryFree(rentensionVstr);
+        if (ret != TSDB_CODE_SUCCESS) {
+          code = ret;
+          lino = __LINE__;
+          goto _OVER;
+        }
+      }
     }
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
@@ -3519,12 +3550,16 @@ static void mndDumpDbInfoData(SMnode *pMnode, SSDataBlock *pBlock, SDbObj *pDb, 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
     TAOS_CHECK_GOTO(colDataSetVal(pColInfo, rows, (const char *)&pDb->cfg.withArbitrator, false), &lino, _OVER);
 
-    char encryptAlgorithmStr[TSDB_ENCRYPT_ALGR_NAME_LEN] = {0};
-    getEncryptAlgorithmStr(pMnode, pDb->cfg.encryptAlgorithm, encryptAlgorithmStr);
-    char        encryptAlgorithmVStr[24] = {0};
-    STR_WITH_MAXSIZE_TO_VARSTR(encryptAlgorithmVStr, encryptAlgorithmStr, 24);
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    TAOS_CHECK_GOTO(colDataSetVal(pColInfo, rows, (const char *)encryptAlgorithmVStr, false), &lino, _OVER);
+    if (needEncrypt) {
+      char encryptAlgorithmStr[TSDB_ENCRYPT_ALGR_NAME_LEN] = {0};
+      getEncryptAlgorithmStr(pMnode, pDb->cfg.encryptAlgorithm, encryptAlgorithmStr);
+      char encryptAlgorithmVStr[24] = {0};
+      STR_WITH_MAXSIZE_TO_VARSTR(encryptAlgorithmVStr, encryptAlgorithmStr, 24);
+      TAOS_CHECK_GOTO(colDataSetVal(pColInfo, rows, (const char *)encryptAlgorithmVStr, false), &lino, _OVER);
+    } else {
+      colDataSetNULL(pColInfo, rows);
+    }
 
     TAOS_UNUSED(formatDurationOrKeep(durationStr, sizeof(durationStr), pDb->cfg.compactInterval));
     STR_WITH_MAXSIZE_TO_VARSTR(durationVstr, durationStr, sizeof(durationVstr));
@@ -3550,14 +3585,18 @@ static void mndDumpDbInfoData(SMnode *pMnode, SSDataBlock *pBlock, SDbObj *pDb, 
       TAOS_CHECK_GOTO(colDataSetVal(pColInfo, rows, (const char *)&pDb->cfg.isAudit, false), &lino, _OVER);
     }
 
-    if (!(*ppUidNames)) {
-      TAOS_CHECK_GOTO(mndBuildUidNamesHash(pMnode, ppUidNames), &lino, _OVER);
-    }
-    const char *ownerName = tSimpleHashGet(*ppUidNames, (const char *)&pDb->ownerId, sizeof(pDb->ownerId));
-    TAOS_UNUSED(snprintf(durationStr, sizeof(durationStr), "%s", ownerName ? ownerName : "[unknown]"));
-    STR_WITH_MAXSIZE_TO_VARSTR(durationVstr, durationStr, sizeof(durationVstr));
     if ((pColInfo = taosArrayGet(pBlock->pDataBlock, cols++))) {
-      TAOS_CHECK_GOTO(colDataSetVal(pColInfo, rows, (const char *)durationVstr, false), &lino, _OVER);
+      if (needOwner) {
+        if (!(*ppUidNames)) {
+          TAOS_CHECK_GOTO(mndBuildUidNamesHash(pMnode, ppUidNames), &lino, _OVER);
+        }
+        const char *ownerName = tSimpleHashGet(*ppUidNames, (const char *)&pDb->ownerId, sizeof(pDb->ownerId));
+        TAOS_UNUSED(snprintf(durationStr, sizeof(durationStr), "%s", ownerName ? ownerName : "[unknown]"));
+        STR_WITH_MAXSIZE_TO_VARSTR(durationVstr, durationStr, sizeof(durationVstr));
+        TAOS_CHECK_GOTO(colDataSetVal(pColInfo, rows, (const char *)durationVstr, false), &lino, _OVER);
+      } else {
+        colDataSetNULL(pColInfo, rows);
+      }
     }
 
     if ((pColInfo = taosArrayGet(pBlock->pDataBlock, cols++))) {
@@ -3593,19 +3632,39 @@ static void setPerfSchemaDbCfg(SMnode *pMnode, SDbObj *pDbObj) {
   pDbObj->cfg.precision = TSDB_TIME_PRECISION_MILLI;
 }
 
-static bool mndSumTablesOfDbFp(SMnode *pMnode, void *pObj, void *p1, void *p2, void *p3) {
+// Per-page aggregate of SDB_VGROUP keyed by db uid. Built in a single traverse
+// so that `ntables` and `status` do not each pay a full scan per row.
+typedef struct {
+  int64_t numOfTables;
+  int8_t  ready;
+} SDbVgroupAgg;
+
+static bool mndDbVgroupAggFp(SMnode *pMnode, void *pObj, void *p1, void *p2, void *p3) {
   SVgObj    *pVgroup = pObj;
-  SSHashObj *pTables = p1;
+  SSHashObj *pAgg = p1;
   int32_t   *pCode = p2;
 
-  int64_t *pNum = tSimpleHashGet(pTables, &pVgroup->dbUid, sizeof(pVgroup->dbUid));
-  if (pNum != NULL) {
-    *pNum += pVgroup->numOfTables;
+  bool hasLeader = true;  // replica <= 1 is always ready and needs no leader
+  if (pVgroup->replica > 1) {
+    hasLeader = false;
+    for (int32_t i = 0; i < pVgroup->replica; ++i) {
+      if (pVgroup->vnodeGid[i].syncState == TAOS_SYNC_STATE_LEADER ||
+          pVgroup->vnodeGid[i].syncState == TAOS_SYNC_STATE_ASSIGNED_LEADER) {
+        hasLeader = true;
+        break;
+      }
+    }
+  }
+
+  SDbVgroupAgg *p = tSimpleHashGet(pAgg, &pVgroup->dbUid, sizeof(pVgroup->dbUid));
+  if (p != NULL) {
+    p->numOfTables += pVgroup->numOfTables;
+    if (!hasLeader) p->ready = 0;
     return true;
   }
 
-  int32_t code = tSimpleHashPut(pTables, &pVgroup->dbUid, sizeof(pVgroup->dbUid), &pVgroup->numOfTables,
-                                sizeof(pVgroup->numOfTables));
+  SDbVgroupAgg agg = {.numOfTables = pVgroup->numOfTables, .ready = hasLeader ? 1 : 0};
+  int32_t code = tSimpleHashPut(pAgg, &pVgroup->dbUid, sizeof(pVgroup->dbUid), &agg, sizeof(agg));
   if (code != 0) {
     *pCode = code;
     return false;
@@ -3613,22 +3672,51 @@ static bool mndSumTablesOfDbFp(SMnode *pMnode, void *pObj, void *p1, void *p2, v
   return true;
 }
 
-static int32_t mndBuildDbTablesHash(SMnode *pMnode, SSHashObj **ppTables) {
-  SSHashObj *pTables =
+static int32_t mndBuildDbVgroupAggHash(SMnode *pMnode, SSHashObj **ppAgg) {
+  SSHashObj *pAgg =
       tSimpleHashInit(sdbGetSize(pMnode->pSdb, SDB_DB), taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
-  if (pTables == NULL) {
+  if (pAgg == NULL) {
     TAOS_RETURN(terrno);
   }
 
   int32_t code = 0;
-  sdbTraverse(pMnode->pSdb, SDB_VGROUP, mndSumTablesOfDbFp, pTables, &code, NULL);
+  sdbTraverse(pMnode->pSdb, SDB_VGROUP, mndDbVgroupAggFp, pAgg, &code, NULL);
   if (code != 0) {
-    tSimpleHashCleanup(pTables);
+    tSimpleHashCleanup(pAgg);
     TAOS_RETURN(code);
   }
 
-  *ppTables = pTables;
+  *ppAgg = pAgg;
   TAOS_RETURN(code);
+}
+
+// Per-show cache for ins_databases. Built on the first page and reused across pages: the
+// vgroup aggregate is keyed by db uid, the uid->name map is keyed by owner uid. Both are
+// immutable for the lifetime of the show object (bounded staleness is accepted by design).
+typedef struct {
+  SSHashObj *pDbAgg;     // db uid -> SDbVgroupAgg
+  SSHashObj *pUidNames;  // user uid -> name
+} SDbShowCache;
+
+static void mndFreeDbShowCache(void *p) {
+  SDbShowCache *pCache = p;
+  if (pCache == NULL) return;
+  tSimpleHashCleanup(pCache->pDbAgg);
+  tSimpleHashCleanup(pCache->pUidNames);
+  taosMemoryFree(pCache);
+}
+
+// Build the SDB_DB key "<acct>.<db>" for an equality pushed into filterTb. The value is a
+// bare database name; reject empty/over-long names and embedded path delimiters.
+static bool mndBuildDbPointLookupKey(int32_t acctId, const char *dbName, char *key, int32_t keyLen) {
+  if (dbName == NULL || key == NULL) return false;
+
+  int32_t len = (int32_t)strlen(dbName);
+  if (len <= 0 || len >= TSDB_DB_NAME_LEN) return false;
+  if (strchr(dbName, TS_PATH_DELIMITER[0]) != NULL) return false;
+
+  int32_t n = snprintf(key, keyLen, "%d.%s", acctId, dbName);
+  return n > 0 && n < keyLen;
 }
 
 static int32_t mndRetrieveDbs(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rowsCapacity) {
@@ -3638,8 +3726,26 @@ static int32_t mndRetrieveDbs(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBloc
   SDbObj    *pDb = NULL;
   SUserObj  *pOperUser = NULL;
   ESdbStatus objStatus = 0;
-  SSHashObj *pUidNames = NULL;
-  SSHashObj *pDbTables = NULL;
+  SSHashObj *pUidNamesLocal = NULL;
+  SSHashObj *pDbAgg = NULL;
+  SDbShowCache *pShowCache = (SDbShowCache *)pShow->pShowCache;
+  SSHashObj    **ppUidNames = NULL;
+
+  // Install the per-show cache on the first page; if the allocation fails, fall back to the
+  // original per-page behaviour (everything below is then cleaned up at function exit).
+  if (pShowCache == NULL) {
+    pShowCache = taosMemoryCalloc(1, sizeof(SDbShowCache));
+    if (pShowCache != NULL) {
+      pShow->pShowCache = pShowCache;
+      pShow->freeShowCache = mndFreeDbShowCache;
+    }
+  }
+  if (pShowCache != NULL) {
+    pDbAgg = pShowCache->pDbAgg;
+    ppUidNames = &pShowCache->pUidNames;
+  } else {
+    ppUidNames = &pUidNamesLocal;
+  }
 
   (void)mndAcquireUser(pMnode, RPC_MSG_USER(pReq), &pOperUser);
   if (pOperUser == NULL) return 0;
@@ -3649,56 +3755,136 @@ static int32_t mndRetrieveDbs(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBloc
   bool showAnyDb = (0 == mndCheckSysObjPrivilege(pMnode, pOperUser, RPC_MSG_TOKEN(pReq), PRIV_CM_SHOW, PRIV_OBJ_DB, 0,
                                                  objFName, NULL));
 
-  // Append the information_schema database into the result.
+  // `name = 'x'` is pushed into filterTb. Both system databases are still emitted through
+  // their existing special case; a user database is acquired by full name in the loop.
+  char pointKey[TSDB_DB_FNAME_LEN] = {0};
+  bool pointLookup = mndBuildDbPointLookupKey(pOperUser->acctId, pShow->filterTb, pointKey, sizeof(pointKey));
+  bool sysPointInfo = pointLookup && strcmp(pShow->filterTb, TSDB_INFORMATION_SCHEMA_DB) == 0;
+  bool sysPointPerf = pointLookup && strcmp(pShow->filterTb, TSDB_PERFORMANCE_SCHEMA_DB) == 0;
+  bool userPointLookup = pointLookup && !sysPointInfo && !sysPointPerf;
+  bool pointFetched = false;
+
+  // Append the information_schema database into the result, or, for an equality on the name
+  // column, only the single matching system database.
   if (!pShow->sysDbRsp) {
-    SDbObj infoschemaDb = {0};
-    setInformationSchemaDbCfg(pMnode, &infoschemaDb);
-    size_t numOfTables = 0;
-    getVisibleInfosTablesNum(sysinfo, &numOfTables);
-    mndDumpDbInfoData(pMnode, pBlock, &infoschemaDb, pShow, numOfRows, numOfTables, true, 0, 1, &pUidNames);
+    if (sysPointInfo || sysPointPerf) {
+      if (numOfRows < rowsCapacity) {
+        SDbObj sysDb = {0};
+        size_t numOfTables = 0;
+        if (sysPointInfo) {
+          setInformationSchemaDbCfg(pMnode, &sysDb);
+          getVisibleInfosTablesNum(sysinfo, &numOfTables);
+        } else {
+          setPerfSchemaDbCfg(pMnode, &sysDb);
+          getPerfDbMeta(NULL, &numOfTables);
+        }
+        mndDumpDbInfoData(pMnode, pBlock, &sysDb, pShow, numOfRows, numOfTables, true, 0, 1, ppUidNames, true);
+        numOfRows += 1;
+      }
+      pShow->sysDbRsp = true;
+    } else if (!userPointLookup) {
+      SDbObj infoschemaDb = {0};
+      setInformationSchemaDbCfg(pMnode, &infoschemaDb);
+      size_t numOfTables = 0;
+      getVisibleInfosTablesNum(sysinfo, &numOfTables);
+      mndDumpDbInfoData(pMnode, pBlock, &infoschemaDb, pShow, numOfRows, numOfTables, true, 0, 1, ppUidNames,
+                        true);
 
-    numOfRows += 1;
+      numOfRows += 1;
 
-    SDbObj perfschemaDb = {0};
-    setPerfSchemaDbCfg(pMnode, &perfschemaDb);
-    numOfTables = 0;
-    getPerfDbMeta(NULL, &numOfTables);
-    mndDumpDbInfoData(pMnode, pBlock, &perfschemaDb, pShow, numOfRows, numOfTables, true, 0, 1, &pUidNames);
+      SDbObj perfschemaDb = {0};
+      setPerfSchemaDbCfg(pMnode, &perfschemaDb);
+      numOfTables = 0;
+      getPerfDbMeta(NULL, &numOfTables);
+      mndDumpDbInfoData(pMnode, pBlock, &perfschemaDb, pShow, numOfRows, numOfTables, true, 0, 1, ppUidNames,
+                        true);
 
-    numOfRows += 1;
-    pShow->sysDbRsp = true;
+      numOfRows += 1;
+      pShow->sysDbRsp = true;
+    } else {
+      // A bare user database name was pushed down; the two system rows cannot match it.
+      pShow->sysDbRsp = true;
+    }
   }
 
   bool needTables = mndShowColRequested(pShow, MND_DB_NTABLES_COL_IDX);
-  while (numOfRows < rowsCapacity) {
-    pShow->pIter = sdbFetchAll(pSdb, SDB_DB, pShow->pIter, (void **)&pDb, &objStatus, true);
-    if (pShow->pIter == NULL) break;
+  bool needStatus = mndShowColRequested(pShow, MND_DB_STATUS_COL_IDX);
+  bool onlySystemPoint = sysPointInfo || sysPointPerf;
+  while (!onlySystemPoint && numOfRows < rowsCapacity) {
+    // The point result is emitted at most once across pages.
+    if (userPointLookup && pShow->pointConsumed) break;
+    // A traversal started by the not-ready fallback below keeps pShow->pIter set,
+    // so later pages continue it instead of re-running the point lookup.
+    bool pointMode = userPointLookup && pShow->pIter == NULL;
+    if (pointMode) {
+      if (pointFetched) break;
+      pointFetched = true;
+      pDb = sdbAcquire(pSdb, SDB_DB, pointKey);
+      if (pDb == NULL) {
+        int32_t acquireCode = terrno;
+        terrno = 0;
+        if (acquireCode == TSDB_CODE_SDB_OBJ_CREATING || acquireCode == TSDB_CODE_SDB_OBJ_DROPPING) {
+          // A database in CREATE/DROP is invisible to sdbAcquire but was previously
+          // listed with its creating/dropping status. Fall back to the traversal for
+          // this show so visibility matches the non-pushdown path (design 5.12.2).
+          userPointLookup = false;
+        } else {
+          // Missing means an empty result, not an error (design 5.12.2).
+          pShow->pointConsumed = true;
+          break;
+        }
+      } else {
+        pShow->pointConsumed = true;
+        objStatus = SDB_STATUS_READY;
+      }
+    }
+    // A non-NULL iterator always means a traversal is in progress: it can only
+    // have been set by the fallback above (this page) or by an earlier page.
+    // The local userPointLookup is recomputed per call, so route by the iterator
+    // flag; otherwise a fallback started on page 1 would re-enter neither branch
+    // on page 2 and build a row from a NULL pDb.
+    bool traversal = (pShow->pIter != NULL) || !userPointLookup;
+    if (traversal) {
+      pShow->pIter = sdbFetchAll(pSdb, SDB_DB, pShow->pIter, (void **)&pDb, &objStatus, true);
+      if (pShow->pIter == NULL) {
+        // The fallback traversal is drained; never revive the point lookup later.
+        if (pointLookup) pShow->pointConsumed = true;
+        break;
+      }
+    }
     if (showAnyDb || mndCheckDbPrivilege(pMnode, RPC_MSG_USER(pReq), RPC_MSG_TOKEN(pReq), MND_OPER_SHOW_DATABASES, pDb) == 0) {
-      if (needTables && pDbTables == NULL) {
-        int32_t code = mndBuildDbTablesHash(pMnode, &pDbTables);
+      if ((needTables || needStatus) && pDbAgg == NULL) {
+        int32_t code = mndBuildDbVgroupAggHash(pMnode, &pDbAgg);
         if (code != 0) {
-          mError("failed to build db tables hash since %s", tstrerror(code));
+          mError("failed to build db vgroup aggregate since %s", tstrerror(code));
           sdbRelease(pSdb, pDb);
           sdbCancelFetchByType(pSdb, pShow->pIter, SDB_DB);
           pShow->pIter = NULL;
           mndReleaseUser(pMnode, pOperUser);
-          tSimpleHashCleanup(pUidNames);
+          tSimpleHashCleanup(pUidNamesLocal);
           return code;
         }
+        if (pShowCache != NULL) pShowCache->pDbAgg = pDbAgg;
       }
-      int64_t *pNum = pDbTables != NULL ? tSimpleHashGet(pDbTables, &pDb->uid, sizeof(pDb->uid)) : NULL;
-      int64_t  numOfTables = pNum != NULL ? *pNum : 0;
-      mndDumpDbInfoData(pMnode, pBlock, pDb, pShow, numOfRows, numOfTables, false, objStatus, sysinfo, &pUidNames);
+      SDbVgroupAgg *pAgg = pDbAgg != NULL ? tSimpleHashGet(pDbAgg, &pDb->uid, sizeof(pDb->uid)) : NULL;
+      int64_t       numOfTables = pAgg != NULL ? pAgg->numOfTables : 0;
+      bool          dbReady = pAgg != NULL ? (pAgg->ready != 0) : true;
+      mndDumpDbInfoData(pMnode, pBlock, pDb, pShow, numOfRows, numOfTables, false, objStatus, sysinfo, ppUidNames,
+                        dbReady);
       numOfRows++;
     }
 
     sdbRelease(pSdb, pDb);
+    if (!traversal) break;  // a single pushed-down name yields at most one row
   }
 
   pShow->numOfRows += numOfRows;
   mndReleaseUser(pMnode, pOperUser);
-  tSimpleHashCleanup(pUidNames);
-  tSimpleHashCleanup(pDbTables);
+  // Anything stored in pShowCache is owned by the show object and freed by its destructor.
+  if (pShowCache == NULL) {
+    tSimpleHashCleanup(pUidNamesLocal);
+    tSimpleHashCleanup(pDbAgg);
+  }
   return numOfRows;
 }
 

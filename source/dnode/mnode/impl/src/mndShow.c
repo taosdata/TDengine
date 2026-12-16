@@ -269,6 +269,14 @@ static void mndFreeShowObj(SShowObj *pShow) {
   SMnode    *pMnode = pShow->pMnode;
   SShowMgmt *pMgmt = &pMnode->showMgmt;
 
+  // Release the opaque per-show cache owned by a retrieve function. Done before the type
+  // guard below so an invalid show type cannot leak the cache.
+  if (pShow->freeShowCache != NULL && pShow->pShowCache != NULL) {
+    pShow->freeShowCache(pShow->pShowCache);
+  }
+  pShow->pShowCache = NULL;
+  pShow->freeShowCache = NULL;
+
   // [Security fix] Guard the index into freeIterFps against an out-of-range type. pShow->type is
   // an int8_t produced by convertToRetrieveType(); a value outside [0, TSDB_MGMT_TABLE_MAX) (for
   // example -1) would be an out-of-bounds read here. Such an object should no longer be created
@@ -578,7 +586,8 @@ void mndAddShowFreeIterHandle(SMnode *pMnode, EShowType showType, ShowFreeIterFp
 }
 
 bool mndShowColRequested(const SShowObj *pShow, int32_t colIdx) {
-  if (!pShow->colMaskSet || pShow->pMeta == NULL || colIdx < 0 || colIdx >= pShow->pMeta->numOfColumns) {
+  if (pShow == NULL || !pShow->colMaskSet || pShow->pMeta == NULL || colIdx < 0 ||
+      colIdx >= pShow->pMeta->numOfColumns) {
     return true;
   }
 

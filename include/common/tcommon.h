@@ -538,6 +538,14 @@ int32_t taosGenCrashJsonMsg(int signum, char** pMsg, int64_t clusterId, int64_t 
 
 int32_t dumpConfToDataBlock(SSDataBlock* pBlock, int32_t startCol, char* likePattern, uint8_t showPrivMask);
 
+// colMaskSet is 0 when the caller needs every column; otherwise bit (colId - 1) of colMask
+// marks a column that must be built. The helper compares the block column index `col`
+// against the mask bit directly, so callers must pass startCol = firstColId - 1 (the only
+// current masked caller, ins_dnode_variables, satisfies this with startCol = 1). Unrequested
+// columns are emitted as NULL, keeping the row count and the remaining columns unchanged.
+int32_t dumpConfToDataBlockEx(SSDataBlock* pBlock, int32_t startCol, char* likePattern, uint8_t showPrivMask,
+                              bool colMaskSet, const uint8_t* colMask);
+
 #define TSMA_RES_STB_POSTFIX          "_tsma_res_stb_"
 #define MD5_OUTPUT_LEN                32
 #define TSMA_RES_STB_EXTRA_COLUMN_NUM 4  // 3 columns: _wstart, _wend, _wduration, 1 tag: tbname

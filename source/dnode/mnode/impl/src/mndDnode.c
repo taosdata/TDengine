@@ -42,6 +42,7 @@
 #include "mndUser.h"
 #include "mndVgroup.h"
 #include "taos_monitor.h"
+#include "tsimplehash.h"
 #include "tconfig.h"
 #include "tencrypt.h"
 #include "tjson.h"
@@ -531,9 +532,13 @@ int32_t mndGetDbSize(SMnode *pMnode) {
   return sdbGetSize(pSdb, SDB_DB);
 }
 
-bool mndIsDnodeOnline(SDnodeObj *pDnode, int64_t curMs) {
+bool mndIsDnodeOnlineReadOnly(const SDnodeObj *pDnode, int64_t curMs) {
   int64_t interval = TABS(pDnode->lastAccessTime - curMs);
-  if (interval > (int64_t)tsStatusTimeoutMs) {
+  return interval <= (int64_t)tsStatusTimeoutMs;
+}
+
+bool mndIsDnodeOnline(SDnodeObj *pDnode, int64_t curMs) {
+  if (!mndIsDnodeOnlineReadOnly(pDnode, curMs)) {
     if (pDnode->rebootTime > 0 && pDnode->offlineReason == DND_REASON_ONLINE) {
       pDnode->offlineReason = DND_REASON_STATUS_MSG_TIMEOUT;
     }
@@ -2309,44 +2314,54 @@ static int32_t mndRetrieveConfigs(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *p
   int32_t cols = 0;
   int32_t code = 0;
   int32_t lino = 0;
+  bool    needValue = mndShowColRequested(pShow, 1);
+
+#define SET_CFG_VAL(fmt, ...)                                                          \
+  do {                                                                                 \
+    if (needValue) {                                                                   \
+      (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, fmt, __VA_ARGS__);     \
+    }                                                                                  \
+  } while (0)
 
   cfgOpts[totalRows] = "statusIntervalMs";
-  (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, "%d", tsStatusIntervalMs);
+  SET_CFG_VAL("%d", tsStatusIntervalMs);
   totalRows++;
 
   cfgOpts[totalRows] = "timezone";
-  (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, "%s", tsTimezoneStr);
+  SET_CFG_VAL("%s", tsTimezoneStr);
   totalRows++;
 
   cfgOpts[totalRows] = "locale";
-  (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, "%s", tsLocale);
+  SET_CFG_VAL("%s", tsLocale);
   totalRows++;
 
   cfgOpts[totalRows] = "charset";
-  (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, "%s", tsCharset);
+  SET_CFG_VAL("%s", tsCharset);
   totalRows++;
 
   cfgOpts[totalRows] = "monitor";
-  (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, "%d", tsEnableMonitor);
+  SET_CFG_VAL("%d", tsEnableMonitor);
   totalRows++;
 
   cfgOpts[totalRows] = "monitorInterval";
-  (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, "%d", tsMonitorInterval);
+  SET_CFG_VAL("%d", tsMonitorInterval);
   totalRows++;
 
   cfgOpts[totalRows] = "slowLogThreshold";
-  (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, "%d", tsSlowLogThreshold);
+  SET_CFG_VAL("%d", tsSlowLogThreshold);
   totalRows++;
 
   cfgOpts[totalRows] = "slowLogMaxLen";
-  (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, "%d", tsSlowLogMaxLen);
+  SET_CFG_VAL("%d", tsSlowLogMaxLen);
   totalRows++;
 
   char scopeStr[64] = {0};
   getSlowLogScopeString(tsSlowLogScope, scopeStr);
   cfgOpts[totalRows] = "slowLogScope";
-  (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, "%s", scopeStr);
+  SET_CFG_VAL("%s", scopeStr);
   totalRows++;
+
+#undef SET_CFG_VAL
 
   char buf[TSDB_CONFIG_OPTION_LEN + VARSTR_HEADER_SIZE] = {0};
   char bufVal[TSDB_CONFIG_VALUE_LEN + VARSTR_HEADER_SIZE] = {0};
@@ -2358,9 +2373,12 @@ static int32_t mndRetrieveConfigs(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *p
     SColumnInfoData *pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
     TAOS_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)buf, false), &lino, _OVER);
 
-    STR_WITH_MAXSIZE_TO_VARSTR(bufVal, cfgVals[i], TSDB_CONFIG_VALUE_LEN);
+    if (needValue) {
+      STR_WITH_MAXSIZE_TO_VARSTR(bufVal, cfgVals[i], TSDB_CONFIG_VALUE_LEN);
+    }
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    TAOS_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)bufVal, false), &lino, _OVER);
+    TAOS_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, needValue ? (const char *)bufVal : NULL, !needValue), &lino,
+                    _OVER);
 
     numOfRows++;
   }
@@ -2373,6 +2391,57 @@ _OVER:
 
 static void mndCancelGetNextConfig(SMnode *pMnode, void *pIter) {}
 
+// Position of `vnodes` in dnodesSchema.
+#define MND_DNODE_VNODES_COL_IDX 2
+
+static bool mndSumDnodeVnodesFp(SMnode *pMnode, void *pObj, void *p1, void *p2, void *p3) {
+  SVgObj    *pVgroup = pObj;
+  SSHashObj *pMap = p1;
+  int32_t   *pCode = p2;
+
+  for (int32_t v = 0; v < pVgroup->replica; ++v) {
+    int32_t  dnodeId = pVgroup->vnodeGid[v].dnodeId;
+    int32_t *pNum = tSimpleHashGet(pMap, &dnodeId, sizeof(dnodeId));
+    if (pNum != NULL) {
+      (*pNum)++;
+      continue;
+    }
+    int32_t one = 1;
+    int32_t code = tSimpleHashPut(pMap, &dnodeId, sizeof(dnodeId), &one, sizeof(one));
+    if (code != 0) {
+      *pCode = code;
+      return false;
+    }
+  }
+  return true;
+}
+
+// Builds dnodeId -> vnode count once per page so that mndGetVnodesNum() does
+// not walk the whole SDB_VGROUP table for every dnode row.
+static int32_t mndBuildDnodeVnodesHash(SMnode *pMnode, SSHashObj **ppMap) {
+  SSHashObj *pMap =
+      tSimpleHashInit(sdbGetSize(pMnode->pSdb, SDB_DNODE), taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT));
+  if (pMap == NULL) {
+    TAOS_RETURN(terrno);
+  }
+
+  int32_t code = 0;
+  sdbTraverse(pMnode->pSdb, SDB_VGROUP, mndSumDnodeVnodesFp, pMap, &code, NULL);
+  if (code != 0) {
+    tSimpleHashCleanup(pMap);
+    TAOS_RETURN(code);
+  }
+
+  *ppMap = pMap;
+  TAOS_RETURN(code);
+}
+
+// The dnodeId -> vnode count map lives in pShow->pShowCache so it is built once and reused
+// across pages instead of being rebuilt for every page.
+static void mndFreeDnodeShowCache(void *p) {
+  tSimpleHashCleanup((SSHashObj *)p);
+}
+
 static int32_t mndRetrieveDnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows) {
   SMnode    *pMnode = pReq->info.node;
   SSdb      *pSdb = pMnode->pSdb;
@@ -2384,6 +2453,20 @@ static int32_t mndRetrieveDnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
   char       buf[TSDB_EP_LEN + VARSTR_HEADER_SIZE];
   int32_t    code = 0;
   int32_t    lino = 0;
+  bool       needVnodes = mndShowColRequested(pShow, MND_DNODE_VNODES_COL_IDX);
+  SSHashObj *pVnodes = (SSHashObj *)pShow->pShowCache;
+  bool       vnodesCached = (pVnodes != NULL);
+
+  if (needVnodes && pVnodes == NULL) {
+    code = mndBuildDnodeVnodesHash(pMnode, &pVnodes);
+    if (code != 0) {
+      mError("failed to build dnode vnodes hash since %s", tstrerror(code));
+      return code;
+    }
+    pShow->pShowCache = pVnodes;
+    pShow->freeShowCache = mndFreeDnodeShowCache;
+    vnodesCached = true;
+  }
 
   while (numOfRows < rows) {
     pShow->pIter = sdbFetchAll(pSdb, SDB_DNODE, pShow->pIter, (void **)&pDnode, &objStatus, true);
@@ -2401,8 +2484,13 @@ static int32_t mndRetrieveDnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
     RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, buf, false), pDnode, &lino, _OVER);
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    int16_t id = mndGetVnodesNum(pMnode, pDnode->id);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&id, false), pDnode, &lino, _OVER);
+    if (needVnodes) {
+      int32_t *pNum = tSimpleHashGet(pVnodes, &pDnode->id, sizeof(pDnode->id));
+      int16_t  id = pNum != NULL ? (int16_t)(*pNum) : 0;
+      RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&id, false), pDnode, &lino, _OVER);
+    } else {
+      colDataSetNULL(pColInfo, numOfRows);
+    }
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
     RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&pDnode->numOfSupportVnodes, false), pDnode,
@@ -2450,7 +2538,12 @@ static int32_t mndRetrieveDnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
   }
 
 _OVER:
-  if (code != 0) mError("failed to retrieve dnodes at line:%d since %s", lino, tstrerror(code));
+  if (code != 0) {
+    mError("failed to retrieve dnodes at line:%d since %s", lino, tstrerror(code));
+    if (!vnodesCached) tSimpleHashCleanup(pVnodes);
+    return code;  // negative: propagate instead of silently truncating the page
+  }
+  if (!vnodesCached) tSimpleHashCleanup(pVnodes);
 
   pShow->numOfRows += numOfRows;
   return numOfRows;

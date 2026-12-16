@@ -27,6 +27,7 @@
 #include "querynodes.h"
 #include "streamReader.h"
 #include "systable.h"
+#include "syscond.h"
 #include "tcommon.h"
 #include "tdef.h"
 #include "tname.h"
@@ -124,9 +125,19 @@ typedef struct SSysTableScanInfo {
     };
   };
   SNode*              pCondition;  // db_name filter condition, to discard data that are not in current database
+  SSysTableCond       cond;        // extracted top-level AND units (see syscond.h)
+  SSysCondColMap      condCols;    // schema colId per system table column, -1 when absent
+  bool                condDisabled;  // filter is in scalarMode, metadata unknown, or the filter is skipped
+  bool                colPruningDisabled;  // a condition column is missing from matchInfo: keep all columns
+  int64_t             nEntriesSeen;  // scan statistics (debug log, test assertions)
+  int64_t             nStbFetch;
+  int64_t             nRowsBuilt;
+  bool                filterUsesTbname;  // block filter references the tbname pseudo column
+  SSDataBlock*        pScratchBlock;      // reusable metadata block for local scans
+  char                scratchTable[TSDB_TABLE_NAME_LEN];
+  SHashObj*           pStbBrief;   // suid -> SSysStbBrief* (super table summary cache)
   SMTbCursor*         pCur;        // cursor for iterate the local table meta store.
   SSysTableIndex*     pIdx;        // idx for local table meta
-  SHashObj*           pSchema;
   SColMatchInfo       matchInfo;
   SName               name;
   SSDataBlock*        pRes;
@@ -138,9 +149,21 @@ typedef struct SSysTableScanInfo {
   SReadHandle*        pHandle;
   SStorageAPI*        pAPI;
 
+  // table_name EQ/IN point lookup over a name list (ins_columns / ins_tags):
+  // next name index for the multi-call continuation when a block fills up.
+  int32_t             nameListIdx;
+
+  // Pre-lookup schema skip (cursor entryFilter): 0 off, 1 columns, 2 tags. When
+  // set, children of a physical super table whose schema cannot satisfy the
+  // extracted col_*/tag_* units are skipped before their table.db read.
+  int8_t              schemaSkipMode;
+  // 1-entry memo for sysSchemaSkipEntryFilter: children of the same super table
+  // are usually adjacent in uid order, so only the first one pays the lookup.
+  tb_uid_t            schemaSkipLastSuid;
+  int8_t              schemaSkipLastVerdict;  // -1 unknown, 0 keep, 1 veto
+
   // file set iterate
   struct SFileSetReader* pFileSetReader;
-  SHashObj*              pExtSchema;
 
   // for virtual supertable scan
   STableListInfo* pSubTableListInfo;
@@ -183,17 +206,6 @@ typedef struct SSysTableScanInfo {
   // from the mnode once per scan for both.
   SHashObj* pVtbRefTableCache;
 
-  // tag_name equality pre-filter, extracted from pCondition per scan call (same
-  // helper as the db_name/stable_name pre-filter): the tag name is known from
-  // the local tag schema before any ref resolution, so the fill loop can skip
-  // tags the block-level filter would discard without firing ref-fetch RPCs
-  bool hasCondTagName;
-  char condTagName[TSDB_COL_NAME_LEN];
-
-  // tag_type equality pre-filter, same idea: the formatted type string is
-  // derived from the local schema before any ref resolution
-  bool hasCondTagType;
-  char condTagType[32];
 } SSysTableScanInfo;
 
 // Lightweight wrapper passed as RPC callback param; stores only the ref ID so
@@ -292,7 +304,22 @@ static char* SYSTABLE_SPECIAL_COL[] = {"db_name", "vgroup_id"};
 
 static int32_t        buildSysDbTableInfo(const SSysTableScanInfo* pInfo, int32_t capacity);
 static SSDataBlock*   buildInfoSchemaTableMetaBlock(char* tableName);
+static SSDataBlock*   sysGetScratchBlock(SSysTableScanInfo* pInfo, const char* tableName);
+static void           sysReleaseAccumBlock(SSysTableScanInfo* pInfo, SSDataBlock* pBlock);
+static void           sysScanLogStats(const SSysTableScanInfo* pInfo, const char* tableName,
+                                      SExecTaskInfo* pTaskInfo);
+static bool           sysColsMayKeepEntry(const SSysTableScanInfo* pInfo, const SSchemaWrapper* pSchema,
+                                          const SExtSchema* pExtSchema);
+static bool           sysOwnColsMayKeepEntry(const SSysTableScanInfo* pInfo, const SVChildOwnSchema* pOwn);
+static bool           sysTagsMayKeepEntry(const SSysTableScanInfo* pInfo, const SSchemaWrapper* pTagSchema);
+static bool           sysOwnTagsMayKeepEntry(const SSysTableScanInfo* pInfo, const SVChildOwnSchema* pOwn);
+static bool           sysSchemaSkipEntryFilter(void* arg, tb_uid_t uid, tb_uid_t suid);
 static void           destroySysScanOperator(void* param);
+
+// schemaSkipMode values
+#define SYS_SCHEMA_SKIP_OFF  0
+#define SYS_SCHEMA_SKIP_COLS 1
+#define SYS_SCHEMA_SKIP_TAGS 2
 static int32_t        loadSysTableCallback(void* param, SDataBuf* pMsg, int32_t code);
 static __optSysFilter optSysGetFilterFunc(int32_t ctype, bool* reverse, bool* equal);
 static int            tableUidCompare(const void* a, const void* b);
@@ -369,14 +396,193 @@ static int32_t sysTxnStbNumOfCols(const SSysTableScanInfo* pInfo, const SMetaEnt
   return pStb->stbEntry.schemaRow.nCols;
 }
 
-static int32_t sysTableUserTagsFillOneTableTags(const SSysTableScanInfo* pInfo, SMetaReader* smrSuperTable,
+#define SYS_BRIEF_BASE       0x1
+#define SYS_BRIEF_ROW_SCHEMA 0x2
+#define SYS_BRIEF_TAG_SCHEMA 0x4
+#define SYS_BRIEF_MAX        8192
+
+// Max table_name EQ/IN literals resolved under one meta read lock. Longer
+// lists are served by repeated batches (the scan never falls back to a full
+// cursor scan just because the list is long).
+#define SYS_TABLE_NAME_POINT_LOOKUP_MAX 64
+
+typedef struct SSysStbBrief {
+  tb_uid_t        suid;
+  char            name[TSDB_TABLE_NAME_LEN];
+  int8_t          flags;
+  int8_t          securityLevel;
+  int64_t         ownerId;
+  int32_t         nCols;
+  SSchemaWrapper* pRowSchema;
+  SExtSchema*     pExtSchemas;
+  SSchemaWrapper* pTagSchema;
+} SSysStbBrief;
+
+static void sysStbBriefFreeHash(void* p) {
+  if (p == NULL || *(SSysStbBrief**)p == NULL) return;
+  SSysStbBrief* b = *(SSysStbBrief**)p;
+  if (b->pRowSchema != NULL) tDeleteSchemaWrapper(b->pRowSchema);
+  taosMemoryFreeClear(b->pExtSchemas);
+  if (b->pTagSchema != NULL) tDeleteSchemaWrapper(b->pTagSchema);
+  taosMemoryFree(b);
+}
+
+static int32_t sysStbBriefFill(SSysTableScanInfo* pInfo, uint32_t need, const SMetaEntry* pStb,
+                               SSysStbBrief** ppBrief) {
+  SSysStbBrief* b = taosMemoryCalloc(1, sizeof(SSysStbBrief));
+  if (b == NULL) return terrno;
+  b->suid = pStb->uid;
+  tstrncpy(b->name, pStb->name, sizeof(b->name));
+  b->flags = pStb->flags;
+  b->securityLevel = pStb->stbEntry.securityLevel;
+  b->ownerId = pStb->stbEntry.ownerId;
+  b->nCols = pStb->stbEntry.schemaRow.nCols;
+
+  if ((need & SYS_BRIEF_ROW_SCHEMA) != 0) {
+    SSchemaWrapper* pRow = (SSchemaWrapper*)&pStb->stbEntry.schemaRow;
+    SExtSchema*     pExt = pStb->pExtSchemas;
+    sysTxnOverrideStbCols(pInfo, pStb->uid, &pRow, &pExt);
+    b->nCols = pRow->nCols;
+    b->pRowSchema = tCloneSSchemaWrapper(pRow);
+    if (pRow->pSchema != NULL && b->pRowSchema == NULL) {
+      taosMemoryFree(b);
+      return terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+    }
+    if (pExt != NULL && pRow->nCols > 0) {
+      b->pExtSchemas = taosMemoryMalloc((size_t)pRow->nCols * sizeof(SExtSchema));
+      if (b->pExtSchemas == NULL) {
+        if (b->pRowSchema != NULL) tDeleteSchemaWrapper(b->pRowSchema);
+        taosMemoryFree(b);
+        return terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+      }
+      memcpy(b->pExtSchemas, pExt, (size_t)pRow->nCols * sizeof(SExtSchema));
+    }
+  }
+
+  if ((need & SYS_BRIEF_TAG_SCHEMA) != 0) {
+    const SSchemaWrapper* pTag = sysTxnStbTagSchema(pInfo, pStb);
+    if (pTag->pSchema == NULL) {
+      // A tag-less schema (possible for an in-txn ALTER STABLE) must still
+      // yield a non-NULL wrapper: callers dereference nCols directly.
+      b->pTagSchema = taosMemoryCalloc(1, sizeof(SSchemaWrapper));
+      if (b->pTagSchema == NULL) {
+        if (b->pRowSchema != NULL) tDeleteSchemaWrapper(b->pRowSchema);
+        taosMemoryFreeClear(b->pExtSchemas);
+        taosMemoryFree(b);
+        return terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+      }
+    } else {
+      b->pTagSchema = tCloneSSchemaWrapper(pTag);
+    }
+    if (pTag->pSchema != NULL && b->pTagSchema == NULL) {
+      if (b->pRowSchema != NULL) tDeleteSchemaWrapper(b->pRowSchema);
+      taosMemoryFreeClear(b->pExtSchemas);
+      taosMemoryFree(b);
+      return terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+    }
+  }
+
+  *ppBrief = b;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t sysStbBriefEnsureHash(SSysTableScanInfo* pInfo) {
+  if (pInfo->pStbBrief != NULL) return TSDB_CODE_SUCCESS;
+  pInfo->pStbBrief = taosHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);
+  if (pInfo->pStbBrief == NULL) return terrno;
+  taosHashSetFreeFp(pInfo->pStbBrief, sysStbBriefFreeHash);
+  return TSDB_CODE_SUCCESS;
+}
+
+// Insert an already-filled brief into the per-scan summary cache. Takes ownership
+// of b on every path: on success the cache owns it, on failure it is freed.
+static int32_t sysStbBriefInsert(SSysTableScanInfo* pInfo, SSysStbBrief* b) {
+  int32_t code = sysStbBriefEnsureHash(pInfo);
+  if (code != TSDB_CODE_SUCCESS) {
+    sysStbBriefFreeHash(&b);
+    return code;
+  }
+
+  if (taosHashGetSize(pInfo->pStbBrief) >= SYS_BRIEF_MAX) {
+    taosHashCleanup(pInfo->pStbBrief);
+    pInfo->pStbBrief = NULL;
+    code = sysStbBriefEnsureHash(pInfo);
+    if (code != TSDB_CODE_SUCCESS) {
+      sysStbBriefFreeHash(&b);
+      return code;
+    }
+  }
+
+  code = taosHashPut(pInfo->pStbBrief, &b->suid, sizeof(tb_uid_t), &b, POINTER_BYTES);
+  if (code == TSDB_CODE_DUP_KEY) {
+    // A concurrent or earlier fill already installed the entry: keep that one.
+    sysStbBriefFreeHash(&b);
+    return TSDB_CODE_SUCCESS;
+  }
+  if (code != TSDB_CODE_SUCCESS) {
+    sysStbBriefFreeHash(&b);
+    return code;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+// Cache a super table summary from an entry the caller has already decoded and
+// holds, avoiding the re-read a sysStbBriefGet miss would pay.
+static int32_t sysStbBriefSeed(SSysTableScanInfo* pInfo, uint32_t need, const SMetaEntry* pStb) {
+  SSysStbBrief* b = NULL;
+  int32_t       code = sysStbBriefFill(pInfo, need, pStb, &b);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  return sysStbBriefInsert(pInfo, b);
+}
+
+static int32_t sysStbBriefGet(SSysTableScanInfo* pInfo, SStorageAPI* pAPI, tb_uid_t suid, uint32_t need,
+                              int32_t lockMode, const SSysStbBrief** ppBrief) {
+  int32_t code = sysStbBriefEnsureHash(pInfo);
+  if (code != TSDB_CODE_SUCCESS) return code;
+
+  void* p = taosHashGet(pInfo->pStbBrief, &suid, sizeof(tb_uid_t));
+  if (p != NULL) {
+    *ppBrief = *(SSysStbBrief**)p;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  ++pInfo->nStbFetch;
+  SMetaReader mr = {0};
+  pAPI->metaReaderFn.initReader(&mr, pInfo->readHandle.vnode, lockMode, &pAPI->metaFn, pInfo->readHandle.txnId);
+  mr.txnId = pInfo->readHandle.txnId;
+  code = pAPI->metaReaderFn.getTableEntryByUid(&mr, suid);
+  if (code != TSDB_CODE_SUCCESS) {
+    pAPI->metaReaderFn.clearReader(&mr);
+    return code;
+  }
+  SSysStbBrief* b = NULL;
+  code = sysStbBriefFill(pInfo, need, &mr.me, &b);
+  pAPI->metaReaderFn.clearReader(&mr);
+  if (code != TSDB_CODE_SUCCESS) return code;
+
+  code = sysStbBriefInsert(pInfo, b);
+  if (code != TSDB_CODE_SUCCESS) return code;
+
+  p = taosHashGet(pInfo->pStbBrief, &suid, sizeof(tb_uid_t));
+  *ppBrief = p != NULL ? *(SSysStbBrief**)p : NULL;
+  return *ppBrief != NULL ? TSDB_CODE_SUCCESS : TSDB_CODE_INTERNAL_ERROR;
+}
+
+static void sysStbBriefClear(SSysTableScanInfo* pInfo) {
+  if (pInfo->pStbBrief != NULL) {
+    taosHashCleanup(pInfo->pStbBrief);
+    pInfo->pStbBrief = NULL;
+  }
+}
+
+static int32_t sysTableUserTagsFillOneTableTags(const SSysTableScanInfo* pInfo, const SSysStbBrief* pBrief,
                                                 SMetaReader* smrChildTable, const char* dbname, const char* tableName,
                                                 int32_t* pNumOfRows, const SSDataBlock* dataBlock,
                                                 uint64_t reqId, SExecTaskInfo* pTaskInfo);
 
-static int32_t sysTableUserColsFillOneTableCols(const char* dbname, int32_t* pNumOfRows, const SSDataBlock* dataBlock,
-                                                char* tName, SSchemaWrapper* schemaRow, SExtSchema* extSchemaRow,
-                                                char* tableType, SColRefWrapper* colRef,
+static int32_t sysTableUserColsFillOneTableCols(const SSysTableScanInfo* pInfo, const char* dbname, int32_t* pNumOfRows,
+                                                const SSDataBlock* dataBlock, char* tName, SSchemaWrapper* schemaRow,
+                                                SExtSchema* extSchemaRow, char* tableType, SColRefWrapper* colRef,
                                                 const SVChildOwnSchema* pOwn, const SVtableReferenceExt* pReferenceExt);
 
 static int32_t sysTableUserColsFillOneVirtualTableCols(const SSysTableScanInfo* pInfo, const char* dbname,
@@ -662,6 +868,10 @@ static int32_t sysTableFillVirtualRefWithOwned(const SSysTableScanInfo *pInfo, S
 
 static int32_t vtbRefCopyColRefs(const SColRef *pSrc, int32_t numOfRefs, SColRef **ppDst);
 
+// Non-jumping variant for callers that hold a stack-local meta reader: the
+// caller must release the reader before propagating a failure.
+static int32_t relocateAndFilterSysTagsScanResultRet(SSysTableScanInfo* pInfo, int32_t numOfRows,
+                                                     SSDataBlock* dataBlock, SFilterInfo* pFilterInfo);
 static void relocateAndFilterSysTagsScanResult(SSysTableScanInfo* pInfo, int32_t numOfRows, SSDataBlock* dataBlock,
                                                SFilterInfo* pFilterInfo, SExecTaskInfo* pTaskInfo);
 
@@ -1002,138 +1212,413 @@ __optSysFilter optSysGetFilterFunc(int32_t ctype, bool* reverse, bool* equal) {
   return NULL;
 }
 
-static bool sysTableIsOperatorCondOnOneTable(SNode* pCond, char* condTable) {
-  SOperatorNode* node = (SOperatorNode*)pCond;
-  if (node->opType == OP_TYPE_EQUAL) {
-    if (nodeType(node->pLeft) == QUERY_NODE_COLUMN &&
-        strcasecmp(nodesGetNameFromColumnNode(node->pLeft), "table_name") == 0 &&
-        nodeType(node->pRight) == QUERY_NODE_VALUE) {
-      SValueNode* pValue = (SValueNode*)node->pRight;
-      if (pValue->node.resType.type == TSDB_DATA_TYPE_NCHAR || pValue->node.resType.type == TSDB_DATA_TYPE_VARCHAR) {
-        char* value = nodesGetValueFromNode(pValue);
-        tstrncpy(condTable, varDataVal(value), TSDB_TABLE_NAME_LEN);
-        return true;
-      }
+typedef struct SSysTbnameSlotCtx {
+  int32_t slot;
+  bool    found;
+} SSysTbnameSlotCtx;
+
+static EDealRes sysCondUsesTbnameSlot(SNode* pNode, void* pContext) {
+  SSysTbnameSlotCtx* pCtx = (SSysTbnameSlotCtx*)pContext;
+  if (nodeType(pNode) == QUERY_NODE_COLUMN) {
+    SColumnNode* pCol = (SColumnNode*)pNode;
+    if (pCol->slotId == pCtx->slot) {
+      pCtx->found = true;
+      return DEAL_RES_END;
     }
+  }
+  return DEAL_RES_CONTINUE;
+}
+
+static const SSysTableMeta* findSysTableMeta(const char* tableName) {
+  size_t               size = 0;
+  const SSysTableMeta* pMeta = NULL;
+  getInfosDbMeta(&pMeta, &size);
+  for (int32_t i = 0; i < (int32_t)size; ++i) {
+    if (strcmp(pMeta[i].name, tableName) == 0) return &pMeta[i];
+  }
+  getPerfDbMeta(&pMeta, &size);
+  for (int32_t i = 0; i < (int32_t)size; ++i) {
+    if (strcmp(pMeta[i].name, tableName) == 0) return &pMeta[i];
+  }
+  return NULL;
+}
+
+static const char* sysTableTypeName(int32_t tableType) {
+  switch (tableType) {
+    case TSDB_CHILD_TABLE:
+      return "CHILD_TABLE";
+    case TSDB_NORMAL_TABLE:
+      return "NORMAL_TABLE";
+    case TSDB_VIRTUAL_CHILD_TABLE:
+      return "VIRTUAL_CHILD_TABLE";
+    case TSDB_VIRTUAL_NORMAL_TABLE:
+      return "VIRTUAL_NORMAL_TABLE";
+    case TSDB_SUPER_TABLE:
+      return "SUPER_TABLE";
+    default:
+      return "";
+  }
+}
+
+static void sysApplySuidFilter(SSysTableScanInfo* pInfo, const SArray* pSuids) {
+  if (pInfo->pCur == NULL || pSuids == NULL || taosArrayGetSize(pSuids) != 1) return;
+  pInfo->pCur->hasSuidFilter = true;
+  pInfo->pCur->suidFilter = *(uint64_t*)taosArrayGet(pSuids, 0);
+}
+
+static bool sysUidInList(const SArray* pSuids, uint64_t uid) {
+  if (pSuids == NULL) return true;
+  for (int32_t i = 0; i < taosArrayGetSize(pSuids); ++i) {
+    if (*(uint64_t*)taosArrayGet(pSuids, i) == uid) return true;
   }
   return false;
 }
 
-static bool sysTableIsOperatorCondOnOneVTableName(SNode* pCond, char* condTable) {
-  SOperatorNode* node = (SOperatorNode*)pCond;
-  if (node->opType == OP_TYPE_EQUAL) {
-    if (nodeType(node->pLeft) == QUERY_NODE_COLUMN &&
-        strcasecmp(nodesGetNameFromColumnNode(node->pLeft), "virtual_table_name") == 0 &&
-        nodeType(node->pRight) == QUERY_NODE_VALUE) {
-      SValueNode* pValue = (SValueNode*)node->pRight;
-      if (pValue->node.resType.type == TSDB_DATA_TYPE_NCHAR || pValue->node.resType.type == TSDB_DATA_TYPE_VARCHAR) {
-        char* value = nodesGetValueFromNode(pValue);
-        tstrncpy(condTable, varDataVal(value), TSDB_TABLE_NAME_LEN);
-        return true;
-      }
-    }
+static bool sysScanNeedCol(const SSysTableScanInfo* pInfo, int32_t colId) {
+  if (pInfo->colPruningDisabled || colId <= 0) return true;
+  for (int32_t i = 0; i < taosArrayGetSize(pInfo->matchInfo.pList); ++i) {
+    SColMatchItem* pItem = taosArrayGet(pInfo->matchInfo.pList, i);
+    if (pItem->colId == colId) return true;
   }
   return false;
 }
 
-static bool sysTableIsCondOnOneVTableName(SNode* pCond, char* condTable) {
-  if (pCond == NULL) {
+static bool sysScanNeedAnyCol(const SSysTableScanInfo* pInfo, int32_t colLo, int32_t colHi) {
+  if (pInfo->colPruningDisabled) return true;
+  for (int32_t i = 0; i < taosArrayGetSize(pInfo->matchInfo.pList); ++i) {
+    SColMatchItem* pItem = taosArrayGet(pInfo->matchInfo.pList, i);
+    if (pItem->colId >= colLo && pItem->colId <= colHi) return true;
+  }
+  return false;
+}
+
+static bool sysEntryKeepTables(const SSysTableScanInfo* pInfo, const SMetaEntry* pMe) {
+  if (pInfo->condDisabled || pInfo->cond.nUnits == 0) return true;
+  const SSysCondColMap* c = &pInfo->condCols;
+  char                  name[TSDB_TABLE_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
+  STR_TO_VARSTR(name, pMe->name);
+  if (c->table_name > 0 && !sysCondKeep(&pInfo->cond, c->table_name, name)) return false;
+  if (c->type > 0) {
+    char type[64 + VARSTR_HEADER_SIZE] = {0};
+    STR_TO_VARSTR(type, sysTableTypeName(pMe->type));
+    if (!sysCondKeep(&pInfo->cond, c->type, type)) return false;
+  }
+  if (c->uid > 0 && !sysCondKeep(&pInfo->cond, c->uid, &pMe->uid)) return false;
+
+  // Match row construction exactly: a column the row writes as NULL is discarded by
+  // the block filter for every extracted operator.
+  int32_t ttl = 0;
+  int64_t ctime = 0;
+  bool    ttlNull = true;
+  bool    ctimeNull = true;
+  if (pMe->type == TSDB_CHILD_TABLE) {
+    ttl = pMe->ctbEntry.ttlDays;
+    ttlNull = false;
+    ctime = pMe->ctbEntry.btime;
+    ctimeNull = false;
+  } else if (pMe->type == TSDB_NORMAL_TABLE) {
+    ttl = pMe->ntbEntry.ttlDays;
+    ttlNull = false;
+    ctime = pMe->ntbEntry.btime;
+    ctimeNull = false;
+  } else if (pMe->type == TSDB_VIRTUAL_NORMAL_TABLE) {
+    ctime = pMe->ntbEntry.btime;
+    ctimeNull = false;  // virtual normal ttl is written as NULL
+  } else if (pMe->type == TSDB_VIRTUAL_CHILD_TABLE) {
+    ctime = pMe->ctbEntry.btime;
+    ctimeNull = false;  // virtual child ttl is written as NULL
+  }
+  // The colIds above exist for every schema; only a column that actually has an
+  // extracted unit may discard a row. A virtual table writes ttl as NULL, so
+  // testing "c->ttl > 0" alone would drop every virtual row whenever the query
+  // has any other filter.
+  if (c->ttl > 0 && sysCondHasCol(&pInfo->cond, c->ttl) &&
+      (ttlNull || !sysCondKeep(&pInfo->cond, c->ttl, &ttl))) {
     return false;
   }
-  if (nodeType(pCond) == QUERY_NODE_LOGIC_CONDITION) {
-    SLogicConditionNode* node = (SLogicConditionNode*)pCond;
-    if (LOGIC_COND_TYPE_AND == node->condType) {
-      SNode* pChild = NULL;
-      FOREACH(pChild, node->pParameterList) {
-        if (QUERY_NODE_OPERATOR == nodeType(pChild) && sysTableIsOperatorCondOnOneVTableName(pChild, condTable)) {
-          return true;
-        }
-      }
-    }
-  }
-
-  if (QUERY_NODE_OPERATOR == nodeType(pCond)) {
-    return sysTableIsOperatorCondOnOneVTableName(pCond, condTable);
-  }
-
-  return false;
-}
-
-static bool sysTableIsCondOnOneTable(SNode* pCond, char* condTable) {
-  if (pCond == NULL) {
+  if (c->create_time > 0 && sysCondHasCol(&pInfo->cond, c->create_time) &&
+      (ctimeNull || !sysCondKeep(&pInfo->cond, c->create_time, &ctime))) {
     return false;
   }
-  if (nodeType(pCond) == QUERY_NODE_LOGIC_CONDITION) {
-    SLogicConditionNode* node = (SLogicConditionNode*)pCond;
-    if (LOGIC_COND_TYPE_AND == node->condType) {
-      SNode* pChild = NULL;
-      FOREACH(pChild, node->pParameterList) {
-        if (QUERY_NODE_OPERATOR == nodeType(pChild) && sysTableIsOperatorCondOnOneTable(pChild, condTable)) {
-          return true;
-        }
-      }
-    }
-  }
-
-  if (QUERY_NODE_OPERATOR == nodeType(pCond)) {
-    return sysTableIsOperatorCondOnOneTable(pCond, condTable);
-  }
-
-  return false;
+  return true;
 }
 
-// Generic form of sysTableIsOperatorCondOnOneTable: matches `<colName> = 'literal'`.
-// Compares colName (falling back to userAlias) rather than
-// nodesGetNameFromColumnNode alone: after the planner's setConditionsSlotId
-// the serialized physical plan arrives with userAlias empty (see the same
-// workaround in sysTableScanUserTables).
-// VARCHAR literals only: an uncoerced NCHAR literal is UCS4-encoded and would
-// byte-mismatch the stored UTF-8 name  -  better to fall back to the block-level
-// filter than to skip matching rows.
-static bool sysTableIsOperatorCondOnColumn(SNode* pCond, const char* colName, char* condVal, int32_t valBufLen) {
-  SOperatorNode* node = (SOperatorNode*)pCond;
-  if (node->opType == OP_TYPE_EQUAL) {
-    if (nodeType(node->pLeft) == QUERY_NODE_COLUMN && nodeType(node->pRight) == QUERY_NODE_VALUE) {
-      SColumnNode* pCol = (SColumnNode*)node->pLeft;
-      const char*  pColName = pCol->colName[0] ? pCol->colName : pCol->node.userAlias;
-      if (strcasecmp(pColName, colName) == 0) {
-        SValueNode* pValue = (SValueNode*)node->pRight;
-        if (pValue->node.resType.type == TSDB_DATA_TYPE_VARCHAR) {
-          char* value = nodesGetValueFromNode(pValue);
-          tstrncpy(condVal, varDataVal(value), valBufLen);
-          return true;
-        }
-      }
-    }
+static bool sysEntryKeepTags(const SSysTableScanInfo* pInfo, const SMetaEntry* pMe) {
+  if (pInfo->condDisabled || pInfo->cond.nUnits == 0) return true;
+  const SSysCondColMap* c = &pInfo->condCols;
+  if (c->table_name > 0) {
+    char name[TSDB_TABLE_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
+    STR_TO_VARSTR(name, pMe->name);
+    if (!sysCondKeep(&pInfo->cond, c->table_name, name)) return false;
   }
-  return false;
+  return true;
 }
 
-// Extracts a top-level ANDed equality literal on colName; anything more
-// complex (OR/NOT/range) yields false and the caller falls back to the
-// block-level filter.
-static bool sysTableIsCondOnColumn(SNode* pCond, const char* colName, char* condVal, int32_t valBufLen) {
-  if (pCond == NULL) {
-    return false;
+static bool sysEntryKeepCols(const SSysTableScanInfo* pInfo, const SMetaEntry* pMe) {
+  if (pInfo->condDisabled || pInfo->cond.nUnits == 0) return true;
+  if (pMe->type == TSDB_SUPER_TABLE) return true;  // prewarm-only entry, no row is built
+  const SSysCondColMap* c = &pInfo->condCols;
+  if (c->table_name > 0) {
+    char name[TSDB_TABLE_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
+    STR_TO_VARSTR(name, pMe->name);
+    if (!sysCondKeep(&pInfo->cond, c->table_name, name)) return false;
   }
-  if (nodeType(pCond) == QUERY_NODE_LOGIC_CONDITION) {
-    SLogicConditionNode* node = (SLogicConditionNode*)pCond;
-    if (LOGIC_COND_TYPE_AND == node->condType) {
-      SNode* pChild = NULL;
-      FOREACH(pChild, node->pParameterList) {
-        if (QUERY_NODE_OPERATOR == nodeType(pChild) &&
-            sysTableIsOperatorCondOnColumn(pChild, colName, condVal, valBufLen)) {
-          return true;
+  if (c->table_type > 0) {
+    char type[64 + VARSTR_HEADER_SIZE] = {0};
+    STR_TO_VARSTR(type, sysTableTypeName(pMe->type));
+    if (!sysCondKeep(&pInfo->cond, c->table_type, type)) return false;
+  }
+  return true;
+}
+
+// Drop duplicate literals from a table_name EQ/IN name list in place. The meta
+// point-lookup path emits one row set per name, so a repeated literal would
+// otherwise produce duplicate rows that the block-level filter cannot remove.
+// Small lists keep the allocation-free quadratic scan; long lists (served in
+// lock batches) use a hash set so the cost stays linear.
+static void sysCondNameListDedupe(SArray* names) {
+  int32_t n = (int32_t)taosArrayGetSize(names);
+  if (n <= 1) return;
+
+  if (n > 256) {
+    SHashObj* seen =
+        taosHashInit((size_t)n * 2, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false, HASH_NO_LOCK);
+    if (seen != NULL) {
+      int32_t w = 0;
+      for (int32_t i = 0; i < n; ++i) {
+        char*   a = *(char**)taosArrayGet(names, i);
+        int32_t code = taosHashPut(seen, a, strlen(a), NULL, 0);
+        if (code == TSDB_CODE_DUP_KEY) {
+          taosMemoryFree(a);
+          continue;
         }
+        *(char**)taosArrayGet(names, w) = a;
+        ++w;
+      }
+      taosHashCleanup(seen);
+      if (w < n) {
+        taosArrayRemoveBatch(names, w, n - w, NULL);
+      }
+      return;
+    }
+    // Hash allocation failed: fall through to the quadratic form.
+  }
+
+  for (int32_t i = 0; i < n; ++i) {
+    char* a = *(char**)taosArrayGet(names, i);
+    for (int32_t j = i + 1; j < n; ++j) {
+      char* b = *(char**)taosArrayGet(names, j);
+      if (strcmp(a, b) == 0) {
+        taosArrayRemoveP(names, j, sysCondNameFreeDirect);
+        --n;
+        --j;
       }
     }
   }
+}
 
-  if (QUERY_NODE_OPERATOR == nodeType(pCond)) {
-    return sysTableIsOperatorCondOnColumn(pCond, colName, condVal, valBufLen);
+// Outcome of resolving one table_name point-lookup candidate in ins_columns.
+typedef enum {
+  SYS_POINT_NAME_FILLED = 0,  // entry resolved; rows were appended to the block
+  SYS_POINT_NAME_MISSING,     // no table with this name (a no-row, non-error case)
+  SYS_POINT_NAME_SKIPPED,     // entry exists but yields no ins_columns row
+} ESysPointNameResult;
+
+// Append the ins_columns rows of ONE table name to dataBlock at *pNumOfRows.
+// smrTable is caller-owned and already initialized; reusing it for the
+// child -> parent (super table) lookup lets a whole name list be served under a
+// single meta read lock. When the block is about to overflow, the accumulated
+// rows are relocated+filtered first and *pNeedReturn is set so the caller can
+// hand the block back before refilling this name on the next call.
+static int32_t sysTableUserColsFillRowsForName(SOperatorInfo* pOperator, SSysTableScanInfo* pInfo, SStorageAPI* pAPI,
+                                               SMetaReader* smrTable, const char* dbname, const char* rawName,
+                                               SSDataBlock* dataBlock, int32_t* pNumOfRows,
+                                               ESysPointNameResult* pResult, bool* pNeedReturn) {
+  SExecTaskInfo* pTaskInfo = pOperator->pTaskInfo;
+  char           tableName[TSDB_TABLE_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
+  STR_TO_VARSTR(tableName, rawName);
+  *pResult = SYS_POINT_NAME_SKIPPED;
+
+  int32_t code = pAPI->metaReaderFn.getTableEntryByName(smrTable, rawName);
+  if (code != TSDB_CODE_SUCCESS) {
+    if (code == TSDB_CODE_PAR_TABLE_NOT_EXIST || code == TSDB_CODE_TDB_TABLE_NOT_EXIST) {
+      *pResult = SYS_POINT_NAME_MISSING;
+      return TSDB_CODE_SUCCESS;
+    }
+    return code;
   }
 
-  return false;
+  if (smrTable->me.type == TSDB_SUPER_TABLE) {
+    // A super table yields no ins_columns rows; leave the reader reusable.
+    return TSDB_CODE_SUCCESS;
+  }
+
+  // A child entry only carries its parent suid: resolve the parent through the
+  // per-scan summary cache instead of re-reading it for every name.
+  const SSysStbBrief* pBrief = NULL;
+  if (smrTable->me.type == TSDB_CHILD_TABLE || smrTable->me.type == TSDB_VIRTUAL_CHILD_TABLE) {
+    code = sysStbBriefGet(pInfo, pAPI, smrTable->me.ctbEntry.suid, SYS_BRIEF_BASE | SYS_BRIEF_ROW_SCHEMA,
+                          META_READER_NOLOCK, &pBrief);
+    if (code != TSDB_CODE_SUCCESS || pBrief == NULL) {
+      bool pending = pAPI->metaFn.hasPendingTxnEntries != NULL &&
+                     pAPI->metaFn.hasPendingTxnEntries(pInfo->readHandle.vnode);
+      if (pBrief == NULL && (pending || code == TSDB_CODE_PAR_TABLE_NOT_EXIST ||
+                             code == TSDB_CODE_TDB_TABLE_NOT_EXIST)) {
+        code = TSDB_CODE_SUCCESS;
+        *pResult = SYS_POINT_NAME_MISSING;
+        return TSDB_CODE_SUCCESS;  // parent vanished: no rows for this name
+      }
+      if (code == TSDB_CODE_SUCCESS) {
+        code = TSDB_CODE_INTERNAL_ERROR;
+      }
+      return code;
+    }
+  }
+
+  char                    typeName[TSDB_TABLE_FNAME_LEN + VARSTR_HEADER_SIZE] = {0};
+  SSchemaWrapper*         schemaRow = NULL;
+  SExtSchema*             extSchemaRow = smrTable->me.pExtSchemas;
+  SColRefWrapper*         colRef = NULL;
+  const SVChildOwnSchema* pOwn = NULL;
+
+  if (smrTable->me.type == TSDB_CHILD_TABLE) {
+    schemaRow = pBrief->pRowSchema;
+    extSchemaRow = pBrief->pExtSchemas;
+    STR_TO_VARSTR(typeName, "CHILD_TABLE");
+  } else if (smrTable->me.type == TSDB_NORMAL_TABLE) {
+    schemaRow = &smrTable->me.ntbEntry.schemaRow;
+    STR_TO_VARSTR(typeName, "NORMAL_TABLE");
+  } else if (smrTable->me.type == TSDB_VIRTUAL_NORMAL_TABLE) {
+    schemaRow = &smrTable->me.ntbEntry.schemaRow;
+    colRef = &smrTable->me.colRef;
+    STR_TO_VARSTR(typeName, "VIRTUAL_NORMAL_TABLE");
+  } else if (smrTable->me.type == TSDB_VIRTUAL_CHILD_TABLE) {
+    schemaRow = pBrief->pRowSchema;
+    extSchemaRow = pBrief->pExtSchemas;
+    colRef = &smrTable->me.colRef;
+    code = sysTxnAlignColRef(pInfo, smrTable->me.ctbEntry.suid, schemaRow, &colRef);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+    pOwn = &smrTable->me.own;
+    STR_TO_VARSTR(typeName, "VIRTUAL_CHILD_TABLE");
+  }
+
+  if (schemaRow == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  int32_t nOwnCols = (pOwn != NULL) ? pOwn->nOwnCols : 0;
+  if (*pNumOfRows > 0 && *pNumOfRows + schemaRow->nCols + nOwnCols > pOperator->resultInfo.capacity) {
+    // Do not longjmp out of this call: the caller still holds a stack-local
+    // LOCK reader, which would leak the meta read lock forever on failure.
+    code = relocateAndFilterSysTagsScanResultRet(pInfo, *pNumOfRows, dataBlock, pOperator->exprSupp.pFilterInfo);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+    *pNumOfRows = 0;
+    if (pInfo->pRes->info.rows > 0) {
+      // Fill this name on the next call; hand the built block back now.
+      *pNeedReturn = true;
+      return TSDB_CODE_SUCCESS;
+    }
+  }
+
+  code = blockDataEnsureCapacity(dataBlock, *pNumOfRows + schemaRow->nCols + nOwnCols);
+  if (code == TSDB_CODE_SUCCESS) {
+    code = sysTableUserColsFillOneTableCols(pInfo, dbname, pNumOfRows, dataBlock, tableName, schemaRow, extSchemaRow,
+                                            typeName, colRef, pOwn, &smrTable->me.referenceExt);
+  }
+  if (code == TSDB_CODE_SUCCESS) {
+    *pResult = SYS_POINT_NAME_FILLED;
+  }
+  return code;
+}
+
+// Serve a bounded table_name EQ/IN name list with per-name point lookups under
+// one meta read lock. Block-full continuation resumes from pInfo->nameListIdx.
+static SSDataBlock* sysTableScanUserColsByNameList(SOperatorInfo* pOperator, SSDataBlock* dataBlock,
+                                                   const char* dbname, SArray* names) {
+  SExecTaskInfo*     pTaskInfo = pOperator->pTaskInfo;
+  SStorageAPI*       pAPI = &pTaskInfo->storageAPI;
+  SSysTableScanInfo* pInfo = pOperator->info;
+  int32_t            code = TSDB_CODE_SUCCESS;
+  int32_t            numOfRows = 0;
+  int32_t            nNames = (int32_t)taosArrayGetSize(names);
+  bool               needReturn = false;
+  bool               readerInited = false;
+  SMetaReader        smrTable = {0};
+
+  // Serve the list in bounded batches: one meta read lock per
+  // SYS_TABLE_NAME_POINT_LOOKUP_MAX names, so a long IN list neither holds the
+  // lock for its whole length nor falls back to a full cursor scan.
+  for (int32_t i = pInfo->nameListIdx; i < nNames && !needReturn;) {
+    int32_t batchEnd = TMIN(i + SYS_TABLE_NAME_POINT_LOOKUP_MAX, nNames);
+    pAPI->metaReaderFn.initReader(&smrTable, pInfo->readHandle.vnode, META_READER_LOCK, &pAPI->metaFn,
+                                  pInfo->readHandle.txnId);
+    smrTable.txnId = pInfo->readHandle.txnId;
+    readerInited = true;
+
+    for (; i < batchEnd; ++i) {
+      if (isTaskKilled(pTaskInfo)) {
+        code = TSDB_CODE_TSC_QUERY_KILLED;
+        goto _end;
+      }
+      ESysPointNameResult result = SYS_POINT_NAME_SKIPPED;
+      code = sysTableUserColsFillRowsForName(pOperator, pInfo, pAPI, &smrTable, dbname,
+                                             *(char**)taosArrayGet(names, i), dataBlock, &numOfRows, &result,
+                                             &needReturn);
+      if (code != TSDB_CODE_SUCCESS) {
+        goto _end;
+      }
+      if (needReturn) {
+        pInfo->nameListIdx = i;  // this name was not filled yet
+        break;
+      }
+      pInfo->nameListIdx = i + 1;
+    }
+    pAPI->metaReaderFn.clearReader(&smrTable);
+    readerInited = false;
+    sysStbBriefClear(pInfo);
+  }
+
+  // names is no longer needed; free it before relocateAndFilterSysTagsScanResult
+  // which can longjmp on error.
+  if (names != NULL) {
+    taosArrayDestroyEx(names, sysCondNameValueFree);
+    names = NULL;
+  }
+  if (needReturn) {
+    pInfo->loadInfo.totalRows += pInfo->pRes->info.rows;
+    return (pInfo->pRes->info.rows == 0) ? NULL : pInfo->pRes;
+  }
+
+  if (numOfRows > 0) {
+    relocateAndFilterSysTagsScanResult(pInfo, numOfRows, dataBlock, pOperator->exprSupp.pFilterInfo, pTaskInfo);
+  }
+
+  pInfo->loadInfo.totalRows += pInfo->pRes->info.rows;
+  setOperatorCompleted(pOperator);
+  qDebug("get cols by name list success, total rows:%" PRIu64 ", current:%" PRId64 " %s",
+         pInfo->loadInfo.totalRows, pInfo->pRes->info.rows, GET_TASKID(pTaskInfo));
+  return (pInfo->pRes->info.rows == 0) ? NULL : pInfo->pRes;
+
+_end:
+  if (readerInited) {
+    pAPI->metaReaderFn.clearReader(&smrTable);
+  }
+  if (names != NULL) {
+    taosArrayDestroyEx(names, sysCondNameValueFree);
+    names = NULL;
+  }
+  if (code != TSDB_CODE_SUCCESS) {
+    qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(code));
+    sysReleaseAccumBlock(pInfo, dataBlock);
+    pInfo->loadInfo.totalRows = 0;
+    pTaskInfo->code = code;
+    T_LONG_JMP(pTaskInfo->env, code);
+  }
+  return NULL;
 }
 
 static SSDataBlock* doOptimizeTableNameFilter(SOperatorInfo* pOperator, SSDataBlock* dataBlock, char* dbname) {
@@ -1141,117 +1626,36 @@ static SSDataBlock* doOptimizeTableNameFilter(SOperatorInfo* pOperator, SSDataBl
   SStorageAPI*       pAPI = &pTaskInfo->storageAPI;
   SSysTableScanInfo* pInfo = pOperator->info;
   int32_t            numOfRows = 0;
-
-  char tableName[TSDB_TABLE_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
-  STR_TO_VARSTR(tableName, pInfo->req.filterTb);
+  bool               needReturn = false;
+  ESysPointNameResult result = SYS_POINT_NAME_SKIPPED;
 
   SMetaReader smrTable = {0};
-  SMetaReader smrSuperTable = {0};
-  bool        hasSuperTable = false;
-  pAPI->metaReaderFn.initReader(&smrTable, pInfo->readHandle.vnode, META_READER_LOCK, &pAPI->metaFn, pInfo->readHandle.txnId);
-  int32_t code = pAPI->metaReaderFn.getTableEntryByName(&smrTable, pInfo->req.filterTb);
-  if (code != TSDB_CODE_SUCCESS) {
-    // terrno has been set by pAPI->metaReaderFn.getTableEntryByName, therefore, return directly
-    pAPI->metaReaderFn.clearReader(&smrTable);
-    pInfo->loadInfo.totalRows = 0;
-    return NULL;
-  }
-
-  if (smrTable.me.type == TSDB_SUPER_TABLE) {
-    pAPI->metaReaderFn.clearReader(&smrTable);
-    pInfo->loadInfo.totalRows = 0;
-    return NULL;
-  }
-
-  if (smrTable.me.type == TSDB_CHILD_TABLE) {
-    int64_t suid = smrTable.me.ctbEntry.suid;
-    pAPI->metaReaderFn.clearReader(&smrTable);
-    pAPI->metaReaderFn.initReader(&smrTable, pInfo->readHandle.vnode, META_READER_LOCK, &pAPI->metaFn, pInfo->readHandle.txnId);
-    code = pAPI->metaReaderFn.getTableEntryByUid(&smrTable, suid);
-    if (code != TSDB_CODE_SUCCESS) {
-      // terrno has been set by pAPI->metaReaderFn.getTableEntryByName, therefore, return directly
-      pAPI->metaReaderFn.clearReader(&smrTable);
-      pInfo->loadInfo.totalRows = 0;
-      return NULL;
-    }
-  }
-
-  char            typeName[TSDB_TABLE_FNAME_LEN + VARSTR_HEADER_SIZE] = {0};
-  SSchemaWrapper* schemaRow = NULL;
-  SExtSchema*     extSchemaRow = smrTable.me.pExtSchemas;
-  SColRefWrapper* colRef = NULL;
-  const SVChildOwnSchema* pOwn = NULL;
-  if (smrTable.me.type == TSDB_SUPER_TABLE) {
-    schemaRow = &smrTable.me.stbEntry.schemaRow;
-    sysTxnOverrideStbCols(pInfo, smrTable.me.uid, &schemaRow, &extSchemaRow);
-    STR_TO_VARSTR(typeName, "CHILD_TABLE");
-  } else if (smrTable.me.type == TSDB_NORMAL_TABLE) {
-    schemaRow = &smrTable.me.ntbEntry.schemaRow;
-    STR_TO_VARSTR(typeName, "NORMAL_TABLE");
-  } else if (smrTable.me.type == TSDB_VIRTUAL_NORMAL_TABLE) {
-    schemaRow = &smrTable.me.ntbEntry.schemaRow;
-    colRef = &smrTable.me.colRef;
-    STR_TO_VARSTR(typeName, "VIRTUAL_NORMAL_TABLE");
-  } else if (smrTable.me.type == TSDB_VIRTUAL_CHILD_TABLE) {
-    // smrTable already holds the meta read lock; the meta rwlock is non-recursive + writer-priority,
-    // so smrSuperTable must NOT re-acquire META_READER_LOCK (would self-deadlock vs. a waiting writer).
-    pAPI->metaReaderFn.initReader(&smrSuperTable, pInfo->readHandle.vnode, META_READER_NOLOCK, &pAPI->metaFn, pInfo->readHandle.txnId);
-    hasSuperTable = true;
-    code = pAPI->metaReaderFn.getTableEntryByUid(&smrSuperTable, smrTable.me.ctbEntry.suid);
-    if (code != TSDB_CODE_SUCCESS) {
-      pAPI->metaReaderFn.clearReader(&smrTable);
-      pAPI->metaReaderFn.clearReader(&smrSuperTable);
-      pInfo->loadInfo.totalRows = 0;
-      return NULL;
-    }
-    schemaRow = &smrSuperTable.me.stbEntry.schemaRow;
-    extSchemaRow = smrSuperTable.me.pExtSchemas;
-    sysTxnOverrideStbCols(pInfo, smrSuperTable.me.uid, &schemaRow, &extSchemaRow);
-    colRef = &smrTable.me.colRef;
-    code = sysTxnAlignColRef(pInfo, smrSuperTable.me.uid, schemaRow, &colRef);
-    if (code != TSDB_CODE_SUCCESS) {
-      pAPI->metaReaderFn.clearReader(&smrTable);
-      pAPI->metaReaderFn.clearReader(&smrSuperTable);
-      pInfo->loadInfo.totalRows = 0;
-      pTaskInfo->code = code;
-      T_LONG_JMP(pTaskInfo->env, code);
-    }
-    pOwn = &smrTable.me.own;
-    STR_TO_VARSTR(typeName, "VIRTUAL_CHILD_TABLE");
-  }
-
-  // the block was sized to resultInfo.capacity at the caller; a single table's column rows
-  // (vstb + own extension columns) may exceed it (colDataSetVal does no bounds check on
-  // rowIndex), so grow the buffer before the fill below.
-  int32_t nOwnCols = (pOwn != NULL) ? pOwn->nOwnCols : 0;
-  code = blockDataEnsureCapacity(dataBlock, schemaRow->nCols + nOwnCols);
-  if (code != TSDB_CODE_SUCCESS) {
-    if (hasSuperTable) {
-      pAPI->metaReaderFn.clearReader(&smrSuperTable);
-    }
-    pAPI->metaReaderFn.clearReader(&smrTable);
-    pInfo->loadInfo.totalRows = 0;
-    qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(code));
-    pTaskInfo->code = code;
-    T_LONG_JMP(pTaskInfo->env, code);
-  }
-
-  code = sysTableUserColsFillOneTableCols(dbname, &numOfRows, dataBlock, tableName, schemaRow, extSchemaRow, typeName,
-                                          colRef, pOwn, &smrTable.me.referenceExt);
-  if (code != TSDB_CODE_SUCCESS) {
-    if (hasSuperTable) {
-      pAPI->metaReaderFn.clearReader(&smrSuperTable);
-    }
-    pAPI->metaReaderFn.clearReader(&smrTable);
-    pInfo->loadInfo.totalRows = 0;
-    qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(code));
-    pTaskInfo->code = code;
-    T_LONG_JMP(pTaskInfo->env, code);
-  }
-  if (hasSuperTable) {
-    pAPI->metaReaderFn.clearReader(&smrSuperTable);
-  }
+  pAPI->metaReaderFn.initReader(&smrTable, pInfo->readHandle.vnode, META_READER_LOCK, &pAPI->metaFn,
+                                pInfo->readHandle.txnId);
+  smrTable.txnId = pInfo->readHandle.txnId;
+  int32_t code = sysTableUserColsFillRowsForName(pOperator, pInfo, pAPI, &smrTable, dbname, pInfo->req.filterTb,
+                                                 dataBlock, &numOfRows, &result, &needReturn);
   pAPI->metaReaderFn.clearReader(&smrTable);
+  (void)needReturn;  // the block starts empty on the single-name path
+
+  if (code != TSDB_CODE_SUCCESS) {
+    pInfo->loadInfo.totalRows = 0;
+    qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(code));
+    pTaskInfo->code = code;
+    T_LONG_JMP(pTaskInfo->env, code);
+  }
+
+  if (result == SYS_POINT_NAME_MISSING) {
+    pInfo->loadInfo.totalRows = 0;
+    setOperatorCompleted(pOperator);
+    return NULL;
+  }
+  if (result == SYS_POINT_NAME_SKIPPED) {
+    // super table (or a virtual child whose parent vanished): no rows, and the
+    // operator is deliberately not marked completed, matching the prior path.
+    pInfo->loadInfo.totalRows = 0;
+    return NULL;
+  }
 
   if (numOfRows > 0) {
     relocateAndFilterSysTagsScanResult(pInfo, numOfRows, dataBlock, pOperator->exprSupp.pFilterInfo, pTaskInfo);
@@ -1392,7 +1796,7 @@ _end:
     pAPI->metaReaderFn.clearReader(&smrSuperTable);
   }
   // The filtered rows have been relocated to pInfo->pRes; this block is scratch storage.
-  blockDataDestroy(dataBlock);
+  sysReleaseAccumBlock(pInfo, dataBlock);
   taosMemoryFreeClear(pVtableRefInfo);
   if (code != TSDB_CODE_SUCCESS) {
     qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
@@ -1441,30 +1845,66 @@ static SSDataBlock* sysTableScanUserCols(SOperatorInfo* pOperator) {
 
   blockDataCleanup(pInfo->pRes);
 
-  pDataBlock = buildInfoSchemaTableMetaBlock(TSDB_INS_TABLE_COLS);
+  pDataBlock = sysGetScratchBlock(pInfo, TSDB_INS_TABLE_COLS);
   QUERY_CHECK_NULL(pDataBlock, code, lino, _end, terrno);
 
   code = blockDataEnsureCapacity(pDataBlock, pOperator->resultInfo.capacity);
   QUERY_CHECK_CODE(code, lino, _end);
 
   if (pInfo->pVtbRefReqs != NULL) {
-    blockDataDestroy(pDataBlock);
+    sysReleaseAccumBlock(pInfo, pDataBlock);
     return sysTableScanUserVcColsByReqs(pOperator);
   }
 
   code = doExtractDbName(dbname, pInfo, pAPI);
   QUERY_CHECK_CODE(code, lino, _end);
 
+  if (!pInfo->condDisabled && pInfo->condCols.db_name > 0 &&
+      !sysCondKeep(&pInfo->cond, pInfo->condCols.db_name, dbname)) {
+    sysReleaseAccumBlock(pInfo, pDataBlock);
+    pInfo->loadInfo.totalRows = 0;
+    setOperatorCompleted(pOperator);
+    return NULL;
+  }
+
   // optimize when sql like where table_name='tablename' and xxx.
   if (pInfo->req.filterTb[0]) {
     SSDataBlock* p = doOptimizeTableNameFilter(pOperator, pDataBlock, dbname);
-    blockDataDestroy(pDataBlock);
+    sysReleaseAccumBlock(pInfo, pDataBlock);
     return p;
+  }
+
+  // table_name IN (...): point lookups for the whole (bounded) literal list under
+  // a single meta read lock, instead of walking the local meta cursor.
+  if (!pInfo->condDisabled && pInfo->condCols.table_name > 0) {
+    SArray* names = sysCondGetNameList(&pInfo->cond, pInfo->condCols.table_name);
+    if (names != NULL) {
+      sysCondNameListDedupe(names);
+      int32_t nNames = (int32_t)taosArrayGetSize(names);
+      if (nNames > 0) {  // long lists are served in bounded lock batches
+        // ByNameList takes ownership of names and frees it on every exit path.
+        SSDataBlock* p = sysTableScanUserColsByNameList(pOperator, pDataBlock, dbname, names);
+        sysReleaseAccumBlock(pInfo, pDataBlock);
+        return p;
+      }
+      taosArrayDestroyEx(names, sysCondNameValueFree);
+    }
   }
 
   if (pInfo->pCur == NULL) {
     pInfo->pCur = pAPI->metaFn.openTableMetaCursor(pInfo->readHandle.vnode);
-    if (pInfo->pCur) pInfo->pCur->txnId = pInfo->readHandle.txnId;
+    if (pInfo->pCur) {
+      pInfo->pCur->txnId = pInfo->readHandle.txnId;
+      pInfo->pCur->typeMask = (1 << TSDB_CHILD_TABLE) | (1 << TSDB_VIRTUAL_CHILD_TABLE) |
+                              (1 << TSDB_NORMAL_TABLE) | (1 << TSDB_VIRTUAL_NORMAL_TABLE) |
+                              (1 << TSDB_SUPER_TABLE);
+      if (!pInfo->condDisabled && (pInfo->condCols.col_name > 0 || pInfo->condCols.col_id > 0 ||
+                                   pInfo->condCols.col_type > 0)) {
+        pInfo->schemaSkipMode = SYS_SCHEMA_SKIP_COLS;
+        pInfo->pCur->entryFilter = sysSchemaSkipEntryFilter;
+        pInfo->pCur->entryFilterArg = pInfo;
+      }
+    }
   } else {
     code = pAPI->metaFn.resumeTableMetaCursor(pInfo->pCur, 0, 0);
     if (code != 0) {
@@ -1474,22 +1914,20 @@ static SSDataBlock* sysTableScanUserCols(SOperatorInfo* pOperator) {
     }
   }
 
-  if (pInfo->pSchema == NULL) {
-    pInfo->pSchema = taosHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);
-    taosHashSetFreeFp(pInfo->pSchema, tDeleteSSchemaWrapperForHash);
-  }
-  if (pInfo->pExtSchema == NULL) {
-    pInfo->pExtSchema = taosHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);
-  }
-
-  if (!pInfo->pCur || !pInfo->pSchema || !pInfo->pExtSchema) {
+  if (!pInfo->pCur) {
     qError("sysTableScanUserCols failed since %s", terrstr());
-    blockDataDestroy(pDataBlock);
+    sysReleaseAccumBlock(pInfo, pDataBlock);
     pInfo->loadInfo.totalRows = 0;
     return NULL;
   }
 
   while (((ret = pAPI->metaFn.cursorNext(pInfo->pCur, TSDB_TABLE_MAX)) == 0)) {
+    if (isTaskKilled(pTaskInfo)) {
+      code = TSDB_CODE_TSC_QUERY_KILLED;
+      goto _end;
+    }
+    ++pInfo->nEntriesSeen;
+    if (!sysEntryKeepCols(pInfo, &pInfo->pCur->mr.me)) continue;
     char typeName[TSDB_TABLE_FNAME_LEN + VARSTR_HEADER_SIZE] = {0};
     char tableName[TSDB_TABLE_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
 
@@ -1500,37 +1938,10 @@ static SSDataBlock* sysTableScanUserCols(SOperatorInfo* pOperator) {
 
     if (pInfo->pCur->mr.me.type == TSDB_SUPER_TABLE) {
       qDebug("sysTableScanUserCols cursor get super table, %s", GET_TASKID(pTaskInfo));
-      // the (possibly txn-overridden) super table schema, shared by the row-schema and ext-schema caches below
-      SSchemaWrapper* pSrcRow = &pInfo->pCur->mr.me.stbEntry.schemaRow;
-      SExtSchema*     pSrcExt = pInfo->pCur->mr.me.pExtSchemas;
-      sysTxnOverrideStbCols(pInfo, pInfo->pCur->mr.me.uid, &pSrcRow, &pSrcExt);
-      void* schema = taosHashGet(pInfo->pSchema, &pInfo->pCur->mr.me.uid, sizeof(int64_t));
-      if (schema == NULL) {
-        SSchemaWrapper* schemaWrapper = tCloneSSchemaWrapper(pSrcRow);
-        if (pSrcRow->pSchema) {
-          QUERY_CHECK_NULL(schemaWrapper, code, lino, _end, terrno);
-        }
-        code = taosHashPut(pInfo->pSchema, &pInfo->pCur->mr.me.uid, sizeof(int64_t), &schemaWrapper, POINTER_BYTES);
-        if (code == TSDB_CODE_DUP_KEY) {
-          code = TSDB_CODE_SUCCESS;
-        }
-        QUERY_CHECK_CODE(code, lino, _end);
-      }
-
-      void* pExtSchema = taosHashGet(pInfo->pExtSchema, &pInfo->pCur->mr.me.uid, sizeof(int64_t));
-      if (pExtSchema == NULL) {
-        {
-          int64_t suidKey = pInfo->pCur->mr.me.uid;
-          // cached next to the (possibly txn-overridden) row schema, sized by the same column count
-          code = taosHashPut(pInfo->pExtSchema, &suidKey, sizeof(int64_t), pSrcExt,
-                             pSrcRow->nCols * sizeof(SExtSchema));
-        }
-        if (code == TSDB_CODE_DUP_KEY) {
-          code = TSDB_CODE_SUCCESS;
-        }
-        QUERY_CHECK_CODE(code, lino, _end);
-      }
-
+      // The cursor has already decoded the entry, so seed the summary cache
+      // directly instead of paying a second getTableEntryByUid for it.
+      code = sysStbBriefSeed(pInfo, SYS_BRIEF_ROW_SCHEMA, &pInfo->pCur->mr.me);
+      QUERY_CHECK_CODE(code, lino, _end);
       continue;
     } else if (pInfo->pCur->mr.me.type == TSDB_CHILD_TABLE) {
       qDebug("sysTableScanUserCols cursor get child table, %s", GET_TASKID(pTaskInfo));
@@ -1538,58 +1949,24 @@ static SSDataBlock* sysTableScanUserCols(SOperatorInfo* pOperator) {
       STR_TO_VARSTR(typeName, "CHILD_TABLE");
       STR_TO_VARSTR(tableName, pInfo->pCur->mr.me.name);
       int64_t suid = pInfo->pCur->mr.me.ctbEntry.suid;
-      void*   schema = taosHashGet(pInfo->pSchema, &suid, sizeof(int64_t));
-      void*   pExtSchema = taosHashGet(pInfo->pExtSchema, &suid, sizeof(int64_t));
-      if (schema != NULL && pExtSchema != NULL) {
-        schemaRow = *(SSchemaWrapper**)schema;
-        extSchemaRow = (SExtSchema*)pExtSchema;
-      } else {
-        SMetaReader smrSuperTable = {0};
-        pAPI->metaReaderFn.initReader(&smrSuperTable, pInfo->readHandle.vnode, META_READER_NOLOCK, &pAPI->metaFn, pInfo->readHandle.txnId);
-        smrSuperTable.txnId = pInfo->readHandle.txnId;
-        code = pAPI->metaReaderFn.getTableEntryByUid(&smrSuperTable, suid);
+      const SSysStbBrief* pBrief = NULL;
+      code = sysStbBriefGet(pInfo, pAPI, suid, SYS_BRIEF_ROW_SCHEMA, META_READER_NOLOCK, &pBrief);
+      if (code != TSDB_CODE_SUCCESS) {
         if (sysParentGoneByTxn(pInfo, pAPI, code)) {
           qWarn("skip orphan child table in columns scan, cname:%s, suid:0x%" PRIx64 ", code:%s, %s",
                 pInfo->pCur->mr.me.name, suid, tstrerror(code), GET_TASKID(pTaskInfo));
-          pAPI->metaReaderFn.clearReader(&smrSuperTable);
           code = TSDB_CODE_SUCCESS;
           continue;
         }
-        if (code != TSDB_CODE_SUCCESS) {
-          // terrno has been set by pAPI->metaReaderFn.getTableEntryByName, therefore, return directly
-          qError("sysTableScanUserCols get meta by suid:%" PRId64 " error, code:%d, %s", suid, code,
-                 GET_TASKID(pTaskInfo));
-
-          pAPI->metaReaderFn.clearReader(&smrSuperTable);
-          blockDataDestroy(pDataBlock);
-          pInfo->loadInfo.totalRows = 0;
-          return NULL;
-        }
-        SSchemaWrapper* pSrcRow = &smrSuperTable.me.stbEntry.schemaRow;
-        SExtSchema*     pSrcExt = smrSuperTable.me.pExtSchemas;
-        sysTxnOverrideStbCols(pInfo, smrSuperTable.me.uid, &pSrcRow, &pSrcExt);
-        SSchemaWrapper* schemaWrapper = tCloneSSchemaWrapper(pSrcRow);
-        if (pSrcRow->pSchema) {
-          if (schemaWrapper == NULL) {
-            code = terrno;
-            lino = __LINE__;
-            pAPI->metaReaderFn.clearReader(&smrSuperTable);
-            goto _end;
-          }
-        }
-        code = taosHashPut(pInfo->pSchema, &suid, sizeof(int64_t), &schemaWrapper, POINTER_BYTES);
-        if (code == TSDB_CODE_DUP_KEY) {
-          code = TSDB_CODE_SUCCESS;
-        }
-        code = taosHashPut(pInfo->pExtSchema, &suid, sizeof(int64_t), pSrcExt, pSrcRow->nCols * sizeof(SExtSchema));
-        if (code == TSDB_CODE_DUP_KEY) {
-          code = TSDB_CODE_SUCCESS;
-        }
-        schemaRow = schemaWrapper;
-        extSchemaRow = taosHashGet(pInfo->pExtSchema, &suid, sizeof(int64_t));
-        pAPI->metaReaderFn.clearReader(&smrSuperTable);
-        QUERY_CHECK_CODE(code, lino, _end);
+        // terrno has been set by the meta reader; propagate the error instead
+        // of silently truncating the scan (cursor/scratch cleaned in _end).
+        qError("sysTableScanUserCols get meta by suid:%" PRId64 " error, code:%d, %s", suid, code,
+               GET_TASKID(pTaskInfo));
+        lino = __LINE__;
+        goto _end;
       }
+      schemaRow = pBrief->pRowSchema;
+      extSchemaRow = pBrief->pExtSchemas;
     } else if (pInfo->pCur->mr.me.type == TSDB_NORMAL_TABLE) {
       qDebug("sysTableScanUserCols cursor get normal table, %s", GET_TASKID(pTaskInfo));
       schemaRow = &pInfo->pCur->mr.me.ntbEntry.schemaRow;
@@ -1612,60 +1989,34 @@ static SSDataBlock* sysTableScanUserCols(SOperatorInfo* pOperator) {
       colRef = &pInfo->pCur->mr.me.colRef;
       pOwn = &pInfo->pCur->mr.me.own;
       int64_t suid = pInfo->pCur->mr.me.ctbEntry.suid;
-      void*   schema = taosHashGet(pInfo->pSchema, &suid, sizeof(int64_t));
-      void*   pExtSchema = taosHashGet(pInfo->pExtSchema, &suid, sizeof(int64_t));
-      if (schema != NULL && pExtSchema != NULL) {
-        schemaRow = *(SSchemaWrapper**)schema;
-        extSchemaRow = (SExtSchema*)pExtSchema;
-      } else {
-        SMetaReader smrSuperTable = {0};
-        pAPI->metaReaderFn.initReader(&smrSuperTable, pInfo->readHandle.vnode, META_READER_NOLOCK, &pAPI->metaFn, pInfo->readHandle.txnId);
-        smrSuperTable.txnId = pInfo->readHandle.txnId;
-        code = pAPI->metaReaderFn.getTableEntryByUid(&smrSuperTable, suid);
+      const SSysStbBrief* pBrief = NULL;
+      code = sysStbBriefGet(pInfo, pAPI, suid, SYS_BRIEF_ROW_SCHEMA, META_READER_NOLOCK, &pBrief);
+      if (code != TSDB_CODE_SUCCESS) {
         if (sysParentGoneByTxn(pInfo, pAPI, code)) {
           qWarn("skip orphan child table in columns scan, cname:%s, suid:0x%" PRIx64 ", code:%s, %s",
                 pInfo->pCur->mr.me.name, suid, tstrerror(code), GET_TASKID(pTaskInfo));
-          pAPI->metaReaderFn.clearReader(&smrSuperTable);
           code = TSDB_CODE_SUCCESS;
           continue;
         }
-        if (code != TSDB_CODE_SUCCESS) {
-          // terrno has been set by pAPI->metaReaderFn.getTableEntryByName, therefore, return directly
-          qError("sysTableScanUserCols get meta by suid:%" PRId64 " error, code:%d, %s", suid, code,
-                 GET_TASKID(pTaskInfo));
-
-          pAPI->metaReaderFn.clearReader(&smrSuperTable);
-          blockDataDestroy(pDataBlock);
-          pInfo->loadInfo.totalRows = 0;
-          return NULL;
-        }
-        SSchemaWrapper* pSrcRow = &smrSuperTable.me.stbEntry.schemaRow;
-        SExtSchema*     pSrcExt = smrSuperTable.me.pExtSchemas;
-        sysTxnOverrideStbCols(pInfo, smrSuperTable.me.uid, &pSrcRow, &pSrcExt);
-        SSchemaWrapper* schemaWrapper = tCloneSSchemaWrapper(pSrcRow);
-        if (pSrcRow->pSchema) {
-          if (schemaWrapper == NULL) {
-            code = terrno;
-            lino = __LINE__;
-            pAPI->metaReaderFn.clearReader(&smrSuperTable);
-            goto _end;
-          }
-        }
-        code = taosHashPut(pInfo->pSchema, &suid, sizeof(int64_t), &schemaWrapper, POINTER_BYTES);
-        if (code == TSDB_CODE_DUP_KEY) {
-          code = TSDB_CODE_SUCCESS;
-        }
-        code = taosHashPut(pInfo->pExtSchema, &suid, sizeof(int64_t), pSrcExt, pSrcRow->nCols * sizeof(SExtSchema));
-        if (code == TSDB_CODE_DUP_KEY) {
-          code = TSDB_CODE_SUCCESS;
-        }
-        schemaRow = schemaWrapper;
-        extSchemaRow = taosHashGet(pInfo->pExtSchema, &suid, sizeof(int64_t));
-        pAPI->metaReaderFn.clearReader(&smrSuperTable);
-        QUERY_CHECK_CODE(code, lino, _end);
+        // terrno has been set by the meta reader; propagate the error instead
+        // of silently truncating the scan (cursor/scratch cleaned in _end).
+        qError("sysTableScanUserCols get meta by suid:%" PRId64 " error, code:%d, %s", suid, code,
+               GET_TASKID(pTaskInfo));
+        lino = __LINE__;
+        goto _end;
       }
+      schemaRow = pBrief->pRowSchema;
+      extSchemaRow = pBrief->pExtSchemas;
     } else {
       qDebug("sysTableScanUserCols cursor get invalid table, %s", GET_TASKID(pTaskInfo));
+      continue;
+    }
+
+    // Whole-entry skip: when no column of this table (or of a virtual child's
+    // own columns) can satisfy the extracted col_name / col_id / col_type
+    // units, every row it would produce fails the block filter.
+    if (!sysColsMayKeepEntry(pInfo, schemaRow, extSchemaRow) &&
+        !(pOwn != NULL && pOwn->nOwnCols > 0 && sysOwnColsMayKeepEntry(pInfo, pOwn))) {
       continue;
     }
 
@@ -1675,7 +2026,11 @@ static SSDataBlock* sysTableScanUserCols(SOperatorInfo* pOperator) {
     }
     int32_t nOwnCols = (pOwn != NULL) ? pOwn->nOwnCols : 0;
     if ((numOfRows + schemaRow->nCols + nOwnCols) > pOperator->resultInfo.capacity) {
-      relocateAndFilterSysTagsScanResult(pInfo, numOfRows, pDataBlock, pOperator->exprSupp.pFilterInfo, pTaskInfo);
+      code = relocateAndFilterSysTagsScanResultRet(pInfo, numOfRows, pDataBlock, pOperator->exprSupp.pFilterInfo);
+      if (code != TSDB_CODE_SUCCESS) {
+        lino = __LINE__;
+        goto _end;
+      }
       numOfRows = 0;
 
       if (pInfo->pRes->info.rows > 0) {
@@ -1690,7 +2045,7 @@ static SSDataBlock* sysTableScanUserCols(SOperatorInfo* pOperator) {
       QUERY_CHECK_CODE(code, lino, _end);
     }
     // if pInfo->pRes->info.rows == 0, also need to add the meta to pDataBlock
-    code = sysTableUserColsFillOneTableCols(dbname, &numOfRows, pDataBlock, tableName, schemaRow, extSchemaRow,
+    code = sysTableUserColsFillOneTableCols(pInfo, dbname, &numOfRows, pDataBlock, tableName, schemaRow, extSchemaRow,
                                             typeName, colRef, pOwn, &pInfo->pCur->mr.me.referenceExt);
     QUERY_CHECK_CODE(code, lino, _end);
   }
@@ -1701,12 +2056,18 @@ static SSDataBlock* sysTableScanUserCols(SOperatorInfo* pOperator) {
     numOfRows = 0;
   }
 
-  blockDataDestroy(pDataBlock);
+  sysReleaseAccumBlock(pInfo, pDataBlock);
   pDataBlock = NULL;
   if (ret != 0) {
     pAPI->metaFn.closeTableMetaCursor(pInfo->pCur);
     pInfo->pCur = NULL;
     setOperatorCompleted(pOperator);
+    if (ret != TSDB_CODE_FAILED) {
+      // EOF is TSDB_CODE_FAILED; any other non-zero code is a real read error.
+      code = ret;
+      goto _end;
+    }
+    sysScanLogStats(pInfo, TSDB_INS_TABLE_COLS, pTaskInfo);
   }
 
   pInfo->loadInfo.totalRows += pInfo->pRes->info.rows;
@@ -1714,7 +2075,11 @@ static SSDataBlock* sysTableScanUserCols(SOperatorInfo* pOperator) {
 
 _end:
   if (code != TSDB_CODE_SUCCESS) {
-    blockDataDestroy(pDataBlock);
+    if (pInfo->pCur != NULL) {
+      pAPI->metaFn.closeTableMetaCursor(pInfo->pCur);
+      pInfo->pCur = NULL;
+    }
+    sysReleaseAccumBlock(pInfo, pDataBlock);
     qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
     pTaskInfo->code = code;
     T_LONG_JMP(pTaskInfo->env, code);
@@ -1906,7 +2271,8 @@ static SSDataBlock* sysTableScanUserVcColsTryServeFromCache(SOperatorInfo* pOper
 }
 
 // Resolve the super-table schema and name for one virtual child table. Served
-// from the per-scan pSchema cache when present, otherwise cloned and installed.
+// from the per-scan super-table summary cache, which also caches the name so a
+// hit costs no meta read at all.
 // Returns SUCCESS with *pSkip=false and *ppSchemaRow set on success, SUCCESS
 // with *pSkip=true when the super table is concurrently gone (caller skips the
 // child), or an error code (caller unwinds via its _end label).
@@ -1915,15 +2281,9 @@ static int32_t sysTableScanUserVcColsResolveVChildSchema(SSysTableScanInfo* pInf
                                                          SSchemaWrapper** ppSchemaRow, bool* pSkip) {
   *pSkip = false;
 
-  void* schema = taosHashGet(pInfo->pSchema, &suid, sizeof(int64_t));
-
-  SMetaReader smrSuperTable = {0};
-  pAPI->metaReaderFn.initReader(&smrSuperTable, pInfo->readHandle.vnode, META_READER_NOLOCK, &pAPI->metaFn,
-                                pInfo->readHandle.txnId);
-  smrSuperTable.txnId = pInfo->readHandle.txnId;
-  int32_t code = pAPI->metaReaderFn.getTableEntryByUid(&smrSuperTable, suid);
+  const SSysStbBrief* pBrief = NULL;
+  int32_t code = sysStbBriefGet(pInfo, pAPI, suid, SYS_BRIEF_BASE | SYS_BRIEF_ROW_SCHEMA, META_READER_NOLOCK, &pBrief);
   if (code != TSDB_CODE_SUCCESS) {
-    pAPI->metaReaderFn.clearReader(&smrSuperTable);
     if (code == TSDB_CODE_PAR_TABLE_NOT_EXIST || code == TSDB_CODE_TDB_TABLE_NOT_EXIST) {
       qDebug("sysTableScanUserVcCols skip child whose super table suid:%" PRId64 " disappeared, %s", suid,
              GET_TASKID(pTaskInfo));
@@ -1935,34 +2295,8 @@ static int32_t sysTableScanUserVcColsResolveVChildSchema(SSysTableScanInfo* pInf
     return code;
   }
 
-  STR_TO_VARSTR(stableName, smrSuperTable.me.name);
-  if (schema != NULL) {
-    *ppSchemaRow = *(SSchemaWrapper**)schema;
-    pAPI->metaReaderFn.clearReader(&smrSuperTable);
-    return TSDB_CODE_SUCCESS;
-  }
-
-  // batch meta txn: the txn's version of the super table schema when the plan carries one
-  SSchemaWrapper* pSrcRow = &smrSuperTable.me.stbEntry.schemaRow;
-  SExtSchema*     pUnusedExt = NULL;
-  sysTxnOverrideStbCols(pInfo, suid, &pSrcRow, &pUnusedExt);
-  SSchemaWrapper* schemaWrapper = tCloneSSchemaWrapper(pSrcRow);
-  bool hasSchema = pSrcRow->pSchema != NULL;
-  pAPI->metaReaderFn.clearReader(&smrSuperTable);
-  if (hasSchema && schemaWrapper == NULL) {
-    return terrno;
-  }
-  code = taosHashPut(pInfo->pSchema, &suid, sizeof(int64_t), &schemaWrapper, POINTER_BYTES);
-  if (code == TSDB_CODE_DUP_KEY) {
-    code = TSDB_CODE_SUCCESS;
-  }
-  if (code != TSDB_CODE_SUCCESS) {
-    // Insert failed: the hash does not own the clone, free it instead of
-    // leaking it on the caller's error unwind.
-    tDeleteSchemaWrapper(schemaWrapper);
-    return code;
-  }
-  *ppSchemaRow = schemaWrapper;
+  STR_TO_VARSTR(stableName, pBrief->name);
+  *ppSchemaRow = pBrief->pRowSchema;
   return TSDB_CODE_SUCCESS;
 }
 
@@ -2107,6 +2441,14 @@ static SSDataBlock* sysTableScanUserVcCols(SOperatorInfo* pOperator) {
   code = doExtractDbName(dbname, pInfo, pAPI);
   QUERY_CHECK_CODE(code, lino, _end);
 
+  if (!pInfo->condDisabled && pInfo->condCols.db_name > 0 &&
+      !sysCondKeep(&pInfo->cond, pInfo->condCols.db_name, dbname)) {
+    blockDataDestroy(pDataBlock);
+    pInfo->loadInfo.totalRows = 0;
+    setOperatorCompleted(pOperator);
+    return NULL;
+  }
+
   // optimize when sql like where table_name='tablename' and xxx.
   if (pInfo->req.filterTb[0]) {
     SSDataBlock* p = doOptimizeTableNameFilter(pOperator, pDataBlock, dbname);
@@ -2132,12 +2474,7 @@ static SSDataBlock* sysTableScanUserVcCols(SOperatorInfo* pOperator) {
     }
   }
 
-  if (pInfo->pSchema == NULL) {
-    pInfo->pSchema = taosHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);
-    taosHashSetFreeFp(pInfo->pSchema, tDeleteSSchemaWrapperForHash);
-  }
-
-  if (!pInfo->pCur || !pInfo->pSchema) {
+  if (!pInfo->pCur) {
     qError("sysTableScanUserVcCols failed since %s", terrstr());
     blockDataDestroy(pDataBlock);
     pInfo->loadInfo.totalRows = 0;
@@ -2200,7 +2537,11 @@ static SSDataBlock* sysTableScanUserVcCols(SOperatorInfo* pOperator) {
     int32_t nTagRefs = (colRef != NULL) ? colRef->nTagRefs : 0;
     int32_t                 nCols = schemaRow->nCols + nTagRefs + (pOwn != NULL ? pOwn->nOwnCols : 0);
     if ((numOfRows + nCols) > pOperator->resultInfo.capacity) {
-      relocateAndFilterSysTagsScanResult(pInfo, numOfRows, pDataBlock, pOperator->exprSupp.pFilterInfo, pTaskInfo);
+      code = relocateAndFilterSysTagsScanResultRet(pInfo, numOfRows, pDataBlock, pOperator->exprSupp.pFilterInfo);
+      if (code != TSDB_CODE_SUCCESS) {
+        lino = __LINE__;
+        goto _end;
+      }
       numOfRows = 0;
 
       if (pInfo->pRes->info.rows > 0) {
@@ -2254,6 +2595,10 @@ static SSDataBlock* sysTableScanUserVcCols(SOperatorInfo* pOperator) {
 
 _end:
   if (code != TSDB_CODE_SUCCESS) {
+    if (pInfo->pCur != NULL) {
+      pAPI->metaFn.closeTableMetaCursor(pInfo->pCur);
+      pInfo->pCur = NULL;
+    }
     blockDataDestroy(pDataBlock);
     qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
     pTaskInfo->code = code;
@@ -2448,7 +2793,9 @@ static SSDataBlock* sysTableScanVirtualTableRef(SOperatorInfo* pOperator) {
   code = blockDataEnsureCapacity(pDataBlock, pOperator->resultInfo.capacity);
   QUERY_CHECK_CODE(code, lino, _end);
 
-  if (pInfo->pCondition && sysTableIsCondOnOneVTableName(pInfo->pCondition, pInfo->req.filterTb)) {
+  pInfo->req.filterTb[0] = '\0';
+  if (sysCondGetEqString(&pInfo->cond, pInfo->condCols.virtual_table_name, pInfo->req.filterTb,
+                         sizeof(pInfo->req.filterTb))) {
     code = doExtractDbName(dbname, pInfo, pAPI);
     QUERY_CHECK_CODE(code, lino, _end);
 
@@ -2465,31 +2812,16 @@ static SSDataBlock* sysTableScanVirtualTableRef(SOperatorInfo* pOperator) {
   code = doExtractDbName(pVtableRefInfo->vDbName, pInfo, pAPI);
   QUERY_CHECK_CODE(code, lino, _end);
 
-  // Pre-filter for the full scan below, mirroring the ins_tags scan: top-level
-  // ANDed equalities on virtual_db_name / virtual_stable_name /
-  // virtual_table_name are known from the cursor entry (and its parent) before
-  // any ref is resolved, so non-matching virtual tables are skipped instead of
-  // being fully validated -- one blocking cross-vnode RPC per ref -- only to be
-  // discarded by the block-level filter. SHOW VTABLE VALIDATE rewrites to
-  // `virtual_db_name = db AND virtual_stable_name = name`, so without this the
-  // children of every other virtual super table in the database are validated
-  // too. VARCHAR literals only; anything else falls back to the block filter.
-  char condVDbName[TSDB_DB_NAME_LEN] = {0};
-  char condVStbName[TSDB_TABLE_NAME_LEN] = {0};
-  char condVTbName[TSDB_TABLE_NAME_LEN] = {0};
-  bool hasCondVDbName =
-      pInfo->pCondition != NULL &&
-      sysTableIsCondOnColumn(pInfo->pCondition, "virtual_db_name", condVDbName, sizeof(condVDbName));
-  bool hasCondVStbName =
-      pInfo->pCondition != NULL &&
-      sysTableIsCondOnColumn(pInfo->pCondition, "virtual_stable_name", condVStbName, sizeof(condVStbName));
-  bool hasCondVTbName =
-      pInfo->pCondition != NULL &&
-      sysTableIsCondOnColumn(pInfo->pCondition, "virtual_table_name", condVTbName, sizeof(condVTbName));
+  // Pre-filter for the full scan below: conditions on virtual_db_name /
+  // virtual_stable_name / virtual_table_name are known before a single ref is
+  // resolved, so non-matching virtual tables are skipped instead of being fully
+  // validated (one blocking cross-vnode RPC per ref).
+  const SSysCondColMap* c = &pInfo->condCols;
 
-  // This vnode belongs to exactly one database, so a db equality that misses it
-  // empties the scan.
-  if (hasCondVDbName && !sysTableVarStrEquals(pVtableRefInfo->vDbName, condVDbName)) {
+  // This vnode belongs to exactly one database, so a db condition that misses
+  // it empties the scan.
+  if (!pInfo->condDisabled && c->virtual_db_name > 0 &&
+      !sysCondKeep(&pInfo->cond, c->virtual_db_name, pVtableRefInfo->vDbName)) {
     blockDataDestroy(pDataBlock);
     taosMemoryFreeClear(pVtableRefInfo);
     pInfo->loadInfo.totalRows = 0;
@@ -2499,7 +2831,10 @@ static SSDataBlock* sysTableScanVirtualTableRef(SOperatorInfo* pOperator) {
 
   if (pInfo->pCur == NULL) {
     pInfo->pCur = pAPI->metaFn.openTableMetaCursor(pInfo->readHandle.vnode);
-    if (pInfo->pCur) pInfo->pCur->txnId = pInfo->readHandle.txnId;
+    if (pInfo->pCur) {
+      pInfo->pCur->txnId = pInfo->readHandle.txnId;
+      pInfo->pCur->typeMask = (1 << TSDB_VIRTUAL_CHILD_TABLE) | (1 << TSDB_VIRTUAL_NORMAL_TABLE);
+    }
   } else {
     code = pAPI->metaFn.resumeTableMetaCursor(pInfo->pCur, 0, 0);
     if (code != 0) {
@@ -2509,12 +2844,7 @@ static SSDataBlock* sysTableScanVirtualTableRef(SOperatorInfo* pOperator) {
     }
   }
 
-  if (pInfo->pSchema == NULL) {
-    pInfo->pSchema = taosHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);
-    taosHashSetFreeFp(pInfo->pSchema, tDeleteSSchemaWrapperForHash);
-  }
-
-  if (!pInfo->pCur || !pInfo->pSchema) {
+  if (!pInfo->pCur) {
     qError("sysTableScanUserVcCols failed since %s", terrstr());
     blockDataDestroy(pDataBlock);
     taosMemoryFreeClear(pVtableRefInfo);
@@ -2534,10 +2864,12 @@ static SSDataBlock* sysTableScanVirtualTableRef(SOperatorInfo* pOperator) {
       continue;
     }
 
-    // virtual_table_name equality is decided by the entry's own name, so it is
-    // known before the parent meta is read and before a single ref is resolved.
-    if (hasCondVTbName && strcmp(pInfo->pCur->mr.me.name, condVTbName) != 0) {
-      continue;
+    // virtual_table_name is decided by the entry's own name, so it is known
+    // before the parent meta is read and before a single ref is resolved.
+    if (!pInfo->condDisabled && c->virtual_table_name > 0) {
+      char vName[TSDB_TABLE_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
+      STR_TO_VARSTR(vName, pInfo->pCur->mr.me.name);
+      if (!sysCondKeep(&pInfo->cond, c->virtual_table_name, vName)) continue;
     }
 
     if (pInfo->pCur->mr.me.type == TSDB_VIRTUAL_NORMAL_TABLE) {
@@ -2555,82 +2887,27 @@ static SSDataBlock* sysTableScanVirtualTableRef(SOperatorInfo* pOperator) {
 
       colRef = &pInfo->pCur->mr.me.colRef;
       int64_t suid = pInfo->pCur->mr.me.ctbEntry.suid;
-      void*   schema = taosHashGet(pInfo->pSchema, &pInfo->pCur->mr.me.ctbEntry.suid, sizeof(int64_t));
-      if (schema != NULL) {
-        schemaRow = *(SSchemaWrapper**)schema;
-        SMetaReader smrSuperTable = {0};
-        pAPI->metaReaderFn.initReader(&smrSuperTable, pInfo->readHandle.vnode, META_READER_NOLOCK, &pAPI->metaFn, pInfo->readHandle.txnId);
-        smrSuperTable.txnId = pInfo->readHandle.txnId;
-        code = pAPI->metaReaderFn.getTableEntryByUid(&smrSuperTable, suid);
+      const SSysStbBrief* pBrief = NULL;
+      code = sysStbBriefGet(pInfo, pAPI, suid, SYS_BRIEF_BASE | SYS_BRIEF_ROW_SCHEMA, META_READER_NOLOCK, &pBrief);
+      if (code != TSDB_CODE_SUCCESS) {
         if (sysParentGoneByTxn(pInfo, pAPI, code)) {
           qWarn("skip orphan virtual child table in refs scan, cname:%s, suid:0x%" PRIx64 ", code:%s, %s",
                 pInfo->pCur->mr.me.name, suid, tstrerror(code), GET_TASKID(pTaskInfo));
-          pAPI->metaReaderFn.clearReader(&smrSuperTable);
           code = TSDB_CODE_SUCCESS;
           continue;
         }
-        if (code != TSDB_CODE_SUCCESS) {
-          // terrno has been set by pAPI->metaReaderFn.getTableEntryByName, therefore, return directly
-          qError("sysTableScanUserVcCols get meta by suid:%" PRId64 " error, code:%d, %s", suid, code,
-                 GET_TASKID(pTaskInfo));
-
-          pAPI->metaReaderFn.clearReader(&smrSuperTable);
-          blockDataDestroy(pDataBlock);
-          taosMemoryFreeClear(pVtableRefInfo);
-          pInfo->loadInfo.totalRows = 0;
-          return NULL;
-        }
-        STR_TO_VARSTR(pVtableRefInfo->vStbName, smrSuperTable.me.name);
-        pAPI->metaReaderFn.clearReader(&smrSuperTable);
-      } else {
-        SMetaReader smrSuperTable = {0};
-        pAPI->metaReaderFn.initReader(&smrSuperTable, pInfo->readHandle.vnode, META_READER_NOLOCK, &pAPI->metaFn, pInfo->readHandle.txnId);
-        smrSuperTable.txnId = pInfo->readHandle.txnId;
-        code = pAPI->metaReaderFn.getTableEntryByUid(&smrSuperTable, suid);
-        if (sysParentGoneByTxn(pInfo, pAPI, code)) {
-          qWarn("skip orphan virtual child table in refs scan, cname:%s, suid:0x%" PRIx64 ", code:%s, %s",
-                pInfo->pCur->mr.me.name, suid, tstrerror(code), GET_TASKID(pTaskInfo));
-          pAPI->metaReaderFn.clearReader(&smrSuperTable);
-          code = TSDB_CODE_SUCCESS;
-          continue;
-        }
-        if (code != TSDB_CODE_SUCCESS) {
-          // terrno has been set by pAPI->metaReaderFn.getTableEntryByName, therefore, return directly
-          qError("sysTableScanUserVcCols get meta by suid:%" PRId64 " error, code:%d, %s", suid, code,
-                 GET_TASKID(pTaskInfo));
-
-          pAPI->metaReaderFn.clearReader(&smrSuperTable);
-          blockDataDestroy(pDataBlock);
-          taosMemoryFreeClear(pVtableRefInfo);
-          pInfo->loadInfo.totalRows = 0;
-          return NULL;
-        }
-        STR_TO_VARSTR(pVtableRefInfo->vStbName, smrSuperTable.me.name);
-        SSchemaWrapper* pSrcRow = &smrSuperTable.me.stbEntry.schemaRow;
-        SExtSchema*     pSrcExt = smrSuperTable.me.pExtSchemas;
-        sysTxnOverrideStbCols(pInfo, smrSuperTable.me.uid, &pSrcRow, &pSrcExt);  // txn's super table schema
-        bool hasSchema = (pSrcRow->pSchema != NULL);
-        SSchemaWrapper* schemaWrapper = tCloneSSchemaWrapper(pSrcRow);
-        pAPI->metaReaderFn.clearReader(&smrSuperTable);
-        if (schemaWrapper == NULL) {
-          if (!hasSchema) {
-            qWarn("sysTableScanVirtualTableRef: vstb suid:%" PRId64
-                  " has no schema, skipping virtual child table %s", suid, pInfo->pCur->mr.me.name);
-            continue;
-          }
-          code = terrno;
-          lino = __LINE__;
-          goto _end;
-        }
-        code = taosHashPut(pInfo->pSchema, &suid, sizeof(int64_t), &schemaWrapper, POINTER_BYTES);
-        if (code != TSDB_CODE_SUCCESS) {
-          tDeleteSchemaWrapper(schemaWrapper);
-          QUERY_CHECK_CODE(code, lino, _end);
-        }
-
-        schemaRow = schemaWrapper;
-        QUERY_CHECK_CODE(code, lino, _end);
+        qError("sysTableScanUserVcCols get meta by suid:%" PRId64 " error, code:%d, %s", suid, code,
+               GET_TASKID(pTaskInfo));
+        lino = __LINE__;
+        goto _end;
       }
+      if (pBrief->pRowSchema == NULL) {
+        qWarn("sysTableScanVirtualTableRef: vstb suid:%" PRId64
+              " has no schema, skipping virtual child table %s", suid, pInfo->pCur->mr.me.name);
+        continue;
+      }
+      STR_TO_VARSTR(pVtableRefInfo->vStbName, pBrief->name);
+      schemaRow = pBrief->pRowSchema;
     } else {
       qDebug("sysTableScanUserVcCols cursor get invalid table, %s", GET_TASKID(pTaskInfo));
       continue;
@@ -2638,14 +2915,16 @@ static SSDataBlock* sysTableScanVirtualTableRef(SOperatorInfo* pOperator) {
 
     // Virtual stable name as this row will report it: the parent's for a child,
     // the entry's own name for a virtual normal table. Deliberately compared by
-    // NAME on the entry the cursor just returned rather than by a uid resolved
-    // before the loop: the cursor is paused around every ref validation, so a
-    // stable dropped and recreated under the same name in that window hands its
-    // new children a new suid, and a cached uid would silently drop their rows.
-    // Comparing the current parent name keeps the pre-filter equivalent to the
-    // block-level filter while still skipping the refs of other virtual super
-    // tables, which is where the RPCs go.
-    if (hasCondVStbName && !sysTableVarStrEquals(pVtableRefInfo->vStbName, condVStbName)) {
+    // NAME rather than by a uid resolved before the loop: the cursor is paused
+    // around every ref validation, so a stable dropped and recreated under the
+    // same name in that window hands its new children a new suid; the summary
+    // cache is keyed by suid, so the recreated stable is re-read and its name
+    // compared afresh instead of being silently dropped by a stale uid. This
+    // keeps the pre-filter equivalent to the block-level filter while still
+    // skipping the refs of other virtual super tables, which is where the RPCs
+    // go.
+    if (!pInfo->condDisabled && c->virtual_stable_name > 0 &&
+        !sysCondKeep(&pInfo->cond, c->virtual_stable_name, pVtableRefInfo->vStbName)) {
       continue;
     }
 
@@ -2659,7 +2938,11 @@ static SSDataBlock* sysTableScanVirtualTableRef(SOperatorInfo* pOperator) {
     int32_t totalOutputRows = schemaRow->nCols + (colRef ? colRef->nTagRefs : 0) +
         pVtableRefInfo->pReferenceExt->nReferences;
     if ((numOfRows + totalOutputRows) > pOperator->resultInfo.capacity) {
-      relocateAndFilterSysTagsScanResult(pInfo, numOfRows, pDataBlock, pOperator->exprSupp.pFilterInfo, pTaskInfo);
+      code = relocateAndFilterSysTagsScanResultRet(pInfo, numOfRows, pDataBlock, pOperator->exprSupp.pFilterInfo);
+      if (code != TSDB_CODE_SUCCESS) {
+        lino = __LINE__;
+        goto _end;
+      }
       numOfRows = 0;
 
       if (pInfo->pRes->info.rows > 0) {
@@ -2697,6 +2980,11 @@ static SSDataBlock* sysTableScanVirtualTableRef(SOperatorInfo* pOperator) {
     pAPI->metaFn.closeTableMetaCursor(pInfo->pCur);
     pInfo->pCur = NULL;
     setOperatorCompleted(pOperator);
+    if (ret != TSDB_CODE_FAILED) {
+      // EOF is TSDB_CODE_FAILED; any other non-zero code is a real read error.
+      code = ret;
+      goto _end;
+    }
   }
 
   pInfo->loadInfo.totalRows += pInfo->pRes->info.rows;
@@ -2706,6 +2994,10 @@ _end:
 
   taosMemoryFreeClear(pVtableRefInfo);
   if (code != TSDB_CODE_SUCCESS) {
+    if (pInfo->pCur != NULL) {
+      pAPI->metaFn.closeTableMetaCursor(pInfo->pCur);
+      pInfo->pCur = NULL;
+    }
     blockDataDestroy(pDataBlock);
     qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
     pTaskInfo->code = code;
@@ -2744,11 +3036,14 @@ static int32_t sysTableUserTagsFillRefTagsRow(SOperatorInfo* pOperator, const ch
   SSysTableScanInfo* pInfo = pOperator->info;
   int32_t            code = TSDB_CODE_SUCCESS;
   tb_uid_t           childUid = pInfo->pCur->mr.me.uid;
-  bool               skipFill = false;
-  SMetaReader        smrChildRef = {0};
-  SMetaReader        smrSuperTable = {0};
+  bool                skipFill = false;
+  SMetaReader         smrChildRef = {0};
+  const SSysStbBrief* pBrief = NULL;
 
   pAPI->metaFn.pauseTableMetaCursor(pInfo->pCur);
+  // Pausing released the cursor's meta read lock; drop cached super-table
+  // summaries so the parent is re-read under the fresh lock below.
+  sysStbBriefClear(pInfo);
 
   pAPI->metaReaderFn.initReader(&smrChildRef, pInfo->readHandle.vnode, META_READER_LOCK, &pAPI->metaFn,
                                 pInfo->readHandle.txnId);
@@ -2764,16 +3059,11 @@ static int32_t sysTableUserTagsFillRefTagsRow(SOperatorInfo* pOperator, const ch
     // silently dropping the row.
   } else {
     pAPI->metaReaderFn.readerReleaseLock(&smrChildRef);
-    // LOCK (not NOLOCK) for the super fetch: no meta lock is held here (cursor
-    // paused, child reader released), and metaReaderGetTableEntryByUid reads the
-    // tdb B+trees without any internal locking  -  a NOLOCK reader would race
-    // with vacuum's WLock mutations. Data stays valid after releaseLock.
-    pAPI->metaReaderFn.initReader(&smrSuperTable, pInfo->readHandle.vnode, META_READER_LOCK, &pAPI->metaFn,
-                                  pInfo->readHandle.txnId);
-    smrSuperTable.txnId = pInfo->readHandle.txnId;
-    code = pAPI->metaReaderFn.getTableEntryByUid(&smrSuperTable, smrChildRef.me.ctbEntry.suid);
-    pAPI->metaReaderFn.readerReleaseLock(&smrSuperTable);
-    if (code != TSDB_CODE_SUCCESS) {
+    // LOCK (not NOLOCK) when the brief is first built: no meta lock is held
+    // here (cursor paused, child reader released).
+    code = sysStbBriefGet(pInfo, pAPI, smrChildRef.me.ctbEntry.suid, SYS_BRIEF_BASE | SYS_BRIEF_TAG_SCHEMA,
+                          META_READER_LOCK, &pBrief);
+    if (code != TSDB_CODE_SUCCESS || pBrief == NULL) {
       if (pAPI->metaFn.hasPendingTxnEntries && pAPI->metaFn.hasPendingTxnEntries(pInfo->readHandle.vnode)) {
         // Txn race: parent STB may be invisible during async rollback/vacuum.
         // Skip row instead of aborting the whole scan.
@@ -2791,17 +3081,16 @@ static int32_t sysTableUserTagsFillRefTagsRow(SOperatorInfo* pOperator, const ch
       // into pInfo->pRes here: relocateAndFilterSysTagsScanResult overwrites
       // pRes and may only run when pRes is empty, which mid-scan is not
       // guaranteed. Own (extension) tags of the virtual child count as rows too.
-      int32_t nTotalTags = sysTxnStbTagSchema(pInfo, &smrSuperTable.me)->nCols + smrChildRef.me.own.nOwnTags;
+      int32_t nTotalTags = (pBrief->pTagSchema != NULL ? pBrief->pTagSchema->nCols : 0) + smrChildRef.me.own.nOwnTags;
       if ((nTotalTags + *pNumOfRows) > pOperator->resultInfo.capacity) {
         code = blockDataEnsureCapacity(dataBlock, nTotalTags + *pNumOfRows);
       }
       if (code == TSDB_CODE_SUCCESS) {
-        code = sysTableUserTagsFillOneTableTags(pInfo, &smrSuperTable, &smrChildRef, dbname, tableName, pNumOfRows,
+        code = sysTableUserTagsFillOneTableTags(pInfo, pBrief, &smrChildRef, dbname, tableName, pNumOfRows,
                                                 dataBlock, pTaskInfo->id.queryId, pTaskInfo);
       }
     }
   }
-  pAPI->metaReaderFn.clearReader(&smrSuperTable);
   pAPI->metaReaderFn.clearReader(&smrChildRef);
   if (skipFill) {
     code = TSDB_CODE_SUCCESS;
@@ -2887,12 +3176,269 @@ static int32_t sysTableUserTagsFillNtbRefTagsRow(SOperatorInfo* pOperator, const
   return code;
 }
 
+// Serve a table_name EQ/IN name list for ins_tags with per-name point lookups
+// in bounded lock batches. Rows whose tags carry refs are filled with the meta
+// lock released: a lock-free reader re-reads the entry while the ref resolver
+// may fire cross-vnode RPCs, mirroring the cursor path's pause/resume.
+// Block-full continuation resumes from pInfo->nameListIdx.
+static SSDataBlock* sysTableScanUserTagsByNameList(SOperatorInfo* pOperator, SSDataBlock* dataBlock,
+                                                   const char* dbname, SArray* names) {
+  SExecTaskInfo*     pTaskInfo = pOperator->pTaskInfo;
+  SStorageAPI*       pAPI = &pTaskInfo->storageAPI;
+  SSysTableScanInfo* pInfo = pOperator->info;
+  int32_t            code = TSDB_CODE_SUCCESS;
+  int32_t            numOfRows = 0;
+  int32_t            nNames = (int32_t)taosArrayGetSize(names);
+  bool               needReturn = false;
+  bool               readerInited = false;
+  SMetaReader        smr = {0};
+
+  // Fill rows for every name. Missing / non-table names simply produce no rows,
+  // exactly like the block-level filter would discard them. Names are
+  // processed in bounded lock batches for long lists.
+  for (int32_t i = pInfo->nameListIdx; i < nNames && !needReturn;) {
+    int32_t batchEnd = TMIN(i + SYS_TABLE_NAME_POINT_LOOKUP_MAX, nNames);
+    pAPI->metaReaderFn.initReader(&smr, pInfo->readHandle.vnode, META_READER_LOCK, &pAPI->metaFn,
+                                  pInfo->readHandle.txnId);
+    smr.txnId = pInfo->readHandle.txnId;
+    readerInited = true;
+
+    for (; i < batchEnd; ++i) {
+      if (isTaskKilled(pTaskInfo)) {
+        code = TSDB_CODE_TSC_QUERY_KILLED;
+        goto _end;
+      }
+      const char* name = *(char**)taosArrayGet(names, i);
+      code = pAPI->metaReaderFn.getTableEntryByName(&smr, name);
+      if (code != TSDB_CODE_SUCCESS) {
+        if (code == TSDB_CODE_PAR_TABLE_NOT_EXIST || code == TSDB_CODE_TDB_TABLE_NOT_EXIST) {
+          code = TSDB_CODE_SUCCESS;
+          pInfo->nameListIdx = i + 1;
+          continue;
+        }
+        goto _end;
+      }
+
+      int8_t type = smr.me.type;
+      bool   isChild = (type == TSDB_CHILD_TABLE || type == TSDB_VIRTUAL_CHILD_TABLE);
+      bool   isNtb = (type == TSDB_NORMAL_TABLE || type == TSDB_VIRTUAL_NORMAL_TABLE);
+      // Snapshot the parent so the lock-free re-read below can detect a same-name
+      // drop+recreate that changed the entry's class or parent.
+      tb_uid_t suidSnapshot = isChild ? smr.me.ctbEntry.suid : 0;
+      if (!isChild && !isNtb) {
+        pInfo->nameListIdx = i + 1;
+        continue;
+      }
+      // Tag-less normal/virtual-normal table produces no ins_tags rows.
+      if (isNtb && smr.me.ntbEntry.schemaTag.nCols == 0) {
+        pInfo->nameListIdx = i + 1;
+        continue;
+      }
+
+      const SSysStbBrief* pBrief = NULL;
+      int32_t             nTagCols = 0;
+      if (isChild) {
+        // smr holds the meta read lock; the brief reader must not re-acquire it.
+        code = sysStbBriefGet(pInfo, pAPI, smr.me.ctbEntry.suid, SYS_BRIEF_BASE | SYS_BRIEF_TAG_SCHEMA,
+                              META_READER_NOLOCK, &pBrief);
+        if (code != TSDB_CODE_SUCCESS || pBrief == NULL) {
+          // Orphan child (missing parent) or a txn race: no rows for this name.
+          // Any other failure is a real read error and must be propagated.
+          bool pending = (pAPI->metaFn.hasPendingTxnEntries != NULL &&
+                          pAPI->metaFn.hasPendingTxnEntries(pInfo->readHandle.vnode));
+          if (pBrief == NULL && (pending || code == TSDB_CODE_PAR_TABLE_NOT_EXIST ||
+                                 code == TSDB_CODE_TDB_TABLE_NOT_EXIST)) {
+            code = TSDB_CODE_SUCCESS;
+            pInfo->nameListIdx = i + 1;
+            continue;
+          }
+          if (code == TSDB_CODE_SUCCESS) {
+            code = TSDB_CODE_INTERNAL_ERROR;
+          }
+          goto _end;
+        }
+        nTagCols = pBrief->pTagSchema != NULL ? pBrief->pTagSchema->nCols : 0;
+      } else {
+        nTagCols = smr.me.ntbEntry.schemaTag.nCols;
+      }
+
+      int32_t nOwnTags = (type == TSDB_VIRTUAL_CHILD_TABLE) ? smr.me.own.nOwnTags : 0;
+      bool    hasRef = (isChild && sysTableChildHasRefTags(&smr.me)) ||
+                       (!isChild && sysTableNtbHasRefTags(&smr.me));
+      if (numOfRows > 0 && nTagCols + nOwnTags + numOfRows > pOperator->resultInfo.capacity) {
+        // Return through _end so the batch reader below is released even when
+        // the relocation/filter fails while it is locked.
+        code = relocateAndFilterSysTagsScanResultRet(pInfo, numOfRows, dataBlock, pOperator->exprSupp.pFilterInfo);
+        if (code != TSDB_CODE_SUCCESS) {
+          goto _end;
+        }
+        numOfRows = 0;
+        if (pInfo->pRes->info.rows > 0) {
+          pInfo->nameListIdx = i;  // refill this name on the next call
+          needReturn = true;
+          break;
+        }
+      }
+      // A single table's tag rows alone may exceed the block capacity
+      // (colDataSetVal does no bounds check on rowIndex), so grow the buffer.
+      code = blockDataEnsureCapacity(dataBlock, nTagCols + nOwnTags);
+      if (code != TSDB_CODE_SUCCESS) {
+        goto _end;
+      }
+
+      char tableName[TSDB_TABLE_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
+      STR_TO_VARSTR(tableName, name);
+      if (hasRef) {
+        // The ref resolver may fire cross-vnode RPCs: drop the batch's meta read
+        // lock and re-read this entry on a lock-free reader, mirroring the
+        // cursor path's pause/resume. The brief cache was captured while the
+        // batch lock was held, so drop it too and re-read the parent fresh.
+        pAPI->metaReaderFn.clearReader(&smr);
+        readerInited = false;
+        sysStbBriefClear(pInfo);
+        SMetaReader refMr = {0};
+        // The batch reader above was cleared, so no meta lock is held: read the
+        // entry under the LOCK (a NOLOCK read races "compact ... meta_only",
+        // which closes the tdb storage under the write lock), then release it
+        // before the ref resolver runs cross-vnode RPCs. The decoded entry stays
+        // valid in refMr until clearReader.
+        pAPI->metaReaderFn.initReader(&refMr, pInfo->readHandle.vnode, META_READER_LOCK, &pAPI->metaFn,
+                                      pInfo->readHandle.txnId);
+        refMr.txnId = pInfo->readHandle.txnId;
+        code = pAPI->metaReaderFn.getTableEntryByName(&refMr, name);
+        pAPI->metaReaderFn.readerReleaseLock(&refMr);
+        if (code == TSDB_CODE_SUCCESS) {
+          bool refIsChild = (refMr.me.type == TSDB_CHILD_TABLE || refMr.me.type == TSDB_VIRTUAL_CHILD_TABLE);
+          bool churned = (refMr.me.type != type) ||
+                         (isChild && (!refIsChild || refMr.me.ctbEntry.suid != suidSnapshot));
+          if (churned) {
+            // Same name, different object: the brief and tag counts above belong to the
+            // object we dropped the lock for. Skip it here (no row is emitted with a
+            // mismatched entry/schema); a later scan sees the new object.
+            qDebug("skip table %s: changed between batch read and lock-free re-read", name);
+            code = TSDB_CODE_SUCCESS;
+          } else if (isChild) {
+            const SSysStbBrief* pRefBrief = NULL;
+            code = sysStbBriefGet(pInfo, pAPI, refMr.me.ctbEntry.suid, SYS_BRIEF_BASE | SYS_BRIEF_TAG_SCHEMA,
+                                  META_READER_LOCK, &pRefBrief);
+            if (code != TSDB_CODE_SUCCESS || pRefBrief == NULL) {
+              bool pending = (pAPI->metaFn.hasPendingTxnEntries != NULL &&
+                              pAPI->metaFn.hasPendingTxnEntries(pInfo->readHandle.vnode));
+              if (pRefBrief == NULL && (pending || code == TSDB_CODE_PAR_TABLE_NOT_EXIST ||
+                                        code == TSDB_CODE_TDB_TABLE_NOT_EXIST)) {
+                qWarn("skip orphan child table in name-list tags scan, cname:%s, suid:0x%" PRIx64 ", code:%s, %s",
+                      refMr.me.name, refMr.me.ctbEntry.suid, tstrerror(code), GET_TASKID(pTaskInfo));
+                code = TSDB_CODE_SUCCESS;
+              } else if (code == TSDB_CODE_SUCCESS) {
+                code = TSDB_CODE_INTERNAL_ERROR;
+              }
+            } else {
+              int32_t refTagCols = pRefBrief->pTagSchema != NULL ? pRefBrief->pTagSchema->nCols : 0;
+              int32_t refOwnTags = (refMr.me.type == TSDB_VIRTUAL_CHILD_TABLE) ? refMr.me.own.nOwnTags : 0;
+              if (numOfRows > 0 && refTagCols + refOwnTags + numOfRows > pOperator->resultInfo.capacity) {
+                code = relocateAndFilterSysTagsScanResultRet(pInfo, numOfRows, dataBlock,
+                                                             pOperator->exprSupp.pFilterInfo);
+                if (code == TSDB_CODE_SUCCESS) {
+                  numOfRows = 0;
+                  if (pInfo->pRes->info.rows > 0) {
+                    pInfo->nameListIdx = i;  // refill this name on the next call
+                    needReturn = true;
+                  }
+                }
+              }
+              if (code == TSDB_CODE_SUCCESS && !needReturn) {
+                code = blockDataEnsureCapacity(dataBlock, refTagCols + refOwnTags + numOfRows);
+                if (code == TSDB_CODE_SUCCESS) {
+                  code = sysTableUserTagsFillOneTableTags(pInfo, pRefBrief, &refMr, dbname, tableName, &numOfRows,
+                                                          dataBlock, pTaskInfo->id.queryId, pTaskInfo);
+                }
+              }
+            }
+          } else {
+            code = sysTableUserTagsFillNtbTags(pInfo, &refMr.me, dbname, tableName, &numOfRows, dataBlock,
+                                               pTaskInfo->id.queryId, pTaskInfo);
+          }
+        } else if (code == TSDB_CODE_PAR_TABLE_NOT_EXIST || code == TSDB_CODE_TDB_TABLE_NOT_EXIST) {
+          // Dropped between the batch read and the lock-free re-read.
+          code = TSDB_CODE_SUCCESS;
+        }
+        pAPI->metaReaderFn.clearReader(&refMr);
+        if (code != TSDB_CODE_SUCCESS) {
+          goto _end;
+        }
+        // Re-acquire the batch reader for the remaining names (also before a
+        // needReturn break so the loop's clearReader releases the lock once).
+        pAPI->metaReaderFn.initReader(&smr, pInfo->readHandle.vnode, META_READER_LOCK, &pAPI->metaFn,
+                                      pInfo->readHandle.txnId);
+        smr.txnId = pInfo->readHandle.txnId;
+        readerInited = true;
+        if (needReturn) {
+          break;
+        }
+      } else {
+        if (isChild) {
+          code = sysTableUserTagsFillOneTableTags(pInfo, pBrief, &smr, dbname, tableName, &numOfRows, dataBlock,
+                                                  pTaskInfo->id.queryId, pTaskInfo);
+        } else {
+          code = sysTableUserTagsFillNtbTags(pInfo, &smr.me, dbname, tableName, &numOfRows, dataBlock,
+                                             pTaskInfo->id.queryId, pTaskInfo);
+        }
+      }
+      if (code != TSDB_CODE_SUCCESS) {
+        goto _end;
+      }
+      pInfo->nameListIdx = i + 1;
+    }
+    pAPI->metaReaderFn.clearReader(&smr);
+    readerInited = false;
+    sysStbBriefClear(pInfo);
+  }
+
+  // names is no longer needed; free it before relocateAndFilterSysTagsScanResult
+  // which can longjmp on error.
+  if (names != NULL) {
+    taosArrayDestroyEx(names, sysCondNameValueFree);
+    names = NULL;
+  }
+  if (needReturn) {
+    pInfo->loadInfo.totalRows += pInfo->pRes->info.rows;
+    return (pInfo->pRes->info.rows == 0) ? NULL : pInfo->pRes;
+  }
+
+  if (numOfRows > 0) {
+    relocateAndFilterSysTagsScanResult(pInfo, numOfRows, dataBlock, pOperator->exprSupp.pFilterInfo, pTaskInfo);
+  }
+  pInfo->loadInfo.totalRows += pInfo->pRes->info.rows;
+  setOperatorCompleted(pOperator);
+  qDebug("get tags by name list success, total rows:%" PRIu64 ", current:%" PRId64 " %s",
+         pInfo->loadInfo.totalRows, pInfo->pRes->info.rows, GET_TASKID(pTaskInfo));
+  return (pInfo->pRes->info.rows == 0) ? NULL : pInfo->pRes;
+
+_end:
+  if (readerInited) {
+    pAPI->metaReaderFn.clearReader(&smr);
+  }
+  if (names != NULL) {
+    taosArrayDestroyEx(names, sysCondNameValueFree);
+    names = NULL;
+  }
+  if (code != TSDB_CODE_SUCCESS) {
+    qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(code));
+    sysReleaseAccumBlock(pInfo, dataBlock);
+    pInfo->loadInfo.totalRows = 0;
+    pTaskInfo->code = code;
+    T_LONG_JMP(pTaskInfo->env, code);
+  }
+  return NULL;
+}
+
 static SSDataBlock* sysTableScanUserTags(SOperatorInfo* pOperator) {
   int32_t        code = TSDB_CODE_SUCCESS;
   int32_t        lino = 0;
   SExecTaskInfo* pTaskInfo = pOperator->pTaskInfo;
   SStorageAPI*   pAPI = &pTaskInfo->storageAPI;
   SSDataBlock*   dataBlock = NULL;
+  SArray*        pStableSuids = NULL;
 
   SSysTableScanInfo* pInfo = pOperator->info;
   if (pOperator->status == OP_EXEC_DONE) {
@@ -2902,7 +3448,7 @@ static SSDataBlock* sysTableScanUserTags(SOperatorInfo* pOperator) {
   blockDataCleanup(pInfo->pRes);
   int32_t numOfRows = 0;
 
-  dataBlock = buildInfoSchemaTableMetaBlock(TSDB_INS_TABLE_TAGS);
+  dataBlock = sysGetScratchBlock(pInfo, TSDB_INS_TABLE_TAGS);
   QUERY_CHECK_NULL(dataBlock, code, lino, _end, terrno);
 
   code = blockDataEnsureCapacity(dataBlock, pOperator->resultInfo.capacity);
@@ -2922,24 +3468,9 @@ static SSDataBlock* sysTableScanUserTags(SOperatorInfo* pOperator) {
 
   varDataSetLen(dbname, strlen(varDataVal(dbname)));
 
-  // Extract the top-level ANDed tag_name equality once per scan call; the fill
-  // loop consults it to skip non-matching tags before any ref resolution.
-  pInfo->hasCondTagName =
-      pInfo->pCondition != NULL &&
-      sysTableIsCondOnColumn(pInfo->pCondition, "tag_name", pInfo->condTagName, sizeof(pInfo->condTagName));
-
-  // Same for tag_type: the output-format type string is built from the local
-  // schema in the fill loop, ahead of any ref resolution.
-  pInfo->hasCondTagType =
-      pInfo->pCondition != NULL &&
-      sysTableIsCondOnColumn(pInfo->pCondition, "tag_type", pInfo->condTagType, sizeof(pInfo->condTagType));
-
   char condTableName[TSDB_TABLE_NAME_LEN] = {0};
   // optimize when sql like where table_name='tablename' and xxx.
-  // (colName-based extraction: the old sysTableIsCondOnOneTable relies on
-  // userAlias, which is empty in the serialized plan, so it never matched)
-  if (pInfo->pCondition &&
-      sysTableIsCondOnColumn(pInfo->pCondition, "table_name", condTableName, sizeof(condTableName))) {
+  if (sysCondGetEqString(&pInfo->cond, pInfo->condCols.table_name, condTableName, sizeof(condTableName))) {
     char tableName[TSDB_TABLE_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
     STR_TO_VARSTR(tableName, condTableName);
 
@@ -2948,11 +3479,17 @@ static SSDataBlock* sysTableScanUserTags(SOperatorInfo* pOperator) {
     smrChildTable.txnId = pInfo->readHandle.txnId;
     code = pAPI->metaReaderFn.getTableEntryByName(&smrChildTable, condTableName);
     if (code != TSDB_CODE_SUCCESS) {
-      // terrno has been set by pAPI->metaReaderFn.getTableEntryByName, therefore, return directly
+      int32_t err = code;
       pAPI->metaReaderFn.clearReader(&smrChildTable);
-      blockDataDestroy(dataBlock);
-      pInfo->loadInfo.totalRows = 0;
-      return NULL;
+      if (err == TSDB_CODE_PAR_TABLE_NOT_EXIST || err == TSDB_CODE_TDB_TABLE_NOT_EXIST) {
+        sysReleaseAccumBlock(pInfo, dataBlock);
+        pInfo->loadInfo.totalRows = 0;
+        return NULL;
+      }
+      // A real meta read error must not be turned into an empty result.
+      code = err;
+      lino = __LINE__;
+      goto _end;
     }
 
     int8_t entryType = smrChildTable.me.type;
@@ -2960,32 +3497,34 @@ static SSDataBlock* sysTableScanUserTags(SOperatorInfo* pOperator) {
     bool   isNtb = (entryType == TSDB_NORMAL_TABLE || entryType == TSDB_VIRTUAL_NORMAL_TABLE);
     if (!isChild && !isNtb) {
       pAPI->metaReaderFn.clearReader(&smrChildTable);
-      blockDataDestroy(dataBlock);
+      sysReleaseAccumBlock(pInfo, dataBlock);
       pInfo->loadInfo.totalRows = 0;
       return NULL;
     }
 
     // Child tables need the parent super table for the tag schema; normal/virtual-normal
     // tables carry the schema on their own entry.
-    SMetaReader smrSuperTable = {0};
+    const SSysStbBrief* pBrief = NULL;
+    int32_t             nTagCols = 0;
     if (isChild) {
-      pAPI->metaReaderFn.initReader(&smrSuperTable, pInfo->readHandle.vnode, META_READER_NOLOCK, &pAPI->metaFn, pInfo->readHandle.txnId);
-      smrSuperTable.txnId = pInfo->readHandle.txnId;
-      code = pAPI->metaReaderFn.getTableEntryByUid(&smrSuperTable, smrChildTable.me.ctbEntry.suid);
-      if (code != TSDB_CODE_SUCCESS) {
-        // terrno has been set by pAPI->metaReaderFn.getTableEntryByUid
-        pAPI->metaReaderFn.clearReader(&smrSuperTable);
+      code = sysStbBriefGet(pInfo, pAPI, smrChildTable.me.ctbEntry.suid, SYS_BRIEF_BASE | SYS_BRIEF_TAG_SCHEMA,
+                            META_READER_NOLOCK, &pBrief);
+      if (code != TSDB_CODE_SUCCESS || pBrief == NULL) {
+        int32_t err = (code != TSDB_CODE_SUCCESS) ? code : TSDB_CODE_INTERNAL_ERROR;
         pAPI->metaReaderFn.clearReader(&smrChildTable);
-        blockDataDestroy(dataBlock);
-        return NULL;
+        if (err == TSDB_CODE_PAR_TABLE_NOT_EXIST || err == TSDB_CODE_TDB_TABLE_NOT_EXIST) {
+          sysReleaseAccumBlock(pInfo, dataBlock);
+          pInfo->loadInfo.totalRows = 0;
+          return NULL;
+        }
+        code = err;
+        lino = __LINE__;
+        goto _end;
       }
+      nTagCols = pBrief->pTagSchema != NULL ? pBrief->pTagSchema->nCols : 0;
+    } else {
+      nTagCols = smrChildTable.me.ntbEntry.schemaTag.nCols;
     }
-
-    // A single table whose tag count exceeds the block capacity would overflow the fill below
-    // (colDataSetVal does no bounds check on rowIndex)  -  grow the buffer first, same guard as
-    // the full-scan loop below.
-    int32_t nTagCols = isChild ? sysTxnStbTagSchema(pInfo, &smrSuperTable.me)->nCols
-                               : smrChildTable.me.ntbEntry.schemaTag.nCols;
     // a virtual child's own (extension) tags are filled after the vstb tags  -  count them too
     if (smrChildTable.me.type == TSDB_VIRTUAL_CHILD_TABLE) {
       nTagCols += smrChildTable.me.own.nOwnTags;
@@ -2993,11 +3532,9 @@ static SSDataBlock* sysTableScanUserTags(SOperatorInfo* pOperator) {
     code = blockDataEnsureCapacity(dataBlock, nTagCols);
     if (code != TSDB_CODE_SUCCESS) {
       qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(code));
-      if (isChild) pAPI->metaReaderFn.clearReader(&smrSuperTable);
       pAPI->metaReaderFn.clearReader(&smrChildTable);
-      blockDataDestroy(dataBlock);
-      pInfo->loadInfo.totalRows = 0;
-      return NULL;
+      lino = __LINE__;
+      goto _end;
     }
 
     // Release smrChildTable's meta read lock before the call: ref-tag resolution
@@ -3007,9 +3544,8 @@ static SSDataBlock* sysTableScanUserTags(SOperatorInfo* pOperator) {
     // smrChildTable.me stays valid until clearReader.
     pAPI->metaReaderFn.readerReleaseLock(&smrChildTable);
     if (isChild) {
-      code = sysTableUserTagsFillOneTableTags(pInfo, &smrSuperTable, &smrChildTable, dbname, tableName, &numOfRows,
+      code = sysTableUserTagsFillOneTableTags(pInfo, pBrief, &smrChildTable, dbname, tableName, &numOfRows,
                                               dataBlock, pTaskInfo->id.queryId, pTaskInfo);
-      pAPI->metaReaderFn.clearReader(&smrSuperTable);
     } else {
       code = sysTableUserTagsFillNtbTags(pInfo, &smrChildTable.me, dbname, tableName, &numOfRows, dataBlock,
                                          pTaskInfo->id.queryId, pTaskInfo);
@@ -3022,64 +3558,91 @@ static SSDataBlock* sysTableScanUserTags(SOperatorInfo* pOperator) {
       relocateAndFilterSysTagsScanResult(pInfo, numOfRows, dataBlock, pOperator->exprSupp.pFilterInfo, pTaskInfo);
       numOfRows = 0;
     }
-    blockDataDestroy(dataBlock);
+    sysReleaseAccumBlock(pInfo, dataBlock);
     pInfo->loadInfo.totalRows += pInfo->pRes->info.rows;
     setOperatorCompleted(pOperator);
     return (pInfo->pRes->info.rows == 0) ? NULL : pInfo->pRes;
   }
 
-  // Cheap pre-filter for the full scan below: top-level ANDed db_name /
-  // stable_name equalities let us skip tables (or the whole vnode scan) before
-  // the tag fill, which otherwise resolves ref tags via blocking cross-vnode
-  // RPCs for rows the block-level filter would discard anyway.
-  char condDbName[TSDB_DB_NAME_LEN] = {0};
-  char condStableName[TSDB_TABLE_NAME_LEN] = {0};
-  bool hasCondDbName =
-      pInfo->pCondition != NULL &&
-      sysTableIsCondOnColumn(pInfo->pCondition, "db_name", condDbName, sizeof(condDbName));
-  bool hasCondStableName =
-      pInfo->pCondition != NULL &&
-      sysTableIsCondOnColumn(pInfo->pCondition, "stable_name", condStableName, sizeof(condStableName));
-
-  // A db_name equality that doesn't match this vnode's db empties the scan.
-  if (hasCondDbName && strcmp(varDataVal(dbname), condDbName) != 0) {
-    blockDataDestroy(dataBlock);
+  // Cheap pre-filter for the full scan below: db_name / stable_name conditions
+  // let us skip tables (or the whole vnode scan) before the tag fill.
+  if (!pInfo->condDisabled && pInfo->condCols.db_name > 0 &&
+      !sysCondKeep(&pInfo->cond, pInfo->condCols.db_name, dbname)) {
+    sysReleaseAccumBlock(pInfo, dataBlock);
     pInfo->loadInfo.totalRows = 0;
     setOperatorCompleted(pOperator);
     return NULL;
   }
 
-  // Resolve the stable_name equality to the stable's uid once, so the scan
-  // loop can skip non-matching children by suid without fetching the super
-  // table meta per child. stable_name is NULL for normal/virtual-normal
-  // tables, so the equality excludes them. A stable absent from this vnode
-  // (or a non-super table of that name) means no row can match here.
-  uint64_t condSuid = 0;
-  if (hasCondStableName) {
-    SMetaReader smrCondStable = {0};
-    // META_READER_LOCK: no meta lock is held here (pInfo->pCur is not open yet or paused), and the lookup reads the
-    // meta tables, which "compact ... meta_only" replaces under the write lock.
-    pAPI->metaReaderFn.initReader(&smrCondStable, pInfo->readHandle.vnode, META_READER_LOCK, &pAPI->metaFn,
-                                  pInfo->readHandle.txnId);
-    smrCondStable.txnId = pInfo->readHandle.txnId;
-    int32_t stableCode = pAPI->metaReaderFn.getTableEntryByName(&smrCondStable, condStableName);
-    bool    stableMatches = stableCode == TSDB_CODE_SUCCESS && smrCondStable.me.type == TSDB_SUPER_TABLE;
-    if (stableMatches) {
-      condSuid = smrCondStable.me.uid;
+  // table_name IN (...): point-lookup list served in bounded lock batches,
+  // including rows whose tags carry refs (filled with the meta lock released).
+  if (!pInfo->condDisabled && pInfo->condCols.table_name > 0) {
+    SArray* names = sysCondGetNameList(&pInfo->cond, pInfo->condCols.table_name);
+    if (names != NULL) {
+      sysCondNameListDedupe(names);
+      int32_t nNames = (int32_t)taosArrayGetSize(names);
+      if (nNames > 0) {  // long lists are served in bounded lock batches
+        // ByNameList takes ownership of names and frees it on every exit path.
+        SSDataBlock* p = sysTableScanUserTagsByNameList(pOperator, dataBlock, dbname, names);
+        sysReleaseAccumBlock(pInfo, dataBlock);
+        return p;
+      }
+      taosArrayDestroyEx(names, sysCondNameValueFree);
     }
-    pAPI->metaReaderFn.clearReader(&smrCondStable);
-    if (!stableMatches) {
-      blockDataDestroy(dataBlock);
-      pInfo->loadInfo.totalRows = 0;
-      setOperatorCompleted(pOperator);
-      return NULL;
+  }
+
+  // Resolve stable_name EQ/IN to a suid set once, so the scan loop can skip
+  // non-matching children without fetching the super table meta per child.
+  if (!pInfo->condDisabled && pInfo->condCols.stable_name > 0) {
+    SArray* names = sysCondGetNameList(&pInfo->cond, pInfo->condCols.stable_name);
+    if (names != NULL) {
+      pStableSuids = taosArrayInit(taosArrayGetSize(names), sizeof(uint64_t));
+      QUERY_CHECK_NULL(pStableSuids, code, lino, _end, terrno);
+      for (int32_t i = 0; i < taosArrayGetSize(names); ++i) {
+        char*      name = *(char**)taosArrayGet(names, i);
+        SMetaReader smrCondStable = {0};
+        pAPI->metaReaderFn.initReader(&smrCondStable, pInfo->readHandle.vnode, META_READER_LOCK, &pAPI->metaFn,
+                                      pInfo->readHandle.txnId);
+        smrCondStable.txnId = pInfo->readHandle.txnId;
+        if (pAPI->metaReaderFn.getTableEntryByName(&smrCondStable, name) == TSDB_CODE_SUCCESS &&
+            smrCondStable.me.type == TSDB_SUPER_TABLE) {
+          if (taosArrayPush(pStableSuids, &smrCondStable.me.uid) == NULL) {
+            // A partial suid set would silently drop every child of the missing stable.
+            int32_t pushCode = terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+            pAPI->metaReaderFn.clearReader(&smrCondStable);
+            taosArrayDestroyEx(names, sysCondNameValueFree);
+            code = pushCode;
+            QUERY_CHECK_CODE(code, lino, _end);
+          }
+        }
+        pAPI->metaReaderFn.clearReader(&smrCondStable);
+      }
+      taosArrayDestroyEx(names, sysCondNameValueFree);
+      if (taosArrayGetSize(pStableSuids) == 0) {
+        taosArrayDestroy(pStableSuids);
+        pStableSuids = NULL;
+        sysReleaseAccumBlock(pInfo, dataBlock);
+        pInfo->loadInfo.totalRows = 0;
+        setOperatorCompleted(pOperator);
+        return NULL;
+      }
     }
   }
 
   int32_t ret = 0;
   if (pInfo->pCur == NULL) {
     pInfo->pCur = pAPI->metaFn.openTableMetaCursor(pInfo->readHandle.vnode);
-    if (pInfo->pCur) pInfo->pCur->txnId = pInfo->readHandle.txnId;
+    if (pInfo->pCur) {
+      pInfo->pCur->txnId = pInfo->readHandle.txnId;
+      pInfo->pCur->typeMask = (1 << TSDB_CHILD_TABLE) | (1 << TSDB_VIRTUAL_CHILD_TABLE) |
+                              (1 << TSDB_NORMAL_TABLE) | (1 << TSDB_VIRTUAL_NORMAL_TABLE);
+      if (!pInfo->condDisabled && (pInfo->condCols.tag_name > 0 || pInfo->condCols.tag_type > 0)) {
+        pInfo->schemaSkipMode = SYS_SCHEMA_SKIP_TAGS;
+        pInfo->pCur->entryFilter = sysSchemaSkipEntryFilter;
+        pInfo->pCur->entryFilterArg = pInfo;
+      }
+      sysApplySuidFilter(pInfo, pStableSuids);
+    }
     QUERY_CHECK_NULL(pInfo->pCur, code, lino, _end, terrno);
   } else {
     code = pAPI->metaFn.resumeTableMetaCursor(pInfo->pCur, 0, 0);
@@ -3087,17 +3650,16 @@ static SSDataBlock* sysTableScanUserTags(SOperatorInfo* pOperator) {
   }
 
   while ((ret = pAPI->metaFn.cursorNext(pInfo->pCur, TSDB_SUPER_TABLE)) == 0) {
+    ++pInfo->nEntriesSeen;
     // A single block fill may iterate hundreds of thousands of children, and
     // ref-tag resolution fires blocking RPCs per child  -  check the kill flag
     // per table, otherwise a killed/cancelled query keeps scanning to the very
     // end (the per-block check in doSysTableScanNext never gets a chance)
     if (isTaskKilled(pTaskInfo)) {
       qInfo("%s user tags scan aborted since query killed", GET_TASKID(pTaskInfo));
-      pAPI->metaFn.closeTableMetaCursor(pInfo->pCur);
-      pInfo->pCur = NULL;
-      blockDataDestroy(dataBlock);
-      dataBlock = NULL;
-      T_LONG_JMP(pTaskInfo->env, TSDB_CODE_TSC_QUERY_KILLED);
+      code = TSDB_CODE_TSC_QUERY_KILLED;
+      lino = __LINE__;
+      goto _end;
     }
 
     int8_t entryType = pInfo->pCur->mr.me.type;
@@ -3111,11 +3673,11 @@ static SSDataBlock* sysTableScanUserTags(SOperatorInfo* pOperator) {
       continue;
     }
 
-    // suid pre-filter from the stable_name equality (resolved before the
-    // loop): skips non-matching children without fetching the super meta, and
-    // excludes all normal/virtual-normal tables (their stable_name is NULL).
-    if (hasCondStableName && (!isChild || pInfo->pCur->mr.me.ctbEntry.suid != condSuid)) {
-      continue;
+    if (!sysEntryKeepTags(pInfo, &pInfo->pCur->mr.me)) continue;
+
+    // suid pre-filter from stable_name EQ/IN (resolved before the loop).
+    if (pInfo->condCols.stable_name > 0 && pStableSuids != NULL) {
+      if (!isChild || !sysUidInList(pStableSuids, pInfo->pCur->mr.me.ctbEntry.suid)) continue;
     }
 
     char tableName[TSDB_TABLE_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
@@ -3123,44 +3685,51 @@ static SSDataBlock* sysTableScanUserTags(SOperatorInfo* pOperator) {
 
     // Child tables take the tag schema from the parent super table; normal/virtual-normal
     // tables carry it on their own entry (no super fetch needed).
-    SMetaReader smrSuperTable = {0};
-    int32_t     nTagCols = 0;
+    const SSysStbBrief* pBrief = NULL;
+    int32_t             nTagCols = 0;
     if (isChild) {
-      pAPI->metaReaderFn.initReader(&smrSuperTable, pInfo->readHandle.vnode, META_READER_NOLOCK, &pAPI->metaFn, pInfo->readHandle.txnId);
-      smrSuperTable.txnId = pInfo->readHandle.txnId;
       uint64_t suid = pInfo->pCur->mr.me.ctbEntry.suid;
-      code = pAPI->metaReaderFn.getTableEntryByUid(&smrSuperTable, suid);
-      if (code != TSDB_CODE_SUCCESS) {
+      code = sysStbBriefGet(pInfo, pAPI, suid, SYS_BRIEF_BASE | SYS_BRIEF_TAG_SCHEMA, META_READER_NOLOCK, &pBrief);
+      if (code != TSDB_CODE_SUCCESS || pBrief == NULL) {
         if (pAPI->metaFn.hasPendingTxnEntries && pAPI->metaFn.hasPendingTxnEntries(pInfo->readHandle.vnode)) {
-          // Txn race: parent STB may be invisible during async rollback/vacuum. Skip row.
           qWarn("skip orphan child table in tags scan, cname:%s, suid:0x%" PRIx64 ", code:%s, %s",
-                pInfo->pCur->mr.me.name, suid, tstrerror(terrno), GET_TASKID(pTaskInfo));
-          pAPI->metaReaderFn.clearReader(&smrSuperTable);
+                pInfo->pCur->mr.me.name, suid, tstrerror(code), GET_TASKID(pTaskInfo));
           continue;
         }
-        qError("failed to get super table meta, uid:0x%" PRIx64 ", code:%s, %s", suid, tstrerror(terrno),
+        if (code == TSDB_CODE_SUCCESS) code = TSDB_CODE_INTERNAL_ERROR;
+        qError("failed to get super table meta, uid:0x%" PRIx64 ", code:%s, %s", suid, tstrerror(code),
                GET_TASKID(pTaskInfo));
-        pAPI->metaReaderFn.clearReader(&smrSuperTable);
-        pAPI->metaFn.closeTableMetaCursor(pInfo->pCur);
-        pInfo->pCur = NULL;
-        blockDataDestroy(dataBlock);
-        dataBlock = NULL;
-        T_LONG_JMP(pTaskInfo->env, terrno);
+        lino = __LINE__;
+        goto _end;
       }
-      nTagCols = sysTxnStbTagSchema(pInfo, &smrSuperTable.me)->nCols;
+      nTagCols = pBrief->pTagSchema != NULL ? pBrief->pTagSchema->nCols : 0;
     } else {
       nTagCols = pInfo->pCur->mr.me.ntbEntry.schemaTag.nCols;
     }
 
     // own (extension) tags of a virtual child count as rows too (nTagCols covers vstb or ntb tags)
     int32_t nOwnTags = (pInfo->pCur->mr.me.type == TSDB_VIRTUAL_CHILD_TABLE) ? pInfo->pCur->mr.me.own.nOwnTags : 0;
+
+    // Whole-entry skip: when no tag of this entry's tag schema (including a
+    // virtual child's own tags) can satisfy the extracted tag_name / tag_type
+    // units, no row it would produce can pass the block filter.
+    const SSchemaWrapper* pEntryTagSchema =
+        isChild ? pBrief->pTagSchema : &pInfo->pCur->mr.me.ntbEntry.schemaTag;
+    if (!sysTagsMayKeepEntry(pInfo, pEntryTagSchema) &&
+        !(nOwnTags > 0 && sysOwnTagsMayKeepEntry(pInfo, &pInfo->pCur->mr.me.own))) {
+      continue;
+    }
+
     if ((nTagCols + nOwnTags + numOfRows) > pOperator->resultInfo.capacity) {
-      relocateAndFilterSysTagsScanResult(pInfo, numOfRows, dataBlock, pOperator->exprSupp.pFilterInfo, pTaskInfo);
+      code = relocateAndFilterSysTagsScanResultRet(pInfo, numOfRows, dataBlock, pOperator->exprSupp.pFilterInfo);
+      if (code != TSDB_CODE_SUCCESS) {
+        lino = __LINE__;
+        goto _end;
+      }
       numOfRows = 0;
 
       if (pInfo->pRes->info.rows > 0) {
         pAPI->metaFn.pauseTableMetaCursor(pInfo->pCur);
-        if (isChild) pAPI->metaReaderFn.clearReader(&smrSuperTable);
         break;
       }
 
@@ -3170,12 +3739,8 @@ static SSDataBlock* sysTableScanUserTags(SOperatorInfo* pOperator) {
       code = blockDataEnsureCapacity(dataBlock, nTagCols + nOwnTags);
       if (code != TSDB_CODE_SUCCESS) {
         qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(code));
-        if (isChild) pAPI->metaReaderFn.clearReader(&smrSuperTable);
-        pAPI->metaFn.closeTableMetaCursor(pInfo->pCur);
-        pInfo->pCur = NULL;
-        blockDataDestroy(dataBlock);
-        dataBlock = NULL;
-        T_LONG_JMP(pTaskInfo->env, code);
+        lino = __LINE__;
+        goto _end;
       }
     }
 
@@ -3185,12 +3750,10 @@ static SSDataBlock* sysTableScanUserTags(SOperatorInfo* pOperator) {
     // the ref-rows fillers pause/resume the cursor around the fill.
     if (isChild) {
       if (sysTableChildHasRefTags(&pInfo->pCur->mr.me)) {
-        pAPI->metaReaderFn.clearReader(&smrSuperTable);
         code = sysTableUserTagsFillRefTagsRow(pOperator, dbname, tableName, &numOfRows, dataBlock);
       } else {
-        code = sysTableUserTagsFillOneTableTags(pInfo, &smrSuperTable, &pInfo->pCur->mr, dbname, tableName, &numOfRows,
+        code = sysTableUserTagsFillOneTableTags(pInfo, pBrief, &pInfo->pCur->mr, dbname, tableName, &numOfRows,
                                                 dataBlock, pTaskInfo->id.queryId, pTaskInfo);
-        pAPI->metaReaderFn.clearReader(&smrSuperTable);
       }
     } else {
       if (sysTableNtbHasRefTags(&pInfo->pCur->mr.me)) {
@@ -3203,11 +3766,8 @@ static SSDataBlock* sysTableScanUserTags(SOperatorInfo* pOperator) {
 
     if (code != TSDB_CODE_SUCCESS) {
       qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(code));
-      pAPI->metaFn.closeTableMetaCursor(pInfo->pCur);
-      pInfo->pCur = NULL;
-      blockDataDestroy(dataBlock);
-      dataBlock = NULL;
-      T_LONG_JMP(pTaskInfo->env, code);
+      lino = __LINE__;
+      goto _end;
     }
   }
 
@@ -3217,20 +3777,27 @@ static SSDataBlock* sysTableScanUserTags(SOperatorInfo* pOperator) {
     numOfRows = 0;
   }
 
-  blockDataDestroy(dataBlock);
+  sysReleaseAccumBlock(pInfo, dataBlock);
   dataBlock = NULL;
   if (ret != 0) {
     pAPI->metaFn.closeTableMetaCursor(pInfo->pCur);
     pInfo->pCur = NULL;
     setOperatorCompleted(pOperator);
+    if (ret != TSDB_CODE_FAILED) {
+      // EOF is TSDB_CODE_FAILED; any other non-zero code is a real read error.
+      code = ret;
+      goto _end;
+    }
+    sysScanLogStats(pInfo, TSDB_INS_TABLE_TAGS, pTaskInfo);
   }
 
   pInfo->loadInfo.totalRows += pInfo->pRes->info.rows;
 
 _end:
+  taosArrayDestroy(pStableSuids);
   if (code != TSDB_CODE_SUCCESS) {
     qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
-    blockDataDestroy(dataBlock);
+    sysReleaseAccumBlock(pInfo, dataBlock);
     pAPI->metaFn.closeTableMetaCursor(pInfo->pCur);
     pInfo->pCur = NULL;
     pTaskInfo->code = code;
@@ -3239,8 +3806,8 @@ _end:
   return (pInfo->pRes->info.rows == 0) ? NULL : pInfo->pRes;
 }
 
-void relocateAndFilterSysTagsScanResult(SSysTableScanInfo* pInfo, int32_t numOfRows, SSDataBlock* dataBlock,
-                                        SFilterInfo* pFilterInfo, SExecTaskInfo* pTaskInfo) {
+static int32_t relocateAndFilterSysTagsScanResultRet(SSysTableScanInfo* pInfo, int32_t numOfRows,
+                                                     SSDataBlock* dataBlock, SFilterInfo* pFilterInfo) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
   // Stream virtual-column scans size the projected block only when rows are ready.
@@ -3264,6 +3831,14 @@ void relocateAndFilterSysTagsScanResult(SSysTableScanInfo* pInfo, int32_t numOfR
 _end:
   if (code != TSDB_CODE_SUCCESS) {
     qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
+  }
+  return code;
+}
+
+void relocateAndFilterSysTagsScanResult(SSysTableScanInfo* pInfo, int32_t numOfRows, SSDataBlock* dataBlock,
+                                        SFilterInfo* pFilterInfo, SExecTaskInfo* pTaskInfo) {
+  int32_t code = relocateAndFilterSysTagsScanResultRet(pInfo, numOfRows, dataBlock, pFilterInfo);
+  if (code != TSDB_CODE_SUCCESS) {
     pTaskInfo->code = code;
     T_LONG_JMP(pTaskInfo->env, code);
   }
@@ -4096,6 +4671,27 @@ static int32_t sysTagsResolveRefTagVal(const SSysTableScanInfo* pInfo, const SCo
 // Core ins_tags row filler shared by child tables (schema/values via super table entry) and
 // normal/virtual-normal tables (schema/values on the table's own entry). stableName == NULL
 // renders the stable_name column as NULL (normal tables have no super table).
+// Format the ins_tags.tag_type value exactly as the row builder writes it:
+// base type name plus the declared length for NCHAR/VARCHAR-like tags. Shared
+// with the whole-entry prefilter so both compare the same string.
+static int32_t sysTagTypeString(const SSchema* pTag, char* out, int32_t outLen) {
+  int8_t  tagType = pTag->type;
+  int32_t bufLen = outLen - VARSTR_HEADER_SIZE;
+  int32_t len = snprintf(varDataVal(out), bufLen, "%s", tDataTypes[tagType].name);
+  bufLen -= len;
+  if (bufLen <= 0) return TSDB_CODE_INVALID_PARA;
+
+  if (tagType == TSDB_DATA_TYPE_NCHAR) {
+    len += snprintf(varDataVal(out) + len, bufLen, "(%d)",
+                    (int32_t)((pTag->bytes - VARSTR_HEADER_SIZE) / TSDB_NCHAR_SIZE));
+  } else if (IS_VAR_DATA_TYPE(tagType)) {
+    if (IS_STR_DATA_BLOB(tagType)) return TSDB_CODE_BLOB_NOT_SUPPORT_TAG;
+    len += snprintf(varDataVal(out) + len, bufLen, "(%d)", (int32_t)(pTag->bytes - VARSTR_HEADER_SIZE));
+  }
+  varDataSetLen(out, len);
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t sysTableUserTagsFillTags(const SSysTableScanInfo* pInfo, const SSchemaWrapper* pTagSchema,
                                         const STag* pTags, const char* stableName, const SColRef* pTagRefs,
                                         int32_t nTagRefs, const char* dbname, const char* tableName,
@@ -4112,11 +4708,13 @@ static int32_t sysTableUserTagsFillTags(const SSysTableScanInfo* pInfo, const SS
 
   int32_t numOfTags = pTagSchema->nCols;
   for (int32_t i = 0; i < numOfTags; ++i) {
-    // tag_name equality pre-filter: this row would be discarded by the
-    // block-level filter anyway, and skipping here also avoids the ref-tag
-    // resolution (blocking cross-vnode RPC) below
-    if (pInfo->hasCondTagName && strcmp(pTagSchema->pSchema[i].name, pInfo->condTagName) != 0) {
-      continue;
+    // tag_name pre-filter: this row would be discarded by the block-level
+    // filter anyway, and skipping here also avoids the ref-tag resolution
+    // (blocking cross-vnode RPC) below.
+    if (pInfo->condCols.tag_name > 0) {
+      char tagNameBuf[TSDB_COL_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
+      STR_TO_VARSTR(tagNameBuf, pTagSchema->pSchema[i].name);
+      if (!sysCondKeep(&pInfo->cond, pInfo->condCols.tag_name, tagNameBuf)) continue;
     }
 
     SColumnInfoData* pColInfoData = NULL;
@@ -4152,36 +4750,29 @@ static int32_t sysTableUserTagsFillTags(const SSysTableScanInfo* pInfo, const SS
 
     pColInfoData = taosArrayGet(dataBlock->pDataBlock, 4);
     QUERY_CHECK_NULL(pColInfoData, code, lino, _end, terrno);
-    int32_t tagStrBufflen = 32;
-    char    tagTypeStr[VARSTR_HEADER_SIZE + 32];
-    int     tagTypeLen = snprintf(varDataVal(tagTypeStr), tagStrBufflen, "%s", tDataTypes[tagType].name);
-    tagStrBufflen -= tagTypeLen;
-    if (tagStrBufflen <= 0) {
-      code = TSDB_CODE_INVALID_PARA;
-      QUERY_CHECK_CODE(code, lino, _end);
-    }
+    char    tagTypeStr[VARSTR_HEADER_SIZE + 32] = {0};
+    code = sysTagTypeString(&pTagSchema->pSchema[i], tagTypeStr, sizeof(tagTypeStr));
+    QUERY_CHECK_CODE(code, lino, _end);
 
-    if (tagType == TSDB_DATA_TYPE_NCHAR) {
-      tagTypeLen += snprintf(varDataVal(tagTypeStr) + tagTypeLen, tagStrBufflen, "(%d)",
-                             (int32_t)((pTagSchema->pSchema[i].bytes - VARSTR_HEADER_SIZE) / TSDB_NCHAR_SIZE));
-    } else if (IS_VAR_DATA_TYPE(tagType)) {
-      if (IS_STR_DATA_BLOB(tagType)) {
-        code = TSDB_CODE_BLOB_NOT_SUPPORT_TAG;
-        QUERY_CHECK_CODE(code, lino, _end);
-      }
-      tagTypeLen += snprintf(varDataVal(tagTypeStr) + tagTypeLen, tagStrBufflen, "(%d)",
-                             (int32_t)(pTagSchema->pSchema[i].bytes - VARSTR_HEADER_SIZE));
-    }
-    varDataSetLen(tagTypeStr, tagTypeLen);
-
-    // tag_type equality pre-filter: compares the exact output-format type
-    // string, still ahead of the ref-tag resolution below
-    if (pInfo->hasCondTagType && strcmp(varDataVal(tagTypeStr), pInfo->condTagType) != 0) {
+    // tag_type pre-filter: compares the exact output-format type string,
+    // still ahead of the ref-tag resolution below.
+    if (pInfo->condCols.tag_type > 0 && !sysCondKeep(&pInfo->cond, pInfo->condCols.tag_type, tagTypeStr)) {
       continue;
     }
 
     code = colDataSetVal(pColInfoData, numOfRows, (char*)tagTypeStr, false);
     QUERY_CHECK_CODE(code, lino, _end);
+
+    // tag_value is not projected or referenced by the condition: no value read,
+    // no ref resolution (possible cross-vnode RPC), and no string conversion.
+    int32_t tagValueColId = sysCondColId(&pInfo->cond, "tag_value");
+    if (tagValueColId > 0 && !sysScanNeedCol(pInfo, tagValueColId)) {
+      pColInfoData = taosArrayGet(dataBlock->pDataBlock, 5);
+      QUERY_CHECK_NULL(pColInfoData, code, lino, _end, terrno);
+      colDataSetNULL(pColInfoData, numOfRows);
+      ++numOfRows;
+      continue;
+    }
 
     STagVal tagVal = {0};
     tagVal.cid = pTagSchema->pSchema[i].colId;
@@ -4317,6 +4908,7 @@ static int32_t sysTableUserTagsFillTags(const SSysTableScanInfo* pInfo, const SS
     }
     taosMemoryFree(tagVarChar);
     ++numOfRows;
+    ++((SSysTableScanInfo*)pInfo)->nRowsBuilt;
   }
 
   *pNumOfRows = numOfRows;
@@ -4331,6 +4923,154 @@ _end:
 // Fill one ins_columns row for a single column. extTypeMod is the column's extended
 // typeMod (decimal precision/scale), 0 when not available; pColRefEntry is the column's
 // origin reference, NULL when the column carries none.
+static void sysColTypeString(const SSchema* pColSchema, int32_t extTypeMod, char* out, int32_t outLen) {
+  int8_t colType = pColSchema->type;
+  SDataType colDataType = {0};
+  if (IS_DECIMAL_TYPE(colType)) {
+    schemaToRefDataType(pColSchema, extTypeMod, &colDataType);
+  }
+  int32_t len = snprintf(varDataVal(out), outLen - VARSTR_HEADER_SIZE, "%s", tDataTypes[colType].name);
+  int32_t remain = outLen - VARSTR_HEADER_SIZE - len;
+  if (colType == TSDB_DATA_TYPE_VARCHAR) {
+    len += snprintf(varDataVal(out) + len, remain, "(%d)", (int32_t)(pColSchema->bytes - VARSTR_HEADER_SIZE));
+  } else if (colType == TSDB_DATA_TYPE_NCHAR) {
+    len += snprintf(varDataVal(out) + len, remain, "(%d)",
+                    (int32_t)((pColSchema->bytes - VARSTR_HEADER_SIZE) / TSDB_NCHAR_SIZE));
+  } else if (IS_DECIMAL_TYPE(colType) && colDataType.precision > 0) {
+    len += snprintf(varDataVal(out) + len, remain, "(%d,%d)", colDataType.precision, colDataType.scale);
+  }
+  varDataSetLen(out, len);
+}
+
+static bool sysColKeep(const SSysTableScanInfo* pInfo, const SSchema* pCol, int32_t extTypeMod,
+                        bool colTypeIsString) {
+  if (pInfo->condDisabled || pInfo->cond.nUnits == 0) return true;
+  const SSysCondColMap* c = &pInfo->condCols;
+  if (c->col_name > 0) {
+    char name[TSDB_COL_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
+    STR_TO_VARSTR(name, pCol->name);
+    if (!sysCondKeep(&pInfo->cond, c->col_name, name)) return false;
+  }
+  if (c->col_id > 0) {
+    int32_t colId = pCol->colId;
+    if (!sysCondKeep(&pInfo->cond, c->col_id, &colId)) return false;
+  }
+  if (colTypeIsString && c->col_type > 0) {
+    char type[64 + VARSTR_HEADER_SIZE] = {0};
+    sysColTypeString(pCol, extTypeMod, type, sizeof(type));
+    if (!sysCondKeep(&pInfo->cond, c->col_type, type)) return false;
+  }
+  // ins_virtual_child_columns.col_type is a numeric 0/1 column, not a type
+  // string; leave it to the block-level filter (colTypeIsString == false).
+  return true;
+}
+
+// Whole-entry prefilter for ins_columns: true when at least one column of the
+// table's schema can satisfy the extracted col_name / col_id / col_type units,
+// i.e. the table may still produce a row. Reuses the per-column predicate of
+// the row builder, so a skip can never contradict the block filter; it only
+// avoids building rows for a table where every row would fail.
+static bool sysColArrayMayKeep(const SSysTableScanInfo* pInfo, const SSchema* pColumns, int32_t nCols,
+                               const SExtSchema* pExt) {
+  if (pInfo->condDisabled || pInfo->cond.nUnits == 0) return true;
+  const SSysCondColMap* c = &pInfo->condCols;
+  if (c->col_name == 0 && c->col_id == 0 && c->col_type == 0) return true;
+  if (pColumns == NULL || nCols <= 0) return true;
+  for (int32_t i = 0; i < nCols; ++i) {
+    int32_t extTypeMod = (pExt != NULL) ? pExt[i].typeMod : 0;
+    if (sysColKeep(pInfo, &pColumns[i], extTypeMod, true)) return true;
+  }
+  return false;
+}
+
+static bool sysColsMayKeepEntry(const SSysTableScanInfo* pInfo, const SSchemaWrapper* pSchema,
+                                const SExtSchema* pExtSchema) {
+  if (pSchema == NULL) return true;
+  return sysColArrayMayKeep(pInfo, pSchema->pSchema, pSchema->nCols, pExtSchema);
+}
+
+static bool sysOwnColsMayKeepEntry(const SSysTableScanInfo* pInfo, const SVChildOwnSchema* pOwn) {
+  if (pOwn == NULL || pOwn->nOwnCols <= 0) return true;
+  return sysColArrayMayKeep(pInfo, pOwn->pOwnColSchemas, pOwn->nOwnCols, pOwn->pOwnColExtSchemas);
+}
+
+// Whole-entry prefilter for ins_tags: a row exists per tag, so an entry whose
+// tag schema has no tag satisfying the extracted tag_name / tag_type units can
+// produce no matching row. tag_value has no extracted unit (value semantics
+// stay with the block filter), so it never affects the skip.
+static bool sysTagArrayMayKeep(const SSysTableScanInfo* pInfo, const SSchema* pTags, int32_t nTags) {
+  if (pInfo->condDisabled || pInfo->cond.nUnits == 0) return true;
+  const SSysCondColMap* c = &pInfo->condCols;
+  if (c->tag_name == 0 && c->tag_type == 0) return true;
+  if (pTags == NULL || nTags <= 0) return true;
+  for (int32_t i = 0; i < nTags; ++i) {
+    bool ok = true;
+    if (c->tag_name > 0) {
+      char name[TSDB_COL_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
+      STR_TO_VARSTR(name, pTags[i].name);
+      if (!sysCondKeep(&pInfo->cond, c->tag_name, name)) ok = false;
+    }
+    if (ok && c->tag_type > 0) {
+      char type[VARSTR_HEADER_SIZE + 32] = {0};
+      if (sysTagTypeString(&pTags[i], type, sizeof(type)) != TSDB_CODE_SUCCESS ||
+          !sysCondKeep(&pInfo->cond, c->tag_type, type)) {
+        ok = false;
+      }
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+
+static bool sysTagsMayKeepEntry(const SSysTableScanInfo* pInfo, const SSchemaWrapper* pTagSchema) {
+  if (pTagSchema == NULL) return true;
+  return sysTagArrayMayKeep(pInfo, pTagSchema->pSchema, pTagSchema->nCols);
+}
+
+static bool sysOwnTagsMayKeepEntry(const SSysTableScanInfo* pInfo, const SVChildOwnSchema* pOwn) {
+  if (pOwn == NULL || pOwn->nOwnTags <= 0) return true;
+  return sysTagArrayMayKeep(pInfo, pOwn->pOwnTagSchemas, pOwn->nOwnTags);
+}
+
+// Cursor entryFilter: veto a child entry from uid.idx alone, before its table.db
+// record is read. A physical child has no schema of its own, so when the parent
+// super table cannot satisfy the extracted col_* / tag_* units the child can
+// produce no matching row. Virtual super tables are exempt: their children may
+// own extra columns/tags that are only visible in the child record itself.
+static bool sysSchemaSkipEntryFilter(void* arg, tb_uid_t uid, tb_uid_t suid) {
+  SSysTableScanInfo* pInfo = arg;
+  if (pInfo == NULL || pInfo->condDisabled || pInfo->pAPI == NULL ||
+      pInfo->schemaSkipMode == SYS_SCHEMA_SKIP_OFF) {
+    return false;
+  }
+
+  // Children of one super table are normally adjacent in uid order; reuse the
+  // previous verdict so only the first child pays the summary-cache lookup.
+  if (pInfo->schemaSkipLastVerdict >= 0 && suid == pInfo->schemaSkipLastSuid) {
+    return pInfo->schemaSkipLastVerdict != 0;
+  }
+
+  const SSysStbBrief* pBrief = NULL;
+  uint32_t need = (pInfo->schemaSkipMode == SYS_SCHEMA_SKIP_COLS) ? (SYS_BRIEF_BASE | SYS_BRIEF_ROW_SCHEMA)
+                                                                  : (SYS_BRIEF_BASE | SYS_BRIEF_TAG_SCHEMA);
+  int32_t code = sysStbBriefGet(pInfo, pInfo->pAPI, suid, need, META_READER_NOLOCK, &pBrief);
+  if (code != TSDB_CODE_SUCCESS || pBrief == NULL) {
+    // Let the normal path report/skip the child; a veto needs positive proof.
+    return false;
+  }
+  bool veto = false;
+  if ((pBrief->flags & META_ENTRY_FLAG_VIRTUAL) == 0) {
+    if (pInfo->schemaSkipMode == SYS_SCHEMA_SKIP_COLS) {
+      veto = !sysColsMayKeepEntry(pInfo, pBrief->pRowSchema, pBrief->pExtSchemas);
+    } else {
+      veto = !sysTagsMayKeepEntry(pInfo, pBrief->pTagSchema);
+    }
+  }
+  pInfo->schemaSkipLastSuid = suid;
+  pInfo->schemaSkipLastVerdict = veto ? 1 : 0;
+  return veto;
+}
+
 static int32_t sysTableUserColsFillOneCol(const char* dbname, int32_t* pNumOfRows, const SSDataBlock* dataBlock,
                                           char* tName, const SSchema* pColSchema, int32_t extTypeMod, char* tableType,
                                           const SColRef* pColRefEntry, const SReferenceEntry* pReference) {
@@ -4499,13 +5239,13 @@ _end:
   return code;
 }
 
-static int32_t sysTableUserTagsFillOneTableTags(const SSysTableScanInfo* pInfo, SMetaReader* smrSuperTable,
+static int32_t sysTableUserTagsFillOneTableTags(const SSysTableScanInfo* pInfo, const SSysStbBrief* pBrief,
                                                 SMetaReader* smrChildTable, const char* dbname, const char* tableName,
                                                 int32_t* pNumOfRows, const SSDataBlock* dataBlock,
                                                 uint64_t reqId, SExecTaskInfo* pTaskInfo) {
   bool isVirtualChild = (smrChildTable->me.type == TSDB_VIRTUAL_CHILD_TABLE);
-  int32_t code = sysTableUserTagsFillTags(pInfo, sysTxnStbTagSchema(pInfo, &smrSuperTable->me),
-                                          (const STag*)smrChildTable->me.ctbEntry.pTags, smrSuperTable->me.name,
+  int32_t code = sysTableUserTagsFillTags(pInfo, pBrief->pTagSchema,
+                                          (const STag*)smrChildTable->me.ctbEntry.pTags, pBrief->name,
                                           isVirtualChild ? smrChildTable->me.colRef.pTagRef : NULL,
                                           isVirtualChild ? smrChildTable->me.colRef.nTagRefs : 0, dbname, tableName,
                                           pNumOfRows, dataBlock, reqId, pTaskInfo);
@@ -4521,7 +5261,7 @@ static int32_t sysTableUserTagsFillOneTableTags(const SSysTableScanInfo* pInfo, 
   if (isVirtualChild && pOwn->nOwnTags > 0) {
     SSchemaWrapper ownTagSchema = {.nCols = pOwn->nOwnTags, .pSchema = pOwn->pOwnTagSchemas};
     code = sysTableUserTagsFillTags(pInfo, &ownTagSchema, (const STag*)smrChildTable->me.ctbEntry.pTags,
-                                    smrSuperTable->me.name, smrChildTable->me.colRef.pTagRef,
+                                    pBrief->name, smrChildTable->me.colRef.pTagRef,
                                     smrChildTable->me.colRef.nTagRefs, dbname, tableName, pNumOfRows, dataBlock,
                                     reqId, pTaskInfo);
   }
@@ -4541,9 +5281,9 @@ static int32_t sysTableUserTagsFillNtbTags(const SSysTableScanInfo* pInfo, const
                                   dataBlock, reqId, pTaskInfo);
 }
 
-static int32_t sysTableUserColsFillOneTableCols(const char* dbname, int32_t* pNumOfRows, const SSDataBlock* dataBlock,
-                                                char* tName, SSchemaWrapper* schemaRow, SExtSchema* extSchemaRow,
-                                                char* tableType, SColRefWrapper* colRef,
+static int32_t sysTableUserColsFillOneTableCols(const SSysTableScanInfo* pInfo, const char* dbname, int32_t* pNumOfRows,
+                                                const SSDataBlock* dataBlock, char* tName, SSchemaWrapper* schemaRow,
+                                                SExtSchema* extSchemaRow, char* tableType, SColRefWrapper* colRef,
                                                 const SVChildOwnSchema* pOwn, const SVtableReferenceExt* pReferenceExt) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
@@ -4552,13 +5292,17 @@ static int32_t sysTableUserColsFillOneTableCols(const char* dbname, int32_t* pNu
     return TSDB_CODE_SUCCESS;
   }
 
+  int32_t colSourceColId = sysCondColId(&pInfo->cond, "col_source");
+  bool    needColSource = !(colSourceColId > 0 && !sysScanNeedCol(pInfo, colSourceColId));
   int32_t numOfCols = schemaRow->nCols;
   for (int32_t i = 0; i < numOfCols; ++i) {
+    if (!sysColKeep(pInfo, &schemaRow->pSchema[i], extSchemaRow ? extSchemaRow[i].typeMod : 0, true)) continue;
     // A virtual child's persisted bindings can be shorter than the super table schema (never read past them).
     const SColRef* pColRefEntry = (colRef != NULL && colRef->pColRef != NULL && i < colRef->nCols) ? &colRef->pColRef[i] : NULL;
     code = sysTableUserColsFillOneCol(dbname, pNumOfRows, dataBlock, tName, &schemaRow->pSchema[i],
                                       extSchemaRow ? extSchemaRow[i].typeMod : 0, tableType, pColRefEntry,
-                                      tVtableReferenceForColumn(pReferenceExt, schemaRow->pSchema[i].colId));
+                                      needColSource ? tVtableReferenceForColumn(pReferenceExt, schemaRow->pSchema[i].colId)
+                                                    : NULL);
     QUERY_CHECK_CODE(code, lino, _end);
   }
 
@@ -4569,9 +5313,11 @@ static int32_t sysTableUserColsFillOneTableCols(const char* dbname, int32_t* pNu
   if (pOwn != NULL) {
     for (int32_t i = 0; i < pOwn->nOwnCols; ++i) {
       int32_t ownTypeMod = (pOwn->pOwnColExtSchemas != NULL) ? pOwn->pOwnColExtSchemas[i].typeMod : 0;
+      if (!sysColKeep(pInfo, &pOwn->pOwnColSchemas[i], ownTypeMod, true)) continue;
       code = sysTableUserColsFillOneCol(dbname, pNumOfRows, dataBlock, tName, &pOwn->pOwnColSchemas[i], ownTypeMod,
                                         tableType, &pOwn->pOwnColRefs[i],
-                                        tVtableReferenceForColumn(pReferenceExt, pOwn->pOwnColSchemas[i].colId));
+                                        needColSource ? tVtableReferenceForColumn(pReferenceExt, pOwn->pOwnColSchemas[i].colId)
+                                                      : NULL);
       QUERY_CHECK_CODE(code, lino, _end);
     }
   }
@@ -4847,6 +5593,7 @@ static int32_t sysTableUserColsFillOneVirtualTableCols(const SSysTableScanInfo* 
   }
 
   for (int32_t i = 0; i < schemaRow->nCols; ++i) {
+    if (!sysColKeep(pInfo, &schemaRow->pSchema[i], 0, false)) continue;
     code = sysTableUserColsFillOneVirtualTableCol(dbname, pNumOfRows, dataBlock, tName, stName, schemaRow, colRef,
                                                   uid, vgId, i);
     QUERY_CHECK_CODE(code, lino, _end);
@@ -4856,6 +5603,8 @@ static int32_t sysTableUserColsFillOneVirtualTableCols(const SSysTableScanInfo* 
     SSchemaWrapper ownSchema = {.nCols = pOwn->nOwnCols, .pSchema = pOwn->pOwnColSchemas};
     SColRefWrapper ownRefs = {.nCols = pOwn->nOwnCols, .version = colRef->version, .pColRef = pOwn->pOwnColRefs};
     for (int32_t i = 0; i < pOwn->nOwnCols; ++i) {
+      int32_t ownTypeMod = (pOwn->pOwnColExtSchemas != NULL) ? pOwn->pOwnColExtSchemas[i].typeMod : 0;
+      if (!sysColKeep(pInfo, &pOwn->pOwnColSchemas[i], ownTypeMod, false)) continue;
       code = sysTableUserColsFillOneVirtualTableCol(dbname, pNumOfRows, dataBlock, tName, stName, &ownSchema, &ownRefs,
                                                     uid, vgId, i);
       QUERY_CHECK_CODE(code, lino, _end);
@@ -4867,6 +5616,11 @@ static int32_t sysTableUserColsFillOneVirtualTableCols(const SSysTableScanInfo* 
     int32_t     refVersion = colRef->version;
     for (int32_t i = 0; i < colRef->nTagRefs; ++i) {
       if (colRef->pTagRef[i].hasRef) {
+        if (pInfo->condCols.col_name > 0) {
+          char tagNameBuf[TSDB_COL_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
+          STR_TO_VARSTR(tagNameBuf, colRef->pTagRef[i].colName);
+          if (!sysCondKeep(&pInfo->cond, pInfo->condCols.col_name, tagNameBuf)) continue;
+        }
         code =
             sysTableUserColsFillOneVirtualTableTagRef(dbname, pNumOfRows, dataBlock, tName, stName, &colRef->pTagRef[i],
                                                       colRef->pTagRef[i].colName, uid, vgId, refVersion);
@@ -6806,6 +7560,18 @@ static int32_t validateSrcTableColRef(const SSysTableScanInfo* pInfo, SExecTaskI
     SVtbRefFailure fail;
     memset(&fail, 0, sizeof(fail));
 
+    // virtual_col_name pre-filter: a non-matching column is not validated and
+    // produces no failure entry, but pResult stays aligned with the schema.
+    if (!pInfo->condDisabled && pInfo->condCols.virtual_col_name > 0) {
+      char vColName[TSDB_COL_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
+      STR_TO_VARSTR(vColName, pSchema->pSchema[i].name);
+      if (!sysCondKeep(&pInfo->cond, pInfo->condCols.virtual_col_name, vColName)) {
+        code = vtbRefPushValidateResult(pResult, pFailures, TSDB_CODE_SUCCESS, NULL);
+        QUERY_CHECK_CODE(code, lino, _cleanup);
+        continue;
+      }
+    }
+
     if (i == 0 || pColRef == NULL || i >= pColRef->nCols || !pColRef->pColRef[i].hasRef) {
       code = vtbRefPushValidateResult(pResult, pFailures, TSDB_CODE_SUCCESS, NULL);
       QUERY_CHECK_CODE(code, lino, _cleanup);
@@ -7271,6 +8037,42 @@ static SSDataBlock* buildInfoSchemaTableMetaBlock(char* tableName) {
   return pBlock;
 }
 
+static SSDataBlock* sysGetScratchBlock(SSysTableScanInfo* pInfo, const char* tableName) {
+  if (pInfo->pScratchBlock != NULL && strcmp(pInfo->scratchTable, tableName) == 0) {
+    blockDataCleanup(pInfo->pScratchBlock);
+    return pInfo->pScratchBlock;
+  }
+  blockDataDestroy(pInfo->pScratchBlock);
+  pInfo->pScratchBlock = NULL;
+  pInfo->scratchTable[0] = '\0';
+  SSDataBlock* p = buildInfoSchemaTableMetaBlock((char*)tableName);
+  if (p != NULL) {
+    pInfo->pScratchBlock = p;
+    tstrncpy(pInfo->scratchTable, tableName, sizeof(pInfo->scratchTable));
+  }
+  return p;
+}
+
+// Release a per-call accumulator block. When it is the shared scratch buffer it
+// stays allocated (rows cleared) for the next call; any other block is owned by
+// the caller and destroyed.
+static void sysReleaseAccumBlock(SSysTableScanInfo* pInfo, SSDataBlock* pBlock) {
+  if (pBlock == NULL) return;
+  if (pBlock == pInfo->pScratchBlock) {
+    blockDataCleanup(pBlock);
+    return;
+  }
+  blockDataDestroy(pBlock);
+}
+
+// One line per completed local scan, consumed by the pytest scan-statistics
+// cases. Debug level: the test dnode must set qDebugFlag with DEBUG_DEBUG.
+static void sysScanLogStats(const SSysTableScanInfo* pInfo, const char* tableName,
+                            SExecTaskInfo* pTaskInfo) {
+  qDebug("sys table scan stats: table:%s entries:%" PRId64 " stbFetch:%" PRId64 " rows:%" PRId64 " %s", tableName,
+         pInfo->nEntriesSeen, pInfo->nStbFetch, pInfo->nRowsBuilt, GET_TASKID(pTaskInfo));
+}
+
 int32_t buildDbTableInfoBlock(const SSysTableScanInfo* pInfo, const SSDataBlock* p,
                               const SSysTableMeta* pSysDbTableMeta, size_t size, const char* dbName, int64_t* pRows) {
   int32_t code = TSDB_CODE_SUCCESS;
@@ -7391,28 +8193,20 @@ _end:
   return code;
 }
 
-static int32_t doSetUserTableMetaInfo(const SSysTableScanInfo* pInfo, SStoreMetaReader* pMetaReaderFn,
-                                      SStoreMeta* pMetaFn, void* pVnode, SMetaReader* pMReader, int64_t uid,
-                                      const char* dbname, int32_t vgId, int32_t dbSecLevel, SSDataBlock* p,
-                                      int32_t rowIndex, const char* idStr, int64_t txnId, bool* pSkip) {
+static int32_t doSetUserTableMetaInfoFromEntry(SSysTableScanInfo* pInfo, SStoreMetaReader* pMetaReaderFn,
+                                               SStoreMeta* pMetaFn, void* pVnode, SMetaReader* pMReader,
+                                               const char* dbname, int32_t vgId, int32_t dbSecLevel, SSDataBlock* p,
+                                               int32_t rowIndex, const char* idStr, int64_t txnId, bool* pSkip) {
   char    n[TSDB_TABLE_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
   int32_t lino = 0;
-  int32_t code = pMetaReaderFn->getTableEntryByUid(pMReader, uid);
-  if (code < 0) {
-    if (TSDB_CODE_PAR_TABLE_NOT_EXIST == code || TSDB_CODE_TDB_TABLE_NOT_EXIST == code) {
-      // meta readers see the current committed state, so the table may have
-      // been dropped (and committed) between the uid-list resolution and this
-      // fill; a meta cursor scan started now would not see it either, so skip
-      // the row instead of failing the query
-      qWarn("skip vanished table in uid fill, uid:%" PRId64 ", code:%s, %s", uid, tstrerror(code), idStr);
-      *pSkip = true;
-      return TSDB_CODE_SUCCESS;
-    }
-    qError("failed to get table meta, uid:%" PRId64 ", code:%s, %s", uid, tstrerror(terrno), idStr);
-    return code;
-  }
+  int32_t code = TSDB_CODE_SUCCESS;
 
   STR_TO_VARSTR(n, pMReader->me.name);
+
+  if (!sysEntryKeepTables(pInfo, &pMReader->me)) {
+    *pSkip = true;
+    return TSDB_CODE_SUCCESS;
+  }
 
   // table name
   SColumnInfoData* pColInfoData = taosArrayGet(p->pDataBlock, 0);
@@ -7442,65 +8236,56 @@ static int32_t doSetUserTableMetaInfo(const SSysTableScanInfo* pInfo, SStoreMeta
     code = colDataSetVal(pColInfoData, rowIndex, (char*)&ts, false);
     QUERY_CHECK_CODE(code, lino, _end);
 
-    SMetaReader mr1 = {0};
-    pMetaReaderFn->initReader(&mr1, pVnode, META_READER_NOLOCK, pMetaFn, 0);
-    mr1.txnId = txnId;
-
-    int64_t suid = pMReader->me.ctbEntry.suid;
-    code = pMetaReaderFn->getTableEntryByUid(&mr1, suid);
-    if (code != TSDB_CODE_SUCCESS) {
-      if (pMetaFn->hasPendingTxnEntries && pMetaFn->hasPendingTxnEntries(pVnode)) {
+    // Parent fields come from the per-scan summary cache, so a long uid/name
+    // list reads each super table once instead of once per child.
+    const SSysStbBrief* pParent = NULL;
+    int64_t             suid = pMReader->me.ctbEntry.suid;
+    code = sysStbBriefGet(pInfo, pInfo->pAPI, suid, SYS_BRIEF_BASE | SYS_BRIEF_ROW_SCHEMA, META_READER_NOLOCK,
+                          &pParent);
+    if (code != TSDB_CODE_SUCCESS || pParent == NULL) {
+      if (code == TSDB_CODE_SUCCESS) {
+        code = TSDB_CODE_INTERNAL_ERROR;
+      }
+      if ((code == TSDB_CODE_PAR_TABLE_NOT_EXIST || code == TSDB_CODE_TDB_TABLE_NOT_EXIST) &&
+          pMetaFn->hasPendingTxnEntries && pMetaFn->hasPendingTxnEntries(pVnode)) {
         // Txn race: parent STB may be invisible during async rollback/vacuum;
         // skip the orphan child, same as the full-scan path. Without pending
         // txn entries a missing parent is a genuine inconsistency and the
         // error below fails the query loudly.
         qWarn("skip orphan child table, cname:%s, suid:0x%" PRIx64 ", code:%s, %s", pMReader->me.name, suid,
               tstrerror(code), idStr);
-        pMetaReaderFn->clearReader(&mr1);
         *pSkip = true;
         return TSDB_CODE_SUCCESS;
       }
       qError("failed to get super table meta, cname:%s, suid:0x%" PRIx64 ", code:%s, %s", pMReader->me.name, suid,
              tstrerror(code), idStr);
-      pMetaReaderFn->clearReader(&mr1);
       QUERY_CHECK_CODE(code, lino, _end);
     }
 
-    if (isTsmaResSTb(mr1.me.name)) {
-      pMetaReaderFn->clearReader(&mr1);
+    if (isTsmaResSTb(pParent->name)) {
       *pSkip = true;
       return TSDB_CODE_SUCCESS;
     }
 
-    if (!sysTableMacVisible(pInfo, tableType, mr1.me.stbEntry.securityLevel, dbSecLevel)) {
-      pMetaReaderFn->clearReader(&mr1);
+    if (!sysTableMacVisible(pInfo, tableType, pParent->securityLevel, dbSecLevel)) {
       *pSkip = true;
       return TSDB_CODE_SUCCESS;
     }
 
     pColInfoData = taosArrayGet(p->pDataBlock, 3);
-    if (pColInfoData == NULL) {
-      pMetaReaderFn->clearReader(&mr1);
-      QUERY_CHECK_NULL(pColInfoData, code, lino, _end, terrno);
-    }
+    QUERY_CHECK_NULL(pColInfoData, code, lino, _end, terrno);
 
-    int32_t stbNumOfCols = sysTxnStbNumOfCols(pInfo, &mr1.me);
+    // The brief already carries the batch-txn schema override.
+    int32_t stbNumOfCols = pParent->nCols;
     code = colDataSetVal(pColInfoData, rowIndex, (char*)&stbNumOfCols, false);
-    if (code != 0) {
-      pMetaReaderFn->clearReader(&mr1);
-      QUERY_CHECK_CODE(code, lino, _end);
-    }
+    QUERY_CHECK_CODE(code, lino, _end);
 
     // super table name
-    STR_TO_VARSTR(n, mr1.me.name);
+    STR_TO_VARSTR(n, pParent->name);
     pColInfoData = taosArrayGet(p->pDataBlock, 4);
-    if (pColInfoData == NULL) {
-      pMetaReaderFn->clearReader(&mr1);
-      QUERY_CHECK_NULL(pColInfoData, code, lino, _end, terrno);
-    }
+    QUERY_CHECK_NULL(pColInfoData, code, lino, _end, terrno);
 
     code = colDataSetVal(pColInfoData, rowIndex, n, false);
-    pMetaReaderFn->clearReader(&mr1);
     QUERY_CHECK_CODE(code, lino, _end);
 
     // table comment
@@ -7635,65 +8420,56 @@ static int32_t doSetUserTableMetaInfo(const SSysTableScanInfo* pInfo, SStoreMeta
     code = colDataSetVal(pColInfoData, rowIndex, (char*)&ts, false);
     QUERY_CHECK_CODE(code, lino, _end);
 
-    SMetaReader mr1 = {0};
-    pMetaReaderFn->initReader(&mr1, pVnode, META_READER_NOLOCK, pMetaFn, 0);
-    mr1.txnId = txnId;
-
-    int64_t suid = pMReader->me.ctbEntry.suid;
-    code = pMetaReaderFn->getTableEntryByUid(&mr1, suid);
-    if (code != TSDB_CODE_SUCCESS) {
-      if (pMetaFn->hasPendingTxnEntries && pMetaFn->hasPendingTxnEntries(pVnode)) {
+    // Parent fields come from the per-scan summary cache, so a long uid/name
+    // list reads each virtual super table once instead of once per child.
+    const SSysStbBrief* pParent = NULL;
+    int64_t             suid = pMReader->me.ctbEntry.suid;
+    code = sysStbBriefGet(pInfo, pInfo->pAPI, suid, SYS_BRIEF_BASE | SYS_BRIEF_ROW_SCHEMA, META_READER_NOLOCK,
+                          &pParent);
+    if (code != TSDB_CODE_SUCCESS || pParent == NULL) {
+      if (code == TSDB_CODE_SUCCESS) {
+        code = TSDB_CODE_INTERNAL_ERROR;
+      }
+      if ((code == TSDB_CODE_PAR_TABLE_NOT_EXIST || code == TSDB_CODE_TDB_TABLE_NOT_EXIST) &&
+          pMetaFn->hasPendingTxnEntries && pMetaFn->hasPendingTxnEntries(pVnode)) {
         // Txn race: parent VSTB may be invisible during async rollback/vacuum;
         // skip the orphan child, same as the full-scan path. Without pending
         // txn entries a missing parent is a genuine inconsistency and the
         // error below fails the query loudly.
         qWarn("skip orphan virtual child table, cname:%s, suid:0x%" PRIx64 ", code:%s, %s", pMReader->me.name, suid,
               tstrerror(code), idStr);
-        pMetaReaderFn->clearReader(&mr1);
         *pSkip = true;
         return TSDB_CODE_SUCCESS;
       }
       qError("failed to get super table meta, cname:%s, suid:0x%" PRIx64 ", code:%s, %s", pMReader->me.name, suid,
              tstrerror(code), idStr);
-      pMetaReaderFn->clearReader(&mr1);
       QUERY_CHECK_CODE(code, lino, _end);
     }
 
-    if (isTsmaResSTb(mr1.me.name)) {
-      pMetaReaderFn->clearReader(&mr1);
+    if (isTsmaResSTb(pParent->name)) {
       *pSkip = true;
       return TSDB_CODE_SUCCESS;
     }
 
-    if (!sysTableMacVisible(pInfo, tableType, mr1.me.stbEntry.securityLevel, dbSecLevel)) {
-      pMetaReaderFn->clearReader(&mr1);
+    if (!sysTableMacVisible(pInfo, tableType, pParent->securityLevel, dbSecLevel)) {
       *pSkip = true;
       return TSDB_CODE_SUCCESS;
     }
 
     pColInfoData = taosArrayGet(p->pDataBlock, 3);
-    if (pColInfoData == NULL) {
-      pMetaReaderFn->clearReader(&mr1);
-      QUERY_CHECK_NULL(pColInfoData, code, lino, _end, terrno);
-    }
+    QUERY_CHECK_NULL(pColInfoData, code, lino, _end, terrno);
 
-    int32_t stbNumOfCols = sysTxnStbNumOfCols(pInfo, &mr1.me);
+    // The brief already carries the batch-txn schema override.
+    int32_t stbNumOfCols = pParent->nCols;
     code = colDataSetVal(pColInfoData, rowIndex, (char*)&stbNumOfCols, false);
-    if (code != 0) {
-      pMetaReaderFn->clearReader(&mr1);
-      QUERY_CHECK_CODE(code, lino, _end);
-    }
+    QUERY_CHECK_CODE(code, lino, _end);
 
     // super table name
-    STR_TO_VARSTR(n, mr1.me.name);
+    STR_TO_VARSTR(n, pParent->name);
     pColInfoData = taosArrayGet(p->pDataBlock, 4);
-    if (pColInfoData == NULL) {
-      pMetaReaderFn->clearReader(&mr1);
-      QUERY_CHECK_NULL(pColInfoData, code, lino, _end, terrno);
-    }
+    QUERY_CHECK_NULL(pColInfoData, code, lino, _end, terrno);
 
     code = colDataSetVal(pColInfoData, rowIndex, n, false);
-    pMetaReaderFn->clearReader(&mr1);
     QUERY_CHECK_CODE(code, lino, _end);
 
     // table comment
@@ -7727,6 +8503,24 @@ _end:
   return code;
 }
 
+static int32_t doSetUserTableMetaInfo(SSysTableScanInfo* pInfo, SStoreMetaReader* pMetaReaderFn,
+                                      SStoreMeta* pMetaFn, void* pVnode, SMetaReader* pMReader, int64_t uid,
+                                      const char* dbname, int32_t vgId, int32_t dbSecLevel, SSDataBlock* p,
+                                      int32_t rowIndex, const char* idStr, int64_t txnId, bool* pSkip) {
+  int32_t code = pMetaReaderFn->getTableEntryByUid(pMReader, uid);
+  if (code < 0) {
+    if (TSDB_CODE_PAR_TABLE_NOT_EXIST == code || TSDB_CODE_TDB_TABLE_NOT_EXIST == code) {
+      qWarn("skip vanished table in uid fill, uid:%" PRId64 ", code:%s, %s", uid, tstrerror(code), idStr);
+      *pSkip = true;
+      return TSDB_CODE_SUCCESS;
+    }
+    qError("failed to get table meta, uid:%" PRId64 ", code:%s, %s", uid, tstrerror(terrno), idStr);
+    return code;
+  }
+  return doSetUserTableMetaInfoFromEntry(pInfo, pMetaReaderFn, pMetaFn, pVnode, pMReader, dbname, vgId, dbSecLevel, p,
+                                         rowIndex, idStr, txnId, pSkip);
+}
+
 static SSDataBlock* sysTableBuildUserTablesByUids(SOperatorInfo* pOperator) {
   int32_t            code = TSDB_CODE_SUCCESS;
   int32_t            lino = 0;
@@ -7755,27 +8549,29 @@ static SSDataBlock* sysTableBuildUserTablesByUids(SOperatorInfo* pOperator) {
 
   varDataSetLen(dbname, strlen(varDataVal(dbname)));
 
-  p = buildInfoSchemaTableMetaBlock(TSDB_INS_TABLE_TABLES);
+  p = sysGetScratchBlock(pInfo, TSDB_INS_TABLE_TABLES);
   QUERY_CHECK_NULL(p, code, lino, _end, terrno);
 
   code = blockDataEnsureCapacity(p, pOperator->resultInfo.capacity);
   QUERY_CHECK_CODE(code, lino, _end);
+
+  // One reader / one lock for the whole uid list; every entry is decoded once.
+  SMetaReader mr = {0};
+  bool        readerInited = false;
+  pAPI->metaReaderFn.initReader(&mr, pInfo->readHandle.vnode, META_READER_LOCK, &pAPI->metaFn,
+                                pInfo->readHandle.txnId);
+  mr.txnId = pInfo->readHandle.txnId;
+  readerInited = true;
 
   int32_t i = pIdx->lastIdx;
   for (; i < taosArrayGetSize(pIdx->uids); i++) {
     tb_uid_t* uid = taosArrayGet(pIdx->uids, i);
     QUERY_CHECK_NULL(uid, code, lino, _end, terrno);
 
-    SMetaReader mr = {0};
-    pAPI->metaReaderFn.initReader(&mr, pInfo->readHandle.vnode, META_READER_LOCK, &pAPI->metaFn, pInfo->readHandle.txnId);
-    mr.txnId = pInfo->readHandle.txnId;
-
     bool skip = false;
     code = doSetUserTableMetaInfo(pInfo, &pAPI->metaReaderFn, &pAPI->metaFn, pInfo->readHandle.vnode, &mr, *uid,
                                   dbname, vgId, dbSecLevel, p, numOfRows, GET_TASKID(pTaskInfo),
                                   pInfo->readHandle.txnId, &skip);
-
-    pAPI->metaReaderFn.clearReader(&mr);
     QUERY_CHECK_CODE(code, lino, _end);
 
     if (skip) {
@@ -7786,6 +8582,12 @@ static SSDataBlock* sysTableBuildUserTablesByUids(SOperatorInfo* pOperator) {
       p->info.rows = numOfRows;
       pInfo->pRes->info.rows = numOfRows;
 
+      // relocate/filter must not run while the stack-local LOCK reader is held:
+      // they may longjmp on an error, leaking the meta read lock forever.
+      if (readerInited) {
+        pAPI->metaReaderFn.clearReader(&mr);
+        readerInited = false;
+      }
       code = relocateColumnData(pInfo->pRes, pInfo->matchInfo.pList, p->pDataBlock, false);
       QUERY_CHECK_CODE(code, lino, _end);
 
@@ -7798,7 +8600,18 @@ static SSDataBlock* sysTableBuildUserTablesByUids(SOperatorInfo* pOperator) {
       if (pInfo->pRes->info.rows > 0) {
         break;
       }
+      // All accumulated rows were filtered out: continue with the remaining
+      // uids under a fresh reader.
+      pAPI->metaReaderFn.initReader(&mr, pInfo->readHandle.vnode, META_READER_LOCK, &pAPI->metaFn,
+                                    pInfo->readHandle.txnId);
+      mr.txnId = pInfo->readHandle.txnId;
+      readerInited = true;
     }
+  }
+
+  if (readerInited) {
+    pAPI->metaReaderFn.clearReader(&mr);
+    readerInited = false;
   }
 
   if (numOfRows > 0) {
@@ -7821,14 +8634,18 @@ static SSDataBlock* sysTableBuildUserTablesByUids(SOperatorInfo* pOperator) {
     pIdx->lastIdx = i + 1;
   }
 
-  blockDataDestroy(p);
-  p = NULL;
+  blockDataCleanup(p);
 
   pInfo->loadInfo.totalRows += pInfo->pRes->info.rows;
 
 _end:
+  if (readerInited) {
+    pAPI->metaReaderFn.clearReader(&mr);
+    readerInited = false;
+  }
   if (code != TSDB_CODE_SUCCESS) {
     qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
+    pInfo->pScratchBlock = NULL;
     blockDataDestroy(p);
     pTaskInfo->code = code;
     T_LONG_JMP(pTaskInfo->env, code);
@@ -7874,6 +8691,37 @@ static SSDataBlock* sysTableBuildUserTablesCountOnly(SOperatorInfo* pOperator, b
   int32_t            code = TSDB_CODE_SUCCESS;
   int32_t            lino = 0;
   int32_t            dbSecLevel = pAPI->metaFn.getSecurityLevel(pInfo->readHandle.vnode);
+  const SSysCondColMap* c = &pInfo->condCols;
+
+  // Resolve stable_name EQ/IN once; NULL means there is no name-set to apply.
+  SArray* pStableSuids = NULL;
+  if (!pInfo->condDisabled && c->stable_name > 0) {
+    SArray* names = sysCondGetNameList(&pInfo->cond, c->stable_name);
+    if (names != NULL) {
+      pStableSuids = taosArrayInit(taosArrayGetSize(names), sizeof(uint64_t));
+      QUERY_CHECK_NULL(pStableSuids, code, lino, _end, terrno);
+      for (int32_t i = 0; i < taosArrayGetSize(names); ++i) {
+        char*      name = *(char**)taosArrayGet(names, i);
+        SMetaReader smr = {0};
+        pAPI->metaReaderFn.initReader(&smr, pInfo->readHandle.vnode, META_READER_LOCK, &pAPI->metaFn,
+                                      pInfo->readHandle.txnId);
+        smr.txnId = pInfo->readHandle.txnId;
+        if (pAPI->metaReaderFn.getTableEntryByName(&smr, name) == TSDB_CODE_SUCCESS &&
+            smr.me.type == TSDB_SUPER_TABLE) {
+          if (taosArrayPush(pStableSuids, &smr.me.uid) == NULL) {
+            // A partial suid set would silently drop matching children from the count.
+            int32_t pushCode = terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+            pAPI->metaReaderFn.clearReader(&smr);
+            taosArrayDestroyEx(names, sysCondNameValueFree);
+            code = pushCode;
+            QUERY_CHECK_CODE(code, lino, _end);
+          }
+        }
+        pAPI->metaReaderFn.clearReader(&smr);
+      }
+      taosArrayDestroyEx(names, sysCondNameValueFree);
+    }
+  }
 
   if (!countOnly) {
     SSTabFltArg arg = {.pVnode = pInfo->readHandle.vnode, .pAPI = pAPI};
@@ -7906,6 +8754,9 @@ static SSDataBlock* sysTableBuildUserTablesCountOnly(SOperatorInfo* pOperator, b
     pInfo->pCur = pAPI->metaFn.openTableMetaCursor(pInfo->readHandle.vnode);
     QUERY_CHECK_NULL(pInfo->pCur, code, lino, _end, terrno);
     pInfo->pCur->txnId = pInfo->readHandle.txnId;
+    pInfo->pCur->typeMask = (1 << TSDB_CHILD_TABLE) | (1 << TSDB_VIRTUAL_CHILD_TABLE) |
+                            (1 << TSDB_NORMAL_TABLE) | (1 << TSDB_VIRTUAL_NORMAL_TABLE);
+    sysApplySuidFilter(pInfo, pStableSuids);
   } else {
     code = pAPI->metaFn.resumeTableMetaCursor(pInfo->pCur, 0, 1);
     if (code != TSDB_CODE_SUCCESS) {
@@ -7938,7 +8789,15 @@ static SSDataBlock* sysTableBuildUserTablesCountOnly(SOperatorInfo* pOperator, b
       code = TSDB_CODE_TSC_QUERY_KILLED;
       QUERY_CHECK_CODE(code, lino, _end);
     }
+    if (!sysEntryKeepTables(pInfo, &pInfo->pCur->mr.me)) continue;
+
     int32_t type = pInfo->pCur->mr.me.type;
+    if (c->stable_name > 0 && pStableSuids != NULL) {
+      if ((type != TSDB_CHILD_TABLE && type != TSDB_VIRTUAL_CHILD_TABLE) ||
+          !sysUidInList(pStableSuids, pInfo->pCur->mr.me.ctbEntry.suid)) {
+        continue;
+      }
+    }
     if (type == TSDB_CHILD_TABLE || type == TSDB_VIRTUAL_CHILD_TABLE) {
       uint64_t suid = pInfo->pCur->mr.me.ctbEntry.suid;
       if (pInfo->macMode || suid != lastSuid || type != lastType) {
@@ -7987,13 +8846,20 @@ static SSDataBlock* sysTableBuildUserTablesCountOnly(SOperatorInfo* pOperator, b
     pAPI->metaFn.closeTableMetaCursor(pInfo->pCur);
     pInfo->pCur = NULL;
     setOperatorCompleted(pOperator);
+    if (ret != TSDB_CODE_FAILED) {
+      // EOF is TSDB_CODE_FAILED; any other non-zero code is a real read error.
+      code = ret;
+      goto _end;
+    }
   } else {
     pAPI->metaFn.pauseTableMetaCursor(pInfo->pCur);
   }
   pInfo->loadInfo.totalRows += pInfo->pRes->info.rows;
+  taosArrayDestroy(pStableSuids);
   return pInfo->pRes->info.rows == 0 ? NULL : pInfo->pRes;
 
 _end:
+  taosArrayDestroy(pStableSuids);
   pTaskInfo->code = code;
   if (pInfo->pCur != NULL) {
     pAPI->metaFn.closeTableMetaCursor(pInfo->pCur);
@@ -8003,6 +8869,206 @@ _end:
   return NULL;
 }
 
+// Serve a bounded table_name EQ/IN list with one entry read per name. This
+// replaces the old optSysTabFilte + by-uid path for these queries, which decoded
+// every named entry twice (by name to get the uid, then by uid to build the
+// row). pInfo->nameListIdx makes a block-full return resumable.
+static bool sysTableIsUserTableType(int8_t type);
+
+static SSDataBlock* sysTableBuildUserTablesByNames(SOperatorInfo* pOperator, bool* pHandled) {
+  int32_t            code = TSDB_CODE_SUCCESS;
+  int32_t            lino = 0;
+  SExecTaskInfo*     pTaskInfo = pOperator->pTaskInfo;
+  SStorageAPI*       pAPI = &pTaskInfo->storageAPI;
+  SSysTableScanInfo* pInfo = pOperator->info;
+  SSDataBlock*       p = NULL;
+  int32_t            numOfRows = 0;
+  SArray*            names = NULL;
+  SArray*            pStableSuids = NULL;
+  SMetaReader        mr = {0};
+  bool               readerInited = false;
+
+  *pHandled = false;
+  if (pInfo->condDisabled || pInfo->condCols.table_name <= 0) return NULL;
+
+  names = sysCondGetNameList(&pInfo->cond, pInfo->condCols.table_name);
+  if (names == NULL) return NULL;
+  sysCondNameListDedupe(names);
+  int32_t nNames = (int32_t)taosArrayGetSize(names);
+  if (nNames <= 0) {
+    taosArrayDestroyEx(names, sysCondNameValueFree);
+    return NULL;
+  }
+  *pHandled = true;
+
+  const SSysCondColMap* c = &pInfo->condCols;
+  const char*           db = NULL;
+  int32_t               vgId = 0;
+  pAPI->metaFn.getBasicInfo(pInfo->readHandle.vnode, &db, &vgId, NULL);
+  int32_t dbSecLevel = pAPI->metaFn.getSecurityLevel(pInfo->readHandle.vnode);
+
+  SName sn = {0};
+  char  dbname[TSDB_DB_FNAME_LEN + VARSTR_HEADER_SIZE] = {0};
+  code = tNameFromString(&sn, db, T_NAME_ACCT | T_NAME_DB);
+  QUERY_CHECK_CODE(code, lino, _end);
+  code = tNameGetDbName(&sn, varDataVal(dbname));
+  QUERY_CHECK_CODE(code, lino, _end);
+  varDataSetLen(dbname, strlen(varDataVal(dbname)));
+
+  if (c->db_name > 0 && !sysCondKeep(&pInfo->cond, c->db_name, dbname)) {
+    pInfo->loadInfo.totalRows = 0;
+    setOperatorCompleted(pOperator);
+    goto _end;
+  }
+  if (c->vgroup_id > 0 && !sysCondKeep(&pInfo->cond, c->vgroup_id, &vgId)) {
+    pInfo->loadInfo.totalRows = 0;
+    setOperatorCompleted(pOperator);
+    goto _end;
+  }
+
+  if (c->stable_name > 0) {
+    SArray* stbNames = sysCondGetNameList(&pInfo->cond, c->stable_name);
+    if (stbNames != NULL) {
+      pStableSuids = taosArrayInit(taosArrayGetSize(stbNames), sizeof(uint64_t));
+      QUERY_CHECK_NULL(pStableSuids, code, lino, _end, terrno);
+      for (int32_t i = 0; i < taosArrayGetSize(stbNames); ++i) {
+        char*      stbName = *(char**)taosArrayGet(stbNames, i);
+        SMetaReader stbReader = {0};
+        pAPI->metaReaderFn.initReader(&stbReader, pInfo->readHandle.vnode, META_READER_LOCK, &pAPI->metaFn,
+                                      pInfo->readHandle.txnId);
+        stbReader.txnId = pInfo->readHandle.txnId;
+        if (pAPI->metaReaderFn.getTableEntryByName(&stbReader, stbName) == TSDB_CODE_SUCCESS &&
+            stbReader.me.type == TSDB_SUPER_TABLE) {
+          if (taosArrayPush(pStableSuids, &stbReader.me.uid) == NULL) {
+            // A partial suid set would silently hide children of the missing stable.
+            int32_t pushCode = terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+            pAPI->metaReaderFn.clearReader(&stbReader);
+            taosArrayDestroyEx(stbNames, sysCondNameValueFree);
+            code = pushCode;
+            QUERY_CHECK_CODE(code, lino, _end);
+          }
+        }
+        pAPI->metaReaderFn.clearReader(&stbReader);
+      }
+      taosArrayDestroyEx(stbNames, sysCondNameValueFree);
+      if (taosArrayGetSize(pStableSuids) == 0) {
+        pInfo->loadInfo.totalRows = 0;
+        setOperatorCompleted(pOperator);
+        goto _end;
+      }
+    }
+  }
+
+  p = sysGetScratchBlock(pInfo, TSDB_INS_TABLE_TABLES);
+  QUERY_CHECK_NULL(p, code, lino, _end, terrno);
+  code = blockDataEnsureCapacity(p, pOperator->resultInfo.capacity);
+  QUERY_CHECK_CODE(code, lino, _end);
+
+  // Serve the names in bounded batches: one meta read lock per
+  // SYS_TABLE_NAME_POINT_LOOKUP_MAX names, so a long IN list never holds the
+  // lock for its whole length.
+  bool pageFull = false;
+  for (int32_t i = pInfo->nameListIdx; i < nNames && !pageFull;) {
+    int32_t batchEnd = TMIN(i + SYS_TABLE_NAME_POINT_LOOKUP_MAX, nNames);
+    pAPI->metaReaderFn.initReader(&mr, pInfo->readHandle.vnode, META_READER_LOCK, &pAPI->metaFn,
+                                  pInfo->readHandle.txnId);
+    mr.txnId = pInfo->readHandle.txnId;
+    readerInited = true;
+
+    for (; i < batchEnd; ++i) {
+      if (isTaskKilled(pTaskInfo)) {
+        code = TSDB_CODE_TSC_QUERY_KILLED;
+        QUERY_CHECK_CODE(code, lino, _end);
+      }
+      const char* name = *(char**)taosArrayGet(names, i);
+      if (pAPI->metaFn.tbNameInHashRange != NULL && !pAPI->metaFn.tbNameInHashRange(pInfo->readHandle.vnode, name)) {
+        pInfo->nameListIdx = i + 1;
+        continue;
+      }
+      code = pAPI->metaReaderFn.getTableEntryByName(&mr, name);
+      if (code != TSDB_CODE_SUCCESS) {
+        if (code == TSDB_CODE_PAR_TABLE_NOT_EXIST || code == TSDB_CODE_TDB_TABLE_NOT_EXIST) {
+          code = TSDB_CODE_SUCCESS;
+          pInfo->nameListIdx = i + 1;
+          continue;
+        }
+        QUERY_CHECK_CODE(code, lino, _end);
+      }
+
+      int8_t type = mr.me.type;
+      // Match the cursor path's four-class whitelist. getTableEntryByName can also
+      // resolve non-table meta entries (e.g. TSMA), which the row filler has no
+      // branch for; emitting them would make the result depend on point-lookup.
+      if (!sysTableIsUserTableType(type)) {
+        pInfo->nameListIdx = i + 1;
+        continue;
+      }
+      if (c->stable_name > 0 && pStableSuids != NULL) {
+        if ((type != TSDB_CHILD_TABLE && type != TSDB_VIRTUAL_CHILD_TABLE) ||
+            !sysUidInList(pStableSuids, mr.me.ctbEntry.suid)) {
+          pInfo->nameListIdx = i + 1;
+          continue;
+        }
+      }
+
+      bool skip = false;
+      code = doSetUserTableMetaInfoFromEntry(pInfo, &pAPI->metaReaderFn, &pAPI->metaFn, pInfo->readHandle.vnode, &mr,
+                                             dbname, vgId, dbSecLevel, p, numOfRows, GET_TASKID(pTaskInfo),
+                                             pInfo->readHandle.txnId, &skip);
+      QUERY_CHECK_CODE(code, lino, _end);
+      pInfo->nameListIdx = i + 1;
+      if (skip) continue;
+
+      ++numOfRows;
+      if (numOfRows >= pOperator->resultInfo.capacity) {
+        p->info.rows = numOfRows;
+        pInfo->pRes->info.rows = numOfRows;
+        code = relocateColumnData(pInfo->pRes, pInfo->matchInfo.pList, p->pDataBlock, false);
+        QUERY_CHECK_CODE(code, lino, _end);
+        code = doFilter(pInfo->pRes, pOperator->exprSupp.pFilterInfo, NULL, NULL);
+        QUERY_CHECK_CODE(code, lino, _end);
+        blockDataCleanup(p);
+        numOfRows = 0;
+        if (pInfo->pRes->info.rows > 0) {
+          pageFull = true;  // hand this page back, resume at nameListIdx
+          break;
+        }
+      }
+    }
+    pAPI->metaReaderFn.clearReader(&mr);
+    readerInited = false;
+  }
+
+  if (numOfRows > 0) {
+    p->info.rows = numOfRows;
+    pInfo->pRes->info.rows = numOfRows;
+    code = relocateColumnData(pInfo->pRes, pInfo->matchInfo.pList, p->pDataBlock, false);
+    QUERY_CHECK_CODE(code, lino, _end);
+    code = doFilter(pInfo->pRes, pOperator->exprSupp.pFilterInfo, NULL, NULL);
+    QUERY_CHECK_CODE(code, lino, _end);
+    blockDataCleanup(p);
+  }
+
+  pInfo->loadInfo.totalRows += pInfo->pRes->info.rows;
+  // When the page filled up mid-list, hand it back and resume from nameListIdx
+  // on the next call; marking the operator complete here would drop the names
+  // that have not been visited yet.
+  if (!pageFull) {
+    setOperatorCompleted(pOperator);
+  }
+
+_end:
+  if (readerInited) pAPI->metaReaderFn.clearReader(&mr);
+  taosArrayDestroy(pStableSuids);
+  taosArrayDestroyEx(names, sysCondNameValueFree);
+  if (code != TSDB_CODE_SUCCESS) {
+    qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
+    pTaskInfo->code = code;
+    T_LONG_JMP(pTaskInfo->env, code);
+  }
+  return (pInfo->pRes->info.rows == 0) ? NULL : pInfo->pRes;
+}
+
 static SSDataBlock* sysTableBuildUserTables(SOperatorInfo* pOperator) {
   int32_t        code = TSDB_CODE_SUCCESS;
   int32_t        lino = 0;
@@ -8010,6 +9076,7 @@ static SSDataBlock* sysTableBuildUserTables(SOperatorInfo* pOperator) {
   SStorageAPI*   pAPI = &pTaskInfo->storageAPI;
   int8_t         firstMetaCursor = 0;
   SSDataBlock*   p = NULL;
+  SArray*        pStableSuids = NULL;
 
   SSysTableScanInfo* pInfo = pOperator->info;
   if (sysTableCountRowsOnly(pInfo)) {
@@ -8022,6 +9089,8 @@ static SSDataBlock* sysTableBuildUserTables(SOperatorInfo* pOperator) {
     pInfo->pCur = pAPI->metaFn.openTableMetaCursor(pInfo->readHandle.vnode);
     QUERY_CHECK_NULL(pInfo->pCur, code, lino, _end, terrno);
     pInfo->pCur->txnId = pInfo->readHandle.txnId;
+    pInfo->pCur->typeMask = (1 << TSDB_CHILD_TABLE) | (1 << TSDB_VIRTUAL_CHILD_TABLE) |
+                            (1 << TSDB_NORMAL_TABLE) | (1 << TSDB_VIRTUAL_NORMAL_TABLE);
     firstMetaCursor = 1;
   }
   if (!firstMetaCursor) {
@@ -8051,7 +9120,67 @@ static SSDataBlock* sysTableBuildUserTables(SOperatorInfo* pOperator) {
 
   varDataSetLen(dbname, strlen(varDataVal(dbname)));
 
-  p = buildInfoSchemaTableMetaBlock(TSDB_INS_TABLE_TABLES);
+  const SSysCondColMap* c = &pInfo->condCols;
+  if (!pInfo->condDisabled && pInfo->cond.nUnits > 0) {
+    if (c->db_name > 0 && !sysCondKeep(&pInfo->cond, c->db_name, dbname)) {
+      // Release the cursor's meta read lock before completing the scan.
+      if (pInfo->pCur != NULL) pAPI->metaFn.pauseTableMetaCursor(pInfo->pCur);
+      pInfo->loadInfo.totalRows = 0;
+      setOperatorCompleted(pOperator);
+      return NULL;
+    }
+    if (c->vgroup_id > 0 && !sysCondKeep(&pInfo->cond, c->vgroup_id, &vgId)) {
+      if (pInfo->pCur != NULL) pAPI->metaFn.pauseTableMetaCursor(pInfo->pCur);
+      pInfo->loadInfo.totalRows = 0;
+      setOperatorCompleted(pOperator);
+      return NULL;
+    }
+  }
+
+  // Resolve stable_name EQ/IN to a suid set once per scan call: non-matching
+  // children are skipped before the parent super table is read.
+  if (!pInfo->condDisabled && c->stable_name > 0) {
+    SArray* names = sysCondGetNameList(&pInfo->cond, c->stable_name);
+    if (names != NULL) {
+      pStableSuids = taosArrayInit(taosArrayGetSize(names), sizeof(uint64_t));
+      QUERY_CHECK_NULL(pStableSuids, code, lino, _end, terrno);
+      for (int32_t i = 0; i < taosArrayGetSize(names); ++i) {
+        char*      name = *(char**)taosArrayGet(names, i);
+        SMetaReader smr = {0};
+        // The table cursor opened/resumed above already holds the meta read
+        // lock; a LOCK reader here would recurse on the non-recursive,
+        // writer-preferring meta rwlock and deadlock behind a queued writer.
+        pAPI->metaReaderFn.initReader(&smr, pInfo->readHandle.vnode, META_READER_NOLOCK, &pAPI->metaFn,
+                                      pInfo->readHandle.txnId);
+        smr.txnId = pInfo->readHandle.txnId;
+        if (pAPI->metaReaderFn.getTableEntryByName(&smr, name) == TSDB_CODE_SUCCESS &&
+            smr.me.type == TSDB_SUPER_TABLE) {
+          if (taosArrayPush(pStableSuids, &smr.me.uid) == NULL) {
+            // A partial suid set would silently hide children of the missing stable.
+            int32_t pushCode = terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+            pAPI->metaReaderFn.clearReader(&smr);
+            taosArrayDestroyEx(names, sysCondNameValueFree);
+            code = pushCode;
+            QUERY_CHECK_CODE(code, lino, _end);
+          }
+        }
+        pAPI->metaReaderFn.clearReader(&smr);
+      }
+      taosArrayDestroyEx(names, sysCondNameValueFree);
+      if (taosArrayGetSize(pStableSuids) == 0) {
+        taosArrayDestroy(pStableSuids);
+        pStableSuids = NULL;
+        // Release the cursor's meta read lock before completing the scan.
+        if (pInfo->pCur != NULL) pAPI->metaFn.pauseTableMetaCursor(pInfo->pCur);
+        pInfo->loadInfo.totalRows = 0;
+        setOperatorCompleted(pOperator);
+        return NULL;
+      }
+      sysApplySuidFilter(pInfo, pStableSuids);
+    }
+  }
+
+  p = sysGetScratchBlock(pInfo, TSDB_INS_TABLE_TABLES);
   QUERY_CHECK_NULL(p, code, lino, _end, terrno);
 
   code = blockDataEnsureCapacity(p, pOperator->resultInfo.capacity);
@@ -8061,7 +9190,22 @@ static SSDataBlock* sysTableBuildUserTables(SOperatorInfo* pOperator) {
 
   int32_t ret = 0;
   while ((ret = pAPI->metaFn.cursorNext(pInfo->pCur, TSDB_SUPER_TABLE)) == 0) {
+    if (isTaskKilled(pTaskInfo)) {
+      code = TSDB_CODE_TSC_QUERY_KILLED;
+      goto _end;
+    }
+    ++pInfo->nEntriesSeen;
     STR_TO_VARSTR(n, pInfo->pCur->mr.me.name);
+
+    if (!sysEntryKeepTables(pInfo, &pInfo->pCur->mr.me)) continue;
+
+    if (c->stable_name > 0 && pStableSuids != NULL) {
+      if ((pInfo->pCur->mr.me.type != TSDB_CHILD_TABLE &&
+           pInfo->pCur->mr.me.type != TSDB_VIRTUAL_CHILD_TABLE) ||
+          !sysUidInList(pStableSuids, pInfo->pCur->mr.me.ctbEntry.suid)) {
+        continue;
+      }
+    }
 
     // table name
     SColumnInfoData* pColInfoData = taosArrayGet(p->pDataBlock, 0);
@@ -8090,53 +9234,47 @@ static SSDataBlock* sysTableBuildUserTables(SOperatorInfo* pOperator) {
       code = colDataSetVal(pColInfoData, numOfRows, (char*)&ts, false);
       QUERY_CHECK_CODE(code, lino, _end);
 
-      SMetaReader mr = {0};
-      pAPI->metaReaderFn.initReader(&mr, pInfo->readHandle.vnode, META_READER_NOLOCK, &pAPI->metaFn, pInfo->readHandle.txnId);
-      mr.txnId = pInfo->readHandle.txnId;
-
-      uint64_t suid = pInfo->pCur->mr.me.ctbEntry.suid;
-      code = pAPI->metaReaderFn.getTableEntryByUid(&mr, suid);
-      if (code != TSDB_CODE_SUCCESS) {
+      uint64_t            suid = pInfo->pCur->mr.me.ctbEntry.suid;
+      const SSysStbBrief* pBrief = NULL;
+      code = sysStbBriefGet(pInfo, pAPI, suid, SYS_BRIEF_BASE | SYS_BRIEF_ROW_SCHEMA | SYS_BRIEF_TAG_SCHEMA,
+                            META_READER_NOLOCK, &pBrief);
+      if (code != TSDB_CODE_SUCCESS || pBrief == NULL) {
         if (pAPI->metaFn.hasPendingTxnEntries && pAPI->metaFn.hasPendingTxnEntries(pInfo->readHandle.vnode)) {
-          // Txn race: parent STB may be invisible during async rollback/vacuum. Skip row.
           qWarn("skip orphan child table, cname:%s, suid:0x%" PRIx64 ", code:%s, %s", pInfo->pCur->mr.me.name, suid,
-                tstrerror(terrno), GET_TASKID(pTaskInfo));
-          pAPI->metaReaderFn.clearReader(&mr);
+                tstrerror(code), GET_TASKID(pTaskInfo));
           continue;
         }
         qError("failed to get super table meta, cname:%s, suid:0x%" PRIx64 ", code:%s, %s", pInfo->pCur->mr.me.name,
-               suid, tstrerror(terrno), GET_TASKID(pTaskInfo));
-        pAPI->metaReaderFn.clearReader(&mr);
-        pAPI->metaFn.closeTableMetaCursor(pInfo->pCur);
-        pInfo->pCur = NULL;
-        blockDataDestroy(p);
-        T_LONG_JMP(pTaskInfo->env, terrno);
+               suid, tstrerror(code), GET_TASKID(pTaskInfo));
+        if (code == TSDB_CODE_SUCCESS) code = TSDB_CODE_INTERNAL_ERROR;
+        lino = __LINE__;
+        goto _end;
       }
 
-      if (isTsmaResSTb(mr.me.name)) {
-        pAPI->metaReaderFn.clearReader(&mr);
-        continue;
-      }
+      if (isTsmaResSTb(pBrief->name)) continue;
+      if (!sysTableMacVisible(pInfo, tableType, pBrief->securityLevel, dbSecLevel)) continue;
 
-      if (!sysTableMacVisible(pInfo, tableType, mr.me.stbEntry.securityLevel, dbSecLevel)) {
-        pAPI->metaReaderFn.clearReader(&mr);
-        continue;
+      // stable_name values that need the parent entry (e.g. LIKE); EQ/IN was already
+      // resolved to pStableSuids before the loop.
+      if (c->stable_name > 0 && pStableSuids == NULL) {
+        char sn[TSDB_TABLE_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
+        STR_TO_VARSTR(sn, pBrief->name);
+        if (!sysCondKeep(&pInfo->cond, c->stable_name, sn)) continue;
       }
 
       // number of columns
       pColInfoData = taosArrayGet(p->pDataBlock, 3);
       QUERY_CHECK_NULL(pColInfoData, code, lino, _end, terrno);
-      int32_t stbNumOfCols = sysTxnStbNumOfCols(pInfo, &mr.me);
+      int32_t stbNumOfCols = pBrief->nCols;
       code = colDataSetVal(pColInfoData, numOfRows, (char*)&stbNumOfCols, false);
       QUERY_CHECK_CODE(code, lino, _end);
 
       // super table name
-      STR_TO_VARSTR(n, mr.me.name);
+      STR_TO_VARSTR(n, pBrief->name);
       pColInfoData = taosArrayGet(p->pDataBlock, 4);
       QUERY_CHECK_NULL(pColInfoData, code, lino, _end, terrno);
       code = colDataSetVal(pColInfoData, numOfRows, n, false);
       QUERY_CHECK_CODE(code, lino, _end);
-      pAPI->metaReaderFn.clearReader(&mr);
 
       // table comment
       pColInfoData = taosArrayGet(p->pDataBlock, 8);
@@ -8264,53 +9402,44 @@ static SSDataBlock* sysTableBuildUserTables(SOperatorInfo* pOperator) {
       code = colDataSetVal(pColInfoData, numOfRows, (char*)&ts, false);
       QUERY_CHECK_CODE(code, lino, _end);
 
-      SMetaReader mr = {0};
-      pAPI->metaReaderFn.initReader(&mr, pInfo->readHandle.vnode, META_READER_NOLOCK, &pAPI->metaFn, pInfo->readHandle.txnId);
-      mr.txnId = pInfo->readHandle.txnId;
-
-      uint64_t suid = pInfo->pCur->mr.me.ctbEntry.suid;
-      code = pAPI->metaReaderFn.getTableEntryByUid(&mr, suid);
-      if (code != TSDB_CODE_SUCCESS) {
+      uint64_t            suid = pInfo->pCur->mr.me.ctbEntry.suid;
+      const SSysStbBrief* pBrief = NULL;
+      code = sysStbBriefGet(pInfo, pAPI, suid, SYS_BRIEF_BASE | SYS_BRIEF_ROW_SCHEMA, META_READER_NOLOCK, &pBrief);
+      if (code != TSDB_CODE_SUCCESS || pBrief == NULL) {
         if (pAPI->metaFn.hasPendingTxnEntries && pAPI->metaFn.hasPendingTxnEntries(pInfo->readHandle.vnode)) {
-          // Txn race: parent VSTB may be invisible during async rollback/vacuum. Skip row.
           qWarn("skip orphan virtual child table, cname:%s, suid:0x%" PRIx64 ", code:%s, %s", pInfo->pCur->mr.me.name,
-                suid, tstrerror(terrno), GET_TASKID(pTaskInfo));
-          pAPI->metaReaderFn.clearReader(&mr);
+                suid, tstrerror(code), GET_TASKID(pTaskInfo));
           continue;
         }
         qError("failed to get super table meta, cname:%s, suid:0x%" PRIx64 ", code:%s, %s", pInfo->pCur->mr.me.name,
-               suid, tstrerror(terrno), GET_TASKID(pTaskInfo));
-        pAPI->metaReaderFn.clearReader(&mr);
-        pAPI->metaFn.closeTableMetaCursor(pInfo->pCur);
-        pInfo->pCur = NULL;
-        blockDataDestroy(p);
-        T_LONG_JMP(pTaskInfo->env, terrno);
+               suid, tstrerror(code), GET_TASKID(pTaskInfo));
+        if (code == TSDB_CODE_SUCCESS) code = TSDB_CODE_INTERNAL_ERROR;
+        lino = __LINE__;
+        goto _end;
       }
 
-      if (isTsmaResSTb(mr.me.name)) {
-        pAPI->metaReaderFn.clearReader(&mr);
-        continue;
-      }
+      if (isTsmaResSTb(pBrief->name)) continue;
+      if (!sysTableMacVisible(pInfo, tableType, pBrief->securityLevel, dbSecLevel)) continue;
 
-      if (!sysTableMacVisible(pInfo, tableType, mr.me.stbEntry.securityLevel, dbSecLevel)) {
-        pAPI->metaReaderFn.clearReader(&mr);
-        continue;
+      if (c->stable_name > 0 && pStableSuids == NULL) {
+        char sn[TSDB_TABLE_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
+        STR_TO_VARSTR(sn, pBrief->name);
+        if (!sysCondKeep(&pInfo->cond, c->stable_name, sn)) continue;
       }
 
       // number of columns
       pColInfoData = taosArrayGet(p->pDataBlock, 3);
       QUERY_CHECK_NULL(pColInfoData, code, lino, _end, terrno);
-      int32_t stbNumOfCols = sysTxnStbNumOfCols(pInfo, &mr.me);
+      int32_t stbNumOfCols = pBrief->nCols;
       code = colDataSetVal(pColInfoData, numOfRows, (char*)&stbNumOfCols, false);
       QUERY_CHECK_CODE(code, lino, _end);
 
       // super table name
-      STR_TO_VARSTR(n, mr.me.name);
+      STR_TO_VARSTR(n, pBrief->name);
       pColInfoData = taosArrayGet(p->pDataBlock, 4);
       QUERY_CHECK_NULL(pColInfoData, code, lino, _end, terrno);
       code = colDataSetVal(pColInfoData, numOfRows, n, false);
       QUERY_CHECK_CODE(code, lino, _end);
-      pAPI->metaReaderFn.clearReader(&mr);
 
       // table comment
       pColInfoData = taosArrayGet(p->pDataBlock, 8);
@@ -8336,6 +9465,7 @@ static SSDataBlock* sysTableBuildUserTables(SOperatorInfo* pOperator) {
     code = colDataSetVal(pColInfoData, numOfRows, n, false);
     QUERY_CHECK_CODE(code, lino, _end);
 
+    ++pInfo->nRowsBuilt;
     if (++numOfRows >= pOperator->resultInfo.capacity) {
       p->info.rows = numOfRows;
       pInfo->pRes->info.rows = numOfRows;
@@ -8371,21 +9501,27 @@ static SSDataBlock* sysTableBuildUserTables(SOperatorInfo* pOperator) {
     numOfRows = 0;
   }
 
-  blockDataDestroy(p);
-  p = NULL;
+  blockDataCleanup(p);
 
   // todo temporarily free the cursor here, the true reason why the free is not valid needs to be found
   if (ret != 0) {
     pAPI->metaFn.closeTableMetaCursor(pInfo->pCur);
     pInfo->pCur = NULL;
     setOperatorCompleted(pOperator);
+    if (ret != TSDB_CODE_FAILED) {
+      // EOF is TSDB_CODE_FAILED; any other non-zero code is a real read error.
+      code = ret;
+      goto _end;
+    }
   }
 
   pInfo->loadInfo.totalRows += pInfo->pRes->info.rows;
 
 _end:
+  taosArrayDestroy(pStableSuids);
   if (code != TSDB_CODE_SUCCESS) {
     qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
+    pInfo->pScratchBlock = NULL;
     blockDataDestroy(p);
     pTaskInfo->code = code;
     pAPI->metaFn.closeTableMetaCursor(pInfo->pCur);
@@ -8407,11 +9543,15 @@ static int32_t buildVgDiskUsage(SOperatorInfo* pOperator, SDbSizeStatisInfo* pSt
 
   pStaticsInfo->vgId = vgId;
 
-  code = pAPI->metaFn.getDBSize(pInfo->readHandle.vnode, pStaticsInfo);
-  QUERY_CHECK_CODE(code, lino, _end);
+  // db_name (1) and vgroup_id (2) are vnode constants; columns 3..10 are the
+  // capacity numbers. Skip the four directory walks when none is requested.
+  if (sysScanNeedAnyCol(pInfo, 3, 10)) {
+    code = pAPI->metaFn.getDBSize(pInfo->readHandle.vnode, pStaticsInfo);
+    QUERY_CHECK_CODE(code, lino, _end);
 
-  code = vnodeEstimateRawDataSize(pOperator, pStaticsInfo);
-  QUERY_CHECK_CODE(code, lino, _end);
+    code = vnodeEstimateRawDataSize(pOperator, pStaticsInfo);
+    QUERY_CHECK_CODE(code, lino, _end);
+  }
 
   pStaticsInfo->memSize = pStaticsInfo->memSize >> 10;
   pStaticsInfo->l1Size = pStaticsInfo->l1Size >> 10;
@@ -8485,7 +9625,10 @@ static SSDataBlock* sysTableBuildVgUsage(SOperatorInfo* pOperator) {
       code = terrno;
       QUERY_CHECK_CODE(code, lino, _end);
     }
-    if (pInfo->pCur) pInfo->pCur->txnId = pInfo->readHandle.txnId;
+    if (pInfo->pCur) {
+      pInfo->pCur->txnId = pInfo->readHandle.txnId;
+      pInfo->pCur->typeMask = (1 << TSDB_SUPER_TABLE) | (1 << TSDB_NORMAL_TABLE);
+    }
   }
 
   SSDataBlock* pBlock = pInfo->pRes;
@@ -8644,6 +9787,11 @@ static SSDataBlock* sysTableScanUserTables(SOperatorInfo* pOperator) {
     setOperatorCompleted(pOperator);
     return (pInfo->pRes->info.rows == 0) ? NULL : pInfo->pRes;
   } else {
+    // table_name EQ/IN: one entry read per name, no uid round-trip.
+    bool         byNameHandled = false;
+    SSDataBlock* byNameBlock = sysTableBuildUserTablesByNames(pOperator, &byNameHandled);
+    if (byNameHandled) return byNameBlock;
+
     if (pInfo->showRewrite == false) {
       if (pCondition != NULL && pInfo->pIdx == NULL) {
         SSTabFltArg arg = {.pMeta = pInfo->readHandle.vnode,
@@ -8735,7 +9883,20 @@ static SSDataBlock* sysTableBuildLastCacheStats(SOperatorInfo* pOperator) {
     QUERY_CHECK_CODE(code, lino, _end);
   }
 
-  code = pAPI->metaFn.getLastCacheStats(pInfo->readHandle.vnode, &stats);
+  // dnode_id/vgroup_id/db_name are columns 1..3; 4..31 are RocksDB properties.
+  // When none of the property columns is projected the RocksDB reads can be
+  // skipped, but the identity read must still run: it is the only place that
+  // fills stats.dnodeId and it decides whether a row exists at all (no last
+  // cache -> INVALID_PARA -> no row).
+  if (sysScanNeedAnyCol(pInfo, 4, 32)) {
+    code = pAPI->metaFn.getLastCacheStats(pInfo->readHandle.vnode, &stats);
+  } else if (pAPI->metaFn.getLastCacheStatsBasic != NULL) {
+    code = pAPI->metaFn.getLastCacheStatsBasic(pInfo->readHandle.vnode, &stats.dnodeId);
+  } else {
+    // Storage API implementation without the split accessor: fall back to the
+    // full read so identity and existence stay correct.
+    code = pAPI->metaFn.getLastCacheStats(pInfo->readHandle.vnode, &stats);
+  }
   if (code == TSDB_CODE_INVALID_PARA) {
     // this vnode has no last cache (RocksDB not compiled in, or its tsdb not opened yet) -
     // treat as "no stats to report" rather than a fatal query error
@@ -8930,6 +10091,57 @@ static int32_t doGetTableRowSize(SReadHandle* pHandle, uint64_t uid, int32_t* ro
 static int32_t initTableblockDistQueryCond(uint64_t uid, SQueryTableDataCond* pCond);
 static int32_t buildTableListInfo(SOperatorInfo* pOperator, STableId* id, STableListInfo** ppTableListInfo);
 
+// Conservative AST walk for `col = 'literal'` on a top-level operator or an AND conjunct.
+// Used only as a fallback when the extracted-condition form is unavailable (scalarMode
+// disables extraction entirely), so routing never depends on whether prefiltering is on.
+// Note: after planner's setConditionsSlotId, column userAlias may be empty.
+static bool sysTableEqStringFromOpNode(SNode* pNode, const char* colName, char* out, int32_t outLen) {
+  if (pNode == NULL || nodeType(pNode) != QUERY_NODE_OPERATOR) return false;
+
+  SOperatorNode* pOp = (SOperatorNode*)pNode;
+  if (pOp->opType != OP_TYPE_EQUAL || pOp->pLeft == NULL || pOp->pRight == NULL) return false;
+  if (nodeType(pOp->pLeft) != QUERY_NODE_COLUMN || nodeType(pOp->pRight) != QUERY_NODE_VALUE) return false;
+
+  SColumnNode* pCol = (SColumnNode*)pOp->pLeft;
+  const char*  name = pCol->colName[0] != '\0' ? pCol->colName
+                                               : (pCol->node.userAlias[0] != '\0' ? pCol->node.userAlias : "");
+  if (strcasecmp(name, colName) != 0) return false;
+
+  SValueNode* pVal = (SValueNode*)pOp->pRight;
+  if (pVal->node.resType.type != TSDB_DATA_TYPE_NCHAR && pVal->node.resType.type != TSDB_DATA_TYPE_VARCHAR) {
+    return false;
+  }
+  char* v = nodesGetValueFromNode(pVal);
+  tstrncpy(out, varDataVal(v), outLen);
+  return true;
+}
+
+static bool sysTableExtractEqStringFallback(SNode* pCondition, const char* colName, char* out, int32_t outLen) {
+  if (pCondition == NULL || colName == NULL || out == NULL || outLen <= 0) return false;
+
+  if (nodeType(pCondition) == QUERY_NODE_OPERATOR) {
+    return sysTableEqStringFromOpNode(pCondition, colName, out, outLen);
+  }
+
+  if (nodeType(pCondition) == QUERY_NODE_LOGIC_CONDITION) {
+    SLogicConditionNode* pLogic = (SLogicConditionNode*)pCondition;
+    if (pLogic->condType == LOGIC_COND_TYPE_AND) {
+      SNode* pChild = NULL;
+      FOREACH(pChild, pLogic->pParameterList) {
+        if (sysTableEqStringFromOpNode(pChild, colName, out, outLen)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+// The row-filling paths (cursor and name-list point lookup) only ever emit these
+// four table classes for ins_tables; keep the point lookup consistent with them.
+static bool sysTableIsUserTableType(int8_t type) {
+  return type == TSDB_CHILD_TABLE || type == TSDB_VIRTUAL_CHILD_TABLE || type == TSDB_NORMAL_TABLE ||
+         type == TSDB_VIRTUAL_NORMAL_TABLE;
+}
+
 static SSDataBlock* sysTableBuildTableFixedDist(SOperatorInfo* pOperator) {
   int32_t            code = TSDB_CODE_SUCCESS;
   int32_t            lino = 0;
@@ -8955,49 +10167,17 @@ static SSDataBlock* sysTableBuildTableFixedDist(SOperatorInfo* pOperator) {
 
   // ---- extract table_name from WHERE condition ----
   // Note: after planner's setConditionsSlotId, column userAlias may be empty.
-  // We must check colName directly instead of using sysTableIsCondOnOneTable
+  // Check colName directly: userAlias is empty in the serialized plan.
   // which relies on nodesGetNameFromColumnNode (returns userAlias).
   char condTableName[TSDB_TABLE_NAME_LEN] = {0};
-  bool foundTableName = false;
-  if (pInfo->pCondition != NULL) {
-    SNode* pCond = pInfo->pCondition;
-    // helper: check a single operator node for table_name = 'xxx'
-    #define CHECK_OP_FOR_TABLENAME(opNode)                                              \
-      do {                                                                              \
-        SOperatorNode* _op = (SOperatorNode*)(opNode);                                  \
-        if (_op->opType == OP_TYPE_EQUAL &&                                             \
-            nodeType(_op->pLeft) == QUERY_NODE_COLUMN &&                                \
-            nodeType(_op->pRight) == QUERY_NODE_VALUE) {                                \
-          SColumnNode* _col = (SColumnNode*)_op->pLeft;                                 \
-          const char* _name = _col->colName[0] ? _col->colName                         \
-                            : (_col->node.userAlias[0] ? _col->node.userAlias : "");    \
-          if (strcasecmp(_name, "table_name") == 0) {                                   \
-            SValueNode* _val = (SValueNode*)_op->pRight;                                \
-            if (_val->node.resType.type == TSDB_DATA_TYPE_NCHAR ||                      \
-                _val->node.resType.type == TSDB_DATA_TYPE_VARCHAR) {                    \
-              char* _v = nodesGetValueFromNode((SValueNode*)_op->pRight);               \
-              tstrncpy(condTableName, varDataVal(_v), TSDB_TABLE_NAME_LEN);             \
-              foundTableName = true;                                                    \
-            }                                                                           \
-          }                                                                             \
-        }                                                                               \
-      } while (0)
-
-    if (nodeType(pCond) == QUERY_NODE_OPERATOR) {
-      CHECK_OP_FOR_TABLENAME(pCond);
-    } else if (nodeType(pCond) == QUERY_NODE_LOGIC_CONDITION) {
-      SLogicConditionNode* pLogic = (SLogicConditionNode*)pCond;
-      if (LOGIC_COND_TYPE_AND == pLogic->condType) {
-        SNode* pChild = NULL;
-        FOREACH(pChild, pLogic->pParameterList) {
-          if (QUERY_NODE_OPERATOR == nodeType(pChild)) {
-            CHECK_OP_FOR_TABLENAME(pChild);
-            if (foundTableName) break;
-          }
-        }
-      }
-    }
-    #undef CHECK_OP_FOR_TABLENAME
+  bool foundTableName = sysCondGetEqString(&pInfo->cond, pInfo->condCols.table_name, condTableName,
+                                           sizeof(condTableName));
+  if (!foundTableName) {
+    // This handler needs table_name to route at all. The extracted-condition form is
+    // empty whenever prefiltering is disabled (notably scalarMode), so fall back to a
+    // conservative AST walk instead of silently returning an empty result.
+    foundTableName = sysTableExtractEqStringFallback(pInfo->pCondition, "table_name", condTableName,
+                                                     sizeof(condTableName));
   }
   if (!foundTableName) {
     qDebug("ins_table_fixed_distributed: table_name condition not found, returning empty");
@@ -9011,9 +10191,13 @@ static SSDataBlock* sysTableBuildTableFixedDist(SOperatorInfo* pOperator) {
   code = pAPI->metaReaderFn.getTableEntryByName(&smr, condTableName);
   if (code != TSDB_CODE_SUCCESS) {
     pAPI->metaReaderFn.clearReader(&smr);
-    qDebug("ins_table_fixed_distributed: table '%s' not found in this vnode, returning empty", condTableName);
-    setOperatorCompleted(pOperator);
-    return NULL;
+    if (code == TSDB_CODE_PAR_TABLE_NOT_EXIST || code == TSDB_CODE_TDB_TABLE_NOT_EXIST) {
+      qDebug("ins_table_fixed_distributed: table '%s' not found in this vnode, returning empty", condTableName);
+      setOperatorCompleted(pOperator);
+      return NULL;
+    }
+    pTaskInfo->code = code;
+    T_LONG_JMP(pTaskInfo->env, code);
   }
 
   STableId tableId = {0};
@@ -9372,10 +10556,12 @@ static SSDataBlock* sysTableBuildUserFileSets(SOperatorInfo* pOperator) {
       code = colDataSetVal(pColInfoData, numOfRows, (char*)&lastCompact, false);
       QUERY_CHECK_CODE(code, lino, _end);
 
-      // should_compact
+      // should_compact: skip the entry-field read when the column is not projected
       bool shouldCompact = false;
-      code = pAPI->tsdReader.fileSetGetEntryField(pInfo->pFileSetReader, "should_compact", &shouldCompact);
-      QUERY_CHECK_CODE(code, lino, _end);
+      if (sysScanNeedCol(pInfo, 8)) {
+        code = pAPI->tsdReader.fileSetGetEntryField(pInfo->pFileSetReader, "should_compact", &shouldCompact);
+        QUERY_CHECK_CODE(code, lino, _end);
+      }
       pColInfoData = taosArrayGet(p->pDataBlock, index++);
       QUERY_CHECK_NULL(pColInfoData, code, lino, _end, terrno);
       code = colDataSetVal(pColInfoData, numOfRows, (char*)&shouldCompact, false);
@@ -9666,7 +10852,21 @@ static int32_t doSysTableScanNext(SOperatorInfo* pOperator, SSDataBlock** ppRes)
   }
 
   while (1) {
+    // A page break drops the meta lock between scan calls or when an empty
+    // filtered page loops back. Restart the super-table summary cache and
+    // schema-skip memo so concurrent DDL cannot keep serving stale metadata.
+    sysStbBriefClear(pInfo);
+    pInfo->schemaSkipLastSuid = 0;
+    pInfo->schemaSkipLastVerdict = -1;
+
     if (isTaskKilled(pOperator->pTaskInfo)) {
+      setOperatorCompleted(pOperator);
+      (*ppRes) = NULL;
+      break;
+    }
+
+    // LIMIT 0 is legal and means "produce no rows"; do not scan at all.
+    if (pInfo->limitInfo.limit.limit == 0) {
       setOperatorCompleted(pOperator);
       (*ppRes) = NULL;
       break;
@@ -9688,7 +10888,9 @@ static int32_t doSysTableScanNext(SOperatorInfo* pOperator, SSDataBlock** ppRes)
     } else if (strncasecmp(name, TSDB_INS_TABLE_COLS, TSDB_TABLE_FNAME_LEN) == 0) {
       getDBNameFromCondition(pInfo->pCondition, dbName);
       if (dbName[0]) TAOS_UNUSED(snprintf(pInfo->req.db, sizeof(pInfo->req.db), "%d.%s", pInfo->accountId, dbName));
-      (void)sysTableIsCondOnOneTable(pInfo->pCondition, pInfo->req.filterTb);
+      pInfo->req.filterTb[0] = '\0';
+      (void)sysCondGetEqString(&pInfo->cond, pInfo->condCols.table_name, pInfo->req.filterTb,
+                               sizeof(pInfo->req.filterTb));
     }
     bool         filter = true;
     SSDataBlock* pBlock = NULL;
@@ -9714,6 +10916,30 @@ static int32_t doSysTableScanNext(SOperatorInfo* pOperator, SSDataBlock** ppRes)
     } else if (strncasecmp(name, TSDB_INS_TABLE_VIRTUAL_TABLES_REFERENCING, TSDB_TABLE_FNAME_LEN) == 0) {
       pBlock = sysTableScanVirtualTableRef(pOperator);
     } else {  // load the meta from mnode of the given epset
+      // Push a single equality name into the request for the mnode-side point
+      // lookups (MR-3b). ins_columns sets filterTb above already.
+      if (strncasecmp(name, TSDB_INS_TABLE_STABLES, TSDB_TABLE_FNAME_LEN) == 0) {
+        pInfo->req.filterTb[0] = '\0';
+        (void)sysCondGetEqString(&pInfo->cond, pInfo->condCols.stable_name, pInfo->req.filterTb,
+                                 sizeof(pInfo->req.filterTb));
+        // Do not push req.db here: the enterprise permission plugin treats a
+        // non-empty req.db as a db-scope request, and 5.12.3 requires evaluating
+        // that with the plugin before enabling it. The mnode-side O(1) lookup
+        // still works on SHOW paths, which already carry req.db.
+      } else if (strncasecmp(name, TSDB_INS_TABLE_DATABASES, TSDB_TABLE_FNAME_LEN) == 0) {
+        pInfo->req.filterTb[0] = '\0';
+        (void)sysCondGetEqString(&pInfo->cond, sysCondColId(&pInfo->cond, "name"), pInfo->req.filterTb,
+                                 sizeof(pInfo->req.filterTb));
+      } else if (strncasecmp(name, TSDB_INS_TABLE_XNODE_TASKS, TSDB_TABLE_FNAME_LEN) == 0) {
+        pInfo->req.filterTb[0] = '\0';
+        int32_t idCol = sysCondColId(&pInfo->cond, "id");
+        if (!sysCondGetEqString(&pInfo->cond, idCol, pInfo->req.filterTb, sizeof(pInfo->req.filterTb))) {
+          int64_t idVal = 0;
+          if (sysCondGetEqInt64(&pInfo->cond, idCol, &idVal)) {
+            (void)snprintf(pInfo->req.filterTb, sizeof(pInfo->req.filterTb), "%" PRId64, idVal);
+          }
+        }
+      }
       pBlock = sysTableScanFromMNode(pOperator, pInfo, name, pTaskInfo);
     }
 
@@ -9725,6 +10951,7 @@ static int32_t doSysTableScanNext(SOperatorInfo* pOperator, SSDataBlock** ppRes)
     if (pBlock != NULL) {
       bool limitReached = applyLimitOffset(&pInfo->limitInfo, pBlock, pTaskInfo);
       if (limitReached) {
+        sysScanLogStats(pInfo, name, pTaskInfo);
         setOperatorCompleted(pOperator);
       }
 
@@ -9764,8 +10991,13 @@ static void sysTableScanFillTbName(SOperatorInfo* pOperator, const SSysTableScan
     QUERY_CHECK_CODE(code, lino, _end);
   }
 
-  code = doFilter(pBlock, pOperator->exprSupp.pFilterInfo, NULL, NULL);
-  QUERY_CHECK_CODE(code, lino, _end);
+  // Single-pass filter: when the condition never references tbname, filling the
+  // pseudo column cannot change the result, so the builder's own doFilter pass
+  // is authoritative and this second pass is skipped.
+  if (pInfo->filterUsesTbname) {
+    code = doFilter(pBlock, pOperator->exprSupp.pFilterInfo, NULL, NULL);
+    QUERY_CHECK_CODE(code, lino, _end);
+  }
 
 _end:
   if (code != TSDB_CODE_SUCCESS) {
@@ -9975,6 +11207,10 @@ static int32_t resetSysTableScanOperState(SOperatorInfo* pOper) {
 
   initLimitInfo(pScanPhyNode->scan.node.pLimit, pScanPhyNode->scan.node.pSlimit, &pInfo->limitInfo);
   pInfo->loadInfo.totalRows = 0;
+  pInfo->nEntriesSeen = 0;
+  pInfo->nStbFetch = 0;
+  pInfo->nRowsBuilt = 0;
+  pInfo->nameListIdx = 0;
 
   if (pScanPhyNode->scan.virtualStableScan) {
     SExecTaskInfo* pTaskInfo = pOper->pTaskInfo;
@@ -10004,15 +11240,15 @@ static int32_t resetSysTableScanOperState(SOperatorInfo* pOper) {
     pInfo->pIdx = NULL;
   }
 
-  if (pInfo->pSchema) {
-    taosHashCleanup(pInfo->pSchema);
-    pInfo->pSchema = NULL;
-  }
+  sysStbBriefClear(pInfo);
 
-  if (pInfo->pExtSchema) {
-    taosHashCleanup(pInfo->pExtSchema);
-    pInfo->pExtSchema = NULL;
-  }
+  // The brief cache is dropped above, so the one-entry skip memo must not answer
+  // from a schema it can no longer see. The cursor is reopened lazily and will
+  // re-derive schemaSkipMode when it is recreated.
+  pInfo->schemaSkipMode = SYS_SCHEMA_SKIP_OFF;
+  pInfo->schemaSkipLastSuid = 0;
+  pInfo->schemaSkipLastVerdict = -1;
+
   pInfo->readHandle.mnd = NULL;
   destroySysTableScanVtbRefReqs(pInfo);
 
@@ -10045,6 +11281,7 @@ int32_t createSysTableScanOperatorInfo(void* readHandle, SSystemTableScanPhysiNo
     lino = __LINE__;
     goto _error;
   }
+  pInfo->schemaSkipLastVerdict = -1;
   initOperatorCostInfo(pOperator);
 
   pOperator->pPhyNode = pScanPhyNode;
@@ -10100,6 +11337,58 @@ int32_t createSysTableScanOperatorInfo(void* readHandle, SSystemTableScanPhysiNo
   }
   QUERY_CHECK_CODE(code, lino, _error);
   filterSetExecContext(pOperator->exprSupp.pFilterInfo, pTaskInfo, isTaskKilled);
+
+  const SSysTableMeta* pSysMeta = findSysTableMeta(name);
+  bool                 scalarMode = filterIsScalarMode(pOperator->exprSupp.pFilterInfo);
+  // skipFilterTable: the block filter is intentionally not applied (e.g. SHOW disk_usage), so
+  // prefiltering on the same condition could drop rows nothing else would drop.
+  pInfo->condDisabled = (pSysMeta == NULL) || scalarMode || pOperator->exprSupp.pFilterInfo == NULL ||
+                        pInfo->skipFilterTable;
+  if (!pInfo->condDisabled) {
+    code = sysCondExtract(pInfo->pCondition, pSysMeta, false, &pInfo->cond);
+    QUERY_CHECK_CODE(code, lino, _error);
+  } else {
+    memset(&pInfo->cond, 0, sizeof(pInfo->cond));
+    pInfo->cond.pMeta = pSysMeta;  // schema-only: lets the pruning invariant resolve columns
+  }
+  sysCondResolveCols(&pInfo->cond, &pInfo->condCols);
+
+  pInfo->filterUsesTbname = false;
+  if (pInfo->tbnameSlotId != -1 && pInfo->pCondition != NULL) {
+    SSysTbnameSlotCtx ctx = {.slot = pInfo->tbnameSlotId, .found = false};
+    nodesWalkExpr(pInfo->pCondition, sysCondUsesTbnameSlot, &ctx);
+    pInfo->filterUsesTbname = ctx.found;
+  }
+
+  pInfo->colPruningDisabled = false;
+  if (pInfo->pCondition != NULL) {
+    SNodeList* pCondCols = NULL;
+    if (nodesCollectColumnsFromNode(pInfo->pCondition, NULL, COLLECT_COL_TYPE_ALL, &pCondCols) ==
+        TSDB_CODE_SUCCESS) {
+      SNode* pColNode = NULL;
+      FOREACH(pColNode, pCondCols) {
+        SColumnNode* pCol = (SColumnNode*)pColNode;
+        const char*  name = pCol->colName[0] != '\0' ? pCol->colName : pCol->node.userAlias;
+        int32_t      colId = sysCondColId(&pInfo->cond, name);
+        if (colId <= 0) continue;  // not a system table column; nothing to prune for it
+        bool found = false;
+        for (int32_t i = 0; i < taosArrayGetSize(pInfo->matchInfo.pList); ++i) {
+          SColMatchItem* pItem = taosArrayGet(pInfo->matchInfo.pList, i);
+          if (pItem->colId == colId) {
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          pInfo->colPruningDisabled = true;
+          qInfo("%s column pruning disabled: condition column %s missing from matchInfo %s", __func__, name,
+                GET_TASKID(pTaskInfo));
+          break;
+        }
+      }
+      nodesDestroyList(pCondCols);
+    }
+  }
 
   initLimitInfo(pScanPhyNode->scan.node.pLimit, pScanPhyNode->scan.node.pSlimit, &pInfo->limitInfo);
   // Keep the logical batch size large enough for wide local column scans.
@@ -10239,14 +11528,6 @@ static void doDestroySysTableScanInfo(void* param) {
     pInfo->pIdx = NULL;
   }
 
-  if (pInfo->pSchema) {
-    taosHashCleanup(pInfo->pSchema);
-    pInfo->pSchema = NULL;
-  }
-  if (pInfo->pExtSchema) {
-    taosHashCleanup(pInfo->pExtSchema);
-    pInfo->pExtSchema = NULL;
-  }
   queryDestroyTxnStbSchemas(pInfo->pTxnStb);
   pInfo->pTxnStb = NULL;
   taosMemoryFreeClear(pInfo->pTxnColRefBuf);
@@ -10263,6 +11544,10 @@ static void doDestroySysTableScanInfo(void* param) {
   }
   sysTableScanDiscardVcColsAccum(pInfo);
 
+  sysCondDestroy(&pInfo->cond);
+  sysStbBriefClear(pInfo);
+  blockDataDestroy(pInfo->pScratchBlock);
+  pInfo->pScratchBlock = NULL;
   taosArrayDestroy(pInfo->matchInfo.pList);
   taosMemoryFreeClear(pInfo->pUser);
 
