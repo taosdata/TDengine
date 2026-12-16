@@ -158,3 +158,61 @@ class TestIndexNameUnique:
 
         tdSql.execute(f"drop database {db_a}")
         tdSql.execute(f"drop database {db_b2}")
+
+    def test_create_index_if_not_exists(self):
+        """Tag index CREATE INDEX IF NOT EXISTS semantics
+
+        1. Verify CREATE INDEX IF NOT EXISTS succeeds when the same index name already exists
+        2. Verify CREATE INDEX IF NOT EXISTS creates a new index when the name is free and stays idempotent
+        3. Verify CREATE INDEX IF NOT EXISTS still fails when the target tag is indexed under another name
+
+        Catalog:
+            - Index
+
+        Since: v3.4.4.7
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-12-16 Yihao Deng Add CREATE INDEX IF NOT EXISTS regression for Feishu defect 7210913160
+
+        """
+        db = "idx_if_not_exists"
+        tdSql.execute(f"drop database if exists {db}")
+        tdSql.execute(f"create database {db}")
+        tdSql.execute(f"use {db}")
+        tdSql.execute("create stable st (ts timestamp, c1 int) tags (t1 int, t2 int, t3 int)")
+
+        # 1. Existing index name + IF NOT EXISTS is idempotent
+        tdSql.execute("create index ine_idx on st (t2)")
+        tdSql.execute("create index if not exists ine_idx on st (t2)")
+        tdSql.query(
+            f"select index_name, column_name from information_schema.ins_indexes "
+            f"where db_name = '{db}' and index_name = 'ine_idx'"
+        )
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 1, "t2")
+
+        # 2. Free name + IF NOT EXISTS creates once; repeating stays one row
+        tdSql.execute("create index if not exists ine_idx2 on st (t3)")
+        tdSql.execute("create index if not exists ine_idx2 on st (t3)")
+        tdSql.query(
+            f"select index_name from information_schema.ins_indexes "
+            f"where db_name = '{db}' and index_name = 'ine_idx2'"
+        )
+        tdSql.checkRows(1)
+
+        # 3. Target tag already indexed under another name still fails
+        tdSql.error(
+            "create index if not exists ine_idx3 on st (t2)",
+            expectedErrno=TSDB_CODE_MND_TAG_INDEX_ALREADY_EXIST,
+        )
+        tdSql.query(
+            f"select index_name from information_schema.ins_indexes "
+            f"where db_name = '{db}' and index_name = 'ine_idx3'"
+        )
+        tdSql.checkRows(0)
+
+        tdSql.execute(f"drop database {db}")
