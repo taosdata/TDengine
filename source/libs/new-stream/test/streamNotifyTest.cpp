@@ -28,6 +28,7 @@
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/select.h>
@@ -772,6 +773,103 @@ class StreamNotifyBlockedWorkerTest : public StreamNotifyTest {
   int32_t               originalParamPoolSizeKb_ = 0;
   bool                  poolInited_ = false;
 };
+
+class StreamNotifyDestroyLockTest : public StreamNotifyTest {
+ protected:
+  void SetUp() override {
+    StreamNotifyTest::SetUp();
+    originalParamPoolSizeKb_ = tsStreamNotifyParamPoolSize;
+    tsStreamNotifyParamPoolSize = 10 * 1024;
+    {
+      std::lock_guard<std::mutex> lock(gBlockingTcurlState.mutex);
+      gBlockingTcurlState.workerEntered = false;
+      gBlockingTcurlState.workerReleased = false;
+    }
+    stub_.set(tcurlGetConnection, BlockTcurlGetConnection);
+    ASSERT_EQ(streamNotifyWorkerPoolInit(&gStreamMgmt.notifyWorkerPool, 1),
+              TSDB_CODE_SUCCESS);
+  }
+
+  void TearDown() override {
+    ReleaseAndDestroyPool();
+    tsStreamNotifyParamPoolSize = originalParamPoolSizeKb_;
+    StreamNotifyTest::TearDown();
+  }
+
+  int32_t Enqueue(int64_t streamId) {
+    const char*                           url = "ws://unused/destroy-lock";
+    std::unique_ptr<SArray, ArrayDeleter> urls(taosArrayInit(1, sizeof(char*)));
+    if (urls == nullptr) {
+      return terrno;
+    }
+    char* urlPtr = const_cast<char*>(url);
+    if (taosArrayPush(urls.get(), &urlPtr) == nullptr) {
+      return terrno;
+    }
+
+    SStreamTask task = {};
+    task.type = STREAM_TRIGGER_TASK;
+    task.streamId = streamId;
+    task.taskId = streamId + 1;
+    SSTriggerCalcParam param = {};
+    param.notifyType = STRIGGER_EVENT_WINDOW_OPEN;
+    return streamSendNotifyContent(&task, "1.notify_destroy_lock_test",
+                                   "result_table", "queued_source",
+                                   STREAM_TRIGGER_SESSION, 42,
+                                   TSDB_TIME_PRECISION_MILLI, urls.get(), 0,
+                                   &param, 1);
+  }
+
+  bool WaitForBlockedWorker() {
+    std::unique_lock<std::mutex> lock(gBlockingTcurlState.mutex);
+    return gBlockingTcurlState.entered.wait_for(
+        lock, std::chrono::seconds(5),
+        [] { return gBlockingTcurlState.workerEntered; });
+  }
+
+  void ReleaseAndDestroyPool() {
+    {
+      std::lock_guard<std::mutex> lock(gBlockingTcurlState.mutex);
+      gBlockingTcurlState.workerReleased = true;
+    }
+    gBlockingTcurlState.released.notify_all();
+    streamNotifyWorkerPoolDestroy(&gStreamMgmt.notifyWorkerPool);
+  }
+
+ private:
+  Stub   stub_;
+  int32_t originalParamPoolSizeKb_ = 0;
+};
+
+struct PoolLockAttemptProbe {
+  std::mutex              mutex;
+  std::condition_variable changed;
+  TdThreadMutex*          target = nullptr;
+  std::thread::id         unregisterThread;
+  std::thread::id         appendThread;
+  bool                    unregisterAttempted = false;
+  bool                    appendAttempted = false;
+};
+
+std::atomic<PoolLockAttemptProbe*> gPoolLockAttemptProbe{nullptr};
+
+int32_t RecordPoolLockAttempt(TdThreadMutex* mutex) {
+  PoolLockAttemptProbe* probe = gPoolLockAttemptProbe.load();
+  if (probe != nullptr) {
+    std::lock_guard<std::mutex> lock(probe->mutex);
+    if (mutex == probe->target) {
+      const std::thread::id threadId = std::this_thread::get_id();
+      if (threadId == probe->unregisterThread) probe->unregisterAttempted = true;
+      if (threadId == probe->appendThread) probe->appendAttempted = true;
+      probe->changed.notify_all();
+    }
+  }
+  int32_t code = pthread_mutex_lock(mutex);
+  if (code != 0) {
+    return (terrno = TAOS_SYSTEM_ERROR(code));
+  }
+  return code;
+}
 
 struct NotifyRetryState {
   std::mutex              mutex;
@@ -1585,6 +1683,125 @@ TEST_F(StreamNotifyBlockedWorkerTest, ReplacingOldestItemTransfersItsTriggerName
   streamNotifyQueueUnregister(pendingStreamId);
   streamNotifyQueueUnregister(blockedStreamId);
   DestroyPool();
+}
+
+TEST_F(StreamNotifyDestroyLockTest,
+       QueueDestroyAndCapacityGrowthSerializeOnPoolLock) {
+  constexpr int64_t blockedStreamId = 0x4000;
+  constexpr int64_t unregisterStreamId = 0x4001;
+  SStreamNotifyWorkerPool* pPool = &gStreamMgmt.notifyWorkerPool;
+
+  const int64_t poolCapacity = pPool->paramPool.capacity;
+  ASSERT_EQ(poolCapacity, 256);
+  ASSERT_GT(pPool->paramPool.dataCapacity, poolCapacity);
+  void* originalData = pPool->paramPool.pData;
+
+  ASSERT_EQ(Enqueue(blockedStreamId), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(WaitForBlockedWorker());
+  // Keep the blocked stream as the retained queue with 255 pending items, then
+  // occupy the final slot with a queue that will be unregistered.
+  for (int64_t i = 1; i < poolCapacity - 1; ++i) {
+    ASSERT_EQ(Enqueue(blockedStreamId), TSDB_CODE_SUCCESS);
+  }
+  ASSERT_EQ(Enqueue(unregisterStreamId), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(pPool->paramPool.size, poolCapacity);
+  ASSERT_EQ(pPool->paramPool.freeHeadIdx, TOBJPOOL_INVALID_IDX);
+
+  PoolLockAttemptProbe probe;
+  probe.target = &pPool->poolLock;
+  gPoolLockAttemptProbe.store(&probe);
+  std::atomic<bool>    unregisterDone{false};
+  std::atomic<int32_t> firstAppendCode{-1};
+  std::atomic<int32_t> secondAppendCode{-1};
+
+  taosThreadMutexLock(&pPool->poolLock);
+  {
+    Stub lockStub;
+    lockStub.set(taosThreadMutexLock, RecordPoolLockAttempt);
+    std::thread unregisterThread([&] {
+      {
+        std::lock_guard<std::mutex> lock(probe.mutex);
+        probe.unregisterThread = std::this_thread::get_id();
+      }
+      streamNotifyQueueUnregister(unregisterStreamId);
+      unregisterDone.store(true);
+    });
+    std::thread appendThread([&] {
+      {
+        std::lock_guard<std::mutex> lock(probe.mutex);
+        probe.appendThread = std::this_thread::get_id();
+      }
+      firstAppendCode.store(Enqueue(blockedStreamId));
+      secondAppendCode.store(Enqueue(blockedStreamId));
+    });
+
+    bool bothAttempted = false;
+    {
+      std::unique_lock<std::mutex> lock(probe.mutex);
+      bothAttempted = probe.changed.wait_for(
+          lock, std::chrono::seconds(5),
+          [&] { return probe.unregisterAttempted && probe.appendAttempted; });
+    }
+    if (bothAttempted) {
+      EXPECT_FALSE(unregisterDone.load());
+      EXPECT_EQ(firstAppendCode.load(), -1);
+    }
+    taosThreadMutexUnlock(&pPool->poolLock);
+    unregisterThread.join();
+    appendThread.join();
+    gPoolLockAttemptProbe.store(nullptr);
+    if (!bothAttempted) {
+      ADD_FAILURE() << "threads did not both contend on poolLock";
+    }
+  }
+
+  EXPECT_TRUE(unregisterDone.load());
+  EXPECT_EQ(firstAppendCode.load(), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(secondAppendCode.load(), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(pPool->paramPool.pData, originalData);
+  EXPECT_GT(pPool->paramPool.capacity, poolCapacity);
+  EXPECT_EQ(pPool->paramPool.size, poolCapacity + 1);
+  EXPECT_EQ(taosHashGetSize(pPool->queueMap), 1);
+  EXPECT_EQ(taosHashGet(pPool->queueMap, &unregisterStreamId,
+                        sizeof(unregisterStreamId)),
+            nullptr);
+  auto** retained = static_cast<SStreamNotifyQueue**>(
+      taosHashGet(pPool->queueMap, &blockedStreamId, sizeof(blockedStreamId)));
+  ASSERT_NE(retained, nullptr);
+  EXPECT_EQ((*retained)->paramList.neles, poolCapacity + 1);
+
+  streamNotifyQueueUnregister(blockedStreamId);
+}
+
+TEST_F(StreamNotifyDestroyLockTest, ParamPoolGrowthLinksBoundedSlotBatch) {
+  constexpr int64_t blockedStreamId = 0x5000;
+  constexpr int64_t totalEnqueues = 513;
+  constexpr int64_t growStep = 256;
+  SStreamNotifyWorkerPool* pPool = &gStreamMgmt.notifyWorkerPool;
+  const int64_t initialCapacity = pPool->paramPool.capacity;
+  void* originalData = pPool->paramPool.pData;
+  ASSERT_EQ(initialCapacity, 256);
+
+  ASSERT_EQ(Enqueue(blockedStreamId), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(WaitForBlockedWorker());
+  ASSERT_EQ(pPool->paramPool.size, 1);
+  for (int64_t i = 1; i < totalEnqueues; ++i) {
+    const int64_t beforeSize = pPool->paramPool.size;
+    const int64_t beforeCapacity = pPool->paramPool.capacity;
+    ASSERT_EQ(Enqueue(blockedStreamId), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(pPool->paramPool.size, beforeSize + 1) << "enqueue " << i + 1;
+    EXPECT_LE(pPool->paramPool.capacity - beforeCapacity, growStep);
+    if (i == growStep) {
+      EXPECT_EQ(pPool->paramPool.capacity, initialCapacity + growStep);
+    } else if (i == 2 * growStep) {
+      EXPECT_EQ(pPool->paramPool.capacity, initialCapacity + 2 * growStep);
+    }
+  }
+
+  EXPECT_EQ(pPool->paramPool.pData, originalData);
+  EXPECT_EQ(pPool->paramPool.capacity, initialCapacity + 2 * growStep);
+  ASSERT_EQ(pPool->paramPool.size, totalEnqueues);
+  streamNotifyQueueUnregister(blockedStreamId);
 }
 
 TEST(StreamNotifyNameTest, CopiesCountedNameAndClearsIneligibleOrMissingNames) {

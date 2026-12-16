@@ -76,6 +76,16 @@ void stTriggerTestSetClock(const int64_t *wallNs, const int64_t *monoNs) {
 #define STREAM_TRIGGER_META_POOL_MIN_CAP 1024
 #define STREAM_TRIGGER_CALC_PARAM_POOL_MIN_CAP 1024
 #define STREAM_TRIGGER_CALC_PARAM_POOL_SHRINK_INTERVAL_US (60 * 1000000LL)
+/*
+ * A burst can grow the shared window, parent-window, and notification arrays to
+ * thousands of entries. The arrays are emptied after every checked group, but
+ * tarray retains the peak allocation. Once all groups in an input round have
+ * drained, release only large retained buffers after the large-buffer path has
+ * stayed quiet for a short interval, so consecutive large batches keep reusing
+ * their capacity instead of reallocating every round.
+ */
+#define STREAM_TRIGGER_RETAINED_BUFFER_CAP_MAX 256
+#define STREAM_TRIGGER_RETAINED_BUFFER_TRIM_DELAY_US (5 * 1000000LL)
 #define STREAM_WAL_VERSIONS_MIN_PERIOD_MS (30 * MILLISECOND_PER_MINUTE)
 #define STREAM_WAL_VERSIONS_CHECK_US (5 * 1000000LL)
 #define STREAM_WAL_VERSIONS_IDLE_US (60 * 1000000LL)
@@ -1939,6 +1949,8 @@ static int32_t stRealtimeGroupNextDataBlock(SSTriggerRealtimeGroup *pGroup, SSDa
 static bool    stTriggerTaskRequiresOrderedInput(const SStreamTriggerTask *pTask);
 // Clear all temporary states and variables in the group after checking.
 static void stRealtimeGroupClearTempState(SSTriggerRealtimeGroup *pGroup);
+static void stRealtimeContextTrimClearedBuffers(
+    SSTriggerRealtimeContext *pContext);
 // Clear metadatas that have been checked
 static void stRealtimeGroupClearMetadatas(SSTriggerRealtimeGroup *pGroup);
 // Retrieve pending calc params from the group
@@ -32706,6 +32718,9 @@ static int32_t stRealtimeContextCheckAt(SSTriggerRealtimeContext *pContext, int6
       !hasCalcUidWindow &&
       !hasReadyDeferredGroup &&
       !isForcedPeriod) {
+    // The EXT-only bypass skips _calc_done, so run the same quiet-period trim
+    // before polling an otherwise idle stream.
+    stRealtimeContextTrimClearedBuffers(pContext);
     code = stRealtimeContextCheckExt(pContext, now);
     QUERY_CHECK_CODE(code, lino, _end);
     goto _end;
@@ -33348,6 +33363,7 @@ _calc_done:
     goto _check;
   }
 
+  stRealtimeContextTrimClearedBuffers(pContext);
   stRealtimeContextReclaimStaleExtDataBlocks(pContext);
   // Notify-only streams have no output tables to delete.
   if (taosArrayGetSize(pTask->runnerList) == 0) {
@@ -40555,6 +40571,56 @@ static void stRealtimeGroupDestroy(void *ptr) {
   taosMemFreeClear(*ppGroup);
 }
 
+static bool stRealtimeContextTrimsRetainedBuffers(
+    const SSTriggerRealtimeContext *pContext) {
+  if (pContext == NULL || pContext->pTask == NULL) {
+    return false;
+  }
+
+  const SStreamTriggerTask *pTask = pContext->pTask;
+  // Count windows repopulate their overlapping open windows every input round,
+  // so only trim the no-runner event-stream path covered by the memory tests.
+  return pTask->triggerType == STREAM_TRIGGER_EVENT &&
+         (pTask->runnerList == NULL ||
+          taosArrayGetSize(pTask->runnerList) == 0);
+}
+
+static bool stRealtimeContextBufferAboveCapMax(const SArray *pArray) {
+  return pArray != NULL &&
+         TARRAY_SIZE(pArray) > STREAM_TRIGGER_RETAINED_BUFFER_CAP_MAX;
+}
+
+static void stRealtimeContextNoteRetainedBufferUse(
+    SSTriggerRealtimeContext *pContext) {
+  if (!stRealtimeContextTrimsRetainedBuffers(pContext)) {
+    return;
+  }
+  if (stRealtimeContextBufferAboveCapMax(pContext->pWindows) ||
+      stRealtimeContextBufferAboveCapMax(pContext->pParentWindows) ||
+      stRealtimeContextBufferAboveCapMax(pContext->pNotifyParams)) {
+    pContext->lastRetainedBufferLargeUseMonoUs =
+        streamTaskGetMonotonicUs();
+  }
+}
+
+static void stRealtimeContextClearTempBuffers(
+    SSTriggerRealtimeContext *pContext) {
+  if (pContext == NULL) {
+    return;
+  }
+  stRealtimeContextNoteRetainedBufferUse(pContext);
+  if (pContext->pWindows != NULL) {
+    taosArrayClearEx(pContext->pWindows, stRealtimeContextDestroyWindow);
+  }
+  if (pContext->pParentWindows != NULL) {
+    taosArrayClearEx(pContext->pParentWindows,
+                     stRealtimeContextDestroyWindow);
+  }
+  if (pContext->pNotifyParams != NULL) {
+    taosArrayClearEx(pContext->pNotifyParams, tDestroySSTriggerCalcParam);
+  }
+}
+
 static void stRealtimeGroupClearTempState(SSTriggerRealtimeGroup *pGroup) {
   SSTriggerRealtimeContext *pContext = pGroup->pContext;
 
@@ -40568,15 +40634,7 @@ static void stRealtimeGroupClearTempState(SSTriggerRealtimeGroup *pGroup) {
   }
   tSimpleHashCleanup(pContext->pSparseWindows);
   pContext->pSparseWindows = NULL;
-  if (pContext->pWindows != NULL) {
-    taosArrayClearEx(pContext->pWindows, stRealtimeContextDestroyWindow);
-  }
-  if (pContext->pParentWindows != NULL) {
-    taosArrayClearEx(pContext->pParentWindows, stRealtimeContextDestroyWindow);
-  }
-  if (pContext->pNotifyParams != NULL) {
-    taosArrayClearEx(pContext->pNotifyParams, tDestroySSTriggerCalcParam);
-  }
+  stRealtimeContextClearTempBuffers(pContext);
   pContext->calcRange = (STimeWindow){.skey = INT64_MIN, .ekey = INT64_MIN};
   pContext->pCurParam = NULL;
   pContext->curParamRows = 0;
@@ -40594,6 +40652,55 @@ static void stRealtimeGroupClearTempState(SSTriggerRealtimeGroup *pGroup) {
     stNewVtableMergerReset(pContext->pCalcMerger);
   }
 }
+
+static void stRealtimeContextTrimClearedBuffer(SArray **ppArray) {
+  if (ppArray == NULL || *ppArray == NULL || TARRAY_SIZE(*ppArray) != 0 ||
+      (*ppArray)->capacity <= STREAM_TRIGGER_RETAINED_BUFFER_CAP_MAX) {
+    return;
+  }
+
+  SArray *pResized = taosArrayInit(0, (*ppArray)->elemSize);
+  if (pResized == NULL) {
+    return;
+  }
+
+  taosArrayDestroy(*ppArray);
+  *ppArray = pResized;
+}
+
+static void stRealtimeContextTrimClearedBuffers(
+    SSTriggerRealtimeContext *pContext) {
+  if (!stRealtimeContextTrimsRetainedBuffers(pContext)) {
+    return;
+  }
+
+  int64_t nowMonoUs = streamTaskGetMonotonicUs();
+  int64_t lastUseMonoUs = pContext->lastRetainedBufferLargeUseMonoUs;
+  if (lastUseMonoUs == 0 || nowMonoUs < lastUseMonoUs) {
+    pContext->lastRetainedBufferLargeUseMonoUs = nowMonoUs;
+    return;
+  }
+  if (nowMonoUs - lastUseMonoUs <
+      STREAM_TRIGGER_RETAINED_BUFFER_TRIM_DELAY_US) {
+    return;
+  }
+
+  stRealtimeContextTrimClearedBuffer(&pContext->pWindows);
+  stRealtimeContextTrimClearedBuffer(&pContext->pParentWindows);
+  stRealtimeContextTrimClearedBuffer(&pContext->pNotifyParams);
+}
+
+#if defined(BUILD_TEST)
+void stTriggerTestTrimRealtimeContextBuffers(
+    SSTriggerRealtimeContext *pContext) {
+  stRealtimeContextTrimClearedBuffers(pContext);
+}
+
+void stTriggerTestClearRealtimeContextBuffers(
+    SSTriggerRealtimeContext *pContext) {
+  stRealtimeContextClearTempBuffers(pContext);
+}
+#endif
 
 static bool stRealtimeGroupNeedsDeferredWalMetaForCalc(SSTriggerRealtimeGroup *pGroup) {
   if (pGroup == NULL || pGroup->pContext == NULL || pGroup->pContext->pTask == NULL) {
@@ -45375,6 +45482,7 @@ static int32_t stRealtimeGroupGenCalcParams(SSTriggerRealtimeGroup *pGroup, int3
           pGroup->gid, pGroup->pPendingCalcParams.neles, pGroup->pPendingParWinCalcParams.neles,
           pGroup->nextExecTime, now, pContext->recovering);
 
+  stRealtimeContextNoteRetainedBufferUse(pContext);
   taosArrayClearEx(pContext->pWindows, stRealtimeContextDestroyWindow);
   taosArrayClearEx(pContext->pParentWindows, stRealtimeContextDestroyWindow);
 

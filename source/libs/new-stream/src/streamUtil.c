@@ -26,6 +26,7 @@
 #include "tdatablock.h"
 #include "tglobal.h"
 #include "tmd5.h"
+#include "tobjpool.h"
 #include "tstrbuild.h"
 #include "ttime.h"
 #include "tworker.h"
@@ -2591,9 +2592,11 @@ _end:
 // ---------------------------------------------------------------------------
 // Async notification path - per-stream param queue + worker pool
 //
-// Lock order (always acquire in this order; never hold queueLock while waiting on mapLock):
-//   mapLock  -> queueLock  (worker pop / schedule / unregister)
-//   poolLock is independent; take only while holding queueLock or without other notify locks.
+// Lock order (never hold queueLock while waiting on mapLock; poolLock is innermost):
+//   mapLock   -> queueLock -> poolLock  (reclaim / mapped queue operations)
+//   mapLock   -> poolLock               (queue teardown after queueLock is released)
+//   queueLock -> poolLock               (enqueue / drain / pop)
+// Never acquire mapLock or queueLock while holding poolLock.
 //
 // Architecture:
 //   paramPool         - SObjPool<SStreamNotifyPendingItem> pre-allocated at pool init
@@ -2684,6 +2687,9 @@ static size_t streamNotifyBatchMaxBytes(void) { return (size_t)tsStreamNotifyFra
 
 static int64_t streamNotifyParamPoolMaxBytes(void) { return (int64_t)tsStreamNotifyParamPoolSize * 1024; }
 
+#define STREAM_NOTIFY_PARAM_POOL_INIT_CAP 256
+#define STREAM_NOTIFY_PARAM_POOL_GROW_STEP 256
+
 static int64_t streamNotifyParamPoolMaxCap(const SObjPool* pPool) {
   if (pPool == NULL || pPool->nodeSize <= 0) {
     return 4;
@@ -2707,7 +2713,9 @@ static int32_t streamNotifyListAppendGrow(SObjList* pList, const void* pData) {
       taosThreadMutexUnlock(&pWorkerPool->poolLock);
       return TSDB_CODE_OUT_OF_MEMORY;
     }
-    int64_t newCap = pPool->capacity * 2;
+    // Link a bounded batch so one enqueue cannot initialize a large slot range
+    // while holding the global pool lock. The backing storage stays reserved.
+    int64_t newCap = pPool->capacity + STREAM_NOTIFY_PARAM_POOL_GROW_STEP;
     if (newCap > maxCap) {
       newCap = maxCap;
     }
@@ -3004,12 +3012,49 @@ static int32_t streamNotifyListPushParam(SStreamNotifyWorkerPool* pPool, SStream
   return TSDB_CODE_SUCCESS;
 }
 
+// Caller must have exclusive ownership of pQueue after pendingDestroy is set and
+// refCount reaches zero.
+static void streamNotifyQueueDestroyParams(SStreamNotifyQueue* pQueue) {
+  SObjList* pList = &pQueue->paramList;
+  SObjPool* pPool = pList->pPool;
+  if (pPool == NULL || pList->headIdx == TOBJPOOL_INVALID_IDX) {
+    return;
+  }
+
+  // Tear down item payloads before taking the global pool lock so a large
+  // backlog does not stall unrelated streams. The notify pool reserves its full
+  // backing allocation, so node addresses stay stable while the lock is absent.
+  int64_t idx = pList->headIdx;
+  while (idx != TOBJPOOL_INVALID_IDX) {
+    SObjPoolNode* pNode = TOBJPOOL_GET_NODE(pPool, idx);
+    int64_t       nextIdx = pNode->nextIdx;
+    streamNotifyPendingItemDestroy(TOBJPOOL_NODE_GET_OBJ(pNode));
+    idx = nextIdx;
+  }
+
+  SStreamNotifyWorkerPool* pWorkerPool = &gStreamMgmt.notifyWorkerPool;
+  int32_t                  code = taosThreadMutexLock(&pWorkerPool->poolLock);
+  if (code != TSDB_CODE_SUCCESS) {
+    stError("streamId:%" PRIx64
+            " failed to lock notify param pool during queue teardown, code:%d (%s)",
+            pQueue->streamId, code, tstrerror(code));
+    return;
+  }
+  taosObjListClear(pList);
+  code = taosThreadMutexUnlock(&pWorkerPool->poolLock);
+  if (code != TSDB_CODE_SUCCESS) {
+    stError("streamId:%" PRIx64
+            " failed to unlock notify param pool after queue teardown, code:%d (%s)",
+            pQueue->streamId, code, tstrerror(code));
+  }
+}
+
 static void streamNotifyQueueDestroy(SStreamNotifyQueue* pQ) {
   if (pQ == NULL) {
     return;
   }
 
-  taosObjListClearEx(&pQ->paramList, streamNotifyPendingItemDestroy);
+  streamNotifyQueueDestroyParams(pQ);
 
   if (pQ->pUrls != NULL) {
     for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pQ->pUrls); i++) {
@@ -3932,9 +3977,11 @@ int32_t streamNotifyWorkerPoolInit(SStreamNotifyWorkerPool* pPool, int32_t numWo
   if (poolCap < 4) {
     poolCap = 4;
   }
-  // Pre-allocate the full pool up front to avoid taosMemoryRealloc races with worker readers.
-  int64_t initCap = poolCap;
-  code = taosObjPoolInit(&pPool->paramPool, initCap, sizeof(SStreamNotifyPendingItem));
+  // Reserve the full configured capacity so node addresses never move, but
+  // commit only a small free list until pending notifications require more.
+  int64_t initCap = TMIN(poolCap, STREAM_NOTIFY_PARAM_POOL_INIT_CAP);
+  code = taosObjPoolInitReserved(&pPool->paramPool, initCap, poolCap,
+                                 sizeof(SStreamNotifyPendingItem));
   if (code != TSDB_CODE_SUCCESS) {
     taosThreadMutexDestroy(&pPool->poolLock);
     taosThreadMutexDestroy(&pPool->mapLock);
