@@ -214,7 +214,7 @@ TAGS (2) FILE '/tmp/csvfile_21002.csv';
 
 ## Insert from a Query
 
-`INSERT ... SELECT` writes the result of a query into an existing basic table or subtable, without exporting and importing the rows. The query may filter, compute expressions, aggregate, and use windows. Result columns are written into the target columns by position. The query cannot reference an external table from a federated query.
+`INSERT ... SELECT` writes the result of a query into an existing basic table or subtable, without exporting and importing the rows. The query may filter, compute expressions, aggregate, and use windows. Result columns are written into the target columns by position. The query may reference external tables from federated queries and write the results to a local table; all external source types are supported. However, an external table cannot be the write target.
 
 To copy a whole table, the result columns must be in the same order as the target table:
 
