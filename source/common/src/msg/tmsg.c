@@ -20373,7 +20373,7 @@ int32_t tDeserializeSMqPollReq(void *buf, int32_t bufLen, SMqPollReq *pReq) {
 
   TAOS_CHECK_EXIT(tStartDecode(&decoder));
 
-  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->subKey));
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, pReq->subKey, sizeof(pReq->subKey)));
   TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->withTbName));
   TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->useSnapshot));
   TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pReq->epoch));
@@ -23790,7 +23790,7 @@ int32_t tEncodeSTqOffset(SEncoder *pEncoder, const STqOffset *pOffset) {
 
 int32_t tDecodeSTqOffset(SDecoder *pDecoder, STqOffset *pOffset) {
   TAOS_CHECK_RETURN(tDecodeSTqOffsetVal(pDecoder, &pOffset->val));
-  TAOS_CHECK_RETURN(tDecodeCStrTo(pDecoder, pOffset->subKey));
+  TAOS_CHECK_RETURN(tDecodeCStrToFixed(pDecoder, pOffset->subKey, sizeof(pOffset->subKey)));
   return 0;
 }
 
@@ -23846,7 +23846,7 @@ int32_t tDecodeSMqRebVgReq(SDecoder *pCoder, SMqRebVgReq *pReq) {
   TAOS_CHECK_EXIT(tDecodeI32(pCoder, &pReq->vgId));
   TAOS_CHECK_EXIT(tDecodeI64(pCoder, &pReq->oldConsumerId));
   TAOS_CHECK_EXIT(tDecodeI64(pCoder, &pReq->newConsumerId));
-  TAOS_CHECK_EXIT(tDecodeCStrTo(pCoder, pReq->subKey));
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(pCoder, pReq->subKey, sizeof(pReq->subKey)));
   TAOS_CHECK_EXIT(tDecodeI8(pCoder, &pReq->subType));
   TAOS_CHECK_EXIT(tDecodeI8(pCoder, &pReq->withMeta));
   uTrace("decode mq rebalance vg req, version:%" PRId64 " vgId:%d subType:%d withMeta:%d", pReq->leftForVer,
