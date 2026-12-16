@@ -2911,6 +2911,7 @@ static const char* jkVirtualTableScanLogicPlanTableId = "TableId";
 static const char* jkVirtualTableScanLogicPlanStableId = "StableId";
 static const char* jkVirtualTableScanLogicPlanScanType = "ScanType";
 static const char* jkVirtualTableScanLogicPlanscanAllCols = "scanAllCols";
+static const char* jkVirtualTableScanLogicPlanPrunedDataScan = "prunedDataScan";
 static const char* jkVirtualTableScanLogicPlanTagRefSources = "TagRefSources";
 static const char* jkVirtualTableScanLogicPlanLocalTags = "LocalTags";
 static const char* jkVirtualTableScanLogicPlanRefTagCols = "RefTagCols";
@@ -2933,6 +2934,9 @@ static int32_t logicVirtualTableScanNodeToJson(const void* pObj, SJson* pJson) {
   int32_t code = logicPlanNodeToJson(pObj, pJson);
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddBoolToObject(pJson, jkVirtualTableScanLogicPlanscanAllCols, pNode->scanAllCols);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->prunedDataScan) {
+    code = tjsonAddBoolToObject(pJson, jkVirtualTableScanLogicPlanPrunedDataScan, pNode->prunedDataScan);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = nodeListToJson(pJson, jkVirtualTableScanLogicPlanScanCols, pNode->pScanCols);
@@ -2989,6 +2993,14 @@ static int32_t jsonToLogicVirtualTableScanNode(const SJson* pJson, void* pObj) {
   int32_t code = jsonToLogicPlanNode(pJson, pObj);
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonGetBoolValue(pJson, jkVirtualTableScanLogicPlanscanAllCols, &pNode->scanAllCols);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    if (tjsonGetObjectItem(pJson, jkVirtualTableScanLogicPlanPrunedDataScan) != NULL) {
+      code = tjsonGetBoolValue(pJson, jkVirtualTableScanLogicPlanPrunedDataScan, &pNode->prunedDataScan);
+    } else {
+      // Logic plans serialized before this flag existed keep full-layout.
+      pNode->prunedDataScan = false;
+    }
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = jsonToNodeList(pJson, jkVirtualTableScanLogicPlanScanCols, &pNode->pScanCols);
@@ -3851,6 +3863,7 @@ static const char* jkVirtualTableScanPhysiPlanAlignTimezoneName = "AlignTimezone
 static const char* jkVirtualTableScanPhysiPlanGroupTags = "GroupTags";
 static const char* jkVirtualTableScanPhysiPlanGroupSort = "GroupSort";
 static const char* jkVirtualTableScanPhysiPlanscanAllCols = "scanAllCols";
+static const char* jkVirtualTableScanPhysiPlanPrunedDataScan = "prunedDataScan";
 static const char* jkVirtualTableScanPhysiPlanTargets = "Targets";
 static const char* jkVirtualTableScanPhysiPlanTags = "Tags";
 static const char* jkVirtualTableScanPhysiPlanSubtable = "Subtable";
@@ -3894,6 +3907,10 @@ static int32_t physiVirtualTableScanNodeToJson(const void* pObj, SJson* pJson) {
 
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddBoolToObject(pJson, jkVirtualTableScanPhysiPlanscanAllCols, pNode->scanAllCols);
+  }
+
+  if (TSDB_CODE_SUCCESS == code && pNode->prunedDataScan) {
+    code = tjsonAddBoolToObject(pJson, jkVirtualTableScanPhysiPlanPrunedDataScan, pNode->prunedDataScan);
   }
 
   if (TSDB_CODE_SUCCESS == code) {
@@ -3960,6 +3977,14 @@ static int32_t jsonToPhysiVirtualTableScanNode(const SJson* pJson, void* pObj) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonGetBoolValue(pJson, jkVirtualTableScanPhysiPlanscanAllCols, &pNode->scanAllCols);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    if (tjsonGetObjectItem(pJson, jkVirtualTableScanPhysiPlanPrunedDataScan) != NULL) {
+      code = tjsonGetBoolValue(pJson, jkVirtualTableScanPhysiPlanPrunedDataScan, &pNode->prunedDataScan);
+    } else {
+      // Plans serialized before this flag existed keep the full-layout behavior.
+      pNode->prunedDataScan = false;
+    }
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = jsonToNodeList(pJson, jkVirtualTableScanPhysiPlanTargets, &pNode->pTargets);

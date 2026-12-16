@@ -3252,6 +3252,8 @@ enum {
   PHY_VIRTUAL_TABLE_SCAN_CODE_ALIGN_COLS,
   // Client timezone name for calendar-unit TIME_ALIGN time ranges.
   PHY_VIRTUAL_TABLE_SCAN_CODE_TIMEZONE_NAME,
+  // Pruned child scan: source positions no longer equal vtable slot ids.
+  PHY_VIRTUAL_TABLE_SCAN_CODE_PRUNED_DATA_SCAN,
 };
 
 static int32_t physiVirtualTableScanNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
@@ -3326,6 +3328,11 @@ static int32_t physiVirtualTableScanNodeToMsg(const void* pObj, STlvEncoder* pEn
   if (TSDB_CODE_SUCCESS == code && pNode->timezoneName[0] != '\0') {
     code = tlvEncodeCStr(pEncoder, PHY_VIRTUAL_TABLE_SCAN_CODE_TIMEZONE_NAME, pNode->timezoneName);
   }
+  if (TSDB_CODE_SUCCESS == code && pNode->prunedDataScan) {
+    // Only emitted when true so plans from older encoders keep decoding with
+    // the full-layout default.
+    code = tlvEncodeBool(pEncoder, PHY_VIRTUAL_TABLE_SCAN_CODE_PRUNED_DATA_SCAN, pNode->prunedDataScan);
+  }
 
   return code;
 }
@@ -3399,6 +3406,9 @@ static int32_t msgToPhysiVirtualTableScanNode(STlvDecoder* pDecoder, void* pObj)
         break;
       case PHY_VIRTUAL_TABLE_SCAN_CODE_TIMEZONE_NAME:
         code = tlvDecodeCStr(pTlv, pNode->timezoneName, sizeof(pNode->timezoneName));
+        break;
+      case PHY_VIRTUAL_TABLE_SCAN_CODE_PRUNED_DATA_SCAN:
+        code = tlvDecodeBool(pTlv, &pNode->prunedDataScan);
         break;
       default:
         break;

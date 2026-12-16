@@ -1249,6 +1249,7 @@ static int32_t logicVirtualScanCopy(const SVirtualScanLogicNode * pSrc, SVirtual
   COPY_SCALAR_FIELD(hasReferenceBinding);
   COPY_SCALAR_FIELD(sameRefPrecision);
   COPY_SCALAR_FIELD(scanAllCols);
+  COPY_SCALAR_FIELD(prunedDataScan);
   CLONE_NODE_LIST_FIELD(pScanCols);
   CLONE_NODE_LIST_FIELD(pScanPseudoCols);
   CLONE_NODE_LIST_FIELD(pAlignCols);
@@ -1690,6 +1691,7 @@ static int32_t physiVirtualTableScanCopy(const SVirtualScanPhysiNode* pSrc, SVir
   CLONE_NODE_LIST_FIELD(pGroupTags);
   COPY_SCALAR_FIELD(groupSort);
   COPY_SCALAR_FIELD(scanAllCols);
+  COPY_SCALAR_FIELD(prunedDataScan);
   CLONE_NODE_LIST_FIELD(pTargets);
   CLONE_NODE_LIST_FIELD(pTags);
   CLONE_NODE_FIELD(pSubtable);
