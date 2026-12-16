@@ -5,7 +5,7 @@ description: "Compatibility Matrix"
 sidebar_label: Compatibility Scope
 ---
 
-# Compatibility Matrix {#兼容性矩阵}
+# Compatibility Matrix {#compatibility-matrix}
 
 The taosX compatibility matrix provides dependency and source-version checks by runtime mode, platform prerequisites, and data direction for selection and delivery review. It is not a list of verified third-party combinations. Interpret `+`, ranges, and individual examples together with product release notes and delivery packages.
 
@@ -17,7 +17,7 @@ This page distinguishes runtime modes, platform prerequisites, and version condi
 
 :::
 
-## 1. Components and Runtime Modes {#组件与运行方式}
+## 1. Components and Runtime Modes {#components-and-runtime-modes}
 
 | Object | Scope | Production prerequisites |
 | --- | --- | --- |
@@ -28,9 +28,9 @@ This page distinguishes runtime modes, platform prerequisites, and version condi
 | OpenAPI JSON | taosX `/api-doc/openapi.json` | A readable JSON definition does not make every route a stable external contract; Swagger UI depends on build conditions |
 | Resource budgets | Independent budgets for taosX and taosX-Agent | Linux features such as cgroup and nice do not extend to Windows; soft budgets are not hard resource isolation |
 
-## 2. Choose Guides by Data Direction {#按数据方向选择指南}
+## 2. Choose Guides by Data Direction {#choose-guides-by-data-direction}
 
-First determine where data comes from and where it goes. Use [Find Parameters by Connector and Direction](03-dsn-and-parameters.md#按连接器与方向查找) to open the relevant procedure guide, then check platforms, dependencies, and source versions here. When a product can be both a source and a target, configure read and publishing parameters, permissions, and recovery methods separately. One working direction does not mean source and target can be swapped arbitrarily.
+First determine where data comes from and where it goes. Use [Find Parameters by Connector and Direction](03-dsn-and-parameters.md#find-parameters-by-connector-and-direction) to open the relevant procedure guide, then check platforms, dependencies, and source versions here. When a product can be both a source and a target, configure read and publishing parameters, permissions, and recovery methods separately. One working direction does not mean source and target can be swapped arbitrarily.
 
 Relational database publishing supports MySQL v5.6, v5.7, v8.0+, PostgreSQL v12+, and SQL Server 2016+ as targets; do not apply the read-source version ranges below. Use an Enterprise taosX release that supports this capability. Execution through taosX-Agent or `VIA` is unsupported. See [MySQL Publishing](../05-publishing-and-export/06-mysql-publishing.md), [PostgreSQL Publishing](../05-publishing-and-export/07-postgresql-publishing.md), and [SQL Server Publishing](../05-publishing-and-export/08-sql-server-publishing.md).
 
@@ -38,7 +38,7 @@ For backup and restore, first use [Backup and Restore](../06-backup-and-restore/
 
 These indexes locate guides; they are not cross-platform certification tables. Confirm each item in the table below and the corresponding guide for the specified package, platform, taosX-Agent, and authentication conditions. Verify data results and recovery boundaries separately for each direction.
 
-## 3. Check Platforms and Dependencies by Source {#按来源核对平台与依赖}
+## 3. Check Platforms and Dependencies by Source {#check-platforms-and-dependencies-by-source}
 
 | Source or feature | Platform and execution conditions | Guide |
 | --- | --- | --- |
@@ -56,7 +56,7 @@ These indexes locate guides; they are not cross-platform certification tables. C
 
 This matrix is not a list of verified third-party version combinations. For source combinations without published version evidence, confirm delivery support first, then verify a scoped sample. A successful example connection does not prove every type in the entire major version works.
 
-## 4. Source Versions and Verification Boundaries {#源版本与验证边界}
+## 4. Source Versions and Verification Boundaries {#source-versions-and-verification-boundaries}
 
 :::warning
 
@@ -88,7 +88,7 @@ The table below preserves source versions from existing website compatibility st
 
 Source product version ranges, collection platforms, package delivery, and actual verification are four different dimensions. After obtaining support confirmation, record a complete combination using the method below. If version wording is ambiguous, clarify it first. Do not use guessed numbers for production selection.
 
-## 5. TDengine Versions and Recovery {#tdengine-版本与恢复}
+## 5. TDengine Versions and Recovery {#tdengine-versions-and-recovery}
 
 | Scenario | Version boundaries and checks |
 | --- | --- |
@@ -99,7 +99,7 @@ Source product version ranges, collection platforms, package delivery, and actua
 | Agent protocol | taosX and every connected taosX-Agent must use the same version; matching database versions do not prove matching proxy protocols |
 | Backup chain | Check creation and restore versions, file format, and layout. Do not let old programs that cannot recognize a new layout append to the same chain. Automatic S3 offloading is not a complete off-site backup. For materials, security boundaries, and some restore error handling, see [Data Backup and Restoration](../../12-operations-and-tooling/02-operations/10-backup.md) in the operations guide |
 
-## 6. Verify a Specific Combination {#验收一个具体组合}
+## 6. Verify a Specific Combination {#verify-a-specific-combination}
 
 Record “taosX and taosX-Agent versions → collection platform and architecture → plugin/driver → source service version → target version → actual runtime mode.” Verify one known record first, then representative types, time precision, authentication, run windows, and recovery boundaries. Keep records of passed checks and uncovered areas. Do not expand a small sample check on one platform into certification of all production platforms.
 

@@ -1805,6 +1805,7 @@ int32_t nodesMakeNode(ENodeType type, SNode** ppNodeOut) {
       code = makeNode(type, sizeof(SDropXnodeStmt), &pNode);
       break;
     case QUERY_NODE_DRAIN_XNODE_STMT:
+    case QUERY_NODE_UNDRAIN_XNODE_STMT:
       code = makeNode(type, sizeof(SDrainXnodeStmt), &pNode);
       break;
     case QUERY_NODE_RESTART_XNODE_STMT:
@@ -1966,6 +1967,8 @@ static void destroyScanPhysiNode(SScanPhysiNode* pNode) {
   destroyPhysiNode((SPhysiNode*)pNode);
   nodesDestroyList(pNode->pScanCols);
   nodesDestroyList(pNode->pScanPseudoCols);
+  nodesDestroyNode(pNode->pTagCond);
+  nodesDestroyNode(pNode->pTagIndexCond);
 }
 
 static void destroyDataSinkNode(SDataSinkNode* pNode) { nodesDestroyNode((SNode*)pNode->pInputDataBlockDesc); }

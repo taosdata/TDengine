@@ -5,7 +5,7 @@ description: "OPC DA connection troubleshooting"
 sidebar_label: Connection troubleshooting
 ---
 
-# OPC DA connection troubleshooting {#opc-da-连接排查}
+# OPC DA connection troubleshooting {#opc-da-connection-troubleshooting}
 
 Troubleshoot OPC DA connections on the actual Windows collection host that can access the source. Use the error code, actual registered ProgID, and runtime identity to distinguish registration, architecture, COM/DCOM permission, and session problems. After recovery, read the test Point with the same service identity and verify target ingestion. Do not diagnose from an error code alone.
 
@@ -17,7 +17,7 @@ First record the complete error, failing step, actual Windows host, service iden
 
 :::
 
-## 1. Identify the failure layer {#判断故障层}
+## 1. Identify the failure layer {#identify-the-failure-layer}
 
 | Symptom or error | Check first | What cannot be concluded directly |
 | --- | --- | --- |
@@ -27,7 +27,7 @@ First record the complete error, failing step, actual Windows host, service iden
 | `0x80080005` / Server execution failed | Server startup state, launch/activation/access permissions, and Windows event logs | Switching to an administrator account or stopping the service is not a universal fix. |
 | Connection succeeds but no Point values arrive | Item ID, read permissions, quality, enabled Points, and target mappings | A successful connection does not prove collection and ingestion. |
 
-## 2. Check the actual registered name and architecture {#核对实际注册名与位数}
+## 2. Check the actual registered name and architecture {#check-the-actual-registered-name-and-architecture}
 
 Ask the Server administrator to check the actual registered ProgID with the vendor's OPC client. Names containing periods, such as `Matrikon.OPC.Simulation.1`, are valid. Some vendors have spaces in display names, but that is not a naming rule for every ProgID. Copy the registered name exactly; do not construct it from the display name.
 
@@ -41,7 +41,7 @@ $machineType = [BitConverter]::ToUInt16($pluginBytes, $headerOffset + 4)
 switch ($machineType) {
     0x14c { 'OPC plugin: x86' }
     0x8664 { 'OPC plugin: x64' }
-    default { '无法按 x86/x64 识别，请核对所用发行包。' }
+    default { 'Cannot determine x86/x64 architecture. Check the distribution package.' }
 }
 Get-CimInstance Win32_Service -Filter "Name='taosx-agent'" |
     Select-Object Name, State, StartName, PathName
@@ -51,7 +51,7 @@ The output shows plugin architecture and service identity. The administrator mus
 
 <!-- autocorrect-disable -->
 
-## 3. Distinguish identity, permissions, and interactive sessions {#区分身份-权限与交互会话}
+## 3. Distinguish identity, permissions, and interactive sessions {#distinguish-identity-permissions-and-interactive-sessions}
 
 <!-- autocorrect-enable -->
 
@@ -68,6 +68,6 @@ For normal background services, prefer a least-privilege account configured thro
 
 :::
 
-## 4. Verification after recovery {#恢复后验收}
+## 4. Verification after recovery {#verification-after-recovery}
 
 After the connectivity check passes, read a test Item ID with the same actual service identity, then start the original task. Check the latest source time, Point value, and quality in the target database. Verify both existing and newly added Points. If the problem persists, submit the full error, redacted configuration, runtime identity, plugin architecture, and corresponding Windows events. For diagnostic materials, see [Diagnostic packages and support tickets](../../../08-operations/09-diagnostics.md).

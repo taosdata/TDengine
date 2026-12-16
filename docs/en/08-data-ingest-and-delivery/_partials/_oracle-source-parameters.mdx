@@ -1,12 +1,12 @@
 import Link from '@docusaurus/Link';
 
-## 29. Oracle Read Parameters {#oracle-读取参数}
+## 29. Oracle Read Parameters {#oracle-read-parameters}
 
 The following named query keys belong in the Oracle source DSN for `taosx run --from`. There are 13 keys, not standalone CLI options. For seven shared query keys, see [Shared Relational Query Parameters](../09-reference/03-dsn-and-parameters.md#relational-query-options). The table below lists only source-specific options. It excludes shared performance, health, transformation, and target-write parameters. For full operations and initial UI values, see [Oracle](../03-data-ingestion/05-databases/03-oracle.md).
 
 The address structure is `oracle://USER:PASSWORD@host:port/SERVICE_NAME`. Explicitly provide username, password, host, port, and source service identifier. Only the first address is used; multiple addresses are not a failover list. Keep source and target TDengine identities separate. Shell-quote the entire DSN and URL-encode reserved characters in SQL, passwords, paths, and time zone plus signs. Shell quoting does not replace URL encoding; plaintext credentials still enter process arguments.
 
-### 29.1 Connection and Session {#连接与会话}
+### 29.1 Connection and Session {#connection-and-session}
 
 | Parameter and type | When unset and units | Required and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -14,7 +14,7 @@ The address structure is `oracle://USER:PASSWORD@host:port/SERVICE_NAME`. Explic
 | <Link id="oracle-source-max-connections" /> `max_connections`<br />32-bit unsigned integer | Read TAOSX_ORACLE_MAX_CONNECTIONS first; 20 if absent or parsing fails<br />Units: connections | Review against source connection quota; source connection pool establishment | Explicit DSN takes precedence over environment variables. Actual maximum cannot be lower than minimum. Limits pool size; increasing it does not guarantee faster reads. Check read concurrency, target batches, and Oracle quotas separately. |
 | <Link id="oracle-source-connection-timeout" /> `connection_timeout`<br />Unsigned integer seconds, ultimately limited by the client's seconds range | Read TAOSX_ORACLE_TIMEOUT first; 20 if absent or parsing fails<br />Units: seconds | No; source pool idle connection recycling | Explicit DSN takes precedence over environment variables. Recycles idle connections in the pool, with recycling processed only on pool access. 0 disables this idle recycling. Despite the UI label Connection Timeout, this is not a timeout for connection establishment, pool acquisition, SQL execution, or sample requests. It cannot stop slow queries. |
 
-### 29.2 Queries and Windows {#查询与窗口}
+### 29.2 Queries and Windows {#queries-and-windows}
 
 | Parameter and type | When unset and units | Required and effective conditions | Usage |
 | --- | --- | --- | --- |
@@ -22,7 +22,7 @@ The address structure is `oracle://USER:PASSWORD@host:port/SERVICE_NAME`. Explic
 | <Link id="oracle-source-run-mode" /> `run_mode`<br />continuous or scheduled_window; case-sensitive | continuous<br />Units: none | No; selects continuous reads or single-round scheduled-window path | continuous reads history, then queries visible windows continuously, ending at a configured historical endpoint. scheduled_window processes only a bounded number of safely visible windows per round. Scheduled mode requires whole-second start/end, end after start, and interval of at least one whole second. Safe boundary is current time minus delay, capped by end and truncated down to whole seconds. Unknown or empty values error. Returning from a round does not mean all source history is caught up. Cron and trigger periods are not this query key. |
 | <Link id="oracle-source-max-windows-per-run" /> `max_windows_per_run`<br />Integer from 1 through 1000, inclusive | 24<br />Units: windows per round | No; limits work per scheduled round; values validated in all modes | The round ends when its budget is reached; subsequent rounds continue the backlog. Not total windows, concurrency, or per-second throughput. A boundary advances only after window success and target confirmation. Failures retain unconfirmed ranges for later retries; business data still needs checking. Continuous mode does not use the budget, but invalid values still fail configuration. |
 
-### 29.3 Entry Point Differences and Verification {#入口差异与验收}
+### 29.3 Entry Point Differences and Verification {#entry-point-differences-and-verification}
 
 Bare integers for shared window durations are parsed as seconds. For specific defaults and conditions, see the shared reference above; do not infer them from prefilled UI values. No source SQL template automatically adds time conditions. Verify TLS, source permissions, data writes, and recovery separately.
 

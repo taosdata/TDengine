@@ -5,7 +5,7 @@ description: "PI task maintenance and recovery"
 sidebar_label: Maintenance and recovery
 ---
 
-# PI task maintenance and recovery {#pi-任务维护与恢复}
+# PI task maintenance and recovery {#pi-task-maintenance-and-recovery}
 
 :::tip
 
@@ -17,7 +17,7 @@ Entry point: the taosExplorer task list, Xnode queries in its Data Browser or th
 
 Database replicas, task rescheduling, real-time compensation, and backfill from source archives are different recovery measures. They cannot replace one another.
 
-## 1. Materials to retain before maintenance {#维护前留存材料}
+## 1. Materials to retain before maintenance {#materials-to-retain-before-maintenance}
 
 | Material | Retain | Purpose |
 | --- | --- | --- |
@@ -28,7 +28,7 @@ Database replicas, task rescheduling, real-time compensation, and backfill from 
 
 Redact configuration and logs before collection. Do not include private keys, passwords, or Tokens in diagnostic packages. For general steps, see [Diagnostic packages and support tickets](../../../08-operations/09-diagnostics.md).
 
-## 2. Determine the recovery path {#判断恢复路径}
+## 2. Determine the recovery path {#determine-the-recovery-path}
 
 | Situation | Check | Do not infer directly |
 | --- | --- | --- |
@@ -41,7 +41,7 @@ Automatic discovery state is not equivalent to the initial CSV. Objects added at
 
 Follow [Multi-node takeover and maintenance](../../../07-deployment-and-security/04-multi-node-maintenance.md) for registration, draining, and maintenance of multiple Xnodes. This does not justify a promise of fixed 10–30 second recovery or uninterrupted collection during switchover. When using shared storage, also verify state and data against the actual PI topology.
 
-### 2.1 Failure impact scope {#故障影响范围}
+### 2.1 Failure impact scope {#failure-impact-scope}
 
 | Interruption location | Observe first | Confirm independently |
 | --- | --- | --- |
@@ -52,18 +52,18 @@ Follow [Multi-node takeover and maintenance](../../../07-deployment-and-security
 
 After the collection process exits, PI real-time subscriptions must be reestablished. Subscription recovery only resumes receiving changes; it does not automatically reconstruct interruption history of arbitrary length. Saved automatic discovery state is not a durable consumption position for each real-time event either.
 
-## 3. Determine the range requiring backfill {#确定需要补录的时间段}
+## 3. Determine the range requiring backfill {#determine-the-range-requiring-backfill}
 
 Record the last verified source event time, failure start time, new collection process recovery time, and actual **Restart Compensation Time**. Compensation looks back from recovery time; it does not fill forward from failure start or the last target record.
 
 For example, the last verified source event for `Meter_001_Voltage` is at `10:00`, the collection process recovers at `10:20`, and compensation is set to 5 minutes:
 
 ```text
-最后已核对的源事件：10:00
-采集进程恢复：10:20
-补偿设置：5 分钟
-先检查自动补偿：约 10:15 至 10:20
-另安排受控 backfill：10:00 至 10:15
+Last verified source event: 10:00
+Collection process recovered: 10:20
+Compensation setting: 5 minutes
+Check automatic compensation first: approximately 10:15 to 10:20
+Schedule controlled backfill separately: 10:00 to 10:15
 ```
 
 Use the same explicit time zone throughout. This example only explains window calculation. It does not guarantee that boundary records exist, that compensation covers exactly five full minutes, or that ranges outside those shown need no checks.
@@ -75,7 +75,7 @@ Use the same explicit time zone throughout. This example only explains window ca
 
 Simply increasing the compensation window does not guarantee recovery of all live values, Snapshot updates, or out-of-order late values. Events not retained in source archives cannot be reconstructed through backfill. Historical changes earlier than the actual compensation range must not be considered synchronized merely because the task is running again.
 
-## 4. Checks after recovery {#恢复后检查}
+## 4. Checks after recovery {#checks-after-recovery}
 
 1. Use the actual Windows collection identity to read `Meter_001_Voltage` again, plus one Point or attribute discovered automatically at runtime.
 2. In addition to checking that the task shows Running, query the corresponding target child tables. Confirm that new values continue to arrive and that times, values, and status match the source.

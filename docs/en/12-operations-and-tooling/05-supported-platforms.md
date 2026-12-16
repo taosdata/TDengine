@@ -50,7 +50,7 @@ The Enterprise server supports the following CPU architectures. On one operating
 
 ## Domestic Environments and Private Cloud Deployment
 
-TDengine Enterprise follows domestic information-technology security adaptation requirements. It can run on combinations of domestic operating systems and domestic CPUs, including CEOS (国能磐石), Galaxy Kirin, Huawei Euler openEuler, and Inspur K-UX, on X64, ARM64, and Hygon C86. The table above lists the supported versions and architectures. Contact Enterprise support to confirm a combination that is not listed.
+TDengine Enterprise follows domestic information-technology security adaptation requirements. It can run on combinations of domestic operating systems and domestic CPUs, including CEOS (Guoneng Panshi), Galaxy Kirin, Huawei Euler openEuler, and Inspur K-UX, on X64, ARM64, and Hygon C86. The table above lists the supported versions and architectures. Contact Enterprise support to confirm a combination that is not listed.
 
 In an enterprise private cloud, TDengine can run on physical machines, virtual machines (such as KVM and VMware), and containers (Docker and Kubernetes). The deployment steps are the same as on a physical machine. In a virtualized environment:
 

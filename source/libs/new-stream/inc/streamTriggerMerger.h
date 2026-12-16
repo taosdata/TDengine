@@ -35,6 +35,13 @@ int32_t stVtableMergerAlignBlock(struct SSTimeAlignState *state, const SArray *s
                                  SFilterInfo *filter, SSDataBlock *block, const SArray *sourceTimes,
                                  int32_t timeOffset, SArray *rowOrigins);
 
+// Realtime WAL entries need only the range and version. History scans also track row counts.
+typedef struct SSTriggerWalMeta {
+  int64_t skey;
+  int64_t ekey;
+  int64_t ver;
+} SSTriggerWalMeta;
+
 typedef struct SSTriggerMetaData {
   int64_t skey;
   int64_t ekey;

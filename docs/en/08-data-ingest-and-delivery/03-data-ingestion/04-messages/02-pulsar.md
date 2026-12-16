@@ -19,7 +19,7 @@ Navigation: taosExplorer → Data In → Pulsar or Pulsar-Tuya. Run SQL in taosE
 
 Apache Pulsar and Tuya Pulsar each use their corresponding connector. The actual reads run on taosX or the selected taosX-Agent. That host must be able to access the Broker and use the required authentication files.
 
-## 1. Prepare a subscription and test data {#准备订阅与测试数据}
+## 1. Prepare a subscription and test data {#prepare-a-subscription-and-test-data}
 
 Obtain the Broker address, fully qualified topic name, read permissions, and authentication method from the Pulsar administrator. An Apache Pulsar topic can look like `persistent://public/default/taosx_test`; replace the tenant, namespace, and topic with actual values. Use a separate test subscription to avoid affecting production subscriptions.
 
@@ -39,7 +39,7 @@ CREATE STABLE pulsar_demo.temperatures (ts TIMESTAMP, temperature DOUBLE)
 TAGS (device VARCHAR(32));
 ```
 
-## 2. Minimal Apache Pulsar ingestion {#apache-pulsar-最小接入}
+## 2. Minimal Apache Pulsar ingestion {#minimal-apache-pulsar-ingestion}
 
 1. On the **Data In** page, click **Create New Task**. Enter `pulsar_demo_reader` as the name, select **Pulsar** as the type, and select `pulsar_demo` as the target database. If an Agent is needed, select a deployed, online taosX-Agent. If none is deployed, first follow [Agent deployment and maintenance](../../07-deployment-and-security/03-agent-deployment.md). Browser access to the Broker does not prove Agent access.
 2. Enter the administrator-provided Broker address and select Basic Auth, JWT, mTLS, or Custom Authentication according to the server. Leave authentication fields empty only if the source truly has authentication disabled. Do not use a JWT Token as a username/password or disable source authentication for testing without approval.
@@ -47,7 +47,7 @@ TAGS (device VARCHAR(32));
 4. Enter `{"device":"d001","ts":1795132800000,"temperature":23.5}` as the message body and parse it as JSON. Select `temperatures` as the target, use child-table template `t_{device}`, map `ts` in milliseconds, temperature as a number, and device as a tag. Then check the mapping preview.
 5. After submitting, return to the task list, find `pulsar_demo_reader`, and confirm it has started. Have the producer send the same message to the actual topic. Its timestamp is `2026-11-20T00:00:00Z`. If this is outside target retention, change both the message and query to a timestamp within retention.
 
-### 2.1 Authentication branches {#认证分支}
+### 2.1 Authentication branches {#authentication-branches}
 
 Configure only the authentication method actually used by the source. If the connection fails, do not cycle through unrelated credentials. Certificate materials belong to the host that performs the reads. Check UI uploads separately from local file references in a `taosx run` DSN.
 
@@ -83,7 +83,7 @@ Select **Custom Authentication** and enter the source-defined method name, authe
 
 </details>
 
-### 2.2 Collection options {#采集选项}
+### 2.2 Collection options {#collection-options}
 
 | Option | Configuration and behavior |
 | --- | --- |
@@ -104,7 +104,7 @@ After **Check Connectivity**, still send real messages and query target records.
 
 Apache Pulsar's **Retrieve from Server** uses a separate sample subscription and unsubscribes from it on normal completion. The source account also needs the corresponding permissions. Tuya sampling has different subscription behavior, described below. Do not assume Apache's sample isolation applies to Tuya.
 
-### 2.3 Complete message parsing and target mapping {#完成消息解析与目标映射}
+### 2.3 Complete message parsing and target mapping {#complete-message-parsing-and-target-mapping}
 
 Continue with `pulsar_demo.temperatures` and the temperature JSON above to complete these parsing and mapping steps.
 
@@ -120,7 +120,7 @@ For sample input, see [Samples and previews](../03-processing-and-modeling/01-sa
 
 If topics have different message structures, configure matching rules separately using [Parsing (JSON, Regex, UDT)](../03-processing-and-modeling/02-parsing.md) and prepare samples for each structure. One topic sample cannot verify every topic.
 
-## 3. Tuya ingestion {#涂鸦接入}
+## 3. Tuya ingestion {#tuya-ingestion}
 
 Create a task on the **Data In** page, with a name such as `tuya_demo_reader`. Select **Pulsar-Tuya** as the type, the administrator-prepared target database, and the actual collection Agent. Enter the platform-provided Broker, Access Id, Access Key, and execution environment. Tuya ingestion configuration generates the topic, consumer, and subscription identifiers. Do not reuse the Apache Pulsar topic and subscription settings above.
 
@@ -149,7 +149,7 @@ Select the initial position and encoding, check connectivity, then configure JSO
 
 Tuya tasks follow the same parsing, extraction, filtering, and mapping sequence above, using actual device-event fields at every step. First confirm event-time units, device IDs, and business values with the source administrator, then have the TDengine administrator prepare the corresponding target table. Do not write arbitrary events to the temperature example table just because it exists. After submitting, return to the task list to check the actual task state, then query the corresponding target record using the recorded device and event time.
 
-## 4. Advanced options and write-error policies {#高级选项与写入异常策略}
+## 4. Advanced options and write-error policies {#advanced-options-and-write-error-policies}
 
 Check each Apache Pulsar and Tuya task's **Advanced Options** and **Error Handling Policy** before submitting. Record read batches, concurrency, and health settings from the current form rather than using Kafka initial values. Authentication failures occur at the source and cannot be fixed by a target-connection-error cache policy. Do not assume the original subscription automatically redelivers messages after they are archived or discarded. For Tuya tasks, check parsing failures and missing fields with actual device events, not the successful Apache exercise sample.
 
@@ -175,7 +175,7 @@ A direct DSN also supports read-batch wait `batch_timeout`, defaulting to `1000`
 
 For archive retrieval and backfill boundaries, see [Write errors and exception data](../03-processing-and-modeling/05-write-errors.md). For tuning steps, see [Tuning and resource control](../../08-operations/05-tuning-and-resources.md).
 
-## 5. Key settings and verification {#关键配置与验收}
+## 5. Key settings and verification {#key-settings-and-verification}
 
 The subscription name determines which consumption state is associated during recovery; the consumer name cannot replace it. Check actual saved names rather than recording only raw input. `Initial Position` values `Earliest`/`Latest` do not reposition an existing subscription on every restart.
 
@@ -188,7 +188,7 @@ WHERE ts = 1795132800000;
 
 Confirm temperature `23.5`, device tag `d001`, and the sample timestamp. Then send a message with a new timestamp to check continuous ingestion. Query Tuya tasks using the actually mapped table, columns, and event time, not a sample query that does not match the message structure.
 
-## 6. Troubleshooting {#故障排查}
+## 6. Troubleshooting {#troubleshooting}
 
 | Symptom | Action |
 | --- | --- |
@@ -199,7 +199,7 @@ Confirm temperature `23.5`, device tag `d001`, and the sample timestamp. Then se
 
 For other task, write, and runtime issues, see [Troubleshooting by symptom](../../08-operations/06-troubleshooting.md).
 
-## 7. Stop, recover, and limitations {#停止恢复与限制}
+## 7. Stop, recover, and limitations {#stop-recover-and-limitations}
 
 Preserve the subscription, configuration, and target mapping when stopping the original task. After recovery, check data before and after downtime using the original subscription. Do not arbitrarily delete subscriptions to retrieve old messages. Check source retention, acknowledgment progress, and interruption rereads separately. Recovery of all downtime data is not guaranteed.
 

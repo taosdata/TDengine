@@ -564,6 +564,20 @@ static int32_t doAddToBuf(SSDataBlock* pDataBlock, SSortHandle* pHandle) {
       return code;
     }
 
+    // Reject the block before a page is taken for it: failing afterwards leaked
+    // the page (still marked in use, so it could never be evicted) and left its
+    // id in pPageIdList, where a later pass would read a page that was never
+    // written.
+    int32_t size = blockDataGetSize(p) + sizeof(int32_t) +
+                   taosArrayGetSize(p->pDataBlock) * (sizeof(int32_t) + 2 * sizeof(uint8_t));
+    if (size > getBufPageSize(pHandle->pBuf)) {
+      qError("sort failed at: %s:%d, block size:%d exceeds page size:%d", __func__, __LINE__, size,
+             getBufPageSize(pHandle->pBuf));
+      blockDataDestroy(p);
+      taosArrayDestroy(pPageIdList);
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+
     int32_t pageId = -1;
     void*   pPage = getNewBufPage(pHandle->pBuf, &pageId);
     if (pPage == NULL) {
@@ -574,20 +588,17 @@ static int32_t doAddToBuf(SSDataBlock* pDataBlock, SSortHandle* pHandle) {
 
     void* px = taosArrayPush(pPageIdList, &pageId);
     if (px == NULL) {
+      releaseBufPage(pHandle->pBuf, pPage);
       taosArrayDestroy(pPageIdList);
       blockDataDestroy(p);
       return terrno;
     }
 
-    int32_t size = blockDataGetSize(p) + sizeof(int32_t) +
-                   taosArrayGetSize(p->pDataBlock) * (sizeof(int32_t) + 2 * sizeof(uint8_t));
-    if (size > getBufPageSize(pHandle->pBuf)) {
-      qError("sort failed at: %s:%d", __func__, __LINE__);
-      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
-    }
-
     code = blockDataToBuf(pPage, p);
     if (code) {
+      releaseBufPage(pHandle->pBuf, pPage);
+      taosArrayDestroy(pPageIdList);
+      blockDataDestroy(p);
       return code;
     }
 
@@ -619,21 +630,35 @@ static void setCurrentSourceDone(SSortSource* pSource, SSortHandle* pHandle) {
   ++pHandle->numOfCompletedSources;
 }
 
+// Decode one spill page into the source template block.
+// The page image comes back from a temporary file or a recycled buffer, so
+// every length field inside it is validated against the page size before it is
+// trusted. A damaged page must fail the sort with an error: reading the
+// serialized column length unvalidated turned a corrupted page into a memcpy of
+// up to 2GB out of a page-sized mapping (SIGSEGV in __memcpy_ssse3, TD-7207665826).
+static int32_t tsortDecodeBufPage(SSortHandle* pHandle, SSortSource* pSource, int32_t pageId) {
+  void* pPage = getBufPage(pHandle->pBuf, pageId);
+  if (NULL == pPage) {
+    return terrno;
+  }
+
+  int32_t code = blockDataFromBufPage(pSource->src.pBlock, pPage, (size_t)getBufPageSize(pHandle->pBuf));
+  releaseBufPage(pHandle->pBuf, pPage);
+  if (code != TSDB_CODE_SUCCESS) {
+    qError("%s failed to decode spill page, pageId:%d, pageSize:%d, code:%s",
+           pHandle->idStr == NULL ? "sort" : pHandle->idStr, pageId, getBufPageSize(pHandle->pBuf),
+           tstrerror(code));
+  }
+  return code;
+}
+
 static int32_t loadSourceMergePage(SSortHandle* pHandle, SSortSource* pSource) {
   int32_t* pPgId = taosArrayGet(pSource->pageIdList, pSource->pageIndex);
   if (pPgId == NULL) {
     return terrno;
   }
 
-  void* pPage = getBufPage(pHandle->pBuf, *pPgId);
-  if (pPage == NULL) {
-    qError("failed to get buffer, code:%s", tstrerror(terrno));
-    return terrno;
-  }
-
-  int32_t code = blockDataFromBuf(pSource->src.pBlock, pPage);
-  releaseBufPage(pHandle->pBuf, pPage);
-  TAOS_CHECK_RETURN(code);
+  TAOS_CHECK_RETURN(tsortDecodeBufPage(pHandle, pSource, *pPgId));
 
   if (pHandle->comparFn == msortCachedTsComparFn) {
     const SColumnInfoData* pCol =
@@ -686,7 +711,11 @@ static int32_t sortComparInit(SMsortComparParam* pParam, SArray* pSources, int32
         continue;
       }
 
-      TAOS_CHECK_RETURN(loadSourceMergePage(pHandle, pSource));
+      code = loadSourceMergePage(pHandle, pSource);
+      if (code != TSDB_CODE_SUCCESS) {
+        terrno = code;
+        return code;
+      }
     }
   } else {
     qDebug("start init for the multiway merge sort, %s", pHandle->idStr);
@@ -1345,8 +1374,24 @@ static int32_t doSortForEachGroup(SSortHandle* pHandle, int32_t sortTimes, int32
 
       SSDataBlock* pDataBlock = NULL;
       code = getSortedBlockDataInner(pHandle, &pHandle->cmpParam, numOfRows, &pDataBlock);
-      if (pDataBlock == NULL || code != 0) {
+      if (code != 0) {
+        lino = __LINE__;
+        goto _err;
+      }
+      if (pDataBlock == NULL) {
         break;
+      }
+
+      // Measure before taking a page so an oversized block cannot leave an
+      // unwritten page id in pPageIdList for the next pass to decode.
+      int32_t size =
+          blockDataGetSize(pDataBlock) + sizeof(int32_t) +
+          taosArrayGetSize(pDataBlock->pDataBlock) * (sizeof(int32_t) + 2 * sizeof(uint8_t));
+      if (size > getBufPageSize(pHandle->pBuf)) {
+        code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+        qError("sort failed at: %s:%d, block size:%d exceeds page size:%d", __func__, __LINE__, size,
+               getBufPageSize(pHandle->pBuf));
+        goto _err;
       }
 
       int32_t pageId = -1;
@@ -1354,18 +1399,19 @@ static int32_t doSortForEachGroup(SSortHandle* pHandle, int32_t sortTimes, int32
       QUERY_CHECK_NULL(pPage, code, lino, _err, terrno);
 
       void* px = taosArrayPush(pPageIdList, &pageId);
-      QUERY_CHECK_NULL(px, code, lino, _err, terrno);
-
-      int32_t size =
-          blockDataGetSize(pDataBlock) + sizeof(int32_t) +
-          taosArrayGetSize(pDataBlock->pDataBlock) * (sizeof(int32_t) + 2 * sizeof(uint8_t));
-      if (size > getBufPageSize(pHandle->pBuf)) {
-        code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+      if (px == NULL) {
+        releaseBufPage(pHandle->pBuf, pPage);
+        code = terrno;
+        lino = __LINE__;
         goto _err;
       }
 
       code = blockDataToBuf(pPage, pDataBlock);
-      QUERY_CHECK_CODE(code, lino, _err);
+      if (code != TSDB_CODE_SUCCESS) {
+        releaseBufPage(pHandle->pBuf, pPage);
+        lino = __LINE__;
+        goto _err;
+      }
 
       setBufPageDirty(pPage, true);
       releaseBufPage(pHandle->pBuf, pPage);
@@ -1392,6 +1438,12 @@ static int32_t doSortForEachGroup(SSortHandle* pHandle, int32_t sortTimes, int32
       blockDataDestroy(pBlock);
     }
     QUERY_CHECK_CODE(code, lino, _err);
+
+    // On success the new source pushed into pResList owns pBlock and
+    // pPageIdList. Drop the loop-carried reference: if a later group fails
+    // before it re-initialises pPageIdList (e.g. its first input page is
+    // corrupt), _err must not free the already-transferred list -- the caller
+    // frees it again through tsortClearOrderedSource(pResList), a double free.
     pPageIdList = NULL;
   }
 
@@ -2247,9 +2299,13 @@ static int32_t blockCompareTsPkFn(const void* pLeft, const void* pRight,
 
 static int32_t appendDataBlockToPageBuf(SSortHandle* pHandle, SSDataBlock* blk,
                                         SArray* aPgId, size_t expectedSize) {
+  // Same ordering rule as doAddToBuf: reject an oversized block before a page
+  // is taken, otherwise the page stays in use forever and its id stays in aPgId
+  // pointing at a page that was never written.
   size_t size = blockDataGetSize(blk) + getSortPageHeaderSize(blk);
   if (size != expectedSize || size > getBufPageSize(pHandle->pBuf)) {
-    qError("sort failed at: %s:%d", __func__, __LINE__);
+    qError("sort failed at: %s:%d, block size:%" PRIu64 " expected:%" PRIu64 " page size:%d", __func__, __LINE__,
+           (uint64_t)size, (uint64_t)expectedSize, getBufPageSize(pHandle->pBuf));
     return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
   }
 
@@ -2267,8 +2323,9 @@ static int32_t appendDataBlockToPageBuf(SSortHandle* pHandle, SSDataBlock* blk,
   }
 
   int32_t code = blockDataToBuf(pPage, blk);
-
-  setBufPageDirty(pPage, true);
+  if (code == TSDB_CODE_SUCCESS) {
+    setBufPageDirty(pPage, true);
+  }
   releaseBufPage(pHandle->pBuf, pPage);
 
   return code;

@@ -9,7 +9,7 @@ import Link from '@docusaurus/Link';
 
 import PiConversion from '../../../_partials/_opc-da-pi-conversion.mdx';
 
-# OPC DA Point mapping CSV {#opc-da-点位映射-csv}
+# OPC DA Point mapping CSV {#opc-da-point-mapping-csv}
 
 :::info
 
@@ -21,7 +21,7 @@ Entry point: taosExplorer → Data Ingestion → OPC-DA → Point Set → Downlo
 
 Use UTF-8, optionally with a BOM. The first row is the header, and each subsequent row configures one Point. The target mapping rules are the same type as OPC UA's, but the source identifier is `tag_name`. Do not replace it directly with UA's `point_id` or `ns=...`.
 
-## 1. Preparation and fields {#准备与字段}
+## 1. Preparation and fields {#preparation-and-fields}
 
 First ask the Server administrator to confirm a readable Item ID using the actual runtime identity on the Windows host that performs collection. For connection and COM/DCOM prerequisites, see [OPC DA](index.md). Download the template from the page, retain the original, then review and upload a copy.
 
@@ -40,7 +40,7 @@ First ask the Server administrator to confirm a readable Item ID using the actua
 | `ts_transform`, `request_ts_transform`, `received_ts_transform` | Optional transformations for the corresponding time columns. Reference the actual target column name and confirm input units first. |
 | `tag::TYPE::name` | Target tag header, such as `tag::VARCHAR(64)::site`; each row contains this Point's tag value. |
 
-For common target-column defaults, type overrides, behavior when time columns are missing, and standard CSV quoting rules, see [Point mapping column definitions](../opc-ua/02-point-mapping.md#列与取值), [Value type names](../opc-ua/02-point-mapping.md#值类型名称), and [Commas and double quotes](../opc-ua/02-point-mapping.md#逗号与双引号). Reuse only target mapping rules, not UA source identifiers or certificate configuration.
+For common target-column defaults, type overrides, behavior when time columns are missing, and standard CSV quoting rules, see [Point mapping column definitions](../opc-ua/02-point-mapping.md#columns-and-values), [Value type names](../opc-ua/02-point-mapping.md#value-type-names), and [Commas and double quotes](../opc-ua/02-point-mapping.md#commas-and-double-quotes). Reuse only target mapping rules, not UA source identifiers or certificate configuration.
 
 Use the exact lowercase header `tag_name`. Do not use the table-name template variable `{TagName}` as a source identifier header named `TagName`; these are different inputs. Spell other headers as defined too. Misspelled optional columns do not necessarily trigger required-field validation. Check the actual effect of each column against the shared definitions.
 
@@ -48,7 +48,7 @@ Use the exact lowercase header `tag_name`. Do not use the table-name template va
 `enabled=0` may delete the corresponding child table and its historical data, not merely stop reads. Use the task stop operation to pause a task. Before submitting a disabled Point list or enabling deletion synchronization, assess all Points sharing the target table and preserve backups.
 :::
 
-## 2. Single-Point example {#单点示例}
+## 2. Single-Point example {#single-point-example}
 
 The following Item ID only illustrates the format. Replace it with an actual readable Point provided by the administrator. The fixed time column is source time `ts`. Quality and receive time are retained for verification:
 
@@ -68,7 +68,7 @@ ORDER BY ts DESC LIMIT 10;
 
 Expect `site` to be `lab` and the value to match the reading at the same source time. Interpret quality codes using the OPC DA Server specification. Ask the administrator to change a Point approved for testing, then query the new value. After receiving one historical value, also verify that new values continue to arrive.
 
-## 3. Convert vendor metadata into tags {#将供应商元数据整理为标签}
+## 3. Convert vendor metadata into tags {#convert-vendor-metadata-into-tags}
 
 :::note
 
@@ -80,14 +80,14 @@ For example, a vendor exports the information below. `ItemID` is the join key. `
 
 ```csv
 ItemID,Description,EngineeringUnit,Low,High
-Channel1.Device1.Temperature,"反应罐1,入口温度",degC,-40,150
+Channel1.Device1.Temperature,"Reactor 1, inlet temperature",degC,-40,150
 ```
 
 Convert it to a complete target mapping row. The example uses explicit supertable, child-table, and source-time columns:
 
 ```csv
 tag_name,enabled,stable,tbname,value_col,quality_col,ts_col,tag::NCHAR(128)::description,tag::VARCHAR(16)::unit,tag::DOUBLE::range_low,tag::DOUBLE::range_high
-Channel1.Device1.Temperature,1,opcda_meta,t_device1_temperature,val,quality,ts,"反应罐1,入口温度",degC,-40,150
+Channel1.Device1.Temperature,1,opcda_meta,t_device1_temperature,val,quality,ts,"Reactor 1, inlet temperature",degC,-40,150
 ```
 
 1. Enter the exact source Item ID in `tag_name`. Do not match using a description, display name, or final segment with the device prefix removed.
@@ -95,7 +95,7 @@ Channel1.Device1.Temperature,1,opcda_meta,t_device1_temperature,val,quality,ts,"
 3. Upload to a separate test task. Check the generated `opcda_meta` tag definitions and actual tag values for `t_device1_temperature` before expanding the Point count. This example does not convert collected value units; `unit` is only metadata.
 4. Query this Point's value, quality, and time, and check its tags as well. If the source range changes, separately review whether numeric conversion needs changing. Changing a tag does not automatically change `value_transform`.
 
-### 3.1 Maintain ingested tags {#维护已入库标签}
+### 3.1 Maintain ingested tags {#maintain-ingested-tags}
 
 Asset attributes and industrial metadata can be maintained in [TDengine IDMP](https://idmpdocs.taosdata.com/) through existing management processes. Check the actual integration configuration to determine whether IDMP attributes and TAGs in the TDengine database are linked. A change to the asset display alone does not establish that database tags have been updated. If IDMP is not used, or database TAGs must be maintained directly, have an authorized administrator execute SQL. For syntax, see [Modify tag values](../../../../05-tdengine-sql/02-ddl/02-table.md#modify-subtable-tag-value) and [Modify tag values in batches](../../../../05-tdengine-sql/02-ddl/02-table.md#batch-modify-subtable-tag-value).
 
@@ -106,7 +106,7 @@ The SQL below is only for the separate test child table described above. Confirm
 ```sql
 DESCRIBE opcda_demo.opcda_meta;
 SHOW TAGS FROM opcda_demo.t_device1_temperature;
-ALTER TABLE opcda_demo.t_device1_temperature SET TAG description = '反应罐1入口温度';
+ALTER TABLE opcda_demo.t_device1_temperature SET TAG description = 'Reactor 1 inlet temperature';
 ALTER TABLE opcda_demo.t_device1_temperature SET TAG range_high = 180;
 SHOW TAGS FROM opcda_demo.t_device1_temperature;
 SELECT ts, val, quality, description, unit, range_low, range_high
@@ -120,15 +120,15 @@ Changing a TAG changes the child table's tag attributes. Queries of historical r
 
 After making changes, update the controlled original CSV as well. Check tags after subsequent model updates or table recreation to prevent old configuration from restoring old values. Do not assume that reuploading a CSV automatically overwrites all existing TAGs, and do not update tags by disabling rows to recreate child tables. When multiple users share a target table, coordinate a maintenance window and retain tag values and query results from before and after the change.
 
-## 4. Wide tables and maintenance checks {#宽表与维护检查}
+## 4. Wide tables and maintenance checks {#wide-tables-and-maintenance-checks}
 
 Different `tag_name` values can map to different value columns in the same child table, but `value_col` must differ. The schema and time settings of every Point must be compatible with the existing target table. Within one task, the same source Point cannot be configured repeatedly for multiple targets. If one source genuinely needs multiple targets, create separate tasks and assess source load.
 
-For a complete two-Point wide-table structure and verification method, see [Write two Points to the same child table](../opc-ua/02-point-mapping.md#两个点写入同一子表). For DA, change the source identifier header to `tag_name`, and enter the actual Item ID provided by the administrator in each row. Do not retain UA's `ns=...`. Still use different value columns and verify source time, value, and quality separately. Different Points need not update simultaneously each time.
+For a complete two-Point wide-table structure and verification method, see [Write two Points to the same child table](../opc-ua/02-point-mapping.md#write-two-points-to-the-same-child-table). For DA, change the source identifier header to `tag_name`, and enter the actual Item ID provided by the administrator in each row. Do not retain UA's `ns=...`. Still use different value columns and verify source time, value, and quality separately. Different Points need not update simultaneously each time.
 
 Before submission, check for duplicate headers and tag names, consistent column counts, at least one configured row, an explicit time primary key, and no conflicting target table mappings. Unrecognized helper columns cannot replace required fields. Retain case, periods, and spaces according to the actual source identifier. After changes, verify both existing and new Points. Do not reinstall taosX-Agent merely to change a Point list.
 
-## 5. Continue a PI historical model {#pi-历史模型接续}
+## 5. Continue a PI historical model {#continue-a-pi-historical-model}
 
 Use the following options only when the target actually reuses a PI historical model. Ordinary OPC DA tasks do not need to change quality encoding for this purpose.
 

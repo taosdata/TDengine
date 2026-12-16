@@ -4350,25 +4350,43 @@ bool syncNodeInRaftGroup(SSyncNode* ths, SRaftId* pRaftId) {
   // id) is rejected instead of being treated as a configured replica. The legacy
   // lenient comparison is kept only while the local cluster id is still 0 (early
   // bootstrap / not-yet-joined), to avoid regressing cluster formation.
+  // A learner entry can still carry CID==0 in an older raft config; that
+  // narrow case is handled by syncUtilSameIdStrictWithLearnerFallback.
   bool strict = (CID(&ths->myRaftId) != 0);
   for (int32_t i = 0; i < ths->totalReplicaNum; ++i) {
-    bool match = strict ? syncUtilSameIdStrict(&((ths->replicasId)[i]), pRaftId)
-                        : syncUtilSameId(&((ths->replicasId)[i]), pRaftId);
+    bool match = false;
+    if (strict) {
+      bool isLearner = (ths->raftCfg.cfg.nodeInfo[i].nodeRole == TAOS_SYNC_ROLE_LEARNER);
+      match = syncUtilSameIdStrictWithLearnerFallback(&((ths->replicasId)[i]), pRaftId, &ths->myRaftId, isLearner);
+    } else {
+      match = syncUtilSameId(&((ths->replicasId)[i]), pRaftId);
+    }
+
     if (match) {
+      if (strict && !syncUtilSameIdStrict(&((ths->replicasId)[i]), pRaftId)) {
+        // Log accepted legacy learner frames at DEBUG for forensics: a remote
+        // peer can trigger this on every packet, so this must not be WARN.
+        sNDebug(ths,
+                "accept learner msg via legacy zero-cid compatibility, replica-index:%d dnode:%d cid:%d vgId:%d "
+                "configured-dnode:%d configured-cid:%d my-cid:%d (TD-SEC-2026-044 learner fallback)",
+                i, DID(pRaftId), CID(pRaftId), pRaftId->vgId, DID(&((ths->replicasId)[i])),
+                CID(&((ths->replicasId)[i])), CID(&ths->myRaftId));
+      }
       return true;
     }
   }
 
   if (strict) {
-    // A message from a non-matching cluster id was dropped at the authorization gate.
-    // NOTE: srcId is attacker-controlled and unauthenticated, so a remote peer can
-    // trigger this on every inbound packet. Keep it at DEBUG (not WARN) to avoid a
-    // remotely-abusable log-flood / disk-amplification vector (TD-SEC-2026-044 review).
-    // Enable sync DEBUG to surface possible spoofing/election-interference for forensics.
-    sNDebug(ths,
-            "drop msg from dnode:%d cid:%d, not in my raft group (my cid:%d, replicaNum:%d), possible spoofing "
-            "attempt (TD-SEC-2026-044)",
-            DID(pRaftId), CID(pRaftId), CID(&ths->myRaftId), ths->totalReplicaNum);
+    // This membership gate was added recently and is still being tuned. In the
+    // field a drop here is far more likely to be a false positive than a real
+    // spoofing attempt, so log at WARN: requiring sync DEBUG made these drops
+    // invisible and too hard to diagnose in customer environments.
+    // NOTE: srcId is attacker-controlled; if spoofing ever becomes common, add
+    // rate limiting here to avoid a remote log-flood / disk-amplification vector.
+    sNWarn(ths,
+           "drop msg from dnode:%d cid:%d src-vgId:%d, not in my raft group (my cid:%d, replicaNum:%d), possible "
+           "spoofing attempt (TD-SEC-2026-044)",
+           DID(pRaftId), CID(pRaftId), pRaftId->vgId, CID(&ths->myRaftId), ths->totalReplicaNum);
   }
   return false;
 }

@@ -18,6 +18,14 @@
 #define _DEFAULT_SOURCE
 #include "mndDnode.h"
 #include <stdio.h>
+
+#if defined(TD_ENTERPRISE) && defined(TD_HAS_TAOSK)
+#if defined(WINDOWS)
+#include <WS2tcpip.h>
+#else
+#include <netdb.h>
+#endif
+#endif
 #include "audit.h"
 #include "mndBnode.h"
 #include "mndCluster.h"
@@ -2496,6 +2504,204 @@ _error:
   return fqdns;
 }
 
+#if defined(TD_ENTERPRISE) && defined(TD_HAS_TAOSK)
+#define MND_KEY_SYNC_ADDR_MAX       8
+#define MND_KEY_SYNC_DNS_TTL_MS     60000
+#define MND_KEY_SYNC_DNS_RETRY_MS   5000
+#define MND_KEY_SYNC_DNS_MIN_GAP_MS 1000
+#define MND_KEY_SYNC_DNS_CACHE_MAX  64
+
+typedef struct {
+  int32_t dnodeId;
+  char    fqdn[TSDB_FQDN_LEN];
+  int64_t expireAtMs;
+  int32_t num;
+  SIpAddr addrs[MND_KEY_SYNC_ADDR_MAX];
+} SMndKeySyncDnsEntry;
+
+// Resolution cache for the key-sync source check below. mndProcessKeySyncReq runs only on the single
+// mnode write worker (mmHandle.c enqueues TDMT_MND_KEY_SYNC on the write queue), so the cache needs no
+// lock. A forged frame can only ask about dnodes that are already registered in SDB and each
+// (dnodeId, fqdn) is resolved at most once per TTL, so a flood cannot turn into an unbounded number of
+// blocking DNS lookups on the management thread. If the table is full of live entries, at most one
+// more lookup per MND_KEY_SYNC_DNS_MIN_GAP_MS is allowed and the rest fail closed.
+static SMndKeySyncDnsEntry gMndKeySyncDnsCache[MND_KEY_SYNC_DNS_CACHE_MAX];
+static int32_t              gMndKeySyncDnsNext = 0;
+static int64_t              gMndKeySyncDnsLastOverflowMs = 0;
+
+// Resolve a host to *all* of its addresses (A + AAAA). taosGetIpFromFqdn() keeps only the first
+// getaddrinfo result, which would authorize one address per host and misjudge dual-stack, multi-A
+// record and multi-NIC peers. IPv4-mapped IPv6 results are normalized to IPv4 exactly like
+// uvGetSockInfo() normalizes the connection source (transSvr.c).
+static int32_t mndKeySyncResolveFqdnAddrs(const char *fqdn, SIpAddr *pAddrs, int32_t maxAddrs, int32_t *pNum) {
+  *pNum = 0;
+  if (fqdn == NULL || fqdn[0] == '\0' || pAddrs == NULL || maxAddrs <= 0) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+#if defined(WINDOWS)
+  WSADATA wsaData;
+  if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
+    return TSDB_CODE_RPC_FQDN_ERROR;
+  }
+#endif
+
+  struct addrinfo hints = {0};
+  hints.ai_family = AF_UNSPEC;  // A + AAAA: the peer may connect from either family
+  hints.ai_socktype = SOCK_STREAM;
+
+  struct addrinfo *pRes = NULL;
+  int32_t          rc = getaddrinfo(fqdn, NULL, &hints, &pRes);
+  if (rc != 0 || pRes == NULL) {
+#if defined(WINDOWS)
+    WSACleanup();
+#endif
+    return TSDB_CODE_RPC_FQDN_ERROR;
+  }
+
+  int32_t num = 0;
+  for (struct addrinfo *p = pRes; p != NULL && num < maxAddrs; p = p->ai_next) {
+    SIpAddr addr = {0};
+    if (p->ai_addr == NULL) continue;
+    if (p->ai_family == AF_INET) {
+      struct sockaddr_in *p4 = (struct sockaddr_in *)p->ai_addr;
+      if (inet_ntop(AF_INET, &p4->sin_addr, addr.ipv4, sizeof(addr.ipv4)) == NULL) continue;
+      addr.type = 0;
+    } else if (p->ai_family == AF_INET6) {
+      struct sockaddr_in6 *p6 = (struct sockaddr_in6 *)p->ai_addr;
+      if (IN6_IS_ADDR_V4MAPPED(&p6->sin6_addr)) {
+        struct in_addr v4 = {0};
+        memcpy(&v4, ((const uint8_t *)&p6->sin6_addr) + 12, sizeof(v4));
+        if (inet_ntop(AF_INET, &v4, addr.ipv4, sizeof(addr.ipv4)) == NULL) continue;
+        addr.type = 0;
+      } else {
+        if (inet_ntop(AF_INET6, &p6->sin6_addr, addr.ipv6, sizeof(addr.ipv6)) == NULL) continue;
+        addr.type = 1;
+      }
+    } else {
+      continue;
+    }
+
+    bool dup = false;
+    for (int32_t i = 0; i < num; ++i) {
+      if (taosIpAddrIsEqual(&pAddrs[i], &addr)) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) pAddrs[num++] = addr;
+  }
+
+  freeaddrinfo(pRes);
+#if defined(WINDOWS)
+  WSACleanup();
+#endif
+
+  *pNum = num;
+  return (num > 0) ? 0 : TSDB_CODE_RPC_FQDN_ERROR;
+}
+
+static int32_t mndKeySyncResolveDnodeAddrs(int32_t dnodeId, const char *fqdn, SIpAddr *pAddrs, int32_t *pNum) {
+  int64_t              now = taosGetTimestampMs();
+  SMndKeySyncDnsEntry *pSlot = NULL;
+  SMndKeySyncDnsEntry *pFree = NULL;
+
+  for (int32_t i = 0; i < MND_KEY_SYNC_DNS_CACHE_MAX; ++i) {
+    SMndKeySyncDnsEntry *p = &gMndKeySyncDnsCache[i];
+    if (p->dnodeId != 0 && p->dnodeId == dnodeId) {  // re-resolve in place when the fqdn changed
+      pSlot = p;
+      break;
+    }
+    if (pFree == NULL && (p->dnodeId == 0 || p->expireAtMs <= now)) {
+      pFree = p;
+    }
+  }
+
+  if (pSlot != NULL && pSlot->expireAtMs > now && strcmp(pSlot->fqdn, fqdn) == 0) {
+    *pNum = pSlot->num;
+    memcpy(pAddrs, pSlot->addrs, sizeof(SIpAddr) * pSlot->num);
+    return (pSlot->num > 0) ? 0 : TSDB_CODE_RPC_FQDN_ERROR;
+  }
+
+  if (pSlot == NULL) {
+    if (pFree != NULL) {
+      pSlot = pFree;
+    } else {
+      if (now - gMndKeySyncDnsLastOverflowMs < MND_KEY_SYNC_DNS_MIN_GAP_MS) {
+        *pNum = 0;
+        return TSDB_CODE_RPC_FQDN_ERROR;  // flood against an oversized dnode set: fail closed, do not resolve
+      }
+      gMndKeySyncDnsLastOverflowMs = now;
+      pSlot = &gMndKeySyncDnsCache[gMndKeySyncDnsNext++ % MND_KEY_SYNC_DNS_CACHE_MAX];
+    }
+  }
+
+  int32_t num = 0;
+  int32_t code = mndKeySyncResolveFqdnAddrs(fqdn, pSlot->addrs, MND_KEY_SYNC_ADDR_MAX, &num);
+  pSlot->dnodeId = dnodeId;
+  tstrncpy(pSlot->fqdn, fqdn, sizeof(pSlot->fqdn));
+  pSlot->num = (code == 0) ? num : 0;
+  pSlot->expireAtMs = now + ((code == 0) ? MND_KEY_SYNC_DNS_TTL_MS : MND_KEY_SYNC_DNS_RETRY_MS);
+  memcpy(pAddrs, pSlot->addrs, sizeof(SIpAddr) * pSlot->num);
+  *pNum = pSlot->num;
+  return code;
+}
+
+// [SECURITY] Authenticate the key-sync requester before any master key is built into a response.
+//
+// SKeySyncReq only carries a *claimed* dnodeId: the RPC transport never verifies a password and does
+// not require a CONNECT handshake for non-CONNECT message types, and mndProcessRpcMsg consults tokens
+// only for isToken connections (mndMain.c). Any peer able to reach port 6030 can therefore forge this
+// frame, and taosBuildKeySyncRsp() hands out tsSvrKey/tsDbKey/tsCfgKey/tsMetaKey/tsDataKey to whoever
+// merely claims a different fingerprint/keyVersion. Anchor the frame to the network location of the
+// dnode it claims to be: the dnodeId must exist in SDB and the connection source address must be one
+// of the addresses the registered fqdn resolves to (A + AAAA, cache above), exactly like the user ip
+// white list build does.
+static int32_t mndCheckKeySyncSource(SMnode *pMnode, const SRpcMsg *pReq, const SKeySyncReq *pReqBody) {
+  SDnodeObj *pDnode = mndAcquireDnode(pMnode, pReqBody->dnodeId);
+  if (pDnode == NULL) {
+    // Same code as a source mismatch: do not tell an unauthenticated peer whether the claimed dnode
+    // exists. The real reason goes to the server log only.
+    mError("key sync req from %s:%u rejected, claimed dnode:%d is not registered, reason:%s",
+           IP_ADDR_STR(&pReq->info.conn.cliAddr), pReq->info.conn.cliAddr.port, pReqBody->dnodeId, tstrerror(terrno));
+    // mndProcessRpcMsg() returns through TAOS_RETURN(code) (mndMain.c), which sets terrno to the
+    // handler return code before mmProcessRpcMsg() applies `if (code != 0 && terrno != 0) code =
+    // terrno;`, so on the current dispatch chain the wire code is the handler return code and the two
+    // rejections are already indistinguishable. Keep the explicit pin as defense in depth: the wire
+    // code then stays the unified rejection code even if the dispatch chain stops reusing the handler
+    // code as terrno. mndAcquireDnode() leaves MND_DNODE_NOT_EXIST (or its creating/dropping variant)
+    // in terrno here; it reaches the log above, not the peer.
+    terrno = TSDB_CODE_MND_AUTH_FAILURE;
+    return TSDB_CODE_MND_AUTH_FAILURE;
+  }
+
+  int32_t dnodeId = pDnode->id;
+  char    fqdn[TSDB_FQDN_LEN] = {0};
+  tstrncpy(fqdn, pDnode->fqdn, sizeof(fqdn));
+  mndReleaseDnode(pMnode, pDnode);
+
+  SIpAddr addrs[MND_KEY_SYNC_ADDR_MAX] = {0};
+  int32_t num = 0;
+  int32_t code = mndKeySyncResolveDnodeAddrs(dnodeId, fqdn, addrs, &num);
+  if (code == 0) {
+    for (int32_t i = 0; i < num; ++i) {
+      if (taosIpAddrIsEqual(&addrs[i], (SIpAddr *)&pReq->info.conn.cliAddr)) {
+        return 0;
+      }
+    }
+  }
+
+  mError("key sync req from %s:%u rejected, source is not an address of registered dnode:%d fqdn:%s, reason:%s",
+         IP_ADDR_STR(&pReq->info.conn.cliAddr), pReq->info.conn.cliAddr.port, dnodeId, fqdn,
+         (code == 0) ? tstrerror(TSDB_CODE_MND_AUTH_FAILURE) : tstrerror(code));
+  // Same defense-in-depth pin as the not-registered branch. TAOS_RETURN(code) in mndProcessRpcMsg()
+  // already sets terrno to this handler code, so the wire code is unified with or without the pin;
+  // the pin keeps that property if the dispatch chain ever stops overwriting terrno with the code.
+  terrno = TSDB_CODE_MND_AUTH_FAILURE;
+  return TSDB_CODE_MND_AUTH_FAILURE;
+}
+#endif
+
 static int32_t mndProcessKeySyncReq(SRpcMsg *pReq) {
   SMnode     *pMnode = pReq->info.node;
   SKeySyncReq req = {0};
@@ -2511,6 +2717,11 @@ static int32_t mndProcessKeySyncReq(SRpcMsg *pReq) {
   mInfo("received key sync req from dnode:%d, keyVersion:%d", req.dnodeId, req.keyVersion);
 
 #if defined(TD_ENTERPRISE) && defined(TD_HAS_TAOSK)
+  code = mndCheckKeySyncSource(pMnode, pReq, &req);
+  if (code != 0) {
+    goto _OVER;
+  }
+
   // Kept for dnodes of older versions; current dnodes sync keys directly with the authority dnode.
   code = taosBuildKeySyncRsp(&req, &rsp);
   if (code != 0) {

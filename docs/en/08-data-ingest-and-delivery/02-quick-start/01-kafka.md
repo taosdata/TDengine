@@ -10,7 +10,7 @@ import KafkaTargetPreparation from '../_partials/_kafka-target-preparation.mdx';
 import KafkaFirstMessage from '../_partials/_kafka-first-message.mdx';
 import KafkaSecondMessage from '../_partials/_kafka-second-message.mdx';
 
-# Write your first record from Kafka {#从-kafka-写入第一条数据}
+# Write your first record from Kafka {#write-your-first-record-from-kafka}
 
 Kafka ingestion reads messages from specified topics, parses and maps them, and writes them to TDengine. This example uses a dedicated test topic and two temperature messages: first verify the initial write, then confirm continuous consumption. Configure a production task only after both queries return the expected results.
 
@@ -24,7 +24,7 @@ Use a dedicated test topic and a new consumer group to avoid sharing messages wi
 
 :::
 
-## 1. Prerequisites {#前置条件}
+## 1. Prerequisites {#prerequisites}
 
 1. Confirm that taosExplorer is accessible and SQL can be executed on the target cluster.
 2. Prepare a dedicated Kafka topic for this test, such as `taosx_quickstart`, and record the broker addresses and authentication settings. The actual reading host must be able to reach the addresses returned by the brokers; reaching only the initial connection address is not enough. If Kafka is not already available, use the optional test environment setup below.
@@ -36,13 +36,13 @@ If a proxy is needed, first bring taosX-Agent online following [Agent deployment
 
 <!-- autocorrect-disable -->
 
-### 1.1 Prepare a test Kafka environment with Docker (optional) {#用-docker-准备测试-kafka可选}
+### 1.1 Prepare a test Kafka environment with Docker (optional) {#prepare-a-test-kafka-environment-with-docker-optional}
 
 <!-- autocorrect-enable -->
 
 <KafkaTestEnvironment />
 
-## 2. Minimal configuration and startup {#最小配置与启动}
+## 2. Minimal configuration and startup {#minimal-configuration-and-startup}
 
 On the **Data Ingestion** page, click **Create New Task** and configure the following in order:
 
@@ -61,7 +61,7 @@ On the **Data Ingestion** page, click **Create New Task** and configure the foll
 
 <KafkaFirstMessage />
 
-## 3. Configuration that must be explicit in this example {#本例必须明确的配置}
+## 3. Configuration that must be explicit in this example {#configuration-that-must-be-explicit-in-this-example}
 
 This example explicitly selects `Earliest` and uses a new consumer group so that existing group positions do not affect the first read. Kafka addresses, topic, authentication, target database, and mapping must match the actual environment. Do not rely on unchecked advanced-option defaults.
 
@@ -69,7 +69,7 @@ This example explicitly selects `Earliest` and uses a new consumer group so that
 
 Explicit client IDs and consumer group names are saved unchanged; no prefix or task identifier is forcibly appended. When troubleshooting partition assignment, still use the group name actually saved for the task and query it as described in [Consumer group positions and lag](../08-operations/03-logs-and-performance.md#kafka-consumer-group). Client IDs do not determine partition assignment within a group.
 
-## 4. Verification {#验收}
+## 4. Verification {#verification}
 
 Run in the taosExplorer Data Browser or taos CLI:
 
