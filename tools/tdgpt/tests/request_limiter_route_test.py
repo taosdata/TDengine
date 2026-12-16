@@ -467,6 +467,7 @@ _NON_ANALYSIS_POST_ENDPOINTS = {
     "handle_stop_foundation_model_req",
     "handle_upgrade_foundation_runtime_req",
     "handle_recover_runtime_upgrade_req",
+    "handle_cleanup_runtime_snapshots_req",
 }
 
 
