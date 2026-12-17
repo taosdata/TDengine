@@ -8849,15 +8849,32 @@ typedef struct SVctTblSizing {
   int32_t  numOfTagRefs;
 } SVctTblSizing;
 
+// Decode one length-prefixed wire string and require its payload to end with '\0'.
+// tDecodeCStrAndLen() only validates the length prefix against the message bounds and subtracts
+// one from it; a payload whose last byte is not the terminator would reach strlen() in
+// tVctRefContentPutStr() and read past the message buffer (CWE-125). A zero wire length returns
+// the shared empty string (len == 0, str[0] == '\0') and is accepted.
+static int32_t vctDecodeRefString(SDecoder *pDecoder, char **pStr, uint32_t *pLen) {
+  char    *str = NULL;
+  uint32_t len = 0;
+
+  TAOS_CHECK_RETURN(tDecodeCStrAndLen(pDecoder, &str, &len));
+  if (str[len] != '\0') {
+    TAOS_RETURN(TSDB_CODE_INVALID_MSG);
+  }
+  if (pStr) *pStr = str;
+  if (pLen) *pLen = len;
+  return TSDB_CODE_SUCCESS;
+}
+
 // Consume one wire-format ref (colId + 3 strings), accounting the arena bytes.
 static int32_t vctDecodeRefSizing(SDecoder *pDecoder, uint64_t *pArenaBytes) {
   int16_t  colId = 0;
-  char    *str = NULL;
   uint32_t len = 0;
 
   TAOS_CHECK_RETURN(tDecodeI16(pDecoder, &colId));
   for (int32_t n = 0; n < 3; ++n) {
-    TAOS_CHECK_RETURN(tDecodeCStrAndLen(pDecoder, &str, &len));
+    TAOS_CHECK_RETURN(vctDecodeRefString(pDecoder, NULL, &len));
     *pArenaBytes += (uint64_t)len + 1;
   }
   return TSDB_CODE_SUCCESS;
@@ -8869,11 +8886,11 @@ static int32_t vctDecodeRefEntry(SDecoder *pDecoder, SVctRefContent *pContent, u
   char *str = NULL;
 
   TAOS_CHECK_RETURN(tDecodeI16(pDecoder, &pEntry->colId));
-  TAOS_CHECK_RETURN(tDecodeCStr(pDecoder, &str));
+  TAOS_CHECK_RETURN(vctDecodeRefString(pDecoder, &str, NULL));
   pEntry->dbOff = tVctRefContentPutStr(pContent, pArenaPos, str);
-  TAOS_CHECK_RETURN(tDecodeCStr(pDecoder, &str));
+  TAOS_CHECK_RETURN(vctDecodeRefString(pDecoder, &str, NULL));
   pEntry->tbOff = tVctRefContentPutStr(pContent, pArenaPos, str);
-  TAOS_CHECK_RETURN(tDecodeCStr(pDecoder, &str));
+  TAOS_CHECK_RETURN(vctDecodeRefString(pDecoder, &str, NULL));
   pEntry->colOff = tVctRefContentPutStr(pContent, pArenaPos, str);
   return TSDB_CODE_SUCCESS;
 }
@@ -9005,7 +9022,7 @@ int32_t tDeserializeSVSubTablesRspImpl(SDecoder *pDecoder, SVSubTablesRsp *pRsp)
         TAOS_CHECK_EXIT(tDecodeU64(pDecoder, &uid));
         TAOS_CHECK_EXIT(tDecodeI8(pDecoder, &isTag));
         TAOS_CHECK_EXIT(tDecodeI16(pDecoder, &colId));
-        TAOS_CHECK_EXIT(tDecodeCStrAndLen(pDecoder, &srcName, &len));
+        TAOS_CHECK_EXIT(vctDecodeRefString(pDecoder, &srcName, &len));
         pIdx = (int32_t *)taosHashGet(pUidIdx, &uid, sizeof(uid));
         if (NULL != pIdx) {
           pSizing[*pIdx].arenaBytes += (uint64_t)len + 1;
@@ -9037,7 +9054,7 @@ int32_t tDeserializeSVSubTablesRspImpl(SDecoder *pDecoder, SVSubTablesRsp *pRsp)
         TAOS_CHECK_EXIT(tDecodeU64(pDecoder, &uid));
         TAOS_CHECK_EXIT(tDecodeI8(pDecoder, &isTag));
         TAOS_CHECK_EXIT(tDecodeI16(pDecoder, &colId));
-        TAOS_CHECK_EXIT(tDecodeCStrAndLen(pDecoder, &schemaName, &len));
+        TAOS_CHECK_EXIT(vctDecodeRefString(pDecoder, &schemaName, &len));
         pIdx = (int32_t *)taosHashGet(pUidIdx, &uid, sizeof(uid));
         if (NULL != pIdx) {
           pSizing[*pIdx].arenaBytes += (uint64_t)len + 1;
@@ -9146,7 +9163,7 @@ int32_t tDeserializeSVSubTablesRspImpl(SDecoder *pDecoder, SVSubTablesRsp *pRsp)
         TAOS_CHECK_EXIT(tDecodeU64(pDecoder, &uid));
         TAOS_CHECK_EXIT(tDecodeI8(pDecoder, &isTag));
         TAOS_CHECK_EXIT(tDecodeI16(pDecoder, &colId));
-        TAOS_CHECK_EXIT(tDecodeCStrAndLen(pDecoder, &srcName, &len));
+        TAOS_CHECK_EXIT(vctDecodeRefString(pDecoder, &srcName, &len));
         pIdx = (int32_t *)taosHashGet(pUidIdx, &uid, sizeof(uid));
         if (NULL == pIdx) {
           continue;
@@ -9193,7 +9210,7 @@ int32_t tDeserializeSVSubTablesRspImpl(SDecoder *pDecoder, SVSubTablesRsp *pRsp)
       TAOS_CHECK_EXIT(tDecodeU64(pDecoder, &uid));
       TAOS_CHECK_EXIT(tDecodeI8(pDecoder, &isTag));
       TAOS_CHECK_EXIT(tDecodeI16(pDecoder, &colId));
-      TAOS_CHECK_EXIT(tDecodeCStrAndLen(pDecoder, &schemaName, &len));
+      TAOS_CHECK_EXIT(vctDecodeRefString(pDecoder, &schemaName, &len));
       pIdx = (NULL == pUidIdx) ? NULL : (int32_t *)taosHashGet(pUidIdx, &uid, sizeof(uid));
       if (NULL == pIdx) {
         continue;
