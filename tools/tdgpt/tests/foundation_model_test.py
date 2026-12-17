@@ -101,6 +101,88 @@ def no_cli_inflight_apply():
 class TestListAllTsfm:
     """Test list_all_tsfm endpoint."""
 
+    @pytest.mark.parametrize("failure", [
+        Mock(returncode=1, stderr="unsupported resource release manifest"),
+        Mock(returncode=1, stderr="resource release manifest unavailable"),
+        subprocess.TimeoutExpired("resource check", 20),
+        Mock(returncode=0, stdout="not JSON"),
+        Mock(returncode=0, stdout='{"resources": null}'),
+    ], ids=["schema", "offline", "timeout", "invalid-json", "invalid-shape"])
+    def test_default_catalog_failure_keeps_installed_models_manageable(self, failure):
+        request = Mock(args={}, remote_addr="127.0.0.1")
+        inventory = {
+            "runtime": {"runtime_id": "tsfm-runtime-1.0.0", "python_version": "3.12.12"},
+            "models": [
+                {"name": "moirai", "install_status": "installed", "service_status": "running",
+                 "model_id": None, "path": "/local", "port": 6064, "pid": 42,
+                 "version": "1.0.0", "deployed_at": "2026-01-01T00:00:00Z"},
+                {"name": "moment", "install_status": "installed", "service_status": "stopped"},
+                {"name": "broken", "install_status": "invalid"},
+                {"name": "absent", "install_status": "missing"},
+            ],
+        }
+        with patch.object(subprocess, "run", side_effect=[
+            failure, Mock(returncode=0, stdout=json.dumps(inventory)),
+        ]) as run:
+            body, code = foundation_model.list_all_tsfm(request)
+
+        assert code == 200 and body["data"]["catalog_available"] is False
+        assert [call.args[0][-4:] for call in run.call_args_list[1:]] == [["resource", "list", "--format", "json"]]
+        assert sum(call.kwargs["timeout"] for call in run.call_args_list) < 60
+        runtime, running, stopped = body["data"]["resources"]
+        assert (runtime["name"], runtime["version"], runtime["state"]) == ("tsfm_runtime", "1.0.0", "installed")
+        assert (running["name"], running["service_status"], running["model_state"]) == ("moirai", "running", "started")
+        assert running["deployed_at"] == "2026-01-01T00:00:00Z"
+        assert not {"path", "pid", "port"}.intersection(running)
+        assert (stopped["name"], stopped["service_status"], stopped["model_state"]) == ("moment", "stopped", "idle")
+        assert running["state"] == stopped["state"] == "installed"
+        assert get_dao().get_model("moirai").model_id == "Salesforce/moirai-moe-1.0-R-small"
+        assert get_dao().get_model("broken") is None
+
+        with patch.object(foundation_util, "live_worker_names", return_value=["moirai"]), \
+             patch.object(foundation_util, "installed_resource_names", return_value=["moment", "moirai"]), \
+             patch.object(foundation_model, "_trigger_model_start_background") as start, \
+             patch.object(foundation_model, "_trigger_model_stop_background") as stop:
+            request.get_json.return_value = {"model_name": "moment"}
+            assert foundation_model.start_foundation_model(request)[1] == 202
+            request.get_json.return_value = {"model_name": "moirai"}
+            assert foundation_model.stop_foundation_model(request)[1] == 202
+            start.assert_called_once()
+            stop.assert_called_once()
+
+    def test_empty_inventory_is_distinct_from_unreadable_inventory(self):
+        request = Mock(args={}, remote_addr="127.0.0.1")
+        failure = Mock(returncode=1, stderr="catalog unavailable")
+        with patch.object(subprocess, "run", side_effect=[
+            failure, Mock(returncode=0, stdout='{"models": []}'), failure, Mock(returncode=0, stdout='{}'),
+            Mock(returncode=0, stdout='{"resources": []}'), Mock(returncode=0, stdout='{"models": []}'),
+        ]):
+            body, code = foundation_model.list_all_tsfm(request)
+            assert code == 200 and body["data"]["resources"] == [] and not body["data"]["catalog_available"]
+            body, code = foundation_model.list_all_tsfm(request)
+            assert code == 500 and "catalog unavailable" in body["message"]
+            body, code = foundation_model.list_all_tsfm(request)
+            assert code == 200 and body["data"] == {"resources": []}
+
+    @pytest.mark.parametrize("args", [{"release": "1.0.0"}, {"resource_base_url": "https://example.org"}])
+    def test_explicit_catalog_failure_stays_visible(self, args):
+        with patch.object(subprocess, "run", return_value=Mock(returncode=1, stderr="bad manifest")) as run:
+            body, code = foundation_model.list_all_tsfm(Mock(args=args, remote_addr="127.0.0.1"))
+        assert code == 500 and "bad manifest" in body["message"]
+        run.assert_called_once()
+
+    def test_concurrent_catalog_discovery_preserves_an_active_operation(self):
+        dao = get_dao()
+        dao.update_model("moirai", model_state="starting", downloaded=True)
+        dao.create_model(FoundationModel(name="moirai", model_id=""), if_absent=True)
+        local = {"models": [{"name": "moirai", "install_status": "installed", "service_status": "stopped"}]}
+        with patch.object(subprocess, "run", side_effect=[
+            Mock(returncode=1, stderr="offline"), Mock(returncode=0, stdout=json.dumps(local)),
+        ]):
+            body, code = foundation_model.list_all_tsfm(Mock(args={}, remote_addr="127.0.0.1"))
+        assert code == 200 and body["data"]["resources"][0]["model_state"] == "starting"
+        assert dao.get_model("moirai").model_state == "starting"
+
     def test_list_all_tsfm_success(self):
         """Test successful model listing from repository."""
         mock_request = Mock()
@@ -287,6 +369,53 @@ class TestListAllTsfm:
         # A model keeps its own value, from its row.
         assert resources["moirai"]["model_state"] == "missing"
 
+    @pytest.mark.parametrize("state", ["outdated", "failed"])
+    @pytest.mark.parametrize("args, runtime, reusable", [
+        ({}, {"runtime_id": "tsfm-runtime-1.0.0", "python_version": "3.12.12"}, True),
+        ({}, None, False),
+        ({}, {}, False),
+        ({"release": "1.0.1"}, {"runtime_id": "tsfm-runtime-1.0.0"}, False),
+        ({"resource_base_url": "https://example.org"}, {"runtime_id": "tsfm-runtime-1.0.0"}, False),
+    ])
+    def test_runtime_reuse_requires_a_valid_local_installation(self, args, runtime, reusable, state):
+        target = {
+            "kind": "runtime", "name": "tsfm_runtime", "version": "1.0.1", "state": state,
+            "digest": "sha256:" + "a" * 64, "size": 273926020,
+        }
+        if state == "failed":
+            target.update(error="download interrupted", bytes_done=120, bytes_total=273926020)
+        catalog = {"release": "1.0.1", "resources": [target]}
+        with patch.object(subprocess, "run", side_effect=[
+            Mock(returncode=0, stdout=json.dumps(catalog)),
+            Mock(returncode=0, stdout=json.dumps({"runtime": runtime, "models": []})),
+        ]) as run:
+            body, code = foundation_model.list_all_tsfm(Mock(args=args, remote_addr="127.0.0.1"))
+
+        assert code == 200 and body["data"]["release"] == "1.0.1"
+        assert run.call_count == 2
+        entry, = body["data"]["resources"]
+        if reusable:
+            assert (entry["state"], entry["model_state"], entry["version"]) == ("installed", "idle", "1.0.0")
+            assert not {"upgrade_available", "available_version", "bytes_done", "bytes_total"}.intersection(entry)
+            assert entry.get("error") == target.get("error")
+            assert entry["digest"] is None and entry["size"] is None
+        else:
+            assert entry == {**target, "model_state": "missing"}
+
+    @pytest.mark.parametrize("state", ["downloading", "verifying", "importing"])
+    def test_installed_runtime_keeps_active_target_progress(self, state):
+        target = {"kind": "runtime", "name": "tsfm_runtime", "state": state, "version": "1.0.1",
+                  "bytes_done": 120, "bytes_total": 300}
+        inventory = {"runtime": {"runtime_id": "tsfm-runtime-1.0.0"}, "models": []}
+        with patch.object(subprocess, "run", side_effect=[
+            Mock(returncode=0, stdout=json.dumps({"resources": [target]})),
+            Mock(returncode=0, stdout=json.dumps(inventory)),
+        ]), patch.object(foundation_model, "_cli_inflight_downloads", return_value=["tsfm_runtime"]):
+            body, code = foundation_model.list_all_tsfm(Mock(args={}, remote_addr="127.0.0.1"))
+
+        assert code == 200
+        assert body["data"]["resources"] == [{**target, "model_state": "downloading"}]
+
     def test_list_all_tsfm_reports_missing_for_an_absent_runtime(self):
         """An uninstalled runtime is missing, like a model that was never downloaded."""
         mock_request = Mock()
@@ -384,8 +513,8 @@ class TestLocalResourceStateMerge:
             },
         }
 
-        with patch.object(foundation_model, "_local_model_state", return_value=local):
-            foundation_model._merge_local_resource_state(resources, 30)
+        inventory = {"models": [{"name": name, **entry} for name, entry in local.items()]}
+        foundation_model._merge_local_resource_state(resources, inventory, default_catalog=True)
 
         assert "service_status" not in resources[0]
         assert "deployed_at" not in resources[0]
@@ -395,10 +524,8 @@ class TestLocalResourceStateMerge:
     def test_merge_keeps_the_repository_state_field(self):
         """Merging adds local facts; it never rewrites the release's own state."""
         resources = [{"kind": "model", "name": "moirai", "state": "outdated"}]
-        local = {"moirai": {"service_status": "running", "install_status": "installed"}}
-
-        with patch.object(foundation_model, "_local_model_state", return_value=local):
-            foundation_model._merge_local_resource_state(resources, 30)
+        inventory = {"models": [{"name": "moirai", "service_status": "running", "install_status": "installed"}]}
+        foundation_model._merge_local_resource_state(resources, inventory, default_catalog=True)
 
         assert resources[0]["state"] == "outdated"
         assert "install_status" not in resources[0]
@@ -413,9 +540,7 @@ class TestRuntimeModelState:
         [
             # Settled, present: nothing is running, and the entry is actionable.
             ("installed", "idle"),
-            # `outdated` is a directory that is not the current release, so
-            # nothing here can be acted on: it is `missing`, which is what lets a
-            # client offer the install.
+            # A validated runtime has already been reconciled in the default listing.
             ("outdated", "missing"),
             ("missing", "missing"),
             # The CLI's task-file phases without a live task file behind them.
@@ -426,7 +551,6 @@ class TestRuntimeModelState:
             ("downloading", "idle"),
             ("verifying", "idle"),
             ("importing", "idle"),
-            # A failed apply leaves nothing usable.
             ("failed", "missing"),
             # Not a value this version knows: read as present, so a client that
             # acts on the entry is not left with an empty action set.

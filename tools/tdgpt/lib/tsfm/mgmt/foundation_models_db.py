@@ -293,18 +293,20 @@ class FoundationModelsDAO:
     # Model CRUD Operations
     # ========================================================================
 
-    def create_model(self, model: FoundationModel) -> bool:
+    def create_model(self, model: FoundationModel, *, if_absent: bool = False) -> bool:
         """Create a new model record.
 
         Args:
             model: FoundationModel instance
+            if_absent: Preserve a row created concurrently by another catalog reader.
 
         Returns:
             True if successful, False otherwise
         """
         def _create(conn, cursor, model: FoundationModel):
-            cursor.execute("""
-                INSERT OR REPLACE INTO models
+            conflict = "IGNORE" if if_absent else "REPLACE"
+            cursor.execute(f"""
+                INSERT OR {conflict} INTO models
                 (name, model_id, package, type, description, size_gb, status,
                     downloaded, running, model_state, discovered_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)

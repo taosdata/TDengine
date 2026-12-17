@@ -1681,6 +1681,27 @@ def copy_pytest_archive(source, destination, max_archive_bytes=64 * 1024 * 1024,
         limit = max(128 * 1024, limit // 2)
 
 
+def preserve_taosd_crash_files(bin_dir, log_dir, started_at):
+    """Keep this job's crash files in the runner log directory."""
+    for source in sorted(bin_dir.glob("taosd_*")):
+        if not re.fullmatch(r"taosd_\d{8}_\d{6}(?:_stack\.log|\.dmp)", source.name):
+            continue
+        try:
+            if is_log_link(source) or not source.is_file() or source.stat().st_mtime < started_at:
+                continue
+            log_dir.mkdir(parents=True, exist_ok=True)
+            saved = log_dir / source.name
+            temporary = saved.with_name(saved.name + ".part")
+            try:
+                shutil.copy2(source, temporary)
+                temporary.replace(saved)
+            finally:
+                temporary.unlink(missing_ok=True)
+            print(f"[windows-ci] taosd crash evidence retained on runner: {saved.resolve()}", flush=True)
+        except OSError as error:
+            print(f"[windows-ci] could not preserve taosd crash evidence {source}: {error}", flush=True)
+
+
 def collect_artifacts(debug_dir, log_dir, artifact_dir):
     artifact_dir.mkdir(parents=True, exist_ok=True)
     for name in ("build.log", "CMakeFiles/CMakeOutput.log", "CMakeFiles/CMakeError.log", "taosd-ctest.stdout.log", "taosd-ctest.stderr.log", "taosd-ctest-health.log", "ctest-parallel.log", "ctest-serial.log", "junit-windows-parallel.xml", "junit-windows-serial.xml"):
@@ -1857,6 +1878,7 @@ def main():
     pytest_result = 1
     pytest_failures = []
     tests_started = False
+    test_started_at = None
     stage = "build"
     failure_message = None
     preserve_tdengine_processes = False
@@ -1869,6 +1891,7 @@ def main():
         else:
             build(arguments.source_dir, arguments.debug_dir, arguments.artifact_dir)
         tests_started = True
+        test_started_at = time.time()
         stage = "packaging"
         packaging_test = arguments.source_dir / "source/taos-internal/packaging/tests/test_windows_mimalloc.py"
         packaging_env = visual_studio_environment()
@@ -1925,6 +1948,10 @@ def main():
                 result = 1
             print(f"[windows-ci] finalization end: {name} ({time.monotonic() - started:.1f}s)", flush=True)
         if tests_started:
+            if result:
+                preserve_taosd_crash_files(
+                    arguments.debug_dir / "build" / "bin", arguments.log_dir / "crash-dumps",
+                    test_started_at)
             print("[windows-ci] finalization start: collect_artifacts", flush=True)
             try:
                 collect_artifacts(arguments.debug_dir, arguments.log_dir, arguments.artifact_dir)
