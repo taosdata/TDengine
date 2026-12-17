@@ -23,6 +23,7 @@ extern "C" {
 #endif
 
 #include "streamMsg.h"
+#include "tlist.h"
 #include "tlog.h"
 #include "executor.h"
 
@@ -160,6 +161,14 @@ typedef enum sinkHandleInitState {
 typedef struct SStreamRunnerGroupedContinuation SStreamRunnerGroupedContinuation;
 typedef struct SStreamRunnerResultState         SStreamRunnerResultState;
 
+typedef struct SStreamRunnerFetchAbort {
+  int64_t streamId;
+  int64_t taskId;
+  int64_t seriousId;
+  int32_t execId;
+  TD_DLIST_NODE(SStreamRunnerFetchAbort);
+} SStreamRunnerFetchAbort;
+
 // Owned by one local calculation. The snode serializes execution and timer wakes until completion.
 typedef struct SStreamResultWait {
   void   *runnerState;
@@ -192,6 +201,8 @@ typedef struct SStreamRunnerTaskExecution {
   bool               outputMemoryValid;
   bool               executorMemoryValid;
   bool               memorySnapshotPublished;
+  bool               fetchAbortPending;  // Guarded by execMgr.lock while the slot is live.
+  SStreamRunnerFetchAbort fetchAbort;
   SStreamResultAdmission            resultAdmission;
 } SStreamRunnerTaskExecution;
 
