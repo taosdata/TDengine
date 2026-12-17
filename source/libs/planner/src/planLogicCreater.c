@@ -8714,11 +8714,12 @@ static int32_t createVirtualTableLogicNode(SLogicPlanContext* pCxt, SSelectStmt*
                                     &pVtableScan->pScanCols));
   bool pruneAlign = pVirtualTable->pAlignCols && inStreamCalcClause(pCxt->pPlanCxt);
   if (!pruneAlign) filterTimeAlignOutputCols(pVirtualTable, &pVtableScan->pScanCols);
-  PLAN_ERR_JRET(addTemporalJoinPrimaryTsToVirtualScan(
-      pCxt, pSelect, pVirtualTable, pVtableScan));
+  // Match the local scan's column order so its slot IDs address the virtual row.
   PLAN_ERR_JRET(collectTemporalJoinTimeColumns(
       pSelect, pVirtualTable->table.tableAlias, COLLECT_COL_TYPE_COL,
       &pVtableScan->pScanCols));
+  PLAN_ERR_JRET(addTemporalJoinPrimaryTsToVirtualScan(
+      pCxt, pSelect, pVirtualTable, pVtableScan));
   PLAN_ERR_JRET(retainTemporalVirtualCandidates(
       pSelect, pVirtualTable, false, &pVtableScan->pScanCols));
 
