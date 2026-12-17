@@ -90,6 +90,40 @@ class TestVTablePlanAggOptimize:
             tdSql.execute(f"drop stable if exists {db}.vtb_null_stb")
         print(f"{test_case} [ passed ]")
 
+    def do_dotted_source_column(self):
+        db = VtableQueryUtil.VTABLE_DB_NAME
+        tdSql.execute(f"use {db}")
+        columns = (("reading", "int"),)
+        direct = {"reading": f"{db}.dot_source.`sensor.temp`"}
+        try:
+            tdSql.execute("create table dot_source (ts timestamp, `sensor.temp` int)")
+            tdSql.execute("insert into dot_source select ts, int_col from vtb_org_tb_0 order by ts limit 2")
+            tdSql.execute(build_vstable_sql(columns, stb="dot_stb"))
+            tdSql.execute(build_vtable_normal_sql("dot_middle", direct, columns))
+            for idx, ref in enumerate((direct, {"reading": f"{db}.dot_middle.reading"})):
+                tdSql.execute(build_vtable_child_sql(
+                    f"dot_child_{idx}", ref, f"{idx}, true, 0, 0, 'dot', 'dot'",
+                    columns, stb="dot_stb"))
+
+            expected = tdSql.getFirstValue("select last(_c0) from dot_source")
+            tdSql.query("select last(_c0) from dot_stb")
+            tdSql.checkRows(1)
+            tdSql.checkData(0, 0, expected)
+
+            tdSql.query("select `sensor.temp` from dot_source order by ts")
+            tdSql.checkRows(2)
+            values = [tdSql.getData(i, 0) for i in range(2)]
+            tdSql.query("select int_tag, reading from dot_stb order by int_tag, ts")
+            tdSql.checkRows(4)
+            for i in range(4):
+                tdSql.checkData(i, 0, i // 2)
+                tdSql.checkData(i, 1, values[i % 2])
+        finally:
+            tdSql.execute("drop stable if exists dot_stb")
+            tdSql.execute("drop table if exists dot_middle")
+            tdSql.execute("drop table if exists dot_source")
+        print("dotted local source column [ passed ]")
+
     def do_partitioned_aggregate_iteration(self):
         db = VtableQueryUtil.VTABLE_DB_NAME
         full_counts = []
@@ -402,6 +436,26 @@ class TestVTablePlanAggOptimize:
             finally:
                 tdSql.execute(f"drop database {target_db}")
         print("LAST dynamic prune precision [ passed ]")
+
+    def test_dotted_source_column(self):
+        """Keep dots in local column names during virtual supertable scans.
+
+        1. Check LAST(_c0) for direct and chained references to a dotted column.
+        2. Compare both children's projected values with the physical source.
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.5.0.0
+
+        Labels: common,ci,virtual
+
+        Jira: None
+
+        History:
+            - 2026-12-15 Joey Sima Added regression for defect 7213055661
+        """
+        self.do_dotted_source_column()
 
     def test_last_dynamic_prune_precision(self):
         """Query: virtual aggregate pruning across timestamp precisions

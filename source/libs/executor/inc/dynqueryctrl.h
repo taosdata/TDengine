@@ -90,7 +90,7 @@ typedef struct {
   char     timeColumn[TSDB_COL_NAME_LEN];
   uint64_t referenceUid;
   int32_t  expectedRversion;
-  int8_t   extRefType;    // 0: internal reference, 1: external reference
+  int8_t   extRefType;    // EVctbSourceType
   char*    tagCondJson;   // heap, owned; external ref series filter (may be NULL)
   int32_t  tagCondLen;
   int32_t  filterCondLen;

@@ -1419,7 +1419,8 @@ static int32_t addInsColumnScanCol(SLogicPlanContext* pCxt, SRealTableNode* pTab
                                    "ins_columns table %s.%s requires at least 10 metadata columns, got %d",
                                    pTable->table.dbName, pTable->table.tableName, pTable->pMeta->tableInfo.numOfColumns);
   }
-  for (int32_t i = 1; i <= 9; i++) {
+  // Older metadata ends at col_type. Include source_type when available.
+  for (int32_t i = 1; i < pTable->pMeta->tableInfo.numOfColumns; i++) {
     PLAN_ERR_RET(nodesListMakeStrictAppend(pCols, createInsColsScanCol(pTable, &pTable->pMeta->schema[i])));
   }
   return TSDB_CODE_SUCCESS;

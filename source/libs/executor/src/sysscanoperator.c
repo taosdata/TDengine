@@ -5350,6 +5350,13 @@ _end:
   return code;
 }
 
+static int8_t sysVctbSourceType(const SColRef* pRef) {
+  if (pRef == NULL || pRef->refSourceName[0] == '\0') {
+    return VCTB_SOURCE_LOCAL;
+  }
+  return pRef->refSchemaName[0] == '\0' ? VCTB_SOURCE_EXTERNAL : VCTB_SOURCE_EXTERNAL_WITH_SCHEMA;
+}
+
 /*
  * Fill one `ins_vc_cols` row for one virtual-table column.
  *
@@ -5413,27 +5420,28 @@ static int32_t sysTableUserColsFillOneVirtualTableCol(const char* dbname, int32_
 
   pColInfoData = taosArrayGet(dataBlock->pDataBlock, 5);
   QUERY_CHECK_NULL(pColInfoData, code, lino, _end, terrno);
-  if (!colRef || !colRef->pColRef[colIdx].hasRef) {
+  const SColRef* pRefEntry = colRef && colRef->pColRef[colIdx].hasRef ? &colRef->pColRef[colIdx] : NULL;
+  const int8_t   sourceType = sysVctbSourceType(pRefEntry);
+  if (!pRefEntry) {
     colDataSetNULL(pColInfoData, numOfRows);
   } else {
-    code = colDataSetVal(pColInfoData, numOfRows, (char*)&colRef->pColRef[colIdx].id, false);
+    code = colDataSetVal(pColInfoData, numOfRows, (const char*)&pRefEntry->id, false);
     QUERY_CHECK_CODE(code, lino, _end);
   }
 
   pColInfoData = taosArrayGet(dataBlock->pDataBlock, 6);
   QUERY_CHECK_NULL(pColInfoData, code, lino, _end, terrno);
-  if (!colRef || !colRef->pColRef[colIdx].hasRef) {
+  if (!pRefEntry) {
     colDataSetNULL(pColInfoData, numOfRows);
   } else {
     char   refColName[TSDB_EXT_SOURCE_NAME_LEN + TSDB_EXT_SOURCE_SCHEMA_LEN + TSDB_DB_NAME_LEN +
                       TSDB_NAME_DELIMITER_LEN * 2 + TSDB_COL_FNAME_LEN + VARSTR_HEADER_SIZE + 1] = {0};
     char   tmpColName[TSDB_EXT_SOURCE_NAME_LEN + TSDB_EXT_SOURCE_SCHEMA_LEN + TSDB_DB_NAME_LEN +
                       TSDB_NAME_DELIMITER_LEN * 2 + TSDB_COL_FNAME_LEN + 1] = {0};
-    const SColRef* pRefEntry = &colRef->pColRef[colIdx];
     TSlice refColNameBuf = {0};
 
     sliceInit(&refColNameBuf, tmpColName, sizeof(tmpColName));
-    if (pRefEntry->refSourceName[0] != '\0') {
+    if (sourceType != VCTB_SOURCE_LOCAL) {
       QUERY_CHECK_CODE(sliceAppend(&refColNameBuf, pRefEntry->refSourceName, strlen(pRefEntry->refSourceName)),
                        lino, _end);
       QUERY_CHECK_CODE(sliceAppend(&refColNameBuf, ".", 1), lino, _end);
@@ -5473,6 +5481,11 @@ static int32_t sysTableUserColsFillOneVirtualTableCol(const char* dbname, int32_
   QUERY_CHECK_NULL(pColInfoData, code, lino, _end, terrno);
   int32_t colType = 0;
   code = colDataSetVal(pColInfoData, numOfRows, (char*)&colType, false);
+  QUERY_CHECK_CODE(code, lino, _end);
+
+  pColInfoData = taosArrayGet(dataBlock->pDataBlock, 10);
+  QUERY_CHECK_NULL(pColInfoData, code, lino, _end, terrno);
+  code = colDataSetVal(pColInfoData, numOfRows, (const char*)&sourceType, false);
   QUERY_CHECK_CODE(code, lino, _end);
 
   *pNumOfRows = numOfRows + 1;
@@ -5538,6 +5551,7 @@ static int32_t sysTableUserColsFillOneVirtualTableTagRef(const char* dbname, int
   code = colDataSetVal(pColInfoData, numOfRows, (char*)&tagId, false);
   QUERY_CHECK_CODE(code, lino, _end);
 
+  const int8_t sourceType = sysVctbSourceType(pTagRef);
   // 6: refColName (format "[source.]db.[schema.]table.col")
   {
     char   refColName[TSDB_EXT_SOURCE_NAME_LEN + TSDB_EXT_SOURCE_SCHEMA_LEN + TSDB_DB_NAME_LEN +
@@ -5546,7 +5560,7 @@ static int32_t sysTableUserColsFillOneVirtualTableTagRef(const char* dbname, int
     TSlice refColNameBuf = {0};
 
     sliceInit(&refColNameBuf, tmpColName, sizeof(tmpColName));
-    if (pTagRef->refSourceName[0] != '\0') {
+    if (sourceType != VCTB_SOURCE_LOCAL) {
       QUERY_CHECK_CODE(sliceAppend(&refColNameBuf, pTagRef->refSourceName, strlen(pTagRef->refSourceName)), lino, _end);
       QUERY_CHECK_CODE(sliceAppend(&refColNameBuf, ".", 1), lino, _end);
     }
@@ -5587,6 +5601,11 @@ static int32_t sysTableUserColsFillOneVirtualTableTagRef(const char* dbname, int
   QUERY_CHECK_NULL(pColInfoData, code, lino, _end, terrno);
   int32_t colType = 1;
   code = colDataSetVal(pColInfoData, numOfRows, (char*)&colType, false);
+  QUERY_CHECK_CODE(code, lino, _end);
+
+  pColInfoData = taosArrayGet(dataBlock->pDataBlock, 10);
+  QUERY_CHECK_NULL(pColInfoData, code, lino, _end, terrno);
+  code = colDataSetVal(pColInfoData, numOfRows, (const char*)&sourceType, false);
   QUERY_CHECK_CODE(code, lino, _end);
 
   *pNumOfRows = numOfRows + 1;
