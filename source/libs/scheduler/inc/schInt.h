@@ -761,6 +761,8 @@ void     schPromoteParentForSubJobs(SSchJob *pParent);
 void     schEnterFetchPhase(SSchJob *pJob);
 void     schDrainInlineFlowTasks(SSchJob *pJob);
 int32_t  schSetTaskCandidateAddrs(SSchJob *pJob, SSchTask *pTask);
+// randFp must be non-NULL; per-call injection avoids replacing the process RNG.
+int32_t  schSetTaskCandidateAddrsImpl(SSchJob *pJob, SSchTask *pTask, uint32_t (*randFp)(void));
 int32_t  schAsyncLaunchFlowTask(SSchJob *pJob, const SSchFlowTask *pEntry);
 int32_t  schLaunchFetchTask(SSchJob *pJob);
 int32_t  schProcessOnTaskFailure(SSchJob *pJob, SSchTask *pTask, int32_t errCode);
