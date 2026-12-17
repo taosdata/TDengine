@@ -1799,6 +1799,18 @@ _return:
   return code;
 }
 
+/* substr(), substring_index() and mask_partial() take their position, length and
+   count arguments as BIGINT. Clamp such a value to the byte length of the string it
+   applies to before any 32-bit arithmetic: anything past the string already means
+   "out of range", so mapping it onto the first value that is out of range keeps the
+   documented result without letting 2^32 + N wrap into a valid count. */
+static int32_t clampToStrLen(int64_t value, int32_t strLen) {
+  int64_t limit = (int64_t)strLen + 1;
+  if (value > limit) return (int32_t)limit;
+  if (value < -limit) return (int32_t)-limit;
+  return (int32_t)value;
+}
+
 static int32_t findPosBytes(char *orgStr, char *delimStr, int32_t orgLen,
                             int32_t delimLen, int32_t charNums, bool isNchar,
                             void *charsetCxt) {
@@ -1876,16 +1888,16 @@ int32_t substrFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOu
       continue;
     }
 
-    int32_t subPos = 0;
-    int32_t subLen = INT16_MAX;
-    GET_TYPED_DATA(subPos, int32_t, GET_PARAM_TYPE(&pInput[1]), colDataGetData(pInputData[1], colIdx[1]),
+    int64_t subPos64 = 0;
+    int64_t subLen64 = INT16_MAX;
+    GET_TYPED_DATA(subPos64, int64_t, GET_PARAM_TYPE(&pInput[1]), colDataGetData(pInputData[1], colIdx[1]),
                    typeGetTypeModFromColInfo(&pInput[1].columnData->info));
     if (inputNum == 3) {
-      GET_TYPED_DATA(subLen, int32_t, GET_PARAM_TYPE(&pInput[2]), colDataGetData(pInputData[2], colIdx[2]),
+      GET_TYPED_DATA(subLen64, int64_t, GET_PARAM_TYPE(&pInput[2]), colDataGetData(pInputData[2], colIdx[2]),
                      typeGetTypeModFromColInfo(&pInput[2].columnData->info));
     }
 
-    if (subPos == 0 || subLen < 1) {
+    if (subPos64 == 0 || subLen64 < 1) {
       int32_t outputType = GET_PARAM_TYPE(pOutput);
       if (IS_STR_DATA_BLOB(outputType)) {
         *(BlobDataLenT *)(outputBuf) = 0;
@@ -1909,6 +1921,9 @@ int32_t substrFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOu
       len = varDataLen(input);
       dataStart = varDataVal(input);
     }
+
+    int32_t subPos = clampToStrLen(subPos64, len);
+    int32_t subLen = clampToStrLen(subLen64, len);
 
     int32_t startPosBytes;
     int32_t endPosBytes = len;
@@ -3665,12 +3680,12 @@ int32_t maskPartialFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam
   SColumnInfoData *pOutputData = pOutput[0].columnData;
   SColumnInfoData *pInputData[2];
 
-  int32_t initialLen = 0;
-  int32_t finalLen = 0;
+  int64_t initialLen = 0;
+  int64_t finalLen = 0;
 
-  GET_TYPED_DATA(initialLen, int32_t, GET_PARAM_TYPE(&pInput[1]), colDataGetData(pInput[1].columnData, 0),
+  GET_TYPED_DATA(initialLen, int64_t, GET_PARAM_TYPE(&pInput[1]), colDataGetData(pInput[1].columnData, 0),
                  typeGetTypeModFromColInfo(&pInput[1].columnData->info));
-  GET_TYPED_DATA(finalLen, int32_t, GET_PARAM_TYPE(&pInput[2]), colDataGetData(pInput[2].columnData, 0),
+  GET_TYPED_DATA(finalLen, int64_t, GET_PARAM_TYPE(&pInput[2]), colDataGetData(pInput[2].columnData, 0),
                  typeGetTypeModFromColInfo(&pInput[2].columnData->info));
   if (initialLen < 0 || finalLen < 0) {
     return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
@@ -3752,8 +3767,10 @@ int32_t maskPartialFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam
       SCL_ERR_JRET(TSDB_CODE_QRY_NOT_ENOUGH_BUFFER);
     }
 
-    int32_t prefixEnd = TMIN(initialLen, orgLenChars);
-    int32_t suffixStart = TMAX(prefixEnd, orgLenChars - TMIN(finalLen, orgLenChars));
+    int32_t prefixLen = clampToStrLen(initialLen, orgLenChars);
+    int32_t suffixLen = clampToStrLen(finalLen, orgLenChars);
+    int32_t prefixEnd = TMIN(prefixLen, orgLenChars);
+    int32_t suffixStart = TMAX(prefixEnd, orgLenChars - TMIN(suffixLen, orgLenChars));
     for (int32_t charIndex = 0; charIndex < prefixEnd; ++charIndex) {
       (void)memcpy(output + charIndex * maskLen, fromStr, maskLen);
     }
@@ -4284,15 +4301,18 @@ int32_t substrIdxFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *
 
     int32_t colIdx1 = (pInput[0].numOfRows == 1) ? 0 : k;
     int32_t colIdx2 = (pInput[1].numOfRows == 1) ? 0 : k;
-    int32_t count = 0;
+    int64_t count64 = 0;
     char   *orgStr = varDataVal(colDataGetData(pInputData[0], colIdx1));
     int32_t orgLen = varDataLen(colDataGetData(pInputData[0], colIdx1));
     char   *delimStr = varDataVal(colDataGetData(pInputData[1], colIdx2));
     int32_t delimLen = varDataLen(colDataGetData(pInputData[1], colIdx2));
     bool    needFreeDelim = false;
-    GET_TYPED_DATA(count, int32_t, GET_PARAM_TYPE(&pInput[2]),
+    GET_TYPED_DATA(count64, int64_t, GET_PARAM_TYPE(&pInput[2]),
                    colDataGetData(pInputData[2], (pInput[2].numOfRows == 1) ? 0 : k),
                    typeGetTypeModFromColInfo(&pInputData[2]->info));
+    // A string of orgLen bytes cannot hold more than orgLen separators, so a count past
+    // that is already out of range and can be clamped without changing the result.
+    int32_t count = clampToStrLen(count64, orgLen);
 
     int32_t startPosBytes;
     int32_t endPosBytes;
