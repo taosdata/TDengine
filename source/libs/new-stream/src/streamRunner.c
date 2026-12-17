@@ -748,7 +748,15 @@ static void stRunnerRecycleIdleExecTmr(void* param, void* tmrId) {
         SListNode* listNode = NULL;
         tdListInitIter(pStream->runnerList, &iter, TD_LIST_FORWARD);
         while ((listNode = tdListNext(&iter)) != NULL) {
-          stRunnerTaskRecycleIdleExecs((SStreamRunnerTask*)listNode->data);
+          SStreamRunnerTask* pRunner = (SStreamRunnerTask*)listNode->data;
+          SStreamTask*       pOwner = NULL;
+          void*              taskAddr = NULL;
+          // The stream latch protects the list node. Pin the task through the task map
+          // so undeploy cannot destroy its executor locks during recycling.
+          if (streamAcquireTask(pRunner->task.streamId, pRunner->task.taskId, &pOwner, &taskAddr) == TSDB_CODE_SUCCESS) {
+            if (pOwner == &pRunner->task) stRunnerTaskRecycleIdleExecs(pRunner);
+            streamReleaseTask(taskAddr);
+          }
           if (streamTaskGetMonotonicUs() - startMonoUs >= STREAM_RUNNER_EXEC_RECYCLE_BUDGET_US) break;
         }
         taosWUnLockLatch(&pStream->lock);
