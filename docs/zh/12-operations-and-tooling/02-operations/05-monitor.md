@@ -33,7 +33,7 @@ taosKeeper 的配置文件默认位于 `/etc/taos/taoskeeper.toml`。详细配�
 - TDengine 已安装并正常运行。
 - taosAdapter 已经安装并正常运行。
 - taosKeeper 已经安装并正常运行。
-- Grafana 已安装并正常运行，以下介绍以 Grafna 11.0.0 为例。
+- Grafana 已安装并正常运行，以下介绍以 Grafana 11.0.0 为例。
 
 同时记录以下信息。
 
@@ -67,8 +67,8 @@ TDinsight dashboard 数据来源于 `log` 库（存放监控数据的默认数�
 taosX 是 TDengine 中提供零代码数据接入能力的核心组件，对它的监控也十分重要。taosX 监控与 TDengine 监控类似，都是通过 taosKeeper 将服务搜集的 metrics 写入指定数据库，然后借助 Grafana 面板做可视化和报警。这个功能可监控的对象包括：
 
 1. taosX 进程
-2. 所有运行中的 taosx-agent 进程
-3. 运行在 taosX 端或 taosx-agent 端的各个连接器子进程
+2. 所有运行中的 taosX-Agent 进程
+3. 运行在 taosX 端或 taosX-Agent 端的各个连接器子进程
 4. 运行中的各类数据写入任务
 
 ### 前置条件

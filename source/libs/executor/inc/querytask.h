@@ -121,7 +121,7 @@ struct SExecTaskInfo {
   const SCorrelationRuntimeOps* pCorrelationOps;
   SCorrelationTaskSession*      pCorrelationSession;
   SArray*                       pCorrelationStats;  // SExplainCorrelationStat entries for this task.
-  char                     extErrMsg[512];    // federated query: remote-side error message (empty string = none)
+  char                     extErrMsg[TSDB_EXT_ERR_MSG_LEN];  // federated query: remote-side error message (empty string = none)
   bool                     hasExtPushdownDiag;
   SExtPushdownDiagnostic   extPushdownDiag;
   void *charsetCxt;  // Cached connection converter; not owned by the task.
@@ -137,6 +137,7 @@ int32_t createExecTaskInfo(SSubplan* pPlan, SExecTaskInfo** pTaskInfo, SReadHand
                            int32_t vgId, char* sql, EOPTR_EXEC_MODEL model, SArray** subEndPoints, bool enableExplain);
 int32_t qAppendTaskStopInfo(SExecTaskInfo* pTaskInfo, SExchangeOpStopInfo* pInfo);
 int32_t getTableListInfo(const SExecTaskInfo* pTaskInfo, SArray** pList);
+void resetStreamScanScalarCache(STaskSubJobCtx* ctx, const SReadHandle* handle);
 void destroySubJobCtx(STaskSubJobCtx* pCtx);
 
 #ifdef __cplusplus

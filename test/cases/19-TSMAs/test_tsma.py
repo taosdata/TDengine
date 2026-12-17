@@ -1379,6 +1379,61 @@ class TestTsma:
         """
         self.do_tsma_partial_fast()
 
+    def do_tsma_calendar_intervals(self):
+        db = "tsma_calendar"
+        created_snode = not tdSql.getResult("show snodes")
+        if created_snode:
+            tdSql.execute("create snode on dnode 1")
+        try:
+            self.create_database(tdSql, db)
+            tdSql.execute(f"use {db}")
+            tdSql.execute("create stable meters(ts timestamp, val double) tags(device_id int)")
+            tdSql.execute("create table meter_1 using meters tags(1)")
+            tdSql.execute("insert into meter_1 values ('2025-06-15 12:00:00', 1)")
+            self.create_tsma("agg_day", db, "meters", ["avg(val)"], "1d", check_tsma_calculation=False)
+
+            windows = (
+                ("agg_month", "1n", "2025-06-01", "2025-07-01"),
+                ("agg_year", "1y", "2025-01-01", "2026-01-01"),
+            )
+            for name, interval, _, _ in windows:
+                self.create_tsma(name, db, "meters", ["avg(val)"], interval, check_tsma_calculation=False)
+                tdSql.execute(f"create recursive tsma {name}_rec on agg_day interval({interval})", queryTimes=1)
+
+            # Compare in SQL to avoid client-side DST conversion of timestamps.
+            for name, _, start, end in windows:
+                for tsma in (name, f"{name}_rec"):
+                    sql = (f"select `_twstart` = '{start} 00:00:00', `_twend` = '{end} 00:00:00' "
+                           f"from {tsma}{UsedTsma.TSMA_RES_STB_POSTFIX}")
+                    self.wait_query(sql, 1, wait_query_seconds)
+                    tdSql.checkData(0, 0, True)
+                    tdSql.checkData(0, 1, True)
+            print("TSMA calendar intervals ......................... [ passed ]")
+        finally:
+            tdSql.execute(f"drop database if exists {db}")
+            if created_snode:
+                tdSql.execute("drop snode on dnode 1")
+
+    def test_tsma_calendar_intervals(self):
+        """Calendar intervals for ordinary and recursive TSMAs
+
+        1. Create monthly and yearly TSMAs on a stable and on a daily TSMA.
+        2. Check that each result window starts and ends on calendar boundaries.
+
+        Catalog:
+            - TSMA
+
+        Since: v3.4.3.0
+
+        Labels: common,ci
+
+        Jira: None
+
+        History:
+            - 2026-12-14 Joey Sima Added regression coverage for 7211077615
+        """
+        self.do_tsma_calendar_intervals()
+
     def test_tsma(self):
         """TSMAs basic
 

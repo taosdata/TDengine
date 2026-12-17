@@ -741,8 +741,28 @@ int32_t functionFinalizeWithResultBuf(SqlFunctionCtx* pCtx, SSDataBlock* pBlock,
   return code;
 }
 
+// A constant decimal argument keeps the data path: the executor's constant SMA statistics
+// do not describe decimal sums, so the argument must be materialized per row instead of
+// being answered from a one-row SMA block.
+static bool funcHasDecimalConstParam(const SFunctionNode* pFunc) {
+  if (pFunc == NULL || pFunc->pParameterList == NULL) {
+    return false;
+  }
+  SNode* pParam = NULL;
+  FOREACH(pParam, pFunc->pParameterList) {
+    if (QUERY_NODE_VALUE == nodeType(pParam) &&
+        IS_DECIMAL_TYPE(((const SValueNode*)pParam)->node.resType.type)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 EFuncDataRequired countDataRequired(SFunctionNode* pFunc, STimeWindow* pTimeWindow) {
   if (pFunc != NULL && pFunc->isDistinct) {
+    return FUNC_DATA_REQUIRED_DATA_LOAD;
+  }
+  if (funcHasDecimalConstParam(pFunc)) {
     return FUNC_DATA_REQUIRED_DATA_LOAD;
   }
 
@@ -1252,7 +1272,7 @@ static bool funcNotSupportStringSma(SFunctionNode* pFunc) {
 }
 
 EFuncDataRequired statisDataRequired(SFunctionNode* pFunc, STimeWindow* pTimeWindow) {
-  if (funcNotSupportStringSma(pFunc)) {
+  if (funcNotSupportStringSma(pFunc) || funcHasDecimalConstParam(pFunc)) {
     return FUNC_DATA_REQUIRED_DATA_LOAD;
   }
   return FUNC_DATA_REQUIRED_SMA_LOAD;
@@ -4178,13 +4198,26 @@ int32_t firstLastPartialFinalize(SqlFunctionCtx* pCtx, SSDataBlock* pBlock) {
   SResultRowEntryInfo* pEntryInfo = GET_RES_INFO(pCtx);
   SFirstLastRes*       pRes = GET_ROWCELL_INTERBUF(pEntryInfo);
 
+  int32_t          slotId = pCtx->pExpr->base.resSchema.slotId;
+  SColumnInfoData* pCol = taosArrayGet(pBlock->pDataBlock, slotId);
+  if (NULL == pCol) {
+    return TSDB_CODE_OUT_OF_RANGE;
+  }
+
+  if (pEntryInfo->numOfRes == 0) {
+    colDataSetNULL(pCol, pBlock->info.rows);
+    return setNullSelectivityValue(pCtx, pBlock, pBlock->info.rows);
+  }
+
   int32_t stateCap = pCtx->resDataInfo.interBufSize - (int32_t)sizeof(SFirstLastRes);
   if (pRes->bytes < 0 || pRes->pkBytes < 0 || stateCap < 0 ||
       (int64_t)pRes->bytes + pRes->pkBytes > stateCap) {
     return TSDB_CODE_QRY_INVALID_INPUT;
   }
   int64_t resultBytes64 = (int64_t)sizeof(SFirstLastRes) + pRes->bytes + pRes->pkBytes;
-  if (resultBytes64 <= 0 || resultBytes64 > pCtx->resDataInfo.interBufSize || resultBytes64 > INT32_MAX) {
+  // VarDataLenT is 16-bit; reject states that would be truncated on serialize.
+  if (resultBytes64 <= 0 || resultBytes64 > pCtx->resDataInfo.interBufSize || resultBytes64 > INT32_MAX ||
+      resultBytes64 > UINT16_MAX) {
     return TSDB_CODE_QRY_INVALID_INPUT;
   }
   int32_t resultBytes = (int32_t)resultBytes64;
@@ -4198,24 +4231,12 @@ int32_t firstLastPartialFinalize(SqlFunctionCtx* pCtx, SSDataBlock* pBlock) {
 
   varDataSetLen(res, resultBytes);
 
-  int32_t          slotId = pCtx->pExpr->base.resSchema.slotId;
-  SColumnInfoData* pCol = taosArrayGet(pBlock->pDataBlock, slotId);
-  if (NULL == pCol) {
+  code = colDataSetVal(pCol, pBlock->info.rows, res, false);
+  if (TSDB_CODE_SUCCESS != code) {
     taosMemoryFree(res);
-    return TSDB_CODE_OUT_OF_RANGE;
+    return code;
   }
-
-  if (pEntryInfo->numOfRes == 0) {
-    colDataSetNULL(pCol, pBlock->info.rows);
-    code = setNullSelectivityValue(pCtx, pBlock, pBlock->info.rows);
-  } else {
-    code = colDataSetVal(pCol, pBlock->info.rows, res, false);
-    if (TSDB_CODE_SUCCESS != code) {
-      taosMemoryFree(res);
-      return code;
-    }
-    code = setSelectivityValue(pCtx, pBlock, &pRes->pos, pBlock->info.rows);
-  }
+  code = setSelectivityValue(pCtx, pBlock, &pRes->pos, pBlock->info.rows);
   taosMemoryFree(res);
   return code;
 }
@@ -6108,6 +6129,25 @@ static int32_t fillNextWriteValue(SqlFunctionCtx* pCtx, const char* pData, int32
     return TSDB_CODE_SUCCESS;
   }
   return colDataSetVal(pOutput, pos, pData, false);
+}
+
+int32_t fillForwardSeed(SqlFunctionCtx* ctx, const SDataType* type, const char* data, int64_t ts) {
+  TAOS_CHECK_RETURN(fillforwardFunctionSetup(ctx, ctx->resultInfo));
+  SFillforwardInfo* info = GET_ROWCELL_INTERBUF(ctx->resultInfo);
+  return fillPrevValueSet(&info->value, type, data, ts);
+}
+
+int32_t fillNextResolveSeed(SqlFunctionCtx* ctx, SColumnInfoData* output, const char* data, int64_t ts) {
+  SFillNextInfo* info = GET_ROWCELL_INTERBUF(ctx->resultInfo);
+  for (int32_t k = info->pendingHead; k < taosArrayGetSize(info->pPending); ++k) {
+    SFillNextPending* pending = taosArrayGet(info->pPending, k);
+    bool valid = false;
+    TAOS_CHECK_RETURN(fillSpanContains(&info->span, pending->rowTs, info->span.range.hasSpan ? ts : 0, &valid));
+    if (valid) TAOS_CHECK_RETURN(colDataSetVal(output, pending->pos, data, false));
+  }
+  taosArrayClear(info->pPending);
+  info->pendingHead = 0;
+  return TSDB_CODE_SUCCESS;
 }
 
 // NEXT is a forward-looking fill: a row whose source is NULL is written as a
@@ -11309,13 +11349,13 @@ int32_t groupConstValueFunction(SqlFunctionCtx* pCtx) {
 
   int32_t               valueRowIndex = -1;
   SInputColumnInfoData* pInput = &pCtx->input;
-  SColumnInfoData*      pInputCol = pInput->pData[0];
+  const SColumnInfoData* pInputCol = pCtx->pWindowStateKey != NULL ? pCtx->pWindowStateKey : pInput->pData[0];
   if (pInputCol == NULL) {
     pInfo->isNull = true;
     pInfo->hasResult = true;
     goto _group_value_over;
   }
-  bool                 constGroupKey = false;
+  bool                 constGroupKey = pCtx->pWindowStateKey != NULL;
   if (pInputCol->info.noData && pCtx->pSrcBlock != NULL && pCtx->pExpr != NULL &&
       pCtx->pExpr->base.pParam != NULL &&
       fmGetFuncTypeFromId(pCtx->functionId) == FUNCTION_TYPE_GROUP_KEY &&

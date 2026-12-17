@@ -1190,7 +1190,8 @@ static int32_t stWindowChainGetTimestamp(const SWindowChainLayerState *pLayer, c
 }
 
 static int32_t stWindowChainStateDatumBytes(const SColumnInfoData *pColumn, const char *pData) {
-  return IS_VAR_DATA_TYPE(pColumn->info.type) ? varDataTLen(pData) : pColumn->info.bytes;
+  return IS_VAR_DATA_TYPE(pColumn->info.type) ? calcStrBytesByType(pColumn->info.type, (char *)pData)
+                                              : pColumn->info.bytes;
 }
 
 static int32_t stWindowChainCountRowMatches(const SArray *pSlots, const SWindowChainRowRef *pRow, bool *pMatches) {

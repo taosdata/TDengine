@@ -18,8 +18,6 @@ TDengine 工业数据平台包括时序数据库组件与工业数据管理组�
 - **TDengine Cloud** 是全托管的物联网与工业大数据云服务平台，尤其适合中小规模用户。更多信息参见 [TDengine Cloud](https://cloud.taosdata.com)。
 - **TDengine IDMP** 是 AI 原生的工业数据管理平台，与 TSDB 组合交付可视化、事件管理、根因分析与 AI 洞察等能力。更多信息参见 [TDengine IDMP](https://www.taosdata.com/idmp) 与 [文档入口](../19-tdengine-idmp/index.md)。
 
-2019 年 7 月，涛思数据将 TDengine 单机版开源；随后于 2020 年 8 月与 2022 年 8 月，分别将集群版与云原生版开源。开源后，TDengine 迅速获得全球开发者关注，多次位居 GitHub 全球趋势排行榜首位。
-
 ## 主要功能与特性
 
 TDengine 既不依赖任何第三方软件，也不是对既有开源数据库或流式计算产品的简单优化或封装，而是基于涛思数据团队对传统关系型数据库、NoSQL 数据库、流式计算引擎、消息队列等软件的深入吸收与自主创新。它具备时序数据汇聚、存储、分析与分发能力，并拥有独特的技术优势。

@@ -1,0 +1,10 @@
+In an isolated test environment, have an authorized TDengine TSDB administrator run the following SQL in the taosExplorer **Data Browser** or taos CLI. If the database name exists, use a new name and update subsequent topics and queries consistently. Do not overwrite business databases.
+
+```sql
+CREATE DATABASE taosx_out_demo PRECISION 'ms' WAL_RETENTION_PERIOD 86400;
+CREATE STABLE taosx_out_demo.meters (ts TIMESTAMP, value DOUBLE)
+TAGS (site VARCHAR(16));
+CREATE TABLE taosx_out_demo.meter_1 USING taosx_out_demo.meters TAGS ('lab');
+```
+
+Create source objects and topics first, then prepare consumers for the selected method. Write test data after consumers are ready. Verify historical reads of existing data separately from continuous reads after subscription. Topic creation alone does not establish successful data transfer.

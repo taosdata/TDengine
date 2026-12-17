@@ -47,6 +47,7 @@ class TestXnodeLifecycle:
         Since: v3.4.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -87,6 +88,7 @@ class TestXnodeLifecycle:
         Since: v3.4.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -114,6 +116,7 @@ class TestXnodeLifecycle:
         Since: v3.4.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -151,6 +154,7 @@ class TestXnodeLifecycle:
         Since: v3.4.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -184,6 +188,7 @@ class TestXnodeLifecycle:
         Since: v3.4.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -209,6 +214,7 @@ class TestXnodeLifecycle:
         Since: v3.4.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -242,6 +248,7 @@ class TestXnodeLifecycle:
         Since: v3.4.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -259,6 +266,32 @@ class TestXnodeLifecycle:
             assert "syntax" not in msg and "parse" not in msg
             tdLog.notice(f"Runtime error tolerated: {e}")
 
+    def test_undrain_xnode(self):
+        """测试 UNDRAIN XNode 语法
+
+        1. Undrain non-existent xnode; syntax should be accepted
+
+        Since: v3.4.4.6
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-12-10 Created
+        """
+
+        xnode_id = random.randint(1000, 9999)
+
+        sql = f"UNDRAIN XNODE {xnode_id}"
+        tdLog.info(f"Undraining xnode: {sql}")
+        try:
+            tdSql.execute(sql, queryTimes=1)
+        except Exception as e:
+            msg = str(e).lower()
+            assert "syntax" not in msg and "parse" not in msg
+            tdLog.notice(f"Runtime error tolerated: {e}")
+
     def test_drop_nonexistent_xnode(self):
         """测试删除不存在的 XNode
 
@@ -267,6 +300,7 @@ class TestXnodeLifecycle:
         Since: v3.4.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -295,6 +329,7 @@ class TestXnodeLifecycle:
         Since: v3.4.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -325,6 +360,7 @@ class TestXnodeLifecycle:
         Since: v3.4.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -357,6 +393,7 @@ class TestXnodeLifecycle:
         Since: v3.4.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -375,7 +412,9 @@ class TestXnodeLifecycle:
         except Exception as e:
             msg = str(e).lower()
             assert "syntax" not in msg and "parse" not in msg
-            if "password" in msg or "pass" in msg:
+            if "credential does not match" in msg:
+                tdLog.notice("XNode credential already configured; a different CREATE credential is rejected")
+            elif "password" in msg or "pass" in msg:
                 tdLog.success(f"Weak password correctly rejected: {e}")
             else:
                 tdLog.notice(f"Runtime error: {e}")
@@ -403,6 +442,7 @@ class TestXnodeLifecycle:
         Since: v3.4.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -465,6 +505,7 @@ class TestXnodeLifecycle:
         Since: v3.4.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:

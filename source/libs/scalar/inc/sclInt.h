@@ -35,6 +35,7 @@ typedef struct SOperatorValueType {
   int32_t  peerType;
   STypeMod selfTypeMod;
   STypeMod peerTypeMod;
+  bool     timestampKey;
 } SOperatorValueType;
 
 typedef struct SScalarStreamCtx {
@@ -57,6 +58,7 @@ typedef struct SScalarCtx {
   void*              param;      // additional parameter (meta actually) for acquire value such as tbname/tags values
   SOperatorValueType type;
   SScalarStreamCtx   stream;
+  const SScalarPartitionEval* partitionEval;
   void*              pSubJobCtx;
   bool               isStream;
   sclFetchFromRemote fetchFp;
@@ -175,7 +177,6 @@ typedef struct SScalarCtx {
   } while (0)
 
 int32_t sclConvertValueToSclParam(SValueNode* pValueNode, SScalarParam* out, int8_t* overflow);
-int32_t sclCreateColumnInfoData(SDataType* pType, int32_t numOfRows, SScalarParam* pParam);
 int32_t sclConvertToTsValueNode(int8_t precision, SValueNode* valueNode);
 
 #define GET_PARAM_TYPE(_c)     ((_c)->hashParam.hasHashParam ? (_c)->hashParam.filterValueType : ((_c)->columnData ? (_c)->columnData->info.type : 0))

@@ -1,0 +1,37 @@
+import Link from '@docusaurus/Link';
+
+## 28. MySQL Read Parameters {#mysql-read-parameters}
+
+The following named query keys belong in the MySQL source DSN for `taosx run --from`. There are 16 keys, not standalone CLI options. For seven shared query keys, see [Shared Relational Query Parameters](../09-reference/03-dsn-and-parameters.md#relational-query-options). The table below lists only source-specific options. It excludes shared performance, health, transformation, and target-write parameters. For full operations and initial UI values, see [MySQL](../03-data-ingestion/05-databases/02-mysql.md).
+
+The address structure is `mysql://USER:PASSWORD@host:port/DATABASE`. Explicitly provide username, password, host, port, and source database. Only the first address is used; multiple addresses are not a failover list. Source and target TDengine identities are separate. Shell-quote the entire DSN, and URL-encode reserved characters in SQL, passwords, paths, and time zone plus signs. Shell quoting does not replace URL encoding or keep plaintext credentials out of process arguments.
+
+### 28.1 Connection and Session {#connection-and-session}
+
+| Parameter and type | When unset and units | Required and effective conditions | Usage |
+| --- | --- | --- | --- |
+| <Link id="mysql-source-charset" /> `charset`<br />Character set name string | utf8mb4; initial UI value utf8<br />Units: none | No; MySQL session establishment | Lowercased before passing to the MySQL client. Check against source character sets and business text. The form's eight options are not compatibility evidence for every source version. A connection character set does not replace target field type or encoding verification. |
+| <Link id="mysql-source-pipes-as-concat" /> `pipes_as_concat`<br />Strictly lowercase true or false | Retains client default, which requests appending the corresponding SQL mode<br />Units: none | No; MySQL session establishment | true requests adding PIPES_AS_CONCAT, affecting double-pipe string concatenation semantics. false does not actively add it, but does not remove existing source session modes. Omission does not mean disabled. Empty strings, 0, and 1 are not Boolean forms for this field. Verify MySQL-protocol-compatible products separately. |
+| <Link id="mysql-source-no-engine-substitution" /> `no_engine_substitution`<br />Strictly lowercase true or false | Retains client default, which requests appending the corresponding SQL mode<br />Units: none | No; MySQL session establishment | true requests adding NO_ENGINE_SUBSTITUTION. false does not actively add it, but does not remove existing session modes. Omission does not mean disabled. Do not modify global SQL modes for a read exercise. Confirm exact versions and mode support for compatible sources such as Doris first. |
+
+### 28.2 TLS and Files {#tls-and-files}
+
+| Parameter and type | When unset and units | Required and effective conditions | Usage |
+| --- | --- | --- | --- |
+| <Link id="mysql-source-ssl-mode" /> `ssl_mode`<br />DISABLED, PREFERRED, REQUIRED, VERIFY_CA, or VERIFY_IDENTITY | PREFERRED<br />Units: none | No; source connection establishment | Name is uppercased. PREFERRED permits unencrypted fallback. REQUIRED requires encryption, not strict identity verification. VERIFY_CA checks the certificate trust chain; VERIFY_IDENTITY also checks identity. The UI offers only the first three; the last two are available through direct DSNs, not nonexistent form options. |
+| <Link id="mysql-source-ssl-ca" /> `ssl_ca`<br />CA certificate file path | No file explicitly specified<br />Units: none | According to security policy; ssl_mode VERIFY_CA or VERIFY_IDENTITY | Path belongs to the actual reading host and is read by the runtime identity. Not file contents or general @file interpolation. DISABLED, PREFERRED, and REQUIRED branches do not apply this parameter. Entering a path does not establish strict verification. |
+| <Link id="mysql-source-ssl-client-cert" /> `ssl_client_cert`<br />Client certificate file path | No file explicitly specified<br />Units: none | When the source requires a client certificate; ssl_mode VERIFY_IDENTITY | Prepare a matching certificate and private key according to source authentication requirements, and restrict access on the actual reading host. Other SSL mode branches do not apply this parameter. Uploading or saving a path does not replace TLS handshake verification. |
+| <Link id="mysql-source-ssl-client-key" /> `ssl_client_key`<br />Client private-key file path | No file explicitly specified<br />Units: none | When the source requires a client certificate; ssl_mode VERIFY_IDENTITY | Enter the private-key path matching ssl_client_cert, not private-key contents or a passphrase. The file is on the actual reading host. Do not put private keys in ordinary diagnostic packages or expose complete authenticated DSNs in tickets. |
+
+### 28.3 Queries and Windows {#queries-and-windows}
+
+| Parameter and type | When unset and units | Required and effective conditions | Usage |
+| --- | --- | --- | --- |
+| <Link id="mysql-source-sql" /> `sql`<br />Source MySQL SQL query template | No default<br />Units: none | Yes; sampling and production reads | Executed by the source system. Include at least one paired set of start/end placeholders, such as $&#123;start&#125; and $&#123;end&#125;. One-sided or unbounded templates are unsupported. SQL determines comparison operators; WHERE is not added automatically. Datetime expressions expand to seconds and do not guarantee precise fractional-second boundary reads. URL-encode and shell-quote the complete DSN. Do not add quotation marks around time expressions. |
+| <Link id="mysql-source-live-sync-min-window" /> `live_sync_min_window`<br />Duration from 1s through 24h, inclusive | 10s<br />Units: duration with units; bare integers mean seconds | No; continuous phase after historical reads | Starts the next window when the visible time range exceeds this threshold. 0 and values above 24h are rejected. Not task sleep time and does not rewrite interval. At an explicit end, the final fragment shorter than the minimum window is still handled according to the end condition. |
+
+### 28.4 Entry Point Differences and Verification {#entry-point-differences-and-verification}
+
+Bare integers for shared window durations are parsed as seconds. For specific defaults and conditions, see the shared reference above; do not infer them from prefilled UI values. No source SQL template automatically adds time conditions. Verify TLS, source permissions, data writes, and recovery separately.
+
+MySQL `time_zone` also sets the source connection session time zone. Omitting SQL modes retains the client's default request-to-append behavior; it is not an off switch.

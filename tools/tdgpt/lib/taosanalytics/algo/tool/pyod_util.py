@@ -17,13 +17,12 @@
 
 import numpy as np
 
+from lib.util import to_float, to_int
+
 
 def validate_contamination(value):
     """Validate and return the contamination parameter."""
-    try:
-        contamination = float(value)
-    except (ValueError, TypeError):
-        raise ValueError(f"contamination must be a number, got: {value!r}")
+    contamination = to_float(value, "contamination")
     if contamination <= 0 or contamination > 0.5:
         raise ValueError("contamination value out of range, valid range (0, 0.5]")
     return contamination
@@ -31,10 +30,7 @@ def validate_contamination(value):
 
 def validate_positive_int(value, name):
     """Parse value as a positive integer, raising ValueError with a clear message on failure."""
-    try:
-        result = int(value)
-    except (ValueError, TypeError):
-        raise ValueError(f"{name} must be an integer, got: {value!r}")
+    result = to_int(value, name, "a positive integer")
     if result <= 0:
         raise ValueError(f"{name} should be greater than 0")
     return result
@@ -42,10 +38,7 @@ def validate_positive_int(value, name):
 
 def validate_int_min(value, name, minimum):
     """Parse value as an integer >= minimum."""
-    try:
-        result = int(value)
-    except (ValueError, TypeError):
-        raise ValueError(f"{name} must be an integer, got: {value!r}")
+    result = to_int(value, name, f"an integer >= {minimum}")
     if result < minimum:
         raise ValueError(f"{name} should be >= {minimum}")
     return result
@@ -53,10 +46,7 @@ def validate_int_min(value, name, minimum):
 
 def validate_nonneg_int(value, name):
     """Parse value as a non-negative integer, raising ValueError with a clear message on failure."""
-    try:
-        result = int(value)
-    except (ValueError, TypeError):
-        raise ValueError(f"{name} must be an integer, got: {value!r}")
+    result = to_int(value, name, "a non-negative integer")
     if result < 0:
         raise ValueError(f"{name} must be >= 0")
     return result
@@ -64,10 +54,7 @@ def validate_nonneg_int(value, name):
 
 def validate_positive_float(value, name):
     """Parse value as a positive float, raising ValueError with a clear message on failure."""
-    try:
-        result = float(value)
-    except (ValueError, TypeError):
-        raise ValueError(f"{name} must be a number, got: {value!r}")
+    result = to_float(value, name)
     if result <= 0:
         raise ValueError(f"{name} should be greater than 0")
     return result

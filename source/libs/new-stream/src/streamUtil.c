@@ -26,6 +26,7 @@
 #include "tdatablock.h"
 #include "tglobal.h"
 #include "tmd5.h"
+#include "tobjpool.h"
 #include "tstrbuild.h"
 #include "ttime.h"
 #include "tworker.h"
@@ -325,6 +326,27 @@ _end:
   return code;
 }
 
+// The heartbeat walks stream-owned task lists under pStream->lock, which keeps the list nodes
+// alive, but an undeploy runs on another thread without that lock and may free the task internals
+// (recalc tracker, stats, mgmt requests) before the next heartbeat removes the node. Pin the task
+// through the task map: an undeploy that removes the map entry first makes this fail (the caller
+// skips the task), while an undeploy that already force-locked entryLock waits for the last reader,
+// so streamReleaseTask() completes it only after the snapshot is no longer using the task.
+static void* stmHbPinTask(SStreamTask* pTask) {
+  if (gStreamMgmt.taskMap == NULL) return NULL;
+
+  SStreamTask* pOwner = NULL;
+  void*        taskAddr = NULL;
+  if (streamAcquireTask(pTask->streamId, pTask->taskId, &pOwner, &taskAddr) != TSDB_CODE_SUCCESS) {
+    return NULL;
+  }
+  if (pOwner != pTask) {
+    streamReleaseTask(taskAddr);
+    return NULL;
+  }
+  return taskAddr;
+}
+
 int32_t stmHbAddStreamStatus(SStreamHbMsg* pMsg, SStreamInfo* pStream, int64_t streamId, bool reportPeriod,
                              int32_t* pollError) {
   int32_t      code = TSDB_CODE_SUCCESS;
@@ -364,11 +386,19 @@ int32_t stmHbAddStreamStatus(SStreamHbMsg* pMsg, SStreamInfo* pStream, int64_t s
       SStreamReaderTask* pReader = (SStreamReaderTask*)listNode->data;
       pTask = (SStreamTask*)pReader;
       if (pReader->snodeOwned && atomic_load_8(&pTask->deployed)) continue;
-      TAOS_CHECK_EXIT(stmPushTaskStatus(pMsg, &pReader->task, pReader->pStats));
+
+      void* taskAddr = stmHbPinTask(pTask);
+      if (taskAddr == NULL) {
+        stsDebug("skip reader task status since the task is undeploying, tidx:%d", pTask->taskIdx);
+        continue;
+      }
+      code = stmPushTaskStatus(pMsg, &pReader->task, pReader->pStats);
       //if (pReader->task.pMgmtReq) {
       //  TAOS_CHECK_EXIT(stmAddMgmtReq(streamId, &pMsg->pStreamReq, taosArrayGetSize(pMsg->pStreamStatus) - 1));
       //}
       ST_TASK_DLOG("task status added to hb %s mgmtReq", pReader->task.pMgmtReq ? "with" : "without");
+      streamReleaseTask(taskAddr);
+      TAOS_CHECK_EXIT(code);
     }
 
     stsDebug("%d reader tasks status added to hb", TD_DLIST_NELES(pStream->readerList));
@@ -377,23 +407,35 @@ int32_t stmHbAddStreamStatus(SStreamHbMsg* pMsg, SStreamInfo* pStream, int64_t s
   if (pStream->triggerList && (TD_DLIST_NELES(pStream->triggerList) > 0)) {
     listNode = TD_DLIST_HEAD(pStream->triggerList);
     pTask = (SStreamTask*)listNode->data;
-    if (reportPeriod) {
-      TAOS_CHECK_EXIT(stmAddPeriodReport(streamId, &pMsg->pTriggerStatus, (SStreamTriggerTask*)pTask));
-      pTask->detailStatus = taosArrayGetSize(pMsg->pTriggerStatus) - 1;
-    } else {
+
+    void* taskAddr = stmHbPinTask(pTask);
+    if (taskAddr == NULL) {
       pTask->detailStatus = -1;
-    }
+      stsDebug("skip trigger task status since the task is undeploying, tidx:%d", pTask->taskIdx);
+    } else {
+      if (reportPeriod) {
+        code = stmAddPeriodReport(streamId, &pMsg->pTriggerStatus, (SStreamTriggerTask*)pTask);
+        if (code != TSDB_CODE_SUCCESS) {
+          streamReleaseTask(taskAddr);
+          TAOS_CHECK_EXIT(code);
+        }
+        pTask->detailStatus = taosArrayGetSize(pMsg->pTriggerStatus) - 1;
+      } else {
+        pTask->detailStatus = -1;
+      }
 
-    SStreamTriggerTask* pTrigger = (SStreamTriggerTask*)pTask;
-    code = stmHbAddTaskStatus(streamId, pMsg, pTask, pTrigger->pStats);
-    if (code && reportPeriod) {
-      SSTriggerRuntimeStatus* status = taosArrayPop(pMsg->pTriggerStatus);
-      taosArrayDestroy(status->userRecalcs);
-    }
-    TAOS_CHECK_EXIT(code);
+      SStreamTriggerTask* pTrigger = (SStreamTriggerTask*)pTask;
+      code = stmHbAddTaskStatus(streamId, pMsg, pTask, pTrigger->pStats);
+      if (code && reportPeriod) {
+        SSTriggerRuntimeStatus* status = taosArrayPop(pMsg->pTriggerStatus);
+        taosArrayDestroy(status->userRecalcs);
+      }
+      ST_TASK_DLOG("task status added to hb %s mgmtReq", pTask->pMgmtReq ? "with" : "without");
+      streamReleaseTask(taskAddr);
+      TAOS_CHECK_EXIT(code);
 
-    ST_TASK_DLOG("task status added to hb %s mgmtReq", pTask->pMgmtReq ? "with" : "without");
-    stsDebug("%d trigger tasks status added to hb", 1);
+      stsDebug("%d trigger tasks status added to hb", 1);
+    }
   }
 
   if (pStream->runnerList) {
@@ -403,13 +445,24 @@ int32_t stmHbAddStreamStatus(SStreamHbMsg* pMsg, SStreamInfo* pStream, int64_t s
     while ((listNode = tdListNext(&iter)) != NULL) {
       SStreamRunnerTask* pRunner = (SStreamRunnerTask*)listNode->data;
       pTask = (SStreamTask*)pRunner;
+
+      void* taskAddr = stmHbPinTask(pTask);
+      if (taskAddr == NULL) {
+        stsDebug("skip runner task status since the task is undeploying, tidx:%d", pTask->taskIdx);
+        continue;
+      }
+      code = TSDB_CODE_SUCCESS;
       if (atomic_val_compare_exchange_8(&pRunner->vtableDeployGot, 1, 0)) {
-        TAOS_CHECK_EXIT(stRunnerBuildTaskMgmtReq(pRunner));
-        TAOS_CHECK_EXIT(stmHbAddTaskStatus(streamId, pMsg, pTask, pRunner->pStats));
+        code = stRunnerBuildTaskMgmtReq(pRunner);
+        if (code == TSDB_CODE_SUCCESS) {
+          code = stmHbAddTaskStatus(streamId, pMsg, pTask, pRunner->pStats);
+        }
       } else {
-        TAOS_CHECK_EXIT(stmPushTaskStatus(pMsg, &pRunner->task, pRunner->pStats));
+        code = stmPushTaskStatus(pMsg, &pRunner->task, pRunner->pStats);
       }
       ST_TASK_DLOG("task status added to hb %s mgmtReq", pRunner->task.pMgmtReq ? "with" : "without");
+      streamReleaseTask(taskAddr);
+      TAOS_CHECK_EXIT(code);
     }
 
     stsDebug("%d runner tasks status added to hb", TD_DLIST_NELES(pStream->runnerList));
@@ -766,36 +819,32 @@ _end:
   return code;
 }
 
-static int32_t jsonAddStateArrayField(const char* fieldName, const SArray* pStateCols, const SArray* pStateVals,
-                                      const bool* pDefined, cJSON* obj) {
+static int32_t jsonAddStateArrayField(const char* fieldName, int32_t numKeys, const SArray* pStateCols,
+                                      const SArray* pStateVals, const bool* pDefined, cJSON* obj) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
   cJSON*  arr = NULL;
 
   QUERY_CHECK_NULL(fieldName, code, lino, _end, TSDB_CODE_INVALID_PARA);
-  QUERY_CHECK_NULL(pStateCols, code, lino, _end, TSDB_CODE_INVALID_PARA);
   QUERY_CHECK_NULL(obj, code, lino, _end, TSDB_CODE_INVALID_PARA);
-  QUERY_CHECK_CONDITION(
-      pStateVals == NULL || taosArrayGetSize((SArray*)pStateVals) == taosArrayGetSize((SArray*)pStateCols), code, lino,
-      _end, TSDB_CODE_INVALID_PARA);
+  QUERY_CHECK_CONDITION(pStateVals == NULL || taosArrayGetSize(pStateVals) == numKeys, code, lino, _end,
+                        TSDB_CODE_INVALID_PARA);
 
   arr = cJSON_CreateArray();
   QUERY_CHECK_NULL(arr, code, lino, _end, TSDB_CODE_OUT_OF_MEMORY);
   JSON_CHECK_ADD_ITEM_SAFE(obj, fieldName, arr);
 
-  for (int32_t i = 0; i < taosArrayGetSize((SArray*)pStateCols); ++i) {
-    cJSON*           item = NULL;
-    SColumnInfoData* pCol = *(SColumnInfoData**)taosArrayGet((SArray*)pStateCols, i);
-    QUERY_CHECK_NULL(pCol, code, lino, _end, TSDB_CODE_INVALID_PARA);
-
-    if (pStateVals == NULL) {
-      code = jsonCreateColumnValue(&pCol->info, true, NULL, &item);
-    } else {
-      SValue* pVal = taosArrayGet((SArray*)pStateVals, i);
-      QUERY_CHECK_NULL(pVal, code, lino, _end, TSDB_CODE_INVALID_PARA);
-      bool isNull = (pDefined != NULL) ? !pDefined[i] : (pVal->type == TSDB_DATA_TYPE_NULL);
-      code = jsonCreateColumnValue(&pCol->info, isNull, isNull ? NULL : VALUE_GET_DATUM(pVal, pVal->type), &item);
+  for (int32_t i = 0; i < numKeys; ++i) {
+    cJSON*        item = NULL;
+    const SValue* pVal = pStateVals ? taosArrayGet(pStateVals, i) : NULL;
+    SColumnInfo   info = {.type = pVal ? pVal->type : TSDB_DATA_TYPE_NULL};
+    if (pStateCols != NULL) {
+      const SColumnInfoData* pCol = *(SColumnInfoData**)taosArrayGet(pStateCols, i);
+      QUERY_CHECK_NULL(pCol, code, lino, _end, TSDB_CODE_INVALID_PARA);
+      info = pCol->info;
     }
+    bool isNull = pVal == NULL || (pDefined ? !pDefined[i] : pVal->type == TSDB_DATA_TYPE_NULL);
+    code = jsonCreateColumnValue(&info, isNull, isNull ? NULL : VALUE_GET_DATUM(pVal, pVal->type), &item);
     QUERY_CHECK_CODE(code, lino, _end);
     JSON_CHECK_ADD_ARRAY_ITEM(arr, item);
   }
@@ -818,6 +867,7 @@ int32_t streamBuildMultiStateNotifyContent(ESTriggerEventType eventType, const S
   int32_t lino = 0;
   cJSON*  obj = NULL;
 
+  const int32_t numKeys = taosArrayGetSize(pStateCols ? pStateCols : pFromStates);
   *ppContent = NULL;
 
   obj = cJSON_CreateObject();
@@ -826,15 +876,15 @@ int32_t streamBuildMultiStateNotifyContent(ESTriggerEventType eventType, const S
     if (pFromStates == NULL) {
       code = jsonAddNullField("prevState", obj);
     } else {
-      code = jsonAddStateArrayField("prevState", pStateCols, pFromStates, pFromDefined, obj);
+      code = jsonAddStateArrayField("prevState", numKeys, pStateCols, pFromStates, pFromDefined, obj);
     }
     QUERY_CHECK_CODE(code, lino, _end);
-    code = jsonAddStateArrayField("curState", pStateCols, pToStates, pToDefined, obj);
+    code = jsonAddStateArrayField("curState", numKeys, pStateCols, pToStates, pToDefined, obj);
     QUERY_CHECK_CODE(code, lino, _end);
   } else if (eventType == STRIGGER_EVENT_WINDOW_CLOSE) {
-    code = jsonAddStateArrayField("curState", pStateCols, pFromStates, pFromDefined, obj);
+    code = jsonAddStateArrayField("curState", numKeys, pStateCols, pFromStates, pFromDefined, obj);
     QUERY_CHECK_CODE(code, lino, _end);
-    code = jsonAddStateArrayField("nextState", pStateCols, pToStates, pToDefined, obj);
+    code = jsonAddStateArrayField("nextState", numKeys, pStateCols, pToStates, pToDefined, obj);
     QUERY_CHECK_CODE(code, lino, _end);
   }
 
@@ -2542,9 +2592,11 @@ _end:
 // ---------------------------------------------------------------------------
 // Async notification path - per-stream param queue + worker pool
 //
-// Lock order (always acquire in this order; never hold queueLock while waiting on mapLock):
-//   mapLock  -> queueLock  (worker pop / schedule / unregister)
-//   poolLock is independent; take only while holding queueLock or without other notify locks.
+// Lock order (never hold queueLock while waiting on mapLock; poolLock is innermost):
+//   mapLock   -> queueLock -> poolLock  (reclaim / mapped queue operations)
+//   mapLock   -> poolLock               (queue teardown after queueLock is released)
+//   queueLock -> poolLock               (enqueue / drain / pop)
+// Never acquire mapLock or queueLock while holding poolLock.
 //
 // Architecture:
 //   paramPool         - SObjPool<SStreamNotifyPendingItem> pre-allocated at pool init
@@ -2635,6 +2687,9 @@ static size_t streamNotifyBatchMaxBytes(void) { return (size_t)tsStreamNotifyFra
 
 static int64_t streamNotifyParamPoolMaxBytes(void) { return (int64_t)tsStreamNotifyParamPoolSize * 1024; }
 
+#define STREAM_NOTIFY_PARAM_POOL_INIT_CAP 256
+#define STREAM_NOTIFY_PARAM_POOL_GROW_STEP 256
+
 static int64_t streamNotifyParamPoolMaxCap(const SObjPool* pPool) {
   if (pPool == NULL || pPool->nodeSize <= 0) {
     return 4;
@@ -2658,7 +2713,9 @@ static int32_t streamNotifyListAppendGrow(SObjList* pList, const void* pData) {
       taosThreadMutexUnlock(&pWorkerPool->poolLock);
       return TSDB_CODE_OUT_OF_MEMORY;
     }
-    int64_t newCap = pPool->capacity * 2;
+    // Link a bounded batch so one enqueue cannot initialize a large slot range
+    // while holding the global pool lock. The backing storage stays reserved.
+    int64_t newCap = pPool->capacity + STREAM_NOTIFY_PARAM_POOL_GROW_STEP;
     if (newCap > maxCap) {
       newCap = maxCap;
     }
@@ -2955,12 +3012,49 @@ static int32_t streamNotifyListPushParam(SStreamNotifyWorkerPool* pPool, SStream
   return TSDB_CODE_SUCCESS;
 }
 
+// Caller must have exclusive ownership of pQueue after pendingDestroy is set and
+// refCount reaches zero.
+static void streamNotifyQueueDestroyParams(SStreamNotifyQueue* pQueue) {
+  SObjList* pList = &pQueue->paramList;
+  SObjPool* pPool = pList->pPool;
+  if (pPool == NULL || pList->headIdx == TOBJPOOL_INVALID_IDX) {
+    return;
+  }
+
+  // Tear down item payloads before taking the global pool lock so a large
+  // backlog does not stall unrelated streams. The notify pool reserves its full
+  // backing allocation, so node addresses stay stable while the lock is absent.
+  int64_t idx = pList->headIdx;
+  while (idx != TOBJPOOL_INVALID_IDX) {
+    SObjPoolNode* pNode = TOBJPOOL_GET_NODE(pPool, idx);
+    int64_t       nextIdx = pNode->nextIdx;
+    streamNotifyPendingItemDestroy(TOBJPOOL_NODE_GET_OBJ(pNode));
+    idx = nextIdx;
+  }
+
+  SStreamNotifyWorkerPool* pWorkerPool = &gStreamMgmt.notifyWorkerPool;
+  int32_t                  code = taosThreadMutexLock(&pWorkerPool->poolLock);
+  if (code != TSDB_CODE_SUCCESS) {
+    stError("streamId:%" PRIx64
+            " failed to lock notify param pool during queue teardown, code:%d (%s)",
+            pQueue->streamId, code, tstrerror(code));
+    return;
+  }
+  taosObjListClear(pList);
+  code = taosThreadMutexUnlock(&pWorkerPool->poolLock);
+  if (code != TSDB_CODE_SUCCESS) {
+    stError("streamId:%" PRIx64
+            " failed to unlock notify param pool after queue teardown, code:%d (%s)",
+            pQueue->streamId, code, tstrerror(code));
+  }
+}
+
 static void streamNotifyQueueDestroy(SStreamNotifyQueue* pQ) {
   if (pQ == NULL) {
     return;
   }
 
-  taosObjListClearEx(&pQ->paramList, streamNotifyPendingItemDestroy);
+  streamNotifyQueueDestroyParams(pQ);
 
   if (pQ->pUrls != NULL) {
     for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pQ->pUrls); i++) {
@@ -3883,9 +3977,11 @@ int32_t streamNotifyWorkerPoolInit(SStreamNotifyWorkerPool* pPool, int32_t numWo
   if (poolCap < 4) {
     poolCap = 4;
   }
-  // Pre-allocate the full pool up front to avoid taosMemoryRealloc races with worker readers.
-  int64_t initCap = poolCap;
-  code = taosObjPoolInit(&pPool->paramPool, initCap, sizeof(SStreamNotifyPendingItem));
+  // Reserve the full configured capacity so node addresses never move, but
+  // commit only a small free list until pending notifications require more.
+  int64_t initCap = TMIN(poolCap, STREAM_NOTIFY_PARAM_POOL_INIT_CAP);
+  code = taosObjPoolInitReserved(&pPool->paramPool, initCap, poolCap,
+                                 sizeof(SStreamNotifyPendingItem));
   if (code != TSDB_CODE_SUCCESS) {
     taosThreadMutexDestroy(&pPool->poolLock);
     taosThreadMutexDestroy(&pPool->mapLock);

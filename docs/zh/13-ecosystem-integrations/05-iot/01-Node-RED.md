@@ -7,7 +7,7 @@ toc_max_heading_level: 5
 
 [Node-RED](https://nodered.org/) 是基于 Node.js 的开源可视化编程工具，通过图形化节点连接物联网设备、API 与在线服务，适用于智能家居、工业自动化等事件驱动场景。
 
-通过 Node-RED 的 MQTT、OPC UA、Modbus 等协议节点，可将设备数据写入 TDengine；也可基于查询结果或订阅消息驱动下游控制逻辑。工业协议零代码接入还可参阅 [零代码数据写入](../../08-data-ingest-and-delivery/01-no-code-ingestion/index.md)。
+通过 Node-RED 的 MQTT、OPC UA、Modbus 等协议节点，可将设备数据写入 TDengine；也可基于查询结果或订阅消息驱动下游控制逻辑。工业协议零代码接入还可参阅 [零代码数据写入](../../08-data-ingest-and-delivery/03-data-ingestion/index.md)。
 
 `node-red-node-tdengine` 是官方 Node-RED 插件，包含两个节点：
 

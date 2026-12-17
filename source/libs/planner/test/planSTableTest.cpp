@@ -97,7 +97,8 @@ TEST(PlanVirtualScanTest, MaterializationKeepsLateTagInputAfterOrigins) {
       const auto* source = origins[i];
       EXPECT_EQ(reinterpret_cast<const SNode*>(source), nodesListGetNode(scan->node.pChildren, i));
       EXPECT_EQ(twoPass ? TSKEY_MIN : 42000, source->scanRange.skey);
-      EXPECT_EQ(twoPass ? 42000 : TSKEY_MAX, source->scanRange.ekey);
+      // An inclusive ms virtual-table bound maps to the entire finer source tick.
+      EXPECT_EQ(twoPass ? 42999 : TSKEY_MAX, source->scanRange.ekey);
       EXPECT_EQ(scan->deferredScanOrder, source->node.outputTsOrder);
       EXPECT_EQ(twoPass, source->twoPassRescanSource);
       EXPECT_EQ(twoPass, source->scanSeq[0]);
@@ -106,6 +107,28 @@ TEST(PlanVirtualScanTest, MaterializationKeepsLateTagInputAfterOrigins) {
     EXPECT_EQ(reinterpret_cast<SNode*>(tag), nodesListGetNode(scan->node.pChildren, 2));
     EXPECT_FALSE(tag->twoPassRescanSource);
   }
+}
+
+TEST(PlanVirtualScanTest, MaterializationCoversFinerSourceWindowEnds) {
+  constexpr int64_t T = INT64_C(1704067200000);
+  SNode*            root = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_LOGIC_PLAN_VIRTUAL_TABLE_SCAN, &root));
+  std::unique_ptr<SNode, decltype(&nodesDestroyNode)> owned(root, nodesDestroyNode);
+  auto*                                              scan = reinterpret_cast<SVirtualScanLogicNode*>(root);
+  scan->node.precision = TSDB_TIME_PRECISION_MILLI;
+  scan->hasDeferredScanRange = true;
+  scan->deferredScanRange = {T, T + 9999};
+
+  SScanLogicNode* source = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            nodesMakeNode(QUERY_NODE_LOGIC_PLAN_SCAN, reinterpret_cast<SNode**>(&source)));
+  source->node.precision = TSDB_TIME_PRECISION_MICRO;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            nodesListMakeStrictAppend(&scan->pDeferredSourceScans, reinterpret_cast<SNode*>(source)));
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, planMaterializeVirtualScanSources(scan));
+  EXPECT_EQ(T * 1000, source->scanRange.skey);
+  EXPECT_EQ((T + 9999) * 1000 + 999, source->scanRange.ekey);
 }
 
 TEST_F(PlanSuperTableTest, pseudoCol) {

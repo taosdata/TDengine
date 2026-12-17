@@ -134,6 +134,59 @@ install_services
                 self.assertEqual((root / "calls").read_text().splitlines(),
                                  ["--image-build" if supports_image_mode else "-e no"])
 
+    def test_dockerfile_retains_enterprise_plugins_and_installs_java(self):
+        dockerfile = (HERE / "Dockerfile").read_text().replace("\\\n", "\n")
+        installer, runtime = dockerfile.split("\nFROM ", 2)[1:]
+        self.assertEqual(installer.splitlines()[0], "${BASE_IMAGE} AS base")
+        self.assertEqual(runtime.splitlines()[0], "${BASE_IMAGE}")
+        copy_plugins = installer[installer.index('    if [ "${BUILD_ENTERPRISE}" = "1" ]; then'):installer.index("    # create relative symlinks")]
+        base = (HERE / "Dockerfile.base").read_text().replace("\\\n", "\n")
+        install_java = base[base.index('    if [ "${BUILD_ENTERPRISE}"'):base.index("    rm -rf /var/lib/apt/lists/")]
+        for enterprise in ("0", "1"):
+            with self.subTest(enterprise=enterprise), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                plugins = root / "plugins"
+                output = root / "image"
+                output.mkdir()
+                for name in ("influxdb", "opentsdb", "pspace", "opc"):
+                    (plugins / name).mkdir(parents=True)
+                    (plugins / name / "payload").write_text(name)
+
+                script = r'''
+BUILD_ENTERPRISE=$1
+TAOS_PLUGIN_DIR=$PWD/plugins
+TAO_MISC_DIR=$PWD/image
+apt-get() { printf '%s\n' "$*"; }
+mkdir() { test "$*" = '-p /usr/share/man/man1'; }
+'''
+                result = subprocess.run(["bash", "-ec", script + copy_plugins + install_java, "test", enterprise],
+                                        cwd=root, check=True, capture_output=True, text=True)
+                if enterprise == "1":
+                    self.assertEqual(result.stdout.splitlines(),
+                                     ["install -y --no-install-recommends openjdk-17-jre-headless"])
+                    for payload in plugins.glob("*/payload"):
+                        self.assertEqual((output / payload.relative_to(root)).read_text(), payload.read_text())
+                else:
+                    self.assertEqual(result.stdout, "")
+                    self.assertFalse((output / "plugins").exists())
+
+    def test_enterprise_build_rejects_base_without_java(self):
+        source = (HERE / "Dockerfile").read_text()
+        guard = source.split("\nRUN ", 1)[1].split("\n\n", 1)[0]
+        for enterprise, has_java, expected_status in (("1", False, 1), ("1", True, 0), ("0", False, 0)):
+            with self.subTest(enterprise=enterprise, has_java=has_java), tempfile.TemporaryDirectory() as tmp:
+                java = Path(tmp) / "java"
+                if has_java:
+                    java.write_text("#!/bin/sh\nexit 99\n")
+                    java.chmod(0o755)
+                result = subprocess.run(
+                    ["sh", "-c", 'BUILD_ENTERPRISE=$1\n' + guard.replace("/usr/bin/java", str(java)), "test", enterprise],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, expected_status, result.stderr)
+                if expected_status:
+                    self.assertIn("--build-arg BASE_IMAGE=tdengine/tsdb-base:1.2-ee", result.stderr)
+
     @unittest.skipUnless(platform.system() == "Linux", "Oracle switch requires GNU readlink")
     def test_oracle_alias_setup_supports_current_and_legacy_managers(self):
         source = (HERE / "Dockerfile").read_text()

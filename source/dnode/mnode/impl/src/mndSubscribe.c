@@ -213,7 +213,7 @@ int32_t mndInitSubscribe(SMnode *pMnode) {
   mndSetMsgHandle(pMnode, TDMT_MND_TMQ_DROP_CGROUP_RSP, mndTransProcessRsp);
 
   mndAddShowRetrieveHandle(pMnode, TSDB_MGMT_TABLE_SUBSCRIPTIONS, mndRetrieveSubscribe);
-  mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_TOPICS, mndCancelGetNextSubscribe);
+  mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_SUBSCRIPTIONS, mndCancelGetNextSubscribe);
 
   return sdbSetTable(pMnode->pSdb, table);
 }
@@ -244,7 +244,7 @@ int32_t mndSchedInitSubEp(SMnode *pMnode, const SMqTopicObj *pTopic, SMqSubscrib
       sdbCancelFetch(pSdb, pIter);
       goto END;
     }
-    mInfo("init subscription %s for topic:%s assign vgId:%d", pSub->key, pTopic->name, vgId);
+    mDebug("init subscription %s for topic:%s assign vgId:%d", pSub->key, pTopic->name, vgId);
     sdbRelease(pSdb, pVgroup);
   }
 
@@ -492,7 +492,7 @@ static int32_t processRemovedConsumers(SMqRebOutputObj *pOutput, SHashObj *pHash
     mError("tmq rebalance sub:%s mq rebalance removedNum:%d does not match the actual:%d", pOutput->pSub->key,
            numOfRemoved, actualRemoved);
   } else {
-    mInfo("tmq rebalance sub:%s removed %d consumers", pOutput->pSub->key, numOfRemoved);
+    mDebug("tmq rebalance sub:%s removed %d consumers", pOutput->pSub->key, numOfRemoved);
   }
 END:
   PRINT_LOG_END
@@ -637,7 +637,7 @@ static int32_t processRemoveAddVgs(SMnode *pMnode, SMqRebOutputObj *pOutput) {
         }
       }
       if (!find) {
-        mInfo("tmq rebalance processRemoveAddVgs old vgId:%d", *pVgIdTmp);
+        mDebug("tmq rebalance processRemoveAddVgs old vgId:%d", *pVgIdTmp);
         taosArrayRemove(pConsumerEp->vgs, j);
         continue;
       }
@@ -647,7 +647,7 @@ static int32_t processRemoveAddVgs(SMnode *pMnode, SMqRebOutputObj *pOutput) {
 
   if (taosArrayGetSize(pOutput->pSub->unassignedVgs) == 0 && taosArrayGetSize(newVgs) != 0) {
     MND_TMQ_NULL_CHECK(taosArrayAddAll(pOutput->pSub->unassignedVgs, newVgs));
-    mInfo("tmq rebalance processRemoveAddVgs add new vg num:%d", (int)taosArrayGetSize(newVgs));
+    mDebug("tmq rebalance processRemoveAddVgs add new vg num:%d", (int)taosArrayGetSize(newVgs));
   }
 
 END:
@@ -659,7 +659,7 @@ END:
     mError("tmq rebalance processRemoveAddVgs failed, code:%d", code);
     return code;
   } else {
-    mInfo("tmq rebalance processRemoveAddVgs completed, total vg num:%d", totalVgNum);
+    mDebug("tmq rebalance processRemoveAddVgs completed, total vg num:%d", totalVgNum);
     return totalVgNum;
   }
 }
@@ -711,7 +711,7 @@ static int32_t processSubOffsetRows(SMnode *pMnode, const SMqRebInputObj *pInput
           d2->offset = d1->offset;
           d2->ever = d1->ever;
           find = true;
-          mInfo("pSub->offsetRows add vgId:%d, after:%" PRId64 ", before:%" PRId64, d2->vgId, d2->rows, d1->rows);
+          mDebug("pSub->offsetRows add vgId:%d, after:%" PRId64 ", before:%" PRId64, d2->vgId, d2->rows, d1->rows);
           break;
         }
       }
@@ -731,7 +731,7 @@ END:
 
 static void printRebalanceLog(SMqRebOutputObj *pOutput) {
   if (pOutput == NULL) return;
-  mInfo("sub:%s mq rebalance calculation completed, re-balanced vg", pOutput->pSub->key);
+  mDebug("sub:%s mq rebalance calculation completed, re-balanced vg", pOutput->pSub->key);
   for (int32_t i = 0; i < taosArrayGetSize(pOutput->rebVgs); i++) {
     SMqRebOutputVg *pOutputRebVg = taosArrayGet(pOutput->rebVgs, i);
     if (pOutputRebVg == NULL) continue;
@@ -770,9 +770,9 @@ static void calcVgroupsCnt(const SMqRebInputObj *pInput, int32_t totalVgNum, con
     *minVgCnt = totalVgNum / numOfFinal;
     *remainderVgCnt = totalVgNum % numOfFinal;
   } else {
-    mInfo("tmq rebalance sub:%s no consumer subscribe this topic", pSubKey);
+    mDebug("tmq rebalance sub:%s no consumer subscribe this topic", pSubKey);
   }
-  mInfo(
+  mDebug(
       "tmq rebalance sub:%s mq rebalance %d vgroups, existed consumers:%d, added:%d, removed:%d, minVg:%d "
       "remainderVg:%d",
       pSubKey, totalVgNum, pInput->oldConsumerNum, numOfAdded, numOfRemoved, *minVgCnt, *remainderVgCnt);
@@ -819,7 +819,7 @@ static int32_t assignVgroups(SMqRebOutputObj *pOutput, SHashObj *pHash, int32_t 
     if (taosArrayGetSize(pConsumerEp->vgs) == minVgCnt) {
       pAssignIter = taosHashIterate(pHash, pAssignIter);
       if (pAssignIter == NULL) {
-        mInfo("tmq rebalance sub:%s assign iter is used up", pOutput->pSub->key);
+        mDebug("tmq rebalance sub:%s assign iter is used up", pOutput->pSub->key);
         break;
       }
 
@@ -1137,11 +1137,6 @@ static void checkForVgroupSplitOrTransform(SMnode *pMnode, SMqConsumerObj *pCons
   }
 }
 
-static bool isOffLine(int32_t hbStatus, int32_t pollStatus, SMqConsumerObj *pConsumer) {
-  return hbStatus * tsMqRebalanceInterval * 1000 >= pConsumer->sessionTimeoutMs ||
-               pollStatus * tsMqRebalanceInterval * 1000 >= pConsumer->maxPollIntervalMs;
-}
-
 static int32_t checkOneConsumer(SMqConsumerObj *pConsumer, SMnode *pMnode, SRpcMsg *pMsg, SHashObj *rebSubHash,
                                 SHashObj *rebSubKeyHash) {
   int32_t code = 0;
@@ -1162,7 +1157,7 @@ static int32_t checkOneConsumer(SMqConsumerObj *pConsumer, SMnode *pMnode, SRpcM
     if (taosArrayGetSize(pConsumer->currentTopics) == 0) {  // unsubscribe or close
       MND_TMQ_RETURN_CHECK(
           mndSendConsumerMsg(pMnode, pConsumer->consumerId, TDMT_MND_TMQ_LOST_CONSUMER_CLEAR, &pMsg->info));
-    } else if (isOffLine(hbStatus, pollStatus, pConsumer)) {
+    } else if (mndConsumerIsOffLine(hbStatus, pollStatus, pConsumer)) {
       mInfo("tmq rebalance for consumer:0x%" PRIx64 " status:%d(%s), sub-time:%" PRId64 ", createTime:%" PRId64
             ", hb lost cnt:%d, or long time no poll cnt:%d",
             pConsumer->consumerId, status, mndConsumerStatusName(status), pConsumer->subscribeTime,
@@ -1171,7 +1166,7 @@ static int32_t checkOneConsumer(SMqConsumerObj *pConsumer, SMnode *pMnode, SRpcM
     } else {
       checkForVgroupSplitOrTransform(pMnode, pConsumer, rebSubHash, rebSubKeyHash);
     }
-  } else if (status == MQ_CONSUMER_STATUS_REBALANCE && !isOffLine(hbStatus, pollStatus, pConsumer)) {
+  } else if (status == MQ_CONSUMER_STATUS_REBALANCE && !mndConsumerIsOffLine(hbStatus, pollStatus, pConsumer)) {
     MND_TMQ_RETURN_CHECK(buildRebInfo(rebSubHash, pConsumer->rebNewTopics, 1, pConsumer));
     MND_TMQ_RETURN_CHECK(buildRebInfo(rebSubHash, pConsumer->rebRemovedTopics, 0, pConsumer));
   } else {
@@ -1215,17 +1210,17 @@ END:
 
 bool mndRebTryStart() {
   int32_t old = atomic_val_compare_exchange_32(&mqRebInExecCnt, 0, 1);
-  if (old > 0) mInfo("tmq rebalance counter old val:%d", old) return old == 0;
+  if (old > 0) mDebug("tmq rebalance counter old val:%d", old) return old == 0;
 }
 
 void mndRebCntInc() {
   int32_t val = atomic_add_fetch_32(&mqRebInExecCnt, 1);
-  if (val > 0) mInfo("tmq rebalance cnt inc, value:%d", val)
+  if (val > 0) mDebug("tmq rebalance cnt inc, value:%d", val)
 }
 
 void mndRebCntDec() {
   int32_t val = atomic_sub_fetch_32(&mqRebInExecCnt, 1);
-  if (val > 0) mInfo("tmq rebalance cnt sub, value:%d", val)
+  if (val > 0) mDebug("tmq rebalance cnt sub, value:%d", val)
 }
 
 static void clearRebOutput(SMqRebOutputObj *rebOutput) {
@@ -1290,12 +1285,12 @@ static int32_t buildRebOutput(SMnode *pMnode, SMqRebInputObj *rebInput, SMqRebOu
     rebInput->oldConsumerNum = 0;
     MND_TMQ_RETURN_CHECK(mndCreateSubscription(pMnode, pTopic, key, &rebOutput->pSub));
     (void)memcpy(rebOutput->pSub->dbName, pTopic->db, TSDB_DB_FNAME_LEN);
-    mInfo("tmq rebalance sub topic:%s has no consumers sub yet", key);
+    mDebug("tmq rebalance sub topic:%s has no consumers sub yet", key);
   } else {
     MND_TMQ_RETURN_CHECK(tCloneSubscribeObj(pSub, &rebOutput->pSub));
     rebInput->oldConsumerNum = taosHashGetSize(rebOutput->pSub->consumerHash);
 
-    mInfo("tmq rebalance sub topic:%s has %d consumers sub till now", key,
+    mDebug("tmq rebalance sub topic:%s has %d consumers sub till now", key,
           taosHashGetSize(rebOutput->pSub->consumerHash));
   }
 
@@ -1993,14 +1988,35 @@ END:
   TAOS_RETURN(code);
 }
 
+// Positions of the expensive columns in subscriptionSchema.
+#define MND_SUB_OFFSET_COL_IDX 6
+#define MND_SUB_ROWS_COL_IDX   7
+
 static int32_t buildResult(SSDataBlock *pBlock, int32_t *numOfRows, int64_t consumerId, const char *user,
-                           const char *fqdn, const char *topic, const char *cgroup, SArray *vgs, SArray *offsetRows) {
+                           const char *fqdn, const char *topic, const char *cgroup, SArray *vgs, SArray *offsetRows,
+                           const SShowObj *pShow) {
   if (pBlock == NULL || numOfRows == NULL || topic == NULL || cgroup == NULL) {
     return TSDB_CODE_INVALID_PARA;
   }
   int32_t code = 0;
   int32_t lino = 0;
   PRINT_LOG_START
+  bool needOffset = mndShowColRequested(pShow, MND_SUB_OFFSET_COL_IDX);
+  bool needRows = mndShowColRequested(pShow, MND_SUB_ROWS_COL_IDX);
+  // Build vgId -> OffsetRows lookup once per subscription instead of scanning
+  // the offsetRows array for every emitted row. Skip it entirely when neither
+  // offset nor rows is projected.
+  SHashObj *offsetHash = NULL;
+  int32_t   offsetNum = offsetRows != NULL ? taosArrayGetSize(offsetRows) : 0;
+  if (offsetNum > 0 && (needOffset || needRows)) {
+    offsetHash = taosHashInit(offsetNum, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT), true, HASH_NO_LOCK);
+    MND_TMQ_NULL_CHECK(offsetHash);
+    for (int32_t i = 0; i < offsetNum; i++) {
+      OffsetRows *tmp = taosArrayGet(offsetRows, i);
+      if (tmp == NULL) continue;
+      MND_TMQ_RETURN_CHECK(taosHashPut(offsetHash, &tmp->vgId, sizeof(tmp->vgId), &tmp, sizeof(tmp)));
+    }
+  }
   int32_t sz = taosArrayGetSize(vgs);
   for (int32_t j = 0; j < sz; j++) {
     int32_t *pVgId = taosArrayGet(vgs, j);
@@ -2048,47 +2064,47 @@ static int32_t buildResult(SSDataBlock *pBlock, int32_t *numOfRows, int64_t cons
 
     // offset
     OffsetRows *data = NULL;
-    for (int i = 0; i < taosArrayGetSize(offsetRows); i++) {
-      OffsetRows *tmp = taosArrayGet(offsetRows, i);
-      MND_TMQ_NULL_CHECK(tmp);
-      if (tmp->vgId != *pVgId) {
-        // mInfo("mnd show subscriptions: do not find vgId:%d, %d in offsetRows", tmp->vgId, *pVgId);
-        continue;
-      }
-      data = tmp;
+    if (offsetHash != NULL) {
+      OffsetRows **pp = taosHashGet(offsetHash, pVgId, sizeof(*pVgId));
+      if (pp != NULL) data = *pp;
     }
-    if (data) {
-      // vg id
+    // offset: formatted per row; skip the formatting when the column is not
+    // projected (the row itself and all other columns stay unchanged).
+    pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+    MND_TMQ_NULL_CHECK(pColInfo);
+    if (data != NULL && needOffset) {
       char buf[TSDB_OFFSET_LEN * 2 + VARSTR_HEADER_SIZE] = {0};
       (void)tFormatOffset(varDataVal(buf), TSDB_OFFSET_LEN, &data->offset);
       (void)snprintf(varDataVal(buf) + strlen(varDataVal(buf)),
                      sizeof(buf) - VARSTR_HEADER_SIZE - strlen(varDataVal(buf)), "/%" PRId64, data->ever);
       varDataSetLen(buf, strlen(varDataVal(buf)));
-      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-      MND_TMQ_NULL_CHECK(pColInfo);
       MND_TMQ_RETURN_CHECK(colDataSetVal(pColInfo, *numOfRows, (const char *)buf, false));
-      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-      MND_TMQ_NULL_CHECK(pColInfo);
+    } else {
+      colDataSetNULL(pColInfo, *numOfRows);
+    }
+
+    // rows
+    pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+    MND_TMQ_NULL_CHECK(pColInfo);
+    if (data != NULL && needRows) {
       MND_TMQ_RETURN_CHECK(colDataSetVal(pColInfo, *numOfRows, (const char *)&data->rows, false));
     } else {
-      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-      MND_TMQ_NULL_CHECK(pColInfo);
       colDataSetNULL(pColInfo, *numOfRows);
-      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-      MND_TMQ_NULL_CHECK(pColInfo);
-      colDataSetNULL(pColInfo, *numOfRows);
+    }
+    if (data == NULL) {
       mDebug("mnd show subscriptions: do not find vgId:%d in offsetRows", *pVgId);
     }
     (*numOfRows)++;
   }
 
 END:
+  if (offsetHash != NULL) taosHashCleanup(offsetHash);
   PRINT_LOG_END
   return code;
 }
 
-static int32_t retrieveSub(SRpcMsg *pReq, SMqSubscribeObj *pSub, SUserObj *pOperUser, bool showAll, SSDataBlock *pBlock,
-                           int32_t *numOfRows, int32_t rowsCapacity) {
+static int32_t retrieveSub(SRpcMsg *pReq, SShowObj *pShow, SMqSubscribeObj *pSub, SUserObj *pOperUser, bool showAll,
+                           SSDataBlock *pBlock, int32_t *numOfRows, int32_t rowsCapacity) {
   int32_t        code = 0;
   int32_t        lino = 0;
   SMnode        *pMnode = pReq->info.node;
@@ -2146,13 +2162,13 @@ static int32_t retrieveSub(SRpcMsg *pReq, SMqSubscribeObj *pSub, SUserObj *pOper
     int32_t vgNum = taosArrayGetSize(pConsumerEp->vgs);
     MND_TMQ_RETURN_CHECK(blockDataEnsureCapacity(pBlock, *numOfRows + vgNum));
     MND_TMQ_RETURN_CHECK(buildResult(pBlock, numOfRows, pConsumerEp->consumerId, user, fqdn, topic, cgroup,
-                                     pConsumerEp->vgs, pConsumerEp->offsetRows));
+                                     pConsumerEp->vgs, pConsumerEp->offsetRows, pShow));
   }
 
   int32_t unassignedVgNum = taosArrayGetSize(pSub->unassignedVgs);
   MND_TMQ_RETURN_CHECK(blockDataEnsureCapacity(pBlock, *numOfRows + unassignedVgNum));
-  MND_TMQ_RETURN_CHECK(
-      buildResult(pBlock, numOfRows, -1, NULL, NULL, topic, cgroup, pSub->unassignedVgs, pSub->offsetRows));
+  MND_TMQ_RETURN_CHECK(buildResult(pBlock, numOfRows, -1, NULL, NULL, topic, cgroup, pSub->unassignedVgs,
+                                   pSub->offsetRows, pShow));
 
   pBlock->info.rows = *numOfRows;
 
@@ -2190,7 +2206,7 @@ int32_t mndRetrieveSubscribe(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock
       break;
     }
 
-    MND_TMQ_RETURN_CHECK(retrieveSub(pReq, pSub, pOperUser, showAll, pBlock, &numOfRows, rowsCapacity));
+    MND_TMQ_RETURN_CHECK(retrieveSub(pReq, pShow, pSub, pOperUser, showAll, pBlock, &numOfRows, rowsCapacity));
 
     sdbRelease(pSdb, pSub);
     pSub = NULL;
@@ -2199,7 +2215,12 @@ int32_t mndRetrieveSubscribe(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock
   pShow->numOfRows += numOfRows;
 
 END:
-  sdbCancelFetch(pSdb, pShow->pIter);
+  if (code != 0) {
+    if (pShow->pIter != NULL) {
+      sdbCancelFetch(pSdb, pShow->pIter);
+      pShow->pIter = NULL;
+    }
+  }
   sdbRelease(pSdb, pSub);
   mndReleaseUser(pMnode, pOperUser);
 

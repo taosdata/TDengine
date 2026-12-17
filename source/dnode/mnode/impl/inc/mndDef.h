@@ -139,6 +139,7 @@ typedef enum {
   MND_OPER_FLUSH_MNODE,
   MND_OPER_RESTART_XNODE,
   MND_OPER_ASSIGN_LEADER,  // cluster-level ASSIGN LEADER FORCE (2-replica arbitrator DR)
+  MND_OPER_UNDRAIN_XNODE,  // appended to preserve persisted transaction values
   MND_OPER_MAX             // the max operation type
 } EOperType;
 
@@ -170,6 +171,7 @@ typedef enum {
   TRN_CONFLICT_ARBGROUP = 6,
   TRN_CONFLICT_TSMA = 7,
   TRN_CONFLICT_ROLE = 8,
+  TRN_CONFLICT_XNODE_RDB = 9,
 } ETrnConflct;
 
 typedef enum {
@@ -984,6 +986,7 @@ typedef struct {
   void*     pTsma;
   int32_t   numOfCachedTables;
   int32_t   syncConfChangeVer;
+  int32_t   initialVgId;  // Immutable creation identity; split children retain their ancestor ID, 0 for legacy rows.
   int32_t   mountVgId;  // TS-5868
   int64_t   keepVersion;  // WAL keep version, -1 for disabled
   int64_t   keepVersionTime;  // WAL keep version time
@@ -1169,6 +1172,9 @@ typedef struct {
   void*          pXnodeBatch;
   bool           colMaskSet;
   uint8_t        colMask[TSDB_RETRIEVE_COL_MASK_BYTES];
+  void*          pShowCache;      // opaque per-show cache owned by a retrieve function
+  void (*freeShowCache)(void*);   // optional destructor for pShowCache
+  bool           pointConsumed;   // a name/id point lookup already returned its object
 } SShowObj;
 
 typedef struct {

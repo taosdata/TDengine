@@ -24,7 +24,10 @@
 
 #include <gtest/gtest.h>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -64,6 +67,14 @@ extern "C" int32_t qwQuickRspFetchReq(QW_FPARAMS_DEF, SQWMsg* qwMsg,
 extern "C" int32_t qwGetQueryResFromSink(QW_FPARAMS_DEF, SQWTaskCtx* ctx,
                                          int32_t* dataLen, int32_t* rawLen,
                                          void** rsp, SOutputData* output);
+extern "C" int32_t qwProcessCQuery(QW_FPARAMS_DEF, SQWMsg* msg);
+extern "C" int32_t qwProcessFetch(QW_FPARAMS_DEF, SQWMsg* msg);
+extern "C" int32_t qwHandlePostPhaseEvents(QW_FPARAMS_DEF, int8_t phase,
+                                           SQWPhaseInput* input, SQWPhaseOutput* output);
+extern "C" int32_t qwHandlePrePhaseEvents(QW_FPARAMS_DEF, int8_t phase,
+                                          SQWPhaseInput* input, SQWPhaseOutput* output);
+extern "C" int32_t qwExecTask(QW_FPARAMS_DEF, SQWTaskCtx* ctx, bool* queryStop,
+                              bool processOneBlock);
 
 namespace {
 
@@ -1340,6 +1351,268 @@ TEST_F(SubqueryFetchTest, pendingReadersReceiveProducerError) {
   EXPECT_EQ(1, other.calls);
   EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY, other.code);
 }
+
+
+// Exercise the real phase transitions while controlling the sink EOF and the
+// point at which a running continuation reads the sink flags.
+class QwSinkLifecycleTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    worker.ctxHash = taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY),
+                                 false, HASH_ENTRY_LOCK);
+    ASSERT_NE(nullptr, worker.ctxHash);
+    uint64_t qId = 1, cId = 2, tId = 3;
+    int32_t eId = 4;
+    char key[sizeof(qId) + sizeof(cId) + sizeof(tId) + sizeof(eId)] = {};
+    QW_SET_QTID(key, qId, cId, tId, eId);
+    SQWTaskCtx initial = {};
+    initial.phase = QW_PHASE_POST_QUERY;
+    initial.queryRsped = true;
+    initial.queryGotData = true;
+    initial.queryExecDone = true;
+    initial.sinkHandle = &worker;
+    ASSERT_EQ(0, taosHashPut(worker.ctxHash, key, sizeof(key), &initial, sizeof(initial)));
+    ctx = static_cast<SQWTaskCtx*>(taosHashGet(worker.ctxHash, key, sizeof(key)));
+    ASSERT_NE(nullptr, ctx);
+    active = this;
+    stub.set(dsGetSinkFlags, ReadFlags);
+    stub.set(dsDestroyDataSinker, DestroySink);
+    stub.set(qwGetQueryResFromSink, FetchResult);
+    stub.set(rpcSendResponse, SendResponse);
+  }
+
+  void TearDown() override {
+    active = nullptr;
+    taosHashCleanup(worker.ctxHash);
+  }
+
+  int32_t Fetch() {
+    SQWMsg msg = {};
+    msg.msgType = TDMT_SCH_MERGE_FETCH;
+    return qwProcessFetch(&worker, 5, 1, 2, 3, 0, 4, &msg);
+  }
+
+  int32_t Continue() {
+    SQWMsg msg = {};
+    return qwProcessCQuery(&worker, 5, 1, 2, 3, 0, 4, &msg);
+  }
+
+  static int32_t ReadFlags(DataSinkHandle handle, uint64_t* flags) {
+    auto* self = active;
+    ++self->flagReads;
+    std::unique_lock<std::mutex> lock(self->mutex);
+    self->readingFlags = true;
+    self->changed.notify_all();
+    if (self->pauseFlags && !self->changed.wait_for(
+            lock, std::chrono::seconds(5), [self] { return self->resumeFlags; })) {
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+    *flags = 0;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  static void DestroySink(DataSinkHandle handle) {
+    auto* self = active;
+    if (QW_QUERY_RUNNING(self->ctx) || QW_FETCH_RUNNING(self->ctx) ||
+        QW_QUICK_FETCH_RUNNING(self->ctx)) {
+      self->releasedWhileRunning = true;
+    }
+    ++self->sinkReleases;
+  }
+
+  static int32_t FetchResult(QW_FPARAMS_DEF, SQWTaskCtx* ctx, int32_t* dataLen,
+                             int32_t* rawLen, void** rsp, SOutputData* output) {
+    *rsp = rpcMallocCont(sizeof(SRetrieveTableRsp));
+    if (*rsp == nullptr) {
+      return terrno;
+    }
+    memset(*rsp, 0, sizeof(SRetrieveTableRsp));
+    *dataLen = 0;
+    *rawLen = 0;
+    *output = {};
+    output->bufStatus = DS_BUF_EMPTY;
+    output->queryEnd = active->completed;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  static int32_t SendResponse(const SRpcMsg* rsp) {
+    rpcFreeCont(rsp->pCont);
+    return TSDB_CODE_SUCCESS;
+  }
+
+  static int32_t UpdateStatus(QW_FPARAMS_DEF, int8_t status, bool dynamicTask) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  static int32_t FetchBeforeNextIteration(QW_FPARAMS_DEF, int8_t phase,
+                                          SQWPhaseInput* input, SQWPhaseOutput* output) {
+    auto* self = active;
+    self->stub.reset(qwHandlePrePhaseEvents);
+    if (phase == QW_PHASE_PRE_CQUERY && ++self->preAdmissions == 2) {
+      self->boundaryFetchCode = self->Fetch();
+    }
+    int32_t code = qwHandlePrePhaseEvents(QW_FPARAMS(), phase, input, output);
+    self->stub.set(qwHandlePrePhaseEvents, FetchBeforeNextIteration);
+    return code;
+  }
+
+  static int32_t ExecuteAnotherIteration(QW_FPARAMS_DEF, SQWTaskCtx* ctx,
+                                         bool* queryStop, bool processOneBlock) {
+    *queryStop = active->preAdmissions > 1;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  static QwSinkLifecycleTest* active;
+  SQWorker worker = {};
+  SQWTaskCtx* ctx = nullptr;
+  Stub stub;
+  std::atomic<int32_t> flagReads{0};
+  std::atomic<int32_t> sinkReleases{0};
+  std::atomic<bool> releasedWhileRunning{false};
+  std::mutex mutex;
+  std::condition_variable changed;
+  bool completed = true;
+  bool pauseFlags = false;
+  bool readingFlags = false;
+  bool resumeFlags = false;
+  int32_t preAdmissions = 0;
+  int32_t boundaryFetchCode = TSDB_CODE_SUCCESS;
+};
+
+QwSinkLifecycleTest* QwSinkLifecycleTest::active = nullptr;
+
+TEST_F(QwSinkLifecycleTest, finalFetchWaitsForRunningContinuation) {
+  pauseFlags = true;
+  int32_t continueCode = TSDB_CODE_SUCCESS;
+  std::thread continuation([&] { continueCode = Continue(); });
+  bool entered = false;
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    entered = changed.wait_for(lock, std::chrono::seconds(5), [&] { return readingFlags; });
+  }
+  if (entered) {
+    EXPECT_TRUE(QW_QUERY_RUNNING(ctx));
+    EXPECT_EQ(0, Fetch());
+    EXPECT_TRUE(ctx->queryEnd);
+    EXPECT_NE(nullptr, ctx->sinkHandle);
+    EXPECT_EQ(0, sinkReleases.load());
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    resumeFlags = true;
+  }
+  changed.notify_all();
+  continuation.join();
+  ASSERT_TRUE(entered);
+  EXPECT_EQ(0, continueCode);
+  EXPECT_EQ(QW_PHASE_POST_CQUERY, QW_GET_PHASE(ctx));
+  EXPECT_EQ(nullptr, ctx->sinkHandle);
+  EXPECT_EQ(1, sinkReleases.load());
+  EXPECT_FALSE(releasedWhileRunning.load());
+}
+
+TEST_F(QwSinkLifecycleTest, lateContinuationDoesNotAccessCompletedSink) {
+  ASSERT_EQ(0, Fetch());
+  ASSERT_EQ(nullptr, ctx->sinkHandle);
+  ASSERT_EQ(1, sinkReleases.load());
+  ASSERT_EQ(0, Continue());
+  EXPECT_EQ(0, flagReads.load());
+  EXPECT_EQ(QW_PHASE_POST_QUERY, QW_GET_PHASE(ctx));
+  EXPECT_EQ(1, sinkReleases.load());
+  EXPECT_FALSE(releasedWhileRunning.load());
+}
+
+TEST_F(QwSinkLifecycleTest, finalFetchBetweenIterationsFinishesContinuation) {
+  stub.set(qwHandlePrePhaseEvents, FetchBeforeNextIteration);
+  stub.set(qwExecTask, ExecuteAnotherIteration);
+  ASSERT_EQ(0, Continue());
+  EXPECT_EQ(2, preAdmissions);
+  EXPECT_EQ(0, boundaryFetchCode);
+  EXPECT_EQ(1, flagReads.load());
+  EXPECT_EQ(QW_PHASE_POST_CQUERY, QW_GET_PHASE(ctx));
+  EXPECT_EQ(nullptr, ctx->sinkHandle);
+  EXPECT_EQ(1, sinkReleases.load());
+  EXPECT_FALSE(releasedWhileRunning.load());
+}
+
+TEST_F(QwSinkLifecycleTest, finalFetchReleasesSinkAfterLeavingFetchPhase) {
+  ASSERT_EQ(0, Fetch());
+  EXPECT_TRUE(ctx->queryEnd);
+  EXPECT_EQ(0, ctx->inFetch);
+  EXPECT_EQ(nullptr, ctx->sinkHandle);
+  EXPECT_EQ(1, sinkReleases.load());
+  EXPECT_FALSE(releasedWhileRunning.load());
+}
+
+TEST_F(QwSinkLifecycleTest, finalFetchWaitsForInitialQuery) {
+  ctx->phase = QW_PHASE_PRE_QUERY;
+  ASSERT_EQ(0, Fetch());
+  EXPECT_NE(nullptr, ctx->sinkHandle);
+  EXPECT_EQ(0, sinkReleases.load());
+  stub.set(qwUpdateTaskStatus, UpdateStatus);
+  SQWPhaseInput input = {};
+  ASSERT_EQ(0, qwHandlePostPhaseEvents(&worker, 5, 1, 2, 3, 0, 4,
+                                      QW_PHASE_POST_QUERY, &input, nullptr));
+  EXPECT_EQ(nullptr, ctx->sinkHandle);
+  EXPECT_EQ(1, sinkReleases.load());
+  EXPECT_FALSE(releasedWhileRunning.load());
+}
+
+TEST_F(QwSinkLifecycleTest, quickFetchReleasesSinkAfterLeavingQuickFetch) {
+  QW_SET_EVENT_RECEIVED(ctx, QW_EVENT_FETCH);
+  int32_t savedPolicy = tsQueryRspPolicy;
+  tsQueryRspPolicy = QUERY_RSP_POLICY_QUICK;
+  SQWMsg msg = {};
+  EXPECT_EQ(0, qwQuickRspFetchReq(&worker, 5, 1, 2, 3, 0, 4, &msg, 0));
+  tsQueryRspPolicy = savedPolicy;
+  EXPECT_EQ(nullptr, ctx->sinkHandle);
+  EXPECT_EQ(1, sinkReleases.load());
+  EXPECT_FALSE(releasedWhileRunning.load());
+}
+
+TEST_F(QwSinkLifecycleTest, continuationFinalFetchReleasesSinkAfterLeavingQuery) {
+  QW_SET_EVENT_RECEIVED(ctx, QW_EVENT_FETCH);
+  ASSERT_EQ(0, Continue());
+  EXPECT_EQ(QW_PHASE_POST_CQUERY, QW_GET_PHASE(ctx));
+  EXPECT_EQ(nullptr, ctx->sinkHandle);
+  EXPECT_EQ(1, sinkReleases.load());
+  EXPECT_FALSE(releasedWhileRunning.load());
+}
+
+TEST_F(QwSinkLifecycleTest, localFinalFetchReleasesSinkAfterLeavingFetch) {
+  void* rsp = nullptr;
+  ASSERT_EQ(0, qWorkerProcessLocalFetch(&worker, 5, 1, 2, 3, 0, 4, &rsp, nullptr));
+  rpcFreeCont(rsp);
+  EXPECT_EQ(0, ctx->inFetch);
+  EXPECT_EQ(nullptr, ctx->sinkHandle);
+  EXPECT_EQ(1, sinkReleases.load());
+  EXPECT_FALSE(releasedWhileRunning.load());
+}
+
+TEST_F(QwSinkLifecycleTest, finalFetchKeepsDynamicSinkAlive) {
+  ctx->dynamicTask = true;
+  ASSERT_EQ(0, Fetch());
+  EXPECT_NE(nullptr, ctx->sinkHandle);
+  EXPECT_EQ(0, sinkReleases.load());
+}
+
+TEST_F(QwSinkLifecycleTest, finalFetchKeepsTwoPassSinkAlive) {
+  ctx->noQuickFree = true;
+  ASSERT_EQ(0, Fetch());
+  EXPECT_NE(nullptr, ctx->sinkHandle);
+  EXPECT_EQ(0, sinkReleases.load());
+}
+
+TEST_F(QwSinkLifecycleTest, unfinishedFetchKeepsSinkAlive) {
+  completed = false;
+  // Keep this fetch on the existing producer instead of queueing a new CQUERY.
+  ctx->phase = QW_PHASE_PRE_CQUERY;
+  ASSERT_EQ(0, Fetch());
+  EXPECT_FALSE(ctx->queryEnd);
+  EXPECT_NE(nullptr, ctx->sinkHandle);
+  EXPECT_EQ(0, sinkReleases.load());
+}
+
 }  // namespace
 
 TEST(qwTaskLifecycleTest, quickFetchRepliesWithOriginalExecutionError) {

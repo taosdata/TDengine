@@ -199,7 +199,7 @@ static int32_t tsdbSnapMediumDiff(STsdb *tsdb, TFileSetArray *leaderArr,
     for (int32_t ftype = 0; ftype < TSDB_FTYPE_MAX; ftype++) {
       if (fset->farr[ftype] == NULL) continue;
       STFile *lf = fset->farr[ftype]->f;
-      tsdbInfo("vgId:%d, medium diff: leader file: fid:%d ftype:%d level:0"
+      tsdbDebug("vgId:%d, medium diff: leader file: fid:%d ftype:%d level:0"
                " minVer:%" PRId64 " maxVer:%" PRId64 " lcn:%d mid:%d"
                " disk.level:%d disk.id:%d cid:%" PRId64 " size:%" PRId64,
                TD_VID(tsdb->pVnode), fset->fid, ftype,
@@ -211,7 +211,7 @@ static int32_t tsdbSnapMediumDiff(STsdb *tsdb, TFileSetArray *leaderArr,
       STFileObj *sttObj;
       TARRAY2_FOREACH(sttLvl->fobjArr, sttObj) {
         STFile *lf = sttObj->f;
-        tsdbInfo("vgId:%d, medium diff: leader file: fid:%d ftype:%d level:%d"
+        tsdbDebug("vgId:%d, medium diff: leader file: fid:%d ftype:%d level:%d"
                  " minVer:%" PRId64 " maxVer:%" PRId64 " lcn:%d mid:%d"
                  " disk.level:%d disk.id:%d cid:%" PRId64 " size:%" PRId64,
                  TD_VID(tsdb->pVnode), fset->fid, TSDB_FTYPE_STT, sttLvl->level,
@@ -612,7 +612,7 @@ int32_t tsdbSnapMediumReaderClose(STsdbSnapMediumReader **reader) {
   // Clean up this target's progress bucket before freeing the reader, to avoid leaving stale progress behind (the helper holds the write lock internally)
   STsdb *tsdb = reader[0]->tsdb;
   tsdbSnapRemoveTargetStat(tsdb, reader[0]->destDnodeId);
-  tsdbInfo("vgId:%d, medium snap progress stat cleared on reader close", TD_VID(tsdb->pVnode));
+  tsdbDebug("vgId:%d, medium snap progress stat cleared on reader close", TD_VID(tsdb->pVnode));
 
   TARRAY2_DESTROY(reader[0]->diffArr, NULL);
   tsdbFSDestroyRefSnapshot(&reader[0]->fsetArr);
@@ -652,7 +652,7 @@ int32_t tsdbSnapMediumRead(STsdbSnapMediumReader *reader, uint8_t **data) {
 
   if (entry->opType == TSDB_FOP_REMOVE) {
     // DELETE: send header only, flag = 1 (last block)
-    tsdbInfo("vgId:%d, medium reader: sending DELETE fid:%d ftype:%d level:%d [%d/%d]",
+    tsdbDebug("vgId:%d, medium reader: sending DELETE fid:%d ftype:%d level:%d [%d/%d]",
              TD_VID(reader->tsdb->pVnode), entry->fileInfo.fid, entry->fileInfo.ftype,
              entry->fileInfo.level, reader->diffIdx + 1, totalDiff);
     int64_t totalSize = hdrLen;
@@ -676,7 +676,7 @@ int32_t tsdbSnapMediumRead(STsdbSnapMediumReader *reader, uint8_t **data) {
 
   // CREATE or MODIFY: read file content
   if (reader->pFD == NULL) {
-    tsdbInfo("vgId:%d, medium reader: sending %s fid:%d ftype:%d level:%d size:%" PRId64 " [%d/%d]",
+    tsdbDebug("vgId:%d, medium reader: sending %s fid:%d ftype:%d level:%d size:%" PRId64 " [%d/%d]",
              TD_VID(reader->tsdb->pVnode),
              (entry->opType == TSDB_FOP_CREATE) ? "CREATE" : "MODIFY",
              entry->fileInfo.fid, entry->fileInfo.ftype, entry->fileInfo.level,
@@ -752,7 +752,7 @@ int32_t tsdbSnapMediumRead(STsdbSnapMediumReader *reader, uint8_t **data) {
       TSDB_CHECK_CODE(code, lino, _exit);
     }
     reader->actualFileSize = actualSize;
-    tsdbInfo("vgId:%d, medium reader: file %s metaSize:%" PRId64 " actualSize:%" PRId64,
+    tsdbDebug("vgId:%d, medium reader: file %s metaSize:%" PRId64 " actualSize:%" PRId64,
              TD_VID(reader->tsdb->pVnode), fname, entry->fileInfo.size, actualSize);
   }
 
@@ -1021,7 +1021,7 @@ static int32_t tsdbSnapMediumWriteDelete(STsdbSnapMediumWriter *writer, SMediumS
     op.of.stt[0].level = fi->level;
   }
 
-  tsdbInfo("vgId:%d, medium writer: DELETE file fid:%d ftype:%d level:%d", TD_VID(writer->tsdb->pVnode), fi->fid,
+  tsdbDebug("vgId:%d, medium writer: DELETE file fid:%d ftype:%d level:%d", TD_VID(writer->tsdb->pVnode), fi->fid,
            fi->ftype, fi->level);
 
   code = TARRAY2_APPEND(writer->fopArr, op);
@@ -1069,7 +1069,7 @@ static int32_t tsdbSnapMediumWriteData(STsdbSnapMediumWriter *writer, SSnapDataH
       // The leader cannot see follower files awaiting reference release.
       // Allocate locally to avoid reusing their cids and paths.
       writer->cid = tsdbFSAllocEid(writer->tsdb->pFS);
-      tsdbInfo("vgId:%d, medium writer: allocate local cid:%" PRId64
+      tsdbDebug("vgId:%d, medium writer: allocate local cid:%" PRId64
                " for CREATE, leader cid:%" PRId64 " fid:%d ftype:%d",
                TD_VID(writer->tsdb->pVnode), writer->cid, fi->cid, fi->fid, fi->ftype);
     } else {
@@ -1089,7 +1089,7 @@ static int32_t tsdbSnapMediumWriteData(STsdbSnapMediumWriter *writer, SSnapDataH
     // Temp file: append ".tmp"
     snprintf(writer->tmpFname, TSDB_PATH_LEN, "%s.tmp", finalFname);
 
-    tsdbInfo("vgId:%d, open file %s", TD_VID(writer->tsdb->pVnode), writer->tmpFname);
+    tsdbDebug("vgId:%d, open file %s", TD_VID(writer->tsdb->pVnode), writer->tmpFname);
     writer->pFD = taosOpenFile(writer->tmpFname, TD_FILE_CREATE | TD_FILE_WRITE | TD_FILE_TRUNC);
     if (writer->pFD == NULL) {
       code = terrno;
@@ -1125,7 +1125,7 @@ static int32_t tsdbSnapMediumWriteData(STsdbSnapMediumWriter *writer, SSnapDataH
       TSDB_CHECK_CODE(code, lino, _exit);
     }
 
-    tsdbInfo("vgId:%d, medium writer: file received, metaSize:%" PRId64 " actualSize:%" PRId64 " fname:%s",
+    tsdbDebug("vgId:%d, medium writer: file received, metaSize:%" PRId64 " actualSize:%" PRId64 " fname:%s",
              TD_VID(writer->tsdb->pVnode), fi->size, actualSize, writer->tmpFname);
 
     // Build final filename
@@ -1147,7 +1147,7 @@ static int32_t tsdbSnapMediumWriteData(STsdbSnapMediumWriter *writer, SSnapDataH
     char finalFname[TSDB_PATH_LEN] = {0};
     tsdbTFileName(writer->tsdb, &tf, finalFname);
 
-    tsdbInfo("vgId:%d, finalize file %s, size:%" PRId64, TD_VID(writer->tsdb->pVnode), finalFname, actualSize);
+    tsdbDebug("vgId:%d, finalize file %s, size:%" PRId64, TD_VID(writer->tsdb->pVnode), finalFname, actualSize);
     // Rename temp to final
     code = taosRenameFile(writer->tmpFname, finalFname);
     if (code) {
@@ -1178,7 +1178,7 @@ static int32_t tsdbSnapMediumWriteData(STsdbSnapMediumWriter *writer, SSnapDataH
     // file ids before subsequent local commits and merges allocate a cid.
     tsdbFSUpdateEid(writer->tsdb->pFS, tf.cid);
 
-    tsdbInfo("vgId:%d, medium writer: %s file fid:%d ftype:%d level:%d size:%" PRId64,
+    tsdbDebug("vgId:%d, medium writer: %s file fid:%d ftype:%d level:%d size:%" PRId64,
               TD_VID(writer->tsdb->pVnode),
               (hdr->opType == TSDB_FOP_CREATE) ? "CREATE" : "MODIFY",
               fi->fid, fi->ftype, fi->level, fi->size);
@@ -1330,7 +1330,7 @@ _exit:
     taosMemoryFreeClear(pList->aFiles);
     pList->nFiles = 0;
   } else {
-    tsdbInfo("vgId:%d, tsdb build medium snap file list done. nFiles:%d", TD_VID(tsdb->pVnode), pList->nFiles);
+    tsdbDebug("vgId:%d, tsdb build medium snap file list done. nFiles:%d", TD_VID(tsdb->pVnode), pList->nFiles);
   }
   return code;
 }

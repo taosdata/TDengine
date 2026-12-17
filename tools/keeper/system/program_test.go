@@ -30,14 +30,21 @@ import (
 	"time"
 
 	"github.com/kardianos/service"
+	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/taosdata/taoskeeper/db"
 	"github.com/taosdata/taoskeeper/infrastructure/config"
 	"github.com/taosdata/taoskeeper/util"
 )
 
 func TestInit(t *testing.T) {
-	server := Init()
+	database := fmt.Sprintf("keeper_init_test_%d", time.Now().UnixNano())
+	viper.Set("metrics.database.name", database)
+	t.Cleanup(func() { viper.Set("metrics.database.name", nil) })
+	server, stopMonitoring := Init()
+	t.Cleanup(stopMonitoring)
+	require.Equal(t, database, config.Conf.Metrics.Database.Name)
 	assert.NotNil(t, server)
 	defer func() {
 		if memoryStore != nil {
@@ -49,7 +56,7 @@ func TestInit(t *testing.T) {
 	assert.NoError(t, err)
 	defer conn.Close()
 
-	_, err = conn.Query(context.Background(), fmt.Sprintf("drop database if exists %s", config.Conf.Metrics.Database.Name), util.GetQidOwn(config.Conf.InstanceID))
+	_, err = conn.Query(context.Background(), fmt.Sprintf("drop database if exists %s", database), util.GetQidOwn(config.Conf.InstanceID))
 	assert.NoError(t, err)
 }
 
@@ -214,4 +221,3 @@ func generateTestCert(certFile, keyFile string) error {
 	}
 	return nil
 }
-

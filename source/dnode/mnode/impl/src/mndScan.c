@@ -39,11 +39,13 @@ static int32_t  mndScanActionInsert(SSdb *pSdb, SScanObj *pScan);
 static int32_t  mndScanActionUpdate(SSdb *pSdb, SScanObj *pOldScan, SScanObj *pNewScan);
 static int32_t  mndScanActionDelete(SSdb *pSdb, SScanObj *pScan);
 static int32_t  mndRetrieveScan(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows);
+static void     mndCancelGetNextScan(SMnode *pMnode, void *pIter);
 static int32_t  mndProcessKillScanReq(SRpcMsg *pReq);
 static int32_t  mndProcessQueryScanRsp(SRpcMsg *pReq);
 
 int32_t mndInitScan(SMnode *pMnode) {
   mndAddShowRetrieveHandle(pMnode, TSDB_MGMT_TABLE_SCAN, mndRetrieveScan);
+  mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_SCAN, mndCancelGetNextScan);
   mndSetMsgHandle(pMnode, TDMT_MND_KILL_SCAN, mndProcessKillScanReq);
   mndSetMsgHandle(pMnode, TDMT_VND_QUERY_SCAN_PROGRESS_RSP, mndProcessQueryScanRsp);
   mndSetMsgHandle(pMnode, TDMT_MND_SCAN_TIMER, mndProcessScanTimer);
@@ -373,6 +375,11 @@ _OVER:
   return numOfRows;
 }
 
+static void mndCancelGetNextScan(SMnode *pMnode, void *pIter) {
+  SSdb *pSdb = pMnode->pSdb;
+  sdbCancelFetchByType(pSdb, pIter, SDB_SCAN);
+}
+
 // kill scan
 static void *mndBuildKillScanReq(SMnode *pMnode, SVgObj *pVgroup, int32_t *pContLen, int32_t scanId, int32_t dnodeid) {
   SVKillScanReq req = {0};
@@ -381,7 +388,7 @@ static void *mndBuildKillScanReq(SMnode *pMnode, SVgObj *pVgroup, int32_t *pCont
   req.dnodeId = dnodeid;
   terrno = 0;
 
-  mInfo("vgId:%d, build scan vnode config req", pVgroup->vgId);
+  mDebug("vgId:%d, build scan vnode config req", pVgroup->vgId);
   int32_t contLen = tSerializeSVKillScanReq(NULL, 0, &req);
   if (contLen < 0) {
     terrno = TSDB_CODE_OUT_OF_MEMORY;
@@ -736,10 +743,11 @@ static int32_t mndSaveScanProgress(SMnode *pMnode, int32_t scanId) {
     if (terrno != 0) code = terrno;
     TAOS_RETURN(code);
   }
-  mInfo("scan:%d, trans:%d, used to update scan progress.", scanId, pTrans->id);
+  mDebug("scan:%d, trans:%d, used to update scan progress.", scanId, pTrans->id);
 
   mndTransSetDbName(pTrans, dbname, NULL);
 
+  bool allFinished = true;
   pIter = NULL;
   while (1) {
     SScanDetailObj *pDetail = NULL;
@@ -753,10 +761,14 @@ static int32_t mndSaveScanProgress(SMnode *pMnode, int32_t scanId) {
           pDetail->scanId, pTrans->id, pDetail->vgId, pDetail->dnodeId, pDetail->numberFileset, pDetail->finished,
           pDetail->newNumberFileset, pDetail->newFinished);
 
-      pDetail->numberFileset = pDetail->newNumberFileset;
-      pDetail->finished = pDetail->newFinished;
+      // Keep the SDB row unchanged until the transaction commits. If the prepare
+      // fails (e.g. a DB conflict), the next retry must still see the old progress
+      // and detect that these details need to be saved again.
+      SScanDetailObj detail = *pDetail;
+      detail.numberFileset = detail.newNumberFileset;
+      detail.finished = detail.newFinished;
 
-      SSdbRaw *pCommitRaw = mndScanDetailActionEncode(pDetail);
+      SSdbRaw *pCommitRaw = mndScanDetailActionEncode(&detail);
       if (pCommitRaw == NULL) {
         sdbCancelFetch(pMnode->pSdb, pIter);
         sdbRelease(pMnode->pSdb, pDetail);
@@ -778,33 +790,14 @@ static int32_t mndSaveScanProgress(SMnode *pMnode, int32_t scanId) {
         mndTransDrop(pTrans);
         TAOS_RETURN(code);
       }
-    }
 
-    sdbRelease(pMnode->pSdb, pDetail);
-  }
-
-  bool allFinished = true;
-  pIter = NULL;
-  while (1) {
-    SScanDetailObj *pDetail = NULL;
-    pIter = sdbFetch(pMnode->pSdb, SDB_SCAN_DETAIL, pIter, (void **)&pDetail);
-    if (pIter == NULL) break;
-
-    if (pDetail->scanId == scanId) {
-      mInfo("scan:%d, trans:%d, check scan finished, vgId:%d, dnodeId:%d, numberFileset:%d, finished:%d",
-            pDetail->scanId, pTrans->id, pDetail->vgId, pDetail->dnodeId, pDetail->numberFileset, pDetail->finished);
-
-      if (pDetail->numberFileset == -1 && pDetail->finished == -1) {
+      // Check completion against the temporary copy, since the SDB object still
+      // holds the old values until the transaction is committed.
+      mInfo("scan:%d, trans:%d, check scan finished, vgId:%d, dnodeId:%d, numberFileset:%d, finished:%d", detail.scanId,
+            pTrans->id, detail.vgId, detail.dnodeId, detail.numberFileset, detail.finished);
+      if ((detail.numberFileset == -1 && detail.finished == -1) ||
+          (detail.numberFileset != -1 && detail.finished != -1 && detail.numberFileset != detail.finished)) {
         allFinished = false;
-        sdbCancelFetch(pMnode->pSdb, pIter);
-        sdbRelease(pMnode->pSdb, pDetail);
-        break;
-      }
-      if (pDetail->numberFileset != -1 && pDetail->finished != -1 && pDetail->numberFileset != pDetail->finished) {
-        allFinished = false;
-        sdbCancelFetch(pMnode->pSdb, pIter);
-        sdbRelease(pMnode->pSdb, pDetail);
-        break;
       }
     }
 
@@ -845,7 +838,7 @@ static int32_t mndSaveScanProgress(SMnode *pMnode, int32_t scanId) {
           mndTransDrop(pTrans);
           TAOS_RETURN(code);
         }
-        mInfo("scan:%d, add drop scandetail action", pDetail->scanDetailId);
+        mDebug("scan:%d, add drop scandetail action", pDetail->scanDetailId);
       }
 
       sdbRelease(pMnode->pSdb, pDetail);
@@ -907,11 +900,11 @@ static void mndScanPullup(SMnode *pMnode) {
   }
 
   for (int32_t i = 0; i < taosArrayGetSize(pArray); ++i) {
-    mInfo("begin to pull up");
+    mDebug("begin to pull up");
     int32_t  *pScanId = taosArrayGet(pArray, i);
     SScanObj *pScan = mndAcquireScan(pMnode, *pScanId);
     if (pScan != NULL) {
-      mInfo("scan:%d, begin to pull up", pScan->scanId);
+      mDebug("scan:%d, begin to pull up", pScan->scanId);
       mndScanSendProgressReq(pMnode, pScan);
       if ((code = mndSaveScanProgress(pMnode, pScan->scanId)) != 0) {
         mError("scan:%d, failed to save scan progress since %s", pScan->scanId, tstrerror(code));
@@ -975,7 +968,7 @@ static void *mndBuildScanVnodeReq(SMnode *pMnode, SDbObj *pDb, SVgObj *pVgroup, 
   scanReq.tw = tw;
   tstrncpy(scanReq.db, pDb->name, TSDB_DB_FNAME_LEN);
 
-  mInfo("vgId:%d, build scan vnode config req", pVgroup->vgId);
+  mDebug("vgId:%d, build scan vnode config req", pVgroup->vgId);
   int32_t contLen = tSerializeSScanVnodeReq(NULL, 0, &scanReq);
   if (contLen < 0) {
     terrno = TSDB_CODE_OUT_OF_MEMORY;

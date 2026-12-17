@@ -220,6 +220,10 @@ typedef struct SMnode {
   STelemMgmt     telemMgmt;
   SSyncMgmt      syncMgmt;
   SEncryptMgmt   encryptMgmt;
+  int64_t        xnodeRestartVersion;
+  int64_t        xnodeReadyVersion;
+  int64_t        xnodeRestartTerm;
+  int32_t        xnodeRestartStatus;
   STxnMgmt       txnMgmt;
   SGrantInfo     grant;
   MndMsgFp       msgFp[TDMT_MAX];
@@ -227,6 +231,7 @@ typedef struct SMnode {
   SMsgCb         msgCb;
   int64_t        ipWhiteVer;
   int64_t        timeWhiteVer;
+  int64_t        xnodeRdbTargetVersion;
   int32_t        version;
   int32_t        encrypted;
 } SMnode;

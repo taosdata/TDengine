@@ -1673,10 +1673,10 @@ void cleanupNotExpiredUdfs() {
   while (i < taosArrayGetSize(gUdfcProxy.udfStubs)) {
     SUdfcFuncStub *stub = taosArrayGet(gUdfcProxy.udfStubs, i);
     if (stub->refCount == 0) {
-      fnInfo("tear down udf. udf name: %s, handle: %p, ref count: %d", stub->udfName, stub->handle, stub->refCount);
+      fnDebug("tear down udf. udf name: %s, handle: %p, ref count: %d", stub->udfName, stub->handle, stub->refCount);
       (void)doTeardownUdf(stub->handle);
     } else {
-      fnInfo("udf still in use. udf name: %s, ref count: %d, create time: %" PRId64 ", handle: %p", stub->udfName,
+      fnDebug("udf still in use. udf name: %s, ref count: %d, create time: %" PRId64 ", handle: %p", stub->udfName,
              stub->refCount, stub->createTime, stub->handle);
       UdfcFuncHandle handle = stub->handle;
       if (handle != NULL && ((SUdfcUvSession *)handle)->udfUvPipe != NULL) {
@@ -2554,7 +2554,7 @@ int32_t doSetupUdf(char udfName[], UdfcFuncHandle *funcHandle) {
   task->session->bytes = rsp->bytes;
   task->session->bufSize = rsp->bufSize;
   tstrncpy(task->session->udfName, udfName, TSDB_FUNC_NAME_LEN);
-  fnInfo("successfully setup udf func handle. udfName: %s, handle: %p", udfName, task->session);
+  fnDebug("successfully setup udf func handle. udfName: %s, handle: %p", udfName, task->session);
   *funcHandle = task->session;
   taosMemoryFree(task);
   return 0;
@@ -2732,7 +2732,7 @@ int32_t doTeardownUdf(UdfcFuncHandle handle) {
   code = udfcRunUdfUvTask(task, UV_TASK_DISCONNECT);
   TAOS_CHECK_GOTO(code, &lino, _exit);
 
-  fnInfo("tear down udf. udf name: %s, udf func handle: %p", session->udfName, handle);
+  fnDebug("tear down udf. udf name: %s, udf func handle: %p", session->udfName, handle);
   // TODO: synchronization refactor between libuv event loop and request thread
   // uv_mutex_lock(&gUdfcProxy.udfcUvMutex);
   // if (session->udfUvPipe != NULL && session->udfUvPipe->data != NULL) {

@@ -85,6 +85,10 @@ typedef struct SRpcMsg {
   int32_t        contLen;
   int32_t        code;
   SRpcHandleInfo info;
+  int64_t        xnodeTaskCheckVersion;
+  int64_t        xnodeTaskCheckDeadline;
+  int32_t        xnodeTaskCheckId;
+  int32_t        xnodeTaskCheckAttempts;
 } SRpcMsg;
 
 #define RPC_MSG_USER(pMsg)  ((pMsg)->info.conn.user)
@@ -310,6 +314,10 @@ typedef struct SRpcMsg {
   int32_t        type;
   void          *parent;
   SRpcHandleInfo info;
+  int64_t        xnodeTaskCheckVersion;
+  int64_t        xnodeTaskCheckDeadline;
+  int32_t        xnodeTaskCheckId;
+  int32_t        xnodeTaskCheckAttempts;
 
 } SRpcMsg;
 

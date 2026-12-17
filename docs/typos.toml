@@ -16,7 +16,12 @@
 [files]
 extend-exclude = ["*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.svg", "*.ico"]
 
+[default]
+extend-ignore-re = ['\bpulsar-source-ba-(?:username|password)\b']
+
 [default.extend-identifiers]
+ba_username = "ba_username"
+ba_password = "ba_password"
 BACnet = "BACnet"
 EtherTRAK = "EtherTRAK"
 Optimation = "Optimation"
@@ -26,6 +31,7 @@ ine = "ine"
 datas = "datas"
 
 [default.extend-words]
+RTO = "RTO"
 BRIN = "BRIN"
 Optimation = "Optimation"
 TRAK = "TRAK"

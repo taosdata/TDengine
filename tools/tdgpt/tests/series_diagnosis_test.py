@@ -32,10 +32,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "lib"))
 
 from lib.dynamic.algo.series_diagnosis import (
-    _MIN_SERIES_LENGTH,
     IsolationForestSeriesDiagnosisScorer,
     OCSVMSeriesDiagnosisScorer,
 )
+from lib.taosanalytics.algo.diagnosis.features import (
+    CATCH22_FEATURE_NAMES,
+    MIN_SERIES_LENGTH,
+)
+from lib.taosanalytics.algo.diagnosis.summary_features import SUMMARY_FEATURE_NAMES
 from lib.taosanalytics.handlers.series_diagnosis import (
     _MAX_SERIES_LENGTH,
     handle_series_diagnosis,
@@ -49,7 +53,7 @@ _INLIER_FEATURES = [float(i) * 0.01 for i in range(22)]
 _OUTLIER_FEATURES = [100.0 + float(i) for i in range(22)]
 
 # A minimal valid series (no pycatch22 needed; features are mocked in inference tests).
-_VALID_SERIES = [float(i % 10) for i in range(_MIN_SERIES_LENGTH + 10)]
+_VALID_SERIES = [float(i % 10) for i in range(MIN_SERIES_LENGTH + 10)]
 
 
 def _make_iforest_pkl(tmp_dir, name="iforest.pkl", with_pipeline=False):
@@ -79,10 +83,10 @@ def _make_ocsvm_pkl(tmp_dir, name="ocsvm.pkl"):
     return path
 
 
-def _write_cfg(tmp_dir, algo, model_path, name="model.json"):
+def _write_cfg(tmp_dir, algo, model_path, name="model.json", extra=None):
     path = os.path.join(tmp_dir, name)
     with open(path, "w", encoding="utf-8") as f:
-        json.dump({"algo": algo, "model_path": model_path}, f)
+        json.dump({"algo": algo, "model_path": model_path, **(extra or {})}, f)
     return path
 
 
@@ -90,7 +94,7 @@ def _mock_catch22(features):
     """Return a sys.modules patch dict that stubs pycatch22 to return *features*."""
     return patch.dict(
         "sys.modules",
-        {"pycatch22": MagicMock(catch22_all=MagicMock(return_value={"values": features}))},
+        {"pycatch22": MagicMock(catch22_all=MagicMock(return_value={"names": list(CATCH22_FEATURE_NAMES), "values": features}))},
     )
 
 
@@ -110,7 +114,7 @@ class IForestValidationTest(unittest.TestCase):
 
     def test_short_series_raises_value_error(self):
         with self.assertRaises(ValueError):
-            self._scorer([1.0] * (_MIN_SERIES_LENGTH - 1)).predict()
+            self._scorer([1.0] * (MIN_SERIES_LENGTH - 1)).predict()
 
     def test_nan_in_series_raises_value_error(self):
         series = list(_VALID_SERIES)
@@ -160,6 +164,42 @@ class IForestValidationTest(unittest.TestCase):
 
 
 # ── IsolationForest scorer: inference ────────────────────────────────────────
+
+class IForestModelDeclaredLayoutTest(unittest.TestCase):
+    """The model config declares the feature layout it was trained on (as in TDmodel)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        rng = np.random.default_rng(1)
+        model = IsolationForest(n_estimators=10, random_state=42).fit(
+            rng.normal(0, 1, (100, len(SUMMARY_FEATURE_NAMES)))
+        )
+        cls.pkl = os.path.join(cls.tmp, "summary.pkl")
+        joblib.dump(model, cls.pkl)
+
+    def _scorer(self, series, **extra):
+        cfg = _write_cfg(self.tmp, "iforest_diagnosis", self.pkl, "layout.json", extra)
+        return IsolationForestSeriesDiagnosisScorer(path=cfg, series=series)
+
+    def test_summary_layout_is_read_from_the_config(self):
+        # Only summary names are requested, so pycatch22 is never imported.
+        scorer = self._scorer(_VALID_SERIES, feature_fns=list(SUMMARY_FEATURE_NAMES))
+
+        self.assertIsInstance(scorer.predict(), float)
+
+    def test_unknown_feature_name_is_rejected(self):
+        scorer = self._scorer(_VALID_SERIES, feature_fns=["no_such_feature"])
+
+        with self.assertRaises(ValueError):
+            scorer.predict()
+
+    def test_zero_constant_policy_scores_a_constant_series(self):
+        # The catch22 group is zeroed for a constant series before pycatch22 is called.
+        scorer = self._scorer([3.0] * 20, catch22_policy="zero_constant")
+
+        self.assertIsInstance(scorer.predict(), float)
+
 
 class IForestInferenceTest(unittest.TestCase):
     """Score-correctness and pipeline-preprocessing paths."""
@@ -257,24 +297,33 @@ class SeriesDiagnosisHandlerTest(unittest.TestCase):
         self.assertEqual(result["rows"], -1)
         self.assertIn("data", result["msg"])
 
+    def _deployed_service(self):
+        """A deployed model consumes a single series, not a dataset."""
+        return patch(
+            "lib.taosanalytics.handlers.series_diagnosis.loader.get_service",
+            return_value=MagicMock(dataset_input=False),
+        )
+
     def test_multi_column_data_rejected(self):
-        result = self._call({
-            "algo": "iforest_diagnosis",
-            "data": [[1.0] * 60, [2.0] * 60],
-        })
+        with self._deployed_service():
+            result = self._call({
+                "algo": "iforest_diagnosis",
+                "data": [[1.0] * 60, [2.0] * 60],
+            })
         self.assertEqual(result["rows"], -1)
-        self.assertIn("1 column", result["msg"])
+        self.assertIn("exactly 1 series", result["msg"])
 
     def test_series_too_long_rejected(self):
-        result = self._call({
-            "algo": "iforest_diagnosis",
-            "data": [[1.0] * (_MAX_SERIES_LENGTH + 1)],
-        })
+        with self._deployed_service():
+            result = self._call({
+                "algo": "iforest_diagnosis",
+                "data": [[1.0] * (_MAX_SERIES_LENGTH + 1)],
+            })
         self.assertEqual(result["rows"], -1)
         self.assertIn("too long", result["msg"])
 
     def test_valid_request_routes_to_scorer(self):
-        with patch(
+        with self._deployed_service(), patch(
             "lib.taosanalytics.handlers.series_diagnosis.do_series_diagnosis",
             return_value=0.42,
         ):

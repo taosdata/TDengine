@@ -110,6 +110,8 @@ typedef struct STokenBucket       STokenBucket;
 #define STREAM_RESULT_ADMISSION_FRAME_MAGIC         UINT32_C(0x4e575241)
 #define STREAM_RESULT_ADMISSION_VERSION             1
 #define STREAM_RESULT_ADMISSION_TIMEOUT_MS          5000
+#define STREAM_VTABLE_RETRY_PROGRESS_FRAME_MAGIC    UINT32_C(0x4e575652)
+#define STREAM_VTABLE_RETRY_PROGRESS_FRAME_VERSION  1
 
 typedef enum EStreamRunnerFetchType {
   STREAM_RUNNER_FETCH_LEGACY = 0,
@@ -228,6 +230,12 @@ typedef struct SStateWinTrigger {
   col_id_t trueForDurationTagColId;  // 0 = use trueForDuration literal; otherwise PARTITION BY tag
   col_id_t trueForCountTagColId;     // 0 = use trueForCount literal; otherwise PARTITION BY tag
   void*   expr;  // serialized nodelist
+  int32_t startTrueForType;
+  int32_t startTrueForCount;
+  int64_t startTrueForDuration;
+  int32_t endTrueForType;
+  int32_t endTrueForCount;
+  int64_t endTrueForDuration;
 } SStateWinTrigger;
 
 typedef struct SSlidingTrigger {
@@ -1505,8 +1513,10 @@ typedef struct SSTriggerPullRequest {
   SStreamManualRecalcAttemptId manualAttempt;         // does not serialize
   uint32_t          retryCount;  // does not serialize
   int64_t           retryDueNs;  // does not serialize, earliest re-send of a retried pull
+  bool              waitForReaderBinding;
   uint64_t                     timeAlignWalRound;    // WAL reads for an admitted TIME_ALIGN round
   uint64_t                     timeAlignWalRequest;  // stable across a transport retry
+  bool                         supportsTaskNotReady;
 } SSTriggerPullRequest;
 
 #define STREAM_TIME_ALIGN_WAL_CHECK_CELLS 256
@@ -1586,6 +1596,7 @@ typedef struct SSTriggerTsdbMetaRequest {
   int64_t              ver;
   uint64_t             roundId;
   uint64_t             requestId;  // reused when retrying this metadata page
+  SArray*              uids;
 } SSTriggerTsdbMetaRequest;
 
 typedef struct SSTriggerTsdbTsDataRequest {
@@ -1595,6 +1606,7 @@ typedef struct SSTriggerTsdbTsDataRequest {
   int64_t              skey;
   int64_t              ekey;
   int64_t              ver;
+  int64_t              historyTagVersion;
 } SSTriggerTsdbTsDataRequest;
 
 typedef struct SSTriggerTsdbTriggerDataRequest {
@@ -1603,6 +1615,7 @@ typedef struct SSTriggerTsdbTriggerDataRequest {
   int64_t              gid;    // optional, 0 by default
   int8_t               order;  // 1 for asc, 2 for desc
   int64_t              ver;
+  int64_t              historyTagVersion;
 } SSTriggerTsdbTriggerDataRequest;
 
 typedef struct SSTriggerTsdbCalcDataRequest {
@@ -1611,6 +1624,7 @@ typedef struct SSTriggerTsdbCalcDataRequest {
   int64_t              skey;
   int64_t              ekey;
   int64_t              ver;
+  int64_t              historyTagVersion;
 } SSTriggerTsdbCalcDataRequest;
 
 typedef struct SSTriggerTsdbDataRequest {
@@ -1630,6 +1644,9 @@ typedef struct SSTriggerWalMetaNewRequest {
   int64_t              ctime;    // inclusive ingest-time cutoff in ns; INT64_MAX means no cutoff
   bool                 withGroupColVals;
   uint64_t             requestId;  // stable across retries; acknowledges the previous response
+  bool                 requireAllVersions;
+  int64_t              historyVersion;
+  SArray*              historyGroups;
 } SSTriggerWalMetaNewRequest;
 
 typedef enum {
@@ -1661,6 +1678,7 @@ typedef struct SSTriggerWalNewRsp {
   SArray*              groupInfos;  // SArray<SStreamGroupInfoWithId>
   int64_t              ver;
   int64_t              verTime;  // us
+  int64_t              checkedHistoryVersion;
 
   // The following fields are not serialized and only used by the reader task
   SSHashObj*           uidHash;
@@ -1675,6 +1693,7 @@ typedef struct SSTriggerWalDataNewRequest {
   SSTriggerPullRequest base;
   SArray*              versions;  // SArray<int64_t>
   SSHashObj*           ranges;    // SSHash<gid, {skey, ekey}>
+  bool                 requireAllVersions;  // fail if WAL retention removed any requested version
 } SSTriggerWalDataNewRequest;
 
 typedef struct SSTriggerWalMetaDataNewRequest {
@@ -1683,6 +1702,9 @@ typedef struct SSTriggerWalMetaDataNewRequest {
   int64_t              endVer;  // exclusive upper bound; 0 means unbounded, -1 an empty aligned page at cursor 0
   bool                 withGroupColVals;
   uint64_t             requestId;  // stable across retries; acknowledges the previous response
+  bool                 requireAllVersions;
+  int64_t              historyVersion;
+  SArray*              historyGroups;
 } SSTriggerWalMetaDataNewRequest;
 
 typedef struct SSTriggerGroupColValueRequest {
@@ -1770,6 +1792,7 @@ typedef struct SVTableRefResolveReq {
 } SVTableRefResolveReq;
 
 typedef struct SVTableRefResolveRspItem {
+  int64_t physicalUid;  // Zero when the peer does not supply a physical identity.
   int32_t  code;
   bool     terminated;
   SVTableRefResolveItem nextRef;                 // doubly-purpose: next-hop ref OR terminal physical (kind=COL)
@@ -1974,6 +1997,8 @@ typedef struct SSTriggerCalcParam {
   int64_t triggerTime;  // _tlocaltime
 
   int32_t notifyType;           // See also: ESTriggerEventType
+  bool    hasPrevWindow;
+  int8_t  snapshotEventType;
   char*   eventConditionPath;   // _event_condition_path
   char*   extraNotifyContent;   // NULL if not available
   char*   resultNotifyContent;  // does not serialize
@@ -1982,10 +2007,9 @@ typedef struct SSTriggerCalcParam {
   // Keep the legacy plain prefix unchanged; these values use a separate wire frame.
   int64_t prevWstart;  // _tpre_wstart
   int64_t prevWend;    // _tpre_wend
-  bool    hasPrevWindow;
   // Trigger-local snapshot identity; not serialized to readers or runners.
   int64_t countWindowIndex;
-  int8_t  snapshotEventType;
+  SArray* stateEndKey;
 } SSTriggerCalcParam;
 
 void tCopySTriggerCalcParamValues(SSTriggerCalcParam* pDest, const SSTriggerCalcParam* pSource);
@@ -2052,6 +2076,9 @@ typedef struct SSTriggerCalcRequest {
   SStreamAncestorContext* pAncestorContext;
   SStreamContextFrames*   pContextFrames;  // optional owned validated frame copy
   int64_t derivativeLogEpoch;  // frozen single-point configuration or history-round identity
+  // Already-notified prefix of a notify-only vtable batch, carried by the Trigger
+  // across NEED_REDEPLOY retries. Zero during the first attempt.
+  int32_t vtableCompletedWins;
 
   SStreamResultAdmission resultAdmission;
 
@@ -2062,11 +2089,16 @@ typedef struct SSTriggerCalcRequest {
   bool    brandNew;   // no serialize
   int32_t execId;     // no serialize
   int32_t curWinIdx;  // no serialize
+  int32_t vtableRetryStartWins;   // no serialize, inbound completed-window count
+  void*   pVtableRetryRsp;        // no serialize, preallocated response buffer
+  int32_t vtableRetryRspLen;      // no serialize, preallocated capacity or encoded length
+  bool    vtableRetryRspRetain;   // no serialize, caller owns the encoded progress buffer
   void*   pOutBlock;  // no serialize
   SStreamRunnerFetchFrame      outFrame;   // no serialize, owned runner output
   bool                         runnerEogBatch;        // no serialize, negotiated fetch capability
   SStreamRunnerFetchBatch      outBatch;              // no serialize, owned runner output
   bool                         outFinished;           // no serialize
+  bool                         forceFetchCompleted;    // local copy of the single-response Fetch request flag
   uint64_t progressStepId;        // no serialize
   uint64_t progressRequestToken;  // no serialize
   SStreamManualRecalcAttemptId manualAttempt;         // no serialize
@@ -2082,6 +2114,13 @@ void    tDestroySSTriggerGroupCalcInfo(void* ptr);
 void    tDestroySSTriggerGroupReadInfo(void* ptr);
 void    tDestroySSTriggerGroupReadInfoArray(void* ptr);
 void    tDestroySTriggerCalcRequest(SSTriggerCalcRequest* pReq);
+
+typedef struct SSTriggerCalcResponse {
+  int32_t vtableCompletedWins;
+} SSTriggerCalcResponse;
+
+int32_t tSerializeSTriggerCalcResponse(void* buf, int32_t bufLen, const SSTriggerCalcResponse* pRsp);
+int32_t tDeserializeSTriggerCalcResponse(const void* buf, int32_t bufLen, SSTriggerCalcResponse* pRsp);
 
 typedef struct SSTriggerDropRequest {
   int64_t streamId;
@@ -2103,6 +2142,10 @@ typedef enum ESTriggerCtrlType {
   STRIGGER_CTRL_CALC_RETRY = 2,
   STRIGGER_CTRL_WAL_CHECKPOINT = 3,
   STRIGGER_CTRL_GROUP_COL_RETRY = 4,
+  STRIGGER_CTRL_REBIND_READER = 5,
+  STRIGGER_CTRL_READER_INFO = 6,
+  STRIGGER_CTRL_READER_BOUND = 7,
+  STRIGGER_CTRL_HISTORY_PULL_RETRY = 8,
 } ESTriggerCtrlType;
 
 typedef enum {
@@ -2116,6 +2159,7 @@ typedef struct SSTriggerCtrlRequest {
   int64_t           streamId;
   int64_t           taskId;
   int64_t           sessionId;
+  int64_t           readerTaskId;
 } SSTriggerCtrlRequest;
 
 int32_t tSerializeSTriggerCtrlRequest(void* buf, int32_t bufLen, const SSTriggerCtrlRequest* pReq);
@@ -2163,6 +2207,9 @@ typedef struct SStreamRuntimeFuncInfo {
   // Borrowed from the local runner; never serialized with calculation requests.
   struct SStreamDerivativeLogState* pDerivativeLogState;
   int64_t derivativeLogEpoch;
+
+  // Runner-local clock shared across fetches of one calculation.
+  int64_t statementTimeNs;
 } SStreamRuntimeFuncInfo;
 
 /** Borrowed members require the source to outlive this view. After prepare, keep

@@ -1,0 +1,48 @@
+import Link from '@docusaurus/Link';
+
+## 14. AVEVA Historian 读取参数 {#aveva-historian-读取参数}
+
+下面 16 个命名查询键中，有一个加密别名和一个内部保留的任务标识，并不对应 16 个独立功能，也不是独立的 CLI 选项。共享的高级、映射和目标写入参数不在本表范围内；完整操作和界面初值见 [AVEVA Historian](../03-data-ingestion/06-industrial/04-aveva.md)。
+
+地址结构为 `historian://USER:PASSWORD@host:1433`，驱动别名为 `avevaHistorian`。主机、用户名和密码必需，只使用第一个地址，端口默认 `1433`，源数据库固定为 `Runtime`。整个 DSN 要加 shell 引号；密码、日期偏移中的加号等保留字符仍要 URL 编码。本表不是脱离任务上下文就能独立完成迁移或恢复的 CLI 教程。
+
+### 14.1 连接与安全 {#连接与安全}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="historian-source-encryption" /> `encryption`<br />加密级别字符串，不区分大小写但不去除空白 | 未覆盖客户端默认；TLS 构建启用时 Required，否则 NotSupported<br />单位：无 | 按源端安全要求显式确认；建立源连接 | 接受 Off、On、Required、NotSupported 和 not_supported。非空值优先于 encryptionLevel；未知的非空值告警后回退 Off，这不代表安全地拒绝了错误配置。Off 的登录阶段仍可能参与 TLS 协商；加密级别不能代替服务器身份校验，本入口始终信任服务器证书。界面初值不是直接 DSN 的默认值，发行包的构建条件要另行核对。 |
+| <Link id="historian-source-encryptionlevel" /> `encryptionLevel`<br />encryption 的别名 | 无单独默认<br />单位：无 | 否；encryption 缺省或为空字符串时使用 | 取值和安全限制见 encryption。两个键都会解析，不建议同时填写；空白串不是空字符串，未知值也不会回退到另一个别名。不要套用 SQL Server 入口区分大小写或未知值回退的规则。 |
+| <Link id="historian-source-connection-timeout" /> `connection_timeout`<br />64 位无符号整数 | 120；显式 0 提升为 1<br />单位：秒 | 否；每次 TCP 建立连接 | 只限制 TCP 建连，不覆盖后续的 TDS/TLS 登录、SQL 执行或整个取样请求。空字符串按默认值处理，非数字或只有空白会报错；不能把它当作慢查询的中止配置。它和 Oracle 同名键的空闲连接回收含义不同。 |
+| <Link id="historian-source-reconnect-times" /> `reconnect_times`<br />非负整数 | 10；显式 0 提升为 1<br />单位：每次重连流程的尝试次数 | 否；正式查询失败进入重连流程 | 第一次尝试立即执行，后续每次尝试前等待 reconnect_interval。首次连接、连通性检查和取样不走这个重连循环；重连次数不是整个任务可以失败的总次数，也不保证数据转换错误自动恢复。 |
+| <Link id="historian-source-reconnect-interval" /> `reconnect_interval`<br />64 位无符号整数 | 5；显式 0 提升为 1<br />单位：秒 | 否；同一重连流程的第二次及后续尝试前 | 它不是首次连接前的等待，也不是源查询的轮询间隔。重连成功后仍要核对中断范围；不要把恢复连接当成历史数据补齐，也不要当成没有重复的证明。 |
+
+### 14.2 采集与窗口 {#采集与窗口}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="historian-source-mode" /> `mode`<br />migrate 或 synchronize，区分大小写 | 无默认<br />单位：无 | 是；取样与正式采集配置 | migrate 只允许 History，执行有界的历史迁移；synchronize 可以选择 History 或 Live。History 持续模式在后台补齐启动前的历史，并轮询后续存档；Live 只轮询当前值。两种同步都不能靠连接正常或新值正常来证明历史完整。 |
+| <Link id="historian-source-table" /> `table`<br />Runtime.dbo.History 或 Runtime.dbo.Live，区分大小写 | 无默认<br />单位：无 | 是；取样与正式采集 | migrate 和 Live 组合会报错。History 查询使用 wwRetrievalMode='full'；Live 不保存轮询期间已被后续值替代的变化。取样的筛选条件与正式 Live 查询不同，应按所选模式分别验收。 |
+| <Link id="historian-source-tags" /> `tags`<br />英文逗号分隔的标签字符串 | `*`<br />单位：标签列表 | 首次应显式限定获准标签；标签选择和数据查询 | 不会逐项去掉空格或剔除空项，也不要留尾部逗号。History 和取样会先展开带 `*` 的条件，并排除 Sys 开头的标签；正式 Live 只有单独写 `*` 才表示全部非系统标签，其余按精确名称查询，`ABC*` 不会自动展开。取样成功，不能证明同样的通配条件在正式 Live 中也生效。 |
+| <Link id="historian-source-taglistsize" /> `tagListSize`<br />至少 1 的整数 | 10<br />单位：标签每组 | 否；History 历史及后续查询的标签分组 | 1 合法，0 报错；标签组大小不是读取并发数，也不是每批行数或每秒标签数。Live 不按这套历史分组机制轮询。先用单个标签、较短范围确认结果，再扩大范围。 |
+| <Link id="historian-source-begindatetime" /> `beginDateTime`<br />RFC 3339 时间点，含 Z 或偏移 | 无默认<br />单位：时间点 | History 必填；历史迁移和 History 补历史起点；取样也使用 | 结束必须晚于开始；配置接受相等或反向的范围，不代表会迁移数据。原服务任务已有的断点可能覆盖这个起点。输入按 UTC 解析，查询和返回的无偏移时间如何解释仍受实际读取主机的时区影响，跨夏令时的历史要单独核对。Live 的正式轮询不靠它回读历史。 |
+| <Link id="historian-source-enddatetime" /> `endDateTime`<br />RFC 3339 时间点，含 Z 或偏移 | 无默认<br />单位：时间点 | migrate + History 必填；有界迁移的排他上界；取样也使用 | 迁移按包含开始、不包含结束的方式查询，结束必须晚于开始。History 持续同步正式执行时以启动时间分界，随后持续轮询，不用这个键设置停止时间；Live 的正式查询也不用它。不要用受这个边界影响的样例，推断正式持续任务的终止条件。 |
+| <Link id="historian-source-timewindow" /> `timeWindow`<br />非负时长可解析，但运行必须大于零 | 1d<br />单位：显式时长；裸数字为秒 | 历史读取须为正值；迁移和 History 启动前补历史 | 把历史范围切成连续的左闭右开窗口，最后一个窗口截止到结束点；零值可以被解析，但窗口不会推进，可能一直查询空范围，不能使用。它不是 History 后续的轮询窗口，也不是 Live 频率或总超时。支持 1h、10s 等写法，先从较短的正窗口开始。 |
+| <Link id="historian-source-retrieveinterval" /> `retrieveInterval`<br />至少 1 秒的时长，可含小数秒 | 10s<br />单位：显式时长；裸数字为秒 | 否；History 后续轮询与 Live 轮询之间的等待 | 1s 合法，小于 1s 会报错。处理完成后才等待，不是严格固定的采样频率，也不是源端存档分辨率。History 持续阶段第一次会先等待 tolerance 加上这个间隔，再从启动分界开始查询；不能用等待时长推断已经丢掉或补回了多少变化。 |
+| <Link id="historian-source-tolerance" /> `tolerance`<br />非负时长 | 0ms<br />单位：显式时长；裸数字为秒，不是界面毫秒 | 按源端迟到范围设置；History 持续阶段推迟读取上界 | 每一轮的上界是当前时间减去这个值，下一轮接着上一轮的上界，不回扫已经完成的窗口。超过容忍时长才入库的记录可能遗漏，能不能读到还取决于实际查询的时刻；已完成窗口内后来入库的记录不会自动回扫。Live 和启动前补历史不会因此获得同样的迟到补偿。推荐写 500ms、5s，避免把 tolerance=500 当成 500 毫秒。 |
+| <Link id="historian-source-sample-data-limit" /> `sample_data_limit`<br />大于 0 的整数 | 3<br />单位：取样 TOP N 上限 | 否；从服务器检索样例 | 先取最多 N 个标签，再对数据取最多 N 条；不保证每个标签都有 N 行，也没有规定结果的排序。标签查询没有匹配时，取样会回退到其他非 Sys 标签的数据，样例非空不能证明原标签条件匹配；正式采集零匹配仍会失败。先确认标签存在，样例标识不符就立即停止，不要据此建模或启动。正式读取不受这个值限制总量、查询成本或速度，不能直接套用同名关系库参数。 |
+
+### 14.3 内部保留 {#内部保留}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="historian-source-taskid" /> `taskId`<br />可选 64 位有符号整数 | 未设置；非法值告警后按未设置<br />单位：无 | 用户不要自行设置；配置可解析，正式执行由服务任务上下文覆盖 | 保留这一项是为了辨识配置，它不是公共的断点覆盖接口。自行设置不会让独立 CLI 获得服务任务的恢复身份，也不能保证持久保存迁移或实时进度。要用原服务任务恢复，并按中断窗口验收。 |
+
+### 14.4 安全与验收 {#安全与验收}
+
+本入口即使指定 `encryption=Required`，仍不校验服务器证书的身份；也没有可以直接照搬 SQL Server 入口的 `trust_cert` 或 `trust_cert_ca` 查询键。未知的加密名称会回退 Off，不能把连接成功当成完成身份校验或满足安全策略。需要严格身份校验时，先与技术支持确认交付方案，不要自行添加同名配置。
+
+历史迁移要求结束晚于开始，`timeWindow` 必须大于零；解析接受零不代表可用，零窗口可能一直查询空范围而不推进。本入口的时长裸数字按秒解析，推荐显式写 `1h`、`10s`、`500ms`；`tolerance=500` 是 500 秒，不是界面上的 500 毫秒。
+
+History 迁移按左闭右开窗口、`wwRetrievalMode='full'` 读取；持续同步的容忍时长用来推迟查询上界，不回扫已完成的窗口。Live 只有单独写 `*` 才表示全部非系统标签，其余要填精确名称；`ABC*` 即使能取样，也不能证明正式 Live 会展开。同一时间范围要分别验收历史完整性和持续新值，运行状态正常或新值正常都不能证明历史补齐成功。
+
+`taskId` 不是可以自行指定的恢复位点；要保存原服务任务，恢复后核对中断窗口。取样、首次连接、重连、源时区和夏令时边界要分别验收，见指南和 [重启、断点与存储转发](../08-operations/04-restart-and-recovery.md)。

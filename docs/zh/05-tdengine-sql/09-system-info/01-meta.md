@@ -347,7 +347,7 @@ WHERE name = 'test';
 | 3   | `service_time` | VARCHAR(19) | 服务时间 |
 | 4   | `expired`      | VARCHAR(5)  | 是否到期 |
 | 5   | `state`        | VARCHAR(9)  | 授权状态 |
-| 6   | `timeseries`   | VARCHAR(43) | 授权测点数量 |
+| 6   | `timeseries`   | VARCHAR(43) | 授权测点数量，统计范围见 [测点统计范围](../../12-operations-and-tooling/03-components/09-license-center/04-timeseries.md) |
 | 7   | `dnodes`       | VARCHAR(21) | 授权 `dnode` 数量。关键字列，查询时需用反引号转义（如 `` `dnodes` ``） |
 | 8   | `cpu_cores`    | VARCHAR(21) | 授权 CPU 核心数量 |
 | 9   | `vnodes`       | VARCHAR(21) | 授权 `vnode` 数量。关键字列，查询时需用反引号转义（如 `` `vnodes` ``） |
@@ -1064,6 +1064,9 @@ WHERE name = 'test';
 | 8   | `vgroup_id`   | INT          | `vgroup` ID |
 | 9   | `ref_version` | INT          | ref_version |
 | 10  | `col_type`    | INT          | col_type |
+| 11  | `source_type` | TINYINT      | 当前引用的来源类型，0 表示本地或无引用，1 表示不含 schema 的外部引用，2 表示含 schema 的外部引用 |
+
+从不含 `source_type` 列的版本滚动升级时，建议在升级前暂停虚拟超级表查询和依赖这些查询的流计算。新查询计划向旧节点请求该列时，执行器可能误判引用来源，导致查询失败或返回错误结果。待所有服务端节点和相关客户端完成升级后，重新建立连接并核对查询结果，再恢复相关业务。
 
 ## INS_VIRTUAL_TABLES_REFERENCING
 
@@ -1081,6 +1084,9 @@ WHERE name = 'test';
 | 8   | `type`                | INT          | 类型 |
 | 9   | `err_code`            | BIGINT       | err_code |
 | 10  | `err_msg`             | VARCHAR(512) | err_msg |
+| 11  | `reference_alias`     | VARCHAR(64)  | REFERENCE 引用的别名 |
+| 12  | `reference_object`    | VARCHAR(392) | REFERENCE 引用的外部对象 |
+| 13  | `reference_time_column` | VARCHAR(64) | REFERENCE 引用的时间列 |
 
 ## INS_VNODES
 

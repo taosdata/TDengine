@@ -43,6 +43,12 @@ extern "C" {
 
 // clang-format on
 
+struct SStreamTriggerReaderInfo;
+int32_t vnodeGetWalTagVersion(SVnode* pVnode, struct SStreamTriggerReaderInfo* pReader, int64_t version,
+                              int64_t firstVersion, tb_uid_t uid, int64_t* pVersion);
+int32_t vnodeGetStateHistoryTagVersion(SVnode* pVnode, struct SStreamTriggerReaderInfo* pReader,
+                                      int64_t historyVersion, tb_uid_t uid, int64_t* pVersion);
+
 // vnodeCfg.c
 extern const SVnodeCfg vnodeCfgDefault;
 

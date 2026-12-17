@@ -16,7 +16,9 @@
  */
 
 /*
- * Regression tests for TD-SEC-2026-034 / GHSA-c6c6-fm4m-fj5w:
+ * Regression tests for vnode management lifecycle and request validation.
+ *
+ * TD-SEC-2026-034 / GHSA-c6c6-fm4m-fj5w:
  * SCreateVnodeReq.replica (an int8 read straight off the wire) was used as a loop bound when filling
  * SSyncCfg.nodeInfo[TSDB_MAX_REPLICA + TSDB_MAX_LEARNER_REPLICA], with no upper-bound check, so a
  * replica value above the array capacity overflowed it (a stack array in vmProcessCreateVnodeReq).
@@ -25,7 +27,10 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <limits>
+#include <thread>
+#include <vector>
 
 extern "C" {
 #include "tmsg.h"
@@ -202,6 +207,170 @@ TEST(vmReplicaCfg, vnodeAlterReplicaRejectsOversizedReplica) {
   terrno = 0;
   EXPECT_LT(vnodeAlterReplica("vnode/vnode2", &req, 0, NULL), 0);
   EXPECT_EQ(terrno, TSDB_CODE_INVALID_MSG);
+}
+
+TEST(vmReplicaCfg, validatesPrimaryDiskIdRange) {
+  EXPECT_TRUE(vmIsPrimaryDiskIdValid(0, 1));
+  EXPECT_TRUE(vmIsPrimaryDiskIdValid(2, 3));
+  EXPECT_TRUE(vmIsPrimaryDiskIdValid(TFS_MAX_DISKS_PER_TIER - 1, TFS_MAX_DISKS_PER_TIER));
+  EXPECT_FALSE(vmIsPrimaryDiskIdValid(-1, 3));
+  EXPECT_FALSE(vmIsPrimaryDiskIdValid(3, 3));
+  EXPECT_FALSE(vmIsPrimaryDiskIdValid(TFS_MAX_DISKS_PER_TIER, TFS_MAX_DISKS_PER_TIER));
+  EXPECT_FALSE(vmIsPrimaryDiskIdValid(std::numeric_limits<int32_t>::max(), 3));
+  EXPECT_FALSE(vmIsPrimaryDiskIdValid(0, 0));
+}
+
+class VnodeCreatingState : public testing::Test {
+ protected:
+  void SetUp() override {
+    ASSERT_EQ(taosThreadRwlockInit(&mgmt_.hashLock, nullptr), 0);
+    mgmt_.runngingHash =
+        taosHashInit(TSDB_MIN_VNODES, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT), true, HASH_ENTRY_LOCK);
+    ASSERT_NE(mgmt_.runngingHash, nullptr);
+    mgmt_.creatingHash =
+        taosHashInit(TSDB_MIN_VNODES, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT), true, HASH_ENTRY_LOCK);
+    ASSERT_NE(mgmt_.creatingHash, nullptr);
+  }
+
+  void TearDown() override {
+    freeVnodeHash(mgmt_.creatingHash);
+    freeVnodeHash(mgmt_.runngingHash);
+    (void)taosThreadRwlockDestroy(&mgmt_.hashLock);
+  }
+
+  void addRunningVnode(int32_t vgId, int32_t diskPrimary, bool failed, SVnode *pImpl = nullptr) {
+    SVnodeObj *pVnode = static_cast<SVnodeObj *>(taosMemoryCalloc(1, sizeof(SVnodeObj)));
+    ASSERT_NE(pVnode, nullptr);
+    pVnode->vgId = vgId;
+    pVnode->diskPrimary = diskPrimary;
+    pVnode->failed = failed;
+    pVnode->pImpl = pImpl;
+    ASSERT_EQ(taosHashPut(mgmt_.runngingHash, &vgId, sizeof(int32_t), &pVnode, sizeof(SVnodeObj *)), 0);
+  }
+
+  SVnodeMgmt mgmt_ = {};
+
+ private:
+  static void freeVnodeHash(SHashObj *pHash) {
+    if (pHash != nullptr) {
+      void *pIter = taosHashIterate(pHash, nullptr);
+      while (pIter != nullptr) {
+        SVnodeObj **ppVnode = static_cast<SVnodeObj **>(pIter);
+        if (ppVnode != nullptr && *ppVnode != nullptr) {
+          taosMemoryFree((*ppVnode)->path);
+          taosMemoryFree(*ppVnode);
+        }
+        pIter = taosHashIterate(pHash, pIter);
+      }
+      taosHashCleanup(pHash);
+    }
+  }
+};
+
+TEST_F(VnodeCreatingState, keepsFirstReservation) {
+  ASSERT_EQ(vmReserveVnodeCreation(&mgmt_, 7, 2, false), 0);
+  EXPECT_EQ(vmReserveVnodeCreation(&mgmt_, 7, 5, false), TSDB_CODE_VND_ALREADY_EXIST);
+
+  int32_t    vgId = 7;
+  SVnodeObj *pCreating = nullptr;
+  ASSERT_EQ(taosHashGetDup(mgmt_.creatingHash, &vgId, sizeof(int32_t), &pCreating), 0);
+  ASSERT_NE(pCreating, nullptr);
+  EXPECT_EQ(pCreating->diskPrimary, 2);
+}
+
+TEST_F(VnodeCreatingState, releasesReservationAfterOwnedCreationFinishes) {
+  ASSERT_EQ(vmReserveVnodeCreation(&mgmt_, 9, 3, false), 0);
+  vmCleanPrimaryDisk(&mgmt_, 9);
+  EXPECT_EQ(taosHashGetSize(mgmt_.creatingHash), 0);
+
+  EXPECT_EQ(vmReserveVnodeCreation(&mgmt_, 9, 4, false), 0);
+  int32_t    vgId = 9;
+  SVnodeObj *pCreating = nullptr;
+  ASSERT_EQ(taosHashGetDup(mgmt_.creatingHash, &vgId, sizeof(int32_t), &pCreating), 0);
+  ASSERT_NE(pCreating, nullptr);
+  EXPECT_EQ(pCreating->diskPrimary, 4);
+}
+
+TEST_F(VnodeCreatingState, allowsOnlyOneConcurrentReservationPerVgId) {
+  constexpr int32_t        kThreadCount = 16;
+  std::atomic<int32_t>     ready(0);
+  std::atomic<bool>        start(false);
+  std::atomic<int32_t>     succeeded(0);
+  std::atomic<int32_t>     alreadyExists(0);
+  std::vector<std::thread> threads;
+  threads.reserve(kThreadCount);
+
+  for (int32_t i = 0; i < kThreadCount; ++i) {
+    threads.emplace_back([&, i] {
+      ready.fetch_add(1);
+      while (!start.load()) {
+        std::this_thread::yield();
+      }
+
+      int32_t code = vmReserveVnodeCreation(&mgmt_, 11, i, false);
+      if (code == 0) {
+        succeeded.fetch_add(1);
+      } else if (code == TSDB_CODE_VND_ALREADY_EXIST) {
+        alreadyExists.fetch_add(1);
+      }
+    });
+  }
+
+  while (ready.load() != kThreadCount) {
+    std::this_thread::yield();
+  }
+  start.store(true);
+  for (std::thread &thread : threads) {
+    thread.join();
+  }
+
+  EXPECT_EQ(succeeded.load(), 1);
+  EXPECT_EQ(alreadyExists.load(), kThreadCount - 1);
+  EXPECT_EQ(taosHashGetSize(mgmt_.creatingHash), 1);
+}
+
+TEST_F(VnodeCreatingState, runningVnodeBlocksLateReservation) {
+  addRunningVnode(13, 4, false);
+
+  EXPECT_EQ(vmReserveVnodeCreation(&mgmt_, 13, 4, false), TSDB_CODE_VND_ALREADY_EXIST);
+  EXPECT_EQ(taosHashGetSize(mgmt_.creatingHash), 0);
+}
+
+TEST_F(VnodeCreatingState, liveRunningVnodeBlocksFailedReplacement) {
+  addRunningVnode(15, 6, false);
+
+  EXPECT_EQ(vmReserveVnodeCreation(&mgmt_, 15, 6, true), TSDB_CODE_VND_ALREADY_EXIST);
+  EXPECT_EQ(taosHashGetSize(mgmt_.creatingHash), 0);
+}
+
+TEST_F(VnodeCreatingState, onlyFailedRunningVnodeCanBeReplaced) {
+  addRunningVnode(17, 8, true);
+
+  EXPECT_EQ(vmReserveVnodeCreation(&mgmt_, 17, 8, false), TSDB_CODE_VND_ALREADY_EXIST);
+  EXPECT_EQ(taosHashGetSize(mgmt_.creatingHash), 0);
+  EXPECT_EQ(vmReserveVnodeCreation(&mgmt_, 17, 8, true), 0);
+  EXPECT_EQ(taosHashGetSize(mgmt_.creatingHash), 1);
+}
+
+TEST_F(VnodeCreatingState, failedCleanupOnlyRemovesTheRequestOwnedRunningEntry) {
+  char    requestImplStorage = 0;
+  char    otherImplStorage = 0;
+  SVnode *pRequestImpl = reinterpret_cast<SVnode *>(&requestImplStorage);
+  SVnode *pOtherImpl = reinterpret_cast<SVnode *>(&otherImplStorage);
+  addRunningVnode(19, 9, true, pRequestImpl);
+
+  int32_t    vgId = 19;
+  SVnodeObj *pVnode = nullptr;
+  ASSERT_EQ(taosHashGetDup(mgmt_.runngingHash, &vgId, sizeof(int32_t), &pVnode), 0);
+  ASSERT_NE(pVnode, nullptr);
+
+  vmCloseFailedVnode(&mgmt_, vgId, pOtherImpl);
+  EXPECT_EQ(taosHashGetSize(mgmt_.runngingHash), 1);
+
+  vmCloseFailedVnode(&mgmt_, vgId, pRequestImpl);
+  EXPECT_EQ(taosHashGetSize(mgmt_.runngingHash), 0);
+  taosMemoryFree(pVnode->path);
+  taosMemoryFree(pVnode);
 }
 
 int main(int argc, char **argv) {

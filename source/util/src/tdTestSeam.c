@@ -38,6 +38,8 @@ void *gTdSeam_taosArrayAddBatch = NULL;
 void *gTdSeam_tdbTbcNext = NULL;
 void *gTdSeam_tdbTbcMoveTo = NULL;
 void *gTdSeam_tdbTbcMoveToNext = NULL;
+void *gTdSeam_tdbTbcMoveToPrev = NULL;
+void *gTdSeam_tdbTbcGet = NULL;
 
 void *gTdSeam_metaFetchEntryByUid = NULL;
 void *gTdSeam_metaFetchEntryFree = NULL;
@@ -51,6 +53,7 @@ void *gTdSeam_metaTxnMetaGet = NULL;
 void *gTdSeam_metaTxnMetaUpsert = NULL;
 void *gTdSeam_metaMarkTableTxnStatus = NULL;
 void *gTdSeam_metaBumpVtableGen = NULL;
+void *gTdSeam_metaBumpVtableSuidGen = NULL;
 void *gTdSeam_metaTagFilterCachesClearAll = NULL;
 void *gTdSeam_metaTagFilterCachesClearSuid = NULL;
 void *gTdSeam_metaRLock = NULL;

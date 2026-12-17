@@ -63,7 +63,7 @@ int32_t stTimeAlignApply(SSTimeAlignState* state, uint64_t uid, const SArray* sl
 struct SFilterInfo;
 int32_t stTimeAlignApplyFiltered(SSTimeAlignState* state, uint64_t uid, const SArray* slots, int32_t tsSlot,
                                  SSDataBlock* block, struct SFilterInfo* filter, const SArray* sourceTimes,
-                                 int32_t timeOffset);
+                                 int32_t timeOffset, SArray* rowOrigins);
 // Repeated realtime sliding passes read the same raw slice from its initial candidate.
 int32_t stTimeAlignSavePassStart(SSTimeAlignState* state, uint64_t uid);
 void    stTimeAlignFinishPass(SSTimeAlignState* state, bool replay);

@@ -182,7 +182,29 @@ next_value:
     if (MATCH(TK_NK_LP)) {
       ADVANCE();
       if (!MATCH(TK_NK_RP)) {
-        RETURN_EXPECTING("`)`");
+        if (!MATCH(TK_NK_INTEGER)) {
+          RETURN_EXPECTING("`)`");
+        }
+        // Accept only fsp 0..6 here, so the fallback reports the same parameter
+        // error as the full parser instead of deferring it to translation.
+        int64_t fsp = 0;
+        bool    fspValid = token.n > 0;
+        for (int32_t i = 0; fspValid && i < token.n; ++i) {
+          if (token.z[i] < '0' || token.z[i] > '9') {
+            fspValid = false;
+          } else {
+            fsp = fsp * 10 + (token.z[i] - '0');
+            fspValid = fsp <= 6;
+          }
+        }
+        if (!fspValid) {
+          (void)snprintf(pCtx->buf, sizeof(pCtx->buf), "Invalid parameter data type : %s", "now");
+          return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+        }
+        ADVANCE();
+        if (!MATCH(TK_NK_RP)) {
+          RETURN_EXPECTING("`)`");
+        }
       }
       ADVANCE();
     }
@@ -1123,15 +1145,9 @@ static int32_t setValueByBindParam2(SValueNode* pVal, TAOS_STMT2_BIND* pParam, v
     case TSDB_DATA_TYPE_TIMESTAMP: {
       // Auto-detect source precision from the magnitude of the int64 value.
       //
-      // The raw (unconverted) value is stored together with the detected source
-      // precision in pVal->node.resType.precision.  The actual conversion to the
-      // DB's target precision is deferred to translateValueImpl(), which runs
-      // after the statement is fully translated and SSelectStmt::precision is set.
       int64_t tsVal = *(int64_t*)pParam->buffer;
       pVal->node.resType.type = TSDB_DATA_TYPE_TIMESTAMP;
       pVal->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_TIMESTAMP].bytes;
-      // deferred; normalized to statement precision during translateWhere(),
-      // before getQueryTimeRange derives pSelect->timeRange
       pVal->node.resType.precision = inferTimestampPrecision(tsVal);
       pVal->datum.i = tsVal;
       *(int64_t*)&pVal->typeData = tsVal;
@@ -1172,9 +1188,7 @@ int32_t qStmtBindParams2(SQuery* pQuery, TAOS_STMT2_BIND* pParams, int32_t colId
     code = setValueByBindParam2((SValueNode*)taosArrayGetP(pQuery->pPlaceholderValues, colIdx), pParams, charsetCxt);
   }
 
-  if (TSDB_CODE_SUCCESS == code && (colIdx < 0 || colIdx + 1 == pQuery->placeholderNum)) {
-    code = qStmtRefreshQuery2(pQuery);
-  }
+  // The caller refreshes the executable tree once the complete batch is bound.
   return code;
 }
 

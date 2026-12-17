@@ -1089,12 +1089,12 @@ int32_t walCheckAndRepairMeta(SWal* pWal) {
     SWalFileInfo* pFileInfo = taosArrayGet(pWal->fileInfoSet, fileIdx);
 
     walBuildLogName(pWal, pFileInfo->firstVer, fnameStr);
-    wInfo("vgId:%d, check file %s", pWal->cfg.vgId, fnameStr);
+    wDebug("vgId:%d, check file %s", pWal->cfg.vgId, fnameStr);
     TAOS_CHECK_EXIT(taosStatFile(fnameStr, &fileSize, NULL, NULL));
 
     if (pFileInfo->lastVer >= pFileInfo->firstVer && fileSize == pFileInfo->fileSize &&
         !(fileIdx == sz - 1 && tsWalForceRepair)) {
-      wInfo("vgId:%d, file %s is valid, fileSize:%" PRId64 ", fileSize in meta:%" PRId64, pWal->cfg.vgId, fnameStr,
+      wDebug("vgId:%d, file %s is valid, fileSize:%" PRId64 ", fileSize in meta:%" PRId64, pWal->cfg.vgId, fnameStr,
             fileSize, pFileInfo->fileSize);
       totSize += pFileInfo->fileSize;
       continue;
@@ -1182,9 +1182,19 @@ _exit:
 static int32_t walReadLogHead(TdFilePtr pLogFile, int64_t offset, SWalCkHead* pCkHead) {
   if (offset < 0) return TSDB_CODE_WAL_FILE_CORRUPTED;
 
-  if (taosLSeekFile(pLogFile, offset, SEEK_SET) < 0) return terrno;
+  if (taosLSeekFile(pLogFile, offset, SEEK_SET) < 0) {
+    return terrno != 0 ? terrno : TSDB_CODE_WAL_FILE_CORRUPTED;
+  }
 
-  if (taosReadFile(pLogFile, pCkHead, sizeof(SWalCkHead)) != sizeof(SWalCkHead)) return terrno;
+  // A short read is corruption, not a system error: taosReadFile returns the number
+  // of bytes actually read (0 at EOF, partial on truncation) without touching terrno,
+  // so a stale terrno (or 0) must never leak out here -- callers treat a zero return
+  // as "valid head" and would rebuild idx entries from garbage. Only a negative return
+  // (a real read error) carries a meaningful terrno.
+  int64_t n = taosReadFile(pLogFile, pCkHead, sizeof(SWalCkHead));
+  if (n != sizeof(SWalCkHead)) {
+    return (n < 0 && terrno != 0) ? terrno : TSDB_CODE_WAL_FILE_CORRUPTED;
+  }
 
   if (pCkHead->magic != WAL_MAGIC) return TSDB_CODE_WAL_FILE_CORRUPTED;
 
@@ -1194,6 +1204,91 @@ static int32_t walReadLogHead(TdFilePtr pLogFile, int64_t offset, SWalCkHead* pC
   if (!walValidBodyLen(pCkHead->head.bodyLen)) return TSDB_CODE_WAL_FILE_CORRUPTED;
 
   return TSDB_CODE_SUCCESS;
+}
+
+// Size alone does not prove an idx file is usable. The Windows write path can leave the
+// file at the expected length while a slot is a zero-filled hole (TD_FILE_APPEND does
+// not append there, see walWriteIndex), and a partially flushed write can do the same on
+// any platform. Validate that every slot names the version it is supposed to and points
+// inside the log, and that the final entry still resolves to the record it names; when
+// any of that fails the caller rebuilds the file from the durable log.
+static bool walIdxFileIsConsistent(SWal* pWal, SWalFileInfo* pFileInfo, int64_t expected) {
+  if (expected <= 0) return true;
+
+  char fnameStr[WAL_FILE_LEN];
+  walBuildIdxName(pWal, pFileInfo->firstVer, fnameStr);
+
+  TdFilePtr pIdxFile = taosOpenFile(fnameStr, TD_FILE_READ);
+  if (pIdxFile == NULL) {
+    // The file exists (walCheckAndRepairIdxFile only calls us after the stat already
+    // matched), so a read-open failure here is a real error, not a missing file. The
+    // rebuild below reopens it for write and reports that error; log it here too so
+    // the original failure stays visible before the rebuild attempt.
+    wWarn("vgId:%d, failed to open idx file %s for consistency check since %s", pWal->cfg.vgId, fnameStr, terrstr());
+    return false;
+  }
+
+  bool         ok = true;
+  int64_t      done = 0;
+  int64_t      prevOffset = -1;
+  SWalIdxEntry entries[1024];
+  while (ok && done < expected) {
+    int32_t want = (int32_t)TMIN((int64_t)(sizeof(entries) / sizeof(entries[0])), expected - done);
+    int64_t pos = done * (int64_t)sizeof(SWalIdxEntry);
+    if (taosLSeekFile(pIdxFile, pos, SEEK_SET) != pos ||
+        taosReadFile(pIdxFile, entries, (int64_t)want * sizeof(SWalIdxEntry)) !=
+            (int64_t)want * sizeof(SWalIdxEntry)) {
+      ok = false;
+      break;
+    }
+
+    for (int32_t i = 0; i < want; ++i) {
+      SWalIdxEntry* pEntry = &entries[i];
+      int64_t       ver = pFileInfo->firstVer + done + i;
+      if (pEntry->ver != ver || pEntry->offset < 0 || pEntry->offset >= pFileInfo->fileSize) {
+        ok = false;
+        break;
+      }
+      // Records are appended contiguously, so a slot that does not move forward cannot
+      // describe the log this idx file is paired with.
+      if (pEntry->offset <= prevOffset) {
+        ok = false;
+        break;
+      }
+      prevOffset = pEntry->offset;
+    }
+    if (ok) {
+      done += want;
+    }
+  }
+
+  // The last entry is the one raft reads to derive its last term. Even a slot whose
+  // {ver, offset} looks self-consistent must be checked against the log head it points
+  // at, or a stale offset would survive repair and fail the first election read.
+  if (ok) {
+    SWalIdxEntry lastEntry = {0};
+    int64_t      lastPos = (expected - 1) * (int64_t)sizeof(SWalIdxEntry);
+    if (taosLSeekFile(pIdxFile, lastPos, SEEK_SET) != lastPos ||
+        taosReadFile(pIdxFile, &lastEntry, sizeof(SWalIdxEntry)) != sizeof(SWalIdxEntry)) {
+      ok = false;
+    } else {
+      char      fLogNameStr[WAL_FILE_LEN];
+      SWalCkHead ckHead;
+      (void)memset(&ckHead, 0, sizeof(ckHead));
+      walBuildLogName(pWal, pFileInfo->firstVer, fLogNameStr);
+      TdFilePtr pLogFile = taosOpenFile(fLogNameStr, TD_FILE_READ);
+      if (pLogFile == NULL) {
+        ok = false;
+      } else {
+        int32_t code = walReadLogHead(pLogFile, lastEntry.offset, &ckHead);
+        ok = (code == TSDB_CODE_SUCCESS && ckHead.head.version == pFileInfo->lastVer);
+        TAOS_UNUSED(taosCloseFile(&pLogFile));
+      }
+    }
+  }
+
+  TAOS_UNUSED(taosCloseFile(&pIdxFile));
+  return ok;
 }
 
 static int32_t walCheckAndRepairIdxFile(SWal* pWal, int32_t fileIdx) {
@@ -1212,12 +1307,28 @@ static int32_t walCheckAndRepairIdxFile(SWal* pWal, int32_t fileIdx) {
     TAOS_RETURN(terrno);
   }
 
-  if (fileSize == (pFileInfo->lastVer - pFileInfo->firstVer + 1) * sizeof(SWalIdxEntry)) {
-    TAOS_RETURN(TSDB_CODE_SUCCESS);
+  int64_t expected = pFileInfo->lastVer - pFileInfo->firstVer + 1;
+  if (expected < 0) expected = 0;
+  int64_t expectedSize = expected * (int64_t)sizeof(SWalIdxEntry);
+
+  if (fileSize == expectedSize) {
+    if (walIdxFileIsConsistent(pWal, pFileInfo, expected)) {
+      TAOS_RETURN(TSDB_CODE_SUCCESS);
+    }
+    wWarn("vgId:%d, idx file %s has the expected size:%" PRId64 " but its entries do not describe the log, rebuilding",
+          pWal->cfg.vgId, fnameStr, fileSize);
   }
 
   // start to repair
-  int64_t      offset = fileSize - fileSize % sizeof(SWalIdxEntry);
+  //
+  // A size mismatch usually means the tail was lost, so the backward anchor below finds
+  // the last still-usable slot and only the tail is rebuilt. A content mismatch at the
+  // expected size is different: the tail can be perfectly valid while an earlier slot is
+  // a hole (the Windows rollback gap zeroes a contiguous range), so anchoring at the end
+  // would leave the damage in place. In that case rebuild the whole file from offset 0,
+  // with the log as the source of truth.
+  bool         fullRebuild = (fileSize == expectedSize);
+  int64_t      offset = fullRebuild ? 0 : fileSize - fileSize % sizeof(SWalIdxEntry);
   TdFilePtr    pLogFile = NULL;
   TdFilePtr    pIdxFile = NULL;
   SWalIdxEntry idxEntry = {.ver = pFileInfo->firstVer - 1, .offset = -sizeof(SWalCkHead)};
@@ -1237,40 +1348,42 @@ static int32_t walCheckAndRepairIdxFile(SWal* pWal, int32_t fileIdx) {
     TAOS_CHECK_GOTO(terrno, &lino, _err);
   }
 
-  // determine the last valid entry end, i.e, offset
-  while ((offset -= sizeof(SWalIdxEntry)) >= 0) {
-    if (taosLSeekFile(pIdxFile, offset, SEEK_SET) < 0) {
-      wError("vgId:%d, failed to seek file %s since %s, offset:%" PRId64, pWal->cfg.vgId, fnameStr, strerror(terrno),
-             offset);
-      TAOS_CHECK_GOTO(terrno, &lino, _err);
-    }
+  if (!fullRebuild) {
+    // determine the last valid entry end, i.e, offset
+    while ((offset -= sizeof(SWalIdxEntry)) >= 0) {
+      if (taosLSeekFile(pIdxFile, offset, SEEK_SET) < 0) {
+        wError("vgId:%d, failed to seek file %s since %s, offset:%" PRId64, pWal->cfg.vgId, fnameStr, strerror(terrno),
+               offset);
+        TAOS_CHECK_GOTO(terrno, &lino, _err);
+      }
 
-    if (taosReadFile(pIdxFile, &idxEntry, sizeof(SWalIdxEntry)) != sizeof(SWalIdxEntry)) {
-      wError("vgId:%d, failed to read file %s since %s, offset:%" PRId64, pWal->cfg.vgId, fnameStr, strerror(terrno),
-             offset);
+      if (taosReadFile(pIdxFile, &idxEntry, sizeof(SWalIdxEntry)) != sizeof(SWalIdxEntry)) {
+        wError("vgId:%d, failed to read file %s since %s, offset:%" PRId64, pWal->cfg.vgId, fnameStr, strerror(terrno),
+               offset);
 
-      TAOS_CHECK_GOTO(terrno, &lino, _err);
-    }
+        TAOS_CHECK_GOTO(terrno, &lino, _err);
+      }
 
-    if (idxEntry.ver > pFileInfo->lastVer) {
-      continue;
-    }
+      if (idxEntry.ver > pFileInfo->lastVer) {
+        continue;
+      }
 
-    if (offset != (idxEntry.ver - pFileInfo->firstVer) * sizeof(SWalIdxEntry)) {
-      continue;
-    }
+      if (offset != (idxEntry.ver - pFileInfo->firstVer) * sizeof(SWalIdxEntry)) {
+        continue;
+      }
 
-    if (walReadLogHead(pLogFile, idxEntry.offset, &ckHead) < 0) {
-      wWarn("vgId:%d, failed to read log file %s since %s, offset:%" PRId64 ", idx entry index:%" PRId64,
-            pWal->cfg.vgId, fLogNameStr, terrstr(), idxEntry.offset, idxEntry.ver);
-      continue;
-    }
+      if (walReadLogHead(pLogFile, idxEntry.offset, &ckHead) < 0) {
+        wWarn("vgId:%d, failed to read log file %s since %s, offset:%" PRId64 ", idx entry index:%" PRId64,
+              pWal->cfg.vgId, fLogNameStr, terrstr(), idxEntry.offset, idxEntry.ver);
+        continue;
+      }
 
-    if (idxEntry.ver == ckHead.head.version) {
-      break;
+      if (idxEntry.ver == ckHead.head.version) {
+        break;
+      }
     }
+    offset += sizeof(SWalIdxEntry);
   }
-  offset += sizeof(SWalIdxEntry);
 
   /*A(offset == (idxEntry.ver - pFileInfo->firstVer + 1) * sizeof(SWalIdxEntry));*/
 
@@ -1306,6 +1419,15 @@ static int32_t walCheckAndRepairIdxFile(SWal* pWal, int32_t fileIdx) {
     if (code) {
       wError("vgId:%d, failed to read wal log head since %s, index:%" PRId64 ", offset:%" PRId64 ", file:%s",
              pWal->cfg.vgId, tstrerror(code), idxEntry.ver, idxEntry.offset, fLogNameStr);
+      TAOS_CHECK_GOTO(code, &lino, _err);
+    }
+    // A well-formed head at the computed offset is not enough: it must be the record for
+    // this version, otherwise the rebuilt slot would point somewhere else in the chain.
+    if (ckHead.head.version != idxEntry.ver) {
+      wError("vgId:%d, wal log head version mismatch while rebuilding idx, expect:%" PRId64 ", actual:%" PRId64
+             ", offset:%" PRId64 ", file:%s",
+             pWal->cfg.vgId, idxEntry.ver, ckHead.head.version, idxEntry.offset, fLogNameStr);
+      code = TSDB_CODE_WAL_FILE_CORRUPTED;
       TAOS_CHECK_GOTO(code, &lino, _err);
     }
     if (pWal->cfg.level != TAOS_WAL_SKIP && taosWriteFile(pIdxFile, &idxEntry, sizeof(SWalIdxEntry)) < 0) {
@@ -1672,7 +1794,7 @@ int32_t walSaveMeta(SWal* pWal) {
     if (code) {
       wError("vgId:%d, failed to remove file %s since %s", pWal->cfg.vgId, fnameStr, strerror(ERRNO));
     } else {
-      wInfo("vgId:%d, remove old meta file %s", pWal->cfg.vgId, fnameStr);
+      wDebug("vgId:%d, remove old meta file %s", pWal->cfg.vgId, fnameStr);
     }
   }
 

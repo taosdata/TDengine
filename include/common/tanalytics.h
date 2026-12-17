@@ -37,7 +37,8 @@ extern "C" {
 #define ANALY_FORECAST_MAX_ROWS          40000
 #define ANALY_FORECAST_MIN_ROWS          10
 #define ANALY_FORECAST_RES_MAX_ROWS      1024
-#define ANALY_ANOMALY_WINDOW_MAX_ROWS    8192
+// The 40000 cap must match TDgpt validate_pay_load() (tools/tdgpt/lib/util.py): change both together.
+#define ANALY_ANOMALY_WINDOW_MAX_ROWS    40000
 #define ANALY_ANOMALY_WINDOW_MIN_ROWS    10
 #define ANALY_IMPUTATION_INPUT_MAX_ROWS  8192
 #define ANALY_IMPUTATION_INPUT_MIN_ROWS  10

@@ -1084,7 +1084,10 @@ static int32_t extNormalizeTimestampBlockPrecision(int8_t fallbackPrecision, SSD
           continue;
         }
         int64_t *pTs = (int64_t *)colDataGetNumData(pCol, r);
-        *pTs = convertTimePrecision(*pTs, srcPrecision, targetPrecision);
+        int32_t code = convertTimePrecisionChecked(*pTs, srcPrecision, targetPrecision, pTs);
+        if (code != TSDB_CODE_SUCCESS) {
+          return code;
+        }
       }
       stDebug("ext: normalized timestamp column phase:%s col:%d rows:%" PRId64
               " precision:%d->%d",
@@ -1349,11 +1352,13 @@ static int32_t extOpenReaderConnector(const SStreamTask *pTask, const SStreamExt
   extBuildSourceCfg(pExtSpec, plainPwd, &cfg);
   memset(plainPwd, 0, sizeof(plainPwd));
 
-  code = extConnectorOpen(&cfg, ppConn);
+  SExtConnectorError connErr = {0};
+  code = extConnectorOpenEx(&cfg, ppConn, &connErr);
   memset(cfg.password, 0, sizeof(cfg.password));
   if (code != TSDB_CODE_SUCCESS) {
-    ST_TASK_ELOG("ext: extConnectorOpen failed code:%d source=%s host=%s port=%d",
-                 code, pExtSpec->sourceName, pExtSpec->host, (int)pExtSpec->port);
+    ST_TASK_ELOG("ext: extConnectorOpen failed code:%d source=%s host=%s port=%d remoteMessage=%s",
+                 code, pExtSpec->sourceName, pExtSpec->host, (int)pExtSpec->port,
+                 connErr.remoteMessage[0] != '\0' ? connErr.remoteMessage : "(none)");
     return code;
   }
 
@@ -2777,10 +2782,12 @@ static int32_t extInflux18EnsureSchema(SStreamExtReaderInfo *pInfo, SExtConnecto
     return TSDB_CODE_SUCCESS;
   }
   SExtTableMeta *pMeta = NULL;
-  code = extConnectorGetTableSchema(pConn, pInfo->pInflux18Table, &pMeta);
+  SExtConnectorError schemaErr = {0};
+  code = extConnectorGetTableSchemaEx(pConn, pInfo->pInflux18Table, &pMeta, &schemaErr);
   if (code != TSDB_CODE_SUCCESS) {
-    ST_TASK_ELOG("ext: influx18 getTableSchema failed code:%d source:%s table:%s",
-                 code, pInfo->spec.sourceName, pInfo->spec.extTable);
+    ST_TASK_ELOG("ext: influx18 getTableSchema failed code:%d source:%s table:%s remoteMessage=%s",
+                 code, pInfo->spec.sourceName, pInfo->spec.extTable,
+                 schemaErr.remoteMessage[0] != '\0' ? schemaErr.remoteMessage : "(none)");
     return code;
   }
   pInfo->pInflux18Meta = pMeta;
@@ -5046,8 +5053,12 @@ static int32_t influxAccumBlockCb(SSDataBlock *pBlk, void *pCtx) {
 
     int8_t sourcePrecision = extIsValidTimePrecision(pTsCol->info.precision)
                                  ? pTsCol->info.precision : TSDB_TIME_PRECISION_NANO;
-    int64_t ts = convertTimePrecision(*(int64_t *)colDataGetData(pTsCol, r),
-                                      sourcePrecision, pACtx->pInfo->spec.precision);
+    int64_t ts = 0;
+    code = convertTimePrecisionChecked(*(int64_t *)colDataGetData(pTsCol, r),
+                                       sourcePrecision, pACtx->pInfo->spec.precision, &ts);
+    if (code != TSDB_CODE_SUCCESS) {
+      goto _exit;
+    }
     if (ts < pACtx->pAgg[slot].skey) {
       pACtx->pAgg[slot].skey = ts;
     }

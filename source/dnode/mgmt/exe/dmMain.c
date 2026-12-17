@@ -1827,12 +1827,14 @@ int mainWindows(int argc, char **argv) {
   }
 
 #ifndef DISALLOW_NCHAR_WITHOUT_ICONV
-  if ((tsCharsetCxt = taosConvInit(tsCharset)) == NULL) {
+  void *charsetCxt = taosConvInit(tsCharset);
+  if (charsetCxt == NULL) {
     dError("failed to init conv");
     taosCloseLog();
     taosCleanupArgs();
     return code;
   }
+  atomic_store_ptr(&tsCharsetCxt, charsetCxt);
 #endif
 
 #ifdef USE_SHARED_STORAGE

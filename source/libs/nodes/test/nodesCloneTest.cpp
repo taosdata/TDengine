@@ -1040,6 +1040,122 @@ TEST(NodesMergeOuterGroupPhaseModeTest,
   EXPECT_TRUE(pMsgMerge->outerGroupPhaseMode);
 }
 
+TEST_F(NodesCloneTest, stateWindowTrueForRolePlanRoundTrip) {
+  SNode* raw = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_MERGE_STATE, &raw));
+  std::unique_ptr<SNode, void (*)(SNode*)> source(raw, nodesDestroyNode);
+  SStateWindowPhysiNode* state = (SStateWindowPhysiNode*)source.get();
+  state->trueForType = TRUE_FOR_COUNT_ONLY;
+  state->trueForCount = 4;
+  state->extendOption = STATE_WIN_EXTEND_OPTION_BACKWARD;
+  state->startTrueForType = TRUE_FOR_COUNT_ONLY;
+  state->startTrueForCount = 2;
+  state->startTrueForDuration = 1000;
+  state->endTrueForType = TRUE_FOR_DURATION_ONLY;
+  state->endTrueForCount = 3;
+  state->endTrueForDuration = 30000;
+  SNode* zeroNode = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_VALUE, &zeroNode));
+  auto* zero = reinterpret_cast<SValueNode*>(zeroNode);
+  zero->node.resType.type = TSDB_DATA_TYPE_INT;
+  zero->node.resType.bytes = sizeof(int32_t);
+  zero->datum.i = 7;
+  zero->translate = true;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesListMakeAppend(&state->pStateZeroths, zeroNode));
+
+  char* encoded = nullptr;
+  int32_t len = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesNodeToString(source.get(), false, &encoded, &len));
+  std::string legacyJson(encoded);
+  eraseJsonField(&legacyJson, "StartTrueForType");
+  eraseJsonField(&legacyJson, "StartTrueForCount");
+  eraseJsonField(&legacyJson, "StartTrueForDuration");
+  eraseJsonField(&legacyJson, "EndTrueForType");
+  eraseJsonField(&legacyJson, "EndTrueForCount");
+  eraseJsonField(&legacyJson, "EndTrueForDuration");
+  SNode* legacy = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesStringToNode(legacyJson.c_str(), &legacy));
+  std::unique_ptr<SNode, void (*)(SNode*)> legacyNode(legacy, nodesDestroyNode);
+  SStateWindowPhysiNode* legacyState = (SStateWindowPhysiNode*)legacyNode.get();
+  EXPECT_EQ(0, legacyState->startTrueForType);
+  EXPECT_EQ(0, legacyState->startTrueForCount);
+  EXPECT_EQ(0, legacyState->startTrueForDuration);
+  EXPECT_EQ(0, legacyState->endTrueForType);
+  EXPECT_EQ(0, legacyState->endTrueForCount);
+  EXPECT_EQ(0, legacyState->endTrueForDuration);
+  SNode* decoded = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesStringToNode(encoded, &decoded));
+  taosMemoryFreeClear(encoded);
+  std::unique_ptr<SNode, void (*)(SNode*)> jsonNode(decoded, nodesDestroyNode);
+  SStateWindowPhysiNode* jsonState = (SStateWindowPhysiNode*)jsonNode.get();
+  EXPECT_EQ(state->startTrueForType, jsonState->startTrueForType);
+  EXPECT_EQ(state->startTrueForCount, jsonState->startTrueForCount);
+  EXPECT_EQ(state->startTrueForDuration, jsonState->startTrueForDuration);
+  EXPECT_EQ(state->endTrueForType, jsonState->endTrueForType);
+  EXPECT_EQ(state->endTrueForCount, jsonState->endTrueForCount);
+  EXPECT_EQ(state->endTrueForDuration, jsonState->endTrueForDuration);
+  ASSERT_EQ(1, LIST_LENGTH(jsonState->pStateZeroths));
+  EXPECT_EQ(7, reinterpret_cast<SValueNode*>(nodesListGetNode(jsonState->pStateZeroths, 0))->datum.i);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesNodeToMsg(source.get(), &encoded, &len));
+  constexpr int32_t tlvHeaderSize = sizeof(int16_t) + sizeof(int32_t);
+  ASSERT_GE(len, tlvHeaderSize);
+  int32_t payloadLen = 0;
+  memcpy(&payloadLen, encoded + sizeof(int16_t), sizeof(payloadLen));
+  payloadLen = ntohl(payloadLen);
+  ASSERT_EQ(len - tlvHeaderSize, payloadLen);
+  std::string legacyMsg(encoded, tlvHeaderSize);
+  int32_t removed = 0;
+  for (int32_t offset = tlvHeaderSize; offset < len;) {
+    ASSERT_LE(tlvHeaderSize, len - offset);
+    int16_t fieldType = 0;
+    int32_t fieldLen = 0;
+    memcpy(&fieldType, encoded + offset, sizeof(fieldType));
+    memcpy(&fieldLen, encoded + offset + sizeof(fieldType), sizeof(fieldLen));
+    fieldType = ntohs(fieldType);
+    fieldLen = ntohl(fieldLen);
+    ASSERT_GE(fieldLen, 0);
+    ASSERT_LE(fieldLen, len - offset - tlvHeaderSize);
+    if (fieldType >= 7 && fieldType <= 12) {
+      ++removed;
+    } else {
+      legacyMsg.append(encoded + offset, tlvHeaderSize + fieldLen);
+    }
+    offset += tlvHeaderSize + fieldLen;
+  }
+  ASSERT_EQ(6, removed);
+  int32_t legacyPayloadLen = htonl(static_cast<int32_t>(legacyMsg.size()) - tlvHeaderSize);
+  memcpy(&legacyMsg[sizeof(int16_t)], &legacyPayloadLen, sizeof(legacyPayloadLen));
+  SNode* legacyMsgDecoded = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            nodesMsgToNode(legacyMsg.data(), static_cast<int32_t>(legacyMsg.size()), &legacyMsgDecoded));
+  std::unique_ptr<SNode, void (*)(SNode*)> oldMsgNode(legacyMsgDecoded, nodesDestroyNode);
+  ASSERT_NE(nullptr, oldMsgNode.get());
+  SStateWindowPhysiNode* oldMsgState = (SStateWindowPhysiNode*)oldMsgNode.get();
+  EXPECT_EQ(state->trueForType, oldMsgState->trueForType);
+  EXPECT_EQ(state->trueForCount, oldMsgState->trueForCount);
+  EXPECT_EQ(state->extendOption, oldMsgState->extendOption);
+  EXPECT_EQ(0, oldMsgState->startTrueForType);
+  EXPECT_EQ(0, oldMsgState->startTrueForCount);
+  EXPECT_EQ(0, oldMsgState->startTrueForDuration);
+  EXPECT_EQ(0, oldMsgState->endTrueForType);
+  EXPECT_EQ(0, oldMsgState->endTrueForCount);
+  EXPECT_EQ(0, oldMsgState->endTrueForDuration);
+  decoded = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMsgToNode(encoded, len, &decoded));
+  taosMemoryFreeClear(encoded);
+  std::unique_ptr<SNode, void (*)(SNode*)> msgNode(decoded, nodesDestroyNode);
+  SStateWindowPhysiNode* msgState = (SStateWindowPhysiNode*)msgNode.get();
+  EXPECT_EQ(state->startTrueForType, msgState->startTrueForType);
+  EXPECT_EQ(state->startTrueForCount, msgState->startTrueForCount);
+  EXPECT_EQ(state->startTrueForDuration, msgState->startTrueForDuration);
+  EXPECT_EQ(state->endTrueForType, msgState->endTrueForType);
+  EXPECT_EQ(state->endTrueForCount, msgState->endTrueForCount);
+  EXPECT_EQ(state->endTrueForDuration, msgState->endTrueForDuration);
+  ASSERT_EQ(1, LIST_LENGTH(msgState->pStateZeroths));
+  EXPECT_EQ(7, reinterpret_cast<SValueNode*>(nodesListGetNode(msgState->pStateZeroths, 0))->datum.i);
+}
+
 TEST_F(NodesCloneTest, tempTable) {
   registerCheckFunc([](const SNode* pSrc, const SNode* pDst) {
     ASSERT_EQ(nodeType(pSrc), nodeType(pDst));

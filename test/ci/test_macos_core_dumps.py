@@ -175,7 +175,8 @@ class TestCoreCollection(unittest.TestCase):
             with patch("sys.argv", ["run_macos_ctest.py", directory, directory]), \
                     patch.object(run_macos_ctest, "prepare_core_dumps", side_effect=RuntimeError("sysctl disabled")), \
                     patch.object(run_macos_ctest, "cleanup_taosd"), \
-                    patch.object(run_macos_ctest, "start_taosd", return_value=(None, None, {})), \
+                    patch.object(run_macos_ctest, "start_taosd", return_value=(None, None, {}, None)), \
+                    patch.object(run_macos_ctest.shutil, "rmtree"), \
                     patch.object(run_macos_ctest, "stop_taosd_process"), \
                     patch.object(run_macos_ctest, "run_group", return_value=(0, [])) as run_group, \
                     patch.object(run_macos_ctest, "write_junit"), \

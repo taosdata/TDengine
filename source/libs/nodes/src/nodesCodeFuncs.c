@@ -362,6 +362,8 @@ const char* nodesNodeName(ENodeType type) {
       return "RollupVgroupsStmt";
     case QUERY_NODE_SCAN_VGROUPS_STMT:
       return "ScanVgroupsStmt";
+    case QUERY_NODE_DESCRIBE_STREAM_STMT:
+      return "DescribeStreamStmt";
     case QUERY_NODE_CREATE_STREAM_STMT:
       return "CreateStreamStmt";
     case QUERY_NODE_DROP_STREAM_STMT:
@@ -1233,6 +1235,40 @@ static const char* jkScanLogicPlanRangeStart = "ScanRangeStart";
 static const char* jkScanLogicPlanRangeEnd = "ScanRangeEnd";
 static const char* jkScanLogicPlanRangePrecision = "ScanRangePrecision";
 
+static int32_t alignSeedColToJson(const void* pObj, SJson* pJson) {
+  return tjsonAddIntegerToObject(pJson, "ColId", *(const col_id_t*)pObj);
+}
+
+static int32_t jsonToAlignSeedCol(const SJson* pJson, void* pObj) {
+  return tjsonGetSmallIntValue(pJson, "ColId", (col_id_t*)pObj);
+}
+
+static int32_t alignSeedToJson(SJson* pJson, uint8_t mode, const SArray* prev,
+                               const SArray* next) {
+  if (mode == ALIGN_SEED_NONE) return TSDB_CODE_SUCCESS;
+  int32_t code = tjsonAddIntegerToObject(pJson, "AlignSeedMode", mode);
+  if (code == TSDB_CODE_SUCCESS && taosArrayGetSize(prev) > 0) {
+    code = tjsonAddTArray(pJson, "AlignSeedPrevCols", alignSeedColToJson, prev);
+  }
+  if (code == TSDB_CODE_SUCCESS && taosArrayGetSize(next) > 0) {
+    code = tjsonAddTArray(pJson, "AlignSeedNextCols", alignSeedColToJson, next);
+  }
+  return code;
+}
+
+static int32_t jsonToAlignSeed(const SJson* pJson, uint8_t* mode, SArray** prev,
+                               SArray** next) {
+  if (!tjsonGetObjectItem(pJson, "AlignSeedMode")) return TSDB_CODE_SUCCESS;
+  int32_t code = tjsonGetUTinyIntValue(pJson, "AlignSeedMode", mode);
+  if (code == TSDB_CODE_SUCCESS) {
+    code = tjsonToTArray(pJson, "AlignSeedPrevCols", jsonToAlignSeedCol, prev, sizeof(col_id_t));
+  }
+  if (code == TSDB_CODE_SUCCESS) {
+    code = tjsonToTArray(pJson, "AlignSeedNextCols", jsonToAlignSeedCol, next, sizeof(col_id_t));
+  }
+  return code;
+}
+
 static int32_t logicScanNodeToJson(const void* pObj, SJson* pJson) {
   const SScanLogicNode* pNode = (const SScanLogicNode*)pObj;
 
@@ -1277,6 +1313,13 @@ static int32_t logicScanNodeToJson(const void* pObj, SJson* pJson) {
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddIntegerToObject(pJson, jkScanLogicPlanLastScanType,
                                    pNode->lastScanType);
+  }
+  if (code == TSDB_CODE_SUCCESS && pNode->alignSourceRange) {
+    code = tjsonAddBoolToObject(pJson, "AlignSourceRange", true);
+  }
+  if (code == TSDB_CODE_SUCCESS) {
+    code = alignSeedToJson(pJson, pNode->alignSeedMode, pNode->pAlignSeedPrevCols,
+                           pNode->pAlignSeedNextCols);
   }
   if (TSDB_CODE_SUCCESS == code && pNode->intervalLimit > 0) {
     code = tjsonAddIntegerToObject(pJson, jkScanLogicPlanIntervalLimit,
@@ -1405,6 +1448,13 @@ static int32_t jsonToLogicScanNode(const SJson* pJson, void* pObj) {
       tjsonGetObjectItem(pJson, jkScanLogicPlanLastScanType) != NULL) {
     code = jsonGetLastScanType(pJson, jkScanLogicPlanLastScanType,
                                &pNode->lastScanType);
+  }
+  if (code == TSDB_CODE_SUCCESS && tjsonGetObjectItem(pJson, "AlignSourceRange")) {
+    code = tjsonGetBoolValue(pJson, "AlignSourceRange", &pNode->alignSourceRange);
+  }
+  if (code == TSDB_CODE_SUCCESS) {
+    code = jsonToAlignSeed(pJson, &pNode->alignSeedMode, &pNode->pAlignSeedPrevCols,
+                           &pNode->pAlignSeedNextCols);
   }
   pNode->intervalLimit = 0;
   if (TSDB_CODE_SUCCESS == code &&
@@ -1733,6 +1783,9 @@ static int32_t logicWindowNodeToJson(const void* pObj, SJson* pJson) {
     code = nodeListToJson(pJson, jkWindowLogicPlanStateExprs, pNode->pStateExprs);
   }
   if (TSDB_CODE_SUCCESS == code) {
+    code = nodeListToJson(pJson, "StateZeroths", pNode->pStateZeroths);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddIntegerToObject(pJson, jkWindowLogicPlanIndefRowsFunc, pNode->indefRowsFunc);
   }
   if (TSDB_CODE_SUCCESS == code) {
@@ -1800,6 +1853,9 @@ static int32_t jsonToLogicWindowNode(const SJson* pJson, void* pObj) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = jsonToNodeList(pJson, jkWindowLogicPlanStateExprs, &pNode->pStateExprs);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = jsonToNodeList(pJson, "StateZeroths", &pNode->pStateZeroths);
   }
   /* V1 compat: old format uses single "StateExpr" object */
   if (TSDB_CODE_SUCCESS == code && NULL == pNode->pStateExprs) {
@@ -2855,6 +2911,7 @@ static const char* jkVirtualTableScanLogicPlanTableId = "TableId";
 static const char* jkVirtualTableScanLogicPlanStableId = "StableId";
 static const char* jkVirtualTableScanLogicPlanScanType = "ScanType";
 static const char* jkVirtualTableScanLogicPlanscanAllCols = "scanAllCols";
+static const char* jkVirtualTableScanLogicPlanPrunedDataScan = "prunedDataScan";
 static const char* jkVirtualTableScanLogicPlanTagRefSources = "TagRefSources";
 static const char* jkVirtualTableScanLogicPlanLocalTags = "LocalTags";
 static const char* jkVirtualTableScanLogicPlanRefTagCols = "RefTagCols";
@@ -2877,6 +2934,9 @@ static int32_t logicVirtualTableScanNodeToJson(const void* pObj, SJson* pJson) {
   int32_t code = logicPlanNodeToJson(pObj, pJson);
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddBoolToObject(pJson, jkVirtualTableScanLogicPlanscanAllCols, pNode->scanAllCols);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->prunedDataScan) {
+    code = tjsonAddBoolToObject(pJson, jkVirtualTableScanLogicPlanPrunedDataScan, pNode->prunedDataScan);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = nodeListToJson(pJson, jkVirtualTableScanLogicPlanScanCols, pNode->pScanCols);
@@ -2933,6 +2993,14 @@ static int32_t jsonToLogicVirtualTableScanNode(const SJson* pJson, void* pObj) {
   int32_t code = jsonToLogicPlanNode(pJson, pObj);
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonGetBoolValue(pJson, jkVirtualTableScanLogicPlanscanAllCols, &pNode->scanAllCols);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    if (tjsonGetObjectItem(pJson, jkVirtualTableScanLogicPlanPrunedDataScan) != NULL) {
+      code = tjsonGetBoolValue(pJson, jkVirtualTableScanLogicPlanPrunedDataScan, &pNode->prunedDataScan);
+    } else {
+      // Logic plans serialized before this flag existed keep full-layout.
+      pNode->prunedDataScan = false;
+    }
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = jsonToNodeList(pJson, jkVirtualTableScanLogicPlanScanCols, &pNode->pScanCols);
@@ -3196,6 +3264,9 @@ static const char* jkScanPhysiPlanGroupOrderScan = "GroupOrderScan";
 static const char* jkScanPhysiPlanVirtualStableScan = "VirtualStableScan";
 static const char* jkScanPhysiPlanOutputTsPrecision = "OutputTsPrecision";
 static const char* jkScanPhysiPlanUseTriggerTableList = "UseTriggerTableList";
+static const char* jkScanPhysiPlanTagCond = "TagCond";
+static const char* jkScanPhysiPlanTagIndexCond = "TagIndexCond";
+static const char* jkScanPhysiPlanTagCondOnScans = "TagCondOnScans";
 
 static int32_t physiScanNodeToJson(const void* pObj, SJson* pJson) {
   const SScanPhysiNode* pNode = (const SScanPhysiNode*)pObj;
@@ -3230,6 +3301,15 @@ static int32_t physiScanNodeToJson(const void* pObj, SJson* pJson) {
   }
   if (TSDB_CODE_SUCCESS == code && pNode->useTriggerTableList) {
     code = tjsonAddBoolToObject(pJson, jkScanPhysiPlanUseTriggerTableList, pNode->useTriggerTableList);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->tagCondOnScans) {
+    code = tjsonAddBoolToObject(pJson, jkScanPhysiPlanTagCondOnScans, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->tagCondOnScans && NULL != pNode->pTagCond) {
+    code = tjsonAddObject(pJson, jkScanPhysiPlanTagCond, nodeToJson, pNode->pTagCond);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->tagCondOnScans && NULL != pNode->pTagIndexCond) {
+    code = tjsonAddObject(pJson, jkScanPhysiPlanTagIndexCond, nodeToJson, pNode->pTagIndexCond);
   }
 
   return code;
@@ -3274,6 +3354,15 @@ static int32_t jsonToPhysiScanNode(const SJson* pJson, void* pObj) {
   if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkScanPhysiPlanUseTriggerTableList)) {
     code = tjsonGetBoolValue(pJson, jkScanPhysiPlanUseTriggerTableList, &pNode->useTriggerTableList);
   }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkScanPhysiPlanTagCondOnScans)) {
+    code = tjsonGetBoolValue(pJson, jkScanPhysiPlanTagCondOnScans, &pNode->tagCondOnScans);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkScanPhysiPlanTagCond)) {
+    code = jsonToNodeObject(pJson, jkScanPhysiPlanTagCond, (SNode**)&pNode->pTagCond);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkScanPhysiPlanTagIndexCond)) {
+    code = jsonToNodeObject(pJson, jkScanPhysiPlanTagIndexCond, (SNode**)&pNode->pTagIndexCond);
+  }
   if (TSDB_CODE_SUCCESS == code) {
     SNode* pCol = NULL;
     FOREACH(pCol, pNode->pScanCols) {
@@ -3293,8 +3382,10 @@ static int32_t jsonToPhysiScanNode(const SJson* pJson, void* pObj) {
   }
 
   if (TSDB_CODE_SUCCESS == code &&
-      (!isValidScanTargets(pNode->pScanCols, true) || !isValidScanTargets(pNode->pScanPseudoCols, false))) {
-    nodesError("invalid scan column or pseudo-column target node");
+      (!isValidScanTargets(pNode->pScanCols, true) || !isValidScanTargets(pNode->pScanPseudoCols, false) ||
+       (pNode->pTagCond && !isPhysiExpr(pNode->pTagCond)) ||
+       (pNode->pTagIndexCond && !isPhysiExpr(pNode->pTagIndexCond)))) {
+    nodesError("invalid scan column, pseudo-column, or tag condition node");
     return TSDB_CODE_INVALID_JSON_FORMAT;
   }
   return code;
@@ -3449,6 +3540,7 @@ static const char* jkTableScanPhysiPlanExInterval = "ExInterval";
 static int32_t physiTableScanNodeToJson(const void* pObj, SJson* pJson) {
   const STableScanPhysiNode* pNode = (const STableScanPhysiNode*)pObj;
 
+  STimeWindow legacyRange = nodesLegacyAlignScanRange(pNode);
   int32_t code = physiScanNodeToJson(pObj, pJson);
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddIntegerToObject(pJson, jkTableScanPhysiPlanScanCount, pNode->scanSeq[0]);
@@ -3457,10 +3549,16 @@ static int32_t physiTableScanNodeToJson(const void* pObj, SJson* pJson) {
     code = tjsonAddIntegerToObject(pJson, jkTableScanPhysiPlanReverseScanCount, pNode->scanSeq[1]);
   }
   if (TSDB_CODE_SUCCESS == code) {
-    code = tjsonAddIntegerToObject(pJson, jkTableScanPhysiPlanStartKey, pNode->scanRange.skey);
+    code = tjsonAddIntegerToObject(pJson, jkTableScanPhysiPlanStartKey, legacyRange.skey);
   }
   if (TSDB_CODE_SUCCESS == code) {
-    code = tjsonAddIntegerToObject(pJson, jkTableScanPhysiPlanEndKey, pNode->scanRange.ekey);
+    code = tjsonAddIntegerToObject(pJson, jkTableScanPhysiPlanEndKey, legacyRange.ekey);
+  }
+  if (code == TSDB_CODE_SUCCESS && (pNode->alignSourceRange || pNode->alignSeedMode)) {
+    code = tjsonAddIntegerToObject(pJson, "AlignRangeStart", pNode->scanRange.skey);
+    if (code == TSDB_CODE_SUCCESS) {
+      code = tjsonAddIntegerToObject(pJson, "AlignRangeEnd", pNode->scanRange.ekey);
+    }
   }
   if (TSDB_CODE_SUCCESS == code && pNode->pExtScanRange) {
     code = tjsonAddIntegerToObject(pJson, jkTableScanPhysiPlanExtStartKey, pNode->pExtScanRange->skey);
@@ -3493,6 +3591,13 @@ static int32_t physiTableScanNodeToJson(const void* pObj, SJson* pJson) {
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddIntegerToObject(pJson, jkTableScanPhysiPlanLastScanType,
                                    pNode->lastScanType);
+  }
+  if (code == TSDB_CODE_SUCCESS && pNode->alignSourceRange) {
+    code = tjsonAddBoolToObject(pJson, "AlignSourceRange", true);
+  }
+  if (code == TSDB_CODE_SUCCESS) {
+    code = alignSeedToJson(pJson, pNode->alignSeedMode, pNode->pAlignSeedPrevCols,
+                           pNode->pAlignSeedNextCols);
   }
   if (TSDB_CODE_SUCCESS == code && pNode->intervalLimit > 0) {
     code = tjsonAddIntegerToObject(pJson, jkTableScanPhysiPlanIntervalLimit,
@@ -3642,6 +3747,13 @@ static int32_t jsonToPhysiTableScanNode(const SJson* pJson, void* pObj) {
     code = jsonGetLastScanType(pJson, jkTableScanPhysiPlanLastScanType,
                                &pNode->lastScanType);
   }
+  if (code == TSDB_CODE_SUCCESS && tjsonGetObjectItem(pJson, "AlignSourceRange")) {
+    code = tjsonGetBoolValue(pJson, "AlignSourceRange", &pNode->alignSourceRange);
+  }
+  if (code == TSDB_CODE_SUCCESS) {
+    code = jsonToAlignSeed(pJson, &pNode->alignSeedMode, &pNode->pAlignSeedPrevCols,
+                           &pNode->pAlignSeedNextCols);
+  }
   pNode->intervalLimit = 0;
   if (TSDB_CODE_SUCCESS == code &&
       tjsonGetObjectItem(pJson, jkTableScanPhysiPlanIntervalLimit) != NULL) {
@@ -3735,6 +3847,15 @@ static int32_t jsonToPhysiTableScanNode(const SJson* pJson, void* pObj) {
                                             &pNode->ownsTimezone);
     }
   }
+  if (code == TSDB_CODE_SUCCESS && tjsonGetObjectItem(pJson, "AlignRangeStart")) {
+    code = tjsonGetBigIntValue(pJson, "AlignRangeStart", &pNode->scanRange.skey);
+    if (code == TSDB_CODE_SUCCESS) {
+      code = tjsonGetBigIntValue(pJson, "AlignRangeEnd", &pNode->scanRange.ekey);
+    }
+  } else if (code == TSDB_CODE_SUCCESS && pNode->pAlignCols != NULL) {
+    pNode->scanRange = TSWINDOW_INITIALIZER;
+  }
+
   return code;
 }
 static const char* jkVirtualTableScanPhysiPlanAlignCols = "AlignCols";
@@ -3742,6 +3863,7 @@ static const char* jkVirtualTableScanPhysiPlanAlignTimezoneName = "AlignTimezone
 static const char* jkVirtualTableScanPhysiPlanGroupTags = "GroupTags";
 static const char* jkVirtualTableScanPhysiPlanGroupSort = "GroupSort";
 static const char* jkVirtualTableScanPhysiPlanscanAllCols = "scanAllCols";
+static const char* jkVirtualTableScanPhysiPlanPrunedDataScan = "prunedDataScan";
 static const char* jkVirtualTableScanPhysiPlanTargets = "Targets";
 static const char* jkVirtualTableScanPhysiPlanTags = "Tags";
 static const char* jkVirtualTableScanPhysiPlanSubtable = "Subtable";
@@ -3785,6 +3907,10 @@ static int32_t physiVirtualTableScanNodeToJson(const void* pObj, SJson* pJson) {
 
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddBoolToObject(pJson, jkVirtualTableScanPhysiPlanscanAllCols, pNode->scanAllCols);
+  }
+
+  if (TSDB_CODE_SUCCESS == code && pNode->prunedDataScan) {
+    code = tjsonAddBoolToObject(pJson, jkVirtualTableScanPhysiPlanPrunedDataScan, pNode->prunedDataScan);
   }
 
   if (TSDB_CODE_SUCCESS == code) {
@@ -3851,6 +3977,14 @@ static int32_t jsonToPhysiVirtualTableScanNode(const SJson* pJson, void* pObj) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonGetBoolValue(pJson, jkVirtualTableScanPhysiPlanscanAllCols, &pNode->scanAllCols);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    if (tjsonGetObjectItem(pJson, jkVirtualTableScanPhysiPlanPrunedDataScan) != NULL) {
+      code = tjsonGetBoolValue(pJson, jkVirtualTableScanPhysiPlanPrunedDataScan, &pNode->prunedDataScan);
+    } else {
+      // Plans serialized before this flag existed keep the full-layout behavior.
+      pNode->prunedDataScan = false;
+    }
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = jsonToNodeList(pJson, jkVirtualTableScanPhysiPlanTargets, &pNode->pTargets);
@@ -5997,6 +6131,12 @@ static const char* jkStateWindowPhysiPlanStateKeyCompat = "StateKey";
 static const char* jkStateWindowPhysiPlanTrueForType = "TrueForType";
 static const char* jkStateWindowPhysiPlanTrueForCount = "TrueForCount";
 static const char* jkStateWindowPhysiPlanTrueForDuration = "TrueForLimit";
+static const char* jkStateWindowPhysiPlanStartTrueForType = "StartTrueForType";
+static const char* jkStateWindowPhysiPlanStartTrueForCount = "StartTrueForCount";
+static const char* jkStateWindowPhysiPlanStartTrueForDuration = "StartTrueForDuration";
+static const char* jkStateWindowPhysiPlanEndTrueForType = "EndTrueForType";
+static const char* jkStateWindowPhysiPlanEndTrueForCount = "EndTrueForCount";
+static const char* jkStateWindowPhysiPlanEndTrueForDuration = "EndTrueForDuration";
 static const char* jkStateWindowPhysiPlanExtendOption = "ExtendOption";
 
 static int32_t physiStateWindowNodeToJson(const void* pObj, SJson* pJson) {
@@ -6007,6 +6147,9 @@ static int32_t physiStateWindowNodeToJson(const void* pObj, SJson* pJson) {
     code = nodeListToJson(pJson, jkStateWindowPhysiPlanStateKeys, pNode->pStateKeys);
   }
   if (TSDB_CODE_SUCCESS == code) {
+    code = nodeListToJson(pJson, "StateZeroths", pNode->pStateZeroths);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddIntegerToObject(pJson, jkStateWindowPhysiPlanTrueForType, pNode->trueForType);
   }
   if (TSDB_CODE_SUCCESS == code) {
@@ -6014,6 +6157,24 @@ static int32_t physiStateWindowNodeToJson(const void* pObj, SJson* pJson) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddIntegerToObject(pJson, jkStateWindowPhysiPlanTrueForDuration, pNode->trueForDuration);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkStateWindowPhysiPlanStartTrueForType, pNode->startTrueForType);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkStateWindowPhysiPlanStartTrueForCount, pNode->startTrueForCount);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkStateWindowPhysiPlanStartTrueForDuration, pNode->startTrueForDuration);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkStateWindowPhysiPlanEndTrueForType, pNode->endTrueForType);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkStateWindowPhysiPlanEndTrueForCount, pNode->endTrueForCount);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkStateWindowPhysiPlanEndTrueForDuration, pNode->endTrueForDuration);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddIntegerToObject(pJson, jkStateWindowPhysiPlanExtendOption, pNode->extendOption);
@@ -6028,6 +6189,9 @@ static int32_t jsonToPhysiStateWindowNode(const SJson* pJson, void* pObj) {
   int32_t code = jsonToPhysiWindowNode(pJson, pObj);
   if (TSDB_CODE_SUCCESS == code) {
     code = jsonToNodeList(pJson, jkStateWindowPhysiPlanStateKeys, &pNode->pStateKeys);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = jsonToNodeList(pJson, "StateZeroths", &pNode->pStateZeroths);
   }
   /* V1 compat: old format uses single "StateKey" object */
   if (TSDB_CODE_SUCCESS == code && NULL == pNode->pStateKeys) {
@@ -6045,6 +6209,24 @@ static int32_t jsonToPhysiStateWindowNode(const SJson* pJson, void* pObj) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonGetBigIntValue(pJson, jkStateWindowPhysiPlanTrueForDuration, &pNode->trueForDuration);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonGetIntValue(pJson, jkStateWindowPhysiPlanStartTrueForType, (int32_t*)&pNode->startTrueForType);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonGetIntValue(pJson, jkStateWindowPhysiPlanStartTrueForCount, &pNode->startTrueForCount);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonGetBigIntValue(pJson, jkStateWindowPhysiPlanStartTrueForDuration, &pNode->startTrueForDuration);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonGetIntValue(pJson, jkStateWindowPhysiPlanEndTrueForType, (int32_t*)&pNode->endTrueForType);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonGetIntValue(pJson, jkStateWindowPhysiPlanEndTrueForCount, &pNode->endTrueForCount);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonGetBigIntValue(pJson, jkStateWindowPhysiPlanEndTrueForDuration, &pNode->endTrueForDuration);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonGetIntValue(pJson, jkStateWindowPhysiPlanExtendOption, (int32_t*)&pNode->extendOption);
@@ -6952,6 +7134,9 @@ static int32_t physiDynQueryCtrlNodeToJson(const void* pObj, SJson* pJson) {
         if (TSDB_CODE_SUCCESS == code) {
           code = nodeListToJson(pJson, jkDynQueryCtrlPhysiPlanScanCols, pNode->vtbScan.pScanCols);
         }
+        if (code == TSDB_CODE_SUCCESS && pNode->vtbScan.numValueCols) {
+          code = tjsonAddIntegerToObject(pJson, "NumValueCols", pNode->vtbScan.numValueCols);
+        }
         if (TSDB_CODE_SUCCESS == code) {
           code = nodeListToJson(pJson, jkDynQueryCtrlPhysiPlanOrgVgIds, pNode->vtbScan.pOrgVgIds);
         }
@@ -7080,6 +7265,9 @@ static int32_t jsonToPhysiDynQueryCtrlNode(const SJson* pJson, void* pObj) {
         }
         if (TSDB_CODE_SUCCESS == code) {
           code = jsonToNodeList(pJson, jkDynQueryCtrlPhysiPlanScanCols, &pNode->vtbScan.pScanCols);
+        }
+        if (code == TSDB_CODE_SUCCESS) {
+          code = tjsonGetIntValue(pJson, "NumValueCols", &pNode->vtbScan.numValueCols);
         }
         if (TSDB_CODE_SUCCESS == code) {
           code = jsonToNodeList(pJson, jkDynQueryCtrlPhysiPlanOrgVgIds, &pNode->vtbScan.pOrgVgIds);
@@ -7281,6 +7469,10 @@ static const char* jkSubplanIsView = "IsView";
 static const char* jkSubplanIsAudit = "IsAudit";
 static const char* jkSubplanDynTbname = "DynTbname";
 static const char* jkSubplanProcessOneBlock = "ProcessOneBlock";
+static const char* jkSubplanStreamSubquery = "StreamSubquery";
+static const char* jkSubplanStreamRunnerDeploys = "StreamRunnerDeploys";
+static const char* jkSubplanStreamRunnerReplicas = "StreamRunnerReplicas";
+static const char* jkSubplanStreamScalarSubquery = "StreamScalarSubquery";
 static const char* jkSubplanDelayFreeTask = "DelayFreeTask";
 static const char* jkSubplanRequiresAncestorContext = "RequiresAncestorContext";
 static const char* jkSubplanInheritedMultiGroupJoin = "InheritedMultiGroupJoin";
@@ -7362,6 +7554,18 @@ static int32_t subplanToJson(const void* pObj, SJson* pJson) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddBoolToObject(pJson, jkSubplanProcessOneBlock, pNode->processOneBlock);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->streamRunnerDeploys > 0) {
+    code = tjsonAddIntegerToObject(pJson, jkSubplanStreamRunnerDeploys, pNode->streamRunnerDeploys);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->streamRunnerReplicas > 0) {
+    code = tjsonAddIntegerToObject(pJson, jkSubplanStreamRunnerReplicas, pNode->streamRunnerReplicas);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->streamSubquery) {
+    code = tjsonAddBoolToObject(pJson, jkSubplanStreamSubquery, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->streamScalarSubquery) {
+    code = tjsonAddBoolToObject(pJson, jkSubplanStreamScalarSubquery, true);
   }
   if (TSDB_CODE_SUCCESS == code && pNode->delayFreeTask) {
     code = tjsonAddBoolToObject(pJson, jkSubplanDelayFreeTask, true);
@@ -7581,6 +7785,18 @@ static int32_t jsonToSubplan(const SJson* pJson, void* pObj) {
     if (NULL != tjsonGetObjectItem(pJson, jkSubplanInheritedMultiGroupJoin)) {
       code = tjsonGetBoolValue(pJson, jkSubplanInheritedMultiGroupJoin, &pNode->inheritedMultiGroupJoin);
     }
+  }
+  if (TSDB_CODE_SUCCESS == code && tjsonGetObjectItem(pJson, jkSubplanStreamRunnerDeploys) != NULL) {
+    code = tjsonGetIntValue(pJson, jkSubplanStreamRunnerDeploys, &pNode->streamRunnerDeploys);
+  }
+  if (TSDB_CODE_SUCCESS == code && tjsonGetObjectItem(pJson, jkSubplanStreamRunnerReplicas) != NULL) {
+    code = tjsonGetIntValue(pJson, jkSubplanStreamRunnerReplicas, &pNode->streamRunnerReplicas);
+  }
+  if (TSDB_CODE_SUCCESS == code && tjsonGetObjectItem(pJson, jkSubplanStreamSubquery) != NULL) {
+    code = tjsonGetBoolValue(pJson, jkSubplanStreamSubquery, &pNode->streamSubquery);
+  }
+  if (TSDB_CODE_SUCCESS == code && tjsonGetObjectItem(pJson, jkSubplanStreamScalarSubquery) != NULL) {
+    code = tjsonGetBoolValue(pJson, jkSubplanStreamScalarSubquery, &pNode->streamScalarSubquery);
   }
   if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkSubplanLocalBlockExchange)) {
     code = tjsonGetBoolValue(pJson, jkSubplanLocalBlockExchange, &pNode->localBlockExchange);
@@ -11527,6 +11743,7 @@ static int32_t jsonToSetOperator(const SJson* pJson, void* pObj) {
 static const char* jkTimeRangeStart = "start";
 static const char* jkTimeRangeEnd = "end";
 static const char* jkTimeRangeNeedCalc = "NeedCalc";
+static const char* jkTimeRangeAlignCols = "AlignRangeCols";
 
 static int32_t timeRangeNodeToJson(const void* pObj, SJson* pJson) {
   const STimeRangeNode* pNode = (const STimeRangeNode*)pObj;
@@ -11537,6 +11754,9 @@ static int32_t timeRangeNodeToJson(const void* pObj, SJson* pJson) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddBoolToObject(pJson, jkTimeRangeNeedCalc, pNode->needCalc);
+  }
+  if (code == TSDB_CODE_SUCCESS && pNode->pAlignRangeCols) {
+    code = nodeListToJson(pJson, jkTimeRangeAlignCols, pNode->pAlignRangeCols);
   }
   return code;
 }
@@ -11550,6 +11770,9 @@ static int32_t jsonToTimeRangeNode(const SJson* pJson, void* pObj) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonGetBoolValue(pJson, jkTimeRangeNeedCalc, &pNode->needCalc);
+  }
+  if (code == TSDB_CODE_SUCCESS) {
+    code = jsonToNodeList(pJson, jkTimeRangeAlignCols, &pNode->pAlignRangeCols);
   }
   return code;
 }
@@ -11583,6 +11806,9 @@ static int32_t selectStmtToJson(const void* pObj, SJson* pJson) {
   const SSelectStmt* pNode = (const SSelectStmt*)pObj;
 
   int32_t code = tjsonAddBoolToObject(pJson, jkSelectStmtDistinct, pNode->isDistinct);
+  if (TSDB_CODE_SUCCESS == code && pNode->windowMode != WINDOW_MODE_NONE) {
+    code = tjsonAddIntegerToObject(pJson, "WindowMode", pNode->windowMode);
+  }
   if (TSDB_CODE_SUCCESS == code) {
     code = nodeListToJson(pJson, jkSelectStmtProjections, pNode->pProjectionList);
   }
@@ -11652,6 +11878,10 @@ static int32_t jsonToSelectStmt(const SJson* pJson, void* pObj) {
   SSelectStmt* pNode = (SSelectStmt*)pObj;
 
   int32_t code = tjsonGetBoolValue(pJson, jkSelectStmtDistinct, &pNode->isDistinct);
+  pNode->windowMode = WINDOW_MODE_NONE;
+  if (TSDB_CODE_SUCCESS == code && tjsonGetObjectItem(pJson, "WindowMode") != NULL) {
+    code = tjsonGetIntValue(pJson, "WindowMode", (int32_t*)&pNode->windowMode);
+  }
   if (TSDB_CODE_SUCCESS == code) {
     code = jsonToNodeList(pJson, jkSelectStmtProjections, &pNode->pProjectionList);
   }
@@ -13413,6 +13643,40 @@ static const char* jkCreateStreamStmtSubtable = "Subtable";
 static const char* jkCreateStreamStmtCols = "Cols";
 static const char* jkCreateStreamStmtNodelayCreateSubtable = "nodelayCreateSubtable";
 
+static int32_t streamSqlSpanToJson(const void* pObj, SJson* pJson) {
+  const SStreamSqlSpan* pSpan = pObj;
+  TAOS_CHECK_RETURN(tjsonAddIntegerToObject(pJson, "Begin", pSpan->begin));
+  return tjsonAddIntegerToObject(pJson, "End", pSpan->end);
+}
+
+static int32_t jsonToStreamSqlSpan(const SJson* pJson, void* pObj) {
+  SStreamSqlSpan* pSpan = pObj;
+  TAOS_CHECK_RETURN(tjsonGetIntValue(pJson, "Begin", &pSpan->begin));
+  return tjsonGetIntValue(pJson, "End", &pSpan->end);
+}
+
+// Translation resolves these SQL spans against its own parse context and owns the resulting timezone handle.
+static int32_t streamCreateTimeInfoToJson(const void* pObj, SJson* pJson) {
+  const SStreamCreateTimeInfo* pInfo = pObj;
+  TAOS_CHECK_RETURN(tjsonAddObject(pJson, "Timezone", streamSqlSpanToJson, &pInfo->timezoneValue));
+  TAOS_CHECK_RETURN(tjsonAddObject(pJson, "FirstDayOfWeek", streamSqlSpanToJson, &pInfo->firstDayOfWeekValue));
+  TAOS_CHECK_RETURN(tjsonAddObject(pJson, "Options", streamSqlSpanToJson, &pInfo->streamOptions));
+  TAOS_CHECK_RETURN(tjsonAddIntegerToObject(pJson, "InsertPos", pInfo->streamOptionsInsertPos));
+  return tjsonAddTArray(pJson, "NonConfigOptions", streamSqlSpanToJson, pInfo->pNonConfigOptionSpans);
+}
+
+static int32_t jsonToStreamCreateTimeInfo(const SJson* pJson, void* pObj) {
+  SStreamCreateTimeInfo* pInfo = pObj;
+  TAOS_CHECK_RETURN(tjsonToObject(pJson, "Timezone", jsonToStreamSqlSpan, &pInfo->timezoneValue));
+  TAOS_CHECK_RETURN(tjsonToObject(pJson, "FirstDayOfWeek", jsonToStreamSqlSpan, &pInfo->firstDayOfWeekValue));
+  TAOS_CHECK_RETURN(tjsonToObject(pJson, "Options", jsonToStreamSqlSpan, &pInfo->streamOptions));
+  TAOS_CHECK_RETURN(tjsonGetIntValue(pJson, "InsertPos", &pInfo->streamOptionsInsertPos));
+  pInfo->hasTimezone = pInfo->timezoneValue.end > pInfo->timezoneValue.begin;
+  pInfo->hasFirstDayOfWeek = pInfo->firstDayOfWeekValue.end > pInfo->firstDayOfWeekValue.begin;
+  return tjsonToTArray(pJson, "NonConfigOptions", jsonToStreamSqlSpan, &pInfo->pNonConfigOptionSpans,
+                       sizeof(SStreamSqlSpan));
+}
+
 static int32_t createStreamStmtToJson(const void* pObj, SJson* pJson) {
   const SCreateStreamStmt* pNode = (const SCreateStreamStmt*)pObj;
 
@@ -13446,6 +13710,9 @@ static int32_t createStreamStmtToJson(const void* pObj, SJson* pJson) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddIntegerToObject(pJson, jkCreateStreamStmtNodelayCreateSubtable, pNode->nodelayCreateSubtable);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->pTimeInfo != NULL) {
+    code = tjsonAddObject(pJson, "TimeInfo", streamCreateTimeInfoToJson, pNode->pTimeInfo);
   }
   return code;
 }
@@ -13486,6 +13753,10 @@ static int32_t jsonToCreateStreamStmt(const SJson* pJson, void* pObj) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     (void)tjsonGetTinyIntValue(pJson, jkCreateStreamStmtNodelayCreateSubtable, &pNode->nodelayCreateSubtable);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonMakeObject(pJson, "TimeInfo", jsonToStreamCreateTimeInfo, (void**)&pNode->pTimeInfo,
+                           sizeof(SStreamCreateTimeInfo));
   }
   return code;
 }
@@ -14032,12 +14303,17 @@ static int32_t showTableDistributedStmtToJson(const void* pObj, SJson* pJson) {
   return code;
 }
 
+static const char* jkShowValidateVTableStmtLikePattern = "LikePattern";
+
 static int32_t showValidateVTableStmtToJson(const void* pObj, SJson* pJson) {
   const SShowValidateVirtualTable* pNode = (const SShowValidateVirtualTable*)pObj;
 
   int32_t code = tjsonAddStringToObject(pJson, jkShowTableDistributedStmtDbName, pNode->dbName);
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddStringToObject(pJson, jkShowTableDistributedStmtTableName, pNode->tableName);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddObject(pJson, jkShowValidateVTableStmtLikePattern, nodeToJson, pNode->pLikePattern);
   }
 
   return code;
@@ -14059,6 +14335,9 @@ static int32_t jsonToShowValidateVirtualTableStmt(const SJson* pJson, void* pObj
   int32_t code = tjsonGetStringValue1(pJson, jkShowTableDistributedStmtDbName, pNode->dbName, sizeof(pNode->dbName));
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonGetStringValue1(pJson, jkShowTableDistributedStmtTableName, pNode->tableName, sizeof(pNode->tableName));
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = jsonToNodeObject(pJson, jkShowValidateVTableStmtLikePattern, &pNode->pLikePattern);
   }
   return code;
 }
@@ -15236,6 +15515,11 @@ static int32_t specificNodeToJson(const void* pObj, SJson* pJson) {
       return rollupVgroupsStmtToJson(pObj, pJson);
     case QUERY_NODE_SCAN_VGROUPS_STMT:
       return scanVgroupsStmtToJson(pObj, pJson);
+    case QUERY_NODE_DESCRIBE_STREAM_STMT: {
+      const SDescribeStreamStmt* pStmt = pObj;
+      int32_t                    code = tjsonAddObject(pJson, "Create", nodeToJson, pStmt->pCreate);
+      return code ? code : nodeListToJson(pJson, "ResultCols", pStmt->pResultCols);
+    }
     case QUERY_NODE_CREATE_STREAM_STMT:
       return createStreamStmtToJson(pObj, pJson);
     case QUERY_NODE_DROP_STREAM_STMT:
@@ -15808,6 +16092,11 @@ static int32_t jsonToSpecificNode(const SJson* pJson, void* pObj) {
       return jsonToRollupVgroupsStmt(pJson, pObj);
     case QUERY_NODE_SCAN_VGROUPS_STMT:
       return jsonToScanVgroupsStmt(pJson, pObj);
+    case QUERY_NODE_DESCRIBE_STREAM_STMT: {
+      SDescribeStreamStmt* pStmt = pObj;
+      int32_t              code = jsonToNodeObject(pJson, "Create", &pStmt->pCreate);
+      return code ? code : jsonToNodeList(pJson, "ResultCols", &pStmt->pResultCols);
+    }
     case QUERY_NODE_CREATE_STREAM_STMT:
       return jsonToCreateStreamStmt(pJson, pObj);
     case QUERY_NODE_DROP_STREAM_STMT:

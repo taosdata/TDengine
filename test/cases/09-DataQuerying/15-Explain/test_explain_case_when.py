@@ -35,6 +35,7 @@ class TestExplainCaseWhen:
         Since: v3.3.6.0
 
         Labels: common,ci,integration,functional
+
         Jira: TD-34178
 
         History:

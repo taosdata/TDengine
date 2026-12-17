@@ -10,7 +10,6 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 INSTALLER = HERE / "tools/install.sh"
-WINDOWS = HERE.parents[1] / "taos-internal/packaging/windows/tdengine.iss"
 
 
 def function(source, name):
@@ -19,6 +18,112 @@ def function(source, name):
 
 
 class OverlayInstallTests(unittest.TestCase):
+    def test_legacy_stream_warning_precedes_server_upgrade_changes(self):
+        source = INSTALLER.read_text()
+        start = source.index("vercomp() {\n")
+        comparison = source[start:source.index("\n}\n", start) + 3]
+        script = "\n".join((
+            "set -e",
+            comparison,
+            function(source, "is_version_compatible"),
+            function(source, "warn_legacy_stream_upgrade"),
+            function(source, "updateProduct"),
+            'log() { printf "%s\\n" "$2"; }',
+            'ps() { printf "%s\\n" "$serverName"; }',
+            'kill_process() { echo "stopping server"; }',
+            'dpkg() { echo "ii tdengine"; }',
+            'deb_erase() { echo "removing package"; }',
+            'sleep() { :; }',
+            'install_main_path() { echo "replacing files"; exit 0; }',
+            'updateProduct "$@"',
+        ))
+        cases = (
+            ("3.3.6.0", "3.3.8.0", (), "0", True),
+            ("3.3.6.30", "3.4.4.2-rc.1", (), "0", True),
+            ("3.3.6.30", "3.3.10.0", (), "0", True),
+            ("3.3.6.30", "3.3.7.99", (), "0", False),
+            ("3.3.6.30", "3.3.6.31", (), "0", False),
+            ("3.3.60.0", "3.4.4.2", (), "0", False),
+            ("3.3.8.0", "3.4.4.2", (), "0", False),
+            ("3.3.6.30", "3.4.4.2", ("client",), "0", False),
+            ("3.3.6.30", "3.4.4.2", (), "1", False),
+        )
+        for old, new, args, image, expected in cases:
+            with self.subTest(old=old, new=new, args=args, image=image), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "bin").mkdir()
+                (root / "driver").mkdir()
+                daemon = root / "bin/taosd"
+                daemon.write_text(f'#!/bin/sh\necho "taosd version: {old} compatible_version: 3.0.0.0"\n')
+                daemon.chmod(0o755)
+                (root / "driver/vercomp.txt").write_text("3.0.0.0\n")
+                (root / f"driver/libtaos.so.{new}").touch()
+                env = dict(os.environ, installDir=tmp, script_dir=tmp, packageRole="full",
+                           imageBuild=image, service_mod="2", osinfo="ubuntu", serverName="taosd",
+                           productName="TDengine TSDB")
+                result = subprocess.run(["bash", "-c", script, "installer", *args], env=env,
+                                        text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True)
+                self.assertIn("replacing files", result.stdout)
+                warning = "requires legacy stream cleanup and recreation"
+                self.assertEqual(warning in result.stdout, expected)
+                if expected:
+                    self.assertIn(f"from {old} to {new}", result.stdout)
+                    self.assertIn("back up mnode metadata", result.stdout)
+                    self.assertIn("complete all cleanup steps", result.stdout)
+                    for action in ("removing package", "stopping server", "replacing files"):
+                        self.assertLess(result.stdout.index(warning), result.stdout.index(action))
+
+    def test_native_package_pre_install_warning(self):
+        helper = (HERE / "tools/warn-package-stream-upgrade.sh").read_text()
+        deb = (HERE / "deb/DEBIAN/preinst").read_text()
+        spec = (HERE / "rpm/tdengine.spec").read_text()
+        rpm = spec.split("\n%pre\n", 1)[1].split("\n%post\n", 1)[0]
+        rpm = rpm.replace("%include %{_communitypackagingdir}/tools/warn-package-stream-upgrade.sh", helper)
+        rpm = rpm.replace("%%{VERSION}", "%{VERSION}").replace("%{name}", "tdengine-tsdb")
+        stubs = """
+pidof() { [[ "$1" == taosd || "$1" == systemd ]]; }
+sudo() { "$@"; }
+systemctl() { echo "stopping server"; }
+sleep() { :; }
+rpm() {
+    [[ "$3" == '%{VERSION}\\n' && "$4" == "$fixture_package" ]] || return 1
+    printf '%s\\n' "$fixture_version"
+}
+dpkg-query() {
+    [[ "$1" == -W && "$2" == '-f=${db:Status-Status} ${Version}' &&
+       "$3" == tdengine && "$3" == "$fixture_package" ]] || return 1
+    printf '%s %s\\n' "$fixture_status" "$fixture_version"
+}
+"""
+        cases = (
+            ("upgrade", "3.3.6.30", "3.3.8.0", "tdengine-tsdb", True),
+            ("install", "3.3.6.13", "3.4.4.2", "tdengine", True),
+            ("install", "3.3.6.13", "3.3.7.99", "tdengine", False),
+            ("upgrade", "3.3.6.30", "3.3.7.99", "tdengine-tsdb", False),
+            ("upgrade", "3.3.60.0", "3.4.4.2", "tdengine-tsdb", False),
+            ("upgrade", "3.3.8.0", "3.4.4.2", "tdengine-tsdb", False),
+            ("install", "", "3.4.4.2", "", False),
+        )
+        for package, hook in (("deb", helper + "\n" + deb), ("rpm", rpm)):
+            package_cases = [(*case, "installed") for case in cases]
+            if package == "deb":
+                package_cases.append(("install", "3.3.6.13", "3.4.4.2", "tdengine", False, "config-files"))
+            for action, old, new, name, expected, status in package_cases:
+                with self.subTest(package=package, action=action, old=old, new=new, name=name, status=status):
+                    script = hook.split("# if taos.cfg", 1)[0].replace("%{version}", new)
+                    script = script.replace("@PACKAGE_VERSION@", new)
+                    script = script.replace("/var/lib/taos/dnode/dnodeCfg.json", "/dev/null/not-a-config")
+                    env = dict(os.environ, fixture_package=name, fixture_version=old, fixture_status=status)
+                    args = [action, old, new] if action == "upgrade" else [action]
+                    result = subprocess.run(["bash", "-ec", stubs + script, package, *args],
+                                            env=env, text=True, stdout=subprocess.PIPE,
+                                            stderr=subprocess.STDOUT, check=True)
+                    self.assertIn("stopping server", result.stdout)
+                    self.assertEqual("complete all cleanup steps" in result.stdout, expected)
+                    if expected:
+                        self.assertIn("back up mnode metadata", result.stdout)
+                        self.assertLess(result.stdout.index("WARNING:"), result.stdout.index("stopping server"))
+
     def test_cleanup_option_is_disabled_unless_explicit(self):
         source = INSTALLER.read_text()
         options = source[source.index("imageBuild=0"):source.index("# Package archives carry")]
@@ -327,16 +432,6 @@ class OverlayInstallTests(unittest.TestCase):
         result = subprocess.run(["bash", "-c", script], env=dict(os.environ, ostype="Darwin"),
                                 check=True, text=True, capture_output=True)
         self.assertEqual(result.stdout.splitlines(), ["-a", "source", "target"])
-
-    def test_windows_cleanup_is_opt_in_and_uninstall_still_cleans(self):
-        source = WINDOWS.read_text()
-        prepare = source.split("function PrepareToInstall", 1)[1].split("{ Checks whether", 1)[0]
-        guard = "if ExpandConstant('{param:CLEANINSTALL|0}') = '1' then"
-        self.assertIn(guard, prepare)
-        for call in ("RemoveLegacyExtensionResources(InstallPath)", "RemoveExtensionResources(InstallPath)"):
-            self.assertGreater(prepare.index(call), prepare.index(guard))
-        self.assertIn("RemoveExtensionResources(ExpandConstant('{app}'))", source)
-        self.assertIn("TaskKill('taosd.exe')", prepare)
 
 
 if __name__ == "__main__":

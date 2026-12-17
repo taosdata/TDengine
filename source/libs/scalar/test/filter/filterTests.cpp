@@ -1252,6 +1252,49 @@ TEST(scalarOrRangeTest, unsupportedAndTermsDoNotExhaustOrBudget) {
   nodesDestroyNode(condition);
 }
 
+TEST(scalarOrRangeTest, crossPrecisionTimestampBounds) {
+  struct RangeCase {
+    EOperatorType operation;
+    int8_t columnPrecision;
+    int8_t valuePrecision;
+    int64_t value;
+    int64_t start;
+    int64_t end;
+  };
+  const RangeCase cases[] = {
+      {OP_TYPE_GREATER_EQUAL, 1, 0, 1700000000000LL, 1700000000000000LL, INT64_MAX},
+      {OP_TYPE_LOWER_EQUAL, 1, 0, 1700000120000LL, INT64_MIN, 1700000120000000LL},
+      {OP_TYPE_GREATER_EQUAL, 0, 1, 1001, 2, INT64_MAX},
+      {OP_TYPE_LOWER_EQUAL, 0, 1, 1001, INT64_MIN, 1},
+      {OP_TYPE_GREATER_THAN, 0, 1, -1001, -1, INT64_MAX},
+      {OP_TYPE_LOWER_THAN, 0, 1, -1001, INT64_MIN, -2},
+      {OP_TYPE_GREATER_THAN, 0, 1, 1000, 2, INT64_MAX},
+      {OP_TYPE_LOWER_THAN, 0, 1, -1000, INT64_MIN, -2},
+      {OP_TYPE_EQUAL, 0, 1, 1001, INT64_MAX, INT64_MIN},
+      {OP_TYPE_NOT_EQUAL, 0, 1, -1001, INT64_MIN, INT64_MAX},
+      {OP_TYPE_GREATER_EQUAL, 2, 0, INT64_MIN, INT64_MIN, INT64_MAX},
+      {OP_TYPE_LOWER_EQUAL, 2, 0, INT64_MAX, INT64_MIN, INT64_MAX},
+      {OP_TYPE_GREATER_EQUAL, 2, 0, INT64_MAX, INT64_MAX, INT64_MIN},
+      {OP_TYPE_LOWER_EQUAL, 2, 0, INT64_MIN, INT64_MAX, INT64_MIN},
+  };
+  for (const auto& testCase : cases) {
+    SCOPED_TRACE(testCase.value);
+    SNode *condition = flttTimestampPredicate(testCase.operation, testCase.value);
+    ASSERT_NE(condition, nullptr);
+    auto *operation = reinterpret_cast<SOperatorNode *>(condition);
+    operation->flag |= OPERATOR_FLAG_TIMESTAMP_COMPARE;
+    reinterpret_cast<SExprNode *>(operation->pLeft)->resType.precision = testCase.columnPrecision;
+    reinterpret_cast<SExprNode *>(operation->pRight)->resType.precision = testCase.valuePrecision;
+    reinterpret_cast<SValueNode *>(operation->pRight)->translate = true;
+    STimeWindow window = {};
+    bool strict = true;
+    ASSERT_EQ(filterGetTimeRange(condition, &window, &strict, nullptr), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(window.skey, testCase.start);
+    EXPECT_EQ(window.ekey, testCase.end);
+    nodesDestroyNode(condition);
+  }
+}
+
 TEST(scalarOrRangeTest, timeWindowIsConservativeAndNotStrict) {
   FilterScalarModeGuard guard;
   SNode *left = flttRangeLogic(LOGIC_COND_TYPE_AND,
@@ -2910,4 +2953,101 @@ TEST_F(RemoteListRangeTest, nullTestsUseCountsAlongsideRemoteRange) {
   stats[0].numOfNull = 101;
   ASSERT_EQ(filterRangeExecute(filter, stats, 2, 100, &keep), 0);
   EXPECT_TRUE(keep);  // Invalid count cannot rule out a matching label.
+}
+
+TEST(scalarModeTest, verdict_matches_optimizer_path) {
+  struct Case {
+    EOperatorType op;
+    int32_t       colType;
+    int32_t       valType;
+    bool          expectScalar;
+  };
+  const Case cases[] = {
+      {OP_TYPE_EQUAL, TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_VARCHAR, false},
+      {OP_TYPE_LIKE, TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_VARCHAR, false},
+      {OP_TYPE_NOT_EQUAL, TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_VARCHAR, true},
+      {OP_TYPE_NOT_LIKE, TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_VARCHAR, true},
+      {OP_TYPE_EQUAL, TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_BIGINT, true},
+  };
+  for (const Case &c : cases) {
+    SNode *pLeft = NULL;
+    SNode *pRight = NULL;
+    SNode *pOp = NULL;
+    char   vbuf[64] = {0};
+    int64_t ival = 1;
+    int32_t colBytes = c.colType == TSDB_DATA_TYPE_INT ? 4 : (c.colType == TSDB_DATA_TYPE_BIGINT ? 8 : 192);
+    STR_TO_VARSTR(vbuf, "x");
+    void *val = IS_VAR_DATA_TYPE(c.valType) ? (void *)vbuf : (void *)&ival;
+    ASSERT_EQ(flttMakeColumnNode(&pLeft, NULL, c.colType, colBytes, 0, NULL), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(flttMakeValueNode(&pRight, c.valType, val), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(flttMakeOpNode(&pOp, c.op, TSDB_DATA_TYPE_BOOL, pLeft, pRight), TSDB_CODE_SUCCESS);
+    SFilterInfo *pFilter = NULL;
+    ASSERT_EQ(filterInitFromNode(pOp, &pFilter, 0, NULL), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(filterIsScalarMode(pFilter), c.expectScalar) << "op=" << c.op << " col=" << c.colType;
+    filterFreeInfo(pFilter);
+    nodesDestroyNode(pOp);
+  }
+}
+
+TEST(scalarModeTest, nchar_literal_on_varchar_is_not_scalar) {
+  SNode *pLeft = NULL;
+  SNode *pRight = NULL;
+  SNode *pOp = NULL;
+  char     nbuf[64] = {0};
+  uint32_t ncharCh = 0x78u;  // UCS-4 'x'
+  varDataSetLen(nbuf, 4);
+  memcpy(varDataVal(nbuf), &ncharCh, 4);
+  ASSERT_EQ(flttMakeColumnNode(&pLeft, NULL, TSDB_DATA_TYPE_VARCHAR, 192, 0, NULL), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(flttMakeValueNode(&pRight, TSDB_DATA_TYPE_NCHAR, nbuf), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(flttMakeOpNode(&pOp, OP_TYPE_EQUAL, TSDB_DATA_TYPE_BOOL, pLeft, pRight), TSDB_CODE_SUCCESS);
+  SFilterInfo *pFilter = NULL;
+  ASSERT_EQ(filterInitFromNode(pOp, &pFilter, 0, NULL), TSDB_CODE_SUCCESS);
+  EXPECT_FALSE(filterIsScalarMode(pFilter));
+  filterFreeInfo(pFilter);
+  nodesDestroyNode(pOp);
+}
+
+TEST(scalarModeTest, in_list_limit_forces_scalar) {
+  for (int32_t n = 3; n <= 11; n += 8) {
+    SNode     *pLeft = NULL;
+    SNode     *pList = NULL;
+    SNode     *pOp = NULL;
+    SNodeList *pNodeList = NULL;
+    ASSERT_EQ(flttMakeColumnNode(&pLeft, NULL, TSDB_DATA_TYPE_VARCHAR, 192, 0, NULL), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(nodesMakeList(&pNodeList), TSDB_CODE_SUCCESS);
+    for (int32_t i = 0; i < n; ++i) {
+      char  b[32] = {0};
+      char  dbuf[64] = {0};
+      SNode *pV = NULL;
+      snprintf(b, sizeof(b), "v%d", i);
+      STR_TO_VARSTR(dbuf, b);
+      ASSERT_EQ(flttMakeValueNode(&pV, TSDB_DATA_TYPE_VARCHAR, dbuf), TSDB_CODE_SUCCESS);
+      ASSERT_EQ(nodesListStrictAppend(pNodeList, pV), TSDB_CODE_SUCCESS);
+    }
+    ASSERT_EQ(flttMakeListNode(&pList, pNodeList, TSDB_DATA_TYPE_VARCHAR), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(flttMakeOpNode(&pOp, OP_TYPE_IN, TSDB_DATA_TYPE_BOOL, pLeft, pList), TSDB_CODE_SUCCESS);
+    SFilterInfo *pFilter = NULL;
+    ASSERT_EQ(filterInitFromNode(pOp, &pFilter, 0, NULL), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(filterIsScalarMode(pFilter), n > 10);
+    filterFreeInfo(pFilter);
+    nodesDestroyNode(pOp);
+  }
+}
+
+TEST(scalarModeTest, convert_value_to_column_representation) {
+  char src[64] = {0};
+  STR_TO_VARSTR(src, "abc");
+  SNode *pV = NULL;
+  ASSERT_EQ(flttMakeValueNode(&pV, TSDB_DATA_TYPE_VARCHAR, src), TSDB_CODE_SUCCESS);
+
+  void   *pBuf = NULL;
+  int32_t len = 0;
+  ASSERT_EQ(scalarConvertValueToColumn((SValueNode *)pV, TSDB_DATA_TYPE_VARCHAR, 0, &pBuf, &len),
+            TSDB_CODE_SUCCESS);
+  ASSERT_NE(pBuf, nullptr);
+  EXPECT_EQ(len, (int32_t)varDataTLen((char *)pBuf));
+  EXPECT_EQ(varDataLen((char *)pBuf), 3);
+  EXPECT_EQ(memcmp(varDataVal((char *)pBuf), "abc", 3), 0);
+  taosMemoryFree(pBuf);
+  nodesDestroyNode(pV);
 }

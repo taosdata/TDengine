@@ -1251,7 +1251,7 @@ class RestfulTest(TestCase):
 
         self.assertEqual(response.json["rows"], -1)
         self.assertIn("index 1", response.json["msg"])
-        self.assertIn("too large", response.json["msg"])
+        self.assertIn("must be a finite number", response.json["msg"])
 
     def test_batch_process_accepts_int_beyond_int64(self):
         """2**63 exceeds int64 but is a fine float, so it must not be refused."""

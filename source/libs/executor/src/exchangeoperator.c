@@ -39,6 +39,7 @@ typedef struct SFetchRspHandleWrapper {
   int64_t  exchangeId;
   int32_t  sourceIndex;
   int64_t  seqId;
+  uint64_t streamFetchId;
   bool     localBlockFetch;
   bool     traceLifecycle;
   uint64_t queryId;
@@ -156,6 +157,7 @@ typedef struct SExchangeLocalBlockLease {
 typedef struct SSourceDataInfo {
   int32_t             index;
   int64_t             seqId;
+  uint64_t            streamFetchId;
   SRWLatch            lock;
   SRetrieveTableRsp*  pRsp;
   SSDataBlock*        pBlock;
@@ -173,7 +175,7 @@ typedef struct SSourceDataInfo {
   bool                tableSeq;
   char*               decompBuf;
   int32_t             decompBufSize;
-  char                extErrMsg[512]; // detail text carried back from the source task's failed fetch response
+  char                extErrMsg[TSDB_EXT_ERR_MSG_LEN]; // detail text carried back from the source task's failed fetch response
   SOrgTbInfo*         orgTbInfo;
   SArray*             batchOrgTbInfo; // SArray<SOrgTbInfo>
   SArray*             tagList;
@@ -314,6 +316,17 @@ static int32_t exUpgradeVtbSourceCode(SSourceDataInfo* pDataInfo, int32_t errCod
 static void copySourceExtErrMsg(SExecTaskInfo* pTaskInfo, const SSourceDataInfo* pDataInfo) {
   if (pDataInfo->extErrMsg[0] != '\0' && pTaskInfo->extErrMsg[0] == '\0') {
     tstrncpy(pTaskInfo->extErrMsg, pDataInfo->extErrMsg, sizeof(pTaskInfo->extErrMsg));
+  }
+}
+
+static void readFetchErrorDetail(SSourceDataInfo* source, const SDataBuf* response) {
+  // The remote task can append NUL-terminated detail text to a failed response.
+  if (response->pData != NULL && response->len > (int32_t)sizeof(SRetrieveTableRsp)) {
+    const char* detail = ((const SRetrieveTableRsp*)response->pData)->data;
+    size_t      length = response->len - sizeof(SRetrieveTableRsp);
+    if (memchr(detail, '\0', length) != NULL) {
+      tstrncpy(source->extErrMsg, detail, sizeof(source->extErrMsg));
+    }
   }
 }
 static int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTaskInfo, int32_t sourceIndex);
@@ -1097,35 +1110,143 @@ _exit:
 }
 
 
+static int32_t waitForStreamFetchSource(SOperatorInfo* op, int32_t* source) {
+  SExchangeInfo* exchange = op->info;
+  SExecTaskInfo* task = op->pTaskInfo;
+  const int32_t count = (int32_t)taosArrayGetSize(exchange->pSourceDataInfo);
+  *source = -1;
+  for (;;) {
+    taosWLockLatch(&exchange->streamFetchLock);
+    if (isTaskKilled(task)) {
+      taosWUnLockLatch(&exchange->streamFetchLock);
+      return task->code;
+    }
+    int32_t exhausted = 0;
+    for (int32_t offset = 0; offset < count; ++offset) {
+      int32_t index = (int32_t)(((int64_t)exchange->current + offset) % count);
+      SSourceDataInfo* data = taosArrayGet(exchange->pSourceDataInfo, index);
+      if (data->status == EX_SOURCE_DATA_READY) {
+        // Claim this response before unlocking. A duplicate callback cannot replace it.
+        data->streamFetchId = 0;
+        exchange->current = (index + 1) % count;
+        *source = index;
+        taosWUnLockLatch(&exchange->streamFetchLock);
+        return TSDB_CODE_SUCCESS;
+      }
+      exhausted += data->status == EX_SOURCE_DATA_EXHAUSTED;
+    }
+    if (exhausted == count || exchange->streamFetchPending == 0) {
+      taosWUnLockLatch(&exchange->streamFetchLock);
+      return exhausted == count ? TSDB_CODE_SUCCESS : TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+    exchange->streamFetchWaiting = true;
+    taosWUnLockLatch(&exchange->streamFetchLock);
+
+    recordOpExecBeforeDownstream(op);
+    int32_t code = exchangeWait(op, exchange);
+    recordOpExecAfterDownstream(op, 0);
+    if (code != TSDB_CODE_SUCCESS) return code;
+  }
+}
+
+static void discardStreamFetchResults(SOperatorInfo* op) {
+  if (op->operatorType == QUERY_NODE_PHYSICAL_PLAN_EXCHANGE) {
+    SExchangeInfo* exchange = op->info;
+    if (exchange->streamFetchActive) {
+      taosWLockLatch(&exchange->streamFetchLock);
+      exchange->streamFetchDiscardResults = true;
+      for (int32_t i = 0; i < taosArrayGetSize(exchange->pSourceDataInfo); ++i) {
+        SSourceDataInfo* data = taosArrayGet(exchange->pSourceDataInfo, i);
+        if (data->status == EX_SOURCE_DATA_READY) {
+          clearSourceResponse(data);
+          data->status = EX_SOURCE_DATA_EXHAUSTED;
+        }
+      }
+      taosWUnLockLatch(&exchange->streamFetchLock);
+    }
+  }
+  for (int32_t i = 0; i < op->numOfDownstream; ++i) {
+    discardStreamFetchResults(op->pDownstream[i]);
+  }
+}
+
+void streamDiscardSubqueryFetchResults(qTaskInfo_t task) {
+  SExecTaskInfo* info = task;
+  if (streamTaskIsSubquery(task) && info->pRoot) discardStreamFetchResults(info->pRoot);
+}
+
+static int32_t endStreamFetchRound(SOperatorInfo* op) {
+  SExchangeInfo* exchange = op->info;
+  int32_t code = TSDB_CODE_SUCCESS;
+  // Drain outstanding Fetch responses before this execution slot starts a new round.
+  while (exchange->streamFetchActive) {
+    taosWLockLatch(&exchange->streamFetchLock);
+    if (isTaskKilled(op->pTaskInfo)) code = op->pTaskInfo->code;
+    int32_t stopCode = atomic_exchange_32(&exchange->streamFetchStopCode, TSDB_CODE_SUCCESS);
+    if (stopCode != TSDB_CODE_SUCCESS) code = stopCode;
+    if (exchange->streamFetchPending == 0 || code != TSDB_CODE_SUCCESS) {
+      (void)atomic_add_fetch_64(&exchange->seqId, 1);
+      exchange->streamFetchActive = false;
+      exchange->streamFetchDiscardResults = false;
+      exchange->streamFetchWaiting = false;
+      exchange->streamFetchPending = 0;
+      // Cancellation posts independently of the coalesced response wakeup.
+      while (tsem_timewait(&exchange->ready, 0) == TSDB_CODE_SUCCESS) {
+      }
+      taosWUnLockLatch(&exchange->streamFetchLock);
+      return code;
+    }
+    exchange->streamFetchWaiting = true;
+    taosWUnLockLatch(&exchange->streamFetchLock);
+    code = exchangeWait(op, exchange);
+  }
+  atomic_store_32(&exchange->streamFetchStopCode, TSDB_CODE_SUCCESS);
+  (void)atomic_add_fetch_64(&exchange->seqId, 1);
+  return code;
+}
+
 static void concurrentlyLoadRemoteDataImpl(SOperatorInfo* pOperator, SExchangeInfo* pExchangeInfo,
                                            SExecTaskInfo* pTaskInfo) {
   int32_t code = 0;
   int32_t lino = 0;
   size_t  totalSources = taosArrayGetSize(pExchangeInfo->pSourceDataInfo);
   int32_t completed = 0;
-  code = getCompletedSources(pExchangeInfo->pSourceDataInfo, &completed);
-  if (code != TSDB_CODE_SUCCESS) {
-    pTaskInfo->code = code;
-    T_LONG_JMP(pTaskInfo->env, code);
-  }
-  if (completed == totalSources) {
-    setAllSourcesCompleted(pOperator);
-    return;
+  const bool stream = pExchangeInfo->streamFetchActive;
+  if (!stream) {
+    code = getCompletedSources(pExchangeInfo->pSourceDataInfo, &completed);
+    if (code != TSDB_CODE_SUCCESS) {
+      pTaskInfo->code = code;
+      T_LONG_JMP(pTaskInfo->env, code);
+    }
+    if (completed == totalSources) {
+      setAllSourcesCompleted(pOperator);
+      return;
+    }
   }
 
   SSourceDataInfo* pDataInfo = NULL;
 
   while (1) {
-    qDebug("prepare wait for ready, %p, %s", pExchangeInfo, GET_TASKID(pTaskInfo));
-    recordOpExecBeforeDownstream(pOperator);
-    code = exchangeWait(pOperator, pExchangeInfo);
-    recordOpExecAfterDownstream(pOperator, 0);
-
-    if (code != TSDB_CODE_SUCCESS || isTaskKilled(pTaskInfo)) {
-      T_LONG_JMP(pTaskInfo->env, pTaskInfo->code);
+    int32_t first = 0;
+    int32_t end = (int32_t)totalSources;
+    if (stream) {
+      TAOS_CHECK_EXIT(waitForStreamFetchSource(pOperator, &first));
+      if (first < 0) {
+        setAllSourcesCompleted(pOperator);
+        return;
+      }
+      end = first + 1;
+    } else {
+      qDebug("prepare wait for ready, %p, %s", pExchangeInfo, GET_TASKID(pTaskInfo));
+      recordOpExecBeforeDownstream(pOperator);
+      code = exchangeWait(pOperator, pExchangeInfo);
+      recordOpExecAfterDownstream(pOperator, 0);
+      if (code != TSDB_CODE_SUCCESS || isTaskKilled(pTaskInfo)) {
+        T_LONG_JMP(pTaskInfo->env, pTaskInfo->code);
+      }
     }
 
-    for (int32_t i = 0; i < totalSources; ++i) {
+    for (int32_t i = first; i < end; ++i) {
       pDataInfo = taosArrayGet(pExchangeInfo->pSourceDataInfo, i);
       QUERY_CHECK_NULL(pDataInfo, code, lino, _exit, terrno);
       if (pDataInfo->status == EX_SOURCE_DATA_EXHAUSTED) {
@@ -1160,6 +1281,7 @@ static void concurrentlyLoadRemoteDataImpl(SOperatorInfo* pOperator, SExchangeIn
         TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
       }
       if (pRsp->numOfRows == 0) {
+        // Legacy Stream Runner Fetch signals EOF with an empty response even without completed.
         bool twoPassRetry = (pExchangeInfo->twoPassExchange && !pRsp->completed);
         if (twoPassRetry || (NULL != pDataInfo->pSrcUidList && !isVstbScan(pDataInfo))) {
           // two-pass exchange: phase-2 remote re-runs cquery async, the first fetch may return
@@ -1262,6 +1384,7 @@ static void concurrentlyLoadRemoteDataImpl(SOperatorInfo* pOperator, SExchangeIn
       return;
     }  // end loop
 
+    if (stream) continue;
     int32_t complete1 = 0;
     code = getCompletedSources(pExchangeInfo->pSourceDataInfo, &complete1);
     if (code != TSDB_CODE_SUCCESS) {
@@ -1336,7 +1459,7 @@ static SSDataBlock* doLoadRemoteDataImpl(SOperatorInfo* pOperator) {
         pTaskInfo->code = code;
         T_LONG_JMP(pTaskInfo->env, code);
       }
-    } else if (IS_STREAM_MODE(pOperator->pTaskInfo))   {
+    } else if (IS_STREAM_MODE(pOperator->pTaskInfo) && !pExchangeInfo->streamFetchActive) {
       streamSequenciallyLoadRemoteData(pOperator, pExchangeInfo, pTaskInfo);
     } else {
       concurrentlyLoadRemoteDataImpl(pOperator, pExchangeInfo, pTaskInfo);
@@ -1574,7 +1697,8 @@ int32_t resetExchangeOperState(SOperatorInfo* pOper) {
 
   qDebug("%s reset exchange op:%p info:%p", pOper->pTaskInfo->id.str, pOper, pInfo);
 
-  (void)atomic_add_fetch_64(&pInfo->seqId, 1);
+  bool    streamFetchActive = pInfo->streamFetchActive;
+  int32_t streamFetchCode = endStreamFetchRound(pOper);
   pOper->status = OP_NOT_OPENED;
   pInfo->current = 0;
   pInfo->notifyToSend = false;
@@ -1592,6 +1716,11 @@ int32_t resetExchangeOperState(SOperatorInfo* pOper) {
   pInfo->twoPassRetries = 0;
   for (int32_t i = 0; i < taosArrayGetSize(pInfo->pSourceDataInfo); ++i) {
     SSourceDataInfo* pDataInfo = taosArrayGet(pInfo->pSourceDataInfo, i);
+    if (streamFetchActive) {
+      int64_t* handle = taosArrayGet(pInfo->pFetchRpcHandles, i);
+      if (*handle > 0) (void)asyncFreeConnById(pInfo->pTransporter, *handle);
+      *handle = -1;
+    }
     taosWLockLatch(&pDataInfo->lock);
     taosMemoryFreeClear(pDataInfo->decompBuf);
     pDataInfo->decompBufSize = 0;
@@ -1601,6 +1730,7 @@ int32_t resetExchangeOperState(SOperatorInfo* pOper) {
     pDataInfo->code = 0;
     pDataInfo->extErrMsg[0] = '\0';
     pDataInfo->status = EX_SOURCE_DATA_NOT_READY;
+    pDataInfo->streamFetchId = 0;
     pDataInfo->fetchSent = false;
     pDataInfo->readerFetchId = 0;
     pDataInfo->fetchTimes = 0;
@@ -1628,7 +1758,7 @@ int32_t resetExchangeOperState(SOperatorInfo* pOper) {
   pInfo->limitInfo = (SLimitInfo){0};
   initLimitInfo(pPhynode->node.pLimit, pPhynode->node.pSlimit, &pInfo->limitInfo);
 
-  return 0;
+  return streamFetchCode;
 }
 
 static int32_t exchangeGetExplainExecInfo(SOperatorInfo* pOptr,
@@ -1658,6 +1788,41 @@ static int32_t exchangeGetExplainExecInfo(SOperatorInfo* pOptr,
   *pOptrExplain = pInfo;
   *len = sizeof(SExchangeExplainInfo);
   return TSDB_CODE_SUCCESS;
+}
+
+static bool streamFetchSourcesEligible(const SExchangeInfo* exchange, const SExecTaskInfo* task) {
+  size_t count = taosArrayGetSize(exchange->pSources);
+  // Only the result Runner learns that its caller has finished. An intermediate Runner
+  // may never receive another Fetch after its parent short-circuits.
+  if (!IS_STREAM_MODE(task) || !task->pSubplan || !task->pSubplan->streamSubquery || task->pSubplan->level != 0 ||
+      exchange->seqLoadData || exchange->dynamicOp || exchange->fastInterval || count == 0) {
+    return false;
+  }
+  SSHashObj* taskIds = NULL;
+  if (count > 1) {
+    taskIds = tSimpleHashInit(count, taosGetDefaultHashFunction(TSDB_DATA_TYPE_UBIGINT));
+    if (taskIds == NULL) return false;
+  }
+  bool eligible = true;
+  for (size_t i = 0; i < count; ++i) {
+    const SDownstreamSourceNode* source = taosArrayGet(exchange->pSources, i);
+    if (source->localExec ||
+        (source->fetchMsgType != TDMT_STREAM_FETCH_FROM_RUNNER && source->fetchMsgType != TDMT_STREAM_FETCH)) {
+      eligible = false;
+      break;
+    }
+    // Distinct exchange sources must not share a downstream execution slot.
+    if (taskIds != NULL) {
+      const void* key = NULL;
+      bool inserted = false;
+      if (tSimpleHashGetOrPutKey(taskIds, &source->taskId, sizeof(source->taskId), &key, &inserted) != 0 || !inserted) {
+        eligible = false;
+        break;
+      }
+    }
+  }
+  tSimpleHashCleanup(taskIds);
+  return eligible;
 }
 
 int32_t createExchangeOperatorInfo(void* pTransporter, SExchangePhysiNode* pExNode, SExecTaskInfo* pTaskInfo,
@@ -1701,6 +1866,7 @@ int32_t createExchangeOperatorInfo(void* pTransporter, SExchangePhysiNode* pExNo
     pInfo->seqLoadData = true;
   }
   pInfo->pTransporter = pTransporter;
+  pInfo->streamFetchEligible = streamFetchSourcesEligible(pInfo, pTaskInfo);
 
   setOperatorInfo(pOperator, "ExchangeOperator", QUERY_NODE_PHYSICAL_PLAN_EXCHANGE, false, OP_NOT_OPENED, pInfo,
                   pTaskInfo);
@@ -1829,6 +1995,58 @@ void doDestroyExchangeOperatorInfo(void* param) {
   }
 }
 
+static int32_t acceptStreamFetchResponse(SExchangeInfo* exchange, const SFetchRspHandleWrapper* request,
+                                         SDataBuf* msg, int32_t code) {
+  if (code == TSDB_CODE_SUCCESS) {
+    code = msg->pData ? normalizeFetchResponseHeader(msg->pData, msg->len) : TSDB_CODE_QRY_INVALID_MSG;
+  }
+
+  int64_t handle = 0;
+  int32_t wakeCode = TSDB_CODE_SUCCESS;
+  taosWLockLatch(&exchange->streamFetchLock);
+  SSourceDataInfo* data = request->seqId == atomic_load_64(&exchange->seqId)
+                              ? taosArrayGet(exchange->pSourceDataInfo, request->sourceIndex)
+                              : NULL;
+  if (data && data->streamFetchId == request->streamFetchId && data->status == EX_SOURCE_DATA_STARTED) {
+    int64_t* rpcHandle = taosArrayGet(exchange->pFetchRpcHandles, request->sourceIndex);
+    handle = *rpcHandle;
+    *rpcHandle = -1;
+    data->seqId = request->seqId;
+    if (exchange->streamFetchDiscardResults) {
+      // Leave the payload in msg for release below. Reset still waits for every reply.
+      data->status = EX_SOURCE_DATA_EXHAUSTED;
+    } else if (code == TSDB_CODE_SUCCESS) {
+      data->status = EX_SOURCE_DATA_READY;
+      data->code = TSDB_CODE_SUCCESS;
+      data->pRsp = msg->pData;
+      msg->pData = NULL;
+      data->rspLen = msg->len;
+      data->fetchCostUs += taosGetTimestampUs() - data->startTime;
+      ++data->fetchTimes;
+    } else {
+      data->status = EX_SOURCE_DATA_READY;
+      readFetchErrorDetail(data, msg);
+      data->rspLen = 0;
+      data->code = exUpgradeVtbSourceCode(data, rpcCvtErrCode(code));
+    }
+    --exchange->streamFetchPending;
+    if (exchange->streamFetchWaiting) {
+      exchange->streamFetchWaiting = false;
+      wakeCode = tsem_post(&exchange->ready);
+    }
+  }
+  taosWUnLockLatch(&exchange->streamFetchLock);
+
+  taosMemoryFreeClear(msg->pData);
+  if (handle > 0) {
+    int32_t releaseCode = asyncFreeConnById(exchange->pTransporter, handle);
+    if (releaseCode != TSDB_CODE_SUCCESS) {
+      qDebug("failed to release stream fetch connection, code:%s", tstrerror(releaseCode));
+    }
+  }
+  return wakeCode;
+}
+
 int32_t loadRemoteDataCallback(void* param, SDataBuf* pMsg, int32_t code) {
   SFetchRspHandleWrapper* pWrapper = (SFetchRspHandleWrapper*)param;
 
@@ -1849,6 +2067,12 @@ int32_t loadRemoteDataCallback(void* param, SDataBuf* pMsg, int32_t code) {
     traceFetchTestEvent(pWrapper, "fetch callback discarded");
 #endif
     return TSDB_CODE_SUCCESS;
+  }
+
+  if (pWrapper->streamFetchId != 0) {
+    int32_t responseCode = acceptStreamFetchResponse(pExchangeInfo, pWrapper, pMsg, code);
+    int32_t releaseCode = taosReleaseRef(fetchObjRefPool, pWrapper->exchangeId);
+    return responseCode == TSDB_CODE_SUCCESS ? releaseCode : responseCode;
   }
 
   int64_t currSeqId = atomic_load_64(&pExchangeInfo->seqId);
@@ -1942,14 +2166,7 @@ int32_t loadRemoteDataCallback(void* param, SDataBuf* pMsg, int32_t code) {
       // failure, discard it together with the transferred block when valid.
       discardLocalBlockFetchResponse(pMsg, true);
     } else {
-      // qworker appends optional NUL-terminated detail text to failed fetch responses
-      if (pMsg->pData != NULL && pMsg->len > (int32_t)sizeof(SRetrieveTableRsp)) {
-        const char* pExtErrMsg = ((SRetrieveTableRsp*)pMsg->pData)->data;
-        size_t      extErrLen = pMsg->len - sizeof(SRetrieveTableRsp);
-        if (memchr(pExtErrMsg, '\0', extErrLen) != NULL) {
-          tstrncpy(pSourceDataInfo->extErrMsg, pExtErrMsg, sizeof(pSourceDataInfo->extErrMsg));
-        }
-      }
+      readFetchErrorDetail(pSourceDataInfo, pMsg);
       taosMemoryFreeClear(pMsg->pData);
     }
     pSourceDataInfo->rspLen = 0;
@@ -2702,6 +2919,37 @@ static int32_t sendLocalBlockFetchDataRequest(SOperatorInfo* pOperator, int32_t 
   return code;
 }
 
+static int32_t sendStreamFetchRequest(SExchangeInfo* exchange, SDownstreamSourceNode* source,
+                                      SSourceDataInfo* data, SMsgSendInfo* message, int32_t index) {
+  SFetchRspHandleWrapper* request = message->param;
+  int64_t* rpcHandle = taosArrayGet(exchange->pFetchRpcHandles, index);
+  taosWLockLatch(&exchange->streamFetchLock);
+  uint64_t fetchId = ++exchange->streamFetchId;
+  if (fetchId == 0) fetchId = ++exchange->streamFetchId;
+  request->streamFetchId = fetchId;
+  data->streamFetchId = fetchId;
+  *rpcHandle = -1;
+  ++exchange->streamFetchPending;
+  taosWUnLockLatch(&exchange->streamFetchLock);
+
+  int64_t handle = 0;
+  int32_t code = asyncSendMsgToServer(exchange->pTransporter, &source->addr.epSet, &handle, message);
+  taosWLockLatch(&exchange->streamFetchLock);
+  if (data->status == EX_SOURCE_DATA_STARTED && data->streamFetchId == fetchId) {
+    if (code == TSDB_CODE_SUCCESS) {
+      *rpcHandle = handle;
+      handle = 0;
+    } else {
+      data->streamFetchId = 0;
+      --exchange->streamFetchPending;
+    }
+  }
+  taosWUnLockLatch(&exchange->streamFetchLock);
+  // The callback can claim the response before the send call publishes its handle.
+  if (handle > 0) (void)asyncFreeConnById(exchange->pTransporter, handle);
+  return code;
+}
+
 int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTaskInfo, int32_t sourceIndex) {
   int32_t          code = TSDB_CODE_SUCCESS;
   int32_t          lino = 0;
@@ -2964,8 +3212,11 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
             qError("%s, %s failed, reusing the same param multiple times is not supported",
                    GET_TASKID(pTaskInfo), __func__);
             pTaskInfo->code = TSDB_CODE_INVALID_PARA;
-            taosMemoryFree(pWrapper);
-            return pTaskInfo->code;
+            code = TSDB_CODE_INVALID_PARA;
+            /* _end releases pWrapper only, so the param built above is still unowned here */
+            freeOperatorParam(req.pOpParam, OP_GET_PARAM);
+            req.pOpParam = NULL;
+            QUERY_CHECK_CODE(code, lino, _end);
           }
           pExchangeInfo->notifyToSend = false;
           qDebug("%s Exchange attached notify exchange:%p target:%s "
@@ -3019,6 +3270,9 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
       }
       if (code != TSDB_CODE_SUCCESS) {
         pTaskInfo->code = code;
+        qError("%s failed to build stream reader fetch msg, sourceIndex:%d, msgSize:%d, code:%s", GET_TASKID(pTaskInfo),
+               sourceIndex, msgSize, tstrerror(code));
+        pDataInfo->status = EX_SOURCE_DATA_NOT_READY;
         taosMemoryFree(pWrapper);
         freeOperatorParam(req.pOpParam, OP_GET_PARAM);
         return code;
@@ -3040,6 +3294,9 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
       }
       if (code != TSDB_CODE_SUCCESS) {
         pTaskInfo->code = code;
+        qError("%s failed to build stream prepared fetch msg, sourceIndex:%d, msgSize:%d, code:%s", GET_TASKID(pTaskInfo),
+               sourceIndex, msgSize, tstrerror(code));
+        pDataInfo->status = EX_SOURCE_DATA_NOT_READY;
         taosMemoryFree(pWrapper);
         freeOperatorParam(req.pOpParam, OP_GET_PARAM);
         return code;
@@ -3049,6 +3306,9 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
       code = tBuildStreamRunnerFetchReq(&req, pTaskInfo->pStreamRuntimeInfo->pContextFrames, &msg, &msgSize);
       if (code != TSDB_CODE_SUCCESS) {
         pTaskInfo->code = code;
+        qError("%s failed to build stream runner fetch msg, sourceIndex:%d, msgSize:%d, code:%s", GET_TASKID(pTaskInfo),
+               sourceIndex, msgSize, tstrerror(code));
+        pDataInfo->status = EX_SOURCE_DATA_NOT_READY;
         taosMemoryFree(pWrapper);
         freeOperatorParam(req.pOpParam, OP_GET_PARAM);
         return code;
@@ -3057,6 +3317,9 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
       msgSize = serializeStreamFetchReq(NULL, 0, &req, pSource->fetchMsgType, needStreamRtInfo, needStreamGrpInfo);
       if (msgSize < 0) {
         pTaskInfo->code = msgSize;
+        qError("%s failed to measure fetch msg size, sourceIndex:%d, msgSize:%d, code:%s", GET_TASKID(pTaskInfo),
+               sourceIndex, msgSize, tstrerror(msgSize));
+        pDataInfo->status = EX_SOURCE_DATA_NOT_READY;
         taosMemoryFree(pWrapper);
         freeOperatorParam(req.pOpParam, OP_GET_PARAM);
         return pTaskInfo->code;
@@ -3065,6 +3328,9 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
       msg = taosMemoryCalloc(1, msgSize);
       if (NULL == msg) {
         pTaskInfo->code = terrno;
+        qError("%s failed to alloc fetch msg, sourceIndex:%d, msgSize:%d, code:%s", GET_TASKID(pTaskInfo), sourceIndex,
+               msgSize, tstrerror(terrno));
+        pDataInfo->status = EX_SOURCE_DATA_NOT_READY;
         taosMemoryFree(pWrapper);
         freeOperatorParam(req.pOpParam, OP_GET_PARAM);
         return pTaskInfo->code;
@@ -3073,6 +3339,9 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
       msgSize = serializeStreamFetchReq(msg, msgSize, &req, pSource->fetchMsgType, needStreamRtInfo, needStreamGrpInfo);
       if (msgSize < 0) {
         pTaskInfo->code = msgSize;
+        qError("%s failed to serialize fetch msg, sourceIndex:%d, msgSize:%d, code:%s", GET_TASKID(pTaskInfo),
+               sourceIndex, msgSize, tstrerror(msgSize));
+        pDataInfo->status = EX_SOURCE_DATA_NOT_READY;
         taosMemoryFree(pWrapper);
         taosMemoryFree(msg);
         freeOperatorParam(req.pOpParam, OP_GET_PARAM);
@@ -3090,11 +3359,12 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
     // send the fetch remote task result reques
     SMsgSendInfo* pMsgSendInfo = taosMemoryCalloc(1, sizeof(SMsgSendInfo));
     if (NULL == pMsgSendInfo) {
+      // _end releases pWrapper, puts the source back and reports the code, which is the
+      // memory-pool rejection in the low-memory case this path is about.
       taosMemoryFreeClear(msg);
-      taosMemoryFree(pWrapper);
-      qError("%s prepare message %d failed", GET_TASKID(pTaskInfo), (int32_t)sizeof(SMsgSendInfo));
-      pTaskInfo->code = terrno;
-      return pTaskInfo->code;
+      code = terrno ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+      pTaskInfo->code = code;
+      QUERY_CHECK_CODE(code, lino, _end);
     }
 
     pMsgSendInfo->param = pWrapper;
@@ -3130,6 +3400,11 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
     pDataInfo->startTime = taosGetTimestampUs();
     // The send API owns param, including synchronous failure cleanup.
     pWrapper = NULL;
+    if (pExchangeInfo->streamFetchActive) {
+      code = sendStreamFetchRequest(pExchangeInfo, pSource, pDataInfo, pMsgSendInfo, sourceIndex);
+      QUERY_CHECK_CODE(code, lino, _end);
+      return TSDB_CODE_SUCCESS;
+    }
     code = asyncSendMsgToServer(pExchangeInfo->pTransporter, &pSource->addr.epSet, &transporterId, pMsgSendInfo);
     QUERY_CHECK_CODE(code, lino, _end);
     int64_t* pRpcHandle = taosArrayGet(pExchangeInfo->pFetchRpcHandles, sourceIndex);
@@ -3140,6 +3415,16 @@ _end:
   if (code != TSDB_CODE_SUCCESS) {
     if (pWrapper) {
       taosMemoryFree(pWrapper);
+    }
+    // Teardown consistency only: no request is in flight once this function reports a
+    // failure, so the source must not be left claiming one. Callers must not read this as
+    // "safe to retry" -- the one-shot state of this fetch (uid list, vtb scan info, notify
+    // and reader flags) was consumed before the send, so a retry would go out degraded.
+    // The compare-and-exchange keeps a response already published by loadRemoteDataCallback
+    // through the local-exec path untouched, and makes the guard atomic against it.
+    if (pDataInfo != NULL) {
+      (void)atomic_val_compare_exchange_32((int32_t volatile*)&pDataInfo->status, EX_SOURCE_DATA_STARTED,
+                                           EX_SOURCE_DATA_NOT_READY);
     }
     qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
   }
@@ -4248,6 +4533,31 @@ int32_t exchangeTestEnableReaderCallback(void* pParam, SQueryAutoQWorkerPoolCB* 
   return TSDB_CODE_SUCCESS;
 }
 
+int32_t exchangeTestPrepareStreamSubqueryFetch(void* param, SQueryAutoQWorkerPoolCB* worker, SExecTaskInfo** task,
+                                              int32_t planLevel) {
+  SExchangeMultiGroupTestOwner* owner = param;
+  TAOS_CHECK_RETURN(exchangeTestEnableReaderCallback(owner, worker));
+  owner->taskInfo.stopInfo.pStopInfo = taosArrayInit(1, sizeof(SExchangeOpStopInfo));
+  if (owner->taskInfo.stopInfo.pStopInfo == NULL) return terrno;
+  SExchangeOpStopInfo stop = {QUERY_NODE_PHYSICAL_PLAN_EXCHANGE, owner->exchange.self};
+  TAOS_CHECK_RETURN(qAppendTaskStopInfo(&owner->taskInfo, &stop));
+  owner->taskInfo.pRoot = &owner->operatorInfo;
+  owner->operatorInfo.operatorType = QUERY_NODE_PHYSICAL_PLAN_EXCHANGE;
+  setOperatorResetStateFn(&owner->operatorInfo, resetExchangeOperState);
+  *task = &owner->taskInfo;
+  owner->exchange.pTransporter = worker->pPool;
+  owner->subplan.streamSubquery = true;
+  owner->subplan.level = planLevel;
+  for (int32_t i = 0; i < taosArrayGetSize(owner->exchange.pSources); ++i) {
+    SDownstreamSourceNode* source = taosArrayGet(owner->exchange.pSources, i);
+    SSourceDataInfo* data = taosArrayGet(owner->exchange.pSourceDataInfo, i);
+    source->taskId = i + 1;
+    data->status = EX_SOURCE_DATA_NOT_READY;
+  }
+  owner->exchange.streamFetchEligible = streamFetchSourcesEligible(&owner->exchange, &owner->taskInfo);
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t exchangeTestReaderGetNext(void* pParam, SSDataBlock** ppBlock, bool cancel) {
   SExchangeMultiGroupTestOwner* pOwner = pParam;
   int32_t                       code = exchangeTestInitReaderTransport(pOwner);
@@ -4271,10 +4581,10 @@ int32_t exchangeTestCallReaderCallback(void* pParam, int64_t seqId, const void* 
   return loadRemoteDataCallback(&wrapper, &message, code);
 }
 
-void exchangeTestReaderCallbackState(void* pParam, int64_t* pSeqId, int32_t* pCode, const void** ppRsp,
+void exchangeTestReaderCallbackState(void* pParam, int32_t index, int64_t* pSeqId, int32_t* pCode, const void** ppRsp,
                                      int32_t* pStatus) {
   SExchangeMultiGroupTestOwner* pOwner = pParam;
-  SSourceDataInfo*              pSource = taosArrayGet(pOwner->exchange.pSourceDataInfo, 0);
+  SSourceDataInfo*              pSource = taosArrayGet(pOwner->exchange.pSourceDataInfo, index);
   *pSeqId = pSource->seqId;
   *pCode = pSource->code;
   *ppRsp = pSource->pRsp;
@@ -4479,6 +4789,7 @@ int32_t exchangeTestGetDecompBufferState(void* pParam, int32_t sourceIndex, bool
 void exchangeTestDestroyMultiGroupOwner(void* pParam) {
   SExchangeMultiGroupTestOwner* pOwner = pParam;
   if (pOwner == NULL) return;
+  taosArrayDestroy(pOwner->taskInfo.stopInfo.pStopInfo);
   filterFreeInfo(pOwner->operatorInfo.exprSupp.pFilterInfo);
   pOwner->operatorInfo.exprSupp.pFilterInfo = NULL;
   clearExchangeResultState(&pOwner->operatorInfo, &pOwner->exchange);
@@ -5234,7 +5545,13 @@ int32_t prepareLoadRemoteData(SOperatorInfo* pOperator) {
 
   int64_t st = taosGetTimestampUs();
 
-  if (!IS_STREAM_MODE(pOperator->pTaskInfo) && !pExchangeInfo->seqLoadData) {
+  if (pExchangeInfo->streamFetchEligible && GET_STM_RTINFO(pOperator->pTaskInfo) &&
+      IS_STREAM_SINGLE_GRP(pOperator->pTaskInfo) && !pExchangeInfo->readerGroupRequested) {
+    pExchangeInfo->streamFetchActive = true;
+    qDebug("%s stream subquery exchange dispatch, sources:%zu", GET_TASKID(pOperator->pTaskInfo),
+           taosArrayGetSize(pExchangeInfo->pSources));
+  }
+  if (pExchangeInfo->streamFetchActive || (!IS_STREAM_MODE(pOperator->pTaskInfo) && !pExchangeInfo->seqLoadData)) {
     code = prepareConcurrentlyLoad(pOperator);
     QUERY_CHECK_CODE(code, lino, _end);
     pExchangeInfo->openedTs = taosGetTimestampUs();

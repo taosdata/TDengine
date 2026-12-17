@@ -12,7 +12,7 @@ Apache Flink 是由 Apache 软件基金会支持的开源分布式流批一体�
 
 TDengine 通过 **Flink 连接器** 与 Flink 集成：连接器既可将 Flink 作业中的处理结果写入 TDengine（Sink），也可在企业版中从 TDengine 读数（Source/CDC）。两侧通过 JDBC/连接器直接访问数据库，而不是把 TDengine 当作向 Flink 投递消息的消息队列。
 
-本文说明社区版可用的 Sink / Table Sink 用法。企业版 Source、CDC 与 Table Source 详见 [数据发布](../../08-data-ingest-and-delivery/02-no-code-delivery/index.md) 中的 [Flink](../../08-data-ingest-and-delivery/02-no-code-delivery/02-Flink.md)。
+本文维护社区版可用的 Sink / Table Sink 用法。企业版 Source、CDC 与 Table Source 的权威参考为 [企业版 Flink 连接器指南](../../08-data-ingest-and-delivery/09-reference/09-flink-connector.md)，该页复用同一组公共说明和 Java 示例；本文不重复维护企业版读取参考。
 
 ## 前置条件
 

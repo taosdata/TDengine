@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 import subprocess
 import tempfile
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from stream_deploy_cli import HealthyHeartbeats, SnodeHealthScan, run_case, wait_dnode_ready
 
@@ -27,8 +27,9 @@ class DnodeReadinessTest(unittest.TestCase):
         with patch('stream_deploy_cli.time.sleep') as sleep:
             wait_dnode_ready(sql)
         self.assertEqual(sql.call_count, 6)
-        sql.assert_called_with(
-            'select status,`vnodes`,`support_vnodes` from information_schema.ins_dnodes where id=1')
+        self.assertEqual(sql.call_args_list, [call(
+            'select status,`vnodes`,`support_vnodes` from information_schema.ins_dnodes where id=1'
+        )] * 6)
         self.assertEqual(sleep.call_count, 5)
 
     def test_ready_node_does_not_sleep(self):
@@ -46,15 +47,22 @@ class DnodeReadinessTest(unittest.TestCase):
         self.assertIn(last, str(error.exception))
 
     def test_sql_failure_is_not_retried(self):
-        sql = Mock(side_effect=RuntimeError('test daemon exited with 1'))
-        with self.assertRaisesRegex(RuntimeError, 'test daemon exited with 1'):
-            wait_dnode_ready(sql)
+        error = RuntimeError('DB error: syntax error near "vnodes" [0x80002600]')
+        sql = Mock(side_effect=error)
+        with patch('stream_deploy_cli.time.sleep') as sleep:
+            with self.assertRaises(RuntimeError) as raised:
+                wait_dnode_ready(sql)
+        self.assertIs(raised.exception, error)
         sql.assert_called_once()
+        sleep.assert_not_called()
 
     def test_fixture_waits_before_snode_and_database_creation(self):
         # The single capacity check must reject offline and full nodes
         # before allowing DDL with two spare vnodes.
         states = [('offline', 0, 0), ('ready', 3, 4), ('ready', 2, 4)]
+        readiness_sql = (
+            'select status,`vnodes`,`support_vnodes` '
+            'from information_schema.ins_dnodes where id=1')
         statements = []
 
         def execute(command, **kwargs):
@@ -62,16 +70,20 @@ class DnodeReadinessTest(unittest.TestCase):
             statements.append(statement)
             if statement == 'select 1':
                 text = '| 1 |\n| 1 |\n'
-            elif statement.startswith('show dnode 1 variables'):
+            elif statement == "show dnode 1 variables like 'logDir'":
                 text = '| dnode_id | name | value |\n| 1 | logDir | ./log |\n'
-            elif 'information_schema.ins_dnodes' in statement:
+            elif statement == readiness_sql:
+                self.assertTrue(states, f'Unexpected extra readiness probe: {statement}')
                 state, vnodes, support = states.pop(0)
                 text = self.status(state, vnodes, support)
-            else:
+            elif statement in ('show snodes', 'create snode on dnode 1',
+                               'create database testdb vgroups 2'):
                 self.assertFalse(states, f'DDL ran before dnode readiness: {statement}')
                 if statement == 'create database testdb vgroups 2':
                     raise RuntimeError('database creation reached')
                 text = ''
+            else:
+                self.fail(f'Unexpected SQL: {statement}')
             return subprocess.CompletedProcess(command, 0, text.encode())
 
         server = Mock()
@@ -80,11 +92,21 @@ class DnodeReadinessTest(unittest.TestCase):
                 patch('stream_deploy_cli.available_ports', return_value=(16030, 16031)), \
                 patch('stream_deploy_cli.subprocess.Popen', return_value=server), \
                 patch('stream_deploy_cli.subprocess.run', side_effect=execute), \
-                patch('stream_deploy_cli.time.sleep'):
+                patch('stream_deploy_cli.time.sleep') as sleep:
             with self.assertRaisesRegex(RuntimeError, 'database creation reached'):
                 run_case(Path(tmp), Path('daemon'), Path('taos'))
-        self.assertIn('create snode on dnode 1', statements)
-        self.assertEqual(statements[-1], 'create database testdb vgroups 2')
+        self.assertEqual(statements, [
+            'select 1',
+            "show dnode 1 variables like 'logDir'",
+            readiness_sql,
+            readiness_sql,
+            readiness_sql,
+            'show snodes',
+            'create snode on dnode 1',
+            'create database testdb vgroups 2',
+        ])
+        self.assertFalse(states)
+        self.assertEqual(sleep.call_count, 2)
         server.terminate.assert_called_once()
         server.wait.assert_called_once_with(timeout=12)
 

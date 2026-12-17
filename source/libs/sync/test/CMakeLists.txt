@@ -71,6 +71,7 @@ add_executable(syncLeaderTransferTest "")
 add_executable(syncRestoreFromSnapshot "")
 add_executable(syncRaftCfgIndexTest "")
 add_executable(syncHeartbeatTest "")
+add_executable(syncHbTimerTest "")
 add_executable(syncHeartbeatReplyTest "")
 add_executable(syncLocalCmdTest "")
 add_executable(syncPreSnapshotTest "")
@@ -304,6 +305,10 @@ target_sources(syncRaftCfgIndexTest
 target_sources(syncHeartbeatTest
     PRIVATE
     "syncHeartbeatTest.cpp"
+)
+target_sources(syncHbTimerTest
+    PRIVATE
+    "syncHbTimerTest.cpp"
 )
 target_sources(syncHeartbeatReplyTest
     PRIVATE
@@ -608,6 +613,11 @@ target_include_directories(syncHeartbeatTest
     "${TD_SOURCE_DIR}/include/libs/sync"
     "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
 )
+target_include_directories(syncHbTimerTest
+    PUBLIC
+    "${TD_SOURCE_DIR}/include/libs/sync"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
+)
 target_include_directories(syncHeartbeatReplyTest
     PUBLIC
     "${TD_SOURCE_DIR}/include/libs/sync"
@@ -855,6 +865,10 @@ target_link_libraries(syncRaftCfgIndexTest
     gtest_main
 )
 target_link_libraries(syncHeartbeatTest
+    sync_test_lib
+    gtest_main
+)
+target_link_libraries(syncHbTimerTest
     sync_test_lib
     gtest_main
 )

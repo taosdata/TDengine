@@ -2132,8 +2132,16 @@ class TestFq02PathResolution(FederatedQueryVersionedMixin):
             r'("protocol"\s*:\s*")(?:flight_sql|http)(")',
             _re.IGNORECASE,
         )
+        # Error detail suffixes ([source=..., type=..., remote_code=...,
+        # remote_message=...]) carry provider-version-specific text that the
+        # checked-in baselines cannot pin: one baseline covers several
+        # PostgreSQL/Oracle generations.  The path-resolution baseline keeps
+        # only the stable TDengine message; FQ-25 asserts the detail itself.
+        # Allow a truncated tail: step results are cut at 200 characters.
+        _DETAIL_SUFFIX_NORM = _re.compile(r" \[source=[^\n]*$", _re.MULTILINE)
         def _norm_synerr(text):
             text = _SYNTAX_ERR_NORM.sub(r"\1", text)
+            text = _DETAIL_SUFFIX_NORM.sub("", text)
             text = _PROTOCOL_SQL_NORM.sub(r"\1<PROTO>\2", text)
             text = _PROTOCOL_JSON_NORM.sub(r'\1<PROTO>\2', text)
             text = text.replace("protocol value visible", "protocol visible")

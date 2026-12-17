@@ -26,7 +26,7 @@ source/taos-community/packaging/docker/v3/tsdb/
   - [TDengine TSDB OSS 下载](https://www.taosdata.com/download-center?product=TDengine+TSDB-OSS&version=3.3.8.8&platform=Docker&architecture=x64)
 
 
-支持 3.3.6.67 及以后的 3.3.6 企业版构建，安装包支持 `.tar.gz` 和 `.tar.xz`。
+支持 3.3.6.67 及以后的 3.3.6 企业版构建，安装包支持 `.tar.gz` 和 `.tar.xz`。安装包须与镜像架构匹配：`linux/amd64` 使用 `linux-x64` 包，`linux/arm64` 使用 `linux-arm64` 包。构建企业版基础镜像时需要访问 Debian 软件包仓库，以安装 `openjdk-17-jre-headless` 及其依赖。
 
 离线交付可以直接导出和加载镜像，无需镜像仓库：
 
@@ -37,21 +37,23 @@ docker load -i tdengine-tsdb-docker.tar.gz
 
 ## 构建 Docker 镜像
 
-要构建 TDengine TSDB Docker 镜像，请导航到项目目录并运行以下命令。可以通过`BUILD_ENTERPRISE`参数来选择构建 Enterprise 版本还是 Community 版本。基础镜像为两个版本共用，无需传入构建参数。
+两个版本共用 `Dockerfile.base`，但使用不同的基础镜像标签。构建企业版基础镜像时传入 `BUILD_ENTERPRISE=1`，再通过 `BASE_IMAGE` 将该标签传给企业版镜像构建。社区版默认使用不含 Java 的基础镜像。
 以下示例展示了如何构建 arm 平台下的 TDengine TSDB Enterprise 版本的镜像：
 
 **注意**: 请将 `<version>` 替换为实际的版本号。
 
 ```bash
 cd source/taos-community/packaging/docker/v3/tsdb
-# 构建基础镜像
-docker build -t tdengine/tsdb-base:1.2 \
+# 构建企业版基础镜像
+docker build -t tdengine/tsdb-base:1.2-ee \
+             --build-arg BUILD_ENTERPRISE=1 \
              -f Dockerfile.base .
 
 # 构建 TDengine TSDB Enterprise 镜像
 docker build --rm -f Dockerfile \
              --network=host \
              -t tdengine/tsdb-ee:<version> . \
+             --build-arg BASE_IMAGE=tdengine/tsdb-base:1.2-ee \
              --build-arg BUILD_ENTERPRISE=1 \
              --build-arg pkgFile=tdengine-tsdb-enterprise-<version>-linux-arm64.tar.xz \
              --build-arg BUILDKIT_SANDBOX_HOSTNAME=localhost
@@ -83,14 +85,8 @@ docker build --rm -f Dockerfile \
 
 ### 使用 zstd 压缩减小拉取体积
 
-Docker 默认使用 gzip 压缩镜像层。改用 zstd 压缩后，在镜像内容完全不变的前提下，
-发布（拉取）体积默认可减少约 12%，使用 19 级压缩可减少约 23%：
-
-| 压缩方式 | 拉取体积 |
-| -------- | -------- |
-| gzip（默认） | 444 MB |
-| zstd，3 级 | 389 MB |
-| zstd，19 级 | 339 MB |
+Docker 默认使用 gzip 压缩镜像层。改用 zstd 可在不改变镜像内容的情况下减小拉取体积。
+实际减少量取决于发布版本、架构和压缩级别。
 
 该方式需要使用 `docker buildx`，并直接推送到镜像仓库：
 
@@ -98,8 +94,9 @@ Docker 默认使用 gzip 压缩镜像层。改用 zstd 压缩后，在镜像内�
 docker buildx build --rm -f Dockerfile \
              --network=host \
              -t <registry>/tdengine/tsdb-ee:<version> . \
+             --build-arg BASE_IMAGE=tdengine/tsdb-base:1.2-ee \
              --build-arg BUILD_ENTERPRISE=1 \
-             --build-arg pkgFile=tdengine-tsdb-enterprise-<version>-linux-arm64.tar.gz \
+             --build-arg pkgFile=tdengine-tsdb-enterprise-<version>-linux-arm64.tar.xz \
              --build-arg BUILDKIT_SANDBOX_HOSTNAME=localhost \
              --output type=image,compression=zstd,compression-level=19,force-compression=true,push=true
 ```
@@ -109,29 +106,36 @@ docker buildx build --rm -f Dockerfile \
 
 ## 镜像内容说明
 
+用本 Dockerfile 构建的企业版镜像保留安装包随附的 taosX 插件，包括包内已有的 InfluxDB、
+OpenTSDB、PI/pspace 和 OPC。前三个插件使用镜像内的 OpenJDK 17 headless 运行时，OPC 不依赖 Java。
+社区版镜像不安装 Java。
+
+如果旧镜像不带 InfluxDB 数据源插件，请改用已包含该插件的新镜像标签，或用带有该插件的企业版安装包重建镜像。
+仅安装 Java 不会恢复缺失的插件。此插件用于从 InfluxDB 读取数据，与 taosAdapter 的 InfluxDB 兼容写入接口无关。
+
+验证企业版镜像时，先将 `IMAGE` 设为构建产物的标签或摘要。以下命令不访问网络，也不启动 TDengine 服务，
+仅检查 Java 和 InfluxDB 插件版本，不验证数据源连通性或迁移：
+
+```bash
+docker run --rm --network none --hostname localhost --entrypoint sh "$IMAGE" -ec '
+  java -version
+  plugin=/usr/local/taos/plugins/influxdb/taosx-influxdb.jar
+  test -s "$plugin"
+  java -jar "$plugin" -version
+'
+```
+
 为控制镜像体积，以下内容**未**包含在镜像中：
 
 | 已移除内容 | 体积 | 移除原因 |
 | ---------- | ---- | -------- |
-| `openjdk-17-jre-headless` | 185 MB | 仅下方基于 JVM 的 taosX 插件需要 |
-| taosX `influxdb`、`opentsdb`、`pspace` 插件 | 97 MB | 依赖 JRE 的 Java 插件 |
 | `taos-jdbcdriver-*.jar` | 26 MB | 镜像内任何组件均未使用 |
 | 软件包文档、man 手册、locale 源文件 | 22 MB | 运行时不需要 |
 
-移除 JRE 的同时也会移除其依赖（`libnss3`、`libnspr4`、`libpcsclite1`、`libpng16`、
-字体等），因此实际减少的体积大于上表之和：镜像未压缩体积从 2.02 GB 降至 1.46 GB，
-压缩后体积从 634 MB 降至 444 MB（使用 zstd 19 级压缩可降至 339 MB）。
-
-原生的 taosX `opc` 插件**仍然保留**，因为它不需要 JVM。
-
 注意事项：
 
-- 如果需要 InfluxDB、OpenTSDB、PI/pspace 的 taosX 数据接入能力，或需要使用 JDBC
-  驱动，请使用保留了这些内容的镜像。
 - 调试工具（`gdb`、`valgrind`、`vim-tiny`、`curl`、`netcat`、`net-tools`、
   `iputils-ping`）均有意保留。
-- 基础镜像标签为 `1.2`。如果本地缓存了 `tsdb-base:1.1`，构建仍会成功，但产出的镜像
-  会保留 JRE，因此更新后请重新构建基础镜像。
 
 ## 快速开始
 

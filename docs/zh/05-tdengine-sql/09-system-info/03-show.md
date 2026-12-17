@@ -670,10 +670,25 @@ SHOW VTABLE INHERITS;
 ## SHOW VTABLE VALIDATE
 
 ```sql
-SHOW VTABLE VALIDATE FOR [db_name.]vtable_name;
+SHOW VTABLE VALIDATE FOR [db_name.]vtable_name [LIKE 'pattern'];
 ```
 
-校验虚拟普通表或虚拟子表的列/标签引用关系。若需批量查询校验结果，可查询 [`INS_VIRTUAL_TABLES_REFERENCING`](./01-meta.md#ins_virtual_tables_referencing)。
+校验虚拟普通表、虚拟子表或虚拟超级表的列/标签引用关系。可选 `LIKE 'pattern'` 仅对虚拟表列名 `virtual_col_name` 做模糊匹配，支持 `%` 和 `_` 通配符；省略时返回该虚拟表的全部引用关系。
+
+例如，仅校验列名以 `current` 开头的引用：
+
+```sql
+SHOW VTABLE VALIDATE FOR power.vtb LIKE 'current%';
+```
+
+`SHOW VTABLE VALIDATE` 实际是对系统表 [`INS_VIRTUAL_TABLES_REFERENCING`](./01-meta.md#ins_virtual_tables_referencing) 的查询，上面的语句等价于：
+
+```sql
+SELECT * FROM information_schema.ins_virtual_tables_referencing
+WHERE virtual_db_name = 'power' AND virtual_table_name = 'vtb' AND virtual_col_name LIKE 'current%';
+```
+
+其中 `virtual_db_name` 为虚拟表所在的库（省略库名时即当前数据库），虚拟普通表和虚拟子表按 `virtual_table_name` 过滤，虚拟超级表则按 `virtual_stable_name` 过滤。因此也可以不用 `SHOW` 语句，直接查询该系统表完成同样的过滤，且过滤条件可以自由组合，例如只看校验失败的行（`err_code <> 0`），或一次查询多张虚拟表。两者的区别在于：`SHOW VTABLE VALIDATE` 会先检查目标表存在且为虚拟表，否则报错；直接查询系统表对不存在的表只会返回空结果。
 
 ## SHOW VTABLES
 

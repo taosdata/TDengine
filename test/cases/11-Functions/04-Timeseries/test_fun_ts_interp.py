@@ -23,7 +23,6 @@ from datetime import timezone
 from random import randrange
 from new_test_framework.utils import tdLog, tdSql, sc, clusterComCheck
 from new_test_framework.utils.common import TDCom, tdCom
-from tzlocal import get_localzone
 
 
 ROUND: int = 500
@@ -6081,7 +6080,7 @@ class TestInterp:
 
     def datetime_add_tz(self, dt):
         if dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None:
-            return dt.replace(tzinfo=get_localzone())
+            return dt.astimezone()
         return dt
 
     def binary_search_ts(self, select_results, ts):
@@ -6161,8 +6160,8 @@ class TestInterp:
                             tdLog.exit(f"interp col[{i}] should be {fv} but got {row[2 + i]} when _irowts_origin is None: {row}, {sql}")
                 continue
             if row[0].tzinfo is None or row[0].tzinfo.utcoffset(row[0]) is None:
-                irowts_origin = row[0].replace(tzinfo=get_localzone())
-                irowts = row[1].replace(tzinfo=get_localzone())
+                irowts_origin = self.datetime_add_tz(row[0])
+                irowts = self.datetime_add_tz(row[1])
             else:
                 irowts_origin = row[0]
                 irowts = row[1]

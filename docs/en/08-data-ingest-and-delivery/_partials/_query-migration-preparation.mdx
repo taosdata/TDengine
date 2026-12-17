@@ -1,0 +1,16 @@
+Have an authorized TDengine TSDB administrator prepare isolated test objects in the taosExplorer **Data Browser** or taos CLI. Confirm the names below are unused. If they exist, choose new names and update commands and queries consistently; do not overwrite business objects. One test cluster can use two different databases. Across clusters, create source objects at the source and the target database at the target.
+
+```sql
+CREATE DATABASE taosx_demo_src PRECISION 'ms';
+CREATE DATABASE taosx_demo_dst PRECISION 'ms';
+CREATE STABLE taosx_demo_src.meters
+  (ts TIMESTAMP, value DOUBLE) TAGS (site VARCHAR(16));
+CREATE TABLE taosx_demo_src.meter_1
+  USING taosx_demo_src.meters TAGS ('lab');
+INSERT INTO taosx_demo_src.meter_1 VALUES
+  ('2026-11-20T00:00:00Z', 10.5)
+  ('2026-11-20T00:00:30Z', 11.5)
+  ('2026-11-20T00:01:00Z', 12.5);
+```
+
+Timestamps must fall within source and target retention. Otherwise shift all times in the sample, commands, and verification queries together, keeping the three points 30 seconds apart. Both databases use the same millisecond precision. This example migrates the first minute, so the first two rows are included and the third row at the end boundary is excluded.

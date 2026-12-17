@@ -101,6 +101,135 @@ static int32_t parseSignAndUInteger(const char *z, int32_t n, bool *is_neg, uint
   return TSDB_CODE_FAILED;
 }
 
+// Powers of ten that a double represents exactly. With a mantissa of at most 2^53, a single
+// multiply or divide by one of them rounds once and therefore yields the correctly rounded
+// result. This is the classic strtod fast path.
+#define TO_DOUBLE_MAX_POW10 22
+static const double tsdbToDoublePow10[TO_DOUBLE_MAX_POW10 + 1] = {
+    1e0,  1e1,  1e2,  1e3,  1e4,  1e5,   1e6,   1e7,   1e8,   1e9,   1e10,  1e11,
+    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+};
+
+// Fast path for plain decimal literals such as `123`, `-0.5` or `1.25e3`. It only accepts
+// inputs whose mantissa and exponent allow an exactly rounded result: everything else
+// (hex/inf/nan, more significant digits than a double can hold exactly, large exponents,
+// trailing characters, leading blanks) returns TSDB_CODE_FAILED so the caller keeps using
+// strtod. A TSDB_CODE_FAILED result here never means the value is invalid.
+static int32_t toDoubleFastPath(const char *z, int32_t n, double *value) {
+  if (z == NULL || n <= 0) {
+    return TSDB_CODE_FAILED;
+  }
+
+  const char *p = z;
+  const char *end = z + n;
+  bool        neg = false;
+
+  if (*p == '-' || *p == '+') {
+    neg = (*p == '-');
+    ++p;
+  }
+
+  const char *intStart = p;
+  while (p < end && *p >= '0' && *p <= '9') {
+    ++p;
+  }
+  const char *intEnd = p;
+
+  const char *fracStart = NULL;
+  const char *fracEnd = NULL;
+  if (p < end && *p == '.') {
+    fracStart = ++p;
+    while (p < end && *p >= '0' && *p <= '9') {
+      ++p;
+    }
+    fracEnd = p;
+
+    // Trailing zeros of the fraction do not change the value, drop them so that inputs
+    // like `1.5000` stay on the fast path instead of falling back for digit count.
+    while (fracEnd > fracStart && fracEnd[-1] == '0') {
+      --fracEnd;
+    }
+  }
+
+  if (intStart == intEnd && (fracStart == NULL || fracStart == fracEnd)) {
+    return TSDB_CODE_FAILED;  // no digits at all
+  }
+
+  int32_t expVal = 0;
+  bool    expNeg = false;
+  if (p < end && (*p == 'e' || *p == 'E')) {
+    ++p;
+    if (p < end && (*p == '+' || *p == '-')) {
+      expNeg = (*p == '-');
+      ++p;
+    }
+    const char *expDigits = p;
+    while (p < end && *p >= '0' && *p <= '9') {
+      // The exponent is only meaningful up to the power table, so a longer one is handed to
+      // strtod instead of being truncated to a value that no longer matches the input.
+      if (expVal > TO_DOUBLE_MAX_POW10) {
+        return TSDB_CODE_FAILED;
+      }
+      expVal = expVal * 10 + (*p - '0');
+      ++p;
+    }
+    if (p == expDigits) {
+      // No exponent digits: let strtod decide how much of the token it consumes.
+      return TSDB_CODE_FAILED;
+    }
+  }
+
+  if (p != end) {
+    return TSDB_CODE_FAILED;  // trailing characters, strtod decides
+  }
+
+  uint64_t mantissa = 0;
+  int32_t  numDigits = 0;
+  int32_t  exp10 = 0;
+
+  for (const char *q = intStart; q < intEnd; ++q) {
+    if (mantissa == 0 && *q == '0') {
+      continue;  // leading zeros carry no significance
+    }
+    if (++numDigits > 19) {
+      return TSDB_CODE_FAILED;
+    }
+    mantissa = mantissa * 10 + (uint64_t)(*q - '0');
+  }
+
+  if (fracStart != NULL) {
+    for (const char *q = fracStart; q < fracEnd; ++q) {
+      if (mantissa == 0 && *q == '0') {
+        --exp10;
+        continue;
+      }
+      if (++numDigits > 19) {
+        return TSDB_CODE_FAILED;
+      }
+      mantissa = mantissa * 10 + (uint64_t)(*q - '0');
+      --exp10;
+    }
+  }
+
+  if (mantissa > ((uint64_t)1 << 53)) {
+    return TSDB_CODE_FAILED;  // mantissa is not exactly representable
+  }
+
+  exp10 += expNeg ? -expVal : expVal;
+  if (exp10 > TO_DOUBLE_MAX_POW10 || exp10 < -TO_DOUBLE_MAX_POW10) {
+    return TSDB_CODE_FAILED;
+  }
+
+  double d = (double)mantissa;
+  if (exp10 > 0) {
+    d *= tsdbToDoublePow10[exp10];
+  } else if (exp10 < 0) {
+    d /= tsdbToDoublePow10[-exp10];
+  }
+  *value = neg ? -d : d;
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t toDoubleEx(const char *z, int32_t n, uint32_t type, double *value) {
   if (n == 0) {
     SET_ERRNO(EINVAL);
@@ -108,6 +237,10 @@ int32_t toDoubleEx(const char *z, int32_t n, uint32_t type, double *value) {
   }
 
   SET_ERRNO(0);
+  if (TSDB_CODE_SUCCESS == toDoubleFastPath(z, n, value)) {
+    return TSDB_CODE_SUCCESS;
+  }
+
   char *endPtr = NULL;
   *value = taosStr2Double(z, &endPtr);  // 0x already converted here
   if (ERRNO == ERANGE || ERRNO == EINVAL) return TSDB_CODE_FAILED;
@@ -123,6 +256,106 @@ int32_t toDoubleEx(const char *z, int32_t n, uint32_t type, double *value) {
   }
 
   return TSDB_CODE_FAILED;
+}
+
+// Matches `[+-]?[0-9]+` with the whole token consumed, which covers the overwhelming majority
+// of numeric tokens. `limitPos`/`limitNeg` are the largest magnitudes the caller's result type
+// can hold for each sign, so the signed case can accept INT64_MAX for positive inputs and
+// INT64_MAX + 1 for negative ones. Returns false when the token is not of that shape, so the
+// caller keeps using strtoll/strtoull, which also skips leading whitespace and supports other
+// radices.
+static FORCE_INLINE bool toIntegerFastPath(const char *z, int32_t n, uint64_t limitPos, uint64_t limitNeg,
+                                           uint64_t *mag, bool *neg, bool *overflow) {
+  if (z == NULL || n <= 0) {
+    return false;
+  }
+
+  const char *p = z;
+  const char *end = z + n;
+  bool        minus = false;
+
+  if (*p == '-' || *p == '+') {
+    minus = (*p == '-');
+    ++p;
+    if (p == end) {
+      return false;
+    }
+  }
+
+  // At most 18 digits always fit in a 64 bit magnitude, so the common case needs no per-digit
+  // range check. Both callers pass a 64 bit limit, so the shortcut is only valid for them.
+  uint64_t acc = 0;
+  bool     over = false;
+  if (end - p <= 18) {
+    for (; p < end; ++p) {
+      uint32_t c = (uint32_t)(*p - '0');
+      if (c > 9) {
+        return false;
+      }
+      acc = acc * 10 + c;
+    }
+  } else {
+    const uint64_t limit = minus ? limitNeg : limitPos;
+    const uint64_t cutoff = limit / 10;
+    const uint64_t cutlim = limit % 10;
+    for (; p < end; ++p) {
+      uint32_t c = (uint32_t)(*p - '0');
+      if (c > 9) {
+        return false;
+      }
+      if (!over) {
+        if (acc > cutoff || (acc == cutoff && c > cutlim)) {
+          over = true;  // saturate the magnitude, keep scanning to validate the rest
+        } else {
+          acc = acc * 10 + c;
+        }
+      }
+    }
+  }
+
+  *mag = acc;
+  *neg = minus;
+  *overflow = over;
+  return true;
+}
+
+// Signed variant. On overflow it clamps `*value` and sets ERANGE, matching strtoll, so that
+// existing callers observe the same value and errno as before.
+static FORCE_INLINE bool toInt64FastPath(const char *z, int32_t n, int64_t *value, bool *overflow) {
+  uint64_t mag = 0;
+  bool     neg = false;
+  if (!toIntegerFastPath(z, n, (uint64_t)INT64_MAX, (uint64_t)INT64_MAX + 1, &mag, &neg, overflow)) {
+    return false;
+  }
+
+  if (*overflow) {
+    *value = neg ? INT64_MIN : INT64_MAX;
+    SET_ERRNO(ERANGE);
+  } else if (neg) {
+    *value = (mag == (uint64_t)INT64_MAX + 1) ? INT64_MIN : -(int64_t)mag;
+  } else {
+    *value = (int64_t)mag;
+  }
+  return true;
+}
+
+// Unsigned variant. A leading '-' is left to the caller, which applies the same
+// `z[0] == '-' && *value != 0` rejection as the strtoull based code. On overflow it clamps to
+// UINT64_MAX and sets ERANGE, like strtoull, so the errno of the fall back path is preserved.
+static FORCE_INLINE bool toUInt64FastPath(const char *z, int32_t n, uint64_t *value, bool *overflow) {
+  uint64_t mag = 0;
+  bool     neg = false;
+  if (!toIntegerFastPath(z, n, UINT64_MAX, UINT64_MAX, &mag, &neg, overflow)) {
+    return false;
+  }
+
+  if (*overflow) {
+    *value = UINT64_MAX;
+    SET_ERRNO(ERANGE);
+  } else {
+    *value = mag;
+  }
+  return true;
 }
 
 int32_t toIntegerPure(const char *z, int32_t n, int32_t base, int64_t *value) {
@@ -163,8 +396,12 @@ int32_t toIntegerPure(const char *z, int32_t n, int32_t base, int64_t *value) {
 int32_t toIntegerEx(const char *z, int32_t n, uint32_t type, int64_t *value) {
   SET_ERRNO(0);
   char *endPtr = NULL;
+  bool  overflow = false;
   switch (type) {
     case TK_NK_INTEGER: {
+      if (toInt64FastPath(z, n, value, &overflow)) {
+        return overflow ? TSDB_CODE_FAILED : TSDB_CODE_SUCCESS;
+      }
       *value = taosStr2Int64(z, &endPtr, 10);
       if (ERRNO == ERANGE || ERRNO == EINVAL || endPtr - z != n) {
         return TSDB_CODE_FAILED;
@@ -192,6 +429,10 @@ int32_t toIntegerEx(const char *z, int32_t n, uint32_t type, int64_t *value) {
   }
 
   // 1. try to parse as integer
+  if (toInt64FastPath(z, n, value, &overflow)) {
+    return overflow ? TSDB_CODE_FAILED : TSDB_CODE_SUCCESS;
+  }
+
   *value = taosStr2Int64(z, &endPtr, 10);
   if (endPtr - z == n) {
     if (ERRNO == ERANGE || ERRNO == EINVAL) {
@@ -259,8 +500,15 @@ int32_t toUIntegerEx(const char *z, int32_t n, uint32_t type, uint64_t *value) {
   SET_ERRNO(0);
   char       *endPtr = NULL;
   const char *p = z;
+  bool        overflow = false;
   switch (type) {
     case TK_NK_INTEGER: {
+      if (toUInt64FastPath(z, n, value, &overflow)) {
+        if (z[0] == '-' && *value) {
+          return TSDB_CODE_FAILED;
+        }
+        return overflow ? TSDB_CODE_FAILED : TSDB_CODE_SUCCESS;
+      }
       *value = taosStr2UInt64(p, &endPtr, 10);
       if (*p == '-' && *value) {
         return TSDB_CODE_FAILED;
@@ -291,6 +539,13 @@ int32_t toUIntegerEx(const char *z, int32_t n, uint32_t type, uint64_t *value) {
   }
 
   // 1. parse as integer
+  if (toUInt64FastPath(z, n, value, &overflow)) {
+    if (z[0] == '-' && *value) {
+      return TSDB_CODE_FAILED;
+    }
+    return overflow ? TSDB_CODE_FAILED : TSDB_CODE_SUCCESS;
+  }
+
   *value = taosStr2UInt64(p, &endPtr, 10);
 
   if (endPtr - z == n) {
@@ -335,6 +590,17 @@ int32_t toUIntegerEx(const char *z, int32_t n, uint32_t type, uint64_t *value) {
 int32_t toInteger(const char *z, int32_t n, int32_t base, int64_t *value) {
   SET_ERRNO(0);
   char *endPtr = NULL;
+  bool  overflow = false;
+
+  if (base == 10) {
+    if (toInt64FastPath(z, n, value, &overflow)) {
+      if (overflow) {
+        SET_ERRNO(0);  // this function resets errno before reporting failure
+        return TSDB_CODE_FAILED;
+      }
+      return TSDB_CODE_SUCCESS;
+    }
+  }
 
   *value = taosStr2Int64(z, &endPtr, base);
   if (ERRNO == ERANGE || ERRNO == EINVAL || endPtr - z != n) {

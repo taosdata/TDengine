@@ -39,6 +39,7 @@ typedef struct SPlanStreamContext {
   bool        isVtableCalc;
   bool        hasForceOutput;
   bool        hasNotify;
+  bool        hasOutputTable;
   bool        hasExtWindow;
   bool        disableExtWindow;
   // Borrowed parser AST inputs; valid only until qCreateQueryPlan() returns.
@@ -48,6 +49,7 @@ typedef struct SPlanStreamContext {
   SArray*     calcScanPlanArray;
   SNode*      triggerScanSubplan;
   ENodeType   triggerWinType;
+  bool        isNestedWindow;
   SNodeList*  triggerScanList;
 } SPlanStreamContext;
 

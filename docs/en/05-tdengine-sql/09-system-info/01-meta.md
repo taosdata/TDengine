@@ -347,7 +347,7 @@ Provides an overview of Enterprise Edition licensing, including license status, 
 | 3   | `service_time` | VARCHAR(19) | Service time |
 | 4   | `expired`      | VARCHAR(5)  | Whether expired |
 | 5   | `state`        | VARCHAR(9)  | License status |
-| 6   | `timeseries`   | VARCHAR(43) | Licensed time-series point count |
+| 6   | `timeseries`   | VARCHAR(43) | Licensed time-series point count. See [Time-Series Point Counting](../../12-operations-and-tooling/03-components/09-license-center/04-timeseries.md) |
 | 7   | `dnodes`       | VARCHAR(21) | Licensed `dnode` count. This column is a keyword and must be escaped with backticks in queries (for example, `` `dnodes` ``) |
 | 8   | `cpu_cores`    | VARCHAR(21) | Licensed CPU core count |
 | 9   | `vnodes`       | VARCHAR(21) | Licensed `vnode` count. This column is a keyword and must be escaped with backticks in queries (for example, `` `vnodes` ``) |
@@ -1064,6 +1064,9 @@ Provides references between virtual-subtable columns and source-table columns, i
 | 8   | `vgroup_id`   | INT          | `vgroup` ID |
 | 9   | `ref_version` | INT          | ref_version |
 | 10  | `col_type`    | INT          | col_type |
+| 11  | `source_type` | TINYINT      | 0 for a local or absent reference, 1 for an external reference without a schema, 2 for an external reference with a schema |
+
+Before a rolling upgrade from a version without `source_type`, pause queries on virtual supertables and any streams that depend on them. If a new query plan requests this column from an older node, the executor may misidentify the source and the query may fail or return incorrect results. After upgrading all server nodes and affected clients, reconnect and verify the query results before resuming these workloads.
 
 ## INS_VIRTUAL_TABLES_REFERENCING
 
@@ -1081,6 +1084,9 @@ Provides references from virtual-table columns to source-table columns, includin
 | 8   | `type`                | INT          | Type |
 | 9   | `err_code`            | BIGINT       | err_code |
 | 10  | `err_msg`             | VARCHAR(512) | err_msg |
+| 11  | `reference_alias`     | VARCHAR(64)  | Alias of the REFERENCE |
+| 12  | `reference_object`    | VARCHAR(392) | External object referenced by the REFERENCE |
+| 13  | `reference_time_column` | VARCHAR(64) | Time column of the REFERENCE |
 
 ## INS_VNODES
 

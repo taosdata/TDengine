@@ -569,6 +569,10 @@ static int32_t fillVgroupDataCxt(STableDataCxt* pTableCxt, SVgroupDataCxt* pVgCx
     return terrno;
   }
 
+  if (!isRebuild && !clear) {
+    pTableCxt->pData->aRowP = NULL;
+  }
+
   if (pTableCxt->hasBlob) {
     parserDebug("blob row transfer %p, pData %p, %s", pTableCxt->pData->pBlobSet, pTableCxt->pData, __func__);
     if (NULL == taosArrayPush(pVgCxt->pData->aSubmitBlobData, &pTableCxt->pData->pBlobSet)) {
@@ -826,7 +830,8 @@ int32_t checkAndMergeSVgroupDataCxtByTbname(STableDataCxt* pTbCtx, SVgroupDataCx
       code = tRowSortWithBlob(pTbCtx->pData->aRowP, pTbCtx->pSchema, pTbCtx->pData->pBlobSet);
       TAOS_CHECK_RETURN(code);
 
-      code = tRowMergeWithBlob(pTbCtx->pData->aRowP, pTbCtx->pSchema, pTbCtx->pData->pBlobSet, 0);
+      code = tRowMergeWithBlob(pTbCtx->pData->aRowP, pTbCtx->pSchema, pTbCtx->pData->pBlobSet, 0,
+                               pTbCtx->pData->pRowArena);
       TAOS_CHECK_RETURN(code);
     }
     int32_t aRowPSize = taosArrayGetSize(pTbCtx->pData->aRowP);
@@ -844,7 +849,10 @@ int32_t checkAndMergeSVgroupDataCxtByTbname(STableDataCxt* pTbCtx, SVgroupDataCx
       code = tRowSort(*rowP);
       TAOS_CHECK_RETURN(code);
 
-      code = tRowMerge(*rowP, pTbCtx->pSchema, 0);
+      // *rowP belongs to the batch submitted the first time this table was seen, so its rows are
+      // not owned by pTbCtx: pass no arena and let the replaced duplicates be freed individually.
+      // This is only the stmt2 path, which never builds rows in an arena.
+      code = tRowMerge(*rowP, pTbCtx->pSchema, 0, NULL);
       TAOS_CHECK_RETURN(code);
     }
   
@@ -868,8 +876,11 @@ int32_t checkAndMergeSVgroupDataCxtByTbname(STableDataCxt* pTbCtx, SVgroupDataCx
     return terrno;
   }
   SArray* pRows = pTbCtx->pData->aRowP;
-  // The submit request owns these resources even if a later hash update fails.
+  // The submit request owns these resources even if a later hash update fails. The arena goes with
+  // the rows it carries, so it must be handed over here as well instead of being freed with the
+  // context that is torn down later.
   pTbCtx->pData->aRowP = NULL;
+  pTbCtx->pData->pRowArena = NULL;
   pTbCtx->pData->pCreateTbReq = NULL;
 
   if (pTbCtx->hasBlob) {
@@ -913,7 +924,7 @@ int32_t insAppendStmtTableDataCxt(SHashObj* pAllVgHash, STableColsData* pTbData,
     code = tRowSort(pTbCtx->pData->aRowP);
   }
   if (code == TSDB_CODE_SUCCESS && (!pTbCtx->ordered || pTbCtx->duplicateTs)) {
-    code = tRowMerge(pTbCtx->pData->aRowP, pTbCtx->pSchema, 0);
+    code = tRowMerge(pTbCtx->pData->aRowP, pTbCtx->pSchema, 0, pTbCtx->pData->pRowArena);
   }
 
   if (TSDB_CODE_SUCCESS != code) {
@@ -935,9 +946,12 @@ int32_t insAppendStmtTableDataCxt(SHashObj* pAllVgHash, STableColsData* pTbData,
 
   if (TSDB_CODE_SUCCESS == code) {
     code = fillVgroupDataCxt(pTbCtx, pVgCxt, false, false);
+    if (pTbCtx->pData->aRowP == NULL) {
+      pTbData->aCol = NULL;
+    }
   }
 
-  if (taosArrayGetSize(pVgCxt->pData->aSubmitTbData) >= 20000) {
+  if (code == TSDB_CODE_SUCCESS && taosArrayGetSize(pVgCxt->pData->aSubmitTbData) >= 20000) {
     code = qBuildStmtFinOutput1((SQuery*)pBuildInfo->pQuery, pAllVgHash, pBuildInfo->pVgroupList);
     // taosArrayClear(pVgCxt->pData->aSubmitTbData);
     tDestroySubmitReq(pVgCxt->pData, TSDB_MSG_FLG_ENCODE);
@@ -1018,14 +1032,15 @@ int32_t insAppendStmt2TableDataCxt(SHashObj* pAllVgHash, STableColsData* pTbData
       code = tRowSort(pTbCtx->pData->aRowP);
     }
     if (code == TSDB_CODE_SUCCESS && (!pTbData->isOrdered || pTbData->isDuplicateTs)) {
-      code = tRowMerge(pTbCtx->pData->aRowP, pTbCtx->pSchema, PREFER_NON_NULL);
+      code = tRowMerge(pTbCtx->pData->aRowP, pTbCtx->pSchema, PREFER_NON_NULL, pTbCtx->pData->pRowArena);
     }
   } else {
     if (!pTbData->isOrdered) {
       code = tRowSortWithBlob(pTbCtx->pData->aRowP, pTbCtx->pSchema, pTbCtx->pData->pBlobSet);
     }
     if (code == TSDB_CODE_SUCCESS && (!pTbData->isOrdered || pTbData->isDuplicateTs)) {
-      code = tRowMergeWithBlob(pTbCtx->pData->aRowP, pTbCtx->pSchema, pTbCtx->pData->pBlobSet, 0);
+      code = tRowMergeWithBlob(pTbCtx->pData->aRowP, pTbCtx->pSchema, pTbCtx->pData->pBlobSet, 0,
+                               pTbCtx->pData->pRowArena);
     }
   }
 
@@ -1171,26 +1186,27 @@ int32_t insMergeTableDataCxt(SHashObj* pTableHash, SArray** pVgDataBlocks, bool 
         code = tColDataSortMergeWithBlob(&pTableCxt->pData->aCol, pTableCxt->pData->pBlobSet);
       }
     } else {
-      // skip the table has no data to insert
-      // eg: import a csv without valid data
-      // if (0 == taosArrayGetSize(pTableCxt->pData->aRowP)) {
-      //   parserWarn("no row in tableDataCxt uid:%" PRId64 " ", pTableCxt->pMeta->uid);
-      //   p = taosHashIterate(pTableHash, p);
-      //   continue;
-      // }
+      // Reused STMT2 batches can retain an empty block for the previous table.
+      // Like empty column blocks, it must not become a zero-row submit request.
+      if (taosArrayGetSize(pTableCxt->pData->aRowP) == 0) {
+        p = taosHashIterate(pTableHash, p);
+        continue;
+      }
       if (pTableCxt->hasBlob == 0) {
         if (!pTableCxt->ordered) {
           code = tRowSort(pTableCxt->pData->aRowP);
         }
         if (code == TSDB_CODE_SUCCESS && (!pTableCxt->ordered || pTableCxt->duplicateTs)) {
-          code = tRowMerge(pTableCxt->pData->aRowP, pTableCxt->pSchema, PREFER_NON_NULL);
+          code = tRowMerge(pTableCxt->pData->aRowP, pTableCxt->pSchema, PREFER_NON_NULL,
+                           pTableCxt->pData->pRowArena);
         }
       } else {
         if (!pTableCxt->ordered) {
           code = tRowSortWithBlob(pTableCxt->pData->aRowP, pTableCxt->pSchema, pTableCxt->pData->pBlobSet);
         }
         if (code == TSDB_CODE_SUCCESS && (!pTableCxt->ordered || pTableCxt->duplicateTs)) {
-          code = tRowMergeWithBlob(pTableCxt->pData->aRowP, pTableCxt->pSchema, pTableCxt->pData->pBlobSet, 0);
+          code = tRowMergeWithBlob(pTableCxt->pData->aRowP, pTableCxt->pSchema, pTableCxt->pData->pBlobSet, 0,
+                                   pTableCxt->pData->pRowArena);
         }
       }
     }

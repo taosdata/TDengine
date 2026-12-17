@@ -2,6 +2,7 @@
 #NA,NA,y or n,.,./ci/pytest.sh pytest cases/01-DataTypes/test_datatype_column_values.py
 
 
+,,n,.,pytest cases/25-Privileges/test_priv_upgrade.py
 ,,y,.,./ci/pytest.sh pytest cases/02-Databases/04-Query/test_db_show_metadata.py::TestDatabaseShowMetadata::test_database_show_create_db
 ,,y,.,./ci/pytest.sh pytest cases/10-Operators/04-Set/test_union_basic.py
 ,,y,.,./ci/pytest.sh pytest cases/13-TimeSeriesExt/07-CountWindow/test_count.py
@@ -19,6 +20,7 @@
 ,,y,.,./ci/pytest.sh pytest cases/50-Others/test_wrapper_colocated_windows.py -R
 ,,y,.,./ci/pytest.sh pytest cases/50-Others/test_wrapper_config_dir_logs.py
 ,,y,.,./ci/pytest.sh pytest cases/81-Tools/02-Taos/test_timezone_websocket.py -B
+,,y,.,./ci/pytest.sh pytest cases/81-Tools/02-Taos/test_tool_taos_cli.py -B
 
 ## Native TLS over OpenSSL.  This job builds the enterprise edition; on a
 ## community build the case prints "SKIPPED: ..." with the reason so a

@@ -271,6 +271,32 @@ void stTaskStatsSetReaderShallowMemoryEstimate(SStreamTaskStats *pStats, int64_t
   taosWUnLockLatch(&pStats->lock);
 }
 
+void stTaskStatsSetReaderPlanFootprint(SStreamTaskStats *pStats, int64_t planStringBytes,
+                                       int64_t planBytesEstimate, int64_t astNodeCount, int64_t scanCols) {
+  if (!streamStatsIsTask(pStats, STREAM_READER_TASK)) return;
+
+  taosWLockLatch(&pStats->lock);
+  pStats->readerGauges.planStringBytes = planStringBytes;
+  pStats->readerGauges.planBytesEstimate = planBytesEstimate;
+  pStats->readerGauges.astNodeCount = astNodeCount;
+  pStats->readerGauges.scanCols = scanCols;
+  pStats->readerGauges.validMask |= STREAM_READER_GAUGE_PLAN_FOOTPRINT;
+  taosWUnLockLatch(&pStats->lock);
+}
+
+void stTaskStatsSetReaderVtbCacheEstimate(SStreamTaskStats *pStats, int64_t bytes, bool valid) {
+  if (!streamStatsIsTask(pStats, STREAM_READER_TASK)) return;
+
+  taosWLockLatch(&pStats->lock);
+  if (valid && bytes >= 0) {
+    pStats->readerGauges.vtbCacheBytesEstimate = bytes;
+    pStats->readerGauges.validMask |= STREAM_READER_GAUGE_VTB_CACHE;
+  } else {
+    pStats->readerGauges.validMask &= ~STREAM_READER_GAUGE_VTB_CACHE;
+  }
+  taosWUnLockLatch(&pStats->lock);
+}
+
 void stReaderResponseStatsSetWalData(SStreamReaderResponseStats *pResponse, const SSTriggerWalNewRsp *pWalResponse) {
   if (pResponse == NULL || pWalResponse == NULL) return;
 
@@ -312,6 +338,9 @@ void stReaderTaskRecordPullResult(SStreamReaderTask *pTask, const SStreamReaderR
   int64_t readerMemoryBytes = 0;
   bool memoryValid = stReaderTaskGetShallowMemoryEstimate(pTask, &readerMemoryBytes);
   stTaskStatsSetReaderShallowMemoryEstimate(pTask->pStats, readerMemoryBytes, memoryValid);
+  int64_t vtbCacheBytes = 0;
+  bool vtbCacheValid = stReaderTaskGetVtbCacheMemoryEstimate(pTask, &vtbCacheBytes);
+  stTaskStatsSetReaderVtbCacheEstimate(pTask->pStats, vtbCacheBytes, vtbCacheValid);
   uint64_t durationUs =
       nowMonoUs > pResponse->requestStartMonoUs ? (uint64_t)(nowMonoUs - pResponse->requestStartMonoUs) : 0;
   stTaskStatsRecordReaderResult(pTask->pStats, result, durationUs, nowMonoUs, nowWallMs);

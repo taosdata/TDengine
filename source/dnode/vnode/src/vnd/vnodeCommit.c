@@ -222,7 +222,7 @@ int vnodeCommitInfo(const char *dir) {
     return code;
   }
 
-  vInfo("vnode info is committed, dir:%s", dir);
+  vDebug("vnode info is committed, dir:%s", dir);
   return 0;
 }
 
@@ -388,7 +388,7 @@ _exit:
     taosMemoryFree(pInfo);
     vError("vgId:%d %s failed at line %d since %s" PRId64, TD_VID(pVnode), __func__, lino, tstrerror(code));
   } else {
-    vInfo("vgId:%d, vnode async commit done, commitId:%" PRId64 " term:%" PRId64 " applied:%" PRId64 " forceTrim:%d",
+    vDebug("vgId:%d, vnode async commit done, commitId:%" PRId64 " term:%" PRId64 " applied:%" PRId64 " forceTrim:%d",
           TD_VID(pVnode), pVnode->state.commitID, pVnode->state.applyTerm, pVnode->state.applied, forceTrim);
   }
   return code;
@@ -416,7 +416,7 @@ _exit:
   if (code) {
     vError("vgId:%d, %s failed at line %d since %s", TD_VID(pVnode), __func__, lino, tstrerror(code));
   } else {
-    vInfo("vgId:%d, sync commit end", TD_VID(pVnode));
+    vDebug("vgId:%d, sync commit end", TD_VID(pVnode));
   }
 
   return code;
@@ -481,7 +481,7 @@ _exit:
   if (code) {
     vError("vgId:%d, %s failed at line %d since %s", TD_VID(pVnode), __func__, lino, tstrerror(code));
   } else {
-    vInfo("vgId:%d, commit end", TD_VID(pVnode));
+    vDebug("vgId:%d, commit end", TD_VID(pVnode));
   }
   return code;
 }

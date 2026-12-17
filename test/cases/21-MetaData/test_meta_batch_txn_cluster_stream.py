@@ -45,8 +45,87 @@ Tests cover (DS 8 leader switch/reboot, stream-object dimension):
   - cs80: txn START STREAM + full cluster restart -> intent not applied early, COMMIT starts it
 """
 
-from new_test_framework.utils import tdLog, tdSql, tdCom, sc, clusterComCheck
+from new_test_framework.utils import tdLog, tdSql, tdCom, sc, tdDnodes, clusterComCheck
+import glob
+import os
+import psutil
+import struct
 import time
+
+
+IDX_ENTRY = struct.Struct("=qq")   # SWalIdxEntry { int64 ver; int64 offset; }
+LEADER_TIMEOUT_S = 60
+
+
+def _mnode_wal_dir(dnode_id):
+    return os.path.join(tdDnodes.getDnodeDir(dnode_id), "data", "mnode", "wal")
+
+
+def _idx_files(dnode_id):
+    return sorted(glob.glob(os.path.join(_mnode_wal_dir(dnode_id), "*.idx")))
+
+
+def _read_idx_entries(path):
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        data = f.read()
+    return [IDX_ENTRY.unpack_from(data, off) for off in range(0, size - size % IDX_ENTRY.size, IDX_ENTRY.size)]
+
+
+def _latest_nonempty_idx(dnode_id):
+    for path in reversed(_idx_files(dnode_id)):
+        if os.path.getsize(path) >= IDX_ENTRY.size:
+            return path
+    return None
+
+
+def _zero_last_idx_entry(path):
+    entry = _read_idx_entries(path)[-1]
+    with open(path, "r+b") as f:
+        f.seek(-IDX_ENTRY.size, os.SEEK_END)
+        f.write(b"\x00" * IDX_ENTRY.size)
+    return entry
+
+
+def _wait_dnode_process_down(dnode_id, timeout=60):
+    """Wait until the taosd process for `dnode_id` has actually exited.
+
+    dnodeStop blocks for exit on both Linux and Windows, but keep an explicit check so
+    a future change to the stop path cannot leave the idx patch below racing a live
+    process. The dnode's own config dir appears verbatim as the taosd -c argument.
+    """
+    cfg_dir = os.path.join(tdDnodes.getDnodeDir(dnode_id), "cfg")
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        alive = False
+        for proc in psutil.process_iter(["cmdline"]):
+            try:
+                cmdline = proc.info.get("cmdline") or []
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+            if any(cfg_dir in str(arg) for arg in cmdline):
+                alive = True
+                break
+        if not alive:
+            return
+        time.sleep(1)
+    raise AssertionError(f"taosd for dnode {dnode_id} did not exit within {timeout}s")
+
+
+def _wait_idx_entry_rebuilt(path, version, timeout=90):
+    """Poll `path` until the slot for `version` is rebuilt from the log.
+
+    checkDnodes counts "ready" from ins_dnodes, which can return instantly on a stale
+    heartbeat before the restarted dnode has reopened its WAL and rebuilt the zeroed
+    slot. The repair pass rewrites the slot during WAL open, so wait on the slot itself.
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for ver, offset in _read_idx_entries(path):
+            if ver == version and offset != 0:
+                return
+        time.sleep(1)
+    raise AssertionError(f"idx entry for version {version} was not rebuilt within {timeout}s")
 
 
 class TestBatchMetaTxnClusterStream:
@@ -510,3 +589,81 @@ class TestBatchMetaTxnClusterStream:
         self.cs78_stop_stream_lock_survives_leader_switch()
         self.cs79_stop_stream_lock_survives_cluster_restart_rollback()
         self.cs80_start_stream_lock_survives_cluster_restart_commit()
+
+    def test_mnode_wal_idx_tail_repair(self):
+        """A zeroed mnode WAL idx tail is rebuilt and leader failover still succeeds
+
+        Regression for the Windows mnode failover defect (7185719728): after a raft
+        rollback the persistent write handle can sit past the truncated end and leave a
+        same-size zero-filled hole in the last idx slot, so raftLogLastTerm() returns
+        SYNC_TERM_INVALID and the surviving mnodes refuse every request-vote. Restart
+        must detect the hole (not just the file size) and rebuild the slot from the log.
+
+        1. Three dnodes / three mnodes are ready.
+        2. Stop a non-leader dnode and zero the last entry of its mnode WAL .idx file
+           while keeping the file length unchanged.
+        3. Restart it and require the restart-time repair pass to rebuild the entry.
+        4. Force-stop the mnode leader and require the remaining two mnodes to elect
+           and serve metadata queries.
+
+        Since: v3.4.3.0
+
+        Labels: common,ci,cluster
+
+        Jira: 7185719728
+        """
+        clusterComCheck.checkDnodes(3)
+
+        leader = self._get_mnode_leader_dnode_id()
+        assert leader is not None, "no mnode leader before the WAL idx test"
+        leader = int(leader)
+        target = next(d for d in range(1, 4) if d != leader)
+        tdLog.info(f"mnode leader is dnode {leader}; corrupting dnode {target} mnode WAL idx")
+
+        sc.dnodeStop(target)
+        _wait_dnode_process_down(target)
+
+        idx_path = _latest_nonempty_idx(target)
+        assert idx_path is not None, f"no mnode WAL idx file under {_mnode_wal_dir(target)}"
+        expected = _zero_last_idx_entry(idx_path)
+        tdLog.info(f"zeroed last entry {expected} of {idx_path} (file size kept unchanged)")
+
+        sc.dnodeStart(target)
+        # checkDnodes counts "ready" from ins_dnodes, which can return instantly on a
+        # stale heartbeat before the restarted dnode has reopened its WAL and rebuilt
+        # the zeroed slot. Wait on the slot itself -- the repair pass rewrites it during
+        # WAL open -- before asserting anything about the idx file.
+        _wait_idx_entry_rebuilt(idx_path, expected[0])
+        clusterComCheck.checkDnodes(3, timeout=90)
+
+        entries = _read_idx_entries(idx_path)
+        assert entries, f"{idx_path} unexpectedly empty after restart"
+        rebuilt = [e for e in entries if e[0] == expected[0]]
+        assert rebuilt, f"idx entry for version {expected[0]} is missing after restart"
+        assert rebuilt[-1] == expected, (
+            f"mnode WAL idx tail was not rebuilt from the log: expected {expected}, got {rebuilt[-1]}"
+        )
+        tdLog.info(f"idx entry {expected[0]} rebuilt to {rebuilt[-1]}")
+
+        tdLog.info(f"force-stopping mnode leader dnode {leader}")
+        sc.dnodeForceStop(leader)
+        try:
+            new_leader = None
+            deadline = time.time() + LEADER_TIMEOUT_S
+            while time.time() < deadline:
+                try:
+                    new_leader = self._get_mnode_leader_dnode_id()
+                    if new_leader is not None and int(new_leader) != leader:
+                        break
+                except Exception:
+                    pass
+                time.sleep(1)
+            assert new_leader is not None, (
+                f"remaining mnodes did not elect a leader within {LEADER_TIMEOUT_S}s after stopping dnode {leader}"
+            )
+            tdLog.info(f"new mnode leader is dnode {new_leader}")
+            tdSql.query("select id from information_schema.ins_dnodes")
+            assert tdSql.queryRows > 0, "metadata query returned no dnodes after failover"
+        finally:
+            sc.dnodeStart(leader)
+            clusterComCheck.checkDnodes(3, timeout=90)

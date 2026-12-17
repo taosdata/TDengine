@@ -23,7 +23,6 @@ import re
 from datetime import datetime, timedelta
 from random import randrange
 import subprocess
-from tzlocal import get_localzone
 
 import random
 import queue
@@ -2014,7 +2013,7 @@ class TestInterpFill:
 
     def datetime_add_tz(self, dt):
         if dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None:
-            return dt.replace(tzinfo=get_localzone())
+            return dt.astimezone()
         return dt
 
     def binary_search_ts(self, select_results, ts):
@@ -2093,8 +2092,8 @@ class TestInterpFill:
             assert row[0] is not None, (sql, row, sql_select_all)
             #tdLog.info(f"row: {row}")
             if row[0].tzinfo is None or row[0].tzinfo.utcoffset(row[0]) is None:
-                irowts_origin = row[0].replace(tzinfo=get_localzone())
-                irowts = row[1].replace(tzinfo=get_localzone())
+                irowts_origin = self.datetime_add_tz(row[0])
+                irowts = self.datetime_add_tz(row[1])
             else:
                 irowts_origin = row[0]
                 irowts = row[1]

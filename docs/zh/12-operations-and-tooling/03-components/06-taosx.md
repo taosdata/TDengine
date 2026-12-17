@@ -151,7 +151,7 @@ taosx run \
 taosx run -f 'taos:///db1?mode=all' -t 'taos:///db2' -v
 ```
 
-5. 通过 `--transform` 或 `-T` 配置数据同步（仅支持 2.6 到 3.0 以及 3.0 之间同步）过程中对于表名及表字段的一些操作。创建或编辑支持的 taosExplorer 数据写入任务时，也可通过[转换参数](../../08-data-ingest-and-delivery/01-no-code-ingestion/02-migrate.md#转换参数)进行配置。命令行配置说明如下：
+5. 通过 `--transform` 或 `-T` 配置数据同步（仅支持 2.6 到 3.0 以及 3.0 之间同步）过程中对于表名及表字段的一些操作。创建或编辑支持的 taosExplorer 数据写入任务时，也可通过[转换参数](../../08-data-ingest-and-delivery/04-migration-and-sync/03-object-selection-and-renaming.md#选择转换规则)进行配置。命令行配置说明如下：
 
   ```shell
   1.AddTag，为表添加 TAG。设置示例：-T add-tag:<tag1>=<value1>。
@@ -650,7 +650,7 @@ taosx run -f "taos+ws://root:taosdata@localhost:6041/test?query=select * from te
 - **CPU**：`maxCpuPercent` 是占空比式的反馈控制，超过高水位后暂停数据面写入，低于 `cpuResumePercent` 后恢复；暂停同样受 `maxPauseSecs` 约束。`maxCpuCores` 只调整 tokio 运行时 worker 数，不能替代 CPU 使用率上限。
 - **生效范围**：每个 taosX 进程独立生效；`taosx serve`、`taosx run` 和 `taosx-agent` 分别读取自己的配置文件。修改 `[resource]` 或 cgroup 限制后需重启进程生效。
 
-资源限制的编排建议、指标和限制说明请参考 [资源占用控制](../../08-data-ingest-and-delivery/06-resource-control.md)。taosX-Agent 的相同配置见 [taosX-Agent 配置参考](./07-taosx-agent/01-configuration.md#资源限制)。
+资源限制的编排建议、指标和限制说明请参考 [资源占用控制](../../08-data-ingest-and-delivery/08-operations/05-tuning-and-resources.md)。taosX-Agent 的相同配置见 [taosX-Agent 配置参考](07-taosx-agent/01-configuration.md#资源限制)。
 
 ### 启动
 
@@ -722,6 +722,10 @@ taosx archive -o /tmp/frames /path/to/archive-file
 - 归档/缓存文件当前采用带版本号的帧容器格式（v1），旧版本生成的文件为 legacy 格式，两种格式均可正常读取。
 - 文件损坏时，命令会自动尝试打捞其中可读的数据并打印告警；无法打捞到任何完整数据时以非零退出码报错。多个输入文件中任一文件最终失败，进程即以非零退出码退出。
 - 归档文件按“每个文件中每种失败原因仅保留首个批次”去重，不包含全部失败行；失败行总量以任务监控指标为准。
+
+4. 查看数据解析插件信息
+
+当需要核对服务器上已安装的自定义解析插件文件指纹、ELF 格式或导出的插件名称、版本与 ABI 版本时，可使用 `taosx plugins info` 子命令直接查看，无需启动 taosX 服务或解析日志目录。具体语法、选项及示例请参阅 [查看插件信息](#查看插件信息)。
 
 ### 从旧版本升级
 
@@ -913,6 +917,96 @@ taosX Parser 插件是一个要求用 C/Rust 语言开发的 C ABI 兼容动态�
 ![插件示例](../../assets/taosx-01.webp)
 
 插件目录在 `taosx.toml` 配置文件中复用 plugins 配置，追加`/parsers`作为插件安装路径，默认值在 UNIX 环境下为 `/usr/local/taos/plugins/parsers`，在 Windows 下为 `C:\TDengine\plugins\parsers`。
+
+### 查看插件信息
+
+使用 `taosx plugins info` 子命令可以检查 Linux `.so` 解析插件的文件指纹、ELF 二进制信息以及导出的插件名称、版本与 ABI 版本：
+
+```shell
+taosx plugins info [--json] [PATH]...
+```
+
+**参数与选项**
+
+- `[PATH]...`：可选，指定要检查的一个或多个插件文件或目录路径。省略该参数时，命令默认扫描 `${plugins_home}/parsers` 目录（可通过 `--plugins-home <PLUGINS_HOME>`、环境变量 `PLUGINS_HOME` 或 `-c, --config <CONFIG>` 指定配置文件中的 `plugins_home`；Linux 默认为 `/usr/local/taos/plugins/parsers`），并忽略子目录和以 `.` 开头的隐藏文件。
+- `--json`：以 JSON 格式输出检查报告，便于脚本解析与自动化核验。
+
+**使用说明**
+
+- 在兼容的 Linux 宿主上，命令会自动加载匹配的 Linux ELF 共享库，读取其导出的 `parser_name`、`parser_version` 与 `parser_abi_version`；若文件为非共享库、普通文件或其他架构/系统二进制（例如在 macOS 上检查 Linux `.so` 文件），命令会安全跳过动态加载并输出 `probe: skipped (...)`，同时保留格式与 SHA-256 指纹信息。
+- 若兼容的 Linux 共享库在加载或读取导出符号时失败，对应记录会输出 `probe: failed (...)`（JSON 中 `probe.status` 为 `"probe-failed"`）。
+- 显式传入不存在的 `PATH` 时，命令报错并以非零退出码退出；未传 `PATH` 且默认插件目录不存在或为空时，命令正常返回退出码 `0` 并输出 `No plugins found.`。
+- 该命令在解析参数和配置后立即同步执行并退出，不会启动后台服务运行时，也不依赖写入日志目录。
+- 检查匹配的 Linux 共享库时会在当前进程中加载目标动态库，请仅对可信插件文件执行检查。
+
+**使用示例**
+
+1. 扫描默认（或指定配置）插件目录并读取插件信息：
+
+```shell
+# 使用环境变量 PLUGINS_HOME 或配置文件指定插件根目录
+taosx -c /etc/taos/taosx.toml plugins info
+```
+
+示例输出：
+
+```text
+plugins_dir: /usr/local/taos/plugins/parsers
+file:    /usr/local/taos/plugins/parsers/libhebeipower.so
+plugin:  hebeipower
+version: 0.1.0 (abi-2)
+format:  ELF64 (x86_64)
+sha256:  f067eeff50882c0882a0b2a56e41bdf1cebfbf17942f07dfca8f41230d0b80e8
+```
+
+2. 直接检查指定插件文件：
+
+```shell
+taosx plugins info /usr/local/taos/plugins/parsers/libhebeipower.so
+```
+
+示例输出：
+
+```text
+file:    /usr/local/taos/plugins/parsers/libhebeipower.so
+plugin:  hebeipower
+version: 0.1.0 (abi-2)
+format:  ELF64 (x86_64)
+sha256:  f067eeff50882c0882a0b2a56e41bdf1cebfbf17942f07dfca8f41230d0b80e8
+```
+
+3. 以 JSON 格式输出检查结果：
+
+```shell
+taosx plugins info --json /usr/local/taos/plugins/parsers/libhebeipower.so
+```
+
+示例输出：
+
+```json
+{
+  "plugins_dir": null,
+  "plugins": [
+    {
+      "file": "/usr/local/taos/plugins/parsers/libhebeipower.so",
+      "format": {
+        "kind": "ELF64",
+        "os": "linux",
+        "arch": "x86_64",
+        "endian": "little",
+        "is_shared_lib": true
+      },
+      "sha256": "f067eeff50882c0882a0b2a56e41bdf1cebfbf17942f07dfca8f41230d0b80e8",
+      "probe": {
+        "status": "probed",
+        "name": "hebeipower",
+        "version": "0.1.0",
+        "abi_version": 2
+      }
+    }
+  ]
+}
+```
 
 ### 插件 api 说明
 

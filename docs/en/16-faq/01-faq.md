@@ -149,6 +149,8 @@ This means the client and server versions are incompatible. Here the client vers
 
 By default, starting the `taos` shell tries to connect to `taosd` with the default username (`root`) and password. After changing the `root` password, you must explicitly specify the username and password when connecting, for example `taos -h xxx.xxx.xxx.xxx -u root -p`, then enter the new password. After changing the password, also update the TDengine access password in the `taosKeeper` configuration file (default `/etc/taos/taoskeeper.toml`) and restart the service.
 
+The password change also affects XNode, existing data tasks, and external systems. For the full checklist, see [Password Change Impact and Remediation](../05-tdengine-sql/07-user-and-privilege/03-password-change-impact.md).
+
 For container deployments, see [Custom Passwords, Upgrades, and Health Checks](../12-operations-and-tooling/02-operations/03-deployment/02-docker.md#custom-passwords-upgrades-and-health-checks) in the Docker deployment chapter.
 
 `TAOS_ROOT_PASSWORD` is supported from `v3.3.6.6`; `v3.3.8.8` and later support `TAOS_ROOT_PASSWORD_FILE` and can be upgraded directly; `v3.4.1.0` and later support `taos-check startup` and `taos-check service`.

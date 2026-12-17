@@ -526,6 +526,25 @@ TEST(txnStateCase, statementTxnIdentityFixedAtStart) {
 #endif
 }
 
+TEST(txnStateCase, describeCreateStreamDoesNotChargeDdl) {
+#ifdef TD_ENTERPRISE
+  FakeTxnEnv env;
+  env.tscObj.txnId = 9004;
+  env.tscObj.txnState = UTXN_STAGE_ACTIVE;
+  SDescribeStreamStmt stmt = {};
+  stmt.type = QUERY_NODE_DESCRIBE_STREAM_STMT;
+  SQuery query = {};
+  query.pRoot = reinterpret_cast<SNode*>(&stmt);
+  SRequestObj req = makeReq(&env.tscObj, 401);
+  req.pQuery = &query;
+  bool handled = false;
+  ASSERT_EQ(tscCheckTxnState(&req, nullptr, &handled), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(env.tscObj.txnDdlCount, 0);
+#else
+  GTEST_SKIP() << "Enterprise metadata transactions required";
+#endif
+}
+
 TEST(txnStateCase, ddlChargedOncePerStatement) {
 #ifdef TD_ENTERPRISE
   FakeTxnEnv env;

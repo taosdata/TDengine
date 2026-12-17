@@ -694,6 +694,10 @@ class ServiceRegistry:
             current_directory, "lib.taosanalytics.algo.cluster.", "taosanalytics/algo/cluster/", True
         )
 
+        self._register_services_in_dir(
+            current_directory, "lib.taosanalytics.algo.diagnosis.", "taosanalytics/algo/diagnosis/", True
+        )
+
         # load user defined ML model-driven script.
         AppLogger.info("start to load custom defined models")
 

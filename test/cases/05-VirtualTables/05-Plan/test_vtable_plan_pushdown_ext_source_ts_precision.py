@@ -781,10 +781,9 @@ class TestVTablePlanPushdownExtSourceTsPrecision:
                 "on left_vtable.ts = right_vtable.ts"
             )
             tdSql.query(f"explain verbose true {join_sql}")
-            assert any(
-                "__timestamp_scale" in str(row[0])
-                for row in (tdSql.queryResult or [])
-            )
+            plan = "\n".join(str(row[0]) for row in (tdSql.queryResult or []))
+            assert "__timestamp_scale" not in plan
+            assert "algo=Hash" in plan
 
             tdSql.query(join_sql)
             tdSql.checkRows(1)

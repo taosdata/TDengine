@@ -123,10 +123,12 @@ char **strsplit(char *z, const char *delim, int32_t *num) {
     split[(*num)++] = p;
     if ((*num) >= size) {
       size = (size << 1);
-      split = taosMemoryRealloc(split, POINTER_BYTES * size);
-      if (split == NULL) {
+      char** pExpanded = taosMemoryRealloc(split, POINTER_BYTES * size);
+      if (pExpanded == NULL) {
+        taosMemoryFree(split);
         return NULL;
       }
+      split = pExpanded;
     }
   }
 

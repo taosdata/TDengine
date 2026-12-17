@@ -57,7 +57,10 @@
 #include "vnd.h"
 #include "vnode.h"
 #include "vnodeInt.h"
+#include "meta.h"
 #include "vnodeStreamVTable.h"
+
+#include "functionMgt.h"
 
 // ---------------------------------------------------------------------------
 // Block A: per-uid VTableInfo helpers + cache commit
@@ -215,26 +218,6 @@ static int32_t streamFillResolvedColRef(SVnode *pVnode, SStreamTriggerReaderInfo
   return code;
 }
 
-static bool streamTimeAlignEntryHasExternalRef(const SMetaEntry *entry, bool includeOwn,
-                                               const SVTableResolveResult *resolved) {
-  if (entry) {
-    for (int32_t i = 0; i < streamVTableColRefCount(entry, includeOwn); ++i) {
-      const SColRef *ref = streamVTableColRefAt(entry, i);
-      if (ref->hasRef && (ref->refType || ref->refSourceName[0])) return true;
-    }
-    for (int32_t i = 0; i < entry->colRef.nTagRefs; ++i) {
-      const SColRef *ref = &entry->colRef.pTagRef[i];
-      if (ref->hasRef && (ref->refType || ref->refSourceName[0])) return true;
-    }
-  }
-  int32_t           iter = 0;
-  SColResolveItem **item = NULL;
-  while (resolved && (item = tSimpleHashIterate(resolved->colMap, item, &iter))) {
-    if (*item && (*item)->hasRef && ((*item)->refType || (*item)->refSourceName[0])) return true;
-  }
-  return false;
-}
-
 // For a single resolved uid, fill one VTableInfo entry: copy each requested cid's
 // resolved terminal SColResolveItem into pColRef[i] (hasRef + ref{Db,Table,Col}Name);
 // id is the virtual cid itself. version is taken from metaReader if available.
@@ -282,50 +265,34 @@ int32_t streamFillVTableInfoFromResolved(SVnode *pVnode, SStreamTriggerReaderInf
   ST_TASK_DLOG("vgId:%d %s put resolved vtable uid:%" PRId64 ", gid:%" PRIu64 ", tbname:%s", TD_VID(pVnode),
                __func__, uid, gid, vTable->tbName);
 
-  if (sStreamReaderInfo->requireLocalVtableRefs &&
-      streamTimeAlignEntryHasExternalRef(haveMeta ? &metaReader->me : NULL,
-                                         sStreamReaderInfo->tableType != TSDB_SUPER_TABLE, pRes)) {
-    ST_TASK_ELOG("vgId:%d TIME_ALIGN requires local references for virtual table uid:%" PRId64, TD_VID(pVnode), uid);
-    code = TSDB_CODE_STREAM_INVALID_TRIGGER;
-    goto end;
-  }
-
-  if (cids == NULL) {
-    int32_t nAll =
-        haveMeta ? streamVTableColRefCount(&metaReader->me, sStreamReaderInfo->tableType != TSDB_SUPER_TABLE) : 0;
-    vTable->cols.nCols   = nAll;
-    vTable->cols.version = version;
-    if (nAll > 0) {
-      vTable->cols.pColRef = taosMemoryCalloc(nAll, sizeof(SColRef));
-      STREAM_CHECK_NULL_GOTO(vTable->cols.pColRef, terrno);
-      for (int32_t j = 0; j < nAll; ++j) {
-        const SColRef *pSourceRef = streamVTableColRefAt(&metaReader->me, j);
-        col_id_t       cid = pSourceRef->id;
-        vTable->cols.pColRef[j].id = cid;
-        if (pRes == NULL || pRes->colMap == NULL) continue;
-        SColResolveItem **pp = (SColResolveItem **)tSimpleHashGet(pRes->colMap, &cid, sizeof(cid));
-        if (pp == NULL || *pp == NULL) continue;
-        SColResolveItem *item = *pp;
-        code = streamFillResolvedColRef(pVnode, sStreamReaderInfo, uid, &vTable->cols.pColRef[j], item, pSourceRef);
-        STREAM_CHECK_RET_GOTO(code);
-      }
-    }
-  } else {
-    int32_t nCids = (int32_t)taosArrayGetSize(cids);
-    vTable->cols.nCols   = nCids;
-    vTable->cols.version = version;
-    vTable->cols.pColRef = taosMemoryCalloc(nCids, sizeof(SColRef));
+  int32_t nCols =
+      cids
+          ? (int32_t)taosArrayGetSize(cids)
+          : (haveMeta ? streamVTableColRefCount(&metaReader->me, sStreamReaderInfo->tableType != TSDB_SUPER_TABLE) : 0);
+  vTable->cols.version = version;
+  if (nCols > 0) {
+    vTable->cols.pColRef = taosMemoryCalloc(nCols, sizeof(SColRef));
     STREAM_CHECK_NULL_GOTO(vTable->cols.pColRef, terrno);
-
-    for (int32_t i = 0; i < nCids; ++i) {
-      col_id_t cid = *(col_id_t *)taosArrayGet(cids, i);
-      vTable->cols.pColRef[i].id = cid;
-      if (pRes == NULL || pRes->colMap == NULL) continue;
-      SColResolveItem **pp = (SColResolveItem **)tSimpleHashGet(pRes->colMap, &cid, sizeof(cid));
-      if (pp == NULL || *pp == NULL) continue;
-      SColResolveItem *item = *pp;
-      const SColRef   *pSourceRef = haveMeta ? streamFindColRefByCid(&metaReader->me, cid) : NULL;
-      code = streamFillResolvedColRef(pVnode, sStreamReaderInfo, uid, &vTable->cols.pColRef[i], item, pSourceRef);
+  }
+  vTable->cols.nCols = nCols;
+  for (int32_t i = 0; i < nCols; ++i) {
+    const SColRef *source = cids ? NULL : streamVTableColRefAt(&metaReader->me, i);
+    col_id_t       cid = cids ? *(col_id_t *)taosArrayGet(cids, i) : source->id;
+    if (cids && haveMeta) source = streamFindColRefByCid(&metaReader->me, cid);
+    SColResolveItem **pp = pRes && pRes->colMap ? tSimpleHashGet(pRes->colMap, &cid, sizeof(cid)) : NULL;
+    SColResolveItem  *terminal = pp ? *pp : NULL;
+    if (sStreamReaderInfo->requireLocalVtableRefs &&
+        ((source && source->hasRef && (source->refType || source->refSourceName[0])) ||
+         (terminal && !terminal->preserveOnly && terminal->hasRef &&
+          (terminal->refType || terminal->refSourceName[0])))) {
+      ST_TASK_ELOG("vgId:%d TIME_ALIGN requires a local reference for virtual table %s uid=%" PRId64 " cid=%d",
+                   TD_VID(pVnode), vTable->tbName, uid, cid);
+      code = TSDB_CODE_STREAM_INVALID_TRIGGER;
+      goto end;
+    }
+    vTable->cols.pColRef[i].id = cid;
+    if (terminal && !terminal->preserveOnly) {
+      code = streamFillResolvedColRef(pVnode, sStreamReaderInfo, uid, &vTable->cols.pColRef[i], terminal, source);
       STREAM_CHECK_RET_GOTO(code);
     }
   }
@@ -338,12 +305,94 @@ end:
   return code;
 }
 
-int32_t streamCacheCommitResolved(SStreamVTableInfoCache *pCache, bool fullScan,
-                                         SArray *cids, SArray *tagCids, SSHashObj **ppUid2Result) {
-  int32_t code = 0;
-  if (pCache == NULL || ppUid2Result == NULL || *ppUid2Result == NULL) return TSDB_CODE_INVALID_PARA;
+// Both latches are held in cache -> reader order. Prefix-free candidates retain their path for rechecking.
+static bool streamReaderUidIsActive(const SStreamTriggerReaderInfo *reader, int64_t uid) {
+  if (reader == NULL || reader->tableList.uIdMap == NULL) return false;
+  if (reader->tableList.uIdMapMode == UIDMAP_MULTI) {
+    SArray **pElements = (SArray **)taosHashGet(reader->tableList.uIdMap, &uid, sizeof(uid));
+    if (pElements == NULL || *pElements == NULL) return false;
+    for (int32_t i = 0; i < (int32_t)taosArrayGetSize(*pElements); ++i) {
+      SStreamTableMapElement *pElement = (SStreamTableMapElement *)taosArrayGet(*pElements, i);
+      if (pElement != NULL && pElement->table != NULL && !pElement->table->markedDeleted) return true;
+    }
+    return false;
+  }
+  SStreamTableMapElement *pElement = (SStreamTableMapElement *)taosHashGet(reader->tableList.uIdMap, &uid, sizeof(uid));
+  return pElement != NULL && pElement->table != NULL && !pElement->table->markedDeleted;
+}
 
+bool streamCacheEvictInactiveGroup(SStreamTriggerReaderInfo *reader, int64_t uid) {
+  if (reader == NULL || reader->vtbCache == NULL) return false;
+  SHashObj *registry = reader->isRollupReader ? reader->tableList.rollupPaths : reader->tableList.partitionInputs;
+  if (registry != NULL) {
+    if (taosHashGet(registry, &uid, sizeof(uid)) && taosHashGet(reader->tableList.uIdMap, &uid, sizeof(uid))) {
+      return false;
+    }
+  } else if (reader->isRollupReader || reader->tableList.uIdMap == NULL) {
+    return false;
+  } else if (streamReaderUidIsActive(reader, uid)) {
+    return false;
+  }
+  if (tSimpleHashRemove(reader->vtbCache->uid2Result, &uid, sizeof(uid)) == TSDB_CODE_SUCCESS) {
+    stTrace("%s evicted inactive virtual table uid:%" PRId64, __func__, uid);
+  }
+  return true;
+}
+
+static int32_t streamDiscardRetiredGroupResults(SStreamTriggerReaderInfo *reader, SSHashObj *results) {
+  void   *iter = NULL;
+  int32_t slot = 0;
+  while ((iter = tSimpleHashIterate(results, iter, &slot))) {
+    int64_t uid = *(int64_t *)tSimpleHashGetKey(iter, NULL);
+    if (streamCacheEvictInactiveGroup(reader, uid)) {
+      TAOS_CHECK_RETURN(tSimpleHashIterateRemove(results, &uid, sizeof(uid), &iter, &slot));
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static bool streamResolvedPhysicalTransitionNeedsRedeploy(const SVTableResolveResult *pOld,
+                                                          const SVTableResolveResult *pNew,
+                                                          const SArray *pRequestedCids);
+
+int32_t streamCacheCommitResolved(SStreamTriggerReaderInfo *reader, int32_t fullScanTableCount, SArray *cids,
+                                  SArray *tagCids, SSHashObj **ppUid2Result) {
+  int32_t code = 0;
+  if (!reader || !reader->vtbCache || !ppUid2Result || !*ppUid2Result) return TSDB_CODE_INVALID_PARA;
+  SStreamVTableInfoCache *pCache = reader->vtbCache;
   taosWLockLatch(&pCache->lock);
+  if (pCache->terminalError != TSDB_CODE_SUCCESS) {
+    code = pCache->terminalError;
+    goto _exit;
+  }
+  bool fullScan = fullScanTableCount >= 0;
+  if (reader->tableList.rollupPaths || reader->tableList.partitionInputs ||
+      (!reader->isRollupReader && reader->tableList.uIdMap != NULL)) {
+    taosRLockLatch(&reader->lock);
+    code = streamDiscardRetiredGroupResults(reader, *ppUid2Result);
+    // A newer registration can already have a cached result outside this full request's snapshot.
+    fullScan = fullScan && fullScanTableCount == taosArrayGetSize(reader->tableList.pTableList);
+    taosRUnLockLatch(&reader->lock);
+    if (code) goto _exit;
+  }
+  if (pCache->valid) {
+    void   *iter = NULL;
+    int32_t it = 0;
+    while ((iter = tSimpleHashIterate(*ppUid2Result, iter, &it)) != NULL) {
+      int64_t                uid = *(int64_t *)tSimpleHashGetKey(iter, NULL);
+      SVTableResolveResult  *newRes = *(SVTableResolveResult **)iter;
+      if (newRes == NULL) continue;
+      SVTableResolveResult **ppOld = (SVTableResolveResult **)tSimpleHashGet(pCache->uid2Result, &uid, sizeof(uid));
+      SVTableResolveResult  *oldRes = (ppOld == NULL) ? NULL : *ppOld;
+      if (oldRes != NULL && streamResolvedPhysicalTransitionNeedsRedeploy(oldRes, newRes, cids)) {
+        stError("%s physical source transition while committing virtual table uid=%" PRId64 ", require redeploy",
+                __func__, uid);
+        pCache->terminalError = TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY;
+        code = TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY;
+        goto _exit;
+      }
+    }
+  }
   if (fullScan) {
     TSWAP(pCache->uid2Result, *ppUid2Result);
   } else {
@@ -363,6 +412,7 @@ int32_t streamCacheCommitResolved(SStreamVTableInfoCache *pCache, bool fullScan,
           goto _exit;
         }
       }
+      if (r->skipGroupMapping) continue;  // The request still owns this validation-only result.
       code = tSimpleHashPut(pCache->uid2Result, &uid, sizeof(uid), &r, POINTER_BYTES);
       if (code != TSDB_CODE_SUCCESS) {
         goto _exit;
@@ -401,8 +451,8 @@ _exit:
 // Block B: throttled vtable cache recheck hook (and its small equality helpers)
 // ---------------------------------------------------------------------------
 
-// Compare two SColResolveItem; returns true if they refer to the same terminal column.
-bool streamColResolveItemEqual(const SColResolveItem *pLeft, const SColResolveItem *pRight) {
+// Compare two SColResolveItem ignoring physical table identity.
+static bool streamColResolveItemSameRef(const SColResolveItem *pLeft, const SColResolveItem *pRight) {
   if (pLeft == NULL && pRight == NULL) return true;
   if (pLeft == NULL || pRight == NULL) return false;
   if (pLeft->hasRef != pRight->hasRef) return false;
@@ -419,6 +469,646 @@ bool streamColResolveItemEqual(const SColResolveItem *pLeft, const SColResolveIt
          strcmp(pLeft->refDbName, pRight->refDbName) == 0 &&
          strcmp(pLeft->refTableName, pRight->refTableName) == 0 &&
          strcmp(pLeft->refColName, pRight->refColName) == 0;
+}
+
+// Compare two SColResolveItem; returns true if they publish the same terminal column.
+bool streamColResolveItemEqual(const SColResolveItem *pLeft, const SColResolveItem *pRight) {
+  if (!streamColResolveItemSameRef(pLeft, pRight)) return false;
+  if (pLeft == NULL || pRight == NULL || !pLeft->hasRef) return true;
+  return pLeft->physicalUid == pRight->physicalUid && pLeft->preserveOnly == pRight->preserveOnly;
+}
+
+// A same-name physical source recreation keeps the logical reference unchanged
+// but changes the physical table UID behind it. The running task cannot safely
+// swap that identity in place; fail visibly so the existing redeploy path
+// rebuilds the binding against the new physical table.
+static bool streamColResolvePhysicalIdentityChanged(const SColResolveItem *pOld, const SColResolveItem *pNew) {
+  if (pOld == NULL || pNew == NULL || !pOld->hasRef || !pNew->hasRef) return false;
+  return streamColResolveItemSameRef(pOld, pNew) && pOld->physicalUid != 0 && pNew->physicalUid != 0 &&
+         pOld->physicalUid != pNew->physicalUid;
+}
+
+// Per-call failure targets. Names are deduplicated so a wide vtable referencing
+// the same missing table/column set shares one target record; each origin only
+// stores a compact target index.
+typedef struct SStreamVTableResolveTarget {
+  int8_t  kind;
+  int32_t code;
+  int32_t nextHash;
+  char   *packed;
+  char   *refDbName;
+  char   *refTableName;
+  char   *refColName;
+} SStreamVTableResolveTarget;
+
+typedef struct SStreamVTableResolveFailure {
+  int64_t  originVtbUid;
+  col_id_t originCid;
+  int32_t  targetIdx;
+} SStreamVTableResolveFailure;
+
+typedef struct SStreamVTableResolveUnresolved {
+  int64_t  originVtbUid;
+  col_id_t originCid;
+  int8_t   refType;
+  char     refSourceName[TSDB_EXT_SOURCE_NAME_LEN];
+  char     refSchemaName[TSDB_EXT_SOURCE_SCHEMA_LEN];
+  char     refDbName[TSDB_DB_NAME_LEN];
+  char     refTableName[TSDB_TABLE_NAME_LEN];
+  char     refColName[TSDB_COL_NAME_LEN];
+  int32_t  tagCondLen;
+  char    *tagCondJson;
+} SStreamVTableResolveUnresolved;
+
+typedef struct SStreamVTableResolveResolvedPhysical {
+  int64_t  originVtbUid;
+  col_id_t originCid;
+  int64_t  physicalUid;
+  char     refDbName[TSDB_DB_NAME_LEN];
+  char     refTableName[TSDB_TABLE_NAME_LEN];
+  char     refColName[TSDB_COL_NAME_LEN];
+} SStreamVTableResolveResolvedPhysical;
+
+typedef struct SStreamVTableResolveFailureSet {
+  SArray    *targets;          // SArray<SStreamVTableResolveTarget>
+  SSHashObj *targetMap;        // target key -> int32_t index in targets
+  SArray    *failures;         // SArray<SStreamVTableResolveFailure>
+  SArray    *unresolved;       // SArray<SStreamVTableResolveUnresolved>: preserve old bindings on transient errors
+  SArray    *resolvedPhysical; // SArray<SStreamVTableResolveResolvedPhysical>: current-hop successes before first error
+} SStreamVTableResolveFailureSet;
+
+static size_t streamResolveNameLen(const char *pName, size_t maxLen) {
+  return pName == NULL ? 0 : strnlen(pName, maxLen);
+}
+
+static uint64_t streamHashResolveTargetFields(int8_t kind, const char *dbName, size_t dbLen, const char *tableName,
+                                              size_t tableLen, const char *colName, size_t colLen) {
+  uint64_t hash = 1469598103934665603ULL;
+  hash ^= (uint8_t)kind;
+  hash *= 1099511628211ULL;
+  const char *fields[3] = {dbName, tableName, colName};
+  size_t      lengths[3] = {dbLen, tableLen, colLen};
+  for (int32_t i = 0; i < 3; ++i) {
+    for (size_t j = 0; j < lengths[i]; ++j) {
+      hash ^= (unsigned char)fields[i][j];
+      hash *= 1099511628211ULL;
+    }
+    hash ^= 0xff;
+    hash *= 1099511628211ULL;
+  }
+  return hash;
+}
+
+static bool streamResolveNameEquals(const char *pTargetName, const char *pWorkName, size_t maxLen) {
+  size_t workLen = streamResolveNameLen(pWorkName, maxLen);
+  return pTargetName != NULL && strlen(pTargetName) == workLen &&
+         (workLen == 0 || memcmp(pTargetName, pWorkName, workLen) == 0);
+}
+
+static bool streamResolveTargetMatchesWork(const SStreamVTableResolveTarget *pTarget,
+                                           const SResolveWorkItem *pWork) {
+  return pTarget != NULL && pWork != NULL && pTarget->kind == pWork->kind &&
+         streamResolveNameEquals(pTarget->refDbName, pWork->refDbName, TSDB_DB_NAME_LEN) &&
+         streamResolveNameEquals(pTarget->refTableName, pWork->refTableName, TSDB_TABLE_NAME_LEN) &&
+         streamResolveNameEquals(pTarget->refColName, pWork->refColName, TSDB_COL_NAME_LEN);
+}
+
+static int32_t streamInitResolveTarget(SStreamVTableResolveTarget *pTarget, const SResolveWorkItem *pWork,
+                                       int32_t code, int32_t nextHash) {
+  size_t dbLen = streamResolveNameLen(pWork->refDbName, TSDB_DB_NAME_LEN);
+  size_t tableLen = streamResolveNameLen(pWork->refTableName, TSDB_TABLE_NAME_LEN);
+  size_t colLen = streamResolveNameLen(pWork->refColName, TSDB_COL_NAME_LEN);
+  size_t totalLen = dbLen + 1 + tableLen + 1 + colLen + 1;
+  char *packed = taosMemoryMalloc(totalLen);
+  if (packed == NULL) return terrno;
+
+  pTarget->kind = pWork->kind;
+  pTarget->code = code;
+  pTarget->nextHash = nextHash;
+  pTarget->packed = packed;
+  pTarget->refDbName = packed;
+  if (dbLen > 0) memcpy(packed, pWork->refDbName, dbLen);
+  packed[dbLen] = '\0';
+  packed += dbLen + 1;
+  pTarget->refTableName = packed;
+  if (tableLen > 0) memcpy(packed, pWork->refTableName, tableLen);
+  packed[tableLen] = '\0';
+  packed += tableLen + 1;
+  pTarget->refColName = packed;
+  if (colLen > 0) memcpy(packed, pWork->refColName, colLen);
+  packed[colLen] = '\0';
+  return TSDB_CODE_SUCCESS;
+}
+
+static void streamDestroyResolveFailureSet(SStreamVTableResolveFailureSet *pFailures) {
+  if (pFailures == NULL) return;
+  if (pFailures->targets != NULL) {
+    for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pFailures->targets); ++i) {
+      SStreamVTableResolveTarget *pTarget = (SStreamVTableResolveTarget *)taosArrayGet(pFailures->targets, i);
+      if (pTarget != NULL) taosMemoryFreeClear(pTarget->packed);
+    }
+    taosArrayDestroy(pFailures->targets);
+  }
+  tSimpleHashCleanup(pFailures->targetMap);
+  taosArrayDestroy(pFailures->failures);
+  if (pFailures->unresolved != NULL) {
+    for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pFailures->unresolved); ++i) {
+      SStreamVTableResolveUnresolved *pUnresolved =
+          (SStreamVTableResolveUnresolved *)taosArrayGet(pFailures->unresolved, i);
+      if (pUnresolved != NULL) taosMemoryFreeClear(pUnresolved->tagCondJson);
+    }
+  }
+  taosArrayDestroy(pFailures->unresolved);
+  taosArrayDestroy(pFailures->resolvedPhysical);
+  taosMemoryFree(pFailures);
+}
+
+static SStreamVTableResolveFailureSet *streamCreateResolveFailureSet(void) {
+  SStreamVTableResolveFailureSet *pFailures = taosMemoryCalloc(1, sizeof(*pFailures));
+  if (pFailures == NULL) return NULL;
+  pFailures->targets = taosArrayInit(8, sizeof(SStreamVTableResolveTarget));
+  pFailures->failures = taosArrayInit(16, sizeof(SStreamVTableResolveFailure));
+  pFailures->unresolved = taosArrayInit(8, sizeof(SStreamVTableResolveUnresolved));
+  pFailures->resolvedPhysical = taosArrayInit(8, sizeof(SStreamVTableResolveResolvedPhysical));
+  pFailures->targetMap = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_UBIGINT));
+  if (pFailures->targets == NULL || pFailures->failures == NULL || pFailures->unresolved == NULL ||
+      pFailures->resolvedPhysical == NULL || pFailures->targetMap == NULL) {
+    streamDestroyResolveFailureSet(pFailures);
+    return NULL;
+  }
+  return pFailures;
+}
+
+static int32_t streamRecordResolveUnresolved(SStreamVTableResolveFailureSet *pSet,
+                                             const SResolveWorkItem *pWork) {
+  SStreamVTableResolveUnresolved unresolved = {0};
+  unresolved.originVtbUid = pWork->originVtbUid;
+  unresolved.originCid = pWork->originCid;
+  unresolved.refType = pWork->refType;
+  tstrncpy(unresolved.refSourceName, pWork->refSourceName, sizeof(unresolved.refSourceName));
+  tstrncpy(unresolved.refSchemaName, pWork->refSchemaName, sizeof(unresolved.refSchemaName));
+  tstrncpy(unresolved.refDbName, pWork->refDbName, sizeof(unresolved.refDbName));
+  tstrncpy(unresolved.refTableName, pWork->refTableName, sizeof(unresolved.refTableName));
+  tstrncpy(unresolved.refColName, pWork->refColName, sizeof(unresolved.refColName));
+  unresolved.tagCondLen = pWork->tagCondLen;
+  if (unresolved.tagCondLen > 0) {
+    if (pWork->tagCondJson == NULL) return TSDB_CODE_INVALID_MSG;
+    unresolved.tagCondJson = taosMemoryMalloc((size_t)unresolved.tagCondLen + 1);
+    if (unresolved.tagCondJson == NULL) return terrno;
+    memcpy(unresolved.tagCondJson, pWork->tagCondJson, (size_t)unresolved.tagCondLen);
+    unresolved.tagCondJson[unresolved.tagCondLen] = '\0';
+  }
+  if (taosArrayPush(pSet->unresolved, &unresolved) == NULL) {
+    taosMemoryFreeClear(unresolved.tagCondJson);
+    return terrno;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t streamRecordResolveFailureEx(SStreamVTableResolveFailureSet **ppFailures,
+                                            const SResolveWorkItem *pWork, int32_t code, bool forceHash,
+                                            uint64_t forcedHash) {
+  if (ppFailures == NULL || pWork == NULL || pWork->kind != STREAM_VREF_KIND_COL) return TSDB_CODE_SUCCESS;
+  if (code == TSDB_CODE_SUCCESS) return TSDB_CODE_SUCCESS;
+  if (*ppFailures == NULL) {
+    *ppFailures = streamCreateResolveFailureSet();
+    if (*ppFailures == NULL) return terrno;
+  }
+
+  SStreamVTableResolveFailureSet *pSet = *ppFailures;
+  if (code != TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST && code != TSDB_CODE_STREAM_VTB_REF_COL_NOT_EXIST) {
+    return streamRecordResolveUnresolved(pSet, pWork);
+  }
+
+  size_t dbLen = streamResolveNameLen(pWork->refDbName, TSDB_DB_NAME_LEN);
+  size_t tableLen = streamResolveNameLen(pWork->refTableName, TSDB_TABLE_NAME_LEN);
+  size_t colLen = streamResolveNameLen(pWork->refColName, TSDB_COL_NAME_LEN);
+  uint64_t targetHash =
+      forceHash ? forcedHash
+                : streamHashResolveTargetFields(pWork->kind, pWork->refDbName, dbLen, pWork->refTableName,
+                                                tableLen, pWork->refColName, colLen);
+  int32_t *pHead = (int32_t *)tSimpleHashGet(pSet->targetMap, &targetHash, sizeof(targetHash));
+  int32_t  nextHash = pHead == NULL ? -1 : *pHead;
+  int32_t  targetIdx = -1;
+  for (int32_t idx = nextHash; idx >= 0;) {
+    SStreamVTableResolveTarget *pTarget = (SStreamVTableResolveTarget *)taosArrayGet(pSet->targets, idx);
+    if (pTarget == NULL) break;
+    if (streamResolveTargetMatchesWork(pTarget, pWork)) {
+      targetIdx = idx;
+      break;
+    }
+    idx = pTarget->nextHash;
+  }
+  if (targetIdx < 0) {
+    SStreamVTableResolveTarget target = {0};
+    int32_t packRc = streamInitResolveTarget(&target, pWork, code, nextHash);
+    if (packRc != TSDB_CODE_SUCCESS) return packRc;
+    targetIdx = (int32_t)taosArrayGetSize(pSet->targets);
+    if (taosArrayPush(pSet->targets, &target) == NULL) {
+      taosMemoryFree(target.packed);
+      return terrno;
+    }
+    if (tSimpleHashPut(pSet->targetMap, &targetHash, sizeof(targetHash), &targetIdx, sizeof(targetIdx)) !=
+        TSDB_CODE_SUCCESS) {
+      return terrno;
+    }
+  }
+
+  SStreamVTableResolveFailure failure = {0};
+  failure.originVtbUid = pWork->originVtbUid;
+  failure.originCid = pWork->originCid;
+  failure.targetIdx = targetIdx;
+  if (taosArrayPush(pSet->failures, &failure) == NULL) return terrno;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t streamRecordResolveFailure(SStreamVTableResolveFailureSet **ppFailures,
+                                          const SResolveWorkItem *pWork, int32_t code) {
+  return streamRecordResolveFailureEx(ppFailures, pWork, code, false, 0);
+}
+
+int32_t streamTestResolveFailureTargets(int32_t code, bool forceSameHash,
+                                        SStreamResolveFailureTargetTestStats *pStats) {
+  if (pStats == NULL) return TSDB_CODE_INVALID_PARA;
+  memset(pStats, 0, sizeof(*pStats));
+
+  static const char *tables[3] = {"same", "uniq", "same"};
+  SResolveWorkItem   works[3] = {0};
+  for (int32_t i = 0; i < 3; ++i) {
+    works[i].originVtbUid = 2 + i;
+    works[i].originCid = 1;
+    works[i].kind = STREAM_VREF_KIND_COL;
+    tstrncpy(works[i].refDbName, "db", sizeof(works[i].refDbName));
+    tstrncpy(works[i].refTableName, tables[i], sizeof(works[i].refTableName));
+    tstrncpy(works[i].refColName, "c", sizeof(works[i].refColName));
+  }
+
+  SStreamVTableResolveFailureSet *pSet = NULL;
+  int32_t                         status = TSDB_CODE_SUCCESS;
+  for (int32_t i = 0; i < 3; ++i) {
+    status = streamRecordResolveFailureEx(&pSet, &works[i], code, forceSameHash, 0x1234ULL);
+    if (status != TSDB_CODE_SUCCESS) goto _end;
+  }
+
+  pStats->failureCount = (int32_t)taosArrayGetSize(pSet->failures);
+  pStats->targetCount = (int32_t)taosArrayGetSize(pSet->targets);
+  for (int32_t i = 0; i < pStats->failureCount && i < 3; ++i) {
+    SStreamVTableResolveFailure *pFailure = taosArrayGet(pSet->failures, i);
+    pStats->failureTargetIdx[i] = pFailure->targetIdx;
+    if (pFailure->targetIdx >= 0 && pFailure->targetIdx < pStats->targetCount) {
+      SStreamVTableResolveTarget *pTarget = taosArrayGet(pSet->targets, pFailure->targetIdx);
+      pStats->failureMatchesWork[i] = streamResolveTargetMatchesWork(pTarget, &works[i]);
+    }
+  }
+  for (int32_t i = 0; i < pStats->targetCount && i < 3; ++i) {
+    SStreamVTableResolveTarget *pTarget = taosArrayGet(pSet->targets, i);
+    if (pTarget == NULL) continue;
+    pStats->targetNextHash[i] = pTarget->nextHash;
+    pStats->dbLen[i] = (int32_t)strlen(pTarget->refDbName);
+    pStats->tableLen[i] = (int32_t)strlen(pTarget->refTableName);
+    pStats->colLen[i] = (int32_t)strlen(pTarget->refColName);
+    tstrncpy(pStats->refDb[i], pTarget->refDbName, sizeof(pStats->refDb[i]));
+    tstrncpy(pStats->refTable[i], pTarget->refTableName, sizeof(pStats->refTable[i]));
+    tstrncpy(pStats->refCol[i], pTarget->refColName, sizeof(pStats->refCol[i]));
+    pStats->packedCompact[i] =
+        pTarget->refDbName == pTarget->packed &&
+        pTarget->refTableName == pTarget->packed + pStats->dbLen[i] + 1 &&
+        pTarget->refColName == pTarget->refTableName + pStats->tableLen[i] + 1;
+  }
+
+_end:
+  streamDestroyResolveFailureSet(pSet);
+  return status;
+}
+
+static int32_t streamAppendResolvedPhysical(SStreamVTableResolveFailureSet **ppFailures, int64_t originVtbUid,
+                                            col_id_t originCid, int64_t physicalUid, const char *refDbName,
+                                            const char *refTableName, const char *refColName) {
+  if (ppFailures == NULL || physicalUid == 0) return TSDB_CODE_SUCCESS;
+  if (*ppFailures == NULL) {
+    *ppFailures = streamCreateResolveFailureSet();
+    if (*ppFailures == NULL) return terrno;
+  }
+
+  SStreamVTableResolveResolvedPhysical resolved = {0};
+  resolved.originVtbUid = originVtbUid;
+  resolved.originCid = originCid;
+  resolved.physicalUid = physicalUid;
+  tstrncpy(resolved.refDbName, refDbName, sizeof(resolved.refDbName));
+  tstrncpy(resolved.refTableName, refTableName, sizeof(resolved.refTableName));
+  tstrncpy(resolved.refColName, refColName, sizeof(resolved.refColName));
+  return taosArrayPush((*ppFailures)->resolvedPhysical, &resolved) == NULL ? terrno : TSDB_CODE_SUCCESS;
+}
+
+static int32_t streamRecordResolvedPhysical(SStreamVTableResolveFailureSet **ppFailures,
+                                            const SResolveWorkItem *pWork,
+                                            const SVTableRefResolveRspItem *pRsp) {
+  if (pWork == NULL || pRsp == NULL || pWork->kind != STREAM_VREF_KIND_COL || !pRsp->terminated ||
+      !pRsp->nextRef.hasRef) {
+    return TSDB_CODE_SUCCESS;
+  }
+  return streamAppendResolvedPhysical(ppFailures, pWork->originVtbUid, pWork->originCid, pRsp->physicalUid,
+                                      pRsp->nextRef.refDbName, pRsp->nextRef.refTableName, pRsp->nextRef.refColName);
+}
+
+static int32_t streamRecordCompletedBatchResults(SStreamVTableResolveFailureSet **ppFailures, SArray *batch,
+                                                 SArray *outRspItems, SArray *dedupRspItems,
+                                                 const int32_t *origToDedupIdx, int32_t n) {
+  if (ppFailures == NULL) return TSDB_CODE_SUCCESS;
+  int32_t outN   = outRspItems != NULL ? (int32_t)taosArrayGetSize(outRspItems) : 0;
+  int32_t dedupN = dedupRspItems != NULL ? (int32_t)taosArrayGetSize(dedupRspItems) : 0;
+  for (int32_t i = 0; i < n; ++i) {
+    int32_t dedupIdx = origToDedupIdx[i];
+    SVTableRefResolveRspItem *pRsp = NULL;
+    if (dedupIdx < 0) {
+      if (i >= outN) continue;
+      pRsp = taosArrayGet(outRspItems, i);
+    } else {
+      if (dedupIdx >= dedupN) continue;
+      pRsp = taosArrayGet(dedupRspItems, dedupIdx);
+    }
+    SResolveWorkItem         *pWork = taosArrayGet(batch, i);
+    int32_t                   code  = TSDB_CODE_SUCCESS;
+    if (pRsp->code != TSDB_CODE_SUCCESS) {
+      code = streamRecordResolveFailure(ppFailures, pWork, pRsp->code);
+    } else if (pRsp->terminated) {
+      code = streamRecordResolvedPhysical(ppFailures, pWork, pRsp);
+    }
+    if (code != TSDB_CODE_SUCCESS) return code;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t streamCopyColResolveItem(const SColResolveItem *pOld, SColResolveItem **ppNew) {
+  SColResolveItem *pNew = taosMemoryCalloc(1, sizeof(*pNew));
+  if (pNew == NULL) return terrno;
+  *pNew = *pOld;
+  pNew->tagCondJson = NULL;
+  if (pOld->tagCondJson != NULL && pOld->tagCondLen > 0) {
+    pNew->tagCondJson = taosMemoryMalloc((size_t)pOld->tagCondLen + 1);
+    if (pNew->tagCondJson == NULL) {
+      taosMemoryFree(pNew);
+      return terrno;
+    }
+    memcpy(pNew->tagCondJson, pOld->tagCondJson, (size_t)pOld->tagCondLen);
+    pNew->tagCondJson[pOld->tagCondLen] = '\0';
+  } else {
+    pNew->tagCondLen = 0;
+  }
+  *ppNew = pNew;
+  return TSDB_CODE_SUCCESS;
+}
+
+static bool streamUnresolvedSameAsColResolveItem(const SStreamVTableResolveUnresolved *pUnresolved,
+                                                 const SColResolveItem *pCached) {
+  if (pUnresolved == NULL || pCached == NULL || !pCached->hasRef) return false;
+  if (pUnresolved->tagCondLen != pCached->tagCondLen || pUnresolved->tagCondLen < 0) return false;
+  if (pUnresolved->tagCondLen > 0 &&
+      (pUnresolved->tagCondJson == NULL || pCached->tagCondJson == NULL ||
+       memcmp(pUnresolved->tagCondJson, pCached->tagCondJson, (size_t)pUnresolved->tagCondLen) != 0)) {
+    return false;
+  }
+  return pUnresolved->refType == pCached->refType &&
+         strcmp(pUnresolved->refSourceName, pCached->refSourceName) == 0 &&
+         strcmp(pUnresolved->refSchemaName, pCached->refSchemaName) == 0 &&
+         strcmp(pUnresolved->refDbName, pCached->refDbName) == 0 &&
+         strcmp(pUnresolved->refTableName, pCached->refTableName) == 0 &&
+         strcmp(pUnresolved->refColName, pCached->refColName) == 0;
+}
+
+static int32_t streamRestoreUnresolvedBindings(SStreamVTableInfoCache *pCache, SSHashObj *uid2Result,
+                                               const SStreamVTableResolveFailureSet *pFailures) {
+  if (pCache == NULL || uid2Result == NULL || pFailures == NULL || pFailures->unresolved == NULL ||
+      taosArrayGetSize(pFailures->unresolved) == 0) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t count = (int32_t)taosArrayGetSize(pFailures->unresolved);
+  taosRLockLatch(&pCache->lock);
+  if (pCache->uid2Result == NULL) {
+    taosRUnLockLatch(&pCache->lock);
+    return TSDB_CODE_SUCCESS;
+  }
+  for (int32_t i = 0; i < count; ++i) {
+    SStreamVTableResolveUnresolved *pUnresolved = taosArrayGet(pFailures->unresolved, i);
+    SVTableResolveResult **ppOld = (SVTableResolveResult **)tSimpleHashGet(
+        pCache->uid2Result, &pUnresolved->originVtbUid, sizeof(pUnresolved->originVtbUid));
+    SVTableResolveResult *oldRes = ppOld == NULL ? NULL : *ppOld;
+    if (oldRes == NULL || oldRes->colMap == NULL) continue;
+    SColResolveItem **ppOldItem =
+        (SColResolveItem **)tSimpleHashGet(oldRes->colMap, &pUnresolved->originCid, sizeof(pUnresolved->originCid));
+    if (ppOldItem == NULL || *ppOldItem == NULL) continue;
+
+    SVTableResolveResult **ppNew = (SVTableResolveResult **)tSimpleHashGet(
+        uid2Result, &pUnresolved->originVtbUid, sizeof(pUnresolved->originVtbUid));
+    SVTableResolveResult *newRes = ppNew == NULL ? NULL : *ppNew;
+    if (newRes == NULL || newRes->colMap == NULL) continue;
+    if (tSimpleHashGet(newRes->colMap, &pUnresolved->originCid, sizeof(pUnresolved->originCid)) != NULL) continue;
+
+    SColResolveItem *pCopy = NULL;
+    code = streamCopyColResolveItem(*ppOldItem, &pCopy);
+    if (code != TSDB_CODE_SUCCESS) break;
+    // Only a changed logical reference needs baseline-only retention. A
+    // transient lookup error on the same binding must remain publishable.
+    pCopy->preserveOnly = !streamUnresolvedSameAsColResolveItem(pUnresolved, *ppOldItem);
+    if (tSimpleHashPut(newRes->colMap, &pUnresolved->originCid, sizeof(pUnresolved->originCid), &pCopy,
+                       sizeof(pCopy)) != 0) {
+      taosMemoryFreeClear(pCopy->tagCondJson);
+      taosMemoryFree(pCopy);
+      code = terrno;
+      break;
+    }
+  }
+  taosRUnLockLatch(&pCache->lock);
+  return code;
+}
+
+static bool streamResolveFailureHitsPhysicalEndpoint(const SStreamVTableResolveTarget *pTarget,
+                                                     const SColResolveItem *pOld) {
+  if (pTarget == NULL || pOld == NULL || pTarget->kind != STREAM_VREF_KIND_COL ||
+      !pOld->hasRef || pOld->physicalUid == 0) {
+    return false;
+  }
+  return strcmp(pTarget->refDbName, pOld->refDbName) == 0 &&
+         strcmp(pTarget->refTableName, pOld->refTableName) == 0 &&
+         strcmp(pTarget->refColName, pOld->refColName) == 0;
+}
+
+// A pre-existing bound physical column that was requested again must still be
+// resolved, and a same-name physical table recreation must keep the same UID.
+// Missing new entries are checked separately against recorded failed targets;
+// unrequested columns and explicit SET NULL are not physical transitions.
+static bool streamResolvedPhysicalTransitionNeedsRedeploy(const SVTableResolveResult *pOld,
+                                                          const SVTableResolveResult *pNew,
+                                                          const SArray *pRequestedCids) {
+  if (pOld == NULL || pNew == NULL || pOld->colMap == NULL || pOld->skipGroupMapping || pNew->skipGroupMapping) {
+    return false;
+  }
+
+  if (pRequestedCids != NULL) {
+    int32_t n = (int32_t)taosArrayGetSize(pRequestedCids);
+    for (int32_t i = 0; i < n; ++i) {
+      col_id_t          cid = *(col_id_t *)taosArrayGet(pRequestedCids, i);
+      SColResolveItem **ppOld = (SColResolveItem **)tSimpleHashGet(pOld->colMap, &cid, sizeof(cid));
+      SColResolveItem  *oldI = (ppOld == NULL) ? NULL : *ppOld;
+      if (oldI == NULL || !oldI->hasRef || oldI->physicalUid == 0) continue;
+      SColResolveItem **ppNew =
+          (pNew->colMap == NULL) ? NULL : (SColResolveItem **)tSimpleHashGet(pNew->colMap, &cid, sizeof(cid));
+      SColResolveItem *newI = (ppNew == NULL) ? NULL : *ppNew;
+      if (newI != NULL && streamColResolvePhysicalIdentityChanged(oldI, newI)) return true;
+    }
+    return false;
+  }
+
+  void   *iter = NULL;
+  int32_t slot = 0;
+  while ((iter = tSimpleHashIterate(pOld->colMap, iter, &slot)) != NULL) {
+    col_id_t          cid = *(col_id_t *)tSimpleHashGetKey(iter, NULL);
+    SColResolveItem  *oldI = *(SColResolveItem **)iter;
+    if (oldI == NULL || !oldI->hasRef || oldI->physicalUid == 0) continue;
+    SColResolveItem **ppNew =
+        (pNew->colMap == NULL) ? NULL : (SColResolveItem **)tSimpleHashGet(pNew->colMap, &cid, sizeof(cid));
+    SColResolveItem *newI = (ppNew == NULL) ? NULL : *ppNew;
+    if (newI != NULL && streamColResolvePhysicalIdentityChanged(oldI, newI)) return true;
+  }
+  return false;
+}
+
+// Caller holds pCache->lock in write mode. Checks both resolved UID changes and
+// recorded failed targets matching cached physical endpoints before any
+// tag/column update.
+static bool streamPhysicalCheckSkipUid(SStreamTriggerReaderInfo *pReaderInfo, bool filterMembership,
+                                       SSHashObj *pSkipUids, int64_t uid) {
+  if (pSkipUids != NULL && tSimpleHashGet(pSkipUids, &uid, sizeof(uid)) != NULL) return true;
+  return filterMembership && !streamReaderUidIsActive(pReaderInfo, uid);
+}
+
+static int32_t streamCacheCheckPhysicalRedeployLocked(SStreamTriggerReaderInfo *pReaderInfo,
+                                                      SStreamVTableInfoCache *pCache,
+                                                      const SArray *pRequestedCids, SSHashObj *pUid2Result,
+                                                      const SStreamVTableResolveFailureSet *pFailures,
+                                                      SSHashObj *pSkipUids) {
+  if (pCache->terminalError != TSDB_CODE_SUCCESS) return pCache->terminalError;
+  if (!pCache->valid || pCache->uid2Result == NULL) return TSDB_CODE_SUCCESS;
+  int32_t result = TSDB_CODE_SUCCESS;
+  bool filterMembership = pReaderInfo != NULL && !pReaderInfo->requireLocalVtableRefs &&
+                          !pReaderInfo->isRollupReader && pReaderInfo->tableList.uIdMap != NULL;
+  if (filterMembership) taosRLockLatch(&pReaderInfo->lock);
+
+  if (pUid2Result != NULL) {
+    void   *iter = NULL;
+    int32_t slot = 0;
+    while ((iter = tSimpleHashIterate(pUid2Result, iter, &slot)) != NULL) {
+      int64_t uid = *(int64_t *)tSimpleHashGetKey(iter, NULL);
+      if (streamPhysicalCheckSkipUid(pReaderInfo, filterMembership, pSkipUids, uid)) continue;
+      SVTableResolveResult *newRes = *(SVTableResolveResult **)iter;
+      if (newRes == NULL) continue;
+      SVTableResolveResult **ppOld =
+          (SVTableResolveResult **)tSimpleHashGet(pCache->uid2Result, &uid, sizeof(uid));
+      SVTableResolveResult *oldRes = (ppOld == NULL) ? NULL : *ppOld;
+      if (oldRes != NULL && streamResolvedPhysicalTransitionNeedsRedeploy(oldRes, newRes, pRequestedCids)) {
+        stError("%s physical source transition uid=%" PRId64 ", require redeploy", __func__, uid);
+        pCache->terminalError = TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY;
+        result = pCache->terminalError;
+        goto _exit;
+      }
+    }
+  }
+
+  if (pFailures != NULL && pFailures->failures != NULL && pFailures->targets != NULL) {
+    int32_t nFailures = (int32_t)taosArrayGetSize(pFailures->failures);
+    int32_t nTargets = (int32_t)taosArrayGetSize(pFailures->targets);
+    for (int32_t i = 0; i < nFailures; ++i) {
+      const SStreamVTableResolveFailure *pFailure =
+          (const SStreamVTableResolveFailure *)taosArrayGet(pFailures->failures, i);
+      if (pFailure == NULL || pFailure->targetIdx < 0 || pFailure->targetIdx >= nTargets) continue;
+      if (streamPhysicalCheckSkipUid(pReaderInfo, filterMembership, pSkipUids, pFailure->originVtbUid)) {
+        continue;
+      }
+      if (pUid2Result != NULL) {
+        SVTableResolveResult **ppNew =
+            (SVTableResolveResult **)tSimpleHashGet(pUid2Result, &pFailure->originVtbUid,
+                                                    sizeof(pFailure->originVtbUid));
+        SVTableResolveResult *newRes = (ppNew == NULL) ? NULL : *ppNew;
+        if (newRes != NULL) {
+          if (newRes->skipGroupMapping) continue;
+          SColResolveItem **ppNewI =
+              (newRes->colMap == NULL)
+                  ? NULL
+                  : (SColResolveItem **)tSimpleHashGet(newRes->colMap, &pFailure->originCid,
+                                                       sizeof(pFailure->originCid));
+          if (ppNewI != NULL && *ppNewI != NULL) continue;
+        }
+      }
+      SVTableResolveResult **ppOld =
+          (SVTableResolveResult **)tSimpleHashGet(pCache->uid2Result, &pFailure->originVtbUid,
+                                                  sizeof(pFailure->originVtbUid));
+      SVTableResolveResult *oldRes = (ppOld == NULL) ? NULL : *ppOld;
+      if (oldRes == NULL || oldRes->colMap == NULL) continue;
+      SColResolveItem **ppOldI =
+          (SColResolveItem **)tSimpleHashGet(oldRes->colMap, &pFailure->originCid, sizeof(pFailure->originCid));
+      SColResolveItem *oldI = (ppOldI == NULL) ? NULL : *ppOldI;
+      const SStreamVTableResolveTarget *pTarget =
+          (const SStreamVTableResolveTarget *)taosArrayGet(pFailures->targets, pFailure->targetIdx);
+      if (streamResolveFailureHitsPhysicalEndpoint(pTarget, oldI)) {
+        stError("%s bound physical source missing uid=%" PRId64 " cid=%d code=0x%x, require redeploy", __func__,
+                pFailure->originVtbUid, (int32_t)pFailure->originCid, pTarget ? pTarget->code : 0);
+        pCache->terminalError = TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY;
+        result = pCache->terminalError;
+        goto _exit;
+      }
+    }
+  }
+
+  if (pFailures != NULL && pFailures->resolvedPhysical != NULL && pCache->uid2Result != NULL) {
+    int32_t nResolved = (int32_t)taosArrayGetSize(pFailures->resolvedPhysical);
+    for (int32_t i = 0; i < nResolved; ++i) {
+      const SStreamVTableResolveResolvedPhysical *pResolved =
+          (const SStreamVTableResolveResolvedPhysical *)taosArrayGet(pFailures->resolvedPhysical, i);
+      if (pResolved == NULL) continue;
+      if (streamPhysicalCheckSkipUid(pReaderInfo, filterMembership, pSkipUids, pResolved->originVtbUid)) {
+        continue;
+      }
+      SVTableResolveResult **ppOld =
+          (SVTableResolveResult **)tSimpleHashGet(pCache->uid2Result, &pResolved->originVtbUid,
+                                                  sizeof(pResolved->originVtbUid));
+      SVTableResolveResult *oldRes = ppOld == NULL ? NULL : *ppOld;
+      if (oldRes == NULL || oldRes->colMap == NULL) continue;
+      SColResolveItem **ppOldI =
+          (SColResolveItem **)tSimpleHashGet(oldRes->colMap, &pResolved->originCid, sizeof(pResolved->originCid));
+      SColResolveItem *oldI = ppOldI == NULL ? NULL : *ppOldI;
+      if (oldI == NULL || !oldI->hasRef || oldI->physicalUid == 0) continue;
+      if (oldI->physicalUid != pResolved->physicalUid &&
+          strcmp(oldI->refDbName, pResolved->refDbName) == 0 &&
+          strcmp(oldI->refTableName, pResolved->refTableName) == 0 &&
+          strcmp(oldI->refColName, pResolved->refColName) == 0) {
+        stError("%s physical source transition uid=%" PRId64 " cid=%d (%" PRId64 " -> %" PRId64
+                "), require redeploy",
+                __func__, pResolved->originVtbUid, (int32_t)pResolved->originCid, oldI->physicalUid,
+                pResolved->physicalUid);
+        pCache->terminalError = TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY;
+        result = pCache->terminalError;
+        goto _exit;
+      }
+    }
+  }
+_exit:
+  if (filterMembership) taosRUnLockLatch(&pReaderInfo->lock);
+  return result;
+}
+
+static int32_t streamCacheCheckPhysicalRedeploy(SStreamTriggerReaderInfo *pReader, const SArray *pRequestedCids,
+                                                SSHashObj *pUid2Result,
+                                                const SStreamVTableResolveFailureSet *pFailures,
+                                                SSHashObj *pSkipUids) {
+  if (pReader == NULL || pReader->vtbCache == NULL) return TSDB_CODE_SUCCESS;
+  SStreamVTableInfoCache *pCache = pReader->vtbCache;
+  taosWLockLatch(&pCache->lock);
+  int32_t code =
+      streamCacheCheckPhysicalRedeployLocked(pReader, pCache, pRequestedCids, pUid2Result, pFailures, pSkipUids);
+  taosWUnLockLatch(&pCache->lock);
+  return code;
 }
 
 bool tagValueEqual(const STagValue *a, const STagValue *b) {
@@ -444,6 +1134,52 @@ bool tagValueEqual(const STagValue *a, const STagValue *b) {
 // test pins exactly the boundaries the resolver uses.
 bool streamResolveBatchFull(int32_t seededUids, int32_t workItemCnt) {
   return seededUids >= STREAM_VTB_RESOLVE_UID_CHUNK || workItemCnt >= STREAM_VTB_RESOLVE_MAX_ITEMS;
+}
+
+// The live registries exclude dropped tables and include ROLLUP candidates with no output prefix.
+static int32_t streamCollectActiveVtableUids(SStreamTriggerReaderInfo *reader, bool includeCandidates,
+                                             SArray **result) {
+  if (!reader) return TSDB_CODE_INVALID_PARA;
+  int32_t code = 0;
+  taosRLockLatch(&reader->lock);
+  SHashObj *registry = reader->isRollupReader ? reader->tableList.rollupPaths : reader->tableList.partitionInputs;
+  if (!includeCandidates) registry = NULL;
+  SArray   *tables = reader->tableList.pTableList;
+  SArray   *uids = taosArrayInit(registry ? taosHashGetSize(registry) : taosArrayGetSize(tables), sizeof(int64_t));
+  if (!uids) {
+    code = terrno;
+    goto unlock;
+  }
+  if (registry) {
+    void *entry = NULL;
+    while ((entry = taosHashIterate(registry, entry))) {
+      if (!taosArrayPush(uids, taosHashGetKey(entry, NULL))) {
+        taosHashCancelIterate(registry, entry);
+        code = terrno;
+        goto unlock;
+      }
+    }
+  } else {
+    for (int32_t i = 0; i < taosArrayGetSize(tables); ++i) {
+      SStreamTableKeyInfo *table = taosArrayGetP(tables, i);
+      if (table && !table->markedDeleted && !taosArrayPush(uids, &table->uid)) {
+        code = terrno;
+        goto unlock;
+      }
+    }
+  }
+unlock:
+  taosRUnLockLatch(&reader->lock);
+  if (code) {
+    taosArrayDestroy(uids);
+    return code;
+  }
+  if (!registry && reader->isRollupReader) {
+    taosArraySort(uids, compareInt64Val);
+    taosArrayRemoveDuplicate(uids, compareInt64Val, NULL);
+  }
+  *result = uids;
+  return code;
 }
 
 // Throttled hook called at the entry of every WAL meta request.
@@ -490,6 +1226,10 @@ static int32_t streamRecheckTakeSlice(SVnode *pVnode, SStreamVTableInfoCache *pC
   *pBegin = *pEnd = *pTotal = 0;
 
   taosWLockLatch(&pCache->lock);
+  if (pCache->terminalError != TSDB_CODE_SUCCESS) {
+    code = pCache->terminalError;
+    goto _unlock;
+  }
 
   // Double-checked throttle: concurrent caller may have just done a sweep.
   int64_t now = taosGetTimestampMs();
@@ -501,23 +1241,11 @@ static int32_t streamRecheckTakeSlice(SVnode *pVnode, SStreamVTableInfoCache *pC
   // Refill uidSlice whenever the cursor wraps to 0 so newly registered vtables
   // (not yet in uid2Result) are picked up by the next sweep.
   if (pCache->sliceCursor == 0) {
-    taosArrayClear(pCache->uidSlice);
-    SArray *pTableListArray = qStreamGetTableArrayList(pInfo);
-    if (pTableListArray == NULL) {
-      taosWUnLockLatch(&pCache->lock);
-      return terrno;
-    }
-    int32_t nAll = (int32_t)taosArrayGetSize(pTableListArray);
-    for (int32_t i = 0; i < nAll; ++i) {
-      SStreamTableKeyInfo *pKey = taosArrayGetP(pTableListArray, i);
-      if (pKey == NULL || pKey->markedDeleted) continue;
-      if (taosArrayPush(pCache->uidSlice, &pKey->uid) == NULL) {
-        code = terrno;
-        taosArrayDestroyP(pTableListArray, taosMemFree);
-        goto _unlock;
-      }
-    }
-    taosArrayDestroyP(pTableListArray, taosMemFree);
+    SArray *active = NULL;
+    code = streamCollectActiveVtableUids(pInfo, true, &active);
+    if (code) goto _unlock;
+    taosArrayDestroy(pCache->uidSlice);
+    pCache->uidSlice = active;
   }
 
   total = (int32_t)taosArrayGetSize(pCache->uidSlice);
@@ -532,12 +1260,18 @@ static int32_t streamRecheckTakeSlice(SVnode *pVnode, SStreamVTableInfoCache *pC
   end   = TMIN(begin + STREAM_VTB_RECHECK_SLICE_SIZE, total);
   sliceUids = taosArrayInit(end - begin, sizeof(int64_t));
   if (sliceUids == NULL) { code = terrno; goto _unlock; }
+  bool filterOrdinaryMembership = pInfo != NULL && !pInfo->isRollupReader && pInfo->tableList.uIdMap != NULL;
+  if (filterOrdinaryMembership) taosRLockLatch(&pInfo->lock);
   for (int32_t i = begin; i < end; ++i) {
-    if (taosArrayPush(sliceUids, taosArrayGet(pCache->uidSlice, i)) == NULL) {
+    int64_t uid = *(int64_t *)taosArrayGet(pCache->uidSlice, i);
+    if (filterOrdinaryMembership && !streamReaderUidIsActive(pInfo, uid)) continue;
+    if (taosArrayPush(sliceUids, &uid) == NULL) {
+      if (filterOrdinaryMembership) taosRUnLockLatch(&pInfo->lock);
       code = terrno;
       goto _unlock;
     }
   }
+  if (filterOrdinaryMembership) taosRUnLockLatch(&pInfo->lock);
 
   if (pCache->reqColCids != NULL) {
     reqColCids = taosArrayDup(pCache->reqColCids, NULL);
@@ -560,6 +1294,12 @@ _unlock:
     taosArrayDestroy(reqTagCids);
     return code;
   }
+  if (sliceUids != NULL && taosArrayGetSize(sliceUids) == 0) {
+    taosArrayDestroy(sliceUids);
+    taosArrayDestroy(reqColCids);
+    taosArrayDestroy(reqTagCids);
+    return 0;
+  }
   *ppSliceUids  = sliceUids;
   *ppReqColCids = reqColCids;
   *ppReqTagCids = reqTagCids;
@@ -567,8 +1307,418 @@ _unlock:
   return 0;
 }
 
+typedef struct {
+  bool tag;
+  bool tbname;
+} SGroupExprInputs;
+
+static EDealRes streamFindGroupExprInputs(SNode *node, void *param) {
+  SGroupExprInputs *inputs = param;
+  if (nodeType(node) == QUERY_NODE_COLUMN) {
+    SColumnNode *col = (SColumnNode *)node;
+    inputs->tag |= col->colType == COLUMN_TYPE_TAG;
+    inputs->tbname |= col->colType == COLUMN_TYPE_TBNAME;
+  } else if (nodeType(node) == QUERY_NODE_FUNCTION && ((SFunctionNode *)node)->funcType == FUNCTION_TYPE_TBNAME) {
+    inputs->tbname = true;
+  }
+  return inputs->tag && inputs->tbname ? DEAL_RES_END : DEAL_RES_CONTINUE;
+}
+
+static bool streamGroupValueMatches(const SStreamGroupValue *registered, int8_t type, const void *data, int32_t size) {
+  if (data == NULL) return registered->isNull;
+  if (registered->isNull || registered->data.type != type) return false;
+  int32_t registeredSize =
+      IS_VAR_DATA_TYPE(type) || type == TSDB_DATA_TYPE_DECIMAL ? registered->data.nData : tDataTypes[type].bytes;
+  return size == registeredSize && (size == 0 || memcmp(VALUE_GET_DATUM(&registered->data, type), data, size) == 0);
+}
+
+typedef struct {
+  SStreamPartitionSample *sample;
+  SArray                 *call;
+} SPartitionCallUpdate;
+
+typedef struct {
+  SStreamPartitionInputs *saved;
+  SArray                 *updates;
+  int32_t                 keySlot;
+  int32_t                 next;
+} SPartitionSampleReplay;
+
+static int32_t restorePartitionCall(const SArray *call, SScalarParam *output) {
+  const SColumnInfoData *result = taosArrayGet(call, 0);
+  SDataType              type = {.type = result->info.type,
+                                 .bytes = result->info.bytes,
+                                 .precision = result->info.precision,
+                                 .scale = result->info.scale};
+  TAOS_CHECK_RETURN(sclCreateColumnInfoData(&type, 1, output));
+  return colDataAssignNRows(output->columnData, 0, result, 0, 1);
+}
+
+static int32_t replayPartitionSample(void *context, const SFunctionNode *node, const SScalarParam *input,
+                                     int32_t inputNum, SScalarParam *output) {
+  SPartitionSampleReplay *replay = context;
+  // Keys with unchanged inputs are skipped entirely between two evaluated keys.
+  while (replay->next < taosArrayGetSize(replay->saved->samples)) {
+    SStreamPartitionSample *sample = taosArrayGet(replay->saved->samples, replay->next++);
+    if (sample->keySlot < replay->keySlot) continue;
+    if (sample->keySlot != replay->keySlot || sample->funcType != node->funcType) break;
+    if (node->funcType == FUNCTION_TYPE_UDF || node->funcType == FUNCTION_TYPE_SLEEP) {
+      if (qStreamPartitionCallMatches(sample->call, node, input)) return restorePartitionCall(sample->call, output);
+      taosRLockLatch(&replay->saved->sampleLock);
+      int32_t code = qStreamPartitionCallMatches(sample->lastCall, node, input)
+                         ? restorePartitionCall(sample->lastCall, output)
+                         : 0;
+      taosRUnLockLatch(&replay->saved->sampleLock);
+      return code;
+    }
+    SDataType type = node->node.resType;
+    if (sample->type != type.type) break;
+    if (node->funcType == FUNCTION_TYPE_RAND && sample->seed != scalarRandSeed(input, 0)) return 0;
+    TAOS_CHECK_RETURN(sclCreateColumnInfoData(&type, 1, output));
+    return colDataSetVal(output->columnData, 0, (const char *)&sample->valueBits, false);
+  }
+  return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+}
+
+// Publish changed call results only if all partition keys still match the registered group.
+static int32_t capturePartitionCallUpdate(void *context, const SFunctionNode *node, const SScalarParam *input,
+                                          int32_t inputNum, const SScalarParam *output) {
+  if (node->funcType != FUNCTION_TYPE_UDF && node->funcType != FUNCTION_TYPE_SLEEP) return 0;
+  SPartitionSampleReplay *replay = context;
+  if (output->numOfRows != 1) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  if (!replay->updates) {
+    replay->updates = taosArrayInit(1, sizeof(SPartitionCallUpdate));
+    if (!replay->updates) return terrno;
+  }
+  SPartitionCallUpdate  value = {.sample = taosArrayGet(replay->saved->samples, replay->next - 1)};
+  SPartitionCallUpdate *update = taosArrayPush(replay->updates, &value);
+  if (!update) return terrno;
+  return qSaveStreamPartitionCall(node, input, output, 0, &update->call);
+}
+
+static void finishPartitionCallUpdates(SPartitionSampleReplay *replay, bool valid) {
+  if (!replay->updates) return;
+  if (valid) {
+    taosWLockLatch(&replay->saved->sampleLock);
+    for (int32_t i = 0; i < taosArrayGetSize(replay->updates); ++i) {
+      SPartitionCallUpdate *update = taosArrayGet(replay->updates, i);
+      TSWAP(update->sample->lastCall, update->call);
+    }
+    taosWUnLockLatch(&replay->saved->sampleLock);
+  }
+  for (int32_t i = 0; i < taosArrayGetSize(replay->updates); ++i) {
+    SPartitionCallUpdate *update = taosArrayGet(replay->updates, i);
+    taosArrayDestroyEx(update->call, (FDelete)colDataDestroy);
+  }
+  taosArrayDestroy(replay->updates);
+}
+
+// Re-evaluate an expression against the already resolved TAGs, using the same
+// scalar as group registration. Only its selected JSON member contributes.
+static int32_t streamValidateGroupExpr(SNode *key, SVTableResolveResult *res, const SStreamGroupValue *registered,
+                                       SPartitionSampleReplay *replay) {
+  SNode          *expr = NULL;
+  SArray         *cols = NULL, *blocks = NULL;
+  SSDataBlock    *block = NULL;
+  SDataType       type = ((SExprNode *)key)->resType;
+  SColumnInfoData result = createColumnInfoData(type.type, type.bytes, 0);
+  result.info.precision = type.precision;
+  result.info.scale = type.scale;
+  SScalarParam output = {.columnData = &result};
+  int32_t      code = 0, lino = 0;
+  TAOS_CHECK_EXIT(nodesCloneNode(key, &expr));
+  TAOS_CHECK_EXIT(qGetColumnsFromNodeList(expr, false, &cols));
+  TAOS_CHECK_EXIT(createDataBlock(&block));
+  for (int32_t i = 0; i < taosArrayGetSize(cols); ++i) {
+    SColumnInfo    *col = taosArrayGet(cols, i);
+    SColumnInfoData data = {.info = *col};
+    TAOS_CHECK_EXIT(blockDataAppendColInfo(block, &data));
+  }
+  TAOS_CHECK_EXIT(blockDataEnsureCapacity(block, 1));
+  block->info.rows = 1;
+  for (int32_t i = 0; i < taosArrayGetSize(cols); ++i) {
+    SColumnInfoData *col = taosArrayGet(block->pDataBlock, i);
+    col_id_t         cid = col->info.colId;
+    if (cid == -1 && res->groupTableName == NULL) TAOS_CHECK_EXIT(TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
+    STagValue **value = tSimpleHashGet(res->tagMap, &cid, sizeof(cid));
+    if (cid == -1) {
+      TAOS_CHECK_EXIT(varColSetVarData(col, 0, res->groupTableName, strlen(res->groupTableName), false));
+    } else if (!value || !*value || (*value)->type != col->info.type) {
+      TAOS_CHECK_EXIT(TSDB_CODE_STREAM_VTB_TAG_CHANGED);
+    } else if (!(*value)->pData) {
+      TAOS_CHECK_EXIT(colDataSetVal(col, 0, NULL, true));
+    } else if (IS_VAR_DATA_TYPE(col->info.type) && col->info.type != TSDB_DATA_TYPE_JSON) {
+      TAOS_CHECK_EXIT(varColSetVarData(col, 0, (*value)->pData, (*value)->nLen, false));
+    } else {
+      TAOS_CHECK_EXIT(colDataSetVal(col, 0, (*value)->pData, false));
+    }
+  }
+  blocks = taosArrayInit(1, POINTER_BYTES);
+  if (!blocks || !taosArrayPush(blocks, &block)) TAOS_CHECK_EXIT(terrno);
+  TAOS_CHECK_EXIT(colInfoDataEnsureCapacity(&result, 1, true));
+  SScalarExtraInfo extra = gTaskScalarExtra;
+  extra.pStreamInfo = NULL;
+  extra.pStreamRange = NULL;
+  SScalarPartitionEval partitionEval = {
+      .context = replay, .replay = replayPartitionSample, .capture = capturePartitionCallUpdate};
+  extra.partitionEval = &partitionEval;
+  TAOS_CHECK_EXIT(scalarCalculate(expr, blocks, &output, &extra));
+  if (output.numOfRows != 1) TAOS_CHECK_EXIT(TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
+  const void *data = NULL;
+  int32_t     size = 0;
+  if (!colDataIsNull_s(&result, 0)) {
+    char *row = colDataGetData(&result, 0);
+    if (type.type == TSDB_DATA_TYPE_JSON) {
+      if (!tTagIsJsonNull(row)) {
+        data = row;
+        size = getJsonValueLen(row);
+      }
+    } else if (IS_VAR_DATA_TYPE(type.type)) {
+      data = varDataVal(row);
+      size = varDataLen(row);
+    } else {
+      data = row;
+      size = result.info.bytes;
+    }
+  }
+  if (!streamGroupValueMatches(registered, type.type, data, size)) code = TSDB_CODE_STREAM_VTB_TAG_CHANGED;
+
+_exit:
+  colDataDestroy(&result);
+  taosArrayDestroy(blocks);
+  blockDataDestroy(block);
+  taosArrayDestroy(cols);
+  nodesDestroyNode(expr);
+  return code;
+}
+
+static bool streamGroupInputsMatchCache(SStreamTriggerReaderInfo *reader, int64_t uid, uint32_t slot,
+                                        SVTableResolveResult *res) {
+  // WAL appends a new table-list entry even if the same UID keeps the same gid.
+  if (!reader->vtbCache || !slot) return false;
+  SStreamVTableInfoCache *cache = reader->vtbCache;
+  taosRLockLatch(&cache->lock);
+  SVTableResolveResult **old = tSimpleHashGet(cache->uid2Result, &uid, sizeof(uid));
+  bool                   same = old && *old && (*old)->validatedPartitionSlot == slot &&
+              tSimpleHashGetSize((*old)->tagMap) == tSimpleHashGetSize(res->tagMap);
+  if (same && (res->groupTableName || (*old)->groupTableName)) {
+    same = res->groupTableName && (*old)->groupTableName && strcmp(res->groupTableName, (*old)->groupTableName) == 0;
+  }
+  void   *iter = NULL;
+  int32_t index = 0;
+  while (same && (iter = tSimpleHashIterate(res->tagMap, iter, &index))) {
+    STagValue **cached = tSimpleHashGet((*old)->tagMap, tSimpleHashGetKey(iter, NULL), sizeof(col_id_t));
+    same = cached && tagValueEqual(*cached, *(STagValue **)iter);
+  }
+  taosRUnLockLatch(&cache->lock);
+  return same;
+}
+
+typedef struct {
+  const SStreamPartitionInputs *registered;
+  SVTableResolveResult         *resolved;
+  bool                          same;
+} SComparePartitionInputs;
+
+bool streamJsonPartitionMemberMatches(const STag *registered, const STagValue *current, const char *key,
+                                      EOperatorType op) {
+  if (!current || current->type != TSDB_DATA_TYPE_JSON) return false;
+  STagVal old = {.pKey = (char *)key}, next = {.pKey = (char *)key};
+  bool    hadMember = false, hasMember = false;
+  if ((registered && registered->nTag && !tTagGetJsonBounded(registered, registered->len, &old, &hadMember)) ||
+      (current->pData && !tTagGetJsonBounded((const STag *)current->pData, current->nLen, &next, &hasMember))) {
+    return false;
+  }
+  if (hadMember != hasMember) return false;
+  if (!hadMember || op == OP_TYPE_JSON_CONTAINS) return true;
+  if (old.type != next.type) return false;
+  if (IS_VAR_DATA_TYPE(old.type)) {
+    return old.nData == next.nData && memcmp(old.pData, next.pData, old.nData) == 0;
+  }
+  return old.type == TSDB_DATA_TYPE_NULL || memcmp(&old.i64, &next.i64, tDataTypes[old.type].bytes) == 0;
+}
+
+static EDealRes streamComparePartitionInput(SNode *node, void *param) {
+  SComparePartitionInputs      *ctx = param;
+  const SStreamPartitionInputs *registered = ctx->registered;
+  col_id_t                      cid = 0;
+  const char                   *member = qGetJsonTagMember(node, &cid);
+  if (member) {
+    STagValue **current = tSimpleHashGet(ctx->resolved->tagMap, &cid, sizeof(cid));
+    ctx->same = streamJsonPartitionMemberMatches(registered->tags, current ? *current : NULL, member,
+                                                 ((SOperatorNode *)node)->opType);
+    // The operator consumed this member. Other uses of the same tag are separate nodes.
+    return ctx->same ? DEAL_RES_IGNORE_CHILD : DEAL_RES_END;
+  }
+  if ((nodeType(node) == QUERY_NODE_FUNCTION && ((SFunctionNode *)node)->funcType == FUNCTION_TYPE_TBNAME) ||
+      (nodeType(node) == QUERY_NODE_COLUMN && ((SColumnNode *)node)->colType == COLUMN_TYPE_TBNAME)) {
+    ctx->same = registered->tbname && ctx->resolved->groupTableName &&
+                strcmp(registered->tbname, ctx->resolved->groupTableName) == 0;
+  } else if (nodeType(node) == QUERY_NODE_COLUMN && ((SColumnNode *)node)->colType == COLUMN_TYPE_TAG) {
+    SColumnNode *col = (SColumnNode *)node;
+    STagValue  **current = tSimpleHashGet(ctx->resolved->tagMap, &col->colId, sizeof(col->colId));
+    STagValue    old = {.type = col->node.resType.type};
+    STagVal      tag = {.cid = col->colId};
+    if (old.type == TSDB_DATA_TYPE_JSON) {
+      if (registered->tags && registered->tags->nTag) {
+        old.pData = (char *)registered->tags;
+        old.nLen = registered->tags->len;
+      }
+    } else if (registered->tags && tTagGet(registered->tags, &tag)) {
+      old.pData = IS_VAR_DATA_TYPE(old.type) ? (char *)tag.pData : (char *)&tag.i64;
+      old.nLen = IS_VAR_DATA_TYPE(old.type) ? tag.nData : tDataTypes[old.type].bytes;
+    }
+    ctx->same = current && tagValueEqual(&old, *current);
+  }
+  return ctx->same ? DEAL_RES_CONTINUE : DEAL_RES_END;
+}
+
+bool streamHasPartitionTagExpr(SNodeList *keys, bool withTbname) {
+  SNode *key = NULL;
+  FOREACH(key, keys) {
+    if (nodeType(key) == QUERY_NODE_COLUMN) continue;
+    SGroupExprInputs inputs = {0};
+    nodesWalkExpr(key, streamFindGroupExprInputs, &inputs);
+    if (inputs.tag && (!withTbname || inputs.tbname)) return true;
+  }
+  return false;
+}
+
+static int32_t streamValidatePartition(SNodeList *keys, SArray *values, SPartitionSampleReplay *replay,
+                                       SVTableResolveResult *res) {
+  int32_t              index = 0;
+  SNode               *key = NULL;
+  FOREACH(key, keys) {
+    if (nodeType(key) == QUERY_NODE_VALUE) continue;
+    SGroupExprInputs inputs = {0};
+    nodesWalkExpr(key, streamFindGroupExprInputs, &inputs);
+    int32_t slot = index++;
+    if (!inputs.tag) continue;
+    SStreamGroupValue *registered = slot < taosArrayGetSize(values) ? taosArrayGet(values, slot) : NULL;
+    if (!registered) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    if (nodeType(key) == QUERY_NODE_COLUMN) {
+      col_id_t    cid = ((SColumnNode *)key)->colId;
+      STagValue **value = tSimpleHashGet(res->tagMap, &cid, sizeof(cid));
+      if (!value || !*value || !streamGroupValueMatches(registered, (*value)->type, (*value)->pData, (*value)->nLen)) {
+        return TSDB_CODE_STREAM_VTB_TAG_CHANGED;
+      }
+    } else {
+      if (!replay->saved) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+      SComparePartitionInputs ctx = {.registered = replay->saved, .resolved = res, .same = true};
+      nodesWalkExpr(key, streamComparePartitionInput, &ctx);
+      if (!ctx.same) {
+        replay->keySlot = slot;
+        TAOS_CHECK_RETURN(streamValidateGroupExpr(key, res, registered, replay));
+      }
+    }
+  }
+  return 0;
+}
+
+static int32_t streamCollectUidGroups(SStreamTriggerReaderInfo *reader, int64_t uid, SVTableResolveResult *res,
+                                      SArray *tables) {
+  int32_t       code = 0;
+  SArray      **values = NULL;
+  SStreamPartitionInputs *saved = NULL;
+  STableKeyInfo table = {.uid = uid};
+  uint32_t                registration = 0;
+  taosRLockLatch(&reader->lock);
+  if (reader->isRollupReader) {
+    if (reader->tableList.rollupPaths) {
+      void *path = taosHashGet(reader->tableList.rollupPaths, &uid, sizeof(uid));
+      if (!path) {
+        res->skipGroupMapping = true;
+        goto unlock;  // retired during resolution
+      }
+      SColumnNode *col = (SColumnNode *)nodesListGetNode(reader->pRollupTagCols, 0);
+      STagValue  **value = tSimpleHashGet(res->tagMap, &col->colId, sizeof(col->colId));
+      if (!value || !*value || taosHashGetValueSize(path) != (*value)->nLen ||
+          ((*value)->nLen && (!(*value)->pData || (*value)->type != col->node.resType.type ||
+                              memcmp(path, (*value)->pData, (*value)->nLen) != 0))) {
+        code = TSDB_CODE_STREAM_VTB_TAG_CHANGED;
+        goto unlock;
+      }
+    }
+    SArray **entries = taosHashGet(reader->tableList.uIdMap, &uid, sizeof(uid));
+    if (res->skipGroupMapping && entries) {
+      code = TSDB_CODE_STREAM_VTB_TAG_CHANGED;
+      goto unlock;
+    }
+    if (!entries) res->skipGroupMapping = true;
+    if (tables) {
+      for (int32_t i = 0; entries && i < taosArrayGetSize(*entries); ++i) {
+        SStreamTableMapElement *entry = taosArrayGet(*entries, i);
+        if (!entry->table || entry->table->markedDeleted) continue;
+        table.groupId = entry->table->groupId;
+        if (!taosArrayPush(tables, &table)) {
+          code = terrno;
+          goto unlock;
+        }
+      }
+    }
+  } else {
+    SStreamTableMapElement *entry = taosHashGet(reader->tableList.uIdMap, &uid, sizeof(uid));
+    table.groupId = entry ? entry->table->groupId : (uint64_t)-1;
+    if (!entry) goto unlock;
+    registration = (uint32_t)entry->index + 1;
+    if (reader->requireLocalVtableRefs && reader->partitionCols) {
+      values = taosHashAcquire(reader->groupIdMap, &table.groupId, sizeof(table.groupId));
+      if (reader->tableList.partitionInputs) {
+        saved = taosHashAcquire(reader->tableList.partitionInputs, &uid, sizeof(uid));
+        if (!saved) {
+          // A DROP retains the historical entry but releases its live expression inputs.
+          table.groupId = (uint64_t)-1;
+          res->skipGroupMapping = true;
+        }
+      }
+    }
+  }
+
+unlock:
+  taosRUnLockLatch(&reader->lock);
+  // The hash references pin inputs and results from the same registration during a WAL update.
+  if (!code && reader->requireLocalVtableRefs && !reader->isRollupReader && table.groupId != (uint64_t)-1) {
+    if (!values || !streamGroupInputsMatchCache(reader, uid, registration, res)) {
+      SPartitionSampleReplay replay = {.saved = saved};
+      code = streamValidatePartition(reader->partitionCols, values ? *values : NULL, &replay, res);
+      finishPartitionCallUpdates(&replay, code == 0);
+    }
+    if (!code) res->validatedPartitionSlot = registration;
+  }
+  if (!code && !reader->isRollupReader && table.groupId != (uint64_t)-1 && tables && !taosArrayPush(tables, &table)) {
+    code = terrno;
+  }
+  if (saved) taosHashRelease(reader->tableList.partitionInputs, saved);
+  if (values) taosHashRelease(reader->groupIdMap, values);
+  return code;
+}
+
+int32_t streamCollectVTableGroups(SStreamTriggerReaderInfo *reader, SArray *uids, SSHashObj *uid2Result,
+                                  SArray *tables) {
+  if (uids) {
+    for (int32_t i = 0; i < taosArrayGetSize(uids); ++i) {
+      int64_t                uid = *(int64_t *)taosArrayGet(uids, i);
+      SVTableResolveResult **res = tSimpleHashGet(uid2Result, &uid, sizeof(uid));
+      if (res && *res) TAOS_CHECK_RETURN(streamCollectUidGroups(reader, uid, *res, tables));
+    }
+  } else {
+    void   *iter = NULL;
+    int32_t slot = 0;
+    while ((iter = tSimpleHashIterate(uid2Result, iter, &slot))) {
+      int64_t               uid = *(int64_t *)tSimpleHashGetKey(iter, NULL);
+      SVTableResolveResult *res = *(SVTableResolveResult **)iter;
+      TAOS_CHECK_RETURN(streamCollectUidGroups(reader, uid, res, tables));
+      // Full pulls transfer this hash as-is. Rechecks evict any previous mapping for an absent result.
+      if (res->skipGroupMapping)
+        TAOS_CHECK_RETURN(tSimpleHashIterateRemove(uid2Result, &uid, sizeof(uid), &iter, &slot));
+    }
+  }
+  return 0;
+}
+
 // Phase 3 per-uid body of streamMaybeRecheckVTableCache: diff the freshly
-// resolved newRes against the cached oldRes for one uid; on tag change return
+// resolved newRes against the cached oldRes for one uid. The caller has already
+// completed the whole-slice physical-transition precheck; on tag change return
 // TSDB_CODE_STREAM_VTB_TAG_CHANGED so the caller bails out of the loop; on
 // col change append uid to changedUids; otherwise replace the cache entry
 // with newRes (ownership transferred from uid2Result).
@@ -582,7 +1732,7 @@ static int32_t streamRecheckDiffAndApplyOneUid(SVnode *pVnode, SStreamTriggerRea
   SVTableResolveResult  *newRes = (ppNew == NULL) ? NULL : *ppNew;
   SVTableResolveResult  *oldRes = (ppOld == NULL) ? NULL : *ppOld;
 
-  // uid skipped by resolver (top-level vtable dropped, H2 fallback) -> drop from cache.
+  // A dropped vtable or a ROLLUP child with no registered prefix has no column mapping.
   if (newRes == NULL) {
     if (oldRes != NULL) {
       stDebug("vgId:%d %s uid dropped: uid=%" PRId64, TD_VID(pVnode), __func__, uid);
@@ -595,31 +1745,28 @@ static int32_t streamRecheckDiffAndApplyOneUid(SVnode *pVnode, SStreamTriggerRea
     return 0;
   }
 
-  // Tag diff -- any tag change is fatal.
-  bool tagChanged = false;
-  if (oldRes != NULL && oldRes->tagMap != NULL) {
-    void *it2 = NULL; int32_t i2 = 0;
-    while ((it2 = tSimpleHashIterate(oldRes->tagMap, it2, &i2)) != NULL) {
-      col_id_t   cid  = *(col_id_t *)tSimpleHashGetKey(it2, NULL);
-      STagValue *oldV = *(STagValue **)it2;
-      STagValue **ppNewV = (newRes->tagMap == NULL) ? NULL :
-                           (STagValue **)tSimpleHashGet(newRes->tagMap, &cid, sizeof(cid));
-      STagValue  *newV   = (ppNewV == NULL) ? NULL : *ppNewV;
-      if (!tagValueEqual(oldV, newV)) {
-        stDebug("vgId:%d %s tag changed: uid=%" PRId64 " cid=%d", TD_VID(pVnode), __func__,
-                uid, (int32_t)cid);
-        tagChanged = true;
-        break;
-      }
+  // Fast path: both old and new resolve results point to the exact same
+  // immutable shared colMap/tagMap payload, so neither columns nor tags changed.
+  bool sameSharedPayload = (oldRes != NULL && oldRes->pShared != NULL && oldRes->pShared == newRes->pShared);
+
+  // Only a partition-tag value change invalidates the stream's group assignment.
+  // TIME_ALIGN also resolves tags in filters and projections to validate their source locality.
+  if (!sameSharedPayload && !pInfo->requireLocalVtableRefs && oldRes && oldRes->tagMap) {
+    SNode *key = NULL;
+    FOREACH(key, pInfo->partitionCols) {
+      if (nodeType(key) != QUERY_NODE_COLUMN || ((SColumnNode *)key)->colType != COLUMN_TYPE_TAG) continue;
+      col_id_t    cid = ((SColumnNode *)key)->colId;
+      STagValue **old = tSimpleHashGet(oldRes->tagMap, &cid, sizeof(cid));
+      STagValue **next = tSimpleHashGet(newRes->tagMap, &cid, sizeof(cid));
+      if (old && !tagValueEqual(*old, next ? *next : NULL)) return TSDB_CODE_STREAM_VTB_TAG_CHANGED;
     }
   }
-  if (tagChanged) return TSDB_CODE_STREAM_VTB_TAG_CHANGED;
 
   // Col diff -- collect uids that need re-publication.
-  // TIME_ALIGN admits the full visible reference set, including newly added, unprojected columns.
-  bool colChanged = pInfo->requireLocalVtableRefs && oldRes != NULL &&
-                    tSimpleHashGetSize(oldRes->colMap) != tSimpleHashGetSize(newRes->colMap);
-  if (!colChanged && oldRes != NULL && oldRes->colMap != NULL) {
+  // A timestamp-only scan also depends on newly added visible columns.
+  bool colChanged = !sameSharedPayload && pInfo->requireLocalVtableRefs && pCache->reqColCids == NULL &&
+                    oldRes != NULL && tSimpleHashGetSize(oldRes->colMap) != tSimpleHashGetSize(newRes->colMap);
+  if (!sameSharedPayload && !colChanged && oldRes != NULL && oldRes->colMap != NULL) {
     void *it2 = NULL; int32_t i2 = 0;
     while ((it2 = tSimpleHashIterate(oldRes->colMap, it2, &i2)) != NULL) {
       col_id_t          cid  = *(col_id_t *)tSimpleHashGetKey(it2, NULL);
@@ -649,6 +1796,130 @@ static int32_t streamRecheckDiffAndApplyOneUid(SVnode *pVnode, SStreamTriggerRea
   return 0;
 }
 
+static int32_t streamResolveVTableRefs(SVnode *pVnode, SStreamVTableInfoCache *pCache,
+                                       SStreamTriggerReaderInfo *pReaderInfo, int64_t ver, SArray *vtbUids,
+                                       SArray *virtColCids, SArray *virtTagCids, SSHashObj **ppUid2Result,
+                                       int32_t *pItemErr, int64_t txnId, bool requireLocal, bool groupScan,
+                                       SSHashObj **missingCandidates, SStreamVTableResolveFailureSet **ppFailures);
+
+void streamVtResolveSampleGen(SVnode *pVnode, const SStreamTriggerReaderInfo *pReader, int64_t *pSuid,
+                              int64_t *pVtableGen, int64_t *pGenFloor, int64_t (**ppGetRegGen)(void *, int64_t)) {
+  if (pSuid) *pSuid = 0;
+  if (pVtableGen) *pVtableGen = 0;
+  if (pGenFloor) *pGenFloor = 0;
+  if (ppGetRegGen) *ppGetRegGen = NULL;
+  if (!tsStreamVtResolveShare || tsStreamVtResolveShareSize <= 0) {
+    // Dynamic disable must not leave registry references behind even when the
+    // caller has no suid/generation to sample.
+    stStreamVtResolveCacheReleaseWhenDisabled();
+    return;
+  }
+  if (pVnode == NULL || pReader == NULL || pVnode->pMeta == NULL) {
+    return;
+  }
+
+  const SStoreMeta *pMetaFn = &pReader->storageApi.metaFn;
+  if (pReader->suid != 0) {
+    int64_t suid = (int64_t)pReader->suid;
+    if (pSuid) *pSuid = suid;
+    if (pMetaFn->getVtableSuidGen != NULL) {
+      int64_t gen = pMetaFn->getVtableSuidGen(pVnode, suid);
+      if (pVtableGen) *pVtableGen = gen;
+      if (pGenFloor) {
+        *pGenFloor = pMetaFn->getVtableGenForAll != NULL
+                         ? pMetaFn->getVtableGenForAll(pVnode)
+                         : (pVnode->pMeta != NULL ? metaGetVtableGenForAllFromVnode(pVnode) : 0);
+      }
+      if (ppGetRegGen) *ppGetRegGen = pMetaFn->getRegisteredVtableSuidGen;
+    } else if (pMetaFn->getVtableGen != NULL) {
+      int64_t gen = pMetaFn->getVtableGen(pVnode);
+      if (pVtableGen) *pVtableGen = gen;
+      if (pGenFloor) {
+        *pGenFloor = pMetaFn->getVtableGenForAll != NULL
+                         ? pMetaFn->getVtableGenForAll(pVnode)
+                         : (pVnode->pMeta != NULL ? metaGetVtableGenForAllFromVnode(pVnode) : 0);
+      }
+    } else if (pVnode->pMeta != NULL) {
+      int64_t gen = metaGetVtableSuidGen(pVnode->pMeta, suid);
+      if (pVtableGen) *pVtableGen = gen;
+      if (pGenFloor) *pGenFloor = metaGetVtableGenForAllFromVnode(pVnode);
+      if (ppGetRegGen) *ppGetRegGen = metaGetRegisteredVtableSuidGenFromVnode;
+    }
+  } else if (pReader->uid != 0) {
+    if (pSuid) *pSuid = (int64_t)pReader->uid;
+    int64_t gen = 0;
+    if (pMetaFn->getVtableGen != NULL) {
+      gen = pMetaFn->getVtableGen(pVnode);
+    } else if (pVnode->pMeta != NULL) {
+      gen = metaGetVtableGen(pVnode->pMeta);
+    }
+    if (pVtableGen) *pVtableGen = gen;
+    if (pGenFloor) {
+      // Keep the per-vgId floor in the same dimension as the virtual super
+      // table path (vtableGenForAll), never the raw vtableGen high-water mark:
+      // a single-table reader must not raise the floor above another reader's
+      // registered generation and evict that reader's groups.
+      int64_t floor = 0;
+      if (pMetaFn->getVtableGenForAll != NULL) {
+        floor = pMetaFn->getVtableGenForAll(pVnode);
+      } else if (pVnode->pMeta != NULL) {
+        floor = metaGetVtableGenForAllFromVnode(pVnode);
+      }
+      *pGenFloor = floor;
+    }
+  }
+}
+
+void streamVtResolveShareUidMap(SVnode *pVnode, const SStreamTriggerReaderInfo *pReader, int64_t suid,
+                                int64_t vtableGen, int64_t genFloor, int64_t (*getRegGen)(void *, int64_t),
+                                const SArray *reqColCids, const SArray *reqTagCids, SSHashObj *uid2Result) {
+  if (!tsStreamVtResolveShare || tsStreamVtResolveShareSize <= 0) {
+    stStreamVtResolveCacheReleaseWhenDisabled();
+    return;
+  }
+  if (pVnode == NULL || pReader == NULL || suid == 0 || vtableGen <= 0 || uid2Result == NULL) {
+    return;
+  }
+
+  uint64_t tagFp[2] = {0, 0};
+  if (pReader->tagFilterFingerprintValid) {
+    tagFp[0] = pReader->tagFilterFingerprint[0];
+    tagFp[1] = pReader->tagFilterFingerprint[1];
+  } else {
+    stStreamVtResolveComputeTagFilterFingerprint(pReader->pTagCond, pReader->pTagIndexCond, tagFp);
+  }
+
+  bool     includeOwn = pReader->tableType != TSDB_SUPER_TABLE;
+  uint64_t reqFp[2] = {0, 0};
+  stStreamVtResolveComputeRequestFingerprint(tagFp, reqColCids, reqTagCids, includeOwn, pReader->requireLocalVtableRefs,
+                                             reqFp);
+
+  int32_t vgId = TD_VID(pVnode);
+  int32_t sharedCnt = 0;
+  int32_t totalCnt = 0;
+  void   *iter = NULL;
+  int32_t slot = 0;
+  while ((iter = tSimpleHashIterate(uid2Result, iter, &slot)) != NULL) {
+    int64_t               uid = *(int64_t *)tSimpleHashGetKey(iter, NULL);
+    SVTableResolveResult *pRes = *(SVTableResolveResult **)iter;
+    if (pRes == NULL || pRes->skipGroupMapping) continue;
+    ++totalCnt;
+    if (stStreamVtResolveCacheInternChecked(vgId, suid, reqFp, vtableGen, genFloor, uid, pRes, pVnode, getRegGen)) {
+      ++sharedCnt;
+    }
+  }
+
+  if (totalCnt > 0) {
+    SStreamVtResolveShareStats stats = {0};
+    stStreamVtResolveCacheGetStats(&stats);
+    stDebug("vgId:%d vt_resolve_share suid:%" PRId64 " gen:%" PRId64 " uids:%d/%d sharedBytes:%" PRId64
+            " budget:%" PRId64 " entries:%" PRId64 " hits_incl_recheck:%" PRId64 " misses:%" PRId64
+            " evictions:%" PRId64,
+            vgId, suid, vtableGen, sharedCnt, totalCnt, stats.totalBytes, stats.budgetBytes, stats.entryCount,
+            stats.hits, stats.misses, stats.evictions);
+  }
+}
+
 int32_t streamMaybeRecheckVTableCache(SVnode *pVnode, SStreamTriggerReaderInfo *pInfo,
                                              int64_t walVer, SSTriggerWalNewRsp *pRsp) {
   if (pInfo == NULL || pInfo->vtbCache == NULL || !pInfo->vtbCache->valid) {
@@ -662,8 +1933,12 @@ int32_t streamMaybeRecheckVTableCache(SVnode *pVnode, SStreamTriggerReaderInfo *
   SArray    *reqColCids   = NULL;
   SArray    *reqTagCids   = NULL;
   SArray    *changedUids  = NULL;
+  SSHashObj *missingCandidates = NULL;
   SSHashObj *uid2Result   = NULL;
+  SStreamVTableResolveFailureSet *failures = NULL;
   int32_t    begin = 0, end = 0, total = 0;
+  int64_t    shareSuid = 0, shareGen = 0, shareFloor = 0;
+  int64_t  (*shareGetRegGen)(void *, int64_t) = NULL;
 
   // ---- Phase 1: snapshot under lock ----
   code = streamRecheckTakeSlice(pVnode, pCache, pInfo, &sliceUids, &reqColCids, &reqTagCids,
@@ -674,26 +1949,81 @@ int32_t streamMaybeRecheckVTableCache(SVnode *pVnode, SStreamTriggerReaderInfo *
   stDebug("vgId:%d %s walVer=%" PRId64 " total=%d slice=[%d,%d)",
           TD_VID(pVnode), __func__, walVer, total, begin, end);
 
+  // Sample vtable generation before resolving so any concurrent DDL invalidates
+  // the in-flight intern instead of publishing stale mappings.
+  streamVtResolveSampleGen(pVnode, pInfo, &shareSuid, &shareGen, &shareFloor, &shareGetRegGen);
+
   // ---- Phase 2: resolver round-trip, no lock held ----
-  code = streamResolveVTableRefChain(pVnode, pCache, pInfo, walVer, sliceUids,
-                                     reqColCids, reqTagCids, &uid2Result, 0);
-  if (code != 0) goto _cleanup;
+  code = streamResolveVTableRefs(pVnode, pCache, pInfo, walVer, sliceUids, reqColCids, reqTagCids, &uid2Result, NULL, 0,
+                                 pInfo->requireLocalVtableRefs, true, &missingCandidates, &failures);
+  if (code == TSDB_CODE_SUCCESS) {
+    code = streamRestoreUnresolvedBindings(pCache, uid2Result, failures);
+    if (code != TSDB_CODE_SUCCESS) goto _cleanup;
+  }
+  if (!code && pInfo->requireLocalVtableRefs && (pInfo->pRollupTagCols || pInfo->partitionCols)) {
+    code = streamCollectVTableGroups(pInfo, NULL, uid2Result, NULL);
+  }
+  if (code != 0) {
+    if (failures != NULL || code == TSDB_CODE_STREAM_VTB_TAG_CHANGED ||
+        code == TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST ||
+        code == TSDB_CODE_STREAM_VTB_REF_COL_NOT_EXIST) {
+      int32_t redeploy =
+          streamCacheCheckPhysicalRedeploy(pInfo, reqColCids, uid2Result, failures, missingCandidates);
+      if (redeploy != TSDB_CODE_SUCCESS) code = redeploy;
+    }
+    if (pInfo->requireLocalVtableRefs && code != TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY) {
+      // A retry must validate the failed slice before a WAL pull can advance on the old mapping.
+      taosWLockLatch(&pCache->lock);
+      pCache->sliceCursor = begin;
+      pCache->lastCheckMs = 0;
+      taosWUnLockLatch(&pCache->lock);
+    }
+    goto _cleanup;
+  }
+
+  // Intern resolved colMap/tagMap payloads outside pCache->lock and pInfo->lock.
+  streamVtResolveShareUidMap(pVnode, pInfo, shareSuid, shareGen, shareFloor, shareGetRegGen, reqColCids, reqTagCids,
+                             uid2Result);
 
   changedUids = taosArrayInit(0, sizeof(int64_t));
   if (changedUids == NULL) { code = terrno; goto _cleanup; }
 
   // ---- Phase 3: diff + apply under lock ----
   taosWLockLatch(&pCache->lock);
-  for (int32_t i = 0; i < (int32_t)taosArrayGetSize(sliceUids); ++i) {
-    int64_t uid = *(int64_t *)taosArrayGet(sliceUids, i);
-    code = streamRecheckDiffAndApplyOneUid(pVnode, pInfo, uid, uid2Result, changedUids);
-    if (code != 0) break;
+  if (pCache->terminalError != TSDB_CODE_SUCCESS) {
+    code = pCache->terminalError;
+    taosWUnLockLatch(&pCache->lock);
+    goto _cleanup;
   }
+  if (pInfo->tableList.rollupPaths || pInfo->tableList.partitionInputs ||
+      (!pInfo->isRollupReader && pInfo->tableList.uIdMap != NULL)) {
+    taosRLockLatch(&pInfo->lock);
+    code = streamDiscardRetiredGroupResults(pInfo, uid2Result);
+    taosRUnLockLatch(&pInfo->lock);
+  }
+  if (!code) {
+    code =
+        streamCacheCheckPhysicalRedeployLocked(pInfo, pCache, reqColCids, uid2Result, failures, missingCandidates);
+  }
+  for (int32_t i = 0; !code && i < (int32_t)taosArrayGetSize(sliceUids); ++i) {
+    int64_t uid = *(int64_t *)taosArrayGet(sliceUids, i);
+    if (tSimpleHashGet(missingCandidates, &uid, sizeof(uid))) {
+      // A new registration may already have published a mapping after the root lookup.
+      taosRLockLatch(&pInfo->lock);
+      (void)streamCacheEvictInactiveGroup(pInfo, uid);
+      taosRUnLockLatch(&pInfo->lock);
+      continue;
+    }
+    code = streamRecheckDiffAndApplyOneUid(pVnode, pInfo, uid, uid2Result, changedUids);
+  }
+  if (code == TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY) pCache->terminalError = code;
   pCache->lastCheckMs = taosGetTimestampMs();
   taosWUnLockLatch(&pCache->lock);
 
 _cleanup:
   tSimpleHashCleanup(uid2Result);
+  tSimpleHashCleanup(missingCandidates);
+  streamDestroyResolveFailureSet(failures);
   taosArrayDestroy(sliceUids);
   taosArrayDestroy(reqColCids);
   taosArrayDestroy(reqTagCids);
@@ -730,7 +2060,7 @@ _cleanup:
 //                   Public entry: vnodeProcessVTableRefResolveReq.
 //                   Statics:      vnodeFindVTableColRef, vnodeResolveTableGroup,
 //                                 vnodeResolveOneHop (also reused by C2 local fast-path),
-//                                 vnodeFillTagValueFromChild.
+//                                 vnodeFillTagValueFromEntry.
 //
 //   C2 (driver)   - multi-hop client driver: fans out per-vgId RPCs, walks the
 //                   chain, integrates with reader tblRefCache / dbVgInfo cache.
@@ -770,43 +2100,60 @@ _cleanup:
 // Per-item errors never abort the batch  -  they are reported in r.code.
 // ============================================================================
 
-// Reads a tag's constant value from a (virtual or physical) child table entry.
-// The stable schema (for type/colId lookup) is fetched here under META_READER_LOCK;
-// the child entry is provided by the caller.
+// Read one TAG constant out of a metadata entry. The tag is looked up by colId
+// (preferred when > 0) or by colName; on-disk SColRef does not persist colName, so
+// callers holding only a SColRef entry must pass the cid.
+// Tag storage depends on the table type, and both kinds of table are legal tag-ref
+// sources (see checkTagRef):
+//   - child / virtual child: inherited tags are declared on the parent stable, a
+//     virtual child may add owned tags, and the values sit in the child's shared
+//     ctbEntry.pTags blob;
+//   - normal / virtual normal: the table keeps its own tag schema in
+//     ntbEntry.schemaTag and its values in ntbEntry.pTags.
 //   pVnode      : owning vnode
-//   pChildEntry : decoded entry whose type is *_CHILD_TABLE (carries ctbEntry.suid/pTags)
-//   tagColName  : inherited or owned tag name on the child
+//   pEntry      : decoded entry, one of CHILD/VIRTUAL_CHILD/NORMAL/VIRTUAL_NORMAL
+//   tagColName  : inherited or owned tag name (used when tagColId <= 0)
 // Outputs:
 //   *outType    : tag SDataType
-//   *outLen     : payload length; 0 when tag absent on this child
+//   *outLen     : payload length; 0 when the tag is absent on this table
 //   *outData    : newly allocated buffer (caller frees); NULL when *outLen==0
 // Returns:
 //   0                                          success (incl. "tag absent")
-//   TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST   suid not present on this vnode
-//   TSDB_CODE_STREAM_VTB_REF_COL_NOT_EXIST     tag not in the child's visible schema
+//   TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST   parent stable not present on this vnode
+//   TSDB_CODE_STREAM_VTB_REF_COL_NOT_EXIST     tag not in the table's visible schema
 //   terrno                                     OOM
-// Internal helper: read a constant tag value from a virtual child table.
-// Search the parent stable's schemaTag and the virtual child's own tag schemas by
-// colId (preferred when > 0) or colName. On-disk SColRef does not persist colName,
-// so callers holding only a SColRef entry must pass the cid.
-static int32_t streamReadChildTagConstValueImpl(SVnode *pVnode, const SMetaEntry *pChildEntry,
+static int32_t streamReadTableTagConstValueImpl(SVnode *pVnode, const SMetaEntry *pEntry,
                                                 col_id_t tagColId, const char *tagColName,
                                                 int64_t txnId, int8_t *outType, int32_t *outLen,
                                                 char **outData) {
-  SMetaReader stb  = {0};
-  int32_t     code = 0;
+  SMetaReader           stb        = {0};
+  bool                  inited     = false;
+  int32_t               code       = 0;
+  const SSchemaWrapper *pSW        = NULL;
+  uint8_t              *pTagValues = NULL;
   *outType = 0;
   *outLen  = 0;
   *outData = NULL;
 
-  metaReaderDoInit(&stb, pVnode->pMeta, META_READER_LOCK, txnId);
-  if (metaReaderGetTableEntryByUid(&stb, pChildEntry->ctbEntry.suid) != 0) {
-    code = TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST;
+  if (pEntry->type == TSDB_CHILD_TABLE || pEntry->type == TSDB_VIRTUAL_CHILD_TABLE) {
+    metaReaderDoInit(&stb, pVnode->pMeta, META_READER_LOCK, txnId);
+    inited = true;
+    if (metaReaderGetTableEntryByUid(&stb, pEntry->ctbEntry.suid) != 0) {
+      code = TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST;
+      goto _end;
+    }
+    pSW        = &stb.me.stbEntry.schemaTag;
+    pTagValues = pEntry->ctbEntry.pTags;
+  } else if (pEntry->type == TSDB_NORMAL_TABLE || pEntry->type == TSDB_VIRTUAL_NORMAL_TABLE) {
+    pSW        = &pEntry->ntbEntry.schemaTag;
+    pTagValues = pEntry->ntbEntry.pTags;
+  } else {
+    // Super tables and system entries carry no addressable tag value of their own.
+    code = TSDB_CODE_STREAM_VTB_REF_COL_NOT_EXIST;
     goto _end;
   }
 
-  SSchemaWrapper *pSW = &stb.me.stbEntry.schemaTag;
-  SSchema        *pTagSchema = NULL;
+  const SSchema *pTagSchema = NULL;
   for (int32_t i = 0; i < pSW->nCols; ++i) {
     if (tagColId > 0) {
       if (pSW->pSchema[i].colId == tagColId) {
@@ -819,9 +2166,9 @@ static int32_t streamReadChildTagConstValueImpl(SVnode *pVnode, const SMetaEntry
       break;
     }
   }
-  if (pTagSchema == NULL && pChildEntry->type == TSDB_VIRTUAL_CHILD_TABLE) {
-    for (int32_t i = 0; i < pChildEntry->own.nOwnTags; ++i) {
-      SSchema *pOwn = &pChildEntry->own.pOwnTagSchemas[i];
+  if (pTagSchema == NULL && pEntry->type == TSDB_VIRTUAL_CHILD_TABLE) {
+    for (int32_t i = 0; i < pEntry->own.nOwnTags; ++i) {
+      SSchema *pOwn = &pEntry->own.pOwnTagSchemas[i];
       if (tagColId > 0 ? pOwn->colId == tagColId
                        : (tagColName != NULL && strncmp(pOwn->name, tagColName, TSDB_COL_NAME_LEN) == 0)) {
         pTagSchema = pOwn;
@@ -836,11 +2183,24 @@ static int32_t streamReadChildTagConstValueImpl(SVnode *pVnode, const SMetaEntry
 
   *outType = pTagSchema->type;
 
-  STag   *pTag  = (STag *)pChildEntry->ctbEntry.pTags;
+  STag   *pTag  = (STag *)pTagValues;
+  if (pTagSchema->type == TSDB_DATA_TYPE_JSON) {
+    // A JSON tag occupies the whole STag. Its entries are keyed by JSON member name.
+    if (pTag != NULL && tTagIsJson(pTag) && !tTagIsJsonNull(pTag)) {
+      *outLen = pTag->len;
+      *outData = taosMemoryMalloc(*outLen);
+      if (*outData == NULL) {
+        code = terrno;
+      } else {
+        memcpy(*outData, pTag, *outLen);
+      }
+    }
+    goto _end;
+  }
   STagVal tv    = {.cid = pTagSchema->colId, .type = pTagSchema->type};
   bool    found = (pTag != NULL) && tTagGet(pTag, &tv);
   if (!found) {
-    // tag has no value on this child: outLen=0 / outData=NULL
+    // tag has no value on this table: outLen=0 / outData=NULL
     goto _end;
   }
 
@@ -863,33 +2223,33 @@ static int32_t streamReadChildTagConstValueImpl(SVnode *pVnode, const SMetaEntry
   }
 
 _end:
-  metaReaderClear(&stb);
+  if (inited) metaReaderClear(&stb);
   return code;
 }
 
 // Look up by name (used by request-driven path where wire holds refColName).
 // txnId comes from the resolve request: it keeps entries created by the
 // caller's in-flight metadata transaction visible on this vnode.
-static int32_t streamReadChildTagConstValue(SVnode *pVnode, const SMetaEntry *pChildEntry,
+static int32_t streamReadTableTagConstValue(SVnode *pVnode, const SMetaEntry *pEntry,
                                             const char *tagColName, int64_t txnId, int8_t *outType,
                                             int32_t *outLen, char **outData) {
-  return streamReadChildTagConstValueImpl(pVnode, pChildEntry, 0, tagColName, txnId,
+  return streamReadTableTagConstValueImpl(pVnode, pEntry, 0, tagColName, txnId,
                                           outType, outLen, outData);
 }
 
 // Look up by cid (used by local seed where SColRef.colName is not persisted).
-static int32_t streamReadChildTagConstValueByCid(SVnode *pVnode, const SMetaEntry *pChildEntry,
+static int32_t streamReadTableTagConstValueByCid(SVnode *pVnode, const SMetaEntry *pEntry,
                                                  col_id_t tagColId, int64_t txnId, int8_t *outType,
                                                  int32_t *outLen, char **outData) {
-  return streamReadChildTagConstValueImpl(pVnode, pChildEntry, tagColId, NULL, txnId,
+  return streamReadTableTagConstValueImpl(pVnode, pEntry, tagColId, NULL, txnId,
                                           outType, outLen, outData);
 }
 
-static int32_t vnodeFillTagValueFromChild(SVnode *pVnode, const SMetaEntry *pChildEntry,
+static int32_t vnodeFillTagValueFromEntry(SVnode *pVnode, const SMetaEntry *pEntry,
                                           const char *tagColName, int64_t txnId,
                                           SVTableRefResolveRspItem *r) {
   r->terminated = true;
-  int32_t code = streamReadChildTagConstValue(pVnode, pChildEntry, tagColName, txnId,
+  int32_t code = streamReadTableTagConstValue(pVnode, pEntry, tagColName, txnId,
                                               &r->tagType, &r->tagLen, &r->tagData);
   vDebug("vgId:%d %s tag=%s code=0x%x type=%d len=%d", TD_VID(pVnode), __func__, tagColName, code,
          r->tagType, r->tagLen);
@@ -913,9 +2273,11 @@ static int32_t vnodeFillTagValueFromChild(SVnode *pVnode, const SMetaEntry *pChi
 // will open & close a temporary reader internally.
 //
 // Returns: 0 on success (*ppFoundRef set, may be NULL).
-//          TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST when pStbEntry==NULL and
-//          the parent stable cannot be opened  -  the caller should surface this
+//          The mapped parent stable lookup error when pStbEntry==NULL and the
+//          parent stable cannot be opened  -  the caller should surface this
 //          via the per-item rsp.code.
+static int32_t streamMapRefTableLookupError(int32_t code);
+
 static int32_t vnodeFindVTableColRef(SVnode *pVnode, const SMetaEntry *pVtbEntry,
                                      const SMetaEntry *pStbEntry, EStreamVRefKind kind,
                                      const char *colName, int64_t txnId, SColRef **ppFoundRef) {
@@ -944,8 +2306,11 @@ static int32_t vnodeFindVTableColRef(SVnode *pVnode, const SMetaEntry *pVtbEntry
   const SSchemaWrapper *pSW       = NULL;
 
   if (pVtbEntry->type == TSDB_VIRTUAL_NORMAL_TABLE) {
-    // Normal vtable: schema lives on the vtable entry itself.
-    pSW = &pVtbEntry->ntbEntry.schemaRow;
+    // Normal vtable: own schema lives on the vtable entry itself. A TAG ref that
+    // names such a table points at its table-level TAG, so translate the name
+    // against the tag schema instead of the row schema.
+    pSW = (kind == STREAM_VREF_KIND_TAG) ? &pVtbEntry->ntbEntry.schemaTag
+                                         : &pVtbEntry->ntbEntry.schemaRow;
   } else if (pStbEntry != NULL) {
     // Caller pre-loaded parent stable  -  reuse it.
     pSW = (kind == STREAM_VREF_KIND_TAG) ? &pStbEntry->stbEntry.schemaTag
@@ -953,11 +2318,12 @@ static int32_t vnodeFindVTableColRef(SVnode *pVnode, const SMetaEntry *pVtbEntry
   } else {
     // Open parent stable on the fly.
     metaReaderDoInit(&tmpStb, pVnode->pMeta, META_READER_LOCK, txnId);
-    if (metaReaderGetTableEntryByUid(&tmpStb, pVtbEntry->ctbEntry.suid) != 0) {
+    int32_t lookupRc = metaReaderGetTableEntryByUid(&tmpStb, pVtbEntry->ctbEntry.suid);
+    if (lookupRc != 0) {
       vDebug("vgId:%d %s parent stable not found: suid=%" PRId64, TD_VID(pVnode), __func__,
              pVtbEntry->ctbEntry.suid);
       metaReaderClear(&tmpStb);
-      return TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST;
+      return streamMapRefTableLookupError(lookupRc);
     }
     tmpInited = true;
     pSW = (kind == STREAM_VREF_KIND_TAG) ? &tmpStb.me.stbEntry.schemaTag
@@ -1005,7 +2371,7 @@ static int32_t vnodeFindVTableColRef(SVnode *pVnode, const SMetaEntry *pVtbEntry
 // same branching logic without duplication.
 //
 // Parameters:
-//   pVnode    - vnode handle (for vnodeFillTagValueFromChild)
+//   pVnode   - vnode handle (for vnodeFillTagValueFromEntry)
 //   pEntry   - the meta entry of the table being resolved
 //   pFound   - resolved SColRef, may be NULL (col not found)
 //   kind     - STREAM_VREF_KIND_COL or STREAM_VREF_KIND_TAG
@@ -1043,11 +2409,12 @@ static int32_t vnodeFillResolveRspFromColRef(SVnode *pVnode, const SMetaEntry *p
   }
   if (isVtable) {
     if (pFound == NULL) {
-      if (kind == STREAM_VREF_KIND_TAG && pEntry->type == TSDB_VIRTUAL_CHILD_TABLE) {
+      if (kind == STREAM_VREF_KIND_TAG && (pEntry->type == TSDB_VIRTUAL_CHILD_TABLE ||
+                                          pEntry->type == TSDB_VIRTUAL_NORMAL_TABLE)) {
         // Owned literal tags need not have an entry in the sparse ref array.
         // The value reader still checks that the requested tag exists.
         r->nextRef.kind = STREAM_VREF_KIND_TAG;
-        int32_t rc = vnodeFillTagValueFromChild(pVnode, pEntry, colName, txnId, r);
+        int32_t rc = vnodeFillTagValueFromEntry(pVnode, pEntry, colName, txnId, r);
         if (rc != 0) r->code = rc;
       } else {
         r->code = TSDB_CODE_STREAM_VTB_REF_COL_NOT_EXIST;
@@ -1069,7 +2436,7 @@ static int32_t vnodeFillResolveRspFromColRef(SVnode *pVnode, const SMetaEntry *p
     }
     // !hasRef
     if (kind == STREAM_VREF_KIND_TAG) {
-      if (pEntry->type != TSDB_VIRTUAL_CHILD_TABLE) {
+      if (pEntry->type != TSDB_VIRTUAL_CHILD_TABLE && pEntry->type != TSDB_VIRTUAL_NORMAL_TABLE) {
         r->code = TSDB_CODE_STREAM_VTB_REF_COL_NOT_EXIST;
         return 0;
       }
@@ -1078,7 +2445,7 @@ static int32_t vnodeFillResolveRspFromColRef(SVnode *pVnode, const SMetaEntry *p
       r->nextRef.refDbName[0]    = '\0';
       r->nextRef.refTableName[0] = '\0';
       r->nextRef.refColName[0]   = '\0';
-      int32_t rc = vnodeFillTagValueFromChild(pVnode, pEntry, colName, txnId, r);
+      int32_t rc = vnodeFillTagValueFromEntry(pVnode, pEntry, colName, txnId, r);
       if (rc != 0) r->code = rc;
       return 0;
     }
@@ -1094,6 +2461,7 @@ static int32_t vnodeFillResolveRspFromColRef(SVnode *pVnode, const SMetaEntry *p
 
   // Physical table
   if (kind == STREAM_VREF_KIND_COL) {
+    r->physicalUid    = pEntry->uid;
     r->terminated     = true;
     r->nextRef.kind   = STREAM_VREF_KIND_COL;
     r->nextRef.hasRef = true;
@@ -1103,14 +2471,16 @@ static int32_t vnodeFillResolveRspFromColRef(SVnode *pVnode, const SMetaEntry *p
     return 0;
   }
 
-  // TAG on physical table: only child table carries tag values
-  if (pEntry->type != TSDB_CHILD_TABLE) {
+  // TAG on a physical table: a child table carries the value in its tag blob, a
+  // normal table keeps its own table-level constant tags on the entry. Both are legal
+  // tag-ref sources (checkTagRef accepts them); any other type has no tags at all.
+  if (pEntry->type != TSDB_CHILD_TABLE && pEntry->type != TSDB_NORMAL_TABLE) {
     r->code = TSDB_CODE_STREAM_VTB_REF_COL_NOT_EXIST;
     return 0;
   }
   r->nextRef.kind   = STREAM_VREF_KIND_TAG;
   r->nextRef.hasRef = false;
-  int32_t rc = vnodeFillTagValueFromChild(pVnode, pEntry, colName, txnId, r);
+  int32_t rc = vnodeFillTagValueFromEntry(pVnode, pEntry, colName, txnId, r);
   if (rc != 0) r->code = rc;
   return 0;
 }
@@ -1118,6 +2488,13 @@ static int32_t vnodeFillResolveRspFromColRef(SVnode *pVnode, const SMetaEntry *p
 // Batch-resolve multiple columns within the same table. Opens meta once for the
 // table, then resolves each (colName, kind) pair against the same metadata.
 // Results are appended to pRspItems in the same order as pCols.
+static int32_t streamMapRefTableLookupError(int32_t code) {
+  if (code == TSDB_CODE_PAR_TABLE_NOT_EXIST || code == TSDB_CODE_TDB_TABLE_NOT_EXIST) {
+    return TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST;
+  }
+  return code;
+}
+
 static int32_t vnodeResolveTableGroup(SVnode *pVnode, const char *dbName, const char *tableName,
                                       SArray *pCols, int64_t txnId, SArray *pRspItems) {
   SMetaReader mr   = {0};
@@ -1128,12 +2505,15 @@ static int32_t vnodeResolveTableGroup(SVnode *pVnode, const char *dbName, const 
          tableName, nCols, txnId);
 
   metaReaderDoInit(&mr, pVnode->pMeta, META_READER_LOCK, txnId);
-  if (metaGetTableEntryByName(&mr, tableName) != 0) {
-    vDebug("vgId:%d %s ref table does not exist: %s", TD_VID(pVnode), __func__, tableName);
-    // Fill all columns with table-not-exist error
+  int32_t lookupRc = metaGetTableEntryByName(&mr, tableName);
+  if (lookupRc != 0) {
+    int32_t itemCode = streamMapRefTableLookupError(lookupRc);
+    vDebug("vgId:%d %s ref table lookup failed: %s code=0x%x", TD_VID(pVnode), __func__, tableName, lookupRc);
+    // Preserve real metadata read failures; only confirmed absence maps to the
+    // stream-level table-not-exist code used for physical-source loss.
     for (int32_t i = 0; i < nCols; ++i) {
       SVTableRefResolveRspItem r = {0};
-      r.code = TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST;
+      r.code = itemCode;
       if (taosArrayPush(pRspItems, &r) == NULL) { code = terrno; break; }
     }
     metaReaderClear(&mr);
@@ -1154,11 +2534,13 @@ static int32_t vnodeResolveTableGroup(SVnode *pVnode, const char *dbName, const 
   bool        stbReaderInited = false;
   if (isVtable && mr.me.type == TSDB_VIRTUAL_CHILD_TABLE) {
     metaReaderDoInit(&stbReader, pVnode->pMeta, META_READER_LOCK, txnId);
-    if (metaReaderGetTableEntryByUid(&stbReader, mr.me.ctbEntry.suid) != 0) {
-      // Parent stable not found: all columns fail
+    int32_t stbLookupRc = metaReaderGetTableEntryByUid(&stbReader, mr.me.ctbEntry.suid);
+    if (stbLookupRc != 0) {
+      int32_t itemCode = streamMapRefTableLookupError(stbLookupRc);
+      // Parent stable lookup failed: all columns fail
       for (int32_t i = 0; i < nCols; ++i) {
         SVTableRefResolveRspItem r = {0};
-        r.code = TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST;
+        r.code = itemCode;
         if (taosArrayPush(pRspItems, &r) == NULL) { code = terrno; break; }
       }
       metaReaderClear(&stbReader);
@@ -1211,9 +2593,10 @@ static int32_t vnodeResolveOneHop(SVnode *pVnode, const SVTableRefResolveItem *q
          q->refDbName, q->refTableName, q->refColName, txnId);
 
   metaReaderDoInit(&mr, pVnode->pMeta, META_READER_LOCK, txnId);
-  if (metaGetTableEntryByName(&mr, q->refTableName) != 0) {
-    vDebug("vgId:%d %s ref table does not exist: %s", TD_VID(pVnode), __func__, q->refTableName);
-    r->code = TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST;
+  int32_t lookupRc = metaGetTableEntryByName(&mr, q->refTableName);
+  if (lookupRc != 0) {
+    r->code = streamMapRefTableLookupError(lookupRc);
+    vDebug("vgId:%d %s ref table lookup failed: %s code=0x%x", TD_VID(pVnode), __func__, q->refTableName, lookupRc);
     metaReaderClear(&mr);
     return 0;
   }
@@ -1224,7 +2607,7 @@ static int32_t vnodeResolveOneHop(SVnode *pVnode, const SVTableRefResolveItem *q
 
   // Release mr's meta read lock before the nested LOCK readers opened by
   // vnodeFindVTableColRef (tmpStb) and vnodeFillResolveRspFromColRef
-  // (streamReadChildTagConstValueImpl): a nested rdlock deadlocks once a writer
+  // (streamReadTableTagConstValueImpl): a nested rdlock deadlocks once a writer
   // is queued on the meta rwlock. mr.me stays valid until metaReaderClear.
   metaReaderReleaseLock(&mr);
 
@@ -1382,7 +2765,13 @@ static SVTableResolveResult *streamGetOrCreateUidResult(SSHashObj *uid2Result, i
   return pRes;
 }
 
-static int32_t streamPushResolveWorkItem(SArray *workList, SResolveWorkItem *item) {
+static int32_t streamPushResolveWorkItem(SArray *workList, SResolveWorkItem *item, bool requireLocal) {
+  if (requireLocal && (item->refType || item->refSourceName[0])) {
+    stError("TIME_ALIGN requires a local reference for virtual table uid=%" PRId64 " cid=%d source=%s table=%s.%s.%s",
+            item->originVtbUid, item->originCid, item->refSourceName, item->refDbName, item->refTableName,
+            item->refColName);
+    return TSDB_CODE_STREAM_INVALID_TRIGGER;
+  }
   if (item->tagCondLen < 0 || item->tagCondLen > STREAM_EXT_SOURCE_IDENTITY_MAX_TAG_COND_LEN ||
       (item->tagCondLen > 0 && item->tagCondJson == NULL)) {
     return TSDB_CODE_INVALID_MSG;
@@ -1417,8 +2806,9 @@ static int32_t streamPushResolveWorkItem(SArray *workList, SResolveWorkItem *ite
 // child source from a supertable source). tagCids == NULL is treated as "no tag".
 // Returns 0 on success; non-zero means whole-uid skip (table missing / cid missing / OOM).
 static int32_t streamPushInitialWorkItemsForUid(SVnode *pVnode, int64_t uid, SArray *colCids, SArray *tagCids,
-                                                bool includeOwn, int64_t txnId, SArray *workList,
-                                                SSHashObj *uid2Result) {
+                                                bool includeOwn, bool requireLocal, bool keepGroupTableName,
+                                                int64_t txnId, SArray *workList, SSHashObj *uid2Result,
+                                                bool *rootMissing) {
   int32_t     code = 0;
   SMetaReader mr   = {0};
   metaReaderDoInit(&mr, pVnode->pMeta, META_READER_LOCK, txnId);
@@ -1429,7 +2819,9 @@ static int32_t streamPushInitialWorkItemsForUid(SVnode *pVnode, int64_t uid, SAr
   // (streamResolveVTableRefChain seed loop) sees rc==0 and simply continues;
   // downstream consumers that strictly require this uid (e.g. PSEUDO_COL
   // single-uid path) detect the missing entry and raise the error.
-  if (metaReaderGetTableEntryByUid(&mr, uid) != 0) {
+  int32_t lookup = metaReaderGetTableEntryByUid(&mr, uid);
+  if (lookup != 0) {
+    *rootMissing = lookup == TSDB_CODE_PAR_TABLE_NOT_EXIST || lookup == TSDB_CODE_TDB_TABLE_NOT_EXIST;
     stWarn("vgId:%d %s uid=%" PRId64 " META_NOT_FOUND -> H2 skip", TD_VID(pVnode), __func__, uid);
     goto _end;
   }
@@ -1440,7 +2832,7 @@ static int32_t streamPushInitialWorkItemsForUid(SVnode *pVnode, int64_t uid, SAr
   }
 
   // Release mr's meta read lock: the tag loop below opens a nested LOCK reader
-  // via streamReadChildTagConstValueByCid, and a nested rdlock deadlocks once a
+  // via streamReadTableTagConstValueByCid, and a nested rdlock deadlocks once a
   // writer is queued on the meta rwlock. mr.me stays valid until metaReaderClear.
   metaReaderReleaseLock(&mr);
 
@@ -1448,6 +2840,14 @@ static int32_t streamPushInitialWorkItemsForUid(SVnode *pVnode, int64_t uid, SAr
   if (pRes == NULL) {
     code = terrno;
     goto _end;
+  }
+
+  if (keepGroupTableName && pRes->groupTableName == NULL) {
+    pRes->groupTableName = taosStrdup(mr.me.name);
+    if (pRes->groupTableName == NULL) {
+      code = terrno;
+      goto _end;
+    }
   }
 
   // Only the root's visible columns contribute timestamps in all-column mode.
@@ -1488,7 +2888,7 @@ static int32_t streamPushInitialWorkItemsForUid(SVnode *pVnode, int64_t uid, SAr
       tstrncpy(w.refColName,   pRef->refColName,   TSDB_COL_NAME_LEN);
       w.tagCondLen  = pRef->tagCondLen;
       w.tagCondJson = pRef->tagCondJson;
-      code = streamPushResolveWorkItem(workList, &w);
+      code = streamPushResolveWorkItem(workList, &w, requireLocal);
       if (code != 0) goto _end;
     }
   } else {
@@ -1527,7 +2927,7 @@ static int32_t streamPushInitialWorkItemsForUid(SVnode *pVnode, int64_t uid, SAr
       tstrncpy(w.refColName,   pFound->refColName,   TSDB_COL_NAME_LEN);
       w.tagCondLen  = pFound->tagCondLen;
       w.tagCondJson = pFound->tagCondJson;
-      code = streamPushResolveWorkItem(workList, &w);
+      code = streamPushResolveWorkItem(workList, &w, requireLocal);
       if (code != 0) goto _end;
     }
   }
@@ -1545,10 +2945,12 @@ static int32_t streamPushInitialWorkItemsForUid(SVnode *pVnode, int64_t uid, SAr
     }
     // For a VCT, a tag cid that is absent from pTagRef[] (or present with
     // hasRef=0) means the value is stored locally on the child entry as a
-    // constant inherited from the parent vstable schemaTag. Both cases must
-    // go through the local constant-read path. Only non-VCT (i.e. VNT) tags
-    // truly do not exist and should skip the uid.
-    if (pFound == NULL && mr.me.type != TSDB_VIRTUAL_CHILD_TABLE) {
+    // constant inherited from the parent vstable schemaTag. A VNT keeps its
+    // table-level constant tags the same way (ntbEntry.schemaTag/pTags). Both go
+    // through the local constant-read path; a tag missing from a super-table root
+    // truly does not exist and skips the uid.
+    if (pFound == NULL && mr.me.type != TSDB_VIRTUAL_CHILD_TABLE &&
+        mr.me.type != TSDB_VIRTUAL_NORMAL_TABLE) {
       stWarn("vgId:%d %s uid=%" PRId64 " TAG cid=%d NOT_IN_TAGREF type=%d -> uid skip",
              TD_VID(pVnode), __func__, uid, cid, mr.me.type);
       code = TSDB_CODE_STREAM_VTB_REF_COL_NOT_EXIST;
@@ -1556,12 +2958,13 @@ static int32_t streamPushInitialWorkItemsForUid(SVnode *pVnode, int64_t uid, SAr
     }
 
     if (pFound == NULL || !pFound->hasRef) {
-      // Constant tag on a virtual child table: read locally, write terminal STagValue.
+      // Constant tag: read locally, write terminal STagValue.
       STagValue *tv = taosMemoryCalloc(1, sizeof(*tv));
       if (tv == NULL) { code = terrno; goto _end; }
       // Use cid: SColRef.colName is not persisted for vtable on disk
-      // (the field is "for tmq get json" only). Resolve tag by colId in stable schemaTag.
-      int32_t rc = streamReadChildTagConstValueByCid(pVnode, &mr.me, cid, txnId,
+      // (the field is "for tmq get json" only). Resolve the tag by colId in the
+      // parent stable's schemaTag, or in ntbEntry.schemaTag for a virtual normal table.
+      int32_t rc = streamReadTableTagConstValueByCid(pVnode, &mr.me, cid, txnId,
                                                     &tv->type, &tv->nLen, &tv->pData);
       if (rc != 0) {
         stWarn("vgId:%d %s uid=%" PRId64 " TAG cid=%d const-read err=0x%x -> uid skip",
@@ -1594,7 +2997,7 @@ static int32_t streamPushInitialWorkItemsForUid(SVnode *pVnode, int64_t uid, SAr
     tstrncpy(w.refColName,   pFound->refColName,   TSDB_COL_NAME_LEN);
     w.tagCondLen  = pFound->tagCondLen;
     w.tagCondJson = pFound->tagCondJson;
-    code = streamPushResolveWorkItem(workList, &w);
+    code = streamPushResolveWorkItem(workList, &w, requireLocal);
     if (code != 0) goto _end;
   }
 
@@ -2645,6 +4048,8 @@ void streamDbRouteMemoDestroy(SStreamDbRouteMemo *pMemo) {
   }
 }
 
+static void streamLogTimeAlignRefError(SVnode *vnode, const SResolveWorkItem *work, int64_t txnId, int32_t code);
+
 // Phase 2 of streamCallResolveBatched: route each dedup item to its target vg
 // (via the mnode cache or live lookup) and bucket the dedup-index into
 // vg2Idx[vgId]. Also records the SEpSet per vg in vg2Ep for the fan-out phase.
@@ -2658,9 +4063,9 @@ void streamDbRouteMemoDestroy(SStreamDbRouteMemo *pMemo) {
 //
 // pMemo is owned by the resolve call (not by this pass) so it survives uid
 // chunks: a whole resolve pays at most one GET_DB_INFO per distinct db.
-static int32_t streamBatchRouteToVgs(SVnode *pVnode, SStreamVTableInfoCache *pCache,
-                                     SArray *dedupItems, SHashObj *vg2Idx, SHashObj *vg2Ep,
-                                     SStreamDbRouteMemo *pMemo) {
+static int32_t streamBatchRouteToVgs(SVnode *pVnode, SStreamVTableInfoCache *pCache, SArray *dedupItems,
+                                     SHashObj *vg2Idx, SHashObj *vg2Ep, SStreamDbRouteMemo *pMemo, bool requireLocal,
+                                     int64_t txnId) {
   int32_t acctId = 0;
   if (sscanf(pVnode->config.dbname, "%d.", &acctId) != 1) return TSDB_CODE_INVALID_PARA;
 
@@ -2682,6 +4087,9 @@ static int32_t streamBatchRouteToVgs(SVnode *pVnode, SStreamVTableInfoCache *pCa
     if (pRsp == NULL) {
       code = streamGetOrFetchDbVgInfo(pVnode, pCache, dbFName, &pRsp);
       if (code != 0) {
+        if (requireLocal && code == TSDB_CODE_MND_DB_NOT_EXIST) {
+          streamLogTimeAlignRefError(pVnode, w, txnId, code);
+        }
         stError("vgId:%d %s uid=%" PRId64 " getDbVgInfo db=%s rc=0x%x -> propagate",
                 TD_VID(pVnode), __func__, w->originVtbUid, dbFName, code);
         goto _end;
@@ -2929,23 +4337,27 @@ _exit:
     }
   }
 
-  // Phase 3c: on success scatter rsp from each handle; on error skip the
-  // scatter (results are not consumable) and just destroy handles owned
-  // by the driver. NULL slots (abandoned on timeout) are owned by cbs.
+  // Phase 3c: preserve the first error, but still scatter every callback that
+  // completed successfully and is still owned by this thread. A sibling RPC
+  // error or timeout must not hide a new physical UID returned by another
+  // remote vgroup. NULL slots (abandoned on timeout) are owned by cbs.
   if (rpcHandles != NULL) {
     int32_t nHandles = (int32_t)taosArrayGetSize(rpcHandles);
     for (int32_t i = 0; i < nHandles; ++i) {
       SStreamVgRpcHandle **pSlot = (SStreamVgRpcHandle **)taosArrayGet(rpcHandles, i);
       SStreamVgRpcHandle  *h     = *pSlot;
       if (h == NULL) continue;
-      if (code == 0) {
+      if (atomic_load_8(&h->state) == VG_HANDLE_CB_DONE) {
         int32_t rc = streamScatterOneVgResolve(pVnode, h, dedupRspItems);
         stTrace("vgId:%d %s remote-vg done: targetVgId=%d items=%d rc=0x%x", TD_VID(pVnode),
                 __func__, h->vgId, (int32_t)taosArrayGetSize(h->indexList), rc);
-        if (rc != 0) {
+        if (rc != 0 && code == 0) {
           code = rc;
           stError("vgId:%d %s scatter failed: targetVgId=%d code=0x%x",
                   TD_VID(pVnode), __func__, h->vgId, code);
+        } else if (rc != 0) {
+          stWarn("vgId:%d %s scatter failed after first error: targetVgId=%d code=0x%x first=0x%x",
+                 TD_VID(pVnode), __func__, h->vgId, rc, code);
         }
       }
       streamDestroyVgRpcHandle(&h);
@@ -3021,9 +4433,9 @@ static int32_t streamBatchScatterAndPublish(SStreamVTableInfoCache *pCache, SArr
 // (streamBatchTryCacheAndDedup / streamBatchRouteToVgs / streamBatchFanoutDrain
 // / streamBatchScatterAndPublish) so the per-phase invariants are easier to
 // read and modify in isolation.
-static int32_t streamCallResolveBatched(SVnode *pVnode, SStreamVTableInfoCache *pCache,
-                                        int64_t ver, SArray *batch, int64_t txnId,
-                                        SArray *outRspItems, SStreamDbRouteMemo *pMemo) {
+static int32_t streamCallResolveBatched(SVnode *pVnode, SStreamVTableInfoCache *pCache, int64_t ver, SArray *batch,
+                                        int64_t txnId, SArray *outRspItems, SStreamDbRouteMemo *pMemo,
+                                        bool requireLocal, SStreamVTableResolveFailureSet **ppFailures) {
   int32_t   code     = 0;
   SHashObj *vg2Idx   = NULL;  // key: int32_t vgId, value: SArray<int32_t>* (positions in dedupItems)
   SHashObj *vg2Ep    = NULL;  // key: int32_t vgId, value: SEpSet
@@ -3031,6 +4443,7 @@ static int32_t streamCallResolveBatched(SVnode *pVnode, SStreamVTableInfoCache *
   SArray   *dedupItems    = NULL;  // SArray<SResolveWorkItem> unique items to send
   SArray   *dedupRspItems = NULL;  // SArray<SVTableRefResolveRspItem> responses for dedup items
   int32_t  *origToDedupIdx = NULL;  // batch index -> dedupItems index, or -1 if served from cache
+  bool      phase1Done = false;
 
   int32_t n = (int32_t)taosArrayGetSize(batch);
   stDebug("vgId:%d %s enter: ver=%" PRId64 " txnId:%" PRId64 " batch=%d", TD_VID(pVnode), __func__, ver,
@@ -3052,6 +4465,7 @@ static int32_t streamCallResolveBatched(SVnode *pVnode, SStreamVTableInfoCache *
   code = streamBatchTryCacheAndDedup(pCache, batch, outRspItems, dedupMap, dedupItems,
                                      origToDedupIdx, &cacheHits);
   if (code != 0) goto _end;
+  phase1Done = true;
 
   int32_t dedupN = (int32_t)taosArrayGetSize(dedupItems);
   stDebug("vgId:%d %s dedup: batch=%d cacheHits=%d dedupItems=%d",
@@ -3062,7 +4476,7 @@ static int32_t streamCallResolveBatched(SVnode *pVnode, SStreamVTableInfoCache *
   vg2Idx = taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT), false, HASH_NO_LOCK);
   vg2Ep  = taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT), false, HASH_NO_LOCK);
   if (vg2Idx == NULL || vg2Ep == NULL) { code = terrno; goto _end; }
-  code = streamBatchRouteToVgs(pVnode, pCache, dedupItems, vg2Idx, vg2Ep, pMemo);
+  code = streamBatchRouteToVgs(pVnode, pCache, dedupItems, vg2Idx, vg2Ep, pMemo, requireLocal, txnId);
   if (code != 0) goto _end;
 
   // ---- Phase 3: fan-out + drain ----
@@ -3085,6 +4499,14 @@ static int32_t streamCallResolveBatched(SVnode *pVnode, SStreamVTableInfoCache *
   }
 
 _end:
+  if (code != TSDB_CODE_SUCCESS && phase1Done) {
+    int32_t recordCode = streamRecordCompletedBatchResults(ppFailures, batch, outRspItems, dedupRspItems,
+                                                           origToDedupIdx, n);
+    if (recordCode != TSDB_CODE_SUCCESS) {
+      stError("vgId:%d %s record completed results failed: rc=0x%x, keep first error:0x%x",
+              TD_VID(pVnode), __func__, recordCode, code);
+    }
+  }
   stDebug("vgId:%d %s exit: code=0x%x", TD_VID(pVnode), __func__, code);
   taosMemoryFreeClear(origToDedupIdx);
   if (vg2Idx != NULL) {
@@ -3127,37 +4549,46 @@ _end:
 //                          this function returns INVALID_PARA.
 // Output: *ppUid2Result is a fresh SSHashObj<uid -> SVTableResolveResult*>;
 // caller owns it and must use streamVTableResolveResultDestroy + tSimpleHashCleanup.
-// Full-uid branch helper: pull live (non-deleted) uids from the reader's table
-// list into a newly-allocated SArray<int64_t>. The caller owns both *ppFullUids
-// and *ppTableListArray and must free them. On failure both outputs are NULL.
-static int32_t streamCollectActiveVtableUids(SStreamTriggerReaderInfo *pReaderInfo,
-                                             SArray **ppTableListArray, SArray **ppFullUids) {
-  *ppTableListArray = NULL;
-  *ppFullUids       = NULL;
-  if (pReaderInfo == NULL) return TSDB_CODE_INVALID_PARA;
-
-  SArray *pTableListArray = qStreamGetTableArrayList(pReaderInfo);
-  if (pTableListArray == NULL) return terrno;
-
-  int32_t nAll     = (int32_t)taosArrayGetSize(pTableListArray);
-  SArray *fullUids = taosArrayInit(nAll, sizeof(int64_t));
-  if (fullUids == NULL) {
-    taosArrayDestroyP(pTableListArray, taosMemFree);
-    return terrno;
-  }
-  for (int32_t i = 0; i < nAll; ++i) {
-    SStreamTableKeyInfo *pKey = taosArrayGetP(pTableListArray, i);
-    if (pKey == NULL || pKey->markedDeleted) continue;
-    if (taosArrayPush(fullUids, &pKey->uid) == NULL) {
-      taosArrayDestroy(fullUids);
-      taosArrayDestroyP(pTableListArray, taosMemFree);
-      return terrno;
+// Only needed after a dependency fails. Resolve its virtual name locally so a multi-hop
+// failure identifies both the column in the stream and the missing table at the failing hop.
+static void streamLogTimeAlignRefError(SVnode *vnode, const SResolveWorkItem *work, int64_t txnId, int32_t code) {
+  SMetaReader reader = {0};
+  char        table[TSDB_TABLE_NAME_LEN] = "?";
+  char        column[TSDB_COL_NAME_LEN] = "?";
+  bool        tag = work->kind == STREAM_VREF_KIND_TAG;
+  metaReaderDoInit(&reader, vnode->pMeta, META_READER_LOCK, txnId);
+  if (metaReaderGetTableEntryByUid(&reader, work->originVtbUid) == 0) {
+    SMetaEntry *entry = &reader.me;
+    if (entry->name) tstrncpy(table, entry->name, sizeof(table));
+    const SSchemaWrapper *schema = NULL;
+    if (entry->type == TSDB_VIRTUAL_NORMAL_TABLE) {
+      schema = tag ? &entry->ntbEntry.schemaTag : &entry->ntbEntry.schemaRow;
+    } else if (entry->type == TSDB_VIRTUAL_CHILD_TABLE) {
+      const SSchema *own = tag ? entry->own.pOwnTagSchemas : entry->own.pOwnColSchemas;
+      int32_t        nOwn = tag ? entry->own.nOwnTags : entry->own.nOwnCols;
+      for (int32_t i = 0; i < nOwn; ++i) {
+        if (own[i].colId == work->originCid) {
+          tstrncpy(column, own[i].name, sizeof(column));
+          break;
+        }
+      }
+      tb_uid_t suid = entry->ctbEntry.suid;
+      tDecoderClear(&reader.coder);
+      if (metaReaderGetTableEntryByUid(&reader, suid) == 0 && reader.me.type == TSDB_SUPER_TABLE) {
+        schema = tag ? &reader.me.stbEntry.schemaTag : &reader.me.stbEntry.schemaRow;
+      }
+    }
+    for (int32_t i = 0; schema && i < schema->nCols; ++i) {
+      if (schema->pSchema[i].colId == work->originCid) {
+        tstrncpy(column, schema->pSchema[i].name, sizeof(column));
+        break;
+      }
     }
   }
-  taosArrayRemoveDuplicate(fullUids, compareInt64Val, NULL);
-  *ppTableListArray = pTableListArray;
-  *ppFullUids       = fullUids;
-  return 0;
+  metaReaderClear(&reader);
+  stError("vgId:%d TIME_ALIGN virtual table %s uid=%" PRId64 " column=%s cid=%d source=%s.%s.%s: %s", TD_VID(vnode),
+          table, work->originVtbUid, column, work->originCid, work->refDbName, work->refTableName, work->refColName,
+          tstrerror(code));
 }
 
 // Consume one hop's rspItems[]: for each (workItem, rspItem) pair, either
@@ -3165,21 +4596,75 @@ static int32_t streamCollectActiveVtableUids(SStreamTriggerReaderInfo *pReaderIn
 // uid2Result (colMap or tagMap), or push the follow-up work item into
 // nextWorkList. This helper takes ownership of every rspItem.tagData (frees
 // it on every path) so the caller only has to manage the array itself.
-static int32_t streamConsumeOneHopResults(SVnode *pVnode, int32_t hop, SArray *workList,
-                                          SArray *rspItems, SSHashObj *uid2Result,
-                                          SArray *nextWorkList) {
+static int32_t streamConsumeOneHopResults(SVnode *pVnode, int32_t hop, SArray *workList, SArray *rspItems,
+                                          SSHashObj *uid2Result, SArray *nextWorkList,
+                                          SStreamVTableResolveFailureSet **ppFailures, int32_t *pFirstItemErr,
+                                          bool requireLocal, int64_t txnId) {
   int32_t bn = (int32_t)taosArrayGetSize(workList);
+  if (requireLocal) {
+    // Fail-fast still applies to the returned code, but scan the complete hop
+    // first so an earlier missing TAG cannot hide a later missing physical COL.
+    int32_t firstErr = TSDB_CODE_SUCCESS;
+    for (int32_t i = 0; i < bn; ++i) {
+      SResolveWorkItem         *w = taosArrayGet(workList, i);
+      SVTableRefResolveRspItem *r = taosArrayGet(rspItems, i);
+      if (r->code == 0) {
+        if (firstErr == TSDB_CODE_SUCCESS && r->nextRef.hasRef &&
+            (r->nextRef.refType || r->nextRef.refSourceName[0])) {
+          firstErr = TSDB_CODE_STREAM_INVALID_TRIGGER;
+          stError("vgId:%d TIME_ALIGN requires a local reference for virtual table uid=%" PRId64
+                  " cid=%d source=%s table=%s.%s.%s",
+                  TD_VID(pVnode), w->originVtbUid, w->originCid, r->nextRef.refSourceName, r->nextRef.refDbName,
+                  r->nextRef.refTableName, r->nextRef.refColName);
+        }
+        continue;
+      }
+      int32_t failRc = streamRecordResolveFailure(ppFailures, w, r->code);
+      if (failRc != TSDB_CODE_SUCCESS) return failRc;
+      if (firstErr == TSDB_CODE_SUCCESS) {
+        firstErr = r->code;
+        streamLogTimeAlignRefError(pVnode, w, txnId, r->code);
+      }
+    }
+    if (firstErr != TSDB_CODE_SUCCESS) {
+      for (int32_t i = 0; i < bn; ++i) {
+        SResolveWorkItem         *w = taosArrayGet(workList, i);
+        SVTableRefResolveRspItem *r = taosArrayGet(rspItems, i);
+        if (r->code != 0) continue;
+        int32_t recRc = streamRecordResolvedPhysical(ppFailures, w, r);
+        if (recRc != TSDB_CODE_SUCCESS) return recRc;
+      }
+      return firstErr;
+    }
+  }
+
   for (int32_t i = 0; i < bn; ++i) {
     SResolveWorkItem         *w = taosArrayGet(workList, i);
     SVTableRefResolveRspItem *r = taosArrayGet(rspItems, i);
 
     if (r->code != 0) {
+      int32_t failRc = streamRecordResolveFailure(ppFailures, w, r->code);
+      if (failRc != TSDB_CODE_SUCCESS) return failRc;
       // H2 v0.5: any per-item business error (mid-chain ref-table missing,
       // ref-col missing, tag changed, etc.) is propagated upward.
       stError("vgId:%d %s hop=%d uid=%" PRId64 " kind=%d cid=%d rspCode=0x%x -> propagate",
               TD_VID(pVnode), __func__, hop, w->originVtbUid, w->kind, w->originCid, r->code);
+      // The failing uid keeps no entry in uid2Result, so the caller only sees it as
+      // "unresolved". Carry the first item code out so the caller can report the real
+      // cause (e.g. REF_TABLE_NOT_EXIST) instead of a generic INVALID_MSG fallback.
+      if (pFirstItemErr != NULL && *pFirstItemErr == TSDB_CODE_SUCCESS) {
+        *pFirstItemErr = r->code;
+      }
       taosMemoryFreeClear(r->tagData);
       continue;
+    }
+
+    if (requireLocal && r->nextRef.hasRef && (r->nextRef.refType || r->nextRef.refSourceName[0])) {
+      stError("vgId:%d TIME_ALIGN requires a local reference for virtual table uid=%" PRId64
+              " cid=%d source=%s table=%s.%s.%s",
+              TD_VID(pVnode), w->originVtbUid, w->originCid, r->nextRef.refSourceName, r->nextRef.refDbName,
+              r->nextRef.refTableName, r->nextRef.refColName);
+      return TSDB_CODE_STREAM_INVALID_TRIGGER;
     }
 
     if (r->terminated) {
@@ -3189,6 +4674,7 @@ static int32_t streamConsumeOneHopResults(SVnode *pVnode, int32_t hop, SArray *w
       if (w->kind == STREAM_VREF_KIND_COL) {
         SColResolveItem *item = taosMemoryCalloc(1, sizeof(*item));
         if (item == NULL) { taosMemoryFreeClear(r->tagData); return terrno; }
+        item->physicalUid = r->physicalUid;
         item->hasRef = r->nextRef.hasRef;
         if (item->hasRef) {
           item->refType = r->nextRef.refType;
@@ -3237,6 +4723,7 @@ static int32_t streamConsumeOneHopResults(SVnode *pVnode, int32_t hop, SArray *w
       } else {
         STagValue *tv = taosMemoryCalloc(1, sizeof(*tv));
         if (tv == NULL) { taosMemoryFreeClear(r->tagData); return terrno; }
+        tv->fromRef = true;
         tv->type  = r->tagType;
         tv->nLen  = r->tagLen;
         tv->pData = r->tagData;
@@ -3388,7 +4875,17 @@ int32_t streamResolveVTableRefChain(SVnode *pVnode, SStreamVTableInfoCache *pCac
                                     SStreamTriggerReaderInfo *pReaderInfo, int64_t ver,
                                     SArray *vtbUids, SArray *virtColCids, SArray *virtTagCids,
                                     SSHashObj **ppUid2Result, int64_t txnId) {
+  return streamResolveVTableRefChainWithErr(pVnode, pCache, pReaderInfo, ver, vtbUids, virtColCids,
+                                            virtTagCids, ppUid2Result, NULL, txnId);
+}
+
+static int32_t streamResolveVTableRefs(SVnode *pVnode, SStreamVTableInfoCache *pCache,
+                                       SStreamTriggerReaderInfo *pReaderInfo, int64_t ver, SArray *vtbUids,
+                                       SArray *virtColCids, SArray *virtTagCids, SSHashObj **ppUid2Result,
+                                       int32_t *pItemErr, int64_t txnId, bool requireLocal, bool groupScan,
+                                       SSHashObj **missingCandidates, SStreamVTableResolveFailureSet **ppFailures) {
   int32_t    code         = 0;
+  int32_t    itemErr      = TSDB_CODE_SUCCESS;
   SArray    *workList     = NULL;
   SArray    *nextWorkList = NULL;
   SArray    *rspItems     = NULL;
@@ -3397,15 +4894,16 @@ int32_t streamResolveVTableRefChain(SVnode *pVnode, SStreamVTableInfoCache *pCac
   bool       resolveCacheInited = false;
 
   SArray    *fullUids     = NULL;
-  SArray    *pTableListArray = NULL;
 
   // db -> routing memo owned by this resolve call, not by one route pass: it
   // also spans uid chunks, so a resolve pays at most one GET_DB_INFO per db.
   SStreamDbRouteMemo routeMemo;
   streamDbRouteMemoInit(&routeMemo);
 
+  bool keepGroupTableName = requireLocal && pReaderInfo && streamHasPartitionTagExpr(pReaderInfo->partitionCols, true);
   if (pVnode == NULL || ppUid2Result == NULL) return TSDB_CODE_INVALID_PARA;
   *ppUid2Result = NULL;
+  if (ppFailures != NULL) *ppFailures = NULL;
 
   stDebug("vgId:%d %s enter: ver=%" PRId64 " vtbUids=%d virtCols=%d virtTags=%d", TD_VID(pVnode),
           __func__, ver, (int32_t)taosArrayGetSize(vtbUids),
@@ -3413,13 +4911,17 @@ int32_t streamResolveVTableRefChain(SVnode *pVnode, SStreamVTableInfoCache *pCac
 
   // Full-uid branch: pull live uids from the reader's table list.
   if (vtbUids == NULL || taosArrayGetSize(vtbUids) == 0) {
-    code = streamCollectActiveVtableUids(pReaderInfo, &pTableListArray, &fullUids);
+    code = streamCollectActiveVtableUids(pReaderInfo, groupScan, &fullUids);
     if (code != 0) goto _end;
     vtbUids = fullUids;
-    stDebug("vgId:%d %s full-uid branch: tableList=%d activeUids=%d", TD_VID(pVnode), __func__,
-            (int32_t)taosArrayGetSize(pTableListArray), (int32_t)taosArrayGetSize(fullUids));
+    stDebug("vgId:%d %s full-uid branch: activeUids=%d", TD_VID(pVnode), __func__, (int32_t)taosArrayGetSize(fullUids));
   }
 
+  SColumnNode *rollup = groupScan && requireLocal && pReaderInfo && pReaderInfo->isRollupReader
+                            ? (SColumnNode *)nodesListGetNode(pReaderInfo->pRollupTagCols, 0)
+                            : NULL;
+  SArray       noCols = {0};
+  SArray  pathTag = {.size = 1, .capacity = 1, .elemSize = sizeof(col_id_t), .pData = rollup ? &rollup->colId : NULL};
   int32_t nUid = (int32_t)taosArrayGetSize(vtbUids);
 
   uid2Result = tSimpleHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
@@ -3448,8 +4950,41 @@ int32_t streamResolveVTableRefChain(SVnode *pVnode, SStreamVTableInfoCache *pCac
 
       int64_t uid = *(int64_t *)taosArrayGet(vtbUids, uidIdx);
       bool    includeOwn = pReaderInfo == NULL || pReaderInfo->tableType != TSDB_SUPER_TABLE;
-      int32_t rc = streamPushInitialWorkItemsForUid(pVnode, uid, virtColCids, virtTagCids, includeOwn, txnId, workList,
-                                                    uid2Result);
+      bool    pathOnly = false;
+      uint64_t registrationGeneration = 0;
+      if (rollup) {
+        taosRLockLatch(&pReaderInfo->lock);
+        bool retired = !taosHashGet(pReaderInfo->tableList.rollupPaths, &uid, sizeof(uid));
+        pathOnly = !taosHashGet(pReaderInfo->tableList.uIdMap, &uid, sizeof(uid));
+        registrationGeneration = pReaderInfo->rollupRegistrationGeneration;
+        taosRUnLockLatch(&pReaderInfo->lock);
+        if (retired) {
+          ++uidIdx;
+          continue;
+        }
+      }
+      bool    rootMissing = false;
+      int32_t rc = streamPushInitialWorkItemsForUid(pVnode, uid, pathOnly ? &noCols : virtColCids,
+                                                    pathOnly ? &pathTag : virtTagCids, includeOwn, requireLocal,
+                                                    keepGroupTableName, txnId, workList, uid2Result, &rootMissing);
+      if (pathOnly && rootMissing && missingCandidates) {
+        if (!*missingCandidates)
+          *missingCandidates = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+        rc = *missingCandidates ? tSimpleHashPut(*missingCandidates, &uid, sizeof(uid), NULL, 0) : terrno;
+        if (!rc) {
+          // Retire the original path before the batch sends RPCs. Even a same-value WAL publication changes generation.
+          taosWLockLatch(&pReaderInfo->lock);
+          if (registrationGeneration == pReaderInfo->rollupRegistrationGeneration &&
+              !taosHashGet(pReaderInfo->tableList.uIdMap, &uid, sizeof(uid))) {
+            rc = qStreamRemoveRegisteredUid(pReaderInfo->tableList.rollupPaths, uid);
+          }
+          taosWUnLockLatch(&pReaderInfo->lock);
+        }
+      }
+      if (!rc && pathOnly) {
+        SVTableResolveResult **result = tSimpleHashGet(uid2Result, &uid, sizeof(uid));
+        if (result) (*result)->skipGroupMapping = true;
+      }
       if (rc != 0) {
         stError("vgId:%d %s seed uid=%" PRId64 " push rc=0x%x -> propagate (strict)",
                 TD_VID(pVnode), __func__, uid, rc);
@@ -3500,8 +5035,8 @@ int32_t streamResolveVTableRefChain(SVnode *pVnode, SStreamVTableInfoCache *pCac
       rspItems = taosArrayInit(cur, sizeof(SVTableRefResolveRspItem));
       if (rspItems == NULL) { code = terrno; goto _end; }
 
-      int32_t rc = streamCallResolveBatched(pVnode, pCache, ver, workList, txnId, rspItems,
-                                            &routeMemo);
+      int32_t rc = streamCallResolveBatched(pVnode, pCache, ver, workList, txnId, rspItems, &routeMemo, requireLocal,
+                                            ppFailures);
       if (rc != 0) {
         // H2 v0.5: any error (OOM, routing, RPC) propagates immediately.
         code = rc;
@@ -3511,7 +5046,8 @@ int32_t streamResolveVTableRefChain(SVnode *pVnode, SStreamVTableInfoCache *pCac
       nextWorkList = taosArrayInit(cur, sizeof(SResolveWorkItem));
       if (nextWorkList == NULL) { code = terrno; goto _end; }
 
-      code = streamConsumeOneHopResults(pVnode, hop, workList, rspItems, uid2Result, nextWorkList);
+      code = streamConsumeOneHopResults(pVnode, hop, workList, rspItems, uid2Result, nextWorkList, ppFailures,
+                                        &itemErr, requireLocal, txnId);
       if (code != 0) goto _end;
 
       SVTableRefResolveRsp completedRsp = {.items = rspItems};
@@ -3545,15 +5081,24 @@ int32_t streamResolveVTableRefChain(SVnode *pVnode, SStreamVTableInfoCache *pCac
   // Final dump: per-uid colMap/tagMap contents.
   streamLogFinalResolveResult(pVnode, uid2Result);
 
+  // Item-level failures leave their uids without a result entry. Hand the first one
+  // to the caller so it reports the real cause instead of TSDB_CODE_INVALID_MSG.
+  if (pItemErr != NULL) *pItemErr = itemErr;
+
   *ppUid2Result = uid2Result;
   uid2Result    = NULL;
 
 _end:
+  if (code != TSDB_CODE_SUCCESS && pReaderInfo != NULL && pReaderInfo->vtbCache != NULL && uid2Result != NULL) {
+    int32_t redeploy = streamCacheCheckPhysicalRedeploy(
+        pReaderInfo, virtColCids, uid2Result, ppFailures != NULL ? *ppFailures : NULL,
+        missingCandidates != NULL ? *missingCandidates : NULL);
+    if (redeploy != TSDB_CODE_SUCCESS) code = redeploy;
+  }
   stDebug("vgId:%d %s exit: code=0x%x outUidCnt=%d", TD_VID(pVnode), __func__, code,
           uid2Result ? tSimpleHashGetSize(uid2Result) :
           (*ppUid2Result ? tSimpleHashGetSize(*ppUid2Result) : 0));
   if (fullUids        != NULL) taosArrayDestroy(fullUids);
-  if (pTableListArray != NULL) taosArrayDestroyP(pTableListArray, taosMemFree);
   if (workList     != NULL) streamDestroyResolveWorkList(workList);
   if (nextWorkList != NULL) streamDestroyResolveWorkList(nextWorkList);
   if (rspItems     != NULL) {
@@ -3570,6 +5115,32 @@ _end:
   streamDbRouteMemoDestroy(&routeMemo);
 
   return code;
+}
+
+int32_t streamResolveVTableGroupRefs(SVnode *vnode, SStreamTriggerReaderInfo *reader, int64_t ver, SArray *uids,
+                                     SArray *cols, SArray *tags, SSHashObj **results) {
+  SStreamVTableResolveFailureSet *failures = NULL;
+  int32_t    code = streamResolveVTableRefs(vnode, reader->vtbCache, reader, ver, uids, cols, tags, results, NULL, 0,
+                                            reader->requireLocalVtableRefs, true, NULL, &failures);
+  if (code == TSDB_CODE_SUCCESS) {
+    code = streamRestoreUnresolvedBindings(reader->vtbCache, *results, failures);
+  }
+  if (code == TSDB_CODE_SUCCESS || failures != NULL || code == TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST ||
+      code == TSDB_CODE_STREAM_VTB_REF_COL_NOT_EXIST) {
+    int32_t redeploy =
+        streamCacheCheckPhysicalRedeploy(reader, cols, code == TSDB_CODE_SUCCESS ? *results : NULL, failures, NULL);
+    if (redeploy != TSDB_CODE_SUCCESS) code = redeploy;
+  }
+  streamDestroyResolveFailureSet(failures);
+  return code;
+}
+
+int32_t streamResolveVTableRefChainWithErr(SVnode *pVnode, SStreamVTableInfoCache *pCache,
+                                           SStreamTriggerReaderInfo *pReaderInfo, int64_t ver, SArray *vtbUids,
+                                           SArray *virtColCids, SArray *virtTagCids, SSHashObj **ppUid2Result,
+                                           int32_t *pItemErr, int64_t txnId) {
+  return streamResolveVTableRefs(pVnode, pCache, pReaderInfo, ver, vtbUids, virtColCids, virtTagCids, ppUid2Result,
+                                 pItemErr, txnId, pReaderInfo && pReaderInfo->requireLocalVtableRefs, false, NULL, NULL);
 }
 
 // ============================================================================
@@ -3639,10 +5210,9 @@ bool vnodeIsVirtualSuperTable(void *pVnode, int64_t suid, int64_t txnId) {
 // few TAGs must not pay for unrelated ones. The STag rebuild preserves every
 // existing literal outside pTagCids, including virtual-child owned tags.
 // ============================================================================
-int32_t vnodeResolveVTableTagChain(void *pVnode, int64_t suid, SArray *pUidTagList, const SArray *pTagCids,
-                                   int64_t txnId) {
-  // Normal tables have no parent stable and no inherited TAG references.
-  if (pVnode == NULL || pUidTagList == NULL || suid == 0) return 0;
+static int32_t vnodeResolveVTableTags(void *pVnode, int64_t suid, SArray *pUidTagList, const SArray *pTagCids,
+                                      int64_t txnId, bool requireLocal) {
+  if (pVnode == NULL || pUidTagList == NULL) return 0;
 
   int32_t      code         = 0;
   SVnode      *pVn          = (SVnode *)pVnode;
@@ -3660,42 +5230,44 @@ int32_t vnodeResolveVTableTagChain(void *pVnode, int64_t suid, SArray *pUidTagLi
   SArray      *literalVals = NULL;
   SSHashObj   *uid2Result = NULL;
   int32_t      nTagCols     = 0;
+  int32_t      itemErrCode  = TSDB_CODE_SUCCESS;
   int32_t nUids = (int32_t)taosArrayGetSize(pUidTagList);
   if (nUids == 0) return 0;
 
-  // 1) confirm suid refers to a virtual super table; otherwise no-op.
-  //    txnId is the caller's batch metadata transaction: a virtual child created in
-  //    the same transaction is only visible through a reader carrying it.
+  int64_t schemaUid = suid;
+  if (suid == 0) {
+    if (!requireLocal || (pTagCids != NULL && taosArrayGetSize(pTagCids) == 0)) return 0;
+    // A TIME_ALIGN scan of a virtual normal table has a single candidate with its own tag schema.
+    schemaUid = ((STUidTagInfo *)taosArrayGet(pUidTagList, 0))->uid;
+  }
+
   metaReaderDoInit(&mr, pVn->pMeta, META_READER_LOCK, txnId);
   readerInited = true;
-  code = metaReaderGetTableEntryByUid(&mr, suid);
+  code = metaReaderGetTableEntryByUid(&mr, schemaUid);
   if (code != 0) {
-    stError("vgId:%d %s metaReader failed suid=%" PRId64 " code:0x%x", TD_VID(pVn), __func__, suid, code);
+    stError("vgId:%d %s metaReader failed uid=%" PRId64 " code:0x%x", TD_VID(pVn), __func__, schemaUid, code);
     goto _end;
   }
-  if (mr.me.type != TSDB_SUPER_TABLE || !TABLE_IS_VIRTUAL(mr.me.flags)) {
+  const SSchemaWrapper *schema = NULL;
+  if (requireLocal && mr.me.type == TSDB_VIRTUAL_NORMAL_TABLE) {
+    schema = &mr.me.ntbEntry.schemaTag;
+  } else if (mr.me.type == TSDB_SUPER_TABLE && TABLE_IS_VIRTUAL(mr.me.flags)) {
+    schema = &mr.me.stbEntry.schemaTag;
+  } else {
     stDebug("vgId:%d %s skip suid=%" PRId64 " type=%d flags=0x%x", TD_VID(pVn), __func__,
             suid, (int32_t)mr.me.type, (uint32_t)mr.me.flags);
     goto _end;
   }
-  SSchema *pTagSchema = mr.me.stbEntry.schemaTag.pSchema;
-  nTagCols = mr.me.stbEntry.schemaTag.nCols;
+  const SSchema *pTagSchema = schema->pSchema;
+  nTagCols = schema->nCols;
   if (pTagSchema == NULL || nTagCols <= 0) {
     goto _end;
   }
 
-  // JSON container tags are keyed by their inner JSON key, not by cid: tTagGet switches
-  // to tTagValJsonCmprFn for such an STag and would read the cid union member as a pKey
-  // pointer. The chain resolver reads and rebuilds literal tags by cid, so a stable that
-  // carries a JSON TAG must not go through it at all -- refuse the whole resolve and keep
-  // the children's original STag untouched.
-  for (int32_t i = 0; i < nTagCols; ++i) {
-    if (pTagSchema[i].type == TSDB_DATA_TYPE_JSON) {
-      stDebug("vgId:%d %s suid=%" PRId64 " has JSON TAG cid=%d, skip chain resolve", TD_VID(pVn), __func__,
-              suid, (int32_t)pTagSchema[i].colId);
-      goto _end;
-    }
-  }
+  // JSON is always the sole tag. Batch callers keep the JSON blob from their metadata snapshot.
+  bool jsonTag = pTagSchema[0].type == TSDB_DATA_TYPE_JSON;
+  if (jsonTag && !requireLocal) goto _end;
+  col_id_t jsonCid = pTagSchema[0].colId;
 
   stTrace("vgId:%d %s suid=%" PRId64 " nUids=%d nTagCols=%d", TD_VID(pVn), __func__,
           suid, nUids, nTagCols);
@@ -3764,7 +5336,8 @@ int32_t vnodeResolveVTableTagChain(void *pVnode, int64_t suid, SArray *pUidTagLi
     code = terrno;
     goto _end;
   }
-  code = streamResolveVTableRefChain(pVn, NULL, NULL, -1, uids, noColCids, cidsToResolve, &uid2Result, txnId);
+  code = streamResolveVTableRefs(pVn, NULL, NULL, -1, uids, noColCids, cidsToResolve, &uid2Result, &itemErrCode, txnId,
+                                 requireLocal, false, NULL, NULL);
   if (code != 0 || uid2Result == NULL) {
     if (code == 0) code = TSDB_CODE_INVALID_MSG;
     stError("vgId:%d %s chain resolve rc=0x%x uid2Result=%p", TD_VID(pVn), __func__,
@@ -3807,12 +5380,35 @@ int32_t vnodeResolveVTableTagChain(void *pVnode, int64_t suid, SArray *pUidTagLi
       // A whole batch of failed refs would otherwise flood the error log; only the
       // first uid carries the error, the rest stay at debug level.
       if (code == 0) {
-        code = TSDB_CODE_INVALID_MSG;
+        // Report the code the chain resolver recorded for the failing item. The reader
+        // and trigger only fail fast on the specific vtable ref codes (REF_TABLE_NOT_EXIST
+        // / REF_COL_NOT_EXIST / TAG_CHANGED / TOO_DEEP); a generic INVALID_MSG hides the
+        // cause and turns into a reader retry whose TASK_NOT_EXIST overwrites it.
+        code = (itemErrCode != TSDB_CODE_SUCCESS) ? itemErrCode : TSDB_CODE_INVALID_MSG;
         stError("vgId:%d %s unresolved tag uid=%" PRId64 " cid=%d -> skip uid, code:0x%x", TD_VID(pVn),
                 __func__, uid, (int32_t)unresolvedCid, code);
       } else {
         stDebug("vgId:%d %s unresolved tag uid=%" PRId64 " cid=%d -> skip uid", TD_VID(pVn), __func__, uid,
                 (int32_t)unresolvedCid);
+      }
+      continue;
+    }
+    if (jsonTag) {
+      STagValue **value = tSimpleHashGet(pRes->tagMap, &jsonCid, sizeof(jsonCid));
+      if (value && (*value)->fromRef) {
+        STagValue *tag = *value;
+        if (tag->type != TSDB_DATA_TYPE_JSON) {
+          code = TSDB_CODE_STREAM_VTB_TAG_CHANGED;
+          goto _end;
+        }
+        if (tag->pData && (tTagValidate(tag->pData, tag->nLen) != 0 || !tTagIsJson(tag->pData))) {
+          code = TSDB_CODE_INVALID_MSG;
+          goto _end;
+        }
+        // Keep the caller's versioned blob for literals. A reference owns its resolved container.
+        taosMemoryFree(p->pTagVal);
+        p->pTagVal = tag->pData;
+        tag->pData = NULL;
       }
       continue;
     }
@@ -3888,6 +5484,17 @@ int32_t vnodeResolveVTableTagChain(void *pVnode, int64_t suid, SArray *pUidTagLi
             TD_VID(pVn), __func__, uid, (int32_t)taosArrayGetSize(tagVals));
   }
 
+  // The specific item failure outranks the generic "some uid has no resolve result"
+  // fallback and is never swallowed: when the loop above recorded only INVALID_MSG (or
+  // nothing at all, e.g. a broken ref the request did not zoom in on for that uid), the
+  // real cause has to be reported so the reader/trigger keeps its fail-fast path.
+  if (itemErrCode != TSDB_CODE_SUCCESS &&
+      (code == TSDB_CODE_SUCCESS || code == TSDB_CODE_INVALID_MSG)) {
+    stError("vgId:%d %s chain resolve item failed suid=%" PRId64 " code:0x%x, replaced:0x%x", TD_VID(pVn),
+            __func__, suid, itemErrCode, code);
+    code = itemErrCode;
+  }
+
 _end:
   if (readerInited) metaReaderClear(&mr);
   if (uids      != NULL) taosArrayDestroy(uids);
@@ -3898,4 +5505,14 @@ _end:
   if (literalVals != NULL) taosArrayDestroy(literalVals);
   tSimpleHashCleanup(uid2Result);
   return code;
+}
+
+int32_t vnodeResolveVTableTagChain(void *pVnode, int64_t suid, SArray *pUidTagList, const SArray *pTagCids,
+                                   int64_t txnId) {
+  return vnodeResolveVTableTags(pVnode, suid, pUidTagList, pTagCids, txnId, false);
+}
+
+int32_t vnodeResolveLocalVTableTagChain(void *pVnode, int64_t suid, SArray *pUidTagList, const SArray *pTagCids,
+                                        int64_t txnId) {
+  return vnodeResolveVTableTags(pVnode, suid, pUidTagList, pTagCids, txnId, true);
 }

@@ -1,0 +1,27 @@
+Configure **Parsing → Extraction or splitting → Filtering → Mapping** in order. Check the preview at each step before continuing. Samples in input boxes define processing rules only; they are not published to the broker or written directly to the target database.
+
+### {props.sectionNumber}.{props.startNumber + 1} Obtain and parse samples {#obtain-and-parse-samples}
+
+1. Expand this page's **Payload Transformation** area. If the source already has authorized test messages, click **Retrieve from Server**. Alternatively, upload redacted samples or enter them directly where a **Message Body** input is available. File contents must match the selected parser. Do not upload a point model CSV as a JSON message.
+2. When using JSON on this page, select `json`. Input can be an object or an array of objects. Top-level array `null` elements are skipped; every other element must be an object, and scalars cause errors. When parsing all fields, `depth` controls recursive object flattening with underscore-joined names. Arrays inside objects remain field values, without flattening their nested objects. Check fields and row counts with actual messages; see [JSON depth and array boundaries](../03-data-ingestion/04-messages/03-mqtt.md#json-depth-and-arrays). Ordinary JSON parsing does not replace dedicated decoding for protocols such as Sparkplug B.
+3. Click the parsing preview icon and confirm output columns match the input. For this page's temperature exercise, expect `device`, `ts`, and `temperature`: a string device and numeric time and temperature. For array samples, also check expanded record counts, not just the first row.
+4. Where **Rule Blocks** are available, keep one block for a single message structure and leave matching expression `true`. For multiple structures, configure separate matching conditions and positive and negative samples. Do not let every block unconditionally process every message.
+
+### {props.sectionNumber}.{props.startNumber + 2} Extract, split, and filter as needed {#extract-split-and-filter-as-needed}
+
+The minimal temperature exercise does not need these two rule categories; leave them empty. When actual messages require them, add one at a time as below. Do not change existing business fields merely to fit an example.
+
+| Operation | Configuration example | Preview checks |
+| --- | --- | --- |
+| Split an existing field | If the input also has `message="zoneA-line1"`, select that column in **Extract or Split from Column**, with extractor `split`, separator `-`, and column count `2`. | Expect `message_0=zoneA` and `message_1=line1`. Test missing and extra segments separately. Do not add this rule if `message` is absent. |
+| Add or remove extraction rules | Use **Add Extraction/Split** to add; select and delete unneeded rules. | Repreview after additions and deletions. Confirm that downstream mappings no longer reference deleted output columns. |
+| Filter records | If only positive temperatures are needed, use `temperature > 0`. | Preview `23.5` and `-1` separately: retain the former and exclude the latter. Do not use this condition if negative temperatures are valid business data. |
+| Add or remove filtering rules | Add conditions in **Filter** and remove unneeded ones. | Filtering excludes entire records, not hidden fields. Cover retained and excluded samples for combined conditions as well. |
+
+### {props.sectionNumber}.{props.startNumber + 3} Map to the target and check results {#map-to-the-target-and-check-results}
+
+1. Confirm that this page's target database is selected in basic information, then select the prepared table under **Target Supertable**. If the list is empty, check the database, objects, and permissions first. Do not repeatedly create identically named tables.
+2. For this page's temperature exercise, select `temperatures` and child table template `t_{device}`. Map source `ts` in milliseconds to the target primary timestamp, `temperature` to a `DOUBLE` data column, and `device` to the device tag. Configure other messages using their actual fields and approved models, not these column names unchanged.
+3. The preview must generate `t_d001`, temperature `23.5`, tag `d001`, and a time matching this page's recorded millisecond value. For nulls, garbled text, or type errors, return to the corresponding stage and correct them. Do not hide problems with default zeros or the current time.
+4. With **Create Template** for dynamic table creation, also inspect expanded supertable names, column names, types, and child table names. Confirm that the task identity can perform approved table creation or column addition. Template variables do not authorize arbitrary production schema changes.
+5. Check advanced options and error policies before submitting. Return to the task list and confirm that the original task has started, then send actual test messages from the source and query the target with this page's SQL. A successful preview does not establish successful subscription or actual ingestion.

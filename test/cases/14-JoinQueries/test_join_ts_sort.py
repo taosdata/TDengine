@@ -1,4 +1,7 @@
 from new_test_framework.utils import tdLog, tdSql, etool, tdCom
+from taos import bind2
+from taos.cinterface import taos_stmt2_bind_param
+import pytest
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Database names used by this file
@@ -20,6 +23,7 @@ class TestJoinTsSort:
        (groups 1–9, from test_join_timetruncate_sort.py)
     3. Additional unique scenarios converted from merged_all.in tests
        (section M)
+    4. 九对时间精度的比较、普通 JOIN 与 ASOF JOIN 统一边界矩阵
     """
 
     # Snapshot plans embed firstDayOfWeek; pin it instead of inheriting the
@@ -29,6 +33,558 @@ class TestJoinTsSort:
 
     def setup_class(cls):
         tdLog.debug(f"start to execute {__file__}")
+
+    def _asof_precision_expected(self, probes, builds, probe_factor, build_factor, operation, limit, grouped=False):
+        expected = []
+        for probe_index, probe in enumerate(probes):
+            if probe is None and operation != "=":
+                continue
+            candidates = []
+            for build_index, build in enumerate(builds):
+                if probe is None or build is None:
+                    continue
+                if grouped and probe_index % 2 != build_index % 2:
+                    continue
+                comparison = (probe * probe_factor > build * build_factor) - (probe * probe_factor < build * build_factor)
+                matches = {"<": comparison < 0, "<=": comparison <= 0,
+                           "=": comparison == 0, ">=": comparison >= 0, ">": comparison > 0}
+                if matches[operation]:
+                    candidates.append(build)
+            candidates.sort(reverse=operation in (">", ">="))
+            expected.extend((probe_index, match) for match in candidates[:limit] or [None])
+        expected.sort(key=lambda row: (row[0], row[1] is not None, row[1] or 0))
+        return expected
+
+    def do_asof_precision_boundary_matrix(self):
+        maximum = (1 << 63) - 1
+        minimum = -(1 << 63)
+        values = {minimum, maximum, -1000001, -1000000, -1000, -1, 0, 1, 1000, 1000000, 1000001}
+        for factor in (1000, 1000000):
+            boundary = maximum // factor
+            for distance in (-1, 0, 1):
+                values.add(boundary + distance)
+                values.add(-boundary + distance)
+        values = sorted(values) + [0, minimum, maximum, None]
+        precisions = {"ms": 1000000, "us": 1000, "ns": 1}
+        for precision in precisions:
+            database = f"asof_boundary_{precision}"
+            tdSql.execute(f"drop database if exists {database}")
+            tdSql.execute(f"create database {database} precision '{precision}' vgroups 1 buffer 3")
+            tdSql.execute(f"create table {database}.t (ts timestamp, t timestamp, rid int, grp int)")
+            rows = " ".join(
+                f"('2026-01-01 00:00:00.{index:03d}', "
+                f"{'NULL' if value is None else chr(39) + str(value) + chr(39)}, {index}, {index % 2})"
+                for index, value in enumerate(values)
+            )
+            tdSql.execute(f"insert into {database}.t values {rows}")
+
+        for left_precision, left_factor in precisions.items():
+            for right_precision, right_factor in precisions.items():
+                left_table = f"asof_boundary_{left_precision}.t"
+                right_table = f"asof_boundary_{right_precision}.t"
+                for side in ("left", "right"):
+                    for operation in ("<", "<=", "=", ">=", ">"):
+                        for grouped in (False, True):
+                            for limit in (1, 3):
+                                expected = self._asof_precision_expected(values, values, left_factor, right_factor,
+                                                                         operation, limit, grouped)
+                                source = (f"{left_table} a left asof join {right_table} b" if side == "left"
+                                          else f"{right_table} b right asof join {left_table} a")
+                                condition = f"a.t {operation} b.t"
+                                if grouped:
+                                    condition += " and a.grp=b.grp"
+                                sql = (f"select a.rid, cast(b.t as bigint) from {source} on {condition} "
+                                       f"jlimit {limit} order by a.rid, cast(b.t as bigint)")
+                                tdSql.query(sql)
+                                assert list(tdSql.queryResult) == expected, (sql, tdSql.queryResult, expected)
+                                if not grouped and limit == 3:
+                                    reverse = {"<": ">", "<=": ">=", "=": "=", ">=": "<=", ">": "<"}
+                                    tdSql.query(sql.replace(condition, f"b.t {reverse[operation]} a.t"))
+                                    assert list(tdSql.queryResult) == expected, tdSql.sql
+                                    variants = [
+                                        (f"(select t, rid, grp from {left_table} order by t desc limit 10000)",
+                                         f"(select t, rid, grp from {right_table} order by t desc limit 10000)"),
+                                        (f"(select x.t, x.rid, x.grp from {left_table} x join {left_table} y on x.ts=y.ts)",
+                                         f"(select t, rid, grp from {right_table})"),
+                                    ]
+                                    for left_input, right_input in variants:
+                                        derived = (f"{left_input} a left asof join {right_input} b" if side == "left"
+                                                   else f"{right_input} b right asof join {left_input} a")
+                                        derived_sql = sql.replace(source, derived)
+                                        tdSql.query(derived_sql)
+                                        assert list(tdSql.queryResult) == expected, (derived_sql, tdSql.queryResult, expected)
+                                        if operation == ">=":
+                                            tdSql.query(derived_sql.replace(f" on {condition}", ""))
+                                            assert list(tdSql.queryResult) == expected, tdSql.sql
+                                    left_unit = {"ms": "1a", "us": "1u", "ns": "1b"}[left_precision]
+                                    right_unit = {"ms": "1a", "us": "1u", "ns": "1b"}[right_precision]
+                                    truncated = sql.replace(left_table + " a", f"(select timetruncate(t, {left_unit}) t, rid, grp from {left_table}) a")
+                                    truncated = truncated.replace(right_table + " b", f"(select timetruncate(t, {right_unit}) t, rid, grp from {right_table}) b")
+                                    tdSql.query(truncated)
+                                    assert list(tdSql.queryResult) == expected, (truncated, tdSql.queryResult, expected)
+                                    for constant in (minimum, maximum):
+                                        for constant_side in ("probe", "build"):
+                                            probe_values = [constant] * len(values) if constant_side == "probe" else values
+                                            build_values = [constant] * len(values) if constant_side == "build" else values
+                                            constant_expected = self._asof_precision_expected(probe_values, build_values,
+                                                                                              left_factor, right_factor, operation, limit)
+                                            table = left_table if constant_side == "probe" else right_table
+                                            alias = "a" if constant_side == "probe" else "b"
+                                            constant_sql = sql.replace(f"{table} {alias}",
+                                                                       f"(select cast({constant} as timestamp) t, rid, grp from {table}) {alias}")
+                                            tdSql.query(constant_sql)
+                                            assert list(tdSql.queryResult) == constant_expected, (constant_sql, tdSql.queryResult, constant_expected)
+
+    def do_asof_precision_block_matrix(self):
+        maximum = (1 << 63) - 1
+        minimum = -(1 << 63)
+        probes = [minimum, -1, 0, 1, maximum, None, 0, minimum, maximum]
+        builds = [minimum] * 4103 + [0] * 8201 + [maximum] * 4103 + [None]
+        primary_candidates = [1, 1000, 1000000, maximum // 1000000,
+                              maximum // 1000000 + 1, maximum // 1000,
+                              maximum // 1000 + 1]
+        primary_values = {}
+        precisions = {"ms": 1000000, "us": 1000, "ns": 1}
+        for precision, factor in precisions.items():
+            upper = {"ms": 30000000000000, "us": 30000000000000000, "ns": 9200000000000000000}[precision]
+            primary_values[precision] = sorted({value for value in primary_candidates if value <= upper}
+                                                | {1767225600000000000 // factor, upper})
+            database = f"asof_blocks_{precision}"
+            tdSql.execute(f"drop database if exists {database}")
+            tdSql.execute(f"create database {database} precision '{precision}' vgroups 1 buffer 3 keep 36500")
+            tdSql.execute(f"create table {database}.p (ts timestamp, rid int)")
+            tdSql.execute(f"insert into {database}.p values " + " ".join(
+                f"('{value}', {index})" for index, value in enumerate(primary_values[precision])))
+            with etool.data_write_log():
+                for table, values in (("probe", probes), ("build", builds)):
+                    tdSql.execute(f"create table {database}.{table} (ts timestamp, t timestamp, rid int)")
+                    for start in range(0, len(values), 500):
+                        rows = " ".join(
+                            f"({index + 1000}, {'NULL' if value is None else chr(39) + str(value) + chr(39)}, {index})"
+                            for index, value in enumerate(values[start:start + 500], start)
+                        )
+                        tdSql.execute(f"insert into {database}.{table} values {rows}")
+
+        for left_precision, left_factor in precisions.items():
+            for right_precision, right_factor in precisions.items():
+                for side in ("left", "right"):
+                    for operation in ("<", "<=", "=", ">=", ">"):
+                        for limit in (3, 1024):
+                            expected = self._asof_precision_expected(probes, builds, left_factor, right_factor,
+                                                                     operation, limit)
+                            left_input = f"asof_blocks_{left_precision}.probe"
+                            right_input = f"asof_blocks_{right_precision}.build"
+                            source = (f"{left_input} a left asof join {right_input} b" if side == "left"
+                                      else f"{right_input} b right asof join {left_input} a")
+                            sql = (f"select a.rid, cast(b.t as bigint) from {source} on a.t {operation} b.t "
+                                   f"jlimit {limit} order by a.rid, cast(b.t as bigint)")
+                            tdSql.query(sql)
+                            assert list(tdSql.queryResult) == expected, (sql, len(tdSql.queryResult), len(expected))
+                        expected = self._asof_precision_expected(primary_values[left_precision], primary_values[right_precision], left_factor,
+                                                                 right_factor, operation, 3)
+                        left_input = f"asof_blocks_{left_precision}.p"
+                        right_input = f"asof_blocks_{right_precision}.p"
+                        source = (f"{left_input} a left asof join {right_input} b" if side == "left"
+                                  else f"{right_input} b right asof join {left_input} a")
+                        sql = (f"select a.rid, cast(b.ts as bigint) from {source} on a.ts {operation} b.ts "
+                               "jlimit 3 order by a.rid, cast(b.ts as bigint)")
+                        tdSql.query(sql)
+                        assert list(tdSql.queryResult) == expected, (sql, tdSql.queryResult, expected)
+                        if operation == ">=":
+                            tdSql.query(sql.replace(f" on a.ts {operation} b.ts", ""))
+                            assert list(tdSql.queryResult) == expected, tdSql.sql
+
+    def do_cross_precision_boundary_matrix(self):
+        maximum = (1 << 63) - 1
+        minimum = -(1 << 63)
+        values = {None, minimum, maximum, -1000001, -1000000, -1000, -1, 0, 1, 1000, 1000000, 1000001}
+        for factor in (1000, 1000000):
+            boundary = maximum // factor
+            for distance in (-1, 0, 1):
+                values.add(boundary + distance)
+                values.add(-boundary + distance)
+        values = sorted(value for value in values if value is not None) + [None]
+        precisions = {"ms": 1000000, "us": 1000, "ns": 1}
+        for precision in precisions:
+            database = f"join_boundary_{precision}"
+            tdSql.execute(f"drop database if exists {database}")
+            tdSql.execute(f"create database {database} precision '{precision}' vgroups 1 buffer 3")
+            tdSql.execute(f"create table {database}.t (ts timestamp, t timestamp, rid int)")
+            rows = " ".join(
+                f"('2026-01-01 00:00:00.{index:03d}', "
+                f"{'NULL' if value is None else chr(39) + str(value) + chr(39)}, {index})"
+                for index, value in enumerate(values)
+            )
+            tdSql.execute(f"insert into {database}.t values {rows}")
+
+        for left_precision, left_factor in precisions.items():
+            for right_precision, right_factor in precisions.items():
+                left_table = f"join_boundary_{left_precision}.t"
+                right_table = f"join_boundary_{right_precision}.t"
+                tdLog.info(f"timestamp boundary matrix {left_precision}->{right_precision}")
+                tdSql.query(
+                    "select a.rid, b.rid, a.t=b.t, a.t<>b.t, a.t<b.t, a.t<=b.t, a.t>b.t, a.t>=b.t "
+                    f"from {left_table} a cross join {right_table} b order by a.rid, b.rid"
+                )
+                tdSql.checkRows(len(values) ** 2)
+                for left_index, left in enumerate(values):
+                    for right_index, right in enumerate(values):
+                        row = left_index * len(values) + right_index
+                        if left is None or right is None:
+                            expected = [None] * 6
+                        else:
+                            left_time = left * left_factor
+                            right_time = right * right_factor
+                            expected = [left_time == right_time, left_time != right_time,
+                                        left_time < right_time, left_time <= right_time,
+                                        left_time > right_time, left_time >= right_time]
+                        for column, result in enumerate(expected, 2):
+                            tdSql.checkData(row, column, result)
+
+                for operation in ("=", "<>", "<", "<=", ">", ">="):
+                    expected_count = 0
+                    for left in values:
+                        for right in values:
+                            if left is None or right is None:
+                                continue
+                            comparison = (left * left_factor > right * right_factor) - (left * left_factor < right * right_factor)
+                            expected_count += {"=": comparison == 0, "<>": comparison != 0,
+                                               "<": comparison < 0, "<=": comparison <= 0,
+                                               ">": comparison > 0, ">=": comparison >= 0}[operation]
+                    tdSql.query(f"select count(*) from {left_table} a cross join {right_table} b where a.t{operation}b.t")
+                    tdSql.checkData(0, 0, expected_count)
+
+                for predicate in ("", " where t is not null", " where rid<0"):
+                    right_values = [value for value in values if value is not None or not predicate]
+                    if "rid<0" in predicate:
+                        right_values = []
+                    for quantifier in ("any", "all"):
+                        operations = ("<", "<=", ">", ">=", "=", "<>")
+                        expressions = ", ".join(f"a.t {operation} {quantifier} (select t from {right_table}{predicate})"
+                                                for operation in operations)
+                        tdSql.query(f"select a.rid, {expressions} from {left_table} a order by a.rid")
+                        tdSql.checkRows(len(values))
+                        for row, left in enumerate(values):
+                            for column, operation in enumerate(operations, 1):
+                                comparisons = []
+                                for right in right_values:
+                                    if left is None or right is None:
+                                        comparisons.append(None)
+                                    else:
+                                        comparison = (left * left_factor > right * right_factor) - (left * left_factor < right * right_factor)
+                                        comparisons.append({"=": comparison == 0, "<>": comparison != 0,
+                                                            "<": comparison < 0, "<=": comparison <= 0,
+                                                            ">": comparison > 0, ">=": comparison >= 0}[operation])
+                                if quantifier == "any":
+                                    expected = True if True in comparisons else (None if None in comparisons else False)
+                                else:
+                                    expected = False if False in comparisons else (None if None in comparisons else True)
+                                tdSql.checkData(row, column, expected)
+
+                zero_index = values.index(0)
+                for selected in (minimum, maximum):
+                    selected_index = values.index(selected)
+                    for expression in (f"case when a.rid={selected_index} then b.t else a.t end",
+                                       f"case a.rid when {selected_index} then b.t else a.t end",
+                                       f"case when a.rid<0 then a.t when a.rid={selected_index} then b.t else a.t end"):
+                        tdSql.query(f"select cast({expression} as bigint) from {left_table} a cross join {right_table} b "
+                                    f"where a.rid={selected_index} and b.rid={zero_index}")
+                        tdSql.checkRows(1)
+                        tdSql.checkData(0, 0, 0)
+                tdSql.query(f"select a.rid, case a.t when b.t then 1 else 0 end from {left_table} a cross join {right_table} b "
+                            f"where b.rid={values.index(maximum)} order by a.rid")
+                for row, value in enumerate(values):
+                    tdSql.checkData(row, 1, int(value is not None and value * left_factor == maximum * right_factor))
+                for function, selected in (("greatest", minimum), ("least", maximum)):
+                    selected_index = values.index(selected)
+                    tdSql.query(f"select cast({function}(a.t,b.t) as bigint) from {left_table} a cross join {right_table} b "
+                                f"where a.rid={selected_index} and b.rid={zero_index}")
+                    tdSql.checkRows(1)
+                    tdSql.checkData(0, 0, 0)
+                for selected, function in ((minimum, "least"), (maximum, "greatest")):
+                    selected_index = values.index(selected)
+                    query = (f"select cast({function}(a.t,b.t) as bigint) from {left_table} a cross join {right_table} b "
+                             f"where a.rid={selected_index} and b.rid={zero_index}")
+                    expected = selected * left_factor // min(left_factor, right_factor)
+                    if expected < minimum or expected > maximum:
+                        tdSql.error(query, expectedErrno=0x0112)
+                    else:
+                        tdSql.query(query)
+                        tdSql.checkRows(1)
+                        tdSql.checkData(0, 0, expected)
+
+                maximum_index = values.index(maximum)
+                tdSql.execute(f"use join_boundary_{right_precision}")
+                for nullable in (False, True):
+                    literal_list = f"{maximum}, 0" + (", NULL" if nullable else "")
+                    tdSql.query(f"select a.rid, a.t in ({literal_list}), a.t not in ({literal_list}) from {left_table} a order by a.rid")
+                    for row, value in enumerate(values):
+                        matched = value in (0, maximum)
+                        expected = True if matched else (None if nullable or value is None else False)
+                        tdSql.checkData(row, 1, expected)
+                        tdSql.checkData(row, 2, None if expected is None else not expected)
+
+                for value in (None, minimum, -1000001, 1000001, maximum):
+                    value_index = values.index(value)
+                    expressions = ("case when a.rid>=0 then a.t else b.t end",
+                                   "case when b.rid<0 then b.t else a.t end",
+                                   "case a.rid when -1 then b.t else a.t end")
+                    for expression in expressions:
+                        query = (f"select cast({expression} as bigint) from {left_table} a cross join {right_table} b "
+                                 f"where a.rid={value_index} and b.rid={zero_index}")
+                        expected = None if value is None else value * left_factor // min(left_factor, right_factor)
+                        if expected is not None and not minimum <= expected <= maximum:
+                            tdSql.error(query, expectedErrno=0x0112)
+                        else:
+                            tdSql.query(query)
+                            tdSql.checkRows(1)
+                            tdSql.checkData(0, 0, expected)
+                    query = (f"select cast(t as bigint) from (select t from {left_table} where rid={value_index} "
+                             f"union all select t from {right_table} where rid={zero_index})")
+                    if expected is not None and not minimum <= expected <= maximum:
+                        tdSql.error(query, expectedErrno=0x0112)
+                    else:
+                        tdSql.query(query)
+                        assert sorted(tdSql.queryResult, key=repr) == sorted([(expected,), (0,)], key=repr)
+
+                expressions = ", ".join(f"a.t {operation} (select t from {right_table} where rid={maximum_index})"
+                                        for operation in ("=", "<>", "<", "<=", ">", ">="))
+                tdSql.query(f"select a.rid, {expressions} from {left_table} a order by a.rid")
+                tdSql.checkRows(len(values))
+                for row, left in enumerate(values):
+                    if left is None:
+                        expected = [None] * 6
+                    else:
+                        comparison = (left * left_factor > maximum * right_factor) - (left * left_factor < maximum * right_factor)
+                        expected = [comparison == 0, comparison != 0, comparison < 0,
+                                    comparison <= 0, comparison > 0, comparison >= 0]
+                    for column, result in enumerate(expected, 1):
+                        tdSql.checkData(row, column, result)
+
+                units = {"1w": 604800000000000, "1d": 86400000000000, "1h": 3600000000000,
+                         "1m": 60000000000, "1s": 1000000000, "1a": 1000000, "1u": 1000, "1b": 1}
+                tdSql.execute("use join_boundary_ns")
+                for unit, divisor in units.items():
+                    if divisor < max(left_factor, right_factor):
+                        tdSql.error(f"select timediff(a.t,b.t,{unit}) from {left_table} a cross join {right_table} b",
+                                    expectedErrno=0x280b)
+                        continue
+                    expected_rows = []
+                    overflow_indices = []
+                    for value_index, value in enumerate(values):
+                        expected_difference = None
+                        if value is not None:
+                            difference = value * (left_factor - right_factor)
+                            expected_difference = (abs(difference) // divisor) * (1 if difference >= 0 else -1)
+                        if expected_difference is not None and not minimum <= expected_difference <= maximum:
+                            overflow_indices.append(value_index)
+                        else:
+                            expected_rows.append((value_index, expected_difference))
+                    valid_indices = ",".join(str(row[0]) for row in expected_rows)
+                    query = (f"select a.rid, timediff(a.t,b.t,{unit}) from {left_table} a join {right_table} b "
+                             "on a.rid=b.rid")
+                    tdSql.query(f"{query} where a.rid in ({valid_indices}) order by a.rid")
+                    assert tdSql.queryResult == expected_rows
+                    if overflow_indices:
+                        tdSql.error(f"{query} where a.rid={overflow_indices[0]}", expectedErrno=0x0112)
+                    for left_index, right_index in ((values.index(minimum), maximum_index),
+                                                    (maximum_index, values.index(minimum))):
+                        difference = values[left_index] * left_factor - values[right_index] * right_factor
+                        expected_difference = (abs(difference) // divisor) * (1 if difference >= 0 else -1)
+                        query = (f"select timediff(a.t,b.t,{unit}) from {left_table} a cross join {right_table} b "
+                                 f"where a.rid={left_index} and b.rid={right_index}")
+                        if not minimum <= expected_difference <= maximum:
+                            tdSql.error(query, expectedErrno=0x0112)
+                        else:
+                            tdSql.query(query)
+                            tdSql.checkData(0, 0, expected_difference)
+
+                for nullable in (False, True):
+                    predicate = "" if nullable else " where t is not null"
+                    tdSql.query(
+                        f"select a.rid, a.t in (select t from {right_table}{predicate}), "
+                        f"a.t not in (select t from {right_table}{predicate}) "
+                        f"from {left_table} a order by a.rid"
+                    )
+                    tdSql.checkRows(len(values))
+                    right_times = {value * right_factor for value in values if value is not None}
+                    for row, value in enumerate(values):
+                        matched = value is not None and value * left_factor in right_times
+                        expected = True if matched else (None if nullable or value is None else False)
+                        tdSql.checkData(row, 1, expected)
+                        tdSql.checkData(row, 2, None if expected is None else not expected)
+
+                    tdSql.query(f"select a.rid from {left_table} a where a.t in (select t from {right_table}{predicate}) order by a.rid")
+                    assert tdSql.queryResult == [(index,) for index, value in enumerate(values)
+                                                  if value is not None and value * left_factor in right_times]
+
+                tdSql.query(
+                    f"select a.t in (select t from {right_table} where rid<0), "
+                    f"a.t not in (select t from {right_table} where rid<0) from {left_table} a"
+                )
+                for row in range(len(values)):
+                    tdSql.checkData(row, 0, False)
+                    tdSql.checkData(row, 1, True)
+
+                matches = [(left_index, right_index, left, right)
+                           for left_index, left in enumerate(values)
+                           for right_index, right in enumerate(values)
+                           if left is not None and right is not None and left * left_factor == right * right_factor]
+                for compound in (False, True):
+                    condition = "a.t=b.t" + (" and a.rid=b.rid" if compound else "")
+                    expected_matches = [match for match in matches if not compound or match[0] == match[1]]
+                    for join_type in ("inner", "left", "right", "full"):
+                        expected_rows = list(expected_matches)
+                        if join_type in ("left", "full"):
+                            matched_left = {match[0] for match in expected_matches}
+                            expected_rows.extend((index, None, value, None) for index, value in enumerate(values)
+                                                 if index not in matched_left)
+                        if join_type in ("right", "full"):
+                            matched_right = {match[1] for match in expected_matches}
+                            expected_rows.extend((None, index, None, value) for index, value in enumerate(values)
+                                                 if index not in matched_right)
+                        query = (
+                            "select /*+ hash_join() */ a.rid, b.rid, cast(a.t as bigint), cast(b.t as bigint) "
+                            f"from {left_table} a {join_type} join {right_table} b on {condition}"
+                        )
+                        tdSql.query("explain " + query)
+                        assert any("algo=Hash" in str(plan) for plan in tdSql.queryResult), tdSql.queryResult
+                        tdSql.query(query)
+                        actual = sorted(tdSql.queryResult, key=repr)
+                        assert actual == sorted(expected_rows, key=repr), (query, actual, expected_rows)
+                        merge_condition = "timetruncate(a.ts,1d)=timetruncate(b.ts,1d) and " + condition
+                        merge_query = query.replace("hash_join()", "merge_join()").replace(f"on {condition}", f"on {merge_condition}")
+                        tdSql.query("explain " + merge_query)
+                        assert any("algo=Merge" in str(plan) for plan in tdSql.queryResult), tdSql.queryResult
+                        tdSql.query(merge_query)
+                        assert sorted(tdSql.queryResult, key=repr) == sorted(expected_rows, key=repr), merge_query
+
+                for join_type in ("semi", "anti"):
+                    query = (f"select /*+ hash_join() */ a.rid, cast(a.t as bigint) from {left_table} a "
+                             f"left {join_type} join {right_table} b on a.t=b.t order by a.rid")
+                    matched_left = {match[0] for match in matches}
+                    expected_rows = [(index, value) for index, value in enumerate(values)
+                                     if (index in matched_left) == (join_type == "semi")]
+                    tdSql.query(query)
+                    assert tdSql.queryResult == expected_rows, (query, tdSql.queryResult, expected_rows)
+
+                tdSql.query(f"select a.rid, b.rid from {left_table} a join {right_table} b on a.ts=b.ts order by a.rid")
+                assert tdSql.queryResult == [(index, index) for index in range(len(values))]
+
+                for operation in ("=", "<>", "<", "<=", ">", ">="):
+                    statement = self.conn.statement2(f"select count(*) from {left_table} a cross join {right_table} b "
+                                                     f"where a.t {operation} ? and b.rid=0")
+                    try:
+                        for bound in (minimum, -9500000000000, 9500000000000, maximum, None):
+                            parameters = bind2.new_stmt2_binds(1)
+                            parameters[0].timestamp([bound])
+                            bindings = bind2.new_bindv(1, None, None, [parameters])
+                            taos_stmt2_bind_param(statement._stmt2, bindings.get_address(), -1)
+                            statement.execute()
+                            actual = statement.result().fetch_all()
+                            parameter_factor = (1000000 if abs(bound) < 10000000000000 else
+                                                (1000 if abs(bound) < 10000000000000000 else 1)) if bound is not None else 1
+                            expected_count = 0
+                            for value in values:
+                                if value is None or bound is None:
+                                    continue
+                                comparison = (value * left_factor > bound * parameter_factor) - (value * left_factor < bound * parameter_factor)
+                                expected_count += {"=": comparison == 0, "<>": comparison != 0,
+                                                   "<": comparison < 0, "<=": comparison <= 0,
+                                                   ">": comparison > 0, ">=": comparison >= 0}[operation]
+                            assert actual == [(expected_count,)], (left_precision, right_precision, operation, bound, actual, expected_count)
+                    finally:
+                        statement.close()
+
+                    tdSql.query(f"select cast(ts as bigint) from {left_table} order by rid")
+                    primary_values = [row[0] for row in tdSql.queryResult]
+                    statement = self.conn.statement2(f"select count(*) from {left_table} a cross join {right_table} b "
+                                                     f"where a.ts {operation} ? and b.rid=0")
+                    try:
+                        for parameter_factor in precisions.values():
+                            bound = primary_values[zero_index] * left_factor // parameter_factor
+                            parameters = bind2.new_stmt2_binds(1)
+                            parameters[0].timestamp([bound])
+                            bindings = bind2.new_bindv(1, None, None, [parameters])
+                            taos_stmt2_bind_param(statement._stmt2, bindings.get_address(), -1)
+                            statement.execute()
+                            actual = statement.result().fetch_all()
+                            expected_count = 0
+                            for value in primary_values:
+                                comparison = (value * left_factor > bound * parameter_factor) - (value * left_factor < bound * parameter_factor)
+                                expected_count += {"=": comparison == 0, "<>": comparison != 0,
+                                                   "<": comparison < 0, "<=": comparison <= 0,
+                                                   ">": comparison > 0, ">=": comparison >= 0}[operation]
+                            assert actual == [(expected_count,)], (left_precision, right_precision, operation, bound, actual, expected_count)
+                    finally:
+                        statement.close()
+
+        repeated_rows = 8201
+        for precision, factor in precisions.items():
+            table = f"join_boundary_{precision}.t"
+            tdSql.execute(f"delete from {table}")
+            for start in range(0, repeated_rows, 500):
+                rows = []
+                for index in range(start, min(start + 500, repeated_rows)):
+                    value = values[index % len(values)]
+                    timestamp = 1767312000 * (1000000000 // factor) + index
+                    rows.append(f"({timestamp}, {'NULL' if value is None else chr(39) + str(value) + chr(39)}, {index})")
+                tdSql.execute(f"insert into {table} values " + " ".join(rows))
+        for left_precision, left_factor in precisions.items():
+            for right_precision, right_factor in precisions.items():
+                left_table = f"join_boundary_{left_precision}.t"
+                right_table = f"join_boundary_{right_precision}.t"
+                expected_matches = [index for index in range(repeated_rows)
+                                    if values[index % len(values)] is not None and
+                                    values[index % len(values)] * left_factor == values[index % len(values)] * right_factor]
+                tdSql.query(f"select /*+ hash_join() */ a.rid from {left_table} a join {right_table} b "
+                            "on a.t=b.t and a.rid=b.rid order by a.rid")
+                assert tdSql.queryResult == [(index,) for index in expected_matches]
+                right_times = {value * right_factor for value in values if value is not None}
+                expected_in = [index for index in range(repeated_rows)
+                               if values[index % len(values)] is not None and
+                               values[index % len(values)] * left_factor in right_times]
+                tdSql.query(f"select a.rid from {left_table} a where a.t in (select t from {right_table}) order by a.rid")
+                assert tdSql.queryResult == [(index,) for index in expected_in]
+        for precision in precisions:
+            tdSql.execute(f"drop database join_boundary_{precision}")
+
+    def do_timestamp_precision_matrix(self, scenario):
+        scenarios = {
+            "comparison_equality_join": self.do_cross_precision_boundary_matrix,
+            "asof_boundary": self.do_asof_precision_boundary_matrix,
+            "asof_block": self.do_asof_precision_block_matrix,
+        }
+        scenarios[scenario]()
+
+    @pytest.mark.parametrize("scenario", ("comparison_equality_join", "asof_boundary", "asof_block"))
+    def test_cross_precision_boundary_matrix(self, scenario):
+        """统一验证九对时间精度下的比较、普通 JOIN 与 ASOF JOIN 边界。
+
+        1. 使用 Python 任意精度整数验证九对精度的六种比较及正负极值、换算边界和余数。
+        2. 验证 IN、NOT IN、ANY、ALL 的空集、非 NULL 与 NULL 三值逻辑。
+        3. 验证 Hash/Merge 单键与复合键、内外连接、semi/anti、原始值输出及同精度行为。
+        4. 验证标量子查询广播、TIMEDIFF 单位及 GREATEST/LEAST 的溢出分支选择。
+        5. 验证 CASE、UNION、字面量 IN，以及跨块重复键。
+        6. 验证 STMT2 显式 TIMESTAMP 绑定、重绑、NULL 和主时间范围。
+        7. 验证 ASOF 左右连接、五种时间谓词、分组、JLIMIT 1/3、重复键和 NULL。
+        8. 验证 ASOF 反向谓词、降序投影、嵌套 JOIN、默认时间键、TIMETRUNCATE 和两侧极值常量。
+        9. 验证 ASOF 跨块极值组、8201 个相等键、JLIMIT 3/1024 及升纳秒越界的合法主时间。
+
+        Catalog:
+            - Query:Join
+
+        Since: v3.4.4.0
+
+        Labels: common, ci
+
+        Jira: https://project.feishu.cn/taosdata_td/defect/detail/7194318749
+
+        History:
+            - 2026-12-03 wpan 创建跨精度边界矩阵
+            - 2026-12-04 wpan 将 ASOF 边界与跨块场景纳入统一参数化矩阵
+        """
+        self.do_timestamp_precision_matrix(scenario)
 
     def _check_desc_order(self, col_idx=0):
         assert tdSql.queryRows > 0, "no rows returned; cannot validate DESC order"
@@ -333,10 +889,10 @@ class TestJoinTsSort:
         )
         tdSql.checkRows(4)
 
-    def test_B3_asof_join_on_tcol_rejected(self):
-        """LEFT ASOF JOIN ON a.t_col >= b.t_col — rejected
+    def test_B3_asof_join_on_tcol(self):
+        """ASOF JOIN matches the nearest event timestamp.
 
-        Verify that ASOF JOIN rejects an ordinary timestamp column as its time condition.
+        Check event-time comparisons and additional equality conditions.
 
         Since: v3.4.1.0
 
@@ -348,10 +904,498 @@ class TestJoinTsSort:
             - 2025-06-29 Created for join time-column coverage
         """
         self._prepare_tcol_data()
-        tdSql.error(
-            "select a.ts, a.val, b.val from ct1 a left asof join ct2 b "
-            "on a.t_col >= b.t_col;"
+        left = "select a.val, b.val from ct1 a left asof join ct2 b on "
+        right = "select a.val, b.val from ct1 a right asof join ct2 b on "
+        for cond, expected in (
+            ("a.t_col >= b.t_col", (10, 20, 40, 10)),
+            ("b.t_col < a.t_col", (None, 10, 20, None)),
+            ("a.t_col <= b.t_col", (10, 20, 40, 10)),
+            ("a.t_col > b.ts", (40, 40, 40, 40)),
+            # a.val=3 and b.val=40 share t_col, but b.ts is later than a.ts.
+            ("a.t_col = b.t_col", (10, 20, 40, 10)),
+        ):
+            self._check_col(left + cond + " order by a.val", 1, expected)
+        self._check_col(right + "a.t_col > b.t_col order by b.val", 0,
+                        (2, 3, None, None))
+        tdSql.query(right + "b.t_col = a.t_col jlimit 2 order by b.val, a.val")
+        assert list(tdSql.queryResult) == [
+            (1, 10), (4, 10), (2, 20), (None, 30), (3, 40),
+        ]
+        tdSql.query(left + "a.t_col >= b.t_col jlimit 2 "
+                    "where a.ts = '2024-01-01 02:00:00' order by b.val")
+        assert list(tdSql.queryResult) == [(3, 20), (3, 40)]
+
+        tdSql.execute(
+            "insert into ct2 values "
+            "('2024-01-01 05:00:00', '2024-01-01 11:30:00', 2) "
+            "('2024-01-01 06:00:00', '2024-01-01 12:00:00', 3)"
         )
+        for condition in ("a.t_col = b.t_col and a.val = b.val",
+                          "a.val = b.val and b.t_col = a.t_col"):
+            self._check_col(left + condition + " order by a.val", 1,
+                            (None, None, 3, None))
+        self._check_col(left + "a.t_col <= b.t_col and a.val = b.val "
+                        "order by a.val", 1, (None, 2, 3, None))
+
+    def do_asof_time_equality(self):
+        self._prepare_tcol_data()
+        base = 1704067200000
+        for table, count in (("eq_l", 2), ("eq_r", 3)):
+            tdSql.execute(f"create table {table} "
+                          "(ts timestamp, et timestamp, g int, v int)")
+            rows = [f"({base + i}, {base}, 1, {i})"
+                    for i in range(1, count + 1)]
+            rows.extend((
+                f"({base + 4}, NULL, 1, 4)",
+                f"({base + 5}, {base}, NULL, 5)",
+                f"({base + 6}, {base}, {count}, 6)",
+            ))
+            tdSql.execute(f"insert into {table} values " + " ".join(rows))
+
+        for side, driver, matches, count in (
+            ("left", "a", 2, 3),
+            ("right", "b", 3, 2),
+        ):
+            other = "b" if driver == "a" else "a"
+            for limit in (None, 0, 1, 2, 4):
+                limit_sql = "" if limit is None else f"jlimit {limit}"
+                results = []
+                for condition in ("a.et = b.et and a.g = b.g",
+                                  "b.g = a.g and b.et = a.et"):
+                    tdSql.query(
+                        f"select {driver}.v, {other}.v from eq_l a "
+                        f"{side} asof join eq_r b on {condition} {limit_sql} "
+                        f"order by {driver}.v, {other}.v"
+                    )
+                    rows = list(tdSql.queryResult)
+                    results.append(rows)
+                    if limit == 0:
+                        assert rows == []
+                        continue
+
+                    expected_count = min(count, limit or 1)
+                    for value in range(1, matches + 1):
+                        matched = [b for a, b in rows if a == value]
+                        assert len(matched) == expected_count, (limit, rows)
+                        assert len(set(matched)) == expected_count, rows
+                        assert all(b in range(1, count + 1) for b in matched)
+                    assert rows[-3:] == [(4, None), (5, None), (6, None)]
+                    assert len(rows) == matches * expected_count + 3
+
+                if limit is not None and limit >= count:
+                    assert results[0] == results[1], (side, limit, results)
+
+        tdSql.query(
+            "select a.v, b.v from (select et, v from eq_l order by et desc) a "
+            "left asof join (select et, v from eq_r order by et desc) b "
+            "on a.et = b.et jlimit 5 where a.v in (4, 5) order by a.v, b.v"
+        )
+        assert list(tdSql.queryResult) == [
+            (4, None), (5, 1), (5, 2), (5, 3), (5, 5), (5, 6),
+        ]
+
+        tdSql.execute(f"insert into eq_r values ({base}, {base}, 1, 7)")
+        for source in ("eq_l a left asof join eq_r b",
+                       "eq_r b right asof join eq_l a"):
+            for condition in ("a.et = b.ts and a.g = b.g",
+                              "b.g = a.g and b.ts = a.et"):
+                sql = (f"select a.v, b.v from {source} on {condition} "
+                       "order by a.v")
+                tdSql.query(sql)
+                assert list(tdSql.queryResult) == [
+                    (1, 7), (2, 7), (4, None), (5, None), (6, None),
+                ], sql
+
+    def test_asof_time_equality(self):
+        """Match one time equality with ordinary equality filters
+
+        1. Check both LEFT and RIGHT ASOF with nullable equality columns.
+        2. Verify matched rows, unmatched rows and per-row JLIMIT.
+        3. Check descending inputs with NULLs in the time column.
+        4. Match an ordinary timestamp against the matching-side primary key.
+
+        Catalog:
+            - Query
+
+        Since: v3.4.3.0
+
+        Labels: common,ci
+        """
+        self.do_asof_time_equality()
+
+    def do_asof_minimum_time_key(self):
+        tdSql.prepare(dbname="asof_minimum_time_key", vgroups=1)
+        for table in ("min_l", "min_r"):
+            tdSql.execute(f"create table {table} "
+                          "(ts timestamp, et timestamp, v int, g int)")
+        base = 1704067200000
+        minimum = "'-9223372036854775808'"
+        tdSql.execute(f"insert into min_l values ({base}, {minimum}, 1, 1) "
+                      f"({base + 1}, {minimum}, 2, 1) ({base + 2}, 0, 3, 1)")
+        tdSql.execute(f"insert into min_r values ({base}, 0, 10, 1)")
+        sources = ("min_l l left asof join min_r r",
+                   "min_r r right asof join min_l l")
+        for source in sources:
+            tdSql.query(f"select l.v, r.v from {source} "
+                        "on l.et = r.et order by l.v")
+            assert list(tdSql.queryResult) == [(1, None), (2, None), (3, 10)]
+
+        tdSql.execute(f"insert into min_r values "
+                      f"({base + 1}, {minimum}, 11, 1)")
+        for source in sources:
+            sql = f"select l.v, r.v from {source} on "
+            for operator, expected in (
+                ("=", [(1, 11), (2, 11), (3, 10)]),
+                (">=", [(1, 11), (2, 11), (3, 10)]),
+                (">", [(1, None), (2, None), (3, 11)]),
+                ("<=", [(1, 11), (2, 11), (3, 10)]),
+                ("<", [(1, 10), (2, 10), (3, None)]),
+            ):
+                tdSql.query(sql + f"l.et {operator} r.et order by l.v")
+                assert list(tdSql.queryResult) == expected, operator
+            tdSql.query(sql + "l.et <= r.et jlimit 2 order by l.v, r.v")
+            assert list(tdSql.queryResult) == [
+                (1, 10), (1, 11), (2, 10), (2, 11), (3, 10),
+            ]
+
+        tdSql.execute(f"insert into min_l values "
+                      f"({base + 3}, {minimum}, 4, 2)")
+        tdSql.execute(f"insert into min_r values "
+                      f"({base + 2}, {minimum}, 12, 2) ({base + 3}, 0, 20, 2)")
+        for source in sources:
+            sql = f"select l.v, r.v from {source} on l.g = r.g and "
+            for operator, expected in (
+                ("=", [(1, 11), (2, 11), (3, 10), (4, 12)]),
+                (">=", [(1, 11), (2, 11), (3, 10), (4, 12)]),
+                ("<", [(1, 10), (2, 10), (3, None), (4, 20)]),
+            ):
+                tdSql.query(sql + f"l.et {operator} r.et order by l.v")
+                assert list(tdSql.queryResult) == expected, operator
+
+        pairs = [(1,), (1,), (2,), (2,), (3,), (3,), (4,), (4,)]
+        for join, expected in (
+            ("inner join", pairs),
+            ("full join", pairs),
+            ("left semi join", [(1,), (2,), (3,), (4,)]),
+            ("left anti join", []),
+        ):
+            tdSql.query("select /*+ MERGE_JOIN() */ a.v from "
+                        "(select et as ts, v from min_l order by et) a "
+                        f"{join} (select et as ts, v from min_r order by et) b "
+                        "on a.ts = b.ts order by a.v")
+            assert list(tdSql.queryResult) == expected, join
+
+    def test_asof_minimum_time_key(self):
+        """Treat the minimum TIMESTAMP as a real merge JOIN time key
+
+        Check all five comparisons, JLIMIT, and cache reuse across groups
+        in LEFT and RIGHT ASOF joins, plus projected keys in other merge joins.
+
+        Catalog:
+            - Query
+
+        Since: v3.4.3.0
+
+        Labels: common,ci
+        """
+        self.do_asof_minimum_time_key()
+
+    def do_asof_single_time_condition(self):
+        self._prepare_tcol_data()
+        base = 1704067200000
+        tdSql.execute("create table range_l (ts timestamp, et timestamp, "
+                      "v int, g int)")
+        tdSql.execute("create table range_r (ts timestamp, v int primary key, "
+                      "et timestamp, g int)")
+        tdSql.execute(f"insert into range_l values ({base + 10}, {base + 5}, "
+                      f"1, 1) ({base + 12}, {base + 7}, 2, NULL) "
+                      f"({base + 8}, {base + 5}, 3, 1)")
+        tdSql.execute(f"insert into range_r values ({base + 5}, 70, "
+                      f"{base + 7}, 1) ({base + 5}, 90, {base + 9}, 2) "
+                      f"({base + 6}, 100, {base + 10}, 1) "
+                      f"({base + 7}, 130, {base + 13}, NULL) "
+                      f"({base + 7}, 110, {base + 11}, NULL)")
+
+        for condition in ("a.ts >= b.et", "b.et <= a.ts"):
+            for side, driver, expected in (
+                ("left", "a", [(1, 100), (2, 110), (3, 70)]),
+                ("right", "b", [(3, 70), (1, 90), (1, 100),
+                                (2, 110), (None, 130)]),
+            ):
+                sql = (f"select a.v, b.v from range_l a {side} asof join "
+                       f"range_r b on {condition}")
+                tdSql.query(f"{sql} order by {driver}.v")
+                assert list(tdSql.queryResult) == expected, sql
+
+            sql = ("select a.v, b.v from range_l a left asof join "
+                   f"range_r b on {condition}")
+            tdSql.query(f"{sql} jlimit 2 order by a.v, b.v")
+            assert list(tdSql.queryResult) == [
+                (1, 90), (1, 100), (2, 100), (2, 110), (3, 70),
+            ]
+            tdSql.query(f"{sql} and a.g = b.g order by a.v")
+            assert list(tdSql.queryResult) == [(1, 100), (2, None), (3, 70)]
+
+        for source in ("range_l a left asof join range_r b",
+                       "range_r b right asof join range_l a"):
+            tdSql.query(f"select a.v, b.v from {source} "
+                        "on a.g = b.g order by a.v")
+            assert list(tdSql.queryResult) == [(1, 100), (2, None), (3, 100)]
+
+        for side in ("left", "right"):
+            sql = (f"select a.v, b.v from range_l a {side} asof join "
+                   "range_r b on ")
+            for condition in (
+                "a.et = b.et and a.ts = b.ts",
+                "a.ts = b.ts and a.ts = b.ts",
+                "a.ts >= b.et and a.et = b.ts",
+                "a.et = b.ts and b.et <= a.ts",
+                "a.et >= b.et and a.ts > b.ts",
+                "a.g = b.g and (a.ts = b.ts and a.et < b.et)",
+                "a.ts = b.et and a.et = b.ts",
+                "a.ts = b.ts and timetruncate(a.ts, 1s) = "
+                "timetruncate(b.ts, 1s)",
+            ):
+                tdSql.error(sql + condition, expectedErrno=0x0733)
+
+    def test_asof_single_time_condition(self):
+        """Allow at most one ASOF time comparison
+
+        1. Check both join directions with a single time inequality.
+        2. Verify ordinary equality grouping, JLIMIT and default matching.
+        3. Reject multiple time comparisons with any combination of operators.
+
+        Catalog:
+            - Query
+
+        Since: v3.4.3.0
+
+        Labels: common,ci
+        """
+        self.do_asof_single_time_condition()
+
+    def do_asof_projected_time_keys(self):
+        self._prepare_tcol_data()
+        base = 1704067200000
+        for table in ("projected_l", "projected_r"):
+            tdSql.execute(
+                f"create table {table} (ts timestamp, et timestamp, v int)"
+            )
+        tdSql.execute(f"insert into projected_l values "
+                      f"({base + 10}, {base + 5}, 1) ({base + 11}, NULL, 2)")
+        tdSql.execute(f"insert into projected_r values "
+                      f"({base + 1}, {base + 5}, 10) "
+                      f"({base + 20}, {base + 6}, 20)")
+        for source in ("{left} q left asof join projected_r r",
+                       "projected_r r right asof join {left} q"):
+            for expression, operator, expected in (
+                ("et + 1a", "=", [(1, 20), (2, None)]),
+                ("et + 1a", ">=", [(1, 20)]),
+                (f"cast({base + 6} as timestamp)", "=", [(1, 20), (2, 20)]),
+            ):
+                left = f"(select ts, {expression} as et, v from projected_l)"
+                sql = f"select q.v, r.v from {source.format(left=left)}"
+                tdSql.query(f"{sql} on q.et {operator} r.et order by q.v")
+                assert list(tdSql.queryResult) == expected
+                tdSql.error(f"{sql} on q.et {operator} r.et and q.ts = r.ts",
+                            expectedErrno=0x0733)
+
+        tdSql.execute("create stable tag_ts (ts timestamp, v int) "
+                      "tags (et timestamp)")
+        tdSql.execute(f"create table tagged using tag_ts tags ({base + 5})")
+        tdSql.execute(f"insert into tagged values ({base + 1}, 30)")
+        sql = ("select a.v, c.v from (projected_l a join projected_l b "
+               "on a.ts = b.ts) left asof join tagged c ")
+        tdSql.query(sql + "on a.ts >= c.ts and b.et = c.et order by a.v")
+        assert list(tdSql.queryResult) == [(1, 30), (2, None)]
+        tdSql.error(sql + "on a.ts >= c.et", expectedErrno=0x0733)
+
+    def test_asof_projected_time_keys(self):
+        """Use projected timestamps as ASOF time keys
+
+        1. Check computed and constant timestamp columns on both sides.
+        2. Reject a second time comparison alongside a projected timestamp.
+        3. Keep timestamp tags as grouping keys with nested inputs.
+
+        Catalog:
+            - Query
+
+        Since: v3.4.3.0
+
+        Labels: common,ci
+        """
+        self.do_asof_projected_time_keys()
+
+    def do_asof_timetruncate_time_column(self):
+        self._prepare_tcol_data()
+        base = 1704067200000
+        for table in ("trunc_l", "trunc_r"):
+            tdSql.execute(
+                f"create table {table} (ts timestamp, et timestamp, v int)"
+            )
+        tdSql.execute(f"insert into trunc_l values "
+                      f"({base + 10000}, {base + 100}, 1) "
+                      f"({base + 11000}, NULL, 2) "
+                      f"({base + 12000}, {base + 2100}, 3)")
+        tdSql.execute(f"insert into trunc_r values ({base}, {base + 1700}, 20) "
+                      f"({base + 4000}, {base + 900}, 10) "
+                      f"({base + 6000}, {base + 3100}, 30)")
+        left_time = "timetruncate(l.et, 1s)"
+        right_time = "timetruncate(r.et, 1s)"
+        for source in ("trunc_l l left asof join trunc_r r",
+                       "trunc_r r right asof join trunc_l l"):
+            sql = f"select l.v, r.v from {source} on "
+            for condition, expected in (
+                (f"{left_time} = {right_time}",
+                 [(1, 10), (2, None), (3, None)]),
+                (f"{right_time} <= {left_time}", [(1, 10), (3, 20)]),
+                (f"{left_time} = r.ts", [(1, 20), (2, None), (3, None)]),
+            ):
+                tdSql.query(sql + condition + " order by l.v")
+                assert list(tdSql.queryResult) == expected
+            tdSql.error(sql + f"{left_time} = {right_time} and l.ts = r.ts",
+                        expectedErrno=0x0733)
+
+    def test_asof_timetruncate_time_column(self):
+        """Use TIMETRUNCATE on ordinary ASOF time columns
+
+        1. Check equality, inequalities, and a mixed primary time comparison.
+        2. Verify unmatched rows and reject a second time comparison.
+
+        Catalog:
+            - Query
+
+        Since: v3.4.3.0
+
+        Labels: common,ci
+        """
+        self.do_asof_timetruncate_time_column()
+
+    def do_asof_timetruncate_calendar_timezone(self):
+        tdSql.prepare(dbname="asof_trunc_calendar", vgroups=1)
+        for table in ("trunc_l", "trunc_r"):
+            tdSql.execute(f"create table {table} "
+                          "(ts timestamp, et timestamp, v int)")
+        tdSql.execute("insert into trunc_l values "
+                      "('2026-08-15T12:40:00Z', '2026-08-15T12:45:00Z', 1) "
+                      "('2026-08-15T12:41:00Z', NULL, 2)")
+        tdSql.execute("insert into trunc_r values "
+                      "('2026-08-16T00:00:00Z', '2026-08-01T00:00:00Z', 10) "
+                      "('2026-08-16T00:00:01Z', '2026-07-01T00:00:00Z', 20) "
+                      "('2026-08-16T00:00:02Z', '2026-01-01T00:00:00Z', 30) "
+                      "('2026-08-16T00:00:03Z', '2026-08-15T12:30:00Z', 40) "
+                      "('2026-08-16T00:00:04Z', '2026-08-15T12:00:00Z', 50)")
+
+        for unit, timezone, match in (
+            ("1n", "UTC", 10), ("1q", "UTC", 20), ("1y", "UTC", 30),
+            ("1h", "+0530", 40),
+        ):
+            expr = f"timetruncate(et, {unit}, '{timezone}')"
+            for source in ("{left} l left asof join trunc_r r",
+                           "trunc_r r right asof join {left} l"):
+                direct = source.format(left="trunc_l")
+                projected = source.format(
+                    left=f"(select {expr} as et, v from trunc_l)"
+                )
+                for operator, expected in (
+                    ("=", [(1, match), (2, None)]),
+                    (">=", [(1, match)]),
+                ):
+                    tdSql.query(f"select l.v, r.v from {projected} "
+                                f"on l.et {operator} r.et order by l.v")
+                    assert list(tdSql.queryResult) == expected
+                    tdSql.query(f"select l.v, r.v from {direct} on "
+                                f"timetruncate(l.et, {unit}, '{timezone}') "
+                                f"{operator} r.et order by l.v")
+                    assert list(tdSql.queryResult) == expected, tdSql.sql
+
+    def test_asof_timetruncate_calendar_timezone(self):
+        """Match calendar and timezone truncation to scalar ASOF projections
+
+        Verify month, quarter, year and half-hour offset truncation on
+        ordinary time columns for equality and directional matches.
+
+        Catalog:
+            - Query
+
+        Since: v3.4.3.0
+
+        Labels: common,ci
+        """
+        self.do_asof_timetruncate_calendar_timezone()
+
+    def do_asof_cross_precision_timetruncate(self):
+        base = 1704067200000
+        for precision, scale in (("ms", 1), ("us", 1000), ("ns", 1000000)):
+            db = f"asof_trunc_{precision}"
+            tdSql.prepare(dbname=db, precision=precision, vgroups=1)
+            tdSql.execute(f"create table {db}.t "
+                          "(ts timestamp, et timestamp, v int)")
+            if precision == "ms":
+                tdSql.execute(f"insert into {db}.t values "
+                              f"({base}, {base + 250}, 1) "
+                              f"({base + 1}, NULL, 2)")
+            else:
+                ts = base * scale
+                tdSql.execute(f"insert into {db}.t values ({ts}, {ts}, 10) "
+                              f"({ts + 1}, {ts + 100 * scale}, 20)")
+
+        for db in ("asof_trunc_us", "asof_trunc_ns"):
+            for source in (f"asof_trunc_ms.t l left asof join {db}.t r",
+                           f"{db}.t r right asof join asof_trunc_ms.t l"):
+                sql = f"select l.v, r.v from {source} on "
+                for condition, expected in (
+                    ("timetruncate(l.et, 1s) >= r.et", [(1, 10)]),
+                    ("r.et <= timetruncate(l.et, 1s)", [(1, 10)]),
+                    ("timetruncate(l.et, 1s) = r.et", [(1, 10), (2, None)]),
+                    ("timetruncate(l.et, 1s) >= timetruncate(r.et, 1s) "
+                     "jlimit 2", [(1, 10), (1, 20)]),
+                    ("timetruncate(l.et, 1h, '+0530') >= "
+                     "timetruncate(r.et, 1h, '+0530') jlimit 2",
+                     [(1, 10), (1, 20)]),
+                ):
+                    tdSql.query(sql + condition + " order by l.v, r.v")
+                    assert list(tdSql.queryResult) == expected, condition
+
+            for source in (f"{db}.t r left asof join asof_trunc_ms.t l",
+                           f"asof_trunc_ms.t l right asof join {db}.t r"):
+                sql = f"select r.v, l.v from {source} on "
+                for operator, expected in (
+                    (">=", [(10, 1), (20, 1)]),
+                    ("=", [(10, 1), (20, None)]),
+                ):
+                    tdSql.query(sql + f"r.et {operator} timetruncate(l.et, 1s) "
+                                "order by r.v")
+                    assert list(tdSql.queryResult) == expected, sql
+
+        tdSql.execute("create stable asof_trunc_ms.s "
+                      "(ts timestamp, et timestamp, v int) "
+                      "tags (tag_ts timestamp)")
+        tdSql.execute("create table asof_trunc_ms.tagged "
+                      f"using asof_trunc_ms.s tags ({base})")
+        for condition in (
+            "l.tag_ts >= r.et",
+            "r.et <= timetruncate(l.tag_ts, 1s)",
+            "timetruncate(l.et + 1s, 1s) = r.et",
+        ):
+            tdSql.error("select l.v, r.v from asof_trunc_ms.tagged l "
+                        "left asof join asof_trunc_us.t r on " + condition,
+                        expectedErrno=0x0733)
+
+    def test_asof_cross_precision_timetruncate(self):
+        """Compare truncated ASOF keys across database precisions
+
+        Check ms/us and ms/ns joins with truncation on either or both inputs.
+        Reject invalid time operands at the same stage as equal-precision joins.
+
+        Catalog:
+            - Query
+
+        Since: v3.4.3.0
+
+        Labels: common,ci
+        """
+        self.do_asof_cross_precision_timetruncate()
 
     def test_B4_timetruncate_tcol_supported(self):
         """JOIN ON timetruncate(a.t_col) = timetruncate(b.t_col) is supported
@@ -1822,13 +2866,6 @@ class TestJoinTsSort:
                         f"{side} {kind} join {right} r "
                         f"{time_clause} {suffix} order by {driver}.val"
                     )
-                    if kind == "asof" and time_clause:
-                        # Ordinary timestamps cannot be explicit ASOF keys.
-                        tdSql.error(
-                            sql,
-                            expectErrInfo="join condition is not supported",
-                        )
-                        continue
                     tdSql.query(sql)
                     assert list(tdSql.queryResult) == expected, sql
         print("temporal NULL time ....................... [ passed ]")
@@ -2115,8 +3152,6 @@ class TestJoinTsSort:
         for condition in (
             "l.ts >= r.ts and l.val >= r.val",
             "l.ts >= r.ts and l.ts <= r.ts",
-            "l.ts = r.ts and "
-            "timetruncate(l.ts, 1s) = timetruncate(r.ts, 1s)",
         ):
             tdSql.error(
                 "select l.val, r.val from asof_l l left asof join "
@@ -2128,10 +3163,38 @@ class TestJoinTsSort:
         )
         assert list(tdSql.queryResult) == [(val, None) for _, val in left_rows]
 
+    def do_virtual_stable_window_time(self):
+        tdSql.execute("create table window_values (ts timestamp, val int)")
+        tdSql.execute("create table window_events (ts timestamp, event_ts timestamp)")
+        tdSql.execute(
+            "insert into window_values values (1704067200000, 3) (1704067202000, 4) "
+            "window_events values "
+            "(1704067200000, 1704067201000) (1704067202000, 1704067201000)"
+        )
+        tdSql.execute(
+            "create stable virtual_window (ts timestamp, val int, event_ts timestamp) "
+            "tags (g int) virtual 1"
+        )
+        tdSql.execute(
+            "create vtable v_window (val from window_values.val, "
+            "event_ts from window_events.event_ts) using virtual_window tags (1)"
+        )
+        tdSql.query(
+            "select v.val, r.val from virtual_window v left window join tag_r r "
+            "window_time(v.event_ts, r.ts) window_offset(0s, 0s) order by v.val"
+        )
+        tdSql.checkRows(2)
+        tdSql.checkData(0, 0, 3)
+        tdSql.checkData(0, 1, 2)
+        tdSql.checkData(1, 0, 4)
+        tdSql.checkData(1, 1, 2)
+        print("Virtual stable WINDOW_TIME with a secondary timestamp [passed]")
+
     def test_8_7_temporal_tag_inputs(self):
         """Preserve tag sources and grouped non-primary temporal inputs.
 
         Check tag sources and non-primary time columns on both join sides.
+        Keep separate virtual rows with the same explicit WINDOW_TIME value.
 
         Catalog:
             - Query
@@ -2144,6 +3207,7 @@ class TestJoinTsSort:
 
         History:
             - 2026-09-08 Tony Zhang Covered corrective sorts and tag sources
+            - 2026-12-16 Peng Rongkun Covered an explicit virtual stable WINDOW_TIME
         """
         self._prepare_tcol_data()
         baseline = [
@@ -2236,6 +3300,8 @@ class TestJoinTsSort:
                 "having event_ts is not null"
             )
             assert list(tdSql.queryResult) == [(1,)]
+
+        self.do_virtual_stable_window_time()
 
     def test_8_8_temporal_primary_time_priority(self):
         """Prefer projected primary time over earlier timestamp columns

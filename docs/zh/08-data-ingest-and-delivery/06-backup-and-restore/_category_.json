@@ -1,0 +1,9 @@
+{
+  "label": "备份恢复",
+  "position": 6,
+  "collapsed": true,
+  "link": {
+    "type": "doc",
+    "id": "index"
+  }
+}

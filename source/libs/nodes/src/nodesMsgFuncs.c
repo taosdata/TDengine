@@ -2166,9 +2166,7 @@ static int32_t msgToTargetNode(STlvDecoder* pDecoder, void* pObj) {
   return code;
 }
 
-enum { TIME_RANGE_CODE_START = 1,
-       TIME_RANGE_CODE_END,
-       TIME_RANGE_CODE_NEED_CALC };
+enum { TIME_RANGE_CODE_START = 1, TIME_RANGE_CODE_END, TIME_RANGE_CODE_NEED_CALC, TIME_RANGE_CODE_ALIGN_COLS };
 
 static int32_t timeRangeNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
   const STimeRangeNode* pNode = (const STimeRangeNode*)pObj;
@@ -2179,6 +2177,9 @@ static int32_t timeRangeNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeBool(pEncoder, TIME_RANGE_CODE_NEED_CALC, pNode->needCalc);
+  }
+  if (code == TSDB_CODE_SUCCESS && pNode->pAlignRangeCols) {
+    code = tlvEncodeObj(pEncoder, TIME_RANGE_CODE_ALIGN_COLS, nodeListToMsg, pNode->pAlignRangeCols);
   }
 
   return code;
@@ -2196,6 +2197,9 @@ static int32_t msgToTimeRangeNode(STlvDecoder* pDecoder, void* pObj) {
         break;
       case TIME_RANGE_CODE_END:
         code = msgToNodeFromTlv(pTlv, (void**)&pNode->pEnd);
+        break;
+      case TIME_RANGE_CODE_ALIGN_COLS:
+        code = msgToNodeListFromTlv(pTlv, (void**)&pNode->pAlignRangeCols);
         break;
       case TIME_RANGE_CODE_NEED_CALC:
         code = tlvDecodeBool(pTlv, &pNode->needCalc);
@@ -3105,7 +3109,10 @@ enum {
   PHY_SCAN_CODE_BASE_GROUP_ORDER_SCAN,
   PHY_SCAN_CODE_BASE_VIRTUAL_STABLE_SCAN,
   PHY_SCAN_CODE_BASE_OUTPUT_TS_PRECISION,
-  PHY_SCAN_CODE_BASE_USE_TRIGGER_TABLE_LIST
+  PHY_SCAN_CODE_BASE_USE_TRIGGER_TABLE_LIST,
+  PHY_SCAN_CODE_BASE_TAG_COND,
+  PHY_SCAN_CODE_BASE_TAG_INDEX_COND,
+  PHY_SCAN_CODE_BASE_TAG_COND_ON_SCANS
 };
 
 static int32_t physiScanNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
@@ -3141,6 +3148,15 @@ static int32_t physiScanNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
   }
   if (TSDB_CODE_SUCCESS == code && pNode->useTriggerTableList) {
     code = tlvEncodeBool(pEncoder, PHY_SCAN_CODE_BASE_USE_TRIGGER_TABLE_LIST, pNode->useTriggerTableList);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->tagCondOnScans) {
+    code = tlvEncodeBool(pEncoder, PHY_SCAN_CODE_BASE_TAG_COND_ON_SCANS, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->tagCondOnScans && NULL != pNode->pTagCond) {
+    code = tlvEncodeObj(pEncoder, PHY_SCAN_CODE_BASE_TAG_COND, nodeToMsg, pNode->pTagCond);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->tagCondOnScans && NULL != pNode->pTagIndexCond) {
+    code = tlvEncodeObj(pEncoder, PHY_SCAN_CODE_BASE_TAG_INDEX_COND, nodeToMsg, pNode->pTagIndexCond);
   }
 
   return code;
@@ -3187,13 +3203,24 @@ static int32_t msgToPhysiScanNode(STlvDecoder* pDecoder, void* pObj) {
       case PHY_SCAN_CODE_BASE_USE_TRIGGER_TABLE_LIST:
         code = tlvDecodeBool(pTlv, &pNode->useTriggerTableList);
         break;
+      case PHY_SCAN_CODE_BASE_TAG_COND:
+        code = msgToNodeFromTlv(pTlv, (void**)&pNode->pTagCond);
+        break;
+      case PHY_SCAN_CODE_BASE_TAG_INDEX_COND:
+        code = msgToNodeFromTlv(pTlv, (void**)&pNode->pTagIndexCond);
+        break;
+      case PHY_SCAN_CODE_BASE_TAG_COND_ON_SCANS:
+        code = tlvDecodeBool(pTlv, &pNode->tagCondOnScans);
+        break;
       default:
         break;
     }
   }
 
   if (TSDB_CODE_SUCCESS == code &&
-      (!isValidScanTargets(pNode->pScanCols, true) || !isValidScanTargets(pNode->pScanPseudoCols, false))) {
+      (!isValidScanTargets(pNode->pScanCols, true) || !isValidScanTargets(pNode->pScanPseudoCols, false) ||
+       (pNode->pTagCond && !isPhysiExpr(pNode->pTagCond)) ||
+       (pNode->pTagIndexCond && !isPhysiExpr(pNode->pTagIndexCond)))) {
     return TSDB_CODE_INVALID_MSG;
   }
   return code;
@@ -3225,6 +3252,8 @@ enum {
   PHY_VIRTUAL_TABLE_SCAN_CODE_ALIGN_COLS,
   // Client timezone name for calendar-unit TIME_ALIGN time ranges.
   PHY_VIRTUAL_TABLE_SCAN_CODE_TIMEZONE_NAME,
+  // Pruned child scan: source positions no longer equal vtable slot ids.
+  PHY_VIRTUAL_TABLE_SCAN_CODE_PRUNED_DATA_SCAN,
 };
 
 static int32_t physiVirtualTableScanNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
@@ -3299,6 +3328,11 @@ static int32_t physiVirtualTableScanNodeToMsg(const void* pObj, STlvEncoder* pEn
   if (TSDB_CODE_SUCCESS == code && pNode->timezoneName[0] != '\0') {
     code = tlvEncodeCStr(pEncoder, PHY_VIRTUAL_TABLE_SCAN_CODE_TIMEZONE_NAME, pNode->timezoneName);
   }
+  if (TSDB_CODE_SUCCESS == code && pNode->prunedDataScan) {
+    // Only emitted when true so plans from older encoders keep decoding with
+    // the full-layout default.
+    code = tlvEncodeBool(pEncoder, PHY_VIRTUAL_TABLE_SCAN_CODE_PRUNED_DATA_SCAN, pNode->prunedDataScan);
+  }
 
   return code;
 }
@@ -3372,6 +3406,9 @@ static int32_t msgToPhysiVirtualTableScanNode(STlvDecoder* pDecoder, void* pObj)
         break;
       case PHY_VIRTUAL_TABLE_SCAN_CODE_TIMEZONE_NAME:
         code = tlvDecodeCStr(pTlv, pNode->timezoneName, sizeof(pNode->timezoneName));
+        break;
+      case PHY_VIRTUAL_TABLE_SCAN_CODE_PRUNED_DATA_SCAN:
+        code = tlvDecodeBool(pTlv, &pNode->prunedDataScan);
         break;
       default:
         break;
@@ -4053,20 +4090,64 @@ enum {
   PHY_TABLE_SCAN_CODE_INTERVAL_LIMIT,
   PHY_TABLE_SCAN_CODE_ALIGN_COLS,
   PHY_TABLE_SCAN_CODE_LAST_SCAN_TYPE,
+  PHY_TABLE_SCAN_CODE_ALIGN_SEED_MODE,
+  PHY_TABLE_SCAN_CODE_ALIGN_SEED_PREV_COLS,
+  PHY_TABLE_SCAN_CODE_ALIGN_SEED_NEXT_COLS,
+  PHY_TABLE_SCAN_CODE_ALIGN_RANGE,
 };
+
+static int32_t alignScanRangeToMsg(const void* obj, STlvEncoder* encoder) {
+  const STableScanPhysiNode* scan = obj;
+  TAOS_CHECK_RETURN(tlvEncodeValueI64(encoder, scan->scanRange.skey));
+  TAOS_CHECK_RETURN(tlvEncodeValueI64(encoder, scan->scanRange.ekey));
+  return tlvEncodeValueBool(encoder, scan->alignSourceRange);
+}
+
+static int32_t msgToAlignScanRange(STlvDecoder* decoder, void* obj) {
+  STableScanPhysiNode* scan = obj;
+  TAOS_CHECK_RETURN(tlvDecodeValueI64(decoder, &scan->scanRange.skey));
+  TAOS_CHECK_RETURN(tlvDecodeValueI64(decoder, &scan->scanRange.ekey));
+  return tlvDecodeValueBool(decoder, &scan->alignSourceRange);
+}
+
+static int32_t alignSeedColsToMsg(const void* pObj, STlvEncoder* pEncoder) {
+  const SArray* cols = pObj;
+  for (int32_t i = 0; i < taosArrayGetSize(cols); ++i) {
+    int32_t code = tlvEncodeValueI16(pEncoder, *(col_id_t*)taosArrayGet(cols, i));
+    if (code != TSDB_CODE_SUCCESS) return code;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t msgToAlignSeedCols(STlvDecoder* decoder, void* pObj) {
+  SArray** cols = pObj;
+  if (*cols != NULL || decoder->bufSize % sizeof(col_id_t) != 0) {
+    return TSDB_CODE_INVALID_MSG_LEN;
+  }
+  int32_t count = decoder->bufSize / sizeof(col_id_t);
+  *cols = taosArrayInit_s(sizeof(col_id_t), count);
+  if (*cols == NULL) return terrno;
+  for (int32_t i = 0; i < count; ++i) {
+    int32_t code = tlvDecodeValueI16(decoder, taosArrayGet(*cols, i));
+    if (code != TSDB_CODE_SUCCESS) return code;
+  }
+  return TSDB_CODE_SUCCESS;
+}
 
 static int32_t physiTableScanNodeInlineToMsg(const void* pObj, STlvEncoder* pEncoder) {
   const STableScanPhysiNode* pNode = (const STableScanPhysiNode*)pObj;
 
+  // Older executors skip the extension. Give them every row needed to interpolate.
+  STimeWindow legacyRange = nodesLegacyAlignScanRange(pNode);
   int32_t code = tlvEncodeValueU8(pEncoder, pNode->scanSeq[0]);
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeValueU8(pEncoder, pNode->scanSeq[1]);
   }
   if (TSDB_CODE_SUCCESS == code) {
-    code = tlvEncodeValueI64(pEncoder, pNode->scanRange.skey);
+    code = tlvEncodeValueI64(pEncoder, legacyRange.skey);
   }
   if (TSDB_CODE_SUCCESS == code) {
-    code = tlvEncodeValueI64(pEncoder, pNode->scanRange.ekey);
+    code = tlvEncodeValueI64(pEncoder, legacyRange.ekey);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeValueDouble(pEncoder, pNode->ratio);
@@ -4186,6 +4267,20 @@ static int32_t physiTableScanNodeToMsg(const void* pObj, STlvEncoder* pEncoder) 
   if (TSDB_CODE_SUCCESS == code && pNode->pAlignCols != NULL) {
     code = tlvEncodeObj(pEncoder, PHY_TABLE_SCAN_CODE_ALIGN_COLS, nodeListToMsg, pNode->pAlignCols);
   }
+  if (code == TSDB_CODE_SUCCESS && (pNode->alignSourceRange || pNode->alignSeedMode != ALIGN_SEED_NONE)) {
+    code = tlvEncodeObj(pEncoder, PHY_TABLE_SCAN_CODE_ALIGN_RANGE, alignScanRangeToMsg, pNode);
+  }
+  if (code == TSDB_CODE_SUCCESS && pNode->alignSeedMode != ALIGN_SEED_NONE) {
+    code = tlvEncodeU8(pEncoder, PHY_TABLE_SCAN_CODE_ALIGN_SEED_MODE, pNode->alignSeedMode);
+    if (code == TSDB_CODE_SUCCESS && taosArrayGetSize(pNode->pAlignSeedPrevCols) > 0) {
+      code = tlvEncodeObj(pEncoder, PHY_TABLE_SCAN_CODE_ALIGN_SEED_PREV_COLS,
+                          alignSeedColsToMsg, pNode->pAlignSeedPrevCols);
+    }
+    if (code == TSDB_CODE_SUCCESS && taosArrayGetSize(pNode->pAlignSeedNextCols) > 0) {
+      code = tlvEncodeObj(pEncoder, PHY_TABLE_SCAN_CODE_ALIGN_SEED_NEXT_COLS,
+                          alignSeedColsToMsg, pNode->pAlignSeedNextCols);
+    }
+  }
 
   return code;
 }
@@ -4281,6 +4376,7 @@ static int32_t msgToPhysiTableScanNode(STlvDecoder* pDecoder, void* pObj) {
   pNode->lastScanType = LAST_SCAN_NONE;
   pNode->intervalLimit = 0;
 
+  STlv* alignRange = NULL;
   int32_t code = TSDB_CODE_SUCCESS;
   STlv*   pTlv = NULL;
   tlvForEach(pDecoder, pTlv, code) {
@@ -4353,6 +4449,18 @@ static int32_t msgToPhysiTableScanNode(STlvDecoder* pDecoder, void* pObj) {
       case PHY_TABLE_SCAN_CODE_INTERVAL_LIMIT:
         code = tlvDecodeI64(pTlv, &pNode->intervalLimit);
         break;
+      case PHY_TABLE_SCAN_CODE_ALIGN_RANGE:
+        alignRange = pTlv;
+        break;
+      case PHY_TABLE_SCAN_CODE_ALIGN_SEED_MODE:
+        code = tlvDecodeU8(pTlv, &pNode->alignSeedMode);
+        break;
+      case PHY_TABLE_SCAN_CODE_ALIGN_SEED_PREV_COLS:
+        code = tlvDecodeObjFromTlv(pTlv, msgToAlignSeedCols, &pNode->pAlignSeedPrevCols);
+        break;
+      case PHY_TABLE_SCAN_CODE_ALIGN_SEED_NEXT_COLS:
+        code = tlvDecodeObjFromTlv(pTlv, msgToAlignSeedCols, &pNode->pAlignSeedNextCols);
+        break;
       case PHY_TABLE_SCAN_CODE_ALIGN_COLS:
         code = msgToNodeListFromTlv(pTlv, (void**)&pNode->pAlignCols);
         break;
@@ -4361,6 +4469,12 @@ static int32_t msgToPhysiTableScanNode(STlvDecoder* pDecoder, void* pObj) {
     }
   }
 
+  if (code == TSDB_CODE_SUCCESS && alignRange != NULL) {
+    code = tlvDecodeObjFromTlv(alignRange, msgToAlignScanRange, pNode);
+  } else if (code == TSDB_CODE_SUCCESS && pNode->pAlignCols != NULL) {
+    // Legacy optimizers could derive a join range independently of TIME_ALIGN.
+    pNode->scanRange = TSWINDOW_INITIALIZER;
+  }
   return code;
 }
 
@@ -6058,7 +6172,10 @@ static int32_t msgToPhysiExternalWindowNode(STlvDecoder* pDecoder, void* pObj) {
   return code;
 }
 
-enum { PHY_STATE_CODE_WINDOW = 1, PHY_STATE_CODE_KEY, PHY_STATE_CODE_TRUE_FOR_DURATION, PHY_STATE_CODE_EXTEND_OPTION, PHY_STATE_CODE_TRUE_FOR_TYPE, PHY_STATE_CODE_TRUE_FOR_COUNT };
+enum { PHY_STATE_CODE_WINDOW = 1, PHY_STATE_CODE_KEY, PHY_STATE_CODE_TRUE_FOR_DURATION, PHY_STATE_CODE_EXTEND_OPTION,
+       PHY_STATE_CODE_TRUE_FOR_TYPE, PHY_STATE_CODE_TRUE_FOR_COUNT, PHY_STATE_CODE_START_TRUE_FOR_TYPE,
+       PHY_STATE_CODE_START_TRUE_FOR_COUNT, PHY_STATE_CODE_START_TRUE_FOR_DURATION, PHY_STATE_CODE_END_TRUE_FOR_TYPE,
+       PHY_STATE_CODE_END_TRUE_FOR_COUNT, PHY_STATE_CODE_END_TRUE_FOR_DURATION, PHY_STATE_CODE_ZEROTHS };
 
 static int32_t physiStateWindowNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
   const SStateWindowPhysiNode* pNode = (const SStateWindowPhysiNode*)pObj;
@@ -6066,6 +6183,9 @@ static int32_t physiStateWindowNodeToMsg(const void* pObj, STlvEncoder* pEncoder
   int32_t code = tlvEncodeObj(pEncoder, PHY_STATE_CODE_WINDOW, physiWindowNodeToMsg, &pNode->window);
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeObj(pEncoder, PHY_STATE_CODE_KEY, nodeListToMsg, pNode->pStateKeys);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeObj(pEncoder, PHY_STATE_CODE_ZEROTHS, nodeListToMsg, pNode->pStateZeroths);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeI32(pEncoder, PHY_STATE_CODE_TRUE_FOR_TYPE, pNode->trueForType);
@@ -6078,6 +6198,24 @@ static int32_t physiStateWindowNodeToMsg(const void* pObj, STlvEncoder* pEncoder
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeI32(pEncoder, PHY_STATE_CODE_EXTEND_OPTION, pNode->extendOption);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeI32(pEncoder, PHY_STATE_CODE_START_TRUE_FOR_TYPE, pNode->startTrueForType);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeI32(pEncoder, PHY_STATE_CODE_START_TRUE_FOR_COUNT, pNode->startTrueForCount);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeI64(pEncoder, PHY_STATE_CODE_START_TRUE_FOR_DURATION, pNode->startTrueForDuration);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeI32(pEncoder, PHY_STATE_CODE_END_TRUE_FOR_TYPE, pNode->endTrueForType);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeI32(pEncoder, PHY_STATE_CODE_END_TRUE_FOR_COUNT, pNode->endTrueForCount);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeI64(pEncoder, PHY_STATE_CODE_END_TRUE_FOR_DURATION, pNode->endTrueForDuration);
   }
 
   return code;
@@ -6096,6 +6234,9 @@ static int32_t msgToPhysiStateWindowNode(STlvDecoder* pDecoder, void* pObj) {
       case PHY_STATE_CODE_KEY:
         code = msgToNodeListFromTlv(pTlv, (void**)&pNode->pStateKeys);
         break;
+      case PHY_STATE_CODE_ZEROTHS:
+        code = msgToNodeListFromTlv(pTlv, (void**)&pNode->pStateZeroths);
+        break;
       case PHY_STATE_CODE_TRUE_FOR_TYPE:
         code = tlvDecodeI32(pTlv, (int32_t*)&pNode->trueForType);
         break;
@@ -6107,6 +6248,25 @@ static int32_t msgToPhysiStateWindowNode(STlvDecoder* pDecoder, void* pObj) {
         break;
       case PHY_STATE_CODE_EXTEND_OPTION:
         code = tlvDecodeI32(pTlv, (int32_t*)&pNode->extendOption);
+        break;
+      case PHY_STATE_CODE_START_TRUE_FOR_TYPE:
+        code = tlvDecodeI32(pTlv, (int32_t*)&pNode->startTrueForType);
+        break;
+      case PHY_STATE_CODE_START_TRUE_FOR_COUNT:
+        code = tlvDecodeI32(pTlv, &pNode->startTrueForCount);
+        break;
+      case PHY_STATE_CODE_START_TRUE_FOR_DURATION:
+        code = tlvDecodeI64(pTlv, &pNode->startTrueForDuration);
+        break;
+      case PHY_STATE_CODE_END_TRUE_FOR_TYPE:
+        code = tlvDecodeI32(pTlv, (int32_t*)&pNode->endTrueForType);
+        break;
+      case PHY_STATE_CODE_END_TRUE_FOR_COUNT:
+        code = tlvDecodeI32(pTlv, &pNode->endTrueForCount);
+        break;
+      case PHY_STATE_CODE_END_TRUE_FOR_DURATION:
+        code = tlvDecodeI64(pTlv, &pNode->endTrueForDuration);
+        break;
       default:
         break;
     }
@@ -7017,7 +7177,6 @@ static int32_t msgToPhysiGroupCacheNode(STlvDecoder* pDecoder, void* pObj) {
   return code;
 }
 
-
 enum {
   PHY_DYN_QUERY_CTRL_CODE_BASE_NODE = 1,
   PHY_DYN_QUERY_CTRL_CODE_QUERY_TYPE,
@@ -7056,6 +7215,7 @@ enum {
   PHY_DYN_QUERY_CTRL_CODE_VTB_SCAN_TAG_REF_SOURCE_COL_ID,
   PHY_DYN_QUERY_CTRL_CODE_VTB_SCAN_TAG_REF_SOURCE_COL_TYPE,
   PHY_DYN_QUERY_CTRL_CODE_VTB_SCAN_TAG_REF_TERMINAL_COL_NAME,
+  PHY_DYN_QUERY_CTRL_CODE_NUM_VALUE_COLS,
 };
 
 static int32_t physiDynQueryCtrlNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
@@ -7130,6 +7290,9 @@ static int32_t physiDynQueryCtrlNodeToMsg(const void* pObj, STlvEncoder* pEncode
         }
         if (TSDB_CODE_SUCCESS == code) {
           code = tlvEncodeObj(pEncoder, PHY_DYN_QUERY_CTRL_CODE_VTB_SCAN_SCAN_COLS, nodeListToMsg, pNode->vtbScan.pScanCols);
+        }
+        if (code == TSDB_CODE_SUCCESS && pNode->vtbScan.numValueCols) {
+          code = tlvEncodeI32(pEncoder, PHY_DYN_QUERY_CTRL_CODE_NUM_VALUE_COLS, pNode->vtbScan.numValueCols);
         }
         if (TSDB_CODE_SUCCESS == code) {
           code = tlvEncodeU64(pEncoder, PHY_DYN_QUERY_CTRL_CODE_VTB_SCAN_UID, pNode->vtbScan.uid);
@@ -7233,6 +7396,9 @@ static int32_t msgToPhysiDynQueryCtrlNode(STlvDecoder* pDecoder, void* pObj) {
         break;
       case PHY_DYN_QUERY_CTRL_CODE_VTB_SCAN_EP_SET:
         code = tlvDecodeObjFromTlv(pTlv, msgToEpSet, &pNode->vtbScan.mgmtEpSet);
+        break;
+      case PHY_DYN_QUERY_CTRL_CODE_NUM_VALUE_COLS:
+        code = tlvDecodeI32(pTlv, &pNode->vtbScan.numValueCols);
         break;
       case PHY_DYN_QUERY_CTRL_CODE_VTB_SCAN_SCAN_COLS:
         code = msgToNodeListFromTlv(pTlv, (void**)&pNode->vtbScan.pScanCols);
@@ -7417,6 +7583,10 @@ enum {
   SUBPLAN_CODE_SUBQUERY_DEPS,
   SUBPLAN_CODE_SUBQUERY_DEPS_KNOWN,
   SUBPLAN_CODE_CHARSET,
+  SUBPLAN_CODE_STREAM_SCALAR_SUBQUERY,
+  SUBPLAN_CODE_STREAM_SUBQUERY,
+  SUBPLAN_CODE_STREAM_RUNNER_DEPLOYS,
+  SUBPLAN_CODE_STREAM_RUNNER_REPLICAS,
 };
 
 typedef struct SSubplanInlineAttrs {
@@ -7517,6 +7687,18 @@ static int32_t encodeSubplanBody(const SSubplan* pNode, STlvEncoder* pEncoder, b
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeCStr(pEncoder, SUBPLAN_CODE_CHARSET, pNode->charsetName);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->streamRunnerDeploys > 0) {
+    code = tlvEncodeI32(pEncoder, SUBPLAN_CODE_STREAM_RUNNER_DEPLOYS, pNode->streamRunnerDeploys);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->streamRunnerReplicas > 0) {
+    code = tlvEncodeI32(pEncoder, SUBPLAN_CODE_STREAM_RUNNER_REPLICAS, pNode->streamRunnerReplicas);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->streamSubquery) {
+    code = tlvEncodeBool(pEncoder, SUBPLAN_CODE_STREAM_SUBQUERY, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->streamScalarSubquery) {
+    code = tlvEncodeBool(pEncoder, SUBPLAN_CODE_STREAM_SCALAR_SUBQUERY, true);
   }
   return code;
 }
@@ -7661,6 +7843,18 @@ static int32_t msgToSubplan(STlvDecoder* pDecoder, void* pObj) {
         break;
       case SUBPLAN_CODE_SUBQUERY_DEPS:
         code = msgToSubqueryDependencies(pTlv, &pNode->pSubqueryDeps);
+        break;
+      case SUBPLAN_CODE_STREAM_RUNNER_DEPLOYS:
+        code = tlvDecodeI32(pTlv, &pNode->streamRunnerDeploys);
+        break;
+      case SUBPLAN_CODE_STREAM_RUNNER_REPLICAS:
+        code = tlvDecodeI32(pTlv, &pNode->streamRunnerReplicas);
+        break;
+      case SUBPLAN_CODE_STREAM_SUBQUERY:
+        code = tlvDecodeBool(pTlv, &pNode->streamSubquery);
+        break;
+      case SUBPLAN_CODE_STREAM_SCALAR_SUBQUERY:
+        code = tlvDecodeBool(pTlv, &pNode->streamScalarSubquery);
         break;
       case SUBPLAN_CODE_CHARSET:
         code = tlvDecodeCStr(pTlv, pNode->charsetName, sizeof(pNode->charsetName));

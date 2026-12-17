@@ -23,6 +23,7 @@
 #include "mockCatalogService.h"
 #include "planInt.h"
 #include "planner.h"
+#include "ttime.h"
 #include "stub.h"
 
 extern "C" void nodesTestSetStrictAppendFailOnce(void);
@@ -109,6 +110,38 @@ SLogicSubplan* makeLogicSubplan(int32_t groupId, int32_t level, SLogicNode* pRoo
   pSubplan->subplanType = SUBPLAN_TYPE_MERGE;
   pSubplan->pNode = pRoot;
   return pSubplan;
+}
+
+const SPhysiNode* findPhysiNode(const SPhysiNode* pNode, ENodeType type) {
+  if (pNode == nullptr) {
+    return nullptr;
+  }
+  if (nodeType(reinterpret_cast<const SNode*>(pNode)) == type) {
+    return pNode;
+  }
+  SNode* pChild = nullptr;
+  FOREACH(pChild, pNode->pChildren) {
+    const SPhysiNode* pFound = findPhysiNode(reinterpret_cast<const SPhysiNode*>(pChild), type);
+    if (pFound != nullptr) {
+      return pFound;
+    }
+  }
+  return nullptr;
+}
+
+const SPhysiNode* findPhysiNodeInPlan(const SQueryPlan* pPlan, ENodeType type) {
+  SNode* pLevelNode = nullptr;
+  FOREACH(pLevelNode, pPlan->pSubplans) {
+    SNode* pSubplanNode = nullptr;
+    FOREACH(pSubplanNode, reinterpret_cast<SNodeListNode*>(pLevelNode)->pNodeList) {
+      const SSubplan* pSubplan = reinterpret_cast<const SSubplan*>(pSubplanNode);
+      const SPhysiNode* pFound = findPhysiNode(pSubplan->pNode, type);
+      if (pFound != nullptr) {
+        return pFound;
+      }
+    }
+  }
+  return nullptr;
 }
 
 const SSubplan* findPhysicalSubplan(const SQueryPlan* pPlan, int32_t groupId) {
@@ -808,6 +841,83 @@ TEST_F(PlanBasicTest, func) {
   run("SELECT TOP(c1, 60) FROM st1");
 }
 
+namespace {
+
+const SFunctionNode* firstAggFunction(const SAggPhysiNode* pAgg) {
+  const STargetNode* pTarget = reinterpret_cast<const STargetNode*>(nodesListGetNode(pAgg->pAggFuncs, 0));
+  if (pTarget == nullptr || pTarget->pExpr == nullptr || nodeType(pTarget->pExpr) != QUERY_NODE_FUNCTION) {
+    return nullptr;
+  }
+  return reinterpret_cast<const SFunctionNode*>(pTarget->pExpr);
+}
+
+}  // namespace
+
+TEST_F(PlanBasicTest, constantAggregateParameters) {
+  useDb("root", "test");
+
+  // A constant data argument stays a VALUE parameter: no precalc column is generated and
+  // the scan keeps the SMA path so the executor can weight it by smaSourceRows.
+  runFullPlan("SELECT SUM(1) FROM t1", [](const SQueryPlan* pPlan) {
+    const SAggPhysiNode* pAgg =
+        reinterpret_cast<const SAggPhysiNode*>(findPhysiNodeInPlan(pPlan, QUERY_NODE_PHYSICAL_PLAN_HASH_AGG));
+    ASSERT_NE(nullptr, pAgg);
+    ASSERT_EQ(1, LIST_LENGTH(pAgg->pAggFuncs));
+    const SFunctionNode* pFunc = firstAggFunction(pAgg);
+    ASSERT_NE(nullptr, pFunc);
+    const SNode* pParam = nodesListGetNode(pFunc->pParameterList, 0);
+    ASSERT_NE(nullptr, pParam);
+    EXPECT_EQ(QUERY_NODE_VALUE, nodeType(const_cast<SNode*>(pParam)));
+    EXPECT_EQ(nullptr, pAgg->pExprs);
+
+    const STableScanPhysiNode* pScan =
+        reinterpret_cast<const STableScanPhysiNode*>(findPhysiNodeInPlan(pPlan, QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN));
+    ASSERT_NE(nullptr, pScan);
+    EXPECT_EQ(FUNC_DATA_REQUIRED_SMA_LOAD, pScan->dataRequired);
+  });
+
+  // COUNT(<non-NULL constant expression>) is rewritten as COUNT(ts), so the scan can skip
+  // loading block data altogether.
+  runFullPlan("SELECT COUNT(CAST(1 AS INT)) FROM t1", [](const SQueryPlan* pPlan) {
+    const SAggPhysiNode* pAgg =
+        reinterpret_cast<const SAggPhysiNode*>(findPhysiNodeInPlan(pPlan, QUERY_NODE_PHYSICAL_PLAN_HASH_AGG));
+    ASSERT_NE(nullptr, pAgg);
+    ASSERT_EQ(1, LIST_LENGTH(pAgg->pAggFuncs));
+    const SFunctionNode* pFunc = firstAggFunction(pAgg);
+    ASSERT_NE(nullptr, pFunc);
+    const SNode* pParam = nodesListGetNode(pFunc->pParameterList, 0);
+    ASSERT_NE(nullptr, pParam);
+    EXPECT_EQ(QUERY_NODE_COLUMN, nodeType(const_cast<SNode*>(pParam)));
+    EXPECT_EQ(PRIMARYKEY_TIMESTAMP_COL_ID, reinterpret_cast<const SColumnNode*>(pParam)->colId);
+    EXPECT_EQ(nullptr, pAgg->pExprs);
+
+    const STableScanPhysiNode* pScan =
+        reinterpret_cast<const STableScanPhysiNode*>(findPhysiNodeInPlan(pPlan, QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN));
+    ASSERT_NE(nullptr, pScan);
+    EXPECT_EQ(FUNC_DATA_REQUIRED_NOT_LOAD, pScan->dataRequired);
+  });
+
+  // Decimal constants keep the per-row data path; the precalc column is retained so the
+  // value is materialized for every physical row.
+  runFullPlan("SELECT SUM(CAST(1 AS DECIMAL(10,2))) FROM t1", [](const SQueryPlan* pPlan) {
+    const SAggPhysiNode* pAgg =
+        reinterpret_cast<const SAggPhysiNode*>(findPhysiNodeInPlan(pPlan, QUERY_NODE_PHYSICAL_PLAN_HASH_AGG));
+    ASSERT_NE(nullptr, pAgg);
+    ASSERT_EQ(1, LIST_LENGTH(pAgg->pAggFuncs));
+    const SFunctionNode* pFunc = firstAggFunction(pAgg);
+    ASSERT_NE(nullptr, pFunc);
+    const SNode* pParam = nodesListGetNode(pFunc->pParameterList, 0);
+    ASSERT_NE(nullptr, pParam);
+    EXPECT_EQ(QUERY_NODE_COLUMN, nodeType(const_cast<SNode*>(pParam)));
+    EXPECT_NE(nullptr, pAgg->pExprs);
+
+    const STableScanPhysiNode* pScan =
+        reinterpret_cast<const STableScanPhysiNode*>(findPhysiNodeInPlan(pPlan, QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN));
+    ASSERT_NE(nullptr, pScan);
+    EXPECT_EQ(FUNC_DATA_REQUIRED_DATA_LOAD, pScan->dataRequired);
+  });
+}
+
 TEST_F(PlanBasicTest, uniqueFunc) {
   useDb("root", "test");
 
@@ -1239,6 +1349,264 @@ TEST_F(PlanBasicTest, TimeAlignTriggerWideRawScanPreservesColumnOrder) {
     actual.push_back(reinterpret_cast<SColumnNode*>(node)->colId);
   }
   EXPECT_EQ(expected, actual);
+}
+
+TEST_F(PlanBasicTest, TimeAlignWidePhysicalScanReadsOnlyUsedColumns) {
+  constexpr int width = 128;
+  for (bool useAligned : {false, true}) {
+    auto* select = makePlanNode<SSelectStmt>(QUERY_NODE_SELECT_STMT);
+    ASSERT_NE(nullptr, select);
+    unique_ptr<SNode, decltype(&nodesDestroyNode)> ast(reinterpret_cast<SNode*>(select), nodesDestroyNode);
+    auto* table = makePlanNode<SRealTableNode>(QUERY_NODE_REAL_TABLE);
+    ASSERT_NE(nullptr, table);
+    select->pFromTable = reinterpret_cast<SNode*>(table);
+    table->pMeta = static_cast<STableMeta*>(taosMemoryCalloc(1, sizeof(STableMeta) + width * sizeof(SSchema)));
+    ASSERT_NE(nullptr, table->pMeta);
+    table->pMeta->tableType = TSDB_NORMAL_TABLE;
+    table->pMeta->tableInfo.numOfColumns = width;
+    tstrncpy(table->table.tableName, "wide", sizeof(table->table.tableName));
+    tstrncpy(table->table.tableAlias, "wide", sizeof(table->table.tableAlias));
+    table->pAlignCols = taosArrayInit(width, sizeof(SAlignOutCol));
+    ASSERT_NE(nullptr, table->pAlignCols);
+    for (int i = 0; i < width; ++i) {
+      auto& col = table->pMeta->schema[i];
+      col.colId = i + PRIMARYKEY_TIMESTAMP_COL_ID;
+      col.type = i == 0 ? TSDB_DATA_TYPE_TIMESTAMP : TSDB_DATA_TYPE_INT;
+      col.bytes = tDataTypes[col.type].bytes;
+      tsnprintf(col.name, sizeof(col.name), "c%d", i);
+      if (i == 0) continue;
+      SAlignOutCol rule = {};
+      rule.srcColId = col.colId;
+      rule.method = ALIGN_METHOD_PREV;
+      tstrncpy(rule.outName, col.name, sizeof(rule.outName));
+      ASSERT_NE(nullptr, taosArrayPush(table->pAlignCols, &rule));
+    }
+    int index = useAligned ? width - 1 : 0;
+    auto* projected = makePlanColumn(table->pMeta->schema[index].name);
+    ASSERT_NE(nullptr, projected);
+    projected->colId = table->pMeta->schema[index].colId;
+    projected->isAlignOut = useAligned;
+    tstrncpy(projected->tableAlias, "wide", sizeof(projected->tableAlias));
+    ASSERT_EQ(0, nodesListMakeStrictAppend(&select->pProjectionList, reinterpret_cast<SNode*>(projected)));
+    SPlanContext context = {};
+    context.pAstRoot = ast.get();
+    unique_ptr<SPlanContext, decltype(&planDestroyJoinPropsStore)> props(&context, planDestroyJoinPropsStore);
+    SLogicSubplan* plan = nullptr;
+    ASSERT_EQ(0, createLogicPlan(&context, &plan));
+    unique_ptr<SNode, decltype(&nodesDestroyNode)> owner(reinterpret_cast<SNode*>(plan), nodesDestroyNode);
+    auto* scan = reinterpret_cast<SScanLogicNode*>(findPostSplitNode(plan, QUERY_NODE_LOGIC_PLAN_SCAN));
+    ASSERT_NE(nullptr, scan);
+    EXPECT_EQ(useAligned ? 2 : 1, LIST_LENGTH(scan->pScanCols));
+    if (useAligned) {
+      ASSERT_EQ(1, LIST_LENGTH(scan->pAlignCols));
+      EXPECT_EQ(table->pMeta->schema[index].colId,
+                reinterpret_cast<SColumnNode*>(nodesListGetNode(scan->pAlignCols, 0))->colId);
+    } else {
+      EXPECT_EQ(nullptr, scan->pAlignCols);
+    }
+  }
+}
+
+TEST_F(PlanBasicTest, WideVirtualTimeAlignUsesTheSameSortedSlotsInAllThreeNodes) {
+  constexpr int width = 128;
+  auto makeMeta = [](int type, int count) {
+    auto* meta = static_cast<STableMeta*>(taosMemoryCalloc(1, sizeof(STableMeta) + count * sizeof(SSchema)));
+    if (!meta) return meta;
+    meta->tableType = type;
+    meta->tableInfo.numOfColumns = count;
+    for (int i = 0; i < count; ++i) {
+      auto& col = meta->schema[i];
+      col.colId = i + PRIMARYKEY_TIMESTAMP_COL_ID;
+      col.type = i == 0 ? TSDB_DATA_TYPE_TIMESTAMP : TSDB_DATA_TYPE_INT;
+      col.bytes = tDataTypes[col.type].bytes;
+      tsnprintf(col.name, sizeof(col.name), "c%d", i);
+    }
+    return meta;
+  };
+  for (int variant : {0, 1, 2}) {
+    SCOPED_TRACE(variant);
+    auto* select = makePlanNode<SSelectStmt>(QUERY_NODE_SELECT_STMT);
+    ASSERT_NE(nullptr, select);
+    unique_ptr<SNode, decltype(&nodesDestroyNode)> ast(reinterpret_cast<SNode*>(select), nodesDestroyNode);
+    auto* table = makePlanNode<SVirtualTableNode>(QUERY_NODE_VIRTUAL_TABLE);
+    ASSERT_NE(nullptr, table);
+    select->pFromTable = reinterpret_cast<SNode*>(table);
+    table->pMeta = makeMeta(TSDB_SUPER_TABLE, width + 1);
+    ASSERT_NE(nullptr, table->pMeta);
+    tstrncpy(table->table.tableName, "wide", sizeof(table->table.tableName));
+    tstrncpy(table->table.tableAlias, "wide", sizeof(table->table.tableAlias));
+    table->pMeta->tableInfo.numOfColumns = width;
+    table->pMeta->tableInfo.numOfTags = 1;
+    table->outputRaw = variant == 1;
+    table->pAlignCols = taosArrayInit(width, sizeof(SAlignOutCol));
+    ASSERT_NE(nullptr, table->pAlignCols);
+    // Parser expands *:PREV: into one rule per data column.
+    for (int i = 1; i < width; ++i) {
+      if (variant != 2 && i != 7 && i != 119) continue;
+      SAlignOutCol rule{};
+      rule.srcColId = table->pMeta->schema[i].colId;
+      rule.method = ALIGN_METHOD_PREV;
+      tsnprintf(rule.outName, sizeof(rule.outName), "c%d_prev", i);
+      ASSERT_NE(nullptr, taosArrayPush(table->pAlignCols, &rule));
+    }
+    for (bool system : {false, true}) {
+      auto* child = makePlanNode<SRealTableNode>(QUERY_NODE_REAL_TABLE);
+      ASSERT_NE(nullptr, child);
+      ASSERT_EQ(0, nodesListMakeStrictAppend(&table->refTables, reinterpret_cast<SNode*>(child)));
+      child->pMeta = makeMeta(system ? TSDB_SYSTEM_TABLE : TSDB_NORMAL_TABLE, system ? 10 : width);
+      ASSERT_NE(nullptr, child->pMeta);
+      child->pVgroupList = static_cast<SVgroupsInfo*>(taosMemoryCalloc(1, sizeof(SVgroupsInfo)));
+      ASSERT_NE(nullptr, child->pVgroupList);
+      tstrncpy(child->table.tableName, system ? "ins_columns" : "wide", sizeof(child->table.tableName));
+      tstrncpy(child->table.tableAlias, child->table.tableName, sizeof(child->table.tableAlias));
+    }
+    auto* result = makePlanColumn("c119_prev");
+    ASSERT_NE(nullptr, result);
+    result->isAlignOut = true;
+    result->colId = table->pMeta->schema[119].colId;
+    tstrncpy(result->tableAlias, "wide", sizeof(result->tableAlias));
+    ASSERT_EQ(0, nodesListMakeStrictAppend(&select->pProjectionList, reinterpret_cast<SNode*>(result)));
+    SPlanContext context{};
+    context.pAstRoot = ast.get();
+    unique_ptr<SPlanContext, decltype(&planDestroyJoinPropsStore)> props(&context, planDestroyJoinPropsStore);
+    SLogicSubplan* plan = nullptr;
+    ASSERT_EQ(0, createLogicPlan(&context, &plan));
+    unique_ptr<SNode, decltype(&nodesDestroyNode)> owner(reinterpret_cast<SNode*>(plan), nodesDestroyNode);
+    auto* vscan = reinterpret_cast<SVirtualScanLogicNode*>(findPostSplitNode(plan, QUERY_NODE_LOGIC_PLAN_VIRTUAL_TABLE_SCAN));
+    auto* dyn = reinterpret_cast<SDynQueryCtrlLogicNode*>(findPostSplitNode(plan, QUERY_NODE_LOGIC_PLAN_DYN_QUERY_CTRL));
+    ASSERT_NE(nullptr, vscan);
+    ASSERT_NE(nullptr, dyn);
+    SScanLogicNode* real = nullptr;
+    SNode* child = nullptr;
+    FOREACH(child, vscan->node.pChildren) {
+      if (nodeType(child) == QUERY_NODE_LOGIC_PLAN_SCAN &&
+          reinterpret_cast<SScanLogicNode*>(child)->scanType == SCAN_TYPE_TABLE) {
+        real = reinterpret_cast<SScanLogicNode*>(child);
+      }
+    }
+    ASSERT_NE(nullptr, real);
+    vector<col_id_t> expected;
+    for (int i = 0; i < width; ++i) {
+      if (variant != 0 || i == 0 || i == 7 || i == 119) expected.push_back(table->pMeta->schema[i].colId);
+    }
+    for (auto* cols : {real->pScanCols, vscan->pScanCols, dyn->vtbScan.pScanCols}) {
+      vector<col_id_t> ids;
+      SNode* node = nullptr;
+      FOREACH(node, cols) {
+        auto* col = reinterpret_cast<SColumnNode*>(node);
+        if (col->colType == COLUMN_TYPE_COLUMN) ids.push_back(col->colId);
+      }
+      EXPECT_EQ(expected, ids);
+    }
+  }
+}
+
+extern "C" int32_t planTestAlignTimeRange(SPlanContext*, SNode*, SNodeList*, int8_t, STimeWindow*, uint8_t*);
+
+TEST(TimeAlignBounds, KeepPredicateAndDeriveSeedDirectionOrSpan) {
+  constexpr int64_t timestamp = 1750046400000;
+  for (bool lower : {true, false}) {
+    auto* op = makePlanNode<SOperatorNode>(QUERY_NODE_OPERATOR);
+    ASSERT_NE(nullptr, op);
+    unique_ptr<SNode, decltype(&nodesDestroyNode)> owner(reinterpret_cast<SNode*>(op), nodesDestroyNode);
+    op->opType = lower ? OP_TYPE_GREATER_EQUAL : OP_TYPE_LOWER_EQUAL;
+    op->node.resType.type = TSDB_DATA_TYPE_BOOL;
+    op->node.resType.bytes = 1;
+    auto* ts = makePlanColumn("ts");
+    ASSERT_NE(nullptr, ts);
+    ts->colId = PRIMARYKEY_TIMESTAMP_COL_ID;
+    ts->node.resType.type = TSDB_DATA_TYPE_TIMESTAMP;
+    ts->node.resType.bytes = sizeof(int64_t);
+    op->pLeft = reinterpret_cast<SNode*>(ts);
+    ASSERT_EQ(0, nodesMakeValueNodeFromTimestamp(timestamp, &op->pRight));
+    SNode* original = nullptr;
+    ASSERT_EQ(0, nodesCloneNode(owner.get(), &original));
+    unique_ptr<SNode, decltype(&nodesDestroyNode)> originalGuard(original, nodesDestroyNode);
+    for (auto method : {ALIGN_METHOD_PREV, ALIGN_METHOD_NEXT}) {
+      for (char unit : {'-', 's', 'n'}) {
+        auto* col = makePlanColumn("v");
+        ASSERT_NE(nullptr, col);
+        col->alignMethod = method;
+        col->alignHasSpan = unit != '-';
+        col->alignSpanUnit = unit;
+        col->alignSpanValue = unit == 'n' ? 1 : 10;
+        SNodeList* cols = nullptr;
+        ASSERT_EQ(0, nodesListMakeStrictAppend(&cols, reinterpret_cast<SNode*>(col)));
+        unique_ptr<SNodeList, decltype(&nodesDestroyList)> guard(cols, nodesDestroyList);
+        SPlanContext plan{};
+        STimeWindow range{};
+        uint8_t mode = 0;
+        ASSERT_EQ(0, planTestAlignTimeRange(&plan, owner.get(), cols, TSDB_TIME_PRECISION_MILLI, &range, &mode));
+        if (method == ALIGN_METHOD_PREV) {
+          STimeWindow streamRange{};
+          uint8_t     streamMode = ALIGN_SEED_NONE;
+          plan.streamCxt.isCalc = true;
+          ASSERT_EQ(0, planTestAlignTimeRange(&plan, owner.get(), cols, TSDB_TIME_PRECISION_MILLI, &streamRange,
+                                              &streamMode));
+          EXPECT_EQ(range.skey, streamRange.skey);
+          EXPECT_EQ(range.ekey, streamRange.ekey);
+          EXPECT_EQ(mode, streamMode);
+        }
+        EXPECT_TRUE(nodesEqualNode(original, owner.get()));
+        bool needsBound = lower == (method == ALIGN_METHOD_PREV);
+        EXPECT_EQ(needsBound && unit == '-' ? (lower ? ALIGN_SEED_PREV : ALIGN_SEED_NEXT) : ALIGN_SEED_NONE, mode);
+        int64_t bound = lower ? range.skey : range.ekey;
+        EXPECT_EQ(lower ? TSKEY_MAX : TSKEY_MIN, lower ? range.ekey : range.skey);
+        if (!needsBound || unit == '-') EXPECT_EQ(timestamp, bound);
+        else if (unit == 's') EXPECT_EQ(timestamp + (lower ? -10000 : 10000), bound);
+        else {
+          int64_t delta = lower ? timestamp - bound : bound - timestamp;
+          EXPECT_GE(delta, INT64_C(28) * 86400000);
+          EXPECT_LE(delta, INT64_C(36) * 86400000);
+        }
+        if (needsBound && unit == 's') {
+          auto* unlimited = makePlanColumn("w");
+          ASSERT_NE(nullptr, unlimited);
+          unlimited->alignMethod = method;
+          ASSERT_EQ(0, nodesListStrictAppend(cols, reinterpret_cast<SNode*>(unlimited)));
+          ASSERT_EQ(0, planTestAlignTimeRange(&plan, owner.get(), cols, TSDB_TIME_PRECISION_MILLI, &range, &mode));
+          EXPECT_EQ(lower ? ALIGN_SEED_PREV : ALIGN_SEED_NEXT, mode);
+          EXPECT_EQ(timestamp, lower ? range.skey : range.ekey);
+        }
+      }
+    }
+  }
+}
+
+TEST(TimeAlignBounds, ConservativeClosedInterval) {
+  for (int8_t coarse = 0; coarse < TSDB_TIME_PRECISION_NANO; ++coarse) {
+    for (int8_t fine = coarse + 1; fine <= TSDB_TIME_PRECISION_NANO; ++fine) {
+      int64_t factor = fine - coarse == 2 ? 1000000 : 1000;
+      EXPECT_EQ(2 * factor, convertTimeAlignBound(2, coarse, fine, false));
+      EXPECT_EQ(3 * factor - 1, convertTimeAlignBound(2, coarse, fine, true));
+      EXPECT_EQ(-3 * factor + 1, convertTimeAlignBound(-2, coarse, fine, false));
+      EXPECT_EQ(-2 * factor, convertTimeAlignBound(-2, coarse, fine, true));
+      EXPECT_EQ(1 - factor, convertTimeAlignBound(0, coarse, fine, false));
+      EXPECT_EQ(factor - 1, convertTimeAlignBound(0, coarse, fine, true));
+      EXPECT_EQ(-3, convertTimeAlignBound(-2 * factor - 1, fine, coarse, false));
+      EXPECT_EQ(3, convertTimeAlignBound(2 * factor + 1, fine, coarse, true));
+      EXPECT_EQ(INT64_MIN, convertTimeAlignBound(INT64_MIN + 1, coarse, fine, false));
+      EXPECT_EQ(INT64_MAX, convertTimeAlignBound(INT64_MAX - 1, coarse, fine, true));
+    }
+  }
+}
+
+TEST(VtableScanBounds, FinerSourceCoversFullVirtualTick) {
+  constexpr int64_t T = INT64_C(1704067200000);
+  EXPECT_EQ(T * 1000, convertVtableScanBound(T, TSDB_TIME_PRECISION_MILLI, TSDB_TIME_PRECISION_MICRO, false));
+  EXPECT_EQ((T + 9999) * 1000 + 999,
+            convertVtableScanBound(T + 9999, TSDB_TIME_PRECISION_MILLI, TSDB_TIME_PRECISION_MICRO, true));
+  EXPECT_EQ((T + 9999) * 1000000 + 999999,
+            convertVtableScanBound(T + 9999, TSDB_TIME_PRECISION_MILLI, TSDB_TIME_PRECISION_NANO, true));
+
+  EXPECT_EQ(-999, convertVtableScanBound(0, TSDB_TIME_PRECISION_MILLI, TSDB_TIME_PRECISION_MICRO, false));
+  EXPECT_EQ(999, convertVtableScanBound(0, TSDB_TIME_PRECISION_MILLI, TSDB_TIME_PRECISION_MICRO, true));
+  EXPECT_EQ(-2999, convertVtableScanBound(-2, TSDB_TIME_PRECISION_MILLI, TSDB_TIME_PRECISION_MICRO, false));
+  EXPECT_EQ(-2000, convertVtableScanBound(-2, TSDB_TIME_PRECISION_MILLI, TSDB_TIME_PRECISION_MICRO, true));
+
+  EXPECT_EQ(T, convertVtableScanBound(T, TSDB_TIME_PRECISION_MILLI, TSDB_TIME_PRECISION_MILLI, true));
+  EXPECT_EQ(TSKEY_MIN, convertVtableScanBound(TSKEY_MIN, TSDB_TIME_PRECISION_MILLI, TSDB_TIME_PRECISION_MICRO, true));
+  EXPECT_EQ(TSKEY_MAX, convertVtableScanBound(TSKEY_MAX, TSDB_TIME_PRECISION_MILLI, TSDB_TIME_PRECISION_MICRO, true));
 }
 
 static void rejectPostSplitMultiGroupProducer(SLogicSubplan* pSubplan) {

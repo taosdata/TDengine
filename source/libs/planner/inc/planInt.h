@@ -205,6 +205,7 @@ uint64_t planCondRejectsNull(const SNode* pCondition, uint64_t inputs,
 // Call after classifying conditions and refreshing rewritten children.
 void    planRefreshJoinRewriteOrder(SJoinLogicNode* pJoin);
 int32_t planPrepareAsofJoinTimeCondition(SJoinLogicNode* pJoin);
+SNode*  asofJoinInputTimeColumn(SNode* pExpr);
 int32_t planRetainJoinTimeKeyTarget(SLogicNode* pChild, SNode* pKey);
 int32_t optimizeLogicPlan(SPlanContext* pCxt, SLogicSubplan* pLogicSubplan);
 int32_t planPushDownReferenceLimit(SLogicSubplan* pLogicSubplan, bool* pOptimized);
@@ -253,6 +254,7 @@ SNode* planGetTemporalJoinTimeCond(const SJoinLogicNode* pJoin);
 int32_t planCreateIsNotNullCond(const SNode* pExpr, SNode** ppCond);
 int32_t planCreateJoinInputSort(SLogicNode* pChild, SNode* pKey, EOrder order,
                                 SLogicNode** ppSort);
+SColumnNode* planSingleDataColumn(SNode* pExpr);
 void planSetParentOrder(SLogicNode* pNode, EOrder order,
                         SLogicNode* pNodeForcePropagate);
 // Defined in planSpliter.c; shared so planReplaceMergeWithSort builds the same
@@ -284,6 +286,9 @@ void rewriteTargetsWithResId(SNodeList* pTargets);
 bool checkScanLogicNode(SLogicNode* pNode);
 bool inStreamCalcClause(SPlanContext* pCxt);
 bool inStreamTriggerClause(SPlanContext* pCxt);
+// streamVtableScanPrune decision for a stream vtable scan.
+bool planStreamVtableScanPruneEnabled(bool isCalc, bool isTrigger, bool topicQuery, bool hasAlignCols,
+                                      bool hasExternalRef);
 
 #ifdef __cplusplus
 }

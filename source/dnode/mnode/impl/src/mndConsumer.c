@@ -162,6 +162,11 @@ END:
   return code;
 }
 
+bool mndConsumerIsOffLine(int32_t hbStatus, int32_t pollStatus, const SMqConsumerObj *pConsumer) {
+  return hbStatus * tsMqRebalanceInterval * 1000 >= pConsumer->sessionTimeoutMs ||
+         pollStatus * tsMqRebalanceInterval * 1000 >= pConsumer->maxPollIntervalMs;
+}
+
 static int32_t mndProcessConsumerClearMsg(SRpcMsg *pMsg) {
   if (pMsg == NULL || pMsg->pCont == NULL) {
     return TSDB_CODE_INVALID_PARA;
@@ -176,8 +181,31 @@ static int32_t mndProcessConsumerClearMsg(SRpcMsg *pMsg) {
 
   MND_TMQ_RETURN_CHECK(mndAcquireConsumer(pMnode, pClearMsg->consumerId, &pConsumer));
   taosRLockLatch(&pConsumer->lock);
+
+  // The clear decision was made on a rebalance tick (checkOneConsumer). This queued message
+  // executes later; in between the consumer may have re-subscribed (unsubscribe -> resubscribe),
+  // which flips it back to REBALANCE and repopulates topics. Clearing it then would wrongly kill a
+  // live consumer and make poll return TSDB_CODE_MND_CONSUMER_NOT_EXIST (0x3e6). Re-check that the
+  // consumer is still clear-eligible (offline, or settled unsubscribed) and skip otherwise.
+  int32_t status = atomic_load_32(&pConsumer->status);
+  int32_t hbStatus = atomic_load_32(&pConsumer->hbStatus);
+  int32_t pollStatus = atomic_load_32(&pConsumer->pollStatus);
   mInfo("consumer:0x%" PRIx64 " needs to be cleared, status %s", pClearMsg->consumerId,
-        mndConsumerStatusName(pConsumer->status));
+        mndConsumerStatusName(status));
+
+  bool settledEmpty = status == MQ_CONSUMER_STATUS_READY && taosArrayGetSize(pConsumer->currentTopics) == 0 &&
+                      taosArrayGetSize(pConsumer->rebNewTopics) == 0 &&
+                      taosArrayGetSize(pConsumer->rebRemovedTopics) == 0;
+  if (!mndConsumerIsOffLine(hbStatus, pollStatus, pConsumer) && !settledEmpty) {
+    // Log the observed state (status, hb/poll counters, pending topic changes) instead of assuming a
+    // re-subscribe: an offline REBALANCE consumer whose heartbeat just reset the counters also lands
+    // here, and logging "re-subscribed" would misattribute the skip to a subscribe request.
+    mInfo("consumer:0x%" PRIx64 " skip stale clear: status %d(%s), hb:%d, poll:%d, current:%d, new:%d, removed:%d",
+          pClearMsg->consumerId, status, mndConsumerStatusName(status), hbStatus, pollStatus,
+          (int)taosArrayGetSize(pConsumer->currentTopics), (int)taosArrayGetSize(pConsumer->rebNewTopics),
+          (int)taosArrayGetSize(pConsumer->rebRemovedTopics));
+    goto END;
+  }
 
   MND_TMQ_RETURN_CHECK(tNewSMqConsumerObj(pConsumer->consumerId, pConsumer->cgroup, CONSUMER_CLEAR, NULL, NULL, &pConsumerNew));
 
@@ -1099,6 +1127,10 @@ void mndReleaseConsumer(SMnode *pMnode, SMqConsumerObj *pConsumer) {
   sdbRelease(pSdb, pConsumer);
 }
 
+// Positions of the expensive columns in consumerSchema.
+#define MND_CONSUMER_TOPICS_COL_IDX     6
+#define MND_CONSUMER_PARAMETERS_COL_IDX 10
+
 static int32_t buildResult(SMqConsumerObj *pConsumer, SShowObj *pShow, SSDataBlock *pBlock, int32_t numOfRows, const char* showTopic, bool hasTopic) {
   int32_t         code = 0;
   int32_t         lino = 0;
@@ -1106,6 +1138,8 @@ static int32_t buildResult(SMqConsumerObj *pConsumer, SShowObj *pShow, SSDataBlo
   int32_t          cols = 0;
   char * parasStr = NULL;
   char           *status = NULL;
+  bool             needTopics = mndShowColRequested(pShow, MND_CONSUMER_TOPICS_COL_IDX);
+  bool             needParams = mndShowColRequested(pShow, MND_CONSUMER_PARAMETERS_COL_IDX);
 
   PRINT_LOG_START
   // consumer id
@@ -1162,7 +1196,9 @@ static int32_t buildResult(SMqConsumerObj *pConsumer, SShowObj *pShow, SSDataBlo
   // one subscribed topic
   pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
   MND_TMQ_NULL_CHECK(pColInfo);
-  if (hasTopic) {
+  if (!needTopics) {
+    colDataSetNULL(pColInfo, numOfRows);
+  } else if (hasTopic) {
     char        topic[TSDB_TOPIC_FNAME_LEN + VARSTR_HEADER_SIZE] = {0};
     mndTopicGetShowName(showTopic, topic + VARSTR_HEADER_SIZE);
     *(VarDataLenT *)(topic) = strlen(topic + VARSTR_HEADER_SIZE);
@@ -1186,19 +1222,23 @@ static int32_t buildResult(SMqConsumerObj *pConsumer, SShowObj *pShow, SSDataBlo
   MND_TMQ_NULL_CHECK(pColInfo);
   MND_TMQ_RETURN_CHECK(colDataSetVal(pColInfo, numOfRows, (const char *)&pConsumer->rebalanceTime, pConsumer->rebalanceTime == 0));
 
-  char         buf[TSDB_OFFSET_LEN] = {0};
-  STqOffsetVal pVal = {.type = pConsumer->resetOffsetCfg};
-  tFormatOffset(buf, TSDB_OFFSET_LEN, &pVal);
-
-  parasStr = taosMemoryCalloc(1, pShow->pMeta->pSchemas[cols].bytes);
-  MND_TMQ_NULL_CHECK(parasStr);
-  (void)snprintf(varDataVal(parasStr), pShow->pMeta->pSchemas[cols].bytes - VARSTR_HEADER_SIZE, "tbname:%d,commit:%d,interval:%dms,reset:%s", pConsumer->withTbName,
-          pConsumer->autoCommit, pConsumer->autoCommitInterval, buf);
-  varDataSetLen(parasStr, strlen(varDataVal(parasStr)));
-
   pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
   MND_TMQ_NULL_CHECK(pColInfo);
-  MND_TMQ_RETURN_CHECK(colDataSetVal(pColInfo, numOfRows, (const char *)parasStr, false));
+  if (needParams) {
+    char         buf[TSDB_OFFSET_LEN] = {0};
+    STqOffsetVal pVal = {.type = pConsumer->resetOffsetCfg};
+    tFormatOffset(buf, TSDB_OFFSET_LEN, &pVal);
+
+    parasStr = taosMemoryCalloc(1, pShow->pMeta->pSchemas[cols - 1].bytes);
+    MND_TMQ_NULL_CHECK(parasStr);
+    (void)snprintf(varDataVal(parasStr), pShow->pMeta->pSchemas[cols - 1].bytes - VARSTR_HEADER_SIZE,
+                   "tbname:%d,commit:%d,interval:%dms,reset:%s", pConsumer->withTbName, pConsumer->autoCommit,
+                   pConsumer->autoCommitInterval, buf);
+    varDataSetLen(parasStr, strlen(varDataVal(parasStr)));
+    MND_TMQ_RETURN_CHECK(colDataSetVal(pColInfo, numOfRows, (const char *)parasStr, false));
+  } else {
+    colDataSetNULL(pColInfo, numOfRows);
+  }
 
   // rebalance time
   pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
@@ -1303,7 +1343,12 @@ static int32_t mndRetrieveConsumer(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *
 
 END:
   sdbRelease(pSdb, pConsumer);
-  sdbCancelFetch(pSdb, pShow->pIter);
+  if (code != 0) {
+    if (pShow->pIter != NULL) {
+      sdbCancelFetch(pSdb, pShow->pIter);
+      pShow->pIter = NULL;
+    }
+  }
   mndReleaseUser(pMnode, pOperUser);
   if (code != 0) {
     mError("show consumer failed, code:%d", code);

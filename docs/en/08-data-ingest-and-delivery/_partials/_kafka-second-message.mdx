@@ -1,0 +1,21 @@
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
+Send the second message on the same Docker host. Its timestamp is 1000 milliseconds later than the first and its temperature is `24.5`, to verify continuous consumption:
+
+<Tabs groupId="operating-system">
+<TabItem value="linux" label="Linux">
+
+```bash
+printf '%s\n' '{"device":"d001","ts":1795132801000,"temperature":24.5}' | docker exec -i taosx-kafka-demo /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:29092 --topic taosx_quickstart
+```
+
+</TabItem>
+<TabItem value="windows" label="Windows">
+
+```powershell
+'{"device":"d001","ts":1795132801000,"temperature":24.5}' | docker exec -i taosx-kafka-demo /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:29092 --topic taosx_quickstart
+```
+
+</TabItem>
+</Tabs>

@@ -28,6 +28,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+import uuid
 import zipfile
 from pathlib import Path, PurePosixPath
 from xml.etree import ElementTree
@@ -65,6 +66,8 @@ STRAWBERRY_PERL_SHA256 = "6a081a811781c30aca51dbc036afd93092af91e3297901f02c1704
 STRAWBERRY_PERL_URL = f"{EXTERNALS_MIRROR_URL}/{STRAWBERRY_PERL_ARCHIVE}"
 SERIAL_CTEST_PATTERN = "timerTest|cunit_test|pcre.*|example.*|clientTest|connectOptionsTest|tmqTest|taoscTest|cosTest|tcs_test|osFileTests|idxFstTest"
 CTEST_READY_TIMEOUT_SECONDS = 300
+CTEST_HOST = "localhost"
+CTEST_PORT = 6030
 GIT_LOCK_WAIT_SECONDS = 60
 WINDOWS_CMAKE_BUILD_TYPE = "Debug"
 
@@ -154,7 +157,24 @@ def stop_process_images(names):
         # taskkill returns 128 when no matching process is running.
         print(f"[windows-ci] stop {name}.exe: exit={result.returncode}; {result.stdout.strip()}", flush=True)
         if result.returncode not in (0, 128):
-            errors.append(f"cleanup failed stopping {name}.exe: exit={result.returncode}")
+            import psutil
+
+            remaining = []
+            try:
+                for process in psutil.process_iter(["name"]):
+                    if (process.info["name"] or "").lower() == f"{name}.exe".lower():
+                        remaining.append(process)
+                # At most 15 additional seconds per image, only after taskkill fails.
+                _, alive = psutil.wait_procs(remaining, timeout=15)
+            except psutil.Error as error:
+                errors.append(f"cannot verify {name}.exe cleanup: {error}")
+                continue
+            if alive:
+                errors.append(f"cleanup failed stopping {name}.exe: exit={result.returncode}; "
+                              f"remaining PIDs: {', '.join(str(process.pid) for process in alive)}")
+            else:
+                print(f"[windows-ci] stop {name}.exe: exit={result.returncode} but no matching "
+                      "process remains; continuing", flush=True)
     if errors:
         raise RuntimeError("; ".join(errors))
 
@@ -749,7 +769,21 @@ def ensure_oracle_client(source_dir, debug_dir):
         fail(f"19c Oracle Instant Client did not stage into {staged}")
 
 
-def build(source_dir, debug_dir):
+def run_logged_build(jom, debug_dir, environment, artifact_dir):
+    build_log = debug_dir / "build.log"
+    log_file = build_log.open("w", encoding="utf-8")
+    try:
+        with log_file:
+            return run([jom, "-j8"], cwd=debug_dir, env=environment, stdout=log_file, stderr=subprocess.STDOUT)
+    finally:
+        try:
+            artifact_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(build_log, artifact_dir / build_log.name)
+        except OSError as error:
+            print(f"[windows-ci] could not preserve build log: {error}", flush=True)
+
+
+def build(source_dir, debug_dir, artifact_dir):
     require_env("TD_ENTERPRISE_EDITION_SIGNATURE_SALT")
     sync_source(source_dir)
     remove_build_directory(debug_dir)
@@ -789,11 +823,9 @@ def build(source_dir, debug_dir):
     environment["VSLANG"] = "1033"
     if run(configure, cwd=debug_dir, env=environment).returncode:
         fail("cmake failed")
-    build_log = debug_dir / "build.log"
-    with build_log.open("w", encoding="utf-8") as log_file:
-        build_result = run([jom, "-j8"], cwd=debug_dir, env=environment, stdout=log_file, stderr=subprocess.STDOUT)
+    build_result = run_logged_build(jom, debug_dir, environment, artifact_dir)
     if build_result.returncode:
-        tail(build_log, 300)
+        tail(debug_dir / "build.log", 300)
         fail(f"jom build failed with exit code {build_result.returncode}")
     for binary in BUILD_BINARIES:
         if not (debug_dir / "build" / "bin" / binary).exists():
@@ -815,6 +847,25 @@ def write_ctest_failure_junit(path, name, message):
     case = ElementTree.SubElement(suite, "testcase", name=name, classname="windows.ctest")
     ElementTree.SubElement(case, "failure", message=message).text = message
     ElementTree.ElementTree(suite).write(path, encoding="utf-8", xml_declaration=True)
+
+
+def append_ctest_failure_junit(path, name, message):
+    """Keep completed CTest cases when infrastructure fails after the tests."""
+    if not path.exists():
+        write_ctest_failure_junit(path, name, message)
+        return
+    tree = ElementTree.parse(path)
+    root = tree.getroot()
+    suite = root
+    if root.tag == "testsuites":
+        suite = ElementTree.SubElement(root, "testsuite", name=name)
+    case = ElementTree.SubElement(suite, "testcase", name=name, classname="windows.ctest")
+    ElementTree.SubElement(case, "failure", message=message).text = message
+    elements = [suite] if suite is root else [suite, root]
+    for element in elements:
+        for key in ("tests", "failures"):
+            element.set(key, str(int(element.get(key, "0")) + 1))
+    tree.write(path, encoding="utf-8", xml_declaration=True)
 
 
 def run_ctest_command(ctest_dir, debug_dir, group, *, include_pattern=None, exclude_pattern=None, jobs=1, env=None):
@@ -906,34 +957,209 @@ def print_ctest_failure_logs(debug_dir, failures):
     print("\x1b[31m" + "=" * 80 + "\x1b[0m")
 
 
-def run_ctest(source_dir, debug_dir, ctest_dir, env=None):
-    taosd, taos = (debug_dir / "build" / "bin" / name for name in ("taosd.exe", "taos.exe"))
-    stdout_log, stderr_log, health_log = (debug_dir / name for name in ("taosd-ctest.stdout.log", "taosd-ctest.stderr.log", "taosd-ctest-health.log"))
-    parallel_result = 1
-    with stdout_log.open("w", encoding="utf-8") as stdout_file, stderr_log.open("w", encoding="utf-8") as stderr_file:
-        server = subprocess.Popen([str(taosd)], cwd=source_dir, stdout=stdout_file, stderr=stderr_file)
-        try:
-            with health_log.open("w", encoding="utf-8") as health_file:
-                ready = False
-                deadline = time.monotonic() + CTEST_READY_TIMEOUT_SECONDS
-                while time.monotonic() < deadline and server.poll() is None:
-                    if subprocess.run([str(taos), "-s", "select 1"], stdout=health_file, stderr=subprocess.STDOUT, check=False).returncode == 0:
-                        ready = True
-                        break
-                    time.sleep(2)
-            if not ready:
-                message = f"taosd did not become query-ready within {CTEST_READY_TIMEOUT_SECONDS} seconds"
-                print(f"[windows-ci] {message}")
-                write_ctest_failure_junit(debug_dir / "junit-windows-parallel.xml", "windows-parallel-ctest", message)
-            else:
-                parallel_result = run_ctest_command(
-                    ctest_dir, debug_dir, "parallel", exclude_pattern=SERIAL_CTEST_PATTERN, jobs=4, env=env
-                )
-        finally:
-            stop_processes()
-    serial_result = run_ctest_command(
-        ctest_dir, debug_dir, "serial", include_pattern=SERIAL_CTEST_PATTERN, jobs=1, env=env
+class CTestPortError(RuntimeError):
+    pass
+
+
+def ctest_listener_pids():
+    try:
+        import psutil
+    except ImportError as error:
+        raise CTestPortError("psutil is required to verify CTest TCP port ownership") from error
+    try:
+        return {connection.pid for connection in psutil.net_connections(kind="tcp")
+                if connection.status == psutil.CONN_LISTEN and connection.laddr.port == CTEST_PORT}
+    except (OSError, psutil.Error) as error:
+        raise CTestPortError(f"cannot verify TCP port {CTEST_PORT} ownership: {error}") from error
+
+
+def ctest_port_owned_by(pid=None):
+    owners = ctest_listener_pids()
+    if owners and (pid is None or owners != {pid}):
+        listeners = ", ".join(sorted("unknown" if owner is None else str(owner) for owner in owners))
+        raise CTestPortError(f"TCP port {CTEST_PORT} has an unexpected listener (PID: {listeners})")
+    return bool(owners)
+
+
+def ctest_readiness_error(server, command, health_file, *, cwd, env):
+    database = f"ci_ctest_probe_{uuid.uuid4().hex}"
+    statements = (
+        (f"create database if not exists {database} vgroups 1", "Create OK,"),
+        (f"create table if not exists {database}.probe (ts timestamp, v int)", "Create OK,"),
+        (f"insert into {database}.probe values (now, 42)", "Insert OK,"),
+        (f"select v from {database}.probe limit 1", "Query OK, 1 row(s)"),
+        (f"drop database {database}", "Drop OK,"),
     )
+    deadline = time.monotonic() + CTEST_READY_TIMEOUT_SECONDS
+    while server.poll() is None and time.monotonic() < deadline:
+        for sql, expected in statements:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if not ctest_port_owned_by(server.pid) or server.poll() is not None:
+                break
+            try:
+                result = subprocess.run(
+                    [*command, "-s", sql], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, errors="replace", timeout=min(10, remaining), check=False, cwd=cwd, env=env,
+                )
+            except subprocess.TimeoutExpired:
+                print(f"SQL readiness command timed out: {sql}", file=health_file, flush=True)
+                break
+            print(result.stdout, file=health_file, flush=True)
+            if "0x80000800" in result.stdout.lower():
+                return "TDengine license expired (0x80000800); see taosd-ctest-health.log"
+            if result.returncode or "DB error:" in result.stdout or expected not in result.stdout:
+                break
+            if sql.startswith("select ") and not re.search(r"(?m)^\s*42\s*\|", result.stdout):
+                break
+        else:
+            return None
+        time.sleep(2)
+    if server.returncode is not None:
+        return f"taosd exited before SQL readiness (exit={server.returncode}); see taosd-ctest logs"
+    return f"taosd did not pass the SQL read/write probe within {CTEST_READY_TIMEOUT_SECONDS} seconds; see taosd-ctest-health.log"
+
+
+def stop_ctest_server(server, health_file):
+    descendants = []
+    if server.poll() is None:
+        try:
+            if os.name == "nt":
+                import psutil
+
+                try:
+                    descendants = psutil.Process(server.pid).children(recursive=True)
+                except psutil.NoSuchProcess:
+                    pass
+                if server.poll() is None:
+                    result = subprocess.run(["taskkill", "/f", "/t", "/pid", str(server.pid)],
+                                            stdout=health_file, stderr=subprocess.STDOUT, timeout=15, check=False)
+                    if result.returncode:
+                        print(f"taosd tree taskkill exit={result.returncode}", file=health_file, flush=True)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            print(f"could not stop taosd tree: {error}", file=health_file, flush=True)
+        if server.poll() is None:
+            server.kill()
+    server.wait(timeout=15)
+    if descendants:
+        _, alive = psutil.wait_procs(descendants, timeout=15)
+        if alive:
+            pids = ", ".join(str(process.pid) for process in alive)
+            message = f"CTest taosd descendants did not exit (PIDs: {pids}); preserving runtime"
+            print(message, file=health_file, flush=True)
+            raise RuntimeError(message)
+
+
+def remove_ctest_runtime(runtime, health_log):
+    # Waiting for the process is necessary but does not guarantee that Windows
+    # has released mapped files or completed pending directory deletions. Both
+    # sharing violations and nonempty directories can occur during teardown.
+    retryable_winerrors = {32, 145}
+    attempts = 12
+    for attempt in range(attempts):
+        try:
+            shutil.rmtree(runtime)
+            return
+        except OSError as error:
+            if getattr(error, "winerror", None) not in retryable_winerrors:
+                raise
+            with health_log.open("a", encoding="utf-8") as health_file:
+                print(f"CTest runtime cleanup pending (attempt {attempt + 1}/{attempts}): {error}", file=health_file)
+            if attempt == attempts - 1:
+                with health_log.open("a", encoding="utf-8") as health_file:
+                    for directory, directories, files in os.walk(runtime):
+                        print(f"Retained: {directory}: directories={directories}, files={files}",
+                              file=health_file)
+                raise RuntimeError(f"CTest runtime cleanup incomplete; remaining files retained at {runtime}") from error
+            time.sleep(min(0.5 * (attempt + 1), 2.0))
+
+
+def run_parallel_ctest(debug_dir, ctest_dir, env):
+    taosd, taos = (debug_dir.resolve() / "build" / "bin" / name for name in ("taosd.exe", "taos.exe"))
+    stdout_log, stderr_log, health_log = (debug_dir / name for name in ("taosd-ctest.stdout.log", "taosd-ctest.stderr.log", "taosd-ctest-health.log"))
+    job_id = os.environ.get("CI_JOB_ID", "")
+    job_key = job_id if re.fullmatch(r"[0-9]+", job_id) else "local"
+    runtime = Path(tempfile.mkdtemp(prefix=f"ctest-taosd-{job_key}-", dir=debug_dir.resolve()))
+    print(f"[windows-ci] isolated CTest data directory: {runtime / 'data'}", flush=True)
+    server = None
+    server_stopped = False
+    parallel_result = 1
+    endpoint = f"{CTEST_HOST}:{CTEST_PORT}"
+    isolated_keys = {"datadir", "logdir", "tempdir", "fqdn", "serverport", "firstep", "secondep", "apollourl",
+                     "testconfigdir", "stmt2testcfgdir"}
+    isolated_env = {key: value for key, value in (os.environ if env is None else env).items()
+                    if key.upper() != "TDENGINE_DRIVER"
+                    and not (key.upper().startswith("TAOS_") and key[5:].replace("_", "").lower() in isolated_keys)}
+    try:
+        with (stdout_log.open("w", encoding="utf-8") as stdout_file,
+              stderr_log.open("w", encoding="utf-8") as stderr_file,
+              health_log.open("w", encoding="utf-8") as health_file):
+            ctest_port_owned_by()
+            env_file = runtime / ".env"
+            env_file.touch()
+            (runtime / "taos.cfg").write_text(
+                f"fqdn {CTEST_HOST}\nserverPort {CTEST_PORT}\nfirstEp {endpoint}\nsecondEp {endpoint}\n"
+                f"dataDir @{runtime / 'data'}@\ntempDir @{runtime / 'tmp'}@\nlogDir @{runtime / 'log'}@\n",
+                encoding="utf-8",
+            )
+            server = subprocess.Popen([str(taosd), "-c", str(runtime), "-E", str(env_file)], cwd=runtime,
+                                      env=isolated_env, stdout=stdout_file, stderr=stderr_file)
+            try:
+                probe = [str(taos), "-c", str(runtime), "-h", CTEST_HOST, "-P", str(CTEST_PORT), "-Z", "native"]
+                message = ctest_readiness_error(server, probe, health_file, cwd=runtime, env=isolated_env)
+                if message:
+                    print(f"[windows-ci] {message}")
+                    write_ctest_failure_junit(debug_dir / "junit-windows-parallel.xml", "windows-parallel-ctest", message)
+                    return 1
+                if not ctest_port_owned_by(server.pid) or server.poll() is not None:
+                    raise CTestPortError(f"taosd lost TCP port {CTEST_PORT} before parallel CTest")
+                parallel_env = dict(isolated_env, TDENGINE_DRIVER="native", TAOS_TEST_CONFIG_DIR=str(runtime),
+                                    TAOS_STMT2_TEST_CFG_DIR=str(runtime))
+                parallel_result = run_ctest_command(
+                    ctest_dir, debug_dir, "parallel", exclude_pattern=SERIAL_CTEST_PATTERN, jobs=4, env=parallel_env
+                )
+            finally:
+                stop_ctest_server(server, health_file)
+                server_stopped = True
+    finally:
+        if server is None or server_stopped:
+            try:
+                remove_ctest_runtime(runtime, health_log)
+            except (OSError, RuntimeError) as error:
+                message = f"CTest runtime cleanup failed: {error}"
+                with health_log.open("a", encoding="utf-8") as health_file:
+                    print(message, file=health_file, flush=True)
+                append_ctest_failure_junit(debug_dir / "junit-windows-parallel.xml",
+                                           "windows-ctest-cleanup", message)
+                parallel_result = 1
+    return parallel_result
+
+
+def run_ctest(debug_dir, ctest_dir, env=None):
+    # --skip-build reuses debug_dir: only reports produced by this invocation
+    # may be retained when an infrastructure failure is appended.
+    for report in ("junit-windows-parallel.xml", "junit-windows-serial.xml", "junit-windows.xml"):
+        (debug_dir / report).unlink(missing_ok=True)
+    group = "parallel"
+    try:
+        parallel_result = run_parallel_ctest(debug_dir, ctest_dir, env)
+        group = "serial"
+        ctest_port_owned_by()
+        serial_result = run_ctest_command(
+            ctest_dir, debug_dir, "serial", include_pattern=SERIAL_CTEST_PATTERN, jobs=1, env=env
+        )
+    except Exception as error:
+        with (debug_dir / "taosd-ctest-health.log").open("a", encoding="utf-8") as health_file:
+            print(error, file=health_file)
+        append_ctest_failure_junit(debug_dir / f"junit-windows-{group}.xml",
+                                   f"windows-{group}-infrastructure", str(error))
+        if group == "parallel":
+            write_ctest_failure_junit(debug_dir / "junit-windows-serial.xml", "windows-serial-ctest",
+                                      "serial CTest not run because parallel infrastructure failed")
+        merge_ctest_junit(debug_dir)
+        print_ctest_failure_logs(debug_dir, write_ctest_failure_logs(debug_dir))
+        raise
     merge_ctest_junit(debug_dir)
     failures = write_ctest_failure_logs(debug_dir)
     print(f"[windows-ci] ctest result: parallel={parallel_result}, serial={serial_result}")
@@ -1558,6 +1784,38 @@ def print_failure_summary(stage, message, debug_dir):
     print("\x1b[31m" + "=" * 80 + "\x1b[0m", flush=True)
 
 
+def is_log_link(path):
+    metadata = path.lstat()
+    return stat.S_ISLNK(metadata.st_mode) or bool(
+        getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def prune_windows_logs(root, current, *, apply=False, now=None):
+    cutoff = (time.time() if now is None else now) - 7 * 24 * 60 * 60
+    if not root.is_dir() or any(is_log_link(path) for path in (root, *root.parents)):
+        return
+    for candidate in root.iterdir():
+        if candidate == current or not re.fullmatch(r"PR-(?:local|\d+)-\d+-job-\d+", candidate.name):
+            continue
+        try:
+            if is_log_link(candidate) or not candidate.is_dir():
+                continue
+            pending = [candidate]
+            while pending:
+                path = pending.pop()
+                if is_log_link(path) or path.stat().st_mtime >= cutoff:
+                    break
+                if path.is_dir():
+                    pending.extend(path.iterdir())
+            else:
+                print(f"[windows-ci] {'remove' if apply else 'would remove'} expired logs: {candidate}", flush=True)
+                if apply:
+                    shutil.rmtree(candidate)
+        except OSError as error:
+            print(f"[windows-ci] log retention skipped {candidate}: {error}", flush=True)
+
+
 def main():
     # GitLab consumes UTF-8, while redirected Python stdout on Windows may
     # default to GBK. Failure logs can contain Unicode outside that code page.
@@ -1568,7 +1826,13 @@ def main():
     parser.add_argument("--source-dir", type=Path, default=Path(os.environ.get("WIN_TSDB_SRC", REPOSITORY_ROOT)))
     parser.add_argument("--debug-dir", type=Path, default=Path(os.environ.get("WIN_DEBUG_DIR", REPOSITORY_ROOT / "debug")))
     parser.add_argument("--ctest-dir", type=Path, default=Path(os.environ.get("WIN_CTEST_DIR", REPOSITORY_ROOT / "debug" / "source" / "taos-community")))
-    parser.add_argument("--log-dir", type=Path, default=Path(os.environ.get("WIN_LOG_DIR", REPOSITORY_ROOT / "ci-log")) / f"PR-{os.environ.get('PARENT_MR_IID', 'local')}-{os.environ.get('CI_PIPELINE_ID', 'local')}")
+    log_root = Path(os.environ.get("WIN_LOG_DIR", REPOSITORY_ROOT / "ci-log"))
+    pipeline = os.environ.get("CI_PIPELINE_ID", "local")
+    job = os.environ.get("CI_JOB_ID", "")
+    mr = os.environ.get("PARENT_MR_IID") or "local"
+    managed_logs = os.environ.get("GITLAB_CI") == "true" and pipeline.isdecimal() and job.isdecimal()
+    log_name = f"PR-{mr}-{pipeline}" + (f"-job-{job}" if managed_logs else "")
+    parser.add_argument("--log-dir", type=Path)
     parser.add_argument("--artifact-dir", type=Path, default=Path(os.environ.get("CI_PROJECT_DIR", REPOSITORY_ROOT)) / "ci-artifacts" / "windows")
     parser.add_argument("--skip-build", action="store_true", default=os.environ.get("WIN_SKIP_BUILD", "").lower() in {"1", "true", "yes"})
     parser.add_argument("--skip-ctest", action="store_true", default=os.environ.get("WIN_SKIP_CTEST", "").lower() in {"1", "true", "yes"})
@@ -1579,6 +1843,13 @@ def main():
     parser.add_argument("--case-filter", default=os.environ.get("WIN_CASE_FILTER", ""),
                         help="run only task lines containing this substring (diagnostics)")
     arguments = parser.parse_args()
+    if arguments.log_dir is None:
+        arguments.log_dir = log_root / log_name
+        if managed_logs:
+            try:
+                prune_windows_logs(log_root, arguments.log_dir, apply=os.environ.get("WIN_LOG_RETENTION_APPLY") == "1")
+            except OSError as error:
+                print(f"[windows-ci] log retention unavailable: {error}", flush=True)
     print_host_identity()
     result = 1
     ctest_result = 1
@@ -1588,6 +1859,7 @@ def main():
     tests_started = False
     stage = "build"
     failure_message = None
+    preserve_tdengine_processes = False
     try:
         if arguments.skip_build:
             if os.environ.get("CI_COMMIT_SHA") or os.environ.get("WIN_BOOTSTRAP_SOURCE") == "true":
@@ -1595,7 +1867,7 @@ def main():
                 sync_source(arguments.source_dir)
             print("[windows-ci] build is skipped; reusing existing Windows build output")
         else:
-            build(arguments.source_dir, arguments.debug_dir)
+            build(arguments.source_dir, arguments.debug_dir, arguments.artifact_dir)
         tests_started = True
         stage = "packaging"
         packaging_test = arguments.source_dir / "source/taos-internal/packaging/tests/test_windows_mimalloc.py"
@@ -1617,7 +1889,7 @@ def main():
         else:
             stage = "ctest"
             ctest_result, ctest_failures = run_ctest(
-                arguments.source_dir, arguments.debug_dir, arguments.ctest_dir, env=packaging_env
+                arguments.debug_dir, arguments.ctest_dir, env=packaging_env
             )
         stage = "pytest"
         if arguments.skip_pytest:
@@ -1636,11 +1908,14 @@ def main():
             stage = "tests"
             failure_message = f"ctest={ctest_result}, pytest={pytest_result}; see failure logs above"
     except Exception as error:
+        preserve_tdengine_processes = isinstance(error, CTestPortError)
         failure_message = str(error)
         result = 1
         print(f"\x1b[31m[windows-ci] {stage} failed: {error}\x1b[0m", flush=True)
     finally:
         for name, cleanup in (("stop_processes", stop_processes), ("stop_build_processes", stop_build_processes)):
+            if name == "stop_processes" and preserve_tdengine_processes:
+                continue
             started = time.monotonic()
             print(f"[windows-ci] finalization start: {name}", flush=True)
             try:

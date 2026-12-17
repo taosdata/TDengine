@@ -1,0 +1,116 @@
+import Link from '@docusaurus/Link';
+
+## 6. 备份与恢复参数 {#备份与恢复参数}
+
+下面列出 TMQ 增量备份、对应的增量恢复和查询式备份的部分 DSN 参数，不是完整的客户端参数。备份时数据库连接放在 `--from`，`local:` 放在 `--to`；恢复时方向相反。查询式按表备份和它的一次性恢复走另一条路径，不要套用这里的范围、监听、重试和处理后动作。
+
+先阅读 [备份与恢复](../06-backup-and-restore/index.md) 和运维指南的 [数据备份和恢复](../../12-operations-and-tooling/02-operations/10-backup.md)。要保全完整链和原件，在获准的隔离目标上验收；参数被接受、文件存在或任务退出，都不能说明恢复完整。本页不提供未经批准的删除、移动备份原件命令。
+
+下面的共用解析规则只用于明确引用它们的项：空字符串通常按未设置处理，别名按列出顺序取第一个非空值，这个值非法就报错，不再尝试后面的项；布尔值使用小写 `true`、`false`。时长建议写 `5s`、`1h` 这类显式单位；时间使用带时区的 RFC3339 或 `now`，不要写不带时区的日期。完整 DSN 用 shell 引号保护，参数中的特殊字符另按 URL 规则编码。
+
+<Link id="backup-source-options" />
+
+### 6.1 增量备份的源参数 {#增量备份的源参数}
+
+| 参数与别名 | 类型及默认 | 单位与条件 | 行为与限制 |
+| --- | --- | --- | --- |
+| <Link id="backup-source-self-repeat" /> `self.repeat` | 布尔<br />false | 无；直接增量备份入口 | 是否由本次运行内部重复备份；不代表 taosExplorer 的备份计划调度。 |
+| <Link id="backup-source-upcoming" /> `upcoming` | 日期时间<br />未设置 | 带时区的 RFC3339 或 now；增量备份 | 指定等待的开始时间；填有效值会选用按位点推进的备份方式，否则按消费超时结束。文件名用这一轮实际开始的时间，不保证等于计划时间。 |
+| <Link id="backup-source-interval" /> `interval` | 时长<br />未设置；内部重复运行时采用 10m | 如 5s、10m；增量备份 | 它同时影响重复运行间隔、文件空闲轮转和按位点模式的执行期限，不只是调度周期。0 不表示禁用，可能让本轮提前结束；正常结束也不能单独证明数据已经追平。 |
+| <Link id="backup-source-max-retry" /> `max_retry`、`error.max.retry` | u32<br />10 | 次；被备份配置接受 | 不要靠这个值保证备份失败后自动重试。它和界面表单初值、恢复目标的同名字段要分开判断。 |
+| <Link id="backup-source-retry-interval" /> `retry_interval` | 时长<br />5s | 时长；被备份配置接受 | 这个值不保证备份失败后的重试等待，也不是本入口的 TMQ 消费超时。 |
+| <Link id="backup-source-stable" /> `stable` | 字符串<br />整库 | 超级表名；增量备份源 | 省略、空字符串或精确写 * 表示整库；其他值必须是源库中存在的超级表。不会自动去掉首尾空白。数据库仍要在源 DSN 路径中指定，并且存在。 |
+| <Link id="backup-source-use-topic-name" /> `use.topic.name` | 字符串<br />自动生成主题身份 | 主题名；增量备份源 | 直接使用指定的主题身份；这一项的空字符串不按省略处理。不要随意更换已有备份链的订阅身份，要先确认权限、原链和位点。 |
+
+<Link id="backup-target-options" />
+
+### 6.2 增量备份的本地目标 {#增量备份的本地目标}
+
+| 参数与别名 | 类型及默认 | 单位与条件 | 行为与限制 |
+| --- | --- | --- | --- |
+| <Link id="backup-target-move-to" /> `move.to` | 目录路径<br />不移动 | 执行主机上的已存在目录；增量备份关闭文件时 | 移动已关闭的 .z 和 .mz，不另做复制。S3 仍会扫描原备份目录，不保证能上传已经移走的文件；Windows 跨卷移动也不保证成功。 |
+| <Link id="backup-target-max-size" /> `max_size`、`backup_max_size`、`max.file.size` | 带单位的容量文本<br />1073741824 字节 | B、KB、MB、GB；各级按 1024 换算；单文件轮转 | 按未压缩的序列化数据计数，处理完消息后检查，不是磁盘上压缩文件的硬上限。0 B 不表示无限制，可能频繁轮转，不建议使用。 |
+| <Link id="backup-target-compression-level" /> `compression.level`、`compression_level` | 压缩等级<br />fastest | 无；增量备份文件 | 使用 Zstd；支持 fastest、best、default、balanced 或可解析的整数，文字不区分大小写。数值 0 不代表关闭压缩，数字范围要按实际压缩库和发行包确认。 |
+| <Link id="backup-target-s3-enable" /> `s3_enable` | 布尔<br />false | 无；增量备份本地目标 | 为 true 时才读取 S3 连接和两项保留策略。开启开关或连接成功，都不表示全部文件已转储，也不证明远端完整可恢复；先阅读增量备份的 S3 限制。 |
+| <Link id="backup-target-backup-retention-period" /> `backup_retention_period` | 可选时长<br />未设置 | 如 1d；s3_enable=true | 先选出文件名中的备份点时间早于“当前时间减此值”的 .z，成功上传后删除对应的本地文件。它不按文件修改时间，也不按远端生命周期；0s 不等于省略。 |
+| <Link id="backup-target-backup-retention-size" /> `backup_retention_size` | u64<br />未设置；0 也视为未设置 | .z 文件个数；s3_enable=true | 按时长筛选后，再从剩余的 .z 中选出超过该数量的较旧文件转储。它不是字节数，也不是备份点数；两项策略都未设置时不会选出文件上传，不能用 0 要求全部上传。 |
+| <Link id="backup-target-layout" /> `layout` | 枚举<br />按上下文及标记解析 | task_dir 或 legacy_job_dir；任务级备份目录 | 显式布局和标记冲突时会拒绝；真实作业目录不允许再指定这一项。它不会为直接 CLI 创建任务身份，也不能用来跳过目录冲突检查。 |
+
+<Link id="restore-source-options" />
+
+### 6.3 增量恢复的本地源 {#增量恢复的本地源}
+
+| 参数与别名 | 类型及默认 | 单位与条件 | 行为与限制 |
+| --- | --- | --- | --- |
+| <Link id="restore-source-from" /> `from` | 可选日期时间<br />无下界 | 带时区的 RFC3339 或 now；增量 .z 文件选择 | 包含该文件名中的备份点时间，不是业务行时间。缺少可应用的结构快照时，可能忽略这个下界并回放更早的文件；演练要保留完整链，不要用它跳过初始点。 |
+| <Link id="restore-source-to" /> `to` | 可选日期时间<br />无上界 | 带时区的 RFC3339 或 now；增量 .z 文件选择 | 包含该文件名中的备份点时间，不是逐行的截止时间。结构快照的选择并不统一受这个上界约束，不能承诺所有结构和数据都严格停在指定时刻；按表恢复不用它筛选。 |
+| <Link id="restore-source-watch" /> `watch` | 可选布尔<br />未指定 | 无；增量目录监听 | false 在首轮扫描处理完后停止等待；省略则继续监听，但截止时间等条件仍可能让它结束。它不是持续监听 S3；不接受 0 或 1。 |
+| <Link id="restore-source-checkpoint" /> `checkpoint` | 布尔<br />false | 无；本地增量 .z 数据文件恢复 | true 将进度保存在持久化 taosX 数据目录的 local-restore-v1/ 下；中断后保留原件和状态，用原备份目录、恢复范围、目标数据库及同一持久化数据目录继续。可跳过已完成文件，从未完成文件的最后可用断点继续；关闭时从仍在范围内的文件开头回放。独立 .mz 快照、查询式备份及 S3 下载文件不使用此断点。完整流程见 [启用断点续传](../../12-operations-and-tooling/02-operations/10-backup.md#启用断点续传)。 |
+| <Link id="restore-source-post-action" /> `post_action` | 动作字符串<br />不处理输入文件 | 无；确认单个 .z 文件已完整恢复后 | 不区分大小写：delete/del/remove/rm 表示删除，move/mv 表示移动并要求提供 move_to；空值和未知值报错。损坏或写入结果无法确认时保留原件并报错；保留处置中生成的 .taosx-restore-v1-* 目录供重启校验。单文件完成不等同于整个备份点验收，演练保留原件。它不处理 .mz、布局标记或远端 S3 对象。 |
+| <Link id="restore-source-move-to" /> `move_to` | 路径格式字符串<br />无 | 执行主机目录；post_action 为 move 或 mv 时必填非空 | 用文件名中的 UTC 备份点时间格式化目录，再拼接原文件名；目录须已存在，跨文件系统或卷的移动会报错。以不覆盖已有文件的方式移动，并同步目录；网络文件系统须支持文件身份校验、无覆盖原子移动和目录同步。它不是备份目标 move.to 的别名。 |
+| <Link id="restore-source-s3-enable" /> `s3_enable` | 布尔<br />false | 无；增量恢复本地源 | 启用后使用下方共享的 S3 配置，启动时下载一次前缀下的文件，不是持续从远端拉取。起始 local 路径仍要存在且可访问；远端没有下载任何文件，不能说明已有可恢复的链。 |
+| <Link id="restore-source-layout" /> `layout` | 枚举<br />按标记和历史探测 | task_dir 或 legacy_job_dir；任务级恢复目录 | 与标记冲突时会拒绝；真实作业目录不允许另行指定。先按异地恢复的步骤整理完整副本，不要删除标记强行启动。 |
+| <Link id="restore-source-task-id" /> `task_id` | 可选 i64<br />未设置 | 任务 ID；从根目录定位任务目录 | 用来定位根目录下的任务目录；按实际材料保留这个身份配置，不要凭空填写。这个整数解析会去掉首尾空白，和普通字符串项不同。 |
+| <Link id="restore-source-job-id" /> `job_id` | 可选 i64<br />未设置 | 作业 ID；需与 task_id 配合 | 省略或 -1 按任务级目录处理，非负值定位真实作业目录，其他负值拒绝。它不是用来筛选目录内某个备份点的时间参数。 |
+| <Link id="restore-source-topic" /> `topic` | 可选字符串<br />未设置 | 主题身份；恢复对象配置 | 配置接受这一项，但恢复监听器不用它筛选 .z；不能用它隔离混放的备份链。 |
+| <Link id="restore-source-db-name" /> `db_name` | 可选字符串<br />未设置 | 源数据库名；恢复对象配置 | 用于跨库虚拟表引用修正的源库身份；不能替代 --to 中明确写出的目标数据库。 |
+| <Link id="restore-source-db-sql" /> `db_sql` | 可选字符串<br />未设置 | SQL 文本；恢复对象配置接受 | 当前的增量恢复流程中没有看到用它自动创建数据库；仍按异地恢复步骤预建获准的空目标库，不推荐手工添加这一项。 |
+| <Link id="restore-source-stable-name" /> `stable_name` | 可选字符串<br />未设置 | 超级表名；恢复对象配置 | 用于部分数据块的目标表名处理和虚拟表引用修正；不是独立的输入文件过滤器。 |
+| <Link id="restore-source-stable-sql" /> `stable_sql` | 可选字符串<br />未设置 | SQL 文本；恢复对象配置接受 | 当前的增量恢复流程中没有看到使用这个值；不能因此承诺会创建超级表，不推荐手工添加。 |
+
+<Link id="restore-target-options" />
+
+### 6.4 增量恢复的数据库目标 {#增量恢复的数据库目标}
+
+| 参数与别名 | 类型及默认 | 单位与条件 | 行为与限制 |
+| --- | --- | --- | --- |
+| <Link id="restore-target-error-max-retry" /> `error.max.retry`、`error_retry_max` | u32<br />10 | 次；部分增量文件打开及写入重试路径 | 它不是整个任务统一重新执行的次数；仅对可安全重试的写入使用有限重试，0 表示不做这些额外重试，文件打开另走其他路径。损坏或写入结果无法确认时保留原件并报错；托管任务也仅在相关写入可安全重放时自动重试。按表恢复不使用这个重试次数。 |
+| <Link id="restore-target-retry-interval" /> `retry_interval` | 时长<br />5s | 时长；上述部分增量重试路径 | 特定重试前的等待时间，0 不表示禁用重试。不能保证所有错误都会重试，也不保证失败数据自动归档；按表恢复不使用这个间隔。 |
+
+<Link id="query-backup-source-options" />
+
+### 6.5 查询式备份的源参数 {#查询式备份的源参数}
+
+| 参数与别名 | 类型及默认 | 单位与条件 | 行为与限制 |
+| --- | --- | --- | --- |
+| <Link id="query-backup-source-upcoming" /> `upcoming` | 可选日期时间<br />不等待计划时间 | 带时区的 RFC3339 或 now；查询式备份源 | 连接源库并检查对象后，等到这个时间再备份，不是持续重复的计划周期。select 的前置检查会在等待前执行 SQL，不能用这一项保证此前没有查询负载；等待前取消可能正常返回，但并没有完成备份。 |
+| <Link id="query-backup-source-schema-only" /> `schema_only` | 布尔<br />false | 无；查询式备份源 | true 只保存结构，不执行后续的数据导出；select 仍在对象检查阶段、等待计划时间之前执行 SQL。本模式在独立的干净目录生成 schema.meta，没有 .z 时可以识别并恢复结构，但不含业务数据；目录里混有 .z 又缺少末次结构文件时，不能因此认为可识别或完整，也不要伪造文件。 |
+| <Link id="query-backup-source-stables" /> `stables` | 逗号分隔名称<br />不限定超级表 | 源库内超级表名；对象选择最高优先级 | 优先于 tables 和 select，选定后低优先级项被忽略，而不是取交集；名称两端的空白会裁掉，不支持 @文件。这个模式还会读取源库的普通表，不能保证范围严格限于指定的超级表。 |
+| <Link id="query-backup-source-tables" /> `tables` | 逗号分隔名称及 @文件<br />不限定子表或普通表 | 纯表名；未指定 stables 时 | 只选子表和普通表，包含所选子表的父超级表结构，不含兄弟子表。内联项会裁剪并忽略空项；@文件按 UTF-8 逐行读取，非空行不裁剪，# 不按注释处理，最后去掉空白行并按原名去重。相对路径以 CLI 的当前工作目录为准；清单不可读时，会在对象优先级选择之前就让配置失败。 |
+| <Link id="query-backup-source-start" /> `start` | 可选日期时间<br />无下界 | 带时区的 RFC3339 或 now；数据库、超级表或表模式的生成查询 | 对固定名 ts 列使用包含下界的比较，不会自动识别其他主时间列；与 end 配合时，要由用户确认起点早于终点。select 模式不追加这一项的过滤。 |
+| <Link id="query-backup-source-end" /> `end` | 可选日期时间<br />无上界 | 带时区的 RFC3339 或 now；数据库、超级表或表模式的生成查询 | 对固定名 ts 列使用不包含上界的比较；它不是增量恢复 to 所指的文件时间。select 模式要在 SQL 里自行限定，不会追加这一项。 |
+| <Link id="query-backup-source-max-retry" /> `max_retry` | 非负整数 usize<br />10 | 次；查询式备份配置接受 | 这个值不保证查询备份失败后自动重试，不能承诺表查询失败后自动重新执行或补齐。按成功/失败表的汇总和日志处理，不要套用增量恢复目标中同名字段的含义。 |
+| <Link id="query-backup-source-retry-interval" /> `retry_interval` | 时长<br />5s | 如 5s；查询式备份配置接受 | 这个值不保证查询备份失败后的重试等待，不能用来保证自动重试间隔，也不是查询超时。 |
+| <Link id="query-backup-source-concurrency" /> `concurrency`、`workers` | 非负整数 usize<br />可用逻辑 CPU 数与 8 的较小值；检测失败为 1 | 并发工作数；查询式备份数据读取 | 取第一个非空别名值；显式正值不受默认上限 8 的约束。不能配置 0，0 也不表示自动或不限。写文件仍有共享瓶颈，增加并发不保证吞吐提升，应在相同负载下检查 RSS、查询耗时和磁盘。 |
+| <Link id="query-backup-source-select" /> `select` | SQL 字符串<br />不使用自定义查询 | 一条查询；未指定 stables 或 tables 时 | 直接运行填写的 SQL，不会追加 start/end；SQL 中的空格和特殊字符按 DSN 规则编码。取结构时仍可能读取源库的全部表结构，查询返回的列不能当作整个备份的结构清单；先在获准范围内核对结构和回放能力。 |
+| <Link id="query-backup-source-select-name" /> `select_name` | 字符串<br />result | 结果表名；select 模式 | 给查询结果命名；它不是 SQL 别名，也不是输入对象过滤器，不会自动补出与任意查询投影一致的目标结构。要单独确认结果字段与恢复表匹配，不能拿它当首次完整备份的示例。 |
+
+<Link id="query-backup-target-options" />
+
+### 6.6 查询式备份的本地目标 {#查询式备份的本地目标}
+
+| 参数与别名 | 类型及默认 | 单位与条件 | 行为与限制 |
+| --- | --- | --- | --- |
+| <Link id="query-backup-target-max-size" /> `max_size`、`backup_max_size`、`max.file.size` | [共用定义](#backup-target-max-size) | 查询式备份目标 | 类型、单位和默认值复用共用定义；本模式在整表或一次查询结果的数据段结束后才检查轮转，单个大结果可能明显超过阈值。查询式备份不会因此采用增量调度、保留或转储策略。 |
+| <Link id="query-backup-target-compression-level" /> `compression.level`、`compression_level` | [共用定义](#backup-target-compression-level) | 查询式备份目标 | 复用同一套 Zstd 等级定义；压缩成功和文件大小都不能代替数据和结构验收。 |
+| <Link id="query-backup-target-pretty" /> `pretty` | 字符串开关<br />false | 无；查询式备份结构 JSON 排版 | 空值、1、true、TRUE、yes、YES 为 true；0、false、FALSE、no、NO 为 false；其他值给出警告后按 false 处理。它只改善 schema 文件的可读性，不改变数据压缩或备份范围，不能套用普通布尔的解析规则。 |
+| <Link id="query-backup-target-s3-enable" /> `s3_enable` | 布尔<br />false | 无；查询式备份配置接受 | true 会要求共享的七项 S3 连接字段填写必填项，但查询式备份不执行自动上传，配置解析阶段也不检查 S3 连通性。不能因为参数被接受就说数据已保存到远端；完整目录仍要按获准的文件复制流程保全和验收。 |
+| <Link id="query-backup-target-layout" /> `layout` | [共用定义](#backup-target-layout) | 查询式备份目标 | 目录解析复用同一定义；直接 CLI 没有任务身份，不要用它强行生成任务级的增量标记。 |
+
+<Link id="backup-s3-options" />
+
+### 6.7 备份与恢复的 S3 连接 {#备份与恢复的-s3-连接}
+
+下面的连接、权限和对象前缀行为用于增量备份或恢复。查询式备份只解析这些连接字段，不执行本组所说的连接、上传或下载，也不要据此确定实际的上传位置。
+
+| 参数与别名 | 类型及默认 | 单位与条件 | 行为与限制 |
+| --- | --- | --- | --- |
+| <Link id="backup-s3-s3-endpoint" /> `s3_endpoint` | 非空字符串<br />启用时必填 | S3 服务端点；备份放目标 DSN；恢复放源 DSN | 和桶名分开填写；使用虚拟主机样式时，不要再把桶名写进端点。它接受无效的服务端证书，HTTPS 连接成功不能证明做了可信身份校验，生产使用要先确认安全方案。 |
+| <Link id="backup-s3-s3-access-key-id" /> `s3_access_key_id` | 非空字符串<br />启用时必填 | 访问密钥 ID；s3_enable=true | 使用获准访问指定桶和前缀的身份；连接、上传、列举、下载权限以及恢复验收要分别检查。 |
+| <Link id="backup-s3-s3-secret-access-key" /> `s3_secret_access_key` | 非空字符串<br />启用时必填 | 访问密钥；s3_enable=true | 通过受控方式注入并按 DSN 规则编码，不要使用浏览器密码；不能写进截图、公开示例或普通诊断包。 |
+| <Link id="backup-s3-s3-bucket" /> `s3_bucket` | 非空字符串<br />启用时必填 | 桶名；s3_enable=true | 使用已批准的备份桶；生命周期规则不能提前删除保留链所依赖的对象。 |
+| <Link id="backup-s3-s3-region" /> `s3_region` | 可选字符串<br />本层未指定统一默认 | 区域标识；s3_enable=true | 按存储服务的要求配置，不要把依赖推导出的行为当成所有服务的通用默认。 |
+| <Link id="backup-s3-s3-uri-style" /> `s3_uri_style` | 枚举<br />path | 精确 path 或 virtualhost；s3_enable=true | 按服务要求配置，其他拼写会报错。地址解析和连通正常，不能证明证书身份验证或完整链上传。 |
+| <Link id="backup-s3-s3-object-prefix" /> `s3_object_prefix` | 可选字符串<br />未设置时使用 / | 桶内前缀；s3_enable=true | 非空前缀会由实现补上末尾的 /，不会自动按任务隔离，也不统一裁剪空白。每条链使用获准且明确的范围；不能因为远端存在部分 .z，就认定其中包含 .mz 和布局材料。 |
+
+查询式备份的 `s3_enable` 会触发七项 S3 连接字段的解析，但不能因此承诺查询式备份会自动上传；这条路径不执行自动转储。共享的连接定义见上表；不要给查询式备份套用增量转储的保留策略。

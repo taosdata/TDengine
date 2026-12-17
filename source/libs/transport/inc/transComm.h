@@ -260,6 +260,7 @@ typedef struct SConnBuffer {
   int   left;
   int   total;
   int   invalid;
+  int   smallMsgStreak;
 } SConnBuffer;
 
 int32_t transInitBuffer(SConnBuffer* buf);
@@ -277,6 +278,7 @@ typedef struct SConnBuffer {
   int   left;
   int   total;
   int   invalid;
+  int   smallMsgStreak;
 } SConnBuffer;
 
 typedef void (*AsyncCB)(uv_async_t* handle);
@@ -319,11 +321,28 @@ bool    transAsyncPoolIsEmpty(SAsyncPool* pool);
     }                                                                \
   } while (0)
 
+/*
+ * Validate a server handle before the caller uses it.
+ *
+ * _return1 releases the reference taken by the transAcquireExHandle() below, so it
+ * is only correct when that acquire actually succeeded. Once a ref node is marked
+ * removed (uvDestroyConn -> transRemoveExHandle) while other holders still keep its
+ * count above zero, transAcquireExHandle() returns NULL and takes no reference at
+ * all. Jumping to _return1 in that case drops a reference that was never acquired
+ * and frees the SExHandle under the feet of a legitimate holder, which is the
+ * heap-use-after-free on exh->handle reported by defect 7184497985. A failed
+ * acquire must therefore leave through _return2, which releases nothing.
+ */
 #define ASYNC_CHECK_HANDLE(idMgt, id, exh1)                                              \
   do {                                                                                   \
     if (id > 0) {                                                                        \
       SExHandle* exh2 = transAcquireExHandle(idMgt, id);                                 \
-      if (exh2 == NULL || exh1 != exh2 || (exh2 != NULL && exh2->refId != id)) {         \
+      if (exh2 == NULL) {                                                                \
+        tDebug("handle does not exist, exh1:%p, refId:%" PRId64 "", exh1, id);           \
+        code = TSDB_CODE_INVALID_MSG;                                                    \
+        goto _return2;                                                                   \
+      }                                                                                  \
+      if (exh1 != exh2 || exh2->refId != id) {                                           \
         tDebug("handle does not match, exh1:%p, exh2:%p, refId:%" PRId64 "", exh1, exh2, id); \
         code = TSDB_CODE_INVALID_MSG;                                                    \
         goto _return1;                                                                   \
@@ -633,7 +652,12 @@ bool transUtilCheckDualIp(SIpRange* range, SIpRange* ip);
   do {                                                                                   \
     if (id > 0) {                                                                        \
       SExHandle* exh2 = transAcquireExHandle(idMgt, id);                                 \
-      if (exh2 == NULL || exh1 != exh2 || (exh2 != NULL && exh2->refId != id)) {         \
+      if (exh2 == NULL) {                                                                \
+        tDebug("handle does not exist, exh1:%p, refId:%" PRId64 "", exh1, id);           \
+        code = TSDB_CODE_INVALID_MSG;                                                    \
+        goto _return2;                                                                   \
+      }                                                                                  \
+      if (exh1 != exh2 || exh2->refId != id) {                                           \
         tDebug("handle does not match, exh1:%p, exh2:%p, refId:%" PRId64 "", exh1, exh2, id); \
         code = TSDB_CODE_INVALID_MSG;                                                    \
         goto _return1;                                                                   \

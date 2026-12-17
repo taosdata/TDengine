@@ -126,7 +126,7 @@ Below are the business error codes for each module.
 | 0x80000149 | Security level conflicts with user's role constraints | The specified security level range does not meet the minimum floor required by the user's assigned roles | Adjust the security level to satisfy role constraints (e.g., SYSSEC requires min >= 4) |
 | 0x8000014A | Cannot enable MAC: preflight check failed | A user with a security policy role has an insufficient security level for MAC activation | Upgrade the user's security_level before enabling MAC |
 | 0x8000014B | Charset conversion failed | Input cannot be converted between the source and target character sets | Check that the charset settings match the input encoding |
-| 0x8000014C | Charset conversion cache is full | The process has reached its limit for cached charset conversion contexts | Reduce the number of distinct charsets, or restart the process after active conversions have completed |
+| 0x8000014C | Charset conversion cache is full | Older versions return this error when a process uses an eleventh distinct character set | To use more than 10 character sets per process, upgrade to a version that supports `charsetCacheSize` |
 
 #### tsc
 
@@ -340,6 +340,10 @@ Below are the business error codes for each module.
 | 0x8000040F | Snode already deployed | Already deployed                    | Confirm if correct  |
 | 0x80000410 | Snode not found        | Internal error                      | Report issue        |
 | 0x80000411 | Snode not deployed     | Already deployed                    | Confirm if correct  |
+| 0x8000041A | Encryption keys are not confirmed by the cluster | The node has no confirmed key marker and cannot act as a key source, or its key sync request was rejected | Check that dnode/config/keysync.confirmed exists and matches the keys, and that the authority node dnode 1 is running |
+| 0x8000041B | Encryption key sync timeout | The startup key sync did not finish within keySyncStartupTimeout and the local keys were never confirmed by the cluster | Make sure dnode 1 (the node of firstEp) is running and reachable; increase keySyncStartupTimeout if needed |
+| 0x8000041C | Local encryption keys do not match the confirmed fingerprint | The local key files were replaced or tampered with, and no reachable authority can correct them | Restore the key files from the `master.bin.bak.<timestamp>` / `derived.bin.bak.<timestamp>` backups; if the new keys are intended, delete keysync.confirmed and restart |
+| 0x8000041D | Failed to back up encryption key files | The backup before overwriting the local keys failed, usually due to insufficient disk space or a non-writable directory | Check disk space and permissions on dataDir/dnode/config and restart; the existing keys are not overwritten when the backup fails |
 | 0x8000042D | Request does not match the local dnode | FQDN or port in taos.cfg is changed. | Change it back  |
 
 #### vnode
@@ -849,6 +853,7 @@ Below are the business error codes for each module.
 | 0x8000701E | Invalid stream time configuration | The stream timezone or first day of week is missing or invalid | Correct the `STREAM_OPTIONS(CONFIG(...))` values and create the stream again |
 | 0x8000701F | Failed to load stream timezone | The configured timezone is unavailable on the executing node | Install the required timezone data or use an available IANA timezone |
 | 0x80007020 | Stream vtable redeploy timeout | A vtable runtime rebind triggered a stream redeploy that did not finish in time | Check the mnode deploy logs, then drop and recreate the stream |
+| 0x80007021 | Stream task is not ready | The stream task has not finished binding its virtual tables and cannot serve data yet | It usually recovers after the binding is republished; if it persists, check the binding republish and backoff records in the trigger logs on the snode that runs the stream, and the SET_TABLE receive and install results in the vnode logs |
 | 0x80004100 | Stream task does not exist | The stream computing task does not exist                     | Check the server-side error logs |
 | 0x80004118 | Stream rollup tag path is illegal | The ROLLUP BY tag path is invalid | Check and correct the rollup tag path |
 | 0x80004119 | Invalid ROLLUP BY clause | The stream ROLLUP BY clause is invalid | Check and correct the stream creation statement |
@@ -899,6 +904,11 @@ Below are the business error codes for each module.
 | 0x80008029 | Invalid xnode task type                               | `TYPE` is not `replica` (case-insensitive) when creating a task | Use `WITH TYPE 'replica'` for an active-active task, or omit `TYPE` for a normal task |
 | 0x8000802A | Option not supported by replica xnode task            | When creating or modifying an active-active task, `FROM DATABASE`, `FROM TOPIC`, `TO DATABASE`, `PARSER`, or `VIA` is used | Specify source and target DSNs through `FROM` and `TO`, and remove unsupported options |
 | 0x8000802B | DSN parameter %s is reserved for replica xnode task   | When creating or modifying a normal task, the source DSN contains the reserved parameter `replica` or `msg.consume.excluded` | Remove reserved parameters from the normal task's source DSN; use `WITH TYPE 'replica'` when creating an active-active task |
+| 0x8000802C | Xnode credential does not match the existing credential; use ALTER XNODE SET USER ... PASS ... or ALTER XNODE SET TOKEN ... to update it | `CREATE XNODE` supplies a username/password or token that differs from the existing XNode credential | Update the credential with `ALTER XNODE SET USER ... PASS ...` or `ALTER XNODE SET TOKEN ...`; see [Password Change Impact and Remediation](../05-tdengine-sql/07-user-and-privilege/03-password-change-impact.md) |
+| 0x8000802D | A relational target table can be written by one task only. | Another task already uses the same relational target table | Choose a different target table or drop the task that uses it |
+| 0x8000802E | Xnode is busy, please retry later | Another lifecycle operation such as start, DRAIN, or UNDRAIN is in progress on the same Xnode | Wait for the current operation to finish and retry |
+| 0x8000802F | No xnode job matches the condition | The `REBALANCE XNODE JOBS` filter matched no job, or no job exists yet | Check the filter; create the task or job first when none exists |
+| 0x80008030 | Xnode still has jobs | The node still has jobs when `UNDRAIN XNODE` is requested | Drop or move the jobs, then retry `UNDRAIN XNODE` |
 
 #### backup/restore
 

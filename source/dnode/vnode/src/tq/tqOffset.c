@@ -81,7 +81,7 @@ int32_t tqOffsetRestoreFromFile(STQ* pTq, char* name) {
     TSDB_CHECK_CODE(code, lino, END);
     pOffset = NULL;
 
-    tqInfo("tq: offset restore from file to tdb, size:%d, hash size:%d subkey:%s", total, taosHashGetSize(pTq->pOffset),
+    tqDebug("tq: offset restore from file to tdb, size:%d, hash size:%d subkey:%s", total, taosHashGetSize(pTq->pOffset),
            offset.subKey);
     taosMemoryFree(pMemBuf);
     pMemBuf = NULL;

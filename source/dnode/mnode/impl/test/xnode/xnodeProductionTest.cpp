@@ -247,6 +247,18 @@ TEST_F(XnodeDeletionTransactionTest, CleanupNotificationUsesConfiguredTokenBefor
   EXPECT_TRUE(mndXnodeTaskControllerRequest(&node_, &request));
 }
 
+TEST(XnodeResponseTest, UndrainWithRemainingJobsReturnsCodeAndDetail) {
+  SRpcMsg request = {};
+  const char detail[] = "Xnode 17 still has 3 job(s); drop or move them before undraining";
+  SJson *response = tjsonCreateObject();
+  ASSERT_NE(response, nullptr);
+  EXPECT_EQ(tjsonAddStringToObject(response, "__inner_error", detail), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(mndCheckXnodedResponse(&request, response), TSDB_CODE_MND_XNODE_HAS_JOBS);
+  EXPECT_STREQ(static_cast<const char *>(request.info.rsp), detail);
+  tjsonDelete(response);
+  rpcFreeCont(request.info.rsp);
+}
+
 class XnodeProductionTest : public ::testing::Test {
  protected:
   void SetUp() override {}
@@ -626,6 +638,12 @@ TEST_F(XnodeProductionTest, DeleteFailureNotificationOnlyChangesReplicaStatusAnd
   update.xnodeId = 0;
   oldObj.type = XNODE_TASK_TYPE_NORMAL;
   EXPECT_EQ(mndXnodeValidateTaskUpdate(&oldObj, &update, true), TSDB_CODE_MND_XNODE_INVALID_MSG);
+  oldObj.sourceDsn = (char *)"tmq+ws://host:6041/db";
+  oldObj.sinkDsn = (char *)"mysql://host:3306/db";
+  oldObj.sourceDsnLen = strlen(oldObj.sourceDsn) + 1;
+  oldObj.sinkDsnLen = strlen(oldObj.sinkDsn) + 1;
+  EXPECT_EQ(mndXnodeValidateTaskUpdate(&oldObj, &update, true), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(mndXnodeValidateTaskUpdate(&oldObj, &update, false), TSDB_CODE_MND_XNODE_INVALID_MSG);
 }
 
 TEST_F(XnodeProductionTest, ReplicaHttpStartAndDropBodyIncludesKindAndDsns) {

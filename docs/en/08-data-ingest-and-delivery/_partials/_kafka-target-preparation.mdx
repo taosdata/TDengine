@@ -1,0 +1,42 @@
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
+In this example, an authorized TDengine TSDB administrator creates the database and supertable in advance. With the taosExplorer Data Browser, log in to the target cluster and execute the SQL below directly; taos CLI installation is unnecessary. Alternatively, use taos CLI on a host where it is installed to connect to the target cluster.
+
+For taos CLI, use the login command for the platform below. These commands apply only to isolated test environments where the default password has not been changed. In production, use an authorized account and enter the password at the prompt, not in command history.
+
+<Tabs groupId="operating-system">
+<TabItem value="linux" label="Linux">
+
+Run in Bash, with taos CLI installed and in `PATH`:
+
+```bash
+taos -h localhost -P 6030 -u root -p
+```
+
+</TabItem>
+<TabItem value="windows" label="Windows">
+
+Run in PowerShell. If the installation directory is not `C:\TDengine`, use the actual path:
+
+```powershell
+& 'C:\TDengine\taos.exe' -h localhost -P 6030 -u root -p
+```
+
+</TabItem>
+</Tabs>
+
+At the password prompt, enter default password `taosdata`, or the actual password if it has changed. Here, `localhost:6030` refers to target taosd on the taos CLI host. For remote access, use the target host and actual port, and ensure the node addresses returned by the cluster are reachable.
+
+Run the following SQL in the taosExplorer Data Browser or taos CLI. If objects with these names exist, use new dedicated test names and update the task and queries. Do not overwrite existing objects:
+
+```sql
+SHOW XNODES;
+CREATE DATABASE taosx_quickstart PRECISION 'ms';
+CREATE STABLE taosx_quickstart.temperatures
+  (ts TIMESTAMP, temperature DOUBLE)
+  TAGS (device VARCHAR(32));
+DESCRIBE taosx_quickstart.temperatures;
+```
+
+Confirm at least one Xnode is online and the supertable contains `ts TIMESTAMP`, `temperature DOUBLE`, and tag `device VARCHAR(32)`. If table creation fails, resolve permissions or object conflicts before creating a collection task.

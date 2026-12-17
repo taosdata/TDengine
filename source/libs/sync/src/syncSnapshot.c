@@ -731,6 +731,7 @@ static int32_t snapshotReceiverFinish(SSyncSnapshotReceiver *pReceiver, SyncSnap
                                                              &pReceiver->snapshot);
       if (code != 0) {
         sRError(pReceiver, "snapshot receiver apply failed since %s", tstrerror(code));
+        (void)taosThreadMutexUnlock(&pReceiver->writerMutex);
         TAOS_RETURN(code);
       }
       pReceiver->pWriter = NULL;
@@ -865,14 +866,19 @@ static int32_t syncSnapReceiverExchgSnapInfo(SSyncNode *pSyncNode, SSyncSnapshot
     code = TSDB_CODE_INVALID_DATA_FMT;
     goto _exit;
   }
-  // Security (TD-SEC-2026-042 / GHSA-xg67-9f8r-64v5, CWE-125): datHead->len is int32_t from the
-  // (possibly malicious) leader's prep data. A negative or over-bounded len would be sign/overflow
-  // converted into a huge size_t when passed to taosMemoryRealloc/memcpy below, causing heap OOB
-  // read. Bound it with unsigned arithmetic against the actual prep payload size (pMsg->dataLen).
-  if (datHead->len < 0 || pMsg->dataLen < (uint32_t)sizeof(SSyncTLV) ||
-      (uint64_t)datHead->len > (uint64_t)pMsg->dataLen - (uint64_t)sizeof(SSyncTLV)) {
-    sRError(pReceiver, "reject prep snapshot with invalid/over-bounded TLV len:%d, dataLen:%u (TD-SEC-2026-042)",
-            datHead->len, pMsg->dataLen);
+  // Security (TD-SEC-2026-042 / GHSA-xg67-9f8r-64v5, CWE-125): the untrusted leader payload was
+  // already validated by syncSnapCheckPrepData() before FpGetSnapshotInfo() ran. That callback
+  // regenerates pInfo->data locally (tsdbSnapPrepDescription -> syncSnapInfoDataRealloc), hence
+  // datHead->len now describes locally generated REPLY data, NOT the leader's prep payload.
+  // It must therefore NOT be bounded by pMsg->dataLen (the leader's prep size): the local reply
+  // can legitimately be larger, e.g. when it carries a follower-side MEDIUM file list. Bounding
+  // it here rejects valid snapshots len:5164 dataLen:5148.
+  // Keep defensive checks against a negative len (sign-extends to a huge size_t) and against
+  // sizeof(SSyncTLV) + len overflowing int32_t, so a broken FSM cannot make the realloc/memcpy
+  // below use a bogus size. Note the bound is derived from int32_t capacity, NOT from the
+  // leader's pMsg->dataLen, because this buffer is the locally generated reply.
+  if (datHead->len < 0 || (uint32_t)datHead->len > 0x7fffffffU - (uint32_t)sizeof(SSyncTLV)) {
+    sRError(pReceiver, "reject snapshot info reply with invalid TLV len:%d", datHead->len);
     code = TSDB_CODE_INVALID_DATA_FMT;
     goto _exit;
   }
@@ -1331,7 +1337,7 @@ static int32_t syncSnapSenderExchgSnapInfo(SSyncNode *pSyncNode, SSyncSnapshotSe
 
   pParam->data = data;
   data = NULL;
-  sSInfo(pSender, "data of snapshot param. len: %d", datHead->len);
+  sSDebug(pSender, "data of snapshot param. len: %d", datHead->len);
   return 0;
 }
 

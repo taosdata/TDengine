@@ -469,7 +469,7 @@ int32_t bseOpen(const char *path, SBseCfg *pCfg, SBse **pBse) {
 _err:
   if (code != 0) {
     bseClose(p);
-    bseError("vgId:%d failed to open bse at line %d since %s", BSE_VGID(p), lino, tstrerror(code));
+    bseError("vgId:%d failed to open bse at line %d since %s", pCfg->vgId, lino, tstrerror(code));
   }
   return code;
 }
@@ -984,7 +984,7 @@ _error:
 
 int8_t bseSkipCommit(SBse *pBse, SBseLiveFileInfo *info) {
   if (info->size == 0) {
-    bseInfo("vgId:%d no data to commit", BSE_VGID(pBse));
+    bseDebug("vgId:%d no data to commit", BSE_VGID(pBse));
     return 1;
   }
   return 0;

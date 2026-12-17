@@ -36,6 +36,15 @@
 #include "tref.h"
 #include "tutil.h"
 
+const SSchema describeStreamResultSchema[DESCRIBE_STREAM_RESULT_COLS] = {
+    {.name = "field", .type = TSDB_DATA_TYPE_VARCHAR, .bytes = TSDB_COL_NAME_LEN - 1 + VARSTR_HEADER_SIZE, .colId = 1},
+    {.name = "type", .type = TSDB_DATA_TYPE_VARCHAR, .bytes = DESCRIBE_RESULT_TYPE_LEN, .colId = 2},
+    {.name = "length", .type = TSDB_DATA_TYPE_INT, .bytes = sizeof(int32_t), .colId = 3},
+    {.name = "precision", .type = TSDB_DATA_TYPE_INT, .bytes = sizeof(int32_t), .colId = 4},
+    {.name = "scale", .type = TSDB_DATA_TYPE_INT, .bytes = sizeof(int32_t), .colId = 5},
+    {.name = "is_timestamp", .type = TSDB_DATA_TYPE_BOOL, .bytes = sizeof(bool), .colId = 6},
+};
+
 typedef struct SNodeMemChunk {
   int32_t               availableSize;
   int32_t               usedSize;
@@ -1318,6 +1327,9 @@ int32_t nodesMakeNode(ENodeType type, SNode** ppNodeOut) {
     case QUERY_NODE_DROP_FUNCTION_STMT:
       code = makeNode(type, sizeof(SDropFunctionStmt), &pNode);
       break;
+    case QUERY_NODE_DESCRIBE_STREAM_STMT:
+      code = makeNode(type, sizeof(SDescribeStreamStmt), &pNode);
+      break;
     case QUERY_NODE_CREATE_STREAM_STMT:
       code = makeNode(type, sizeof(SCreateStreamStmt), &pNode);
       break;
@@ -1794,6 +1806,7 @@ int32_t nodesMakeNode(ENodeType type, SNode** ppNodeOut) {
       code = makeNode(type, sizeof(SDropXnodeStmt), &pNode);
       break;
     case QUERY_NODE_DRAIN_XNODE_STMT:
+    case QUERY_NODE_UNDRAIN_XNODE_STMT:
       code = makeNode(type, sizeof(SDrainXnodeStmt), &pNode);
       break;
     case QUERY_NODE_RESTART_XNODE_STMT:
@@ -1955,6 +1968,8 @@ static void destroyScanPhysiNode(SScanPhysiNode* pNode) {
   destroyPhysiNode((SPhysiNode*)pNode);
   nodesDestroyList(pNode->pScanCols);
   nodesDestroyList(pNode->pScanPseudoCols);
+  nodesDestroyNode(pNode->pTagCond);
+  nodesDestroyNode(pNode->pTagIndexCond);
 }
 
 static void destroyDataSinkNode(SDataSinkNode* pNode) { nodesDestroyNode((SNode*)pNode->pInputDataBlockDesc); }
@@ -2217,6 +2232,7 @@ void nodesDestroyNode(SNode* pNode) {
       STimeRangeNode* pTimeRange = (STimeRangeNode*)pNode;
       nodesDestroyNode((SNode*)pTimeRange->pStart);
       nodesDestroyNode((SNode*)pTimeRange->pEnd);
+      nodesDestroyList(pTimeRange->pAlignRangeCols);
       break;
     }
     case QUERY_NODE_STREAM: {
@@ -2844,6 +2860,12 @@ void nodesDestroyNode(SNode* pNode) {
     case QUERY_NODE_CREATE_FUNCTION_STMT:  // no pointer field
     case QUERY_NODE_DROP_FUNCTION_STMT:    // no pointer field
       break;
+    case QUERY_NODE_DESCRIBE_STREAM_STMT: {
+      SDescribeStreamStmt* pStmt = (SDescribeStreamStmt*)pNode;
+      nodesDestroyNode(pStmt->pCreate);
+      nodesDestroyList(pStmt->pResultCols);
+      break;
+    }
     case QUERY_NODE_CREATE_STREAM_STMT: {
       SCreateStreamStmt* pStmt = (SCreateStreamStmt*)pNode;
       ;
@@ -3012,6 +3034,7 @@ void nodesDestroyNode(SNode* pNode) {
     case QUERY_NODE_SHOW_VALIDATE_VTABLE_STMT:
       taosMemoryFreeClear(((SShowValidateVirtualTable*)pNode)->pDbCfg);
       destroyTableCfg((STableCfg*)(((SShowValidateVirtualTable*)pNode)->pTableCfg));
+      nodesDestroyNode(((SShowValidateVirtualTable*)pNode)->pLikePattern);
       break;
     case QUERY_NODE_SHOW_CREATE_RSMA_STMT: {
       SRsmaInfoRsp* pMeta = ((SShowCreateRsmaStmt*)pNode)->pRsmaMeta;
@@ -3095,6 +3118,8 @@ void nodesDestroyNode(SNode* pNode) {
       nodesDestroyList(pLogicNode->pScanCols);
       nodesDestroyList(pLogicNode->pScanPseudoCols);
       nodesDestroyList(pLogicNode->pAlignCols);
+      taosArrayDestroy(pLogicNode->pAlignSeedPrevCols);
+      taosArrayDestroy(pLogicNode->pAlignSeedNextCols);
       taosMemoryFreeClear(pLogicNode->pVgroupList);
       nodesDestroyList(pLogicNode->pDynamicScanFuncs);
       nodesDestroyNode(pLogicNode->pTagCond);
@@ -3204,6 +3229,7 @@ void nodesDestroyNode(SNode* pNode) {
       nodesDestroyNode(pLogicNode->pTimeRange);
       nodesDestroyNode(pLogicNode->pTsEnd);
       nodesDestroyList(pLogicNode->pStateExprs);
+      nodesDestroyList(pLogicNode->pStateZeroths);
       nodesDestroyList(pLogicNode->pAnomalyExpr);
       nodesDestroyNode(pLogicNode->pStartCond);
       nodesDestroyNode(pLogicNode->pEndCond);
@@ -3445,6 +3471,8 @@ void nodesDestroyNode(SNode* pNode) {
       }
       destroyScanPhysiNode((SScanPhysiNode*)pNode);
       nodesDestroyList(pPhyNode->pAlignCols);
+      taosArrayDestroy(pPhyNode->pAlignSeedPrevCols);
+      taosArrayDestroy(pPhyNode->pAlignSeedNextCols);
       nodesDestroyList(pPhyNode->pDynamicScanFuncs);
       nodesDestroyList(pPhyNode->pGroupTags);
       nodesDestroyList(pPhyNode->pTags);
@@ -3562,6 +3590,7 @@ void nodesDestroyNode(SNode* pNode) {
       SStateWindowPhysiNode* pPhyNode = (SStateWindowPhysiNode*)pNode;
       destroyWinodwPhysiNode((SWindowPhysiNode*)pPhyNode);
       nodesDestroyList(pPhyNode->pStateKeys);
+      nodesDestroyList(pPhyNode->pStateZeroths);
       break;
     }
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_EVENT: {

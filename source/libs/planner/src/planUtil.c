@@ -1628,6 +1628,32 @@ bool checkScanLogicNode(SLogicNode* pNode) {
   return false;
 }
 
+static EDealRes collectSingleDataColumn(SNode* pNode, void* pContext) {
+  if (QUERY_NODE_COLUMN != nodeType(pNode)) return DEAL_RES_CONTINUE;
+  SColumnNode** result = pContext;
+  SColumnNode*  col = (SColumnNode*)pNode;
+  if (col->colType == COLUMN_TYPE_PLACE_HOLDER) return DEAL_RES_CONTINUE;
+  if (col->colType != COLUMN_TYPE_COLUMN) {
+    *result = NULL;
+    return DEAL_RES_END;
+  }
+  if (col->isPrimTs || col->colId == PRIMARYKEY_TIMESTAMP_COL_ID) return DEAL_RES_CONTINUE;
+  if (*result && ((*result)->colId != col->colId || (*result)->tableId != col->tableId)) {
+    *result = NULL;
+    return DEAL_RES_END;
+  }
+  *result = col;
+  return DEAL_RES_CONTINUE;
+}
+
+// A dynamic virtual scan resolves sources at runtime. Only one virtual data
+// column (possibly repeated) can unambiguously identify an expression's owner.
+SColumnNode* planSingleDataColumn(SNode* pExpr) {
+  SColumnNode* col = NULL;
+  nodesWalkExpr(pExpr, collectSingleDataColumn, &col);
+  return col;
+}
+
 bool inStreamCalcClause(SPlanContext* pCxt) {
   return pCxt->streamCxt.isCalc;
 }

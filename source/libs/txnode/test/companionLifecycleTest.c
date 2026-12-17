@@ -21,6 +21,7 @@
 #include "tglobal.h"
 #include "txnode.h"
 #include "tmqtt.h"
+#include "txnodeInt.h"
 
 // Exercise the real management code and real libuv handles. Only selected API
 // boundaries are wrapped, to inject failures and observe ownership/order.
@@ -41,6 +42,18 @@ static int         testThreadJoinCalls;
 static int         testThreadJoinAttempts;
 static int         testAsyncSendCalls;
 static int32_t     testStartDuringCreateResult;
+static int         testSpawnCalls;
+static int         testExitCalls;
+static uv_sem_t    testExitGate;
+static uv_exit_cb  testOriginalExit;
+static uv_mutex_t testSpawnLock;
+static uv_sem_t   testSpawnAttemptGate;
+static uv_sem_t   testSpawnPidGate;
+static bool       testFailNextSpawn;
+static bool       testSignalSpawnAttempts;
+static bool       testSignalSpawnPid;
+static bool       testPublishedPidValid;
+static int32_t    testPublishedPid;
 
 static int32_t startCompanion(bool xnode);
 
@@ -87,7 +100,16 @@ static int testPipeInit(uv_loop_t *loop, uv_pipe_t *pipe, int ipc) {
 static int testLoopClose(uv_loop_t *loop) {
   ++testLoopCloseCalls;
   testLoopCloseResult = uv_loop_close(loop);
+  // Handoff assertions wait until the worker has drained and closed the loop.
+  if (strncmp(testFault, "handoff-", 8) == 0) uv_sem_post(&testExitGate);
   return testLoopCloseResult;
+}
+
+static void testChildExit(uv_process_t *process, int64_t status, int signal) {
+  ++testExitCalls;
+  REQUIRE(status == XNODED_PRIVATE_KEY_CONFIG_EXIT_CODE);
+  REQUIRE(signal == 0);
+  testOriginalExit(process, status, signal);
 }
 
 static int testBarrierInit(uv_barrier_t *barrier, unsigned int count) {
@@ -138,9 +160,50 @@ static int testAsyncSend(uv_async_t *async) {
 
 static int32_t testLocateCompanionExec(const char *name, char *path, size_t size) {
   (void)name;
+
+  uv_mutex_lock(&testSpawnLock);
+  bool failNextSpawn = testFailNextSpawn;
+  testFailNextSpawn = false;
+  uv_mutex_unlock(&testSpawnLock);
+
+  if (failNextSpawn) {
+    snprintf(path, size, "%s", testInvalidPath);
+    return 0;
+  }
+
   if (faultIs("missing") || faultIs("join")) return TSDB_CODE_FAILED;
   snprintf(path, size, "%s", faultIs("invalid") ? testInvalidPath : testChildPath);
   return 0;
+}
+
+static int testUvSpawn(uv_loop_t *loop, uv_process_t *process, const uv_process_options_t *options) {
+  ++testSpawnCalls;
+  uv_process_options_t observed = *options;
+  if (strncmp(testFault, "handoff-", 8) == 0) {
+    testOriginalExit = observed.exit_cb;
+    observed.exit_cb = testChildExit;
+  }
+
+  // Publish the PID from the spawn wrapper so tests never hold the pid file
+  // open (Windows does not share delete) or read the loop-owned process handle.
+  int result = uv_spawn(loop, process, &observed);
+
+  uv_mutex_lock(&testSpawnLock);
+  bool signalAttempt = testSignalSpawnAttempts;
+  bool signalPid = result == 0 && testSignalSpawnPid;
+  if (result == 0) {
+    testPublishedPid = process->pid;
+    testPublishedPidValid = true;
+  }
+  uv_mutex_unlock(&testSpawnLock);
+
+  if (signalAttempt) {
+    uv_sem_post(&testSpawnAttemptGate);
+  }
+  if (signalPid) {
+    uv_sem_post(&testSpawnPidGate);
+  }
+  return result;
 }
 
 #define uv_loop_init testLoopInit
@@ -153,6 +216,7 @@ static int32_t testLocateCompanionExec(const char *name, char *path, size_t size
 #define uv_thread_create testThreadCreate
 #define uv_thread_join testThreadJoin
 #define uv_async_send testAsyncSend
+#define uv_spawn testUvSpawn
 #define taosLocateCompanionExec testLocateCompanionExec
 #undef taosMemoryCalloc
 #define taosMemoryCalloc testMemoryCalloc
@@ -168,6 +232,7 @@ static int32_t testLocateCompanionExec(const char *name, char *path, size_t size
 #undef uv_thread_create
 #undef uv_thread_join
 #undef uv_async_send
+#undef uv_spawn
 #undef taosLocateCompanionExec
 #undef taosMemoryCalloc
 
@@ -186,6 +251,69 @@ static void resetObservations(const char *fault) {
   testThreadJoinAttempts = 0;
   testAsyncSendCalls = 0;
   testStartDuringCreateResult = TSDB_CODE_FAILED;
+  testSpawnCalls = 0;
+  testExitCalls = 0;
+}
+
+static void checkHandoff(const char *fault) {
+  char directory[PATH_MAX];
+  char child[PATH_MAX];
+  char key[PATH_MAX];
+  joinTestPath(directory, sizeof(directory), testDirectory, "/keys with space \xe5\xaf\x86\xe9\x92\xa5");
+  uv_fs_t request = {0};
+  REQUIRE(uv_fs_mkdir(NULL, &request, directory, 0700, NULL) == 0);
+  uv_fs_req_cleanup(&request);
+  joinTestPath(child, sizeof(child), directory, "/xnoded.exe");
+  REQUIRE(uv_fs_copyfile(NULL, &request, testChildPath, child, 0, NULL) == 0);
+  uv_fs_req_cleanup(&request);
+  joinTestPath(key, sizeof(key), directory, "/private key.pem");
+  int descriptor = uv_fs_open(NULL, &request, key, O_CREAT | O_WRONLY | O_EXCL, 0600, NULL);
+  uv_fs_req_cleanup(&request);
+  REQUIRE(descriptor >= 0);
+  uv_buf_t content = uv_buf_init("handoff-private-key", 19);
+  REQUIRE(uv_fs_write(NULL, &request, descriptor, &content, 1, 0, NULL) == 19);
+  uv_fs_req_cleanup(&request);
+  REQUIRE(uv_fs_close(NULL, &request, descriptor, NULL) == 0);
+  uv_fs_req_cleanup(&request);
+
+  REQUIRE(uv_os_setenv("TXNODE_TEST_EXPECTED_KEY", key) == 0);
+  const char *inheritedName = "XNODED_XNODE_DSN_PRIVATE_KEY_FILE";
+#ifdef WINDOWS
+  inheritedName = "xnoded_xnode_dsn_private_key_file";
+#endif
+  bool inherit = strcmp(fault, "handoff-inherit") == 0;
+  REQUIRE(uv_os_setenv(inheritedName, inherit ? key : "must-be-overridden") == 0);
+  snprintf(tsXnodedDsnPrivateKeyFile, PATH_MAX, "%s", inherit ? "" : key);
+  const char *originalChild = testChildPath;
+  testChildPath = child;
+  resetObservations(fault);
+  REQUIRE(uv_sem_init(&testExitGate, 0) == 0);
+  REQUIRE(startCompanion(true) == 0);
+  uv_sem_wait(&testExitGate);
+  REQUIRE(uv_thread_join(&xnodedGlobal.thread) == 0);
+  REQUIRE(testSpawnCalls == 1);
+  REQUIRE(testExitCalls == 1);
+  REQUIRE(testAsyncSendCalls == 0);
+  REQUIRE(testLoopCloseCalls == 1);
+  REQUIRE(testLoopCloseResult == 0);
+  uv_barrier_destroy(&xnodedGlobal.barrier);
+  if (xnodedGlobal.lifecycleLockInitialized) {
+    uv_mutex_destroy(&xnodedGlobal.lifecycleLock);
+    xnodedGlobal.lifecycleLockInitialized = false;
+  }
+  uv_sem_destroy(&testExitGate);
+  xnodedGlobal.isStarted = false;
+  xnodedGlobal.needCleanUp = false;
+  testChildPath = originalChild;
+  tsXnodedDsnPrivateKeyFile[0] = '\0';
+  REQUIRE(uv_os_unsetenv(inheritedName) == 0);
+  REQUIRE(uv_os_unsetenv("TXNODE_TEST_EXPECTED_KEY") == 0);
+  REQUIRE(uv_fs_unlink(NULL, &request, key, NULL) == 0);
+  uv_fs_req_cleanup(&request);
+  REQUIRE(uv_fs_unlink(NULL, &request, child, NULL) == 0);
+  uv_fs_req_cleanup(&request);
+  REQUIRE(uv_fs_rmdir(NULL, &request, directory, NULL) == 0);
+  uv_fs_req_cleanup(&request);
 }
 
 static int32_t startCompanion(bool xnode) {
@@ -279,10 +407,88 @@ static void checkFailedJoin(bool xnode) {
   uv_barrier_destroy(xnode ? &xnodedGlobal.barrier : &mqttdGlobal.barrier);
   uv_sem_destroy(&testWorkerGate);
   if (xnode) {
+    if (xnodedGlobal.lifecycleLockInitialized) {
+      uv_mutex_destroy(&xnodedGlobal.lifecycleLock);
+      xnodedGlobal.lifecycleLockInitialized = false;
+    }
     xnodedGlobal.isStarted = false;
   } else {
     mqttdGlobal.startCalled = false;
   }
+}
+
+static int32_t publishedXnodedPid(void) {
+  uv_mutex_lock(&testSpawnLock);
+  bool valid = testPublishedPidValid;
+  int32_t pid = testPublishedPid;
+  uv_mutex_unlock(&testSpawnLock);
+  REQUIRE(valid);
+  return pid;
+}
+
+static void armXnodedSpawnPid(void) {
+  uv_mutex_lock(&testSpawnLock);
+  testSignalSpawnPid = true;
+  uv_mutex_unlock(&testSpawnLock);
+}
+
+static int32_t waitXnodedSpawnPid(void) {
+  uv_sem_wait(&testSpawnPidGate);
+
+  uv_mutex_lock(&testSpawnLock);
+  bool valid = testPublishedPidValid;
+  int32_t pid = testPublishedPid;
+  testSignalSpawnPid = false;
+  uv_mutex_unlock(&testSpawnLock);
+
+  REQUIRE(valid);
+  return pid;
+}
+
+static int32_t killXnodedChildForRestart(void) {
+  int32_t pid = publishedXnodedPid();
+  REQUIRE(pid > 1);
+  REQUIRE(uv_kill((uv_pid_t)pid, SIGKILL) == 0);
+  return pid;
+}
+
+static void checkXnodedStopDuringBackoff(void) {
+  resetObservations("none");
+  REQUIRE(startCompanion(true) == 0);
+
+  uv_mutex_lock(&testSpawnLock);
+  testFailNextSpawn = true;
+  testSignalSpawnAttempts = true;
+  uv_mutex_unlock(&testSpawnLock);
+
+  int32_t pid = killXnodedChildForRestart();
+  REQUIRE(pid > 1);
+  // The timer must actually attempt the next spawn and fail before stop.
+  uv_sem_wait(&testSpawnAttemptGate);
+
+  uv_mutex_lock(&testSpawnLock);
+  testSignalSpawnAttempts = false;
+  REQUIRE(!testFailNextSpawn);
+  uv_mutex_unlock(&testSpawnLock);
+
+  stopCompanion(true);
+  checkStopped(true);
+}
+
+static void checkXnodedRepeatedRestartStop(void) {
+  resetObservations("none");
+  REQUIRE(startCompanion(true) == 0);
+
+  armXnodedSpawnPid();
+  killXnodedChildForRestart();
+  waitXnodedSpawnPid();
+
+  armXnodedSpawnPid();
+  killXnodedChildForRestart();
+  waitXnodedSpawnPid();
+
+  stopCompanion(true);
+  checkStopped(true);
 }
 
 static void checkErrorMapping(void) {
@@ -328,20 +534,37 @@ int main(int argc, char **argv) {
 #endif
   uv_fs_req_cleanup(&req);
 
-  // Reuse the same global state without resetting it between starts.
-  for (int attempt = 0; attempt < 3; ++attempt) {
-    if (strcmp(argv[2], "join") == 0) {
-      checkFailedJoin(xnode);
-    } else {
-      checkFailedStart(xnode, argv[2]);
+  REQUIRE(uv_mutex_init(&testSpawnLock) == 0);
+  REQUIRE(uv_sem_init(&testSpawnAttemptGate, 0) == 0);
+  REQUIRE(uv_sem_init(&testSpawnPidGate, 0) == 0);
+
+  if (strncmp(argv[2], "handoff-", 8) == 0) {
+    REQUIRE(xnode);
+    checkHandoff(argv[2]);
+  } else {
+    // Reuse the same global state without resetting it between starts.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+      if (strcmp(argv[2], "join") == 0) {
+        checkFailedJoin(xnode);
+      } else {
+        checkFailedStart(xnode, argv[2]);
+      }
+    }
+    checkSuccessfulStart(xnode);
+    checkSuccessfulStart(xnode);
+    if (xnode) {
+      checkXnodedStopDuringBackoff();
+      checkXnodedRepeatedRestartStop();
     }
   }
-  checkSuccessfulStart(xnode);
-  checkSuccessfulStart(xnode);
+
+  uv_sem_destroy(&testSpawnPidGate);
+  uv_sem_destroy(&testSpawnAttemptGate);
+  uv_mutex_destroy(&testSpawnLock);
 
   REQUIRE(remove(testInvalidPath) == 0);
   REQUIRE(uv_fs_rmdir(NULL, &req, testDirectory, NULL) == 0);
   uv_fs_req_cleanup(&req);
-  printf("PASS %s %s: repeated failure, recovery, stop and restart\n", argv[1], argv[2]);
+  printf("PASS %s %s\n", argv[1], argv[2]);
   return 0;
 }

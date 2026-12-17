@@ -26,6 +26,9 @@
 #include "windowfunc.h"
 
 #define EXT_WIN_RES_ROWS_ALLOC_SIZE 10
+#define EXT_WIN_RESULT_ROW_CHUNK_BYTES (4 * 1024 * 1024)
+#define EXT_WIN_RESULT_ROW_RETAIN_BYTES (8 * 1024 * 1024)
+#define EXT_WIN_OUTPUT_BLOCKS_INIT_CAPACITY 40
 #define EXT_WIN_BROADCAST_INMEM_BYTES (10 * 1024 * 1024)
 #define EXT_WIN_TYPE_STR(_isMAExtW) ((_isMAExtW) ? "mergeAligned" : "")
 
@@ -1202,7 +1205,7 @@ static void extWinDestroyBlkNode(SExternalWindowOperator* pInfo, SListNode* pNod
 static FORCE_INLINE SResultRow* extWinGetResultRowByIdx(SExternalWindowOperator* pExtW, int32_t resWinIdx,
                                                         int32_t resultRowSize);
 
-static void extWinCleanupResultRowsState(SExternalWindowOperator* pExtW) {
+static void extWinCleanupResultRowsStateFrom(SExternalWindowOperator* pExtW, int64_t firstRow) {
   if (pExtW == NULL || (pExtW->mode != EEXT_MODE_AGG && pExtW->mode != EEXT_MODE_INDEFR_FUNC) ||
       pExtW->resultRows.pResultRows == NULL || pExtW->pOperator == NULL) {
     return;
@@ -1213,12 +1216,29 @@ static void extWinCleanupResultRowsState(SExternalWindowOperator* pExtW) {
   if (pRows->rowSizeBytes <= 0) {
     return;
   }
-  for (int64_t i = 0; i < rowCount; ++i) {
+  for (int64_t i = firstRow; i < rowCount; ++i) {
     SResultRow* pRow = extWinGetResultRowByIdx(pExtW, (int32_t)i, pRows->rowSizeBytes);
     if (pRow == NULL) {
       continue;
     }
     cleanupResultRowFunctionState(pSupp, pRow);
+  }
+}
+
+static void extWinCleanupResultRowsState(SExternalWindowOperator* pExtW) {
+  extWinCleanupResultRowsStateFrom(pExtW, 0);
+}
+
+static void extWinUnbindResultRowChunk(SExternalWindowOperator* pExtW, int32_t chunkIndex) {
+  SExtWinResultRows* pRows = &pExtW->resultRows;
+  if (pRows->pResultRows == NULL || pRows->pResultRows[chunkIndex] == NULL || pExtW->pOperator == NULL) return;
+
+  uintptr_t chunkStart = (uintptr_t)pRows->pResultRows[chunkIndex];
+  uintptr_t chunkEnd = chunkStart + (size_t)pRows->resRowSize * pRows->rowSizeBytes;
+  SExprSupp* pSupp = &pExtW->pOperator->exprSupp;
+  for (int32_t exprIndex = 0; exprIndex < pSupp->numOfExprs; ++exprIndex) {
+    uintptr_t entry = (uintptr_t)pSupp->pCtx[exprIndex].resultInfo;
+    if (entry >= chunkStart && entry < chunkEnd) pSupp->pCtx[exprIndex].resultInfo = NULL;
   }
 }
 
@@ -1508,7 +1528,7 @@ static int32_t extWinApplyNonStreamTimeRangeToDownstream(SOperatorInfo* pOperato
     }
   }
 
-  qInfo("%s apply non-stream extWin timerange:[%" PRId64 ", %" PRId64 "] to downstream tree, tableScanCnt:%d",
+  qDebug("%s apply non-stream extWin timerange:[%" PRId64 ", %" PRId64 "] to downstream tree, tableScanCnt:%d",
         GET_TASKID(pOperator->pTaskInfo), scanRange.skey, scanRange.ekey, scanAppliedNum);
 
   return TSDB_CODE_SUCCESS;
@@ -2316,8 +2336,13 @@ static void extWinResetResultRows(SExternalWindowOperator* pExtW) {
 
   extWinCleanupResultRowsState(pExtW);
 
-  // The chunks themselves are NOT freed here: they are reused across resets and are owned by
-  // destroyExternalWindowOperatorInfo(). Only the read/write cursors are rewound.
+  if (pExtW->mode == EEXT_MODE_AGG && pRows->pResultRows != NULL && pRows->pResultRows[0] != NULL &&
+      (int64_t)pRows->resRowSize * pRows->rowSizeBytes > EXT_WIN_RESULT_ROW_RETAIN_BYTES) {
+    extWinUnbindResultRowChunk(pExtW, 0);
+    taosMemoryFreeClear(pRows->pResultRows[0]);
+    pRows->resRowAllcNum -= pRows->resRowSize;
+  }
+
   pRows->resRowsIdx = 0;
   pRows->resRowIdx = 0;
 }
@@ -3923,16 +3948,18 @@ static int32_t extWinGetResultRow(SExecTaskInfo* pTaskInfo, SExternalWindowOpera
 
     // pRows->resRowIdx >= pRows->resRowSize
     
-    pRows->resRowIdx = 0;
-    pRows->resRowsIdx++;
-
-    if (pRows->resRowsIdx >= pRows->resRowsSize) {
+    int32_t nextChunk = pRows->resRowsIdx + 1;
+    if (nextChunk >= pRows->resRowsSize) {
       int32_t oldSize = pRows->resRowsSize;
-      pRows->resRowsSize += EXT_WIN_RES_ROWS_ALLOC_SIZE;
-      pRows->pResultRows = taosMemoryRealloc(pRows->pResultRows, pRows->resRowsSize * POINTER_BYTES);
-      TSDB_CHECK_NULL(pRows->pResultRows, code, lino, _exit, terrno);
-      memset(pRows->pResultRows + oldSize, 0, (pRows->resRowsSize - oldSize) * POINTER_BYTES);
+      int32_t newSize = oldSize + EXT_WIN_RES_ROWS_ALLOC_SIZE;
+      SResultRow** pExpanded = taosMemoryRealloc(pRows->pResultRows, newSize * POINTER_BYTES);
+      TSDB_CHECK_NULL(pExpanded, code, lino, _exit, terrno);
+      memset(pExpanded + oldSize, 0, (newSize - oldSize) * POINTER_BYTES);
+      pRows->pResultRows = pExpanded;
+      pRows->resRowsSize = newSize;
     }
+    pRows->resRowIdx = 0;
+    pRows->resRowsIdx = nextChunk;
   }
 
   pExtW->pTGrpCtx->pCCtx->outWinTotalNum++;
@@ -4334,16 +4361,10 @@ int32_t extWinInitResRows(SExternalWindowOperator* pExtW, SExecTaskInfo* pTaskIn
 
   pRows->resRowsSize = EXT_WIN_RES_ROWS_ALLOC_SIZE;
 
-  // Result rows are handed out in chunks of `resRowSize` rows, so one allocation is
-  // resultRowSize * resRowSize bytes.  A fixed 4096 is fine for small rows, but when the
-  // aggregate buffer has to hold a whole value (first/last on a BLOB, whose interbuf is
-  // TSDB_MAX_BLOB_LEN) it becomes a multi-GB allocation that the query memory pool rejects
-  // outright.  Derive the chunk from a byte budget and keep 4096 as the upper bound so the
-  // small-row behaviour is unchanged.  aggSup is initialized before this runs, so
-  // resultRowSize is already known here.
   int32_t chunkRows = 4096;
   if (pExtW->aggSup.resultRowSize > 0) {
-    int64_t budgetRows = (int64_t)(64 * 1024 * 1024) / pExtW->aggSup.resultRowSize;
+    int64_t chunkBytes = pExtW->mode == EEXT_MODE_AGG ? EXT_WIN_RESULT_ROW_CHUNK_BYTES : 64 * 1024 * 1024;
+    int64_t budgetRows = chunkBytes / pExtW->aggSup.resultRowSize;
     chunkRows = (int32_t)TMIN((int64_t)4096, TMAX((int64_t)1, budgetRows));
   }
   pRows->resRowSize = chunkRows;
@@ -4359,6 +4380,99 @@ _exit:
 
   return code;
 }
+
+#if defined(BUILD_TEST)
+int32_t extWinTestProbeResultRows(bool aggregateMode, int32_t rowSizeBytes, int32_t rowCount, int32_t* pChunkRows,
+                                  int64_t* pAllocatedBefore, int64_t* pAllocatedAfter, bool* pFirstRetained) {
+  if (rowSizeBytes < (int32_t)sizeof(SResultRow) || rowCount < 0 || pChunkRows == NULL || pAllocatedBefore == NULL ||
+      pAllocatedAfter == NULL || pFirstRetained == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  SExternalWindowOperator extWin = {0};
+  SExtWinTrigGrpCtx       triggerCtx = {0};
+  SExtWinCalcGrpCtx       calcCtx = {0};
+  SExecTaskInfo           taskInfo = {0};
+  SOperatorInfo           operatorInfo = {0};
+  extWin.mode = aggregateMode ? EEXT_MODE_AGG : EEXT_MODE_INDEFR_FUNC;
+  extWin.aggSup.resultRowSize = rowSizeBytes;
+  extWin.pTGrpCtx = &triggerCtx;
+  extWin.pOperator = &operatorInfo;
+  triggerCtx.pCCtx = &calcCtx;
+
+  int32_t code = extWinInitResRows(&extWin, &taskInfo);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  SExtWinResultRows* pRows = &extWin.resultRows;
+  *pChunkRows = pRows->resRowSize;
+  for (int32_t rowIndex = 0; rowIndex < rowCount; ++rowIndex) {
+    SResultRow* pRow = NULL;
+    code = extWinGetResultRow(&taskInfo, &extWin, rowIndex, rowSizeBytes, &pRow);
+    if (code != TSDB_CODE_SUCCESS) {
+      goto _exit;
+    }
+    pRow->winIdx = rowIndex;
+  }
+  for (int32_t rowIndex = 0; rowIndex < rowCount; ++rowIndex) {
+    SResultRow* pRow = extWinGetResultRowByIdx(&extWin, rowIndex, rowSizeBytes);
+    if (pRow == NULL || pRow->winIdx != rowIndex) {
+      code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+      goto _exit;
+    }
+  }
+  *pAllocatedBefore = pRows->resRowAllcNum;
+  extWinResetResultRows(&extWin);
+  *pAllocatedAfter = pRows->resRowAllcNum;
+  *pFirstRetained = pRows->pResultRows[0] != NULL;
+  SResultRow* pReusedRow = NULL;
+  code = extWinGetResultRow(&taskInfo, &extWin, 0, rowSizeBytes, &pReusedRow);
+  if (code == TSDB_CODE_SUCCESS && extWinGetResultRowByIdx(&extWin, 0, rowSizeBytes) != pReusedRow) {
+    code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+
+_exit:
+  if (pRows->pResultRows != NULL) {
+    for (int32_t chunkIndex = 0; chunkIndex < pRows->resRowsSize; ++chunkIndex) {
+      taosMemoryFree(pRows->pResultRows[chunkIndex]);
+    }
+  }
+  taosMemoryFree(pRows->pResultRows);
+  return code;
+}
+
+int32_t extWinTestProbeResultRowsReallocFailure(bool* pTablePreserved) {
+  if (pTablePreserved == NULL) return TSDB_CODE_INVALID_PARA;
+
+  SExternalWindowOperator extWin = {0};
+  SExtWinTrigGrpCtx       triggerCtx = {0};
+  SExtWinCalcGrpCtx       calcCtx = {0};
+  SExecTaskInfo           taskInfo = {0};
+  extWin.mode = EEXT_MODE_AGG;
+  extWin.aggSup.resultRowSize = 8192;
+  extWin.pTGrpCtx = &triggerCtx;
+  triggerCtx.pCCtx = &calcCtx;
+
+  int32_t code = extWinInitResRows(&extWin, &taskInfo);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  SExtWinResultRows* pRows = &extWin.resultRows;
+  for (int32_t rowIndex = 0; rowIndex <= 5120; ++rowIndex) {
+    SResultRow* pRow = NULL;
+    code = extWinGetResultRow(&taskInfo, &extWin, rowIndex, 8192, &pRow);
+    if (code != TSDB_CODE_SUCCESS) break;
+  }
+  *pTablePreserved = pRows->pResultRows != NULL && pRows->resRowsSize == EXT_WIN_RES_ROWS_ALLOC_SIZE &&
+                     pRows->resRowsIdx == EXT_WIN_RES_ROWS_ALLOC_SIZE - 1 && pRows->resRowIdx == pRows->resRowSize &&
+                     pRows->resRowAllcNum == 5120;
+  if (pRows->pResultRows != NULL) {
+    for (int32_t chunkIndex = 0; chunkIndex < pRows->resRowsSize; ++chunkIndex) {
+      taosMemoryFree(pRows->pResultRows[chunkIndex]);
+    }
+  }
+  taosMemoryFree(pRows->pResultRows);
+  return code;
+}
+#endif
 
 
 // This is the smallest half-open end whose inclusive form collides with the
@@ -4929,7 +5043,10 @@ static int32_t extWinGetWinResBlock(SOperatorInfo* pOperator, int32_t rows, SExt
       pList = tdListNew(POINTER_BYTES * 2);
       TSDB_CHECK_NULL(pList, code, lino, _exit, terrno);
       SList** ppList = extWinReserveGetBlockList(pExtW, pExtW->pOutputBlocks, pWin->resWinIdx);
-      TSDB_CHECK_NULL(ppList, code, lino, _exit, terrno);
+      if (ppList == NULL) {
+        tdListFree(pList);
+        TAOS_CHECK_EXIT(terrno);
+      }
       *ppList = pList;
     }
   }
@@ -6518,11 +6635,16 @@ _exit:
 }
 
 static void extWinFreeResultRow(SExternalWindowOperator* pExtW) {
-  if (pExtW->resultRows.resRowAllcNum * pExtW->aggSup.resultRowSize >= 1048576) {
+  SExtWinResultRows* pRows = &pExtW->resultRows;
+  if (pRows->resRowAllcNum * pExtW->aggSup.resultRowSize >= 1048576) {
+    if (pExtW->mode == EEXT_MODE_AGG && pRows->resRowsSize > 1 && pRows->pResultRows[1] != NULL) {
+      extWinCleanupResultRowsStateFrom(pExtW, pRows->resRowSize);
+    }
     int32_t i = 1;
-    while (i < pExtW->resultRows.resRowsSize && pExtW->resultRows.pResultRows[i]) {
-      taosMemoryFreeClear(pExtW->resultRows.pResultRows[i]);
-      pExtW->resultRows.resRowAllcNum -= pExtW->resultRows.resRowSize;
+    while (i < pRows->resRowsSize && pRows->pResultRows[i]) {
+      extWinUnbindResultRowChunk(pExtW, i);
+      taosMemoryFreeClear(pRows->pResultRows[i]);
+      pRows->resRowAllcNum -= pRows->resRowSize;
       i++;
     }
   }
@@ -6531,6 +6653,72 @@ static void extWinFreeResultRow(SExternalWindowOperator* pExtW) {
     blockDataFreeCols(pExtW->binfo.pRes);
   }
 }
+
+#if defined(BUILD_TEST)
+static void extWinTestCleanupResultRowCtx(SqlFunctionCtx* pCtx) {
+  if (pCtx->resultInfo != NULL && pCtx->resultInfo->initialized) {
+    ++*(int32_t*)pCtx->pOutput;
+  }
+}
+
+int32_t extWinTestProbeResultRowCtxRelease(bool atEof, int32_t* pCleanupCalls, bool* pContextUnbound) {
+  if (pCleanupCalls == NULL || pContextUnbound == NULL) return TSDB_CODE_INVALID_PARA;
+
+  SExternalWindowOperator extWin = {0};
+  SExtWinTrigGrpCtx       triggerCtx = {0};
+  SExtWinCalcGrpCtx       calcCtx = {0};
+  SExecTaskInfo           taskInfo = {0};
+  SOperatorInfo           operatorInfo = {0};
+  SExprSupp*              pSupp = &operatorInfo.exprSupp;
+  int32_t                 cleanupCalls = 0;
+  extWin.mode = EEXT_MODE_AGG;
+  extWin.aggSup.resultRowSize = atEof ? 8192 : 9 * 1024 * 1024;
+  extWin.pTGrpCtx = &triggerCtx;
+  extWin.pOperator = &operatorInfo;
+  triggerCtx.pCCtx = &calcCtx;
+  pSupp->pCtx = taosMemoryCalloc(1, sizeof(SqlFunctionCtx));
+  pSupp->rowEntryInfoOffset = taosMemoryCalloc(1, sizeof(int32_t));
+  if (pSupp->pCtx == NULL || pSupp->rowEntryInfoOffset == NULL) {
+    taosMemoryFree(pSupp->pCtx);
+    taosMemoryFree(pSupp->rowEntryInfoOffset);
+    return terrno;
+  }
+  pSupp->numOfExprs = 1;
+  pSupp->pCtx[0].fpSet.cleanup = extWinTestCleanupResultRowCtx;
+  pSupp->pCtx[0].pOutput = (char*)&cleanupCalls;
+
+  int32_t code = extWinInitResRows(&extWin, &taskInfo);
+  if (code != TSDB_CODE_SUCCESS) goto _exit;
+  int32_t rowCount = atEof ? 513 : 1;
+  for (int32_t rowIndex = 0; rowIndex < rowCount; ++rowIndex) {
+    SResultRow* pRow = NULL;
+    code = extWinGetResultRow(&taskInfo, &extWin, rowIndex, extWin.aggSup.resultRowSize, &pRow);
+    if (code != TSDB_CODE_SUCCESS) goto _exit;
+    if (rowIndex == rowCount - 1) {
+      pRow->pEntryInfo[0].initialized = true;
+      pSupp->pCtx[0].resultInfo = pRow->pEntryInfo;
+    }
+  }
+
+  if (atEof) {
+    extWinFreeResultRow(&extWin);
+  } else {
+    extWinResetResultRows(&extWin);
+  }
+  *pContextUnbound = pSupp->pCtx[0].resultInfo == NULL;
+  *pCleanupCalls = cleanupCalls;
+
+_exit:
+  cleanupExprSuppWithoutFilter(pSupp);
+  if (extWin.resultRows.pResultRows != NULL) {
+    for (int32_t chunkIndex = 0; chunkIndex < extWin.resultRows.resRowsSize; ++chunkIndex) {
+      taosMemoryFree(extWin.resultRows.pResultRows[chunkIndex]);
+    }
+  }
+  taosMemoryFree(extWin.resultRows.pResultRows);
+  return code;
+}
+#endif
 
 static bool extWinLegacyNonAggOutputReady(SOperatorInfo* pOperator, SExternalWindowOperator* pExtW) {
   if (pOperator->pTaskInfo->pStreamRuntimeInfo != NULL &&
@@ -9098,7 +9286,7 @@ int32_t createExternalWindowOperator(SOperatorInfo* pDownstream, SPhysiNode* pNo
     code = filterInitFromNode(pNode->pConditions, &pOperator->exprSupp.pFilterInfo, 0, pTaskInfo->pStreamRuntimeInfo);
     QUERY_CHECK_CODE(code, lino, _error);
 
-    pExtW->pOutputBlocks = taosArrayInit(STREAM_CALC_REQ_MAX_WIN_NUM, POINTER_BYTES);
+    pExtW->pOutputBlocks = taosArrayInit(EXT_WIN_OUTPUT_BLOCKS_INIT_CAPACITY, POINTER_BYTES);
     if (!pExtW->pOutputBlocks) QUERY_CHECK_CODE(terrno, lino, _error);
 
     pExtW->pFreeBlocks = tdListNew(POINTER_BYTES * 2);
@@ -9208,7 +9396,7 @@ int32_t createExternalWindowOperator(SOperatorInfo* pDownstream, SPhysiNode* pNo
     code = setRowTsColumnOutputInfo(pOperator->exprSupp.pCtx, numOfExpr, &pExtW->pPseudoColInfo);
     TSDB_CHECK_CODE(code, lino, _error);
 
-    pExtW->pOutputBlocks = taosArrayInit(STREAM_CALC_REQ_MAX_WIN_NUM, POINTER_BYTES);
+    pExtW->pOutputBlocks = taosArrayInit(EXT_WIN_OUTPUT_BLOCKS_INIT_CAPACITY, POINTER_BYTES);
     if (!pExtW->pOutputBlocks) QUERY_CHECK_CODE(terrno, lino, _error);
 
     pExtW->pFreeBlocks = tdListNew(POINTER_BYTES * 2);
@@ -9722,13 +9910,13 @@ static int32_t extWinInitNonStreamWindowDataFromBlock(SExternalWindowPhysiNode* 
   }
 
   if (!groupedRemoteResult && taosArrayGetSize(pRt->pStreamPesudoFuncVals) > 0) {
-    qInfo("%s non-stream extWin mock initialized from block, winNum:%d, firstWin:[%" PRId64 ", %" PRId64 "], wholeRange:[%" PRId64 ", %" PRId64 "]",
+    qDebug("%s non-stream extWin mock initialized from block, winNum:%d, firstWin:[%" PRId64 ", %" PRId64 "], wholeRange:[%" PRId64 ", %" PRId64 "]",
           GET_TASKID(pTaskInfo), (int32_t)taosArrayGetSize(pRt->pStreamPesudoFuncVals),
           ((SSTriggerCalcParam*)taosArrayGet(pRt->pStreamPesudoFuncVals, 0))->wstart,
           ((SSTriggerCalcParam*)taosArrayGet(pRt->pStreamPesudoFuncVals, 0))->wend,
           extWinTimeRange.skey, extWinTimeRange.ekey);
   } else if (groupedRemoteResult) {
-    qInfo("%s non-stream extWin initialized from grouped remote result, groupNum:%d, wholeRange:[%" PRId64 ", %" PRId64 "]",
+    qDebug("%s non-stream extWin initialized from grouped remote result, groupNum:%d, wholeRange:[%" PRId64 ", %" PRId64 "]",
           GET_TASKID(pTaskInfo), pRt->pGroupCalcInfos ? tSimpleHashGetSize(pRt->pGroupCalcInfos) : 0,
           extWinTimeRange.skey, extWinTimeRange.ekey);
   }

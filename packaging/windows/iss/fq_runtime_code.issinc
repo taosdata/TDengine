@@ -1,0 +1,129 @@
+// Copyright (c) TAOS Data, Inc. All rights reserved.
+//
+// SPDX-License-Identifier: LicenseRef-TAOSData-Commercial
+//
+// This file is proprietary to TAOS Data, Inc. and may contain confidential
+// information. No rights are granted by this file. Use is permitted only
+// under a written agreement with TAOS Data, Inc. or an authorized affiliate.
+// Unauthorized copying, modification, distribution, or disclosure, in whole
+// or in part, by any medium, is strictly prohibited.
+
+function EnsureFQRuntime(var NeedsRestart: Boolean): String;
+#ifdef MyAppFQRuntime
+var
+  DriverPath: String;
+  ResultCode: Integer;
+#endif
+begin
+  Result := '';
+#ifdef MyAppFQRuntime
+  if RegQueryStringValue(HKLM64, 'SOFTWARE\ODBC\ODBCINST.INI\ODBC Driver 18 for SQL Server', 'Driver', DriverPath) then
+    if FileExists(DriverPath) then exit;
+  ExtractTemporaryFile('msodbcsql18.msi');
+  if not Exec(ExpandConstant('{sys}\msiexec.exe'),
+      '/i "' + ExpandConstant('{tmp}\msodbcsql18.msi') + '" /qn /norestart IACCEPTMSODBCSQLLICENSETERMS=YES',
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    Result := 'Could not start Microsoft ODBC Driver 18 installation.';
+    exit;
+  end;
+  if (ResultCode <> 0) and (ResultCode <> 3010) then
+  begin
+    Result := 'Microsoft ODBC Driver 18 installation failed (code ' + IntToStr(ResultCode) + ').';
+    exit;
+  end;
+  if ResultCode = 3010 then NeedsRestart := True;
+  if not RegQueryStringValue(HKLM64, 'SOFTWARE\ODBC\ODBCINST.INI\ODBC Driver 18 for SQL Server', 'Driver', DriverPath) then
+    Result := 'Microsoft ODBC Driver 18 was not registered. Restart Windows and retry Setup.'
+  else if not FileExists(DriverPath) then
+    Result := 'Microsoft ODBC Driver 18 runtime is missing. Repair the driver installation and retry Setup.';
+#endif
+end;
+
+// Preserve a selection only when this package still supplies that generation.
+function ShouldInstallOracleDefault: Boolean;
+var
+  Active: AnsiString;
+begin
+  Result := True;
+  if not LoadStringFromFile(ExpandConstant('{app}\driver\oracle\active'), Active) then exit;
+#if FileExists(MyAppSourceDir + "\driver\oracle\19c\sqora32.dll")
+  if Trim(Active) = '19c' then Result := False;
+#endif
+#if FileExists(MyAppSourceDir + "\driver\oracle\23ai\sqora32.dll")
+  if Trim(Active) = '23ai' then Result := False;
+#endif
+end;
+
+// The marker selects the private version directory; no Oracle DLL is flattened.
+function OracleFQClientDir: String;
+var
+  BaseDir: String;
+  Active: AnsiString;
+begin
+  BaseDir := ExpandConstant('{app}\driver\oracle');
+  Result := BaseDir; { legacy flat package compatibility }
+  if FileExists(BaseDir + '\active') then
+  begin
+    if not LoadStringFromFile(BaseDir + '\active', Active) then
+      RaiseException('Could not read the Oracle client selection.');
+    Active := Trim(Active);
+    if (Active <> '19c') and (Active <> '23ai') then
+      RaiseException('Invalid Oracle client selection; expected 19c or 23ai.');
+    Result := BaseDir + '\' + String(Active);
+    if not FileExists(Result + '\sqora32.dll') then
+      RaiseException('The selected Oracle client is missing.');
+  end;
+end;
+
+function IsOwnedOracleDriver(Path: String): Boolean;
+var
+  BaseDir: String;
+begin
+  BaseDir := ExpandConstant('{app}\driver\oracle');
+  Result := (CompareText(Path, BaseDir + '\sqora32.dll') = 0)
+    or (CompareText(Path, BaseDir + '\19c\sqora32.dll') = 0)
+    or (CompareText(Path, BaseDir + '\23ai\sqora32.dll') = 0)
+    or (CompareText(Path, ExpandConstant('{app}\sqora32.dll')) = 0)
+    or (CompareText(Path, ExpandConstant('{app}\driver\sqora32.dll')) = 0);
+end;
+
+procedure RegisterOracleFQRuntime;
+var
+  ClientDir, DriverPath, ExistingPath, DriverKey: String;
+begin
+  ClientDir := OracleFQClientDir;
+  DriverPath := ClientDir + '\sqora32.dll';
+  if not FileExists(DriverPath) then exit;
+  DriverKey := 'SOFTWARE\ODBC\ODBCINST.INI\Oracle in instantclient_23_26';
+  if RegQueryStringValue(HKLM64, DriverKey, 'Driver', ExistingPath) then
+    if not IsOwnedOracleDriver(ExistingPath) then
+    begin
+      if FileExists(ExistingPath) then exit;
+      RaiseException('Existing Oracle ODBC registration is invalid. Repair it before using Oracle FQ.');
+    end;
+  if not RegWriteStringValue(HKLM64, DriverKey, 'Driver', DriverPath) then
+    RaiseException('Could not register the Oracle FQ ODBC driver.');
+  if FileExists(ClientDir + '\sqoras32.dll') then
+  begin
+    if not RegWriteStringValue(HKLM64, DriverKey, 'Setup', ClientDir + '\sqoras32.dll') then
+      RaiseException('Could not register the Oracle FQ ODBC setup library.');
+  end
+  else RegDeleteValue(HKLM64, DriverKey, 'Setup');
+  if not RegWriteStringValue(HKLM64, 'SOFTWARE\ODBC\ODBCINST.INI\ODBC Drivers',
+      'Oracle in instantclient_23_26', 'Installed') then
+    RaiseException('Could not register the Oracle FQ ODBC driver name.');
+end;
+
+procedure UnregisterOracleFQRuntime;
+var
+  ExistingPath, DriverKey: String;
+begin
+  DriverKey := 'SOFTWARE\ODBC\ODBCINST.INI\Oracle in instantclient_23_26';
+  if RegQueryStringValue(HKLM64, DriverKey, 'Driver', ExistingPath) then
+    if IsOwnedOracleDriver(ExistingPath) then
+    begin
+      RegDeleteKeyIncludingSubkeys(HKLM64, DriverKey);
+      RegDeleteValue(HKLM64, 'SOFTWARE\ODBC\ODBCINST.INI\ODBC Drivers', 'Oracle in instantclient_23_26');
+    end;
+end;

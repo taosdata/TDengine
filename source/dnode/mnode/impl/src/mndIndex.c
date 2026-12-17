@@ -495,12 +495,19 @@ static int32_t mndProcessCreateIdxReq(SRpcMsg *pReq) {
     goto _OVER;
   }
   SSIdx idx = {0};
-  if ((code = mndAcquireGlobalIdx(pMnode, createReq.idxName, SDB_IDX, &idx)) == 0) {
-    pIdx = idx.pIdx;
-  } else {
+  code = mndAcquireGlobalIdx(pMnode, createReq.idxName, SDB_IDX, &idx);
+  if (code != 0) {
+    if (createReq.igExists && code == TSDB_CODE_MND_SMA_ALREADY_EXIST) {
+      code = 0;
+    }
     goto _OVER;
   }
+  pIdx = idx.pIdx;
   if (pIdx != NULL) {
+    if (createReq.igExists) {
+      code = 0;
+      goto _OVER;
+    }
     code = TSDB_CODE_MND_TAG_INDEX_ALREADY_EXIST;
     goto _OVER;
   }
@@ -511,11 +518,10 @@ static int32_t mndProcessCreateIdxReq(SRpcMsg *pReq) {
   // TAOS_CHECK_GOTO(mndCheckDbPrivilege(pMnode, RPC_MSG_USER(pReq), MND_OPER_WRITE_DB, pDb), NULL, _OVER);
 
   code = mndAddIndex(pMnode, pReq, &createReq, pDb, pStb, pOperUser);
-  if (terrno == TSDB_CODE_MND_TAG_INDEX_ALREADY_EXIST || terrno == TSDB_CODE_MND_TAG_NOT_EXIST) {
-    return terrno;
-  } else {
-    if (code == 0) code = TSDB_CODE_ACTION_IN_PROGRESS;
+  if (code == TSDB_CODE_MND_TAG_INDEX_ALREADY_EXIST || code == TSDB_CODE_MND_TAG_NOT_EXIST) {
+    goto _OVER;
   }
+  if (code == 0) code = TSDB_CODE_ACTION_IN_PROGRESS;
 
 _OVER:
   if (code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS) {
@@ -588,6 +594,25 @@ int32_t mndRetrieveTagIdx(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, i
       (0 == mndCheckObjPrivilegeRecF(pMnode, pOperUser, PRIV_CM_SHOW, PRIV_OBJ_IDX, 0, pDb ? pDb->name : objFName,
                                      objLevel == 0 ? NULL : "*"));  // 1.*.*
 
+// pShow->pIter is an SSmaAndTagIter wrapper here, so the shared
+// RETRIEVE_CHECK_GOTO macro (which cancels pShow->pIter as a plain sdb
+// iterator) must not be used. Cancel and clear the SDB_IDX cursor instead.
+#define IDX_RETRIEVE_CHECK_GOTO(CMD, pObj, LINO, LABEL) \
+  do {                                                   \
+    code = (CMD);                                        \
+    if (code != TSDB_CODE_SUCCESS) {                     \
+      if (LINO) {                                        \
+        *((int32_t *)(LINO)) = __LINE__;                 \
+      }                                                  \
+      if (pObj) sdbRelease(pSdb, (pObj));                \
+      if (pIter->pIdxIter) {                             \
+        sdbCancelFetch(pSdb, pIter->pIdxIter);           \
+        pIter->pIdxIter = NULL;                          \
+      }                                                  \
+      goto LABEL;                                        \
+    }                                                    \
+  } while (0)
+
   SSmaAndTagIter *pIter = pShow->pIter;
   while (numOfRows < rows) {
     pIter->pIdxIter = sdbFetch(pSdb, SDB_IDX, pIter->pIdxIter, (void **)&pIdx);
@@ -603,6 +628,7 @@ int32_t mndRetrieveTagIdx(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, i
       if ((code = tNameFromString(&idxName, pIdx->name, T_NAME_ACCT | T_NAME_DB | T_NAME_TABLE)) != 0) {
         sdbRelease(pSdb, pIdx);
         sdbCancelFetch(pSdb, pIter->pIdxIter);
+      pIter->pIdxIter = NULL;
         lino = __LINE__;
         goto _OVER;
       }
@@ -619,6 +645,7 @@ int32_t mndRetrieveTagIdx(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, i
     if ((code = tNameFromString(&idxName, pIdx->name, T_NAME_ACCT | T_NAME_DB | T_NAME_TABLE)) != 0) {
       sdbRelease(pSdb, pIdx);
       sdbCancelFetch(pSdb, pIter->pIdxIter);
+      pIter->pIdxIter = NULL;
       goto _OVER;
     }
     char n1[TSDB_TABLE_FNAME_LEN + VARSTR_HEADER_SIZE] = {0};
@@ -632,52 +659,57 @@ int32_t mndRetrieveTagIdx(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, i
     if ((code = tNameFromString(&stbName, pIdx->stb, T_NAME_ACCT | T_NAME_DB | T_NAME_TABLE)) != 0) {
       sdbRelease(pSdb, pIdx);
       sdbCancelFetch(pSdb, pIter->pIdxIter);
+      pIter->pIdxIter = NULL;
       goto _OVER;
     }
     char n3[TSDB_TABLE_FNAME_LEN + VARSTR_HEADER_SIZE] = {0};
     STR_TO_VARSTR(n3, (char *)tNameGetTableName(&stbName));
 
     SColumnInfoData *pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)n1, false), pIdx, &lino, _OVER);
+    IDX_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)n1, false), pIdx, &lino, _OVER);
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)n2, false), pIdx, &lino, _OVER);
+    IDX_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)n2, false), pIdx, &lino, _OVER);
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)n3, false), pIdx, &lino, _OVER);
+    IDX_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)n3, false), pIdx, &lino, _OVER);
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
 
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, NULL, true), pIdx, &lino, _OVER);
+    IDX_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, NULL, true), pIdx, &lino, _OVER);
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&pIdx->createdTime, false), pIdx, &lino,
+    IDX_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&pIdx->createdTime, false), pIdx, &lino,
                         _OVER);
 
     char col[TSDB_TABLE_FNAME_LEN + VARSTR_HEADER_SIZE] = {0};
     STR_TO_VARSTR(col, (char *)pIdx->colName);
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)col, false), pIdx, &lino, _OVER);
+    IDX_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)col, false), pIdx, &lino, _OVER);
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
 
     char tag[TSDB_TABLE_FNAME_LEN + VARSTR_HEADER_SIZE] = {0};
     STR_TO_VARSTR(tag, (char *)"tag_index");
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)tag, false), pIdx, &lino, _OVER);
+    IDX_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)tag, false), pIdx, &lino, _OVER);
 
     numOfRows++;
     sdbRelease(pSdb, pIdx);
   }
 
 _OVER:
-  if (code != 0) mError("failed to retrieve at line:%d, since %s", lino, tstrerror(code));
-
   mndReleaseDb(pMnode, pDb);
   mndReleaseUser(pMnode, pOperUser);
+  if (code != 0) {
+    mError("failed to retrieve at line:%d, since %s", lino, tstrerror(code));
+    return code;
+  }
   pShow->numOfRows += numOfRows;
   return numOfRows;
 }
+
+#undef IDX_RETRIEVE_CHECK_GOTO
 
 // static void mndCancelGetNextIdx(SMnode *pMnode, void *pIter) {
 //   SSdb *pSdb = pMnode->pSdb;
@@ -699,7 +731,6 @@ static int32_t mndSetUpdateIdxStbCommitLogs(SMnode *pMnode, STrans *pTrans, SStb
   pNew->pTags = NULL;
   pNew->pColumns = NULL;
   pNew->pCmpr = NULL;
-  pNew->pTags = NULL;
   pNew->pExtSchemas = NULL;
   pNew->updateTime = taosGetTimestampMs();
   pNew->lock = 0;
@@ -717,16 +748,14 @@ static int32_t mndSetUpdateIdxStbCommitLogs(SMnode *pMnode, STrans *pTrans, SStb
     if (hasIdx && tag != 0) {
       code = TSDB_CODE_MND_TAG_INDEX_ALREADY_EXIST;
       TAOS_RETURN(code);
-    } else {
-      SSCHMEA_SET_IDX_ON(pTag);
     }
+    SSCHMEA_SET_IDX_ON(pTag);
   } else {
     if (hasIdx == 0) {
       code = TSDB_CODE_MND_SMA_NOT_EXIST;
-    } else {
-      SSCHMEA_SET_IDX_OFF(pTag);
-      pTag->flags = 0;
+      TAOS_RETURN(code);
     }
+    SSCHMEA_SET_IDX_OFF(pTag);
   }
   pNew->tagVer++;
 

@@ -33,6 +33,11 @@ if(NOT TD_WINDOWS)
     )
 endif()
 
+add_executable(simpleHashTest simpleHashTest.cpp)
+DEP_ext_gtest(simpleHashTest)
+target_link_libraries(simpleHashTest PRIVATE os util)
+add_test(NAME simpleHashTest COMMAND simpleHashTest)
+
 # arrayTest
 add_executable(arrayTest "arrayTest.cpp")
 DEP_ext_gtest(arrayTest)
@@ -137,6 +142,9 @@ add_test(
 )
 
 add_executable(regexTest "regexTest.cpp")
+if(NOT TD_WINDOWS)
+    target_sources(regexTest PRIVATE "regexCancelTest.c")
+endif()
 DEP_ext_gtest(regexTest)
 target_link_libraries(regexTest PRIVATE os util)
 add_test(

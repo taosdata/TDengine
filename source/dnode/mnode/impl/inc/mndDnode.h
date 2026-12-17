@@ -32,6 +32,9 @@ SEpSet     mndGetDnodeEpset(SDnodeObj *pDnode);
 SEpSet     mndGetDnodeEpsetById(SMnode *pMnode, int32_t dnodeId);
 int32_t    mndGetDnodeSize(SMnode *pMnode);
 bool       mndIsDnodeOnline(SDnodeObj *pDnode, int64_t curMs);
+// Pure predicate (no offlineReason mutation): safe to call while a shared sdb
+// traverse read lock is held, e.g. from show callbacks.
+bool       mndIsDnodeOnlineReadOnly(const SDnodeObj *pDnode, int64_t curMs);
 int32_t    mndGetDnodeData(SMnode *pMnode, SArray *pDnodeInfo);
 void       getSlowLogScopeString(int32_t scope, char *result);
 

@@ -23,12 +23,14 @@
 #define MND_SCAN_VER_NUMBER 1
 
 static int32_t  mndRetrieveScanDetail(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows);
+static void     mndCancelGetNextScanDetail(SMnode *pMnode, void *pIter);
 static int32_t  mndScanDetailActionInsert(SSdb *pSdb, SScanDetailObj *pScan);
 static int32_t  mndScanDetailActionUpdate(SSdb *pSdb, SScanDetailObj *pOldScan, SScanDetailObj *pNewScan);
 static int32_t  mndScanDetailActionDelete(SSdb *pSdb, SScanDetailObj *pScan);
 
 int32_t mndInitScanDetail(SMnode *pMnode) {
   mndAddShowRetrieveHandle(pMnode, TSDB_MGMT_TABLE_SCAN_DETAIL, mndRetrieveScanDetail);
+  mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_SCAN_DETAIL, mndCancelGetNextScanDetail);
 
   SSdbTable table = {
       .sdbType = SDB_SCAN_DETAIL,
@@ -53,7 +55,7 @@ static int32_t mndRetrieveScanDetail(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock
   char           *sep = NULL;
   SDbObj         *pDb = NULL;
 
-  mInfo("retrieve scan detail");
+  mDebug("retrieve scan detail");
 
   if (strlen(pShow->db) > 0) {
     sep = strchr(pShow->db, '.');
@@ -115,6 +117,11 @@ static int32_t mndRetrieveScanDetail(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock
   pShow->numOfRows += numOfRows;
   mndReleaseDb(pMnode, pDb);
   return numOfRows;
+}
+
+static void mndCancelGetNextScanDetail(SMnode *pMnode, void *pIter) {
+  SSdb *pSdb = pMnode->pSdb;
+  sdbCancelFetchByType(pSdb, pIter, SDB_SCAN_DETAIL);
 }
 
 void tFreeScanDetailObj(SScanDetailObj *pScan) {}

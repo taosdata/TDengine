@@ -35,8 +35,10 @@ scripts/
 [local]
 # 服务监听的地址，默认 0.0.0.0 表示监听所有网卡地址
 listen = "0.0.0.0"
-# 开启 HTTP API 服务端口
+# HTTP API 服务端口
 http_port = 6059
+# P2P 服务端口，用于 ELS 同步与 SDK 连接
+rpc_port = 6058
 
 [els]
 # ELS 服务的地址
@@ -56,12 +58,50 @@ level = "info"
 # 日志路径
 file = "/var/log/taoscls/taoscls.log"
 # 滚动日志单个文件大小
-max_size = "1GB"
+max_size = "100MB"
 # 滚动日志个数
-max_files = 3
+max_files = 2
 # 可选的日志时区，如果没有设置，回退到系统时区
 # timezone = "+08:00"
 ```
+
+`http_port` 与 `rpc_port` 默认分别为 6059 和 6058，省略配置项时保留默认值，设置为 `0` 时关闭对应监听。关闭 P2P 入站监听不影响 CLS 主动连接 ELS。`els.enable = false` 仅关闭在线 ELS 集成，不影响本地 HTTP、SDK 的 P2P 监听和离线功能。
+
+## 命令行使用
+
+常用命令示例：
+
+```bash
+# 初始化 CLS，生成 CLS ID 和密钥对；参数为 ELS 的 host:port 地址
+taoscls init --central-server <host:port>
+
+# 查看服务状态、有效配置和健康状态
+taoscls server status
+taoscls server config
+taoscls server health [--els]
+
+# 查看本机身份
+taoscls identity signature
+
+# 查询、导入、吊销和删除许可证
+taoscls license list
+taoscls license show <license-id>
+taoscls license import --token-file /path/to/offline-license.key
+taoscls license import --from-els
+taoscls license revoke <license-id> [--reason "..."]
+taoscls license delete <license-id>
+
+# 查看实例、集群、用量和统计信息
+taoscls instance list [--cluster-id <id>]
+taoscls cluster list
+taoscls usage [--cluster-id <id>]
+taoscls dashboard
+
+# 检查 ELS 连通性
+taoscls els test [--identity]
+```
+
+常用全局参数包括：`-c, --config <file>` 指定配置文件，`--data-dir <dir>` 覆盖 `[database].path`，`-o, --output table|json` 设置输出格式，`--offline` 禁止连接 ELS。可通过 `taoscls <command> --help` 查看各命令的完整参数。`serve` 子命令不接受 `--offline` 或非默认的 `--output`。
 
 ## 本地访问
 

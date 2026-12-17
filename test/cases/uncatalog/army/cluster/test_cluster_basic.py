@@ -88,6 +88,7 @@ class TestClusterBasic:
         Since: xxx
 
         Labels: common,ci,integration,functional
+
         Jira: xxx
 
         Catalog:

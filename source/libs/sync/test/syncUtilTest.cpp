@@ -86,6 +86,76 @@ int sameIdStrictTest() {
   return failures;
 }
 
+// Regression test for the learner compatibility exception at the TD-SEC-2026-044
+// ingress gate. Learner raft entries can carry CID==0 from older configs, but a
+// source frame carrying CID==0 must never be accepted as a member.
+int learnerFallbackTest() {
+  SRaftId configured = {0};
+  SRaftId src = {0};
+  SRaftId myId = {0};
+  int     failures = 0;
+
+#define CHECK(cond)                  \
+  do {                               \
+    if (!(cond)) {                   \
+      ++failures;                    \
+      printf("FAILED: %s\n", #cond); \
+    }                                \
+  } while (0)
+
+  myId.addr = ((uint64_t)7 << 32) | 1;
+  myId.vgId = 2;
+
+  // 1) exact match still works for a learner with a real configured CID.
+  configured.addr = ((uint64_t)7 << 32) | 4;
+  configured.vgId = 2;
+  src = configured;
+  CHECK(syncUtilSameIdStrictWithLearnerFallback(&configured, &src, &myId, true) == true);
+
+  // 2) the regression: configured learner CID==0, source carries our real CID.
+  configured.addr = ((uint64_t)0 << 32) | 4;
+  configured.vgId = 2;
+  src.addr = ((uint64_t)7 << 32) | 4;
+  src.vgId = 2;
+  CHECK(syncUtilSameIdStrictWithLearnerFallback(&configured, &src, &myId, true) == true);
+
+  // 3) the same legacy id for a voter must stay rejected.
+  CHECK(syncUtilSameIdStrictWithLearnerFallback(&configured, &src, &myId, false) == false);
+
+  // 4) a forged source CID==0 must stay rejected (the original attack).
+  src.addr = ((uint64_t)0 << 32) | 4;
+  CHECK(syncUtilSameIdStrictWithLearnerFallback(&configured, &src, &myId, true) == false);
+
+  // 5) a source from another cluster must stay rejected.
+  src.addr = ((uint64_t)8 << 32) | 4;
+  CHECK(syncUtilSameIdStrictWithLearnerFallback(&configured, &src, &myId, true) == false);
+
+  // 6) a different node id or vgId must stay rejected.
+  src.addr = ((uint64_t)7 << 32) | 5;
+  CHECK(syncUtilSameIdStrictWithLearnerFallback(&configured, &src, &myId, true) == false);
+  src.addr = ((uint64_t)7 << 32) | 4;
+  src.vgId = 3;
+  CHECK(syncUtilSameIdStrictWithLearnerFallback(&configured, &src, &myId, true) == false);
+
+  // 7) bootstrap (local CID==0) still uses the legacy path in the caller, not
+  // this helper; the helper must not create a new CID==0 acceptance path.
+  SRaftId bootstrap = {0};
+  configured.addr = ((uint64_t)0 << 32) | 4;
+  configured.vgId = 2;
+  src.addr = ((uint64_t)0 << 32) | 4;
+  src.vgId = 2;
+  CHECK(syncUtilSameIdStrictWithLearnerFallback(&configured, &src, &bootstrap, true) == false);
+
+#undef CHECK
+
+  if (failures == 0) {
+    printf("learnerFallbackTest: ALL PASSED\n");
+  } else {
+    printf("learnerFallbackTest: %d FAILURES\n", failures);
+  }
+  return failures;
+}
+
 int main() {
   tsAsyncLog = 0;
   sDebugFlag = DEBUG_TRACE + DEBUG_SCREEN + DEBUG_FILE;
@@ -94,6 +164,7 @@ int main() {
   int failures = 0;
   electRandomMSTest();
   failures += sameIdStrictTest();
+  failures += learnerFallbackTest();
 
   return failures == 0 ? 0 : 1;
 }

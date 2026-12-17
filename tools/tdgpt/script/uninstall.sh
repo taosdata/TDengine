@@ -47,6 +47,7 @@ fi
 #install main path
 bin_dir=${installDir}/bin
 lib_dir=${installDir}/lib
+skills_dir=${installDir}/skills
 local_log_dir=${installDir}/log
 local_conf_dir=${installDir}/cfg
 local_model_dir=${installDir}/model
@@ -280,12 +281,21 @@ function remove_deploy_binary() {
   fi
 }
 
+function remove_skills() {
+  # AI skills are program-owned guidance installed next to bin/lib, and install.sh
+  # reinstalls them on every upgrade, so they are removed here and not preserved.
+  if [ ! -z "${skills_dir}" ]; then
+    ${csudo}rm -rf ${skills_dir} || :
+  fi
+}
+
 kill_model_service
 remove_service
 remove_model_service
 clean_log  # Remove link log directory
 clean_config  # Remove link configuration file
 remove_deploy_binary
+remove_skills
 clean_venv
 
 if [[ -e /etc/os-release ]]; then

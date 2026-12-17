@@ -2,6 +2,8 @@ FROM debian:bookworm-slim
 
 LABEL description="TDengine TSDB Base Image with Essential Dependencies"
 
+ARG BUILD_ENTERPRISE=0
+
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
@@ -18,6 +20,10 @@ RUN set -eux; \
         psmisc \
         procps \
         iputils-ping; \
+    if [ "${BUILD_ENTERPRISE}" = "1" ]; then \
+        mkdir -p /usr/share/man/man1; \
+        apt-get install -y --no-install-recommends openjdk-17-jre-headless; \
+    fi; \
     rm -rf /var/lib/apt/lists/*; \
     echo "en_US.UTF-8 UTF-8" >> /etc/locale.gen; \
     locale-gen; \

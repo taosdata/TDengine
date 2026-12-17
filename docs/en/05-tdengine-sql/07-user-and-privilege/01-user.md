@@ -171,6 +171,8 @@ Query OK, 0 of 0 rows affected
 
 After you change a user's password (`ALTER USER ... PASS`), the server detects existing sessions that still use the **old password** on heartbeat and disconnects them. Subsequent requests on those connections return authentication failure (`0x80000357`). The connection that performed the password change is not affected. **Token-authenticated connections are not subject to this mechanism.**
 
+Changing a password also affects other components and existing tasks that use this account (for example monitoring collection, XNode, and data synchronization tasks). For the full checklist and steps, see [Password Change Impact and Remediation](./03-password-change-impact.md).
+
 :::note
 Since TDengine Enterprise Edition v3.4.2.1, `ALTER USER ... SYSINFO {0|1}` also updates the user's `SYSINFO_0`/`SYSINFO_1` roles; in addition, granting an elevated system role raises the `SYSINFO` attribute. See [Linkage Between the SYSINFO Attribute and Roles](./02-grant.md#linkage-between-the-sysinfo-attribute-and-roles).
 :::

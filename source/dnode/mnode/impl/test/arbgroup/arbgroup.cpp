@@ -33,10 +33,9 @@
 namespace {
 
 void generateArbToken(int32_t nodeId, int32_t vgId, char* buf) {
+  static uint64_t tokenSeq = 0;
   memset(buf, 0, TSDB_ARB_TOKEN_SIZE);
-  int32_t randVal = taosSafeRand() % 1000;
-  int64_t currentMs = taosGetTimestampMs();
-  snprintf(buf, TSDB_ARB_TOKEN_SIZE, "d%d#g%d#%" PRId64 "#%d", nodeId, vgId, currentMs, randVal);
+  snprintf(buf, TSDB_ARB_TOKEN_SIZE, "d%d#g%d#%" PRIu64, nodeId, vgId, tokenSeq++);
 }
 
 struct ScopedMutex {
@@ -127,6 +126,7 @@ TEST_F(ArbgroupTest, 02_process_heart_beat_rsp) {
   strncpy(group.assignedLeader.token, group.members[0].state.token, TSDB_ARB_TOKEN_SIZE);
 
   taosThreadMutexInit(&group.mutex, NULL);
+  ScopedMutex guard(&group.mutex);
 
   // --------------------------------------------------------------------------------
   {  // expired hb => skip
@@ -144,6 +144,28 @@ TEST_F(ArbgroupTest, 02_process_heart_beat_rsp) {
     ASSERT_NE(group.members[0].state.lastHbMs, nowMs);
   }
 
+  {
+    SVArbHbRspMember rspMember = {0};
+    rspMember.vgId = vgId;
+    rspMember.hbSeq = group.members[0].state.responsedHbSeq - 1;
+    generateArbToken(dnodeId, vgId, rspMember.memberToken);
+    ASSERT_STRNE(group.members[0].state.token, rspMember.memberToken);
+    const std::string oldToken = group.members[0].state.token;
+    const int32_t oldHbSeq = group.members[0].state.responsedHbSeq;
+    const int64_t oldHbMs = group.members[0].state.lastHbMs;
+
+    SArbGroup newGroup = {0};
+    bool      updateToken = mndArbIsNeedUpdateTokenByHeartBeat(&group, &rspMember, oldHbMs + 10, dnodeId, &newGroup);
+
+    ASSERT_EQ(updateToken, false);
+    ASSERT_EQ(group.members[0].state.responsedHbSeq, oldHbSeq);
+    ASSERT_EQ(group.members[0].state.lastHbMs, oldHbMs);
+    ASSERT_EQ(std::string(group.members[0].state.token), oldToken);
+    ASSERT_EQ(group.isSync, true);
+    ASSERT_EQ(group.assignedLeader.assignedDnodeId, dnodeId);
+    ASSERT_EQ(std::string(group.assignedLeader.token), oldToken);
+  }
+
   {  // old token
     SVArbHbRspMember rspMember = {0};
     rspMember.vgId = vgId;
@@ -157,6 +179,9 @@ TEST_F(ArbgroupTest, 02_process_heart_beat_rsp) {
     ASSERT_EQ(updateToken, false);
     ASSERT_EQ(group.members[0].state.responsedHbSeq, rspMember.hbSeq);
     ASSERT_EQ(group.members[0].state.lastHbMs, nowMs);
+    ASSERT_EQ(group.isSync, true);
+    ASSERT_EQ(group.assignedLeader.assignedDnodeId, dnodeId);
+    ASSERT_STREQ(group.assignedLeader.token, group.members[0].state.token);
   }
 
   {  // new token
@@ -164,6 +189,7 @@ TEST_F(ArbgroupTest, 02_process_heart_beat_rsp) {
     rspMember.vgId = vgId;
     rspMember.hbSeq = group.members[0].state.responsedHbSeq + 1;
     generateArbToken(dnodeId, vgId, rspMember.memberToken);
+    ASSERT_STRNE(group.members[0].state.token, rspMember.memberToken);
     int32_t nowMs = group.members[0].state.lastHbMs + 10;
 
     SArbGroup newGroup = {0};
@@ -178,8 +204,6 @@ TEST_F(ArbgroupTest, 02_process_heart_beat_rsp) {
     ASSERT_EQ(newGroup.assignedLeader.assignedDnodeId, 0);
     ASSERT_EQ(std::string(newGroup.assignedLeader.token).size(), 0);
   }
-
-  taosThreadMutexDestroy(&group.mutex);
 }
 
 TEST_F(ArbgroupTest, 03_process_check_sync_rsp) {
@@ -208,7 +232,8 @@ TEST_F(ArbgroupTest, 03_process_check_sync_rsp) {
     strncpy(member0Token, group.members[0].state.token, TSDB_ARB_TOKEN_SIZE);
     char member1Token[TSDB_ARB_TOKEN_SIZE] = {0};
     generateArbToken(2, 5, member1Token);
-    bool newIsSync = false;
+    ASSERT_STRNE(member1Token, group.members[1].state.token);
+    bool newIsSync = true;
 
     SArbGroup newGroup = {0};
     bool updateIsSync = mndArbIsNeedUpdateSyncStatusByCheckSync(&group, vgId, member0Token, member1Token, newIsSync, &newGroup, 0);
@@ -259,6 +284,7 @@ TEST_F(ArbgroupTest, 04_process_set_assigned_leader){
   {  // token mismatch => skip
     char memberToken[TSDB_ARB_TOKEN_SIZE] = {0};
     generateArbToken(dnodeId, vgId, memberToken);
+    ASSERT_STRNE(memberToken, group.assignedLeader.token);
     int32_t errcode = TSDB_CODE_SUCCESS;
 
     SArbGroup newGroup = {0};

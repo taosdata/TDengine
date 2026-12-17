@@ -1,0 +1,37 @@
+import Link from '@docusaurus/Link';
+
+## 28. MySQL 读取参数 {#mysql-读取参数}
+
+下面的命名查询键位于 `taosx run --from` 的 MySQL 源 DSN，共 16 个，不是独立的 CLI 选项。七个查询共用键见 [关系库查询共用参数](../09-reference/03-dsn-and-parameters.md#relational-query-options)，下表只列出这个源专有的项。本表不包含共用的性能、健康、转换和目标写入参数；完整操作和界面初值见 [MySQL](../03-data-ingestion/05-databases/02-mysql.md)。
+
+地址结构为 `mysql://USER:PASSWORD@host:port/DATABASE`。用户名、密码、主机、端口和源库都必须明确填写；本入口只使用第一个地址，不把多个地址当成故障转移列表。源身份和目标 TDengine 身份是分开的。整个 DSN 要加 shell 引号，SQL、密码、路径、时区加号等保留字符还要按 URL 规则编码；shell 引号不能代替 URL 编码，也不能保护明文凭据不进入进程参数。
+
+### 28.1 连接与会话 {#连接与会话}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="mysql-source-charset" /> `charset`<br />字符集名称字符串 | utf8mb4；界面初值为 utf8<br />单位：无 | 否；建立 MySQL 会话 | 转成小写后交给 MySQL 客户端。要和源端的字符集、业务文本核对，不要把表单上的八个选项当成所有源版本的兼容证明。连接的字符集不能代替目标字段类型或编码验收。 |
+| <Link id="mysql-source-pipes-as-concat" /> `pipes_as_concat`<br />严格小写 true 或 false | 保留客户端默认，默认请求追加对应 SQL 模式<br />单位：无 | 否；建立 MySQL 会话 | true 会请求追加 PIPES_AS_CONCAT，影响双竖线字符串连接的语义；false 不主动追加，但也不会移除源会话原有的模式。省略不是关闭。空字符串、0、1 不是这个字段的布尔写法；兼容 MySQL 协议的产品要单独核对。 |
+| <Link id="mysql-source-no-engine-substitution" /> `no_engine_substitution`<br />严格小写 true 或 false | 保留客户端默认，默认请求追加对应 SQL 模式<br />单位：无 | 否；建立 MySQL 会话 | true 会请求追加 NO_ENGINE_SUBSTITUTION；false 不主动追加，但也不会移除会话已有的模式。省略不是关闭，不要为了读取练习修改全局的 SQL 模式；Doris 等兼容源要先确认具体版本和模式支持。 |
+
+### 28.2 TLS 与文件 {#tls-与文件}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="mysql-source-ssl-mode" /> `ssl_mode`<br />DISABLED、PREFERRED、REQUIRED、VERIFY_CA 或 VERIFY_IDENTITY | PREFERRED<br />单位：无 | 否；建立源连接 | 名称会转成大写。PREFERRED 可以回退到不加密的连接，REQUIRED 要求加密，但不等于严格身份校验；VERIFY_CA 校验证书信任链，VERIFY_IDENTITY 还会校验身份。界面只有前三项，后两项由直接 DSN 提供，不要到表单里找并不存在的选项。 |
+| <Link id="mysql-source-ssl-ca" /> `ssl_ca`<br />CA 证书文件路径 | 不显式指定文件<br />单位：无 | 依安全策略提供；ssl_mode 为 VERIFY_CA 或 VERIFY_IDENTITY | 路径属于实际读取的主机，由运行身份读取；它不是文件正文，也不是通用的 @文件插值。DISABLED、PREFERRED、REQUIRED 分支不会应用这个参数，不能因为填了路径就认为启用了严格校验。 |
+| <Link id="mysql-source-ssl-client-cert" /> `ssl_client_cert`<br />客户端证书文件路径 | 不显式指定文件<br />单位：无 | 源要求客户端证书时提供；ssl_mode 为 VERIFY_IDENTITY | 按源端的认证要求准备匹配的证书和私钥，并限制实际读取主机上的访问。其他 SSL 模式分支不会应用这个参数；上传或保存路径不能代替 TLS 握手验收。 |
+| <Link id="mysql-source-ssl-client-key" /> `ssl_client_key`<br />客户端私钥文件路径 | 不显式指定文件<br />单位：无 | 源要求客户端证书时提供；ssl_mode 为 VERIFY_IDENTITY | 填写与 ssl_client_cert 配套的私钥路径，不是私钥正文或口令。文件在实际读取的主机上；不要把私钥放进普通诊断包，也不要在工单中暴露完整的认证 DSN。 |
+
+### 28.3 查询与窗口 {#查询与窗口}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="mysql-source-sql" /> `sql`<br />源 MySQL SQL 查询模板 | 无默认<br />单位：无 | 是；取样与正式读取 | 由源系统执行，至少包含一组成对的起止占位符；例如 $&#123;start&#125; 和 $&#123;end&#125;，不支持只填一边或没有时间范围的模板。比较符由 SQL 决定，不会自动补 WHERE。日期时间表达式按秒展开，不保证小数秒的起止能精确读取；完整 DSN 需要 URL 编码和 shell 引号，时间表达式不要额外包引号。 |
+| <Link id="mysql-source-live-sync-min-window" /> `live_sync_min_window`<br />1s 至 24h 的时长，包含边界 | 10s<br />单位：带单位时长；裸整数为秒 | 否；历史读取后的持续阶段 | 可见时间范围超过这个阈值后，发起下一个窗口；0 或超过 24h 会被拒绝。它不是任务的休眠时间，也不改写 interval。到达显式结束点时，最后不足最小窗口的片段仍按结束条件处理。 |
+
+### 28.4 入口差异与验收 {#入口差异与验收}
+
+共用窗口时长的裸整数按秒解析，具体默认值和条件见上方的共用参考，不要按界面预填值推断。各源的 SQL 模板都不会自动添加时间条件；TLS、源端权限、数据写入和恢复要分别验收。
+
+MySQL 的 `time_zone` 还用来设置源连接的会话时区；SQL 模式省略时，保留客户端默认的请求追加行为，它不是关闭开关。

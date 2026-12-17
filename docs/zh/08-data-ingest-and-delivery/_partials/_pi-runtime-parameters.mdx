@@ -1,0 +1,66 @@
+import Link from '@docusaurus/Link';
+
+## 33. PI 连接与运行参数 {#pi-连接与运行参数}
+
+下面 26 个名称只覆盖连接和运行控制，包含大小写不同的别名，不是完整的 PI 参数，也不是同名的 CLI 开关；模型文件、模型、筛选前缀、全部发现配置都要另行检查。连接、依赖、操作和截图见 [PI](../03-data-ingestion/06-industrial/03-pi/index.md)。
+
+源地址的第一个主机名指定 Data Archive，路径指定所需的 AF 数据库，AF 系统另由 `PISystemName` 指定。本连接配置不用地址中的端口指定 PI 连接端口；账户使用本表的查询键，不能用 DSN 的用户名密码段代替。完整 DSN 要加 shell 引号，凭据和路径仍要按 URL 规则编码。
+
+数据管道实例数不是回填并发；批次和等待也不是端到端延时或严格的源读取限速。表单初值、直接 DSN 的缺省值和插件缺省值要分别检查，尤其不要把名字里带 Days 的补偿参数当作整数天。
+
+### 33.1 连接与身份 {#连接与身份}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="pi-runtime-pisystemname" /> `PISystemName`<br />字符串，键名区分大小写，不去除值的首尾空白 | 未设置；不建立 AF 系统连接<br />单位：无 | 使用 AF 数据时必须指定正确的系统名；建立 AF 系统连接，扫描或采集 AF 对象 | 指定 AF 系统，不是 PI Data Archive 主机或 AF 数据库名。Data Archive 主机取自 DSN 的第一个地址，AF 数据库取自 DSN 路径；不能用同名的查询参数替代这两个位置。缺省或空字符串不会初始化 AF 系统连接，名称不会自动去掉首尾空白；要填写准确的名称，并按实际运行账号分别验收 Archive 和 AF 中可见的对象。 |
+| <Link id="pi-runtime-piserveruser" /> `PIServerUser`<br />字符串；空字符串按未设置，不去除首尾空白 | 未设置；使用插件进程身份做 Windows 集成认证<br />单位：无 | 使用显式 Windows 凭据时与 PIServerPassword 一起提供；PI Data Archive 与 AF 系统连接 | 用户名和密码都非空时才使用显式的 Windows 凭据；任意一项缺省或为空都会退回插件进程身份，不会拒绝不完整的账号。它不是 PI 内部账号或 TDengine 账号，也不取 DSN 的 userinfo 用户名。服务、代理和交互进程的身份可能不同，要检查实际身份和读取权限，不能只凭连接成功就确认对象权限或凭据已经生效。 |
+| <Link id="pi-runtime-piserverpassword" /> `PIServerPassword`<br />密码字符串；空字符串按未设置，不去除首尾空白 | 未设置；与用户名共同决定是否使用集成认证<br />单位：无 | 使用显式 Windows 凭据时与 PIServerUser 一起提供；PI Data Archive 与 AF 系统连接 | 与 PIServerUser 配套用于显式的 Windows 认证；只填密码或只填用户名都会退回进程身份。DSN 中的保留字符必须正确编码，不要用 DSN userinfo 中的密码替代本键。插件配置和命令可能包含凭据，要限制可见范围；日志脱敏不能代替对命令行、配置文件和采集主机的访问控制。 |
+| <Link id="pi-runtime-piserverdomain" /> `PIServerDomain`<br />字符串；空字符串按未设置，不去除首尾空白 | 未设置；不显式指定域<br />单位：无 | 按显式 Windows 账号的认证要求设置；PIServerUser 与 PIServerPassword 都非空时的凭据构造 | 域值和显式用户名、密码一起传给 Archive 和 AF 的 Windows 凭据路径；没有提供完整凭据时，不能靠它切换进程身份。这个值不是服务器地址，也不会赋予源端权限。实际域认证要用对应的发行包、运行身份和源端授权来验收，不要把解析或连接检查通过当作跨域认证已经完成。 |
+
+### 33.2 批次与等待 {#批次与等待}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="pi-runtime-pidatapipesinstances" /> `PIDataPipesInstances`<br />32 位无符号整数；插件接收为有符号整数，须使用可表示的正数 | 1；未设置时由插件采用<br />单位：Data Archive Data Pipe 个数 | 否；实时单列点位订阅 | 控制 Archive 实时订阅使用的 Data Pipe 数量，不是历史查询的并发数，也不保证吞吐。解析器没有排除 0，但点位分配依赖非零的管道数，不能使用 0；也不能根据解析器的无符号范围宣称插件支持整个范围。先用小的正数验收订阅、持续新值和资源占用，再调整规模；有界回填不靠本键增加读取并发。 |
+| <Link id="pi-runtime-afdatapipesinstances" /> `AFDataPipesInstances`<br />32 位无符号整数；插件接收为有符号整数，须使用可表示的正数 | 50；未设置时由插件采用<br />单位：AF Data Pipe 个数 | 否；实时 AF 属性订阅 | 控制 AF 实时属性订阅的 Data Pipe 数量，不是回填线程数。解析器接受 0，但不会因此得到可用的正常订阅，不能把 0 理解为自动选择或无限制；大整数还受插件有符号整数和资源限制。连接、扫描成功不能证明正式订阅已经生效，要检查对应属性的新值。 |
+| <Link id="pi-runtime-maxwaitlen" /> `MaxWaitLen`<br />整数，1..10000，含两端；不去除首尾空白 | 与 batch_size 都缺省时为 10000；由插件采用<br />单位：缓冲记录条数阈值 | 否；PI 插件向 taosX 发送 IPC 数据 | 优先于 batch_size；只有本键缺省时才读取别名，空值或非法值会报错，不回退。发送路径在缓冲长度严格大于阈值时触发发送，不能把它当作每批行数的严格上限；回填结束时还会发送剩余记录。它不是源查询返回的条数、历史并发或持久队列容量，界面填入的值也不代表直接 DSN 的缺省值。 |
+| <Link id="pi-runtime-batch-size" /> `batch_size`<br />MaxWaitLen 的整数别名，1..10000，含两端 | 无单独默认；两键都缺省时为 10000<br />单位：缓冲记录条数阈值 | 否；MaxWaitLen 缺省时 | 只按 PI 的 MaxWaitLen 语义使用，不要套用其他源的查询批量或输出批次上限。MaxWaitLen 已存在时忽略本键；不要用两个键配置不同的值。空字符串、带空白或非整数在本键被选中时会报错；实际发送的触发方式和剩余记录的处理见 MaxWaitLen。 |
+| <Link id="pi-runtime-updateinterval" /> `UpdateInterval`<br />整数，100..60000，含两端；不去除首尾空白 | 与 batch_timeout 都缺省时为 10 毫秒；插件默认值不同于显式取值下限<br />单位：毫秒 | 否；实时事件拉取、等待和发送调度 | 优先于 batch_timeout；空值或非法值会报错，不回退。本项用于事件处理循环的等待，不是 PI 存档的采样周期、整批最长留存时间，也不保证目标写入延迟。显式设置时最小为 100 毫秒，不设置时插件采用 10 毫秒，不要把界面初值或显式限制写成统一的默认值；要分别验收低流量和持续新值两种场景。 |
+| <Link id="pi-runtime-batch-timeout" /> `batch_timeout`<br />整数秒别名；正常有效范围为 1..60，含两端 | 无单独默认；两键都缺省时按 UpdateInterval 的 10 毫秒默认<br />单位：秒；选中后乘以 1000 转为毫秒 | 否；UpdateInterval 缺省时 | 不接受 1s、1.5 或带空白的时长写法；本项的单位是秒，不能直接照搬 UpdateInterval 的毫秒数值。虽然名为 timeout，实际仍是事件调度的等待，不是最长攒批时间。只使用 1..60 的整数，不要用超大值配置长周期调度，也不能依赖非法大值必然被安全拒绝。 |
+
+### 33.3 回填与补偿 {#回填与补偿}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="pi-runtime-maxbackfillrangedays" /> `MaxBackfillRangeDays`<br />非负时长；建议显式使用 s、m、h、d 单位和有限的小范围 | 未设置时插件采用 1 分钟；显式 0 不执行该有限补偿<br />单位：输入裸数字为秒；转换后插件按分钟使用，不是天 | 否；实时任务初始化及部分重连路径的有限历史补偿 | 先截掉不足一秒的部分，再把整秒向上取整为分钟，例如 500ms 得到 0 分钟、1s 得到 1 分钟、60.5s 仍为 1 分钟。窗口相对执行时刻向前展开，不是从目标的最后时间继续，也不是无限补历史；不同的新增对象路径不保证都会触发补偿。有界回填要使用明确的起止时间。大时长转换存在整数范围限制，不能依赖所有可解析的时长都安全有效；0 也不是所有历史操作的总开关。 |
+| <Link id="pi-runtime-backfillstarttime" /> `BackfillStartTime`<br />正式回填使用带 Z 或明确偏移的完整时间点；另可解析精确小写 auto | 未设置；正式 pibackfill 无可用起点默认<br />单位：时间点 | 正式 pibackfill 必须显式指定，与 BackfillEndTime 配套；有界历史回填；正式实时补偿不按本键确定窗口 | 正式回填要求 start &lt; end，且 end 不晚于启动检查的时刻；时间按对应的瞬时转换为 UTC 使用。正式任务配置不会去掉首尾空白，不能用扫描入口接受的写法推断正式任务。auto 会让 FromTDengineLastTime 为 true 并清空显式起点，但正式回填随后会因为缺少起点被拒绝，不能依赖它自动取目标的最后时间，也不保证自动续传；要明确填写起止时间，并检查实际回填范围。 |
+| <Link id="pi-runtime-backfillendtime" /> `BackfillEndTime`<br />正式回填使用带 Z 或明确偏移的完整时间点；另可解析精确小写 auto | 未设置；正式 pibackfill 无可用终点默认<br />单位：时间点 | 正式 pibackfill 必须显式指定，与 BackfillStartTime 配套；有界历史回填；正式实时补偿不按本键确定窗口 | 正式回填的终点必须晚于起点，且不能晚于启动检查的时刻，不会去掉首尾空白。auto 会让 ToTDengineFirstTime 为 true 并清空显式终点，但无法通过正式回填的显式时间检查；两端的自动标志同时为 true 时，还会在配置阶段被拒绝。本键不是持续跟随当前时间的实时终点，不要根据结束日志承诺相邻窗口无重复或源端历史已经完整补齐。 |
+| <Link id="pi-runtime-fromtdenginelasttime" /> `FromTDengineLastTime`<br />小写 true 或 false，不去除首尾空白；仅解析透传的自动起点标志 | false；BackfillStartTime=auto 时强制为 true<br />单位：无 | 否；不可依赖为正式任务自动位点；配置解析；正式采集入口未按该标志查询目标最后时间 | 正式采集任务不会按这个标志自动查询目标的最后记录时间；接受这个键不代表自动续传已经生效，pibackfill 仍然必须给出完整的显式起止时间。本项与 ToTDengineFirstTime 的最终值不能同时为 true；BackfillStartTime=auto 的优先级高于本键，但不能因此免填起点；要检查实际回填范围和目标结果。 |
+| <Link id="pi-runtime-totdenginefirsttime" /> `ToTDengineFirstTime`<br />小写 true 或 false，不去除首尾空白；仅解析透传的自动终点标志 | false；BackfillEndTime=auto 时强制为 true<br />单位：无 | 否；不可依赖为正式任务自动位点；配置解析；正式采集入口未按该标志查询目标最早时间 | 正式采集任务不会按这个标志自动查询目标的最早记录时间；接受这个键不代表自动终点已经生效，不能用它免填 BackfillEndTime。本项与 FromTDengineLastTime 的最终值不能同时为 true；BackfillEndTime=auto 的优先级高于本键，但不能因此免填终点；正式回填要使用完整的显式起止时间单独验收。 |
+
+### 33.4 范围与模型维护 {#范围与模型维护}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="pi-runtime-sync-add-element" /> `sync_add_element`<br />小写 true 或 false，不去除首尾空白 | 传统实时 AF 模板观察路径为 true；auto_sync_new_points=true 时强制 false<br />单位：无 | 否；实时 AF 模板元素变化观察；不作为回填参数消费 | 控制传统观察路径的元素新增事件；false 不会限制初始化时枚举整个模板，也不是所有对象变化的总开关，元素刷新和修改仍有独立的处理分支。不能用关闭本键或关闭自动发现来缩小初始采集范围。与 auto_sync_new_points=true 同时显式设为 true 会报错；先用模板内外的对照对象检查实际范围，再启用维护。 |
+| <Link id="pi-runtime-sync-delete-element" /> `sync_delete_element`<br />小写 true 或 false，不去除首尾空白 | 传统实时 AF 模板观察路径为 true；auto_sync_new_points=true 时强制 false<br />单位：无 | 否；实时 AF 模板元素移除事件；不作为回填参数消费 | 对应传统的元素移除处理，触发后可能删除目标子表及其历史数据，不是只停止源端订阅。对象解析和事件可达性仍会影响实际执行，不能承诺所有源端删除都会同步。与 auto_sync_new_points=true 同时显式设为 true 会报错；关闭本项也不保证所有目标删除或 AF 重计算操作都被阻止，生产前要隔离验证，并保全目标历史。 |
+| <Link id="pi-runtime-sync-update-attribute" /> `sync_update_attribute`<br />小写 true 或 false，不去除首尾空白 | true；由插件采用<br />单位：无 | 否；实时 AF 多列事件中映射为目标标签的属性更新；不作为回填参数消费 | 控制对应的 AF 标签更新事件是否修改目标标签值，不是任意属性定义、数据类型或超级表结构变化的自动适配开关。单列点位事件不使用这个 AF 维护判断，关闭不会停止初始建模或所有数据更新；必须分别检查标签和时序值，不能用其中一项正常证明另一项也正常。 |
+| <Link id="pi-runtime-sync-update-data" /> `sync_update_data`<br />小写 true 或 false，不去除首尾空白 | true；由插件采用<br />单位：无 | 否；实时 AF 多列时序事件中的 Update 动作；不作为回填参数消费 | false 会跳过对应的 AF Update 动作，但不阻止 Insert，也不控制单列点位的事件写入，不能理解为禁止所有历史值被覆盖。区间删除、AF 重计算和回填存在其他的处理分支；只凭这个开关不能保证这些操作不影响目标。要在隔离对象上分别验收新值、修改旧值和重计算，不要把静态分支存在当作现场事件已经可达。 |
+| <Link id="pi-runtime-sync-delete-data" /> `sync_delete_data`<br />小写 true 或 false，不去除首尾空白 | true；由插件采用<br />单位：无 | 否；实时 AF 多列单时间点 Delete 动作；不作为回填参数消费 | 对应的单点删除处理会把目标相应列在该时刻写为 NULL，不代表总是删除整行。false 只跳过这个分支，不是全部删除、单列写入或重计算的总开关；代码另有区间删除和后续补读处理，但它们的 SDK 事件动作和现场可达性要单独核实。要在隔离环境中验收单点删除、区间删除和 AF 重计算，不能因为关闭这个开关就承诺目标历史不变。 |
+| <Link id="pi-runtime-auto-sync-new-points" /> `auto_sync_new_points`<br />小写 true 或 false，不去除首尾空白 | false<br />单位：无 | 否；正式实时任务的规则重放、发现与运行模型更新；pibackfill 禁止启用 | 按可重放的扫描规则发现并接入新增对象；启用时 sync_add_element 和 sync_delete_element 必须缺省或为 false，并向插件强制传 false，不能和传统的新增、删除同步同时开启。关闭本项不会限制模板初始化的全实例范围，修改下载列表也不能替代规则约束。后台扫描的节奏不保证接入时限，更不承诺源端删除、类型变化或新增对象的全部历史都自动适配；要用命中和不命中的对象分别验收。 |
+| <Link id="pi-runtime-ignore-template" /> `ignore_template`<br />小写 true 或 false，不去除首尾空白 | false<br />单位：无 | 否；多列 AF 的 element 或 path 扫描生成及匹配的正式独立元素采集路径 | true 会让命中的元素按独立元素建模，不再按关联模板扩展；模板筛选不允许这个设置，不能因为参数存在就推断界面已有独立入口。扫描生成和正式采集必须保持一致，只下载到无模板的行不能证明正式运行正确。缺省的模板路径会枚举模板的全部实例，最初的 element/path 命中或关闭自动新增都不能作为初始范围的上限；至少用一个命中的对象和一个应排除的对象验收。 |
+| <Link id="pi-runtime-path-filter-case-sensitive" /> `path_filter_case_sensitive`<br />小写 true 或 false，不去除首尾空白 | false<br />单位：无 | 否；AF path 筛选的扫描与自动发现匹配 | 只控制 path 模式的路径匹配是否区分大小写，不改变 point、element 名称或 template 模式的匹配规则，也不改变目标表的列名规则。扫描匹配的是完整的相对路径，要检查叶子对象；正式采集配置不会靠这个键重新裁剪已经生成的对象或模板实例。不能把扫描时的大小写筛选通过当作模板范围已经受限。 |
+
+### 33.5 日志与持久化 {#日志与持久化}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="pi-runtime-loglevel" /> `LogLevel`<br />trace、debug、info、warn 或 error，区分大小写；去除值的首尾空白 | 两键都缺省时使用配套插件日志配置，为 INFO<br />单位：无 | 否；PI 插件日志初始化 | 优先于 log_level；即使本键为空或非法，也不回退到另一个键，而是报错。本项控制配套 PI 插件的日志级别，不代表主 taosX 的全局日志级别，也不配置路径、保留时间或文件轮转。排障时提高级别前要评估输出量和敏感对象信息，完成后恢复到适当的级别；日志级别不能代替对象、值和时间范围的验收。 |
+| <Link id="pi-runtime-log-level" /> `log_level`<br />LogLevel 的字符串别名，取值为小写 trace、debug、info、warn 或 error | 无单独默认；两键都缺省时使用插件日志配置 INFO<br />单位：无 | 否；LogLevel 缺省时 | 按 PI 插件日志级别的语义使用，去掉首尾空白后再校验；LogLevel 已存在时忽略本键。不要套用其他源的日志文件位置、原始数据留存或批量输出语义，也不要用两个别名给出不同的级别。 |
+| <Link id="pi-runtime-persist-data-enable" /> `persist_data_enable`<br />小写 true 或 false，不去除首尾空白 | false<br />单位：无 | 否；启用时运行入口必须提供稳定任务身份；正式 pi 或 pibackfill 的 Lush IPC 持久队列与严格确认路径 | true 启用 PI 采集数据的本地持久缓冲和接收确认，缓冲按任务身份归属。运行入口必须提供稳定的任务身份，缺少时会报错；不能靠自行增加身份或断点查询参数来代替，也不能因为参数被接受就宣称任意独立 CLI 命令都有持久恢复能力。接收确认不代表目标的所有记录都写入成功，也不保证源端事件永久留存、能跨节点恢复或恰好一次；要单独检查故障范围、重放和目标结果。 |
+
+### 33.6 范围与恢复验收 {#范围与恢复验收}
+
+按 `element` 或 `path` 命中一个元素，不保证正式多列任务只采集它。接受模板就要审核全部实例；只允许指定元素时，先确认模型生成和正式配置都采用相同的独立元素设置。具体步骤和对照对象的验收见 [多列模板与采集范围](../03-data-ingestion/06-industrial/03-pi/02-filters.md#pi-multicolumn-scope)。
+
+明确的历史回填要使用带时区的开始和结束时刻，不要把 `auto` 或两个自动边界标志当作当前正式任务的续读保证。持久化要求稳定的任务身份，要保留原任务和原执行节点的状态；不能因为开关打开就推断换节点、源端未采集的事件或历史修改都能恢复。历史维护开关也不是所有历史变化的总开关，要按 [PI 历史回填与实时接续](../03-data-ingestion/06-industrial/03-pi/04-history-and-realtime.md) 分别验收初次范围、新值、历史边界和维护事件。

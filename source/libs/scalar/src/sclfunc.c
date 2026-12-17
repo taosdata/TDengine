@@ -1078,6 +1078,17 @@ static int32_t scalarCharBoundaries(const char *str, int32_t len, bool isNchar,
   return code;
 }
 
+// BIT_LENGTH is OCTET_LENGTH * 8: one byte per character for binary strings and
+// the stored byte count for VARCHAR/NCHAR.  The whole int64 slot is written.
+static int32_t tbitlength(char *input, int32_t type, void *len, void *charsetCxt) {
+  if (IS_STR_DATA_BLOB(type)) {
+    *(int64_t *)len = ((int64_t)blobDataLen(input)) << 3;
+  } else {
+    *(int64_t *)len = ((int64_t)varDataLen(input)) << 3;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t tcharlength(char *input, int32_t type, void *len, void *charsetCxt) {
   if (type == TSDB_DATA_TYPE_VARCHAR) {
     uint8_t *boundaries = NULL;
@@ -1088,10 +1099,13 @@ static int32_t tcharlength(char *input, int32_t type, void *len, void *charsetCx
     taosMemoryFree(boundaries);
     *(VarDataLenT *)len = count;
     return TSDB_CODE_SUCCESS;
+  } else if (type == TSDB_DATA_TYPE_VARBINARY) {
+    // Binary strings count one byte per character
+    *(VarDataLenT *)len = varDataLen(input);
   } else if (type == TSDB_DATA_TYPE_GEOMETRY) {
     *(VarDataLenT *)len = varDataLen(input);
   } else if (IS_STR_DATA_BLOB(type)) {
-    // for blob, we just return the length of the blob data
+    // For BLOB types, return the raw byte length.
     *(BlobDataLenT *)len = blobDataLen(input);
   } else {
     // for nchar, we assume each character is 4 bytes
@@ -4541,8 +4555,45 @@ _return:
 }
 
 /** Conversion functions **/
+// Decode a JSON cell into the scalar type stored inside it so CAST can reuse the
+// regular type conversion paths. Values produced by the JSON `->` operator carry
+// a one-byte inner type followed by the encoded payload; a JSON tag/object keeps
+// the STag blob layout. JSON null maps to SQL NULL; non-empty JSON objects have
+// no scalar representation and are rejected.
+static int32_t castDecodeJsonInput(const char *data, int16_t *pType, const char **ppData, bool *pIsNull) {
+  if (NULL == data) {
+    return TSDB_CODE_SCALAR_CONVERT_ERROR;
+  }
+
+  switch ((uint8_t)*data) {
+    case TSDB_DATA_TYPE_NULL:
+      *pIsNull = true;
+      return TSDB_CODE_SUCCESS;
+    case TSDB_DATA_TYPE_BOOL:
+    case TSDB_DATA_TYPE_DOUBLE:
+    case TSDB_DATA_TYPE_NCHAR:
+      *pType = (int16_t)(uint8_t)*data;
+      *ppData = data + CHAR_BYTES;
+      return TSDB_CODE_SUCCESS;
+    default:
+      break;
+  }
+
+  if (tTagIsJson(data)) {
+    if (tTagIsJsonNull((void *)data)) {
+      *pIsNull = true;
+      return TSDB_CODE_SUCCESS;
+    }
+    sclError("cast failed: JSON object cannot be cast to a scalar type");
+    return TSDB_CODE_QRY_JSON_NOT_SUPPORT_ERROR;
+  }
+
+  sclError("cast failed: invalid JSON inner type:%d", (int32_t)(uint8_t)*data);
+  return TSDB_CODE_QRY_JSON_NOT_SUPPORT_ERROR;
+}
+
 int32_t castFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
-  int16_t inputType = GET_PARAM_TYPE(&pInput[0]);
+  int16_t colInputType = GET_PARAM_TYPE(&pInput[0]);
   int32_t inputLen = GET_PARAM_BYTES(&pInput[0]);
   int16_t outputType = GET_PARAM_TYPE(&pOutput[0]);
   int64_t outputLen = GET_PARAM_BYTES(&pOutput[0]);
@@ -4569,7 +4620,23 @@ int32_t castFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutp
       continue;
     }
 
-    char *input = colDataGetData(pInput[0].columnData, i);
+    char   *input = colDataGetData(pInput[0].columnData, i);
+    int16_t inputType = colInputType;
+    if (TSDB_DATA_TYPE_JSON == inputType) {
+      bool        isNull = false;
+      int16_t     innerType = TSDB_DATA_TYPE_NULL;
+      const char *innerData = NULL;
+      code = castDecodeJsonInput(input, &innerType, &innerData, &isNull);
+      if (TSDB_CODE_SUCCESS != code) {
+        goto _end;
+      }
+      if (isNull) {
+        colDataSetNULL(pOutput->columnData, i);
+        continue;
+      }
+      inputType = innerType;
+      input = (char *)innerData;
+    }
 
     // The conversion buffer is sized by the declared column width; a virtual table column
     // may carry a value wider than declared (full source value by design) -- grow it per
@@ -5974,6 +6041,17 @@ int32_t timeTruncateFunction(SScalarParam *pInput, int32_t inputNum, SScalarPara
       }
     } else {
       GET_TYPED_DATA(timeVal, int64_t, type, input, typeGetTypeModFromColInfo(&pInput[0].columnData->info));
+      if (type == TSDB_DATA_TYPE_TIMESTAMP &&
+          pInput[0].columnData->info.precision != timePrec) {
+        timeVal = convertTimePrecision(timeVal,
+                                       pInput[0].columnData->info.precision,
+                                       timePrec);
+      }
+    }
+
+    if (type == TSDB_DATA_TYPE_TIMESTAMP && pInput[0].columnData->info.precision != timePrec) {
+      code = convertTimePrecisionChecked(timeVal, pInput[0].columnData->info.precision, timePrec, &timeVal);
+      if (code != TSDB_CODE_SUCCESS) goto _return;
     }
 
     int64_t seconds = (isCalendarUnit ? 0 : timeUnit / TSDB_TICK_PER_SECOND(timePrec));
@@ -6090,6 +6168,41 @@ _return:
   return code;
 }
 
+static int32_t timestampDiffWide(const int64_t* values, const int32_t* precisions, int32_t targetPrecision,
+                                 int64_t unit, int64_t* result) {
+  const SDecimalOps* ops = getDecimalOps(TSDB_DATA_TYPE_DECIMAL);
+  Decimal128 converted[2] = {0};
+  for (int32_t index = 0; index < 2; ++index) {
+    if (precisions[index] < TSDB_TIME_PRECISION_MILLI || precisions[index] > TSDB_TIME_PRECISION_NANO) {
+      return TSDB_CODE_INVALID_PARA;
+    }
+    makeDecimal128(&converted[index], values[index] < 0 ? -1 : 0, (uint64_t)values[index]);
+    int32_t difference = TSDB_TIME_PRECISION_NANO - precisions[index];
+    if (difference != 0) {
+      Decimal128 factor = {0};
+      makeDecimal128(&factor, 0, difference == 2 ? 1000000 : 1000);
+      ops->multiply(&converted[index], &factor, DECIMAL_WORD_NUM(Decimal128));
+    }
+  }
+  ops->subtract(&converted[0], &converted[1], DECIMAL_WORD_NUM(Decimal128));
+  Decimal128 divisor = {0}, nanosPerTick = {0};
+  makeDecimal128(&divisor, 0, unit > 0 ? unit : 1);
+  makeDecimal128(&nanosPerTick, 0, 1000000000 / TSDB_TICK_PER_SECOND(targetPrecision));
+  ops->multiply(&divisor, &nanosPerTick, DECIMAL_WORD_NUM(Decimal128));
+  ops->divide(&converted[0], &divisor, DECIMAL_WORD_NUM(Decimal128), NULL);
+  Decimal128 minimum = {0}, maximum = {0};
+  makeDecimal128(&minimum, -1, (uint64_t)INT64_MIN);
+  makeDecimal128(&maximum, 0, INT64_MAX);
+  if (ops->lt(&converted[0], &minimum, DECIMAL_WORD_NUM(Decimal128)) ||
+      ops->gt(&converted[0], &maximum, DECIMAL_WORD_NUM(Decimal128))) {
+    qError("TIMEDIFF result out of range, left:%" PRId64 " precision:%d right:%" PRId64 " precision:%d target:%d unit:%" PRId64,
+           values[0], precisions[0], values[1], precisions[1], targetPrecision, unit);
+    return TSDB_CODE_OUT_OF_RANGE;
+  }
+  *result = (int64_t)DECIMAL128_LOW_WORD(&converted[0]);
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t timeDiffFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
   int64_t timeUnit = -1, timePrec, timeVal[2] = {0};
   if (inputNum == 4) {
@@ -6107,13 +6220,14 @@ int32_t timeDiffFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *p
   char *input[2];
   for (int32_t i = 0; i < numOfRows; ++i) {
     bool hasNull = false;
+    int32_t precisions[2] = {(int32_t)timePrec, (int32_t)timePrec};
     for (int32_t k = 0; k < 2; ++k) {
-      if (colDataIsNull_s(pInput[k].columnData, i)) {
+      int32_t rowIdx = (pInput[k].numOfRows == numOfRows) ? i : 0;
+      if (colDataIsNull_s(pInput[k].columnData, rowIdx)) {
         hasNull = true;
         break;
       }
 
-      int32_t rowIdx = (pInput[k].numOfRows == numOfRows) ? i : 0;
       input[k] = colDataGetData(pInput[k].columnData, rowIdx);
 
       int32_t type = GET_PARAM_TYPE(&pInput[k]);
@@ -6125,7 +6239,7 @@ int32_t timeDiffFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *p
         }
       } else if (type == TSDB_DATA_TYPE_TIMESTAMP) {
         GET_TYPED_DATA(timeVal[k], int64_t, type, input[k], typeGetTypeModFromColInfo(&pInput[k].columnData->info));
-        timeVal[k] = convertTimePrecision(timeVal[k], pInput[k].columnData->info.precision, timePrec);
+        precisions[k] = pInput[k].columnData->info.precision;
       } else if (type == TSDB_DATA_TYPE_BIGINT) { /* unix timestamp */
         GET_TYPED_DATA(timeVal[k], int64_t, type, input[k], typeGetTypeModFromColInfo(&pInput[k].columnData->info));
       }
@@ -6136,11 +6250,14 @@ int32_t timeDiffFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *p
       continue;
     }
 
-    // now both timeVal[0] and timeVal[1] are valid and have same
-    // precision as timeUnit so we can safely perform operations on them
-    int64_t result = timeVal[0] - timeVal[1];
-    if (timeUnit > 0) {
-      result = result / timeUnit;
+    int64_t result = 0;
+    bool subtractionOverflow = (timeVal[1] > 0 && timeVal[0] < INT64_MIN + timeVal[1]) ||
+                               (timeVal[1] < 0 && timeVal[0] > INT64_MAX + timeVal[1]);
+    if (precisions[0] != timePrec || precisions[1] != timePrec || subtractionOverflow) {
+      SCL_ERR_RET(timestampDiffWide(timeVal, precisions, timePrec, timeUnit, &result));
+    } else {
+      result = timeVal[0] - timeVal[1];
+      if (timeUnit > 0) result /= timeUnit;
     }
 
     SCL_ERR_RET(colDataSetVal(pOutput->columnData, i, (char *)&result, false));
@@ -6152,15 +6269,35 @@ int32_t timeDiffFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *p
 }
 
 int32_t nowFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
-  int64_t timePrec;
-  GET_TYPED_DATA(timePrec, int64_t, GET_PARAM_TYPE(&pInput[0]), pInput[0].columnData->pData,
-                 typeGetTypeModFromColInfo(&pInput[0].columnData->info));
+  // Parameters are [fsp?] followed by the statement precision. NOW is normally rewritten
+  // to the shared statement clock at translation; this runtime path keeps the same
+  // truncation rule for any plan that still carries the function.
+  SScalarParam *pPrecision = &pInput[inputNum - 1];
+  int64_t       timePrec;
+  GET_TYPED_DATA(timePrec, int64_t, GET_PARAM_TYPE(pPrecision), pPrecision->columnData->pData,
+                 typeGetTypeModFromColInfo(&pPrecision->columnData->info));
 
   int64_t ts = taosGetTimestamp(timePrec);
-  for (int32_t i = 0; i < pInput->numOfRows; ++i) {
+  if (inputNum > 1) {
+    SScalarParam *pFsp = &pInput[0];
+    int64_t       fsp;
+    GET_TYPED_DATA(fsp, int64_t, GET_PARAM_TYPE(pFsp), pFsp->columnData->pData,
+                   typeGetTypeModFromColInfo(&pFsp->columnData->info));
+    int32_t digits = 9;
+    if (timePrec == TSDB_TIME_PRECISION_MILLI) {
+      digits = 3;
+    } else if (timePrec == TSDB_TIME_PRECISION_MICRO) {
+      digits = 6;
+    }
+    int64_t quantum = 1;
+    for (int32_t d = (int32_t)fsp; d < digits; ++d) quantum *= 10;
+    if (quantum > 1) ts -= ts % quantum;
+  }
+  int32_t rows = pPrecision->numOfRows;
+  for (int32_t i = 0; i < rows; ++i) {
     colDataSetInt64(pOutput->columnData, i, &ts);
   }
-  pOutput->numOfRows = pInput->numOfRows;
+  pOutput->numOfRows = rows;
   return TSDB_CODE_SUCCESS;
 }
 
@@ -6457,17 +6594,22 @@ int32_t floorFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOut
   return doScalarFunction(pInput, inputNum, pOutput, floorf, floor);
 }
 
-int32_t randFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+int64_t scalarRandSeed(const SScalarParam *input, int32_t row) {
+  int32_t i = input->numOfRows == 1 ? 0 : row;
+  if (IS_NULL_TYPE(GET_PARAM_TYPE(input)) || colDataIsNull_s(input->columnData, i)) return INT64_MIN;
   int32_t seed;
+  GET_TYPED_DATA(seed, int32_t, GET_PARAM_TYPE(input), colDataGetData(input->columnData, i),
+                 typeGetTypeModFromColInfo(&input->columnData->info));
+  return seed;
+}
+
+int32_t randFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
   int32_t numOfRows = inputNum == 1 ? pInput[0].numOfRows : TMAX(pInput[0].numOfRows, pInput[1].numOfRows);
   for (int32_t i = 0; i < numOfRows; ++i) {
     // for constant seed, only set seed once
     if ((pInput[0].numOfRows == 1 && i == 0) || (pInput[0].numOfRows != 1)) {
-      if (!IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[0])) && !colDataIsNull_s(pInput[0].columnData, i)) {
-        GET_TYPED_DATA(seed, int32_t, GET_PARAM_TYPE(&pInput[0]), colDataGetData(pInput[0].columnData, i),
-                       typeGetTypeModFromColInfo(&pInput[0].columnData->info));
-        taosSeedRand(seed);
-      }
+      int64_t seed = scalarRandSeed(pInput, i);
+      if (seed != INT64_MIN) taosSeedRand((int32_t)seed);
     }
     double random_value = (double)(taosRand() % RAND_MAX) / RAND_MAX;
     colDataSetDouble(pOutput->columnData, i, &random_value);
@@ -6744,6 +6886,10 @@ int32_t lengthFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOu
 
 int32_t charLengthFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
   return doLengthFunction(pInput, inputNum, pOutput, tcharlength);
+}
+
+int32_t bitLengthFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  return doLengthFunction(pInput, inputNum, pOutput, tbitlength);
 }
 
 bool getTimePseudoFuncEnv(SFunctionNode *UNUSED_PARAM(pFunc), SFuncExecEnv *pEnv) {
@@ -8171,42 +8317,6 @@ void freeSCovertScarlarParams(SCovertScarlarParam *pCovertParams, int32_t num) {
   taosMemoryFree(pCovertParams);
 }
 
-static int32_t convertTimestampScalarParamPrecision(SScalarParam *pInput, SScalarParam *pOutput, uint8_t targetPrec) {
-  if (pInput == NULL || pInput->columnData == NULL || pOutput == NULL) {
-    qError("convertTimestampScalarParamPrecision invalid param, input:%p output:%p", pInput, pOutput);
-    return TSDB_CODE_INVALID_PARA;
-  }
-
-  SDataType outType = {
-      .type = TSDB_DATA_TYPE_TIMESTAMP,
-      .bytes = tDataTypes[TSDB_DATA_TYPE_TIMESTAMP].bytes,
-      .precision = targetPrec,
-  };
-
-  int32_t code = sclCreateColumnInfoData(&outType, pInput->numOfRows, pOutput);
-  if (code != TSDB_CODE_SUCCESS) {
-    qError("convertTimestampScalarParamPrecision create output column failed, rows:%d prec:%u code:%d",
-           pInput->numOfRows, targetPrec, code);
-    return code;
-  }
-
-  int8_t srcPrec = pInput->columnData->info.precision;
-  for (int32_t i = 0; i < pInput->numOfRows; ++i) {
-    if (colDataIsNull_s(pInput->columnData, i)) {
-      colDataSetNULL(pOutput->columnData, i);
-      continue;
-    }
-
-    int64_t rawTs = 0;
-    GET_TYPED_DATA(rawTs, int64_t, GET_PARAM_TYPE(pInput), colDataGetData(pInput->columnData, i),
-                   typeGetTypeModFromColInfo(&pInput->columnData->info));
-    int64_t convertedTs = convertTimePrecision(rawTs, srcPrec, targetPrec);
-    colDataSetInt64(pOutput->columnData, i, &convertedTs);
-  }
-
-  pOutput->numOfRows = pInput->numOfRows;
-  return TSDB_CODE_SUCCESS;
-}
 static int32_t vectorCompareAndSelect(SCovertScarlarParam *pParams, int32_t numOfRows, int32_t numOfCols,
                                       int32_t *resultColIndex, EOperatorType optr, bool ignoreNull) {
   int32_t code = TSDB_CODE_SUCCESS;
@@ -8243,7 +8353,19 @@ static int32_t vectorCompareAndSelect(SCovertScarlarParam *pParams, int32_t numO
       int32_t leftRowNo = pParams[selectIndex].param->numOfRows == 1 ? 0 : i;
       char   *pLeftData = colDataGetData(pParams[selectIndex].param->columnData, leftRowNo);
       char   *pRightData = colDataGetData(pParams[j].param->columnData, rowNo);
-      bool    pRes = filterDoCompare(fp, optr, pLeftData, pRightData);
+      bool    pRes = false;
+      if (type == TSDB_DATA_TYPE_TIMESTAMP &&
+          pParams[selectIndex].param->columnData->info.precision != pParams[j].param->columnData->info.precision) {
+        int64_t left = 0, right = 0;
+        int32_t comparison = 0;
+        TAOS_MEMCPY(&left, pLeftData, sizeof(left));
+        TAOS_MEMCPY(&right, pRightData, sizeof(right));
+        SCL_ERR_RET(compareTimestampPrecision(left, pParams[selectIndex].param->columnData->info.precision, right,
+                                              pParams[j].param->columnData->info.precision, &comparison));
+        pRes = optr == OP_TYPE_GREATER_THAN ? comparison > 0 : comparison < 0;
+      } else {
+        pRes = filterDoCompare(fp, optr, pLeftData, pRightData);
+      }
       if (!pRes) {
         selectIndex = j;
       }
@@ -8331,19 +8453,10 @@ static int32_t greatestLeastImpl(SScalarParam *pInput, int32_t inputNum, SScalar
     }
     SScalarParam *pParam = &pInput[j];
     int16_t       oldType = GET_PARAM_TYPE(&pInput[j]);
-    bool          needTsPrecConvert =
-        oldType == TSDB_DATA_TYPE_TIMESTAMP && outputType == TSDB_DATA_TYPE_TIMESTAMP &&
-        pParam->columnData != NULL && pParam->columnData->info.precision != pOutputData->info.precision;
-    if (oldType != outputType || needTsPrecConvert) {
+    if (oldType != outputType) {
       pCovertParams[outIdx].covertParam = (SScalarParam){0};
       setTzCharset(&pCovertParams[outIdx].covertParam, pParam->tz, pParam->charsetCxt);
-      if (needTsPrecConvert) {
-        SCL_ERR_JRET(
-            convertTimestampScalarParamPrecision(pParam, &pCovertParams[outIdx].covertParam, pOutputData->info.precision));
-      } else {
-        SCL_ERR_JRET(
-            vectorConvertSingleCol(pParam, &pCovertParams[outIdx].covertParam, outputType, 0, 0, pParam->numOfRows));
-      }
+      SCL_ERR_JRET(vectorConvertSingleCol(pParam, &pCovertParams[outIdx].covertParam, outputType, 0, 0, pParam->numOfRows));
       pCovertParams[outIdx].param = &pCovertParams[outIdx].covertParam;
       pCovertParams[outIdx].converted = true;
     } else {
@@ -8367,6 +8480,14 @@ static int32_t greatestLeastImpl(SScalarParam *pInput, int32_t inputNum, SScalar
     }
     int32_t rowNo = pCovertParams[index].param->numOfRows == 1 ? 0 : i;
     char   *data = colDataGetData(pCovertParams[index].param->columnData, rowNo);
+    int64_t timestamp = 0;
+    if (outputType == TSDB_DATA_TYPE_TIMESTAMP &&
+        pCovertParams[index].param->columnData->info.precision != pOutputData->info.precision) {
+      TAOS_MEMCPY(&timestamp, data, sizeof(timestamp));
+      SCL_ERR_JRET(convertTimePrecisionChecked(timestamp, pCovertParams[index].param->columnData->info.precision,
+                                               pOutputData->info.precision, &timestamp));
+      data = (char*)&timestamp;
+    }
     SCL_ERR_JRET(colDataSetVal(pOutputData, i, data, false));
   }
 
@@ -8391,8 +8512,8 @@ int32_t streamPseudoScalarFunction(SScalarParam *pInput, int32_t inputNum, SScal
   return 0;
 }
 
-int32_t streamCalcCurrWinTimeRange(STimeRangeNode *node, void *pStRtFuncInfo, STimeWindow *pWinRange,
-                                   bool *winRangeValid, int32_t type) {
+static int32_t calcStreamWinRange(STimeRangeNode *node, void *pStRtFuncInfo, STimeWindow *pWinRange,
+                                  bool *winRangeValid, int32_t type, bool closed) {
   SStreamTSRangeParas timeStartParas = {.eType = SCL_VALUE_TYPE_START, .timeValue = INT64_MIN};
   SStreamTSRangeParas timeEndParas = {.eType = SCL_VALUE_TYPE_END, .timeValue = INT64_MAX};
   int32_t             code = 0, lino = 0;
@@ -8405,6 +8526,7 @@ int32_t streamCalcCurrWinTimeRange(STimeRangeNode *node, void *pStRtFuncInfo, ST
 
     if (timeStartParas.opType == OP_TYPE_GREATER_THAN) {
       // For greater than or lower than, used different param, rigth or left.
+      if (closed && timeStartParas.timeValue == INT64_MAX) goto _empty;
       TAOS_CHECK_EXIT(timeStartParas.timeValue == INT64_MAX ? TSDB_CODE_OUT_OF_RANGE : TSDB_CODE_SUCCESS);
       pWinRange->skey = timeStartParas.timeValue + 1;
     } else if (timeStartParas.opType == OP_TYPE_GREATER_EQUAL) {
@@ -8425,10 +8547,11 @@ int32_t streamCalcCurrWinTimeRange(STimeRangeNode *node, void *pStRtFuncInfo, ST
     if (timeEndParas.isNull) goto _empty;
 
     if (timeEndParas.opType == OP_TYPE_LOWER_THAN) {
-      pWinRange->ekey = timeEndParas.timeValue;
+      if (closed && timeEndParas.timeValue == INT64_MIN) goto _empty;
+      pWinRange->ekey = timeEndParas.timeValue - (closed ? 1 : 0);
     } else if (timeEndParas.opType == OP_TYPE_LOWER_EQUAL) {
-      TAOS_CHECK_EXIT(timeEndParas.timeValue == INT64_MAX ? TSDB_CODE_OUT_OF_RANGE : TSDB_CODE_SUCCESS);
-      pWinRange->ekey = timeEndParas.timeValue + 1;
+      TAOS_CHECK_EXIT(!closed && timeEndParas.timeValue == INT64_MAX ? TSDB_CODE_OUT_OF_RANGE : TSDB_CODE_SUCCESS);
+      pWinRange->ekey = timeEndParas.timeValue + (closed ? 0 : 1);
     } else {
       qError("end time range error, opType:%d", timeEndParas.opType);
       TAOS_CHECK_EXIT(TSDB_CODE_STREAM_INTERNAL_ERROR);
@@ -8444,9 +8567,8 @@ _empty:
   // explicitly empty; false validity restores the original reader range.
   // Partial bounds build a batch envelope from different windows: a NULL in
   // the first/last window must not exclude other windows in that batch.
-  *pWinRange = type == 3
-                   ? (STimeWindow){.skey = INT64_MAX, .ekey = INT64_MIN + 1}
-                   : (STimeWindow){.skey = INT64_MIN, .ekey = INT64_MAX};
+  *pWinRange = type == 3 ? (STimeWindow){.skey = INT64_MAX, .ekey = INT64_MIN + (closed ? 0 : 1)}
+                         : (STimeWindow){.skey = INT64_MIN, .ekey = INT64_MAX};
 _done:
   qDebug("%s, stream curr win calc range, skey:%" PRId64 ", ekey:%" PRId64, __func__, pWinRange->skey, pWinRange->ekey);
   if (winRangeValid) {
@@ -8462,9 +8584,17 @@ _exit:
   return code;
 }
 
+int32_t streamCalcCurrWinTimeRange(STimeRangeNode *node, void *runtime, STimeWindow *window, bool *valid,
+                                   int32_t type) {
+  return calcStreamWinRange(node, runtime, window, valid, type, false);
+}
+
+int32_t streamCalcClosedWinTimeRange(STimeRangeNode *node, void *runtime, STimeWindow *window) {
+  return calcStreamWinRange(node, runtime, window, NULL, 3, true);
+}
+
 // __timestamp_scale(expr, target_precision)  -  internal scalar function
 // Scales a TIMESTAMP column from its source precision to target precision
-// using convertTimePrecision(). Parser auto-inserts this for cross-precision comparisons.
 int32_t timestampScaleFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
   SColumnInfoData *pInputData  = pInput[0].columnData;
   SColumnInfoData *pOutputData = pOutput->columnData;
@@ -8486,7 +8616,7 @@ int32_t timestampScaleFunction(SScalarParam *pInput, int32_t inputNum, SScalarPa
       colDataSetNULL(pOutputData, i);
       continue;
     }
-    out[i] = convertTimePrecision(in[i], srcPrec, targetPrec);
+    SCL_ERR_RET(convertTimePrecisionChecked(in[i], srcPrec, targetPrec, &out[i]));
   }
 
   pOutput->numOfRows = pInput[0].numOfRows;

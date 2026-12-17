@@ -8741,14 +8741,10 @@ int32_t tsdbGetTableSchema(SMeta* pMeta, int64_t uid, STSchema** pSchema, int64_
       }
     }
   } else if (mr.me.type == TSDB_SUPER_TABLE) {
-    tDecoderClear(&mr.coder);
+    // The entry was already read by uid above and suid is that same uid, so a
+    // second read would decode the identical record. Keep the decoder alive
+    // (do not clear mr.coder) because the tag schema points into its pool.
     *suid = uid;
-    code = metaReaderGetTableEntryByUidCache(&mr, *suid);
-    if (code != TSDB_CODE_SUCCESS) {
-      code = TSDB_CODE_TDB_INVALID_TABLE_ID;
-      metaReaderClear(&mr);
-      return code;
-    }
     *pTagSchema = tCloneSSchemaWrapper(&mr.me.stbEntry.schemaTag);
   } else {
     code = TSDB_CODE_INVALID_PARA;

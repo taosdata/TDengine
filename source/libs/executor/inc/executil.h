@@ -81,6 +81,7 @@ typedef struct SBitDurationInterpCache {
 typedef struct STaskSubJobCtx {
   bool               isExchange;
   bool               isStream;
+  bool               cacheStreamScalars;
   int64_t            subJobRefId;
   uint64_t           queryId;
   uint64_t           taskId;
@@ -93,7 +94,7 @@ typedef struct STaskSubJobCtx {
   uint64_t           blockIdx;
   SArray*            subEndPoints;  // SArray<SDownstreamSourceNode*>
   SArray*            subResNodes;  // Borrowed response-handler nodes; never owned by this context.
-  SArray*            subResCache;  // Owned ordinary-query result snapshots; handlers never write here.
+  SArray*            subResCache;  // Owned snapshots for an ordinary query or a single-table stream scan.
   uint64_t           streamGen;    // incremented per runner invocation for cache invalidation
 } STaskSubJobCtx;
 
@@ -197,6 +198,7 @@ typedef struct STableListInfo {
   int32_t*         groupOffset;       // keep the offset value for each group in the tableList
   SArray*          pTableList;
   SHashObj*        map;           // speedup acquire the tableQueryInfo by table uid
+  SHashObj*        partitionInputs;  // borrowed from the TIME_ALIGN reader during registration
   SHashObj*        pTbnameMap;    // key: uid, value: an owned name resolved from a tbname condition
   SHashObj*        remainGroups;  // remaining group has not yet processed the empty group
   // Optional reusable scalar group results. pGroupDataSlots is derived from the

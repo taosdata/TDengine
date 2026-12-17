@@ -122,9 +122,7 @@ typedef struct SQWPhaseInput {
 } SQWPhaseInput;
 
 typedef struct SQWPhaseOutput {
-#ifdef WINDOWS
-  size_t avoidCompilationErrors;
-#endif
+  bool queryStopped;  // PRE_CQUERY rejected a continuation for an ended task.
 } SQWPhaseOutput;
 
 typedef struct SQWTaskStatus {
@@ -225,7 +223,7 @@ typedef struct SQWTaskCtx {
   void      *taskHandle;
   void      *sinkHandle;
   SArray    *tbInfo; // STbVerInfo
-  char       extErrMsg[512];  // survives taskHandle destruction on executor error
+  char       extErrMsg[TSDB_EXT_ERR_MSG_LEN];  // survives taskHandle destruction on executor error
   SRWLatch   extErrLock;      // guards extErrMsg only; NEVER nested inside ctx->lock
 
   int64_t    lastAckTs;

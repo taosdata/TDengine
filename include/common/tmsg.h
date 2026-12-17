@@ -395,6 +395,27 @@ typedef struct SExtCapDemoteSpec {
   uint8_t reasonCode;
 } SExtCapDemoteSpec;
 
+// Maximum length of the formatted remote-side error detail carried by the
+// user-visible buffers (executor, qworker, parser, catalog, stream status and
+// the client request buffer).  The raw provider message is capped by the
+// provider ABI field below; this larger buffer keeps the formatted prefix
+// (source/type/code) and diagnostics from squeezing the raw text.
+#define TSDB_EXT_ERR_MSG_LEN 1024
+
+// Historical fixed size of the raw remote message in SExtProvider /
+// SExtConnectorError.  That struct crosses the dynamically loaded InfluxDB
+// Arrow provider boundary, so its trailing array must not grow: a new provider
+// writing more than an old caller's 512-byte array would overrun the caller.
+#define TSDB_EXT_PROVIDER_MSG_LEN 512
+
+// Wire-compatible size of SExtPushdownDiagnostic.remoteMessage.  The encoder
+// writes it as a C string, but older nodes decode it into this fixed-size
+// array; tDecodeCStrToN() rejects a longer string when no NUL falls inside the
+// destination, so growing this field would break mixed-version clusters.
+// The user-visible detail travels in SQueryTableRsp.extErrMsg (heap C string,
+// decoded with tDecodeCStrAlloc and truncated client-side without error).
+#define TSDB_EXT_PUSHDOWN_DIAG_MSG_LEN 512
+
 typedef struct SExtPushdownDiagnostic {
   int32_t          classifiedCode;
   EExtDemoteReason reasonCode;
@@ -408,7 +429,7 @@ typedef struct SExtPushdownDiagnostic {
   char     remoteSqlState[8];
   int32_t  remoteCode;
   int32_t  httpStatus;
-  char     remoteMessage[512];
+  char     remoteMessage[TSDB_EXT_PUSHDOWN_DIAG_MSG_LEN];
   char     generatedSql[2048];
 } SExtPushdownDiagnostic;
 
@@ -988,6 +1009,7 @@ typedef enum ENodeType {
   QUERY_NODE_ROLLBACK_TRANS_STMT,
   QUERY_NODE_CLOSE_VNODE_STMT,
   QUERY_NODE_OPEN_VNODE_STMT,
+  QUERY_NODE_DESCRIBE_STREAM_STMT,
 
   // show statement nodes
   // see 'sysTableShowAdapter', 'SYSTABLE_SHOW_TYPE_OFFSET'
@@ -1208,6 +1230,9 @@ typedef enum ENodeType {
   QUERY_NODE_CORRELATED_SUBQUERY,
   QUERY_NODE_CORRELATION_TEMPLATE,
   QUERY_NODE_CORRELATION_TIME_RANGE_INIT,
+
+  // xnode undrain (appended to preserve existing enum numeric values)
+  QUERY_NODE_UNDRAIN_XNODE_STMT,
 } ENodeType;
 
 typedef struct {
@@ -4175,6 +4200,8 @@ void    tFreeSConfigRsp(SConfigRsp* pRsp);
 typedef struct {
   int32_t dnodeId;
   int32_t keyVersion;  // Local key version
+  int8_t  force;       // 1: startup sync, compare fingerprint only (ignore keyVersion)
+  char    fingerprint[KEY_FINGERPRINT_HEX_LEN + 1];  // hex SHA-256 of local keys, empty if unknown
 } SKeySyncReq;
 
 int32_t tSerializeSKeySyncReq(void* buf, int32_t bufLen, SKeySyncReq* pReq);
@@ -4195,10 +4222,15 @@ typedef struct {
   int64_t createTime;        // Key creation time
   int64_t svrKeyUpdateTime;  // Server key update time
   int64_t dbKeyUpdateTime;   // Database key update time
+  int8_t  confirmed;         // 1 if the responder holds a confirmed key marker
+  char    fingerprint[KEY_FINGERPRINT_HEX_LEN + 1];  // hex SHA-256 of responder's keys
 } SKeySyncRsp;
 
 int32_t tSerializeSKeySyncRsp(void* buf, int32_t bufLen, SKeySyncRsp* pRsp);
 int32_t tDeserializeSKeySyncRsp(void* buf, int32_t bufLen, SKeySyncRsp* pRsp);
+
+// Build the answer to a key sync request from this node's keys (implemented in tencrypt.c)
+int32_t taosBuildKeySyncRsp(const SKeySyncReq* req, SKeySyncRsp* rsp);
 
 typedef struct {
   int32_t reserved;
@@ -5970,6 +6002,12 @@ typedef struct SSysTableScanVtbRefReq {
   char    colName[TSDB_COL_NAME_LEN];      // referenced column name on the target table
 } SSysTableScanVtbRefReq;
 
+// Only aligned stream lookups carry the original virtual column through layered reference resolution.
+typedef struct SStreamVtbRefReq {
+  SSysTableScanVtbRefReq req;
+  char                   virtualColName[TSDB_COL_NAME_LEN];
+} SStreamVtbRefReq;
+
 typedef struct SSysTableScanOperatorParam {
   SArray* pVtbRefReqs;  // SArray<SSysTableScanVtbRefReq>
 } SSysTableScanOperatorParam;
@@ -6088,6 +6126,7 @@ typedef struct {
 } SResFetchReq;
 
 #define SRES_FETCH_FOLLOWER_READ_FRAME_VERSION 1
+#define SRES_FETCH_VTB_REF_COLUMNS_FRAME_MAGIC UINT32_C(0x5652434c)
 #define SRES_FETCH_FOLLOWER_READ_FRAME_MAGIC   UINT32_C(0x46525244)
 
 int32_t tSerializeSResFetchReq(void* buf, int32_t bufLen, SResFetchReq* pReq, bool needStreamRtInfo, bool needStreamGrpInfo);
@@ -7558,6 +7597,7 @@ typedef struct {
   char   colName[TSDB_COL_NAME_LEN];
   char   idxName[TSDB_INDEX_FNAME_LEN];
   int8_t idxType;
+  int8_t igExists;
 } SCreateTagIndexReq;
 
 int32_t tSerializeSCreateTagIdxReq(void* buf, int32_t bufLen, SCreateTagIndexReq* pReq);
@@ -8104,6 +8144,9 @@ typedef struct {
   };
   int64_t   ctimeMs;
   SBlobSet* pBlobSet;
+  // When not NULL the rows of aRowP were carved out of this arena, so they are released with it
+  // instead of one by one. It is never serialized, so a decoded request always has NULL here.
+  STdMemArena* pRowArena;
 } SSubmitTbData;
 
 typedef struct {

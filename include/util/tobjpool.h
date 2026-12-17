@@ -40,13 +40,20 @@ typedef struct SObjPool {
   int64_t freeHeadIdx;
   int64_t freeTailIdx;
   int64_t size;
-  int64_t capacity;
+  int64_t capacity;      // initialized free-list slots available for use
+  int64_t dataCapacity;  // slots reserved by pData
 } SObjPool;
 
 #define TOBJPOOL_GET_NODE(pool, idx) ((SObjPoolNode *)((char *)((pool)->pData) + (idx) * (pool)->nodeSize))
 #define TOBJPOOL_GET_IDX(pool, node) (POINTER_DISTANCE(node, (pool)->pData) / (pool)->nodeSize)
 
 int32_t taosObjPoolInit(SObjPool *pPool, int64_t cap, size_t objSize);
+/*
+ * Initialize initCap free-list slots inside a maxCap backing allocation. Growing
+ * capacity up to maxCap does not move the backing storage.
+ */
+int32_t taosObjPoolInitReserved(SObjPool *pPool, int64_t initCap,
+                                int64_t maxCap, size_t objSize);
 int32_t taosObjPoolEnsureCap(SObjPool *pPool, int64_t newCap);
 int32_t taosObjPoolShrinkEmpty(SObjPool *pPool, int64_t newCap);
 void    taosObjPoolDestroy(SObjPool *pPool);

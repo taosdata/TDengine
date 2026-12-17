@@ -47,6 +47,7 @@ class Testbase {
   TestServer server;
   TestClient client;
   int32_t    connId;
+  char       dataPath[PATH_MAX] = {0};
 
  public:
   int32_t SendShowReq(int8_t showType, const char* tb, const char* db);

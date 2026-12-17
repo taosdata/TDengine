@@ -99,6 +99,8 @@ typedef struct SStmtSQLInfo {
   SHashObj         *pTableCache;  // SHash<SStmtTableCache>
   SQuery           *pQuery;
   char             *sqlStr;
+  char             *sqlOriginal;  // Bounded user text when UPDATE is rewritten to INSERT.
+  void             *sqlCharsetCxt;  // Encoding of the prepared SQL text.
   int32_t           sqlLen;
   SArray           *nodeList;
   SStmtQueryResInfo queryRes;
@@ -155,6 +157,8 @@ typedef struct STscStmt {
   uint32_t          seqId;
   uint32_t          seqIds[STMT_MAX];
   bool              bindThreadInUse;
+  bool              bindQueueInited;
+  bool              insertBatchPending;
   TdThread          bindThread;
   TAOS_STMT_OPTIONS options;
   bool              stbInterlaceMode;

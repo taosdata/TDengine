@@ -146,11 +146,26 @@ static inline int32_t mmPutMsgToWorker(SMnodeMgmt *pMgmt, SSingleWorker *pWorker
 }
 
 int32_t mmPutMsgToWriteQueue(SMnodeMgmt *pMgmt, SRpcMsg *pMsg) {
+  pMsg->xnodeTaskCheckVersion = 0;
+  pMsg->xnodeTaskCheckDeadline = 0;
+  pMsg->xnodeTaskCheckId = 0;
+  pMsg->xnodeTaskCheckAttempts = 0;
   return mmPutMsgToWorker(pMgmt, &pMgmt->writeWorker, pMsg);
 }
 
-int32_t mmPutMsgToXnodeCreateQueue(SMnodeMgmt *pMgmt, SRpcMsg *pMsg) {
-  return mmPutMsgToWorker(pMgmt, &pMgmt->xnodeCreateWorker, pMsg);
+int32_t mmPutMsgToXnodeCallQueue(SMnodeMgmt *pMgmt, SRpcMsg *pMsg) {
+  // Xnode control calls are the only messages whose handler blocks on another
+  // process (an HTTP call into xnoded). They must never run on the single
+  // mnode-write worker: xnoded writes job/task state back to mnode from inside
+  // those requests, so sharing the worker deadlocks both sides until the HTTP
+  // request times out. Reset the RDB target-check fields here as the write
+  // queue does, because the create/update task handlers may re-queue to the
+  // task-check worker from this one.
+  pMsg->xnodeTaskCheckVersion = 0;
+  pMsg->xnodeTaskCheckDeadline = 0;
+  pMsg->xnodeTaskCheckId = 0;
+  pMsg->xnodeTaskCheckAttempts = 0;
+  return mmPutMsgToWorker(pMgmt, &pMgmt->xnodeCallWorker, pMsg);
 }
 
 int32_t mmPutMsgToArbQueue(SMnodeMgmt *pMgmt, SRpcMsg *pMsg) {
@@ -238,6 +253,9 @@ int32_t mmPutMsgToQueue(SMnodeMgmt *pMgmt, EQueueType qtype, SRpcMsg *pRpc) {
   switch (qtype) {
     case WRITE_QUEUE:
       pWorker = &pMgmt->writeWorker;
+      break;
+    case XNODE_TASK_CHECK_QUEUE:
+      pWorker = &pMgmt->xnodeTaskCheckWorker;
       break;
     case QUERY_QUEUE:
       if (pRpc->msgType == TDMT_SCH_QUERY_CONTINUE) {
@@ -570,18 +588,31 @@ int32_t mmStartWorker(SMnodeMgmt *pMgmt) {
   }
   taosQueueSetFreeFp(pMgmt->writeWorker.queue, mmFreeRpcQitem);
 
-  SSingleWorkerCfg xnodeCreateCfg = {
+  SSingleWorkerCfg xnodeCallCfg = {
       .min = 1,
       .max = 1,
-      .name = "mnode-xnode-create",
+      .name = "mnode-xnode-call",
       .fp = (FItem)mmProcessRpcMsg,
       .param = pMgmt,
   };
-  if ((code = tSingleWorkerInit(&pMgmt->xnodeCreateWorker, &xnodeCreateCfg)) != 0) {
-    dError("failed to start mnode-xnode-create worker since %s", tstrerror(code));
+  if ((code = tSingleWorkerInit(&pMgmt->xnodeCallWorker, &xnodeCallCfg)) != 0) {
+    dError("failed to start mnode-xnode-call worker since %s", tstrerror(code));
     return code;
   }
-  taosQueueSetFreeFp(pMgmt->xnodeCreateWorker.queue, mmFreeRpcQitem);
+  taosQueueSetFreeFp(pMgmt->xnodeCallWorker.queue, mmFreeRpcQitem);
+
+  SSingleWorkerCfg xnodeTaskCheckCfg = {
+      .min = 1,
+      .max = 1,
+      .name = "mnode-task-check",
+      .fp = (FItem)mmProcessRpcMsg,
+      .param = pMgmt,
+  };
+  if ((code = tSingleWorkerInit(&pMgmt->xnodeTaskCheckWorker, &xnodeTaskCheckCfg)) != 0) {
+    dError("failed to start mnode-task-check worker since %s", tstrerror(code));
+    return code;
+  }
+  taosQueueSetFreeFp(pMgmt->xnodeTaskCheckWorker.queue, mmFreeRpcQitem);
 
   SSingleWorkerCfg sCfg = {
       .min = 1,
@@ -667,7 +698,8 @@ void mmStopWorker(SMnodeMgmt *pMgmt) {
   tSingleWorkerCleanup(&pMgmt->fetchWorker);
   tSingleWorkerCleanup(&pMgmt->readWorker);
   tSingleWorkerCleanup(&pMgmt->statusWorker);
-  tSingleWorkerCleanup(&pMgmt->xnodeCreateWorker);
+  tSingleWorkerCleanup(&pMgmt->xnodeCallWorker);
+  tSingleWorkerCleanup(&pMgmt->xnodeTaskCheckWorker);
   tSingleWorkerCleanup(&pMgmt->writeWorker);
   tSingleWorkerCleanup(&pMgmt->arbWorker);
   tSingleWorkerCleanup(&pMgmt->syncWorker);

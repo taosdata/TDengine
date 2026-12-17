@@ -425,7 +425,10 @@ static FORCE_INLINE int32_t taosGetTbHashVal(const char *tbname, int32_t tblen, 
     int32_t __c = (CMD);                                    \
     if (__c != TSDB_CODE_SUCCESS) {                         \
       sdbRelease(PTR1, PTR2);                               \
-      if (pShow->pIter) sdbCancelFetch(pSdb, pShow->pIter); \
+      if (pShow->pIter) {                                   \
+        sdbCancelFetch(pSdb, pShow->pIter);                 \
+        pShow->pIter = NULL;                                \
+      }                                                     \
       TAOS_RETURN(__c);                                     \
     }                                                       \
   } while (0)

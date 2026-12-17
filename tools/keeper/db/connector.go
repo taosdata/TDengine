@@ -125,6 +125,15 @@ func validateBearerToken(token string) error {
 }
 
 func NewConnectorWithDbAndToken(username, password, token, host string, port int, dbname string, usessl bool) (*Connector, error) {
+	return newConnectorWithDbAndToken(username, password, token, host, port, dbname, usessl, 0)
+}
+
+// NewMonitoringConnector opens a REST connection pool for monitoring SQL.
+func NewMonitoringConnector(username, password, host string, port int, dbname string, usessl bool) (*Connector, error) {
+	return newConnectorWithDbAndToken(username, password, "", host, port, dbname, usessl, 300*time.Second)
+}
+
+func newConnectorWithDbAndToken(username, password, token, host string, port int, dbname string, usessl bool, idleConnTimeout time.Duration) (*Connector, error) {
 	if err := validateBearerToken(token); err != nil {
 		return nil, err
 	}
@@ -142,7 +151,11 @@ func NewConnectorWithDbAndToken(username, password, token, host string, port int
 	dbLogger := dbLogger.WithFields(logrus.Fields{config.ReqIDKey: util.GetQidOwn(config.Conf.InstanceID)})
 	dbLogger.Tracef("connect to adapter, host:%s, port:%d, usessl:%v", host, port, usessl)
 
-	db, err := sql.Open("taosRestful", buildRESTfulDSN(username, password, protocol, host, port, dbname, token))
+	dsn := buildRESTfulDSN(username, password, protocol, host, port, dbname, token)
+	if idleConnTimeout > 0 {
+		dsn += "&idleConnTimeout=" + idleConnTimeout.String()
+	}
+	db, err := sql.Open("taosRestful", dsn)
 	if err != nil {
 		dbLogger.Errorf("connect to adapter failed, host:%s, port:%d, db:%s, usessl:%v, error:%s", host, port, dbname, usessl, err)
 		return nil, err
@@ -293,13 +306,26 @@ func (c *Connector) Close() error {
 	return c.db.Close()
 }
 
+func (c *Connector) SetPoolSize(size int) {
+	c.db.SetMaxOpenConns(size)
+	c.db.SetMaxIdleConns(size)
+}
+
 func executeWithRetry[T any](config RetryConfig, op operationWithResult[T]) (T, error) {
+	return executeWithRetryContext(context.Background(), config, op)
+}
+
+func executeWithRetryContext[T any](ctx context.Context, config RetryConfig, op operationWithResult[T]) (T, error) {
 	var (
+		zero    T
 		delay   = config.BaseDelay
 		attempt = 0
 	)
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
 		result, err := op()
 		if err == nil {
 			return result, nil
@@ -309,7 +335,13 @@ func executeWithRetry[T any](config RetryConfig, op operationWithResult[T]) (T, 
 		config.Logger.Errorf("Attempt %d failed, error: %v, retrying in %v...",
 			attempt, err, delay)
 
-		time.Sleep(delay)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return zero, ctx.Err()
+		case <-timer.C:
+		}
 		delay = time.Duration(math.Min(float64(delay)*2, float64(config.MaxDelay)))
 	}
 }
@@ -319,7 +351,7 @@ func (c *Connector) ExecWithRetryForever(ctx context.Context, sql string, qid ui
 	config := defaultRetryConfig
 	config.Logger = logger
 
-	return executeWithRetry(config, func() (int64, error) {
+	return executeWithRetryContext(ctx, config, func() (int64, error) {
 		return c.Exec(ctx, sql, qid)
 	})
 }
@@ -329,7 +361,7 @@ func (c *Connector) QueryWithRetryForever(ctx context.Context, sql string, qid u
 	config := defaultRetryConfig
 	config.Logger = logger
 
-	return executeWithRetry(config, func() (*Data, error) {
+	return executeWithRetryContext(ctx, config, func() (*Data, error) {
 		return c.Query(ctx, sql, qid)
 	})
 }

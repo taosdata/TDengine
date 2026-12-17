@@ -132,6 +132,8 @@ var
   InstallProgressPage: TOutputProgressWizardPage;
   FinishNotesLabel: TNewStaticText;
   PostInstallCompleted: Boolean;
+  PostInstallFailed: Boolean;
+  PostInstallFailureDetail: String;
   LockedInstallDir: String;
   LockedInstallSource: String;
 
@@ -779,13 +781,22 @@ begin
     Result := '--python-runtime-dir ' + AddQuotes(RuntimeDir) + ' ' + Result;
 end;
 
-procedure ShowInstallFailureAndAbort(TitleValue: String; DetailValue: String);
+procedure ReportInstallFailure(TitleValue: String; DetailValue: String);
 begin
+  PostInstallFailed := True;
+  PostInstallFailureDetail := TitleValue + ' | ' + DetailValue;
   LogTdgpt('Installation failure: ' + TitleValue + ' | ' + DetailValue);
   if not WizardSilent() then
     MsgBox(TitleValue + #13#10 + #13#10 + DetailValue + #13#10 + #13#10 +
       'Log file: ' + ExpandConstant('{app}\log\install.log'), mbCriticalError, MB_OK);
-  ExitProcess(1);
+end;
+
+function GetCustomSetupExitCode(): Integer;
+begin
+  if PostInstallFailed then
+    Result := 1
+  else
+    Result := 0;
 end;
 
 function TryParseProgressLine(LineValue: String; var StatusValue: String; var PercentValue: Integer;
@@ -867,7 +878,10 @@ begin
     CmdArgs := '/C set "TDGPT_PROGRESS_FILE=' + ProgressFile + '" && call "' +
       ExpandConstant('{app}\install.bat') + '" ' + GetInstallFlags();
     if not Exec(ExpandConstant('{cmd}'), CmdArgs, '', SW_HIDE, ewNoWait, ResultCode) then
-      ShowInstallFailureAndAbort('Installation failed', 'Unable to launch install.bat.');
+    begin
+      ReportInstallFailure('Installation failed', 'Unable to launch install.bat.');
+      exit;
+    end;
     StartedAt := GetTickCount();
     while True do
     begin
@@ -876,11 +890,18 @@ begin
         InstallProgressPage.SetText(TitleValue, DetailValue);
         InstallProgressPage.SetProgress(PercentValue, 100);
         if StatusValue = 'success' then break;
-        if StatusValue = 'error' then ShowInstallFailureAndAbort(TitleValue, DetailValue);
+        if StatusValue = 'error' then
+        begin
+          ReportInstallFailure(TitleValue, DetailValue);
+          exit;
+        end;
       end;
       if GetTickCount() - StartedAt >= PostInstallTimeoutMilliseconds then
-        ShowInstallFailureAndAbort('Installation timed out',
+      begin
+        ReportInstallFailure('Installation timed out',
           'The post-install helper did not report a final result. See install.log for details.');
+        exit;
+      end;
       Sleep(400);
     end;
   finally
@@ -894,6 +915,16 @@ begin
   FinishNotesLabel.Visible := False;
   if CurPageID = wpFinished then
   begin
+    if PostInstallFailed then
+    begin
+      WizardForm.FinishedHeadingLabel.Caption := 'Installation failed';
+      WizardForm.FinishedLabel.Caption := PostInstallFailureDetail + #13#10 + #13#10 +
+        'Installation log: ' + ExpandConstant('{app}\log\install.log');
+      WizardForm.AdjustLabelHeight(WizardForm.FinishedLabel);
+      WizardForm.YesRadio.Visible := False;
+      WizardForm.NoRadio.Visible := False;
+      exit;
+    end;
     { Keep the standard restart instructions and radio buttons when required. }
     if WizardForm.YesRadio.Visible then
       exit;

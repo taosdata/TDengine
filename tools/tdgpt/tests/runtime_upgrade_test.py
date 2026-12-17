@@ -564,6 +564,158 @@ def test_explicit_rollback_retains_backup_and_never_restarts_idle_models(upgrade
     assert service.models.running == {"moirai"}
 
 
+def test_failed_recovery_queue_does_not_freeze_model_selection(upgrade, monkeypatch):
+    service, _, _ = upgrade
+    task = run(service, queue(upgrade))
+    write_json = service.manager._write_json
+
+    def fail_queue_write(path, value):
+        if value.get("status") == "queued":
+            raise OSError("queue write failed")
+        write_json(path, value)
+
+    with monkeypatch.context() as patch, lifecycle_lock(service.manager.resource_root):
+        patch.setattr(service.manager, "_write_json", fail_queue_write)
+        with pytest.raises(OSError, match="queue write failed"):
+            service.queue_recovery(task["task_id"])
+    assert service.read(task["task_id"]) == task
+
+    # Older releases could leave a selection on a completed task before queueing.
+    service.save(task, recovery_running_models=["moirai"])
+    service.models.stop("moirai")
+    service.models.start("moment")
+    with lifecycle_lock(service.manager.resource_root):
+        task = service.queue_recovery(task["task_id"])
+    assert run(service, task)["phase"] == "rolled_back"
+    assert service.models.running == {"moment"}
+
+
+def test_explicit_rollback_preserves_current_model_selection_and_retry(upgrade):
+    service, _, _ = upgrade
+    task = queue(upgrade)
+    run(service, task)
+    service.models.stop("moirai")
+    service.models.start("moment")
+    with lifecycle_lock(service.manager.resource_root):
+        task = service.queue_recovery(task["task_id"])
+    assert task["recovery_running_models"] == ["moment"]
+    service.models.fail_next_start = True
+    assert run(service, task)["status"] == "interrupted"
+    assert not service.models.running
+    with lifecycle_lock(service.manager.resource_root):
+        task = service.queue_recovery(task["task_id"])
+    assert task["recovery_running_models"] == ["moment"]
+    assert run(service, task)["phase"] == "rolled_back"
+    assert service.models.running == {"moment"}
+    assert task["running_models"] == ["moirai"]
+    service.models.stop("moment")
+    service.models.start("moirai")
+    calls = list(service.models.calls)
+    with lifecycle_lock(service.manager.resource_root):
+        recovered = service.queue_recovery(task["task_id"])
+    assert recovered["phase"] == "rolled_back"
+    assert recovered["recovery_running_models"] == ["moment"]
+    assert service.models.calls == calls
+
+
+@pytest.mark.parametrize("selection", [None, {}, [1], [None], [""]])
+def test_recovery_rejects_corrupt_model_selection(upgrade, selection):
+    service, _, _ = upgrade
+    task = queue(upgrade)
+    service.save(task, recovery_running_models=selection)
+    with pytest.raises(ResourceImportError, match="recovery model set"):
+        service.read(task["task_id"])
+
+
+def test_explicit_rollback_preserves_empty_model_selection(upgrade):
+    service, _, _ = upgrade
+    task = run(service, queue(upgrade))
+    service.models.stop("moirai")
+    with lifecycle_lock(service.manager.resource_root):
+        task = service.queue_recovery(task["task_id"])
+    assert task["recovery_running_models"] == []
+    assert run(service, task)["phase"] == "rolled_back"
+    assert service.models.running == set()
+
+
+def test_snapshot_cleanup_previews_and_retains_latest_and_failed_material(upgrade):
+    service, _, _ = upgrade
+    task = queue(upgrade)
+    task = run(service, task)
+    latest = {**task, "task_id": "upgrade-" + "b" * 32}
+    latest["backup"] = str(service.manager.runtime_root.parent / f".tsfm-rollback-{latest['task_id']}")
+    shutil.copytree(task["backup"], latest["backup"], symlinks=True)
+    service.save(latest)
+    failed = {**task, "task_id": "upgrade-" + "c" * 32, "status": "failed", "phase": "rolled_back"}
+    failed["backup"] = str(service.manager.runtime_root.parent / f".tsfm-rollback-{failed['task_id']}")
+    shutil.copytree(task["backup"], failed["backup"], symlinks=True)
+    service.save(failed)
+    service.manager._write_json(service.current, {"task_id": latest["task_id"]})
+    with lifecycle_lock(service.manager.resource_root):
+        preview = service.snapshots()
+        assert preview["dry_run"]
+        assert preview["reclaimable_bytes"] > 0
+        assert Path(task["backup"]).exists()
+        assert {item["reason"] for item in preview["snapshots"]} == {"superseded", "latest_task", "recovery_material"}
+        result = service.snapshots(apply=True)
+    assert result["removed"] == [task["task_id"]]
+    assert not Path(task["backup"]).exists()
+    assert Path(latest["backup"]).exists()
+    assert Path(failed["backup"]).exists()
+    assert service.read(task["task_id"])["snapshot_deleted_at"]
+    assert service.read(task["task_id"])["status"] == "completed"
+    with lifecycle_lock(service.manager.resource_root):
+        again = service.snapshots(apply=True)
+    assert again["removed"] == []
+    assert next(item for item in again["snapshots"] if item["task_id"] == task["task_id"])["reason"] == "deleted"
+
+
+def test_snapshot_cleanup_rejects_active_tasks_and_unsafe_paths(upgrade, tmp_path):
+    service, _, _ = upgrade
+    task = queue(upgrade)
+    with lifecycle_lock(service.manager.resource_root), pytest.raises(ResourceBusyError):
+        service.snapshots(apply=True)
+    task = run(service, task)
+    outside = tmp_path / "unrelated"
+    outside.mkdir()
+    (outside / "keep").write_text("keep")
+    service.save(task, backup=str(outside))
+    with lifecycle_lock(service.manager.resource_root), pytest.raises(ResourceImportError, match="snapshot path"):
+        service.snapshots(apply=True)
+    assert (outside / "keep").read_text() == "keep"
+
+
+def test_snapshot_cleanup_rejects_symlink_and_marks_stale_runtime(upgrade, tmp_path):
+    from unittest.mock import patch
+
+    service, _, _ = upgrade
+    task = run(service, queue(upgrade))
+    with lifecycle_lock(service.manager.resource_root):
+        assert service.snapshots()["snapshots"][0]["recoverable"]
+    with patch.object(service.manager, "_installed_matches", return_value=False), lifecycle_lock(service.manager.resource_root):
+        assert not service.snapshots()["snapshots"][0]["recoverable"]
+    backup = Path(task["backup"])
+    moved = tmp_path / "saved-snapshot"
+    backup.rename(moved)
+    try:
+        backup.symlink_to(moved, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks are unavailable")
+    with lifecycle_lock(service.manager.resource_root), pytest.raises(ResourceImportError, match="snapshot path"):
+        service.snapshots(apply=True)
+    assert moved.is_dir()
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_snapshot_cleanup_protects_material_when_current_pointer_is_missing(upgrade, apply):
+    service, _, _ = upgrade
+    task = run(service, queue(upgrade))
+    service.current.unlink()
+    with lifecycle_lock(service.manager.resource_root), pytest.raises(ResourceImportError, match="pointer is missing"):
+        service.snapshots(apply=apply)
+    assert Path(task["backup"]).is_dir()
+
+
 def test_repeated_upgrade_preserves_previous_recovery_snapshot(upgrade):
     service, release, digest = upgrade
     task = queue(upgrade)

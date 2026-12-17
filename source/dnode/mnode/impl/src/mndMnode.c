@@ -1006,8 +1006,7 @@ static int32_t mndRetrieveMnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
     code = colDataSetVal(pColInfo, numOfRows, (const char *)&pObj->id, false);
     if (code != 0) {
       mError("mnode:%d, failed to set col data val since %s", pObj->id, tstrerror(code));
-      sdbRelease(pSdb, pObj);
-      goto _out;
+      goto _err;
     }
 
     char b1[TSDB_EP_LEN + VARSTR_HEADER_SIZE] = {0};
@@ -1017,9 +1016,7 @@ static int32_t mndRetrieveMnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
     code = colDataSetVal(pColInfo, numOfRows, b1, false);
     if (code != 0) {
       mError("mnode:%d, failed to set col data val since %s", pObj->id, tstrerror(code));
-      sdbCancelFetch(pSdb, pShow->pIter);
-      sdbRelease(pSdb, pObj);
-      goto _out;
+      goto _err;
     }
 
     char role[20] = "offline";
@@ -1072,9 +1069,10 @@ _out:
 _err:
   mError("mnode:%d, failed to set col data val since %s", pObj->id, tstrerror(code));
   sdbCancelFetch(pSdb, pShow->pIter);
+  pShow->pIter = NULL;
   sdbRelease(pSdb, pObj);
   sdbRelease(pSdb, pSelfObj);
-  return numOfRows;
+  return code;
 }
 
 static void mndCancelGetNextMnode(SMnode *pMnode, void *pIter) {

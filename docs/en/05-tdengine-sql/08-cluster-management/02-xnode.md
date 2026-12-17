@@ -9,6 +9,96 @@ Xnode is a distributed execution node in the TDengine data ingestion service. It
 
 Task auto-resume is controlled by the `xnoded` daemon and can be configured via `--auto-resume` or the `XNODED_AUTO_RESUME` environment variable; it is enabled by default.
 
+## Command Scope
+
+The Xnode commands operate on three kinds of objects: **Xnode nodes**, **tasks**, and **jobs**. Two dimensions must be kept apart:
+
+- **Placement**: which Xnode runs a task or job. Changed by `REBALANCE` and `DRAIN`.
+- **Running state**: whether a task runs. Changed by `START`, `STOP`, and `ALTER XNODE TASK ... WITH desired_state`.
+
+`REBALANCE` and `DRAIN` change placement only and never change the running state: they do not start a stopped task. Use `START XNODE TASK` to run a task.
+
+### Xnode Status Transitions
+
+The `status` column of `SHOW XNODES` takes three values: `online`, `offline`, and `drain`.
+
+```mermaid
+stateDiagram-v2
+    classDef stateOn    fill:#1a6ea8,color:#fff,stroke:#0d4f7d
+    classDef stateDrain fill:#f39c12,color:#000,stroke:#d68910
+    classDef stateOff   fill:#7f8c8d,color:#fff,stroke:#566573
+
+    [*] --> offline: CREATE XNODE, waiting for taosX
+    offline --> online: taosX connected
+    online --> offline: connection lost
+    online --> drain: DRAIN XNODE
+    drain --> online: UNDRAIN XNODE (no job left on the node)
+    online --> [*]: DROP XNODE
+    drain --> [*]: DROP XNODE
+
+    class online stateOn
+    class drain stateDrain
+    class offline stateOff
+```
+
+- Once a node is `drain`, the status is kept: it still reads `drain` after taosX disconnects, after a taosd restart, or after `RESTART XNODE`. Only `UNDRAIN XNODE` clears it.
+- Only `online` nodes accept new tasks; `drain` and `offline` nodes are never selected as scheduling or migration targets.
+- `UNDRAIN XNODE` requires that no job remains on the node; otherwise it fails and reports the job count.
+
+### Task and Job Status Transitions
+
+The `status` column of `SHOW XNODE TASKS` and `SHOW XNODE JOBS` takes these values: `-` (unknown), `created`, `queued`, `running`, `tick`, `stopping`, `stopped`, `completed`, `failed`, `deleting`, `delete_failed`.
+
+```mermaid
+stateDiagram-v2
+    classDef stActive   fill:#1a6ea8,color:#fff,stroke:#0d4f7d
+    classDef stStopping fill:#f39c12,color:#000,stroke:#d68910
+    classDef stSettled  fill:#16a085,color:#fff,stroke:#0e6655
+    classDef stFailed   fill:#c0392b,color:#fff,stroke:#8e2620
+    classDef stRemoving fill:#7f8c8d,color:#fff,stroke:#566573
+
+    [*] --> queued: CREATE / START XNODE TASK
+    queued --> running: taosX starts executing
+    running --> stopping: STOP XNODE TASK
+    stopping --> stopped: execution has exited
+    stopped --> queued: START XNODE TASK
+    running --> failed: execution failed
+    failed --> queued: automatic retry / START
+    running --> completed: one-shot task finished
+    running --> deleting: DROP XNODE TASK
+    deleting --> [*]: cleanup finished
+
+    class queued,running stActive
+    class stopping stStopping
+    class stopped,completed stSettled
+    class failed stFailed
+    class deleting stRemoving
+
+    note right of deleting
+        DROP XNODE TASK applies to any status;
+        a permanent cleanup error stays in delete_failed,
+        re-run the command after fixing the cause
+    end note
+```
+
+Both `running` and `tick` mean the job is executing (`tick` is the periodic phase while waiting for the next batch). See the table for what each status means:
+
+| Status | Meaning | Usual next |
+| --- | --- | --- |
+| `queued` | Accepted, waiting for taosX | `running` |
+| `running` / `tick` | Executing / waiting for the next batch | `stopping`, `failed`, `completed` |
+| `stopping` | Stop requested, waiting for the execution to exit | `stopped` |
+| `stopped` | Stopped by the user or by a drain | `queued` (`START XNODE TASK`) |
+| `failed` | Execution failed; retried automatically while `desired_state=running` | `queued` |
+| `completed` | One-shot task finished | deleted |
+| `deleting` | Cleaning up subscription resources | row disappears |
+| `delete_failed` | Cleanup hit a permanent error; fix `reason` and `DROP` again | `deleting` |
+
+- **Desired state and execution status are different things.** `desired_state` (`running` / `stopped`) says whether the task should run; `status` is the execution result. `START` and `STOP` change `desired_state`; `REBALANCE` and `DRAIN` change placement only and leave `desired_state` untouched.
+- **Automatic retry**: after a failure of a task whose `desired_state` is `running`, the task is retried automatically with a growing interval and the status moves between `failed` and `queued`/`running`. Use `STOP XNODE TASK` to stop it for good.
+- **Task status is summarized from its jobs**: when a task is split into jobs, the task-level `status` depends on all of them — `stopped` when every job stopped, `stopping` while they are exiting, otherwise `running`. Read `SHOW XNODE JOBS` for the status of an individual job.
+- `DRAIN XNODE` moves every job on the node through `stopping`: running jobs are restarted on a target, stopped or completed jobs only change their `xnode_id` and keep their status.
+
 ## Xnode Management
 
 Xnodes are the basic execution units of the data synchronization service, responsible for specific data transmission tasks.
@@ -34,22 +124,23 @@ CREATE XNODE 'url'
 - **name** and **password**: For initial creation, it is recommended to specify a token or username and password for daemon xnoded to connect to taosd. If neither a token nor username and password is specified, a default token will be created.
 - **token**: For authenticating when connecting to taosd
 
+:::note
+`USER ... PASS ...` or `TOKEN ...` in `CREATE XNODE` only take effect when the cluster has no XNode daemon credential yet (first creation). When a credential already exists, supplying the **same** credential for a **new URL** passes the credential consistency check; the same URL still returns an already-exists error. A **different** credential, including switching between username/password and token, returns `0x8000802C` and does not create a node. Omitting the credential reuses the stored one. The credential is shared cluster-wide by the `xnoded` daemon. Dropping and recreating an XNode does not clear or update the credential; use [ALTER XNODE SET](#modify-authorization) to change it. For the full procedure after a database password change, see [Password Change Impact and Remediation](../07-user-and-privilege/03-password-change-impact.md).
+:::
+
 While the control connection is active, a taosX instance accepts xnoded connections from only one TDengine cluster. If another cluster tries to register it, `CREATE XNODE` returns an ownership conflict without interrupting the existing control connection. To migrate the taosX instance, first execute `DROP XNODE` in the original cluster and then execute `CREATE XNODE` in the new cluster. The current xnoded identity uses a compile-time static JWT secret and a client-declared `cluster_id`. This mechanism prevents accidental registration; it does not protect against forged identities or malicious takeover.
 
 **Example**
 
 ```sql
-taos> CREATE XNODE "h1:6055";
-Create OK, 0 row(s) affected
+CREATE XNODE "h1:6055";
 
-taos> CREATE XNODE 'x1:6055'
-        USER root
-        PASS 'taosdata';
-Create OK, 0 row(s) affected
+CREATE XNODE 'x1:6055'
+  USER root
+  PASS 'taosdata';
 
-taos> CREATE XNODE 'x2:6055'
-        TOKEN 'C8V3o0ZVvYQ6sMEnjfixjtw0OvN9nIPFAL1HWvSKmHbQsds8vBpVbrEZn2hrzar';
-Create OK, 0 row(s) affected
+CREATE XNODE 'x2:6055'
+  TOKEN 'C8V3o0ZVvYQ6sMEnjfixjtw0OvN9nIPFAL1HWvSKmHbQsds8vBpVbrEZn2hrzar';
 ```
 
 ### Modify Authorization
@@ -69,11 +160,9 @@ ALTER XNODE SET TOKEN 'token';
 **Example**
 
 ```sql
-taos> ALTER XNODE SET TOKEN 'C8V3o0ZVvYQ6sMEnjfixjtw0OvN9nIPFAL1HWvSKmHbQsds8vBpVbrEZn2hrzar';
-Query OK, 0 row(s) affected
+ALTER XNODE SET TOKEN 'C8V3o0ZVvYQ6sMEnjfixjtw0OvN9nIPFAL1HWvSKmHbQsds8vBpVbrEZn2hrzar';
 
-taos> ALTER XNODE SET USER root PASS 'taosdata';
-Query OK, 0 row(s) affected
+ALTER XNODE SET USER root PASS 'taosdata';
 ```
 
 ### Restart Daemon
@@ -91,8 +180,7 @@ RESTART XNODE
 **Example**
 
 ```sql
-taos> RESTART XNODE;
-Query OK, 0 row(s) affected
+RESTART XNODE;
 ```
 
 ### View Xnodes
@@ -109,18 +197,17 @@ SHOW XNODES [WHERE condition]
 SHOW XNODES;
 ```
 
-Output result:
+Example output:
 
-```sql
+```text
 id | url     | status | create_time                 | update_time             |
 ===============================================================================
 1  | h1:6055 | online | 2025-12-14 01:01:34.655     | 2025-12-14 01:01:34.655 |
-Query OK, 1 row(s) in set
 ```
 
 ### Drain Xnode
 
-Reassign existing tasks of a node to other nodes for execution.
+Reassign the running tasks of a node to other nodes for execution.
 
 **Syntax**
 
@@ -135,8 +222,36 @@ DRAIN XNODE id
 **Example**
 
 ```sql
-taos> DRAIN XNODE 4;
-Query OK, 0 row(s) affected
+DRAIN XNODE 4;
+```
+
+:::note
+
+- A successful return means the tasks on the node have been stopped and their reassignment has started, not that the reassignment has finished. The reassignment continues in the background; use `SHOW XNODES` to watch the node status and `SHOW XNODE JOBS` to watch where each job runs and its status.
+- Running tasks are restarted on a target node. Stopped or completed tasks only change their node and are never started, so the drained node keeps no jobs and a later `UNDRAIN XNODE` succeeds.
+- While the reassignment runs, the node stays in the `drain` status and receives no new tasks. Repeating `DRAIN XNODE` or running `UNDRAIN XNODE` on the same node returns a busy error until the reassignment settles.
+- Automation should poll `SHOW XNODE JOBS` instead of treating the command return as the completion signal.
+
+:::
+
+### Undrain Xnode
+
+Clear the drain state so the node can be scheduled again. The command succeeds only when no jobs remain on the node; if jobs remain, move or drop them first. If the Xnode is not draining, the command has no effect.
+
+**Syntax**
+
+```sql
+UNDRAIN XNODE id
+```
+
+**Parameter Description**
+
+- **id**: The ID of the Xnode
+
+**Example**
+
+```sql
+UNDRAIN XNODE 4;
 ```
 
 ### Delete Xnode
@@ -157,18 +272,20 @@ DROP XNODE FORCE {id | 'url'}
 **Example**
 
 ```sql
-taos> DROP XNODE 1;
-Drop OK, 0 row(s) affected
+DROP XNODE 1;
 
-taos> DROP XNODE 'localhost:6055';
-Drop OK, 0 row(s) affected
+DROP XNODE 'localhost:6055';
 ```
 
 To register the taosX instance with a different TDengine cluster, you must first execute `DROP XNODE` in the original cluster to release ownership.
 
+`DROP XNODE` removes only the node registration; it does not delete the daemon credential record. Recreating a node does not update the credential. Use [ALTER XNODE SET](#modify-authorization) to change it.
+
 ## Task Management
 
 Tasks define the source, destination, and data parsing rules for data synchronization.
+
+Task and Agent names must be 1–64 bytes long, measured after decoding, not 64 Chinese characters. Empty or overlong names return an error instead of being truncated. This limit applies when creating, renaming, or managing resources by name. The behavior is documented in the [v3.4.4.2 behavior changes](../../17-release-history/01-notes/3.4.4.2.md#62-behavior-changes); check version-specific behavior separately for older distributions.
 
 ### Create Task
 
@@ -199,13 +316,17 @@ task_options:
   [ LABELS 'labels' ]
 ```
 
-Syntax note: All task_options can be used simultaneously, separated by spaces, order independent
+**Note**
+
+All task_options can be used simultaneously, separated by spaces, order independent.
+
+In distributions that support this capability, using `TO DATABASE 'dbname'` with `CREATE XNODE TASK` or `ALTER XNODE TASK` creates or reuses a default token for the task owner to connect to that target database. Altering a task still uses the original task owner's identity, not the operator's identity. This token does not replace the required target database permissions and is separate from the cluster-wide `xnoded` daemon credential managed through `CREATE XNODE` and `ALTER XNODE SET`. Token names beginning with `__xnode_` are reserved by the system and cannot be used for user-created tokens. See the [v3.4.4.2 release notes](../../17-release-history/01-notes/3.4.4.2.md) and their [Behavior changes](../../17-release-history/01-notes/3.4.4.2.md#62-behavior-changes) for the related capabilities and behavior. Do not infer support in older distributions.
 
 **Parameter Description**
 
 | Parameter    | Description                                        |
 | :----------- | :------------------------------------------------- |
-| **name**     | Task name                                          |
+| **name**     | Task name, 1–64 bytes                               |
 | **from_dns** | Source connection string (e.g., `mqtt://...`)      |
 | **dbname**   | Database name                                      |
 | **topic**    | Topic name                                         |
@@ -221,11 +342,10 @@ Syntax note: All task_options can be used simultaneously, separated by spaces, o
 **Example**
 
 ```sql
-taos> CREATE XNODE TASK "t4"
-        FROM 'kafka://localhost:9092?topics=abc&group=abcgroup'
-        TO 'taos+ws://localhost:6041/test'
-        WITH parser '{"model":{"name":"cc_abc","using":"cc","tags":["g"],"columns":["ts","b"]},"mutate":[{"map":{"ts":{"cast":"ts","as":"TIMESTAMP(ms)"},"b":{"cast":"a","as":"VARCHAR"},"g":{"value":"1","as":"INT"}}}]}';
-Create OK, 0 row(s) affected
+CREATE XNODE TASK "t4"
+  FROM 'kafka://localhost:9092?topics=abc&group=abcgroup'
+  TO 'taos+ws://localhost:6041/test'
+  WITH PARSER '{"model":{"name":"cc_abc","using":"cc","tags":["g"],"columns":["ts","b"]},"mutate":[{"map":{"ts":{"cast":"ts","as":"TIMESTAMP(ms)"},"b":{"cast":"a","as":"VARCHAR"},"g":{"value":"1","as":"INT"}}}]}';
 ```
 
 #### Active-Active Tasks
@@ -270,8 +390,8 @@ The following parameters apply only to `FROM`. You can set them when creating a 
 
 | Parameter | Description |
 | --- | --- |
-| `write_concurrency` | Write concurrency tuning |
-| `num.of.writers` | Write concurrency tuning |
+| `write_concurrency` | Write concurrency per consumer. Applies only in interlaced write mode or when concurrent polling (`enable.concurrent.polling`) is enabled and no transformation actions are configured. In all other cases, each consumer writes serially. If this parameter and its alias are unset, taosX uses `TMQ_WRITE_CONCURRENCY` or `1` if the variable is unset. The legacy value `0` is treated as `1` |
+| `num.of.writers` | Alias for `write_concurrency` |
 | `commit.chunk.size` | taosX position commit tuning |
 | `commit.interval.ms` | taosX position commit tuning; adjusts the commit interval |
 | `max.polling.timeout` | Consumption polling tuning |
@@ -340,13 +460,12 @@ SHOW XNODE TASKS WHERE parser != '{}' AND parser IS NOT NULL;
 **Example**
 
 ```sql
-SHOW XNODE TASKS;
+SHOW XNODE TASKS \G;
 ```
 
-Output result:
+Example output:
 
-```sql
-taos> SHOW XNODE TASKS \G;
+```text
 *************************** 1.row ***************************
          id: 3
        name: t4
@@ -361,7 +480,6 @@ taos> SHOW XNODE TASKS \G;
      labels: NULL
 create_time: 2026-01-13 07:56:18.076
 update_time: 2026-01-13 07:56:18.076
-Query OK, 2 row(s) in set
 ```
 
 ### Start Task
@@ -379,7 +497,7 @@ If xnoded finds an invalid DSN for an active-active task during startup or recon
 **Example**
 
 ```sql
-taos> START XNODE TASK 1;
+START XNODE TASK 1;
 ```
 
 ### Stop Task
@@ -395,7 +513,7 @@ STOP XNODE TASK id | 'name'
 **Example**
 
 ```sql
-taos> STOP XNODE TASK 1;
+STOP XNODE TASK 1;
 ```
 
 ### Modify Task
@@ -418,7 +536,9 @@ alter_options:
   [ LABELS 'labels' ]
 ```
 
-Syntax note: The meaning of task_options is the same as when creating a task
+**Note**
+
+The meaning of task_options is the same as when creating a task.
 
 **Active-Active Task Notes**
 
@@ -431,8 +551,7 @@ Task type is immutable after creation. When modifying an active-active task's DS
 **Example**
 
 ```sql
-taos> ALTER XNODE TASK 3 FROM 'pulsar://zgc...' TO 'testdb' WITH xnode_id 33 via 333 reason 'zgc_test';
-Query OK, 0 row(s) affected
+ALTER XNODE TASK 3 FROM 'pulsar://localhost:6650' TO 'testdb' WITH XNODE_ID 33 VIA 333 REASON 'zgc_test';
 ```
 
 ### Delete Task
@@ -468,8 +587,7 @@ The same active-active mapping cannot be recreated until cleanup completes. Recr
 **Example**
 
 ```sql
-taos> DROP XNODE TASK 3;
-Drop OK, 0 row(s) affected
+DROP XNODE TASK 3;
 ```
 
 ## Job Management
@@ -493,7 +611,12 @@ SHOW XNODE JOBS WHERE config != '{}' AND config IS NOT NULL;
 **Example**
 
 ```sql
-taos> SHOW XNODE JOBS \G;
+SHOW XNODE JOBS \G;
+```
+
+Example output:
+
+```text
 *************************** 1.row ***************************
        id: 1
   task_id: 3
@@ -504,8 +627,9 @@ taos> SHOW XNODE JOBS \G;
    reason: NULL
 create_time: 2025-12-14 02:52:31.281
 update_time: 2025-12-14 02:52:31.281
-Query OK, 1 row(s) in set
 ```
+
+`status` is the job's execution status and `reason` records the last failure, including a failed migration (see "Command Scope"). `update_time` is also refreshed when the task status changes, for example when taosX reconnects and restarts the job, so it does not mean the configuration changed.
 
 ### Manual Rebalance
 
@@ -515,13 +639,20 @@ Query OK, 1 row(s) in set
 REBALANCE XNODE JOB jid WITH XNODE_ID xnodeId;
 ```
 
-Syntax note: Manual rebalance currently only supports the xnode_id parameter, which must include xnode id information.
+**Note**
+
+Manual rebalance currently only supports the xnode_id parameter, which must include xnode id information.
+
+- The command changes where the job runs, not whether it runs. A running job is stopped on the source xnode and started on the target; a stopped job is only reassigned and is **not** started, so use `START XNODE TASK` or `START XNODE JOB` to run it.
+- The migration runs in the background, so a successful return only means the request was accepted. Watch `SHOW XNODE JOBS` for the job's xnode and status; a failure reason is written to its `reason` column. See "Confirming Command Results" in the appendix for the full procedure.
+- The target xnode must be `online` (not `drain`) with an available agent route. When it is not available the migration is skipped, the source job keeps running, and the failure is recorded in the xnoded log.
+- A job that is `queued` or `stopping` is in transition and is not migrated; retry later.
+- When the job cannot be started on the target, it stays on the source xnode with status `failed` and a persisted `reason`. Fix the cause, then re-run the command or `START` the job.
 
 **Example**
 
 ```sql
-taos> REBALANCE XNODE JOB 1 WITH xnode_id 1;
-Query OK, 0 row(s) affected
+REBALANCE XNODE JOB 1 WITH xnode_id 1;
 ```
 
 ### Automatic Rebalance
@@ -532,19 +663,24 @@ Query OK, 0 row(s) affected
 REBALANCE XNODE JOBS [ WHERE job_conditions ]
 ```
 
-Syntax note: WHERE job_conditions is optional, used to filter job data that meets the conditions. Functions are not supported, all fields that appear in the SHOW XNODE JOBS command are supported. Without a WHERE condition statement, it means all jobs will undergo automatic load balancing.
+**Note**
+
+WHERE job_conditions is optional, used to filter job data that meets the conditions. Functions are not supported, all fields that appear in the SHOW XNODE JOBS command are supported. Without a WHERE condition statement, it means all jobs will undergo automatic load balancing.
+
+Automatic rebalance does not guarantee to spread jobs evenly across nodes. Use `REBALANCE XNODE JOB ... WITH XNODE_ID` when a placement must be pinned.
+
+As with manual rebalance, the command changes placement only: running jobs are stopped and started on the new xnode, while stopped jobs are only reassigned. Failed migrations keep the job on its source xnode with status `failed` and a persisted `reason`.
+
+It also runs in the background. When the filter matches no job it returns error `0x8000802F` instead of succeeding silently.
 
 **Example**
 
 ```sql
-taos> REBALANCE XNODE JOBS WHERE id > 1;
-Query OK, 0 row(s) affected
+REBALANCE XNODE JOBS WHERE id > 1;
 
-taos> REBALANCE XNODE JOBS WHERE task_id = 1 AND (xnode_id = 3 OR xnode_id = 4);
-Query OK, 0 row(s) affected
+REBALANCE XNODE JOBS WHERE task_id = 1 AND (xnode_id = 3 OR xnode_id = 4);
 
-taos> REBALANCE XNODE JOBS;
-Query OK, 0 row(s) affected
+REBALANCE XNODE JOBS;
 ```
 
 ## Agent Management
@@ -564,18 +700,16 @@ agent_options:
 
 **Parameters**
 
-- **name**: Name of the Agent node
+- **name**: Name of the Agent node, 1–64 bytes
 - **status**: Specifies the initial status using the `WITH`clause
 
 **Example**
 
 ```sql
-taos> CREATE xnode agent 'a1';
-Create OK, 0 row(s) affected
+CREATE XNODE AGENT 'a1';
 
-taos> CREATE xnode agent 'a2'
-        WITH status 'running';
-Create OK, 0 row(s) affected
+CREATE XNODE AGENT 'a2'
+  WITH STATUS 'running';
 ```
 
 ### Query Agent
@@ -589,7 +723,12 @@ SHOW XNODE AGENTS [WHERE condition]
 **Example**
 
 ```sql
-taos> SHOW xnode agents \G;
+SHOW XNODE AGENTS \G;
+```
+
+Example output:
+
+```text
 *************************** 1.row ***************************
          id: 1
        name: a1
@@ -615,17 +754,15 @@ alter_options {
 **Parameters**
 
 - **agent_id** / **name**: ID or name of the Agent node
-- **name**: New name for the Agent node (in `WITH`)
+- **name**: New name for the Agent node (in `WITH`), 1–64 bytes
 - **status**: New status using the `WITH` clause
 
 **Example**
 
 ```sql
-taos> ALTER xnode agent 1 WITH name 'test1';
-Query OK, 0 row(s) affected
+ALTER xnode agent 1 WITH name 'test1';
 
-taos> ALTER xnode agent 'a2' WITH name 'test2' status 'online';
-Query OK, 0 row(s) affected
+ALTER xnode agent 'a2' WITH name 'test2' status 'online';
 ```
 
 ### Delete Agent
@@ -643,6 +780,54 @@ DROP XNODE AGENT {agent_id | 'name'}
 **Example**
 
 ```sql
-taos> DROP xnode agent 1;
-Drop OK, 0 row(s) affected
+DROP xnode agent 1;
 ```
+
+## Appendix
+
+### Command Reference
+
+| Command | Applies to | Effect on running state | Notes |
+| --- | --- | --- | --- |
+| `CREATE XNODE` | Xnode node | None | Registers taosX; needs `host:port` |
+| `ALTER XNODE SET USER/TOKEN` | Xnode node (ingestion daemon) | None; taosX keeps running its tasks | Restarts the ingestion daemon |
+| `RESTART XNODE` | Xnode node (ingestion daemon) | None | Does not clear `drain` |
+| `SHOW XNODES` | Xnode node | None | Shows the current node status (connection or drain) |
+| `DRAIN XNODE` | Jobs on that node | Stops all; running jobs restart on a target, stopped or completed jobs only change their node | The node enters `drain` |
+| `UNDRAIN XNODE` | Xnode node | None | Requires no job left on the node |
+| `DROP XNODE` | Xnode node | Drains first |  |
+| `CREATE XNODE TASK` | Task | Creates, plans the jobs and starts them | Relational target check completes before returning |
+| `START XNODE TASK` | Task | The task starts running (`desired_state=running`) | The target node must be `online` |
+| `STOP XNODE TASK` | Task | The task stops (`desired_state=stopped`) |  |
+| `ALTER XNODE TASK` | Task / job configuration | Can change `desired_state` and `xnode_id` |  |
+| `DROP XNODE TASK` | Task | Stops and cleans up (including subscription resources) | A failed cleanup stays in `delete_failed` |
+| `REBALANCE XNODE JOB ... WITH XNODE_ID` | One job | Running: stop and start on the target; stopped or failed: node only | The target must be `online` and not `drain` |
+| `REBALANCE XNODE JOBS [WHERE ...]` | Jobs in bulk | Same as above | An empty selection returns error `0x8000802F` |
+| `SHOW XNODE JOBS` | Job | None | Shows the execution status and the last failure reason |
+
+### Confirming Command Results
+
+For commands that run in the background, a successful return only means the request was accepted; `DROP XNODE` runs synchronously but may be slow when the node still has many jobs. The SQL below confirms the actual result. For unlisted commands (`CREATE XNODE`, `SHOW`, `UNDRAIN XNODE`, and so on) a successful return means the command is complete.
+
+| Command | SQL to confirm the result | Completion |
+| --- | --- | --- |
+| `DRAIN XNODE n` | `SHOW XNODES WHERE id = n`; `SHOW XNODE JOBS WHERE xnode_id = n` | The node is `drain` and the job query returns 0 rows |
+| `REBALANCE XNODE JOB j WITH XNODE_ID n` | `SHOW XNODE JOBS WHERE id = j` | `xnode_id = n` and `status` is stable; check `reason` on failure |
+| `REBALANCE XNODE JOBS [WHERE ...]` | `SHOW XNODE JOBS WHERE xnode_id = <source xnode>` | Check every row's `xnode_id` and `status` |
+| `CREATE XNODE TASK` | `SHOW XNODE TASKS WHERE name = 'task-name'`; `SHOW XNODE JOBS WHERE task_id = <id>` | The task exists and its jobs reach `running` |
+| `START XNODE TASK t` | `SHOW XNODE TASKS WHERE id = t` | `status` moves from `queued` to `running`; check `reason` on failure |
+| `STOP XNODE TASK t` | `SHOW XNODE TASKS WHERE id = t` | `status = stopped` |
+| `DROP XNODE TASK t` | `SHOW XNODE TASKS WHERE id = t` | The row disappears; when it is `delete_failed`, fix the cause from `reason` and run it again |
+| `DROP XNODE n` | `SHOW XNODES WHERE id = n` | The row disappears |
+| `RESTART XNODE` / `ALTER XNODE SET` | `SHOW XNODES` | The node is `online` again |
+
+### Common Operations
+
+| Scenario | Command |
+| --- | --- |
+| Start or resume writing data | `START XNODE TASK` |
+| Pause a task | `STOP XNODE TASK` |
+| Move a job to another node without starting it | `REBALANCE XNODE JOB ... WITH XNODE_ID` |
+| Take a node offline for maintenance | `DRAIN XNODE`, confirm the node has no job left, then `UNDRAIN XNODE` (or `DROP XNODE`) |
+| Change the taosX username/password or token | `ALTER XNODE SET USER ... PASS ...` or `ALTER XNODE SET TOKEN ...` |
+| Restart the ingestion daemon (taosX keeps running its tasks) | `RESTART XNODE` |

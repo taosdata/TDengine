@@ -24,6 +24,7 @@ import os
 import traceback
 import random
 from taos.error import SchemalessError
+from taos.schemaless import SmlPrecision
 import time
 import threading
 import json
@@ -440,7 +441,7 @@ class TestOpentsdbJsonTaoscInsert:
     def resCmp(self, input_json, stb_name, query_sql="select * from", condition="", ts=None, id=True, none_check_tag=None, none_type_check=None):
         expect_list = self.inputHandle(input_json)
         print("----", json.dumps(input_json))
-        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
         print("!!!!!----", json.dumps(input_json))
         query_sql = f"{query_sql} {stb_name} {condition}"
         res_row_list, res_field_list_without_ts, res_type_list = self.resHandle(query_sql, True)
@@ -484,7 +485,7 @@ class TestOpentsdbJsonTaoscInsert:
                                 self.genFullTypeJson(col_value=self.genTsColValue(value=t_type, t_type="bool"))[0]]
             for input_json in input_json_list:
                 try:
-                    self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+                    self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
                     raise Exception("should not reach here")
                 except SchemalessError as err:
                     tdSql.checkNotEqual(err.errno, 0)
@@ -537,7 +538,7 @@ class TestOpentsdbJsonTaoscInsert:
                 else:
                     input_json = self.genFullTypeJson(ts_value=self.genTsColValue(value=int(ts), t_type=""))[0]
                     try:
-                        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+                        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
                         raise Exception("should not reach here")
                     except SchemalessError as err:
                         tdSql.checkNotEqual(err.errno, 0)
@@ -548,7 +549,7 @@ class TestOpentsdbJsonTaoscInsert:
         tdSql.execute("use test_ts")
         input_json = [{"metric": "test_ms", "timestamp": {"value": 1626006833640, "type": "ms"}, "value": True, "tags": {"t0": True}},
                     {"metric": "test_ms", "timestamp": {"value": 1626006833641, "type": "ms"}, "value": False, "tags": {"t0": True}}]
-        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
         res = tdSql.query('select * from test_ms', True)
         tdSql.checkEqual(str(res[0][0]), "2021-07-11 20:33:53.640000")
         tdSql.checkEqual(str(res[1][0]), "2021-07-11 20:33:53.641000")
@@ -558,7 +559,7 @@ class TestOpentsdbJsonTaoscInsert:
         tdSql.execute("use test_ts")
         input_json = [{"metric": "test_us", "timestamp": {"value": 1626006833639000, "type": "us"}, "value": True, "tags": {"t0": True}},
                     {"metric": "test_us", "timestamp": {"value": 1626006833639001, "type": "us"}, "value": False, "tags": {"t0": True}}]
-        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
         res = tdSql.query('select * from test_us', True)
         tdSql.checkEqual(str(res[0][0]), "2021-07-11 20:33:53.639000")
         tdSql.checkEqual(str(res[1][0]), "2021-07-11 20:33:53.639001")
@@ -568,7 +569,7 @@ class TestOpentsdbJsonTaoscInsert:
         tdSql.execute("use test_ts")
         input_json = [{"metric": "test_ns", "timestamp": {"value": 1626006833639000000, "type": "ns"}, "value": True, "tags": {"t0": True}},
                     {"metric": "test_ns", "timestamp": {"value": 1626006833639000001, "type": "ns"}, "value": False, "tags": {"t0": True}}]
-        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
         res = tdSql.query('select * from test_ns', True)
         tdSql.checkEqual(str(res[0][0]), "1626006833639000000")
         tdSql.checkEqual(str(res[1][0]), "1626006833639000001")
@@ -620,11 +621,11 @@ class TestOpentsdbJsonTaoscInsert:
         tdLog.info(f'{sys._getframe().f_code.co_name}() function is running')
         for input_json in [self.genLongJson(128, value_type)[0]]:
             tdCom.cleanTb(dbname="test")
-            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
         for input_json in [self.genLongJson(129, value_type)[0]]:
             tdCom.cleanTb(dbname="test")
             try:
-                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
             except SchemalessError as err:
                 tdSql.checkNotEqual(err.errno, 0)
 
@@ -639,7 +640,7 @@ class TestOpentsdbJsonTaoscInsert:
         for i in rstr:
             input_json = self.genFullTypeJson(tb_name=f'aa{i}bb', value_type=value_type)[0]
             try:
-                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
             except SchemalessError as err:
                 tdSql.checkNotEqual(err.errno, 0)
 
@@ -651,7 +652,7 @@ class TestOpentsdbJsonTaoscInsert:
         tdCom.cleanTb(dbname="test")
         input_json = self.genFullTypeJson(tb_name="1aaabbb", value_type=value_type)[0]
         try:
-            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
         except SchemalessError as err:
             tdSql.checkNotEqual(err.errno, 0)
 
@@ -663,7 +664,7 @@ class TestOpentsdbJsonTaoscInsert:
         tdCom.cleanTb(dbname="test")
         input_json = self.genFullTypeJson(ts_value=self.genTsColValue(value="now", t_type="ns", value_type=value_type))[0]
         try:
-            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
         except SchemalessError as err:
             tdSql.checkNotEqual(err.errno, 0)
 
@@ -675,7 +676,7 @@ class TestOpentsdbJsonTaoscInsert:
         tdCom.cleanTb(dbname="test")
         input_json = self.genFullTypeJson(ts_value=self.genTsColValue(value="2021-07-21\ 19:01:46.920", t_type="ns", value_type=value_type))[0]
         try:
-            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
         except SchemalessError as err:
                 tdSql.checkNotEqual(err.errno, 0)
 
@@ -687,7 +688,7 @@ class TestOpentsdbJsonTaoscInsert:
         tdCom.cleanTb(dbname="test")
         input_json = self.genFullTypeJson(ts_value=self.genTsColValue(value="16260068336390us19", t_type="us", value_type=value_type))[0]
         try:
-            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
         except SchemalessError as err:
             tdSql.checkNotEqual(err.errno, 0)
 
@@ -709,7 +710,7 @@ class TestOpentsdbJsonTaoscInsert:
         tdSql.checkRows(1)
         for input_json in [self.genFullTypeJson(stb_name=tdCom.getLongName(len=193, mode="letters"), tb_name=tdCom.getLongName(len=5, mode="letters"), value_type=value_type)[0]]:
             try:
-                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
                 raise Exception("should not reach here")
             except SchemalessError as err:
                 tdSql.checkNotEqual(err.errno, 0)
@@ -732,7 +733,7 @@ class TestOpentsdbJsonTaoscInsert:
         self.resCmp(input_json, stb_name)
         input_json = {'metric': stb_name, 'timestamp': {'value': 1626006833639000001, 'type': 'ns'}, 'value': "bcdaaaa", 'tags': {tdCom.getLongName(65, "letters"): {'value': False, 'type': 'bool'}}}
         try:
-            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
             raise Exception("should not reach here")
         except SchemalessError as err:
             tdSql.checkNotEqual(err.errno, 0)
@@ -750,7 +751,7 @@ class TestOpentsdbJsonTaoscInsert:
         for t1 in [-128, 128]:
             input_json = self.genFullTypeJson(tag_value=self.genTagValue(t1_value=t1))[0]
             try:
-                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
                 raise Exception("should not reach here")
             except SchemalessError as err:
                 tdSql.checkNotEqual(err.errno, 0)
@@ -762,7 +763,7 @@ class TestOpentsdbJsonTaoscInsert:
         for t2 in [-32768, 32768]:
             input_json = self.genFullTypeJson(tag_value=self.genTagValue(t2_value=t2))[0]
             try:
-                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
                 raise Exception("should not reach here")
             except SchemalessError as err:
                 tdSql.checkNotEqual(err.errno, 0)
@@ -774,7 +775,7 @@ class TestOpentsdbJsonTaoscInsert:
         for t3 in [-2147483648, 2147483648]:
             input_json = self.genFullTypeJson(tag_value=self.genTagValue(t3_value=t3))[0]
             try:
-                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
                 raise Exception("should not reach here")
             except SchemalessError as err:
                 tdSql.checkNotEqual(err.errno, 0)
@@ -787,7 +788,7 @@ class TestOpentsdbJsonTaoscInsert:
         for t4 in [-9223372036854775808, 9223372036854775808]:
             input_json = self.genFullTypeJson(tag_value=self.genTagValue(t4_value=t4))[0]
             try:
-                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
                 raise Exception("should not reach here")
             except SchemalessError as err:
                 tdSql.checkNotEqual(err.errno, 0)
@@ -800,7 +801,7 @@ class TestOpentsdbJsonTaoscInsert:
         for t5 in [-3.4028234664*(10**38), 3.4028234664*(10**38)]:
             input_json = self.genFullTypeJson(tag_value=self.genTagValue(t5_value=t5))[0]
             try:
-                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
                 raise Exception("should not reach here")
             except SchemalessError as err:
                 tdSql.checkNotEqual(err.errno, 0)
@@ -812,7 +813,7 @@ class TestOpentsdbJsonTaoscInsert:
         for t6 in [float(-1.797693134862316*(10**308)), -1.797693134862316*(10**308)]:
             input_json = self.genFullTypeJson(tag_value=self.genTagValue(t6_value=t6, value_type=value_type))[0]
             try:
-                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
                 raise Exception("should not reach here")
             except SchemalessError as err:
                 tdSql.checkNotEqual(err.errno, 0)
@@ -821,10 +822,10 @@ class TestOpentsdbJsonTaoscInsert:
             # binary
             stb_name = tdCom.getLongName(7, "letters")
             input_json = {"metric": stb_name, "timestamp": {'value': 1626006833639000000, 'type': 'ns'}, "value": {'value': True, 'type': 'bool'}, "tags": {"t0": {'value': True, 'type': 'bool'}, "t1":{'value': tdCom.getLongName(16374, "letters"), 'type': 'binary'}}}
-            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
             input_json = {"metric": stb_name, "timestamp": {'value': 1626006833639000000, 'type': 'ns'}, "value": {'value': True, 'type': 'bool'}, "tags": {"t0": {'value': True, 'type': 'bool'}, "t1":{'value': tdCom.getLongName(16375, "letters"), 'type': 'binary'}}}
             try:
-                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
                 raise Exception("should not reach here")
             except SchemalessError as err:
                 tdSql.checkNotEqual(err.errno, 0)
@@ -833,11 +834,11 @@ class TestOpentsdbJsonTaoscInsert:
             # # * legal nchar could not be larger than 16374/4
             stb_name = tdCom.getLongName(7, "letters")
             input_json = {"metric": stb_name, "timestamp": {'value': 1626006833639000000, 'type': 'ns'}, "value": {'value': True, 'type': 'bool'}, "tags": {"t0": {'value': True, 'type': 'bool'}, "t1":{'value': tdCom.getLongName(4093, "letters"), 'type': 'nchar'}}}
-            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
 
             input_json = {"metric": stb_name, "timestamp": {'value': 1626006833639000000, 'type': 'ns'}, "value": {'value': True, 'type': 'bool'}, "tags": {"t0": {'value': True, 'type': 'bool'}, "t1":{'value': tdCom.getLongName(4094, "letters"), 'type': 'nchar'}}}
             try:
-                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
                 raise Exception("should not reach here")
             except SchemalessError as err:
                 tdSql.checkNotEqual(err.errno, 0)
@@ -847,13 +848,13 @@ class TestOpentsdbJsonTaoscInsert:
                 input_json = {"metric": stb_name, "timestamp": 1626006834, "value": True, "tags": {"t0": {'value': True, 'type': 'bool'}, "t1": tdCom.getLongName(16374, "letters")}}
             elif tdSql.getVariable("defaultJSONStrType")[0].lower() == "nchar":
                 input_json = {"metric": stb_name, "timestamp": 1626006834, "value": True, "tags": {"t0": {'value': True, 'type': 'bool'}, "t1": tdCom.getLongName(4093, "letters")}}
-            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
             if tdSql.getVariable("defaultJSONStrType")[0].lower() == "binary":
                 input_json = {"metric": stb_name, "timestamp": 1626006834, "value": True, "tags": {"t0": {'value': True, 'type': 'bool'}, "t1": tdCom.getLongName(16375, "letters")}}
             elif tdSql.getVariable("defaultJSONStrType")[0].lower() == "nchar":
                 input_json = {"metric": stb_name, "timestamp": 1626006834, "value": True, "tags": {"t0": {'value': True, 'type': 'bool'}, "t1": tdCom.getLongName(4094, "letters")}}
             try:
-                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
                 raise Exception("should not reach here")
             except SchemalessError as err:
                 tdSql.checkNotEqual(err.errno, 0)
@@ -872,7 +873,7 @@ class TestOpentsdbJsonTaoscInsert:
         for value in [-129, 128]:
             input_json = self.genFullTypeJson(col_value=self.genTsColValue(value=value, t_type="tinyint"))[0]
             try:
-                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
                 raise Exception("should not reach here")
             except SchemalessError as err:
                 tdSql.checkNotEqual(err.errno, 0)
@@ -885,7 +886,7 @@ class TestOpentsdbJsonTaoscInsert:
         for value in [-32769, 32768]:
             input_json = self.genFullTypeJson(col_value=self.genTsColValue(value=value, t_type="smallint"))[0]
             try:
-                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
                 raise Exception("should not reach here")
             except SchemalessError as err:
                 tdSql.checkNotEqual(err.errno, 0)
@@ -899,7 +900,7 @@ class TestOpentsdbJsonTaoscInsert:
         for value in [-2147483649, 2147483648]:
             input_json = self.genFullTypeJson(col_value=self.genTsColValue(value=value, t_type="int"))[0]
             try:
-                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
                 raise Exception("should not reach here")
             except SchemalessError as err:
                 tdSql.checkNotEqual(err.errno, 0)
@@ -931,7 +932,7 @@ class TestOpentsdbJsonTaoscInsert:
         for value in [-3.4028234664*(10**38), 3.4028234664*(10**38)]:
             input_json = self.genFullTypeJson(col_value=self.genTsColValue(value=value, t_type="float"))[0]
             try:
-                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
                 raise Exception("should not reach here")
             except SchemalessError as err:
                 tdSql.checkNotEqual(err.errno, 0)
@@ -946,7 +947,7 @@ class TestOpentsdbJsonTaoscInsert:
         for value in [-1.797693134862316*(10**308), -1.797693134862316*(10**308)]:
             input_json = self.genFullTypeJson(col_value=self.genTsColValue(value=value, t_type="double", value_type=value_type))[0]
             try:
-                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
                 # raise Exception("should not reach here")
             except SchemalessError as err:
                 tdSql.checkNotEqual(err.errno, 0)
@@ -1011,9 +1012,9 @@ class TestOpentsdbJsonTaoscInsert:
         for i in ["TrUe", "tRue", "trUe", "truE", "FalsE", "fAlse", "faLse", "falSe", "falsE"]:
             try:
                 input_json1 = self.genFullTypeJson(tag_value=self.genTagValue(t0_value=i))[0]
-                self._conn.schemaless_insert([json.dumps(input_json1)], 2, None)
+                self._conn.schemaless_insert([json.dumps(input_json1)], 2, SmlPrecision.NOT_CONFIGURED)
                 input_json2 = self.genFullTypeJson(col_value=self.genTsColValue(value=i, t_type="bool"))[0]
-                self._conn.schemaless_insert([json.dumps(input_json2)], 2, None)
+                self._conn.schemaless_insert([json.dumps(input_json2)], 2, SmlPrecision.NOT_CONFIGURED)
             except SchemalessError as err:
                 tdSql.checkNotEqual(err.errno, 0)
 
@@ -1027,7 +1028,7 @@ class TestOpentsdbJsonTaoscInsert:
                 self.genFullTypeJson(tag_value=self.genTagValue(t6_value="11.1s45"))[0],
             ]:
             try:
-                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
             except SchemalessError as err:
                 tdSql.checkNotEqual(err.errno, 0)
 
@@ -1038,7 +1039,7 @@ class TestOpentsdbJsonTaoscInsert:
         input_sql4 = self.genFullTypeJson(tag_value=self.genTagValue(t8_value="abc aaa", value_type=value_type))[0]
         for input_json in [input_sql1, input_sql2, input_sql3, input_sql4]:
             try:
-                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
             except SchemalessError as err:
                 tdSql.checkNotEqual(err.errno, 0)
 
@@ -1047,8 +1048,8 @@ class TestOpentsdbJsonTaoscInsert:
         for symbol in list('~!@#$¥%^&*()-+={}|[]、「」:;'):
             input_json1 = self.genFullTypeJson(col_value=self.genTsColValue(value=f"abc{symbol}aaa", t_type="binary", value_type=value_type))[0]
             input_json2 = self.genFullTypeJson(tag_value=self.genTagValue(t8_value=f"abc{symbol}aaa", value_type=value_type))[0]
-            self._conn.schemaless_insert([json.dumps(input_json1)], TDSmlProtocolType.JSON.value, None)
-            self._conn.schemaless_insert([json.dumps(input_json2)], TDSmlProtocolType.JSON.value, None)
+            self._conn.schemaless_insert([json.dumps(input_json1)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
+            self._conn.schemaless_insert([json.dumps(input_json2)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
 
     def duplicateIdTagColInsertCheckCase(self, value_type="obj"):
         """
@@ -1059,14 +1060,14 @@ class TestOpentsdbJsonTaoscInsert:
         input_json = self.genFullTypeJson(id_double_tag=True, value_type=value_type)[0]
         print(input_json)
         try:
-            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
             raise Exception("should not reach here")
         except SchemalessError as err:
             tdSql.checkNotEqual(err.errno, 0)
 
         input_json = self.genFullTypeJson(tag_value=self.genTagValue(t5_value=11.12345027923584, t6_type="float", t6_value=22.12345027923584, value_type=value_type))[0]
         try:
-            self._conn.schemaless_insert([json.dumps(input_json).replace("t6", "t5")], 2, None)
+            self._conn.schemaless_insert([json.dumps(input_json).replace("t6", "t5")], 2, SmlPrecision.NOT_CONFIGURED)
             raise Exception("should not reach here")
         except SchemalessError as err:
             tdSql.checkNotEqual(err.errno, 0)
@@ -1093,7 +1094,7 @@ class TestOpentsdbJsonTaoscInsert:
         tdCom.cleanTb(dbname="test")
         input_json, stb_name = self.genFullTypeJson(value_type=value_type)
         self.resCmp(input_json, stb_name)
-        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
         self.resCmp(input_json, stb_name)
 
     def tagColBinaryNcharLengthCheckCase(self, value_type="obj"):
@@ -1102,11 +1103,11 @@ class TestOpentsdbJsonTaoscInsert:
         """
         tdCom.cleanTb(dbname="test")
         input_json, stb_name = self.genFullTypeJson(value_type=value_type)
-        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
         self.resCmp(input_json, stb_name)
         tb_name = tdCom.getLongName(5, "letters")
         input_json, stb_name = self.genFullTypeJson(stb_name=stb_name, tb_name=tb_name, tag_value=self.genTagValue(t7_value="binaryTagValuebinaryTagValue", t8_value="ncharTagValuencharTagValue", value_type=value_type))
-        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
         self.resCmp(input_json, stb_name, condition=f'where tbname like "{tb_name}"')
 
     def lengthIcreaseCrashCheckCase(self):
@@ -1117,12 +1118,12 @@ class TestOpentsdbJsonTaoscInsert:
         tdCom.cleanTb(dbname="test")
         stb_name = "test_crash"
         input_json = self.genFullTypeJson(stb_name=stb_name)[0]
-        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
         os.system('python3 query/schemalessQueryCrash.py &')
         time.sleep(2)
         tb_name = tdCom.getLongName(5, "letters")
         input_json, stb_name = self.genFullTypeJson(stb_name=stb_name, tb_name=tb_name, tag_value=self.genTagValue(t7_value="binaryTagValuebinaryTagValue", t8_value="ncharTagValuencharTagValue"))
-        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
         time.sleep(3)
         tdSql.query(f"select * from {stb_name}")
         tdSql.checkRows(2)
@@ -1151,7 +1152,7 @@ class TestOpentsdbJsonTaoscInsert:
                 tdSql.checkData(0, 11, None)
                 tdSql.checkData(0, 12, None)
             else:
-                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+                self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
                 tdSql.query(f'select * from {stb_name} where tbname like "{tb_name}"')
                 tdSql.checkData(0, 1, True)
                 tdSql.checkData(0, 11, None)
@@ -1191,7 +1192,7 @@ class TestOpentsdbJsonTaoscInsert:
         tdSql.checkRows(1)
         tdSql.checkEqual(tb_name1, tb_name2)
         input_json, stb_name = self.genFullTypeJson(stb_name=stb_name, col_value=self.genTsColValue(value=True, t_type="bool", value_type=value_type), tag_value=self.genTagValue(t0_value=True, value_type=value_type), id_noexist_tag=True, t_add_tag=True)
-        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
         tb_name3 = self.getNoIdTbName(stb_name)
         tdSql.query(f"select * from {stb_name}")
         tdSql.checkRows(2)
@@ -1210,7 +1211,7 @@ class TestOpentsdbJsonTaoscInsert:
         tag_value["id"] = tb_name
         col_value=self.genTsColValue(value=True, t_type="bool", value_type=value_type)
         input_json = {"metric": stb_name, "timestamp": {"value": 1626006833639000000, "type": "ns"}, "value": col_value, "tags": tag_value}
-        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
 
         # * every binary and nchar must be length+2, so here is two tag, max length could not larger than 16384-2*2
         if value_type == "obj":
@@ -1224,7 +1225,7 @@ class TestOpentsdbJsonTaoscInsert:
                 tag_value["t1"] = tdCom.getLongName(4093, "letters")
                 tag_value["t2"] = tdCom.getLongName(1, "letters")
         tag_value.pop('id')
-        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
 
         tdSql.query(f"select * from {stb_name}")
         tdSql.checkRows(2)
@@ -1236,7 +1237,7 @@ class TestOpentsdbJsonTaoscInsert:
             elif tdSql.getVariable("defaultJSONStrType")[0].lower() == "nchar":
                 tag_value["t2"] = tdCom.getLongName(2, "letters")
         try:
-            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
             raise Exception("should not reach here")
         except SchemalessError as err:
             tdSql.checkNotEqual(err.errno, 0)
@@ -1256,7 +1257,7 @@ class TestOpentsdbJsonTaoscInsert:
         tag_value["id"] = tb_name
         col_value= True
         input_json = {"metric": stb_name, "timestamp": {"value": 1626006833639000000, "type": "ns"}, "value": col_value, "tags": tag_value}
-        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
 
         # * legal nchar could not be larger than 16374/4
         if value_type == "obj":
@@ -1270,7 +1271,7 @@ class TestOpentsdbJsonTaoscInsert:
                 tag_value["t1"] = tdCom.getLongName(4093, "letters")
                 tag_value["t2"] = tdCom.getLongName(1, "letters")
         tag_value.pop('id')
-        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
         tdSql.query(f"select * from {stb_name}")
         tdSql.checkRows(2)
         if value_type == "obj":
@@ -1281,7 +1282,7 @@ class TestOpentsdbJsonTaoscInsert:
             elif tdSql.getVariable("defaultJSONStrType")[0].lower() == "nchar":
                 tag_value["t2"] = tdCom.getLongName(2, "letters")
         try:
-            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
             raise Exception("should not reach here")
         except SchemalessError as err:
             tdSql.checkNotEqual(err.errno, 0)
@@ -1315,7 +1316,7 @@ class TestOpentsdbJsonTaoscInsert:
                         {"metric": "stb_name", "timestamp": {"value": 1626056812843316532, "type": "ns"}, "value": {"value": 7, "type": "double"}, "tags": {"t2": {"value": 5, "type": "double"}, "t3": {"value": "ste2", "type": "nchar"}}},
                         {"metric": "st123456", "timestamp": {"value": 1626006933640000000, "type": "ns"}, "value": {"value": 8, "type": "double"}, "tags": {"t1": {"value": 4, "type": "double"}, "t3": {"value": "t4", "type": "binary"}, "t2": {"value": 5, "type": "double"}, "t4": {"value": 5, "type": "double"}}},
                         {"metric": "st123456", "timestamp": {"value": 1626006933641000000, "type": "ns"}, "value": {"value": 9, "type": "double"}, "tags": {"t1": 4, "t3": {"value": "t4", "type": "binary"}, "t2": {"value": 5, "type": "double"}, "t4": {"value": 5, "type": "double"}}}]
-        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
         tdSql.query('show stables')
         tdSql.checkRows(3)
         tdSql.query('show tables')
@@ -1335,7 +1336,7 @@ class TestOpentsdbJsonTaoscInsert:
         for i in range(count):
             input_json = self.genFullTypeJson(stb_name=stb_name, col_value=self.genTsColValue(value=tdCom.getLongName(8, "letters"), t_type="binary", value_type=value_type), tag_value=self.genTagValue(t7_value=tdCom.getLongName(8, "letters"), value_type=value_type), id_noexist_tag=True)[0]
             sql_list.append(input_json)
-        self._conn.schemaless_insert([json.dumps(sql_list)], TDSmlProtocolType.JSON.value, None)
+        self._conn.schemaless_insert([json.dumps(sql_list)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
         tdSql.query('show tables')
         tdSql.checkRows(count)
 
@@ -1348,7 +1349,7 @@ class TestOpentsdbJsonTaoscInsert:
         input_json = [{"metric": "st123456", "timestamp": {"value": 1626006833639000000, "type": "ns"}, "value": {"value": "tt", "type": "bool"}, "tags": {"t1": {"value": 3, "type": "bigint"}, "t2": {"value": 4, "type": "double"}, "t3": {"value": "t3", "type": "binary"}}},
                     {"metric": "st123456", "timestamp": {"value": 1626006933641000000, "type": "ns"}, "value": {"value": 9, "type": "bigint"}, "tags": {"t1": {"value": 4, "type": "bigint"}, "t3": {"value": "t4", "type": "binary"}, "t2": {"value": 5, "type": "double"}, "t4": {"value": 5, "type": "double"}}}]
         try:
-            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
             raise Exception("should not reach here")
         except SchemalessError as err:
             tdSql.checkNotEqual(err.errno, 0)
@@ -1361,7 +1362,7 @@ class TestOpentsdbJsonTaoscInsert:
         tdCom.cleanTb(dbname="test")
         input_json = self.genFullTypeJson(c_multi_tag=True, value_type=value_type)[0]
         try:
-            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
             raise Exception("should not reach here")
         except SchemalessError as err:
             tdSql.checkNotEqual(err.errno, 0)
@@ -1374,7 +1375,7 @@ class TestOpentsdbJsonTaoscInsert:
         tdCom.cleanTb(dbname="test")
         input_json = self.genFullTypeJson(c_blank_tag=True, value_type=value_type)[0]
         try:
-            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
             raise Exception("should not reach here")
         except SchemalessError as err:
             tdSql.checkNotEqual(err.errno, 0)
@@ -1387,7 +1388,7 @@ class TestOpentsdbJsonTaoscInsert:
         tdCom.cleanTb(dbname="test")
         input_json = self.genFullTypeJson(t_blank_tag=True, value_type=value_type)[0]
         try:
-            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
             raise Exception("should not reach here")
         except SchemalessError as err:
             tdSql.checkNotEqual(err.errno, 0)
@@ -1409,7 +1410,7 @@ class TestOpentsdbJsonTaoscInsert:
         tdCom.cleanTb(dbname="test")
         input_json = self.genFullTypeJson(multi_field_tag=True, value_type=value_type)[0]
         try:
-            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
             raise Exception("should not reach here")
         except SchemalessError as err:
             tdSql.checkNotEqual(err.errno, 0)
@@ -1437,7 +1438,7 @@ class TestOpentsdbJsonTaoscInsert:
         tdLog.info(f'{sys._getframe().f_code.co_name}() function is running')
         tdCom.cleanTb(dbname="test")
         input_json = {'metric': 'rFa$sta', 'timestamp': {'value': 1626006834, 'type': 's'}, 'value': {'value': True, 'type': 'bool'}, 'tags': {'Tt!0': {'value': False, 'type': 'bool'}, 'tT@1': {'value': 127, 'type': 'tinyint'}, 't@2': {'value': 32767, 'type': 'smallint'}, 't$3': {'value': 2147483647, 'type': 'int'}, 't%4': {'value': 9223372036854775807, 'type': 'bigint'}, 't^5': {'value': 11.12345027923584, 'type': 'float'}, 't&6': {'value': 22.123456789, 'type': 'double'}, 't*7': {'value': 'binaryTagValue', 'type': 'binary'}, 't!@#$%^&*()_+[];:<>?,9': {'value': 'ncharTagValue', 'type': 'nchar'}, 'id': 'rFas$ta_1'}}
-        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
         query_sql = 'select * from `rFa$sta`'
         query_res = tdSql.query(query_sql, True)
         tdSql.checkEqual(query_res, [(datetime.datetime(2021, 7, 11, 20, 33, 54), True, False, 127, 32767, 2147483647, 9223372036854775807, 11.12345027923584, 22.123456789, 'binaryTagValue', 'ncharTagValue', 'rFas$ta_1')])
@@ -1452,7 +1453,7 @@ class TestOpentsdbJsonTaoscInsert:
         tdLog.info(f'{sys._getframe().f_code.co_name}() function is running')
         tdCom.cleanTb(dbname="test")
         input_json = self.genFullTypeJson(point_trans_tag=True, value_type=value_type)[0]
-        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+        self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
         tdSql.execute("drop table `.point.trans.test`")
 
     def genSqlList(self, count=5, stb_name="", tb_name="", value_type="obj"):
@@ -1720,7 +1721,7 @@ class TestOpentsdbJsonTaoscInsert:
     def test(self):
         try:
             input_json = f'test_nchar 0 L"涛思数据" t0=f,t1=L"涛思数据",t2=32767i16,t3=2147483647i32,t4=9223372036854775807i64,t5=11.12345f32,t6=22.123456789f64'
-            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, None)
+            self._conn.schemaless_insert([json.dumps(input_json)], TDSmlProtocolType.JSON.value, SmlPrecision.NOT_CONFIGURED)
             # input_json, stb_name = self.genFullTypeJson()
             # self.resCmp(input_json, stb_name)
         except SchemalessError as err:
@@ -1798,6 +1799,7 @@ class TestOpentsdbJsonTaoscInsert:
         Since: v3.0.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:

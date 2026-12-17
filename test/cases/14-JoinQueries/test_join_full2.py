@@ -2304,6 +2304,31 @@ class TestJoin:
                     }
                 },
                 {
+                    "id": "las_c1_2_non_primary_ts",
+                    "desc": "left asof join on non-primary timestamp columns",
+                    "is_ci": True,
+                    "exception": False,
+                    "sql": [
+                        "select t1.ts, t2.ts from db1_st1 t1 "
+                        "left asof join db1_st2 t2 on t1.v_ts > t2.v_ts "
+                        "order by t1.ts;",
+                    ],
+                    "res": {
+                        "total_rows": 10,
+                        "value_check": {
+                            "type": "contain",
+                            "values": [
+                                [(0, 0), (0, 1), (9, 0), (9, 1)],
+                                [
+                                    '2024-01-01 12:00:00.000', None,
+                                    '2024-01-01 12:00:01.800',
+                                    '2024-01-01 12:00:01.900',
+                                ],
+                            ],
+                        },
+                    },
+                },
+                {
                     "id": "las_c1_3",
                     "desc": "left asof join for super table with master connection condition =",
                     "is_ci": True,
@@ -2547,7 +2572,6 @@ class TestJoin:
                     "sql": ["select * from db1_st1 t1 left asof join db1_st2 t2 on t1.ts = t2.ts and t1.v_int > 0;",
                             "select * from db1_st1 t1 left asof join db1_st2 t2 on t1.ts = t2.ts and t1.ts <= now;",
                             "select * from db1_st1 t1 left asof join db1_st2 t2 on t1.ts != t2.ts;",
-                            "select * from db1_st1 t1 left asof join db1_st2 t2 on t1.v_ts > t2.v_ts;",
                             "select * from db1_st1 t1 left asof join db1_st2 t2 jlimit -1;",
                             "select * from db1_st1 t1 left asof join db1_st2 t2 jlimit 1025;",
                             "select * from db1_st1_ct1 t1 left asof join db1_st2_ct1 t2 on t1.ts != t2.ts;",
@@ -2600,6 +2624,32 @@ class TestJoin:
                             "values": [[(0,0), (0,1), (9,0), (9,1)], [(None), ('2024-01-01 12:00:00.000'), ('2024-01-01 12:00:01.800'), ('2024-01-01 12:00:01.900')]]
                         }
                     }
+                },
+                {
+                    "id": "ras_c1_2_non_primary_ts",
+                    "desc": "right asof join on non-primary timestamp columns",
+                    "is_ci": True,
+                    "exception": False,
+                    "sql": [
+                        "select t1.ts, t2.ts from db1_st1 t1 "
+                        "right asof join db1_st2 t2 on t1.v_ts > t2.v_ts "
+                        "order by t2.ts;",
+                    ],
+                    "res": {
+                        "total_rows": 10,
+                        "value_check": {
+                            "type": "contain",
+                            "values": [
+                                [(0, 0), (0, 1), (9, 0), (9, 1)],
+                                [
+                                    '2024-01-01 12:00:00.200',
+                                    '2024-01-01 12:00:00.000',
+                                    '2024-01-01 12:00:01.000',
+                                    '2024-01-01 12:00:01.900',
+                                ],
+                            ],
+                        },
+                    },
                 },
                 {
                     "id": "ras_c1_3",
@@ -2843,7 +2893,6 @@ class TestJoin:
                     "sql": ["select * from db1_st1 t1 right asof join db1_st2 t2 on t1.ts = t2.ts and t1.v_int > 0;",
                             "select * from db1_st1 t1 right asof join db1_st2 t2 on t1.ts = t2.ts and t1.ts <= now;",
                             "select * from db1_st1 t1 right asof join db1_st2 t2 on t1.ts != t2.ts;",
-                            "select * from db1_st1 t1 right asof join db1_st2 t2 on t1.v_ts > t2.v_ts;",
                             "select * from db1_st1 t1 right asof join db1_st2 t2 jlimit -1;",
                             "select * from db1_st1 t1 right asof join db1_st2 t2 jlimit 1025;",
                             "select * from db1_st1_ct1 t1 right asof join db1_st2_ct1 t2 on t1.ts != t2.ts;",

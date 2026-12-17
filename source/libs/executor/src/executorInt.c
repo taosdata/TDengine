@@ -402,44 +402,46 @@ static int32_t doCreateConstantValColumnInfo(SInputColumnInfoData* pInput, SFunc
                                              int32_t numOfRows) {
   int32_t          code = TSDB_CODE_SUCCESS;
   int32_t          lino = 0;
-  SColumnInfoData* pColInfo = NULL;
-  if (pInput->pData[paramIndex] == NULL) {
+  SColumnInfoData* pColInfo = pInput->pData[paramIndex];
+  int8_t           type = pFuncParam->param.nType;
+
+  if (pColInfo == NULL) {
     pColInfo = taosMemoryCalloc(1, sizeof(SColumnInfoData));
     QUERY_CHECK_NULL(pColInfo, code, lino, _end, terrno);
-
-    // Set the correct column info (data type and bytes)
-    pColInfo->info.type = pFuncParam->param.nType;
-    pColInfo->info.bytes = pFuncParam->param.nLen;
-
     pInput->pData[paramIndex] = pColInfo;
-  } else {
-    pColInfo = pInput->pData[paramIndex];
   }
+
+  // The column is reused for every block; restate the type and drop the previous
+  // offsets/payload before filling the new rows.
+  pColInfo->info.type = type;
+  pColInfo->info.bytes = pFuncParam->param.nLen;
+  pColInfo->info.scale = pFuncParam->scale;
+  pColInfo->info.precision = pFuncParam->precision;
 
   code = colInfoDataEnsureCapacity(pColInfo, numOfRows, false);
   QUERY_CHECK_CODE(code, lino, _end);
+  colInfoDataCleanup(pColInfo, numOfRows);
 
-  int8_t type = pFuncParam->param.nType;
-  if (type == TSDB_DATA_TYPE_BIGINT || type == TSDB_DATA_TYPE_UBIGINT) {
-    int64_t v = pFuncParam->param.i;
-    for (int32_t i = 0; i < numOfRows; ++i) {
-      colDataSetInt64(pColInfo, i, &v);
-    }
-  } else if (type == TSDB_DATA_TYPE_DOUBLE) {
-    double v = pFuncParam->param.d;
-    for (int32_t i = 0; i < numOfRows; ++i) {
-      colDataSetDouble(pColInfo, i, &v);
-    }
-  } else if (type == TSDB_DATA_TYPE_VARCHAR || type == TSDB_DATA_TYPE_GEOMETRY) {
-    char* tmp = taosMemoryMalloc(pFuncParam->param.nLen + VARSTR_HEADER_SIZE);
-    QUERY_CHECK_NULL(tmp, code, lino, _end, terrno);
+  if (numOfRows == 0) {
+    goto _end;
+  }
 
-    STR_WITH_SIZE_TO_VARSTR(tmp, pFuncParam->param.pz, pFuncParam->param.nLen);
-    for (int32_t i = 0; i < numOfRows; ++i) {
-      code = colDataSetVal(pColInfo, i, tmp, false);
-      QUERY_CHECK_CODE(code, lino, _end);
-    }
-    taosMemoryFree(tmp);
+  // A blank-fill block carries no input rows (empty input). A constant argument must not
+  // turn it into one row of data, otherwise SUM/AVG/MIN/MAX would stop returning NULL.
+  if (pInput->blankFill || IS_NULL_TYPE(type)) {
+    colDataSetNNULL(pColInfo, 0, numOfRows);
+    goto _end;
+  }
+
+  const char* value = IS_VAR_DATA_TYPE(type) ? pFuncParam->param.pz : taosVariantGet(&pFuncParam->param, type);
+  if (value == NULL) {
+    code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    qError("%s invalid constant parameter, type:%d", __func__, type);
+    goto _end;
+  }
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    code = colDataSetVal(pColInfo, i, value, false);
+    QUERY_CHECK_CODE(code, lino, _end);
   }
 
 _end:
@@ -501,9 +503,10 @@ static int32_t doSetInputDataBlock(SExprSupp* pExprSup, SSDataBlock* pBlock, int
           pInput->pPrimaryKey = pInput->pData[j];
         }
       } else if (pFuncParam->type == FUNC_PARAM_TYPE_VALUE) {
-        // todo avoid case: top(k, 12), 12 is the value parameter.
-        // sum(11), 11 is also the value parameter.
-        bool needDummyCol = (createDummyCol && pOneExpr->base.numOfParams == 1);
+        // A constant argument that is a data input must be expanded into a per-row column.
+        // Fixed parameters (top's K, percentile's pct, ...) are marked notReserved and are
+        // read from the function context, so they are not materialized here.
+        bool needDummyCol = createDummyCol && (pOneExpr->base.numOfParams == 1 || !pFuncParam->notReserved);
         // For indefinite-rows functions (e.g. mavg, csum, diff), the first parameter
         // is the data-input column.  When that argument is a constant we must expand
         // it into a per-row column so the function implementation can iterate over it.
@@ -561,11 +564,11 @@ static int32_t doCreateConstantValColumnSMAInfo(SInputColumnInfoData* pInput, SF
     if (pInput->pData[paramIndex] == NULL) {
       return terrno;
     }
-
-    // Set the correct column info (data type and bytes)
-    pInput->pData[paramIndex]->info.type = type;
-    pInput->pData[paramIndex]->info.bytes = tDataTypes[type].bytes;
   }
+  pInput->pData[paramIndex]->info.type = type;
+  pInput->pData[paramIndex]->info.bytes = pFuncParam->param.nLen;
+  pInput->pData[paramIndex]->info.scale = pFuncParam->scale;
+  pInput->pData[paramIndex]->info.precision = pFuncParam->precision;
 
   SColumnDataAgg* da = NULL;
   if (pInput->pColumnDataAgg[paramIndex] == NULL) {
@@ -578,27 +581,62 @@ static int32_t doCreateConstantValColumnSMAInfo(SInputColumnInfoData* pInput, SF
     da = pInput->pColumnDataAgg[paramIndex];
   }
 
-  if (type == TSDB_DATA_TYPE_BIGINT) {
-    int64_t v = pFuncParam->param.i;
-    *da = (SColumnDataAgg){.numOfNull = 0, .min = v, .max = v, .sum = v * numOfRows};
-  } else if (type == TSDB_DATA_TYPE_DOUBLE) {
-    double v = pFuncParam->param.d;
-    *da = (SColumnDataAgg){.numOfNull = 0};
-
-    *(double*)&da->min = v;
-    *(double*)&da->max = v;
-    *(double*)&da->sum = v * numOfRows;
-  } else if (type == TSDB_DATA_TYPE_BOOL) {  // todo validate this data type
-    bool v = pFuncParam->param.i;
-
-    *da = (SColumnDataAgg){.numOfNull = 0};
-    *(bool*)&da->min = 0;
-    *(bool*)&da->max = v;
-    *(bool*)&da->sum = v * numOfRows;
-  } else if (type == TSDB_DATA_TYPE_TIMESTAMP) {
-    // do nothing
-  } else {
-    qError("invalid constant type for sma info");
+  // A constant parameter has the same value in every physical row of the block. Build the
+  // block statistics the function layer consumes on the SMA path: min/max/sum describe
+  // numOfRows copies of the value and numOfNull stays zero.
+  *da = (SColumnDataAgg){0};
+  switch (type) {
+    case TSDB_DATA_TYPE_NULL:
+      da->numOfNull = numOfRows;
+      break;
+    case TSDB_DATA_TYPE_BOOL:
+    case TSDB_DATA_TYPE_TINYINT:
+    case TSDB_DATA_TYPE_SMALLINT:
+    case TSDB_DATA_TYPE_INT:
+    case TSDB_DATA_TYPE_BIGINT: {
+      int64_t v = pFuncParam->param.i;
+      da->min = v;
+      da->max = v;
+      da->sum = v * (int64_t)numOfRows;
+      break;
+    }
+    case TSDB_DATA_TYPE_TIMESTAMP: {
+      int64_t v = pFuncParam->param.i;
+      da->min = v;
+      da->max = v;
+      break;
+    }
+    case TSDB_DATA_TYPE_UTINYINT:
+    case TSDB_DATA_TYPE_USMALLINT:
+    case TSDB_DATA_TYPE_UINT:
+    case TSDB_DATA_TYPE_UBIGINT: {
+      uint64_t u = pFuncParam->param.u;
+      uint64_t sum = u * (uint64_t)numOfRows;
+      memcpy(&da->sum, &sum, sizeof(sum));
+      memcpy(&da->min, &u, sizeof(u));
+      memcpy(&da->max, &u, sizeof(u));
+      break;
+    }
+    case TSDB_DATA_TYPE_FLOAT: {
+      double v = (double)pFuncParam->param.f;
+      *(double*)&da->min = v;
+      *(double*)&da->max = v;
+      *(double*)&da->sum = v * (double)numOfRows;
+      break;
+    }
+    case TSDB_DATA_TYPE_DOUBLE: {
+      double v = pFuncParam->param.d;
+      *(double*)&da->min = v;
+      *(double*)&da->max = v;
+      *(double*)&da->sum = v * (double)numOfRows;
+      break;
+    }
+    default:
+      // Decimal constants are kept on the data path by the planner and string constants
+      // never select the SMA path, so no other type should reach here.
+      qError("%s unsupported constant type:%d for sma info", __func__, type);
+      da->numOfNull = numOfRows;
+      break;
   }
 
   return TSDB_CODE_SUCCESS;
@@ -613,6 +651,8 @@ int32_t setBlockSMAInfo(SqlFunctionCtx* pCtx, SExprInfo* pExprInfo, SSDataBlock*
   pInput->numOfRows = numOfRows;
   pInput->totalRows = numOfRows;
   pInput->smaSourceRows = pBlock->info.smaSourceRows;
+  pInput->blankFill = pBlock->info.blankFill;
+  pInput->startRowIndex = 0;
 
   if (pBlock->pBlockAgg != NULL) {
     pInput->colDataSMAIsSet = true;
@@ -631,6 +671,11 @@ int32_t setBlockSMAInfo(SqlFunctionCtx* pCtx, SExprInfo* pExprInfo, SSDataBlock*
         // the data in the corresponding SColumnInfoData will not be used.
         pInput->pData[j] = taosArrayGet(pBlock->pDataBlock, slotId);
       } else if (pFuncParam->type == FUNC_PARAM_TYPE_VALUE) {
+        // Materialize the single materialized block row as well: statistics-based readers use
+        // only the aggregate below, but the column must remain a valid one-row input for any
+        // row-based path (and for its null bitmap).
+        code = doCreateConstantValColumnInfo(pInput, pFuncParam, j, numOfRows);
+        QUERY_CHECK_CODE(code, lino, _end);
         code = doCreateConstantValColumnSMAInfo(pInput, pFuncParam, pFuncParam->param.nType, j,
                                                 pInput->smaSourceRows);
         QUERY_CHECK_CODE(code, lino, _end);
@@ -646,6 +691,12 @@ _end:
   }
   return code;
 }
+
+#if defined(BUILD_TEST)
+int32_t execTestSetBlockSMAInfo(SqlFunctionCtx* pCtx, SExprInfo* pExprInfo, SSDataBlock* pBlock) {
+  return setBlockSMAInfo(pCtx, pExprInfo, pBlock);
+}
+#endif
 
 /////////////////////////////////////////////////////////////////////////////////////////////
 STimeWindow getAlignQueryTimeWindow(const SInterval* pInterval, int64_t key) {
@@ -2313,6 +2364,15 @@ void freeExternalWindowNotifyOperatorParam(SOperatorParam* pParam) { freeOperato
 
 void freeOperatorParam(SOperatorParam* pParam, SOperatorParamType type) {
   if (NULL == pParam || pParam->reUse) {
+    return;
+  }
+
+  // Decoding publishes the outer parameter before its operator-specific value
+  // is allocated. A nested OOM can therefore hand us a zero-initialized object
+  // with value == NULL. No operator-specific resources exist in that state, but
+  // already-decoded children still need to be released.
+  if (pParam->value == NULL) {
+    freeOperatorParamImpl(pParam, type);
     return;
   }
 

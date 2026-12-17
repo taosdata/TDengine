@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="700" viewBox="0 0 1200 700" role="img" aria-labelledby="title description">
+  <title id="title">Three PI deployment options</title>
+  <desc id="description">Direct collection by Windows taosX, collection through a Windows agent and central taosX, and aggregation from two plants through their own agents. Solid arrows show business data flow, not which side initiates network connections.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 0 0 L 10 5 L 0 10 Z" fill="#316b9e"/></marker>
+  </defs>
+  <style>
+    text { font-family: Arial, sans-serif; fill: #25364a; }
+    .title { font-size: 20px; font-weight: 700; }
+    .name { font-size: 17px; font-weight: 600; }
+    .note { font-size: 15px; }
+    .box { fill: #eff6fd; stroke: #8cafd0; stroke-width: 1.5; }
+    .agent { fill: #edf8f0; stroke: #86b999; stroke-width: 1.5; }
+    .panel { fill: #fff; stroke: #cad5df; stroke-width: 1.5; }
+    .line { fill: none; stroke: #316b9e; stroke-width: 2; marker-end: url(#arrow); }
+  </style>
+  <rect width="1200" height="700" fill="#fff"/>
+  <text x="24" y="30" class="note">Arrows show business data flow. Check connection directions and ports before deployment.</text>
+  <rect x="20" y="48" width="1160" height="160" rx="12" class="panel"/>
+  <text x="40" y="80" class="title">Option A  Direct collection by Windows taosX</text>
+  <rect x="50" y="103" width="255" height="76" rx="8" class="box"/>
+  <text x="177" y="134" text-anchor="middle" class="name">PI Data Archive</text>
+  <text x="177" y="160" text-anchor="middle" class="note">AF Server if needed</text>
+  <path d="M 305 141 H 425" class="line"/>
+  <rect x="430" y="103" width="300" height="76" rx="8" class="agent"/>
+  <text x="580" y="134" text-anchor="middle" class="name">Windows taosX</text>
+  <text x="580" y="160" text-anchor="middle" class="note">PI AF SDK and source identity here</text>
+  <path d="M 730 141 H 850" class="line"/>
+  <rect x="855" y="103" width="270" height="76" rx="8" class="box"/>
+  <text x="990" y="147" text-anchor="middle" class="name">Target TDengine cluster</text>
+  <rect x="20" y="225" width="1160" height="185" rx="12" class="panel"/>
+  <text x="40" y="258" class="title">Option B  Collection through a Windows agent</text>
+  <rect x="45" y="290" width="230" height="76" rx="8" class="box"/>
+  <text x="160" y="322" text-anchor="middle" class="name">PI Data Archive</text>
+  <text x="160" y="347" text-anchor="middle" class="note">AF Server if needed</text>
+  <path d="M 275 328 H 320" class="line"/>
+  <rect x="325" y="290" width="260" height="76" rx="8" class="agent"/>
+  <text x="455" y="322" text-anchor="middle" class="name">Windows taosX-Agent</text>
+  <text x="455" y="347" text-anchor="middle" class="note">SDK and source identity here</text>
+  <path d="M 585 328 H 630" class="line"/>
+  <rect x="635" y="290" width="235" height="76" rx="8" class="box"/>
+  <text x="752" y="322" text-anchor="middle" class="name">Central taosX</text>
+  <text x="752" y="347" text-anchor="middle" class="note">Linux or Windows</text>
+  <path d="M 870 328 H 915" class="line"/>
+  <rect x="920" y="290" width="230" height="76" rx="8" class="box"/>
+  <text x="1035" y="322" text-anchor="middle" class="name">Target TDengine</text>
+  <text x="1035" y="347" text-anchor="middle" class="note">cluster</text>
+  <text x="45" y="392" class="note">The agent must initiate a connection to taosX. This topology cannot cross a strict unidirectional gateway.</text>
+  <rect x="20" y="427" width="1160" height="250" rx="12" class="panel"/>
+  <text x="40" y="460" class="title">Option C  Aggregation from multiple plants</text>
+  <rect x="45" y="490" width="185" height="60" rx="8" class="box"/>
+  <text x="137" y="526" text-anchor="middle" class="name">Plant A PI</text>
+  <path d="M 230 520 H 275" class="line"/>
+  <rect x="280" y="490" width="275" height="60" rx="8" class="agent"/>
+  <text x="417" y="526" text-anchor="middle" class="name">Plant A Windows agent</text>
+  <rect x="45" y="572" width="185" height="60" rx="8" class="box"/>
+  <text x="137" y="608" text-anchor="middle" class="name">Plant B PI</text>
+  <path d="M 230 602 H 275" class="line"/>
+  <rect x="280" y="572" width="275" height="60" rx="8" class="agent"/>
+  <text x="417" y="608" text-anchor="middle" class="name">Plant B Windows agent</text>
+  <path d="M 555 520 H 595 V 546 H 635" class="line"/>
+  <path d="M 555 602 H 615 V 575 H 635" class="line"/>
+  <rect x="640" y="520" width="220" height="82" rx="8" class="box"/>
+  <text x="750" y="555" text-anchor="middle" class="name">Central taosX</text>
+  <text x="750" y="580" text-anchor="middle" class="note">Linux or Windows</text>
+  <path d="M 860 561 H 905" class="line"/>
+  <rect x="910" y="520" width="240" height="82" rx="8" class="box"/>
+  <text x="1030" y="555" text-anchor="middle" class="name">Target TDengine cluster</text>
+  <text x="1030" y="580" text-anchor="middle" class="note">Separate DBs or naming rules</text>
+  <text x="45" y="657" class="note">Prepare the SDK, source identity, and model on each Windows agent, not on the central host.</text>
+</svg>

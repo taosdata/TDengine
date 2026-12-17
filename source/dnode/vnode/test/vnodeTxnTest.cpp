@@ -295,6 +295,10 @@ void seamMetaULock(SMeta* pMeta) { (void)pMeta; }
 // Mock metaBumpVtableGen: the vtable-generation bump is a plain function and
 // the dummy pMeta pointer (0x1) must never be dereferenced.
 void seamMetaBumpVtableGen(SMeta* pMeta) { (void)pMeta; }
+void seamMetaBumpVtableSuidGen(SMeta* pMeta, int64_t suid) {
+  (void)pMeta;
+  (void)suid;
+}
 
 // Mock tag filter cache clears (called when a txn is finalized / its entries promoted or undone): they walk the real
 // caches of pMeta, which the dummy pMeta does not have. The calls are counted so a test can check they happen.
@@ -332,6 +336,8 @@ struct SeamInstaller {
     *seamSlot(gTdSeam_metaTxnMetaUpsert, "gTdSeam_metaTxnMetaUpsert") = reinterpret_cast<void*>(&seamMetaTxnMetaUpsert);
     *seamSlot(gTdSeam_metaMarkTableTxnStatus, "gTdSeam_metaMarkTableTxnStatus") = reinterpret_cast<void*>(&seamMetaMarkTableTxnStatus);
     *seamSlot(gTdSeam_metaBumpVtableGen, "gTdSeam_metaBumpVtableGen") = reinterpret_cast<void*>(&seamMetaBumpVtableGen);
+    *seamSlot(gTdSeam_metaBumpVtableSuidGen, "gTdSeam_metaBumpVtableSuidGen") =
+        reinterpret_cast<void*>(&seamMetaBumpVtableSuidGen);
     *seamSlot(gTdSeam_metaTagFilterCachesClearAll, "gTdSeam_metaTagFilterCachesClearAll") =
         reinterpret_cast<void*>(&seamMetaTagFilterCachesClearAll);
     *seamSlot(gTdSeam_metaTagFilterCachesClearSuid, "gTdSeam_metaTagFilterCachesClearSuid") =
@@ -355,6 +361,7 @@ struct SeamInstaller {
     *seamSlot(gTdSeam_metaTxnMetaUpsert, "gTdSeam_metaTxnMetaUpsert") = nullptr;
     *seamSlot(gTdSeam_metaMarkTableTxnStatus, "gTdSeam_metaMarkTableTxnStatus") = nullptr;
     *seamSlot(gTdSeam_metaBumpVtableGen, "gTdSeam_metaBumpVtableGen") = nullptr;
+    *seamSlot(gTdSeam_metaBumpVtableSuidGen, "gTdSeam_metaBumpVtableSuidGen") = nullptr;
     *seamSlot(gTdSeam_metaTagFilterCachesClearAll, "gTdSeam_metaTagFilterCachesClearAll") = nullptr;
     *seamSlot(gTdSeam_metaTagFilterCachesClearSuid, "gTdSeam_metaTagFilterCachesClearSuid") = nullptr;
     *seamSlot(gTdSeam_metaRLock, "gTdSeam_metaRLock") = nullptr;

@@ -18,6 +18,7 @@
 #include "mndDb.h"
 #include "mndSnode.h"
 #include "mndStb.h"
+#include "mndShow.h"
 #include "mndStream.h"
 #include "mndStreamRecalc.h"
 #include "mndTrans.h"
@@ -582,6 +583,8 @@ void mstResetSStmStatus(SStmStatus* pStatus) {
   pStatus->trigOReaders = NULL;
   tdListFreeP(pStatus->calcReaders, mstDestroySStmTaskStatus);
   pStatus->calcReaders = NULL;
+  nodesDestroyList(pStatus->calcSubqueryEndpoints);
+  pStatus->calcSubqueryEndpoints = NULL;
   if (pStatus->triggerTask) {
     mstDestroySStmTaskStatus(pStatus->triggerTask);
   }
@@ -591,6 +594,7 @@ void mstResetSStmStatus(SStmStatus* pStatus) {
     pStatus->runners[i] = NULL;
   }
   pStatus->lastTrigMgmtReqId = 0;
+  pStatus->schemaErrMsg[0] = '\0';
 #ifdef TD_ENTERPRISE
   taosHashCleanup(pStatus->retiredExtReaders);
   pStatus->retiredExtReaders = NULL;
@@ -1297,6 +1301,54 @@ bool mstEventHandledChkSet(int32_t event) {
   return false;
 }
 
+// Caller must hold pStatus->resetLock. Renders the runtime-driven part of the
+// status/message pair (the user-flag and streamMgmt-active checks are applied
+// by the caller before reaching here).
+static void mstRenderRuntimeStatus(SStmStatus* pStatus, char* status, int32_t statusSize, char* msg,
+                                   int32_t msgSize) {
+  // mstsDebug() expects a local streamId.
+  int64_t streamId = pStatus->pCreate != NULL ? pStatus->pCreate->streamId : 0;
+  char    tmpBuf[256];
+  int8_t stopped = atomic_load_8(&pStatus->stopped);
+  switch (stopped) {
+    case 1:
+      STR_WITH_MAXSIZE_TO_VARSTR(status, gStreamStatusStr[STREAM_STATUS_FAILED], statusSize);
+      if (pStatus->extraErrMsg != NULL) {
+        snprintf(tmpBuf, sizeof(tmpBuf), "Last error: %s, %s, Failed times: %" PRId64, tstrerror(pStatus->fatalError),
+                 pStatus->extraErrMsg, pStatus->fatalRetryTimes);
+      } else {
+        snprintf(tmpBuf, sizeof(tmpBuf), "Last error: %s, Failed times: %" PRId64, tstrerror(pStatus->fatalError),
+                 pStatus->fatalRetryTimes);
+      }
+      STR_WITH_MAXSIZE_TO_VARSTR(msg, tmpBuf, msgSize);
+      return;
+    case 4:
+      STR_WITH_MAXSIZE_TO_VARSTR(status, gStreamStatusStr[STREAM_STATUS_FAILED], statusSize);
+      snprintf(tmpBuf, sizeof(tmpBuf), "Error: %s", tstrerror(TSDB_CODE_GRANT_STREAM_EXPIRED));
+      STR_WITH_MAXSIZE_TO_VARSTR(msg, tmpBuf, msgSize);
+      return;
+    default:
+      break;
+  }
+
+  if (pStatus->triggerTask && STREAM_STATUS_RUNNING == pStatus->triggerTask->status) {
+    STR_WITH_MAXSIZE_TO_VARSTR(status, gStreamStatusStr[STREAM_STATUS_RUNNING], statusSize);
+    tstrncpy(tmpBuf, "Running start from: ", sizeof(tmpBuf));
+    int32_t offset = strlen(tmpBuf);
+    (void)formatTimestampLocal(tmpBuf + offset, sizeof(tmpBuf) - offset, pStatus->triggerTask->runningStartTs,
+                               TSDB_TIME_PRECISION_MILLI);
+    STR_WITH_MAXSIZE_TO_VARSTR(msg, tmpBuf, msgSize);
+    return;
+  }
+
+  mstsDebug("return Idle: pStatus=%p triggerTask=%p triggerStatus=%d (show streams view)",
+      (void*)pStatus, (void*)(pStatus ? pStatus->triggerTask : NULL),
+      (pStatus && pStatus->triggerTask) ? (int)pStatus->triggerTask->status : -1);
+  STR_WITH_MAXSIZE_TO_VARSTR(status, gStreamStatusStr[STREAM_STATUS_INIT], statusSize);
+  snprintf(tmpBuf, sizeof(tmpBuf), "Current deploy times: %" PRId64, pStatus->deployTimes);
+  STR_WITH_MAXSIZE_TO_VARSTR(msg, tmpBuf, msgSize);
+}
+
 int32_t mstGetStreamStatusStr(SStreamObj* pStream, char* status, int32_t statusSize, char* msg, int32_t msgSize) {
   int8_t active = atomic_load_8(&mStreamMgmt.active), state = atomic_load_8(&mStreamMgmt.state);
   if (0 == active || MND_STM_STATE_NORMAL != state) {
@@ -1331,48 +1383,7 @@ int32_t mstGetStreamStatusStr(SStreamObj* pStream, char* status, int32_t statusS
   }
 
   (void)mstWaitLock(&pStatus->resetLock, true);
-  char tmpBuf[256];
-  int8_t stopped = atomic_load_8(&pStatus->stopped);
-  switch (stopped) {
-    case 1:
-      STR_WITH_MAXSIZE_TO_VARSTR(status, gStreamStatusStr[STREAM_STATUS_FAILED], statusSize);
-      if (pStatus->extraErrMsg != NULL) {
-        snprintf(tmpBuf, sizeof(tmpBuf), "Last error: %s, %s, Failed times: %" PRId64, tstrerror(pStatus->fatalError),
-                 pStatus->extraErrMsg, pStatus->fatalRetryTimes);
-      } else {
-        snprintf(tmpBuf, sizeof(tmpBuf), "Last error: %s, Failed times: %" PRId64, tstrerror(pStatus->fatalError),
-                 pStatus->fatalRetryTimes);
-      }
-      STR_WITH_MAXSIZE_TO_VARSTR(msg, tmpBuf, msgSize);
-      goto _exit;
-      break;
-    case 4:
-      STR_WITH_MAXSIZE_TO_VARSTR(status, gStreamStatusStr[STREAM_STATUS_FAILED], statusSize);
-      snprintf(tmpBuf, sizeof(tmpBuf), "Error: %s", tstrerror(TSDB_CODE_GRANT_STREAM_EXPIRED));
-      STR_WITH_MAXSIZE_TO_VARSTR(msg, tmpBuf, msgSize);
-      goto _exit;
-      break;
-    default:
-      break;
-  }
-
-  if (pStatus->triggerTask && STREAM_STATUS_RUNNING == pStatus->triggerTask->status) {
-    STR_WITH_MAXSIZE_TO_VARSTR(status, gStreamStatusStr[STREAM_STATUS_RUNNING], statusSize);
-    tstrncpy(tmpBuf, "Running start from: ", sizeof(tmpBuf));
-    int32_t offset = strlen(tmpBuf);
-    (void)formatTimestampLocal(tmpBuf + offset, sizeof(tmpBuf) - offset, pStatus->triggerTask->runningStartTs,
-                               TSDB_TIME_PRECISION_MILLI);
-    STR_WITH_MAXSIZE_TO_VARSTR(msg, tmpBuf, msgSize);
-    goto _exit;
-  }
-
-  mstsDebug("return Idle: pStatus=%p triggerTask=%p triggerStatus=%d (show streams view)",
-      (void*)pStatus, (void*)(pStatus ? pStatus->triggerTask : NULL),
-      (pStatus && pStatus->triggerTask) ? (int)pStatus->triggerTask->status : -1);
-  STR_WITH_MAXSIZE_TO_VARSTR(status, gStreamStatusStr[STREAM_STATUS_INIT], statusSize);
-  snprintf(tmpBuf, sizeof(tmpBuf), "Current deploy times: %" PRId64, pStatus->deployTimes);
-  STR_WITH_MAXSIZE_TO_VARSTR(msg, tmpBuf, msgSize);
-  goto _exit;
+  mstRenderRuntimeStatus(pStatus, status, statusSize, msg, msgSize);
 
 _exit:
 
@@ -1383,11 +1394,195 @@ _exit:
   return TSDB_CODE_SUCCESS;
 }
 
-int32_t mstSetStreamAttrResBlock(SMnode *pMnode, SStreamObj* pStream, SSDataBlock* pBlock, int32_t numOfRows,
-                                 int64_t viewerTxnId) {
+// Per-page snapshot of the runtime status/message and metric columns. One
+// atomic page-level latch round replaces the two global latch rounds that were
+// previously taken for every single stream row.
+typedef struct {
+  char              status[20 + VARSTR_HEADER_SIZE];
+  char              msg[TSDB_RESERVE_VALUE_LEN + VARSTR_HEADER_SIZE];
+  SStreamMetricView metric;
+} SStmPageSnapEntry;
+
+typedef struct {
+  SHashObj* map;  // int64 streamId -> SStmPageSnapEntry
+} SStmPageSnap;
+
+// The snapshot belongs to one SHOW object: it is built once on the first page
+// and freed by the show destructor, so a worker thread never keeps a stale
+// snapshot alive and a multi-page scan does not rescan the global stream map.
+static void mstFreeStreamPageSnap(void* param) {
+  SStmPageSnap* pSnap = (SStmPageSnap*)param;
+  if (pSnap == NULL) return;
+  if (pSnap->map != NULL) taosHashCleanup(pSnap->map);
+  taosMemoryFree(pSnap);
+}
+
+static SStmPageSnap* mstGetStreamPageSnap(const SShowObj* pShow) {
+  return pShow != NULL ? (SStmPageSnap*)pShow->pShowCache : NULL;
+}
+
+static int32_t mstBuildStreamPageSnap(SShowObj* pShow, bool needStatusMsg, bool needMetric) {
+  int32_t code = TSDB_CODE_SUCCESS;
+
+  SStmPageSnap* pSnap = mstGetStreamPageSnap(pShow);
+  if (pSnap == NULL) {
+    pSnap = taosMemoryCalloc(1, sizeof(*pSnap));
+    if (pSnap == NULL) return terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+    pShow->pShowCache = pSnap;
+    pShow->freeShowCache = mstFreeStreamPageSnap;
+  } else if (pSnap->map != NULL) {
+    taosHashCleanup(pSnap->map);
+    pSnap->map = NULL;
+  }
+
+  SHashObj* pMap = taosHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_NO_LOCK);
+  if (pMap == NULL) return terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+
+  (void)mstWaitLock(&mStreamMgmt.runtimeLock, true);
+  (void)mstWaitLock(&mStreamMgmt.actionQLock, true);
+  if (mStreamMgmt.streamMap != NULL) {
+    void* pIter = NULL;
+    while (1) {
+      pIter = taosHashIterate(mStreamMgmt.streamMap, pIter);
+      if (pIter == NULL) break;
+
+      int64_t*    pKey = (int64_t*)taosHashGetKey(pIter, NULL);
+      SStmStatus* pStatus = (SStmStatus*)pIter;
+      if (pKey == NULL || pStatus == NULL) continue;
+
+      SStmPageSnapEntry entry;
+      memset(&entry, 0, sizeof(entry));
+      (void)mstWaitLock(&pStatus->resetLock, true);
+      if (needStatusMsg) {
+        mstRenderRuntimeStatus(pStatus, entry.status, sizeof(entry.status), entry.msg, sizeof(entry.msg));
+      }
+      if (needMetric) {
+        code = mstBuildStreamMetricView(pStatus, &entry.metric);
+      }
+      taosRUnLockLatch(&pStatus->resetLock);
+      if (code != TSDB_CODE_SUCCESS) break;
+
+      code = taosHashPut(pMap, pKey, sizeof(int64_t), &entry, sizeof(entry));
+      if (code != TSDB_CODE_SUCCESS) break;
+    }
+    // An error break leaves the iterator holding a node reference; release it
+    // before dropping the global latches.
+    if (pIter != NULL) taosHashCancelIterate(mStreamMgmt.streamMap, pIter);
+  }
+  taosRUnLockLatch(&mStreamMgmt.actionQLock);
+  taosRUnLockLatch(&mStreamMgmt.runtimeLock);
+
+  if (code != TSDB_CODE_SUCCESS) {
+    taosHashCleanup(pMap);
+    return code;
+  }
+  pSnap->map = pMap;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t mstEnsureStreamPageSnap(SShowObj* pShow, bool needStatusMsg, bool needMetric) {
+  if (pShow == NULL) return TSDB_CODE_SUCCESS;
+  SStmPageSnap* pSnap = mstGetStreamPageSnap(pShow);
+  // Build the snapshot once per SHOW (it is owned by the show object and freed
+  // by its destructor). Rebuilding per page would rescan the global stream map
+  // for every page, which is O(N) per page and O(N^2/B) for a full scan; a
+  // query-level snapshot keeps it O(N) and is consistent across pages.
+  if (pSnap == NULL || pSnap->map == NULL) {
+    int32_t code = mstBuildStreamPageSnap(pShow, needStatusMsg, needMetric);
+    if (code != TSDB_CODE_SUCCESS) return code;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static bool mstStreamPageSnapReady(const SShowObj* pShow) {
+  const SStmPageSnap* pSnap = mstGetStreamPageSnap(pShow);
+  return pSnap != NULL && pSnap->map != NULL;
+}
+
+static int32_t mstGetStreamStatusStrFromSnap(SStreamObj* pStream, const SShowObj* pShow, char* status,
+                                             int32_t statusSize, char* msg, int32_t msgSize) {
+  if (!mstStreamPageSnapReady(pShow)) {
+    return mstGetStreamStatusStr(pStream, status, statusSize, msg, msgSize);
+  }
+
+  int8_t active = atomic_load_8(&mStreamMgmt.active), state = atomic_load_8(&mStreamMgmt.state);
+  if (0 == active || MND_STM_STATE_NORMAL != state) {
+    STR_WITH_MAXSIZE_TO_VARSTR(status, gStreamStatusStr[STREAM_STATUS_UNDEPLOYED], statusSize);
+    STR_WITH_MAXSIZE_TO_VARSTR(msg, "Mnode may be unstable, try again later", msgSize);
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (atomic_load_8(&pStream->userDropped)) {
+    STR_WITH_MAXSIZE_TO_VARSTR(status, gStreamStatusStr[STREAM_STATUS_DROPPING], statusSize);
+    STR_WITH_MAXSIZE_TO_VARSTR(msg, "", msgSize);
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (atomic_load_8(&pStream->userStopped)) {
+    STR_WITH_MAXSIZE_TO_VARSTR(status, gStreamStatusStr[STREAM_STATUS_STOPPED], statusSize);
+    STR_WITH_MAXSIZE_TO_VARSTR(msg, "", msgSize);
+    return TSDB_CODE_SUCCESS;
+  }
+
+  int64_t            streamId = pStream->pCreate->streamId;
+  SStmPageSnapEntry* pEntry =
+      (SStmPageSnapEntry*)taosHashGet(mstGetStreamPageSnap(pShow)->map, &streamId, sizeof(streamId));
+  if (pEntry == NULL) {
+    STR_WITH_MAXSIZE_TO_VARSTR(status, gStreamStatusStr[STREAM_STATUS_UNDEPLOYED], statusSize);
+    STR_WITH_MAXSIZE_TO_VARSTR(msg, "", msgSize);
+    return TSDB_CODE_SUCCESS;
+  }
+
+  int32_t len = TMIN((int32_t)varDataLen(pEntry->status), statusSize - VARSTR_HEADER_SIZE);
+  varDataSetLen(status, len);
+  memcpy(varDataVal(status), varDataVal(pEntry->status), len);
+
+  len = TMIN((int32_t)varDataLen(pEntry->msg), msgSize - VARSTR_HEADER_SIZE);
+  varDataSetLen(msg, len);
+  memcpy(varDataVal(msg), varDataVal(pEntry->msg), len);
+  return TSDB_CODE_SUCCESS;
+}
+
+// Positions of the expensive columns in streamSchema / streamTaskSchema.
+#define MND_STREAM_SQL_COL_IDX           4
+#define MND_STREAM_STATUS_COL_IDX        5
+#define MND_STREAM_SNODE_REPLICA_COL_IDX 7
+#define MND_STREAM_MESSAGE_COL_IDX       8
+#define MND_STREAM_METRIC_BEGIN_COL_IDX  10
+#define MND_STREAM_METRIC_END_COL_IDX    14
+#define MND_STREAM_TASK_EXTRA_COL_IDX    12
+#define MND_STREAM_TASK_MESSAGE_COL_IDX  13
+// streamRecalculateSchema: message at index 8
+#define MND_STREAM_RECALC_MESSAGE_COL_IDX 8
+
+// A NULL show object (unit-test callers) means "every column is requested".
+static bool mstStreamShowColRequested(const SShowObj* pShow, int32_t colIdx) {
+  return pShow == NULL ? true : mndShowColRequested(pShow, colIdx);
+}
+
+int32_t mstSetStreamAttrResBlockEx(SMnode *pMnode, SStreamObj* pStream, SSDataBlock* pBlock, int32_t numOfRows,
+                                   int64_t viewerTxnId, SShowObj* pShow) {
   int32_t code = 0;
   int32_t cols = 0;
   int32_t lino = 0;
+  bool    needSql = mstStreamShowColRequested(pShow, MND_STREAM_SQL_COL_IDX);
+  bool    needStatus = mstStreamShowColRequested(pShow, MND_STREAM_STATUS_COL_IDX);
+  bool    needReplica = mstStreamShowColRequested(pShow, MND_STREAM_SNODE_REPLICA_COL_IDX);
+  bool    needMessage = mstStreamShowColRequested(pShow, MND_STREAM_MESSAGE_COL_IDX);
+  bool    needAnyMetric = false;
+  for (int32_t c = MND_STREAM_METRIC_BEGIN_COL_IDX; c <= MND_STREAM_METRIC_END_COL_IDX; ++c) {
+    if (mstStreamShowColRequested(pShow, c)) {
+      needAnyMetric = true;
+      break;
+    }
+  }
+
+  // Build the page snapshot once, before the first row. When none of the
+  // runtime columns are projected the stream latches are never touched.
+  if (needStatus || needMessage || needAnyMetric) {
+    code = mstEnsureStreamPageSnap(pShow, needStatus || needMessage, needAnyMetric);
+    TSDB_CHECK_CODE(code, lino, _end);
+  }
 
   char streamName[TSDB_TABLE_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
   STR_WITH_MAXSIZE_TO_VARSTR(streamName, mndGetStableStr(pStream->name), sizeof(streamName));
@@ -1421,36 +1616,47 @@ int32_t mstSetStreamAttrResBlock(SMnode *pMnode, SStreamObj* pStream, SSDataBloc
   code = colDataSetVal(pColInfo, numOfRows, (const char*)streamId, false);
   TSDB_CHECK_CODE(code, lino, _end);
 
-  // sql
-  char sql[TSDB_INS_STREAM_SQL_LEN + VARSTR_HEADER_SIZE] = {0};
-  STR_WITH_MAXSIZE_TO_VARSTR(sql, pStream->pCreate->sql, sizeof(sql));
+  // sql: skipped (NULL) unless projected.
   pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
   TSDB_CHECK_NULL(pColInfo, code, lino, _end, terrno);
-  code = colDataSetVal(pColInfo, numOfRows, (const char*)sql, false);
-  TSDB_CHECK_CODE(code, lino, _end);
+  if (needSql) {
+    char sql[TSDB_INS_STREAM_SQL_LEN + VARSTR_HEADER_SIZE] = {0};
+    STR_WITH_MAXSIZE_TO_VARSTR(sql, pStream->pCreate->sql, sizeof(sql));
+    code = colDataSetVal(pColInfo, numOfRows, (const char*)sql, false);
+    TSDB_CHECK_CODE(code, lino, _end);
+  } else {
+    colDataSetNULL(pColInfo, numOfRows);
+  }
 
-  // status
+  // status / message: both are produced by the runtime view, so the runtime latch
+  // round is only taken when at least one of them is projected.
   char   status[20 + VARSTR_HEADER_SIZE] = {0};
   char msg[TSDB_RESERVE_VALUE_LEN + VARSTR_HEADER_SIZE] = {0};
-  // batch-meta-txn (stream phase 2): to the txn that owns an uncommitted change, report the
-  // pending state instead of the runtime status (FS Sec.4.6/Sec.9). A pending_create stream has no
-  // runtime instance at all, and a pending_drop one is still running - the runtime status
-  // would say "Running" in both cases and hide the fact that the change is uncommitted.
-  // Other connections fall through to the real status: they must not see the pending state.
-  if (pStream->txnId != 0 && pStream->txnId == (txn_id_t)viewerTxnId &&
-      (pStream->txnStatus == META_TXN_PRE_CREATE || pStream->txnStatus == META_TXN_PRE_DROP)) {
-    const char* pending =
-        (pStream->txnStatus == META_TXN_PRE_CREATE) ? "pending_create" : "pending_drop";
-    STR_WITH_MAXSIZE_TO_VARSTR(status, pending, sizeof(status));
-  } else {
-    code = mstGetStreamStatusStr(pStream, status, sizeof(status), msg, sizeof(msg));
-    TSDB_CHECK_CODE(code, lino, _end);
+  if (needStatus || needMessage) {
+    // batch-meta-txn (stream phase 2): to the txn that owns an uncommitted change, report the
+    // pending state instead of the runtime status (FS Sec.4.6/Sec.9). A pending_create stream has no
+    // runtime instance at all, and a pending_drop one is still running - the runtime status
+    // would say "Running" in both cases and hide the fact that the change is uncommitted.
+    // Other connections fall through to the real status: they must not see the pending state.
+    if (pStream->txnId != 0 && pStream->txnId == (txn_id_t)viewerTxnId &&
+        (pStream->txnStatus == META_TXN_PRE_CREATE || pStream->txnStatus == META_TXN_PRE_DROP)) {
+      const char* pending =
+          (pStream->txnStatus == META_TXN_PRE_CREATE) ? "pending_create" : "pending_drop";
+      STR_WITH_MAXSIZE_TO_VARSTR(status, pending, sizeof(status));
+    } else {
+      code = mstGetStreamStatusStrFromSnap(pStream, pShow, status, sizeof(status), msg, sizeof(msg));
+      TSDB_CHECK_CODE(code, lino, _end);
+    }
   }
 
   pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
   TSDB_CHECK_NULL(pColInfo, code, lino, _end, terrno);
-  code = colDataSetVal(pColInfo, numOfRows, (const char*)&status, false);
-  TSDB_CHECK_CODE(code, lino, _end);
+  if (needStatus) {
+    code = colDataSetVal(pColInfo, numOfRows, (const char*)&status, false);
+    TSDB_CHECK_CODE(code, lino, _end);
+  } else {
+    colDataSetNULL(pColInfo, numOfRows);
+  }
 
   // snodeLeader
   pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
@@ -1458,19 +1664,28 @@ int32_t mstSetStreamAttrResBlock(SMnode *pMnode, SStreamObj* pStream, SSDataBloc
   code = colDataSetVal(pColInfo, numOfRows, (const char*)&pStream->mainSnodeId, false);
   TSDB_CHECK_CODE(code, lino, _end);
 
-  // snodeReplica
+  // snodeReplica: skipped unless projected (avoids one snode acquire per row).
   pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
   TSDB_CHECK_NULL(pColInfo, code, lino, _end, terrno);
-  SSnodeObj* pSnode = mndAcquireSnode(pMnode, pStream->mainSnodeId);
-  int32_t replicaSnodeId = pSnode ? pSnode->replicaId : -1;
-  mndReleaseSnode(pMnode, pSnode);
-  code = colDataSetVal(pColInfo, numOfRows, (const char*)&replicaSnodeId, false);
-  TSDB_CHECK_CODE(code, lino, _end);
+  if (needReplica) {
+    SSnodeObj* pSnode = mndAcquireSnode(pMnode, pStream->mainSnodeId);
+    int32_t replicaSnodeId = pSnode ? pSnode->replicaId : -1;
+    mndReleaseSnode(pMnode, pSnode);
+    code = colDataSetVal(pColInfo, numOfRows, (const char*)&replicaSnodeId, false);
+    TSDB_CHECK_CODE(code, lino, _end);
+  } else {
+    colDataSetNULL(pColInfo, numOfRows);
+  }
 
   // msg
   pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
   TSDB_CHECK_NULL(pColInfo, code, lino, _end, terrno);
-  code = colDataSetVal(pColInfo, numOfRows, (const char*)msg, false);
+  if (needMessage) {
+    code = colDataSetVal(pColInfo, numOfRows, (const char*)msg, false);
+    TSDB_CHECK_CODE(code, lino, _end);
+  } else {
+    colDataSetNULL(pColInfo, numOfRows);
+  }
 
   // external_sources
   pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
@@ -1479,45 +1694,74 @@ int32_t mstSetStreamAttrResBlock(SMnode *pMnode, SStreamObj* pStream, SSDataBloc
   TSDB_CHECK_CODE(code, lino, _end);
 
   SStreamMetricView metricView = {0};
-  (void)mstWaitLock(&mStreamMgmt.runtimeLock, true);
-  (void)mstWaitLock(&mStreamMgmt.actionQLock, true);
-  int64_t     streamIdValue = pStream->pCreate->streamId;
-  SStmStatus* pStatus = taosHashGet(mStreamMgmt.streamMap, &streamIdValue, sizeof(streamIdValue));
-  if (pStatus != NULL) {
-    (void)mstWaitLock(&pStatus->resetLock, true);
-    code = mstBuildStreamMetricView(pStatus, &metricView);
-    taosRUnLockLatch(&pStatus->resetLock);
+  if (needAnyMetric) {
+    if (mstStreamPageSnapReady(pShow)) {
+      int64_t            streamIdValue = pStream->pCreate->streamId;
+      SStmPageSnapEntry* pEntry =
+          (SStmPageSnapEntry*)taosHashGet(mstGetStreamPageSnap(pShow)->map, &streamIdValue, sizeof(streamIdValue));
+      if (pEntry != NULL) metricView = pEntry->metric;
+    } else {
+      (void)mstWaitLock(&mStreamMgmt.runtimeLock, true);
+      (void)mstWaitLock(&mStreamMgmt.actionQLock, true);
+      int64_t     streamIdValue = pStream->pCreate->streamId;
+      SStmStatus* pStatus = taosHashGet(mStreamMgmt.streamMap, &streamIdValue, sizeof(streamIdValue));
+      if (pStatus != NULL) {
+        (void)mstWaitLock(&pStatus->resetLock, true);
+        code = mstBuildStreamMetricView(pStatus, &metricView);
+        taosRUnLockLatch(&pStatus->resetLock);
+      }
+      taosRUnLockLatch(&mStreamMgmt.actionQLock);
+      taosRUnLockLatch(&mStreamMgmt.runtimeLock);
+      TSDB_CHECK_CODE(code, lino, _end);
+    }
   }
-  taosRUnLockLatch(&mStreamMgmt.actionQLock);
-  taosRUnLockLatch(&mStreamMgmt.runtimeLock);
-  TSDB_CHECK_CODE(code, lino, _end);
 
   pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
   TSDB_CHECK_NULL(pColInfo, code, lino, _end, terrno);
-  code = colDataSetVal(pColInfo, numOfRows, (const char*)&metricView.realtimeLagMs, !metricView.realtimeLagValid);
-  TSDB_CHECK_CODE(code, lino, _end);
+  if (mstStreamShowColRequested(pShow, MND_STREAM_METRIC_BEGIN_COL_IDX)) {
+    code = colDataSetVal(pColInfo, numOfRows, (const char*)&metricView.realtimeLagMs, !metricView.realtimeLagValid);
+    TSDB_CHECK_CODE(code, lino, _end);
+  } else {
+    colDataSetNULL(pColInfo, numOfRows);
+  }
 
   pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
   TSDB_CHECK_NULL(pColInfo, code, lino, _end, terrno);
-  code = colDataSetVal(pColInfo, numOfRows, (const char*)&metricView.inputRowsPerSec1m, !metricView.inputRateValid);
-  TSDB_CHECK_CODE(code, lino, _end);
+  if (mstStreamShowColRequested(pShow, MND_STREAM_METRIC_BEGIN_COL_IDX + 1)) {
+    code = colDataSetVal(pColInfo, numOfRows, (const char*)&metricView.inputRowsPerSec1m, !metricView.inputRateValid);
+    TSDB_CHECK_CODE(code, lino, _end);
+  } else {
+    colDataSetNULL(pColInfo, numOfRows);
+  }
 
   pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
   TSDB_CHECK_NULL(pColInfo, code, lino, _end, terrno);
-  code = colDataSetVal(pColInfo, numOfRows, (const char*)&metricView.outputRowsPerSec1m, !metricView.outputRateValid);
-  TSDB_CHECK_CODE(code, lino, _end);
+  if (mstStreamShowColRequested(pShow, MND_STREAM_METRIC_BEGIN_COL_IDX + 2)) {
+    code = colDataSetVal(pColInfo, numOfRows, (const char*)&metricView.outputRowsPerSec1m, !metricView.outputRateValid);
+    TSDB_CHECK_CODE(code, lino, _end);
+  } else {
+    colDataSetNULL(pColInfo, numOfRows);
+  }
 
   pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
   TSDB_CHECK_NULL(pColInfo, code, lino, _end, terrno);
-  code =
-      colDataSetVal(pColInfo, numOfRows, (const char*)&metricView.resultLatencyAvg1mMs, !metricView.resultLatencyValid);
-  TSDB_CHECK_CODE(code, lino, _end);
+  if (mstStreamShowColRequested(pShow, MND_STREAM_METRIC_BEGIN_COL_IDX + 3)) {
+    code = colDataSetVal(pColInfo, numOfRows, (const char*)&metricView.resultLatencyAvg1mMs,
+                         !metricView.resultLatencyValid);
+    TSDB_CHECK_CODE(code, lino, _end);
+  } else {
+    colDataSetNULL(pColInfo, numOfRows);
+  }
 
   pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
   TSDB_CHECK_NULL(pColInfo, code, lino, _end, terrno);
-  code =
-      colDataSetVal(pColInfo, numOfRows, (const char*)&metricView.historyProgressPct, !metricView.historyProgressValid);
-  TSDB_CHECK_CODE(code, lino, _end);
+  if (mstStreamShowColRequested(pShow, MND_STREAM_METRIC_BEGIN_COL_IDX + 4)) {
+    code = colDataSetVal(pColInfo, numOfRows, (const char*)&metricView.historyProgressPct,
+                         !metricView.historyProgressValid);
+    TSDB_CHECK_CODE(code, lino, _end);
+  } else {
+    colDataSetNULL(pColInfo, numOfRows);
+  }
 
   bool timeConfigMissing = pStream->pCreate->timeConfig.timezone[0] == '\0';
   char timezone[TD_TIMEZONE_LEN + VARSTR_HEADER_SIZE] = {0};
@@ -1540,6 +1784,11 @@ _end:
     mError("error happens when build stream attr result block, lino:%d, code:%s", lino, tstrerror(code));
   }
   return code;
+}
+
+int32_t mstSetStreamAttrResBlock(SMnode *pMnode, SStreamObj* pStream, SSDataBlock* pBlock, int32_t numOfRows,
+                                 int64_t viewerTxnId) {
+  return mstSetStreamAttrResBlockEx(pMnode, pStream, pBlock, numOfRows, viewerTxnId, NULL);
 }
 
 typedef struct {
@@ -1632,10 +1881,12 @@ static int32_t mstGetTaskExtraStr(const SStmTaskRow* pTask, char* extraStr, int3
 }
 
 static int32_t mstSetStreamTaskResBlock(SStreamObj* pStream, const SStmTaskRow* pTask, SSDataBlock* pBlock,
-                                        int32_t numOfRows) {
+                                        int32_t numOfRows, const SShowObj* pShow) {
   int32_t code = 0;
   int32_t cols = 0;
   int32_t lino = 0;
+  bool    needExtra = mstStreamShowColRequested(pShow, MND_STREAM_TASK_EXTRA_COL_IDX);
+  bool    needMessage = mstStreamShowColRequested(pShow, MND_STREAM_TASK_MESSAGE_COL_IDX);
 
   // stream_name
   char streamName[TSDB_TABLE_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
@@ -1742,20 +1993,27 @@ static int32_t mstSetStreamTaskResBlock(SStreamObj* pStream, const SStmTaskRow* 
   TSDB_CHECK_CODE(code, lino, _end);
 
   // extra info
-  char extra[64 + VARSTR_HEADER_SIZE] = {0};
-  code = mstGetTaskExtraStr(pTask, extra, sizeof(extra));
-  TSDB_CHECK_CODE(code, lino, _end);
-  
   pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
   TSDB_CHECK_NULL(pColInfo, code, lino, _end, terrno);
-  code = colDataSetVal(pColInfo, numOfRows, (const char*)extra, false);
-  TSDB_CHECK_CODE(code, lino, _end);
+  if (needExtra) {
+    char extra[64 + VARSTR_HEADER_SIZE] = {0};
+    code = mstGetTaskExtraStr(pTask, extra, sizeof(extra));
+    TSDB_CHECK_CODE(code, lino, _end);
+    code = colDataSetVal(pColInfo, numOfRows, (const char*)extra, false);
+    TSDB_CHECK_CODE(code, lino, _end);
+  } else {
+    colDataSetNULL(pColInfo, numOfRows);
+  }
 
   // msg
   pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
   TSDB_CHECK_NULL(pColInfo, code, lino, _end, terrno);
-  code = colDataSetVal(pColInfo, numOfRows, (const char*)msg, false);
-  TSDB_CHECK_CODE(code, lino, _end);
+  if (needMessage) {
+    code = colDataSetVal(pColInfo, numOfRows, (const char*)msg, false);
+    TSDB_CHECK_CODE(code, lino, _end);
+  } else {
+    colDataSetNULL(pColInfo, numOfRows);
+  }
 
   pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
   TSDB_CHECK_NULL(pColInfo, code, lino, _end, terrno);
@@ -1780,6 +2038,10 @@ _end:
     mError("error happens when build stream attr result block, lino:%d, code:%s", lino, tstrerror(code));
   }
   return code;
+}
+
+int32_t mstSetStreamTasksResBlock(SStreamObj* pStream, SSDataBlock* pBlock, int32_t* numOfRows, int32_t rowsCapacity) {
+  return mstSetStreamTasksResBlockEx(pStream, pBlock, numOfRows, rowsCapacity, NULL);
 }
 
 int32_t mstGetNumOfStreamTasks(SStmStatus* pStatus) {
@@ -1814,7 +2076,8 @@ static int32_t mstCopyStreamTaskRows(SStmStatus* status, SArray** rows) {
   return TSDB_CODE_SUCCESS;
 }
 
-int32_t mstSetStreamTasksResBlock(SStreamObj* pStream, SSDataBlock* pBlock, int32_t* numOfRows, int32_t rowsCapacity) {
+int32_t mstSetStreamTasksResBlockEx(SStreamObj* pStream, SSDataBlock* pBlock, int32_t* numOfRows, int32_t rowsCapacity,
+                                    const SShowObj* pShow) {
   int32_t code = TSDB_CODE_SUCCESS;
   int64_t streamId = pStream->pCreate->streamId;
   SArray* rows = NULL;
@@ -1836,7 +2099,7 @@ int32_t mstSetStreamTasksResBlock(SStreamObj* pStream, SSDataBlock* pBlock, int3
     code = blockDataEnsureCapacity(pBlock, *numOfRows + count);
   }
   for (int32_t i = 0; code == TSDB_CODE_SUCCESS && i < count; ++i) {
-    code = mstSetStreamTaskResBlock(pStream, taosArrayGet(rows, i), pBlock, *numOfRows);
+    code = mstSetStreamTaskResBlock(pStream, taosArrayGet(rows, i), pBlock, *numOfRows, pShow);
     if (code == TSDB_CODE_SUCCESS) ++*numOfRows;
   }
   pBlock->info.rows = *numOfRows;
@@ -1930,10 +2193,11 @@ _exit:
 }
 
 static int32_t mstSetStreamRecalculateResBlock(SStreamObj* pStream, const SStmRecalcRecord* pRecord,
-                                               SSDataBlock* pBlock, int32_t numOfRows) {
+                                               SSDataBlock* pBlock, int32_t numOfRows, const SShowObj* pShow) {
   int32_t                      code = 0;
   int32_t                      cols = 0;
   int32_t                      lino = 0;
+  const bool                   needMessage = mstStreamShowColRequested(pShow, MND_STREAM_RECALC_MESSAGE_COL_IDX);
   const SStreamRecalcSnapshot* pProgress = &pRecord->snapshot;
   STimeWindow                  range = {.skey = pProgress->start, .ekey = pProgress->end};
   mstConvertRecalcRangePrecision(&range, pStream->pCreate->triggerPrec, TSDB_TIME_PRECISION_MILLI);
@@ -2004,18 +2268,21 @@ static int32_t mstSetStreamRecalculateResBlock(SStreamObj* pStream, const SStmRe
   }
   TSDB_CHECK_CODE(code, lino, _end);
 
-  // message
+  // message: only rendered for a failed/retrying record; skip even that work
+  // when the column is not projected.
   char rawMessage[257] = {0};
   bool messageNull = true;
-  if (pProgress->status == STREAM_RECALC_STATUS_RUNNING && pRecord->retryOrdinal >= 1 && pRecord->retryOrdinal <= 3 &&
-      pRecord->errorCode != TSDB_CODE_SUCCESS) {
-    (void)snprintf(rawMessage, sizeof(rawMessage), "retrying %d/3: [0x%08" PRIX32 "] %s", pRecord->retryOrdinal,
-                   (uint32_t)pRecord->errorCode, tstrerror(pRecord->errorCode));
-    messageNull = false;
-  } else if (pProgress->status == STREAM_RECALC_STATUS_FAILED && pRecord->errorCode != TSDB_CODE_SUCCESS) {
-    (void)snprintf(rawMessage, sizeof(rawMessage), "[0x%08" PRIX32 "] %s", (uint32_t)pRecord->errorCode,
-                   tstrerror(pRecord->errorCode));
-    messageNull = false;
+  if (needMessage) {
+    if (pProgress->status == STREAM_RECALC_STATUS_RUNNING && pRecord->retryOrdinal >= 1 &&
+        pRecord->retryOrdinal <= 3 && pRecord->errorCode != TSDB_CODE_SUCCESS) {
+      (void)snprintf(rawMessage, sizeof(rawMessage), "retrying %d/3: [0x%08" PRIX32 "] %s", pRecord->retryOrdinal,
+                     (uint32_t)pRecord->errorCode, tstrerror(pRecord->errorCode));
+      messageNull = false;
+    } else if (pProgress->status == STREAM_RECALC_STATUS_FAILED && pRecord->errorCode != TSDB_CODE_SUCCESS) {
+      (void)snprintf(rawMessage, sizeof(rawMessage), "[0x%08" PRIX32 "] %s", (uint32_t)pRecord->errorCode,
+                     tstrerror(pRecord->errorCode));
+      messageNull = false;
+    }
   }
 
   char message[256 + VARSTR_HEADER_SIZE] = {0};
@@ -2032,7 +2299,8 @@ _end:
   return code;
 }
 
-int32_t mstSetStreamRecalculatesResBlock(SStreamObj* pStream, SSDataBlock* pBlock, int32_t* numOfRows, int32_t rowsCapacity) {
+int32_t mstSetStreamRecalculatesResBlock(SStreamObj* pStream, SSDataBlock* pBlock, int32_t* numOfRows,
+                                         int32_t rowsCapacity, const SShowObj* pShow) {
   int32_t code = 0;
   int32_t lino = 0;
   int64_t streamId = pStream->pCreate->streamId;
@@ -2067,7 +2335,7 @@ int32_t mstSetStreamRecalculatesResBlock(SStreamObj* pStream, SSDataBlock* pBloc
     const SStmRecalcRecord* pRecord = taosArrayGet(pRecords, i);
     if (pRecord->hidden) continue;
 
-    code = mstSetStreamRecalculateResBlock(pStream, pRecord, pBlock, *numOfRows);
+    code = mstSetStreamRecalculateResBlock(pStream, pRecord, pBlock, *numOfRows, pShow);
     if (code == TSDB_CODE_SUCCESS) {
       (*numOfRows)++;
     }

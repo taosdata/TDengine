@@ -1118,7 +1118,7 @@ RESULT
 SQL: select m.`time`, m.voltage, p.current from fq_exp_mysql.sensor m join fq_exp_influx.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Projection (columns=3 width=24 input_order=unknown)
-   -> Inner Join (columns=5 width=65673 input_order=asc algo=Merge)
+   -> Inner Join (columns=6 width=65681 input_order=asc algo=Hash)
       -> Federated Scan on fq_exp_mysql.sensor (mysql) (width=146)
       -> Federated Scan on fq_exp_influx.sensor (influxdb) (width=65535)
 ---
@@ -1126,7 +1126,7 @@ RESULT
 SQL: select m.`time`, m.voltage, p.current from fq_exp_pg.sensor m join fq_exp_influx.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Projection (columns=3 width=24 input_order=unknown)
-   -> Inner Join (columns=5 width=131062 input_order=asc algo=Merge)
+   -> Inner Join (columns=6 width=131070 input_order=asc algo=Hash)
       -> Federated Scan on fq_exp_pg.sensor (postgresql) (width=65535)
       -> Federated Scan on fq_exp_influx.sensor (influxdb) (width=65535)
 ---
@@ -3400,7 +3400,7 @@ RESULT
 SQL: select abs(m.voltage - 220.0), p.current from fq_exp_mysql.sensor m join fq_exp_influx.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Projection (columns=2 width=16 input_order=unknown)
-   -> Inner Join (columns=4 width=65665 input_order=asc algo=Merge)
+   -> Inner Join (columns=6 width=65681 input_order=asc algo=Hash)
       -> Federated Scan on fq_exp_mysql.sensor (mysql) (width=146)
       -> Federated Scan on fq_exp_influx.sensor (influxdb) (width=65535)
 ---
@@ -3408,7 +3408,7 @@ RESULT
 SQL: select abs(m.voltage - 220.0), p.current from fq_exp_pg.sensor m join fq_exp_influx.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Projection (columns=2 width=16 input_order=unknown)
-   -> Inner Join (columns=4 width=131054 input_order=asc algo=Merge)
+   -> Inner Join (columns=6 width=131070 input_order=asc algo=Hash)
       -> Federated Scan on fq_exp_pg.sensor (postgresql) (width=65535)
       -> Federated Scan on fq_exp_influx.sensor (influxdb) (width=65535)
 ---
@@ -3424,7 +3424,7 @@ RESULT
 SQL: select csum(m.voltage), p.current from fq_exp_mysql.sensor m join fq_exp_influx.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Indefinite Rows Function (functions=2 width=16)
-   -> Inner Join (columns=5 width=65673 input_order=asc algo=Merge)
+   -> Inner Join (columns=6 width=65681 input_order=asc algo=Hash)
       -> Federated Scan on fq_exp_mysql.sensor (mysql) (width=146)
       -> Federated Scan on fq_exp_influx.sensor (influxdb) (width=65535)
 ---
@@ -3432,7 +3432,7 @@ RESULT
 SQL: select csum(m.voltage), p.current from fq_exp_pg.sensor m join fq_exp_influx.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Indefinite Rows Function (functions=2 width=16)
-   -> Inner Join (columns=5 width=131062 input_order=asc algo=Merge)
+   -> Inner Join (columns=6 width=131070 input_order=asc algo=Hash)
       -> Federated Scan on fq_exp_pg.sensor (postgresql) (width=65535)
       -> Federated Scan on fq_exp_influx.sensor (influxdb) (width=65535)
 ---
@@ -3448,7 +3448,7 @@ RESULT
 SQL: select m.voltage, p.current from fq_exp_mysql.sensor m join fq_exp_influx.sensor p on m.`time` = p.`time` and m.region = p.region where m.voltage > 219.0 and p.current > 1.0
 RESULT
 -> Projection (columns=2 width=16 input_order=unknown)
-   -> Inner Join (columns=2 width=16 input_order=asc algo=Merge)
+   -> Inner Join (columns=2 width=16 input_order=asc algo=Hash)
       -> Federated Scan on fq_exp_mysql.sensor (mysql) (width=146)
       -> Federated Scan on fq_exp_influx.sensor (influxdb) (width=65535)
 ---
@@ -3456,7 +3456,7 @@ RESULT
 SQL: select m.voltage, p.current from fq_exp_pg.sensor m join fq_exp_influx.sensor p on m.`time` = p.`time` and m.region = p.region where m.voltage > 219.0 and p.current > 1.0
 RESULT
 -> Projection (columns=2 width=16 input_order=unknown)
-   -> Inner Join (columns=2 width=16 input_order=asc algo=Merge)
+   -> Inner Join (columns=2 width=16 input_order=asc algo=Hash)
       -> Federated Scan on fq_exp_pg.sensor (postgresql) (width=65535)
       -> Federated Scan on fq_exp_influx.sensor (influxdb) (width=65535)
 ---
@@ -16434,7 +16434,7 @@ RESULT
 SQL: select m.`time`, m.voltage, p.current from fq_exp_influx.sensor m join fq_exp_sqlserver.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Projection (columns=3 width=20 input_order=unknown)
-   -> Inner Join (columns=5 width=65669 input_order=asc algo=Merge)
+   -> Inner Join (columns=6 width=65677 input_order=asc algo=Hash)
       -> Federated Scan on fq_exp_influx.sensor (influxdb) (width=65535)
       -> Federated Scan on fq_exp_sqlserver.sensor (sqlserver) (width=142)
 ---
@@ -17071,7 +17071,7 @@ RESULT
 SQL: select abs(m.voltage - 220.0), p.current from fq_exp_influx.sensor m join fq_exp_sqlserver.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Projection (columns=2 width=12 input_order=unknown)
-   -> Inner Join (columns=4 width=65661 input_order=asc algo=Merge)
+   -> Inner Join (columns=6 width=65677 input_order=asc algo=Hash)
       -> Federated Scan on fq_exp_influx.sensor (influxdb) (width=65535)
       -> Federated Scan on fq_exp_sqlserver.sensor (sqlserver) (width=142)
 ---
@@ -17103,7 +17103,7 @@ RESULT
 SQL: select csum(m.voltage), p.current from fq_exp_influx.sensor m join fq_exp_sqlserver.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Indefinite Rows Function (functions=2 width=12)
-   -> Inner Join (columns=5 width=65669 input_order=asc algo=Merge)
+   -> Inner Join (columns=6 width=65677 input_order=asc algo=Hash)
       -> Federated Scan on fq_exp_influx.sensor (influxdb) (width=65535)
       -> Federated Scan on fq_exp_sqlserver.sensor (sqlserver) (width=142)
 ---
@@ -17135,7 +17135,7 @@ RESULT
 SQL: select m.voltage, p.current from fq_exp_influx.sensor m join fq_exp_sqlserver.sensor p on m.`time` = p.`time` and m.region = p.region where m.voltage > 219.0 and p.current > 1.0
 RESULT
 -> Projection (columns=2 width=12 input_order=unknown)
-   -> Inner Join (columns=2 width=12 input_order=asc algo=Merge)
+   -> Inner Join (columns=2 width=12 input_order=asc algo=Hash)
       -> Federated Scan on fq_exp_influx.sensor (influxdb) (width=65535)
       -> Federated Scan on fq_exp_sqlserver.sensor (sqlserver) (width=142)
 ---
@@ -19696,7 +19696,7 @@ RESULT
 SQL: select m.`time`, m.voltage, p.current from fq_exp_influx.sensor m join fq_exp_oracle.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Projection (columns=3 width=20 input_order=unknown)
-   -> Inner Join (columns=5 width=65669 input_order=asc algo=Merge)
+   -> Inner Join (columns=6 width=65677 input_order=asc algo=Hash)
       -> Federated Scan on fq_exp_influx.sensor (influxdb) (width=65535)
       -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (width=142)
 ---
@@ -20504,7 +20504,7 @@ RESULT
 SQL: select abs(m.voltage - 220.0), p.current from fq_exp_influx.sensor m join fq_exp_oracle.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Projection (columns=2 width=12 input_order=unknown)
-   -> Inner Join (columns=4 width=65661 input_order=asc algo=Merge)
+   -> Inner Join (columns=6 width=65677 input_order=asc algo=Hash)
       -> Federated Scan on fq_exp_influx.sensor (influxdb) (width=65535)
       -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (width=142)
 ---
@@ -20528,7 +20528,7 @@ RESULT
 SQL: select csum(m.voltage), p.current from fq_exp_influx.sensor m join fq_exp_oracle.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Indefinite Rows Function (functions=2 width=12)
-   -> Inner Join (columns=5 width=65669 input_order=asc algo=Merge)
+   -> Inner Join (columns=6 width=65677 input_order=asc algo=Hash)
       -> Federated Scan on fq_exp_influx.sensor (influxdb) (width=65535)
       -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (width=142)
 ---
@@ -20552,7 +20552,7 @@ RESULT
 SQL: select m.voltage, p.current from fq_exp_influx.sensor m join fq_exp_oracle.sensor p on m.`time` = p.`time` and m.region = p.region where m.voltage > 219.0 and p.current > 1.0
 RESULT
 -> Projection (columns=2 width=12 input_order=unknown)
-   -> Inner Join (columns=2 width=12 input_order=asc algo=Merge)
+   -> Inner Join (columns=2 width=12 input_order=asc algo=Hash)
       -> Federated Scan on fq_exp_influx.sensor (influxdb) (width=65535)
       -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (width=142)
 ---

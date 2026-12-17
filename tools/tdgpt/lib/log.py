@@ -17,8 +17,6 @@ import logging
 import os
 from pathlib import Path
 
-from lib.conf import Configure
-
 
 class AppLogger:
     """system log_inst class (singleton)"""
@@ -108,6 +106,11 @@ class AppLogger:
 
 def setup_log_info(name: str):
     """prepare the log info for unit test"""
+    # Imported here, not at module level: lib.conf reads the log path through
+    # lib.util, and a module-level import of lib.conf from this module would
+    # close the cycle lib.conf -> lib.util -> lib.log -> lib.conf.
+    from lib.conf import Configure
+
     _GIT_HUB_HOST = "/home/runner/work/TDengine/TDengine/tools/tdgpt/log/"
 
     # base_dir = _GIT_HUB_HOST if os.environ.get('GITHUB_ACTIONS') else Configure.get_instance().get_log_dir()

@@ -468,8 +468,12 @@ class AbstractSeriesDiagnosisService(AbstractAnalyticsService, ABC):
     """Abstract service for whole-series diagnosis (one score per series).
 
     The score convention is: higher = more anomalous. Callers own the
-    threshold decision; this service only produces the raw score.
+    threshold decision; this service only produces the raw score. Services that
+    score one series at a time keep ``dataset_input`` false; subclasses of
+    :class:`AbstractSeriesDiagnosisDatasetService` set it to true.
     """
+
+    dataset_input = False
 
     def __init__(self):
         super().__init__()
@@ -488,4 +492,31 @@ class AbstractSeriesDiagnosisService(AbstractAnalyticsService, ABC):
     @abstractmethod
     def execute(self) -> float:
         """Score the series. Returns a float; higher = more anomalous."""
+
+
+MIN_SERIES = 5
+MAX_SERIES = 256
+
+
+class AbstractSeriesDiagnosisDatasetService(AbstractSeriesDiagnosisService, ABC):
+    """Whole-series diagnosis over a dataset of series.
+
+    One series is one sample: ``execute()`` returns one score per submitted
+    series, and subclasses may fit an unsupervised model across them. A
+    qualified dataset holds at least ``MIN_SERIES`` series.
+    """
+
+    dataset_input = True
+
+    def __init__(self):
+        super().__init__()
+        self.series_list = []  # list of flat list[float]
+
+    def set_input_data(self, series_list: list):
+        self.series_list = list(series_list or [])
+        self.series = self.series_list[0] if self.series_list else None
+
+    @abstractmethod
+    def execute(self) -> list:
+        """Return one score per input series; higher = more anomalous."""
 

@@ -101,6 +101,7 @@ class ParserTestBaseImpl {
     caseEnv_.db_ = db;
   }
 
+
   void run(const string& sql, int32_t expect, ParserStage checkStage) {
     ++sqlNo_;
     if (caseEnv_.numOfSkipSql_ > 0) {

@@ -14,7 +14,10 @@
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 
 # -*- coding: utf-8 -*-
-from new_test_framework.utils import tdLog, tdSql
+import re
+import subprocess
+
+from new_test_framework.utils import tdLog, tdSql, etool, tdCom
 
 
 class TestVtableCrossPrecision:
@@ -106,6 +109,15 @@ class TestVtableCrossPrecision:
             "cp_mix_po_ms", "cp_mix_wp_ms", "cp_mix_iv_ms", "cp_mix_sw_ms",
             "cp_mix_se_ms", "cp_mix_sb_ms", "cp_mix_sb_us", "cp_mix_pa_ms",
             "cp_mix_sa_ms", "cp_mix_ev_ms", "cp_mix_fl_ms", "cp_mix_tf_ms", "cp_mix_od_ms",
+            # Finer-source virtual tick merge coverage
+            "cp_vtick_state_us", "cp_vtick_state_ms",
+            "cp_vtick_blk_ns", "cp_vtick_blk_ms",
+            "cp_neg_first_us", "cp_neg_first_ms",
+            # Multi-source cached reader and per-source pruning coverage
+            "cp_short_src", "cp_short_vst",
+            "cp_same_src", "cp_same_vst",
+            "cp_first_blk",
+            "cp_rvc_src", "cp_rvc_vdb",
         ):
             tdSql.execute(f"drop database if exists {db};")
         tdLog.info("cross-precision test databases dropped.")
@@ -202,6 +214,14 @@ class TestVtableCrossPrecision:
         "test_mixed_3precision_interval_fill": ["cp_mix_fl_ms"],
         "test_mixed_3precision_time_functions": ["cp_mix_tf_ms"],
         "test_mixed_3precision_order_desc_distinct": ["cp_mix_od_ms"],
+        # Finer-source virtual tick merge coverage
+        "test_vtick_state_window_and_filter": ["cp_vtick_state_us", "cp_vtick_state_ms"],
+        "test_vtick_cross_block_detail": ["cp_vtick_blk_ns", "cp_vtick_blk_ms"],
+        "test_vtick_first_last_negative_timestamp": ["cp_neg_first_us", "cp_neg_first_ms"],
+        "test_multisource_detail_short_long_blocks": ["cp_short_src", "cp_short_vst"],
+        "test_two_vchildren_same_physical_source_agg": ["cp_same_src", "cp_same_vst"],
+        "test_first_ascending_early_termination": ["cp_first_blk"],
+        "test_descending_first_cross_block_prune": ["cp_rvc_src", "cp_rvc_vdb"],
     }
 
     # Epoch of the two shared instants in each precision (whole-second boundaries,
@@ -223,6 +243,41 @@ class TestVtableCrossPrecision:
         # the cp_vtb_ms group are left for teardown_class.
         for db in self._PER_TEST_DBS.get(method.__name__, []):
             tdSql.execute(f"drop database if exists {db};")
+
+    @staticmethod
+    def _plan(sql):
+        tdSql.query(f"explain verbose true {sql}")
+        return "\n".join(str(row[0]) for row in tdSql.queryResult)
+
+    @staticmethod
+    def _run_cli_query_with_timeout(sql, timeout=15):
+        cli = etool.taosFile()
+        proc = subprocess.run(
+            [cli, "-c", tdCom.getClientCfgPath(), "-s", sql],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        output = (proc.stdout or "") + (proc.stderr or "")
+        assert proc.returncode == 0, f"taos CLI failed, rc={proc.returncode}\n{output}"
+        assert "Query OK" in output and "DB error" not in output, f"query failed:\n{output}"
+        return output
+
+    @staticmethod
+    def _integer_rows(output, columns):
+        rows = []
+        for line in output.splitlines():
+            stripped = line.strip()
+            if "|" not in stripped or stripped.startswith("=") or stripped.startswith("taos>"):
+                continue
+            cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+            if len(cells) != columns:
+                continue
+            try:
+                rows.append(tuple(int(cell) for cell in cells))
+            except ValueError:
+                continue
+        return rows
 
     def test_create_cross_precision_vtable(self):
         """DDL: creating a virtual table that references tables of other precisions must now succeed (previously rejected).
@@ -532,12 +587,10 @@ class TestVtableCrossPrecision:
         print("us vtable mixed sources ....................... [ passed ]")
 
     def test_precision_saturation_boundary(self):
-        """Large ms timestamp scaled up to ns must saturate, not overflow.
+        """An unrepresentable ns timestamp must not become a saturated data value.
 
-        convertTimePrecision guards ms->ns with INT64_MAX/1e6 and returns
-        INT64_MAX on overflow. A source ms value past that threshold, read
-        through an ns-precision vtable, must yield INT64_MAX with no crash or
-        signed-overflow UB.
+        A source ms value beyond the ns TIMESTAMP range must report an output
+        conversion error instead of returning an unrelated INT64_MAX timestamp.
 
         Catalog:
             - VirtualTable
@@ -555,8 +608,6 @@ class TestVtableCrossPrecision:
         tdSql.execute("drop database if exists cp_sat_ms;")
         tdSql.execute("create database cp_sat_ms precision 'ms' vgroups 1 buffer 3;")
         tdSql.execute("create table cp_sat_ms.t0 (ts timestamp, v int);")
-        # INT64_MAX / 1_000_000 == 9223372036854 (truncated). A ms value one
-        # beyond that saturates when scaled to ns.
         sat_ms = 9223372036855
         tdSql.execute(f"insert into cp_sat_ms.t0 values ({sat_ms}, 1);")
 
@@ -564,10 +615,69 @@ class TestVtableCrossPrecision:
         tdSql.execute("create database cp_sat_ns precision 'ns' vgroups 1 buffer 3;")
         tdSql.execute(
             "create vtable cp_sat_ns.v1 (ts timestamp, v int from cp_sat_ms.t0.v);")
-        tdSql.query("select ts, v from cp_sat_ns.v1;")
-        tdSql.checkRows(1)
-        tdSql.checkData(0, 0, 9223372036854775807)  # INT64_MAX
+        tdSql.error("select ts, v from cp_sat_ns.v1;", expectedErrno=0x0112)
         print("precision saturation boundary ................. [ passed ]")
+
+    def do_timestamp_value_conversion_matrix(self):
+        precisions = {"ms": 1000000, "us": 1000, "ns": 1}
+        maximum = (1 << 63) - 1
+        minimum = -(1 << 63)
+        for precision in precisions:
+            database = f"cp_value_{precision}"
+            tdSql.execute(f"drop database if exists {database}")
+            tdSql.execute(f"create database {database} precision '{precision}' vgroups 1 buffer 3")
+            tdSql.execute(f"create table {database}.t (ts timestamp, t timestamp, v int)")
+        for source, source_factor in precisions.items():
+            for destination, destination_factor in precisions.items():
+                virtual = f"cp_value_{destination}.v_{source}"
+                tdSql.execute(f"create vtable {virtual} (ts timestamp, t timestamp from cp_value_{source}.t.t, "
+                              f"v int from cp_value_{source}.t.v)")
+                values = {minimum, maximum, -1000001, -1, 0, 1, 1000001}
+                if source_factor > destination_factor:
+                    boundary = maximum // (source_factor // destination_factor)
+                    for distance in (-1, 0, 1):
+                        values.add(boundary + distance)
+                        values.add(-boundary + distance)
+                for value in sorted(values) + [None]:
+                    tdSql.execute(f"delete from cp_value_{source}.t")
+                    literal = "NULL" if value is None else f"'{value}'"
+                    tdSql.execute(f"insert into cp_value_{source}.t values ('2026-01-01', {literal}, 1)")
+                    query = f"select cast(t as bigint) from {virtual}"
+                    if value is None:
+                        expected = None
+                    else:
+                        nanos = value * source_factor
+                        expected = (abs(nanos) // destination_factor) * (1 if nanos >= 0 else -1)
+                    if expected is not None and not minimum <= expected <= maximum:
+                        tdSql.error(query, expectedErrno=0x0112)
+                    else:
+                        tdSql.query(query)
+                        tdSql.checkRows(1)
+                        tdSql.checkData(0, 0, expected)
+        for precision in precisions:
+            tdSql.execute(f"drop database cp_value_{precision}")
+
+    def test_timestamp_value_conversion_matrix(self):
+        """Virtual timestamp output conversion across the complete precision matrix.
+
+        1. Check all nine source and destination precision pairs.
+        2. Check positive and negative conversion boundaries and both int64 endpoints.
+        3. Preserve NULL and truncation toward zero when reducing precision.
+        4. Reject only data values unrepresentable in the declared output type.
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.4.4.0
+
+        Labels: virtual, cross_precision, boundary, ci
+
+        Jira: https://project.feishu.cn/taosdata_td/defect/detail/7194318749
+
+        History:
+            - 2026-12-03 Created
+        """
+        self.do_timestamp_value_conversion_matrix()
 
     def test_same_precision_regression(self):
         """T9: same-precision vtables (ms/us/ns) must produce correct results.
@@ -2837,6 +2947,71 @@ class TestVtableCrossPrecision:
 
         print("VSTB count/sum (no partition) cross-precision ... [ passed ]")
 
+    def test_vtick_collision_detail_aggregate_and_order(self):
+        """Rows that truncate to one virtual millisecond form one virtual row.
+
+        Detail scans and aggregate pushdown must agree, and ORDER BY ASC/DESC
+        must produce the same filtered virtual row.
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.4.4.0
+
+        Labels: virtual, cross_precision, vstb, agg, order, ci
+        """
+        T_ms = self.TS_MS
+        T_us = self.TS_US
+        tdSql.execute("drop table if exists cp_win_src.coll_src;")
+        tdSql.execute("drop vtable if exists cp_win_vtb.coll_vt;")
+        tdSql.execute("drop vtable if exists cp_win_vtb.coll_vct;")
+        tdSql.execute("drop stable if exists cp_win_vtb.coll_vst;")
+        tdSql.execute("create table cp_win_src.coll_src (ts timestamp, v int);")
+        tdSql.execute(
+            f"insert into cp_win_src.coll_src values "
+            f"({T_us}, 7) ({T_us + 500}, 8) ({T_us + 1_000_000}, 9);"
+        )
+        tdSql.execute("create vtable cp_win_vtb.coll_vt "
+                      "(ts timestamp, v int from cp_win_src.coll_src.v);")
+        tdSql.execute(
+            "create stable cp_win_vtb.coll_vst (ts timestamp, v int) "
+            "tags (g int) virtual 1;"
+        )
+        tdSql.execute(
+            "create vtable cp_win_vtb.coll_vct (v from cp_win_src.coll_src.v) "
+            "using cp_win_vtb.coll_vst tags (1);"
+        )
+
+        # Virtual row at T_ms carries the newest physical value (8).
+        tdSql.query(
+            f"select cast(ts as bigint), v from cp_win_vtb.coll_vt "
+            f"where ts = {T_ms};"
+        )
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, T_ms)
+        tdSql.checkData(0, 1, 8)
+
+        # VTB_AGG must aggregate the merged virtual row once, not both physical rows.
+        tdSql.query(
+            f"select count(v), sum(v) from cp_win_vtb.coll_vst "
+            f"where ts = {T_ms};"
+        )
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, 1)
+        tdSql.checkData(0, 1, 8)
+
+        # Reversing the source scan must not change the merged virtual value.
+        for direction in ("asc", "desc"):
+            tdSql.query(
+                f"select cast(ts as bigint), v from cp_win_vtb.coll_vt "
+                f"where ts <= {T_ms} and v = 8 order by ts {direction};"
+            )
+            tdSql.checkRows(1)
+            tdSql.checkData(0, 0, T_ms)
+            tdSql.checkData(0, 1, 8)
+
+        print("Vtick collision detail/aggregate/order ......... [ passed ]")
+
     def test_tag_ref_vstb_cross_precision(self):
         """Tag-ref VSTB with cross-precision data sources.
 
@@ -4359,3 +4534,414 @@ class TestVtableCrossPrecision:
         tdSql.checkData(2, 0, T3)
 
         print("mixed 3-precision order desc + distinct ........ [ passed ]")
+
+    def test_vtick_state_window_and_filter(self):
+        """Finer source rows collapsed into one virtual tick keep merged semantics.
+
+        Cover both the VirtualScan state-window filter path and the VSTB
+        interval/state calculation path when two microsecond rows map to the
+        same virtual millisecond.
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.4.4.0
+
+        Labels: virtual, cross_precision, vstb, state_window, interval, ci
+        """
+        T_ms = self.TS_MS
+        T_us = self.TS_US
+        tdSql.execute("drop database if exists cp_vtick_state_us;")
+        tdSql.execute("create database cp_vtick_state_us precision 'us' vgroups 1 buffer 3;")
+        tdSql.execute("create table cp_vtick_state_us.src (ts timestamp, status int);")
+        tdSql.execute(
+            f"insert into cp_vtick_state_us.src values "
+            f"({T_us + 100}, 8) ({T_us + 500}, 7);"
+        )
+        tdSql.execute("drop database if exists cp_vtick_state_ms;")
+        tdSql.execute("create database cp_vtick_state_ms precision 'ms' vgroups 1 buffer 3;")
+        tdSql.execute(
+            "create vtable cp_vtick_state_ms.v "
+            "(ts timestamp, status int from cp_vtick_state_us.src.status);"
+        )
+        tdSql.execute(
+            "create stable cp_vtick_state_ms.vst (ts timestamp, status int) "
+            "tags(g int) virtual 1;"
+        )
+        tdSql.execute(
+            "create vtable cp_vtick_state_ms.vct (status from cp_vtick_state_us.src.status) "
+            "using cp_vtick_state_ms.vst tags(1);"
+        )
+
+        # The physical value 8 is overwritten by 7 within the same virtual tick.
+        # Filtering before the virtual merge would create a false state window.
+        tdSql.query(
+            f"select cast(_wstart as bigint), cast(_wend as bigint), status "
+            f"from cp_vtick_state_ms.v "
+            f"where ts = {T_ms} and status = 8 state_window(status);"
+        )
+        tdSql.checkRows(0)
+
+        tdSql.query(
+            f"select count(*), sum(status), min(status), max(status), "
+            f"first(status), last(status) "
+            f"from cp_vtick_state_ms.vst where ts = {T_ms} interval(1s);"
+        )
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, 1)
+        tdSql.checkData(0, 1, 7)
+        tdSql.checkData(0, 2, 7)
+        tdSql.checkData(0, 3, 7)
+        tdSql.checkData(0, 4, 7)
+        tdSql.checkData(0, 5, 7)
+
+        interval_sql = (
+            f"select count(status), sum(status) from cp_vtick_state_ms.vst "
+            f"where ts = {T_ms} interval(1s);"
+        )
+        interval_plan = self._plan(interval_sql)
+        assert "Dynamic Query Control for Virtual Stable Interval" in interval_plan, interval_plan
+        tdSql.query(interval_sql)
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, 1)
+        tdSql.checkData(0, 1, 7)
+
+        tdSql.query(
+            f"select cast(_wstart as bigint), cast(_wend as bigint), status, "
+            f"count(status), sum(status) "
+            f"from cp_vtick_state_ms.vst "
+            f"where ts = {T_ms} state_window(status);"
+        )
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, T_ms)
+        tdSql.checkData(0, 1, T_ms)
+        tdSql.checkData(0, 2, 7)
+        tdSql.checkData(0, 3, 1)
+        tdSql.checkData(0, 4, 7)
+
+        state_sql = (
+            f"select _wstart, _wend, count(status), sum(status) "
+            f"from cp_vtick_state_ms.vst where ts = {T_ms} state_window(status);"
+        )
+        state_plan = self._plan(state_sql)
+        assert "Dynamic Query Control for Virtual Table Window" in state_plan, state_plan
+        tdSql.query(state_sql)
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 2, 1)
+        tdSql.checkData(0, 3, 7)
+
+        print("vtick state/interval merge semantics ........... [ passed ]")
+
+    def test_vtick_cross_block_detail(self):
+        """Detail scan reads the final block of one virtual tick.
+
+        A 4097-row nanosecond source with MAXROWS 4096 spans two data blocks. All
+        rows map to one virtual millisecond; the final row must not be lost when
+        the cached reader advances its physical cursor.
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.4.4.0
+
+        Labels: virtual, cross_precision, block_boundary, ci
+        """
+        T_ms = self.TS_MS
+        T_ns = self.TS_NS
+        tdSql.execute("drop database if exists cp_vtick_blk_ns;")
+        tdSql.execute("drop database if exists cp_vtick_blk_ms;")
+        tdSql.execute(
+            "create database cp_vtick_blk_ns precision 'ns' vgroups 1 "
+            "buffer 8 maxrows 4096 minrows 100;"
+        )
+        tdSql.execute("create database cp_vtick_blk_ms precision 'ms' vgroups 1 buffer 3;")
+        tdSql.execute("create table cp_vtick_blk_ns.src (ts timestamp, v int);")
+        for start in range(0, 4097, 512):
+            values = " ".join(
+                f"({T_ns + i}, {7 if i == 0 else 9 if i == 4096 else 8})"
+                for i in range(start, min(start + 512, 4097))
+            )
+            tdSql.execute(f"insert into cp_vtick_blk_ns.src values {values};")
+        tdSql.execute("flush database cp_vtick_blk_ns;")
+        tdSql.execute(
+            "create stable cp_vtick_blk_ms.vst (ts timestamp, v int) "
+            "tags(g int) virtual 1;"
+        )
+        tdSql.execute(
+            "create vtable cp_vtick_blk_ms.vct (v from cp_vtick_blk_ns.src.v) "
+            "using cp_vtick_blk_ms.vst tags(1);"
+        )
+
+        tdSql.query(
+            f"select cast(ts as bigint), v from cp_vtick_blk_ms.vst where ts = {T_ms};"
+        )
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, T_ms)
+        tdSql.checkData(0, 1, 9)
+
+        tdSql.query(
+            f"select count(*), first(v), last(v) "
+            f"from cp_vtick_blk_ms.vst where ts = {T_ms};"
+        )
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, 1)
+        tdSql.checkData(0, 1, 9)
+        tdSql.checkData(0, 2, 9)
+
+        agg_sql = f"select count(v), sum(v) from cp_vtick_blk_ms.vst where ts = {T_ms};"
+        agg_plan = self._plan(agg_sql)
+        assert "Dynamic Query Control for Virtual Stable Agg" in agg_plan, agg_plan
+        tdSql.query(agg_sql)
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, 1)
+        tdSql.checkData(0, 1, 9)
+
+        print("vtick detail across MAXROWS blocks ............ [ passed ]")
+
+    def test_vtick_first_last_negative_timestamp(self):
+        """FIRST+LAST over one negative microsecond row completes without replaying it.
+
+        The virtual millisecond continuation must use the cached physical reader
+        cursor and preserve the multi-pass scan count.
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.4.4.0
+
+        Labels: virtual, cross_precision, negative, first_last, ci
+        """
+        tdSql.execute("drop database if exists cp_neg_first_us;")
+        tdSql.execute("drop database if exists cp_neg_first_ms;")
+        tdSql.execute(
+            "create database cp_neg_first_us precision 'us' keep 525600000m "
+            "vgroups 1 buffer 3;"
+        )
+        tdSql.execute("create database cp_neg_first_ms precision 'ms' vgroups 1 buffer 3;")
+        tdSql.execute("create table cp_neg_first_us.src (ts timestamp, v int);")
+        tdSql.execute("insert into cp_neg_first_us.src values (-1, 1);")
+        tdSql.execute(
+            "create stable cp_neg_first_ms.vst (ts timestamp, v int) "
+            "tags(g int) virtual 1;"
+        )
+        tdSql.execute(
+            "create vtable cp_neg_first_ms.vct (v from cp_neg_first_us.src.v) "
+            "using cp_neg_first_ms.vst tags(1);"
+        )
+
+        tdSql.query(
+            "select first(v), last(v), count(v) from cp_neg_first_ms.vst;"
+        )
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, 1)
+        tdSql.checkData(0, 1, 1)
+        tdSql.checkData(0, 2, 1)
+
+        output = self._run_cli_query_with_timeout(
+            "select first(v), last(v) from cp_neg_first_ms.vst;"
+        )
+        assert self._integer_rows(output, 2) == [(1, 1)], output
+
+        print("vtick FIRST+LAST negative timestamp ........... [ passed ]")
+
+    def test_multisource_detail_short_long_blocks(self):
+        """Short and long sources in one shard keep an independent reader scan round.
+
+        The short source finishes its single pass first; continuing the long
+        source must not inherit that exhausted scan counter and lose its last
+        MAXROWS block.
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.4.4.0
+
+        Labels: virtual, cross_precision, block_boundary, multisource, ci
+        """
+        T_ms = self.TS_MS
+        tdSql.execute("drop database if exists cp_short_src;")
+        tdSql.execute("drop database if exists cp_short_vst;")
+        tdSql.execute(
+            "create database cp_short_src precision 'ms' vgroups 1 "
+            "buffer 8 maxrows 4096 minrows 100;"
+        )
+        tdSql.execute("create database cp_short_vst precision 'ms' vgroups 1 buffer 3;")
+        tdSql.execute("create table cp_short_src.a (ts timestamp, x int);")
+        tdSql.execute("create table cp_short_src.b (ts timestamp, y int);")
+        tdSql.execute(f"insert into cp_short_src.a values ({T_ms}, 7);")
+        for start in range(1, 4098, 512):
+            values = " ".join(
+                f"({T_ms + i}, {i})" for i in range(start, min(start + 512, 4098))
+            )
+            tdSql.execute(f"insert into cp_short_src.b values {values};")
+        tdSql.execute("flush database cp_short_src;")
+        tdSql.execute(
+            "create stable cp_short_vst.vst (ts timestamp, x int, y int) "
+            "tags(g int) virtual 1;"
+        )
+        tdSql.execute(
+            "create vtable cp_short_vst.vct "
+            "(x from cp_short_src.a.x, y from cp_short_src.b.y) "
+            "using cp_short_vst.vst tags(1);"
+        )
+
+        tdSql.query(
+            "select cast(ts as bigint), x, y from cp_short_vst.vst order by ts asc;"
+        )
+        tdSql.checkRows(4098)
+        tdSql.checkData(0, 0, T_ms)
+        tdSql.checkData(0, 1, 7)
+        tdSql.checkData(4097, 0, T_ms + 4097)
+        tdSql.checkData(4097, 2, 4097)
+
+        print("multisource short/long cached readers ......... [ passed ]")
+
+    def test_two_vchildren_same_physical_source_agg(self):
+        """Two logical virtual children may reference the same physical table.
+
+        Reopening the shared source UID must replace the cached reader state
+        instead of failing with a duplicate hash key, while preserving both
+        logical rows in the aggregate.
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.4.4.0
+
+        Labels: virtual, virtual_stable, aggregate, shared_source, ci
+        """
+        T_ms = self.TS_MS
+        tdSql.execute("drop database if exists cp_same_src;")
+        tdSql.execute("drop database if exists cp_same_vst;")
+        tdSql.execute("create database cp_same_src precision 'ms' vgroups 1 buffer 8;")
+        tdSql.execute("create database cp_same_vst precision 'ms' vgroups 1 buffer 3;")
+        tdSql.execute("create table cp_same_src.src (ts timestamp, v int);")
+        tdSql.execute(f"insert into cp_same_src.src values ({T_ms}, 7);")
+        tdSql.execute(
+            "create stable cp_same_vst.vst (ts timestamp, v int) "
+            "tags(g int) virtual 1;"
+        )
+        tdSql.execute(
+            "create vtable cp_same_vst.vct1 (v from cp_same_src.src.v) "
+            "using cp_same_vst.vst tags(1);"
+        )
+        tdSql.execute(
+            "create vtable cp_same_vst.vct2 (v from cp_same_src.src.v) "
+            "using cp_same_vst.vst tags(2);"
+        )
+
+        tdSql.query("select count(v), sum(v) from cp_same_vst.vst;")
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, 2)
+        tdSql.checkData(0, 1, 14)
+
+        print("two virtual children sharing one source ....... [ passed ]")
+
+    def test_first_ascending_early_termination(self):
+        """Ascending FIRST keeps the ability to skip remaining table blocks.
+
+        Once the first non-NULL value is known, later ascending blocks cannot
+        change FIRST. The multi-block plan must stop after the probe block,
+        matching descending LAST instead of loading every block.
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.4.4.0
+
+        Labels: virtual, first, pruning, block_boundary, ci
+        """
+        T_ms = self.TS_MS
+        tdSql.execute("drop database if exists cp_first_blk;")
+        tdSql.execute(
+            "create database cp_first_blk precision 'ms' vgroups 1 "
+            "buffer 8 maxrows 200 minrows 10;"
+        )
+        tdSql.execute("create table cp_first_blk.t (ts timestamp, v int);")
+        for batch in range(5):
+            start = batch * 200
+            values = " ".join(
+                f"({T_ms + i}, {i + 1})" for i in range(start, start + 200)
+            )
+            tdSql.execute(f"insert into cp_first_blk.t values {values};")
+            tdSql.execute("flush database cp_first_blk;")
+
+        tdSql.query("show local variables")
+        query_policy = dict((row[0], row[1]) for row in tdSql.queryResult)["queryPolicy"]
+        try:
+            # Early termination requires aggregation on the vnode so the table
+            # scan shares the FIRST accumulator state. Under qnode aggregation
+            # the scan runs below an exchange and must load all blocks.
+            tdSql.execute('alter local "queryPolicy" "1"')
+            for sql in (
+                "explain analyze verbose true select first(v) from cp_first_blk.t",
+                "explain analyze verbose true select last(v) from cp_first_blk.t",
+            ):
+                tdSql.query(sql)
+                plan = "\n".join(str(row[0]) for row in tdSql.queryResult)
+                match = re.search(r"total_blocks=(\d+)", plan)
+                assert match, plan
+                assert int(match.group(1)) == 2, plan
+
+            tdSql.query("select first(v) from cp_first_blk.t;")
+            tdSql.checkRows(1)
+            tdSql.checkData(0, 0, 1)
+        finally:
+            tdSql.execute(f'alter local "queryPolicy" "{query_policy}"')
+
+        print("ascending FIRST early termination ............. [ passed ]")
+
+    def test_descending_first_cross_block_prune(self):
+        """Descending mixed aggregation keeps older blocks for an active FIRST.
+
+        A nanosecond source spreads 4096 rows mapping to one millisecond across
+        MAXROWS blocks, followed by an older row.  In a mixed FIRST/LAST/COUNT
+        query, LAST/COUNT are skipped for this source while FIRST must still
+        visit the older block after the newer block is pruned.
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.4.4.0
+
+        Labels: virtual, cross_precision, first, pruning, block_boundary, ci
+        """
+        T_ns = self.TS_NS
+        tdSql.execute("drop database if exists cp_rvc_src;")
+        tdSql.execute("drop database if exists cp_rvc_vdb;")
+        tdSql.execute(
+            "create database cp_rvc_src precision 'ns' vgroups 1 "
+            "buffer 8 maxrows 4096 minrows 100;"
+        )
+        tdSql.execute("create database cp_rvc_vdb precision 'ms' vgroups 1 buffer 3;")
+        tdSql.execute("create table cp_rvc_src.a (ts timestamp, x int, y int);")
+        tdSql.execute("create table cp_rvc_src.b (ts timestamp, x int);")
+        tdSql.execute(f"insert into cp_rvc_src.a values ({T_ns}, 7, 100);")
+        for start in range(0, 4096, 512):
+            values = " ".join(
+                f"({T_ns + i}, 8)" for i in range(start, min(start + 512, 4096))
+            )
+            tdSql.execute(f"insert into cp_rvc_src.b values {values};")
+        tdSql.execute(f"insert into cp_rvc_src.b values ({T_ns - 1000000}, 1);")
+        tdSql.execute("flush database cp_rvc_src;")
+        tdSql.execute(
+            "create stable cp_rvc_vdb.vst (ts timestamp, x int, y int) "
+            "tags(g int) virtual 1;"
+        )
+        tdSql.execute(
+            "create vtable cp_rvc_vdb.vct_a "
+            "(x from cp_rvc_src.a.x, y from cp_rvc_src.a.y) "
+            "using cp_rvc_vdb.vst tags(1);"
+        )
+        tdSql.execute(
+            "create vtable cp_rvc_vdb.vct_b (x from cp_rvc_src.b.x) "
+            "using cp_rvc_vdb.vst tags(2);"
+        )
+
+        tdSql.query("select first(x), last(y), count(y) from cp_rvc_vdb.vst;")
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, 1)
+        tdSql.checkData(0, 1, 100)
+        tdSql.checkData(0, 2, 1)
+
+        print("descending FIRST cross-block pruning .......... [ passed ]")

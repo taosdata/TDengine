@@ -1,0 +1,31 @@
+import Link from '@docusaurus/Link';
+
+## 29. Oracle Read Parameters {#oracle-read-parameters}
+
+The following named query keys belong in the Oracle source DSN for `taosx run --from`. There are 13 keys, not standalone CLI options. For seven shared query keys, see [Shared Relational Query Parameters](../09-reference/03-dsn-and-parameters.md#relational-query-options). The table below lists only source-specific options. It excludes shared performance, health, transformation, and target-write parameters. For full operations and initial UI values, see [Oracle](../03-data-ingestion/05-databases/03-oracle.md).
+
+The address structure is `oracle://USER:PASSWORD@host:port/SERVICE_NAME`. Explicitly provide username, password, host, port, and source service identifier. Only the first address is used; multiple addresses are not a failover list. Keep source and target TDengine identities separate. Shell-quote the entire DSN and URL-encode reserved characters in SQL, passwords, paths, and time zone plus signs. Shell quoting does not replace URL encoding; plaintext credentials still enter process arguments.
+
+### 29.1 Connection and Session {#connection-and-session}
+
+| Parameter and type | When unset and units | Required and effective conditions | Usage |
+| --- | --- | --- | --- |
+| <Link id="oracle-source-min-connections" /> `min_connections`<br />32-bit unsigned integer | Read TAOSX_ORACLE_MIN_CONNECTIONS first; 5 if absent or parsing fails<br />Units: connections | Review against source connection quota; source connection pool establishment | Explicit DSN takes precedence over environment variables; invalid explicit values do not fall back. Effective minimum cannot exceed effective maximum. Even when setting only one, review environment variables and defaults together. Not read concurrency or windows per round. A client-parsable combination does not establish verified source capacity. |
+| <Link id="oracle-source-max-connections" /> `max_connections`<br />32-bit unsigned integer | Read TAOSX_ORACLE_MAX_CONNECTIONS first; 20 if absent or parsing fails<br />Units: connections | Review against source connection quota; source connection pool establishment | Explicit DSN takes precedence over environment variables. Actual maximum cannot be lower than minimum. Limits pool size; increasing it does not guarantee faster reads. Check read concurrency, target batches, and Oracle quotas separately. |
+| <Link id="oracle-source-connection-timeout" /> `connection_timeout`<br />Unsigned integer seconds, ultimately limited by the client's seconds range | Read TAOSX_ORACLE_TIMEOUT first; 20 if absent or parsing fails<br />Units: seconds | No; source pool idle connection recycling | Explicit DSN takes precedence over environment variables. Recycles idle connections in the pool, with recycling processed only on pool access. 0 disables this idle recycling. Despite the UI label Connection Timeout, this is not a timeout for connection establishment, pool acquisition, SQL execution, or sample requests. It cannot stop slow queries. |
+
+### 29.2 Queries and Windows {#queries-and-windows}
+
+| Parameter and type | When unset and units | Required and effective conditions | Usage |
+| --- | --- | --- | --- |
+| <Link id="oracle-source-sql" /> `sql`<br />Oracle SQL query template | No default<br />Units: none | Yes; sampling and production reads | At least one paired start/end set. Datetime expands to `TO_DATE` at second precision; do not add quotation marks. Scheduled mode accepts complete datetime, `_no_tz`, or `_date` pairs as cursors; a `_time` pair alone does not meet scheduled requirements. The template does not add `WHERE`; user SQL determines operators. Column aliases must match actual mappings. URL-encode SQL reserved characters in DSNs. |
+| <Link id="oracle-source-run-mode" /> `run_mode`<br />continuous or scheduled_window; case-sensitive | continuous<br />Units: none | No; selects continuous reads or single-round scheduled-window path | continuous reads history, then queries visible windows continuously, ending at a configured historical endpoint. scheduled_window processes only a bounded number of safely visible windows per round. Scheduled mode requires whole-second start/end, end after start, and interval of at least one whole second. Safe boundary is current time minus delay, capped by end and truncated down to whole seconds. Unknown or empty values error. Returning from a round does not mean all source history is caught up. Cron and trigger periods are not this query key. |
+| <Link id="oracle-source-max-windows-per-run" /> `max_windows_per_run`<br />Integer from 1 through 1000, inclusive | 24<br />Units: windows per round | No; limits work per scheduled round; values validated in all modes | The round ends when its budget is reached; subsequent rounds continue the backlog. Not total windows, concurrency, or per-second throughput. A boundary advances only after window success and target confirmation. Failures retain unconfirmed ranges for later retries; business data still needs checking. Continuous mode does not use the budget, but invalid values still fail configuration. |
+
+### 29.3 Entry Point Differences and Verification {#entry-point-differences-and-verification}
+
+Bare integers for shared window durations are parsed as seconds. For specific defaults and conditions, see the shared reference above; do not infer them from prefilled UI values. No source SQL template automatically adds time conditions. Verify TLS, source permissions, data writes, and recovery separately.
+
+Oracle sets the source connection session time zone. Continuous mode uses a fixed 10-second minimum real-time window, with no `live_sync_min_window` query key. Scheduled mode additionally requires whole-second start/end, a whole-second window of at least 1 second, end after start, and paired datetime or date placeholders. A time-only pair is not accepted as a scheduled cursor.
+
+`run_mode=scheduled_window` selects only a single round of window reads. It configures neither Cron nor a period in the source DSN and does not automatically retrigger one CLI invocation. Configure task schedules in the taosExplorer entry point described in the Oracle guide. Standalone CLI has no persistent service-task identity and cannot therefore promise checkpoint retention across invocations.

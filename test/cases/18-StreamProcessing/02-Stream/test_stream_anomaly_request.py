@@ -133,6 +133,9 @@ class TestStreamAnomalyRequest:
                                for col in data for value in col), payload
                     with owner.lock:
                         owner.requests.append((raw, payload))
+                    if payload["option"].endswith("test_error=1"):
+                        self.reply(200, {"rows": -1, "msg": "test analysis error"})
+                        return
                     self.reply(200, {"rows": 1, "res": [[data[0][0], data[0][-1]]],
                                      "mask": [(1 << (columns - 1)) - 1]})
                 except Exception as exc:
@@ -244,6 +247,15 @@ class TestStreamAnomalyRequest:
                         f"anomaly_window({keys},'algo=ksigma,wncheck=0')",
                         expectErrInfo="not enough", fullMatched=False)
         assert len(self.requests) == start, "insufficient primary input reached the anode"
+
+        # Non-aggregate SELECT expressions are rejected before reaching the anode.
+        tdSql.error(f"select abs(c1) from {self.db}.single_tb "
+                    "anomaly_window(c1,'algo=ksigma,wncheck=0')",
+                    expectErrInfo="not supported in ANOMALY_WINDOW select list", fullMatched=False)
+        tdSql.error(f"select c1 from {self.db}.single_tb "
+                    "anomaly_window(c1,'algo=ksigma,wncheck=0')",
+                    expectErrInfo="not supported in ANOMALY_WINDOW select list", fullMatched=False)
+        assert len(self.requests) == start
         print("single-column models ignore NULL and non-finite extra keys [ passed ]")
 
     def do_placeholder_qualified_keys(self):
@@ -290,6 +302,71 @@ class TestStreamAnomalyRequest:
             received.add(meter)
         assert received == {0, 1}, received
         print("placeholder-qualified anomaly columns and per-subtable history [ passed ]")
+
+    def do_sparse_groups(self):
+        samples = f"{self.db}.samples"
+        ticks = f"{self.db}.ticks"
+        result = f"{self.db}.sparse_result"
+        tdSql.execute(f"create stable {samples} (ts timestamp, v int) tags (meter int)")
+        tdSql.execute(f"create table {ticks} (ts timestamp, v int)")
+        tdSql.execute(f"create table {result} (ts timestamp, we timestamp)")
+        for meter in (0, 1):
+            tdSql.execute(f"create table {self.db}.samples_{meter} using {samples} tags ({meter})")
+
+        window = "anomaly_window(v,'algo=ksigma,wncheck=0')"
+        expected_windows = []
+        for phase, sizes in enumerate(((9, 10), (10, 12))):
+            start = self.BASE_TS + phase * self.WINDOW_MS
+            valid_meter = 1 - phase
+            for meter, size in enumerate(sizes):
+                first = start + 100 * (meter + 1)
+                timestamps = list(range(first, first + size))
+                vals = [i if meter == valid_meter or i < 9 else "NULL" for i in range(size)]
+                values = " ".join(f"({ts},{v})" for ts, v in zip(timestamps, vals))
+                table = f"{self.db}.samples_{meter}"
+                tdSql.execute(f"insert into {table} values {values}")
+                if meter == valid_meter:
+                    expected_ts = timestamps
+                else:
+                    tdSql.error(f"select count(*) from {table} where ts >= {start} {window}",
+                                expectErrInfo="not enough", fullMatched=False)
+
+            request_start = len(self.requests)
+            tdSql.execute(f"insert into {ticks} values ({start + 1000}, 1)")
+            if phase == 0:
+                tdSql.execute(f"create stream {self.db}.s_sparse count_window(1) from {ticks} "
+                              f"stream_options(fill_history_first({start})) into {result} as "
+                              f"select _wstart as ts, _wend as we from {samples} "
+                              f"where ts > _twstart - 1s and ts <= _twstart partition by tbname {window}")
+
+            expected_windows.append((expected_ts[0], expected_ts[-1]))
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                status = self.query("select status,message from information_schema.ins_streams "
+                                    f"where db_name='{self.db}' and stream_name='s_sparse'")
+                assert not any(row[0] == "Failed" for row in status), status
+                rows = self.query(f"select cast(ts as bigint), cast(we as bigint) from {result} order by ts")
+                if rows == expected_windows and status and status[0][0] == "Running":
+                    break
+                time.sleep(0.2)
+            else:
+                raise AssertionError((status, rows, expected_windows))
+            with self.lock:
+                assert not self.errors, self.errors
+                assert {tuple(p["data"][0]) for _, p in self.requests[request_start:]} == {tuple(expected_ts)}
+
+        tdSql.error(f"select count(*) from {self.db}.samples_0 where ts >= {start} "
+                    "anomaly_window(v,'algo=ksigma,wncheck=0,test_error=1')",
+                    expectErrInfo="anode return error", fullMatched=False)
+        tdSql.execute(f"create table {self.db}.oversized (ts timestamp, v int)")
+        # ANALY_ANOMALY_WINDOW_MAX_ROWS is 40000; insert one row past the cap.
+        oversized_rows = 40001
+        for offset in range(0, oversized_rows, 1000):
+            values = " ".join(f"({self.BASE_TS + i},1)"
+                              for i in range(offset, min(offset + 1000, oversized_rows)))
+            tdSql.execute(f"insert into {self.db}.oversized values {values}")
+        tdSql.error(f"select count(*) from {self.db}.oversized {window}",
+                    expectErrInfo="too many input rows", fullMatched=False)
 
     def do_anomaly_request(self):
         self.db = f"anomaly_req_{uuid.uuid4().hex[:8]}"
@@ -347,6 +424,7 @@ class TestStreamAnomalyRequest:
             self.wait_output(3)
             self.check_requests(start)
             self.do_placeholder_qualified_keys()
+            self.do_sparse_groups()
             print("anomaly expression, aligned finite input, history and restart [ passed ]")
         finally:
             try:
@@ -371,6 +449,7 @@ class TestStreamAnomalyRequest:
         5. Verify ignored NULL/non-finite keys do not change single-column model input.
         6. Compare lowercase, uppercase and mixed-case names for all four single-column models.
         7. Check placeholder-qualified anomaly columns with per-subtable historical interval triggers.
+        8. Skip sparse groups in historical and live calculations and verify adjacent groups produce results.
 
         Catalog:
             - Stream:AnomalyWindow
@@ -386,6 +465,7 @@ class TestStreamAnomalyRequest:
             - 2026-11-05 Peng Rongkun Cover ignored keys for single-column models.
             - 2026-11-05 Peng Rongkun Cover case-insensitive single-column algorithm names.
             - 2026-11-12 Peng Rongkun Cover placeholder-qualified columns in anomaly windows.
+            - 2026-12-08 Haojun Liao Cover the raised anomaly window row cap.
 
         """
         self.do_anomaly_request()

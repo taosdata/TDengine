@@ -770,3 +770,92 @@ _OVER:
   return 0;
 #endif
 }
+
+// Persist keys received from the cluster, switch the in-memory keys over and record the confirmed marker.
+// The existing key files are backed up first; if the backup fails nothing is overwritten.
+int32_t dmApplyKeySyncRsp(const SKeySyncRsp *rsp) {
+#if defined(TD_ENTERPRISE) && defined(TD_HAS_TAOSK)
+  char masterKeyFile[PATH_MAX] = {0};
+  char derivedKeyFile[PATH_MAX] = {0};
+  snprintf(masterKeyFile, sizeof(masterKeyFile), "%s%sdnode%sconfig%smaster.bin", tsDataDir, TD_DIRSEP, TD_DIRSEP,
+           TD_DIRSEP);
+  snprintf(derivedKeyFile, sizeof(derivedKeyFile), "%s%sdnode%sconfig%sderived.bin", tsDataDir, TD_DIRSEP, TD_DIRSEP,
+           TD_DIRSEP);
+
+  int32_t cfgAlgorithm = rsp->cfgAlgorithm != 0 ? rsp->cfgAlgorithm : rsp->algorithm;
+  int32_t metaAlgorithm = rsp->metaAlgorithm != 0 ? rsp->metaAlgorithm : rsp->algorithm;
+
+  char oldFp[KEY_FINGERPRINT_HEX_LEN + 1] = {0};
+  char newFp[KEY_FINGERPRINT_HEX_LEN + 1] = {0};
+  taosCalcKeyFingerprint(oldFp);
+  taosCalcKeyFingerprintEx(rsp->svrKey, rsp->dbKey, rsp->cfgKey, rsp->metaKey, rsp->dataKey, rsp->algorithm,
+                           rsp->keyVersion, newFp);
+
+  int32_t code = taosBackupKeyFiles();
+  if (code != 0) {
+    dError("failed to back up encryption key files, keys are NOT overwritten, since %s", tstrerror(code));
+    return code;
+  }
+
+  dWarn("overwriting local encryption keys with cluster keys, keyVersion:%d -> %d, fingerprint:%.8s -> %.8s",
+        tsEncryptKeyVersion, rsp->keyVersion, oldFp, newFp);
+
+  // master.bin and derived.bin are written one after the other; if the second write fails the pair on
+  // disk no longer matches. Keep rollback copies of the originals and put them back on failure.
+  char masterRb[PATH_MAX + 16] = {0};
+  char derivedRb[PATH_MAX + 16] = {0};
+  snprintf(masterRb, sizeof(masterRb), "%s.rollback", masterKeyFile);
+  snprintf(derivedRb, sizeof(derivedRb), "%s.rollback", derivedKeyFile);
+  bool hasMasterRb = taosCheckExistFile(masterKeyFile) && taosCopyFile(masterKeyFile, masterRb) >= 0;
+  bool hasDerivedRb = taosCheckExistFile(derivedKeyFile) && taosCopyFile(derivedKeyFile, derivedRb) >= 0;
+
+  code = taoskSaveEncryptKeys(masterKeyFile, derivedKeyFile, rsp->svrKey, rsp->dbKey, rsp->cfgKey, rsp->metaKey,
+                              rsp->dataKey, rsp->algorithm, cfgAlgorithm, metaAlgorithm, rsp->keyVersion,
+                              rsp->createTime, rsp->svrKeyUpdateTime, rsp->dbKeyUpdateTime);
+  if (code != 0) {
+    dError("failed to save encryption keys since %s, rolling back the key files", tstrerror(code));
+    if (hasMasterRb && taosRenameFile(masterRb, masterKeyFile) != 0) {
+      dError("failed to roll back %s, restore it from the .bak file manually", masterKeyFile);
+    }
+    if (hasDerivedRb && taosRenameFile(derivedRb, derivedKeyFile) != 0) {
+      dError("failed to roll back %s, restore it from the .bak file manually", derivedKeyFile);
+    }
+    return code;
+  }
+  if (hasMasterRb) (void)taosRemoveFile(masterRb);
+  if (hasDerivedRb) (void)taosRemoveFile(derivedRb);
+
+  tstrncpy(tsSvrKey, rsp->svrKey, sizeof(tsSvrKey));
+  tstrncpy(tsDbKey, rsp->dbKey, sizeof(tsDbKey));
+  tstrncpy(tsCfgKey, rsp->cfgKey, sizeof(tsCfgKey));
+  tstrncpy(tsMetaKey, rsp->metaKey, sizeof(tsMetaKey));
+  tstrncpy(tsDataKey, rsp->dataKey, sizeof(tsDataKey));
+  tsEncryptAlgorithmType = rsp->algorithm;
+  tsCfgAlgorithm = cfgAlgorithm;
+  tsMetaAlgorithm = metaAlgorithm;
+  tsEncryptKeyVersion = rsp->keyVersion;
+  tsEncryptKeyCreateTime = rsp->createTime;
+  tsSvrKeyUpdateTime = rsp->svrKeyUpdateTime;
+  tsDbKeyUpdateTime = rsp->dbKeyUpdateTime;
+  tsUseTaoskEncryption = true;
+
+  // keep the legacy data key and its checksum (reported in status messages) consistent with DATA_KEY
+  int32_t keyLen = (int32_t)strlen(tsDataKey);
+  if (keyLen > ENCRYPT_KEY_LEN) keyLen = ENCRYPT_KEY_LEN;
+  memset(tsEncryptKey, 0, ENCRYPT_KEY_LEN + 1);
+  memcpy(tsEncryptKey, tsDataKey, keyLen);
+  tsEncryptionKeyChksum = taosCalcChecksum(0, (const uint8_t *)tsEncryptKey, strlen(tsEncryptKey));
+  tsEncryptionKeyStat = ENCRYPT_KEY_STAT_LOADED;
+  tsLocalKeyVersion = rsp->keyVersion;
+
+  code = taosWriteKeyConfirmed(newFp);
+  if (code != 0) {
+    // keys are in place but unconfirmed: the next start will sync again, so this is not fatal
+    dWarn("failed to write key confirmed marker since %s", tstrerror(code));
+    code = 0;
+  }
+  return code;
+#else
+  return 0;
+#endif
+}

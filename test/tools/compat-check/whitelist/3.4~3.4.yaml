@@ -120,6 +120,7 @@ modified_tables:
 - table: INS_VIRTUAL_CHILD_COLUMNS
   added_columns:
   - col_type
+  - source_type
 - table: INS_USERS
   added_columns:
   - sec_levels

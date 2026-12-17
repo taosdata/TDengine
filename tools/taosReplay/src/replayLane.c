@@ -348,13 +348,20 @@ TAOS_STMT *replayLaneFindStmt(SReplayShared *sh, int32_t sessionIdx, uint64_t re
 
 TAOS_STMT *replayLaneFindStmtWithConn(SReplayShared *sh, int32_t sessionIdx, uint64_t recordedId,
                                       uint64_t *connId) {
+  return replayLaneFindStmtWithState(sh, sessionIdx, recordedId, connId, NULL);
+}
+
+TAOS_STMT *replayLaneFindStmtWithState(SReplayShared *sh, int32_t sessionIdx, uint64_t recordedId,
+                                       uint64_t *connId, bool *filterExcluded) {
   TAOS_STMT *out = NULL;
   int32_t    i;
+  if (filterExcluded != NULL) *filterExcluded = false;
   (void)taosThreadMutexLock(&sh->mapLock);
   for (i = 0; i < sh->stmtCount; ++i) {
     if (sh->stmts[i].sessionIdx == sessionIdx && sh->stmts[i].recordedId == recordedId) {
       out = sh->stmts[i].stmt;
       if (connId != NULL) *connId = sh->stmts[i].connId;
+      if (filterExcluded != NULL) *filterExcluded = sh->stmts[i].filterExcluded;
       break;
     }
   }
@@ -370,6 +377,20 @@ void replayLaneSetStmtShape(SReplayShared *sh, int32_t sessionIdx, uint64_t reco
     if (entry->sessionIdx != sessionIdx || entry->recordedId != recordedId || entry->stmt == NULL) continue;
     entry->stmtColCount = colCount;
     entry->stmtShapeKnown = known;
+    break;
+  }
+  (void)taosThreadMutexUnlock(&sh->mapLock);
+}
+
+void replayLaneResetStmtPrepare(SReplayShared *sh, int32_t sessionIdx, uint64_t recordedId,
+                                bool filterExcluded) {
+  (void)taosThreadMutexLock(&sh->mapLock);
+  for (int32_t index = 0; index < sh->stmtCount; ++index) {
+    SReplayStmtEntry *entry = &sh->stmts[index];
+    if (entry->sessionIdx != sessionIdx || entry->recordedId != recordedId || entry->stmt == NULL) continue;
+    entry->stmtColCount = 0;
+    entry->stmtShapeKnown = false;
+    entry->filterExcluded = filterExcluded;
     break;
   }
   (void)taosThreadMutexUnlock(&sh->mapLock);
@@ -392,19 +413,40 @@ bool replayLaneGetStmtShape(SReplayShared *sh, int32_t sessionIdx, uint64_t reco
   return found;
 }
 
+void replayLaneSetStmtFilterExcluded(SReplayShared *sh, int32_t sessionIdx, uint64_t recordedId,
+                                     bool excluded) {
+  (void)taosThreadMutexLock(&sh->mapLock);
+  for (int32_t index = 0; index < sh->stmtCount; ++index) {
+    SReplayStmtEntry *entry = &sh->stmts[index];
+    if (entry->sessionIdx != sessionIdx || entry->recordedId != recordedId ||
+        entry->stmt == NULL)
+      continue;
+    entry->filterExcluded = excluded;
+    break;
+  }
+  (void)taosThreadMutexUnlock(&sh->mapLock);
+}
+
 TAOS_STMT2 *replayLaneFindStmt2(SReplayShared *sh, int32_t sessionIdx, uint64_t recordedId) {
   return replayLaneFindStmt2WithConn(sh, sessionIdx, recordedId, NULL);
 }
 
 TAOS_STMT2 *replayLaneFindStmt2WithConn(SReplayShared *sh, int32_t sessionIdx, uint64_t recordedId,
                                         uint64_t *connId) {
+  return replayLaneFindStmt2WithState(sh, sessionIdx, recordedId, connId, NULL);
+}
+
+TAOS_STMT2 *replayLaneFindStmt2WithState(SReplayShared *sh, int32_t sessionIdx, uint64_t recordedId,
+                                         uint64_t *connId, bool *filterExcluded) {
   TAOS_STMT2 *out = NULL;
   int32_t     i;
+  if (filterExcluded != NULL) *filterExcluded = false;
   (void)taosThreadMutexLock(&sh->mapLock);
   for (i = 0; i < sh->stmtCount; ++i) {
     if (sh->stmts[i].sessionIdx == sessionIdx && sh->stmts[i].recordedId == recordedId) {
       out = sh->stmts[i].stmt2;
       if (connId != NULL) *connId = sh->stmts[i].connId;
+      if (filterExcluded != NULL) *filterExcluded = sh->stmts[i].filterExcluded;
       break;
     }
   }
@@ -421,6 +463,21 @@ void replayLaneSetStmt2Shape(SReplayShared *sh, int32_t sessionIdx, uint64_t rec
     entry->stmt2ColCount = colCount;
     entry->stmt2TagCount = tagCount;
     entry->stmt2ShapeKnown = known;
+    break;
+  }
+  (void)taosThreadMutexUnlock(&sh->mapLock);
+}
+
+void replayLaneResetStmt2Prepare(SReplayShared *sh, int32_t sessionIdx, uint64_t recordedId,
+                                 bool filterExcluded) {
+  (void)taosThreadMutexLock(&sh->mapLock);
+  for (int32_t index = 0; index < sh->stmtCount; ++index) {
+    SReplayStmtEntry *entry = &sh->stmts[index];
+    if (entry->sessionIdx != sessionIdx || entry->recordedId != recordedId || entry->stmt2 == NULL) continue;
+    entry->stmt2ColCount = 0;
+    entry->stmt2TagCount = 0;
+    entry->stmt2ShapeKnown = false;
+    entry->filterExcluded = filterExcluded;
     break;
   }
   (void)taosThreadMutexUnlock(&sh->mapLock);
@@ -444,6 +501,20 @@ bool replayLaneGetStmt2Shape(SReplayShared *sh, int32_t sessionIdx, uint64_t rec
   return found;
 }
 
+void replayLaneSetStmt2FilterExcluded(SReplayShared *sh, int32_t sessionIdx, uint64_t recordedId,
+                                      bool excluded) {
+  (void)taosThreadMutexLock(&sh->mapLock);
+  for (int32_t index = 0; index < sh->stmtCount; ++index) {
+    SReplayStmtEntry *entry = &sh->stmts[index];
+    if (entry->sessionIdx != sessionIdx || entry->recordedId != recordedId ||
+        entry->stmt2 == NULL)
+      continue;
+    entry->filterExcluded = excluded;
+    break;
+  }
+  (void)taosThreadMutexUnlock(&sh->mapLock);
+}
+
 bool replayLaneAddStmt(SReplayShared *sh, int32_t sessionIdx, uint64_t recordedId, uint64_t connId,
                        TAOS_STMT *stmt, TAOS_STMT2 *stmt2) {
   bool full = false;
@@ -457,6 +528,7 @@ bool replayLaneAddStmt(SReplayShared *sh, int32_t sessionIdx, uint64_t recordedI
     sh->stmts[sh->stmtCount].stmt2 = stmt2;
     sh->stmts[sh->stmtCount].stmtShapeKnown = false;
     sh->stmts[sh->stmtCount].stmt2ShapeKnown = false;
+    sh->stmts[sh->stmtCount].filterExcluded = false;
     sh->stmtCount++;
   } else {
     full = true;

@@ -75,7 +75,7 @@ The formats below use TDengine datetime format patterns. `HH24` represents the h
 - A timestamp may also be a long integer representing elapsed time since UTC `1970-01-01 00:00:00`. The unit of the integer follows database precision: milliseconds, microseconds, or nanoseconds.
 - Time expressions support addition and subtraction, e.g. `NOW - 2h` means 2 hours before now. See [Time Units](#time-units).
 
-Default timestamp precision is milliseconds. When creating a database, set microseconds or nanoseconds with `PRECISION`.
+Default timestamp precision is milliseconds. When creating a database, set microseconds or nanoseconds with `PRECISION`. Different databases can use different timestamp precisions; virtual tables and federated queries can reference time columns from databases with different precisions.
 
 ```sql
 CREATE DATABASE db_name
@@ -95,6 +95,16 @@ Specify a length when using `BINARY` or `VARCHAR`, e.g. `BINARY(20)` stores up t
 ### NCHAR
 
 `NCHAR` stores strings that include multi-byte characters (e.g. Chinese). Each `NCHAR` character occupies 4 bytes. Specify character length when using it, e.g. `NCHAR(10)` stores up to 10 `NCHAR` characters. Writing a string longer than declared returns an error.
+
+### Charset Priority
+
+The charset determines the encoding used for string literals, comparisons between `NCHAR` and `VARCHAR`, function processing, and `CAST` conversion. Charset settings take effect in the following priority order:
+
+1. Connection-level (session-level) charset: set through `TSDB_OPTION_CONNECTION_CHARSET` in the C API `taos_options_connection` or the corresponding connection parameter of a connector. It affects only the current connection.
+2. Client-global charset: the `charset` setting in `taos.cfg`, or the `TSDB_OPTION_CHARSET` setting of the C API `taos_options`. It is the default when the connection does not set a charset.
+3. System default charset: detected from the operating system when the client is not configured.
+
+The connection-level setting takes precedence over the client-global setting. When the connection-level setting is absent, the client-global setting is used; if that is also unset, the system default charset is used.
 
 ### VARBINARY
 

@@ -19,6 +19,7 @@
 #define _TD_MND_XNODE_H_
 
 #include "mndInt.h"
+#include "tjson.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -173,6 +174,7 @@ typedef enum {
 } EXnodeTaskDesiredState;
 
 int32_t mndInitXnode(SMnode* pMnode);
+int32_t mndCheckXnodedResponse(SRpcMsg *pReq, SJson *pJson);
 void    mndCleanupXnode(SMnode* pMnode);
 void    mndRetrieveTasks(SMnode* pMnode, SArray* pFc, SArray* pAd);
 void    mndXnodeHandleBecomeLeader(SMnode* pMnode);

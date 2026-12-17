@@ -139,6 +139,131 @@ class TestStreamVtableTagRefPreFilter:
             tdSql.execute(f"drop database if exists {db} force")
             tdSql.execute(f"drop database if exists {src_db} force")
 
+    def test_prefilter_on_tag_ref_from_normal_table_sources(self):
+        """Stream: PRE_FILTER over a TAG referenced from a normal / virtual normal table
+
+        ``checkTagRef`` accepts a normal table and a virtual normal table as tag-ref
+        sources: both carry table-level constant tags (``ntbEntry.schemaTag`` /
+        ``ntbEntry.pTags``). The stream reader resolves the chain through
+        ``vnodeResolveVTableTagChain``, which only accepted child tables - a physical
+        normal table source was reported as a missing column, and a virtual normal
+        table source was looked up in the *row* schema, so a legal reference became a
+        terminating REF_COL_NOT_EXIST (and, before the item code was propagated, a
+        silent retry that surfaced as STREAM_TASK_NOT_EXIST).
+
+        One stream per source kind filters on the referenced TAG; the matching vtable
+        must contribute a window and the non-matching one must be filtered out.
+
+        Catalog:
+            - Streams:VirtualTable
+
+        Since: v3.4.3.6
+
+        Labels: common,ci,stream,vtable
+
+        Feishu: None
+
+        History:
+            - 2026-11-30 Created. Tag chains must read a normal table's table-level
+              TAG and a virtual normal table's TAG the same way the query path does.
+        """
+        db = "vtb_pf_ntbsrc"
+        src_db = "vtb_pf_ntbsrc_src"
+        s_ntb, s_vntb = "s_ref_ntb", "s_ref_vntb"
+
+        tdCom.create_snode_if_not_exists()
+        try:
+            tdSql.execute(f"create database {src_db} vgroups 1")
+            tdSql.execute(f"create database {db} vgroups 1")
+            tdSql.execute(f"use {db}")
+
+            # Physical layer read by the virtual child tables.
+            tdSql.execute(
+                f"create stable {src_db}.meters (ts timestamp, v double, st tinyint) tags (dev varchar(32))"
+            )
+            tdSql.execute(f"create table {src_db}.well1 using {src_db}.meters tags ('W-1')")
+            tdSql.execute(f"create table {src_db}.well2 using {src_db}.meters tags ('W-2')")
+
+            # Tag-ref source kind 1: normal tables with owned tags.
+            tdSql.execute("create table cfg_n_match (ts timestamp, dummy int) tags (model varchar(64) = 'M1')")
+            tdSql.execute("create table cfg_n_other (ts timestamp, dummy int) tags (model varchar(64) = 'X1')")
+            # Tag-ref source kind 2: virtual normal tables with owned tags.
+            tdSql.execute(
+                f"create vtable cfg_v_match (ts timestamp, d tinyint from {src_db}.well1.st) "
+                "tags (model varchar(64) = 'M2')"
+            )
+            tdSql.execute(
+                f"create vtable cfg_v_other (ts timestamp, d tinyint from {src_db}.well2.st) "
+                "tags (model varchar(64) = 'X2')"
+            )
+
+            tdSql.execute(
+                "create stable vst (ts timestamp, v double, st tinyint) "
+                "tags (`型号Tag` varchar(64), `设备Tag` varchar(64)) virtual 1"
+            )
+            tdSql.execute(
+                f"create vtable vt_match (v from {src_db}.well1.v, st from {src_db}.well1.st) "
+                "using vst tags (from cfg_n_match.model, 'DEV-1')"
+            )
+            tdSql.execute(
+                f"create vtable vt_other (v from {src_db}.well2.v, st from {src_db}.well2.st) "
+                "using vst tags (from cfg_n_other.model, 'DEV-2')"
+            )
+            # A second stable: the same physical children, TAG referenced from a vntb.
+            tdSql.execute(
+                "create stable vst2 (ts timestamp, v double, st tinyint) "
+                "tags (`型号Tag` varchar(64), `设备Tag` varchar(64)) virtual 1"
+            )
+            tdSql.execute(
+                f"create vtable vt2_match (v from {src_db}.well1.v, st from {src_db}.well1.st) "
+                "using vst2 tags (from cfg_v_match.model, 'DEV-1')"
+            )
+            tdSql.execute(
+                f"create vtable vt2_other (v from {src_db}.well2.v, st from {src_db}.well2.st) "
+                "using vst2 tags (from cfg_v_other.model, 'DEV-2')"
+            )
+
+            # The output TAG expression has to come from the partition list, so the
+            # literal output tag must be partitioned on as well.
+            stream_sql = (
+                "event_window(start with st > 0 end with st <= 0) "
+                "from {vst} partition by tbname, `设备Tag` "
+                "stream_options(pre_filter(`型号Tag` = 'M{idx}') | ignore_disorder) "
+                "into {res} tags(`设备Tag` varchar(32) as `设备Tag`) as "
+                "select _twstart as ws, count(*) as n from %%tbname "
+                "where ts >= _twstart and ts < _twend"
+            )
+            # Source kind 1 (normal table) and kind 2 (virtual normal table).
+            tdSql.execute(
+                f"create stream {s_ntb} "
+                + stream_sql.format(vst="vst", res="res_ntb", idx=1),
+                queryTimes=1,
+            )
+            tdSql.execute(
+                f"create stream {s_vntb} "
+                + stream_sql.format(vst="vst2", res="res_vntb", idx=2),
+                queryTimes=1,
+            )
+            tdStream.checkStreamStatus(s_ntb)
+            tdStream.checkStreamStatus(s_vntb)
+
+            ts = int(time.time() * 1000) // 1000 * 1000
+            tdSql.execute(f"insert into {src_db}.well1 values ({ts}, 100.5, 1) ({ts + 1000}, 100.6, 1)")
+            tdSql.execute(f"insert into {src_db}.well1 values ({ts + 2000}, 100.7, 0)")
+            tdSql.execute(f"insert into {src_db}.well2 values ({ts}, 200.5, 1) ({ts + 1000}, 200.6, 1)")
+            tdSql.execute(f"insert into {src_db}.well2 values ({ts + 2000}, 200.7, 0)")
+
+            # Only the matching vtable may fire, for both source kinds. A resolver that
+            # rejects these sources leaves the stream Failed and produces no window.
+            for res in ("res_ntb", "res_vntb"):
+                tdSql.checkResultsByArray(f"select sum(n) from {db}.{res}", [(2,)], retry=60)
+                tdSql.checkResultsByArray(f"select count(*) from {db}.{res}", [(1,)], retry=1)
+        finally:
+            tdSql.execute(f"drop stream if exists {db}.{s_ntb}")
+            tdSql.execute(f"drop stream if exists {db}.{s_vntb}")
+            tdSql.execute(f"drop database if exists {db} force")
+            tdSql.execute(f"drop database if exists {src_db} force")
+
     def test_tag_filter_cache_bypasses_ref_tag_update(self):
         """Tag filter cache must not serve a vtable list built from a ref TAG
 
@@ -349,9 +474,17 @@ class TestStreamVtableTagRefPreFilter:
             - 2026-10-28 Created. The resolver bailed out at the first unresolved uid
               and both grouping call sites ignored the error, so one broken reference
               merged the remaining groups together.
+            - 2026-11-26 Also assert the reported error. vnodeResolveVTableTagChain used
+              to replace the item code with TSDB_CODE_INVALID_MSG, which hid the missing
+              reference and (in a stream) turned into STREAM_TASK_NOT_EXIST.
+            - 2026-11-30 Assert the error of the plain query on the plain query path
+              (VTABLE_SRC_TABLE_NOT_EXIST, which names the missing table) and verify the
+              stream-side "Last error" separately: the previously added but unfixed
+              assertion expected the stream-only wording from the executor path.
         """
         db = "vtb_ref_fail"
         src_db = "vtb_ref_fail_src"
+        stream = "s_ref_fail"
         tdCom.create_snode_if_not_exists()
         try:
             tdSql.execute(f"create database {src_db} vgroups 1")
@@ -386,8 +519,74 @@ class TestStreamVtableTagRefPreFilter:
 
             # vt_gone's reference can no longer be resolved while vt_a/vt_b still can.
             tdSql.execute("drop table cfg_gone")
-            tdSql.error("select `型号Tag`, count(*) from vst group by `型号Tag`")
+            # A plain query resolves vtable references in the executor, which upgrades a
+            # missing source table to VTABLE_SRC_TABLE_NOT_EXIST ("Virtual table source
+            # table does not exist: <db>.<table>"). It never reaches the stream-side
+            # resolver this case is about, so it must not be asserted with the
+            # stream-only wording.
+            tdSql.error(
+                "select `型号Tag`, count(*) from vst group by `型号Tag`",
+                expectErrInfo="Virtual table source table does not exist",
+                fullMatched=False,
+            )
+
+            # The stream path must report the same broken reference as its own cause, and
+            # must keep it on later failure rounds. Before the fix the item code degraded
+            # to TSDB_CODE_INVALID_MSG, the trigger retried the pull instead of failing
+            # fast, the reader was undeployed meanwhile and the stream ended up Failed
+            # with "Stream task does not exist", losing the real reason.
+            tdSql.execute(
+                f"create stream {stream} event_window(start with st > 0 end with st <= 0) "
+                "from vst partition by tbname, `设备Tag` "
+                "stream_options(pre_filter(`型号Tag` = 'A') | ignore_disorder) "
+                "into res tags(`设备Tag` varchar(32) as `设备Tag`) as "
+                "select _twstart as ws, count(*) as n from %%tbname "
+                "where ts >= _twstart and ts < _twend",
+                queryTimes=1,
+            )
+            # A row is needed for the reader to evaluate the tag condition.
+            ts = int(time.time() * 1000) // 1000 * 1000
+            tdSql.execute(f"insert into {src_db}.well1 values ({ts}, 100.5, 1) ({ts + 1000}, 100.6, 0)")
+
+            def stream_failed_message():
+                tdSql.query(
+                    "select status, message from information_schema.ins_streams "
+                    f"where db_name = '{db}' and stream_name = '{stream}'"
+                )
+                if tdSql.queryRows < 1:
+                    return "", ""
+                return str(tdSql.getData(0, 0)), str(tdSql.getData(0, 1))
+
+            def wait_failed_round(rounds, timeout):
+                """Wait until the stream stopped on failure `rounds` times; return its message.
+
+                The first failure stops the stream, and mnode retries the whole stream one
+                isolation period (30s) later, so reaching round 2 proves the cause survives
+                a redeploy round instead of being overwritten by pull-side errors.
+                """
+                status, msg = "", ""
+                for _ in range(timeout):
+                    status, msg = stream_failed_message()
+                    tail = msg.rsplit("Failed times: ", 1)
+                    if status == "Failed" and len(tail) == 2:
+                        try:
+                            if int(tail[1].split(",")[0]) >= rounds:
+                                return msg
+                        except ValueError:
+                            pass
+                    time.sleep(1)
+                tdLog.exit(
+                    f"stream:{db}.{stream} did not fail {rounds} time(s) in {timeout}s, "
+                    f"status:{status} message:{msg}"
+                )
+
+            first = wait_failed_round(1, 90)
+            assert "Stream vtable ref table does not exist" in first, f"first failure: {first}"
+            later = wait_failed_round(2, 120)
+            assert "Stream vtable ref table does not exist" in later, f"later failure: {later}"
+            assert "Stream task does not exist" not in later, f"later failure: {later}"
         finally:
+            tdSql.execute(f"drop stream if exists {db}.{stream}")
             tdSql.execute(f"drop database if exists {db} force")
             tdSql.execute(f"drop database if exists {src_db} force")
 

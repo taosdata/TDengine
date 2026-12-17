@@ -111,13 +111,13 @@ int32_t syncStart(int64_t rid) {
     sError("vgId:%d, failed to restore sync log buffer since %s", pSyncNode->vgId, tstrerror(code));
     goto _err;
   }
-  sInfo("vgId:%d, sync node restore is executed", pSyncNode->vgId);
+  sDebug("vgId:%d, sync node restore is executed", pSyncNode->vgId);
 
   if ((code = syncNodeStart(pSyncNode)) < 0) {
     sError("vgId:%d, failed to start sync node since %s", pSyncNode->vgId, tstrerror(code));
     goto _err;
   }
-  sInfo("vgId:%d, sync node start is executed", pSyncNode->vgId);
+  sDebug("vgId:%d, sync node start is executed", pSyncNode->vgId);
 
   syncNodeRelease(pSyncNode);
 
@@ -699,7 +699,7 @@ int32_t syncNodeLeaderTransferTo(SSyncNode* pSyncNode, SNodeInfo newLeader) {
 
 int32_t syncResetTimer(int64_t rid, int32_t electInterval, int32_t heartbeatInterval) {
   int32_t code = 0;
-  sInfo("sync Reset Timer, rid:%" PRId64, rid);
+  sDebug("sync Reset Timer, rid:%" PRId64, rid);
   SSyncNode* pSyncNode = syncNodeAcquire(rid);
   if (pSyncNode == NULL) {
     code = TSDB_CODE_SYN_RETURN_VALUE_NULL;
@@ -742,7 +742,7 @@ SSyncState syncGetState(int64_t rid) {
       state.progress = -1;
     }
     if (pSyncNode->state == TAOS_SYNC_STATE_LEARNER) {
-      sInfo("vgId:%d, learner progress state, commitIndex:%" PRId64 " totalIndex:%" PRId64
+      sDebug("vgId:%d, learner progress state, commitIndex:%" PRId64 " totalIndex:%" PRId64
             ", "
             "progress:%lf, progress:%d",
             pSyncNode->vgId, pSyncNode->pLogBuf->commitIndex, pSyncNode->pLogBuf->totalIndex, progress, state.progress);
@@ -1133,10 +1133,33 @@ static int32_t syncHbTimerStart(SSyncNode* pSyncNode, SSyncTimer* pSyncTimer) {
   int32_t code = 0;
   int64_t tsNow = taosGetTimestampMs();
   if (syncIsInit()) {
+    // syncHbTimerDataAcquire() returns a referenced object.  Keep that
+    // reference until this function is done with pData; otherwise a
+    // concurrent syncHbTimerStop() may drop the last reference and free the
+    // object while we are still reading pData->rid below.
     SSyncHbTimerData* pData = syncHbTimerDataAcquire(pSyncTimer->hbDataRid);
     if (pData == NULL) {
       pData = taosMemoryMalloc(sizeof(SSyncHbTimerData));
+      if (pData == NULL) {
+        sError("vgId:%d, failed to allocate hb timer data", pSyncNode->vgId);
+        return TSDB_CODE_OUT_OF_MEMORY;
+      }
       pData->rid = syncHbTimerDataAdd(pData);
+      if (pData->rid <= 0) {
+        sError("vgId:%d, failed to register hb timer data, rid:%" PRId64, pSyncNode->vgId, pData->rid);
+        taosMemoryFree(pData);
+        return TSDB_CODE_SYN_INTERNAL_ERROR;
+      }
+      // syncHbTimerDataAdd() leaves one reference owned by the timer manager,
+      // which syncHbTimerStop() removes.  Take a second reference for this
+      // call so that the object cannot be freed underneath us when stop runs
+      // from the vnode management thread at the same time.
+      if (syncHbTimerDataAcquire(pData->rid) == NULL) {
+        sError("vgId:%d, failed to hold hb timer data, rid:%" PRId64, pSyncNode->vgId, pData->rid);
+        syncHbTimerDataRemove(pData->rid);
+        return TSDB_CODE_SYN_INTERNAL_ERROR;
+      }
+      sDebug("vgId:%d, hb timer data created, rid:%" PRId64, pSyncNode->vgId, pData->rid);
     }
     pSyncTimer->hbDataRid = pData->rid;
     pSyncTimer->timeStamp = tsNow;
@@ -1155,6 +1178,13 @@ static int32_t syncHbTimerStart(SSyncNode* pSyncNode, SSyncTimer* pSyncTimer) {
     if (stopped) {
       sWarn("vgId:%d, reset hb timer stopped:%d", pSyncNode->vgId, stopped);
     }
+
+    sDebug("vgId:%d, hb timer started, rid:%" PRId64 ", logicClock:%" PRIu64, pSyncNode->vgId, pData->rid,
+           pSyncTimer->logicClock);
+    // Drop the reference acquired above.  If a concurrent stop already
+    // removed the timer manager's reference, this is the last one and frees
+    // pData only after all reads above have completed.
+    syncHbTimerDataRelease(pData);
   } else {
     code = TSDB_CODE_SYN_INTERNAL_ERROR;
     sError("vgId:%d, start ctrl hb timer error, sync env is stop", pSyncNode->vgId);
@@ -4320,25 +4350,43 @@ bool syncNodeInRaftGroup(SSyncNode* ths, SRaftId* pRaftId) {
   // id) is rejected instead of being treated as a configured replica. The legacy
   // lenient comparison is kept only while the local cluster id is still 0 (early
   // bootstrap / not-yet-joined), to avoid regressing cluster formation.
+  // A learner entry can still carry CID==0 in an older raft config; that
+  // narrow case is handled by syncUtilSameIdStrictWithLearnerFallback.
   bool strict = (CID(&ths->myRaftId) != 0);
   for (int32_t i = 0; i < ths->totalReplicaNum; ++i) {
-    bool match = strict ? syncUtilSameIdStrict(&((ths->replicasId)[i]), pRaftId)
-                        : syncUtilSameId(&((ths->replicasId)[i]), pRaftId);
+    bool match = false;
+    if (strict) {
+      bool isLearner = (ths->raftCfg.cfg.nodeInfo[i].nodeRole == TAOS_SYNC_ROLE_LEARNER);
+      match = syncUtilSameIdStrictWithLearnerFallback(&((ths->replicasId)[i]), pRaftId, &ths->myRaftId, isLearner);
+    } else {
+      match = syncUtilSameId(&((ths->replicasId)[i]), pRaftId);
+    }
+
     if (match) {
+      if (strict && !syncUtilSameIdStrict(&((ths->replicasId)[i]), pRaftId)) {
+        // Log accepted legacy learner frames at DEBUG for forensics: a remote
+        // peer can trigger this on every packet, so this must not be WARN.
+        sNDebug(ths,
+                "accept learner msg via legacy zero-cid compatibility, replica-index:%d dnode:%d cid:%d vgId:%d "
+                "configured-dnode:%d configured-cid:%d my-cid:%d (TD-SEC-2026-044 learner fallback)",
+                i, DID(pRaftId), CID(pRaftId), pRaftId->vgId, DID(&((ths->replicasId)[i])),
+                CID(&((ths->replicasId)[i])), CID(&ths->myRaftId));
+      }
       return true;
     }
   }
 
   if (strict) {
-    // A message from a non-matching cluster id was dropped at the authorization gate.
-    // NOTE: srcId is attacker-controlled and unauthenticated, so a remote peer can
-    // trigger this on every inbound packet. Keep it at DEBUG (not WARN) to avoid a
-    // remotely-abusable log-flood / disk-amplification vector (TD-SEC-2026-044 review).
-    // Enable sync DEBUG to surface possible spoofing/election-interference for forensics.
-    sNDebug(ths,
-            "drop msg from dnode:%d cid:%d, not in my raft group (my cid:%d, replicaNum:%d), possible spoofing "
-            "attempt (TD-SEC-2026-044)",
-            DID(pRaftId), CID(pRaftId), CID(&ths->myRaftId), ths->totalReplicaNum);
+    // This membership gate was added recently and is still being tuned. In the
+    // field a drop here is far more likely to be a false positive than a real
+    // spoofing attempt, so log at WARN: requiring sync DEBUG made these drops
+    // invisible and too hard to diagnose in customer environments.
+    // NOTE: srcId is attacker-controlled; if spoofing ever becomes common, add
+    // rate limiting here to avoid a remote log-flood / disk-amplification vector.
+    sNWarn(ths,
+           "drop msg from dnode:%d cid:%d src-vgId:%d, not in my raft group (my cid:%d, replicaNum:%d), possible "
+           "spoofing attempt (TD-SEC-2026-044)",
+           DID(pRaftId), CID(pRaftId), pRaftId->vgId, CID(&ths->myRaftId), ths->totalReplicaNum);
   }
   return false;
 }

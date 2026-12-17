@@ -17,6 +17,7 @@
 
 #include "catalogInt.h"
 #include "extConnector.h"
+#include "extError.h"
 #include "extDialect.h"
 #include "query.h"
 #include "querynodes.h"
@@ -566,25 +567,32 @@ static int32_t ctgSetResolvedVStbLeafColRef(int32_t numOfColRefs, SRefColInfo* p
   return TSDB_CODE_CTG_INTERNAL_ERROR;
 }
 
-static int32_t ctgAppendUniqueRefColInfo(int32_t* pNumOfRefs, SRefColInfo** ppRefs, const SRefColInfo* pNewRef) {
+static int32_t ctgAppendUniqueRefColInfo(int32_t* pNumOfRefs, SRefColInfo** ppRefs, const SRefColInfo* pNewRef,
+                                         SHashObj* pRefIndex, int32_t* pCapacity) {
   if (NULL == pNumOfRefs || NULL == ppRefs || NULL == pNewRef) {
     CTG_ERR_RET(TSDB_CODE_CTG_INTERNAL_ERROR);
   }
 
-  for (int32_t i = 0; i < *pNumOfRefs; ++i) {
-    if ((*ppRefs)[i].colId == pNewRef->colId) {
-      (*ppRefs)[i].hasFilterCond |= pNewRef->hasFilterCond;
-      return TSDB_CODE_SUCCESS;
+  int32_t* pExistingIndex = taosHashGet(pRefIndex, &pNewRef->colId, sizeof(pNewRef->colId));
+  if (NULL != pExistingIndex) {
+    (*ppRefs)[*pExistingIndex].hasFilterCond |= pNewRef->hasFilterCond;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  // Grow geometrically: ASan realloc copies the entire old block, so growing
+  // one wide ref at a time otherwise copies hundreds of GB at 30K columns.
+  if (*pNumOfRefs == *pCapacity) {
+    int32_t capacity = *pCapacity > 0 ? *pCapacity * 2 : 8;
+    SRefColInfo* pRefs = taosMemoryRealloc(*ppRefs, (size_t)capacity * sizeof(SRefColInfo));
+    if (NULL == pRefs) {
+      CTG_ERR_RET(terrno);
     }
+    *ppRefs = pRefs;
+    *pCapacity = capacity;
   }
-
-  SRefColInfo* pRefs = taosMemoryRealloc(*ppRefs, (*pNumOfRefs + 1) * sizeof(SRefColInfo));
-  if (NULL == pRefs) {
-    CTG_ERR_RET(terrno);
-  }
-
-  *ppRefs = pRefs;
   memcpy(&(*ppRefs)[*pNumOfRefs], pNewRef, sizeof(SRefColInfo));
+  int32_t newIndex = *pNumOfRefs;
+  CTG_ERR_RET(taosHashPut(pRefIndex, &pNewRef->colId, sizeof(pNewRef->colId), &newIndex, sizeof(newIndex)));
   ++(*pNumOfRefs);
 
   return TSDB_CODE_SUCCESS;
@@ -603,6 +611,11 @@ static int32_t ctgBuildVStbFirstLayerRefs(SArray* pSubTablesList, SArray** ppLay
   int32_t   code = TSDB_CODE_SUCCESS;
   SHashObj* pDedup = NULL;
   SHashObj* pMergedContent = NULL;
+  SHashObj* pColRefIndex = NULL;
+  SHashObj* pTagRefIndex = NULL;
+  // The task builds its first layer once, starting with empty result arrays.
+  int32_t   colRefCapacity = 0;
+  int32_t   tagRefCapacity = 0;
 
   if (NULL == pSubTablesList || taosArrayGetSize(pSubTablesList) <= 0) {
     return TSDB_CODE_SUCCESS;
@@ -617,6 +630,11 @@ static int32_t ctgBuildVStbFirstLayerRefs(SArray* pSubTablesList, SArray** ppLay
   // shared content block is enough. NULL (hash failure) just disables the
   // skip; merging the same pattern twice is idempotent.
   pMergedContent = taosHashInit(32, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_NO_LOCK);
+  pColRefIndex = taosHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_SMALLINT), false, HASH_NO_LOCK);
+  pTagRefIndex = taosHashInit(16, taosGetDefaultHashFunction(TSDB_DATA_TYPE_SMALLINT), false, HASH_NO_LOCK);
+  if (NULL == pColRefIndex || NULL == pTagRefIndex) {
+    CTG_ERR_JRET(terrno);
+  }
 
   int32_t rspNum = taosArrayGetSize(pSubTablesList);
   for (int32_t i = 0; i < rspNum; ++i) {
@@ -655,7 +673,8 @@ static int32_t ctgBuildVStbFirstLayerRefs(SArray* pSubTablesList, SArray** ppLay
           // also OR-merges hasFilterCond on a colId hit, which must happen
           // even when the column already has a representative entry
           vctRefColToInfo(pTb, pEntry, &refInfo);
-          CTG_ERR_JRET(ctgAppendUniqueRefColInfo(pNumOfColRefs, ppColRefCols, &refInfo));
+          CTG_ERR_JRET(ctgAppendUniqueRefColInfo(pNumOfColRefs, ppColRefCols, &refInfo, pColRefIndex,
+                                                 &colRefCapacity));
         }
       }
 
@@ -689,7 +708,8 @@ static int32_t ctgBuildVStbFirstLayerRefs(SArray* pSubTablesList, SArray** ppLay
 
           if (existIdx < 0) {
             vctRefColToInfo(pTb, pEntry, &refInfo);
-            CTG_ERR_JRET(ctgAppendUniqueRefColInfo(pNumOfTagRefs, ppTagRefCols, &refInfo));
+            CTG_ERR_JRET(ctgAppendUniqueRefColInfo(pNumOfTagRefs, ppTagRefCols, &refInfo, pTagRefIndex,
+                                                   &tagRefCapacity));
             continue;
           }
 
@@ -729,6 +749,8 @@ _return:
 
   taosHashCleanup(pDedup);
   taosHashCleanup(pMergedContent);
+  taosHashCleanup(pColRefIndex);
+  taosHashCleanup(pTagRefIndex);
   CTG_RET(code);
 }
 
@@ -1059,6 +1081,12 @@ static int32_t ctgCollectVStbFinalExtSource(SHashObj** ppRefExtSources, const ch
 
   return TSDB_CODE_SUCCESS;
 }
+
+static bool ctgDeferMissingVStbSource(const SCtgJob* job, int32_t code) {
+  return job->deferMissingVtableSources &&
+         (code == TSDB_CODE_PAR_TABLE_NOT_EXIST || code == TSDB_CODE_MND_DB_NOT_EXIST);
+}
+
 /*
  * Resolve one layer of referenced tables into either referenced dbs or next-hop refs.
  * curLayer is the current layer number, starting from 1 for the first-hop table metas.
@@ -1107,16 +1135,14 @@ static int32_t ctgBuildVStbNextLayerReqs(SCtgJob* pJob, int32_t curLayer, SArray
         CTG_ERR_JRET(TSDB_CODE_CTG_INTERNAL_ERROR);
       }
 
-      if (TSDB_CODE_SUCCESS != pRes->code) {
+      if (pRes->code == TSDB_CODE_SUCCESS) {
+        pMeta = (STableMeta*)pRes->pRes;
+        if (NULL == pMeta) CTG_ERR_JRET(TSDB_CODE_REF_NOT_EXIST);
+        CTG_ERR_JRET(ctgSetReferenceRouting(pJob, pTbName, pMeta));
+      } else if (!ctgDeferMissingVStbSource(pJob, pRes->code)) {
         CTG_ERR_JRET(pRes->code);
       }
-
-      pMeta = (STableMeta*)pRes->pRes;
-      if (NULL == pMeta) {
-        CTG_ERR_JRET(TSDB_CODE_REF_NOT_EXIST);
-      }
-
-      CTG_ERR_JRET(ctgSetReferenceRouting(pJob, pTbName, pMeta));
+      // Keep a NULL entry for a missing local table. Its database is already in the routing set.
       tsnprintf(tbKey, sizeof(tbKey), "%s.%s", pTbName->dbname, pTbName->tname);
       CTG_ERR_JRET(taosHashPut(pMetaHash, tbKey, strlen(tbKey) + 1, &pMeta, POINTER_BYTES));
     }
@@ -1134,9 +1160,10 @@ static int32_t ctgBuildVStbNextLayerReqs(SCtgJob* pJob, int32_t curLayer, SArray
 
     tsnprintf(tbKey, sizeof(tbKey), "%s.%s", pRef->dbName, pRef->tbName);
     ppMeta = taosHashGet(pMetaHash, tbKey, strlen(tbKey) + 1);
-    if (NULL == ppMeta || NULL == *ppMeta) {
+    if (NULL == ppMeta) {
       CTG_ERR_JRET(TSDB_CODE_CTG_INTERNAL_ERROR);
     }
+    if (*ppMeta == NULL) continue;
 
     if (pRef->isTagRef) {
       // Tag-ref chain: look in tagRef array of the target table
@@ -2358,6 +2385,7 @@ int32_t ctgInitJob(SCatalog* pCtg, SRequestConnInfo* pConn, SCtgJob** job, const
   pJob->tsmaNum = tsmaNum;
   pJob->tbNameNum = tbNameNum;
   pJob->vstbRefDbNum = vstbRefDbsNum;
+  pJob->deferMissingVtableSources = pReq->deferMissingVtableSources;
   pJob->extSourceCheckNum = extSourceCheckNum;
   pJob->pExtTableMetaReqs = pReq->pExtTableMeta;  // borrowed reference
 
@@ -3774,6 +3802,10 @@ _return:
       if (NULL != pName) {
         ctgTaskError("Get table %d.%s.%s meta failed with error %s", pName->acctId, pName->dbname, pName->tname,
                      tstrerror(code));
+      }
+      if (pTask->subTask && ctgDeferMissingVStbSource(pTask->pJob, code)) {
+        // The parent needs all per-table results even if the last reply reports a missing source.
+        code = TSDB_CODE_SUCCESS;
       }
       if (0 == atomic_sub_fetch_32(&ctx->fetchNum, 1)) {
         TSWAP(pTask->res, ctx->pResList);
@@ -6662,7 +6694,11 @@ int32_t ctgHandleGetExtSourceRsp(SCtgTaskReq* tReq, int32_t reqType, const SData
 
   code = ctgProcessRspMsg(pTask->msgCtx.out, reqType, pMsg->pData, pMsg->len, rspCode, pTask->msgCtx.target);
   if (code) {
-    ctgError("ctgHandleGetExtSourceRsp: ctgProcessRspMsg failed, error:%s", tstrerror(code));
+    if (TSDB_CODE_EXT_SOURCE_NOT_FOUND == code) {
+      ctgDebug("ctgHandleGetExtSourceRsp: source '%s' not found", pCtx->sourceName);
+    } else {
+      ctgError("ctgHandleGetExtSourceRsp: ctgProcessRspMsg failed, error:%s", tstrerror(code));
+    }
     goto _return;
   }
 
@@ -6728,6 +6764,21 @@ int32_t ctgDumpExtSourceRes(SCtgTask* pTask) {
     CTG_ERR_RET(terrno);
   }
   return TSDB_CODE_SUCCESS;
+}
+
+// Attach the connector's remote-side detail to a per-table result.  The parser
+// reads errMsg back through getExtTableMetaFromCache() and appends it to the
+// client-visible error text.  A NULL detail (no remote information, e.g. pool
+// exhaustion) leaves the message empty.
+static void ctgSetExtTableErrMsg(SMetaRes* pRes, const SExtConnectorError* pErr) {
+  if (NULL == pRes || NULL == pErr || pRes->errMsg != NULL) {
+    return;
+  }
+  char detail[TSDB_EXT_ERR_MSG_LEN] = {0};
+  if (TSDB_CODE_SUCCESS != extFormatErrorDetail(pErr, detail, (int32_t)sizeof(detail))) {
+    return;
+  }
+  pRes->errMsg = taosStrdup(detail);
 }
 
 // -----------------------------------------------------------------------------
@@ -6901,10 +6952,12 @@ int32_t ctgFetchExtTableMetas(SCtgJob* pJob) {
     // On TSDB_CODE_EXT_RESOURCE_EXHAUSTED the error propagates to the user callback;
     // the client must retry asynchronously using pJob->refId (not a pointer) so that
     // the reference stays valid even if the job is freed before the retry fires.
-    int32_t rc = extConnectorOpen(&cfg, &pHandle);
+    SExtConnectorError openErr = {0};
+    int32_t rc = extConnectorOpenEx(&cfg, &pHandle, &openErr);
     if (0 != rc) {
       qError("Phase B: extConnectorOpen for source '%s' failed, code:%d", pReq->sourceName, rc);
       res.code = rc;
+      ctgSetExtTableErrMsg(&res, &openErr);
       if (NULL == taosArrayPush(pJob->jobRes.pExtTableMetaRsp, &res)) { code = terrno; break; }
       continue;
     }
@@ -6981,13 +7034,16 @@ int32_t ctgFetchExtTableMetas(SCtgJob* pJob) {
     }
 
     SExtTableMeta* pMeta = NULL;
-    rc = extConnectorGetTableSchema(pHandle, &tblNode, &pMeta);
+    SExtConnectorError schemaErr = {0};
+    rc = extConnectorGetTableSchemaEx(pHandle, &tblNode, &pMeta, &schemaErr);
     extConnectorClose(pHandle);
 
     if (0 != rc) {
-      qError("Phase B: getTableSchema source='%s' table='%s' failed, code:%d",
-             pReq->sourceName, pReq->tableName, rc);
+      qError("Phase B: getTableSchema source='%s' table='%s' failed, code:%d, detail:%s",
+             pReq->sourceName, pReq->tableName, rc,
+             schemaErr.remoteMessage[0] != '\0' ? schemaErr.remoteMessage : "(none)");
       res.code = rc;
+      ctgSetExtTableErrMsg(&res, &schemaErr);
     } else {
       // Write a clone to the catalog cache (async, non-blocking); original goes to the caller.
       SExtTableMeta* pCacheCopy = extConnectorCloneTableSchema(pMeta);

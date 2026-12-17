@@ -1211,8 +1211,18 @@ typedef struct SShowValidateVirtualTable {
   void* pDbCfg;  // SDbCfgInfo
 
   void* pTableCfg;  // STableCfg
-  int8_t superTable; 
+  int8_t superTable;
+  SNode* pLikePattern;  // NULL when LIKE not specified; matched against virtual_col_name
 } SShowValidateVirtualTable;
+
+#define DESCRIBE_STREAM_RESULT_COLS 6
+extern const SSchema describeStreamResultSchema[DESCRIBE_STREAM_RESULT_COLS];
+
+typedef struct SDescribeStreamStmt {
+  ENodeType  type;
+  SNode*     pCreate;
+  SNodeList* pResultCols;
+} SDescribeStreamStmt;
 
 typedef struct SDescribeStmt {
   ENodeType   type;

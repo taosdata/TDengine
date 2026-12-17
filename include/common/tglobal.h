@@ -27,6 +27,8 @@
 extern "C" {
 #endif
 
+#define TSDB_SLOW_LOG_MAX_LEN 16384
+
 #define SLOW_LOG_TYPE_NULL   0x0
 #define SLOW_LOG_TYPE_QUERY  0x1
 #define SLOW_LOG_TYPE_INSERT 0x2
@@ -116,6 +118,8 @@ extern int64_t tsMetaEntryCacheSize;
 extern char    tsMetaEntryCache;
 extern int64_t tsStreamVcColsCacheSize;  // bytes; 0 disables the vc_cols result cache
 extern bool    tsStreamVcColsCache;      // master switch; false disables the vc_cols result cache
+extern bool    tsStreamVtResolveShare;      // master switch (default true); false disables vtable resolve sharing
+extern int64_t tsStreamVtResolveShareSize;  // bytes; 0 disables vtable resolve sharing
 
 // queue & threads
 extern int32_t tsQueryMinConcurrentTaskNum;
@@ -159,6 +163,7 @@ extern int32_t tsNumOfStreamTriggerThreads;
 extern int32_t tsNumOfStreamRunnerThreads;
 extern int32_t tsNumOfStreamRunnerDeploys;
 extern int32_t tsNumOfStreamRunnerReplicas;
+extern int32_t tsStreamRunnerExecIdleTtlSec;
 
 extern int32_t tsNumOfCompactThreads;
 extern int32_t tsNumOfRetentionThreads;
@@ -256,6 +261,8 @@ extern int32_t  tsEncryptKeyVersion;       // Key update version (starts from 1,
 extern int64_t  tsEncryptKeyCreateTime;    // Key creation timestamp
 extern int64_t  tsSvrKeyUpdateTime;        // SVR_KEY last update timestamp
 extern int64_t  tsDbKeyUpdateTime;         // DB_KEY last update timestamp
+extern int32_t  tsKeySyncStartupTimeout;  // Max seconds to wait for startup key sync (default: 120)
+extern int32_t  tsKeySyncBackupKeep;      // Number of key file backups to keep (default: 5)
 extern int32_t  tsKeyExpirationDays;       // Key expiration days (default: 30)
 extern char     tsKeyExpirationStrategy[ENCRYPT_KEY_EXPIRE_STRATEGY_LEN + 1];  // Key expiration strategy (default: "ALARM")
 
@@ -425,6 +432,12 @@ extern bool    tsUpdateCacheBatch;
 extern bool    tsDisableStream;
 extern int32_t tsStreamBufferSize;
 extern int32_t tsStreamTriggerMaxPendingParams;
+// Per realtime-context high watermark for pending WAL metas; 0 = unlimited. Lowering it bounds
+// the meta object pool capacity (read-ahead backpressure).
+extern int32_t tsStreamTriggerMaxMetas;
+// Idle TTL for an empty trigger meta pool: after this long with no pending metas, the pool is
+// shrunk directly to its minimum capacity. 0 disables the idle shrink.
+extern int32_t tsStreamTriggerMetaPoolIdleTtlMs;
 extern int64_t tsStreamBufferSizeBytes;
 extern bool    tsStreamPerfLogEnabled;
 extern bool    tsFilterScalarMode;
@@ -435,6 +448,11 @@ extern int32_t tsStreamBatchRequestWaitMs;
 extern int32_t tsStreamNotifyWorkerNum;        // number of async notify worker threads per snode
 extern int32_t tsStreamNotifyBatchIntervalMs;  // max wait before flushing a notify batch (ms)
 extern int32_t tsStreamNotifyParamPoolSize;   // KB, total SStreamNotifyPendingItem obj pool size (all streams)
+// 1 (default): prune stream vtable scans to referenced columns + ts; 0: full layout. Read at
+// CREATE STREAM plan time by the client library; existing streams keep their
+// persisted plan until recreated. Startup config / environment switch only
+// (CFG_DYN_NONE); ALTER does not change it at runtime.
+extern int32_t tsStreamVtableScanPrune;
 extern bool    tsCompareAsStrInGreatest;
 extern bool    tsIgnoreNullInGreatest;
 extern bool    tsShowFullCreateTableColumn;  // 0: show create table, and not include column compress info

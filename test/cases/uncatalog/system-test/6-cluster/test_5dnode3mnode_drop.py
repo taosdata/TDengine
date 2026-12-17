@@ -337,6 +337,7 @@ class Test5dnode3mnodeDrop:
         Since: xxx
 
         Labels: common,ci,integration,functional
+
         Jira: xxx
 
         Catalog:

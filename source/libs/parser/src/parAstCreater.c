@@ -5902,7 +5902,8 @@ _err:
   return NULL;
 }
 
-SNode* createShowValidateVirtualTableStmt(SAstCreateContext* pCxt, ENodeType type, SNode* pVTable) {
+SNode* createShowValidateVirtualTableStmt(SAstCreateContext* pCxt, ENodeType type, SNode* pVTable,
+                                          SNode* pLikePattern) {
   CHECK_PARSER_STATUS(pCxt);
   SShowValidateVirtualTable* pStmt = NULL;
   pCxt->errCode = nodesMakeNode(type, (SNode**)&pStmt);
@@ -5910,10 +5911,12 @@ SNode* createShowValidateVirtualTableStmt(SAstCreateContext* pCxt, ENodeType typ
 
   tstrncpy(pStmt->dbName, ((SRealTableNode*)pVTable)->table.dbName, TSDB_DB_NAME_LEN);
   tstrncpy(pStmt->tableName, ((SRealTableNode*)pVTable)->table.tableName, TSDB_TABLE_NAME_LEN);
+  pStmt->pLikePattern = pLikePattern;
   nodesDestroyNode(pVTable);
   return (SNode*)pStmt;
 _err:
   nodesDestroyNode(pVTable);
+  nodesDestroyNode(pLikePattern);
   return NULL;
 }
 
@@ -7260,7 +7263,7 @@ _err:
   return NULL;
 }
 
-SNode* createDrainXnodeStmt(SAstCreateContext* pCxt, const SToken* pXnode) {
+static SNode* createXnodeIdStmt(SAstCreateContext* pCxt, const SToken* pXnode, ENodeType nodeType) {
   CHECK_PARSER_STATUS(pCxt);
   if (NULL == pXnode) {
     pCxt->errCode =
@@ -7273,7 +7276,7 @@ SNode* createDrainXnodeStmt(SAstCreateContext* pCxt, const SToken* pXnode) {
   }
 
   SDrainXnodeStmt* pStmt = NULL;
-  pCxt->errCode = nodesMakeNode(QUERY_NODE_DRAIN_XNODE_STMT, (SNode**)&pStmt);
+  pCxt->errCode = nodesMakeNode(nodeType, (SNode**)&pStmt);
   CHECK_MAKE_NODE(pStmt);
   pStmt->xnodeId = taosStr2Int32(pXnode->z, NULL, 10);
   if (pStmt->xnodeId <= 0) {
@@ -7285,6 +7288,14 @@ SNode* createDrainXnodeStmt(SAstCreateContext* pCxt, const SToken* pXnode) {
   return (SNode*)pStmt;
 _err:
   return NULL;
+}
+
+SNode* createDrainXnodeStmt(SAstCreateContext* pCxt, const SToken* pXnode) {
+  return createXnodeIdStmt(pCxt, pXnode, QUERY_NODE_DRAIN_XNODE_STMT);
+}
+
+SNode* createUndrainXnodeStmt(SAstCreateContext* pCxt, const SToken* pXnode) {
+  return createXnodeIdStmt(pCxt, pXnode, QUERY_NODE_UNDRAIN_XNODE_STMT);
 }
 
 SNode* createRestartXnodeStmt(SAstCreateContext* pCxt) {
@@ -8662,6 +8673,18 @@ SNode* createExplainStmt(SAstCreateContext* pCxt, bool analyze, SNode* pOptions,
 _err:
   nodesDestroyNode(pOptions);
   nodesDestroyNode(pQuery);
+  return NULL;
+}
+
+SNode* createDescribeStreamStmt(SAstCreateContext* pCxt, SNode* pCreate) {
+  CHECK_PARSER_STATUS(pCxt);
+  SDescribeStreamStmt* pStmt = NULL;
+  pCxt->errCode = nodesMakeNode(QUERY_NODE_DESCRIBE_STREAM_STMT, (SNode**)&pStmt);
+  CHECK_MAKE_NODE(pStmt);
+  pStmt->pCreate = pCreate;
+  return (SNode*)pStmt;
+_err:
+  nodesDestroyNode(pCreate);
   return NULL;
 }
 

@@ -48,6 +48,26 @@ SQueryMgmt   gQueryMgmt = {0};
 static int32_t qwDecodeCorrelationTemplates(const SQWMsg* pMsg, SNodeListNode** ppTemplates);
 static int32_t qwDecodeCorrelationTimeInit(const SQWMsg* pMsg, SNode** ppNode);
 
+// Caller holds ctx->lock. EOF only ends data production; the query/fetch owners
+// must leave their phases before the sink can be destroyed. The last owner to
+// leave performs deferred cleanup under the same lock used for phase admission.
+static void qwFreeCompletedSink(QW_FPARAMS_DEF, SQWTaskCtx *ctx) {
+  if (!atomic_load_8((int8_t *)&ctx->queryEnd) || qwKeepTaskAlive(ctx) || !ctx->sinkHandle) {
+    return;
+  }
+
+  if (QW_QUERY_RUNNING(ctx) || QW_FETCH_RUNNING(ctx) || QW_QUICK_FETCH_RUNNING(ctx)) {
+    QW_TASK_DLOG("defer completed sink release, phase:%s, fetch:%d, quickFetch:%d, sinkHandle:%p",
+                 qwPhaseStr(QW_GET_PHASE(ctx)), QW_FETCH_RUNNING(ctx),
+                 QW_QUICK_FETCH_RUNNING(ctx), ctx->sinkHandle);
+    return;
+  }
+
+  QW_TASK_DLOG("release completed sink, phase:%s, sinkHandle:%p",
+               qwPhaseStr(QW_GET_PHASE(ctx)), ctx->sinkHandle);
+  qwFreeSinkHandle(ctx);
+}
+
 
 int32_t qwProcessHbLinkBroken(SQWorker *mgmt, SQWMsg *qwMsg, SSchedulerHbReq *req) {
   int32_t         code = 0;
@@ -769,9 +789,6 @@ int32_t qwQuickRspFetchReq(QW_FPARAMS_DEF, SQWMsg *qwMsg, int32_t queryCode) {
     }
     if (qComplete) {
       atomic_store_8((int8_t *)&ctx->queryEnd, true);
-      if (!qwKeepTaskAlive(ctx)) {
-        qwFreeSinkHandle(ctx);
-      }
     }
   }
 
@@ -799,6 +816,7 @@ _return:
       QW_LOCK(QW_WRITE, &ctx->lock);
       dropReceived = QW_EVENT_RECEIVED(ctx, QW_EVENT_DROP);
       atomic_store_8(&ctx->inQuickFetch, 0);
+      qwFreeCompletedSink(QW_FPARAMS(), ctx);
       QW_UNLOCK(QW_WRITE, &ctx->lock);
 
       if (dropReceived) {
@@ -1106,6 +1124,10 @@ int32_t qwHandlePrePhaseEvents(QW_FPARAMS_DEF, int8_t phase, SQWPhaseInput *inpu
   int32_t     code = 0;
   SQWTaskCtx *ctx = NULL;
 
+  if (output) {
+    output->queryStopped = false;
+  }
+
   QW_TASK_DLOG("start to handle event at phase %s", qwPhaseStr(phase));
 
   QW_ERR_JRET(qwAcquireTaskCtx(QW_FPARAMS(), &ctx));
@@ -1178,7 +1200,11 @@ int32_t qwHandlePrePhaseEvents(QW_FPARAMS_DEF, int8_t phase, SQWPhaseInput *inpu
     }
     case QW_PHASE_PRE_CQUERY: {
       if (atomic_load_8((int8_t *)&ctx->queryEnd) && !ctx->dynamicTask) {
-        QW_TASK_ELOG("query already end, phase:%d", phase);
+        QW_TASK_DLOG("skip continuation for ended query, phase:%s", qwPhaseStr(QW_GET_PHASE(ctx)));
+        atomic_store_8((int8_t *)&ctx->queryInQueue, 0);
+        if (output) {
+          output->queryStopped = true;
+        }
         code = ctx->rspCode;
         goto _return;
       }
@@ -1301,6 +1327,8 @@ _return:
     if (QW_PHASE_POST_CQUERY != phase) {
       QW_SET_PHASE(ctx, phase);
     }
+
+    qwFreeCompletedSink(QW_FPARAMS(), ctx);
 
     if (code) {
       (void)qwUpdateTaskStatus(QW_FPARAMS(), JOB_TASK_STATUS_FAIL,
@@ -1731,11 +1759,24 @@ int32_t qwProcessCQuery(QW_FPARAMS_DEF, SQWMsg *qwMsg) {
   int32_t       rawLen = 0;
   bool          queryStop = false;
   bool          qComplete = false;
+  bool          queryStarted = false;
 
   do {
     ctx = NULL;
 
-    QW_ERR_JRET(qwHandlePrePhaseEvents(QW_FPARAMS(), QW_PHASE_PRE_CQUERY, &input, NULL));
+    SQWPhaseOutput output = {0};
+    code = qwHandlePrePhaseEvents(QW_FPARAMS(), QW_PHASE_PRE_CQUERY, &input, &output);
+    if (output.queryStopped) {
+      if (!queryStarted) {
+        return code;
+      }
+      // EOF can arrive between iterations. Finish the phase owned by this
+      // handler even though the next iteration did not enter PRE_CQUERY.
+      QW_ERR_JRET(qwGetTaskCtx(QW_FPARAMS(), &ctx));
+      goto _return;
+    }
+    QW_ERR_JRET(code);
+    queryStarted = true;
 
     QW_ERR_JRET(qwGetTaskCtx(QW_FPARAMS(), &ctx));
 
@@ -1782,9 +1823,6 @@ int32_t qwProcessCQuery(QW_FPARAMS_DEF, SQWMsg *qwMsg) {
         if (qComplete) {
           atomic_store_8((int8_t *)&ctx->queryEnd, true);
           atomic_store_8((int8_t *)&ctx->queryContinue, 0);
-          if (!qwKeepTaskAlive(ctx)) {
-            qwFreeSinkHandle(ctx);
-          }
         }
 
         qwMsg->connInfo = ctx->dataConnInfo;
@@ -1913,9 +1951,6 @@ int32_t qwProcessFetch(QW_FPARAMS_DEF, SQWMsg *qwMsg) {
     }
     if (qComplete) {
       atomic_store_8((int8_t *)&ctx->queryEnd, true);
-      if (!qwKeepTaskAlive(ctx)) {
-        qwFreeSinkHandle(ctx);
-      }
     }
   }
 
@@ -2676,9 +2711,6 @@ int32_t qWorkerProcessLocalFetch(void *pMgmt, uint64_t sId, uint64_t qId, uint64
       qwBuildFetchRsp(rsp, &sOutput, dataLen, rawLen, qComplete);
       if (qComplete) {
         atomic_store_8((int8_t *)&ctx->queryEnd, true);
-        if (!qwKeepTaskAlive(ctx)) {
-          qwFreeSinkHandle(ctx);
-        }
       }
 
       break;

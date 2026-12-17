@@ -71,6 +71,10 @@ int32_t filterValidateFillTimeRange(const STimeWindow* pRange, int64_t interval,
                                     uint8_t precision, bool allowNoTimeRange);
 extern void    filterSetExecContext(SFilterInfo *info, void* pTaskInfo, sclIsTaskKilled isTaskKilledFn);
 extern void    filterFreeInfo(SFilterInfo *info);
+// True when the block-level filter evaluates rows through scalarCalculate instead of
+// filter units. Callers that mimic the unit path (e.g. system table prefiltering)
+// must fall back to the block filter when this returns true.
+extern bool    filterIsScalarMode(const SFilterInfo *info);
 extern int32_t filterRangeExecute(SFilterInfo *info, SColumnDataAgg *pDataStatis, int32_t numOfCols, int32_t numOfRows,
                                   bool *keep);
 // Batch scans only. A lookup borrows a completed task snapshot and never initiates a fetch.

@@ -17,6 +17,7 @@ import test_rewrite_endpoint_precheck as precheck
 
 from new_test_framework.utils import tdLog
 
+from contextlib import contextmanager, ExitStack
 import hashlib
 import json
 import os
@@ -179,6 +180,47 @@ finally:
         for holder in holders:
             holder.close()
         return sorted(ports)
+
+    @contextmanager
+    def native_ports(self):
+        import fcntl
+
+        # Keep the lock through shutdown, including the socket-to-daemon
+        # handoff. Never unlink it: waiters must lock the same inode.
+        lock_path = Path(tempfile.gettempdir()) / "taos-rewrite-native-ports.lock"
+        with lock_path.open("a") as lock, ExitStack() as stack:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            holders = [stack.enter_context(socket.socket()) for _ in range(2)]
+            for holder in holders:
+                # dmInitServer/transSvr listen on INADDR_ANY, not loopback only.
+                holder.bind(("0.0.0.0", 0))
+                holder.listen(1)
+            yield holders
+
+    def do_native_port_reservation(self):
+        with socket.socket() as occupied:
+            occupied.bind(("0.0.0.0", 0))
+            occupied.listen(1)
+            ports = []
+            with pytest.raises(RuntimeError, match="injected failure"):
+                with self.native_ports() as holders:
+                    ports = [holder.getsockname()[1] for holder in holders]
+                    assert len(set(ports + [occupied.getsockname()[1]])) == 3
+                    for port in ports:
+                        with socket.socket() as contender:
+                            with pytest.raises(OSError):
+                                contender.bind(("127.0.0.1", port))
+                    # Handing the source to taosd must keep the target reserved.
+                    holders[0].close()
+                    with socket.socket() as source, socket.socket() as target:
+                        source.bind(("0.0.0.0", ports[0]))
+                        with pytest.raises(OSError):
+                            target.bind(("0.0.0.0", ports[1]))
+                    raise RuntimeError("injected failure")
+            for port in ports:
+                with socket.socket() as released:
+                    released.bind(("0.0.0.0", port))
+        print("native endpoint reservations and cleanup ............. [passed]")
 
     def write_instance_cfg(self, root, index, port, first_port):
         cfg = root / f"d{index}/cfg"
@@ -877,21 +919,21 @@ finally:
         print("apply rejects incomplete, stale and unsafe inputs ..... [passed]")
 
     def do_native_apply(self):
-        with tempfile.TemporaryDirectory(prefix="rw-native-apply-") as tmp:
+        with self.native_ports() as holders, tempfile.TemporaryDirectory(prefix="rw-native-apply-") as tmp:
             root = Path(tmp)
             cfg, data, logs, reports = [root / part for part in ["cfg", "data", "logs", "reports"]]
             for path in [cfg, data, logs, reports]:
                 path.mkdir()
-            with socket.socket() as available:
-                available.bind(("127.0.0.1", 0))
-                port = available.getsockname()[1]
+            port, target_port = [holder.getsockname()[1] for holder in holders]
             (cfg / "taos.cfg").write_text(
                 f"dataDir {data}\nlogDir {logs}\nfqdn localhost\n"
                 f"serverPort {port}\nfirstEp localhost:{port}\n"
+                "enableIpv6 0\n"
                 "numOfCores 2\nnumOfRpcThreads 2\nnumOfTaskQueueThreads 4\n"
                 "udf 0\ntelemetryReporting 0\nmonitor 0\naudit 0\n",
                 encoding="utf-8",
             )
+            holders[0].close()
             with self.native_daemon(root, cfg, port):
                 self.native_sql(root, cfg, port, [
                     "create database rw_native_apply keep 36500",
@@ -899,24 +941,26 @@ finally:
                     "insert into rw_native_apply.t values (1750046400000, 7)",
                     "flush database rw_native_apply",
                 ])
-            result, report = self.helper.native_precheck(self, root, cfg, reports, port)
+            result, report = self.helper.native_precheck(
+                self, root, cfg, reports, port, target_port=target_port)
             assert result.returncode == 0 and report["status"] == "passed", result.stdout
             result = self.run_apply(cfg, reports)
             assert result.returncode == 0, result.stdout
             assert "endpoint rewrite applied" in result.stdout
             assert not list(root.rglob("*.before-rewrite-endpoints"))
             cfg_text = (cfg / "taos.cfg").read_text()
-            assert f"serverPort {port + 1}" in cfg_text
-            assert f"firstEp localhost:{port + 1}" in cfg_text
+            assert f"serverPort {target_port}" in cfg_text
+            assert f"firstEp localhost:{target_port}" in cfg_text
             # The rewritten instance has to start on the new endpoint and the
             # metadata has to report it.
-            with self.native_daemon(root, cfg, port + 1):
-                rows = self.native_query(root, cfg, port + 1, "show dnodes")
+            holders[1].close()
+            with self.native_daemon(root, cfg, target_port):
+                rows = self.native_query(root, cfg, target_port, "show dnodes")
                 assert rows, rows
                 endpoints = [str(cell) for row in rows for cell in row]
-                assert any(f"localhost:{port + 1}" in cell for cell in endpoints), endpoints
+                assert any(f"localhost:{target_port}" in cell for cell in endpoints), endpoints
                 assert not any(f"localhost:{port}" == cell or cell.endswith(f":{port}") for cell in endpoints)
-                rows = self.native_query(root, cfg, port + 1, "select count(*) from rw_native_apply.t")
+                rows = self.native_query(root, cfg, target_port, "select count(*) from rw_native_apply.t")
                 assert rows[0][0] == 1, rows
         print("native apply restarts on the new endpoint ............ [passed]")
 
@@ -965,6 +1009,29 @@ finally:
         self.do_apply_second_ep()
         self.do_apply_rejections()
         self.do_encrypted_apply()
+
+    @pytest.mark.skipif(os.name != "posix",
+                        reason="requires graceful POSIX daemon shutdown")
+    def test_rewrite_endpoint_port_reservation(self):
+        """Reserve native rewrite endpoints for the instance lifecycle
+
+        1. Allocate distinct wildcard listeners while another port is occupied.
+        2. Reject competing binds until each endpoint is handed to the daemon.
+        3. Keep the target reserved when releasing the source and clean up on failure.
+
+        Catalog:
+            - Others
+
+        Since: v3.4.3.0
+
+        Labels: common,ci
+
+        Jira: None
+
+        History:
+            - 2026-12-01 TDengine Add native endpoint reservation regression.
+        """
+        self.do_native_port_reservation()
 
     @pytest.mark.skipif(os.name != "posix",
                         reason="requires graceful POSIX daemon shutdown")
@@ -1167,8 +1234,8 @@ finally:
         """
         self.do_wal_removed_apply()
 
-    def build_running_cluster(self, root):
-        """Build a 3-dnode, 3-mnode cluster with one flushed database, kept running."""
+    def build_running_cluster(self, root, mnodes):
+        """Build a running 3-dnode cluster with the requested mnode replica count."""
         ports = self.free_ports(6)
         old, new = ports[:3], ports[3:]
         procs, configs = [], []
@@ -1185,8 +1252,10 @@ finally:
             f"create dnode 'localhost:{old[2]}'",
         ])
         self.wait_cluster(root, configs[0], old[0], dnodes=3)
-        self.native_sql(root, configs[0], old[0], [f"create mnode on dnode {index}" for index in (2, 3)])
-        self.wait_cluster(root, configs[0], old[0], dnodes=3, mnodes=3)
+        if mnodes == 3:
+            self.native_sql(root, configs[0], old[0],
+                            [f"create mnode on dnode {index}" for index in (2, 3)])
+        self.wait_cluster(root, configs[0], old[0], dnodes=3, mnodes=mnodes)
         self.native_sql(root, configs[0], old[0], [
             "create database diverge replica 3 vgroups 1",
             "create table diverge.t (ts timestamp, value int)",
@@ -1220,21 +1289,28 @@ finally:
         for group, statements in scenarios:
             with tempfile.TemporaryDirectory(prefix="rw-diverge-") as tmp:
                 root = Path(tmp)
-                procs, configs, old, new = self.build_running_cluster(root)
+                # Keep the only mnode running in the vnode scenario. Replicated
+                # metadata can otherwise diverge and reject apply before vnodes.
+                mnodes = 3 if group == "mnode" else 1
+                lagging = 1 if group == "mnode" else 2
+                survivor = 2 if group == "mnode" else 1
+                procs, configs, old, new = self.build_running_cluster(root, mnodes)
                 try:
                     # One dnode stops normally while the other two keep accepting
                     # changes, so the stopped dnode falls behind in the raft log.
-                    self.stop_instances([procs[0]])
-                    self.run_sql_on_survivors(root, configs[1], old[1], statements)
+                    self.stop_instances([procs[lagging - 1]])
+                    self.run_sql_on_survivors(
+                        root, configs[survivor - 1], old[survivor - 1], statements)
                     time.sleep(10)
-                    self.stop_instances(procs[1:])
+                    self.stop_instances([proc for index, proc in enumerate(procs, 1)
+                                         if index != lagging])
                     procs = []
 
                     mapping = []
                     for source, target in zip(old, new):
                         mapping += ["--map", f"localhost:{source}=localhost:{target}"]
                     reports = [root / f"pre{index}" for index in (1, 2, 3)]
-                    behind, ahead = [], []
+                    groups = {"mnode": [], "vnode": []}
                     for index, report_dir in zip((1, 2, 3), reports):
                         report_dir.mkdir()
                         result = self.run_instance_command(
@@ -1242,13 +1318,27 @@ finally:
                         assert result.returncode == 0, (group, index, result.stdout)
                         report = json.loads((report_dir / f"precheck.dnode{index}.json").read_text())
                         assert report["status"] == "passed", (group, report["errors"])
-                        if group == "mnode":
-                            position = int(report["mnode"]["snapshotIndex"])
+                        assert (report["mnode"] is not None) == (
+                            mnodes == 3 or index == 1), (group, index, report)
+                        if report["mnode"] is not None:
+                            groups["mnode"].append((index, report["mnode"]))
+                        assert len(report["vnodes"]) == 1, (group, index, report)
+                        groups["vnode"].append((index, report["vnodes"][0]))
+                    for kind, replicas in groups.items():
+                        positions = {index: int(replica["snapshotIndex"])
+                                     for index, replica in replicas}
+                        lower_bound = max(int(replica["safeLowerBound"])
+                                          for _, replica in replicas)
+                        diagnostic = (group, kind, replicas)
+                        if kind == group:
+                            # A smaller snapshot alone does not prove that the
+                            # stopped replica cannot replay the survivors' WAL.
+                            assert positions[lagging] < min(
+                                position for index, position in positions.items()
+                                if index != lagging), diagnostic
+                            assert positions[lagging] < lower_bound, diagnostic
                         else:
-                            position = int(report["vnodes"][0]["snapshotIndex"])
-                        (behind if index == 1 else ahead).append(position)
-                    # The stopped dnode has to be behind, otherwise the case proves nothing.
-                    assert max(behind) < min(ahead), (group, behind, ahead)
+                            assert min(positions.values()) >= lower_bound, diagnostic
 
                     for index, report_dir in zip((1, 2, 3), reports):
                         for peer in (1, 2, 3):
@@ -1256,12 +1346,13 @@ finally:
                                 shutil.copy(reports[peer - 1] / f"precheck.dnode{peer}.json", report_dir)
                     before = self.content_state(root)
                     result = self.run_instance_command(
-                        root, 1, ["--rewrite-endpoints-apply", str(reports[0])])
+                        root, lagging,
+                        ["--rewrite-endpoints-apply", str(reports[lagging - 1])])
                     output = result.stdout
+                    assert self.content_state(root) == before, (group, output)
                     assert result.returncode != 0, (group, output)
                     assert f"apply failed: {group}" in output, (group, output)
                     assert "cannot be recovered safely" in output, (group, output)
-                    assert self.content_state(root) == before, group
                 finally:
                     self.stop_instances([proc for proc in procs if proc.poll() is None])
             print(f"apply rejects diverged {group} reports ............... [passed]")
@@ -1283,8 +1374,11 @@ finally:
            reports show the stopped dnode's mnode position below the survivors.
         4. Apply: it is refused because the mnode group cannot be recovered
            safely, and no file is modified.
-        5. Repeat with a vnode change instead: write data and flush the
-           database, then the vnode group is the one that blocks the apply.
+        5. Repeat with a single mnode on dnode 1 and stop dnode 2 instead:
+           write data and flush the database on the survivors. The mnode
+           remains safe and the vnode group is the one that blocks the apply.
+        6. In both scenarios, verify the target snapshot is below the group's
+           maximum safe lower bound and the other group remains recoverable.
 
         Catalog:
             - Others
@@ -1297,6 +1391,7 @@ finally:
 
         History:
             - 2026-10-28 Bomin Zhang Add diverged per-dnode report coverage.
+            - 2026-12-01 TDengine Isolate vnode divergence from mnode recovery checks.
 
         """
         self.do_divergent_reports()

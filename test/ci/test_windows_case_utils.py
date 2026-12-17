@@ -2254,12 +2254,14 @@ class TestWindowsFrameworkPortability(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             sim, saved = root / "sim", root / "saved"
-            for node in ("dnode1", "dnode2"):
+            for node in ("dnode1", "dnode2", "psim"):
                 for section in ("cfg", "log", "data"):
                     (sim / node / section).mkdir(parents=True)
                 (sim / node / "cfg/taos.cfg").write_text("firstEp localhost:6030")
                 (sim / node / "log/taosdlog.0").write_text("SHOW db.streams received")
                 (sim / node / "data/sdb.data").write_bytes(b"database payload")
+            (sim / "psim-other/log").mkdir(parents=True)
+            (sim / "psim-other/log/unrelated.log").write_text("another client")
             outside = root / "other-task.log"
             outside.write_text("unrelated server")
             if os.name != "nt":
@@ -2267,15 +2269,16 @@ class TestWindowsFrameworkPortability(unittest.TestCase):
                 (sim / "dnode1/log/data-alias").symlink_to(sim / "dnode1/data", target_is_directory=True)
             preserve(str(sim), str(saved))
             shutil.rmtree(sim)
-            self.assertEqual(len(list(saved.rglob("*.*"))), 4)
-            for node in ("dnode1", "dnode2"):
+            self.assertEqual(len(list(saved.rglob("*.*"))), 6)
+            for node in ("dnode1", "dnode2", "psim"):
                 self.assertEqual((saved / node / "log/taosdlog.0").read_text(), "SHOW db.streams received")
                 self.assertTrue((saved / node / "cfg/taos.cfg").is_file())
                 self.assertFalse((saved / node / "data").exists())
             self.assertFalse((saved / "dnode1/log/unrelated.log").exists())
+            self.assertFalse((saved / "psim-other").exists())
             with patch.object(shutil, "copy2", side_effect=PermissionError("locked diagnostic")):
                 preserve(str(saved), str(root / "locked"))
-            self.assertEqual(logger.warning.call_count, 4)
+            self.assertEqual(logger.warning.call_count, 6)
             preserve(str(root / "missing"), str(root / "unused"))
 
     def test_startup_log_follows_replacement_and_truncation(self):

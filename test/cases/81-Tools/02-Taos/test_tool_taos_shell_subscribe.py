@@ -117,6 +117,7 @@ class TestTaosShellSubscribe:
         Since: v3.4.2.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -135,6 +136,7 @@ class TestTaosShellSubscribe:
         Since: v3.4.2.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -151,6 +153,7 @@ class TestTaosShellSubscribe:
         Since: v3.4.2.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -168,6 +171,7 @@ class TestTaosShellSubscribe:
         Since: v3.4.2.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -187,6 +191,7 @@ class TestTaosShellSubscribe:
         Since: v3.4.2.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -207,6 +212,7 @@ class TestTaosShellSubscribe:
         Since: v3.4.2.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -226,6 +232,7 @@ class TestTaosShellSubscribe:
         Since: v3.4.2.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -245,6 +252,7 @@ class TestTaosShellSubscribe:
         Since: v3.4.2.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -277,6 +285,7 @@ class TestTaosShellSubscribe:
         Since: v3.4.2.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -300,6 +309,7 @@ class TestTaosShellSubscribe:
         Since: v3.4.2.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -319,6 +329,7 @@ class TestTaosShellSubscribe:
         Since: v3.4.2.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -339,6 +350,7 @@ class TestTaosShellSubscribe:
         Since: v3.4.2.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -361,6 +373,7 @@ class TestTaosShellSubscribe:
         Since: v3.4.2.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -390,6 +403,7 @@ class TestTaosShellSubscribe:
         Since: v3.4.2.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:

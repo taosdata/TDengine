@@ -162,6 +162,11 @@ int32_t createAnomalywindowOperatorInfo(SOperatorInfo* downstream, SPhysiNode* p
     code = terrno;
     goto _error;
   }
+  if (pAnomalyNode->window.pProjs != NULL) {
+    qError("%s anomaly_window does not support window projection mode", id);
+    code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    goto _error;
+  }
   initOperatorCostInfo(pOperator);
 
   pOperator->pPhyNode = physiNode;
@@ -584,7 +589,12 @@ static int32_t anomalyAnalysisWindow(SOperatorInfo* pOperator) {
   const char*                 pId = GET_TASKID(pOperator->pTaskInfo);
   int32_t                     numOfCols = anomalyNumInputCols(pInfo);
 
-  if(pSupp->cachedRows < ANALY_ANOMALY_WINDOW_MIN_ROWS) {
+  if (pSupp->cachedRows < ANALY_ANOMALY_WINDOW_MIN_ROWS) {
+    if (IS_STREAM_MODE(pOperator->pTaskInfo)) {
+      qWarn("%s skipping anomaly detection for group:%" PRIu64 ", input rows:%" PRId64 ", min required:%d", pId,
+            pSupp->groupId, pSupp->cachedRows, ANALY_ANOMALY_WINDOW_MIN_ROWS);
+      return TSDB_CODE_SUCCESS;
+    }
     qError("%s input rows for anomaly check not enough, min required:%d, current:%" PRId64, pId, ANALY_ANOMALY_WINDOW_MIN_ROWS,
            pSupp->cachedRows);
     return TSDB_CODE_ANA_ANODE_NOT_ENOUGH_ROWS;
@@ -623,6 +633,12 @@ static int32_t anomalyAnalysisWindow(SOperatorInfo* pOperator) {
   }
 
   if (validRows < ANALY_ANOMALY_WINDOW_MIN_ROWS) {
+    if (IS_STREAM_MODE(pOperator->pTaskInfo)) {
+      qWarn("%s skipping anomaly detection for group:%" PRIu64 ", input rows:%" PRId64 ", valid rows:%" PRId64
+            ", min required:%d",
+            pId, pSupp->groupId, pSupp->cachedRows, validRows, ANALY_ANOMALY_WINDOW_MIN_ROWS);
+      goto _OVER;
+    }
     qError("%s valid input rows for anomaly check not enough, min required:%d, current:%" PRId64, pId,
            ANALY_ANOMALY_WINDOW_MIN_ROWS, validRows);
     code = TSDB_CODE_ANA_ANODE_NOT_ENOUGH_ROWS;

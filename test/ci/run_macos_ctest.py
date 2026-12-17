@@ -17,8 +17,10 @@ import html
 import os
 import re
 import signal
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from xml.etree import ElementTree
@@ -142,16 +144,33 @@ def run_group(debug_dir, artifact_dir, name, environment, *, include=None, exclu
     return result.returncode, results
 
 
+def prepare_temp_dir(path):
+    if path.is_symlink():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+    elif path.exists():
+        path.unlink()
+    path.mkdir(mode=0o700)
+
+
 def start_taosd(debug_dir, artifact_dir):
     bin_dir = debug_dir / "build" / "bin"
     taosd = bin_dir / "taosd"
     taos = bin_dir / "taos"
     config_dir = artifact_dir / "taos-config"
-    data_dir = config_dir / "data"
+    # Keep dataDir short: paths beneath it are limited to 128 bytes, and the
+    # configured dataDir limit is 66 bytes. Both the deep CI workspace path and
+    # macOS $TMPDIR (/var/folders/...) exceed it, so pin the dir to /tmp.
+    # deep CI workspace and macOS default /var/folders temp paths can exceed
+    # the 66-byte dataDir limit. Use a short parent independent of TMPDIR.
+    data_dir = Path(tempfile.mkdtemp(prefix="tsdb-data-", dir="/tmp"))
     log_dir = config_dir / "log"
+    temp_dir = config_dir / "tmp"
     config_dir.mkdir(parents=True, exist_ok=True)
-    data_dir.mkdir(exist_ok=True)
     log_dir.mkdir(exist_ok=True)
+    prepare_temp_dir(temp_dir)
+    print(f"[macos-ci] prepared isolated temp directory: {temp_dir}", flush=True)
     (config_dir / "taos.cfg").write_text(
         "\n".join(
             (
@@ -160,6 +179,7 @@ def start_taosd(debug_dir, artifact_dir):
                 "serverPort 6030",
                 f"dataDir {data_dir}",
                 f"logDir {log_dir}",
+                f"tempDir {temp_dir}",
                 "asyncLog 0",
                 "monitor 0",
                 "supportVnodes 1024",
@@ -207,7 +227,7 @@ def start_taosd(debug_dir, artifact_dir):
         details = Path(log.name).read_text(encoding="utf-8", errors="replace")[-4000:]
         print(f"[macos-ci] taosd startup log:\n{details}", flush=True)
         raise RuntimeError("taosd did not become query-ready within 300 seconds")
-    return server, log, environment
+    return server, log, environment, data_dir
 
 
 def write_junit(artifact_dir, group_results):
@@ -293,12 +313,13 @@ def main():
     except Exception as error:
         print(f"[macos-ci] WARNING: core dump setup skipped: {error}", flush=True)
     cleanup_taosd()
-    server, taosd_log, environment = start_taosd(debug_dir, artifact_dir)
+    server, taosd_log, environment, data_dir = start_taosd(debug_dir, artifact_dir)
     try:
         parallel_rc, parallel_results = run_group(debug_dir, artifact_dir, "parallel", environment, exclude=PARALLEL_EXCLUDES, jobs=10)
         serial_rc, serial_results = run_group(debug_dir, artifact_dir, "serial", environment, include=f"^({SERIAL_TESTS})$", jobs=1)
     finally:
         stop_taosd_process(server, taosd_log)
+        shutil.rmtree(data_dir, ignore_errors=True)
     group_results = {"parallel": parallel_results, "serial": serial_results}
     write_junit(artifact_dir, group_results)
     failures = failed_cases(group_results)

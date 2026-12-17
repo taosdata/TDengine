@@ -29,6 +29,7 @@
 
 extern "C" {
 #include "streamInt.h"
+#include "streamReader.h"
 #include "streamTaskStats.h"
 
 uint64_t streamTaskMetricMask(const SStreamTask *pTask);
@@ -279,6 +280,38 @@ TEST_F(StreamTaskStatsDebugTest, IdleReaderPrintsZeroAndNa) {
   EXPECT_NE(line.find("active_scan_contexts=NA"), std::string::npos);
   EXPECT_NE(line.find("table_count=NA"), std::string::npos);
   EXPECT_NE(line.find("cache_entries=NA"), std::string::npos);
+  EXPECT_NE(line.find("reader_plan_string_bytes=NA"), std::string::npos);
+  EXPECT_NE(line.find("reader_plan_bytes_estimate=NA"), std::string::npos);
+  EXPECT_NE(line.find("reader_ast_node_count=NA"), std::string::npos);
+  EXPECT_NE(line.find("reader_scan_cols=NA"), std::string::npos);
+  EXPECT_NE(line.find("reader_vtb_cache_bytes_estimate=NA"), std::string::npos);
+}
+
+TEST(StreamReaderMemoryTest, CountsRegisteredGroupInputHashes) {
+  SStreamReaderTask        task{};
+  SStreamTriggerReaderInfo reader{};
+  task.info = &reader;
+  task.triggerReader = 1;
+  int64_t baseline = 0, bytes = 0;
+  ASSERT_TRUE(stReaderTaskGetShallowMemoryEstimate(&task, &baseline));
+
+  const int64_t uid = 1;
+  auto         &paths = reader.tableList.rollupPaths;
+  paths = taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);
+  ASSERT_NE(nullptr, paths);
+  ASSERT_EQ(0, taosHashPut(paths, &uid, sizeof(uid), "", 0));
+  ASSERT_TRUE(stReaderTaskGetShallowMemoryEstimate(&task, &bytes));
+  EXPECT_EQ(baseline + static_cast<int64_t>(taosHashGetMemSize(paths)), bytes);
+
+  int64_t withPaths = bytes;
+  auto   &inputs = reader.tableList.partitionInputs;
+  inputs = taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);
+  ASSERT_NE(nullptr, inputs);
+  SStreamPartitionInputs values{};
+  ASSERT_EQ(0, taosHashPut(inputs, &uid, sizeof(uid), &values, sizeof(values)));
+  ASSERT_TRUE(stReaderTaskGetShallowMemoryEstimate(&task, &bytes));
+  EXPECT_EQ(withPaths + static_cast<int64_t>(taosHashGetMemSize(inputs)), bytes);
+  qStreamDestroyTableInfo(&reader.tableList);
 }
 
 TEST_F(StreamTaskStatsDebugTest, ReaderPeriodContainsEveryCommonIdentityField) {
@@ -302,9 +335,15 @@ TEST_F(StreamTaskStatsDebugTest, ReaderPeriodContainsEveryCommonIdentityField) {
       .tableCount = 4,
       .cacheEntries = 5,
       .shallowMemoryBytesEstimate = 12345,
+      .planStringBytes = 6001,
+      .planBytesEstimate = 9002,
+      .astNodeCount = 33,
+      .scanCols = 514,
+      .vtbCacheBytesEstimate = 77777,
       .validMask = STREAM_READER_GAUGE_LAST_WAL | STREAM_READER_GAUGE_LAST_SUCCESS |
                    STREAM_READER_GAUGE_ACTIVE_CONTEXTS | STREAM_READER_GAUGE_TABLE_COUNT |
-                   STREAM_READER_GAUGE_CACHE_ENTRIES | STREAM_READER_GAUGE_SHALLOW_MEMORY,
+                   STREAM_READER_GAUGE_CACHE_ENTRIES | STREAM_READER_GAUGE_SHALLOW_MEMORY |
+                   STREAM_READER_GAUGE_PLAN_FOOTPRINT | STREAM_READER_GAUGE_VTB_CACHE,
   };
 
   const std::string line = formatReaderPeriod(snapshot);
@@ -339,6 +378,11 @@ TEST_F(StreamTaskStatsDebugTest, ReaderPeriodContainsEveryCommonIdentityField) {
       "table_count=4",
       "cache_entries=5",
       "reader_shallow_memory_bytes_estimate=12345",
+      "reader_plan_string_bytes=6001",
+      "reader_plan_bytes_estimate=9002",
+      "reader_ast_node_count=33",
+      "reader_scan_cols=514",
+      "reader_vtb_cache_bytes_estimate=77777",
       "stats_overflow=true",
   };
   for (const char *field : requiredFields) {
@@ -1240,6 +1284,213 @@ TEST(StreamTaskStatsTest, SnapshotFailureKeepsCoreStatusAndSkipsMetricEntry) {
   tCleanupStreamHbMsg(&heartbeat, true);
   tCleanupStreamHbMsg(&heartbeat, true);
   stTaskStatsDestroy(&readerStats);
+}
+
+TEST(StreamReaderPlanFootprintTest, CountsSerializedNodesOnly) {
+  const char *json =
+      "{\"type\":1,\"NodeType\":45,\"NodeName\":\"PhysicalSubplan\",\"Plan\":{\"NodeType\":57,"
+      "\"NodeName\":\"TableScan\",\"ColName\":\"NodeType\"},\"Empty\":null}";
+  EXPECT_EQ(stReaderCountPlanJsonNodes(json), 2);
+  EXPECT_EQ(stReaderCountPlanJsonNodes(nullptr), 0);
+  EXPECT_EQ(stReaderCountPlanJsonNodes("{\"NodeType\" : 1, \"NodeType\"\n:\t2}"), 2);
+  EXPECT_EQ(stReaderCountPlanJsonNodes("\"NodeType\" is not a key"), 0);
+}
+
+TEST(StreamReaderPlanFootprintTest, EstimatesAstBytesFromNodesAndJson) {
+  EXPECT_EQ(stReaderEstimateAstBytes(0, 0), 0);
+  EXPECT_EQ(stReaderEstimateAstBytes(1000, 0), 0);
+  // Struct overhead per node plus the serialized payload.
+  EXPECT_EQ(stReaderEstimateAstBytes(100, 10), 10 * 192 + 100);
+  EXPECT_EQ(stReaderEstimateAstBytes(5000, 10), 10 * 192 + 5000);
+  EXPECT_EQ(stReaderEstimateAstBytes(INT64_MAX, INT64_MAX), INT64_MAX);
+}
+
+TEST(StreamReaderPlanFootprintTest, ScanColsReadsTableScanRoot) {
+  SSubplan *subplan = nullptr;
+  ASSERT_EQ(nodesMakeNode(QUERY_NODE_PHYSICAL_SUBPLAN, reinterpret_cast<SNode **>(&subplan)), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN, reinterpret_cast<SNode **>(&subplan->pNode)),
+            TSDB_CODE_SUCCESS);
+  auto *scan = reinterpret_cast<STableScanPhysiNode *>(subplan->pNode);
+  EXPECT_EQ(stReaderPlanScanCols(subplan), 0);
+  for (int i = 0; i < 3; ++i) {
+    SColumnNode *col = nullptr;
+    ASSERT_EQ(nodesMakeNode(QUERY_NODE_COLUMN, reinterpret_cast<SNode **>(&col)), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(nodesListMakeStrictAppend(&scan->scan.pScanCols, reinterpret_cast<SNode *>(col)), TSDB_CODE_SUCCESS);
+  }
+  EXPECT_EQ(stReaderPlanScanCols(subplan), 3);
+  EXPECT_EQ(stReaderPlanScanCols(nullptr), 0);
+  nodesDestroyNode(reinterpret_cast<SNode *>(subplan));
+}
+
+TEST(StreamReaderPlanFootprintTest, AccumulatesAcrossPlansAndSaturates) {
+  SStreamReaderPlanFootprint total = {};
+  const char                *plan = "{\"NodeType\":1}{\"NodeType\":2}{\"NodeType\":3}";
+  stReaderPlanFootprintAdd(&total, nullptr, plan);
+  EXPECT_EQ(total.planStringBytes, static_cast<int64_t>(strlen(plan)) + 1);
+  EXPECT_EQ(total.astNodeCount, 3);
+  EXPECT_GE(total.astBytesEstimate, static_cast<int64_t>(strlen(plan)) + 1);
+  EXPECT_EQ(total.scanCols, 0);
+
+  stReaderPlanFootprintAdd(&total, nullptr, plan);
+  EXPECT_EQ(total.planStringBytes, 2 * (static_cast<int64_t>(strlen(plan)) + 1));
+  EXPECT_EQ(total.astNodeCount, 6);
+
+  stReaderPlanFootprintAdd(&total, nullptr, nullptr);
+  EXPECT_EQ(total.astNodeCount, 6);
+}
+
+TEST(StreamTaskStatsTest, ReaderPlanFootprintGaugesSurviveRotationIndependently) {
+  SStreamTaskStats *stats = nullptr;
+  ASSERT_EQ(stTaskStatsCreate(STREAM_READER_TASK, STREAM_METRIC_PHYSICAL_INPUT, 0, 1000, &stats), TSDB_CODE_SUCCESS);
+  stTaskStatsSetReaderPlanFootprint(stats, 111, 2222, 33, 514);
+  stTaskStatsSetReaderVtbCacheEstimate(stats, 4444, true);
+
+  SStreamTaskPeriodSnapshot snapshot = {};
+  bool                      rotated = false;
+  ASSERT_EQ(stTaskStatsRotatePeriod(stats, STREAM_STATS_PERIOD_US, &snapshot, &rotated), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(rotated);
+  EXPECT_EQ(snapshot.readerGauges.planStringBytes, 111);
+  EXPECT_EQ(snapshot.readerGauges.planBytesEstimate, 2222);
+  EXPECT_EQ(snapshot.readerGauges.astNodeCount, 33);
+  EXPECT_EQ(snapshot.readerGauges.scanCols, 514);
+  EXPECT_EQ(snapshot.readerGauges.vtbCacheBytesEstimate, 4444);
+  EXPECT_EQ(snapshot.readerGauges.validMask & (STREAM_READER_GAUGE_PLAN_FOOTPRINT | STREAM_READER_GAUGE_VTB_CACHE),
+            STREAM_READER_GAUGE_PLAN_FOOTPRINT | STREAM_READER_GAUGE_VTB_CACHE);
+
+  // Invalidating the vtable cache clears only its own bit.
+  stTaskStatsSetReaderVtbCacheEstimate(stats, 0, false);
+  SStreamTaskPeriodSnapshot second = {};
+  ASSERT_EQ(stTaskStatsRotatePeriod(stats, 2 * STREAM_STATS_PERIOD_US, &second, &rotated), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(rotated);
+  EXPECT_EQ(second.readerGauges.validMask & STREAM_READER_GAUGE_PLAN_FOOTPRINT, STREAM_READER_GAUGE_PLAN_FOOTPRINT);
+  EXPECT_EQ(second.readerGauges.validMask & STREAM_READER_GAUGE_VTB_CACHE, 0);
+  EXPECT_EQ(second.readerGauges.planStringBytes, 111);
+  stTaskStatsDestroy(&stats);
+}
+
+static void freeColResolveItem(void *ptr) {
+  SColResolveItem **ppItem = static_cast<SColResolveItem **>(ptr);
+  if (ppItem == nullptr || *ppItem == nullptr) return;
+  taosMemoryFree((*ppItem)->tagCondJson);
+  taosMemoryFree(*ppItem);
+}
+
+static void freeTagValue(void *ptr) {
+  STagValue **ppTag = static_cast<STagValue **>(ptr);
+  if (ppTag == nullptr || *ppTag == nullptr) return;
+  taosMemoryFree((*ppTag)->pData);
+  taosMemoryFree(*ppTag);
+}
+
+TEST(StreamReaderMemoryTest, CountsVtbCacheArraysAndResolutionHashUnderLock) {
+  SStreamReaderTask        task{};
+  SStreamTriggerReaderInfo reader{};
+  task.info = &reader;
+  task.triggerReader = 1;
+  SStreamVTableInfoCache cache{};
+  reader.vtbCache = &cache;
+  ASSERT_EQ(streamVTableInfoCacheInit(&cache), TSDB_CODE_SUCCESS);
+
+  int64_t baseline = 0;
+  ASSERT_TRUE(stReaderTaskGetShallowMemoryEstimate(&task, &baseline));
+
+  int16_t cid = 9;
+  cache.reqColCids = taosArrayInit(1, sizeof(cid));
+  ASSERT_NE(nullptr, cache.reqColCids);
+  ASSERT_NE(nullptr, taosArrayPush(cache.reqColCids, &cid));
+  const int64_t colCidsBytes = static_cast<int64_t>(sizeof(SArray)) +
+                               static_cast<int64_t>(cache.reqColCids->capacity) * cache.reqColCids->elemSize;
+
+  const size_t hashBefore = tSimpleHashGetMemSize(cache.uid2Result);
+  int64_t      uid = 3;
+  auto        *res = static_cast<SVTableResolveResult *>(taosMemoryCalloc(1, sizeof(SVTableResolveResult)));
+  ASSERT_NE(nullptr, res);
+  ASSERT_EQ(0, tSimpleHashPut(cache.uid2Result, &uid, sizeof(uid), &res, POINTER_BYTES));
+  const int64_t hashDelta =
+      static_cast<int64_t>(tSimpleHashGetMemSize(cache.uid2Result)) - static_cast<int64_t>(hashBefore);
+
+  // The accounting reads the arrays/hash under the shared cache latch; the
+  // result must include their exact byte growth (same accounting basis).
+  int64_t bytes = 0;
+  ASSERT_TRUE(stReaderTaskGetShallowMemoryEstimate(&task, &bytes));
+  EXPECT_EQ(baseline + colCidsBytes + hashDelta, bytes);
+
+  // dbVgInfo is a borrowed hash and intentionally excluded from the shallow
+  // estimate (the deep estimate excludes it too); adding an entry must not
+  // change the reported bytes.
+  SUseDbRsp useDb = {};
+  ASSERT_EQ(0, taosHashPut(cache.dbVgInfo, "db", 2, &useDb, sizeof(useDb)));
+  int64_t withDbVg = 0;
+  ASSERT_TRUE(stReaderTaskGetShallowMemoryEstimate(&task, &withDbVg));
+  EXPECT_EQ(bytes, withDbVg);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tSimpleHashRemove(cache.uid2Result, &uid, sizeof(uid)));
+  streamVTableInfoCacheDestroy(&cache);
+  reader.vtbCache = nullptr;
+}
+
+TEST(StreamReaderMemoryTest, VtbCacheEstimateCountsResolvedPayloads) {
+  SStreamReaderTask      task{};
+  SStreamTriggerReaderInfo reader{};
+  task.info = &reader;
+  task.triggerReader = 1;
+  SStreamVTableInfoCache cache{};
+  reader.vtbCache = &cache;
+  ASSERT_EQ(streamVTableInfoCacheInit(&cache), TSDB_CODE_SUCCESS);
+
+  int64_t baseline = 0;
+  ASSERT_TRUE(stReaderTaskGetVtbCacheMemoryEstimate(&task, &baseline));
+  ASSERT_EQ(cache.bytesSampledAtUs != 0, true);
+
+  int64_t uid = 7;
+  auto   *res = static_cast<SVTableResolveResult *>(taosMemoryCalloc(1, sizeof(SVTableResolveResult)));
+  ASSERT_NE(nullptr, res);
+  res->colMap = tSimpleHashInit(2, taosGetDefaultHashFunction(TSDB_DATA_TYPE_SMALLINT));
+  res->tagMap = tSimpleHashInit(2, taosGetDefaultHashFunction(TSDB_DATA_TYPE_SMALLINT));
+  ASSERT_NE(nullptr, res->colMap);
+  ASSERT_NE(nullptr, res->tagMap);
+  tSimpleHashSetFreeFp(res->colMap, freeColResolveItem);
+  tSimpleHashSetFreeFp(res->tagMap, freeTagValue);
+
+  int16_t cid = 5;
+  auto   *item = static_cast<SColResolveItem *>(taosMemoryCalloc(1, sizeof(SColResolveItem)));
+  ASSERT_NE(nullptr, item);
+  item->tagCondLen = 32;
+  item->tagCondJson = static_cast<char *>(taosMemoryCalloc(1, 32));
+  ASSERT_NE(nullptr, item->tagCondJson);
+  ASSERT_EQ(tSimpleHashPut(res->colMap, &cid, sizeof(cid), &item, POINTER_BYTES), 0);
+
+  STagValue *tag = static_cast<STagValue *>(taosMemoryCalloc(1, sizeof(STagValue)));
+  ASSERT_NE(nullptr, tag);
+  tag->nLen = 8;
+  tag->pData = static_cast<char *>(taosMemoryCalloc(1, 8));
+  ASSERT_NE(nullptr, tag->pData);
+  ASSERT_EQ(tSimpleHashPut(res->tagMap, &cid, sizeof(cid), &tag, POINTER_BYTES), 0);
+
+  res->groupTableName = static_cast<char *>(taosMemoryCalloc(1, 16));
+  ASSERT_NE(nullptr, res->groupTableName);
+  strcpy(res->groupTableName, "group1");
+  ASSERT_EQ(tSimpleHashPut(cache.uid2Result, &uid, sizeof(uid), &res, POINTER_BYTES), 0);
+
+  // The estimate is throttled; an immediate call must serve the cached sample.
+  int64_t throttled = 0;
+  ASSERT_TRUE(stReaderTaskGetVtbCacheMemoryEstimate(&task, &throttled));
+  EXPECT_EQ(throttled, baseline);
+
+  cache.bytesSampledAtUs = 0;  // force a refresh for the assertion below
+  int64_t bytes = 0;
+  ASSERT_TRUE(stReaderTaskGetVtbCacheMemoryEstimate(&task, &bytes));
+  const int64_t payload = static_cast<int64_t>(sizeof(SVTableResolveResult) + sizeof(SColResolveItem) +
+                                               sizeof(STagValue) + 32 + 8 + strlen(res->groupTableName) + 1);
+  EXPECT_GE(bytes - baseline, payload);
+  // Cleanup must not double free the payloads the estimate only counted.
+  streamVTableInfoCacheDestroy(&cache);
+  reader.vtbCache = nullptr;
+
+  // Non-trigger readers have no vtable cache gauge.
+  SStreamReaderTask calcTask{};
+  int64_t           ignored = 0;
+  EXPECT_FALSE(stReaderTaskGetVtbCacheMemoryEstimate(&calcTask, &ignored));
 }
 
 int main(int argc, char **argv) {

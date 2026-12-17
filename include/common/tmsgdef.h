@@ -193,6 +193,8 @@
   TD_DEF_MSG_TYPE(TDMT_DND_KILL_BACKUP, "dnode-kill-backup", SBackupProgressReq, NULL)
   // dnode backup agent -> SNode dnode: package requested stream checkpoints
   TD_DEF_MSG_TYPE(TDMT_DND_BACKUP_SNODE, "dnode-backup-snode", SBackupSnodeReq, SBackupSnodeRsp)
+  // dnode -> authority dnode: startup encryption key sync, served by the dnode itself (no mnode leader needed)
+  TD_DEF_MSG_TYPE(TDMT_DND_KEY_SYNC, "dnode-key-sync", SKeySyncReq, SKeySyncRsp)
   TD_CLOSE_MSG_SEG(TDMT_DND_MSG)
 
   TD_NEW_MSG_SEG(TDMT_MND_MSG)  // 1<<8
@@ -575,6 +577,8 @@
   // client parser -> mnode: check whether a column/tag is referenced by user/role privilege
   // (RENAME COLUMN / RENAME TAG on normal / virtual-normal tables, which go to the vnode directly)
   TD_DEF_MSG_TYPE(TDMT_MND_CHECK_COL_REF_BY_PRIV, "check-col-ref-by-priv", SMndCheckColRefReq, SMndCheckColRefRsp)
+  // cls heartbeat thread -> mnode write thread: apply/save a CLS response (everything of cls that creates a transaction)
+  TD_DEF_MSG_TYPE(TDMT_MND_CLS_APPLY, "cls-apply", NULL, NULL)
   TD_CLOSE_MSG_SEG(TDMT_MND_EXT_MSG)
 
   TD_NEW_MSG_SEG(TDMT_MND_XNODE_MSG)  //10 << 8
@@ -596,6 +600,7 @@
   TD_DEF_MSG_TYPE(TDMT_MND_DROP_XNODE_JOB, "drop-xnode-job", NULL, NULL)
   TD_DEF_MSG_TYPE(TDMT_MND_UPDATE_XNODE_AGENT, "update-xnode-agent", NULL, NULL)
   TD_DEF_MSG_TYPE(TDMT_MND_RESTART_XNODE, "restart-xnode", NULL, NULL)
+  TD_DEF_MSG_TYPE(TDMT_MND_UNDRAIN_XNODE, "undrain-xnode", NULL, NULL)
   TD_CLOSE_MSG_SEG(TDMT_MND_XNODE_MSG)
 
   TD_NEW_MSG_SEG(TDMT_MAX_MSG)  // msg end mark

@@ -1,0 +1,41 @@
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
+If Kafka already exists, skip this section and use the addresses, topic, and authentication supplied by the Kafka administrator. This section prepares a single-node, unauthenticated Kafka only for isolated practice, not production deployment. taosX and Docker must run on the same host. If taosX runs on another host or in a container, these loopback addresses cannot be used unchanged.
+
+<Tabs groupId="operating-system">
+<TabItem value="linux" label="Linux">
+
+Run the commands below in Bash on the Linux host running taosX. Docker Engine must be running and the execution account authorized to use Docker. If elevation is needed, follow organizational policy; do not bypass authorization by changing Docker socket permissions.
+
+```bash
+docker version
+```
+
+</TabItem>
+<TabItem value="windows" label="Windows">
+
+Run the commands below in Windows PowerShell with Docker Desktop running. taosX runs on this Windows host, not in a Docker container or WSL.
+
+```powershell
+docker version
+```
+
+</TabItem>
+</Tabs>
+
+`docker version` must return both Client and Server information. If it returns only Client information or cannot connect to the Docker service, resolve the Docker environment first.
+
+Confirm that container name `taosx-kafka-demo` and host port `19092` are unused, then run these commands in order. Each command is one complete line and works in PowerShell and Bash:
+
+```shell
+docker pull apache/kafka:3.9.1
+docker run -d --name taosx-kafka-demo -p 127.0.0.1:19092:9092 -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller -e KAFKA_LISTENERS=HOST://:9092,INTERNAL://:29092,CONTROLLER://:9093 -e KAFKA_ADVERTISED_LISTENERS=HOST://localhost:19092,INTERNAL://localhost:29092 -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=HOST:PLAINTEXT,INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT -e KAFKA_INTER_BROKER_LISTENER_NAME=INTERNAL -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 apache/kafka:3.9.1
+docker logs --tail 30 taosx-kafka-demo
+docker exec taosx-kafka-demo /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:29092 --create --topic taosx_quickstart --partitions 1 --replication-factor 1
+docker exec taosx-kafka-demo /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:29092 --describe --topic taosx_quickstart
+```
+
+Wait for logs to confirm Kafka startup before creating the topic. If it is not ready, inspect logs and retry creation. The last command must show topic `taosx_quickstart`, one partition, and one replica. If the topic already exists, do not delete it or assume it has no historical messages. First check whether this is a retained practice environment. If image pulling fails, check network access or use an organization-approved registry. Do not disable TLS verification.
+
+taosX uses `localhost:19092`; the producer inside the container below uses `localhost:29092`. These addresses belong to different runtime layers and are not interchangeable. The exposed port binds only to the Docker host's `127.0.0.1`, without authentication or a volume for long-term data storage. After the exercise, stop the ingestion task first, then stop the container with `docker stop taosx-kafka-demo`. To retain progress, do not delete the container, consumer group, or target database.

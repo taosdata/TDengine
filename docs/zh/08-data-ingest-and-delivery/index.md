@@ -1,17 +1,22 @@
 ---
+slug: /data-ingest-and-delivery/
+title: "数据接入与发布"
+description: "数据接入与发布"
 sidebar_label: 数据接入与发布
-title: 数据接入与发布
-description: TDengine 零代码数据写入、数据发布与边云协同概述
 ---
 
-TDengine 企业版通过 taosExplorer 与 taosX，提供零代码的数据接入与发布能力：把工业协议、消息队列、关系库等外部数据写入 TDengine，再按需把订阅到的数据分发到 MQTT、Kafka 等下游系统，并支持边云协同的分级汇聚。
+# 数据接入与发布 {#数据接入与发布}
 
-除 OPC UA、OPC DA、MQTT 等由 taosX 直接连接的协议外，还可通过与 [Neuron](../13-ecosystem-integrations/01-collection/11-neuron.md)、[Kepware](../13-ecosystem-integrations/01-collection/12-kepware.md) 集成接入更多现场协议。Neuron 的南向驱动按协议族计为 70 多种，按 PLC 子系列等细分驱动计为 100 多种；Kepware 提供 150 多种工业协议驱动。购买企业版后，这两款软件的许可证可由涛思数据代为采购，配置见 [接入更多工业协议](./01-no-code-ingestion/index.md#经工业连接平台接入更多工业协议)。
+taosX 是 TDengine TSDB Enterprise 的数据集成组件，负责在外部系统、TDengine TSDB 集群和不同格式的文件之间传输数据。接入数据时，taosX 完成解析、转换和目标表映射；数据由 taosd 存储和查询，taosX 只负责传输，不承担数据库存储的职责。
 
-本章包含五部分：
+按任务类型，taosX 用于接入外部数据源，在 TDengine TSDB 集群之间迁移与同步，向外部系统发布数据或导出为文件，以及做数据库和表的逻辑备份与恢复。
 
-- [零代码数据写入](./01-no-code-ingestion/index.md)：在浏览器中配置数据源、解析与映射，将第三方数据持续写入 TDengine。
-- [数据发布](./02-no-code-delivery/index.md)：将 TMQ 订阅数据或只读查询结果发布到 MQTT、Kafka、Parquet 等目标；另含与 Apache Flink 的连接器集成说明。
-- [边云协同](./03-dataflow-management/index.md)：边缘侧与中心侧之间基于数据订阅的选择性同步与汇聚。
-- [迁移指南](./04-migration-guide/index.md)：从其他时序数据库迁移到 TDengine 的评估、实施和验收流程。
-- [资源占用控制](./06-resource-control.md)：为 taosX 与 taosX-Agent 设置内存、CPU 和写入带宽上限，避免数据接入任务影响同机其他服务。
+:::info
+
+持续运行的任务由 taosX 后台服务执行，在 taosExplorer 中配置和管理；一次性运行的独立任务用 taosX 命令行执行。
+
+:::
+
+首次部署先读“产品概览”，再选一个“快速上手”示例验证接入。
+
+已确定数据来源时，从“连接器选择矩阵”进入对应指南；解析和目标表配置见第 8.3.3 节，迁移同步与发布导出见第 8.4、8.5 节，备份恢复与部署安全见第 8.6、8.7 节。值班巡检和故障处理见第 8.8 节，命令、配置、指标及兼容性见第 8.9 节。

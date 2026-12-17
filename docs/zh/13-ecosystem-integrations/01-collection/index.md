@@ -7,7 +7,7 @@ toc_max_heading_level: 4
 
 本节说明如何通过连接器或插件，把监控采集组件、工业数据采集（Neuron、Kepware）、消息队列与流处理框架接入 TDengine（含写入，以及 Kafka Connect 等双向同步场景）。
 
-企业版零代码 Kafka / MQTT 等接入见 [零代码数据写入](../../08-data-ingest-and-delivery/01-no-code-ingestion/index.md)；Flink 企业版 Source / CDC 与 Sink 见 [Flink](../../08-data-ingest-and-delivery/02-no-code-delivery/02-Flink.md)。
+企业版零代码 Kafka / MQTT 等接入见 [零代码数据写入](../../08-data-ingest-and-delivery/03-data-ingestion/index.md)；Flink 企业版 Source / CDC 与 Sink 见 [Flink](../../08-data-ingest-and-delivery/09-reference/09-flink-connector.md)。
 
 ```mdx-code-block
 import DocCardList from '@theme/DocCardList';

@@ -604,20 +604,46 @@ static int32_t walWriteIndex(SWal *pWal, int64_t ver, int64_t offset, const STra
   wGTrace(trace, "vgId:%d, index:%" PRId64 ", write log entry at %" PRId64 ", offset:%" PRId64, pWal->cfg.vgId, ver,
           idxOffset, offset);
 
+  // TD_FILE_APPEND is not append semantics on Windows: it opens with
+  // FILE_APPEND_DATA|GENERIC_WRITE, and GENERIC_WRITE includes FILE_WRITE_DATA, which
+  // makes WriteFile write at the handle's current position instead of the end of file.
+  // walRollback truncates the segment through separate handles, so this handle can be
+  // left past the new EOF; an unpositioned write would then skip the slot for `ver`
+  // (leaving zeros there) and place the entry after a hole. Seek to the slot's own
+  // offset so the on-disk layout never depends on the handle's inherited position.
+  int64_t pos = taosLSeekFile(pWal->pIdxFile, idxOffset, SEEK_SET);
+  if (pos != idxOffset) {
+    int32_t seekCode = (terrno != 0) ? terrno : TSDB_CODE_WAL_FILE_CORRUPTED;
+    wGError(trace, "vgId:%d, index:%" PRId64 ", failed to seek idx file, offset:%" PRId64 ", pos:%" PRId64
+                  ", since %s",
+            pWal->cfg.vgId, ver, idxOffset, pos, tstrerror(seekCode));
+    walStopDnode(pWal);
+    TAOS_RETURN(seekCode);
+  }
+
   int64_t size = taosWriteFile(pWal->pIdxFile, &entry, sizeof(SWalIdxEntry));
   if (size != sizeof(SWalIdxEntry)) {
-    wGError(trace, "vgId:%d, index:%" PRId64 ", failed to write entry since %s", pWal->cfg.vgId, ver, strerror(ERRNO));
+    wGError(trace, "vgId:%d, index:%" PRId64 ", failed to write entry since %s", pWal->cfg.vgId, ver, tstrerror(terrno));
     walStopDnode(pWal);
     TAOS_RETURN(terrno);
   }
 
-  // check alignment of idx entries
+  // check alignment of idx entries: after positioning, the entry must be the last one
   int64_t endOffset = taosLSeekFile(pWal->pIdxFile, 0, SEEK_END);
   if (endOffset < 0) {
     wGFatal(trace, "vgId:%d, index:%" PRId64 ", failed to seek end of WAL idxfile since %s, endOffset:%" PRId64,
             pWal->cfg.vgId, ver, tstrerror(terrno), endOffset);
     taosMsleep(100);
     exit(EXIT_FAILURE);
+  }
+  // Misalignment here is not recoverable in-process: the slot was already written at
+  // idxOffset, and the file no longer describes the log. Stop the node -- the
+  // restart-time repair (walCheckAndRepairIdxFile) rebuilds the idx file from the log.
+  if (endOffset != idxOffset + (int64_t)sizeof(SWalIdxEntry)) {
+    wGError(trace, "vgId:%d, index:%" PRId64 ", idx file misaligned, expected end:%" PRId64 ", actual end:%" PRId64,
+            pWal->cfg.vgId, ver, idxOffset + (int64_t)sizeof(SWalIdxEntry), endOffset);
+    walStopDnode(pWal);
+    TAOS_RETURN(TSDB_CODE_WAL_FILE_CORRUPTED);
   }
 
   TAOS_RETURN(TSDB_CODE_SUCCESS);
@@ -639,6 +665,9 @@ static FORCE_INLINE int32_t walWriteImpl(SWal *pWal, int64_t index, tmsg_t msgTy
     }
   }
 
+  // walGetCurFileOffset() is pFileInfo->fileSize, which walRollback() already set to
+  // the truncated entry's offset, so this anchor is exactly the append point after a
+  // rollback -- never a stale end past the new EOF.
   int64_t       offset = walGetCurFileOffset(pWal);
   SWalFileInfo *pFileInfo = walGetCurFileInfo(pWal);
 
@@ -691,13 +720,27 @@ static FORCE_INLINE int32_t walWriteImpl(SWal *pWal, int64_t index, tmsg_t msgTy
     TAOS_CHECK_GOTO(walWriteIndex(pWal, index, offset, trace), &lino, _exit);
   }
 
-  if (pWal->cfg.level != TAOS_WAL_SKIP &&
-      taosWriteFile(pWal->pLogFile, &pWal->writeHead, sizeof(SWalCkHead)) != sizeof(SWalCkHead)) {
-    code = terrno;
-    wGError(trace, "vgId:%d, file:%" PRId64 ".log, failed to write since %s", pWal->cfg.vgId,
-            walGetLastFileFirstVer(pWal), strerror(ERRNO));
-    walStopDnode(pWal);
-    TAOS_CHECK_GOTO(code, &lino, _exit);
+  if (pWal->cfg.level != TAOS_WAL_SKIP) {
+    // Anchor the record at the offset the idx entry recorded. As with walWriteIndex,
+    // Windows writes at the handle's position rather than at EOF (TD_FILE_APPEND maps
+    // to FILE_APPEND_DATA|GENERIC_WRITE), so a handle left past the new EOF by
+    // walRollback must be repositioned before this append or the record lands after a
+    // zero-filled hole and no longer matches its idx entry.
+    int64_t pos = taosLSeekFile(pWal->pLogFile, offset, SEEK_SET);
+    if (pos != offset) {
+      code = terrno != 0 ? terrno : TSDB_CODE_WAL_FILE_CORRUPTED;
+      wGError(trace, "vgId:%d, file:%" PRId64 ".log, failed to seek since %s, offset:%" PRId64 ", pos:%" PRId64,
+              pWal->cfg.vgId, walGetLastFileFirstVer(pWal), tstrerror(code), offset, pos);
+      walStopDnode(pWal);
+      TAOS_CHECK_GOTO(code, &lino, _exit);
+    }
+    if (taosWriteFile(pWal->pLogFile, &pWal->writeHead, sizeof(SWalCkHead)) != sizeof(SWalCkHead)) {
+      code = terrno;
+      wGError(trace, "vgId:%d, file:%" PRId64 ".log, failed to write since %s", pWal->cfg.vgId,
+              walGetLastFileFirstVer(pWal), tstrerror(terrno));
+      walStopDnode(pWal);
+      TAOS_CHECK_GOTO(code, &lino, _exit);
+    }
   }
 
   int32_t cyptedBodyLen = plainBodyLen;

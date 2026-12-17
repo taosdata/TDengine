@@ -63,6 +63,24 @@ void    taosPrintBackTrace();
 int32_t taosMemTrim(int32_t size, bool* trimed);
 void   *taosMemMallocAlign(uint32_t alignment, int64_t size);
 
+// A bump allocator over a list of chunks, for code that needs many small objects with the same
+// lifetime. Instead of one calloc/free pair per object it takes one chunk at a time and releases the
+// whole arena at once, which removes the allocator traffic from the hot path.
+//
+// The chunks are allocated zeroed, so everything the arena hands out is zeroed as well: it is a
+// drop in replacement for a per object taosMemCalloc/taosMemFree pair. Returned pointers are aligned
+// for any scalar type, whatever the chunk layout happens to be.
+//
+// firstChunkSize sizes the first chunk; every later chunk doubles the previous one until maxChunkSize
+// is reached, so one arena serves both a small hot loop and an occasional large allocation. A single
+// request larger than maxChunkSize still gets a chunk of exactly its own size. maxChunkSize <= 0 means
+// no cap.
+typedef struct STdMemArena STdMemArena;
+
+STdMemArena *taosMemArenaCreate(int64_t firstChunkSize, int64_t maxChunkSize);
+void       taosMemArenaDestroy(STdMemArena *pArena);
+void      *taosMemArenaAlloc(STdMemArena *pArena, int64_t size);
+
 #define TAOS_MEMSET(_s, _c, _n) ((void)memset(_s, _c, _n))
 #define TAOS_MEMCPY(_d, _s, _n) ((void)memcpy(_d, _s, _n))
 #define TAOS_MEMMOVE(_d, _s, _n) ((void)memmove(_d, _s, _n))

@@ -1,0 +1,9 @@
+{
+  "label": "运维排障",
+  "position": 8,
+  "collapsed": true,
+  "link": {
+    "type": "doc",
+    "id": "index"
+  }
+}

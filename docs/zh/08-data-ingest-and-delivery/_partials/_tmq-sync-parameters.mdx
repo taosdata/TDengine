@@ -1,0 +1,39 @@
+import Link from '@docusaurus/Link';
+
+## 5. TMQ 持续同步参数 {#tmq-持续同步参数}
+
+下面这些是 `taosx run` 从 TMQ 读取并写入 TDengine 时，主题准备和同步入口会明确检查的源 DSN 查询键，不是完整的客户端参数，也不是独立的 CLI 选项。参数放在 `--from`，目标连接放在 `--to`。这些键不用于 TMQ 备份、Kafka/MQTT 发布或查询迁移，界面初值和提交后的映射也不能根据本表推断。
+
+先完成 [TMQ 持续同步](../04-migration-and-sync/02-tmq-sync.md) 的隔离练习。按该练习的默认写入方式持续运行时，要显式设置 `timeout=never`，并确认没有另外设置有限的 `max.polling.timeout`。如果另选了 `interlace`，它有自己的空闲结束规则，无限超时覆盖不了，见下表 `prefer`。写入成功和位点提交不是同一步，进度和累计计数仍要对照目标数据验收。
+
+删除选项不能当作目标端的防删安全边界。需要禁止删表或删数据的传播时，先向技术支持确认相应版本和写入方式的正式支持情况和验证结果；不能只设置 `false` 就在业务目标上启用复制。详细处置见 [删除传播限制](../04-migration-and-sync/02-tmq-sync.md#tmq-delete-boundary)。
+
+| 参数与别名 | 类型及默认 | 单位与条件 | 行为与限制 |
+| --- | --- | --- | --- |
+| <Link id="tmq-sync-group-id" /> `group.id` | 消费组字符串<br />普通正式任务省略时按源目标连接生成组名；复制模式省略时为 replica | 无；源端主题订阅 | 建议显式设置并记录下来。普通任务的自动名称由源和目标连接生成，改动连接信息可能改变组身份；连通性检查用的临时组不能当作正式消费组。恢复原链路时保留实际组名，不要靠改组来重置进度；不同目标也不要无意中共用同一个组。 |
+| <Link id="tmq-sync-auto-offset-reset" /> `auto.offset.reset` | 精确小写 earliest 或 latest<br />earliest | 无；源端消费连接 | 其他值会在准备阶段被拒绝。起始策略不代表重置已有的提交位点；首次做历史和持续练习时要显式用 earliest，再结合快照和源数据保留范围验收。不要以为排障时换了组就完成了补录。 |
+| <Link id="tmq-sync-experimental-snapshot-enable" /> `experimental.snapshot.enable` | 消费连接开关文本，建议显式 true 或 false<br />省略时注入 true | 无；首次订阅的历史快照读取 | 本层只补默认值，不验证显式值的所有可接受写法；不要套用其他开关的 0、空串等写法。快照不会补回源端已经不存在的数据；已有位点、源历史及 WAL 范围仍要逐项检查。 |
+| <Link id="tmq-sync-timeout" /> `timeout` | 带单位时长，或 never、0、-1<br />正式准备入口省略时补入 5s | 显式时长单位，例如 5s；源消费连接，也用于最大空闲等待的兼容回退 | 去掉首尾空白后，never、0、-1 和零时长都按无限等待处理；非法时长会让配置失败。持续练习要显式用 timeout=never。另外设了有限的 max.polling.timeout 时，本项的无限值覆盖不了它；本项不是 SQL、写入或整个任务的总超时。 |
+| <Link id="tmq-sync-max-polling-timeout" /> `max.polling.timeout` | 带单位时长，或 never、0、-1<br />本键优先，其次 timeout，再次 TMQ_MAX_POLLING_TIMEOUT；正常省略时实际为 5s | 显式时长单位；无转换的并发轮询路径 | 准备阶段已经补了 timeout，通常不会走到环境值或末端 60s 的兜底。没有新消息的空闲时间严格超过本值后，就退出消费循环；它不是历史同步的完成期限。never、0、-1 和零时长都表示无限等待。接收等待取本值和 5s 中较小的一个，再转成整数毫秒，不建议小于 1ms 的正值；串行和 interlace 不把本项当作相同的退出阈值。 |
+| <Link id="tmq-sync-with-meta-delete" /> `with.meta.delete` | 精确小写 true 或 false<br />省略或非法值为 true | 无；请求控制源端删数据操作的传播 | 只有 false 会请求关闭；空串、0、False 等不会关闭，反而回退为 true。v3.4.4.2 已修复任务拆分时把本项和 with.meta.drop 的显式 false 改回 true 的问题；旧版本是否包含此修复需按准确交付版本确认。复合元数据过滤和原始消息绕过过滤的限制仍独立存在；不能把 false 当作目标端的防删保证。生产方案需要禁止删除传播时，先确认交付支持和隔离验收结果，不要在业务对象上试删。 |
+| <Link id="tmq-sync-with-meta-drop" /> `with.meta.drop` | 精确小写 true 或 false<br />省略或非法值为 true | 无；请求控制源端删表操作的传播 | 只有 false 会请求关闭；空串、0、False 等会回退为 true。关闭值不能当作防删保证，限制和 with.meta.delete 相同；两项独立配置，也不能因此认定所有消息形态都得到了可靠过滤。生产上线前要确认准确版本、写入方式和交付结论。 |
+| <Link id="tmq-sync-read-concurrency" /> `read_concurrency`、`num.of.consumers` | 平台范围内非负整数<br />0，自动选择 | 每主题消费者数；为每个主题准备消费者时 | 主名称优先于别名。直接 CLI 优先值为空或非法时回到 0，不会继续尝试别名；托管任务拆分时非空非法值会报错。省略或为 0 时，按源数据库 vGroup 数除以 4 向上取整，至少为 1；显式正整数以源数据库 vGroup 数为上限。它不是整个任务的消费者总上限，也不保证每个消费者都能实际分到分区。新规划任务和已保存 XNode 子任务恢复的区别见 [并发与升级](../04-migration-and-sync/02-tmq-sync.md#并发与升级)。 |
+| <Link id="tmq-sync-write-concurrency" /> `write_concurrency`、`num.of.writers` | 平台范围内非负整数，生效值最小为 1<br />主名称、别名、服务进程的 TMQ_WRITE_CONCURRENCY 依次优先；解析失败或都没有设置时为 1 | 每消费者写工作单元数；仅 interlace，或启用 enable.concurrent.polling 且无转换动作时生效 | 优先值存在但非法时回到 1，不会继续尝试低优先项；0 按 1 执行，不再按 CPU 数计算。taosExplorer 新建表单初值为 1，留空保存不写入该参数。其他路径每个消费者串行写入；它不是任务的全局连接硬上限。旧任务保存的 0 在下次启动时按 1 执行，需要多路写入时显式设正整数。 |
+| <Link id="tmq-sync-prefer" /> `prefer` | 写入策略文本<br />省略时取 TMQ_MESSAGE_WRITE_STRATEGY，未设为 auto | 无；正式入口选择写入路径 | 按精确小写识别 raw、stmt、sql、interlace、block，其他文本都视为 auto；显式写了非法值也不会回退到环境值。interlace 走独立路径，没有消息返回且距离最近一次提交超过内部 5 秒阈值时，可以正常结束，timeout=never 或 max.polling.timeout=never 覆盖不了这条规则，不要用它代替本页的持续练习。block 请求按数据块写入；stmt、sql 不保证一定使用对应的写法。raw 存在绕过删除过滤的限制；特定的跨版本组合还会强制改为 block。没有经过隔离验收的支持结论时，不要靠切换策略来规避删除风险。 |
+| <Link id="tmq-sync-commit-chunk-size" /> `commit.chunk.size` | 平台范围内非负整数<br />DSN 省略时读 TMQ_COMMIT_CHUNK_SIZE；解析失败或都没有设置时为 512 | 条消息，不是业务行；并发轮询路径 | 它控制缓冲消息的写入确认和位点提交屏障。元数据、消息类型切换和退出等分支可能提前提交，不保证正好每 N 条提交一次；0 不会恢复默认值，而是进入逐条等待写入确认再提交的分支。串行和 interlace 不用本项控制提交批次。 |
+| <Link id="tmq-sync-commit-interval-ms" /> `commit.interval.ms` | u64 非负整数<br />DSN 省略时读 TMQ_COMMIT_INTERVAL_MS；解析失败或都没有设置时为 5000 | 毫秒；并发轮询无消息返回，且仍有缓冲消息时 | 它比较距离最近一次消息处理完成的空闲时间，达到阈值后先等待缓冲写入，再尝试提交。它不是从上次提交起算的固定周期，也不是写入延迟的上限；持续有消息时，不能保证每隔这个值提交一次。0 会在下一次满足条件的空闲返回时触发，不是关闭提交。 |
+| <Link id="tmq-sync-refresh-progress-interval" /> `refresh.progress.interval` | u64 整数，配置应大于 0<br />DSN 省略时读 REFRESH_PROGRESS_INTERVAL；解析失败或都没有设置时为 7 | 秒；每主题的源端订阅进度查询 | 它只控制进度查询的频率，不控制吞吐或位点提交。0 不代表关闭刷新，还会让定时器创建失败。连接、查询或结果解析失败时，可能缺少更新；周期检查中，如果某主题已有 WAL 进度，后续成功查询并解析却没有在线消费者，会报 Consumer all dead，结束本次执行并中止同次的其他消费。服务是否重试，另按任务调度判断。没有进度值不能认定为零积压，应查询实际的源订阅并检查目标数据。 |
+| <Link id="tmq-sync-enable-concurrent-polling" /> `enable.concurrent.polling` | 特定文本布尔开关<br />DSN 省略时读 TMQ_CONCURRENT_POLLING；非法或都没有设置时为 true | 无；未选择 interlace 且无转换动作 | 空串、true、TRUE、T、1 为真；false、FALSE、F、0 为假；其他值会给出警告并按真处理，不会主动去掉空白。即使为真，只要有转换动作也会转入串行路径；interlace 优先走自己的路径。不能因为关闭了并发就认定删除过滤的问题已经规避。 |
+| <Link id="tmq-sync-use-topic-name" /> `use.topic.name` | 可选主题名字符串<br />未指定 | 无；DSN 路径为单个源数据库名 | 它指定为该源库准备的数据库级 WITH META 主题名，有多个对象时会拒绝本选项。正式运行可以创建缺失的主题，也会校验已有主题的定义；需要相应权限。连通性检查不会代为创建，检查失败后改填数据库名也不是通用的修复办法。 |
+| <Link id="tmq-sync-use-table-name" /> `use.table.name` | 可选表名字符串<br />未指定 | 无；仅保留本项的对象路径及查询主题写入 | 它不是通用的目标表重命名。单个直接走已有主题的分支不会保留本项，数据库级 WITH META 主题也不会按本项统一改表；需要重命名时，先检查对象解析和转换入口，再在隔离目标上验收。 |
+| <Link id="tmq-sync-enable-auto-commit" /> `enable.auto.commit` | 消费连接开关文本，本层另判断特定真值集合<br />本层不设置开关默认值；未判定为真时改写自动提交间隔 | 无；准备源消费连接时 | 本层认定的真值是 true、空串、1、yes、on、enable、enabled、T，也包括 TRUE、YES、ON、ENABLE、ENABLED，不会主动去掉空白。其他值或省略时，会把 auto.commit.interval.ms 覆盖为 2147483647；这不是直接把开关强制为 false，也不证明底层对所有文本都按相同方式接受。不要把这个很长的间隔当成彻底禁用自动提交。 |
+| <Link id="tmq-sync-auto-commit-interval-ms" /> `auto.commit.interval.ms` | 消费连接间隔值；本层只条件注入整数文本<br />enable.auto.commit 未判真时强制为 2147483647，否则保留显式值或客户端缺省 | 毫秒；源消费连接自动提交配置 | 本层会覆盖用户原来的值，不能只看 DSN 原文判断实际间隔；也不要和 commit.interval.ms 的写入后空闲提交规则混为一谈。本层不能证明底层的完整类型、非法值处理和其他默认值，生产环境要保留显式配置，并按实际位点和恢复结果验证。 |
+| <Link id="tmq-sync-minimal" /> `minimal` | 特定文本布尔开关<br />false | 无；源版本至少 3.3.0 且目标低于 3.3.0 的版本检查 | 空串、true、TRUE、1、yes、YES 为真；false、FALSE、0、no、NO 为假；其他值会给出警告并按假处理，不会主动去掉空白。为真时只越过这里的版本拒绝，并把对应的组合强制为 block；它不是任意版本、结构或高版本数据的兼容保证，也不是统一的元数据精简选项。 |
+| <Link id="tmq-sync-msg-consume-rawdata" /> `msg.consume.rawdata` | 消费连接透传值，本层不解析布尔类型<br />本层不主动设置 | 无；最终 prefer 为 raw，且键存在时做版本过滤 | 源或目标低于 3.3.6 时，会从源 DSN 去掉这个键；其他情况下保留给消费连接。本检查只看键是否存在，不解释 true、false；它不是 prefer=raw 的别名，也不证明 auto 路径做了同样的过滤。客户端的实际语义和默认值要按交付依赖确认。 |
+| <Link id="tmq-sync-replica" /> `replica` | 按键存在判断的复制模式标记<br />不存在时不触发本标记分支 | 无；专用复制模式，普通订阅练习不配置 | 空串、false、0 只要键存在，都会触发前置的源目标数据库、精度和 WAL 检查；公共准备还会注入 msg.consume.excluded=1，并在缺组时设 group.id=replica。它不是普通的布尔值，不要在已有主题的 DSN 上试加来排障；只增加这个键也构不成完整的安全双活。 |
+| <Link id="tmq-sync-msg-consume-excluded" /> `msg.consume.excluded` | 去除首尾空白后仅允许空串或 1<br />本层不主动设置，replica 存在时可注入 1 | 无；复制消息排除模式的源消费连接 | 其他值会在准备阶段被拒绝。存在时会进入公共的复制标记处理，缺组时使用 replica；但它不等同于 replica 在正式入口额外触发的源目标库校验，两者不能互为全链路的别名。底层的排除范围要按客户端和版本核实，普通任务不要为了防循环自行追加。 |
+| <Link id="tmq-sync-enable-wal-marker" /> `enable.wal.marker` | 消费连接透传值，本层仅作版本兼容移除<br />本层不主动设置 | 无；源版本兼容处理 | 源版本低于 3.3.6.32，或处于 3.3.7.0（含）至 3.3.8.6（不含）之间时，会移除本项。保留它，不代表本层会解释这个开关或客户端的完整默认值；不要把它当作恢复、防重复或防循环的保证。 |
+
+### 5.1 参数变更后的核对 {#参数变更后的核对}
+
+先保留实际主题、消费组、每个 vgroup 的位点、源目标版本和原配置；每次只调整一项，再检查任务日志和源端订阅位置，并检查目标的结构、值和标签。多个目标要使用独立的消费组，不要用换组、删主题或清位点代替故障恢复。更改主题生成名、转换或写入方式之前，先在独立目标上验收结构和数据，不要用业务对象测试删除。

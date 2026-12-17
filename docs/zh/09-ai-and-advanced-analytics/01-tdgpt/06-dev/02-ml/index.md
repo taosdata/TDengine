@@ -12,7 +12,7 @@ sidebar_label: 添加机器学习模型
 推荐将模型保存在默认的保存目录 `/usr/local/taos/taosanode/model/` 中，也可以在目录中建立下一级目录，用以保存模型。下面使用 Keras 开发的基于自编码器 `auto encoder` 的异常检测模型添加到 TDgpt 为例讲解整个流程。
 
 该模型在 TDgpt 系统中名称为 `sample_ad_model`。
-训练该模型的代码见：[train_ad_model.py](https://github.com/taosdata/TDengine/tree/main/tools/tdgpt/taosanalytics/misc/train_ad_model.py)。
+训练该模型的代码见：[train_ad_model.py](https://github.com/taosdata/TDengine/blob/main/tools/tdgpt/lib/taosanalytics/misc/train_ad_model.py)。
 该模型训练使用了 NAB 的 [art_daily_small_noise 数据集](https://raw.githubusercontent.com/numenta/NAB/master/data/artificialNoAnomaly/art_daily_small_noise.csv)。
 训练完成得到的模型保存成为了两个文件，点击 [此处](https://github.com/taosdata/TDengine/tree/main/tools/tdgpt/model/sample-ad-autoencoder/) 下载该模型文件，模型文件说明如下。
 
@@ -35,7 +35,7 @@ sample-ad-autoencoder.info   模型附加参数文件，采用了 joblib 格式�
 
 ## 添加模型适配代码
 
-需要在 `taosanalytics/algo/ad/` 目录下添加加载该模型并进行适配的 Python 代码。可参考仓库中的示例实现 [misc/autoencoder.py](https://github.com/taosdata/TDengine/blob/main/tools/tdgpt/taosanalytics/misc/autoencoder.py)，将其复制到 `algo/ad/` 后重启 Anode，Anode 才会扫描并加载该算法类。完成加载后，执行 `SHOW ANODES FULL` 可以看到该算法模型。
+需要在 `taosanalytics/algo/ad/` 目录下添加加载该模型并进行适配的 Python 代码。可参考仓库中的示例实现 [misc/autoencoder.py](https://github.com/taosdata/TDengine/blob/main/tools/tdgpt/lib/taosanalytics/misc/autoencoder.py)，将其复制到 `algo/ad/` 后重启 Anode，Anode 才会扫描并加载该算法类。完成加载后，执行 `SHOW ANODES FULL` 可以看到该算法模型。
 
 下面详细说明该代码的逻辑。
 

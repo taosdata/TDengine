@@ -1059,7 +1059,7 @@ static int32_t resetGroupOperState(SOperatorInfo* pOper) {
 
   cleanupGroupResInfo(&pInfo->groupResInfo);
 
-  qInfo("[group key] len use:%d", pInfo->groupKeyLen);
+  qDebug("[group key] len use:%d", pInfo->groupKeyLen);
   int32_t code = resetAggSup(&pOper->exprSupp, &pInfo->aggSup, pTaskInfo, pPhynode->pAggFuncs, pPhynode->pGroupKeys,
     pInfo->groupKeyLen + POINTER_BYTES, pTaskInfo->id.str, NULL,
     &pTaskInfo->storageAPI.functionStore);

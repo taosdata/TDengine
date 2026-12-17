@@ -307,7 +307,7 @@ _exit:
     tsdbError("vgId:%d %s failed at %s:%d since %s", TD_VID(fs->tsdb->pVnode), __func__, __FILE__, lino,
               tstrerror(code));
   } else {
-    tsdbInfo("vgId:%d %s success, etype:%d", TD_VID(fs->tsdb->pVnode), __func__, fs->etype);
+    tsdbDebug("vgId:%d %s success, etype:%d", TD_VID(fs->tsdb->pVnode), __func__, fs->etype);
   }
   return code;
 }
@@ -704,6 +704,17 @@ static int32_t edit_fs(STFileSystem *fs, const TFileOpArray *opArray, EFEditT et
 
     if (fid != op->fid) {
       fid = op->fid;
+
+      // Bump the fileset layout version unconditionally, regardless of etype.
+      // Unlike lastCommit/lastCompact/lastMigrate/lastRollup (which are only
+      // meaningful for specific edit types), lastEdit must advance on *every*
+      // edit that can change the fileset's file/level layout (including
+      // TSDB_FEDIT_MERGE), so that layout-keyed caches (e.g. the STT statis
+      // cache in tsdbMergeTree.c) can detect staleness without needing to
+      // special-case each EFEditT value. Guard against same-millisecond edits
+      // to keep the version strictly monotonic.
+      fset->lastEdit = TMAX(now, fset->lastEdit + 1);
+
       if (etype == TSDB_FEDIT_COMMIT) {
         fset->lastCommit = now;
       } else if (etype == TSDB_FEDIT_COMPACT) {
@@ -890,7 +901,7 @@ _exit:
       tsdbError("vgId:%d failed to post semaphore", TD_VID(fs->tsdb->pVnode));
     }
   } else {
-    tsdbInfo("vgId:%d %s done, etype:%d", TD_VID(fs->tsdb->pVnode), __func__, etype);
+    tsdbDebug("vgId:%d %s done, etype:%d", TD_VID(fs->tsdb->pVnode), __func__, etype);
   }
   return code;
 }
@@ -988,7 +999,7 @@ _exit:
   if (code) {
     tsdbError("vgId:%d %s failed at line %d since %s", TD_VID(fs->tsdb->pVnode), __func__, lino, tstrerror(code));
   } else {
-    tsdbInfo("vgId:%d %s done, etype:%d", TD_VID(fs->tsdb->pVnode), __func__, fs->etype);
+    tsdbDebug("vgId:%d %s done, etype:%d", TD_VID(fs->tsdb->pVnode), __func__, fs->etype);
   }
   if (tsem_post(&fs->canEdit) != 0) {
     tsdbError("vgId:%d failed to post semaphore", TD_VID(fs->tsdb->pVnode));
@@ -1179,7 +1190,7 @@ int32_t tsdbFSCreateRefRangedSnapshotWithFilesets(STFileSystem *fs, int64_t sver
     goto _out;
   }
 
-  tsdbInfo("pRanges size:%d", (pRanges == NULL ? 0 : TARRAY2_SIZE(pRanges)));
+  tsdbDebug("pRanges size:%d", (pRanges == NULL ? 0 : TARRAY2_SIZE(pRanges)));
   if (pRanges) {
     pHash = tsdbFSetRangeArrayToHash(pRanges);
     if (pHash == NULL) {

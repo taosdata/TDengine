@@ -82,11 +82,38 @@ void vnodeRedirectRpcMsg(SVnode *pVnode, SRpcMsg *pMsg, int32_t code) {
   tmsgSendRsp(&rsp);
 }
 
+// Whether a write rejected with TSDB_CODE_VND_WRITE_DISABLED should get a last try instead of more retries. Only while
+// the vnode is closing, and only once no meta compact is queued or running: vnodePreClose() makes the compact give up
+// and release disableWrite soon, and a write dropped before that would be lost if the close then commits and removes
+// the WAL (vgroup split). Whatever still holds disableWrite after that (a meta compact that lost its storage, a
+// snapshot writer) does not release it before the vnode is reopened, so waiting longer would hang the close.
+// Evaluate it before the try: a try after the compact has finished sees the final state of disableWrite.
+static bool vnodeWriteLastTry(SVnode *pVnode) {
+  return atomic_load_8(&pVnode->closing) && !vnodeATaskValid(&pVnode->metaCompactTask);
+}
+
 static void inline vnodeHandleWriteMsg(SVnode *pVnode, SRpcMsg *pMsg) {
   int32_t code = 0;
   SRpcMsg rsp = {.code = pMsg->code, .info = pMsg->info};
 
-  if (vnodeProcessWriteMsg(pVnode, pMsg, pMsg->info.conn.applyIndex, &rsp) < 0) {
+  int32_t ret = 0;
+  // Writes are disabled while a snapshot is applied or a meta compact swaps the meta. The index of this msg is already
+  // assigned, so it must not be dropped (that leaves a hole and every later write fails with "ver mismatch"): retry,
+  // like vnodeApplyWriteMsg() does.
+  int32_t count = 0;
+  while (true) {
+    bool lastTry = vnodeWriteLastTry(pVnode);
+    ret = vnodeProcessWriteMsg(pVnode, pMsg, pMsg->info.conn.applyIndex, &rsp);
+    if (ret != TSDB_CODE_VND_WRITE_DISABLED || lastTry) break;
+    if (count++ % 100 == 0) {
+      vGError(&pMsg->info.traceId, "vgId:%d, msg:%p, failed to apply since %s, retry after 200ms, retry count:%d",
+              pVnode->config.vgId, pMsg, tstrerror(ret), count - 1);
+    }
+    taosMsleep(200);
+  }
+  // gave up because the vnode is closing: report the write as failed instead of a stale terrno
+  if (ret == TSDB_CODE_VND_WRITE_DISABLED) terrno = ret;
+  if (ret < 0) {
     rsp.code = terrno;
     vGError(&pMsg->info.traceId, "vgId:%d, msg:%p, failed to apply right now since %s", pVnode->config.vgId, pMsg,
             terrstr());
@@ -273,7 +300,7 @@ void vnodeProposeCommitOnNeed(SVnode *pVnode, bool atExit) {
   rpcMsg.pCont = pHead;
   rpcMsg.info.noResp = 1;
 
-  vInfo("vgId:%d, propose vnode commit", pVnode->config.vgId);
+  vDebug("vgId:%d, propose vnode commit", pVnode->config.vgId);
   bool isWeak = false;
 
   if (!atExit) {
@@ -467,6 +494,7 @@ void vnodeApplyWriteMsg(SQueueInfo *pInfo, STaosQall *qall, int32_t numOfMsgs) {
       int32_t ret = 0;
       int32_t count = 0;
       while (1) {
+        bool lastTry = vnodeWriteLastTry(pVnode);
         ret = vnodeProcessWriteMsg(pVnode, pMsg, pMsg->info.conn.applyIndex, &rsp);
         if (ret < 0) {
           rsp.code = ret;
@@ -479,10 +507,13 @@ void vnodeApplyWriteMsg(SQueueInfo *pInfo, STaosQall *qall, int32_t numOfMsgs) {
                     "vgId:%d, msg:%p, failed to apply since %s, retry after 200ms, retry count:%d index:%" PRId64, vgId,
                     pMsg, tstrerror(ret), count, pMsg->info.conn.applyIndex);
           count++;
+          // the close must not hang behind a vnode that keeps disableWrite, e.g. when the meta compact could not
+          // reopen pMeta; the response carries the WRITE_DISABLED code set above (see vnodeWriteLastTry())
+          if (lastTry) break;
           taosMsleep(200);  // wait for a while before retrying
-        } else{
+        } else {
           break;
-        } 
+        }
       }
     }
 

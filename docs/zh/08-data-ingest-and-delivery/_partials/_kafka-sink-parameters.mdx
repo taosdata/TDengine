@@ -1,0 +1,49 @@
+import Link from '@docusaurus/Link';
+
+## 27. Kafka 发布参数 {#kafka-发布参数}
+
+下面覆盖目标 `--to` 中的 22 个命名键，其中 11 个连接认证字段复用本页 [Kafka 连接与认证定义](../09-reference/03-dsn-and-parameters.md#kafka-read-options)，不再重复写类型、默认值和文件语义。其余字段在下面单列，这些字段不是读取参数，也不是独立的 CLI 选项。操作、界面初值和下游验收见 [发布到 Kafka](../05-publishing-and-export/02-kafka-publishing.md)。
+
+连接认证字段为 `ca`、`ca_password`、`cert`、`cert_key`、`sasl_mechanism`、`sasl_username`、`sasl_password`、`sasl_kerberos_service_name`、`sasl_kerberos_principal`、`sasl_kerberos_kinit_cmd`、`sasl_kerberos_keytab`。每个 Broker 都要明确写出 `host:port`，多个地址用英文逗号分隔；还要能访问 Broker 公告的地址。目标身份、文件和 Kerberos 工具都在实际执行发布的进程主机上。
+
+格式为 `kafka://host:port?data_topic=taosx.test.meters&auto_create_topic=false`。完整 DSN 要加 shell 引号，模板、路径和凭据中的保留字符按 URL 规则编码。`group.id`、`with.data`、`with.meta` 和 `recv_timeout` 属于源 TMQ DSN，放进这个目标表不会生效。
+
+### 27.1 路由与事件 {#路由与事件}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="kafka-sink-data-topic" /> `data_topic`<br />字符串或模板 | 空字符串；CLI 不采用界面预填值<br />单位：无 | 源 with.data=true 时必填；发布数据消息 | Kafka 目标 Topic，不是源端的 TDengine 主题。首尾空白会去掉，空值按未填处理；支持 &#123;database&#125; 等真实事件提供的变量，$&#123;...&#125; 会归一化。先用获准的固定主题，业务列不会自动成为模板变量。 |
+| <Link id="kafka-sink-meta-topic" /> `meta_topic`<br />字符串或模板 | 数据和元数据同时启用时回退 data_topic<br />单位：无 | 仅启用源 with.meta=true 且 with.data=false 时必填；发布元数据消息 | 未填写或空白按未设置处理。源主题还要提供对应的结构事件或删除事件，只填目标名并不会产生元数据。不同事件的 table/stable 等变量并非每个事件都有，要按事件类型逐类核对。 |
+| <Link id="kafka-sink-data-key" /> `data_key`<br />字符串或模板 | 不设置消息 Key<br />单位：无 | 否；发布数据消息 | 首尾空白会去掉，空值按未设置处理。可以用事件上下文变量，但不会自动包含 value、site 或 stable。稳定的 Key 便于分区，但不能保证所有源分区、Topic 和事件的全局顺序。 |
+| <Link id="kafka-sink-meta-key" /> `meta_key`<br />字符串或模板 | with.data=true 时回退 data_key；仅元数据模式不回退<br />单位：无 | 否；发布元数据消息 | 显式填写的非空值优先；空白按未设置处理。仅元数据模式下，即使填写 data_key 也不会使用，需要 Key 时直接填 meta_key。变量要按实际事件核对，超级表创建事件里没有 table 变量，不能使用。 |
+
+### 27.2 发布批次 {#发布批次}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="kafka-sink-concurrency" /> `concurrency`<br />非负整数，首次建议显式为 1 | 可用逻辑并行度；获取失败时为 5<br />单位：工作单元上限/源主题 | 否；为每个源主题建立订阅发布工作单元 | 实际数量不超过该源主题的 vgroup 数，0 在运行时按 1 处理。这个值不是目标 Kafka 的分区数，也不代表全任务只建这么多连接；多个源主题分别计算。调大之前先核对源分区分配、下游容量和顺序要求。 |
+| <Link id="kafka-sink-queue-timeout" /> `queue_timeout`<br />非负整数时长，支持 ms 或 s 后缀 | 2s<br />单位：带单位；裸整数按毫秒 | 否；Producer 返回队列已满时重试入队 | 不是等待 Broker 投递成功的总超时，也不是任务无数据退出的时间。0 表示队列满时不再额外等待；退避重试不能作为严格的端到端时延上限。空字符串按默认值处理，不支持小数或分钟（m）后缀。 |
+| <Link id="kafka-sink-batch-size" /> `batch_size`<br />非负整数，正常配置使用正数 | 1000<br />单位：消息数触发阈值 | 否；累积源消息后检查是否发送 | 与 batch_timeout 一起控制触发，不是字节大小，也不是严格的批次上限；单个源数据块一次加入多条消息时，可能超过这个阈值。0 不表示关闭发布或无限积压。未填写或空白按默认值处理。 |
+| <Link id="kafka-sink-batch-timeout" /> `batch_timeout`<br />非负整数时长，支持 ms 或 s 后缀 | 5s<br />单位：带单位；裸整数按毫秒 | 否；首批待发布消息进入当前批次后 | 消息数没到阈值，等待到期也会触发；0 表示不再为凑批等待。不是全链路送达上限，也不是空闲退出超时。Kafka 读取端同类参数按毫秒处理，还有环境变量覆盖，两边不能照搬。 |
+
+### 27.3 自动建主题 {#自动建主题}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="kafka-sink-auto-create-topic" /> `auto_create_topic`<br />布尔值 | false<br />单位：无 | 否；首次向实际解析出的目标 Topic 发布前 | true 时由 Kafka 管理客户端尝试创建 Topic，需要相应的管理 ACL；这不是 Broker 自身的自动建主题开关。动态路由可能产生多个主题，应先评审主题名称和数量。已有主题不会因为这个参数改动分区或副本。 |
+| <Link id="kafka-sink-auto-create-topic-partitions" /> `auto_create_topic_partitions`<br />32 位有符号整数，至少 1 | 不显式设置，由 Broker 默认处理<br />单位：分区 | 否；auto_create_topic=true 且需要创建主题 | 界面的 1–1024 是表单的输入约束，不是 CLI 的相同上限，也不保证集群容量。即使没开启自动创建，显式填非法值也会被配置校验拒绝。这个参数不是发布并发。 |
+| <Link id="kafka-sink-auto-create-topic-replication-factor" /> `auto_create_topic_replication_factor`<br />32 位有符号整数，至少 1 | 不显式设置，由 Broker 默认处理<br />单位：副本 | 否；auto_create_topic=true 且需要创建主题 | 受可用 Broker 数量和集群策略约束；界面的 1–128 不是 CLI 的相同上限，也不构成交付保证。显式填非法值会被配置拒绝，不能用 -1 代替省略；已有主题不会因此重新配置。 |
+
+### 27.4 时间单位与原生扩展 {#时间单位与原生扩展}
+
+`queue_timeout`、`batch_timeout` 接受 `500ms`、`2s` 或裸整数；裸整数按毫秒处理，`1m` 或 `1.5s` 不是同义写法。读取方向的 `batch_timeout` 类型不同，还有环境变量覆盖，两边不要互相套用。源端 `recv_timeout` 只控制 TMQ 单次接收的等待时间，不代表任务退出，也不代表端到端时延。
+
+在目标 DSN 中使用 `kafka.原生参数名=值`，例如 `kafka.acks=all`；去掉前缀后交给 Producer，原生值按 Kafka 客户端自身的单位解释。图形表单里的扩展键不加这个前缀。扩展最后应用，可能覆盖连接、安全和客户端默认设置，并非所有原生键都经过本产品验证；变更安全协议、Broker 或重试/确认设置前要先审核。不要把读取侧的 `KAFKA_CONSUMER_EXTRAS`、裸 `compression.type` 或读取位点键当作发布扩展入口。
+
+默认连接配置不校验 TLS 端点主机名；填写 CA 或启用 SSL 不代表完成了严格身份校验。如果要求严格校验，先确认获准的交付方案和配置，并实际验证 Broker 证书与主机名；不要通过关闭校验来验收。PLAIN/SCRAM/GSSAPI 还要与 Broker 认证、实际运行环境和 Topic 写入授权分别核对。
+
+### 27.5 路由和恢复验收 {#路由和恢复验收}
+
+数据模板不会自动带上所有业务列，也不自动带上超级表/标签变量；元数据模板同样只有该事件实际提供的上下文。要按真实数据和各类元数据分别预览，未知变量会让模板失败。发布批次是触发阈值，单个源数据块可能让实际消息数超过设置值，不要把 batch_size 当成消息数量的严格上限。
+
+Kafka 投递完成后才提交对应的 TMQ 位点，两者之间没有跨系统事务；投递成功但提交失败时可能重放。要保留原主题、消费组和源保留窗口，按业务主键和时间检查缺口与重复；Producer 确认或创建 Topic 成功，都不能证明端到端恰好一次。

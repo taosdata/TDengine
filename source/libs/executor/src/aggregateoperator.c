@@ -775,6 +775,9 @@ static int32_t createDataBlockForEmptyInput(SOperatorInfo* pOperator, SSDataBloc
 
   pBlock->info.rows = 1;
   pBlock->info.capacity = 0;
+  // The synthetic row carries no input data; mark it blank-fill so constant arguments are
+  // materialized as NULL and row-based aggregates keep returning NULL on empty input.
+  pBlock->info.blankFill = true;
 
   for (int32_t i = 0; i < pOperator->exprSupp.numOfExprs; ++i) {
     SColumnInfoData colInfo = {0};

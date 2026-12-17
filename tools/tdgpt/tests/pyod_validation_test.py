@@ -57,6 +57,11 @@ class TestValidateContamination(unittest.TestCase):
         with self.assertRaises((ValueError, TypeError)):
             validate_contamination(None)
 
+    def test_non_finite_rejected(self):
+        for raw in ("nan", "inf", "-inf"):
+            with self.assertRaises(ValueError):
+                validate_contamination(raw)
+
 
 class TestValidatePositiveInt(unittest.TestCase):
     def test_valid(self):
@@ -133,6 +138,11 @@ class TestValidatePositiveFloat(unittest.TestCase):
     def test_non_numeric_rejected(self):
         with self.assertRaises(ValueError):
             validate_positive_float("abc", "n_components")
+
+    def test_non_finite_rejected(self):
+        for raw in ("nan", "inf", "-inf"):
+            with self.assertRaises(ValueError):
+                validate_positive_float(raw, "n_components")
 
 
 class TestValidateBoolInt(unittest.TestCase):
