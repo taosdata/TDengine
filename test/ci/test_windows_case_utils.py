@@ -2710,6 +2710,29 @@ class TestWindowsForceStop(unittest.TestCase):
 
 
 class TestWindowsFinalization(unittest.TestCase):
+    def test_crash_artifacts_preserve_current_dumps_without_truncation(self):
+        import run_windows_ci as ci
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            stale = bin_dir / "taosd_20261215_010000.dmp"
+            stale.write_bytes(b"old dump")
+            os.utime(stale, (1, 1))
+            (bin_dir / "taos_20261216_010000.dmp").write_bytes(b"other executable")
+            dump = bin_dir / "taosd_20261216_010000.dmp"
+            data = bytes(range(256)) * 16
+            dump.write_bytes(data)
+            stack = bin_dir / "taosd_20261216_010000_stack.log"
+            stack.write_bytes(b"ExceptionCode: 0xC0000005")
+            runner = root / "runner"
+
+            ci.preserve_taosd_crash_files(bin_dir, runner, 2)
+            self.assertEqual({p.name for p in runner.iterdir()}, {stack.name, dump.name})
+            self.assertEqual((runner / stack.name).read_bytes(), stack.read_bytes())
+            self.assertEqual((runner / dump.name).read_bytes(), data)
+
     def test_packaging_checks_receive_visual_studio_tools_and_allocator_paths(self):
         import run_windows_ci as ci
 
@@ -2757,9 +2780,11 @@ class TestWindowsFinalization(unittest.TestCase):
              patch.object(ci, "run", return_value=SimpleNamespace(returncode=0)), \
              patch.object(ci, "stop_processes", side_effect=RuntimeError("cleanup timeout")), \
              patch.object(ci, "stop_build_processes") as stop_build, \
+             patch.object(ci, "preserve_taosd_crash_files") as preserve_crash, \
              patch.object(ci, "collect_artifacts") as collect:
             self.assertEqual(ci.main(), 1)
             stop_build.assert_called_once()
+            preserve_crash.assert_called_once()
             collect.assert_called_once()
 
     def test_influx_cleanup_preserves_existing_instances_and_reused_pids(self):
