@@ -56,6 +56,7 @@ extern "C" {
 #include "tcurl.h"
 
 extern SHashObj *gStreamGrpTableHash;
+void stRunnerTestRetryPendingFetchAborts(int64_t startMonoUs);
 int32_t stmHbAddTaskStatus(int64_t streamId, SStreamHbMsg *pMsg, SStreamTask *pTask, SStreamTaskStats *pStats);
 int32_t processOrgTbVg(SVtbScanDynCtrlInfo *pVtbScan, SExecTaskInfo *pTaskInfo, int32_t rversion);
 int32_t sndTestBuildStreamFetchRsp(SSDataBlock *pBlock, const SStreamRunnerFetchFrame *pFrame, void **data,
@@ -180,6 +181,7 @@ struct RunnerCallState {
 };
 
 RunnerCallState          gCalls;
+std::vector<int64_t>     gRunnerAbortRetryTaskIds;
 std::vector<uint8_t>     gRunnerFetchBatchPayload;
 std::vector<std::string> gRunnerDebugLogs;
 std::atomic<bool>        gBlockRunnerPeriodLog{false};
@@ -4874,6 +4876,140 @@ TEST_F(StreamRunnerTest, ContinuationWithWrongExecIdDoesNotTouchRetainedState) {
   EXPECT_TRUE(eof.value.outFinished);
 }
 
+TEST_F(StreamRunnerTest, AbortFetchPreservesContinuationWhenExecutorIsBusy) {
+  ASSERT_TRUE(prepareRunnerMultiGroupRequest(&request_, {101}, 1, false));
+  task_.topTask = false;
+  UseRealOperatorResetTree();
+  auto *pExec = Exec();
+  ASSERT_NE(pExec, nullptr);
+  pExec->runtimeInfo.funcInfo.withExternalWindow = true;
+  gCalls.pRuntimeInfo = &pExec->runtimeInfo;
+  gCalls.executeGroupIds = {101};
+  gCalls.executeBlocks = {NewMultiGroupDataBlock(1, 101)};
+  gCalls.executeFinished = {false};
+
+  ASSERT_EQ(stRunnerTaskExecute(&task_, &request_, 1000), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(RunningExec(), pExec);
+  auto *pContinuation = pExec->pGroupedContinuation;
+  ASSERT_NE(pContinuation, nullptr);
+  SSHashObj *pCalcInfos = pExec->runtimeInfo.funcInfo.pGroupCalcInfos;
+
+  const auto gid = STREAM_GID(task_.task.streamId);
+  ASSERT_EQ(gStreamMgmt.stmGrp[gid], nullptr);
+  SHashObj *pStreams = taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_ENTRY_LOCK);
+  ASSERT_NE(pStreams, nullptr);
+  SStreamInfo stream = {};
+  EXPECT_EQ(taosHashPut(pStreams, &task_.task.streamId, sizeof(task_.task.streamId), &stream, sizeof(stream)),
+            TSDB_CODE_SUCCESS);
+  gStreamMgmt.stmGrp[gid] = pStreams;
+
+  atomic_store_64(&resetExecutor_.owner, taosGetSelfPthreadId());
+  static bool sleptDuringAbort = false;
+  sleptDuringAbort = false;
+  {
+    Stub sleepStub;
+    sleepStub.set(taosMsleep, +[](int32_t) { sleptDuringAbort = true; });
+    EXPECT_EQ(stRunnerTaskAbortFetch(&task_, request_.execId), TSDB_CODE_QRY_IN_EXEC);
+  }
+  EXPECT_FALSE(sleptDuringAbort);
+  EXPECT_EQ(RunningExec(), pExec);
+  EXPECT_EQ(pExec->pGroupedContinuation, pContinuation);
+  EXPECT_EQ(pExec->runtimeInfo.funcInfo.pGroupCalcInfos, pCalcInfos);
+  EXPECT_EQ(rootReset_.calls, 1);
+
+  OwnedTriggerCalcRequest next;
+  next.value.execId = request_.execId;
+  next.value.sessionId = request_.sessionId;
+  next.value.isMultiGroupCalc = true;
+  EXPECT_EQ(stRunnerTaskExecute(&task_, &next.value, 2000), TSDB_CODE_QRY_IN_EXEC);
+  EXPECT_EQ(gCalls.executeCalls, 1);
+  SStreamTask unrelated = {};
+  unrelated.type = STREAM_TRIGGER_TASK;
+  const int64_t unrelatedKey[] = {task_.task.streamId, task_.task.taskId + 1};
+  SStreamTask *pUnrelated = &unrelated;
+  EXPECT_EQ(taosHashPut(gStreamMgmt.taskMap, unrelatedKey, sizeof(unrelatedKey), &pUnrelated, POINTER_BYTES),
+            TSDB_CODE_SUCCESS);
+  gRunnerAbortRetryTaskIds.clear();
+  stub_.set(streamAcquireTask, +[](int64_t, int64_t taskId, SStreamTask **, void **) {
+    gRunnerAbortRetryTaskIds.push_back(taskId);
+    return TSDB_CODE_STREAM_TASK_NOT_EXIST;
+  });
+  stRunnerTestRetryPendingFetchAborts(gCalls.monotonicUs - 5000);
+  EXPECT_TRUE(gRunnerAbortRetryTaskIds.empty());
+  stRunnerTestRetryPendingFetchAborts(gCalls.monotonicUs);
+  stub_.reset(streamAcquireTask);
+  EXPECT_EQ(gRunnerAbortRetryTaskIds, (std::vector<int64_t>{task_.task.taskId}));
+  EXPECT_EQ(taosHashRemove(gStreamMgmt.taskMap, unrelatedKey, sizeof(unrelatedKey)), TSDB_CODE_SUCCESS);
+
+  stRunnerTestRetryPendingFetchAborts(gCalls.monotonicUs);
+  EXPECT_EQ(RunningExec(), pExec);
+  EXPECT_EQ(rootReset_.calls, 1);
+  atomic_store_64(&resetExecutor_.owner, 0);
+
+  EXPECT_EQ(stRunnerTaskExecute(&task_, &next.value, 2000), TSDB_CODE_QRY_IN_EXEC);
+  EXPECT_EQ(gCalls.executeCalls, 1);
+
+  EXPECT_EQ(taosThreadMutexLock(&task_.execMgr.lock), TSDB_CODE_SUCCESS);
+  stRunnerTestRetryPendingFetchAborts(gCalls.monotonicUs);
+  EXPECT_EQ(taosThreadMutexUnlock(&task_.execMgr.lock), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(RunningExec(), pExec);
+  EXPECT_EQ(rootReset_.calls, 1);
+
+  stRunnerTestRetryPendingFetchAborts(gCalls.monotonicUs);
+  EXPECT_EQ(RunningExec(), nullptr);
+  EXPECT_EQ(pExec->pGroupedContinuation, nullptr);
+  EXPECT_EQ(pExec->runtimeInfo.funcInfo.pGroupCalcInfos, nullptr);
+  EXPECT_EQ(rootReset_.calls, 2);
+  EXPECT_EQ(Exec(), pExec);
+  EXPECT_EQ(listNEles(task_.execMgr.pRunningExecs), 0);
+  stRunnerTestRetryPendingFetchAborts(gCalls.monotonicUs);
+  EXPECT_EQ(rootReset_.calls, 2);
+  gStreamMgmt.stmGrp[gid] = nullptr;
+  taosHashCleanup(pStreams);
+  if (pExec->pGroupedContinuation != nullptr) UndeployRunnerForCleanup();
+}
+
+TEST_F(StreamRunnerTest, NewCalculationRecoversAbortedFetchWithoutTimer) {
+  ASSERT_TRUE(prepareRunnerMultiGroupRequest(&request_, {101}, 1, false));
+  task_.topTask = false;
+  UseRealOperatorResetTree();
+  auto *pExec = Exec();
+  ASSERT_NE(pExec, nullptr);
+  pExec->runtimeInfo.funcInfo.withExternalWindow = true;
+  gCalls.pRuntimeInfo = &pExec->runtimeInfo;
+  gCalls.executeGroupIds = {101};
+  gCalls.executeBlocks = {NewMultiGroupDataBlock(1, 101)};
+  gCalls.executeFinished = {false, true};
+
+  ASSERT_EQ(stRunnerTaskExecute(&task_, &request_, 1000), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(RunningExec(), pExec);
+  auto *pContinuation = pExec->pGroupedContinuation;
+  ASSERT_NE(pContinuation, nullptr);
+
+  atomic_store_64(&resetExecutor_.owner, taosGetSelfPthreadId());
+  EXPECT_EQ(stRunnerTaskAbortFetch(&task_, request_.execId), TSDB_CODE_QRY_IN_EXEC);
+  OwnedTriggerCalcRequest next;
+  next.value.brandNew = true;
+  next.value.execId = request_.execId;
+  next.value.sessionId = request_.sessionId + 1;
+  EXPECT_TRUE(prepareRunnerMultiGroupRequest(&next.value, {202}, 1, false));
+  EXPECT_EQ(stRunnerTaskExecute(&task_, &next.value, 2000), TSDB_CODE_QRY_IN_EXEC);
+  EXPECT_EQ(pExec->pGroupedContinuation, pContinuation);
+  EXPECT_EQ(gCalls.executeCalls, 1);
+
+  atomic_store_64(&resetExecutor_.owner, 0);
+  gCalls.executeGroupIds.push_back(202);
+  gCalls.executeBlocks.push_back(NewMultiGroupDataBlock(1, 202));
+  gCalls.executeFinished[1] = false;
+  EXPECT_EQ(stRunnerTaskExecute(&task_, &next.value, 3000), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(next.value.outFrame.baseGId, 202);
+  EXPECT_EQ(gCalls.executeCalls, 2);
+  EXPECT_EQ(rootReset_.calls, 2);
+  EXPECT_EQ(RunningExec(), pExec);
+  EXPECT_FALSE(pExec->fetchAbortPending);
+  if (pExec->pGroupedContinuation != nullptr) UndeployRunnerForCleanup();
+}
+
 TEST_F(StreamRunnerTest, NonTopConsumesConsecutiveEogBoundariesBeforeNonEmptyResponse) {
   ASSERT_TRUE(prepareRunnerMultiGroupRequest(&request_, {101, 202, 303}, 1, false));
   task_.topTask = false;
@@ -5125,6 +5261,48 @@ TEST_F(StreamRunnerTest, NonTopQuitStopsBeforeNextEogBoundaryAndCleansOwners) {
   gRunnerQuitTask = nullptr;
 
   if (listNEles(task_.execMgr.pRunningExecs) != 0) UndeployRunnerForCleanup();
+}
+
+TEST_F(StreamRunnerTest, ConcurrentNewCalculationForSameExecIdIsRejected) {
+  ASSERT_TRUE(prepareRunnerMultiGroupRequest(&request_, {101}, 1, false));
+  task_.topTask = false;
+  auto *pExec = Exec();
+  ASSERT_NE(pExec, nullptr);
+  request_.execId = pExec->runtimeInfo.execId;
+  pExec->runtimeInfo.funcInfo.withExternalWindow = true;
+  gCalls.pRuntimeInfo = &pExec->runtimeInfo;
+  gCalls.executeGroupIds = {101};
+  gCalls.executeBlocks = {NewMultiGroupDataBlock(1, 101)};
+  gCalls.executeFinished = {false};
+
+  OwnedTriggerCalcRequest competing;
+  competing.value.brandNew = true;
+  competing.value.execId = request_.execId;
+  competing.value.sessionId = request_.sessionId + 1;
+  ASSERT_TRUE(prepareRunnerMultiGroupRequest(&competing.value, {202}, 1, false));
+
+  stub_.set(streamClearStatesForOperators, +[](qTaskInfo_t executor) {
+    gRunnerExecuteEntered.store(true);
+    while (gBlockRunnerExecute.load()) std::this_thread::yield();
+    return mockStreamClearStatesForOperators(executor);
+  });
+  gBlockRunnerExecute.store(true);
+  int32_t firstCode = TSDB_CODE_FAILED;
+  std::thread first([&] { firstCode = stRunnerTaskExecute(&task_, &request_, 1000); });
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  while (!gRunnerExecuteEntered.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+  const bool entered = gRunnerExecuteEntered.load();
+  int32_t competingCode = TSDB_CODE_FAILED;
+  if (entered) competingCode = stRunnerTaskExecute(&task_, &competing.value, 2000);
+  gBlockRunnerExecute.store(false);
+  first.join();
+
+  EXPECT_TRUE(entered);
+  EXPECT_EQ(competingCode, TSDB_CODE_STREAM_TASK_IVLD_STATUS);
+  EXPECT_EQ(firstCode, TSDB_CODE_SUCCESS);
+  EXPECT_EQ(gCalls.executeCalls, 1);
+  EXPECT_EQ(RunningExec(), pExec);
+  if (pExec->pGroupedContinuation != nullptr) UndeployRunnerForCleanup();
 }
 
 TEST_F(StreamRunnerTest, ConcurrentUseOfRetainedExecIdIsRejected) {
