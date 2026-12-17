@@ -78,6 +78,29 @@ class TestRuntimeUpgradeApi:
         else:
             assert "--release" not in options
 
+    @pytest.mark.parametrize("installed, expected_version", [
+        ({"runtime_id": "tsfm-runtime-1.0.0", "python_version": "3.12.12"}, "1.0.0"),
+        ({"runtime_id": "custom", "version": "1.0.0-rc1"}, "1.0.0-rc1"),
+        ({"runtime_id": "custom"}, None),
+        ({"runtime_id": "tsfm-runtime-"}, None),
+        ({"runtime_id": None}, None),
+    ])
+    def test_inventory_reports_installed_version_independently_of_target(self, installed, expected_version):
+        target = {"version": "1.0.1", "release": "1.0.2", "sha256": "b" * 64}
+        data = {"installed": installed.copy(), "target": target.copy(), "upgrade_available": True}
+        with patch.object(foundation_model, "_runtime_upgrade_cli", return_value=({"data": data}, 200)):
+            body, code = foundation_model.get_foundation_runtime(_request())
+
+        assert code == 200
+        assert body["data"]["installed"] == {**installed, "version": expected_version}
+        assert body["data"]["target"] == target
+        assert body["data"]["upgrade_available"] is True
+
+    def test_inventory_without_installation_preserves_error(self):
+        data = {"installed": None, "installed_error": "missing interpreter", "upgrade_available": False}
+        with patch.object(foundation_model, "_runtime_upgrade_cli", return_value=({"data": data.copy()}, 200)):
+            assert foundation_model.get_foundation_runtime(_request()) == ({"data": data}, 200)
+
     def test_upgrade_requires_explicit_version_and_digest(self):
         for payload in ({}, {"release": "1.0.1"}, {"release": "../bad", "expected_sha256": "0" * 64},
                         {"release": "latest", "expected_sha256": "0" * 64}):
