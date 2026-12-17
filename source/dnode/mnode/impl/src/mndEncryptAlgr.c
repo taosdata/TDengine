@@ -27,9 +27,11 @@
 #include "audit.h"
 #include "mndEncryptAlgr.h"
 #include "mndMnode.h"
+#include "mndPrivilege.h"
 #include "mndShow.h"
 #include "mndSync.h"
 #include "mndTrans.h"
+#include "mndUser.h"
 #include "tencrypt.h"
 
 static void tFreeEncryptAlgrObj(SEncryptAlgrObj *pEncryptAlgr) {}
@@ -481,6 +483,20 @@ static void mndCancelRetrieveEncryptAlgr(SMnode *pMnode, void *pIter) {
   sdbCancelFetchByType(pSdb, pIter, SDB_ENCRYPT_ALGORITHMS);
 }
 
+// Adding or removing a custom algorithm is a security administration task (SYSSEC, or root without separation of
+// powers), so require the same privilege as altering security variables.
+static int32_t mndCheckEncryptAlgrPrivilege(SMnode *pMnode, SRpcMsg *pReq) {
+  SUserObj *pOperUser = NULL;
+  int32_t   code = mndAcquireUser(pMnode, RPC_MSG_USER(pReq), &pOperUser);
+  if (pOperUser == NULL) {
+    TAOS_RETURN(TSDB_CODE_MND_NO_USER_FROM_CONN);
+  }
+
+  code = mndCheckSysObjPrivilege(pMnode, pOperUser, RPC_MSG_TOKEN(pReq), PRIV_VAR_SECURITY_ALTER, 0, 0, NULL, NULL);
+  mndReleaseUser(pMnode, pOperUser);
+  TAOS_RETURN(code);
+}
+
 static int32_t mndProcessCreateEncryptAlgrReq(SRpcMsg *pReq) {
   SMnode               *pMnode = pReq->info.node;
   int32_t               code = 0;
@@ -495,6 +511,8 @@ static int32_t mndProcessCreateEncryptAlgrReq(SRpcMsg *pReq) {
   }
 
   mInfo("algorithm:%s, start to create, ossl_name:%s", createReq.algorithmId, createReq.osslAlgrName);
+
+  TAOS_CHECK_GOTO(mndCheckEncryptAlgrPrivilege(pMnode, pReq), &lino, _OVER);
 
   // TAOS_CHECK_GOTO(grantCheck(TSDB_GRANT_USER), &lino, _OVER);
 
@@ -602,7 +620,7 @@ static int32_t mndProcessDropEncryptAlgrReq(SRpcMsg *pReq) {
   TAOS_CHECK_GOTO(tDeserializeSDropEncryptAlgrReq(pReq->pCont, pReq->contLen, &dropReq), &lino, _OVER);
 
   mInfo("algorithm:%s, start to drop", dropReq.algorithmId);
-  // TAOS_CHECK_GOTO(mndCheckOperPrivilege(pMnode, RPC_MSG_USER(pReq), RPC_MSG_TOKEN(pReq), MND_OPER_DROP_USER), &lino, _OVER);
+  TAOS_CHECK_GOTO(mndCheckEncryptAlgrPrivilege(pMnode, pReq), &lino, _OVER);
 
   if (dropReq.algorithmId[0] == 0) {
     TAOS_CHECK_GOTO(TSDB_CODE_MND_INVALID_ENCRYPT_ALGR_FORMAT, &lino, _OVER);
