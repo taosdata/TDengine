@@ -124,6 +124,13 @@ typedef enum {
   PRIV_CAT_AUDIT = 3,
 } ESysTblPrivCat;
 
+// ins_virtual_child_columns.source_type describes the prefix of col_source.
+typedef enum {
+  VCTB_SOURCE_LOCAL = 0,
+  VCTB_SOURCE_EXTERNAL = 1,
+  VCTB_SOURCE_EXTERNAL_WITH_SCHEMA = 2,
+} EVctbSourceType;
+
 typedef struct SSysDbTableSchema {
   const char*   name;
   const int32_t type;
