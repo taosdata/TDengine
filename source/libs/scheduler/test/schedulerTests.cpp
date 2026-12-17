@@ -2022,47 +2022,75 @@ TEST(otherTest, followerReadSelectsReplicaEndpoint) {
 }
 
 TEST(otherTest, followerReadSelectsReplicaEndpointFromNodeList) {
-  bool           savedEnableFollowerRead = tsEnableFollowerRead;
   SSchJob        job = {0};
   SSchTask       task = {0};
   SSubplan       plan = {};
   SQueryNodeLoad load = {0};
+  struct Cleanup {
+    bool      enableFollowerRead;
+    SSchJob  &job;
+    SSchTask &task;
+    ~Cleanup() {
+      taosArrayDestroy(task.candidateAddrs);
+      taosArrayDestroy(job.nodeList);
+      tsEnableFollowerRead = enableFollowerRead;
+    }
+  } cleanup{tsEnableFollowerRead, job, task};
+  // A per-call source leaves the log thread's process-wide RNG untouched.
+  auto fixedRand = +[]() -> uint32_t { return 3; };
 
   task.plan = &plan;
   plan.subplanType = SUBPLAN_TYPE_MERGE;
   plan.msgType = TDMT_SCH_MERGE_QUERY;
   job.attr.type = JOB_TYPE_QUERY;
-  job.nodeList = taosArrayInit(1, sizeof(SQueryNodeLoad));
+  job.nodeList = taosArrayInit(3, sizeof(SQueryNodeLoad));
   ASSERT_NE(job.nodeList, nullptr);
 
-  load.addr.epSet.numOfEps = 3;
+  addEpIntoEpSet(&load.addr.epSet, "replica0", 6030);
+  addEpIntoEpSet(&load.addr.epSet, "replica1", 6031);
+  addEpIntoEpSet(&load.addr.epSet, "replica2", 6032);
   load.addr.epSet.inUse = 2;
+  ASSERT_NE(taosArrayPush(job.nodeList, &load), nullptr);
+  load.addr.epSet.numOfEps = 2;
+  load.addr.epSet.inUse = 0;
+  ASSERT_NE(taosArrayPush(job.nodeList, &load), nullptr);
+  load.addr.epSet.numOfEps = 1;
   ASSERT_NE(taosArrayPush(job.nodeList, &load), nullptr);
 
   tsEnableFollowerRead = false;
-  ASSERT_EQ(schSetTaskCandidateAddrs(&job, &task), TSDB_CODE_SUCCESS);
-  SQueryNodeAddr *pAddr = (SQueryNodeAddr *)taosArrayGet(task.candidateAddrs, 0);
-  ASSERT_NE(pAddr, nullptr);
-  EXPECT_EQ(pAddr->epSet.inUse, 2);
+  ASSERT_EQ(schSetTaskCandidateAddrsImpl(&job, &task, fixedRand), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosArrayGetSize(task.candidateAddrs), 3);
+  for (int32_t i = 0; i < 3; ++i) {
+    SCOPED_TRACE(i);
+    auto *pAddr = (SQueryNodeAddr *)taosArrayGet(task.candidateAddrs, i);
+    auto *pLoad = (SQueryNodeLoad *)taosArrayGet(job.nodeList, i);
+    ASSERT_NE(pAddr, nullptr);
+    ASSERT_NE(pLoad, nullptr);
+    EXPECT_EQ(pAddr->epSet.inUse, pLoad->addr.epSet.inUse);
+  }
   taosArrayDestroy(task.candidateAddrs);
   task.candidateAddrs = nullptr;
 
-  taosSeedRand(12345);
-  int32_t expectedInUse = taosRand() % load.addr.epSet.numOfEps;
-  taosSeedRand(12345);
   tsEnableFollowerRead = true;
-  ASSERT_EQ(schSetTaskCandidateAddrs(&job, &task), TSDB_CODE_SUCCESS);
-  pAddr = (SQueryNodeAddr *)taosArrayGet(task.candidateAddrs, 0);
-  ASSERT_NE(pAddr, nullptr);
-  EXPECT_EQ(pAddr->epSet.inUse, expectedInUse);
-
-  SQueryNodeLoad *pLoad = (SQueryNodeLoad *)taosArrayGet(job.nodeList, 0);
-  ASSERT_NE(pLoad, nullptr);
-  EXPECT_EQ(pLoad->addr.epSet.inUse, 2);
-
-  taosArrayDestroy(task.candidateAddrs);
-  taosArrayDestroy(job.nodeList);
-  tsEnableFollowerRead = savedEnableFollowerRead;
+  ASSERT_EQ(schSetTaskCandidateAddrsImpl(&job, &task, fixedRand), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosArrayGetSize(task.candidateAddrs), 3);
+  const int32_t expectedInUse[] = {0, 1, 0};
+  const int32_t originalInUse[] = {2, 0, 0};
+  for (int32_t i = 0; i < 3; ++i) {
+    SCOPED_TRACE(i);
+    auto *pAddr = (SQueryNodeAddr *)taosArrayGet(task.candidateAddrs, i);
+    auto *pLoad = (SQueryNodeLoad *)taosArrayGet(job.nodeList, i);
+    ASSERT_NE(pAddr, nullptr);
+    ASSERT_NE(pLoad, nullptr);
+    EXPECT_EQ(pAddr->epSet.inUse, expectedInUse[i]);
+    EXPECT_EQ(pLoad->addr.epSet.inUse, originalInUse[i]);
+    EXPECT_EQ(pAddr->epSet.numOfEps, pLoad->addr.epSet.numOfEps);
+    for (int32_t ep = 0; ep < pAddr->epSet.numOfEps; ++ep) {
+      EXPECT_STREQ(pAddr->epSet.eps[ep].fqdn, pLoad->addr.epSet.eps[ep].fqdn);
+      EXPECT_EQ(pAddr->epSet.eps[ep].port, pLoad->addr.epSet.eps[ep].port);
+    }
+  }
+  EXPECT_EQ(task.candidateIdx, 0);
 }
 
 TEST(otherTest, followerReadMessageRoundTrip) {
