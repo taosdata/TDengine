@@ -1,0 +1,43 @@
+import Link from '@docusaurus/Link';
+
+## 19. OpenTSDB 读取参数 {#opentsdb-读取参数}
+
+下面的命名查询参数用于 `taosx run --from` 中的 OpenTSDB 源 DSN，共 13 个键，包含各自单独列出的别名。键名区分大小写，别名优先级按下表执行。本表不包括共用的性能、健康监测、JVM、目标写入和插件内部配置，不能当作完整的插件参数清单。界面配置、依赖、数据检查和首次失败处理见 [OpenTSDB](../03-data-ingestion/05-databases/09-opentsdb.md)。
+
+地址使用 `opentsdb://host:port` 或 `opentsdb+https://host:port`；不写协议后缀时使用 HTTP。主机和端口必须显式提供，不会自动补成 4242。例如 `opentsdb://opentsdb.example.com:4242?metrics=temperature&beginTime=2026-11-20T00:00:00Z&endTime=2026-11-20T00:01:00Z` 只展示隔离 HTTP 源的配置格式，不是完整的写入命令，也不是生产安全方案。示例时间为 UTC，实际配置要使用源管理员确认有数据的范围。
+
+### 19.1 读取范围 {#读取范围}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="opentsdb-source-metrics" /> `metrics`<br />逗号分隔的字符串列表 | 读取全部 Metric<br />单位：无 | 首次验证显式指定；生成源查询时 | 多个名称用英文逗号分隔，去掉每项首尾空白和空项，按实际 Metric 名称匹配，例如 temperature,pressure。空值或只有分隔符会扩大到全部来源，不要用它绕过获取列表失败。 |
+| <Link id="opentsdb-source-begintime" /> `beginTime`<br />带时区的时间字符串 | 无<br />单位：秒级时间格式 | 与 begin_time 至少提供一个非空有效值；任务启动与读取窗口计算 | 起点，例如 2026-11-20T00:00:00Z 或 2026-11-20T08:00:00+08:00。DSN 中的加号和保留字符按 URL 规则编码。本键存在时优先于 begin_time，即使本键为空也不回退；不要用无时区日期或 Unix 整数代替。 |
+| <Link id="opentsdb-source-begin-time" /> `begin_time`<br />带时区的时间字符串 | 无<br />单位：秒级时间格式 | 未提供 beginTime 时必填；beginTime 键不存在时 | beginTime 的备选键，格式和读取起点的含义相同。不要同时填两个键，也不要把其他源的 start 键当作同义配置。 |
+| <Link id="opentsdb-source-endtime" /> `endTime`<br />带时区的时间字符串 | 不设置固定终点，继续读取<br />单位：秒级时间格式 | 有限范围验证时建议提供；读取窗口计算 | 格式同 beginTime，例如 2026-11-20T00:01:00Z。存在时优先于 end_time；空值不会回退到另一个键。首次使用已知有数据的小窗口，源查询的边界和实际记录要另行验收，不能只凭起止配置推定没有缺口。 |
+| <Link id="opentsdb-source-end-time" /> `end_time`<br />带时区的时间字符串 | 不设置固定终点，继续读取<br />单位：秒级时间格式 | 否；endTime 键不存在时 | endTime 的备选键，格式和限制相同；不要同时填两个键。 |
+
+### 19.2 目标命名 {#目标命名}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="opentsdb-source-timestampfieldname" /> `timestampFieldName`<br />字段名称字符串 | timestamp<br />单位：无 | 否；生成目标时间字段时 | 重命名目标时间字段，不选择源 Metric，也不改变源时间单位。存在时优先于 timestamp_field_name；空值最终使用默认名，不会从另一个键取值。要避免与值字段和 tag 名称冲突。 |
+| <Link id="opentsdb-source-timestamp-field-name" /> `timestamp_field_name`<br />字段名称字符串 | timestamp<br />单位：无 | 否；timestampFieldName 键不存在时 | timestampFieldName 的备选键，目标含义和默认名相同。只使用一个键，验收时查询实际生成的列名。 |
+| <Link id="opentsdb-source-valuefieldname" /> `valueFieldName`<br />字段名称字符串 | value<br />单位：无 | 否；生成目标值字段时 | 重命名目标值字段，不是源值的过滤条件。存在时优先于 value_field_name；空值最终使用默认名，不会从另一个键取值。修改后要复核目标结构和已有数据所在的列。 |
+| <Link id="opentsdb-source-value-field-name" /> `value_field_name`<br />字段名称字符串 | value<br />单位：无 | 否；valueFieldName 键不存在时 | valueFieldName 的备选键，含义和默认相同；不要和 camelCase 键同时配置。 |
+| <Link id="opentsdb-source-tablenamepattern" /> `tableNamePattern`<br />字符串模板 | Metric 与按 tag 键排序后的 tag 值组合，点号替换为下划线<br />单位：无 | 否；生成目标子表名时 | 例如 $&#123;metric&#125;_$&#123;host&#125; 使用 Metric 和名为 host 的 tag。找不到的变量替换为空字符串；结果为空或只含下划线、连字符和点号时，回退默认命名，点号最终替换为下划线。先确认所有 tag set 都产生唯一且有效的名称；只按 Metric 分表会让同一时间的数据互相覆盖。 |
+
+### 19.3 日志与恢复状态 {#日志与恢复状态}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="opentsdb-source-log-level" /> `log_level`<br />日志级别字符串 | info<br />单位：无 | 否；插件日志配置 | 使用 error、warn、info、debug 或 trace，首次保持 info；本项与 taosX 主进程的日志配置分开。调试时记录启用范围和恢复时间，不能依赖无效级别得到预期的日志。 |
+| <Link id="opentsdb-source-mode" /> `mode`<br />字符串 | normal<br />单位：无 | 否；源任务配置 | 保持 normal。参数接受字符串，不代表其他模式已经实现；设置 resume 也不能作为恢复保证。续读仍然要保留原任务状态，并检查中断窗口。 |
+| <Link id="opentsdb-source-breakpoints" /> `breakpoints`<br />恢复状态字符串 | 无<br />单位：各 Metric 的 Unix 毫秒时间戳 | 首次任务不填写；依据恢复状态筛选读取窗口 | 格式为 metric1:timestamp&amp;metric2:timestamp。嵌入 DSN 时，分隔符必须正确编码，不能让它被误拆成其他查询参数。本项由原任务状态管理，不要手工把数值改成当前时间来跳过积压；需要修复时，先保存配置和进度，再联系技术支持。它不是每条记录都已成功写入的凭据。 |
+
+### 19.4 修改与恢复的边界 {#修改与恢复的边界}
+
+时间、字段名的两个别名不要同时填。camelCase 键只要存在就优先，即使值为空也不回退到 snake_case 键；时间为空仍可能导致启动失败。不要把其他连接器的 `start`、`end` 或 `timestamp` 直接当作本源的同义参数。
+
+目标子表命名表达式和通用消息映射要分开处理。源 Metric 和 tag set 不变时，更换表达式仍可能写入另一张目标表；恢复前确认原有的表名和完整的标签集合。不要用清空 Metrics、删除进度或改名的方式排除缺数问题。
+
+`mode` 字段不提供额外的恢复模式保证，填写 `resume` 也不能获得任意历史补齐。`breakpoints` 用于恢复状态，不是普通的时间筛选；首次任务留空，维护时保留原配置和状态。需要修复进度时，先按 [重启、断点与存储转发](../08-operations/04-restart-and-recovery.md) 记录中断窗口，与技术支持确认后再处理，并检查源端和目标端的同一窗口。

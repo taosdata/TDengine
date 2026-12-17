@@ -132,6 +132,13 @@ typedef enum EInterpMode {
 #define FQ_PUSHDOWN_JOIN            (1u << 5)
 #define FQ_PUSHDOWN_REQUIRED_FILTER (1u << 6)
 
+typedef enum EAlignSeedMode {
+  ALIGN_SEED_NONE = 0,
+  ALIGN_SEED_PREV = 1 << 0,
+  ALIGN_SEED_NEXT = 1 << 1,
+  ALIGN_SEED_BOTH = ALIGN_SEED_PREV | ALIGN_SEED_NEXT,
+} EAlignSeedMode;
+
 typedef struct SScanLogicNode {
   SLogicNode         node;
   SNodeList*         pScanCols;
@@ -162,6 +169,10 @@ typedef struct SScanLogicNode {
   SNodeList*         pDynamicScanFuncs;
   int32_t            dataRequired;
   ELastScanType      lastScanType;
+  bool           alignSourceRange;  // range derived with the timestamp predicate retained above TIME_ALIGN
+  uint8_t        alignSeedMode;
+  SArray*        pAlignSeedPrevCols;  // col_id_t, source or dynamic virtual column IDs
+  SArray*        pAlignSeedNextCols;
   int64_t            intervalLimit;  // per-table window prefix; zero disables pruning
   int64_t            interval;
   int64_t            offset;
@@ -281,6 +292,9 @@ typedef struct SJoinLogicNode {
 typedef struct SVirtualScanLogicNode {
   SLogicNode    node;
   bool          scanAllCols;
+  // Stream calc/trigger scan narrowed to the referenced data columns (plus ts).
+  // The physical merge must map source columns by their slotId, not position.
+  bool          prunedDataScan;
   SNodeList*    pScanCols;
   SNodeList*    pScanPseudoCols;
   // TIME_ALIGN output columns: SColumnNode entries with colId = source column id,
@@ -306,6 +320,7 @@ typedef struct SVirtualScanLogicNode {
   bool          hasLocalTag;      // true if has local tags
   bool          twoPassMode;      // PERCENTILE/repeat-scan: drive two passes (PRE_SCAN then MAIN_SCAN)
   bool          hasReferenceBinding;
+  bool          sameRefPrecision;  // all source DB precisions verified during stream translation
   bool          hasFilterCond;    // saved external filters require virtual-row merging before agg/window
   // Owned source scans are detached only during rule optimization.
   SNodeList*    pDeferredSourceScans;
@@ -450,6 +465,7 @@ typedef struct SDynQueryCtrlVtbScan {
   bool          isSuperTable;
   bool          hasLocalTag;       // Planner flag: true if STB has local (non-ref) tags
   bool          useTagScan;
+  int32_t       numValueCols;  // nonzero for compact TIME_ALIGN stream calculations
   char          dbName[TSDB_DB_NAME_LEN];
   char          tbName[TSDB_TABLE_NAME_LEN];
   uint64_t      suid;
@@ -584,6 +600,7 @@ typedef struct SWindowLogicNode {
   SNode*                pTsEnd;
   // for state window
   SNodeList*            pStateExprs;
+  SNodeList*            pStateZeroths;
   EStateWinExtendOption extendOption;
   // for event window
   SNode*                pStartCond;
@@ -803,6 +820,12 @@ typedef struct SScanPhysiNode {
   bool       virtualStableScan;
   uint8_t    outputTsPrecision;  // cross-precision: convert TIMESTAMP cols to this precision at scan output (UINT8_MAX = no conversion)
   bool       useTriggerTableList;
+  // Per-scan tag filters. When tagCondOnScans is true these are authoritative
+  // for this scan; a subplan containing multiple scans can otherwise no longer
+  // share the single subplan-level tag condition without overwriting each other.
+  SNode*     pTagCond;
+  SNode*     pTagIndexCond;
+  bool       tagCondOnScans;
 } SScanPhysiNode;
 
 typedef struct STagScanPhysiNode {
@@ -835,6 +858,9 @@ typedef struct SVirtualScanPhysiNode {
   SNodeList*     pGroupTags;
   bool           groupSort;
   bool           scanAllCols;
+  // The child scan materializes only referenced columns (plus ts), so source
+  // block column positions no longer equal vtable slot ids.
+  bool           prunedDataScan;
   SNodeList*     pTargets;
   SNodeList*     pTags;
   SNode*         pSubtable;
@@ -935,6 +961,10 @@ typedef struct STableScanPhysiNode {
   double         ratio;
   int32_t        dataRequired;
   ELastScanType  lastScanType;
+  bool           alignSourceRange;  // range derived with the timestamp predicate retained above TIME_ALIGN
+  uint8_t        alignSeedMode;
+  SArray*        pAlignSeedPrevCols;  // col_id_t, source or dynamic virtual column IDs
+  SArray*        pAlignSeedNextCols;
   int64_t        intervalLimit;  // per-table window prefix; zero disables pruning
   SNodeList*     pDynamicScanFuncs;
   SNodeList*     pGroupTags;
@@ -963,6 +993,16 @@ typedef struct STableScanPhysiNode {
   bool           smallDataTsSort;
   bool           twoPassRescanSource;  // vtable two-pass: qworker keeps task/sink/reader alive for phase-2 rescan
 } STableScanPhysiNode;
+
+// A peer predating boundary reads needs every possible seed row. A dynamic
+// source also lacks the new precision-aware conversion for a bounded span.
+static inline STimeWindow nodesLegacyAlignScanRange(const STableScanPhysiNode* scan) {
+  STimeWindow range = scan->scanRange;
+  bool dynamicRange = scan->alignSourceRange && scan->scan.virtualStableScan;
+  if (dynamicRange || (scan->alignSeedMode & ALIGN_SEED_PREV)) range.skey = INT64_MIN;
+  if (dynamicRange || (scan->alignSeedMode & ALIGN_SEED_NEXT)) range.ekey = INT64_MAX;
+  return range;
+}
 
 typedef STableScanPhysiNode STableSeqScanPhysiNode;
 typedef STableScanPhysiNode STableMergeScanPhysiNode;
@@ -1218,6 +1258,7 @@ typedef struct SVtbScanDynCtrlBasic {
   bool       scanAllCols;
   bool       isSuperTable;
   bool       hasLocalTag;       // Planner flag: true if STB has local (non-ref) tags
+  int32_t    numValueCols;      // remaining pScanCols contribute only source timestamps
   char       dbName[TSDB_DB_NAME_LEN];
   char       tbName[TSDB_TABLE_NAME_LEN];
   uint64_t   suid;
@@ -1375,9 +1416,16 @@ typedef struct SSessionWinodwPhysiNode {
 typedef struct SStateWindowPhysiNode {
   SWindowPhysiNode window;
   SNodeList*       pStateKeys;
+  SNodeList*       pStateZeroths;
   ETrueForType     trueForType;
   int32_t          trueForCount;
   int64_t          trueForDuration;
+  ETrueForType     startTrueForType;
+  int32_t          startTrueForCount;
+  int64_t          startTrueForDuration;
+  ETrueForType     endTrueForType;
+  int32_t          endTrueForCount;
+  int64_t          endTrueForDuration;
   EStateWinExtendOption extendOption;
 } SStateWindowPhysiNode;
 
@@ -1564,6 +1612,10 @@ typedef struct SSubplan {
   bool           dynamicRowThreshold;
   int32_t        rowsThreshold;
   bool           processOneBlock;
+  bool           streamSubquery;        // Retained stream subquery eligible to prefetch independent sources.
+  bool           streamScalarSubquery;  // Result subplan with at most one output row.
+  int32_t        streamRunnerDeploys;
+  int32_t        streamRunnerReplicas;
   // Keep completed vnode task resources until scheduler drops the task.
   bool           delayFreeTask;
   bool           requiresAncestorContext;

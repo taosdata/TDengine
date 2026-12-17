@@ -467,6 +467,8 @@ SHOW VTABLE INHERITS;
 
 虚拟表与普通表的查询语法基本一致。不同之处在于，虚拟表所呈现的数据集会根据查询中选择的列动态生成，具体规则参见下方“虚拟表数据生成规则”。
 
+虚拟表可以引用来自不同精度数据库的时间列（毫秒、微秒、纳秒）。查询时按虚拟表的时间轴对齐时间戳，并按虚拟表所在数据库的精度展示时间值。该能力适用于虚拟普通表和虚拟子表。
+
 ### 虚拟表数据生成规则
 
 1. 虚拟表以时间戳为基准，对多个原始表的数据进行对齐。
@@ -942,10 +944,25 @@ SHOW TAGS FROM [db_name.]child_table_name;
 ### 校验虚拟表引用关系
 
 ```sql
-SHOW VTABLE VALIDATE FOR [db_name.]vtb_name;
+SHOW VTABLE VALIDATE FOR [db_name.]vtb_name [LIKE 'pattern'];
 ```
 
-`SHOW VTABLE VALIDATE` 用于检查虚拟普通表或虚拟子表的列和标签引用关系，并返回与 `information_schema.ins_virtual_tables_referencing` 一致的校验结果（包括 `err_code`、`err_msg`）。
+`SHOW VTABLE VALIDATE` 用于检查虚拟普通表、虚拟子表或虚拟超级表的列和标签引用关系，并返回与 `information_schema.ins_virtual_tables_referencing` 一致的校验结果（包括 `err_code`、`err_msg`）。可选 `LIKE 'pattern'` 仅对虚拟表列名 `virtual_col_name` 做模糊匹配，支持 `%` 和 `_` 通配符；省略时返回该虚拟表的全部引用关系。
+
+例如，仅校验列名中包含 `voltage` 的引用：
+
+```sql
+SHOW VTABLE VALIDATE FOR db.vtb LIKE '%voltage%';
+```
+
+该语句等价于查询系统表 [`INS_VIRTUAL_TABLES_REFERENCING`](../09-system-info/01-meta.md#ins_virtual_tables_referencing)：
+
+```sql
+SELECT * FROM information_schema.ins_virtual_tables_referencing
+WHERE virtual_db_name = 'db' AND virtual_table_name = 'vtb' AND virtual_col_name LIKE '%voltage%';
+```
+
+因此也可以不用 `SHOW` 语句，直接查询该系统表完成同样的过滤，且过滤条件可以自由组合（如只看校验失败的行 `err_code <> 0`，或一次查询多张虚拟表）；虚拟普通表和虚拟子表按 `virtual_table_name` 过滤，虚拟超级表按 `virtual_stable_name` 过滤。
 
 `REFERENCE` 校验结果另含 `reference_alias`、`reference_object` 和 `reference_time_column`。零依赖声明以 `type = 2` 返回，`virtual_col_name` 和 `src_column_name` 为 `NULL`。校验检查当前外部对象、时间列、类型、精度和权限，时间值的有效性在实际查询读取时检查。
 

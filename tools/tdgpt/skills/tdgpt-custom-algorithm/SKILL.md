@@ -126,7 +126,10 @@ metadata:
 - 输入数据在 `self.list`，时间戳在 `self.ts_list`；
 - 目标列是 schema 中名为 `val` 的列；额外列若以 `past_dynamic_real` 或
   `dynamic_real` 开头，会作为外生变量放进 `self.past_dynamic_real` /
-  `self.dynamic_real`；
+  `self.dynamic_real`。外生变量**按 schema 列名选取**，服务端不校验 schema 与
+  `data` 的列数是否一致，因此带外生列的 `--sample-file` 必须同时给出对应字段的
+  `schema`，且条目数须等于 `data` 列数（部署脚本会对缺失、为空或列数不符的
+  schema 直接报错）；
 - `execute()` 返回字典：
 
   ```python
@@ -479,7 +482,10 @@ curl -s -X POST http://192.168.1.20:6035/api/v1/analysis/batch \
   JSON 时报错退出，不会抛栈。列数下限按接口契约而非示例模板：`ad`、`fc` 至少
   2 列（`ad` 为时间戳 + 数值，`fc` 为时间戳 + 目标，时间戳列不能为空），
   `classification`、`regression` 至少 1 列（纯特征推理负载合法，列数是否够用由
-  用户算法自己判断）；各列长度必须相等；
+  用户算法自己判断）；各列长度必须相等。`fc` 样本超过 2 列时必须显式提供
+  `schema`，否则额外列会被服务端忽略；`schema` 为 `null` 或空列表视同缺失；
+  提供时条目数必须等于 `data` 列数（服务端只遍历 schema，条目偏少会静默丢列，
+  偏多会越界），不支持用短 schema 有意忽略多余列；
 - `--forecast-rows 10`：`fc` 验证时的预测点数；
 - `--every 1000`：`fc` 验证时的时间步长（毫秒）；
 - `--deploy-mode auto|local|docker|remote`：显式指定部署形态；`auto` 依次看

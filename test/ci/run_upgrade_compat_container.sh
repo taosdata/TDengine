@@ -66,7 +66,7 @@ echo "======================================================"
 echo ""
 echo "=== Installing Python dependencies ==="
 if ! python3 -m pip install --disable-pip-version-check \
-    "taospy==2.8.9" "PyYAML==6.0.2"; then
+    "taospy==2.9.0" "PyYAML==6.0.2"; then
     echo "ERROR: failed to install compatibility-test Python dependencies" >&2
     exit 1
 fi

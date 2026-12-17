@@ -9,6 +9,7 @@ import time
 import pytest
 
 from new_test_framework.utils import clusterComCheck, sc, tdDnodes, tdLog, tdSql, tdStream
+from new_test_framework.utils.log_reader import LogReader
 
 
 class TestTimeAlign:
@@ -925,6 +926,300 @@ class TestTimeAlign:
         heartbeat(5001)
         tdSql.execute(f"insert into amounts values ({self.base + 6000}, 87.65, NULL)")
         heartbeat(7000)
+
+    @pytest.mark.parametrize("kind", [
+        "normal", "random", "random_tbname", "random_json", "random_nested", "random_nested_tbname",
+        "sysdate", "sysdate_rand", "sleep",
+    ])
+    def test_registered_partition_inputs(self, kind):
+        """Keep the registered key while its physical tag inputs are unchanged.
+
+        Read a referenced tag on a normal virtual table, or group a virtual
+        child by a random expression of a NULL tag. Check repeated outputs.
+        With a table-name key, change the sign of a sibling input to ABS and
+        check the random key again. Repeat with RAND and ABS in a single sum,
+        then change the magnitude of the ABS input. Also check two RAND calls in
+        one table-name partition and a seed change. For JSON, change a sibling
+        member while the seed stays absent, then set the seed and check the trigger.
+        Check that a clock in the same partition item keeps its registered value
+        when only the sign of the ABS input changes, both alone and with RAND.
+        Repeat the sign and magnitude changes with SLEEP over a NULL tag.
+
+        Catalog:
+            - Streams:Trigger:TimeAlign
+
+        Since: v3.4.4.2
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/defect/detail/7196454532
+
+        History:
+            - 2026-12-05 OpenAI Created
+        """
+        self._prepare(f"registered_{kind}")
+        if kind == "random_json":
+            source_schema, source_values = "j json", """'{"other":1}'"""
+        else:
+            source_schema = "code int, peer int"
+            source_values = "100, -1" if kind == "normal" else "NULL, -1"
+        tdSql.execute(f"create stable sources (ts timestamp, val int) tags({source_schema})")
+        tdSql.execute(f"create table src0 using sources tags({source_values})")
+        tdSql.execute(f"insert into src0 values ({self.base}, 1)")
+        if kind == "normal":
+            tdSql.execute("create vtable v_ref (ts timestamp, val int from src0.val) "
+                          "tags(rcode int from src0.code)")
+            table, partition, datatype, key_slot = "v_ref", "rcode", "int", 1
+        else:
+            if kind == "random_json":
+                schema, refs = "j json", "j from src0.j"
+                partition = "rand(cast(j->'seed' as int))"
+            else:
+                schema, refs = "seed_tag int, peer int", "seed_tag from src0.code, peer from src0.peer"
+                partition = "rand(seed_tag)"
+            tdSql.execute(f"create stable meters (ts timestamp, val int) tags({schema}) virtual 1")
+            tdSql.execute(f"create vtable v_ref (val from src0.val) using meters tags({refs})")
+            table, datatype, key_slot = "meters", "double", 1
+            if kind == "random_tbname":
+                partition, key_slot = "tbname, rand(seed_tag), abs(peer)", 2
+            elif kind == "random_nested":
+                partition = "rand(seed_tag) + abs(peer)"
+            elif kind == "random_nested_tbname":
+                partition = "tbname, 2 * rand(seed_tag) + abs(peer) + rand(cast(seed_tag as bigint))"
+                key_slot = 2
+            elif kind == "sysdate":
+                partition = "cast(sysdate(3) as bigint) + abs(peer)"
+            elif kind == "sleep":
+                partition = "sleep(seed_tag) + abs(peer)"
+            elif kind == "sysdate_rand":
+                partition, key_slot = "tbname, rand(seed_tag) + cast(sysdate(3) as bigint) + abs(peer)", 2
+        logs = LogReader([os.path.join(tdDnodes.getDnodeDir(1), "log", "taosdlog.[0-9]*")])
+        tdSql.execute(
+            f"create stream registered period(2s) from table(time_align(table {table}, true, 'val:PREV:_p')) "
+            f"partition by {partition} into registered_out tags(group_key {datatype} as %%{key_slot}) "
+            "as select cast(_tlocaltime / 1000000 as timestamp) as ts, v from probe"
+        )
+        self.streams.append("registered")
+        tdStream.checkStreamStatus("registered")
+        tdSql.execute(f"insert into src0 values ({self.base + 1000}, 2)")
+        tdSql.query("select stream_id from information_schema.ins_streams "
+                    f"where db_name='{self.db}' and stream_name='registered'")
+        stream_id = tdSql.queryResult[0][0]
+        tdSql.checkResultsByFunc(
+            sql="select group_key, count(*) from registered_out partition by group_key",
+            func=lambda: len(tdSql.queryResult) == 1 and tdSql.queryResult[0][1] >= 2, retry=35,
+        )
+        group = tdSql.queryResult[0][0]
+        if kind == "normal":
+            assert group == 100
+        elif kind == "sleep":
+            assert group == 1
+        elif kind in ("sysdate", "sysdate_rand"):
+            assert group is not None and self.base <= group <= int(time.time() * 1000) + 2
+        elif kind == "random_nested":
+            assert group is not None and 1 <= group < 2
+        elif kind == "random_nested_tbname":
+            assert group is not None and 1 <= group < 4
+        else:
+            assert group is not None and 0 <= group < 1
+
+        changed = rf"TYPE: Trigger, .*STREAM:{stream_id}, .*Stream vtable partition tag changed"
+        assert not re.search(changed, logs.read()), "unchanged tag inputs invalidated the registered group"
+        if kind in (
+            "random_tbname", "random_json", "random_nested", "random_nested_tbname", "sysdate", "sysdate_rand", "sleep"
+        ):
+            if kind == "random_json":
+                tdSql.execute("""alter table src0 set tag j = '{"other":2}'""")
+                tdSql.query("select cast(j->'seed' as int) from src0 limit 1")
+                assert len(tdSql.queryResult) == 1 and tdSql.queryResult[0][0] is None
+            else:
+                tdSql.execute("alter table src0 set tag peer = 1")
+            before = int(time.time() * 1000)
+            tdSql.checkResultsByFunc(
+                sql=f"select group_key, count(*) from registered_out where ts > {before} partition by group_key",
+                func=lambda: len(tdSql.queryResult) == 1 and tdSql.queryResult[0][0] == group
+                and tdSql.queryResult[0][1] >= 2, retry=20,
+            )
+            assert not re.search(changed, logs.read()), "an unchanged partition key invalidated the group"
+        if kind == "random_json":
+            tdSql.execute("""alter table src0 set tag j = '{"other":2,"seed":200}'""")
+            tdSql.query("select cast(j->'seed' as int) from src0 limit 1")
+            assert len(tdSql.queryResult) == 1 and tdSql.queryResult[0][0] is not None
+        elif kind in ("random_nested", "sysdate", "sysdate_rand", "sleep"):
+            tdSql.execute("alter table src0 set tag peer = 2")
+        else:
+            tdSql.execute("alter table src0 set tag code = 200")
+        tdSql.execute(f"insert into src0 values ({self.base + 2000}, 3)")
+        deadline = time.monotonic() + 45
+        while not re.search(changed, logs.read()):
+            assert time.monotonic() < deadline, f"stream did not report the changed input to {partition}"
+            time.sleep(0.2)
+
+    @pytest.mark.parametrize("kind", [
+        "rollup", "rollup_null", "rollup_all_null", "rollup_wal_null", "json", "json_tbname",
+    ])
+    def test_referenced_grouping_tags(self, kind):
+        """Group an aligned trigger by referenced, literal and NULL tags.
+
+        Check that a NULL path skips a child even when its reading source is gone,
+        and changing its path to a valid value reaches the trigger. Repeat for
+        a child created after startup, once the same Reader reaches a later CREATE on its WAL.
+        For JSON keys, verify consecutive periods after an unrelated member changes.
+        Change the grouping key and check the trigger error. For previously valid
+        keys, also check stale output and the diagnostic after dropping the source.
+
+        Catalog:
+            - Streams:Trigger:TimeAlign
+
+        Since: v3.4.4.2
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/defect/detail/7196454532
+
+        History:
+            - 2026-12-04 OpenAI Created
+        """
+        # Ignore the first character when routing the two late children to the same WAL.
+        self._prepare(f"group_{kind}", table_prefix=1 if kind == "rollup_wal_null" else 0)
+        rollup = kind.startswith("rollup")
+        if rollup:
+            column, datatype = "path", "varchar(32)"
+            tags = ["'north.east'", "'south'", "NULL", "'west'"]
+            grouping = "rollup by path"
+            expected = {"north", "north.east", "south", "west"}
+            stale_key = "north.east"
+            if kind == "rollup_all_null":
+                tags = ["NULL"]
+                expected = set()
+        else:
+            column, datatype = "j", "json"
+            tags = ["'{\"k\":\"east\"}'", "'{\"k\":\"north\"}'", "NULL", "'{\"k\":\"west\"}'"]
+            key_expr = "cast(j->'k' as varchar(20))"
+            if kind == "json_tbname":
+                key_expr = f"cast(case when tbname = 'meter_0' then {key_expr} else tbname end as varchar(32))"
+            grouping = f"partition by {key_expr}"
+
+        tdSql.execute(f"create stable locations (ts timestamp, v int) tags({column} {datatype})")
+        tdSql.execute(f"create stable meters (ts timestamp, reading int) tags({column} {datatype}) virtual 1")
+        for i, tag in enumerate(tags):
+            tdSql.execute(f"create table location_{i} using locations tags({tag})")
+            binding = f"{column} from {self.db}.location_{i}.{column}" if i < 3 else tag
+            reading = self.a
+            if kind == "rollup_null" and i == 2:
+                reading = "excluded_readings"
+                tdSql.execute(f"create table {reading} (ts timestamp, v int)")
+            tdSql.execute(f"create vtable meter_{i} (reading from {reading}.v) using meters tags({binding})")
+        if kind == "rollup_null":
+            tdSql.execute("drop table excluded_readings")
+
+        if not rollup:
+            oracle = key_expr.replace("tbname", "replace(src, 'location_', 'meter_')")
+            tdSql.query(f"select src, {oracle} from (select distinct tbname as src, j from locations) t")
+            by_table = dict(tdSql.queryResult)
+            stale_key = by_table["location_0"]
+            expected = set(by_table.values())
+            assert len(expected) == 4 and (kind != "json" or None in expected)
+
+        create = (
+            "create stream grouped period(2s) from table(time_align(table meters, true, 'reading:PREV:_p')) "
+            f"{grouping} into grouped_out tags(group_key varchar(32) as %%1) "
+            "as select cast(_tlocaltime / 1000000 as timestamp) as ts, v from probe"
+        )
+        tdSql.execute(create)
+        self.streams.append("grouped")
+        tdStream.checkStreamStatus("grouped")
+        tdSql.execute(f"insert into {self.a} values ({self.base}, 1)")
+        keys = "select distinct group_key from grouped_out where ts is not null"
+        if expected:
+            tdSql.checkResultsByFunc(
+                sql=keys, func=lambda: {row[0] for row in tdSql.queryResult} == expected, retry=45,
+            )
+        else:
+            tdSql.query(keys)
+            tdSql.checkRows(0)
+
+        tdSql.query(
+            "select stream_id from information_schema.ins_streams "
+            f"where db_name='{self.db}' and stream_name='grouped'"
+        )
+        stream_id = tdSql.queryResult[0][0]
+        group_changed = rf"STREAM:{stream_id}, .*Stream vtable partition tag changed"
+        log_pattern = os.path.join(tdDnodes.getDnodeDir(1), "log", "taosdlog.[0-9]*")
+        if kind == "rollup_wal_null":
+            reader = LogReader([log_pattern])
+            tdSql.execute("create table wal_location using locations tags(NULL)")
+            tdSql.execute(f"create vtable a_late_meter (reading from {self.a}.v) using meters "
+                          f"tags(path from {self.db}.wal_location.path)")
+            tdSql.execute(f"create vtable b_late_meter (reading from {self.a}.v) using meters tags('north.east')")
+            tdSql.query("select vgroup_id from information_schema.ins_tables "
+                        f"where db_name='{self.db}' and table_name in ('a_late_meter', 'b_late_meter')")
+            tdSql.checkRows(2)
+            assert tdSql.queryResult[0][0] == tdSql.queryResult[1][0], "late children must share one WAL"
+            # Once this Reader processes the second CREATE, registration of the first child is complete.
+            deadline = time.monotonic() + 45
+            while True:
+                lines = reader.read()
+                assert not re.search(group_changed, lines), "late registration changed an existing group"
+                if re.search(rf"TYPE: Reader, .*STREAM:{stream_id}, .*stream reader scan create table b_late_meter", lines):
+                    break
+                assert time.monotonic() < deadline, "Reader did not reach the second CREATE on the same WAL"
+                time.sleep(0.2)
+            tdSql.query(keys)
+            assert {row[0] for row in tdSql.queryResult} == expected
+
+        if not rollup:
+            target = f"group_key = '{stale_key}'"
+            tdSql.query(f"select cast(last(ts) as bigint) from grouped_out where {target}")
+            before = tdSql.queryResult[0][0]
+            reader = LogReader([log_pattern])
+            tdSql.execute("""alter table location_0 set tag j = '{"k":"east","other":"updated"}'""")
+            tdSql.execute(f"insert into {self.a} values ({self.base + 1000}, 2)")
+            end = int(time.time() * 1000) + 4000
+            windows = list(range(before + 2000, end + 1, 2000))
+            tdSql.checkResultsByFunc(
+                sql=f"select cast(ts as bigint) from grouped_out where {target} "
+                    f"and ts > {before} and ts <= {end} order by ts",
+                func=lambda: [row[0] for row in tdSql.queryResult] == windows, retry=30,
+            )
+            assert not re.search(group_changed, reader.read()), "unrelated JSON member changed the group"
+
+        reader = LogReader([log_pattern])
+        null_source = {"rollup_null": "location_2", "rollup_all_null": "location_0", "rollup_wal_null": "wal_location"}
+        if kind in null_source:
+            source = null_source[kind]
+            updated = "'south.line'"
+        else:
+            source = "location_0"
+            updated = "'south'" if rollup else """'{"k":"west","other":"updated"}'"""
+        tdSql.execute(f"alter table {source} set tag {column} = {updated}")
+        tdSql.execute(f"insert into {self.a} values ({self.base + 2000}, 3)")
+        deadline = time.monotonic() + 45
+        while not re.search(rf"TYPE: Trigger, .*{group_changed}", reader.read()):
+            assert time.monotonic() < deadline, f"trigger continued after {source}.{column} changed to {updated}"
+            time.sleep(0.2)
+
+        if kind in null_source:
+            return  # No previous key existed for this child.
+
+        # The manager may redeploy after the trigger aborts. Across two subsequent
+        # periods, no new results may be written for the invalidated key.
+        cutoff = int(time.time() * 1000)
+        tdSql.execute(f"insert into {self.a} values ({self.base + 3000}, 4)")
+        time.sleep(4)
+        tdSql.query(f"select count(*) from grouped_out where ts > {cutoff} and group_key = '{stale_key}'")
+        assert tdSql.queryResult[0][0] == 0
+
+        tdSql.execute("drop stream grouped")
+        tdSql.execute("drop stable grouped_out")
+        tdSql.execute("drop table location_0")
+        reader = LogReader([log_pattern])
+        tdSql.execute(create)
+        diagnostic = rf"TIME_ALIGN virtual table meter_0 .* column={column} .* source={self.db}\.location_0\.{column}:"
+        deadline = time.monotonic() + 45
+        while not re.search(diagnostic, reader.read()):
+            assert time.monotonic() < deadline, f"missing referenced tag diagnostic for {column}"
+            time.sleep(0.2)
 
     def test_shared_table_different_physical_columns(self):
         """Keep seed and live values distinct when two children share one logical slot.

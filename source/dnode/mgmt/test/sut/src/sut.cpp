@@ -51,14 +51,28 @@ void Testbase::Init(const char* path, int16_t port) {
   strcpy(tsLocalFqdn, "localhost");
   snprintf(tsLocalEp, TSDB_EP_LEN, "%s:%u", tsLocalFqdn, tsServerPort);
   strcpy(tsFirst, tsLocalEp);
+  tstrncpy(dataPath, path, sizeof(dataPath));
   strcpy(tsDataDir, path);
   taosRemoveDir(path);
   taosMkDir(path);
-  InitLog(TD_TMP_DIR_PATH "td");
+  // Embedded dnodes bypass taos.cfg. Keep their stream scratch files inside
+  // each fixture's data directory so parallel tests never use the shared sink.
+  int len = snprintf(tsTempDir, PATH_MAX, "%s/tmp", path);
+  if (len < 0 || len >= PATH_MAX || taosEnsurePrivateDir(tsTempDir) != 0) {
+    fprintf(stderr, "failed to prepare test temp directory for %s\n", path);
+    exit(EXIT_FAILURE);
+  }
+  char logPath[PATH_MAX] = {0};
+  len = snprintf(logPath, sizeof(logPath), "%s/log", path);
+  if (len < 0 || len >= (int32_t)sizeof(logPath)) {
+    fprintf(stderr, "failed to prepare test log directory for %s\n", path);
+    exit(EXIT_FAILURE);
+  }
+  InitLog(logPath);
 
   if (!server.Start()) {
     printf("failed to start server, exit\n");
-    exit(0);
+    exit(EXIT_FAILURE);
   };
   client.Init("root", "taosdata");
   showRsp = NULL;
@@ -73,6 +87,16 @@ void Testbase::Cleanup() {
   taosMsleep(10);
   server.Stop();
   dmCleanup();
+  // Keep failed fixtures for diagnosis; passing fixtures can be removed only
+  // after the server has stopped and dmCleanup has closed its log files.
+  // Passed() is process-wide: conservatively retain fixtures if any suite in
+  // this test binary fails, including when more suites are added in the future.
+  if (::testing::UnitTest::GetInstance()->Passed()) {
+    taosRemoveDir(dataPath);
+    dataPath[0] = 0;
+  } else {
+    fprintf(stderr, "retaining failed test fixture: %s\n", dataPath);
+  }
 }
 
 void Testbase::Restart() {
@@ -81,7 +105,12 @@ void Testbase::Restart() {
 }
 
 void Testbase::ServerStop() { server.Stop(); }
-void Testbase::ServerStart() { server.Start(); }
+void Testbase::ServerStart() {
+  if (!server.Start()) {
+    fprintf(stderr, "failed to restart test server\n");
+    exit(EXIT_FAILURE);
+  }
+}
 void Testbase::ClientRestart() { client.Restart(); }
 
 SRpcMsg* Testbase::SendReq(tmsg_t msgType, void* pCont, int32_t contLen) {

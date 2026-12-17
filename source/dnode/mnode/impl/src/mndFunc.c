@@ -647,6 +647,26 @@ static void *mnodeGenTypeStr(char *buf, int32_t buflen, uint8_t type, int32_t le
   return tDataTypes[type].name;
 }
 
+// Positions of the expensive columns in userFuncSchema.
+#define MND_FUNC_COMMENT_COL_IDX   1
+#define MND_FUNC_FUNC_BODY_COL_IDX 8
+
+// Set one column and, on failure, release the fetched row and cancel the
+// show iterator before leaving the retrieve (COL_DATA_SET_VAL_GOTO leaves the
+// iterator active and does not release pFunc on its failure path).
+#define FUNC_COL_SET_GOTO(pData, isNull)                                                          \
+  do {                                                                                            \
+    if (pColInfo && (code = colDataSetVal(pColInfo, numOfRows, (pData), (isNull))) != 0) {       \
+      lino = __LINE__;                                                                            \
+      if (pFunc) sdbRelease(pSdb, pFunc);                                                         \
+      if (pShow->pIter) {                                                                         \
+        sdbCancelFetch(pSdb, pShow->pIter);                                                       \
+        pShow->pIter = NULL;                                                                      \
+      }                                                                                           \
+      goto _OVER;                                                                                 \
+    }                                                                                             \
+  } while (0)
+
 static int32_t mndRetrieveFuncs(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows) {
   SMnode   *pMnode = pReq->info.node;
   SSdb     *pSdb = pMnode->pSdb;
@@ -655,6 +675,8 @@ static int32_t mndRetrieveFuncs(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBl
   int32_t   cols = 0;
   int32_t   code = 0, lino = 0;
   char      buf[TSDB_TYPE_STR_MAX_LEN];
+  bool      needComment = mndShowColRequested(pShow, MND_FUNC_COMMENT_COL_IDX);
+  bool      needBody = mndShowColRequested(pShow, MND_FUNC_FUNC_BODY_COL_IDX);
 
   while (numOfRows < rows) {
     pShow->pIter = sdbFetch(pSdb, SDB_FUNC, pShow->pIter, (void **)&pFunc);
@@ -666,50 +688,58 @@ static int32_t mndRetrieveFuncs(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBl
     STR_WITH_MAXSIZE_TO_VARSTR(b1, pFunc->name, pShow->pMeta->pSchemas[cols].bytes);
 
     SColumnInfoData *pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    COL_DATA_SET_VAL_GOTO((const char *)b1, false, pFunc, pShow->pIter, _OVER);
+    FUNC_COL_SET_GOTO((const char *)b1, false);
 
-    if (pFunc->pComment) {
+    if (needComment && pFunc->pComment) {
       char *b2 = taosMemoryCalloc(1, pShow->pMeta->pSchemas[cols].bytes);
+      if (b2 == NULL) {
+        lino = __LINE__;
+        code = terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+        sdbRelease(pSdb, pFunc);
+        if (pShow->pIter) {
+          sdbCancelFetch(pSdb, pShow->pIter);
+          pShow->pIter = NULL;
+        }
+        goto _OVER;
+      }
       STR_WITH_MAXSIZE_TO_VARSTR(b2, pFunc->pComment, pShow->pMeta->pSchemas[cols].bytes);
 
       pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
       code = colDataSetVal(pColInfo, numOfRows, (const char *)b2, false);
+      taosMemoryFree(b2);
       if (code != 0) {
-        sdbCancelFetch(pSdb, pShow->pIter);
+        lino = __LINE__;
         sdbRelease(pSdb, pFunc);
-        taosMemoryFree(b2);
+        if (pShow->pIter) {
+          sdbCancelFetch(pSdb, pShow->pIter);
+          pShow->pIter = NULL;
+        }
         goto _OVER;
       }
-      taosMemoryFree(b2);
     } else {
       pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-      COL_DATA_SET_VAL_GOTO(NULL, true, pFunc, pShow->pIter, _OVER);
-      if (code != 0) {
-        sdbCancelFetch(pSdb, pShow->pIter);
-        sdbRelease(pSdb, pFunc);
-        goto _OVER;
-      }
+      FUNC_COL_SET_GOTO(NULL, true);
     }
 
     int32_t isAgg = (pFunc->funcType == TSDB_FUNC_TYPE_AGGREGATE) ? 1 : 0;
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    COL_DATA_SET_VAL_GOTO((const char *)&isAgg, false, pFunc, pShow->pIter, _OVER);
+    FUNC_COL_SET_GOTO((const char *)&isAgg, false);
     char b3[TSDB_TYPE_STR_MAX_LEN + 1] = {0};
     STR_WITH_MAXSIZE_TO_VARSTR(b3, mnodeGenTypeStr(buf, TSDB_TYPE_STR_MAX_LEN, pFunc->outputType, pFunc->outputLen),
                                pShow->pMeta->pSchemas[cols].bytes);
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    COL_DATA_SET_VAL_GOTO((const char *)b3, false, pFunc, pShow->pIter, _OVER);
+    FUNC_COL_SET_GOTO((const char *)b3, false);
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    COL_DATA_SET_VAL_GOTO((const char *)&pFunc->createdTime, false, pFunc, pShow->pIter, _OVER);
+    FUNC_COL_SET_GOTO((const char *)&pFunc->createdTime, false);
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    COL_DATA_SET_VAL_GOTO((const char *)&pFunc->codeSize, false, pFunc, pShow->pIter, _OVER);
+    FUNC_COL_SET_GOTO((const char *)&pFunc->codeSize, false);
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    COL_DATA_SET_VAL_GOTO( (const char *)&pFunc->bufSize, false, pFunc, pShow->pIter, _OVER);
+    FUNC_COL_SET_GOTO((const char *)&pFunc->bufSize, false);
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
     char *language = "";
@@ -721,40 +751,52 @@ static int32_t mndRetrieveFuncs(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBl
     char varLang[TSDB_TYPE_STR_MAX_LEN + 1] = {0};
     varDataSetLen(varLang, strlen(language));
     tstrncpy(varDataVal(varLang), language, sizeof(varLang) - VARSTR_HEADER_SIZE);
-    COL_DATA_SET_VAL_GOTO((const char *)varLang, false, pFunc, pShow->pIter, _OVER);
+    FUNC_COL_SET_GOTO((const char *)varLang, false);
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    int32_t varCodeLen = (pFunc->codeSize + VARSTR_HEADER_SIZE) > TSDB_MAX_BINARY_LEN
-                             ? TSDB_MAX_BINARY_LEN
-                             : pFunc->codeSize + VARSTR_HEADER_SIZE;
-    char   *b4 = taosMemoryMalloc(varCodeLen);
-    if (b4 == NULL) {
-      code = terrno;
-      sdbCancelFetch(pSdb, pShow->pIter);
-      sdbRelease(pSdb, pFunc);
-      goto _OVER;
-    }
-    (void)memcpy(varDataVal(b4), pFunc->pCode, varCodeLen - VARSTR_HEADER_SIZE);
-    varDataSetLen(b4, varCodeLen - VARSTR_HEADER_SIZE);
-    code = colDataSetVal(pColInfo, numOfRows, (const char *)b4, false);
-    if (code < 0) {
-      sdbCancelFetch(pSdb, pShow->pIter);
-      sdbRelease(pSdb, pFunc);
+    if (needBody) {
+      int32_t varCodeLen = (pFunc->codeSize + VARSTR_HEADER_SIZE) > TSDB_MAX_BINARY_LEN
+                               ? TSDB_MAX_BINARY_LEN
+                               : pFunc->codeSize + VARSTR_HEADER_SIZE;
+      char   *b4 = taosMemoryMalloc(varCodeLen);
+      if (b4 == NULL) {
+        code = terrno;
+        sdbCancelFetch(pSdb, pShow->pIter);
+        pShow->pIter = NULL;
+        sdbRelease(pSdb, pFunc);
+        goto _OVER;
+      }
+      (void)memcpy(varDataVal(b4), pFunc->pCode, varCodeLen - VARSTR_HEADER_SIZE);
+      varDataSetLen(b4, varCodeLen - VARSTR_HEADER_SIZE);
+      code = colDataSetVal(pColInfo, numOfRows, (const char *)b4, false);
+      if (code < 0) {
+        sdbCancelFetch(pSdb, pShow->pIter);
+        pShow->pIter = NULL;
+        sdbRelease(pSdb, pFunc);
+        taosMemoryFree(b4);
+        goto _OVER;
+      }
       taosMemoryFree(b4);
-      goto _OVER;
+    } else {
+      colDataSetNULL(pColInfo, numOfRows);
     }
-    taosMemoryFree(b4);
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    COL_DATA_SET_VAL_GOTO((const char *)&pFunc->funcVersion, false, pFunc, pShow->pIter, _OVER);
+    FUNC_COL_SET_GOTO((const char *)&pFunc->funcVersion, false);
 
     numOfRows++;
     sdbRelease(pSdb, pFunc);
   }
 _OVER:
+  if (code != 0) {
+    mError("failed to retrieve functions at line:%d since %s", lino, tstrerror(code));
+    return code;
+  }
   pShow->numOfRows += numOfRows;
   return numOfRows;
 }
+
+#undef FUNC_COL_SET_GOTO
 
 static void mndCancelGetNextFunc(SMnode *pMnode, void *pIter) {
   SSdb *pSdb = pMnode->pSdb;

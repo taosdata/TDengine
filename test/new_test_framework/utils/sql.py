@@ -35,7 +35,6 @@ import time
 import taos
 from taos.constants import FieldType
 import platform
-from tzlocal import get_localzone
 from typing import Optional, Literal
 
 
@@ -136,11 +135,8 @@ def _parse_datetime(timestr):
                 return dt
 
             else:
-                # if sting does not contain timezone info, assume it is in local timezone
-                # get local timezone
-                local_timezone = get_localzone()
-                # print("Timezone:", local_timezone)
-                return dt.replace(tzinfo=local_timezone)
+                # Resolve the local offset at the event time, including DST.
+                return dt.astimezone()
         except ValueError:
             continue  # if the current format does not match, try the next format
 

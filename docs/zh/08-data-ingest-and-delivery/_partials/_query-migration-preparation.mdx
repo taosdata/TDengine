@@ -1,0 +1,16 @@
+由有权限的 TDengine TSDB 管理员在 taosExplorer 的“数据浏览器”或 taos CLI 中准备独立的测试对象。确认下面的名称没有被占用；如果已经存在，换用新名称，并同步替换命令和查询，不要覆盖业务对象。同一测试集群可以使用两个不同的数据库；跨集群时，分别在源端创建源对象、目标端创建目标库。
+
+```sql
+CREATE DATABASE taosx_demo_src PRECISION 'ms';
+CREATE DATABASE taosx_demo_dst PRECISION 'ms';
+CREATE STABLE taosx_demo_src.meters
+  (ts TIMESTAMP, value DOUBLE) TAGS (site VARCHAR(16));
+CREATE TABLE taosx_demo_src.meter_1
+  USING taosx_demo_src.meters TAGS ('lab');
+INSERT INTO taosx_demo_src.meter_1 VALUES
+  ('2026-11-20T00:00:00Z', 10.5)
+  ('2026-11-20T00:00:30Z', 11.5)
+  ('2026-11-20T00:01:00Z', 12.5);
+```
+
+时间值必须落在源库和目标库的保留期内，否则要整体平移样本、命令和验收查询中的时间，并保持三点相隔 30 秒。两个库使用相同的毫秒精度。本例迁移前一分钟的数据，预期包含前两行，不包含结束边界处的第三行。

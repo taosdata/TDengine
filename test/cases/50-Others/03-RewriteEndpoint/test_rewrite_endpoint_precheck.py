@@ -815,7 +815,10 @@ class TestRewriteEndpointPrecheck:
                 deadline = time.monotonic() + 120
                 while time.monotonic() < deadline:
                     if process.poll() is not None:
-                        raise AssertionError((root / "native-startup.log").read_text()[-4000:])
+                        raise AssertionError(
+                            f"isolated native instance exited with {process.returncode} "
+                            f"on port {port}:\n" +
+                            (root / "native-startup.log").read_text()[-4000:])
                     identity = root / "data/dnode/dnode.json"
                     if identity.exists():
                         try:
@@ -836,7 +839,10 @@ class TestRewriteEndpointPrecheck:
                         process.kill()
                         process.wait()
                         raise
-                assert process.returncode == 0, "isolated native instance did not stop normally"
+                if sys.exc_info()[0] is None:
+                    assert process.returncode == 0, (
+                        f"isolated native instance exited with {process.returncode} "
+                        f"on port {port}")
 
     def native_sql(self, root, cfg, port, statements):
         script = """
@@ -861,11 +867,13 @@ finally:
         )
         assert result.returncode == 0, result.stdout + result.stderr
 
-    def native_precheck(self, root, cfg, reports, port):
+    def native_precheck(self, root, cfg, reports, port, target_port=None):
+        if target_port is None:
+            target_port = port + 1
         before = self.source_state(root)
         result = subprocess.run([
             self.binary, "-c", str(cfg), "--rewrite-endpoints-precheck",
-            str(reports), "--map", f"localhost:{port}=localhost:{port + 1}",
+            str(reports), "--map", f"localhost:{port}=localhost:{target_port}",
         ], cwd=root, env=self.native_environment(), capture_output=True,
             text=True, timeout=120)
         assert self.source_state(root) == before

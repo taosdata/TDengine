@@ -700,7 +700,7 @@ int32_t udfdInitializePythonPlugin(SUdfScriptPlugin *plugin) {
     err = plugin->openFunc(items, 2);
     int64_t openCostMs = taosGetTimestampMs() - openStartMs;
     if (err == 0) {
-      fnInfo("udf python: plugin open succeeded for %s, cost=%" PRId64 "ms", plugin->libPath, openCostMs);
+      fnDebug("udf python: plugin open succeeded for %s, cost=%" PRId64 "ms", plugin->libPath, openCostMs);
     } else {
       fnError("udf python: plugin open failed for %s, err=%d, cost=%" PRId64
               "ms. check taospyudf.log under LOGDIR.",
@@ -1275,7 +1275,7 @@ int32_t udfdGetOrCreateUdf(SUdf **ppUdf, const char *udfName) {
 void udfdProcessSetupRequest(SUvUdfWork *uvUdf, SUdfRequest *request) {
   TAOS_UDF_CHECK_PTR_RVOID(uvUdf, request);
   // TODO: tracable id from client. connect, setup, call, teardown
-  fnInfo("setup request. seq num: %" PRId64 ", udf name: %s", request->seqNum, request->setup.udfName);
+  fnDebug("setup request. seq num: %" PRId64 ", udf name: %s", request->seqNum, request->setup.udfName);
 
   SUdfSetupRequest *setup = &request->setup;
   int32_t           code = TSDB_CODE_SUCCESS;
@@ -1567,7 +1567,7 @@ _exit:
 void udfdProcessTeardownRequest(SUvUdfWork *uvUdf, SUdfRequest *request) {
   TAOS_UDF_CHECK_PTR_RVOID(uvUdf, request);
   SUdfTeardownRequest *teardown = &request->teardown;
-  fnInfo("teardown. seq number: %" PRId64 ", handle:%" PRIx64, request->seqNum, teardown->udfHandle);
+  fnDebug("teardown. seq number: %" PRId64 ", handle:%" PRIx64, request->seqNum, teardown->udfHandle);
   SUdfcFuncHandle *handle = udfdRemoveHandle(atomic_load_64(&uvUdf->connId), teardown->udfHandle);
   int32_t          code = handle == NULL ? TSDB_CODE_UDF_INVALID_INPUT : TSDB_CODE_SUCCESS;
   udfdReleaseHandle(handle);

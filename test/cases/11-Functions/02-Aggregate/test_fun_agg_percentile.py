@@ -37,7 +37,8 @@ class TestFunPercentile:
     def init1(self):    
         tdLog.printNoPrefix("==========step1:create table")
 
-        tdSql.execute(f'create database if not exists td32506')
+        tdSql.execute(f'drop database if exists td32506')
+        tdSql.execute(f'create database td32506 keep 36500')
         tdSql.execute(f'use td32506')
         tdSql.execute(f'CREATE STABLE fs_table (ts TIMESTAMP, speed INT, color VARCHAR(16), tinyint_type_col_name TINYINT, smallint_type_col_name SMALLINT, bigint_type_col_name BIGINT, '
                       f'utinyint_type_col_name TINYINT, usmallint_type_col_name SMALLINT, uint_type_col_name INT, ubigint_type_col_name BIGINT, float_type_col_name FLOAT, '
@@ -515,6 +516,7 @@ class TestFunPercentile:
             - 2025-4-28 Simon Guan Migrated from tsim/compute/percentile.sim
             - 2025-5-08 Huo Hong Migrated to new test framework
             - 2025-9-24 Alex  Duan Migrated from uncatalog/system-test/2-query/test_percentile.py
+            - 2026-12-14 xsRen Keep fixed historical test data beyond the default retention period
 
         """
         self.do_sim_percentile()

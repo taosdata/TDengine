@@ -178,6 +178,96 @@ def test_forecast_sample_rejects_empty_timestamps_with_extra_columns(tmp_path):
         module.build_fc_payload(args_with_sample(sample), "custom_fc")
 
 
+def test_forecast_sample_rejects_extra_columns_without_schema(tmp_path):
+    """extra columns are ignored by the server unless the schema names them"""
+    module = load_script()
+    sample = tmp_path / "sample.json"
+    sample.write_text(
+        json.dumps(
+            {
+                "data": [
+                    [1577808000000, 1577808001000],
+                    [10.0, 10.5],
+                    [1.0, 2.0],
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(module.DeployError, match=r"3 columns but no schema") as ctx:
+        module.build_fc_payload(args_with_sample(sample), "custom_fc")
+
+    assert "Add one schema entry per column" in str(ctx.value)
+
+
+def test_forecast_sample_without_schema_defaults_for_two_columns(tmp_path):
+    """a plain timestamp + target sample still gets the default schema"""
+    module = load_script()
+    sample = tmp_path / "sample.json"
+    sample.write_text(
+        json.dumps({"data": [[1577808000000, 1577808001000], [10.0, 10.5]]}),
+        encoding="utf-8",
+    )
+
+    payload = module.build_fc_payload(args_with_sample(sample), "custom_fc")
+
+    assert payload["schema"] == module.DEFAULT_SCHEMA
+    assert len(payload["data"]) == len(payload["schema"])
+
+
+@pytest.mark.parametrize("schema", [None, []])
+def test_forecast_sample_treats_falsy_schema_as_missing(tmp_path, schema):
+    """a null or empty schema is rejected for extra columns, defaulted otherwise"""
+    module = load_script()
+    wide = tmp_path / "wide.json"
+    wide.write_text(
+        json.dumps({"schema": schema, "data": [[1, 2], [10.0, 10.5], [1.0, 2.0]]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(module.DeployError) as ctx:
+        module.build_fc_payload(args_with_sample(wide), "custom_fc")
+    assert "no schema" in str(ctx.value)
+
+    narrow = tmp_path / "narrow.json"
+    narrow.write_text(
+        json.dumps({"schema": schema, "data": [[1, 2], [10.0, 10.5]]}),
+        encoding="utf-8",
+    )
+    payload = module.build_fc_payload(args_with_sample(narrow), "custom_fc")
+    assert payload["schema"] == module.DEFAULT_SCHEMA
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        [["ts", "TIMESTAMP", 8], ["val", "DOUBLE", 8]],
+        [
+            ["ts", "TIMESTAMP", 8],
+            ["val", "DOUBLE", 8],
+            ["dynamic_real_1", "DOUBLE", 8],
+            ["dynamic_real_2", "DOUBLE", 8],
+        ],
+        "ts,val,dynamic_real_1",
+    ],
+)
+def test_forecast_sample_rejects_schema_column_count_mismatch(tmp_path, schema):
+    """a schema that does not cover every data column would drop or overrun columns"""
+    module = load_script()
+    sample = tmp_path / "sample.json"
+    sample.write_text(
+        json.dumps(
+            {"schema": schema, "data": [[1, 2], [10.0, 10.5], [1.0, 2.0]]}
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(module.DeployError) as ctx:
+        module.build_fc_payload(args_with_sample(sample), "custom_fc")
+
+    assert "one entry per data column" in str(ctx.value)
+
+
 def test_single_column_classification_sample_is_accepted(tmp_path):
     """classification accepts a feature-only sample, as the request handler does"""
     module = load_script()

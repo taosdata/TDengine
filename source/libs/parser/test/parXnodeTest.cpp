@@ -285,6 +285,32 @@ TEST_F(ParserXnodeTest, restartXnode) {
   run("RESTART XNODE");
 }
 
+TEST_F(ParserXnodeTest, undrainXnode) {
+  login("root");
+  useDb("root", "test");
+
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    ASSERT_EQ(nodeType(pQuery->pRoot), QUERY_NODE_UNDRAIN_XNODE_STMT);
+    ASSERT_EQ(pQuery->pCmdMsg->msgType, TDMT_MND_UNDRAIN_XNODE);
+
+    SMDrainXnodeReq req = {0};
+    ASSERT_EQ(tDeserializeSMDrainXnodeReq(pQuery->pCmdMsg->pMsg, pQuery->pCmdMsg->msgLen, &req),
+              TSDB_CODE_SUCCESS);
+    EXPECT_EQ(req.xnodeId, 42);
+    tFreeSMDrainXnodeReq(&req);
+  });
+
+  run("UNDRAIN XNODE 42");
+}
+
+TEST_F(ParserXnodeTest, undrainXnodeRejectsInvalidId) {
+  login("root");
+  useDb("root", "test");
+
+  run("UNDRAIN XNODE 0", TSDB_CODE_PAR_SYNTAX_ERROR, PARSER_STAGE_PARSE);
+  run("UNDRAIN XNODE -1", TSDB_CODE_PAR_SYNTAX_ERROR, PARSER_STAGE_PARSE);
+}
+
 TEST_F(ParserXnodeTest, taskDsnSqlEscapesAreDecoded) {
   login("root");
   useDb("root", "test");

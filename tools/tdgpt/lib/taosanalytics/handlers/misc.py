@@ -38,6 +38,7 @@ from lib.util import (
     do_check_before_exec,
     do_initial_check,
     get_more_data_list,
+    to_float,
 )
 
 # Accepted size of one batch-envelope request. The pipeline resamples every
@@ -150,20 +151,15 @@ def _prepare_batch_input(ts, data):
                 None,
             )
 
+        # A non-finite value, or an int too wide for float, passes every later
+        # arithmetic step without raising and would reach the client as a
+        # golden envelope full of NaN, so it is rejected here.
         try:
-            number = float(value)
-        except OverflowError:
-            return (
-                f"'data' entry at index {index} is too large to be measured: "
-                f"{value!r}.",
-                None,
+            number = to_float(
+                value, f"'data' entry at index {index}", "a finite number"
             )
-
-        if not math.isfinite(number):
-            return (
-                f"'data' entry at index {index} must be finite, got {value!r}.",
-                None,
-            )
+        except ValueError as e:
+            return f"{e}.", None
 
         values.append(number)
 

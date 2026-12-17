@@ -25,6 +25,16 @@ if command -v sudo > /dev/null; then
     csudo="sudo "
 fi
 
+if [ "$1" = upgrade ]; then
+    warn_package_stream_upgrade "$2" "$3" || :
+elif [ "$1" = install ] && legacy_package=$(dpkg-query -W -f='${db:Status-Status} ${Version}' tdengine 2>/dev/null); then
+    case "$legacy_package" in
+        installed\ *|unpacked\ *|half-installed\ *|half-configured\ *|triggers-awaited\ *|triggers-pending\ *)
+            warn_package_stream_upgrade "${legacy_package#* }" '@PACKAGE_VERSION@' || :
+            ;;
+    esac
+fi
+
 # Stop the service if running
 if pidof taosd &> /dev/null; then
     if pidof systemd &> /dev/null; then

@@ -211,6 +211,23 @@ static int32_t vnodeSnapReaderOpenImpl(SVnode *pVnode, SSnapshotParam *pParam, S
   pReader->pVnode = pVnode;
   pReader->sver = sver;
   pReader->ever = ever;
+
+  // The reader keeps pMeta cursors open across many vnodeSnapRead() calls, so it must not overlap with a meta compact
+  // (or a snapshot writer) that replaces pMeta. Refuse while disableWrite is held; the sender retries the snapshot.
+  // Counted under the same mutex the compact claims disableWrite with, so no reader can slip in after the claim.
+  (void)taosThreadMutexLock(&pVnode->mutex);
+  if (pVnode->disableWrite) {
+    (void)taosThreadMutexUnlock(&pVnode->mutex);
+    vWarn("vgId:%d, meta is being replaced (meta compact or snapshot write), refuse to open snapshot reader",
+          TD_VID(pVnode));
+    taosMemoryFree(pReader);
+    pReader = NULL;
+    code = TSDB_CODE_VND_WRITE_DISABLED;
+    goto _exit;
+  }
+  pVnode->snapReaders++;
+  (void)taosThreadMutexUnlock(&pVnode->mutex);
+
   // Record the target dnodeId for use by all subsequent tsdb reader opens.
   // [Timing constraint] This assignment must precede vnodeSnapReaderDealWithSnapInfo: the MEDIUM reader is created inside that function
   // and reads pReader->destDnodeId; if this line is mistakenly reordered after it, the MEDIUM reader silently gets 0 (neither compilation nor the RAW path errors out).
@@ -329,6 +346,11 @@ void vnodeSnapReaderClose(SVSnapReader *pReader) {
   if (pReader->pBseReader) {
     bseSnapReaderClose(&pReader->pBseReader);
   }
+
+  // every reader that got here was counted in vnodeSnapReaderOpenImpl()
+  (void)taosThreadMutexLock(&pReader->pVnode->mutex);
+  pReader->pVnode->snapReaders--;
+  (void)taosThreadMutexUnlock(&pReader->pVnode->mutex);
   taosMemoryFree(pReader);
 }
 
@@ -707,7 +729,7 @@ int32_t vnodeSnapRead(SVSnapReader *pReader, uint8_t **ppData, uint32_t *nData) 
 
   // TQ ================
 #ifdef USE_TQ
-  vInfo("vgId:%d tq transform start", vgId);
+  vDebug("vgId:%d tq transform start", vgId);
   if (!pReader->tqHandleDone) {
     if (pReader->pTqSnapReader == NULL) {
       code = tqSnapReaderOpen(pReader->pVnode->pTq, pReader->sver, pReader->ever, SNAP_DATA_TQ_HANDLE,
@@ -926,8 +948,23 @@ int32_t vnodeSnapWriterOpen(SVnode *pVnode, SSnapshotParam *pParam, SVSnapWriter
   int64_t       sver = pParam->start;
   int64_t       ever = pParam->end;
 
-  // disable write, cancel and disable all bg tasks
+  // Take the write block. A meta compact ("compact ... meta_only") runs in the COMPACT_TASK_ASYNC pool and keeps
+  // disableWrite set until it has replaced pMeta, so setting the flag here would let the two pMeta replacements
+  // overlap and would let either side clear the other's block while releasing its own.
+  //
+  // Refuse instead of waiting: this function runs in the vnode-sync thread (the receiver handles the BEGIN message),
+  // and a wait as long as a meta compact would stall every other sync message of the vnode (heartbeats, append
+  // entries) behind it. The sender gets the error in the reply, stops the snapshot and starts a new one with the next
+  // replication heartbeat, the same as when its snapshot reader is refused while disableWrite is set.
+  // metaCompacting is set only together with disableWrite; in every other case take disableWrite over as before,
+  // including a flag left behind by a snapshot writer whose close failed.
   (void)taosThreadMutexLock(&pVnode->mutex);
+  if (pVnode->metaCompacting) {
+    (void)taosThreadMutexUnlock(&pVnode->mutex);
+    vWarn("vgId:%d, a meta compact is running, refuse to open the snapshot writer, the sender will retry", TD_VID(pVnode));
+    *ppWriter = NULL;
+    return TSDB_CODE_VND_WRITE_DISABLED;
+  }
   pVnode->disableWrite = true;
   (void)taosThreadMutexUnlock(&pVnode->mutex);
 
@@ -955,6 +992,14 @@ _exit:
     vError("vgId:%d, vnode snapshot writer open failed since %s", TD_VID(pVnode), tstrerror(code));
     if (pWriter) taosMemoryFreeClear(pWriter);
     *ppWriter = NULL;
+    // Nobody will call vnodeSnapWriterClose() for a writer that was never handed out, so release here what this call
+    // took: the write block and the disabled background tasks. Leaving them set would block every later write.
+    if (vnodeEnableBgTask(pVnode) != 0) {
+      tsdbError("vgId:%d, failed to enable bg task", TD_VID(pVnode));
+    }
+    (void)taosThreadMutexLock(&pVnode->mutex);
+    pVnode->disableWrite = false;
+    (void)taosThreadMutexUnlock(&pVnode->mutex);
   } else {
     vInfo(KEYOP("restore-dnode", "START")
               "vgId:%d, vnode snapshot writer opened, sver:%" PRId64 " ever:%" PRId64 " commit id:%" PRId64,
@@ -1112,6 +1157,12 @@ int32_t vnodeSnapWriterClose(SVSnapWriter *pWriter, int8_t rollback, SSnapshot *
     if (code) goto _exit;
   }
 
+  // Enable the background tasks before releasing disableWrite: a meta compact waits for disableWrite, then disables
+  // and cancels the background tasks before it replaces pMeta. Enabling them after the release could switch them back
+  // on in the middle of that compact.
+  if (vnodeEnableBgTask(pVnode) != 0) {
+    tsdbError("vgId:%d, failed to enable bg task", TD_VID(pVnode));
+  }
   (void)taosThreadMutexLock(&pVnode->mutex);
   pVnode->disableWrite = false;
   (void)taosThreadMutexUnlock(&pVnode->mutex);
@@ -1119,13 +1170,14 @@ int32_t vnodeSnapWriterClose(SVSnapWriter *pWriter, int8_t rollback, SSnapshot *
 _exit:
   if (code) {
     vError("vgId:%d, vnode snapshot writer close failed since %s", TD_VID(pWriter->pVnode), tstrerror(code));
+    // disableWrite stays set (as before), so no meta compact can be running: enabling the tasks here is safe
+    if (vnodeEnableBgTask(pVnode) != 0) {
+      tsdbError("vgId:%d, failed to enable bg task", TD_VID(pVnode));
+    }
   } else {
     vInfo(KEYOP("restore-dnode", "END") "vgId:%d, vnode snapshot writer closed, rollback:%d", TD_VID(pVnode),
           rollback);
     taosMemoryFree(pWriter);
-  }
-  if (vnodeEnableBgTask(pVnode) != 0) {
-    tsdbError("vgId:%d, failed to enable bg task", TD_VID(pVnode));
   }
   return code;
 }

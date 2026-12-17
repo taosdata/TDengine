@@ -33,6 +33,10 @@ constexpr int64_t kStreamId = 0x1234;
 constexpr int64_t kTaskId = 0x5678;
 int32_t           responseCode = 0;
 int32_t           executions = 0;
+int32_t           executeCode = TSDB_CODE_APP_ERROR;
+int32_t           executeCompletedWins = 0;
+int32_t           executedInboundWins = -1;
+bool              executedRetainRsp = false;
 std::vector<char> responseBody;
 
 class SnodeMessageTest : public testing::Test {
@@ -49,6 +53,10 @@ class SnodeMessageTest : public testing::Test {
 
   void SetUp() override {
     responseCode = executions = 0;
+    executeCode = TSDB_CODE_APP_ERROR;
+    executeCompletedWins = 0;
+    executedInboundWins = -1;
+    executedRetainRsp = false;
     responseBody.clear();
     savedTaskMap = gStreamMgmt.taskMap;
     savedGroup = gStreamMgmt.stmGrp[STREAM_GID(kStreamId)];
@@ -115,6 +123,35 @@ class SnodeMessageTest : public testing::Test {
     EXPECT_EQ(encoded, length);
     if (encoded != length) return TSDB_CODE_INVALID_MSG;
     return process(type, body.data(), length);
+  }
+
+  void makeTriggerCalcBody(int32_t windowCount, int32_t completedWins, std::vector<char>* body) {
+    ASSERT_NE(nullptr, body);
+    SSTriggerCalcRequest calc = {};
+    calc.streamId = kStreamId;
+    calc.runnerTaskId = kTaskId;
+    calc.sessionId = 1;
+    calc.triggerType = STREAM_TRIGGER_SLIDING;
+    calc.isWindowTrigger = true;
+    calc.gid = 42;
+    calc.createTable = 0;
+    calc.vtableCompletedWins = completedWins;
+    calc.params = taosArrayInit(windowCount, sizeof(SSTriggerCalcParam));
+    ASSERT_NE(nullptr, calc.params);
+    for (int32_t i = 0; i < windowCount; ++i) {
+      SSTriggerCalcParam param = {};
+      param.wstart = i * 1000;
+      param.wend = (i + 1) * 1000;
+      param.notifyType = STRIGGER_EVENT_WINDOW_CLOSE;
+      ASSERT_NE(nullptr, taosArrayPush(calc.params, &param));
+    }
+    const int32_t len = tSerializeSTriggerCalcRequest(nullptr, 0, &calc);
+    ASSERT_GT(len, 0);
+    body->assign(sizeof(SMsgHead) + len, 0);
+    const int32_t encoded =
+        tSerializeSTriggerCalcRequest(body->data() + sizeof(SMsgHead), len, &calc);
+    tDestroySTriggerCalcRequest(&calc);
+    ASSERT_EQ(len, encoded);
   }
 };
 
@@ -252,6 +289,46 @@ TEST_F(SnodeMessageTest, ValidRunnerStillReachesExecution) {
   EXPECT_EQ(fetch(TDMT_STREAM_FETCH_FROM_RUNNER, &runtime), TSDB_CODE_APP_ERROR);
   EXPECT_EQ(fetch(TDMT_STREAM_FETCH_FROM_RUNNER, &runtime, false), TSDB_CODE_APP_ERROR);
   EXPECT_EQ(executions, 2);
+}
+
+TEST_F(SnodeMessageTest, TriggerCalcResponseReturnsVtableRetryProgress) {
+  SStreamRunnerTask task = {};
+  task.task.type = STREAM_RUNNER_TASK;
+  addTask(&task.task);
+
+  std::vector<char> body;
+  ASSERT_NO_FATAL_FAILURE(makeTriggerCalcBody(3, 1, &body));
+
+  executeCode = TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY;
+  executeCompletedWins = 2;
+  EXPECT_EQ(TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY, process(TDMT_STREAM_TRIGGER_CALC, body.data(), body.size()));
+  EXPECT_EQ(TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY, responseCode);
+  EXPECT_EQ(1, executedInboundWins);
+  EXPECT_TRUE(executedRetainRsp);
+  ASSERT_FALSE(responseBody.empty());
+
+  SSTriggerCalcResponse rsp = {};
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tDeserializeSTriggerCalcResponse(responseBody.data(), static_cast<int32_t>(responseBody.size()), &rsp));
+  EXPECT_EQ(2, rsp.vtableCompletedWins);
+}
+
+TEST_F(SnodeMessageTest, TriggerCalcNeedRedeployWithoutProgressReturnsEmptyBody) {
+  SStreamRunnerTask task = {};
+  task.task.type = STREAM_RUNNER_TASK;
+  addTask(&task.task);
+
+  std::vector<char> body;
+  ASSERT_NO_FATAL_FAILURE(makeTriggerCalcBody(3, 1, &body));
+
+  executeCode = TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY;
+  executeCompletedWins = 1;
+  EXPECT_EQ(TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY,
+            process(TDMT_STREAM_TRIGGER_CALC, body.data(), body.size()));
+  EXPECT_EQ(TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY, responseCode);
+  EXPECT_EQ(1, executedInboundWins);
+  EXPECT_TRUE(executedRetainRsp);
+  EXPECT_TRUE(responseBody.empty());
 }
 
 class SnodeResultWaitTest : public SnodeMessageTest {
@@ -835,9 +912,25 @@ int32_t __wrap_rpcSendResponse(const SRpcMsg* msg) {
   return 0;
 }
 void    __wrap_tmsgSendRsp(SRpcMsg* msg) { (void)__wrap_rpcSendResponse(msg); }
-int32_t __wrap_stRunnerTaskExecute(SStreamRunnerTask*, SSTriggerCalcRequest*, int64_t) {
+int32_t __wrap_stRunnerTaskExecute(SStreamRunnerTask*, SSTriggerCalcRequest* req, int64_t) {
   ++executions;
-  return TSDB_CODE_APP_ERROR;
+  if (req != nullptr) {
+    executedInboundWins = req->vtableCompletedWins;
+    executedRetainRsp = req->vtableRetryRspRetain;
+    if (req->vtableRetryRspRetain && executeCode == TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY &&
+        executeCompletedWins > req->vtableCompletedWins) {
+      SSTriggerCalcResponse calcRsp = {};
+      calcRsp.vtableCompletedWins = executeCompletedWins;
+      int32_t len = tSerializeSTriggerCalcResponse(nullptr, 0, &calcRsp);
+      if (len > 0) {
+        req->pVtableRetryRsp = rpcMallocCont(len);
+        if (req->pVtableRetryRsp != nullptr) {
+          req->vtableRetryRspLen = tSerializeSTriggerCalcResponse(req->pVtableRetryRsp, len, &calcRsp);
+        }
+      }
+    }
+  }
+  return executeCode;
 }
 int32_t __wrap_stRunnerTaskDropTable(SStreamRunnerTask*, SSTriggerDropRequest*) {
   ++executions;

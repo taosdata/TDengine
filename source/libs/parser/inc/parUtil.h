@@ -192,7 +192,8 @@ static inline void freeExtSourceInfo(SExtSourceInfo* pInfo) {
 }
 int32_t getExtTableMetaFromCache(SParseMetaCache* pMetaCache, const char* sourceName,
                                   const char* mid0, const char* mid1,
-                                  const char* tableName, SExtTableMeta** ppMeta);
+                                  const char* tableName, SExtTableMeta** ppMeta,
+                                  const char** ppErrMsg);
 int32_t getTableMetaFromCache(SParseMetaCache* pMetaCache, const SName* pName, STableMeta** pMeta);
 int32_t getTableNameFromCache(SParseMetaCache* pMetaCache, const SName* pName, char* pTbName);
 int32_t getViewMetaFromCache(SParseMetaCache* pMetaCache, const SName* pName, STableMeta** pMeta);
@@ -219,6 +220,14 @@ int32_t getTsmaFromCache(SParseMetaCache* pMetaCache, const SName* pTsmaName, ST
  */
 int64_t int64SafeSub(int64_t a, int64_t b);
 STypeMod calcTypeMod(const SDataType* pType);
+
+static inline SDataType getProjectionResultType(SDataType type) {
+  if (type.type == TSDB_DATA_TYPE_NULL) {
+    type.type = TSDB_DATA_TYPE_VARCHAR;
+    type.bytes = VARSTR_HEADER_SIZE;
+  }
+  return type;
+}
 
 #ifdef __cplusplus
 }

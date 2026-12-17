@@ -14,7 +14,7 @@ For deployment and configuration details, see the [taosExplorer Reference](../03
 
 ## Monitoring Dashboard
 
-Install the TDengine data source plugin in Grafana, add a TDengine data source, and import the **TDengine for 3.x** dashboard to monitor the cluster and configure alerts. For details, see [Monitoring](./05-monitor.md).
+Install the TDengine data source plugin in Grafana, add a TDengine data source, and import the **TDengine for 3.x** dashboard to monitor the cluster and configure alerts. For details, see [Monitoring](05-monitor.md).
 
 ## Programming
 

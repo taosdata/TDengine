@@ -399,7 +399,7 @@ static bool joinChildrenAreAllExternalScan(const SJoinLogicNode* pJoin) {
 }
 
 static bool stbSplNeedSplitJoin(SJoinLogicNode* pJoin) {
-  if (pJoin->isSingleTableJoin || JOIN_ALGO_HASH == pJoin->joinAlgo) {
+  if (pJoin->isSingleTableJoin || JOIN_ALGO_HASH == pJoin->joinAlgo || JOIN_ALGO_THETA == pJoin->joinAlgo) {
     return false;
   }
   if (joinChildrenAreAllExternalScan(pJoin)) {
@@ -407,6 +407,9 @@ static bool stbSplNeedSplitJoin(SJoinLogicNode* pJoin) {
   }
   SNode* pChild = NULL;
   FOREACH(pChild, pJoin->node.pChildren) {
+    if (QUERY_NODE_LOGIC_PLAN_JOIN == nodeType(pChild) && !stbSplNeedSplitJoin((SJoinLogicNode*)pChild)) {
+      return false;
+    }
     if (QUERY_NODE_LOGIC_PLAN_SCAN != nodeType(pChild) && QUERY_NODE_LOGIC_PLAN_JOIN != nodeType(pChild)) {
       return false;
     }
@@ -3023,14 +3026,14 @@ static bool mergeAggColsFindSplitNode(SSplitContext* pCxt, SLogicSubplan* pSubpl
   return false;
 }
 
-static int32_t splSplitScanBranch(SSplitContext* pCxt, SLogicSubplan* pParent, SLogicNode* pScan,
-                                  ESubplanType parentType) {
-  PLAN_ERR_RET(splCreateExchangeNodeForSubplan(pCxt, pParent, pScan, parentType, false, false));
-  // The exchange replaced the scan in its parent. Transfer the detached scan to its subplan.
-  SLogicSubplan* pChild = splCreateScanSubplan(pCxt, pScan, 0);
+static int32_t splSplitScanBranch(SSplitContext* pCxt, SLogicSubplan* pParent, SLogicNode* pRoot,
+                                  ESubplanType parentType, int32_t flags) {
+  PLAN_ERR_RET(splCreateExchangeNodeForSubplan(pCxt, pParent, pRoot, parentType, false, false));
+  // The exchange replaced the branch in its parent. Transfer the detached tree to its subplan.
+  SLogicSubplan* pChild = splCreateScanSubplan(pCxt, pRoot, flags);
   if (NULL == pChild) {
     int32_t code = terrno;
-    nodesDestroyNode((SNode*)pScan);
+    nodesDestroyNode((SNode*)pRoot);
     return code;
   }
   PLAN_ERR_RET(nodesListMakeStrictAppend(&pParent->pChildren, (SNode*)pChild));
@@ -3045,11 +3048,35 @@ static int32_t mergeAggColsSplit(SSplitContext* pCxt, SLogicSubplan* pSubplan) {
     return TSDB_CODE_SUCCESS;
   }
 
-  SNode* branch = NULL;
-  FOREACH(branch, info.pAgg->node.pParent->pChildren) {
+  // Cache splits also use a column merge, with a Last Row Scan alongside
+  // a Table Scan. Keep the existing split for cache and federated branches.
+  SNodeList* branches = info.pAgg->node.pParent->pChildren;
+  SNode*     branch = NULL;
+  bool       allTableScans = true;
+  FOREACH(branch, branches) {
+    if (!mergeAggColsNeedSplit((SLogicNode*)branch) ||
+        SCAN_TYPE_TABLE != ((SScanLogicNode*)nodesListGetNode(((SLogicNode*)branch)->pChildren, 0))->scanType) {
+      allTableScans = false;
+      break;
+    }
+  }
+  FOREACH(branch, branches) {
     if (!mergeAggColsNeedSplit((SLogicNode*)branch)) continue;
-    SLogicNode* scan = (SLogicNode*)nodesListGetNode(((SLogicNode*)branch)->pChildren, 0);
-    PLAN_ERR_RET(splSplitScanBranch(pCxt, info.pSubplan, scan, SUBPLAN_TYPE_MERGE));
+    SAggLogicNode*  agg = (SAggLogicNode*)branch;
+    SScanLogicNode* scan = (SScanLogicNode*)nodesListGetNode(agg->node.pChildren, 0);
+    SLogicNode*     root = &scan->node;
+    int32_t         flags = 0;
+    // A single-table branch produces one final row. Multiple child tables
+    // still need a common aggregate above the exchange.
+    if (allTableScans && !scan->virtualStableScan && SP_PARTITION_ROWS != scan->placeholderType &&
+        (TSDB_NORMAL_TABLE == scan->tableType || TSDB_CHILD_TABLE == scan->tableType)) {
+      root = &agg->node;
+      root->dynamicOp |= scan->node.dynamicOp;
+      if (inStreamCalcClause(pCxt->pPlanCxt)) {
+        flags = SPLIT_FLAG_VTB_AGG_PUSHDOWN;
+      }
+    }
+    PLAN_ERR_RET(splSplitScanBranch(pCxt, info.pSubplan, root, SUBPLAN_TYPE_MERGE, flags));
   }
   pCxt->split = true;
   return code;
@@ -3116,7 +3143,7 @@ static int32_t mergeExtWinSplit(SSplitContext* pCxt, SLogicSubplan* pSubplan) {
     FOREACH(child, ((SLogicNode*)window)->pChildren) {
       SLogicNode* scan = (SLogicNode*)child;
       if (!mergeExtWinNeedSplit(scan)) continue;
-      PLAN_ERR_RET(splSplitScanBranch(pCxt, info.pSubplan, scan, info.pSubplan->subplanType));
+      PLAN_ERR_RET(splSplitScanBranch(pCxt, info.pSubplan, scan, info.pSubplan->subplanType, 0));
     }
   }
   splSetSubplanType(info.pSubplan);

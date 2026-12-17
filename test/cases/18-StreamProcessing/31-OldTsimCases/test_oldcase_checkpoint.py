@@ -40,6 +40,7 @@ class TestStreamOldCaseCheckPoint:
         Since: v3.3.7.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:

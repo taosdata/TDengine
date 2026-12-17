@@ -2933,7 +2933,7 @@ class TestFq06RetryPolicy(FederatedQueryVersionedMixin):
                                  schema=o_cfg.user.upper())
             # Baseline: COUNT is pushed down in this session
             plan = _plan_text(f"select count(*) from {o_src}.push_t")
-            assert 'COUNT("val")' in plan, plan
+            assert 'COUNT(1)' in plan, plan
 
             # ORA-00937 → precise demotion, AGG clause
             tdSql.error(f"select * from {o_src}.fq06_e937_v limit 1",
@@ -2948,7 +2948,7 @@ class TestFq06RetryPolicy(FederatedQueryVersionedMixin):
             # Same session: the AGG clause is no longer pushed
             plan = _plan_text(f"select count(*) from {o_src}.push_t")
             assert "Aggregate" in plan, plan
-            assert 'COUNT("val")' not in plan, plan
+            assert 'COUNT(1)' not in plan, plan
             assert 'Remote SQL: SELECT "val"' in plan, plan
             tdSql.query(f"select count(*) from {o_src}.push_t")
             tdSql.checkData(0, 0, 5)
@@ -2972,7 +2972,7 @@ class TestFq06RetryPolicy(FederatedQueryVersionedMixin):
             fresh_plan = "\n".join(
                 str(col) for row in rows for col in row if col is not None)
             assert "Aggregate" in fresh_plan, fresh_plan
-            assert 'COUNT("val")' not in fresh_plan, fresh_plan
+            assert 'COUNT(1)' not in fresh_plan, fresh_plan
             rows, err = _fresh_execute(
                 f"select count(*), sum(val) from {o_src}.push_t")
             assert err is None, err
@@ -3019,7 +3019,7 @@ class TestFq06RetryPolicy(FederatedQueryVersionedMixin):
             self._mk_oracle_real(o_src, database=o_cfg.service,
                                  schema=o_cfg.user.upper())
             plan = _plan_text(f"select count(*) from {o_src}.push_t")
-            assert 'COUNT("val")' in plan, plan
+            assert 'COUNT(1)' in plan, plan
 
             # ORA-00904 → vague demotion
             tdSql.error(f"select * from {o_src}.fq06_e904_v limit 1",
@@ -3032,7 +3032,7 @@ class TestFq06RetryPolicy(FederatedQueryVersionedMixin):
 
             # (a) The same session's plan is unchanged: COUNT is still pushed.
             plan = _plan_text(f"select count(*) from {o_src}.push_t")
-            assert 'COUNT("val")' in plan, plan
+            assert 'COUNT(1)' in plan, plan
             assert "Aggregate" not in plan, plan
             tdSql.query(f"select count(*), sum(val) from {o_src}.push_t")
             tdSql.checkData(0, 0, 5)
@@ -3054,7 +3054,7 @@ class TestFq06RetryPolicy(FederatedQueryVersionedMixin):
             assert err is None, err
             fresh_plan = "\n".join(
                 str(col) for row in rows for col in row if col is not None)
-            assert 'COUNT("val")' in fresh_plan, fresh_plan
+            assert 'COUNT(1)' in fresh_plan, fresh_plan
             rows, err = _fresh_execute(f"select count(*) from {o_src}.push_t")
             assert err is None, err
             assert rows[0][0] == 5, rows

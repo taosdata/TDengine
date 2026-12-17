@@ -26,9 +26,10 @@
 #include "operator.h"
 #include "osMemPool.h"
 #include "osMemory.h"
+#include "osFile.h"
+#include "libs/crypt/crypt.h"
 #if defined(BUILD_TEST)
 #include "ttestgate.h"
-#include "osFile.h"
 #include "osSleep.h"
 #include "osSystem.h"
 #include "osTime.h"
@@ -43,6 +44,7 @@
 #include "tarray.h"
 #include "tcompare.h"
 #include "tdatablock.h"
+#include "tsimplehash.h"
 #include "tglobal.h"
 #include "tref.h"
 #include "trpc.h"
@@ -572,12 +574,45 @@ bool qNeedReset(qTaskInfo_t pInfo) {
           QUERY_NODE_PHYSICAL_PLAN_TAG_SCAN == node);
 }
 
+bool qReleaseStreamReaderParams(qTaskInfo_t task) {
+  if (task == NULL) return false;
+  SExecTaskInfo* pTask = task;
+  int64_t owner = taosGetSelfPthreadId();
+  taosWLockLatch(&pTask->lock);
+  int64_t previousOwner = atomic_val_compare_exchange_64(&pTask->owner, 0, owner);
+  taosWUnLockLatch(&pTask->lock);
+  if (previousOwner != 0) return false;
+
+  SOperatorInfo* pRoot = pTask->pRoot;
+  SStreamRuntimeInfo* pRuntime = pTask->pStreamRuntimeInfo;
+  bool released = false;
+  if (pTask->code == TSDB_CODE_SUCCESS && pRoot != NULL &&
+      pRoot->status == OP_EXEC_DONE && !pRoot->dynamicTask &&
+      pRoot->numOfRealDownstream == 0 && qNeedReset(task) &&
+      !((const SPhysiNode*)pRoot->pPhyNode)->dynamicOp &&
+      !((const SScanPhysiNode*)pRoot->pPhyNode)->virtualStableScan &&
+      pTask->pOpParam == NULL && pRuntime != NULL &&
+      !pRuntime->funcInfo.isMultiGroupCalc && !pRuntime->fetchInfo.active &&
+      pRuntime->pPreparedFetchContext == NULL &&
+      pRuntime->pContextFrames == NULL &&
+      pRuntime->funcInfo.pStreamPesudoFuncVals != NULL) {
+    taosArrayDestroyEx(pRuntime->funcInfo.pStreamPesudoFuncVals,
+                       tDestroySSTriggerCalcParam);
+    pRuntime->funcInfo.pStreamPesudoFuncVals = NULL;
+    qClearStreamFetchRuntime(pRuntime);
+    released = true;
+  }
+  atomic_store_64(&pTask->owner, 0);
+  return released;
+}
+
 static void setReadHandle(SReadHandle* pHandle, STableScanBase* pScanBaseInfo) {
   if (pHandle == NULL || pScanBaseInfo == NULL) {
     return;
   }
 
   pScanBaseInfo->readHandle.uid = pHandle->uid;
+  pScanBaseInfo->readHandle.keepVtableAlignSeeds = pHandle->keepVtableAlignSeeds;
   pScanBaseInfo->readHandle.winRangeValid = pHandle->winRangeValid;
   pScanBaseInfo->readHandle.winRange = pHandle->winRange;
   pScanBaseInfo->readHandle.extWinRangeValid = pHandle->extWinRangeValid;
@@ -627,6 +662,8 @@ int32_t qResetTableScan(qTaskInfo_t pInfo, SReadHandle* handle, EQueryTableScanR
       return code;
     }
   }
+
+  resetStreamScanScalarCache(pTaskInfo->pSubJobCtx, handle);
 
   void*           info = pOperator->info;
   STableScanBase* pScanBaseInfo = NULL;
@@ -740,6 +777,31 @@ bool qTaskUsesMultiGroupJoinProtocol(qTaskInfo_t tinfo) {
   return pTaskInfo != NULL && isStaticMultiGroupJoinQualified(pTaskInfo->pRoot);
 }
 
+static bool physiNodeMayNeedVtableRedeploy(const SPhysiNode* pNode) {
+  if (NULL == pNode) {
+    return false;
+  }
+  if (QUERY_NODE_PHYSICAL_PLAN_DYN_QUERY_CTRL == nodeType(pNode)) {
+    EDynQueryType qType = ((const SDynQueryCtrlPhysiNode*)pNode)->qType;
+    if (DYN_QTYPE_VTB_SCAN == qType || DYN_QTYPE_VTB_AGG == qType) {
+      return true;
+    }
+  }
+  SNode* pChild = NULL;
+  FOREACH(pChild, pNode->pChildren) {
+    if (physiNodeMayNeedVtableRedeploy((const SPhysiNode*)pChild)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool qTaskMayNeedVtableRedeploy(qTaskInfo_t tinfo) {
+  SExecTaskInfo* pTaskInfo = tinfo;
+  return pTaskInfo != NULL && pTaskInfo->pRoot != NULL &&
+         physiNodeMayNeedVtableRedeploy((const SPhysiNode*)pTaskInfo->pRoot->pPhyNode);
+}
+
 typedef struct {
   tb_uid_t tableUid;
   tb_uid_t childUid;
@@ -834,7 +896,7 @@ static int32_t filterUnqualifiedTables(const STmqQueryScanInfo* pScanInfo, const
       }
 
       if (!qualified) {
-        qInfo("table uid:0x%" PRIx64 " is unqualified for tag condition, %s", t->childUid, idstr);
+        qDebug("table uid:0x%" PRIx64 " is unqualified for tag condition, %s", t->childUid, idstr);
         continue;
       }
     }
@@ -1299,6 +1361,7 @@ int32_t qExecTaskOpt(qTaskInfo_t tinfo, SArray* pResList, uint64_t* useconds, bo
   int64_t      st = taosGetTimestampUs();
   uint64_t     el = 0;
   bool         directBlock = pLocal != NULL && pLocal->directBlock;
+  bool         directAlignScan = directBlock && isVirtualAlignSeedScan(pTaskInfo->pRoot);
   bool         streamLocalBlock = directBlock && pLocal->putBlockFp != NULL;
 
   if (pTaskInfo->pOpParam && !pTaskInfo->paramSet) {
@@ -1394,6 +1457,11 @@ int32_t qExecTaskOpt(qTaskInfo_t tinfo, SArray* pResList, uint64_t* useconds, bo
     currentBytes += (int64_t)blockDataGetSize(p);
     QUERY_CHECK_CONDITION((p->info.rows > 0 || isEog), code, lino, _end, TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
 
+    if (directAlignScan) {
+      code = detachVirtualAlignScanBlock(pTaskInfo->pRoot, p);
+      QUERY_CHECK_CODE(code, lino, _end);
+    }
+
     if (streamLocalBlock) {
       bool continueExec = true;
       code = pLocal->putBlockFp(pLocal->putBlockParam, p, &continueExec);
@@ -1405,6 +1473,7 @@ int32_t qExecTaskOpt(qTaskInfo_t tinfo, SArray* pResList, uint64_t* useconds, bo
       }
     } else {
       void* tmp = taosArrayPush(pResList, &p);
+      if (!tmp && directAlignScan) blockDataDestroy(p);
       QUERY_CHECK_NULL(tmp, code, lino, _end, terrno);
     }
 
@@ -1531,15 +1600,16 @@ int32_t qExecTask(qTaskInfo_t tinfo, SSDataBlock** pRes, uint64_t* useconds) {
     return pTaskInfo->code;
   }
 
-  if (pTaskInfo->owner != 0) {
+  // Same atomic claim as streamExecuteTask: keep one executor from being driven
+  // by two threads at once. A loser reports the busy code only to its caller:
+  // writing it into the shared task state would make the owner's successful
+  // execution return QRY_IN_EXEC (its final `return pTaskInfo->code`).
+  if ((curOwner = atomic_val_compare_exchange_64(&pTaskInfo->owner, 0, threadId)) != 0) {
     qError("%s-%p execTask is now executed by thread:%p", GET_TASKID(pTaskInfo), pTaskInfo, (void*)curOwner);
-    pTaskInfo->code = TSDB_CODE_QRY_IN_EXEC;
 
     taosRUnLockLatch(&pTaskInfo->lock);
-    return pTaskInfo->code;
+    return TSDB_CODE_QRY_IN_EXEC;
   }
-
-  pTaskInfo->owner = threadId;
   taosRUnLockLatch(&pTaskInfo->lock);
 
   if (pTaskInfo->cost.start == 0) {
@@ -1632,7 +1702,7 @@ void qRemoveTaskStopInfo(SExecTaskInfo* pTaskInfo, SExchangeOpStopInfo* pInfo) {
   taosWUnLockLatch(&pTaskInfo->stopInfo.lock);
 }
 
-void qStopTaskOperators(SExecTaskInfo* pTaskInfo) {
+static void qStopTaskOperators(SExecTaskInfo* pTaskInfo, int32_t stopCode) {
   if (pTaskInfo->pSubJobCtx) {
     pTaskInfo->pSubJobCtx->code = pTaskInfo->code;
     int32_t code = tsem_post(&pTaskInfo->pSubJobCtx->ready);
@@ -1649,6 +1719,9 @@ void qStopTaskOperators(SExecTaskInfo* pTaskInfo) {
     }
     SExchangeInfo* pExchangeInfo = taosAcquireRef(fetchObjRefPool, pStop->refId);
     if (pExchangeInfo) {
+      if (IS_STREAM_MODE(pTaskInfo)) {
+        atomic_store_32(&pExchangeInfo->streamFetchStopCode, stopCode);
+      }
       int32_t code = tsem_post(&pExchangeInfo->ready);
       if (code != TSDB_CODE_SUCCESS) {
         qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(code));
@@ -1674,7 +1747,7 @@ int32_t qAsyncKillTask(qTaskInfo_t qinfo, int32_t rspCode) {
   qDebug("%s execTask async killed", GET_TASKID(pTaskInfo));
 
   setTaskKilled(pTaskInfo, rspCode);
-  qStopTaskOperators(pTaskInfo);
+  qStopTaskOperators(pTaskInfo, rspCode);
 
   return TSDB_CODE_SUCCESS;
 }
@@ -2523,8 +2596,48 @@ int32_t clearStatesForOperator(SOperatorInfo* pOper) {
 int32_t streamClearStatesForOperators(qTaskInfo_t tInfo) {
   int32_t        code = 0;
   SExecTaskInfo* pTaskInfo = (SExecTaskInfo*)tInfo;
+
+  // Operator state belongs to the thread that claimed the task: a sort's whole
+  // paged spill buffer, an aggregate's hash table, filled window buffers. Reset
+  // frees that state (resetSortOperState -> tsortDestroySortHandle ->
+  // destroyDiskbasedBuf), so running it while streamExecuteTask() owns the task
+  // hands the running operators freed memory: the spill page blocks get reused
+  // and the next decode trusts a length that now belongs to another allocation
+  // (TD-7207665826, SIGSEGV in __memcpy_ssse3).
+  //
+  // Claim the task for the reset exactly like qResetStreamDimensionScan() and
+  // qClearStreamDimensionPreparation() do: the claim and streamExecuteTask()'s
+  // claim are both compare-exchange under this latch, so they cannot interleave,
+  // and an execution that arrives during the reset reports TSDB_CODE_QRY_IN_EXEC
+  // instead of driving operators whose state is being torn down. The latch is
+  // released before the reset walk, so it is never held across operator teardown
+  // (that would put this path in a lock order with the TMQ table list updates
+  // that take the same latch).
+  int64_t self = taosGetSelfPthreadId();
+  taosWLockLatch(&pTaskInfo->lock);
+  int64_t previousOwner = atomic_val_compare_exchange_64(&pTaskInfo->owner, 0, self);
+  if (previousOwner == 0) {
+    // Clear a previous error while still under the latch. streamExecuteTask() /
+    // qExecTask() read pTaskInfo->code through isTaskKilled() under the shared
+    // latch *before* their CAS: clearing the code after the unlock would let an
+    // execution that arrives in that window see the stale error and return it
+    // without ever reaching the CAS. Clearing it under the write latch makes
+    // such an execution observe success and fall through to the CAS, which then
+    // reports QRY_IN_EXEC as documented. The operator teardown below still runs
+    // outside the latch.
+    pTaskInfo->code = TSDB_CODE_SUCCESS;
+  }
+  taosWUnLockLatch(&pTaskInfo->lock);
+  if (previousOwner != 0) {
+    qError("%s execTask is executed by thread:%" PRId64 ", refuse to reset operator state", GET_TASKID(pTaskInfo),
+           previousOwner);
+    return TSDB_CODE_QRY_IN_EXEC;
+  }
+
   SOperatorInfo* pOper = pTaskInfo->pRoot;
-  pTaskInfo->code = TSDB_CODE_SUCCESS;
+  if (pTaskInfo->pStreamRuntimeInfo != NULL) {
+    pTaskInfo->pStreamRuntimeInfo->funcInfo.statementTimeNs = 0;
+  }
   // Increment stream generation so scalar remote value caches are invalidated
   if (pTaskInfo->pSubJobCtx) {
     pTaskInfo->pSubJobCtx->streamGen++;
@@ -2536,6 +2649,7 @@ int32_t streamClearStatesForOperators(qTaskInfo_t tInfo) {
     }
   }
   code = clearStatesForOperator(pOper);
+  atomic_store_64(&pTaskInfo->owner, 0);
   return code;
 }
 
@@ -2557,15 +2671,20 @@ int32_t streamExecuteTask(qTaskInfo_t tInfo, SSDataBlock** ppRes, bool* finished
     return pTaskInfo->code;
   }
 
-  if (pTaskInfo->owner != 0) {
+  // Claim ownership atomically. A plain check-then-store under the shared
+  // latch let two callers run the same operator tree, and let
+  // streamClearStatesForOperators() free operator state (a sort's paged spill
+  // buffer, an aggregate's hash table) under a running execution
+  // (TD-7207665826). The reset path claims this field the same way, under the
+  // same latch, so the two can no longer interleave. A loser reports the busy
+  // code only to its caller: writing it into the shared task state would make
+  // the owner's successful execution return QRY_IN_EXEC.
+  if ((curOwner = atomic_val_compare_exchange_64(&pTaskInfo->owner, 0, threadId)) != 0) {
     qError("%s-%p execTask is now executed by thread:%p", GET_TASKID(pTaskInfo), pTaskInfo, (void*)curOwner);
-    pTaskInfo->code = TSDB_CODE_QRY_IN_EXEC;
 
     taosRUnLockLatch(&pTaskInfo->lock);
-    return pTaskInfo->code;
+    return TSDB_CODE_QRY_IN_EXEC;
   }
-
-  pTaskInfo->owner = threadId;
   taosRUnLockLatch(&pTaskInfo->lock);
 
   // Stream compute tasks in the community build run via streamRunner ->
@@ -2573,6 +2692,10 @@ int32_t streamExecuteTask(qTaskInfo_t tInfo, SSDataBlock** ppRes, bool* finished
   // thread-local scalar context here so scalar subqueries embedded in the
   // stream operator (e.g. WHERE ts >= (SELECT ...)) can find their subJobCtx.
   setTaskScalarExtraInfo(tInfo);
+  SStreamRuntimeFuncInfo* pStream = GET_STM_RTINFO(pTaskInfo);
+  if (pStream != NULL && pStream->statementTimeNs == 0) {
+    pStream->statementTimeNs = taosGetTimestampNs();
+  }
 
   if (pTaskInfo->cost.start == 0) {
     pTaskInfo->cost.start = taosGetTimestampUs();
@@ -2623,6 +2746,42 @@ int32_t streamExecuteTask(qTaskInfo_t tInfo, SSDataBlock** ppRes, bool* finished
   return pTaskInfo->code;
 }
 
+bool streamTaskIsSubquery(qTaskInfo_t task) {
+  const SExecTaskInfo* info = task;
+  return info && info->pSubplan && info->pSubplan->streamSubquery;
+}
+
+bool streamTaskIsScalarSubquery(qTaskInfo_t task) {
+  const SExecTaskInfo* info = task;
+  return info && info->pSubplan && info->pSubplan->streamScalarSubquery;
+}
+
+int32_t streamExecuteScalarTask(qTaskInfo_t task, SSDataBlock** result, bool* finished) {
+  SSDataBlock* candidate = NULL;
+  int32_t code = TSDB_CODE_SUCCESS;
+  *result = NULL;
+  *finished = false;
+  while (!*finished) {
+    SSDataBlock* block = NULL;
+    code = streamExecuteTask(task, &block, finished);
+    if (code != TSDB_CODE_SUCCESS) break;
+    if (block == NULL || block->info.rows == 0) continue;
+    if (candidate || block->info.rows > 1) {
+      code = TSDB_CODE_PAR_INVALID_SCALAR_SUBQ_RES_ROWS;
+      break;
+    }
+    // getNext can reuse the block while we check for a second result row.
+    code = createOneDataBlock(block, true, &candidate);
+    if (code != TSDB_CODE_SUCCESS) break;
+  }
+  if (code == TSDB_CODE_SUCCESS) {
+    *result = candidate;
+  } else {
+    blockDataDestroy(candidate);
+  }
+  return code;
+}
+
 // void streamSetTaskRuntimeInfo(qTaskInfo_t tinfo, SStreamRuntimeInfo* pStreamRuntimeInfo) {
 //   SExecTaskInfo* pTaskInfo = (SExecTaskInfo*)tinfo;
 //   pTaskInfo->pStreamRuntimeInfo = pStreamRuntimeInfo;
@@ -2630,7 +2789,8 @@ int32_t streamExecuteTask(qTaskInfo_t tInfo, SSDataBlock** ppRes, bool* finished
 
 int32_t qStreamCreateTableListForReader(void* pVnode, uint64_t suid, uint64_t uid, int8_t tableType,
                                         SNodeList* pGroupTags, bool groupSort, SNode* pTagCond, SNode* pTagIndexCond,
-                                        SStorageAPI* storageAPI, void** pTableListInfo, SHashObj* groupIdMap) {
+                                        SStorageAPI* storageAPI, void** pTableListInfo, SHashObj* groupIdMap,
+                                        SHashObj* partitionInputs) {
   int32_t code = 0;                                        
   if (*pTableListInfo != NULL) {
     qDebug("table list already exists, no need to create again");
@@ -2643,6 +2803,7 @@ int32_t qStreamCreateTableListForReader(void* pVnode, uint64_t suid, uint64_t ui
     goto end;
   }
 
+  pList->partitionInputs = partitionInputs;
   SScanPhysiNode pScanNode = {.suid = suid, .uid = uid, .tableType = tableType};
   SReadHandle    pHandle = {.vnode = pVnode, .version = -1};
   SExecTaskInfo  pTaskInfo = {.id.str = "", .storageAPI = *storageAPI};
@@ -2683,9 +2844,10 @@ static int32_t doFilterTableByTagCond(void* pVnode, STableListInfo* pListInfo, S
   return code;
 }
 
-int32_t qStreamFilterTableListForReader(void* pVnode, SArray* uidList, int64_t version,
-                                        SNodeList* pGroupTags, SNode* pTagCond, SNode* pTagIndexCond,
-                                        SStorageAPI* storageAPI, SHashObj* groupIdMap, uint64_t suid, SArray** tableList) {
+int32_t qStreamFilterTableListForReader(void* pVnode, SArray* uidList, int64_t version, SNodeList* pGroupTags,
+                                        SNode* pTagCond, SNode* pTagIndexCond, SStorageAPI* storageAPI,
+                                        SHashObj* groupIdMap, uint64_t suid, SArray** tableList,
+                                        SHashObj* partitionInputs) {
   int32_t code = TSDB_CODE_SUCCESS;
   SArray* uidListCopy = NULL;
   STableListInfo* pList = tableListCreate();
@@ -2693,6 +2855,7 @@ int32_t qStreamFilterTableListForReader(void* pVnode, SArray* uidList, int64_t v
     code = terrno;
     goto end;
   }
+  pList->partitionInputs = partitionInputs;
   uidListCopy = taosArrayDup(uidList, NULL);
   if (uidListCopy == NULL) {
     code = terrno;
@@ -3147,12 +3310,13 @@ end:
   return code;
 }
 
-bool isTrueForSatisfied(STrueForInfo* pTrueForInfo, int64_t skey, int64_t ekey, int64_t count) {
+bool isTrueForSatisfied(const STrueForInfo* pTrueForInfo, int64_t skey, int64_t ekey, int64_t count) {
   if (pTrueForInfo == NULL) {
     return true;
   }
 
-  bool durationSatisfied = (pTrueForInfo->duration <= 0) || (llabs(ekey - skey) >= pTrueForInfo->duration);
+  uint64_t elapsed = ekey >= skey ? (uint64_t)ekey - (uint64_t)skey : (uint64_t)skey - (uint64_t)ekey;
+  bool durationSatisfied = (pTrueForInfo->duration <= 0) || (elapsed >= (uint64_t)pTrueForInfo->duration);
   bool countSatisfied = (pTrueForInfo->count <= 0) || (count >= pTrueForInfo->count);
   switch (pTrueForInfo->trueForType) {
     case TRUE_FOR_DURATION_ONLY:
@@ -3166,4 +3330,1997 @@ bool isTrueForSatisfied(STrueForInfo* pTrueForInfo, int64_t skey, int64_t ekey, 
     default:
       return true;
   }
+}
+
+void resetTrueForEvidence(STrueForEvidence* pEvidence) {
+  pEvidence->firstTs = INT64_MIN;
+  pEvidence->count = 0;
+}
+
+bool advanceTrueForEvidence(const STrueForInfo* pLimit, STrueForEvidence* pEvidence, int64_t ts, bool hasEvidence) {
+  if (!hasEvidence) {
+    resetTrueForEvidence(pEvidence);
+    return false;
+  }
+  if (pEvidence->count == 0) {
+    pEvidence->firstTs = ts;
+  }
+  if (pEvidence->count < INT64_MAX) {
+    pEvidence->count++;
+  }
+  return isTrueForSatisfied(pLimit, pEvidence->firstTs, ts, pEvidence->count);
+}
+
+static void destroyStateWinPendingBlock(void* param) {
+  SStateWinPendingBlock* pPendingBlock = param;
+  blockDataDestroy(pPendingBlock->pBlock);
+}
+
+typedef struct SStateWinSpillEntry {
+  uint64_t ordinal;
+  uint64_t firstRowPos;
+  int64_t  offset;
+  int32_t  rows;
+  int32_t  bytes;
+  int32_t  encodedBytes;
+  uint8_t  scanFlag;
+  SBlockID blockId;
+} SStateWinSpillEntry;
+
+static int32_t stateWinSpillIo(TdFilePtr pFile, int64_t offset, void* pData, int32_t bytes, bool write) {
+  if (taosLSeekFile(pFile, offset, SEEK_SET) < 0) return terrno;
+  int64_t count = write ? taosWriteFile(pFile, pData, bytes) : taosReadFile(pFile, pData, bytes);
+  if (count == bytes) return TSDB_CODE_SUCCESS;
+  return count < 0 && terrno != TSDB_CODE_SUCCESS ? terrno :
+         write ? TSDB_CODE_FAILED : TSDB_CODE_FILE_CORRUPTED;
+}
+
+static int32_t stateWinSpillEntry(const SStateWinPendingRows* pPending, uint64_t index,
+                                  SStateWinSpillEntry* pEntry) {
+  if (index >= pPending->spillCount || index > INT64_MAX / sizeof(*pEntry)) return TSDB_CODE_OUT_OF_RANGE;
+  return stateWinSpillIo(pPending->pSpillIndex, (int64_t)(index * sizeof(*pEntry)), pEntry,
+                         sizeof(*pEntry), false);
+}
+
+static int32_t stateWinCompactSpill(SStateWinPendingRows* pending) {
+  if (pending->spillFirst == 0 || pending->spillFirst >= pending->spillCount) return TSDB_CODE_SUCCESS;
+  SStateWinSpillEntry first = {0};
+  TAOS_CHECK_RETURN(stateWinSpillEntry(pending, pending->spillFirst, &first));
+  if (first.offset < pending->spillDataEnd / 2) return TSDB_CODE_SUCCESS;
+  TdFilePtr data = taosOpenTempFile(tsTempDir, "state-window-rows");
+  if (data == NULL) return terrno;
+  TdFilePtr indexFile = taosOpenTempFile(tsTempDir, "state-window-index");
+  if (indexFile == NULL) {
+    taosCloseFile(&data);
+    return terrno;
+  }
+  char* buffer = taosMemoryMalloc(65536);
+  int32_t code = buffer == NULL ? terrno : TSDB_CODE_SUCCESS;
+  int64_t written = 0;
+  for (uint64_t index = pending->spillFirst; code == 0 && index < pending->spillCount; ++index) {
+    SStateWinSpillEntry entry = {0};
+    code = stateWinSpillEntry(pending, index, &entry);
+    int64_t sourceOffset = entry.offset;
+    entry.offset = written;
+    for (int32_t copied = 0; code == 0 && copied < entry.bytes;) {
+      int32_t bytes = TMIN(65536, entry.bytes - copied);
+      code = stateWinSpillIo(pending->pSpillData, sourceOffset + copied, buffer, bytes, false);
+      if (code == 0) code = stateWinSpillIo(data, written + copied, buffer, bytes, true);
+      copied += bytes;
+    }
+    if (code == 0) code = stateWinSpillIo(indexFile, (index - pending->spillFirst) * sizeof(entry),
+                                         &entry, sizeof(entry), true);
+    written += entry.bytes;
+  }
+  if (code == 0) {
+    TSWAP(data, pending->pSpillData);
+    TSWAP(indexFile, pending->pSpillIndex);
+    pending->spillBlockOrdinal = UINT64_MAX;
+    pending->spillCount -= pending->spillFirst;
+    pending->spillFirst = 0;
+    pending->spillDataEnd = written;
+  }
+  taosMemoryFree(buffer);
+  taosCloseFile(&data);
+  taosCloseFile(&indexFile);
+  return code;
+}
+
+static void stateWinDiscardMemoryBlocks(SStateWinPendingRows* pending, size_t end) {
+  while (pending->blockFirst < end) {
+    SStateWinPendingBlock* block = taosArrayGet(pending->pBlocks, pending->blockFirst++);
+    destroyStateWinPendingBlock(block);
+    block->pBlock = NULL;
+  }
+  if (pending->blockFirst >= (taosArrayGetSize(pending->pBlocks) + 1) / 2) {
+    taosArrayRemoveBatch(pending->pBlocks, 0, pending->blockFirst, NULL);
+    pending->blockFirst = 0;
+  }
+}
+
+static int32_t stateWinSpillOldest(SStateWinPendingRows* pPending) {
+  TAOS_CHECK_RETURN(stateWinCompactSpill(pPending));
+  SStateWinPendingBlock* pOldest = taosArrayGet(pPending->pBlocks, pPending->blockFirst);
+  if (pOldest == NULL || pOldest->pBlock == NULL) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  if (pPending->pSpillData == NULL) {
+    pPending->pSpillData = taosOpenTempFile(tsTempDir, "state-window-rows");
+    if (pPending->pSpillData == NULL) return terrno;
+  }
+  if (taosSpillCryptEnabled() && pPending->pSpillCrypt == NULL) {
+    int32_t cryptCode = taosCreateSpillCryptCtx(&pPending->pSpillCrypt, 0);
+    if (cryptCode != TSDB_CODE_SUCCESS) return cryptCode;
+  }
+  if (pPending->pSpillIndex == NULL) {
+    pPending->pSpillIndex = taosOpenTempFile(tsTempDir, "state-window-index");
+    if (pPending->pSpillIndex == NULL) return terrno;
+  }
+  for (int32_t slot = 0; slot < taosArrayGetSize(pOldest->pBlock->pDataBlock); ++slot) {
+    const SColumnInfoData* pColumn = taosArrayGet(pOldest->pBlock->pDataBlock, slot);
+    if (pColumn != NULL && pColumn->info.noData) return TSDB_CODE_INVALID_PARA;
+  }
+  int32_t columns = taosArrayGetSize(pOldest->pBlock->pDataBlock);
+  size_t schemaBytes = sizeof(columns) + (size_t)columns * sizeof(SColumnInfo);
+  size_t serialized = schemaBytes + blockDataGetBufSize(pOldest->pBlock);
+  if (serialized > INT32_MAX || serialized > INT64_MAX - pPending->spillDataEnd ||
+      pPending->spillCount > INT64_MAX / sizeof(SStateWinSpillEntry)) return TSDB_CODE_OUT_OF_RANGE;
+  char* pBuffer = taosMemoryMalloc(serialized);
+  if (pBuffer == NULL) return terrno;
+  memcpy(pBuffer, &columns, sizeof(columns));
+  for (int32_t slot = 0; slot < columns; ++slot) {
+    const SColumnInfoData* column = taosArrayGet(pOldest->pBlock->pDataBlock, slot);
+    memcpy(pBuffer + sizeof(columns) + slot * sizeof(SColumnInfo), &column->info, sizeof(SColumnInfo));
+  }
+  int32_t code = blockDataToBuf(pBuffer + schemaBytes, pOldest->pBlock);
+  char* pWrite = pBuffer;
+  int32_t writeBytes = (int32_t)serialized;
+  if (code == TSDB_CODE_SUCCESS && pPending->pSpillCrypt != NULL) {
+    code = taosEncryptSpillBlock(pPending->pSpillCrypt, pBuffer, writeBytes, &pWrite, &writeBytes);
+  }
+  if (code == TSDB_CODE_SUCCESS) {
+    if (writeBytes > INT64_MAX - pPending->spillDataEnd) code = TSDB_CODE_OUT_OF_RANGE;
+    else code = stateWinSpillIo(pPending->pSpillData, pPending->spillDataEnd, pWrite, writeBytes, true);
+  }
+  taosMemoryFree(pBuffer);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  SStateWinSpillEntry entry = {.ordinal = pOldest->ordinal, .firstRowPos = pOldest->firstRowPos,
+                               .offset = pPending->spillDataEnd, .rows = pOldest->pBlock->info.rows,
+                               .bytes = writeBytes, .scanFlag = pOldest->pBlock->info.scanFlag,
+                               .encodedBytes = tEncodeDataBlock(NULL, pOldest->pBlock),
+                               .blockId = pOldest->pBlock->info.id};
+  code = stateWinSpillIo(pPending->pSpillIndex, (int64_t)(pPending->spillCount * sizeof(entry)),
+                          &entry, sizeof(entry), true);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  if (pPending->pSpillBlock == NULL) {
+    code = createDataBlock(&pPending->pSpillBlock);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    pPending->spillBlockOrdinal = UINT64_MAX;
+  }
+  pPending->spillDataEnd += writeBytes;
+  pPending->spillCount++;
+  pPending->spillEndRowPos = entry.firstRowPos + entry.rows;
+  pPending->cachedBytes -= blockDataGetMemorySize(pOldest->pBlock);
+  stateWinDiscardMemoryBlocks(pPending, pPending->blockFirst + 1);
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t stateWinSpillDecode(SSDataBlock** ppBlock, const char* buffer, int32_t bytes) {
+  int32_t columns = 0;
+  if (bytes < (int32_t)sizeof(columns)) return TSDB_CODE_FILE_CORRUPTED;
+  memcpy(&columns, buffer, sizeof(columns));
+  if (columns <= 0 || columns > (bytes - sizeof(columns)) / sizeof(SColumnInfo)) {
+    return TSDB_CODE_FILE_CORRUPTED;
+  }
+  bool sameLayout = columns == taosArrayGetSize((*ppBlock)->pDataBlock);
+  int64_t retainedVariableBytes = 0;
+  for (int32_t slot = 0; slot < taosArrayGetSize((*ppBlock)->pDataBlock); ++slot) {
+    const SColumnInfoData* column = taosArrayGet((*ppBlock)->pDataBlock, slot);
+    if (IS_VAR_DATA_TYPE(column->info.type)) retainedVariableBytes += column->varmeta.allocLen;
+  }
+  if (retainedVariableBytes > 2 * (int64_t)bytes) sameLayout = false;
+  for (int32_t slot = 0; slot < columns; ++slot) {
+    SColumnInfo schema = {0};
+    memcpy(&schema, buffer + sizeof(columns) + slot * sizeof(schema), sizeof(schema));
+    if (!isValidDataType(schema.type) || schema.noData || schema.bytes < 0 ||
+        (!IS_VAR_DATA_TYPE(schema.type) && !IS_NULL_TYPE(schema.type) &&
+         schema.bytes != tDataTypes[schema.type].bytes)) {
+      return TSDB_CODE_FILE_CORRUPTED;
+    }
+    const SColumnInfoData* column = sameLayout ? taosArrayGet((*ppBlock)->pDataBlock, slot) : NULL;
+    sameLayout = column != NULL && column->info.colId == schema.colId && column->info.type == schema.type &&
+                 column->info.bytes == schema.bytes && column->info.pk == schema.pk;
+  }
+  if (!sameLayout) {
+    SSDataBlock* replacement = NULL;
+    TAOS_CHECK_RETURN(createDataBlock(&replacement));
+    blockDataDestroy(*ppBlock);
+    *ppBlock = replacement;
+    for (int32_t slot = 0; slot < columns; ++slot) {
+      SColumnInfoData column = {0};
+      memcpy(&column.info, buffer + sizeof(columns) + slot * sizeof(SColumnInfo), sizeof(SColumnInfo));
+      TAOS_CHECK_RETURN(blockDataAppendColInfo(*ppBlock, &column));
+    }
+  }
+  blockDataReset(*ppBlock);
+  int32_t schemaBytes = sizeof(columns) + columns * sizeof(SColumnInfo);
+  return blockDataFromBufBounded(*ppBlock, buffer + schemaBytes, bytes - schemaBytes);
+}
+
+static int32_t stateWinSpillLoad(SStateWinPendingRows* pPending, SStateWinSpillEntry entry,
+                                 uint64_t index, SSDataBlock** ppBlock) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (pPending->pSpillBlock == NULL) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  if (pPending->spillBlockOrdinal != entry.ordinal) {
+    char* pBuffer = NULL;
+    if (pPending->pSpillCrypt != NULL) {
+      code = taosPrepareSpillBlockRead(pPending->pSpillCrypt, entry.bytes, &pBuffer);
+      if (code != TSDB_CODE_SUCCESS) return code;
+    } else {
+      pBuffer = taosMemoryMalloc(entry.bytes);
+      if (pBuffer == NULL) return terrno;
+    }
+    code = stateWinSpillIo(pPending->pSpillData, entry.offset, pBuffer, entry.bytes, false);
+    int32_t plainBytes = entry.bytes;
+    if (code == TSDB_CODE_SUCCESS && pPending->pSpillCrypt != NULL) {
+      code = taosDecryptSpillBlock(pPending->pSpillCrypt, pBuffer, entry.bytes, &pBuffer, &plainBytes);
+    }
+    if (code == TSDB_CODE_SUCCESS) {
+      pPending->spillBlockOrdinal = UINT64_MAX;
+      code = stateWinSpillDecode(&pPending->pSpillBlock, pBuffer, plainBytes);
+    }
+    if (pPending->pSpillCrypt == NULL) taosMemoryFree(pBuffer);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    pPending->pSpillBlock->info.scanFlag = entry.scanFlag;
+    pPending->pSpillBlock->info.id = entry.blockId;
+    pPending->spillBlockOrdinal = entry.ordinal;
+  }
+  pPending->spillBlockIndex = index;
+  pPending->spillBlockFirstRow = entry.firstRowPos;
+  *ppBlock = pPending->pSpillBlock;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t stateWinSpillLocate(SStateWinPendingRows* pPending, uint64_t rowPos,
+                                   SSDataBlock** ppBlock, int32_t* pRowIndex) {
+  if (pPending->pSpillBlock == NULL) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  if (pPending->spillBlockOrdinal != UINT64_MAX) {
+    uint64_t end = pPending->spillBlockFirstRow + pPending->pSpillBlock->info.rows;
+    if (rowPos >= pPending->spillBlockFirstRow && rowPos < end) {
+      *ppBlock = pPending->pSpillBlock;
+      *pRowIndex = rowPos - pPending->spillBlockFirstRow;
+      return TSDB_CODE_SUCCESS;
+    }
+    if (rowPos == end && pPending->spillBlockIndex + 1 < pPending->spillCount) {
+      SStateWinSpillEntry next = {0};
+      TAOS_CHECK_RETURN(stateWinSpillEntry(pPending, pPending->spillBlockIndex + 1, &next));
+      if (rowPos >= next.firstRowPos && rowPos - next.firstRowPos < (uint64_t)next.rows) {
+        TAOS_CHECK_RETURN(stateWinSpillLoad(pPending, next, pPending->spillBlockIndex + 1, ppBlock));
+        *pRowIndex = rowPos - next.firstRowPos;
+        return TSDB_CODE_SUCCESS;
+      }
+    }
+  }
+  uint64_t low = pPending->spillFirst;
+  uint64_t high = pPending->spillCount;
+  SStateWinSpillEntry entry = {0};
+  while (low < high) {
+    uint64_t middle = low + (high - low) / 2;
+    TAOS_CHECK_RETURN(stateWinSpillEntry(pPending, middle, &entry));
+    if (rowPos < entry.firstRowPos) high = middle;
+    else if (rowPos - entry.firstRowPos >= (uint64_t)entry.rows) low = middle + 1;
+    else {
+      TAOS_CHECK_RETURN(stateWinSpillLoad(pPending, entry, middle, ppBlock));
+      *pRowIndex = (int32_t)(rowPos - entry.firstRowPos);
+      return TSDB_CODE_SUCCESS;
+    }
+  }
+  return TSDB_CODE_OUT_OF_RANGE;
+}
+
+int32_t stateWinPendingRowsCheckpointBlock(SStateWinPendingRows* pending, uint64_t index, bool load,
+                                            SSDataBlock** block, uint64_t* rowPos, int32_t* firstRow,
+                                            int32_t* encodedBytes) {
+  uint64_t spilled = pending->spillCount - pending->spillFirst;
+  *block = NULL;
+  *firstRow = 0;
+  if (index < spilled) {
+    SStateWinSpillEntry entry = {0};
+    TAOS_CHECK_RETURN(stateWinSpillEntry(pending, pending->spillFirst + index, &entry));
+    *rowPos = TMAX(entry.firstRowPos, pending->spillReleasePos);
+    *firstRow = (int32_t)(*rowPos - entry.firstRowPos);
+    *encodedBytes = entry.encodedBytes;
+    if (load || *firstRow > 0)
+      TAOS_CHECK_RETURN(stateWinSpillLoad(pending, entry, pending->spillFirst + index, block));
+  } else {
+    if (index - spilled >= taosArrayGetSize(pending->pBlocks) - pending->blockFirst) return TSDB_CODE_OUT_OF_RANGE;
+    const SStateWinPendingBlock* retained = taosArrayGet(pending->pBlocks, pending->blockFirst + index - spilled);
+    *block = retained->pBlock;
+    *rowPos = retained->firstRowPos;
+    *encodedBytes = tEncodeDataBlock(NULL, *block);
+  }
+  return *encodedBytes > 0 ? TSDB_CODE_SUCCESS : TSDB_CODE_FILE_CORRUPTED;
+}
+
+int32_t stateWinPendingRowsAppend(SStateWinPendingRows* pPending, const SSDataBlock* pBlock, uint64_t* pOrdinal) {
+  return stateWinPendingRowsAppendSlice(pPending, pBlock, 0, pBlock != NULL ? pBlock->info.rows : 0, pOrdinal);
+}
+
+int32_t stateWinPendingRowsAppendSlice(SStateWinPendingRows* pPending, const SSDataBlock* pBlock,
+                                       int32_t startRow, int32_t endRow, uint64_t* pOrdinal) {
+  if (pPending == NULL || pBlock == NULL || pOrdinal == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (startRow < 0 || endRow < startRow || endRow > pBlock->info.rows) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  int32_t rowCount = endRow - startRow;
+  if (pPending->nextOrdinal == UINT64_MAX || (uint64_t)rowCount > UINT64_MAX - pPending->nextRowPos) {
+    return TSDB_CODE_OUT_OF_RANGE;
+  }
+  if (rowCount == 0) {
+    *pOrdinal = pPending->nextOrdinal++;
+    return TSDB_CODE_SUCCESS;
+  }
+  if (pPending->pBlocks == NULL) {
+    pPending->pBlocks = taosArrayInit(4, sizeof(SStateWinPendingBlock));
+    if (pPending->pBlocks == NULL) {
+      return terrno;
+    }
+  }
+
+  SStateWinPendingBlock pendingBlock = {.ordinal = pPending->nextOrdinal, .firstRowPos = pPending->nextRowPos};
+  int32_t code = startRow == 0 && endRow == pBlock->info.rows
+                     ? createOneDataBlock(pBlock, true, &pendingBlock.pBlock)
+                     : blockDataExtractBlock((SSDataBlock*)pBlock, startRow, rowCount, &pendingBlock.pBlock);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  for (int32_t slot = 0; slot < taosArrayGetSize(pendingBlock.pBlock->pDataBlock); ++slot) {
+    SColumnInfoData* column = taosArrayGet(pendingBlock.pBlock->pDataBlock, slot);
+    column->info.noData = false;
+  }
+  size_t blockBytes = blockDataGetMemorySize(pendingBlock.pBlock);
+  size_t limit = pPending->memoryLimitBytes != 0 ? pPending->memoryLimitBytes : STATE_WIN_PENDING_DEFAULT_LIMIT_BYTES;
+  if (taosArrayPush(pPending->pBlocks, &pendingBlock) == NULL) {
+    blockDataDestroy(pendingBlock.pBlock);
+    return terrno;
+  }
+  pPending->cachedBytes += blockBytes;
+  while (pPending->cachedBytes > limit) {
+    code = stateWinSpillOldest(pPending);
+    if (code != TSDB_CODE_SUCCESS) {
+      SStateWinPendingBlock* pLast = taosArrayGetLast(pPending->pBlocks);
+      if (pLast != NULL && pLast->ordinal == pendingBlock.ordinal) {
+        pPending->cachedBytes -= blockDataGetMemorySize(pLast->pBlock);
+        blockDataDestroy(pLast->pBlock);
+        taosArrayPop(pPending->pBlocks);
+      }
+      return code;
+    }
+  }
+  *pOrdinal = pPending->nextOrdinal++;
+  pPending->nextRowPos += rowCount;
+  return TSDB_CODE_SUCCESS;
+}
+
+void stateWinPendingRowsReleaseBefore(SStateWinPendingRows* pPending, uint64_t ordinal) {
+  if (pPending == NULL) {
+    return;
+  }
+  while (pPending->spillFirst < pPending->spillCount) {
+    SStateWinSpillEntry entry = {0};
+    if (stateWinSpillEntry(pPending, pPending->spillFirst, &entry) != TSDB_CODE_SUCCESS ||
+        entry.ordinal >= ordinal) break;
+    pPending->spillReleasePos = TMAX(pPending->spillReleasePos, entry.firstRowPos + entry.rows);
+    pPending->spillFirst++;
+  }
+  if (pPending->spillFirst == pPending->spillCount && pPending->pSpillData != NULL) {
+    blockDataDestroy(pPending->pSpillBlock);
+    pPending->pSpillBlock = NULL;
+    taosCloseFile(&pPending->pSpillData);
+    taosCloseFile(&pPending->pSpillIndex);
+    taosDestroySpillCryptCtx(&pPending->pSpillCrypt);
+    pPending->spillFirst = 0;
+    pPending->spillCount = 0;
+    pPending->spillDataEnd = 0;
+  }
+  if (pPending->pBlocks == NULL) return;
+  size_t released = pPending->blockFirst;
+  size_t count = taosArrayGetSize(pPending->pBlocks);
+  while (released < count) {
+    SStateWinPendingBlock* pBlock = taosArrayGet(pPending->pBlocks, released);
+    if (pBlock == NULL || pBlock->ordinal >= ordinal) {
+      break;
+    }
+    pPending->cachedBytes -= blockDataGetMemorySize(pBlock->pBlock);
+    released++;
+  }
+  stateWinDiscardMemoryBlocks(pPending, released);
+}
+
+static bool stateWinPendingRowsCanCompact(const SSDataBlock* block, int32_t firstRow) {
+  for (int32_t column = 0; column < taosArrayGetSize(block->pDataBlock); ++column) {
+    const SColumnInfoData* values = taosArrayGet(block->pDataBlock, column);
+    if (!IS_VAR_DATA_TYPE(values->info.type) || values->reassigned) continue;
+    if (values->pData == NULL || values->varmeta.offset == NULL) continue;
+    int32_t previousEnd = 0;
+    for (int32_t row = firstRow; row < block->info.rows; ++row) {
+      int32_t offset = values->varmeta.offset[row];
+      if (offset < 0) continue;
+      if (offset < previousEnd || offset >= values->varmeta.length) return false;
+      int32_t bytes = calcStrBytesByType(values->info.type, values->pData + offset);
+      if (bytes <= 0 || bytes > values->varmeta.length - offset) return false;
+      previousEnd = offset + bytes;
+    }
+  }
+  return true;
+}
+
+int32_t stateWinPendingRowsReleaseBeforePos(SStateWinPendingRows* pPending, uint64_t rowPos) {
+  if (pPending == NULL || rowPos > pPending->nextRowPos) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (rowPos <= pPending->releasedRowPos) return TSDB_CODE_SUCCESS;
+  while (pPending->spillFirst < pPending->spillCount) {
+    SStateWinSpillEntry entry = {0};
+    int32_t code = stateWinSpillEntry(pPending, pPending->spillFirst, &entry);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    if (rowPos < entry.firstRowPos + entry.rows) break;
+    pPending->spillFirst++;
+  }
+  pPending->spillReleasePos = TMAX(pPending->spillReleasePos, rowPos);
+  TAOS_CHECK_RETURN(stateWinCompactSpill(pPending));
+  if (pPending->spillFirst == pPending->spillCount && pPending->pSpillData != NULL) {
+    blockDataDestroy(pPending->pSpillBlock);
+    pPending->pSpillBlock = NULL;
+    taosCloseFile(&pPending->pSpillData);
+    taosCloseFile(&pPending->pSpillIndex);
+    taosDestroySpillCryptCtx(&pPending->pSpillCrypt);
+    pPending->spillFirst = 0;
+    pPending->spillCount = 0;
+    pPending->spillDataEnd = 0;
+  }
+  if (pPending->pBlocks == NULL) {
+    pPending->releasedRowPos = rowPos;
+    return TSDB_CODE_SUCCESS;
+  }
+  size_t released = pPending->blockFirst;
+  size_t count = taosArrayGetSize(pPending->pBlocks);
+  while (released < count) {
+    SStateWinPendingBlock* pBlock = taosArrayGet(pPending->pBlocks, released);
+    if (pBlock == NULL || rowPos < pBlock->firstRowPos + pBlock->pBlock->info.rows) {
+      break;
+    }
+    pPending->cachedBytes -= blockDataGetMemorySize(pBlock->pBlock);
+    released++;
+  }
+  if (released < count) {
+    SStateWinPendingBlock* pBlock = taosArrayGet(pPending->pBlocks, released);
+    if (rowPos > pBlock->firstRowPos) {
+      uint64_t rowsToTrim = rowPos - pBlock->firstRowPos;
+      size_t beforeBytes = blockDataGetMemorySize(pBlock->pBlock);
+      int32_t code = stateWinPendingRowsCanCompact(pBlock->pBlock, (int32_t)rowsToTrim)
+          ? blockDataTrimFirstRowsCompact(pBlock->pBlock, (int32_t)rowsToTrim)
+          : blockDataTrimFirstRows(pBlock->pBlock, (int32_t)rowsToTrim);
+      if (code != TSDB_CODE_SUCCESS) {
+        return code;
+      }
+      size_t afterBytes = blockDataGetMemorySize(pBlock->pBlock);
+      pPending->cachedBytes = pPending->cachedBytes - beforeBytes + afterBytes;
+      pBlock->firstRowPos = rowPos;
+    }
+  }
+  stateWinDiscardMemoryBlocks(pPending, released);
+  pPending->releasedRowPos = rowPos;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t stateWinPendingRowsLocate(const SStateWinPendingRows* pPending, uint64_t rowPos,
+                                  SSDataBlock** ppBlock, int32_t* pRowIndex) {
+  if (pPending == NULL || ppBlock == NULL || pRowIndex == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *ppBlock = NULL;
+  *pRowIndex = -1;
+  if (rowPos >= pPending->nextRowPos) {
+    return TSDB_CODE_OUT_OF_RANGE;
+  }
+  if (pPending->spillFirst < pPending->spillCount && rowPos >= pPending->spillReleasePos) {
+    if (rowPos < pPending->spillEndRowPos) {
+      return stateWinSpillLocate((SStateWinPendingRows*)pPending, rowPos, ppBlock, pRowIndex);
+    }
+  }
+  if (pPending->pBlocks == NULL) return TSDB_CODE_OUT_OF_RANGE;
+  size_t low = pPending->blockFirst;
+  size_t high = taosArrayGetSize(pPending->pBlocks);
+  while (low < high) {
+    size_t middle = low + (high - low) / 2;
+    SStateWinPendingBlock* pBlock = taosArrayGet(pPending->pBlocks, middle);
+    if (pBlock == NULL) {
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+    if (rowPos < pBlock->firstRowPos) {
+      high = middle;
+    } else if (rowPos - pBlock->firstRowPos >= (uint64_t)pBlock->pBlock->info.rows) {
+      low = middle + 1;
+    } else {
+      *ppBlock = pBlock->pBlock;
+      *pRowIndex = (int32_t)(rowPos - pBlock->firstRowPos);
+      return TSDB_CODE_SUCCESS;
+    }
+  }
+  return TSDB_CODE_OUT_OF_RANGE;
+}
+
+int32_t stateWinPendingRowsVisit(const SStateWinPendingRows* pPending, uint64_t startPos, uint64_t endPos,
+                                 FStateWinPendingRowsVisit visit, void* pContext) {
+  if (pPending == NULL || visit == NULL || startPos > endPos || endPos > pPending->nextRowPos) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  uint64_t rowPos = startPos;
+  while (rowPos < endPos) {
+    SSDataBlock* pBlock = NULL;
+    int32_t rowIndex = -1;
+    int32_t code = stateWinPendingRowsLocate(pPending, rowPos, &pBlock, &rowIndex);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+    int32_t numRows = (int32_t)TMIN((uint64_t)(pBlock->info.rows - rowIndex), endPos - rowPos);
+    code = visit(pContext, pBlock, rowIndex, numRows);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+    rowPos += numRows;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+void stateWinPendingRowsClear(SStateWinPendingRows* pPending) {
+  if (pPending == NULL) {
+    return;
+  }
+  if (pPending->pBlocks != NULL) {
+    taosArrayDestroyEx(pPending->pBlocks, destroyStateWinPendingBlock);
+    pPending->pBlocks = NULL;
+  }
+  blockDataDestroy(pPending->pSpillBlock);
+  pPending->pSpillBlock = NULL;
+  if (pPending->pSpillData != NULL) taosCloseFile(&pPending->pSpillData);
+  if (pPending->pSpillIndex != NULL) taosCloseFile(&pPending->pSpillIndex);
+  taosDestroySpillCryptCtx(&pPending->pSpillCrypt);
+  pPending->spillFirst = 0;
+  pPending->spillCount = 0;
+  pPending->spillReleasePos = 0;
+  pPending->spillDataEnd = 0;
+  pPending->nextOrdinal = 0;
+  pPending->blockFirst = 0;
+  pPending->spillEndRowPos = 0;
+  pPending->spillBlockOrdinal = UINT64_MAX;
+  pPending->nextRowPos = 0;
+  pPending->releasedRowPos = 0;
+  pPending->cachedBytes = 0;
+}
+
+static int32_t stateWinKeyRegistryMergePatterns(SStateWinKeyRegistry* pRegistry, uint64_t previousId,
+                                                uint64_t rowId, int32_t columnCount, uint64_t* pMergedId);
+
+typedef struct SStateWinCountIndex {
+  SSHashObj* pStates;  // Qualified state ID -> stable candidate ordinal.
+  void*      pData;    // Owns the allocation; pSegments is a sliding view.
+  uint32_t   capacity;
+  size_t     head;
+  uint64_t   firstOrdinal;
+  uint64_t   clock;
+  int64_t    lastTs;
+  int8_t     timeDirection;
+  bool       completeKeys;
+} SStateWinCountIndex;
+
+static void stateWinCountEvidence(const SStateWinTrueForMachine* pMachine, SStateWinTrueForSegment* pSegment) {
+  if (pMachine->pCountIndex != NULL && pSegment->qualified && pSegment->endEvidence.count > 0) {
+    pSegment->endEvidence.count = (int64_t)(pMachine->pCountIndex->clock - pSegment->endCountBase);
+  }
+}
+
+void stateWinTrueForMaterialize(SStateWinTrueForMachine* pMachine) {
+  if (pMachine == NULL || pMachine->pCountIndex == NULL) return;
+  SStateWinCountIndex* pIndex = pMachine->pCountIndex;
+  SArray* pSegments = pMachine->pSegments;
+  for (size_t i = 0; i < pSegments->size; ++i) {
+    stateWinCountEvidence(pMachine, taosArrayGet(pSegments, i));
+  }
+  if (pIndex->head > 0) {
+    memmove(pIndex->pData, pSegments->pData, pSegments->size * pSegments->elemSize);
+  }
+  pSegments->pData = pIndex->pData;
+  pSegments->capacity = pIndex->capacity;
+  tSimpleHashCleanup(pIndex->pStates);
+  taosMemoryFree(pIndex);
+  pMachine->pCountIndex = NULL;
+}
+
+static bool stateWinAdvanceTimeOrder(int64_t ts, int64_t* previous, int8_t* direction) {
+  int8_t nextDirection = (ts > *previous) - (ts < *previous);
+  if (*direction != 0 && nextDirection != 0 && nextDirection != *direction) return false;
+  if (nextDirection != 0) *direction = nextDirection;
+  *previous = ts;
+  return true;
+}
+
+static int32_t stateWinCountIndexInit(SStateWinTrueForMachine* pMachine, const STrueForInfo* pEnd, int64_t ts) {
+  if (pMachine->pCountIndex != NULL || pMachine->disableIndex || pEnd == NULL) return TSDB_CODE_SUCCESS;
+  size_t count = taosArrayGetSize(pMachine->pSegments);
+  int64_t previousEvidence = INT64_MAX;
+  int64_t previousTs = 0;
+  int8_t direction = 0;
+  bool hasTime = false;
+  for (size_t i = 0; i < count; ++i) {
+    const SStateWinTrueForSegment* pSegment = taosArrayGet(pMachine->pSegments, i);
+    if (pSegment->endConfirmed || pSegment->deferredCompatible || pSegment->endResetLastPos != UINT64_MAX) {
+      return TSDB_CODE_SUCCESS;
+    }
+    if (pSegment->qualified) {
+      // A prior partial/NULL row can reset an older departure independently.
+      // Let the eager path start those baselines before indexing again.
+      if (i + 1 < count && pSegment->endEvidence.count == 0) return TSDB_CODE_SUCCESS;
+      if (pSegment->endEvidence.count > previousEvidence) return TSDB_CODE_SUCCESS;
+      previousEvidence = pSegment->endEvidence.count;
+      if (pEnd->trueForType != TRUE_FOR_COUNT_ONLY && pSegment->endEvidence.count > 0) {
+        if (hasTime && !stateWinAdvanceTimeOrder(pSegment->endEvidence.firstTs, &previousTs, &direction))
+          return TSDB_CODE_SUCCESS;
+        previousTs = pSegment->endEvidence.firstTs;
+        hasTime = true;
+      }
+    }
+  }
+  if (hasTime && !stateWinAdvanceTimeOrder(ts, &previousTs, &direction)) return TSDB_CODE_SUCCESS;
+  SStateWinCountIndex* pIndex = taosMemoryCalloc(1, sizeof(*pIndex));
+  if (pIndex == NULL) return terrno;
+  pIndex->pStates = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_UBIGINT));
+  if (pIndex->pStates == NULL) {
+    taosMemoryFree(pIndex);
+    return terrno;
+  }
+  pIndex->clock = INT64_MAX;
+  pIndex->lastTs = ts;
+  pIndex->timeDirection = direction;
+  for (size_t i = 0; i < count; ++i) {
+    SStateWinTrueForSegment* pSegment = taosArrayGet(pMachine->pSegments, i);
+    if (!pSegment->qualified) continue;
+    // EXTEND/partial-key completion can leave several qualified candidates
+    // with the same exact key. Their earliest-match rule needs the eager path.
+    if (tSimpleHashGet(pIndex->pStates, &pSegment->stateId, sizeof(pSegment->stateId)) != NULL) {
+      tSimpleHashCleanup(pIndex->pStates);
+      taosMemoryFree(pIndex);
+      return TSDB_CODE_SUCCESS;
+    }
+    uint64_t ordinal = i;
+    int32_t code = tSimpleHashPut(pIndex->pStates, &pSegment->stateId, sizeof(pSegment->stateId),
+                                   &ordinal, sizeof(ordinal));
+    if (code != TSDB_CODE_SUCCESS) {
+      tSimpleHashCleanup(pIndex->pStates);
+      taosMemoryFree(pIndex);
+      return code;
+    }
+    pSegment->endCountBase = pIndex->clock - pSegment->endEvidence.count;
+  }
+  pIndex->pData = pMachine->pSegments->pData;
+  pIndex->capacity = pMachine->pSegments->capacity;
+  pMachine->pCountIndex = pIndex;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t stateWinCountAppend(SStateWinTrueForMachine* pMachine, const SStateWinTrueForSegment* pSegment) {
+  SArray* pSegments = pMachine->pSegments;
+  SStateWinCountIndex* pIndex = pMachine->pCountIndex;
+  // Compact only after consuming at least as many slots as remain. Otherwise
+  // grow the owning allocation, avoiding a full tail move on every close.
+  if (pIndex->head > 0 && pIndex->head >= pSegments->size) {
+    memmove(pIndex->pData, pSegments->pData, pSegments->size * pSegments->elemSize);
+    pIndex->head = 0;
+    pSegments->pData = pIndex->pData;
+    pSegments->capacity = pIndex->capacity;
+  }
+  if (pSegments->size == pSegments->capacity) {
+    SArray owner = {.size = pIndex->head + pSegments->size, .capacity = pIndex->capacity,
+                    .elemSize = pSegments->elemSize, .pData = pIndex->pData};
+    int32_t code = taosArrayEnsureCap(&owner, owner.size + 1);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    pIndex->pData = owner.pData;
+    pIndex->capacity = owner.capacity;
+    pSegments->pData = (char*)owner.pData + pIndex->head * owner.elemSize;
+    pSegments->capacity = owner.capacity - pIndex->head;
+  }
+  return taosArrayPush(pSegments, pSegment) != NULL ? TSDB_CODE_SUCCESS : terrno;
+}
+
+static int32_t stateWinCountRemoveId(SStateWinCountIndex* pIndex, const SStateWinTrueForSegment* pSegment) {
+  if (!pSegment->qualified) return TSDB_CODE_SUCCESS;
+  return tSimpleHashRemove(pIndex->pStates, &pSegment->stateId, sizeof(pSegment->stateId));
+}
+
+static int32_t stateWinCountObserve(SStateWinTrueForMachine* pMachine, const STrueForInfo* pStart,
+                                    const STrueForInfo* pEnd, uint64_t stateId, uint64_t rowPos,
+                                    int64_t ts, SArray* pSettled) {
+  SStateWinCountIndex* pIndex = pMachine->pCountIndex;
+  SArray* pSegments = pMachine->pSegments;
+  size_t count = pSegments->size;
+  size_t current = count;
+  uint64_t* pOrdinal = tSimpleHashGet(pIndex->pStates, &stateId, sizeof(stateId));
+  if (pOrdinal != NULL) {
+    current = *pOrdinal - pIndex->firstOrdinal;
+    for (size_t i = current + 1; i < count; ++i) {
+      int32_t code = stateWinCountRemoveId(pIndex, taosArrayGet(pSegments, i));
+      if (code != TSDB_CODE_SUCCESS) return code;
+    }
+    pSegments->size = current + 1;
+    SStateWinTrueForSegment* pSegment = taosArrayGet(pSegments, current);
+    pSegment->lastPos = rowPos;
+    resetTrueForEvidence(&pSegment->endEvidence);
+    pSegment->firstLeavePos = UINT64_MAX;
+  } else if (count > 0) {
+    SStateWinTrueForSegment* pTail = taosArrayGetLast(pSegments);
+    if (pTail->stateId == stateId) {
+      current = count - 1;
+      pTail->lastPos = rowPos;
+      pTail->qualified = advanceTrueForEvidence(pStart, &pTail->startEvidence, ts, true);
+      if (pTail->qualified) {
+        uint64_t ordinal = pIndex->firstOrdinal + current;
+        int32_t code = tSimpleHashPut(pIndex->pStates, &stateId, sizeof(stateId), &ordinal, sizeof(ordinal));
+        if (code != TSDB_CODE_SUCCESS) return code;
+      }
+    }
+  }
+  // Older candidates already have a departure baseline; only the previous
+  // tail can acquire its first departure on this row.
+  if (current > 0) {
+    SStateWinTrueForSegment* pPrevious = taosArrayGet(pSegments, current - 1);
+    if (pPrevious->qualified && pPrevious->endEvidence.count == 0) {
+      pPrevious->firstLeavePos = rowPos;
+      pPrevious->endEvidence = (STrueForEvidence){.firstTs = ts, .count = 1};
+      pPrevious->endCountBase = pIndex->clock;
+    }
+  }
+  ++pIndex->clock;
+  if (current == count) {
+    SStateWinTrueForSegment segment = {.stateId = stateId, .startPos = rowPos, .lastPos = rowPos,
+                                      .firstLeavePos = UINT64_MAX, .endResetLastPos = UINT64_MAX};
+    segment.qualified = advanceTrueForEvidence(pStart, &segment.startEvidence, ts, true);
+    int32_t code = stateWinCountAppend(pMachine, &segment);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    if (segment.qualified) {
+      uint64_t ordinal = pIndex->firstOrdinal + current;
+      code = tSimpleHashPut(pIndex->pStates, &stateId, sizeof(stateId), &ordinal, sizeof(ordinal));
+      if (code != TSDB_CODE_SUCCESS) return code;
+    }
+  }
+  while (pSegments->size > 1) {
+    SStateWinTrueForSegment segment = *(SStateWinTrueForSegment*)taosArrayGet(pSegments, 0);
+    stateWinCountEvidence(pMachine, &segment);
+    if (segment.qualified && !isTrueForSatisfied(pEnd, segment.endEvidence.firstTs, ts,
+                                                 segment.endEvidence.count)) break;
+    segment.endConfirmed = segment.qualified;
+    if (taosArrayGetSize(pSettled) >= INT32_MAX) return TSDB_CODE_OUT_OF_RANGE;
+    if (taosArrayPush(pSettled, &segment) == NULL) return terrno;
+    int32_t code = stateWinCountRemoveId(pIndex, &segment);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    ++pIndex->head;
+    ++pIndex->firstOrdinal;
+    pSegments->pData = (char*)pSegments->pData + pSegments->elemSize;
+    --pSegments->size;
+    --pSegments->capacity;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t requalifyStateWinTrueForSegment(SStateWinTrueForMachine* pMachine,
+                                               SStateWinTrueForSegment* pSegment,
+                                               const STrueForInfo* pStart) {
+  if (pMachine->pPendingRows == NULL || pMachine->pReplayKeys == NULL ||
+      pMachine->pReplayStateSlots == NULL) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  int32_t columnCount = taosArrayGetSize(pMachine->pReplayStateSlots);
+  if (columnCount <= 0) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  SColumnInfoData** pColumns = taosMemoryMalloc(columnCount * sizeof(*pColumns));
+  if (pColumns == NULL) return terrno;
+
+  pSegment->qualified = isTrueForSatisfied(pStart, 0, 0, 0);
+  pSegment->qualifiedAtNs = 0;
+  resetTrueForEvidence(&pSegment->startEvidence);
+  pSegment->stateId = 0;
+  int32_t code = TSDB_CODE_SUCCESS;
+  for (uint64_t pos = pSegment->startPos; pos <= pSegment->lastPos; ++pos) {
+    SSDataBlock* pBlock = NULL;
+    int32_t row = -1;
+    code = stateWinPendingRowsLocate(pMachine->pPendingRows, pos, &pBlock, &row);
+    if (code != TSDB_CODE_SUCCESS) break;
+    SColumnInfoData* pTsCol = taosArrayGet(pBlock->pDataBlock, pMachine->replayTsSlot);
+    if (pTsCol == NULL || colDataIsNull_s(pTsCol, row)) {
+      code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+      break;
+    }
+    for (int32_t col = 0; col < columnCount; ++col) {
+      int32_t* pSlot = taosArrayGet(pMachine->pReplayStateSlots, col);
+      if (pSlot == NULL) {
+        code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+        break;
+      }
+      int32_t slot = *pSlot;
+      pColumns[col] = taosArrayGet(pBlock->pDataBlock, slot);
+      if (pColumns[col] == NULL) {
+        code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+        break;
+      }
+    }
+    if (code != TSDB_CODE_SUCCESS) break;
+    uint64_t rowStateId = 0;
+    bool rowComplete = false;
+    code = stateWinKeyRegistryInternPattern(pMachine->pReplayKeys, pColumns, columnCount, row,
+                                            &rowStateId, &rowComplete);
+    if (code != TSDB_CODE_SUCCESS) break;
+    bool known = rowStateId != 0;
+    bool compatible = known;
+    if (known && pSegment->stateId != 0) {
+      code = stateWinKeyRegistryCompareRow(pMachine->pReplayKeys, pSegment->stateId, pColumns,
+                                           columnCount, row, &known, &compatible);
+      if (code != TSDB_CODE_SUCCESS) break;
+    }
+    if (known && compatible) {
+      if (pSegment->stateId == 0) {
+        pSegment->stateId = rowStateId;
+      } else {
+        code = stateWinKeyRegistryMergePatterns(pMachine->pReplayKeys, pSegment->stateId, rowStateId,
+                                                 columnCount, &pSegment->stateId);
+        if (code != TSDB_CODE_SUCCESS) break;
+      }
+    }
+    int64_t ts = *(int64_t*)colDataGetData(pTsCol, row);
+    if (!pSegment->qualified) {
+      pSegment->qualified = advanceTrueForEvidence(pStart, &pSegment->startEvidence, ts,
+                                                    rowComplete && known && compatible);
+    }
+  }
+  if (code == TSDB_CODE_SUCCESS && pSegment->stateId == 0) {
+    code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+  taosMemoryFree(pColumns);
+  return code;
+}
+
+static bool stateWinReplayColumnMatches(const SColumnInfoData* pCandidate, const SColumnInfoData* pColumn) {
+  return pCandidate == pColumn ||
+         (pCandidate != NULL && pColumn != NULL && pCandidate->pData == pColumn->pData &&
+          pCandidate->nullbitmap == pColumn->nullbitmap && pCandidate->info.type == pColumn->info.type &&
+          pCandidate->info.bytes == pColumn->info.bytes && pCandidate->info.colId == pColumn->info.colId);
+}
+
+static int32_t stateWinReplayColumnSlot(const SSDataBlock* pBlock, const SColumnInfoData* pColumn) {
+  if (pColumn == NULL) return -1;
+  for (int32_t slot = 0; slot < taosArrayGetSize(pBlock->pDataBlock); ++slot) {
+    const SColumnInfoData* pCandidate = taosArrayGet(pBlock->pDataBlock, slot);
+    if (stateWinReplayColumnMatches(pCandidate, pColumn)) {
+      return slot;
+    }
+  }
+  return -1;
+}
+
+static void stateWinTrueForRestoreReplayClocks(const SArray* pOldSegments, SArray* pReplaySegments) {
+  for (int32_t index = 0; index < taosArrayGetSize(pReplaySegments); ++index) {
+    SStateWinTrueForSegment* pReplay = taosArrayGet(pReplaySegments, index);
+    if (!pReplay->qualified || pReplay->qualifiedAtNs != 0) continue;
+    int32_t low = 0;
+    int32_t high = taosArrayGetSize(pOldSegments);
+    while (low < high) {
+      int32_t middle = low + (high - low) / 2;
+      const SStateWinTrueForSegment* pOld = taosArrayGet(pOldSegments, middle);
+      if (pOld->startPos < pReplay->startPos) low = middle + 1;
+      else high = middle;
+    }
+    if (low < taosArrayGetSize(pOldSegments)) {
+      const SStateWinTrueForSegment* pOld = taosArrayGet(pOldSegments, low);
+      if (pOld->startPos == pReplay->startPos && pOld->stateId == pReplay->stateId && pOld->qualified) {
+        pReplay->qualifiedAtNs = pOld->qualifiedAtNs;
+      }
+    }
+  }
+}
+
+static int32_t settleStateWinTrueForPrefix(SStateWinTrueForMachine* pMachine, const STrueForInfo* pStart,
+                                            const STrueForInfo* pEnd, uint64_t observedPos, SArray* pSettled) {
+  size_t segmentCount = taosArrayGetSize(pMachine->pSegments);
+  // An interrupted departure is returned to the old window only when a
+  // later uninterrupted departure confirms its final split position.
+  for (size_t index = 0; index + 1 < segmentCount; ++index) {
+    SStateWinTrueForSegment* pSegment = taosArrayGet(pMachine->pSegments, index);
+    if (!pSegment->qualified || !pSegment->endConfirmed || pSegment->endResetLastPos == UINT64_MAX) continue;
+    pSegment->lastPos = TMAX(pSegment->lastPos, pSegment->endResetLastPos);
+    if (pMachine->pPendingRows != NULL && pSegment->firstLeavePos <= observedPos) {
+      // A later return may have removed qualified successors. Rebuild only rows
+      // already observed; the pending block can also contain future rows.
+      int32_t columnCount = taosArrayGetSize(pMachine->pReplayStateSlots);
+      if (columnCount <= 0 || pMachine->pReplayKeys == NULL || index + 1 > INT32_MAX) {
+        return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+      }
+      SColumnInfoData** pColumns = taosMemoryMalloc(columnCount * sizeof(*pColumns));
+      if (pColumns == NULL) return terrno;
+      SStateWinTrueForMachine replay = {.pPendingRows = pMachine->pPendingRows,
+                                        .pReplayKeys = pMachine->pReplayKeys,
+                                        .pReplayStateSlots = pMachine->pReplayStateSlots,
+                                        .replayTsSlot = pMachine->replayTsSlot,
+                                        .extendOption = pMachine->extendOption,
+                                        .disableIndex = pMachine->disableIndex};
+      SArray* pReplaySettled = taosArrayInit(4, sizeof(SStateWinTrueForSegment));
+      int32_t code = TSDB_CODE_SUCCESS;
+      if (pReplaySettled == NULL) code = terrno;
+      for (uint64_t pos = pSegment->firstLeavePos; code == TSDB_CODE_SUCCESS && pos <= observedPos; ++pos) {
+        SSDataBlock* pBlock = NULL;
+        int32_t row = -1;
+        code = stateWinPendingRowsLocate(pMachine->pPendingRows, pos, &pBlock, &row);
+        if (code != TSDB_CODE_SUCCESS) break;
+        SColumnInfoData* pTsCol = taosArrayGet(pBlock->pDataBlock, pMachine->replayTsSlot);
+        if (pTsCol == NULL || colDataIsNull_s(pTsCol, row)) {
+          code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+          break;
+        }
+        for (int32_t col = 0; col < columnCount; ++col) {
+          int32_t* pSlot = taosArrayGet(pMachine->pReplayStateSlots, col);
+          pColumns[col] = pSlot == NULL ? NULL : taosArrayGet(pBlock->pDataBlock, *pSlot);
+          if (pColumns[col] == NULL) {
+            code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+            break;
+          }
+        }
+        if (code != TSDB_CODE_SUCCESS) break;
+        int64_t ts = *(int64_t*)colDataGetData(pTsCol, row);
+        code = stateWinTrueForObserveRow(&replay, pMachine->pReplayKeys, pStart, pEnd, pColumns,
+                                         columnCount, row, pos, ts, pReplaySettled);
+        if (pos == observedPos) break;
+      }
+      stateWinTrueForMaterialize(&replay);
+      if (code == TSDB_CODE_SUCCESS) {
+        int32_t replaySettledCount = taosArrayGetSize(pReplaySettled);
+        int32_t replayCount = taosArrayGetSize(replay.pSegments);
+        if (replaySettledCount > INT32_MAX - replayCount ||
+            index + 1 > INT32_MAX - replaySettledCount - replayCount) {
+          code = TSDB_CODE_OUT_OF_RANGE;
+        } else {
+          stateWinTrueForRestoreReplayClocks(pMachine->pSegments, pReplaySettled);
+          stateWinTrueForRestoreReplayClocks(pMachine->pSegments, replay.pSegments);
+          taosArrayRemoveBatch(pMachine->pSegments, index + 1, segmentCount - index - 1, NULL);
+          pSegment = taosArrayGet(pMachine->pSegments, index);
+          pSegment->endResetLastPos = UINT64_MAX;
+          if (replaySettledCount > 0 && taosArrayAddBatch(pMachine->pSegments, TARRAY_DATA(pReplaySettled),
+                                                          replaySettledCount) == NULL) {
+            code = terrno;
+          }
+          if (code == TSDB_CODE_SUCCESS && replayCount > 0 &&
+              taosArrayAddBatch(pMachine->pSegments, TARRAY_DATA(replay.pSegments), replayCount) == NULL) {
+            code = terrno;
+          }
+          segmentCount = taosArrayGetSize(pMachine->pSegments);
+        }
+      }
+      taosArrayDestroy(pReplaySettled);
+      taosArrayDestroy(replay.pSegments);
+      taosMemoryFree(pColumns);
+      if (code != TSDB_CODE_SUCCESS) return code;
+      index = SIZE_MAX;
+      continue;
+    }
+    size_t next = index + 1;
+    while (next < segmentCount) {
+      SStateWinTrueForSegment* pNext = taosArrayGet(pMachine->pSegments, next);
+      if (pNext->lastPos >= pSegment->firstLeavePos) break;
+      ++next;
+    }
+    taosArrayRemoveBatch(pMachine->pSegments, index + 1, next - index - 1, NULL);
+    segmentCount -= next - index - 1;
+    if (index + 1 < segmentCount) {
+      SStateWinTrueForSegment* pNext = taosArrayGet(pMachine->pSegments, index + 1);
+      uint64_t startPos = TMAX(pNext->startPos, pSegment->firstLeavePos);
+      if (startPos != pNext->startPos) {
+        pNext->startPos = startPos;
+        // Evidence-only callers supply no retained rows; block-backed query and
+        // stream callers replay the successor's actual rows after the split.
+        if (pMachine->pPendingRows != NULL) {
+          int32_t code = requalifyStateWinTrueForSegment(pMachine, pNext, pStart);
+          if (code != TSDB_CODE_SUCCESS) return code;
+        }
+      }
+    }
+  }
+  size_t settledCount = 0;
+  while (settledCount + 1 < segmentCount) {
+    SStateWinTrueForSegment* pSegment = taosArrayGet(pMachine->pSegments, settledCount);
+    if (pSegment->qualified && !pSegment->endConfirmed) {
+      break;
+    }
+    settledCount++;
+  }
+  if (settledCount > INT32_MAX || settledCount > INT32_MAX - taosArrayGetSize(pSettled)) {
+    return TSDB_CODE_OUT_OF_RANGE;
+  }
+  if (settledCount > 0 &&
+      taosArrayAddBatch(pSettled, TARRAY_DATA(pMachine->pSegments), (int32_t)settledCount) == NULL) {
+    return terrno;
+  }
+  taosArrayRemoveBatch(pMachine->pSegments, 0, settledCount, NULL);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t stateWinTrueForObserveEvidence(SStateWinTrueForMachine* pMachine, const STrueForInfo* pStart,
+                                       const STrueForInfo* pEnd, uint64_t stateId, uint64_t rowPos, int64_t ts,
+                                       bool hasState, bool hasStartEvidence, bool hasEndEvidence, SArray* pSettled) {
+  if (pMachine == NULL || pSettled == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (pMachine->pSegments == NULL) {
+    pMachine->pSegments = taosArrayInit(4, sizeof(SStateWinTrueForSegment));
+    if (pMachine->pSegments == NULL) {
+      return terrno;
+    }
+  }
+
+  if (hasState && hasStartEvidence && hasEndEvidence && pEnd != NULL && !pMachine->disableIndex &&
+      (pMachine->pCountIndex != NULL || taosArrayGetSize(pMachine->pSegments) > 1)) {
+    int32_t code = stateWinCountIndexInit(pMachine, pEnd, ts);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    if (pMachine->pCountIndex != NULL &&
+        (pEnd->trueForType == TRUE_FOR_COUNT_ONLY ||
+         stateWinAdvanceTimeOrder(ts, &pMachine->pCountIndex->lastTs, &pMachine->pCountIndex->timeDirection))) {
+      return stateWinCountObserve(pMachine, pStart, pEnd, stateId, rowPos, ts, pSettled);
+    }
+  }
+  stateWinTrueForMaterialize(pMachine);
+
+  size_t segmentCount = taosArrayGetSize(pMachine->pSegments);
+  if (!hasState) {
+    for (size_t index = 0; index < segmentCount; ++index) {
+      SStateWinTrueForSegment* pSegment = taosArrayGet(pMachine->pSegments, index);
+      if (!pSegment->qualified) {
+        resetTrueForEvidence(&pSegment->startEvidence);
+      }
+      if (!pSegment->endConfirmed) {
+        if (pSegment->qualified && index + 1 < segmentCount) {
+          const SStateWinTrueForSegment* pTail = taosArrayGet(pMachine->pSegments, segmentCount - 1);
+          pSegment->endResetLastPos = pTail->lastPos;
+        }
+        resetTrueForEvidence(&pSegment->endEvidence);
+        pSegment->firstLeavePos = UINT64_MAX;
+      }
+    }
+    return TSDB_CODE_SUCCESS;
+  }
+
+  size_t currentIndex = segmentCount;
+  for (size_t index = 0; index < segmentCount; ++index) {
+    SStateWinTrueForSegment* pSegment = taosArrayGet(pMachine->pSegments, index);
+    if (pSegment->qualified && !pSegment->endConfirmed && pSegment->stateId == stateId) {
+      currentIndex = index;
+      break;
+    }
+  }
+  if (currentIndex < segmentCount) {
+    taosArrayRemoveBatch(pMachine->pSegments, currentIndex + 1, segmentCount - currentIndex - 1, NULL);
+    SStateWinTrueForSegment* pSegment = taosArrayGet(pMachine->pSegments, currentIndex);
+    pSegment->lastPos = rowPos;
+    resetTrueForEvidence(&pSegment->endEvidence);
+    pSegment->firstLeavePos = UINT64_MAX;
+    pSegment->endResetLastPos = UINT64_MAX;
+  } else if (segmentCount > 0) {
+    SStateWinTrueForSegment* pTail = taosArrayGet(pMachine->pSegments, segmentCount - 1);
+    if (!pTail->endConfirmed && pTail->stateId == stateId) {
+      currentIndex = segmentCount - 1;
+      pTail->lastPos = rowPos;
+      if (!pTail->qualified) {
+        pTail->qualified = advanceTrueForEvidence(pStart, &pTail->startEvidence, ts, hasStartEvidence);
+      }
+    }
+  }
+  if (currentIndex == segmentCount) {
+    SStateWinTrueForSegment segment = {.stateId = stateId, .startPos = rowPos, .lastPos = rowPos,
+                                      .firstLeavePos = UINT64_MAX, .endResetLastPos = UINT64_MAX};
+    segment.qualified = hasStartEvidence ? advanceTrueForEvidence(pStart, &segment.startEvidence, ts, true)
+                                         : isTrueForSatisfied(pStart, 0, 0, 0);
+    if (taosArrayPush(pMachine->pSegments, &segment) == NULL) {
+      return terrno;
+    }
+    currentIndex = segmentCount;
+  }
+
+  for (size_t index = 0; index < currentIndex; ++index) {
+    SStateWinTrueForSegment* pSegment = taosArrayGet(pMachine->pSegments, index);
+    if (!pSegment->qualified || pSegment->endConfirmed) {
+      continue;
+    }
+    if (hasEndEvidence && pSegment->endEvidence.count == 0) {
+      pSegment->firstLeavePos = rowPos;
+    }
+    pSegment->endConfirmed = advanceTrueForEvidence(pEnd, &pSegment->endEvidence, ts, hasEndEvidence);
+  }
+
+  return settleStateWinTrueForPrefix(pMachine, pStart, pEnd, rowPos, pSettled);
+}
+
+int32_t stateWinTrueForObserve(SStateWinTrueForMachine* pMachine, const STrueForInfo* pStart,
+                              const STrueForInfo* pEnd, uint64_t stateId, uint64_t rowPos, int64_t ts,
+                              bool hasStateEvidence, SArray* pSettled) {
+  return stateWinTrueForObserveEvidence(pMachine, pStart, pEnd, stateId, rowPos, ts, hasStateEvidence,
+                                        hasStateEvidence, hasStateEvidence, pSettled);
+}
+
+void stateWinTrueForClear(SStateWinTrueForMachine* pMachine) {
+  if (pMachine != NULL) {
+    stateWinTrueForMaterialize(pMachine);
+    taosArrayDestroy(pMachine->pSegments);
+    pMachine->pSegments = NULL;
+    taosArrayDestroy(pMachine->pReplayStateSlots);
+    pMachine->pReplayStateSlots = NULL;
+    pMachine->pPendingRows = NULL;
+    pMachine->pReplayKeys = NULL;
+  }
+}
+
+int32_t stateWinTrueForResolveDeferred(SStateWinTrueForMachine* pMachine,
+                                      SStateWinKeyRegistry* pRegistry, const STrueForInfo* pStart,
+                                      int32_t columnCount) {
+  stateWinTrueForMaterialize(pMachine);
+  size_t count = taosArrayGetSize(pMachine->pSegments);
+  if (count < 2) return TSDB_CODE_SUCCESS;
+  // Resolve from the oldest pending boundary: a later candidate can hide a
+  // compatible prefix that still belongs to the first visible window.
+  for (size_t index = 1; index < count; ++index) {
+    SStateWinTrueForSegment* pTail = taosArrayGet(pMachine->pSegments, index);
+    if (pTail->deferredCompatibleStateId == 0) continue;
+    SStateWinTrueForSegment* pPrev = taosArrayGet(pMachine->pSegments, index - 1);
+    int32_t code = stateWinKeyRegistryMergePatterns(pRegistry, pPrev->stateId, pTail->deferredCompatibleStateId,
+                                                     columnCount, &pPrev->stateId);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    pPrev->lastPos = pTail->deferredCompatibleLastPos;
+    resetTrueForEvidence(&pPrev->endEvidence);
+    pPrev->firstLeavePos = UINT64_MAX;
+    if (pTail->deferredCompatibleLastPos == pTail->lastPos) {
+      taosArrayRemoveBatch(pMachine->pSegments, index, 1, NULL);
+      --count;
+      --index;
+    } else {
+      pTail->startPos = pTail->deferredCompatibleLastPos + 1;
+      pTail->deferredCompatible = false;
+      pTail->deferredCompatibleStateId = 0;
+      if (pMachine->pPendingRows != NULL) {
+        code = requalifyStateWinTrueForSegment(pMachine, pTail, pStart);
+        if (code != TSDB_CODE_SUCCESS) return code;
+      }
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+bool stateWinTrueForVisiblePrefix(const SStateWinTrueForMachine* pMachine,
+                                  SStateWinTrueForSegment* pSegment, uint64_t* pEndPos) {
+  if (pMachine == NULL || pSegment == NULL || pEndPos == NULL) {
+    return false;
+  }
+  size_t count = taosArrayGetSize(pMachine->pSegments);
+  for (size_t index = 0; index < count; ++index) {
+    SStateWinTrueForSegment* pCurrent = taosArrayGet(pMachine->pSegments, index);
+    if (pCurrent->qualified) {
+      if (pCurrent->lastPos == UINT64_MAX || pCurrent->lastPos < pCurrent->startPos) {
+        return false;
+      }
+      *pSegment = *pCurrent;
+      stateWinCountEvidence(pMachine, pSegment);
+      *pEndPos = pCurrent->lastPos + 1;
+      return true;
+    }
+  }
+  return false;
+}
+
+typedef struct SStateWinStoredKey {
+  char*  pData;
+  size_t len;
+  uint64_t compactId;
+  uint64_t largeNextId;
+} SStateWinStoredKey;
+
+static void destroyStateWinStoredKey(void* param) {
+  SStateWinStoredKey* pKey = param;
+  taosMemoryFree(pKey->pData);
+}
+
+int32_t stateWinKeyRegistryIntern(SStateWinKeyRegistry* pRegistry, const void* pKey, size_t keyLen,
+                                  uint64_t* pStateId) {
+  if (pRegistry == NULL || pKey == NULL || keyLen == 0 || pStateId == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  bool useHash = keyLen < (1U << 20);
+  uint64_t largeDigest = 0;
+  uint64_t largeHeadId = 0;
+  if (useHash) {
+    if (pRegistry->pIds == NULL) {
+      pRegistry->pIds = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY));
+      if (pRegistry->pIds == NULL) {
+        return terrno;
+      }
+    }
+    uint64_t* pExisting = tSimpleHashGet(pRegistry->pIds, pKey, keyLen);
+    if (pExisting != NULL) {
+      *pStateId = *pExisting;
+      return TSDB_CODE_SUCCESS;
+    }
+  } else {
+    const uint8_t* bytes = pKey;
+    largeDigest = UINT64_C(14695981039346656037);
+    for (size_t index = 0; index < keyLen; ++index) {
+      largeDigest = (largeDigest ^ bytes[index]) * UINT64_C(1099511628211);
+    }
+    if (pRegistry->pLargeIds == NULL) {
+      pRegistry->pLargeIds = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_UBIGINT));
+      if (pRegistry->pLargeIds == NULL) return terrno;
+    }
+    uint64_t* pHeadId = tSimpleHashGet(pRegistry->pLargeIds, &largeDigest, sizeof(largeDigest));
+    largeHeadId = pHeadId == NULL ? 0 : *pHeadId;
+    for (uint64_t stateId = largeHeadId; stateId != 0;) {
+      SStateWinStoredKey* pExisting = taosArrayGet(pRegistry->pKeys, stateId - 1);
+      if (pExisting->len == keyLen && memcmp(pExisting->pData, pKey, keyLen) == 0) {
+        *pStateId = stateId;
+        return TSDB_CODE_SUCCESS;
+      }
+      stateId = pExisting->largeNextId;
+    }
+  }
+  if (pRegistry->nextId == UINT64_MAX) {
+    return TSDB_CODE_OUT_OF_RANGE;
+  }
+  if (pRegistry->pKeys == NULL) {
+    pRegistry->pKeys = taosArrayInit(8, sizeof(SStateWinStoredKey));
+    if (pRegistry->pKeys == NULL) {
+      return terrno;
+    }
+  }
+  SStateWinStoredKey storedKey = {.pData = taosMemoryMalloc(keyLen), .len = keyLen,
+                                 .largeNextId = largeHeadId};
+  if (storedKey.pData == NULL) {
+    return terrno;
+  }
+  memcpy(storedKey.pData, pKey, keyLen);
+  if (taosArrayPush(pRegistry->pKeys, &storedKey) == NULL) {
+    taosMemoryFree(storedKey.pData);
+    return terrno;
+  }
+  uint64_t stateId = pRegistry->nextId + 1;
+  int32_t code = useHash ? tSimpleHashPut(pRegistry->pIds, pKey, keyLen, &stateId, sizeof(stateId))
+                         : tSimpleHashPut(pRegistry->pLargeIds, &largeDigest, sizeof(largeDigest), &stateId,
+                                          sizeof(stateId));
+  if (code != TSDB_CODE_SUCCESS) {
+    taosArrayRemove(pRegistry->pKeys, taosArrayGetSize(pRegistry->pKeys) - 1);
+    taosMemoryFree(storedKey.pData);
+    return code;
+  }
+  pRegistry->nextId = stateId;
+  pRegistry->keyBytes += keyLen;
+  *pStateId = stateId;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t stateWinKeyRegistryInternRow(SStateWinKeyRegistry* pRegistry, SColumnInfoData* const* pColumns,
+                                             int32_t columnCount, int32_t rowIndex, uint64_t* pStateId,
+                                             bool* pComplete, bool allowPartial) {
+  if (pRegistry == NULL || pColumns == NULL || columnCount <= 0 || rowIndex < 0 || pStateId == NULL ||
+      pComplete == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *pComplete = false;
+  *pStateId = 0;
+  size_t keyLen = 0;
+  bool anyKnown = false;
+  bool allKnown = true;
+  for (int32_t index = 0; index < columnCount; ++index) {
+    SColumnInfoData* pColumn = pColumns[index];
+    if (pColumn == NULL) {
+      return TSDB_CODE_INVALID_PARA;
+    }
+    if (colDataIsNull_s(pColumn, rowIndex)) {
+      allKnown = false;
+      if (!allowPartial) {
+        return TSDB_CODE_SUCCESS;
+      }
+      if (keyLen > SIZE_MAX - sizeof(uint32_t)) {
+        return TSDB_CODE_OUT_OF_RANGE;
+      }
+      keyLen += sizeof(uint32_t);
+      continue;
+    }
+    anyKnown = true;
+    char* pValue = colDataGetData(pColumn, rowIndex);
+    if (pValue == NULL) {
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+    int32_t valueLen = IS_VAR_DATA_TYPE(pColumn->info.type) ? calcStrBytesByType(pColumn->info.type, pValue)
+                                                        : pColumn->info.bytes;
+    if (valueLen < 0 || keyLen > SIZE_MAX - sizeof(uint32_t) ||
+        (size_t)valueLen > SIZE_MAX - keyLen - sizeof(uint32_t)) {
+      return TSDB_CODE_OUT_OF_RANGE;
+    }
+    keyLen += sizeof(uint32_t) + (size_t)valueLen;
+  }
+  if (!anyKnown) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  char stackKey[128];
+  char* pKey = keyLen <= sizeof(stackKey) ? stackKey : taosMemoryMalloc(keyLen);
+  if (pKey == NULL) {
+    return terrno;
+  }
+  size_t offset = 0;
+  for (int32_t index = 0; index < columnCount; ++index) {
+    SColumnInfoData* pColumn = pColumns[index];
+    if (colDataIsNull_s(pColumn, rowIndex)) {
+      uint32_t missing = UINT32_MAX;
+      memcpy(pKey + offset, &missing, sizeof(missing));
+      offset += sizeof(missing);
+      continue;
+    }
+    char* pValue = colDataGetData(pColumn, rowIndex);
+    uint32_t valueLen = IS_VAR_DATA_TYPE(pColumn->info.type) ? (uint32_t)calcStrBytesByType(pColumn->info.type, pValue)
+                                                           : (uint32_t)pColumn->info.bytes;
+    memcpy(pKey + offset, &valueLen, sizeof(valueLen));
+    offset += sizeof(valueLen);
+    memcpy(pKey + offset, pValue, valueLen);
+    offset += valueLen;
+  }
+  int32_t code = stateWinKeyRegistryIntern(pRegistry, pKey, keyLen, pStateId);
+  if (pKey != stackKey) taosMemoryFree(pKey);
+  if (code == TSDB_CODE_SUCCESS) {
+    *pComplete = allKnown;
+  }
+  return code;
+}
+
+int32_t stateWinKeyRegistryInternColumns(SStateWinKeyRegistry* pRegistry, SColumnInfoData* const* pColumns,
+                                         int32_t columnCount, int32_t rowIndex, uint64_t* pStateId,
+                                         bool* pComplete) {
+  return stateWinKeyRegistryInternRow(pRegistry, pColumns, columnCount, rowIndex, pStateId, pComplete, false);
+}
+
+int32_t stateWinKeyRegistryInternPattern(SStateWinKeyRegistry* pRegistry, SColumnInfoData* const* pColumns,
+                                         int32_t columnCount, int32_t rowIndex, uint64_t* pStateId,
+                                         bool* pComplete) {
+  return stateWinKeyRegistryInternRow(pRegistry, pColumns, columnCount, rowIndex, pStateId, pComplete, true);
+}
+
+int32_t stateWinKeyRegistryCompareRow(const SStateWinKeyRegistry* pRegistry, uint64_t stateId,
+                                      SColumnInfoData* const* pColumns, int32_t columnCount, int32_t rowIndex,
+                                      bool* pHasKnownColumn, bool* pCompatible) {
+  if (pRegistry == NULL || pRegistry->pKeys == NULL || stateId == 0 || stateId > taosArrayGetSize(pRegistry->pKeys) ||
+      pColumns == NULL || columnCount <= 0 || rowIndex < 0 || pHasKnownColumn == NULL || pCompatible == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *pHasKnownColumn = false;
+  *pCompatible = true;
+  SStateWinStoredKey* pKey = taosArrayGet(pRegistry->pKeys, stateId - 1);
+  size_t offset = 0;
+  for (int32_t index = 0; index < columnCount; ++index) {
+    if (pColumns[index] == NULL || offset > pKey->len || pKey->len - offset < sizeof(uint32_t)) {
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+    uint32_t savedLen = 0;
+    memcpy(&savedLen, pKey->pData + offset, sizeof(savedLen));
+    offset += sizeof(savedLen);
+    bool rowKnown = !colDataIsNull_s(pColumns[index], rowIndex);
+    *pHasKnownColumn |= rowKnown;
+    if (savedLen == UINT32_MAX) {
+      continue;
+    }
+    if (savedLen > pKey->len - offset) {
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+    if (rowKnown) {
+      char* pValue = colDataGetData(pColumns[index], rowIndex);
+      if (pValue == NULL) {
+        return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+      }
+      int32_t valueLen = IS_VAR_DATA_TYPE(pColumns[index]->info.type)
+                             ? calcStrBytesByType(pColumns[index]->info.type, pValue)
+                             : pColumns[index]->info.bytes;
+      if (valueLen < 0) {
+        return TSDB_CODE_OUT_OF_RANGE;
+      }
+      if ((uint32_t)valueLen != savedLen || memcmp(pValue, pKey->pData + offset, savedLen) != 0) {
+        *pCompatible = false;
+      }
+    }
+    offset += savedLen;
+  }
+  return offset == pKey->len ? TSDB_CODE_SUCCESS : TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+}
+
+static bool stateWinStoredValueValid(int8_t type, const char* data, uint32_t length) {
+  if (IS_STR_DATA_BLOB(type)) {
+    return length >= BLOBSTR_HEADER_SIZE &&
+           (uint64_t)BLOBSTR_HEADER_SIZE + blobDataLen(data) == length;
+  }
+  if (type == TSDB_DATA_TYPE_JSON) {
+    if (length < CHAR_BYTES) return false;
+    if (*data == TSDB_DATA_TYPE_NCHAR) {
+      if (length < CHAR_BYTES + VARSTR_HEADER_SIZE) return false;
+      VarDataLenT valueLen = 0;
+      memcpy(&valueLen, data + CHAR_BYTES, sizeof(valueLen));
+      return (uint64_t)CHAR_BYTES + VARSTR_HEADER_SIZE + valueLen == length;
+    }
+    if (*data == TSDB_DATA_TYPE_NULL) return length == CHAR_BYTES;
+    if (*data == TSDB_DATA_TYPE_DOUBLE) return length == CHAR_BYTES + DOUBLE_BYTES;
+    if (*data == TSDB_DATA_TYPE_BOOL) return length == CHAR_BYTES + CHAR_BYTES;
+    return length >= sizeof(STag) && length <= INT32_MAX && tTagIsJson(data) &&
+           ((const STag*)data)->len == length && tTagValidateJson((const STag*)data, (int32_t)length);
+  }
+  return length >= VARSTR_HEADER_SIZE && (uint64_t)VARSTR_HEADER_SIZE + varDataLen(data) == length;
+}
+
+int32_t stateWinKeyRegistryRestoreRow(const SStateWinKeyRegistry* pRegistry, uint64_t stateId,
+                                      SColumnInfoData* const* pColumns, int32_t columnCount, int32_t rowIndex) {
+  if (pRegistry == NULL || stateId == 0 || stateId > taosArrayGetSize(pRegistry->pKeys) ||
+      pColumns == NULL || columnCount <= 0 || rowIndex < 0) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  const SStateWinStoredKey* pKey = taosArrayGet(pRegistry->pKeys, stateId - 1);
+  size_t offset = 0;
+  for (int32_t index = 0; index < columnCount; ++index) {
+    if (pColumns[index] == NULL || offset > pKey->len || pKey->len - offset < sizeof(uint32_t)) {
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+    uint32_t length = 0;
+    memcpy(&length, pKey->pData + offset, sizeof(length));
+    offset += sizeof(length);
+    if (length != UINT32_MAX && length > pKey->len - offset) {
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+    if (length != UINT32_MAX && !IS_VAR_DATA_TYPE(pColumns[index]->info.type) &&
+        length != pColumns[index]->info.bytes) {
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+    uint64_t alignedValue[32];
+    char* pValue = length == UINT32_MAX ? NULL : pKey->pData + offset;
+    bool heapValue = false;
+    if (pValue != NULL && IS_VAR_DATA_TYPE(pColumns[index]->info.type)) {
+      if (length > sizeof(alignedValue)) {
+        pValue = taosMemoryMalloc(length);
+        if (pValue == NULL) return terrno;
+        heapValue = true;
+      } else {
+        pValue = (char*)alignedValue;
+      }
+      memcpy(pValue, pKey->pData + offset, length);
+      if (!stateWinStoredValueValid(pColumns[index]->info.type, pValue, length)) {
+        if (heapValue) taosMemoryFree(pValue);
+        return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+      }
+    }
+    int32_t code = colDataSetVal(pColumns[index], rowIndex, pValue, length == UINT32_MAX);
+    if (heapValue) taosMemoryFree(pValue);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    if (length != UINT32_MAX) offset += length;
+  }
+  return offset == pKey->len ? TSDB_CODE_SUCCESS : TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+}
+
+int32_t stateWinKeyRegistryClassifyRow(SStateWinKeyRegistry* pRegistry, uint64_t previousStateId,
+                                       SColumnInfoData* const* pColumns, int32_t columnCount, int32_t rowIndex,
+                                       uint64_t* pStateId, bool* pComplete, bool* pHasKnownColumn,
+                                       bool* pPreviousCompatible) {
+  if (pRegistry == NULL || pColumns == NULL || columnCount <= 0 || rowIndex < 0 || pStateId == NULL ||
+      pComplete == NULL || pHasKnownColumn == NULL || pPreviousCompatible == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *pHasKnownColumn = false;
+  *pPreviousCompatible = false;
+  for (int32_t index = 0; index < columnCount; ++index) {
+    if (pColumns[index] == NULL) {
+      return TSDB_CODE_INVALID_PARA;
+    }
+    *pHasKnownColumn |= !colDataIsNull_s(pColumns[index], rowIndex);
+  }
+  int32_t code = stateWinKeyRegistryInternColumns(pRegistry, pColumns, columnCount, rowIndex, pStateId, pComplete);
+  if (code != TSDB_CODE_SUCCESS || previousStateId == 0 || !*pHasKnownColumn) {
+    return code;
+  }
+  bool ignoredKnown = false;
+  return stateWinKeyRegistryCompareRow(pRegistry, previousStateId, pColumns, columnCount, rowIndex,
+                                       &ignoredKnown, pPreviousCompatible);
+}
+
+int32_t stateWinTrueForObservePartialEnd(SStateWinTrueForMachine* pMachine, const STrueForInfo* pEnd,
+                                         const SStateWinKeyRegistry* pRegistry,
+                                         SColumnInfoData* const* pColumns, int32_t columnCount,
+                                         int32_t rowIndex, uint64_t rowPos, int64_t ts) {
+  if (pMachine == NULL || pRegistry == NULL || pColumns == NULL || columnCount <= 0 || rowIndex < 0) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  stateWinTrueForMaterialize(pMachine);
+  size_t count = taosArrayGetSize(pMachine->pSegments);
+  for (size_t index = 0; index < count; ++index) {
+    SStateWinTrueForSegment* pSegment = taosArrayGet(pMachine->pSegments, index);
+    if (pSegment == NULL || pSegment->endConfirmed) {
+      continue;
+    }
+    bool hasKnownColumn = false;
+    bool compatible = false;
+    int32_t code = stateWinKeyRegistryCompareRow(pRegistry, pSegment->stateId, pColumns, columnCount, rowIndex,
+                                                  &hasKnownColumn, &compatible);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+    if (!pSegment->qualified) {
+      resetTrueForEvidence(&pSegment->startEvidence);
+    }
+    if (!hasKnownColumn || compatible) {
+      if (pSegment->qualified && index + 1 < count && pSegment->endEvidence.count > 0) {
+        const SStateWinTrueForSegment* pTail = taosArrayGet(pMachine->pSegments, count - 1);
+        pSegment->endResetLastPos = pTail->lastPos;
+      }
+      resetTrueForEvidence(&pSegment->endEvidence);
+      pSegment->firstLeavePos = UINT64_MAX;
+    } else if (pSegment->qualified) {
+      if (pSegment->endEvidence.count == 0) {
+        pSegment->firstLeavePos = rowPos;
+      }
+      pSegment->endConfirmed = advanceTrueForEvidence(pEnd, &pSegment->endEvidence, ts, true);
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+// Accumulate defined columns without changing source rows or creating START evidence.
+static int32_t stateWinKeyRegistryMergePatterns(SStateWinKeyRegistry* pRegistry, uint64_t previousId,
+                                                uint64_t rowId, int32_t columnCount, uint64_t* pMergedId) {
+  if (previousId == rowId) {
+    *pMergedId = previousId;
+    return TSDB_CODE_SUCCESS;
+  }
+  const SStateWinStoredKey* keys[] = {taosArrayGet(pRegistry->pKeys, previousId - 1),
+                                     taosArrayGet(pRegistry->pKeys, rowId - 1)};
+  if (keys[0] == NULL || keys[1] == NULL || keys[0]->len > SIZE_MAX - keys[1]->len) {
+    return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+  char* merged = taosMemoryMalloc(keys[0]->len + keys[1]->len);
+  if (merged == NULL) {
+    return terrno;
+  }
+  size_t offsets[] = {0, 0};
+  size_t mergedLen = 0;
+  int32_t code = TSDB_CODE_SUCCESS;
+  for (int32_t column = 0; column < columnCount; ++column) {
+    uint32_t lengths[] = {0, 0};
+    size_t sizes[] = {0, 0};
+    for (int32_t key = 0; key < 2; ++key) {
+      if (offsets[key] > keys[key]->len || keys[key]->len - offsets[key] < sizeof(uint32_t)) {
+        code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+        goto _exit;
+      }
+      memcpy(&lengths[key], keys[key]->pData + offsets[key], sizeof(uint32_t));
+      size_t valueLen = lengths[key] == UINT32_MAX ? 0 : lengths[key];
+      if (valueLen > keys[key]->len - offsets[key] - sizeof(uint32_t)) {
+        code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+        goto _exit;
+      }
+      sizes[key] = sizeof(uint32_t) + valueLen;
+    }
+    int32_t source = lengths[0] == UINT32_MAX ? 1 : 0;
+    memcpy(merged + mergedLen, keys[source]->pData + offsets[source], sizes[source]);
+    mergedLen += sizes[source];
+    offsets[0] += sizes[0];
+    offsets[1] += sizes[1];
+  }
+  if (offsets[0] != keys[0]->len || offsets[1] != keys[1]->len) {
+    code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    goto _exit;
+  }
+  code = stateWinKeyRegistryIntern(pRegistry, merged, mergedLen, pMergedId);
+_exit:
+  taosMemoryFree(merged);
+  return code;
+}
+
+static bool stateWinKeyIsComplete(const SStateWinKeyRegistry* pRegistry, uint64_t stateId, int32_t columnCount) {
+  const SStateWinStoredKey* pKey = taosArrayGet(pRegistry->pKeys, stateId - 1);
+  if (pKey == NULL) return false;
+  size_t offset = 0;
+  for (int32_t col = 0; col < columnCount; ++col) {
+    if (offset > pKey->len || pKey->len - offset < sizeof(uint32_t)) return false;
+    uint32_t len = 0;
+    memcpy(&len, pKey->pData + offset, sizeof(len));
+    offset += sizeof(len);
+    if (len == UINT32_MAX || len > pKey->len - offset) return false;
+    offset += len;
+  }
+  return offset == pKey->len;
+}
+
+int32_t stateWinTrueForObserveRow(SStateWinTrueForMachine* pMachine, SStateWinKeyRegistry* pRegistry,
+                                  const STrueForInfo* pStart, const STrueForInfo* pEnd,
+                                  SColumnInfoData* const* pColumns, int32_t columnCount, int32_t rowIndex,
+                                  uint64_t rowPos, int64_t ts, SArray* pSettled) {
+  if (pMachine == NULL || pRegistry == NULL || pColumns == NULL || columnCount <= 0 || pSettled == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  uint64_t stateId = 0;
+  bool complete = false;
+  int32_t code = stateWinKeyRegistryInternPattern(pRegistry, pColumns, columnCount, rowIndex, &stateId, &complete);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  if (stateId == 0) {
+    return stateWinTrueForObserveEvidence(pMachine, pStart, pEnd, 0, rowPos, ts, false, false, false, pSettled);
+  }
+  if (complete && pMachine->pCountIndex != NULL && pMachine->pCountIndex->completeKeys) {
+    return stateWinTrueForObserveEvidence(pMachine, pStart, pEnd, stateId, rowPos, ts, true, true, true, pSettled);
+  }
+  stateWinTrueForMaterialize(pMachine);
+  size_t pendingCount = taosArrayGetSize(pMachine->pSegments);
+  if (pendingCount > 1) {
+    SStateWinTrueForSegment* pTail = taosArrayGet(pMachine->pSegments, pendingCount - 1);
+    if (pTail->deferredCompatible) {
+      bool known = false;
+      bool compatible = false;
+      SStateWinTrueForSegment* pPrev = taosArrayGet(pMachine->pSegments, pendingCount - 2);
+      code = stateWinKeyRegistryCompareRow(pRegistry, pPrev->stateId, pColumns, columnCount, rowIndex,
+                                           &known, &compatible);
+      if (code != TSDB_CODE_SUCCESS) return code;
+      if (compatible) {
+        bool tailKnown = false;
+        bool tailCompatible = false;
+        code = stateWinKeyRegistryCompareRow(pRegistry, pTail->stateId, pColumns, columnCount, rowIndex,
+                                             &tailKnown, &tailCompatible);
+        if (code != TSDB_CODE_SUCCESS) return code;
+        if (tailCompatible) {
+          code = stateWinKeyRegistryMergePatterns(pRegistry, pTail->deferredCompatibleStateId, stateId,
+                                                   columnCount, &pTail->deferredCompatibleStateId);
+          if (code != TSDB_CODE_SUCCESS) return code;
+          pTail->deferredCompatibleLastPos = rowPos;
+        }
+      } else {
+        pTail->deferredCompatible = false;
+      }
+    }
+  }
+  if (complete) {
+    size_t segmentCount = taosArrayGetSize(pMachine->pSegments);
+    bool completeKeys = pEnd != NULL;
+    for (size_t index = 0; completeKeys && index < segmentCount; ++index) {
+      const SStateWinTrueForSegment* pSegment = taosArrayGet(pMachine->pSegments, index);
+      if (!stateWinKeyIsComplete(pRegistry, pSegment->stateId, columnCount)) {
+        completeKeys = false;
+        break;
+      }
+    }
+    if (completeKeys) {
+      code = stateWinTrueForObserveEvidence(pMachine, pStart, pEnd, stateId, rowPos, ts, true, true, true, pSettled);
+      if (pMachine->pCountIndex != NULL) pMachine->pCountIndex->completeKeys = true;
+      return code;
+    }
+    for (size_t index = 0; index < segmentCount; ++index) {
+      SStateWinTrueForSegment* pSegment = taosArrayGet(pMachine->pSegments, index);
+      if (pSegment->endConfirmed || (!pSegment->qualified && index + 1 < segmentCount)) {
+        continue;
+      }
+      if (pSegment->stateId == stateId) {
+        break;
+      }
+      bool hasKnownColumn = false;
+      bool compatible = false;
+      code = stateWinKeyRegistryCompareRow(pRegistry, pSegment->stateId, pColumns, columnCount, rowIndex,
+                                           &hasKnownColumn, &compatible);
+      if (code != TSDB_CODE_SUCCESS) {
+        return code;
+      }
+      if (compatible) {
+        pSegment->stateId = stateId;
+        break;
+      }
+    }
+    return stateWinTrueForObserveEvidence(pMachine, pStart, pEnd, stateId, rowPos, ts, true, true, true, pSettled);
+  }
+
+  size_t segmentCount = taosArrayGetSize(pMachine->pSegments);
+  for (size_t index = segmentCount; index > 0; --index) {
+    SStateWinTrueForSegment* pSegment = taosArrayGet(pMachine->pSegments, index - 1);
+    if (pSegment == NULL || !pSegment->qualified || pSegment->endConfirmed) {
+      continue;
+    }
+    bool hasKnownColumn = false;
+    bool compatible = false;
+    code = stateWinKeyRegistryCompareRow(pRegistry, pSegment->stateId, pColumns, columnCount, rowIndex,
+                                         &hasKnownColumn, &compatible);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+    if (compatible) {
+      if (pMachine->extendOption == STATE_WIN_EXTEND_OPTION_FORWARD && index == 1) {
+        // EXTEND(2) defers a row compatible with both windows until the next state is known.
+        continue;
+      }
+      code = stateWinKeyRegistryMergePatterns(pRegistry, pSegment->stateId, stateId, columnCount,
+                                              &pSegment->stateId);
+      if (code != TSDB_CODE_SUCCESS) {
+        return code;
+      }
+      pSegment->lastPos = rowPos;
+      resetTrueForEvidence(&pSegment->endEvidence);
+      pSegment->firstLeavePos = UINT64_MAX;
+      taosArrayRemoveBatch(pMachine->pSegments, index, segmentCount - index, NULL);
+      code = stateWinTrueForObservePartialEnd(pMachine, pEnd, pRegistry, pColumns, columnCount, rowIndex, rowPos, ts);
+      if (code != TSDB_CODE_SUCCESS) {
+        return code;
+      }
+      if (pSegment->deferredCompatible && index > 1) {
+        SStateWinTrueForSegment* pPrev = taosArrayGet(pMachine->pSegments, index - 2);
+        if (pPrev->firstLeavePos != UINT64_MAX) pSegment->deferredCompatible = false;
+      }
+      return settleStateWinTrueForPrefix(pMachine, pStart, pEnd, rowPos, pSettled);
+    }
+  }
+  if (segmentCount > 0) {
+    SStateWinTrueForSegment* pTail = taosArrayGet(pMachine->pSegments, segmentCount - 1);
+    bool hasKnownColumn = false;
+    bool compatible = false;
+    code = stateWinKeyRegistryCompareRow(pRegistry, pTail->stateId, pColumns, columnCount, rowIndex,
+                                         &hasKnownColumn, &compatible);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+    if (compatible && !(pMachine->extendOption == STATE_WIN_EXTEND_OPTION_FORWARD && pTail->qualified &&
+                        segmentCount == 1)) {
+      code = stateWinKeyRegistryMergePatterns(pRegistry, pTail->stateId, stateId, columnCount, &pTail->stateId);
+      if (code != TSDB_CODE_SUCCESS) {
+        return code;
+      }
+      pTail->lastPos = rowPos;
+      resetTrueForEvidence(&pTail->startEvidence);
+      code = stateWinTrueForObservePartialEnd(pMachine, pEnd, pRegistry, pColumns, columnCount, rowIndex, rowPos, ts);
+      if (code != TSDB_CODE_SUCCESS) {
+        return code;
+      }
+      return settleStateWinTrueForPrefix(pMachine, pStart, pEnd, rowPos, pSettled);
+    }
+  }
+  code = stateWinTrueForObservePartialEnd(pMachine, pEnd, pRegistry, pColumns, columnCount, rowIndex, rowPos, ts);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  segmentCount = taosArrayGetSize(pMachine->pSegments);
+  if (segmentCount > 0) {
+    SStateWinTrueForSegment* pTail = taosArrayGet(pMachine->pSegments, segmentCount - 1);
+    if (pTail->stateId == stateId && !pTail->endConfirmed) {
+      pTail->lastPos = rowPos;
+      return settleStateWinTrueForPrefix(pMachine, pStart, pEnd, rowPos, pSettled);
+    }
+  }
+  SStateWinTrueForSegment segment = {.stateId = stateId, .startPos = rowPos, .lastPos = rowPos,
+                                    .firstLeavePos = UINT64_MAX, .endResetLastPos = UINT64_MAX};
+  if (pMachine->extendOption == STATE_WIN_EXTEND_OPTION_FORWARD && segmentCount > 0) {
+    SStateWinTrueForSegment* pPrev = taosArrayGet(pMachine->pSegments, segmentCount - 1);
+    bool known = false;
+    bool compatible = false;
+    code = stateWinKeyRegistryCompareRow(pRegistry, pPrev->stateId, pColumns, columnCount, rowIndex,
+                                         &known, &compatible);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    segment.deferredCompatible = !pPrev->endConfirmed && compatible;
+    if (segment.deferredCompatible) {
+      segment.deferredCompatibleLastPos = rowPos;
+      segment.deferredCompatibleStateId = stateId;
+    }
+  }
+  segment.qualified = isTrueForSatisfied(pStart, 0, 0, 0);
+  if (pMachine->pSegments == NULL) {
+    pMachine->pSegments = taosArrayInit(4, sizeof(SStateWinTrueForSegment));
+    if (pMachine->pSegments == NULL) {
+      return terrno;
+    }
+  }
+  if (taosArrayPush(pMachine->pSegments, &segment) == NULL) {
+    return terrno;
+  }
+  return settleStateWinTrueForPrefix(pMachine, pStart, pEnd, rowPos, pSettled);
+}
+
+int32_t stateWinTrueForObserveBlock(SStateWinTrueForMachine* pMachine, SStateWinKeyRegistry* pRegistry,
+                                    SStateWinPendingRows* pPending, const STrueForInfo* pStart,
+                                    const STrueForInfo* pEnd, const SSDataBlock* pBlock,
+                                    SColumnInfoData* const* pColumns, int32_t columnCount,
+                                    const SColumnInfoData* pTsColumn, SArray* pSettled) {
+  return stateWinTrueForObserveSlice(pMachine, pRegistry, pPending, pStart, pEnd, pBlock, pColumns,
+                                     columnCount, pTsColumn, 0, pBlock != NULL ? pBlock->info.rows : 0, pSettled);
+}
+
+int32_t stateWinTrueForObserveSlice(SStateWinTrueForMachine* pMachine, SStateWinKeyRegistry* pRegistry,
+                                    SStateWinPendingRows* pPending, const STrueForInfo* pStart,
+                                    const STrueForInfo* pEnd, const SSDataBlock* pBlock,
+                                    SColumnInfoData* const* pColumns, int32_t columnCount,
+                                    const SColumnInfoData* pTsColumn, int32_t startRow, int32_t endRow,
+                                    SArray* pSettled) {
+  if (pMachine == NULL || pRegistry == NULL || pPending == NULL || pBlock == NULL || pColumns == NULL ||
+      columnCount <= 0 || pTsColumn == NULL || pSettled == NULL || startRow < 0 || endRow < startRow ||
+      endRow > pBlock->info.rows ||
+      pTsColumn->info.type != TSDB_DATA_TYPE_TIMESTAMP) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  const int64_t* pTimestamps = (const int64_t*)pTsColumn->pData;
+  if (endRow > startRow && pTimestamps == NULL) {
+    return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+  for (int32_t row = startRow; row < endRow; ++row) {
+    if (colDataIsNull_s(pTsColumn, row)) {
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+  }
+  int32_t tsSlot = pMachine->pReplayStateSlots == NULL
+      ? stateWinReplayColumnSlot(pBlock, pTsColumn) : pMachine->replayTsSlot;
+  if (pMachine->pReplayStateSlots != NULL &&
+      (tsSlot < 0 || tsSlot >= taosArrayGetSize(pBlock->pDataBlock) ||
+       !stateWinReplayColumnMatches(taosArrayGet(pBlock->pDataBlock, tsSlot), pTsColumn))) {
+    return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+  if (tsSlot < 0) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  if (pMachine->pReplayStateSlots == NULL) {
+    pMachine->pReplayStateSlots = taosArrayInit(columnCount, sizeof(int32_t));
+    if (pMachine->pReplayStateSlots == NULL) return terrno;
+  } else if (taosArrayGetSize(pMachine->pReplayStateSlots) != columnCount ||
+             pMachine->replayTsSlot != tsSlot) {
+    return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+  for (int32_t col = 0; col < columnCount; ++col) {
+    int32_t* pSaved = col < taosArrayGetSize(pMachine->pReplayStateSlots)
+        ? taosArrayGet(pMachine->pReplayStateSlots, col) : NULL;
+    if (pSaved != NULL) {
+      if (*pSaved < 0 || *pSaved >= taosArrayGetSize(pBlock->pDataBlock) ||
+          !stateWinReplayColumnMatches(taosArrayGet(pBlock->pDataBlock, *pSaved), pColumns[col])) {
+        return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+      }
+      continue;
+    }
+    int32_t slot = stateWinReplayColumnSlot(pBlock, pColumns[col]);
+    if (slot < 0) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    if (taosArrayPush(pMachine->pReplayStateSlots, &slot) == NULL) {
+      return terrno;
+    }
+  }
+  pMachine->pPendingRows = pPending;
+  pMachine->pReplayKeys = pRegistry;
+  pMachine->replayTsSlot = tsSlot;
+  uint64_t firstRowPos = pPending->nextRowPos;
+  uint64_t ordinal = 0;
+  int32_t code = stateWinPendingRowsAppendSlice(pPending, pBlock, startRow, endRow, &ordinal);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  for (int32_t row = startRow; row < endRow; ++row) {
+    code = stateWinTrueForObserveRow(pMachine, pRegistry, pStart, pEnd, pColumns, columnCount, row,
+                                     firstRowPos + row - startRow, pTimestamps[row], pSettled);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t stateWinKeyRegistryCompact(SStateWinKeyRegistry* pRegistry, SStateWinTrueForMachine* pMachine,
+                                    SArray* pSettled, uint64_t* pPreviousStateId) {
+  if (pRegistry == NULL || pMachine == NULL) return TSDB_CODE_INVALID_PARA;
+  SArray* lists[] = {pMachine->pSegments, pSettled};
+  size_t references = 2 * taosArrayGetSize(lists[0]) + taosArrayGetSize(lists[1]) + 1;
+  size_t keyCount = taosArrayGetSize(pRegistry->pKeys);
+  // Amortize rebuilding without retaining all historical keys in a live group.
+  if ((keyCount <= 64 && pRegistry->keyBytes <= (1U << 20)) || keyCount <= 2 * references) {
+    return TSDB_CODE_SUCCESS;
+  }
+  return stateWinKeyRegistryCompactAll(pRegistry, pMachine, pSettled, pPreviousStateId);
+}
+
+int32_t stateWinKeyRegistryCompactAll(SStateWinKeyRegistry* pRegistry, SStateWinTrueForMachine* pMachine,
+                                       SArray* pSettled, uint64_t* pPreviousStateId) {
+  if (pRegistry == NULL || pMachine == NULL) return TSDB_CODE_INVALID_PARA;
+  SArray* lists[] = {pMachine->pSegments, pSettled};
+  size_t keyCount = taosArrayGetSize(pRegistry->pKeys);
+  stateWinTrueForMaterialize(pMachine);
+  for (size_t index = 0; index < keyCount; ++index) {
+    ((SStateWinStoredKey*)taosArrayGet(pRegistry->pKeys, index))->compactId = 0;
+  }
+  size_t liveCount = 0;
+  for (int32_t list = 0; list < 3; ++list) {
+    size_t count = list < 2 ? taosArrayGetSize(lists[list]) : (pPreviousStateId && *pPreviousStateId ? 1 : 0);
+    for (size_t index = 0; index < count; ++index) {
+      const SStateWinTrueForSegment* segment = list < 2 ? taosArrayGet(lists[list], index) : NULL;
+      uint64_t ids[] = {segment != NULL ? segment->stateId : *pPreviousStateId,
+                        segment != NULL ? segment->deferredCompatibleStateId : 0};
+      for (int32_t reference = 0; reference < 2; ++reference) {
+        uint64_t id = ids[reference];
+        if (reference == 1 && id == 0) continue;
+        if (id == 0 || id > keyCount) return TSDB_CODE_INVALID_PARA;
+        SStateWinStoredKey* key = taosArrayGet(pRegistry->pKeys, id - 1);
+        if (key->compactId == 0) {
+          key->compactId = id;
+          ++liveCount;
+        }
+      }
+    }
+  }
+  if (liveCount == keyCount) return TSDB_CODE_SUCCESS;
+  SStateWinKeyRegistry compact = {0};
+  int32_t code = TSDB_CODE_SUCCESS;
+  for (int32_t list = 0; list < 3; ++list) {
+    size_t count = list < 2 ? taosArrayGetSize(lists[list]) : (pPreviousStateId && *pPreviousStateId ? 1 : 0);
+    for (size_t index = 0; index < count; ++index) {
+      uint64_t id = list < 2 ? ((SStateWinTrueForSegment*)taosArrayGet(lists[list], index))->stateId
+                            : *pPreviousStateId;
+      if (id == 0 || id > keyCount) {
+        code = TSDB_CODE_INVALID_PARA;
+        goto _end;
+      }
+      SStateWinStoredKey* key = taosArrayGet(pRegistry->pKeys, id - 1);
+      code = stateWinKeyRegistryIntern(&compact, key->pData, key->len, &key->compactId);
+      if (code != TSDB_CODE_SUCCESS) goto _end;
+      if (list == 0) {
+        const SStateWinTrueForSegment* segment = taosArrayGet(lists[0], index);
+        id = segment->deferredCompatibleStateId;
+        if (id != 0) {
+          if (id > keyCount) {
+            code = TSDB_CODE_INVALID_PARA;
+            goto _end;
+          }
+          key = taosArrayGet(pRegistry->pKeys, id - 1);
+          code = stateWinKeyRegistryIntern(&compact, key->pData, key->len, &key->compactId);
+          if (code != TSDB_CODE_SUCCESS) goto _end;
+        }
+      }
+    }
+  }
+  // Do not change any externally held ID until every allocation has succeeded.
+  for (int32_t list = 0; list < 2; ++list) {
+    for (size_t index = 0; index < taosArrayGetSize(lists[list]); ++index) {
+      SStateWinTrueForSegment* segment = taosArrayGet(lists[list], index);
+      SStateWinStoredKey* key = taosArrayGet(pRegistry->pKeys, segment->stateId - 1);
+      segment->stateId = key->compactId;
+      if (segment->deferredCompatibleStateId != 0) {
+        key = taosArrayGet(pRegistry->pKeys, segment->deferredCompatibleStateId - 1);
+        segment->deferredCompatibleStateId = key->compactId;
+      }
+    }
+  }
+  if (pPreviousStateId && *pPreviousStateId) {
+    SStateWinStoredKey* key = taosArrayGet(pRegistry->pKeys, *pPreviousStateId - 1);
+    *pPreviousStateId = key->compactId;
+  }
+  stateWinKeyRegistryClear(pRegistry);
+  *pRegistry = compact;
+  return TSDB_CODE_SUCCESS;
+_end:
+  stateWinKeyRegistryClear(&compact);
+  return code;
+}
+
+void stateWinKeyRegistryClear(SStateWinKeyRegistry* pRegistry) {
+  if (pRegistry != NULL) {
+    tSimpleHashCleanup(pRegistry->pIds);
+    pRegistry->pIds = NULL;
+    tSimpleHashCleanup(pRegistry->pLargeIds);
+    pRegistry->pLargeIds = NULL;
+    taosArrayDestroyEx(pRegistry->pKeys, destroyStateWinStoredKey);
+    pRegistry->pKeys = NULL;
+    pRegistry->nextId = 0;
+    pRegistry->keyBytes = 0;
+  }
+}
+
+int32_t stateWinKeyRegistryGetKey(const SStateWinKeyRegistry* pRegistry, uint64_t stateId,
+                                  const void** ppKey, size_t* pLength) {
+  if (pRegistry == NULL || ppKey == NULL || pLength == NULL || stateId == 0 ||
+      stateId > taosArrayGetSize(pRegistry->pKeys)) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  const SStateWinStoredKey* pKey = taosArrayGet(pRegistry->pKeys, stateId - 1);
+  if (pKey == NULL || pKey->pData == NULL || pKey->len == 0) return TSDB_CODE_INVALID_PARA;
+  *ppKey = pKey->pData;
+  *pLength = pKey->len;
+  return TSDB_CODE_SUCCESS;
 }

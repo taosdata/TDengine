@@ -12,6 +12,11 @@
 extern "C" {
 #endif
 
+struct SqlFunctionCtx;
+// Apply a boundary value without adding a result row or queuing a new NULL.
+int32_t fillForwardSeed(struct SqlFunctionCtx* ctx, const SDataType* type, const char* data, int64_t ts);
+int32_t fillNextResolveSeed(struct SqlFunctionCtx* ctx, SColumnInfoData* output, const char* data, int64_t ts);
+
 /** Zero-initialize each candidate. Reset releases its owned variable-length storage. */
 typedef struct SFillPrevValue {
   SDataType type;
@@ -38,6 +43,8 @@ int32_t fillPrevRangeInit(SFillPrevRange* pRange, bool hasSpan, int64_t amount, 
 /** Each initialized range borrows *tz; its caller owns the handle and uses the same name for all ranges. */
 int32_t fillPrevRangeInitShared(SFillPrevRange* pRange, bool hasSpan, int64_t amount, int8_t unit, int8_t precision,
                                 const char* tzName, timezone_t* tz);
+int32_t fillAlignScanBound(TSKEY ts, int64_t amount, int8_t unit, int8_t precision, timezone_t tz, bool upper,
+                           TSKEY* bound);
 /** Absolute inclusive deadline for a calendar range, saturated at the largest timestamp. */
 int32_t fillPrevCalendarEnd(const SFillPrevRange* pRange, int64_t earlier, int64_t* end);
 int32_t fillPrevRangeContains(const SFillPrevRange* pRange, int64_t earlier, int64_t later, bool* contains);

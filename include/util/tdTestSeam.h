@@ -60,6 +60,8 @@ extern void *gTdSeam_taosArrayAddBatch;
 extern void *gTdSeam_tdbTbcNext;
 extern void *gTdSeam_tdbTbcMoveTo;
 extern void *gTdSeam_tdbTbcMoveToNext;
+extern void *gTdSeam_tdbTbcMoveToPrev;
+extern void *gTdSeam_tdbTbcGet;
 
 /* meta */
 extern void *gTdSeam_metaFetchEntryByUid;
@@ -74,6 +76,7 @@ extern void *gTdSeam_metaTxnMetaGet;
 extern void *gTdSeam_metaTxnMetaUpsert;
 extern void *gTdSeam_metaMarkTableTxnStatus;
 extern void *gTdSeam_metaBumpVtableGen;
+extern void *gTdSeam_metaBumpVtableSuidGen;
 extern void *gTdSeam_metaTagFilterCachesClearAll;
 extern void *gTdSeam_metaTagFilterCachesClearSuid;
 extern void *gTdSeam_metaRLock;

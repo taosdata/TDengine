@@ -32,6 +32,11 @@
 #define REPLAY_MAX_SEGMENT_BYTES (1ll << 30)
 #define REPLAY_MAX_TOTAL_SEGMENT_BYTES (4ll << 30)
 
+/* replayLoadSegment result meaning "the event cap was reached": the events
+ * accepted so far are a valid prefix and loading stops there. Distinct from 0
+ * (fully loaded) and -1 (failure) so the caller can report it as a warning. */
+#define REPLAY_LOAD_TRUNCATED 1
+
 static bool replayHasParentComponent(const char *path) {
   const char *p = path;
   while (*p != '\0') {
@@ -116,10 +121,11 @@ typedef enum {
 } EReplayCapResult;
 
 static int32_t replayEnsureCap(SReplaySession *s) {
+  const int32_t limit = replayEventLimit(s);
   if (s->eventCount < s->eventCap) return REPLAY_CAP_OK;
-  if (s->eventCap >= REPLAY_MAX_EVENTS) return REPLAY_CAP_LIMIT;
+  if (s->eventCap >= limit) return REPLAY_CAP_LIMIT;
   int64_t proposed = (s->eventCap == 0) ? 4096 : (int64_t)s->eventCap * 2;
-  int32_t newCap = proposed > REPLAY_MAX_EVENTS ? REPLAY_MAX_EVENTS : (int32_t)proposed;
+  int32_t newCap = proposed > limit ? limit : (int32_t)proposed;
   SReplayEvent *n = (SReplayEvent *)taosMemoryRealloc(s->events, (size_t)newCap * sizeof(SReplayEvent));
   if (n == NULL) return REPLAY_CAP_NOMEM;
   s->events = n;
@@ -621,6 +627,7 @@ static int32_t replayLoadSegment(const char *path, SReplaySession *s, bool *torn
       if (tr == WLR_DECODE_OK) {
         int32_t capRc = replayEnsureCap(s);
         if (capRc != REPLAY_CAP_OK) {
+          const int32_t limit = replayEventLimit(s);
           if (capRc == REPLAY_CAP_NOMEM) {
             /* The cap is a memory budget: each event costs sizeof(SReplayEvent) bytes, so
              * running out of memory here means the host cannot hold this input, not that
@@ -629,27 +636,29 @@ static int32_t replayLoadSegment(const char *path, SReplaySession *s, bool *torn
                           "cannot load the recording: out of memory while growing the event"
                           " array (each event costs %zu bytes, %d events at most);"
                           " replay fewer sessions or a narrower time range\n",
-                          sizeof(SReplayEvent), (int32_t)REPLAY_MAX_EVENTS);
-          } else {
-            (void)fprintf(stderr,
-                          "too many events to load: this input exceeds the %d-event cap;"
-                          " split the segment or replay a narrower time range\n",
-                          (int32_t)REPLAY_MAX_EVENTS);
+                          sizeof(SReplayEvent), limit);
+            /* Roll back this segment as one unit. Its events borrow buf, so
+             * freeing only the buffer would leave dangling pointers in the
+             * partial session. */
+            s->eventCount = eventStart;
+            s->lastEventSeqBySession[sessionIdx] = oldLastEventSeq;
+            s->haveEventSeqBySession[sessionIdx] = oldHaveEventSeq;
+            s->structurallyComplete = oldStructurallyComplete;
+            s->sawSessionStop = oldSawSessionStop;
+            s->sawFatal = oldSawFatal;
+            s->tornTail = oldTornTail;
+            if (tornTailFound != NULL) *tornTailFound = false;
+            taosMemoryFreeClear(buf->buf);
+            buf->len = 0;
+            s->bufferCount--;
+            return -1;
           }
-          /* Roll back this segment as one unit. Its events borrow buf, so freeing only
-           * the buffer would leave dangling pointers in the partial session. */
-          s->eventCount = eventStart;
-          s->lastEventSeqBySession[sessionIdx] = oldLastEventSeq;
-          s->haveEventSeqBySession[sessionIdx] = oldHaveEventSeq;
-          s->structurallyComplete = oldStructurallyComplete;
-          s->sawSessionStop = oldSawSessionStop;
-          s->sawFatal = oldSawFatal;
-          s->tornTail = oldTornTail;
-          if (tornTailFound != NULL) *tornTailFound = false;
-          taosMemoryFreeClear(buf->buf);
-          buf->len = 0;
-          s->bufferCount--;
-          return -1;
+          /* Cap reached: the events accepted so far are a valid prefix, so this
+           * is NOT an input error. Stop loading and let the caller warn and
+           * replay the prefix. Nothing is rolled back on purpose: these events
+           * borrow buf, and the session still owns it. */
+          s->truncatedByCap = true;
+          return REPLAY_LOAD_TRUNCATED;
         }
         SReplayEvent *ev = &s->events[s->eventCount];
         memset(ev, 0, sizeof(*ev));
@@ -979,6 +988,799 @@ static int32_t replayCountUnfinished(SReplaySession *s) {
   return 0;
 }
 
+
+/* ------------------------------------------------------------------------ *
+ * Skipping a database (--skip-db)
+ *
+ * Recording a workload also records the monitoring clients that write into the
+ * log database. Replaying those buries the target's own log rows in copies of
+ * another instance's monitoring data while proving nothing about the workload,
+ * so such calls are dropped at load time.
+ *
+ * Dropping works on whole calls: the BEGIN decides, its other phases follow,
+ * and so does every call that names it as parent (a query's fetch/free). Events
+ * arrive in monotonic order, so a parent is always decided before its children
+ * and one forward pass is enough -- no closure loop is needed.
+ * ------------------------------------------------------------------------- */
+
+static char replayLowerAscii(char c) {
+  return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+}
+
+static bool replayIdentEqNoCase(const char *a, const char *b, uint32_t n) {
+  uint32_t i;
+  for (i = 0; i < n; ++i) {
+    if (replayLowerAscii(a[i]) != replayLowerAscii(b[i])) return false;
+  }
+  return true;
+}
+
+/* Characters that extend an identifier, so a match inside one is not a database
+ * reference. ':' and '-' appear in this workload's table names. */
+static bool replayIsIdentChar(char c) {
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' ||
+         c == ':' || c == '-' || c == '$';
+}
+
+static bool replayIsSpaceChar(char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+
+static bool replayIsQuoteChar(char c) { return c == '`' || c == '"'; }
+
+/* Skip whitespace and comments starting at `i`. */
+static uint32_t replaySqlSkipSpaceAndComments(const char *sql, uint32_t len, uint32_t i) {
+  for (;;) {
+    while (i < len && replayIsSpaceChar(sql[i])) ++i;
+    if (i + 1 < len && sql[i] == '/' && sql[i + 1] == '*') {
+      uint32_t end = i + 2;
+      while (end + 1 < len && !(sql[end] == '*' && sql[end + 1] == '/')) ++end;
+      i = (end + 1 < len) ? end + 2 : len;
+      continue;
+    }
+    if (i + 1 < len && sql[i] == '-' && sql[i + 1] == '-') {
+      while (i < len && sql[i] != '\n') ++i;
+      continue;
+    }
+    return i;
+  }
+}
+
+/* Skip whitespace and leading comments to the first real token of `sql`. */
+static uint32_t replaySqlSkipLeadingSpace(const char *sql, uint32_t len) {
+  return replaySqlSkipSpaceAndComments(sql, len, 0);
+}
+
+/*
+ * If `sql` is a leading USE statement, report the byte range of the database
+ * token. Quoted and unquoted names are accepted, the way `replaySqlReferencesDb`
+ * already did for the matching check.
+ */
+static bool replaySqlLeadingUseDb(const char *sql, uint32_t len, uint32_t *dbOff,
+                                  uint32_t *dbLenOut) {
+  if (sql == NULL || dbOff == NULL || dbLenOut == NULL) return false;
+  uint32_t i = replaySqlSkipLeadingSpace(sql, len);
+  if (!(i + 3 <= len && replayIdentEqNoCase(sql + i, "use", 3) &&
+        (i + 3 == len || !replayIsIdentChar(sql[i + 3])))) {
+    return false;
+  }
+  uint32_t j = i + 3;
+  char     quote = 0;
+  while (j < len && replayIsSpaceChar(sql[j])) ++j;
+  if (j < len && replayIsQuoteChar(sql[j])) {
+    quote = sql[j];
+    ++j;
+  }
+  uint32_t start = j;
+  if (quote != 0) {
+    while (j < len && sql[j] != quote) ++j;
+    if (j >= len || j == start) return false;
+  } else {
+    while (j < len && replayIsIdentChar(sql[j])) ++j;
+    if (j == start) return false;
+  }
+  *dbOff = start;
+  *dbLenOut = j - start;
+  return true;
+}
+
+/* Parse one identifier (quoted with ` or ", or bare) at `p`; returns its end. */
+static uint32_t replaySqlParseIdent(const char *sql, uint32_t len, uint32_t p) {
+  if (p >= len) return p;
+  if (replayIsQuoteChar(sql[p])) {
+    char quote = sql[p++];
+    while (p < len) {
+      if (sql[p] == quote) {
+        if (p + 1 < len && sql[p + 1] == quote) {
+          p += 2;
+          continue;
+        }
+        return p + 1;
+      }
+      ++p;
+    }
+    return len;
+  }
+  if (!replayIsIdentChar(sql[p])) return p;
+  while (p < len && replayIsIdentChar(sql[p])) ++p;
+  return p;
+}
+
+static bool replaySqlWordAt(const char *sql, uint32_t len, uint32_t i, const char *word) {
+  uint32_t wordLen = (uint32_t)strlen(word);
+  if (i + wordLen > len || !replayIdentEqNoCase(sql + i, word, wordLen)) return false;
+  if (i > 0 && replayIsIdentChar(sql[i - 1])) return false;
+  if (i + wordLen < len && replayIsIdentChar(sql[i + wordLen])) return false;
+  return true;
+}
+
+/* Compare one identifier token (optionally quoted) with a plain name. */
+static bool replaySqlIdentTokenMatches(const char *sql, uint32_t start, uint32_t end,
+                                       const char *name, uint32_t nameLen) {
+  if (start >= end || nameLen == 0) return false;
+  char quote = 0;
+  if (replayIsQuoteChar(sql[start]) && end > start + 1 && sql[end - 1] == sql[start]) {
+    quote = sql[start];
+    ++start;
+    --end;
+  }
+  uint32_t j = start;
+  uint32_t k = 0;
+  while (j < end) {
+    char c;
+    if (quote != 0 && sql[j] == quote && j + 1 < end && sql[j + 1] == quote) {
+      c = quote;
+      j += 2;
+    } else {
+      c = sql[j++];
+    }
+    if (k >= nameLen || replayLowerAscii(c) != replayLowerAscii(name[k])) return false;
+    ++k;
+  }
+  return k == nameLen;
+}
+
+/* Words that may follow a table reference without being a table alias. */
+static bool replaySqlIsClauseWord(const char *sql, uint32_t len, uint32_t i) {
+  static const char *const words[] = {
+      "where",    "join",       "inner",      "left",      "right",     "full",
+      "outer",    "cross",      "on",         "group",     "order",     "having",
+      "limit",    "offset",     "union",      "values",    "tags",      "ttl",
+      "partition", "set",       "by",         "using",     "from",      "select",
+      "into",     "fill_history", "event_window", "interval", "state_window",
+      "session",  "state",      "sliding",    "watermark", "ignore",    "as"};
+  for (size_t k = 0; k < sizeof(words) / sizeof(words[0]); ++k) {
+    if (replaySqlWordAt(sql, len, i, words[k])) return true;
+  }
+  return false;
+}
+
+/* Parse one table reference (optional db qualifier, optional alias) at *pos.
+ * When qualified, dbOff/dbLen report the database identifier token. */
+static bool replaySqlParseTableRef(const char *sql, uint32_t len, uint32_t *pos,
+                                   bool *qualified, uint32_t *dbOff, uint32_t *dbLen) {
+  uint32_t p = *pos;
+  if (p >= len || sql[p] == '(') return false; /* subquery: its own FROM is scanned later */
+  uint32_t start = p;
+  p = replaySqlParseIdent(sql, len, p);
+  if (p == start) return false;
+  uint32_t q = replaySqlSkipSpaceAndComments(sql, len, p);
+  if (q < len && sql[q] == '.') {
+    *qualified = true;
+    if (dbOff != NULL) *dbOff = start;
+    if (dbLen != NULL) *dbLen = p - start;
+    uint32_t nameStart = replaySqlSkipSpaceAndComments(sql, len, q + 1);
+    uint32_t nameEnd = replaySqlParseIdent(sql, len, nameStart);
+    p = nameEnd > nameStart ? nameEnd : q + 1;
+    q = replaySqlSkipSpaceAndComments(sql, len, p);
+  } else {
+    *qualified = false;
+    if (dbOff != NULL) *dbOff = 0;
+    if (dbLen != NULL) *dbLen = 0;
+  }
+  if (q < len && replaySqlWordAt(sql, len, q, "as")) {
+    uint32_t aliasStart = replaySqlSkipSpaceAndComments(sql, len, q + 2);
+    uint32_t aliasEnd = replaySqlParseIdent(sql, len, aliasStart);
+    if (aliasEnd > aliasStart) q = replaySqlSkipSpaceAndComments(sql, len, aliasEnd);
+  } else if (q < len && replayIsIdentChar(sql[q]) && !replaySqlIsClauseWord(sql, len, q)) {
+    uint32_t aliasEnd = replaySqlParseIdent(sql, len, q);
+    if (aliasEnd > q) q = replaySqlSkipSpaceAndComments(sql, len, aliasEnd);
+  }
+  *pos = q;
+  return true;
+}
+
+typedef bool (*replaySqlTableRefFn)(void *ctx, const char *sql, uint32_t dbOff,
+                                    uint32_t dbLen, bool qualified);
+
+/*
+ * Scan only table-reference positions (FROM / JOIN / INTO / USING / UPDATE /
+ * TABLE / STABLE / STREAM / TOPIC ...). A table alias or column qualifier that
+ * happens to match a database name is not a table reference and is not visited.
+ * The visitor returns false to stop scanning early.
+ */
+static void replaySqlForEachTableRef(const char *sql, uint32_t len,
+                                     replaySqlTableRefFn visitor, void *ctx) {
+  static const char *const keywords[] = {"from", "join", "into", "using", "update",
+                                         "table", "stable", "stream", "topic"};
+  static const char *const modifiers[] = {"if", "not", "exists"};
+  uint32_t i = 0;
+  while (i < len) {
+    char c = sql[i];
+    if (c == '\'') {
+      ++i;
+      while (i < len) {
+        if (sql[i] == '\'') {
+          if (i + 1 < len && sql[i + 1] == '\'') {
+            i += 2;
+            continue;
+          }
+          ++i;
+          break;
+        }
+        ++i;
+      }
+      continue;
+    }
+    if (replayIsQuoteChar(c)) {
+      uint32_t end = replaySqlParseIdent(sql, len, i);
+      i = end > i ? end : i + 1;
+      continue;
+    }
+    if ((c == '/' && i + 1 < len && sql[i + 1] == '*') ||
+        (c == '-' && i + 1 < len && sql[i + 1] == '-')) {
+      uint32_t next = replaySqlSkipSpaceAndComments(sql, len, i);
+      i = next > i ? next : i + 1;
+      continue;
+    }
+    if (replayIsIdentChar(c) && (i == 0 || !replayIsIdentChar(sql[i - 1]))) {
+      bool matched = false;
+      for (size_t k = 0; k < sizeof(keywords) / sizeof(keywords[0]); ++k) {
+        if (!replaySqlWordAt(sql, len, i, keywords[k])) continue;
+        matched = true;
+        uint32_t p = replaySqlSkipSpaceAndComments(sql, len, i + (uint32_t)strlen(keywords[k]));
+        bool allowModifiers = strcmp(keywords[k], "table") == 0 || strcmp(keywords[k], "stable") == 0 ||
+                              strcmp(keywords[k], "stream") == 0 || strcmp(keywords[k], "topic") == 0;
+        while (allowModifiers) {
+          bool skipped = false;
+          for (size_t m = 0; m < sizeof(modifiers) / sizeof(modifiers[0]); ++m) {
+            if (!replaySqlWordAt(sql, len, p, modifiers[m])) continue;
+            p = replaySqlSkipSpaceAndComments(sql, len, p + (uint32_t)strlen(modifiers[m]));
+            skipped = true;
+            break;
+          }
+          if (!skipped) break;
+        }
+        for (;;) {
+          bool qualified = false;
+          uint32_t dbOff = 0;
+          uint32_t dbLen = 0;
+          if (!replaySqlParseTableRef(sql, len, &p, &qualified, &dbOff, &dbLen)) break;
+          if (!visitor(ctx, sql, dbOff, dbLen, qualified)) return;
+          if (p < len && sql[p] == ',') {
+            p = replaySqlSkipSpaceAndComments(sql, len, p + 1);
+            continue;
+          }
+          break;
+        }
+        i = p > i ? p : i + 1;
+        break;
+      }
+      if (matched) continue;
+    }
+    ++i;
+  }
+}
+
+typedef struct {
+  bool sawQualified;
+  bool unqualified;
+} SReplayTableQualifierScan;
+
+static bool replaySqlQualifierVisitor(void *ctx, const char *sql, uint32_t dbOff,
+                                      uint32_t dbLen, bool qualified) {
+  (void)sql;
+  (void)dbOff;
+  (void)dbLen;
+  SReplayTableQualifierScan *scan = (SReplayTableQualifierScan *)ctx;
+  if (!qualified) {
+    scan->unqualified = true;
+    return false;
+  }
+  scan->sawQualified = true;
+  return true;
+}
+
+/*
+ * True when every table reference in the statement is qualified with an explicit
+ * database ("FROM db.t", "INSERT INTO db.t", "USING db.stable", ...). Such a
+ * statement does not depend on the connection's default database and must not be
+ * dropped merely because the default database is skipped. A statement with any
+ * unqualified table reference (or one whose table references cannot be parsed)
+ * still depends on the default database and returns false.
+ */
+static bool replaySqlHasTableQualifier(const char *sql, uint32_t len) {
+  SReplayTableQualifierScan scan = {0};
+  replaySqlForEachTableRef(sql, len, replaySqlQualifierVisitor, &scan);
+  return scan.sawQualified && !scan.unqualified;
+}
+
+typedef struct {
+  const char *db;
+  uint32_t    dbLen;
+  bool        found;
+} SReplayDbRefScan;
+
+static bool replaySqlDbRefVisitor(void *ctx, const char *sql, uint32_t dbOff,
+                                  uint32_t dbLen, bool qualified) {
+  SReplayDbRefScan *scan = (SReplayDbRefScan *)ctx;
+  if (qualified &&
+      replaySqlIdentTokenMatches(sql, dbOff, dbOff + dbLen, scan->db, scan->dbLen)) {
+    scan->found = true;
+    return false;
+  }
+  return true;
+}
+
+bool replaySqlReferencesDb(const char *sql, uint32_t len, const char *db) {
+  if (sql == NULL || db == NULL || db[0] == '\0') return false;
+  uint32_t dbLen = (uint32_t)strlen(db);
+  if (dbLen == 0 || dbLen > len) return false;
+
+  /* Leading USE names exactly one database; no qualified scan is needed. */
+  uint32_t useOff = 0;
+  uint32_t useLen = 0;
+  if (replaySqlLeadingUseDb(sql, len, &useOff, &useLen)) {
+    return useLen == dbLen && replayIdentEqNoCase(sql + useOff, db, dbLen);
+  }
+
+  /* Qualified reference in a table-reference position: "FROM db.tbl",
+   * "INSERT INTO `db`.`tbl`". A column or table alias qualifier named like the
+   * database (e.g. "log.ts" where "log" is an alias or table name) is not a
+   * database reference. */
+  SReplayDbRefScan scan = {db, dbLen, false};
+  replaySqlForEachTableRef(sql, len, replaySqlDbRefVisitor, &scan);
+  return scan.found;
+}
+
+/* Open-addressed set of dropped (callId, sessionIdx) pairs. Sized by growth
+ * rather than up front: a run that skips nothing must not pay for the table. */
+typedef struct {
+  uint64_t key;
+  int32_t  sessionIdx;
+  bool     used;
+} SReplayDroppedSlot;
+
+typedef struct {
+  SReplayDroppedSlot *slots;
+  size_t              cap;
+  size_t              count;
+} SReplayDroppedSet;
+
+static size_t replayDroppedHome(uint64_t key, int32_t sessionIdx, size_t cap) {
+  return ((size_t)(key * REPLAY_BEGIN_HASH_MULTIPLIER) ^ (size_t)sessionIdx) & (cap - 1);
+}
+
+static void replayDroppedFree(SReplayDroppedSet *set) {
+  taosMemoryFreeClear(set->slots);
+  set->cap = 0;
+  set->count = 0;
+}
+
+static bool replayDroppedContains(const SReplayDroppedSet *set, uint64_t key, int32_t sessionIdx) {
+  if (set->cap == 0 || key == 0) return false;
+  size_t home = replayDroppedHome(key, sessionIdx, set->cap);
+  size_t probe = 0;
+  while (set->slots[home].used && probe < set->cap) {
+    if (set->slots[home].key == key && set->slots[home].sessionIdx == sessionIdx) return true;
+    home = (home + 1) & (set->cap - 1);
+    ++probe;
+  }
+  return false;
+}
+
+static void replayDroppedInsert(SReplayDroppedSlot *slots, size_t cap, uint64_t key,
+                                int32_t sessionIdx) {
+  size_t home = replayDroppedHome(key, sessionIdx, cap);
+  while (slots[home].used) home = (home + 1) & (cap - 1);
+  slots[home].used = true;
+  slots[home].key = key;
+  slots[home].sessionIdx = sessionIdx;
+}
+
+static int32_t replayDroppedAdd(SReplayDroppedSet *set, uint64_t key, int32_t sessionIdx) {
+  if (key == 0) return 0;
+  if (replayDroppedContains(set, key, sessionIdx)) return 0;
+  /* Keep the load factor under 70% so probing stays short. */
+  if (set->cap == 0 || (set->count + 1) * 10 >= set->cap * 7) {
+    size_t              newCap = (set->cap == 0) ? 1024 : set->cap * 2;
+    SReplayDroppedSlot *grown = (SReplayDroppedSlot *)taosMemoryCalloc(newCap, sizeof(*grown));
+    if (grown == NULL) return -1;
+    for (size_t i = 0; i < set->cap; ++i) {
+      if (set->slots[i].used) {
+        replayDroppedInsert(grown, newCap, set->slots[i].key, set->slots[i].sessionIdx);
+      }
+    }
+    taosMemoryFreeClear(set->slots);
+    set->slots = grown;
+    set->cap = newCap;
+  }
+  replayDroppedInsert(set->slots, set->cap, key, sessionIdx);
+  set->count++;
+  return 0;
+}
+
+/*
+ * (sessionIdx, connId) -> default database of that recorded connection.
+ * A linear scan is plenty: one entry per live connection, not per event.
+ */
+typedef struct {
+  int32_t  sessionIdx;
+  uint64_t key;
+  char     db[TSDB_DB_NAME_LEN];
+} SReplayDbEntry;
+
+typedef struct {
+  SReplayDbEntry *items;
+  int32_t         count;
+  int32_t         cap;
+} SReplayDbEntryList;
+
+/*
+ * A recorded call that changes the connection's default database (connect,
+ * select_db, USE, reset_current_db), waiting for its completion event. The
+ * database is applied only if the recorded outcome is success: a failed USE or
+ * select_db leaves the connection on its previous database in the recording,
+ * so the same must hold for the filter. `connId` is zero for connect, whose
+ * logical connection id is assigned on the RETURN event.
+ */
+typedef struct {
+  int32_t  sessionIdx;
+  uint64_t callId;
+  uint64_t connId;
+  bool     clear;
+  char     db[TSDB_DB_NAME_LEN];
+} SReplayPendingDb;
+
+typedef struct {
+  SReplayPendingDb *items;
+  int32_t           count;
+  int32_t           cap;
+} SReplayPendingDbList;
+
+static void replayPendingDbFree(SReplayPendingDbList *list) {
+  taosMemoryFreeClear(list->items);
+  list->count = 0;
+  list->cap = 0;
+}
+
+static SReplayPendingDb *replayPendingDbFind(SReplayPendingDbList *list, int32_t sessionIdx,
+                                             uint64_t callId) {
+  if (callId == 0) return NULL;
+  for (int32_t i = 0; i < list->count; ++i) {
+    if (list->items[i].sessionIdx == sessionIdx && list->items[i].callId == callId) {
+      return &list->items[i];
+    }
+  }
+  return NULL;
+}
+
+static int32_t replayPendingDbAdd(SReplayPendingDbList *list, int32_t sessionIdx, uint64_t callId,
+                                  uint64_t connId, bool clear, const char *db, uint32_t dbLen) {
+  if (callId == 0) return 0;
+  SReplayPendingDb *entry = replayPendingDbFind(list, sessionIdx, callId);
+  if (entry == NULL) {
+    if (list->count >= list->cap) {
+      int32_t           newCap = list->cap == 0 ? 32 : list->cap * 2;
+      SReplayPendingDb *grown =
+          (SReplayPendingDb *)taosMemoryRealloc(list->items, (size_t)newCap * sizeof(*grown));
+      if (grown == NULL) return -1;
+      list->items = grown;
+      list->cap = newCap;
+    }
+    entry = &list->items[list->count++];
+    entry->sessionIdx = sessionIdx;
+    entry->callId = callId;
+    entry->db[0] = 0;
+  }
+  entry->connId = connId;
+  entry->clear = clear;
+  if (!clear && db != NULL && dbLen > 0 && dbLen < (uint32_t)TSDB_DB_NAME_LEN) {
+    memcpy(entry->db, db, dbLen);
+    entry->db[dbLen] = 0;
+  } else {
+    entry->db[0] = 0;
+  }
+  return 0;
+}
+
+static void replayPendingDbRemove(SReplayPendingDbList *list, int32_t sessionIdx, uint64_t callId) {
+  for (int32_t i = 0; i < list->count; ++i) {
+    if (list->items[i].sessionIdx == sessionIdx && list->items[i].callId == callId) {
+      list->items[i] = list->items[list->count - 1];
+      list->count--;
+      return;
+    }
+  }
+}
+
+/* Query variants whose outcome is reported on a DONE event; all others report
+ * their success or failure on the RETURN event. */
+static bool replayApiCompletesOnDone(uint16_t apiType) {
+  return apiType == WLR_API_QUERY_A || apiType == WLR_API_QUERY_A_WITH_REQID;
+}
+
+/* Only an executed query can change the connection's default database; a
+ * prepared or validated SQL text that happens to say "use db" is not executed. */
+static bool replayApiRunsQuerySql(uint16_t apiType) {
+  return apiType == WLR_API_QUERY || apiType == WLR_API_QUERY_WITH_REQID ||
+         apiType == WLR_API_QUERY_A || apiType == WLR_API_QUERY_A_WITH_REQID;
+}
+
+static void replayDbEntryListFree(SReplayDbEntryList *list) {
+  taosMemoryFreeClear(list->items);
+  list->count = 0;
+  list->cap = 0;
+}
+
+static SReplayDbEntry *replayDbEntryFind(SReplayDbEntryList *list, int32_t sessionIdx,
+                                         uint64_t key) {
+  if (key == 0) return NULL;
+  for (int32_t i = 0; i < list->count; ++i) {
+    if (list->items[i].sessionIdx == sessionIdx && list->items[i].key == key) return &list->items[i];
+  }
+  return NULL;
+}
+
+/* Set or clear the database of `key`. `db == NULL` or `dbLen == 0` clears it. */
+static int32_t replayDbEntrySet(SReplayDbEntryList *list, int32_t sessionIdx, uint64_t key,
+                                const char *db, uint32_t dbLen) {
+  if (key == 0) return 0;
+  bool usable = db != NULL && dbLen > 0 && dbLen < (uint32_t)TSDB_DB_NAME_LEN;
+  SReplayDbEntry *entry = replayDbEntryFind(list, sessionIdx, key);
+  if (entry == NULL) {
+    if (!usable) return 0;
+    if (list->count >= list->cap) {
+      int32_t         newCap = list->cap == 0 ? 32 : list->cap * 2;
+      SReplayDbEntry *grown =
+          (SReplayDbEntry *)taosMemoryRealloc(list->items, (size_t)newCap * sizeof(*grown));
+      if (grown == NULL) return -1;
+      list->items = grown;
+      list->cap = newCap;
+    }
+    entry = &list->items[list->count++];
+    entry->sessionIdx = sessionIdx;
+    entry->key = key;
+    entry->db[0] = 0;
+  }
+  if (!usable) {
+    /* A name that does not fit the recorded column cannot be compared reliably;
+     * clearing avoids a false match on a truncated prefix. */
+    entry->db[0] = 0;
+    return 0;
+  }
+  memcpy(entry->db, db, dbLen);
+  entry->db[dbLen] = 0;
+  return 0;
+}
+
+static bool replayDbNameIsSkipped(const char *db, uint32_t dbLen, const char *const *dbs,
+                                  int32_t dbCount) {
+  if (db == NULL || dbLen == 0) return false;
+  for (int32_t d = 0; d < dbCount; ++d) {
+    uint32_t skipLen = (uint32_t)strlen(dbs[d]);
+    if (skipLen == dbLen && replayIdentEqNoCase(db, dbs[d], dbLen)) return true;
+  }
+  return false;
+}
+
+static bool replayConnDbIsSkipped(SReplayDbEntryList *connDbs, int32_t sessionIdx, uint64_t connId,
+                                  const char *const *dbs, int32_t dbCount) {
+  SReplayDbEntry *entry = replayDbEntryFind(connDbs, sessionIdx, connId);
+  if (entry == NULL || entry->db[0] == '\0') return false;
+  return replayDbNameIsSkipped(entry->db, (uint32_t)strlen(entry->db), dbs, dbCount);
+}
+
+/* Drop every call that targets one of the skipped databases, then compact the
+ * event array in place. Returns 0, or -1 when the bookkeeping table cannot be
+ * allocated.
+ *
+ * A call is dropped as a unit: its BEGIN decides, its other phases follow, and
+ * the calls that belong to it follow too -- a query's fetch/free calls by their
+ * recorded result id, a statement's bind/exec/close calls by its statement id.
+ * The parentCallId link alone is not enough: the recorder emits free_result and
+ * statement calls without a callback parent, so a dropped log query would
+ * otherwise leave a free_result behind that replay can only count as skipped.
+ *
+ * The filter also follows each connection's default database through connect /
+ * select_db / USE / reset_current_db. A statement that names no database of its
+ * own is dropped when the connection's recorded default database is skipped; a
+ * statement that names another database explicitly (FROM db.t, INTO db.t, ...)
+ * does not depend on the default database and is kept. The default database is
+ * updated only when the recorded call completed successfully, since a failed
+ * USE or select_db leaves the connection on its previous database. A USE or
+ * select_db to a skipped database is dropped with its result calls, so later
+ * statements cannot run against the wrong database. */
+int32_t replayDropSkippedDbCalls(SReplaySession *s, const SReplayOpts *opts) {
+  const char *dbs[REPLAY_MAX_SKIP_DBS + 1];
+  int32_t     dbCount = 0;
+  for (int32_t i = 0; i < opts->skipDbCount && i < REPLAY_MAX_SKIP_DBS; ++i) {
+    const char *value = opts->skipDbs[i];
+    if (value == NULL || value[0] == '\0') continue;
+    /* "none" is the documented opt-out: replay everything, including log. */
+    if (strlen(value) == 4 && replayIdentEqNoCase(value, "none", 4)) return 0;
+  }
+  /* The log database is always skipped by default. --skip-db adds to that list
+   * rather than replacing it, matching the option description in --help and the
+   * manual. */
+  dbs[dbCount++] = "log";
+  for (int32_t i = 0; i < opts->skipDbCount && i < REPLAY_MAX_SKIP_DBS; ++i) {
+    const char *value = opts->skipDbs[i];
+    if (value == NULL || value[0] == '\0') continue;
+    bool dup = false;
+    for (int32_t d = 0; d < dbCount; ++d) {
+      uint32_t len = (uint32_t)strlen(dbs[d]);
+      if (strlen(value) == len && replayIdentEqNoCase(value, dbs[d], len)) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup && dbCount < (int32_t)(sizeof(dbs) / sizeof(dbs[0]))) dbs[dbCount++] = value;
+  }
+
+  SReplayDroppedSet      dropped = {0};
+  SReplayDroppedSet      droppedResults = {0};
+  SReplayDroppedSet      droppedStmts = {0};
+  SReplayDbEntryList     connDbs = {0};
+  SReplayPendingDbList   pendingDb = {0};
+  int32_t                kept = 0;
+  int32_t                i;
+  int32_t                rc = 0;
+
+  for (i = 0; i < s->eventCount; ++i) {
+    SReplayEvent *e = &s->events[i];
+    bool          drop = replayDroppedContains(&dropped, e->callId, e->sessionIdx) ||
+                replayDroppedContains(&dropped, e->parentCallId, e->sessionIdx) ||
+                replayDroppedContains(&droppedResults, e->resultId, e->sessionIdx) ||
+                replayDroppedContains(&droppedStmts, e->stmtId, e->sessionIdx);
+    bool newDrop = false;
+
+    if (e->phase == WLR_PHASE_BEGIN) {
+      if (e->apiType == WLR_API_CONNECT || e->apiType == WLR_API_CONNECT_WITH) {
+        /* The logical connection id is assigned on connect's RETURN, not its
+         * BEGIN, so the default database recorded on BEGIN waits in pendingDb
+         * until the RETURN carries that id. */
+        if (!drop && e->db != NULL && e->dbLen > 0) {
+          if (replayPendingDbAdd(&pendingDb, e->sessionIdx, e->callId, e->connId, false, e->db,
+                                 e->dbLen) != 0) {
+            rc = -1;
+            break;
+          }
+        }
+      } else if (e->apiType == WLR_API_SELECT_DB) {
+        if (!drop && e->db != NULL && e->dbLen > 0) {
+          if (replayPendingDbAdd(&pendingDb, e->sessionIdx, e->callId, e->connId, false, e->db,
+                                 e->dbLen) != 0) {
+            rc = -1;
+            break;
+          }
+          if (replayDbNameIsSkipped(e->db, e->dbLen, dbs, dbCount)) {
+            drop = true;
+            newDrop = true;
+          }
+        }
+      } else if (e->apiType == WLR_API_RESET_CURRENT_DB) {
+        if (!drop && replayPendingDbAdd(&pendingDb, e->sessionIdx, e->callId, e->connId, true, NULL,
+                                        0) != 0) {
+          rc = -1;
+          break;
+        }
+      } else if (!drop && e->sql != NULL && e->sqlLen > 0) {
+        uint32_t useOff = 0;
+        uint32_t useLen = 0;
+        if (replaySqlLeadingUseDb(e->sql, e->sqlLen, &useOff, &useLen)) {
+          if (replayApiRunsQuerySql(e->apiType) &&
+              replayPendingDbAdd(&pendingDb, e->sessionIdx, e->callId, e->connId, false,
+                                 e->sql + useOff, useLen) != 0) {
+            rc = -1;
+            break;
+          }
+          if (replayDbNameIsSkipped(e->sql + useOff, useLen, dbs, dbCount)) {
+            drop = true;
+            newDrop = true;
+          }
+        } else {
+          bool hit = false;
+          for (int32_t d = 0; d < dbCount && !hit; ++d) {
+            hit = replaySqlReferencesDb(e->sql, e->sqlLen, dbs[d]);
+          }
+          if (!hit && replayConnDbIsSkipped(&connDbs, e->sessionIdx, e->connId, dbs, dbCount) &&
+              !replaySqlHasTableQualifier(e->sql, e->sqlLen)) {
+            hit = true;
+          }
+          if (hit) {
+            drop = true;
+            newDrop = true;
+          }
+        }
+      }
+    } else if (e->phase == WLR_PHASE_RETURN || e->phase == WLR_PHASE_DONE) {
+      bool terminal = e->phase == WLR_PHASE_DONE ? replayApiCompletesOnDone(e->apiType)
+                                                  : !replayApiCompletesOnDone(e->apiType);
+      if (terminal) {
+        SReplayPendingDb *pending = replayPendingDbFind(&pendingDb, e->sessionIdx, e->callId);
+        if (pending != NULL) {
+          if (e->retCode == 0) {
+            uint64_t connId = pending->connId != 0 ? pending->connId : e->connId;
+            if (connId != 0) {
+              if (pending->clear) {
+                if (replayDbEntrySet(&connDbs, e->sessionIdx, connId, NULL, 0) != 0) {
+                  rc = -1;
+                  break;
+                }
+              } else if (replayDbEntrySet(&connDbs, e->sessionIdx, connId, pending->db,
+                                          (uint32_t)strlen(pending->db)) != 0) {
+                rc = -1;
+                break;
+              }
+            }
+          }
+          replayPendingDbRemove(&pendingDb, e->sessionIdx, e->callId);
+        }
+      }
+    }
+
+    if (newDrop && replayDroppedAdd(&dropped, e->callId, e->sessionIdx) != 0) {
+      rc = -1;
+      break;
+    }
+    if (drop) {
+      if (replayDroppedAdd(&droppedResults, e->resultId, e->sessionIdx) != 0 ||
+          replayDroppedAdd(&droppedStmts, e->stmtId, e->sessionIdx) != 0) {
+        rc = -1;
+        break;
+      }
+      if (e->phase == WLR_PHASE_BEGIN) s->skippedDbCalls++;
+      s->skippedDbEvents++;
+      continue;
+    }
+    if (kept != i) s->events[kept] = s->events[i];
+    kept++;
+  }
+
+  replayDroppedFree(&dropped);
+  replayDroppedFree(&droppedResults);
+  replayDroppedFree(&droppedStmts);
+  replayDbEntryListFree(&connDbs);
+  replayPendingDbFree(&pendingDb);
+  if (rc != 0) {
+    (void)fprintf(stderr, "replay: cannot allocate the skipped-database index\n");
+    return -1;
+  }
+  s->eventCount = kept;
+
+  if (s->skippedDbEvents > 0) {
+    char   list[(REPLAY_MAX_SKIP_DBS + 1) * (TSDB_DB_NAME_LEN + 1)] = {0};
+    size_t used = 0;
+    for (int32_t d = 0; d < dbCount; ++d) {
+      if (used + 1 >= sizeof(list)) break;
+      int32_t written = snprintf(list + used, sizeof(list) - used, "%s%s", d == 0 ? "" : ",",
+                                 dbs[d]);
+      if (written <= 0) break;
+      if ((size_t)written >= sizeof(list) - used) {
+        used = sizeof(list) - 1;
+        break;
+      }
+      used += (size_t)written;
+    }
+    (void)fprintf(stderr,
+                  "replay: skipped %d call(s) (%d events) targeting database(s) %s; "
+                  "pass --skip-db none to replay them\n",
+                  s->skippedDbCalls, s->skippedDbEvents, list);
+  }
+  return 0;
+}
+
 int32_t replayLoadInputs(const SReplayOpts *opts, SReplaySession *session) {
   int32_t i;
   int32_t segmentCount = 0;
@@ -987,6 +1789,9 @@ int32_t replayLoadInputs(const SReplayOpts *opts, SReplaySession *session) {
   if (orderedInputs == NULL) return REPLAY_EXIT_INTERNAL;
 
   session->structurallyComplete = true;
+  /* The cap is a per-run memory budget, so it is resolved once here rather than
+   * read from the options on every growth step. 0 keeps the default. */
+  session->eventMax = opts->maxEvents > 0 ? opts->maxEvents : REPLAY_MAX_EVENTS;
 
   for (i = 0; i < opts->inputCount; ++i) {
     const char *p = opts->inputs[i];
@@ -1014,7 +1819,12 @@ int32_t replayLoadInputs(const SReplayOpts *opts, SReplaySession *session) {
   taosSort(orderedInputs, (size_t)segmentCount, sizeof(*orderedInputs), replayCmpOrderedInputs);
   for (i = 0; i < segmentCount; ++i) {
     bool tornTailFound = false;
-    if (replayLoadSegment(orderedInputs[i].path, session, &tornTailFound) != 0) {
+    int32_t loadRc = replayLoadSegment(orderedInputs[i].path, session, &tornTailFound);
+    /* The cap stops the load, not the run: the prefix already accepted is what
+     * gets replayed, and replayLoadSegment has set truncatedByCap for the
+     * warning below. */
+    if (loadRc == REPLAY_LOAD_TRUNCATED) break;
+    if (loadRc != 0) {
       replayFreeOrderedInputs(orderedInputs, segmentCount);
       return REPLAY_EXIT_INPUT;
     }
@@ -1052,6 +1862,47 @@ int32_t replayLoadInputs(const SReplayOpts *opts, SReplaySession *session) {
 
   /* k-way merge across inputs by (mono time, eventSeq) -- DS 6.17 step 7. */
   taosSort(session->events, (size_t)session->eventCount, sizeof(SReplayEvent), replayCmpEvents);
+
+  /*
+   * Drop calls that target a database the operator does not want replayed
+   * (--skip-db, default log) before anything downstream counts, schedules or
+   * reports them. Doing it here rather than at dispatch keeps every later stage
+   * consistent: the event array, the unfinished-call count and the lane plan all
+   * see the same filtered workload.
+   */
+  if (replayDropSkippedDbCalls(session, opts) != 0) return REPLAY_EXIT_INTERNAL;
+
+  if (session->truncatedByCap) {
+    /* A WARNING, not an error: the accepted prefix is coherent and replays on
+     * its own. The counts are reported after the skipped-database filter, so
+     * they name what this run actually keeps; the loaded total is the effective
+     * --max-events value an operator who raised the cap should see. */
+    int32_t loaded = session->eventCount + session->skippedDbEvents;
+    if (session->skippedDbEvents > 0) {
+      (void)fprintf(stderr,
+                    "WARNING: input holds more than %d events; loading stopped at the cap with %d "
+                    "event(s) loaded, %d kept after skipping databases (%d event(s) dropped), and "
+                    "the rest of the input was ignored. Raise --max-events to load more.\n",
+                    replayEventLimit(session), loaded, session->eventCount, session->skippedDbEvents);
+    } else {
+      (void)fprintf(stderr,
+                    "WARNING: input holds more than %d events; replaying the first %d and "
+                    "ignoring the rest. Raise --max-events to load more.\n",
+                    replayEventLimit(session), session->eventCount);
+    }
+  }
+
+  if (session->eventCount == 0) {
+    const char *modeName = opts->mode == REPLAY_MODE_INSPECT ? "inspect"
+                           : opts->mode == REPLAY_MODE_EXPORT
+                                 ? "export"
+                                 : "replay";
+    (void)fprintf(stderr,
+                  "every call targets a skipped database; nothing left to %s "
+                  "(pass --skip-db none to keep them)\n",
+                  modeName);
+    return REPLAY_EXIT_INPUT;
+  }
   if (replayCountUnfinished(session) != 0) return REPLAY_EXIT_INPUT;
 
   /*
@@ -1159,6 +2010,12 @@ void replayPrintInspect(const SReplayOpts *opts, const SReplaySession *session) 
   (void)printf("fatal marker         : %s\n", session->sawFatal ? "yes" : "no");
   (void)printf("trailing partial frame: %s\n", session->tornTail ? "yes (normal for an active copy)" : "no");
   (void)printf("structurally complete: %s\n", session->structurallyComplete ? "yes" : "no");
+  if (session->truncatedByCap) {
+    int32_t loaded = session->eventCount + session->skippedDbEvents;
+    (void)printf("truncated at the cap : yes (%d event(s) kept after skipping databases, "
+                 "%d event(s) loaded of the input)\n",
+                 session->eventCount, loaded);
+  }
   if (session->unfinishedCountKnown) {
     (void)printf("unfinished calls     : %d%s\n", session->unfinishedCalls,
                  session->unfinishedCalls > 0 ? "  (not a defect: a hung call looks like this)" : "");

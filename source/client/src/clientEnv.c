@@ -152,7 +152,8 @@ static void concatStrings(SArray *list, char *buf, int size) {
   }
 }
 #ifdef USE_REPORT
-static int32_t generateWriteSlowLog(STscObj *pTscObj, SRequestObj *pRequest, int32_t reqType, int64_t duration) {
+static int32_t generateWriteSlowLog(STscObj *pTscObj, SRequestObj *pRequest, int32_t reqType, int64_t duration,
+                                    const char *requestSql) {
   cJSON  *json = cJSON_CreateObject();
   int32_t code = TSDB_CODE_SUCCESS;
   if (json == NULL) {
@@ -182,21 +183,18 @@ static int32_t generateWriteSlowLog(STscObj *pTscObj, SRequestObj *pRequest, int
   ENV_JSON_FALSE_CHECK(cJSON_AddItemToObject(json, "cluster_id", cJSON_CreateString(clusterId)));
   ENV_JSON_FALSE_CHECK(cJSON_AddItemToObject(json, "start_ts", cJSON_CreateString(startTs)));
   ENV_JSON_FALSE_CHECK(cJSON_AddItemToObject(json, "request_id", cJSON_CreateString(requestId)));
-  ENV_JSON_FALSE_CHECK(cJSON_AddItemToObject(json, "query_time", cJSON_CreateNumber(duration / 1000)));
+  // The deployed keeper protocol and query_time INT column accept signed
+  // 32-bit milliseconds. Saturate this detail field without narrowing the
+  // duration used by local logs, counters or application timing statistics.
+  ENV_JSON_FALSE_CHECK(cJSON_AddItemToObject(json, "query_time", cJSON_CreateNumber(TMIN(duration / 1000, INT32_MAX))));
   ENV_JSON_FALSE_CHECK(cJSON_AddItemToObject(json, "code", cJSON_CreateNumber(pRequest->code)));
   ENV_JSON_FALSE_CHECK(cJSON_AddItemToObject(json, "error_info", cJSON_CreateString(tstrerror(pRequest->code))));
   ENV_JSON_FALSE_CHECK(cJSON_AddItemToObject(json, "type", cJSON_CreateNumber(reqType)));
-  ENV_JSON_FALSE_CHECK(cJSON_AddItemToObject(
-      json, "rows_num", cJSON_CreateNumber(pRequest->body.resInfo.numOfRows + pRequest->body.resInfo.totalRows)));
-  if (pRequest->sqlstr != NULL &&
-      strlen(pRequest->sqlstr) > pTscObj->pAppInfo->serverCfg.monitorParas.tsSlowLogMaxLen) {
-    char tmp = pRequest->sqlstr[pTscObj->pAppInfo->serverCfg.monitorParas.tsSlowLogMaxLen];
-    pRequest->sqlstr[pTscObj->pAppInfo->serverCfg.monitorParas.tsSlowLogMaxLen] = '\0';
-    ENV_JSON_FALSE_CHECK(cJSON_AddItemToObject(json, "sql", cJSON_CreateString(pRequest->sqlstr)));
-    pRequest->sqlstr[pTscObj->pAppInfo->serverCfg.monitorParas.tsSlowLogMaxLen] = tmp;
-  } else {
-    ENV_JSON_FALSE_CHECK(cJSON_AddItemToObject(json, "sql", cJSON_CreateString(pRequest->sqlstr)));
-  }
+  // Fetched query blocks are already included in totalRows. DML keeps affected rows in numOfRows.
+  int64_t rows = pRequest->body.resInfo.totalRows;
+  if (reqType != SLOW_LOG_TYPE_QUERY) rows += pRequest->body.resInfo.numOfRows;
+  ENV_JSON_FALSE_CHECK(cJSON_AddItemToObject(json, "rows_num", cJSON_CreateNumber(rows)));
+  ENV_JSON_FALSE_CHECK(cJSON_AddItemToObject(json, "sql", cJSON_CreateString(requestSql)));
 
   ENV_JSON_FALSE_CHECK(cJSON_AddItemToObject(json, "user", cJSON_CreateString(pTscObj->user)));
   ENV_JSON_FALSE_CHECK(cJSON_AddItemToObject(json, "process_name", cJSON_CreateString(appInfo.appName)));
@@ -210,7 +208,7 @@ static int32_t generateWriteSlowLog(STscObj *pTscObj, SRequestObj *pRequest, int
   }
 
   ENV_JSON_FALSE_CHECK(cJSON_AddItemToObject(json, "process_id", cJSON_CreateString(pid)));
-  if (pRequest->dbList != NULL) {
+  if (taosArrayGetSize(pRequest->dbList) > 0) {
     char dbList[1024] = {0};
     concatStrings(pRequest->dbList, dbList, sizeof(dbList) - 1);
     ENV_JSON_FALSE_CHECK(cJSON_AddItemToObject(json, "db", cJSON_CreateString(dbList)));
@@ -242,7 +240,7 @@ _end:
 }
 #endif
 static bool checkSlowLogExceptDb(SRequestObj *pRequest, char *exceptDb) {
-  if (pRequest->pDb != NULL) {
+  if (taosArrayGetSize(pRequest->dbList) == 0 && pRequest->pDb != NULL) {
     return strcmp(pRequest->pDb, exceptDb) != 0;
   }
 
@@ -263,28 +261,27 @@ static bool checkSlowLogExceptDb(SRequestObj *pRequest, char *exceptDb) {
   return true;
 }
 
-static void deregisterRequest(SRequestObj *pRequest) {
-  if (pRequest == NULL) {
-    tscError("pRequest == NULL");
+// Interlaced statement inserts reuse a request; settle each completed batch
+// before the next execution replaces its timing and monitor snapshot.
+void clientReportRequestMetrics(SRequestObj *pRequest) {
+  if (pRequest->stmtMetricsReported) {
     return;
   }
+  pRequest->stmtMetricsReported = true;
 
   STscObj            *pTscObj = pRequest->pTscObj;
   SAppClusterSummary *pActivity = &pTscObj->pAppInfo->summary;
-
-  int32_t currentInst = atomic_sub_fetch_64((int64_t *)&pActivity->currentRequests, 1);
-  int32_t num = atomic_sub_fetch_32(&pTscObj->numOfReqs, 1);
+  bool executionAccepted = !pRequest->validateOnly && !pRequest->parseOnly &&
+      ((pRequest->stmtBindVersion == 0 && !pRequest->literal_by_stmt2) || pRequest->stmtExecStarted);
   int32_t reqType = SLOW_LOG_TYPE_OTHERS;
-
-  int64_t duration = taosGetTimestampUs() - pRequest->metric.start;
-  tscDebug("req:0x%" PRIx64 ", free from conn:0x%" PRIx64 ", QID:0x%" PRIx64
-           ", elapsed:%.2f ms, current:%d, app current:%d",
-           pRequest->self, pTscObj->id, pRequest->requestId, duration / 1000.0, num, currentInst);
+  int64_t end = pRequest->metric.end != 0 ? pRequest->metric.end : taosGetTimestampUs();
+  int64_t duration = TMAX(end - pRequest->metric.start, 0) + atomic_load_64(&pRequest->metric.fetchWaitUs);
 
   if (TSDB_CODE_SUCCESS == nodesSimAcquireAllocator(pRequest->allocatorRefId)) {
-    if ((pRequest->pQuery && pRequest->pQuery->pRoot && QUERY_NODE_VNODE_MODIFY_STMT == pRequest->pQuery->pRoot->type &&
-         (0 == ((SVnodeModifyOpStmt *)pRequest->pQuery->pRoot)->sqlNodeType)) ||
-        QUERY_NODE_VNODE_MODIFY_STMT == pRequest->stmtType) {
+    if (executionAccepted &&
+        ((pRequest->pQuery && pRequest->pQuery->pRoot && QUERY_NODE_VNODE_MODIFY_STMT == pRequest->pQuery->pRoot->type &&
+          (0 == ((SVnodeModifyOpStmt *)pRequest->pQuery->pRoot)->sqlNodeType)) ||
+         (QUERY_NODE_VNODE_MODIFY_STMT == pRequest->stmtType || QUERY_NODE_INSERT_STMT == pRequest->stmtType))) {
       tscDebug("req:0x%" PRIx64 ", insert duration:%" PRId64 "us, parseCost:%" PRId64 "us, ctgCost:%" PRId64
                "us, analyseCost:%" PRId64 "us, planCost:%" PRId64 "us, exec:%" PRId64 "us, QID:0x%" PRIx64,
                pRequest->self, duration, pRequest->metric.parseCostUs, pRequest->metric.ctgCostUs,
@@ -292,7 +289,8 @@ static void deregisterRequest(SRequestObj *pRequest) {
                pRequest->requestId);
       (void)atomic_add_fetch_64((int64_t *)&pActivity->insertElapsedTime, duration);
       reqType = SLOW_LOG_TYPE_INSERT;
-    } else if (QUERY_NODE_SELECT_STMT == pRequest->stmtType) {
+    } else if (executionAccepted &&
+               (QUERY_NODE_SELECT_STMT == pRequest->stmtType || QUERY_NODE_SET_OPERATOR == pRequest->stmtType)) {
       tscDebug("req:0x%" PRIx64 ", query duration:%" PRId64 "us, parseCost:%" PRId64 "us, ctgCost:%" PRId64
                "us, analyseCost:%" PRId64 "us, planCost:%" PRId64 "us, exec:%" PRId64 "us, QID:0x%" PRIx64,
                pRequest->self, duration, pRequest->metric.parseCostUs, pRequest->metric.ctgCostUs,
@@ -309,33 +307,73 @@ static void deregisterRequest(SRequestObj *pRequest) {
   }
 
 #ifdef USE_REPORT
-  if (pTscObj->pAppInfo->serverCfg.monitorParas.tsEnableMonitor) {
+  SMonitorParas monitor = pRequest->stmtMonitorSnapshotValid ? pRequest->stmtMonitorSnapshot
+                                                            : clientGetMonitorParas(pTscObj->pAppInfo);
+  bool monitorEnabled = monitor.tsEnableMonitor;
+  if (monitorEnabled && executionAccepted) {
     if (QUERY_NODE_VNODE_MODIFY_STMT == pRequest->stmtType || QUERY_NODE_INSERT_STMT == pRequest->stmtType) {
-      sqlReqLog(pTscObj->id, pRequest->killed, pRequest->code, MONITORSQLTYPEINSERT);
-    } else if (QUERY_NODE_SELECT_STMT == pRequest->stmtType) {
-      sqlReqLog(pTscObj->id, pRequest->killed, pRequest->code, MONITORSQLTYPESELECT);
+      if (!pRequest->stmt2InsertReported) {
+        sqlReqLog(pTscObj, pRequest->killed, pRequest->code, MONITORSQLTYPEINSERT);
+      }
+    } else if (QUERY_NODE_SELECT_STMT == pRequest->stmtType || QUERY_NODE_SET_OPERATOR == pRequest->stmtType) {
+      sqlReqLog(pTscObj, pRequest->killed, pRequest->code, MONITORSQLTYPESELECT);
     } else if (QUERY_NODE_DELETE_STMT == pRequest->stmtType) {
-      sqlReqLog(pTscObj->id, pRequest->killed, pRequest->code, MONITORSQLTYPEDELETE);
+      sqlReqLog(pTscObj, pRequest->killed, pRequest->code, MONITORSQLTYPEDELETE);
     }
   }
 
-  if ((duration >= pTscObj->pAppInfo->serverCfg.monitorParas.tsSlowLogThreshold * 1000000UL) &&
-      checkSlowLogExceptDb(pRequest, pTscObj->pAppInfo->serverCfg.monitorParas.tsSlowLogExceptDb)) {
+  if (executionAccepted &&
+      (duration >= monitor.tsSlowLogThreshold * INT64_C(1000000)) &&
+      checkSlowLogExceptDb(pRequest, monitor.tsSlowLogExceptDb)) {
     (void)atomic_add_fetch_64((int64_t *)&pActivity->numOfSlowQueries, 1);
-    if (pTscObj->pAppInfo->serverCfg.monitorParas.tsSlowLogScope & reqType) {
-      taosPrintSlowLog("PID:%d, connId:%u, QID:0x%" PRIx64 ", Start:%" PRId64 "us, Duration:%" PRId64 "us, SQL:%s",
+    if (monitor.tsSlowLogScope & reqType) {
+      const char *sql = pRequest->sqlOriginal != NULL ? pRequest->sqlOriginal :
+                        (pRequest->sqlstr != NULL ? pRequest->sqlstr : "");
+      size_t limit = (size_t)TMAX(monitor.tsSlowLogMaxLen, 0);
+      size_t inputLen = strnlen(sql, limit);
+      size_t capacity = TMIN(limit, inputLen * 4) + 1;
+      char *utf8Sql = taosMemoryMalloc(capacity);
+      int32_t sqlLen = utf8Sql == NULL ? TSDB_CODE_OUT_OF_MEMORY :
+          taosMbsToUtf8Prefix(sql, inputLen, pRequest->sqlCharsetCxt, utf8Sql, capacity);
+      if (sqlLen < 0) {
+        tscError("failed to convert slow log SQL, code:%d", sqlLen);
+        sqlLen = 0;
+      }
+      sql = sqlLen > 0 ? utf8Sql : "";
+      taosPrintSlowLog("PID:%d, connId:%u, QID:0x%" PRIx64 ", Start:%" PRId64 "us, Duration:%" PRId64 "us, SQL:%.*s",
                        taosGetPId(), pTscObj->connId, pRequest->requestId, pRequest->metric.start, duration,
-                       pRequest->sqlstr);
-      if (pTscObj->pAppInfo->serverCfg.monitorParas.tsEnableMonitor) {
-        slowQueryLog(pTscObj->id, pRequest->killed, pRequest->code, duration);
-        if (TSDB_CODE_SUCCESS != generateWriteSlowLog(pTscObj, pRequest, reqType, duration)) {
+                       sqlLen, sql);
+      if (monitorEnabled) {
+        slowQueryLog(pTscObj, pRequest->killed, pRequest->code, duration);
+        if (TSDB_CODE_SUCCESS != generateWriteSlowLog(pTscObj, pRequest, reqType, duration, sql)) {
           tscError("failed to generate write slow log");
         }
       }
+      taosMemoryFree(utf8Sql);
     }
   }
 #endif
+}
 
+static void deregisterRequest(SRequestObj *pRequest) {
+  if (pRequest == NULL) {
+    tscError("pRequest == NULL");
+    return;
+  }
+
+  STscObj            *pTscObj = pRequest->pTscObj;
+  SAppClusterSummary *pActivity = &pTscObj->pAppInfo->summary;
+
+  int32_t currentInst = atomic_sub_fetch_64((int64_t *)&pActivity->currentRequests, 1);
+  int32_t num = atomic_sub_fetch_32(&pTscObj->numOfReqs, 1);
+
+  int64_t end = pRequest->metric.end != 0 ? pRequest->metric.end : taosGetTimestampUs();
+  int64_t duration = TMAX(end - pRequest->metric.start, 0) + atomic_load_64(&pRequest->metric.fetchWaitUs);
+  tscDebug("req:0x%" PRIx64 ", free from conn:0x%" PRIx64 ", QID:0x%" PRIx64
+           ", elapsed:%.2f ms, current:%d, app current:%d",
+           pRequest->self, pTscObj->id, pRequest->requestId, duration / 1000.0, num, currentInst);
+
+  clientReportRequestMetrics(pRequest);
   releaseTscObj(pTscObj->id);
 }
 
@@ -660,7 +698,7 @@ int32_t createRequest(uint64_t connId, int32_t type, int64_t reqid, SRequestObj 
 
   (*pRequest)->resType = RES_TYPE__QUERY;
   (*pRequest)->requestId = reqid == 0 ? generateRequestId() : reqid;
-  (*pRequest)->metric.start = taosGetTimestampUs();
+  atomic_store_64(&(*pRequest)->metric.start, taosGetTimestampUs());
   (*pRequest)->execPhase = QUERY_PHASE_NONE;
   (*pRequest)->phaseStartTime = 0;
 
@@ -996,6 +1034,7 @@ void doDestroyRequest(void *p) {
   nodesDestroyAllocator(pRequest->allocatorRefId);
 
   taosMemoryFreeClear(pRequest->effectiveUser);
+  taosMemoryFreeClear(pRequest->sqlOriginal);
   taosMemoryFreeClear(pRequest->sqlstr);
   taosMemoryFree(pRequest);
   tscTrace("QID:0x%" PRIx64 ", end destroy request, res:%p", reqId, pRequest);
@@ -1352,11 +1391,13 @@ void taos_init_imp(void) {
 
   initQueryModuleMsgHandle();
 #ifndef DISALLOW_NCHAR_WITHOUT_ICONV
-  if ((tsCharsetCxt = taosConvInit(tsCharset)) == NULL) {
+  void *charsetCxt = taosConvInit(tsCharset);
+  if (charsetCxt == NULL) {
     tscInitRes = terrno;
     tscError("failed to init conv");
     return;
   }
+  atomic_store_ptr(&tsCharsetCxt, charsetCxt);
 #endif
 #if !defined(TD_ASTRA)
   ENV_ERR_RET(tzInit(), "failed to init timezone");

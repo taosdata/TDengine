@@ -53,7 +53,7 @@ SUBQUERY_CHECK_LAYOUT(SIntervalWindowNode, 80);
 SUBQUERY_CHECK_LAYOUT(SSessionWindowNode, 24);
 SUBQUERY_CHECK_LAYOUT(SCountWindowNode, 40);
 SUBQUERY_CHECK_LAYOUT(SFillNode, 56);
-SUBQUERY_CHECK_LAYOUT(STimeRangeNode, 32);
+SUBQUERY_CHECK_LAYOUT(STimeRangeNode, 40);
 SUBQUERY_CHECK_LAYOUT(SRangeAroundNode, 24);
 SUBQUERY_CHECK_LAYOUT(SWindowOffsetNode, 24);
 
@@ -600,7 +600,8 @@ static bool subqueryNodeEqual(const SNode* a, const SNode* b, const SSubqueryCom
     case QUERY_NODE_TIME_RANGE: {
       const STimeRangeNode* pLeft = (const STimeRangeNode*)a;
       const STimeRangeNode* pRight = (const STimeRangeNode*)b;
-      return pLeft->needCalc == pRight->needCalc && subqueryNodeEqual(pLeft->pStart, pRight->pStart, pCtx) &&
+      return !pLeft->pAlignRangeCols && !pRight->pAlignRangeCols && pLeft->needCalc == pRight->needCalc &&
+             subqueryNodeEqual(pLeft->pStart, pRight->pStart, pCtx) &&
              subqueryNodeEqual(pLeft->pEnd, pRight->pEnd, pCtx);
     }
     case QUERY_NODE_RANGE_AROUND: {

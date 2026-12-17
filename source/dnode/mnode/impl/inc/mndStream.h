@@ -341,6 +341,10 @@ typedef struct SStmStatus {
   int64_t           lastActionTs;
   int32_t           fatalError;
   char*             extraErrMsg;
+  // Remote-side detail of the last external-reader schema failure.  The stop
+  // path publishes it as extraErrMsg so information_schema shows the external
+  // source's own diagnostics next to the TDengine error code.
+  char              schemaErrMsg[TSDB_EXT_ERR_MSG_LEN];
   int64_t           fatalRetryDuration;
   int64_t           fatalRetryTs;
   int64_t           fatalRetryTimes;
@@ -349,6 +353,7 @@ typedef struct SStmStatus {
   SArray*           trigReaders;        // SArray<SStmTaskStatus>
   SArray*           trigOReaders;       // SArray<SStmTaskStatus>*, virtable table only
   SList*            calcReaders;        // SList<SStmTaskStatus>
+  struct SNodeList* calcSubqueryEndpoints;  // Ordered Runner endpoints owned by this deployment generation.
   SStmTaskStatus*   triggerTask;
   SArray*           runners[MND_STREAM_RUNNER_DEPLOY_NUM];  // SArray<SStmTaskStatus>
 
@@ -642,9 +647,14 @@ void    mndStreamLifecycleTransStopped(SMnode* pMnode, void* param, int32_t para
 // pending_drop to the owning txn only; other connections see the real runtime status.
 int32_t mstSetStreamAttrResBlock(SMnode *pMnode, SStreamObj *pStream, SSDataBlock *pBlock, int32_t numOfRows,
                                  int64_t viewerTxnId);
+int32_t mstSetStreamAttrResBlockEx(SMnode *pMnode, SStreamObj *pStream, SSDataBlock *pBlock, int32_t numOfRows,
+                                   int64_t viewerTxnId, SShowObj *pShow);
 int32_t mstGetNumOfStreamTasks(SStmStatus* pStatus);
 int32_t mstSetStreamTasksResBlock(SStreamObj* pStream, SSDataBlock* pBlock, int32_t* numOfRows, int32_t rowsCapacity);
-int32_t mstSetStreamRecalculatesResBlock(SStreamObj* pStream, SSDataBlock* pBlock, int32_t* numOfRows, int32_t rowsCapacity);
+int32_t mstSetStreamTasksResBlockEx(SStreamObj* pStream, SSDataBlock* pBlock, int32_t* numOfRows,
+                                    int32_t rowsCapacity, const SShowObj* pShow);
+int32_t mstSetStreamRecalculatesResBlock(SStreamObj* pStream, SSDataBlock* pBlock, int32_t* numOfRows,
+                                         int32_t rowsCapacity, const SShowObj* pShow);
 /**
  * Build a stream metrics view from the current task topology.
  *

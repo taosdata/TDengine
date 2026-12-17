@@ -19,20 +19,30 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <cstddef>
+#include <cstdarg>
 #include <cstdlib>
 #include <fstream>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
+#include <vector>
 #include "clientInt.h"
+#include "clientMonitor.h"
+#include "scheduler.h"
+#include "cJSON.h"
 #include "geosWrapper.h"
 #include "osSemaphore.h"
 #include "taoserror.h"
 #include "tglobal.h"
 #include "thash.h"
+#include "tref.h"
 #include "ttime.h"
 
 #pragma GCC diagnostic push
@@ -443,9 +453,9 @@ bool stmt2WriteModeBindsTags(Stmt2WriteSqlMode mode) {
 }
 
 void verifyStmt2MatrixTable(TAOS* taos, const char* tableName, int64_t expectedRows, bool verifyTags,
-                            int32_t expectedTagInt, const char* expectedTagText) {
+                            int32_t expectedTagInt, const char* expectedTagText, const char* database) {
   char sql[256] = {0};
-  (void)snprintf(sql, sizeof(sql), "select count(*) from stmt2_write_matrix.%s", tableName);
+  (void)snprintf(sql, sizeof(sql), "select count(*) from %s.%s", database, tableName);
 
   TAOS_RES* result = taos_query(taos, sql);
   ASSERT_NE(result, nullptr);
@@ -460,7 +470,7 @@ void verifyStmt2MatrixTable(TAOS* taos, const char* tableName, int64_t expectedR
     return;
   }
 
-  (void)snprintf(sql, sizeof(sql), "select t1,t2 from stmt2_write_matrix.%s limit 1", tableName);
+  (void)snprintf(sql, sizeof(sql), "select t1,t2 from %s.%s limit 1", database, tableName);
   result = taos_query(taos, sql);
   ASSERT_NE(result, nullptr);
   ASSERT_EQ(taos_errno(result), TSDB_CODE_SUCCESS) << taos_errstr(result);
@@ -477,8 +487,41 @@ void verifyStmt2MatrixTable(TAOS* taos, const char* tableName, int64_t expectedR
   taos_free_result(result);
 }
 
+std::atomic<int32_t> insertMonitorLogs{0};
+std::atomic<int32_t> insertMonitorCodes[8];
+
+// Used only inside the monitor-test subprocess. A stuck callback/close ends
+// that subprocess; the parent GTest process continues with the other cases.
+class Stmt2AsyncDeadline {
+ public:
+  explicit Stmt2AsyncDeadline(bool enabled = true) {
+    if (enabled) {
+      thread_ = std::thread([this] {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!condition_.wait_for(lock, std::chrono::seconds(30), [this] { return finished_; })) std::_Exit(124);
+      });
+    }
+  }
+  ~Stmt2AsyncDeadline() { finish(); }
+  void finish() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      finished_ = true;
+    }
+    condition_.notify_one();
+    if (thread_.joinable()) thread_.join();
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable condition_;
+  bool finished_ = false;
+  std::thread thread_;
+};
+
 void runStmt2WriteMatrixCase(TAOS* taos, Stmt2WriteSqlMode mode, bool interlace, bool autoCreate, bool asyncExec,
-                             int caseIndex) {
+                             int caseIndex, int32_t* insertMonitorBaseline = nullptr, TAOS* setupTaos = nullptr,
+                             const char* database = "stmt2_write_matrix") {
   const int MAX_TABLE_NUM = 2;
   const int ROW_NUM = 3;
   const int CYCLE_NUM = 2;
@@ -513,18 +556,18 @@ void runStmt2WriteMatrixCase(TAOS* taos, Stmt2WriteSqlMode mode, bool interlace,
     if (!autoCreate) {
       char createSql[512] = {0};
       if (mode == STMT2_WRITE_NORMAL_TABLE) {
-        (void)snprintf(createSql, sizeof(createSql), "create table stmt2_write_matrix.%s (ts timestamp, b int)",
-                       tableNames[i]);
+        (void)snprintf(createSql, sizeof(createSql), "create table %s.%s (ts timestamp, b int)",
+                       database, tableNames[i]);
       } else if (mode == STMT2_WRITE_USING_FIXED_TAGS) {
         (void)snprintf(createSql, sizeof(createSql),
-                       "create table stmt2_write_matrix.%s using stmt2_write_matrix.stb tags(7,'fixed')",
-                       tableNames[i]);
+                       "create table %s.%s using %s.stb tags(7,'fixed')",
+                       database, tableNames[i], database);
       } else {
         (void)snprintf(createSql, sizeof(createSql),
-                       "create table stmt2_write_matrix.%s using stmt2_write_matrix.stb tags(%d,'%s')", tableNames[i],
-                       tagInts[i], tagTexts[i]);
+                       "create table %s.%s using %s.stb tags(%d,'%s')", database, tableNames[i],
+                       database, tagInts[i], tagTexts[i]);
       }
-      do_query(taos, createSql);
+      do_query(setupTaos == nullptr ? taos : setupTaos, createSql);
     }
   }
 
@@ -548,6 +591,10 @@ void runStmt2WriteMatrixCase(TAOS* taos, Stmt2WriteSqlMode mode, bool interlace,
       break;
   }
 
+  std::string executionSql(sql);
+  size_t databasePos = executionSql.find("stmt2_write_matrix");
+  if (databasePos != std::string::npos) executionSql.replace(databasePos, strlen("stmt2_write_matrix"), database);
+
   Stmt2MatrixAsyncArgs asyncArgs = {0};
   if (asyncExec) {
     ASSERT_EQ(tsem_init(&asyncArgs.sem, 0, 0), TSDB_CODE_SUCCESS);
@@ -555,11 +602,16 @@ void runStmt2WriteMatrixCase(TAOS* taos, Stmt2WriteSqlMode mode, bool interlace,
 
   TAOS_STMT2_OPTION option = {0, interlace, interlace, asyncExec ? stmt2MatrixAsyncCb : NULL,
                               asyncExec ? &asyncArgs : NULL};
+  Stmt2AsyncDeadline deadline(insertMonitorBaseline != nullptr);
   TAOS_STMT2* stmt = taos_stmt2_init(taos, &option);
+  std::unique_ptr<TAOS_STMT2, decltype(&taos_stmt2_close)> stmtOwner(stmt, taos_stmt2_close);
   ASSERT_NE(stmt, nullptr);
-  int code = taos_stmt2_prepare(stmt, sql, 0);
+  int code = taos_stmt2_prepare(stmt, executionSql.c_str(), 0);
   checkError(stmt, code, __FILE__, __LINE__);
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  if (insertMonitorBaseline != nullptr) {
+    *insertMonitorBaseline = insertMonitorLogs.load();
+  }
 
   int totalAffectedRows = 0;
   for (int cycle = 0; cycle < CYCLE_NUM; ++cycle) {
@@ -607,7 +659,8 @@ void runStmt2WriteMatrixCase(TAOS* taos, Stmt2WriteSqlMode mode, bool interlace,
     ASSERT_EQ(code, TSDB_CODE_SUCCESS);
 
     if (asyncExec) {
-      ASSERT_EQ(tsem_wait(&asyncArgs.sem), TSDB_CODE_SUCCESS);
+      ASSERT_EQ(insertMonitorBaseline == nullptr ? tsem_wait(&asyncArgs.sem) : tsem_timewait(&asyncArgs.sem, 5000),
+                TSDB_CODE_SUCCESS);
       ASSERT_EQ(asyncArgs.code, TSDB_CODE_SUCCESS);
       ASSERT_EQ(asyncArgs.affectedRows, tableNum * ROW_NUM);
       ASSERT_EQ(asyncArgs.callbackCount, cycle + 1);
@@ -616,10 +669,24 @@ void runStmt2WriteMatrixCase(TAOS* taos, Stmt2WriteSqlMode mode, bool interlace,
       ASSERT_EQ(affectedRows, tableNum * ROW_NUM);
       totalAffectedRows += affectedRows;
     }
+    if (insertMonitorBaseline != nullptr) {
+      int32_t eventIndex = *insertMonitorBaseline + cycle;
+      for (int attempt = 0; attempt < 500 && insertMonitorLogs.load() <= eventIndex; ++attempt) {
+        taosMsleep(10);
+      }
+      ASSERT_EQ(insertMonitorLogs.load(), eventIndex + 1);
+      ASSERT_GE(eventIndex, 0);
+      ASSERT_LT(eventIndex, 8);
+      EXPECT_EQ(insertMonitorCodes[eventIndex].load(), TSDB_CODE_SUCCESS);
+    }
   }
 
   ASSERT_EQ(totalAffectedRows, tableNum * ROW_NUM * CYCLE_NUM);
-  taos_stmt2_close(stmt);
+  stmtOwner.reset();
+  deadline.finish();
+  if (insertMonitorBaseline != nullptr) {
+    EXPECT_EQ(insertMonitorLogs.load(), *insertMonitorBaseline + CYCLE_NUM);
+  }
   if (asyncExec) {
     (void)tsem_destroy(&asyncArgs.sem);
   }
@@ -628,7 +695,7 @@ void runStmt2WriteMatrixCase(TAOS* taos, Stmt2WriteSqlMode mode, bool interlace,
     bool        verifyTags = mode != STMT2_WRITE_NORMAL_TABLE;
     int32_t     expectedTagInt = mode == STMT2_WRITE_USING_FIXED_TAGS ? 7 : tagInts[i];
     const char* expectedTagText = mode == STMT2_WRITE_USING_FIXED_TAGS ? "fixed" : tagTexts[i];
-    verifyStmt2MatrixTable(taos, tableNames[i], ROW_NUM * CYCLE_NUM, verifyTags, expectedTagInt, expectedTagText);
+    verifyStmt2MatrixTable(taos, tableNames[i], ROW_NUM * CYCLE_NUM, verifyTags, expectedTagInt, expectedTagText, database);
   }
 }
 
@@ -2192,7 +2259,7 @@ TEST(stmt2Case, stmt2_async_bind_close_waits_for_callback) {
   ASSERT_EQ(taos_stmt2_bind_param_a(stmt, &bindv, -1, stmtAsyncBindWaitCb, &args), TSDB_CODE_SUCCESS);
   ASSERT_EQ(tsem_wait(&args.enteredSem), TSDB_CODE_SUCCESS);
   EXPECT_EQ(args.bindCode, TSDB_CODE_SUCCESS);
-  EXPECT_EQ(atomic_load_8(&((STscStmt2*)stmt)->asyncBindParam.asyncBindNum), 1);
+  EXPECT_EQ(atomic_load_32(&((STscStmt2*)stmt)->asyncBindParam.asyncBindNum), 1);
 
   int closeCode = TSDB_CODE_APP_ERROR;
   std::atomic<bool> closeFinished(false);
@@ -2924,6 +2991,5736 @@ void asyncExec(void* param, TAOS_RES* res, int code) {
   taos_fetch_rows_a(res, taos_retrieve_call_back, param);
   return;
 }
+
+struct QueryMonitorResult {
+  tsem_t sem;
+  int32_t code;
+  int32_t stmtType;
+  int64_t start;
+  TAOS_RES* result;
+  int32_t rows;
+};
+
+bool readServerMonitor(TAOS* connection, bool* enabled) {
+  std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> result(
+      taos_query(connection, "show dnode 1 variables like 'monitor'"), taos_free_result);
+  if (!result || taos_errno(result.get()) != TSDB_CODE_SUCCESS) return false;
+  TAOS_ROW row = taos_fetch_row(result.get());
+  if (row == nullptr || row[2] == nullptr) return false;
+  int* lengths = taos_fetch_lengths(result.get());
+  std::string value(static_cast<char*>(row[2]), lengths[2]);
+  if (value != "0" && value != "1") return false;
+  *enabled = value == "1";
+  return taos_fetch_row(result.get()) == nullptr;
+}
+
+// This guard lives in the parent of the death test, so a crashed child cannot
+// bypass restoration of the shared test dnode's configuration.
+class MonitorServerRestore {
+ public:
+  bool initialize() {
+    std::unique_ptr<TAOS, decltype(&taos_close)> connection(
+        taos_connect("localhost", "root", "taosdata", "", 0), taos_close);
+    if (!connection) return false;
+    std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> nodes(taos_query(connection.get(), "show dnodes"),
+                                                            taos_free_result);
+    if (!nodes || taos_errno(nodes.get()) != TSDB_CODE_SUCCESS) return false;
+    TAOS_ROW row = taos_fetch_row(nodes.get());
+    if (row == nullptr || row[0] == nullptr || *static_cast<int32_t*>(row[0]) != 1 ||
+        taos_fetch_row(nodes.get()) != nullptr) return false;
+    saved_ = readServerMonitor(connection.get(), &enabled_);
+    return saved_;
+  }
+  bool originallyEnabled() const { return enabled_; }
+  ~MonitorServerRestore() {
+    if (saved_) {
+      std::unique_ptr<TAOS, decltype(&taos_close)> connection(
+          taos_connect("localhost", "root", "taosdata", "", 0), taos_close);
+      EXPECT_NE(connection.get(), nullptr);
+      if (!connection) return;
+      std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> result(
+          taos_query(connection.get(), enabled_ ? "alter all dnodes 'monitor' '1'" : "alter all dnodes 'monitor' '0'"),
+          taos_free_result);
+      EXPECT_EQ(taos_errno(result.get()), TSDB_CODE_SUCCESS);
+      bool restored = !enabled_;
+      EXPECT_TRUE(readServerMonitor(connection.get(), &restored));
+      EXPECT_EQ(restored, enabled_);
+    }
+  }
+
+ private:
+  bool saved_ = false;
+  bool enabled_ = false;
+};
+
+#if defined(LINUX) || defined(WINDOWS)
+std::mutex monitorEventsMutex;
+std::atomic<int32_t> selectMonitorLogs{0};
+std::atomic<int32_t> selectMonitorCodes[8];
+std::atomic<int64_t> measuredFetchUs{0};
+std::atomic<int32_t> measuredFetchCalls{0};
+std::atomic<int64_t> monitoredConnId{0};
+tsem_t monitorLogSem;
+thread_local SMonitorParas slowLogTestConfig = {};
+thread_local bool useSlowLogTestConfig = false;
+std::atomic<bool> forceTestMonitor{true};
+SMonitorParas sharedSlowLogTestConfig = {};
+std::atomic<bool> useSharedSlowLogTestConfig{false};
+// Installed once before client initialization; removed only after taos_cleanup.
+SMonitorParas testMonitorParas(SAppInstInfo* app) {
+  if (useSlowLogTestConfig) return slowLogTestConfig;
+  if (useSharedSlowLogTestConfig.load()) return sharedSlowLogTestConfig;
+  taosRLockLatch(&app->monitorLatch);
+  SMonitorParas config = app->serverCfg.monitorParas;
+  taosRUnLockLatch(&app->monitorLatch);
+  if (forceTestMonitor.load()) config.tsEnableMonitor = true;
+  return config;
+}
+
+class SlowLogConfigOverride {
+ public:
+  SlowLogConfigOverride() : saved_(useSlowLogTestConfig) { useSlowLogTestConfig = true; }
+  ~SlowLogConfigOverride() { useSlowLogTestConfig = saved_; }
+ private:
+  bool saved_;
+};
+
+void captureSqlReqLog(STscObj* conn, bool, int32_t code, int8_t type) {
+  if (conn->id == monitoredConnId.load() && type == MONITORSQLTYPESELECT) {
+    std::lock_guard<std::mutex> lock(monitorEventsMutex);
+    int32_t index = selectMonitorLogs.load();
+    if (index < 8) selectMonitorCodes[index].store(code);
+    selectMonitorLogs.store(index + 1);
+    (void)tsem_post(&monitorLogSem);
+  }
+}
+
+void captureInsertSqlReqLog(STscObj* conn, bool, int32_t code, int8_t type) {
+  if (conn->id == monitoredConnId.load() && type == MONITORSQLTYPEINSERT) {
+    std::lock_guard<std::mutex> lock(monitorEventsMutex);
+    int32_t index = insertMonitorLogs.load();
+    if (index < 8) insertMonitorCodes[index].store(code);
+    insertMonitorLogs.store(index + 1);
+  }
+}
+
+std::atomic<SRequestObj*> timedInsertRequest{nullptr};
+std::atomic<int64_t> timedInsertDuration{0};
+void captureTimedInsertSqlReqLog(STscObj* conn, bool killed, int32_t code, int8_t type) {
+  captureInsertSqlReqLog(conn, killed, code, type);
+  SRequestObj* request = timedInsertRequest.load();
+  if (request != nullptr && conn->id == request->pTscObj->id && type == MONITORSQLTYPEINSERT) {
+    // Inject only the completed execution duration; avoid wall-clock sleeps.
+    atomic_store_64(&request->metric.start, request->metric.end - timedInsertDuration.load());
+  }
+}
+
+int32_t failCloneCurrentTbData(STableDataCxt*, SSubmitTbData**) {
+  return TSDB_CODE_OUT_OF_MEMORY;
+}
+
+extern "C" void schedulerExecCb(SExecResult* result, void* param, int32_t code);
+Stub* unionRetryStub = nullptr;
+std::atomic<int32_t> unionRetryInjections{0};
+
+void retryFirstUnionExecution(SExecResult* result, void* param, int32_t code) {
+  unionRetryStub->reset(schedulerExecCb);
+  unionRetryInjections.fetch_add(1);
+  schedulerExecCb(result, param, TSDB_CODE_TDB_INVALID_TABLE_SCHEMA_VER);
+}
+
+void retryFirstSyncExecution(SRequestObj* request, SQuery* query, bool keep, void** result) {
+  unionRetryStub->reset(launchQueryImpl);
+  launchQueryImpl(request, query, keep, result);
+  unionRetryInjections.fetch_add(1);
+  request->code = TSDB_CODE_TDB_INVALID_TABLE_SCHEMA_VER;
+}
+
+int32_t rejectedSubmitCode = TSDB_CODE_VND_INVALID_VGROUP_ID;
+int32_t retryBeforeFirstSubmit(SSchedulerReq* req, int64_t*) {
+  unionRetryStub->reset(schedulerExecJob);
+  unionRetryInjections.fetch_add(1);
+  qDestroyQueryPlan(req->pDag);
+  if (req->syncReq) return rejectedSubmitCode;
+  req->execFp(nullptr, req->cbParam, rejectedSubmitCode);
+  return TSDB_CODE_SUCCESS;
+}
+
+thread_local const char* failOriginalCopy = nullptr;
+void* failUpdateOriginalCopy(int64_t size) {
+  if (failOriginalCopy != nullptr && size == strlen(failOriginalCopy) + 1) {
+    failOriginalCopy = nullptr;
+    terrno = TSDB_CODE_OUT_OF_MEMORY;
+    return nullptr;
+  }
+  return taosMemCalloc(1, size);
+}
+
+std::atomic<STscStmt2*> failInterlaceCacheStmt{nullptr};
+std::atomic<int> failedInterlaceCacheCopies{0};
+char* failInterlaceCacheCopy(const char* text) {
+  auto* stmt = failInterlaceCacheStmt.load();
+  if (stmt != nullptr && strcmp(text, "stmt2_monitor_interlace_schema") == 0 &&
+      stmt->sql.status == STMT_PREPARE && stmt->sql.pQuery == nullptr) {
+    failInterlaceCacheStmt.store(nullptr);
+    failedInterlaceCacheCopies.fetch_add(1);
+    terrno = TSDB_CODE_OUT_OF_MEMORY;
+    return nullptr;
+  }
+  size_t size = strlen(text) + 1;
+  char* result = static_cast<char*>(taosMemMalloc(size));
+  if (result != nullptr) memcpy(result, text, size);
+  return result;
+}
+
+// Only the tested statement is active while this hook is installed. Inspect the actual
+// serialized blocks handed to the planner on both the initial dispatch and the retry.
+Stub* submitPlanStub = nullptr;
+std::vector<std::vector<std::pair<int64_t, int32_t>>> plannedSubmitSchemas;
+int inspectedSubmitRows = 0;
+std::vector<int64_t> inspectedColumnValues;
+std::vector<int16_t> inspectedColumnIds;
+int32_t inspectSubmitPlan(SPlanContext* ctx, SQueryPlan** plan, SArray* nodes) {
+  std::vector<std::pair<int64_t, int32_t>> schemas;
+  if (ctx->pAstRoot && nodeType(ctx->pAstRoot) == QUERY_NODE_VNODE_MODIFY_STMT) {
+    auto* modify = reinterpret_cast<SVnodeModifyOpStmt*>(ctx->pAstRoot);
+    for (size_t i = 0; i < taosArrayGetSize(modify->pDataBlocks); ++i) {
+      auto* block = static_cast<SVgDataBlocks*>(taosArrayGetP(modify->pDataBlocks, i));
+      SDecoder decoder = {};
+      SSubmitReq2 submit = {};
+      tDecoderInit(&decoder, static_cast<uint8_t*>(block->pData) + sizeof(SSubmitReq2Msg),
+                   block->size - sizeof(SSubmitReq2Msg));
+      EXPECT_EQ(tDecodeSubmitReq(&decoder, &submit, nullptr), 0);
+      for (size_t t = 0; t < taosArrayGetSize(submit.aSubmitTbData); ++t) {
+        auto* table = static_cast<SSubmitTbData*>(taosArrayGet(submit.aSubmitTbData, t));
+        schemas.emplace_back(table->uid, table->sver);
+        if (table->flags & SUBMIT_REQ_COLUMN_DATA_FORMAT) {
+          for (size_t c = 0; c < taosArrayGetSize(table->aCol); ++c) {
+            auto* column = static_cast<SColData*>(taosArrayGet(table->aCol, c));
+            if (column->type != TSDB_DATA_TYPE_INT) continue;
+            for (int r = 0; r < column->nVal; ++r) {
+              SColVal value = {};
+              EXPECT_EQ(tColDataGetValue(column, r, &value), 0);
+              if (COL_VAL_IS_VALUE(&value)) {
+                inspectedColumnValues.push_back(value.value.val);
+                inspectedColumnIds.push_back(column->cid);
+              }
+            }
+          }
+        } else {
+          for (size_t r = 0; r < taosArrayGetSize(table->aRowP); ++r) {
+            ++inspectedSubmitRows;
+            EXPECT_EQ(static_cast<SRow*>(taosArrayGetP(table->aRowP, r))->sver, table->sver);
+          }
+        }
+      }
+      tDestroySubmitReq(&submit, TSDB_MSG_FLG_DECODE);
+      tDecoderClear(&decoder);
+    }
+  }
+  plannedSubmitSchemas.push_back(schemas);
+  submitPlanStub->reset(qCreateQueryPlan);
+  int32_t code = qCreateQueryPlan(ctx, plan, nodes);
+  submitPlanStub->set(qCreateQueryPlan, inspectSubmitPlan);
+  return code;
+}
+
+// These hooks are used only by synchronous statement operations in isolated children.
+STSchema* failRowSchemaBuild(SSchema*, int32_t, int32_t) {
+  terrno = TSDB_CODE_OUT_OF_MEMORY;
+  return nullptr;
+}
+thread_local int64_t rejectedSqlCopySize = 0;
+int32_t failLegacyPacking(SQuery*, SHashObj*, STableColsData*, STableDataCxt*, SStbInterlaceInfo*) {
+  return TSDB_CODE_OUT_OF_MEMORY;
+}
+thread_local int64_t watchedSqlAllocationSize = 0;
+thread_local int watchedSqlAllocations = 0;
+void* countSqlAllocations(int64_t size) {
+  if (size == watchedSqlAllocationSize) ++watchedSqlAllocations;
+  return taosMemCalloc(1, size);
+}
+int32_t failLegacyThreadCreate(TdThread*, const TdThreadAttr*, void* (*)(void*), void*) {
+  errno = EINVAL;
+  return TSDB_CODE_OUT_OF_MEMORY;
+}
+std::atomic<void*> rejectedBindThreadStatement{nullptr};
+std::atomic<int> rejectedBindThreadCreates{0};
+int32_t createThreadWithSchemaFailure(TdThread* thread, const TdThreadAttr* attr, void* (*start)(void*), void* param) {
+  if (param != nullptr && param == rejectedBindThreadStatement.load()) {
+    rejectedBindThreadCreates.fetch_add(1);
+    errno = EINVAL;
+    return TSDB_CODE_OUT_OF_MEMORY;
+  }
+  int32_t code = pthread_create(thread, attr, start, param);
+  return code == 0 ? code : (terrno = TAOS_SYSTEM_ERROR(code));
+}
+Stub* threadAttrStub = nullptr;
+int destroyedThreadAttrs = 0;
+int32_t observeThreadAttrDestroy(TdThreadAttr* attr) {
+  ++destroyedThreadAttrs;
+  threadAttrStub->reset(taosThreadAttrDestroy);
+  int32_t code = taosThreadAttrDestroy(attr);
+  threadAttrStub->set(taosThreadAttrDestroy, observeThreadAttrDestroy);
+  return code;
+}
+thread_local int rejectedSqlCopyAllocations = 0;
+void* rejectSqlCopyMalloc(int64_t size) {
+  if (size == rejectedSqlCopySize) {
+    ++rejectedSqlCopyAllocations;
+    terrno = TSDB_CODE_OUT_OF_MEMORY;
+    return nullptr;
+  }
+  return taosMemCalloc(1, size);
+}
+Stub* parseMetaFreeStub = nullptr;
+SMetaData* watchedParseMeta = nullptr;
+int watchedParseMetaFrees = 0;
+void countParseMetaFree(SMetaData* meta) {
+  if (meta == watchedParseMeta) ++watchedParseMetaFrees;
+  parseMetaFreeStub->reset(catalogFreeMetaData);
+  catalogFreeMetaData(meta);
+  parseMetaFreeStub->set(catalogFreeMetaData, countParseMetaFree);
+}
+Stub* refreshQueryStub = nullptr;
+int refreshQueryCalls = 0;
+int32_t countQueryRefresh(SQuery* query) {
+  ++refreshQueryCalls;
+  refreshQueryStub->reset(qStmtRefreshQuery2);
+  int32_t code = qStmtRefreshQuery2(query);
+  refreshQueryStub->set(qStmtRefreshQuery2, countQueryRefresh);
+  return code;
+}
+Stub* legacyOutputStub = nullptr;
+int32_t failLegacyFinalOutput(SQuery* query, SHashObj* hash, SArray* blocks) {
+  legacyOutputStub->reset(qBuildStmtFinOutput);
+  int32_t code = qBuildStmtFinOutput(query, hash, blocks);
+  return code == 0 ? TSDB_CODE_OUT_OF_MEMORY : code;
+}
+thread_local bool failLegacyResetHash = false;
+void* failLegacyResetMalloc(int64_t size) {
+  if (failLegacyResetHash) {
+    failLegacyResetHash = false;
+    terrno = TSDB_CODE_OUT_OF_MEMORY;
+    return nullptr;
+  }
+  return taosMemCalloc(1, size);
+}
+extern "C" int32_t stmtResetStmt(STscStmt*);
+extern "C" int32_t stmtAsyncOutput(STscStmt*, void*);
+void printMonitorTestFailures();
+tsem_t resetPackingEntered;
+tsem_t resetPackingRelease;
+tsem_t resetWaitEntered;
+tsem_t resetStatusRelease;
+Stub* resetPackingStub = nullptr;
+Stub* resetJoinStub = nullptr;
+STscStmt* resetLegacyStatement = nullptr;
+STscStmt2* resetSchemaStatement = nullptr;
+std::atomic<bool> resetPackingFinished{false};
+std::atomic<bool> pauseSchemaCleanup{false};
+std::atomic<bool> failPausedLegacyPacking{false};
+std::atomic<bool> pauseLegacyStatusCheck{false};
+std::atomic<bool> observeAsyncWorkerWait{false};
+thread_local bool resetPreparer = false;
+std::atomic<int> sequentialPackingCalls{0};
+std::atomic<STscStmt*> sequentialPackingStatement{nullptr};
+int32_t failSequentialLegacyPacking(SQuery*, SHashObj*, STableColsData*, STableDataCxt*, SStbInterlaceInfo*) {
+  int index = sequentialPackingCalls.fetch_add(1);
+  (void)tsem_post(&resetPackingEntered);
+  if (tsem_timewait(&resetPackingRelease, 5000) != 0) std::_Exit(125);
+  return index == 0 ? TSDB_CODE_OUT_OF_MEMORY : TSDB_CODE_INVALID_PARA;
+}
+void captureLegacyPackingSnapshot(STscObj* conn, bool killed, int32_t code, int8_t type) {
+  captureInsertSqlReqLog(conn, killed, code, type);
+  STscStmt* statement = sequentialPackingStatement.load();
+  if (statement != nullptr && conn->id == monitoredConnId.load() && type == MONITORSQLTYPEINSERT) {
+    (void)tsem_post(&resetPackingRelease);
+    int64_t deadline = taosGetTimestampMs() + 5000;
+    while (atomic_load_64(&statement->sql.siInfo.tbRemainNum) != 0) {
+      if (taosGetTimestampMs() >= deadline) std::_Exit(125);
+      taosUsleep(1);
+    }
+  }
+}
+void observeLegacyExecSleep(int32_t microseconds) {
+  if (resetPreparer) {
+    resetPreparer = false;
+    (void)tsem_post(&resetWaitEntered);
+  }
+  std::this_thread::sleep_for(std::chrono::microseconds(microseconds));
+}
+int32_t pauseLegacyPackingForReset(STscStmt* statement, void* param) {
+  (void)tsem_post(&resetPackingEntered);
+  if (tsem_timewait(&resetPackingRelease, 5000) != 0) std::_Exit(125);
+  resetPackingStub->reset(stmtAsyncOutput);
+  Stub failure;
+  if (failPausedLegacyPacking.load()) failure.set(qAppendStmtTableOutput, failLegacyPacking);
+  int32_t code = stmtAsyncOutput(statement, param);
+  resetPackingFinished.store(true);
+  return code;
+}
+int32_t observeLegacyResetJoin(TdThread thread, void** result) {
+  if (resetPreparer) (void)tsem_post(&resetWaitEntered);
+  resetJoinStub->reset(taosThreadJoin);
+  return taosThreadJoin(thread, result);
+}
+void observeResetCleanup(const char*, int32_t, int32_t, const char* format, ...) {
+  if (resetPreparer && strstr(format, "stmt:%p, the %dth:%d %s") != nullptr &&
+      pauseLegacyStatusCheck.exchange(false)) {
+    (void)tsem_post(&resetWaitEntered);
+    if (tsem_timewait(&resetStatusRelease, 5000) != 0) std::_Exit(125);
+  }
+  bool legacy = strstr(format, "stmt:%p, start to free SQL info") != nullptr;
+  bool schema = strstr(format, "stmt2:%p, end to free SQL info") != nullptr;
+  if (!legacy && !schema) return;
+  va_list args;
+  va_start(args, format);
+  void* statement = va_arg(args, void*);
+  va_end(args);
+  if (legacy && statement == resetLegacyStatement && resetPreparer) {
+    EXPECT_TRUE(resetPackingFinished.load());
+    if (::testing::Test::HasFailure()) {
+      printMonitorTestFailures();
+      std::_Exit(1);
+    }
+  }
+  if (schema && statement == resetSchemaStatement && pauseSchemaCleanup.exchange(false)) {
+    (void)tsem_post(&resetPackingEntered);
+    if (tsem_timewait(&resetPackingRelease, 5000) != 0) std::_Exit(125);
+  }
+}
+void* poisonLegacyQueueMalloc(int64_t size) {
+  void* memory = taosMemCalloc(1, size);
+  if (memory != nullptr && size == sizeof(SStmtQNode) * 1000) memset(memory, 0xa5, size);
+  return memory;
+}
+int32_t failCloseSemaphoreWait(tsem_t*) {
+  errno = EINVAL;
+  return TSDB_CODE_OUT_OF_MEMORY;
+}
+int32_t stopAfterInsertTargets(SQuery*, SHashObj*, SHashObj*) { return TSDB_CODE_APP_ERROR; }
+std::vector<uint8_t> recordedSchemaBind;
+int32_t schemaRecorderRunning() { return WLR_STATE_RUNNING; }
+int32_t captureSchemaBind(const SWorkloadBeginArgs* args, SWorkloadCallToken*) {
+  if (args->apiType == WLR_API_STMT2_BIND_PARAM || args->apiType == WLR_API_STMT2_BIND_PARAM_A) {
+    recordedSchemaBind.clear();
+    if (args->bindDesc != nullptr && args->bindDescLen > 0) {
+      const auto* bytes = static_cast<const uint8_t*>(args->bindDesc);
+      recordedSchemaBind.assign(bytes, bytes + args->bindDescLen);
+    }
+  }
+  return 0;
+}
+Stub* legacyRestoreStub = nullptr;
+Stub* legacyBindColsStub = nullptr;
+STscStmt* legacyRestoreStatement = nullptr;
+tsem_t legacyRestoreEntered;
+tsem_t legacyRestoreRelease;
+tsem_t legacyRestoreFinished;
+std::atomic<bool> pauseLegacyRestore{false};
+int32_t pauseLegacyCacheRestore(STscStmt* statement, void* param) {
+  auto* node = static_cast<SStmtQNode*>(param);
+  if (node->restoreTbCols && pauseLegacyRestore.exchange(false)) {
+    (void)tsem_post(&legacyRestoreEntered);
+    if (tsem_timewait(&legacyRestoreRelease, 5000) != 0) std::_Exit(125);
+    legacyRestoreStub->reset(stmtAsyncOutput);
+    int32_t code = stmtAsyncOutput(statement, param);
+    (void)tsem_post(&legacyRestoreFinished);
+    return code;
+  }
+  legacyRestoreStub->reset(stmtAsyncOutput);
+  int32_t code = stmtAsyncOutput(statement, param);
+  legacyRestoreStub->set(stmtAsyncOutput, pauseLegacyCacheRestore);
+  return code;
+}
+int32_t bindWhileLegacyCacheRestores(void* block, SArray* columns, TAOS_MULTI_BIND* binds, char* message,
+                                    int32_t messageLength, STSchema** schema, SBindInfo* bindInfo, void* charset) {
+  legacyBindColsStub->reset(qBindStmtStbColsValue);
+  int32_t code = qBindStmtStbColsValue(block, columns, binds, message, messageLength, schema, bindInfo, charset);
+  if (code != 0) return code;
+  EXPECT_EQ(taosArrayGetSize(columns), 1);
+  (void)tsem_post(&legacyRestoreRelease);
+  if (tsem_timewait(&legacyRestoreFinished, 5000) != 0) std::_Exit(125);
+  auto* slot = static_cast<SArray*>(taosArrayGetP(legacyRestoreStatement->sql.siInfo.pTableCols,
+                                                 legacyRestoreStatement->sql.siInfo.pTableColsIdx - 1));
+  EXPECT_EQ(slot, columns);
+  EXPECT_EQ(taosArrayGetSize(slot), 1);
+  return ::testing::Test::HasFailure() ? TSDB_CODE_APP_ERROR : 0;
+}
+Stub* legacyResetStub = nullptr;
+int32_t resetWithAllocationFailure(STscStmt* stmt) {
+  legacyResetStub->reset(stmtResetStmt);
+  failLegacyResetHash = true;
+  return stmtResetStmt(stmt);
+}
+extern "C" void clientSlowQueryLog(int64_t, const char*, SQL_RESULT_CODE, int64_t);
+extern "C" int32_t hbBuildQueryDesc(SQueryHbReqBasic*, STscObj*);
+
+int32_t failAppendStmt2Output(SQuery*, SHashObj*, STableColsData*, STableDataCxt*,
+                             SStbInterlaceInfo*, SVCreateTbReq* createReq) {
+  if (createReq != nullptr) {
+    tdDestroySVCreateTbReq(createReq);
+    taosMemoryFree(createReq);
+  }
+  return TSDB_CODE_OUT_OF_MEMORY;
+}
+
+std::atomic<int32_t> resetDataBlockCalls{0};
+int32_t failResetStmtDataBlock(STableDataCxt*, bool) {
+  resetDataBlockCalls.fetch_add(1);
+  return TSDB_CODE_OUT_OF_MEMORY;
+}
+
+std::atomic<STscStmt2*> enqueueWaitStmt{nullptr};
+AsyncBindWaitArgs* enqueueWaitArgs = nullptr;
+
+void pauseAfterMonitorEnqueue(const char*, int32_t, int32_t, const char* format, ...) {
+  // The queue trace is after the real enqueue and before insertBatchPending is
+  // set. Pause only that statement; the real background packer can still fail.
+  if (strstr(format, "stmt2:%p, enqueue param:") == nullptr) return;
+  va_list args;
+  va_start(args, format);
+  STscStmt2* stmt = va_arg(args, STscStmt2*);
+  va_end(args);
+  if (stmt == enqueueWaitStmt) {
+    (void)tsem_post(&enqueueWaitArgs->enteredSem);
+    (void)tsem_wait(&enqueueWaitArgs->releaseSem);
+  }
+}
+
+// Observe the real wait boundary, while exec still owns the bind mutex.
+tsem_t execBindWaitSem;
+thread_local bool observeExecBindWait = false;
+int32_t observeMonitorCondWait(TdThreadCond* cond, TdThreadMutex* mutex) {
+  if (observeExecBindWait && enqueueWaitStmt != nullptr &&
+      cond == &enqueueWaitStmt.load()->asyncBindParam.waitCond) {
+    (void)tsem_post(&execBindWaitSem);
+  }
+#ifdef __USE_WIN_THREAD
+  return SleepConditionVariableCS(cond, mutex, INFINITE) ? 0 : EINVAL;
+#else
+  int32_t code = pthread_cond_wait(cond, mutex);
+  return code == 0 ? 0 : TAOS_SYSTEM_ERROR(code);
+#endif
+}
+
+struct BindExecMonitorResult {
+  TAOS_STMT2* stmt;
+  QueryMonitorResult result;
+};
+void execFromMonitorBindCallback(void* param, TAOS_RES*, int) {
+  auto* result = static_cast<BindExecMonitorResult*>(param);
+  result->result.code = taos_stmt2_exec(result->stmt, nullptr);
+  (void)tsem_post(&result->result.sem);
+}
+
+std::atomic<int32_t> refreshFailureCalls{0};
+int32_t failMonitorQueryRefresh(SQuery*) {
+  refreshFailureCalls.fetch_add(1);
+  return TSDB_CODE_OUT_OF_MEMORY;
+}
+
+Stub* connectRegistrationStub = nullptr;
+std::atomic<int32_t> connectSnapshotChecks{0};
+std::atomic<bool> connectSnapshotEnabled{false};
+std::atomic<int32_t> connectPriorRegistrations{-1};
+int32_t inspectMonitorBeforeHeartbeat(SAppHbMgr* mgr, int64_t ref, const char* user,
+                                     const char* token, int64_t cluster, int8_t type) {
+  // The caller holds clientHbMgr.lock. The heartbeat thread skips managers with
+  // no registered connections, so this snapshot cannot come from a heartbeat.
+  connectPriorRegistrations.store(atomic_load_32(&mgr->connKeyCnt));
+  connectSnapshotEnabled.store(clientMonitorEnabled(mgr->pAppInstInfo));
+  connectSnapshotChecks.fetch_add(1);
+  connectRegistrationStub->reset(hbRegisterConn);
+  return hbRegisterConn(mgr, ref, user, token, cluster, type);
+}
+
+tsem_t reprepareExecWaitSem;
+int32_t observeReprepareSemWait(tsem_t* sem) {
+  if (enqueueWaitStmt != nullptr && sem == &enqueueWaitStmt.load()->asyncExecSem &&
+      observeAsyncWorkerWait.exchange(false)) {
+    (void)tsem_post(&resetWaitEntered);
+  }
+  if (observeExecBindWait && enqueueWaitStmt != nullptr && sem == &enqueueWaitStmt.load()->asyncExecSem) {
+    (void)tsem_post(&reprepareExecWaitSem);
+  }
+  int32_t code;
+  do {
+    code = tsem_timewait(sem, 10000);
+  } while (code == TSDB_CODE_TIMEOUT_ERROR);
+  return code;
+}
+struct ReprepareCallbacks {
+  TAOS_STMT2* stmt;
+  AsyncBindWaitArgs bind;
+  AsyncBindWaitArgs exec;
+  int bindExecCode;
+};
+void dispatchFromPausedBind(void* param, TAOS_RES*, int code) {
+  auto* args = static_cast<ReprepareCallbacks*>(param);
+  args->bind.bindCode = code;
+  (void)tsem_post(&args->bind.enteredSem);
+  if (tsem_timewait(&args->bind.releaseSem, 5000) != TSDB_CODE_SUCCESS) std::_Exit(125);
+  args->bindExecCode = taos_stmt2_exec(args->stmt, nullptr);
+}
+void pauseSuccessfulExec(void* param, TAOS_RES*, int code) {
+  auto* args = static_cast<ReprepareCallbacks*>(param);
+  args->exec.bindCode = code;
+  (void)tsem_post(&args->exec.enteredSem);
+  if (tsem_timewait(&args->exec.releaseSem, 5000) != TSDB_CODE_SUCCESS) std::_Exit(125);
+}
+
+int32_t flipMonitorDuringCleanup(STableDataCxt*, bool) {
+  slowLogTestConfig.tsEnableMonitor = !slowLogTestConfig.tsEnableMonitor;
+  return TSDB_CODE_OUT_OF_MEMORY;
+}
+
+extern "C" {
+extern SRWLatch monitorLock;
+extern SHashObj* monitorCounterHash;
+}
+// Read and clear the real metric sample under the same lock as monitorCounterInc.
+// The test config sets a one-day send interval before creating the client.
+double takeMonitorCounter(int64_t clusterId, const char* type, bool slow = false, const char* onlyBucket = nullptr) {
+  double value = -1;
+  taosWLockLatch(&monitorLock);
+  auto** monitor = static_cast<MonitorClient**>(taosHashGet(monitorCounterHash, &clusterId, sizeof(clusterId)));
+  if (monitor != nullptr && *monitor != nullptr) {
+    const char* name = slow ? "taos_slow_sql:count" : "taos_sql_req:count";
+    auto** counter = static_cast<taos_counter_t**>(taosHashGet((*monitor)->counters, name, strlen(name)));
+    if (counter != nullptr && *counter != nullptr) {
+      std::string cluster = std::to_string(clusterId);
+      const char* labels[] = {cluster.c_str(), type, "root", "Success"};
+      if (slow) {
+        value = 0;
+        for (const char* bucket : {"0-3s", "3-10s", "10-100s", "100-1000s", "1000s-"}) {
+          if (onlyBucket != nullptr && strcmp(bucket, onlyBucket) != 0) continue;
+          const char* slowLabels[] = {cluster.c_str(), "root", "Success", bucket};
+          auto* sample = taos_metric_sample_from_labels(*counter, slowLabels);
+          double count = 0;
+          if (sample != nullptr) (void)taos_metric_sample_exchange(sample, 0, &count);
+          value += count;
+        }
+      } else {
+        auto* sample = taos_metric_sample_from_labels(*counter, labels);
+        if (sample != nullptr) (void)taos_metric_sample_exchange(sample, 0, &value);
+      }
+    }
+  }
+  taosWUnLockLatch(&monitorLock);
+  return value;
+}
+
+double takeInsertCounter(int64_t clusterId) { return takeMonitorCounter(clusterId, "insert"); }
+
+struct CloseInsertCallback {
+  TAOS* connection;
+  QueryMonitorResult result;
+};
+void closeConnectionAfterInsert(void* param, TAOS_RES* result, int code) {
+  auto* data = static_cast<CloseInsertCallback*>(param);
+  data->result.code = code;
+  data->result.result = result;
+  taos_close(data->connection);
+  (void)tsem_post(&data->result.sem);
+}
+
+std::string capturedSlowSql;
+std::string capturedLocalSlowSql;
+std::string capturedSlowDuration;
+std::string capturedSlowDb;
+std::vector<std::string> capturedSlowJson;
+int64_t capturedSlowQueryTime = -1;
+void captureLocalSlowLog(const char* format, ...) {
+  if (!useSlowLogTestConfig) return;
+  char buffer[TSDB_SLOW_LOG_MAX_LEN + 1024];
+  va_list args;
+  va_start(args, format);
+  vsnprintf(buffer, sizeof(buffer), format, args);
+  va_end(args);
+  const char* sql = strstr(buffer, "SQL:");
+  EXPECT_NE(sql, nullptr);
+  if (sql != nullptr) capturedLocalSlowSql = sql + 4;
+}
+void captureSlowCounter(int64_t, const char* name, const char** labels) {
+  if (useSlowLogTestConfig && strcmp(name, "taos_slow_sql:count") == 0) capturedSlowDuration = labels[3];
+}
+thread_local bool failSlowLogAllocation = false;
+thread_local int failedSlowLogAllocations = 0;
+void* failSlowLogMalloc(int64_t size) {
+  if (failSlowLogAllocation && size == 1024 * 1024 + 128) {
+    ++failedSlowLogAllocations;
+    terrno = TSDB_CODE_OUT_OF_MEMORY;
+    return nullptr;
+  }
+  return taosMemCalloc(1, size);
+}
+bool slowLogDiskAvailable() { return true; }
+int64_t capturedSlowRows = -1;
+std::atomic<int32_t> capturedSlowLogs{0};
+int32_t captureMonitorSlowLog(MonitorSlowLogData data) {
+  if (data.type == SLOW_LOG_WRITE) {
+    cJSON* json = cJSON_Parse(data.data);
+    EXPECT_NE(json, nullptr);
+    if (json != nullptr) {
+      cJSON* sql = cJSON_GetObjectItem(json, "sql");
+      cJSON* rows = cJSON_GetObjectItem(json, "rows_num");
+      cJSON* db = cJSON_GetObjectItem(json, "db");
+      cJSON* queryTime = cJSON_GetObjectItem(json, "query_time");
+      EXPECT_TRUE(cJSON_IsString(db));
+      EXPECT_TRUE(cJSON_IsNumber(queryTime));
+      if (cJSON_IsString(db)) capturedSlowDb = db->valuestring;
+      if (cJSON_IsNumber(queryTime)) capturedSlowQueryTime = static_cast<int64_t>(queryTime->valuedouble);
+      capturedSlowJson.emplace_back(data.data);
+      EXPECT_TRUE(cJSON_IsString(sql));
+      EXPECT_TRUE(cJSON_IsNumber(rows));
+      if (cJSON_IsString(sql)) capturedSlowSql = sql->valuestring;
+      if (cJSON_IsNumber(rows)) capturedSlowRows = static_cast<int64_t>(rows->valuedouble);
+      cJSON_Delete(json);
+    }
+    taosMemoryFree(data.data);
+    capturedSlowLogs.fetch_add(1);
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+// Wait until the held reference is the last, then report on this test thread.
+bool releaseClosedMonitorRequest(int64_t ref) {
+  bool ready = false;
+  for (int i = 0; i < 500; ++i) {
+    int32_t count = 0, removed = 0;
+    if (taosQueryRefState(clientReqRefPool, ref, &count, &removed) == 2 && count == 1 && removed) {
+      ready = true;
+      break;
+    }
+    taosMsleep(10);
+  }
+  releaseRequest(ref);
+  return ready;
+}
+
+// Take the final release on the test thread, so all reporting assertions are synchronized.
+bool releaseMonitorRequest(std::unique_ptr<TAOS_RES, decltype(&taos_free_result)>& result) {
+  int64_t ref = static_cast<SRequestObj*>(result.get())->self;
+  if (acquireRequest(ref) == nullptr) return false;
+  result.reset();
+  return releaseClosedMonitorRequest(ref);
+}
+
+thread_local int64_t failingCallocSize = 0;
+thread_local int32_t failedCallocCount = 0;
+
+void* failSelectedMonitorCalloc(int64_t num, int64_t size) {
+  if (num == 1 && size == failingCallocSize) {
+    ++failedCallocCount;
+    terrno = TSDB_CODE_OUT_OF_MEMORY;
+    return nullptr;
+  }
+  void* result = taosMemMalloc(num * size);
+  if (result != nullptr) memset(result, 0, num * size);
+  return result;
+}
+
+int32_t rejectMonitorTxnSlot(SRequestObj* request) {
+  return request->pTscObj->id == monitoredConnId.load() ? TSDB_CODE_TXN_CONCURRENT_STMT : TSDB_CODE_SUCCESS;
+}
+
+int32_t delayedFetchResult(SRequestObj* request, __taos_async_fn_t callback, void* param) {
+  measuredFetchCalls.fetch_add(1);
+  int64_t startedNs = taosGetMonoTimestampNs();
+  taosMsleep(30);
+  measuredFetchUs.store((taosGetMonoTimestampNs() - startedNs) / 1000);
+  request->body.resInfo.completed = true;
+  callback(param, request, 0);
+  return TSDB_CODE_SUCCESS;
+}
+
+bool enableTestMonitor(TAOS* taos, bool* wasEnabled) {
+  STscObj* conn = acquireTscObj(*(int64_t*)taos);
+  if (conn == nullptr) return false;
+  *wasEnabled = clientMonitorEnabled(conn->pAppInfo);
+  monitoredConnId.store(conn->id);
+  releaseTscObj(*(int64_t*)taos);
+  return true;
+}
+
+void restoreTestMonitor(TAOS*, bool) {
+  monitoredConnId.store(0);
+}
+#endif
+
+void queryMonitorCallback(void* param, TAOS_RES* res, int code) {
+  QueryMonitorResult* result = static_cast<QueryMonitorResult*>(param);
+  result->code = code;
+  result->stmtType = res == nullptr ? -1 : static_cast<SRequestObj*>(res)->stmtType;
+  result->start = res == nullptr ? 0 : static_cast<SRequestObj*>(res)->metric.start;
+  result->result = res;
+  (void)tsem_post(&result->sem);
+}
+
+#if defined(LINUX) || defined(WINDOWS)
+void querySchemaFieldsInCallback(void* param, TAOS_RES* res, int code) {
+  int insert = 0;
+  EXPECT_EQ(taos_stmt2_is_insert(resetSchemaStatement, &insert), 0);
+  EXPECT_EQ(insert, 1);
+  int count = 0;
+  TAOS_FIELD_ALL* fields = nullptr;
+  EXPECT_EQ(taos_stmt2_get_fields(resetSchemaStatement, &count, &fields), 0);
+  EXPECT_GT(count, 0);
+  taos_stmt2_free_fields(resetSchemaStatement, fields);
+  queryMonitorCallback(param, res, code);
+}
+#endif
+
+// Consume asynchronously until EOF before publishing the result to the test.
+void unionMonitorFetchCallback(void* param, TAOS_RES* res, int rows) {
+  auto* result = static_cast<QueryMonitorResult*>(param);
+  if (rows > 0) {
+    result->rows += rows;
+    taos_fetch_rows_a(res, unionMonitorFetchCallback, param);
+  } else {
+    result->code = rows;
+    (void)tsem_post(&result->sem);
+  }
+}
+
+void unionMonitorQueryCallback(void* param, TAOS_RES* res, int code) {
+  auto* result = static_cast<QueryMonitorResult*>(param);
+  result->result = res;
+  result->code = code;
+  result->rows = 0;
+  if (code == 0) taos_fetch_rows_a(res, unionMonitorFetchCallback, param);
+  else (void)tsem_post(&result->sem);
+}
+
+// The user callback precedes batch finalization and semaphore publication.
+// Observe that publication before inspecting or reusing statement internals.
+void waitMonitorExecCleanup(TAOS_STMT2* stmt) {
+  auto* internal = static_cast<STscStmt2*>(stmt);
+  if (tsem_timewait(&internal->asyncExecSem, 5000) != TSDB_CODE_SUCCESS) std::_Exit(125);
+  if (tsem_post(&internal->asyncExecSem) != TSDB_CODE_SUCCESS) std::_Exit(125);
+}
+
+class Stmt2MonitorTest : public ::testing::Test {
+ public:
+  void initializeMonitorHook(bool enabled, int allocationHook) {
+#if defined(LINUX) || defined(WINDOWS)
+    if (enabled) monitorStub_.set(clientGetMonitorParas, testMonitorParas);
+    if (allocationHook == 1) {
+      monitorStub_.set(taosMemMalloc, failSlowLogMalloc);
+      monitorStub_.set(osLogSpaceSufficient, slowLogDiskAvailable);
+    } else if (allocationHook == 2) {
+      monitorStub_.set(taosMemCalloc, failSelectedMonitorCalloc);
+    } else if (allocationHook == 3) {
+      monitorStub_.set(taosPrintLog, pauseAfterMonitorEnqueue);
+      monitorStub_.set(taosThreadCondWait, observeMonitorCondWait);
+    } else if (allocationHook == 4) {
+      monitorStub_.set(taosThreadCondWait, observeMonitorCondWait);
+      monitorStub_.set(tsem_wait, observeReprepareSemWait);
+      monitorStub_.set(taosPrintLog, observeResetCleanup);
+    } else if (allocationHook == 9) {
+      monitorStub_.set(taosPrintLog, observeResetCleanup);
+    } else if (allocationHook == 10) {
+      monitorStub_.set(taosThreadCreate, createThreadWithSchemaFailure);
+      monitorStub_.set(sqlReqLog, captureInsertSqlReqLog);
+      monitorStub_.set(monitorPutData2MonitorQueue, captureMonitorSlowLog);
+    } else if (allocationHook == 11) {
+      monitorStub_.set(qAppendStmtTableOutput, failSequentialLegacyPacking);
+      monitorStub_.set(sqlReqLog, captureLegacyPackingSnapshot);
+    } else if (allocationHook == 12) {
+      monitorStub_.set(sqlReqLog, captureInsertSqlReqLog);
+    } else if (allocationHook == 7) {
+      monitorStub_.set(taosMemMalloc, failUpdateOriginalCopy);
+    } else if (allocationHook == 6) {
+      monitorStub_.set(taosMemMalloc, failLegacyResetMalloc);
+    } else if (allocationHook == 8) {
+      monitorStub_.set(taosStrdupi, failInterlaceCacheCopy);
+      monitorStub_.set(sqlReqLog, captureInsertSqlReqLog);
+      monitorStub_.set(monitorPutData2MonitorQueue, captureMonitorSlowLog);
+    } else if (allocationHook == 5) {
+      monitorStub_.set(sqlReqLog, captureTimedInsertSqlReqLog);
+      monitorStub_.set(monitorPutData2MonitorQueue, captureMonitorSlowLog);
+    }
+#endif
+  }
+  void cleanup() { TearDown(); }
+  void runInterlaceSchemaRetry(bool usingClause, bool mixed, bool async, bool failCache = false,
+                               bool failThread = false);
+  void runSchemaCleanupReader(int operation);
+
+ protected:
+  TAOS* taos_ = nullptr;
+  TAOS_STMT2* stmt_ = nullptr;
+  QueryMonitorResult callback_ = {};
+  bool callbackSemReady_ = false;
+  bool monitorSemReady_ = false;
+  bool monitorEnabled_ = false;
+  bool monitorChanged_ = false;
+  std::unique_ptr<Stmt2AsyncDeadline> asyncDeadline_;
+#if defined(LINUX) || defined(WINDOWS)
+  Stub monitorStub_;
+#endif
+
+  void startAsyncDeadline() {
+    asyncDeadline_.reset(new Stmt2AsyncDeadline);
+  }
+
+  void TearDown() override {
+#if defined(LINUX) || defined(WINDOWS)
+    if (monitorChanged_ && taos_ != nullptr) restoreTestMonitor(taos_, monitorEnabled_);
+    if (monitorSemReady_) tsem_destroy(&monitorLogSem);
+#endif
+    if (stmt_ != nullptr) taos_stmt2_close(stmt_);
+    if (callbackSemReady_) tsem_destroy(&callback_.sem);
+    if (taos_ != nullptr) taos_close(taos_);
+    asyncDeadline_.reset();
+  }
+};
+
+// Re-exec isolates hard timeouts and hooks from the parent test process. The
+// usual monitor gate is local to the child. Tests that change the real server
+// configuration additionally retain a restoration guard in the parent.
+#if defined(LINUX) || defined(WINDOWS)
+constexpr bool stmt2MonitorHooksSupported = true;
+#else
+constexpr bool stmt2MonitorHooksSupported = false;
+#endif
+
+void printMonitorTestFailures() {
+  const auto* result = ::testing::UnitTest::GetInstance()->current_test_info()->result();
+  for (int i = 0; i < result->total_part_count(); ++i) {
+    const auto& part = result->GetTestPartResult(i);
+    if (part.failed()) fprintf(stderr, "%s:%d: %s\n", part.file_name(), part.line_number(), part.message());
+  }
+}
+
+#define STMT2_MONITOR_TEST_IMPL(name, needsHook, changesMonitor, mockMonitor, allocationHook)     \
+  class Stmt2MonitorWorker_##name : public Stmt2MonitorTest {                                     \
+   public:                                                                                        \
+    void run();                                                                                   \
+    void TestBody() override {}                                                                   \
+  };                                                                                              \
+  TEST_F(Stmt2MonitorTest, name) {                                                                \
+    if (needsHook && !stmt2MonitorHooksSupported) GTEST_SKIP() << "client hook unsupported";      \
+    MonitorServerRestore serverMonitor;                                                           \
+    if (changesMonitor) ASSERT_TRUE(serverMonitor.initialize());                                  \
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";                                       \
+    ASSERT_EXIT({                                                                                 \
+      {                                                                                           \
+      Stmt2MonitorWorker_##name worker;                                                           \
+      worker.initializeMonitorHook(mockMonitor, allocationHook);                                  \
+      worker.run();                                                                               \
+      worker.cleanup();                                                                           \
+      taos_cleanup();                                                                             \
+      }                                                                                           \
+      printMonitorTestFailures();                                                                 \
+      std::exit(::testing::Test::HasFailure() ? 1 : 0);                                           \
+    }, ::testing::ExitedWithCode(0), "");                                                         \
+  }                                                                                               \
+  void Stmt2MonitorWorker_##name::run()
+#define STMT2_MONITOR_TEST(name) STMT2_MONITOR_TEST_IMPL(name, false, false, true, 0)
+#define STMT2_MONITOR_HOOK_TEST(name) STMT2_MONITOR_TEST_IMPL(name, true, false, true, 0)
+
+
+struct ChainedColumnBind {
+  TAOS_STMT2* stmt;
+  TAOS_STMT2_BIND binds[3];
+  TAOS_STMT2_BIND* column;
+  TAOS_STMT2_BINDV bindv;
+  tsem_t done;
+  int index = 0;
+  int code = 0;
+  int64_t refs[3] = {};
+};
+void bindNextMonitorColumn(void* param, TAOS_RES*, int code) {
+  auto* data = static_cast<ChainedColumnBind*>(param);
+  data->code = code;
+  data->refs[data->index] = static_cast<STscStmt2*>(data->stmt)->exec.pRequest->self;
+  if (code == 0 && ++data->index < 3) {
+    data->column = &data->binds[data->index];
+    int nextCode = taos_stmt2_bind_param_a(data->stmt, &data->bindv, data->index, bindNextMonitorColumn, data);
+    if (nextCode == 0) return;
+    data->code = nextCode;
+  }
+  (void)tsem_post(&data->done);
+}
+
+STMT2_MONITOR_TEST(async_column_bind_reuses_one_request) {
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos_, "create database if not exists stmt2_monitor_test");
+  do_query(taos_, "drop table if exists stmt2_monitor_test.chain_t");
+  do_query(taos_, "create table stmt2_monitor_test.chain_t(ts timestamp, v int)");
+  do_query(taos_, "insert into stmt2_monitor_test.chain_t values(1700000000000,1)(1700000000001,5)(1700000000002,9)");
+  startAsyncDeadline();
+  TAOS_STMT2_OPTION option = {};
+  stmt_ = taos_stmt2_init(taos_, &option);
+  ASSERT_EQ(taos_stmt2_prepare(stmt_,
+      "select v from stmt2_monitor_test.chain_t where v>=? and v<=? and v=?", 0), 0);
+  int values[] = {2, 8, 5};
+  int len = sizeof(values[0]);
+  ChainedColumnBind data = {};
+  data.stmt = stmt_;
+  for (int i = 0; i < 3; ++i) data.binds[i] = {TSDB_DATA_TYPE_INT, &values[i], &len, nullptr, 1};
+  data.column = data.binds;
+  data.bindv = {1, nullptr, nullptr, &data.column};
+  ASSERT_EQ(tsem_init(&data.done, 0, 0), 0);
+  int64_t previous = 0;
+  for (int batch = 0; batch < 2; ++batch) {
+    data.index = 0;
+    data.column = data.binds;
+    ASSERT_EQ(taos_stmt2_bind_param_a(stmt_, &data.bindv, 0, bindNextMonitorColumn, &data), 0);
+    if (tsem_timewait(&data.done, 5000) != 0) std::_Exit(125);
+    ASSERT_EQ(data.code, 0);
+    EXPECT_EQ(data.refs[0], data.refs[1]);
+    EXPECT_EQ(data.refs[1], data.refs[2]);
+    EXPECT_NE(data.refs[0], previous);
+    previous = data.refs[0];
+    ASSERT_EQ(taos_stmt2_exec(stmt_, nullptr), 0);
+    TAOS_RES* result = static_cast<STscStmt2*>(stmt_)->exec.pRequest;
+    TAOS_ROW row = taos_fetch_row(result);
+    ASSERT_NE(row, nullptr);
+    ASSERT_NE(row[0], nullptr);
+    EXPECT_EQ(*static_cast<int*>(row[0]), 5);
+    EXPECT_EQ(taos_fetch_row(result), nullptr);
+  }
+  ASSERT_EQ(taos_stmt2_close(stmt_), 0);
+  stmt_ = nullptr;
+  tsem_destroy(&data.done);
+}
+
+STMT2_MONITOR_HOOK_TEST(column_bind_metadata_preserves_request_and_refreshes_once) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos_, "create database if not exists stmt2_monitor_test");
+  do_query(taos_, "drop table if exists stmt2_monitor_test.chain_t");
+  do_query(taos_, "create table stmt2_monitor_test.chain_t(ts timestamp,v int)");
+  do_query(taos_, "insert into stmt2_monitor_test.chain_t values(1700000000000,1)(1700000000001,5)(1700000000002,9)");
+  TAOS_STMT2_OPTION option = {};
+  stmt_ = taos_stmt2_init(taos_, &option);
+  ASSERT_EQ(taos_stmt2_prepare(stmt_,
+      "select v from stmt2_monitor_test.chain_t where v>=? and v<=? and v=?", 0), 0);
+  int values[] = {2, 8, 5};
+  int len = sizeof(values[0]);
+  TAOS_STMT2_BIND bind = {TSDB_DATA_TYPE_INT, &values[0], &len, nullptr, 1};
+  TAOS_STMT2_BIND* column = &bind;
+  TAOS_STMT2_BINDV bindv = {1, nullptr, nullptr, &column};
+  auto* internal = static_cast<STscStmt2*>(stmt_);
+  Stub refreshStub;
+  refreshQueryStub = &refreshStub;
+  refreshStub.set(qStmtRefreshQuery2, countQueryRefresh);
+  for (bool reverse : {false, true}) {
+    int64_t ref = 0;
+    refreshQueryCalls = 0;
+    for (int index : {0, 1, 2}) {
+      int col = reverse ? (index + 2) % 3 : index;
+      bind.buffer = &values[col];
+      ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, col), 0);
+      if (index == 0) ref = internal->exec.pRequest->self;
+      EXPECT_EQ(internal->exec.pRequest->self, ref);
+      // A partial batch must not clone the executable tree.
+      EXPECT_EQ(refreshQueryCalls, index == 2 ? 1 : 0);
+      int count = 0;
+      TAOS_FIELD_ALL* fields = nullptr;
+      ASSERT_EQ(taos_stmt2_get_fields(stmt_, &count, &fields), 0);
+      taos_stmt2_free_fields(stmt_, fields);
+      EXPECT_EQ(internal->exec.pRequest->self, ref);
+    }
+    ASSERT_EQ(taos_stmt2_exec(stmt_, nullptr), 0);
+    TAOS_RES* result = static_cast<STscStmt2*>(stmt_)->exec.pRequest;
+    TAOS_ROW row = taos_fetch_row(result);
+    ASSERT_NE(row, nullptr);
+    ASSERT_NE(row[0], nullptr);
+    EXPECT_EQ(*static_cast<int*>(row[0]), 5);
+    EXPECT_EQ(taos_fetch_row(result), nullptr);
+  }
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(insert_select_counts_and_stops_at_completion) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos_, "create database if not exists stmt2_monitor_test");
+  do_query(taos_, "create table if not exists stmt2_monitor_test.src(ts timestamp,v int)");
+  do_query(taos_, "create table if not exists stmt2_monitor_test.dst(ts timestamp,v int)");
+  std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> setup(
+      taos_query(taos_, "insert into stmt2_monitor_test.src values(now,1)"), taos_free_result);
+  ASSERT_EQ(taos_errno(setup.get()), 0);
+  ASSERT_TRUE(releaseMonitorRequest(setup));
+  auto* conn = acquireTscObj(*(int64_t*)taos_);
+  ASSERT_NE(conn, nullptr);
+  auto* summary = &conn->pAppInfo->summary;
+  releaseTscObj(conn->id);
+  const char* sql = "insert into stmt2_monitor_test.dst select * from stmt2_monitor_test.src";
+  for (bool literal : {false, true}) {
+    int64_t before = atomic_load_64((int64_t*)&summary->numOfInsertsReq);
+    SRequestObj* request = nullptr;
+    std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> result(nullptr, taos_free_result);
+    if (literal) {
+      TAOS_STMT2_OPTION option = {};
+      stmt_ = taos_stmt2_init(taos_, &option);
+      ASSERT_EQ(taos_stmt2_prepare(stmt_, sql, 0), 0);
+      ASSERT_EQ(taos_stmt2_exec(stmt_, nullptr), 0);
+      request = static_cast<STscStmt2*>(stmt_)->exec.pRequest;
+    } else {
+      result.reset(taos_query(taos_, sql));
+      ASSERT_EQ(taos_errno(result.get()), 0);
+      request = static_cast<SRequestObj*>(result.get());
+    }
+    EXPECT_EQ(atomic_load_64((int64_t*)&summary->numOfInsertsReq) - before, 1);
+    EXPECT_GE(request->metric.end, request->metric.start);
+    int64_t elapsed = TMAX(request->metric.end - request->metric.start, 0);
+    int64_t beforeTime = atomic_load_64((int64_t*)&summary->insertElapsedTime);
+    // Move both timestamps back to model result retention after completion.
+    atomic_store_64(&request->metric.start, atomic_load_64(&request->metric.start) - INT64_C(10000000));
+    if (request->metric.end) request->metric.end -= INT64_C(10000000);
+    if (literal) {
+      int64_t ref = request->self;
+      ASSERT_NE(acquireRequest(ref), nullptr);
+      ASSERT_EQ(taos_stmt2_close(stmt_), 0);
+      stmt_ = nullptr;
+      ASSERT_TRUE(releaseClosedMonitorRequest(ref));
+    } else {
+      ASSERT_TRUE(releaseMonitorRequest(result));
+    }
+    EXPECT_EQ(atomic_load_64((int64_t*)&summary->insertElapsedTime) - beforeTime, elapsed);
+  }
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(literal_insert_only_counts_execution_time) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos_, "create database if not exists stmt2_monitor_test");
+  do_query(taos_, "create table if not exists stmt2_monitor_test.literal_t(ts timestamp, v int)");
+  startAsyncDeadline();
+  for (bool execute : {false, true}) {
+    for (bool async : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "execute=" << execute << " async=" << async);
+      ASSERT_EQ(tsem_init(&callback_.sem, 0, 0), 0);
+      callbackSemReady_ = true;
+      TAOS_STMT2_OPTION option = {0, false, false, async ? queryMonitorCallback : nullptr, &callback_};
+      stmt_ = taos_stmt2_init(taos_, &option);
+      ASSERT_EQ(taos_stmt2_prepare(stmt_, "insert into stmt2_monitor_test.literal_t values(now,1)", 0), 0);
+      auto* request = static_cast<STscStmt2*>(stmt_)->exec.pRequest;
+      auto* summary = &request->pTscObj->pAppInfo->summary;
+      int64_t before = atomic_load_64((int64_t*)&summary->insertElapsedTime);
+      int64_t ref = request->self;
+      ASSERT_NE(acquireRequest(ref), nullptr);
+      int64_t expected = 0;
+      if (execute) {
+        ASSERT_EQ(taos_stmt2_exec(stmt_, nullptr), 0);
+        if (async) {
+          if (tsem_timewait(&callback_.sem, 5000) != 0) std::_Exit(125);
+          EXPECT_EQ(callback_.code, 0);
+        }
+        EXPECT_GE(request->metric.end, request->metric.start);
+        expected = TMAX(request->metric.end - request->metric.start, 0);
+        request->metric.end -= INT64_C(10000000);
+      }
+      atomic_store_64(&request->metric.start, atomic_load_64(&request->metric.start) - INT64_C(10000000));
+      ASSERT_EQ(taos_stmt2_close(stmt_), 0);
+      stmt_ = nullptr;
+      ASSERT_TRUE(releaseClosedMonitorRequest(ref));
+      EXPECT_EQ(atomic_load_64((int64_t*)&summary->insertElapsedTime) - before, expected);
+      tsem_destroy(&callback_.sem);
+      callbackSemReady_ = false;
+    }
+  }
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(fixed_insert_retains_target_database) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  for (const char* db : {"stmt2_monitor_live", "stmt2_monitor_archive"}) {
+    do_query(taos_, (std::string("create database if not exists ") + db).c_str());
+    do_query(taos_, (std::string("create table if not exists ") + db + ".t(ts timestamp,v int)").c_str());
+  }
+  do_query(taos_, "use stmt2_monitor_archive");
+  Stub logStub;
+  logStub.set(monitorPutData2MonitorQueue, captureMonitorSlowLog);
+  SlowLogConfigOverride override;
+  slowLogTestConfig = {};
+  slowLogTestConfig.tsEnableMonitor = true;
+  slowLogTestConfig.tsSlowLogScope = SLOW_LOG_TYPE_INSERT;
+  slowLogTestConfig.tsSlowLogMaxLen = 4096;
+  for (const char* excluded : {"stmt2_monitor_archive", "stmt2_monitor_live"}) {
+    tstrncpy(slowLogTestConfig.tsSlowLogExceptDb, excluded, sizeof(slowLogTestConfig.tsSlowLogExceptDb));
+    TAOS_STMT2_OPTION option = {};
+    stmt_ = taos_stmt2_init(taos_, &option);
+    ASSERT_EQ(taos_stmt2_prepare(stmt_, "insert into stmt2_monitor_live.t values(?,?)", 0), 0);
+    int64_t ts = taosGetTimestampMs();
+    int value = 1, tsLen = sizeof(ts), len = sizeof(value);
+    TAOS_STMT2_BIND binds[] = {{TSDB_DATA_TYPE_TIMESTAMP, &ts, &tsLen, nullptr, 1},
+                             {TSDB_DATA_TYPE_INT, &value, &len, nullptr, 1}};
+    TAOS_STMT2_BIND* columns = binds;
+    TAOS_STMT2_BINDV bindv = {1, nullptr, nullptr, &columns};
+    for (int batch = 0; batch < 2; ++batch) {
+      ++ts;
+      ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, -1), 0);
+      auto* request = static_cast<STscStmt2*>(stmt_)->exec.pRequest;
+      int64_t ref = request->self;
+      ASSERT_NE(acquireRequest(ref), nullptr);
+      ASSERT_EQ(taos_stmt2_exec(stmt_, nullptr), 0);
+      capturedSlowJson.clear();
+      ASSERT_TRUE(releaseClosedMonitorRequest(ref));
+      EXPECT_EQ(capturedSlowJson.size(), strcmp(excluded, "stmt2_monitor_live") == 0 ? 0 : 1);
+      if (!capturedSlowJson.empty()) EXPECT_NE(capturedSlowDb.find("stmt2_monitor_live"), std::string::npos);
+    }
+    ASSERT_EQ(taos_stmt2_close(stmt_), 0);
+    stmt_ = nullptr;
+  }
+#endif
+}
+
+// Re-exec guarantees no cached app instance for the 127.0.0.1 connection key.
+// Use the real gate; the parent restores the server even if the child crashes.
+STMT2_MONITOR_TEST_IMPL(real_monitor_connect_and_heartbeat_switch, true, true, false, 0) {
+#if defined(LINUX) || defined(WINDOWS)
+  forceTestMonitor.store(false);
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos, "create database if not exists stmt2_monitor_gate");
+  do_query(taos, "create table if not exists stmt2_monitor_gate.t (ts timestamp, v int)");
+  do_query(taos, "alter all dnodes 'monitor' '1'");
+  auto waitForMonitor = [](SAppInstInfo* app, bool enabled) {
+    for (int i = 0; i < 1000; ++i) {
+      if (clientMonitorEnabled(app) == enabled) return true;
+      taosMsleep(10);
+    }
+    return false;
+  };
+  STscObj* admin = acquireTscObj(*(int64_t*)taos);
+  ASSERT_NE(admin, nullptr);
+  SAppInstInfo* adminApp = admin->pAppInfo;
+  releaseTscObj(*(int64_t*)taos);
+  ASSERT_TRUE(waitForMonitor(adminApp, true));
+  // A different host key creates an independent app instance. Its first value
+  // must come from the connect response, before any heartbeat has arrived.
+  Stub registrationStub;
+  connectRegistrationStub = &registrationStub;
+  connectSnapshotChecks.store(0);
+  connectSnapshotEnabled.store(false);
+  connectPriorRegistrations.store(-1);
+  registrationStub.set(hbRegisterConn, inspectMonitorBeforeHeartbeat);
+  std::unique_ptr<TAOS, decltype(&taos_close)> connection(
+      taos_connect("127.0.0.1", "root", "taosdata", "", 0), taos_close);
+  registrationStub.reset(hbRegisterConn);
+  connectRegistrationStub = nullptr;
+  ASSERT_EQ(connectSnapshotChecks.load(), 1);
+  ASSERT_EQ(connectPriorRegistrations.load(), 0);
+  ASSERT_TRUE(connectSnapshotEnabled.load());
+  ASSERT_NE(connection.get(), nullptr);
+  STscObj* conn = acquireTscObj(*(int64_t*)connection.get());
+  ASSERT_NE(conn, nullptr);
+  SAppInstInfo* app = conn->pAppInfo;
+  monitoredConnId.store(conn->id);
+  releaseTscObj(*(int64_t*)connection.get());
+  ASSERT_NE(app, adminApp);
+  ASSERT_TRUE(clientMonitorEnabled(app));
+  ASSERT_EQ(tsem_init(&monitorLogSem, 0, 0), TSDB_CODE_SUCCESS);
+  monitorSemReady_ = true;
+  selectMonitorLogs.store(0);
+  Stub logStub;
+  logStub.set(sqlReqLog, captureSqlReqLog);
+  int expectedLogs = 0;
+  for (bool enabled : {true, false, true}) {
+    do_query(taos, enabled ? "alter all dnodes 'monitor' '1'" : "alter all dnodes 'monitor' '0'");
+    ASSERT_TRUE(waitForMonitor(app, enabled));
+    std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> res(
+        taos_query(connection.get(), "select v from stmt2_monitor_gate.t"), taos_free_result);
+    ASSERT_NE(res.get(), nullptr);
+    ASSERT_EQ(taos_errno(res.get()), TSDB_CODE_SUCCESS) << taos_errstr(res.get());
+    int64_t ref = static_cast<SRequestObj*>(res.get())->self;
+    ASSERT_NE(acquireRequest(ref), nullptr);
+    res.reset();
+    bool released = false;
+    for (int i = 0; i < 500; ++i) {
+      int32_t count = 0, removed = 0;
+      if (taosQueryRefState(clientReqRefPool, ref, &count, &removed) == 2 && count == 1 && removed) {
+        released = true;
+        break;
+      }
+      taosMsleep(10);
+    }
+    // Last reference release runs the real reporting decision synchronously.
+    releaseRequest(ref);
+    ASSERT_TRUE(released);
+    if (enabled) ++expectedLogs;
+    ASSERT_EQ(selectMonitorLogs.load(), expectedLogs);
+  }
+  monitoredConnId.store(0);
+#else
+  GTEST_SKIP() << "client monitor hook is unsupported on this platform";
+#endif
+}
+
+STMT2_MONITOR_TEST(show_execution_excludes_prepare_idle) {
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos, "create database if not exists stmt2_monitor_test");
+  do_query(taos, "use stmt2_monitor_test");
+  for (bool async : {false, true}) {
+    ASSERT_EQ(tsem_init(&callback_.sem, 0, 0), TSDB_CODE_SUCCESS);
+    callbackSemReady_ = true;
+    TAOS_STMT2_OPTION option = {0, false, false, async ? queryMonitorCallback : nullptr, &callback_};
+    TAOS_STMT2* stmt = stmt_ = taos_stmt2_init(taos, &option);
+    ASSERT_NE(stmt, nullptr);
+    ASSERT_EQ(taos_stmt2_prepare(stmt, "show tables", 0), TSDB_CODE_SUCCESS);
+    auto* internal = static_cast<STscStmt2*>(stmt);
+    ASSERT_FALSE(stmt2IsSelect(stmt));
+    int64_t preparedStart = internal->exec.pRequest->metric.start;
+    taosMsleep(40);
+    int64_t execStart = taosGetTimestampUs();
+    ASSERT_EQ(taos_stmt2_exec(stmt, nullptr), TSDB_CODE_SUCCESS);
+    if (async) {
+      if (tsem_timewait(&callback_.sem, 5000) != TSDB_CODE_SUCCESS) std::_Exit(125);
+      ASSERT_EQ(callback_.code, TSDB_CODE_SUCCESS);
+    }
+    auto* request = internal->exec.pRequest;
+    ASSERT_EQ(request->stmtType, QUERY_NODE_SELECT_STMT);
+    EXPECT_LT(preparedStart, execStart);
+    EXPECT_GE(request->metric.start, execStart);
+    EXPECT_GE(request->metric.end, request->metric.start);
+    int64_t end = request->metric.end;
+    taosMsleep(40);
+    EXPECT_EQ(request->metric.end, end);
+    EXPECT_EQ(taos_stmt2_close(stmt), TSDB_CODE_SUCCESS);
+    stmt_ = nullptr;
+    tsem_destroy(&callback_.sem);
+    callbackSemReady_ = false;
+  }
+}
+
+STMT2_MONITOR_TEST(legacy_stmt_exec_after_failed_fields_returns_error) {
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos, "create database if not exists stmt2_monitor_test");
+  do_query(taos, "drop table if exists stmt2_monitor_test.missing_t");
+  std::unique_ptr<TAOS_STMT, decltype(&taos_stmt_close)> stmt(taos_stmt_init(taos), taos_stmt_close);
+  ASSERT_NE(stmt, nullptr);
+  ASSERT_EQ(taos_stmt_prepare(stmt.get(), "insert into stmt2_monitor_test.missing_t values(?,?)", 0), 0);
+  int fields = 0;
+  TAOS_FIELD_E* info = nullptr;
+  EXPECT_NE(taos_stmt_get_col_fields(stmt.get(), &fields, &info), 0);
+  taos_stmt_reclaim_fields(stmt.get(), info);
+  EXPECT_EQ(taos_stmt_execute(stmt.get()), TSDB_CODE_TSC_STMT_API_ERROR);
+}
+
+STMT2_MONITOR_TEST(select_column_bind_requires_complete_tree) {
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos, "create database if not exists stmt2_monitor_test");
+  do_query(taos, "drop table if exists stmt2_monitor_test.column_t");
+  do_query(taos, "create table stmt2_monitor_test.column_t (ts timestamp, v int)");
+  do_query(taos, "insert into stmt2_monitor_test.column_t values(now-1s,1)(now,2)");
+  startAsyncDeadline();
+  for (bool async : {false, true}) {
+    for (int scenario : {0, 1, 2, 3, 4}) {
+      bool attemptPartialExec = scenario == 1 || scenario == 2 || scenario == 3;
+      SCOPED_TRACE(::testing::Message() << "async=" << async << " scenario=" << scenario);
+      ASSERT_EQ(tsem_init(&callback_.sem, 0, 0), TSDB_CODE_SUCCESS);
+      callbackSemReady_ = true;
+      TAOS_STMT2_OPTION option = {0, false, false, async ? queryMonitorCallback : nullptr, &callback_};
+      TAOS_STMT2* stmt = stmt_ = taos_stmt2_init(taos, &option);
+      ASSERT_NE(stmt, nullptr);
+      ASSERT_EQ(taos_stmt2_prepare(stmt, "select v from stmt2_monitor_test.column_t where v >= ? and v <= ? and v = ?", 0), 0);
+      int32_t low = 1, high = 1, length = sizeof(low);
+      TAOS_STMT2_BIND binds[3] = {{TSDB_DATA_TYPE_INT, &low, &length, nullptr, 1},
+                                 {TSDB_DATA_TYPE_INT, &high, &length, nullptr, 1},
+                                 {TSDB_DATA_TYPE_INT, &low, &length, nullptr, 1}};
+      TAOS_STMT2_BIND* columns = binds;
+      TAOS_STMT2_BINDV bindv = {1, nullptr, nullptr, &columns};
+      ASSERT_EQ(taos_stmt2_bind_param(stmt, &bindv, -1), 0);
+      ASSERT_EQ(taos_stmt2_exec(stmt, nullptr), 0);
+      if (async) {
+        if (tsem_timewait(&callback_.sem, 5000) != 0) std::_Exit(125);
+        ASSERT_EQ(callback_.code, 0);
+        waitMonitorExecCleanup(stmt);
+      }
+      const bool savedAdapter = tsUseAdapter;
+      tsUseAdapter = false;
+      TAOS_RES* result = taos_stmt2_result(stmt);
+      tsUseAdapter = savedAdapter;
+      ASSERT_NE(result, nullptr);
+      TAOS_ROW row = taos_fetch_row(result);
+      ASSERT_NE(row, nullptr);
+      EXPECT_EQ(*static_cast<int32_t*>(row[0]), 1);
+      ASSERT_EQ(taos_fetch_row(result), nullptr);
+      low = high = 2;
+      int firstColumn = scenario == 2 || scenario == 4 ? 2 : 0;
+      columns = &binds[firstColumn];
+      ASSERT_EQ(taos_stmt2_bind_param(stmt, &bindv, firstColumn), 0);
+      if (scenario == 3) {
+        columns = &binds[2];
+        ASSERT_EQ(taos_stmt2_bind_param(stmt, &bindv, 2), 0);
+      }
+      if (attemptPartialExec) {
+        int code = taos_stmt2_exec(stmt, nullptr);
+        EXPECT_EQ(code, TSDB_CODE_TSC_STMT_API_ERROR);
+        if (async && code == 0) {
+          if (tsem_timewait(&callback_.sem, 5000) != 0) std::_Exit(125);
+          waitMonitorExecCleanup(stmt);
+        }
+        // Invalid execution leaves a sticky error; successful completion is
+        // exercised separately without issuing the invalid exec.
+        (void)taos_stmt2_close(stmt);
+        stmt_ = nullptr;
+        tsem_destroy(&callback_.sem);
+        callbackSemReady_ = false;
+        continue;
+      }
+      for (int column : {1, scenario == 4 ? 0 : 2}) {
+        columns = &binds[column];
+        ASSERT_EQ(taos_stmt2_bind_param(stmt, &bindv, column), 0);
+      }
+      ASSERT_EQ(taos_stmt2_exec(stmt, nullptr), 0);
+      if (async) {
+        if (tsem_timewait(&callback_.sem, 5000) != 0) std::_Exit(125);
+        ASSERT_EQ(callback_.code, 0);
+        waitMonitorExecCleanup(stmt);
+      }
+      tsUseAdapter = false;
+      result = taos_stmt2_result(stmt);
+      tsUseAdapter = savedAdapter;
+      ASSERT_NE(result, nullptr);
+      row = taos_fetch_row(result);
+      ASSERT_NE(row, nullptr);
+      EXPECT_EQ(*static_cast<int32_t*>(row[0]), 2);
+      EXPECT_EQ(taos_fetch_row(result), nullptr);
+      EXPECT_EQ(taos_stmt2_close(stmt), 0);
+      stmt_ = nullptr;
+      tsem_destroy(&callback_.sem);
+      callbackSemReady_ = false;
+    }
+  }
+}
+
+STMT2_MONITOR_HOOK_TEST(ordinary_union_elapsed_excludes_idle) {
+#if defined(LINUX) || defined(WINDOWS)
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  for (bool async : {false, true}) {
+    for (const char* sql : {"select 1 union all select 2", "select 1 union select 2"}) {
+      ASSERT_EQ(tsem_init(&callback_.sem, 0, 0), 0);
+      callbackSemReady_ = true;
+      TAOS_RES* raw = nullptr;
+      if (async) {
+        taos_query_a(taos, sql, unionMonitorQueryCallback, &callback_);
+        if (tsem_timewait(&callback_.sem, 5000) != 0) std::_Exit(125);
+        raw = callback_.result;
+      } else {
+        raw = taos_query(taos, sql);
+      }
+      std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> result(raw, taos_free_result);
+      ASSERT_NE(raw, nullptr);
+      ASSERT_EQ(taos_errno(raw), 0);
+      auto* request = static_cast<SRequestObj*>(raw);
+      EXPECT_GE(request->metric.end, request->metric.start);
+      int rows = async ? callback_.rows : 0;
+      if (async) EXPECT_EQ(callback_.code, 0);
+      else while (taos_fetch_row(raw) != nullptr) ++rows;
+      EXPECT_EQ(rows, 2);
+      int64_t end = request->metric.end;
+      int64_t fetch = atomic_load_64(&request->metric.fetchWaitUs);
+      int64_t duration = end - request->metric.start + fetch;
+      auto* app = request->pTscObj->pAppInfo;
+      int64_t before = atomic_load_64((int64_t*)&app->summary.queryElapsedTime);
+      taosMsleep(40);
+      EXPECT_EQ(request->metric.end, end);
+      EXPECT_EQ(atomic_load_64(&request->metric.fetchWaitUs), fetch);
+      ASSERT_TRUE(releaseMonitorRequest(result));
+      EXPECT_EQ(atomic_load_64((int64_t*)&app->summary.queryElapsedTime) - before, duration);
+      tsem_destroy(&callback_.sem);
+      callbackSemReady_ = false;
+    }
+  }
+#endif
+}
+
+STMT2_MONITOR_TEST_IMPL(slow_log_allocation_failure_is_safe, true, false, true, 1) {
+#if defined(LINUX) || defined(WINDOWS)
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  failedSlowLogAllocations = 0;
+  failSlowLogAllocation = true;
+  taosPrintSlowLog("SQL:%s", "select 1 union all select 2");
+  failSlowLogAllocation = false;
+  EXPECT_EQ(failedSlowLogAllocations, 1);
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(slow_log_override_preserves_other_threads) {
+#if defined(LINUX) || defined(WINDOWS)
+  forceTestMonitor.store(false);
+  SAppInstInfo app = {};
+  SMonitorParas config = {};
+  config.tsMonitorInterval = 17;
+  config.tsSlowLogMaxLen = 123;
+  clientSetMonitorParas(&app, &config);
+  slowLogTestConfig = config;
+  slowLogTestConfig.tsMonitorInterval = 29;
+  SlowLogConfigOverride override;
+  EXPECT_EQ(clientGetMonitorParas(&app).tsMonitorInterval, 29);
+  SMonitorParas other = {};
+  std::thread reader([&] { other = clientGetMonitorParas(&app); });
+  reader.join();
+  EXPECT_EQ(other.tsMonitorInterval, 17);
+  EXPECT_EQ(other.tsSlowLogMaxLen, 123);
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(slow_log_threshold_uses_64_bit_microseconds) {
+#if defined(LINUX) || defined(WINDOWS)
+  forceTestMonitor.store(false);
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  Stub queueStub;
+  queueStub.set(monitorPutData2MonitorQueue, captureMonitorSlowLog);
+  queueStub.set(monitorCounterInc, captureSlowCounter);
+  const int64_t thresholdUs = INT64_C(4295) * INT64_C(1000000);
+  for (int64_t duration : {INT64_C(40000), thresholdUs - 1, thresholdUs, thresholdUs + 1}) {
+    SCOPED_TRACE(duration);
+    std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> result(
+        taos_query(taos, "select 1 union all select 2"), taos_free_result);
+    ASSERT_NE(result.get(), nullptr);
+    ASSERT_EQ(taos_errno(result.get()), TSDB_CODE_SUCCESS);
+    while (taos_fetch_row(result.get()) != nullptr) {}
+    auto* request = static_cast<SRequestObj*>(result.get());
+    auto* app = request->pTscObj->pAppInfo;
+    // Exercise the reporting boundary without waiting 4295 seconds.
+    int64_t start = taosGetTimestampUs();
+    atomic_store_64(&request->metric.start, start);
+    request->metric.end = start + duration;
+    request->metric.fetchWaitUs = 0;
+    slowLogTestConfig = clientGetMonitorParas(app);
+    slowLogTestConfig.tsEnableMonitor = true;
+    slowLogTestConfig.tsSlowLogThreshold = 4295;
+    slowLogTestConfig.tsSlowLogScope = SLOW_LOG_TYPE_QUERY;
+    slowLogTestConfig.tsSlowLogMaxLen = 10000;
+    slowLogTestConfig.tsSlowLogExceptDb[0] = '\0';
+    capturedSlowLogs.store(0);
+    capturedSlowDuration.clear();
+    int64_t before = atomic_load_64((int64_t*)&app->summary.numOfSlowQueries);
+    {
+      SlowLogConfigOverride configStub;
+      ASSERT_TRUE(releaseMonitorRequest(result));
+    }
+    int expected = duration >= thresholdUs ? 1 : 0;
+    EXPECT_EQ(capturedSlowLogs.load(), expected);
+    EXPECT_EQ(capturedSlowDuration, expected ? "1000s-" : "");
+    EXPECT_EQ(atomic_load_64((int64_t*)&app->summary.numOfSlowQueries) - before, expected);
+  }
+#endif
+}
+
+TEST_F(Stmt2MonitorTest, monitor_parent_restores_after_child_exit) {
+  if (!stmt2MonitorHooksSupported) GTEST_SKIP() << "client hook unsupported";
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  bool original = false;
+  {
+    MonitorServerRestore restore;
+    ASSERT_TRUE(restore.initialize());
+    original = restore.originallyEnabled();
+    ASSERT_EXIT({
+      TAOS* connection = taos_connect("localhost", "root", "taosdata", "", 0);
+      if (connection == nullptr) std::_Exit(124);
+      TAOS_RES* result = taos_query(connection, original ? "alter all dnodes 'monitor' '0'"
+                                                        : "alter all dnodes 'monitor' '1'");
+      if (result == nullptr || taos_errno(result) != TSDB_CODE_SUCCESS) std::_Exit(124);
+      taos_free_result(result);
+      bool changed = original;
+      if (!readServerMonitor(connection, &changed) || changed == original) std::_Exit(124);
+      // Simulate a child terminating without running any C++ destructors.
+      std::_Exit(125);
+    }, ::testing::ExitedWithCode(125), "");
+  }
+  std::unique_ptr<TAOS, decltype(&taos_close)> connection(
+      taos_connect("localhost", "root", "taosdata", "", 0), taos_close);
+  ASSERT_NE(connection.get(), nullptr);
+  bool restored = !original;
+  ASSERT_TRUE(readServerMonitor(connection.get(), &restored));
+  EXPECT_EQ(restored, original);
+}
+
+STMT2_MONITOR_TEST_IMPL(reprepare_waits_for_exec_dispatched_by_bind_callback, true, false, true, 4) {
+#if defined(LINUX) || defined(WINDOWS)
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos, "create database if not exists stmt2_monitor_test");
+  do_query(taos, "create table if not exists stmt2_monitor_test.t (ts timestamp, v int)");
+  startAsyncDeadline();
+  ReprepareCallbacks args = {};
+  for (tsem_t* sem : {&args.bind.enteredSem, &args.bind.releaseSem, &args.exec.enteredSem,
+                     &args.exec.releaseSem, &execBindWaitSem, &reprepareExecWaitSem}) {
+    ASSERT_EQ(tsem_init(sem, 0, 0), TSDB_CODE_SUCCESS);
+  }
+  TAOS_STMT2_OPTION option = {0, false, false, pauseSuccessfulExec, &args};
+  args.stmt = stmt_ = taos_stmt2_init(taos, &option);
+  ASSERT_NE(args.stmt, nullptr);
+  ASSERT_EQ(taos_stmt2_prepare(args.stmt, "select v from stmt2_monitor_test.t where v > ?", 0), TSDB_CODE_SUCCESS);
+  int32_t value = 0, length = sizeof(value);
+  TAOS_STMT2_BIND bind = {TSDB_DATA_TYPE_INT, &value, &length, nullptr, 1};
+  TAOS_STMT2_BIND* columns = &bind;
+  TAOS_STMT2_BINDV bindv = {1, nullptr, nullptr, &columns};
+  ASSERT_EQ(taos_stmt2_bind_param_a(args.stmt, &bindv, -1, dispatchFromPausedBind, &args), TSDB_CODE_SUCCESS);
+  if (tsem_timewait(&args.bind.enteredSem, 5000) != TSDB_CODE_SUCCESS) std::_Exit(125);
+  ASSERT_EQ(args.bind.bindCode, TSDB_CODE_SUCCESS);
+  enqueueWaitStmt = static_cast<STscStmt2*>(args.stmt);
+  std::atomic<bool> prepared{false};
+  int32_t prepareCode = TSDB_CODE_APP_ERROR;
+  std::thread preparer([&] {
+    observeExecBindWait = true;
+    prepareCode = taos_stmt2_prepare(args.stmt, "select 1", 0);
+    prepared.store(true);
+  });
+  if (tsem_timewait(&execBindWaitSem, 5000) != TSDB_CODE_SUCCESS) std::_Exit(125);
+  (void)tsem_post(&args.bind.releaseSem);
+  if (tsem_timewait(&args.exec.enteredSem, 5000) != TSDB_CODE_SUCCESS) std::_Exit(125);
+  if (tsem_timewait(&reprepareExecWaitSem, 5000) != TSDB_CODE_SUCCESS) std::_Exit(125);
+  EXPECT_FALSE(prepared.load());
+  EXPECT_EQ(args.exec.bindCode, TSDB_CODE_SUCCESS);
+  (void)tsem_post(&args.exec.releaseSem);
+  preparer.join();
+  EXPECT_EQ(args.bindExecCode, TSDB_CODE_SUCCESS);
+  EXPECT_EQ(prepareCode, TSDB_CODE_SUCCESS);
+  enqueueWaitStmt = nullptr;
+  EXPECT_EQ(taos_stmt2_close(args.stmt), TSDB_CODE_SUCCESS);
+  stmt_ = nullptr;
+  for (tsem_t* sem : {&args.bind.enteredSem, &args.bind.releaseSem, &args.exec.enteredSem,
+                     &args.exec.releaseSem, &execBindWaitSem, &reprepareExecWaitSem}) tsem_destroy(sem);
+#endif
+}
+
+struct ReprepareRequestIds {
+  TAOS_STMT2* stmt;
+  TAOS_STMT2_BINDV* bindv;
+  AsyncBindWaitArgs wait;
+  int code = 0;
+  int64_t ids[2] = {};
+};
+void bindNextBatchDuringReprepare(void* param, TAOS_RES*, int code) {
+  auto* args = static_cast<ReprepareRequestIds*>(param);
+  args->code = code;
+  (void)tsem_post(&args->wait.enteredSem);
+  if (tsem_timewait(&args->wait.releaseSem, 5000) != 0) std::_Exit(125);
+  if (args->code == 0) args->code = taos_stmt2_exec(args->stmt, nullptr);
+  if (args->code == 0) args->code = taos_stmt2_bind_param(args->stmt, args->bindv, -1);
+  if (args->code == 0) {
+    args->ids[1] = static_cast<STscStmt2*>(args->stmt)->exec.pRequest->requestId;
+    args->code = taos_stmt2_exec(args->stmt, nullptr);
+  }
+}
+
+STMT2_MONITOR_TEST_IMPL(reprepare_preserves_request_id_after_chained_batch, true, false, true, 4) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos_, "create database if not exists stmt2_monitor_test");
+  do_query(taos_, "create table if not exists stmt2_monitor_test.reqid_t(ts timestamp,v int)");
+  startAsyncDeadline();
+  ReprepareRequestIds args = {};
+  for (auto* sem : {&args.wait.enteredSem, &args.wait.releaseSem, &execBindWaitSem}) {
+    ASSERT_EQ(tsem_init(sem, 0, 0), 0);
+  }
+  // Include high bits so narrowing the saved counter is detected as well.
+  TAOS_STMT2_OPTION option = {INT64_C(0x100000100), false, false, nullptr, nullptr};
+  args.stmt = stmt_ = taos_stmt2_init(taos_, &option);
+  const char* sql = "insert into stmt2_monitor_test.reqid_t values(?,?)";
+  ASSERT_EQ(taos_stmt2_prepare(stmt_, sql, 0), 0);
+  args.ids[0] = static_cast<STscStmt2*>(stmt_)->exec.pRequest->requestId;
+  int64_t ts = taosGetTimestampMs();
+  int value = 1, tsLen = sizeof(ts), len = sizeof(value);
+  TAOS_STMT2_BIND binds[] = {{TSDB_DATA_TYPE_TIMESTAMP, &ts, &tsLen, nullptr, 1},
+                           {TSDB_DATA_TYPE_INT, &value, &len, nullptr, 1}};
+  TAOS_STMT2_BIND* columns = binds;
+  TAOS_STMT2_BINDV bindv = {1, nullptr, nullptr, &columns};
+  args.bindv = &bindv;
+  ASSERT_EQ(taos_stmt2_bind_param_a(stmt_, &bindv, -1, bindNextBatchDuringReprepare, &args), 0);
+  if (tsem_timewait(&args.wait.enteredSem, 5000) != 0) std::_Exit(125);
+  enqueueWaitStmt = static_cast<STscStmt2*>(stmt_);
+  int prepareCode = -1;
+  std::thread preparer([&] {
+    observeExecBindWait = true;
+    prepareCode = taos_stmt2_prepare(args.stmt, sql, 0);
+  });
+  if (tsem_timewait(&execBindWaitSem, 5000) != 0) std::_Exit(125);
+  (void)tsem_post(&args.wait.releaseSem);
+  preparer.join();
+  EXPECT_EQ(args.code, 0);
+  ASSERT_EQ(prepareCode, 0);
+  int64_t nextId = static_cast<STscStmt2*>(stmt_)->exec.pRequest->requestId;
+  EXPECT_EQ(args.ids[0], option.reqid);
+  EXPECT_EQ(args.ids[1], args.ids[0] + 1);
+  EXPECT_EQ(nextId, args.ids[1] + 1);
+  enqueueWaitStmt = nullptr;
+  ASSERT_EQ(taos_stmt2_close(stmt_), 0);
+  stmt_ = nullptr;
+  for (auto* sem : {&args.wait.enteredSem, &args.wait.releaseSem, &execBindWaitSem}) tsem_destroy(sem);
+#endif
+}
+
+STMT2_MONITOR_TEST_IMPL(monitor_configuration_is_published_as_one_snapshot, false, false, false, 0) {
+#if defined(LINUX) || defined(WINDOWS)
+  forceTestMonitor.store(false);
+#endif
+  SAppInstInfo app = {};
+  SMonitorParas first = {}, second = {};
+  first.tsEnableMonitor = true;
+  first.tsSlowLogMaxLen = 7;
+  first.tsMonitorInterval = 3;
+  tstrncpy(first.tsSlowLogExceptDb, "first", sizeof(first.tsSlowLogExceptDb));
+  second.tsEnableMonitor = false;
+  second.tsSlowLogMaxLen = 999;
+  second.tsMonitorInterval = 11;
+  tstrncpy(second.tsSlowLogExceptDb, "second", sizeof(second.tsSlowLogExceptDb));
+  clientSetMonitorParas(&app, &first);
+  // Require both publications to be observed before starting the race. A
+  // getter that always returns the first snapshot must fail deterministically.
+  tsem_t published, observed;
+  ASSERT_EQ(tsem_init(&published, 0, 0), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(tsem_init(&observed, 0, 0), TSDB_CODE_SUCCESS);
+  std::thread handoff([&] {
+    for (const auto* config : {&first, &second}) {
+      clientSetMonitorParas(&app, config);
+      (void)tsem_post(&published);
+      if (tsem_timewait(&observed, 5000) != TSDB_CODE_SUCCESS) std::_Exit(125);
+    }
+  });
+  for (const auto* expected : {&first, &second}) {
+    if (tsem_timewait(&published, 5000) != TSDB_CODE_SUCCESS) std::_Exit(125);
+    SMonitorParas actual = clientGetMonitorParas(&app);
+    EXPECT_EQ(actual.tsEnableMonitor, expected->tsEnableMonitor);
+    EXPECT_EQ(actual.tsSlowLogMaxLen, expected->tsSlowLogMaxLen);
+    EXPECT_EQ(actual.tsMonitorInterval, expected->tsMonitorInterval);
+    EXPECT_STREQ(actual.tsSlowLogExceptDb, expected->tsSlowLogExceptDb);
+    (void)tsem_post(&observed);
+  }
+  handoff.join();
+  tsem_destroy(&published);
+  tsem_destroy(&observed);
+  std::atomic<bool> start{false};
+  auto publish = [&](const SMonitorParas* config) {
+    while (!start.load()) std::this_thread::yield();
+    for (int i = 0; i < 10000; ++i) clientSetMonitorParas(&app, config);
+  };
+  std::thread connect(publish, &first), heartbeat(publish, &second);
+  start.store(true);
+  int badSnapshots = 0;
+  for (int i = 0; i < 10000; ++i) {
+    SMonitorParas actual = clientGetMonitorParas(&app);
+    const SMonitorParas& expected = actual.tsEnableMonitor ? first : second;
+    if (actual.tsSlowLogMaxLen != expected.tsSlowLogMaxLen || actual.tsMonitorInterval != expected.tsMonitorInterval ||
+        strcmp(actual.tsSlowLogExceptDb, expected.tsSlowLogExceptDb) != 0) ++badSnapshots;
+  }
+  connect.join();
+  heartbeat.join();
+  EXPECT_EQ(badSnapshots, 0);
+}
+
+STMT2_MONITOR_HOOK_TEST(validate_insert_does_not_count_time) {
+#if defined(LINUX) || defined(WINDOWS)
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos, "create database if not exists stmt2_monitor_test");
+  do_query(taos, "create table if not exists stmt2_monitor_test.t (ts timestamp, v int)");
+  // Drain setup requests so only the validation request can change the summary.
+  std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> warmup(
+      taos_query(taos, "insert into stmt2_monitor_test.t values(now,1)"), taos_free_result);
+  ASSERT_EQ(taos_errno(warmup.get()), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(releaseMonitorRequest(warmup));
+  STscObj* conn = acquireTscObj(*(int64_t*)taos);
+  ASSERT_NE(conn, nullptr);
+  SAppInstInfo* app = conn->pAppInfo;
+  monitoredConnId.store(conn->id);
+  releaseTscObj(*(int64_t*)taos);
+  int64_t count = atomic_load_64((int64_t*)&app->summary.numOfInsertsReq);
+  int64_t elapsed = atomic_load_64((int64_t*)&app->summary.insertElapsedTime);
+  insertMonitorLogs.store(0);
+  Stub logStub;
+  logStub.set(sqlReqLog, captureInsertSqlReqLog);
+  std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> result(
+      taosQueryImpl(taos, "insert into stmt2_monitor_test.t values(now,2)", true, TD_REQ_FROM_APP), taos_free_result);
+  ASSERT_EQ(taos_errno(result.get()), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(static_cast<SRequestObj*>(result.get())->validateOnly);
+  taosMsleep(20);
+  ASSERT_TRUE(releaseMonitorRequest(result));
+  EXPECT_EQ(atomic_load_64((int64_t*)&app->summary.numOfInsertsReq), count);
+  EXPECT_EQ(atomic_load_64((int64_t*)&app->summary.insertElapsedTime), elapsed);
+  EXPECT_EQ(insertMonitorLogs.load(), 0);
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(legacy_stmt_context_refresh_failure_is_counted) {
+#if defined(LINUX) || defined(WINDOWS)
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos, "create database if not exists stmt2_monitor_test");
+  do_query(taos, "create table if not exists stmt2_monitor_test.t (ts timestamp, v int)");
+  ASSERT_TRUE(enableTestMonitor(taos, &monitorEnabled_));
+  monitorChanged_ = true;
+  ASSERT_EQ(tsem_init(&monitorLogSem, 0, 0), TSDB_CODE_SUCCESS);
+  monitorSemReady_ = true;
+  selectMonitorLogs.store(0);
+  Stub logStub;
+  logStub.set(sqlReqLog, captureSqlReqLog);
+  std::unique_ptr<TAOS_STMT, decltype(&taos_stmt_close)> stmt(taos_stmt_init(taos), taos_stmt_close);
+  ASSERT_NE(stmt.get(), nullptr);
+  ASSERT_EQ(taos_stmt_prepare(stmt.get(), "select curdate() from stmt2_monitor_test.t where v > ?", 0), TSDB_CODE_SUCCESS);
+  int32_t value = 0, length = sizeof(value);
+  TAOS_MULTI_BIND bind = {};
+  bind.buffer_type = TSDB_DATA_TYPE_INT;
+  bind.buffer = &value;
+  bind.buffer_length = sizeof(value);
+  bind.length = &length;
+  bind.num = 1;
+  ASSERT_EQ(taos_stmt_bind_param(stmt.get(), &bind), TSDB_CODE_SUCCESS);
+  auto* internal = static_cast<STscStmt*>(stmt.get());
+  ASSERT_TRUE(internal->sql.pQuery->hasMySqlContextFunc);
+  refreshFailureCalls.store(0);
+  {
+    Stub refreshStub;
+    refreshStub.set(qStmtRefreshQuery2, failMonitorQueryRefresh);
+    EXPECT_EQ(taos_stmt_execute(stmt.get()), TSDB_CODE_OUT_OF_MEMORY);
+  }
+  EXPECT_EQ(refreshFailureCalls.load(), 1);
+  EXPECT_EQ(internal->exec.pRequest->stmtType, QUERY_NODE_SELECT_STMT);
+  EXPECT_EQ(internal->exec.pRequest->code, TSDB_CODE_OUT_OF_MEMORY);
+  EXPECT_GE(internal->exec.pRequest->metric.end, internal->exec.pRequest->metric.start);
+  int64_t ended = internal->exec.pRequest->metric.end;
+  taosMsleep(20);
+  EXPECT_EQ(internal->exec.pRequest->metric.end, ended);
+  stmt.reset();
+  ASSERT_EQ(tsem_timewait(&monitorLogSem, 5000), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(selectMonitorLogs.load(), 1);
+  EXPECT_EQ(selectMonitorCodes[0].load(), TSDB_CODE_OUT_OF_MEMORY);
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(schemaless_slow_log_preserves_payload) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos_, "create database if not exists stmt2_monitor_sml");
+  do_query(taos_, "use stmt2_monitor_sml");
+  SlowLogConfigOverride config;
+  slowLogTestConfig = {};
+  slowLogTestConfig.tsEnableMonitor = true;
+  slowLogTestConfig.tsSlowLogScope = SLOW_LOG_TYPE_INSERT;
+  slowLogTestConfig.tsSlowLogMaxLen = TSDB_SLOW_LOG_MAX_LEN;
+  Stub logs;
+  logs.set(monitorPutData2MonitorQueue, captureMonitorSlowLog);
+  logs.set(taosPrintSlowLog, captureLocalSlowLog);
+  for (bool raw : {false, true}) {
+    char payload[] = "weather,location=Beijing temperature=42i 1700000000000";
+    char* lines[] = {payload};
+    int32_t rows = 0;
+    capturedSlowLogs.store(0);
+    capturedSlowSql.clear();
+    capturedLocalSlowSql.clear();
+    std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> result(
+        raw ? taos_schemaless_insert_raw(taos_, payload, strlen(payload), &rows, TSDB_SML_LINE_PROTOCOL,
+                                        TSDB_SML_TIMESTAMP_MILLI_SECONDS)
+            : taos_schemaless_insert(taos_, lines, 1, TSDB_SML_LINE_PROTOCOL, TSDB_SML_TIMESTAMP_MILLI_SECONDS),
+        taos_free_result);
+    ASSERT_EQ(taos_errno(result.get()), 0);
+    ASSERT_TRUE(releaseMonitorRequest(result));
+    EXPECT_EQ(capturedSlowLogs.load(), 1);
+    EXPECT_EQ(capturedSlowSql, payload);
+    EXPECT_EQ(capturedLocalSlowSql, payload);
+  }
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(slow_log_retains_only_maximum_original_prefix) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  SlowLogConfigOverride config;
+  slowLogTestConfig = {};
+  slowLogTestConfig.tsEnableMonitor = true;
+  slowLogTestConfig.tsSlowLogScope = SLOW_LOG_TYPE_QUERY;
+  slowLogTestConfig.tsSlowLogMaxLen = 8;
+  std::string sql = "SELECT 1 /*" + std::string(1024 * 1024, 'A') + "*/";
+  std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> result(taos_query(taos_, sql.c_str()), taos_free_result);
+  ASSERT_EQ(taos_errno(result.get()), 0);
+  while (taos_fetch_row(result.get()) != nullptr) {}
+  auto* request = static_cast<SRequestObj*>(result.get());
+  ASSERT_NE(request->sqlOriginal, nullptr);
+  EXPECT_EQ(strlen(request->sqlOriginal), TSDB_SLOW_LOG_MAX_LEN);
+  EXPECT_EQ(std::string(request->sqlOriginal), sql.substr(0, TSDB_SLOW_LOG_MAX_LEN));
+  // Increasing the limit after dispatch must still expose the full allowed prefix.
+  slowLogTestConfig.tsSlowLogMaxLen = TSDB_SLOW_LOG_MAX_LEN;
+  Stub logs;
+  logs.set(monitorPutData2MonitorQueue, captureMonitorSlowLog);
+  logs.set(taosPrintSlowLog, captureLocalSlowLog);
+  capturedSlowSql.clear();
+  ASSERT_TRUE(releaseMonitorRequest(result));
+  EXPECT_EQ(capturedSlowSql, sql.substr(0, TSDB_SLOW_LOG_MAX_LEN));
+  EXPECT_EQ(capturedLocalSlowSql, capturedSlowSql);
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(prepared_update_preserves_original_across_batches) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos_, "create database if not exists stmt2_monitor_update");
+  do_query(taos_, "create table if not exists stmt2_monitor_update.t(ts timestamp,v int)");
+  do_query(taos_, "insert into stmt2_monitor_update.t values(1700000000000,1)");
+  const char* sql = "UPDATE stmt2_monitor_update.t SET v=? WHERE ts=?";
+  SlowLogConfigOverride config;
+  slowLogTestConfig = {};
+  slowLogTestConfig.tsEnableMonitor = true;
+  slowLogTestConfig.tsSlowLogScope = SLOW_LOG_TYPE_INSERT;
+  slowLogTestConfig.tsSlowLogMaxLen = TSDB_SLOW_LOG_MAX_LEN;
+  Stub logs;
+  logs.set(monitorPutData2MonitorQueue, captureMonitorSlowLog);
+  logs.set(taosPrintSlowLog, captureLocalSlowLog);
+  for (bool legacy : {false, true}) {
+    TAOS_STMT2_OPTION option = {};
+    std::unique_ptr<TAOS_STMT, decltype(&taos_stmt_close)> stmt1(legacy ? taos_stmt_init(taos_) : nullptr,
+                                                            taos_stmt_close);
+    if (legacy) ASSERT_EQ(taos_stmt_prepare(stmt1.get(), sql, 0), 0);
+    else {
+      stmt_ = taos_stmt2_init(taos_, &option);
+      ASSERT_EQ(taos_stmt2_prepare(stmt_, sql, 0), 0);
+    }
+    for (int batch = 0; batch < 2; ++batch) {
+      Stub allocationStub;
+      watchedSqlAllocations = 0;
+      if (batch > 0) {
+        auto* sqlText = legacy ? static_cast<STscStmt*>(stmt1.get())->sql.sqlStr :
+                                 static_cast<STscStmt2*>(stmt_)->sql.sqlStr;
+        watchedSqlAllocationSize = strlen(sqlText) + 1;
+        allocationStub.set(taosMemMalloc, countSqlAllocations);
+      }
+      int64_t ts = 1700000000000;
+      int value = batch + 2, tsLen = sizeof(ts), len = sizeof(value);
+      if (legacy) {
+        TAOS_MULTI_BIND binds[] = {{TSDB_DATA_TYPE_INT, &value, sizeof(value), &len, nullptr, 1},
+                                  {TSDB_DATA_TYPE_TIMESTAMP, &ts, sizeof(ts), &tsLen, nullptr, 1}};
+        ASSERT_EQ(taos_stmt_bind_param_batch(stmt1.get(), binds), 0);
+        ASSERT_EQ(taos_stmt_add_batch(stmt1.get()), 0);
+      } else {
+        TAOS_STMT2_BIND binds[] = {{TSDB_DATA_TYPE_INT, &value, &len, nullptr, 1},
+                                 {TSDB_DATA_TYPE_TIMESTAMP, &ts, &tsLen, nullptr, 1}};
+        TAOS_STMT2_BIND* columns = binds;
+        TAOS_STMT2_BINDV bindv = {1, nullptr, nullptr, &columns};
+        ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, -1), 0);
+      }
+      capturedSlowSql.clear();
+      capturedLocalSlowSql.clear();
+      if (batch > 0) {
+        allocationStub.reset(taosMemMalloc);
+        EXPECT_EQ(watchedSqlAllocations, 1);
+      }
+      auto* request = legacy ? static_cast<STscStmt*>(stmt1.get())->exec.pRequest :
+                               static_cast<STscStmt2*>(stmt_)->exec.pRequest;
+      int64_t ref = request->self;
+      ASSERT_NE(acquireRequest(ref), nullptr);
+      ASSERT_EQ(legacy ? taos_stmt_execute(stmt1.get()) : taos_stmt2_exec(stmt_, nullptr), 0);
+      ASSERT_TRUE(releaseClosedMonitorRequest(ref));
+      EXPECT_EQ(capturedSlowSql, sql);
+      EXPECT_EQ(capturedLocalSlowSql, sql);
+    }
+    if (!legacy) {
+      ASSERT_EQ(taos_stmt2_close(stmt_), 0);
+      stmt_ = nullptr;
+    }
+  }
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(union_slow_log_counts_fetched_rows_and_bounds_sql) {
+#if defined(LINUX) || defined(WINDOWS)
+  forceTestMonitor.store(false);
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos, "create database if not exists stmt2_monitor_slow");
+  do_query(taos, "drop table if exists stmt2_monitor_slow.t");
+  do_query(taos, "create table stmt2_monitor_slow.t (ts timestamp, v int)");
+  do_query(taos, "insert into stmt2_monitor_slow.t values(now-2s,1)(now-1s,2)(now,3)");
+  const char* sql = "select v from stmt2_monitor_slow.t union all select v from stmt2_monitor_slow.t";
+  STscObj* conn = acquireTscObj(*(int64_t*)taos);
+  ASSERT_NE(conn, nullptr);
+  SAppInstInfo* app = conn->pAppInfo;
+  releaseTscObj(*(int64_t*)taos);
+  Stub queueStub;
+  queueStub.set(monitorPutData2MonitorQueue, captureMonitorSlowLog);
+  queueStub.set(taosPrintSlowLog, captureLocalSlowLog);
+  for (int32_t limit : {-1, 0, 5, 10000}) {
+    SCOPED_TRACE(limit);
+    std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> result(taos_query(taos, sql), taos_free_result);
+    ASSERT_EQ(taos_errno(result.get()), TSDB_CODE_SUCCESS);
+    int rows = 0;
+    TAOS_ROW block = nullptr;
+    ASSERT_EQ(taos_fetch_block_s(result.get(), &rows, &block), TSDB_CODE_SUCCESS);
+    ASSERT_GT(rows, 0);
+    auto* request = static_cast<SRequestObj*>(result.get());
+    ASSERT_EQ(request->body.resInfo.totalRows, rows);
+    ASSERT_EQ(request->body.resInfo.numOfRows, rows);
+    SMonitorParas monitor = clientGetMonitorParas(app);
+    monitor.tsEnableMonitor = true;
+    monitor.tsSlowLogThreshold = 0;
+    monitor.tsSlowLogScope = SLOW_LOG_TYPE_QUERY;
+    monitor.tsSlowLogMaxLen = limit;
+    monitor.tsSlowLogExceptDb[0] = '\0';
+    slowLogTestConfig = monitor;
+    capturedSlowSql.clear();
+    capturedLocalSlowSql.clear();
+    capturedSlowRows = -1;
+    capturedSlowLogs.store(0);
+    {
+      SlowLogConfigOverride configStub;
+      ASSERT_TRUE(releaseMonitorRequest(result));
+    }
+    ASSERT_EQ(capturedSlowLogs.load(), 1);
+    EXPECT_EQ(capturedSlowRows, rows);
+    EXPECT_EQ(capturedSlowSql, std::string(sql).substr(0, limit < 0 ? 0 : limit));
+    EXPECT_EQ(capturedLocalSlowSql, capturedSlowSql);
+  }
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(union_slow_log_preserves_utf8_boundary) {
+#if defined(LINUX) || defined(WINDOWS)
+  forceTestMonitor.store(false);
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  ASSERT_EQ(taos_options_connection(taos, TSDB_OPTION_CONNECTION_CHARSET, "UTF-8"), 0);
+  Stub logStub;
+  logStub.set(monitorPutData2MonitorQueue, captureMonitorSlowLog);
+  logStub.set(taosPrintSlowLog, captureLocalSlowLog);
+  for (const std::string& character : {std::string("\xc2\xa2"), std::string("\xe4\xb8\xad"),
+                                      std::string("\xf0\x9f\x98\x80")}) {
+    const std::string sql = "select '" + character + "' union all select 'x'";
+    for (int limit = 8; limit <= 9 + static_cast<int>(character.size()); ++limit) {
+      SCOPED_TRACE(::testing::Message() << "width=" << character.size() << " limit=" << limit);
+      std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> result(taos_query(taos, sql.c_str()), taos_free_result);
+      ASSERT_EQ(taos_errno(result.get()), 0);
+      while (taos_fetch_row(result.get()) != nullptr) {}
+      auto* request = static_cast<SRequestObj*>(result.get());
+      slowLogTestConfig = clientGetMonitorParas(request->pTscObj->pAppInfo);
+      slowLogTestConfig.tsEnableMonitor = true;
+      slowLogTestConfig.tsSlowLogThreshold = 0;
+      slowLogTestConfig.tsSlowLogScope = SLOW_LOG_TYPE_QUERY;
+      slowLogTestConfig.tsSlowLogMaxLen = limit;
+      slowLogTestConfig.tsSlowLogExceptDb[0] = '\0';
+      capturedSlowSql.clear();
+      capturedLocalSlowSql.clear();
+      capturedSlowLogs.store(0);
+      {
+        SlowLogConfigOverride override;
+        ASSERT_TRUE(releaseMonitorRequest(result));
+      }
+      std::string expected = sql.substr(0, limit < 8 + character.size() ? 8 : limit);
+      EXPECT_EQ(capturedSlowLogs.load(), 1);
+      EXPECT_EQ(capturedSlowSql, expected);
+      EXPECT_EQ(capturedLocalSlowSql, expected);
+    }
+  }
+#endif
+}
+
+TEST(stmt2Case, slow_log_conversion_respects_bounded_input) {
+  char output[32] = {};
+  const char sql[] = {'s', 'e', 'l', 'e', 'c', 't', ' ', '1', static_cast<char>(0xff)};
+  EXPECT_EQ(taosMbsToUtf8Prefix(sql, 8, nullptr, output, sizeof(output)), 8);
+  EXPECT_STREQ(output, "select 1");
+}
+
+TEST(stmt2Case, slow_log_conversion_explicit_non_utf8_context) {
+  SConvInfo gbk = {};
+  tstrncpy(gbk.charset, "GBK", sizeof(gbk.charset));
+  ASSERT_STREQ(taosConvCharset(&gbk), "GBK");
+  // These bytes are also valid UTF-8. Accidentally taking the UTF-8 branch
+  // would retain them, so it cannot satisfy the no-iconv ASCII-only assertion.
+  const char input[] = "sql \xc2\xa2 tail";
+  char output[64] = {};
+#ifdef DISALLOW_NCHAR_WITHOUT_ICONV
+  EXPECT_EQ(taosMbsToUtf8Prefix(input, sizeof(input) - 1, &gbk, output, sizeof(output)), 4);
+  EXPECT_STREQ(output, "sql ");
+#else
+  EXPECT_EQ(taosMbsToUtf8Prefix(input, sizeof(input) - 1, &gbk, output, sizeof(output)), 12);
+  EXPECT_STREQ(output, "sql \xe5\x9e\x84 tail");
+#endif
+}
+
+TEST(stmt2Case, slow_log_conversion_preserves_valid_prefix) {
+  SConvInfo utf8 = {};
+  tstrncpy(utf8.charset, "UTF-8", sizeof(utf8.charset));
+  char output[64] = {};
+  for (const std::string& character : {std::string("\xc2\xa2"), std::string("\xe4\xb8\xad"),
+                                     std::string("\xf0\x9f\x98\x80")}) {
+    std::string input = "sql " + character + " tail";
+    for (size_t limit = 4; limit <= input.size(); ++limit) {
+      size_t expected = limit < 4 + character.size() ? 4 : limit;
+      EXPECT_EQ(taosMbsToUtf8Prefix(input.data(), limit, &utf8, output, sizeof(output)), expected);
+      EXPECT_EQ(output, input.substr(0, expected));
+      EXPECT_EQ(taosMbsToUtf8Prefix(input.data(), input.size(), &utf8, output, limit + 1), expected);
+      EXPECT_EQ(output, input.substr(0, expected));
+    }
+  }
+  for (const std::string& invalid : {std::string("\xff"), std::string("\xc0\xaf"), std::string("\xed\xa0\x80"),
+                                    std::string("\xf4\x90\x80\x80"), std::string("\xe4x")}) {
+    std::string input = "sql " + invalid;
+    EXPECT_EQ(taosMbsToUtf8Prefix(input.data(), input.size(), &utf8, output, sizeof(output)), 4);
+    EXPECT_STREQ(output, "sql ");
+  }
+}
+
+TEST(stmt2Case, slow_log_conversion_flushes_pending_character) {
+  SConvInfo charset = {};
+  tstrncpy(charset.charset, "CP1258", sizeof(charset.charset));
+  const char input[] = "select 1 as A";
+  char output[32] = {};
+  EXPECT_EQ(taosMbsToUtf8Prefix(input, sizeof(input) - 1, &charset, output, sizeof(output)), sizeof(input) - 1);
+  EXPECT_STREQ(output, input);
+  EXPECT_EQ(taosMbsToUtf8Prefix(input, sizeof(input) - 1, &charset, output, sizeof(input) - 1), sizeof(input) - 2);
+  EXPECT_STREQ(output, "select 1 as ");
+}
+
+STMT2_MONITOR_HOOK_TEST(slow_log_invalid_comment_preserves_prefix) {
+#if defined(LINUX) || defined(WINDOWS)
+  forceTestMonitor.store(false);
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  Stub logStub;
+  logStub.set(monitorPutData2MonitorQueue, captureMonitorSlowLog);
+  logStub.set(taosPrintSlowLog, captureLocalSlowLog);
+  for (const char* charset : {"UTF-8", "GBK"}) {
+    ASSERT_EQ(taos_options_connection(taos, TSDB_OPTION_CONNECTION_CHARSET, charset), 0);
+    std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> result(
+        taos_query(taos, "select 1 union all select 2 /* \xff */"), taos_free_result);
+    ASSERT_EQ(taos_errno(result.get()), 0);
+    while (taos_fetch_row(result.get()) != nullptr) {}
+    auto* request = static_cast<SRequestObj*>(result.get());
+    slowLogTestConfig = clientGetMonitorParas(request->pTscObj->pAppInfo);
+    slowLogTestConfig.tsEnableMonitor = true;
+    slowLogTestConfig.tsSlowLogThreshold = 0;
+    slowLogTestConfig.tsSlowLogScope = SLOW_LOG_TYPE_QUERY;
+    slowLogTestConfig.tsSlowLogMaxLen = 10000;
+    slowLogTestConfig.tsSlowLogExceptDb[0] = '\0';
+    capturedSlowLogs.store(0);
+    {
+      SlowLogConfigOverride override;
+      ASSERT_TRUE(releaseMonitorRequest(result));
+    }
+    EXPECT_EQ(capturedSlowLogs.load(), 1);
+    EXPECT_EQ(capturedSlowSql, "select 1 union all select 2 /* ");
+    EXPECT_EQ(capturedLocalSlowSql, capturedSlowSql);
+  }
+#endif
+}
+
+#ifdef DISALLOW_NCHAR_WITHOUT_ICONV
+TEST_F(Stmt2MonitorTest, prepared_slow_log_retains_sql_charset) {
+  GTEST_SKIP() << "connection charset switching requires iconv";
+}
+TEST_F(Stmt2MonitorTest, union_slow_log_converts_request_charset) {
+  GTEST_SKIP() << "connection charset switching requires iconv";
+}
+#else
+STMT2_MONITOR_HOOK_TEST(prepared_slow_log_retains_sql_charset) {
+#if defined(LINUX) || defined(WINDOWS)
+  forceTestMonitor.store(false);
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos, "create database if not exists stmt2_monitor_test");
+  do_query(taos, "create table if not exists stmt2_monitor_test.charset_t (ts timestamp, v int)");
+  Stub logStub;
+  logStub.set(monitorPutData2MonitorQueue, captureMonitorSlowLog);
+  logStub.set(taosPrintSlowLog, captureLocalSlowLog);
+  for (bool legacy : {false, true}) {
+    SCOPED_TRACE(legacy);
+    ASSERT_EQ(taos_options_connection(taos, TSDB_OPTION_CONNECTION_CHARSET, "GBK"), 0);
+    TAOS_STMT2_OPTION option = {};
+    const char* sql = "select v from stmt2_monitor_test.charset_t where v > ? /* \x81\x41 */";
+    std::unique_ptr<TAOS_STMT, decltype(&taos_stmt_close)> oldStmt(legacy ? taos_stmt_init(taos) : nullptr,
+                                                                taos_stmt_close);
+    if (legacy) {
+      ASSERT_NE(oldStmt, nullptr);
+      ASSERT_EQ(taos_stmt_prepare(oldStmt.get(), sql, 0), 0);
+    } else {
+      stmt_ = taos_stmt2_init(taos, &option);
+      ASSERT_NE(stmt_, nullptr);
+      ASSERT_EQ(taos_stmt2_prepare(stmt_, sql, 0), 0);
+    }
+    ASSERT_EQ(taos_options_connection(taos, TSDB_OPTION_CONNECTION_CHARSET, "UTF-8"), 0);
+    for (int value = 0; value < 2; ++value) {
+      int32_t length = sizeof(value);
+      TAOS_STMT2_BIND bind = {TSDB_DATA_TYPE_INT, &value, &length, nullptr, 1};
+      TAOS_STMT2_BIND* columns = &bind;
+      TAOS_STMT2_BINDV bindv = {1, nullptr, nullptr, &columns};
+      TAOS_RES* raw = nullptr;
+      if (legacy) {
+        TAOS_MULTI_BIND oldBind = {TSDB_DATA_TYPE_INT, &value, sizeof(value), &length, nullptr, 1};
+        ASSERT_EQ(taos_stmt_bind_param_batch(oldStmt.get(), &oldBind), 0);
+        ASSERT_EQ(taos_stmt_execute(oldStmt.get()), 0);
+        raw = taos_stmt_use_result(oldStmt.get());
+      } else {
+        ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, -1), 0);
+        ASSERT_EQ(taos_stmt2_exec(stmt_, nullptr), 0);
+        const bool savedAdapter = tsUseAdapter;
+        tsUseAdapter = true;
+        raw = taos_stmt2_result(stmt_);
+        tsUseAdapter = savedAdapter;
+      }
+      std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> result(legacy ? nullptr : raw, taos_free_result);
+      ASSERT_NE(raw, nullptr);
+      while (taos_fetch_row(raw) != nullptr) {}
+      if (legacy && value == 0) continue;  // The next bind releases this borrowed result.
+    auto* request = static_cast<SRequestObj*>(raw);
+      slowLogTestConfig = clientGetMonitorParas(request->pTscObj->pAppInfo);
+      slowLogTestConfig.tsEnableMonitor = true;
+      slowLogTestConfig.tsSlowLogThreshold = 0;
+      slowLogTestConfig.tsSlowLogScope = SLOW_LOG_TYPE_QUERY;
+      slowLogTestConfig.tsSlowLogMaxLen = 10000;
+      slowLogTestConfig.tsSlowLogExceptDb[0] = '\0';
+      capturedSlowLogs.store(0);
+      {
+        SlowLogConfigOverride override;
+        if (legacy) {
+          int64_t ref = request->self;
+          ASSERT_NE(acquireRequest(ref), nullptr);
+          oldStmt.reset();
+          ASSERT_TRUE(releaseClosedMonitorRequest(ref));
+        } else {
+          ASSERT_TRUE(releaseMonitorRequest(result));
+        }
+      }
+      EXPECT_EQ(capturedSlowLogs.load(), 1);
+      EXPECT_EQ(capturedSlowSql, "select v from stmt2_monitor_test.charset_t where v > ? /* \xe4\xb8\x84 */");
+      EXPECT_EQ(capturedLocalSlowSql, capturedSlowSql);
+    }
+    if (stmt_ != nullptr) {
+      ASSERT_EQ(taos_stmt2_close(stmt_), 0);
+      stmt_ = nullptr;
+    }
+  }
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(union_slow_log_converts_request_charset) {
+#if defined(LINUX) || defined(WINDOWS)
+  forceTestMonitor.store(false);
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  Stub logStub;
+  logStub.set(monitorPutData2MonitorQueue, captureMonitorSlowLog);
+  logStub.set(taosPrintSlowLog, captureLocalSlowLog);
+  const char* sql = "select '\xd6\xd0' union all select 'x'";
+  const std::string utf8 = "select '\xe4\xb8\xad' union all select 'x'";
+  for (int limit : {8, 9, 10, 11, 12, 10000}) {
+    SCOPED_TRACE(limit);
+    ASSERT_EQ(taos_options_connection(taos, TSDB_OPTION_CONNECTION_CHARSET, "GBK"), 0);
+    std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> result(taos_query(taos, sql), taos_free_result);
+    ASSERT_EQ(taos_errno(result.get()), 0);
+    while (taos_fetch_row(result.get()) != nullptr) {}
+    auto* request = static_cast<SRequestObj*>(result.get());
+    // The SQL encoding remains that of the request, even when the session changes.
+    ASSERT_EQ(taos_options_connection(taos, TSDB_OPTION_CONNECTION_CHARSET, "UTF-8"), 0);
+    slowLogTestConfig = clientGetMonitorParas(request->pTscObj->pAppInfo);
+    slowLogTestConfig.tsEnableMonitor = true;
+    slowLogTestConfig.tsSlowLogThreshold = 0;
+    slowLogTestConfig.tsSlowLogScope = SLOW_LOG_TYPE_QUERY;
+    slowLogTestConfig.tsSlowLogMaxLen = limit;
+    slowLogTestConfig.tsSlowLogExceptDb[0] = '\0';
+    capturedSlowSql.clear();
+    capturedLocalSlowSql.clear();
+    capturedSlowLogs.store(0);
+    {
+      SlowLogConfigOverride override;
+      ASSERT_TRUE(releaseMonitorRequest(result));
+    }
+    std::string expected = utf8.substr(0, limit < 11 ? 8 : limit);
+    EXPECT_EQ(capturedSlowLogs.load(), 1);
+    EXPECT_EQ(capturedSlowSql, expected);
+    EXPECT_EQ(capturedLocalSlowSql, expected);
+  }
+#endif
+}
+
+#endif
+
+STMT2_MONITOR_HOOK_TEST(bound_select_close_does_not_count_slow_query) {
+#if defined(LINUX) || defined(WINDOWS)
+  forceTestMonitor.store(false);
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  for (const char* db : {"stmt2_monitor_live", "stmt2_monitor_archive"}) {
+    do_query(taos, (std::string("create database if not exists ") + db).c_str());
+    do_query(taos, (std::string("create table if not exists ") + db + ".t (ts timestamp, v int)").c_str());
+  }
+  do_query(taos, "use stmt2_monitor_archive");
+  Stub logStub;
+  logStub.set(monitorPutData2MonitorQueue, captureMonitorSlowLog);
+  for (bool useAdapter : {false, true}) {
+    for (bool execute : {false, true}) {
+      TAOS_STMT2_OPTION option = {};
+      stmt_ = taos_stmt2_init(taos, &option);
+      ASSERT_NE(stmt_, nullptr);
+      ASSERT_EQ(taos_stmt2_prepare(stmt_, "select v from stmt2_monitor_live.t where v > ?", 0), 0);
+      int32_t value = 0, length = sizeof(value);
+      TAOS_STMT2_BIND bind = {TSDB_DATA_TYPE_INT, &value, &length, nullptr, 1};
+      TAOS_STMT2_BIND* binds = &bind;
+      TAOS_STMT2_BINDV bindv = {1, nullptr, nullptr, &binds};
+      ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, -1), 0);
+      auto* request = static_cast<STscStmt2*>(stmt_)->exec.pRequest;
+      auto* app = request->pTscObj->pAppInfo;
+      std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> transferred(nullptr, taos_free_result);
+      if (execute) {
+        ASSERT_EQ(taos_stmt2_exec(stmt_, nullptr), 0);
+        const bool savedAdapter = tsUseAdapter;
+        tsUseAdapter = useAdapter;
+        TAOS_RES* result = taos_stmt2_result(stmt_);
+        tsUseAdapter = savedAdapter;
+        if (useAdapter) transferred.reset(result);
+        ASSERT_NE(result, nullptr);
+        while (taos_fetch_row(result) != nullptr) {}
+      }
+      // Ensure destruction/reporting occurs on this thread after async references drain.
+      int64_t ref = request->self;
+      ASSERT_NE(acquireRequest(ref), nullptr);
+      slowLogTestConfig = clientGetMonitorParas(app);
+      slowLogTestConfig.tsEnableMonitor = true;
+      slowLogTestConfig.tsSlowLogThreshold = 0;
+      slowLogTestConfig.tsSlowLogScope = SLOW_LOG_TYPE_QUERY;
+      slowLogTestConfig.tsSlowLogMaxLen = 10000;
+      tstrncpy(slowLogTestConfig.tsSlowLogExceptDb, "stmt2_monitor_archive",
+               sizeof(slowLogTestConfig.tsSlowLogExceptDb));
+      capturedSlowLogs.store(0);
+      int64_t before = atomic_load_64((int64_t*)&app->summary.numOfSlowQueries);
+      ASSERT_EQ(taos_stmt2_close(stmt_), 0);
+      stmt_ = nullptr;
+      transferred.reset();
+      {
+        SlowLogConfigOverride override;
+        ASSERT_TRUE(releaseClosedMonitorRequest(ref));
+      }
+      EXPECT_EQ(atomic_load_64((int64_t*)&app->summary.numOfSlowQueries) - before, execute ? 1 : 0);
+      EXPECT_EQ(capturedSlowLogs.load(), execute ? 1 : 0);
+    }
+  }
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(literal_select_close_requires_execution) {
+#if defined(LINUX) || defined(WINDOWS)
+  forceTestMonitor.store(false);
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  for (const char* db : {"stmt2_monitor_live", "stmt2_monitor_archive"}) {
+    do_query(taos, (std::string("create database if not exists ") + db).c_str());
+    do_query(taos, (std::string("create table if not exists ") + db + ".t (ts timestamp, v int)").c_str());
+  }
+  do_query(taos, "use stmt2_monitor_archive");
+  Stub logStub;
+  logStub.set(monitorPutData2MonitorQueue, captureMonitorSlowLog);
+  for (bool useAdapter : {false, true}) {
+    for (bool execute : {false, true}) {
+      TAOS_STMT2_OPTION option = {};
+      stmt_ = taos_stmt2_init(taos, &option);
+      ASSERT_NE(stmt_, nullptr);
+      ASSERT_EQ(taos_stmt2_prepare(stmt_, "select 1", 0), 0);
+      auto* request = static_cast<STscStmt2*>(stmt_)->exec.pRequest;
+      auto* app = request->pTscObj->pAppInfo;
+      if (execute) {
+        ASSERT_EQ(taos_stmt2_exec(stmt_, nullptr), 0);
+        const bool savedAdapter = tsUseAdapter;
+        tsUseAdapter = useAdapter;
+        TAOS_RES* result = taos_stmt2_result(stmt_);
+        tsUseAdapter = savedAdapter;
+        // Literal results remain owned by the statement in either adapter mode.
+        ASSERT_NE(result, nullptr);
+        while (taos_fetch_row(result) != nullptr) {}
+      }
+      // Ensure destruction/reporting occurs on this thread after async references drain.
+      int64_t ref = request->self;
+      ASSERT_NE(acquireRequest(ref), nullptr);
+      slowLogTestConfig = clientGetMonitorParas(app);
+      slowLogTestConfig.tsEnableMonitor = true;
+      slowLogTestConfig.tsSlowLogThreshold = 0;
+      slowLogTestConfig.tsSlowLogScope = (SLOW_LOG_TYPE_QUERY | SLOW_LOG_TYPE_OTHERS);
+      slowLogTestConfig.tsSlowLogMaxLen = 10000;
+      slowLogTestConfig.tsSlowLogExceptDb[0] = '\0';
+      capturedSlowLogs.store(0);
+      int64_t before = atomic_load_64((int64_t*)&app->summary.numOfSlowQueries);
+      ASSERT_EQ(taos_stmt2_close(stmt_), 0);
+      stmt_ = nullptr;
+      {
+        SlowLogConfigOverride override;
+        ASSERT_TRUE(releaseClosedMonitorRequest(ref));
+      }
+      EXPECT_EQ(atomic_load_64((int64_t*)&app->summary.numOfSlowQueries) - before, execute ? 1 : 0);
+      EXPECT_EQ(capturedSlowLogs.load(), execute ? 1 : 0);
+    }
+  }
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(slow_log_query_time_fits_keeper_batch_protocol) {
+#if defined(LINUX) || defined(WINDOWS)
+  forceTestMonitor.store(false);
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  Stub logStub;
+  logStub.set(monitorPutData2MonitorQueue, captureMonitorSlowLog);
+  capturedSlowJson.clear();
+  for (int64_t millis : {INT64_C(2147483648), INT64_C(123)}) {
+    std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> result(
+        taos_query(taos, "select 1 union all select 2"), taos_free_result);
+    ASSERT_EQ(taos_errno(result.get()), 0);
+    while (taos_fetch_row(result.get()) != nullptr) {}
+    auto* request = static_cast<SRequestObj*>(result.get());
+    auto* app = request->pTscObj->pAppInfo;
+    request->metric.end = request->metric.start + millis * 1000;
+    request->metric.fetchWaitUs = 0;
+    slowLogTestConfig = clientGetMonitorParas(app);
+    slowLogTestConfig.tsEnableMonitor = true;
+    slowLogTestConfig.tsSlowLogThreshold = 0;
+    slowLogTestConfig.tsSlowLogScope = SLOW_LOG_TYPE_QUERY;
+    slowLogTestConfig.tsSlowLogMaxLen = 10000;
+    slowLogTestConfig.tsSlowLogExceptDb[0] = '\0';
+    int64_t before = atomic_load_64((int64_t*)&app->summary.queryElapsedTime);
+    {
+      SlowLogConfigOverride override;
+      ASSERT_TRUE(releaseMonitorRequest(result));
+    }
+    EXPECT_EQ(capturedSlowQueryTime, (std::min)(millis, static_cast<int64_t>(INT32_MAX)));
+    EXPECT_EQ(atomic_load_64((int64_t*)&app->summary.queryElapsedTime) - before, millis * 1000);
+  }
+  ASSERT_EQ(capturedSlowJson.size(), 2);
+  const std::string batch = "[" + capturedSlowJson[0] + "," + capturedSlowJson[1] + "]";
+  cJSON* json = cJSON_Parse(batch.c_str());
+  ASSERT_NE(json, nullptr);
+  ASSERT_EQ(cJSON_GetArraySize(json), 2);
+  for (int i = 0; i < 2; ++i) {
+    cJSON* detailTime = cJSON_GetObjectItem(cJSON_GetArrayItem(json, i), "query_time");
+    ASSERT_TRUE(cJSON_IsNumber(detailTime));
+    EXPECT_LE(detailTime->valuedouble, INT32_MAX);
+    EXPECT_EQ(detailTime->valueint, i == 0 ? INT32_MAX : 123);
+  }
+  cJSON_Delete(json);
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(union_slow_log_uses_referenced_database) {
+#if defined(LINUX) || defined(WINDOWS)
+  forceTestMonitor.store(false);
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  for (const char* db : {"stmt2_monitor_live", "stmt2_monitor_archive"}) {
+    do_query(taos, (std::string("create database if not exists ") + db).c_str());
+    do_query(taos, (std::string("create table if not exists ") + db + ".t (ts timestamp, v int)").c_str());
+  }
+  Stub queueStub;
+  queueStub.set(monitorPutData2MonitorQueue, captureMonitorSlowLog);
+  for (const char* session : {"stmt2_monitor_live", "stmt2_monitor_archive"}) {
+    do_query(taos, (std::string("use ") + session).c_str());
+    for (const char* actual : {"stmt2_monitor_live", "stmt2_monitor_archive", ""}) {
+      SCOPED_TRACE(::testing::Message() << "session=" << session << " actual=" << actual);
+      std::string sql = *actual == '\0' ? "select 1 union all select 2" :
+          std::string("select v from ") + actual + ".t union all select v from " + actual + ".t";
+      std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> result(taos_query(taos, sql.c_str()), taos_free_result);
+      ASSERT_EQ(taos_errno(result.get()), 0);
+      while (taos_fetch_row(result.get()) != nullptr) {}
+      auto* request = static_cast<SRequestObj*>(result.get());
+      auto* app = request->pTscObj->pAppInfo;
+      slowLogTestConfig = clientGetMonitorParas(app);
+      slowLogTestConfig.tsEnableMonitor = true;
+      slowLogTestConfig.tsSlowLogThreshold = 0;
+      slowLogTestConfig.tsSlowLogScope = SLOW_LOG_TYPE_QUERY;
+      slowLogTestConfig.tsSlowLogMaxLen = 10000;
+      tstrncpy(slowLogTestConfig.tsSlowLogExceptDb, "stmt2_monitor_archive",
+               sizeof(slowLogTestConfig.tsSlowLogExceptDb));
+      capturedSlowLogs.store(0);
+      int64_t before = atomic_load_64((int64_t*)&app->summary.numOfSlowQueries);
+      {
+        SlowLogConfigOverride override;
+        ASSERT_TRUE(releaseMonitorRequest(result));
+      }
+      const char* effective = *actual == '\0' ? session : actual;
+      int expected = strcmp(effective, "stmt2_monitor_archive") == 0 ? 0 : 1;
+      EXPECT_EQ(capturedSlowLogs.load(), expected);
+      if (expected) EXPECT_EQ(capturedSlowDb, effective);
+      EXPECT_EQ(atomic_load_64((int64_t*)&app->summary.numOfSlowQueries) - before, expected);
+    }
+  }
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(concurrent_insert_capture_keeps_all_events) {
+#if defined(LINUX) || defined(WINDOWS)
+  monitoredConnId.store(42);
+  insertMonitorLogs.store(0);
+  for (auto& code : insertMonitorCodes) code.store(TSDB_CODE_APP_ERROR);
+  std::atomic<bool> start{false};
+  auto report = [&] {
+    while (!start.load()) std::this_thread::yield();
+    STscObj connection = {};
+    connection.id = 42;
+    for (int i = 0; i < 1000; ++i) captureInsertSqlReqLog(&connection, false, TSDB_CODE_OUT_OF_MEMORY, MONITORSQLTYPEINSERT);
+  };
+  std::thread first(report), second(report);
+  start.store(true);
+  first.join();
+  second.join();
+  EXPECT_EQ(insertMonitorLogs.load(), 2000);
+  for (auto& code : insertMonitorCodes) EXPECT_EQ(code.load(), TSDB_CODE_OUT_OF_MEMORY);
+  monitoredConnId.store(0);
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(insert_reports_each_execution) {
+#if !defined(LINUX) && !defined(WINDOWS)
+  GTEST_SKIP() << "client monitor hook is unsupported on this platform";
+#else
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos, "drop database if exists stmt2_monitor_write_matrix");
+  do_query(taos, "create database stmt2_monitor_write_matrix");
+  do_query(taos, "use stmt2_monitor_write_matrix");
+  do_query(taos, "create stable stmt2_monitor_write_matrix.stb (ts timestamp, b int) tags(t1 int, t2 binary(16))");
+
+  monitorChanged_ = true;
+  ASSERT_TRUE(enableTestMonitor(taos, &monitorEnabled_));
+  insertMonitorLogs.store(0);
+  for (auto& code : insertMonitorCodes) code.store(TSDB_CODE_APP_ERROR);
+  Stub stub;
+  stub.set(sqlReqLog, captureInsertSqlReqLog);
+  std::unique_ptr<TAOS, decltype(&taos_close)> setupTaos(connectTaosOrExit("localhost", "root", "taosdata", "", 0),
+                                                         taos_close);
+
+  int32_t beforeExec = 0;
+  runStmt2WriteMatrixCase(taos, STMT2_WRITE_USING_DYNAMIC_TAGS, false, false, false, 100, &beforeExec,
+                          setupTaos.get(), "stmt2_monitor_write_matrix");
+  ASSERT_FALSE(HasFailure());
+  ASSERT_EQ(insertMonitorLogs.load() - beforeExec, 2);
+  runStmt2WriteMatrixCase(taos, STMT2_WRITE_USING_DYNAMIC_TAGS, false, false, true, 101, &beforeExec,
+                          setupTaos.get(), "stmt2_monitor_write_matrix");
+  ASSERT_FALSE(HasFailure());
+  ASSERT_EQ(insertMonitorLogs.load() - beforeExec, 2);
+  runStmt2WriteMatrixCase(taos, STMT2_WRITE_USING_DYNAMIC_TAGS, true, false, false, 102, &beforeExec,
+                          setupTaos.get(), "stmt2_monitor_write_matrix");
+  ASSERT_FALSE(HasFailure());
+  ASSERT_EQ(insertMonitorLogs.load() - beforeExec, 2);
+  runStmt2WriteMatrixCase(taos, STMT2_WRITE_USING_DYNAMIC_TAGS, true, false, true, 103, &beforeExec,
+                          setupTaos.get(), "stmt2_monitor_write_matrix");
+  ASSERT_FALSE(HasFailure());
+  ASSERT_EQ(insertMonitorLogs.load() - beforeExec, 2);
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(interlace_insert_reports_final_failure) {
+#if !defined(LINUX) && !defined(WINDOWS)
+  GTEST_SKIP() << "client monitor hook is unsupported on this platform";
+#else
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos, "drop database if exists stmt2_monitor_insert_failure");
+  do_query(taos, "create database stmt2_monitor_insert_failure precision 'ms' duration 1d keep 3d");
+  do_query(taos, "create stable stmt2_monitor_insert_failure.stb (ts timestamp, v int) tags(t1 int)");
+  do_query(taos, "use stmt2_monitor_insert_failure");
+  monitorChanged_ = true;
+  ASSERT_TRUE(enableTestMonitor(taos, &monitorEnabled_));
+  sharedSlowLogTestConfig = {};
+  sharedSlowLogTestConfig.tsEnableMonitor = true;
+  sharedSlowLogTestConfig.tsMonitorInterval = 86400;
+  sharedSlowLogTestConfig.tsSlowLogScope = SLOW_LOG_TYPE_INSERT;
+  sharedSlowLogTestConfig.tsSlowLogMaxLen = 4096;
+  useSharedSlowLogTestConfig.store(true);
+  for (bool async : {false, true}) {
+    SCOPED_TRACE(async);
+    startAsyncDeadline();
+    ASSERT_EQ(tsem_init(&callback_.sem, 0, 0), 0);
+    callbackSemReady_ = true;
+    insertMonitorLogs.store(0);
+    for (auto& code : insertMonitorCodes) code.store(TSDB_CODE_APP_ERROR);
+    Stub stub;
+    stub.set(sqlReqLog, captureInsertSqlReqLog);
+    stub.set(monitorPutData2MonitorQueue, captureMonitorSlowLog);
+    capturedSlowJson.clear();
+    int64_t requestRef = 0;
+
+    TAOS_STMT2_OPTION option = {0, true, true, async ? queryMonitorCallback : nullptr, &callback_};
+    TAOS_STMT2* stmt = stmt_ = taos_stmt2_init(taos, &option);
+    ASSERT_NE(stmt, nullptr);
+    ASSERT_EQ(taos_stmt2_prepare(stmt,
+        "insert into ? using stmt2_monitor_insert_failure.stb (t1) tags(?) (ts,v) values(?,?)", 0),
+        TSDB_CODE_SUCCESS) << taos_stmt2_error(stmt);
+    char* tableName = (char*)"ctb";
+    int32_t tagValue = 1;
+    int tagLen = sizeof(tagValue);
+    TAOS_STMT2_BIND tag = {TSDB_DATA_TYPE_INT, &tagValue, &tagLen, NULL, 1};
+    TAOS_STMT2_BIND* tags = &tag;
+    int32_t value = 1;
+    int tsLen = sizeof(int64_t);
+    int valueLen = sizeof(value);
+    TAOS_STMT2_BIND cols[2] = {};
+    TAOS_STMT2_BIND* columns = cols;
+    TAOS_STMT2_BINDV bindv = {1, &tableName, &tags, &columns};
+
+    for (int cycle = 0; cycle < 2; ++cycle) {
+      int64_t timestamp = cycle == 0 ? taosGetTimestampMs() : 0;
+      cols[0] = {TSDB_DATA_TYPE_TIMESTAMP, &timestamp, &tsLen, NULL, 1};
+      cols[1] = {TSDB_DATA_TYPE_INT, &value, &valueLen, NULL, 1};
+      ASSERT_EQ(taos_stmt2_bind_param(stmt, &bindv, -1), TSDB_CODE_SUCCESS);
+      if (cycle == 0) {
+        requestRef = static_cast<STscStmt2*>(stmt)->exec.pRequest->self;
+        ASSERT_NE(acquireRequest(requestRef), nullptr);
+      }
+      int affectedRows = 0;
+      int code = taos_stmt2_exec(stmt, &affectedRows);
+      if (async) {
+        ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+        if (tsem_timewait(&callback_.sem, 5000) != 0) std::_Exit(125);
+        waitMonitorExecCleanup(stmt);
+        code = callback_.code;
+      }
+      int expected = cycle == 0 ? TSDB_CODE_SUCCESS : TSDB_CODE_TDB_TIMESTAMP_OUT_OF_RANGE;
+      ASSERT_EQ(code, expected) << taos_stmt2_error(stmt);
+      if (!async) ASSERT_EQ(affectedRows, cycle == 0 ? 1 : 0);
+      ASSERT_EQ(insertMonitorLogs.load(), cycle + 1);
+      EXPECT_EQ(insertMonitorCodes[cycle].load(), expected);
+      EXPECT_EQ(static_cast<STscStmt2*>(stmt)->exec.pRequest->code, expected);
+    }
+    ASSERT_EQ(taos_stmt2_close(stmt), TSDB_CODE_SUCCESS);
+    stmt_ = nullptr;
+    EXPECT_EQ(insertMonitorLogs.load(), 2);
+    ASSERT_TRUE(releaseClosedMonitorRequest(requestRef));
+    ASSERT_EQ(capturedSlowJson.size(), 2);
+    cJSON* json = cJSON_Parse(capturedSlowJson[1].c_str());
+    ASSERT_NE(json, nullptr);
+    EXPECT_EQ(cJSON_GetObjectItem(json, "code")->valueint, TSDB_CODE_TDB_TIMESTAMP_OUT_OF_RANGE);
+    cJSON_Delete(json);
+    tsem_destroy(&callback_.sem);
+    callbackSemReady_ = false;
+  }
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(interlace_insert_reports_background_failure) {
+#if !defined(LINUX) && !defined(WINDOWS)
+  GTEST_SKIP() << "client monitor hook is unsupported on this platform";
+#else
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos, "drop database if exists stmt2_monitor_background_failure");
+  do_query(taos, "create database stmt2_monitor_background_failure precision 'ms' duration 1d keep 3d");
+  do_query(taos, "create stable stmt2_monitor_background_failure.stb (ts timestamp, v int) tags(t1 int)");
+  do_query(taos, "use stmt2_monitor_background_failure");
+  monitorChanged_ = true;
+  ASSERT_TRUE(enableTestMonitor(taos, &monitorEnabled_));
+  insertMonitorLogs.store(0);
+  for (auto& code : insertMonitorCodes) code.store(TSDB_CODE_APP_ERROR);
+  Stub stub;
+  stub.set(sqlReqLog, captureInsertSqlReqLog);
+
+  TAOS_STMT2_OPTION option = {0, true, true, NULL, NULL};
+  TAOS_STMT2* stmt = stmt_ = taos_stmt2_init(taos, &option);
+  ASSERT_NE(stmt, nullptr);
+  ASSERT_EQ(taos_stmt2_prepare(stmt,
+      "insert into ? using stmt2_monitor_background_failure.stb (t1) tags(?) (ts,v) values(?,?)", 0),
+      TSDB_CODE_SUCCESS) << taos_stmt2_error(stmt);
+  char* tableName = (char*)"ctb";
+  int32_t tagValue = 1;
+  int tagLen = sizeof(tagValue);
+  TAOS_STMT2_BIND tag = {TSDB_DATA_TYPE_INT, &tagValue, &tagLen, NULL, 1};
+  TAOS_STMT2_BIND* tags = &tag;
+  int32_t value = 1;
+  int tsLen = sizeof(int64_t);
+  int valueLen = sizeof(value);
+  TAOS_STMT2_BIND cols[2] = {};
+  TAOS_STMT2_BIND* columns = cols;
+  TAOS_STMT2_BINDV bindv = {1, &tableName, &tags, &columns};
+
+  startAsyncDeadline();
+  Stub appendStub;
+  for (int cycle = 0; cycle < 2; ++cycle) {
+    int64_t timestamp = taosGetTimestampMs() + cycle;
+    if (cycle == 1) appendStub.set(qAppendStmt2TableOutput, failAppendStmt2Output);
+    cols[0] = {TSDB_DATA_TYPE_TIMESTAMP, &timestamp, &tsLen, NULL, 1};
+    cols[1] = {TSDB_DATA_TYPE_INT, &value, &valueLen, NULL, 1};
+    ASSERT_EQ(taos_stmt2_bind_param(stmt, &bindv, -1), TSDB_CODE_SUCCESS);
+    if (cycle == 1) {
+      STscStmt2* internal = static_cast<STscStmt2*>(stmt);
+      for (int attempt = 0; attempt < 500 && atomic_load_64(&internal->sql.siInfo.tbRemainNum) != 0; ++attempt) {
+        taosMsleep(10);
+      }
+      if (atomic_load_64(&internal->sql.siInfo.tbRemainNum) != 0) std::_Exit(125);
+      ASSERT_EQ(atomic_load_32(&internal->errCode), TSDB_CODE_OUT_OF_MEMORY);
+    }
+    int affectedRows = 0;
+    int code = taos_stmt2_exec(stmt, &affectedRows);
+    int expected = cycle == 0 ? TSDB_CODE_SUCCESS : TSDB_CODE_OUT_OF_MEMORY;
+    ASSERT_EQ(code, expected) << taos_stmt2_error(stmt);
+    ASSERT_EQ(affectedRows, cycle == 0 ? 1 : 0);
+    ASSERT_EQ(insertMonitorLogs.load(), cycle + 1);
+    EXPECT_EQ(insertMonitorCodes[cycle].load(), expected);
+  }
+  EXPECT_EQ(taos_stmt2_exec(stmt, nullptr), TSDB_CODE_OUT_OF_MEMORY);
+  EXPECT_EQ(insertMonitorLogs.load(), 2);
+  (void)taos_stmt2_close(stmt);
+  stmt_ = nullptr;
+  EXPECT_EQ(insertMonitorLogs.load(), 2);
+#endif
+}
+
+STMT2_MONITOR_TEST_IMPL(async_bind_failure_waits_before_reporting, true, false, true, 3) {
+#if defined(LINUX) || defined(WINDOWS)
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  qDebugFlag |= DEBUG_TRACE;
+  do_query(taos, "drop database if exists stmt2_monitor_async_bind");
+  do_query(taos, "create database stmt2_monitor_async_bind");
+  do_query(taos, "use stmt2_monitor_async_bind");
+  do_query(taos, "create stable stmt2_monitor_async_bind.stb (ts timestamp, v int) tags(t1 int)");
+  monitorChanged_ = true;
+  ASSERT_TRUE(enableTestMonitor(taos, &monitorEnabled_));
+  insertMonitorLogs.store(0);
+  Stub logStub;
+  logStub.set(sqlReqLog, captureInsertSqlReqLog);
+  TAOS_STMT2_OPTION option = {0, true, true, nullptr, nullptr};
+  TAOS_STMT2* stmt = stmt_ = taos_stmt2_init(taos, &option);
+  ASSERT_NE(stmt, nullptr);
+  ASSERT_EQ(taos_stmt2_prepare(stmt,
+      "insert into ? using stmt2_monitor_async_bind.stb tags(1) values(?,?)", 0), TSDB_CODE_SUCCESS);
+  char* tableName = (char*)"ctb";
+  int64_t timestamp = taosGetTimestampMs();
+  int32_t value = 1;
+  int tsLen = sizeof(timestamp);
+  int valueLen = sizeof(value);
+  TAOS_STMT2_BIND cols[2] = {{TSDB_DATA_TYPE_TIMESTAMP, &timestamp, &tsLen, nullptr, 1},
+                             {TSDB_DATA_TYPE_INT, &value, &valueLen, nullptr, 1}};
+  TAOS_STMT2_BIND* columns = cols;
+  TAOS_STMT2_BINDV bindv = {1, &tableName, nullptr, &columns};
+  // Prime the interlace template; the next bind can fail in the background.
+  ASSERT_EQ(taos_stmt2_bind_param(stmt, &bindv, -1), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taos_stmt2_exec(stmt, nullptr), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(insertMonitorLogs.load(), 1);
+  startAsyncDeadline();
+  AsyncBindWaitArgs args = {};
+  ASSERT_EQ(tsem_init(&args.enteredSem, 0, 0), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(tsem_init(&args.releaseSem, 0, 0), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(tsem_init(&callback_.sem, 0, 0), TSDB_CODE_SUCCESS);
+  callbackSemReady_ = true;
+  enqueueWaitArgs = &args;
+  enqueueWaitStmt = static_cast<STscStmt2*>(stmt);
+  Stub appendStub;
+  appendStub.set(qAppendStmt2TableOutput, failAppendStmt2Output);
+  ASSERT_EQ(taos_stmt2_bind_param_a(stmt, &bindv, -1, queryMonitorCallback, &callback_), TSDB_CODE_SUCCESS);
+  if (tsem_timewait(&args.enteredSem, 5000) != TSDB_CODE_SUCCESS) std::_Exit(125);
+  STscStmt2* internal = static_cast<STscStmt2*>(stmt);
+  for (int i = 0; i < 500 && atomic_load_64(&internal->sql.siInfo.tbRemainNum) != 0; ++i) taosMsleep(10);
+  if (atomic_load_64(&internal->sql.siInfo.tbRemainNum) != 0) std::_Exit(125);
+  EXPECT_EQ(atomic_load_32(&internal->errCode), TSDB_CODE_OUT_OF_MEMORY);
+  EXPECT_EQ(atomic_load_32(&internal->asyncBindParam.asyncBindNum), 1);
+  EXPECT_FALSE(internal->insertBatchPending);
+  ASSERT_EQ(tsem_init(&execBindWaitSem, 0, 0), TSDB_CODE_SUCCESS);
+  std::atomic<bool> execFinished{false};
+  int32_t execCode = TSDB_CODE_SUCCESS;
+  std::thread executor([&] {
+    observeExecBindWait = true;
+    execCode = taos_stmt2_exec(stmt, nullptr);
+    execFinished.store(true);
+  });
+  if (tsem_timewait(&execBindWaitSem, 5000) != TSDB_CODE_SUCCESS) std::_Exit(125);
+  EXPECT_FALSE(execFinished.load());
+  EXPECT_EQ(insertMonitorLogs.load(), 1);
+  EXPECT_EQ(tsem_post(&args.releaseSem), TSDB_CODE_SUCCESS);
+  executor.join();
+  tsem_destroy(&execBindWaitSem);
+  EXPECT_EQ(execCode, TSDB_CODE_OUT_OF_MEMORY);
+  ASSERT_EQ(insertMonitorLogs.load(), 2);
+  EXPECT_EQ(insertMonitorCodes[1].load(), TSDB_CODE_OUT_OF_MEMORY);
+  EXPECT_EQ(taos_stmt2_exec(stmt, nullptr), TSDB_CODE_OUT_OF_MEMORY);
+  (void)taos_stmt2_close(stmt);
+  stmt_ = nullptr;
+  EXPECT_EQ(insertMonitorLogs.load(), 2);
+  enqueueWaitStmt = nullptr;
+  enqueueWaitArgs = nullptr;
+  tsem_destroy(&args.enteredSem);
+  tsem_destroy(&args.releaseSem);
+#endif
+}
+
+STMT2_MONITOR_TEST_IMPL(async_bind_callback_can_execute_failed_batch, true, false, true, 3) {
+#if defined(LINUX) || defined(WINDOWS)
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  qDebugFlag |= DEBUG_TRACE;
+  do_query(taos, "drop database if exists stmt2_monitor_async_bind");
+  do_query(taos, "create database stmt2_monitor_async_bind");
+  do_query(taos, "use stmt2_monitor_async_bind");
+  do_query(taos, "create stable stmt2_monitor_async_bind.stb (ts timestamp, v int) tags(t1 int)");
+  monitorChanged_ = true;
+  ASSERT_TRUE(enableTestMonitor(taos, &monitorEnabled_));
+  insertMonitorLogs.store(0);
+  Stub logStub;
+  logStub.set(sqlReqLog, captureInsertSqlReqLog);
+  TAOS_STMT2_OPTION option = {0, true, true, nullptr, nullptr};
+  TAOS_STMT2* stmt = stmt_ = taos_stmt2_init(taos, &option);
+  ASSERT_NE(stmt, nullptr);
+  ASSERT_EQ(taos_stmt2_prepare(stmt,
+      "insert into ? using stmt2_monitor_async_bind.stb tags(1) values(?,?)", 0), TSDB_CODE_SUCCESS);
+  char* tableName = (char*)"ctb";
+  int64_t timestamp = taosGetTimestampMs();
+  int32_t value = 1;
+  int tsLen = sizeof(timestamp);
+  int valueLen = sizeof(value);
+  TAOS_STMT2_BIND cols[2] = {{TSDB_DATA_TYPE_TIMESTAMP, &timestamp, &tsLen, nullptr, 1},
+                             {TSDB_DATA_TYPE_INT, &value, &valueLen, nullptr, 1}};
+  TAOS_STMT2_BIND* columns = cols;
+  TAOS_STMT2_BINDV bindv = {1, &tableName, nullptr, &columns};
+  // Prime the interlace template; the next bind can fail in the background.
+  ASSERT_EQ(taos_stmt2_bind_param(stmt, &bindv, -1), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taos_stmt2_exec(stmt, nullptr), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(insertMonitorLogs.load(), 1);
+  startAsyncDeadline();
+  AsyncBindWaitArgs args = {};
+  ASSERT_EQ(tsem_init(&args.enteredSem, 0, 0), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(tsem_init(&args.releaseSem, 0, 0), TSDB_CODE_SUCCESS);
+  BindExecMonitorResult callback = {stmt, {}};
+  callback.result.code = TSDB_CODE_APP_ERROR;
+  ASSERT_EQ(tsem_init(&callback.result.sem, 0, 0), TSDB_CODE_SUCCESS);
+  enqueueWaitArgs = &args;
+  enqueueWaitStmt = static_cast<STscStmt2*>(stmt);
+  Stub appendStub;
+  appendStub.set(qAppendStmt2TableOutput, failAppendStmt2Output);
+  ASSERT_EQ(taos_stmt2_bind_param_a(stmt, &bindv, -1, execFromMonitorBindCallback, &callback), TSDB_CODE_SUCCESS);
+  if (tsem_timewait(&args.enteredSem, 5000) != TSDB_CODE_SUCCESS) std::_Exit(125);
+  STscStmt2* internal = static_cast<STscStmt2*>(stmt);
+  for (int i = 0; i < 500 && atomic_load_64(&internal->sql.siInfo.tbRemainNum) != 0; ++i) taosMsleep(10);
+  if (atomic_load_64(&internal->sql.siInfo.tbRemainNum) != 0) std::_Exit(125);
+  EXPECT_EQ(atomic_load_32(&internal->errCode), TSDB_CODE_OUT_OF_MEMORY);
+  EXPECT_EQ(atomic_load_32(&internal->asyncBindParam.asyncBindNum), 1);
+  EXPECT_FALSE(internal->insertBatchPending);
+  EXPECT_EQ(tsem_post(&args.releaseSem), TSDB_CODE_SUCCESS);
+  if (tsem_timewait(&callback.result.sem, 5000) != TSDB_CODE_SUCCESS) std::_Exit(125);
+  EXPECT_EQ(callback.result.code, TSDB_CODE_OUT_OF_MEMORY);
+  ASSERT_EQ(insertMonitorLogs.load(), 2);
+  EXPECT_EQ(insertMonitorCodes[1].load(), TSDB_CODE_OUT_OF_MEMORY);
+  EXPECT_EQ(taos_stmt2_exec(stmt, nullptr), TSDB_CODE_OUT_OF_MEMORY);
+  (void)taos_stmt2_close(stmt);
+  stmt_ = nullptr;
+  tsem_destroy(&callback.result.sem);
+  EXPECT_EQ(insertMonitorLogs.load(), 2);
+  enqueueWaitStmt = nullptr;
+  enqueueWaitArgs = nullptr;
+  tsem_destroy(&args.enteredSem);
+  tsem_destroy(&args.releaseSem);
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(insert_reports_failure_before_dispatch) {
+#if !defined(LINUX) && !defined(WINDOWS)
+  GTEST_SKIP() << "client monitor hook is unsupported on this platform";
+#else
+  std::unique_ptr<TAOS, decltype(&taos_close)> setup(
+      connectTaosOrExit("localhost", "root", "taosdata", "", 0), taos_close);
+  do_query(setup.get(), "drop database if exists stmt2_monitor_predispatch");
+  do_query(setup.get(), "create database stmt2_monitor_predispatch");
+  do_query(setup.get(), "create table stmt2_monitor_predispatch.t (ts timestamp, v int)");
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  monitorChanged_ = true;
+  ASSERT_TRUE(enableTestMonitor(taos, &monitorEnabled_));
+  insertMonitorLogs.store(0);
+  for (auto& code : insertMonitorCodes) code.store(TSDB_CODE_APP_ERROR);
+  Stub logStub;
+  logStub.set(sqlReqLog, captureInsertSqlReqLog);
+
+  TAOS_STMT2_OPTION option = {};
+  TAOS_STMT2* stmt = stmt_ = taos_stmt2_init(taos, &option);
+  ASSERT_NE(stmt, nullptr);
+  ASSERT_EQ(taos_stmt2_prepare(stmt, "insert into stmt2_monitor_predispatch.t values(?,?)", 0), TSDB_CODE_SUCCESS);
+  int64_t timestamp = taosGetTimestampMs();
+  int32_t value = 1;
+  int tsLen = sizeof(timestamp);
+  int valueLen = sizeof(value);
+  TAOS_STMT2_BIND cols[2] = {{TSDB_DATA_TYPE_TIMESTAMP, &timestamp, &tsLen, NULL, 1},
+                             {TSDB_DATA_TYPE_INT, &value, &valueLen, NULL, 1}};
+  TAOS_STMT2_BIND* columns = cols;
+  TAOS_STMT2_BINDV bindv = {1, NULL, NULL, &columns};
+  ASSERT_EQ(taos_stmt2_bind_param(stmt, &bindv, -1), TSDB_CODE_SUCCESS);
+  SRequestObj* request = static_cast<STscStmt2*>(stmt)->exec.pRequest;
+  int64_t ref = request->self;
+  ASSERT_NE(acquireRequest(ref), nullptr);
+  SlowLogConfigOverride config;
+  slowLogTestConfig = {};
+  slowLogTestConfig.tsEnableMonitor = true;
+  slowLogTestConfig.tsSlowLogScope = SLOW_LOG_TYPE_INSERT;
+  slowLogTestConfig.tsSlowLogMaxLen = 4096;
+  capturedSlowJson.clear();
+  logStub.set(monitorPutData2MonitorQueue, captureMonitorSlowLog);
+  {
+    Stub cloneStub;
+    cloneStub.set(qCloneCurrentTbData, failCloneCurrentTbData);
+    EXPECT_EQ(taos_stmt2_exec(stmt, nullptr), TSDB_CODE_OUT_OF_MEMORY);
+  }
+  EXPECT_EQ(insertMonitorLogs.load(), 1);
+  EXPECT_EQ(insertMonitorCodes[0].load(), TSDB_CODE_OUT_OF_MEMORY);
+  (void)taos_stmt2_close(stmt);
+  stmt_ = nullptr;
+  EXPECT_EQ(insertMonitorLogs.load(), 1);
+  ASSERT_TRUE(releaseClosedMonitorRequest(ref));
+  ASSERT_EQ(capturedSlowJson.size(), 1);
+  cJSON* json = cJSON_Parse(capturedSlowJson[0].c_str());
+  ASSERT_NE(json, nullptr);
+  EXPECT_EQ(cJSON_GetObjectItem(json, "code")->valueint, TSDB_CODE_OUT_OF_MEMORY);
+  EXPECT_EQ(cJSON_GetObjectItem(json, "type")->valueint, SLOW_LOG_TYPE_INSERT);
+  cJSON_Delete(json);
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(async_insert_close_connection_keeps_counter) {
+#if defined(LINUX) || defined(WINDOWS)
+  sharedSlowLogTestConfig.tsEnableMonitor = true;
+  sharedSlowLogTestConfig.tsMonitorInterval = 86400;
+  sharedSlowLogTestConfig.tsSlowLogScope = SLOW_LOG_TYPE_INSERT;
+  sharedSlowLogTestConfig.tsSlowLogMaxLen = 4096;
+  useSharedSlowLogTestConfig.store(true);
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos, "create database if not exists stmt2_monitor_completion");
+  do_query(taos, "create table if not exists stmt2_monitor_completion.t (ts timestamp, v int)");
+  STscObj* conn = acquireTscObj(*(int64_t*)taos);
+  ASSERT_NE(conn, nullptr);
+  int64_t connId = conn->id;
+  int64_t clusterId = conn->pAppInfo->clusterId;
+  releaseTscObj(connId);
+  CloseInsertCallback data = {taos, {}};
+  ASSERT_EQ(tsem_init(&data.result.sem, 0, 0), 0);
+  startAsyncDeadline();
+  TAOS_STMT2_OPTION option = {0, false, false, closeConnectionAfterInsert, &data};
+  stmt_ = taos_stmt2_init(taos, &option);
+  ASSERT_NE(stmt_, nullptr);
+  ASSERT_EQ(taos_stmt2_prepare(stmt_, "insert into stmt2_monitor_completion.t values(?,?)", 0), 0);
+  int64_t ts = taosGetTimestampMs();
+  int32_t value = 1, tsLen = sizeof(ts), valueLen = sizeof(value);
+  TAOS_STMT2_BIND cols[2] = {{TSDB_DATA_TYPE_TIMESTAMP, &ts, &tsLen, nullptr, 1},
+                           {TSDB_DATA_TYPE_INT, &value, &valueLen, nullptr, 1}};
+  TAOS_STMT2_BIND* columns = cols;
+  TAOS_STMT2_BINDV bindv = {1, nullptr, nullptr, &columns};
+  ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, -1), 0);
+  int64_t ref = static_cast<STscStmt2*>(stmt_)->exec.pRequest->self;
+  ASSERT_NE(acquireRequest(ref), nullptr);
+  ASSERT_GE(takeInsertCounter(clusterId), 0);
+  ASSERT_GE(takeMonitorCounter(clusterId, "insert", true), 0);
+  taos_ = nullptr;  // The completion callback owns and closes this connection.
+  ASSERT_EQ(taos_stmt2_exec(stmt_, nullptr), 0);
+  if (tsem_timewait(&data.result.sem, 5000) != 0) std::_Exit(125);
+  waitMonitorExecCleanup(stmt_);
+  EXPECT_EQ(data.result.code, 0);
+  EXPECT_EQ(acquireTscObj(connId), nullptr);
+  EXPECT_EQ(takeInsertCounter(clusterId), 1);
+  ASSERT_TRUE(releaseClosedMonitorRequest(ref));
+  EXPECT_EQ(takeMonitorCounter(clusterId, "insert", true), 1);
+  (void)taos_stmt2_close(stmt_);
+  stmt_ = nullptr;
+  EXPECT_EQ(takeInsertCounter(clusterId), 0);
+  tsem_destroy(&data.result.sem);
+#endif
+}
+
+
+STMT2_MONITOR_HOOK_TEST(async_select_close_connection_keeps_counter) {
+#if defined(LINUX) || defined(WINDOWS)
+  sharedSlowLogTestConfig.tsEnableMonitor = true;
+  sharedSlowLogTestConfig.tsMonitorInterval = 86400;
+  useSharedSlowLogTestConfig.store(true);
+  startAsyncDeadline();
+  for (const char* sql : {"select v from stmt2_monitor_completion.t where v=?",
+                          "select v from stmt2_monitor_completion.t where v=? union all select 2"}) {
+    taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+    do_query(taos_, "create database if not exists stmt2_monitor_completion");
+    do_query(taos_, "create table if not exists stmt2_monitor_completion.t(ts timestamp,v int)");
+    auto* conn = acquireTscObj(*(int64_t*)taos_);
+    ASSERT_NE(conn, nullptr);
+    int64_t connId = conn->id, clusterId = conn->pAppInfo->clusterId;
+    releaseTscObj(connId);
+    CloseInsertCallback data = {taos_, {}};
+    ASSERT_EQ(tsem_init(&data.result.sem, 0, 0), 0);
+    TAOS_STMT2_OPTION option = {0, false, false, closeConnectionAfterInsert, &data};
+    stmt_ = taos_stmt2_init(taos_, &option);
+    ASSERT_EQ(taos_stmt2_prepare(stmt_, sql, 0), 0);
+    int value = 1, len = sizeof(value);
+    TAOS_STMT2_BIND bind = {TSDB_DATA_TYPE_INT, &value, &len, nullptr, 1};
+    TAOS_STMT2_BIND* columns = &bind;
+    TAOS_STMT2_BINDV bindv = {1, nullptr, nullptr, &columns};
+    ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, -1), 0);
+    ASSERT_GE(takeMonitorCounter(clusterId, "select"), 0);
+    taos_ = nullptr;
+    ASSERT_EQ(taos_stmt2_exec(stmt_, nullptr), 0);
+    if (tsem_timewait(&data.result.sem, 5000) != 0) std::_Exit(125);
+    waitMonitorExecCleanup(stmt_);
+    ASSERT_EQ(data.result.code, 0);
+    auto* request = static_cast<SRequestObj*>(data.result.result);
+    int64_t ref = request->self;
+    ASSERT_NE(acquireRequest(ref), nullptr);
+    EXPECT_EQ(acquireTscObj(connId), nullptr);
+    ASSERT_EQ(taos_stmt2_close(stmt_), 0);
+    stmt_ = nullptr;
+    ASSERT_TRUE(releaseClosedMonitorRequest(ref));
+    EXPECT_EQ(takeMonitorCounter(clusterId, "select"), 1);
+    tsem_destroy(&data.result.sem);
+  }
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(legacy_interlace_counts_each_execution) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos_, "create database if not exists stmt2_monitor_legacy");
+  do_query(taos_, "use stmt2_monitor_legacy");
+  do_query(taos_, "create stable if not exists stb(ts timestamp,v int) tags(t int)");
+  do_query(taos_, "create table if not exists ctb using stb tags(1)");
+  startAsyncDeadline();
+  SlowLogConfigOverride config;
+  slowLogTestConfig = {};
+  slowLogTestConfig.tsEnableMonitor = true;
+  slowLogTestConfig.tsSlowLogThreshold = 3600;
+  slowLogTestConfig.tsSlowLogScope = SLOW_LOG_TYPE_INSERT;
+  auto* conn = acquireTscObj(*(int64_t*)taos_);
+  ASSERT_NE(conn, nullptr);
+  auto* summary = &conn->pAppInfo->summary;
+  monitoredConnId.store(conn->id);
+  releaseTscObj(conn->id);
+  Stub logStub;
+  logStub.set(sqlReqLog, captureInsertSqlReqLog);
+  TAOS_STMT_OPTIONS option = {0, true, true};
+  std::unique_ptr<TAOS_STMT, decltype(&taos_stmt_close)> stmt(taos_stmt_init_with_options(taos_, &option), taos_stmt_close);
+  ASSERT_EQ(taos_stmt_prepare(stmt.get(), "insert into ? values(?,?)", 0), 0);
+  int64_t before = atomic_load_64((int64_t*)&summary->insertElapsedTime), total = 0;
+  insertMonitorLogs.store(0);
+  for (int batch = 0; batch < 2; ++batch) {
+    ASSERT_EQ(taos_stmt_set_tbname(stmt.get(), "ctb"), 0);
+    int64_t ts = taosGetTimestampMs() + batch;
+    int value = 1, tsLen = sizeof(ts), len = sizeof(value);
+    TAOS_MULTI_BIND binds[] = {{TSDB_DATA_TYPE_TIMESTAMP, &ts, sizeof(ts), &tsLen, nullptr, 1},
+                              {TSDB_DATA_TYPE_INT, &value, sizeof(value), &len, nullptr, 1}};
+    ASSERT_EQ(taos_stmt_bind_param_batch(stmt.get(), binds), 0);
+    ASSERT_EQ(taos_stmt_add_batch(stmt.get()), 0);
+    auto* request = static_cast<STscStmt*>(stmt.get())->exec.pRequest;
+    atomic_store_64(&request->metric.start, atomic_load_64(&request->metric.start) - INT64_C(10000000));
+    int64_t begin = taosGetTimestampUs();
+    ASSERT_EQ(taos_stmt_execute(stmt.get()), 0);
+    EXPECT_GE(request->metric.start, begin);
+    EXPECT_GE(request->metric.end, request->metric.start);
+    total += TMAX(request->metric.end - request->metric.start, 0);
+    EXPECT_EQ(atomic_load_64((int64_t*)&summary->insertElapsedTime) - before, total);
+    EXPECT_EQ(insertMonitorLogs.load(), batch + 1);
+  }
+  stmt.reset();
+  EXPECT_EQ(insertMonitorLogs.load(), 2);
+  EXPECT_EQ(atomic_load_64((int64_t*)&summary->insertElapsedTime) - before, total);
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(insert_metadata_retry_counts_one_execution) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  auto queryAndRelease = [&](const char* sql) {
+    std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> result(taos_query(taos_, sql), taos_free_result);
+    if (taos_errno(result.get()) != 0) return false;
+    return releaseMonitorRequest(result);
+  };
+  ASSERT_TRUE(queryAndRelease("create database if not exists stmt2_monitor_retry"));
+  ASSERT_TRUE(queryAndRelease("use stmt2_monitor_retry"));
+  auto* conn = acquireTscObj(*(int64_t*)taos_);
+  ASSERT_NE(conn, nullptr);
+  auto* summary = &conn->pAppInfo->summary;
+  monitoredConnId.store(conn->id);
+  releaseTscObj(conn->id);
+  Stub logStub;
+  logStub.set(sqlReqLog, captureInsertSqlReqLog);
+  startAsyncDeadline();
+  for (bool async : {false, true}) {
+    ASSERT_TRUE(queryAndRelease("drop table if exists stmt2_monitor_retry.t"));
+    ASSERT_TRUE(queryAndRelease("create table stmt2_monitor_retry.t(ts timestamp,v int,extra int)"));
+    ASSERT_EQ(tsem_init(&callback_.sem, 0, 0), 0);
+    callbackSemReady_ = true;
+    TAOS_STMT2_OPTION option = {0, false, false, async ? queryMonitorCallback : nullptr, &callback_};
+    stmt_ = taos_stmt2_init(taos_, &option);
+    ASSERT_EQ(taos_stmt2_prepare(stmt_, "insert into stmt2_monitor_retry.t(ts,v) values(?,?)", 0), 0);
+    int64_t ts = taosGetTimestampMs();
+    int value = 1, tsLen = sizeof(ts), len = sizeof(value);
+    TAOS_STMT2_BIND binds[] = {{TSDB_DATA_TYPE_TIMESTAMP, &ts, &tsLen, nullptr, 1},
+                             {TSDB_DATA_TYPE_INT, &value, &len, nullptr, 1}};
+    TAOS_STMT2_BIND* columns = binds;
+    TAOS_STMT2_BINDV bindv = {1, nullptr, nullptr, &columns};
+    ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, -1), 0);
+    ASSERT_TRUE(queryAndRelease("drop table stmt2_monitor_retry.t"));
+    ASSERT_TRUE(queryAndRelease("create table stmt2_monitor_retry.t(ts timestamp,v int,extra int)"));
+    int64_t before = atomic_load_64((int64_t*)&summary->numOfInsertsReq);
+    insertMonitorLogs.store(0);
+    ASSERT_EQ(taos_stmt2_exec(stmt_, nullptr), 0);
+    if (async) {
+      if (tsem_timewait(&callback_.sem, 5000) != 0) std::_Exit(125);
+      waitMonitorExecCleanup(stmt_);
+      EXPECT_EQ(callback_.code, 0);
+    }
+    EXPECT_EQ(atomic_load_64((int64_t*)&summary->numOfInsertsReq) - before, 1);
+    EXPECT_EQ(insertMonitorLogs.load(), 1);
+    ASSERT_EQ(taos_stmt2_close(stmt_), 0);
+    stmt_ = nullptr;
+    tsem_destroy(&callback_.sem);
+    callbackSemReady_ = false;
+  }
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(reused_insert_schema_retry_counts_one_execution) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  auto queryAndRelease = [&](const char* sql) {
+    std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> result(taos_query(taos_, sql), taos_free_result);
+    if (taos_errno(result.get()) != 0) return false;
+    return releaseMonitorRequest(result);
+  };
+  ASSERT_TRUE(queryAndRelease("create database if not exists stmt2_monitor_retry"));
+  ASSERT_TRUE(queryAndRelease("use stmt2_monitor_retry"));
+  auto* conn = acquireTscObj(*(int64_t*)taos_);
+  ASSERT_NE(conn, nullptr);
+  auto* summary = &conn->pAppInfo->summary;
+  monitoredConnId.store(conn->id);
+  releaseTscObj(conn->id);
+  Stub logStub;
+  logStub.set(sqlReqLog, captureInsertSqlReqLog);
+  startAsyncDeadline();
+  for (bool dynamic : {false, true}) {
+    for (bool async : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "dynamic=" << dynamic << " async=" << async);
+      ASSERT_TRUE(queryAndRelease("drop table if exists stmt2_monitor_retry.t"));
+      ASSERT_TRUE(queryAndRelease("drop stable if exists stmt2_monitor_retry.stb"));
+      if (dynamic) {
+        ASSERT_TRUE(queryAndRelease("create stable stmt2_monitor_retry.stb(ts timestamp,v int,extra int) tags(t int)"));
+        ASSERT_TRUE(queryAndRelease("create table stmt2_monitor_retry.c1 using stmt2_monitor_retry.stb tags(1)"));
+        ASSERT_TRUE(queryAndRelease("create table stmt2_monitor_retry.c2 using stmt2_monitor_retry.stb tags(2)"));
+      } else {
+        ASSERT_TRUE(queryAndRelease("create table stmt2_monitor_retry.t(ts timestamp,v int,extra int)"));
+      }
+      ASSERT_EQ(tsem_init(&callback_.sem, 0, 0), 0);
+      callbackSemReady_ = true;
+      TAOS_STMT2_OPTION option = {0, false, false, async ? queryMonitorCallback : nullptr, &callback_};
+      stmt_ = taos_stmt2_init(taos_, &option);
+      ASSERT_EQ(taos_stmt2_prepare(stmt_, dynamic ? "insert into ?(ts,v) values(?,?)" :
+                                      "insert into stmt2_monitor_retry.t(ts,v) values(?,?)", 0), 0);
+      int64_t ts = taosGetTimestampMs();
+      int value = 1, tsLen = sizeof(ts), len = sizeof(value);
+      TAOS_STMT2_BIND binds[] = {{TSDB_DATA_TYPE_TIMESTAMP, &ts, &tsLen, nullptr, 1},
+                               {TSDB_DATA_TYPE_INT, &value, &len, nullptr, 1}};
+      TAOS_STMT2_BIND* columns = binds;
+      char* name = const_cast<char*>("stmt2_monitor_retry.c1");
+      TAOS_STMT2_BINDV bindv = {1, dynamic ? &name : nullptr, nullptr, &columns};
+      ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, -1), 0);
+      ASSERT_EQ(taos_stmt2_exec(stmt_, nullptr), 0);
+      if (async) {
+        if (tsem_timewait(&callback_.sem, 5000) != 0) std::_Exit(125);
+        waitMonitorExecCleanup(stmt_);
+        ASSERT_EQ(callback_.code, 0);
+      }
+      ++ts;
+      value = 73;
+      name = const_cast<char*>("stmt2_monitor_retry.c2");
+      ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, -1), 0);
+      auto* meta = static_cast<STscStmt2*>(stmt_)->exec.pCurrBlock->pMeta;
+      std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> uidResult(taos_query(taos_, dynamic ?
+          "select uid from information_schema.ins_tables where db_name='stmt2_monitor_retry' and table_name='c2'" :
+          "select uid from information_schema.ins_tables where db_name='stmt2_monitor_retry' and table_name='t'"),
+          taos_free_result);
+      ASSERT_EQ(taos_errno(uidResult.get()), 0);
+      TAOS_ROW uidRow = taos_fetch_row(uidResult.get());
+      ASSERT_NE(uidRow, nullptr);
+      ASSERT_NE(uidRow[0], nullptr);
+      int64_t expectedUid = *static_cast<int64_t*>(uidRow[0]);
+      EXPECT_EQ(meta->uid, expectedUid);
+      int32_t oldVersion = meta->sversion;
+      std::unique_ptr<TAOS, decltype(&taos_close)> admin(
+          taos_connect("127.0.0.1", "root", "taosdata", "", 0), taos_close);
+      ASSERT_NE(admin, nullptr);
+      std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> alter(
+          taos_query(admin.get(), dynamic ? "alter stable stmt2_monitor_retry.stb add column extra2 int" :
+                                          "alter table stmt2_monitor_retry.t add column extra2 int"), taos_free_result);
+      ASSERT_EQ(taos_errno(alter.get()), 0);
+      ASSERT_TRUE(releaseMonitorRequest(alter));
+      // Force the stale-schema response even on servers accepting older write schemas.
+      auto* request = static_cast<STscStmt2*>(stmt_)->exec.pRequest;
+      EXPECT_GT(taosArrayGetSize(request->tableList), 0);
+      Stub planStub;
+      submitPlanStub = &planStub;
+      plannedSubmitSchemas.clear();
+      inspectedColumnValues.clear();
+      inspectedColumnIds.clear();
+      planStub.set(qCreateQueryPlan, inspectSubmitPlan);
+      Stub retryStub;
+      unionRetryStub = &retryStub;
+      unionRetryInjections.store(0);
+      rejectedSubmitCode = TSDB_CODE_TDB_INVALID_TABLE_SCHEMA_VER;
+      retryStub.set(schedulerExecJob, retryBeforeFirstSubmit);
+      int64_t before = atomic_load_64((int64_t*)&summary->numOfInsertsReq);
+      insertMonitorLogs.store(0);
+      ASSERT_EQ(taos_stmt2_exec(stmt_, nullptr), 0);
+      if (async) {
+        if (tsem_timewait(&callback_.sem, 5000) != 0) std::_Exit(125);
+        waitMonitorExecCleanup(stmt_);
+        EXPECT_EQ(callback_.code, 0);
+      }
+      EXPECT_EQ(atomic_load_64((int64_t*)&summary->numOfInsertsReq) - before, 1);
+      EXPECT_EQ(insertMonitorLogs.load(), 1);
+      EXPECT_EQ(unionRetryInjections.load(), 1);
+      EXPECT_EQ(inspectedColumnValues, (std::vector<int64_t>{73, 73}));
+      EXPECT_EQ(inspectedColumnIds, (std::vector<int16_t>{2, 2}));
+      ASSERT_EQ(plannedSubmitSchemas.size(), 2);
+      ASSERT_EQ(plannedSubmitSchemas[0].size(), 1);
+      ASSERT_EQ(plannedSubmitSchemas[1].size(), 1);
+      EXPECT_EQ(plannedSubmitSchemas[0][0], std::make_pair(expectedUid, oldVersion));
+      EXPECT_EQ(plannedSubmitSchemas[1][0], std::make_pair(expectedUid, oldVersion + 1));
+      planStub.reset(qCreateQueryPlan);
+      std::string checkSql = "select v,extra,extra2 from stmt2_monitor_retry." +
+                             std::string(dynamic ? "c2" : "t") + " where ts=" + std::to_string(ts);
+      std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> stored(
+          taos_query(taos_, checkSql.c_str()), taos_free_result);
+      ASSERT_EQ(taos_errno(stored.get()), 0);
+      TAOS_ROW storedRow = taos_fetch_row(stored.get());
+      ASSERT_NE(storedRow, nullptr);
+      ASSERT_NE(storedRow[0], nullptr);
+      EXPECT_EQ(*static_cast<int*>(storedRow[0]), 73);
+      EXPECT_EQ(storedRow[1], nullptr);
+      EXPECT_EQ(storedRow[2], nullptr);
+      EXPECT_EQ(taos_fetch_row(stored.get()), nullptr);
+      if (dynamic) {
+        for (const char* table : {"c1", "c2"}) {
+          std::string sql = "select count(*) from stmt2_monitor_retry." + std::string(table) +
+                            " where ts=" + std::to_string(ts);
+          std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> rows(taos_query(taos_, sql.c_str()), taos_free_result);
+          ASSERT_EQ(taos_errno(rows.get()), 0);
+          TAOS_ROW row = taos_fetch_row(rows.get());
+          ASSERT_NE(row, nullptr);
+          EXPECT_EQ(*static_cast<int64_t*>(row[0]), strcmp(table, "c2") == 0 ? 1 : 0);
+        }
+      }
+      ASSERT_EQ(taos_stmt2_close(stmt_), 0);
+      stmt_ = nullptr;
+      tsem_destroy(&callback_.sem);
+      callbackSemReady_ = false;
+    }
+  }
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(row_schema_retry_refreshes_dynamic_and_future_batches) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos_, "create database if not exists stmt2_monitor_schema");
+  do_query(taos_, "use stmt2_monitor_schema");
+  for (int mode : {0, 1, 2}) {
+    for (bool async : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "mode=" << mode << " async=" << async);
+      do_query(taos_, "drop stable if exists stmt2_monitor_schema.stb");
+      do_query(taos_, "drop table if exists stmt2_monitor_schema.t");
+      if (mode == 0) {
+        do_query(taos_, "create table stmt2_monitor_schema.t(ts timestamp,v int)");
+      } else {
+        do_query(taos_, "create stable stmt2_monitor_schema.stb(ts timestamp,v int) tags(t int)");
+        if (mode == 1) {
+          do_query(taos_, "create table stmt2_monitor_schema.c1 using stmt2_monitor_schema.stb tags(7)");
+          do_query(taos_, "create table stmt2_monitor_schema.c2 using stmt2_monitor_schema.stb tags(7)");
+        }
+      }
+      ASSERT_EQ(tsem_init(&callback_.sem, 0, 0), 0);
+      callbackSemReady_ = true;
+      TAOS_STMT2_OPTION option = {0, false, false, async ? queryMonitorCallback : nullptr, &callback_};
+      stmt_ = taos_stmt2_init(taos_, &option);
+      const char* sql = mode == 0 ? "insert into stmt2_monitor_schema.t(ts,v) values(?,?)" :
+                        mode == 1 ? "insert into ?(ts,v) values(?,?)" :
+                                    "insert into ? using stmt2_monitor_schema.stb tags(?) (ts,v) values(?,?)";
+      ASSERT_EQ(taos_stmt2_prepare(stmt_, sql, 0), 0);
+      int64_t ts = 1700000000000;
+      int value = 31, tag = 7, tsLen = sizeof(ts), len = sizeof(value);
+      TAOS_STMT2_BIND binds[] = {{TSDB_DATA_TYPE_TIMESTAMP, &ts, &tsLen, nullptr, 1},
+                               {TSDB_DATA_TYPE_INT, &value, &len, nullptr, 1}};
+      TAOS_STMT2_BIND tagBind = {TSDB_DATA_TYPE_INT, &tag, &len, nullptr, 1};
+      TAOS_STMT2_BIND* columns = binds;
+      TAOS_STMT2_BIND* tags = &tagBind;
+      char* name = const_cast<char*>("stmt2_monitor_schema.c1");
+      TAOS_STMT2_BINDV bindv = {1, mode ? &name : nullptr, mode == 2 ? &tags : nullptr, &columns};
+      int32_t oldVersion = 0;
+      for (int batch = 0; batch < 3; ++batch) {
+        SCOPED_TRACE(batch);
+        ts = 1700000000000 + batch;
+        value = 31 + batch * 16;
+        if (batch > 0) name = const_cast<char*>("stmt2_monitor_schema.c2");
+        ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, -2), 0);
+        auto* block = static_cast<STscStmt2*>(stmt_)->exec.pCurrBlock;
+        ASSERT_FALSE(block->pData->flags & SUBMIT_REQ_COLUMN_DATA_FORMAT);
+        if (batch == 1) {
+          oldVersion = block->pMeta->sversion;
+          do_query(taos_, mode ? "alter stable stmt2_monitor_schema.stb add column extra int" :
+                                "alter table stmt2_monitor_schema.t add column extra int");
+        }
+        Stub planStub;
+        submitPlanStub = &planStub;
+        plannedSubmitSchemas.clear();
+        inspectedSubmitRows = 0;
+        planStub.set(qCreateQueryPlan, inspectSubmitPlan);
+        Stub retryStub;
+        if (batch == 1) {
+          unionRetryStub = &retryStub;
+          unionRetryInjections.store(0);
+          rejectedSubmitCode = TSDB_CODE_TDB_INVALID_TABLE_SCHEMA_VER;
+          retryStub.set(schedulerExecJob, retryBeforeFirstSubmit);
+        }
+        ASSERT_EQ(taos_stmt2_exec(stmt_, nullptr), 0);
+        if (async) {
+          if (tsem_timewait(&callback_.sem, 5000) != 0) std::_Exit(125);
+          waitMonitorExecCleanup(stmt_);
+          ASSERT_EQ(callback_.code, 0);
+        }
+        ASSERT_EQ(plannedSubmitSchemas.size(), batch == 1 ? 2 : 1);
+        EXPECT_EQ(inspectedSubmitRows, batch == 1 ? 2 : 1);
+        if (batch > 0) {
+          ASSERT_EQ(plannedSubmitSchemas.back().size(), 1);
+          EXPECT_EQ(plannedSubmitSchemas.back()[0].second, oldVersion + 1);
+        }
+        planStub.reset(qCreateQueryPlan);
+        std::string target = mode == 0 ? "t" : batch == 0 ? "c1" : "c2";
+        std::string select = "select v from stmt2_monitor_schema." + target + " where ts=" + std::to_string(ts);
+        std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> result(taos_query(taos_, select.c_str()), taos_free_result);
+        ASSERT_EQ(taos_errno(result.get()), 0);
+        TAOS_ROW row = taos_fetch_row(result.get());
+        ASSERT_NE(row, nullptr);
+        ASSERT_NE(row[0], nullptr);
+        EXPECT_EQ(*static_cast<int*>(row[0]), value);
+        EXPECT_EQ(taos_fetch_row(result.get()), nullptr);
+      }
+      ASSERT_EQ(taos_stmt2_close(stmt_), 0);
+      stmt_ = nullptr;
+      tsem_destroy(&callback_.sem);
+      callbackSemReady_ = false;
+    }
+  }
+#endif
+}
+
+void Stmt2MonitorTest::runInterlaceSchemaRetry(bool usingClause, bool mixed, bool async, bool failCache,
+                                              bool failThread) {
+#if defined(LINUX) || defined(WINDOWS)
+  if (failCache) {
+    sharedSlowLogTestConfig = {};
+    sharedSlowLogTestConfig.tsEnableMonitor = true;
+    sharedSlowLogTestConfig.tsMonitorInterval = 86400;
+    sharedSlowLogTestConfig.tsSlowLogScope = SLOW_LOG_TYPE_INSERT;
+    sharedSlowLogTestConfig.tsSlowLogMaxLen = 4096;
+    useSharedSlowLogTestConfig.store(true);
+  }
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos_, "drop database if exists stmt2_monitor_interlace_schema");
+  // A single vgroup ensures a stale existing child rejects the same submit as the new child.
+  do_query(taos_, "create database stmt2_monitor_interlace_schema vgroups 1");
+  do_query(taos_, "use stmt2_monitor_interlace_schema");
+  do_query(taos_, "create stable stb(ts timestamp,v int) tags(t int)");
+  do_query(taos_, "create table existing using stb tags(7)");
+  if (!usingClause && mixed) do_query(taos_, "create table existing2 using stb tags(8)");
+  ASSERT_EQ(tsem_init(&callback_.sem, 0, 0), 0);
+  callbackSemReady_ = true;
+  TAOS_STMT2_OPTION option = {0, true, true, async ? queryMonitorCallback : nullptr, &callback_};
+  stmt_ = taos_stmt2_init(taos_, &option);
+  ASSERT_NE(stmt_, nullptr);
+  ASSERT_EQ(taos_stmt2_prepare(stmt_, usingClause ? "insert into ? using stb tags(?) (ts,v) values(?,?)" :
+                                                 "insert into ?(ts,v) values(?,?)", 0), 0);
+  auto* internal = static_cast<STscStmt2*>(stmt_);
+  if (failCache) monitoredConnId.store(internal->taos->id);
+  int64_t timestamps[] = {1700000100000, 1700000100000};
+  int values[] = {31, 47};
+  int tag = 7, tsLen = sizeof(int64_t), len = sizeof(int);
+  TAOS_STMT2_BIND first[] = {{TSDB_DATA_TYPE_TIMESTAMP, &timestamps[0], &tsLen, nullptr, 1},
+                            {TSDB_DATA_TYPE_INT, &values[0], &len, nullptr, 1}};
+  TAOS_STMT2_BIND second[] = {{TSDB_DATA_TYPE_TIMESTAMP, &timestamps[1], &tsLen, nullptr, 1},
+                             {TSDB_DATA_TYPE_INT, &values[1], &len, nullptr, 1}};
+  TAOS_STMT2_BIND tagBind = {TSDB_DATA_TYPE_INT, &tag, &len, nullptr, 1};
+  TAOS_STMT2_BIND* columns[] = {first, second};
+  TAOS_STMT2_BIND* tags[] = {&tagBind, &tagBind};
+  char* names[] = {const_cast<char*>("existing"), const_cast<char*>("existing")};
+  if (!usingClause && mixed) names[1] = const_cast<char*>("existing2");
+  TAOS_STMT2_BINDV bindv = {1, names, usingClause ? tags : nullptr, columns};
+  int32_t oldVersion = 0;
+  for (int batch = 0; batch < 3; ++batch) {
+    SCOPED_TRACE(batch);
+    timestamps[0] = timestamps[1] = 1700000100000 + batch;
+    values[0] = 31 + batch * 10;
+    values[1] = 47 + batch * 10;
+    names[0] = const_cast<char*>(usingClause ? (batch == 0 ? "new0" : batch == 1 ? "new1" : "new2") : "existing");
+    bindv.count = mixed && batch == 1 ? 2 : 1;
+    ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, -1), 0);
+    ASSERT_TRUE(internal->sql.stbInterlaceMode);
+    ASSERT_NE(internal->sql.siInfo.pDataCtx, nullptr);
+    if (batch == 1) {
+      oldVersion = static_cast<STableDataCxt*>(internal->sql.siInfo.pDataCtx)->pMeta->sversion;
+      do_query(taos_, "alter stable stb add column extra int");
+    }
+    Stub planStub;
+    submitPlanStub = &planStub;
+    plannedSubmitSchemas.clear();
+    inspectedSubmitRows = 0;
+    planStub.set(qCreateQueryPlan, inspectSubmitPlan);
+    Stub retryStub;
+    if (batch == 1) {
+      unionRetryStub = &retryStub;
+      rejectedSubmitCode = TSDB_CODE_TDB_INVALID_TABLE_SCHEMA_VER;
+      retryStub.set(schedulerExecJob, retryBeforeFirstSubmit);
+    }
+    if (failCache && batch == 1) {
+      capturedSlowJson.clear();
+      insertMonitorLogs.store(0);
+      failedInterlaceCacheCopies.store(0);
+      if (failThread) {
+        rejectedBindThreadCreates.store(0);
+        rejectedBindThreadStatement.store(internal);
+      } else {
+        failInterlaceCacheStmt.store(internal);
+      }
+    }
+    int32_t expected = failCache && batch == 1 && !async ? TSDB_CODE_OUT_OF_MEMORY : 0;
+    ASSERT_EQ(taos_stmt2_exec(stmt_, nullptr), expected);
+    if (async) {
+      if (tsem_timewait(&callback_.sem, 5000) != 0) std::_Exit(125);
+      waitMonitorExecCleanup(stmt_);
+      ASSERT_EQ(callback_.code, 0);
+    }
+    if (failCache && batch == 1) {
+      if (failThread) {
+        rejectedBindThreadStatement.store(nullptr);
+        EXPECT_EQ(rejectedBindThreadCreates.load(), 1);
+        EXPECT_FALSE(internal->bindThreadInUse);
+      } else {
+        EXPECT_EQ(failedInterlaceCacheCopies.load(), 1);
+        EXPECT_EQ(failInterlaceCacheStmt.load(), nullptr);
+      }
+      EXPECT_EQ(internal->errCode, TSDB_CODE_OUT_OF_MEMORY);
+      EXPECT_EQ(insertMonitorLogs.load(), 1);
+      EXPECT_EQ(insertMonitorCodes[0].load(), expected);
+      ASSERT_EQ(capturedSlowJson.size(), 1);
+      cJSON* json = cJSON_Parse(capturedSlowJson[0].c_str());
+      ASSERT_NE(json, nullptr);
+      EXPECT_EQ(cJSON_GetObjectItem(json, "code")->valueint, expected);
+      EXPECT_EQ(cJSON_GetObjectItem(json, "rows_num")->valueint, 1);
+      cJSON_Delete(json);
+    }
+    ASSERT_EQ(plannedSubmitSchemas.size(), batch == 1 ? 2 : 1);
+    ASSERT_EQ(plannedSubmitSchemas.back().size(), bindv.count);
+    EXPECT_EQ(inspectedSubmitRows, bindv.count * (batch == 1 ? 2 : 1));
+    if (batch > 0) {
+      for (const auto& table : plannedSubmitSchemas.back()) EXPECT_EQ(table.second, oldVersion + 1);
+    }
+    planStub.reset(qCreateQueryPlan);
+    for (int i = 0; i < bindv.count; ++i) {
+      std::string sql = "select v" + std::string(batch > 0 ? ",extra" : "") + " from " + names[i] +
+                        " where ts=" + std::to_string(timestamps[i]);
+      std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> result(taos_query(taos_, sql.c_str()), taos_free_result);
+      ASSERT_EQ(taos_errno(result.get()), 0);
+      TAOS_ROW row = taos_fetch_row(result.get());
+      ASSERT_NE(row, nullptr);
+      ASSERT_NE(row[0], nullptr);
+      EXPECT_EQ(*static_cast<int*>(row[0]), values[i]);
+      if (batch > 0) EXPECT_EQ(row[1], nullptr);
+      EXPECT_EQ(taos_fetch_row(result.get()), nullptr);
+    }
+    if (failCache && batch == 1) {
+      (void)taos_stmt2_close(stmt_);
+      stmt_ = nullptr;
+      EXPECT_EQ(insertMonitorLogs.load(), 1);
+      EXPECT_EQ(capturedSlowJson.size(), 1);
+      return;
+    }
+  }
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(interlace_existing_schema_retry_sync) { runInterlaceSchemaRetry(false, false, false); }
+STMT2_MONITOR_TEST_IMPL(interlace_schema_retry_preserves_thread_create_error, true, false, true, 10) {
+  runInterlaceSchemaRetry(false, false, false, true, true);
+}
+STMT2_MONITOR_HOOK_TEST(interlace_existing_schema_retry_async) { runInterlaceSchemaRetry(false, false, true); }
+STMT2_MONITOR_HOOK_TEST(interlace_two_existing_schema_retry_sync) { runInterlaceSchemaRetry(false, true, false); }
+STMT2_MONITOR_HOOK_TEST(interlace_two_existing_schema_retry_async) { runInterlaceSchemaRetry(false, true, true); }
+STMT2_MONITOR_HOOK_TEST(interlace_mixed_schema_retry_sync) { runInterlaceSchemaRetry(true, true, false); }
+STMT2_MONITOR_HOOK_TEST(interlace_mixed_schema_retry_async) { runInterlaceSchemaRetry(true, true, true); }
+STMT2_MONITOR_HOOK_TEST(interlace_new_child_schema_retry_sync) { runInterlaceSchemaRetry(true, false, false); }
+STMT2_MONITOR_HOOK_TEST(interlace_new_child_schema_retry_async) { runInterlaceSchemaRetry(true, false, true); }
+
+STMT2_MONITOR_TEST_IMPL(interlace_close_waits_for_schema_retry_cleanup, true, false, true, 4) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos_, "drop database if exists stmt2_monitor_close_retry");
+  do_query(taos_, "create database stmt2_monitor_close_retry vgroups 1");
+  do_query(taos_, "use stmt2_monitor_close_retry");
+  do_query(taos_, "create stable stb(ts timestamp,v int) tags(t int)");
+  do_query(taos_, "create table ctb using stb tags(1)");
+  startAsyncDeadline();
+  AsyncBindWaitArgs args = {};
+  for (auto* sem : {&args.enteredSem, &args.releaseSem, &reprepareExecWaitSem}) {
+    ASSERT_EQ(tsem_init(sem, 0, 0), 0);
+  }
+  TAOS_STMT2_OPTION option = {0, true, true, stmtAsyncBindWaitCb, &args};
+  stmt_ = taos_stmt2_init(taos_, &option);
+  ASSERT_NE(stmt_, nullptr);
+  ASSERT_EQ(taos_stmt2_prepare(stmt_, "insert into ?(ts,v) values(?,?)", 0), 0);
+  int64_t ts = 1700000100000;
+  int value = 31, tsLen = sizeof(ts), len = sizeof(value);
+  TAOS_STMT2_BIND binds[] = {{TSDB_DATA_TYPE_TIMESTAMP, &ts, &tsLen, nullptr, 1},
+                           {TSDB_DATA_TYPE_INT, &value, &len, nullptr, 1}};
+  TAOS_STMT2_BIND* columns = binds;
+  char* name = const_cast<char*>("ctb");
+  TAOS_STMT2_BINDV bindv = {1, &name, nullptr, &columns};
+  ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, -1), 0);
+  do_query(taos_, "alter stable stb add column extra int");
+  Stub retryStub;
+  unionRetryStub = &retryStub;
+  rejectedSubmitCode = TSDB_CODE_TDB_INVALID_TABLE_SCHEMA_VER;
+  retryStub.set(schedulerExecJob, retryBeforeFirstSubmit);
+  ASSERT_EQ(taos_stmt2_exec(stmt_, nullptr), 0);
+  if (tsem_timewait(&args.enteredSem, 5000) != 0) std::_Exit(125);
+  auto* internal = static_cast<STscStmt2*>(stmt_);
+  EXPECT_EQ(args.bindCode, 0);
+  EXPECT_TRUE(internal->invalidateSchemaCache);
+  enqueueWaitStmt = internal;
+  int closeCode = TSDB_CODE_APP_ERROR;
+  std::thread closer([&] {
+    observeExecBindWait = true;
+    closeCode = taos_stmt2_close(stmt_);
+  });
+  if (tsem_timewait(&reprepareExecWaitSem, 5000) != 0) std::_Exit(125);
+  // The callback is paused before schema cleanup. Close must retain everything
+  // that cleanup uses until it publishes completion through asyncExecSem.
+  EXPECT_TRUE(internal->bindThreadInUse);
+  EXPECT_TRUE(internal->bindQueueInited);
+  EXPECT_STREQ(internal->db, "stmt2_monitor_close_retry");
+  // Stop a failing child before releasing the callback into freed resources.
+  if (::testing::Test::HasFailure()) {
+    printMonitorTestFailures();
+    std::_Exit(1);
+  }
+  (void)tsem_post(&args.releaseSem);
+  closer.join();
+  stmt_ = nullptr;
+  enqueueWaitStmt = nullptr;
+  EXPECT_EQ(closeCode, 0);
+  for (auto* sem : {&args.enteredSem, &args.releaseSem, &reprepareExecWaitSem}) tsem_destroy(sem);
+#endif
+}
+
+STMT2_MONITOR_TEST_IMPL(interlace_schema_cleanup_failure_sync, true, false, true, 8) {
+  runInterlaceSchemaRetry(false, false, false, true);
+}
+STMT2_MONITOR_TEST_IMPL(interlace_schema_cleanup_failure_async, true, false, true, 8) {
+  runInterlaceSchemaRetry(false, false, true, true);
+}
+
+STMT2_MONITOR_HOOK_TEST(row_schema_allocation_failure_preserves_oom) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos_, "create database if not exists stmt2_monitor_schema");
+  do_query(taos_, "use stmt2_monitor_schema");
+  do_query(taos_, "drop stable if exists stmt2_monitor_schema.alloc_stb");
+  do_query(taos_, "create stable stmt2_monitor_schema.alloc_stb(ts timestamp,v int) tags(t int)");
+  do_query(taos_, "create table stmt2_monitor_schema.a1 using stmt2_monitor_schema.alloc_stb tags(1)");
+  do_query(taos_, "create table stmt2_monitor_schema.a2 using stmt2_monitor_schema.alloc_stb tags(2)");
+  TAOS_STMT2_OPTION option = {};
+  stmt_ = taos_stmt2_init(taos_, &option);
+  ASSERT_EQ(taos_stmt2_prepare(stmt_, "insert into ? values(?,?)", 0), 0);
+  int64_t ts = 1700000100000;
+  int value = 1, tsLen = sizeof(ts), len = sizeof(value);
+  TAOS_STMT2_BIND binds[] = {{TSDB_DATA_TYPE_TIMESTAMP, &ts, &tsLen, nullptr, 1},
+                           {TSDB_DATA_TYPE_INT, &value, &len, nullptr, 1}};
+  TAOS_STMT2_BIND* columns = binds;
+  char* name = const_cast<char*>("stmt2_monitor_schema.a1");
+  TAOS_STMT2_BINDV bindv = {1, &name, nullptr, &columns};
+  ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, -2), 0);
+  ASSERT_EQ(taos_stmt2_exec(stmt_, nullptr), 0);
+  name = const_cast<char*>("stmt2_monitor_schema.a2");
+  Stub schemaStub;
+  schemaStub.set(tBuildTSchema, failRowSchemaBuild);
+  EXPECT_EQ(taos_stmt2_bind_param(stmt_, &bindv, -2), TSDB_CODE_OUT_OF_MEMORY);
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(validate_sql_skips_original_copy) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  std::string sql = "select 1 /*" + std::string(TSDB_SLOW_LOG_MAX_LEN + 37, 'x') + "*/";
+  rejectedSqlCopySize = TSDB_SLOW_LOG_MAX_LEN + 1;
+  rejectedSqlCopyAllocations = 0;
+  Stub mallocStub;
+  mallocStub.set(taosMemMalloc, rejectSqlCopyMalloc);
+  EXPECT_EQ(taos_validate_sql(taos_, sql.c_str()), 0);
+  EXPECT_EQ(rejectedSqlCopyAllocations, 0);
+  SRequestObj* request = nullptr;
+  EXPECT_EQ(buildRequest(*(int64_t*)taos_, sql.c_str(), sql.size(), nullptr, true, &request, 0), 0);
+  if (request != nullptr) {
+    EXPECT_EQ(request->sqlOriginal, nullptr);
+    destroyRequest(request);
+  }
+  for (int8_t version : {1, 2}) {
+    request = nullptr;
+    EXPECT_EQ(buildStmtBindRequest(*(int64_t*)taos_, sql.c_str(), sql.size(), &request, 0, version), 0);
+    if (request != nullptr) {
+      EXPECT_EQ(request->sqlOriginal, nullptr);
+      EXPECT_EQ(request->stmtBindVersion, version);
+      EXPECT_FALSE(request->validateOnly);
+      destroyRequest(request);
+    }
+    EXPECT_EQ(rejectedSqlCopyAllocations, 0);
+  }
+  // The same injected allocation failure must still be observable for a real query.
+  EXPECT_EQ(buildRequest(*(int64_t*)taos_, sql.c_str(), sql.size(), nullptr, false, &request, 0),
+            TSDB_CODE_OUT_OF_MEMORY);
+  EXPECT_EQ(request, nullptr);
+  EXPECT_EQ(rejectedSqlCopyAllocations, 1);
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(select_rebind_releases_previous_parse_metadata) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos_, "create database if not exists stmt2_monitor_schema");
+  do_query(taos_, "drop table if exists stmt2_monitor_schema.query_t");
+  do_query(taos_, "create table stmt2_monitor_schema.query_t(ts timestamp,v int)");
+  do_query(taos_, "insert into stmt2_monitor_schema.query_t values(1700000000000,1)(1700000000001,5)");
+  TAOS_STMT2_OPTION option = {};
+  stmt_ = taos_stmt2_init(taos_, &option);
+  ASSERT_EQ(taos_stmt2_prepare(stmt_, "select v from stmt2_monitor_schema.query_t where v=?", 0), 0);
+  int value = 1, len = sizeof(value);
+  TAOS_STMT2_BIND bind = {TSDB_DATA_TYPE_INT, &value, &len, nullptr, 1};
+  TAOS_STMT2_BIND* column = &bind;
+  TAOS_STMT2_BINDV bindv = {1, nullptr, nullptr, &column};
+  ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, -1), 0);
+  auto* request = static_cast<STscStmt2*>(stmt_)->exec.pRequest;
+  Stub metaStub;
+  parseMetaFreeStub = &metaStub;
+  watchedParseMeta = &request->parseMeta;
+  watchedParseMetaFrees = 0;
+  metaStub.set(catalogFreeMetaData, countParseMetaFree);
+  for (int i = 0; i < 8; ++i) {
+    value = i % 2 ? 5 : 1;
+    ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, 0), 0);
+    EXPECT_EQ(static_cast<STscStmt2*>(stmt_)->exec.pRequest, request);
+    EXPECT_EQ(watchedParseMetaFrees, i + 1);
+  }
+  metaStub.reset(catalogFreeMetaData);
+  ASSERT_EQ(taos_stmt2_exec(stmt_, nullptr), 0);
+  TAOS_ROW row = taos_fetch_row(request);
+  ASSERT_NE(row, nullptr);
+  ASSERT_NE(row[0], nullptr);
+  EXPECT_EQ(*static_cast<int*>(row[0]), 5);
+  EXPECT_EQ(taos_fetch_row(request), nullptr);
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(row_schema_retry_preserves_values_after_drop) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos_, "create database if not exists stmt2_monitor_rowretry");
+  startAsyncDeadline();
+  for (bool drop : {false, true}) {
+    for (bool async : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "drop=" << drop << " async=" << async);
+      do_query(taos_, "drop table if exists stmt2_monitor_rowretry.t");
+      do_query(taos_, "create table stmt2_monitor_rowretry.t(ts timestamp,a int,b int)");
+      ASSERT_EQ(tsem_init(&callback_.sem, 0, 0), 0);
+      callbackSemReady_ = true;
+      TAOS_STMT2_OPTION option = {0, false, false, async ? queryMonitorCallback : nullptr, &callback_};
+      stmt_ = taos_stmt2_init(taos_, &option);
+      ASSERT_EQ(taos_stmt2_prepare(stmt_, "insert into stmt2_monitor_rowretry.t values(?,?,?)", 0), 0);
+      int64_t ts = 1700000000000;
+      int a = 17, b = 29, tsLen = sizeof(ts), len = sizeof(a);
+      TAOS_STMT2_BIND binds[] = {{TSDB_DATA_TYPE_TIMESTAMP, &ts, &tsLen, nullptr, 1},
+                               {TSDB_DATA_TYPE_INT, &a, &len, nullptr, 1},
+                               {TSDB_DATA_TYPE_INT, &b, &len, nullptr, 1}};
+      TAOS_STMT2_BIND* columns = binds;
+      TAOS_STMT2_BINDV bindv = {1, nullptr, nullptr, &columns};
+      ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, -2), 0);
+      ASSERT_EQ(taos_stmt2_exec(stmt_, nullptr), 0);
+      if (async) {
+        if (tsem_timewait(&callback_.sem, 5000) != 0) std::_Exit(125);
+        waitMonitorExecCleanup(stmt_);
+        ASSERT_EQ(callback_.code, 0);
+      }
+      ++ts;
+      a = 31;
+      b = 47;
+      ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, -2), 0);
+      auto* internal = static_cast<STscStmt2*>(stmt_);
+      ASSERT_FALSE(internal->exec.pCurrBlock->pData->flags & SUBMIT_REQ_COLUMN_DATA_FORMAT);
+      do_query(taos_, drop ? "alter table stmt2_monitor_rowretry.t drop column a" :
+                            "alter table stmt2_monitor_rowretry.t add column c int");
+      Stub planStub;
+      submitPlanStub = &planStub;
+      plannedSubmitSchemas.clear();
+      inspectedSubmitRows = 0;
+      planStub.set(qCreateQueryPlan, inspectSubmitPlan);
+      Stub retryStub;
+      unionRetryStub = &retryStub;
+      unionRetryInjections.store(0);
+      if (async) retryStub.set(schedulerExecCb, retryFirstUnionExecution);
+      else retryStub.set(launchQueryImpl, retryFirstSyncExecution);
+      ASSERT_EQ(taos_stmt2_exec(stmt_, nullptr), 0);
+      if (async) {
+        if (tsem_timewait(&callback_.sem, 5000) != 0) std::_Exit(125);
+        waitMonitorExecCleanup(stmt_);
+        ASSERT_EQ(callback_.code, 0);
+      }
+      EXPECT_EQ(unionRetryInjections.load(), 1);
+      EXPECT_EQ(plannedSubmitSchemas.size(), 2);
+      EXPECT_EQ(inspectedSubmitRows, 2);
+      planStub.reset(qCreateQueryPlan);
+      std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> result(taos_query(taos_, drop ?
+          "select b from stmt2_monitor_rowretry.t where ts=1700000000001" :
+          "select b,a,c from stmt2_monitor_rowretry.t where ts=1700000000001"), taos_free_result);
+      ASSERT_EQ(taos_errno(result.get()), 0);
+      TAOS_ROW row = taos_fetch_row(result.get());
+      ASSERT_NE(row, nullptr);
+      ASSERT_NE(row[0], nullptr);
+      EXPECT_EQ(*static_cast<int*>(row[0]), 47);
+      if (!drop) {
+        ASSERT_NE(row[1], nullptr);
+        EXPECT_EQ(*static_cast<int*>(row[1]), 31);
+        EXPECT_EQ(row[2], nullptr);
+      }
+      ASSERT_EQ(taos_stmt2_close(stmt_), 0);
+      stmt_ = nullptr;
+      tsem_destroy(&callback_.sem);
+      callbackSemReady_ = false;
+    }
+  }
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(auto_create_retry_refreshes_using_dependency) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos_, "create database if not exists stmt2_monitor_create");
+  do_query(taos_, "use stmt2_monitor_create");
+  do_query(taos_, "create stable if not exists stmt2_monitor_create.stb(ts timestamp,v int) tags(t int)");
+  startAsyncDeadline();
+  for (bool dynamic : {false, true}) {
+    for (bool async : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "dynamic=" << dynamic << " async=" << async);
+      do_query(taos_, "drop table if exists stmt2_monitor_create.ctb");
+      ASSERT_EQ(tsem_init(&callback_.sem, 0, 0), 0);
+      callbackSemReady_ = true;
+      TAOS_STMT2_OPTION option = {0, false, false, async ? queryMonitorCallback : nullptr, &callback_};
+      stmt_ = taos_stmt2_init(taos_, &option);
+      ASSERT_EQ(taos_stmt2_prepare(stmt_, dynamic ?
+          "insert into ? using stmt2_monitor_create.stb tags(?) values(?,?)" :
+          "insert into stmt2_monitor_create.ctb using stmt2_monitor_create.stb tags(?) values(?,?)", 0), 0);
+      int64_t ts = 1700000000000;
+      int value = 53, tag = 7, tsLen = sizeof(ts), len = sizeof(value);
+      TAOS_STMT2_BIND binds[] = {{TSDB_DATA_TYPE_TIMESTAMP, &ts, &tsLen, nullptr, 1},
+                               {TSDB_DATA_TYPE_INT, &value, &len, nullptr, 1}};
+      TAOS_STMT2_BIND tagBind = {TSDB_DATA_TYPE_INT, &tag, &len, nullptr, 1};
+      TAOS_STMT2_BIND* columns = binds;
+      TAOS_STMT2_BIND* tags = &tagBind;
+      char* name = const_cast<char*>("stmt2_monitor_create.ctb");
+      TAOS_STMT2_BINDV bindv = {1, dynamic ? &name : nullptr, &tags, &columns};
+      ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, -1), 0);
+      auto* internal = static_cast<STscStmt2*>(stmt_);
+      ASSERT_NE(internal->exec.pCurrBlock->pData->pCreateTbReq, nullptr);
+      // Fail before the server can create the child, then use the real refresh and retry.
+      Stub retryStub;
+      unionRetryStub = &retryStub;
+      unionRetryInjections.store(0);
+      retryStub.set(schedulerExecJob, retryBeforeFirstSubmit);
+      ASSERT_EQ(taos_stmt2_exec(stmt_, nullptr), 0);
+      if (async) {
+        if (tsem_timewait(&callback_.sem, 5000) != 0) std::_Exit(125);
+        waitMonitorExecCleanup(stmt_);
+        ASSERT_EQ(callback_.code, 0);
+      }
+      EXPECT_EQ(unionRetryInjections.load(), 1);
+      std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> result(
+          taos_query(taos_, "select v,t from stmt2_monitor_create.ctb"), taos_free_result);
+      ASSERT_EQ(taos_errno(result.get()), 0);
+      TAOS_ROW row = taos_fetch_row(result.get());
+      ASSERT_NE(row, nullptr);
+      ASSERT_NE(row[0], nullptr);
+      ASSERT_NE(row[1], nullptr);
+      EXPECT_EQ(*static_cast<int*>(row[0]), 53);
+      EXPECT_EQ(*static_cast<int*>(row[1]), 7);
+      ASSERT_EQ(taos_stmt2_close(stmt_), 0);
+      stmt_ = nullptr;
+      tsem_destroy(&callback_.sem);
+      callbackSemReady_ = false;
+    }
+  }
+#endif
+}
+
+STMT2_MONITOR_TEST_IMPL(update_original_copy_failure_allows_clean_retry, true, false, true, 7) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos_, "create database if not exists stmt2_monitor_update");
+  do_query(taos_, "create table if not exists stmt2_monitor_update.t(ts timestamp,v int)");
+  do_query(taos_, "insert into stmt2_monitor_update.t values(1700000000000,1)");
+  const char* sql = "UPDATE stmt2_monitor_update.t SET v=? WHERE ts=?";
+  TAOS_STMT2_OPTION option = {};
+  stmt_ = taos_stmt2_init(taos_, &option);
+  ASSERT_EQ(taos_stmt2_prepare(stmt_, sql, 0), 0);
+  int64_t ts = 1700000000000;
+  int value = 4, len = sizeof(value), tsLen = sizeof(ts);
+  TAOS_STMT2_BIND binds[] = {{TSDB_DATA_TYPE_INT, &value, &len, nullptr, 1},
+                           {TSDB_DATA_TYPE_TIMESTAMP, &ts, &tsLen, nullptr, 1}};
+  TAOS_STMT2_BIND* columns = binds;
+  TAOS_STMT2_BINDV bindv = {1, nullptr, nullptr, &columns};
+  ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, -1), 0);
+  ASSERT_EQ(taos_stmt2_exec(stmt_, nullptr), 0);
+  auto* internal = static_cast<STscStmt2*>(stmt_);
+  ASSERT_EQ(internal->exec.pRequest, nullptr);
+  failOriginalCopy = sql;
+  int count = 0;
+  TAOS_FIELD_ALL* fields = nullptr;
+  int32_t failedCode = taos_stmt2_get_fields(stmt_, &count, &fields);
+  taos_stmt2_free_fields(stmt_, fields);
+  fields = nullptr;
+  ASSERT_EQ(failedCode, TSDB_CODE_OUT_OF_MEMORY);
+  EXPECT_EQ(failOriginalCopy, nullptr);
+  EXPECT_EQ(internal->exec.pRequest, nullptr);
+  ASSERT_EQ(taos_stmt2_get_fields(stmt_, &count, &fields), 0);
+  taos_stmt2_free_fields(stmt_, fields);
+  ASSERT_NE(internal->exec.pRequest, nullptr);
+  EXPECT_STREQ(internal->exec.pRequest->sqlOriginal, sql);
+  EXPECT_GT(taosArrayGetSize(internal->exec.pRequest->tableList), 0);
+  ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, -1), 0);
+  ASSERT_EQ(taos_stmt2_exec(stmt_, nullptr), 0);
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(legacy_interlace_failed_batch_has_zero_rows) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos_, "create database if not exists stmt2_monitor_legacy");
+  do_query(taos_, "use stmt2_monitor_legacy");
+  do_query(taos_, "create stable if not exists stb(ts timestamp,v int) tags(t int)");
+  do_query(taos_, "create table if not exists ctb using stb tags(1)");
+  SlowLogConfigOverride config;
+  slowLogTestConfig = {};
+  slowLogTestConfig.tsEnableMonitor = true;
+  slowLogTestConfig.tsSlowLogScope = SLOW_LOG_TYPE_INSERT;
+  slowLogTestConfig.tsSlowLogMaxLen = 4096;
+  Stub logStub;
+  logStub.set(monitorPutData2MonitorQueue, captureMonitorSlowLog);
+  TAOS_STMT_OPTIONS option = {0, true, true};
+  std::unique_ptr<TAOS_STMT, decltype(&taos_stmt_close)> stmt(taos_stmt_init_with_options(taos_, &option), taos_stmt_close);
+  ASSERT_EQ(taos_stmt_prepare(stmt.get(), "insert into ? values(?,?)", 0), 0);
+  for (int batch = 0; batch < 2; ++batch) {
+    ASSERT_EQ(taos_stmt_set_tbname(stmt.get(), "ctb"), 0);
+    int64_t ts = taosGetTimestampMs() + batch;
+    int value = 1, tsLen = sizeof(ts), len = sizeof(value);
+    TAOS_MULTI_BIND binds[] = {{TSDB_DATA_TYPE_TIMESTAMP, &ts, sizeof(ts), &tsLen, nullptr, 1},
+                              {TSDB_DATA_TYPE_INT, &value, sizeof(value), &len, nullptr, 1}};
+    ASSERT_EQ(taos_stmt_bind_param_batch(stmt.get(), binds), 0);
+    ASSERT_EQ(taos_stmt_add_batch(stmt.get()), 0);
+    Stub outputStub;
+    if (batch) {
+      legacyOutputStub = &outputStub;
+      outputStub.set(qBuildStmtFinOutput, failLegacyFinalOutput);
+    }
+    capturedSlowJson.clear();
+    int32_t expected = batch ? TSDB_CODE_OUT_OF_MEMORY : 0;
+    ASSERT_EQ(taos_stmt_execute(stmt.get()), expected);
+    ASSERT_EQ(capturedSlowJson.size(), 1);
+    cJSON* json = cJSON_Parse(capturedSlowJson[0].c_str());
+    ASSERT_NE(json, nullptr);
+    EXPECT_EQ(cJSON_GetObjectItem(json, "rows_num")->valuedouble, batch ? 0 : 1);
+    EXPECT_EQ(cJSON_GetObjectItem(json, "code")->valueint, expected);
+    cJSON_Delete(json);
+  }
+#endif
+}
+
+STMT2_MONITOR_TEST_IMPL(legacy_retry_reports_final_result, true, false, true, 6) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos_, "create database if not exists stmt2_monitor_legacy");
+  do_query(taos_, "create table if not exists stmt2_monitor_legacy.retry_t(ts timestamp,v int)");
+  SlowLogConfigOverride config;
+  slowLogTestConfig = {};
+  slowLogTestConfig.tsEnableMonitor = true;
+  slowLogTestConfig.tsSlowLogScope = SLOW_LOG_TYPE_INSERT;
+  slowLogTestConfig.tsSlowLogMaxLen = 4096;
+  Stub logStub;
+  logStub.set(monitorPutData2MonitorQueue, captureMonitorSlowLog);
+  for (bool resetFails : {false, true}) {
+    SCOPED_TRACE(resetFails);
+    std::unique_ptr<TAOS_STMT, decltype(&taos_stmt_close)> stmt(taos_stmt_init(taos_), taos_stmt_close);
+    ASSERT_EQ(taos_stmt_prepare(stmt.get(), "insert into stmt2_monitor_legacy.retry_t values(?,?)", 0), 0);
+    int64_t ts = taosGetTimestampMs();
+    int value = 1, tsLen = sizeof(ts), len = sizeof(value);
+    TAOS_MULTI_BIND binds[] = {{TSDB_DATA_TYPE_TIMESTAMP, &ts, sizeof(ts), &tsLen, nullptr, 1},
+                              {TSDB_DATA_TYPE_INT, &value, sizeof(value), &len, nullptr, 1}};
+    ASSERT_EQ(taos_stmt_bind_param_batch(stmt.get(), binds), 0);
+    ASSERT_EQ(taos_stmt_add_batch(stmt.get()), 0);
+    Stub retryStub;
+    unionRetryStub = &retryStub;
+    retryStub.set(launchQueryImpl, retryFirstSyncExecution);
+    if (resetFails) {
+      legacyResetStub = &retryStub;
+      retryStub.set(stmtResetStmt, resetWithAllocationFailure);
+    }
+    capturedSlowJson.clear();
+    int32_t expected = resetFails ? TSDB_CODE_OUT_OF_MEMORY : TSDB_CODE_NEED_RETRY;
+    ASSERT_EQ(taos_stmt_execute(stmt.get()), expected);
+    EXPECT_FALSE(failLegacyResetHash);
+    ASSERT_EQ(capturedSlowJson.size(), 1);
+    cJSON* json = cJSON_Parse(capturedSlowJson[0].c_str());
+    ASSERT_NE(json, nullptr);
+    EXPECT_EQ(cJSON_GetObjectItem(json, "code")->valueint, expected);
+    EXPECT_STREQ(cJSON_GetObjectItem(json, "error_info")->valuestring, tstrerror(expected));
+    cJSON_Delete(json);
+  }
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(heartbeat_elapsed_is_nonnegative_after_start_reset) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos_, "create database if not exists stmt2_monitor_test");
+  do_query(taos_, "create table if not exists stmt2_monitor_test.hb_t(ts timestamp,v int)");
+  std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> result(
+      taos_query(taos_, "select * from stmt2_monitor_test.hb_t"), taos_free_result);
+  ASSERT_EQ(taos_errno(result.get()), 0);
+  auto* request = static_cast<SRequestObj*>(result.get());
+  ASSERT_NE(request->body.queryJob, 0);
+  // Also exercise clock rollback: the elapsed duration must never be negative.
+  atomic_store_64(&request->metric.start, taosGetTimestampUs() + INT64_C(1000000));
+  SQueryHbReqBasic basic = {};
+  basic.queryDesc = taosArrayInit(1, sizeof(SQueryDesc));
+  ASSERT_EQ(hbBuildQueryDesc(&basic, request->pTscObj), 0);
+  bool found = false;
+  for (size_t i = 0; i < taosArrayGetSize(basic.queryDesc); ++i) {
+    auto* desc = static_cast<SQueryDesc*>(taosArrayGet(basic.queryDesc, i));
+    if (desc->reqRid == request->self) {
+      found = true;
+      EXPECT_GE(desc->useconds, 0);
+      EXPECT_EQ(desc->stime, atomic_load_64(&request->metric.start) / 1000);
+    }
+    taosArrayDestroy(desc->subDesc);
+  }
+  taosArrayDestroy(basic.queryDesc);
+  EXPECT_TRUE(found);
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(slow_counter_collects_all_duration_buckets) {
+#if defined(LINUX) || defined(WINDOWS)
+  sharedSlowLogTestConfig.tsEnableMonitor = true;
+  sharedSlowLogTestConfig.tsMonitorInterval = 86400;
+  useSharedSlowLogTestConfig.store(true);
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  auto* conn = acquireTscObj(*(int64_t*)taos_);
+  ASSERT_NE(conn, nullptr);
+  int64_t cluster = conn->pAppInfo->clusterId;
+  releaseTscObj(conn->id);
+  monitorClientSlowQueryInit(cluster);
+  ASSERT_GE(takeMonitorCounter(cluster, "insert", true), 0);
+  for (int64_t seconds : {1, 4, 20, 200, 2000}) clientSlowQueryLog(cluster, "root", SQL_RESULT_SUCCESS, seconds * 1000000);
+  for (const char* bucket : {"0-3s", "3-10s", "10-100s", "100-1000s", "1000s-"}) {
+    SCOPED_TRACE(bucket);
+    EXPECT_EQ(takeMonitorCounter(cluster, "insert", true, bucket), 1);
+  }
+  for (int64_t seconds : {1, 4, 20, 200, 2000}) clientSlowQueryLog(cluster, "root", SQL_RESULT_SUCCESS, seconds * 1000000);
+  EXPECT_EQ(takeMonitorCounter(cluster, "insert", true), 5);
+  EXPECT_EQ(takeMonitorCounter(cluster, "insert", true), 0);
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(insert_completion_preserves_type_and_exec_time) {
+#if defined(LINUX) || defined(WINDOWS)
+  sharedSlowLogTestConfig.tsEnableMonitor = true;
+  sharedSlowLogTestConfig.tsMonitorInterval = 86400;
+  sharedSlowLogTestConfig.tsSlowLogScope = SLOW_LOG_TYPE_INSERT;
+  sharedSlowLogTestConfig.tsSlowLogMaxLen = 4096;
+  useSharedSlowLogTestConfig.store(true);
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos, "create database if not exists stmt2_monitor_completion");
+  do_query(taos, "create table if not exists stmt2_monitor_completion.t (ts timestamp, v int)");
+  Stub logStub;
+  logStub.set(monitorPutData2MonitorQueue, captureMonitorSlowLog);
+  for (bool async : {false, true}) {
+    SCOPED_TRACE(async);
+    startAsyncDeadline();
+    ASSERT_EQ(tsem_init(&callback_.sem, 0, 0), 0);
+    callbackSemReady_ = true;
+    TAOS_STMT2_OPTION option = {0, false, false, async ? queryMonitorCallback : nullptr, &callback_};
+    stmt_ = taos_stmt2_init(taos, &option);
+    ASSERT_NE(stmt_, nullptr);
+    ASSERT_EQ(taos_stmt2_prepare(stmt_, "insert into stmt2_monitor_completion.t values(?,?)", 0), 0);
+    int64_t ts = taosGetTimestampMs();
+    int32_t value = 1, tsLen = sizeof(ts), valueLen = sizeof(value);
+    TAOS_STMT2_BIND cols[2] = {{TSDB_DATA_TYPE_TIMESTAMP, &ts, &tsLen, nullptr, 1},
+                             {TSDB_DATA_TYPE_INT, &value, &valueLen, nullptr, 1}};
+    TAOS_STMT2_BIND* columns = cols;
+    TAOS_STMT2_BINDV bindv = {1, nullptr, nullptr, &columns};
+    ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, -1), 0);
+    SRequestObj* request = static_cast<STscStmt2*>(stmt_)->exec.pRequest;
+    int64_t ref = request->self;
+    ASSERT_NE(acquireRequest(ref), nullptr);
+    // Simulate a long idle interval after binding, without slowing down the test.
+    atomic_store_64(&request->metric.start, atomic_load_64(&request->metric.start) - INT64_C(10000000));
+    int64_t begin = taosGetTimestampUs();
+    ASSERT_EQ(taos_stmt2_exec(stmt_, nullptr), 0);
+    if (async) {
+      if (tsem_timewait(&callback_.sem, 5000) != 0) std::_Exit(125);
+      waitMonitorExecCleanup(stmt_);
+      EXPECT_EQ(callback_.code, 0);
+    }
+    EXPECT_GE(request->metric.start, begin);
+    EXPECT_GE(request->metric.end, request->metric.start);
+    int64_t elapsed = request->metric.end - request->metric.start;
+    auto* summary = &request->pTscObj->pAppInfo->summary;
+    int64_t before = atomic_load_64((int64_t*)&summary->insertElapsedTime);
+    (void)taos_stmt2_close(stmt_);
+    stmt_ = nullptr;
+    capturedSlowJson.clear();
+    ASSERT_TRUE(releaseClosedMonitorRequest(ref));
+    EXPECT_EQ(atomic_load_64((int64_t*)&summary->insertElapsedTime) - before, elapsed);
+    ASSERT_EQ(capturedSlowJson.size(), 1);
+    cJSON* json = cJSON_Parse(capturedSlowJson[0].c_str());
+    ASSERT_NE(json, nullptr);
+    EXPECT_EQ(cJSON_GetObjectItem(json, "code")->valueint, 0);
+    EXPECT_EQ(cJSON_GetObjectItem(json, "type")->valueint, SLOW_LOG_TYPE_INSERT);
+    EXPECT_EQ(cJSON_GetObjectItem(json, "query_time")->valuedouble, elapsed / 1000);
+    cJSON_Delete(json);
+    tsem_destroy(&callback_.sem);
+    callbackSemReady_ = false;
+  }
+#endif
+}
+
+STMT2_MONITOR_TEST_IMPL(interlace_insert_reports_each_batch_duration, true, false, true, 5) {
+#if defined(LINUX) || defined(WINDOWS)
+  sharedSlowLogTestConfig = {};
+  sharedSlowLogTestConfig.tsEnableMonitor = true;
+  sharedSlowLogTestConfig.tsMonitorInterval = 86400;
+  sharedSlowLogTestConfig.tsSlowLogThreshold = 1;
+  sharedSlowLogTestConfig.tsSlowLogScope = SLOW_LOG_TYPE_INSERT;
+  sharedSlowLogTestConfig.tsSlowLogMaxLen = 4096;
+  useSharedSlowLogTestConfig.store(true);
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos, "create database if not exists stmt2_monitor_batch_duration");
+  do_query(taos, "use stmt2_monitor_batch_duration");
+  do_query(taos, "create stable if not exists stmt2_monitor_batch_duration.stb(ts timestamp, v int) tags(t int)");
+  auto* connection = acquireTscObj(*(int64_t*)taos);
+  ASSERT_NE(connection, nullptr);
+  auto* summary = &connection->pAppInfo->summary;
+  monitoredConnId.store(connection->id);
+  releaseTscObj(connection->id);
+  for (bool async : {false, true}) {
+    SCOPED_TRACE(async);
+    startAsyncDeadline();
+    ASSERT_EQ(tsem_init(&callback_.sem, 0, 0), 0);
+    callbackSemReady_ = true;
+    TAOS_STMT2_OPTION option = {0, true, true, async ? queryMonitorCallback : nullptr, &callback_};
+    stmt_ = taos_stmt2_init(taos, &option);
+    ASSERT_NE(stmt_, nullptr);
+    ASSERT_EQ(taos_stmt2_prepare(stmt_,
+        "insert into ? using stmt2_monitor_batch_duration.stb tags(1) values(?,?)", 0), 0);
+    char* tableName = (char*)"stmt2_monitor_batch_duration.ctb";
+    int64_t ts = taosGetTimestampMs();
+    int32_t value = 1, tsLen = sizeof(ts), valueLen = sizeof(value);
+    TAOS_STMT2_BIND cols[2] = {{TSDB_DATA_TYPE_TIMESTAMP, &ts, &tsLen, nullptr, 1},
+                             {TSDB_DATA_TYPE_INT, &value, &valueLen, nullptr, 1}};
+    TAOS_STMT2_BIND* columns = cols;
+    TAOS_STMT2_BINDV bindv = {1, &tableName, nullptr, &columns};
+    int64_t beforeElapsed = atomic_load_64((int64_t*)&summary->insertElapsedTime);
+    int64_t beforeSlow = atomic_load_64((int64_t*)&summary->numOfSlowQueries);
+    int64_t totalElapsed = 0;
+    size_t slowBatches = 0;
+    capturedSlowJson.clear();
+    insertMonitorLogs.store(0);
+    for (int64_t duration : {INT64_C(2000000), INT64_C(500), INT64_C(3000000)}) {
+      ++ts;
+      ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, -1), 0);
+      timedInsertDuration.store(duration);
+      timedInsertRequest.store(static_cast<STscStmt2*>(stmt_)->exec.pRequest);
+      ASSERT_EQ(taos_stmt2_exec(stmt_, nullptr), 0);
+      if (async) {
+        if (tsem_timewait(&callback_.sem, 5000) != 0) std::_Exit(125);
+        waitMonitorExecCleanup(stmt_);
+        EXPECT_EQ(callback_.code, 0);
+      }
+      timedInsertRequest.store(nullptr);
+      totalElapsed += duration;
+      if (duration >= INT64_C(1000000)) ++slowBatches;
+      EXPECT_EQ(atomic_load_64((int64_t*)&summary->insertElapsedTime) - beforeElapsed, totalElapsed);
+      EXPECT_EQ(atomic_load_64((int64_t*)&summary->numOfSlowQueries) - beforeSlow, slowBatches);
+      EXPECT_EQ(capturedSlowJson.size(), slowBatches);
+    }
+    EXPECT_EQ(insertMonitorLogs.load(), 3);
+    ASSERT_EQ(taos_stmt2_close(stmt_), 0);
+    stmt_ = nullptr;
+    EXPECT_EQ(atomic_load_64((int64_t*)&summary->insertElapsedTime) - beforeElapsed, totalElapsed);
+    EXPECT_EQ(atomic_load_64((int64_t*)&summary->numOfSlowQueries) - beforeSlow, 2);
+    ASSERT_EQ(capturedSlowJson.size(), 2);
+    for (size_t i = 0; i < capturedSlowJson.size(); ++i) {
+      cJSON* json = cJSON_Parse(capturedSlowJson[i].c_str());
+      ASSERT_NE(json, nullptr);
+      EXPECT_EQ(cJSON_GetObjectItem(json, "query_time")->valueint, i == 0 ? 2000 : 3000);
+      EXPECT_EQ(cJSON_GetObjectItem(json, "code")->valueint, 0);
+      EXPECT_EQ(cJSON_GetObjectItem(json, "rows_num")->valueint, 1);
+      EXPECT_EQ(cJSON_GetObjectItem(json, "type")->valueint, SLOW_LOG_TYPE_INSERT);
+      cJSON_Delete(json);
+    }
+    tsem_destroy(&callback_.sem);
+    callbackSemReady_ = false;
+  }
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(insert_cleanup_uses_completion_monitor_snapshot) {
+#if defined(LINUX) || defined(WINDOWS)
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos, "create database if not exists stmt2_monitor_completion");
+  do_query(taos, "create table if not exists stmt2_monitor_completion.t (ts timestamp, v int)");
+  monitorChanged_ = true;
+  ASSERT_TRUE(enableTestMonitor(taos, &monitorEnabled_));
+  Stub logStub;
+  logStub.set(sqlReqLog, captureInsertSqlReqLog);
+  logStub.set(monitorPutData2MonitorQueue, captureMonitorSlowLog);
+  for (bool enabled : {false, true}) {
+    SCOPED_TRACE(enabled);
+    stmt_ = taos_stmt2_init(taos, nullptr);
+    ASSERT_NE(stmt_, nullptr);
+    ASSERT_EQ(taos_stmt2_prepare(stmt_, "insert into stmt2_monitor_completion.t values(?,?)", 0), 0);
+    int64_t ts = taosGetTimestampMs();
+    int32_t value = 1, tsLen = sizeof(ts), valueLen = sizeof(value);
+    TAOS_STMT2_BIND cols[2] = {{TSDB_DATA_TYPE_TIMESTAMP, &ts, &tsLen, nullptr, 1},
+                             {TSDB_DATA_TYPE_INT, &value, &valueLen, nullptr, 1}};
+    TAOS_STMT2_BIND* columns = cols;
+    TAOS_STMT2_BINDV bindv = {1, nullptr, nullptr, &columns};
+    ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, -1), 0);
+    SRequestObj* request = static_cast<STscStmt2*>(stmt_)->exec.pRequest;
+    int64_t ref = request->self;
+    ASSERT_NE(acquireRequest(ref), nullptr);
+    SlowLogConfigOverride config;
+    slowLogTestConfig = {};
+    slowLogTestConfig.tsEnableMonitor = enabled;
+    slowLogTestConfig.tsSlowLogScope = SLOW_LOG_TYPE_INSERT;
+    slowLogTestConfig.tsSlowLogMaxLen = 4096;
+    insertMonitorLogs.store(0);
+    capturedSlowJson.clear();
+    {
+      Stub cleanupStub;
+      cleanupStub.set(qResetStmtDataBlock, flipMonitorDuringCleanup);
+      EXPECT_EQ(taos_stmt2_exec(stmt_, nullptr), TSDB_CODE_OUT_OF_MEMORY);
+    }
+    EXPECT_EQ(slowLogTestConfig.tsEnableMonitor, !enabled);
+    (void)taos_stmt2_close(stmt_);
+    stmt_ = nullptr;
+    ASSERT_TRUE(releaseClosedMonitorRequest(ref));
+    EXPECT_EQ(insertMonitorLogs.load(), enabled ? 1 : 0);
+    ASSERT_EQ(capturedSlowJson.size(), enabled ? 1 : 0);
+    if (enabled) {
+      EXPECT_EQ(insertMonitorCodes[0].load(), TSDB_CODE_OUT_OF_MEMORY);
+      cJSON* json = cJSON_Parse(capturedSlowJson[0].c_str());
+      ASSERT_NE(json, nullptr);
+      EXPECT_EQ(cJSON_GetObjectItem(json, "code")->valueint, TSDB_CODE_OUT_OF_MEMORY);
+      cJSON_Delete(json);
+    }
+  }
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(interlace_packing_requests_are_not_executions) {
+#if defined(LINUX) || defined(WINDOWS)
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos, "drop database if exists stmt_monitor_packing");
+  do_query(taos, "create database stmt_monitor_packing");
+  do_query(taos, "use stmt_monitor_packing");
+  do_query(taos, "create stable stb(ts timestamp, v int) tags(t int)");
+  do_query(taos, "create table ctb using stb tags(1)");
+  startAsyncDeadline();
+  SlowLogConfigOverride config;
+  slowLogTestConfig = {};
+  slowLogTestConfig.tsEnableMonitor = true;
+  slowLogTestConfig.tsSlowLogScope = SLOW_LOG_TYPE_ALL;
+  slowLogTestConfig.tsSlowLogMaxLen = 4096;
+  Stub logStub;
+  logStub.set(monitorPutData2MonitorQueue, captureMonitorSlowLog);
+  for (bool legacy : {false, true}) {
+    for (bool execute : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "legacy=" << legacy << " execute=" << execute);
+      int64_t ts = taosGetTimestampMs();
+      int32_t value = 1, tsLen = sizeof(ts), valueLen = sizeof(value);
+      SRequestObj* helper = nullptr;
+      SRequestObj* request = nullptr;
+      TAOS_STMT* legacyStmt = nullptr;
+      if (legacy) {
+        TAOS_STMT_OPTIONS option = {0, true, true};
+        legacyStmt = taos_stmt_init_with_options(taos, &option);
+        ASSERT_NE(legacyStmt, nullptr);
+        ASSERT_EQ(taos_stmt_prepare(legacyStmt, "insert into ? values(?,?)", 0), 0);
+        ASSERT_EQ(taos_stmt_set_tbname(legacyStmt, "ctb"), 0);
+        TAOS_MULTI_BIND cols[2] = {{TSDB_DATA_TYPE_TIMESTAMP, &ts, sizeof(ts), &tsLen, nullptr, 1},
+                                  {TSDB_DATA_TYPE_INT, &value, sizeof(value), &valueLen, nullptr, 1}};
+        ASSERT_EQ(taos_stmt_bind_param_batch(legacyStmt, cols), 0);
+        ASSERT_EQ(taos_stmt_add_batch(legacyStmt), 0);
+        auto* internal = static_cast<STscStmt*>(legacyStmt);
+        for (int i = 0; i < 500 && atomic_load_64(&internal->sql.siInfo.tbRemainNum); ++i) taosMsleep(10);
+        ASSERT_EQ(atomic_load_64(&internal->sql.siInfo.tbRemainNum), 0);
+        helper = static_cast<SRequestObj*>(internal->sql.siInfo.pRequest);
+        request = internal->exec.pRequest;
+      } else {
+        TAOS_STMT2_OPTION option = {0, true, true, nullptr, nullptr};
+        stmt_ = taos_stmt2_init(taos, &option);
+        ASSERT_NE(stmt_, nullptr);
+        ASSERT_EQ(taos_stmt2_prepare(stmt_, "insert into ? using stb tags(1) values(?,?)", 0), 0);
+        char* name = (char*)"ctb";
+        TAOS_STMT2_BIND cols[2] = {{TSDB_DATA_TYPE_TIMESTAMP, &ts, &tsLen, nullptr, 1},
+                                 {TSDB_DATA_TYPE_INT, &value, &valueLen, nullptr, 1}};
+        TAOS_STMT2_BIND* columns = cols;
+        TAOS_STMT2_BINDV bindv = {1, &name, nullptr, &columns};
+        ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, -1), 0);
+        auto* internal = static_cast<STscStmt2*>(stmt_);
+        for (int i = 0; i < 500 && atomic_load_64(&internal->sql.siInfo.tbRemainNum); ++i) taosMsleep(10);
+        ASSERT_EQ(atomic_load_64(&internal->sql.siInfo.tbRemainNum), 0);
+        helper = static_cast<SRequestObj*>(internal->sql.siInfo.pRequest);
+        request = internal->exec.pRequest;
+      }
+      ASSERT_NE(helper, nullptr);
+      ASSERT_NE(request, nullptr);
+      EXPECT_EQ(helper->sqlOriginal, nullptr);
+      int64_t helperRef = helper->self, requestRef = request->self;
+      ASSERT_NE(acquireRequest(helperRef), nullptr);
+      ASSERT_NE(acquireRequest(requestRef), nullptr);
+      auto* summary = &request->pTscObj->pAppInfo->summary;
+      int64_t before = atomic_load_64((int64_t*)&summary->numOfSlowQueries);
+      capturedSlowJson.clear();
+      if (execute) ASSERT_EQ(legacy ? taos_stmt_execute(legacyStmt) : taos_stmt2_exec(stmt_, nullptr), 0);
+      if (legacy) (void)taos_stmt_close(legacyStmt);
+      else { (void)taos_stmt2_close(stmt_); stmt_ = nullptr; }
+      ASSERT_TRUE(releaseClosedMonitorRequest(helperRef));
+      int64_t completedBatches = execute ? 1 : 0;
+      EXPECT_EQ(capturedSlowJson.size(), completedBatches);
+      EXPECT_EQ(atomic_load_64((int64_t*)&summary->numOfSlowQueries) - before, completedBatches);
+      ASSERT_TRUE(releaseClosedMonitorRequest(requestRef));
+      EXPECT_EQ(capturedSlowJson.size(), execute ? 1 : 0);
+      EXPECT_EQ(atomic_load_64((int64_t*)&summary->numOfSlowQueries) - before, execute ? 1 : 0);
+    }
+  }
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(legacy_interlace_close_before_add_batch) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos_, "drop database if exists stmt_monitor_legacy_close");
+  do_query(taos_, "create database stmt_monitor_legacy_close");
+  do_query(taos_, "use stmt_monitor_legacy_close");
+  do_query(taos_, "create stable stb(ts timestamp,v int) tags(t int)");
+  do_query(taos_, "create table ctb using stb tags(1)");
+  startAsyncDeadline();
+  for (int packingMode : {0, 1, 2}) {
+    TAOS_STMT_OPTIONS option = {0, true, true};
+    TAOS_STMT* statement = taos_stmt_init_with_options(taos_, &option);
+    ASSERT_NE(statement, nullptr);
+    ASSERT_EQ(taos_stmt_prepare(statement, "insert into ? values(?,?)", 0), 0);
+    ASSERT_EQ(taos_stmt_set_tbname(statement, "ctb"), 0);
+    int64_t timestamp = 1700000100000;
+    int value = 31, timestampLength = sizeof(timestamp), valueLength = sizeof(value);
+    TAOS_MULTI_BIND columns[] = {{TSDB_DATA_TYPE_TIMESTAMP, &timestamp, sizeof(timestamp), &timestampLength, nullptr, 1},
+                                {TSDB_DATA_TYPE_INT, &value, sizeof(value), &valueLength, nullptr, 1}};
+    Stub packingStub;
+    if (packingMode == 2) packingStub.set(qAppendStmtTableOutput, failLegacyPacking);
+    ASSERT_EQ(taos_stmt_bind_param_batch(statement, columns), 0);
+    auto* internal = static_cast<STscStmt*>(statement);
+    if (packingMode != 0) {
+      for (int attempt = 0; attempt < 500 && atomic_load_64(&internal->sql.siInfo.tbRemainNum); ++attempt) taosMsleep(10);
+      ASSERT_EQ(atomic_load_64(&internal->sql.siInfo.tbRemainNum), 0);
+    }
+    if (packingMode == 2) EXPECT_EQ(taos_stmt_execute(statement), TSDB_CODE_OUT_OF_MEMORY);
+    EXPECT_EQ(taos_stmt_close(statement), 0);
+  }
+#endif
+}
+
+STMT2_MONITOR_TEST_IMPL(legacy_interlace_reprepare_waits_for_packing, true, false, true, 9) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos_, "drop database if exists stmt_legacy_reset");
+  do_query(taos_, "create database stmt_legacy_reset vgroups 1");
+  do_query(taos_, "use stmt_legacy_reset");
+  do_query(taos_, "create stable stb(ts timestamp,v int) tags(t int)");
+  do_query(taos_, "create table old_t using stb tags(1) new_t using stb tags(2)");
+  startAsyncDeadline();
+  for (auto* semaphore : {&resetPackingEntered, &resetPackingRelease, &resetWaitEntered}) {
+    ASSERT_EQ(tsem_init(semaphore, 0, 0), 0);
+  }
+  TAOS_STMT_OPTIONS option = {0, true, true};
+  std::unique_ptr<TAOS_STMT, decltype(&taos_stmt_close)> statement(
+      taos_stmt_init_with_options(taos_, &option), taos_stmt_close);
+  ASSERT_NE(statement, nullptr);
+  resetLegacyStatement = static_cast<STscStmt*>(statement.get());
+  ASSERT_EQ(taos_stmt_prepare(statement.get(), "insert into ? values(?,?)", 0), 0);
+  ASSERT_EQ(taos_stmt_set_tbname(statement.get(), "old_t"), 0);
+  int64_t timestamp = 1700000200000;
+  int value = 31, timestampLength = sizeof(timestamp), valueLength = sizeof(value);
+  TAOS_MULTI_BIND columns[] = {{TSDB_DATA_TYPE_TIMESTAMP, &timestamp, sizeof(timestamp), &timestampLength, nullptr, 1},
+                              {TSDB_DATA_TYPE_INT, &value, sizeof(value), &valueLength, nullptr, 1}};
+  Stub packingStub;
+  resetPackingStub = &packingStub;
+  resetPackingFinished.store(false);
+  packingStub.set(stmtAsyncOutput, pauseLegacyPackingForReset);
+  ASSERT_EQ(taos_stmt_bind_param_batch(statement.get(), columns), 0);
+  if (tsem_timewait(&resetPackingEntered, 5000) != 0) std::_Exit(125);
+  Stub joinStub;
+  resetJoinStub = &joinStub;
+  joinStub.set(taosThreadJoin, observeLegacyResetJoin);
+  qDebugFlag |= DEBUG_DEBUG;
+  std::atomic<bool> prepared{false};
+  int prepareCode = TSDB_CODE_APP_ERROR;
+  std::thread preparer([&] {
+    resetPreparer = true;
+    prepareCode = taos_stmt_prepare(statement.get(), "insert into ?(ts,v) values(?,?)", 0);
+    prepared.store(true);
+  });
+  if (tsem_timewait(&resetWaitEntered, 5000) != 0) std::_Exit(125);
+  EXPECT_FALSE(prepared.load());
+  (void)tsem_post(&resetPackingRelease);
+  preparer.join();
+  ASSERT_EQ(prepareCode, 0);
+  for (int batch = 0; batch < 2; ++batch) {
+    value = 63 + batch;
+    timestamp += 1;
+    ASSERT_EQ(taos_stmt_set_tbname(statement.get(), "new_t"), 0);
+    ASSERT_EQ(taos_stmt_bind_param_batch(statement.get(), columns), 0);
+    ASSERT_EQ(taos_stmt_add_batch(statement.get()), 0);
+    ASSERT_EQ(taos_stmt_execute(statement.get()), 0);
+  }
+  std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> result(
+      taos_query(taos_, "select v from new_t order by ts"), taos_free_result);
+  ASSERT_EQ(taos_errno(result.get()), 0);
+  for (int expected : {63, 64}) {
+    TAOS_ROW row = taos_fetch_row(result.get());
+    ASSERT_NE(row, nullptr);
+    EXPECT_EQ(*static_cast<int*>(row[0]), expected);
+  }
+  statement.reset();
+  resetLegacyStatement = nullptr;
+  result.reset();
+  do_query(taos_, "drop database stmt_legacy_reset");
+  for (auto* semaphore : {&resetPackingEntered, &resetPackingRelease, &resetWaitEntered}) tsem_destroy(semaphore);
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(legacy_reprepare_preserves_thread_create_error) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  TAOS_STMT_OPTIONS option = {0, true, true};
+  std::unique_ptr<TAOS_STMT, decltype(&taos_stmt_close)> statement(
+      taos_stmt_init_with_options(taos_, &option), taos_stmt_close);
+  ASSERT_NE(statement, nullptr);
+  ASSERT_EQ(taos_stmt_prepare(statement.get(), "insert into ? values(?,?)", 0), 0);
+  Stub failure;
+  threadAttrStub = &failure;
+  destroyedThreadAttrs = 0;
+  failure.set(taosThreadCreate, failLegacyThreadCreate);
+  failure.set(taosThreadAttrDestroy, observeThreadAttrDestroy);
+  EXPECT_EQ(taos_stmt_prepare(statement.get(), "insert into ?(ts,v) values(?,?)", 0), TSDB_CODE_OUT_OF_MEMORY);
+  EXPECT_EQ(destroyedThreadAttrs, 1);
+  EXPECT_FALSE(static_cast<STscStmt*>(statement.get())->bindThreadInUse);
+#endif
+}
+
+STMT2_MONITOR_TEST_IMPL(legacy_interlace_packing_failure_counts_once, true, false, true, 9) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos_, "drop database if exists stmt_legacy_pack_error");
+  do_query(taos_, "create database stmt_legacy_pack_error vgroups 1");
+  do_query(taos_, "use stmt_legacy_pack_error");
+  do_query(taos_, "create stable stb(ts timestamp,v int) tags(t int)");
+  do_query(taos_, "create table ct using stb tags(1)");
+  startAsyncDeadline();
+  monitorChanged_ = true;
+  ASSERT_TRUE(enableTestMonitor(taos_, &monitorEnabled_));
+  Stub logs;
+  logs.set(sqlReqLog, captureInsertSqlReqLog);
+  qDebugFlag |= DEBUG_DEBUG;
+  for (int arrival : {0, 1, 2}) {
+    SCOPED_TRACE(arrival);
+    for (auto* semaphore : {&resetPackingEntered, &resetPackingRelease, &resetWaitEntered, &resetStatusRelease}) {
+      ASSERT_EQ(tsem_init(semaphore, 0, 0), 0);
+    }
+    TAOS_STMT_OPTIONS option = {0, true, true};
+    std::unique_ptr<TAOS_STMT, decltype(&taos_stmt_close)> statement(
+        taos_stmt_init_with_options(taos_, &option), taos_stmt_close);
+    ASSERT_NE(statement, nullptr);
+    ASSERT_EQ(taos_stmt_prepare(statement.get(), "insert into ? values(?,?)", 0), 0);
+    ASSERT_EQ(taos_stmt_set_tbname(statement.get(), "ct"), 0);
+    int64_t timestamp = 1700000200000;
+    int value = 31, timestampLength = sizeof(timestamp), valueLength = sizeof(value);
+    TAOS_MULTI_BIND columns[] = {{TSDB_DATA_TYPE_TIMESTAMP, &timestamp, sizeof(timestamp), &timestampLength, nullptr, 1},
+                                {TSDB_DATA_TYPE_INT, &value, sizeof(value), &valueLength, nullptr, 1}};
+    Stub packing;
+    resetPackingStub = &packing;
+    failPausedLegacyPacking.store(true);
+    packing.set(stmtAsyncOutput, pauseLegacyPackingForReset);
+    ASSERT_EQ(taos_stmt_bind_param_batch(statement.get(), columns), 0);
+    ASSERT_EQ(tsem_timewait(&resetPackingEntered, 5000), 0);
+    ASSERT_EQ(taos_stmt_add_batch(statement.get()), 0);
+    insertMonitorLogs.store(0);
+    auto* internal = static_cast<STscStmt*>(statement.get());
+    int code = TSDB_CODE_APP_ERROR;
+    if (arrival == 0) {
+      (void)tsem_post(&resetPackingRelease);
+      while (atomic_load_64(&internal->sql.siInfo.tbRemainNum) != 0) taosUsleep(1);
+      code = taos_stmt_execute(statement.get());
+    } else if (arrival == 1) {
+      Stub sleeper;
+      sleeper.set(taosUsleep, observeLegacyExecSleep);
+      std::thread executor([&] {
+        resetPreparer = true;
+        code = taos_stmt_execute(statement.get());
+      });
+      if (tsem_timewait(&resetWaitEntered, 5000) != 0) std::_Exit(125);
+      (void)tsem_post(&resetPackingRelease);
+      executor.join();
+    } else {
+      pauseLegacyStatusCheck.store(true);
+      std::thread executor([&] {
+        resetPreparer = true;
+        code = taos_stmt_execute(statement.get());
+      });
+      if (tsem_timewait(&resetWaitEntered, 5000) != 0) std::_Exit(125);
+      (void)tsem_post(&resetPackingRelease);
+      while (atomic_load_64(&internal->sql.siInfo.tbRemainNum) != 0) taosUsleep(1);
+      (void)tsem_post(&resetStatusRelease);
+      executor.join();
+    }
+    EXPECT_EQ(code, TSDB_CODE_OUT_OF_MEMORY);
+    EXPECT_EQ(insertMonitorLogs.load(), 1);
+    EXPECT_EQ(insertMonitorCodes[0].load(), TSDB_CODE_OUT_OF_MEMORY);
+    EXPECT_EQ(taos_stmt_execute(statement.get()), TSDB_CODE_OUT_OF_MEMORY);
+    EXPECT_EQ(insertMonitorLogs.load(), 1);
+    statement.reset();
+    EXPECT_EQ(insertMonitorLogs.load(), 1);
+    for (auto* semaphore : {&resetPackingEntered, &resetPackingRelease, &resetWaitEntered, &resetStatusRelease}) {
+      tsem_destroy(semaphore);
+    }
+  }
+  failPausedLegacyPacking.store(false);
+  do_query(taos_, "drop database stmt_legacy_pack_error");
+#endif
+}
+
+void Stmt2MonitorTest::runSchemaCleanupReader(int operation) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos_, "drop database if exists stmt_schema_reset");
+  do_query(taos_, "create database stmt_schema_reset vgroups 1");
+  do_query(taos_, "use stmt_schema_reset");
+  do_query(taos_, "create stable stb(ts timestamp,v int) tags(t int)");
+  do_query(taos_, "create table old_t using stb tags(1)");
+  do_query(taos_, "create table new_t(ts timestamp,v int)");
+  startAsyncDeadline();
+  for (auto* semaphore : {&resetPackingEntered, &resetPackingRelease, &reprepareExecWaitSem, &resetWaitEntered}) {
+    ASSERT_EQ(tsem_init(semaphore, 0, 0), 0);
+  }
+  ASSERT_EQ(tsem_init(&callback_.sem, 0, 0), 0);
+  callbackSemReady_ = true;
+  TAOS_STMT2_OPTION option = {0, true, true, querySchemaFieldsInCallback, &callback_};
+  stmt_ = taos_stmt2_init(taos_, &option);
+  ASSERT_NE(stmt_, nullptr);
+  ASSERT_EQ(taos_stmt2_prepare(stmt_, operation == 6 ? "insert into stb(tbname,ts,v) values(?,?,?)" :
+                                                    "insert into ?(ts,v) values(?,?)", 0), 0);
+  int64_t timestamp = 1700000200000;
+  int value = 31, timestampLength = sizeof(timestamp), valueLength = sizeof(value);
+  TAOS_STMT2_BIND binds[] = {{TSDB_DATA_TYPE_TIMESTAMP, &timestamp, &timestampLength, nullptr, 1},
+                           {TSDB_DATA_TYPE_INT, &value, &valueLength, nullptr, 1}};
+  TAOS_STMT2_BIND* columns = binds;
+  char* name = const_cast<char*>("old_t");
+  TAOS_STMT2_BINDV bindv = {1, &name, nullptr, &columns};
+  int32_t nameLength = strlen(name);
+  TAOS_STMT2_COLUMN_BIND columnValues[] = {{TSDB_DATA_TYPE_BINARY, name, &nameLength, nullptr},
+                                         {TSDB_DATA_TYPE_TIMESTAMP, &timestamp, &timestampLength, nullptr},
+                                         {TSDB_DATA_TYPE_INT, &value, &valueLength, nullptr}};
+  TAOS_STMT2_COLUMN_BINDV columnBind = {3, 1, 1, columnValues};
+  if (operation == 6) {
+    ASSERT_EQ(taos_stmt2_bind_param_column(stmt_, &columnBind), 0);
+  } else {
+    ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, -1), 0);
+  }
+  do_query(taos_, "alter stable stb add column extra int");
+  Stub retryStub;
+  unionRetryStub = &retryStub;
+  rejectedSubmitCode = TSDB_CODE_TDB_INVALID_TABLE_SCHEMA_VER;
+  retryStub.set(schedulerExecJob, retryBeforeFirstSubmit);
+  qDebugFlag |= DEBUG_TRACE;
+  resetSchemaStatement = static_cast<STscStmt2*>(stmt_);
+  pauseSchemaCleanup.store(true);
+  ASSERT_EQ(taos_stmt2_exec(stmt_, nullptr), 0);
+  if (tsem_timewait(&resetPackingEntered, 5000) != 0) std::_Exit(125);
+  ASSERT_EQ(resetSchemaStatement->sql.status, 0);
+  enqueueWaitStmt = resetSchemaStatement;
+  Stub recorder;
+  recordedSchemaBind.clear();
+  if (operation >= 3) {
+    if (operation <= 4) {
+      resetSchemaStatement->wlrStmtId = 42;
+      recorder.set(wlrRecorderState, schemaRecorderRunning);
+      recorder.set(wlrApiBegin, captureSchemaBind);
+    }
+    ++timestamp;
+    value = 63;
+  }
+  std::atomic<bool> prepared{false};
+  int prepareCode = TSDB_CODE_APP_ERROR;
+  int insert = 0, fieldCount = 0;
+  TAOS_FIELD_ALL* fields = nullptr;
+  QueryMonitorResult bound = {};
+  ASSERT_EQ(tsem_init(&bound.sem, 0, 0), 0);
+  observeAsyncWorkerWait.store(operation >= 5);
+  std::thread preparer([&] {
+    observeExecBindWait = true;
+    if (operation == 0) prepareCode = taos_stmt2_prepare(stmt_, "insert into new_t values(?,?)", 0);
+    if (operation == 1) prepareCode = taos_stmt2_is_insert(stmt_, &insert);
+    if (operation == 2) prepareCode = taos_stmt2_get_fields(stmt_, &fieldCount, &fields);
+    if (operation == 3) prepareCode = taos_stmt2_bind_param(stmt_, &bindv, -1);
+    if (operation == 4) prepareCode = taos_stmt2_bind_param_a(stmt_, &bindv, -1, queryMonitorCallback, &bound);
+    if (operation == 5) prepareCode = taos_stmt2_bind_param_a(stmt_, &bindv, -1, queryMonitorCallback, &bound);
+    if (operation == 6) prepareCode = taos_stmt2_bind_param_column_a(stmt_, &columnBind, queryMonitorCallback, &bound);
+    prepared.store(true);
+    (void)tsem_post(&reprepareExecWaitSem);
+  });
+  if (tsem_timewait(&reprepareExecWaitSem, 5000) != 0) std::_Exit(125);
+  EXPECT_EQ(prepared.load(), operation >= 5);
+  if (operation >= 5) {
+    if (tsem_timewait(&resetWaitEntered, 5000) != 0) std::_Exit(125);
+    EXPECT_EQ(tsem_timewait(&bound.sem, 20), TSDB_CODE_TIMEOUT_ERROR);
+  }
+  if (::testing::Test::HasFailure()) {
+    printMonitorTestFailures();
+    std::_Exit(1);
+  }
+  (void)tsem_post(&resetPackingRelease);
+  preparer.join();
+  ASSERT_EQ(prepareCode, 0);
+  ASSERT_EQ(tsem_timewait(&callback_.sem, 5000), 0);
+  ASSERT_EQ(callback_.code, 0);
+  if (operation == 1) EXPECT_EQ(insert, 1);
+  if (operation == 2) {
+    EXPECT_EQ(fieldCount, 3);
+    taos_stmt2_free_fields(stmt_, fields);
+  }
+  if (operation >= 3) {
+    if (operation >= 4) {
+      ASSERT_EQ(tsem_timewait(&bound.sem, 5000), 0);
+      ASSERT_EQ(bound.code, 0);
+    }
+    if (operation <= 4) {
+      SWlrBindCol decoded[2] = {};
+      int32_t count = 0;
+      ASSERT_EQ(wlrDecodeBind(recordedSchemaBind.data(), recordedSchemaBind.size(), decoded, 2, &count), WLR_DECODE_OK);
+      ASSERT_EQ(count, 2);
+      ASSERT_EQ(decoded[0].valueBytes, sizeof(timestamp));
+      int64_t recordedTimestamp = 0;
+      memcpy(&recordedTimestamp, decoded[0].values, sizeof(recordedTimestamp));
+      EXPECT_EQ(recordedTimestamp, timestamp);
+      ASSERT_EQ(decoded[1].valueBytes, sizeof(value));
+      int recordedValue = 0;
+      memcpy(&recordedValue, decoded[1].values, sizeof(recordedValue));
+      EXPECT_EQ(recordedValue, 63);
+      recorder.reset(wlrRecorderState);
+      recorder.reset(wlrApiBegin);
+    }
+    ASSERT_EQ(taos_stmt2_exec(stmt_, nullptr), 0);
+    ASSERT_EQ(tsem_timewait(&callback_.sem, 5000), 0);
+    ASSERT_EQ(callback_.code, 0);
+    std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> result(
+        taos_query(taos_, "select v from old_t order by ts desc limit 1"), taos_free_result);
+    ASSERT_EQ(taos_errno(result.get()), 0);
+    TAOS_ROW row = taos_fetch_row(result.get());
+    ASSERT_NE(row, nullptr);
+    EXPECT_EQ(*static_cast<int*>(row[0]), 63);
+  }
+  if (operation != 0) ASSERT_EQ(taos_stmt2_prepare(stmt_, "insert into new_t values(?,?)", 0), 0);
+  ASSERT_STREQ(resetSchemaStatement->sql.sqlStr, "insert into new_t values(?,?)");
+  value = 63;
+  bindv.tbnames = nullptr;
+  ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, -1), 0);
+  ASSERT_EQ(taos_stmt2_exec(stmt_, nullptr), 0);
+  ASSERT_EQ(tsem_timewait(&callback_.sem, 5000), 0);
+  ASSERT_EQ(callback_.code, 0);
+  ASSERT_EQ(taos_stmt2_close(stmt_), 0);
+  stmt_ = nullptr;
+  resetSchemaStatement = nullptr;
+  enqueueWaitStmt = nullptr;
+  std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> result(
+      taos_query(taos_, "select v from new_t"), taos_free_result);
+  ASSERT_EQ(taos_errno(result.get()), 0);
+  TAOS_ROW row = taos_fetch_row(result.get());
+  ASSERT_NE(row, nullptr);
+  EXPECT_EQ(*static_cast<int*>(row[0]), 63);
+  result.reset();
+  do_query(taos_, "drop database stmt_schema_reset");
+  tsem_destroy(&bound.sem);
+  for (auto* semaphore : {&resetPackingEntered, &resetPackingRelease, &reprepareExecWaitSem, &resetWaitEntered}) {
+    tsem_destroy(semaphore);
+  }
+#endif
+}
+
+STMT2_MONITOR_TEST_IMPL(interlace_reprepare_waits_for_schema_cleanup, true, false, true, 4) {
+  runSchemaCleanupReader(0);
+}
+
+STMT2_MONITOR_TEST_IMPL(interlace_readers_wait_for_schema_cleanup, true, false, true, 4) {
+  runSchemaCleanupReader(1);
+}
+
+STMT2_MONITOR_TEST_IMPL(interlace_fields_wait_for_schema_cleanup, true, false, true, 4) {
+  runSchemaCleanupReader(2);
+}
+
+STMT2_MONITOR_TEST_IMPL(interlace_recorded_bind_waits_for_schema_cleanup, true, false, true, 4) {
+  runSchemaCleanupReader(3);
+}
+
+STMT2_MONITOR_TEST_IMPL(interlace_recorded_async_bind_waits_for_schema_cleanup, true, false, true, 4) {
+  runSchemaCleanupReader(4);
+}
+
+STMT2_MONITOR_TEST_IMPL(interlace_async_bind_dispatches_during_schema_cleanup, true, false, true, 4) {
+  runSchemaCleanupReader(5);
+}
+
+STMT2_MONITOR_TEST_IMPL(interlace_async_column_bind_dispatches_during_schema_cleanup, true, false, true, 4) {
+  runSchemaCleanupReader(6);
+}
+
+TEST_F(Stmt2MonitorTest, null_bind_reports_current_error) {
+  TAOS_STMT2_BINDV rowBind = {};
+  TAOS_STMT2_COLUMN_BINDV columnBind = {};
+  const char* const apiNames[] = {"taos_stmt2_bind_param_a", "taos_stmt2_bind_param_column",
+                                  "taos_stmt2_bind_param_column_a"};
+  for (int operation : {0, 1, 2}) {
+    SCOPED_TRACE(apiNames[operation]);
+    const int32_t previousError = terrno;
+    terrno = TSDB_CODE_SUCCESS;
+    const int32_t code = operation == 0 ? taos_stmt2_bind_param_a(nullptr, &rowBind, -1, queryMonitorCallback, nullptr) :
+                         operation == 1 ? taos_stmt2_bind_param_column(nullptr, &columnBind) :
+                                          taos_stmt2_bind_param_column_a(nullptr, &columnBind, queryMonitorCallback, nullptr);
+    const int32_t currentError = taos_errno(nullptr);
+    const char* errorMessage = taos_stmt2_error(nullptr);
+    EXPECT_EQ(code, TSDB_CODE_INVALID_PARA) << "bind return code";
+    EXPECT_EQ(currentError, TSDB_CODE_INVALID_PARA) << "taos_errno(nullptr)";
+    EXPECT_STREQ(errorMessage, tstrerror(TSDB_CODE_INVALID_PARA)) << "taos_stmt2_error(nullptr)";
+    terrno = previousError;
+  }
+}
+
+STMT2_MONITOR_TEST_IMPL(legacy_interlace_preserves_newer_packing_error, true, false, true, 11) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos_, "drop database if exists stmt_legacy_error_snapshot");
+  do_query(taos_, "create database stmt_legacy_error_snapshot vgroups 1");
+  do_query(taos_, "use stmt_legacy_error_snapshot");
+  do_query(taos_, "create stable stb(ts timestamp,v int) tags(t int)");
+  do_query(taos_, "create table c1 using stb tags(1) c2 using stb tags(2)");
+  startAsyncDeadline();
+  monitorChanged_ = true;
+  ASSERT_TRUE(enableTestMonitor(taos_, &monitorEnabled_));
+  ASSERT_EQ(tsem_init(&resetPackingEntered, 0, 0), 0);
+  ASSERT_EQ(tsem_init(&resetPackingRelease, 0, 0), 0);
+  TAOS_STMT_OPTIONS option = {0, true, true};
+  std::unique_ptr<TAOS_STMT, decltype(&taos_stmt_close)> statement(
+      taos_stmt_init_with_options(taos_, &option), taos_stmt_close);
+  ASSERT_NE(statement, nullptr);
+  ASSERT_EQ(taos_stmt_prepare(statement.get(), "insert into ? values(?,?)", 0), 0);
+  int64_t timestamp = 1700000200000;
+  int value = 31, timestampLength = sizeof(timestamp), valueLength = sizeof(value);
+  TAOS_MULTI_BIND columns[] = {{TSDB_DATA_TYPE_TIMESTAMP, &timestamp, sizeof(timestamp), &timestampLength, nullptr, 1},
+                              {TSDB_DATA_TYPE_INT, &value, sizeof(value), &valueLength, nullptr, 1}};
+  for (const char* name : {"c1", "c2"}) {
+    ASSERT_EQ(taos_stmt_set_tbname(statement.get(), name), 0);
+    ASSERT_EQ(taos_stmt_bind_param_batch(statement.get(), columns), 0);
+    ASSERT_EQ(taos_stmt_add_batch(statement.get()), 0);
+  }
+  if (tsem_timewait(&resetPackingEntered, 5000) != 0) std::_Exit(125);
+  (void)tsem_post(&resetPackingRelease);
+  if (tsem_timewait(&resetPackingEntered, 5000) != 0) std::_Exit(125);
+  auto* internal = static_cast<STscStmt*>(statement.get());
+  ASSERT_EQ(atomic_load_32(&internal->errCode), TSDB_CODE_OUT_OF_MEMORY);
+  sequentialPackingStatement.store(internal);
+  insertMonitorLogs.store(0);
+  EXPECT_EQ(taos_stmt_execute(statement.get()), TSDB_CODE_OUT_OF_MEMORY);
+  EXPECT_EQ(terrno, TSDB_CODE_OUT_OF_MEMORY);
+  EXPECT_EQ(atomic_load_32(&internal->errCode), TSDB_CODE_INVALID_PARA);
+  EXPECT_EQ(sequentialPackingCalls.load(), 2);
+  EXPECT_EQ(insertMonitorLogs.load(), 1);
+  EXPECT_EQ(insertMonitorCodes[0].load(), TSDB_CODE_OUT_OF_MEMORY);
+  EXPECT_EQ(taos_stmt_execute(statement.get()), TSDB_CODE_INVALID_PARA);
+  sequentialPackingStatement.store(nullptr);
+  statement.reset();
+  EXPECT_EQ(insertMonitorLogs.load(), 1);
+  tsem_destroy(&resetPackingEntered);
+  tsem_destroy(&resetPackingRelease);
+  do_query(taos_, "drop database stmt_legacy_error_snapshot");
+#endif
+}
+
+STMT2_MONITOR_TEST_IMPL(legacy_interlace_bind_error_retains_detail, true, false, true, 12) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos_, "drop database if exists stmt_legacy_bind_error");
+  do_query(taos_, "create database stmt_legacy_bind_error vgroups 1");
+  do_query(taos_, "use stmt_legacy_bind_error");
+  do_query(taos_, "create stable stb(ts timestamp,v int) tags(t int)");
+  do_query(taos_, "create table ct using stb tags(1)");
+  startAsyncDeadline();
+  monitorChanged_ = true;
+  ASSERT_TRUE(enableTestMonitor(taos_, &monitorEnabled_));
+  TAOS_STMT_OPTIONS option = {0, true, true};
+  std::unique_ptr<TAOS_STMT, decltype(&taos_stmt_close)> statement(
+      taos_stmt_init_with_options(taos_, &option), taos_stmt_close);
+  ASSERT_NE(statement, nullptr);
+  ASSERT_EQ(taos_stmt_prepare(statement.get(), "insert into ? values(?,?)", 0), 0);
+  ASSERT_EQ(taos_stmt_set_tbname(statement.get(), "ct"), 0);
+  int64_t timestamp = 1700000200000;
+  int value = 31, timestampLength = sizeof(timestamp), valueLength = sizeof(value);
+  TAOS_MULTI_BIND columns[] = {{TSDB_DATA_TYPE_TIMESTAMP, &timestamp, sizeof(timestamp), &timestampLength, nullptr, 1},
+                              {TSDB_DATA_TYPE_INT, &value, sizeof(value), &valueLength, nullptr, 1}};
+  ASSERT_EQ(taos_stmt_bind_param_batch(statement.get(), columns), 0);
+  ASSERT_EQ(taos_stmt_add_batch(statement.get()), 0);
+  insertMonitorLogs.store(0);
+  ASSERT_EQ(taos_stmt_execute(statement.get()), 0);
+  auto* request = static_cast<STscStmt*>(statement.get())->exec.pRequest;
+  ASSERT_EQ(taos_stmt_set_tbname(statement.get(), "ct"), 0);
+  ++timestamp;
+  columns[1].buffer_type = TSDB_DATA_TYPE_FLOAT;
+  EXPECT_EQ(taos_stmt_bind_param_batch(statement.get(), columns), TSDB_CODE_TSC_INVALID_OPERATION);
+  ASSERT_EQ(static_cast<STscStmt*>(statement.get())->exec.pRequest, request);
+  EXPECT_STREQ(taos_stmt_errstr(statement.get()), "column type mis-match with buffer type");
+  EXPECT_EQ(request->code, 0);
+  EXPECT_EQ(insertMonitorLogs.load(), 1);
+  EXPECT_EQ(insertMonitorCodes[0].load(), 0);
+  statement.reset();
+  EXPECT_EQ(insertMonitorLogs.load(), 1);
+  do_query(taos_, "drop database stmt_legacy_bind_error");
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(legacy_union_errstr_preserves_execution_result) {
+#if defined(LINUX) || defined(WINDOWS)
+  STscStmt unexecuted = {};
+  SRequestObj unexecutedRequest = {};
+  char parseMessage[] = "invalid column in parameterized SQL";
+  unexecutedRequest.msgBuf = parseMessage;
+  unexecuted.exec.pRequest = &unexecutedRequest;
+  terrno = TSDB_CODE_TSC_INVALID_OPERATION;
+  EXPECT_STREQ(taos_stmt_errstr(&unexecuted), parseMessage);
+  EXPECT_EQ(unexecutedRequest.code, 0);
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos_, "create database if not exists stmt2_monitor_test");
+  do_query(taos_, "create table if not exists stmt2_monitor_test.t(ts timestamp,v int)");
+  monitorChanged_ = true;
+  ASSERT_TRUE(enableTestMonitor(taos_, &monitorEnabled_));
+  Stub logs;
+  logs.set(sqlReqLog, captureSqlReqLog);
+  std::unique_ptr<TAOS_STMT, decltype(&taos_stmt_close)> statement(taos_stmt_init(taos_), taos_stmt_close);
+  ASSERT_NE(statement, nullptr);
+  ASSERT_EQ(taos_stmt_prepare(statement.get(),
+      "select v from stmt2_monitor_test.t where v>=? union all select 2", 0), 0);
+  int value = 0, length = sizeof(value);
+  TAOS_MULTI_BIND bind = {TSDB_DATA_TYPE_INT, &value, sizeof(value), &length, nullptr, 1};
+  ASSERT_EQ(taos_stmt_bind_param(statement.get(), &bind), 0);
+  ASSERT_EQ(taos_stmt_execute(statement.get()), 0);
+  auto* request = static_cast<STscStmt*>(statement.get())->exec.pRequest;
+  int64_t ref = request->self;
+  ASSERT_NE(acquireRequest(ref), nullptr);
+  selectMonitorLogs.store(0);
+  EXPECT_EQ(taos_stmt_execute(statement.get()), TSDB_CODE_TSC_STMT_API_ERROR);
+  EXPECT_STREQ(taos_stmt_errstr(statement.get()), tstrerror(TSDB_CODE_TSC_STMT_API_ERROR));
+  EXPECT_EQ(request->code, 0);
+  statement.reset();
+  ASSERT_TRUE(releaseClosedMonitorRequest(ref));
+  EXPECT_EQ(selectMonitorLogs.load(), 1);
+  EXPECT_EQ(selectMonitorCodes[0].load(), 0);
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(insert_target_databases_are_unique) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos_, "create database if not exists stmt_targets vgroups 1");
+  do_query(taos_, "use stmt_targets");
+  do_query(taos_, "create table if not exists seed(ts timestamp,v int)");
+  stmt_ = taos_stmt2_init(taos_, nullptr);
+  ASSERT_EQ(taos_stmt2_prepare(stmt_, "insert into ? values(?,?)", 0), 0);
+  int64_t timestamp = 1700000300000;
+  int value = 7, timestampLength = sizeof(timestamp), valueLength = sizeof(value);
+  TAOS_STMT2_BIND binds[] = {{TSDB_DATA_TYPE_TIMESTAMP, &timestamp, &timestampLength, nullptr, 1},
+                           {TSDB_DATA_TYPE_INT, &value, &valueLength, nullptr, 1}};
+  char* tableName = const_cast<char*>("seed");
+  TAOS_STMT2_BIND* columns = binds;
+  TAOS_STMT2_BINDV bindv = {1, &tableName, nullptr, &columns};
+  ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, -1), 0);
+  auto* internal = static_cast<STscStmt2*>(stmt_);
+  std::set<std::string> expectedDatabases;
+  const std::string account = std::to_string(internal->taos->acctId) + ".";
+  expectedDatabases.insert(account + "stmt_targets");
+  for (int database = 0; database < 512; ++database) {
+    std::string db = account + "stmt_targets_" + std::to_string(database);
+    expectedDatabases.insert(db);
+    for (int table = 0; table < 2; ++table) {
+      auto* block = static_cast<STableDataCxt*>(taosMemoryCalloc(1, sizeof(STableDataCxt)));
+      ASSERT_NE(block, nullptr);
+      block->pData = static_cast<SSubmitTbData*>(taosMemoryCalloc(1, sizeof(SSubmitTbData)));
+      ASSERT_NE(block->pData, nullptr);
+      block->pData->aRowP = taosArrayInit(1, POINTER_BYTES);
+      ASSERT_NE(block->pData->aRowP, nullptr);
+      SRow* row = nullptr;
+      ASSERT_NE(taosArrayPush(block->pData->aRowP, &row), nullptr);
+      std::string name = db + ".t" + std::to_string(table);
+      ASSERT_EQ(taosHashPut(internal->exec.pBlockHash, name.data(), name.size(), &block, sizeof(block)), 0);
+    }
+  }
+  Stub outputStub;
+  outputStub.set(qBuildStmtOutput, stopAfterInsertTargets);
+  auto* request = internal->exec.pRequest;
+  int64_t ref = request->self;
+  ASSERT_NE(acquireRequest(ref), nullptr);
+  EXPECT_EQ(taos_stmt2_exec(stmt_, nullptr), TSDB_CODE_APP_ERROR);
+  EXPECT_EQ(taosArrayGetSize(request->dbList), expectedDatabases.size());
+  EXPECT_EQ(taosArrayGetSize(request->tableList), 1025);
+  std::set<std::string> databases;
+  for (size_t index = 0; index < taosArrayGetSize(request->dbList); ++index) {
+    databases.insert(static_cast<char*>(taosArrayGet(request->dbList, index)));
+  }
+  EXPECT_EQ(databases, expectedDatabases);
+  (void)releaseRequest(ref);
+  ASSERT_EQ(taos_stmt2_close(stmt_), 0);
+  stmt_ = nullptr;
+  do_query(taos_, "drop database stmt_targets");
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(legacy_interlace_close_empty_queue) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  for (bool prepare : {false, true}) {
+    TAOS_STMT_OPTIONS option = {0, true, true};
+    Stub allocationStub;
+    allocationStub.set(taosMemMalloc, poisonLegacyQueueMalloc);
+    TAOS_STMT* statement = taos_stmt_init_with_options(taos_, &option);
+    allocationStub.reset(taosMemMalloc);
+    ASSERT_NE(statement, nullptr);
+    auto* internal = static_cast<STscStmt*>(statement);
+    ASSERT_NE(internal->queue.head, nullptr);
+    EXPECT_EQ(internal->queue.head->next, nullptr);
+    internal->queue.head->next = nullptr;
+    if (prepare) EXPECT_EQ(taos_stmt_prepare(statement, "insert into ? values(?,?)", 0), 0);
+    EXPECT_EQ(taos_stmt_close(statement), 0);
+  }
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(legacy_interlace_restore_preserves_next_binding) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos_, "drop database if exists stmt_monitor_restore");
+  do_query(taos_, "create database stmt_monitor_restore vgroups 1");
+  do_query(taos_, "use stmt_monitor_restore");
+  do_query(taos_, "create stable stb(ts timestamp,v int) tags(t int)");
+  do_query(taos_, "create table c1 using stb tags(1) c2 using stb tags(2)");
+  startAsyncDeadline();
+  for (auto* semaphore : {&legacyRestoreEntered, &legacyRestoreRelease, &legacyRestoreFinished}) {
+    ASSERT_EQ(tsem_init(semaphore, 0, 0), 0);
+  }
+  TAOS_STMT_OPTIONS option = {0, true, true};
+  TAOS_STMT* statement = taos_stmt_init_with_options(taos_, &option);
+  ASSERT_NE(statement, nullptr);
+  legacyRestoreStatement = static_cast<STscStmt*>(statement);
+  ASSERT_EQ(taos_stmt_prepare(statement, "insert into ? values(?,?)", 0), 0);
+  int64_t timestamp = 1700000100000;
+  int value = 31, timestampLength = sizeof(timestamp), valueLength = sizeof(value);
+  TAOS_MULTI_BIND columns[] = {{TSDB_DATA_TYPE_TIMESTAMP, &timestamp, sizeof(timestamp), &timestampLength, nullptr, 1},
+                              {TSDB_DATA_TYPE_INT, &value, sizeof(value), &valueLength, nullptr, 1}};
+  for (int batch = 0; batch < 2; ++batch) {
+    timestamp = 1700000100000 + batch;
+    value = 31 + batch;
+    ASSERT_EQ(taos_stmt_set_tbname(statement, "c1"), 0);
+    ASSERT_EQ(taos_stmt_bind_param_batch(statement, columns), 0);
+    auto* internal = legacyRestoreStatement;
+    for (int attempt = 0; attempt < 500 && atomic_load_64(&internal->sql.siInfo.tbRemainNum); ++attempt) taosMsleep(10);
+    ASSERT_EQ(atomic_load_64(&internal->sql.siInfo.tbRemainNum), 0);
+    Stub restoreStub;
+    legacyRestoreStub = &restoreStub;
+    pauseLegacyRestore.store(true);
+    restoreStub.set(stmtAsyncOutput, pauseLegacyCacheRestore);
+    ASSERT_EQ(taos_stmt_add_batch(statement), 0);
+    if (tsem_timewait(&legacyRestoreEntered, 5000) != 0) std::_Exit(125);
+    value = 47 + batch;
+    ASSERT_EQ(taos_stmt_set_tbname(statement, "c2"), 0);
+    Stub bindStub;
+    legacyBindColsStub = &bindStub;
+    bindStub.set(qBindStmtStbColsValue, bindWhileLegacyCacheRestores);
+    int32_t code = taos_stmt_bind_param_batch(statement, columns);
+    EXPECT_EQ(code, 0);
+    if (code != 0) {
+      EXPECT_EQ(taos_stmt_close(statement), 0);
+      for (auto* semaphore : {&legacyRestoreEntered, &legacyRestoreRelease, &legacyRestoreFinished}) tsem_destroy(semaphore);
+      return;
+    }
+    ASSERT_EQ(taos_stmt_add_batch(statement), 0);
+    ASSERT_EQ(taos_stmt_execute(statement), 0);
+    for (const char* name : {"c1", "c2"}) {
+      std::string sql = std::string("select v from ") + name + " where ts=" + std::to_string(timestamp);
+      std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> result(taos_query(taos_, sql.c_str()), taos_free_result);
+      ASSERT_EQ(taos_errno(result.get()), 0);
+      TAOS_ROW row = taos_fetch_row(result.get());
+      ASSERT_NE(row, nullptr);
+      ASSERT_NE(row[0], nullptr);
+      EXPECT_EQ(*static_cast<int*>(row[0]), (strcmp(name, "c1") == 0 ? 31 : 47) + batch);
+    }
+  }
+  EXPECT_EQ(taos_stmt_close(statement), 0);
+  for (auto* semaphore : {&legacyRestoreEntered, &legacyRestoreRelease, &legacyRestoreFinished}) tsem_destroy(semaphore);
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(close_preserves_semaphore_error) {
+#if defined(LINUX) || defined(WINDOWS)
+  taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  TAOS_STMT2_OPTION option = {0, false, false, stmt2MatrixAsyncCb, nullptr};
+  stmt_ = taos_stmt2_init(taos_, &option);
+  ASSERT_NE(stmt_, nullptr);
+  auto* internal = static_cast<STscStmt2*>(stmt_);
+  ASSERT_TRUE(internal->asyncExecSemInited);
+  internal->execSemWaited = false;
+  Stub waitStub;
+  waitStub.set(tsem_wait, failCloseSemaphoreWait);
+  EXPECT_EQ(taos_stmt2_close(stmt_), TSDB_CODE_OUT_OF_MEMORY);
+  EXPECT_FALSE(internal->execSemWaited);
+  waitStub.reset(tsem_wait);
+  EXPECT_EQ(taos_stmt2_close(stmt_), 0);
+  stmt_ = nullptr;
+#endif
+}
+
+STMT2_MONITOR_HOOK_TEST(insert_reports_cleanup_failure) {
+#if !defined(LINUX) && !defined(WINDOWS)
+  GTEST_SKIP() << "client monitor hook is unsupported on this platform";
+#else
+  std::unique_ptr<TAOS, decltype(&taos_close)> setup(
+      connectTaosOrExit("localhost", "root", "taosdata", "", 0), taos_close);
+  do_query(setup.get(), "drop database if exists stmt2_monitor_cleanup");
+  do_query(setup.get(), "create database stmt2_monitor_cleanup");
+  do_query(setup.get(), "create table stmt2_monitor_cleanup.t (ts timestamp, v int)");
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  monitorChanged_ = true;
+  ASSERT_TRUE(enableTestMonitor(taos, &monitorEnabled_));
+  insertMonitorLogs.store(0);
+  for (auto& code : insertMonitorCodes) code.store(TSDB_CODE_APP_ERROR);
+  Stub logStub;
+  logStub.set(sqlReqLog, captureInsertSqlReqLog);
+
+  for (bool async : {false, true}) {
+    startAsyncDeadline();
+    ASSERT_EQ(tsem_init(&callback_.sem, 0, 0), TSDB_CODE_SUCCESS);
+    callbackSemReady_ = true;
+    TAOS_STMT2_OPTION option = {};
+    option.asyncExecFn = async ? queryMonitorCallback : nullptr;
+    option.userdata = &callback_;
+    TAOS_STMT2* stmt = stmt_ = taos_stmt2_init(taos, &option);
+    ASSERT_NE(stmt, nullptr);
+    ASSERT_EQ(taos_stmt2_prepare(stmt, "insert into stmt2_monitor_cleanup.t values(?,?)", 0), TSDB_CODE_SUCCESS);
+    int64_t timestamp = taosGetTimestampMs();
+    int32_t value = 1;
+    int tsLen = sizeof(timestamp);
+    int valueLen = sizeof(value);
+    TAOS_STMT2_BIND cols[2] = {{TSDB_DATA_TYPE_TIMESTAMP, &timestamp, &tsLen, NULL, 1},
+                               {TSDB_DATA_TYPE_INT, &value, &valueLen, NULL, 1}};
+    TAOS_STMT2_BIND* columns = cols;
+    TAOS_STMT2_BINDV bindv = {1, NULL, NULL, &columns};
+    ASSERT_EQ(taos_stmt2_bind_param(stmt, &bindv, -1), TSDB_CODE_SUCCESS);
+    {
+      Stub cleanupStub;
+      resetDataBlockCalls.store(0);
+      cleanupStub.set(qResetStmtDataBlock, failResetStmtDataBlock);
+      EXPECT_EQ(taos_stmt2_exec(stmt, nullptr), async ? TSDB_CODE_SUCCESS : TSDB_CODE_OUT_OF_MEMORY);
+      if (async) {
+        if (tsem_timewait(&callback_.sem, 5000) != TSDB_CODE_SUCCESS) std::_Exit(125);
+        EXPECT_EQ(callback_.code, TSDB_CODE_SUCCESS);
+      }
+      // close joins the internal callback, including cleanup and monitoring.
+      (void)taos_stmt2_close(stmt);
+      stmt_ = nullptr;
+    }
+    ASSERT_EQ(resetDataBlockCalls.load(), 1);
+    ASSERT_EQ(insertMonitorLogs.load(), async ? 2 : 1);
+    EXPECT_EQ(insertMonitorCodes[async ? 1 : 0].load(), async ? TSDB_CODE_SUCCESS : TSDB_CODE_OUT_OF_MEMORY);
+    tsem_destroy(&callback_.sem);
+    callbackSemReady_ = false;
+    asyncDeadline_.reset();
+  }
+#endif
+}
+
+STMT2_MONITOR_TEST_IMPL(async_select_reports_setup_failure, true, false, true, 2) {
+#if defined(LINUX) || defined(WINDOWS)
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos, "create database if not exists stmt2_monitor_test");
+  do_query(taos, "create table if not exists stmt2_monitor_test.t (ts timestamp, v int)");
+  monitorChanged_ = true;
+  ASSERT_TRUE(enableTestMonitor(taos, &monitorEnabled_));
+  ASSERT_EQ(tsem_init(&monitorLogSem, 0, 0), TSDB_CODE_SUCCESS);
+  monitorSemReady_ = true;
+  selectMonitorLogs.store(0);
+  Stub logStub;
+  logStub.set(sqlReqLog, captureSqlReqLog);
+  int32_t expectedLogs = 0;
+  for (bool setOperator : {false, true}) {
+    for (int64_t allocationSize : {int64_t(sizeof(SSqlCallbackWrapper)), int64_t(sizeof(SParseContext))}) {
+      SCOPED_TRACE(::testing::Message() << "union=" << setOperator << " allocation size=" << allocationSize);
+      ASSERT_EQ(tsem_init(&callback_.sem, 0, 0), TSDB_CODE_SUCCESS);
+      callbackSemReady_ = true;
+      callback_.code = TSDB_CODE_APP_ERROR;
+      TAOS_STMT2_OPTION option = {0, false, false, queryMonitorCallback, &callback_};
+      TAOS_STMT2* stmt = stmt_ = taos_stmt2_init(taos, &option);
+      ASSERT_NE(stmt, nullptr);
+      const char* sql = setOperator ? "select v from stmt2_monitor_test.t where v > ? union all "
+                                      "select v from stmt2_monitor_test.t"
+                                    : "select v from stmt2_monitor_test.t where v > ?";
+      ASSERT_EQ(taos_stmt2_prepare(stmt, sql, 0), TSDB_CODE_SUCCESS);
+      int32_t value = 0;
+      int32_t length = sizeof(value);
+      TAOS_STMT2_BIND bind = {TSDB_DATA_TYPE_INT, &value, &length, NULL, 1};
+      TAOS_STMT2_BIND* columns = &bind;
+      TAOS_STMT2_BINDV bindv = {1, NULL, NULL, &columns};
+      ASSERT_EQ(taos_stmt2_bind_param(stmt, &bindv, -1), TSDB_CODE_SUCCESS);
+      failingCallocSize = allocationSize;
+      failedCallocCount = 0;
+      EXPECT_EQ(taos_stmt2_exec(stmt, nullptr), TSDB_CODE_OUT_OF_MEMORY);
+      EXPECT_EQ(failedCallocCount, 1);
+      failingCallocSize = 0;
+      EXPECT_EQ(callback_.code, TSDB_CODE_APP_ERROR);
+      SRequestObj* request = static_cast<STscStmt2*>(stmt)->exec.pRequest;
+      ASSERT_NE(request, nullptr);
+      EXPECT_EQ(request->stmtType, setOperator ? QUERY_NODE_SET_OPERATOR : QUERY_NODE_SELECT_STMT);
+      EXPECT_EQ(request->code, TSDB_CODE_OUT_OF_MEMORY);
+      EXPECT_GT(request->metric.start, 0);
+      EXPECT_GE(request->metric.end, request->metric.start);
+      EXPECT_FALSE(request->execDispatched);
+      EXPECT_EQ(taos_stmt2_close(stmt), TSDB_CODE_SUCCESS);
+      stmt_ = nullptr;
+      ASSERT_EQ(tsem_timewait(&monitorLogSem, 5000), TSDB_CODE_SUCCESS);
+      EXPECT_EQ(selectMonitorCodes[expectedLogs].load(), TSDB_CODE_OUT_OF_MEMORY);
+      EXPECT_EQ(selectMonitorLogs.load(), ++expectedLogs);
+      tsem_destroy(&callback_.sem);
+      callbackSemReady_ = false;
+    }
+  }
+#endif
+}
+
+STMT2_MONITOR_TEST(select_exec_without_binding_returns_error) {
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos, "create database if not exists stmt2_monitor_test");
+  do_query(taos, "create table if not exists stmt2_monitor_test.t (ts timestamp, v int)");
+  for (bool async : {false, true}) {
+    ASSERT_EQ(tsem_init(&callback_.sem, 0, 0), TSDB_CODE_SUCCESS);
+    callbackSemReady_ = true;
+    callback_.code = TSDB_CODE_APP_ERROR;
+    TAOS_STMT2_OPTION option = {0, false, false, async ? queryMonitorCallback : nullptr, &callback_};
+    TAOS_STMT2* stmt = stmt_ = taos_stmt2_init(taos, &option);
+    ASSERT_NE(stmt, nullptr);
+    ASSERT_EQ(taos_stmt2_prepare(stmt, "select v from stmt2_monitor_test.t where v > ?", 0), TSDB_CODE_SUCCESS);
+    int fields = 0;
+    ASSERT_EQ(taos_stmt2_get_fields(stmt, &fields, nullptr), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(fields, 1);
+    auto* internal = static_cast<STscStmt2*>(stmt);
+    ASSERT_NE(internal->sql.pQuery->pPrepareRoot, nullptr);
+    ASSERT_EQ(internal->sql.pQuery->pRoot, nullptr);
+    EXPECT_EQ(taos_stmt2_exec(stmt, nullptr), TSDB_CODE_TSC_STMT_API_ERROR);
+    EXPECT_EQ(callback_.code, TSDB_CODE_APP_ERROR);
+    EXPECT_EQ(taos_stmt2_close(stmt), TSDB_CODE_SUCCESS);
+    stmt_ = nullptr;
+    tsem_destroy(&callback_.sem);
+    callbackSemReady_ = false;
+  }
+}
+
+STMT2_MONITOR_TEST(select_metadata_after_exec_requires_rebinding) {
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos, "create database if not exists stmt2_monitor_test");
+  do_query(taos, "drop table if exists stmt2_monitor_test.metadata_t");
+  do_query(taos, "create table stmt2_monitor_test.metadata_t (ts timestamp, v int)");
+  do_query(taos, "insert into stmt2_monitor_test.metadata_t values(now-1s,1)(now,2)");
+  startAsyncDeadline();
+  for (bool useAdapter : {false, true}) {
+    for (bool async : {false, true}) {
+      for (bool rebind : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "adapter=" << useAdapter << " async=" << async << " rebind=" << rebind);
+        ASSERT_EQ(tsem_init(&callback_.sem, 0, 0), TSDB_CODE_SUCCESS);
+        callbackSemReady_ = true;
+        callback_.code = TSDB_CODE_APP_ERROR;
+        TAOS_STMT2_OPTION option = {0, false, false, async ? queryMonitorCallback : nullptr, &callback_};
+        TAOS_STMT2* stmt = stmt_ = taos_stmt2_init(taos, &option);
+        ASSERT_NE(stmt, nullptr);
+        ASSERT_EQ(taos_stmt2_prepare(stmt, "select v from stmt2_monitor_test.metadata_t where v = ?", 0),
+                  TSDB_CODE_SUCCESS);
+        int32_t value = 1, length = sizeof(value);
+        TAOS_STMT2_BIND bind = {TSDB_DATA_TYPE_INT, &value, &length, nullptr, 1};
+        TAOS_STMT2_BIND* columns = &bind;
+        TAOS_STMT2_BINDV bindv = {1, nullptr, nullptr, &columns};
+        ASSERT_EQ(taos_stmt2_bind_param(stmt, &bindv, -1), TSDB_CODE_SUCCESS);
+        ASSERT_EQ(taos_stmt2_exec(stmt, nullptr), TSDB_CODE_SUCCESS);
+        if (async) {
+          if (tsem_timewait(&callback_.sem, 5000) != TSDB_CODE_SUCCESS) std::_Exit(125);
+          ASSERT_EQ(callback_.code, TSDB_CODE_SUCCESS);
+          waitMonitorExecCleanup(stmt);
+        }
+        const bool originalUseAdapter = tsUseAdapter;
+        tsUseAdapter = useAdapter;
+        TAOS_RES* first = taos_stmt2_result(stmt);
+        tsUseAdapter = originalUseAdapter;
+        std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> transferred(useAdapter ? first : nullptr,
+                                                                      taos_free_result);
+        ASSERT_NE(first, nullptr);
+        TAOS_ROW row = taos_fetch_row(first);
+        ASSERT_NE(row, nullptr);
+        ASSERT_EQ(*static_cast<int32_t*>(row[0]), 1);
+        ASSERT_EQ(taos_fetch_row(first), nullptr);
+        if (rebind) {
+          value = 2;
+          ASSERT_EQ(taos_stmt2_bind_param(stmt, &bindv, -1), TSDB_CODE_SUCCESS);
+        }
+        callback_.code = TSDB_CODE_APP_ERROR;
+        int fields = 0;
+        ASSERT_EQ(taos_stmt2_get_fields(stmt, &fields, nullptr), TSDB_CODE_SUCCESS);
+        ASSERT_EQ(fields, 1);
+        auto* internal = static_cast<STscStmt2*>(stmt);
+        ASSERT_NE(internal->sql.pQuery->pPrepareRoot, nullptr);
+        ASSERT_NE(internal->sql.pQuery->pRoot, nullptr);
+        int code = taos_stmt2_exec(stmt, nullptr);
+        EXPECT_EQ(code, rebind ? TSDB_CODE_SUCCESS : TSDB_CODE_TSC_STMT_API_ERROR);
+        // Drain even an unexpected successful dispatch before inspecting its callback.
+        if (async && code == TSDB_CODE_SUCCESS) {
+          if (tsem_timewait(&callback_.sem, 5000) != TSDB_CODE_SUCCESS) std::_Exit(125);
+          waitMonitorExecCleanup(stmt);
+        }
+        if (rebind && code == TSDB_CODE_SUCCESS) {
+          if (async) EXPECT_EQ(callback_.code, TSDB_CODE_SUCCESS);
+          const bool savedAdapter = tsUseAdapter;
+          tsUseAdapter = false;
+          TAOS_RES* second = taos_stmt2_result(stmt);
+          tsUseAdapter = savedAdapter;
+          ASSERT_NE(second, nullptr);
+          row = taos_fetch_row(second);
+          ASSERT_NE(row, nullptr);
+          EXPECT_EQ(*static_cast<int32_t*>(row[0]), 2);
+          EXPECT_EQ(taos_fetch_row(second), nullptr);
+        } else if (!rebind) {
+          EXPECT_EQ(callback_.code, TSDB_CODE_APP_ERROR);
+        }
+        EXPECT_EQ(taos_stmt2_close(stmt), TSDB_CODE_SUCCESS);
+        stmt_ = nullptr;
+        tsem_destroy(&callback_.sem);
+        callbackSemReady_ = false;
+      }
+    }
+  }
+}
+
+STMT2_MONITOR_HOOK_TEST(query_context_refresh_failure_is_counted) {
+#if defined(LINUX) || defined(WINDOWS)
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos, "create database if not exists stmt2_monitor_test");
+  do_query(taos, "create table if not exists stmt2_monitor_test.t (ts timestamp, v int)");
+  monitorChanged_ = true;
+  ASSERT_TRUE(enableTestMonitor(taos, &monitorEnabled_));
+  ASSERT_EQ(tsem_init(&monitorLogSem, 0, 0), TSDB_CODE_SUCCESS);
+  monitorSemReady_ = true;
+  selectMonitorLogs.store(0);
+  refreshFailureCalls.store(0);
+  Stub logStub;
+  logStub.set(sqlReqLog, captureSqlReqLog);
+  int expectedLogs = 0;
+  for (bool async : {false, true}) {
+    ASSERT_EQ(tsem_init(&callback_.sem, 0, 0), TSDB_CODE_SUCCESS);
+    callbackSemReady_ = true;
+    callback_.code = TSDB_CODE_APP_ERROR;
+    TAOS_STMT2_OPTION option = {0, false, false, async ? queryMonitorCallback : nullptr, &callback_};
+    TAOS_STMT2* stmt = stmt_ = taos_stmt2_init(taos, &option);
+    ASSERT_NE(stmt, nullptr);
+    ASSERT_EQ(taos_stmt2_prepare(stmt, "select curdate() from stmt2_monitor_test.t where v > ?", 0),
+              TSDB_CODE_SUCCESS);
+    int32_t value = 0, length = sizeof(value);
+    TAOS_STMT2_BIND bind = {TSDB_DATA_TYPE_INT, &value, &length, nullptr, 1};
+    TAOS_STMT2_BIND* columns = &bind;
+    TAOS_STMT2_BINDV bindv = {1, nullptr, nullptr, &columns};
+    ASSERT_EQ(taos_stmt2_bind_param(stmt, &bindv, -1), TSDB_CODE_SUCCESS);
+    auto* internal = static_cast<STscStmt2*>(stmt);
+    ASSERT_TRUE(internal->sql.pQuery->hasMySqlContextFunc);
+    int64_t started = taosGetTimestampUs();
+    {
+      Stub refreshStub;
+      refreshStub.set(qStmtRefreshQuery2, failMonitorQueryRefresh);
+      EXPECT_EQ(taos_stmt2_exec(stmt, nullptr), TSDB_CODE_OUT_OF_MEMORY);
+    }
+    EXPECT_EQ(refreshFailureCalls.load(), expectedLogs + 1);
+    EXPECT_EQ(callback_.code, TSDB_CODE_APP_ERROR);
+    SRequestObj* request = internal->exec.pRequest;
+    EXPECT_EQ(request->stmtType, QUERY_NODE_SELECT_STMT);
+    EXPECT_EQ(request->code, TSDB_CODE_OUT_OF_MEMORY);
+    EXPECT_GE(request->metric.start, started);
+    EXPECT_GE(request->metric.end, request->metric.start);
+    EXPECT_EQ(taos_stmt2_close(stmt), TSDB_CODE_SUCCESS);
+    stmt_ = nullptr;
+    ASSERT_EQ(tsem_timewait(&monitorLogSem, 5000), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(selectMonitorCodes[expectedLogs].load(), TSDB_CODE_OUT_OF_MEMORY);
+    EXPECT_EQ(selectMonitorLogs.load(), ++expectedLogs);
+    tsem_destroy(&callback_.sem);
+    callbackSemReady_ = false;
+  }
+#endif
+}
+
+STMT2_MONITOR_TEST(async_select_monitor_classification) {
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos, "create database if not exists stmt2_monitor_test");
+  do_query(taos, "create table if not exists stmt2_monitor_test.t (ts timestamp, v int)");
+
+  ASSERT_EQ(tsem_init(&callback_.sem, 0, 0), TSDB_CODE_SUCCESS);
+  callbackSemReady_ = true;
+  TAOS_STMT2_OPTION option = {0, false, false, queryMonitorCallback, &callback_};
+  TAOS_STMT2* stmt = stmt_ = taos_stmt2_init(taos, &option);
+  ASSERT_NE(stmt, nullptr);
+  ASSERT_EQ(taos_stmt2_prepare(stmt, "select v from stmt2_monitor_test.t where v >= ?", 0), TSDB_CODE_SUCCESS);
+
+  int32_t value = 0;
+  int32_t length = sizeof(value);
+  TAOS_STMT2_BIND bind = {TSDB_DATA_TYPE_INT, &value, &length, NULL, 1};
+  TAOS_STMT2_BIND* binds = &bind;
+  TAOS_STMT2_BINDV bindv = {1, NULL, NULL, &binds};
+  ASSERT_EQ(taos_stmt2_bind_param(stmt, &bindv, -1), TSDB_CODE_SUCCESS);
+  int64_t bindStart = static_cast<STscStmt2*>(stmt)->exec.pRequest->metric.start;
+  taosMsleep(20);
+#if defined(LINUX) || defined(WINDOWS)
+  monitorChanged_ = true;
+  ASSERT_TRUE(enableTestMonitor(taos, &monitorEnabled_));
+  ASSERT_EQ(tsem_init(&monitorLogSem, 0, 0), TSDB_CODE_SUCCESS);
+  monitorSemReady_ = true;
+  selectMonitorLogs.store(0);
+  Stub stub;
+  stub.set(sqlReqLog, captureSqlReqLog);
+#endif
+  int64_t execStart = taosGetTimestampUs();
+  startAsyncDeadline();
+  ASSERT_EQ(taos_stmt2_exec(stmt, NULL), TSDB_CODE_SUCCESS);
+  int callbackWait = tsem_timewait(&callback_.sem, 5000);
+  int closeCode = taos_stmt2_close(stmt);
+  stmt_ = nullptr;
+  ASSERT_EQ(closeCode, TSDB_CODE_SUCCESS);
+  ASSERT_EQ(callbackWait, TSDB_CODE_SUCCESS);
+  EXPECT_EQ(callback_.code, TSDB_CODE_SUCCESS);
+  EXPECT_EQ(callback_.stmtType, QUERY_NODE_SELECT_STMT);
+  EXPECT_LT(bindStart, execStart);
+  EXPECT_GE(callback_.start, execStart);
+
+#if defined(LINUX) || defined(WINDOWS)
+  ASSERT_EQ(tsem_timewait(&monitorLogSem, 5000), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(selectMonitorLogs.load(), 1);
+  tsem_destroy(&monitorLogSem);
+  monitorSemReady_ = false;
+#endif
+}
+
+STMT2_MONITOR_TEST(union_select_monitor_count) {
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos, "create database if not exists stmt2_monitor_test");
+  do_query(taos, "create table if not exists stmt2_monitor_test.t (ts timestamp, v int)");
+#if defined(LINUX) || defined(WINDOWS)
+  monitorChanged_ = true;
+  ASSERT_TRUE(enableTestMonitor(taos, &monitorEnabled_));
+#endif
+
+  for (const char* sql : {"select v from stmt2_monitor_test.t union all select v from stmt2_monitor_test.t",
+                          "select v from stmt2_monitor_test.t union select v from stmt2_monitor_test.t"}) {
+    STscObj* conn = acquireTscObj(*(int64_t*)taos);
+    ASSERT_NE(conn, nullptr);
+    int64_t before = conn->pAppInfo->summary.numOfQueryReq;
+    releaseTscObj(*(int64_t*)taos);
+#if defined(LINUX) || defined(WINDOWS)
+    ASSERT_EQ(tsem_init(&monitorLogSem, 0, 0), TSDB_CODE_SUCCESS);
+    monitorSemReady_ = true;
+    selectMonitorLogs.store(0);
+    Stub stub;
+    stub.set(sqlReqLog, captureSqlReqLog);
+#endif
+
+    std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> res(taos_query(taos, sql), taos_free_result);
+    ASSERT_NE(res.get(), nullptr);
+    ASSERT_EQ(taos_errno(res.get()), TSDB_CODE_SUCCESS) << taos_errstr(res.get());
+    SRequestObj* request = static_cast<SRequestObj*>(res.get());
+    EXPECT_EQ(request->stmtType, QUERY_NODE_SET_OPERATOR);
+    EXPECT_EQ(request->pTscObj->pAppInfo->summary.numOfQueryReq, before + 1);
+    int64_t ref = request->self;
+    ASSERT_NE(acquireRequest(ref), nullptr);
+    res.reset();
+    bool released = false;
+    for (int i = 0; i < 500; ++i) {
+      int32_t count = 0;
+      int32_t removed = 0;
+      if (taosQueryRefState(clientReqRefPool, ref, &count, &removed) == 2 && count == 1 && removed) {
+        released = true;
+        break;
+      }
+      taosMsleep(10);
+    }
+    EXPECT_TRUE(released);
+    releaseRequest(ref);
+#if defined(LINUX) || defined(WINDOWS)
+    ASSERT_EQ(tsem_timewait(&monitorLogSem, 5000), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(selectMonitorLogs.load(), 1);
+    tsem_destroy(&monitorLogSem);
+    monitorSemReady_ = false;
+#endif
+  }
+
+  {
+    STscObj* validateConn = acquireTscObj(*(int64_t*)taos);
+    ASSERT_NE(validateConn, nullptr);
+    int64_t beforeValidation = validateConn->pAppInfo->summary.numOfQueryReq;
+    int64_t beforeElapsed = validateConn->pAppInfo->summary.queryElapsedTime;
+    releaseTscObj(*(int64_t*)taos);
+#if defined(LINUX) || defined(WINDOWS)
+    ASSERT_EQ(tsem_init(&monitorLogSem, 0, 0), TSDB_CODE_SUCCESS);
+    monitorSemReady_ = true;
+    selectMonitorLogs.store(0);
+    Stub validationStub;
+    validationStub.set(sqlReqLog, captureSqlReqLog);
+#endif
+    std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> validationResult(
+        taosQueryImpl(taos, "select v from stmt2_monitor_test.t union all "
+                            "select v from stmt2_monitor_test.t", true, TD_REQ_FROM_APP), taos_free_result);
+    ASSERT_NE(validationResult.get(), nullptr);
+    EXPECT_EQ(taos_errno(validationResult.get()), TSDB_CODE_SUCCESS);
+    int64_t validationRef = static_cast<SRequestObj*>(validationResult.get())->self;
+    ASSERT_NE(acquireRequest(validationRef), nullptr);
+    validationResult.reset();
+    bool validationReleased = false;
+    for (int i = 0; i < 500; ++i) {
+      int32_t count = 0;
+      int32_t removed = 0;
+      if (taosQueryRefState(clientReqRefPool, validationRef, &count, &removed) == 2 && count == 1 && removed) {
+        validationReleased = true;
+        break;
+      }
+      taosMsleep(10);
+    }
+    releaseRequest(validationRef);
+    ASSERT_TRUE(validationReleased);
+    validateConn = acquireTscObj(*(int64_t*)taos);
+    ASSERT_NE(validateConn, nullptr);
+    EXPECT_EQ(validateConn->pAppInfo->summary.numOfQueryReq, beforeValidation);
+    EXPECT_EQ(validateConn->pAppInfo->summary.queryElapsedTime, beforeElapsed);
+    releaseTscObj(*(int64_t*)taos);
+#if defined(LINUX) || defined(WINDOWS)
+    EXPECT_EQ(selectMonitorLogs.load(), 0);
+    tsem_destroy(&monitorLogSem);
+    monitorSemReady_ = false;
+#endif
+  }
+
+#ifdef TD_ENTERPRISE
+  do_query(taos, "drop view if exists stmt2_monitor_test.union_view");
+  do_query(taos, "create view stmt2_monitor_test.union_view as "
+                 "select v from stmt2_monitor_test.t union all select v from stmt2_monitor_test.t");
+  {
+    STscObj* viewConn = acquireTscObj(*(int64_t*)taos);
+    ASSERT_NE(viewConn, nullptr);
+    int64_t beforeView = viewConn->pAppInfo->summary.numOfQueryReq;
+    releaseTscObj(*(int64_t*)taos);
+#if defined(LINUX) || defined(WINDOWS)
+    ASSERT_EQ(tsem_init(&monitorLogSem, 0, 0), TSDB_CODE_SUCCESS);
+    monitorSemReady_ = true;
+    selectMonitorLogs.store(0);
+    Stub viewStub;
+    viewStub.set(sqlReqLog, captureSqlReqLog);
+#endif
+    std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> viewResult(
+        taos_query(taos, "select * from stmt2_monitor_test.union_view"), taos_free_result);
+    ASSERT_NE(viewResult.get(), nullptr);
+    ASSERT_EQ(taos_errno(viewResult.get()), TSDB_CODE_SUCCESS) << taos_errstr(viewResult.get());
+    viewResult.reset();
+#if defined(LINUX) || defined(WINDOWS)
+    ASSERT_EQ(tsem_timewait(&monitorLogSem, 5000), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(selectMonitorLogs.load(), 1);
+    tsem_destroy(&monitorLogSem);
+    monitorSemReady_ = false;
+#endif
+    viewConn = acquireTscObj(*(int64_t*)taos);
+    ASSERT_NE(viewConn, nullptr);
+    EXPECT_EQ(viewConn->pAppInfo->summary.numOfQueryReq, beforeView + 1);
+    releaseTscObj(*(int64_t*)taos);
+  }
+#endif
+
+  bool originalUseAdapter = tsUseAdapter;
+  for (bool useAdapter : {false, true}) {
+    TAOS_STMT2_OPTION option = {0};
+    TAOS_STMT2* stmt = stmt_ = taos_stmt2_init(taos, &option);
+    ASSERT_NE(stmt, nullptr);
+    ASSERT_EQ(taos_stmt2_prepare(stmt,
+                                 "select v from stmt2_monitor_test.t where v >= ? union all "
+                                 "select v from stmt2_monitor_test.t where v >= ?", 0), TSDB_CODE_SUCCESS)
+        << taos_stmt2_error(stmt);
+    int32_t value = 0;
+    int32_t length = sizeof(value);
+    TAOS_STMT2_BIND params[2] = {{TSDB_DATA_TYPE_INT, &value, &length, NULL, 1},
+                                 {TSDB_DATA_TYPE_INT, &value, &length, NULL, 1}};
+    TAOS_STMT2_BIND* binds[2] = {&params[0], &params[1]};
+    TAOS_STMT2_BINDV bindv = {1, NULL, NULL, binds};
+    ASSERT_EQ(taos_stmt2_bind_param(stmt, &bindv, -1), TSDB_CODE_SUCCESS);
+
+    STscObj* conn = acquireTscObj(*(int64_t*)taos);
+    ASSERT_NE(conn, nullptr);
+    int64_t before = conn->pAppInfo->summary.numOfQueryReq;
+    releaseTscObj(*(int64_t*)taos);
+#if defined(LINUX) || defined(WINDOWS)
+    ASSERT_EQ(tsem_init(&monitorLogSem, 0, 0), TSDB_CODE_SUCCESS);
+    monitorSemReady_ = true;
+    selectMonitorLogs.store(0);
+    Stub stub;
+    stub.set(sqlReqLog, captureSqlReqLog);
+#endif
+
+    ASSERT_EQ(taos_stmt2_exec(stmt, NULL), TSDB_CODE_SUCCESS);
+    tsUseAdapter = useAdapter;
+    TAOS_RES* res = taos_stmt2_result(stmt);
+    tsUseAdapter = originalUseAdapter;
+    ASSERT_NE(res, nullptr);
+    EXPECT_EQ(static_cast<SRequestObj*>(res)->stmtType, QUERY_NODE_SET_OPERATOR);
+    EXPECT_EQ(static_cast<SRequestObj*>(res)->pTscObj->pAppInfo->summary.numOfQueryReq, before + 1);
+    if (useAdapter) {
+      taos_free_result(res);
+    }
+    int closeCode = taos_stmt2_close(stmt);
+    stmt_ = nullptr;
+    ASSERT_EQ(closeCode, TSDB_CODE_SUCCESS);
+#if defined(LINUX) || defined(WINDOWS)
+    ASSERT_EQ(tsem_timewait(&monitorLogSem, 5000), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(selectMonitorLogs.load(), 1);
+    tsem_destroy(&monitorLogSem);
+    monitorSemReady_ = false;
+#endif
+  }
+}
+
+STMT2_MONITOR_HOOK_TEST(union_retry_counts_once) {
+#if defined(LINUX) || defined(WINDOWS)
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos, "create database if not exists stmt2_monitor_test");
+  do_query(taos, "create table if not exists stmt2_monitor_test.t (ts timestamp, v int)");
+  monitorChanged_ = true;
+  ASSERT_TRUE(enableTestMonitor(taos, &monitorEnabled_));
+  ASSERT_EQ(tsem_init(&monitorLogSem, 0, 0), TSDB_CODE_SUCCESS);
+  monitorSemReady_ = true;
+  selectMonitorLogs.store(0);
+  Stub logStub;
+  logStub.set(sqlReqLog, captureSqlReqLog);
+  STscObj* conn = acquireTscObj(*(int64_t*)taos);
+  ASSERT_NE(conn, nullptr);
+  int64_t before = atomic_load_64((int64_t*)&conn->pAppInfo->summary.numOfQueryReq);
+  releaseTscObj(*(int64_t*)taos);
+  Stub retryStub;
+  unionRetryStub = &retryStub;
+  unionRetryInjections.store(0);
+  retryStub.set(schedulerExecCb, retryFirstUnionExecution);
+  startAsyncDeadline();
+  std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> result(
+      taos_query(taos, "select v from stmt2_monitor_test.t union all select v from stmt2_monitor_test.t"),
+      taos_free_result);
+  ASSERT_NE(result.get(), nullptr);
+  ASSERT_EQ(taos_errno(result.get()), TSDB_CODE_SUCCESS) << taos_errstr(result.get());
+  EXPECT_EQ(unionRetryInjections.load(), 1);
+  SRequestObj* request = static_cast<SRequestObj*>(result.get());
+  EXPECT_GT(request->retry, 1);
+  EXPECT_EQ(atomic_load_64((int64_t*)&request->pTscObj->pAppInfo->summary.numOfQueryReq), before + 1);
+  result.reset();
+  ASSERT_EQ(tsem_timewait(&monitorLogSem, 5000), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(selectMonitorLogs.load(), 1);
+  unionRetryStub = nullptr;
+#endif
+}
+
+STMT2_MONITOR_TEST(union_stmt_execution_start) {
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos, "create database if not exists stmt2_monitor_test");
+  do_query(taos, "create table if not exists stmt2_monitor_test.t (ts timestamp, v int)");
+
+  {
+    std::unique_ptr<TAOS_STMT, decltype(&taos_stmt_close)> stmt(taos_stmt_init(taos), taos_stmt_close);
+    ASSERT_NE(stmt.get(), nullptr);
+    ASSERT_EQ(taos_stmt_prepare(stmt.get(), "select v from stmt2_monitor_test.t where v >= ? union all "
+                                           "select v from stmt2_monitor_test.t", 0), TSDB_CODE_SUCCESS);
+    int32_t value = 0;
+    int32_t length = sizeof(value);
+    TAOS_MULTI_BIND bind = {};
+    bind.buffer_type = TSDB_DATA_TYPE_INT;
+    bind.buffer = &value;
+    bind.buffer_length = sizeof(value);
+    bind.length = &length;
+    bind.num = 1;
+    ASSERT_EQ(taos_stmt_bind_param(stmt.get(), &bind), TSDB_CODE_SUCCESS);
+    int64_t preparedStart = static_cast<STscStmt*>(stmt.get())->exec.pRequest->metric.start;
+    taosMsleep(20);
+    int64_t execStart = taosGetTimestampUs();
+    ASSERT_EQ(taos_stmt_execute(stmt.get()), TSDB_CODE_SUCCESS);
+    TAOS_RES* result = taos_stmt_use_result(stmt.get());
+    ASSERT_NE(result, nullptr);
+    int64_t actualStart = static_cast<SRequestObj*>(result)->metric.start;
+    int64_t actualEnd = static_cast<SRequestObj*>(result)->metric.end;
+    EXPECT_LT(preparedStart, execStart);
+    EXPECT_GE(actualStart, execStart);
+    EXPECT_GE(actualEnd, actualStart);
+    taosMsleep(30);
+    EXPECT_EQ(static_cast<SRequestObj*>(result)->metric.end, actualEnd);
+    STscObj* conn = acquireTscObj(*(int64_t*)taos);
+    ASSERT_NE(conn, nullptr);
+    int64_t beforeElapsed = conn->pAppInfo->summary.queryElapsedTime;
+    releaseTscObj(*(int64_t*)taos);
+    int64_t requestRef = static_cast<SRequestObj*>(result)->self;
+    ASSERT_NE(acquireRequest(requestRef), nullptr);
+    stmt.reset();
+    bool released = false;
+    for (int attempt = 0; attempt < 500; ++attempt) {
+      int32_t count = 0;
+      int32_t removed = 0;
+      if (taosQueryRefState(clientReqRefPool, requestRef, &count, &removed) == 2 && count == 1 && removed) {
+        released = true;
+        break;
+      }
+      taosMsleep(10);
+    }
+    releaseRequest(requestRef);
+    ASSERT_TRUE(released);
+    conn = acquireTscObj(*(int64_t*)taos);
+    ASSERT_NE(conn, nullptr);
+    EXPECT_EQ(conn->pAppInfo->summary.queryElapsedTime - beforeElapsed, actualEnd - actualStart);
+    releaseTscObj(*(int64_t*)taos);
+  }
+
+  {
+    TAOS_STMT2_OPTION option = {};
+    std::unique_ptr<TAOS_STMT2, decltype(&taos_stmt2_close)> stmt(taos_stmt2_init(taos, &option), taos_stmt2_close);
+    ASSERT_NE(stmt.get(), nullptr);
+    ASSERT_EQ(taos_stmt2_prepare(stmt.get(), "select v from stmt2_monitor_test.t union all "
+                                            "select v from stmt2_monitor_test.t", 0), TSDB_CODE_SUCCESS);
+    int64_t preparedStart = static_cast<STscStmt2*>(stmt.get())->exec.pRequest->metric.start;
+    taosMsleep(20);
+    int64_t execStart = taosGetTimestampUs();
+    ASSERT_EQ(taos_stmt2_exec(stmt.get(), nullptr), TSDB_CODE_SUCCESS);
+    TAOS_RES* result = taos_stmt2_result(stmt.get());
+    ASSERT_NE(result, nullptr);
+    int64_t actualStart = static_cast<SRequestObj*>(result)->metric.start;
+    int64_t actualEnd = static_cast<SRequestObj*>(result)->metric.end;
+    EXPECT_LT(preparedStart, execStart);
+    EXPECT_GE(actualStart, execStart);
+    EXPECT_GE(actualEnd, actualStart);
+    taosMsleep(30);
+    EXPECT_EQ(static_cast<SRequestObj*>(result)->metric.end, actualEnd);
+    STscObj* conn = acquireTscObj(*(int64_t*)taos);
+    ASSERT_NE(conn, nullptr);
+    int64_t beforeElapsed = conn->pAppInfo->summary.queryElapsedTime;
+    releaseTscObj(*(int64_t*)taos);
+    int64_t requestRef = static_cast<SRequestObj*>(result)->self;
+    ASSERT_NE(acquireRequest(requestRef), nullptr);
+    stmt.reset();
+    bool released = false;
+    for (int attempt = 0; attempt < 500; ++attempt) {
+      int32_t count = 0;
+      int32_t removed = 0;
+      if (taosQueryRefState(clientReqRefPool, requestRef, &count, &removed) == 2 && count == 1 && removed) {
+        released = true;
+        break;
+      }
+      taosMsleep(10);
+    }
+    releaseRequest(requestRef);
+    ASSERT_TRUE(released);
+    conn = acquireTscObj(*(int64_t*)taos);
+    ASSERT_NE(conn, nullptr);
+    EXPECT_EQ(conn->pAppInfo->summary.queryElapsedTime - beforeElapsed, actualEnd - actualStart);
+    releaseTscObj(*(int64_t*)taos);
+  }
+
+  for (bool invalid : {false, true}) {
+    TAOS_STMT2_OPTION option = {};
+    std::unique_ptr<TAOS_STMT2, decltype(&taos_stmt2_close)> stmt(taos_stmt2_init(taos, &option), taos_stmt2_close);
+    ASSERT_NE(stmt.get(), nullptr);
+    ASSERT_EQ(taos_stmt2_prepare(stmt.get(), invalid ? "select 1 union all select 2, 3" :
+                                                                    "select 1 union all select 2", 0), TSDB_CODE_SUCCESS);
+    taosMsleep(20);
+    int64_t execStart = taosGetTimestampUs();
+    int code = taos_stmt2_exec(stmt.get(), nullptr);
+    if (invalid) {
+      ASSERT_NE(code, TSDB_CODE_SUCCESS);
+    } else {
+      ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+    }
+    SRequestObj* result = static_cast<STscStmt2*>(stmt.get())->exec.pRequest;
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->stmtType, QUERY_NODE_SET_OPERATOR);
+    EXPECT_GE(static_cast<SRequestObj*>(result)->metric.start, execStart);
+    EXPECT_GE(static_cast<SRequestObj*>(result)->metric.end, execStart);
+    int64_t expectedElapsed = static_cast<SRequestObj*>(result)->metric.end -
+                              static_cast<SRequestObj*>(result)->metric.start;
+    STscObj* conn = acquireTscObj(*(int64_t*)taos);
+    ASSERT_NE(conn, nullptr);
+    int64_t beforeElapsed = conn->pAppInfo->summary.queryElapsedTime;
+    releaseTscObj(*(int64_t*)taos);
+    int64_t requestRef = static_cast<SRequestObj*>(result)->self;
+    ASSERT_NE(acquireRequest(requestRef), nullptr);
+    taosMsleep(30);
+    stmt.reset();
+    bool released = false;
+    for (int attempt = 0; attempt < 500; ++attempt) {
+      int32_t count = 0;
+      int32_t removed = 0;
+      if (taosQueryRefState(clientReqRefPool, requestRef, &count, &removed) == 2 && count == 1 && removed) {
+        released = true;
+        break;
+      }
+      taosMsleep(10);
+    }
+    releaseRequest(requestRef);
+    ASSERT_TRUE(released);
+    conn = acquireTscObj(*(int64_t*)taos);
+    ASSERT_NE(conn, nullptr);
+    EXPECT_EQ(conn->pAppInfo->summary.queryElapsedTime - beforeElapsed, expectedElapsed);
+    releaseTscObj(*(int64_t*)taos);
+  }
+}
+
+STMT2_MONITOR_HOOK_TEST(stmt2_fetch_wait_excludes_application_idle) {
+#if !defined(LINUX) && !defined(WINDOWS)
+  GTEST_SKIP() << "client fetch hook is unsupported on this platform";
+#else
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos, "create database if not exists stmt2_monitor_test");
+  do_query(taos, "create table if not exists stmt2_monitor_test.t (ts timestamp, v int)");
+  TAOS_STMT2_OPTION option = {};
+  TAOS_STMT2* stmt = stmt_ = taos_stmt2_init(taos, &option);
+  ASSERT_NE(stmt, nullptr);
+  ASSERT_EQ(taos_stmt2_prepare(stmt, "select v from stmt2_monitor_test.t", 0), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taos_stmt2_exec(stmt, nullptr), TSDB_CODE_SUCCESS);
+  TAOS_RES* result = taos_stmt2_result(stmt);
+  ASSERT_NE(result, nullptr);
+  SRequestObj* request = static_cast<SRequestObj*>(result);
+  ASSERT_NE(request->metric.end, 0);
+  int64_t initialElapsed = request->metric.end - request->metric.start;
+  STscObj* conn = acquireTscObj(*(int64_t*)taos);
+  ASSERT_NE(conn, nullptr);
+  int64_t beforeElapsed = conn->pAppInfo->summary.queryElapsedTime;
+  releaseTscObj(*(int64_t*)taos);
+
+  taosMsleep(40);
+  measuredFetchUs.store(0);
+  measuredFetchCalls.store(0);
+  int64_t fetchWindowStartNs = 0;
+  int64_t fetchWindowEndNs = 0;
+  QueryMonitorResult fetch = {};
+  fetch.code = TSDB_CODE_APP_ERROR;
+  ASSERT_EQ(tsem_init(&fetch.sem, 0, 0), TSDB_CODE_SUCCESS);
+  {
+    Stmt2AsyncDeadline deadline;
+    Stub stub;
+    stub.set(taosAsyncFetchImpl, delayedFetchResult);
+    fetchWindowStartNs = taosGetMonoTimestampNs();
+    taos_fetch_rows_a(result, queryMonitorCallback, &fetch);
+    // Do not unwind the hook or callback storage while queued work can use it.
+    // The parent process reports this exit as a test failure and stays alive.
+    if (tsem_timewait(&fetch.sem, 5000) != TSDB_CODE_SUCCESS) std::_Exit(125);
+    fetchWindowEndNs = taosGetMonoTimestampNs();
+  }
+  tsem_destroy(&fetch.sem);
+  ASSERT_EQ(measuredFetchCalls.load(), 1);
+  ASSERT_EQ(fetch.code, TSDB_CODE_SUCCESS);
+  ASSERT_GT(measuredFetchUs.load(), 0);
+  int64_t fetchWait = atomic_load_64(&request->metric.fetchWaitUs);
+  EXPECT_GE(fetchWait, measuredFetchUs.load());
+  EXPECT_LE(fetchWait, (fetchWindowEndNs - fetchWindowStartNs) / 1000 + 1);
+  taosMsleep(40);
+  EXPECT_EQ(atomic_load_64(&request->metric.fetchWaitUs), fetchWait);
+
+  int64_t requestRef = request->self;
+  ASSERT_NE(acquireRequest(requestRef), nullptr);
+  ASSERT_EQ(taos_stmt2_close(stmt), TSDB_CODE_SUCCESS);
+  stmt_ = nullptr;
+  bool released = false;
+  for (int attempt = 0; attempt < 500; ++attempt) {
+    int32_t count = 0;
+    int32_t removed = 0;
+    if (taosQueryRefState(clientReqRefPool, requestRef, &count, &removed) == 2 && count == 1 && removed) {
+      released = true;
+      break;
+    }
+    taosMsleep(10);
+  }
+  releaseRequest(requestRef);
+  ASSERT_TRUE(released);
+  conn = acquireTscObj(*(int64_t*)taos);
+  ASSERT_NE(conn, nullptr);
+  EXPECT_EQ(conn->pAppInfo->summary.queryElapsedTime - beforeElapsed, initialElapsed + fetchWait);
+  releaseTscObj(*(int64_t*)taos);
+#endif
+}
+
+#ifdef TD_ENTERPRISE
+STMT2_MONITOR_HOOK_TEST(txn_rejected_select_is_classified_in_both_modes) {
+#if !defined(LINUX) && !defined(WINDOWS)
+  GTEST_SKIP() << "client monitor hook is unsupported on this platform";
+#else
+  TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
+  do_query(taos, "create database if not exists stmt2_monitor_test");
+  do_query(taos, "create table if not exists stmt2_monitor_test.t (ts timestamp, v int)");
+  monitorChanged_ = true;
+  ASSERT_TRUE(enableTestMonitor(taos, &monitorEnabled_));
+  selectMonitorLogs.store(0);
+  ASSERT_EQ(tsem_init(&monitorLogSem, 0, 0), TSDB_CODE_SUCCESS);
+  monitorSemReady_ = true;
+  Stub logStub;
+  logStub.set(sqlReqLog, captureSqlReqLog);
+
+  for (bool useAdapter : {false, true}) {
+    tsUseAdapter = useAdapter;
+    for (bool async : {false, true}) {
+      if (async) {
+        ASSERT_EQ(tsem_init(&callback_.sem, 0, 0), TSDB_CODE_SUCCESS);
+        callbackSemReady_ = true;
+      }
+      TAOS_STMT2_OPTION option = {};
+      if (async) {
+        option.asyncExecFn = queryMonitorCallback;
+        option.userdata = &callback_;
+      }
+      TAOS_STMT2* stmt = stmt_ = taos_stmt2_init(taos, &option);
+      ASSERT_NE(stmt, nullptr);
+      ASSERT_EQ(taos_stmt2_prepare(stmt, "select v from stmt2_monitor_test.t where v > ? union all "
+                                         "select v from stmt2_monitor_test.t", 0), TSDB_CODE_SUCCESS);
+      int32_t value = 0;
+      int32_t length = sizeof(value);
+      TAOS_STMT2_BIND bind = {TSDB_DATA_TYPE_INT, &value, &length, NULL, 1};
+      TAOS_STMT2_BIND* cols = &bind;
+      TAOS_STMT2_BINDV bindv = {1, NULL, NULL, &cols};
+      ASSERT_EQ(taos_stmt2_bind_param(stmt, &bindv, -1), TSDB_CODE_SUCCESS);
+
+      Stub txnStub;
+      txnStub.set(tscTxnClaimStmtSlot, rejectMonitorTxnSlot);
+      startAsyncDeadline();
+      int code = taos_stmt2_exec(stmt, nullptr);
+      if (async) {
+        if (tsem_timewait(&callback_.sem, 5000) != TSDB_CODE_SUCCESS) std::_Exit(125);
+        EXPECT_EQ(callback_.code, TSDB_CODE_TXN_CONCURRENT_STMT);
+        EXPECT_EQ(callback_.stmtType, QUERY_NODE_SET_OPERATOR);
+      } else {
+        EXPECT_EQ(code, TSDB_CODE_TXN_CONCURRENT_STMT);
+        SRequestObj* result = static_cast<STscStmt2*>(stmt)->exec.pRequest;
+        ASSERT_NE(result, nullptr);
+        EXPECT_EQ(result->stmtType, QUERY_NODE_SET_OPERATOR);
+      }
+      EXPECT_EQ(taos_stmt2_close(stmt), TSDB_CODE_SUCCESS);
+      stmt_ = nullptr;
+      ASSERT_EQ(tsem_timewait(&monitorLogSem, 5000), TSDB_CODE_SUCCESS);
+      int32_t eventIndex = (useAdapter ? 2 : 0) + (async ? 1 : 0);
+      ASSERT_EQ(selectMonitorLogs.load(), eventIndex + 1);
+      EXPECT_EQ(selectMonitorCodes[eventIndex].load(), TSDB_CODE_TXN_CONCURRENT_STMT);
+      if (async) {
+        tsem_destroy(&callback_.sem);
+        callbackSemReady_ = false;
+      }
+      asyncDeadline_.reset();
+    }
+  }
+#endif
+}
+#endif
 
 TEST(stmt2Case, query) {
   TAOS* taos = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
@@ -5609,9 +11406,13 @@ TEST(stmt2Case, query_refresh_error_matches_retained_result) {
 
   STscStmt2 stmt = {};
   stmt.sql.type = STMT_TYPE_QUERY;
+  stmt.queryBound = true;
   stmt.sql.status = STMT_BIND;
   stmt.sql.siInfo.tableColsReady = true;
   SQuery query = {};
+  SSelectStmt select = {};
+  setNodeType(&select, QUERY_NODE_SELECT_STMT);
+  query.pRoot = reinterpret_cast<SNode*>(&select);
   stmt.sql.pQuery = &query;
   ASSERT_EQ(taosThreadMutexInit(&stmt.asyncBindParam.mutex, nullptr), 0);
   STscObj connection = {};

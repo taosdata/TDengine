@@ -17,6 +17,8 @@ Anode 采用类动态加载模式，启动时扫描特定目录内满足约定�
 
 以下说明如何将分析算法添加到 Anode 并通过 SQL 调用。
 
+如果算法来自用户已有代码、不希望改动其结构，也可以参考 [使用 AI 部署用户算法](./04-ai.md)，由 AI 工具生成 Adapter 并完成部署。
+
 ## 环境准备
 
 建议先从 GitHub 克隆 [TDengine 社区版](https://github.com/taosdata/tdengine) 源代码。克隆后，TDgpt 源码位于 `./tools/tdgpt`。可使用 [PyCharm 社区版](https://www.jetbrains.com/pycharm/download) 打开该目录进行开发。

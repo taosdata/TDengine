@@ -161,6 +161,16 @@ ABS(expr)
 
 **使用说明**：只能与普通列，选择（Selection）、投影（Projection）函数一起使用，不能与聚合（Aggregation）函数一起使用。
 
+**示例**
+
+```sql
+taos> SELECT ABS(-3.14), ABS(3.14), ABS(0);
+     abs(-3.14)      |      abs(3.14)      |       abs(0)        |
+==================================================================
+ 3.140000000000000   |  3.140000000000000  |  0.000000000000000  |
+Query OK, 1 row(s) in set
+```
+
 ### ACOS
 
 ```sql
@@ -180,6 +190,16 @@ ACOS(expr)
 **适用于**：表和超级表。
 
 **使用说明**：只能与普通列，选择（Selection）、投影（Projection）函数一起使用，不能与聚合（Aggregation）函数一起使用。
+
+**示例**
+
+```sql
+taos> SELECT ACOS(1), ACOS(0), ACOS(-1);
+       acos(1)        |       acos(0)        |       acos(-1)       |
+======================================================================
+ 0.000000000000000    |  1.570796326794897   |  3.141592653589793   |
+Query OK, 1 row(s) in set
+```
 
 ### ASIN
 
@@ -201,6 +221,16 @@ ASIN(expr)
 
 **使用说明**：只能与普通列，选择（Selection）、投影（Projection）函数一起使用，不能与聚合（Aggregation）函数一起使用。
 
+**示例**
+
+```sql
+taos> SELECT ASIN(0), ASIN(1), ASIN(-1);
+       asin(0)        |       asin(1)        |       asin(-1)       |
+======================================================================
+ 0.000000000000000    |  1.570796326794897   | -1.570796326794897   |
+Query OK, 1 row(s) in set
+```
+
 ### ATAN
 
 ```sql
@@ -220,6 +250,16 @@ ATAN(expr)
 **适用于**：表和超级表。
 
 **使用说明**：只能与普通列，选择（Selection）、投影（Projection）函数一起使用，不能与聚合（Aggregation）函数一起使用。
+
+**示例**
+
+```sql
+taos> SELECT ATAN(0), ATAN(1), ATAN(-1);
+       atan(0)        |       atan(1)        |       atan(-1)       |
+======================================================================
+ 0.000000000000000    |  0.785398163397448   | -0.785398163397448   |
+Query OK, 1 row(s) in set
+```
 
 ### BIT_COUNT
 
@@ -334,6 +374,16 @@ CEIL(expr)
 
 **使用说明**：只能与普通列，选择（Selection）、投影（Projection）函数一起使用，不能与聚合（Aggregation）函数一起使用。
 
+**示例**
+
+```sql
+taos> SELECT CEIL(3.1), CEIL(3.9), CEIL(-3.1);
+      ceil(3.1)       |      ceil(3.9)       |     ceil(-3.1)      |
+======================================================================
+ 4.000000000000000    |  4.000000000000000   | -3.000000000000000  |
+Query OK, 1 row(s) in set
+```
+
 ### CORR
 
 ```sql
@@ -364,6 +414,16 @@ CORR(expr1, expr2)
 **示例**
 
 ```sql
+-- 准备测试数据
+taos> CREATE TABLE test_corr (ts TIMESTAMP, k INT, j INT);
+Query OK, 0 row(s) affected
+
+taos> INSERT INTO test_corr VALUES
+      ('2024-01-01 00:00:00', 1, 2) ('2024-01-01 00:00:01', 2, 3)
+      ('2024-01-01 00:00:02', 3, 5) ('2024-01-01 00:00:03', 4, 7)
+      ('2024-01-01 00:00:04', 5, 8);
+Query OK, 5 row(s) affected
+
 taos> SELECT
         k,
         j
@@ -404,6 +464,16 @@ COS(expr)
 **适用于**：表和超级表。
 
 **使用说明**：只能与普通列，选择（Selection）、投影（Projection）函数一起使用，不能与聚合（Aggregation）函数一起使用。
+
+**示例**
+
+```sql
+taos> SELECT COS(0), COS(PI()/2), COS(PI());
+        cos(0)         |      cos(pi()/2)     |       cos(pi)        |
+======================================================================
+ 1.000000000000000    |  0.000000000000000   | -1.000000000000000   |
+Query OK, 1 row(s) in set
+```
 
 ### DEGREES
 
@@ -518,6 +588,22 @@ GREATEST(expr1, expr2[, expr]...)
 - `compareAsStrInGreatest`（客户端配置）：为 `1` 表示同时存在字符串类型和数值类型时统一转为字符串比较，为 `0` 表示统一转为数值类型比较。默认为 `1`。
 - `ignoreNullInGreatest`（客户端配置，自 `v3.4.2.0` 起支持）：为 `0`（默认）时任一参数为 NULL 则结果为 NULL；为 `1` 时跳过 NULL 参数，仅在非 NULL 值之间进行比较，若所有参数均为 NULL 仍返回 NULL。该项与 `compareAsStrInGreatest` 正交，仅影响 NULL 参数的处理，非 NULL 值之间的比较规则不变。
 
+**示例**
+
+```sql
+taos> SELECT GREATEST(1, 5, 3), GREATEST('banana', 'apple', 'cherry');
+ greatest(1,5,3) | greatest('banana','apple','cherry') |
+========================================================
+               5 | cherry                              |
+Query OK, 1 row(s) in set
+
+taos> SELECT GREATEST(1, NULL, 3);
+ greatest(1,null,3) |
+=====================
+ NULL               |
+Query OK, 1 row(s) in set
+```
+
 ### LEAST
 
 ```sql
@@ -527,6 +613,16 @@ LEAST(expr1, expr2[, expr]...)
 **函数分类**：标量函数。
 
 **功能说明**：获得输入的所有参数中的最小值。其余部分说明同 [GREATEST](#greatest) 函数。
+
+**示例**
+
+```sql
+taos> SELECT LEAST(1, 5, 3), LEAST('banana', 'apple', 'cherry');
+  least(1,5,3)  | least('banana','apple','cherry') |
+================================================================
+              1 | apple                            |
+Query OK, 1 row(s) in set
+```
 
 ### LN
 
@@ -1111,6 +1207,41 @@ taos> select strcmp('abc', 'abe');
                    -1 |
 ```
 
+### BIT_LENGTH
+
+```sql
+BIT_LENGTH(expr)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：以位计数的字符串长度，取值为字节长度的 8 倍。
+
+**返回结果类型**：`BIGINT`。
+
+**适用数据类型**：VARCHAR、NCHAR、VARBINARY、BLOB、MEDIUMBLOB。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `BIT_LENGTH()` 返回字节长度的 8 倍，即 `BIT_LENGTH(expr) = LENGTH(expr) * 8`。
+- 对 VARCHAR 按存储字节数计算，字节数取决于连接字符集；对 NCHAR 按内部 UCS-4 编码计算，每个字符固定 4 字节（32 位）；对 VARBINARY、BLOB、MEDIUMBLOB 按原始字节数计算，不做字符集解码。
+- `expr` 为 NULL 时返回 NULL，空串返回 0。
+- 如果已存在名为 `BIT_LENGTH` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT BIT_LENGTH('Hello world');
+ bit_length('Hello world') |
+============================
+                        88 |
+Query OK, 1 row(s) in set
+```
+
 ### CHAR_LENGTH
 
 ```sql
@@ -1119,11 +1250,11 @@ CHAR_LENGTH(expr)
 
 **函数分类**：标量函数。
 
-**功能说明**：以字符计数的字符串长度。
+**功能说明**：以字符计数的字符串长度；对二进制类型返回字节数。
 
 **返回结果类型**：`BIGINT`。
 
-**适用数据类型**：VARCHAR、NCHAR。
+**适用数据类型**：VARCHAR、NCHAR、VARBINARY、BLOB、MEDIUMBLOB。
 
 **嵌套子查询支持**：适用于内层查询和外层查询。
 
@@ -1135,7 +1266,9 @@ CHAR_LENGTH(expr)
 
 **使用说明**
 
-- `CHAR_LENGTH()` 返回字符数，`LENGTH()` 返回字节数。例如，对于 VARCHAR 字符串 `'你好'`，`CHAR_LENGTH()` 返回 2；`LENGTH()` 在 UTF-8 编码下返回 6，在 GBK 编码下返回 4。
+- `CHAR_LENGTH()` 对 VARCHAR、NCHAR 返回字符数，`LENGTH()` 返回字节数。例如，对于 VARCHAR 字符串 `'你好'`，`CHAR_LENGTH()` 返回 2；`LENGTH()` 在 UTF-8 编码下返回 6，在 GBK 编码下返回 4。
+- 对 VARBINARY、BLOB、MEDIUMBLOB，`CHAR_LENGTH()` 按一个字节计一个字符的二进制字符串语义返回字节数，与 `OCTET_LENGTH()` 结果相同，不做字符集解码。
+- `CHARACTER_LENGTH()` 是 `CHAR_LENGTH()` 的完全同义词，二者的参数约束和结果完全一致。
 - 如果 `expr` 为 NULL，返回 NULL。
 
 **示例**
@@ -1151,6 +1284,53 @@ taos> SELECT CHAR_LENGTH('你好 世界');
       char_length('你好 世界') |
 ===============================
                             5 |
+Query OK, 1 row(s) in set
+
+taos> SELECT CHAR_LENGTH(CAST('ABCD' AS VARBINARY));
+ char_length(cast('ABCD' as varbinary)) |
+==========================================
+                                       4 |
+Query OK, 1 row(s) in set
+```
+
+### CHARACTER_LENGTH
+
+```sql
+CHARACTER_LENGTH(expr)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：以字符计数的字符串长度，是 `CHAR_LENGTH()` 的完全同义词。
+
+**返回结果类型**：`BIGINT`。
+
+**适用数据类型**：VARCHAR、NCHAR、VARBINARY、BLOB、MEDIUMBLOB。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `CHARACTER_LENGTH()` 与 `CHAR_LENGTH()` 的参数约束和结果完全一致。对 VARCHAR、NCHAR 返回字符数。例如，VARCHAR 字符串 `'你好 世界'` 在 UTF-8 编码下返回 5；NCHAR 按内部 UCS-4 编码，每个字符固定 4 字节。
+- 对 VARBINARY、BLOB、MEDIUMBLOB，二者都按一个字节计一个字符的二进制字符串语义返回字节数，与 `OCTET_LENGTH()` 结果相同，不做字符集解码。
+- `expr` 为 NULL 时返回 NULL，空串返回 0。
+- 如果已存在名为 `CHARACTER_LENGTH` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT CHARACTER_LENGTH('你好 世界');
+ character_length('你好 世界') |
+================================
+                              5 |
+Query OK, 1 row(s) in set
+
+taos> SELECT CHARACTER_LENGTH(CAST('ABCD' AS VARBINARY));
+ character_length(cast('ABCD' as varbinary)) |
+==============================================
+                                           4 |
 Query OK, 1 row(s) in set
 ```
 
@@ -1172,6 +1352,16 @@ CONCAT(expr1, expr2 [, expr] ... )
 
 **适用于**：表和超级表。
 
+**示例**
+
+```sql
+taos> SELECT CONCAT('TDengine', ' ', '3.0');
+ concat('TDengine',' ','3.0') |
+===============================
+ TDengine 3.0                 |
+Query OK, 1 row(s) in set
+```
+
 ### CONCAT_WS
 
 ```sql
@@ -1189,6 +1379,16 @@ CONCAT_WS(separator_expr, expr1, expr2 [, expr] ...)
 **嵌套子查询支持**：适用于内层查询和外层查询。
 
 **适用于**：表和超级表。
+
+**示例**
+
+```sql
+taos> SELECT CONCAT_WS('-', '2026', '04', '22');
+ concat_ws('-','2026','04','22') |
+==================================
+ 2026-04-22                      |
+Query OK, 1 row(s) in set
+```
 
 ### FIND_IN_SET
 
@@ -1208,6 +1408,22 @@ FIND_IN_SET(expr1, expr2[, expr3])
 
 **适用于**：表和超级表。
 
+**示例**
+
+```sql
+taos> SELECT FIND_IN_SET('b', 'a,b,c,d');
+ find_in_set('b','a,b,c,d') |
+=============================
+                           2 |
+Query OK, 1 row(s) in set
+
+taos> SELECT FIND_IN_SET('e', 'a,b,c,d');
+ find_in_set('e','a,b,c,d') |
+=============================
+                           0 |
+Query OK, 1 row(s) in set
+```
+
 ### LENGTH
 
 ```sql
@@ -1220,11 +1436,74 @@ LENGTH(expr)
 
 **返回结果类型**：`BIGINT`。
 
-**适用数据类型**：VARCHAR、NCHAR、VARBINARY。
+**适用数据类型**：VARCHAR、NCHAR、VARBINARY、BLOB、MEDIUMBLOB。
 
 **嵌套子查询支持**：适用于内层查询和外层查询。
 
 **适用于**：表和超级表。
+
+**使用说明**
+
+- `OCTET_LENGTH()` 是 `LENGTH()` 的同义词，参数约束与返回值完全一致，见 [OCTET_LENGTH](#octet_length)。
+- 对 VARCHAR 返回存储字节数，字节数取决于连接字符集；对 NCHAR 返回内部 UCS-4 编码的字节数，等于字符数乘以 4；对 VARBINARY、BLOB、MEDIUMBLOB 返回原始字节数。
+- `expr` 为 NULL 时返回 NULL，空串返回 0。
+
+**示例**
+
+```sql
+taos> SELECT LENGTH('Hello');
+ length('Hello') |
+==================
+               5 |
+Query OK, 1 row(s) in set
+
+taos> SELECT LENGTH('你好');
+ length('你好') |
+=================
+              6 |
+Query OK, 1 row(s) in set
+```
+
+### OCTET_LENGTH
+
+```sql
+OCTET_LENGTH(expr)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：以字节计数的字符串长度，是 `LENGTH()` 的同义词。
+
+**返回结果类型**：`BIGINT`。
+
+**适用数据类型**：VARCHAR、NCHAR、VARBINARY、BLOB、MEDIUMBLOB。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `OCTET_LENGTH()` 与 `LENGTH()` 的参数约束和返回值完全一致，对所有支持的类型均返回字节数。
+- 对 VARCHAR 返回存储字节数，字符集不同则同一文本的字节数不同；对 NCHAR 返回内部 UCS-4 编码的字节数，每个字符固定 4 字节，与连接字符集无关；对 VARBINARY、BLOB、MEDIUMBLOB 返回原始字节数，不做字符集解码。
+- `expr` 为 NULL 时返回 NULL，空串返回 0。
+- 如果已存在名为 `OCTET_LENGTH` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT OCTET_LENGTH('Hello world');
+ octet_length('Hello world') |
+==============================
+                           11 |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCTET_LENGTH('你好 世界');
+ octet_length('你好 世界') |
+============================
+                         13 |
+Query OK, 1 row(s) in set
+```
 
 ### LIKE_IN_SET
 
@@ -1244,6 +1523,22 @@ LIKE_IN_SET(expr1, expr2[, expr3])
 
 **适用于**：表和超级表。
 
+**示例**
+
+```sql
+taos> SELECT LIKE_IN_SET('abc', 'ab%,xyz,hello');
+ like_in_set('abc','ab%,xyz,hello') |
+=====================================
+                                  1 |
+Query OK, 1 row(s) in set
+
+taos> SELECT LIKE_IN_SET('world', 'ab%,xyz,hello');
+ like_in_set('world','ab%,xyz,hello') |
+=======================================
+                                    0 |
+Query OK, 1 row(s) in set
+```
+
 ### LOWER
 
 ```sql
@@ -1262,6 +1557,16 @@ LOWER(expr)
 
 **适用于**：表和超级表。
 
+**示例**
+
+```sql
+taos> SELECT LOWER('TDengine');
+ lower('TDengine') |
+====================
+ tdengine          |
+Query OK, 1 row(s) in set
+```
+
 ### LTRIM
 
 ```sql
@@ -1279,6 +1584,16 @@ LTRIM(expr)
 **嵌套子查询支持**：适用于内层查询和外层查询。
 
 **适用于**：表和超级表。
+
+**示例**
+
+```sql
+taos> SELECT LTRIM('   TDengine');
+ ltrim('   TDengine') |
+=======================
+ TDengine             |
+Query OK, 1 row(s) in set
+```
 
 ### POSITION
 
@@ -1397,6 +1712,22 @@ REGEXP_IN_SET(expr1, expr2[, expr3])
 
 **适用于**：表和超级表。
 
+**示例**
+
+```sql
+taos> SELECT REGEXP_IN_SET('abc123', '[0-9]+,[a-z]+,[A-Z]+');
+ regexp_in_set('abc123','[0-9]+,[a-z]+,[A-Z]+') |
+==================================================
+                                               2 |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_IN_SET('XYZ', '[0-9]+,[a-z]+,[A-Z]+');
+ regexp_in_set('XYZ','[0-9]+,[a-z]+,[A-Z]+') |
+===============================================
+                                            3 |
+Query OK, 1 row(s) in set
+```
+
 ### REPEAT
 
 ```sql
@@ -1498,6 +1829,16 @@ RTRIM(expr)
 **嵌套子查询支持**：适用于内层查询和外层查询。
 
 **适用于**：表和超级表。
+
+**示例**
+
+```sql
+taos> SELECT RTRIM('TDengine   ');
+ rtrim('TDengine   ') |
+======================
+ TDengine            |
+Query OK, 1 row(s) in set
+```
 
 ### SUBSTRING/SUBSTR
 
@@ -1696,6 +2037,16 @@ UPPER(expr)
 **嵌套子查询支持**：适用于内层查询和外层查询。
 
 **适用于**：表和超级表。
+
+**示例**
+
+```sql
+taos> SELECT UPPER('tdengine');
+ upper('tdengine') |
+====================
+ TDENGINE          |
+Query OK, 1 row(s) in set
+```
 
 ## 数据安全与编解码
 
@@ -1999,41 +2350,6 @@ sha2('mytext', 224): 576e8f2cf59ebc59dd7659c48916f162ae0cf35937563999d5a7800e
 Query OK, 1 row(s) in set
 ```
 
-#### SM3
-
-```sql
-SM3(expr)
-```
-
-**函数分类**：标量函数。
-
-**功能说明**: 使用国密 SM3 杂凑算法（GB/T 32905-2016）计算 `expr` 的摘要，以 64 个字符的小写十六进制字符串返回 256 位摘要值。
-
-**返回结果类型**: VARCHAR
-
-**适用数据类型**
-
-- `expr`: VARCHAR、NCHAR、VARBINARY
-
-**嵌套子查询支持**：适用于内层查询和外层查询。
-
-**适用于**：表和超级表。
-
-**使用说明**
-
-- 若 `expr` 为 NULL，返回 NULL。
-- `NCHAR` 类型按 UTF-8 编码后计算摘要。
-- 可用于数据比对与完整性校验，例如在源库和 TDengine 中分别计算同一字段的摘要后比较。
-
-**示例**
-
-```sql
-taos> SELECT sm3('abc') \G;
-*************************** 1.row ***************************
-sm3('abc'): 66c7f0f462eeedd9d1f2d46bdc10e4e24167c4875cf2f7a2297da02b8f4ba8e0
-Query OK, 1 row(s) in set
-```
-
 ### 脱敏函数
 
 TDengine 提供两种数据脱敏方式，适用于不同场景：
@@ -2330,6 +2646,22 @@ CAST(expr AS type_name)
 - 将 `VARCHAR` 转换为 `NCHAR(n)` 时，最多保留解码后的前 `n` 个字符。解码满 `n` 个字符之前遇到非法字节会报转换错误。解码满 `n` 个字符后，其余字节会被丢弃。
 - DECIMAL 类型不支持与 JSON、VARBINARY、GEOMETRY 类型的互转。
 
+**示例**
+
+```sql
+taos> SELECT CAST(1726483200000 AS TIMESTAMP);
+       cast(1726483200000 as timestamp)        |
+================================================
+ 2024-09-16 08:00:00.000                       |
+Query OK, 1 row(s) in set
+
+taos> SELECT CAST('3.14' AS DOUBLE);
+ cast('3.14' as double) |
+=========================
+              3.140000  |
+Query OK, 1 row(s) in set
+```
+
 ### TO_CHAR
 
 ```sql
@@ -2398,6 +2730,26 @@ TO_CHAR(ts, format_str_literal [, timezone])
 - IANA 时区参数按目标时间点感知 DST，输出偏移会随夏令时变化。
 - 输入时间戳的精度由所查询表的精度确定，若未指定表，则精度为毫秒。
 
+**示例**
+
+```sql
+taos> SELECT TO_CHAR(CAST(1697182085123 AS TIMESTAMP), 'yyyy-mm-dd hh24:mi:ss', 'UTC');
+ to_char(cast(1697182085123 as timestamp), 'yyyy-mm-dd hh24:mi:ss |
+===================================================================
+ 2023-10-13 07:28:05                                              |
+Query OK, 1 row(s) in set
+
+taos> SELECT TO_CHAR(CAST(1697182085123 AS TIMESTAMP), 'yyyy-MM-DD', 'UTC');
+ to_char(cast(1697182085123 as timestamp), 'yyyy-MM-DD', 'UTC') |
+=================================================================
+ 2023-10-13                                                     |
+Query OK, 1 row(s) in set
+```
+
+:::note
+第一个参数必须是 `TIMESTAMP` 类型。传入整数时间戳时，需先用 `CAST(... AS TIMESTAMP)` 转换，否则会报 `Invalid parameter data type`。未显式指定 `timezone` 时按连接时区输出，示例显式指定 `'UTC'` 以保证结果稳定。
+:::
+
 ### TO_ISO8601
 
 ```sql
@@ -2423,6 +2775,22 @@ TO_ISO8601(expr [, timezone])
 - IANA 时区参数按目标时间点感知 DST，输出偏移会随夏令时变化。
 - 输入时间戳的精度由所查询表的精度确定，若未指定表，则精度为毫秒。
 
+**示例**
+
+```sql
+taos> SELECT TO_ISO8601(1697182085123, '+08:00');
+        to_iso8601(1697182085123, '+08:00')         |
+====================================================
+ 2023-10-13T14:08:05.123+08:00                     |
+Query OK, 1 row(s) in set
+
+taos> SELECT TO_ISO8601(1697182085123, 'UTC');
+           to_iso8601(1697182085123, 'UTC')          |
+====================================================
+ 2023-10-13T06:08:05.123+00:00                     |
+Query OK, 1 row(s) in set
+```
+
 ### TO_JSON
 
 ```sql
@@ -2440,6 +2808,16 @@ TO_JSON(str_literal)
 **嵌套子查询支持**：适用于内层查询和外层查询。
 
 **适用于**：表和超级表。
+
+**示例**
+
+```sql
+taos> SELECT TO_JSON('{"name":"TDengine","version":3}');
+         to_json('{"name":"TDengine","version":3}')          |
+=============================================================
+ {"name":"TDengine","version":3}                            |
+Query OK, 1 row(s) in set
+```
 
 ### TO_TIMESTAMP
 
@@ -2474,6 +2852,22 @@ TO_TIMESTAMP(ts_str_literal, format_str_literal)
 - `to_timestamp` 转换具有一定的容错机制，在格式串和时间戳串不完全对应时，有时也可转换，如 `to_timestamp('200101/2', 'yyyyMM1/dd')`，格式串中多出来的 1 会被丢弃。格式串与时间戳串中多余的空格字符 (空格、tab 等) 也会被自动忽略，如 `to_timestamp('  23 年 - 1 月 - 01 日  ', 'yy 年-MM月-dd日')` 可以被成功转换。虽然 `MM` 等字段需要两个数字对应 (只有一位时前面补 0), 在 `to_timestamp` 时，一个数字也可以成功转换。
 - 输出时间戳的精度与查询表的精度相同，若查询未指定表，则输出精度为毫秒，如 `select to_timestamp('2023-08-1 10:10:10.123456789', 'yyyy-mm-dd hh:mi:ss.ns')` 的输出将会把微秒和纳秒进行截断、如果指定一张纳秒表，那么就不会发生截断，如 `select to_timestamp('2023-08-1 10:10:10.123456789', 'yyyy-mm-dd hh:mi:ss.ns') from db_ns.table_ns limit 1`。
 
+**示例**
+
+```sql
+taos> SELECT TO_TIMESTAMP('2023-10-13 14:08:05', 'yyyy-mm-dd hh24:mi:ss');
+ to_timestamp('2023-10-13 14:08:05', 'yyyy-mm-dd hh24:mi:ss') |
+==============================================================
+ 2023-10-13 14:08:05.000                                      |
+Query OK, 1 row(s) in set
+
+taos> SELECT TO_TIMESTAMP('2023-JANUARY-01', 'YYYY-month-dd');
+ to_timestamp('2023-JANUARY-01', 'YYYY-month-dd') |
+===================================================
+ 2023-01-01 00:00:00.000                          |
+Query OK, 1 row(s) in set
+```
+
 ### TO_UNIXTIMESTAMP
 
 ```sql
@@ -2504,11 +2898,27 @@ return_timestamp: {
 - return_timestamp 指定函数返回值是否为时间戳类型，设置为 1 时返回 TIMESTAMP 类型，设置为 0 时返回 BIGINT 类型。如不指定缺省返回 BIGINT 类型。
 - 未指定时区的输入字符串按当前连接时区解析；若需使用非连接级时区，可以在输入时间字符串中携带时区信息，此时以字符串携带的时区为准。
 
+**示例**
+
+```sql
+taos> SELECT TO_UNIXTIMESTAMP('2023-10-13T06:08:05.123+00:00');
+ to_unixtimestamp('2023-10-13T06:08:05.123+00:00') |
+====================================================
+                                      1697177285123 |
+Query OK, 1 row(s) in set
+
+taos> SELECT TO_UNIXTIMESTAMP('2023-10-13T06:08:05.123+00:00', 1);
+ to_unixtimestamp('2023-10-13T06:08:05.123+00:00', 1) |
+======================================================
+ 2023-10-13 06:08:05.123                              |
+Query OK, 1 row(s) in set
+```
+
 ## 时间和日期函数
 
 时间和日期函数对时间戳类型进行操作，均为 **标量函数**。
 
-所有返回当前时间的函数，如 NOW、TODAY、TIMEZONE、CURDATE、CURTIME、CURRENT_TIMESTAMP 和无参数的 UNIX_TIMESTAMP，在一条 SQL 语句中不论出现多少次都只会被计算一次。
+所有返回当前时间的函数，如 NOW、LOCALTIME、LOCALTIMESTAMP、TODAY、TIMEZONE、CURDATE、CURTIME、CURRENT_TIMESTAMP 和无参数的 UNIX_TIMESTAMP，在一条 SQL 语句中不论出现多少次都只会被计算一次，取同一个语句时刻（翻译时刻）。SYSDATE 是例外：它在执行期逐行读取时钟，同一语句内多次调用可能得到不同的值。
 
 ### CURDATE
 
@@ -2532,7 +2942,7 @@ CURDATE()
 
 **使用说明**
 
-- 在一条 SQL 语句中不论出现多少次，均取语句开始执行时的同一时刻。
+- 在一条 SQL 语句中不论出现多少次，均取语句时刻（翻译时刻）的同一个值。
 - 当前日期按当前连接时区确定，时区设置参见 [TIMEZONE](#timezone)。
 - TDengine 没有独立的日期和时间类型，因此结果以 VARCHAR 文本返回，不能直接当作 TIMESTAMP 使用，但可作为其他函数的日期时间文本参数继续计算。
 
@@ -2558,6 +2968,15 @@ CURRENT_DATE
 
 与 [CURDATE](#curdate) 函数的行为相同，可省略括号，从 `v3.4.3.12` 版本开始支持。
 
+**示例**
+
+```sql
+taos> SELECT CURRENT_DATE();
+ current_date() |
+================
+ 2026-11-16     |
+```
+
 ### CURRENT_TIME
 
 ```sql
@@ -2569,6 +2988,15 @@ CURRENT_TIME
 
 与 [CURTIME](#curtime) 函数的行为相同，可省略括号，从 `v3.4.3.12` 版本开始支持。
 
+**示例**
+
+```sql
+taos> SELECT CURRENT_TIME();
+ current_time() |
+================
+ 18:30:15       |
+```
+
 ### CURRENT_TIMESTAMP
 
 ```sql
@@ -2578,7 +3006,7 @@ CURRENT_TIMESTAMP
 
 **函数分类**：标量函数。
 
-**功能说明**：返回语句开始执行时的当前时间戳，小数秒保留 `fsp` 位。
+**功能说明**：返回语句时刻（翻译时刻）的当前时间戳，小数秒保留 `fsp` 位。
 
 **版本**：`v3.4.3.12`
 
@@ -2597,7 +3025,7 @@ CURRENT_TIMESTAMP
 - 可省略括号，写作 `CURRENT_TIMESTAMP`，等同于 `CURRENT_TIMESTAMP(0)`。
 - 超出 `fsp` 的小数秒部分被截断；例如 `fsp` 为 `0` 时结果精确到秒。这一点与保留完整精度的 [NOW](#now) 不同。
 - 可用的小数位数受数据库时间精度限制，例如毫秒精度的数据库中最多保留 3 位；未指定表时按毫秒精度处理。
-- 在一条 SQL 语句中不论出现多少次，均取语句开始执行时的同一时刻。
+- 在一条 SQL 语句中不论出现多少次，均取语句时刻（翻译时刻）的同一个值。
 - `fsp` 超出范围或不是常量时报错。
 
 **示例**
@@ -2638,7 +3066,7 @@ CURTIME([fsp])
 **使用说明**
 
 - `fsp` 为 `0` 时不输出小数点和小数部分。
-- 在一条 SQL 语句中不论出现多少次，均取语句开始执行时的同一时刻。
+- 在一条 SQL 语句中不论出现多少次，均取语句时刻（翻译时刻）的同一个值。
 - 当前时间按当前连接时区确定。
 - `fsp` 超出范围或不是常量时报错。
 - TDengine 没有独立的日期和时间类型，因此结果以 VARCHAR 文本返回，不能直接当作 TIMESTAMP 使用，但可作为其他函数的日期时间文本参数继续计算。
@@ -2917,6 +3345,16 @@ DAYOFMONTH(date)
 **函数分类**：标量函数。
 
 与 [DAY](#day) 函数的行为相同，从 `v3.4.3.12` 版本开始支持。
+
+**示例**
+
+```sql
+taos> SELECT DAYOFMONTH('2024-02-29');
+ dayofmonth('2024-02-29') |
+==========================
+                       29 |
+Query OK, 1 row(s) in set
+```
 
 ### DAYOFWEEK
 
@@ -3207,6 +3645,71 @@ taos> SELECT hour('839:00:00');
                    838 |
 ```
 
+### LOCALTIME
+
+```sql
+LOCALTIME([fsp])
+LOCALTIME
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：[NOW](#now) 的同义词，返回当前连接时区的当前时间戳，可按 `fsp` 截断小数秒。
+
+**版本**：`v3.5.0.0`
+
+**返回结果类型**：`TIMESTAMP`。
+
+**适用数据类型**
+
+- `fsp`：可选，小数秒位数，必须为 `0`～`6` 的整数常量；缺省时不截断，保留语句精度的全部小数位。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 与 `NOW([fsp])` 行为相同，二者共用同一语句时刻：同一语句内不论出现多少次、与 `NOW` 混用，不带参数时结果完全相同。
+- 可省略括号，写作 `LOCALTIME`。
+- 给定 `fsp` 时只做截断、不四舍五入；结果列的显示精度恒等于语句精度（有 `FROM` 时即数据库精度，无 `FROM` 时按缺省毫秒精度），`fsp` 不抬高列精度，毫秒库中 `LOCALTIME(4)`～`LOCALTIME(6)` 与 `LOCALTIME(3)` 相同。
+- `fsp` 超出 `0`～`6`、不是整数常量或传入多个参数时报错。
+- 返回值的显示跟随当前连接时区变化。
+
+**示例**
+
+(注意：输出结果取决于执行时刻和连接时区，精度为微秒)
+
+```sql
+taos> SELECT LOCALTIME(), LOCALTIME(3), NOW();
+      localtime()       |   localtime(3)    |       now()       |
+==================================================================
+ 2026-11-26 18:12:53.123456 | 2026-11-26 18:12:53.123000 | 2026-11-26 18:12:53.123456 |
+```
+
+### LOCALTIMESTAMP
+
+```sql
+LOCALTIMESTAMP([fsp])
+LOCALTIMESTAMP
+```
+
+**函数分类**：标量函数。
+
+与 [LOCALTIME](#localtime) 函数的行为完全相同，均为 [NOW](#now) 的同义词，可省略括号。
+
+**示例**
+
+(注意：输出结果取决于执行时刻和连接时区，精度为毫秒)
+
+```sql
+taos> SELECT LOCALTIMESTAMP();
+       localtimestamp()      |
+=============================
+ 2026-11-26 18:12:53.123    |
+Query OK, 1 row(s) in set
+```
+
 ### MICROSECOND
 
 ```sql
@@ -3371,14 +3874,22 @@ taos> SELECT monthname('2008-02-03');
 ### NOW
 
 ```sql
+NOW([fsp])
 NOW()
+NOW
 ```
 
 **函数分类**：标量函数。
 
-**功能说明**：返回客户端当前系统时间。
+**功能说明**：返回语句时刻（翻译时刻）的时间戳，可按 `fsp` 截断小数秒。
+
+**版本**：无参写法自早期版本支持；`fsp` 参数自 `v3.5.0.0` 起支持。
 
 **返回结果类型**：`TIMESTAMP`。
+
+**适用数据类型**
+
+- `fsp`：可选，小数秒位数，必须为 `0`～`6` 的整数常量；缺省时不截断，保留语句精度的全部小数位。
 
 **应用字段**：在 WHERE 或 INSERT 语句中使用时只能作用于 TIMESTAMP 类型的字段。
 
@@ -3390,10 +3901,25 @@ NOW()
 
 - 支持时间加减操作，如 NOW() + 1s，支持的时间单位参见[时间单位](../01-datatype.md#时间单位)（仅支持毫秒至周）。
 - 返回的时间戳精度与当前 DATABASE 设置的时间精度一致。
+- 无参写法（`NOW()`、`NOW`）与 `LOCALTIME`、`LOCALTIMESTAMP` 等价，保留语句精度的全部小数位；给定 `fsp` 时把时间值截断到第 `fsp` 位小数，`fsp` 之后的位为 `0`。
+- 结果列的显示精度恒等于语句精度（有 `FROM` 时即数据库精度，无 `FROM` 时按缺省毫秒精度），`fsp` 只做截断、不抬高列精度。因此毫秒库（或无 `FROM` 的查询）中 `NOW(4)`～`NOW(6)` 与 `NOW(3)` 结果相同。
+- `NOW()` 与 `NOW(0)` 在存在小数秒时不相等，后者是前者截断到整秒的结果；截断不四舍五入。
+- `fsp` 超出 `0`～`6`、不是整数常量或传入多个参数时报错。
 - `NOW()` / `NOW` 的显示会跟随当前连接时区变化。
 - 固定偏移字符串的方向容易误解：`SET TIMEZONE '+08:00'` 后，`SELECT NOW()` 显示的是“比 UTC 慢 8 小时”的效果；`SET TIMEZONE '-08:00'` 后，显示的才是“比 UTC 快 8 小时”的效果。
 - 如果你想明确使用北京时间，建议直接设置 `SET TIMEZONE 'Asia/Shanghai'`，不要写 `+08:00`。
 - 如果你想确认连接当前使用的是哪个时区，可以使用 `SELECT TIMEZONE()`；如果想同时看到当前时间和偏移量，可以使用 `SELECT TO_ISO8601(NOW())`。
+
+**示例**
+
+(注意：输出结果取决于执行时刻和连接时区，精度为微秒)
+
+```sql
+taos> SELECT NOW(), NOW(3), NOW(0);
+             now()              |          now(3)          |          now(0)          |
+=========================================================================================
+ 2026-11-26 18:12:53.123456 | 2026-11-26 18:12:53.123000 | 2026-11-26 18:12:53.000000 |
+```
 
 ### QUARTER
 
@@ -3528,6 +4054,51 @@ taos> SELECT str_to_date('2021-11-31', '%Y-%m-%d');
  NULL                                  |
 ```
 
+### SYSDATE
+
+```sql
+SYSDATE([fsp])
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回函数实际执行时刻的时间戳，可按 `fsp` 截断小数秒。与 [NOW](#now) 不同，它在执行期逐行读取时钟，同一语句内多次调用可能得到不同的值。
+
+**版本**：`v3.5.0.0`
+
+**返回结果类型**：`TIMESTAMP`。
+
+**适用数据类型**
+
+- `fsp`：可选，小数秒位数，必须为 `0`～`6` 的整数常量，缺省为 `0`（整秒）。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 不使用语句时刻，而是在执行阶段每次求值时读取当前时间；同一条语句中的多个 `SYSDATE` 调用可能不同，也与同语句中的 `NOW()` 不同。
+- 同一行内出现多次 `SYSDATE` 时各自独立求值，不保证求值顺序，也不保证结果相等或单调。
+- 被标记为易变函数：不参与常量折叠、不参与下推，也不能作为可缓存的确定性表达式。
+- 结果列精度恒等于语句精度（有 `FROM` 时即数据库精度，无 `FROM` 时按缺省毫秒精度），`fsp` 只做截断、不抬高列精度。
+- `SYSDATE` 不是关键字，必须带括号调用；裸写 `SYSDATE` 按标识符（列引用）解析，报列不存在。
+- `fsp` 超出 `0`～`6`、不是整数常量或传入多个参数时报错。
+- 逐行读取时钟的开销与行数线性相关，大结果集建议用 `NOW([fsp])`。
+- 语句时刻在翻译端（常规客户端查询即客户端库所在机器）读取，`SYSDATE` 在执行端（服务端）读取；跨机部署时两者时钟可能不同源，`SYSDATE` 不早于同语句 `NOW()` 的结论仅在两端时钟同源（同机部署或已用 NTP 校准）时成立。
+
+**示例**
+
+(注意：输出结果取决于执行时刻和连接时区)
+
+```sql
+taos> SELECT ts, NOW(6), SYSDATE(6) FROM meters LIMIT 2;
+           ts            |           now(6)           |         sysdate(6)         |
+=====================================================================================
+ 2018-10-03 14:38:05.000 | 2026-11-26 18:12:53.123456 | 2026-11-26 18:12:53.124013 |
+ 2018-10-03 14:38:15.000 | 2026-11-26 18:12:53.123456 | 2026-11-26 18:12:53.124021 |
+```
+
 ### TIMEDIFF
 
 ```sql
@@ -3611,6 +4182,22 @@ TIMETRUNCATE(expr, time_unit [, timezone_or_flag])
 - `1w` 截断按 `firstDayOfWeek` 对齐。`firstDayOfWeek` 的初始化来源与平台差异，参见 [firstDayOfWeek](../../12-operations-and-tooling/03-components/02-taosc.md#firstdayofweek)。
 - `GMT` / `GMT±...` 与有歧义的时区缩写（如 `CST`）会被拒绝。
 
+**示例**
+
+```sql
+taos> SELECT TIMETRUNCATE('2024-01-15 08:30:45', 1h);
+     timetruncate('2024-01-15 08:30:45', 1h)      |
+===================================================
+ 2024-01-15 08:00:00.000                          |
+Query OK, 1 row(s) in set
+
+taos> SELECT TIMETRUNCATE(ts, 1d, 1) FROM power.d001 LIMIT 1;
+     timetruncate(ts, 1d, 1)      |
+===================================
+ 2018-10-03 00:00:00.000          |
+Query OK, 1 row(s) in set
+```
+
 ### TIMEZONE
 
 ```sql
@@ -3625,7 +4212,21 @@ TIMEZONE()
 
 **应用字段**：无。
 
-**适用于**：表和超级表。
+**使用说明**
+
+- 无参数。在一条 SQL 语句中不论出现多少次，均取语句时刻（翻译时刻）的同一个值。
+- 未显式设置连接时区时，回退到连接创建时快照的客户端全局时区，再回退到系统默认时区。
+- 返回值示例形如 `UTC+08:00` 或 `Asia/Shanghai`。
+
+**示例**
+
+```sql
+taos> SELECT TIMEZONE();
+   timezone()   |
+=================
+ UTC+08:00      |
+Query OK, 1 row(s) in set
+```
 
 ### TO_DAYS
 
@@ -3734,6 +4335,18 @@ TODAY()
 - 返回的时间戳精度与当前 DATABASE 设置的时间精度一致。
 - 时区解析优先使用当前连接时区；若连接未设置，则使用客户端时区；仍不可用时使用系统默认时区。
 
+**示例**
+
+(注意：输出结果取决于执行时刻和连接时区，精度为毫秒)
+
+```sql
+taos> SELECT TODAY();
+          today()          |
+============================
+ 2026-11-16 00:00:00.000   |
+Query OK, 1 row(s) in set
+```
+
 ### UNIX_TIMESTAMP
 
 ```sql
@@ -3756,7 +4369,7 @@ UNIX_TIMESTAMP([date])
 
 **使用说明**
 
-- 无参数时，在一条 SQL 语句中不论出现多少次，均取语句开始执行时的同一时刻。
+- 无参数时，在一条 SQL 语句中不论出现多少次，均取语句时刻（翻译时刻）的同一个值。
 - 指定 `date` 时结果保留六位小数，即微秒；`date` 为 TIMESTAMP 类型或文本列时也返回 `DECIMAL(17,6)`。
 - 文本落在夏令时向前跳变产生的不存在区间时，返回跳变后第一个有效时刻的 Unix 时间戳，并保留输入的微秒。
 - 早于 `1970-01-01 00:00:00 UTC` 的日期时间返回 NULL。
@@ -4051,6 +4664,17 @@ BOTTOM(expr, k)
 - 系统同时返回该记录关联的时间戳列。
 - 限制：BOTTOM 函数不支持 FILL 子句。
 
+**示例**
+
+```sql
+taos> SELECT BOTTOM(current, 2) FROM power.meters;
+       ts            |   bottom(current, 2)   |
+================================================
+ 2018-10-03 14:38:05 |                  10.2 |
+ 2018-10-03 14:38:15 |                  10.3 |
+Query OK, 2 row(s) in set
+```
+
 ### COLS
 
 ```sql
@@ -4075,6 +4699,25 @@ COLS(func(expr), output_expr1, [, output_expr2] ... )
 - 输出只有一列时，可以对 cols 函数设置别名。例如 `select cols(first(ts), c1) as c11 from ...`
 - 输出一列或者多列时，可以对 cols 函数的每个输出列设置命名。例如 `select cols(first(ts), c1 as c11, c2 as c22)`
 
+**示例**
+
+```sql
+taos> SELECT FIRST(ts), COLS(FIRST(ts), tbname) FROM power.meters;
+        first(ts)        |   tbname   |
+=========================================
+ 2018-10-03 14:38:05    | d001       |
+Query OK, 1 row(s) in set
+
+taos> SELECT
+        COLS(MAX(voltage), ts) AS max_ts,
+        COLS(MAX(current), ts) AS cur_ts
+      FROM power.meters;
+      max_ts      |     cur_ts     |
+====================================
+ 2018-10-03 14:38:25.000 | 2018-10-03 14:38:35.000 |
+Query OK, 1 row(s) in set
+```
+
 ### FIRST
 
 ```sql
@@ -4098,7 +4741,7 @@ FIRST(expr)
 - 如果结果集中的某列全部为 NULL 值，则该列的返回结果也是 NULL；
 - 如果结果集中所有列全部为 NULL 值，则不返回结果。
 - 对于存在复合主键的表的查询，若最小时间戳的数据有多条，则只有对应的复合主键最小的数据被返回。
-- 当有效时间线为退化时间线时，NULL 时间行不参与时间值比较（跳过），取非 NULL 时间最小的行。全部时间为 NULL 时返回空。当输入中不存在任何 TIMESTAMP 列时，按输入行顺序返回第一行。
+- 当有效时间线为自选时间线时，NULL 时间行不参与时间值比较（跳过），取非 NULL 时间最小的行。全部时间为 NULL 时返回空。当输入中不存在任何 TIMESTAMP 列时，按输入行顺序返回第一行。
 
 **示例**
 
@@ -4166,7 +4809,17 @@ LAST(expr)
 - 如果结果集中的某列全部为 NULL 值，则该列的返回结果也是 NULL；如果结果集中所有列全部为 NULL 值，则不返回结果。
 - 在用于超级表时，时间戳完全一样且同为最大的数据行可能有多个，那么会从中随机返回一条，而并不保证多次运行所挑选的数据行必然一致。
 - 对于存在复合主键的表的查询，若最大时间戳的数据有多条，则只有对应的复合主键最大的数据被返回。
-- 当有效时间线为退化时间线时，NULL 时间行不参与时间值比较（跳过），取非 NULL 时间最大的行。全部时间为 NULL 时返回空。当输入中不存在任何 TIMESTAMP 列时，按输入行顺序返回最后一行。
+- 当有效时间线为自选时间线时，NULL 时间行不参与时间值比较（跳过），取非 NULL 时间最大的行。全部时间为 NULL 时返回空。当输入中不存在任何 TIMESTAMP 列时，按输入行顺序返回最后一行。
+
+**示例**
+
+```sql
+taos> SELECT LAST(current) FROM power.d001;
+   last(current)    |
+====================
+            12.600 |
+Query OK, 1 row(s) in set
+```
 
 ### LAST_ROW
 
@@ -4189,7 +4842,17 @@ LAST_ROW(expr)
 - 如果要返回各个列的最后一条记录（时间戳最大），可以使用 LAST_ROW(\*) 查询超级表，且 multiResultFunctionStarReturnTags 设置为 0 (默认值) 时，LAST_ROW(\*) 只返回超级表的普通列；设置为 1 时，返回超级表的普通列和标签列。
 - 在用于超级表时，时间戳完全一样且同为最大的数据行可能有多个，那么会从中随机返回一条，而并不保证多次运行所挑选的数据行必然一致。
 - 与 LAST 函数一样，对于存在复合主键的表的查询，若最大时间戳的数据有多条，则只有对应的复合主键最大的数据被返回。
-- 当有效时间线为退化时间线时，NULL 时间行不参与时间值比较（跳过），取非 NULL 时间最大的行。行为与 LAST 一致。当输入中不存在任何 TIMESTAMP 列时，按输入行顺序返回最后一行。
+- 当有效时间线为自选时间线时，NULL 时间行不参与时间值比较（跳过），取非 NULL 时间最大的行。行为与 LAST 一致。当输入中不存在任何 TIMESTAMP 列时，按输入行顺序返回最后一行。
+
+**示例**
+
+```sql
+taos> SELECT LAST_ROW(current) FROM power.d001;
+ last_row(current) |
+====================
+           12.600 |
+Query OK, 1 row(s) in set
+```
 
 ### MAX
 
@@ -4211,6 +4874,16 @@ MAX(expr)
 
 - max 函数可以接受字符串作为输入参数，当输入参数为字符串类型时，返回最大的字符串值，从 `v3.3.3.0` 开始支持，之前的版本不支持字符串参数。
 
+**示例**
+
+```sql
+taos> SELECT MAX(current) FROM power.d001;
+   max(current)   |
+==================
+           12.600 |
+Query OK, 1 row(s) in set
+```
+
 ### MIN
 
 ```sql
@@ -4231,6 +4904,16 @@ MIN(expr)
 
 - min 函数可以接受字符串作为输入参数，当输入参数为字符串类型时，返回最小的字符串值，从 `v3.3.3.0` 开始支持，之前的版本不支持字符串参数。
 
+**示例**
+
+```sql
+taos> SELECT MIN(current) FROM power.d001;
+   min(current)   |
+==================
+           10.200 |
+Query OK, 1 row(s) in set
+```
+
 ### MODE
 
 ```sql
@@ -4246,6 +4929,16 @@ MODE(expr)
 **适用数据类型**：全部类型字段。
 
 **适用于**：表和超级表。
+
+**示例**
+
+```sql
+taos> SELECT _wstart, MODE(current) FROM power.d001 INTERVAL(1d);
+     _wstart     |  mode(current)  |
+====================================
+ 2018-10-03 00:00:00.000 |         10.300 |
+Query OK, 1 row(s) in set
+```
 
 ### SAMPLE
 
@@ -4265,6 +4958,18 @@ SAMPLE(expr, k)
 
 **适用于**：表和超级表。
 
+**示例**
+
+```sql
+taos> SELECT SAMPLE(current, 3) FROM power.d001;
+           ts            |   sample(current, 3)   |
+====================================================
+ 2018-10-03 14:38:05.000 |                 10.200 |
+ 2018-10-03 14:38:15.000 |                 10.300 |
+ 2018-10-03 14:38:25.000 |                 10.400 |
+Query OK, 3 row(s) in set
+```
+
 ### TAIL
 
 ```sql
@@ -4282,6 +4987,17 @@ TAIL(expr, k [, offset_rows])
 **适用数据类型**：适合于除时间主键列外的任何类型。
 
 **适用于**：表、超级表。
+
+**示例**
+
+```sql
+taos> SELECT TAIL(current, 2) FROM power.d001;
+           ts            |   tail(current, 2)   |
+==================================================
+ 2018-10-03 14:38:25.000 |                10.400 |
+ 2018-10-03 14:38:35.000 |                10.500 |
+Query OK, 2 row(s) in set
+```
 
 ### TOP
 
@@ -4305,6 +5021,17 @@ TOP(expr, k)
 - 系统同时返回该记录关联的时间戳列。
 - 限制：TOP 函数不支持 FILL 子句。
 
+**示例**
+
+```sql
+taos> SELECT TOP(current, 2) FROM power.meters;
+           ts            |   top(current, 2)   |
+=================================================
+ 2018-10-03 14:38:35.000 |               12.600 |
+ 2018-10-03 14:38:35.000 |               11.600 |
+Query OK, 2 row(s) in set
+```
+
 ### UNIQUE
 
 ```sql
@@ -4313,7 +5040,7 @@ UNIQUE(expr)
 
 **函数分类**：管道集合函数。
 
-**功能说明**：返回表达式去重后的代表行。该函数功能与 `DISTINCT` 相似。存在有效时间线时，对于相同的 `expr` 值，返回时间戳最小的一条；对于存在复合主键的表的查询，若最小时间戳的数据有多条，则只有对应的复合主键最小的数据被返回。无时间列模式下的代表行选择规则见使用说明。
+**功能说明**：返回表达式去重后的代表行。该函数功能与 `DISTINCT` 相似。存在有效时间线时，对于相同的 `expr` 值，返回时间戳最小的一条；对于存在复合主键的表的查询，若最小时间戳的数据有多条，则只有对应的复合主键最小的数据被返回。无时间线模式下的代表行选择规则见使用说明。
 
 **返回结果类型**：同应用的字段。
 
@@ -4324,8 +5051,20 @@ UNIQUE(expr)
 **使用说明**：
 
 - 对于相同的 `expr` 值，`UNIQUE` 只返回一条代表行。查询同时返回其他普通列或标量表达式时，这些结果均来自该代表行。
-- 当输入结果集中不存在任何 `TIMESTAMP` 类型列时，即无时间列模式，`UNIQUE` 按上游查询算子的输入行序去重，每个值使用实际输入行序中最先出现的行作为代表行。
-- 无时间列模式下，`UNIQUE` 不额外引入排序。需要稳定代表行时，应在子查询中显式使用 `ORDER BY` 指定输入行序；需要稳定展示顺序时，应在外层查询中显式使用 `ORDER BY`。
+- 当输入结果集中不存在任何 `TIMESTAMP` 类型列时，即无时间线模式，`UNIQUE` 按上游查询算子的输入行序去重，每个值使用实际输入行序中最先出现的行作为代表行。
+- 无时间线模式下，`UNIQUE` 不额外引入排序。需要稳定代表行时，应在子查询中显式使用 `ORDER BY` 指定输入行序；需要稳定展示顺序时，应在外层查询中显式使用 `ORDER BY`。
+
+**示例**
+
+```sql
+taos> SELECT UNIQUE(voltage) FROM power.meters;
+           ts            |  unique(voltage)  |
+===============================================
+ 2018-10-03 14:38:05.000 |               220 |
+ 2018-10-03 14:38:05.000 |               221 |
+ 2018-10-03 14:38:05.000 |               222 |
+Query OK, 3 row(s) in set
+```
 
 ## 统计聚合函数
 
@@ -4408,6 +5147,16 @@ AVG(expr)
 
 **说明**: 当输入类型为 DECIMAL 类型时，输出类型也为 DECIMAL 类型，输出的 precision 和 scale 大小符合数据类型章节中的描述规则，通过计算 SUM 类型和 UINT64 的除法得到结果类型，若 SUM 的结果导致 DECIMAL 类型溢出，则报 DECIMAL OVERFLOW 错误。
 
+**示例**
+
+```sql
+taos> SELECT AVG(current) FROM power.meters;
+    avg(current)     |
+======================
+         11.400000  |
+Query OK, 1 row(s) in set
+```
+
 #### COUNT
 
 ```sql
@@ -4429,6 +5178,22 @@ COUNT({* | expr})
 - 可以使用星号 (\*) 来替代具体的字段，使用星号 (\*) 返回全部记录数量。
 - 如果统计字段是具体的列，则返回该列中非 NULL 值的记录数量。
 
+**示例**
+
+```sql
+taos> SELECT COUNT(*) FROM power.meters;
+   count(*)   |
+==============
+           15 |
+Query OK, 1 row(s) in set
+
+taos> SELECT COUNT(current) FROM power.meters;
+ count(current) |
+================
+             15 |
+Query OK, 1 row(s) in set
+```
+
 #### LEASTSQUARES
 
 ```sql
@@ -4444,6 +5209,16 @@ LEASTSQUARES(expr, start_val, step_val)
 **适用数据类型**：expr 必须是数值类型。
 
 **适用于**：表。
+
+**示例**
+
+```sql
+taos> SELECT LEASTSQUARES(current, 1, 1) FROM power.d001;
+           leastsquares(current, 1, 1)           |
+==================================================
+ {slop:0.100000, intercept:10.100000}            |
+Query OK, 1 row(s) in set
+```
 
 #### SUM
 
@@ -4462,6 +5237,16 @@ SUM(expr)
 **适用于**：表和超级表。
 
 **说明**: 输入类型为 DECIMAL 类型时，输出类型为 DECIMAL(38, scale) ，precision 为当前支持的最大值，scale 为输入类型的 scale，若 SUM 的结果溢出时，报 DECIMAL OVERFLOW 错误。
+
+**示例**
+
+```sql
+taos> SELECT SUM(current) FROM power.meters;
+   sum(current)   |
+==================
+         171.000 |
+Query OK, 1 row(s) in set
+```
 
 ### 离散度度量
 
@@ -4488,6 +5273,16 @@ STDDEV
 **示例**
 
 ```sql
+-- 准备测试数据
+taos> CREATE TABLE test_stddev (ts TIMESTAMP, id INT);
+Query OK, 0 row(s) affected
+
+taos> INSERT INTO test_stddev VALUES
+      ('2024-01-01 00:00:00', 1) ('2024-01-01 00:00:01', 2)
+      ('2024-01-01 00:00:02', 3) ('2024-01-01 00:00:03', 4)
+      ('2024-01-01 00:00:04', 5);
+Query OK, 5 row(s) affected
+
 taos> SELECT id
       FROM test_stddev;
      id      |
@@ -4539,18 +5334,9 @@ STDDEV_SAMP
 
 **示例**
 
-```sql
-taos> SELECT id
-      FROM test_stddev;
-     id      |
-==============
-           1 |
-           2 |
-           3 |
-           4 |
-           5 |
-Query OK, 5 row(s) in set
+沿用上文 `test_stddev`（`id` 为 1～5）：
 
+```sql
 taos> SELECT STDDEV_SAMP(id)
       FROM test_stddev;
       stddev_samp(id)       |
@@ -4580,6 +5366,16 @@ VARIANCE(expr)
 **示例**
 
 ```sql
+-- 准备测试数据
+taos> CREATE TABLE test_var (ts TIMESTAMP, id INT);
+Query OK, 0 row(s) affected
+
+taos> INSERT INTO test_var VALUES
+      ('2024-01-01 00:00:00', 3) ('2024-01-01 00:00:01', 1)
+      ('2024-01-01 00:00:02', 2) ('2024-01-01 00:00:03', 4)
+      ('2024-01-01 00:00:04', 5);
+Query OK, 5 row(s) affected
+
 taos> SELECT id
       FROM test_var;
      id      |
@@ -4625,18 +5421,9 @@ VAR_SAMP(expr)
 
 **示例**
 
-```sql
-taos> SELECT id
-      FROM test_var;
-     id      |
-==============
-           3 |
-           1 |
-           2 |
-           4 |
-           5 |
-Query OK, 5 row(s) in set
+沿用上文 `test_var`（`id` 为 3, 1, 2, 4, 5）：
 
+```sql
 taos> SELECT VAR_SAMP(id)
       FROM test_var;
         var_samp(id)        |
@@ -4660,6 +5447,16 @@ SPREAD(expr)
 **适用数据类型**：INTEGER、TIMESTAMP。
 
 **适用于**：表和超级表。
+
+**示例**
+
+```sql
+taos> SELECT SPREAD(voltage) FROM power.meters;
+   spread(voltage)   |
+=====================
+            2.000000 |
+Query OK, 1 row(s) in set
+```
 
 ### 分位数与基数估算
 
@@ -4690,6 +5487,16 @@ algo_type: {
 - algo_type 取值为 "default" 或 "t-digest"。输入为 "default" 时函数使用基于直方图算法进行计算。输入为 "t-digest" 时使用 t-digest 算法计算分位数的近似结果。如果不指定 algo_type 则使用 "default" 算法。
 - t-digest 算法的近似结果对于输入数据顺序敏感，对超级表查询时不同的输入排序结果可能会有微小的误差。
 
+**示例**
+
+```sql
+taos> SELECT APERCENTILE(current, 50) FROM power.meters;
+ apercentile(current, 50) |
+===========================
+               10.800000 |
+Query OK, 1 row(s) in set
+```
+
 #### HYPERLOGLOG
 
 ```sql
@@ -4708,6 +5515,16 @@ HYPERLOGLOG(expr)
 **适用数据类型**：任何类型。
 
 **适用于**：表和超级表。
+
+**示例**
+
+```sql
+taos> SELECT HYPERLOGLOG(voltage) FROM power.meters;
+ hyperloglog(voltage) |
+======================
+                    3 |
+Query OK, 1 row(s) in set
+```
 
 #### PERCENTILE
 
@@ -4731,6 +5548,22 @@ PERCENTILE(expr, p [, p1] ... )
 - *P* 值取值范围 0≤*P*≤100，为 0 的时候等同于 MIN，为 100 的时候等同于 MAX;
 - 同时计算针对同一列的多个分位数时，建议使用一个 PERCENTILE 函数和多个参数的方式，能很大程度上降低查询的响应时间。
   比如，使用查询 `SELECT percentile(col, 90, 95, 99) FROM table`，性能会优于 `SELECT percentile(col, 90), percentile(col, 95), percentile(col, 99) from table`。
+
+**示例**
+
+```sql
+taos> SELECT PERCENTILE(current, 50) FROM power.d001;
+ percentile(current, 50) |
+==========================
+              10.350000 |
+Query OK, 1 row(s) in set
+
+taos> SELECT PERCENTILE(current, 25, 75) FROM power.d001;
+  percentile(current, 25, 75)  |
+================================
+ [10.250000, 10.450000]        |
+Query OK, 1 row(s) in set
+```
 
 ### 字符串聚合
 
@@ -4810,6 +5643,18 @@ HISTOGRAM(expr，bin_type, bin_description, normalized)
        生成区间为[-inf, 1.0, 2.0, 4.0, 8.0, 16.0, +inf]。
 - normalized 是否将返回结果归一化到 0~1 之间。有效输入为 0 和 1。
 
+**示例**
+
+```sql
+taos> SELECT HISTOGRAM(voltage, "user_input", "[219, 221, 223]", 0) FROM power.meters;
+     lower     |    upper     |    count    |
+================================================
+-2147483647    |        219   |           5 |
+         219   |        221   |           7 |
+         221   | 2147483647   |           3 |
+Query OK, 3 row(s) in set
+```
+
 ## 比较函数
 
 比较函数均为 **标量函数**。
@@ -4871,6 +5716,16 @@ Query OK, 1 row(s) in set
 **函数分类**：标量函数。
 
 与 [IFNULL](#ifnull)  函数的行为相同
+
+**示例**
+
+```sql
+taos> SELECT NVL(NULL, 'default');
+   nvl(null,'default')   |
+==========================
+ default                 |
+Query OK, 1 row(s) in set
+```
 
 ### NULLIF
 
@@ -4962,8 +5817,20 @@ ORDER BY tbname, ts;
 
 - 不支持 +、-、*、/ 运算，如 csum(col1) + csum(col2)。
 - 不能与聚合（Aggregation）函数一起使用。该函数可以应用在普通表和超级表上。
-- 当有效时间线为退化时间线时，csum 不依赖时间值，按行顺序累积，结果有意义。对真正的（非 NULL）重复时间戳仍报错；NULL 时间行不参与重复时间戳判断。
+- 当有效时间线为自选时间线时，csum 不依赖时间值，按行顺序累积，结果有意义。对真正的（非 NULL）重复时间戳仍报错；NULL 时间行不参与重复时间戳判断。
 - 当输入结果集中不存在任何 `TIMESTAMP` 类型列时，`CSUM` 按输入行序累积。
+
+**示例**
+
+```sql
+taos> SELECT ts, current, CSUM(current) FROM power.d001;
+           ts            |  current  |  csum(current)  |
+=========================================================
+ 2018-10-03 14:38:05.000 |    10.200 |          10.200 |
+ 2018-10-03 14:38:15.000 |    10.300 |          20.500 |
+ 2018-10-03 14:38:25.000 |    10.400 |          30.900 |
+Query OK, 3 row(s) in set
+```
 
 ### DERIVATIVE
 
@@ -4989,11 +5856,22 @@ ignore_negative: {
 **使用说明**
 
 - 可以与选择相关联的列一起使用。例如 `select \_rowts, DERIVATIVE(col1, 1s, 1) from tb1`。
-- 当有效时间线为退化时间线时，遇到重复时间戳行输出 NULL（避免除以零），不更新前值；遇到 NULL 时间行也输出 NULL。输出行数始终保持 N-1。
+- 当有效时间线为自选时间线时，遇到重复时间戳行输出 NULL（避免除以零），不更新前值；遇到 NULL 时间行也输出 NULL。输出行数始终保持 N-1。
 - 当有效时间线乱序时，derivative 仍可执行，但由于时间差正负交替，斜率结果无物理意义。用户应通过 `ORDER BY` 保证时间线有序。
 - 在 `CREATE STREAM ... AS SELECT` 中，`time_interval` 可以直接引用原生测点的 Tag，例如 `DERIVATIVE(current, rate_interval, 0)`。超级表触发须按 `tbname` 分区；固定子表触发可省略分区。支持 `%%tbname`、`%%trows` 及原样透传 Tag 的单源子查询，普通 `SELECT` 不支持 Tag 参数。第二参数不接受普通列或 Tag 计算表达式，`ignore_negative` 仍须为字面量 `0` 或 `1`。
 - 字符串 Tag（`VARCHAR`、`BINARY`、`NCHAR`）使用带单位的正整数时长，支持 `b`、`u`、`a`、`s`、`m`、`h`、`d`、`w`；整型 Tag 使用源数据库精度下的时间刻度。时长须至少为 1 秒，能以源精度准确表示，且换算后不超过 `INT64_MAX`。时间单位不改变窗口宽度：相同输入使用 `'2s'` 的结果为使用 `'1s'` 时的两倍。
 - Tag 参数适用于单层 `INTERVAL`、`SESSION`、`COUNT_WINDOW`、`STATE_WINDOW` 和 `EVENT_WINDOW`，不适用于父子窗口、多个 START 条件、`PERIOD` 或纯 `SLIDING`。非法 Tag 值使引用它的变化率结果为 NULL，其他合法结果列和测点继续计算。未显式作为分区键的时间间隔 Tag 可通过 `SET TAG` 修改，后续计算采用生效后的值；修改本身不主动重算历史结果。活跃流引用的时间间隔 Tag 不能直接删除。
+
+**示例**
+
+```sql
+taos> SELECT ts, current, DERIVATIVE(current, 1s, 0) FROM power.d001;
+           ts            |  current  |  derivative(current, 1s, 0)  |
+======================================================================
+ 2018-10-03 14:38:15.000 |    10.300 |                       0.010 |
+ 2018-10-03 14:38:25.000 |    10.400 |                       0.010 |
+Query OK, 2 row(s) in set
+```
 
 ### DIFF
 
@@ -5035,8 +5913,20 @@ ignore_option: {
 - 可以选择与相关联的列一起使用。例如 `select _rowts, DIFF() from`。
 - 当没有复合主键时，如果不同的子表有相同时间戳的数据，会提示 "Duplicate timestamps not allowed"。
 - 当使用复合主键时，不同子表的时间戳和主键组合可能相同，使用哪一行取决于先找到哪一行，这意味着在这种情况下多次运行 diff() 的结果可能会不同。
-- 当有效时间线为退化时间线时，遇到重复时间戳行输出 NULL，不更新前值（下一非重复行用上一有效行计算）；遇到 NULL 时间行也输出 NULL。输出行数始终保持 N-1。
+- 当有效时间线为自选时间线时，遇到重复时间戳行输出 NULL，不更新前值（下一非重复行用上一有效行计算）；遇到 NULL 时间行也输出 NULL。输出行数始终保持 N-1。
 - 当输入结果集中不存在任何 `TIMESTAMP` 类型列时，`DIFF` 按输入行序计算相邻行差值，输出行数仍为 N-1。
+
+**示例**
+
+```sql
+taos> SELECT ts, current, DIFF(current) FROM power.d001;
+           ts            |  current  |   diff(current)   |
+==========================================================
+ 2018-10-03 14:38:05.000 |    10.200 |              NULL |
+ 2018-10-03 14:38:15.000 |    10.300 |             0.100 |
+ 2018-10-03 14:38:25.000 |    10.400 |             0.100 |
+Query OK, 3 row(s) in set
+```
 
 ### FILL_FORWARD
 
@@ -5062,6 +5952,15 @@ FILL_FORWARD(expr)
 **示例**
 
 ```sql
+-- 准备测试数据
+taos> CREATE TABLE fill_demo (ts TIMESTAMP, f1 INT, f2 FLOAT);
+Query OK, 0 row(s) affected
+
+taos> INSERT INTO fill_demo VALUES
+      ('2025-12-02 01:01:01', 1, 2.0) ('2025-12-02 01:01:02', NULL, 4.0)
+      ('2025-12-02 01:01:03', 5, NULL) ('2025-12-02 01:01:04', 7, 8.0);
+Query OK, 4 row(s) affected
+
 taos> SELECT
         _rowts,
         f1,
@@ -5069,13 +5968,13 @@ taos> SELECT
         FILL_FORWARD(f1),
         FILL_FORWARD(f2),
         FILL_FORWARD(f1) * FILL_FORWARD(f2)
-      FROM db.tb;
-         _rowts          |     f1      |       f2       |   fill_forward(f1)   |   fill_forward(f2)     | fill_forward(f1)*fill_forward(f2) |
-============================================================================================================================================
- 2025-12-02 01:01:01.000 |           1 |       2.000000 |                    1 |               2.000000 |                          2.000000 |
- 2025-12-02 01:01:02.000 |        NULL |       4.000000 |                    1 |               4.000000 |                          4.000000 |
- 2025-12-02 01:01:03.000 |           5 |           NULL |                    5 |               4.000000 |                         20.000000 |
- 2025-12-02 01:01:04.000 |           7 |       8.000000 |                    7 |               8.000000 |                         56.000000 |
+      FROM fill_demo;
+         _rowts          |     f1      |          f2          | fill_forward(f1) |   fill_forward(f2)   | fill_forward(f1) * fill_forward(f2) |
+===============================================================================================================================================
+ 2025-12-02 01:01:01.000 |           1 |                    2 |                1 |                    2 |                                   2 |
+ 2025-12-02 01:01:02.000 | NULL        |                    4 |                1 |                    4 |                                   4 |
+ 2025-12-02 01:01:03.000 |           5 | NULL                 |                5 |                    4 |                                  20 |
+ 2025-12-02 01:01:04.000 |           7 |                    8 |                7 |                    8 |                                  56 |
 Query OK, 4 row(s) in set
 ```
 
@@ -5106,6 +6005,18 @@ LAG(expr, offset[, default_val])
 - 与窗口一起使用时，`LAG` 仅在当前窗口内部按窗口内结果顺序计算，不会跨窗口继承上一窗口的状态。
 - `LAG` 也可以作为 SQL 标准窗口函数，配合 `OVER` 子句使用，此时参数规则略有不同（`offset` 可以为 0），详见[窗口函数](./07-window-function.md#取值类窗口函数)。
 
+**示例**
+
+```sql
+taos> SELECT ts, current, LAG(current, 1) FROM power.d001;
+           ts            |  current  |  lag(current, 1)  |
+==========================================================
+ 2018-10-03 14:38:05.000 |    10.200 |              NULL |
+ 2018-10-03 14:38:15.000 |    10.300 |            10.200 |
+ 2018-10-03 14:38:25.000 |    10.400 |            10.300 |
+Query OK, 3 row(s) in set
+```
+
 ### LEAD
 
 ```sql
@@ -5133,6 +6044,18 @@ LEAD(expr, offset[, default_val])
 - 与窗口一起使用时，`LEAD` 仅在当前窗口内部按窗口内结果顺序计算，不会跨窗口读取下一窗口的数据。
 - `LEAD` 也可以作为 SQL 标准窗口函数，配合 `OVER` 子句使用，此时参数规则略有不同（`offset` 可以为 0），详见[窗口函数](./07-window-function.md#取值类窗口函数)。
 
+**示例**
+
+```sql
+taos> SELECT ts, current, LEAD(current, 1) FROM power.d001;
+           ts            |  current  |  lead(current, 1)  |
+===========================================================
+ 2018-10-03 14:38:05.000 |    10.200 |             10.300 |
+ 2018-10-03 14:38:15.000 |    10.300 |             10.400 |
+ 2018-10-03 14:38:25.000 |    10.400 |               NULL |
+Query OK, 3 row(s) in set
+```
+
 ### MAVG
 
 ```sql
@@ -5157,6 +6080,17 @@ MAVG(expr, k)
 - 只能与普通列，选择（Selection）、投影（Projection）函数一起使用，不能与聚合（Aggregation）函数一起使用；
 - 当输入结果集中不存在任何 `TIMESTAMP` 类型列时，`MAVG` 按输入行序滑动计算移动平均。
 - 与窗口一起使用时，`MAVG` 仅在当前窗口内部按样本顺序计算，不会跨窗口延续上一窗口的样本状态。
+
+**示例**
+
+```sql
+taos> SELECT ts, current, MAVG(current, 3) FROM power.d001;
+           ts            |  current  |  mavg(current, 3)  |
+===========================================================
+ 2018-10-03 14:38:25.000 |    10.400 |          10.300000 |
+ 2018-10-03 14:38:35.000 |    10.500 |          10.400000 |
+Query OK, 2 row(s) in set
+```
 
 ### STATECOUNT
 
@@ -5186,6 +6120,18 @@ STATECOUNT(expr, oper, val)
 - 当输入结果集中不存在任何 `TIMESTAMP` 类型列时，`STATECOUNT` 按输入行序计算连续状态计数。
 - 与窗口一起使用时，`STATECOUNT` 仅统计当前窗口内部的连续记录，不会跨窗口累计。
 
+**示例**
+
+```sql
+taos> SELECT ts, current, STATECOUNT(current, 'GT', 10.3) FROM power.d001;
+           ts            |  current  |  statecount(current, 'gt', 10.3)  |
+==========================================================================
+ 2018-10-03 14:38:15.000 |    10.300 |                      -1 |
+ 2018-10-03 14:38:25.000 |    10.400 |                       1 |
+ 2018-10-03 14:38:35.000 |    10.500 |                       2 |
+Query OK, 3 row(s) in set
+```
+
 ### STATEDURATION
 
 ```sql
@@ -5213,8 +6159,20 @@ STATEDURATION(expr, oper, val, unit)
 **使用说明**
 
 - 与窗口一起使用时，`STATEDURATION` 仅统计当前窗口内部满足条件的连续时长，不会跨窗口累计。
-- 当有效时间线为退化时间线时，NULL 时间行输出 -1（不参与时间差计算）。
+- 当有效时间线为自选时间线时，NULL 时间行输出 -1（不参与时间差计算）。
 - 当有效时间线乱序时，stateduration 仍可执行，但由于时间差可能为负，持续时间结果可能出现负值或方向突变，无物理意义。用户应通过 `ORDER BY` 保证时间线有序。
+
+**示例**
+
+```sql
+taos> SELECT ts, current, STATEDURATION(current, 'GT', 10.3, 1s) FROM power.d001;
+           ts            |  current  |  stateduration(current, 'gt', 10.3, 1s)  |
+==================================================================================
+ 2018-10-03 14:38:15.000 |    10.300 |                                        -1 |
+ 2018-10-03 14:38:25.000 |    10.400 |                                         0 |
+ 2018-10-03 14:38:35.000 |    10.500 |                                        10 |
+Query OK, 3 row(s) in set
+```
 
 ## 时序特殊聚合函数
 
@@ -5238,7 +6196,7 @@ ELAPSED(ts_primary_key [, time_unit])
 
 **说明**
 
-- `ts_primary_key` 参数可以是主键列，也可以是子查询输出的普通 TIMESTAMP 列。当子查询未输出主键列时，elapsed 可以使用退化时间线列（输出 schema 中第一个 TIMESTAMP 列）作为参数。
+- `ts_primary_key` 参数可以是主键列，也可以是子查询输出的普通 TIMESTAMP 列。当子查询未输出主键列时，elapsed 可以使用自选时间线列（输出 schema 中第一个 TIMESTAMP 列）作为参数。
 - elapsed 可以指定与当前有效时间线不同的 TIMESTAMP 列作为参数，此时 elapsed 按指定列计算时间跨度，不影响同一查询中其他函数的时间线选择。
 - 返回值的时间单位由 `time_unit` 参数指定，最小是数据库的时间分辨率。`time_unit` 参数未指定时，以数据库的时间分辨率为时间单位。支持的时间单位 `time_unit` 如下：1b(纳秒)、1u(微秒)、1a(毫秒)、1s(秒)、1m(分)、1h(小时)、1d(天)、1w(周)。
 - 可以和 interval 组合使用，返回每个时间窗口的时间戳差值。需要特别注意的是，除第一个时间窗口和最后一个时间窗口外，中间窗口的时间戳差值均为窗口长度。
@@ -5246,8 +6204,26 @@ ELAPSED(ts_primary_key [, time_unit])
 - 对于超级表，需要和 group by tbname 子句组合使用，不可以直接使用。
 - 对于普通表，不支持和 group by 子句组合使用。
 - 对于嵌套查询，当内层查询输出 TIMESTAMP 列时，elapsed 可以使用该列作为参数。如果内层查询未输出任何 TIMESTAMP 列，则 elapsed 无法使用。
-- 当有效时间线为乱序退化时间线时，elapsed 的结果取决于输入行顺序中首末行的时间差，可能不等于实际时间跨度。用户应通过 `ORDER BY` 保证时间线有序。
+- 当有效时间线为乱序自选时间线时，elapsed 的结果取决于输入行顺序中首末行的时间差，可能不等于实际时间跨度。用户应通过 `ORDER BY` 保证时间线有序。
 - 不支持与 leastsquares、diff、derivative、top、bottom、last_row、interp 等函数混合使用。
+
+**示例**
+
+```sql
+taos> SELECT ELAPSED(ts, 1s) FROM power.d001;
+   elapsed(ts, 1s)   |
+=====================
+                  30 |
+Query OK, 1 row(s) in set
+
+taos> SELECT _wstart, ELAPSED(ts, 1s) FROM power.d001 INTERVAL(10s);
+        _wstart         |  elapsed(ts, 1s)  |
+=============================================
+ 2018-10-03 14:38:00.000 |               10 |
+ 2018-10-03 14:38:10.000 |               10 |
+ 2018-10-03 14:38:20.000 |               10 |
+Query OK, 3 row(s) in set
+```
 
 ### IRATE
 
@@ -5267,8 +6243,18 @@ IRATE(expr)
 
 **使用说明**
 
-- 当有效时间线为退化时间线时，遇到重复时间戳点跳过；所有时间戳相同时返回 0。遇到 NULL 时间行跳过，不参与计算。
+- 当有效时间线为自选时间线时，遇到重复时间戳点跳过；所有时间戳相同时返回 0。遇到 NULL 时间行跳过，不参与计算。
 - irate 内部按时间值取最大的两个不同时间点计算斜率，不依赖输入行顺序，因此在乱序场景下结果仍有意义。
+
+**示例**
+
+```sql
+taos> SELECT IRATE(current) FROM power.d001;
+   irate(current)   |
+====================
+           0.010000 |
+Query OK, 1 row(s) in set
+```
 
 ### TWA
 
@@ -5288,8 +6274,18 @@ TWA(expr)
 
 **使用说明**
 
-- 当有效时间线为退化时间线时，遇到重复时间戳点跳过（面积贡献为 0）；遇到 NULL 时间行跳过不参与加权计算。
+- 当有效时间线为自选时间线时，遇到重复时间戳点跳过（面积贡献为 0）；遇到 NULL 时间行跳过不参与加权计算。
 - 当有效时间线乱序时，twa 仍可执行，但由于时间差可能为负导致权重为负，加权平均结果可能偏离真实均值，无物理意义。用户应通过 `ORDER BY` 保证时间线有序。
+
+**示例**
+
+```sql
+taos> SELECT TWA(current) FROM power.d001;
+    twa(current)     |
+=====================
+         10.350000  |
+Query OK, 1 row(s) in set
+```
 
 ### TWAVG_LINEAR/TWAVG_LOCF
 
@@ -5437,18 +6433,32 @@ ignore_null: {
 **举例**：
 
 ```sql
-taos> SELECT VALUE_CHANGES(current)
-      FROM meters;
- value_changes(current) |
-=========================
-                      2 |
+taos> SELECT tbname, VALUE_CHANGES(current)
+      FROM meters
+      PARTITION BY tbname;
+             tbname             | value_changes(current) |
+==========================================================
+ d001                           |                      4 |
+ d002                           |                      2 |
+ d003                           |                      1 |
+Query OK, 3 row(s) in set
 
-taos> SELECT VALUE_CHANGES(current, 0)
-      FROM meters;
- value_changes(current, 0) |
-============================
-                         4 |
+taos> SELECT tbname, VALUE_CHANGES(current, 0)
+      FROM meters
+      PARTITION BY tbname;
+             tbname             | value_changes(current, 0) |
+============================================================
+ d001                           |                         4 |
+ d002                           |                         2 |
+ d003                           |                         1 |
+Query OK, 3 row(s) in set
 ```
+
+本例数据中 `current` 没有 NULL，因此 `ignore_null` 取 `0` 或 `1` 结果相同；实际行序由执行计划决定，不保证固定。
+
+:::note
+直接查询超级表且各子表存在相同时间戳时，会提示 `Duplicate timestamps not allowed`。跨子表统计应使用 `PARTITION BY tbname`，或直接查询单个子表。
+:::
 
 ### BIT_CHANGES
 
@@ -5494,29 +6504,31 @@ flag: {
 
 **举例**：
 
-假设 `status_bits` 的值依次为 `0, 1, 3, 2, 0`：
+以下示例使用 `meters` 的整型列 `voltage`。若表中有专门的状态位整型列（如 `status_bits`），把 `voltage` 替换为该列即可，也可先用 `CAST(expr AS INT)` 把其它整型转换后传入。
 
 ```sql
--- 默认检查最低位，统计 0 -> 非 0
-SELECT BIT_CHANGES(status_bits)
-FROM device_status;
-
 -- 检查低 4 位，两个方向都统计
-SELECT BIT_CHANGES(status_bits, 15, 2)
-FROM device_status;
+taos> SELECT tbname, BIT_CHANGES(voltage, 15, 2)
+      FROM meters
+      PARTITION BY tbname;
+             tbname             | bit_changes(voltage, 15, 2) |
+================================================================
+ d002                           |                           2 |
+ d003                           |                           1 |
+ d001                           |                           4 |
+Query OK, 3 row(s) in set
+```
 
--- 按子表独立统计告警位清除次数
-SELECT
-  tbname,
-  BIT_CHANGES(status_bits, 4, 1)
-FROM meters
-PARTITION BY tbname;
+按时间窗口分别统计：
 
+```sql
 -- 每个 10 分钟窗口独立统计
 SELECT
   _wstart,
-  BIT_CHANGES(status_bits, 1, 2)
-FROM device_status
+  tbname,
+  BIT_CHANGES(voltage, 1, 2) AS low_bit_changes
+FROM meters
+PARTITION BY tbname
 INTERVAL(10m);
 ```
 
@@ -5552,7 +6564,7 @@ ignore_null_values: {
 - `INTERP` 在 `FILL PREV` / `NEXT` / `NEAR` 时，与窗口查询行为有所不同：寻找相邻有效数据时会受 `ignore_null_values` 影响；若忽略 `NULL`，则不会使用相邻 `NULL` 插值，而是继续向周围寻找非 `NULL` 值。
 - `INTERP` 可与伪列 `_irowts` 一起使用，返回插值点对应的时间戳（`v3.0.2.0` 以后支持）。
 - `INTERP` 可与伪列 `_isfilled` 一起使用，标识结果是原始记录还是插值结果（`v3.0.3.0` 以后支持）。
-- 当有效时间线为退化时间线时，`NULL` 时间行会被跳过，改用非 `NULL` 时间行插值。时间线乱序时 `INTERP` 仍可执行，但因相邻点时间不连续，线性插值结果可能无物理意义。应在子查询中通过 `ORDER BY` 保证时间线有序。
+- 当有效时间线为自选时间线时，`NULL` 时间行会被跳过，改用非 `NULL` 时间行插值。时间线乱序时 `INTERP` 仍可执行，但因相邻点时间不连续，线性插值结果可能无物理意义。应在子查询中通过 `ORDER BY` 保证时间线有序。
 - 仅在 `FILL PREV` / `NEXT` / `NEAR` 模式下可使用伪列 `_irowts_origin`，用于返回插值所用原始数据的时间戳；范围内无值时返回 `NULL`。`_irowts_origin` 自 `v3.3.4.9` 起支持。
 - 对带复合主键的表，若存在相同时间戳的数据，仅复合主键最小的那一行参与运算。
 

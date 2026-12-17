@@ -195,9 +195,9 @@ If the task is running but queries return no data, check the following:
 This chapter demonstrates a minimal MQTT ingestion flow. For more sources and advanced options, continue with:
 
 - [Data Ingest and Delivery](../08-data-ingest-and-delivery/index.md): Overview of zero-code ingestion, delivery, and edge–cloud sync.
-- [Zero-Code Data Ingestion](../08-data-ingest-and-delivery/01-no-code-ingestion/index.md): Supported sources, ETL rules, health, and resume.
-- [MQTT](../08-data-ingest-and-delivery/01-no-code-ingestion/07-mqtt.md): Full MQTT ingestion configuration.
-- [Kafka](../08-data-ingest-and-delivery/01-no-code-ingestion/08-kafka.md): Full Kafka ingestion configuration.
-- [CSV](../08-data-ingest-and-delivery/01-no-code-ingestion/11-csv.md): Import data from CSV files.
-- [OPC UA](../08-data-ingest-and-delivery/01-no-code-ingestion/05-opcua/index.md): Industrial OPC UA ingestion.
-- [Visual Management](./08-visual-management.md): Browse data, run SQL, and open tool entry points in Explorer.
+- [Zero-Code Data Ingestion](../08-data-ingest-and-delivery/03-data-ingestion/index.md): Supported sources, ETL rules, health, and resume.
+- [MQTT](../08-data-ingest-and-delivery/03-data-ingestion/04-messages/03-mqtt.md): Full MQTT ingestion configuration.
+- [Kafka](../08-data-ingest-and-delivery/03-data-ingestion/04-messages/01-kafka.md): Full Kafka ingestion configuration.
+- [CSV](../08-data-ingest-and-delivery/03-data-ingestion/07-files/01-csv.md): Import data from CSV files.
+- [OPC UA](../08-data-ingest-and-delivery/03-data-ingestion/06-industrial/opc-ua/index.md): Industrial OPC UA ingestion.
+- [Visual Management](08-visual-management.md): Browse data, run SQL, and open tool entry points in Explorer.

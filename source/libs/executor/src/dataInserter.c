@@ -1690,7 +1690,7 @@ int32_t buildSubmitReqFromBlock(SDataInserterHandle* pInserter, SSubmitReq2** pp
 
   if (needSortMerge) {
     if ((tRowSort(tbData.aRowP) != TSDB_CODE_SUCCESS) ||
-        (terrno = tRowMerge(tbData.aRowP, (STSchema*)pTSchema, KEEP_CONSISTENCY)) != 0) {
+        (terrno = tRowMerge(tbData.aRowP, (STSchema*)pTSchema, KEEP_CONSISTENCY, NULL)) != 0) {
       goto _end;
     }
   }
@@ -1846,6 +1846,28 @@ int32_t getStreamInsertTableInfo(int64_t streamId, int64_t groupId, int8_t tbTyp
 static int32_t releaseStreamInsertTableInfo(SInsertTableInfo** ppTbInfo) {
   taosHashRelease(gStreamGrpTableHash, ppTbInfo);
   return TSDB_CODE_SUCCESS;
+}
+
+int32_t streamGetInsertTableName(int64_t streamId, int64_t groupId, int8_t tbType, char* tbname, int32_t tbnameLen) {
+  if (NULL == tbname || tbnameLen <= 0) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  SInsertTableInfo** ppTbInfo = NULL;
+  int32_t            code = getStreamInsertTableInfo(streamId, groupId, tbType, &ppTbInfo);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+
+  if (NULL == ppTbInfo || NULL == *ppTbInfo || NULL == (*ppTbInfo)->tbname) {
+    if (ppTbInfo != NULL) {
+      releaseStreamInsertTableInfo(ppTbInfo);
+    }
+    return TSDB_CODE_STREAM_INSERT_TBINFO_NOT_FOUND;
+  }
+
+  tstrncpy(tbname, (*ppTbInfo)->tbname, (size_t)tbnameLen);
+  return releaseStreamInsertTableInfo(ppTbInfo);
 }
 
 int32_t buildNormalTableCreateReq(SDataInserterHandle* pInserter, SStreamInserterParam* pInsertParam,
@@ -2278,7 +2300,7 @@ static int32_t appendInsertData(SStreamInserterParam* pInsertParam, const SSData
             dataInsertInfo->needSortMerge, nRows);
     if (dataInsertInfo->needSortMerge) {
       if ((tRowSort(tbData->aRowP) != TSDB_CODE_SUCCESS) ||
-          (code = tRowMerge(tbData->aRowP, (STSchema*)pTSchema, KEEP_CONSISTENCY)) != 0) {
+          (code = tRowMerge(tbData->aRowP, (STSchema*)pTSchema, KEEP_CONSISTENCY, NULL)) != 0) {
         QUERY_CHECK_CODE(code, lino, _end);
       }
     }

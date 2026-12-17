@@ -230,3 +230,72 @@ class TestManualRecalcReliability:
                 f"where ts <= {old + 2000} order by ts"
             )
             assert rows == [(2, 30), (2, 70)], (name, rows)
+
+    def test_sliding_recalc_skips_empty_virtual_group(self):
+        """Manual sliding recalculation completes when a virtual child has no rows.
+
+        1. Bind two virtual children and write historical rows to only one source.
+        2. Submit a bounded recalculation and check its terminal status by job ID.
+        3. Check every output window and its originating group.
+
+        Catalog: Streams:Recalculation
+
+        Since: v3.4.4.2
+
+        Labels: stream,recalc,virtual-table,ci
+
+        Feishu: https://project.feishu.cn/taosdata_td/defect/detail/7200272186
+
+        History:
+            - 2026-12-07 OpenAI Created
+        """
+        tdStream.ensureSnode(1)
+        db = "recalc_empty_vgroup"
+        hour = 3_600_000
+        start = (int(time.time() * 1000) // hour - 5) * hour
+        tdSql.executes([
+            f"drop database if exists {db}",
+            f"create database {db} vgroups 1",
+            f"create stable {db}.vst (ts timestamp, v int) tags (n int) virtual 1",
+        ])
+        for n, child in enumerate(("populated", "empty_group")):
+            tdSql.execute(f"create table {db}.src_{child} (ts timestamp, v int)")
+            tdSql.execute(f"create vtable {db}.{child} (v from {db}.src_{child}.v) "
+                          f"using {db}.vst tags({n})")
+        tdSql.execute(f"insert into {db}.src_populated values ({start + 600000},11)"
+                      f"({start + hour + 600000},22)({start + 2 * hour + 600000},44)")
+        tdSql.execute(f"flush database {db}")
+        tdSql.execute(
+            f"create stream {db}.s interval(2h) sliding(1h) from {db}.vst partition by tbname "
+            f"stream_options(config(timezone='Asia/Shanghai')) into {db}.result "
+            "output_subtable(concat('out_', tbname)) as select _twstart ts, sum(v) total "
+            "from %%tbname where ts >= _twstart and ts < _twend"
+        )
+        tdSql.checkResultsByFunc(
+            "select stream_id from information_schema.ins_streams "
+            f"where db_name='{db}' and stream_name='s' and status='Running'",
+            lambda: tdSql.getRows() == 1,
+        )
+        stream_id = tdSql.getData(0, 0)
+        jobs = f"information_schema.ins_stream_recalculates where stream_id='{stream_id}'"
+        tdSql.query(f"select recalc_id from {jobs}")
+        tdSql.checkRows(0)
+        tdSql.query(f"select ts from {db}.result limit 1")
+        tdSql.checkRows(0)
+        tdSql.execute(f"recalculate stream {db}.s from {start} to {start + 3 * hour}")
+        tdSql.checkResultsByFunc(f"select recalc_id from {jobs}", lambda: tdSql.getRows() == 1)
+        recalc_id = tdSql.getData(0, 0)
+        tdSql.checkNotEqual(int(recalc_id, 16), 0)
+        tdSql.checkResultsByFunc(
+            f"select status, progress, message from {jobs} and recalc_id='{recalc_id}'",
+            lambda: tdSql.getRows() == 1 and tdSql.getData(0, 0) in ("Finished", "Failed"),
+        )
+        tdSql.checkData(0, 0, "Finished")
+        tdSql.checkData(0, 1, "100%")
+        tdSql.checkData(0, 2, None)
+        tdSql.query(f"select tbname, cast(ts as bigint), total from {db}.result order by ts")
+        tdSql.checkRows(4)
+        for row, (offset, total) in enumerate([(-1, 11), (0, 33), (1, 66), (2, 44)]):
+            tdSql.checkData(row, 0, "out_populated")
+            tdSql.checkData(row, 1, start + offset * hour)
+            tdSql.checkData(row, 2, total)

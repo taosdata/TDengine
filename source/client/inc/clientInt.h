@@ -40,7 +40,7 @@ extern "C" {
 #include "tconfig.h"
 #include "clientWlr.h"
 
-#define ERROR_MSG_BUF_DEFAULT_SIZE 512
+#define ERROR_MSG_BUF_DEFAULT_SIZE TSDB_EXT_ERR_MSG_LEN
 #define HEARTBEAT_INTERVAL         1500  // ms
 
 enum {
@@ -142,6 +142,8 @@ typedef struct {
 
 typedef struct SQueryExecMetric {
   int64_t start;      // start timestamp, us
+  int64_t end;        // completed statement query timestamp, us; zero while pending
+  int64_t fetchWaitUs;
   int64_t ctgStart;   // start to parse, us
   int64_t execStart;  // start to parse, us
 
@@ -182,6 +184,7 @@ struct SAppInstInfo {
   TdThreadMutex      qnodeMutex;
   SCorEpSet          mgmtEp;
   SAppInstServerCFG  serverCfg;
+  SRWLatch           monitorLatch;  // Protects monitorParas; held only while copying configuration.
 };
 
 typedef struct SAppInfo {
@@ -427,7 +430,9 @@ typedef struct SRequestObj {
   SQuery*              pQuery;
   STscObj*             pTscObj;
   char*                pDb;     // current database string
+  char*                sqlOriginal;  // Unmodified SQL bytes for logs.
   char*                sqlstr;  // sql string
+  void*                sqlCharsetCxt;  // encoding of sqlstr, independent of result/session changes
   int32_t              sqlLen;
   int64_t              self;
   char*                msgBuf;
@@ -446,6 +451,13 @@ typedef struct SRequestObj {
   bool                 parseOnly;
   bool                 killed;
   bool                 inRetry;
+  bool                 queryReqCounted;
+  bool                 insertReqCounted;
+  bool                 stmt2InsertReported;
+  bool                 stmtMetricsReported;  // Settled before a retained request is reused.
+  bool                 stmtMonitorSnapshotValid;
+  SMonitorParas        stmtMonitorSnapshot;  // One completion snapshot for batch count and slow log.
+  bool                 stmtExecStarted;
   bool                 isSubReq;
   bool                 inCallback;
   bool                 txnChecked;  // txn check done for this statement: launchAsyncQuery skips it, a retry does not charge again
@@ -622,6 +634,10 @@ int32_t sqlSecurityCheckASTLevel(SRequestObj* pRequest, SQuery* pQuery);
 
 int32_t buildRequest(uint64_t connId, const char* sql, int sqlLen, void* param, bool validateSql,
                      SRequestObj** pRequest, int64_t reqid);
+int32_t buildStmtRequest(uint64_t connId, const char* sql, int sqlLen, const char* originalSql,
+                         SRequestObj** pRequest, int64_t reqid);
+int32_t buildStmtBindRequest(uint64_t connId, const char* sql, int sqlLen,
+                             SRequestObj** pRequest, int64_t reqid, int8_t stmtBindVersion);
 
 void markPassAlterSelf(SRequestObj* pRequest, SQuery* pQuery);
 
@@ -631,6 +647,10 @@ void taos_close_internal(void* taos);
 // global, called by mgmt
 int32_t hbMgrInit();
 void    hbMgrCleanUp();
+bool    clientMonitorEnabled(SAppInstInfo* pAppInfo);
+SMonitorParas clientGetMonitorParas(SAppInstInfo* pAppInfo);
+void clientSetMonitorParas(SAppInstInfo* pAppInfo, const SMonitorParas* pParas);
+void clientReportRequestMetrics(SRequestObj* pRequest);
 
 // cluster level
 int32_t appHbMgrInit(SAppInstInfo* pAppInstInfo, char* key, SAppHbMgr** pAppHbMgr);
@@ -726,11 +746,12 @@ int32_t clientParseSqlImpl(void* param, const char* dbName, const char* sql, boo
     }                                \
   } while (0)
 
-void slowQueryLog(int64_t rid, bool killed, int32_t code, int32_t cost);
+// The caller must hold a connection reference, including after taos_close.
+void slowQueryLog(STscObj* pTscObj, bool killed, int32_t code, int64_t cost);
 
 enum { MONITORSQLTYPESELECT = 0, MONITORSQLTYPEINSERT = 1, MONITORSQLTYPEDELETE = 2 };
 
-void sqlReqLog(int64_t rid, bool killed, int32_t code, int8_t type);
+void sqlReqLog(STscObj* pTscObj, bool killed, int32_t code, int8_t type);
 
 void tmqMgmtClose(void);
 void writeRawCleanup(void);

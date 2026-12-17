@@ -34,6 +34,7 @@
 #include "tdef.h"
 #include "tglobal.h"
 #include "ttime.h"
+#include "fillPrev.h"
 #include "scalar.h"
 
 #define OPTIMIZE_FLAG_MASK(n) (1 << n)
@@ -49,6 +50,8 @@
 #define OPTIMIZE_FLAG_FQ_PUSHDOWN     OPTIMIZE_FLAG_MASK(7)
 #define OPTIMIZE_FLAG_LAST_SMA_NOTNULL OPTIMIZE_FLAG_MASK(8)
 #define OPTIMIZE_FLAG_FQ_UNIQUE_LOCAL OPTIMIZE_FLAG_MASK(10)
+
+#define OPTIMIZE_FLAG_PDA_MISS         OPTIMIZE_FLAG_MASK(11)
 
 #define OPTIMIZE_FLAG_SET_MASK(val, mask)   (val) |= (mask)
 #define OPTIMIZE_FLAG_CLEAR_MASK(val, mask) (val) &= (~(mask))
@@ -227,8 +230,9 @@ typedef bool (*FShouldBeOptimized)(SLogicNode* pNode, void* pInfo);
 
 static bool          pdcJoinIsSafeAsofCopyCond(SJoinLogicNode* pJoin, SNode* pCond, SSHashObj* pTables);
 static bool          joinCondHasValidPrimKeyCond(SJoinLogicNode* pJoin);
+static int32_t pdcJoinAddParentOnColsToTarget(SJoinLogicNode* pJoin,
+                                            SJoinLogicNode* pParent);
 static const char*   getJoinCondPKTable(SNode* pNode);
-static EOperatorType asofJoinGetReverseOp(EOperatorType opType);
 static bool          asofJoinGetMatchedCmpOp(SJoinLogicNode* pJoin, EOperatorType* pMatchedOpType);
 #if 0
 static SJoinOptimizeOpt gJoinOpt[JOIN_TYPE_MAX_VALUE][JOIN_STYPE_MAX_VALUE] = {
@@ -960,6 +964,54 @@ static int32_t optVisitNodes(SOptimizeContext* pCxt, SLogicNode* pNode, FOptimiz
   return TSDB_CODE_SUCCESS;
 }
 
+static EDealRes checkOrderDependentFunc(SNode* pNode, void* pContext) {
+  if (QUERY_NODE_FUNCTION == nodeType(pNode)) {
+    SFunctionNode* pFunc = (SFunctionNode*)pNode;
+    if (FUNCTION_TYPE_RAND == pFunc->funcType || fmIsUserDefinedFunc(pFunc->funcId) ||
+        fmIsVolatileFunc(pFunc->funcId)) {
+      *(bool*)pContext = true;
+      return DEAL_RES_END;
+    }
+  }
+  return DEAL_RES_CONTINUE;
+}
+
+static bool streamCanScanDesc(SScanLogicNode* pScan) {
+  SLogicNode* pParent = pScan->node.pParent;
+  if (SP_PARTITION_ROWS == pScan->placeholderType || NULL == pParent ||
+      (QUERY_NODE_LOGIC_PLAN_AGG != nodeType(pParent) && QUERY_NODE_LOGIC_PLAN_WINDOW != nodeType(pParent))) {
+    return false;
+  }
+
+  EScanOrder order = SCAN_ORDER_ASC;
+  if (TSDB_CODE_SUCCESS != scanPathOptGetScanOrder(pScan, &order) || SCAN_ORDER_DESC != order) {
+    return false;
+  }
+
+  // ScanPath precedes PushDownCondition. A filter still on the parent may
+  // evaluate once per input row after it moves onto this scan.
+  bool dependent = false;
+  nodesWalkExpr(pParent->pConditions, checkOrderDependentFunc, &dependent);
+  nodesWalkExpr(pScan->node.pConditions, checkOrderDependentFunc, &dependent);
+  SNode* pNode = NULL;
+  FOREACH(pNode, scanPathOptGetAllFuncs(pParent)) {
+    SFunctionNode* pFunc = (SFunctionNode*)pNode;
+    switch (pFunc->funcType) {
+      case FUNCTION_TYPE_LAST:
+      case FUNCTION_TYPE_LAST_PARTIAL:
+      case FUNCTION_TYPE_LAST_ROW:
+      case FUNCTION_TYPE_COUNT:
+      case FUNCTION_TYPE_MIN:
+      case FUNCTION_TYPE_MAX:
+        nodesWalkExprs(pFunc->pParameterList, checkOrderDependentFunc, &dependent);
+        break;
+      default:
+        return false;
+    }
+  }
+  return !dependent;
+}
+
 static int32_t scanPathOptimizeNode(SOptimizeContext* pCxt, SLogicNode* pNode) {
   if (nodeType(pNode) == QUERY_NODE_LOGIC_PLAN_VIRTUAL_TABLE_SCAN) {
     SVirtualScanLogicNode* scan = (SVirtualScanLogicNode*)pNode;
@@ -971,11 +1023,14 @@ static int32_t scanPathOptimizeNode(SOptimizeContext* pCxt, SLogicNode* pNode) {
   }
   if (!scanPathOptMayBeOptimized(pNode, NULL)) return TSDB_CODE_SUCCESS;
   if (inStreamCalcClause(pCxt->pPlanCxt)) {
-    // Stream calc skips scan-path rewrites, but consumers still need the native scan's
-    // timestamp direction before the tree is split into reader and runner subplans.
+    // Change direction only. Stream readers do not use the batch SMA/cache rewrites.
     SScanLogicNode* pScan = (SScanLogicNode*)pNode;
     if (pScan != NULL) {
       if (pScan->scanType == SCAN_TYPE_TABLE || pScan->scanType == SCAN_TYPE_TABLE_MERGE) {
+        if (streamCanScanDesc(pScan)) {
+          scanPathOptSetScanOrder(SCAN_ORDER_DESC, pScan);
+        }
+        // A pinned or repeated scan may have kept its original sequence.
         pScan->node.outputTsOrder = pScan->scanSeq[0] > 0 ? ORDER_ASC : ORDER_DESC;
         planSetParentOrder(pScan->node.pParent, pScan->node.outputTsOrder, NULL);
       }
@@ -1241,6 +1296,87 @@ _exit:
   return code;
 }
 
+static int32_t pdcExtractAlignTimeRange(SOptimizeContext* cxt, SNode* condition, SNodeList* cols,
+                                        int8_t precision, STimeWindow* range, uint8_t* mode) {
+  *range = TSWINDOW_INITIALIZER;
+  *mode = ALIGN_SEED_NONE;
+  if (!condition || inStreamTriggerClause(cxt->pPlanCxt) || cxt->pPlanCxt->topicQuery) return TSDB_CODE_SUCCESS;
+  SNode* copy = NULL;
+  SNode* other = NULL;
+  SNode* remote = NULL;
+  TAOS_CHECK_RETURN(nodesCloneNode(condition, &copy));
+  int32_t code = pushDownCondOptCalcTimeRange(cxt, range, &copy, &other, &remote);
+  nodesDestroyNode(copy);
+  nodesDestroyNode(other);
+  nodesDestroyNode(remote);
+  if (code != TSDB_CODE_SUCCESS || range->skey > range->ekey) return code;
+  STimeWindow main = *range;
+  SNode* node = NULL;
+  FOREACH(node, cols) {
+    const SColumnNode* col = (const SColumnNode*)node;
+    bool upper = col->alignMethod == ALIGN_METHOD_NEXT;
+    TSKEY ts = upper ? main.ekey : main.skey;
+    if (ts == (upper ? TSKEY_MAX : TSKEY_MIN)) continue;
+    if (!col->alignHasSpan) {
+      *mode |= upper ? ALIGN_SEED_NEXT : ALIGN_SEED_PREV;
+    } else {
+      TSKEY bound = ts;
+      TAOS_CHECK_RETURN(fillAlignScanBound(ts, col->alignSpanValue, col->alignSpanUnit, precision,
+                                           cxt->pPlanCxt->timezone, upper, &bound));
+      if (upper) range->ekey = TMAX(range->ekey, bound);
+      else range->skey = TMIN(range->skey, bound);
+    }
+  }
+  if (*mode & ALIGN_SEED_NEXT) range->ekey = main.ekey;
+  if (*mode & ALIGN_SEED_PREV) range->skey = main.skey;
+  return TSDB_CODE_SUCCESS;
+}
+
+#ifdef BUILD_TEST_SEAM
+int32_t planTestAlignTimeRange(SPlanContext* plan, SNode* condition, SNodeList* cols,
+                               int8_t precision, STimeWindow* range, uint8_t* mode) {
+  SOptimizeContext context = {.pPlanCxt = plan};
+  return pdcExtractAlignTimeRange(&context, condition, cols, precision, range, mode);
+}
+#endif
+
+static int32_t pdcAlignSourceCols(SScanLogicNode* scan, SVirtualScanLogicNode* vscan, uint8_t mode,
+                                  bool dynamic) {
+  SNode* node = NULL;
+  FOREACH(node, vscan->pAlignCols) {
+    const SColumnNode* align = (const SColumnNode*)node;
+    uint8_t bit = align->alignMethod == ALIGN_METHOD_NEXT ? ALIGN_SEED_NEXT : ALIGN_SEED_PREV;
+    if (!(mode & bit)) continue;
+    col_id_t id = align->colId;
+    if (!dynamic) {
+      bool found = false;
+      SNode* raw = NULL;
+      FOREACH(raw, vscan->pScanCols) {
+        const SColumnNode* col = (const SColumnNode*)raw;
+        if (col->colId != id || !col->hasRef) continue;
+        SNode* src = NULL;
+        FOREACH(src, scan->pScanCols) {
+          const SColumnNode* origin = (const SColumnNode*)src;
+          if (strcmp(origin->dbName, col->refDbName) == 0 &&
+              strcmp(origin->tableName, col->refTableName) == 0 &&
+              strcmp(origin->colName, col->refColName) == 0) {
+            id = origin->colId;
+            found = true;
+            break;
+          }
+        }
+        break;
+      }
+      if (!found) continue;
+    }
+    SArray** ids = bit == ALIGN_SEED_NEXT ? &scan->pAlignSeedNextCols : &scan->pAlignSeedPrevCols;
+    if (*ids == NULL) *ids = taosArrayInit(1, sizeof(id));
+    if (*ids == NULL || !taosArrayPush(*ids, &id)) return terrno;
+    scan->alignSeedMode |= bit;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t pdcDealScan(SOptimizeContext* pCxt, SScanLogicNode* pScan) {
   // Cached trigger rows bypass the storage scan. Keep every predicate intact
   // for the exchange, including conditions otherwise extracted as scan ranges.
@@ -1248,10 +1384,8 @@ static int32_t pdcDealScan(SOptimizeContext* pCxt, SScanLogicNode* pScan) {
     OPTIMIZE_FLAG_SET_MASK(pScan->node.optimizedFlag, OPTIMIZE_FLAG_PUSH_DOWN_CONDE);
     return TSDB_CODE_SUCCESS;
   }
-  // TIME_ALIGN: every condition must be evaluated on the aligned output.  Any
-  // time-range extraction here would prune input rows that PREV/NEXT may still
-  // need (and remove the predicate from the post-align filter).
-  if (pScan->pAlignCols != NULL && LIST_LENGTH(pScan->pAlignCols) > 0) {
+  if (scanContainsAlign(pScan) && (inStreamCalcClause(pCxt->pPlanCxt) ||
+                                  inStreamTriggerClause(pCxt->pPlanCxt) || pCxt->pPlanCxt->topicQuery)) {
     OPTIMIZE_FLAG_SET_MASK(pScan->node.optimizedFlag, OPTIMIZE_FLAG_PUSH_DOWN_CONDE);
     return TSDB_CODE_SUCCESS;
   }
@@ -1280,10 +1414,27 @@ static int32_t pdcDealScan(SOptimizeContext* pCxt, SScanLogicNode* pScan) {
     code = pushDownCondOptRebuildTbanme(&pScan->pTagCond);
   }
   if (TSDB_CODE_SUCCESS == code && NULL != pPrimaryKeyCond) {
-    code = pushDownCondOptCalcTimeRange(pCxt, &pScan->scanRange, &pPrimaryKeyCond, &pOtherCond, &pScan->pPrimaryCond);
+    if (pScan->pAlignCols) {
+      code = pdcExtractAlignTimeRange(pCxt, pPrimaryKeyCond, pScan->pAlignCols, pScan->node.precision,
+                                      &pScan->scanRange, &pScan->alignSeedMode);
+      pScan->alignSourceRange = IS_TSWINDOW_SPECIFIED(pScan->scanRange);
+      if (code == TSDB_CODE_SUCCESS) code = nodesMergeNode(&pOtherCond, &pPrimaryKeyCond);
+    } else {
+      code = pushDownCondOptCalcTimeRange(pCxt, &pScan->scanRange, &pPrimaryKeyCond, &pOtherCond, &pScan->pPrimaryCond);
+    }
   }
   if (TSDB_CODE_SUCCESS == code) {
     pScan->node.pConditions = pOtherCond;
+  }
+  if (pScan->pAlignCols) {
+    if (code == TSDB_CODE_SUCCESS) {
+      OPTIMIZE_FLAG_SET_MASK(pScan->node.optimizedFlag, OPTIMIZE_FLAG_PUSH_DOWN_CONDE);
+      pCxt->optimized = true;
+    } else {
+      nodesDestroyNode(pPrimaryKeyCond);
+      nodesDestroyNode(pOtherCond);
+    }
+    return code;
   }
   code = filterDnodeConds(pCxt, pScan, &pDnodeConds);
   if (TSDB_CODE_SUCCESS == code) {
@@ -1428,6 +1579,46 @@ static int32_t pdcSplitTagCondForVstb(SNode** ppTagCond, SNode** ppSysTagCond, S
   return code;
 }
 
+static int32_t pdcStreamAlignRange(SOptimizeContext* cxt, SVirtualScanLogicNode* vscan, SNode* condition) {
+  SNode*  copy = NULL;
+  SNode*  primary = NULL;
+  int32_t code = nodesCloneNode(condition, &copy);
+  if (!code) code = filterPartitionCond(&copy, &primary, NULL, NULL, NULL);
+  SNode* child = NULL;
+  FOREACH(child, vscan->node.pChildren) {
+    if (code || nodeType(child) != QUERY_NODE_LOGIC_PLAN_SCAN) continue;
+    SScanLogicNode* scan = (SScanLogicNode*)child;
+    if (!scan->virtualStableScan || scan->scanType != SCAN_TYPE_TABLE) continue;
+    uint8_t         mode = ALIGN_SEED_NONE;
+    STimeRangeNode* runtime = (STimeRangeNode*)scan->pTimeRange;
+    if (runtime) {
+      // Keep the constant output envelope unexpanded until the Reader binds the window.
+      if (primary) {
+        bool strict = false;
+        code = filterGetTimeRange(primary, &scan->scanRange, &strict, NULL);
+        if (code) break;
+      }
+      scan->alignSourceRange = true;
+      if (runtime->pStart || scan->scanRange.skey != TSKEY_MIN) {
+        SNode* rule = NULL;
+        FOREACH(rule, vscan->pAlignCols) {
+          if (!((SColumnNode*)rule)->alignHasSpan) mode = ALIGN_SEED_PREV;
+        }
+        if (mode == ALIGN_SEED_NONE) code = nodesCloneList(vscan->pAlignCols, &runtime->pAlignRangeCols);
+      }
+    } else if (primary) {
+      code = pdcExtractAlignTimeRange(cxt, primary, vscan->pAlignCols, vscan->node.precision, &scan->scanRange, &mode);
+      scan->alignSourceRange = IS_TSWINDOW_SPECIFIED(scan->scanRange);
+    }
+    if (!code) {
+      code = pdcAlignSourceCols(scan, vscan, mode, true);
+    }
+  }
+  nodesDestroyNode(copy);
+  nodesDestroyNode(primary);
+  return code;
+}
+
 static int32_t pdcDealVirtualSuperTableScan(SOptimizeContext* pCxt, SDynQueryCtrlLogicNode* pScan) {
   if (DYN_QTYPE_VTB_WINDOW == pScan->qType || NULL == pScan->node.pConditions ||
       OPTIMIZE_FLAG_TEST_MASK(pScan->node.optimizedFlag, OPTIMIZE_FLAG_PUSH_DOWN_CONDE)) {
@@ -1454,6 +1645,9 @@ static int32_t pdcDealVirtualSuperTableScan(SOptimizeContext* pCxt, SDynQueryCtr
     if (NULL == pVscan || QUERY_NODE_LOGIC_PLAN_VIRTUAL_TABLE_SCAN != nodeType(pVscan)) {
       PLAN_ERR_JRET(generateUsageErrMsg(pCxt->pPlanCxt->pMsg, pCxt->pPlanCxt->msgLen, TSDB_CODE_PLAN_INTERNAL_ERROR,
                                         "pdcDealVirtualSuperTableScan get invalid vtable scan logic node from dyn query ctrl node"));
+    }
+    if (pScan->vtbScan.numValueCols > 0) {
+      PLAN_ERR_JRET(pdcStreamAlignRange(pCxt, pVscan, pScan->node.pConditions));
     }
     TSWAP(pVscan->node.pConditions, pScan->node.pConditions);
     return code;
@@ -1505,7 +1699,19 @@ static int32_t pdcDealVirtualSuperTableScan(SOptimizeContext* pCxt, SDynQueryCtr
 
   if (NULL != pPrimaryKeyCond) {
     if (alignPresent) {
-      // Keep the ts range above the align stage; the filter runs after PREV.
+      uint8_t mode = ALIGN_SEED_NONE;
+      PLAN_ERR_JRET(pdcExtractAlignTimeRange(pCxt, pPrimaryKeyCond, pVscan->pAlignCols, pVscan->node.precision,
+                                             &pOrgScan->scanRange, &mode));
+      pOrgScan->alignSourceRange = IS_TSWINDOW_SPECIFIED(pOrgScan->scanRange);
+      PLAN_ERR_JRET(pdcAlignSourceCols(pOrgScan, pVscan, mode, true));
+      FOREACH(pChild, pVscan->node.pChildren) {
+        if (nodeType(pChild) != QUERY_NODE_LOGIC_PLAN_SCAN) continue;
+        SScanLogicNode* ext = (SScanLogicNode*)pChild;
+        if (ext->scanType != SCAN_TYPE_EXTERNAL) continue;
+        ext->scanRange = pOrgScan->scanRange;
+        if (mode & ALIGN_SEED_PREV) ext->scanRange.skey = TSKEY_MIN;
+        if (mode & ALIGN_SEED_NEXT) ext->scanRange.ekey = TSKEY_MAX;
+      }
       PLAN_ERR_JRET(nodesMergeNode(&pOtherCond, &pPrimaryKeyCond));
     } else {
       PLAN_ERR_JRET(pushDownCondOptCalcTimeRange(pCxt, &pOrgScan->scanRange, &pPrimaryKeyCond, &pOtherCond, &pOrgScan->pPrimaryCond));
@@ -1678,13 +1884,22 @@ static bool pdcJoinEqKeyTypesCompatible(const SDataType* pLeft, const SDataType*
     return IS_VAR_DATA_TYPE(pLeft->type) || pLeft->bytes == pRight->bytes;
   }
 
-  // Hash Join normalizes numeric keys to the common type before hashing, just
-  // as scalar comparison does. Non-numeric keys still require an exact type.
+  // Hash Join converts mixed numeric keys to a common type before hashing.
   if (!IS_NUMERIC_TYPE(pLeft->type) || !IS_NUMERIC_TYPE(pRight->type)) {
     return false;
   }
 
   return vectorGetConvertType(pLeft->type, pRight->type) >= TSDB_DATA_TYPE_NULL;
+}
+
+// Ordinary JOIN compares the original operands. Floating hash keys may split
+// tolerance-equal values or round distinct integers to the same double.
+static bool pdcJoinCanUseEqualKey(const SJoinLogicNode* pJoin, const SDataType* pLeft, const SDataType* pRight) {
+  if (!pdcJoinEqKeyTypesCompatible(pLeft, pRight)) return false;
+  if (IS_ASOF_JOIN(pJoin->subType) || IS_WINDOW_JOIN(pJoin->subType)) return true;
+  if (IS_FLOAT_TYPE(pLeft->type) || IS_FLOAT_TYPE(pRight->type)) return false;
+  int32_t keyType = vectorGetConvertType(pLeft->type, pRight->type);
+  return !IS_FLOAT_TYPE(keyType);
 }
 
 static bool pdcJoinHashEqKeyTypeUnsupported(const SDataType* pType) {
@@ -1763,7 +1978,7 @@ static int32_t pdcJoinSplitLogicCond(SJoinLogicNode* pJoin, SNode** pSrcCond, SN
                                      SNode** pRightChildCond, bool whereCond) {
   SLogicConditionNode* pLogicCond = (SLogicConditionNode*)*pSrcCond;
   if (LOGIC_COND_TYPE_AND != pLogicCond->condType) {
-    if (whereCond) {
+    if (whereCond || JOIN_ALGO_THETA == pJoin->joinAlgo) {
       return TSDB_CODE_SUCCESS;
     }
     return TSDB_CODE_PLAN_NOT_SUPPORT_JOIN_COND;
@@ -2179,13 +2394,19 @@ static bool pdcJoinIsPrim(SNode* pNode, SSHashObj* pTables, bool constAsPrim, bo
   return pdcJoinColInTableList(pNode, pTables);
 }
 
-static bool pdcJoinProjectKeyHasInputColumn(SNode* pKey, SLogicNode* pChild) {
+static bool pdcJoinProjectKeyHasInputColumn(SNode* pKey, SLogicNode* pChild,
+                                          bool allowTimeProjection) {
   if (QUERY_NODE_COLUMN != nodeType(pKey) || NULL == pChild ||
       QUERY_NODE_LOGIC_PLAN_PROJECT != nodeType(pChild)) {
     return true;
   }
 
   SColumnNode*       pCol = (SColumnNode*)pKey;
+  if (allowTimeProjection &&
+      TSDB_DATA_TYPE_TIMESTAMP == pCol->node.resType.type &&
+      COLUMN_TYPE_TAG != pCol->colType) {
+    return true;
+  }
   SProjectLogicNode* pProject = (SProjectLogicNode*)pChild;
   SNode*              pProjection = NULL;
   FOREACH(pProjection, pProject->pProjections) {
@@ -2203,25 +2424,6 @@ static bool pdcJoinProjectKeyHasInputColumn(SNode* pKey, SLogicNode* pChild) {
   }
 
   return true;
-}
-
-static EOperatorType asofJoinGetReverseOp(EOperatorType opType) {
-  switch (opType) {
-    case OP_TYPE_GREATER_THAN:
-      return OP_TYPE_LOWER_THAN;
-    case OP_TYPE_GREATER_EQUAL:
-      return OP_TYPE_LOWER_EQUAL;
-    case OP_TYPE_LOWER_THAN:
-      return OP_TYPE_GREATER_THAN;
-    case OP_TYPE_LOWER_EQUAL:
-      return OP_TYPE_GREATER_EQUAL;
-    case OP_TYPE_EQUAL:
-      return OP_TYPE_EQUAL;
-    default:
-      break;
-  }
-
-  return opType;
 }
 
 static bool asofJoinGetMatchedCmpOp(SJoinLogicNode* pJoin, EOperatorType* pMatchedOpType) {
@@ -2280,7 +2482,9 @@ static bool asofJoinGetMatchedCmpOp(SJoinLogicNode* pJoin, EOperatorType* pMatch
     return true;
   }
   if (probeOnLeftExpr && matchedOnRightExpr) {
-    *pMatchedOpType = asofJoinGetReverseOp(pOp->opType);
+    int32_t reverseOp = getAsofJoinReverseOp(pOp->opType);
+    if (reverseOp < 0) return false;
+    *pMatchedOpType = reverseOp;
     return true;
   }
 
@@ -2359,23 +2563,14 @@ static bool pdcInputContainsJoin(const SLogicNode* pNode) {
 static bool pdcJoinIsTimeKey(SJoinLogicNode* pJoin, SNode* pNode,
                              SSHashObj* pTables, bool constAsPrim,
                              bool allowExpr, bool* pConstPrimGot) {
-  bool nested = false;
-  SNode* pChild = NULL;
-  FOREACH(pChild, pJoin->node.pChildren) {
-    if (pdcInputContainsJoin((SLogicNode*)pChild)) nested = true;
+  if (IS_ASOF_JOIN(pJoin->subType)) {
+    SNode* pColumn = asofJoinInputTimeColumn(pNode);
+    if (QUERY_NODE_COLUMN == nodeType(pColumn) &&
+        TSDB_DATA_TYPE_TIMESTAMP == ((SExprNode*)pColumn)->resType.type) {
+      return COLUMN_TYPE_TAG != ((SColumnNode*)pColumn)->colType &&
+             pdcJoinColInTableList(pColumn, pTables);
+    }
   }
-  SNode* pColumn = pNode;
-  while (QUERY_NODE_FUNCTION == nodeType(pColumn)) {
-    SFunctionNode* pFunc = (SFunctionNode*)pColumn;
-    if (FUNCTION_TYPE_TIMESTAMP_SCALE != pFunc->funcType &&
-        FUNCTION_TYPE_TIMETRUNCATE != pFunc->funcType) break;
-    pColumn = nodesListGetNode(pFunc->pParameterList, 0);
-    if (NULL == pColumn) break;
-  }
-  if (nested && IS_ASOF_JOIN(pJoin->subType) && NULL != pColumn &&
-      QUERY_NODE_COLUMN == nodeType(pColumn) &&
-      TSDB_DATA_TYPE_TIMESTAMP == ((SExprNode*)pColumn)->resType.type &&
-      pdcJoinColInTableList(pColumn, pTables)) return true;
   return pdcJoinIsPrim(pNode, pTables, constAsPrim, allowExpr,
                        pConstPrimGot);
 }
@@ -2386,6 +2581,8 @@ static bool pdcJoinIsPrimEqualCond(SJoinLogicNode* pJoin, SNode* pCond, bool con
   }
 
   SOperatorNode* pOper = (SOperatorNode*)pCond;
+  if (!IS_ASOF_JOIN(pJoin->subType) && !IS_WINDOW_JOIN(pJoin->subType) &&
+      (pOper->flag & OPERATOR_FLAG_TIMESTAMP_COMPARE)) return false;
   if (OP_TYPE_EQUAL != pOper->opType) {
     if (JOIN_STYPE_ASOF != pJoin->subType) {
       return false;
@@ -2414,16 +2611,21 @@ static bool pdcJoinIsPrimEqualCond(SJoinLogicNode* pJoin, SNode* pCond, bool con
   SLogicNode* pLeftChild = (SLogicNode*)nodesListGetNode(pJoin->node.pChildren, 0);
   SLogicNode* pRightChild = (SLogicNode*)nodesListGetNode(pJoin->node.pChildren, 1);
   bool allowExpr = JOIN_ALGO_MERGE == pJoin->joinAlgoHint;
-  if (pdcJoinProjectKeyHasInputColumn(pOper->pLeft, pLeftChild) &&
+  bool allowTimeProjection = IS_ASOF_JOIN(pJoin->subType) && !constAsPrim;
+  if (pdcJoinProjectKeyHasInputColumn(pOper->pLeft, pLeftChild,
+                                     allowTimeProjection) &&
       pdcJoinIsTimeKey(pJoin, pOper->pLeft, pLeftTables, constAsPrim,
                        allowExpr, &leftConstPrimGot)) {
-    res = pdcJoinProjectKeyHasInputColumn(pOper->pRight, pRightChild) &&
+    res = pdcJoinProjectKeyHasInputColumn(pOper->pRight, pRightChild,
+                                         allowTimeProjection) &&
           pdcJoinIsTimeKey(pJoin, pOper->pRight, pRightTables, constAsPrim,
                            allowExpr, &rightConstPrimGot);
-  } else if (pdcJoinProjectKeyHasInputColumn(pOper->pLeft, pRightChild) &&
+  } else if (pdcJoinProjectKeyHasInputColumn(pOper->pLeft, pRightChild,
+                                            allowTimeProjection) &&
              pdcJoinIsTimeKey(pJoin, pOper->pLeft, pRightTables, constAsPrim,
                               allowExpr, &rightConstPrimGot)) {
-    res = pdcJoinProjectKeyHasInputColumn(pOper->pRight, pLeftChild) &&
+    res = pdcJoinProjectKeyHasInputColumn(pOper->pRight, pLeftChild,
+                                         allowTimeProjection) &&
           pdcJoinIsTimeKey(pJoin, pOper->pRight, pLeftTables, constAsPrim,
                            allowExpr, &leftConstPrimGot);
     if (rightConstPrimGot || leftConstPrimGot) {
@@ -2705,6 +2907,34 @@ int32_t planRetainJoinTimeKeyTarget(SLogicNode* pChild, SNode* pKey) {
   return code;
 }
 
+static int32_t splitAsofJoinTimeCondition(SJoinLogicNode* pJoin) {
+  if (QUERY_NODE_LOGIC_CONDITION != nodeType(pJoin->pFullOnCond)) {
+    return pdcJoinSplitPrimEqCond(NULL, pJoin);
+  }
+  SLogicConditionNode* pAnd = (SLogicConditionNode*)pJoin->pFullOnCond;
+  if (LOGIC_COND_TYPE_AND != pAnd->condType) return TSDB_CODE_SUCCESS;
+
+  SListCell* pTime = NULL;
+  SNode* pCond = NULL;
+  FOREACH(pCond, pAnd->pParameterList) {
+    if (!pdcJoinIsPrimEqualCond(pJoin, pCond, false)) continue;
+    if (NULL != pTime) return TSDB_CODE_PLAN_NOT_SUPPORT_JOIN_COND;
+    pTime = cell;
+  }
+  if (NULL == pTime) return TSDB_CODE_SUCCESS;
+
+  pJoin->pPrimKeyEqCond = pTime->pNode;
+  pTime->pNode = NULL;
+  (void)nodesListErase(pAnd->pParameterList, pTime);
+  if (LIST_LENGTH(pAnd->pParameterList) <= 1) {
+    pJoin->pFullOnCond = nodesListGetNode(pAnd->pParameterList, 0);
+    nodesClearList(pAnd->pParameterList);
+    pAnd->pParameterList = NULL;
+    nodesDestroyNode((SNode*)pAnd);
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 // Prepares an explicit ASOF ON condition before temporal input planning.
 // The selected time comparison is moved to pPrimKeyEqCond, while ordinary
 // predicates remain in pFullOnCond. The result is normalized for input
@@ -2715,13 +2945,8 @@ int32_t planPrepareAsofJoinTimeCondition(SJoinLogicNode* pJoin) {
   }
 
   // Resolve the executor's key before input sorting and NULL filtering.
-  PLAN_ERR_RET(pdcJoinSplitPrimEqCond(NULL, pJoin));
+  PLAN_ERR_RET(splitAsofJoinTimeCondition(pJoin));
   if (NULL == pJoin->pPrimKeyEqCond) return TSDB_CODE_SUCCESS;
-  // A second time comparison would make the ASOF matching key ambiguous.
-  if (NULL != pJoin->pFullOnCond &&
-      pdcJoinHasPrimEqualCond(pJoin, pJoin->pFullOnCond, NULL)) {
-    return TSDB_CODE_PLAN_NOT_SUPPORT_JOIN_COND;
-  }
 
   SOperatorNode* pCond = (SOperatorNode*)pJoin->pPrimKeyEqCond;
   // Downstream consumers expect left-input op right-input form.
@@ -2736,6 +2961,16 @@ int32_t planPrepareAsofJoinTimeCondition(SJoinLogicNode* pJoin) {
       (SLogicNode*)nodesListGetNode(pJoin->node.pChildren, 0), pCond->pLeft));
   PLAN_ERR_RET(planRetainJoinTimeKeyTarget(
       (SLogicNode*)nodesListGetNode(pJoin->node.pChildren, 1), pCond->pRight));
+  if (NULL != pJoin->pFullOnCond) {
+    SNode* pChild = NULL;
+    FOREACH(pChild, pJoin->node.pChildren) {
+      if (QUERY_NODE_LOGIC_PLAN_JOIN == nodeType(pChild)) {
+        // A corrective sort must also publish the parent join's group keys.
+        PLAN_ERR_RET(pdcJoinAddParentOnColsToTarget(
+            (SJoinLogicNode*)pChild, pJoin));
+      }
+    }
+  }
   // The explicit ON key supersedes the translator-generated default key.
   nodesDestroyNode(pJoin->addPrimEqCond);
   pJoin->addPrimEqCond = NULL;
@@ -2846,7 +3081,9 @@ static int32_t pdcJoinTryNormalizeL2Eq(SJoinLogicNode* pJoin, SNode* pCond) {
     int8_t otherType = ((SExprNode*)pOther)->resType.type;
     int8_t sameType = ((SExprNode*)pTerms[sameIdx])->resType.type;
     int8_t isolatedType = ((SExprNode*)pTerms[isolatedIdx])->resType.type;
-    bool signedIntegerRule = IS_SIGNED_NUMERIC_TYPE(otherType) && IS_SIGNED_NUMERIC_TYPE(sameType) &&
+    // Ordinary JOIN must evaluate the original sum: moving a term across '=' changes DOUBLE rounding.
+    bool signedIntegerRule = (IS_ASOF_JOIN(pJoin->subType) || IS_WINDOW_JOIN(pJoin->subType)) &&
+                             IS_SIGNED_NUMERIC_TYPE(otherType) && IS_SIGNED_NUMERIC_TYPE(sameType) &&
                              IS_SIGNED_NUMERIC_TYPE(isolatedType);
     bool timestampOffsetRule = TSDB_DATA_TYPE_TIMESTAMP == otherType && IS_SIGNED_NUMERIC_TYPE(sameType) &&
                                TSDB_DATA_TYPE_TIMESTAMP == isolatedType;
@@ -2943,8 +3180,8 @@ static int32_t pdcJoinIsEqualOnCond(SJoinLogicNode* pJoin, SNode* pCond, bool* a
                       pLeft->node.resType.bytes == pRight->node.resType.bytes;
   if (!jsonTagEqual &&
       (!nodesIsExprNode(pOper->pLeft) || !nodesIsExprNode(pOper->pRight) ||
-       !pdcJoinEqKeyTypesCompatible(&((SExprNode*)pOper->pLeft)->resType,
-                                    &((SExprNode*)pOper->pRight)->resType))) {
+       !pdcJoinCanUseEqualKey(pJoin, &((SExprNode*)pOper->pLeft)->resType,
+                              &((SExprNode*)pOper->pRight)->resType))) {
     return code;
   }
 
@@ -2986,7 +3223,7 @@ static bool pdcJoinIsHashEqualOnCond(SJoinLogicNode* pJoin, SNode* pCond) {
     return false;
   }
 
-  if (!pdcJoinEqKeyTypesCompatible(&((SExprNode*)pOper->pLeft)->resType, &((SExprNode*)pOper->pRight)->resType)) {
+  if (!pdcJoinCanUseEqualKey(pJoin, &((SExprNode*)pOper->pLeft)->resType, &((SExprNode*)pOper->pRight)->resType)) {
     return false;
   }
   if (!pdcJoinIsSupportedKeyExpr(pOper->pLeft) || !pdcJoinIsSupportedKeyExpr(pOper->pRight)) {
@@ -3282,13 +3519,8 @@ static int32_t pdcJoinCollectColsFromParent(SJoinLogicNode* pJoin,
   return cxt.errCode;
 }
 
-static int32_t pdcJoinAddParentOnColsToTarget(SOptimizeContext* pCxt,
-                                          SJoinLogicNode* pJoin) {
-  if (NULL == pJoin->node.pParent ||
-      QUERY_NODE_LOGIC_PLAN_JOIN != nodeType(pJoin->node.pParent)) {
-    return TSDB_CODE_SUCCESS;
-  }
-
+static int32_t pdcJoinAddParentOnColsToTarget(SJoinLogicNode* pJoin,
+                                            SJoinLogicNode* pParent) {
   SNodeList* pTargets = NULL;
   int32_t    code = TSDB_CODE_SUCCESS;
   SNodeList* pCondCols = NULL;
@@ -3301,16 +3533,18 @@ static int32_t pdcJoinAddParentOnColsToTarget(SOptimizeContext* pCxt,
   code = collectTableAliasFromNodes(nodesListGetNode(pJoin->node.pChildren, 0),
                                    &pTables);
   if (TSDB_CODE_SUCCESS != code) {
+    nodesDestroyList(pCondCols);
     return code;
   }
   code = collectTableAliasFromNodes(nodesListGetNode(pJoin->node.pChildren, 1),
                                    &pTables);
   if (TSDB_CODE_SUCCESS != code) {
     tSimpleHashCleanup(pTables);
+    nodesDestroyList(pCondCols);
     return code;
   }
 
-  SJoinLogicNode* pTmp = (SJoinLogicNode*)pJoin->node.pParent;
+  SJoinLogicNode* pTmp = pParent;
   do {
     code = pdcJoinCollectColsFromParent(pTmp, pTables, pCondCols);
     if (TSDB_CODE_SUCCESS != code) {
@@ -3631,6 +3865,9 @@ static int32_t pdcJoinCheckAllCond(SOptimizeContext* pCxt, SJoinLogicNode* pJoin
   if (IS_WINDOW_JOIN(pJoin->subType) || IS_ASOF_JOIN(pJoin->subType)) {
     // Time joins retain their dedicated matching semantics for any hint.
     pJoin->joinAlgoHint = JOIN_ALGO_UNKNOWN;
+    if (IS_ASOF_JOIN(pJoin->subType) && NULL != pJoin->pPrimKeyEqCond) {
+      return TSDB_CODE_SUCCESS;
+    }
   } else if (JOIN_ALGO_THETA == pJoin->joinAlgoHint) {
     if (NULL != pThetaCond && !pdcJoinIsSupportedKeyExpr(pThetaCond)) {
       return generateUsageErrMsg(pCxt->pPlanCxt->pMsg, pCxt->pPlanCxt->msgLen,
@@ -3734,10 +3971,34 @@ static int32_t pdcJoinCheckAllCond(SOptimizeContext* pCxt, SJoinLogicNode* pJoin
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t pdcFilterAsofBuildGroupKeys(SOptimizeContext* pCxt,
+                                          SJoinLogicNode* pJoin) {
+  if (!IS_ASOF_JOIN(pJoin->subType)) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  bool buildIsLeft = JOIN_TYPE_RIGHT == pJoin->joinType;
+  SLogicNode* pBuild =
+      (SLogicNode*)nodesListGetNode(pJoin->node.pChildren, buildIsLeft ? 0 : 1);
+  SNodeList* pKeys = buildIsLeft ? pJoin->pLeftEqNodes : pJoin->pRightEqNodes;
+  SNode* pKey = NULL;
+  FOREACH(pKey, pKeys) {
+    // Partitioning groups NULLs together, but ON equality cannot match them.
+    SNode* pFilter = NULL;
+    int32_t code = planCreateIsNotNullCond(pKey, &pFilter);
+    if (TSDB_CODE_SUCCESS == code) {
+      code = pdcPushDownCondToChild(pCxt, pBuild, &pFilter);
+    }
+    nodesDestroyNode(pFilter);
+    if (TSDB_CODE_SUCCESS != code) return code;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t pdcJoinHandleGrpJoinCond(SOptimizeContext* pCxt, SJoinLogicNode* pJoin) {
   switch (pJoin->subType) {
     case JOIN_STYPE_ASOF:
-    case JOIN_STYPE_WIN:
+    case JOIN_STYPE_WIN: {
       if (NULL != pJoin->pColOnCond || NULL != pJoin->pTagOnCond) {
         return generateUsageErrMsg(pCxt->pPlanCxt->pMsg, pCxt->pPlanCxt->msgLen, TSDB_CODE_PLAN_NOT_SUPPORT_JOIN_COND);
       }
@@ -3750,6 +4011,7 @@ static int32_t pdcJoinHandleGrpJoinCond(SOptimizeContext* pCxt, SJoinLogicNode* 
       if (!pJoin->allEqTags) {
         SNode* pNode = NULL;
         FOREACH(pNode, pJoin->pLeftEqNodes) {
+          if (QUERY_NODE_COLUMN != nodeType(pNode)) continue;
           SColumnNode* pCol = (SColumnNode*)pNode;
           if (COLUMN_TYPE_TAG != pCol->colType && PRIMARYKEY_TIMESTAMP_COL_ID == pCol->colId) {
             return generateUsageErrMsg(pCxt->pPlanCxt->pMsg, pCxt->pPlanCxt->msgLen,
@@ -3757,6 +4019,7 @@ static int32_t pdcJoinHandleGrpJoinCond(SOptimizeContext* pCxt, SJoinLogicNode* 
           }
         }
         FOREACH(pNode, pJoin->pRightEqNodes) {
+          if (QUERY_NODE_COLUMN != nodeType(pNode)) continue;
           SColumnNode* pCol = (SColumnNode*)pNode;
           if (COLUMN_TYPE_TAG != pCol->colType && PRIMARYKEY_TIMESTAMP_COL_ID == pCol->colId) {
             return generateUsageErrMsg(pCxt->pPlanCxt->pMsg, pCxt->pPlanCxt->msgLen,
@@ -3765,6 +4028,7 @@ static int32_t pdcJoinHandleGrpJoinCond(SOptimizeContext* pCxt, SJoinLogicNode* 
         }
       }
       break;
+    }
     default:
       break;
   }
@@ -4302,22 +4566,6 @@ static int32_t pdcDealJoin(SOptimizeContext* pCxt, SJoinLogicNode* pJoin) {
   if (OPTIMIZE_FLAG_TEST_MASK(pJoin->node.optimizedFlag, OPTIMIZE_FLAG_PUSH_DOWN_CONDE)) {
     return TSDB_CODE_SUCCESS;
   }
-  if (pdcShouldKeepNodeConditionsForExternalSubtree((SLogicNode*)pJoin, "join")) {
-    // Preserve the parent WHERE condition for federated pushdown, but still
-    // split the primary time-key condition from the JOIN ON clause.  The
-    // physical merge join consumes pPrimKeyEqCond to build its timestamp
-    // scale expression; skipping this split makes a cross-precision external
-    // join compare the provider-native timestamp directly with the local one.
-    if (NULL != pJoin->pFullOnCond && !IS_WINDOW_JOIN(pJoin->subType) && NULL == pJoin->addPrimEqCond &&
-        NULL == pJoin->pPrimKeyEqCond) {
-      int32_t code = pdcJoinSplitPrimEqCond(pCxt, pJoin);
-      if (TSDB_CODE_SUCCESS != code) {
-        return code;
-      }
-    }
-    OPTIMIZE_FLAG_SET_MASK(pJoin->node.optimizedFlag, OPTIMIZE_FLAG_PUSH_DOWN_CONDE);
-    return TSDB_CODE_SUCCESS;
-  }
   if (pJoin->joinAlgo != JOIN_ALGO_UNKNOWN) {
     return TSDB_CODE_SUCCESS;
   }
@@ -4330,23 +4578,23 @@ static int32_t pdcDealJoin(SOptimizeContext* pCxt, SJoinLogicNode* pJoin) {
   if (TSDB_CODE_SUCCESS == code) {
     code = pdcJoinCheckAllCond(pCxt, pJoin);
   }
-  if (TSDB_CODE_SUCCESS == code && JOIN_ALGO_THETA == pJoin->joinAlgo) {
-    pJoin->node.requireDataOrder = DATA_ORDER_LEVEL_NONE;
-    pJoin->node.resultDataOrder = DATA_ORDER_LEVEL_NONE;
-    planSetParentOrder((SLogicNode*)pJoin, TSDB_ORDER_NONE, NULL);
-    OPTIMIZE_FLAG_SET_MASK(pJoin->node.optimizedFlag, OPTIMIZE_FLAG_PUSH_DOWN_CONDE);
-    return TSDB_CODE_SUCCESS;
-  }
-
-  if (TSDB_CODE_SUCCESS == code && IS_ASOF_JOIN(pJoin->subType) && NULL != pJoin->pFullOnCond &&
-      NULL == pJoin->addPrimEqCond && NULL == pJoin->pPrimKeyEqCond) {
+  bool keepWhere = TSDB_CODE_SUCCESS == code && pdcShouldKeepNodeConditionsForExternalSubtree((SLogicNode*)pJoin, "join");
+  // Federated pushdown keeps WHERE here. Its merge join still needs the primary timestamp key for precision scaling.
+  if (TSDB_CODE_SUCCESS == code && (keepWhere || IS_ASOF_JOIN(s)) && !IS_WINDOW_JOIN(s) &&
+      JOIN_ALGO_THETA != pJoin->joinAlgo && NULL != pJoin->pFullOnCond && NULL == pJoin->addPrimEqCond &&
+      NULL == pJoin->pPrimKeyEqCond) {
     code = pdcJoinSplitPrimEqCond(pCxt, pJoin);
   }
-  while (true) {
+  while (!keepWhere) {
     if (TSDB_CODE_SUCCESS == code && !pJoin->scalarSubqueryJoin && NULL != pJoin->node.pConditions) {
       if (0 != gJoinWhereOpt[t][s].pushDownFlag) {
         code = pdcJoinSplitCond(pJoin, &pJoin->node.pConditions, &pOnCond, &pLeftChildCond, &pRightChildCond, true);
         if (TSDB_CODE_SUCCESS == code && NULL != pOnCond) {
+          // A WHERE equality moved into ON can supply the first exact key, including after outer-to-inner rewriting.
+          if (JOIN_ALGO_THETA == pJoin->joinAlgo && JOIN_ALGO_THETA != pJoin->joinAlgoHint &&
+              pdcJoinHasHashEqualOnCond(pJoin, pOnCond)) {
+            pJoin->joinAlgo = JOIN_ALGO_UNKNOWN;
+          }
           code = pdcJoinPushDownOnCond(pCxt, pJoin, &pOnCond);
         }
         if (TSDB_CODE_SUCCESS == code && NULL != pLeftChildCond) {
@@ -4374,6 +4622,19 @@ static int32_t pdcDealJoin(SOptimizeContext* pCxt, SJoinLogicNode* pJoin) {
     s = pJoin->subType;
   }
 
+  bool isTheta = JOIN_ALGO_THETA == pJoin->joinAlgo;
+  if (TSDB_CODE_SUCCESS == code && isTheta) {
+    pJoin->node.requireDataOrder = DATA_ORDER_LEVEL_NONE;
+    pJoin->node.resultDataOrder = DATA_ORDER_LEVEL_NONE;
+    planSetParentOrder((SLogicNode*)pJoin, TSDB_ORDER_NONE, NULL);
+  }
+  if (keepWhere) {
+    if (TSDB_CODE_SUCCESS == code) {
+      OPTIMIZE_FLAG_SET_MASK(pJoin->node.optimizedFlag, OPTIMIZE_FLAG_PUSH_DOWN_CONDE);
+    }
+    return code;
+  }
+
   if (TSDB_CODE_SUCCESS == code && NULL != pJoin->pFullOnCond && 0 != gJoinOnOpt[t][s].pushDownFlag) {
     code = pdcJoinSplitCond(pJoin, &pJoin->pFullOnCond, NULL, &pLeftChildCond, &pRightChildCond, false);
     if (TSDB_CODE_SUCCESS == code && NULL != pLeftChildCond) {
@@ -4384,7 +4645,7 @@ static int32_t pdcDealJoin(SOptimizeContext* pCxt, SJoinLogicNode* pJoin) {
     }
   }
 
-  if (TSDB_CODE_SUCCESS == code && NULL != pJoin->pFullOnCond && !IS_WINDOW_JOIN(pJoin->subType) &&
+  if (TSDB_CODE_SUCCESS == code && !isTheta && NULL != pJoin->pFullOnCond && !IS_WINDOW_JOIN(pJoin->subType) &&
       NULL == pJoin->addPrimEqCond && NULL == pJoin->pPrimKeyEqCond) {
     bool errCond = false;
     if (pdcJoinHasPrimEqualCond(pJoin, pJoin->pFullOnCond, &errCond)) {
@@ -4401,7 +4662,7 @@ static int32_t pdcDealJoin(SOptimizeContext* pCxt, SJoinLogicNode* pJoin) {
     SNode* pChild = NULL;
     FOREACH(pChild, pJoin->node.pChildren) {
       if (QUERY_NODE_LOGIC_PLAN_JOIN == nodeType(pChild)) {
-        code = pdcJoinAddParentOnColsToTarget(pCxt, (SJoinLogicNode*)pChild);
+        code = pdcJoinAddParentOnColsToTarget((SJoinLogicNode*)pChild, pJoin);
         if (TSDB_CODE_SUCCESS != code) {
           break;
         }
@@ -4409,8 +4670,12 @@ static int32_t pdcDealJoin(SOptimizeContext* pCxt, SJoinLogicNode* pJoin) {
     }
   }
 
-  if (TSDB_CODE_SUCCESS == code) {
+  if (TSDB_CODE_SUCCESS == code && !isTheta) {
     code = pdcJoinPartEqualOnCond(pCxt, pJoin);
+  }
+
+  if (TSDB_CODE_SUCCESS == code) {
+    code = pdcFilterAsofBuildGroupKeys(pCxt, pJoin);
   }
 
   if (TSDB_CODE_SUCCESS == code) {
@@ -5071,6 +5336,8 @@ static int32_t pdcDealSetOpProject(SOptimizeContext* pCxt, SProjectLogicNode* pS
   return code;
 }
 
+static bool vstableAggShouldBeOptimized(SLogicNode* pNode, void* pCtx);
+
 static int32_t pdcDealProject(SOptimizeContext* pCxt, SProjectLogicNode* pProject) {
   if (NULL == pProject->node.pConditions ||
       OPTIMIZE_FLAG_TEST_MASK(pProject->node.optimizedFlag, OPTIMIZE_FLAG_PUSH_DOWN_CONDE)) {
@@ -5110,6 +5377,13 @@ static int32_t pdcDealProject(SOptimizeContext* pCxt, SProjectLogicNode* pProjec
   }
 
   if (NULL != pChild->pLimit || NULL != pChild->pSlimit) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  // A condition on the result belongs after the stream's source partials
+  // have merged. Pushing it into Aggregate would prevent that rewrite.
+  if (inStreamCalcClause(pCxt->pPlanCxt) && vstableAggShouldBeOptimized(pChild, pCxt)) {
+    OPTIMIZE_FLAG_SET_MASK(pProject->node.optimizedFlag, OPTIMIZE_FLAG_PUSH_DOWN_CONDE);
     return TSDB_CODE_SUCCESS;
   }
 
@@ -5181,17 +5455,10 @@ static int32_t pdcApplyVirtualSourceRange(SVirtualScanLogicNode* pVScan, SScanLo
     pPushCond = NULL;
   }
   if (pVScan->node.precision != pOrgScan->node.precision) {
-    // Skip sentinel values (TSKEY_MIN/TSKEY_MAX = unbounded) - convertTimePrecision
-    // only guards positive overflow, so TSKEY_MIN * 1000 would be signed-overflow UB.
-    // scanoperator.c applies the same guard for its time-window conversion.
     pOrgScan->scanRange.skey =
-        (timeRange.skey == TSKEY_MIN || timeRange.skey == TSKEY_MAX)
-            ? timeRange.skey
-            : convertTimePrecision(timeRange.skey, pVScan->node.precision, pOrgScan->node.precision);
+        convertVtableScanBound(timeRange.skey, pVScan->node.precision, pOrgScan->node.precision, false);
     pOrgScan->scanRange.ekey =
-        (timeRange.ekey == TSKEY_MIN || timeRange.ekey == TSKEY_MAX)
-            ? timeRange.ekey
-            : convertTimePrecision(timeRange.ekey, pVScan->node.precision, pOrgScan->node.precision);
+        convertVtableScanBound(timeRange.ekey, pVScan->node.precision, pOrgScan->node.precision, true);
   } else {
     pOrgScan->scanRange = timeRange;
   }
@@ -5253,9 +5520,8 @@ int32_t planMaterializeVirtualSourcesInTree(SLogicNode* pRoot) {
 }
 
 static int32_t pdcDealVirtualTable(SOptimizeContext* pCxt, SVirtualScanLogicNode* pVScan) {
-  if (virtualScanContainsAlign(pVScan)) {
-    return TSDB_CODE_SUCCESS;
-  }
+  bool align = virtualScanContainsAlign(pVScan);
+  uint8_t mode = ALIGN_SEED_NONE;
   if (NULL == pVScan->node.pConditions || OPTIMIZE_FLAG_TEST_MASK(pVScan->node.optimizedFlag, OPTIMIZE_FLAG_PUSH_DOWN_CONDE) ||
       pVScan->tableType == TSDB_SUPER_TABLE ||
       (pVScan->node.pParent && nodeType(pVScan->node.pParent) == QUERY_NODE_LOGIC_PLAN_DYN_QUERY_CTRL)) {
@@ -5283,7 +5549,12 @@ static int32_t pdcDealVirtualTable(SOptimizeContext* pCxt, SVirtualScanLogicNode
     goto _return1;
   }
 
-  PLAN_ERR_JRET(pushDownCondOptCalcTimeRange(pCxt, &timeRange, &pPrimaryKeyCond, &pPushDownOtherCond, &pRemotePrimaryKeyCond));
+  if (align) {
+    PLAN_ERR_JRET(pdcExtractAlignTimeRange(pCxt, pPrimaryKeyCond, pVScan->pAlignCols, pVScan->node.precision,
+                                           &timeRange, &mode));
+  } else {
+    PLAN_ERR_JRET(pushDownCondOptCalcTimeRange(pCxt, &timeRange, &pPrimaryKeyCond, &pPushDownOtherCond, &pRemotePrimaryKeyCond));
+  }
   if (!IS_TSWINDOW_SPECIFIED(timeRange) && !pRemotePrimaryKeyCond) {
     // no need to push down
     goto _return1;
@@ -5310,17 +5581,20 @@ static int32_t pdcDealVirtualTable(SOptimizeContext* pCxt, SVirtualScanLogicNode
     SScanLogicNode* pOrgScan = (SScanLogicNode*)pChild;
 
     if (pOrgScan->scanType == SCAN_TYPE_EXTERNAL) {
-      if (IS_TSWINDOW_SPECIFIED(timeRange)) {
+      STimeWindow extRange = timeRange;
+      if (mode & ALIGN_SEED_PREV) extRange.skey = TSKEY_MIN;
+      if (mode & ALIGN_SEED_NEXT) extRange.ekey = TSKEY_MAX;
+      if (IS_TSWINDOW_SPECIFIED(extRange)) {
         if (VTABLE_BINDING_REFERENCE == pOrgScan->bindingKind) {
           // REFERENCE renders the virtual-precision range with IS NULL before
           // validating raw timestamps. A local condition would run afterwards.
-          pOrgScan->scanRange.skey = TMAX(pOrgScan->scanRange.skey, timeRange.skey);
-          pOrgScan->scanRange.ekey = TMIN(pOrgScan->scanRange.ekey, timeRange.ekey);
+          pOrgScan->scanRange.skey = TMAX(pOrgScan->scanRange.skey, extRange.skey);
+          pOrgScan->scanRange.ekey = TMIN(pOrgScan->scanRange.ekey, extRange.ekey);
         } else {
           int8_t precision = TSDB_DEFAULT_PRECISION;
           PLAN_ERR_JRET(pdcGetExternalCondPrecision(pOrgScan, &precision));
           PLAN_ERR_JRET(pdcCreateVtableExternalPrimaryCondFromRange(
-              &timeRange, pOrgScan, pVScan->node.precision, precision, &pPushCond));
+              &extRange, pOrgScan, pVScan->node.precision, precision, &pPushCond));
           PLAN_ERR_JRET(nodesMergeNode(&pOrgScan->node.pConditions, &pPushCond));
           pPushCond = NULL;
         }
@@ -5332,11 +5606,20 @@ static int32_t pdcDealVirtualTable(SOptimizeContext* pCxt, SVirtualScanLogicNode
       continue;
     }
 
-    PLAN_ERR_JRET(pdcApplyVirtualSourceRange(pVScan, pOrgScan, timeRange, pRemotePrimaryKeyCond));
+    if (align) {
+      pOrgScan->scanRange = timeRange;
+      if (timeRange.skey <= timeRange.ekey) {
+        pOrgScan->scanRange.skey = convertTimeAlignBound(timeRange.skey, pVScan->node.precision, pOrgScan->node.precision, false);
+        pOrgScan->scanRange.ekey = convertTimeAlignBound(timeRange.ekey, pVScan->node.precision, pOrgScan->node.precision, true);
+      }
+      PLAN_ERR_JRET(pdcAlignSourceCols(pOrgScan, pVScan, mode, false));
+    } else {
+      PLAN_ERR_JRET(pdcApplyVirtualSourceRange(pVScan, pOrgScan, timeRange, pRemotePrimaryKeyCond));
+    }
 
   }
 
-  NODES_DESTORY_NODE(pPrimaryKeyCond);
+  if (!align) NODES_DESTORY_NODE(pPrimaryKeyCond);
   OPTIMIZE_FLAG_SET_MASK(pVScan->node.optimizedFlag, OPTIMIZE_FLAG_PUSH_DOWN_CONDE);
   pCxt->optimized = true;
 
@@ -7409,7 +7692,8 @@ static bool joinCondMayBeOptimized(SLogicNode* pNode, void* pCtx) {
   // local+external JOIN that survives FqPushdown must not have its scanRange
   // overwritten here (ExternalScan pushes time filters via pRemoteLogicPlan,
   // not via SScanLogicNode::scanRange).
-  if (SCAN_TYPE_EXTERNAL == pLScan->scanType || SCAN_TYPE_EXTERNAL == pRScan->scanType) {
+  if (scanContainsAlign(pLScan) || scanContainsAlign(pRScan) ||
+      SCAN_TYPE_EXTERNAL == pLScan->scanType || SCAN_TYPE_EXTERNAL == pRScan->scanType) {
     OPTIMIZE_FLAG_SET_MASK(pNode->optimizedFlag, OPTIMIZE_FLAG_JOIN_COND);
     return false;
   }
@@ -7419,7 +7703,7 @@ static bool joinCondMayBeOptimized(SLogicNode* pNode, void* pCtx) {
       bool   hasExt = false;
       SNode* pSc = NULL;
       FOREACH(pSc, pAllScans) {
-        if (SCAN_TYPE_EXTERNAL == ((SScanLogicNode*)pSc)->scanType) {
+        if (SCAN_TYPE_EXTERNAL == ((SScanLogicNode*)pSc)->scanType || scanContainsAlign((SScanLogicNode*)pSc)) {
           hasExt = true;
           break;
         }
@@ -7436,15 +7720,11 @@ static bool joinCondMayBeOptimized(SLogicNode* pNode, void* pCtx) {
 }
 
 static bool joinCondHasValidPrimKeyCond(SJoinLogicNode* pJoin) {
-  if (pJoin->pPrimKeyEqCond && QUERY_NODE_OPERATOR == nodeType(pJoin->pPrimKeyEqCond)) {
-    SOperatorNode* pOp = (SOperatorNode*)pJoin->pPrimKeyEqCond;
-    if ((pOp->pLeft && QUERY_NODE_COLUMN != nodeType(pOp->pLeft)) ||
-        (pOp->pRight && QUERY_NODE_COLUMN != nodeType(pOp->pRight))) {
-      return false;
-    }
-  }
-
-  return true;
+  if (!joinCondHasPrimKeyColumnCond(pJoin)) return false;
+  SOperatorNode* pOp = (SOperatorNode*)pJoin->pPrimKeyEqCond;
+  // Scan ranges constrain physical timestamps, even for event-time joins.
+  return PRIMARYKEY_TIMESTAMP_COL_ID == ((SColumnNode*)pOp->pLeft)->colId &&
+         PRIMARYKEY_TIMESTAMP_COL_ID == ((SColumnNode*)pOp->pRight)->colId;
 }
 
 static void joinCondMergeScanRange(STimeWindow* pDst, STimeWindow* pSrc) {
@@ -7563,6 +7843,9 @@ static bool asofJoinCondMayBeOptimized(SLogicNode* pNode, void* pCtx) {
 }
 
 static bool asofJoinDeriveMatchedScanRange(SJoinLogicNode* pJoin, SScanLogicNode* pLScan, SScanLogicNode* pRScan) {
+  if (scanContainsAlign(pLScan) || scanContainsAlign(pRScan)) {
+    return false;
+  }
   STimeWindow* pProbeRange = NULL;
   STimeWindow* pMatchedRange = NULL;
 
@@ -15185,6 +15468,77 @@ _return:
   return code;
 }
 
+static bool isStrictUnaryMath(const SFunctionNode* pFunc) {
+  if (1 != LIST_LENGTH(pFunc->pParameterList)) return false;
+  switch (pFunc->funcType) {
+    case FUNCTION_TYPE_ABS:
+    case FUNCTION_TYPE_SQRT:
+    case FUNCTION_TYPE_CEIL:
+    case FUNCTION_TYPE_FLOOR:
+    case FUNCTION_TYPE_ROUND:
+    case FUNCTION_TYPE_LOG:
+    case FUNCTION_TYPE_LN:
+    case FUNCTION_TYPE_EXP:
+    case FUNCTION_TYPE_SIN:
+    case FUNCTION_TYPE_COS:
+    case FUNCTION_TYPE_TAN:
+    case FUNCTION_TYPE_ASIN:
+    case FUNCTION_TYPE_ACOS:
+    case FUNCTION_TYPE_ATAN:
+    case FUNCTION_TYPE_DEGREES:
+    case FUNCTION_TYPE_RADIANS:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// WHEN predicates may depend on the current window but must not inspect
+// virtual-table identity, tags or values from another runtime binding.
+static EDealRes checkSelectorFunction(SNode* node, void* context) {
+  if (nodeType(node) != QUERY_NODE_FUNCTION) return DEAL_RES_CONTINUE;
+  SFunctionNode* func = (SFunctionNode*)node;
+  if (isStrictUnaryMath(func) || func->funcType == FUNCTION_TYPE_TWSTART || func->funcType == FUNCTION_TYPE_TWEND ||
+      func->funcType == FUNCTION_TYPE_TWDURATION || func->funcType == FUNCTION_TYPE_TWROWNUM) {
+    return DEAL_RES_CONTINUE;
+  }
+  *(bool*)context = true;
+  return DEAL_RES_END;
+}
+
+// At timestamps supplied only by another source the virtual row still has
+// a timestamp. A pushed selector must ignore that row for every CASE arm.
+static bool selectorNullOnMissingSource(SNode* pExpr) {
+  if (!pExpr) return false;
+  switch (nodeType(pExpr)) {
+    case QUERY_NODE_COLUMN: {
+      SColumnNode* col = (SColumnNode*)pExpr;
+      return COLUMN_TYPE_COLUMN == col->colType && !col->isPrimTs && col->colId > PRIMARYKEY_TIMESTAMP_COL_ID;
+    }
+    case QUERY_NODE_VALUE:
+      return ((SValueNode*)pExpr)->isNull;
+    case QUERY_NODE_CASE_WHEN: {
+      SCaseWhenNode* expr = (SCaseWhenNode*)pExpr;
+      SNode* arm = NULL;
+      FOREACH(arm, expr->pWhenThenList) {
+        if (!selectorNullOnMissingSource(((SWhenThenNode*)arm)->pThen)) return false;
+      }
+      return !expr->pElse || selectorNullOnMissingSource(expr->pElse);
+    }
+    case QUERY_NODE_OPERATOR: {
+      SOperatorNode* op = (SOperatorNode*)pExpr;
+      if (op->opType != OP_TYPE_MINUS && (op->opType < OP_TYPE_ADD || op->opType > OP_TYPE_REM)) return false;
+      return selectorNullOnMissingSource(op->pLeft) || selectorNullOnMissingSource(op->pRight);
+    }
+    case QUERY_NODE_FUNCTION: {
+      SFunctionNode* func = (SFunctionNode*)pExpr;
+      return isStrictUnaryMath(func) && selectorNullOnMissingSource(nodesListGetNode(func->pParameterList, 0));
+    }
+    default:
+      return false;
+  }
+}
+
 static bool pdaSelectInputsAreIndependent(SAggLogicNode* pAgg, SVirtualScanLogicNode* pVScan) {
   if (virtualScanContainsAlign(pVScan) || pVScan->hasFilterCond || NULL != pVScan->node.pConditions ||
       NULL != pVScan->node.pLimit || NULL != pVScan->node.pSlimit) {
@@ -15195,8 +15549,9 @@ static bool pdaSelectInputsAreIndependent(SAggLogicNode* pAgg, SVirtualScanLogic
   FOREACH(pAggFunc, pAgg->pAggFuncs) {
     SFunctionNode* pFunc = (SFunctionNode*)pAggFunc;
     int32_t numParams = (FUNCTION_TYPE_FIRST == pFunc->funcType || FUNCTION_TYPE_LAST == pFunc->funcType) ? 2 : 1;
-    if (pFunc->isDistinct || LIST_LENGTH(pFunc->pParameterList) != numParams ||
-        QUERY_NODE_COLUMN != nodeType(nodesListGetNode(pFunc->pParameterList, 0))) {
+    if (pFunc->isDistinct || LIST_LENGTH(pFunc->pParameterList) != numParams) return false;
+    SNode* value = nodesListGetNode(pFunc->pParameterList, 0);
+    if (QUERY_NODE_COLUMN != nodeType(value) && (numParams != 2 || !selectorNullOnMissingSource(value))) {
       return false;
     }
   }
@@ -15223,6 +15578,8 @@ static bool pdaMayBeOptimized(SLogicNode* pNode, void* pCtx) {
     return false;
   }
 
+  if (OPTIMIZE_FLAG_TEST_MASK(pNode->optimizedFlag, OPTIMIZE_FLAG_PDA_MISS)) return false;
+
   SVirtualScanLogicNode* pVScan = (SVirtualScanLogicNode*)nodesListGetNode(pNode->pChildren, 0);
   SNodeList* sources = pVScan->pDeferredSourceScans ? pVScan->pDeferredSourceScans : pVScan->node.pChildren;
   if (LIST_LENGTH(sources) < 2) return false;
@@ -15248,6 +15605,10 @@ static bool pdaMayBeOptimized(SLogicNode* pNode, void* pCtx) {
   bool            hasSelectFunc = false;
   FOREACH(pAggFunc, pAgg->pAggFuncs) {
     SFunctionNode *pFunc = (SFunctionNode *)pAggFunc;
+    if (inStreamCalcClause(((SOptimizeContext*)pCtx)->pPlanCxt) &&
+        FUNCTION_TYPE_LAST != pFunc->funcType && FUNCTION_TYPE_FIRST != pFunc->funcType) {
+      return false;
+    }
     // REPEAT_SCAN_FUNC (exact PERCENTILE) is single-table two-pass only: it has no
     // partial/merge func pair, so PushDownAgg must not distribute it per origin scan.
     // Leave the AGG -> VirtualScan shape to the VtableTwoPass rule instead.
@@ -15388,11 +15749,16 @@ typedef struct SPdaRewriteCxt {
   int32_t         code;
 } SPdaRewriteCxt;
 
-static EDealRes pdaRewriteExternalColumn(SNode** ppNode, void* pContext) {
+static EDealRes pdaRewriteSourceColumn(SNode** ppNode, void* pContext) {
   if (QUERY_NODE_COLUMN != nodeType(*ppNode)) return DEAL_RES_CONTINUE;
 
   SPdaRewriteCxt* pCxt = (SPdaRewriteCxt*)pContext;
-  SNode*          pScanCol = findDepScanCol(pCxt->pScan, (SColumnNode*)*ppNode);
+  SColumnNode*    col = (SColumnNode*)*ppNode;
+  if (col->colType == COLUMN_TYPE_PLACE_HOLDER) return DEAL_RES_CONTINUE;
+  bool primary = col->isPrimTs || col->colId == PRIMARYKEY_TIMESTAMP_COL_ID;
+  SNode* pScanCol = primary && SCAN_TYPE_EXTERNAL != pCxt->pScan->scanType
+                        ? findPrimaryTsScanCol(pCxt->pScan)
+                        : findDepScanCol(pCxt->pScan, col);
   if (NULL == pScanCol) return DEAL_RES_CONTINUE;
 
   SNode* pNew = NULL;
@@ -15403,39 +15769,33 @@ static EDealRes pdaRewriteExternalColumn(SNode** ppNode, void* pContext) {
   return DEAL_RES_IGNORE_CHILD;
 }
 
-static int32_t mergeAggFuncToAggNode(SAggLogicNode* pAgg, SFunctionNode* pFunc, SScanLogicNode* pScan) {
-  int32_t code = TSDB_CODE_SUCCESS;
-  SNode  *ppFuncNode = NULL;
-  PLAN_ERR_JRET(nodesCloneNode((SNode *)pFunc, &ppFuncNode));
-  if (FUNCTION_TYPE_FIRST == pFunc->funcType || FUNCTION_TYPE_LAST == pFunc->funcType) {
-    SFunctionNode* pNewFunc = (SFunctionNode*)ppFuncNode;
-    SListCell* pTsCell = nodesListGetCell(pNewFunc->pParameterList, 1);
+static int32_t mergeAggFuncToAggNode(SAggLogicNode* pAgg, SFunctionNode** ppFunc, SScanLogicNode* pScan) {
+  SFunctionNode* pFunc = *ppFunc;
+  bool selector = FUNCTION_TYPE_FIRST == pFunc->funcType || FUNCTION_TYPE_LAST == pFunc->funcType;
+  if (selector) {
+    SListCell* pTsCell = nodesListGetCell(pFunc->pParameterList, 1);
     SNode* pTs = NULL;
-    PLAN_ERR_JRET(nodesCloneNode(findPrimaryTsScanCol(pScan), &pTs));
+    PLAN_ERR_RET(nodesCloneNode(findPrimaryTsScanCol(pScan), &pTs));
     nodesDestroyNode(pTsCell->pNode);
     pTsCell->pNode = pTs;
   }
-  if (SCAN_TYPE_EXTERNAL == pScan->scanType) {
+  if (SCAN_TYPE_EXTERNAL == pScan->scanType ||
+      (selector && QUERY_NODE_COLUMN != nodeType(nodesListGetNode(pFunc->pParameterList, 0)))) {
     SPdaRewriteCxt cxt = {.pScan = pScan, .code = TSDB_CODE_SUCCESS};
-    nodesRewriteExpr(&ppFuncNode, pdaRewriteExternalColumn, &cxt);
-    PLAN_ERR_JRET(cxt.code);
+    nodesRewriteExprs(pFunc->pParameterList, pdaRewriteSourceColumn, &cxt);
+    PLAN_ERR_RET(cxt.code);
   }
-  PLAN_ERR_JRET(nodesListMakeAppend(&pAgg->pAggFuncs, (SNode *)ppFuncNode));
-  pAgg->hasLast |= fmIsLastFunc(((SFunctionNode *)ppFuncNode)->funcId);
-  pAgg->hasLastRow |= fmIsLastRowFunc(((SFunctionNode *)ppFuncNode)->funcId);
-  pAgg->hasTimeLineFunc |= fmIsTimelineFunc(((SFunctionNode *)ppFuncNode)->funcId);
-  pAgg->onlyHasKeepOrderFunc &= fmIsKeepOrderFunc((SFunctionNode *)ppFuncNode);
+  PLAN_ERR_RET(nodesListMakeAppend(&pAgg->pAggFuncs, (SNode*)pFunc));
+  *ppFunc = NULL;
+  pAgg->hasLast |= fmIsLastFunc(pFunc->funcId);
+  pAgg->hasLastRow |= fmIsLastRowFunc(pFunc->funcId);
+  pAgg->hasTimeLineFunc |= fmIsTimelineFunc(pFunc->funcId);
+  pAgg->onlyHasKeepOrderFunc &= fmIsKeepOrderFunc(pFunc);
   pAgg->hasGroupKeyOptimized = false;
   pAgg->hasGroup = false;
   pAgg->isGroupTb = false;
   pAgg->isPartTb = false;
-  return code;
-_return:
-  nodesDestroyNode(ppFuncNode);
-  if (TSDB_CODE_SUCCESS != code) {
-    planError("%s failed since %s", __func__, tstrerror(code));
-  }
-  return code;
+  return TSDB_CODE_SUCCESS;
 }
 
 static void pdaRemoveSyntheticRemotePkSort(SScanLogicNode* pScan) {
@@ -15500,28 +15860,58 @@ static int32_t indexPdaSources(SVirtualScanLogicNode* pVScan, SHashObj* origins,
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t rebuildPlanForPdaOptimize(SColumnNode* col, SFunctionNode* func, SHashObj* origins,
-                                         SHashObj* groups, bool* skipped) {
+typedef struct {
+  SVirtualScanLogicNode* vscan;
+  SHashObj*              columns;
+  SHashObj*              origins;
+  SScanLogicNode*        source;
+  bool                   rejected;
+} SPdaInput;
+
+// Resolve the value and its WHEN predicates together. The implicit timestamp
+// is bound separately, once we know which source owns the value.
+static EDealRes pdaResolveInput(SNode* node, void* context) {
+  SPdaInput* input = context;
+  if (nodeType(node) != QUERY_NODE_COLUMN) return checkSelectorFunction(node, &input->rejected);
+  SColumnNode* col = (SColumnNode*)node;
+  if (col->colType == COLUMN_TYPE_PLACE_HOLDER) return DEAL_RES_CONTINUE;
+  if (col->colType != COLUMN_TYPE_COLUMN) {
+    input->rejected = true;
+    return DEAL_RES_END;
+  }
+  if (col->isPrimTs || col->colId == PRIMARYKEY_TIMESTAMP_COL_ID) return DEAL_RES_CONTINUE;
+
+  SColumnNode** vcol = taosHashGet(input->columns, &col->colId, sizeof(col->colId));
+  if (vcol && strcmp((*vcol)->colName, col->colName) == 0) {
+    copyPdaColumnRef(col, *vcol);
+  } else {
+    syncPdaColumnRef(input->vscan, col);
+  }
   SPdaColumnKey key;
   size_t len = pdaColumnKey(&key, col->refSourceName, col->refDbName, col->refTableName, col->refColName);
-  SScanLogicNode** origin = col->hasRef ? taosHashGet(origins, key.bytes, len) : NULL;
-  if (!origin) {
-    *skipped = true;
-    return TSDB_CODE_SUCCESS;
+  SScanLogicNode** source = col->hasRef ? taosHashGet(input->origins, key.bytes, len) : NULL;
+  if (!source || (input->source && input->source != *source)) {
+    input->rejected = true;
+    return DEAL_RES_END;
   }
-  SAggLogicNode** group = taosHashGet(groups, origin, POINTER_BYTES);
-  if (group) return mergeAggFuncToAggNode(*group, func, *origin);
+  input->source = *source;
+  return DEAL_RES_CONTINUE;
+}
+
+static int32_t rebuildPlanForPdaOptimize(SScanLogicNode* source, SFunctionNode** ppFunc, SHashObj* groups) {
+  SAggLogicNode** group = taosHashGet(groups, &source, POINTER_BYTES);
+  if (group) return mergeAggFuncToAggNode(*group, ppFunc, source);
 
   int32_t code = TSDB_CODE_SUCCESS;
   SAggLogicNode* agg = NULL;
   SScanLogicNode* scan = NULL;
-  PLAN_ERR_JRET(nodesCloneNode((SNode*)*origin, (SNode**)&scan));
+  PLAN_ERR_JRET(nodesCloneNode((SNode*)source, (SNode**)&scan));
   pdaRemoveSyntheticRemotePkSort(scan);
   PLAN_ERR_JRET(nodesMakeNode(QUERY_NODE_LOGIC_PLAN_AGG, (SNode**)&agg));
-  PLAN_ERR_JRET(mergeAggFuncToAggNode(agg, func, scan));
+  PLAN_ERR_JRET(mergeAggFuncToAggNode(agg, ppFunc, scan));
   PLAN_ERR_JRET(nodesListMakeAppend(&agg->node.pChildren, (SNode*)scan));
   scan = NULL;
-  PLAN_ERR_JRET(taosHashPut(groups, origin, POINTER_BYTES, &agg, POINTER_BYTES));
+  PLAN_ERR_JRET(taosHashPut(groups, &source, POINTER_BYTES, &agg, POINTER_BYTES));
   return TSDB_CODE_SUCCESS;
 _return:
   nodesDestroyNode((SNode*)scan);
@@ -15546,18 +15936,14 @@ static void destroyAggLogicNode(void* data) {
 //       \> Agg -> TableScan
 //       \> Agg -> TableScan
 
-static int32_t pdaOptimize(SOptimizeContext* pCxt, SLogicSubplan* pLogicSubplan) {
+static int32_t pdaTryAggregate(SOptimizeContext* pCxt, SLogicSubplan* pLogicSubplan, SAggLogicNode* pAgg) {
   int32_t          code = TSDB_CODE_SUCCESS;
   SMergeLogicNode* pMerge = NULL;
-  SAggLogicNode*   pAgg = (SAggLogicNode*)optFindPossibleNode(pLogicSubplan->pNode, pdaMayBeOptimized, &code);
-  if (NULL == pAgg) {
-    return code;
-  }
+  SFunctionNode*   copy = NULL;
 
   SVirtualScanLogicNode *pVScan = (SVirtualScanLogicNode*)nodesListGetNode(pAgg->node.pChildren, 0);
   PLAN_ERR_RET(planMaterializeVirtualScanSources(pVScan));
   SNode                 *pAggFunc = NULL;
-  bool                   skipped = false;
   SHashObj              *pAggNodeMap = taosHashInit(LIST_LENGTH(pAgg->pAggFuncs), taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), true, HASH_ENTRY_LOCK);
   int32_t sourceCount = LIST_LENGTH(pVScan->node.pChildren);
   SHashObj* origins = taosHashInit(sourceCount, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false, HASH_NO_LOCK);
@@ -15568,35 +15954,22 @@ static int32_t pdaOptimize(SOptimizeContext* pCxt, SLogicSubplan* pLogicSubplan)
 
   PLAN_ERR_JRET(indexPdaSources(pVScan, origins, columns));
   FOREACH(pAggFunc, pAgg->pAggFuncs) {
-    SFunctionNode *pFunc = (SFunctionNode *)pAggFunc;
-    SNode         *pParam = NULL;
-    FOREACH(pParam, pFunc->pParameterList) {
-      if ((FUNCTION_TYPE_FIRST == pFunc->funcType || FUNCTION_TYPE_LAST == pFunc->funcType) &&
-          pParam != nodesListGetNode(pFunc->pParameterList, 0)) {
-        // The remaining parameters identify the source row, not another source.
-        continue;
-      }
-      if (QUERY_NODE_COLUMN == nodeType(pParam)) {
-        SColumnNode *pCol = (SColumnNode *)pParam;
-        SColumnNode** vcol = taosHashGet(columns, &pCol->colId, sizeof(pCol->colId));
-        if (vcol && strcmp((*vcol)->colName, pCol->colName) == 0) {
-          copyPdaColumnRef(pCol, *vcol);
-        } else {
-          syncPdaColumnRef(pVScan, pCol);
-        }
-        if (pCol->colType == COLUMN_TYPE_TAG) {
-          // If the column is a tag column, we should not optimize the aggregation. Since tag will be read from the
-          // virtual tablescan operator.
-          goto _return;
-        }
-        PLAN_ERR_JRET(rebuildPlanForPdaOptimize(pCol, pFunc, origins, pAggNodeMap, &skipped));
-        if (skipped) {
-          // An agg func has no source-table scan (e.g. COUNT(*) -> COUNT(ts)); rewriting without it
-          // would produce a plan with fewer outputs than the original agg. Bail out entirely.
-          goto _return;
-        }
+    // Resolve bindings on a private copy. A later miss must leave the
+    // original aggregate usable above VirtualScan.
+    PLAN_ERR_JRET(nodesCloneNode(pAggFunc, (SNode**)&copy));
+    SPdaInput input = {.vscan = pVScan, .columns = columns, .origins = origins};
+    if (FUNCTION_TYPE_FIRST == copy->funcType || FUNCTION_TYPE_LAST == copy->funcType) {
+      nodesWalkExpr(nodesListGetNode(copy->pParameterList, 0), pdaResolveInput, &input);
+    } else {
+      SNode* param = NULL;
+      FOREACH(param, copy->pParameterList) {
+        if (QUERY_NODE_VALUE == nodeType(param)) continue;
+        if (QUERY_NODE_COLUMN != nodeType(param) || input.source) goto _return;
+        pdaResolveInput(param, &input);
       }
     }
+    if (input.rejected || !input.source) goto _return;
+    PLAN_ERR_JRET(rebuildPlanForPdaOptimize(input.source, &copy, pAggNodeMap));
   }
 
   if (taosHashGetSize(pAggNodeMap) != LIST_LENGTH(pVScan->node.pChildren)) {
@@ -15645,11 +16018,23 @@ static int32_t pdaOptimize(SOptimizeContext* pCxt, SLogicSubplan* pLogicSubplan)
   return code;
 _return:
   nodesDestroyNode((SNode*)pMerge);
-  taosHashSetFreeFp(pAggNodeMap, destroyAggLogicNode);
+  nodesDestroyNode((SNode*)copy);
+  if (pAggNodeMap) taosHashSetFreeFp(pAggNodeMap, destroyAggLogicNode);
   taosHashCleanup(origins);
   taosHashCleanup(columns);
   taosHashCleanup(pAggNodeMap);
   return code;
+}
+
+static int32_t pdaOptimize(SOptimizeContext* pCxt, SLogicSubplan* pLogicSubplan) {
+  SAggLogicNode* agg = NULL;
+  while ((agg = (SAggLogicNode*)optFindPossibleNode(pLogicSubplan->pNode, pdaMayBeOptimized, pCxt)) != NULL) {
+    PLAN_ERR_RET(pdaTryAggregate(pCxt, pLogicSubplan, agg));
+    if (pCxt->optimized) break;
+    // A missing binding is local to this candidate, e.g. one arm of UNION ALL.
+    OPTIMIZE_FLAG_SET_MASK(agg->node.optimizedFlag, OPTIMIZE_FLAG_PDA_MISS);
+  }
+  return TSDB_CODE_SUCCESS;
 }
 
 static bool functionHasTagOrPkParam(SFunctionNode* pFunc) {
@@ -16019,6 +16404,23 @@ static bool vtableWindowFuncCanSplit(const SFunctionNode* pFunc) {
   return hasColumn;
 }
 
+static bool hasEffectiveStateWindowLimit(int32_t type, int32_t count, int64_t duration) {
+  bool hasCount = count > 0;
+  bool hasDuration = duration > 0;
+  switch (type) {
+    case TRUE_FOR_COUNT_ONLY:
+      return hasCount;
+    case TRUE_FOR_DURATION_ONLY:
+      return hasDuration;
+    case TRUE_FOR_AND:
+      return hasCount || hasDuration;
+    case TRUE_FOR_OR:
+      return hasCount && hasDuration;
+    default:
+      return false;
+  }
+}
+
 static bool vtableWindowMayBeOptimized(SLogicNode* pNode, void* pCtx) {
   if (OPTIMIZE_FLAG_TEST_MASK(pNode->optimizedFlag, OPTIMIZE_FLAG_VTB_WINDOW)) {
     return false;
@@ -16040,10 +16442,12 @@ static bool vtableWindowMayBeOptimized(SLogicNode* pNode, void* pCtx) {
     return false;
   }
 
+  // Plain multi-source virtual scans may have moved their origins to the
+  // deferred list before this optimization runs. Inspect the same list that
+  // planMaterializeVirtualScanSources() restores after admission.
+  SNodeList*      pSources = pVScan->pDeferredSourceScans ? pVScan->pDeferredSourceScans : pVScan->node.pChildren;
   SScanLogicNode* pOnlyOrigin =
-      1 == LIST_LENGTH(pVScan->node.pChildren)
-          ? (SScanLogicNode*)nodesListGetNode(pVScan->node.pChildren, 0)
-          : NULL;
+      1 == LIST_LENGTH(pSources) ? (SScanLogicNode*)nodesListGetNode(pSources, 0) : NULL;
   if (NULL != pOnlyOrigin && QUERY_NODE_LOGIC_PLAN_SCAN == nodeType(pOnlyOrigin) &&
       SCAN_TYPE_EXTERNAL == pOnlyOrigin->scanType) {
     // Splitting a single external input into a boundary scan and a
@@ -16054,15 +16458,30 @@ static bool vtableWindowMayBeOptimized(SLogicNode* pNode, void* pCtx) {
   }
 
   SNode* pOrigin = NULL;
-  FOREACH(pOrigin, pVScan->node.pChildren) {
-    if (QUERY_NODE_LOGIC_PLAN_SCAN == nodeType(pOrigin) &&
-        !externalScanSafeForVtableWindow((SScanLogicNode*)pOrigin)) {
-      return false;
+  FOREACH(pOrigin, pSources) {
+    if (QUERY_NODE_LOGIC_PLAN_SCAN == nodeType(pOrigin)) {
+      SScanLogicNode* pOriginScan = (SScanLogicNode*)pOrigin;
+      if (SCAN_TYPE_EXTERNAL != pOriginScan->scanType &&
+          pOriginScan->node.precision > pVScan->node.precision) {
+        // A finer source can emit several physical rows for one virtual tick.
+        // State-window pushdown would filter and open windows on those raw rows
+        // before VirtualScan merges them, so keep the merged path.
+        return false;
+      }
+      if (!externalScanSafeForVtableWindow(pOriginScan)) {
+        return false;
+      }
     }
   }
 
   SWindowLogicNode* pWindow = (SWindowLogicNode*)pNode;
   if (pWindow->winType != WINDOW_TYPE_STATE) {
+    return false;
+  }
+  if (hasEffectiveStateWindowLimit(pWindow->startTrueForType, pWindow->startTrueForCount,
+                                   pWindow->startTrueForDuration) ||
+      hasEffectiveStateWindowLimit(pWindow->endTrueForType, pWindow->endTrueForCount,
+                                   pWindow->endTrueForDuration)) {
     return false;
   }
   if (pWindow->pStateExprs == NULL || LIST_LENGTH(pWindow->pStateExprs) < 1) {
@@ -16382,7 +16801,9 @@ static int32_t generateMergeNodeForExtWindows(SHashObj* pExtWinMap, SArray* pExt
     PLAN_ERR_JRET(createColumnByRewriteExprs((*pExtWindow)->pFuncs, &(*pExtWindow)->node.pTargets));
     PLAN_ERR_JRET(nodesListMakeAppend(&pMerge->node.pChildren, (SNode*)*pExtWindow));
     FOREACH(pNode, (*pExtWindow)->node.pTargets) {
-      PLAN_ERR_JRET(nodesListMakeStrictAppend(&pMerge->node.pTargets, pNode));
+      SNode* pTarget = NULL;
+      PLAN_ERR_JRET(nodesCloneNode(pNode, &pTarget));
+      PLAN_ERR_JRET(nodesListMakeStrictAppend(&pMerge->node.pTargets, pTarget));
     }
   }
   *ppMerge = pMerge;
@@ -16487,7 +16908,7 @@ static int32_t vtableWindowOptimize(SOptimizeContext* pCxt, SLogicSubplan* pLogi
 
   PLAN_ERR_JRET(nodesCloneList(pNewWindow->node.pTargets, &pDynWindowNode->node.pTargets));
 
-  nodesDestroyList(pNewWindow->node.pTargets);
+  NODES_DESTORY_LIST(pNewWindow->node.pTargets);
 
   // re-generate target columns for new window node
   PLAN_ERR_JRET(createColumnByRewriteExprs(pNewWindow->pFuncs, &pNewWindow->node.pTargets));
@@ -16775,6 +17196,12 @@ static bool intervalWindowHasFill(const SWindowLogicNode* pWindow) {
   return pUp != NULL && nodeType(pUp) == QUERY_NODE_LOGIC_PLAN_FILL;
 }
 
+// Aggregate and window pushdown rebuild the dynamic source list from value targets.
+// A compact TIME_ALIGN scan can also need timestamps from unprojected sources.
+static bool vstablePushdownLosesAlign(const SDynQueryCtrlLogicNode* ctrl, const SVirtualScanLogicNode* scan) {
+  return (ctrl->qType == DYN_QTYPE_VTB_SCAN && ctrl->vtbScan.numValueCols > 0) || virtualScanContainsAlign(scan);
+}
+
 static bool vstableWindowMayBeOptimized(SLogicNode* pNode, void* pCtx) {
   if (OPTIMIZE_FLAG_TEST_MASK(pNode->optimizedFlag, OPTIMIZE_FLAG_VTB_WINDOW)) {
     return false;
@@ -16786,6 +17213,13 @@ static bool vstableWindowMayBeOptimized(SLogicNode* pNode, void* pCtx) {
 
   SWindowLogicNode* pWindow = (SWindowLogicNode*)pNode;
   if (pWindow->winType == WINDOW_TYPE_INTERVAL && intervalWindowHasFill(pWindow)) {
+    return false;
+  }
+  if (pWindow->winType == WINDOW_TYPE_STATE &&
+      (hasEffectiveStateWindowLimit(pWindow->startTrueForType, pWindow->startTrueForCount,
+                                    pWindow->startTrueForDuration) ||
+       hasEffectiveStateWindowLimit(pWindow->endTrueForType, pWindow->endTrueForCount,
+                                    pWindow->endTrueForDuration))) {
     return false;
   }
 
@@ -16809,7 +17243,7 @@ static bool vstableWindowMayBeOptimized(SLogicNode* pNode, void* pCtx) {
       NULL != ((SVirtualScanLogicNode*)pVirtualScan)->node.pConditions) {
     return false;
   }
-  if (virtualScanContainsAlign((SVirtualScanLogicNode*)pVirtualScan)) {
+  if (vstablePushdownLosesAlign(pDynCtrl, (SVirtualScanLogicNode*)pVirtualScan)) {
     return false;
   }
 
@@ -17820,7 +18254,7 @@ static int32_t vstableRewritePartialFuncForScan(SFunctionNode* pFunc, SScanLogic
     // the final LAST_ROW merge.
     SPdaRewriteCxt cxt = {.pScan = pScan, .code = TSDB_CODE_SUCCESS};
     SNode* pNode = (SNode*)pFunc;
-    nodesRewriteExpr(&pNode, pdaRewriteExternalColumn, &cxt);
+    nodesRewriteExpr(&pNode, pdaRewriteSourceColumn, &cxt);
     PLAN_ERR_JRET(cxt.code);
   } else {
     SVstbNullRewriteCxt cxt = {.code = TSDB_CODE_SUCCESS};
@@ -18464,9 +18898,58 @@ static bool vstableWindowSortMayBeOptimized(SLogicNode* pNode, void* pCtx) {
   return true;
 }
 
+static bool vstableStreamWindowUseMergeOrder(const SPlanStreamContext* pStream, SWindowLogicNode* pWindow) {
+  if (!pStream->isCalc || pStream->enableMultiGroupCalc || pStream->triggerWinType != QUERY_NODE_STATE_WINDOW ||
+      LIST_LENGTH(pStream->pTriggerPartitionList) != 1 || pWindow->winType != WINDOW_TYPE_EXTERNAL ||
+      pWindow->extWinInputMode != EXT_WIN_INPUT_WINDOW_BOUND || pWindow->pSubquery != NULL ||
+      pWindow->calcWithPartition || pWindow->needGroupSort || pWindow->pTspk == NULL ||
+      nodeType(pWindow->pTspk) != QUERY_NODE_COLUMN ||
+      ((const SColumnNode*)pWindow->pTspk)->colId != PRIMARYKEY_TIMESTAMP_COL_ID) {
+    return false;
+  }
+
+  const SNode* pPartition = nodesListGetNode(pStream->pTriggerPartitionList, 0);
+  if (pPartition == NULL ||
+      !((nodeType(pPartition) == QUERY_NODE_FUNCTION &&
+         ((const SFunctionNode*)pPartition)->funcType == FUNCTION_TYPE_TBNAME) ||
+        (nodeType(pPartition) == QUERY_NODE_COLUMN &&
+         ((const SColumnNode*)pPartition)->colType == COLUMN_TYPE_TBNAME))) {
+    return false;
+  }
+
+  // The caller matched a window on top of a virtual-table dynamic scan.
+  SDynQueryCtrlLogicNode* pDyn = (SDynQueryCtrlLogicNode*)nodesListGetNode(pWindow->node.pChildren, 0);
+  SNode* pChild = nodesListGetNode(pDyn->node.pChildren, 0);
+  if (!pDyn->dynTbname || pDyn->vtbScan.batchProcessChild || pDyn->vtbScan.hasPartition || pChild == NULL ||
+      nodeType(pChild) != QUERY_NODE_LOGIC_PLAN_VIRTUAL_TABLE_SCAN) {
+    return false;
+  }
+
+  SVirtualScanLogicNode* pScan = (SVirtualScanLogicNode*)pChild;
+  if (pScan->pAlignCols != NULL || pScan->pDeferredSourceScans != NULL || !sortPriKeyOptCanOrderVirtualScan(pScan) ||
+      !setVirtualScanOrder(pScan, ORDER_ASC)) {
+    return false;
+  }
+
+  // %%tbname binds one virtual child per calculation. VirtualScan merges its
+  // per-source sorted streams across vgroups before returning that child's rows.
+  pScan->node.resultDataOrder = DATA_ORDER_LEVEL_GLOBAL;
+  pDyn->node.inputTsOrder = ORDER_ASC;
+  pDyn->node.outputTsOrder = ORDER_ASC;
+  pDyn->node.resultDataOrder = DATA_ORDER_LEVEL_GLOBAL;
+  pWindow->node.inputTsOrder = ORDER_ASC;
+  return true;
+}
+
 static int32_t vstableWindowSortOptimize(SOptimizeContext* pCxt, SLogicSubplan* pLogicSubplan) {
   SWindowLogicNode* pWindow = (SWindowLogicNode*)optFindPossibleNode(pLogicSubplan->pNode, vstableWindowSortMayBeOptimized, NULL);
   if (NULL == pWindow) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (vstableStreamWindowUseMergeOrder(&pCxt->pPlanCxt->streamCxt, pWindow)) {
+    OPTIMIZE_FLAG_SET_MASK(pWindow->node.optimizedFlag, OPTIMIZE_FLAG_VTB_WINDOW);
+    pCxt->optimized = true;
     return TSDB_CODE_SUCCESS;
   }
 
@@ -18698,6 +19181,29 @@ static bool vscanRefsInterleaveSourceTables(SVirtualScanLogicNode* pVscan) {
   return interleaved;
 }
 
+static bool streamSelectorsCanPushDown(SAggLogicNode* agg, SVirtualScanLogicNode* scan) {
+  SNode* node = NULL;
+  FOREACH(node, agg->pAggFuncs) {
+    SFunctionNode* func = (SFunctionNode*)node;
+    if (func->isDistinct || LIST_LENGTH(func->pParameterList) != 2) return false;
+    SNode* value = nodesListGetNode(func->pParameterList, 0);
+    // FIRST needs a one-to-one timestamp mapping. Counts, extrema and
+    // row selectors cannot run on samples before virtual row assembly.
+    if (func->funcType == FUNCTION_TYPE_FIRST) {
+      if (!scan->sameRefPrecision || nodeType(value) != QUERY_NODE_COLUMN) return false;
+    } else if (func->funcType != FUNCTION_TYPE_LAST) {
+      return false;
+    }
+    if (!selectorNullOnMissingSource(value) || !planSingleDataColumn(value)) return false;
+    if (nodeType(value) != QUERY_NODE_COLUMN) {
+      bool rejected = false;
+      nodesWalkExpr(value, checkSelectorFunction, &rejected);
+      if (rejected) return false;
+    }
+  }
+  return true;
+}
+
 static bool vstableAggShouldBeOptimized(SLogicNode* pNode, void* pCtx) {
   SOptimizeContext* pCxt = (SOptimizeContext*)pCtx;
   if (QUERY_NODE_LOGIC_PLAN_AGG != nodeType(pNode)) {
@@ -18722,7 +19228,7 @@ static bool vstableAggShouldBeOptimized(SLogicNode* pNode, void* pCtx) {
     if (pDyn0 != NULL && QUERY_NODE_LOGIC_PLAN_DYN_QUERY_CTRL == nodeType(pDyn0)) {
       SNode* pV = nodesListGetNode(((SLogicNode*)pDyn0)->pChildren, 0);
       if (pV != NULL && QUERY_NODE_LOGIC_PLAN_VIRTUAL_TABLE_SCAN == nodeType(pV) &&
-          virtualScanContainsAlign((SVirtualScanLogicNode*)pV)) {
+          vstablePushdownLosesAlign((SDynQueryCtrlLogicNode*)pDyn0, (SVirtualScanLogicNode*)pV)) {
         return false;
       }
     }
@@ -18834,7 +19340,7 @@ static bool vstableAggShouldBeOptimized(SLogicNode* pNode, void* pCtx) {
         // In stream calc, the VTB_AGG pushdown reader cannot scatter results correctly when
         // the virtual table interleaves column refs across multiple physical source tables
         // (see vscanRefsInterleaveSourceTables). Fall back to the unoptimized VTB_SCAN path.
-        if (isStreamCalc && vscanRefsInterleaveSourceTables(pVscan)) {
+        if (isStreamCalc && (!streamSelectorsCanPushDown(pAgg, pVscan) || vscanRefsInterleaveSourceTables(pVscan))) {
           return false;
         }
         if (vstableHasExternalExecutionUnit(pVscan) &&
@@ -20408,6 +20914,7 @@ static bool fqInflux18Predicate(SNode* pExpr, SScanLogicNode* pScan,
   }
   if (QUERY_NODE_OPERATOR != nodeType(pExpr)) return false;
   SOperatorNode* pOp = (SOperatorNode*)pExpr;
+  if (pOp->flag & OPERATOR_FLAG_TIMESTAMP_COMPARE) return false;
   if (!fqOpIsPushable(pOp->opType, pCap->dialect, pOverlay) ||
       capDisabled(pCap, pOverlay, EXT_DEMOTE_KIND_OP, &pOp->opType)) return false;
   SNode* pLeft = pOp->pLeft;
@@ -22617,6 +23124,8 @@ static bool fqShouldKeepAnalyzeInfluxScalarAggLocal(const SFunctionNode* pFunc, 
 static bool fqExprIsPushable(SNode* pExpr, SScanLogicNode* pScan, const SExtSourceCapability* pCap,
                              const SExtCapSessionOverlay* pOverlay, const SPlanContext* pPlanCxt) {
   if (pExpr == NULL) return true;
+  if (nodeType(pExpr) == QUERY_NODE_OPERATOR &&
+      (((SOperatorNode*)pExpr)->flag & OPERATOR_FLAG_TIMESTAMP_COMPARE)) return false;
   if (NULL != pCap && EXT_SQL_DIALECT_INFLUXDB_1_8 == pCap->dialect) {
     int8_t type = ((SExprNode*)pExpr)->resType.type;
     if (type > 0 && capDisabled(pCap, pOverlay, EXT_DEMOTE_KIND_TYPE, &type)) return false;
@@ -23133,6 +23642,17 @@ static bool fqExprIsPushable(SNode* pExpr, SScanLogicNode* pScan, const SExtSour
           !fqFuncArg0NcharIsPushable(pFunc->funcId, dialect, pOverlay)) {
         planDebug("FQ-push: func=%s funcId=%d dialect=%d keep local - arg0 NCHAR disabled by function capability matrix to preserve TDengine UCS4 byte semantics",
                   pFunc->functionName, pFunc->funcId, dialect);
+        return false;
+      }
+      // CHAR_LENGTH and CHARACTER_LENGTH report the byte count for binary
+      // operands while the FUNCTION_TYPE_CHAR_LENGTH renderer uses character
+      // semantics, so binary arguments stay local and are evaluated by TDengine.
+      if ((EFunctionType)pFunc->funcType == FUNCTION_TYPE_CHAR_LENGTH &&
+          (fqFuncArgIsType(pFunc, 0, TSDB_DATA_TYPE_VARBINARY) ||
+           fqFuncArgIsType(pFunc, 0, TSDB_DATA_TYPE_BLOB) ||
+           fqFuncArgIsType(pFunc, 0, TSDB_DATA_TYPE_MEDIUMBLOB))) {
+        planDebug("FQ-push: func=%s dialect=%d keep local - binary operand length is byte semantics",
+                  pFunc->functionName, dialect);
         return false;
       }
       if (!fqWeekFuncIsPushable(pFunc, dialect)) {

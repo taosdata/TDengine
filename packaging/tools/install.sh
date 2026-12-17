@@ -1950,6 +1950,23 @@ function is_version_compatible() {
   esac
 }
 
+function warn_legacy_stream_upgrade() {
+  if [[ "$1" != 3.3.6 && "$1" != 3.3.6.* ]] ||
+     [[ ! "$2" =~ ^([0-9]+\.[0-9]+\.[0-9]+)([.+-]|$) ]]; then
+    return 0
+  fi
+
+  local comparison=0
+  vercomp "${BASH_REMATCH[1]}" 3.3.8 || comparison=$?
+  if (( comparison == 2 )); then
+    return 0
+  fi
+
+  log warn_bold "WARNING: ${productName} server upgrade from $1 to $2 requires legacy stream cleanup and recreation." >&2
+  log warn "Before upgrading, back up mnode metadata and complete all cleanup steps in the compatibility instructions: https://docs.tdengine.com/stream-processing/instructions/#compatibility-notes" >&2
+  log warn "If legacy stream metadata remains, ${serverName} may fail to start." >&2
+}
+
 function deb_erase() {
   confirm=""
   while [ "" == "${confirm}" ]; do
@@ -2109,6 +2126,10 @@ function updateProduct() {
   if ! is_version_compatible; then
     echo -e "${RED}Version incompatible${NC}"
     return 1
+  fi
+
+  if [ -z "$1" ] && [ "$imageBuild" -eq 0 ]; then
+    warn_legacy_stream_upgrade "$exist_version" "$curr_version"
   fi
 
   # Start to update

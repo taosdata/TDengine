@@ -1,0 +1,9 @@
+{
+  "label": "Data ingestion",
+  "position": 3,
+  "collapsed": true,
+  "link": {
+    "type": "doc",
+    "id": "index"
+  }
+}

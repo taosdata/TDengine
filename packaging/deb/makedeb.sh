@@ -249,6 +249,8 @@ if [ -f ${compile_dir}/build/bin/jemalloc-config ]; then
 fi
 
 cp -r ${community_packaging_dir}/deb/DEBIAN        ${pkg_dir}/
+sed -i "2r ${community_packaging_dir}/tools/warn-package-stream-upgrade.sh" "${pkg_dir}/DEBIAN/preinst"
+sed -i "s/@PACKAGE_VERSION@/${tdengine_ver}/g" "${pkg_dir}/DEBIAN/preinst"
 chmod 755 ${pkg_dir}/DEBIAN/*
 
 # modify version of control

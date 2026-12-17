@@ -89,6 +89,11 @@ static int read_request(int client, char *method, char *path, int *owner_conflic
   }
   *owner_conflict = strcmp(method, "POST") == 0 && strcmp(path, "/xnode") == 0 &&
                     strstr(headers_end + 4, "mock-owner-conflict") != NULL;
+  const char *token = getenv("XNODED_TOKEN");
+  int credential_mismatch = strcmp(method, "POST") == 0 && strcmp(path, "/xnode") == 0 &&
+                            strstr(headers_end + 4, "mock-rotated-credential") != NULL &&
+                            (token == NULL || *token == '\0');
+  if (credential_mismatch) *owner_conflict = 2;
   *response_lost = strcmp(method, "POST") == 0 && strcmp(path, "/xnode") == 0 &&
                    (strstr(headers_end + 4, "mock-response-lost") != NULL ||
                     strstr(headers_end + 4, "mock-cancel-unavailable") != NULL);
@@ -103,7 +108,7 @@ static int read_request(int client, char *method, char *path, int *owner_conflic
   return 0;
 }
 
-static void serve_client(int client, int syntax_mode) {
+static void serve_client(int client, int syntax_mode, int busy_mode) {
   char method[16];
   char path[256];
   int owner_conflict = 0;
@@ -130,13 +135,25 @@ static void serve_client(int client, int syntax_mode) {
   }
 
   if (syntax_mode && ((strcmp(method, "POST") == 0 &&
-                       (strncmp(path, "/xnode/drain/", 13) == 0 || strcmp(path, "/task/check") == 0)) ||
+                       (strncmp(path, "/xnode/drain/", 13) == 0 ||
+                        strncmp(path, "/xnode/undrain/", 15) == 0 || strcmp(path, "/task/check") == 0)) ||
                       (strcmp(method, "DELETE") == 0 && strncmp(path, "/xnode/", 7) == 0 &&
                        strstr(path, "force=true") == NULL))) {
     return;
   }
 
-  const char *body = owner_conflict ? "Xnode is already owned by another cluster" : "{}";
+  int  busy = 0;
+  int  undrain_id = -1;
+  char busy_body[128] = {0};
+  if (busy_mode && strcmp(method, "POST") == 0 && sscanf(path, "/xnode/undrain/%d", &undrain_id) == 1) {
+    busy = 1;
+    snprintf(busy_body, sizeof(busy_body), "Xnode %d is busy; retry later", undrain_id);
+  }
+
+  const char *body = owner_conflict == 2 ? "xnoded is still using the previous credential"
+                    : owner_conflict    ? "Xnode is already owned by another cluster"
+                    : busy              ? busy_body
+                                        : "{}";
   if (strcmp(method, "POST") == 0 && strncmp(path, "/task/drop/", 11) == 0) {
     body = "{\"cleanup_required\":true}";
   }
@@ -154,7 +171,7 @@ static void serve_client(int client, int syntax_mode) {
   int response_length = snprintf(response, sizeof(response),
                                  "HTTP/1.1 %s\r\nContent-Type: application/json\r\n"
                                  "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
-                                 owner_conflict ? "409 Conflict" : "200 OK", strlen(body), body);
+                                 (owner_conflict || busy) ? "409 Conflict" : "200 OK", strlen(body), body);
   if (response_length > 0 && (size_t)response_length < sizeof(response)) {
     size_t sent = 0;
     while (sent < (size_t)response_length) {
@@ -168,7 +185,8 @@ static void serve_client(int client, int syntax_mode) {
 int main(void) {
   const char *socket_path = getenv("XNODED_LISTEN");
   const char *mode = getenv("XNODED_TEST_MOCK_MODE");
-  if (socket_path == NULL || mode == NULL || (strcmp(mode, "syntax") != 0 && strcmp(mode, "priv") != 0)) {
+  if (socket_path == NULL || mode == NULL ||
+      (strcmp(mode, "syntax") != 0 && strcmp(mode, "priv") != 0 && strcmp(mode, "busy") != 0)) {
     fprintf(stderr, "mock xnoded requires XNODED_LISTEN and XNODED_TEST_MOCK_MODE\n");
     return 1;
   }
@@ -194,10 +212,28 @@ int main(void) {
   if (stop_requested) return 0;
 
   int listener = socket(AF_UNIX, SOCK_STREAM, 0);
-  if (listener < 0 || bind(listener, (struct sockaddr *)&address, sizeof(address)) != 0 || listen(listener, 16) != 0) {
-    fprintf(stderr, "mock xnoded cannot listen on %s: %s\n", socket_path, strerror(errno));
+  if (listener < 0 || bind(listener, (struct sockaddr *)&address, sizeof(address)) != 0) {
+    fprintf(stderr, "mock xnoded cannot bind %s: %s\n", socket_path, strerror(errno));
     if (listener >= 0) close(listener);
     return 1;
+  }
+
+  char delay_path[sizeof(address.sun_path) + sizeof(".listen-delay")];
+  snprintf(delay_path, sizeof(delay_path), "%s.listen-delay", socket_path);
+  FILE *delay_file = fopen(delay_path, "r");
+  if (delay_file != NULL) {
+    long listen_delay_ms = 0;
+    int matched = fscanf(delay_file, "%ld", &listen_delay_ms);
+    fclose(delay_file);
+    if (matched == 1 && listen_delay_ms > 0) {
+      struct timespec delay = {.tv_sec = listen_delay_ms / 1000, .tv_nsec = (listen_delay_ms % 1000) * 1000000L};
+      while (nanosleep(&delay, &delay) != 0 && errno == EINTR && !stop_requested) {
+      }
+    }
+  }
+  if (stop_requested || listen(listener, 16) != 0) {
+    close(listener);
+    return stop_requested ? 0 : 1;
   }
   fprintf(stderr, "mock xnoded listening on %s (mode=%s)\n", socket_path, mode);
 
@@ -211,7 +247,7 @@ int main(void) {
     if (descriptor.revents & POLLIN) {
       int client = accept(listener, NULL, NULL);
       if (client >= 0) {
-        serve_client(client, strcmp(mode, "syntax") == 0);
+        serve_client(client, strcmp(mode, "syntax") == 0, strcmp(mode, "busy") == 0);
         close(client);
       }
     }

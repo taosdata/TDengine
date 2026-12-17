@@ -12,7 +12,7 @@ This document describes how to add trained machine or deep learning models to TD
 Save your model to the `/usr/local/taos/taosanode/model/` directory on the anode. If there are multiple files in your model, you can make a subdirectory for them. As an example, the following procedure adds an autoencoder-based anomaly detection model developed in Keras to TDgpt:
 
 The name of the model in TDgpt is `sample_ad_model`.
-For the code used to train the model, see [train_ad_model.py](https://github.com/taosdata/TDengine/tree/main/tools/tdgpt/taosanalytics/misc/train_ad_model.py).
+For the code used to train the model, see [train_ad_model.py](https://github.com/taosdata/TDengine/blob/main/tools/tdgpt/lib/taosanalytics/misc/train_ad_model.py).
 For the data used to train the model, see the [art_daily_small_noise dataset](https://raw.githubusercontent.com/numenta/NAB/master/data/artificialNoAnomaly/art_daily_small_noise.csv) from NAB.
 The trained model consists of two files, which can be downloaded from [our GitHub repository](https://github.com/taosdata/TDengine/blob/main/tools/tdgpt/model/sample-ad-autoencoder/).
 
@@ -35,7 +35,7 @@ The `sample-ad-autoencoder` subdirectory is created in `/usr/local/taos/taosanod
 
 ## Load the Model into TDgpt
 
-Add Python adapter code under `taosanalytics/algo/ad/` to load the model. For reference, copy [misc/autoencoder.py](https://github.com/taosdata/TDengine/blob/main/tools/tdgpt/taosanalytics/misc/autoencoder.py) to that directory. Restart the Anode and run `UPDATE ALL ANODES`; the model then appears in `SHOW ANODES FULL`.
+Add Python adapter code under `taosanalytics/algo/ad/` to load the model. For reference, copy [misc/autoencoder.py](https://github.com/taosdata/TDengine/blob/main/tools/tdgpt/lib/taosanalytics/misc/autoencoder.py) to that directory. Restart the Anode and run `UPDATE ALL ANODES`; the model then appears in `SHOW ANODES FULL`.
 
 The logic that you need to implement for your models is described as follows:
 

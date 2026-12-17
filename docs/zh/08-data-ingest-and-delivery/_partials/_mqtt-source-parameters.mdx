@@ -1,0 +1,59 @@
+import Link from '@docusaurus/Link';
+
+## 12. MQTT 读取参数 {#mqtt-读取参数}
+
+下面的参数位于 `taosx run --from` 的 MQTT 源 DSN 内，共 22 个命名查询参数；不包括 MQTT 发布、Sparkplug B、通用消息映射和目标写入设置。默认值按直接 DSN 未设置来判断，不能套用成 taosExplorer 新建表单的初值。完整的界面操作、样例和验收见 [MQTT](../03-data-ingestion/04-messages/03-mqtt.md)。
+
+地址部分必须有实际 Broker 的 `host:port`，认证使用 DSN 的用户名和密码部分，不是 `username`、`password` 查询键。例如 `mqtt://broker.example.com:1883?version=3.1.1&client_id=taosx_demo_reader&topics=taosx/test/temperature::0` 展示的是未启用认证的配置格式，不是生产环境的安全建议。文件、证书和网络都以实际采集进程所在的主机为准。
+
+### 12.1 连接与认证 {#连接与认证}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="mqtt-source-version" /> `version`<br />字符串枚举 | 无，必须显式设置<br />单位：无 | 是；建立源连接时 | 使用 3.1.1 或 5.0。解析器也接受 3.1、3.x（都选择 3.1.1 客户端）和 5；3.1 并不表示支持旧的 MQTT 3.1 协议。要与 Broker 允许的协议匹配。 |
+| <Link id="mqtt-source-client-id" /> `client_id`<br />非空字符串 | 无，必须显式设置<br />单位：无 | 是；建立源连接时 | 采集客户端标识，去掉首尾空白后不能为空。同一 Broker 上要避免和其他采集器或测试客户端重复；需要恢复会话时保持原标识，并核对 Broker 的实际会话。 |
+| <Link id="mqtt-source-keep-alive" /> `keep_alive`<br />整数，5–65535 | 5<br />单位：秒 | 否；建立源连接时 | 连接保活间隔。直接 DSN 默认 5 秒，界面新建表单是 60 秒；界面或静态提示允许更小的值，不代表实际客户端接受。它不是采样周期、重连间隔或历史保留时长。 |
+| <Link id="mqtt-source-clean-session" /> `clean_session`<br />布尔值 true/false | true<br />单位：无 | 否；建立源连接时 | 3.1.1 使用 Clean Session，5.0 使用 Clean Start。5.0 下设置为 false 时，客户端会请求 60 秒的会话过期时间；Broker 实际是否接受、是否保留消息仍要核对。不能承诺任意停机时长都能补回数据。 |
+| <Link id="mqtt-source-ca" /> `ca`<br />PEM 文本或 @文件路径 | 无<br />单位：无 | 生产 TLS 身份校验需要；非空 CA 启用带服务端证书校验的 TLS 连接 | 提供管理员认可的 CA。未配置时会先尝试 TCP，再尝试不校验证书的 TLS；即使操作系统里有 CA，也不能因此认为这条未配置的路径已经校验身份。只填写 cert/cert_key 不能代替 CA。 |
+| <Link id="mqtt-source-cert" /> `cert`<br />PEM 文本或 @文件路径 | 无<br />单位：无 | 双向 TLS 时必填；ca、cert 和 cert_key 均非空时配置客户端证书认证 | 客户端证书链，和私钥配套。只填证书或只填私钥都不构成双向认证；要确认服务端信任这个客户端身份及其订阅授权。 |
+| <Link id="mqtt-source-cert-key" /> `cert_key`<br />PEM 私钥文本或 @文件路径 | 无<br />单位：无 | 双向 TLS 时必填；与 ca、cert 配套使用 | 与客户端证书匹配的私钥。支持读取 SEC1、PKCS#1 或 PKCS#8 PEM 私钥；以交付环境中可用的材料为准。要限制文件访问，不要把私钥写进命令历史、截图或工单。 |
+
+### 12.2 订阅与解码 {#订阅与解码}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="mqtt-source-topics" /> `topics`<br />非空字符串 | 无，必须显式设置<br />单位：每个主题单独设置 QoS | 是；建立订阅时 | 格式为 topic::qos，多个用英文逗号分隔，如 plant/+/temperature::0,plant/+/pressure::1；QoS 为 0、1、2。共享订阅要有 Broker 的支持和授权，不能把订阅 QoS 当成端到端写入的保证。 |
+| <Link id="mqtt-source-connect-user-properties" /> `connect_user_properties`<br />逗号分隔的 key=value 列表 | 无<br />单位：无 | 否；MQTT 5.0 连接报文 | 连接用户属性，如 environment=test,site=plant1。键和值都不能为空；业务含义由 Broker 定义，不是写入的列。3.1.1 路径不发送这些属性，不能借此设置通用的历史起点。 |
+| <Link id="mqtt-source-subscribe-user-properties" /> `subscribe_user_properties`<br />逗号分隔的 key=value 列表 | 无<br />单位：无 | 否；MQTT 5.0 发起订阅时 | 订阅用户属性；键和值都不能为空。特定 Broker 的初始位置含义必须按其文档确认。恢复已有会话时可能沿用原来的订阅，修改属性后要核对实际的订阅，不能只检查保存下来的值。 |
+| <Link id="mqtt-source-topic-pattern" /> `topic_pattern`<br />按 / 分层的字符串 | 无主题字段提取<br />单位：无 | 否；样例获取与正式消息处理时 | 各层使用字段名，_ 表示忽略该层，例如 _/device/_ 会从 plant/d001/temperature 中提取 device=d001。要和实际消息的主题层数一致，不要写 + 或 #，也不要连续写 //；字段名要避免和原有字段冲突。 |
+| <Link id="mqtt-source-compression" /> `compression`<br />字符串枚举 | 不解压<br />单位：无 | 否；消息负载处理时 | none、gzip、snappy、lz4、zstd，按生产者的实际格式选择；snappy 使用帧格式。先解压，再按 char_encoding 转码。设置错误会导致解码失败，它不是目标数据库的压缩设置。 |
+| <Link id="mqtt-source-char-encoding" /> `char_encoding`<br />字符串枚举 | 不转码，负载需为有效 UTF-8<br />单位：无 | 否；解压后的消息文本处理时 | UTF_8、GBK、GB18030、BIG5，按这里的大小写填写。实际消息仍要符合所选的 JSON、Regex 等解析规则；二进制的 Sparkplug B 不能直接当 JSON 处理。 |
+
+JSON 的 `depth` 是解析阶段配置，不是 MQTT 源 DSN 查询键。递归对象展开、对象内数组保留、顶层数组跳过 `null` 及混入标量时报错的边界见 [JSON 深度与数组边界](../03-data-ingestion/04-messages/03-mqtt.md#json-depth-and-arrays)。
+
+### 12.3 批处理与队列 {#批处理与队列}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="mqtt-source-batch-size" /> `batch_size`<br />正整数 | 1000<br />单位：条消息 | 否；将已接收消息组成读取批次时 | 和 batch_timeout 配合控制读取批次。它不是目标写入行数的保证，也不是 MQTT QoS；要保持正数，不要把 0 当成无限容量。 |
+| <Link id="mqtt-source-batch-timeout" /> `batch_timeout`<br />正整数 | 500<br />单位：毫秒 | 否；将已接收消息组成读取批次时 | 批次等待时间，直接 DSN 中的 500 表示 500 毫秒；不要按界面或其他连接器的秒值直接照填。它不是 Broker 连接超时，也不是补读的时间窗。 |
+| <Link id="mqtt-source-unprocessed-messages-buffer-size" /> `unprocessed_messages_buffer_size`<br />正整数 | 50000<br />单位：条消息 | 否；已接收消息等待批处理时 | 内存等待队列的容量。实时缓存没开启时，队列满会丢弃新消息；开启后等待队列可用，也不代表无限缓存或 QoS 0 不丢数据。0 不是不限容量。 |
+| <Link id="mqtt-source-maximum-processing-batch" /> `maximum_processing_batch`<br />正整数 | 100<br />单位：批 | 否；限制待确认处理批次及批次队列时 | 限制在处理链路内等待的批次数，和 batch_size 的消息条数不是一回事。增大前先比较内存、积压、接收和写入速率；不要把它当成 MQTT 连接数。 |
+
+### 12.4 缓存与原始留存 {#缓存与原始留存}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="mqtt-source-persist-data-enable" /> `persist_data_enable`<br />布尔值 true/false | false<br />单位：无 | 否；具有任务标识的服务任务，按实际执行链路配置磁盘实时缓存 | 开启后缓存实时数据。在没有任务上下文的 taosx run DSN 里单独加这个开关，不能获得同样的磁盘恢复能力。不能保护尚未接收、已被源端清理或超出容量的数据；恢复要验证目标结果。 |
+| <Link id="mqtt-source-persist-data-dir" /> `persist_data_dir`<br />目录路径 | 服务任务使用 data_dir/tasks/任务ID/子任务ID/persist_queue<br />单位：无 | 否；persist_data_enable=true 且存在服务任务上下文时 | 实际缓存目录；建议明确使用采集主机可访问的绝对路径，确认服务账户权限、空间和状态文件的保留策略。只填写目录不会开启缓存，也不要和原始留存目录混用。 |
+| <Link id="mqtt-source-keep-raw-data" /> `keep_raw_data`<br />布尔值 true/false | false<br />单位：无 | 否；接收并留存 MQTT 原始消息时 | 保留接收时间、主题、QoS 和负载，用于复核，它不是自动补写的队列。留存写入或等待队列也可能失败，不能当成 Broker 或数据库的完整备份。 |
+| <Link id="mqtt-source-keep-raw-data-dir" /> `keep_raw_data_dir`<br />目录路径 | 服务任务使用 data_dir/tasks/任务ID/子任务ID/rawdata<br />单位：无 | 无服务任务标识且开启原始留存时必填；keep_raw_data=true | 使用采集主机上的目录。独立 CLI 开启留存时，要明确填写绝对路径，不能依赖服务任务目录回退；相对路径必须先存在。留存内容包含业务负载，要按权限和保留要求管理。 |
+| <Link id="mqtt-source-keep-raw-data-days" /> `keep_raw_data_days`<br />正整数 | 1<br />单位：天 | 否；keep_raw_data=true，初始化及轮转时按文件时间清理 | MQTT 原始留存的保留时长，按采集进程主机的时钟判断；不要把 0 解释成永久保留。保持正数，并核对实际的文件日期和磁盘空间；它和异常归档的保留设置不同。 |
+
+### 12.5 配置后检查 {#配置后检查}
+
+先核对实际连接的 Broker、Client ID、订阅主题和订阅成功的日志，再发送获准的测试消息，最后在 taosExplorer 的“数据浏览器”或 taos CLI 中查询目标的时间戳、数值和标签。连通性检查使用独立的客户端标识，不能用它证明正式采集的会话已经保留。
+
+**TLS：直接 DSN 没有配置 `ca` 时，会先尝试明文 TCP，失败后再尝试不校验服务端证书的 TLS。**生产连接要明确提供管理员认可的 CA；双向认证还要同时提供匹配的客户端证书和私钥。不要把连接成功或 TLS 加密当成服务端身份校验通过。`@文件` 只用于表中明确列出的证书参数，相对路径相对于采集进程的工作目录；建议使用绝对路径，并确认服务账户权限。
+
+`persist_data_enable` 和目标写入异常策略的缓存开关不同。实时磁盘缓存依赖服务任务上下文；只在没有任务标识的独立 `taosx run` DSN 里加这个开关，不能因此获得同样的磁盘恢复能力。原始留存、实时缓存、代理存储转发和源端会话也不能互相替代。检查目录和留存文件的方法见 [原始数据留存](../08-operations/05-tuning-and-resources.md#配置查看与清理原始数据留存)，恢复条件见 [重启、断点与存储转发](../08-operations/04-restart-and-recovery.md)。

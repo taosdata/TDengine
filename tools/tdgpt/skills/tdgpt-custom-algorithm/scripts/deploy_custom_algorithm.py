@@ -1358,9 +1358,31 @@ def build_fc_payload(args, model_name):
         # Keep every supplied column: a forecast request may carry
         # past_dynamic_real / dynamic_real columns that the schema indexes by
         # position, so rewriting data to two columns breaks the call.
+        # A null or empty schema counts as missing. The server walks the schema
+        # only, so a schema shorter than data silently drops columns and a
+        # longer one raises IndexError; require one entry per column.
+        schema = sample.get("schema")
+        if not schema:
+            if len(columns) > len(DEFAULT_SCHEMA):
+                raise DeployError(
+                    "--sample-file has %d columns but no schema. The server "
+                    "selects past_dynamic_real / dynamic_real columns by schema "
+                    "name, so the extra columns would be ignored. Add one schema "
+                    "entry per column: %s" % (len(columns), args.sample_file)
+                )
+            sample["schema"] = DEFAULT_SCHEMA
+        elif not isinstance(schema, list) or len(schema) != len(columns):
+            raise DeployError(
+                "--sample-file schema must be a list with one entry per data "
+                "column (%d columns, %s schema entries): %s"
+                % (
+                    len(columns),
+                    len(schema) if isinstance(schema, list) else "non-list",
+                    args.sample_file,
+                )
+            )
         series = columns[0]
         sample["data"] = columns
-        sample.setdefault("schema", DEFAULT_SCHEMA)
         sample["algo"] = model_name
         sample.setdefault("wncheck", 0)
         sample.setdefault("forecast_rows", args.forecast_rows)
