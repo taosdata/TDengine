@@ -825,6 +825,32 @@ Manages the time series foundation models and their shared runtime. Downloads, s
 | `/api/v1/foundation-models/<task_id>/status` | GET | Status of one background operation |
 | `/api/v1/foundation-models/status/stream/all` | GET | Server-Sent Events with every operation update |
 
+The default `GET /api/v1/foundation-models` reports a locally validated shared runtime
+as `state: installed` when the catalog reports `outdated` or a failed target download.
+`version` identifies the installed runtime. Local archive `size` and `digest` may be null.
+`error`, when present, describes the failed target operation. Active transfers keep
+their progress. An explicit `release` or `resource_base_url` preserves the target state.
+
+`GET /api/v1/foundation-models/runtime` uses the bundled target by default.
+Pass `?release=1.0.1` to check a specific release.
+
+| Response field | Meaning |
+| --- | --- |
+| `data.installed.version` | Local runtime version, for example `1.0.0`. Older packages encode it in `installed.runtime_id` as `tsfm-runtime-1.0.0`. An unknown version is `null`. |
+| `data.target.version` | Runtime package version offered by the selected catalog. |
+| `data.target.release` | Catalog release to submit as `release` with `target.sha256` as `expected_sha256` when upgrading. |
+| `data.upgrade_available` | Whether the installed and target archive digests differ when both resources are available. |
+
+If `installed` or `target` is `null`, check `installed_error` or `target_error` respectively.
+
+For the default `GET /api/v1/foundation-models`, a failed, timed-out or unreadable catalog
+check falls back to the local inventory. HTTP 200 with `data.catalog_available: false`
+lists only locally validated resources. `data.release` identifies the requested catalog.
+Each resource's `version` describes the local installation and missing metadata may be null.
+If the local inventory also fails, the original check error is returned. Queries with an
+explicit `release` or `resource_base_url` report catalog errors directly.
+See the [TSFM upgrade and compatibility guide (Chinese)](packaging/TDGPT-TSFM-UPGRADE-CN.md).
+
 ### Download
 
 `download` and `download-start` take the same body:
