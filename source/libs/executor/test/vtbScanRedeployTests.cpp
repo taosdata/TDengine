@@ -345,6 +345,61 @@ TEST(VtbSourceBorrowTest, BorrowsExclusiveSourceAndCopiesSharedSource) {
   std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> ownedNullFlagCopy(nullFlagCopy, blockDataDestroy);
 }
 
+TEST(VtbSourceBorrowTest, ParamScanMovesOnlyThePrimaryTimestampOnACopy) {
+  SSDataBlock *raw = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, createDataBlock(&raw));
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> source(raw, blockDataDestroy);
+  // The source projects the event first. The primary key belongs to virtual slot zero.
+  for (int16_t slot : {1, 0}) {
+    auto col = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), slot);
+    ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataAppendColInfo(raw, &col));
+  }
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataEnsureCapacity(raw, 1));
+  raw->info.rows = 1;
+  auto column = [](SSDataBlock *block, int index) {
+    return static_cast<SColumnInfoData *>(taosArrayGet(block->pDataBlock, index));
+  };
+  int64_t key = 1000;
+  int64_t event = 42;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, colDataSetVal(column(raw, 1), 0, reinterpret_cast<char *>(&key), false));
+  SOperatorInfo op = {};
+  op.info = raw;
+  op.fpSet.getNextExtFn = returnParamVirtualSourceBlock;
+
+  for (bool missing : {false, true}) {
+    ASSERT_EQ(TSDB_CODE_SUCCESS, colDataSetVal(column(raw, 0), 0, reinterpret_cast<char *>(&event), missing));
+    column(raw, 0)->hasNull = missing;
+    SSDataBlock *result = nullptr;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, virtualScanTestLoadNextParamBlock(&op, true, nullptr, 0, &result));
+    ASSERT_NE(result, nullptr);
+    ASSERT_NE(result, raw);
+    std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> copy(result, blockDataDestroy);
+    EXPECT_EQ(1, column(raw, 0)->info.slotId);
+    EXPECT_EQ(0, column(result, 0)->info.slotId);
+    EXPECT_EQ(key, *reinterpret_cast<int64_t *>(colDataGetData(column(result, 0), 0)));
+    EXPECT_EQ(1, column(result, 1)->info.slotId);
+    EXPECT_EQ(missing, colDataIsNull_s(column(result, 1), 0));
+    if (!missing) {
+      EXPECT_EQ(event, *reinterpret_cast<int64_t *>(colDataGetData(column(result, 1), 0)));
+    }
+  }
+
+  // With child-plan slot IDs, only the explicit mapping identifies the key.
+  column(raw, 1)->info.slotId = 2;
+  SSDataBlock *mapped = nullptr;
+  ASSERT_EQ(TSDB_CODE_VTABLE_SCAN_INTERNAL_ERROR, virtualScanTestLoadNextParamBlock(&op, true, nullptr, 0, &mapped));
+  ASSERT_EQ(mapped, nullptr);
+  int32_t slots[] = {3, 0};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, virtualScanTestLoadNextParamBlock(&op, true, slots, 2, &mapped));
+  ASSERT_NE(mapped, nullptr);
+  ASSERT_NE(mapped, raw);
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> mappedCopy(mapped, blockDataDestroy);
+  EXPECT_EQ(0, column(mapped, 0)->info.slotId);
+  EXPECT_EQ(key, *reinterpret_cast<int64_t *>(colDataGetData(column(mapped, 0), 0)));
+  EXPECT_EQ(3, column(mapped, 1)->info.slotId);
+  EXPECT_TRUE(colDataIsNull_s(column(mapped, 1), 0));
+}
+
 TEST(VtbSourceBorrowTest, ParamScanPreservesMappedSourceAndLimitOwnership) {
   VirtualScanSortTempDir directory;
   ASSERT_EQ(TSDB_CODE_SUCCESS, directory.code);
