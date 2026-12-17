@@ -217,6 +217,45 @@ class TestVtableLastExtSource:
         assert "limit=1" not in fallback_text, fallback_text
         assert self._latest_row(fallback) == (ext_late_ts, "local0")
 
+    def test_last_with_dotted_mysql_column(self):
+        """Keep a dotted MySQL column name intact in a virtual supertable.
+
+        1. Reference the same column directly and through a virtual normal table.
+        2. Compare LAST(_c0) and the projected values with the direct child.
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.5.0.0
+
+        Labels: common,ci
+
+        Jira: None
+
+        History:
+            - 2026-12-15 Joey Sima Added MySQL regression for defect 7213055661
+        """
+        create_mysql_table(
+            _REMOTE_DB, "last_dot_ext",
+            "ts datetime(3) not null primary key, `sensor.temp` int",
+            [f"('{_EXT_TS[0]}', 718)", f"('{_EXT_TS[1]}', 719)"],
+        )
+        direct = f"{_SRC}.{_REMOTE_DB}.last_dot_ext.`sensor.temp`"
+        tdSql.execute(f"create vtable dot_mid (ts timestamp, v int from {direct})")
+        tdSql.execute("create stable dot_stb (ts timestamp, v int) tags (kind int) virtual 1")
+        for idx, ref in enumerate((direct, f"{_DB}.dot_mid.v")):
+            tdSql.execute(f"create vtable dot_child_{idx} (v from {ref}) using dot_stb tags ({idx})")
+
+        expected = tdSql.getFirstValue("select last(_c0) from dot_child_0")
+        tdSql.query("select last(_c0) from dot_stb")
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, expected)
+        tdSql.query("select kind, v from dot_stb order by kind, ts")
+        tdSql.checkRows(4)
+        for i in range(4):
+            tdSql.checkData(i, 0, i // 2)
+            tdSql.checkData(i, 1, 718 + i % 2)
+
     def test_last_with_empty_sources(self):
         """Plan: LAST(primary timestamp) with referenced tag tolerates empty source streams
 

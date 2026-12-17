@@ -1064,6 +1064,9 @@ WHERE name = 'test';
 | 8   | `vgroup_id`   | INT          | `vgroup` ID |
 | 9   | `ref_version` | INT          | ref_version |
 | 10  | `col_type`    | INT          | col_type |
+| 11  | `source_type` | TINYINT      | 当前引用的来源类型，0 表示本地或无引用，1 表示不含 schema 的外部引用，2 表示含 schema 的外部引用 |
+
+从不含 `source_type` 列的版本滚动升级时，建议在升级前暂停虚拟超级表查询和依赖这些查询的流计算。新查询计划向旧节点请求该列时，执行器可能误判引用来源，导致查询失败或返回错误结果。待所有服务端节点和相关客户端完成升级后，重新建立连接并核对查询结果，再恢复相关业务。
 
 ## INS_VIRTUAL_TABLES_REFERENCING
 

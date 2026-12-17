@@ -291,6 +291,7 @@ static const SSysDbTableSchema userVctbColsSchema[] = {
     {.name = "vgroup_id", .bytes = 4, .type = TSDB_DATA_TYPE_INT, .sysInfo = false},
     {.name = "ref_version", .bytes = 4, .type = TSDB_DATA_TYPE_INT, .sysInfo = false},
     {.name = "col_type", .bytes = 4, .type = TSDB_DATA_TYPE_INT, .sysInfo = false},
+    {.name = "source_type", .bytes = 1, .type = TSDB_DATA_TYPE_TINYINT, .sysInfo = false},
 };
 
 static const SSysDbTableSchema userTblDistSchema[] = {

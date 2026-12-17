@@ -37,6 +37,7 @@
 #include "query.h"
 #include "querytask.h"
 #include "streamMsg.h"
+#include "systable.h"
 #include "../../test/scopedTempDir.h"
 #include "taoserror.h"
 #include "tarray.h"
@@ -181,21 +182,25 @@ bool initVgSets(RedeployCheckHarness *h, std::initializer_list<int32_t> exist, s
 
 }  // namespace
 
-TEST(VtbTimeAlignDependencyTest, ChecksOnlyPlannedRootsBeforeOpeningExternalSources) {
+static void checkTimeAlignDependencies(bool legacy) {
   // Feed the actual metadata resolver one root row and, for a local first hop, one virtual-table edge.
   struct Source {
     SSDataBlock *block = nullptr;
     bool         indirect = false;
     bool         tag = false;
+    const char  *middleCol = nullptr;
+    const char  *localRef = nullptr;
     int          reads = 0;
     ~Source() { blockDataDestroy(block); }
   } source;
+  source.middleCol = legacy ? "val" : "sensor.val";
+  source.localRef = legacy ? "db.middle.val" : "db.middle.sensor.val";
   ASSERT_EQ(0, createDataBlock(&source.block));
   const int8_t types[] = {TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_VARCHAR,
                           TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_BIGINT,  TSDB_DATA_TYPE_INT,
                           TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_INT,     TSDB_DATA_TYPE_INT,
-                          TSDB_DATA_TYPE_INT};
-  for (int16_t i = 0; i < 10; ++i) {
+                          TSDB_DATA_TYPE_INT,     TSDB_DATA_TYPE_TINYINT};
+  for (int16_t i = 0; i < (legacy ? 10 : 11); ++i) {
     auto col = createColumnInfoData(types[i], types[i] == TSDB_DATA_TYPE_VARCHAR ? 128 : TYPE_BYTES[types[i]], i + 1);
     ASSERT_EQ(0, blockDataAppendColInfo(source.block, &col));
   }
@@ -215,17 +220,19 @@ TEST(VtbTimeAlignDependencyTest, ChecksOnlyPlannedRootsBeforeOpeningExternalSour
       auto *lookup = static_cast<const SStreamVtbRefReq *>(taosArrayGet(reqs, 0));
       EXPECT_STREQ("pressure", lookup->virtualColName);
       EXPECT_STREQ("middle", lookup->req.tbName);
+      EXPECT_STREQ(src->middleCol, lookup->req.colName);
     }
     freeOperatorParam(param, OP_GET_PARAM);
+    const int8_t sourceType = root && src->indirect ? VCTB_SOURCE_LOCAL : VCTB_SOURCE_EXTERNAL;
     const char *names[] = {root ? "input" : "middle",
                            "vst",
                            "db",
-                           root ? (src->tag ? "" : "pressure") : "val",
+                           root ? (src->tag ? "" : "pressure") : src->middleCol,
                            nullptr,
                            nullptr,
-                           root && src->indirect ? "db.middle.val" : "external.db.readings.v"};
+                           sourceType == VCTB_SOURCE_LOCAL ? src->localRef : "external.db.readings.v"};
     blockDataCleanup(src->block);
-    for (int i = 0; i < 10; ++i) {
+    for (size_t i = 0; i < taosArrayGetSize(src->block->pDataBlock); ++i) {
       auto   *col = static_cast<SColumnInfoData *>(taosArrayGet(src->block->pDataBlock, i));
       int64_t uid = 1;
       int32_t number = i == 5 ? 2 : (i == 9 ? static_cast<int32_t>(src->tag) : 1);
@@ -233,6 +240,8 @@ TEST(VtbTimeAlignDependencyTest, ChecksOnlyPlannedRootsBeforeOpeningExternalSour
         char var[128] = {};
         STR_TO_VARSTR(var, names[i]);
         EXPECT_EQ(0, colDataSetVal(col, 0, var, false));
+      } else if (i == 10) {
+        EXPECT_EQ(0, colDataSetVal(col, 0, reinterpret_cast<const char *>(&sourceType), false));
       } else {
         EXPECT_EQ(0, colDataSetVal(col, 0, i == 4 ? reinterpret_cast<char *>(&uid) : reinterpret_cast<char *>(&number),
                                    false));
@@ -295,6 +304,14 @@ TEST(VtbTimeAlignDependencyTest, ChecksOnlyPlannedRootsBeforeOpeningExternalSour
       }
     }
   }
+}
+
+TEST(VtbTimeAlignDependencyTest, ChecksOnlyPlannedRootsBeforeOpeningExternalSources) {
+  checkTimeAlignDependencies(true);
+}
+
+TEST(VtbTimeAlignDependencyTest, FollowsDottedLocalColumnBeforeRejectingExternalLeaf) {
+  checkTimeAlignDependencies(false);
 }
 
 TEST(VtbSourceBorrowTest, BorrowsExclusiveSourceAndCopiesSharedSource) {
