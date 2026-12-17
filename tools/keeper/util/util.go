@@ -91,11 +91,20 @@ func EscapeTruncRunes(s string, n int) string {
 	return EscapeSQLString(SafeSubstringRunes(s, n))
 }
 
+// EscapeInfluxProtocol escapes one InfluxDB line protocol token: a measurement
+// name, a tag key, a tag value or a field key. The delimiters that would end
+// the token early are prefixed with a backslash, and so is a backslash itself.
+//
+// A line break ends the whole record and the protocol has no escape for it, so
+// CR and LF are rewritten as their two-character form instead: left as they are
+// the text behind them is read as another record.
 func EscapeInfluxProtocol(s string) string {
 	s = strings.ReplaceAll(s, "\\", "\\\\")
 	s = strings.ReplaceAll(s, ",", "\\,")
 	s = strings.ReplaceAll(s, "=", "\\=")
 	s = strings.ReplaceAll(s, " ", "\\ ")
+	s = strings.ReplaceAll(s, "\r", "\\r")
+	s = strings.ReplaceAll(s, "\n", "\\n")
 	return s
 }
 

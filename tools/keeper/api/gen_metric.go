@@ -248,6 +248,18 @@ func (gm *GeneralMetric) handleBatchMetrics(request []StableArrayInfo, qid uint6
 			continue
 		}
 
+		// The timestamp is the record's last token, so a value that is not a
+		// plain integer ends the record and has the text behind it read as
+		// another one. Normalize it here, like handleTaosdClusterBasic and
+		// handleSlowSqlDetailBatch do for theirs, and keep the rest of the
+		// batch on a bad record the way the slow sql batch does.
+		ts, err := strconv.ParseInt(stableArrayInfo.Ts, 10, 64)
+		if err != nil {
+			gmLogger.Errorf("invalid ts in general metric data, ts:%q, msg:%s", stableArrayInfo.Ts, err)
+			continue
+		}
+		normalizedTs := strconv.FormatInt(ts, 10)
+
 		for _, table := range stableArrayInfo.Tables {
 			if table.Name == "" {
 				gmLogger.Error("stable name is empty")
@@ -260,12 +272,12 @@ func (gm *GeneralMetric) handleBatchMetrics(request []StableArrayInfo, qid uint6
 			}
 
 			for _, metricGroup := range table.MetricGroups {
-				buf.WriteString(table.Name)
+				buf.WriteString(util.EscapeInfluxProtocol(table.Name))
 				writeTags(metricGroup.Tags, table.Name, &buf)
 				buf.WriteString(" ")
 				writeMetrics(metricGroup.Metrics, table.Name, &buf)
 				buf.WriteString(" ")
-				buf.WriteString(stableArrayInfo.Ts)
+				buf.WriteString(normalizedTs)
 				buf.WriteString("\n")
 			}
 		}
@@ -564,15 +576,16 @@ func writeTags(tags []Tag, stbName string, buf *bytes.Buffer) {
 	}
 
 	for _, name := range nameArray {
+		escapedName := util.EscapeInfluxProtocol(name)
 		if value, ok := tagMap[name]; ok {
 			if value != "" {
-				buf.WriteString(fmt.Sprintf(",%s=%s", name, util.EscapeInfluxProtocol(value)))
+				buf.WriteString(fmt.Sprintf(",%s=%s", escapedName, util.EscapeInfluxProtocol(value)))
 			} else {
-				buf.WriteString(fmt.Sprintf(",%s=%s", name, "unknown"))
+				buf.WriteString(fmt.Sprintf(",%s=%s", escapedName, "unknown"))
 				gmLogger.Errorf("tag value is empty, tag name:%s", name)
 			}
 		} else {
-			buf.WriteString(fmt.Sprintf(",%s=%s", name, "unknown"))
+			buf.WriteString(fmt.Sprintf(",%s=%s", escapedName, "unknown"))
 		}
 	}
 
@@ -784,7 +797,7 @@ func writeMetrics(metrics []Metric, stbName string, buf *bytes.Buffer) {
 
 	for i, name := range nameArray {
 		if value, ok := metricMap[name]; ok {
-			buf.WriteString(fmt.Sprintf("%s=%sf64", name, strconv.FormatFloat(value, 'f', -1, 64)))
+			buf.WriteString(fmt.Sprintf("%s=%sf64", util.EscapeInfluxProtocol(name), strconv.FormatFloat(value, 'f', -1, 64)))
 			if i != len(nameArray)-1 {
 				buf.WriteString(",")
 			}
