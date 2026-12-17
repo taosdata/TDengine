@@ -27,7 +27,19 @@ from urllib.error import URLError
 
 import pytest
 from resource_manager import DynamicResourceManager, ResourceImportError, lifecycle_lock
-from resource_manifest import SHARED_RUNTIME_NAME, validate_tsfm_model
+from resource_manifest import DEFAULT_RESOURCE_RELEASE, SHARED_RUNTIME_NAME, validate_tsfm_model
+
+
+def test_default_release_is_readable_by_the_shipping_cli(mock_config):
+    """Exercise the actual release files when changing the default or the parser."""
+    manager = DynamicResourceManager(mock_config)
+    packaging = Path(__file__).resolve().parents[1] / "packaging"
+    for version in {"1.0.0", DEFAULT_RESOURCE_RELEASE}:
+        path = packaging / f"tdengine-tdgpt-tsfm-release-{version}.json"
+        catalog = manager.check_release(str(path), "https://example.org")
+        assert catalog["release"] == version
+        assert any(item["kind"] == "model" for item in catalog["resources"])
+    assert manager.load_release(None, "https://example.org")["release"] == DEFAULT_RESOURCE_RELEASE
 
 
 def _runtime_archive(tmp_path):
