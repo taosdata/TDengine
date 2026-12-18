@@ -17966,6 +17966,7 @@ int32_t stTriggerTaskDeploy(SStreamTriggerTask *pTask, SStreamTriggerDeployMsg *
   pTask->nodelayCreateSubtable = pMsg->nodelayCreateSubtable;
   TSWAP(pTask->readerList, pMsg->readerList);
   TSWAP(pTask->runnerList, pMsg->runnerList);
+  TSWAP(pTask->pCalcReadVgIds, pMsg->pCalcReadVgIds);
 
   taosInitRWLatch(&pTask->calcPoolLock);
   taosInitRWLatch(&pTask->calcDataCacheIterLock);
@@ -18269,6 +18270,8 @@ int32_t stTriggerTaskUndeployImpl(SStreamTriggerTask **ppTask, const SStreamUnde
     taosArrayDestroy(pTask->runnerList);
     pTask->runnerList = NULL;
   }
+  taosArrayDestroy(pTask->pCalcReadVgIds);
+  pTask->pCalcReadVgIds = NULL;
 
   tSimpleHashCleanup(pTask->pHistoryTimeWindows);
   if (pTask->pHistoryCutoffTime != NULL) {
@@ -29160,7 +29163,7 @@ _error:
 }
 
 static int32_t stAppendOrdinaryGroupReadInfoForNode(SSTriggerCalcRequest *pReq, int32_t vgId,
-                                                    const SSTriggerGroupReadInfo *pReadInfo) {
+                                                    const SSTriggerGroupReadInfo *pReadInfo, bool newGroup) {
   SArray *pInfos = NULL;
   void   *px = tSimpleHashGet(pReq->pGroupReadInfos, &vgId, sizeof(vgId));
   if (px == NULL) {
@@ -29174,7 +29177,7 @@ static int32_t stAppendOrdinaryGroupReadInfoForNode(SSTriggerCalcRequest *pReq, 
   } else {
     pInfos = *(SArray **)px;
   }
-  for (int32_t i = 0; i < taosArrayGetSize(pInfos); ++i) {
+  for (int32_t i = 0; !newGroup && i < taosArrayGetSize(pInfos); ++i) {
     SSTriggerGroupReadInfo *pExisting = taosArrayGet(pInfos, i);
     if (pExisting != NULL && pExisting->gid == pReadInfo->gid) {
       tCopySTriggerCalcParamValues(&pExisting->lastParam, &pReadInfo->lastParam);
@@ -29185,8 +29188,29 @@ static int32_t stAppendOrdinaryGroupReadInfoForNode(SSTriggerCalcRequest *pReq, 
   return taosArrayPush(pInfos, pReadInfo) == NULL ? terrno : TSDB_CODE_SUCCESS;
 }
 
+static int32_t stAppendOrdinaryGroupReadInfoForVgId(SSTriggerCalcRequest *pReq, int64_t gid, int32_t vgId,
+                                                    const SSTriggerGroupReadInfo *pReadInfo, bool stbPartByTbname,
+                                                    bool newGroup) {
+  SSTriggerGroupReadInfo nodeReadInfo = *pReadInfo;
+  if (stbPartByTbname) {
+    nodeReadInfo.pTables = taosArrayInit(1, sizeof(uint64_t));
+    if (nodeReadInfo.pTables == NULL) return terrno;
+    const uint64_t uid = gid;
+    if (taosArrayPush(nodeReadInfo.pTables, &uid) == NULL) {
+      taosArrayDestroy(nodeReadInfo.pTables);
+      return terrno;
+    }
+  }
+  int32_t code = stAppendOrdinaryGroupReadInfoForNode(pReq, vgId, &nodeReadInfo, newGroup);
+  if (code != TSDB_CODE_SUCCESS) {
+    taosArrayDestroy(nodeReadInfo.pTables);
+    return code;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t stAppendOrdinaryGroupReadInfos(SSTriggerCalcRequest *pReq, const SSTriggerRealtimeGroup *pGroup,
-                                              const SArray *pParams) {
+                                              const SArray *pParams, bool newGroup) {
   const SStreamTriggerTask *pTask = pGroup == NULL || pGroup->pContext == NULL ? NULL : pGroup->pContext->pTask;
   if (pReq == NULL || pTask == NULL ||
       (pGroup->pContext->pPeriod == NULL &&
@@ -29204,24 +29228,38 @@ static int32_t stAppendOrdinaryGroupReadInfos(SSTriggerCalcRequest *pReq, const 
   tCopySTriggerCalcParamValues(&readInfo.firstParam, pFirstParam);
   tCopySTriggerCalcParamValues(&readInfo.lastParam, pLastParam);
 
+  const bool isExtSource = STREAM_IS_REF_EXT_SOURCE(pTask->task.flags);
+  if (pTask->stbPartByTbname && pGroup->pContext->pPeriod == NULL &&
+      !pTask->isVirtualTable && !isExtSource && pTask->pCalcReadVgIds != NULL) {
+    stDebug("append ordinary group read infos, gid:%" PRId64 ", walVgroups:%d, calcVgroups:%zu", pGroup->gid,
+            tSimpleHashGetSize(pGroup->pWalMetas), taosArrayGetSize(pTask->pCalcReadVgIds));
+    int32_t iter = 0;
+    void   *px = tSimpleHashIterate(pGroup->pWalMetas, NULL, &iter);
+    while (px != NULL) {
+      int32_t vgId = *(int32_t *)tSimpleHashGetKey(px, NULL);
+      if (vgId <= 0) return TSDB_CODE_INVALID_PARA;
+      int32_t code = stAppendOrdinaryGroupReadInfoForVgId(pReq, pGroup->gid, vgId, &readInfo, true, newGroup);
+      if (code != TSDB_CODE_SUCCESS) return code;
+      px = tSimpleHashIterate(pGroup->pWalMetas, px, &iter);
+    }
+    for (int32_t i = 0; i < taosArrayGetSize(pTask->pCalcReadVgIds); ++i) {
+      const int32_t* pVgId = taosArrayGet(pTask->pCalcReadVgIds, i);
+      if (tSimpleHashGet(pGroup->pWalMetas, pVgId, sizeof(*pVgId)) != NULL) continue;
+      int32_t code = stAppendOrdinaryGroupReadInfoForVgId(pReq, pGroup->gid, *pVgId, &readInfo, true, newGroup);
+      if (code != TSDB_CODE_SUCCESS) return code;
+    }
+    return TSDB_CODE_SUCCESS;
+  }
+
+  stDebug("Append group read info from the reader list, gid:%" PRId64
+          ", tbname:%d, external:%d, readerCount:%d",
+          pGroup->gid, pTask->stbPartByTbname, isExtSource, (int32_t)taosArrayGetSize(pTask->readerList));
   for (int32_t i = 0; i < taosArrayGetSize(pTask->readerList); ++i) {
     const SStreamTaskAddr *pReader = taosArrayGet(pTask->readerList, i);
     if (pReader == NULL || pReader->nodeId <= 0) return TSDB_CODE_INVALID_PARA;
-    SSTriggerGroupReadInfo nodeReadInfo = readInfo;
-    if (pTask->stbPartByTbname) {
-      nodeReadInfo.pTables = taosArrayInit(1, sizeof(uint64_t));
-      if (nodeReadInfo.pTables == NULL) return terrno;
-      const uint64_t uid = pGroup->gid;
-      if (taosArrayPush(nodeReadInfo.pTables, &uid) == NULL) {
-        taosArrayDestroy(nodeReadInfo.pTables);
-        return terrno;
-      }
-    }
-    int32_t code = stAppendOrdinaryGroupReadInfoForNode(pReq, pReader->nodeId, &nodeReadInfo);
-    if (code != TSDB_CODE_SUCCESS) {
-      taosArrayDestroy(nodeReadInfo.pTables);
-      return code;
-    }
+    int32_t code = stAppendOrdinaryGroupReadInfoForVgId(pReq, pGroup->gid, pReader->nodeId, &readInfo,
+                                                        pTask->stbPartByTbname, newGroup);
+    if (code != TSDB_CODE_SUCCESS) return code;
   }
   return TSDB_CODE_SUCCESS;
 }
@@ -29385,7 +29423,8 @@ static int32_t stRealtimeGroupAppendPendingCalc(SSTriggerRealtimeGroup *pGroup, 
 
   stTriggerTaskApplyPrevWindowUpdates(pTask, false);
 
-  if (taosArrayGetSize(pGroupCalc->pParams) == 0) {
+  const bool newGroup = taosArrayGetSize(pGroupCalc->pParams) == 0;
+  if (newGroup) {
     SArray *pValues = taosArrayInit(0, sizeof(SStreamGroupValue));
     if (pValues == NULL) return terrno;
     void *px = tSimpleHashGet(pContext->pGroupColVals, &pGroup->gid, sizeof(pGroup->gid));
@@ -29485,7 +29524,7 @@ static int32_t stRealtimeGroupAppendPendingCalc(SSTriggerRealtimeGroup *pGroup, 
         (pContext->pPeriod != NULL || (pGroup->pWalMetas != NULL && tSimpleHashGetSize(pGroup->pWalMetas) > 0)) &&
         pTask->readerList != NULL && taosArrayGetSize(pTask->readerList) > 0;
     if (completeRoute) {
-      code = stAppendOrdinaryGroupReadInfos(pContext->pCalcReq, pGroup, pGroupCalc->pParams);
+      code = stAppendOrdinaryGroupReadInfos(pContext->pCalcReq, pGroup, pGroupCalc->pParams, newGroup);
       if (code != TSDB_CODE_SUCCESS) return code;
     }
   }
@@ -49781,7 +49820,7 @@ static int32_t stAppendHistoryGroupReadInfos(SSTriggerCalcRequest *pReq, const S
         return terrno;
       }
     }
-    code = stAppendOrdinaryGroupReadInfoForNode(pReq, pReader->nodeId, &nodeReadInfo);
+    code = stAppendOrdinaryGroupReadInfoForNode(pReq, pReader->nodeId, &nodeReadInfo, false);
     if (code != TSDB_CODE_SUCCESS) {
       taosArrayDestroy(nodeReadInfo.pTables);
       break;

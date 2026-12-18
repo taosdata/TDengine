@@ -2626,6 +2626,9 @@ int32_t tEncodeSStreamTriggerDeployMsg(SEncoder* pEncoder, const SStreamTriggerD
   if (pMsg->timeConfig.timezone[0] != '\0') {
     BIT_FLAG_SET_MASK(addOptions, STREAM_OPTION_TIME_CONFIG_PRESENT);
   }
+  if (pMsg->pCalcReadVgIds != NULL) {
+    BIT_FLAG_SET_MASK(addOptions, STREAM_OPTION_CALC_READ_VGROUPS);
+  }
 
   TAOS_CHECK_EXIT(tEncodeI8(pEncoder, pMsg->triggerType));
   TAOS_CHECK_EXIT(tEncodeI8(pEncoder, pMsg->igDisorder));
@@ -2800,6 +2803,14 @@ int32_t tEncodeSStreamTriggerDeployMsg(SEncoder* pEncoder, const SStreamTriggerD
     TAOS_CHECK_EXIT(tEncodeI32(pEncoder, pMsg->trigger.stateWin.endTrueForType));
     TAOS_CHECK_EXIT(tEncodeI32(pEncoder, pMsg->trigger.stateWin.endTrueForCount));
     TAOS_CHECK_EXIT(tEncodeI64(pEncoder, pMsg->trigger.stateWin.endTrueForDuration));
+  }
+  if (pMsg->pCalcReadVgIds != NULL) {
+    int32_t vgCount = taosArrayGetSize(pMsg->pCalcReadVgIds);
+    TAOS_CHECK_EXIT(tEncodeI32(pEncoder, vgCount));
+    for (int32_t i = 0; i < vgCount; ++i) {
+      const int32_t* pVgId = taosArrayGet(pMsg->pCalcReadVgIds, i);
+      TAOS_CHECK_EXIT(tEncodeI32(pEncoder, *pVgId));
+    }
   }
 
 _exit:
@@ -3990,6 +4001,24 @@ int32_t tDecodeSStreamTriggerDeployMsg(SDecoder* pDecoder, SStreamTriggerDeployM
     TAOS_CHECK_EXIT(tDecodeI32(pDecoder, &pMsg->trigger.stateWin.endTrueForCount));
     TAOS_CHECK_EXIT(tDecodeI64(pDecoder, &pMsg->trigger.stateWin.endTrueForDuration));
   }
+  if (BIT_FLAG_TEST_MASK(pMsg->addOptions, STREAM_OPTION_CALC_READ_VGROUPS)) {
+    BIT_FLAG_UNSET_MASK(pMsg->addOptions, STREAM_OPTION_CALC_READ_VGROUPS);
+    int32_t vgCount = 0;
+    TAOS_CHECK_EXIT(tDecodeI32(pDecoder, &vgCount));
+    if (vgCount < 0 || (uint32_t)vgCount > TD_CODER_REMAIN_CAPACITY(pDecoder) / sizeof(int32_t)) {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
+    pMsg->pCalcReadVgIds = taosArrayInit(vgCount, sizeof(int32_t));
+    TSDB_CHECK_NULL(pMsg->pCalcReadVgIds, code, lino, _exit, terrno);
+    int32_t prevVgId = 0;
+    for (int32_t i = 0; i < vgCount; ++i) {
+      int32_t vgId = 0;
+      TAOS_CHECK_EXIT(tDecodeI32(pDecoder, &vgId));
+      if (vgId <= prevVgId) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      TSDB_CHECK_NULL(taosArrayPush(pMsg->pCalcReadVgIds, &vgId), code, lino, _exit, terrno);
+      prevVgId = vgId;
+    }
+  }
 
 _exit:
 
@@ -4560,6 +4589,7 @@ void tFreeSStreamTriggerDeployMsg(SStreamTriggerDeployMsg* pTrigger) {
 
   taosArrayDestroy(pTrigger->readerList);
   taosArrayDestroy(pTrigger->runnerList);
+  taosArrayDestroy(pTrigger->pCalcReadVgIds);
   taosMemoryFree(pTrigger->streamName);
   tDestroyStreamWindowPlan(&pTrigger->pWindowPlan);
   tDestroyStreamTimeAlignSpec(&pTrigger->pTimeAlign);
@@ -4640,6 +4670,7 @@ void tFreeSStmStreamDeploy(void* param) {
   if (pDeploy->triggerTask) {
     taosArrayDestroy(pDeploy->triggerTask->msg.trigger.readerList);
     taosArrayDestroy(pDeploy->triggerTask->msg.trigger.runnerList);
+    taosArrayDestroy(pDeploy->triggerTask->msg.trigger.pCalcReadVgIds);
     tDestroyStreamWindowPlan(&pDeploy->triggerTask->msg.trigger.pWindowPlan);
     tDestroyStreamTimeAlignSpec(&pDeploy->triggerTask->msg.trigger.pTimeAlign);
     taosMemoryFree(pDeploy->triggerTask);

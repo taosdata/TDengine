@@ -1490,6 +1490,7 @@ typedef struct SStreamTriggerTask {
   SRWLatch readerListLock;
   SArray *readerList;  // SArray<SStreamTaskAddr>
   SArray *runnerList;  // SArray<SStreamRunnerTarget>
+  SArray *pCalcReadVgIds;
 
   // virtual table info: old version, to be removed
   SSDataBlock *pVirDataBlock;
