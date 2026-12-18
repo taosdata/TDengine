@@ -41,7 +41,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from lib.tsfm.mgmt import executor, foundation_model, response_event
+from lib.tsfm.mgmt import executor, foundation_model, foundation_state, foundation_util, response_event
 from lib.tsfm.mgmt.foundation_models_db import (
     AsyncOperation,
     FoundationModel,
@@ -506,7 +506,7 @@ class TestDeleteDeferral:
         _create(dao, "delete-moirai-9", "delete", "queued")
 
         result = self._run(
-            returncode=foundation_model._CLI_EXIT_CONFLICT,
+            returncode=foundation_util.CLI_EXIT_CONFLICT,
             stderr="cannot delete running model worker: moirai",
         )
 
@@ -520,7 +520,7 @@ class TestDeleteDeferral:
         future.result.return_value = {"status": "deferred", "delay": 5, "waiting_for": "x"}
 
         with patch.object(foundation_model, "_schedule_service_retry") as retry, patch.object(
-            foundation_model, "_complete_async_operation"
+            foundation_state, "complete_async_operation"
         ) as complete, patch.object(executor, "get_service_executor") as pool:
             pool.return_value.submit.return_value = future
             foundation_model.submit_service_task(
@@ -529,7 +529,7 @@ class TestDeleteDeferral:
                 "delete-moirai-10",
                 "moirai",
                 "delete",
-                complete_async_operation_fn=foundation_model._complete_async_operation,
+                complete_async_operation_fn=foundation_state.complete_async_operation,
                 retry_scheduler_fn=foundation_model._schedule_service_retry,
             )
             future.add_done_callback.call_args.args[0](future)
@@ -794,7 +794,7 @@ class TestConditionalStateWrites:
             return real(name, expected_state, **fields)
 
         with patch.object(dao, "update_model_if_state_unchanged", side_effect=lose_once):
-            error = foundation_model._advance_model_state(dao, "moirai", "download", "completed")
+            error = foundation_state.advance_model_state(dao, "moirai", "download", "completed")
 
         assert error is None
         assert moved["count"] == 1
@@ -804,7 +804,7 @@ class TestConditionalStateWrites:
         dao.update_model("moirai", model_state="downloading", downloaded=False, running=False)
         _create(dao, "download-moirai-together", "download", "running")
 
-        foundation_model._complete_async_operation(
+        foundation_state.complete_async_operation(
             "download-moirai-together", "moirai", "download", "completed"
         )
 
@@ -822,7 +822,7 @@ class TestConditionalStateWrites:
         _create(dao, "delete-moirai-refused", "delete", "running")
 
         with patch("lib.tsfm.mgmt.foundation_util.live_worker_names", return_value=[]):
-            foundation_model._complete_async_operation(
+            foundation_state.complete_async_operation(
                 "delete-moirai-refused", "moirai", "delete", "completed"
             )
 
@@ -849,24 +849,24 @@ class TestCliInflightDownloads:
 
     def test_a_fresh_task_file_witnesses_a_live_download(self, dao):
         with patch(
-            "lib.tsfm.mgmt.foundation_model._read_resource_task_states",
+            "lib.tsfm.mgmt.foundation_util.read_resource_task_states",
             return_value=[self._task("downloading")],
         ):
-            assert foundation_model._cli_inflight_downloads() == ["moirai"]
+            assert foundation_util.cli_inflight_downloads() == ["moirai"]
 
     def test_a_stale_task_file_is_not_evidence(self, dao):
         with patch(
-            "lib.tsfm.mgmt.foundation_model._read_resource_task_states",
+            "lib.tsfm.mgmt.foundation_util.read_resource_task_states",
             return_value=[self._task("importing", minutes_ago=60)],
         ):
-            assert foundation_model._cli_inflight_downloads() == []
+            assert foundation_util.cli_inflight_downloads() == []
 
     def test_a_finished_task_file_is_not_evidence(self, dao):
         with patch(
-            "lib.tsfm.mgmt.foundation_model._read_resource_task_states",
+            "lib.tsfm.mgmt.foundation_util.read_resource_task_states",
             return_value=[self._task("completed")],
         ):
-            assert foundation_model._cli_inflight_downloads() == []
+            assert foundation_util.cli_inflight_downloads() == []
 
     def test_a_download_only_the_task_file_knows_still_refuses_the_delete(self, dao):
         """The row says `interrupted`; the child is still writing files."""
@@ -874,7 +874,7 @@ class TestCliInflightDownloads:
         _create(dao, "download-moirai-restarted", "download", "interrupted")
 
         with patch(
-            "lib.tsfm.mgmt.foundation_model._read_resource_task_states",
+            "lib.tsfm.mgmt.foundation_util.read_resource_task_states",
             return_value=[self._task("downloading", minutes_ago=1)],
         ):
             allowed, reason = foundation_model._validate_delete_state(

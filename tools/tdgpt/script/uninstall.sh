@@ -48,6 +48,7 @@ fi
 bin_dir=${installDir}/bin
 lib_dir=${installDir}/lib
 skills_dir=${installDir}/skills
+doc_dir=${installDir}/doc
 local_log_dir=${installDir}/log
 local_conf_dir=${installDir}/cfg
 local_model_dir=${installDir}/model
@@ -289,6 +290,13 @@ function remove_skills() {
   fi
 }
 
+function remove_doc() {
+  # Documentation files are program-owned and reinstalled on every upgrade.
+  if [ ! -z "${doc_dir}" ]; then
+    ${csudo}rm -rf ${doc_dir} || :
+  fi
+}
+
 kill_model_service
 remove_service
 remove_model_service
@@ -296,6 +304,7 @@ clean_log  # Remove link log directory
 clean_config  # Remove link configuration file
 remove_deploy_binary
 remove_skills
+remove_doc
 clean_venv
 
 if [[ -e /etc/os-release ]]; then
