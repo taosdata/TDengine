@@ -5650,6 +5650,11 @@ static int32_t dynAppendFunctionExpr(SDynSQL* s, const SFunctionNode* pFunc,
         return TSDB_CODE_EXT_SYNTAX_UNSUPPORTED;
       }
       return dynRenderNamedFunc(s, "CHAR", pFunc, dialect, pExtMeta, pCtx);
+    case FUNCTION_TYPE_INSTR:
+      // INSTR is registered with FQ_CAP_NONE and is never pushed down.  It has no remote rendering yet, so
+      // reject it explicitly instead of falling into a generic path if its capability is ever enabled.
+      qError("FQ-SQL: INSTR has no remote SQL rendering; deferring to local");
+      return TSDB_CODE_EXT_SYNTAX_UNSUPPORTED;
     case FUNCTION_TYPE_POSITION: {
       /* POSITION(needle IN haystack) - TDengine stores as POSITION(needle, haystack) */
       if (nParams >= 2) {
