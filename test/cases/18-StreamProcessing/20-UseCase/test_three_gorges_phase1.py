@@ -130,7 +130,7 @@ class Test_Three_Gorges_Phase1:
                 sql = f"insert into {db}.t{table} values "
                 for row in range(rowsPerBatch):
                     rows = batch * rowsPerBatch + row
-                    dt = tsStart + rows * tsInterval
+                    dt = tsNext - 1 if rows == totalRows - 1 else tsStart + rows * tsInterval
                     val = 0 if rows % 100 < 60 else 1
                     sql += f"({dt}, {val}, {rows}) "
                 tdSql.execute(sql)
