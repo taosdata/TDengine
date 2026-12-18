@@ -143,7 +143,7 @@ def _emit_operation_status_updates(dao, all_ops, seen_states):
     # One snapshot per poll: every payload built below -- the phase rows, the
     # retired rows, the replay and the close-out -- is derived from this list, so
     # a poll costs one directory scan instead of one per operation and phase.
-    task_states = _read_resource_task_states()
+    task_states = read_resource_task_states()
 
     # Check each operation for state changes
     for op_info in all_ops:
@@ -355,7 +355,7 @@ def get_all_operations_stream(request):
     AppLogger.info("SSE stream opened for all operations, ip:%s", request.remote_addr)
     return Response(event_stream(), mimetype="text/event-stream")
 
-def _read_resource_task_states():
+def read_resource_task_states():
     """Read the per-resource task files written by taosanodectl.
 
     Returns an empty list when ``resource_dir`` is not configured or the task
@@ -539,7 +539,7 @@ def do_build_operation_response(operation_info, task_states=None):
     Args:
         operation_info: AsyncOperation dataclass from DAO
         task_states: Resource task files the caller already read (see
-            _read_resource_task_states). Omitted by the single-payload callers --
+            read_resource_task_states). Omitted by the single-payload callers --
             the /status poll and the download-reuse response -- which let it be
             read here; the SSE loop passes its per-poll snapshot in, which is what
             keeps a poll from re-reading the task directory once per operation and
@@ -631,7 +631,7 @@ def _download_phase_snapshot(op_info, task_states=None):
             was already installed so `resource apply` wrote none.
     """
     if task_states is None:
-        task_states = _read_resource_task_states()
+        task_states = read_resource_task_states()
 
     if op_info.model_name == RUNTIME_RESOURCE_NAME:
         download_op, import_op = _RUNTIME_DOWNLOAD, _RUNTIME_IMPORT
@@ -694,7 +694,7 @@ def _find_resource_state(op_info, task_states, kind, name=None):
             continue
         if name is not None and state.get("name") != name:
             continue
-        updated_at = _parse_resource_timestamp(state.get("updated_at"))
+        updated_at = parse_resource_timestamp(state.get("updated_at"))
         if updated_at is None or updated_at.timestamp() < since:
             continue
         if newest_at is None or updated_at > newest_at:
@@ -702,7 +702,7 @@ def _find_resource_state(op_info, task_states, kind, name=None):
     return newest_state
 
 
-def _parse_resource_timestamp(value):
+def parse_resource_timestamp(value):
     """Parse the `updated_at` field written into a resource task file."""
     if not isinstance(value, str):
         return None
