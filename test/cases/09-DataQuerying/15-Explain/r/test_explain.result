@@ -3926,8 +3926,6 @@ QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 o
 QUERY_PLAN:             Output: columns=4 width=22
 *************************** 9.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 10.row ***************************
-QUERY_PLAN:             Tag Index Filter: conditions=(`test`.`meters`.`cc` = 1)
 
 taos> explain verbose true select * from meters where cc = concat(cc, 'a')\G;
 *************************** 1.row ***************************
@@ -4336,6 +4334,8 @@ QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 o
 QUERY_PLAN:             Output: columns=4 width=22
 *************************** 9.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+*************************** 10.row ***************************
+QUERY_PLAN:             Tag Index Filter: conditions=((`test`.`meters`.`cc` = 'a') AND (`test`.`meters`.`cc` <> 'b'))
 
 taos> explain verbose true select * from meters where cc = 'a' and cc2 = 'b'\G;
 *************************** 1.row ***************************
