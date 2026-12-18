@@ -2852,6 +2852,210 @@ static int32_t translateRepeat(SFunctionNode* pFunc, char* pErrBuf, int32_t len)
   return TSDB_CODE_SUCCESS;
 }
 
+/* Maximum payload in bytes of a VARCHAR result and maximum character count of an NCHAR result.
+ * VARSTR_HEADER_SIZE is a sizeof expression, so the result is cast explicitly: an unsigned
+ * comparison would turn a negative length or position into a huge value. */
+#define FUNC_MAX_VARCHAR_PAYLOAD ((int32_t)(TSDB_MAX_FIELD_LEN - VARSTR_HEADER_SIZE))
+#define FUNC_MAX_NCHAR_CHARS     ((int32_t)((TSDB_MAX_FIELD_LEN - VARSTR_HEADER_SIZE) / TSDB_NCHAR_SIZE))
+
+// Reads a constant integer parameter used as a length or position argument.  Returns false when the
+// node is not a constant, so the caller keeps the metadata at the maximum width and the scalar
+// function checks each row.  Unsigned values are saturated to INT64_MAX so that the callers'
+// range checks always see an out-of-range value instead of a wrapped negative one.
+static bool funcGetConstIntParam(SNode* pNode, bool* pIsNull, int64_t* pValue) {
+  if (nodeType(pNode) != QUERY_NODE_VALUE) {
+    return false;
+  }
+  SValueNode* pVal = (SValueNode*)pNode;
+  if (IS_NULL_TYPE(pVal->node.resType.type)) {
+    *pIsNull = true;
+    *pValue = 0;
+    return true;
+  }
+  *pIsNull = false;
+  if (IS_UNSIGNED_NUMERIC_TYPE(pVal->node.resType.type)) {
+    *pValue = pVal->datum.u > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)pVal->datum.u;
+  } else {
+    *pValue = pVal->datum.i;
+  }
+  return true;
+}
+
+// Result type is the type of the first parameter, with NULL type promoted to VARCHAR so that the
+// output column always has a concrete type.  Only makes sense for single string parameters.
+static int32_t translateOutStrFirstIn(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
+  FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
+
+  SDataType dataType = *getSDataTypeFromNode(nodesListGetNode(pFunc->pParameterList, 0));
+  if (IS_NULL_TYPE(dataType.type)) {
+    dataType = (SDataType){.bytes = VARSTR_HEADER_SIZE, .type = TSDB_DATA_TYPE_VARCHAR};
+  }
+  pFunc->node.resType = dataType;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t translateSpace(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
+  FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
+
+  int32_t resLen = TSDB_MAX_FIELD_LEN;
+  bool    isNull = false;
+  int64_t count = 0;
+  if (funcGetConstIntParam(nodesListGetNode(pFunc->pParameterList, 0), &isNull, &count)) {
+    if (isNull) {
+      resLen = VARSTR_HEADER_SIZE;
+    } else {
+      if (count > FUNC_MAX_VARCHAR_PAYLOAD) {
+        return buildFuncErrMsg(pErrBuf, len, TSDB_CODE_FUNC_INVALID_RES_LENGTH,
+                               "Function result exceed max length : %s", pFunc->functionName);
+      }
+      resLen = (int32_t)TMAX(count, 0) + VARSTR_HEADER_SIZE;
+    }
+  }
+
+  pFunc->node.resType = (SDataType){.bytes = resLen, .type = TSDB_DATA_TYPE_VARCHAR};
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t translateQuote(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
+  FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
+
+  SDataType dataType = *getSDataTypeFromNode(nodesListGetNode(pFunc->pParameterList, 0));
+  if (IS_NULL_TYPE(dataType.type)) {
+    // QUOTE(NULL) is the four byte string 'NULL'.
+    pFunc->node.resType = (SDataType){.bytes = VARSTR_HEADER_SIZE + 4, .type = TSDB_DATA_TYPE_VARCHAR};
+    return TSDB_CODE_SUCCESS;
+  }
+
+  int32_t resBytes = TSDB_MAX_FIELD_LEN;
+  // The worst case escapes every character, so the result can be twice the input plus the quotes.
+  if (dataType.type == TSDB_DATA_TYPE_NCHAR) {
+    int32_t chars = TMAX((dataType.bytes - VARSTR_HEADER_SIZE) / TSDB_NCHAR_SIZE, 0);
+    resBytes = TMIN(2 * chars + 2, FUNC_MAX_NCHAR_CHARS) * TSDB_NCHAR_SIZE + VARSTR_HEADER_SIZE;
+  } else {
+    int32_t chars = TMAX(dataType.bytes - VARSTR_HEADER_SIZE, 0);
+    resBytes = TMIN(2 * chars + 2, FUNC_MAX_VARCHAR_PAYLOAD) + VARSTR_HEADER_SIZE;
+  }
+
+  pFunc->node.resType = (SDataType){.bytes = resBytes, .type = dataType.type};
+  return TSDB_CODE_SUCCESS;
+}
+
+// RPAD and LPAD share the result type rule: NCHAR if either string parameter is NCHAR, otherwise
+// VARCHAR.  The declared width follows the requested character count when it is a constant.
+static int32_t translatePad(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
+  FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
+
+  SNode*    pStrNode = nodesListGetNode(pFunc->pParameterList, 0);
+  SNode*    pPadNode = nodesListGetNode(pFunc->pParameterList, 2);
+  SDataType strType = *getSDataTypeFromNode(pStrNode);
+  SDataType padType = *getSDataTypeFromNode(pPadNode);
+
+  uint8_t resType = TSDB_DATA_TYPE_VARCHAR;
+  if (strType.type == TSDB_DATA_TYPE_NCHAR || padType.type == TSDB_DATA_TYPE_NCHAR) {
+    resType = TSDB_DATA_TYPE_NCHAR;
+  }
+
+  int32_t resBytes = TSDB_MAX_FIELD_LEN;
+  bool    isNull = false;
+  int64_t padLen = 0;
+  if (!IS_NULL_TYPE(strType.type) && !IS_NULL_TYPE(padType.type) &&
+      funcGetConstIntParam(nodesListGetNode(pFunc->pParameterList, 1), &isNull, &padLen)) {
+    if (isNull || padLen <= 0) {
+      // NULL or empty result: only the length header is needed.
+      resBytes = VARSTR_HEADER_SIZE;
+    } else if (resType == TSDB_DATA_TYPE_NCHAR) {
+      if (padLen > FUNC_MAX_NCHAR_CHARS) {
+        return buildFuncErrMsg(pErrBuf, len, TSDB_CODE_FUNC_INVALID_RES_LENGTH,
+                               "Function result exceed max length : %s", pFunc->functionName);
+      }
+      resBytes = (int32_t)padLen * TSDB_NCHAR_SIZE + VARSTR_HEADER_SIZE;
+    } else {
+      if (padLen > FUNC_MAX_VARCHAR_PAYLOAD) {
+        return buildFuncErrMsg(pErrBuf, len, TSDB_CODE_FUNC_INVALID_RES_LENGTH,
+                               "Function result exceed max length : %s", pFunc->functionName);
+      }
+      // A UTF-8 character takes up to four bytes, so the character count alone does not bound the
+      // byte width.  Declare the widest possible value and let the scalar function reject the rows
+      // that actually exceed the limit.
+      resBytes = (int32_t)TMIN(padLen * TSDB_NCHAR_SIZE, (int64_t)FUNC_MAX_VARCHAR_PAYLOAD) + VARSTR_HEADER_SIZE;
+    }
+  }
+
+  pFunc->node.resType = (SDataType){.bytes = resBytes, .type = resType};
+  return TSDB_CODE_SUCCESS;
+}
+
+// INSERT(str, pos, len, newstr) and RPAD/LPAD share the same result type promotion rule.
+static int32_t translateInsert(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
+  FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
+
+  SDataType strType = *getSDataTypeFromNode(nodesListGetNode(pFunc->pParameterList, 0));
+  SDataType newType = *getSDataTypeFromNode(nodesListGetNode(pFunc->pParameterList, 3));
+
+  uint8_t resType = TSDB_DATA_TYPE_VARCHAR;
+  if (strType.type == TSDB_DATA_TYPE_NCHAR || newType.type == TSDB_DATA_TYPE_NCHAR) {
+    resType = TSDB_DATA_TYPE_NCHAR;
+  }
+
+  int32_t resBytes = TSDB_MAX_FIELD_LEN;
+  if (IS_NULL_TYPE(strType.type) || IS_NULL_TYPE(newType.type)) {
+    resBytes = VARSTR_HEADER_SIZE;
+  } else {
+    // The result holds at most the characters of str plus the characters of newstr.  An NCHAR parameter is
+    // already declared at four bytes per character; only a VARCHAR parameter that is converted to UCS-4
+    // (when the result is NCHAR) must be widened, the same way as in translateElt.  The result carries a
+    // single length header, so sum the payloads and add the header once.
+    int64_t payload = 0;
+    for (int32_t i = 0; i < 2; ++i) {
+      const SDataType* pType = (i == 0) ? &strType : &newType;
+      int64_t          bytes = TMAX((int64_t)pType->bytes - VARSTR_HEADER_SIZE, 0);
+      if (resType == TSDB_DATA_TYPE_NCHAR && pType->type != TSDB_DATA_TYPE_NCHAR) {
+        bytes *= TSDB_NCHAR_SIZE;
+      }
+      payload += bytes;
+    }
+    resBytes = (int32_t)TMIN(payload + VARSTR_HEADER_SIZE, (int64_t)TSDB_MAX_FIELD_LEN);
+  }
+
+  pFunc->node.resType = (SDataType){.bytes = resBytes, .type = resType};
+  return TSDB_CODE_SUCCESS;
+}
+
+// ELT(N, str1, str2, ...) returns one of its string parameters, so the type is NCHAR as soon as one of
+// them is NCHAR.  When the result is NCHAR, a selected VARCHAR parameter is converted to UCS-4 at run
+// time (up to four bytes per character), so its declared width must be scaled the same way as in
+// translatePad/translateInsert.  The type therefore has to be settled before the widths are computed.
+static int32_t translateElt(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
+  FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
+
+  uint8_t resType = TSDB_DATA_TYPE_VARCHAR;
+  int32_t resBytes = VARSTR_HEADER_SIZE;
+
+  int32_t numOfParams = LIST_LENGTH(pFunc->pParameterList);
+  for (int32_t i = 1; i < numOfParams; ++i) {
+    SDataType dataType = *getSDataTypeFromNode(nodesListGetNode(pFunc->pParameterList, i));
+    if (dataType.type == TSDB_DATA_TYPE_NCHAR) {
+      resType = TSDB_DATA_TYPE_NCHAR;
+    }
+  }
+
+  for (int32_t i = 1; i < numOfParams; ++i) {
+    SDataType dataType = *getSDataTypeFromNode(nodesListGetNode(pFunc->pParameterList, i));
+    if (IS_NULL_TYPE(dataType.type)) {
+      continue;
+    }
+    int64_t width = dataType.bytes;
+    if (resType == TSDB_DATA_TYPE_NCHAR && dataType.type != TSDB_DATA_TYPE_NCHAR) {
+      width = ((int64_t)dataType.bytes - VARSTR_HEADER_SIZE) * TSDB_NCHAR_SIZE + VARSTR_HEADER_SIZE;
+    }
+    resBytes = (int32_t)TMAX((int64_t)resBytes, TMIN(width, (int64_t)TSDB_MAX_FIELD_LEN));
+  }
+
+  pFunc->node.resType = (SDataType){.bytes = resBytes, .type = resType};
+  return TSDB_CODE_SUCCESS;
+}
+
+// __timestamp_scale(expr, target_precision): internal function for cross-precision TIMESTAMP scaling
 static int32_t translateTimestampJoinKey(SFunctionNode* pFunc, char* pErrBuf,
                                        int32_t len) {
   FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
@@ -10743,6 +10947,416 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
     .processFunc = sampleM4Function,
     .sprocessFunc = sampleScalarFunction,
     .finalizeFunc = sampleM4Finalize,
+  },
+  // MySQL-compatible string functions are appended after every existing entry so
+  // that their funcIds do not renumber the builtins that follow them in plans
+  // serialized by older clients, servers, or stream tasks.
+  {
+    .name = "space",
+    .type = FUNCTION_TYPE_SPACE,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_STRING_FUNC,
+    .fqPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 1,
+                   .maxParamNum = 1,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_INTEGER_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE}},
+    .translateFunc = translateSpace,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = spaceFunction,
+    .finalizeFunc = NULL
+  },
+  {
+    .name = "reverse",
+    .type = FUNCTION_TYPE_REVERSE,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_STRING_FUNC,
+    .fqPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 1,
+                   .maxParamNum = 1,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE}},
+    .translateFunc = translateOutStrFirstIn,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = reverseFunction,
+    .finalizeFunc = NULL
+  },
+  {
+    .name = "quote",
+    .type = FUNCTION_TYPE_QUOTE,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_STRING_FUNC,
+    .fqPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 1,
+                   .maxParamNum = 1,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE}},
+    .translateFunc = translateQuote,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = quoteFunction,
+    .finalizeFunc = NULL
+  },
+  {
+    .name = "mid",
+    .type = FUNCTION_TYPE_SUBSTR,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_STRING_FUNC,
+    .fqPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 2,
+                   .maxParamNum = 3,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = false,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_BLOB_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][1] = {.isLastParam = true,
+                                           .startParam = 2,
+                                           .endParam = 3,
+                                           .validDataType = FUNC_PARAM_SUPPORT_INTEGER_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_BLOB_TYPE}},
+    .translateFunc = translateOutStrFirstIn,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = substrFunction,
+    .finalizeFunc = NULL
+  },
+  {
+    .name = "rpad",
+    .type = FUNCTION_TYPE_RPAD,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_STRING_FUNC,
+    .fqPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 3,
+                   .maxParamNum = 3,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = false,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][1] = {.isLastParam = false,
+                                           .startParam = 2,
+                                           .endParam = 2,
+                                           .validDataType = FUNC_PARAM_SUPPORT_INTEGER_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][2] = {.isLastParam = true,
+                                           .startParam = 3,
+                                           .endParam = 3,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE}},
+    .translateFunc = translatePad,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = rpadFunction,
+    .finalizeFunc = NULL
+  },
+  {
+    .name = "lpad",
+    .type = FUNCTION_TYPE_LPAD,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_STRING_FUNC,
+    .fqPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 3,
+                   .maxParamNum = 3,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = false,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][1] = {.isLastParam = false,
+                                           .startParam = 2,
+                                           .endParam = 2,
+                                           .validDataType = FUNC_PARAM_SUPPORT_INTEGER_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][2] = {.isLastParam = true,
+                                           .startParam = 3,
+                                           .endParam = 3,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE}},
+    .translateFunc = translatePad,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = lpadFunction,
+    .finalizeFunc = NULL
+  },
+  {
+    .name = "locate",
+    .type = FUNCTION_TYPE_LOCATE,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_STRING_FUNC,
+    .fqPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 2,
+                   .maxParamNum = 3,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = false,
+                                           .startParam = 1,
+                                           .endParam = 2,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][1] = {.isLastParam = true,
+                                           .startParam = 3,
+                                           .endParam = 3,
+                                           .validDataType = FUNC_PARAM_SUPPORT_INTEGER_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_BIGINT_TYPE}},
+    .translateFunc = translateOutBigInt,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = locateFunction,
+    .finalizeFunc = NULL
+  },
+  {
+    .name = "right",
+    .type = FUNCTION_TYPE_RIGHT,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_STRING_FUNC,
+    .fqPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 2,
+                   .maxParamNum = 2,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = false,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][1] = {.isLastParam = true,
+                                           .startParam = 2,
+                                           .endParam = 2,
+                                           .validDataType = FUNC_PARAM_SUPPORT_INTEGER_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE}},
+    .translateFunc = translateOutStrFirstIn,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = rightFunction,
+    .finalizeFunc = NULL
+  },
+  {
+    .name = "left",
+    .type = FUNCTION_TYPE_LEFT,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_STRING_FUNC,
+    .fqPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 2,
+                   .maxParamNum = 2,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = false,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][1] = {.isLastParam = true,
+                                           .startParam = 2,
+                                           .endParam = 2,
+                                           .validDataType = FUNC_PARAM_SUPPORT_INTEGER_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE}},
+    .translateFunc = translateOutStrFirstIn,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = leftFunction,
+    .finalizeFunc = NULL
+  },
+  {
+    .name = "ucase",
+    .type = FUNCTION_TYPE_UPPER,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_STRING_FUNC,
+    .fqPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 1,
+                   .maxParamNum = 1,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE}},
+    .translateFunc = translateOutStrFirstIn,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = upperFunction,
+    .finalizeFunc = NULL
+  },
+  {
+    .name = "lcase",
+    .type = FUNCTION_TYPE_LOWER,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_STRING_FUNC,
+    .fqPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 1,
+                   .maxParamNum = 1,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE}},
+    .translateFunc = translateOutStrFirstIn,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = lowerFunction,
+    .finalizeFunc = NULL
+  },
+  {
+    .name = "instr",
+    .type = FUNCTION_TYPE_INSTR,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_STRING_FUNC,
+    .fqPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 2,
+                   .maxParamNum = 2,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 2,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_BIGINT_TYPE}},
+    .translateFunc = translateOutBigInt,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = instrFunction,
+    .finalizeFunc = NULL
+  },
+  {
+    .name = "insert",
+    .type = FUNCTION_TYPE_INSERT,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_STRING_FUNC,
+    .fqPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 4,
+                   .maxParamNum = 4,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = false,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][1] = {.isLastParam = false,
+                                           .startParam = 2,
+                                           .endParam = 3,
+                                           .validDataType = FUNC_PARAM_SUPPORT_INTEGER_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][2] = {.isLastParam = true,
+                                           .startParam = 4,
+                                           .endParam = 4,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE}},
+    .translateFunc = translateInsert,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = insertFunction,
+    .finalizeFunc = NULL
+  },
+  {
+    .name = "field",
+    .type = FUNCTION_TYPE_FIELD,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_STRING_FUNC,
+    .fqPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 2,
+                   .maxParamNum = 64,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 64,
+                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_DECIMAL_TYPE | FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_BIGINT_TYPE}},
+    .translateFunc = translateOutBigInt,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = fieldFunction,
+    .finalizeFunc = NULL
+  },
+  {
+    .name = "elt",
+    .type = FUNCTION_TYPE_ELT,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_STRING_FUNC,
+    .fqPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 2,
+                   .maxParamNum = 64,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = false,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_INTEGER_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][1] = {.isLastParam = true,
+                                           .startParam = 2,
+                                           .endParam = 64,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE}},
+    .translateFunc = translateElt,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = eltFunction,
+    .finalizeFunc = NULL
   },
 };
 

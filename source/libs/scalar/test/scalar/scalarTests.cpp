@@ -9355,6 +9355,52 @@ TEST(ScalarFunctionTest, stringBoundariesUseConnectionCharset) {
   colDataDestroy(&column);
 }
 
+// INSTR(str, substr) has its own implementation; it must not depend on POSITION's argument order.
+TEST(ScalarFunctionTest, instrFindsSubstrWithOwnArgumentOrder) {
+  void *utf8 = taosConvInit("UTF-8");
+  ASSERT_NE(nullptr, utf8);
+  CharsetCxtGuard guard(utf8);
+
+  auto runInstr = [&](int32_t strType, const void *str, int32_t strLen, int32_t subType, const void *sub,
+                      int32_t subLen) -> int64_t {
+    SScalarParam input[2] = {};
+    scltMakeRawStringParam(&input[0], strType, str, strLen);
+    scltMakeRawStringParam(&input[1], subType, sub, subLen);
+    input[0].charsetCxt = utf8;
+    input[1].charsetCxt = utf8;
+    SColumnInfoData column = {};
+    column.info = createColumnInfo(0, TSDB_DATA_TYPE_BIGINT, sizeof(int64_t));
+    EXPECT_EQ(0, colInfoDataEnsureCapacity(&column, 1, true));
+    SScalarParam output = {};
+    output.columnData = &column;
+    EXPECT_EQ(0, instrFunction(input, 2, &output));
+    int64_t result = *(int64_t *)colDataGetData(&column, 0);
+    for (auto &param : input) {
+      colDataDestroy(param.columnData);
+      taosMemoryFree(param.columnData);
+    }
+    colDataDestroy(&column);
+    return result;
+  };
+
+  // The first argument is the string searched in, the second is the substring: the reverse of POSITION.
+  EXPECT_EQ(4, runInstr(TSDB_DATA_TYPE_VARCHAR, "foobarbar", 9, TSDB_DATA_TYPE_VARCHAR, "bar", 3));
+  EXPECT_EQ(0, runInstr(TSDB_DATA_TYPE_VARCHAR, "abc", 3, TSDB_DATA_TYPE_VARCHAR, "x", 1));
+  // A substring longer than the string is never found.
+  EXPECT_EQ(0, runInstr(TSDB_DATA_TYPE_VARCHAR, "bar", 3, TSDB_DATA_TYPE_VARCHAR, "foobar", 6));
+  // An empty substring is found at position 1.
+  EXPECT_EQ(1, runInstr(TSDB_DATA_TYPE_VARCHAR, "abc", 3, TSDB_DATA_TYPE_VARCHAR, "", 0));
+  // Positions count characters, not bytes.
+  EXPECT_EQ(3, runInstr(TSDB_DATA_TYPE_VARCHAR, "\xe5\xa4\xaa\xe5\xb9\xb3\xe6\xb4\x8b", 9, TSDB_DATA_TYPE_VARCHAR,
+                        "\xe6\xb4\x8b", 3));
+
+  // VARCHAR and NCHAR mixed in both directions: substr is converted to the type of str.
+  const TdUcs4 ncharStr[] = {'a', 'b', 'c', 'd'};
+  const TdUcs4 ncharSub[] = {'c'};
+  EXPECT_EQ(3, runInstr(TSDB_DATA_TYPE_NCHAR, ncharStr, sizeof(ncharStr), TSDB_DATA_TYPE_VARCHAR, "c", 1));
+  EXPECT_EQ(3, runInstr(TSDB_DATA_TYPE_VARCHAR, "abcd", 4, TSDB_DATA_TYPE_NCHAR, ncharSub, sizeof(ncharSub)));
+}
+
 TEST(ScalarCompareTest, ImplicitTimestampConversionAdoptsPeerPrecision) {
   struct PrecisionCase {
     uint8_t     precision;

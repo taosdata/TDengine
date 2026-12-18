@@ -2037,6 +2037,558 @@ taos> SELECT REPEAT('abc', -1);
 Query OK, 1 row(s) in set
 ```
 
+### SPACE
+
+```sql
+SPACE(N)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns a string consisting of `N` spaces.
+
+**Return Type**: VARCHAR.
+
+**Applicable Data Types**: `N` must be an integer type: TINYINT, SMALLINT, INT, BIGINT, or their unsigned variants.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Returns an empty string when `N` is 0 or negative.
+- Returns NULL when `N` is NULL.
+- Returns an error when the result exceeds the maximum column length (65517 bytes); it is not silently truncated.
+- A UDF named `SPACE` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT LENGTH(SPACE(3));
+ length(space(3)) |
+===================
+                3 |
+Query OK, 1 row(s) in set
+```
+
+### REVERSE
+
+```sql
+REVERSE(str)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Reverses a string by character and returns the reversed string.
+
+**Return Type**: Same as the type of `str` (VARCHAR or NCHAR).
+
+**Applicable Data Types**: `str` must be VARCHAR or NCHAR.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Returns NULL when `str` is NULL; returns an empty string for an empty input.
+- Reversal is by character, not by byte, so multibyte characters stay intact.
+- VARCHAR character boundaries follow the connection character set, consistent with `LEFT`, `RIGHT`, and `LOCATE`. An invalid encoded sequence returns an encoding conversion error.
+- A UDF named `REVERSE` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT REVERSE('abc');
+ reverse('abc') |
+=================
+ cba            |
+Query OK, 1 row(s) in set
+
+taos> SELECT REVERSE('太平洋');
+ reverse('太平洋') |
+====================
+ 洋平太             |
+Query OK, 1 row(s) in set
+```
+
+### QUOTE
+
+```sql
+QUOTE(str)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Wraps a string in single quotes and escapes special characters so the result can be used directly as an SQL string literal.
+
+**Return Type**: Same as the type of `str` (VARCHAR or NCHAR).
+
+**Applicable Data Types**: `str` must be VARCHAR or NCHAR.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Returns the four unquoted characters `NULL` when `str` is NULL. This is the only NULL input for which `QUOTE` does not return NULL, matching MySQL.
+- Returns two single quotes `''` for an empty string.
+- Escaping rules: backslash `\` becomes `\\`, single quote `'` becomes `\'`, ASCII NUL (0x00) becomes `\0`, and Control+Z (0x1A) becomes `\Z`. Other characters, including multibyte characters, are copied unchanged.
+- Escaping is per character: VARCHAR is split by the connection character set, so a multibyte character's trail byte is not mistaken for `\` or `'` even when the byte value matches.
+- The worst-case result is `2 × byte count + 2` bytes for VARCHAR and `2 × character count + 2` characters for NCHAR; an error is returned when it exceeds the maximum column length.
+- A UDF named `QUOTE` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT QUOTE('it''s');
+ quote('it''s') |
+=================
+ 'it\'s'        |
+Query OK, 1 row(s) in set
+```
+
+### MID
+
+```sql
+MID(str, pos)
+MID(str, pos, len)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: A synonym of `SUBSTRING(str, pos, len)` that returns the substring starting at `pos` with length `len`. Behaves the same as `SUBSTRING`, and `str` can also be a BLOB.
+
+**Return Type**: Same as the type of `str` (VARCHAR, NCHAR, or BLOB).
+
+**Applicable Data Types**: `str` must be VARCHAR, NCHAR, or BLOB; `pos` and `len` must be integer types.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Behaves like `SUBSTRING`: `pos` starts at 1 and counts from the end when negative; omitting `len` returns the rest of the value.
+- Returns NULL when any argument is NULL.
+- For VARCHAR and NCHAR input, positions and lengths are counted in characters; multibyte characters are never split.
+- For BLOB input, positions and lengths are counted in bytes and the result is a BLOB. A NULL BLOB returns NULL and an empty BLOB returns an empty value.
+- A `MID` expression on a BLOB column cannot be used in `GROUP BY`, the same as `SUBSTRING` and `SUBSTR`.
+- A UDF named `MID` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT MID('Quadratically', 5, 6);
+ mid('Quadratically',5,6) |
+===========================
+ ratica                   |
+Query OK, 1 row(s) in set
+```
+
+### RPAD
+
+```sql
+RPAD(str, len, padstr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Pads `str` on the right with `padstr` until the result is `len` characters long.
+
+**Return Type**: VARCHAR if both `str` and `padstr` are VARCHAR; otherwise NCHAR (the VARCHAR side is converted to NCHAR).
+
+**Applicable Data Types**: `str` and `padstr` must be VARCHAR or NCHAR; `len` must be an integer type.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Truncates `str` to `len` characters when it is longer; multibyte characters are never split.
+- Returns an empty string when `len` is 0, and NULL when `len` is negative.
+- Returns `str` unchanged when `padstr` is empty and padding is required (same as MySQL 9.7; MySQL 8.0.46 returns an empty string); when no padding is required (`str` is at least `len` characters), `str` is only truncated to `len`.
+- Returns NULL when any argument is NULL.
+- Returns an error when the result exceeds the maximum column length; it is not silently truncated.
+- A UDF named `RPAD` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT RPAD('hi', 5, '?');
+ rpad('hi',5,'?') |
+===================
+ hi???            |
+Query OK, 1 row(s) in set
+```
+
+### LPAD
+
+```sql
+LPAD(str, len, padstr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Pads `str` on the left with `padstr` until the result is `len` characters long.
+
+**Return Type**: VARCHAR if both `str` and `padstr` are VARCHAR; otherwise NCHAR (the VARCHAR side is converted to NCHAR).
+
+**Applicable Data Types**: `str` and `padstr` must be VARCHAR or NCHAR; `len` must be an integer type.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Truncates `str` to `len` characters when it is longer; multibyte characters are never split.
+- Returns an empty string when `len` is 0, and NULL when `len` is negative.
+- Returns `str` unchanged when `padstr` is empty and padding is required (same as MySQL 9.7; MySQL 8.0.46 returns an empty string); when no padding is required (`str` is at least `len` characters), `str` is only truncated to `len`.
+- Returns NULL when any argument is NULL.
+- Returns an error when the result exceeds the maximum column length; it is not silently truncated.
+- A UDF named `LPAD` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT LPAD('hi', 5, '?');
+ lpad('hi',5,'?') |
+===================
+ ???hi            |
+Query OK, 1 row(s) in set
+```
+
+### LOCATE
+
+```sql
+LOCATE(substr, str)
+LOCATE(substr, str, pos)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the 1-based position of the first occurrence of `substr` in `str`, starting the search at `pos`; returns 0 when not found.
+
+**Return Type**: BIGINT.
+
+**Applicable Data Types**: `substr` and `str` must be VARCHAR or NCHAR; `pos` must be an integer type.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Returns NULL when any argument is NULL.
+- Returns 0 when `pos` is less than 1; omitting `pos` is equivalent to 1.
+- For an empty `substr`, returns `pos` when `1 ≤ pos ≤ character count + 1`, and 0 otherwise.
+- Positions are counted in characters and the comparison is case-sensitive.
+- When `substr` and `str` have different types, `substr` is converted to the type of `str` before comparison, as `POSITION` does. Converting NCHAR to VARCHAR returns a conversion error if `substr` contains characters the connection character set cannot represent.
+- Without `pos`, the result matches `POSITION(substr IN str)`.
+- A UDF named `LOCATE` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT LOCATE('bar', 'foobarbar');
+ locate('bar','foobarbar') |
+============================
+                         4 |
+Query OK, 1 row(s) in set
+```
+
+### RIGHT
+
+```sql
+RIGHT(str, len)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the rightmost `len` characters of `str`.
+
+**Return Type**: Same as the type of `str` (VARCHAR or NCHAR).
+
+**Applicable Data Types**: `str` must be VARCHAR or NCHAR; `len` must be an integer type.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Returns an empty string when `len` is 0 or negative.
+- Returns the whole string when `len` exceeds the character count.
+- Returns NULL when `str` is NULL.
+- Counts by character; multibyte characters are never split.
+- `RIGHT` is a JOIN keyword. As a function it must be written as `RIGHT(str, len)` and cannot be used as an unescaped column or table name.
+- A UDF named `RIGHT` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT RIGHT('foobarbar', 4);
+ right('foobarbar',4) |
+=======================
+ rbar                 |
+Query OK, 1 row(s) in set
+```
+
+### LEFT
+
+```sql
+LEFT(str, len)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the leftmost `len` characters of `str`.
+
+**Return Type**: Same as the type of `str` (VARCHAR or NCHAR).
+
+**Applicable Data Types**: `str` must be VARCHAR or NCHAR; `len` must be an integer type.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Returns an empty string when `len` is 0 or negative.
+- Returns the whole string when `len` exceeds the character count.
+- Returns NULL when `str` is NULL.
+- Counts by character; multibyte characters are never split.
+- `LEFT` is a JOIN keyword. As a function it must be written as `LEFT(str, len)` and cannot be used as an unescaped column or table name.
+- A UDF named `LEFT` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT LEFT('foobarbar', 5);
+ left('foobarbar',5) |
+======================
+ fooba               |
+Query OK, 1 row(s) in set
+```
+
+### UCASE
+
+```sql
+UCASE(str)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: A synonym of `UPPER(str)` that converts the string to uppercase.
+
+**Return Type**: Same as the type of `str` (VARCHAR or NCHAR).
+
+**Applicable Data Types**: `str` must be VARCHAR or NCHAR.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Returns NULL when `str` is NULL.
+- The result is identical to `UPPER(str)`.
+- A UDF named `UCASE` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT UCASE('Hello');
+ ucase('Hello') |
+=================
+ HELLO          |
+Query OK, 1 row(s) in set
+```
+
+### LCASE
+
+```sql
+LCASE(str)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: A synonym of `LOWER(str)` that converts the string to lowercase.
+
+**Return Type**: Same as the type of `str` (VARCHAR or NCHAR).
+
+**Applicable Data Types**: `str` must be VARCHAR or NCHAR.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Returns NULL when `str` is NULL.
+- The result is identical to `LOWER(str)`.
+- A UDF named `LCASE` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT LCASE('Hello');
+ lcase('Hello') |
+=================
+ hello          |
+Query OK, 1 row(s) in set
+```
+
+### INSTR
+
+```sql
+INSTR(str, substr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the 1-based position of the first occurrence of `substr` in `str`; returns 0 when not found.
+
+**Return Type**: BIGINT.
+
+**Applicable Data Types**: `str` and `substr` must be VARCHAR or NCHAR.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Returns NULL when any argument is NULL.
+- Returns 1 when `substr` is empty.
+- Positions are counted in characters and the comparison is case-sensitive.
+- When `substr` and `str` have different types, `substr` is converted to the type of `str` before comparison, as `POSITION` does. Converting NCHAR to VARCHAR returns a conversion error if `substr` contains characters the connection character set cannot represent.
+- The result matches `POSITION(substr IN str)`.
+- A UDF named `INSTR` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT INSTR('foobarbar', 'bar');
+ instr('foobarbar','bar') |
+===========================
+                        4 |
+Query OK, 1 row(s) in set
+```
+
+### INSERT
+
+```sql
+INSERT(str, pos, len, newstr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Replaces the substring of `str` that starts at `pos` and is `len` characters long with `newstr`.
+
+**Return Type**: VARCHAR if both `str` and `newstr` are VARCHAR; otherwise NCHAR (the VARCHAR side is converted to NCHAR).
+
+**Applicable Data Types**: `str` and `newstr` must be VARCHAR or NCHAR; `pos` and `len` must be integer types.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- `pos` starts at 1. Returns `str` unchanged when `pos` is less than 1 or greater than the string length.
+- Replaces through the end of the string when `len` exceeds the remaining characters. When `len` is 0, inserts `newstr` at `pos`.
+- Returns NULL when any argument is NULL.
+- Positions and lengths are counted in characters; multibyte characters are never split.
+- Returns an error when the result exceeds the maximum column length.
+- `INSERT` is a keyword. As a function it must be written as `INSERT(...)`; `INSERT INTO` statements are unaffected.
+- A UDF named `INSERT` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT INSERT('Quadratic', 3, 4, 'What');
+ insert('Quadratic',3,4,'What') |
+=================================
+ QuWhattic                      |
+Query OK, 1 row(s) in set
+```
+
+### FIELD
+
+```sql
+FIELD(str, str1, str2, ...)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the 1-based position of the first argument in the following argument list; returns 0 when not found or when `str` is NULL.
+
+**Return Type**: BIGINT.
+
+**Applicable Data Types**: All arguments accept numeric, DECIMAL, VARCHAR, NCHAR, and NULL types; the number of arguments must be between 2 and 64.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Returns 0 when `str` is NULL; NULL values in the following arguments never match.
+- Numeric arguments (including unsigned integers and DECIMAL) are compared exactly without losing precision; when strings and numbers are mixed, the comparison is done as DOUBLE (consistent with MySQL), so integers above 2^53 may compare equal after rounding.
+- Strings are compared byte by byte, so the comparison is case- and accent-sensitive, like a MySQL `_bin` collation; a mix of VARCHAR and NCHAR is compared after converting to NCHAR.
+- Returns a parameter-count error when more than 64 arguments are given.
+- A UDF named `FIELD` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT FIELD('Bb', 'Aa', 'Bb', 'Cc');
+ field('Bb','Aa','Bb','Cc') |
+=============================
+                          2 |
+Query OK, 1 row(s) in set
+```
+
+### ELT
+
+```sql
+ELT(N, str1, str2, ...)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the `N`th string; returns NULL when `N` is less than 1 or greater than the number of strings.
+
+**Return Type**: VARCHAR or NCHAR. When VARCHAR and NCHAR are mixed, the result is NCHAR.
+
+**Applicable Data Types**: `N` must be an integer type; `str1`, `str2`, and so on must be VARCHAR or NCHAR; the number of arguments must be between 2 and 64.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Returns NULL when `N` is NULL, less than 1, or greater than the number of strings.
+- `N` is evaluated per row and may come from a column or an expression.
+- Returns a parameter-count error when more than 64 arguments are given.
+- A UDF named `ELT` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT ELT(2, 'Aa', 'Bb', 'Cc');
+ elt(2,'Aa','Bb','Cc') |
+========================
+ Bb                    |
+Query OK, 1 row(s) in set
+```
+
 ## Data Security and Codec Functions
 
 ### Encoding Functions
