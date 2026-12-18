@@ -60,6 +60,11 @@ typedef struct SVirtualTableScanInfo {
   int64_t        tagBlockId;
   int32_t        tagDownStreamId;
   bool           scanAllCols;
+  // Planner narrowed the child scan to referenced columns; source block
+  // positions no longer equal vtable slot ids, so map by slotId.
+  bool           prunedDataScan;
+  bool           prunedSlotPremiseWarned;  // one-time warning: mapping rests on the map key
+  int64_t        prunedMappingMismatches;  // dropped values due to type/width mismatch
   bool           useOrgTsCol;
   SArray*        pSortCtxList;
   SArray*        pTagRefSourceBlockIds;
@@ -105,7 +110,8 @@ typedef struct SLoadNextCtx {
   SSDataBlock*    pIntermediateBlock;
   int32_t*        pOutputSlotIds;
   int32_t         numOutputSlotIds;
-  int32_t         fedTsIndex;  // Original descriptor index before moving the merge key to slot zero.
+  int32_t         tsSlotId;     // Destination slot of the primary timestamp in the virtual row.
+  int32_t         sourceTsIndex;  // Original descriptor index before moving the merge key to slot zero.
   bool            isFederated;
   bool            canBorrowBlock;
 } SLoadNextCtx;
@@ -993,22 +999,12 @@ int32_t getTimeWindowOfBlock(SSDataBlock* pBlock, int64_t* startTs, int64_t* end
 
   QUERY_CHECK_NULL(pBlock, code, lino, _return, TSDB_CODE_INVALID_PARA);
 
-  SColumnInfoData* pColData = NULL;
-  for (int32_t i = 0; i < taosArrayGetSize(pBlock->pDataBlock); ++i) {
-    SColumnInfoData* pCandidate = taosArrayGet(pBlock->pDataBlock, i);
-    if (pCandidate != NULL && TSDB_DATA_TYPE_TIMESTAMP == pCandidate->info.type) {
-      pColData = pCandidate;
-      break;
-    }
-  }
-
-  if (NULL == pColData) {
-    *startTs = INT64_MIN;
-    *endTs = INT64_MAX;
-    return code;
-  }
-
-  pColData->hasNull = false;
+  // All sources have been normalized to the merge key at position zero.
+  const SColumnInfoData* pColData = taosArrayGet(pBlock->pDataBlock, 0);
+  QUERY_CHECK_CONDITION(pColData != NULL && pColData->info.type == TSDB_DATA_TYPE_TIMESTAMP &&
+                            pColData->pData != NULL && !colDataIsNull_s(pColData, 0) &&
+                            !colDataIsNull_s(pColData, pBlock->info.rows - 1),
+                        code, lino, _return, TSDB_CODE_VTABLE_SCAN_INTERNAL_ERROR);
   GET_TYPED_DATA(*startTs, int64_t, TSDB_DATA_TYPE_TIMESTAMP, colDataGetNumData(pColData, 0), 0);
   GET_TYPED_DATA(*endTs, int64_t, TSDB_DATA_TYPE_TIMESTAMP, colDataGetNumData(pColData, pBlock->info.rows - 1), 0);
 
@@ -1016,6 +1012,30 @@ int32_t getTimeWindowOfBlock(SSDataBlock* pBlock, int64_t* startTs, int64_t* end
 _return:
   qError("failed to get time window of block, %s code:%s, line:%d", __func__, tstrerror(code), lino);
   return code;
+}
+
+// Dynamic scans restore virtual slot IDs, but the block order can differ from the
+// virtual projection. A secondary TIMESTAMP may precede the primary key.
+static int32_t findMergeTimestampIndex(const SSDataBlock* pBlock, const SLoadNextCtx* pCtx) {
+  int32_t candidate = -1;
+  int32_t numTimestamps = 0;
+  for (int32_t i = 0; i < taosArrayGetSize(pBlock->pDataBlock); ++i) {
+    const SColumnInfoData* pCol = taosArrayGet(pBlock->pDataBlock, i);
+    if (pCol == NULL || pCol->info.type != TSDB_DATA_TYPE_TIMESTAMP) {
+      continue;
+    }
+    int32_t slotId = pCol->info.slotId;
+    if (pCtx->pOutputSlotIds != NULL) {
+      slotId = i < pCtx->numOutputSlotIds ? pCtx->pOutputSlotIds[i] : -1;
+    }
+    if (pCtx->tsSlotId >= 0 && slotId == pCtx->tsSlotId) {
+      return i;
+    }
+    candidate = i;
+    ++numTimestamps;
+  }
+  // An unprojected key is identifiable by type only when it is unambiguous.
+  return numTimestamps == 1 ? candidate : -1;
 }
 
 static int32_t moveTimestampColumnToFront(SSDataBlock* pBlock, int32_t* pKeyIndex) {
@@ -1091,28 +1111,22 @@ static int32_t virtualScanLoadRawNextDataBlockFromParam(void* param, SSDataBlock
     (pRes)->info.id.blockId = pCtx->blockId;
 
     SColumnInfoData* pFirstCol = taosArrayGet(pRes->pDataBlock, 0);
-    // A normalized federated projection may have another TIMESTAMP before its primary key.
-    // Use the producer's index and never reorder a borrowed block.
-    pCtx->fedTsIndex = -1;
-    if (getFederatedDataBlockDesc(pCtx) != NULL) {
+    // Local blocks carry virtual slot IDs. Federated projections supply their own key index.
+    pCtx->sourceTsIndex = -1;
+    if (!isFederated) {
+      pCtx->sourceTsIndex = findMergeTimestampIndex(pRes, pCtx);
+      QUERY_CHECK_CONDITION(pCtx->sourceTsIndex >= 0, code, lino, _return, TSDB_CODE_VTABLE_SCAN_INTERNAL_ERROR);
+    } else if (getFederatedDataBlockDesc(pCtx) != NULL) {
       const SFederatedScanOperatorInfo* fed = pOperator->info;
-      pCtx->fedTsIndex = pRes == fed->pBatchMergeOutput ? fed->batchMergeTsSlot : fedScanVstbTsIndex(fed);
+      pCtx->sourceTsIndex = pRes == fed->pBatchMergeOutput ? fed->batchMergeTsSlot : fedScanVstbTsIndex(fed);
     }
-    bool borrowBlock = pCtx->canBorrowBlock && pCtx->fedTsIndex <= 0 && pCtx->pOutputSlotIds == NULL &&
+    bool borrowBlock = pCtx->canBorrowBlock && pCtx->sourceTsIndex <= 0 && pCtx->pOutputSlotIds == NULL &&
                        pFirstCol != NULL && pFirstCol->info.type == TSDB_DATA_TYPE_TIMESTAMP && !pFirstCol->hasNull;
     if (!borrowBlock) {
       code = createOneDataBlock(pRes, true, &pCtx->pIntermediateBlock);
       QUERY_CHECK_CODE(code, lino, _return);
     }
     SSDataBlock* pMergeBlock = borrowBlock ? pRes : pCtx->pIntermediateBlock;
-
-    // A local dynamic table scan can place its timestamp after mapped value
-    // columns. Its runtime mapping is defined against the canonical
-    // [timestamp, colMap...] layout, so normalize the column order first.
-    if (!isFederated) {
-      code = moveTimestampColumnToFront(pMergeBlock, NULL);
-      QUERY_CHECK_CODE(code, lino, _return);
-    }
 
     // Dynamic source scans use their child-plan slot IDs. Restore the virtual
     // row destination slots before merging local and federated source blocks.
@@ -1126,16 +1140,9 @@ static int32_t virtualScanLoadRawNextDataBlockFromParam(void* param, SSDataBlock
       }
     }
 
-    // SORT_MULTISOURCE_TS_MERGE uses one sort-key position for every source.
-    // Local table scans naturally return the primary timestamp first, whereas
-    // a normalized FederatedScan follows the virtual output-slot order.  Keep
-    // the input contract uniform without changing each column's destination
-    // slot: timestamp is position 0 in every source block, and slotId still
-    // tells VirtualScan where to write the value in the reconstructed row.
-    if (isFederated) {
-      code = moveTimestampColumnToFront(pMergeBlock, &pCtx->fedTsIndex);
-      QUERY_CHECK_CODE(code, lino, _return);
-    }
+    // Resolve destination slots in source order before moving the key to sort position zero.
+    code = moveTimestampColumnToFront(pMergeBlock, &pCtx->sourceTsIndex);
+    QUERY_CHECK_CODE(code, lino, _return);
 
     code = getTimeWindowOfBlock(pMergeBlock, &pCtx->window.skey, &pCtx->window.ekey);
     QUERY_CHECK_CODE(code, lino, _return);
@@ -1220,7 +1227,219 @@ static void markBorrowableLoadNextCtx(SArray* pCtxList) {
   tSimpleHashCleanup(pCounts);
 }
 
+// A vtable output column may only receive a mapped source value when type,
+// width and (for decimals) precision/scale agree. This guards the pruned-scan
+// slot mapping against a source column that carries another column's slot id.
+static bool vtableOutputColumnCompatible(const SColumnInfoData* pDst, const SColumnInfoData* pSrc) {
+  if (pDst == NULL || pSrc == NULL) return false;
+  if (pDst->info.type != pSrc->info.type) return false;
+  // Variable-length source columns carry the source table's defined width,
+  // while the destination uses the vtable width; comparing bytes for them
+  // would drop every value of the column.
+  if (!IS_VAR_DATA_TYPE(pDst->info.type) && pDst->info.bytes != pSrc->info.bytes) return false;
+  if (IS_DECIMAL_TYPE(pDst->info.type)) {
+    if (pDst->info.precision != pSrc->info.precision || pDst->info.scale != pSrc->info.scale) return false;
+  }
+  return true;
+}
+
+// Bounds-checked output column access used by every slot write below.
+static SColumnInfoData* vtableOutputColumn(SSDataBlock* pBlock, int32_t slotId) {
+  if (pBlock == NULL) return NULL;
+  int32_t num = (int32_t)taosArrayGetSize(pBlock->pDataBlock);
+  if (slotId < 0 || slotId >= num) return NULL;
+  return taosArrayGet(pBlock->pDataBlock, slotId);
+}
+
+// Merge rows that map to the same virtual tick. Descending scans keep the
+// first non-NULL physical value, while ascending scans let the later row win.
+// Overwriting a variable-length value reclaims the tail payload first so
+// repeated rows cannot accumulate in the column buffer.
+static int32_t vtableWriteMergedColumnValue(SColumnInfoData* pCol, int64_t rowNum, const char* pData,
+                                            bool keepFirstNonNull) {
+  if (pCol == NULL || rowNum < 0 || pData == NULL) {
+    return TSDB_CODE_VTABLE_SCAN_INTERNAL_ERROR;
+  }
+  if (keepFirstNonNull && !colDataIsNull_s(pCol, rowNum)) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (IS_VAR_DATA_TYPE(pCol->info.type)) {
+    int32_t oldOffset = pCol->varmeta.offset[rowNum];
+    if (oldOffset >= 0) {
+      pCol->varmeta.length = (uint32_t)oldOffset;
+    }
+  }
+  return colDataSetVal(pCol, rowNum, pData, false);
+}
+
+// Resolve which dataSlotMap key a source tuple column uses. Full-layout
+// schedules keep the positional key; a pruned stream scan trusts the carried
+// slot id. The carried value is a vtable slot id (a dataSlotMap key), not an
+// output column index, so it can legitimately exceed the number of output
+// columns in a sparse pruned scan; only a non-positive value means "no slot
+// information" and falls back to the source position.
+static int32_t vtableResolveSourceSlot(bool pruned, int32_t index, const SColumnInfoData* pSrc) {
+  if (!pruned || index == 0 || pSrc == NULL) return index;
+  int32_t slot = pSrc->info.slotId;
+  if (slot <= 0) return index;
+  return slot;
+}
+
+static void vtableNoteMappingMismatch(SVirtualTableScanInfo* pInfo, int32_t blockId, int32_t slotId,
+                                      const SColumnInfoData* pDst, const SColumnInfoData* pSrc) {
+  if (pInfo->prunedMappingMismatches++ == 0) {
+    qWarn("vtable pruned scan: block %d slot %d type %d/%d (p%d,s%d) does not match source type %d/%d "
+          "(p%d,s%d); value dropped",
+          blockId, slotId, (int)pDst->info.type, (int)pDst->info.bytes, (int)pDst->info.precision,
+          (int)pDst->info.scale, (int)pSrc->info.type, (int)pSrc->info.bytes, (int)pSrc->info.precision,
+          (int)pSrc->info.scale);
+  }
+}
+
+// Map one source column value to every output slot registered for it.
+// Returns TSDB_CODE_SUCCESS, TSDB_CODE_NOT_FOUND when the column has no map
+// entry (caller decides whether that is an error), or an internal error.
+static int32_t vtableWriteSourceColumn(SVirtualTableScanInfo* pInfo, int32_t blockId, int32_t columnIndex,
+                                       const SColumnInfoData* pSrc, const char* pData, SSDataBlock* pOut,
+                                       int64_t rowNums, bool keepFirstNonNull) {
+  int32_t numDest = (int32_t)taosArrayGetSize(pOut->pDataBlock);
+  int32_t lookupSlot = vtableResolveSourceSlot(pInfo->prunedDataScan, columnIndex, pSrc);
+  if (pInfo->prunedDataScan && lookupSlot != columnIndex && !pInfo->prunedSlotPremiseWarned) {
+    // Same-type identity cannot be re-checked here because SColumnInfo stores
+    // either colId or slotId in one union; state the premise once instead of
+    // silently assuming it.
+    qWarn("vtable pruned scan: resolving source columns by carried slot id (block %d, column %d); column "
+          "identity rests on the dataSlotMap key", blockId, columnIndex);
+    pInfo->prunedSlotPremiseWarned = true;
+  }
+
+  int64_t slotKey = ((int64_t)blockId << 16) | (uint16_t)lookupSlot;
+  SArray** ppSlots = tSimpleHashGet(pInfo->dataSlotMap, &slotKey, sizeof(slotKey));
+  if (ppSlots == NULL || *ppSlots == NULL) {
+    // A valid carried slot is authoritative. Falling back to the positional
+    // key here could map to a different (possibly same-type) column and
+    // silently overwrite it, so an unmapped carried slot drops the value.
+    return TSDB_CODE_NOT_FOUND;
+  }
+
+  int32_t count = (int32_t)taosArrayGetSize(*ppSlots);
+  for (int32_t j = 0; j < count; ++j) {
+    int32_t          slotId = *(int32_t*)taosArrayGet(*ppSlots, j);
+    SColumnInfoData* pDst = vtableOutputColumn(pOut, slotId);
+    if (pDst == NULL) {
+      qError("vtable merge destination slot %d out of range %d, blockId:%d", slotId, numDest, blockId);
+      return TSDB_CODE_VTABLE_SCAN_INTERNAL_ERROR;
+    }
+    if (pInfo->prunedDataScan && pSrc != NULL && !vtableOutputColumnCompatible(pDst, pSrc)) {
+      vtableNoteMappingMismatch(pInfo, blockId, slotId, pDst, pSrc);
+      continue;
+    }
+    int32_t code = vtableWriteMergedColumnValue(pDst, rowNums, pData, keepFirstNonNull);
+    if (code != TSDB_CODE_SUCCESS) return code;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 #ifdef BUILD_TEST_SEAM
+static SSDataBlock* virtualScanTestMakeSlots(int32_t count, const int8_t* types) {
+  SSDataBlock* pBlock = NULL;
+  if (createDataBlock(&pBlock) != TSDB_CODE_SUCCESS) return NULL;
+  for (int32_t i = 0; i < count; ++i) {
+    SColumnInfoData col = createColumnInfoData(types[i], TYPE_BYTES[types[i]], i);
+    if (blockDataAppendColInfo(pBlock, &col) != TSDB_CODE_SUCCESS) {
+      blockDataDestroy(pBlock);
+      return NULL;
+    }
+  }
+  if (blockDataEnsureCapacity(pBlock, 1) != TSDB_CODE_SUCCESS) {
+    blockDataDestroy(pBlock);
+    return NULL;
+  }
+  return pBlock;
+}
+
+int32_t virtualScanTestResolveSourceSlot(bool pruned, int32_t index, int32_t carriedSlot) {
+  SColumnInfoData source = createColumnInfoData(TSDB_DATA_TYPE_INT, TYPE_BYTES[TSDB_DATA_TYPE_INT], carriedSlot);
+  return vtableResolveSourceSlot(pruned, index, &source);
+}
+
+bool virtualScanTestColumnCompatible(int8_t dstType, int32_t dstBytes, int32_t dstPrecision, int32_t dstScale,
+                                     int8_t srcType, int32_t srcBytes, int32_t srcPrecision, int32_t srcScale) {
+  SColumnInfoData dst = createColumnInfoData(dstType, dstBytes, 0);
+  SColumnInfoData src = createColumnInfoData(srcType, srcBytes, 0);
+  dst.info.precision = dstPrecision;
+  dst.info.scale = dstScale;
+  src.info.precision = srcPrecision;
+  src.info.scale = srcScale;
+  return vtableOutputColumnCompatible(&dst, &src);
+}
+
+// Drive the real dataSlotMap -> multi-target -> positional-fallback path for a
+// single source column. mapTargetOffsets/mapTargetCounts index into mapTargets.
+int32_t virtualScanTestMergeColumn(int32_t blockId, int32_t columnIndex, int32_t carriedSlot, int8_t sourceType,
+                                   int32_t sourceBytes, int32_t value, int32_t destCount, const int8_t* destTypes,
+                                   int32_t mapCount, const int32_t* mapKeys, const int32_t* mapTargetOffsets,
+                                   const int32_t* mapTargetCounts, const int32_t* mapTargets, int32_t* outValues,
+                                   int32_t* outMismatches) {
+  if (outValues == NULL || outMismatches == NULL || destCount < 0) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+
+  SSDataBlock* pOut = virtualScanTestMakeSlots(destCount, destTypes);
+  if (pOut == NULL) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  for (int32_t i = 0; i < destCount; ++i) {
+    SColumnInfoData* pDst = taosArrayGet(pOut->pDataBlock, i);
+    if (pDst != NULL) colDataSetNItemsNull(pDst, 0, 1);
+  }
+
+  SSHashObj* pMap =
+      tSimpleHashInit(mapCount > 0 ? mapCount : 1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  if (pMap == NULL) {
+    blockDataDestroy(pOut);
+    return terrno;
+  }
+  tSimpleHashSetFreeFp(pMap, destroySlotIdList);
+  for (int32_t e = 0; e < mapCount; ++e) {
+    SArray* pTargets = taosArrayInit(mapTargetCounts[e] > 0 ? mapTargetCounts[e] : 1, sizeof(int32_t));
+    if (pTargets == NULL) {
+      tSimpleHashCleanup(pMap);
+      blockDataDestroy(pOut);
+      return terrno;
+    }
+    for (int32_t t = 0; t < mapTargetCounts[e]; ++t) {
+      int32_t target = mapTargets[mapTargetOffsets[e] + t];
+      if (taosArrayPush(pTargets, &target) == NULL) {
+        taosArrayDestroy(pTargets);
+        tSimpleHashCleanup(pMap);
+        blockDataDestroy(pOut);
+        return terrno;
+      }
+    }
+    int64_t key = (int64_t)blockId << 16 | mapKeys[e];
+    if (tSimpleHashPut(pMap, &key, sizeof(key), &pTargets, POINTER_BYTES) != TSDB_CODE_SUCCESS) {
+      taosArrayDestroy(pTargets);
+      tSimpleHashCleanup(pMap);
+      blockDataDestroy(pOut);
+      return terrno;
+    }
+  }
+
+  SVirtualTableScanInfo info = {0};
+  info.prunedDataScan = true;
+  info.dataSlotMap = pMap;
+  SColumnInfoData source = createColumnInfoData(sourceType, sourceBytes, carriedSlot);
+  int32_t code =
+      vtableWriteSourceColumn(&info, blockId, columnIndex, &source, (const char*)&value, pOut, 0, false);
+  *outMismatches = (int32_t)info.prunedMappingMismatches;
+  if (code == TSDB_CODE_SUCCESS) {
+    for (int32_t i = 0; i < destCount; ++i) {
+      SColumnInfoData* pDst = taosArrayGet(pOut->pDataBlock, i);
+      outValues[i] = (pDst != NULL && !colDataIsNull_s(pDst, 0)) ? *(int32_t*)colDataGetData(pDst, 0) : 0;
+    }
+  }
+  tSimpleHashCleanup(pMap);
+  blockDataDestroy(pOut);
+  return code;
+}
+
 int32_t virtualScanTestClassifySources(SOperatorInfo** ppOperators, int32_t count, bool* pCanBorrow) {
   SArray* pCtxList = taosArrayInit(count, sizeof(SLoadNextCtx*));
   if (pCtxList == NULL) {
@@ -1570,6 +1789,7 @@ int32_t createSortHandleFromParam(SOperatorInfo* pOperator) {
     pCtx->pOperator = pOperator->pDownstream[scanOpIndex];
     pCtx->pOperatorGetParam = pOpParam;
     pCtx->window = pParam->window;
+    pCtx->tsSlotId = pVirtualScanInfo->tsSlotId;
     pCtx->pIntermediateBlock = NULL;
     pCtx->pOutputSlotIds = NULL;
     pCtx->numOutputSlotIds = 0;
@@ -1889,6 +2109,18 @@ int32_t openVirtualTableScanOperator(SOperatorInfo* pOperator) {
   return code;
 }
 
+static int32_t setVtableMergedSlotValue(const SVirtualScanMergeOperatorInfo* pInfo, SSDataBlock* pBlock,
+                                        int64_t rowNum, int32_t slotId, const char* pData) {
+  if (rowNum < 0 || slotId < 0 || pData == NULL) {
+    return TSDB_CODE_VTABLE_SCAN_INTERNAL_ERROR;
+  }
+  SColumnInfoData* pCol = vtableOutputColumn(pBlock, slotId);
+  if (pCol == NULL) {
+    return TSDB_CODE_VTABLE_SCAN_INTERNAL_ERROR;
+  }
+  return vtableWriteMergedColumnValue(pCol, rowNum, pData, pInfo->binfo.outputTsOrder == ORDER_DESC);
+}
+
 static int32_t doGetVtableMergedBlockData(SVirtualScanMergeOperatorInfo* pInfo, SSortHandle* pHandle, int32_t capacity,
                                           SSDataBlock* p) {
   int32_t code = 0;
@@ -1938,18 +2170,22 @@ static int32_t doGetVtableMergedBlockData(SVirtualScanMergeOperatorInfo* pInfo, 
             }
             rowNums++;
             if (pInfo->virtualScanInfo.tsSlotId != -1) {
-              VTS_ERR_JRET(
-                  colDataSetVal(taosArrayGet(p->pDataBlock, pInfo->virtualScanInfo.tsSlotId), rowNums, pData, false));
+              SColumnInfoData* pTsDst = vtableOutputColumn(p, pInfo->virtualScanInfo.tsSlotId);
+              if (pTsDst == NULL) {
+                qError("vtable merge ts slot %d out of range, blockId:%d", pInfo->virtualScanInfo.tsSlotId, blockId);
+                VTS_ERR_JRET(TSDB_CODE_VTABLE_SCAN_INTERNAL_ERROR);
+              }
+              VTS_ERR_JRET(colDataSetVal(pTsDst, rowNums, pData, false));
             }
             lastTs = *(int64_t*)pData;
           }
           if (pInfo->virtualScanInfo.useOrgTsCol && rowNums >= 0) {
-            int64_t slotKey = blockId << 16 | i;
+            int64_t slotKey = ((int64_t)blockId << 16) | (uint16_t)i;
             SArray** ppSlots = tSimpleHashGet(pInfo->virtualScanInfo.dataSlotMap, &slotKey, sizeof(slotKey));
             if (ppSlots != NULL && *ppSlots != NULL) {
               for (int32_t j = 0; j < taosArrayGetSize(*ppSlots); ++j) {
                 int32_t slotId = *(int32_t*)taosArrayGet(*ppSlots, j);
-                VTS_ERR_JRET(colDataSetVal(taosArrayGet(p->pDataBlock, slotId), rowNums, pData, false));
+                VTS_ERR_JRET(setVtableMergedSlotValue(pInfo, p, rowNums, slotId, pData));
               }
             }
           }
@@ -1958,21 +2194,26 @@ static int32_t doGetVtableMergedBlockData(SVirtualScanMergeOperatorInfo* pInfo, 
         if (tsortIsNullVal(pTupleHandle, i)) {
           continue;
         }
-        int64_t slotKey = blockId << 16 | i;
-        SArray** ppSlots = tSimpleHashGet(pInfo->virtualScanInfo.dataSlotMap, &slotKey, sizeof(slotKey));
-        if (ppSlots == NULL || *ppSlots == NULL) {
+        // Full-layout sources keep position == vtable slot id. A pruned stream
+        // scan fetches the source column metadata and maps through the real
+        // dataSlotMap; federated sources keep the positional contract.
+        SColumnInfoData* pSourceCol = NULL;
+        if (pInfo->virtualScanInfo.prunedDataScan && !isFederated) {
+          tsortGetColumnInfo(pTupleHandle, i, &pSourceCol);
+        }
+        int32_t writeCode =
+            vtableWriteSourceColumn(&pInfo->virtualScanInfo, blockId, i, pSourceCol, pData, p, rowNums,
+                                    pInfo->binfo.outputTsOrder == ORDER_DESC);
+        if (writeCode == TSDB_CODE_NOT_FOUND) {
           // A remote plan may expose output columns that this VirtualScan does
           // not reference. Reserve slots have already been excluded above.
           if (isFederated) {
             continue;
           }
-          qError("failed to get slotId from dataSlotMap, blockId:%d, slotId:%d", blockId, i);
+          qError("failed to get slotId from dataSlotMap, blockId:%d, column:%d", blockId, i);
           VTS_ERR_JRET(TSDB_CODE_VTABLE_SCAN_INTERNAL_ERROR);
         }
-        for (int32_t j = 0; j < taosArrayGetSize(*ppSlots); ++j) {
-          int32_t slotId = *(int32_t*)taosArrayGet(*ppSlots, j);
-          VTS_ERR_JRET(colDataSetVal(taosArrayGet(p->pDataBlock, slotId), rowNums, pData, false));
-        }
+        VTS_ERR_JRET(writeCode);
       }
     }
   }
@@ -2034,8 +2275,12 @@ static int32_t doGetVStableMergedBlockData(SVirtualScanMergeOperatorInfo* pInfo,
         }
         rowNums++;
         if (pInfo->virtualScanInfo.tsSlotId != -1) {
-          VTS_ERR_JRET(
-              colDataSetVal(taosArrayGet(p->pDataBlock, pInfo->virtualScanInfo.tsSlotId), rowNums, pData, false));
+          SColumnInfoData* pTsDst = vtableOutputColumn(p, pInfo->virtualScanInfo.tsSlotId);
+          if (pTsDst == NULL) {
+            qError("vtable merge ts slot %d out of range, blockId:%d", pInfo->virtualScanInfo.tsSlotId, blockId);
+            VTS_ERR_JRET(TSDB_CODE_VTABLE_SCAN_INTERNAL_ERROR);
+          }
+          VTS_ERR_JRET(colDataSetVal(pTsDst, rowNums, pData, false));
         }
         lastTs = curTs;
       }
@@ -2048,7 +2293,7 @@ static int32_t doGetVStableMergedBlockData(SVirtualScanMergeOperatorInfo* pInfo,
     for (int32_t i = 1; i < colNum;
          i++, pSlotCell = (NULL != pSlotCell ? pSlotCell->pNext : NULL)) {
       // Values keep their relative order. Skip the key in the original slot list.
-      if (pSlotCell != NULL && i - 1 == pSourceCtx->fedTsIndex) {
+      if (pSlotCell != NULL && i - 1 == pSourceCtx->sourceTsIndex) {
         pSlotCell = pSlotCell->pNext;
       }
       if (tsortIsNullVal(pTupleHandle, i)) {
@@ -2079,13 +2324,13 @@ static int32_t doGetVStableMergedBlockData(SVirtualScanMergeOperatorInfo* pInfo,
           if (ppSlots && taosArrayGetSize(*ppSlots) > 1) {
             for (int32_t k = 0; k < taosArrayGetSize(*ppSlots); k++) {
               int32_t slotId = *(int32_t*)taosArrayGet(*ppSlots, k);
-              VTS_ERR_JRET(colDataSetVal(taosArrayGet(p->pDataBlock, slotId), rowNums, pData, false));
+              VTS_ERR_JRET(setVtableMergedSlotValue(pInfo, p, rowNums, slotId, pData));
             }
             continue;
           }
         }
         if (pColInfo->info.slotId != -1) {
-          VTS_ERR_JRET(colDataSetVal(taosArrayGet(p->pDataBlock, pColInfo->info.slotId), rowNums, pData, false));
+          VTS_ERR_JRET(setVtableMergedSlotValue(pInfo, p, rowNums, pColInfo->info.slotId, pData));
         }
       }
     }
@@ -2099,8 +2344,9 @@ _return:
 
 #ifdef BUILD_TEST_SEAM
 int32_t virtualScanTestMergeStableRows(SSortHandle* pSort, int32_t outputTsSlot, SSDataBlock* pOutput,
-                                       SArray* refGroups, bool switchChild) {
+                                       SArray* refGroups, bool switchChild, int32_t outputOrder) {
   SVirtualScanMergeOperatorInfo merge = {0};
+  merge.binfo.outputTsOrder = outputOrder;
   merge.virtualScanInfo.tsSlotId = outputTsSlot;
   int32_t code = buildRefSlotGroupsFromParam(&merge.virtualScanInfo, refGroups);
   if (code == TSDB_CODE_SUCCESS && switchChild) {
@@ -2111,6 +2357,15 @@ int32_t virtualScanTestMergeStableRows(SSortHandle* pSort, int32_t outputTsSlot,
   }
   cleanupRefSlotGroups(&merge.virtualScanInfo);
   return code;
+}
+#endif
+
+#if defined(BUILD_TEST)
+int32_t virtualScanTestSetMergedSlotValue(int32_t outputTsOrder, SSDataBlock* pBlock, int64_t rowNum, int32_t slotId,
+                                          const char* pData) {
+  SVirtualScanMergeOperatorInfo merge = {0};
+  merge.binfo.outputTsOrder = outputTsOrder;
+  return setVtableMergedSlotValue(&merge, pBlock, rowNum, slotId, pData);
 }
 #endif
 
@@ -2867,6 +3122,10 @@ void destroyVirtualTableScanOperatorInfo(void* param) {
   }
   SVirtualScanMergeOperatorInfo* pOperatorInfo = (SVirtualScanMergeOperatorInfo*)param;
   SVirtualTableScanInfo*         pInfo = &pOperatorInfo->virtualScanInfo;
+  if (pInfo->prunedMappingMismatches > 0) {
+    qWarn("vtable pruned scan on %s: dropped %" PRId64 " values due to source/target type mismatch",
+          pInfo->vtableName[0] != '\0' ? pInfo->vtableName : "(unknown)", pInfo->prunedMappingMismatches);
+  }
   blockDataDestroy(pOperatorInfo->binfo.pRes);
   pOperatorInfo->binfo.pRes = NULL;
 
@@ -3458,6 +3717,7 @@ int32_t createVirtualTableMergeOperatorInfo(SOperatorInfo** pDownstream, int32_t
   }
 
   pVirtualScanInfo->scanAllCols = pVirtualScanPhyNode->scanAllCols;
+  pVirtualScanInfo->prunedDataScan = pVirtualScanPhyNode->prunedDataScan;
 
   VTS_ERR_JRET(filterInitFromNode((SNode*)pVirtualScanPhyNode->scan.node.pConditions, &pOperator->exprSupp.pFilterInfo,
                                   0, pTaskInfo->pStreamRuntimeInfo));

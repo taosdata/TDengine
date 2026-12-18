@@ -39,7 +39,8 @@ class EntrypointTests(unittest.TestCase):
             signal.signal(signal.SIGINT, signal.SIG_DFL)
 
         process = subprocess.Popen(
-            ["bash", "-c", 'source "$1"\n' + script, "entrypoint-test", str(self.library)],
+            ["bash", "-c", 'source "$1"\ntimeout() { shift 2; "$@"; }\n' + script,
+             "entrypoint-test", str(self.library)],
             cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, start_new_session=True, preexec_fn=reset_interrupt,
         )
@@ -65,7 +66,7 @@ class EntrypointTests(unittest.TestCase):
 
     def test_qnode_bootstrap_uses_ready_dnode_and_is_idempotent(self):
         self.run_script(r'''taosd() { echo 'TDengine version: 3.4.3.11.enterprise'; }
-        qnode_cli() {
+        node_cli() {
             case "$*" in
               *"SHOW QNODES;"*) if [ -f created ]; then echo 'Query OK, 1 row(s) in set'; else echo 'Query OK, 0 row(s) in set'; fi ;;
               *"SELECT id FROM"*) printf ' 7 |\nQuery OK, 1 row(s) in set\n' ;;
@@ -81,25 +82,25 @@ class EntrypointTests(unittest.TestCase):
         for output in ('Query OK, 0 row(s) in set', 'authentication failed'):
             with self.subTest(output=output):
                 self.run_script("taosd() { echo 'TDengine version: 3.4.3.11.enterprise'; }\n"
-                                'qnode_cli() { case "$*" in *"SELECT id FROM"*) '
+                                'node_cli() { case "$*" in *"SELECT id FROM"*) '
                                 "printf ' 7 |\\nQuery OK, 1 row(s) in set\\n' ;; "
                                 '*"CREATE QNODE"*) return 1 ;; *) echo "' + output + '" ;; esac; }\n'
                                 'create_qnode_if_needed', expected=1)
 
     def test_community_skips_qnode_queries(self):
         self.run_script("taosd() { echo 'TDengine version: 3.4.3.11.community'; }\n"
-                        'qnode_cli() { echo unexpected-query; return 99; }\n'
+                        'node_cli() { echo unexpected-query; return 99; }\n'
                         'create_qnode_if_needed')
 
     def test_unknown_edition_failure_is_reported(self):
         self.run_script('taosd() { return 1; }\ncreate_qnode_if_needed', expected=1)
         for version in ('', 'unknown enterprise build'):
-            self.run_script(f"taosd() {{ echo '{version}'; }}\ncreate_qnode_if_needed", expected=1)
+            self.run_script(f"taosd() {{ echo '{version}'; }}\ncreate_qnode_if_needed", expected=2)
 
     def test_edition_on_stderr_is_recognized(self):
         for version in ('3.4.3.11', '3.4.3.11-rc1'):
             self.run_script(f"taosd() {{ echo 'TDengine version: {version}.community' >&2; }}\n"
-                            'qnode_cli() { return 99; }\ncreate_qnode_if_needed')
+                            'node_cli() { return 99; }\ncreate_qnode_if_needed')
 
     def test_running_children_are_healthy(self):
         self.run_script('sleep 30 &\nPIDS="$!"\ncheck_managed_processes\ncleanup_children')
@@ -181,10 +182,11 @@ class EntrypointTests(unittest.TestCase):
     def test_xnode_lookup_preserves_long_urls(self):
         self.run_script('TAOS_ROOT_PASSWORD=taosdata\nFIRST_EP_HOST=localhost\nFIRST_EP_PORT=6030\n'
                         'url=tsdb-lifecycle-long-hostname-123456:6055\n'
-                        'taos() {\n'
+                        'node_cli() {\n'
                         '  if [ "$1 $2" = "-w 1024" ]; then\n'
                         '    printf "1 | %s | online |\\n" "$url"\n'
                         '  else printf "1 | tsdb-lifecycle-long-hostnam... | online |\\n"; fi\n'
+                        '  echo "Query OK, 1 row(s) in set"\n'
                         '}\nxnode_exists "$url"')
 
     def test_xnode_lookup_distinguishes_missing_from_query_error(self):
@@ -193,6 +195,195 @@ class EntrypointTests(unittest.TestCase):
                         'rc=0\nxnode_exists localhost:6055 || rc=$?\n[ "$rc" = 1 ]\n'
                         'taos() { echo "DB error: unavailable"; }\n'
                         'rc=0\nxnode_exists localhost:6055 || rc=$?\n[ "$rc" = 2 ]')
+
+
+    def test_nodes_retry_their_own_readiness_checks(self):
+        self.run_script(r'''
+        taosd() { echo 'TDengine version: 3.4.4.4.enterprise'; }
+        FQDN=tsdb TAOSX_GRPC=0.0.0.0:16055 TAOS_ROOT_PASSWORD=taosdata
+        node_cli() {
+            case "$*" in
+              *'SHOW QNODES;'*)
+                if [ -f QNODE-created ]; then echo 'Query OK, 1 row(s) in set'; else echo 'Query OK, 0 row(s) in set'; fi ;;
+              *'SELECT id FROM'*)
+                if [ ! -f "$node-probed" ]; then
+                    touch "$node-probed"; echo 'Query OK, 0 row(s) in set'
+                else
+                    printf ' 1 |\nQuery OK, 1 row(s) in set\n'
+                fi ;;
+              *'CREATE QNODE ON DNODE 1;'*) touch QNODE-created ;;
+              *'CREATE SNODE ON DNODE 1;'*) touch SNODE-created; echo 'Create OK' ;;
+              *"show xnodes where url='tsdb:16055';")
+                if [ -f XNODE-created ]; then
+                    printf ' 1 | tsdb:16055 | online |\nQuery OK, 1 row(s) in set\n'
+                else
+                    echo 'Query OK, 0 row(s) in set'
+                fi ;;
+              *"CREATE XNODE 'tsdb:16055'"*)
+                if [ ! -f XNODE-probed ]; then
+                    touch XNODE-probed; echo 'DB error: endpoint unavailable [0x80008009]'
+                else
+                    touch XNODE-created
+                fi ;;
+              *) return 9 ;;
+            esac
+        }
+        initialize_node QNODE create_qnode_if_needed &
+        initialize_node SNODE create_snode &
+        initialize_node XNODE create_xnode &
+        wait
+        test -f QNODE-created && test -f SNODE-created && test -f XNODE-created''')
+
+    def test_optional_nodes_do_not_delay_startup_or_enter_supervision(self):
+        output = self.run_script(r'''
+        for name in init_env_vars read_taosd_config core_dump_config detect_node_role \
+            detect_initialization_status show_startup_info wait_service_ready change_root_password \
+            run_init_scripts; do eval "$name() { :; }"; done
+        taosd() { exec sleep 30; }
+        taosx() { exec sleep 30; }
+        fail_optional() {
+            while [ ! -f started ]; do sleep 0.05; done
+            echo 'test failure'; return 2
+        }
+        create_snode() { fail_optional; }
+        create_qnode_if_needed() { fail_optional; }
+        create_xnode() { fail_optional; }
+        DISABLE_TAOSD=0 DISABLE_TAOSX=0 DISABLE_ADAPTER=1 DISABLE_KEEPER=1 DISABLE_EXPLORER=1
+        DATA_DIR=$PWD INITDB_DIR=$PWD/ IS_SINGLE_NODE=1 IS_INITIALIZED=0 FQDN=localhost SERVER_PORT=6030
+        log_info() {
+            printf '%s\n' "$*"
+            if [[ "$*" == 'All services started'* ]]; then
+                touch started
+                [ "$(wc -w <<< "$PIDS")" -eq 2 ] || exit 97
+                sleep 0.4
+                check_managed_processes || exit 98
+                cleanup_children
+                exit 0
+            fi
+        }
+        main''')
+        for node in ('QNODE', 'SNODE', 'XNODE'):
+            self.assertIn(f'{node} initialization failed', output)
+
+    def test_upgrade_skips_sql_node_bootstrap_and_global_probe(self):
+        self.run_script(r'''
+        for name in init_env_vars read_taosd_config core_dump_config detect_node_role \
+            detect_initialization_status show_startup_info set_taoskeeper_password; do
+            eval "$name() { :; }"
+        done
+        taosd() { :; }
+        wait_service_ready() { exit 90; }
+        create_snode() { touch unexpected; }
+        create_qnode_if_needed() { touch unexpected; }
+        start_components() { wait; test ! -e unexpected; exit; }
+        DATA_DIR=$PWD DISABLE_TAOSD=0 IS_SINGLE_NODE=1 IS_INITIALIZED=1
+        main''')
+
+    def test_initial_password_waits_for_local_ready_and_verifies_after_alter(self):
+        self.run_script(r'''IS_INITIALIZED=0 FQDN=local SERVER_PORT=7030 TAOS_ROOT_PASSWORD=secret
+        taos() {
+            printf '%s\n' "$*" >> calls
+            [[ "$*" == '-h local -P 7030 '* ]] || return 91
+            case "$*" in
+                *"ALTER USER root PASS 'secret';"*) touch changed; echo 'Query OK, 0 row(s) affected' ;;
+                *"WHERE endpoint = 'local:7030' AND status = 'ready';"*)
+                    if [ -f changed ]; then
+                        [[ "$*" == *'-psecret '* ]] || return 92
+                        touch verified; echo 'Query OK, 1 row(s) in set'
+                    elif [ ! -f probed ]; then
+                        touch probed; echo 'Query OK, 0 row(s) in set'
+                    else echo 'Query OK, 1 row(s) in set'; fi ;;
+                *) return 93 ;;
+            esac
+        }
+        change_root_password 5
+        test -f verified
+        [ "$(wc -l < calls)" -eq 4 ]''')
+
+    def test_initial_password_retries_when_alter_reports_sql_error(self):
+        self.run_script(r'''IS_INITIALIZED=0 FQDN=local SERVER_PORT=6030 TAOS_ROOT_PASSWORD=secret
+        taos() {
+            case "$*" in
+                *'ALTER USER'*)
+                    if [ -f alter-attempted ]; then
+                        touch changed; echo 'Query OK, 0 row(s) affected'
+                    else
+                        touch alter-attempted; echo 'DB error: transient failure'
+                    fi ;;
+                *'-ptaosdata '*) echo 'Query OK, 1 row(s) in set' ;;
+                *'-psecret '*)
+                    [ -f changed ] || return 1
+                    touch verified; echo 'Query OK, 1 row(s) in set' ;;
+                *) return 93 ;;
+            esac
+        }
+        change_root_password 5
+        test -f verified''')
+
+    def test_initial_password_accepts_already_configured_credentials(self):
+        self.run_script(r'''IS_INITIALIZED=0 FQDN=local SERVER_PORT=6030 TAOS_ROOT_PASSWORD=secret
+        taos() {
+            case "$*" in
+                *'-ptaosdata '*) echo 'DB error: Authentication failure'; return 1 ;;
+                *'ALTER USER'*) return 94 ;;
+                *'-psecret '*) echo 'Query OK, 1 row(s) in set' ;;
+                *) return 95 ;;
+            esac
+        }
+        change_root_password 2''')
+
+    def test_initial_password_timeout_and_failed_verification_are_fatal(self):
+        for scenario in ('unready', 'failed-verification'):
+            with self.subTest(scenario=scenario):
+                output = self.run_script(r'''IS_INITIALIZED=0 FQDN=local SERVER_PORT=6030 TAOS_ROOT_PASSWORD=secret
+                scenario=''' + scenario + r'''
+
+                taos() {
+                    case "$*" in
+                        *'ALTER USER'*) echo 'Query OK, 0 row(s) affected' ;;
+                        *'-ptaosdata '*)
+                            if [ "$scenario" = unready ]; then echo 'Query OK, 0 row(s) in set'
+                            else echo 'Query OK, 1 row(s) in set'; fi ;;
+                        *) echo 'DB error: Authentication failure for secret'; return 1 ;;
+                    esac
+                }
+                change_root_password 1''', expected=1)
+                self.assertIn('Timeout initializing local DNODE', output)
+                self.assertNotIn('secret', output)
+
+    def test_interrupted_first_start_retries_password_before_init_sql(self):
+        self.run_script(r'''DATA_DIR=$PWD INITDB_DIR=$PWD/ IS_SINGLE_NODE=1
+        mkdir dnode
+        touch dnode/dnode.json .docker-root-pending init.sql
+        detect_initialization_status
+        test "$IS_INITIALIZED" = 0
+        taosd() { :; }
+        change_root_password() { test -f .docker-root-pending; }
+        create_snode() { touch snode-attempt; }
+        initialize_node() { :; }
+        run_init_scripts() { test -f snode-attempt && test ! -f .docker-root-pending; }
+        start_taosd
+        wait
+        detect_initialization_status
+        test "$IS_INITIALIZED" = 1''')
+
+    def test_restart_skips_all_optional_nodes(self):
+        self.run_script(r'''IS_INITIALIZED=1
+        DISABLE_ADAPTER=1 DISABLE_KEEPER=1 DISABLE_TAOSX=0 DISABLE_EXPLORER=1
+        taosx() { :; }
+        initialize_node() { touch unexpected; }
+        start_components
+        wait
+        test ! -e unexpected''')
+
+    def test_service_probe_preserves_degraded_diagnostics(self):
+        output = self.run_script(r'''
+        taos() {
+            [[ "$*" == '-h localhost -P 6030 --check' ]] || return 92
+            printf '3: service degraded\nvnode:7 sync state is offline\n'
+        }
+        wait_service_ready localhost 6030 1''', expected=1)
+        self.assertIn('vnode:7 sync state is offline', output)
 
 
 if __name__ == "__main__":

@@ -288,8 +288,9 @@ class TestStreamDerivativeTag:
         # SQL checks history/realtime results without racing the server's speed.
         tdSql.execute("create table out_snapshot(result_ts timestamp, used_unit varchar(64), rate double)")
         windows = 4
+        # Keep five-second spacing and put each third point at the end of its window.
         rows = " ".join(
-            f"({self.base + window * 15000 + point * 5000},{100 + point * 10},1000)"
+            f"({self.base + window * 15000 + (point + 1) * 5000 - 1},{100 + point * 10},1000)"
             for window in range(windows) for point in range(3)
         )
         tdSql.execute(f"insert into d1 values {rows}")

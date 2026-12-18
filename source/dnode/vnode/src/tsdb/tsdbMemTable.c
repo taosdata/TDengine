@@ -419,7 +419,9 @@ static int32_t tsdbGetOrCreateTbData(SMemTable *pMemTable, tb_uid_t suid, tb_uid
   pTbData->maxKey = TSKEY_MIN;
   pTbData->pHead = NULL;
   pTbData->pTail = NULL;
-  pTbData->sl.seed = taosRand();
+  pTbData->sl.seed = taosRandTL();  // thread-local, lock-free: avoid glibc rand()'s global-lock
+                                     // convoy once concurrent vnode-write threads/node scale up
+                                     // (see osRand.h taosRandTL doc)
   pTbData->sl.size = 0;
   pTbData->sl.maxLevel = maxLevel;
   pTbData->sl.level = 0;

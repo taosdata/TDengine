@@ -736,6 +736,7 @@ void vnodeClose(SVnode *pVnode) {
     // / migrate away) no further scan re-serves them and their blocks/budget
     // would otherwise leak until process exit.
     stStreamVcColsCacheCleanupVg(pVnode->config.vgId);
+    stStreamVtResolveCacheCleanupVg(pVnode->config.vgId);
     vnodeAWait(&pVnode->commitTask2);
     vnodeAWait(&pVnode->commitTask);
     // The meta compact runs in the COMPACT_TASK_ASYNC pool and holds pMeta and pTsdb while it rebuilds them. Before the

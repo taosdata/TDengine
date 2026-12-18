@@ -3163,10 +3163,38 @@ class TestJoinTsSort:
         )
         assert list(tdSql.queryResult) == [(val, None) for _, val in left_rows]
 
+    def do_virtual_stable_window_time(self):
+        tdSql.execute("create table window_values (ts timestamp, val int)")
+        tdSql.execute("create table window_events (ts timestamp, event_ts timestamp)")
+        tdSql.execute(
+            "insert into window_values values (1704067200000, 3) (1704067202000, 4) "
+            "window_events values "
+            "(1704067200000, 1704067201000) (1704067202000, 1704067201000)"
+        )
+        tdSql.execute(
+            "create stable virtual_window (ts timestamp, val int, event_ts timestamp) "
+            "tags (g int) virtual 1"
+        )
+        tdSql.execute(
+            "create vtable v_window (val from window_values.val, "
+            "event_ts from window_events.event_ts) using virtual_window tags (1)"
+        )
+        tdSql.query(
+            "select v.val, r.val from virtual_window v left window join tag_r r "
+            "window_time(v.event_ts, r.ts) window_offset(0s, 0s) order by v.val"
+        )
+        tdSql.checkRows(2)
+        tdSql.checkData(0, 0, 3)
+        tdSql.checkData(0, 1, 2)
+        tdSql.checkData(1, 0, 4)
+        tdSql.checkData(1, 1, 2)
+        print("Virtual stable WINDOW_TIME with a secondary timestamp [passed]")
+
     def test_8_7_temporal_tag_inputs(self):
         """Preserve tag sources and grouped non-primary temporal inputs.
 
         Check tag sources and non-primary time columns on both join sides.
+        Keep separate virtual rows with the same explicit WINDOW_TIME value.
 
         Catalog:
             - Query
@@ -3179,6 +3207,7 @@ class TestJoinTsSort:
 
         History:
             - 2026-09-08 Tony Zhang Covered corrective sorts and tag sources
+            - 2026-12-16 Peng Rongkun Covered an explicit virtual stable WINDOW_TIME
         """
         self._prepare_tcol_data()
         baseline = [
@@ -3271,6 +3300,8 @@ class TestJoinTsSort:
                 "having event_ts is not null"
             )
             assert list(tdSql.queryResult) == [(1,)]
+
+        self.do_virtual_stable_window_time()
 
     def test_8_8_temporal_primary_time_priority(self):
         """Prefer projected primary time over earlier timestamp columns

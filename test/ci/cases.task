@@ -988,6 +988,7 @@
 ,,y,.,./ci/pytest.sh pytest cases/14-JoinQueries/test_join_condition_relaxation.py::TestJoinConditionRelaxation::test_join_condition_relaxation_three_dnodes -N 3
 # 15-TagIndices
 ,,y,.,./ci/pytest.sh pytest cases/15-TagIndices/test_index_create_drop.py
+,,y,.,./ci/pytest.sh pytest cases/15-TagIndices/test_index_name_unique.py
 ,,y,.,CASE_TIMEOUT=3600 ./ci/pytest.sh pytest cases/15-TagIndices/test_index_overflow.py --timeout=3600
 ,,y,.,./ci/pytest.sh pytest cases/15-TagIndices/test_index_perf.py
 ,,y,.,./ci/pytest.sh pytest cases/15-TagIndices/test_index_tag_basic.py
@@ -1191,13 +1192,16 @@
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/stream_subquery_in_vtable4.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/stream_subquery_in_vtable5.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_vtable_agg_optimize.py
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_vtable_last_scan.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_vtable_tag_ref_refresh.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_vtable_tag_aggregate.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_vtable_tagref_prefilter.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_vtable_ts_only_calc.py
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_vtable_scan_prune.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_vtable_drop_unrelated_db.py -N 3 --replica 1
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/stream_udf_in_where.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/stream_vtable_chain_ref.py
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_vtable_resolve_share.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_calc_range_extra_ts_cond.py
 ## 03-TriggerMode
 #,,n,.,pytest cases/18-StreamProcessing/03-TriggerMode/test_count_new.py

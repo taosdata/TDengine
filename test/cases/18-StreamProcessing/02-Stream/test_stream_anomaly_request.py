@@ -247,6 +247,15 @@ class TestStreamAnomalyRequest:
                         f"anomaly_window({keys},'algo=ksigma,wncheck=0')",
                         expectErrInfo="not enough", fullMatched=False)
         assert len(self.requests) == start, "insufficient primary input reached the anode"
+
+        # Non-aggregate SELECT expressions are rejected before reaching the anode.
+        tdSql.error(f"select abs(c1) from {self.db}.single_tb "
+                    "anomaly_window(c1,'algo=ksigma,wncheck=0')",
+                    expectErrInfo="not supported in ANOMALY_WINDOW select list", fullMatched=False)
+        tdSql.error(f"select c1 from {self.db}.single_tb "
+                    "anomaly_window(c1,'algo=ksigma,wncheck=0')",
+                    expectErrInfo="not supported in ANOMALY_WINDOW select list", fullMatched=False)
+        assert len(self.requests) == start
         print("single-column models ignore NULL and non-finite extra keys [ passed ]")
 
     def do_placeholder_qualified_keys(self):
@@ -257,6 +266,7 @@ class TestStreamAnomalyRequest:
             tdSql.execute(f"create table {self.db}.meter_{meter} "
                           f"using {self.db}.meters tags({meter})")
             timestamps = [self.BASE_TS + 100 + i * 400 for i in range(20 + meter)]
+            timestamps[-1] = self.BASE_TS + 3_600_000 - 1  # Close the one-hour history window.
             voltages = [float(1000 * meter + i) for i in range(20 + meter)]
             values = " ".join(f"({ts},{voltage})" for ts, voltage in zip(timestamps, voltages))
             tdSql.execute(f"insert into {self.db}.meter_{meter} values {values}", queryTimes=1)
@@ -378,6 +388,10 @@ class TestStreamAnomalyRequest:
                           f"material double from {self.db}.source_tb.material)")
             for window in (0, 1):
                 self.insert_window(window)
+            # Advance the virtual table past both history windows without adding an anomaly sample.
+            tdSql.execute(f"insert into {self.db}.source_tb values "
+                          f"({self.BASE_TS + 2 * self.WINDOW_MS + 1},NULL,NULL,NULL,NULL)",
+                          queryTimes=1)
             self.do_single_column_keys()
             # Algorithm URLs reach executors asynchronously through dnode heartbeats.
             for key, source in (("(a+b)", "vt"), ("material", "vt"), ("(a+b)", "source_tb")):

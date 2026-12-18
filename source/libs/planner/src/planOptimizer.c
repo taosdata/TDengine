@@ -357,6 +357,21 @@ static bool scanPathOptHaveNormalCol(SNodeList* pList) {
   return res;
 }
 
+static EDealRes checkOrderDependentFunc(SNode* pNode, void* pContext);
+static bool    scanPathOptIsVstablePassThrough(const SLogicNode* pNode);
+
+static bool scanPathOptKeysHaveOrderDependentExpr(SNodeList* pList) {
+  bool dependent = false;
+  if (NULL != pList) {
+    nodesWalkExprs(pList, checkOrderDependentFunc, &dependent);
+  }
+  return dependent;
+}
+
+static bool scanPathOptKeysEligible(SNodeList* pKeys) {
+  return !scanPathOptHaveNormalCol(pKeys) && !scanPathOptKeysHaveOrderDependentExpr(pKeys);
+}
+
 static bool scanPathOptMayBeOptimized(SLogicNode* pNode, void* pCtx) {
   if (OPTIMIZE_FLAG_TEST_MASK(pNode->optimizedFlag, OPTIMIZE_FLAG_SCAN_PATH)) {
     return false;
@@ -373,9 +388,21 @@ static bool scanPathOptMayBeOptimized(SLogicNode* pNode, void* pCtx) {
 
 static bool scanPathOptShouldGetFuncs(SLogicNode* pNode) {
   if (QUERY_NODE_LOGIC_PLAN_PARTITION == nodeType(pNode)) {
+    SPartitionLogicNode* pPartition = (SPartitionLogicNode*)pNode;
+    if (!scanPathOptKeysEligible(pPartition->pPartitionKeys)) return false;
     if (!pNode->pParent || QUERY_NODE_LOGIC_PLAN_WINDOW != nodeType(pNode->pParent) ||
-        WINDOW_TYPE_INTERVAL == ((SWindowLogicNode*)pNode->pParent)->winType)
-      return !scanPathOptHaveNormalCol(((SPartitionLogicNode*)pNode)->pPartitionKeys);
+        WINDOW_TYPE_INTERVAL == ((SWindowLogicNode*)pNode->pParent)->winType) {
+      // A PARTITION below an aggregate still groups by the aggregate's keys.
+      SLogicNode* pConsumer = pNode->pParent;
+      while (scanPathOptIsVstablePassThrough(pConsumer)) {
+        pConsumer = pConsumer->pParent;
+      }
+      if (NULL != pConsumer && QUERY_NODE_LOGIC_PLAN_AGG == nodeType(pConsumer) &&
+          !scanPathOptKeysEligible(((SAggLogicNode*)pConsumer)->pGroupKeys)) {
+        return false;
+      }
+      return true;
+    }
     return false;
   }
 
@@ -384,7 +411,7 @@ static bool scanPathOptShouldGetFuncs(SLogicNode* pNode) {
     return true;
   }
   if (QUERY_NODE_LOGIC_PLAN_AGG == nodeType(pNode)) {
-    return !scanPathOptHaveNormalCol(((SAggLogicNode*)pNode)->pGroupKeys);
+    return scanPathOptKeysEligible(((SAggLogicNode*)pNode)->pGroupKeys);
   }
   return false;
 }
@@ -442,7 +469,8 @@ static bool lastScanIsSupportedFunc(const SFunctionNode* pFunc) {
   if (NULL == pFunc || (FUNCTION_TYPE_LAST != pFunc->funcType &&
        FUNCTION_TYPE_LAST_ROW != pFunc->funcType &&
        FUNCTION_TYPE_LAST_PARTIAL != pFunc->funcType) ||
-      pFunc->isDistinct || NULL == pFunc->pParameterList ||
+      pFunc->isDistinct || NULL != pFunc->pOver ||
+      NULL == pFunc->pParameterList ||
       0 == LIST_LENGTH(pFunc->pParameterList)) {
     return false;
   }
@@ -516,6 +544,23 @@ static bool scanPathOptIsNonDataGroupKey(const SFunctionNode* pFunc) {
   return COLUMN_TYPE_TAG == pCol->colType || COLUMN_TYPE_TBNAME == pCol->colType;
 }
 
+// Window/stream metadata values do not consume source rows, so they remain
+// compatible with a LAST-only source scan.
+static bool scanPathOptIsTimePseudoFunc(const SFunctionNode* pFunc) {
+  if (NULL == pFunc) return false;
+  switch (pFunc->funcType) {
+    case FUNCTION_TYPE_WSTART:
+    case FUNCTION_TYPE_WEND:
+    case FUNCTION_TYPE_WDURATION:
+    case FUNCTION_TYPE_TWSTART:
+    case FUNCTION_TYPE_TWEND:
+    case FUNCTION_TYPE_TWDURATION:
+      return true;
+    default:
+      return false;
+  }
+}
+
 static bool lastScanIsBoundSelectValue(const SFunctionNode* pFunc,
                                        const SNodeList* pFuncs,
                                        const SScanLogicNode* pScan) {
@@ -553,8 +598,12 @@ static bool lastScanIsBoundSelectValue(const SFunctionNode* pFunc,
 static bool scanPathOptLastOnlyScanHasColumn(const SNodeList* pFuncs, const SColumnNode* pScanCol) {
   SNode* pNode = NULL;
   FOREACH(pNode, pFuncs) {
+    if (QUERY_NODE_FUNCTION != nodeType(pNode)) continue;
     SFunctionNode* pFunc = (SFunctionNode*)pNode;
-    SColumnNode*   pFuncCol = (SColumnNode*)nodesListGetNode(pFunc->pParameterList, 0);
+    if (NULL == pFunc->pParameterList || 0 == LIST_LENGTH(pFunc->pParameterList)) continue;
+    SNode* pParam = nodesListGetNode(pFunc->pParameterList, 0);
+    if (NULL == pParam || QUERY_NODE_COLUMN != nodeType(pParam)) continue;
+    SColumnNode* pFuncCol = (SColumnNode*)pParam;
     if (pFuncCol->colId == pScanCol->colId && pFuncCol->tableId == pScanCol->tableId &&
         pFuncCol->colType == pScanCol->colType) {
       return true;
@@ -632,24 +681,116 @@ static bool lastScanFilterHasColumn(const SNode* pNode,
   return false;
 }
 
+static bool scanPathOptIsVstablePassThrough(const SLogicNode* pNode) {
+  if (NULL == pNode) return false;
+  if (QUERY_NODE_LOGIC_PLAN_SORT == nodeType(pNode)) {
+    // SORT_FOR_GROUP() calculates partition group ids on this node. It is a
+    // grouping barrier, not an ordering-only pass-through.
+    return !((const SSortLogicNode*)pNode)->calcGroupId;
+  }
+  return QUERY_NODE_LOGIC_PLAN_VIRTUAL_TABLE_SCAN == nodeType(pNode) ||
+         QUERY_NODE_LOGIC_PLAN_DYN_QUERY_CTRL == nodeType(pNode);
+}
+
+static SVirtualScanLogicNode* scanPathOptFindVstableParent(const SScanLogicNode* pScan) {
+  if (NULL == pScan) return NULL;
+  for (SLogicNode* pNode = pScan->node.pParent;
+       scanPathOptIsVstablePassThrough(pNode); pNode = pNode->pParent) {
+    if (QUERY_NODE_LOGIC_PLAN_VIRTUAL_TABLE_SCAN == nodeType(pNode)) {
+      return (SVirtualScanLogicNode*)pNode;
+    }
+  }
+  return NULL;
+}
+
+// A stream-calc virtual-stable dynamic scan may be a pure LAST input scan.
+// Keep the eligibility narrow: real table scan, virtual-stable source, no
+// alignment/interval/external range, no residual row filter (stream time range
+// is carried by pTimeRange), and no align/filter/reference/limit state on
+// pass-through ancestors. Window barriers above PARTITION are rejected by
+// scanPathOptVstableFuncParent and the func-parent shape check in
+// scanPathOptLastScanTypeImpl.
+static bool scanPathOptVstableDynamicLastScan(const SScanLogicNode* pScan) {
+  if (NULL == pScan || pScan->scanType != SCAN_TYPE_TABLE ||
+      !pScan->virtualStableScan || scanContainsAlign(pScan) ||
+      NULL != pScan->pExtScanRange || 0 != pScan->interval) {
+    return false;
+  }
+  if (NULL != pScan->node.pConditions) {
+    return false;
+  }
+  for (const SLogicNode* pNode = pScan->node.pParent;
+       scanPathOptIsVstablePassThrough(pNode); pNode = pNode->pParent) {
+    if (NULL != pNode->pConditions || NULL != pNode->pLimit ||
+        NULL != pNode->pSlimit) {
+      return false;
+    }
+    if (QUERY_NODE_LOGIC_PLAN_VIRTUAL_TABLE_SCAN == nodeType(pNode)) {
+      const SVirtualScanLogicNode* pVscan = (const SVirtualScanLogicNode*)pNode;
+      if (virtualScanContainsAlign(pVscan) || pVscan->hasFilterCond ||
+          pVscan->hasReferenceBinding || pVscan->hasTagRef ||
+          NULL != pVscan->pTagFilterCond) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+static bool scanPathOptVstableHasWindowAncestor(const SLogicNode* pNode) {
+  for (const SLogicNode* pAncestor = pNode;
+       NULL != pAncestor; pAncestor = pAncestor->pParent) {
+    if (QUERY_NODE_LOGIC_PLAN_WINDOW == nodeType(pAncestor)) return true;
+  }
+  return false;
+}
+
+static SLogicNode* scanPathOptVstableFuncParent(const SScanLogicNode* pScan,
+                                                bool streamCalcVst) {
+  SLogicNode* pParent = NULL != pScan ? pScan->node.pParent : NULL;
+  if (!streamCalcVst) return pParent;
+  while (scanPathOptIsVstablePassThrough(pParent)) {
+    pParent = pParent->pParent;
+  }
+  // PARTITION above the VST may sit below an interval window. Tail pruning
+  // before the partition would drop rows needed by earlier windows.
+  if (NULL != pParent && QUERY_NODE_LOGIC_PLAN_PARTITION == nodeType(pParent) &&
+      scanPathOptVstableHasWindowAncestor(pParent->pParent)) {
+    return NULL;
+  }
+  return pParent;
+}
+
+static bool scanPathOptCanSetScanOrder(const SScanLogicNode* pScan) {
+  return NULL != pScan && NULL != pScan->node.pParent &&
+         !pScan->sortPrimaryKey && pScan->scanSeq[0] <= 1 &&
+         pScan->scanSeq[1] <= 1;
+}
+
 // The reader may skip a clean block's older rows only after every physical value column is proven to be a LAST input.
-static ELastScanType scanPathOptLastScanType(const SScanLogicNode* pScan) {
+static ELastScanType scanPathOptLastScanTypeImpl(const SScanLogicNode* pScan,
+                                                 bool requireDescOrder,
+                                                 bool streamCalcVst) {
   const char* reason = NULL;
   ELastScanType scanType = LAST_SCAN_NONE;
   bool hasLast = false;
   bool hasLastRow = false;
+  // Keep the dynamic virtual-stable LAST-only rewrite scoped to stream calc
+  // scans. VTB_AGG and ordinary queries keep the baseline dynamicOp fallback.
+  bool vstableDynamic = streamCalcVst && scanPathOptVstableDynamicLastScan(pScan);
+  SLogicNode* pFuncParent = scanPathOptVstableFuncParent(pScan, streamCalcVst);
 
-  if (NULL == pScan || NULL == pScan->node.pParent ||
-      pScan->node.dynamicOp || pScan->node.pParent->dynamicOp ||
-      nodeType(pScan->node.pParent) == QUERY_NODE_LOGIC_PLAN_WINDOW ||
-      0 != pScan->scanSeq[0] || 1 != pScan->scanSeq[1] ||
+  if (NULL == pScan || NULL == pScan->node.pParent || NULL == pFuncParent ||
+      ((pScan->node.dynamicOp || pScan->node.pParent->dynamicOp) && !vstableDynamic) ||
+      nodeType(pFuncParent) == QUERY_NODE_LOGIC_PLAN_WINDOW ||
+      (requireDescOrder && (0 != pScan->scanSeq[0] || 1 != pScan->scanSeq[1])) ||
       !lastScanFilterSupported(pScan->node.pConditions, pScan->tableId) ||
       NULL != pScan->pExtScanRange || 0 != pScan->interval) {
     reason = "scan shape ineligible";
     goto _return;
   }
 
-  SNodeList* pFuncs = scanPathOptGetAllFuncs(pScan->node.pParent);
+  SNodeList* pFuncs = scanPathOptGetAllFuncs(pFuncParent);
   if (NULL == pFuncs || 0 == LIST_LENGTH(pFuncs)) {
     reason = "no candidate funcs above scan";
     goto _return;
@@ -658,9 +799,12 @@ static ELastScanType scanPathOptLastScanType(const SScanLogicNode* pScan) {
   SNode* pNode = NULL;
   FOREACH(pNode, pFuncs) {
     if (QUERY_NODE_FUNCTION != nodeType(pNode) ||
+        NULL != ((const SFunctionNode*)pNode)->pOver ||
         (!lastScanIsSupportedFunc((SFunctionNode*)pNode) &&
          !scanPathOptIsNonDataGroupKey((SFunctionNode*)pNode) &&
-         !lastScanIsBoundSelectValue((SFunctionNode*)pNode, pFuncs, pScan))) {
+         !(streamCalcVst && scanPathOptIsTimePseudoFunc((SFunctionNode*)pNode)) &&
+         !(!vstableDynamic &&
+           lastScanIsBoundSelectValue((SFunctionNode*)pNode, pFuncs, pScan)))) {
       if (QUERY_NODE_FUNCTION == nodeType(pNode)) {
         SFunctionNode* pF = (SFunctionNode*)pNode;
         SNode*         pPara = pF->pParameterList ? nodesListGetNode(pF->pParameterList, 0) : NULL;
@@ -678,7 +822,8 @@ static ELastScanType scanPathOptLastScanType(const SScanLogicNode* pScan) {
 
   FOREACH(pNode, pFuncs) {
     SFunctionNode* pFunc = (SFunctionNode*)pNode;
-    if (scanPathOptIsNonDataGroupKey(pFunc)) {
+    if (scanPathOptIsNonDataGroupKey(pFunc) ||
+        (streamCalcVst && scanPathOptIsTimePseudoFunc(pFunc))) {
       continue;
     }
     if (pFunc->funcType == FUNCTION_TYPE_SELECT_VALUE) continue;
@@ -705,8 +850,7 @@ static ELastScanType scanPathOptLastScanType(const SScanLogicNode* pScan) {
       }
     }
   }
-  if (hasLastRow &&
-      nodeType(pScan->node.pParent) != QUERY_NODE_LOGIC_PLAN_AGG) {
+  if (hasLastRow && nodeType(pFuncParent) != QUERY_NODE_LOGIC_PLAN_AGG) {
     reason = "LAST_ROW requires direct aggregation";
     goto _return;
   }
@@ -757,11 +901,20 @@ static ELastScanType scanPathOptLastScanType(const SScanLogicNode* pScan) {
     reason = "no non-primary column consumed by LAST()";
   }
 
+  if (vstableDynamic && scanType == LAST_SCAN_MIXED) {
+    reason = "vstable dynamic mixed last scan not supported";
+    scanType = LAST_SCAN_NONE;
+  }
+
 _return:
   planDebug("last scan judgement: tableId:0x%" PRIx64
-            ", type:%d, reason:%s", pScan ? pScan->tableId : 0,
-            scanType, reason ? reason : "eligible");
+            ", type:%d, vstableDynamic:%d, reason:%s", pScan ? pScan->tableId : 0,
+            scanType, (int32_t)vstableDynamic, reason ? reason : "eligible");
   return scanType;
+}
+
+static ELastScanType scanPathOptLastScanType(const SScanLogicNode* pScan) {
+  return scanPathOptLastScanTypeImpl(pScan, true, false);
 }
 
 static bool scanPathOptIsSpecifiedFuncType(const SFunctionNode* pFunc, bool (*typeCheckFn)(int32_t)) {
@@ -5550,17 +5703,10 @@ static int32_t pdcApplyVirtualSourceRange(SVirtualScanLogicNode* pVScan, SScanLo
     pPushCond = NULL;
   }
   if (pVScan->node.precision != pOrgScan->node.precision) {
-    // Skip sentinel values (TSKEY_MIN/TSKEY_MAX = unbounded) - convertTimePrecision
-    // only guards positive overflow, so TSKEY_MIN * 1000 would be signed-overflow UB.
-    // scanoperator.c applies the same guard for its time-window conversion.
     pOrgScan->scanRange.skey =
-        (timeRange.skey == TSKEY_MIN || timeRange.skey == TSKEY_MAX)
-            ? timeRange.skey
-            : convertTimePrecision(timeRange.skey, pVScan->node.precision, pOrgScan->node.precision);
+        convertVtableScanBound(timeRange.skey, pVScan->node.precision, pOrgScan->node.precision, false);
     pOrgScan->scanRange.ekey =
-        (timeRange.ekey == TSKEY_MIN || timeRange.ekey == TSKEY_MAX)
-            ? timeRange.ekey
-            : convertTimePrecision(timeRange.ekey, pVScan->node.precision, pOrgScan->node.precision);
+        convertVtableScanBound(timeRange.ekey, pVScan->node.precision, pOrgScan->node.precision, true);
   } else {
     pOrgScan->scanRange = timeRange;
   }
@@ -16602,10 +16748,12 @@ static bool vtableWindowMayBeOptimized(SLogicNode* pNode, void* pCtx) {
     return false;
   }
 
+  // Plain multi-source virtual scans may have moved their origins to the
+  // deferred list before this optimization runs. Inspect the same list that
+  // planMaterializeVirtualScanSources() restores after admission.
+  SNodeList*      pSources = pVScan->pDeferredSourceScans ? pVScan->pDeferredSourceScans : pVScan->node.pChildren;
   SScanLogicNode* pOnlyOrigin =
-      1 == LIST_LENGTH(pVScan->node.pChildren)
-          ? (SScanLogicNode*)nodesListGetNode(pVScan->node.pChildren, 0)
-          : NULL;
+      1 == LIST_LENGTH(pSources) ? (SScanLogicNode*)nodesListGetNode(pSources, 0) : NULL;
   if (NULL != pOnlyOrigin && QUERY_NODE_LOGIC_PLAN_SCAN == nodeType(pOnlyOrigin) &&
       SCAN_TYPE_EXTERNAL == pOnlyOrigin->scanType) {
     // Splitting a single external input into a boundary scan and a
@@ -16616,10 +16764,19 @@ static bool vtableWindowMayBeOptimized(SLogicNode* pNode, void* pCtx) {
   }
 
   SNode* pOrigin = NULL;
-  FOREACH(pOrigin, pVScan->node.pChildren) {
-    if (QUERY_NODE_LOGIC_PLAN_SCAN == nodeType(pOrigin) &&
-        !externalScanSafeForVtableWindow((SScanLogicNode*)pOrigin)) {
-      return false;
+  FOREACH(pOrigin, pSources) {
+    if (QUERY_NODE_LOGIC_PLAN_SCAN == nodeType(pOrigin)) {
+      SScanLogicNode* pOriginScan = (SScanLogicNode*)pOrigin;
+      if (SCAN_TYPE_EXTERNAL != pOriginScan->scanType &&
+          pOriginScan->node.precision > pVScan->node.precision) {
+        // A finer source can emit several physical rows for one virtual tick.
+        // State-window pushdown would filter and open windows on those raw rows
+        // before VirtualScan merges them, so keep the merged path.
+        return false;
+      }
+      if (!externalScanSafeForVtableWindow(pOriginScan)) {
+        return false;
+      }
     }
   }
 
@@ -16950,7 +17107,9 @@ static int32_t generateMergeNodeForExtWindows(SHashObj* pExtWinMap, SArray* pExt
     PLAN_ERR_JRET(createColumnByRewriteExprs((*pExtWindow)->pFuncs, &(*pExtWindow)->node.pTargets));
     PLAN_ERR_JRET(nodesListMakeAppend(&pMerge->node.pChildren, (SNode*)*pExtWindow));
     FOREACH(pNode, (*pExtWindow)->node.pTargets) {
-      PLAN_ERR_JRET(nodesListMakeStrictAppend(&pMerge->node.pTargets, pNode));
+      SNode* pTarget = NULL;
+      PLAN_ERR_JRET(nodesCloneNode(pNode, &pTarget));
+      PLAN_ERR_JRET(nodesListMakeStrictAppend(&pMerge->node.pTargets, pTarget));
     }
   }
   *ppMerge = pMerge;
@@ -17055,7 +17214,7 @@ static int32_t vtableWindowOptimize(SOptimizeContext* pCxt, SLogicSubplan* pLogi
 
   PLAN_ERR_JRET(nodesCloneList(pNewWindow->node.pTargets, &pDynWindowNode->node.pTargets));
 
-  nodesDestroyList(pNewWindow->node.pTargets);
+  NODES_DESTORY_LIST(pNewWindow->node.pTargets);
 
   // re-generate target columns for new window node
   PLAN_ERR_JRET(createColumnByRewriteExprs(pNewWindow->pFuncs, &pNewWindow->node.pTargets));
@@ -30368,18 +30527,88 @@ static int32_t pruneTemporalInputTargets(SLogicNode* pNode,
   return code;
 }
 
-static void finalizeLastScanType(SLogicNode* pNode) {
+static bool streamVstableDataScanChild(const SNode* pChild, SScanLogicNode** ppScan) {
+  *ppScan = NULL;
+  if (nodeType(pChild) == QUERY_NODE_LOGIC_PLAN_TAG_REF_SOURCE) return true;
+  if (nodeType(pChild) != QUERY_NODE_LOGIC_PLAN_SCAN) return false;
+  SScanLogicNode* pScan = (SScanLogicNode*)pChild;
+  if (pScan->scanType == SCAN_TYPE_TAG) return true;
+  *ppScan = pScan;
+  return true;
+}
+
+// A stream-calc virtual table is merged from every source scan of its
+// VirtualScan. Tail pruning is safe only when all data sources are local,
+// use the same precision as the virtual table, and can be reversed together.
+static void finalizeStreamVstableLastScan(SVirtualScanLogicNode* pVscan) {
+  if (NULL == pVscan || pVscan->twoPassMode || pVscan->pDeferredSourceScans) {
+    return;
+  }
+
+  ELastScanType common = LAST_SCAN_NONE;
+  bool          hasData = false;
+  SNode*        pChild = NULL;
+  FOREACH(pChild, pVscan->node.pChildren) {
+    SScanLogicNode* pSource = NULL;
+    if (!streamVstableDataScanChild(pChild, &pSource)) return;
+    if (NULL == pSource) continue;
+    if (pSource->scanType != SCAN_TYPE_TABLE || !pSource->virtualStableScan ||
+        pSource->node.precision != pVscan->node.precision ||
+        !virtualScanSourceCanBeOrdered(pSource) || !scanPathOptCanSetScanOrder(pSource) ||
+        !scanPathOptVstableDynamicLastScan(pSource)) {
+      return;
+    }
+    ELastScanType candidate = scanPathOptLastScanTypeImpl(pSource, false, true);
+    if (candidate != LAST_SCAN_LAST_ONLY && candidate != LAST_SCAN_LAST_ROW_ONLY) return;
+    if (hasData && candidate != common) return;
+    common = candidate;
+    hasData = true;
+  }
+  if (!hasData) return;
+
+  FOREACH(pChild, pVscan->node.pChildren) {
+    SScanLogicNode* pSource = NULL;
+    (void)streamVstableDataScanChild(pChild, &pSource);
+    if (NULL != pSource) scanPathOptSetScanOrder(SCAN_ORDER_DESC, pSource);
+  }
+  FOREACH(pChild, pVscan->node.pChildren) {
+    SScanLogicNode* pSource = NULL;
+    (void)streamVstableDataScanChild(pChild, &pSource);
+    if (NULL == pSource) continue;
+    if (0 != pSource->scanSeq[0] || 1 != pSource->scanSeq[1] ||
+        common != scanPathOptLastScanTypeImpl(pSource, true, true)) {
+      planDebug("stream calc vst last scan skipped: tableId:0x%" PRIx64
+                ", candidate:%d, reason:group desc review failed",
+                pSource->tableId, common);
+      return;
+    }
+  }
+  FOREACH(pChild, pVscan->node.pChildren) {
+    SScanLogicNode* pSource = NULL;
+    (void)streamVstableDataScanChild(pChild, &pSource);
+    if (NULL != pSource) pSource->lastScanType = common;
+  }
+}
+
+static void finalizeLastScanType(SPlanContext* pCxt, SLogicNode* pNode) {
   if (pNode == NULL) return;
+  bool streamCalc = (NULL != pCxt) && inStreamCalcClause(pCxt);
   if (nodeType(pNode) == QUERY_NODE_LOGIC_PLAN_SCAN) {
     SScanLogicNode* pScan = (SScanLogicNode*)pNode;
     pScan->lastScanType = LAST_SCAN_NONE;
     if (pScan->scanType == SCAN_TYPE_TABLE && !scanContainsAlign(pScan)) {
-      pScan->lastScanType = scanPathOptLastScanType(pScan);
+      bool streamCalcVst = streamCalc && pScan->virtualStableScan;
+      if (!streamCalcVst || NULL == scanPathOptFindVstableParent(pScan)) {
+        pScan->lastScanType = scanPathOptLastScanType(pScan);
+      }
     }
   }
   SNode* pChild = NULL;
   FOREACH(pChild, pNode->pChildren) {
-    finalizeLastScanType((SLogicNode*)pChild);
+    finalizeLastScanType(pCxt, (SLogicNode*)pChild);
+  }
+  if (streamCalc && nodeType(pNode) == QUERY_NODE_LOGIC_PLAN_VIRTUAL_TABLE_SCAN) {
+    finalizeStreamVstableLastScan((SVirtualScanLogicNode*)pNode);
   }
 }
 
@@ -30427,7 +30656,7 @@ int32_t optimizeLogicPlan(SPlanContext* pCxt, SLogicSubplan* pLogicSubplan) {
     if (code == TSDB_CODE_SUCCESS) code = planRebuildJoinInputProps(pCxt, pLogicSubplan->pNode);
   }
   if (TSDB_CODE_SUCCESS == code) {
-    finalizeLastScanType(pLogicSubplan->pNode);
+    finalizeLastScanType(pCxt, pLogicSubplan->pNode);
   }
   return code;
 }

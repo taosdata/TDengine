@@ -3291,3 +3291,109 @@ TEST(dataSinkTest, RawSnapshotSupportsRegisteredRunnerCacheAndRepeatedReads) {
   EXPECT_TRUE(readRawSnapshot(cache, 42).empty());
   destroyStreamDataCache(cache);
 }
+
+static int32_t failBlockEncodeSizeEstimate(const SSDataBlock*) {
+  terrno = TSDB_CODE_OUT_OF_BUFFER;
+  return -1;
+}
+
+static int32_t estimateOversizedScopedCacheBlock(const SSDataBlock* pBlock) {
+  if (pBlock->info.rows > 1) {
+    terrno = TSDB_CODE_OUT_OF_BUFFER;
+    return -1;
+  }
+  return INT32_MAX - 1024;
+}
+
+static int32_t estimateSingleRowScopedCacheBlock(const SSDataBlock* pBlock) {
+  if (pBlock->info.rows > 1) {
+    terrno = TSDB_CODE_OUT_OF_BUFFER;
+    return -1;
+  }
+  return 128;
+}
+
+TEST(dataSinkTest, ScopedSnapshotReportsEncodeSizeFailureWithoutCaching) {
+  DataSinkMemoryLimitGuard  limit;
+  ScopedDataSinkEnvironment env;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, env.code);
+  setDataSinkMaxMemSize(DS_MEM_SIZE_RESERVED + 1024 * 1024);
+  const int64_t initialUsed = g_pDataSinkManager.usedMemSize;
+  SSDataBlock*  block = createScopedBlock({100, 101}, {10, 11});
+  ASSERT_NE(nullptr, block);
+
+  {
+    Stub stub;
+    stub.set(blockGetEncodeSize, failBlockEncodeSizeEstimate);
+    EXPECT_EQ(TSDB_CODE_OUT_OF_BUFFER, putStreamDataCacheSnapshot(env.cache, 42, 0, block, 0, 1));
+    stub.reset(blockGetEncodeSize);
+  }
+
+  EXPECT_TRUE(readRawSnapshot(env.cache, 42).empty());
+  EXPECT_EQ(initialUsed, g_pDataSinkManager.usedMemSize);
+  blockDataDestroy(block);
+}
+
+TEST(dataSinkTest, ScopedCacheSplitsBlocksBeforeOversizedMerge) {
+  constexpr int64_t         kPayloadEstimate = INT32_MAX - 1024LL;
+  DataSinkMemoryLimitGuard  limit;
+  ScopedDataSinkEnvironment env;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, env.code);
+  setDataSinkMaxMemSize(DS_MEM_SIZE_RESERVED + 8LL * 1024 * 1024 * 1024);
+  const int64_t     initialUsed = g_pDataSinkManager.usedMemSize;
+  SStreamCacheScope scope = makeScope(42, 1000, 1);
+  SSDataBlock*      block = createScopedBlock({1000, 1001}, {10, 11});
+  ASSERT_NE(nullptr, block);
+
+  {
+    Stub stub;
+    stub.set(blockGetEncodeSize, estimateOversizedScopedCacheBlock);
+    ASSERT_EQ(TSDB_CODE_SUCCESS, putStreamDataCacheScoped(env.cache, &scope, 1000, 1001, block, 0, 1));
+    stub.reset(blockGetEncodeSize);
+  }
+
+  ScopedReadResult read = readScopeWithBlockCount(env.cache, scope);
+  EXPECT_EQ(2, read.blocks);
+  EXPECT_EQ((std::vector<int32_t>{10, 11}), read.values);
+  EXPECT_GE(g_pDataSinkManager.usedMemSize - initialUsed, 2 * kPayloadEstimate);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, cleanStreamDataCacheScope(env.cache, &scope));
+  EXPECT_EQ(initialUsed, g_pDataSinkManager.usedMemSize);
+  blockDataDestroy(block);
+  destroyScope(&scope);
+}
+
+TEST(dataSinkTest, ScopedCommitKeepsNewBlockWhenMergedEstimateFails) {
+  DataSinkMemoryLimitGuard  limit;
+  ScopedDataSinkEnvironment env;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, env.code);
+  const int64_t     initialUsed = g_pDataSinkManager.usedMemSize;
+  SStreamCacheScope scope = makeScope(42, 1000, 1);
+  SSDataBlock*      first = createScopedBlock({1000}, {10});
+  SSDataBlock*      second = createScopedBlock({1001}, {11});
+  ASSERT_NE(nullptr, first);
+  ASSERT_NE(nullptr, second);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, putStreamDataCacheScoped(env.cache, &scope, 1000, 1000, first, 0, 0));
+  const int64_t usedBeforeCommit = g_pDataSinkManager.usedMemSize;
+
+  SStreamDataCacheWriteBatch* batch = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, beginStreamDataCacheWriteBatch(env.cache, &batch));
+  {
+    Stub stub;
+    stub.set(blockGetEncodeSize, estimateSingleRowScopedCacheBlock);
+    ASSERT_EQ(TSDB_CODE_SUCCESS, stageStreamDataCacheRowScoped(batch, &scope, second, 0));
+    commitStreamDataCacheWriteBatch(&batch);
+    stub.reset(blockGetEncodeSize);
+  }
+
+  ScopedReadResult read = readScopeWithBlockCount(env.cache, scope);
+  EXPECT_EQ(2, read.blocks);
+  EXPECT_EQ((std::vector<int32_t>{10, 11}), read.values);
+  EXPECT_GT(g_pDataSinkManager.usedMemSize, usedBeforeCommit);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, cleanStreamDataCacheScope(env.cache, &scope));
+  EXPECT_EQ(initialUsed, g_pDataSinkManager.usedMemSize);
+  blockDataDestroy(first);
+  blockDataDestroy(second);
+  destroyScope(&scope);
+}

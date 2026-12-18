@@ -1133,6 +1133,13 @@ int32_t buildSubmitReqFromStbBlock(SDataInserterHandle* pInserter, SHashObj* pHa
     SValue  sv = (SValue){.type = TSDB_DATA_TYPE_VARCHAR, .nData = varDataLen(data), .pData = varDataVal(data)};
     SColVal cv = COL_VAL_VALUE(0, sv);
 
+    if (sv.nData <= 0 || (int32_t)sv.nData >= TSDB_TABLE_NAME_LEN) {
+      terrno = TSDB_CODE_INVALID_MSG;
+      qError("insert into stable invalid tbname length:%d", (int32_t)sv.nData);
+      tDestroySubmitTbData(&tbData, TSDB_MSG_FLG_ENCODE);
+      goto _end;
+    }
+
     char tbFullName[TSDB_TABLE_FNAME_LEN];
     char tableName[TSDB_TABLE_FNAME_LEN];
     memcpy(tableName, sv.pData, sv.nData);
@@ -1888,6 +1895,28 @@ int32_t getStreamInsertTableInfo(int64_t streamId, int64_t groupId, int8_t tbTyp
 static int32_t releaseStreamInsertTableInfo(SInsertTableInfo** ppTbInfo) {
   taosHashRelease(gStreamGrpTableHash, ppTbInfo);
   return TSDB_CODE_SUCCESS;
+}
+
+int32_t streamGetInsertTableName(int64_t streamId, int64_t groupId, int8_t tbType, char* tbname, int32_t tbnameLen) {
+  if (NULL == tbname || tbnameLen <= 0) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  SInsertTableInfo** ppTbInfo = NULL;
+  int32_t            code = getStreamInsertTableInfo(streamId, groupId, tbType, &ppTbInfo);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+
+  if (NULL == ppTbInfo || NULL == *ppTbInfo || NULL == (*ppTbInfo)->tbname) {
+    if (ppTbInfo != NULL) {
+      releaseStreamInsertTableInfo(ppTbInfo);
+    }
+    return TSDB_CODE_STREAM_INSERT_TBINFO_NOT_FOUND;
+  }
+
+  tstrncpy(tbname, (*ppTbInfo)->tbname, (size_t)tbnameLen);
+  return releaseStreamInsertTableInfo(ppTbInfo);
 }
 
 int32_t buildNormalTableCreateReq(SDataInserterHandle* pInserter, SStreamInserterParam* pInsertParam,

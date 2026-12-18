@@ -40,6 +40,20 @@ uint32_t taosRandR(uint32_t* pSeed) {
 #endif
 }
 
+// Thread-local, lock-free RNG for per-write hot paths (see osRand.h for the rationale). Each thread
+// lazily seeds its own state from taosSafeRand() on first use, then advances it via taosRandR() --
+// no shared/global state, so no cross-thread lock contention regardless of how many threads call in.
+uint32_t taosRandTL(void) {
+  static threadlocal bool     tsRandTLInited = false;
+  static threadlocal uint32_t tsRandTLSeed = 0;
+  if (!tsRandTLInited) {
+    tsRandTLSeed = taosSafeRand() ^ (uint32_t)taosGetSelfPthreadId();
+    if (tsRandTLSeed == 0) tsRandTLSeed = 1;  // rand_r() degenerates on a zero seed
+    tsRandTLInited = true;
+  }
+  return taosRandR(&tsRandTLSeed);
+}
+
 uint32_t taosSafeRand(void) {
 #ifdef WINDOWS
   uint32_t   seed = taosRand();

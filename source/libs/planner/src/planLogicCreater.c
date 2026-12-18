@@ -1419,7 +1419,8 @@ static int32_t addInsColumnScanCol(SLogicPlanContext* pCxt, SRealTableNode* pTab
                                    "ins_columns table %s.%s requires at least 10 metadata columns, got %d",
                                    pTable->table.dbName, pTable->table.tableName, pTable->pMeta->tableInfo.numOfColumns);
   }
-  for (int32_t i = 1; i <= 9; i++) {
+  // Older metadata ends at col_type. Include source_type when available.
+  for (int32_t i = 1; i < pTable->pMeta->tableInfo.numOfColumns; i++) {
     PLAN_ERR_RET(nodesListMakeStrictAppend(pCols, createInsColsScanCol(pTable, &pTable->pMeta->schema[i])));
   }
   return TSDB_CODE_SUCCESS;
@@ -7569,6 +7570,82 @@ static int32_t pushVirtualTagHaving(SSelectStmt* pSelect) {
   return code;
 }
 
+// Whether a stream calc/trigger scan over a virtual table may be narrowed to
+// the referenced data columns (plus ts). TIME_ALIGN rows are built in schema
+// order, topics and external-source refs stay on the full-layout path, and the
+// switch keeps the old behavior unless explicitly enabled.
+//
+// The switch is evaluated here, i.e. in the client library that builds and
+// persists the CREATE STREAM plan. It is a startup configuration / environment
+// switch (CFG_DYN_NONE), so ALTER does not change it at runtime; an existing
+// stream's persisted plan is not rewritten and must be recreated.
+bool planStreamVtableScanPruneEnabled(bool isCalc, bool isTrigger, bool topicQuery, bool hasAlignCols,
+                                      bool hasExternalRef) {
+  if (tsStreamVtableScanPrune == 0) return false;
+  if (!isCalc && !isTrigger) return false;
+  if (topicQuery || hasAlignCols || hasExternalRef) return false;
+  return true;
+}
+
+static bool virtualTableHasExternalRef(const SVirtualTableNode* pVirtualTable) {
+  SNode* pRef = NULL;
+  FOREACH(pRef, pVirtualTable->refTables) {
+    if (nodeType(pRef) == QUERY_NODE_EXTERNAL_TABLE) return true;
+  }
+  return false;
+}
+
+// Replace the full virtual-table column layout on the dynamic root scan with
+// the columns the virtual scan actually references, keeping the primary
+// timestamp (and therefore scan position 0) intact. Every source still scans
+// its timestamp column, so the cross-source timestamp union is preserved.
+static int32_t pruneStreamVtableRealScanCols(SLogicPlanContext* pCxt, SVirtualTableNode* pVirtualTable,
+                                             SVirtualScanLogicNode* pVtableScan, SLogicNode* pRealTableScan) {
+  PLAN_ERR_RET(addVtbPrimaryTsCol(pCxt, pVirtualTable, &pVtableScan->pScanCols));
+  PLAN_ERR_RET(eliminateDupScanCols(pVtableScan->pScanCols));
+  nodesSortList(&pVtableScan->pScanCols, compareScanColsByColId);
+
+  SNode* pNode = NULL;
+  // Every referenced column must exist in the virtual schema before touching
+  // the real scan list, so a failure leaves the plan unchanged.
+  FOREACH(pNode, pVtableScan->pScanCols) {
+    col_id_t id = ((SColumnNode*)pNode)->colId;
+    if (id == PRIMARYKEY_TIMESTAMP_COL_ID) continue;
+    if (findRealAlignSrcSchema(pVirtualTable->pMeta, id) == NULL) {
+      return TSDB_CODE_PAR_INVALID_COLUMN;
+    }
+  }
+
+  FOREACH(pNode, ((SScanLogicNode*)pRealTableScan)->pScanCols) {
+    if (((SColumnNode*)pNode)->colId != PRIMARYKEY_TIMESTAMP_COL_ID) {
+      ERASE_NODE(((SScanLogicNode*)pRealTableScan)->pScanCols);
+    }
+  }
+
+  FOREACH(pNode, pVtableScan->pScanCols) {
+    col_id_t id = ((SColumnNode*)pNode)->colId;
+    if (id == PRIMARYKEY_TIMESTAMP_COL_ID) continue;
+    const SSchema*    schema = findRealAlignSrcSchema(pVirtualTable->pMeta, id);
+    const SSchemaExt* pExt = pVirtualTable->pMeta->schemaExt != NULL
+                                 ? pVirtualTable->pMeta->schemaExt + (schema - pVirtualTable->pMeta->schema)
+                                 : NULL;
+    PLAN_ERR_RET(scanAddCol(pRealTableScan, NULL, &pVirtualTable->table, schema, pExt, id, NULL, false));
+  }
+
+  // Timestamp first, then schema (colId) order: the static merge identifies
+  // the timestamp by position 0 and maps the rest by column slotId.
+  nodesSortList(&((SScanLogicNode*)pRealTableScan)->pScanCols, compareScanColsByColId);
+  return TSDB_CODE_SUCCESS;
+}
+
+#ifdef BUILD_TEST_SEAM
+int32_t planTestPruneStreamVtableRealScanCols(SPlanContext* plan, SVirtualTableNode* pVirtualTable,
+                                              SVirtualScanLogicNode* pVtableScan, SLogicNode* pRealTableScan) {
+  SLogicPlanContext ctx = {.pPlanCxt = plan};
+  return pruneStreamVtableRealScanCols(&ctx, pVirtualTable, pVtableScan, pRealTableScan);
+}
+#endif
+
 static int32_t createVirtualSuperTableLogicNode(SLogicPlanContext* pCxt, SSelectStmt* pSelect,
                                                 SVirtualTableNode* pVirtualTable, SVirtualScanLogicNode* pVtableScan,
                                                 SLogicNode** pLogicNode) {
@@ -7644,6 +7721,14 @@ static int32_t createVirtualSuperTableLogicNode(SLogicPlanContext* pCxt, SSelect
   bool streamLayout = inStreamTriggerClause(pCxt->pPlanCxt) || pCxt->pPlanCxt->topicQuery;
   bool alignedCalc = pVirtualTable->pAlignCols && inStreamCalcClause(pCxt->pPlanCxt);
   bool alignAllCols = pVirtualTable->pAlignCols && streamLayout;
+  bool pruneStreamDataScan =
+      planStreamVtableScanPruneEnabled(inStreamCalcClause(pCxt->pPlanCxt), inStreamTriggerClause(pCxt->pPlanCxt),
+                                       pCxt->pPlanCxt->topicQuery, pVirtualTable->pAlignCols != NULL,
+                                       virtualTableHasExternalRef(pVirtualTable));
+  planDebug("vtb stream scan decision: cfg=%d calc=%d trigger=%d topic=%d align=%d extRef=%d prune=%d",
+            tsStreamVtableScanPrune, inStreamCalcClause(pCxt->pPlanCxt), inStreamTriggerClause(pCxt->pPlanCxt),
+            pCxt->pPlanCxt->topicQuery, pVirtualTable->pAlignCols != NULL,
+            virtualTableHasExternalRef(pVirtualTable), (int)pruneStreamDataScan);
   if ((pVirtualTable->pAlignCols && !streamLayout) || pCxt->pInheritedPrunedCols) {
     // Dynamic column maps address slots in this same compact, sorted prefix.
     SScanLogicNode* real = (SScanLogicNode*)pRealTableScan;
@@ -7710,17 +7795,33 @@ static int32_t createVirtualSuperTableLogicNode(SLogicPlanContext* pCxt, SSelect
     ((SScanLogicNode*)pRealTableScan)->node.pTargets = NULL;
     // Keep scanAllCols unchanged for the align case: the merge must materialize the
     // source columns into the block (alignAllCols only widens the scan column lists).
+    // For a pruned stream scan it stays as computed too: a column-less calc
+    // (e.g. count(*)) carries only ts, and DynQueryCtrl relies on scanAllCols
+    // to enumerate every vcol ref so each source still contributes its
+    // timestamp rowset. The reader plan itself is already ts-only, so no data
+    // columns are read. Clearing the flag here was measured to drop the source
+    // rows (count(*) windows returned 0 instead of the virtual row count), so
+    // it must stay set.
     pVtableScan->scanAllCols = scanAllCols;
+    pVtableScan->prunedDataScan = pruneStreamDataScan;
     // Enumerate every referenced source to preserve the union of timestamps,
     // while ordinary tag-only queries read just the primary timestamp.
     // Time alignment, streams and topics retain their full column layout.
-    if (alignAllCols || inStreamCalcClause(pCxt->pPlanCxt) || inStreamTriggerClause(pCxt->pPlanCxt) ||
-        pCxt->pPlanCxt->topicQuery) {
+    // Streams still need it because the static vtable merge maps source block
+    // positions to vtable slots positionally (doGetVtableMergedBlockData), and
+    // TIME_ALIGN rows are built in schema order. When streamVtableScanPrune is
+    // enabled the child scan keeps only the referenced columns plus ts and the
+    // executor switches to slotId-based mapping; see the stream vtable scan
+    // pruning design note.
+    if (alignAllCols || pCxt->pPlanCxt->topicQuery ||
+        ((inStreamCalcClause(pCxt->pPlanCxt) || inStreamTriggerClause(pCxt->pPlanCxt)) && !pruneStreamDataScan)) {
       for (int32_t i = 1; i < pVirtualTable->pMeta->tableInfo.numOfColumns; ++i) {
         const SSchemaExt* pExt = pVirtualTable->pMeta->schemaExt != NULL ? pVirtualTable->pMeta->schemaExt + i : NULL;
         PLAN_ERR_JRET(scanAddCol(pRealTableScan, NULL, &pVirtualTable->table, &pVirtualTable->pMeta->schema[i],
                                  pExt, pVirtualTable->pMeta->schema[i].colId, NULL, false));
       }
+    } else if (pruneStreamDataScan) {
+      PLAN_ERR_JRET(pruneStreamVtableRealScanCols(pCxt, pVirtualTable, pVtableScan, pRealTableScan));
     }
     if (alignAllCols) {
       // scanAddCol appends the missing data columns after the referenced ones; restore
@@ -8682,11 +8783,12 @@ static int32_t createVirtualTableLogicNode(SLogicPlanContext* pCxt, SSelectStmt*
                                     &pVtableScan->pScanCols));
   bool pruneAlign = pVirtualTable->pAlignCols && inStreamCalcClause(pCxt->pPlanCxt);
   if (!pruneAlign) filterTimeAlignOutputCols(pVirtualTable, &pVtableScan->pScanCols);
-  PLAN_ERR_JRET(addTemporalJoinPrimaryTsToVirtualScan(
-      pCxt, pSelect, pVirtualTable, pVtableScan));
+  // Match the local scan's column order so its slot IDs address the virtual row.
   PLAN_ERR_JRET(collectTemporalJoinTimeColumns(
       pSelect, pVirtualTable->table.tableAlias, COLLECT_COL_TYPE_COL,
       &pVtableScan->pScanCols));
+  PLAN_ERR_JRET(addTemporalJoinPrimaryTsToVirtualScan(
+      pCxt, pSelect, pVirtualTable, pVtableScan));
   PLAN_ERR_JRET(retainTemporalVirtualCandidates(
       pSelect, pVirtualTable, false, &pVtableScan->pScanCols));
 
@@ -10557,6 +10659,11 @@ _return:
 
 static int32_t createWindowLogicNodeByAnomaly(SLogicPlanContext* pCxt, SAnomalyWindowNode* pAnomaly,
                                               SSelectStmt* pSelect, SLogicNode** pLogicNode) {
+  if (WINDOW_MODE_SCALAR == pSelect->windowMode || pSelect->hasScalarExpr || pSelect->windowScalarMode) {
+    return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PLAN_INVALID_WINDOW_TYPE,
+                                   "ANOMALY_WINDOW does not support window projection mode");
+  }
+
   SWindowLogicNode* pWindow = NULL;
   int32_t           code = nodesMakeNode(QUERY_NODE_LOGIC_PLAN_WINDOW, (SNode**)&pWindow);
   if (NULL == pWindow) {
@@ -11597,6 +11704,160 @@ static bool streamSelectHasWindowFunc(SSelectStmt* pSelect) {
   return hasWindowFunc;
 }
 
+static bool streamExprOnlyUsesWindowConstants(SNode* pNode) {
+  if (NULL == pNode) {
+    return false;
+  }
+
+  switch (nodeType(pNode)) {
+    case QUERY_NODE_VALUE:
+      return true;
+    case QUERY_NODE_COLUMN: {
+      SColumnNode* pCol = (SColumnNode*)pNode;
+      if (pCol->colType == COLUMN_TYPE_WINDOW_START || pCol->colType == COLUMN_TYPE_WINDOW_END) {
+        return pCol->colId == PRIMARYKEY_TIMESTAMP_COL_ID;
+      }
+      return pCol->colType == COLUMN_TYPE_WINDOW_DURATION;
+    }
+    case QUERY_NODE_FUNCTION: {
+      SFunctionNode* pFunc = (SFunctionNode*)pNode;
+      if (NULL != pFunc->pOver || fmIsAggFunc(pFunc->funcId)) {
+        return false;
+      }
+      if (pFunc->funcType == FUNCTION_TYPE_TWSTART || pFunc->funcType == FUNCTION_TYPE_TWEND ||
+          pFunc->funcType == FUNCTION_TYPE_TWDURATION) {
+        return streamWindowPlaceholderIsCurrent(pFunc);
+      }
+      if (pFunc->funcType != FUNCTION_TYPE_CAST || NULL == pFunc->pParameterList) {
+        return false;
+      }
+      SNode* pParam = NULL;
+      FOREACH(pParam, pFunc->pParameterList) {
+        if (!streamExprOnlyUsesWindowConstants(pParam)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    case QUERY_NODE_OPERATOR: {
+      SOperatorNode* pOp = (SOperatorNode*)pNode;
+      switch (pOp->opType) {
+        case OP_TYPE_ADD:
+        case OP_TYPE_SUB:
+        case OP_TYPE_MULTI:
+        case OP_TYPE_DIV:
+        case OP_TYPE_REM:
+        case OP_TYPE_MINUS:
+          break;
+        default:
+          return false;
+      }
+      return streamExprOnlyUsesWindowConstants(pOp->pLeft) &&
+             (NULL == pOp->pRight || streamExprOnlyUsesWindowConstants(pOp->pRight));
+    }
+    default:
+      return false;
+  }
+}
+
+static bool streamLastPartialStateFits(const SFunctionNode* pFunc, const SColumnNode* pValueCol) {
+  SDataType stateType = pValueCol->node.resType;
+  getLastCacheDataType(&stateType, pFunc->hasPk ? pFunc->pkBytes : 0);
+  // firstLastPartialFinalize() stores the serialized state payload length in
+  // VarDataLenT (uint16_t). getLastCacheDataType() adds the result cell's own
+  // VARCHAR header, so only the payload bytes count toward UINT16_MAX.
+  const int64_t maxStateCellBytes = (int64_t)UINT16_MAX + (int64_t)VARSTR_HEADER_SIZE;
+  return stateType.bytes >= (int32_t)VARSTR_HEADER_SIZE && (int64_t)stateType.bytes <= maxStateCellBytes;
+}
+
+static bool streamProjectionIsPureLast(SNode* pNode, int32_t* pLastCount) {
+  if (NULL == pNode) {
+    return false;
+  }
+  if (nodeType(pNode) == QUERY_NODE_FUNCTION) {
+    SFunctionNode* pFunc = (SFunctionNode*)pNode;
+    if (pFunc->funcType == FUNCTION_TYPE_LAST) {
+      if (NULL != pFunc->pOver || pFunc->isDistinct || LIST_LENGTH(pFunc->pParameterList) != 2) {
+        return false;
+      }
+      SNode* pValue = nodesListGetNode(pFunc->pParameterList, 0);
+      SNode* pTs = nodesListGetNode(pFunc->pParameterList, 1);
+      if (NULL == pValue || nodeType(pValue) != QUERY_NODE_COLUMN || NULL == pTs ||
+          nodeType(pTs) != QUERY_NODE_COLUMN) {
+        return false;
+      }
+
+      SColumnNode* pValueCol = (SColumnNode*)pValue;
+      SColumnNode* pTsCol = (SColumnNode*)pTs;
+      if (pValueCol->colType != COLUMN_TYPE_COLUMN || pValueCol->isPrimTs ||
+          pValueCol->colId == PRIMARYKEY_TIMESTAMP_COL_ID || pValueCol->tableHasPk || pValueCol->isPk ||
+          pTsCol->colType != COLUMN_TYPE_COLUMN || !pTsCol->isPrimTs || pTsCol->tableHasPk || pTsCol->isPk) {
+        return false;
+      }
+      // A virtual child can override the stable-level reference with a wider
+      // source column. The declared virtual width therefore does not bound a
+      // per-source partial LAST state; keep varlen projections on the
+      // ExternalWindow path where sorting precedes the final value selection.
+      if (IS_VAR_DATA_TYPE(pValueCol->node.resType.type) ||
+          !streamLastPartialStateFits(pFunc, pValueCol)) {
+        return false;
+      }
+      (*pLastCount)++;
+      return true;
+    }
+  }
+  return streamExprOnlyUsesWindowConstants(pNode);
+}
+
+// A direct pure-LAST aggregate over a virtual supertable can use the existing
+// VTB_AGG pushdown, which aggregates LAST on each source vnode before merging.
+// Keeping the external-window shape instead materializes every source row,
+// merges it into wide virtual rows, sorts, and only then evaluates LAST.
+static bool streamSelectCanUseVtbAggLast(const SSelectStmt* pSelect, const SPlanStreamContext* pStreamCxt) {
+  if (NULL == pSelect || NULL == pStreamCxt || !pSelect->hasAggFuncs || NULL == pSelect->pFromTable ||
+      nodeType(pSelect->pFromTable) != QUERY_NODE_VIRTUAL_TABLE) {
+    return false;
+  }
+  // Fixed interval/period snapshots can execute independently per window.
+  // Nested, event and state triggers still rely on the external-window lineage.
+  if (pStreamCxt->isNestedWindow ||
+      (pStreamCxt->triggerWinType != QUERY_NODE_INTERVAL_WINDOW &&
+       pStreamCxt->triggerWinType != QUERY_NODE_PERIOD_WINDOW)) {
+    return false;
+  }
+  // Low-latency notify calls that also write a table can clear the shared
+  // output block before notification serialization. Keep the external-window
+  // path, which prepares notification content before writing.
+  if (pStreamCxt->hasNotify && pStreamCxt->hasOutputTable) {
+    return false;
+  }
+
+  const SVirtualTableNode* pTable = (const SVirtualTableNode*)pSelect->pFromTable;
+  if (NULL == pTable->pMeta || !pTable->pMeta->virtualStb || pTable->pMeta->tableType != TSDB_SUPER_TABLE ||
+      pTable->pMeta->tableInfo.precision != TSDB_TIME_PRECISION_MILLI ||
+      NULL != pTable->pAlignCols || pTable->hasFilterCond || pTable->hasReferenceBinding) {
+    return false;
+  }
+  if (pTable->pExtSourceNames != NULL && taosArrayGetSize(pTable->pExtSourceNames) > 0) {
+    return false;
+  }
+  if (NULL != pSelect->pWhere || NULL != pSelect->pHaving || NULL != pSelect->pGroupByList ||
+      NULL != pSelect->pOrderByList || NULL != pSelect->pWindow || pSelect->isDistinct ||
+      NULL != pSelect->pLimit || NULL != pSelect->pSlimit || NULL != pSelect->pFill ||
+      hasEffectivePartition(pSelect) || !timeRangeSatisfyExternalWindow((STimeRangeNode*)pSelect->pTimeRange)) {
+    return false;
+  }
+
+  int32_t lastCount = 0;
+  SNode*  pProjection = NULL;
+  FOREACH(pProjection, pSelect->pProjectionList) {
+    if (!streamProjectionIsPureLast(pProjection, &lastCount)) {
+      return false;
+    }
+  }
+  return lastCount > 0;
+}
+
 static int32_t streamCurrentSelectSatisfyExternalWindow(SLogicPlanContext* pCxt, SSelectStmt* pSelect,
                                                         bool allowGroupStaticDimensionFilter, bool* pSatisfy) {
   *pSatisfy = false;
@@ -11664,6 +11925,12 @@ static int32_t streamCurrentSelectSatisfyExternalWindow(SLogicPlanContext* pCxt,
         pSelect->pOrderByList) {
       return TSDB_CODE_SUCCESS;
     }
+  }
+
+  if (pCxt->pPlanCxt->pAstRoot == (SNode*)pSelect &&
+      streamSelectCanUseVtbAggLast(pSelect, &pCxt->pPlanCxt->streamCxt)) {
+    planDebug("%s", "stream external window disabled: pure LAST virtual supertable aggregate uses VTB_AGG pushdown");
+    return TSDB_CODE_SUCCESS;
   }
 
   *pSatisfy = true;

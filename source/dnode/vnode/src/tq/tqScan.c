@@ -1899,10 +1899,19 @@ static int32_t tqAddBlockDataToRsp(const SSDataBlock* pBlock, SMqDataRsp* pRsp,
   size_t lenCount = taosArrayGetSize(pRsp->blockDataLen);
   size_t schemaCount = taosArrayGetSize(pRsp->blockSchema);
   size_t extCount = taosArrayGetSize(pExtSchemas);
+  void*   buf = NULL;
 
-  size_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
-  int32_t dataStrLen = sizeof(SRetrieveTableRspForTmq) + dataEncodeBufSize;
-  void*   buf = taosMemoryCalloc(1, dataStrLen);
+  int32_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  if (dataEncodeBufSize < 0) {
+    code = terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_INVALID_PARA;
+    goto END;
+  }
+  if ((int64_t)dataEncodeBufSize + (int64_t)sizeof(SRetrieveTableRspForTmq) > INT32_MAX) {
+    code = TSDB_CODE_OUT_OF_BUFFER;
+    goto END;
+  }
+  int32_t dataStrLen = (int32_t)(sizeof(SRetrieveTableRspForTmq) + dataEncodeBufSize);
+  buf = taosMemoryCalloc(1, dataStrLen);
   TSDB_CHECK_NULL(buf, code, lino, END, terrno);
 
   SRetrieveTableRspForTmq* pRetrieve = (SRetrieveTableRspForTmq*)buf;
