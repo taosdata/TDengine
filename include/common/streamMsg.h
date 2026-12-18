@@ -106,6 +106,7 @@ typedef struct STokenBucket       STokenBucket;
 #define STREAM_OPTION_PRECREATE_OUTPUT_ANALYZED     BIT_FLAG_MASK(10)
 #define STREAM_OPTION_OUTPUT_NEEDS_GROUP_VALUES     BIT_FLAG_MASK(11)
 #define STREAM_OPTION_TSMA                          BIT_FLAG_MASK(12)
+#define STREAM_OPTION_CALC_READ_VGROUPS             BIT_FLAG_MASK(14)
 #define STREAM_TIME_ALIGN_FRAME_MAGIC               UINT32_C(0x4e575441)
 #define STREAM_TIME_ALIGN_FRAME_VERSION             1
 #define STREAM_RESULT_ADMISSION_FRAME_MAGIC         UINT32_C(0x4e575241)
@@ -1244,6 +1245,7 @@ typedef struct {
   char*   streamName;
   int8_t  nodelayCreateSubtable;  // 1 = create sub-tables at stream create time; 0 = create on the fly during trigger
   SStreamTimeConfig timeConfig;
+  SArray* pCalcReadVgIds;
 } SStreamTriggerDeployMsg;
 
 typedef struct SStreamRunnerDeployMsg {

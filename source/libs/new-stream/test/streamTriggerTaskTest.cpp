@@ -26679,6 +26679,44 @@ static int32_t feedStateTrueForExternalRows(RealtimePipelineHarness& harness,
   return code;
 }
 
+TEST_F(StreamNestedRealtimeTest, OrdinaryExternalRealtimeUsesReaderNodeForCalcRoute) {
+  using Harness = RealtimePipelineHarness;
+  Harness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacyParityState, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 0, 1, true, 0, true));
+  harness.task()->task.flags |= STREAM_FLAG_REF_EXT_SOURCE;
+  harness.task()->stateExtend = 0;
+  harness.task()->stateTrueForInfo = {};
+  ASSERT_FALSE(harness.task()->isVirtualTable);
+  ASSERT_TRUE(harness.start());
+
+  SSTriggerExtPullRsp bootstrap = {};
+  bootstrap.pullType = STRIGGER_PULL_LAST_TS_EXT;
+  bootstrap.pLastTsArr = taosArrayInit(1, sizeof(SExtLastTsInfo));
+  ASSERT_NE(nullptr, bootstrap.pLastTsArr);
+  SExtLastTsInfo lastTs = {Harness::kUid, Harness::kGid, 0};
+  ASSERT_NE(nullptr, taosArrayPush(bootstrap.pLastTsArr, &lastTs));
+  const int32_t bootstrapCode = harness.respondExternal(&bootstrap);
+  tDestroySSTriggerExtPullRsp(&bootstrap);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, bootstrapCode);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            feedStateTrueForExternalRows(harness, {{Harness::kGid, Harness::kUid, {100, 200, 300}, {1, 1, 2}, 0}}));
+  const auto* request = harness.capturedCalc();
+  ASSERT_NE(nullptr, request);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, tValidateSTriggerCalcRequest(request));
+  ASSERT_NE(nullptr, request->pGroupReadInfos);
+  EXPECT_EQ(1, tSimpleHashGetSize(request->pGroupReadInfos));
+  const int32_t readerNodeId = Harness::kVgId;
+  auto* const* infos =
+      static_cast<SArray* const*>(tSimpleHashGet(request->pGroupReadInfos, &readerNodeId, sizeof(readerNodeId)));
+  ASSERT_NE(nullptr, infos);
+  ASSERT_EQ(1, taosArrayGetSize(*infos));
+  const auto* info = static_cast<const SSTriggerGroupReadInfo*>(taosArrayGet(*infos, 0));
+  ASSERT_NE(nullptr, info);
+  EXPECT_EQ(Harness::kGid, info->gid);
+}
+
 TEST_F(StreamNestedRealtimeTest, StateTrueForExternalCheckpointReplaysIndependentGroups) {
   auto configure = [](RealtimePipelineHarness& harness) {
     if (!harness.init(RealtimePipelinePlan::LegacyParityState, false, STRIGGER_EVENT_WINDOW_NONE,
@@ -30831,7 +30869,7 @@ TEST_F(StreamTriggerTaskTest, UnsafeRuntimeMappingFallsBackBeforeRequestBuild) {
   EXPECT_EQ(TSDB_CODE_SUCCESS, tValidateSTriggerCalcRequest(&pAttempt->decoded));
 }
 
-TEST_F(StreamTriggerTaskTest, OrdinaryRealtimeBuildsEveryNodeReadRoute) {
+TEST_F(StreamTriggerTaskTest, OrdinaryRealtimeSharedGroupsKeepReadRoutesWithoutWalMeta) {
   RealtimePipelineHarness harness;
   ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacySession, false, STRIGGER_EVENT_WINDOW_CLOSE,
                            STRIGGER_EVENT_WINDOW_NONE, 0, 1, true, 0, true, 2));
@@ -30846,12 +30884,17 @@ TEST_F(StreamTriggerTaskTest, OrdinaryRealtimeBuildsEveryNodeReadRoute) {
 
   const SSTriggerCalcRequest* pRequest = harness.capturedCalc();
   ASSERT_NE(nullptr, pRequest);
+  ASSERT_TRUE(pRequest->isMultiGroupCalc);
+  ASSERT_FALSE(pRequest->stbPartByTbname);
   EXPECT_EQ(TSDB_CODE_SUCCESS, tValidateSTriggerCalcRequest(pRequest));
   ASSERT_NE(nullptr, pRequest->pGroupReadInfos);
+  // A reader can have rows in the calculation window even if it returned no WAL metadata.
   EXPECT_EQ(2, tSimpleHashGetSize(pRequest->pGroupReadInfos));
-  for (int32_t vgId : {7, 8}) {
-    auto* const* ppInfos = static_cast<SArray* const*>(tSimpleHashGet(pRequest->pGroupReadInfos, &vgId, sizeof(vgId)));
-    ASSERT_NE(nullptr, ppInfos) << "missing actual vnode " << vgId;
+  for (const int32_t vgId : {RealtimePipelineHarness::kVgId, RealtimePipelineHarness::kVgId + 1}) {
+    SCOPED_TRACE(vgId);
+    auto* const* ppInfos =
+        static_cast<SArray* const*>(tSimpleHashGet(pRequest->pGroupReadInfos, &vgId, sizeof(vgId)));
+    ASSERT_NE(nullptr, ppInfos);
     ASSERT_NE(nullptr, *ppInfos);
     ASSERT_EQ(2, taosArrayGetSize(*ppInfos));
     std::set<int64_t> gids;
@@ -30865,22 +30908,33 @@ TEST_F(StreamTriggerTaskTest, OrdinaryRealtimeBuildsEveryNodeReadRoute) {
   }
 }
 
-TEST_F(StreamTriggerTaskTest, OrdinaryRealtimeTbnameCarriesExactTableMembership) {
+static void checkOrdinaryRealtimeTbnameRoutes(bool includeFixedReader) {
   gRealtimePipelineClockNs = 100 * NANOSECOND_PER_MSEC;
   RealtimePipelineHarness harness;
   harness.enableNestedTbnameProjection();
   ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacySession, false, STRIGGER_EVENT_WINDOW_CLOSE,
-                           STRIGGER_EVENT_WINDOW_NONE, 0, 3, false, 0, true));
+                           STRIGGER_EVENT_WINDOW_NONE, 0, 3, false, 0, true, 2));
+  const int32_t ownerVgId = RealtimePipelineHarness::kVgId;
+  const int32_t fixedVgId = ownerVgId + 2;
+  harness.task()->pCalcReadVgIds = taosArrayInit(2, sizeof(int32_t));
+  ASSERT_NE(nullptr, harness.task()->pCalcReadVgIds);
+  if (includeFixedReader) {
+    ASSERT_NE(nullptr, taosArrayPush(harness.task()->pCalcReadVgIds, &ownerVgId));
+    ASSERT_NE(nullptr, taosArrayPush(harness.task()->pCalcReadVgIds, &fixedVgId));
+  }
   Stub clockStub;
   clockStub.set(taosClockGetTime, captureRealtimePipelineClock);
   harness.retainCalcAttempts();
   ASSERT_TRUE(harness.start());
   ASSERT_TRUE(harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000));
+  ASSERT_TRUE(harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId + 1, 1000));
 
   constexpr int64_t tableUid1 = 1001;
   constexpr int64_t tableUid2 = 1002;
-  ASSERT_TRUE(harness.feedGroups(
+  ASSERT_TRUE(harness.feedGroupsForReader(
+      RealtimePipelineHarness::kReaderTaskId,
       {{tableUid1, tableUid1, {1000, 2000}, {1, 2}, 2}, {tableUid2, tableUid2, {1000, 2000}, {3, 4}, 2}}));
+  ASSERT_TRUE(harness.feedZeroRowWalForReader(RealtimePipelineHarness::kReaderTaskId + 1));
   SSTriggerRealtimeGroup* pGroup1 = harness.group(tableUid1);
   SSTriggerRealtimeGroup* pGroup2 = harness.group(tableUid2);
   ASSERT_NE(nullptr, pGroup1);
@@ -30906,8 +30960,25 @@ TEST_F(StreamTriggerTaskTest, OrdinaryRealtimeTbnameCarriesExactTableMembership)
     ASSERT_NE(nullptr, pGroupValue);
     EXPECT_EQ(gid, pGroupValue->data.val);
   }
-  const int32_t vgId = RealtimePipelineHarness::kVgId;
-  auto* const*  ppReadInfos = static_cast<SArray* const*>(tSimpleHashGet(request.pGroupReadInfos, &vgId, sizeof(vgId)));
+  ASSERT_NE(nullptr, request.pGroupReadInfos);
+  EXPECT_EQ(includeFixedReader ? 2 : 1, tSimpleHashGetSize(request.pGroupReadInfos));
+  const int32_t unusedVgId = ownerVgId + 1;
+  EXPECT_EQ(nullptr, tSimpleHashGet(request.pGroupReadInfos, &unusedVgId, sizeof(unusedVgId)));
+  if (includeFixedReader) {
+    auto* const* ppFixed = static_cast<SArray* const*>(
+        tSimpleHashGet(request.pGroupReadInfos, &fixedVgId, sizeof(fixedVgId)));
+    ASSERT_NE(nullptr, ppFixed);
+    ASSERT_EQ(2, taosArrayGetSize(*ppFixed));
+    std::set<int64_t> fixedGids;
+    for (int32_t idx = 0; idx < taosArrayGetSize(*ppFixed); ++idx) {
+      const auto* pRead = static_cast<const SSTriggerGroupReadInfo*>(taosArrayGet(*ppFixed, idx));
+      ASSERT_NE(nullptr, pRead);
+      fixedGids.insert(pRead->gid);
+    }
+    EXPECT_EQ((std::set<int64_t>{tableUid1, tableUid2}), fixedGids);
+  }
+  auto* const* ppReadInfos =
+      static_cast<SArray* const*>(tSimpleHashGet(request.pGroupReadInfos, &ownerVgId, sizeof(ownerVgId)));
   ASSERT_NE(nullptr, ppReadInfos);
   ASSERT_NE(nullptr, *ppReadInfos);
   ASSERT_EQ(2, taosArrayGetSize(*ppReadInfos));
@@ -30923,6 +30994,14 @@ TEST_F(StreamTriggerTaskTest, OrdinaryRealtimeTbnameCarriesExactTableMembership)
     readGids.insert(pReadInfo->gid);
   }
   EXPECT_EQ((std::set<int64_t>{tableUid1, tableUid2}), readGids);
+}
+
+TEST_F(StreamTriggerTaskTest, OrdinaryRealtimeTbnameCarriesExactTableMembership) {
+  checkOrdinaryRealtimeTbnameRoutes(false);
+}
+
+TEST_F(StreamTriggerTaskTest, OrdinaryRealtimeTbnameIncludesOnlyFixedCalcReadersAndOwner) {
+  checkOrdinaryRealtimeTbnameRoutes(true);
 }
 
 TEST_F(StreamTriggerTaskTest, OrdinaryRealtimeTbnameRevisitKeepsOneMembershipUntilResponse) {
@@ -56920,4 +56999,3 @@ TEST_F(StreamNestedHistoryVirtualTest, BindingRepublishFailureBudgetReportsRecov
   }
   EXPECT_EQ(STREAM_PULL_TASK_NOT_EXIST_RETRY_LIMIT, attempts);
 }
-

@@ -470,6 +470,8 @@ void mstDestroySStmTaskToDeployExt(void* param) {
       pExt->deploy.msg.trigger.readerList = NULL;
       taosArrayDestroy(pExt->deploy.msg.trigger.runnerList);
       pExt->deploy.msg.trigger.runnerList = NULL;
+      taosArrayDestroy(pExt->deploy.msg.trigger.pCalcReadVgIds);
+      pExt->deploy.msg.trigger.pCalcReadVgIds = NULL;
       tDestroyStreamWindowPlan(&pExt->deploy.msg.trigger.pWindowPlan);
       tDestroyStreamTimeAlignSpec(&pExt->deploy.msg.trigger.pTimeAlign);
       break;

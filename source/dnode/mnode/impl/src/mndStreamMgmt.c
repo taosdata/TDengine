@@ -1494,6 +1494,35 @@ _exit:
   return code;
 }
 
+static int32_t msmCollectCalcReadVgroups(const SArray* pScans, SArray* pVgIds) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  for (int32_t i = 0; i < taosArrayGetSize(pScans); ++i) {
+    const SStreamCalcScan* pScan = taosArrayGet(pScans, i);
+    if (pScan->readFromCache) {
+      continue;
+    }
+
+    SNode* pPlan = NULL;
+    code = nodesStringToNode(pScan->scanPlan, &pPlan);
+    const SPhysiNode* pRoot = pPlan != NULL && nodeType(pPlan) == QUERY_NODE_PHYSICAL_SUBPLAN
+                                 ? ((const SSubplan*)pPlan)->pNode
+                                 : NULL;
+    const bool usesTriggerTables = pRoot != NULL && nodeType(pRoot) == QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN &&
+                                   ((const SScanPhysiNode*)pRoot)->useTriggerTableList;
+    nodesDestroyNode(pPlan);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    if (usesTriggerTables) continue;
+
+    for (int32_t j = 0; j < taosArrayGetSize(pScan->vgList); ++j) {
+      const int32_t* pVgId = taosArrayGet(pScan->vgList, j);
+      if (*pVgId > MNODE_HANDLE && taosArrayPush(pVgIds, pVgId) == NULL) return terrno;
+    }
+  }
+  taosArraySort(pVgIds, compareInt32Val);
+  taosArrayRemoveDuplicate(pVgIds, compareInt32Val, NULL);
+  return code;
+}
+
 int32_t msmBuildTriggerDeployInfo(SMnode* pMnode, SStmStatus* pInfo, SStmTaskDeploy* pDeploy, SStreamObj* pStream) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
@@ -1517,6 +1546,14 @@ int32_t msmBuildTriggerDeployInfo(SMnode* pMnode, SStmStatus* pInfo, SStmTaskDep
   pMsg->pNotifyAddrUrls = pInfo->pCreate->pNotifyAddrUrls;
   pMsg->notifyEventTypes = pStream->pCreate->notifyEventTypes;
   pMsg->addOptions = pStream->pCreate->addOptions;
+  if (pMsg->enableMultiGroupCalc && pMsg->isTriggerTblStb && !pMsg->isTriggerTblVirt &&
+      !STREAM_IS_REF_EXT_SOURCE(pStream->flags)) {
+    pMsg->pCalcReadVgIds = taosArrayInit(0, sizeof(int32_t));
+    TSDB_CHECK_NULL(pMsg->pCalcReadVgIds, code, lino, _exit, terrno);
+    TAOS_CHECK_EXIT(msmCollectCalcReadVgroups(pInfo->pCreate->calcScanPlanList, pMsg->pCalcReadVgIds));
+    mstsDebug("stream:%" PRIx64 " calc reads require %zu additional vgroups", streamId,
+              taosArrayGetSize(pMsg->pCalcReadVgIds));
+  }
   if (pStream->pCreate->tsmaId != 0) {
     BIT_FLAG_SET_MASK(pMsg->addOptions, STREAM_OPTION_TSMA);
   }
