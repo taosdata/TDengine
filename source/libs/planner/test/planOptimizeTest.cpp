@@ -294,6 +294,589 @@ TEST_F(PlanOptimizeTest, lastScanUnsupportedFiltersUseOrdinaryScan) {
   }
 }
 
+static void registerVirtualChildColumnsMeta() {
+  const SSysTableMeta* meta = getSysTableMeta(TSDB_INFORMATION_SCHEMA_DB, TSDB_INS_TABLE_VC_COLS);
+  ASSERT_NE(nullptr, meta);
+  auto& builder = g_mockCatalogService->createTableBuilder(
+      TSDB_INFORMATION_SCHEMA_DB, TSDB_INS_TABLE_VC_COLS, TSDB_SYSTEM_TABLE, meta->colNum);
+  for (int32_t i = 0; i < meta->colNum; ++i) {
+    builder.addColumn(meta->schema[i].name, meta->schema[i].type, meta->schema[i].bytes);
+  }
+  builder.done();
+}
+
+TEST_F(PlanOptimizeTest, vstableLastScanEligibility) {
+  useDb("root", "test");
+  registerVirtualChildColumnsMeta();
+  g_mockCatalogService->createTableBuilder("test", "vst_last_src", TSDB_NORMAL_TABLE, 4)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("c1", TSDB_DATA_TYPE_INT)
+      .addColumn("c2", TSDB_DATA_TYPE_INT)
+      .addColumn("c3", TSDB_DATA_TYPE_INT)
+      .done();
+  g_mockCatalogService->createTableBuilder("test", "vst_last", TSDB_SUPER_TABLE, 4)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .setVirtualSuperTable(true)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("c1", TSDB_DATA_TYPE_INT)
+      .addColumn("c2", TSDB_DATA_TYPE_INT)
+      .addColumn("c3", TSDB_DATA_TYPE_INT)
+      .done();
+
+  struct Case {
+    const char* sql;
+    bool streamCalc;
+    ELastScanType expected;
+  };
+  const Case cases[] = {
+      // Ordinary queries and VTB_AGG-rewritten stream scans keep the baseline
+      // dynamicOp fallback; the rewrite is scoped to stream VST scans.
+      {"SELECT last(c1), last(c2) FROM vst_last", false, LAST_SCAN_NONE},
+      {"SELECT last(c1), last(c2) FROM vst_last WHERE ts <= 1660000000000", false,
+       LAST_SCAN_NONE},
+      {"SELECT last(c1), last(c2) FROM vst_last", true, LAST_SCAN_NONE},
+      {"SELECT last(c1), last(c2) FROM vst_last PARTITION BY tbname", true,
+       LAST_SCAN_LAST_ONLY},
+      {"SELECT last(c1), last(c2) FROM vst_last WHERE c1 > 1", true, LAST_SCAN_NONE},
+  };
+  for (const auto& test : cases) {
+    SCOPED_TRACE(std::string(test.sql) + (test.streamCalc ? " [stream]" : " [query]"));
+    bool checked = false;
+    setLogicPlanCheck([&](const SLogicNode* root, bool optimized) {
+      if (!optimized) return;
+      const SScanLogicNode* vstScan = nullptr;
+      std::function<void(const SLogicNode*)> walk;
+      walk = [&](const SLogicNode* node) {
+        if (nodeType(node) == QUERY_NODE_LOGIC_PLAN_SCAN) {
+          const auto* scan = (const SScanLogicNode*)node;
+          if (scan->virtualStableScan && 0 == strcmp(scan->tableName.tname, "vst_last")) {
+            vstScan = scan;
+          }
+        }
+        SNode* child = nullptr;
+        FOREACH(child, node->pChildren) walk((const SLogicNode*)child);
+      };
+      walk(root);
+      ASSERT_NE(nullptr, vstScan);
+      checked = true;
+      EXPECT_EQ(test.expected, vstScan->lastScanType);
+      if (LAST_SCAN_NONE != test.expected) {
+        EXPECT_EQ(0, vstScan->scanSeq[0]);
+        EXPECT_EQ(1, vstScan->scanSeq[1]);
+        EXPECT_EQ(ORDER_DESC, vstScan->node.outputTsOrder);
+      }
+    });
+    if (test.streamCalc) {
+      runStreamCalc(test.sql);
+    } else {
+      run(test.sql);
+    }
+    EXPECT_TRUE(checked);
+  }
+}
+
+TEST_F(PlanOptimizeTest, vstableLastScanStreamWindowedFallsBack) {
+  useDb("root", "stream_streamdb");
+  registerVirtualChildColumnsMeta();
+  g_mockCatalogService->createTableBuilder("stream_triggerdb", "vst_stream", TSDB_SUPER_TABLE, 4)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .setVirtualSuperTable(true)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("c1", TSDB_DATA_TYPE_INT)
+      .addColumn("c2", TSDB_DATA_TYPE_INT)
+      .addColumn("c3", TSDB_DATA_TYPE_INT)
+      .done();
+
+  bool foundScan = false;
+  runCreateStream(
+      "create stream stream_streamdb.s_vst_last count_window(1, c1) "
+      "from stream_triggerdb.vst_stream partition by tbname "
+      "into stream_outdb.vst_out as select _twstart + 0s as output_timestamp, "
+      "last(c1) = 1 or last(c2) = 1 as run, last(c3) as v3 from %%tbname "
+      "where _c0 >= _twstart - 60s and _c0 <= _twstart",
+      [&](const SQueryPlan&, const SArray* readers) {
+        ASSERT_NE(nullptr, readers);
+        for (int32_t i = 0; i < taosArrayGetSize(readers); ++i) {
+          const auto* reader = static_cast<const SStreamCalcScan*>(taosArrayGet(readers, i));
+          SNode* decoded = nullptr;
+          ASSERT_EQ(0, nodesStringToNode(static_cast<const char*>(reader->scanPlan), &decoded));
+          std::unique_ptr<SNode, decltype(&nodesDestroyNode)> guard(decoded, nodesDestroyNode);
+          if (nodeType(decoded) != QUERY_NODE_PHYSICAL_SUBPLAN) continue;
+          const auto* sub = reinterpret_cast<const SSubplan*>(decoded);
+          std::function<void(const SPhysiNode*)> walk = [&](const SPhysiNode* node) {
+            if (node == nullptr) return;
+            if (nodeType(node) == QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN) {
+              const auto* scan = reinterpret_cast<const STableScanPhysiNode*>(node);
+              if (scan->scan.virtualStableScan &&
+                  0 == strcmp(scan->scan.tableName.tname, "vst_stream")) {
+                foundScan = true;
+                EXPECT_EQ(LAST_SCAN_NONE, scan->lastScanType);
+                EXPECT_EQ(1, scan->scanSeq[0]);
+                EXPECT_EQ(0, scan->scanSeq[1]);
+                EXPECT_EQ(ORDER_ASC, scan->scan.node.outputTsOrder);
+                ASSERT_NE(nullptr, scan->pTimeRange);
+              }
+            }
+            SNode* child = nullptr;
+            FOREACH(child, node->pChildren) walk(reinterpret_cast<const SPhysiNode*>(child));
+          };
+          walk(sub->pNode);
+        }
+      });
+  EXPECT_TRUE(foundScan);
+}
+
+TEST_F(PlanOptimizeTest, vstableLastScanStreamResidualFilterFallsBack) {
+  useDb("root", "stream_streamdb");
+  registerVirtualChildColumnsMeta();
+  g_mockCatalogService->createTableBuilder("stream_triggerdb", "vst_stream_filter", TSDB_SUPER_TABLE, 4)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .setVirtualSuperTable(true)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("c1", TSDB_DATA_TYPE_INT)
+      .addColumn("c2", TSDB_DATA_TYPE_INT)
+      .addColumn("c3", TSDB_DATA_TYPE_INT)
+      .done();
+
+  bool foundScan = false;
+  runCreateStream(
+      "create stream stream_streamdb.s_vst_last_filter count_window(1, c1) "
+      "from stream_triggerdb.vst_stream_filter partition by tbname "
+      "into stream_outdb.vst_out_filter as select _twstart + 0s, last(c1), last(c2) "
+      "from %%tbname where _c0 >= _twstart - 60s and _c0 <= _twstart and c1 > 1",
+      [&](const SQueryPlan&, const SArray* readers) {
+        ASSERT_NE(nullptr, readers);
+        for (int32_t i = 0; i < taosArrayGetSize(readers); ++i) {
+          const auto* reader = static_cast<const SStreamCalcScan*>(taosArrayGet(readers, i));
+          SNode* decoded = nullptr;
+          ASSERT_EQ(0, nodesStringToNode(static_cast<const char*>(reader->scanPlan), &decoded));
+          std::unique_ptr<SNode, decltype(&nodesDestroyNode)> guard(decoded, nodesDestroyNode);
+          if (nodeType(decoded) != QUERY_NODE_PHYSICAL_SUBPLAN) continue;
+          const auto* sub = reinterpret_cast<const SSubplan*>(decoded);
+          std::function<void(const SPhysiNode*)> walk = [&](const SPhysiNode* node) {
+            if (node == nullptr) return;
+            if (nodeType(node) == QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN) {
+              const auto* scan = reinterpret_cast<const STableScanPhysiNode*>(node);
+              if (scan->scan.virtualStableScan &&
+                  0 == strcmp(scan->scan.tableName.tname, "vst_stream_filter")) {
+                foundScan = true;
+                EXPECT_EQ(LAST_SCAN_NONE, scan->lastScanType);
+                EXPECT_EQ(1, scan->scanSeq[0]);
+                EXPECT_EQ(0, scan->scanSeq[1]);
+              }
+            }
+            SNode* child = nullptr;
+            FOREACH(child, node->pChildren) walk(reinterpret_cast<const SPhysiNode*>(child));
+          };
+          walk(sub->pNode);
+        }
+      });
+  EXPECT_TRUE(foundScan);
+}
+
+TEST_F(PlanOptimizeTest, vstableLastScanFallsBackForMixedAndUnsupported) {
+  useDb("root", "test");
+  registerVirtualChildColumnsMeta();
+  g_mockCatalogService->createTableBuilder("test", "vst_mix_src", TSDB_NORMAL_TABLE, 4)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("c1", TSDB_DATA_TYPE_INT)
+      .addColumn("c2", TSDB_DATA_TYPE_INT)
+      .addColumn("c3", TSDB_DATA_TYPE_INT)
+      .done();
+  g_mockCatalogService->createTableBuilder("test", "vst_mix", TSDB_SUPER_TABLE, 4)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .setVirtualSuperTable(true)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("c1", TSDB_DATA_TYPE_INT)
+      .addColumn("c2", TSDB_DATA_TYPE_INT)
+      .addColumn("c3", TSDB_DATA_TYPE_INT)
+      .done();
+
+  const char* sqls[] = {
+      "SELECT last(c1), last_row(c2) FROM vst_mix",
+      "SELECT last(c1), sum(c2) FROM vst_mix",
+      "SELECT last(c1 + 1) FROM vst_mix",
+  };
+  for (const char* sql : sqls) {
+    SCOPED_TRACE(sql);
+    bool checked = false;
+    setLogicPlanCheck([&](const SLogicNode* root, bool optimized) {
+      if (!optimized) return;
+      const SScanLogicNode* vstScan = nullptr;
+      std::function<void(const SLogicNode*)> walk;
+      walk = [&](const SLogicNode* node) {
+        if (nodeType(node) == QUERY_NODE_LOGIC_PLAN_SCAN) {
+          const auto* scan = (const SScanLogicNode*)node;
+          if (scan->virtualStableScan) vstScan = scan;
+        }
+        SNode* child = nullptr;
+        FOREACH(child, node->pChildren) walk((const SLogicNode*)child);
+      };
+      walk(root);
+      ASSERT_NE(nullptr, vstScan);
+      checked = true;
+      EXPECT_EQ(LAST_SCAN_NONE, vstScan->lastScanType);
+    });
+    runStreamCalc(sql);
+    EXPECT_TRUE(checked);
+  }
+}
+
+TEST_F(PlanOptimizeTest, vstableLastScanStreamQueryVariants) {
+  useDb("root", "test");
+  registerVirtualChildColumnsMeta();
+  g_mockCatalogService->createTableBuilder("test", "vst_variants_src", TSDB_NORMAL_TABLE, 4)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("c1", TSDB_DATA_TYPE_INT)
+      .addColumn("c2", TSDB_DATA_TYPE_INT)
+      .addColumn("c3", TSDB_DATA_TYPE_DOUBLE)
+      .done();
+  g_mockCatalogService->createTableBuilder("test", "vst_variants", TSDB_SUPER_TABLE, 4)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .setVirtualSuperTable(true)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("c1", TSDB_DATA_TYPE_INT)
+      .addColumn("c2", TSDB_DATA_TYPE_INT)
+      .addColumn("c3", TSDB_DATA_TYPE_DOUBLE)
+      .done();
+
+  struct Case {
+    const char* sql;
+    ELastScanType expected;
+  };
+  const Case cases[] = {
+      // Simple pure-LAST shapes are owned by the main VTB_AGG rewrite.
+      {"SELECT last(c1), last(c2) FROM vst_variants", LAST_SCAN_NONE},
+      {"SELECT last(c1), last(c2) FROM vst_variants PARTITION BY tbname",
+       LAST_SCAN_LAST_ONLY},
+      // LAST_ROW uses the same stream VST eligibility.
+      {"SELECT last_row(c1), last_row(c2) FROM vst_variants",
+       LAST_SCAN_LAST_ROW_ONLY},
+      // Fallbacks: mixed LAST/LAST_ROW, other aggregates, expression argument,
+      // data-column GROUP BY, residual filter.
+      {"SELECT last(c1), last_row(c2) FROM vst_variants", LAST_SCAN_NONE},
+      {"SELECT last(c1), sum(c2) FROM vst_variants", LAST_SCAN_NONE},
+      {"SELECT last(c1 + 1) FROM vst_variants", LAST_SCAN_NONE},
+      {"SELECT c2, last(c1) FROM vst_variants GROUP BY c2", LAST_SCAN_NONE},
+      {"SELECT last(c1) FROM vst_variants WHERE c1 > 1", LAST_SCAN_NONE},
+  };
+  for (const auto& test : cases) {
+    SCOPED_TRACE(test.sql);
+    bool checked = false;
+    setLogicPlanCheck([&](const SLogicNode* root, bool optimized) {
+      if (!optimized) return;
+      const SScanLogicNode* vstScan = nullptr;
+      std::function<void(const SLogicNode*)> walk;
+      walk = [&](const SLogicNode* node) {
+        if (nodeType(node) == QUERY_NODE_LOGIC_PLAN_SCAN) {
+          const auto* scan = (const SScanLogicNode*)node;
+          if (scan->virtualStableScan &&
+              0 == strcmp(scan->tableName.tname, "vst_variants")) {
+            vstScan = scan;
+          }
+        }
+        SNode* child = nullptr;
+        FOREACH(child, node->pChildren) walk((const SLogicNode*)child);
+      };
+      walk(root);
+      ASSERT_NE(nullptr, vstScan);
+      checked = true;
+      EXPECT_EQ(test.expected, vstScan->lastScanType);
+      if (LAST_SCAN_NONE != test.expected) {
+        EXPECT_EQ(0, vstScan->scanSeq[0]);
+        EXPECT_EQ(1, vstScan->scanSeq[1]);
+        EXPECT_EQ(ORDER_DESC, vstScan->node.outputTsOrder);
+      }
+    });
+    runStreamCalc(test.sql);
+    EXPECT_TRUE(checked);
+  }
+}
+
+TEST_F(PlanOptimizeTest, vstableLastScanStreamCreateVariants) {
+  useDb("root", "stream_streamdb");
+  registerVirtualChildColumnsMeta();
+  g_mockCatalogService->createTableBuilder("stream_triggerdb", "vst_s_variants", TSDB_SUPER_TABLE, 4)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .setVirtualSuperTable(true)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("c1", TSDB_DATA_TYPE_INT)
+      .addColumn("c2", TSDB_DATA_TYPE_INT)
+      .addColumn("c3", TSDB_DATA_TYPE_DOUBLE)
+      .done();
+  g_mockCatalogService->createTableBuilder("stream_triggerdb", "vst_s_align", TSDB_SUPER_TABLE, 4)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .setVirtualSuperTable(true)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("c1", TSDB_DATA_TYPE_INT)
+      .addColumn("c2", TSDB_DATA_TYPE_INT)
+      .addColumn("c3", TSDB_DATA_TYPE_DOUBLE)
+      .done();
+
+  auto checkCreate = [&](const char* createSql, const char* streamName,
+                         const char* vstName, ELastScanType expected,
+                         bool               expectTimeRange, bool expectAsc) {
+    SCOPED_TRACE(createSql);
+    bool foundScan = false;
+    runCreateStream(createSql, [&](const SQueryPlan&, const SArray* readers) {
+      ASSERT_NE(nullptr, readers);
+      for (int32_t i = 0; i < taosArrayGetSize(readers); ++i) {
+        const auto* reader = static_cast<const SStreamCalcScan*>(taosArrayGet(readers, i));
+        SNode* decoded = nullptr;
+        ASSERT_EQ(0, nodesStringToNode(static_cast<const char*>(reader->scanPlan), &decoded));
+        std::unique_ptr<SNode, decltype(&nodesDestroyNode)> guard(decoded, nodesDestroyNode);
+        if (nodeType(decoded) != QUERY_NODE_PHYSICAL_SUBPLAN) continue;
+        const auto* sub = reinterpret_cast<const SSubplan*>(decoded);
+        std::function<void(const SPhysiNode*)> walk = [&](const SPhysiNode* node) {
+          if (node == nullptr) return;
+          if (nodeType(node) == QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN) {
+            const auto* scan = reinterpret_cast<const STableScanPhysiNode*>(node);
+            if (scan->scan.virtualStableScan &&
+                0 == strcmp(scan->scan.tableName.tname, vstName)) {
+              foundScan = true;
+              EXPECT_EQ(expected, scan->lastScanType);
+              if (LAST_SCAN_NONE != expected) {
+                EXPECT_EQ(0, scan->scanSeq[0]);
+                EXPECT_EQ(1, scan->scanSeq[1]);
+                EXPECT_EQ(ORDER_DESC, scan->scan.node.outputTsOrder);
+              } else if (expectAsc) {
+                EXPECT_EQ(1, scan->scanSeq[0]);
+                EXPECT_EQ(0, scan->scanSeq[1]);
+                EXPECT_EQ(ORDER_ASC, scan->scan.node.outputTsOrder);
+              }
+              if (expectTimeRange) {
+                ASSERT_NE(nullptr, scan->pTimeRange);
+              }
+            }
+          }
+          SNode* child = nullptr;
+          FOREACH(child, node->pChildren) walk(reinterpret_cast<const SPhysiNode*>(child));
+        };
+        walk(sub->pNode);
+      }
+    });
+    EXPECT_TRUE(foundScan) << streamName;
+  };
+
+  checkCreate(
+      "create stream stream_streamdb.s_vst_pseudo count_window(1, c1) "
+      "from stream_triggerdb.vst_s_variants partition by tbname "
+      "into stream_outdb.vst_out_pseudo as select _twstart + 0s as output_timestamp, "
+      "_twend + 0s as output_end, _twduration as wdur, "
+      "last(c1) = 1 or last(c2) = 1 as run, last(c3) as v3 from %%tbname "
+      "where _c0 >= _twstart - 60s and _c0 <= _twstart",
+      "s_vst_pseudo", "vst_s_variants", LAST_SCAN_NONE, true, false);
+
+  checkCreate(
+      "create stream stream_streamdb.s_vst_lastrow count_window(1, c1) "
+      "from stream_triggerdb.vst_s_variants partition by tbname "
+      "into stream_outdb.vst_out_lastrow as select _twstart + 0s as output_timestamp, "
+      "last_row(c1), last_row(c2) from %%tbname where _c0 <= _twstart",
+      "s_vst_lastrow", "vst_s_variants", LAST_SCAN_LAST_ROW_ONLY, true, false);
+
+  checkCreate(
+      "create stream stream_streamdb.s_vst_case count_window(1, c1) "
+      "from stream_triggerdb.vst_s_variants partition by tbname "
+      "into stream_outdb.vst_out_case as select _twstart + 0s as output_timestamp, "
+      "last(case when _c0 < _twstart then c1 end) as v from %%tbname "
+      "where _c0 <= _twstart",
+      "s_vst_case", "vst_s_variants", LAST_SCAN_NONE, false, false);
+
+  checkCreate(
+      "create stream stream_streamdb.s_vst_multiwin interval(10s) "
+      "from stream_triggerdb.vst_s_variants partition by tbname "
+      "into stream_outdb.vst_out_multiwin as select _twstart + 0s as output_timestamp, "
+      "last_row(c1) from %%tbname where _c0 >= _twstart and _c0 < _twend",
+      "s_vst_multiwin", "vst_s_variants", LAST_SCAN_NONE, true, false);
+  // TIME_ALIGN lives on the pass-through VirtualScan, not the inner source scan.
+  checkCreate(
+      "create stream stream_streamdb.s_vst_align_last count_window(1, c1) "
+      "from stream_triggerdb.vst_s_align partition by tbname "
+      "into stream_outdb.vst_out_align_last as select _twstart + 0s as output_timestamp, "
+      "last(c1_p), last(c2_p) from table(time_align(table %%tbname, false, "
+      "'c1:PREV:_p;c2:PREV:_p')) where _c0 <= _twstart",
+      "s_vst_align_last", "vst_s_align", LAST_SCAN_NONE, false, true);
+  checkCreate(
+      "create stream stream_streamdb.s_vst_align_last_row count_window(1, c1) "
+      "from stream_triggerdb.vst_s_align partition by tbname "
+      "into stream_outdb.vst_out_align_lr as select _twstart + 0s as output_timestamp, "
+      "last_row(c1_p), last_row(c2_p) from table(time_align(table %%tbname, false, "
+      "'c1:PREV:_p;c2:PREV:_p')) where _c0 <= _twstart",
+      "s_vst_align_last_row", "vst_s_align", LAST_SCAN_NONE, false, true);
+}
+
+TEST_F(PlanOptimizeTest, vstableLastScanWindowFallsBack) {
+  useDb("root", "test");
+  registerVirtualChildColumnsMeta();
+  g_mockCatalogService->createTableBuilder("test", "vst_window_src", TSDB_NORMAL_TABLE, 4)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("c1", TSDB_DATA_TYPE_INT)
+      .addColumn("c2", TSDB_DATA_TYPE_INT)
+      .addColumn("c3", TSDB_DATA_TYPE_DOUBLE)
+      .done();
+  g_mockCatalogService->createTableBuilder("test", "vst_window", TSDB_SUPER_TABLE, 4)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .setVirtualSuperTable(true)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("c1", TSDB_DATA_TYPE_INT)
+      .addColumn("c2", TSDB_DATA_TYPE_INT)
+      .addColumn("c3", TSDB_DATA_TYPE_DOUBLE)
+      .done();
+
+  bool checked = false;
+  setLogicPlanCheck([&](const SLogicNode* root, bool optimized) {
+    if (!optimized) return;
+    const SScanLogicNode* vstScan = nullptr;
+    std::function<void(const SLogicNode*)> walk;
+    walk = [&](const SLogicNode* node) {
+      if (nodeType(node) == QUERY_NODE_LOGIC_PLAN_SCAN) {
+        const auto* scan = (const SScanLogicNode*)node;
+        if (scan->virtualStableScan &&
+            0 == strcmp(scan->tableName.tname, "vst_window")) {
+          vstScan = scan;
+        }
+      }
+      SNode* child = nullptr;
+      FOREACH(child, node->pChildren) walk((const SLogicNode*)child);
+    };
+    walk(root);
+    ASSERT_NE(nullptr, vstScan);
+    checked = true;
+    EXPECT_EQ(LAST_SCAN_NONE, vstScan->lastScanType);
+  });
+  run("SELECT last(c1) FROM vst_window INTERVAL(10s)");
+  EXPECT_TRUE(checked);
+}
+
+TEST_F(PlanOptimizeTest, vstableLastScanStreamRejectsWindowAndSelectValue) {
+  useDb("root", "test");
+  registerVirtualChildColumnsMeta();
+  g_mockCatalogService->createTableBuilder("test", "vst_safety_src", TSDB_NORMAL_TABLE, 4)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("c1", TSDB_DATA_TYPE_INT)
+      .addColumn("c2", TSDB_DATA_TYPE_INT)
+      .addColumn("c3", TSDB_DATA_TYPE_DOUBLE)
+      .done();
+  g_mockCatalogService->createTableBuilder("test", "vst_safety", TSDB_SUPER_TABLE, 4)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .setVirtualSuperTable(true)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("c1", TSDB_DATA_TYPE_INT)
+      .addColumn("c2", TSDB_DATA_TYPE_INT)
+      .addColumn("c3", TSDB_DATA_TYPE_DOUBLE)
+      .done();
+
+  const char* sqls[] = {
+      "SELECT last(c1), c2 FROM vst_safety",
+      "SELECT last(c1) FROM vst_safety INTERVAL(10s)",
+      "SELECT _wstart, last(c1) FROM vst_safety INTERVAL(10s)",
+      "SELECT _wstart AS ws, LAST(c1) AS v FROM vst_safety PARTITION BY tbname INTERVAL(10s)",
+      "SELECT /*+ SORT_FOR_GROUP() */ LAST_ROW(ts) AS ws, LAST_ROW(c1) AS v FROM vst_safety PARTITION BY c1",
+      "SELECT ts AS ws, LAST(c1) OVER (ORDER BY ts ROWS BETWEEN CURRENT ROW AND CURRENT ROW) AS v "
+      "FROM vst_safety PARTITION BY tbname",
+  };
+  for (const char* sql : sqls) {
+    SCOPED_TRACE(sql);
+    bool checked = false;
+    setLogicPlanCheck([&](const SLogicNode* root, bool optimized) {
+      if (!optimized) return;
+      const SScanLogicNode* vstScan = nullptr;
+      std::function<void(const SLogicNode*)> walk;
+      walk = [&](const SLogicNode* node) {
+        if (nodeType(node) == QUERY_NODE_LOGIC_PLAN_SCAN) {
+          const auto* scan = (const SScanLogicNode*)node;
+          if (scan->virtualStableScan &&
+              0 == strcmp(scan->tableName.tname, "vst_safety")) {
+            vstScan = scan;
+          }
+        }
+        SNode* child = nullptr;
+        FOREACH(child, node->pChildren) walk((const SLogicNode*)child);
+      };
+      walk(root);
+      ASSERT_NE(nullptr, vstScan);
+      checked = true;
+      EXPECT_EQ(LAST_SCAN_NONE, vstScan->lastScanType);
+      EXPECT_EQ(1, vstScan->scanSeq[0]);
+      EXPECT_EQ(0, vstScan->scanSeq[1]);
+      EXPECT_EQ(ORDER_ASC, vstScan->node.outputTsOrder);
+    });
+    runStreamCalc(sql);
+    EXPECT_TRUE(checked);
+  }
+}
+
+TEST_F(PlanOptimizeTest, vstableLastScanStreamRejectsGroupingAbovePartitionAndVolatileKeys) {
+  useDb("root", "test");
+  registerVirtualChildColumnsMeta();
+  g_mockCatalogService->createTableBuilder("test", "vst_group_src", TSDB_NORMAL_TABLE, 2)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("c1", TSDB_DATA_TYPE_INT)
+      .done();
+  g_mockCatalogService->createTableBuilder("test", "vst_group", TSDB_SUPER_TABLE, 2, 1)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .setVirtualSuperTable(true)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("c1", TSDB_DATA_TYPE_INT)
+      .addTag("t", TSDB_DATA_TYPE_INT)
+      .done();
+
+  const char* sqls[] = {
+      "SELECT LAST(ts) AS ws, LAST(c1) AS v FROM vst_group PARTITION BY tbname GROUP BY c1",
+      "SELECT LAST_ROW(ts) AS ws, LAST_ROW(c1) AS v FROM vst_group GROUP BY t + RAND(1)",
+      "SELECT LAST(ts) AS ws, LAST(c1) AS v FROM vst_group PARTITION BY t + RAND(1)",
+  };
+  for (const char* sql : sqls) {
+    SCOPED_TRACE(sql);
+    bool checked = false;
+    setLogicPlanCheck([&](const SLogicNode* root, bool optimized) {
+      if (!optimized) return;
+      const SScanLogicNode* vstScan = nullptr;
+      std::function<void(const SLogicNode*)> walk;
+      walk = [&](const SLogicNode* node) {
+        if (nodeType(node) == QUERY_NODE_LOGIC_PLAN_SCAN) {
+          const auto* scan = (const SScanLogicNode*)node;
+          if (scan->virtualStableScan && 0 == strcmp(scan->tableName.tname, "vst_group")) {
+            vstScan = scan;
+          }
+        }
+        SNode* child = nullptr;
+        FOREACH(child, node->pChildren) walk((const SLogicNode*)child);
+      };
+      walk(root);
+      ASSERT_NE(nullptr, vstScan);
+      checked = true;
+      EXPECT_EQ(LAST_SCAN_NONE, vstScan->lastScanType);
+      EXPECT_EQ(1, vstScan->scanSeq[0]);
+      EXPECT_EQ(0, vstScan->scanSeq[1]);
+    });
+    runStreamCalc(sql);
+    EXPECT_TRUE(checked);
+  }
+}
+
 TEST_F(PlanOptimizeTest, scanPath) {
   useDb("root", "test");
 
