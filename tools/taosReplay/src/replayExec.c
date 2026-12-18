@@ -126,11 +126,9 @@ static void replayReportExcludedSql(const SReplayShared *sh, const SReplayEvent 
 static const char *replayFindPassword(const SReplayOpts *opts, const char *user, uint32_t userLen) {
   int32_t i;
   for (i = 0; i < opts->credCount; ++i) {
-    const char *eq = strchr(opts->creds[i], '=');
-    if (eq == NULL) continue;
-    size_t nameLen = (size_t)(eq - opts->creds[i]);
-    if (user != NULL && nameLen == (size_t)userLen && strncmp(opts->creds[i], user, nameLen) == 0) {
-      return eq + 1;
+    if (user != NULL && opts->users[i] != NULL && strlen(opts->users[i]) == (size_t)userLen &&
+        strncmp(opts->users[i], user, (size_t)userLen) == 0) {
+      return opts->passwords[i];
     }
   }
   return NULL;
@@ -144,7 +142,7 @@ static const char *replayFindPassword(const SReplayOpts *opts, const char *user,
  * Returns 0 on success. atoi returned 0 for a malformed or empty suffix ("host:"), and
  * port 0 was then handed to taos_connect as if it had been resolved -- surfacing as an
  * opaque connection failure with nothing pointing at the mapping that caused it. The
- * --target-host branch already guards against a zero port; these paths did not.
+ * -h/--host branch already guards against a zero port; these paths did not.
  */
 static int32_t replayParsePort(const char *s, uint16_t *port) {
   int32_t v = 0;
@@ -172,7 +170,7 @@ static int32_t replayResolveEndpoint(const SReplayOpts *opts, const char *recEp,
 
   if (opts->targetHost != NULL) {
     if (strlen(opts->targetHost) >= hostLen) {
-      (void)fprintf(stderr, "--target-host is too long (max %zu)\n", hostLen - 1);
+      (void)fprintf(stderr, "-h/--host is too long (max %zu)\n", hostLen - 1);
       return -1;
     }
     tstrncpy(host, opts->targetHost, hostLen);
@@ -183,7 +181,7 @@ static int32_t replayResolveEndpoint(const SReplayOpts *opts, const char *recEp,
   /*
    * A recorded endpoint too long for the buffer is an ERROR, not an empty string.
    *
-   * Skipping the copy used to leave `recorded` empty, and with no --target-host and no
+   * Skipping the copy used to leave `recorded` empty, and with no -h/--host and no
    * --endpoint-map that fell straight into the recorded[0] == 0 branch below and
    * connected to localhost:6030 -- silently replaying against a different cluster than
    * the one named in the recording. That is precisely the misdirection DS 6.20 exists to
@@ -2436,8 +2434,9 @@ int32_t replayExecute(const SReplayOpts *opts, SReplaySession *session) {
     }
     if (e->user == NULL || e->userLen == 0) continue;
     if (replayFindPassword(opts, e->user, e->userLen) == NULL) {
-      (void)fprintf(stderr, "no --user-password given for recorded user '%.*s'\n", (int32_t)e->userLen,
-                    e->user);
+      (void)fprintf(stderr,
+                    "no credential given for recorded user '%.*s' (use -u/--user and -p/--password)\n",
+                    (int32_t)e->userLen, e->user);
       exitCode = REPLAY_EXIT_CONN;
       goto _done;
     }
@@ -2510,11 +2509,12 @@ int32_t replayExecute(const SReplayOpts *opts, SReplaySession *session) {
    * recorded kill/stop behind the operation it was meant to cancel. Reject that
    * dependency shape before any target connection is opened or mutated.
    *
-   * --allow-async-overlap accepts the shape instead, replaying the calls in recorded
-   * begin order. The overlap itself is still not reproduced (the async APIs are
-   * reissued synchronously), so the flag trades exact concurrency for the ability to
-   * replay read-mostly workloads -- IDMP's taosAdapter, for one, issues another call
-   * on the same thread long before its asynchronous STMT2 exec completes. */
+   * Replaying such calls in recorded begin order is the default: the overlap itself
+   * is not reproduced (the async APIs are reissued synchronously), which lets
+   * read-mostly workloads replay -- IDMP's taosAdapter, for one, issues another call
+   * on the same thread long before its asynchronous STMT2 exec completes.
+   * --allow-sync-overlap clears the default and restores the strict behaviour that
+   * refuses the session instead. */
   int32_t overlapCount = 0;
   for (i = 0; i < laneCount; ++i) {
     int32_t eventPos;
@@ -2531,8 +2531,8 @@ int32_t replayExecute(const SReplayOpts *opts, SReplaySession *session) {
         (void)fprintf(stderr,
                       "replay: asynchronous call api=%u callId=%" PRIu64
                       " overlaps a later call on recorded thread %" PRIu64
-                      "; this dependency shape is not yet replayable safely\n"
-                      "        rerun with --allow-async-overlap to replay these calls in"
+                      "; this dependency shape is not replayable in --allow-sync-overlap mode\n"
+                      "        rerun without --allow-sync-overlap to replay these calls in"
                       " recorded order (the overlap itself is not reproduced)\n",
                       event->apiType, event->callId, lanes[i].originTid);
         exitCode = REPLAY_EXIT_INPUT;
@@ -2542,7 +2542,7 @@ int32_t replayExecute(const SReplayOpts *opts, SReplaySession *session) {
   }
   if (overlapCount > 0) {
     (void)fprintf(stderr,
-                  "replay: --allow-async-overlap: %d asynchronous call(s) completed after a"
+                  "replay: async overlap: %d asynchronous call(s) completed after a"
                   " later call on the same thread; replaying them in recorded begin order"
                   " (overlap not reproduced)\n",
                   overlapCount);
@@ -2696,17 +2696,15 @@ _done:
     TdFilePtr rf = NULL;
     int32_t pathN = snprintf(path, sizeof(path), "%s%sreplay-report.json", opts->reportDir, TD_DIRSEP);
     if (pathN < 0 || (size_t)pathN >= sizeof(path)) {
-      (void)fprintf(stderr, "--report-dir is too long (maximum report path is %zu bytes)\n",
+      (void)fprintf(stderr, "WARNING: --report-dir is too long; report not written (maximum path is %zu bytes)\n",
                     sizeof(path) - 1);
-      exitCode = REPLAY_EXIT_PARTIAL;
     } else {
       rf = taosOpenFile(path, TD_FILE_CREATE | TD_FILE_WRITE | TD_FILE_TRUNC | TD_FILE_PRIVATE);
     }
     if (rf == NULL) {
       if (pathN >= 0 && (size_t)pathN < sizeof(path)) {
-        (void)fprintf(stderr, "cannot write report to %s\n", path);
+        (void)fprintf(stderr, "WARNING: cannot write report to %s\n", path);
       }
-      exitCode = REPLAY_EXIT_PARTIAL;
     } else {
       char    buf[2048];
       char    unfinishedCalls[32] = "null";
@@ -2768,8 +2766,7 @@ _done:
       if (reportWritten) {
         (void)printf("report written        : %s\n", path);
       } else {
-        (void)fprintf(stderr, "replay report was not written to %s\n", path);
-        if (exitCode == REPLAY_EXIT_OK) exitCode = REPLAY_EXIT_PARTIAL;
+        (void)fprintf(stderr, "WARNING: replay report was not written to %s\n", path);
       }
     }
   }

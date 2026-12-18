@@ -421,8 +421,10 @@ int64_t replayRoundCycleUs(int64_t spanUs) {
   return (spanUs > 0 ? spanUs : 0) + REPLAY_ROUND_GAP_US;
 }
 
-int64_t replayRoundShiftUs(int64_t startTimeUs, int64_t dataMinUs, int64_t spanUs, int32_t round) {
-  return startTimeUs - dataMinUs + (int64_t)round * replayRoundCycleUs(spanUs);
+int64_t replayRoundShiftUs(int64_t startTimeUs, int64_t anchorUs, int64_t spanUs, int32_t round) {
+  /* anchorUs is the recorded instant that maps onto startTimeUs: usually the wall
+   * clock at the timeline origin, so every write keeps (data_ts - write_wall_ts). */
+  return startTimeUs - anchorUs + (int64_t)round * replayRoundCycleUs(spanUs);
 }
 
 int64_t replayWallClockWaitUs(int64_t startTimeUs, int64_t cycleUs, int32_t round, int64_t nowUs) {
