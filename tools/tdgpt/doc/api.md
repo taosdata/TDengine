@@ -849,7 +849,7 @@ lists only locally validated resources. `data.release` identifies the requested 
 Each resource's `version` describes the local installation and missing metadata may be null.
 If the local inventory also fails, the original check error is returned. Queries with an
 explicit `release` or `resource_base_url` report catalog errors directly.
-See the [TSFM upgrade and compatibility guide (Chinese)](packaging/TDGPT-TSFM-UPGRADE-CN.md).
+See the [TSFM upgrade and compatibility guide (Chinese)](../packaging/TDGPT-TSFM-UPGRADE-CN.md).
 
 ### Download
 

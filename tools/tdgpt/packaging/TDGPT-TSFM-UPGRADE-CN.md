@@ -213,4 +213,4 @@ python -m pytest -q -rs tests/foundation_model_test.py tests/foundation_model_ru
 - HTTP 路由、默认资源版与列表回退见 [app.py](../lib/app.py)、[response_event.py](../lib/tsfm/mgmt/response_event.py)、[foundation_model.py](../lib/tsfm/mgmt/foundation_model.py)。
 - CLI 参数、清单加载、版本校验和升级状态见 [taosanodectl.py](../script/taosanodectl.py)、[resource_manager.py](../script/resource_manager.py)、[resource_manifest.py](../script/resource_manifest.py)、[runtime_upgrade.py](../script/runtime_upgrade.py)。
 - 打包选版见 [Linux](../script/release.sh)、[Windows](win_release.py)。模型服务与推理见 [taosanode_service.py](../script/taosanode_service.py) 和 [TSFM 预测调用](../lib/taosanalytics/algo/tsfm.py)。
-- 相关操作参见 [HTTP 接口](../api.md)、[离线导入与模型验收](TDGPT-LITE-VALIDATION-CN.md)。
+- 相关操作参见 [HTTP 接口](../doc/api.md)、[离线导入与模型验收](TDGPT-LITE-VALIDATION-CN.md)。
