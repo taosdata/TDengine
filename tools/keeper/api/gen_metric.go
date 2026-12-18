@@ -60,6 +60,7 @@ type GeneralMetric struct {
 	client   *http.Client
 	conn     *db.Connector
 	username string
+	token    string
 	password string
 	host     string
 	port     int
@@ -120,7 +121,7 @@ type SlowSqlDetailInfo struct {
 }
 
 func (gm *GeneralMetric) Init(c gin.IRouter) error {
-	conn, err := db.NewConnectorWithDbWithRetryForever(gm.username, gm.password, gm.host, gm.port, gm.database, gm.usessl)
+	conn, err := db.NewConnectorWithDbAndTokenWithRetryForever(gm.username, gm.password, gm.token, gm.host, gm.port, gm.database, gm.usessl)
 	if err != nil {
 		gmLogger.Errorf("init db connect error, msg:%s", err)
 		return err
@@ -174,6 +175,7 @@ func NewGeneralMetric(conf *config.Config) *GeneralMetric {
 	imp := &GeneralMetric{
 		client:   client,
 		username: conf.TDengine.Username,
+		token:    conf.TDengine.Token,
 		password: conf.TDengine.Password,
 		host:     conf.TDengine.Host,
 		port:     conf.TDengine.Port,
@@ -302,12 +304,13 @@ func (gm *GeneralMetric) lineWriteBody(buf *bytes.Buffer, qid uint64) error {
 		Header:     header,
 		Host:       gm.url.Host,
 	}
-	req.SetBasicAuth(gm.username, gm.password)
+	db.SetRequestAuth(req, gm.username, gm.password, gm.token)
 
 	req.Body = io.NopCloser(buf)
 
 	startTime := time.Now()
 	resp, err := gm.client.Do(req)
+	err = db.RedactBearerToken(err, gm.token)
 
 	endTime := time.Now()
 	latency := endTime.Sub(startTime)
@@ -330,7 +333,7 @@ func (gm *GeneralMetric) lineWriteBody(buf *bytes.Buffer, qid uint64) error {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusNoContent {
 		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("unexpected status code %d:body:%s", resp.StatusCode, string(body))
+		return db.RedactBearerToken(fmt.Errorf("unexpected status code %d:body:%s", resp.StatusCode, string(body)), gm.token)
 	}
 	return nil
 }

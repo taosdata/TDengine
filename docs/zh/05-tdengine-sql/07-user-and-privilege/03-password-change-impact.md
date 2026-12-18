@@ -13,7 +13,7 @@ description: 修改数据库用户密码后需要同步更新的组件、任务�
 | 位置 | 改密后的现象 | 处理方式 |
 |------|--------------|----------|
 | Explorer 及其他客户端会话 | 使用旧密码的会话被断开，查询返回认证失败 | 重新登录；其他客户端更新密码后重连 |
-| taosKeeper | 无法写入监控数据，`log.*` 表停止更新，Explorer 监控页所有组件显示离线/无数据 | 更新 `taoskeeper.toml [tdengine]` 的账号密码并重启 |
+| taosKeeper | 使用密码时，`log.*` 表停止更新，Explorer 监控页显示离线或无数据。使用有效 token 时继续写入 | 密码模式下更新 taosKeeper 实际使用的密码并重启 |
 | XNode（`xnoded` 守护进程） | 使用旧凭证连接 `taosd` 失败，`SHOW XNODES` 显示 offline，相关任务无法运行 | 使用 `ALTER XNODE SET` 更新守护进程凭证 |
 | 已创建的 XNode 任务 | 数据接入/输出、备份/恢复、双活复制等任务的连接串中保存了旧密码，任务失败 | 核对并显式更新已保存的源、目标凭证；双活保留原任务及同步参数 |
 | 外部系统 | Grafana/TDinsight、Telegraf、应用、连接器、BI 工具、脚本等无法连接 | 更新各自的连接串/密钥配置 |
@@ -31,7 +31,9 @@ description: 修改数据库用户密码后需要同步更新的组件、任务�
 
 ### 2. 更新 taosKeeper
 
-编辑 taosKeeper 配置文件（默认 `/etc/taos/taoskeeper.toml`）：
+taosKeeper 使用有效 token 连接时，只要 token 所属用户仍可用且具备所需权限，改密后仍可继续读写。轮换 token 时，先配置新 token 并重启 taosKeeper，验证监控数据持续写入后，再吊销旧 token。
+
+使用密码的 taosKeeper 需要更新实际生效的密码配置。配置文件默认位于 `/etc/taos/taoskeeper.toml`，示例如下。
 
 ```toml
 [tdengine]
@@ -41,9 +43,9 @@ username = "root"
 password = "<新密码>"
 ```
 
-然后重启 taosKeeper 服务（例如 `systemctl restart taoskeeper`，容器部署请重启对应容器）。如果使用命令行参数启动，请同步更新 `--tdengine.username` / `--tdengine.password`。
+如果密码来自 `TAOS_KEEPER_TDENGINE_PASSWORD` 或 `--tdengine.password`，请同步更新对应的配置来源。然后重启 taosKeeper 服务，例如执行 `systemctl restart taoskeeper`。容器部署需要重启对应容器。
 
-企业版的审计功能也使用 `[tdengine]` 中的这组凭证，无需单独配置。
+未携带请求 token 时，经 taosKeeper 上报的审计数据使用同一组全局凭证。需要时，可以为审计目标数据库单独在请求中携带 token。
 
 ### 3. 更新 XNode 凭证
 

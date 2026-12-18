@@ -18,6 +18,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -29,6 +30,8 @@ import (
 )
 
 var commonLogger = log.GetLogger("CMN")
+
+var errNoConnection = errors.New("no connection")
 
 func CreateDatabase(username string, password string, host string, port int, usessl bool, dbname string, databaseOptions map[string]interface{}) {
 	qid := util.GetQidOwn(config.Conf.InstanceID)

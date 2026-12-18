@@ -45,6 +45,7 @@ const (
 
 type Adapter struct {
 	username  string
+	token     string
 	password  string
 	host      string
 	port      int
@@ -59,6 +60,7 @@ type Adapter struct {
 func NewAdapter(c *config.Config, gm *GeneralMetric) *Adapter {
 	return &Adapter{
 		username:  c.TDengine.Username,
+		token:     c.TDengine.Token,
 		password:  c.TDengine.Password,
 		host:      c.TDengine.Host,
 		port:      c.TDengine.Port,
@@ -142,7 +144,7 @@ func (a *Adapter) handleFunc() gin.HandlerFunc {
 }
 
 func (a *Adapter) initConnect() error {
-	conn, err := db.NewConnectorWithDb(a.username, a.password, a.host, a.port, a.db, a.usessl)
+	conn, err := db.NewConnectorWithDbAndToken(a.username, a.password, a.token, a.host, a.port, a.db, a.usessl)
 	if err != nil {
 		adapterLog.Dup().Errorf("init db connect error, msg:%s", err)
 		return err
@@ -195,7 +197,7 @@ func (a *Adapter) createDatabase() error {
 		logrus.Fields{config.ReqIDKey: qid},
 	)
 
-	conn, err := db.NewConnectorWithRetryForever(a.username, a.password, a.host, a.port, a.usessl)
+	conn, err := db.NewConnectorWithDbAndTokenWithRetryForever(a.username, a.password, a.token, a.host, a.port, "", a.usessl)
 	if err != nil {
 		return fmt.Errorf("connect to database error, msg:%s", err)
 	}
