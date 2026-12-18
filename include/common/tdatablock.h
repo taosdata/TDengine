@@ -369,6 +369,11 @@ int32_t blockDataFromBufPage(SSDataBlock* pBlock, const char* buf,
                              size_t pageSize);
 int32_t blockDataExtractBlock(SSDataBlock* pBlock, int32_t startIndex, int32_t rowCount, SSDataBlock** pResBlock);
 
+// Returns the compact serialized column data size. Returns 0 for NULL blocks,
+// missing column storage, or non-positive rows. Returns SIZE_MAX with terrno
+// set to TSDB_CODE_INVALID_PARA for invalid reassigned records or
+// TSDB_CODE_OUT_OF_BUFFER when a column length is unrepresentable or the total
+// overflows.
 size_t blockDataGetSize(const SSDataBlock* pBlock);
 size_t blockDataGetMemorySize(const SSDataBlock* pBlock);
 size_t blockDataGetRowSize(SSDataBlock* pBlock);
@@ -471,6 +476,12 @@ int32_t blockDataAppendColInfo(SSDataBlock* pBlock, SColumnInfoData* pColInfoDat
 SColumnInfoData createColumnInfoData(int16_t type, int32_t bytes, int16_t colId);
 int32_t         bdGetColumnInfoData(const SSDataBlock* pBlock, int32_t index, SColumnInfoData** pColInfoData);
 
+// Returns the encoded size, or -1 with terrno set: TSDB_CODE_INVALID_PARA for
+// invalid block pointers, row counts or column record bounds, and
+// TSDB_CODE_OUT_OF_BUFFER when the row count exceeds the codec limit or the
+// encoded size exceeds INT32_MAX. This preflight does not replace the final
+// semantic checks performed by blockEncode() / blockEncodeInternal(); callers
+// must still check their return values.
 int32_t blockGetEncodeSize(const SSDataBlock* pBlock);
 int32_t blockGetInternalEncodeSize(const SSDataBlock* pBlock);
 int32_t blockEncodeInternal(const SSDataBlock* pBlock, char* data, size_t dataBuflen, int32_t numOfCols);

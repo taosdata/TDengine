@@ -100,7 +100,10 @@ static int32_t buildRetrieveTableRsp(SSDataBlock* pBlock, int32_t numOfCols, SRe
   if (NULL == pBlock || NULL == pRsp) {
     return TSDB_CODE_INVALID_PARA;
   }
-  size_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  int32_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  if (dataEncodeBufSize < 0) {
+    return terrno;
+  }
   size_t rspSize = sizeof(SRetrieveTableRsp) + dataEncodeBufSize + PAYLOAD_PREFIX_LEN;
   *pRsp = taosMemoryCalloc(1, rspSize);
   if (NULL == *pRsp) {

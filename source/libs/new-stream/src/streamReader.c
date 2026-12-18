@@ -4839,6 +4839,7 @@ int32_t streamBuildFetchRsp(SArray* pResList, bool hasNext, void** data, size_t*
     SSDataBlock* pBlock = taosArrayGetP(pResList, i);
     if (pBlock == NULL || pBlock->info.rows == 0) continue;
     int32_t blockSize = blockGetInternalEncodeSize(pBlock);
+    STREAM_CHECK_CONDITION_GOTO(blockSize < 0, terrno);
     *((int32_t*)(dataBuf)) = blockSize;
     *((int32_t*)(dataBuf + INT_BYTES)) = blockSize;
     pRetrieve->numOfRows += pBlock->info.rows;

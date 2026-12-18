@@ -45,6 +45,14 @@ STREAM_MSG_STATIC_ASSERT(offsetof(SExtColTypeMapping, tdType) == 64, extMappingT
 STREAM_MSG_STATIC_ASSERT(offsetof(SExtColTypeMapping, tsPrecision) == 72, extMappingTsPrecOffsetAssert);
 STREAM_MSG_STATIC_ASSERT(offsetof(SExtColTypeMapping, colName) == 73, extMappingColNameOffsetAssert);
 
+static int32_t streamEncoderEnsureSize(const SEncoder* encoder, uint64_t bytes) {
+  if (bytes > (uint64_t)INT32_MAX || (uint64_t)encoder->pos > (uint64_t)INT32_MAX - bytes) {
+    terrno = TSDB_CODE_OUT_OF_BUFFER;
+    return TSDB_CODE_OUT_OF_BUFFER;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t tValidateSStreamRunnerFetchFrame(const SStreamRunnerFetchFrame* pFrame, int64_t rows) {
   if (pFrame == NULL || pFrame->baseGId == 0) return TSDB_CODE_INVALID_MSG;
 
@@ -8041,6 +8049,7 @@ static int32_t tSerializeStriggerGroupColVals(SEncoder* pEncoder, SArray* pGroup
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
 
+  TAOS_CHECK_EXIT(streamEncoderEnsureSize(pEncoder, sizeof(int32_t)));
   int32_t size = taosArrayGetSize(pGroupColVals);
   TAOS_CHECK_EXIT(tEncodeI32(pEncoder, size));
   for (int32_t i = 0; i < size; ++i) {
@@ -8048,22 +8057,29 @@ static int32_t tSerializeStriggerGroupColVals(SEncoder* pEncoder, SArray* pGroup
     if (pValue == NULL) {
       TAOS_CHECK_EXIT(terrno);
     }
+    TAOS_CHECK_EXIT(streamEncoderEnsureSize(pEncoder, sizeof(bool)));
     TAOS_CHECK_EXIT(tEncodeBool(pEncoder, pValue->isNull));
     if (pValue->isNull) {
       continue;
     }
+    TAOS_CHECK_EXIT(streamEncoderEnsureSize(pEncoder, sizeof(bool)));
     TAOS_CHECK_EXIT(tEncodeBool(pEncoder, pValue->isTbname));
     if (pValue->isTbname) {
+      TAOS_CHECK_EXIT(streamEncoderEnsureSize(pEncoder, sizeof(int64_t) + sizeof(int32_t)));
       TAOS_CHECK_EXIT(tEncodeI64(pEncoder, pValue->uid));
       if (vgId != -1) {
         pValue->vgId = vgId;
       }
       TAOS_CHECK_EXIT(tEncodeI32(pEncoder, pValue->vgId));
     }
+    TAOS_CHECK_EXIT(streamEncoderEnsureSize(pEncoder, sizeof(int8_t)));
     TAOS_CHECK_EXIT(tEncodeI8(pEncoder, pValue->data.type));
     if (IS_VAR_DATA_TYPE(pValue->data.type) || pValue->data.type == TSDB_DATA_TYPE_DECIMAL) {
+      const uint64_t lenPrefixBytes = (sizeof(uint32_t) * (uint64_t)CHAR_BIT + 6) / 7;
+      TAOS_CHECK_EXIT(streamEncoderEnsureSize(pEncoder, lenPrefixBytes + pValue->data.nData));
       TAOS_CHECK_EXIT(tEncodeBinary(pEncoder, pValue->data.pData, pValue->data.nData));
     } else {
+      TAOS_CHECK_EXIT(streamEncoderEnsureSize(pEncoder, sizeof(int64_t)));
       TAOS_CHECK_EXIT(tEncodeI64(pEncoder, pValue->data.val));
     }
   }
@@ -12240,18 +12256,23 @@ static int32_t encodeData(SEncoder* encoder, void* pBlock, SSHashObj* indexHash)
   int32_t len = 0;
   if (encoder->data == NULL){
     len = blockGetEncodeSize(pBlock);
+    if (len < 0) {
+      TAOS_CHECK_EXIT(terrno);
+    }
   } else {
     len = blockEncode(pBlock, (char*)(encoder->data + encoder->pos), encoder->size - encoder->pos, blockDataGetNumOfCols(pBlock));
     if (len < 0) {
       TAOS_CHECK_EXIT(terrno);
     }
   }
-  encoder->pos += len;
+  TAOS_CHECK_EXIT(streamEncoderEnsureSize(encoder, (uint64_t)len));
+  encoder->pos += (uint32_t)len;
 
   if (indexHash == NULL) {
     goto _exit;
   } 
   
+  TAOS_CHECK_EXIT(streamEncoderEnsureSize(encoder, sizeof(uint32_t)));
   uint32_t pos = encoder->pos;
   encoder->pos += sizeof(uint32_t); // reserve space for tables
   int32_t tables = 0;
@@ -12267,6 +12288,8 @@ static int32_t encodeData(SEncoder* encoder, void* pBlock, SSHashObj* indexHash)
     if (uid == 0) {
       uid = *(int64_t*)(tSimpleHashGetKey(pe, NULL));
     }
+    TAOS_CHECK_EXIT(streamEncoderEnsureSize(
+        encoder, sizeof(int64_t) + sizeof(uint64_t) + 2 * sizeof(int32_t)));
     TAOS_CHECK_EXIT(tEncodeI64(encoder, uid));
     TAOS_CHECK_EXIT(tEncodeU64(encoder, pInfo->gId));
     TAOS_CHECK_EXIT(tEncodeI32(encoder, pInfo->startRowIdx));
@@ -12314,6 +12337,7 @@ static bool walPhysicalKeyColumnsValid(const SSDataBlock* block) {
 static int32_t encodeBlock(SEncoder* encoder, void* block, SSHashObj* indexHash) {
   int32_t  code = TSDB_CODE_SUCCESS;
   int32_t  lino = 0;
+  TAOS_CHECK_EXIT(streamEncoderEnsureSize(encoder, sizeof(int8_t)));
   if (block != NULL && ((SSDataBlock*)block)->info.rows > 0) {
     int8_t flag = indexHash && tStreamWalPhysicalTsSlot(block) >= 0 ? WAL_DATA_WITH_PHYSICAL_TS : 1;
     if (flag == WAL_DATA_WITH_PHYSICAL_TS && !walPhysicalKeyColumnsValid(block)) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
@@ -12334,9 +12358,11 @@ static int32_t encodeGroupInfos(SEncoder* pEncoder, const SArray* pGroupInfos) {
   int32_t lino = 0;
   int32_t size = pGroupInfos == NULL ? 0 : taosArrayGetSize(pGroupInfos);
 
+  TAOS_CHECK_EXIT(streamEncoderEnsureSize(pEncoder, sizeof(int32_t)));
   TAOS_CHECK_EXIT(tEncodeI32(pEncoder, size));
   for (int32_t i = 0; i < size; ++i) {
     SStreamGroupInfoWithId* pInfo = taosArrayGet(pGroupInfos, i);
+    TAOS_CHECK_EXIT(streamEncoderEnsureSize(pEncoder, sizeof(int64_t)));
     TAOS_CHECK_EXIT(tEncodeI64(pEncoder, pInfo->gid));
     TAOS_CHECK_EXIT(tSerializeStriggerGroupColVals(pEncoder, pInfo->gInfo, -1));
   }
@@ -12398,20 +12424,24 @@ int32_t tSerializeSStreamWalDataResponse(void* buf, int32_t bufLen, SSTriggerWal
 
   tEncoderInit(&encoder, buf, bufLen);
   TAOS_CHECK_EXIT(tStartEncode(&encoder));
+  TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, 0));
 
   TAOS_CHECK_EXIT(encodeBlock(&encoder, rsp->dataBlock, rsp->indexHash));
   TAOS_CHECK_EXIT(encodeBlock(&encoder, rsp->metaBlock, NULL));
   TAOS_CHECK_EXIT(encodeBlock(&encoder, rsp->deleteBlock, NULL));
   TAOS_CHECK_EXIT(encodeBlock(&encoder, rsp->tableBlock, NULL));
 
+  TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, 2 * sizeof(int64_t)));
   TAOS_CHECK_EXIT(tEncodeI64(&encoder, rsp->ver));
   TAOS_CHECK_EXIT(tEncodeI64(&encoder, rsp->verTime));
   if (rsp->groupInfos != NULL || rsp->checkedHistoryVersion > 0) {
     TAOS_CHECK_EXIT(encodeGroupInfos(&encoder, rsp->groupInfos));
   }
   if (rsp->checkedHistoryVersion > 0) {
+    TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, sizeof(int64_t)));
     TAOS_CHECK_EXIT(tEncodeI64(&encoder, rsp->checkedHistoryVersion));
   }
+  TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, 0));
   tEndEncode(&encoder);
 
 _exit:
@@ -13040,7 +13070,10 @@ int32_t tSerializeSSTriggerExtPullRsp(void* buf, int32_t bufLen, const SSTrigger
 
   tEncoderInit(&encoder, buf, bufLen);
   TAOS_CHECK_EXIT(tStartEncode(&encoder));
+  TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, 0));
 
+  TAOS_CHECK_EXIT(streamEncoderEnsureSize(
+      &encoder, 2 * sizeof(int32_t) + sizeof(int64_t)));
   TAOS_CHECK_EXIT(tEncodeI32(&encoder, (int32_t)pRsp->pullType));
   TAOS_CHECK_EXIT(tEncodeI32(&encoder, pRsp->code));
   TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRsp->deploymentGeneration));
@@ -13048,15 +13081,18 @@ int32_t tSerializeSSTriggerExtPullRsp(void* buf, int32_t bufLen, const SSTrigger
   /* pLastTsArr */
   int32_t nLastTs = (pRsp->pLastTsArr != NULL) ? (int32_t)taosArrayGetSize(pRsp->pLastTsArr) : 0;
   if (nLastTs > 0) {
+    TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, sizeof(int8_t) + sizeof(int32_t)));
     TAOS_CHECK_EXIT(tEncodeI8(&encoder, 1));
     TAOS_CHECK_EXIT(tEncodeI32(&encoder, nLastTs));
     for (int32_t i = 0; i < nLastTs; i++) {
       SExtLastTsInfo* p = taosArrayGet(pRsp->pLastTsArr, i);
+      TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, 3 * sizeof(int64_t)));
       TAOS_CHECK_EXIT(tEncodeI64(&encoder, p->uid));
       TAOS_CHECK_EXIT(tEncodeI64(&encoder, p->gid));
       TAOS_CHECK_EXIT(tEncodeI64(&encoder, p->ts));
     }
   } else {
+    TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, sizeof(int8_t)));
     TAOS_CHECK_EXIT(tEncodeI8(&encoder, 0));
   }
 
@@ -13065,20 +13101,26 @@ int32_t tSerializeSSTriggerExtPullRsp(void* buf, int32_t bufLen, const SSTrigger
 
   /* pDataBlock + pIndexHash */
   if (pRsp->pDataBlock != NULL && pRsp->pDataBlock->info.rows > 0) {
+    TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, sizeof(int8_t)));
     TAOS_CHECK_EXIT(tEncodeI8(&encoder, 1));
     /* encode data block */
     int32_t len = 0;
     if (encoder.data == NULL) {
       len = blockGetEncodeSize(pRsp->pDataBlock);
+      if (len < 0) {
+        TAOS_CHECK_EXIT(terrno);
+      }
     } else {
       len = blockEncode(pRsp->pDataBlock, (char*)(encoder.data + encoder.pos),
                         encoder.size - encoder.pos,
                         (int32_t)blockDataGetNumOfCols(pRsp->pDataBlock));
       if (len < 0) TAOS_CHECK_EXIT(terrno);
     }
-    encoder.pos += len;
+    TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, (uint64_t)len));
+    encoder.pos += (uint32_t)len;
     /* encode pIndexHash */
     int32_t nIdx = (pRsp->pIndexHash != NULL) ? tSimpleHashGetSize(pRsp->pIndexHash) : 0;
+    TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, sizeof(int32_t)));
     TAOS_CHECK_EXIT(tEncodeI32(&encoder, nIdx));
     if (nIdx > 0) {
       int32_t iter = 0;
@@ -13086,6 +13128,7 @@ int32_t tSerializeSSTriggerExtPullRsp(void* buf, int32_t bufLen, const SSTrigger
       while (px != NULL) {
         int64_t*       uid = tSimpleHashGetKey(px, NULL);
         SExtIndexEntry* e  = (SExtIndexEntry*)px;
+        TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, sizeof(int64_t) + 2 * sizeof(int32_t)));
         TAOS_CHECK_EXIT(tEncodeI64(&encoder, *uid));
         TAOS_CHECK_EXIT(tEncodeI32(&encoder, e->startRow));
         TAOS_CHECK_EXIT(tEncodeI32(&encoder, e->rowCount));
@@ -13093,6 +13136,7 @@ int32_t tSerializeSSTriggerExtPullRsp(void* buf, int32_t bufLen, const SSTrigger
       }
     }
   } else {
+    TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, sizeof(int8_t)));
     TAOS_CHECK_EXIT(tEncodeI8(&encoder, 0));
   }
 
@@ -13106,6 +13150,7 @@ int32_t tSerializeSSTriggerExtPullRsp(void* buf, int32_t bufLen, const SSTrigger
     for (int32_t col = 0; col < blockDataGetNumOfCols(block); ++col) {
       const SColumnInfoData* column = taosArrayGet(block->pDataBlock, col);
       if (column->info.type == TSDB_DATA_TYPE_TIMESTAMP) {
+        TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, sizeof(uint8_t)));
         TAOS_CHECK_EXIT(tEncodeU8(&encoder, column->info.precision));
       }
     }
@@ -13113,6 +13158,7 @@ int32_t tSerializeSSTriggerExtPullRsp(void* buf, int32_t bufLen, const SSTrigger
   // Keep the legacy TIMESTAMP precision trailer before optional extensions.
   TAOS_CHECK_EXIT(encodeGroupInfos(&encoder, pRsp->pGroupInfos));
 
+  TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, 0));
   tEndEncode(&encoder);
 
 _exit:

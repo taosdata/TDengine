@@ -495,11 +495,14 @@ static FORCE_INLINE void groupCacheSwitchNewFile(SGcFileCacheCtx* pFileCtx, int3
 
 static int32_t addBlkToBufCache(struct SOperatorInfo* pOperator, SSDataBlock* pBlock, SGcDownstreamCtx* pCtx, SGroupCacheData* pGroup, SGcBlkBufInfo* pBufInfo) {
   SGroupCacheOperatorInfo* pGCache = pOperator->info;
-  int64_t bufSize = blockDataGetSize(pBlock) + sizeof(int32_t) +
-                    taosArrayGetSize(pBlock->pDataBlock) * (sizeof(int32_t) + 2 * sizeof(uint8_t));
-  pBufInfo->pBuf = taosMemoryMalloc(bufSize);
+  size_t bufSize = blockDataGetBufSize(pBlock);
+  if (bufSize == SIZE_MAX || bufSize > (size_t)INT64_MAX) {
+    qError("group cache block is too large, size:%" PRIzu, bufSize);
+    return TSDB_CODE_OUT_OF_RANGE;
+  }
+  pBufInfo->pBuf = taosMemoryMalloc((int64_t)bufSize);
   if (NULL == pBufInfo->pBuf) {
-    qError("group cache add block to cache failed, size:%" PRId64, bufSize);
+    qError("group cache add block to cache failed, size:%" PRIzu, bufSize);
     return terrno;
   }
   QRY_ERR_RET(blockDataToBuf(pBufInfo->pBuf, pBlock));
@@ -509,7 +512,7 @@ static int32_t addBlkToBufCache(struct SOperatorInfo* pOperator, SSDataBlock* pB
   pBufInfo->next = NULL;
   pBufInfo->basic.blkId = atomic_add_fetch_64(&pGCache->currentBlkId, 1);
   pBufInfo->basic.fileId = pGCache->batchFetch ? pFileCtx->fileId : pGroup->fileId;
-  pBufInfo->basic.bufSize = bufSize;
+  pBufInfo->basic.bufSize = (int64_t)bufSize;
   pBufInfo->basic.offset = atomic_fetch_add_64(&pFileCtx->fileSize, bufSize);
   pBufInfo->pCtx = pCtx;
   pBufInfo->groupId = pBlock->info.id.groupId;
@@ -1532,10 +1535,10 @@ static int32_t groupCacheTwoPassGetNext(SOperatorInfo* pOperator, SSDataBlock** 
         }
       }
       // Serialize block for Phase 2 replay.
-      int64_t bufSize = blockDataGetSize(pBlock) + sizeof(int32_t) +
-                        (int64_t)taosArrayGetSize(pBlock->pDataBlock) *
-                            (int64_t)(sizeof(int32_t) + 2 * sizeof(uint8_t));
-      SGcTwoPassBlkBuf entry = {.pBuf = taosMemoryMalloc(bufSize), .bufSize = bufSize};
+      size_t bufSize = blockDataGetBufSize(pBlock);
+      if (bufSize == SIZE_MAX || bufSize > (size_t)INT64_MAX) return TSDB_CODE_OUT_OF_RANGE;
+      SGcTwoPassBlkBuf entry = {
+          .pBuf = taosMemoryMalloc((int64_t)bufSize), .bufSize = (int64_t)bufSize};
       if (NULL == entry.pBuf) return terrno;
       code = blockDataToBuf(entry.pBuf, pBlock);
       if (code) { taosMemoryFree(entry.pBuf); return code; }

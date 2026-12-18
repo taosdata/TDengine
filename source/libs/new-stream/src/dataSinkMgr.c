@@ -183,9 +183,38 @@ static int32_t buildScopedCacheKey(const SStreamCacheScope* pScope, void** ppKey
 }
 
 
-static int64_t scopedCacheBlockPayloadSize(const SSDataBlock* pBlock) {
+static int32_t scopedCacheBlockPayloadSize(const SSDataBlock* pBlock, int64_t* pPayloadSize) {
+  if (pBlock == NULL || pPayloadSize == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
   int32_t size = blockGetEncodeSize(pBlock);
-  return size > 0 ? size : 0;
+  if (size < 0) {
+    return terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_STREAM_INTERNAL_ERROR;
+  }
+  *pPayloadSize = size;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int64_t scopedCacheMergedPayloadSize(const SScopedCacheBlock* pLast, int64_t lastPayloadSize,
+                                            const SSDataBlock* pNewBlock, int64_t newRows,
+                                            int64_t newPayloadSize) {
+  size_t numCols = blockDataGetNumOfCols(pLast->pBlock);
+  // Both blocks count the shared block metadata and their own null bitmaps.
+  // Keep one copy of the metadata and the bitmap length of the merged row count.
+  int64_t mergedPayloadSize =
+      lastPayloadSize + newPayloadSize - (int64_t)blockDataGetSerialMetaSize((uint32_t)numCols);
+  int64_t totalRows = (int64_t)pLast->rows + newRows;
+  for (int32_t i = 0; i < (int32_t)numCols; ++i) {
+    const SColumnInfoData* pLastCol = taosArrayGet(pLast->pBlock->pDataBlock, i);
+    const SColumnInfoData* pNewCol = taosArrayGet(pNewBlock->pDataBlock, i);
+    if (pLastCol == NULL || pNewCol == NULL || IS_VAR_DATA_TYPE(pLastCol->info.type) || pLastCol->reassigned ||
+        pNewCol->reassigned) {
+      continue;
+    }
+    mergedPayloadSize -= (int64_t)BitmapLen((size_t)pLast->rows) + (int64_t)BitmapLen((size_t)newRows) -
+                         (int64_t)BitmapLen((size_t)totalRows);
+  }
+  return mergedPayloadSize;
 }
 
 static bool scopedCacheBlockInfoEquals(const SDataBlockInfo* pLeft, const SDataBlockInfo* pRight) {
@@ -1394,16 +1423,25 @@ static SStagedScopedCacheRowKey makeStagedScopedCacheRowKey(const SSDataBlock* p
 static int32_t appendStagedScopedCacheBlock(SStagedScopedCacheScope* pScope, TSKEY ts, SSDataBlock* pBlock) {
   SScopedCacheEntry* pEntry = pScope->pEntry;
   SScopedCacheBlock* pLast = pEntry->pLastBlock;
+  int64_t            incomingPayloadSize = 0;
+  int32_t            code = scopedCacheBlockPayloadSize(pBlock, &incomingPayloadSize);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
   if (pLast != NULL && pLast->rows + pBlock->info.rows <= STREAM_SCOPED_CACHE_BLOCK_ROWS &&
       scopedCacheBlockInfoEquals(&pLast->info, &pBlock->info)) {
-    int32_t code = blockDataMerge(pLast->pBlock, pBlock);
-    if (code != TSDB_CODE_SUCCESS) return code;
-    pLast->rows += pBlock->info.rows;
-    pLast->minTs = TMIN(pLast->minTs, ts);
-    pLast->maxTs = TMAX(pLast->maxTs, ts);
-    pLast->payloadMemSize = scopedCacheBlockPayloadSize(pLast->pBlock);
-    blockDataDestroy(pBlock);
-    return TSDB_CODE_SUCCESS;
+    int64_t mergedPayloadSize = scopedCacheMergedPayloadSize(
+        pLast, pLast->payloadMemSize, pBlock, pBlock->info.rows, incomingPayloadSize);
+    if (mergedPayloadSize >= 0 && mergedPayloadSize <= INT32_MAX) {
+      code = blockDataMerge(pLast->pBlock, pBlock);
+      if (code != TSDB_CODE_SUCCESS) return code;
+      pLast->rows += pBlock->info.rows;
+      pLast->minTs = TMIN(pLast->minTs, ts);
+      pLast->maxTs = TMAX(pLast->maxTs, ts);
+      pLast->payloadMemSize = mergedPayloadSize;
+      blockDataDestroy(pBlock);
+      return TSDB_CODE_SUCCESS;
+    }
   }
 
   SScopedCacheBlock* pScopedBlock = taosMemoryCalloc(1, sizeof(*pScopedBlock));
@@ -1417,7 +1455,7 @@ static int32_t appendStagedScopedCacheBlock(SStagedScopedCacheScope* pScope, TSK
   pScopedBlock->info.pks[0].pData = NULL;
   pScopedBlock->info.pks[1].pData = NULL;
   pScopedBlock->pBlock = pBlock;
-  pScopedBlock->payloadMemSize = scopedCacheBlockPayloadSize(pBlock);
+  pScopedBlock->payloadMemSize = incomingPayloadSize;
   *pEntry->ppBlockTail = pScopedBlock;
   pEntry->ppBlockTail = &pScopedBlock->pNext;
   pEntry->pLastBlock = pScopedBlock;
@@ -1589,11 +1627,15 @@ static void commitStagedScopedCacheBlock(SScopedCacheStore* pStore, SScopedCache
       SSDataBlock* pMerged = NULL;
       int32_t      code = createOneDataBlock(pLast->pBlock, true, &pMerged);
       if (code == TSDB_CODE_SUCCESS) code = blockDataMerge(pMerged, pNewBlock->pBlock);
+      int64_t mergedPayloadSize = 0;
+      if (code == TSDB_CODE_SUCCESS) {
+        code = scopedCacheBlockPayloadSize(pMerged, &mergedPayloadSize);
+      }
       if (code == TSDB_CODE_SUCCESS) {
         int64_t oldPayloadSize = pLast->payloadMemSize;
         blockDataDestroy(pLast->pBlock);
         pLast->pBlock = pMerged;
-        pLast->payloadMemSize = scopedCacheBlockPayloadSize(pMerged);
+        pLast->payloadMemSize = mergedPayloadSize;
         pLast->rows += pNewBlock->rows;
         pLast->minTs = TMIN(pLast->minTs, pNewBlock->minTs);
         pLast->maxTs = TMAX(pLast->maxTs, pNewBlock->maxTs);

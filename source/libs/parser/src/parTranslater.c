@@ -14381,16 +14381,15 @@ static int32_t buildTextTableBlockBuf(STranslateContext* pCxt, STextTableNode* p
     pTextTable->isSortedByTs = (rowCount <= 1);
   }
 
-  // Serialize to binary with length-prefix format.
-  // blockDataToBuf writes: sizeof(uint32_t)[numRows] + for each col: colMeta + sizeof(int32_t)[dataLen] + colData.
-  // blockDataGetSize returns sum(colDataGetFullLength) = sum(colMeta + colDataGetLength).
-  // So blockDataToBuf total = sizeof(uint32_t) + blockDataGetSize +
-  // numCols * (sizeof(int32_t) + 2 * sizeof(uint8_t)).
-  int32_t numCols       = (int32_t)taosArrayGetSize(pBlock->pDataBlock);
-  size_t  actualBufSize = sizeof(uint32_t) + blockDataGetSize(pBlock) +
-                          (size_t)numCols * (sizeof(int32_t) + 2 * sizeof(uint8_t));
-  int32_t totalBufLen   = (int32_t)(sizeof(uint32_t) + actualBufSize);
-  uint8_t* pBuf = taosMemoryMalloc(totalBufLen);
+  // Serialize to binary with length-prefix format. blockDataGetBufSize returns
+  // exactly the bytes blockDataToBuf writes for the serialized block body.
+  size_t  actualBufSize = blockDataGetBufSize(pBlock);
+  if (actualBufSize == SIZE_MAX || actualBufSize > (size_t)INT32_MAX - sizeof(uint32_t)) {
+    blockDataDestroy(pBlock);
+    return TSDB_CODE_OUT_OF_RANGE;
+  }
+  int32_t  totalBufLen = (int32_t)(sizeof(uint32_t) + actualBufSize);
+  uint8_t* pBuf        = taosMemoryMalloc(totalBufLen);
   if (NULL == pBuf) { blockDataDestroy(pBlock); return TSDB_CODE_OUT_OF_MEMORY; }
 
   *(uint32_t*)pBuf = (uint32_t)actualBufSize;  // store exact bytes blockDataToBuf will write
@@ -14879,11 +14878,12 @@ static int32_t buildFileTableBlockBuf(STranslateContext* pCxt, SFileTableNode* p
 
   /* Serialize to pBlockBuf (same format as STextTableNode) */
   {
-    int32_t  numCols       = (int32_t)taosArrayGetSize(pBlock->pDataBlock);
-    size_t   actualBufSize = sizeof(uint32_t) + blockDataGetSize(pBlock) +
-                             (size_t)numCols * (sizeof(int32_t) + 2 * sizeof(uint8_t));
-    int32_t  totalBufLen   = (int32_t)(sizeof(uint32_t) + actualBufSize);
-    uint8_t* pBuf          = taosMemoryMalloc(totalBufLen);
+    size_t  actualBufSize = blockDataGetBufSize(pBlock);
+    if (actualBufSize == SIZE_MAX || actualBufSize > (size_t)INT32_MAX - sizeof(uint32_t)) {
+      PAR_ERR_JRET(TSDB_CODE_OUT_OF_RANGE);
+    }
+    int32_t  totalBufLen = (int32_t)(sizeof(uint32_t) + actualBufSize);
+    uint8_t* pBuf        = taosMemoryMalloc(totalBufLen);
     if (!pBuf) PAR_ERR_JRET(TSDB_CODE_OUT_OF_MEMORY);
 
     *(uint32_t*)pBuf = (uint32_t)actualBufSize;

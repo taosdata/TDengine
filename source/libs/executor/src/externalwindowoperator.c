@@ -115,6 +115,7 @@ typedef struct SExtWinBroadcastInput {
   bool               compact;
   SSDataBlock*       pStaging;   // one physical page, owned only during loading
   SArray*            pPageMeta;  // SArray<SExtWinBroadcastPageMeta>, one entry per store page
+  int64_t            stagingPayloadBytes;  // Serialized row bytes currently held by pStaging.
   int64_t            appendedSerializedBytes;
   SExtWindowStat*    pStat;
 } SExtWinBroadcastInput;
@@ -7263,6 +7264,7 @@ static int32_t extWinBroadcastStoreBlock(SExtWinBroadcastInput* pState, SSDataBl
 static int32_t extWinBroadcastFlush(SExtWinBroadcastInput* pState) {
   SSDataBlock* pBlock = pState->pStaging;
   if (pBlock == NULL || pBlock->info.rows == 0) {
+    pState->stagingPayloadBytes = 0;
     return TSDB_CODE_SUCCESS;
   }
   int32_t code = extWinBroadcastStoreBlock(pState, pBlock);
@@ -7278,6 +7280,7 @@ static int32_t extWinBroadcastFlush(SExtWinBroadcastInput* pState) {
       pCol->varmeta.allocLen = 0;
     }
   }
+  pState->stagingPayloadBytes = 0;
   return TSDB_CODE_SUCCESS;
 }
 
@@ -7311,6 +7314,7 @@ static int32_t extWinBroadcastPackBlock(SExtWinBroadcastInput* pState, SSDataBlo
     if (code != TSDB_CODE_SUCCESS) return code;
     code = blockDataEnsureCapacity(pState->pStaging, (pageSize - headerBytes) / minRowBytes);
     if (code != TSDB_CODE_SUCCESS) return code;
+    pState->stagingPayloadBytes = 0;
   }
 #if defined(BUILD_TEST)
   pState->pStat->broadcastStageCapacityPeak =
@@ -7333,7 +7337,7 @@ static int32_t extWinBroadcastPackBlock(SExtWinBroadcastInput* pState, SSDataBlo
       pStaging->info.scanFlag = MAIN_SCAN;
       tstrncpy(pStaging->info.parTbName, pBlock->info.parTbName, sizeof(pStaging->info.parTbName));
     }
-    int64_t bytes = headerBytes + blockDataGetSize(pStaging);
+    int64_t bytes = headerBytes + pState->stagingPayloadBytes;
     int32_t end = start;
     for (; end < pBlock->info.rows; ++end) {
       int64_t rowBytes = 0;
@@ -7356,6 +7360,7 @@ static int32_t extWinBroadcastPackBlock(SExtWinBroadcastInput* pState, SSDataBlo
       code = blockDataMergeNRows(pStaging, pBlock, start, end - start);
       if (code != TSDB_CODE_SUCCESS) return code;
       start = end;
+      pState->stagingPayloadBytes = bytes - headerBytes;
     }
     if (start < pBlock->info.rows) {
       if (pStaging->info.rows == 0) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
