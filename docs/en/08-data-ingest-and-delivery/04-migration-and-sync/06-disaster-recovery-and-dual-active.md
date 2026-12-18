@@ -5,7 +5,13 @@ description: "Disaster Recovery and Dual-Active Replication"
 sidebar_label: Disaster Recovery and Dual-Active Replication
 ---
 
-# Disaster Recovery and Dual-Active Replication {#disaster-recovery-and-dual-active-replication}
+# Disaster Recovery and Dual-Active Replication (Alpha Testing) {#disaster-recovery-and-dual-active-replication}
+
+:::warning
+
+Dual-Active Replication is currently in alpha testing and is not recommended for production use.
+
+:::
 
 :::info
 
