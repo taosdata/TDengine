@@ -3428,8 +3428,17 @@ _return:
 }
 
 static int32_t qExplainGetRspFromCtx(void *ctx, SRetrieveTableRsp **pRsp) {
+  if (pRsp == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *pRsp = NULL;
+  if (ctx == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
   int32_t      code = 0;
   SSDataBlock *pBlock = NULL;
+  SRetrieveTableRsp *rsp = NULL;
   SExplainCtx *pCtx = (SExplainCtx *)ctx;
   int32_t      rowNum = taosArrayGetSize(pCtx->rows);
   if (rowNum <= 0) {
@@ -3453,13 +3462,19 @@ static int32_t qExplainGetRspFromCtx(void *ctx, SRetrieveTableRsp **pRsp) {
 
   pBlock->info.rows = rowNum;
 
-  size_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  int32_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  if (dataEncodeBufSize < 0) {
+    QRY_ERR_JRET(terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_INVALID_PARA);
+  }
+  if ((int64_t)dataEncodeBufSize + (int64_t)sizeof(SRetrieveTableRsp) + PAYLOAD_PREFIX_LEN > INT32_MAX) {
+    QRY_ERR_JRET(TSDB_CODE_OUT_OF_BUFFER);
+  }
   int32_t rspSize = sizeof(SRetrieveTableRsp) + dataEncodeBufSize + PAYLOAD_PREFIX_LEN;
 
-  SRetrieveTableRsp *rsp = (SRetrieveTableRsp *)taosMemoryCalloc(1, rspSize);
+  rsp = (SRetrieveTableRsp *)taosMemoryCalloc(1, rspSize);
   if (NULL == rsp) {
     qError("malloc SRetrieveTableRsp failed, size:%d", rspSize);
-    QRY_ERR_JRET(terrno);
+    QRY_ERR_JRET(terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_OUT_OF_MEMORY);
   }
 
   rsp->completed = 1;
@@ -3468,7 +3483,7 @@ static int32_t qExplainGetRspFromCtx(void *ctx, SRetrieveTableRsp **pRsp) {
   int32_t len = blockEncode(pBlock, rsp->data + PAYLOAD_PREFIX_LEN, dataEncodeBufSize, taosArrayGetSize(pBlock->pDataBlock));
   if(len < 0) {
     qError("qExplainGetRspFromCtx: blockEncode failed");
-    QRY_ERR_JRET(terrno);
+    QRY_ERR_JRET(terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
   }
 
   rsp->compLen = htonl(len + PAYLOAD_PREFIX_LEN);
@@ -3480,7 +3495,12 @@ static int32_t qExplainGetRspFromCtx(void *ctx, SRetrieveTableRsp **pRsp) {
 _return:
   blockDataDestroy(pBlock);
 
-  *pRsp = rsp;
+  if (code == TSDB_CODE_SUCCESS) {
+    *pRsp = rsp;
+  } else {
+    taosMemoryFree(rsp);
+    *pRsp = NULL;
+  }
   QRY_RET(code);
 }
 

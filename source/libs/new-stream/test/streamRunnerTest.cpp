@@ -58,6 +58,7 @@ extern "C" {
 
 extern SHashObj *gStreamGrpTableHash;
 void stRunnerTestRetryPendingFetchAborts(int64_t startMonoUs);
+int32_t stRunnerTestPendingFetchAbortCount(void);
 int32_t stmHbAddTaskStatus(int64_t streamId, SStreamHbMsg *pMsg, SStreamTask *pTask, SStreamTaskStats *pStats);
 int32_t processOrgTbVg(SVtbScanDynCtrlInfo *pVtbScan, SExecTaskInfo *pTaskInfo, int32_t rversion);
 int32_t sndTestBuildStreamFetchRsp(SSDataBlock *pBlock, const SStreamRunnerFetchFrame *pFrame, void **data,
@@ -1681,6 +1682,26 @@ class StreamRunnerTest : public ::testing::Test {
     task_.execMgr.stateLockInited = false;
     task_.notification.pNotifyAddrUrls = nullptr;
     gCalls.pRuntimeInfo = nullptr;
+  }
+
+  void PreparePendingFetchAbortForRetry() {
+    ASSERT_TRUE(prepareRunnerMultiGroupRequest(&request_, {101}, 1, false));
+    task_.topTask = false;
+    UseRealOperatorResetTree();
+    auto *pExec = Exec();
+    ASSERT_NE(pExec, nullptr);
+    pExec->runtimeInfo.funcInfo.withExternalWindow = true;
+    gCalls.pRuntimeInfo = &pExec->runtimeInfo;
+    gCalls.executeGroupIds = {101};
+    gCalls.executeBlocks = {NewMultiGroupDataBlock(1, 101)};
+    gCalls.executeFinished = {false};
+
+    ASSERT_EQ(stRunnerTaskExecute(&task_, &request_, 1000), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(RunningExec(), pExec);
+    ASSERT_NE(pExec->pGroupedContinuation, nullptr);
+    atomic_store_64(&resetExecutor_.owner, taosGetSelfPthreadId());
+    ASSERT_EQ(stRunnerTaskAbortFetch(&task_, request_.execId), TSDB_CODE_QRY_IN_EXEC);
+    ASSERT_EQ(stRunnerTestPendingFetchAbortCount(), 1);
   }
 
   Stub                       stub_;
@@ -4933,6 +4954,7 @@ TEST_F(StreamRunnerTest, AbortFetchPreservesContinuationWhenExecutorIsBusy) {
     sleepStub.set(taosMsleep, +[](int32_t) { sleptDuringAbort = true; });
     EXPECT_EQ(stRunnerTaskAbortFetch(&task_, request_.execId), TSDB_CODE_QRY_IN_EXEC);
   }
+  ASSERT_EQ(stRunnerTestPendingFetchAbortCount(), 1);
   EXPECT_FALSE(sleptDuringAbort);
   EXPECT_EQ(RunningExec(), pExec);
   EXPECT_EQ(pExec->pGroupedContinuation, pContinuation);
@@ -4986,9 +5008,57 @@ TEST_F(StreamRunnerTest, AbortFetchPreservesContinuationWhenExecutorIsBusy) {
   EXPECT_EQ(listNEles(task_.execMgr.pRunningExecs), 0);
   stRunnerTestRetryPendingFetchAborts(gCalls.monotonicUs);
   EXPECT_EQ(rootReset_.calls, 2);
+  EXPECT_EQ(stRunnerTestPendingFetchAbortCount(), 0);
   gStreamMgmt.stmGrp[gid] = nullptr;
   taosHashCleanup(pStreams);
   if (pExec->pGroupedContinuation != nullptr) UndeployRunnerForCleanup();
+}
+
+TEST_F(StreamRunnerTest, RetryPendingFetchAbortDropsMissingTask) {
+  ASSERT_NO_FATAL_FAILURE(PreparePendingFetchAbortForRetry());
+
+  const auto gid = STREAM_GID(task_.task.streamId);
+  SHashObj *pStreams = taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_ENTRY_LOCK);
+  ASSERT_NE(pStreams, nullptr);
+  SStreamInfo stream = {};
+  ASSERT_EQ(taosHashPut(pStreams, &task_.task.streamId, sizeof(task_.task.streamId), &stream, sizeof(stream)),
+            TSDB_CODE_SUCCESS);
+  gStreamMgmt.stmGrp[gid] = pStreams;
+
+  int64_t key[2] = {task_.task.streamId, task_.task.taskId};
+  ASSERT_EQ(taosHashRemove(gStreamMgmt.taskMap, key, sizeof(key)), TSDB_CODE_SUCCESS);
+  stRunnerTestRetryPendingFetchAborts(gCalls.monotonicUs);
+  EXPECT_EQ(stRunnerTestPendingFetchAbortCount(), 0);
+
+  SStreamTask *pTask = &task_.task;
+  ASSERT_EQ(taosHashPut(gStreamMgmt.taskMap, key, sizeof(key), &pTask, POINTER_BYTES), TSDB_CODE_SUCCESS);
+  gStreamMgmt.stmGrp[gid] = nullptr;
+  taosHashCleanup(pStreams);
+  atomic_store_64(&resetExecutor_.owner, 0);
+  UndeployRunnerForCleanup();
+  EXPECT_EQ(stRunnerTestPendingFetchAbortCount(), 0);
+}
+
+TEST_F(StreamRunnerTest, RetryPendingFetchAbortDropsMissingStream) {
+  ASSERT_NO_FATAL_FAILURE(PreparePendingFetchAbortForRetry());
+
+  const auto gid = STREAM_GID(task_.task.streamId);
+  SHashObj *pStreams = taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_ENTRY_LOCK);
+  ASSERT_NE(pStreams, nullptr);
+  SStreamInfo stream = {};
+  ASSERT_EQ(taosHashPut(pStreams, &task_.task.streamId, sizeof(task_.task.streamId), &stream, sizeof(stream)),
+            TSDB_CODE_SUCCESS);
+  gStreamMgmt.stmGrp[gid] = pStreams;
+
+  ASSERT_EQ(taosHashRemove(pStreams, &task_.task.streamId, sizeof(task_.task.streamId)), TSDB_CODE_SUCCESS);
+  stRunnerTestRetryPendingFetchAborts(gCalls.monotonicUs);
+  EXPECT_EQ(stRunnerTestPendingFetchAbortCount(), 0);
+
+  gStreamMgmt.stmGrp[gid] = nullptr;
+  taosHashCleanup(pStreams);
+  atomic_store_64(&resetExecutor_.owner, 0);
+  UndeployRunnerForCleanup();
+  EXPECT_EQ(stRunnerTestPendingFetchAbortCount(), 0);
 }
 
 TEST_F(StreamRunnerTest, NewCalculationRecoversAbortedFetchWithoutTimer) {

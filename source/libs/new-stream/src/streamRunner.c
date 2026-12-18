@@ -494,9 +494,30 @@ static void stRunnerDestroyRuntimeInfo(SStreamRuntimeInfo* pRuntime) {
 static void stRunnerRemovePendingFetchAbort(SStreamRunnerTaskExecution* pExec) {
   if (!pExec->fetchAbortPending) return;
   taosWLockLatch(&gRunnerFetchAbortLock);
-  TD_DLIST_POP(&gRunnerPendingFetchAborts, &pExec->fetchAbort);
+  if (pExec->fetchAbort.queued) {
+    TD_DLIST_POP(&gRunnerPendingFetchAborts, &pExec->fetchAbort);
+    pExec->fetchAbort.queued = false;
+  }
   taosWUnLockLatch(&gRunnerFetchAbortLock);
   pExec->fetchAbortPending = false;
+}
+
+// Drop a retry token whose owning stream/task is gone. The slot may already be unreachable,
+// so locate the node by identity and let the slot destructor clear fetchAbortPending later.
+static void stRunnerDropPendingFetchAbort(const SStreamRunnerFetchAbort* pKey) {
+  taosWLockLatch(&gRunnerFetchAbortLock);
+  for (SStreamRunnerFetchAbort* pNode = TD_DLIST_TAIL(&gRunnerPendingFetchAborts);
+       pNode != NULL; pNode = TD_DLIST_NODE_PREV(pNode)) {
+    if (pNode->streamId != pKey->streamId || pNode->taskId != pKey->taskId ||
+        pNode->seriousId != pKey->seriousId || pNode->execId != pKey->execId) {
+      continue;
+    }
+
+    TD_DLIST_POP(&gRunnerPendingFetchAborts, pNode);
+    pNode->queued = false;
+    break;
+  }
+  taosWUnLockLatch(&gRunnerFetchAbortLock);
 }
 
 static void stRunnerDestroyTaskExecution(void* pExec) {
@@ -3434,6 +3455,7 @@ static int32_t stRunnerFinishFetchAbort(SStreamRunnerTask* pTask, SStreamRunnerT
       pExec->fetchAbortPending = true;
       taosWLockLatch(&gRunnerFetchAbortLock);
       TD_DLIST_APPEND(&gRunnerPendingFetchAborts, &pExec->fetchAbort);
+      pExec->fetchAbort.queued = true;
       taosWUnLockLatch(&gRunnerFetchAbortLock);
       ST_TASK_DLOG("runner fetch abort deferred while executor is busy, execId:%d", execId);
     }
@@ -3493,36 +3515,66 @@ static void stRunnerRetryPendingFetchAborts(int64_t startMonoUs) {
     if (remaining < 0) remaining = TD_DLIST_NELES(&gRunnerPendingFetchAborts);
     --remaining;
     // The slot may be destroyed after unlocking. Keep only its identity for the task lookup.
-    int64_t streamId = pHead->streamId;
-    int64_t taskId = pHead->taskId;
-    int64_t seriousId = pHead->seriousId;
-    int32_t execId = pHead->execId;
+    SStreamRunnerFetchAbort key = {
+        .streamId = pHead->streamId,
+        .taskId = pHead->taskId,
+        .seriousId = pHead->seriousId,
+        .execId = pHead->execId,
+    };
     TD_DLIST_POP(&gRunnerPendingFetchAborts, pHead);
     TD_DLIST_APPEND(&gRunnerPendingFetchAborts, pHead);
     taosWUnLockLatch(&gRunnerFetchAbortLock);
 
-    SHashObj*    pGrp = atomic_load_ptr(&gStreamMgmt.stmGrp[STREAM_GID(streamId)]);
-    SStreamInfo* pStream = taosHashAcquire(pGrp, &streamId, sizeof(streamId));
-    if (pStream == NULL) continue;
+    SHashObj* pGrp = atomic_load_ptr(&gStreamMgmt.stmGrp[STREAM_GID(key.streamId)]);
+    if (pGrp == NULL) {
+      stRunnerDropPendingFetchAbort(&key);
+      continue;
+    }
+
+    SStreamInfo* pStream = taosHashAcquire(pGrp, &key.streamId, sizeof(key.streamId));
+    if (pStream == NULL) {
+      stRunnerDropPendingFetchAbort(&key);
+      continue;
+    }
 
     SStreamTask* pTask = NULL;
     void*        taskAddr = NULL;
+    bool         drop = false;
     if (taosRTryLockLatch(&pStream->lock) == 0) {
-      TAOS_UNUSED(streamAcquireTask(streamId, taskId, &pTask, &taskAddr));
+      if (!streamTaskExists(key.streamId, key.taskId)) {
+        drop = true;
+      } else if (streamAcquireTask(key.streamId, key.taskId, &pTask, &taskAddr) != TSDB_CODE_SUCCESS) {
+        // entryLock being write-held means the task is dropping. Keep the retry token only while
+        // the taskMap identity still exists; a missing key is permanently stale.
+        drop = !streamTaskExists(key.streamId, key.taskId);
+      }
       taosRUnLockLatch(&pStream->lock);
     }
     taosHashRelease(pGrp, pStream);
 
-    if (pTask != NULL && pTask->type == STREAM_RUNNER_TASK && pTask->seriousId == seriousId) {
-      SStreamRunnerTask* pRunner = (SStreamRunnerTask*)pTask;
-      if (pRunner->execMgr.lockInited) stRunnerTaskRetryFetchAbort(pRunner, execId);
+    if (pTask != NULL) {
+      if (pTask->type == STREAM_RUNNER_TASK && pTask->seriousId == key.seriousId) {
+        SStreamRunnerTask* pRunner = (SStreamRunnerTask*)pTask;
+        if (pRunner->execMgr.lockInited) stRunnerTaskRetryFetchAbort(pRunner, key.execId);
+      } else {
+        drop = true;
+      }
+      streamReleaseTask(taskAddr);
     }
-    streamReleaseTask(taskAddr);
+    if (drop) {
+      stRunnerDropPendingFetchAbort(&key);
+    }
   }
 }
 
 #if defined(BUILD_TEST)
 void stRunnerTestRetryPendingFetchAborts(int64_t startMonoUs) { stRunnerRetryPendingFetchAborts(startMonoUs); }
+int32_t stRunnerTestPendingFetchAbortCount(void) {
+  taosRLockLatch(&gRunnerFetchAbortLock);
+  int32_t count = TD_DLIST_NELES(&gRunnerPendingFetchAborts);
+  taosRUnLockLatch(&gRunnerFetchAbortLock);
+  return count;
+}
 #endif
 
 int32_t stRunnerTaskAbortFetch(SStreamRunnerTask* pTask, int32_t execId) {
