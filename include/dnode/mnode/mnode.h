@@ -31,6 +31,8 @@ extern "C" {
 
 /* ------------------------ TYPES EXPOSED ------------------------ */
 typedef struct SMnode SMnode;
+typedef int32_t (*FMndXnodeWrite)(SMnode *pMnode, void *arg);
+typedef int32_t (*FRunXnodeWrite)(void *mgmt, FMndXnodeWrite writeFp, void *arg);
 
 typedef struct {
   int32_t sourceId;
@@ -65,6 +67,7 @@ typedef struct {
   SMsgCb   msgCb;
   int64_t  lastIndex;
   int32_t  encrypted;  // 0: not encrypted, 1: encrypted
+  FRunXnodeWrite runXnodeWrite;
 } SMnodeOpt;
 
 /* ------------------------ SMnode ------------------------ */
