@@ -392,12 +392,12 @@ typedef enum EFunctionType {
   FUNCTION_TYPE_FILL_NEXT = 4600,
   // TIME_ALIGN linear interpolation (LINEAR); not user-facing, injected by the planner.
   FUNCTION_TYPE_FILL_LINEAR = 4601,
-  // 4601 is FILL_LINEAR. LOG2 moves to the unused slot after BIN.
-  FUNCTION_TYPE_LOG2 = 4702,
   FUNCTION_TYPE_LOG10 = 4700,
   // Explicit ID keeps every pre-existing function ID stable; parser golden
   // plans embed those IDs and must not change when a new function is added.
   FUNCTION_TYPE_BIN = 4701,
+  // 4601 is FILL_LINEAR. LOG2 moves to the unused slot after BIN.
+  FUNCTION_TYPE_LOG2 = 4702,
   // MySQL-compatible OCT(N): unsigned 64-bit octal string, equivalent to CONV(N,10,8).
   // 4800 (not 4701) keeps the enum's 100-wide segmentation, leaving room in this
   // segment for further same-family functions.
