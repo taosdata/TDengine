@@ -24,16 +24,15 @@ import re
 import subprocess
 import threading
 import time
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from lib.log import AppLogger
 
-# Every helper is called through the module (foundation_util.x()), never imported
-# by name: a `from ... import` would bind a second reference at import time, so a
-# test patching a helper would have to patch each consumer instead of the single
-# place it is defined.
-from lib.tsfm.mgmt import foundation_util
+# foundation_util helpers are called through the module (foundation_util.x()),
+# never imported by name: a `from ... import` would bind a second reference at
+# import time, so a test patching a helper would have to patch each consumer instead
+# of the single place it is defined.
+from lib.tsfm.mgmt import foundation_state, foundation_util
 from lib.tsfm.mgmt.executor import (
     submit_download_task,
     submit_service_task,
@@ -43,15 +42,14 @@ from lib.tsfm.mgmt.foundation_models_db import (
     FoundationModel,
     get_dao,
 )
-from lib.tsfm.mgmt.model_state_machine import ModelStateManager, ModelStateTransitionError
+from lib.tsfm.mgmt.foundation_state import reconcile_model_running_state
+from lib.tsfm.mgmt.model_state_machine import ModelStateManager
 from lib.tsfm.mgmt.response_event import (
     DEFAULT_RESOURCE_RELEASE,
     DOWNLOAD_FAMILY,
     RUNTIME_RESOURCE_NAME,
     OperationType,
     TaskStatus,
-    _parse_resource_timestamp,
-    _read_resource_task_states,
     do_build_operation_response,
 )
 
@@ -64,389 +62,6 @@ from lib.tsfm.mgmt.response_event import (
 _PENDING_DELETES_RESUMED = False
 _MODELS_INITIALIZED = False
 
-# States that describe a settled model instead of one an operation is moving. A
-# worker that dies -- or one started from the CLI -- leaves exactly these wrong,
-# and nothing else corrects them, so they are re-derived from the pid files.
-_SETTLED_STATES = frozenset({"missing", "downloading", "idle", "started"})
-
-# Operation statuses that still own a model's state: the work is queued, running,
-# or waiting for a retry, so nothing else may decide where the model is.
-_INFLIGHT_STATUSES = frozenset( {TaskStatus.QUEUED.value, TaskStatus.RUNNING.value, "deferred"} )
-
-# How often a state write is retried when another process moves the state between
-# the read and the compare-and-set. Three attempts cover a burst of two requests;
-# beyond that the caller is told instead of looping.
-_STATE_UPDATE_ATTEMPTS = 3
-
-
-def _settled_state_from_workers(model, is_running, downloaded=None):
-    """Return the settled state worker liveness implies, or None to leave it be.
-
-    ``model_state`` is only written when an operation completes, so a worker that
-    exited without a recorded stop -- crashed, killed, or gone after a restart --
-    leaves the row at ``started``, and a worker started from the CLI leaves it at
-    ``idle``. ``started`` only permits a transition to ``stopping``, so a stale
-    one refuses the next start *and* every delete; the model is wedged until
-    someone edits the database. The pid files are the authority here for the same
-    reason they are at startup.
-
-    Transient states (``starting``/``stopping``/``deleting``) are never judged
-    here: an operation owns them, and the worker it is about to spawn may
-    legitimately not exist yet. ``deleting`` is additionally driven by the
-    restart re-queue mechanism.
-
-    Args:
-        model: The model row to judge.
-        is_running: Whether that model's worker process is alive.
-        downloaded: Whether its files are installed, when that was checked against
-            the inventory; defaults to the cached flag. ``idle`` and ``missing``
-            are told apart by this, so a stale flag would name a state the files
-            contradict.
-
-    Returns:
-        str: The state the files and the processes describe, or None when the
-            stored state already says it (or is not one this function judges).
-    """
-    stored = model.model_state or "missing"
-    if stored not in _SETTLED_STATES:
-        return None
-
-    if downloaded is None:
-        downloaded = model.downloaded
-
-    if is_running:
-        implied = "started"
-    elif downloaded:
-        implied = "idle"
-    else:
-        implied = "missing"
-
-    return None if implied == stored else implied
-
-
-def _has_inflight_operation(dao, model_name):
-    """Whether any operation for this model is still queued, running or retrying.
-
-    Used to decide who owns a transient state: an operation that has not reported
-    an outcome yet owns it, and its worker may simply not exist yet. `deferred` is
-    stored as `queued` with a `retry_after` in the payload, but it is matched here
-    too so a row written by an older version cannot be mistaken for a dead one.
-    """
-    return any(
-        op.status in _INFLIGHT_STATUSES
-        for op in dao.list_async_operations(model_name=model_name, active_only=True)
-    )
-
-
-# Statuses the resource manager writes into its own task file while it is still
-# applying a resource (see script/resource_manager.py).
-_CLI_INFLIGHT_STATUSES = frozenset({"downloading", "verifying", "importing"})
-
-
-def _cli_inflight_downloads():
-    """Return the resources the CLI is still applying, according to its task files.
-
-    `async_operations` is written by this API, so a restart turns a running
-    download into `interrupted` while the detached `resource apply` child keeps
-    writing the model directory (see fail_stale_running_operations). The task file
-    that child maintains is the only record that survives that, and it is the same
-    source the phase view reads.
-
-    One scan per request is enough: the delete and stop guards are on mutually
-    exclusive routes, and the runtime guard replaces the model guard rather than
-    adding to it.
-
-    Returns:
-        list[str]: Names of resources with a live, in-flight task file (sorted).
-    """
-    stale_after = timedelta(seconds=foundation_util.resource_task_stale_seconds())
-    inflight = set()
-    for state in _read_resource_task_states():
-        if state.get("status") not in _CLI_INFLIGHT_STATUSES:
-            continue
-        updated_at = _parse_resource_timestamp(state.get("updated_at"))
-        if updated_at is None or datetime.now(timezone.utc) - updated_at > stale_after:
-            continue
-        name = state.get("name")
-        if name:
-            inflight.add(str(name))
-    return sorted(inflight)
-
-
-def _cli_task_file_resources():
-    """Return resources whose task file reports an in-flight status, ignoring staleness.
-
-    Unlike _cli_inflight_downloads, this does not filter on updated_at. It is used
-    as a conservative guard: if the file exists with an in-flight status we cannot
-    prove the process has finished, even if the timestamp is missing or unparseable.
-    """
-    present = set()
-    for state in _read_resource_task_states():
-        if state.get("status") not in _CLI_INFLIGHT_STATUSES:
-            continue
-        name = state.get("name")
-        if name:
-            present.add(str(name))
-    return sorted(present)
-
-
-def _download_in_flight_reason(model_name):
-    """Return why a download of *model_name* refuses a delete/stop now, or None.
-
-    Two records can prove a download is running, and only one of them survives a
-    restart of this API: its own operation row, and the task file the CLI child
-    keeps rewriting. Both are asked, because the row alone reports `interrupted`
-    for a download that is in fact still applying files.
-    """
-    download = foundation_util.get_active_download_op(model_name)
-    if download is not None:
-        return f"its download is in flight (task '{download.task_id}')"
-
-    if model_name in _cli_inflight_downloads():
-        return "the resource manager is still applying it"
-
-    return None
-
-
-def _refresh_model_state(dao, model, live):
-    """Write the state the host's own records describe onto one row, before judging it.
-
-    A request decides what may be done to a model from ``model_state``, but that
-    column is only written when an operation completes. Two records are therefore
-    asked again here -- the pid files and the installed-resource inventory, the
-    same sources ``reconcile_model_running_state`` uses at startup -- and any
-    difference is written, so the request and the state machine judge the same,
-    real state instead of the lifecycle a crash (or a CLI operation) left behind.
-
-    ``models.running`` and ``models.downloaded`` are the cached copies of those two
-    answers. They go stale in both directions and are what start/stop decide on, so
-    they are corrected in the same write. One conditional UPDATE carries all three
-    fields: a crash between two writes is what left a state saying "installed" next
-    to a flag saying "not downloaded", which reconciliation then "corrected" in the
-    wrong direction.
-
-    Two states are left alone, because they are owned by something other than a
-    worker: ``downloading`` while a download is in flight, and ``deleting`` while
-    a restart re-queues it. ``starting``/``stopping`` are corrected only when no
-    operation for this model is in flight -- otherwise their worker may simply not
-    exist yet.
-
-    Args:
-        dao: Foundation models DAO.
-        model: Model row fetched for this request.
-        live: Result of ``foundation_util.live_worker_names()`` -- a list of
-            names, or None when liveness could not be determined.
-
-    Returns:
-        tuple:
-            model: The model to judge, carrying the corrected values.
-            error: None, or why the state cannot be trusted -- liveness is unknown,
-                or the correction could not be written. A caller that decides on
-                that state must refuse the request rather than guess.
-    """
-    if live is None:
-        # An unreadable liveness is not evidence that a model is stopped, and the
-        # cached flags cannot be checked either. Refuse instead of guessing: the
-        # wrong guess either spawns a second worker or refuses a legitimate stop.
-        return model, (
-            "Cannot verify whether a model worker is running: "
-            "`taosanodectl model status` did not answer"
-        )
-
-    if model.model_state == "downloading" and (
-        foundation_util.get_active_download_op(model.name)
-        or model.name in _cli_inflight_downloads()
-    ):
-        # A download is genuinely in flight and owns the state; its completion
-        # advances it. Do not mistake the missing worker for a dead download.
-        # Include the CLI task file check so a post-restart interrupted row
-        # (get_active_download_op returns None) is not prematurely "repaired"
-        # to idle/missing while the CLI child is still writing.
-        return model, None
-
-    live_names = set(live)
-
-    for attempt in range(1, _STATE_UPDATE_ATTEMPTS + 1):
-        is_running = model.name in live_names
-
-        # A live worker proves its own files are installed, so the inventory is
-        # only needed to judge a model that is not running. Re-probe on each
-        # attempt so the value is consistent with the freshly-read model row.
-        inventory = None
-        if not is_running:
-            inventory = foundation_util.installed_resource_names()
-
-        installed = None if inventory is None else model.name in inventory
-
-        settled = _settled_state_from_workers(
-            model,
-            is_running,
-            downloaded=installed,
-        )
-        if settled is None and model.model_state in ("starting", "stopping"):
-            # A start or stop that never reported an outcome. Correct it only when
-            # no operation owns the state: a start that has not spawned its worker
-            # yet looks exactly like this from the outside.
-            if not _has_inflight_operation(dao, model.name):
-                settled = "started" if is_running else "idle"
-
-        updates = {}
-        if settled is not None and settled != model.model_state:
-            updates["model_state"] = settled
-        if bool(model.running) != is_running:
-            updates["running"] = is_running
-        if installed is not None and bool(model.downloaded) != installed:
-            updates["downloaded"] = installed
-
-        if not updates:
-            return model, None
-
-        if dao.update_model_if_state_unchanged(
-            model.name, model.model_state or "missing", **updates
-        ):
-            AppLogger.info(
-                "Repaired model '%s' from the host's own records: %s",
-                model.name,
-                ", ".join(f"{field}={value}" for field, value in updates.items()),
-            )
-            for field, value in updates.items():
-                setattr(model, field, value)
-            return model, None
-
-        # Another writer moved the state between the read and this write. Re-read
-        # and recompute instead of overwriting the answer they just recorded.
-        fresh = dao.get_model(model.name)
-        if fresh is None:
-            return model, f"Model '{model.name}' disappeared while its state was reconciled"
-
-        AppLogger.info(
-            "Model '%s' changed state while reconciling (attempt %d); re-reading",
-            model.name,
-            attempt,
-        )
-        model = fresh
-
-    return model, (
-        f"Cannot reconcile the state of model '{model.name}': "
-        "it kept changing while the request was processed"
-    )
-
-
-def reconcile_model_running_state():
-    """Rebuild the cached `running` flag and `model_state` from live workers.
-
-    A model worker is not a child of this service: Models.start detaches it into a
-    session of its own, so it survives a restart of the API. The cached column,
-    however, is only written when *this* API observes a start or a stop, so after
-    a restart it can hold either answer wrongly -- and both directions are
-    user-visible. A dead worker that still looks running refuses every start; a
-    live worker that looks stopped refuses every stop, and a forced replace is
-    allowed to overwrite the files it has loaded.
-
-    ``model_state`` goes stale in exactly the same way. A worker that died without
-    a recorded stop leaves the row at ``started``, which the state machine only
-    lets move to ``stopping`` -- so the model can be neither started nor deleted
-    until the row is corrected. That is what this pass does for every settled
-    state, after fixing the transient ones an interrupted operation leaves.
-
-    So the pid files are asked instead (the same source the delete path trusts)
-    and their answer is written. The installed-resource inventory is asked for the
-    same reason -- ``downloaded`` is only a cache of it -- and it is what tells a
-    model whose directory was removed (``missing``) from one that is merely
-    stopped (``idle``). Liveness that could not be probed changes nothing: an
-    unknown answer is not evidence that a model is stopped.
-
-    Returns:
-        int: Number of model rows whose `running` flag was corrected.
-    """
-    live = foundation_util.live_worker_names()
-    if live is None:
-        AppLogger.warning(
-            "Skipping model running-state reconciliation: worker liveness is unknown"
-        )
-        return 0
-
-    running_names = set(live)
-
-    # The same inventory the request path reads: `downloaded` is only a cache of
-    # it, and `idle`/`missing` are told apart by whether the files are there. An
-    # unreadable inventory changes nothing -- an unknown answer is not evidence
-    # that a model was removed.
-    inventory = foundation_util.installed_resource_names()
-    installed_names = None if inventory is None else set(inventory)
-
-    dao = get_dao()
-    corrected = 0
-    for model in dao.list_models():
-        is_running = model.name in running_names
-        installed = None if installed_names is None else model.name in installed_names
-
-        flags = {}
-        if model.running != is_running:
-            flags["running"] = is_running
-        if installed is not None and bool(model.downloaded) != installed:
-            flags["downloaded"] = installed
-
-        if flags and dao.update_model(model.name, **flags):
-            if "running" in flags:
-                corrected += 1
-            AppLogger.info(
-                "Reconciled model '%s' host state: %s",
-                model.name,
-                ", ".join(f"{field}={value}" for field, value in flags.items()),
-            )
-            for field, value in flags.items():
-                setattr(model, field, value)
-
-        # Reconcile model_state for transient states left behind by an interrupted
-        # operation, then for the settled states a dead worker leaves wrong.
-        # Deleting is excluded: its re-queue mechanism drives the final state.
-        # Downloading is skipped when the CLI task file shows the child is still
-        # applying — fail_stale_running_operations interrupts the row but a
-        # detached resource-apply child may still be writing the model directory.
-        stale_state = model.model_state
-        if stale_state == "starting":
-            # The start was interrupted; no worker launched or it was killed.
-            dao.update_model(model.name, model_state="idle")
-            AppLogger.info("Reconciled model '%s' model_state: starting -> idle", model.name)
-        elif stale_state == "stopping":
-            # If the worker is still alive the stop never completed; revert to started.
-            # If the worker is gone the model is effectively stopped; treat as idle.
-            next_state = "started" if is_running else "idle"
-            dao.update_model(model.name, model_state=next_state)
-            AppLogger.info(
-                "Reconciled model '%s' model_state: stopping -> %s", model.name, next_state
-            )
-        else:
-            # `started` with no worker is the crash case: the row names a state
-            # that only permits `stopping`, so both the next start and every
-            # delete would be refused. `idle`, `missing` and `downloading` are
-            # corrected the same way, from the pid files and the installed files.
-            # Exception: skip the correction for `downloading` when the CLI task
-            # file reports the child is still applying — the interrupted row
-            # means the API restarted, not that the child is done.
-            if stale_state == "downloading" and model.name in _cli_inflight_downloads():
-                AppLogger.info(
-                    "Skipping reconcile of model '%s' model_state: CLI apply is still in flight",
-                    model.name,
-                )
-                continue
-            settled = _settled_state_from_workers(model, is_running, downloaded=installed)
-            if settled is not None:
-                dao.update_model(model.name, model_state=settled)
-                AppLogger.info(
-                    "Reconciled model '%s' model_state: %s -> %s",
-                    model.name,
-                    stale_state,
-                    settled,
-                )
-
-    AppLogger.info(
-        "Model running-state reconciliation complete: %d corrected (live workers: %s)",
-        corrected,
-        ", ".join(live) or "none",
-    )
-    return corrected
 
 def init_models_db():
     """Initialize models database with built-in model catalog.
@@ -531,6 +146,24 @@ def init_models_db():
     AppLogger.info("Models database initialization complete")
 
 
+def _download_in_flight_reason(model_name):
+    """Return why a download of *model_name* refuses a delete/stop now, or None.
+
+    Two records can prove a download is running, and only one of them survives a
+    restart of this API: its own operation row, and the task file the CLI child
+    keeps rewriting. Both are asked, because the row alone reports `interrupted`
+    for a download that is in fact still applying files.
+    """
+    download = foundation_util.get_active_download_op(model_name)
+    if download is not None:
+        return f"its download is in flight (task '{download.task_id}')"
+
+    if model_name in foundation_util.cli_inflight_downloads():
+        return "the resource manager is still applying it"
+
+    return None
+
+
 def _download_task_is_queued(dao, task_id):
     """Whether a download may still run: its row exists and is still queued.
 
@@ -546,258 +179,6 @@ def _download_task_is_queued(dao, task_id):
     """
     op = dao.require_async_operation(task_id)
     return op is not None and op.status == TaskStatus.QUEUED.value
-
-
-def _reconcile_local_model_state(model_name, local_model):
-    """Synchronize cached model state from the authoritative local inventory."""
-    if local_model is None:
-        foundation_util.update_model_state(model_name, downloaded=False)
-        return
-    foundation_util.update_model_state(
-        model_name,
-        downloaded=(local_model.get("install_status") == "installed"),
-        running=(local_model.get("service_status") == "running"),
-    )
-
-
-def _describe_transition(current_state, operation, operation_status):
-    """Return ``(next_state, error_message)`` for one operation outcome."""
-    try:
-        next_state = ModelStateManager.calculate_next_state(
-            operation=operation,
-            operation_status=operation_status,
-            current_state=current_state,
-        )
-        return next_state, None
-    except (ValueError, ModelStateTransitionError) as exc:
-        return None, str(exc)
-
-
-def _completion_flags(operation, model_name):
-    """Legacy columns an operation leaves behind once it succeeded.
-
-    They are written in the *same* UPDATE as ``model_state``: two writes can be
-    interrupted between them, and that leaves a state saying "installed" next to a
-    flag saying "not downloaded". Reconciliation reads the flag to decide what the
-    state should be, so such a pair is then corrected in the wrong direction.
-    """
-    if model_name == RUNTIME_RESOURCE_NAME:
-        # The runtime is a resource without a model row of its own.
-        return {}
-
-    if operation == OperationType.DOWNLOAD.value:
-        return {"downloaded": True}
-    if operation == OperationType.START.value:
-        return {"running": True}
-    if operation == OperationType.DOWNLOAD_START.value:
-        # Combined operation: a successful completion means the model was
-        # downloaded AND its service started.
-        return {"downloaded": True, "running": True}
-    if operation == OperationType.STOP.value:
-        return {"running": False}
-    if operation == OperationType.DELETE.value:
-        return {"downloaded": False, "running": False}
-    return {}
-
-
-def _apply_operation_outcome(dao, model_name, operation, operation_status, flags=None):
-    """Record one operation outcome as a single conditional write.
-
-    ``model_state`` is derived from the state the row actually holds, and the
-    write only lands if that state is still the one it was derived from. Two
-    workers recording outcomes at the same time would otherwise both read the same
-    state and the later write would silently replace the earlier answer; here the
-    loser re-reads and judges its operation against the state that now exists.
-
-    ``flags`` are the legacy columns of a successful operation, written together
-    with the state so the two can never disagree.
-
-    Args:
-        dao: Foundation models DAO.
-        model_name: Model (or runtime resource) name.
-        operation: Operation type the outcome belongs to.
-        operation_status: queued/running/completed/failed/interrupted.
-        flags: Extra model columns to write in the same statement.
-
-    Returns:
-        None on success, or an error message when the transition is refused or the
-        row would not stop moving.
-    """
-    for attempt in range(1, _STATE_UPDATE_ATTEMPTS + 1):
-        model = dao.get_model(model_name)
-        if not model:
-            # No row: the shared runtime, or a model deleted underneath us.
-            return None
-
-        current = model.model_state or "missing"
-
-        target = ModelStateManager.STATE_TRANSITIONS.get((operation, operation_status))
-        if target is not None and target.value == current:
-            # The outcome is already recorded: the winner of a race wrote exactly
-            # this state. The legacy flags (downloaded, running) may still be
-            # stale if this writer lost the CAS after setting the state but
-            # before writing the flags — write them now without a state condition
-            # since the target state is already in place.
-            if flags:
-                dao.update_model(model_name, **flags)
-            return None
-
-        next_state, error = _describe_transition(current, operation, operation_status)
-        if error:
-            AppLogger.error("Failed to advance model_state for %s: %s", model_name, error)
-            return error
-
-        fields = dict(flags or {})
-        if next_state != current:
-            fields["model_state"] = next_state
-        if not fields:
-            return None
-
-        if dao.update_model_if_state_unchanged(model_name, current, **fields):
-            return None
-
-        AppLogger.info(
-            "model_state of '%s' moved while recording '%s/%s' (attempt %d); re-reading",
-            model_name,
-            operation,
-            operation_status,
-            attempt,
-        )
-
-    error = (
-        f"Cannot record '{operation}/{operation_status}' for model '{model_name}': "
-        "its state kept changing"
-    )
-    AppLogger.error(error)
-    return error
-
-
-def _advance_model_state(dao, model_name, operation, operation_status):
-    """Update model_state in the DB based on an operation/status transition.
-
-    Called both when an operation is first queued and when it completes, so
-    model_state tracks the full lifecycle rather than only terminal outcomes.
-    Silently skips models not in the catalog (e.g. the shared runtime).
-
-    Returns None on success, or an error message string if the transition is invalid.
-    """
-    return _apply_operation_outcome(dao, model_name, operation, operation_status)
-
-
-def _state_conflict_response(operation, model_name, reason, ip):
-    """Answer an operation whose state could not be recorded.
-
-    Reached when the state moved between the request being judged and its row
-    being written -- two requests for the same model, or a worker finishing at the
-    same moment. That is "try again", not "the server is broken": the client gets
-    a retryable answer in its own terms, and the state machine's wording stays in
-    the log, where it belongs.
-
-    Args:
-        operation: Verb for the message ("start", "delete", "download and start").
-        model_name: Model (or runtime resource) name.
-        reason: Why the transition was refused; logged, not returned.
-        ip: Client address, for the log line.
-
-    Returns:
-        tuple: (response_dict, 503)
-    """
-    AppLogger.error("%s refused for '%s': %s, ip:%s", operation, model_name, reason, ip)
-    return {
-        "status": "error",
-        "message": (
-            f"Cannot {operation} '{model_name}' right now: its state changed while "
-            "the request was processed. Retry in a moment."
-        ),
-        "model_name": model_name,
-    }, 503
-
-
-def _repair_after_refused_transition(dao, model_name, operation, status, error):
-    """Escalate a refused completion, then re-derive the state from the workers.
-
-    An operation that has already finished must not quietly leave ``model_state``
-    describing something else. The refusal is logged as an error -- it used to be
-    a single log line indistinguishable from any other -- and the pid files are
-    asked right away, so a state left stale by a crash is corrected now instead of
-    at the next request or restart.
-
-    The operation's legacy flags are deliberately not written here: they would
-    describe an outcome the state machine just refused. The local inventory
-    reconciles them the next time the model is listed or applied.
-    """
-    AppLogger.error(
-        "Operation '%s/%s' finished for model '%s' but its state was not recorded: %s",
-        operation,
-        status,
-        model_name,
-        error,
-    )
-
-    model = dao.get_model(model_name)
-    if model is None:
-        return
-
-    _, repair_error = _refresh_model_state(dao, model, foundation_util.live_worker_names())
-    if repair_error:
-        AppLogger.error(
-            "Cannot reconcile model '%s' after the refused transition: %s",
-            model_name,
-            repair_error,
-        )
-
-
-def _complete_async_operation(task_id, model_name, operation, status, error=None):
-    """Mark an async operation as completed or failed, and update model state.
-
-    Args:
-        task_id: Unique task identifier
-        model_name: Name of the model being operated on
-        operation: Operation type (download, start, stop, delete)
-        status: Final status (TaskStatus enum value)
-        error: Optional error message (for failed status)
-    """
-    dao = get_dao()
-    operation_info = dao.get_async_operation(task_id)
-    if not operation_info:
-        AppLogger.warning("Task %s not found for completion update", task_id)
-        return
-
-    now = time.time()
-    fields = {
-        "status": status,
-        "completed_at": now,
-        "error": error if error else None,
-        # The due time only means something while the task is queued for a retry;
-        # leaving it behind on a finished row would make it look claimable.
-        "retry_after": None,
-    }
-    # 100 only describes a successful finish. A failed operation keeps whatever
-    # its last phase reported, which /status derives from the task file (see
-    # _apply_download_phase); forcing 100 there would contradict the phase view.
-    if status == TaskStatus.COMPLETED.value:
-        fields["progress"] = 100
-    dao.update_async_operation(task_id, **fields)
-
-    duration = now - operation_info.created_at
-    AppLogger.info(
-        "Task %s (%s on %s) completed with status=%s (duration=%.2fs)",
-        task_id,
-        operation,
-        model_name,
-        status,
-        duration,
-    )
-
-    # One write carries both the state and the legacy flags of a successful
-    # operation, so an interruption cannot leave them describing different
-    # lifecycles (see _completion_flags).
-    flags = _completion_flags(operation, model_name) if status == TaskStatus.COMPLETED.value else {}
-    err = _apply_operation_outcome(dao, model_name, operation, status, flags)
-    if err:
-        _repair_after_refused_transition(dao, model_name, operation, status, err)
-
-    dao.cleanup_old_operations(days=1)
 
 
 def _run_download_task(task_id, model_name, release, resource_base_url, replace):
@@ -874,7 +255,7 @@ def _run_download_task(task_id, model_name, release, resource_base_url, replace)
                 # until the runtime apply is done.
                 runtime_apply_in_flight = bool(
                     foundation_util.get_active_download_op(RUNTIME_RESOURCE_NAME)
-                    or RUNTIME_RESOURCE_NAME in _cli_inflight_downloads()
+                    or RUNTIME_RESOURCE_NAME in foundation_util.cli_inflight_downloads()
                 )
                 if runtime_apply_in_flight:
                     return _defer_download(
@@ -965,11 +346,11 @@ def _run_download_task(task_id, model_name, release, resource_base_url, replace)
             AppLogger.info("Download completed for task_id: %s, model: %s", task_id, model_name)
             return {"status": "completed", "message": None}
 
-        if proc.returncode == _CLI_EXIT_TEMPFAIL:
+        if proc.returncode == foundation_util.CLI_EXIT_TEMPFAIL:
             # Another resource operation holds the CLI's lifecycle lock. That is
             # "try again", not a failure: hand the wait to the retry scheduler.
             return _defer_download(
-                dao, task_id, model_name, reason=_cli_reason(stderr)
+                dao, task_id, model_name, reason=foundation_util.cli_reason(stderr)
             )
 
         error_msg = stderr.decode(errors="replace") if stderr else "Download failed"
@@ -1014,7 +395,7 @@ def _trigger_model_download_background(task_id, model_name, release, resource_ba
         task_id=task_id,
         model_name=model_name,
         operation=OperationType.DOWNLOAD.value,
-        complete_async_operation_fn=_complete_async_operation,
+        complete_async_operation_fn=foundation_state.complete_async_operation,
         deferred_fn=_download_deferred_handler(
             _run_download_task,
             args,
@@ -1224,7 +605,7 @@ def _runtime_model_state(resource, latest_op, cli_inflight):
         resource: The runtime entry from `resource check`.
         latest_op: Its most recent async operation, or None.
         cli_inflight: Names of the resources the CLI is applying, from the
-            caller's single `_cli_inflight_downloads()` scan. Passed in rather
+            caller's single `cli_inflight_downloads()` scan. Passed in rather
             than probed here: a request that lists many resources must not walk
             and parse the task directory once per entry.
 
@@ -1238,7 +619,7 @@ def _runtime_model_state(resource, latest_op, cli_inflight):
     if (
         latest_op is not None
         and latest_op.operation in _RUNTIME_OPERATIONS
-        and latest_op.status in _INFLIGHT_STATUSES
+        and latest_op.status in foundation_state.INFLIGHT_STATUSES
     ):
         in_flight = ModelStateManager.STATE_TRANSITIONS.get(
             (latest_op.operation, latest_op.status)
@@ -1249,7 +630,7 @@ def _runtime_model_state(resource, latest_op, cli_inflight):
     # An apply the CLI started writes no operation row, so its task file is the
     # only record of it -- and the caller's snapshot is the only trustworthy
     # version of that file: it drops a file nobody has updated within the stale
-    # window (see _cli_inflight_downloads), which is exactly what a killed CLI
+    # window (see cli_inflight_downloads), which is exactly what a killed CLI
     # apply leaves behind. This is the positive signal; nothing below re-admits
     # an unchecked phase.
     if resource.get("name") in cli_inflight:
@@ -1257,7 +638,7 @@ def _runtime_model_state(resource, latest_op, cli_inflight):
 
     state = _normalize_resource_state(resource.get("state"))
 
-    if state in _CLI_INFLIGHT_STATUSES:
+    if state in foundation_util.CLI_INFLIGHT_STATUSES:
         # `resource check` reports the phase without checking its age, and the
         # snapshot found no live task file for this resource: the apply it
         # describes is over (killed, out of memory, or the host restarted). The
@@ -1351,7 +732,7 @@ def _populate_resource_listing(resources, local_only):
                 raise RuntimeError(f"Cannot register model '{model_name}'")
 
     # Scan the CLI task directory once for the entire listing.
-    cli_inflight = set(_cli_inflight_downloads())
+    cli_inflight = set(foundation_util.cli_inflight_downloads())
 
     # Overlay operation_status from SQLite (authoritative) over task file status
     for resource in resources:
@@ -1376,9 +757,9 @@ def _populate_resource_listing(resources, local_only):
             db_model = dao.get_model(model_name)
             state = db_model.model_state if db_model else "missing"
             if (local_only and db_model and resource.get("service_status") in ("running", "stopped")
-                    and model_name not in cli_inflight and not (latest_op and latest_op.status in _INFLIGHT_STATUSES)):
+                    and model_name not in cli_inflight and not (latest_op and latest_op.status in foundation_state.INFLIGHT_STATUSES)):
                 running = resource["service_status"] == "running"
-                state = _settled_state_from_workers(db_model, running, downloaded=True) or state
+                state = foundation_state.settled_state_from_workers(db_model, running, downloaded=True) or state
             resource["model_state"] = state
 
 
@@ -1564,7 +945,7 @@ def get_model_info(request, model_name):
                 model = next((m for m in models if m.get("name") == model_name), None)
 
                 if not model:
-                    _reconcile_local_model_state(model_name, None)
+                    foundation_state.reconcile_local_model_state(model_name, None)
                     AppLogger.warning(
                         "Model not found in resource list: %s, server rsp: %s, ip:%s",
                         model_name,
@@ -1583,7 +964,7 @@ def get_model_info(request, model_name):
                     request.remote_addr,
                 )
 
-                _reconcile_local_model_state(model_name, model)
+                foundation_state.reconcile_local_model_state(model_name, model)
 
                 # Overlay operation_status from SQLite (authoritative) over task file status
                 dao = get_dao()
@@ -2130,7 +1511,7 @@ def download_foundation_model(request):
     # `downloading` state fails the transition queued further down. Unlike
     # start/stop/delete, a download is decided by the files and the CLI rather
     # than by a worker, so an unknown liveness only means the cached flags stand.
-    model, state_error = _refresh_model_state(
+    model, state_error = foundation_state.refresh_model_state(
         dao, model, foundation_util.live_worker_names()
     )
     if state_error:
@@ -2195,13 +1576,13 @@ def download_foundation_model(request):
     if rejection:
         return rejection
 
-    err = _advance_model_state(dao, model_name, OperationType.DOWNLOAD.value, TaskStatus.QUEUED.value)
+    err = foundation_state.advance_model_state(dao, model_name, OperationType.DOWNLOAD.value, TaskStatus.QUEUED.value)
     if err:
         # The download was claimed but its state transition was refused, so no
         # worker will run it. Dropping the row hands the model straight back to
         # the next request instead of leaving a queued download that never ends.
         dao.delete_async_operation(task_id)
-        return _state_conflict_response("download", model_name, err, request.remote_addr)
+        return foundation_state.state_conflict_response("download", model_name, err, request.remote_addr)
     # Spawn background process to download via taosanodectl
     _trigger_model_download_background(task_id, model_name, release, resource_base_url, replace)
 
@@ -2231,13 +1612,6 @@ def download_foundation_model(request):
     }, 202
 
 
-# Exit codes of the taosanode_service CLI (see script/taosanode_service.py).
-# Resource operations are serialized system-wide by that process's lifecycle
-# lock, so its refusals are classified instead of being reported as failures:
-# exit 75 means another resource operation (a download, a start, a stop, an
-# import or a delete) holds the lock, and the worker defers the task.
-_CLI_EXIT_TEMPFAIL = 75  # another resource operation holds the lifecycle lock
-_CLI_EXIT_CONFLICT = 3  # permanent: a live worker, an unsafe target, ...
 
 # Retry configuration for all deferrable operations (delete, start, stop).
 # All operations share the same budget: exponential backoff for up to 1 hour.
@@ -2262,28 +1636,6 @@ def _operation_data(dao, task_id):
     op = dao.get_async_operation(task_id)
     data = op.data if op and isinstance(op.data, dict) else {}
     return dict(data)
-
-
-def _cli_reason(*streams):
-    """Return the CLI's own one-line explanation of a refusal, as text.
-
-    Takes the child's captured streams in preference order (stderr first, then
-    stdout) in either form the two invocation styles produce: ``str`` from
-    ``subprocess.run(text=True)`` and ``bytes`` from ``Popen.communicate()``.
-    Decoding happens here, once, because the value is stored in the operation's
-    JSON ``data`` -- bytes would not survive json.dumps.
-
-    Returns:
-        str: The last non-empty line, or "" when the child said nothing.
-    """
-    for stream in streams:
-        if not stream:
-            continue
-        text = stream.decode("utf-8", errors="replace") if isinstance(stream, bytes) else stream
-        text = text.strip()
-        if text:
-            return text.splitlines()[-1].strip()
-    return ""
 
 
 def _schedule_service_retry(worker_fn, args, task_id, model_name, operation, result):
@@ -2334,7 +1686,7 @@ def _resubmit_service_task(worker_fn, args, task_id, model_name, operation):
         task_id=task_id,
         model_name=model_name,
         operation=operation,
-        complete_async_operation_fn=_complete_async_operation,
+        complete_async_operation_fn=foundation_state.complete_async_operation,
         retry_scheduler_fn=_schedule_service_retry,
     )
 
@@ -2414,13 +1766,13 @@ def _defer_download(dao, task_id, model_name, reason=None):
     # else: `data` is deliberately omitted. The column keeps what it holds, which
     # is the parameters the next attempt needs; only the retry timing is recorded.
 
-    for write_attempt in range(1, _STATE_UPDATE_ATTEMPTS + 1):
+    for write_attempt in range(1, foundation_state.STATE_UPDATE_ATTEMPTS + 1):
         if dao.update_async_operation(task_id, **write_fields):
             break
         AppLogger.warning(
             "Cannot record the download retry (attempt %d/%d): task_id=%s, model=%s",
             write_attempt,
-            _STATE_UPDATE_ATTEMPTS,
+            foundation_state.STATE_UPDATE_ATTEMPTS,
             task_id,
             model_name,
         )
@@ -2743,7 +2095,7 @@ def _resubmit_download_task(worker_fn, args, task_id, model_name, operation, def
                 task_id=task_id,
                 model_name=model_name,
                 operation=operation,
-                complete_async_operation_fn=_complete_async_operation,
+                complete_async_operation_fn=foundation_state.complete_async_operation,
                 deferred_fn=deferred_fn,
             )
         except Exception as exc:
@@ -2956,7 +2308,7 @@ def _trigger_model_start_background(task_id, model_name):
         task_id=task_id,
         model_name=model_name,
         operation=OperationType.START.value,
-        complete_async_operation_fn=_complete_async_operation,
+        complete_async_operation_fn=foundation_state.complete_async_operation,
         retry_scheduler_fn=_schedule_service_retry,
     )
 
@@ -2977,7 +2329,7 @@ def _defer_operation(dao, task_id, model_name, operation, state, reason):
         operation: Operation name ("delete", "start", or "stop")
         state: Mutable dict of operation.data (retry state)
         reason: The CLI's one-line explanation, already decoded by the caller
-            with _cli_reason -- this function has no opinion on which stream it
+            with cli_reason -- this function has no opinion on which stream it
             came from, or whether the child produced text or bytes
 
     Returns:
@@ -3047,7 +2399,7 @@ def _run_model_delete_task(task_id, model_name):
     """Worker function for the service thread executor to delete a resource.
 
     This runs in an executor thread; completion is applied by the caller via
-    _complete_async_operation after this returns its result dict.
+    foundation_state.complete_async_operation after this returns its result dict.
 
     A transient refusal (the lifecycle lock is held by another resource
     operation -- typically the download this delete must wait for) defers the
@@ -3078,10 +2430,10 @@ def _run_model_delete_task(task_id, model_name):
             AppLogger.info("Model delete completed for task_id: %s, model: %s", task_id, model_name)
             return {"status": "completed", "message": None}
 
-        if result.returncode == _CLI_EXIT_TEMPFAIL:
+        if result.returncode == foundation_util.CLI_EXIT_TEMPFAIL:
             return _defer_operation(
                 dao, task_id, model_name, "delete", state,
-                _cli_reason(result.stderr, result.stdout),
+                foundation_util.cli_reason(result.stderr, result.stdout),
             )
 
         error_msg = result.stderr or (
@@ -3128,7 +2480,7 @@ def _trigger_model_delete_background(task_id, model_name):
         task_id=task_id,
         model_name=model_name,
         operation="delete",
-        complete_async_operation_fn=_complete_async_operation,
+        complete_async_operation_fn=foundation_state.complete_async_operation,
         retry_scheduler_fn=_schedule_service_retry,
     )
 
@@ -3137,7 +2489,7 @@ def _run_model_start_task(task_id, model_name):
     """Worker function for the service thread executor to start a model via taosanodectl.
 
     This runs in an executor thread; completion is applied by the caller via
-    _complete_async_operation after this returns its result dict.
+    foundation_state.complete_async_operation after this returns its result dict.
 
     Uses Popen with start_new_session=True so the model service process is detached
     from the RESTful server's process group. This prevents the model service from
@@ -3229,9 +2581,9 @@ def _run_model_start_task(task_id, model_name):
             )
             return {"status": "completed", "message": None}
 
-        if returncode == _CLI_EXIT_TEMPFAIL:
+        if returncode == foundation_util.CLI_EXIT_TEMPFAIL:
             return _defer_operation(
-                dao, task_id, model_name, "start", state, _cli_reason(stderr)
+                dao, task_id, model_name, "start", state, foundation_util.cli_reason(stderr)
             )
 
         error_msg = stderr.decode(errors="replace").strip() if stderr else "Model start failed"
@@ -3289,15 +2641,11 @@ def _create_async_operation_task(request, model_name, operation, operation_type,
     # that is over) and answers the validators below, so the request and the
     # state machine judge the same, real state.
     live = foundation_util.live_worker_names()
-    model, state_error = _refresh_model_state(dao, model, live)
+    model, state_error = foundation_state.refresh_model_state(dao, model, live)
     if state_error:
-        AppLogger.error(
-            "%s request for model '%s' left undecided: %s, ip:%s",
-            operation.capitalize(),
-            model_name,
-            state_error,
-            request.remote_addr,
-        )
+        msg = f"{operation.capitalize()} request for model '{model_name}' left undecided: {state_error}, ip:{request.remote_addr}"
+        AppLogger.error(msg)
+
         return {
             "status": "error",
             "message": state_error,
@@ -3352,13 +2700,13 @@ def _create_async_operation_task(request, model_name, operation, operation_type,
     )
 
     dao.create_async_operation(op)
-    err = _advance_model_state(dao, model_name, operation_type, TaskStatus.QUEUED.value)
+    err = foundation_state.advance_model_state(dao, model_name, operation_type, TaskStatus.QUEUED.value)
     if err:
         # The transition was refused, so no worker will ever run this row. It is
         # dropped instead of left queued: an operation that is reported as
         # in-flight but never runs blocks the next attempt and misleads /status.
         dao.delete_async_operation(task_id)
-        return _state_conflict_response(operation, model_name, err, request.remote_addr)
+        return foundation_state.state_conflict_response(operation, model_name, err, request.remote_addr)
 
     # Spawn background process
     trigger_fn(task_id, model_name)
@@ -3591,7 +2939,7 @@ def _run_download_and_start_task(task_id, model_name, release, resource_base_url
         task_id=task_id,
         model_name=model_name,
         operation=OperationType.DOWNLOAD_START.value,
-        complete_async_operation_fn=_complete_async_operation,
+        complete_async_operation_fn=foundation_state.complete_async_operation,
         retry_scheduler_fn=_schedule_service_retry,
     )
     # Signal that outcome is owned by the next executor; this prevents double-write
@@ -3640,7 +2988,7 @@ def _trigger_model_download_start_background(task_id, model_name, release, resou
         task_id=task_id,
         model_name=model_name,
         operation=OperationType.DOWNLOAD_START.value,
-        complete_async_operation_fn=_complete_async_operation,
+        complete_async_operation_fn=foundation_state.complete_async_operation,
         deferred_fn=_download_deferred_handler(
             _run_download_and_start_task,
             args,
@@ -3830,7 +3178,7 @@ def download_and_start_foundation_model(request):
         # files instead; the same call repairs a stale `downloading` state. A
         # download is decided by the files and the CLI, so an unknown liveness
         # only means the cached flags stand.
-        model, state_error = _refresh_model_state(
+        model, state_error = foundation_state.refresh_model_state(
             dao, model, foundation_util.live_worker_names()
         )
         if state_error:
@@ -3840,7 +3188,7 @@ def download_and_start_foundation_model(request):
 
     # Reject intermediate states (starting, stopping, downloading, deleting).
     # ALLOWED_ACTIONS limits download_start to missing/idle; checking here before
-    # _advance_model_state means the caller gets a clear 400 instead of a state
+    # foundation_state.advance_model_state means the caller gets a clear 400 instead of a state
     # conflict error from the CAS path.
     if model:
         current_state = model.model_state or "missing"
@@ -3951,12 +3299,12 @@ def download_and_start_foundation_model(request):
     if rejection:
         return rejection
 
-    err = _advance_model_state(dao, model_name, OperationType.DOWNLOAD_START.value, TaskStatus.QUEUED.value)
+    err = foundation_state.advance_model_state(dao, model_name, OperationType.DOWNLOAD_START.value, TaskStatus.QUEUED.value)
     if err:
         # Claimed but refused: drop the row so the model is not left with a
         # queued download-and-start that no worker will ever pick up.
         dao.delete_async_operation(task_id)
-        return _state_conflict_response(
+        return foundation_state.state_conflict_response(
             "download and start", model_name, err, request.remote_addr
         )
     # Spawn the background download-then-start task.
@@ -4038,7 +3386,7 @@ def _runtime_delete_blocker(dao):
 
     downloading = sorted(
         {op.model_name for op in active if op.operation in DOWNLOAD_FAMILY}
-        | set(_cli_inflight_downloads())
+        | set(foundation_util.cli_inflight_downloads())
     )
     if downloading:
         return ("Cannot delete shared TSFM runtime while a download is in flight: " + ", ".join(downloading) )
@@ -4055,7 +3403,7 @@ def _runtime_delete_blocker(dao):
         if op.status == TaskStatus.INTERRUPTED.value and op.operation in DOWNLOAD_FAMILY
     }
     if interrupted_models:
-        task_file_present = set(_cli_task_file_resources()) & interrupted_models
+        task_file_present = set(foundation_util.cli_task_file_resources()) & interrupted_models
         if task_file_present:
             return (
                 "Cannot delete shared TSFM runtime: download process may still be "
@@ -4094,12 +3442,12 @@ def _start_delete_operation(model_name, message):
         status=TaskStatus.QUEUED.value,
     ))
 
-    err = _advance_model_state(dao, model_name, OperationType.DELETE.value, TaskStatus.QUEUED.value)
+    err = foundation_state.advance_model_state(dao, model_name, OperationType.DELETE.value, TaskStatus.QUEUED.value)
     if err:
         # Same rule as the model paths: nothing runs a row whose transition was
         # refused, so it is dropped rather than reported as in flight.
         dao.delete_async_operation(task_id)
-        return _state_conflict_response("delete", model_name, err, None)
+        return foundation_state.state_conflict_response("delete", model_name, err, None)
 
     _trigger_model_delete_background(task_id, model_name)
     return {
@@ -4196,7 +3544,7 @@ def resume_pending_delete_operations():
             task_id=op.task_id,
             model_name=op.model_name,
             operation=OperationType.DELETE.value,
-            complete_async_operation_fn=_complete_async_operation,
+            complete_async_operation_fn=foundation_state.complete_async_operation,
             retry_scheduler_fn=_schedule_service_retry,
         )
 
@@ -4245,7 +3593,7 @@ def _run_model_stop_task(task_id, model_name):
     """Worker function for the service thread executor to stop a model via taosanodectl.
 
     This runs in an executor thread; completion is applied by the caller via
-    _complete_async_operation after this returns its result dict.
+    foundation_state.complete_async_operation after this returns its result dict.
 
     A transient refusal (the lifecycle lock is held by another resource operation
     -- typically a download this stop must wait for) defers the task instead of
@@ -4274,10 +3622,10 @@ def _run_model_stop_task(task_id, model_name):
             AppLogger.info( "Model stop completed for task_id: %s, model: %s", task_id, model_name)
             return {"status": "completed", "message": None}
 
-        if result.returncode == _CLI_EXIT_TEMPFAIL:
+        if result.returncode == foundation_util.CLI_EXIT_TEMPFAIL:
             return _defer_operation(
                 dao, task_id, model_name, "stop", state,
-                _cli_reason(result.stderr, result.stdout),
+                foundation_util.cli_reason(result.stderr, result.stdout),
             )
 
         error_msg = result.stderr or "Model stop failed"
@@ -4321,7 +3669,7 @@ def _trigger_model_stop_background(task_id, model_name):
         task_id=task_id,
         model_name=model_name,
         operation=OperationType.STOP.value,
-        complete_async_operation_fn=_complete_async_operation,
+        complete_async_operation_fn=foundation_state.complete_async_operation,
         retry_scheduler_fn=_schedule_service_retry,
     )
 

@@ -37,13 +37,18 @@
 #include <gtest/gtest.h>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <string>
+#include <vector>
 
 extern "C" {
 #include "mndDef.h"
 #include "mndInt.h"
+#include "mndPrivilege.h"
 #include "mndSync.h"
+#include "mndToken.h"
 #include "mndTrans.h"
+#include "mndUser.h"
 #include "mndXnode.h"
 #include "sdb.h"
 #include "taoserror.h"
@@ -257,6 +262,508 @@ TEST(XnodeResponseTest, UndrainWithRemainingJobsReturnsCodeAndDetail) {
   EXPECT_STREQ(static_cast<const char *>(request.info.rsp), detail);
   tjsonDelete(response);
   rpcFreeCont(request.info.rsp);
+}
+
+static constexpr EQueueType kXnodeCallWorker = QUEUE_MAX;
+
+struct QueuedXnodeCreateRequest {
+  EQueueType queue;
+  SRpcMsg message;
+  std::vector<char> content;
+};
+
+struct XnodeCreateHandlerHarness {
+  SMnode *node = nullptr;
+  int32_t writes = 0;
+  int32_t writesAtHttp = -1;
+  int32_t transactionError = 0;
+  int32_t queueError = 0;
+  int32_t taskCheckError = 0;
+  bool leader = true;
+  std::deque<QueuedXnodeCreateRequest> queued;
+  EQueueType activeQueue = kXnodeCallWorker;
+  EQueueType transactionQueue = XNODE_TASK_CHECK_QUEUE;
+  EQueueType tokenQueue = XNODE_TASK_CHECK_QUEUE;
+  EQueueType taskCheckQueue = WRITE_QUEUE;
+  EQueueType targetCheckQueue = WRITE_QUEUE;
+  int32_t taskChecks = 0;
+  int32_t targetChecks = 0;
+  int32_t tokenCreates = 0;
+  int32_t transactions = 0;
+};
+
+static XnodeCreateHandlerHarness *activeXnodeCreateHarness = nullptr;
+static SUserObj fakeXnodeCreateUser = {};
+
+static bool fakeXnodeLeader(SMnode *) { return activeXnodeCreateHarness->leader; }
+
+static int32_t runFakeXnodeWrite(void *mgmt, FMndXnodeWrite writeFp, void *arg) {
+  auto *harness = static_cast<XnodeCreateHandlerHarness *>(mgmt);
+  EQueueType caller = harness->activeQueue;
+  EXPECT_NE(caller, WRITE_QUEUE);
+  ++harness->writes;
+  harness->activeQueue = WRITE_QUEUE;
+  terrno = 0;
+  int32_t code = writeFp(harness->node, arg);
+  harness->activeQueue = caller;
+  return code;
+}
+
+static int32_t captureXnodeCreateQueue(void *pMgmt, EQueueType queue, SRpcMsg *pMsg) {
+  auto *harness = static_cast<XnodeCreateHandlerHarness *>(pMgmt);
+  if (harness->queueError != 0) return harness->queueError;
+  QueuedXnodeCreateRequest request = {};
+  request.queue = queue;
+  request.message = *pMsg;
+  request.content.assign(static_cast<const char *>(pMsg->pCont),
+                         static_cast<const char *>(pMsg->pCont) + pMsg->contLen);
+  harness->queued.push_back(std::move(request));
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t acquireFakeXnodeCreateUser(SMnode *, const char *, SUserObj **ppUser) {
+  *ppUser = &fakeXnodeCreateUser;
+  return TSDB_CODE_SUCCESS;
+}
+
+static void releaseFakeXnodeCreateUser(SMnode *, SUserObj *) {}
+
+static int32_t createFakeXnodeTaskToken(SMnode *, SRpcMsg *, const SUserObj *, char **ppToken) {
+  ++activeXnodeCreateHarness->tokenCreates;
+  activeXnodeCreateHarness->tokenQueue = activeXnodeCreateHarness->activeQueue;
+  *ppToken = static_cast<char *>(taosMemoryMalloc(sizeof("task-token")));
+  if (*ppToken != nullptr) memcpy(*ppToken, "task-token", sizeof("task-token"));
+  return *ppToken == nullptr ? terrno : TSDB_CODE_SUCCESS;
+}
+
+static SJson *captureXnodeTaskCheck(const char *url, EHttpType, int64_t, const char *, int64_t) {
+  activeXnodeCreateHarness->writesAtHttp = activeXnodeCreateHarness->writes;
+  SJson *response = tjsonCreateObject();
+  if (response == nullptr) return nullptr;
+  if (strstr(url, "/task/rdb-target-conflict") != nullptr) {
+    ++activeXnodeCreateHarness->targetChecks;
+    activeXnodeCreateHarness->targetCheckQueue = activeXnodeCreateHarness->activeQueue;
+    if (tjsonAddBoolToObject(response, "conflict", false) != TSDB_CODE_SUCCESS) {
+      tjsonDelete(response);
+      return nullptr;
+    }
+  } else {
+    ++activeXnodeCreateHarness->taskChecks;
+    activeXnodeCreateHarness->taskCheckQueue = activeXnodeCreateHarness->activeQueue;
+    if (activeXnodeCreateHarness->taskCheckError != 0) {
+      tjsonDelete(response);
+      terrno = activeXnodeCreateHarness->taskCheckError;
+      return nullptr;
+    }
+  }
+  return response;
+}
+
+static STrans *captureXnodeCreateTransaction(SMnode *, ETrnPolicy, ETrnConflct, const SRpcMsg *, const char *) {
+  ++activeXnodeCreateHarness->transactions;
+  activeXnodeCreateHarness->transactionQueue = activeXnodeCreateHarness->activeQueue;
+  terrno = activeXnodeCreateHarness->transactionError;
+  return nullptr;
+}
+
+class XnodeCreateHandlerTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    savedErrno_ = terrno;
+    SSdbOpt options = {};
+    options.path = TD_TMP_DIR_PATH "xnode_create_handler";
+    options.pMnode = &node_;
+    taosRemoveDir(options.path);
+    node_.deploy = true;
+    node_.pSdb = sdbInit(&options);
+    ASSERT_NE(node_.pSdb, nullptr);
+    ASSERT_EQ(mndInitTrans(&node_), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(mndInitXnode(&node_), TSDB_CODE_SUCCESS);
+
+    fakeXnodeCreateUser = {};
+    fakeXnodeCreateUser.uid = 1;
+    fakeXnodeCreateUser.acctId = 1;
+    fakeXnodeCreateUser.enable = true;
+    fakeXnodeCreateUser.superUser = true;
+    fakeXnodeCreateUser.passwordLifeTime = -1;
+    tstrncpy(fakeXnodeCreateUser.user, "root", sizeof(fakeXnodeCreateUser.user));
+
+    node_.msgCb.mgmt = &harness_;
+    node_.msgCb.putToQueueFp = captureXnodeCreateQueue;
+    node_.runXnodeWrite = runFakeXnodeWrite;
+    harness_.node = &node_;
+    activeXnodeCreateHarness = &harness_;
+    stub_.set(mndIsLeader, fakeXnodeLeader);
+    stub_.set(mndAcquireUser, acquireFakeXnodeCreateUser);
+    stub_.set(mndReleaseUser, releaseFakeXnodeCreateUser);
+    stub_.set(mndXnodeEnsureUserTaskToken, createFakeXnodeTaskToken);
+    stub_.set(mndSendReqRetJson, captureXnodeTaskCheck);
+    stub_.set(mndTransCreate, captureXnodeCreateTransaction);
+  }
+
+  void TearDown() override {
+    stub_.reset(mndIsLeader);
+    stub_.reset(mndTransCreate);
+    stub_.reset(mndSendReqRetJson);
+    stub_.reset(mndXnodeEnsureUserTaskToken);
+    stub_.reset(mndReleaseUser);
+    stub_.reset(mndAcquireUser);
+    activeXnodeCreateHarness = nullptr;
+    if (node_.pSdb != nullptr) sdbCleanup(node_.pSdb);
+    taosRemoveDir(TD_TMP_DIR_PATH "xnode_create_handler");
+    terrno = savedErrno_;
+  }
+
+  void SeedTask(int8_t type, const char *sink, const char *name = "control-task") {
+    SXnodeTaskObj task = {};
+    task.id = 1;
+    task.type = type;
+    task.name = (char *)name;
+    task.nameLen = strlen(task.name) + 1;
+    task.sourceType = XNODE_TASK_SOURCE_DSN;
+    task.sourceDsn = (char *)"tmq:///source";
+    task.sourceDsnLen = strlen(task.sourceDsn) + 1;
+    task.sinkType = XNODE_TASK_SINK_DSN;
+    task.sinkDsn = (char *)sink;
+    task.sinkDsnLen = strlen(sink) + 1;
+    task.createdBy = (char *)"root";
+    task.createdByLen = strlen(task.createdBy) + 1;
+    task.desiredState = XNODE_TASK_DESIRED_STATE_STOPPED;
+    SSdbRaw *raw = mndXnodeTaskActionEncode(&task);
+    ASSERT_NE(raw, nullptr);
+    ASSERT_EQ(sdbSetRawStatus(raw, SDB_STATUS_READY), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(sdbWrite(node_.pSdb, raw), TSDB_CODE_SUCCESS);
+    harness_.transactionError = TSDB_CODE_MND_TRANS_CONFLICT;
+  }
+
+  template <typename Request>
+  int32_t ProcessControl(tmsg_t type, Request *control, int32_t (*serialize)(void *, int32_t, Request *)) {
+    int32_t size = serialize(nullptr, 0, control);
+    if (size <= 0) return TSDB_CODE_INVALID_MSG;
+    std::vector<char> content(size);
+    if (serialize(content.data(), size, control) != size) return TSDB_CODE_INVALID_MSG;
+    SRpcMsg request = {};
+    request.msgType = type;
+    request.pCont = content.data();
+    request.contLen = size;
+    request.info.node = &node_;
+    tstrncpy(request.info.conn.user, "root", sizeof(request.info.conn.user));
+    MndMsgFp handler = node_.msgFp[TMSG_INDEX(type)];
+    int32_t code = handler == nullptr ? TSDB_CODE_INVALID_MSG : handler(&request);
+    rpcFreeCont(request.info.rsp);
+    return code;
+  }
+
+  SRpcMsg CreateRequest(bool databaseSink, std::vector<char> *content, const char *dsn = "mysql://localhost/database") {
+    SMCreateXnodeTaskReq create = {};
+    const char *name = databaseSink ? "database-task" : "dsn-task";
+    const char *source = "tmq:///source";
+    const char *sink = databaseSink ? "analytics" : dsn;
+    create.name = xCreateCowStr(strlen(name), (char *)name, false);
+    create.source = xCreateTaskSource(XNODE_TASK_SOURCE_DSN, strlen(source), (char *)source);
+    create.sink = xCreateTaskSink(databaseSink ? XNODE_TASK_SINK_DATABASE : XNODE_TASK_SINK_DSN, strlen(sink),
+                                  (char *)sink);
+    int32_t size = tSerializeSMCreateXnodeTaskReq(nullptr, 0, &create);
+    EXPECT_GT(size, 0);
+    content->resize(size);
+    EXPECT_EQ(tSerializeSMCreateXnodeTaskReq(content->data(), size, &create), size);
+    tFreeSMCreateXnodeTaskReq(&create);
+
+    SRpcMsg request = {};
+    request.msgType = TDMT_MND_CREATE_XNODE_TASK;
+    request.pCont = content->data();
+    request.contLen = content->size();
+    request.info.node = &node_;
+    tstrncpy(request.info.conn.user, "root", sizeof(request.info.conn.user));
+    return request;
+  }
+
+  int32_t ProcessNextQueuedRequest() {
+    if (harness_.queued.empty()) return TSDB_CODE_INVALID_MSG;
+    QueuedXnodeCreateRequest queued = std::move(harness_.queued.front());
+    harness_.queued.pop_front();
+    harness_.activeQueue = queued.queue;
+    SRpcMsg request = queued.message;
+    request.pCont = queued.content.data();
+    request.contLen = queued.content.size();
+    MndMsgFp handler = node_.msgFp[TMSG_INDEX(TDMT_MND_CREATE_XNODE_TASK)];
+    EXPECT_NE(handler, nullptr);
+    return handler == nullptr ? TSDB_CODE_INVALID_MSG : handler(&request);
+  }
+
+  SMnode node_ = {};
+  XnodeCreateHandlerHarness harness_;
+  int32_t savedErrno_ = 0;
+  Stub stub_;
+};
+
+TEST_F(XnodeCreateHandlerTest, LegacyReplicaStartChecksOffWriteThreadAndCommitsOnWriteThread) {
+  SeedTask(XNODE_TASK_TYPE_REPLICA, "analytics");
+  SMStartXnodeTaskReq start = {};
+  start.tid = 1;
+  EXPECT_EQ(ProcessControl(TDMT_MND_START_XNODE_TASK, &start, tSerializeSMStartXnodeTaskReq),
+            TSDB_CODE_MND_TRANS_CONFLICT);
+  EXPECT_EQ(harness_.tokenCreates, 1);
+  EXPECT_EQ(harness_.tokenQueue, WRITE_QUEUE);
+  EXPECT_EQ(harness_.writes, 2);
+  EXPECT_EQ(harness_.writesAtHttp, 1);
+  EXPECT_EQ(harness_.taskChecks, 1);
+  EXPECT_NE(harness_.taskCheckQueue, WRITE_QUEUE);
+  EXPECT_EQ(harness_.transactions, 1);
+  EXPECT_EQ(harness_.transactionQueue, WRITE_QUEUE);
+}
+
+TEST_F(XnodeCreateHandlerTest, LegacyReplicaStartStopsBeforeCommitOnCheckFailure) {
+  SeedTask(XNODE_TASK_TYPE_REPLICA, "analytics");
+  harness_.taskCheckError = TSDB_CODE_MND_XNODE_URL_RESP_TIMEOUT;
+  SMStartXnodeTaskReq start = {};
+  start.tid = 1;
+  EXPECT_EQ(ProcessControl(TDMT_MND_START_XNODE_TASK, &start, tSerializeSMStartXnodeTaskReq), harness_.taskCheckError);
+  EXPECT_EQ(harness_.writes, 1);
+  EXPECT_EQ(harness_.taskChecks, 1);
+  EXPECT_EQ(harness_.transactions, 0);
+}
+
+TEST_F(XnodeCreateHandlerTest, StartAndStopDoNotNotifyXnodedAfterFailedWrite) {
+  SeedTask(XNODE_TASK_TYPE_NORMAL, "taos:///analytics");
+  SMStartXnodeTaskReq task = {};
+  task.tid = 1;
+  EXPECT_EQ(ProcessControl(TDMT_MND_START_XNODE_TASK, &task, tSerializeSMStartXnodeTaskReq),
+            TSDB_CODE_MND_TRANS_CONFLICT);
+  EXPECT_EQ(harness_.transactionQueue, WRITE_QUEUE);
+  EXPECT_EQ(ProcessControl(TDMT_MND_STOP_XNODE_TASK, &task, tSerializeSMStopXnodeTaskReq),
+            TSDB_CODE_MND_TRANS_CONFLICT);
+  EXPECT_EQ(harness_.transactionQueue, WRITE_QUEUE);
+  EXPECT_EQ(harness_.writes, 2);
+  EXPECT_EQ(harness_.transactions, 2);
+  EXPECT_EQ(harness_.taskChecks, 0);
+}
+
+TEST_F(XnodeCreateHandlerTest, NormalDropNotifiesXnodedBeforeWrite) {
+  SeedTask(XNODE_TASK_TYPE_NORMAL, "taos:///analytics");
+  SMDropXnodeTaskReq drop = {};
+  drop.id = 1;
+  EXPECT_EQ(ProcessControl(TDMT_MND_DROP_XNODE_TASK, &drop, tSerializeSMDropXnodeTaskReq), TSDB_CODE_MND_TRANS_CONFLICT);
+  EXPECT_EQ(harness_.taskChecks, 1);
+  EXPECT_EQ(harness_.writesAtHttp, 0);
+  EXPECT_NE(harness_.taskCheckQueue, WRITE_QUEUE);
+  EXPECT_EQ(harness_.transactions, 1);
+  EXPECT_EQ(harness_.transactionQueue, WRITE_QUEUE);
+}
+
+TEST_F(XnodeCreateHandlerTest, RdbDropPersistsDeletingBeforeNotifyingXnoded) {
+  SeedTask(XNODE_TASK_TYPE_NORMAL, "mysql://localhost/database");
+  SMDropXnodeTaskReq drop = {};
+  drop.id = 1;
+  EXPECT_EQ(ProcessControl(TDMT_MND_DROP_XNODE_TASK, &drop, tSerializeSMDropXnodeTaskReq), TSDB_CODE_MND_TRANS_CONFLICT);
+  EXPECT_EQ(harness_.taskChecks, 0);
+  EXPECT_EQ(harness_.transactions, 1);
+  EXPECT_EQ(harness_.transactionQueue, WRITE_QUEUE);
+}
+
+TEST_F(XnodeCreateHandlerTest, DrainCompletesHttpBeforeDelegatingMetadataWrite) {
+  SXnodeObj node = {};
+  node.id = 1;
+  node.url = (char *)"localhost:6055";
+  node.urlLen = strlen(node.url) + 1;
+  SSdbRaw *raw = mndXnodeActionEncode(&node);
+  ASSERT_NE(raw, nullptr);
+  ASSERT_EQ(sdbSetRawStatus(raw, SDB_STATUS_READY), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(sdbWrite(node_.pSdb, raw), TSDB_CODE_SUCCESS);
+  harness_.transactionError = TSDB_CODE_MND_TRANS_CONFLICT;
+  SMDrainXnodeReq drain = {};
+  drain.xnodeId = node.id;
+  EXPECT_EQ(ProcessControl(TDMT_MND_DRAIN_XNODE, &drain, tSerializeSMDrainXnodeReq), TSDB_CODE_MND_TRANS_CONFLICT);
+  EXPECT_EQ(harness_.writesAtHttp, 0);
+  EXPECT_NE(harness_.taskCheckQueue, WRITE_QUEUE);
+  EXPECT_EQ(harness_.transactions, 1);
+  EXPECT_EQ(harness_.transactionQueue, WRITE_QUEUE);
+}
+
+TEST_F(XnodeCreateHandlerTest, AgentCreateRequiresSuccessfulWriteBeforeHttp) {
+  harness_.transactionError = TSDB_CODE_MND_TRANS_CONFLICT;
+  SMCreateXnodeAgentReq agent = {};
+  agent.name = xCreateCowStr(5, (char *)"agent", false);
+  EXPECT_EQ(ProcessControl(TDMT_MND_CREATE_XNODE_AGENT, &agent, tSerializeSMCreateXnodeAgentReq),
+            TSDB_CODE_MND_TRANS_CONFLICT);
+  EXPECT_EQ(harness_.writesAtHttp, -1);
+  EXPECT_EQ(harness_.transactions, 1);
+  EXPECT_EQ(harness_.transactionQueue, WRITE_QUEUE);
+  tFreeSMCreateXnodeAgentReq(&agent);
+}
+
+TEST_F(XnodeCreateHandlerTest, LeadershipLossPreventsDelegatedWrite) {
+  SeedTask(XNODE_TASK_TYPE_NORMAL, "taos:///analytics");
+  harness_.leader = false;
+  SMStopXnodeTaskReq stop = {};
+  stop.tid = 1;
+  EXPECT_EQ(ProcessControl(TDMT_MND_STOP_XNODE_TASK, &stop, tSerializeSMStopXnodeTaskReq), TSDB_CODE_SYN_NOT_LEADER);
+  EXPECT_EQ(harness_.writes, 1);
+  EXPECT_EQ(harness_.transactions, 0);
+  EXPECT_EQ(harness_.taskChecks, 0);
+}
+
+TEST_F(XnodeCreateHandlerTest, DsnCheckedOnCallerBeforeSingleWriteHandoff) {
+  std::vector<char> content;
+  SRpcMsg request = CreateRequest(false, &content, "taos:///analytics");
+  request.info.handle = &harness_;
+  request.info.rsp = content.data();
+  request.info.rspLen = content.size();
+  MndMsgFp handler = node_.msgFp[TMSG_INDEX(TDMT_MND_CREATE_XNODE_TASK)];
+  ASSERT_NE(handler, nullptr);
+  EXPECT_EQ(handler(&request), TSDB_CODE_ACTION_IN_PROGRESS);
+  EXPECT_EQ(harness_.writes, 0);
+  EXPECT_EQ(harness_.tokenCreates, 0);
+  EXPECT_EQ(harness_.taskChecks, 1);
+  EXPECT_EQ(harness_.taskCheckQueue, kXnodeCallWorker);
+  EXPECT_EQ(harness_.transactions, 0);
+  ASSERT_EQ(harness_.queued.size(), 1);
+  const auto &queued = harness_.queued.front();
+  EXPECT_EQ(queued.queue, WRITE_QUEUE);
+  EXPECT_EQ(queued.content, content);
+  EXPECT_EQ(queued.message.info.handle, request.info.handle);
+  EXPECT_EQ(queued.message.info.rsp, nullptr);
+  EXPECT_EQ(queued.message.info.rspLen, 0);
+  EXPECT_EQ(queued.message.xnodeTaskCheckVersion, XNODE_TASK_CHECK_CREATE_VALIDATED);
+  EXPECT_EQ(ProcessNextQueuedRequest(), TSDB_CODE_MND_RETURN_VALUE_NULL);
+  EXPECT_EQ(harness_.taskChecks, 1);
+  EXPECT_EQ(harness_.transactions, 1);
+  EXPECT_EQ(harness_.transactionQueue, WRITE_QUEUE);
+}
+
+TEST_F(XnodeCreateHandlerTest, WriteRechecksNameAfterTaskCheck) {
+  std::vector<char> content;
+  SRpcMsg request = CreateRequest(false, &content, "taos:///analytics");
+  MndMsgFp handler = node_.msgFp[TMSG_INDEX(TDMT_MND_CREATE_XNODE_TASK)];
+  ASSERT_NE(handler, nullptr);
+  ASSERT_EQ(handler(&request), TSDB_CODE_ACTION_IN_PROGRESS);
+  SeedTask(XNODE_TASK_TYPE_NORMAL, "taos:///another", "dsn-task");
+  EXPECT_EQ(ProcessNextQueuedRequest(), TSDB_CODE_MND_XNODE_TASK_ALREADY_EXIST);
+  EXPECT_EQ(harness_.taskChecks, 1);
+  EXPECT_EQ(harness_.transactions, 0);
+}
+
+TEST_F(XnodeCreateHandlerTest, RejectsMismatchedCheckStages) {
+  std::vector<char> content;
+  MndMsgFp handler = node_.msgFp[TMSG_INDEX(TDMT_MND_CREATE_XNODE_TASK)];
+  ASSERT_NE(handler, nullptr);
+  SRpcMsg request = CreateRequest(true, &content);
+  request.xnodeTaskCheckVersion = XNODE_TASK_CHECK_CREATE_VALIDATED;
+  EXPECT_EQ(handler(&request), TSDB_CODE_INVALID_MSG);
+  request = CreateRequest(false, &content);
+  request.xnodeTaskCheckVersion = XNODE_TASK_CHECK_CREATE_VALIDATED;
+  EXPECT_EQ(handler(&request), TSDB_CODE_INVALID_MSG);
+  request = CreateRequest(false, &content, "taos:///analytics");
+  request.xnodeTaskCheckVersion = 1;
+  EXPECT_EQ(handler(&request), TSDB_CODE_INVALID_MSG);
+  EXPECT_TRUE(harness_.queued.empty());
+  EXPECT_EQ(harness_.taskChecks, 0);
+  EXPECT_EQ(harness_.transactions, 0);
+}
+
+TEST_F(XnodeCreateHandlerTest, FailedCheckOrHandoffDoesNotCreateTask) {
+  std::vector<char> content;
+  SRpcMsg request = CreateRequest(false, &content, "taos:///analytics");
+  MndMsgFp handler = node_.msgFp[TMSG_INDEX(TDMT_MND_CREATE_XNODE_TASK)];
+  ASSERT_NE(handler, nullptr);
+  harness_.taskCheckError = TSDB_CODE_MND_XNODE_URL_RESP_TIMEOUT;
+  EXPECT_EQ(handler(&request), harness_.taskCheckError);
+  EXPECT_TRUE(harness_.queued.empty());
+  harness_.taskCheckError = 0;
+  harness_.queueError = TSDB_CODE_MNODE_STOPPED;
+  EXPECT_EQ(handler(&request), harness_.queueError);
+  EXPECT_TRUE(harness_.queued.empty());
+  EXPECT_EQ(harness_.transactions, 0);
+}
+
+TEST_F(XnodeCreateHandlerTest, LeadershipLossPreventsDatabaseTokenAndCheck) {
+  std::vector<char> content;
+  SRpcMsg request = CreateRequest(true, &content);
+  MndMsgFp handler = node_.msgFp[TMSG_INDEX(TDMT_MND_CREATE_XNODE_TASK)];
+  ASSERT_NE(handler, nullptr);
+  harness_.leader = false;
+  EXPECT_EQ(handler(&request), TSDB_CODE_SYN_NOT_LEADER);
+  EXPECT_EQ(harness_.tokenCreates, 0);
+  EXPECT_EQ(harness_.taskChecks, 0);
+  EXPECT_TRUE(harness_.queued.empty());
+}
+
+TEST_F(XnodeCreateHandlerTest, DatabaseSinkDelegatesTokenBeforeCheckAndQueuesNormalizedTask) {
+  std::vector<char> content;
+  SRpcMsg request = CreateRequest(true, &content);
+  MndMsgFp handler = node_.msgFp[TMSG_INDEX(TDMT_MND_CREATE_XNODE_TASK)];
+  ASSERT_NE(handler, nullptr);
+
+  EXPECT_EQ(handler(&request), TSDB_CODE_ACTION_IN_PROGRESS);
+  EXPECT_EQ(harness_.writes, 1);
+  EXPECT_EQ(harness_.tokenCreates, 1);
+  EXPECT_EQ(harness_.tokenQueue, WRITE_QUEUE);
+  EXPECT_EQ(harness_.writesAtHttp, 1);
+  EXPECT_EQ(harness_.taskChecks, 1);
+  EXPECT_EQ(harness_.taskCheckQueue, kXnodeCallWorker);
+  EXPECT_EQ(harness_.transactions, 0);
+  ASSERT_EQ(harness_.queued.size(), 1);
+  EXPECT_EQ(harness_.queued.front().queue, WRITE_QUEUE);
+  auto &queued = harness_.queued.front();
+  EXPECT_EQ(queued.message.xnodeTaskCheckVersion, XNODE_TASK_CHECK_CREATE_VALIDATED);
+  SMCreateXnodeTaskReq normalized = {};
+  ASSERT_EQ(tDeserializeSMCreateXnodeTaskReq(queued.content.data(), queued.content.size(), &normalized), 0);
+  EXPECT_EQ(normalized.sink.type, XNODE_TASK_SINK_DSN);
+  EXPECT_STREQ(normalized.sink.cstr.ptr, "taos:///analytics?bearer_token=task-token&subject_encoded=true");
+  tFreeSMCreateXnodeTaskReq(&normalized);
+
+  EXPECT_EQ(ProcessNextQueuedRequest(), TSDB_CODE_MND_RETURN_VALUE_NULL);
+  EXPECT_EQ(harness_.tokenCreates, 1);
+  EXPECT_EQ(harness_.taskChecks, 1);
+  EXPECT_EQ(harness_.transactions, 1);
+  EXPECT_EQ(harness_.transactionQueue, WRITE_QUEUE);
+}
+
+TEST_F(XnodeCreateHandlerTest, RdbTargetCheckReturnsToWriteQueueBeforeTransactionCreation) {
+  std::vector<char> content;
+  SRpcMsg request = CreateRequest(false, &content);
+  MndMsgFp handler = node_.msgFp[TMSG_INDEX(TDMT_MND_CREATE_XNODE_TASK)];
+  ASSERT_NE(handler, nullptr);
+
+  EXPECT_EQ(handler(&request), TSDB_CODE_ACTION_IN_PROGRESS);
+  EXPECT_EQ(harness_.writes, 0);
+  EXPECT_EQ(harness_.taskChecks, 0);
+  EXPECT_EQ(harness_.transactions, 0);
+  ASSERT_EQ(harness_.queued.size(), 1);
+  EXPECT_EQ(harness_.queued.front().queue, XNODE_TASK_CHECK_QUEUE);
+
+  EXPECT_EQ(ProcessNextQueuedRequest(), TSDB_CODE_ACTION_IN_PROGRESS);
+  EXPECT_EQ(harness_.taskChecks, 1);
+  EXPECT_EQ(harness_.taskCheckQueue, XNODE_TASK_CHECK_QUEUE);
+  EXPECT_EQ(harness_.targetChecks, 1);
+  EXPECT_EQ(harness_.targetCheckQueue, XNODE_TASK_CHECK_QUEUE);
+  EXPECT_EQ(harness_.transactions, 0);
+  ASSERT_EQ(harness_.queued.size(), 1);
+  EXPECT_EQ(harness_.queued.front().queue, WRITE_QUEUE);
+
+  EXPECT_EQ(ProcessNextQueuedRequest(), TSDB_CODE_MND_RETURN_VALUE_NULL);
+  EXPECT_EQ(harness_.transactions, 1);
+  EXPECT_EQ(harness_.transactionQueue, WRITE_QUEUE);
+}
+
+TEST_F(XnodeCreateHandlerTest, RdbVersionChangeRequiresNewCheckBeforeWrite) {
+  std::vector<char> content;
+  SRpcMsg request = CreateRequest(false, &content);
+  MndMsgFp handler = node_.msgFp[TMSG_INDEX(TDMT_MND_CREATE_XNODE_TASK)];
+  ASSERT_NE(handler, nullptr);
+  ASSERT_EQ(handler(&request), TSDB_CODE_ACTION_IN_PROGRESS);
+  ASSERT_EQ(ProcessNextQueuedRequest(), TSDB_CODE_ACTION_IN_PROGRESS);
+  ++node_.xnodeRdbTargetVersion;
+  ASSERT_EQ(ProcessNextQueuedRequest(), TSDB_CODE_ACTION_IN_PROGRESS);
+  ASSERT_EQ(harness_.queued.size(), 1);
+  EXPECT_EQ(harness_.queued.front().queue, XNODE_TASK_CHECK_QUEUE);
+  EXPECT_EQ(harness_.queued.front().message.xnodeTaskCheckAttempts, 2);
+  EXPECT_EQ(harness_.transactions, 0);
+  ASSERT_EQ(ProcessNextQueuedRequest(), TSDB_CODE_ACTION_IN_PROGRESS);
+  EXPECT_EQ(harness_.targetChecks, 2);
+  EXPECT_EQ(ProcessNextQueuedRequest(), TSDB_CODE_MND_RETURN_VALUE_NULL);
+  EXPECT_EQ(harness_.transactions, 1);
+  EXPECT_EQ(harness_.transactionQueue, WRITE_QUEUE);
 }
 
 class XnodeProductionTest : public ::testing::Test {

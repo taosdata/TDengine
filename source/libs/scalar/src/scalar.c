@@ -2614,6 +2614,136 @@ static int32_t sclConvertOpParamsNchar(SOperatorNode *node,
   return TSDB_CODE_SUCCESS;
 }
 
+static bool sclIsJsonPathInWithValueList(const SOperatorNode *node) {
+  if (node == NULL || (node->opType != OP_TYPE_IN && node->opType != OP_TYPE_NOT_IN)) {
+    return false;
+  }
+  if (node->pLeft == NULL || nodeType(node->pLeft) != QUERY_NODE_OPERATOR) {
+    return false;
+  }
+  const SOperatorNode *pLeft = (const SOperatorNode *)node->pLeft;
+  if (pLeft->opType != OP_TYPE_JSON_GET_VALUE) {
+    return false;
+  }
+  if (node->pRight == NULL || nodeType(node->pRight) != QUERY_NODE_NODE_LIST) {
+    return false;
+  }
+  const SNodeListNode *pList = (const SNodeListNode *)node->pRight;
+  return pList->pNodeList != NULL && LIST_LENGTH(pList->pNodeList) > 0;
+}
+
+// JSON path values use a tagged JSON representation, which the generic IN hash
+// conversion cannot build. Evaluate the list as JSON equality comparisons so the
+// non-index (full scan) path still executes the condition correctly.
+static int32_t sclExecJsonPathIn(SOperatorNode *node, SScalarCtx *ctx, SScalarParam *output) {
+  int32_t      code = TSDB_CODE_SUCCESS;
+  bool         isIn = (node->opType == OP_TYPE_IN);
+  SScalarParam left = {0};
+  uint8_t     *state = NULL;
+  int32_t      rowNum = 0;
+
+  if (node->flag & OPERATOR_FLAG_NEGATIVE_OP) {
+    isIn = !isIn;
+  }
+  SCL_ERR_JRET(sclInitParam(node->pLeft, &left, ctx, &rowNum));
+  if (left.columnData == NULL) {
+    code = TSDB_CODE_QRY_INVALID_INPUT;
+    goto _return;
+  }
+  rowNum = left.numOfRows;
+  SDataType boolType = {.type = TSDB_DATA_TYPE_BOOL, .bytes = tDataTypes[TSDB_DATA_TYPE_BOOL].bytes};
+  if (output->columnData == NULL) {
+    SCL_ERR_JRET(sclCreateColumnInfoData(&boolType, rowNum, output));
+  } else {
+    SCL_ERR_JRET(colInfoDataEnsureCapacity(output->columnData, rowNum, true));
+  }
+  output->numOfRows = rowNum;
+  output->numOfQualified = 0;
+  if (rowNum <= 0) {
+    goto _return;
+  }
+
+  state = taosMemoryCalloc(rowNum, sizeof(uint8_t));
+  if (state == NULL) {
+    code = terrno;
+    goto _return;
+  }
+
+  SNodeListNode *pList = (SNodeListNode *)node->pRight;
+  if (pList->node.hasNull) {
+    for (int32_t r = 0; r < rowNum; ++r) {
+      state[r] = 2;  // no match yet, null element present
+    }
+  }
+
+  SNode *item = NULL;
+  FOREACH(item, pList->pNodeList) {
+    if (item == NULL) {
+      continue;
+    }
+    if (SCL_IS_NULL_VALUE_NODE(item)) {
+      for (int32_t r = 0; r < rowNum; ++r) {
+        if (state[r] == 0) state[r] = 2;
+      }
+      continue;
+    }
+
+    SScalarParam right = {0};
+    SScalarParam cmp = {0};
+    int32_t      itemRows = 0;
+    int32_t      initCode = sclInitParam(item, &right, ctx, &itemRows);
+    if (initCode != TSDB_CODE_SUCCESS) {
+      sclFreeParam(&right);
+      code = initCode;
+      goto _return;
+    }
+    setTzCharset(&right, node->tz, node->charsetCxt);
+    initCode = sclCreateColumnInfoData(&boolType, rowNum, &cmp);
+    if (initCode != TSDB_CODE_SUCCESS) {
+      sclFreeParam(&right);
+      code = initCode;
+      goto _return;
+    }
+    initCode = vectorCompareImpl(&left, &right, &cmp, -1, -1, OP_TYPE_EQUAL);
+    if (initCode != TSDB_CODE_SUCCESS) {
+      sclFreeParam(&right);
+      sclFreeParam(&cmp);
+      code = initCode;
+      goto _return;
+    }
+    for (int32_t r = 0; r < rowNum; ++r) {
+      if (state[r] == 1) {
+        continue;
+      }
+      if (colDataIsNull_s(cmp.columnData, r)) {
+        if (state[r] == 0) state[r] = 2;
+      } else {
+        bool matched = *(bool *)colDataGetData(cmp.columnData, r);
+        if (matched) state[r] = 1;
+      }
+    }
+    sclFreeParam(&right);
+    sclFreeParam(&cmp);
+  }
+
+  for (int32_t r = 0; r < rowNum; ++r) {
+    if (state[r] == 2) {
+      colDataSetNULL(output->columnData, r);
+      continue;
+    }
+    bool val = (state[r] == 1) ? isIn : !isIn;
+    colDataSetInt8(output->columnData, r, (int8_t *)&val);
+    if (val) {
+      output->numOfQualified++;
+    }
+  }
+
+_return:
+  taosMemoryFree(state);
+  sclFreeParam(&left);
+  SCL_RET(code);
+}
+
 int32_t sclExecOperator(SOperatorNode *node, SScalarCtx *ctx, SScalarParam *output) {
   SScalarParam *params = NULL;
   int32_t       rowNum = 0;
@@ -2627,6 +2757,10 @@ int32_t sclExecOperator(SOperatorNode *node, SScalarCtx *ctx, SScalarParam *outp
         (node->opType == OP_TYPE_IN || node->opType == OP_TYPE_NOT_IN)) {
       SCL_RET(TSDB_CODE_QRY_JSON_IN_ERROR);
     }
+  }
+
+  if (sclIsJsonPathInWithValueList(node)) {
+    return sclExecJsonPathIn(node, ctx, output);
   }
 
   SCL_ERR_JRET(sclInitOperatorParams(&params, node, ctx, &rowNum));

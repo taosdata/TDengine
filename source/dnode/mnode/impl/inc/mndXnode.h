@@ -31,6 +31,14 @@ typedef enum {
   XNODE_SHOW_OUTPUT_ENCRYPTED = 2,
 } EXnodeShowOutputMode;
 
+typedef enum {
+  HTTP_TYPE_GET = 0,
+  HTTP_TYPE_POST,
+  HTTP_TYPE_DELETE,
+} EHttpType;
+
+SJson  *mndSendReqRetJson(const char *url, EHttpType type, int64_t timeout, const char *buf, int64_t bufLen);
+int32_t mndRunXnodeWrite(SMnode *pMnode, FMndXnodeWrite writeFp, void *arg);
 int32_t mndXnodeResolveShowMode(int32_t protection, int8_t requestMode, int8_t *effectiveMode);
 bool    mndXnodeShowFilterMatches(int8_t filterType, int64_t filterValue, int32_t taskId, int32_t jobTaskId);
 int32_t mndXnodeMaskDsnForShow(const char *dsn, int32_t dsnLen, char **masked, int32_t *maskedLen);
@@ -152,6 +160,11 @@ typedef enum {
   XNODE_TASK_TYPE_NORMAL = 0,
   XNODE_TASK_TYPE_REPLICA = 1,
 } EXnodeTaskType;
+
+typedef enum {
+  XNODE_TASK_CHECK_RDB_PENDING = -1,
+  XNODE_TASK_CHECK_CREATE_VALIDATED = -2,
+} EXnodeTaskCheckStage;
 
 int32_t mndXnodeCheckReservedReplicaParam(const char *dsn, int32_t len, const char **reservedParam);
 int32_t mndXnodeCheckTaskType(SMCreateXnodeTaskReq *pCreate, int8_t *type, const char **reservedParam);
