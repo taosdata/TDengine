@@ -1833,6 +1833,73 @@ TEST(FunctionMgtTest, preservesBuiltinFunctionIdsAfterLog2) {
   EXPECT_EQ(FUNCTION_TYPE_LOG2, fmGetFuncTypeFromId(fmGetFuncId("log2")));
 }
 
+TEST(FunctionMgtTest, appendsMySqlStringFunctionsAtTail) {
+  ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
+  // funcId is the index in funcMgtBuiltins[]. These MySQL-compatible string
+  // functions were once inserted in the middle of the table, which renumbered
+  // every later builtin and broke persisted plans. They must stay appended.
+  const char *tailFuncs[] = {"space",  "reverse", "quote",  "mid",    "rpad",
+                             "lpad",   "locate",  "right",  "left",   "ucase",
+                             "lcase",  "instr",   "insert", "field",  "elt"};
+  int32_t     prev = fmGetFuncId("__timestamp_join_key");
+  ASSERT_GE(prev, 0);
+  for (const char *name : tailFuncs) {
+    int32_t id = fmGetFuncId(name);
+    EXPECT_GT(id, prev) << name;
+    prev = id;
+  }
+}
+
+// INSERT(str, pos, len, newstr): the result holds at most the characters of str plus those of newstr, with a
+// single length header.  A VARCHAR parameter is widened to four bytes per character only when the result is NCHAR.
+TEST(FunctionMgtTest, insertResultWidthFollowsParameterTypes) {
+  ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
+
+  struct InsertCase {
+    const char *name;
+    int8_t      strType;
+    int32_t     strBytes;
+    int8_t      newType;
+    int32_t     newBytes;
+    int8_t      expectType;
+    int32_t     expectBytes;
+  };
+  const InsertCase cases[] = {
+      // VARCHAR(10) + VARCHAR(20): 10 + 20 payload bytes, one header.
+      {"varchar+varchar", TSDB_DATA_TYPE_VARCHAR, 10 + VARSTR_HEADER_SIZE, TSDB_DATA_TYPE_VARCHAR,
+       20 + VARSTR_HEADER_SIZE, TSDB_DATA_TYPE_VARCHAR, 30 + VARSTR_HEADER_SIZE},
+      // NCHAR(5) is declared at 20 payload bytes; VARCHAR(10) is widened to 40.
+      {"nchar+varchar", TSDB_DATA_TYPE_NCHAR, 5 * TSDB_NCHAR_SIZE + VARSTR_HEADER_SIZE, TSDB_DATA_TYPE_VARCHAR,
+       10 + VARSTR_HEADER_SIZE, TSDB_DATA_TYPE_NCHAR, 60 + VARSTR_HEADER_SIZE},
+      {"varchar+nchar", TSDB_DATA_TYPE_VARCHAR, 10 + VARSTR_HEADER_SIZE, TSDB_DATA_TYPE_NCHAR,
+       5 * TSDB_NCHAR_SIZE + VARSTR_HEADER_SIZE, TSDB_DATA_TYPE_NCHAR, 60 + VARSTR_HEADER_SIZE},
+      // The sum is capped at the maximum field length.
+      // Two parameters of 40000 bytes sum to 79998, above TSDB_MAX_FIELD_LEN (65519).
+      {"capped", TSDB_DATA_TYPE_VARCHAR, 40000, TSDB_DATA_TYPE_VARCHAR, 40000, TSDB_DATA_TYPE_VARCHAR,
+       TSDB_MAX_FIELD_LEN},
+      // A NULL parameter leaves only the header.
+      {"null newstr", TSDB_DATA_TYPE_VARCHAR, 10 + VARSTR_HEADER_SIZE, TSDB_DATA_TYPE_NULL, 1,
+       TSDB_DATA_TYPE_VARCHAR, VARSTR_HEADER_SIZE},
+  };
+
+  for (const auto &tc : cases) {
+    SCOPED_TRACE(tc.name);
+    const int8_t types[] = {tc.strType, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_BIGINT, tc.newType};
+    SFunctionNode *pFunc = createFunctionNode("insert", types, 4);
+    ASSERT_NE(nullptr, pFunc);
+    const int32_t bytes[] = {tc.strBytes, (int32_t)sizeof(int64_t), (int32_t)sizeof(int64_t), tc.newBytes};
+    for (int32_t i = 0; i < 4; ++i) {
+      ((SExprNode *)nodesListGetNode(pFunc->pParameterList, i))->resType.bytes = bytes[i];
+    }
+
+    char message[128] = {0};
+    ASSERT_EQ(TSDB_CODE_SUCCESS, fmGetFuncInfo(pFunc, message, sizeof(message))) << message;
+    EXPECT_EQ(tc.expectType, pFunc->node.resType.type);
+    EXPECT_EQ(tc.expectBytes, pFunc->node.resType.bytes);
+    nodesDestroyNode((SNode *)pFunc);
+  }
+}
+
 TEST(FunctionMgtTest, preservesMySqlDecimalConstantProjection) {
   const int64_t micros = 1709210096123456LL;
   Decimal128 decimal = DEFINE_DECIMAL128(micros, 0);
