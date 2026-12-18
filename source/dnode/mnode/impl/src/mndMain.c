@@ -1335,7 +1335,7 @@ int32_t mndProcessRpcMsg(SRpcMsg *pMsg, SQueueInfo *pQueueInfo) {
     if (pMsg->msgType == TDMT_MND_GET_EXT_SOURCE && code == TSDB_CODE_EXT_SOURCE_NOT_FOUND) {
       mGDebug("msg:%p, failed to process since %s, app:%p type:%s", pMsg, tstrerror(code), pMsg->info.ahandle,
               TMSG_INFO(pMsg->msgType));
-    } else {
+    } else if (pMsg->msgType != TDMT_MND_TMQ_HB || code != TSDB_CODE_MND_CONSUMER_NOT_EXIST) {
       mGError("msg:%p, failed to process since %s, app:%p type:%s", pMsg, tstrerror(code), pMsg->info.ahandle,
               TMSG_INFO(pMsg->msgType));
     }
