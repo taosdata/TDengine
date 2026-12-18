@@ -16,6 +16,7 @@
  */
 
 #include "executorInt.h"
+#include "alignstage.h"
 #include "filter.h"
 #include "operator.h"
 #include "querytask.h"
@@ -3041,7 +3042,16 @@ int32_t virtualTableGetNext(SOperatorInfo* pOperator, SSDataBlock** pResBlock) {
             pVirtualScanInfo->alignHoldPhase = phase;
             pVirtualScanInfo->alignHoldUidValid = true;
           }
-          VTS_ERR_JRET(applyTimeAlignNext(pVirtualScanInfo, pOperator, *pResBlock));
+          int32_t alignCode = applyTimeAlignNext(pVirtualScanInfo, pOperator, *pResBlock);
+          // The stash is a private copy created at a series boundary; the
+          // merged rows are now in pAlignHold, so release the copy on both
+          // success and failure paths instead of leaking it when *pResBlock is
+          // overwritten below.
+          if (fromStash) {
+            blockDataDestroy(*pResBlock);
+            *pResBlock = NULL;
+          }
+          VTS_ERR_JRET(alignCode);
           if (timeAlignAnyPending(pVirtualScanInfo)) {
             // The held block has rows whose successor is still unknown; fetch
             // another merged block before publishing anything.
@@ -3370,10 +3380,13 @@ static SNode* makeTimeAlignTinyIntValue(int8_t value) {
 
 // Append the optional time-range arguments of one align column:
 // (ts, spanValue, spanUnit, tzName, orderFlag).  orderFlag bit 0 marks
-// monotonic delivery and bit 1 descending timestamp order.
+// monotonic delivery and bit 1 descending timestamp order.  LINEAR always
+// carries these arguments (unit 0 means no duration limit) so it has a time
+// axis.
 static int32_t appendTimeAlignRangeParams(SFunctionNode* pFunc, const SColumnNode* pOut, int32_t tsSlotId,
                                           const char* tzName, bool desc) {
-  if (!pOut->alignHasSpan) return TSDB_CODE_SUCCESS;
+  bool linear = pOut->alignMethod == ALIGN_METHOD_LINEAR;
+  if (!pOut->alignHasSpan && !linear) return TSDB_CODE_SUCCESS;
   if (tsSlotId < 0) {
     qError("TIME_ALIGN: no timestamp slot for the time range of column '%s'", pOut->colName);
     return TSDB_CODE_VTABLE_SCAN_INTERNAL_ERROR;
@@ -3391,12 +3404,12 @@ static int32_t appendTimeAlignRangeParams(SFunctionNode* pFunc, const SColumnNod
   if (code != TSDB_CODE_SUCCESS) return code;
 
   SNode* pNode = NULL;
-  code = nodesMakeValueNodeFromInt64(pOut->alignSpanValue, &pNode);
+  code = nodesMakeValueNodeFromInt64(pOut->alignHasSpan ? pOut->alignSpanValue : 0, &pNode);
   if (code != TSDB_CODE_SUCCESS) return code;
   code = nodesListMakeStrictAppend(&pFunc->pParameterList, pNode);
   if (code != TSDB_CODE_SUCCESS) return code;
 
-  pNode = makeTimeAlignTinyIntValue(pOut->alignSpanUnit);
+  pNode = makeTimeAlignTinyIntValue(pOut->alignHasSpan ? pOut->alignSpanUnit : 0);
   if (pNode == NULL) return terrno;
   code = nodesListMakeStrictAppend(&pFunc->pParameterList, pNode);
   if (code != TSDB_CODE_SUCCESS) return code;
@@ -3428,13 +3441,21 @@ static int32_t createTimeAlignExprSupp(SVirtualTableScanInfo* pInfo, SNodeList* 
     if (QUERY_NODE_COLUMN != nodeType(pNode)) continue;
     SColumnNode* pOut = (SColumnNode*)pNode;
     // In a descending stream PREV maps to fill_next (pending rows resolve to
-    // the next smaller timestamp) and NEXT maps to fill_forward.
+    // the next smaller timestamp) and NEXT maps to fill_forward.  LINEAR is
+    // direction-symmetric, uses fill_linear and always defers pending rows.
     int8_t method = pOut->alignMethod;
-    if (desc) {
-      method = (method == ALIGN_METHOD_NEXT) ? ALIGN_METHOD_PREV : ALIGN_METHOD_NEXT;
-    }
-    if (method == ALIGN_METHOD_NEXT) {
+    const char* pFuncName = "fill_forward";
+    if (method == ALIGN_METHOD_LINEAR) {
       pInfo->alignHasNext = true;
+      pFuncName = "fill_linear";
+    } else {
+      if (desc) {
+        method = (method == ALIGN_METHOD_NEXT) ? ALIGN_METHOD_PREV : ALIGN_METHOD_NEXT;
+      }
+      if (method == ALIGN_METHOD_NEXT) {
+        pInfo->alignHasNext = true;
+      }
+      pFuncName = (method == ALIGN_METHOD_NEXT) ? "fill_next" : "fill_forward";
     }
 
     SColumnNode* pSrc = findTimeAlignScanCol(pScanCols, pOut->colId);
@@ -3459,8 +3480,7 @@ static int32_t createTimeAlignExprSupp(SVirtualTableScanInfo* pInfo, SNodeList* 
     code = nodesMakeNode(QUERY_NODE_FUNCTION, &pTarget->pExpr);
     if (code != TSDB_CODE_SUCCESS) return code;
     SFunctionNode* pFunc = (SFunctionNode*)pTarget->pExpr;
-    tstrncpy(pFunc->functionName, (method == ALIGN_METHOD_NEXT) ? "fill_next" : "fill_forward",
-             TSDB_FUNC_NAME_LEN);
+    tstrncpy(pFunc->functionName, pFuncName, TSDB_FUNC_NAME_LEN);
 
     SColumnNode* pParam = NULL;
     code = nodesCloneNode((SNode*)pSrc, (SNode**)&pParam);

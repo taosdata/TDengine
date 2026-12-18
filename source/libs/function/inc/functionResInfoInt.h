@@ -152,6 +152,15 @@ typedef struct SFillNextInfo {
   SFillSpanInfo span;
 } SFillNextInfo;
 
+// LINEAR keeps the previous non-NULL endpoint and the output positions of the
+// NULL rows waiting between it and the next non-NULL endpoint.  Leaving
+// pPending non-empty tells the host that rows must be held before publishing.
+typedef struct SFillLinearAlignInfo {
+  SFillPrevValue anchor;  // previous non-NULL endpoint (nonnull marks presence)
+  SArray*        pPending;  // SArray<SFillNextPending>
+  SFillSpanInfo  span;
+} SFillLinearAlignInfo;
+
 typedef struct SOldMinMaxResInfo {
   bool      assign;  // assign the first value or not
   int64_t   v;

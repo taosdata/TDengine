@@ -220,6 +220,13 @@ int32_t fillnextFunctionByRow(SArray* pCtx);
 void    fillnextFunctionCleanupExt(SqlFunctionCtx* pCtx);
 bool    fillnextHasPending(SqlFunctionCtx* pCtx);
 
+bool    getFilllinearFuncEnv(SFunctionNode* pFunc, SFuncExecEnv* pEnv);
+int32_t filllinearFunctionSetup(SqlFunctionCtx* pCtx, SResultRowEntryInfo* pResInfo);
+int32_t filllinearFunction(SqlFunctionCtx* pCtx);
+int32_t filllinearFunctionByRow(SArray* pCtx);
+void    filllinearFunctionCleanupExt(SqlFunctionCtx* pCtx);
+bool    filllinearHasPending(SqlFunctionCtx* pCtx);
+
 bool    getForecastConfEnv(SFunctionNode* UNUSED_PARAM(pFunc), SFuncExecEnv* pEnv);
 bool    getCorrFuncEnv(struct SFunctionNode* pFunc, SFuncExecEnv* pEnv);
 int32_t corrFuncSetup(SqlFunctionCtx* pCtx, SResultRowEntryInfo* pResInfo);

@@ -39,6 +39,7 @@
 #include "tsimplehash.h"
 #include "ttime.h"
 #include "ttypes.h"
+#include "wideInteger.h"
 
 bool ignoreNegative(int8_t ignoreOption) { return (ignoreOption & 0x1) == 0x1; }
 bool ignoreNull(int8_t ignoreOption) { return (ignoreOption & 0x2) == 0x2; }
@@ -6321,6 +6322,629 @@ int32_t fillnextFunctionByRow(SArray* pCtxArray) {
   }
 
 _exit:
+  for (int32_t i = 0; i < colNum; ++i) {
+    SqlFunctionCtx* pCtx = *(SqlFunctionCtx**)taosArrayGet(pCtxArray, i);
+    if (!pCtx) {
+      break;
+    }
+    if (!code) {
+      pCtx->resultInfo->numOfRes = numOfElems;
+    }
+  }
+
+  if (pRows) {
+    taosArrayDestroy(pRows);
+    pRows = NULL;
+  }
+  return code;
+}
+
+// ---------------------------------------------------------------------------
+// TIME_ALIGN LINEAR interpolation.
+// Argument layout is fixed: fill_linear(src, ts, spanValue, spanUnit, tzName,
+// orderFlag).  spanUnit == 0 means no duration limit; the timestamp argument
+// is always present as the interpolation axis.  The function keeps the last
+// non-NULL endpoint and queues NULL output positions between two endpoints.
+// A new non-NULL endpoint interpolates the queued rows whose timestamps lie
+// strictly inside (t1, t2) and satisfy both duration bounds (predecessor from
+// t1, successor from the row timestamp).  Rows outside the interval or range
+// stay NULL and are dropped from the queue; queued rows without a following
+// endpoint stay NULL when the host publishes the held block.
+// ---------------------------------------------------------------------------
+static bool fillLinearTypeSupported(int8_t type) {
+  switch (type) {
+    case TSDB_DATA_TYPE_TINYINT:
+    case TSDB_DATA_TYPE_UTINYINT:
+    case TSDB_DATA_TYPE_SMALLINT:
+    case TSDB_DATA_TYPE_USMALLINT:
+    case TSDB_DATA_TYPE_INT:
+    case TSDB_DATA_TYPE_UINT:
+    case TSDB_DATA_TYPE_BIGINT:
+    case TSDB_DATA_TYPE_UBIGINT:
+    case TSDB_DATA_TYPE_FLOAT:
+    case TSDB_DATA_TYPE_DOUBLE:
+    case TSDB_DATA_TYPE_DECIMAL:
+    case TSDB_DATA_TYPE_DECIMAL64:
+    case TSDB_DATA_TYPE_TIMESTAMP:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static int32_t fillLinearSpanSetup(SqlFunctionCtx* pCtx, SFillSpanInfo* pInfo) {
+  memset(pInfo, 0, sizeof(*pInfo));
+  if (pCtx->param == NULL || pCtx->numOfParams < 6 ||
+      pCtx->param[1].type != FUNC_PARAM_TYPE_COLUMN || pCtx->param[2].type != FUNC_PARAM_TYPE_VALUE ||
+      pCtx->param[3].type != FUNC_PARAM_TYPE_VALUE || pCtx->param[4].type != FUNC_PARAM_TYPE_VALUE ||
+      pCtx->param[5].type != FUNC_PARAM_TYPE_VALUE) {
+    return TSDB_CODE_FUNC_FUNTION_PARA_NUM;
+  }
+  int8_t orderFlag = (int8_t)pCtx->param[5].param.i;
+  pInfo->mono = (orderFlag & 0x1) != 0;
+  pInfo->desc = (orderFlag & 0x2) != 0;
+  int8_t unit = (int8_t)pCtx->param[3].param.i;
+  if (unit != 0) {
+    pInfo->range.hasSpan = true;
+    pInfo->range.amount = pCtx->param[2].param.i;
+    pInfo->range.unit = unit;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+typedef union SFillLinearOutBuf {
+  Decimal128 d128;
+  Decimal64  d64;
+  double     d;
+  int64_t    i64[4];
+  char       bytes[32];
+} SFillLinearOutBuf;
+
+static Int256 fillLinearInt256FromUint64(uint64_t v) {
+  UInt128 lo;
+  makeUInt128(&lo, 0, v);
+  return makeInt256(int128Zero, lo);
+}
+
+static Int256 fillLinearInt256FromInt64(int64_t v) {
+  if (v >= 0) {
+    return fillLinearInt256FromUint64((uint64_t)v);
+  }
+  Int256 pos = fillLinearInt256FromUint64((uint64_t)(-(v + 1)) + 1);
+  return int256Negate(&pos);
+}
+
+static Int256 fillLinearInt256FromDecimal64Data(const char* data) {
+  Decimal64 dec;
+  memcpy(&dec, data, sizeof(dec));
+  return fillLinearInt256FromInt64(DECIMAL64_GET_VALUE(&dec));
+}
+
+static Int256 fillLinearInt256FromDecimal128Data(const char* data) {
+  Decimal128 dec;
+  memcpy(&dec, data, sizeof(dec));
+  uint64_t low = DECIMAL128_LOW_WORD(&dec);
+  uint64_t high = (uint64_t)DECIMAL128_HIGH_WORD(&dec);
+  bool     negative = (high & (UINT64_C(1) << 63)) != 0;
+  if (negative) {
+    uint64_t negLow = ~low + 1;
+    uint64_t negHigh = ~high;
+    if (negLow == 0) negHigh += 1;
+    low = negLow;
+    high = negHigh;
+  }
+  UInt128 mag;
+  makeUInt128(&mag, high, low);
+  Int256 res = makeInt256(int128Zero, mag);
+  if (negative) res = int256Negate(&res);
+  return res;
+}
+
+static bool fillLinearReadIntegerEndpoint(const char* data, int8_t type, Int256* out) {
+  switch (type) {
+    case TSDB_DATA_TYPE_TINYINT:
+      *out = fillLinearInt256FromInt64(GET_INT8_VAL(data));
+      return true;
+    case TSDB_DATA_TYPE_UTINYINT:
+      *out = fillLinearInt256FromUint64(GET_UINT8_VAL(data));
+      return true;
+    case TSDB_DATA_TYPE_SMALLINT:
+      *out = fillLinearInt256FromInt64(GET_INT16_VAL(data));
+      return true;
+    case TSDB_DATA_TYPE_USMALLINT:
+      *out = fillLinearInt256FromUint64(GET_UINT16_VAL(data));
+      return true;
+    case TSDB_DATA_TYPE_INT:
+      *out = fillLinearInt256FromInt64(GET_INT32_VAL(data));
+      return true;
+    case TSDB_DATA_TYPE_UINT:
+      *out = fillLinearInt256FromUint64(GET_UINT32_VAL(data));
+      return true;
+    case TSDB_DATA_TYPE_BIGINT:
+    case TSDB_DATA_TYPE_TIMESTAMP:
+      *out = fillLinearInt256FromInt64(GET_INT64_VAL(data));
+      return true;
+    case TSDB_DATA_TYPE_UBIGINT:
+      *out = fillLinearInt256FromUint64(GET_UINT64_VAL(data));
+      return true;
+    case TSDB_DATA_TYPE_DECIMAL64:
+      *out = fillLinearInt256FromDecimal64Data(data);
+      return true;
+    case TSDB_DATA_TYPE_DECIMAL:
+      *out = fillLinearInt256FromDecimal128Data(data);
+      return true;
+    default:
+      return false;
+  }
+}
+
+static bool fillLinearInt256ToInt64(const Int256* v, int64_t* out) {
+  Int256 minV = fillLinearInt256FromInt64(INT64_MIN);
+  Int256 maxV = fillLinearInt256FromInt64(INT64_MAX);
+  if (int256Lt(v, &minV) || int256Gt(v, &maxV)) return false;
+  UInt128 lo = int256Lo(v);
+  *out = (int64_t)uInt128Lo(&lo);
+  return true;
+}
+
+static bool fillLinearInt256ToUint64(const Int256* v, uint64_t* out) {
+  if (int256Lt(v, &int256Zero)) return false;
+  Int256 maxV = fillLinearInt256FromUint64(UINT64_MAX);
+  if (int256Gt(v, &maxV)) return false;
+  UInt128 lo = int256Lo(v);
+  *out = uInt128Lo(&lo);
+  return true;
+}
+
+static bool fillLinearInt256ToDecimal128(const Int256* v, Decimal128* out) {
+  bool   negative = int256Lt(v, &int256Zero);
+  Int256 mag = negative ? int256Abs(v) : *v;
+  Int128 hiPart = int256Hi(&mag);
+  UInt128 loPart = int256Lo(&mag);
+  if (!int128Eq(&hiPart, &int128Zero)) return false;
+  uint64_t hi64 = uInt128Hi(&loPart);
+  uint64_t lo64 = uInt128Lo(&loPart);
+  uint64_t limit = negative ? (UINT64_C(1) << 63) : (uint64_t)INT64_MAX;
+  if (hi64 > limit) return false;
+  if (negative && hi64 == (UINT64_C(1) << 63) && lo64 != 0) return false;
+  if (negative) {
+    uint64_t negLo = (uint64_t)(0 - lo64);
+    uint64_t negHi = (uint64_t)(0 - hi64 - (lo64 != 0 ? 1 : 0));
+    makeDecimal128(out, (int64_t)negHi, negLo);
+  } else {
+    makeDecimal128(out, (int64_t)hi64, lo64);
+  }
+  return true;
+}
+
+static int32_t fillLinearWriteIntegerEndpoint(const Int256* v, int8_t type, SFillLinearOutBuf* out) {
+  switch (type) {
+    case TSDB_DATA_TYPE_TINYINT: {
+      int64_t x = 0;
+      if (!fillLinearInt256ToInt64(v, &x) || x < INT8_MIN || x > INT8_MAX) return TSDB_CODE_OUT_OF_RANGE;
+      *(int8_t*)out->bytes = (int8_t)x;
+      break;
+    }
+    case TSDB_DATA_TYPE_UTINYINT: {
+      uint64_t x = 0;
+      if (!fillLinearInt256ToUint64(v, &x) || x > UINT8_MAX) return TSDB_CODE_OUT_OF_RANGE;
+      *(uint8_t*)out->bytes = (uint8_t)x;
+      break;
+    }
+    case TSDB_DATA_TYPE_SMALLINT: {
+      int64_t x = 0;
+      if (!fillLinearInt256ToInt64(v, &x) || x < INT16_MIN || x > INT16_MAX) return TSDB_CODE_OUT_OF_RANGE;
+      *(int16_t*)out->bytes = (int16_t)x;
+      break;
+    }
+    case TSDB_DATA_TYPE_USMALLINT: {
+      uint64_t x = 0;
+      if (!fillLinearInt256ToUint64(v, &x) || x > UINT16_MAX) return TSDB_CODE_OUT_OF_RANGE;
+      *(uint16_t*)out->bytes = (uint16_t)x;
+      break;
+    }
+    case TSDB_DATA_TYPE_INT: {
+      int64_t x = 0;
+      if (!fillLinearInt256ToInt64(v, &x) || x < INT32_MIN || x > INT32_MAX) return TSDB_CODE_OUT_OF_RANGE;
+      *(int32_t*)out->bytes = (int32_t)x;
+      break;
+    }
+    case TSDB_DATA_TYPE_UINT: {
+      uint64_t x = 0;
+      if (!fillLinearInt256ToUint64(v, &x) || x > UINT32_MAX) return TSDB_CODE_OUT_OF_RANGE;
+      *(uint32_t*)out->bytes = (uint32_t)x;
+      break;
+    }
+    case TSDB_DATA_TYPE_BIGINT:
+    case TSDB_DATA_TYPE_TIMESTAMP: {
+      int64_t x = 0;
+      if (!fillLinearInt256ToInt64(v, &x)) return TSDB_CODE_OUT_OF_RANGE;
+      *(int64_t*)out->bytes = x;
+      break;
+    }
+    case TSDB_DATA_TYPE_UBIGINT: {
+      uint64_t x = 0;
+      if (!fillLinearInt256ToUint64(v, &x)) return TSDB_CODE_OUT_OF_RANGE;
+      *(uint64_t*)out->bytes = x;
+      break;
+    }
+    case TSDB_DATA_TYPE_DECIMAL64: {
+      int64_t x = 0;
+      if (!fillLinearInt256ToInt64(v, &x)) return TSDB_CODE_DECIMAL_OVERFLOW;
+      DECIMAL64_SET_VALUE(&out->d64, x);
+      break;
+    }
+    case TSDB_DATA_TYPE_DECIMAL: {
+      Decimal128 dec;
+      if (!fillLinearInt256ToDecimal128(v, &dec)) return TSDB_CODE_DECIMAL_OVERFLOW;
+      out->d128 = dec;
+      break;
+    }
+    default:
+      return TSDB_CODE_OPS_NOT_SUPPORT;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static void fillLinearInterpolateInteger(const Int256* v1, const Int256* v2, uint64_t dt, uint64_t span,
+                                         bool roundHalfAway, Int256* out) {
+  if (int256Eq(v1, v2)) {
+    *out = *v1;
+    return;
+  }
+  Int256 span256 = fillLinearInt256FromUint64(span);
+  Int256 dt256 = fillLinearInt256FromUint64(dt);
+  Int256 base = int256Multiply(v1, &span256);
+  Int256 delta = int256Subtract(v2, v1);
+  Int256 step = int256Multiply(&delta, &dt256);
+  Int256 num = int256Add(&base, &step);
+  Int256 q = int256Divide(&num, &span256);
+  if (roundHalfAway) {
+    Int256 rem = int256Mod(&num, &span256);
+    if (!int256Eq(&rem, &int256Zero)) {
+      Int256 absRem = int256Abs(&rem);
+      Int256 twice = int256Multiply(&absRem, &int256Two);
+      if (!int256Lt(&twice, &span256)) {
+        Int256 one = int256Lt(&num, &int256Zero) ? int256Negate(&int256One) : int256One;
+        q = int256Add(&q, &one);
+      }
+    }
+  }
+  *out = q;
+}
+
+static double fillLinearInterpolateDouble(double v1, double v2, uint64_t dt, uint64_t span) {
+  double frac = (double)dt / (double)span;
+  if ((v1 < 0.0 && v2 > 0.0) || (v1 > 0.0 && v2 < 0.0)) {
+    // Opposite-sign endpoints can overflow v2 - v1 for finite doubles close
+    // to DBL_MAX; weighted terms stay bounded by DBL_MAX and cancel safely.
+    double w1 = (double)(span - dt) / (double)span;
+    return v1 * w1 + v2 * frac;
+  }
+  return v1 + (v2 - v1) * frac;
+}
+
+static int32_t fillLinearInterpolateValue(const SFillLinearAlignInfo* pInfo, const char* v1Data, int64_t v1Ts,
+                                          const char* v2Data, int64_t v2Ts, int64_t targetTs,
+                                          const SDataType* type, bool* filled, SFillLinearOutBuf* out) {
+  *filled = false;
+  int64_t     t1 = v1Ts;
+  int64_t     t2 = v2Ts;
+  const char* d1 = v1Data;
+  const char* d2 = v2Data;
+  if (t1 > t2) {
+    int64_t     tmpTs = t1;
+    const char* tmpData = d1;
+    t1 = t2;
+    t2 = tmpTs;
+    d1 = d2;
+    d2 = tmpData;
+  }
+  if (!(t1 < targetTs && targetTs < t2)) return TSDB_CODE_SUCCESS;
+  if (pInfo->span.range.hasSpan) {
+    bool ok = false;
+    TAOS_CHECK_RETURN(fillPrevRangeContains(&pInfo->span.range, t1, targetTs, &ok));
+    if (!ok) return TSDB_CODE_SUCCESS;
+    ok = false;
+    TAOS_CHECK_RETURN(fillPrevRangeContains(&pInfo->span.range, targetTs, t2, &ok));
+    if (!ok) return TSDB_CODE_SUCCESS;
+  }
+  uint64_t span = (uint64_t)t2 - (uint64_t)t1;
+  uint64_t dt = (uint64_t)targetTs - (uint64_t)t1;
+
+  if (type->type == TSDB_DATA_TYPE_FLOAT || type->type == TSDB_DATA_TYPE_DOUBLE) {
+    STypeMod typeMod = typeGetTypeMod(type->type, type->precision, type->scale, type->bytes);
+    double   v1 = 0;
+    double   v2 = 0;
+    GET_TYPED_DATA(v1, double, type->type, d1, typeMod);
+    GET_TYPED_DATA(v2, double, type->type, d2, typeMod);
+    double r = fillLinearInterpolateDouble(v1, v2, dt, span);
+    if (isinf(r) || isnan(r)) {
+      // Non-finite endpoints or results are published as NULL rather than
+      // propagating inf/nan into the aligned result.
+      return TSDB_CODE_SUCCESS;
+    }
+    SET_TYPED_DATA(out->bytes, type->type, r);
+    *filled = true;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  Int256 v1;
+  Int256 v2;
+  if (!fillLinearReadIntegerEndpoint(d1, type->type, &v1) ||
+      !fillLinearReadIntegerEndpoint(d2, type->type, &v2)) {
+    return TSDB_CODE_OPS_NOT_SUPPORT;
+  }
+  Int256  r;
+  bool    roundHalfAway = (type->type == TSDB_DATA_TYPE_DECIMAL || type->type == TSDB_DATA_TYPE_DECIMAL64);
+  fillLinearInterpolateInteger(&v1, &v2, dt, span, roundHalfAway, &r);
+  int32_t code = fillLinearWriteIntegerEndpoint(&r, type->type, out);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  *filled = true;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t fillLinearResolvePending(const SFillLinearAlignInfo* pInfo, SColumnInfoData* output, const char* v2Data,
+                                        int64_t v2Ts, const SDataType* type) {
+  if (pInfo->pPending == NULL) return TSDB_CODE_SUCCESS;
+  int32_t nPending = taosArrayGetSize(pInfo->pPending);
+  if (pInfo->anchor.nonnull && nPending > 0) {
+    const char* anchorData = IS_VAR_DATA_TYPE(pInfo->anchor.type.type) ? pInfo->anchor.data
+                                                                      : (const char*)pInfo->anchor.fixed;
+    for (int32_t k = 0; k < nPending; ++k) {
+      const SFillNextPending* pPending = taosArrayGet(pInfo->pPending, k);
+      if (pPending == NULL) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+      SFillLinearOutBuf out;
+      bool              filled = false;
+      int32_t           stepCode = fillLinearInterpolateValue(pInfo, anchorData, pInfo->anchor.sourceTs, v2Data, v2Ts,
+                                                              pPending->rowTs, type, &filled, &out);
+      if (stepCode != TSDB_CODE_SUCCESS) {
+        qError("fill_linear interpolation failed: code:0x%x type:%d anchorTs:%" PRId64 " v2Ts:%" PRId64
+               " targetTs:%" PRId64, (uint32_t)stepCode, (int32_t)type->type, pInfo->anchor.sourceTs, v2Ts,
+               pPending->rowTs);
+        return stepCode;
+      }
+      if (!filled) continue;
+      stepCode = colDataSetVal(output, pPending->pos, out.bytes, false);
+      if (stepCode != TSDB_CODE_SUCCESS) {
+        qError("fill_linear write pending failed: code:0x%x type:%d pos:%d", (uint32_t)stepCode, (int32_t)type->type,
+               pPending->pos);
+        return stepCode;
+      }
+    }
+  }
+  taosArrayClear(pInfo->pPending);
+  return TSDB_CODE_SUCCESS;
+}
+
+bool getFilllinearFuncEnv(SFunctionNode* UNUSED_PARAM(pFunc), SFuncExecEnv* pEnv) {
+  pEnv->calcMemSize = sizeof(SFillLinearAlignInfo);
+  return true;
+}
+
+int32_t filllinearFunctionSetup(SqlFunctionCtx* pCtx, SResultRowEntryInfo* pResInfo) {
+  if (pResInfo->initialized) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (TSDB_CODE_SUCCESS != functionSetup(pCtx, pResInfo)) {
+    return TSDB_CODE_FUNC_SETUP_ERROR;
+  }
+  SFillLinearAlignInfo* pInfo = GET_ROWCELL_INTERBUF(pResInfo);
+  pInfo->anchor = (SFillPrevValue){0};
+  pInfo->pPending = NULL;
+  return fillLinearSpanSetup(pCtx, &pInfo->span);
+}
+
+int32_t filllinearFunction(SqlFunctionCtx* UNUSED_PARAM(pCtx)) { return TSDB_CODE_SUCCESS; }
+
+void filllinearFunctionCleanupExt(SqlFunctionCtx* pCtx) {
+  if (pCtx == NULL || pCtx->resultInfo == NULL) return;
+  SFillLinearAlignInfo* pInfo = GET_ROWCELL_INTERBUF(pCtx->resultInfo);
+  if (pInfo == NULL) return;
+  fillPrevValueReset(&pInfo->anchor);
+  if (pInfo->pPending != NULL) {
+    taosArrayDestroy(pInfo->pPending);
+    pInfo->pPending = NULL;
+  }
+  fillSpanCleanup(&pInfo->span);
+}
+
+bool filllinearHasPending(SqlFunctionCtx* pCtx) {
+  if (pCtx == NULL || pCtx->resultInfo == NULL) return false;
+  SFillLinearAlignInfo* pInfo = GET_ROWCELL_INTERBUF(pCtx->resultInfo);
+  return pInfo != NULL && pInfo->pPending != NULL && taosArrayGetSize(pInfo->pPending) > 0;
+}
+
+int32_t fillLinearSeed(SqlFunctionCtx* ctx, const SDataType* type, const char* data, int64_t ts) {
+  TAOS_CHECK_RETURN(filllinearFunctionSetup(ctx, ctx->resultInfo));
+  if (!fillLinearTypeSupported(type->type)) return TSDB_CODE_SUCCESS;
+  SFillLinearAlignInfo* pInfo = GET_ROWCELL_INTERBUF(ctx->resultInfo);
+  int32_t code = fillPrevValueSet(&pInfo->anchor, type, data, ts);
+  if (code == TSDB_CODE_QRY_NOT_ENOUGH_BUFFER) {
+    code = getFuncInputBufferError(ctx, calcStrBytesByType(type->type, (char*)data), 0);
+  }
+  return code;
+}
+
+int32_t fillLinearResolveSeed(SqlFunctionCtx* ctx, SColumnInfoData* output, const char* data, int64_t ts) {
+  if (ctx == NULL || ctx->resultInfo == NULL) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  if (!ctx->resultInfo->initialized) {
+    TAOS_CHECK_RETURN(filllinearFunctionSetup(ctx, ctx->resultInfo));
+  }
+  SFillLinearAlignInfo* pInfo = GET_ROWCELL_INTERBUF(ctx->resultInfo);
+  if (!pInfo->anchor.nonnull || !fillLinearTypeSupported(pInfo->anchor.type.type)) {
+    if (pInfo->pPending != NULL) taosArrayClear(pInfo->pPending);
+    return TSDB_CODE_SUCCESS;
+  }
+  return fillLinearResolvePending(pInfo, output, data, ts, &pInfo->anchor.type);
+}
+
+int32_t filllinearFunctionByRow(SArray* pCtxArray) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t colNum = taosArrayGetSize(pCtxArray);
+  if (colNum == 0) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SArray* pRows = taosArrayInit_s(sizeof(SFuncInputRow), colNum);
+  if (NULL == pRows) {
+    return terrno;
+  }
+
+  for (int32_t i = 0; i < colNum; ++i) {
+    SqlFunctionCtx* pCtx = *(SqlFunctionCtx**)taosArrayGet(pCtxArray, i);
+    if (NULL == pCtx) {
+      code = terrno;
+      goto _exit;
+    }
+    funcInputUpdate(pCtx);
+  }
+
+  SqlFunctionCtx* pCtx0 = *(SqlFunctionCtx**)taosArrayGet(pCtxArray, 0);
+  SFuncInputRow*  pRow0 = (SFuncInputRow*)taosArrayGet(pRows, 0);
+  if (NULL == pCtx0 || NULL == pRow0) {
+    code = terrno;
+    goto _exit;
+  }
+
+  int32_t startOffset = pCtx0->offset;
+  int32_t numOfElems = 0;
+  bool    result = false;
+  while (1) {
+    code = funcInputGetNextRow(pCtx0, pRow0, &result);
+    if (TSDB_CODE_SUCCESS != code) {
+      goto _exit;
+    }
+    if (!result) {
+      break;
+    }
+
+    for (int32_t i = 1; i < colNum; ++i) {
+      SqlFunctionCtx* pCtx = *(SqlFunctionCtx**)taosArrayGet(pCtxArray, i);
+      SFuncInputRow*  pRow = (SFuncInputRow*)taosArrayGet(pRows, i);
+      if (NULL == pCtx || NULL == pRow) {
+        code = terrno;
+        goto _exit;
+      }
+      code = funcInputGetNextRow(pCtx, pRow, &result);
+      if (TSDB_CODE_SUCCESS != code) {
+        goto _exit;
+      }
+      if (!result) {
+        code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+        goto _exit;
+      }
+    }
+
+    int32_t pos = startOffset + numOfElems;
+    for (int32_t i = 0; i < colNum; ++i) {
+      SqlFunctionCtx* pCtx = *(SqlFunctionCtx**)taosArrayGet(pCtxArray, i);
+      SFuncInputRow*  pRow = (SFuncInputRow*)taosArrayGet(pRows, i);
+      if (NULL == pCtx || NULL == pRow) {
+        code = terrno;
+        goto _exit;
+      }
+
+      SFillLinearAlignInfo* pInfo = GET_ROWCELL_INTERBUF(GET_RES_INFO(pCtx));
+      if (NULL == pInfo) {
+        code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+        goto _exit;
+      }
+      code = fillSpanPrepare(pCtx, &pInfo->span);
+      if (TSDB_CODE_SUCCESS != code) {
+        goto _exit;
+      }
+
+      if (pCtx->input.pData == NULL || pCtx->input.pData[0] == NULL || pCtx->input.pData[1] == NULL ||
+          pCtx->input.pData[1]->info.type != TSDB_DATA_TYPE_TIMESTAMP) {
+        qError("fill_linear requires a source column and a TIMESTAMP axis column");
+        code = TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+        goto _exit;
+      }
+      SColumnInfoData* output = (SColumnInfoData*)pCtx->pOutput;
+      if (NULL == output) {
+        code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+        goto _exit;
+      }
+
+      SColumnInfoData* pSrcCol = pCtx->input.pData[0];
+      SColumnInfoData* pTsCol = pCtx->input.pData[1];
+      const SColumnInfo* pColInfo = &pSrcCol->info;
+      SDataType type = {.type = pColInfo->type,
+                        .precision = pColInfo->precision,
+                        .scale = pColInfo->scale,
+                        .bytes = pColInfo->bytes};
+      bool    interpolable = fillLinearTypeSupported(type.type);
+      bool    isNull = pRow->isDataNull;
+      int64_t rowTs = *(int64_t*)colDataGetData(pTsCol, pRow->rowIndex);
+
+      if (!isNull) {
+        if (interpolable) {
+          if (pInfo->anchor.nonnull) {
+            code = fillLinearResolvePending(pInfo, output, pRow->pData, rowTs, &type);
+            if (TSDB_CODE_SUCCESS != code) {
+              goto _exit;
+            }
+          }
+          code = fillPrevValueSet(&pInfo->anchor, &type, pRow->pData, rowTs);
+          if (code == TSDB_CODE_QRY_NOT_ENOUGH_BUFFER) {
+            code = getFuncInputBufferError(pCtx, calcStrBytesByType(type.type, pRow->pData), 0);
+          }
+          if (code != TSDB_CODE_SUCCESS) goto _exit;
+          code = fillPrevValueWrite(&pInfo->anchor, true, output, pos);
+        } else {
+          // Non-interpolable values pass through unchanged.  Schema-bounded
+          // string/geometry columns still reject a value wider than the
+          // aligned column schema (BLOB has no schema width bound).
+          if (isSchemaBoundedVarType(type.type)) {
+            int32_t valueBytes = calcStrBytesByType(type.type, pRow->pData);
+            if (valueBytes > type.bytes) {
+              qError("fill_linear: non-interpolable value exceeds column width, column:%s type:%d valueBytes:%d width:%d",
+                     pCtx->pExpr->base.resSchema.name, (int32_t)type.type, valueBytes, type.bytes);
+              code = getFuncInputBufferError(pCtx, valueBytes, 0);
+              goto _exit;
+            }
+          }
+          code = colDataSetVal(output, pos, pRow->pData, false);
+        }
+        if (TSDB_CODE_SUCCESS != code) {
+          goto _exit;
+        }
+      } else {
+        if (interpolable && pInfo->anchor.nonnull) {
+          colDataSetNULL(output, pos);
+          if (pInfo->pPending == NULL) {
+            pInfo->pPending = taosArrayInit(4, sizeof(SFillNextPending));
+            if (NULL == pInfo->pPending) {
+              code = terrno;
+              goto _exit;
+            }
+          }
+          SFillNextPending pending = {.pos = pos, .rowTs = rowTs};
+          if (NULL == taosArrayPush(pInfo->pPending, &pending)) {
+            code = terrno;
+            goto _exit;
+          }
+        } else {
+          colDataSetNULL(output, pos);
+        }
+      }
+
+      if (pCtx->subsidiaries.num > 0) {
+        code = appendSelectivityCols(pCtx, pRow->block, pRow->rowIndex, pos);
+        if (TSDB_CODE_SUCCESS != code) {
+          goto _exit;
+        }
+      }
+    }
+
+    ++numOfElems;
+  }
+
+_exit:
+  if (code != TSDB_CODE_SUCCESS) {
+    qError("fill_linear by-row failed: code:0x%x (%s)", (uint32_t)code, tstrerror(code));
+  }
   for (int32_t i = 0; i < colNum; ++i) {
     SqlFunctionCtx* pCtx = *(SqlFunctionCtx**)taosArrayGet(pCtxArray, i);
     if (!pCtx) {
