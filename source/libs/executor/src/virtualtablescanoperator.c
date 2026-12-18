@@ -2344,8 +2344,9 @@ _return:
 
 #ifdef BUILD_TEST_SEAM
 int32_t virtualScanTestMergeStableRows(SSortHandle* pSort, int32_t outputTsSlot, SSDataBlock* pOutput,
-                                       SArray* refGroups, bool switchChild) {
+                                       SArray* refGroups, bool switchChild, int32_t outputOrder) {
   SVirtualScanMergeOperatorInfo merge = {0};
+  merge.binfo.outputTsOrder = outputOrder;
   merge.virtualScanInfo.tsSlotId = outputTsSlot;
   int32_t code = buildRefSlotGroupsFromParam(&merge.virtualScanInfo, refGroups);
   if (code == TSDB_CODE_SUCCESS && switchChild) {
