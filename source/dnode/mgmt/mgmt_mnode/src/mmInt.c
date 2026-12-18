@@ -129,6 +129,7 @@ static int32_t mmOpen(SMgmtInputOpt *pInput, SMgmtOutputOpt *pOutput) {
 
   dInfo("mnode open with options: deploy:%d, dnodeId:%d, selfIndex:%d, numOfReplicas:%d, numOfTotalReplicas:%d",
         option.deploy, option.dnodeId, option.selfIndex, option.numOfReplicas, option.numOfTotalReplicas);
+  option.runXnodeWrite = mmRunXnodeWrite;
   code = mndOpenWrapper(pMgmt->path, &option, &pMgmt->pMnode);
   if (code != 0) {
     dError("failed to open mnode since %s", tstrerror(code));
