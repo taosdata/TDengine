@@ -17,7 +17,7 @@ sometimes without a visible error.
 | Location | Symptom after the password change | Action |
 |----------|-----------------------------------|--------|
 | Explorer and other client sessions | Sessions using the old password are closed; queries fail with authentication errors | Sign in again; update other clients and reconnect |
-| taosKeeper | Cannot write monitoring data; `log.*` tables stop updating; the Explorer monitoring page shows every component offline or without data | Update `[tdengine]` username/password in `taoskeeper.toml` and restart |
+| taosKeeper | In password mode, `log.*` tables stop updating and the Explorer monitoring page shows components as offline or without data. A valid token continues to work | In password mode, update the password taosKeeper uses and restart the service |
 | XNode (`xnoded` daemon) | Fails to connect to `taosd` with the old credential; `SHOW XNODES` shows offline and tasks cannot run | Update the daemon credential with `ALTER XNODE SET` |
 | Existing XNode tasks | Data in/out, backup/restore, and active-active replication tasks keep the old password in their DSNs and fail | Check and explicitly update saved source and target credentials; preserve active-active tasks and synchronization parameters |
 | External systems | Grafana/TDinsight, Telegraf, applications, connectors, BI tools, and scripts cannot connect | Update their connection strings or secrets |
@@ -36,7 +36,9 @@ sometimes without a visible error.
 
 ### 2. Update taosKeeper
 
-Edit the taosKeeper configuration file (default `/etc/taos/taoskeeper.toml`):
+taosKeeper can continue reading and writing after a password change when its token is valid and the token owner remains enabled and has the required privileges. To rotate a token, configure the new token, restart taosKeeper, and verify that monitoring data continues to arrive before revoking the old token.
+
+In password mode, update the password that taosKeeper uses. The default configuration file is `/etc/taos/taoskeeper.toml`.
 
 ```toml
 [tdengine]
@@ -46,10 +48,9 @@ username = "root"
 password = "<new_password>"
 ```
 
-Then restart taosKeeper (for example `systemctl restart taoskeeper`, or restart the corresponding container).
-If taosKeeper is started with command-line options, update `--tdengine.username` / `--tdengine.password` too.
+If the password comes from `TAOS_KEEPER_TDENGINE_PASSWORD` or `--tdengine.password`, update that setting. Then restart taosKeeper with `systemctl restart taoskeeper` or restart the corresponding container.
 
-The enterprise audit feature uses the same `[tdengine]` credential; no separate configuration is needed.
+When no request token is supplied, audit reports sent through taosKeeper use the same global credential. A request token can be supplied for the audit target database.
 
 ### 3. Update the XNode credential
 

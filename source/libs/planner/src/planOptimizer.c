@@ -1502,17 +1502,29 @@ static int32_t pdcExtractAlignTimeRange(SOptimizeContext* cxt, SNode* condition,
   SNode* node = NULL;
   FOREACH(node, cols) {
     const SColumnNode* col = (const SColumnNode*)node;
-    bool upper = col->alignMethod == ALIGN_METHOD_NEXT;
-    TSKEY ts = upper ? main.ekey : main.skey;
-    if (ts == (upper ? TSKEY_MAX : TSKEY_MIN)) continue;
-    if (!col->alignHasSpan) {
-      *mode |= upper ? ALIGN_SEED_NEXT : ALIGN_SEED_PREV;
-    } else {
-      TSKEY bound = ts;
-      TAOS_CHECK_RETURN(fillAlignScanBound(ts, col->alignSpanValue, col->alignSpanUnit, precision,
-                                           cxt->pPlanCxt->timezone, upper, &bound));
-      if (upper) range->ekey = TMAX(range->ekey, bound);
-      else range->skey = TMIN(range->skey, bound);
+    // PREV looks backward only, NEXT forward only; LINEAR needs the nearest
+    // non-NULL endpoint on both sides of the query range.
+    bool wantPrev = col->alignMethod != ALIGN_METHOD_NEXT;
+    bool wantNext = col->alignMethod != ALIGN_METHOD_PREV;
+    if (wantPrev && main.skey != TSKEY_MIN) {
+      if (!col->alignHasSpan) {
+        *mode |= ALIGN_SEED_PREV;
+      } else {
+        TSKEY bound = main.skey;
+        TAOS_CHECK_RETURN(fillAlignScanBound(main.skey, col->alignSpanValue, col->alignSpanUnit, precision,
+                                             cxt->pPlanCxt->timezone, false, &bound));
+        range->skey = TMIN(range->skey, bound);
+      }
+    }
+    if (wantNext && main.ekey != TSKEY_MAX) {
+      if (!col->alignHasSpan) {
+        *mode |= ALIGN_SEED_NEXT;
+      } else {
+        TSKEY bound = main.ekey;
+        TAOS_CHECK_RETURN(fillAlignScanBound(main.ekey, col->alignSpanValue, col->alignSpanUnit, precision,
+                                             cxt->pPlanCxt->timezone, true, &bound));
+        range->ekey = TMAX(range->ekey, bound);
+      }
     }
   }
   if (*mode & ALIGN_SEED_NEXT) range->ekey = main.ekey;
@@ -1528,13 +1540,35 @@ int32_t planTestAlignTimeRange(SPlanContext* plan, SNode* condition, SNodeList* 
 }
 #endif
 
+static bool alignSeedColExists(const SArray* ids, col_id_t id) {
+  for (int32_t i = 0; i < taosArrayGetSize((SArray*)ids); ++i) {
+    if (*(col_id_t*)taosArrayGet((SArray*)ids, i) == id) return true;
+  }
+  return false;
+}
+
+static int32_t alignSeedColAdd(SArray** ids, col_id_t id) {
+  if (*ids == NULL) *ids = taosArrayInit(1, sizeof(id));
+  if (*ids == NULL) return terrno;
+  if (alignSeedColExists(*ids, id)) return TSDB_CODE_SUCCESS;
+  return taosArrayPush(*ids, &id) ? TSDB_CODE_SUCCESS : terrno;
+}
+
 static int32_t pdcAlignSourceCols(SScanLogicNode* scan, SVirtualScanLogicNode* vscan, uint8_t mode,
                                   bool dynamic) {
   SNode* node = NULL;
   FOREACH(node, vscan->pAlignCols) {
     const SColumnNode* align = (const SColumnNode*)node;
-    uint8_t bit = align->alignMethod == ALIGN_METHOD_NEXT ? ALIGN_SEED_NEXT : ALIGN_SEED_PREV;
-    if (!(mode & bit)) continue;
+    uint8_t bits = 0;
+    if (align->alignMethod == ALIGN_METHOD_NEXT) {
+      bits = ALIGN_SEED_NEXT;
+    } else if (align->alignMethod == ALIGN_METHOD_LINEAR) {
+      bits = ALIGN_SEED_PREV | ALIGN_SEED_NEXT;
+    } else {
+      bits = ALIGN_SEED_PREV;
+    }
+    bits &= mode;
+    if (!bits) continue;
     col_id_t id = align->colId;
     if (!dynamic) {
       bool found = false;
@@ -1557,10 +1591,16 @@ static int32_t pdcAlignSourceCols(SScanLogicNode* scan, SVirtualScanLogicNode* v
       }
       if (!found) continue;
     }
-    SArray** ids = bit == ALIGN_SEED_NEXT ? &scan->pAlignSeedNextCols : &scan->pAlignSeedPrevCols;
-    if (*ids == NULL) *ids = taosArrayInit(1, sizeof(id));
-    if (*ids == NULL || !taosArrayPush(*ids, &id)) return terrno;
-    scan->alignSeedMode |= bit;
+    if (bits & ALIGN_SEED_PREV) {
+      int32_t code = alignSeedColAdd(&scan->pAlignSeedPrevCols, id);
+      if (code != TSDB_CODE_SUCCESS) return code;
+      scan->alignSeedMode |= ALIGN_SEED_PREV;
+    }
+    if (bits & ALIGN_SEED_NEXT) {
+      int32_t code = alignSeedColAdd(&scan->pAlignSeedNextCols, id);
+      if (code != TSDB_CODE_SUCCESS) return code;
+      scan->alignSeedMode |= ALIGN_SEED_NEXT;
+    }
   }
   return TSDB_CODE_SUCCESS;
 }
@@ -20758,6 +20798,7 @@ static bool distinctPkIsInjectiveIndefFunc(const SFunctionNode* pFunc) {
     case FUNCTION_TYPE_LEAD:
     case FUNCTION_TYPE_FILL_FORWARD:
     case FUNCTION_TYPE_FILL_NEXT:
+    case FUNCTION_TYPE_FILL_LINEAR:
       return true;
     default:
       return false;

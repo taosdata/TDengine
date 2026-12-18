@@ -16,6 +16,10 @@ struct SqlFunctionCtx;
 // Apply a boundary value without adding a result row or queuing a new NULL.
 int32_t fillForwardSeed(struct SqlFunctionCtx* ctx, const SDataType* type, const char* data, int64_t ts);
 int32_t fillNextResolveSeed(struct SqlFunctionCtx* ctx, SColumnInfoData* output, const char* data, int64_t ts);
+// LINEAR boundary seeds: the before seed becomes the first endpoint; the after
+// seed resolves pending rows between the last endpoint and the seed.
+int32_t fillLinearSeed(struct SqlFunctionCtx* ctx, const SDataType* type, const char* data, int64_t ts);
+int32_t fillLinearResolveSeed(struct SqlFunctionCtx* ctx, SColumnInfoData* output, const char* data, int64_t ts);
 
 /** Zero-initialize each candidate. Reset releases its owned variable-length storage. */
 typedef struct SFillPrevValue {

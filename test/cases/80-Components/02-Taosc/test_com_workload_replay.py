@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -70,6 +71,8 @@ class TestWorkloadReplay:
                      "wlr_stmt2_zero_tags", "wlr_stmt2_callback",
                      "wlr_stmt2_exec_callback", "wlr_stmt2_missing_prepare",
                      "wlr_missing_query_a", "wlr_missing_query_b", "wlr_select_source",
+                     "wlr_cli_defaults", "wlr_cli_flags", "wlr_env_user", "wlr_start_origin",
+                     "wlr_async_overlap",
                      "b" * 63, "b" * 64, "wlr_lane_source", "wlr_lane_target")
 
     @classmethod
@@ -232,7 +235,8 @@ class TestWorkloadReplay:
         if password_env is not None:
             env["TAOSREPLAY_USER_PASSWORD"] = password_env
         try:
-            p = subprocess.run(cmd, capture_output=True, timeout=timeout, env=env)
+            p = subprocess.run(cmd, capture_output=True, timeout=timeout, env=env,
+                               cwd=self._new_dir())
         except subprocess.TimeoutExpired as exc:
             safe_cmd = []
             hide_next = False
@@ -240,9 +244,12 @@ class TestWorkloadReplay:
                 if hide_next:
                     safe_cmd.append("<redacted>")
                     hide_next = False
-                elif arg == "--user-password":
+                elif arg in ("-p", "--password", "--user-password"):
                     safe_cmd.append(arg)
                     hide_next = True
+                elif arg.startswith("--password=") or (arg.startswith("-p") and len(arg) > 2):
+                    name, _, _ = arg.partition("=") if arg.startswith("--") else (arg[:2], "", arg[2:])
+                    safe_cmd.append(f"{name}=<redacted>" if arg.startswith("--") else f"{name}<redacted>")
                 else:
                     safe_cmd.append(arg)
             pytest.fail(f"taosreplay timed out after {timeout}s running: {' '.join(safe_cmd)[:200]} ({exc})")
@@ -254,8 +261,8 @@ class TestWorkloadReplay:
     def _replay_to_target(self, session, *extra, timeout=900):
         return self._replay(
             "--input", session,
-            "--target-host", self.host,
-            "--target-port", str(self.port),
+            "-h", self.host,
+            "-P", str(self.port),
             *extra,
             timeout=timeout,
             password_env=f"{self.user}={self.password}",
@@ -355,10 +362,10 @@ class TestWorkloadReplay:
     # ---------------------------------------------------------- 6.10 args/creds
 
     def test_com_workload_replay_arg_validation(self):
-        """taosreplay -- argument validation (RIN013/RIN015/RIN021, RPT006)
+        """taosreplay -- argument validation (RIN013/RIN021, RPT006)
 
-        1. --target-host and --endpoint-map are mutually exclusive
-        2. Missing --user-password fails before any connection
+        1. -h/-P and --endpoint-map are mutually exclusive
+        2. Deprecated compatibility options are accepted with deprecation warnings
         3. Path traversal in --input is rejected
 
         Since: v3.4.3
@@ -367,6 +374,8 @@ class TestWorkloadReplay:
 
         History:
             - 2026-07-29 Claude Initial design-stage suite
+            - 2026-12-18 Claude Align argument checks with taos-style replay options
+            - 2026-12-18 Claude Accept deprecated aliases with warnings
         """
         self._require()
         db = "wlr_args"
@@ -374,20 +383,28 @@ class TestWorkloadReplay:
         self._drop(db)
 
         # RIN013 -- mutually exclusive redirection modes
-        rc, _ = self._replay(
+        rc, out = self._replay(
             "--input", d,
-            "--target-host", self.host, "--target-port", str(self.port),
+            "-h", self.host, "-P", str(self.port),
             "--endpoint-map", f"{self.host}:{self.port}={self.host}:{self.port}",
-            "--user-password", f"{self.user}={self.password}",
+            password_env=f"{self.user}={self.password}",
         )
         assert rc == EXIT_INPUT, f"exclusive modes should exit {EXIT_INPUT}, got {rc}"
+        assert "mutually exclusive" in out, out
 
-        # RIN015 -- no credentials at all
-        rc, _ = self._replay(
+        # Deprecated aliases stay accepted with a warning so existing scripts keep working.
+        rc, out = self._replay(
             "--input", d,
-            "--target-host", self.host, "--target-port", str(self.port),
+            "--target-host", self.host,
+            "--target-port", str(self.port),
+            "--user-password", f"{self.user}={self.password}",
+            "--allow-async-overlap",
         )
-        assert rc == EXIT_INPUT, f"missing credentials should exit {EXIT_INPUT}, got {rc}"
+        assert rc == EXIT_OK, f"legacy aliases should still replay: {out}"
+        assert "deprecated" in out.lower(), out
+        tdSql.query("show databases;")
+        assert db in [str(row[0]) for row in tdSql.queryResult], out
+        self._drop(db)
 
         # RIN021 -- traversal
         rc, traversal_out = self._replay_to_target(os.path.join(d, "..", "..", "etc", "passwd"))
@@ -400,8 +417,9 @@ class TestWorkloadReplay:
     def test_com_workload_replay_password_warning(self):
         """taosreplay -- CLI password risk warning (RIN017, SEC008)
 
-        1. Passing --user-password must emit a visible warning
+        1. Passing -p/--password must emit a visible warning
         2. The password must not be echoed back in output
+        3. The taos-style -u/-p options supply the target credentials
 
         Since: v3.4.3
 
@@ -409,6 +427,7 @@ class TestWorkloadReplay:
 
         History:
             - 2026-07-29 Claude Initial design-stage suite
+            - 2026-12-18 Claude Use -u/-p for command-line credential coverage
         """
         self._require()
         db = "wlr_pwwarn"
@@ -417,10 +436,12 @@ class TestWorkloadReplay:
 
         rc, out = self._replay(
             "--input", d,
-            "--target-host", self.host,
-            "--target-port", str(self.port),
-            "--user-password", f"{self.user}={self.password}",
+            "-h", self.host,
+            "-P", str(self.port),
+            "-u", self.user,
+            "-p", self.password,
         )
+        assert rc == EXIT_OK, f"replay with -u/-p should exit {EXIT_OK}: {out}"
         low = out.lower()
         assert any(k in low for k in ("warn", "risk", "history", "process list")), \
             "no CLI-password risk warning emitted"
@@ -428,7 +449,311 @@ class TestWorkloadReplay:
         credential = f"{self.user}={self.password}"
         leaked_credential = credential in out or (bool(self.password) and self.password in out)
         assert not leaked_credential, "credential material echoed back in replay output"
+        self._drop(db)
         tdLog.success(f"{__file__} password warning passed")
+
+    def test_com_workload_replay_cli_defaults(self):
+        """taosreplay -- defaults allow running with only --input
+
+        1. Default target is localhost:6030 and the report goes to the current directory
+        2. Default credentials are root/taosdata when no option or env supplies them
+        3. TAOSREPLAY_USER_PASSWORD supplies credentials while defaults stay in effect
+
+        Since: v3.4.3
+
+        Labels: ci,functional,taosc
+
+        History:
+            - 2026-12-18 Claude Cover replay CLI defaults
+        """
+        self._require()
+        db = "wlr_cli_defaults"
+        d = self._record(self._sample_workload(db))
+        self._drop(db)
+        workdir = self._new_dir()
+        env = os.environ.copy()
+        env.pop("TAOSREPLAY_USER_PASSWORD", None)
+
+        process = subprocess.run([self.replay, "replay", "--input", d],
+                                 capture_output=True, timeout=900, env=env, cwd=workdir)
+        output = (process.stdout + process.stderr).decode("utf-8", errors="ignore")
+        assert "target localhost:6030" in output, output
+        assert "1 credential(s)" in output, output
+        default_creds = self.user == "root" and self.password == "taosdata"
+        if default_creds:
+            assert process.returncode in (EXIT_OK, EXIT_PARTIAL), output
+            assert os.path.isfile(os.path.join(workdir, "replay-report.json")), output
+        else:
+            assert process.returncode == EXIT_CONN, output
+        tdSql.query("show databases;")
+        names = [str(row[0]) for row in tdSql.queryResult]
+        assert (db in names) == default_creds, names
+        self._drop(db)
+
+        env["TAOSREPLAY_USER_PASSWORD"] = f"{self.user}={self.password}"
+        process = subprocess.run([self.replay, "replay", "--input", d],
+                                 capture_output=True, timeout=900, env=env, cwd=workdir)
+        output = (process.stdout + process.stderr).decode("utf-8", errors="ignore")
+        assert process.returncode in (EXIT_OK, EXIT_PARTIAL), output
+        assert "target localhost:6030" in output, output
+        assert os.path.isfile(os.path.join(workdir, "replay-report.json")), output
+        tdSql.query("show databases;")
+        assert db in [str(row[0]) for row in tdSql.queryResult], output
+        self._drop(db)
+        tdLog.success(f"{__file__} CLI defaults passed")
+
+    def test_com_workload_replay_user_option_uses_env_password(self):
+        """taosreplay -- -u without -p matches TAOSREPLAY_USER_PASSWORD
+
+        1. -u with a non-matching environment password does not fall back silently
+        2. -u with a matching environment user/password replays successfully
+
+        Since: v3.4.3
+
+        Labels: ci,functional,taosc
+
+        History:
+            - 2026-12-18 Claude Cover -u with environment password matching
+        """
+        self._require()
+        db = "wlr_env_user"
+        d = self._record(self._sample_workload(db))
+        self._drop(db)
+
+        rc, out = self._replay(
+            "--input", d,
+            "-h", self.host,
+            "-P", str(self.port),
+            "-u", self.user,
+            password_env=f"{self.user}=definitely-wrong",
+        )
+        assert rc == EXIT_CONN, f"matching env password must be used for -u: {out}"
+
+        rc, out = self._replay(
+            "--input", d,
+            "-h", self.host,
+            "-P", str(self.port),
+            "-u", self.user,
+            password_env=f"{self.user}={self.password}",
+        )
+        assert rc == EXIT_OK, out
+        tdSql.query("show databases;")
+        assert db in [str(row[0]) for row in tdSql.queryResult], out
+        self._drop(db)
+        tdLog.success(f"{__file__} -u environment password matching passed")
+
+    def test_com_workload_replay_taos_style_options(self):
+        """taosreplay -- accept taos-style host, port, user, and password options
+
+        1. -h/-P/-u/-p replay with the expected target and credentials
+        2. Attached short values and --name=value spellings also work
+        3. Unpaired or missing credential/host values fail with exit 2
+
+        Since: v3.4.3
+
+        Labels: ci,functional,taosc
+
+        History:
+            - 2026-12-18 Claude Cover taos-style replay option parsing
+        """
+        self._require()
+        db = "wlr_cli_flags"
+        d = self._record(self._sample_workload(db))
+        self._drop(db)
+
+        rc, out = self._replay("--input", d, "-h", self.host, "-P", str(self.port),
+                               "-u", self.user, "-p", self.password)
+        assert rc == EXIT_OK, out
+        tdSql.query("show databases;")
+        assert db in [str(row[0]) for row in tdSql.queryResult], out
+        self._drop(db)
+
+        rc, out = self._replay("--input", d, f"-h{self.host}", f"-P{self.port}",
+                               f"-u{self.user}", f"-p{self.password}")
+        assert rc == EXIT_OK, out
+        tdSql.query("show databases;")
+        assert db in [str(row[0]) for row in tdSql.queryResult], out
+        self._drop(db)
+
+        rc, out = self._replay("--input", d, f"--host={self.host}", f"--port={self.port}",
+                               f"--user={self.user}", f"--password={self.password}")
+        assert rc == EXIT_OK, out
+        tdSql.query("show databases;")
+        assert db in [str(row[0]) for row in tdSql.queryResult], out
+        self._drop(db)
+
+        for args, expected in (
+            (["-p", self.password, "-p", self.password], "matching -u/--user"),
+            (["-u", self.user, "-u", self.user, "-p", self.password], "matching pairs"),
+            (["-u", self.user, "-p"], "missing value"),
+            (["-h", "-P", str(self.port)], "missing value"),
+        ):
+            rc, out = self._replay("--input", d, *args)
+            assert rc == EXIT_INPUT, f"{args} should exit {EXIT_INPUT}: {out}"
+            assert expected in out, out
+        tdLog.success(f"{__file__} taos-style options passed")
+
+    def test_com_workload_replay_start_time_wall_origin(self):
+        """taosreplay -- --start-time maps the recorded wall clock origin
+
+        1. Replay maps the recording wall origin onto --start-time rather than
+           shifting the earliest backfilled data timestamp there
+        2. A real-time sample lands near --start-time while a 7-day backfill stays
+           exactly 7 days behind it
+        3. --repeat advances each round by the recorded timeline duration
+
+        Since: v3.4.3
+
+        Labels: ci,functional,taosc
+
+        History:
+            - 2026-12-18 Claude Cover wall-origin rebasing and repeat rounds
+        """
+        self._require()
+        db = "wlr_start_origin"
+        now_ms = int(time.time() * 1000)
+        old_ms = now_ms - 7 * 24 * 3600 * 1000
+        sql = (
+            f"create database if not exists {db};"
+            f"use {db};"
+            "create table if not exists t1 (ts timestamp, v int);"
+            f"insert into t1 values ({now_ms}, 1);"
+            f"insert into t1 values ({old_ms}, 2);"
+        )
+        d = self._record(sql)
+        self._drop(db)
+        start_text = "2026-01-15T12:00:00"
+        start = datetime(2026, 1, 15, 12, 0, 0)
+
+        def fetch_timestamps():
+            tdSql.query(f"select ts from {db}.t1 order by ts;")
+            return [datetime.fromisoformat(str(row[0])) for row in tdSql.queryResult]
+
+        rc, out = self._replay_to_target(d, "--start-time", start_text, "--repeat", "1")
+        assert rc in (EXIT_OK, EXIT_PARTIAL), out
+        stamps = fetch_timestamps()
+        assert len(stamps) == 2, stamps
+        assert stamps[1] - stamps[0] == timedelta(days=7), stamps
+        assert start - timedelta(seconds=60) <= stamps[1] <= start + timedelta(minutes=5), stamps
+        self._drop(db)
+
+        rc, out = self._replay_to_target(d, "--start-time", start_text, "--repeat", "2")
+        assert rc in (EXIT_OK, EXIT_PARTIAL), out
+        stamps = fetch_timestamps()
+        assert len(stamps) == 4, stamps
+        assert stamps[-1] - stamps[0] > timedelta(days=7), stamps
+        assert start - timedelta(seconds=60) <= stamps[-1] <= start + timedelta(hours=1), stamps
+        self._drop(db)
+        tdLog.success(f"{__file__} start-time wall origin passed")
+
+    def test_com_workload_replay_allow_sync_overlap(self):
+        """taosreplay -- replay async overlap by default and reject with flag
+
+        Record a query_a call that overlaps a later call on the same thread:
+        1. Default replay succeeds and reports the asynchronous overlap count
+        2. --allow-sync-overlap rejects the session before writing to the target
+
+        Since: v3.4.3
+
+        Labels: ci,functional,taosc
+
+        History:
+            - 2026-12-18 Claude Cover async-overlap default and strict flag
+        """
+        self._require()
+        db = "wlr_async_overlap"
+        self._drop(db)
+        session = self._new_dir()
+        self._write_cfg(**{RECORD_CFG: 1, DIR_CFG: session})
+        script = """
+import ctypes
+import os
+import threading
+
+lib = ctypes.CDLL("libtaos.so")
+lib.taos_options.argtypes = [ctypes.c_int, ctypes.c_char_p]
+lib.taos_options.restype = ctypes.c_int
+lib.taos_connect.argtypes = [ctypes.c_char_p] * 4 + [ctypes.c_uint16]
+lib.taos_connect.restype = ctypes.c_void_p
+lib.taos_query.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+lib.taos_query.restype = ctypes.c_void_p
+lib.taos_errno.argtypes = [ctypes.c_void_p]
+lib.taos_errno.restype = ctypes.c_int
+lib.taos_free_result.argtypes = [ctypes.c_void_p]
+lib.taos_close.argtypes = [ctypes.c_void_p]
+callback_type = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int)
+lib.taos_query_a.argtypes = [ctypes.c_void_p, ctypes.c_char_p, callback_type, ctypes.c_void_p]
+lib.taos_query_a.restype = None
+assert lib.taos_options(3, os.environ["WLR_CFG"].encode()) == 0
+
+
+def connect():
+    handle = lib.taos_connect(os.environ["WLR_HOST"].encode(), os.environ["WLR_USER"].encode(),
+                              os.environ["WLR_PASSWORD"].encode(), None,
+                              int(os.environ["WLR_PORT"]))
+    assert handle
+    return handle
+
+
+first = connect()
+second = connect()
+for sql in (f"create database if not exists {os.environ['WLR_DB']}".encode(),
+            f"create table if not exists {os.environ['WLR_DB']}.t1 (ts timestamp, v int)".encode()):
+    result = lib.taos_query(first, sql)
+    assert result and lib.taos_errno(result) == 0, sql
+    lib.taos_free_result(result)
+
+done = threading.Event()
+errors = []
+
+
+@callback_type
+def on_query(_param, res, code):
+    try:
+        assert code == 0
+    except Exception as exc:
+        errors.append(str(exc))
+    finally:
+        if res:
+            lib.taos_free_result(res)
+        done.set()
+
+
+lib.taos_query_a(first, b"select sleep(1)", on_query, None)
+result = lib.taos_query(second, f"insert into {os.environ['WLR_DB']}.t1 values (1700000000000, 42)".encode())
+assert result and lib.taos_errno(result) == 0
+lib.taos_free_result(result)
+assert done.wait(10)
+assert not errors, errors
+lib.taos_close(second)
+lib.taos_close(first)
+"""
+        env = os.environ.copy()
+        env.update(WLR_CFG=self.clientCfgDir, WLR_HOST=self.host, WLR_PORT=str(self.port),
+                   WLR_USER=self.user, WLR_PASSWORD=self.password, WLR_DB=db)
+        try:
+            process = subprocess.run([sys.executable, "-c", script], capture_output=True,
+                                     timeout=120, env=env)
+        finally:
+            self._restore_cfg()
+        output = (process.stdout + process.stderr).decode("utf-8", errors="ignore")
+        assert process.returncode == 0, output
+        self._drop(db)
+
+        rc, out = self._replay_to_target(session)
+        assert rc == EXIT_OK, out
+        assert "replay: async overlap:" in out, out
+        tdSql.query(f"select v from {db}.t1;")
+        assert tdSql.queryResult == [(42,)], tdSql.queryResult
+        self._drop(db)
+
+        rc, out = self._replay_to_target(session, "--allow-sync-overlap")
+        assert rc == EXIT_INPUT, out
+        assert "not replayable in --allow-sync-overlap mode" in out, out
+        tdSql.query("show databases;")
+        assert db not in [str(row[0]) for row in tdSql.queryResult], out
+        self._drop(db)
+        tdLog.success(f"{__file__} async overlap options passed")
 
     def test_com_workload_replay_unmapped_endpoint(self):
         """taosreplay -- unmapped endpoint fails before connecting (RIN014)
@@ -452,7 +777,7 @@ class TestWorkloadReplay:
             rc, out = self._replay(
                 "--input", d,
                 "--endpoint-map", "no-such-host:9999=other-host:9999",
-                "--user-password", f"{self.user}={self.password}",
+                password_env=f"{self.user}={self.password}",
             )
             assert rc in (EXIT_INPUT, EXIT_CONN), \
                 f"unmapped endpoint should exit 2 or 3, got {rc}"
@@ -490,7 +815,7 @@ class TestWorkloadReplay:
         rc, out = self._replay(
             "--input", session_a, "--input", session_b,
             "--endpoint-map", "localhost:6030=localhost:6030",
-            "--user-password", f"{self.user}={self.password}",
+            password_env=f"{self.user}={self.password}",
         )
         assert rc == EXIT_CONN, f"later missing mapping should exit {EXIT_CONN}: {out}"
         assert "no --endpoint-map entry" in out, out
@@ -751,8 +1076,8 @@ connection.close()
 
         rc, _ = self._replay(
             "--input", d,
-            "--target-host", self.host, "--target-port", str(self.port),
-            "--user-password", f"{self.user}=definitely-wrong",
+            "-h", self.host, "-P", str(self.port),
+            "-u", self.user, "-p", "definitely-wrong",
         )
         assert rc == EXIT_CONN, f"bad credentials should exit {EXIT_CONN}, got {rc}"
         tdLog.success(f"{__file__} credential failure passed")
@@ -1723,10 +2048,10 @@ connection.close()
         self._drop(db)
 
     def test_com_workload_replay_null_host(self):
-        """taosreplay -- retain a NULL recorded host without a target override.
+        """taosreplay -- replay a recording whose connection used a NULL host.
 
-        Record a connection opened with a NULL host, then replay without endpoint
-        redirection and verify that the original target receives the write.
+        Record a connection opened with a NULL host, then replay with the default
+        localhost:6030 target and verify that the write reaches the target server.
 
         Since: v3.4.3
 
@@ -1734,6 +2059,7 @@ connection.close()
 
         History:
             - 2026-10-27 Added NULL-host replay coverage
+            - 2026-12-18 Claude Cover NULL-host recordings under the default target
         """
         self._require()
         db = "wlr_null_host"
@@ -1782,12 +2108,12 @@ lib.taos_close(connection)
         assert tdSql.queryResult == [(42,)], tdSql.queryResult
         self._drop(db)
 
-    def test_com_workload_replay_recorded_default_port(self):
-        """taosreplay -- retain port zero for a recorded hostname
+    def test_com_workload_replay_default_target_port(self):
+        """taosreplay -- default replay target uses localhost:6030
 
         1. Record a localhost connection made with port zero
         2. Set the replay client's configured server port to an unused port
-        3. Verify replay does not silently connect to port 6030
+        3. Verify replay defaults to localhost:6030 instead of another port
 
         Since: v3.4.3
 
@@ -1795,6 +2121,7 @@ lib.taos_close(connection)
 
         History:
             - 2026-10-27 Cover recorded host-only default-port semantics
+            - 2026-12-18 Claude Verify the default localhost:6030 target
         """
         self._require()
         db = "wlr_default_port"
@@ -1838,19 +2165,21 @@ lib.taos_close(connection)
         env = os.environ.copy()
         env.update(TAOS_SERVER_PORT="1", TAOSREPLAY_USER_PASSWORD=f"{self.user}={self.password}")
         process = subprocess.run([self.replay, "replay", "--input", session],
-                                 capture_output=True, timeout=120, env=env)
+                                 capture_output=True, timeout=120, env=env,
+                                 cwd=self._new_dir())
         output = (process.stdout + process.stderr).decode("utf-8", errors="ignore")
-        assert process.returncode == EXIT_CONN, output
-        assert "connect to localhost:0 failed" in output, output
+        assert process.returncode in (EXIT_OK, EXIT_PARTIAL), output
+        assert "target localhost:6030" in output, output
         tdSql.query("show databases;")
         names = [str(row[0]) for row in tdSql.queryResult]
-        assert db not in names, "replay ignored the configured default port"
+        assert db in names, "default replay target did not use localhost:6030"
+        self._drop(db)
 
     def test_com_workload_replay_bare_ipv6_host(self):
-        """taosreplay -- retain a recorded bare IPv6 address
+        """taosreplay -- replay a recording made over a bare IPv6 address
 
         1. Record a connection to ::1 with port zero when IPv6 is available
-        2. Replay without a redirect and verify the write reaches the same server
+        2. Replay with the default target and verify the write reaches the server
 
         Since: v3.4.3
 
@@ -1858,6 +2187,7 @@ lib.taos_close(connection)
 
         History:
             - 2026-10-27 Cover unmodified bare IPv6 endpoints
+            - 2026-12-18 Claude Cover bare IPv6 recordings under the default target
         """
         self._require()
         db = "wlr_ipv6_host"
@@ -2557,8 +2887,8 @@ connection.close()
         rc, out = self._replay(
             "--input", d_a,
             "--input", d_b,
-            "--target-host", self.host, "--target-port", str(self.port),
-            "--user-password", f"{self.user}={self.password}",
+            "-h", self.host, "-P", str(self.port),
+            password_env=f"{self.user}={self.password}",
         )
         assert rc == EXIT_OK, f"merged replay should exit {EXIT_OK}, got {rc}: {out}"
 
