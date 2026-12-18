@@ -225,6 +225,12 @@ typedef struct SIndexMetaArg {
  * @param results
  * @return
  */
+typedef enum {
+  SMETA_FLT_MATCH_CMP = 0,
+  SMETA_FLT_MATCH_IS_NULL,
+  SMETA_FLT_MATCH_IS_NOT_NULL,
+} SMetaFltMatchType;
+
 typedef struct SMetaFltParam {
   uint64_t suid;
   int16_t  cid;
@@ -233,6 +239,7 @@ typedef struct SMetaFltParam {
   bool     reverse;
   bool     equal;
   int (*filterFunc)(void *a, void *b, int16_t type);
+  uint8_t matchType;  // SMetaFltMatchType; non-CMP modes do not use val/filterFunc
 } SMetaFltParam;
 
 typedef struct SMetaDataFilterAPI {
