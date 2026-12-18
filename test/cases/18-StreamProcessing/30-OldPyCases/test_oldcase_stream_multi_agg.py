@@ -69,7 +69,8 @@ class TestStreamMultiAggCase:
     def case1(self):
         tdLog.info ("========case1 start========")
 
-        os.system(" taosBenchmark -y -B 1 -t 10 -S 1000 -n 10 -i 1000 -v 5 ")
+        # Nine 1111 ms steps put the last of ten samples at the end of the fifth 2s window.
+        os.system(" taosBenchmark -y -B 1 -t 10 -S 1111 -n 10 -i 1000 -v 5 ")
         time.sleep(10)
         tdSql.execute("use test", queryTimes=3)
         tdSql.query(

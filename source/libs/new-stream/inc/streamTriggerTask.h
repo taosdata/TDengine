@@ -397,6 +397,10 @@ typedef struct SSTriggerRealtimeGroup {
   };
   STimeWindow prevWindow;                // last closed window or initial interval cursor
   bool        hasClosedWindow;           // the initial interval cursor is not a closed window
+  bool        hasStartupOverlap;         // Only the initial time windows can span the history cutoff.
+  TSKEY       startupLastTs;
+  bool        startupPending;
+  SArray     *pStartupLimits;            // SStartupReadLimit, only while an overlapping backfill window is open
   TSKEY       prevWindowRepairThrough;   // latest applied automatic COUNT replay frontier
   STimeWindow prevParentWindow;          // last closed parent event window
   bool        hasClosedParentWindow;
@@ -469,6 +473,7 @@ typedef struct SSTriggerHistoryGroup {
     };
   };
 
+  TSKEY                     lastTriggerTs;             // latest qualifying row in a time window
   STimeWindow        prevWindow;                // the last closed window
   TSKEY              countWindowStart;
   int64_t            countWindowIndex;
@@ -1153,6 +1158,11 @@ typedef struct SSTriggerHistoryContext {
   STimeWindow          stepRange;
   STimeWindow          openRepairPrevWindow;  // captured OPEN predecessor, possibly NULL
   bool                 isHistory;
+  bool                           startupCloses;  // calcRange holds the first and last inclusive close timestamps
+  STimeWindow                    startupStarts;
+  STimeWindow                    startupPrev;
+  SArray                        *pStartupLimits;
+  TSKEY                          startupCalcStart;
   bool                 openWindowRepair;
   bool                 stateWindowPreview;
   int32_t              statePreviewVgId;
@@ -1318,6 +1328,10 @@ typedef struct SSTriggerRecalcRequest {
   TSKEY                        alignedInputFloor;
   bool                       frozen;
   bool                       noMerge;
+  bool                         startupCloses;
+  STimeWindow                  startupStarts;
+  STimeWindow                  startupPrev;
+  SArray                      *pStartupLimits;
   bool                       openWindowRepair;
   bool                       stateWindowPreview;
   int32_t                    statePreviewVgId;
@@ -1372,6 +1386,7 @@ typedef struct SStreamTriggerTask {
   SSHashObj                        *timeAlignSeeds;
   SSHashObj                        *historyTimeAlignSeeds;
   int64_t                           lastTimeAlignId;
+  int32_t                           startupCloseRequests;  // queued or still delivering their outputs
   int32_t                           timeAlignRepairs;
   SRWLatch                          debugGaugesLock;
   SStreamTriggerCommonDebugGauges   commonDebugGauges;
@@ -1507,6 +1522,7 @@ typedef struct SStreamTriggerTask {
 
   // boundary between realtime and history
   SSHashObj           *pHistoryCutoffTime;
+  SSHashObj           *pHistoryTimeWindows;  // filtered time windows and predecessor cursors
   SStreamProgressRange historyOriginalRange;
   bool                 historyOriginalRangeValid;
 

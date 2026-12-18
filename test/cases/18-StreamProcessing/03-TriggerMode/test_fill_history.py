@@ -261,7 +261,8 @@ class TestStreamStateFillHistory:
                 "insert into stale_same_group values ('2026-05-31 23:59:59', 100)",
                 "insert into active_same_group values "
                 "('2026-06-01 00:10:00', 10) "
-                "('2026-06-01 00:20:00', 20)",
+                "('2026-06-01 00:20:00', 20) "
+                "('2026-06-01 01:00:00', 30)",
                 "insert into stale_only_group values ('2026-05-31 23:59:59', 200)",
             ]
         )
