@@ -201,12 +201,10 @@ class TestWorkloadReplay:
             binary,
             "replay",
             f'--input "{sample}"',
-            "--user-password root=taosdata",
             f"--time-scale {scenario['timeScale']}",
             f'--report-dir "{report_dir}"',
         ]
-        if scenario.get("allowAsyncOverlap"):
-            parts.append("--allow-async-overlap")
+        # Default credentials are root/taosdata; asynchronous overlap is allowed by default.
         # A recording stopped without a session-stop marker is still structurally
         # complete; --allow-incomplete accepts it instead of refusing the whole file.
         if scenario.get("allowIncomplete"):
@@ -217,7 +215,7 @@ class TestWorkloadReplay:
         target_port = os.environ.get("WLR_REPLAY_TARGET_PORT", "") or str(getattr(self, "port", "") or "")
         if target_port:
             target_host = os.environ.get("WLR_REPLAY_TARGET_HOST", "") or getattr(self, "host", "") or "127.0.0.1"
-            parts.extend([f"--target-host {target_host}", f"--target-port {target_port}"])
+            parts.extend([f"-h {target_host}", f"-P {target_port}"])
         return " ".join(parts[1:])
 
     def read_report(self, report_dir=None):

@@ -284,7 +284,8 @@ class ReplayInputTest : public testing::Test {
   void writeInput(uint8_t sessionId, const char *clockDomain, int64_t wallNs, int64_t startMonoNs,
                   int64_t eventMonoNs, bool legacy = false, const char *key = nullptr,
                   uint16_t api = WLR_API_SML_INSERT_TTL_WITH_REQID_TBNAME_KEY,
-                  uint32_t segmentIndex = 0) {
+                  uint32_t segmentIndex = 0, int64_t eventWallNs = -1) {
+    int64_t eventWall = eventWallNs >= 0 ? eventWallNs : wallNs;
     SWlrFileHeader header{};
     header.sessionId[0] = sessionId;
     header.pid = sessionId;
@@ -306,7 +307,7 @@ class ReplayInputTest : public testing::Test {
     const uint16_t tags[] = {WLR_TAG_WALL_NS, WLR_TAG_MONO_NS, WLR_TAG_ORIGIN_TID,
                              WLR_TAG_EMITTER_TID, WLR_TAG_API_TYPE, WLR_TAG_EVENT_PHASE,
                              WLR_TAG_CALL_ID, WLR_TAG_CONN_ID, WLR_TAG_SML_PROTOCOL, WLR_TAG_SML_PRECISION};
-    const uint64_t values[] = {static_cast<uint64_t>(wallNs), static_cast<uint64_t>(eventMonoNs),
+    const uint64_t values[] = {static_cast<uint64_t>(eventWall), static_cast<uint64_t>(eventMonoNs),
                                1, 1, api, WLR_PHASE_BEGIN, segmentIndex + 1, 1, 1, 4};
     for (size_t index = 0; index < sizeof(tags) / sizeof(tags[0]); ++index) {
       int32_t count = wlrEncodeTlvU64(payload + offset, sizeof(payload) - offset,
@@ -380,6 +381,41 @@ TEST_F(ReplayInputTest, SameDomainPreservesOrderAcrossWallClockChanges) {
   EXPECT_EQ(session.events[0].sessionIdx, 0);
   EXPECT_EQ(session.events[0].monoNs, 0);
   EXPECT_EQ(session.events[1].monoNs, 1000000000LL);
+  EXPECT_EQ(session.timelineSpanUs, 1000000LL);
+  EXPECT_FALSE(session.haveWallOrigin);
+}
+
+TEST_F(ReplayInputTest, WallOriginUsesEventWallClock) {
+  const int64_t startWallNs = 1797350400000000000LL;
+  const int64_t startMonoNs = 1000000LL;
+  const int64_t eventMonoNs = 5000000000LL;
+  const int64_t eventWallNs = startWallNs + 5500000000LL;
+  writeInput(1, "linux:boot-a:0:0", startWallNs, startMonoNs, eventMonoNs, false, nullptr,
+             WLR_API_SML_INSERT_TTL_WITH_REQID_TBNAME_KEY, 0, eventWallNs);
+  ASSERT_EQ(load(), REPLAY_EXIT_OK);
+  ASSERT_TRUE(session.haveWallOrigin);
+  EXPECT_EQ(session.wallOriginUs, eventWallNs / 1000);
+  EXPECT_EQ(session.timelineSpanUs, 0);
+}
+
+TEST_F(ReplayInputTest, WallOriginFallsBackToSegmentHeader) {
+  const int64_t startWallNs = 1797350400000000000LL;
+  const int64_t startMonoNs = 1000000LL;
+  const int64_t eventMonoNs = 5000000000LL;
+  const int64_t eventWallNs = 1000000000000LL;
+  writeInput(1, "linux:boot-a:0:0", startWallNs, startMonoNs, eventMonoNs, false, nullptr,
+             WLR_API_SML_INSERT_TTL_WITH_REQID_TBNAME_KEY, 0, eventWallNs);
+  ASSERT_EQ(load(), REPLAY_EXIT_OK);
+  ASSERT_TRUE(session.haveWallOrigin);
+  EXPECT_EQ(session.wallOriginUs, (startWallNs + (eventMonoNs - startMonoNs)) / 1000);
+}
+
+TEST_F(ReplayInputTest, NoUsableWallClockDisablesWallOrigin) {
+  writeInput(1, "linux:boot-a:0:0", 1000000000000LL, 1000000000LL, 1000000000000LL);
+  ASSERT_EQ(load(), REPLAY_EXIT_OK);
+  EXPECT_FALSE(session.haveWallOrigin);
+  EXPECT_EQ(session.wallOriginUs, 0);
+  EXPECT_EQ(session.timelineSpanUs, 0);
 }
 
 TEST_F(ReplayInputTest, RejectsMissingClockIdentityInMergedInputs) {

@@ -45,7 +45,7 @@ static const uint16_t kCommonEventTags[] = {WLR_COMMON_EVENT_TAGS};
  * meaning "resolve from firstEp", so demanding the tag would assert something the
  * public API does not guarantee, and the recorder must not invent a value the
  * caller never supplied. An absent endpoint means "unspecified"; replay resolves
- * it from the target config, which is what --target-host does anyway.
+ * it from the target config (or the -h/--host redirect).
  *
  * USER stays required: it is always non-NULL by the time the hook runs, since
  * taos_connect substitutes the default above. */
