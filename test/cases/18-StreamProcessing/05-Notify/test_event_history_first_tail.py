@@ -275,9 +275,9 @@ class TestEventHistoryFirstTail:
             pytest.param("event_window(start with v=1 end with v=0)", [(500, 700, 3)], id="event"),
             pytest.param("state_window(v, label) true_for(count 3)", [(500, 700, 3)], id="state"),
             pytest.param("session(ts,5s)", [(500, 700, 3)], id="session"),
-            pytest.param("interval(10s)", [(-10000, 0, 1), (0, 10000, 3)], id="interval"),
+            pytest.param("interval(10s)", [(-10000, 0, 1)], id="interval"),
             pytest.param("interval(2s) sliding(1s)",
-                         [(-1000, 1000, 3), (0, 2000, 3)],
+                         [(-3000, -1000, 1), (-2000, 0, 1)],
                          id="overlapping_intervals"),
         ],
     )
@@ -299,7 +299,8 @@ class TestEventHistoryFirstTail:
         """
         base = 1735689600000
         is_state = trigger.startswith("state_window")
-        notify_events = "window_open|window_close" if is_state else "window_close"
+        is_interval = trigger.startswith("interval(")
+        notify_events = "window_open|window_close" if is_state or is_interval else "window_close"
         output = "into result as select _twstart ts, _twend wend, count(*) cnt from %%trows" if calculate else ""
         start_notify_server_background(port=12345, log_path=str(tmp_path))
         try:
@@ -307,6 +308,8 @@ class TestEventHistoryFirstTail:
             tdSql.execute("create table src (ts timestamp, v int, label varchar(16))")
             if trigger == "interval(10s)":
                 tdSql.execute(f"insert into src values ({base-9500},1,'on')")
+            elif is_interval:
+                tdSql.execute(f"insert into src values ({base-1500},1,'on')")
             tdSql.execute(f"insert into src values ({base+500},1,'on') ({base+600},1,'on') ({base+700},1,'on')")
             tdSql.execute(
                 f"create stream s {trigger} from src stream_options(fill_history|event_type(window_close)) "
@@ -317,7 +320,13 @@ class TestEventHistoryFirstTail:
                 "where db_name='fill_tail' and stream_name='s'", [(100,)]
             )
             expected = (["WINDOW_OPEN"] if is_state else []) + ["WINDOW_CLOSE"] * len(windows)
-            events = self._wait_events(os.path.join(tmp_path, "tail.log"), expected)
+            path = os.path.join(tmp_path, "tail.log")
+            if is_interval:
+                events = self._wait_events(path, None, count=2 * len(windows))
+                opens = sorted(e.windowStart for e in events if e.eventType == "WINDOW_OPEN")
+                assert opens == [base+s for s, _, _ in windows]
+            else:
+                events = self._wait_events(path, expected)
             closes = [event for event in events if event.eventType == "WINDOW_CLOSE"]
             # Direct interval notifications use the last included tick of the window.
             end_offset = -1 if trigger.startswith("interval(") and not calculate else 0
@@ -342,7 +351,7 @@ class TestEventHistoryFirstTail:
     def test_grouped_tail_close(self, interval, tmp_path):
         """Close historical windows across groups with different last timestamps.
 
-        Check empty interval filtering, natural and forced interval ends, and
+        Check empty interval filtering, each group's last timestamp, and
         completion of EVENT groups above the pending-parameter watermark.
 
         Catalog:
@@ -372,13 +381,250 @@ class TestEventHistoryFirstTail:
                 f"stream_options({options}|event_type(window_close)) "
                 f"notify('ws://localhost:12345/tail') on(window_close) notify_options(notify_history) {output}"
             )
-            bounds = ([(base, base+999)] * 6 + [(base+1000, base+1999)] if interval else
+            bounds = ([(base, base+999)] if interval else
                       [(base, base+1500)] + [(base+i, base+i) for i in range(1, 6)])
             events = self._wait_events(os.path.join(tmp_path, "tail.log"), ["WINDOW_CLOSE"] * len(bounds))
             assert sorted((e.windowStart, e.windowEnd) for e in events) == sorted(bounds)
-            assert len({e.raw["groupId"] for e in events}) == 6
+            assert len({e.raw["groupId"] for e in events}) == (1 if interval else 6)
             if not interval:
                 self._wait_query("select n from result order by ts", [(2,)] + [(1,)] * 5)
+        finally:
+            tdStream.dropAllStreamsAndDbs()
+            stop_notify_server_background()
+
+    @pytest.mark.parametrize("fill", ["fill_history", "fill_history_first"])
+    def test_sliding_backfill_stops_at_last_length(self, fill):
+        """Close a 30-minute window on the minute reached by the last length sample.
+
+        Check that backfill creates no future results and that the next minute
+        reads the full window, including samples from before the stream started.
+
+        Catalog:
+            - Streams:05-Notify:History
+
+        Since: v3.4.4.2
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/defect/detail/7201929648
+
+        History:
+            - 2026-12-17 Added the sliding length calculation at the backfill boundary
+        """
+        base, minute = 1735689600000, 60000
+        try:
+            tdSql.prepare(dbname="length_handoff", vgroups=1)
+            tdSql.execute("create table src (ts timestamp, len int)")
+            tdSql.execute("create vtable vt (ts timestamp, len int from src.len)")
+            values = " ".join(f"({base+i*minute+23000},{v})" for i, v in [(0, 10), (1, 30), (29, 100), (30, 150)])
+            tdSql.execute(f"insert into src values {values}")
+            tdSql.execute(
+                "create stream s interval(30m) sliding(1m) from vt "
+                f"stream_options(ignore_disorder|ignore_nodata_trigger|{fill}({base})) "
+                "into result as select _twend+0s ts, last(len)-first(len) distance "
+                "from length_handoff.vt where ts>_twstart and ts<=_twend"
+            )
+            self._wait_query(
+                "select history_progress_pct from information_schema.ins_streams "
+                "where db_name='length_handoff' and stream_name='s'", [(100,)]
+            )
+            first = base + 30*minute
+            rows = f"select cast(ts as bigint), distance from result where ts>={first} order by ts"
+            self._wait_query(rows, [(first, 90)])
+            tdSql.execute(f"insert into src values ({base+31*minute+23000},200)")
+            self._wait_query(rows, [(first, 90), (first+minute, 120)])
+        finally:
+            tdStream.dropAllStreamsAndDbs()
+
+    @pytest.mark.parametrize("ignore_late", [False, True], ids=["ordered", "ignored_late_write"])
+    def test_hourly_overlap_history_handoff(self, tmp_path, ignore_late):
+        """Recalculate each overlapping window when its group reaches the window end.
+
+        End history on a filtered row in each of two groups. Advance one group
+        over three minute boundaries with its first live row, then over three
+        more with a second batch. Check CLOSEs through the all-realtime windows.
+
+        Catalog:
+            - Streams:05-Notify:History
+
+        Since: v3.4.4.2
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/defect/detail/7201929648
+
+        History:
+            - 2026-12-09 Added grouped INTERVAL history handoff coverage
+            - 2026-12-17 Check that a later close skips a rejected write to the overlap
+        """
+        base = 1735689600000
+        minute = 60000
+        disorder = "|ignore_disorder" if ignore_late else ""
+        path = os.path.join(tmp_path, "hourly.log")
+        start_notify_server_background(port=12345, log_path=str(tmp_path))
+        try:
+            tdSql.prepare(dbname="hourly_handoff", vgroups=1)
+            tdSql.execute("create stable src (ts timestamp, v int) tags (id int)")
+            tdSql.execute("create table a using src tags(1)")
+            tdSql.execute("create table b using src tags(2)")
+            tdSql.execute("create table parked_group using src tags(3)")
+            # Start the scan more than one ten-day history step before a and b.
+            tdSql.execute(f"insert into parked_group values ({base-12*86400000},31)")
+            tdSql.execute(
+                f"insert into a values ({base+59*minute+5000},2) ({base+59*minute+25000},3) "
+                f"({base+60*minute+20000},-100) b values ({base+59*minute+5000},7) "
+                f"({base+62*minute+20000},-100)"
+            )
+            tdSql.execute(
+                "create stream s interval(1h) sliding(1m) from src partition by tbname "
+                f"stream_options(fill_history_first|pre_filter(v>0)|ignore_nodata_trigger{disorder}) "
+                "notify('ws://localhost:12345/hourly') on(window_close) notify_options(notify_history) "
+                "into result output_subtable(concat('out_',tbname)) "
+                "as select _twstart ts, _twrownum n, count(*) cnt, sum(v) total from %%trows"
+            )
+            self._wait_query(
+                "select history_progress_pct from information_schema.ins_streams "
+                "where db_name='hourly_handoff' and stream_name='s'", [(100,)]
+            )
+            # Each entry is (first minute, past-last minute, row count, sum).
+            peer = [(0, 3, 1, 7)]
+            active = [(0, 1, 2, 5)]
+
+            def check_windows():
+                rows = [
+                    (table, base+i*minute, n, n, total)
+                    for table, runs in [("out_a", active), ("out_b", peer)]
+                    for first, stop, n, total in runs
+                    for i in range(first, stop)
+                ]
+                events = self._wait_events(path, ["WINDOW_CLOSE"] * len(rows))
+                actual = []
+                for event in events:
+                    result, = event.resultData
+                    actual.append((event.tableName, event.windowStart, result["n"], result["cnt"], result["total"]))
+                assert sorted(actual) == rows
+                self._wait_query(
+                    "select tbname, cast(ts as bigint), n, cnt, total from result order by tbname, ts", rows
+                )
+
+            check_windows()
+            # The first live row closes three windows containing only historical rows.
+            tdSql.execute(f"insert into a values ({base+63*minute+15000},17)")
+            active.append((1, 4, 2, 5))
+            check_windows()
+            if ignore_late:
+                tdSql.execute(f"insert into a values ({base+62*minute+40000},100)")
+            tdSql.execute(f"insert into a values ({base+64*minute+15000},19) ({base+66*minute+15000},13)")
+            active.extend([(4, 5, 3, 22), (5, 7, 4, 41)])
+            check_windows()
+            tdSql.execute(f"insert into a values ({base+121*minute+5000},23) ({base+122*minute+5000},29)")
+            active.extend([(7, 60, 5, 54), (60, 62, 3, 49), (62, 63, 4, 72)])
+            check_windows()
+        finally:
+            tdStream.dropAllStreamsAndDbs()
+            stop_notify_server_background()
+
+    @pytest.mark.parametrize("interval", [True, False], ids=["interval", "plain_sliding"])
+    def test_minute_history_handoff(self, interval, tmp_path):
+        """Finish a partial history minute with live data exactly once.
+
+        Compare the first mixed minute and both all-live minutes in the output
+        table and in CLOSE or ON_TIME notifications.
+
+        Catalog:
+            - Streams:05-Notify:History
+
+        Since: v3.4.4.2
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/defect/detail/7201929648
+
+        History:
+            - 2026-12-09 Added fixed interval and sliding trigger handoff coverage
+        """
+        base = 1735689600000
+        path = os.path.join(tmp_path, "minute.log")
+        start_notify_server_background(port=12345, log_path=str(tmp_path))
+        try:
+            tdSql.prepare(dbname="minute_handoff", vgroups=1)
+            tdSql.execute("create table src (ts timestamp, v int)")
+            tdSql.execute(f"insert into src values ({base+5000},2) ({base+65000},3) ({base+95000},5)")
+            trigger, ts, event = (("interval(1m)", "_twstart", "WINDOW_CLOSE") if interval else
+                                  ("sliding(1m)", "_tcurrent_ts", "ON_TIME"))
+            tdSql.execute(
+                f"create stream s {trigger} from src stream_options(fill_history|ignore_nodata_trigger) "
+                "notify('ws://localhost:12345/minute') on(window_close) notify_options(notify_history) "
+                f"into result as select {ts} ts, count(*) n, sum(v) total from %%trows"
+            )
+            self._wait_query(
+                "select history_progress_pct from information_schema.ins_streams "
+                "where db_name='minute_handoff' and stream_name='s'", [(100,)]
+            )
+            first = base if interval else base+60000
+            rows = "select cast(ts as bigint), n, total from result order by ts"
+            self._wait_events(path, [event])
+            self._wait_query(rows, [(first, 1, 2)])
+            tdSql.execute(f"insert into src values ({base+105000},7) ({base+125000},11) ({base+185000},13)")
+            expected = [(first, 1, 2), (first+60000, 3, 15), (first+120000, 1, 11)]
+            self._wait_query(rows, expected)
+            tdSql.execute(f"insert into src values ({base+245000},17)")
+            self._wait_query(rows, expected + [(first+180000, 1, 13)])
+            events = self._wait_events(path, [event] * 4)
+            assert len({e.triggerId for e in events}) == 4
+        finally:
+            tdStream.dropAllStreamsAndDbs()
+            stop_notify_server_background()
+
+    def test_interval_handoff_respects_history_start(self, tmp_path):
+        """Apply a mid-window FILL_HISTORY start to the first live CLOSE.
+
+        Exclude the earlier physical row from the recalculated trigger rows.
+        Check the following live window retains the recalculated predecessor.
+
+        Catalog:
+            - Streams:05-Notify:History
+
+        Since: v3.4.4.2
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/defect/detail/7201929648
+
+        History:
+            - 2026-12-09 Added explicit history start and predecessor coverage
+        """
+        base = 1735689600000
+        path = os.path.join(tmp_path, "bounded.log")
+        start_notify_server_background(port=12345, log_path=str(tmp_path))
+        try:
+            tdSql.prepare(dbname="bounded_handoff", vgroups=1)
+            tdSql.execute("create table src (ts timestamp, v int)")
+            tdSql.execute(f"insert into src values ({base+5000},100) ({base+25000},2) ({base+35000},3)")
+            tdSql.execute(
+                f"create stream s interval(1m) from src stream_options(fill_history({base+20000})) "
+                "notify('ws://localhost:12345/bounded') on(window_close) notify_options(notify_history) "
+                "into result as select _twstart ts, _tpre_wstart prev_start, _twrownum n, "
+                "count(*) cnt, sum(v) total from %%trows"
+            )
+            self._wait_query(
+                "select history_progress_pct from information_schema.ins_streams "
+                "where db_name='bounded_handoff' and stream_name='s'", [(100,)]
+            )
+            self._wait_events(path, [])
+            tdSql.execute(f"insert into src values ({base+45000},5) ({base+65000},7)")
+            tdSql.execute(f"insert into src values ({base+125000},11)")
+            events = self._wait_events(path, ["WINDOW_CLOSE"] * 2)
+            expected = [(base, None, 3, 3, 10), (base+60000, base, 1, 1, 7)]
+            actual = []
+            for event in events:
+                result, = event.resultData
+                actual.append((event.windowStart, result["prev_start"], result["n"], result["cnt"], result["total"]))
+            assert sorted(actual) == expected
+            self._wait_query(
+                "select cast(ts as bigint), cast(prev_start as bigint), n, cnt, total from result order by ts",
+                expected,
+            )
         finally:
             tdStream.dropAllStreamsAndDbs()
             stop_notify_server_background()

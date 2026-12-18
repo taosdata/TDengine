@@ -29360,9 +29360,12 @@ TEST_F(StreamNestedRealtimeTest, NegativeIntervalAndExplicitEventFirstCloseQueue
     RealtimePipelineHarness harness;
     harness.setDeployIgnoreDisorder(true);
     ASSERT_TRUE(harness.init(interval ? RealtimePipelinePlan::LegacySession : RealtimePipelinePlan::LegacyParityEvent,
-                             false, STRIGGER_EVENT_WINDOW_NONE));
+                             false, interval ? STRIGGER_EVENT_WINDOW_CLOSE : STRIGGER_EVENT_WINDOW_NONE,
+                             interval ? STRIGGER_EVENT_WINDOW_CLOSE : STRIGGER_EVENT_WINDOW_NONE));
     auto* task = harness.task();
     if (interval) {
+      task->addOptions |= NOTIFY_ON_FAILURE_PAUSE;
+      task->placeHolderBitmap |= PLACE_HOLDER_WROWNUM;
       task->triggerType = STREAM_TRIGGER_SLIDING;
       task->interval.interval = task->interval.sliding = 1000;
       task->interval.intervalUnit = task->interval.slidingUnit = TIME_UNIT_MILLISECOND;
@@ -29379,14 +29382,24 @@ TEST_F(StreamNestedRealtimeTest, NegativeIntervalAndExplicitEventFirstCloseQueue
     task->fillHistory = true;
     task->fillHistoryStartTime = -4000;
     ASSERT_TRUE(harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, -3500));
-    ASSERT_TRUE(harness.feedParityRows({{-2800, false, 0, 1, 0}, {-2000, false, 0, 0, 1}}, 2));
+    ASSERT_TRUE(harness.feedParityRows({{-2800, false, 0, 1, 0}, {interval ? -2500 : -2000, false, 0, 0, 1}}, 2));
     SSTriggerRecalcRequest* request = nullptr;
     ASSERT_EQ(0, stTriggerTaskFetchRecalcRequest(task, &request));
     ASSERT_NE(nullptr, request);
-    EXPECT_NE(nullptr, request->pFirstCloseDelivered);
     EXPECT_FALSE(request->openWindowRepair);
-    EXPECT_EQ(interval ? -3000 : -2800, request->calcRange.skey);
-    EXPECT_EQ(interval ? -2001 : -2000, request->calcRange.ekey);
+    if (interval) {
+      EXPECT_TRUE(request->startupCloses);
+      EXPECT_EQ(-4000, request->startupStarts.skey);
+      EXPECT_EQ(-4000, request->startupStarts.ekey);
+      EXPECT_EQ(-4000, request->scanRange.skey);
+      EXPECT_EQ(-3001, request->scanRange.ekey);
+      EXPECT_EQ(-3001, request->calcRange.skey);
+      EXPECT_EQ(-3001, request->calcRange.ekey);
+    } else {
+      EXPECT_NE(nullptr, request->pFirstCloseDelivered);
+      EXPECT_EQ(-2800, request->calcRange.skey);
+      EXPECT_EQ(-2000, request->calcRange.ekey);
+    }
     stTriggerTaskDestroyRecalcRequest(&request);
 
     ASSERT_TRUE(harness.feedParityRows({{1000, false, 0, 1, 0}, {2000, false, 0, 0, 1}}, 3));
