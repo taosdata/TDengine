@@ -497,6 +497,60 @@ TEST_F(WalCleanEnv, readResetRestoresSameVersionAfterCursorAdvance) {
   walCloseReader(pRead);
 }
 
+TEST_F(WalKeepEnv, recreateMissingTailLogResetsIdx) {
+  walResetEnv();
+  pWal->cfg.level = TAOS_WAL_WRITE;
+
+  for (int64_t ver = 0; ver < 3; ++ver) {
+    ASSERT_EQ(walAppendLog(pWal, ver, 0, syncMeta, ranStr, ranStrLen, 0, NULL), 0);
+  }
+  ASSERT_EQ(walRollImpl(pWal), 0);
+  for (int64_t ver = 3; ver < 6; ++ver) {
+    ASSERT_EQ(walAppendLog(pWal, ver, 0, syncMeta, ranStr, ranStrLen, 0, NULL), 0);
+  }
+
+  char logName[WAL_FILE_LEN];
+  char idxName[WAL_FILE_LEN];
+  walBuildLogName(pWal, 3, logName);
+  walBuildIdxName(pWal, 3, idxName);
+  SWalCfg cfg = pWal->cfg;
+  walClose(pWal);
+  pWal = NULL;
+  ASSERT_EQ(taosRemoveFile(logName), 0);
+
+  int64_t idxSize = 0;
+  ASSERT_EQ(taosStatFile(idxName, &idxSize, NULL, NULL), 0);
+  ASSERT_EQ(idxSize, 3 * (int64_t)sizeof(SWalIdxEntry));
+
+  pWal = walOpen(pathName, &cfg);
+  ASSERT_NE(pWal, nullptr);
+  ASSERT_EQ(pWal->vers.lastVer, 2);
+  // Reuse the missing tail's first version, as Raft does during catch-up.
+  ASSERT_EQ(walRollImpl(pWal), 0);
+  ASSERT_EQ(taosStatFile(idxName, &idxSize, NULL, NULL), 0);
+  ASSERT_EQ(idxSize, 0);
+  for (int64_t ver = 3; ver < 6; ++ver) {
+    ASSERT_EQ(walAppendLog(pWal, ver, 0, syncMeta, ranStr, ranStrLen, 0, NULL), 0);
+  }
+  ASSERT_EQ(taosStatFile(idxName, &idxSize, NULL, NULL), 0);
+  ASSERT_EQ(idxSize, 3 * (int64_t)sizeof(SWalIdxEntry));
+  ASSERT_EQ(walCommit(pWal, 5), 0);
+  walClose(pWal);
+  pWal = walOpen(pathName, &cfg);
+  ASSERT_NE(pWal, nullptr);
+  ASSERT_EQ(pWal->vers.lastVer, 5);
+
+  SWalReader* reader = walOpenReader(pWal, 0);
+  ASSERT_NE(reader, nullptr);
+  for (int64_t ver = 0; ver < 6; ++ver) {
+    ASSERT_EQ(walReadVer(reader, ver), 0);
+    EXPECT_EQ(reader->pHead->head.version, ver);
+    ASSERT_EQ(reader->pHead->head.bodyLen, ranStrLen);
+    EXPECT_EQ(memcmp(reader->pHead->head.body, ranStr, ranStrLen), 0);
+  }
+  walCloseReader(reader);
+}
+
 TEST_F(WalKeepEnv, walLogExist) {
   walResetEnv();
   int         code;
