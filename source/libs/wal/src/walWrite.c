@@ -351,11 +351,13 @@ int32_t walRollImpl(SWal *pWal) {
   TAOS_CHECK_GOTO(walResolveSegDir(pWal, diskId, segDir, sizeof(segDir)), &lino, _exit);
 
   walBuildIdxNameAt(segDir, newFileFirstVer, fnameStr);
-  pIdxFile = taosOpenFile(fnameStr, TD_FILE_CREATE | TD_FILE_READ | TD_FILE_WRITE | TD_FILE_APPEND);
+  // A new segment starts empty. Recovery may leave its old idx behind when
+  // the matching log is missing; appending would reuse those stale entries.
+  pIdxFile = taosOpenFile(fnameStr, TD_FILE_CREATE | TD_FILE_READ | TD_FILE_WRITE | TD_FILE_TRUNC);
   TSDB_CHECK_NULL(pIdxFile, code, lino, _exit, terrno);
 
   walBuildLogNameAt(segDir, newFileFirstVer, fnameStr);
-  pLogFile = taosOpenFile(fnameStr, TD_FILE_CREATE | TD_FILE_READ | TD_FILE_WRITE | TD_FILE_APPEND);
+  pLogFile = taosOpenFile(fnameStr, TD_FILE_CREATE | TD_FILE_READ | TD_FILE_WRITE | TD_FILE_TRUNC);
   wDebug("vgId:%d, wal create new file for write:%s", pWal->cfg.vgId, fnameStr);
   TSDB_CHECK_NULL(pLogFile, code, lino, _exit, terrno);
 
