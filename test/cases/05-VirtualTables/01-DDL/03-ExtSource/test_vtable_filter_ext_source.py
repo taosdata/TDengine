@@ -958,7 +958,78 @@ class TestVTableFilterExtSource:
             tdSql.execute("drop vtable escaped_filter")
         print("external-filter comparison and literal boundaries ........ [ passed ]")
 
+    def do_binary_literal_queries(self):
+        table = self.remote_table_ref(self.source, "mysql", "single_pk")
+        tdSql.execute(f"create vtable literal_queries (ts timestamp, v int from {table}.v)")
+        for source in (table, "literal_queries"):
+            for predicate, expected in (
+                ("v = x'64'", 1),
+                ("v = x'64' + 0 and v > 50", 1),
+                ("v = x'64' or v = 101", 2),
+            ):
+                tdSql.query(f"select count(*) from {source} where {predicate}")
+                tdSql.checkData(0, 0, expected)
+
+        for predicate, pushed in (("v = x'64' and v > 50", True),
+                                  ("v = x'64' or v > 50", False)):
+            tdSql.query(f"explain verbose true select v from {table} where {predicate}")
+            remote = "\n".join(row[0] for row in tdSql.queryResult if "Remote SQL:" in row[0])
+            assert remote, tdSql.queryResult
+            assert ("50" in remote) == pushed, remote
+            assert "100" not in remote, remote
+            assert "x'64'" not in remote.lower() and "0x64" not in remote.lower(), remote
+
+        tdSql.error(f"create vtable literal_declared (ts timestamp, v int from {table}.v "
+                    "where v = x'64')", expectedErrno=_INVALID_FILTER)
+        print("binary literals on external and virtual tables ........ [ passed ]")
+
     # --- main ---
+
+    @pytest.mark.parametrize("backend", ("mysql",))
+    def test_binary_literal_queries(self, backend):
+        """Keep binary literal predicates local on external sources
+
+        Verify direct and virtual-table results, safe AND pushdown and OR fallback,
+        and rejection of literals in declared external-column filters.
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.5.0.0
+
+        Labels: common
+
+        Jira: None
+        """
+        self.do_binary_literal_queries()
+
+    @pytest.mark.parametrize("backend", ("mysql",))
+    @pytest.mark.parametrize("source_kind", (
+        pytest.param("external", marks=pytest.mark.xfail(
+            raises=AssertionError, strict=True,
+            reason="MySQL external timestamp comparisons with numeric values return incorrect results")),
+        "virtual",
+    ))
+    def test_binary_literal_timestamp(self, backend, source_kind):
+        """Filter MySQL timestamps using binary literal numeric values
+
+        Compare external and virtual-table timestamp filtering against the expected result.
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.5.0.0
+
+        Labels: common
+
+        Jira: None
+        """
+        source = self.remote_table_ref(self.source, backend, "single_pk")
+        if source_kind == "virtual":
+            tdSql.execute(f"create vtable literal_timestamp (ts timestamp, v int from {source}.v)")
+            source = "literal_timestamp"
+        tdSql.query(f"select count(*) from {source} where ts >= x'018cc251f7e8'")
+        assert tdSql.getData(0, 0) == 1
 
     @pytest.mark.parametrize("backend", ("mysql", "postgres",
                                   "sqlserver", "oracle"))

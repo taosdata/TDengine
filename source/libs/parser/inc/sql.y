@@ -2155,7 +2155,7 @@ tags_literal(A) ::= NK_MINUS(B) NK_FLOAT(C).                                    
                                                                                     A = createRawValueNode(pCxt, TSDB_DATA_TYPE_DOUBLE, &t, NULL);
                                                                                   }
 
-tags_literal(A) ::= NK_BIN(B).                                                    { A = createRawValueNode(pCxt, TSDB_DATA_TYPE_UBIGINT, &B, NULL); }
+tags_literal(A) ::= NK_BIN(B).                                                    { A = markBinaryLiteralValue(createRawValueNode(pCxt, TSDB_DATA_TYPE_UBIGINT, &B, NULL), 0); }
 tags_literal(A) ::= NK_BIN(B) NK_PLUS duration_literal(C).                        {
                                                                                     SToken l = B;
                                                                                     SToken r = getTokenFromRawExprNode(pCxt, C);
@@ -2171,7 +2171,7 @@ tags_literal(A) ::= NK_BIN(B) NK_MINUS duration_literal(C).                     
 tags_literal(A) ::= NK_PLUS(B) NK_BIN(C).                                         {
                                                                                     SToken t = B;
                                                                                     t.n = (C.z + C.n) - B.z;
-                                                                                    A = createRawValueNode(pCxt, TSDB_DATA_TYPE_UBIGINT, &t, NULL);
+                                                                                    A = markBinaryLiteralValue(createRawValueNode(pCxt, TSDB_DATA_TYPE_UBIGINT, &t, NULL), VALUE_FLAG_BINARY_LITERAL_NUMERIC);
                                                                                   }
 tags_literal(A) ::= NK_PLUS(B) NK_BIN NK_PLUS duration_literal(C).                {
                                                                                     SToken l = B;
@@ -2188,7 +2188,7 @@ tags_literal(A) ::= NK_PLUS(B) NK_BIN NK_MINUS duration_literal(C).             
 tags_literal(A) ::= NK_MINUS(B) NK_BIN(C).                                        {
                                                                                     SToken t = B;
                                                                                     t.n = (C.z + C.n) - B.z;
-                                                                                    A = createRawValueNode(pCxt, TSDB_DATA_TYPE_UBIGINT, &t, NULL);
+                                                                                    A = markBinaryLiteralValue(createRawValueNode(pCxt, TSDB_DATA_TYPE_UBIGINT, &t, NULL), VALUE_FLAG_BINARY_LITERAL_NUMERIC | VALUE_FLAG_BINARY_LITERAL_NEGATIVE);
                                                                                   }
 tags_literal(A) ::= NK_MINUS(B) NK_BIN NK_PLUS duration_literal(C).               {
                                                                                     SToken l = B;
@@ -2202,7 +2202,7 @@ tags_literal(A) ::= NK_MINUS(B) NK_BIN NK_MINUS duration_literal(C).            
                                                                                     l.n = (r.z + r.n) - l.z;
                                                                                     A = createRawValueNodeExt(pCxt, TSDB_DATA_TYPE_BINARY, &l, NULL, C);
                                                                                   }
-tags_literal(A) ::= NK_HEX(B).                                                    { A = createRawValueNode(pCxt, TSDB_DATA_TYPE_UBIGINT, &B, NULL); }
+tags_literal(A) ::= NK_HEX(B).                                                    { A = markBinaryLiteralValue(createRawValueNode(pCxt, TSDB_DATA_TYPE_UBIGINT, &B, NULL), 0); }
 tags_literal(A) ::= NK_HEX(B) NK_PLUS duration_literal(C).                        {
                                                                                     SToken l = B;
                                                                                     SToken r = getTokenFromRawExprNode(pCxt, C);
@@ -2218,7 +2218,7 @@ tags_literal(A) ::= NK_HEX(B) NK_MINUS duration_literal(C).                     
 tags_literal(A) ::= NK_PLUS(B) NK_HEX(C).                                         {
                                                                                     SToken t = B;
                                                                                     t.n = (C.z + C.n) - B.z;
-                                                                                    A = createRawValueNode(pCxt, TSDB_DATA_TYPE_UBIGINT, &t, NULL);
+                                                                                    A = markBinaryLiteralValue(createRawValueNode(pCxt, TSDB_DATA_TYPE_UBIGINT, &t, NULL), VALUE_FLAG_BINARY_LITERAL_NUMERIC);
                                                                                   }
 tags_literal(A) ::= NK_PLUS(B) NK_HEX NK_PLUS duration_literal(C).                {
                                                                                     SToken l = B;
@@ -2235,7 +2235,7 @@ tags_literal(A) ::= NK_PLUS(B) NK_HEX NK_MINUS duration_literal(C).             
 tags_literal(A) ::= NK_MINUS(B) NK_HEX(C).                                        {
                                                                                     SToken t = B;
                                                                                     t.n = (C.z + C.n) - B.z;
-                                                                                    A = createRawValueNode(pCxt, TSDB_DATA_TYPE_UBIGINT, &t, NULL);
+                                                                                    A = markBinaryLiteralValue(createRawValueNode(pCxt, TSDB_DATA_TYPE_UBIGINT, &t, NULL), VALUE_FLAG_BINARY_LITERAL_NUMERIC | VALUE_FLAG_BINARY_LITERAL_NEGATIVE);
                                                                                   }
 tags_literal(A) ::= NK_MINUS(B) NK_HEX NK_PLUS duration_literal(C).               {
                                                                                     SToken l = B;
@@ -2250,6 +2250,17 @@ tags_literal(A) ::= NK_MINUS(B) NK_HEX NK_MINUS duration_literal(C).            
                                                                                     A = createRawValueNodeExt(pCxt, TSDB_DATA_TYPE_BINARY, &l, NULL, C);
                                                                                   }
 
+tags_literal(A) ::= quoted_binary_literal(B).                                    { A = createBinaryLiteralValueNode(pCxt, &B); }
+tags_literal(A) ::= NK_PLUS(B) quoted_binary_literal(C).                         {
+                                                                                    SToken t = B;
+                                                                                    t.n = (C.z + C.n) - B.z;
+                                                                                    A = markUnaryPlusBinaryLiteral(createBinaryLiteralValueNode(pCxt, &t));
+                                                                                  }
+tags_literal(A) ::= NK_MINUS(B) quoted_binary_literal(C).                        {
+                                                                                    SToken t = B;
+                                                                                    t.n = (C.z + C.n) - B.z;
+                                                                                    A = markBinaryLiteralValue(createBinaryLiteralValueNode(pCxt, &t), VALUE_FLAG_BINARY_LITERAL_NUMERIC | VALUE_FLAG_BINARY_LITERAL_NEGATIVE);
+                                                                                  }
 tags_literal(A) ::= NK_STRING(B).                                                 { A = createRawValueNode(pCxt, TSDB_DATA_TYPE_BINARY, &B, NULL); }
 tags_literal(A) ::= NK_STRING(B) NK_PLUS duration_literal(C).                     {
                                                                                     SToken l = B;
@@ -2297,6 +2308,17 @@ vtags_literal(A) ::= NK_ID(B) NK_DOT NK_ID(C) NK_DOT NK_ID(D).                  
 vtags_literal(A) ::= NK_ID(B) NK_DOT NK_ID(C).                                    { A = createColumnRefNodeFromPair(pCxt, &B, &C); }
 
 /************************************************ literal *************************************************************/
+%type quoted_binary_literal                                                      { SToken }
+%destructor quoted_binary_literal                                                { }
+quoted_binary_literal(A) ::= NK_BIT_LITERAL(B).                                  { A = B; }
+quoted_binary_literal(A) ::= NK_HEX_LITERAL(B).                                  { A = B; }
+
+%type binary_literal                                                             { SToken }
+%destructor binary_literal                                                       { }
+binary_literal(A) ::= quoted_binary_literal(B).                                   { A = B; }
+binary_literal(A) ::= NK_BIN(B).                                                  { A = B; }
+binary_literal(A) ::= NK_HEX(B).                                                  { A = B; }
+
 literal(A) ::= NK_INTEGER(B).                                                     { A = createRawExprNode(pCxt, &B, createValueNode(pCxt, TSDB_DATA_TYPE_UBIGINT, &B)); }
 literal(A) ::= NK_FLOAT(B).                                                       { A = createRawExprNode(pCxt, &B, createValueNode(pCxt, TSDB_DATA_TYPE_DOUBLE, &B)); }
 literal(A) ::= NK_STRING(B).                                                      { A = createRawExprNode(pCxt, &B, createValueNode(pCxt, TSDB_DATA_TYPE_BINARY, &B)); }
@@ -2305,6 +2327,7 @@ literal(A) ::= TIMESTAMP(B) NK_STRING(C).                                       
 literal(A) ::= duration_literal(B).                                               { A = B; }
 literal(A) ::= NULL(B).                                                           { A = createRawExprNode(pCxt, &B, createValueNode(pCxt, TSDB_DATA_TYPE_NULL, &B)); }
 literal(A) ::= NK_QUESTION(B).                                                    { A = createRawExprNode(pCxt, &B, createPlaceholderValueNode(pCxt, &B)); }
+literal(A) ::= binary_literal(B).                                                 { A = createRawExprNode(pCxt, &B, createBinaryLiteralValueNode(pCxt, &B)); }
 
 duration_literal(A) ::= NK_VARIABLE(B).                                           { A = createRawExprNode(pCxt, &B, createDurationValueNode(pCxt, &B)); }
 
@@ -2347,6 +2370,9 @@ signed_literal(A) ::= duration_literal(B).                                      
 signed_literal(A) ::= NULL(B).                                                    { A = createValueNode(pCxt, TSDB_DATA_TYPE_NULL, &B); }
 signed_literal(A) ::= literal_func(B).                                            { A = releaseRawExprNode(pCxt, B); }
 signed_literal(A) ::= NK_QUESTION(B).                                             { A = createPlaceholderValueNode(pCxt, &B); }
+signed_literal(A) ::= binary_literal(B).                                          { A = createBinaryLiteralValueNode(pCxt, &B); }
+signed_literal(A) ::= NK_PLUS binary_literal(B).                                  { A = markUnaryPlusBinaryLiteral(createBinaryLiteralValueNode(pCxt, &B)); }
+signed_literal(A) ::= NK_MINUS binary_literal(B).                                 { A = markBinaryLiteralValue(createBinaryLiteralValueNode(pCxt, &B), VALUE_FLAG_BINARY_LITERAL_NUMERIC | VALUE_FLAG_BINARY_LITERAL_NEGATIVE); }
 
 
 %type literal_list                                                                { SNodeList* }
@@ -2467,7 +2493,7 @@ expression(A) ::= case_when_expression(B).                                      
 expression(A) ::= NK_LP(B) expression(C) NK_RP(D).                                { A = createRawExprNodeExt(pCxt, &B, &D, releaseRawExprNode(pCxt, C)); }
 expression(A) ::= NK_PLUS(B) expr_or_subquery(C). [NK_BITNOT]                     {
                                                                                     SToken t = getTokenFromRawExprNode(pCxt, C);
-                                                                                    A = createRawExprNodeExt(pCxt, &B, &t, releaseRawExprNode(pCxt, C));
+                                                                                    A = createRawExprNodeExt(pCxt, &B, &t, markUnaryPlusBinaryLiteral(releaseRawExprNode(pCxt, C)));
                                                                                   }
 expression(A) ::= NK_MINUS(B) expr_or_subquery(C). [NK_BITNOT]                    {
                                                                                     SToken t = getTokenFromRawExprNode(pCxt, C);

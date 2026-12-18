@@ -638,6 +638,78 @@ _return:
   return NULL;
 }
 
+static int32_t binaryLiteralDigit(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+int32_t decodeBinaryLiteral(const char* pLiteral, uint32_t literalLen, uint8_t** ppBytes, uint32_t* pByteLen) {
+  if (NULL == ppBytes || NULL == pByteLen) return TSDB_CODE_INVALID_PARA;
+  *ppBytes = NULL;
+  *pByteLen = 0;
+  if (NULL == pLiteral) return TSDB_CODE_INVALID_PARA;
+  if (literalLen < 3) return TSDB_CODE_PAR_SYNTAX_ERROR;
+
+  bool quoted = pLiteral[1] == '\'';
+  if (!quoted && pLiteral[0] != '0') return TSDB_CODE_PAR_SYNTAX_ERROR;
+  char prefix = quoted ? pLiteral[0] : pLiteral[1];
+  bool binary = prefix == 'b' || prefix == 'B';
+  if (!binary && prefix != 'x' && prefix != 'X') return TSDB_CODE_PAR_SYNTAX_ERROR;
+  if (quoted && pLiteral[literalLen - 1] != '\'') return TSDB_CODE_PAR_SYNTAX_ERROR;
+
+  uint32_t digits = literalLen - (quoted ? 3 : 2);
+  if (!binary && quoted && digits % 2 != 0) return TSDB_CODE_PAR_SYNTAX_ERROR;
+  uint32_t digitsPerByte = binary ? 8 : 2;
+  uint32_t bitsPerDigit = binary ? 1 : 4;
+  uint32_t byteLen = digits / digitsPerByte + (digits % digitsPerByte != 0);
+  uint8_t* pBytes = taosMemoryCalloc(byteLen > 0 ? byteLen : 1, sizeof(*pBytes));
+  if (NULL == pBytes) return terrno;
+
+  uint32_t byteIndex = 0;
+  uint32_t remaining = digits % digitsPerByte;
+  if (remaining == 0) remaining = digitsPerByte;
+  for (uint32_t i = 0; i < digits; ++i) {
+    int32_t digit = binaryLiteralDigit(pLiteral[i + 2]);
+    if (digit < 0 || (binary && digit > 1)) {
+      taosMemoryFree(pBytes);
+      return TSDB_CODE_PAR_SYNTAX_ERROR;
+    }
+    pBytes[byteIndex] = (uint8_t)((pBytes[byteIndex] << bitsPerDigit) | digit);
+    if (--remaining == 0) {
+      ++byteIndex;
+      remaining = digitsPerByte;
+    }
+  }
+
+  *ppBytes = pBytes;
+  *pByteLen = byteLen;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t binaryLiteralToUInt64(const char* pLiteral, uint32_t literalLen, uint64_t* pValue) {
+  if (NULL == pValue) return TSDB_CODE_INVALID_PARA;
+  *pValue = 0;
+
+  uint8_t* pBytes = NULL;
+  uint32_t byteLen = 0;
+  int32_t code = decodeBinaryLiteral(pLiteral, literalLen, &pBytes, &byteLen);
+  if (TSDB_CODE_SUCCESS != code) return code;
+
+  uint32_t first = 0;
+  while (first < byteLen && pBytes[first] == 0) ++first;
+  if (byteLen - first > sizeof(*pValue)) {
+    taosMemoryFree(pBytes);
+    return TSDB_CODE_TSC_VALUE_OUT_OF_RANGE;
+  }
+  for (uint32_t i = first; i < byteLen; ++i) {
+    *pValue = (*pValue << 8) | pBytes[i];
+  }
+  taosMemoryFree(pBytes);
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t trimString(const char* src, int32_t len, char* dst, int32_t dlen) {
   if (len <= 0 || dlen <= 0) return 0;
 

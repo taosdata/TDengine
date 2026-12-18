@@ -1140,6 +1140,9 @@ TEST_F(ParserSelectDdlTest, externalColumnFilterValidation) {
   runAsyncOnly("create vtable v_filter_ok (ts timestamp, value double from "
                "ext_filter_pg.fake_db.metrics.value where (device = 7) and value >= 1.5 and active = true and "
                "created_at < '2026-01-01' and time_of_day >= 45000000000)");
+  runAsyncOnly("create vtable v_filter_binary (ts timestamp, value double from "
+               "ext_filter_pg.fake_db.metrics.value where device = X'07')",
+               TSDB_CODE_VTABLE_INVALID_EXT_FILTER);
   runAsyncOnly("create vtable test.v_filter_low_precision (ts timestamp, value double from "
                "ext_filter_pg.fake_db.metrics.value where device = 7)",
                TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE);
@@ -1201,6 +1204,9 @@ TEST_F(ParserSelectDdlTest, externalColumnFilterValidation) {
   alterTable.done();
   runAsyncOnly("alter vtable v_filter_alter add column value2 double from "
                "ext_filter_pg.fake_db.metrics.value where device = 8");
+  runAsyncOnly("alter vtable v_filter_alter add column value2 double from "
+               "ext_filter_pg.fake_db.metrics.value where device = 0b1000",
+               TSDB_CODE_VTABLE_INVALID_EXT_FILTER);
   runAsyncOnly("alter vtable v_filter_alter alter column value set "
                "ext_filter_pg.fake_db.metrics.value where device = 9");
   runAsyncOnly("alter vtable v_filter_alter alter column value set null");
@@ -1241,6 +1247,42 @@ TEST_F(ParserSelectDdlTest, externalColumnFilterValidation) {
                "ext_filter_two_ts.fake_db.metrics.value)",
                TSDB_CODE_EXT_NO_TS_PRIMARY_KEY);
 #endif
+}
+
+TEST_F(ParserSelectTest, binaryLiteralExternalExpressions) {
+  useDb("root", "test");
+  run("SELECT c1 FROM v_stream_t2 WHERE c1 = 1");
+  run("SELECT c1 FROM v_stream_t2 WHERE c1 = X'01'");
+  run("SELECT c1 FROM v_stream_t2 WHERE c1 = X'01' + 0");
+  run("SELECT c1 FROM v_stream_t2 WHERE c1 = CAST(X'01' AS INT)");
+  run("SELECT c1 FROM v_stream_t2 WHERE c1 = LENGTH(X'01')");
+  run("SELECT c1 + X'01' FROM v_stream_t2");
+#ifndef TD_ENTERPRISE
+  GTEST_SKIP() << "Federated query parse path is gated by TD_ENTERPRISE";
+#else
+  FederatedFlagGuard guard;
+  registerExternalTimelineTable("ext_binary_guard");
+
+  runAsyncOnly("SELECT id FROM ext_binary_guard.metrics WHERE id = 1");
+  runAsyncOnly("SELECT id FROM ext_binary_guard.metrics WHERE id = X'01'");
+  runAsyncOnly("SELECT id FROM ext_binary_guard.metrics WHERE id = X'01' + 0");
+  runAsyncOnly("SELECT id FROM ext_binary_guard.metrics WHERE id = CAST(X'01' AS INT)");
+  runAsyncOnly("SELECT id FROM ext_binary_guard.metrics WHERE id = LENGTH(X'01')");
+  runAsyncOnly("SELECT id + X'01' FROM ext_binary_guard.metrics");
+  runAsyncOnly("SELECT id FROM (SELECT id + X'01' AS id FROM ext_binary_guard.metrics) a");
+  runAsyncOnly("SELECT t.c1 FROM t1 t JOIN ext_binary_guard.metrics e ON t.ts = e.ts AND e.id = X'01'");
+#endif
+}
+
+TEST_F(ParserSelectTest, binaryLiteralCastKeepsVarbinaryColumnRestriction) {
+  useDb("root", "test");
+  g_mockCatalogService->createTableBuilder("test", "cast_binary_input", TSDB_NORMAL_TABLE, 2)
+      .setVgid(1)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("payload", TSDB_DATA_TYPE_VARBINARY, 10 + VARSTR_HEADER_SIZE)
+      .done();
+  run("SELECT CAST(payload AS INT) FROM cast_binary_input", TSDB_CODE_FUNC_FUNTION_PARA_TYPE);
+  run("SELECT CAST(X'01' AS INT) FROM cast_binary_input");
 }
 
 namespace {

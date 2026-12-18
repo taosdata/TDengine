@@ -285,6 +285,89 @@ int main(int argc, char **argv) {
   return RUN_ALL_TESTS();
 }
 
+TEST(stmtCase, invalidNcharBindReturnsCharsetError) {
+  const char *portText = getenv("TAOS_STMT2_TEST_PORT");
+  uint32_t port = 0;
+  if (portText != NULL) {
+    ASSERT_NE(portText[0], '\0');
+    for (const char *p = portText; *p != '\0'; ++p) {
+      ASSERT_TRUE(*p >= '0' && *p <= '9');
+      port = port * 10 + (*p - '0');
+      ASSERT_LE(port, UINT16_MAX);
+    }
+    ASSERT_GT(port, 0U);
+  }
+  TAOS *taos = taos_connect("localhost", "root", "taosdata", NULL, (uint16_t)port);
+  ASSERT_NE(taos, nullptr);
+  ASSERT_EQ(taos_options_connection(taos, TSDB_OPTION_CONNECTION_CHARSET, "UTF-8"), TSDB_CODE_SUCCESS);
+  do_query(taos, "DROP DATABASE IF EXISTS stmt_invalid_nchar");
+  do_query(taos, "CREATE DATABASE stmt_invalid_nchar");
+  do_query(taos, "CREATE TABLE stmt_invalid_nchar.t (ts TIMESTAMP, n NCHAR(2))");
+  do_query(taos, "CREATE STABLE stmt_invalid_nchar.st (ts TIMESTAMP, n NCHAR(2)) TAGS (label NCHAR(2))");
+  do_query(taos, "USE stmt_invalid_nchar");
+
+  int64_t ts = 1700000000000;
+  char invalid[] = "\xff";
+  int32_t length = 1;
+  TAOS_MULTI_BIND params[2] = {};
+  params[0].buffer_type = TSDB_DATA_TYPE_TIMESTAMP;
+  params[0].buffer = &ts;
+  params[0].buffer_length = sizeof(ts);
+  params[0].num = 1;
+  params[1].buffer_type = TSDB_DATA_TYPE_NCHAR;
+  params[1].buffer = invalid;
+  params[1].buffer_length = sizeof(invalid);
+  params[1].length = &length;
+  params[1].num = 1;
+
+  TAOS_STMT *stmt = taos_stmt_init(taos);
+  ASSERT_NE(stmt, nullptr);
+  ASSERT_EQ(taos_stmt_prepare(stmt, "INSERT INTO stmt_invalid_nchar.t VALUES (?, ?)", 0), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(taos_stmt_bind_param_batch(stmt, params), TSDB_CODE_CHARSET_CONVERT_ERROR);
+  EXPECT_EQ(taos_stmt_close(stmt), TSDB_CODE_SUCCESS);
+
+  TAOS_STMT2_OPTION options = {};
+  TAOS_STMT2 *stmt2 = taos_stmt2_init(taos, &options);
+  ASSERT_NE(stmt2, nullptr);
+  ASSERT_EQ(taos_stmt2_prepare(stmt2, "INSERT INTO stmt_invalid_nchar.t VALUES (?, ?)", 0), TSDB_CODE_SUCCESS);
+  TAOS_STMT2_BIND params2[2] = {{TSDB_DATA_TYPE_TIMESTAMP, &ts, NULL, NULL, 1},
+                                {TSDB_DATA_TYPE_NCHAR, invalid, &length, NULL, 1}};
+  TAOS_STMT2_BIND *paramv = params2;
+  TAOS_STMT2_BINDV bindv = {1, NULL, NULL, &paramv};
+  EXPECT_EQ(taos_stmt2_bind_param(stmt2, &bindv, -1), TSDB_CODE_CHARSET_CONVERT_ERROR);
+  EXPECT_EQ(taos_stmt2_close(stmt2), TSDB_CODE_SUCCESS);
+
+  const char *stbSql = "INSERT INTO ? USING stmt_invalid_nchar.st TAGS (?) VALUES (?, ?)";
+  stmt = taos_stmt_init(taos);
+  ASSERT_NE(stmt, nullptr);
+  ASSERT_EQ(taos_stmt_prepare(stmt, stbSql, 0), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(taos_stmt_set_tbname_tags(stmt, "bad_tag", &params[1]), TSDB_CODE_CHARSET_CONVERT_ERROR);
+  EXPECT_EQ(taos_stmt_close(stmt), TSDB_CODE_SUCCESS);
+
+  char table[] = "bad_tag2";
+  char *tables[] = {table};
+  TAOS_STMT2_BIND tag = {TSDB_DATA_TYPE_NCHAR, invalid, &length, NULL, 0};
+  TAOS_STMT2_BIND *tagv = &tag;
+  bindv.tbnames = tables;
+  bindv.tags = &tagv;
+  stmt2 = taos_stmt2_init(taos, &options);
+  ASSERT_NE(stmt2, nullptr);
+  ASSERT_EQ(taos_stmt2_prepare(stmt2, stbSql, 0), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(taos_stmt2_bind_param(stmt2, &bindv, -1), TSDB_CODE_CHARSET_CONVERT_ERROR);
+  EXPECT_EQ(taos_stmt2_close(stmt2), TSDB_CODE_SUCCESS);
+
+  char valid[] = "A";
+  tag.buffer = valid;
+  stmt2 = taos_stmt2_init(taos, &options);
+  ASSERT_NE(stmt2, nullptr);
+  ASSERT_EQ(taos_stmt2_prepare(stmt2, stbSql, 0), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(taos_stmt2_bind_param(stmt2, &bindv, -1), TSDB_CODE_CHARSET_CONVERT_ERROR);
+  EXPECT_EQ(taos_stmt2_close(stmt2), TSDB_CODE_SUCCESS);
+
+  do_query(taos, "DROP DATABASE stmt_invalid_nchar");
+  taos_close(taos);
+}
+
 TEST(stmtCase, stb_insert) {
   TAOS *taos = taos_connect("localhost", "root", "taosdata", NULL, 0);
   ASSERT_NE(taos, nullptr);

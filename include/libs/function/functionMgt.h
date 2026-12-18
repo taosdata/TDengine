@@ -411,6 +411,10 @@ int32_t fmFuncMgtInit();
 // an invalid count or type.
 int32_t fmValidateFuncInputTypes(int32_t funcId, const int8_t* pTypes, int32_t numOfParams);
 
+// TSDB_DATA_TYPE_MAX marks a binary literal that can be resolved as VARBINARY or UBIGINT.
+int32_t fmResolveBinaryLiteralInputTypes(int32_t funcId, const int8_t* pTypes, int8_t* pResolved,
+                                         int32_t numOfParams);
+
 void fmFuncMgtDestroy();
 
 int32_t fmGetFuncInfo(SFunctionNode* pFunc, char* pMsg, int32_t msgLen);

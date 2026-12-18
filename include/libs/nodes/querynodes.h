@@ -179,6 +179,13 @@ typedef struct STargetNode {
 #define VALUE_FLAG_DEFERRED_QDURATION (1 << 7)
 #define VALUE_FLAG_DEFERRED_QUERY_TIME \
   (VALUE_FLAG_DEFERRED_QSTART | VALUE_FLAG_DEFERRED_QEND | VALUE_FLAG_DEFERRED_QDURATION)
+// The literal retains its SQL spelling until its context determines conversion.
+// Legacy signed tag values may include the sign in literal as well as in flag.
+#define VALUE_FLAG_BINARY_LITERAL         (1 << 9)
+#define VALUE_FLAG_BINARY_LITERAL_NUMERIC (1 << 10)
+#define VALUE_FLAG_BINARY_LITERAL_NEGATIVE (1 << 11)
+// A constant folded from an expression containing a binary literal.
+#define VALUE_FLAG_BINARY_LITERAL_RESULT   (1 << 12)
 
 #define IS_DURATION_VAL(_flag)    ((_flag)&VALUE_FLAG_IS_DURATION)
 #define IS_TIME_OFFSET_VAL(_flag) ((_flag)&VALUE_FLAG_IS_TIME_OFFSET)
@@ -205,6 +212,29 @@ typedef struct SValueNode {
   timezone_t tz;
   void*      charsetCxt;
 } SValueNode;
+
+static inline bool nodesIsByteBinaryLiteral(const SNode* pNode) {
+  if (pNode == NULL || nodeType(pNode) != QUERY_NODE_VALUE) return false;
+  const SValueNode* pValue = (const SValueNode*)pNode;
+  int8_t type = pValue->node.resType.type;
+  return (pValue->flag & (VALUE_FLAG_BINARY_LITERAL | VALUE_FLAG_BINARY_LITERAL_RESULT)) &&
+         (type == TSDB_DATA_TYPE_VARBINARY || IS_STR_DATA_BLOB(type));
+}
+
+static inline bool nodesIsBinaryLiteralDatum(const SValueNode* pNode) {
+  int8_t type = pNode->node.resType.type;
+  return nodeType(pNode) == QUERY_NODE_VALUE && pNode->translate && !pNode->isNull &&
+         (pNode->flag & (VALUE_FLAG_BINARY_LITERAL | VALUE_FLAG_BINARY_LITERAL_RESULT)) &&
+         (type == TSDB_DATA_TYPE_VARCHAR || type == TSDB_DATA_TYPE_NCHAR ||
+          type == TSDB_DATA_TYPE_VARBINARY || IS_STR_DATA_BLOB(type));
+}
+
+static inline bool nodesIsBinaryLiteralDecimal(const SValueNode* pNode) {
+  int8_t type = pNode->node.resType.type;
+  return nodeType(pNode) == QUERY_NODE_VALUE && pNode->translate && !pNode->isNull &&
+         (pNode->flag & (VALUE_FLAG_BINARY_LITERAL | VALUE_FLAG_BINARY_LITERAL_RESULT)) &&
+         (type == TSDB_DATA_TYPE_DECIMAL || type == TSDB_DATA_TYPE_DECIMAL64);
+}
 
 typedef struct SRemoteValueNode {
   SValueNode val;
@@ -394,6 +424,8 @@ typedef struct SHintNode {
 #define OPERATOR_FLAG_STREAM_EXT_JOIN_AUTO_RANGE (1 << 2)
 #define OPERATOR_FLAG_TIMESTAMP_COMPARE (1 << 3)
 #define OPERATOR_FLAG_TRUE_ONLY_FILTER           (1 << 4)
+#define OPERATOR_FLAG_BINARY_LITERAL_COMPARE     (1 << 5)
+#define OPERATOR_FLAG_BINARY_LITERAL_RESULT      (1 << 6)
 
 typedef struct SOperatorNode {
   SExprNode     node;  // QUERY_NODE_OPERATOR
@@ -1409,6 +1441,7 @@ bool nodesIsBitwiseOp(const SOperatorNode* pOp);
 bool nodesExprHasColumn(SNode* pNode);
 bool nodesExprsHasColumn(SNodeList* pList);
 bool nodesExprHasCorrelation(SNode* pNode);
+bool nodesExprHasBinaryLiteral(SNode* pNode);
 bool nodesExprsHasCorrelation(SNodeList* pList);
 
 typedef struct SExternalBindingContext {

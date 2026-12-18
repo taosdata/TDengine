@@ -25,6 +25,7 @@
 #include "extDialect.h"
 #include "nodes.h"
 #include "parInt.h"
+#include "parInsertUtil.h"
 #include "parUtil.h"
 #include "query.h"
 #include "querynodes.h"
@@ -4766,6 +4767,11 @@ static EDealRes translateNormalValue(STranslateContext* pCxt, SValueNode* pVal, 
 }
 
 static EDealRes translateValueImpl(STranslateContext* pCxt, SValueNode* pVal, SDataType targetDt, bool strict) {
+  if ((pVal->flag & VALUE_FLAG_BINARY_LITERAL) && pVal->node.resType.type == TSDB_DATA_TYPE_VARBINARY) {
+    pCxt->errCode = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_OPS_NOT_SUPPORT,
+                                            "Binary and hexadecimal literal evaluation is not yet supported");
+    return DEAL_RES_ERROR;
+  }
   if (pVal->placeholderNo > 0 || pVal->isNull) {
     return DEAL_RES_CONTINUE;
   }
@@ -4813,11 +4819,217 @@ static int32_t calcTypeBytes(SDataType dt) {
   }
 }
 
+static EDealRes translateNumericBinaryLiteral(STranslateContext* pCxt, SValueNode* pVal) {
+  const char* pLiteral = pVal->literal;
+  if (NULL == pLiteral) {
+    pCxt->errCode = TSDB_CODE_PAR_WRONG_VALUE_TYPE;
+    return DEAL_RES_ERROR;
+  }
+  if (*pLiteral == '+' || *pLiteral == '-') ++pLiteral;
+  while (isspace((unsigned char)*pLiteral)) ++pLiteral;
+  uint64_t value = 0;
+  int32_t code = binaryLiteralToUInt64(pLiteral, strlen(pLiteral), &value);
+  if (TSDB_CODE_SUCCESS != code) {
+    pCxt->errCode = code;
+    return DEAL_RES_ERROR;
+  }
+  if (pVal->flag & VALUE_FLAG_BINARY_LITERAL_NEGATIVE) {
+    if (value > (uint64_t)INT64_MAX + 1) {
+      pCxt->errCode = TSDB_CODE_TSC_VALUE_OUT_OF_RANGE;
+      return DEAL_RES_ERROR;
+    }
+    pVal->datum.i = value == (uint64_t)INT64_MAX + 1 ? INT64_MIN : -(int64_t)value;
+    pVal->typeData = pVal->datum.i;
+    pVal->node.resType.type = TSDB_DATA_TYPE_BIGINT;
+  } else {
+    pVal->datum.u = value;
+    *(uint64_t*)&pVal->typeData = value;
+    pVal->node.resType.type = TSDB_DATA_TYPE_UBIGINT;
+  }
+  pVal->node.resType.bytes = sizeof(uint64_t);
+  pVal->translate = true;
+  return DEAL_RES_CONTINUE;
+}
+
+static bool isPendingBinaryLiteral(const SNode* pNode) {
+  return pNode != NULL && nodeType(pNode) == QUERY_NODE_VALUE &&
+         (((const SValueNode*)pNode)->flag & VALUE_FLAG_BINARY_LITERAL) &&
+         !((const SValueNode*)pNode)->translate;
+}
+
+static int32_t resolveNumericBinaryLiteral(STranslateContext* pCxt, SNode* pNode) {
+  if (!isPendingBinaryLiteral(pNode)) return TSDB_CODE_SUCCESS;
+  return translateNumericBinaryLiteral(pCxt, (SValueNode*)pNode) == DEAL_RES_ERROR ? pCxt->errCode
+                                                                                  : TSDB_CODE_SUCCESS;
+}
+
+static int32_t resolveByteBinaryLiteral(SValueNode* pVal) {
+  if (pVal->literal == NULL) return TSDB_CODE_PAR_WRONG_VALUE_TYPE;
+  uint8_t* bytes = NULL;
+  uint32_t length = 0;
+  int32_t code = decodeBinaryLiteral(pVal->literal, strlen(pVal->literal), &bytes, &length);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  if (length > TSDB_MAX_BINARY_LEN - VARSTR_HEADER_SIZE) {
+    taosMemoryFree(bytes);
+    return TSDB_CODE_PAR_VALUE_TOO_LONG;
+  }
+  char* data = taosMemoryCalloc(1, length + VARSTR_HEADER_SIZE + 1);
+  if (data == NULL) {
+    taosMemoryFree(bytes);
+    return terrno;
+  }
+  varDataSetLen(data, length);
+  memcpy(varDataVal(data), bytes, length);
+  taosMemoryFree(bytes);
+  pVal->datum.p = data;
+  pVal->node.resType.bytes = length + VARSTR_HEADER_SIZE;
+  pVal->translate = true;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t foldBinaryLiteralStringCast(STranslateContext* pCxt, SFunctionNode** ppFunc) {
+  SFunctionNode* pFunc = *ppFunc;
+  SValueNode* pInput = (SValueNode*)nodesListGetNode(pFunc->pParameterList, 0);
+  int8_t type = pFunc->node.resType.type;
+  bool blob = IS_STR_DATA_BLOB(type);
+  int32_t header = blob ? BLOBSTR_HEADER_SIZE : VARSTR_HEADER_SIZE;
+  int32_t capacity = pFunc->node.resType.bytes - header;
+  uint8_t* bytes = NULL;
+  uint32_t length = 0;
+  int32_t code = decodeBinaryLiteral(pInput->literal, strlen(pInput->literal), &bytes, &length);
+  if (code != TSDB_CODE_SUCCESS) return code;
+
+  int32_t prefix = 0;
+  SValueNode* pResult = NULL;
+  if ((blob || type == TSDB_DATA_TYPE_VARBINARY) && length > (uint32_t)capacity) {
+    code = blob ? TSDB_CODE_BLOB_VALUE_TOO_LONG : TSDB_CODE_PAR_VALUE_TOO_LONG;
+    goto done;
+  }
+  if (type == TSDB_DATA_TYPE_VARCHAR || type == TSDB_DATA_TYPE_NCHAR) {
+    if (length > INT32_MAX) {
+      code = TSDB_CODE_PAR_VALUE_TOO_LONG;
+      goto done;
+    }
+    code = taosMbsValidatePrefix((const char*)bytes, length, capacity, pCxt->pParseCxt->charsetCxt,
+                                 type == TSDB_DATA_TYPE_VARCHAR ? &prefix : NULL);
+    if (code != TSDB_CODE_SUCCESS) {
+      if (type == TSDB_DATA_TYPE_NCHAR && code == TSDB_CODE_CHARSET_CONVERT_ERROR) {
+        code = TSDB_CODE_SCALAR_CONVERT_NCHAR_ERROR;
+      }
+      goto done;
+    }
+  }
+  code = nodesMakeNode(QUERY_NODE_VALUE, (SNode**)&pResult);
+  if (code != TSDB_CODE_SUCCESS) goto done;
+  pResult->node.resType = pFunc->node.resType;
+  pResult->translate = true;
+  pResult->flag = VALUE_FLAG_BINARY_LITERAL_RESULT;
+  pResult->charsetCxt = pCxt->pParseCxt->charsetCxt;
+  size_t allocation = type == TSDB_DATA_TYPE_NCHAR ? (size_t)capacity : (size_t)TMIN(length, (uint32_t)capacity);
+  pResult->datum.p = taosMemoryCalloc(1, allocation + header + 1);
+  if (pResult->datum.p == NULL) {
+    code = terrno;
+    goto done;
+  }
+  if (type == TSDB_DATA_TYPE_NCHAR) {
+    int32_t converted = 0;
+    if (!taosMbsToUcs4Prefix((const char*)bytes, length, varDataVal(pResult->datum.p), capacity, &converted,
+                             pCxt->pParseCxt->charsetCxt)) {
+      code = (terrno == TAOS_SYSTEM_ERROR(EILSEQ) || terrno == TAOS_SYSTEM_ERROR(EINVAL))
+                 ? TSDB_CODE_SCALAR_CONVERT_NCHAR_ERROR
+                 : terrno;
+      goto done;
+    }
+    varDataSetLen(pResult->datum.p, converted);
+  } else {
+    uint32_t output = TMIN(length, (uint32_t)capacity);
+    if (type == TSDB_DATA_TYPE_VARCHAR) {
+      output = prefix;
+    }
+    if (blob) {
+      blobDataSetLen(pResult->datum.p, output);
+      memcpy(blobDataVal(pResult->datum.p), bytes, output);
+    } else {
+      varDataSetLen(pResult->datum.p, output);
+      memcpy(varDataVal(pResult->datum.p), bytes, output);
+    }
+  }
+  pResult->node = pFunc->node;
+  pResult->node.type = QUERY_NODE_VALUE;
+  pFunc->node.pAssociation = NULL;
+  nodesDestroyNode((SNode*)pFunc);
+  *ppFunc = (SFunctionNode*)pResult;
+  pResult = NULL;
+
+done:
+  nodesDestroyNode((SNode*)pResult);
+  taosMemoryFree(bytes);
+  return code;
+}
+
+static bool isBinaryLiteralFoldType(int8_t type) {
+  return IS_MATHABLE_TYPE(type) || type == TSDB_DATA_TYPE_VARCHAR || type == TSDB_DATA_TYPE_NCHAR ||
+         type == TSDB_DATA_TYPE_VARBINARY || IS_STR_DATA_BLOB(type);
+}
+
+static bool isBinaryLiteralFoldableFunction(SFunctionNode* pFunc) {
+  int8_t type = pFunc->node.resType.type;
+  if ((type != TSDB_DATA_TYPE_VARBINARY && !IS_STR_DATA_BLOB(type)) ||
+      !fmIsScalarFunc(pFunc->funcId) || fmIsUserDefinedFunc(pFunc->funcId) ||
+      fmIsVolatileFunc(pFunc->funcId) || fmIsPlaceHolderFunc(pFunc->funcId) ||
+      !nodesExprHasBinaryLiteral((SNode*)pFunc)) {
+    return false;
+  }
+  SNode* pParam = NULL;
+  FOREACH(pParam, pFunc->pParameterList) {
+    if (nodeType(pParam) != QUERY_NODE_VALUE || ((SValueNode*)pParam)->placeholderNo != 0) return false;
+  }
+  return true;
+}
+
+static bool isBinaryLiteralFoldableOperator(SOperatorNode* pOp) {
+  int8_t type = pOp->node.resType.type;
+  if ((type != TSDB_DATA_TYPE_VARBINARY && !IS_STR_DATA_BLOB(type)) ||
+      !nodesExprHasBinaryLiteral((SNode*)pOp)) {
+    return false;
+  }
+  SNode* operands[] = {pOp->pLeft, pOp->pRight};
+  for (int32_t i = 0; i < tListLen(operands); ++i) {
+    if (operands[i] != NULL &&
+        (nodeType(operands[i]) != QUERY_NODE_VALUE || ((SValueNode*)operands[i])->placeholderNo != 0)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static int32_t foldBinaryLiteralExpression(SNode** pNode) {
+  SExprNode* expr = (SExprNode*)*pNode;
+  int8_t type = expr->resType.type;
+  if (!isBinaryLiteralFoldType(type)) return TSDB_CODE_OPS_NOT_SUPPORT;
+  char userAlias[TSDB_COL_NAME_LEN];
+  tstrncpy(userAlias, expr->userAlias, sizeof(userAlias));
+  SNode* folded = NULL;
+  int32_t code = scalarCalculateConstants(*pNode, &folded);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  if (folded != NULL) *pNode = folded;
+  if (folded == NULL || nodeType(folded) != QUERY_NODE_VALUE) return TSDB_CODE_OPS_NOT_SUPPORT;
+  type = ((SValueNode*)folded)->node.resType.type;
+  if (!isBinaryLiteralFoldType(type)) return TSDB_CODE_OPS_NOT_SUPPORT;
+  tstrncpy(((SValueNode*)folded)->node.userAlias, userAlias, sizeof(userAlias));
+  return TSDB_CODE_SUCCESS;
+}
+
 static EDealRes translateValue(STranslateContext* pCxt, SValueNode* pVal) {
   if (pVal->translate) {
     return TSDB_CODE_SUCCESS;
   }
 
+  if ((pVal->flag & (VALUE_FLAG_BINARY_LITERAL | VALUE_FLAG_BINARY_LITERAL_NUMERIC)) ==
+          (VALUE_FLAG_BINARY_LITERAL | VALUE_FLAG_BINARY_LITERAL_NUMERIC) &&
+      pVal->node.resType.type == TSDB_DATA_TYPE_VARBINARY) {
+    return translateNumericBinaryLiteral(pCxt, pVal);
+  }
   SDataType dt = pVal->node.resType;
   dt.bytes = calcTypeBytes(dt);
   return translateValueImpl(pCxt, pVal, dt, false);
@@ -6181,6 +6393,136 @@ static int32_t alignTimestampDuration(STranslateContext* pCxt, SExprNode* ts,
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t requireResolvedBinaryLiteral(STranslateContext* pCxt, SNode* pNode) {
+  return isPendingBinaryLiteral(pNode) ? doTranslateValue(pCxt, (SValueNode*)pNode) : TSDB_CODE_SUCCESS;
+}
+
+static bool isNumericLiteralContextOp(EOperatorType op) {
+  switch (op) {
+    case OP_TYPE_ADD:
+    case OP_TYPE_SUB:
+    case OP_TYPE_MULTI:
+    case OP_TYPE_DIV:
+    case OP_TYPE_INT_DIV:
+    case OP_TYPE_REM:
+    case OP_TYPE_MINUS:
+    case OP_TYPE_BIT_AND:
+    case OP_TYPE_BIT_OR:
+    case OP_TYPE_BIT_XOR:
+    case OP_TYPE_BIT_LSHIFT:
+    case OP_TYPE_BIT_RSHIFT:
+    case OP_TYPE_BIT_NOT:
+    case OP_TYPE_IS_TRUE:
+    case OP_TYPE_IS_FALSE:
+    case OP_TYPE_IS_NOT_TRUE:
+    case OP_TYPE_IS_NOT_FALSE:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static bool isNumericComparisonOp(EOperatorType op) {
+  return op == OP_TYPE_EQUAL || op == OP_TYPE_NOT_EQUAL || op == OP_TYPE_GREATER_THAN ||
+         op == OP_TYPE_GREATER_EQUAL || op == OP_TYPE_LOWER_THAN || op == OP_TYPE_LOWER_EQUAL ||
+         op == OP_TYPE_IN || op == OP_TYPE_NOT_IN;
+}
+
+static bool isNumericExpr(const SNode* pNode) {
+  return pNode != NULL && nodesIsExprNode(pNode) && IS_MATHABLE_TYPE(((const SExprNode*)pNode)->resType.type);
+}
+
+static bool isByteComparableExpr(const SNode* pNode) {
+  if (pNode == NULL || !nodesIsExprNode(pNode)) return false;
+  if (nodeType(pNode) == QUERY_NODE_REMOTE_VALUE || nodeType(pNode) == QUERY_NODE_REMOTE_ROW ||
+      nodeType(pNode) == QUERY_NODE_REMOTE_VALUE_LIST) {
+    return false;
+  }
+  int8_t type = ((const SExprNode*)pNode)->resType.type;
+  return type == TSDB_DATA_TYPE_NULL || type == TSDB_DATA_TYPE_VARCHAR || type == TSDB_DATA_TYPE_NCHAR ||
+         type == TSDB_DATA_TYPE_VARBINARY;
+}
+
+static bool isBlobExpr(const SNode* pNode) {
+  return pNode != NULL && nodesIsExprNode(pNode) && IS_STR_DATA_BLOB(((const SExprNode*)pNode)->resType.type);
+}
+
+static bool isBinaryLiteralExpr(const SNode* pNode) {
+  return isPendingBinaryLiteral(pNode) || nodesIsByteBinaryLiteral(pNode);
+}
+
+static bool isByteBinaryLiteral(const SNode* pNode) {
+  return pNode != NULL && nodeType(pNode) == QUERY_NODE_VALUE &&
+         (((const SValueNode*)pNode)->flag & VALUE_FLAG_BINARY_LITERAL) &&
+         ((const SExprNode*)pNode)->resType.type == TSDB_DATA_TYPE_VARBINARY;
+}
+
+static int32_t resolveOperatorBinaryLiterals(STranslateContext* pCxt, SOperatorNode* pOp) {
+  bool numeric = isNumericLiteralContextOp(pOp->opType);
+  SNodeList* pList = NULL;
+  if (pOp->pRight != NULL && nodeType(pOp->pRight) == QUERY_NODE_NODE_LIST) {
+    pList = ((SNodeListNode*)pOp->pRight)->pNodeList;
+  }
+  if (isNumericComparisonOp(pOp->opType)) {
+    bool hasBlob = isBlobExpr(pOp->pLeft) || (pList == NULL && isBlobExpr(pOp->pRight));
+    bool hasLiteral = isBinaryLiteralExpr(pOp->pLeft) || (pList == NULL && isBinaryLiteralExpr(pOp->pRight));
+    numeric = numeric || isNumericExpr(pOp->pLeft) || (pList == NULL && isNumericExpr(pOp->pRight));
+    SNode* pItem = NULL;
+    FOREACH(pItem, pList) {
+      hasBlob = hasBlob || isBlobExpr(pItem);
+      hasLiteral = hasLiteral || isBinaryLiteralExpr(pItem);
+      numeric = numeric || isNumericExpr(pItem);
+    }
+    if (hasBlob && hasLiteral) return TSDB_CODE_BLOB_OP_NOT_SUPPORTED;
+  }
+  if (numeric) {
+    PAR_ERR_RET(resolveNumericBinaryLiteral(pCxt, pOp->pLeft));
+    PAR_ERR_RET(resolveNumericBinaryLiteral(pCxt, pOp->pRight));
+    SNode* pItem = NULL;
+    FOREACH(pItem, pList) {
+      PAR_ERR_RET(resolveNumericBinaryLiteral(pCxt, pItem));
+    }
+  } else if ((pOp->opType == OP_TYPE_IS_NULL || pOp->opType == OP_TYPE_IS_NOT_NULL) &&
+             isPendingBinaryLiteral(pOp->pLeft)) {
+    PAR_ERR_RET(resolveByteBinaryLiteral((SValueNode*)pOp->pLeft));
+  } else if (pList != NULL && isNumericComparisonOp(pOp->opType)) {
+    bool hasLiteral = nodesIsByteBinaryLiteral(pOp->pLeft);
+    bool comparable = isByteComparableExpr(pOp->pLeft);
+    SNode* pItem = NULL;
+    FOREACH(pItem, pList) {
+      hasLiteral = hasLiteral || nodesIsByteBinaryLiteral(pItem);
+      comparable = comparable && isByteComparableExpr(pItem);
+    }
+    if (hasLiteral && comparable) {
+      if (isPendingBinaryLiteral(pOp->pLeft)) {
+        PAR_ERR_RET(resolveByteBinaryLiteral((SValueNode*)pOp->pLeft));
+      }
+      FOREACH(pItem, pList) {
+        if (isPendingBinaryLiteral(pItem)) PAR_ERR_RET(resolveByteBinaryLiteral((SValueNode*)pItem));
+      }
+      pOp->flag |= OPERATOR_FLAG_BINARY_LITERAL_COMPARE;
+    }
+  } else if (isNumericComparisonOp(pOp->opType) && pOp->opType != OP_TYPE_IN &&
+             pOp->opType != OP_TYPE_NOT_IN && pList == NULL &&
+             (nodesIsByteBinaryLiteral(pOp->pLeft) || nodesIsByteBinaryLiteral(pOp->pRight)) &&
+             isByteComparableExpr(pOp->pLeft) && isByteComparableExpr(pOp->pRight)) {
+    if (isPendingBinaryLiteral(pOp->pLeft)) {
+      PAR_ERR_RET(resolveByteBinaryLiteral((SValueNode*)pOp->pLeft));
+    }
+    if (isPendingBinaryLiteral(pOp->pRight)) {
+      PAR_ERR_RET(resolveByteBinaryLiteral((SValueNode*)pOp->pRight));
+    }
+    pOp->flag |= OPERATOR_FLAG_BINARY_LITERAL_COMPARE;
+  }
+  PAR_ERR_RET(requireResolvedBinaryLiteral(pCxt, pOp->pLeft));
+  PAR_ERR_RET(requireResolvedBinaryLiteral(pCxt, pOp->pRight));
+  SNode* pItem = NULL;
+  FOREACH(pItem, pList) {
+    PAR_ERR_RET(requireResolvedBinaryLiteral(pCxt, pItem));
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static EDealRes translateOperator(STranslateContext* pCxt, SOperatorNode* pOp) {
   int32_t code = TSDB_CODE_SUCCESS;
   if (isMultiResFunc(pOp->pLeft)) {
@@ -6192,6 +6534,11 @@ static EDealRes translateOperator(STranslateContext* pCxt, SOperatorNode* pOp) {
     return DEAL_RES_ERROR;
   }
 
+  code = resolveOperatorBinaryLiterals(pCxt, pOp);
+  if (TSDB_CODE_SUCCESS != code) {
+    pCxt->errCode = code;
+    return DEAL_RES_ERROR;
+  }
   if (E_SUB_QUERY_NOT_SET != pCxt->expSubQueryType && E_SUB_QUERY_SCALAR != pCxt->expSubQueryType && E_SUB_QUERY_TABLE != pCxt->expSubQueryType) {
     code = rewriteExprSubQuery(pCxt, pOp);
   }
@@ -8942,7 +9289,128 @@ _return:
   return DEAL_RES_ERROR;
 }
 
+static int32_t resolveFunctionBinaryLiterals(STranslateContext* pCxt, SFunctionNode* pFunc, bool* pByteFold) {
+  int32_t count = LIST_LENGTH(pFunc->pParameterList);
+  bool pending = false;
+  SNode* pParam = NULL;
+  FOREACH(pParam, pFunc->pParameterList) {
+    pending = pending || isPendingBinaryLiteral(pParam);
+  }
+  if (!pending) return TSDB_CODE_SUCCESS;
+
+  int32_t funcId = fmGetFuncId(pFunc->functionName);
+  if (funcId >= 0 && 0 != strcmp(pFunc->functionName, "cast")) {
+    int8_t* pTypes = taosMemoryCalloc(count, sizeof(*pTypes));
+    if (pTypes == NULL) return terrno;
+    bool valid = true;
+    bool allValues = true;
+    int32_t i = 0;
+    FOREACH(pParam, pFunc->pParameterList) {
+      if (!nodesIsExprNode(pParam)) {
+        valid = false;
+        break;
+      }
+      allValues = allValues && nodeType(pParam) == QUERY_NODE_VALUE &&
+                  ((SValueNode*)pParam)->placeholderNo == 0;
+      pTypes[i++] = ((SExprNode*)pParam)->resType.type;
+    }
+    bool canFoldBytes = fmIsScalarFunc(funcId) && !fmIsUserDefinedFunc(funcId) &&
+                        !fmIsVolatileFunc(funcId) && !fmIsPlaceHolderFunc(funcId);
+    if (valid && canFoldBytes &&
+        TSDB_CODE_SUCCESS == fmValidateFuncInputTypes(funcId, pTypes, count)) {
+      FOREACH(pParam, pFunc->pParameterList) {
+        if (isPendingBinaryLiteral(pParam)) {
+          int32_t code = resolveByteBinaryLiteral((SValueNode*)pParam);
+          if (code != TSDB_CODE_SUCCESS) {
+            taosMemoryFree(pTypes);
+            return code;
+          }
+        }
+      }
+      taosMemoryFree(pTypes);
+      *pByteFold = allValues;
+      return TSDB_CODE_SUCCESS;
+    }
+    i = 0;
+    FOREACH(pParam, pFunc->pParameterList) {
+      if (isPendingBinaryLiteral(pParam)) pTypes[i] = TSDB_DATA_TYPE_UBIGINT;
+      ++i;
+    }
+    bool typesResolved = valid && TSDB_CODE_SUCCESS == fmValidateFuncInputTypes(funcId, pTypes, count);
+    if (typesResolved) {
+      i = 0;
+      FOREACH(pParam, pFunc->pParameterList) {
+        if (canFoldBytes && isPendingBinaryLiteral(pParam)) {
+          pTypes[i] = TSDB_DATA_TYPE_VARBINARY;
+          if (TSDB_CODE_SUCCESS != fmValidateFuncInputTypes(funcId, pTypes, count)) {
+            pTypes[i] = TSDB_DATA_TYPE_UBIGINT;
+          }
+        }
+        ++i;
+      }
+    } else if (valid && canFoldBytes) {
+      int8_t* pResolved = taosMemoryCalloc(count, sizeof(*pResolved));
+      if (pResolved == NULL) {
+        taosMemoryFree(pTypes);
+        return terrno;
+      }
+      i = 0;
+      FOREACH(pParam, pFunc->pParameterList) {
+        if (isPendingBinaryLiteral(pParam)) pTypes[i] = TSDB_DATA_TYPE_MAX;
+        ++i;
+      }
+      typesResolved = TSDB_CODE_SUCCESS == fmResolveBinaryLiteralInputTypes(funcId, pTypes, pResolved, count) &&
+                      TSDB_CODE_SUCCESS == fmValidateFuncInputTypes(funcId, pResolved, count);
+      if (typesResolved) memcpy(pTypes, pResolved, count * sizeof(*pTypes));
+      taosMemoryFree(pResolved);
+    }
+    if (typesResolved) {
+      bool hasByteLiteral = false;
+      i = 0;
+      FOREACH(pParam, pFunc->pParameterList) {
+        if (isPendingBinaryLiteral(pParam)) {
+          bool byteLiteral = pTypes[i] == TSDB_DATA_TYPE_VARBINARY;
+          int32_t code = byteLiteral ? resolveByteBinaryLiteral((SValueNode*)pParam)
+                                     : resolveNumericBinaryLiteral(pCxt, pParam);
+          if (TSDB_CODE_SUCCESS != code) {
+            taosMemoryFree(pTypes);
+            return code;
+          }
+          hasByteLiteral = hasByteLiteral || byteLiteral;
+        }
+        ++i;
+      }
+      *pByteFold = hasByteLiteral && allValues;
+    }
+    taosMemoryFree(pTypes);
+  }
+  FOREACH(pParam, pFunc->pParameterList) {
+    PAR_ERR_RET(requireResolvedBinaryLiteral(pCxt, pParam));
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static EDealRes translateFunction(STranslateContext* pCxt, SFunctionNode** pFunc) {
+  SNode* pCastArg = NULL;
+  bool binaryNumericCast = false;
+  bool binaryStringCast = false;
+  bool binaryByteFold = false;
+  if (0 == strcmp((*pFunc)->functionName, "cast") && LIST_LENGTH((*pFunc)->pParameterList) == 1) {
+    pCastArg = nodesListGetNode((*pFunc)->pParameterList, 0);
+    int8_t type = (*pFunc)->node.resType.type;
+    binaryNumericCast = isPendingBinaryLiteral(pCastArg) &&
+                        (IS_NUMERIC_TYPE(type) || type == TSDB_DATA_TYPE_BOOL || type == TSDB_DATA_TYPE_TIMESTAMP);
+    binaryStringCast = isPendingBinaryLiteral(pCastArg) &&
+                       (type == TSDB_DATA_TYPE_VARCHAR || type == TSDB_DATA_TYPE_NCHAR ||
+                        type == TSDB_DATA_TYPE_VARBINARY || IS_STR_DATA_BLOB(type));
+    if (binaryNumericCast) {
+      pCxt->errCode = resolveNumericBinaryLiteral(pCxt, pCastArg);
+      if (pCxt->errCode != TSDB_CODE_SUCCESS) return DEAL_RES_ERROR;
+    }
+  }
+  pCxt->errCode = binaryStringCast ? TSDB_CODE_SUCCESS
+                                   : resolveFunctionBinaryLiterals(pCxt, *pFunc, &binaryByteFold);
+  if (TSDB_CODE_SUCCESS != pCxt->errCode) return DEAL_RES_ERROR;
   if (0 == strcasecmp((*pFunc)->functionName, "__timestamp_join_key") ||
       (0 == strcasecmp((*pFunc)->functionName, "__timestamp_scale") &&
        LIST_LENGTH((*pFunc)->pParameterList) > 2) ||
@@ -9038,6 +9506,14 @@ static EDealRes translateFunction(STranslateContext* pCxt, SFunctionNode** pFunc
 
   if (TSDB_CODE_SUCCESS == pCxt->errCode) {
     pCxt->errCode = translateFunctionImpl(pCxt, pFunc);
+  }
+  if (TSDB_CODE_SUCCESS == pCxt->errCode && binaryStringCast) {
+    pCxt->errCode = foldBinaryLiteralStringCast(pCxt, pFunc);
+  }
+  if (TSDB_CODE_SUCCESS == pCxt->errCode &&
+      (binaryNumericCast || binaryByteFold ||
+       (nodeType((SNode*)*pFunc) == QUERY_NODE_FUNCTION && isBinaryLiteralFoldableFunction(*pFunc)))) {
+    pCxt->errCode = foldBinaryLiteralExpression((SNode**)pFunc);
   }
   return TSDB_CODE_SUCCESS == pCxt->errCode ? DEAL_RES_CONTINUE : DEAL_RES_ERROR;
 }
@@ -9147,6 +9623,11 @@ static EDealRes translateExprSubquery(STranslateContext* pCxt, SNode** pNode) {
 }
 
 static EDealRes translateLogicCond(STranslateContext* pCxt, SLogicConditionNode* pCond) {
+  SNode* pParam = NULL;
+  FOREACH(pParam, pCond->pParameterList) {
+    pCxt->errCode = resolveNumericBinaryLiteral(pCxt, pParam);
+    if (TSDB_CODE_SUCCESS != pCxt->errCode) return DEAL_RES_ERROR;
+  }
   pCond->node.resType.type = TSDB_DATA_TYPE_BOOL;
   pCond->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_BOOL].bytes;
   return DEAL_RES_CONTINUE;
@@ -9264,8 +9745,60 @@ static int32_t selectCommonType(SDataType* commonType, const SDataType* newType)
 }
 
 static EDealRes translateCaseWhen(STranslateContext* pCxt, SCaseWhenNode* pCaseWhen) {
-  bool   allNullThen = true;
+  bool numericCase = isNumericExpr(pCaseWhen->pCase);
   SNode* pNode = NULL;
+  if (pCaseWhen->pCase != NULL) {
+    FOREACH(pNode, pCaseWhen->pWhenThenList) {
+      SWhenThenNode* pWhenThen = (SWhenThenNode*)pNode;
+      numericCase = numericCase || isNumericExpr(pWhenThen->pWhen);
+    }
+    if (numericCase) {
+      pCxt->errCode = resolveNumericBinaryLiteral(pCxt, pCaseWhen->pCase);
+      if (TSDB_CODE_SUCCESS != pCxt->errCode) return DEAL_RES_ERROR;
+    } else if (isPendingBinaryLiteral(pCaseWhen->pCase)) {
+      pCxt->errCode = resolveByteBinaryLiteral((SValueNode*)pCaseWhen->pCase);
+      if (TSDB_CODE_SUCCESS != pCxt->errCode) return DEAL_RES_ERROR;
+    }
+    pCxt->errCode = requireResolvedBinaryLiteral(pCxt, pCaseWhen->pCase);
+    if (TSDB_CODE_SUCCESS != pCxt->errCode) return DEAL_RES_ERROR;
+  }
+  FOREACH(pNode, pCaseWhen->pWhenThenList) {
+    SWhenThenNode* pWhenThen = (SWhenThenNode*)pNode;
+    if (pCaseWhen->pCase == NULL || numericCase) {
+      pCxt->errCode = resolveNumericBinaryLiteral(pCxt, pWhenThen->pWhen);
+      if (TSDB_CODE_SUCCESS != pCxt->errCode) return DEAL_RES_ERROR;
+    } else if (isPendingBinaryLiteral(pWhenThen->pWhen)) {
+      pCxt->errCode = resolveByteBinaryLiteral((SValueNode*)pWhenThen->pWhen);
+      if (TSDB_CODE_SUCCESS != pCxt->errCode) return DEAL_RES_ERROR;
+    }
+    pCxt->errCode = requireResolvedBinaryLiteral(pCxt, pWhenThen->pWhen);
+    if (TSDB_CODE_SUCCESS != pCxt->errCode) return DEAL_RES_ERROR;
+    if ((nodesIsByteBinaryLiteral(pCaseWhen->pCase) || nodesIsByteBinaryLiteral(pWhenThen->pWhen)) &&
+        (isBlobExpr(pCaseWhen->pCase) || isBlobExpr(pWhenThen->pWhen))) {
+      pCxt->errCode = TSDB_CODE_BLOB_OP_NOT_SUPPORTED;
+      return DEAL_RES_ERROR;
+    }
+    if ((nodesIsByteBinaryLiteral(pCaseWhen->pCase) || nodesIsByteBinaryLiteral(pWhenThen->pWhen)) &&
+        (!isByteComparableExpr(pCaseWhen->pCase) || !isByteComparableExpr(pWhenThen->pWhen))) {
+      pCxt->errCode = TSDB_CODE_SCALAR_CONVERT_ERROR;
+      return DEAL_RES_ERROR;
+    }
+    if (isPendingBinaryLiteral(pWhenThen->pThen)) {
+      pCxt->errCode = resolveByteBinaryLiteral((SValueNode*)pWhenThen->pThen);
+      if (TSDB_CODE_SUCCESS != pCxt->errCode) return DEAL_RES_ERROR;
+      pWhenThen->node.resType = ((SExprNode*)pWhenThen->pThen)->resType;
+    }
+    pCxt->errCode = requireResolvedBinaryLiteral(pCxt, pWhenThen->pThen);
+    if (TSDB_CODE_SUCCESS != pCxt->errCode) return DEAL_RES_ERROR;
+  }
+  if (isPendingBinaryLiteral(pCaseWhen->pElse)) {
+    pCxt->errCode = resolveByteBinaryLiteral((SValueNode*)pCaseWhen->pElse);
+    if (TSDB_CODE_SUCCESS != pCxt->errCode) return DEAL_RES_ERROR;
+  }
+  pCxt->errCode = requireResolvedBinaryLiteral(pCxt, pCaseWhen->pElse);
+  if (TSDB_CODE_SUCCESS != pCxt->errCode) return DEAL_RES_ERROR;
+
+  bool   allNullThen = true;
   FOREACH(pNode, pCaseWhen->pWhenThenList) {
     SWhenThenNode* pWhenThen = (SWhenThenNode*)pNode;
     if (NULL == pCaseWhen->pCase && !isCondition(pWhenThen->pWhen)) {
@@ -9310,6 +9843,11 @@ static EDealRes translateCaseWhen(STranslateContext* pCxt, SCaseWhenNode* pCaseW
     SWhenThenNode* pWhenThen = (SWhenThenNode*)pNode;
     if (!dataTypeEqual(&pCaseWhen->node.resType, &((SExprNode*)pNode)->resType)) {
       SExprNode* pBranchExpr = (SExprNode*)pNode;
+      if (pCaseWhen->node.resType.type == TSDB_DATA_TYPE_VARBINARY &&
+          isByteBinaryLiteral(pWhenThen->pThen)) {
+        pWhenThen->node.resType = pCaseWhen->node.resType;
+        continue;
+      }
       if (pCaseWhen->node.resType.type == TSDB_DATA_TYPE_TIMESTAMP &&
           pBranchExpr->resType.type == TSDB_DATA_TYPE_TIMESTAMP &&
           pBranchExpr->resType.precision != pCaseWhen->node.resType.precision) {
@@ -9328,7 +9866,9 @@ static EDealRes translateCaseWhen(STranslateContext* pCxt, SCaseWhenNode* pCaseW
 
   if (NULL != pCaseWhen->pElse && !dataTypeEqual(&pCaseWhen->node.resType, &((SExprNode*)pCaseWhen->pElse)->resType)) {
     SExprNode* pElseExprCheck = (SExprNode*)pCaseWhen->pElse;
-    if (pCaseWhen->node.resType.type == TSDB_DATA_TYPE_TIMESTAMP &&
+    if (pCaseWhen->node.resType.type == TSDB_DATA_TYPE_VARBINARY && isByteBinaryLiteral(pCaseWhen->pElse)) {
+      return DEAL_RES_CONTINUE;
+    } else if (pCaseWhen->node.resType.type == TSDB_DATA_TYPE_TIMESTAMP &&
         pElseExprCheck->resType.type == TSDB_DATA_TYPE_TIMESTAMP &&
         pElseExprCheck->resType.precision != pCaseWhen->node.resType.precision) {
       return DEAL_RES_CONTINUE;
@@ -9352,9 +9892,22 @@ static EDealRes doTranslateExpr(SNode** pNode, void* pContext) {
     case QUERY_NODE_COLUMN:
       return translateColumn(pCxt, (SColumnNode**)pNode);
     case QUERY_NODE_VALUE:
+      // The parent chooses between numeric and byte contexts.
+      if (isPendingBinaryLiteral(*pNode) &&
+          !(((SValueNode*)*pNode)->flag & VALUE_FLAG_BINARY_LITERAL_NUMERIC)) {
+        return DEAL_RES_CONTINUE;
+      }
       return translateValue(pCxt, (SValueNode*)*pNode);
-    case QUERY_NODE_OPERATOR:
-      return translateOperator(pCxt, (SOperatorNode*)*pNode);
+    case QUERY_NODE_OPERATOR: {
+      SOperatorNode* pOp = (SOperatorNode*)*pNode;
+      bool byteCompare = isNumericComparisonOp(pOp->opType) &&
+                         pOp->opType != OP_TYPE_IN && pOp->opType != OP_TYPE_NOT_IN &&
+                         isPendingBinaryLiteral(pOp->pLeft) && isPendingBinaryLiteral(pOp->pRight);
+      EDealRes result = translateOperator(pCxt, pOp);
+      if (result == DEAL_RES_ERROR || (!byteCompare && !isBinaryLiteralFoldableOperator(pOp))) return result;
+      pCxt->errCode = foldBinaryLiteralExpression(pNode);
+      return pCxt->errCode == TSDB_CODE_SUCCESS ? DEAL_RES_CONTINUE : DEAL_RES_ERROR;
+    }
     case QUERY_NODE_FUNCTION:
       return translateFunction(pCxt, (SFunctionNode**)pNode);
     case QUERY_NODE_LOGIC_CONDITION:
@@ -9373,13 +9926,45 @@ static EDealRes doTranslateExpr(SNode** pNode, void* pContext) {
   return DEAL_RES_CONTINUE;
 }
 
+static bool isInsertTargetProjection(STranslateContext* pCxt, const SNode* pNode) {
+  SInsertStmt* pInsert = pCxt->pInsertTarget;
+  if (pInsert == NULL || pInsert->pQuery != pCxt->pCurrStmt || pCxt->currClause != SQL_CLAUSE_SELECT ||
+      nodeType(pInsert->pQuery) != QUERY_NODE_SELECT_STMT) {
+    return false;
+  }
+  SNode* pProject = NULL;
+  FOREACH(pProject, ((SSelectStmt*)pInsert->pQuery)->pProjectionList) {
+    if (pProject == pNode) return true;
+  }
+  return false;
+}
+
+static EDealRes resolvePendingBinaryLiteral(SNode** pNode, void* pContext) {
+  STranslateContext* pCxt = (STranslateContext*)pContext;
+  if (isPendingBinaryLiteral(*pNode)) {
+    if (isInsertTargetProjection(pCxt, *pNode)) return DEAL_RES_CONTINUE;
+    pCxt->errCode = pCxt->inInsertQuery ? requireResolvedBinaryLiteral(pCxt, *pNode)
+                                        : resolveByteBinaryLiteral((SValueNode*)*pNode);
+  }
+  return pCxt->errCode == TSDB_CODE_SUCCESS ? DEAL_RES_CONTINUE : DEAL_RES_ERROR;
+}
+
 static int32_t translateExpr(STranslateContext* pCxt, SNode** pNode) {
   nodesRewriteExprPostOrder(pNode, doTranslateExpr, pCxt);
+  if (pCxt->errCode == TSDB_CODE_SUCCESS && pNode != NULL && pCxt->currClause == SQL_CLAUSE_WHERE) {
+    pCxt->errCode = resolveNumericBinaryLiteral(pCxt, *pNode);
+  }
+  if (pCxt->errCode == TSDB_CODE_SUCCESS) {
+    nodesRewriteExpr(pNode, resolvePendingBinaryLiteral, pCxt);
+  }
   return pCxt->errCode;
 }
 
 static int32_t translateExprList(STranslateContext* pCxt, SNodeList* pList) {
   nodesRewriteExprsPostOrder(pList, doTranslateExpr, pCxt);
+  if (pCxt->errCode == TSDB_CODE_SUCCESS) {
+    nodesRewriteExprs(pList, resolvePendingBinaryLiteral, pCxt);
+  }
   return pCxt->errCode;
 }
 
@@ -17099,6 +17684,9 @@ static EDealRes translateGroupPartitionByImpl(SNode** pNode, void* pContext) {
   STranslateContext*       pTransCxt = pCxt->pTranslateCxt;
   if (QUERY_NODE_VALUE == nodeType(*pNode)) {
     SValueNode* pVal = (SValueNode*)*pNode;
+    if (isPendingBinaryLiteral(*pNode) && !(pVal->flag & VALUE_FLAG_BINARY_LITERAL_NUMERIC)) {
+      return DEAL_RES_CONTINUE;
+    }
     if (DEAL_RES_ERROR == translateValue(pTransCxt, pVal)) {
       return DEAL_RES_CONTINUE;
     }
@@ -17148,6 +17736,9 @@ static int32_t translateGroupByList(STranslateContext* pCxt, SSelectStmt* pSelec
   }
   SReplaceGroupByAliasCxt cxt = {.pTranslateCxt = pCxt, .pProjectionList = pSelect->pProjectionList};
   nodesRewriteExprsPostOrder(pSelect->pGroupByList, translateGroupPartitionByImpl, &cxt);
+  if (pCxt->errCode == TSDB_CODE_SUCCESS) {
+    nodesRewriteExprs(pSelect->pGroupByList, resolvePendingBinaryLiteral, pCxt);
+  }
 
   return pCxt->errCode;
 }
@@ -17159,6 +17750,9 @@ static int32_t translatePartitionByList(STranslateContext* pCxt, SSelectStmt* pS
 
   SReplaceGroupByAliasCxt cxt = {.pTranslateCxt = pCxt, .pProjectionList = pSelect->pProjectionList};
   nodesRewriteExprsPostOrder(pSelect->pPartitionByList, translateGroupPartitionByImpl, &cxt);
+  if (pCxt->errCode == TSDB_CODE_SUCCESS) {
+    nodesRewriteExprs(pSelect->pPartitionByList, resolvePendingBinaryLiteral, pCxt);
+  }
 
   return pCxt->errCode;
 }
@@ -17785,6 +18379,79 @@ static int32_t translateExternalWindowSelectList(STranslateContext* pCxt, SSelec
   return pCxt->errCode = extCxt.code;
 }
 
+static int32_t convertInsertLiteral(STranslateContext* pCxt, SValueNode* pValue, const SColumnNode* pColumn) {
+  SDataType target = pColumn->node.resType;
+  if (IS_NUMERIC_TYPE(target.type) || target.type == TSDB_DATA_TYPE_BOOL || target.type == TSDB_DATA_TYPE_TIMESTAMP) {
+    uint64_t value = 0;
+    int32_t code = binaryLiteralToUInt64(pValue->literal, strlen(pValue->literal), &value);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    char numeric[32] = {0};
+    int32_t size = snprintf(numeric, sizeof(numeric), "%" PRIu64, value);
+    if (size < 0 || (size_t)size >= sizeof(numeric)) return TSDB_CODE_APP_ERROR;
+    if (target.type == TSDB_DATA_TYPE_TIMESTAMP && value > INT64_MAX) {
+      return buildSyntaxErrMsg(&pCxt->msgBuf, "invalid timestamp", numeric);
+    }
+    char* original = pValue->literal;
+    pValue->literal = numeric;
+    pValue->node.resType.type = TSDB_DATA_TYPE_UBIGINT;
+    pValue->node.resType.precision = target.precision;
+    code = nodesConvertValueLiteral(pValue, target, pCxt->pParseCxt->charsetCxt, true);
+    pValue->literal = original;
+    if (code == TSDB_CODE_PAR_WRONG_VALUE_TYPE) {
+      return buildSyntaxErrMsg(&pCxt->msgBuf, "invalid numeric data", numeric);
+    }
+    if (code != TSDB_CODE_SUCCESS) return code;
+  } else if (target.type == TSDB_DATA_TYPE_VARCHAR || target.type == TSDB_DATA_TYPE_NCHAR ||
+             target.type == TSDB_DATA_TYPE_VARBINARY || IS_STR_DATA_BLOB(target.type)) {
+    SSchema schema = {.type = target.type, .bytes = target.bytes};
+    tstrncpy(schema.name, pColumn->colName, sizeof(schema.name));
+    SToken token = {.z = pValue->literal, .n = strlen(pValue->literal)};
+    uint8_t* data = NULL;
+    uint32_t length = 0;
+    int32_t code = insParseBinaryLiteralBytes(&token, &schema, &pCxt->msgBuf, pCxt->pParseCxt->charsetCxt,
+                                              &data, &length);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    bool blob = IS_STR_DATA_BLOB(target.type);
+    int32_t header = blob ? BLOBSTR_HEADER_SIZE : VARSTR_HEADER_SIZE;
+    pValue->datum.p = taosMemoryCalloc(1, (size_t)length + header + 1);
+    if (pValue->datum.p == NULL) {
+      taosMemoryFree(data);
+      return terrno;
+    }
+    if (blob) {
+      blobDataSetLen(pValue->datum.p, length);
+      memcpy(blobDataVal(pValue->datum.p), data, length);
+      target.bytes = length + BLOBSTR_HEADER_SIZE;
+    } else {
+      varDataSetLen(pValue->datum.p, length);
+      memcpy(varDataVal(pValue->datum.p), data, length);
+    }
+    taosMemoryFree(data);
+  } else {
+    return TSDB_CODE_PAR_WRONG_VALUE_TYPE;
+  }
+  pValue->node.resType = target;
+  pValue->translate = true;
+  pValue->charsetCxt = pCxt->pParseCxt->charsetCxt;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t resolveInsertProjectionLiterals(STranslateContext* pCxt, SSelectStmt* pSelect) {
+  SInsertStmt* pInsert = pCxt->pInsertTarget;
+  if (pInsert == NULL || pInsert->pQuery != (SNode*)pSelect) return TSDB_CODE_SUCCESS;
+  if (LIST_LENGTH(pInsert->pCols) != LIST_LENGTH(pSelect->pProjectionList)) {
+    return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_COLUMNS_NUM, "Illegal number of columns");
+  }
+  SNode* pColumn = NULL;
+  SNode* pProject = NULL;
+  FORBOTH(pColumn, pInsert->pCols, pProject, pSelect->pProjectionList) {
+    if (!isPendingBinaryLiteral(pProject)) continue;
+    if (nodeType(pColumn) != QUERY_NODE_COLUMN) return TSDB_CODE_PAR_INVALID_TBNAME;
+    PAR_ERR_RET(convertInsertLiteral(pCxt, (SValueNode*)pProject, (SColumnNode*)pColumn));
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t translateSelectList(STranslateContext* pCxt, SSelectStmt* pSelect) {
   int32_t code = TSDB_CODE_SUCCESS;
   pCxt->currClause = SQL_CLAUSE_SELECT;
@@ -17800,6 +18467,9 @@ static int32_t translateSelectList(STranslateContext* pCxt, SSelectStmt* pSelect
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = translateStar(pCxt, pSelect);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = resolveInsertProjectionLiterals(pCxt, pSelect);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = translateProjectionList(pCxt, pSelect);
@@ -23166,8 +23836,11 @@ static int32_t translateInsertQuery(STranslateContext* pCxt, SInsertStmt* pInser
   int32_t code = resetTranslateNamespace(pCxt);
   if (TSDB_CODE_SUCCESS == code) {
     bool previous = pCxt->inInsertQuery;
+    SInsertStmt* pPreviousTarget = pCxt->pInsertTarget;
     pCxt->inInsertQuery = true;
+    pCxt->pInsertTarget = pInsert;
     code = translateQuery(pCxt, pInsert->pQuery);
+    pCxt->pInsertTarget = pPreviousTarget;
     pCxt->inInsertQuery = previous;
   }
   return code;
@@ -23222,7 +23895,10 @@ static int32_t translateInsertProject(STranslateContext* pCxt, SInsertStmt* pIns
     }
     SColumnNode* pCol = (SColumnNode*)pBoundCol;
     SExprNode*   pExpr = (SExprNode*)pProj;
-    if (!dataTypeEqual(&pCol->node.resType, &pExpr->resType)) {
+    bool binaryBlobLiteral = nodeType(pProj) == QUERY_NODE_VALUE &&
+                             nodesIsBinaryLiteralDatum((SValueNode*)pProj) &&
+                             IS_STR_DATA_BLOB(pExpr->resType.type) && pCol->node.resType.type == pExpr->resType.type;
+    if (!dataTypeEqual(&pCol->node.resType, &pExpr->resType) && !binaryBlobLiteral) {
       SNode*  pFunc = NULL;
       int32_t code = TSDB_CODE_SUCCESS;
       if (pCol->node.resType.type == TSDB_DATA_TYPE_TIMESTAMP &&
@@ -41318,7 +41994,7 @@ static int32_t buildCreateTagsSTag(STranslateContext* pCxt, const SNodeList* pTa
     if (TSDB_CODE_SUCCESS == code) {
       if (pS->type == TSDB_DATA_TYPE_JSON) isJson = true;
       code = parseTagValue(&pCxt->msgBuf, &tagStr, precision, pS, &token, NULL, pTagArray, ppTag,
-                           pCxt->pParseCxt->timezone, pCxt->pParseCxt->charsetCxt);
+                           pCxt->pParseCxt->timezone, pCxt->pParseCxt->charsetCxt, false);
     }
     if (TSDB_CODE_SUCCESS == code) {
       NEXT_VALID_TOKEN(tagStr, token);
@@ -42328,7 +43004,7 @@ static int32_t buildKVRowForBindTags(STranslateContext* pCxt, SNodeList* pSpecif
         isJson = true;
       }
       code = parseTagValue(&pCxt->msgBuf, &tagStr, precision, pSchema, &token, tagName, pTagArray, ppTag,
-                           pCxt->pParseCxt->timezone, pCxt->pParseCxt->charsetCxt);
+                           pCxt->pParseCxt->timezone, pCxt->pParseCxt->charsetCxt, false);
     }
 
     if (TSDB_CODE_SUCCESS == code) {
@@ -42392,7 +43068,7 @@ static int32_t buildKVRowForAllTags(STranslateContext* pCxt, SNodeList* pValsOfT
         isJson = true;
       }
       code = parseTagValue(&pCxt->msgBuf, &tagStr, precision, pTagSchema, &token, tagName, pTagArray, ppTag,
-                           pCxt->pParseCxt->timezone, pCxt->pParseCxt->charsetCxt);
+                           pCxt->pParseCxt->timezone, pCxt->pParseCxt->charsetCxt, false);
     }
 
     if (TSDB_CODE_SUCCESS == code) {
@@ -42628,6 +43304,11 @@ static int32_t parseOneStbRow(SMsgBuf* pMsgBuf, SParseFileContext* pParFileCxt, 
     SToken  token = tStrGetToken(pSql, &pos, true, NULL);
     pParFileCxt->pSql += pos;
 
+    code = checkFileValueToken(&token, pMsgBuf);
+    if (code != TSDB_CODE_SUCCESS) {
+      break;
+    }
+
     if (TK_NK_RP == token.type) {
       code = generateSyntaxErrMsg(pMsgBuf, TSDB_CODE_PAR_INVALID_COLUMNS_NUM);
       break;
@@ -42646,7 +43327,7 @@ static int32_t parseOneStbRow(SMsgBuf* pMsgBuf, SParseFileContext* pParFileCxt, 
       if (TSDB_CODE_SUCCESS == code) {
         SArray* aTagNames = pParFileCxt->tagNameFilled ? NULL : pParFileCxt->aTagNames;
         code = parseTagValue(pMsgBuf, &pParFileCxt->pSql, precision, (SSchema*)pTagSchema, &token, aTagNames,
-                             pParFileCxt->aTagVals, &pParFileCxt->pTag, tz, charsetCxt);
+                             pParFileCxt->aTagVals, &pParFileCxt->pTag, tz, charsetCxt, true);
       }
     } else {
       // parse tbname
@@ -43644,7 +44325,7 @@ static int32_t buildUpdateTagValReqImpl(STranslateContext* pCxt, const char* tag
 
   if (TSDB_CODE_SUCCESS == code) {
     code = parseTagValue(&pCxt->msgBuf, &tagStr, pTableMeta->tableInfo.precision, pSchema, &token, NULL,
-                         pReq->pTagArray, &pTag, pCxt->pParseCxt->timezone, pCxt->pParseCxt->charsetCxt);
+                         pReq->pTagArray, &pTag, pCxt->pParseCxt->timezone, pCxt->pParseCxt->charsetCxt, false);
   }
   if (TSDB_CODE_SUCCESS == code && tagStr) {
     NEXT_VALID_TOKEN(tagStr, token);
@@ -47180,7 +47861,7 @@ static int32_t buildVChildOwnTagValue(STranslateContext* pCxt, STableMeta* pStbM
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = parseTagValue(&pCxt->msgBuf, &tagStr, pStbMeta->tableInfo.precision, &pDef->schema, &token, NULL, pTagArray,
-                         &pDummyTag, pCxt->pParseCxt->timezone, pCxt->pParseCxt->charsetCxt);
+                         &pDummyTag, pCxt->pParseCxt->timezone, pCxt->pParseCxt->charsetCxt, false);
   }
   if (TSDB_CODE_SUCCESS == code) {
     NEXT_VALID_TOKEN(tagStr, token);

@@ -23,6 +23,7 @@
 #include "ttime.h"
 #include "os.h"
 #include "mockCatalogService.h"
+#include "influxql.h"
 
 using namespace std;
 
@@ -235,6 +236,160 @@ static const SPhysiNode* findPhysiNodeInPlan(const SQueryPlan* pPlan, ENodeType 
     }
   }
   return NULL;
+}
+
+TEST_F(PlanSubqeuryTest, binaryLiteralFederatedFiltersStayLocal) {
+#ifndef TD_ENTERPRISE
+  GTEST_SKIP() << "External tables require the enterprise SQL parser";
+#else
+  struct FederatedQueryGuard {
+    bool previous = tsFederatedQueryEnable;
+    ~FederatedQueryGuard() { tsFederatedQueryEnable = previous; }
+  } guard;
+  tsFederatedQueryEnable = true;
+  useDb("root", "test");
+  g_mockCatalogService->createExtSource("binary_remote", EXT_SOURCE_MYSQL, "127.0.0.1", 1, "user", "db");
+  g_mockCatalogService->createExtTable("binary_remote", "db", "", "metrics", {
+      {"ts", TSDB_DATA_TYPE_TIMESTAMP, true, false, false, "timestamp"},
+      {"v", TSDB_DATA_TYPE_BIGINT, false, true, false, "bigint"}});
+
+  for (const auto& test : {
+           std::make_pair("v = X'07'", false),
+           std::make_pair("v = X'07' + 0 AND v > 100", true),
+           std::make_pair("v = LENGTH(X'0102') AND v > 100", true),
+           std::make_pair("v IN (1, X'07') AND v > 100", true),
+           std::make_pair("v = X'07' OR v > 100", false)}) {
+    SCOPED_TRACE(test.first);
+    runFullPlan(std::string("SELECT v FROM binary_remote.db.metrics WHERE ") + test.first,
+                [&](const SQueryPlan* plan) {
+      auto* scan = (const SFederatedScanPhysiNode*)findPhysiNodeInPlan(
+          plan, QUERY_NODE_PHYSICAL_PLAN_FEDERATED_SCAN);
+      ASSERT_NE(nullptr, scan);
+      ASSERT_NE(nullptr, scan->node.pConditions);
+      EXPECT_TRUE(nodesExprHasBinaryLiteral(scan->node.pConditions));
+      ASSERT_NE(nullptr, scan->pRemotePlan);
+      char* text = nullptr;
+      ASSERT_EQ(TSDB_CODE_SUCCESS,
+                nodesRemotePlanToSQL((const SLogicNode*)scan->pRemotePlan, EXT_SOURCE_MYSQL, nullptr, &text));
+      ASSERT_NE(nullptr, text);
+      std::string remote(text);
+      taosMemoryFree(text);
+      EXPECT_EQ(test.second, remote.find("100") != std::string::npos) << remote;
+      EXPECT_EQ(std::string::npos, remote.find(" = 7")) << remote;
+      EXPECT_EQ(std::string::npos, remote.find(" = 2")) << remote;
+    });
+  }
+
+  {
+    for (const auto& test : {std::make_pair("binary_vms", TSDB_TIME_PRECISION_MILLI),
+                             std::make_pair("binary_vus", TSDB_TIME_PRECISION_MICRO)}) {
+      SCOPED_TRACE(test.first);
+      g_mockCatalogService->createDatabase(test.first, false, 0, test.second);
+      g_mockCatalogService->createTableBuilder(test.first, "source_metrics", TSDB_NORMAL_TABLE, 2)
+          .setPrecision(test.second)
+          .setVgid(1)
+          .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+          .addColumn("v", TSDB_DATA_TYPE_BIGINT)
+          .done();
+      g_mockCatalogService->createTableBuilder(test.first, "vmetrics", TSDB_VIRTUAL_NORMAL_TABLE, 2)
+          .setPrecision(test.second)
+          .setVgid(1)
+          .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+          .addColumn("v", TSDB_DATA_TYPE_BIGINT)
+          .done();
+      SColRef ref = {};
+      ref.id = 2;
+      ref.hasRef = true;
+      strcpy(ref.refDbName, test.first);
+      strcpy(ref.refTableName, "source_metrics");
+      strcpy(ref.refColName, "v");
+      g_mockCatalogService->setTableRefs(test.first, "vmetrics", {ref}, {});
+      useDb("root", test.first);
+      for (const char* predicate : {"ts >= X'07'", "ts >= X'07' + 0"}) {
+        SCOPED_TRACE(predicate);
+        runFullPlan(std::string("SELECT v FROM vmetrics WHERE ") + predicate, [](const SQueryPlan* plan) {
+          auto* virtualScan = (const SVirtualScanPhysiNode*)findPhysiNodeInPlan(
+              plan, QUERY_NODE_PHYSICAL_PLAN_VIRTUAL_TABLE_SCAN);
+          ASSERT_NE(nullptr, virtualScan);
+          ASSERT_NE(nullptr, virtualScan->scan.node.pConditions);
+          EXPECT_TRUE(nodesExprHasBinaryLiteral(virtualScan->scan.node.pConditions));
+        });
+      }
+    }
+  }
+
+  useDb("root", "test");
+  for (const char* sql : {
+           "SELECT v + X'07' FROM binary_remote.db.metrics WHERE v > 100",
+           "SELECT v FROM (SELECT v FROM binary_remote.db.metrics WHERE v = X'07') a",
+           "SELECT t.c1 FROM t1 t JOIN binary_remote.db.metrics e ON t.ts = e.ts "
+           "WHERE e.v = X'07' AND e.v > 100"}) {
+    SCOPED_TRACE(sql);
+    runFullPlan(sql, [sql](const SQueryPlan* plan) {
+      auto* scan = (const SFederatedScanPhysiNode*)findPhysiNodeInPlan(
+          plan, QUERY_NODE_PHYSICAL_PLAN_FEDERATED_SCAN);
+      ASSERT_NE(nullptr, scan);
+      char* text = nullptr;
+      ASSERT_EQ(TSDB_CODE_SUCCESS,
+                nodesRemotePlanToSQL((const SLogicNode*)scan->pRemotePlan, EXT_SOURCE_MYSQL, nullptr, &text));
+      ASSERT_NE(nullptr, text);
+      std::string remote(text);
+      taosMemoryFree(text);
+      if (std::string(sql).find(" JOIN ") != std::string::npos) {
+        EXPECT_NE(std::string::npos, remote.find("100")) << remote;
+      }
+      EXPECT_EQ(std::string::npos, remote.find(" = 7")) << remote;
+      EXPECT_EQ(std::string::npos, remote.find(" + 7")) << remote;
+    });
+  }
+
+  runFullPlan("SELECT EXISTS (SELECT v FROM binary_remote.db.metrics "
+              "WHERE v = X'07' AND v > 100) FROM t1",
+              [](const SQueryPlan* plan) {
+    ASSERT_EQ(1, LIST_LENGTH(plan->pChildren));
+    const auto* child = (const SQueryPlan*)nodesListGetNode(plan->pChildren, 0);
+    auto* scan = (const SFederatedScanPhysiNode*)findPhysiNodeInPlan(
+        child, QUERY_NODE_PHYSICAL_PLAN_FEDERATED_SCAN);
+    ASSERT_NE(nullptr, scan);
+    ASSERT_NE(nullptr, scan->node.pConditions);
+    EXPECT_TRUE(nodesExprHasBinaryLiteral(scan->node.pConditions));
+    char* text = nullptr;
+    ASSERT_EQ(TSDB_CODE_SUCCESS,
+              nodesRemotePlanToSQL((const SLogicNode*)scan->pRemotePlan, EXT_SOURCE_MYSQL, nullptr, &text));
+    ASSERT_NE(nullptr, text);
+    std::string remote(text);
+    taosMemoryFree(text);
+    EXPECT_NE(std::string::npos, remote.find("100")) << remote;
+    EXPECT_EQ(std::string::npos, remote.find(" = 7")) << remote;
+  });
+
+  g_mockCatalogService->createExtSource("binary_influx", EXT_SOURCE_INFLUXDB, "127.0.0.1", 1, "user", "db", "",
+                                        R"({"version":"1.8"})");
+  g_mockCatalogService->createExtTable("binary_influx", "", "", "metrics", {
+      {"ts", TSDB_DATA_TYPE_TIMESTAMP, true, false, false, "Timestamp"},
+      {"v", TSDB_DATA_TYPE_BIGINT, false, true, false, "Int64"}});
+  for (const auto& test : {
+           std::make_pair("v = X'07' AND v > 100", true),
+           std::make_pair("v = LENGTH(X'0102') OR v > 100", false)}) {
+    SCOPED_TRACE(test.first);
+    runFullPlan(std::string("SELECT v FROM binary_influx.metrics WHERE ") + test.first,
+                [&](const SQueryPlan* plan) {
+      auto* scan = (const SFederatedScanPhysiNode*)findPhysiNodeInPlan(
+          plan, QUERY_NODE_PHYSICAL_PLAN_FEDERATED_SCAN);
+      ASSERT_NE(nullptr, scan);
+      ASSERT_NE(nullptr, scan->node.pConditions);
+      EXPECT_TRUE(nodesExprHasBinaryLiteral(scan->node.pConditions));
+      SInfluxQLRender* render = nullptr;
+      ASSERT_EQ(TSDB_CODE_SUCCESS, nodesRemotePlanToInfluxQL((const SLogicNode*)scan->pRemotePlan, &render));
+      ASSERT_NE(nullptr, render);
+      std::string where = render->pWhere ? render->pWhere : "";
+      nodesDestroyInfluxQLRender(render);
+      EXPECT_EQ(test.second, where.find("100") != std::string::npos) << where;
+      EXPECT_EQ(std::string::npos, where.find(" = 7")) << where;
+      EXPECT_EQ(std::string::npos, where.find(" = 2")) << where;
+    });
+  }
+#endif
 }
 
 static int32_t countPhysiNodesInTree(const SPhysiNode* pNode, ENodeType type) {

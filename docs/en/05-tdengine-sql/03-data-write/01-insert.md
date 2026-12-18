@@ -56,7 +56,7 @@ INSERT INTO stb_name (tbname, field1_name, ...) subquery
 
 A value in `VALUES` may be:
 
-- A constant: a number (including hexadecimal `0x10` and binary `0b1010`), `TRUE` / `FALSE`, a single-quoted string, or `NULL`.
+- A constant: a number, a binary or hexadecimal literal such as `0b1010` or `0x10`, `TRUE` / `FALSE`, a single-quoted string, or `NULL`. Literals are interpreted according to the target type; see [Constants](../01-datatype.md#constants).
 - A time value: `NOW`, `TODAY`, a time string or a long-integer timestamp, or arithmetic with a time unit, such as `NOW + 1s` and `TODAY - 1d`.
 - A function: `TO_BASE64`, `FROM_BASE64`, `MD5`, `SHA`, `SHA1`, `SHA2`, `AES_ENCRYPT`, `AES_DECRYPT`, `SM4_ENCRYPT`, or `SM4_DECRYPT`. See [Functions](../04-data-query/03-function.md).
 
